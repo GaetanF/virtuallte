@@ -47,7 +47,7 @@ IMS_SRC := $(wildcard src/ims_service/*.c) src/common/sms_address.c src/voice/vo
 
 TESTS := ims_ip_test ims_digest_test apn_context_test ue_rls_test mbim_ntb_test ue_nas_security_test ue_instance_config_test mbim_indications_test ue_nas_codec_test mbim_sms_store_test mbim_connect_test mbim_voice_test voice_audio_test ims_call_util_test ims_rpdata_test ims_sms_tracker_test ims_registration_test ims_media_test ue_radio_initial_test ims_shutdown_test ims_register_identity_test ims_sip_flow_test ims_call_flow_test ue_worker_test ue_autonomous_integration_test ep0_wakeup_test usb_worker_test pcap_writer_test
 ifeq ($(shell uname -s),Linux)
-TESTS += mbim_core_queues_test
+TESTS += mbim_core_queues_test usb_descriptors_test
 endif
 
 # --- PJSIP detection -------------------------------------------------------
@@ -224,6 +224,9 @@ tests/usb_worker_test: tests/usb_worker_test.c src/common/usb_worker.c
 
 tests/mbim_core_queues_test: tests/mbim_core_queues_test.c src/core.c src/state_bridge/state_bridge.c $(filter-out src/core.c src/main.c src/state_bridge/state_bridge.c,$(SRC))
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(filter-out src/core.c src/state_bridge/state_bridge.c,$^) $(LDLIBS) -Wl,--wrap=ioctl
+
+tests/usb_descriptors_test: tests/usb_descriptors_test.c tests/usb_descriptors_golden.h src/mbim_frontend/usb_transport.c src/common/log.c src/common/utils.c
+	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
 
 clean:
 	rm -f $(TARGET) $(OBJ) $(TEST_BINS)
