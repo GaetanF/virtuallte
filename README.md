@@ -105,7 +105,13 @@ journalctl -u virtuallte@ue1 -f
 ```
 
 Run several UEs by creating more config files (`ue2.conf`, …) and enabling
-`virtuallte@ue2`, etc.
+`virtuallte@ue2`, etc. Give each USB/IP instance its own `[usbip] port`.
+
+Per instance, systemd prepares the host for its backend: Raw Gadget instances
+get `raw_gadget` (and `dummy_hcd`) loaded first; a USB/IP instance with
+`[usbip] auto_attach=true` is attached to this host's `vhci_hcd` once
+started (the `usbip` package is then needed) and detached before it stops.
+Each instance only ever detaches its own device.
 
 ### Manually
 
@@ -114,10 +120,14 @@ Run several UEs by creating more config files (`ue2.conf`, …) and enabling
 sudo modprobe raw_gadget dummy_hcd
 sudo ./virtuallte --config /etc/virtuallte/ue1.conf
 
-# USB/IP backend ([usb] backend=usbip): no root needed for the server
+# USB/IP backend ([usb] backend=usbip): the server itself needs no root
+# and no kernel module (default configuration)
 ./virtuallte --config ue1.conf
-sudo modprobe vhci-hcd                          # on the host using the modem
-sudo usbip attach -r <server> -b 1-1            # [usbip] busid
+# on the Linux host using the modem (package usbip):
+sudo modprobe vhci-hcd
+sudo usbip --tcp-port 3240 attach -r <server> -b 1-1   # [usbip] port, busid
+sudo usbip port                                         # find the port to...
+sudo usbip detach -p <port>                             # ...detach it
 ```
 
 ### USB backends and profiles
