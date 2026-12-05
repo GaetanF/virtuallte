@@ -277,24 +277,27 @@ static void test_network(void)
     expect("AT+CFUN=1", "\r\nOK\r\n");
     expect("AT+CFUN=1,1", "\r\n+CME ERROR: 4\r\n");
     expect("AT+CSQ", "\r\n+CSQ: 99,99\r\n\r\nOK\r\n");
-    expect("AT+COPS?", "\r\n+COPS: 0,0,\"EllaLab\",7\r\n\r\nOK\r\n");
-    expect("AT+COPS=3,2;+COPS?", "\r\n+COPS: 0,2,\"20801\",7\r\n\r\nOK\r\n");
+    expect("AT+COPS?", "\r\n+COPS: 0,0,\"EllaLab\",11\r\n\r\nOK\r\n");
+    expect("AT+COPS=3,2;+COPS?", "\r\n+COPS: 0,2,\"20801\",11\r\n\r\nOK\r\n");
     expect("AT+COPS=0", "\r\nOK\r\n");
     assert(m.register_calls == 1);
     expect("AT+COPS=1,2,\"20801\"", "\r\n+CME ERROR: 4\r\n");
     expect("AT+COPS=2", "\r\n+CME ERROR: 4\r\n");
-    /* One registration status for every command, as MBIM reports it. */
+    /* 5GS only: registered in +C5GREG, nothing in the CS, GPRS and EPS
+     * domains. */
     expect("AT+CREG?;+CGREG?;+CEREG?;+C5GREG?",
-           "\r\n+CREG: 0,1\r\n+CGREG: 0,1\r\n+CEREG: 0,1\r\n+C5GREG: 0,1\r\n\r\nOK\r\n");
+           "\r\n+CREG: 0,0\r\n+CGREG: 0,0\r\n+CEREG: 0,0\r\n+C5GREG: 0,1\r\n\r\nOK\r\n");
     expect("AT+CEREG=1;+C5GREG=2", "\r\nOK\r\n");
+    expect("AT+C5GREG?", "\r\n+C5GREG: 2,1,,,11\r\n\r\nOK\r\n");
     expect("AT+CEREG=5", "\r\n+CME ERROR: 4\r\n");
     m.v.reg = AT_REG_SEARCHING;
     tick(20);
-    assert(!strcmp(drain(), "\r\n+CEREG: 2\r\n\r\n+C5GREG: 2\r\n"));
+    assert(!strcmp(drain(), "\r\n+C5GREG: 2\r\n"));
     expect("AT+COPS?", "\r\n+COPS: 0\r\n\r\nOK\r\n");
+    expect("AT+CEREG?", "\r\n+CEREG: 1,0\r\n\r\nOK\r\n");
     m.v.reg = AT_REG_HOME;
     tick(20);
-    assert(!strcmp(drain(), "\r\n+CEREG: 1\r\n\r\n+C5GREG: 1\r\n"));
+    assert(!strcmp(drain(), "\r\n+C5GREG: 1,,,11\r\n"));
     /* No URC without DTR. */
     at_engine_set_dtr(at, false);
     m.v.reg = AT_REG_SEARCHING;
@@ -303,7 +306,7 @@ static void test_network(void)
     at_engine_set_dtr(at, true);
     m.v.reg = AT_REG_HOME;
     tick(20);
-    assert(!strcmp(drain(), "\r\n+CEREG: 1\r\n\r\n+C5GREG: 1\r\n"));
+    assert(!strcmp(drain(), "\r\n+C5GREG: 1,,,11\r\n"));
 }
 
 static void test_pdp(void)

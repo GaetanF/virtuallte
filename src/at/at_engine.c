@@ -584,8 +584,8 @@ static enum res cmd_csq(struct at_engine *at, enum variant var, const struct arg
     return R_OK;
 }
 
-/* MBIM reports the registration with the LTE data class: AcT 7 here too. */
-#define COPS_ACT 7
+/* The UE is 5GS only: NR connected to the 5G core (TS 27.007 AcT 11). */
+#define COPS_ACT 11
 
 static void oper_name(struct at_engine *at, const struct at_modem_view *v, int fmt,
                       char *out, size_t cap)
@@ -652,6 +652,29 @@ static enum res cmd_cops(struct at_engine *at, enum variant var, const struct ar
 }
 
 static const char *const reg_names[4] = { "+CREG", "+CGREG", "+CEREG", "+C5GREG" };
+#define REG_5GS 3
+
+/*
+ * Registration status per domain. The UE registers with the 5GS only: it has
+ * no circuit-switched, GPRS or EPS registration, so +CREG, +CGREG and +CEREG
+ * stay "not registered, not searching" (0) and only +C5GREG follows the
+ * engine. With <n>=2, +C5GREG adds <AcT> 11 (NR) once registered; TAC and
+ * cell identity are not known and left empty.
+ */
+static int reg_stat(int which, const struct at_modem_view *v)
+{
+    return which == REG_5GS ? (int)v->reg : 0;
+}
+
+static void reg_fields(int which, int n, const struct at_modem_view *v, char *out, size_t cap)
+{
+    int stat = reg_stat(which, v);
+
+    if (which == REG_5GS && n == 2 && (stat == AT_REG_HOME))
+        snprintf(out, cap, "%d,,,%d", stat, COPS_ACT);
+    else
+        snprintf(out, cap, "%d", stat);
+}
 
 static enum res cmd_reg(struct at_engine *at, int which, enum variant var, const struct args *a)
 {
@@ -660,10 +683,14 @@ static enum res cmd_reg(struct at_engine *at, int which, enum variant var, const
 
     switch (var) {
     case V_TEST: info(at, "%s: (0-2)", reg_names[which]); return R_OK;
-    case V_READ:
+    case V_READ: {
+        char f[32];
+
         view(at, &v);
-        info(at, "%s: %d,%d", reg_names[which], at->reg_n[which], v.reg);
+        reg_fields(which, at->reg_n[which], &v, f, sizeof(f));
+        info(at, "%s: %d,%s", reg_names[which], at->reg_n[which], f);
         return R_OK;
+    }
     case V_SET:
         if (!arg_int(a, 0, 0, 2, &n) || a->n > 1)
             return cme(at, 4);
@@ -1675,12 +1702,16 @@ static void process_input(struct at_engine *at)
 
 static void poll_registration(struct at_engine *at, const struct at_modem_view *v)
 {
+    char f[32];
+
     if (v->reg == at->last_reg)
         return;
     at->last_reg = v->reg;
-    for (int i = 0; i < 4; i++)
-        if (at->reg_n[i] >= 1)
-            urc(at, "%s: %d", reg_names[i], v->reg);
+    /* Only the 5GS status moves (see reg_stat). */
+    if (at->reg_n[REG_5GS] >= 1) {
+        reg_fields(REG_5GS, at->reg_n[REG_5GS], v, f, sizeof(f));
+        urc(at, "%s: %s", reg_names[REG_5GS], f);
+    }
 }
 
 static struct seen_call *seen(struct at_engine *at, uint32_t id)
