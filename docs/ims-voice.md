@@ -127,15 +127,20 @@ ModemManager, or point it at another node):
 
 ```sh
 tools/vlte-voice -d /dev/cdc-wdm0 caps
-tools/vlte-voice monitor --auto-answer            # incoming calls
 tools/vlte-voice dial +33611223344 --wait         # outgoing call, follow states
-tools/vlte-voice dtmf 1 123#
-tools/vlte-voice hangup
+tools/vlte-voice monitor --auto-answer            # or: answer incoming calls
+tools/vlte-voice shell                            # one session, see below
 
 tools/vlte-audio -s /run/virtuallte/ue1/audio.sock --tone 1000 --record call.wav
 tools/vlte-audio -s /run/virtuallte/ue1/audio.sock --echo   # remote hears itself
 tools/vlte-audio -s /run/virtuallte/ue1/audio.sock --wav prompt-8k-mono.wav
 ```
+
+Each one-shot command opens and closes its own MBIM session; never run two
+at once (the second OPEN resets the function). To act on a call while
+following it, use `vlte-voice shell`: `dial`, `answer`, `hangup`, `dtmf`,
+`mute`, `radio on|off`, `wait STATE`, `sleep`, `list`, interactively or from
+a script on stdin.
 
 `[pcap] enabled=true` captures the SIP and RTP of the IMS PDU for Wireshark.
 
