@@ -43,6 +43,9 @@ struct core_runtime_context {
     uint32_t mbim_connect_session_id;
     bool pending_lte_attach_status_ind;
     bool pending_sms_read_ind;
+    /* MT SMS stored but not yet announced by SMS_MESSAGE_STORE_STATUS. */
+    uint32_t pending_sms_status[8];
+    int n_pending_sms_status;
     /* Voice CALL_LIST indication: due when the IMS call list generation
      * moved; the list itself is read when the indication is built. */
     bool pending_voice_ind;
@@ -300,6 +303,7 @@ static void reset_mbim_standard_indication_state(void)
     mbim_indications_reset(&g_core_ctx.mbim_ind_state);
     g_core_ctx.pending_lte_attach_status_ind = false;
     g_core_ctx.pending_sms_read_ind = false;
+    g_core_ctx.n_pending_sms_status = 0;
     g_core_ctx.pending_voice_ind = false;
     core_abandon_deferred_commands("MBIM session reset");
     g_core_ctx.notif_pending = false;
@@ -616,7 +620,7 @@ static bool core_has_pending_mbim_work(void)
         return true;
     if (g_core_ctx.pending_lte_attach_status_ind)
         return true;
-    if (g_core_ctx.pending_sms_read_ind)
+    if (g_core_ctx.pending_sms_read_ind || g_core_ctx.n_pending_sms_status)
         return true;
     if (g_core_ctx.pending_voice_ind ||
         (state_bridge_voice_enabled() &&
@@ -1221,6 +1225,33 @@ static int core_mbim_dl_callback(int psi, const uint8_t *data,
  * while one is queued); every step bails out when the resp queue is full,
  * leaving the remainder in its source queue for the next call.
  */
+/*
+ * Incoming SMS over IMS go to the store at once, whatever the MBIM host does:
+ * the AT port (+CMTI, +CMGL) must see them even when no MBIM host reads its
+ * indications. The MBIM announcements follow in drain_pending_indications.
+ */
+static void core_store_incoming_sms(void)
+{
+    while (state_bridge_has_pending_sms()) {
+        uint8_t pdu[512];
+        size_t pdu_len = 0;
+        uint32_t message_index = 0;
+        int n = g_core_ctx.n_pending_sms_status;
+
+        if (!state_bridge_pop_sms(pdu, sizeof(pdu), &pdu_len))
+            break;
+        if (!mbim_handlers_sms_store_append(pdu, (uint32_t)pdu_len, &message_index)) {
+            LOG_WRN(CORE, "failed to store incoming SMS len=%zu", pdu_len);
+            continue;
+        }
+        /* The store holds 8 messages, so does this list. */
+        if (n < (int)(sizeof(g_core_ctx.pending_sms_status) / sizeof(uint32_t)))
+            g_core_ctx.pending_sms_status[g_core_ctx.n_pending_sms_status++] = message_index;
+        g_core_ctx.pending_sms_read_ind = true;
+        at_port_sms_stored(message_index);
+    }
+}
+
 static void drain_pending_indications(int fd)
 {
     if (!mbim_held_queue_empty())
@@ -1296,30 +1327,19 @@ static void drain_pending_indications(int fd)
         }
     }
 
-    /* Incoming SMS over IMS: store each PDU and flag new-message status. */
-    bool sms_arrived = false;
-    while (!mbim_resp_queue_full() && state_bridge_has_pending_sms()) {
-        uint8_t pdu[512];
-        size_t pdu_len = 0;
-        uint32_t message_index = 0;
-
-        if (!state_bridge_pop_sms(pdu, sizeof(pdu), &pdu_len))
-            break;
-        if (!mbim_handlers_sms_store_append(pdu, (uint32_t)pdu_len, &message_index)) {
-            LOG_WRN(CORE, "failed to store incoming SMS len=%zu", pdu_len);
-            continue;
-        }
-        mbim_emit_sms_store_status_indication(fd, message_index);
-        at_port_sms_stored(message_index);
-        sms_arrived = true;
+    /* Incoming SMS (stored by core_store_incoming_sms): new-message status,
+     * one indication per message. */
+    while (g_core_ctx.n_pending_sms_status && !mbim_resp_queue_full()) {
+        mbim_emit_sms_store_status_indication(fd, g_core_ctx.pending_sms_status[0]);
+        g_core_ctx.n_pending_sms_status--;
+        memmove(&g_core_ctx.pending_sms_status[0], &g_core_ctx.pending_sms_status[1],
+                (size_t)g_core_ctx.n_pending_sms_status * sizeof(uint32_t));
     }
     /*
      * Then push the new message(s) to the host via an SMS_READ indication —
      * this is what makes ModemManager fetch the inbox (it does not read on
      * SMS_MESSAGE_STORE_STATUS alone).
      */
-    if (sms_arrived)
-        g_core_ctx.pending_sms_read_ind = true;
     if (g_core_ctx.pending_sms_read_ind && !mbim_resp_queue_full()) {
         mbim_emit_sms_read_indication(fd);
         g_core_ctx.pending_sms_read_ind = false;
@@ -1500,6 +1520,7 @@ static void core_ep0_tick(void *user)
     g_pending_mbim_work_prev = pending_work;
 
     if (g_usb_dev) {
+        core_store_incoming_sms();
         drain_pending_indications(0);
         if (!mbim_resp_queue_empty() &&
             mbim_is_packet_service_attached(mbim_resp_queue[mbim_resp_head].data,

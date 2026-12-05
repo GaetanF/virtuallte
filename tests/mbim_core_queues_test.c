@@ -88,15 +88,22 @@ static void test_sms_when_queue_fills(void)
 
     for (unsigned i = 0; i < MBIM_RESP_QUEUE_SIZE - 1; ++i)
         response(100 + i);
+    uint32_t used = mbim_handlers_sms_store_used();
+
     assert(bridge_sms_downlink_cb(pdu, sizeof(pdu), g_default_bridge) == 0);
+    /* Stored at once, MBIM queue full or not (the AT port must see it);
+     * the MBIM announcements wait for room, in order. */
+    core_store_incoming_sms();
+    assert(!state_bridge_has_pending_sms());
+    assert(mbim_handlers_sms_store_used() == used + 1);
     drain_pending_indications(-1);
-    assert(state_bridge_has_pending_sms());
+    assert(g_core_ctx.n_pending_sms_status == 1 && g_core_ctx.pending_sms_read_ind);
     assert(mbim_resp_dequeue(output) == 48);
     assert(get_le32(output + 8) == 100);
     drain_pending_indications(-1);
     assert(mbim_resp_queue_full());
+    assert(g_core_ctx.n_pending_sms_status == 0);
     assert(g_core_ctx.pending_sms_read_ind);
-    assert(!state_bridge_has_pending_sms());
 
     assert(mbim_resp_dequeue(output) == 48);
     assert(get_le32(output + 8) == 101);
