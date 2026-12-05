@@ -2,6 +2,7 @@
 #define MBIM_HANDLERS_H
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 struct modem_state;
@@ -87,6 +88,12 @@ bool mbim_handlers_sms_store_is_full(void);
  * the index is unknown (caller maps it to MBIM_STATUS_INVALID_MEMORY_INDEX). */
 bool mbim_handlers_sms_store_delete(uint32_t flag, uint32_t index,
                                     uint32_t *deleted);
+/* Raw access for the AT frontend (same store, same indices). EP0 thread. */
+size_t mbim_handlers_sms_store_list(uint32_t *index, size_t max);
+bool mbim_handlers_sms_store_get(uint32_t index, uint8_t *pdu, size_t cap,
+                                 size_t *len, bool *unread);
+/* Read by the host through AT: Old for MBIM, no SMS_READ indication. */
+void mbim_handlers_sms_store_mark_read(uint32_t index);
 /* Test isolation: clear the store and the message-index counter. */
 void mbim_handlers_sms_store_reset(void);
 

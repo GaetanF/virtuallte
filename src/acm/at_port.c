@@ -1,0 +1,320 @@
+#include "at_port.h"
+
+#include <errno.h>
+#include <stdio.h>
+#include <string.h>
+#include <strings.h>
+#include <unistd.h>
+
+#include "../at/at_engine.h"
+#include "../common/log.h"
+#include "../common/usb_worker.h"
+#include "../mbim_frontend/mbim_handlers.h"
+#include "../mbim_frontend/mbim_protocol.h"
+#include "../modem_state/modem_state.h"
+#include "../state_bridge/state_bridge.h"
+#include "../ue_engine/ue_types.h"
+#include "../usb/usb_dev.h"
+#include "../usb/usb_profile.h"
+
+static struct at_engine *g_at;
+
+/* Bounded string copy (sources are NUL-terminated fields of modem_state). */
+#define COPY(dst, src) snprintf((dst), sizeof(dst), "%.*s", (int)sizeof(dst) - 1, (src))
+
+/* ---- the modem, as MBIM sees it ---------------------------------------- */
+
+static void op_view(void *user, struct at_modem_view *v)
+{
+    const struct modem_state *st = &g_modem_state;
+    struct ue_engine_snapshot snap;
+
+    (void)user;
+    v->sim_ready = st->sim_ready;
+    v->radio_on = st->radio_sw_on;
+    /* MBIM REGISTER_STATE reports registered_home; the engine tells whether
+     * a registration is under way. */
+    if (st->registered_home)
+        v->reg = AT_REG_HOME;
+    else if (state_bridge_get_snapshot(&snap) == 0 &&
+             (snap.mm_state == UE_MM_SEARCHING || snap.mm_state == UE_MM_REGISTERING))
+        v->reg = AT_REG_SEARCHING;
+    else
+        v->reg = AT_REG_NOT_SEARCHING;
+    switch (st->data_state) {
+    case MODEM_DATA_ACTIVATING: v->data_state = AT_DATA_ACTIVATING; break;
+    case MODEM_DATA_ACTIVE: v->data_state = AT_DATA_ACTIVE; break;
+    case MODEM_DATA_DEACTIVATING: v->data_state = AT_DATA_DEACTIVATING; break;
+    default: v->data_state = AT_DATA_INACTIVE; break;
+    }
+    v->data_attempt = st->data_attempt;
+    COPY(v->data_apn, st->apn);
+    COPY(v->plmn, st->oper.plmn);
+    COPY(v->oper_long, st->oper.name);
+    COPY(v->manufacturer, st->identity.manufacturer);
+    COPY(v->model, st->identity.model);
+    COPY(v->firmware, st->identity.firmware);
+    COPY(v->imei, st->identity.imei);
+    COPY(v->imsi, st->identity.imsi);
+    COPY(v->iccid, st->identity.iccid);
+    COPY(v->sca, st->sms_sca);
+}
+
+static int op_set_radio(void *u, bool on) { (void)u; return state_bridge_set_radio(on); }
+static int op_register(void *u) { (void)u; return state_bridge_request_register(); }
+static int op_connect(void *u, const char *apn) { (void)u; return state_bridge_request_connect(apn); }
+static int op_disconnect(void *u) { (void)u; return state_bridge_request_disconnect(); }
+
+/* Same field MBIM SMS_CONFIGURATION sets. */
+static int op_set_sca(void *u, const char *sca)
+{
+    (void)u;
+    if (strlen(sca) >= sizeof(g_modem_state.sms_sca))
+        return -EINVAL;
+    snprintf(g_modem_state.sms_sca, sizeof(g_modem_state.sms_sca), "%s", sca);
+    return 0;
+}
+
+static int op_sms_send(void *u, const uint8_t *pdu, size_t len, uint32_t *ref)
+{
+    (void)u;
+    return state_bridge_send_sms_ims(pdu, len, ref);
+}
+
+static enum at_sms_result op_sms_poll(void *u, uint32_t ref)
+{
+    enum ims_sms_result r = IMS_SMS_RESULT_NONE;
+    bool done = false;
+
+    (void)u;
+    if (state_bridge_poll_sms_result(ref, &done, &r) < 0)
+        return AT_SMS_ERROR;
+    if (!done)
+        return AT_SMS_PENDING;
+    switch (r) {
+    case IMS_SMS_RESULT_ACK: return AT_SMS_ACK;
+    case IMS_SMS_RESULT_TIMEOUT: return AT_SMS_TIMEOUT;
+    default: return AT_SMS_ERROR;
+    }
+}
+
+static void op_sms_cancel(void *u, uint32_t ref) { (void)u; state_bridge_cancel_sms_result(ref); }
+
+static size_t op_sms_list(void *u, uint32_t *idx, size_t max)
+{
+    (void)u;
+    return mbim_handlers_sms_store_list(idx, max);
+}
+
+static bool op_sms_get(void *u, uint32_t index, uint8_t *pdu, size_t cap, size_t *len,
+                       bool *unread)
+{
+    (void)u;
+    return mbim_handlers_sms_store_get(index, pdu, cap, len, unread);
+}
+
+static void op_sms_mark_read(void *u, uint32_t index) { (void)u; mbim_handlers_sms_store_mark_read(index); }
+
+static bool op_sms_delete(void *u, uint32_t index)
+{
+    uint32_t n;
+    (void)u;
+    return mbim_handlers_sms_store_delete(MBIM_SMS_FLAG_INDEX, index, &n);
+}
+
+static void op_sms_usage(void *u, uint32_t *used, uint32_t *total)
+{
+    (void)u;
+    *used = mbim_handlers_sms_store_used();
+    *total = mbim_handlers_sms_store_capacity();
+}
+
+static int op_dial(void *u, const char *num, uint32_t *id) { (void)u; return state_bridge_voice_dial(num, id); }
+static int op_answer(void *u, uint32_t id) { (void)u; return state_bridge_voice_answer(id); }
+static int op_hangup(void *u, uint32_t id) { (void)u; return state_bridge_voice_hangup(id); }
+
+static size_t op_voice_list(void *u, struct at_call *out, size_t max, uint32_t *gen)
+{
+    struct ims_call_info calls[IMS_CALL_MAX];
+    size_t n;
+
+    (void)u;
+    *gen = 0;
+    if (!state_bridge_voice_enabled())
+        return 0;
+    n = state_bridge_voice_list(calls, max < IMS_CALL_MAX ? max : IMS_CALL_MAX, gen);
+    for (size_t i = 0; i < n; i++) {
+        out[i].id = calls[i].id;
+        out[i].state = (int)calls[i].state;
+        out[i].mt = calls[i].mt;
+        out[i].end_cause = calls[i].end_cause;
+        snprintf(out[i].number, sizeof(out[i].number), "%s", calls[i].number);
+    }
+    return n;
+}
+
+static int op_dial_checked(void *u, const char *num, uint32_t *id)
+{
+    if (!state_bridge_voice_enabled())
+        return -ENOTSUP;
+    return op_dial(u, num, id);
+}
+
+static const struct at_ops g_ops = {
+    .view = op_view,
+    .set_radio = op_set_radio,
+    .request_register = op_register,
+    .request_connect = op_connect,
+    .request_disconnect = op_disconnect,
+    .set_sca = op_set_sca,
+    .sms_send = op_sms_send,
+    .sms_poll = op_sms_poll,
+    .sms_cancel = op_sms_cancel,
+    .sms_list = op_sms_list,
+    .sms_get = op_sms_get,
+    .sms_mark_read = op_sms_mark_read,
+    .sms_delete = op_sms_delete,
+    .sms_usage = op_sms_usage,
+    .voice_dial = op_dial_checked,
+    .voice_answer = op_answer,
+    .voice_hangup = op_hangup,
+    .voice_list = op_voice_list,
+};
+
+/* ---- lifecycle ----------------------------------------------------------- */
+
+int at_port_init(const struct ue_instance_config *cfg)
+{
+    struct at_config ac;
+    const char *t = cfg->network.pdu_type;
+
+    memset(&ac, 0, sizeof(ac));
+    snprintf(ac.operator_short, sizeof(ac.operator_short), "%s", cfg->network.operator_short);
+    snprintf(ac.default_apn, sizeof(ac.default_apn), "%s", cfg->network.dnn);
+    snprintf(ac.pdp_type, sizeof(ac.pdp_type), "%s",
+             !strcasecmp(t, "ipv6") ? "IPV6" : !strcasecmp(t, "ipv4v6") ? "IPV4V6" : "IP");
+    g_at = at_engine_create(&g_ops, NULL, &ac);
+    return g_at ? 0 : -1;
+}
+
+void at_port_shutdown(void)
+{
+    at_engine_destroy(g_at);
+    g_at = NULL;
+}
+
+void at_port_stop_output(void)
+{
+    if (g_at)
+        at_engine_shutdown(g_at);
+}
+
+void at_port_tick(uint64_t now_ms)
+{
+    if (g_at)
+        at_engine_tick(g_at, now_ms);
+}
+
+void at_port_reset(void)
+{
+    if (g_at)
+        at_engine_reset(g_at);
+}
+
+void at_port_set_dtr(bool dtr)
+{
+    if (g_at)
+        at_engine_set_dtr(g_at, dtr);
+}
+
+void at_port_sms_stored(uint32_t index)
+{
+    if (g_at)
+        at_engine_sms_stored(g_at, index);
+}
+
+/* ---- ACM endpoint threads ---------------------------------------------- */
+
+static void log_bytes(const char *label, const char *data, int len)
+{
+    char safe[256];
+    int pos = 0;
+
+    if (log_get_domain_level(LOG_DOM_ACM) < LOG_LVL_DEBUG)
+        return;
+    for (int i = 0; i < len && pos < (int)sizeof(safe) - 5; i++) {
+        unsigned char c = (unsigned char)data[i];
+        if (c == '\r') {
+            safe[pos++] = '\\'; safe[pos++] = 'r';
+        } else if (c == '\n') {
+            safe[pos++] = '\\'; safe[pos++] = 'n';
+        } else if (c < 0x20 || c >= 0x7f) {
+            pos += snprintf(safe + pos, sizeof(safe) - (size_t)pos, "\\x%02x", c);
+        } else {
+            safe[pos++] = (char)c;
+        }
+    }
+    safe[pos] = '\0';
+    LOG_DBG(ACM, "%s %d bytes: [%s]", label, len, safe);
+}
+
+void *acm_rx_worker(struct usb_worker *worker)
+{
+    struct usb_dev *dev = worker->arg;
+    char rx[512];
+
+    while (usb_worker_running(worker)) {
+        int ep = usb_dev_ep(dev, USB_EP_ACM_OUT);
+        int n;
+
+        if (ep < 0) {
+            usleep(50000);
+            continue;
+        }
+        n = usb_dev_ep_read(dev, ep, rx, sizeof(rx));
+        if (n < 0) {
+            if (errno != EINTR && errno != EAGAIN && errno != ESHUTDOWN)
+                LOG_ERR(ACM, "ACM read errno=%d", errno);
+            if (errno != EINTR)
+                usleep(50000);
+            continue;
+        }
+        if (n == 0)
+            continue;
+        log_bytes("ACM RX", rx, n);
+        at_engine_input(g_at, rx, (size_t)n);
+    }
+    return NULL;
+}
+
+void *acm_tx_worker(struct usb_worker *worker)
+{
+    struct usb_dev *dev = worker->arg;
+    char tx[4096];
+
+    while (usb_worker_running(worker)) {
+        int n = at_engine_output(g_at, tx, sizeof(tx), 200);
+        int off = 0;
+
+        if (n < 0)
+            break;
+        log_bytes("ACM TX", tx, n);
+        while (off < n && usb_worker_running(worker)) {
+            int ep = usb_dev_ep(dev, USB_EP_ACM_IN);
+            int w;
+
+            if (ep < 0)
+                break;          /* host gone: the session reset drops it */
+            /* ZLP: a reply that is a multiple of the packet size would
+             * otherwise not end the host's read. */
+            w = usb_dev_ep_write(dev, ep, tx + off, (uint32_t)(n - off), USB_IO_ZLP);
+            if (w < 0) {
+                if (errno != EINTR && errno != ESHUTDOWN)
+                    LOG_ERR(ACM, "ACM write errno=%d", errno);
+                break;
+            }
+            off += w;
+        }
+    }
+    return NULL;
+}

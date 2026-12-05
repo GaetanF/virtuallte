@@ -197,6 +197,49 @@ bool mbim_handlers_sms_store_delete(uint32_t flag, uint32_t index,
     return (flag == MBIM_SMS_FLAG_INDEX) ? matched : true;
 }
 
+size_t mbim_handlers_sms_store_list(uint32_t *index, size_t max)
+{
+    size_t n = 0;
+
+    for (int i = 0; i < MBIM_SMS_STORE_MAX && n < max; i++)
+        if (g_sms_store[i].used)
+            index[n++] = g_sms_store[i].index;
+    /* Oldest first. */
+    for (size_t i = 1; i < n; i++)
+        for (size_t j = i; j > 0 && index[j - 1] > index[j]; j--) {
+            uint32_t t = index[j];
+            index[j] = index[j - 1];
+            index[j - 1] = t;
+        }
+    return n;
+}
+
+bool mbim_handlers_sms_store_get(uint32_t index, uint8_t *pdu, size_t cap,
+                                 size_t *len, bool *unread)
+{
+    for (int i = 0; i < MBIM_SMS_STORE_MAX; i++) {
+        const struct mbim_sms_store_entry *e = &g_sms_store[i];
+        if (!e->used || e->index != index)
+            continue;
+        if (e->pdu_len > cap)
+            return false;
+        memcpy(pdu, e->pdu, e->pdu_len);
+        *len = e->pdu_len;
+        *unread = e->unread;
+        return true;
+    }
+    return false;
+}
+
+void mbim_handlers_sms_store_mark_read(uint32_t index)
+{
+    for (int i = 0; i < MBIM_SMS_STORE_MAX; i++)
+        if (g_sms_store[i].used && g_sms_store[i].index == index) {
+            g_sms_store[i].unread = false;
+            g_sms_store[i].notified = true;
+        }
+}
+
 void mbim_handlers_sms_store_reset(void)
 {
     memset(g_sms_store, 0, sizeof(g_sms_store));

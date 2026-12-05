@@ -106,6 +106,8 @@ enum ep0_result ep0_handle_class_request(struct usb_dev *dev,
     case USB_CDC_SET_CONTROL_LINE_STATE:
         LOG_DBG(EP0, "SET_CONTROL_LINE_STATE iface=%u value=%04x",
                 ctrl->wIndex, ctrl->wValue);
+        if (ctx->on_control_line_state)
+            ctx->on_control_line_state(ctrl->wIndex, ctrl->wValue, ctx->user);
         io->length = 0;
         return EP0_REPLY_REQ;
 

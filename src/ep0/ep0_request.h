@@ -10,6 +10,8 @@
 #include "../usb/usb_dev.h"
 
 struct ep0_request_context {
+    /* CDC SET_CONTROL_LINE_STATE (optional): wValue bit 0 is DTR. */
+    void (*on_control_line_state)(uint16_t interface, uint16_t value, void *user);
     enum ep0_result (*on_send_encapsulated_command)(struct usb_dev *dev,
                                                      struct usb_ctrl_io *io,
                                                      uint16_t w_length,

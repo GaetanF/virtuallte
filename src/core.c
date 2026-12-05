@@ -11,6 +11,7 @@
 
 
 #include "core.h"
+#include "acm/at_port.h"
 #include "common/utils.h"
 #include "mbim_frontend/mbim_connect.h"
 #include "mbim_frontend/mbim_indications.h"
@@ -1308,6 +1309,7 @@ static void drain_pending_indications(int fd)
             continue;
         }
         mbim_emit_sms_store_status_indication(fd, message_index);
+        at_port_sms_stored(message_index);
         sms_arrived = true;
     }
     /*
@@ -1410,6 +1412,8 @@ static int core_start_data_worker(void)
 static void core_ep0_tick(void *user)
 {
     (void)user;
+
+    at_port_tick(core_now_ms());
 
     /* Complete a deferred SMS_SEND once the RP layer answered or timed out. */
     if (g_core_ctx.sms_send_pending) {
@@ -1950,7 +1954,15 @@ static void prepare_mbim_response(void)
     }
 }
 
+static void core_on_control_line_state(uint16_t interface, uint16_t value, void *user)
+{
+    (void)user;
+    if (interface == USB_INTF_ACM_CONTROL)
+        at_port_set_dtr(value & 1);
+}
+
 static const struct ep0_request_context g_req_ctx = {
+    .on_control_line_state = core_on_control_line_state,
     .on_send_encapsulated_command = core_on_send_encapsulated_command,
     .on_get_encapsulated_response = core_on_get_encapsulated_response,
     .user = NULL,
@@ -1984,10 +1996,22 @@ static void core_usb_bus_event(struct usb_dev *dev, enum usb_event_type type,
         /* The host session dies with the bus reset: a deferred command
          * could never receive its COMMAND_DONE. */
         core_abandon_deferred_commands("USB reset");
+        at_port_reset();
     } else if (type == USB_EVENT_DISCONNECT) {
         core_abandon_deferred_commands("USB disconnect");
         core_mbim_session_lost();
+        at_port_reset();
     }
+}
+
+/* Deconfigured (SET_CONFIGURATION 0, or before a reconfiguration): the AT
+ * session of the previous host is over. */
+static void core_usb_configured(struct usb_dev *dev, bool configured, void *user)
+{
+    (void)dev;
+    (void)user;
+    if (!configured)
+        at_port_reset();
 }
 
 static void core_usb_tick(struct usb_dev *dev, void *user)
@@ -1999,6 +2023,7 @@ static void core_usb_tick(struct usb_dev *dev, void *user)
 static const struct usb_function_ops g_core_usb_ops = {
     .setup = core_usb_setup,
     .bus_event = core_usb_bus_event,
+    .configured = core_usb_configured,
     .tick = core_usb_tick,
 };
 

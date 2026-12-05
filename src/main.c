@@ -10,7 +10,7 @@
 #include "common/log.h"
 #include "common/usb_worker.h"
 #include "core.h"
-#include "acm/acm_worker.h"
+#include "acm/at_port.h"
 #include "state_bridge/state_bridge.h"
 #include "runtime/ue_instance_config.h"
 #include "usb/usb_dev.h"
@@ -201,22 +201,38 @@ int main(int argc, char **argv)
         return 1;
     }
 
-    struct usb_worker acm;
-    if (usb_worker_start(&acm, acm_worker, dev) != 0) {
-        LOG_ERR(CORE, "failed to start ACM worker");
+    /* The AT port: engine on the EP0 thread, one thread per ACM endpoint. */
+    struct usb_worker acm_rx, acm_tx;
+    if (at_port_init(&cfg) < 0 ||
+        usb_worker_start(&acm_rx, acm_rx_worker, dev) != 0) {
+        LOG_ERR(CORE, "failed to start the AT port");
+        at_port_shutdown();
         state_bridge_shutdown_default();
         usb_dev_destroy(dev);
         return 1;
     }
-    usb_worker_set_wake(&acm, wake_usb, dev);
+    usb_worker_set_wake(&acm_rx, wake_usb, dev);
+    if (usb_worker_start(&acm_tx, acm_tx_worker, dev) != 0) {
+        LOG_ERR(CORE, "failed to start the AT port");
+        usb_worker_request_stop(&acm_rx);
+        usb_worker_join(&acm_rx);
+        at_port_shutdown();
+        state_bridge_shutdown_default();
+        usb_dev_destroy(dev);
+        return 1;
+    }
+    usb_worker_set_wake(&acm_tx, wake_usb, dev);
 
     int rc = core_run(dev);
 
-    usb_worker_request_stop(&acm);
-    if (usb_worker_join(&acm) != 0) {
-        LOG_ERR(CORE, "failed to join ACM worker");
+    usb_worker_request_stop(&acm_rx);
+    usb_worker_request_stop(&acm_tx);
+    at_port_stop_output();
+    if (usb_worker_join(&acm_rx) != 0 || usb_worker_join(&acm_tx) != 0) {
+        LOG_ERR(CORE, "failed to join the ACM workers");
         return 1;
     }
+    at_port_shutdown();
     state_bridge_shutdown_default();
     usb_dev_destroy(dev);
     return rc < 0 ? 1 : 0;
