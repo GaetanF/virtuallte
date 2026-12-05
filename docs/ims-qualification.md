@@ -39,16 +39,30 @@ P-CSCF).
 
 ## 3. IMS registration (IMS AKA)
 
+Since L1 the SIP stack is PJSIP (`src/ims_service/ims_sip_engine.c`), carried
+over the internal IMS PDU session by a custom transport (no host socket).
+
 1. Start the modem and attach to the lab core.
 2. Start the capture (`[pcap]`) and watch the logs for the `ims` domain.
-3. Expect:
-   - `REGISTER` sent to the P-CSCF, then `401 Unauthorized` with
-     `WWW-Authenticate`;
-   - the AKA `Authorization` retry, then `200 OK` containing `Service-Route`;
-   - `IMS: registered` (or the equivalent state log).
+3. Expect, all on one Call-ID with increasing CSeq:
+   - `REGISTER` (`Expires: 600000`, `Contact: <sip:IMSI@ip:5062>;+g.3gpp.smsip`,
+     empty `Authorization` carrying the IMPI), then `401 Unauthorized` with an
+     `AKAv1-MD5` challenge;
+   - the authorized `REGISTER` (`IMS SIP REGISTER (authorized) sent`), then
+     `200 OK`: `IMS SIP REGISTER accepted (expires=N) as <public identity>`;
+   - one `IMS Service-Route[i]` and `IMS P-Associated-URI[i]` log line per
+     value received.
+4. Requests outside the registration (`MESSAGE`) carry the Service-Route as
+   `Route` headers and use the first SIP P-Associated-URI as `From`, unless
+   `[ims] impu=` is configured.
+5. Refresh: 600 s before expiry when the lifetime exceeds 1200 s, otherwise at
+   half of it (`IMS SIP REGISTER refresh sent`). A failed refresh restarts an
+   initial registration with exponential backoff (5 s up to 120 s).
+6. Stopping the service sends `REGISTER` with `Expires: 0` and waits at most
+   2 s for its `200 OK` (`IMS SIP de-registered`).
 
-`REGISTER` currently requests the SMS service (`+g.3gpp.smsip`) only. MMTel,
-P-Associated-URI and IMS security (IPsec/Sec-Agree) are out of scope for L0.
+With `[voice] enabled = false` (default) the Contact advertises SMS only: no
+`+g.3gpp.icsi-ref`. IMS security (IPsec/Sec-Agree) is out of scope.
 
 ## 4. SMS mobile-originated (MO)
 
@@ -79,12 +93,10 @@ part of the `SEND_ENCAPSULATED_COMMAND` transfer.
    via `MESSAGE_STORE_STATUS` (`MESSAGE_STORE_FULL`) and new messages are
    rejected instead of overwriting unread ones.
 
-## 6. Known limits (L0)
+## 6. Known limits
 
-- **PJSIP/PJMEDIA PoC not yet executed**: the dependency is not installed in
-  the development environment and there is no network access to build it. The
-  SIP/RTP stack remains the current hand-written userspace path. Do not claim
-  voice support until the PoC is green on both macOS and Linux.
 - SMS over NAS is out of scope; only SMS over IMS is implemented.
-- Dedicated QoS flows / QFI for voice are deferred until the gNB/RLS supports
-  them.
+- IMS security agreement (IPsec, Sec-Agree), SRTP and dedicated QoS flows /
+  QFI for voice are out of scope.
+- The PJSIP/PJMEDIA PoC (`poc/pjsip/`) is GO on macOS and Linux; the lab
+  qualification of this document is still to be played on the network.

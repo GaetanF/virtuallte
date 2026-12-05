@@ -1,0 +1,476 @@
+#include "ims_registration.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+#include <sys/random.h>
+
+#include "../common/log.h"
+#include "../ue_engine/ue_nas_security.h"
+#include "ims_digest.h"
+
+#define IMS_REG_BACKOFF_BASE_MS   5000u
+#define IMS_REG_BACKOFF_MAX_MS  120000u
+#define IMS_REG_MAX_AUTH_ROUNDS     2
+
+static const char k_mmtel_tag[] =
+    ";+g.3gpp.icsi-ref=\"urn%3Aurn-7%3A3gpp-service.ims.icsi.mmtel\"";
+
+/* ------------------------------------------------------------------------ */
+/* helpers                                                                   */
+/* ------------------------------------------------------------------------ */
+
+static void random_hex(char *out, size_t out_sz, size_t nbytes)
+{
+    uint8_t b[16];
+    size_t i;
+
+    if (nbytes > sizeof(b))
+        nbytes = sizeof(b);
+    if (getentropy(b, nbytes) != 0)
+        for (i = 0; i < nbytes; i++)
+            b[i] = (uint8_t)rand();
+    out[0] = '\0';
+    for (i = 0; i < nbytes && i * 2 + 2 < out_sz; i++)
+        snprintf(out + i * 2, out_sz - i * 2, "%02x", b[i]);
+}
+
+static int hex_nibble(char c)
+{
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return 10 + c - 'a';
+    if (c >= 'A' && c <= 'F') return 10 + c - 'A';
+    return -1;
+}
+
+static int parse_hex(const char *hex, uint8_t *out, size_t n)
+{
+    size_t i;
+
+    if (!hex || strlen(hex) < n * 2)
+        return -1;
+    for (i = 0; i < n; i++) {
+        int hi = hex_nibble(hex[2 * i]), lo = hex_nibble(hex[2 * i + 1]);
+        if (hi < 0 || lo < 0)
+            return -1;
+        out[i] = (uint8_t)((hi << 4) | lo);
+    }
+    return 0;
+}
+
+static int b64_val(char c)
+{
+    if (c >= 'A' && c <= 'Z') return c - 'A';
+    if (c >= 'a' && c <= 'z') return 26 + c - 'a';
+    if (c >= '0' && c <= '9') return 52 + c - '0';
+    if (c == '+') return 62;
+    if (c == '/') return 63;
+    return -1;
+}
+
+/* RFC 4648 decoding; '=' padding optional. Returns the byte count or -1. */
+static int b64_decode(const char *in, uint8_t *out, size_t cap)
+{
+    uint32_t acc = 0;
+    int bits = 0;
+    size_t o = 0;
+
+    for (; *in && *in != '='; in++) {
+        int v = b64_val(*in);
+        if (v < 0)
+            return -1;
+        acc = (acc << 6) | (uint32_t)v;
+        bits += 6;
+        if (bits >= 8) {
+            bits -= 8;
+            if (o >= cap)
+                return -1;
+            out[o++] = (uint8_t)(acc >> bits);
+        }
+    }
+    return (int)o;
+}
+
+/*
+ * IMS AKA (RFC 3310, TS 33.203): nonce = base64(RAND || AUTN [|| server data]),
+ * AUTN = SQN^AK || AMF || MAC-A. The digest password is RES.
+ */
+static int aka_res(const struct ims_reg_identity *id, const char *nonce,
+                   uint8_t res[8])
+{
+    uint8_t raw[128], k[16], opc[16], sqn[6], amf[2];
+    struct ue_milenage_result r;
+    int len, i;
+
+    len = b64_decode(nonce, raw, sizeof(raw));
+    if (len < 32)
+        return -1;
+    if (parse_hex(id->k, k, 16) || parse_hex(id->opc, opc, 16))
+        return -1;
+    memcpy(amf, raw + 16 + 6, 2);           /* AMF as sent in AUTN */
+    memset(sqn, 0, sizeof(sqn));
+    if (ue_milenage_compute(opc, k, raw, sqn, amf, &r) < 0)
+        return -1;
+    for (i = 0; i < 6; i++)
+        sqn[i] = raw[16 + i] ^ r.ak[i];
+    if (ue_milenage_compute(opc, k, raw, sqn, amf, &r) < 0)
+        return -1;
+    if (memcmp(r.mac_a, raw + 16 + 8, 8) != 0)
+        return -2;                          /* network not authenticated */
+    memcpy(res, r.res, 8);
+    return 0;
+}
+
+static uint64_t backoff_ms(unsigned failures)
+{
+    uint64_t ms = IMS_REG_BACKOFF_BASE_MS;
+
+    while (failures-- > 1 && ms < IMS_REG_BACKOFF_MAX_MS)
+        ms *= 2;
+    return ms > IMS_REG_BACKOFF_MAX_MS ? IMS_REG_BACKOFF_MAX_MS : ms;
+}
+
+static void enter_backoff(struct ims_registration *reg, uint64_t now_ms)
+{
+    reg->failures++;
+    reg->state = IMS_REG_BACKOFF;
+    reg->retry_at_ms = now_ms + backoff_ms(reg->failures);
+    reg->refresh_at_ms = 0;
+    reg->have_challenge = false;
+    reg->n_service_routes = 0;
+}
+
+static void new_binding(struct ims_registration *reg)
+{
+    char rnd[33];
+
+    random_hex(rnd, sizeof(rnd), 12);
+    snprintf(reg->call_id, sizeof(reg->call_id), "%s@virtuallte", rnd);
+    random_hex(reg->from_tag, sizeof(reg->from_tag), 6);
+    reg->cseq = 0;
+    reg->have_challenge = false;
+    reg->nc = 0;
+    reg->auth_rounds = 0;
+}
+
+static void pick_public_uri(struct ims_registration *reg)
+{
+    int i;
+
+    if (!reg->id.impu_configured) {
+        for (i = 0; i < reg->n_pau; i++) {
+            if (!strncasecmp(reg->pau[i], "<sip:", 5)) {
+                snprintf(reg->public_uri, sizeof(reg->public_uri), "%s",
+                         reg->pau[i]);
+                return;
+            }
+        }
+    }
+    snprintf(reg->public_uri, sizeof(reg->public_uri), "<%s>", reg->id.impu);
+}
+
+/* ------------------------------------------------------------------------ */
+/* public API                                                                */
+/* ------------------------------------------------------------------------ */
+
+void ims_reg_identity_from_config(struct ims_reg_identity *id,
+                                  const struct ue_instance_config *cfg)
+{
+    int mnc = cfg->network.mnc[0] ? atoi(cfg->network.mnc) : 0;
+
+    memset(id, 0, sizeof(*id));
+    if (cfg->ims.realm[0])
+        snprintf(id->realm, sizeof(id->realm), "%s", cfg->ims.realm);
+    else
+        snprintf(id->realm, sizeof(id->realm),
+                 "ims.mnc%03d.mcc%03d.3gppnetwork.org",
+                 mnc, atoi(cfg->network.mcc));
+    if (cfg->ims.impi[0])
+        snprintf(id->impi, sizeof(id->impi), "%s", cfg->ims.impi);
+    else
+        snprintf(id->impi, sizeof(id->impi), "%s@%s", cfg->sim.imsi, id->realm);
+    if (cfg->ims.impu[0]) {
+        snprintf(id->impu, sizeof(id->impu), "%s", cfg->ims.impu);
+        id->impu_configured = true;
+    } else {
+        snprintf(id->impu, sizeof(id->impu), "sip:%s@%s", cfg->sim.imsi, id->realm);
+    }
+    snprintf(id->contact_user, sizeof(id->contact_user), "%s", cfg->sim.imsi);
+    snprintf(id->k, sizeof(id->k), "%s", cfg->sim.key);
+    snprintf(id->opc, sizeof(id->opc), "%s", cfg->sim.opc);
+    snprintf(id->amf, sizeof(id->amf), "%s", cfg->sim.amf);
+    id->mmtel = cfg->voice.enabled;
+}
+
+void ims_reg_init(struct ims_registration *reg,
+                  const struct ims_reg_identity *id)
+{
+    memset(reg, 0, sizeof(*reg));
+    reg->id = *id;
+    pick_public_uri(reg);
+}
+
+void ims_reg_reset(struct ims_registration *reg)
+{
+    struct ims_reg_identity id = reg->id;
+
+    ims_reg_init(reg, &id);
+}
+
+enum ims_reg_event ims_reg_start(struct ims_registration *reg,
+                                 const uint8_t local_ip[4],
+                                 uint16_t local_port,
+                                 uint64_t now_ms)
+{
+    (void)now_ms;
+    memcpy(reg->local_ip, local_ip, 4);
+    reg->local_port = local_port;
+    snprintf(reg->contact, sizeof(reg->contact),
+             "<sip:%s@%u.%u.%u.%u:%u>;+g.3gpp.smsip%s",
+             reg->id.contact_user,
+             local_ip[0], local_ip[1], local_ip[2], local_ip[3], local_port,
+             reg->id.mmtel ? k_mmtel_tag : "");
+    new_binding(reg);
+    reg->n_service_routes = 0;
+    reg->requested_expires = IMS_REG_DEFAULT_EXPIRES;
+    reg->state = IMS_REG_REGISTERING;
+    reg->refresh_at_ms = 0;
+    reg->retry_at_ms = 0;
+    return IMS_REG_EV_SEND;
+}
+
+enum ims_reg_event ims_reg_stop(struct ims_registration *reg, uint64_t now_ms)
+{
+    (void)now_ms;
+    switch (reg->state) {
+    case IMS_REG_REGISTERED:
+    case IMS_REG_REFRESHING:
+        reg->state = IMS_REG_DEREGISTERING;
+        reg->requested_expires = 0;
+        reg->auth_rounds = 0;
+        return IMS_REG_EV_SEND;
+    default:
+        reg->state = IMS_REG_IDLE;
+        reg->refresh_at_ms = 0;
+        reg->retry_at_ms = 0;
+        return IMS_REG_EV_NONE;
+    }
+}
+
+static int build_authorization(struct ims_registration *reg, char *out,
+                               size_t cap, const char *uri)
+{
+    const struct ims_sip_challenge *c = &reg->challenge;
+    char response[33], cnonce[17], qop_part[96], opaque_part[160];
+    uint8_t res[8];
+    const char *password;
+    size_t password_len;
+    char nc[9];
+    int rc;
+
+    if (!reg->have_challenge) {
+        /* TS 24.229 §5.1.1.2.1: initial REGISTER without IPsec still carries
+         * the private identity in an empty Authorization header. */
+        snprintf(out, cap,
+                 "Digest username=\"%s\", realm=\"%s\", uri=\"%s\", "
+                 "nonce=\"\", response=\"\"",
+                 reg->id.impi, reg->id.realm, uri);
+        return 0;
+    }
+
+    if (strcasecmp(c->algorithm, "AKAv1-MD5") && strcasecmp(c->algorithm, "MD5")) {
+        LOG_WRN(IMS, "IMS REGISTER: unsupported algorithm %s", c->algorithm);
+        return -1;
+    }
+    /* AKAv1-MD5 is MD5 digest with RES as the password. Plain "MD5" from lab
+     * cores is answered the same way, as the L0 engine did. */
+    rc = aka_res(&reg->id, c->nonce, res);
+    if (rc == -2) {
+        LOG_WRN(IMS, "IMS AKA: MAC mismatch, network not authenticated");
+        return -1;
+    }
+    if (rc < 0) {
+        LOG_WRN(IMS, "IMS AKA: cannot compute RES (nonce or SIM keys)");
+        return -1;
+    }
+    password = (const char *)res;
+    password_len = sizeof(res);
+
+    reg->nc++;
+    snprintf(nc, sizeof(nc), "%08x", reg->nc);
+    random_hex(cnonce, sizeof(cnonce), 8);
+    if (ims_digest_md5_response(response, reg->id.impi, c->realm,
+                                (const uint8_t *)password, password_len,
+                                "REGISTER", uri, c->nonce,
+                                c->qop_auth ? nc : NULL,
+                                c->qop_auth ? cnonce : NULL,
+                                c->qop_auth ? "auth" : NULL) < 0)
+        return -1;
+    if (c->qop_auth)
+        snprintf(qop_part, sizeof(qop_part),
+                 ", qop=auth, nc=%s, cnonce=\"%s\"", nc, cnonce);
+    else
+        qop_part[0] = '\0';
+    if (c->opaque[0])
+        snprintf(opaque_part, sizeof(opaque_part), ", opaque=\"%s\"", c->opaque);
+    else
+        opaque_part[0] = '\0';
+    rc = snprintf(out, cap,
+                  "Digest username=\"%s\", realm=\"%s\", nonce=\"%s\", "
+                  "uri=\"%s\", response=\"%s\", algorithm=%s%s%s",
+                  reg->id.impi, c->realm, c->nonce, uri, response,
+                  c->algorithm, qop_part, opaque_part);
+    return (rc > 0 && (size_t)rc < cap) ? 0 : -1;
+}
+
+int ims_reg_build_request(struct ims_registration *reg,
+                          struct ims_reg_request *out)
+{
+    size_t n = 0;
+
+    if (reg->state != IMS_REG_REGISTERING && reg->state != IMS_REG_REFRESHING &&
+        reg->state != IMS_REG_DEREGISTERING)
+        return -1;
+
+    memset(out, 0, sizeof(*out));
+    snprintf(out->request_uri, sizeof(out->request_uri), "sip:%s", reg->id.realm);
+    snprintf(out->from_to, sizeof(out->from_to), "<%s>", reg->id.impu);
+    snprintf(out->expires, sizeof(out->expires), "%u", reg->requested_expires);
+    snprintf(out->allow, sizeof(out->allow), "%s",
+             reg->id.mmtel ? "INVITE, ACK, CANCEL, BYE, UPDATE, PRACK, MESSAGE, OPTIONS"
+                           : "MESSAGE");
+    if (build_authorization(reg, out->authorization, sizeof(out->authorization),
+                            out->request_uri) != 0)
+        return -1;
+
+    out->headers[n++] = (struct ims_sip_header){ "Authorization", out->authorization };
+    out->headers[n++] = (struct ims_sip_header){ "Expires", out->expires };
+    out->headers[n++] = (struct ims_sip_header){ "Supported", "path" };
+    out->headers[n++] = (struct ims_sip_header){ "Allow", out->allow };
+
+    reg->cseq++;
+    out->req.method = "REGISTER";
+    out->req.request_uri = out->request_uri;
+    out->req.from_uri = out->from_to;
+    out->req.from_tag = reg->from_tag;
+    out->req.to_uri = out->from_to;
+    out->req.contact = reg->contact;
+    out->req.call_id = reg->call_id;
+    out->req.cseq = (int32_t)reg->cseq;
+    out->req.headers = out->headers;
+    out->req.n_headers = n;
+    return 0;
+}
+
+static enum ims_reg_event on_success(struct ims_registration *reg,
+                                     const struct ims_reg_response *rsp,
+                                     uint64_t now_ms)
+{
+    uint32_t exp = rsp->expires ? rsp->expires : reg->requested_expires;
+    uint32_t lead;
+    int i;
+
+    if (reg->state == IMS_REG_DEREGISTERING || exp == 0) {
+        reg->state = IMS_REG_IDLE;
+        reg->refresh_at_ms = 0;
+        reg->n_service_routes = 0;
+        return IMS_REG_EV_DEREGISTERED;
+    }
+
+    reg->granted_expires = exp;
+    /* TS 24.229 §5.1.1.4.1: refresh 600 s before expiry when the lifetime
+     * exceeds 1200 s, otherwise when half of it has elapsed. */
+    lead = exp > 1200 ? 600 : exp / 2;
+    reg->refresh_at_ms = now_ms + (uint64_t)(exp - lead) * 1000u;
+    reg->state = IMS_REG_REGISTERED;
+    reg->failures = 0;
+    reg->auth_rounds = 0;
+    reg->retry_at_ms = 0;
+
+    /* Service-Route replaces the stored route set on every 2xx (§5.1.1.2.1). */
+    reg->n_service_routes = rsp->n_service_routes;
+    for (i = 0; i < rsp->n_service_routes && i < IMS_REG_MAX_ROUTES; i++)
+        snprintf(reg->service_routes[i], IMS_SIP_URI_MAX, "%s",
+                 rsp->service_routes[i]);
+    if (rsp->n_pau > 0) {
+        reg->n_pau = rsp->n_pau;
+        for (i = 0; i < rsp->n_pau && i < IMS_REG_MAX_PAU; i++)
+            snprintf(reg->pau[i], IMS_SIP_URI_MAX, "%s", rsp->pau[i]);
+    }
+    pick_public_uri(reg);
+    return IMS_REG_EV_REGISTERED;
+}
+
+enum ims_reg_event ims_reg_on_response(struct ims_registration *reg,
+                                       const struct ims_reg_response *rsp,
+                                       uint64_t now_ms)
+{
+    bool deregistering = reg->state == IMS_REG_DEREGISTERING;
+
+    if (reg->state != IMS_REG_REGISTERING && reg->state != IMS_REG_REFRESHING &&
+        !deregistering)
+        return IMS_REG_EV_NONE;
+
+    if (rsp->status >= 200 && rsp->status < 300)
+        return on_success(reg, rsp, now_ms);
+
+    if ((rsp->status == 401) && rsp->has_challenge &&
+        ++reg->auth_rounds <= IMS_REG_MAX_AUTH_ROUNDS) {
+        reg->challenge = rsp->challenge;
+        reg->have_challenge = true;
+        reg->nc = 0;
+        return IMS_REG_EV_SEND;
+    }
+
+    if (deregistering) {
+        /* Nothing more to do: the network expires the binding. */
+        reg->state = IMS_REG_IDLE;
+        reg->refresh_at_ms = 0;
+        reg->n_service_routes = 0;
+        return IMS_REG_EV_DEREGISTERED;
+    }
+
+    LOG_WRN(IMS, "IMS REGISTER %s (status %d), retry later",
+            rsp->status ? "rejected" : "unanswered", rsp->status);
+    enter_backoff(reg, now_ms);
+    return IMS_REG_EV_FAILED;
+}
+
+enum ims_reg_event ims_reg_tick(struct ims_registration *reg, uint64_t now_ms)
+{
+    if (reg->state == IMS_REG_REGISTERED && reg->refresh_at_ms &&
+        now_ms >= reg->refresh_at_ms) {
+        reg->state = IMS_REG_REFRESHING;
+        reg->refresh_at_ms = 0;
+        reg->requested_expires = IMS_REG_DEFAULT_EXPIRES;
+        reg->auth_rounds = 0;
+        return IMS_REG_EV_SEND;
+    }
+    if (reg->state == IMS_REG_BACKOFF && now_ms >= reg->retry_at_ms) {
+        unsigned failures = reg->failures;
+        enum ims_reg_event ev = ims_reg_start(reg, reg->local_ip,
+                                              reg->local_port, now_ms);
+        reg->failures = failures;
+        return ev;
+    }
+    return IMS_REG_EV_NONE;
+}
+
+bool ims_reg_next_deadline(const struct ims_registration *reg, uint64_t *ms)
+{
+    if (reg->state == IMS_REG_REGISTERED && reg->refresh_at_ms) {
+        *ms = reg->refresh_at_ms;
+        return true;
+    }
+    if (reg->state == IMS_REG_BACKOFF) {
+        *ms = reg->retry_at_ms;
+        return true;
+    }
+    return false;
+}
+
+bool ims_reg_is_registered(const struct ims_registration *reg)
+{
+    return reg->state == IMS_REG_REGISTERED || reg->state == IMS_REG_REFRESHING;
+}

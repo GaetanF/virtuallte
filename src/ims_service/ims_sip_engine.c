@@ -1,102 +1,99 @@
 /*
- * ims_sip_engine.c -- PJSIP 2.18 endpoint/transport/transaction glue.
+ * ims_sip_engine.c -- PJSIP endpoint, custom transport and transactions.
  *
- * This is the only translation unit in the product tree that includes
- * pjproject headers. Everything above it (ims_service.c) works with plain
- * SIP text and the opaque handles declared in ims_sip_engine.h.
+ * Wire access: there is no socket. The custom pjsip_transport hands complete
+ * IPv4/UDP datagrams to ims_ip_build_udp_ipv4() on the way out, and inbound
+ * datagrams parsed by ims_ip_parse_udp_ipv4() are injected with
+ * pjsip_tpmgr_receive_packet(). The external resolver always answers with the
+ * P-CSCF, so no DNS is ever attempted. This is the transport validated by the
+ * L0 PoC (poc/pjsip/poc.c).
  *
- * Threading model
- * ---------------
- * The IMS service is a singleton owned by the state bridge, so at most one
- * engine is alive at a time; g_engines[] exists only so the PJSIP callbacks
- * can find it again without a user-data pointer. Every entry point is called
- * from the IMS worker thread:
- *
- *   - ims_service_receive_ip() runs on the RLS rx thread and only enqueues;
- *   - the worker drains that queue into ims_sip_engine_rx();
- *   - ims_sip_engine_poll() drives PJSIP's timer heap from the worker loop.
- *
- * PJSIP is therefore never touched from the rx thread and needs no locks.
- *
- * The worker is a raw pthread, though, and pjlib aborts on any call from a
- * thread it does not know about. ims_sip_engine_thread_enter()/leave() wrap
- * its lifetime; see the notes on g_thread_desc below.
- *
- * Logging
- * -------
- * pjlib's default writer goes to stdout with its own timestamp. It is routed
- * through the project logger instead so IMS diagnostics keep one format and
- * one stream, and so the project's level filter applies to them.
- *
- * Wire access
- * -----------
- * There is no real socket. The custom pjsip_transport below hands complete
- * IPv4/UDP datagrams to ims_ip_build_udp_ipv4() on the way out and consumes
- * ims_ip_parse_udp_ipv4() output on the way in, which keeps the existing
- * RLS tx/rx contract (and ims_register_identity_test's capture) intact.
+ * pjsip's transaction layer is a process-wide singleton, so at most one
+ * engine exists at a time (g_engine).
  */
 
 #include <pjlib.h>
+#include <pjlib-util.h>
 #include <pjsip.h>
-#include <pjsip/sip_resolve.h>
-#include <pjsip/sip_transport.h>
-#include <pjsip/sip_util.h>
 
+#include <pthread.h>
+#include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 
 #include "../common/log.h"
-#include "ims_sip_engine.h"
 #include "ims_ip.h"
+#include "ims_sip_engine.h"
+#include "ims_sip_engine_internal.h"
 
-#define IMS_SIP_MAX_PKT   2048
-#define IMS_SIP_MAX_UAC      8
-#define IMS_SIP_MAX_ENG      4
-
-/* Defaults match the IMS service contract; ims_sip_engine_set_addresses()
- * overrides them with the addresses the state bridge actually has. */
-#define IMS_SIP_DEFAULT_LOCAL_PORT  5062
-#define IMS_SIP_DEFAULT_PEER_PORT   5060
+#define IMS_SIP_MAX_PKT  4096
 
 /* ------------------------------------------------------------------------ */
-/* process state                                                             */
+/* pjlib runtime                                                             */
 /* ------------------------------------------------------------------------ */
 
-/* pj_init()/pj_shutdown() are refcounted by our own guard: the engine is
- * created and destroyed repeatedly (ims_shutdown_test does ten cycles) and
- * pj_shutdown() while another endpoint still lives would be fatal. */
-static int g_pj_users;
-
-/*
- * pjlib aborts on any call from a thread it has not registered. The IMS worker
- * is a raw pthread, so it registers itself via ims_sip_engine_thread_enter().
- *
- * pj_thread_desc is 64 longs of storage for the thread record itself, so it
- * must be per-thread: sharing one across threads makes pj_thread_register()
- * fail an internal signature assert. Hence _Thread_local.
- *
- * g_thread_owned records whether *we* registered the thread. pjlib leaves the
- * thread pj_init() was called from registered, and pj_shutdown() does not
- * unregister it, so unregistering blindly would tear down a thread we do not
- * own.
- *
- * Note that pj_thread_is_registered() is only meaningful while pjlib is up:
- * it reads a thread-local slot index that does not exist yet before pj_init()
- * (and reads stale after pj_shutdown()), so it is gated on g_pj_users below.
- */
+static pthread_once_t g_pj_once = PTHREAD_ONCE_INIT;
+static pj_status_t g_pj_status = PJ_EUNKNOWN;
 static _Thread_local pj_thread_desc g_thread_desc;
-static _Thread_local int g_thread_owned;
+static _Thread_local int g_thread_entered;
 
-static struct ims_sip_engine *g_engines[IMS_SIP_MAX_ENG];
+static void pj_log_bridge(int level, const char *data, int len)
+{
+    enum log_level lvl;
 
-/* The external resolver callback carries no user-data pointer, so the peer it
- * must resolve to lives here. The IMS service is a singleton owned by the
- * state bridge, which keeps this unambiguous. */
-static uint8_t g_resolve_ip[4];
-static uint16_t g_resolve_port;
-static int g_resolve_set;
+    while (len > 0 && (data[len - 1] == '\n' || data[len - 1] == '\r'))
+        len--;
+    if (level <= 1)
+        lvl = LOG_LVL_ERROR;
+    else if (level == 2)
+        lvl = LOG_LVL_WARN;
+    else if (level == 3)
+        lvl = LOG_LVL_DEBUG;
+    else
+        lvl = LOG_LVL_TRACE;
+    log_write(LOG_DOM_IMS, lvl, "pj: %.*s", len, data);
+}
+
+static void pj_runtime_init(void)
+{
+    /* Route pjlib logging before pj_init() so its banner goes through the
+     * project logger too. */
+    pj_log_set_log_func(&pj_log_bridge);
+    pj_log_set_decor(PJ_LOG_HAS_SENDER);
+    pj_log_set_level(log_get_domain_level(LOG_DOM_IMS) >= LOG_LVL_TRACE ? 5 : 3);
+    g_pj_status = pj_init();
+    if (g_pj_status != PJ_SUCCESS)
+        return;
+    g_pj_status = pjlib_util_init();
+}
+
+int ims_sip_runtime_thread_enter(void)
+{
+    pj_thread_t *thr = NULL;
+
+    pthread_once(&g_pj_once, pj_runtime_init);
+    if (g_pj_status != PJ_SUCCESS)
+        return -1;
+    if (g_thread_entered++ > 0 || pj_thread_is_registered())
+        return 0;
+    pj_bzero(g_thread_desc, sizeof(g_thread_desc));
+    if (pj_thread_register("ims", g_thread_desc, &thr) != PJ_SUCCESS) {
+        g_thread_entered--;
+        return -1;
+    }
+    return 0;
+}
+
+void ims_sip_runtime_thread_leave(void)
+{
+    /* pjlib has no unregister: the thread record simply dies with the
+     * thread. Only the nesting count is tracked. */
+    if (g_thread_entered > 0)
+        g_thread_entered--;
+}
 
 /* ------------------------------------------------------------------------ */
-/* internal types                                                            */
+/* engine state                                                              */
 /* ------------------------------------------------------------------------ */
 
 struct ims_tp {
@@ -106,162 +103,24 @@ struct ims_tp {
     char peer_str[PJ_INET6_ADDRSTRLEN];
 };
 
-/* Opaque in ims_sip_engine.h; the service holds the pointer only for the
- * duration of the request callback and passes it straight back to
- * ims_sip_engine_respond(). */
 struct ims_sip_uas {
     struct ims_sip_engine *eng;
     pjsip_transaction *tsx;
-    const pjsip_rx_data *rdata;
-    int answered;
+    pjsip_rx_data *rdata;
+    bool answered;
 };
 
-/* One outstanding UAC transaction. The response text is captured when the
- * response arrives and delivered once the transaction layer has settled, so
- * the caller never re-enters PJSIP from inside an rx dispatch. */
-struct ims_uac {
-    int in_use;
-    pjsip_transaction *tsx;
-    char branch[128];
-    void *user_data;
-    ims_sip_engine_resp_cb cb;
-    int got_response;
-    int delivered;
-    int status;
-    char text[IMS_SIP_MAX_PKT];
-    size_t text_len;
-};
+static struct ims_sip_engine *g_engine;
 
-struct ims_sip_engine {
-    pj_caching_pool cp;
-    int cp_init;
-    pjsip_endpoint *endpt;
-    pjsip_tpmgr *tpmgr;
-    pjsip_module mod;
-    pjsip_ext_resolver resolver;
-
-    struct ims_tp tp;
-    int tp_registered;
-
-    uint8_t local_ip[4];
-    uint8_t peer_ip[4];
-    uint16_t local_port;
-    uint16_t peer_port;
-    int addr_set;
-
-    ims_sip_engine_tx_cb tx_cb;
-    void *tx_user;
-    ims_sip_engine_req_cb req_cb;
-    void *req_user;
-
-    struct ims_uac uac[IMS_SIP_MAX_UAC];
-};
-
-static struct ims_sip_engine *engine_by_endpt(pjsip_endpoint *endpt)
+static struct ims_sip_engine *engine_of_mod(const pjsip_module *mod)
 {
-    int i;
-    for (i = 0; i < IMS_SIP_MAX_ENG; ++i) {
-        if (g_engines[i] != NULL && g_engines[i]->endpt == endpt) {
-            return g_engines[i];
-        }
-    }
-    return NULL;
-}
-
-static struct ims_sip_engine *engine_by_transport(pjsip_transport *tp)
-{
-    int i;
-    for (i = 0; i < IMS_SIP_MAX_ENG; ++i) {
-        if (g_engines[i] != NULL && &g_engines[i]->tp.base == tp) {
-            return g_engines[i];
-        }
-    }
+    if (g_engine && mod == &g_engine->mod)
+        return g_engine;
     return NULL;
 }
 
 /* ------------------------------------------------------------------------ */
-/* small helpers                                                             */
-/* ------------------------------------------------------------------------ */
-
-static size_t msg_to_text(const pjsip_msg *msg, char *buf, size_t cap)
-{
-    pj_ssize_t n;
-    if (cap == 0) {
-        return 0;
-    }
-    buf[0] = '\0';
-    n = pjsip_msg_print((pjsip_msg *)msg, buf, (pj_ssize_t)(cap - 1));
-    if (n < 0) {
-        return 0;
-    }
-    if ((size_t)n >= cap) {
-        n = (pj_ssize_t)(cap - 1);
-    }
-    buf[n] = '\0';
-    return (size_t)n;
-}
-
-static void copy_str(const pj_str_t *src, char *dst, size_t cap)
-{
-    size_t n;
-    if (cap == 0) {
-        return;
-    }
-    if (src == NULL || src->ptr == NULL || src->slen <= 0) {
-        dst[0] = '\0';
-        return;
-    }
-    n = (src->slen < (pj_ssize_t)(cap - 1)) ? (size_t)src->slen : cap - 1;
-    memcpy(dst, src->ptr, n);
-    dst[n] = '\0';
-}
-
-static struct ims_uac *uac_find_by_tsx(struct ims_sip_engine *eng,
-                                       const pjsip_transaction *tsx)
-{
-    int i;
-    for (i = 0; i < IMS_SIP_MAX_UAC; ++i) {
-        if (eng->uac[i].in_use && eng->uac[i].tsx == tsx) {
-            return &eng->uac[i];
-        }
-    }
-    return NULL;
-}
-
-static struct ims_uac *uac_find_by_branch(struct ims_sip_engine *eng,
-                                          const pj_str_t *branch)
-{
-    int i;
-    if (branch == NULL || branch->ptr == NULL) {
-        return NULL;
-    }
-    for (i = 0; i < IMS_SIP_MAX_UAC; ++i) {
-        if (!eng->uac[i].in_use) {
-            continue;
-        }
-        if (strlen(eng->uac[i].branch) == (size_t)branch->slen &&
-            memcmp(eng->uac[i].branch, branch->ptr, (size_t)branch->slen) == 0) {
-            return &eng->uac[i];
-        }
-    }
-    return NULL;
-}
-
-static struct ims_uac *uac_alloc(struct ims_sip_engine *eng)
-{
-    int i;
-    for (i = 0; i < IMS_SIP_MAX_UAC; ++i) {
-        if (!eng->uac[i].in_use) {
-            memset(&eng->uac[i], 0, sizeof(eng->uac[i]));
-            eng->uac[i].in_use = 1;
-            return &eng->uac[i];
-        }
-    }
-    return NULL;
-}
-
-/* ------------------------------------------------------------------------ */
-/* external resolver: IP literals and the configured peer only, never DNS    */
+/* resolver: always the P-CSCF, never DNS                                    */
 /* ------------------------------------------------------------------------ */
 
 static void eng_resolve(pjsip_resolver_t *resolver, pj_pool_t *pool,
@@ -269,37 +128,27 @@ static void eng_resolve(pjsip_resolver_t *resolver, pj_pool_t *pool,
                         pjsip_resolver_callback *cb)
 {
     struct pjsip_server_addresses addrs;
-    const uint8_t *ip;
-    uint16_t port;
+    struct ims_sip_engine *eng = g_engine;
 
-    (void)resolver;
-    (void)pool;
-    (void)target;
+    PJ_UNUSED_ARG(resolver);
+    PJ_UNUSED_ARG(pool);
+    PJ_UNUSED_ARG(target);
 
-    /* The target host is irrelevant: VirtualLTE talks to exactly one P-CSCF
-     * whose address the state bridge already knows. */
-    if (!g_resolve_set) {
+    if (!eng || !eng->tp) {
         cb(PJ_EINVALIDOP, token, NULL);
         return;
     }
-
-    ip = g_resolve_ip;
-    port = g_resolve_port;
-
     pj_bzero(&addrs, sizeof(addrs));
     addrs.count = 1;
     addrs.entry[0].type = PJSIP_TRANSPORT_UDP;
-    pj_sockaddr_init(pj_AF_INET(), &addrs.entry[0].addr, NULL, port);
-    memcpy(pj_sockaddr_get_addr(&addrs.entry[0].addr), ip, 4);
+    pj_sockaddr_init(pj_AF_INET(), &addrs.entry[0].addr, NULL, eng->peer_port);
+    memcpy(pj_sockaddr_get_addr(&addrs.entry[0].addr), eng->peer_ip, 4);
     addrs.entry[0].addr_len = (int)pj_sockaddr_get_len(&addrs.entry[0].addr);
-    addrs.entry[0].weight = 0;
-    addrs.entry[0].priority = 0;
-
     cb(PJ_SUCCESS, token, &addrs);
 }
 
 /* ------------------------------------------------------------------------ */
-/* custom UDP transport over the RLS datagram path                           */
+/* custom datagram transport                                                 */
 /* ------------------------------------------------------------------------ */
 
 static pj_status_t tp_send_msg(pjsip_transport *transport,
@@ -311,394 +160,364 @@ static pj_status_t tp_send_msg(pjsip_transport *transport,
 {
     struct ims_tp *tp = (struct ims_tp *)transport;
     struct ims_sip_engine *eng = tp->eng;
-    long payload_len;
-    uint8_t packet[IMS_SIP_MAX_PKT];
+    uint8_t packet[IMS_SIP_MAX_PKT + 64];
+    long payload_len = (long)(tdata->buf.cur - tdata->buf.start);
     int packet_len;
 
-    (void)remote;
-    (void)addr_len;
-    (void)token;
-    (void)callback;
+    PJ_UNUSED_ARG(remote);
+    PJ_UNUSED_ARG(addr_len);
+    PJ_UNUSED_ARG(token);
+    PJ_UNUSED_ARG(callback);
 
-    payload_len = (long)(tdata->buf.cur - tdata->buf.start);
-    if (payload_len <= 0 || payload_len + 64 > (long)sizeof(packet)) {
+    if (payload_len <= 0 || payload_len > IMS_SIP_MAX_PKT)
         return PJ_ETOOBIG;
-    }
-
     packet_len = ims_ip_build_udp_ipv4(packet, sizeof(packet),
                                        eng->local_ip, eng->peer_ip,
                                        eng->local_port, eng->peer_port,
                                        (const uint8_t *)tdata->buf.start,
                                        (size_t)payload_len);
-    if (packet_len <= 0) {
+    if (packet_len <= 0)
         return PJ_EINVAL;
-    }
-
-    if (eng->tx_cb != NULL) {
+    LOG_TRC(IMS, "IMS SIP TX %ld bytes:\n%.*s", payload_len,
+            (int)payload_len, tdata->buf.start);
+    if (eng->tx_cb)
         eng->tx_cb(packet, (size_t)packet_len, eng->tx_user);
-    }
-
-    /* Synchronous send: the datagram is already on the wire, so the
-     * completion callback must not be invoked (it would double-complete the
-     * transaction's transmit data). */
+    /* Synchronous: never invoke the completion callback (PoC finding). */
     return PJ_SUCCESS;
 }
 
 static pj_status_t tp_do_shutdown(pjsip_transport *transport)
 {
-    (void)transport;
+    PJ_UNUSED_ARG(transport);
     return PJ_SUCCESS;
 }
 
 static pj_status_t tp_destroy(pjsip_transport *transport)
 {
-    if (transport->pool != NULL) {
-        pj_pool_release(transport->pool);
-        transport->pool = NULL;
+    struct ims_tp *tp = (struct ims_tp *)transport;
+    pj_pool_t *pool = transport->pool;
+
+    if (tp->eng && tp->eng->tp == tp)
+        tp->eng->tp = NULL;
+    if (transport->lock) {
+        pj_lock_destroy(transport->lock);
+        transport->lock = NULL;
     }
+    if (transport->ref_cnt) {
+        pj_atomic_destroy(transport->ref_cnt);
+        transport->ref_cnt = NULL;
+    }
+    transport->pool = NULL;
+    if (pool)
+        pj_pool_release(pool);
     return PJ_SUCCESS;
 }
 
+static void tp_release(struct ims_sip_engine *eng)
+{
+    struct ims_tp *tp = eng->tp;
+
+    if (!tp)
+        return;
+    eng->tp = NULL;
+    tp->eng = NULL;
+    pjsip_transport_shutdown(&tp->base);
+    pjsip_transport_dec_ref(&tp->base);
+}
+
+static int tp_create(struct ims_sip_engine *eng)
+{
+    pj_pool_t *pool;
+    struct ims_tp *tp;
+    pj_str_t host;
+
+    pool = pjsip_endpt_create_pool(eng->endpt, "ims-tp", 1024, 512);
+    if (!pool)
+        return -1;
+    tp = PJ_POOL_ZALLOC_T(pool, struct ims_tp);
+    tp->eng = eng;
+    tp->base.pool = pool;
+    if (pj_atomic_create(pool, 0, &tp->base.ref_cnt) != PJ_SUCCESS ||
+        pj_lock_create_recursive_mutex(pool, "ims-tp", &tp->base.lock) != PJ_SUCCESS) {
+        pj_pool_release(pool);
+        return -1;
+    }
+    pj_inet_ntop(pj_AF_INET(), eng->local_ip, tp->local_str, sizeof(tp->local_str));
+    pj_inet_ntop(pj_AF_INET(), eng->peer_ip, tp->peer_str, sizeof(tp->peer_str));
+
+    tp->base.key.type = PJSIP_TRANSPORT_UDP;
+    host = pj_str(tp->peer_str);
+    pj_sockaddr_init(pj_AF_INET(), &tp->base.key.rem_addr, &host, eng->peer_port);
+    tp->base.type_name = (char *)"UDP";
+    tp->base.info = (char *)"virtuallte-ims";
+    tp->base.flag = PJSIP_TRANSPORT_DATAGRAM;
+    tp->base.addr_len = (int)sizeof(pj_sockaddr_in);
+    pj_sockaddr_init(pj_AF_INET(), &tp->base.local_addr, NULL, eng->local_port);
+    memcpy(pj_sockaddr_get_addr(&tp->base.local_addr), eng->local_ip, 4);
+    tp->base.dir = PJSIP_TP_DIR_NONE;
+    tp->base.endpt = eng->endpt;
+    tp->base.tpmgr = eng->tpmgr;
+    tp->base.local_name.host = pj_str(tp->local_str);
+    tp->base.local_name.port = eng->local_port;
+    tp->base.remote_name.host = pj_str(tp->peer_str);
+    tp->base.remote_name.port = eng->peer_port;
+    tp->base.send_msg = &tp_send_msg;
+    tp->base.do_shutdown = &tp_do_shutdown;
+    tp->base.destroy = &tp_destroy;
+
+    if (pjsip_transport_register(eng->tpmgr, &tp->base) != PJ_SUCCESS) {
+        tp_destroy(&tp->base);
+        return -1;
+    }
+    pjsip_transport_add_ref(&tp->base);
+    eng->tp = tp;
+    return 0;
+}
+
 /* ------------------------------------------------------------------------ */
-/* PJSIP module callbacks                                                    */
+/* UAC bookkeeping                                                           */
+/* ------------------------------------------------------------------------ */
+
+static struct ims_uac *uac_find(struct ims_sip_engine *eng,
+                                const pjsip_transaction *tsx)
+{
+    int i;
+
+    for (i = 0; i < IMS_SIP_MAX_UAC; i++)
+        if (eng->uac[i].in_use && eng->uac[i].tsx == tsx)
+            return &eng->uac[i];
+    return NULL;
+}
+
+static struct ims_uac *uac_alloc(struct ims_sip_engine *eng)
+{
+    int i;
+
+    for (i = 0; i < IMS_SIP_MAX_UAC; i++) {
+        if (!eng->uac[i].in_use) {
+            memset(&eng->uac[i], 0, sizeof(eng->uac[i]));
+            eng->uac[i].in_use = true;
+            return &eng->uac[i];
+        }
+    }
+    return NULL;
+}
+
+static void uac_deliver(struct ims_uac *slot, int status, pjsip_msg *msg)
+{
+    struct ims_sip_msg view;
+    ims_sip_engine_resp_cb cb = slot->cb;
+    void *ud = slot->user_data;
+
+    slot->done = true;
+    if (!cb)
+        return;
+    view.msg = msg;
+    cb(ud, status, msg ? &view : NULL);
+}
+
+/* ------------------------------------------------------------------------ */
+/* module callbacks                                                          */
 /* ------------------------------------------------------------------------ */
 
 static void on_tsx_state(pjsip_transaction *tsx, pjsip_event *event)
 {
-    struct ims_sip_engine *eng;
+    struct ims_sip_engine *eng = engine_of_mod(tsx->tsx_user);
     struct ims_uac *slot;
 
-    (void)event;
-
-    eng = engine_by_endpt(tsx->endpt);
-    if (eng == NULL || tsx->role != PJSIP_ROLE_UAC) {
+    if (!eng || tsx->role != PJSIP_ROLE_UAC)
         return;
-    }
-    slot = uac_find_by_tsx(eng, tsx);
-    if (slot == NULL) {
+    slot = uac_find(eng, tsx);
+    if (!slot)
         return;
+
+    if (!slot->done && tsx->status_code >= 200 &&
+        event->type == PJSIP_EVENT_TSX_STATE &&
+        event->body.tsx_state.type == PJSIP_EVENT_RX_MSG) {
+        pjsip_rx_data *rdata = event->body.tsx_state.src.rdata;
+        uac_deliver(slot, rdata->msg_info.msg->line.status.code,
+                    rdata->msg_info.msg);
     }
-
-    if (tsx->state == PJSIP_TSX_STATE_COMPLETED && !slot->delivered) {
-        slot->delivered = 1;
-        if (slot->got_response && slot->cb != NULL) {
-            slot->cb(slot->user_data, slot->status,
-                     (const uint8_t *)slot->text, slot->text_len);
-        }
-    } else if (tsx->state == PJSIP_TSX_STATE_TERMINATED) {
-        if (!slot->delivered) {
-            slot->delivered = 1;
-            if (slot->cb != NULL) {
-                /* No final response ever arrived (timeout or transport
-                 * error): status 0 with a NULL message. */
-                slot->cb(slot->user_data, 0, NULL, 0);
-            }
-        }
-        slot->in_use = 0;
+    if (tsx->state == PJSIP_TSX_STATE_TERMINATED ||
+        tsx->state == PJSIP_TSX_STATE_DESTROYED) {
+        if (!slot->done)
+            uac_deliver(slot, 0, NULL);
+        slot->in_use = false;
+        slot->tsx = NULL;
     }
-}
-
-static pj_bool_t on_rx_response(pjsip_rx_data *rdata)
-{
-    struct ims_sip_engine *eng;
-    struct ims_uac *slot;
-    pjsip_via_hdr *via;
-
-    eng = engine_by_transport(rdata->tp_info.transport);
-    if (eng == NULL) {
-        return PJ_FALSE;
-    }
-
-    via = (pjsip_via_hdr *)pjsip_msg_find_hdr(rdata->msg_info.msg,
-                                              PJSIP_H_VIA, NULL);
-    if (via == NULL) {
-        return PJ_FALSE;
-    }
-
-    slot = uac_find_by_branch(eng, &via->branch_param);
-    if (slot == NULL || slot->got_response) {
-        /* Not one of ours, or a retransmission: let the transaction layer
-         * match it as usual. */
-        return PJ_FALSE;
-    }
-
-    slot->got_response = 1;
-    slot->status = rdata->msg_info.msg->line.status.code;
-    slot->text_len = msg_to_text(rdata->msg_info.msg, slot->text,
-                                 sizeof(slot->text));
-    return PJ_FALSE;
 }
 
 static pj_bool_t on_rx_request(pjsip_rx_data *rdata)
 {
-    struct ims_sip_engine *eng;
+    struct ims_sip_engine *eng = g_engine;
     struct ims_sip_uas uas;
+    struct ims_sip_msg view;
     pjsip_transaction *tsx = NULL;
-    pj_status_t status;
 
-    eng = engine_by_transport(rdata->tp_info.transport);
-    if (eng == NULL || eng->req_cb == NULL) {
+    if (!eng || rdata->msg_info.msg->line.req.method.id == PJSIP_ACK_METHOD)
         return PJ_FALSE;
+    if (!eng->req_cb) {
+        pjsip_endpt_respond_stateless(eng->endpt, rdata, 501, NULL, NULL, NULL);
+        return PJ_TRUE;
     }
-
-    status = pjsip_tsx_create_uas(&eng->mod, rdata, &tsx);
-    if (status != PJ_SUCCESS || tsx == NULL) {
+    if (pjsip_tsx_create_uas(&eng->mod, rdata, &tsx) != PJ_SUCCESS || !tsx) {
         pjsip_endpt_respond_stateless(eng->endpt, rdata, 500, NULL, NULL, NULL);
         return PJ_TRUE;
     }
-
-    /* The transaction layer cannot derive a return path from a request that
-     * arrived on a transport we injected by hand, so seed it from the packet. */
-    if (tsx->addr_len == 0) {
-        memcpy(&tsx->addr, &rdata->pkt_info.src_addr,
-               rdata->pkt_info.src_addr_len);
-        tsx->addr_len = rdata->pkt_info.src_addr_len;
-    }
-    if (tsx->transport == NULL) {
-        pjsip_tpselector sel;
-        pj_bzero(&sel, sizeof(sel));
-        sel.type = PJSIP_TPSELECTOR_TRANSPORT;
-        sel.u.transport = &eng->tp.base;
-        pjsip_tsx_set_transport(tsx, &sel);
-    }
-
     pjsip_tsx_recv_msg(tsx, rdata);
 
     memset(&uas, 0, sizeof(uas));
+    uas.eng = eng;
     uas.tsx = tsx;
     uas.rdata = rdata;
-    uas.eng = eng;
-
-    {
-        char buf[IMS_SIP_MAX_PKT];
-        size_t len = msg_to_text(rdata->msg_info.msg, buf, sizeof(buf));
-        eng->req_cb(eng->req_user, &uas, (const uint8_t *)buf, len);
-    }
-
-    if (!uas.answered) {
-        /* The caller declined to answer; fail the transaction instead of
-         * letting the network retransmit into a dead endpoint. */
-        pjsip_tsx_terminate(tsx, 503);
-    }
+    view.msg = rdata->msg_info.msg;
+    eng->req_cb(eng->req_user, &uas, &view);
+    if (!uas.answered)
+        (void)ims_sip_engine_respond(eng, &uas, 500, NULL, 0);
     return PJ_TRUE;
 }
 
 /* ------------------------------------------------------------------------ */
-/* public API                                                                */
+/* lifecycle                                                                 */
 /* ------------------------------------------------------------------------ */
 
 int ims_sip_engine_create(struct ims_sip_engine **out)
 {
     struct ims_sip_engine *eng;
-    pj_status_t status;
-    int i;
 
-    if (out == NULL) {
+    if (!out)
         return -1;
-    }
     *out = NULL;
+    if (g_engine || ims_sip_runtime_thread_enter() != 0)
+        return -1;
 
-    for (i = 0; i < IMS_SIP_MAX_ENG; ++i) {
-        if (g_engines[i] == NULL) {
-            break;
-        }
-    }
-    if (i == IMS_SIP_MAX_ENG) {
+    eng = calloc(1, sizeof(*eng));
+    if (!eng) {
+        ims_sip_runtime_thread_leave();
         return -1;
     }
-
-    if (g_pj_users++ == 0) {
-        pj_init();
-    }
-
-    eng = (struct ims_sip_engine *)calloc(1, sizeof(*eng));
-    if (eng == NULL) {
-        if (--g_pj_users == 0) {
-            pj_shutdown();
-        }
-        return -1;
-    }
-
-    eng->local_port = IMS_SIP_DEFAULT_LOCAL_PORT;
-    eng->peer_port = IMS_SIP_DEFAULT_PEER_PORT;
-
     pj_caching_pool_init(&eng->cp, &pj_pool_factory_default_policy, 0);
-    eng->cp_init = 1;
-
-    status = pjsip_endpt_create(&eng->cp.factory, "virtuallte", &eng->endpt);
-    if (status != PJ_SUCCESS || eng->endpt == NULL) {
-        free(eng);
-        if (--g_pj_users == 0) {
-            pj_shutdown();
-        }
-        return -1;
-    }
+    eng->cp_init = true;
+    if (pjsip_endpt_create(&eng->cp.factory, "virtuallte", &eng->endpt) != PJ_SUCCESS)
+        goto fail;
     eng->tpmgr = pjsip_endpt_get_tpmgr(eng->endpt);
 
-    memset(&eng->mod, 0, sizeof(eng->mod));
-    eng->mod.name = pj_str((char *)"virtuallte");
+    /* No TCP on the internal path: never switch transport on large requests
+     * (an INVITE with SDP easily exceeds the UDP threshold). */
+    pjsip_cfg()->endpt.disable_tcp_switch = PJ_TRUE;
+
+    if (pjsip_tsx_layer_init_module(eng->endpt) != PJ_SUCCESS)
+        goto fail;
+
+    eng->mod.name = pj_str((char *)"virtuallte-ims");
     eng->mod.id = -1;
     eng->mod.priority = PJSIP_MOD_PRIORITY_APPLICATION;
     eng->mod.on_rx_request = &on_rx_request;
-    eng->mod.on_rx_response = &on_rx_response;
     eng->mod.on_tsx_state = &on_tsx_state;
-    if (pjsip_endpt_register_module(eng->endpt, &eng->mod) != PJ_SUCCESS) {
-        pjsip_endpt_destroy(eng->endpt);
-        eng->endpt = NULL;
-        free(eng);
-        if (--g_pj_users == 0) {
-            pj_shutdown();
-        }
-        return -1;
-    }
+    if (pjsip_endpt_register_module(eng->endpt, &eng->mod) != PJ_SUCCESS)
+        goto fail;
 
-    /* The transaction layer is a process-wide singleton; registering it per
-     * endpoint is safe and returns PJ_SUCCESS on every cycle. */
-    pjsip_tsx_layer_init_module(eng->endpt);
-
-    /* Mandatory: without an external resolver pjsip_tsx_send_msg() fails
-     * with PJ_ERESOLVE (70018) because there is no DNS here. */
-    memset(&eng->resolver, 0, sizeof(eng->resolver));
     eng->resolver.resolve = &eng_resolve;
     pjsip_endpt_set_ext_resolver(eng->endpt, &eng->resolver);
 
-    memset(&eng->tp, 0, sizeof(eng->tp));
-    eng->tp.eng = eng;
-
-    g_engines[i] = eng;
+    g_engine = eng;
     *out = eng;
     return 0;
+
+fail:
+    if (eng->endpt)
+        pjsip_endpt_destroy(eng->endpt);
+    pj_caching_pool_destroy(&eng->cp);
+    free(eng);
+    ims_sip_runtime_thread_leave();
+    return -1;
+}
+
+void ims_sip_engine_cancel_all(struct ims_sip_engine *eng)
+{
+    int i;
+
+    if (!eng)
+        return;
+    for (i = 0; i < IMS_SIP_MAX_UAC; i++) {
+        if (eng->uac[i].in_use) {
+            eng->uac[i].cb = NULL;
+            eng->uac[i].done = true;
+            if (eng->uac[i].tsx)
+                pjsip_tsx_terminate(eng->uac[i].tsx, PJSIP_SC_REQUEST_TERMINATED);
+            eng->uac[i].in_use = false;
+            eng->uac[i].tsx = NULL;
+        }
+    }
+}
+
+int ims_sip_engine_pending(const struct ims_sip_engine *eng)
+{
+    int i, n = 0;
+
+    if (!eng)
+        return 0;
+    for (i = 0; i < IMS_SIP_MAX_UAC; i++)
+        if (eng->uac[i].in_use && !eng->uac[i].done)
+            n++;
+    return n;
 }
 
 void ims_sip_engine_destroy(struct ims_sip_engine *eng)
 {
-    int i;
-
-    if (eng == NULL) {
+    if (!eng)
         return;
-    }
-
-    for (i = 0; i < IMS_SIP_MAX_UAC; ++i) {
-        if (eng->uac[i].in_use && eng->uac[i].tsx != NULL) {
-            pjsip_tsx_terminate(eng->uac[i].tsx, 500);
-            eng->uac[i].in_use = 0;
-        }
-    }
-
-    if (eng->tp_registered) {
-        pjsip_transport_shutdown(&eng->tp.base);
-        pjsip_transport_dec_ref(&eng->tp.base);
-        eng->tp_registered = 0;
-    }
-
-    if (eng->endpt != NULL) {
-        /* Let retransmission and timeout timers drain before the endpoint
-         * goes away, otherwise pjsip_endpt_destroy() trips an assert. */
+    ims_sip_engine_cancel_all(eng);
+    if (eng->endpt) {
         int n;
-        for (n = 0; n < 20; ++n) {
-            pj_timer_heap_poll(pjsip_endpt_get_timer_heap(eng->endpt), NULL);
-        }
+        /* Let terminated transactions release before the endpoint goes. */
+        for (n = 0; n < 4; n++)
+            pjsip_endpt_handle_events(eng->endpt, &(pj_time_val){0, 0});
+        tp_release(eng);
         pjsip_endpt_destroy(eng->endpt);
         eng->endpt = NULL;
     }
-
-    if (eng->cp_init) {
+    if (eng->cp_init)
         pj_caching_pool_destroy(&eng->cp);
-        eng->cp_init = 0;
-    }
-
-    for (i = 0; i < IMS_SIP_MAX_ENG; ++i) {
-        if (g_engines[i] == eng) {
-            g_engines[i] = NULL;
-            break;
-        }
-    }
-
+    if (g_engine == eng)
+        g_engine = NULL;
     free(eng);
-
-    if (g_pj_users > 0 && --g_pj_users == 0) {
-        pj_shutdown();
-    }
+    ims_sip_runtime_thread_leave();
 }
 
-void ims_sip_engine_set_addresses(struct ims_sip_engine *eng,
-                                  const uint8_t local_ipv4[4],
-                                  uint16_t local_port,
-                                  const uint8_t peer_ipv4[4],
-                                  uint16_t peer_port)
+int ims_sip_engine_set_addresses(struct ims_sip_engine *eng,
+                                 const uint8_t local_ipv4[4],
+                                 uint16_t local_port,
+                                 const uint8_t peer_ipv4[4],
+                                 uint16_t peer_port)
 {
-    struct ims_tp *tp;
+    if (!eng || !local_ipv4 || !peer_ipv4)
+        return -1;
+    if (eng->tp && !memcmp(eng->local_ip, local_ipv4, 4) &&
+        !memcmp(eng->peer_ip, peer_ipv4, 4) &&
+        eng->local_port == local_port && eng->peer_port == peer_port)
+        return 0;
 
-    if (eng == NULL || local_ipv4 == NULL || peer_ipv4 == NULL) {
-        return;
-    }
-
+    /* Outstanding transactions belong to the old binding. */
+    ims_sip_engine_cancel_all(eng);
+    tp_release(eng);
     memcpy(eng->local_ip, local_ipv4, 4);
     memcpy(eng->peer_ip, peer_ipv4, 4);
     eng->local_port = local_port;
     eng->peer_port = peer_port;
-    eng->addr_set = 1;
+    return tp_create(eng);
+}
 
-    /* The resolver callback has no user data, so publish the peer here. */
-    memcpy(g_resolve_ip, peer_ipv4, 4);
-    g_resolve_port = peer_port;
-    g_resolve_set = 1;
-
-    if (eng->tp_registered) {
-        return;
-    }
-
-    tp = &eng->tp;
-    pj_inet_ntop(pj_AF_INET(), eng->local_ip, tp->local_str,
-                 sizeof(tp->local_str));
-    pj_inet_ntop(pj_AF_INET(), eng->peer_ip, tp->peer_str,
-                 sizeof(tp->peer_str));
-
-    tp->base.pool = pjsip_endpt_create_pool(eng->endpt, "ims-tp", 1024, 512);
-    if (tp->base.pool == NULL) {
-        return;
-    }
-    pj_atomic_create(tp->base.pool, 0, &tp->base.ref_cnt);
-    pj_lock_create_recursive_mutex(tp->base.pool, "ims-tp", &tp->base.lock);
-
-    tp->base.key.type = PJSIP_TRANSPORT_UDP;
-    {
-        pj_str_t host = pj_str(tp->peer_str);
-        pj_sockaddr_init(pj_AF_INET(), &tp->base.key.rem_addr, &host,
-                         (pj_uint16_t)eng->peer_port);
-    }
-    tp->base.type_name = "UDP";
-    tp->base.info = "virtuallte";
-    tp->base.flag = PJSIP_TRANSPORT_DATAGRAM;
-    tp->base.addr_len = (int)sizeof(pj_sockaddr_in);
-    tp->base.dir = PJSIP_TP_DIR_NONE;
-    tp->base.endpt = eng->endpt;
-    tp->base.tpmgr = eng->tpmgr;
-
-    tp->base.local_name.host.ptr = tp->local_str;
-    tp->base.local_name.host.slen = (pj_ssize_t)strlen(tp->local_str);
-    tp->base.local_name.port = (pj_uint16_t)eng->local_port;
-    tp->base.remote_name.host.ptr = tp->peer_str;
-    tp->base.remote_name.host.slen = (pj_ssize_t)strlen(tp->peer_str);
-    tp->base.remote_name.port = (pj_uint16_t)eng->peer_port;
-
-    tp->base.send_msg = &tp_send_msg;
-    tp->base.do_shutdown = &tp_do_shutdown;
-    tp->base.destroy = &tp_destroy;
-
-    if (pjsip_transport_register(eng->tpmgr, &tp->base) == PJ_SUCCESS) {
-        pjsip_transport_add_ref(&tp->base);
-        eng->tp_registered = 1;
-    }
+bool ims_sip_engine_ready(const struct ims_sip_engine *eng)
+{
+    return eng && eng->tp;
 }
 
 void ims_sip_engine_set_tx_callback(struct ims_sip_engine *eng,
-                                    ims_sip_engine_tx_cb cb,
-                                    void *user_data)
+                                    ims_sip_engine_tx_cb cb, void *user_data)
 {
-    if (eng == NULL) {
+    if (!eng)
         return;
-    }
     eng->tx_cb = cb;
     eng->tx_user = user_data;
 }
@@ -707,195 +526,187 @@ void ims_sip_engine_set_request_callback(struct ims_sip_engine *eng,
                                          ims_sip_engine_req_cb cb,
                                          void *user_data)
 {
-    if (eng == NULL) {
+    if (!eng)
         return;
-    }
     eng->req_cb = cb;
     eng->req_user = user_data;
 }
 
-int ims_sip_engine_send(struct ims_sip_engine *eng,
-                        const struct ims_sip_request *req,
-                        void *user_data,
-                        ims_sip_engine_resp_cb cb)
+/* ------------------------------------------------------------------------ */
+/* request construction                                                      */
+/* ------------------------------------------------------------------------ */
+
+pjsip_hdr *ims_sip_parse_hdr(pj_pool_t *pool, const char *name,
+                             const char *value)
 {
-    struct ims_uac *slot;
-    pjsip_tx_data *tdata = NULL;
-    pjsip_transaction *uac = NULL;
-    pjsip_method method;
-    pj_str_t target, from, to, contact;
-    pj_status_t status;
+    pj_str_t hname = pj_str((char *)name);
+    size_t len = strlen(value);
+    char *buf = pj_pool_alloc(pool, len + 1);
+
+    memcpy(buf, value, len + 1);
+    return (pjsip_hdr *)pjsip_parse_hdr(pool, &hname, buf, len, NULL);
+}
+
+int ims_sip_add_headers(pjsip_tx_data *tdata,
+                        const struct ims_sip_header *headers, size_t n)
+{
     size_t i;
 
-    if (eng == NULL || req == NULL || req->method == NULL ||
-        req->request_uri == NULL || !eng->tp_registered) {
-        return -1;
-    }
-
-    slot = uac_alloc(eng);
-    if (slot == NULL) {
-        return -1;
-    }
-
-    if (strcmp(req->method, "REGISTER") == 0) {
-        method = pjsip_register_method;
-    } else {
-        pj_str_t name = pj_str((char *)req->method);
-        pjsip_method_init_np(&method, &name);
-    }
-
-    target.slen = 0; target.ptr = NULL;
-    from.slen = 0; from.ptr = NULL;
-    to.slen = 0; to.ptr = NULL;
-    contact.slen = 0; contact.ptr = NULL;
-
-    if (req->request_uri != NULL) {
-        target = pj_str((char *)req->request_uri);
-    }
-    if (req->from_uri != NULL) {
-        from = pj_str((char *)req->from_uri);
-    }
-    if (req->to_uri != NULL) {
-        to = pj_str((char *)req->to_uri);
-    }
-    if (req->contact_uri != NULL) {
-        contact = pj_str((char *)req->contact_uri);
-    }
-
-    /* The body is attached explicitly below rather than through
-     * pjsip_endpt_create_request()'s "text" argument, because that argument
-     * hard-codes "text/plain" and an IMS MESSAGE must carry
-     * "application/vnd.3gpp.sms". */
-    status = pjsip_endpt_create_request(eng->endpt, &method,
-                                        req->request_uri ? &target : NULL,
-                                        req->from_uri ? &from : NULL,
-                                        req->to_uri ? &to : NULL,
-                                        req->contact_uri ? &contact : NULL,
-                                        NULL, -1, NULL, &tdata);
-    if (status != PJ_SUCCESS || tdata == NULL) {
-        slot->in_use = 0;
-        return -1;
-    }
-
-    if (req->body != NULL && req->body_len > 0) {
-        pj_str_t ctype = pj_str((char *)(req->content_type ?
-                                             req->content_type :
-                                             "application/vnd.3gpp.sms"));
-        pj_str_t btext;
-        pjsip_msg_body *body;
-        char *slash = strchr((const char *)ctype.ptr, '/');
-        pj_str_t type = ctype, subtype;
-        if (slash != NULL) {
-            type.slen = (pj_ssize_t)(slash - ctype.ptr);
-            subtype.ptr = slash + 1;
-            subtype.slen = ctype.slen - type.slen - 1;
-        } else {
-            subtype = pj_str((char *)"plain");
-        }
-        btext.ptr = (char *)req->body;
-        btext.slen = (pj_ssize_t)req->body_len;
-        body = pjsip_msg_body_create(tdata->pool, &type, &subtype, &btext);
-        if (body == NULL) {
-            pjsip_tx_data_dec_ref(tdata);
-            slot->in_use = 0;
-            return -1;
-        }
-        tdata->msg->body = body;
-    }
-
-    if (req->from_tag != NULL) {
-        /* pjsip_endpt_create_request() generates a From tag; override it so
-         * the caller can keep a stable tag across REGISTER retries. */
-        pjsip_from_hdr *fh = PJSIP_MSG_FROM_HDR(tdata->msg);
-        if (fh != NULL) {
-            fh->tag = pj_str((char *)req->from_tag);
-        }
-    }
-
-    for (i = 0; i < req->n_headers && req->headers != NULL; ++i) {
+    for (i = 0; i < n && headers; i++) {
         pj_str_t name, value;
-        pjsip_generic_string_hdr *hdr;
-        if (req->headers[i].name == NULL || req->headers[i].value == NULL) {
+        pjsip_generic_string_hdr *h;
+
+        if (!headers[i].name || !headers[i].value)
             continue;
-        }
-        name = pj_str((char *)req->headers[i].name);
-        value = pj_str((char *)req->headers[i].value);
-        hdr = pjsip_generic_string_hdr_create(tdata->pool, &name, &value);
-        if (hdr != NULL) {
-            pjsip_msg_add_hdr(tdata->msg, (pjsip_hdr *)hdr);
-        }
+        name = pj_str((char *)headers[i].name);
+        value = pj_str((char *)headers[i].value);
+        h = pjsip_generic_string_hdr_create(tdata->pool, &name, &value);
+        if (!h)
+            return -1;
+        pjsip_msg_add_hdr(tdata->msg, (pjsip_hdr *)h);
     }
+    return 0;
+}
 
-    status = pjsip_tsx_create_uac(&eng->mod, tdata, &uac);
-    if (status != PJ_SUCCESS || uac == NULL) {
+int ims_sip_add_routes(pjsip_tx_data *tdata, const char *const *routes,
+                       size_t n)
+{
+    size_t i;
+
+    for (i = 0; i < n && routes; i++) {
+        pjsip_hdr *nodes[16];
+        pjsip_hdr *first = ims_sip_parse_hdr(tdata->pool, "Route", routes[i]);
+        pjsip_hdr *p = first;
+        int k = 0, j;
+
+        if (!first)
+            return -1;
+        /* A comma list parses into a circular chain headed by `first`;
+         * collect it before add_hdr relinks the nodes. */
+        do {
+            nodes[k++] = p;
+            p = p->next;
+        } while (p != first && k < 16);
+        for (j = 0; j < k; j++)
+            pjsip_msg_add_hdr(tdata->msg, nodes[j]);
+    }
+    return 0;
+}
+
+int ims_sip_set_body(pjsip_tx_data *tdata, const char *content_type,
+                     const uint8_t *body, size_t body_len)
+{
+    pj_str_t type, subtype, text;
+    const char *slash;
+
+    if (!body || body_len == 0)
+        return 0;
+    if (!content_type)
+        return -1;
+    slash = strchr(content_type, '/');
+    if (!slash)
+        return -1;
+    type.ptr = (char *)content_type;
+    type.slen = slash - content_type;
+    subtype = pj_str((char *)slash + 1);
+    text.ptr = (char *)body;
+    text.slen = (pj_ssize_t)body_len;
+    tdata->msg->body = pjsip_msg_body_create(tdata->pool, &type, &subtype, &text);
+    return tdata->msg->body ? 0 : -1;
+}
+
+int ims_sip_engine_send(struct ims_sip_engine *eng,
+                        const struct ims_sip_request *req,
+                        ims_sip_engine_resp_cb cb,
+                        void *user_data)
+{
+    pjsip_tx_data *tdata = NULL;
+    pjsip_transaction *tsx = NULL;
+    pjsip_method method;
+    pj_str_t target, from, to, contact, call_id, mname;
+    struct ims_uac *slot;
+
+    if (!eng || !eng->tp || !req || !req->method || !req->request_uri ||
+        !req->from_uri || !req->to_uri)
+        return -1;
+    slot = uac_alloc(eng);
+    if (!slot)
+        return -1;
+
+    mname = pj_str((char *)req->method);
+    pjsip_method_init_np(&method, &mname);
+    target = pj_str((char *)req->request_uri);
+    from = pj_str((char *)req->from_uri);
+    to = pj_str((char *)req->to_uri);
+    contact = pj_str((char *)(req->contact ? req->contact : ""));
+    call_id = pj_str((char *)(req->call_id ? req->call_id : ""));
+
+    if (pjsip_endpt_create_request(eng->endpt, &method, &target, &from, &to,
+                                   req->contact ? &contact : NULL,
+                                   req->call_id ? &call_id : NULL,
+                                   req->cseq >= 0 ? req->cseq : -1,
+                                   NULL, &tdata) != PJ_SUCCESS || !tdata) {
+        LOG_WRN(IMS, "IMS SIP %s: request construction failed", req->method);
+        slot->in_use = false;
+        return -1;
+    }
+    if (req->from_tag) {
+        pjsip_from_hdr *fh = PJSIP_MSG_FROM_HDR(tdata->msg);
+        pj_strdup2(tdata->pool, &fh->tag, req->from_tag);
+    }
+    if (ims_sip_add_routes(tdata, req->routes, req->n_routes) != 0 ||
+        ims_sip_add_headers(tdata, req->headers, req->n_headers) != 0 ||
+        ims_sip_set_body(tdata, req->content_type, req->body, req->body_len) != 0) {
+        LOG_WRN(IMS, "IMS SIP %s: header/body construction failed", req->method);
         pjsip_tx_data_dec_ref(tdata);
-        slot->in_use = 0;
+        slot->in_use = false;
         return -1;
     }
-
-    slot->tsx = uac;
-    slot->user_data = user_data;
+    if (pjsip_tsx_create_uac(&eng->mod, tdata, &tsx) != PJ_SUCCESS || !tsx) {
+        pjsip_tx_data_dec_ref(tdata);
+        slot->in_use = false;
+        return -1;
+    }
+    slot->tsx = tsx;
     slot->cb = cb;
-    copy_str(&uac->branch, slot->branch, sizeof(slot->branch));
-
-    status = pjsip_tsx_send_msg(uac, tdata);
-    if (status != PJ_SUCCESS) {
-        pjsip_tsx_terminate(uac, 500);
-        slot->tsx = NULL;
-        slot->in_use = 0;
+    slot->user_data = user_data;
+    if (pjsip_tsx_send_msg(tsx, tdata) != PJ_SUCCESS) {
+        /* The transaction owns tdata now; terminating it reports nothing
+         * because the slot is cleared first. */
+        slot->cb = NULL;
+        slot->done = true;
+        pjsip_tsx_terminate(tsx, PJSIP_SC_INTERNAL_SERVER_ERROR);
+        slot->in_use = false;
         return -1;
     }
-
     return 0;
 }
 
 int ims_sip_engine_respond(struct ims_sip_engine *eng,
                            struct ims_sip_uas *uas,
-                           int status_code,
+                           int status,
                            const struct ims_sip_header *headers,
                            size_t n_headers)
 {
     pjsip_tx_data *tdata = NULL;
-    pj_status_t status;
-    size_t i;
 
-    if (eng == NULL || uas == NULL || uas->tsx == NULL || uas->rdata == NULL) {
+    if (!eng || !uas || !uas->tsx || !uas->rdata || uas->answered)
         return -1;
-    }
-
-    status = pjsip_endpt_create_response(eng->endpt, uas->rdata, status_code,
-                                         NULL, &tdata);
-    if (status != PJ_SUCCESS || tdata == NULL) {
+    if (pjsip_endpt_create_response(eng->endpt, uas->rdata, status, NULL,
+                                    &tdata) != PJ_SUCCESS || !tdata)
         return -1;
-    }
-
-    /* pjsip_endpt_create_response() copies only the routing headers (Via,
-     * Record-Route, Call-ID, From, To, CSeq) and appends its own
-     * "Content-Length: 0"; a 200 OK to an IMS MESSAGE carries no body, so
-     * there is nothing else to sanitize here. */
-    for (i = 0; i < n_headers && headers != NULL; ++i) {
-        pj_str_t name, value;
-        pjsip_generic_string_hdr *hdr;
-        if (headers[i].name == NULL || headers[i].value == NULL) {
-            continue;
-        }
-        name = pj_str((char *)headers[i].name);
-        value = pj_str((char *)headers[i].value);
-        hdr = pjsip_generic_string_hdr_create(tdata->pool, &name, &value);
-        if (hdr != NULL) {
-            pjsip_msg_add_hdr(tdata->msg, (pjsip_hdr *)hdr);
-        }
-    }
-
-    status = pjsip_tsx_send_msg(uas->tsx, tdata);
-    if (status != PJ_SUCCESS) {
+    if (ims_sip_add_headers(tdata, headers, n_headers) != 0 ||
+        pjsip_tsx_send_msg(uas->tsx, tdata) != PJ_SUCCESS) {
         pjsip_tx_data_dec_ref(tdata);
         return -1;
     }
-
-    uas->answered = 1;
+    uas->answered = true;
     return 0;
 }
+
+/* ------------------------------------------------------------------------ */
+/* inbound                                                                   */
+/* ------------------------------------------------------------------------ */
 
 int ims_sip_engine_rx(struct ims_sip_engine *eng,
                       const uint8_t *packet,
@@ -907,63 +718,261 @@ int ims_sip_engine_rx(struct ims_sip_engine *eng,
     char ip_str[PJ_INET6_ADDRSTRLEN];
     pj_str_t host;
 
-    if (eng == NULL || packet == NULL || !eng->tp_registered) {
+    if (!eng || !eng->tp || !packet)
         return -1;
-    }
-    if (ims_ip_parse_udp_ipv4(packet, packet_len, &udp) != 0) {
+    if (ims_ip_parse_udp_ipv4(packet, packet_len, &udp) != 0 ||
+        udp.dst_port != eng->local_port)
         return -1;
-    }
-    if (udp.dst_port != eng->local_port) {
+    if (udp.payload_len == 0 || udp.payload_len >= PJSIP_MAX_PKT_LEN)
         return -1;
-    }
 
-    pool = pjsip_endpt_create_pool(eng->endpt, "ims-rx", 1024, 512);
-    if (pool == NULL) {
+    pool = pjsip_endpt_create_pool(eng->endpt, "ims-rx", 4000, 4000);
+    if (!pool)
         return -1;
-    }
-
-    rdata = (pjsip_rx_data *)pj_pool_zalloc(pool, sizeof(*rdata));
-    if (rdata == NULL) {
-        pj_pool_release(pool);
-        return -1;
-    }
-
+    rdata = PJ_POOL_ZALLOC_T(pool, pjsip_rx_data);
     rdata->tp_info.pool = pool;
-    rdata->tp_info.transport = &eng->tp.base;
-
-    if (udp.payload_len > sizeof(rdata->pkt_info.packet) - 1) {
-        pj_pool_release(pool);
-        return -1;
-    }
+    rdata->tp_info.transport = &eng->tp->base;
     memcpy(rdata->pkt_info.packet, udp.payload, udp.payload_len);
     rdata->pkt_info.packet[udp.payload_len] = '\0';
     rdata->pkt_info.len = (pj_ssize_t)udp.payload_len;
-
     pj_inet_ntop(pj_AF_INET(), udp.src_ip, ip_str, sizeof(ip_str));
     host = pj_str(ip_str);
-    pj_sockaddr_init(pj_AF_INET(), &rdata->pkt_info.src_addr, &host,
-                     udp.src_port);
-    rdata->pkt_info.src_addr_len =
-        (int)pj_sockaddr_get_len(&rdata->pkt_info.src_addr);
+    pj_sockaddr_init(pj_AF_INET(), &rdata->pkt_info.src_addr, &host, udp.src_port);
+    rdata->pkt_info.src_addr_len = (int)pj_sockaddr_get_len(&rdata->pkt_info.src_addr);
     rdata->pkt_info.src_port = udp.src_port;
-    pj_inet_ntop(pj_AF_INET(), udp.src_ip, rdata->pkt_info.src_name,
-                 sizeof(rdata->pkt_info.src_name));
+    pj_ansi_strxcpy(rdata->pkt_info.src_name, ip_str,
+                    sizeof(rdata->pkt_info.src_name));
     pj_gettimeofday(&rdata->pkt_info.timestamp);
 
+    LOG_TRC(IMS, "IMS SIP RX %zu bytes:\n%.*s", udp.payload_len,
+            (int)udp.payload_len, (const char *)udp.payload);
     pjsip_tpmgr_receive_packet(eng->tpmgr, rdata);
-
-    /* Upstream transports release the RX pool as soon as the packet has been
-     * dispatched; retaining them would grow without bound on a long-running
-     * UE. This is ASAN-clean for the REGISTER/401/200/MESSAGE flow. */
+    /* Like upstream datagram transports: everything that must outlive the
+     * dispatch was cloned by the transaction layer. */
     pj_pool_release(pool);
-
     return 0;
 }
 
-void ims_sip_engine_poll(struct ims_sip_engine *eng)
+int ims_sip_engine_poll(struct ims_sip_engine *eng)
 {
-    if (eng == NULL || eng->endpt == NULL) {
-        return;
+    pj_time_val next = {0, 0};
+
+    if (!eng || !eng->endpt)
+        return -1;
+    pj_timer_heap_poll(pjsip_endpt_get_timer_heap(eng->endpt), &next);
+    if (pj_timer_heap_count(pjsip_endpt_get_timer_heap(eng->endpt)) == 0)
+        return -1;
+    return (int)PJ_TIME_VAL_MSEC(next);
+}
+
+/* ------------------------------------------------------------------------ */
+/* message view                                                              */
+/* ------------------------------------------------------------------------ */
+
+int ims_sip_msg_status(const struct ims_sip_msg *m)
+{
+    if (!m || !m->msg || m->msg->type != PJSIP_RESPONSE_MSG)
+        return 0;
+    return m->msg->line.status.code;
+}
+
+bool ims_sip_msg_is_request(const struct ims_sip_msg *m, const char *method)
+{
+    pj_str_t name;
+
+    if (!m || !m->msg || m->msg->type != PJSIP_REQUEST_MSG || !method)
+        return false;
+    name = pj_str((char *)method);
+    return pj_stricmp(&m->msg->line.req.method.name, &name) == 0;
+}
+
+static const pjsip_hdr *find_named(const pjsip_msg *msg, const char *name,
+                                   const pjsip_hdr *start)
+{
+    pj_str_t n = pj_str((char *)name);
+
+    return pjsip_msg_find_hdr_by_name(msg, &n, start);
+}
+
+int ims_sip_msg_header(const struct ims_sip_msg *m, const char *name,
+                       unsigned idx, char *buf, size_t cap)
+{
+    const pjsip_hdr *h;
+    char tmp[2048];
+    int n;
+    const char *colon;
+
+    if (!m || !m->msg || !name || !buf || cap == 0)
+        return -1;
+    buf[0] = '\0';
+    h = find_named(m->msg, name, NULL);
+    while (h && idx > 0) {
+        h = find_named(m->msg, name, h->next);
+        idx--;
     }
-    pj_timer_heap_poll(pjsip_endpt_get_timer_heap(eng->endpt), NULL);
+    if (!h)
+        return -1;
+    n = pjsip_hdr_print_on((pjsip_hdr *)h, tmp, sizeof(tmp) - 1);
+    if (n < 0)
+        return -1;
+    tmp[n] = '\0';
+    colon = strchr(tmp, ':');
+    colon = colon ? colon + 1 : tmp;
+    while (*colon == ' ' || *colon == '\t')
+        colon++;
+    n = snprintf(buf, cap, "%s", colon);
+    return n < 0 ? -1 : (int)((size_t)n < cap ? (size_t)n : cap - 1);
+}
+
+int ims_sip_msg_name_addrs(const struct ims_sip_msg *m, const char *name,
+                           char (*out)[IMS_SIP_URI_MAX], int max)
+{
+    pj_pool_t *pool;
+    unsigned idx = 0;
+    int count = 0;
+    char value[2048];
+
+    if (!m || !m->msg || !out || max <= 0 || !g_engine)
+        return 0;
+    pool = pjsip_endpt_create_pool(g_engine->endpt, "ims-hdr", 1024, 1024);
+    if (!pool)
+        return 0;
+    while (count < max &&
+           ims_sip_msg_header(m, name, idx++, value, sizeof(value)) >= 0) {
+        /* Same grammar as Route: 1#(name-addr *(;param)). */
+        pjsip_hdr *first = ims_sip_parse_hdr(pool, "Route", value);
+        pjsip_hdr *h = first;
+
+        if (!h)
+            continue;
+        do {
+            pjsip_route_hdr *r = (pjsip_route_hdr *)h;
+            char tmp[IMS_SIP_URI_MAX + 16];
+            int n = pjsip_hdr_print_on(r, tmp, sizeof(tmp) - 1);
+            const char *v;
+
+            if (n > 0) {
+                tmp[n] = '\0';
+                v = strchr(tmp, ':');
+                v = v ? v + 1 : tmp;
+                while (*v == ' ')
+                    v++;
+                size_t vl = strlen(v);
+
+                if (vl >= IMS_SIP_URI_MAX)
+                    vl = IMS_SIP_URI_MAX - 1;
+                memcpy(out[count], v, vl);
+                out[count][vl] = '\0';
+                count++;
+            }
+            h = h->next;
+        } while (count < max && h != first && h->type == PJSIP_H_ROUTE);
+    }
+    pj_pool_release(pool);
+    return count;
+}
+
+int ims_sip_msg_from_uri(const struct ims_sip_msg *m, char *buf, size_t cap)
+{
+    const pjsip_from_hdr *from;
+    int n;
+
+    if (!m || !m->msg || !buf || cap == 0)
+        return -1;
+    buf[0] = '\0';
+    from = pjsip_msg_find_hdr(m->msg, PJSIP_H_FROM, NULL);
+    if (!from)
+        return -1;
+    n = pjsip_uri_print(PJSIP_URI_IN_FROMTO_HDR,
+                        pjsip_uri_get_uri(from->uri), buf, cap - 1);
+    if (n < 0)
+        return -1;
+    buf[n] = '\0';
+    return n;
+}
+
+bool ims_sip_msg_body(const struct ims_sip_msg *m, const char *content_type,
+                      const uint8_t **body, size_t *len)
+{
+    const pjsip_msg_body *b;
+    const char *slash;
+    pj_str_t type, subtype;
+
+    if (!m || !m->msg || !m->msg->body || m->msg->body->len == 0)
+        return false;
+    b = m->msg->body;
+    if (content_type) {
+        slash = strchr(content_type, '/');
+        if (!slash)
+            return false;
+        type.ptr = (char *)content_type;
+        type.slen = slash - content_type;
+        subtype = pj_str((char *)slash + 1);
+        if (pj_stricmp(&b->content_type.type, &type) ||
+            pj_stricmp(&b->content_type.subtype, &subtype))
+            return false;
+    }
+    if (body)
+        *body = b->data;
+    if (len)
+        *len = b->len;
+    return true;
+}
+
+uint32_t ims_sip_msg_expires(const struct ims_sip_msg *m, uint32_t fallback)
+{
+    const pjsip_contact_hdr *c;
+    const pjsip_expires_hdr *e;
+
+    if (!m || !m->msg)
+        return fallback;
+    c = pjsip_msg_find_hdr(m->msg, PJSIP_H_CONTACT, NULL);
+    if (c && c->expires != PJSIP_EXPIRES_NOT_SPECIFIED)
+        return c->expires;
+    e = pjsip_msg_find_hdr(m->msg, PJSIP_H_EXPIRES, NULL);
+    if (e)
+        return e->ivalue;
+    return fallback;
+}
+
+static void copy_pjstr(char *dst, size_t cap, const pj_str_t *src)
+{
+    size_t n = (size_t)(src->slen > 0 ? src->slen : 0);
+
+    if (n >= cap)
+        n = cap - 1;
+    if (n)
+        memcpy(dst, src->ptr, n);
+    dst[n] = '\0';
+}
+
+int ims_sip_msg_challenge(const struct ims_sip_msg *m,
+                          struct ims_sip_challenge *out)
+{
+    const pjsip_www_authenticate_hdr *h;
+    const pjsip_digest_challenge *d;
+    static const pj_str_t digest = {"Digest", 6};
+    static const pj_str_t auth = {"auth", 4};
+
+    if (!m || !m->msg || !out)
+        return -1;
+    memset(out, 0, sizeof(*out));
+    for (h = pjsip_msg_find_hdr(m->msg, PJSIP_H_WWW_AUTHENTICATE, NULL); h;
+         h = pjsip_msg_find_hdr(m->msg, PJSIP_H_WWW_AUTHENTICATE, h->next)) {
+        if (pj_stricmp(&h->scheme, &digest) == 0)
+            break;
+    }
+    if (!h)
+        return -1;
+    d = &h->challenge.digest;
+    copy_pjstr(out->realm, sizeof(out->realm), &d->realm);
+    copy_pjstr(out->nonce, sizeof(out->nonce), &d->nonce);
+    copy_pjstr(out->opaque, sizeof(out->opaque), &d->opaque);
+    if (d->algorithm.slen)
+        copy_pjstr(out->algorithm, sizeof(out->algorithm), &d->algorithm);
+    else
+        snprintf(out->algorithm, sizeof(out->algorithm), "MD5");
+    out->qop_auth = d->qop.slen > 0 && pj_strstr(&d->qop, &auth) != NULL;
+    out->stale = d->stale != 0;
+    return out->nonce[0] ? 0 : -1;
 }

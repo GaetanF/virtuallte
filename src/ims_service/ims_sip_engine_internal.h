@@ -1,0 +1,65 @@
+#ifndef IMS_SIP_ENGINE_INTERNAL_H
+#define IMS_SIP_ENGINE_INTERNAL_H
+
+/*
+ * Engine internals shared by the PJSIP-facing translation units of the IMS
+ * service (ims_sip_engine.c, ims_call.c, ims_media.c). Nothing outside
+ * src/ims_service/ may include this header.
+ */
+
+#include <pjlib.h>
+#include <pjsip.h>
+
+#include <stdbool.h>
+#include <stdint.h>
+
+#include "ims_sip_engine.h"
+
+#define IMS_SIP_MAX_UAC 16
+
+struct ims_tp;
+
+struct ims_uac {
+    bool in_use;
+    bool done;
+    pjsip_transaction *tsx;
+    ims_sip_engine_resp_cb cb;
+    void *user_data;
+};
+
+struct ims_sip_msg {
+    pjsip_msg *msg;
+};
+
+struct ims_sip_engine {
+    pj_caching_pool cp;
+    bool cp_init;
+    pjsip_endpoint *endpt;
+    pjsip_tpmgr *tpmgr;
+    pjsip_module mod;
+    pjsip_ext_resolver resolver;
+    struct ims_tp *tp;
+
+    uint8_t local_ip[4];
+    uint8_t peer_ip[4];
+    uint16_t local_port;
+    uint16_t peer_port;
+
+    ims_sip_engine_tx_cb tx_cb;
+    void *tx_user;
+    ims_sip_engine_req_cb req_cb;
+    void *req_user;
+
+    struct ims_uac uac[IMS_SIP_MAX_UAC];
+};
+
+pjsip_hdr *ims_sip_parse_hdr(pj_pool_t *pool, const char *name,
+                             const char *value);
+int ims_sip_add_headers(pjsip_tx_data *tdata,
+                        const struct ims_sip_header *headers, size_t n);
+int ims_sip_add_routes(pjsip_tx_data *tdata, const char *const *routes,
+                       size_t n);
+int ims_sip_set_body(pjsip_tx_data *tdata, const char *content_type,
+                     const uint8_t *body, size_t body_len);
+
+#endif /* IMS_SIP_ENGINE_INTERNAL_H */

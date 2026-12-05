@@ -1,0 +1,326 @@
+/*
+ * End-to-end IMS SIP flow over the PJSIP engine, against a fake P-CSCF:
+ * REGISTER -> 401 (AKAv1-MD5) -> authorized REGISTER -> 200 (Service-Route,
+ * P-Associated-URI) -> refresh -> MO SMS (Route set, public identity, RP-ACK
+ * completion) -> MT SMS (200, RP-ACK to the asserted SC, duplicate dropped)
+ * -> de-REGISTER on stop. Everything travels as IPv4/UDP datagrams through the
+ * service's internal-PDU callbacks.
+ */
+
+#include "sip_test_peer.h"
+
+#include "../src/ims_service/ims_digest.h"
+#include "../src/runtime/ue_instance_config.h"
+#include "../src/ue_engine/ue_nas_security.h"
+
+/* 3GPP TS 35.208 test set 1. */
+static const char *K_HEX = "465b5ce8b199b49faa5f0a2ee238a6bc";
+static const char *OPC_HEX = "cd63cb71954a9f4e48a5994e37a02baf";
+static const uint8_t RAND[16] = {0x23,0x55,0x3c,0xbe,0x96,0x37,0xa8,0x9d,
+                                 0x21,0x8a,0xe6,0x4d,0xae,0x47,0xbf,0x35};
+static const uint8_t SQN[6] = {0xff,0x9b,0xb4,0xd0,0xb6,0x07};
+static const uint8_t AMF[2] = {0xb9,0xb9};
+static const uint8_t RES[8] = {0xa5,0x42,0x11,0xd5,0xe3,0xba,0x50,0xbf};
+
+static void hex_to(const char *h, uint8_t *o, size_t n)
+{
+    for (size_t i = 0; i < n; i++) {
+        unsigned v;
+        sscanf(h + 2 * i, "%2x", &v);
+        o[i] = (uint8_t)v;
+    }
+}
+
+static void b64(const uint8_t *in, size_t n, char *out)
+{
+    static const char t[] =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    size_t i, o = 0;
+
+    for (i = 0; i + 2 < n; i += 3) {
+        uint32_t v = (uint32_t)in[i] << 16 | (uint32_t)in[i + 1] << 8 | in[i + 2];
+        out[o++] = t[v >> 18]; out[o++] = t[(v >> 12) & 63];
+        out[o++] = t[(v >> 6) & 63]; out[o++] = t[v & 63];
+    }
+    if (n - i == 1) {
+        uint32_t v = (uint32_t)in[i] << 16;
+        out[o++] = t[v >> 18]; out[o++] = t[(v >> 12) & 63];
+        out[o++] = '='; out[o++] = '=';
+    } else if (n - i == 2) {
+        uint32_t v = (uint32_t)in[i] << 16 | (uint32_t)in[i + 1] << 8;
+        out[o++] = t[v >> 18]; out[o++] = t[(v >> 12) & 63];
+        out[o++] = t[(v >> 6) & 63]; out[o++] = '=';
+    }
+    out[o] = '\0';
+}
+
+static void make_nonce(char *out)
+{
+    uint8_t k[16], opc[16], raw[32];
+    struct ue_milenage_result r;
+    int i;
+
+    hex_to(K_HEX, k, 16);
+    hex_to(OPC_HEX, opc, 16);
+    assert(ue_milenage_compute(opc, k, RAND, SQN, AMF, &r) == 0);
+    assert(!memcmp(r.res, RES, 8));
+    memcpy(raw, RAND, 16);
+    for (i = 0; i < 6; i++)
+        raw[16 + i] = SQN[i] ^ r.ak[i];
+    memcpy(raw + 22, AMF, 2);
+    memcpy(raw + 24, r.mac_a, 8);
+    b64(raw, sizeof(raw), out);
+}
+
+static void check_digest(const char *authz, const char *nonce, const char *impi,
+                         const char *realm, const char *uri)
+{
+    char resp[64], nc[16], cnonce[64], expect[33], qop[16];
+
+    assert(sip_param(authz, "response", resp, sizeof(resp)) == 0);
+    assert(sip_param(authz, "nc", nc, sizeof(nc)) == 0);
+    assert(sip_param(authz, "cnonce", cnonce, sizeof(cnonce)) == 0);
+    assert(sip_param(authz, "qop", qop, sizeof(qop)) == 0 && !strcmp(qop, "auth"));
+    assert(ims_digest_md5_response(expect, impi, realm, RES, sizeof(RES),
+                                   "REGISTER", uri, nonce, nc, cnonce, "auth") == 0);
+    assert(!strcmp(resp, expect));
+}
+
+static int cseq_num(const struct peer_msg *m)
+{
+    char v[64];
+
+    assert(sip_hdr(m->text, "CSeq", v, sizeof(v)) == 0);
+    return atoi(v);
+}
+
+struct mt_capture {
+    pthread_mutex_t lock;
+    int count;
+    uint8_t pdu[512];
+    size_t len;
+};
+
+static int sms_dl(const uint8_t *pdu, size_t len, void *ud)
+{
+    struct mt_capture *c = ud;
+
+    pthread_mutex_lock(&c->lock);
+    c->count++;
+    memcpy(c->pdu, pdu, len);
+    c->len = len;
+    pthread_mutex_unlock(&c->lock);
+    return 0;
+}
+
+static int is_registered(void *ud)
+{
+    return ims_service_registered(ud);
+}
+
+struct stopper {
+    struct ims_service *svc;
+    uint64_t took_ms;
+};
+
+static void *stop_thread(void *ud)
+{
+    struct stopper *s = ud;
+    uint64_t t0 = test_now_ms();
+
+    ims_service_stop(s->svc);
+    s->took_ms = test_now_ms() - t0;
+    return NULL;
+}
+
+int main(void)
+{
+    static const char REALM[] = "ims.mnc001.mcc208.3gppnetwork.org";
+    static const char IMPI[] = "208010123456789@ims.mnc001.mcc208.3gppnetwork.org";
+    struct ue_instance_config cfg;
+    struct ims_service *svc;
+    struct sip_peer peer;
+    struct peer_msg m, reg1;
+    struct mt_capture mt = { .lock = PTHREAD_MUTEX_INITIALIZER };
+    char nonce[64], v[512], call_id[128], www[256];
+    const uint8_t *body;
+    size_t blen;
+    int cseq;
+
+    assert(ue_instance_config_set_defaults(&cfg) == 0);
+    snprintf(cfg.sim.key, sizeof(cfg.sim.key), "%s", K_HEX);
+    snprintf(cfg.sim.opc, sizeof(cfg.sim.opc), "%s", OPC_HEX);
+    snprintf(cfg.sim.amf, sizeof(cfg.sim.amf), "%s", "8000");
+    assert(ims_service_init(&svc, &cfg) == 0);
+    peer_init(&peer, svc);
+    ims_service_set_sms_downlink_callback(svc, sms_dl, &mt);
+    peer_activate(&peer);
+    make_nonce(nonce);
+
+    /* 1. Initial REGISTER: empty credentials, SMS feature tag as a Contact
+     *    header parameter, no MMTel. */
+    assert(peer_wait(&peer, "REGISTER ", 3000, &reg1) == 0);
+    assert(sip_hdr(reg1.text, "Contact", v, sizeof(v)) == 0);
+    assert(strstr(v, ">;+g.3gpp.smsip"));
+    assert(!strstr(reg1.text, "icsi-ref"));
+    assert(sip_hdr(reg1.text, "Authorization", v, sizeof(v)) == 0);
+    assert(strstr(v, "response=\"\"") && strstr(v, IMPI));
+    assert(sip_hdr(reg1.text, "Expires", v, sizeof(v)) == 0 && !strcmp(v, "600000"));
+    assert(sip_hdr(reg1.text, "Call-ID", call_id, sizeof(call_id)) == 0);
+    cseq = cseq_num(&reg1);
+
+    /* 2. 401 with an AKA challenge. */
+    snprintf(www, sizeof(www),
+             "WWW-Authenticate: Digest realm=\"%s\", nonce=\"%s\", "
+             "algorithm=AKAv1-MD5, qop=\"auth\"\r\n", REALM, nonce);
+    peer_respond(&peer, &reg1, 401, "Unauthorized", www, NULL, NULL, 0);
+
+    /* 3. Authorized REGISTER: same Call-ID, next CSeq, correct RES digest. */
+    assert(peer_wait(&peer, "REGISTER ", 3000, &m) == 0);
+    assert(sip_hdr(m.text, "Call-ID", v, sizeof(v)) == 0 && !strcmp(v, call_id));
+    assert(cseq_num(&m) == cseq + 1);
+    assert(sip_hdr(m.text, "Authorization", v, sizeof(v)) == 0);
+    check_digest(v, nonce, IMPI, REALM, "sip:ims.mnc001.mcc208.3gppnetwork.org");
+    assert(strstr(v, "nc=00000001"));
+
+    /* 4. 200 OK: short lifetime to exercise the refresh, routing state. */
+    peer_respond(&peer, &m, 200, "OK",
+                 "Contact: <sip:208010123456789@10.60.0.2:5062>;expires=4\r\n"
+                 "Service-Route: <sip:orig@scscf.ims.test:6060;lr>\r\n"
+                 "P-Associated-URI: <sip:+33600000001@ims.test>, <tel:+33600000001>\r\n",
+                 NULL, NULL, 0);
+    assert(wait_until(is_registered, svc, 2000) == 0);
+
+    /* 5. Refresh at half the lifetime, reusing the challenge (nc=2). */
+    assert(peer_wait(&peer, "REGISTER ", 4000, &m) == 0);
+    assert(sip_hdr(m.text, "Call-ID", v, sizeof(v)) == 0 && !strcmp(v, call_id));
+    assert(cseq_num(&m) == cseq + 2);
+    assert(sip_hdr(m.text, "Authorization", v, sizeof(v)) == 0);
+    assert(strstr(v, "nc=00000002"));
+    check_digest(v, nonce, IMPI, REALM, "sip:ims.mnc001.mcc208.3gppnetwork.org");
+    peer_respond(&peer, &m, 200, "OK",
+                 "Contact: <sip:208010123456789@10.60.0.2:5062>;expires=3600\r\n"
+                 "Service-Route: <sip:orig@scscf.ims.test:6060;lr>\r\n"
+                 "P-Associated-URI: <sip:+33600000001@ims.test>\r\n",
+                 NULL, NULL, 0);
+    nanosleep(&(struct timespec){0, 200 * 1000 * 1000}, NULL);
+    assert(ims_service_registered(svc));
+
+    /* 6. MO SMS: no SCA, no PSI -> recipient at the home realm. Route from
+     *    Service-Route, From = asserted public identity. */
+    {
+        /* [SCA-len=0] SUBMIT: 01 MR=00 DA-len=0b 91 (+33611223344) PID DCS UDL "hi" */
+        static const uint8_t pdu[] = {0x00, 0x01, 0x00, 0x0b, 0x91, 0x33, 0x16,
+                                      0x21, 0x32, 0x43, 0xf4, 0x00, 0x00, 0x02,
+                                      0xe8, 0x34};
+        uint32_t ref = 0;
+        bool done = false;
+        enum ims_sms_result res = IMS_SMS_RESULT_NONE;
+        uint8_t rpack[3];
+        char ack[512];
+
+        assert(ims_service_submit_sms(svc, pdu, sizeof(pdu), &ref) == 0);
+        assert(peer_wait(&peer, "MESSAGE ", 3000, &m) == 0);
+        if (strncmp(m.text, "MESSAGE sip:+33611223344@", 25)) { fprintf(stderr, "%s\n", m.text); abort(); }
+        assert(sip_hdr(m.text, "Route", v, sizeof(v)) == 0);
+        assert(strstr(v, "sip:orig@scscf.ims.test:6060;lr"));
+        assert(sip_hdr(m.text, "From", v, sizeof(v)) == 0);
+        assert(strstr(v, "sip:+33600000001@ims.test"));
+        assert(sip_hdr(m.text, "Content-Type", v, sizeof(v)) == 0);
+        assert(!strcmp(v, "application/vnd.3gpp.sms"));
+        body = sip_body(&m, &blen);
+        assert(blen >= 4 && body[0] == 0x00 && body[1] == (uint8_t)ref);
+        peer_respond(&peer, &m, 202, "Accepted", NULL, NULL, NULL, 0);
+
+        assert(ims_service_poll_sms_result(svc, ref, &done, &res) == 0 && !done);
+        rpack[0] = 0x03;               /* RP-ACK n->ms */
+        rpack[1] = (uint8_t)ref;
+        rpack[2] = 0x41;
+        snprintf(ack, sizeof(ack),
+                 "MESSAGE sip:208010123456789@10.60.0.2:5062 SIP/2.0\r\n"
+                 "Via: SIP/2.0/UDP 10.60.0.1:5060;branch=z9hG4bKrpack1\r\n"
+                 "Via: SIP/2.0/UDP 10.99.0.9:5060;branch=z9hG4bKscscf1\r\n"
+                 "From: <sip:ipsmgw@ims.test>;tag=sc1\r\n"
+                 "To: <sip:+33600000001@ims.test>\r\n"
+                 "Call-ID: rpack-1@ims.test\r\nCSeq: 1 MESSAGE\r\n"
+                 "Content-Type: application/vnd.3gpp.sms\r\n"
+                 "Content-Length: 2\r\n\r\n");
+        {
+            uint8_t buf[600];
+            size_t n = strlen(ack);
+            memcpy(buf, ack, n);
+            memcpy(buf + n, rpack, 2);
+            peer_inject_bytes(&peer, buf, n + 2, 5060, 5062);
+        }
+        assert(peer_wait(&peer, "SIP/2.0 200", 2000, &m) == 0);
+        assert(sip_hdr_count(m.text, "Via") == 2);   /* full Via stack echoed */
+        for (int i = 0; i < 100 && !done; i++) {
+            nanosleep(&(struct timespec){0, 10 * 1000 * 1000}, NULL);
+            assert(ims_service_poll_sms_result(svc, ref, &done, &res) == 0);
+        }
+        assert(done && res == IMS_SMS_RESULT_ACK);
+    }
+
+    /* 7. MT SMS: 200 to the MESSAGE, host delivery, RP-ACK to the asserted
+     *    SC identity through the Service-Route; the retransmission is acked
+     *    again but not delivered twice. */
+    {
+        static const uint8_t rpdata[] = {
+            0x01, 0x07,                               /* RP-DATA n->ms, MR=7 */
+            0x07, 0x91, 0x33, 0x06, 0x00, 0x00, 0x10, 0xf0, /* RP-OA */
+            0x00,                                     /* RP-DA */
+            0x0e, 0x04, 0x0b, 0x91, 0x33, 0x16, 0x21, 0x43, 0xf4, 0x00, 0x00,
+            0x62, 0x10, 0x21, 0x00 };
+        char hdr[1024];
+        uint8_t buf[1200];
+        size_t n;
+
+        for (int round = 0; round < 2; round++) {
+            n = (size_t)snprintf(hdr, sizeof(hdr),
+                "MESSAGE sip:208010123456789@10.60.0.2:5062 SIP/2.0\r\n"
+                "Via: SIP/2.0/UDP 10.60.0.1:5060;branch=z9hG4bKmt%d\r\n"
+                "From: <sip:+33611223344@ims.test>;tag=mt1\r\n"
+                "To: <sip:+33600000001@ims.test>\r\n"
+                "P-Asserted-Identity: <sip:ipsmgw@ims.test>\r\n"
+                "Call-ID: mt-%d@ims.test\r\nCSeq: 1 MESSAGE\r\n"
+                "Content-Type: application/vnd.3gpp.sms\r\n"
+                "Content-Length: %zu\r\n\r\n", round, round, sizeof(rpdata));
+            memcpy(buf, hdr, n);
+            memcpy(buf + n, rpdata, sizeof(rpdata));
+            peer_inject_bytes(&peer, buf, n + sizeof(rpdata), 5060, 5062);
+
+            assert(peer_wait(&peer, "SIP/2.0 200", 2000, &m) == 0);
+            assert(peer_wait(&peer, "MESSAGE sip:ipsmgw@ims.test", 2000, &m) == 0);
+            assert(sip_hdr(m.text, "Route", v, sizeof(v)) == 0);
+            body = sip_body(&m, &blen);
+            assert(blen == 6 && body[0] == 0x02 && body[1] == 0x07);
+            peer_respond(&peer, &m, 200, "OK", NULL, NULL, NULL, 0);
+        }
+        pthread_mutex_lock(&mt.lock);
+        assert(mt.count == 1);
+        /* [SCA = RP-OA LV][TPDU] */
+        assert(mt.pdu[0] == 0x07 && mt.pdu[1] == 0x91 && mt.len == 8 + 0x0e);
+        pthread_mutex_unlock(&mt.lock);
+    }
+
+    /* 8. Shutdown de-registers: Expires 0, same Call-ID, next CSeq. */
+    {
+        struct stopper st = { .svc = svc };
+        pthread_t th;
+        int last_cseq;
+
+        assert(pthread_create(&th, NULL, stop_thread, &st) == 0);
+        assert(peer_wait(&peer, "REGISTER ", 3000, &m) == 0);
+        assert(sip_hdr(m.text, "Expires", v, sizeof(v)) == 0 && !strcmp(v, "0"));
+        assert(sip_hdr(m.text, "Call-ID", v, sizeof(v)) == 0 && !strcmp(v, call_id));
+        last_cseq = cseq_num(&m);
+        assert(last_cseq == cseq + 3);
+        peer_respond(&peer, &m, 200, "OK", NULL, NULL, NULL, 0);
+        pthread_join(th, NULL);
+        assert(st.took_ms < 1500);    /* answered, not timed out */
+    }
+    assert(!ims_service_registered(svc));
+    ims_service_destroy(svc);
+    printf("ims_sip_flow_test: OK\n");
+    return 0;
+}

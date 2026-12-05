@@ -196,14 +196,43 @@ static void test_init_failure(void)
  * the RP-ACK arrives as a SIP MESSAGE on the same path.
  */
 static atomic_int fake_tx_count;
+/* Last REGISTER the UE sent: the 200 OK must match its transaction. */
+static pthread_mutex_t fake_reg_lock = PTHREAD_MUTEX_INITIALIZER;
+static char fake_reg[4096];
+static bool fake_reg_new;
 
 static int fake_tx_cb(const uint8_t *packet, size_t packet_len, void *user_data)
 {
-    (void)packet;
-    (void)packet_len;
+    struct ims_udp_packet udp;
+
     (void)user_data;
+    if (ims_ip_parse_udp_ipv4(packet, packet_len, &udp) == 0 &&
+        udp.payload_len < sizeof(fake_reg) &&
+        !memcmp(udp.payload, "REGISTER ", 9)) {
+        pthread_mutex_lock(&fake_reg_lock);
+        memcpy(fake_reg, udp.payload, udp.payload_len);
+        fake_reg[udp.payload_len] = '\0';
+        fake_reg_new = true;
+        pthread_mutex_unlock(&fake_reg_lock);
+        return 0;
+    }
     atomic_fetch_add(&fake_tx_count, 1);
     return 0;
+}
+
+static void sip_copy_hdr(const char *msg, const char *name, char *out, size_t cap)
+{
+    const char *p = strstr(msg, name);
+    size_t n;
+
+    assert(p);
+    p += strlen(name);
+    while (*p == ' ')
+        p++;
+    n = strcspn(p, "\r\n");
+    assert(n < cap);
+    memcpy(out, p, n);
+    out[n] = '\0';
 }
 
 static uint64_t test_now_ms(void)
@@ -226,8 +255,10 @@ static void set_ims_pdu_state(bool active)
     pthread_mutex_lock(&b->engine_lock);
     b->engine.ctx.ims_pdu_active = active;
     b->engine.ctx.ims_has_pcscf = active;
-    if (active)
+    if (active) {
         memcpy(b->engine.ctx.ims_ip.ipv4_addr, ue_ip, 4);
+        memcpy(b->engine.ctx.ims_pcscf_ipv4, pcscf_ip, 4);
+    }
     pthread_mutex_unlock(&b->engine_lock);
 
     ims_service_set_pdu_active(b->ims, active, ue_ip, active, pcscf_ip);
@@ -260,19 +291,36 @@ static void ims_wait_registered(bool want)
 
 static void ims_accept_register(void)
 {
-    static const char ok[] =
-        "SIP/2.0 200 OK\r\n"
-        "Via: SIP/2.0/UDP pcscf.ims.local:5060;branch=z9hG4bK-l0\r\n"
-        "From: <sip:alice@virtuallte.test>;tag=l0\r\n"
-        "To: <sip:alice@virtuallte.test>;tag=pcscf\r\n"
-        "Call-ID: deferred-sms-l0\r\n"
-        "CSeq: 1 REGISTER\r\n"
-        "Contact: <sip:alice@10.60.0.2:5062>\r\n"
-        "Expires: 6000\r\n"
-        "Content-Length: 0\r\n"
-        "\r\n";
+    char req[4096], via[512], from[512], to[512], callid[256], cseq[64];
+    char ok[3000];
+    int n, i;
 
-    inject_sip(ok, sizeof(ok) - 1, 5060 /* pcscf */, 5062 /* ue */);
+    for (i = 0; i < 3000; i++) {
+        bool ready;
+        pthread_mutex_lock(&fake_reg_lock);
+        ready = fake_reg_new;
+        if (ready) {
+            memcpy(req, fake_reg, sizeof(req));
+            fake_reg_new = false;
+        }
+        pthread_mutex_unlock(&fake_reg_lock);
+        if (ready)
+            break;
+        usleep(1000);
+    }
+    assert(i < 3000);
+    sip_copy_hdr(req, "\r\nVia:", via, sizeof(via));
+    sip_copy_hdr(req, "\r\nFrom:", from, sizeof(from));
+    sip_copy_hdr(req, "\r\nTo:", to, sizeof(to));
+    sip_copy_hdr(req, "\r\nCall-ID:", callid, sizeof(callid));
+    sip_copy_hdr(req, "\r\nCSeq:", cseq, sizeof(cseq));
+    n = snprintf(ok, sizeof(ok),
+                 "SIP/2.0 200 OK\r\nVia: %s\r\nFrom: %s\r\nTo: %s;tag=pcscf\r\n"
+                 "Call-ID: %s\r\nCSeq: %s\r\n"
+                 "Contact: <sip:alice@10.60.0.2:5062>;expires=6000\r\n"
+                 "Content-Length: 0\r\n\r\n", via, from, to, callid, cseq);
+    assert(n > 0 && (size_t)n < sizeof(ok));
+    inject_sip(ok, (size_t)n, 5060 /* pcscf */, 5062 /* ue */);
     ims_wait_registered(true);
 }
 
@@ -301,8 +349,10 @@ static void ims_inject_rp_ack(uint8_t rp_mr)
 static void build_sms_send_command(uint8_t *cmd, size_t cap, uint32_t *cmd_len,
                                    uint32_t tid)
 {
+    /* [SCA-len=0] SMS-SUBMIT to +33611223344, empty user data. */
     static const uint8_t pdu[] = {
-        0x00, 0x04, 0x0b, 0x91, 0x33, 0x56, 0x70, 0x46
+        0x00, 0x01, 0x00, 0x0b, 0x91, 0x33, 0x16, 0x21, 0x32, 0x43, 0xf4,
+        0x00, 0x00, 0x00
     };
     uint32_t ib_len = 12 + (uint32_t)sizeof(pdu);
 
@@ -477,6 +527,11 @@ static void test_deferred_sms_send_lifecycle(void)
 int main(void)
 {
     modem_state_init_defaults(&g_modem_state);
+    if (getenv("TEST_LOG")) {
+        log_set_level(LOG_LVL_DEBUG);
+        for (int d = 0; d < LOG_DOM_COUNT; d++)
+            log_set_domain_level((enum log_domain)(1 << d), LOG_LVL_DEBUG);
+    }
     assert(state_bridge_init_default() == 0);
     test_order_and_saturation();
     test_sms_when_queue_fills();

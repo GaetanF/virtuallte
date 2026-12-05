@@ -195,6 +195,27 @@ int ue_instance_config_load_file(struct ue_instance_config *cfg, const char *pat
                 enum ue_sms_transport_mode mode;
                 if (parse_sms_transport(value, &mode) == 0)
                     cfg->sms.transport = mode;
+            } else if (!strcasecmp(key, "sca") || !strcasecmp(key, "smsc_psi")) {
+                char *dest = !strcasecmp(key, "sca") ? cfg->sms.sca : cfg->sms.smsc_psi;
+                size_t cap = !strcasecmp(key, "sca") ? sizeof(cfg->sms.sca)
+                                                     : sizeof(cfg->sms.smsc_psi);
+                if (strlen(value) >= cap) {
+                    fclose(f);
+                    return -1;
+                }
+                memcpy(dest, value, strlen(value) + 1);
+            }
+        } else if (!strcasecmp(section, "voice")) {
+            if (!strcasecmp(key, "enabled")) {
+                bool b;
+                if (parse_bool(value, &b) == 0)
+                    cfg->voice.enabled = b;
+            } else if (!strcasecmp(key, "audio_socket")) {
+                if (strlen(value) >= sizeof(cfg->voice.audio_socket)) {
+                    fclose(f);
+                    return -1;
+                }
+                memcpy(cfg->voice.audio_socket, value, strlen(value) + 1);
             }
         } else if (!strcasecmp(section, "pcap")) {
             if (!strcasecmp(key, "enabled")) {
@@ -258,6 +279,10 @@ int ue_instance_config_set_defaults(struct ue_instance_config *cfg)
     cfg->sms.enabled = true;
     cfg->sms.transport = UE_SMS_TRANSPORT_IMS;
 
+    /* Voice is opt-in: hosts that only know data/SMS see no change. */
+    cfg->voice.enabled = false;
+    cfg->voice.audio_socket[0] = '\0';
+
     /* Capture is opt-in: opening a file on every start would surprise users. */
     cfg->pcap.enabled = false;
     cfg->pcap.path[0] = '\0';
@@ -293,6 +318,22 @@ int ue_instance_config_validate(const struct ue_instance_config *cfg)
         strpbrk(cfg->ims.impi, " \t\r\n\"<>") ||
         strpbrk(cfg->ims.impu, " \t\r\n\"<>") ||
         (cfg->ims.impu[0] && strncasecmp(cfg->ims.impu, "sip:", 4)))
+        return -1;
+
+    if (cfg->sms.sca[0]) {
+        const char *p = cfg->sms.sca + (cfg->sms.sca[0] == '+');
+        if (!*p || strspn(p, "0123456789") != strlen(p) || strlen(p) > 20)
+            return -1;
+    }
+    if (strpbrk(cfg->sms.smsc_psi, " \t\r\n\"<>") ||
+        (cfg->sms.smsc_psi[0] && strncasecmp(cfg->sms.smsc_psi, "sip:", 4) &&
+         strncasecmp(cfg->sms.smsc_psi, "tel:", 4)))
+        return -1;
+
+    /* Voice rides on IMS; the audio socket must be an absolute path. */
+    if (cfg->voice.enabled && !cfg->ims.enabled)
+        return -1;
+    if (cfg->voice.audio_socket[0] && cfg->voice.audio_socket[0] != '/')
         return -1;
 
     return 0;

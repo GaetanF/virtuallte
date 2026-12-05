@@ -61,6 +61,22 @@ struct ue_ims_config {
 struct ue_sms_config {
     bool enabled;
     enum ue_sms_transport_mode transport;
+    /* Service-centre address ("+33612000000") used when the host submits a
+     * PDU without SCA and reported by SMS_CONFIGURATION; host may override. */
+    char sca[24];
+    /* Optional SC PSI (sip:/tel: URI) for the MO Request-URI, TS 24.341. */
+    char smsc_psi[128];
+};
+
+/*
+ * IMS voice (MMTel). Disabled by default: with voice off, REGISTER advertises
+ * SMS only and the MBIM voice service is not announced, so existing hosts see
+ * exactly the same device. audio_socket is the SOCK_SEQPACKET PCM endpoint of
+ * the Cuttlefish voice contract; empty means calls run without host audio.
+ */
+struct ue_voice_config {
+    bool enabled;
+    char audio_socket[108];   /* sizeof(sockaddr_un.sun_path) */
 };
 
 /*
@@ -79,6 +95,7 @@ struct ue_instance_config {
     struct ue_ran_config ran;
     struct ue_ims_config ims;
     struct ue_sms_config sms;
+    struct ue_voice_config voice;
     struct ue_pcap_config pcap;
     struct ue_logging_config logging;
     bool use_real_backend;
