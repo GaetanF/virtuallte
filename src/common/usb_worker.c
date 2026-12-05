@@ -47,6 +47,13 @@ int usb_worker_start(struct usb_worker *worker,
     return 0;
 }
 
+void usb_worker_set_wake(struct usb_worker *worker, void (*wake)(void *),
+                         void *arg)
+{
+    worker->wake_arg = arg;
+    worker->wake = wake;
+}
+
 bool usb_worker_running(struct usb_worker *worker)
 {
     return atomic_load(&worker->running);
@@ -82,6 +89,8 @@ int usb_worker_join(struct usb_worker *worker)
      * userspace mutex. Raw Gadget's endpoint wait is interruptible.
      */
     while (!atomic_load(&worker->finished)) {
+        if (worker->wake)
+            worker->wake(worker->wake_arg);
         pthread_kill(worker->thread, USB_WORKER_SIGNAL);
         nanosleep(&delay, NULL);
     }

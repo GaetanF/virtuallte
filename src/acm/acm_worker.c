@@ -1,8 +1,6 @@
 #include <errno.h>
-#include <linux/usb/raw_gadget.h>
 #include <stdio.h>
 #include <string.h>
-#include <sys/ioctl.h>
 #include <unistd.h>
 
 #include "acm_worker.h"
@@ -10,12 +8,8 @@
 #include "../core.h"
 #include "../common/log.h"
 #include "../common/usb_worker.h"
-
-struct bulk_io
-{
-    struct usb_raw_ep_io io;
-    char data[4096];
-};
+#include "../usb/usb_dev.h"
+#include "../usb/usb_profile.h"
 
 static void log_at_data(const char *label, const char *data, int len)
 {
@@ -38,28 +32,26 @@ static void log_at_data(const char *label, const char *data, int len)
 
 void *acm_worker(struct usb_worker *worker)
 {
-    int fd = *(int *)worker->arg;
+    struct usb_dev *dev = worker->arg;
 
     while (usb_worker_running(worker))
     {
-        if (acm_ep_out < 0 || acm_ep_in < 0)
+        int ep_out = usb_dev_ep(dev, USB_EP_ACM_OUT);
+        int ep_in = usb_dev_ep(dev, USB_EP_ACM_IN);
+        char rx[4096];
+
+        if (ep_out < 0 || ep_in < 0)
         {
             usleep(100000);
             continue;
         }
 
-        struct bulk_io rx;
-        memset(&rx, 0, sizeof(rx));
-        rx.io.ep = acm_ep_out;
-        rx.io.flags = 0;
-        rx.io.length = sizeof(rx.data) - 1;
-
-        int rv = ioctl(fd, USB_RAW_IOCTL_EP_READ, &rx.io);
+        int rv = usb_dev_ep_read(dev, ep_out, rx, sizeof(rx) - 1);
         if (rv < 0)
         {
             if (errno == EINTR || errno == EAGAIN)
                 continue;
-            LOG_ERR(ACM, "USB_RAW_IOCTL_EP_READ ACM errno=%d", errno);
+            LOG_ERR(ACM, "ACM read errno=%d", errno);
             usleep(100000);
             continue;
         }
@@ -67,26 +59,19 @@ void *acm_worker(struct usb_worker *worker)
         if (rv == 0)
             continue;
 
-        rx.data[rv] = 0;
+        rx[rv] = 0;
 
-        log_at_data("ACM RX", rx.data, rv);
+        log_at_data("ACM RX", rx, rv);
 
-        const char *resp = at_response(rx.data);
+        const char *resp = at_response(rx);
+        uint32_t len = (uint32_t)strlen(resp);
 
-        struct bulk_io tx;
-        memset(&tx, 0, sizeof(tx));
-        tx.io.ep = acm_ep_in;
-        tx.io.flags = 0;
-        tx.io.length = strlen(resp);
+        LOG_TRC(ACM, "ACM TX ep=%d len=%u", ep_in, (unsigned)len);
 
-        memcpy(tx.data, resp, tx.io.length);
-
-        LOG_TRC(ACM, "ACM TX ep=%d len=%u", acm_ep_in, (unsigned)tx.io.length);
-
-        int wr = ioctl(fd, USB_RAW_IOCTL_EP_WRITE, &tx.io);
+        int wr = usb_dev_ep_write(dev, ep_in, resp, len, 0);
         if (wr < 0)
         {
-            LOG_ERR(ACM, "USB_RAW_IOCTL_EP_WRITE ACM errno=%d", errno);
+            LOG_ERR(ACM, "ACM write errno=%d", errno);
             usleep(100000);
             continue;
         }

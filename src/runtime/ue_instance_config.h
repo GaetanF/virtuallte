@@ -93,6 +93,26 @@ struct ue_pcap_config {
     char path[256];
 };
 
+/*
+ * USB device. backend: "raw-gadget" (default, Linux UDC through
+ * /dev/raw-gadget) or "usbip" (built-in USB/IP server). profile: "mbim-acm"
+ * (default, alias "mbim") or "mbim-acm-audio". vid/pid default to 2c7c:0800
+ * whatever the profile.
+ */
+enum ue_usb_backend {
+    UE_USB_BACKEND_RAW_GADGET = 0,
+    UE_USB_BACKEND_USBIP,
+};
+
+struct ue_usb_config {
+    enum ue_usb_backend backend;
+    char profile[24];
+    uint16_t vid;
+    uint16_t pid;
+    char udc_driver[128];     /* Raw Gadget UDC, e.g. dummy_udc */
+    char udc_device[128];     /* e.g. dummy_udc.0 */
+};
+
 struct ue_instance_config {
     struct ue_device_identity device;
     struct ue_sim_profile sim;
@@ -102,6 +122,7 @@ struct ue_instance_config {
     struct ue_sms_config sms;
     struct ue_voice_config voice;
     struct ue_pcap_config pcap;
+    struct ue_usb_config usb;
     struct ue_logging_config logging;
     bool use_real_backend;
 };

@@ -1,18 +1,34 @@
-/* The default (mbim-acm) profile must serve the historical descriptors. */
+/*
+ * The default (mbim-acm) profile must serve the historical descriptors byte
+ * for byte, through the transport-independent USB core.
+ */
 #include <assert.h>
-#include <stdbool.h>
 #include <stdio.h>
 #include <string.h>
 
-#include "mbim_frontend/usb_transport.h"
+#include "ep0/ep0_request.h"
+#include "usb/usb_dev.h"
+#include "usb/usb_profile.h"
 #include "usb_descriptors_golden.h"
+#include "usb_fake_backend.h"
 
-uint32_t core_debug_last_ep0_get_id(void) { return 0; }
-bool core_debug_last_ep0_get_is_ps_attached(void) { return false; }
+static struct fake_backend fake;
+static struct usb_ctrl_io io;
 
-#define SAME(golden, ptr, len) \
-    do { assert((len) == sizeof(golden)); \
-         assert(memcmp((golden), (ptr), sizeof(golden)) == 0); } while (0)
+static const struct usb_function_ops no_function;
+
+static void get_descriptor(struct usb_dev *dev, uint8_t type, uint8_t index)
+{
+    struct usb_setup s = {
+        .bRequestType = USB_DIR_IN, .bRequest = USB_REQ_GET_DESCRIPTOR,
+        .wValue = (uint16_t)(type << 8 | index), .wIndex = 0, .wLength = 4096,
+    };
+    assert(usb_dev_handle_setup(dev, &s, &io) == EP0_REPLY_REQ);
+}
+
+#define SAME(golden) \
+    do { assert(io.length == sizeof(golden)); \
+         assert(memcmp((golden), io.data, sizeof(golden)) == 0); } while (0)
 
 int main(void)
 {
@@ -23,24 +39,55 @@ int main(void)
         { golden_string3, sizeof(golden_string3) },
         { golden_string4, sizeof(golden_string4) },
     };
-    char buf[4096];
+    struct usb_identity id = { .vid = 0x2c7c, .pid = 0x0800, .serial = "deadbeef0001" };
+    static struct usb_profile_descriptors d;
+    enum usb_profile p;
+    struct usb_dev *dev;
     size_t n;
-    const uint8_t *p;
+    const uint8_t *bytes;
 
-    SAME(golden_device, usb_transport_device_descriptor(),
-         usb_transport_device_descriptor_size());
-    SAME(golden_qualifier, usb_transport_qualifier_descriptor(),
-         usb_transport_qualifier_descriptor_size());
-    n = (size_t)usb_transport_build_config(buf, sizeof(buf));
-    SAME(golden_config, buf, n);
+    assert(usb_profile_parse("mbim", &p) == 0 && p == USB_PROFILE_MBIM_ACM);
+    assert(usb_profile_parse("MBIM-ACM", &p) == 0 && p == USB_PROFILE_MBIM_ACM);
+    assert(usb_profile_parse("mbim-acm-audio", &p) == 0 && p == USB_PROFILE_MBIM_ACM_AUDIO);
+    assert(usb_profile_parse("acm", &p) == -1);
+
+    assert(usb_profile_build(&d, USB_PROFILE_MBIM_ACM, &id) == 0);
+    fake_init(&fake, 0);
+    dev = usb_dev_create(&fake.base, &d.set, &no_function, NULL);
+    assert(dev);
+
+    get_descriptor(dev, USB_DT_DEVICE, 0);
+    SAME(golden_device);
+    get_descriptor(dev, USB_DT_DEVICE_QUALIFIER, 0);
+    SAME(golden_qualifier);
+    get_descriptor(dev, USB_DT_CONFIG, 0);
+    SAME(golden_config);
     for (int i = 0; i < 5; i++) {
-        n = (size_t)usb_transport_make_string(buf, sizeof(buf), i);
-        assert(n == strings[i].len && !memcmp(buf, strings[i].bytes, n));
+        get_descriptor(dev, USB_DT_STRING, (uint8_t)i);
+        assert(io.length == strings[i].len && !memcmp(io.data, strings[i].bytes, io.length));
     }
-    p = usb_transport_ntb_params(&n);
-    SAME(golden_ntb_params, p, n);
-    p = usb_transport_line_coding(&n);
-    SAME(golden_line_coding, p, n);
+    bytes = ep0_ntb_params(&n);
+    assert(n == sizeof(golden_ntb_params) && !memcmp(bytes, golden_ntb_params, n));
+    bytes = ep0_line_coding(&n);
+    assert(n == sizeof(golden_line_coding) && !memcmp(bytes, golden_line_coding, n));
+    usb_dev_destroy(dev);
+
+    /* VID, PID and serial are configurable; nothing else moves. */
+    id.vid = 0x1234;
+    id.pid = 0xabcd;
+    snprintf(id.serial, sizeof(id.serial), "%s", "ue2");
+    assert(usb_profile_build(&d, USB_PROFILE_MBIM_ACM, &id) == 0);
+    fake_init(&fake, 0);
+    dev = usb_dev_create(&fake.base, &d.set, &no_function, NULL);
+    get_descriptor(dev, USB_DT_DEVICE, 0);
+    assert(io.data[8] == 0x34 && io.data[9] == 0x12 && io.data[10] == 0xcd && io.data[11] == 0xab);
+    assert(!memcmp(io.data, golden_device, 8) && !memcmp(io.data + 12, golden_device + 12, 6));
+    get_descriptor(dev, USB_DT_CONFIG, 0);
+    SAME(golden_config);
+    get_descriptor(dev, USB_DT_STRING, 3);
+    assert(io.length == 8 && io.data[2] == 'u' && io.data[4] == 'e' && io.data[6] == '2');
+    usb_dev_destroy(dev);
+
     printf("usb_descriptors_test: OK\n");
     return 0;
 }

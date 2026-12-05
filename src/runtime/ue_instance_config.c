@@ -64,6 +64,63 @@ static int parse_sms_transport(const char *s, enum ue_sms_transport_mode *out)
     return -1;
 }
 
+static int copy_value(char *dest, size_t cap, const char *value)
+{
+    size_t n = strlen(value);
+
+    if (n >= cap)
+        return -1;
+    memcpy(dest, value, n + 1);
+    return 0;
+}
+
+/* 0x-prefixed or plain hexadecimal 16-bit USB identifier. */
+static int parse_usb_id(const char *value, uint16_t *out)
+{
+    char *end;
+    unsigned long v;
+
+    if (!*value)
+        return -1;
+    errno = 0;
+    v = strtoul(value, &end, 16);
+    if (errno || *end || v > 0xffff)
+        return -1;
+    *out = (uint16_t)v;
+    return 0;
+}
+
+static int parse_usb_key(struct ue_usb_config *usb, const char *key,
+                         const char *value)
+{
+    if (!strcasecmp(key, "backend")) {
+        if (!strcasecmp(value, "raw-gadget") || !strcasecmp(value, "raw_gadget"))
+            usb->backend = UE_USB_BACKEND_RAW_GADGET;
+        else if (!strcasecmp(value, "usbip"))
+            usb->backend = UE_USB_BACKEND_USBIP;
+        else
+            return -1;
+        return 0;
+    }
+    if (!strcasecmp(key, "profile"))
+        return copy_value(usb->profile, sizeof(usb->profile), value);
+    if (!strcasecmp(key, "vid"))
+        return parse_usb_id(value, &usb->vid);
+    if (!strcasecmp(key, "pid"))
+        return parse_usb_id(value, &usb->pid);
+    return 0;   /* unknown keys are ignored, as in every section */
+}
+
+static int parse_raw_gadget_key(struct ue_usb_config *usb, const char *key,
+                                const char *value)
+{
+    if (!strcasecmp(key, "driver"))
+        return copy_value(usb->udc_driver, sizeof(usb->udc_driver), value);
+    if (!strcasecmp(key, "device"))
+        return copy_value(usb->udc_device, sizeof(usb->udc_device), value);
+    return 0;
+}
+
 int ue_instance_config_load_file(struct ue_instance_config *cfg, const char *path)
 {
     FILE *f;
@@ -236,6 +293,17 @@ int ue_instance_config_load_file(struct ue_instance_config *cfg, const char *pat
             } else if (!strcasecmp(key, "path")) {
                 snprintf(cfg->pcap.path, sizeof(cfg->pcap.path), "%s", value);
             }
+        } else if (!strcasecmp(section, "usb")) {
+            if (parse_usb_key(&cfg->usb, key, value) < 0) {
+                fclose(f);
+                return -1;
+            }
+        } else if (!strcasecmp(section, "raw_gadget") ||
+                   !strcasecmp(section, "raw-gadget")) {
+            if (parse_raw_gadget_key(&cfg->usb, key, value) < 0) {
+                fclose(f);
+                return -1;
+            }
         } else if (!strcasecmp(section, "logging")) {
             if (!strcasecmp(key, "level"))
                 snprintf(cfg->logging.level, sizeof(cfg->logging.level), "%s", value);
@@ -301,6 +369,14 @@ int ue_instance_config_set_defaults(struct ue_instance_config *cfg)
 
     cfg->use_real_backend = false;
 
+    /* Existing installations keep Raw Gadget and the historical device. */
+    cfg->usb.backend = UE_USB_BACKEND_RAW_GADGET;
+    snprintf(cfg->usb.profile, sizeof(cfg->usb.profile), "%s", "mbim-acm");
+    cfg->usb.vid = 0x2c7c;
+    cfg->usb.pid = 0x0800;
+    snprintf(cfg->usb.udc_driver, sizeof(cfg->usb.udc_driver), "%s", "dummy_udc");
+    snprintf(cfg->usb.udc_device, sizeof(cfg->usb.udc_device), "%s", "dummy_udc.0");
+
     return 0;
 }
 
@@ -347,6 +423,15 @@ int ue_instance_config_validate(const struct ue_instance_config *cfg)
         return -1;
     if (cfg->voice.audio_socket[0] && cfg->voice.audio_socket[0] != '/')
         return -1;
+    if (strcasecmp(cfg->usb.profile, "mbim") &&
+        strcasecmp(cfg->usb.profile, "mbim-acm") &&
+        strcasecmp(cfg->usb.profile, "mbim-acm-audio"))
+        return -1;
+    /* The USB serial is a string descriptor: printable ASCII only. */
+    for (const char *c = cfg->device.serial; *c; c++)
+        if (*c < 0x20 || *c > 0x7e)
+            return -1;
+
     /* Permission bits only, and the owner (VirtualLTE) keeps read/write. */
     if ((cfg->voice.audio_socket_mode & ~0777u) ||
         (cfg->voice.audio_socket_mode & 0600u) != 0600u)

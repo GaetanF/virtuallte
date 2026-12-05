@@ -8,18 +8,20 @@
 
 #include "modem_state/modem_state.h"
 
-extern int acm_ep_out;
-extern int acm_ep_in;
 extern struct modem_state g_modem_state;
 extern atomic_int g_shutdown_requested;
 
-int usb_raw_open_dev(void);
-int usb_raw_init_dev(int fd, const char *driver, const char *device);
-void ep0_loop(int fd);
+struct usb_dev;
+struct usb_function_ops;
+
+/* MBIM/ACM function handlers to create the USB device with. */
+const struct usb_function_ops *core_usb_function_ops(void);
+/* Run the modem on the USB device until shutdown; starts and joins the MBIM
+ * data-plane workers. */
+int core_run(struct usb_dev *dev);
 uint32_t core_debug_last_ep0_get_id(void);
 bool core_debug_last_ep0_get_is_ps_attached(void);
 uint32_t core_debug_last_ep0_get_len(void);
-bool core_debug_use_static_ep0_in_buf(void);
 /*
  * A deferred SMS_SEND can no longer be answered (USB reset/disconnect, MBIM
  * session restart): drop it and release its IMS tracker slot. Safe to call

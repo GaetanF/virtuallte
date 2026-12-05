@@ -4,6 +4,7 @@
 #include <string.h>
 #include <strings.h>
 #include <unistd.h>
+#include <errno.h>
 #include <signal.h>
 
 #include "common/log.h"
@@ -12,6 +13,9 @@
 #include "acm/acm_worker.h"
 #include "state_bridge/state_bridge.h"
 #include "runtime/ue_instance_config.h"
+#include "usb/usb_dev.h"
+#include "usb/usb_profile.h"
+#include "usb/usb_raw_gadget.h"
 
 _Static_assert(ATOMIC_INT_LOCK_FREE == 2, "signal flag must be lock-free");
 atomic_int g_shutdown_requested;
@@ -79,6 +83,11 @@ static void apply_logging_config(const struct ue_logging_config *lc)
     }
 }
 
+static void wake_usb(void *dev)
+{
+    usb_dev_interrupt(dev);
+}
+
 int main(int argc, char **argv)
 {
     sigset_t stop_signals;
@@ -104,8 +113,9 @@ int main(int argc, char **argv)
         return 1;
     }
 
-    const char *device = "dummy_udc.0";
-    const char *driver = "dummy_udc";
+    /* Optional positional arguments override [raw_gadget] device/driver. */
+    const char *device = NULL;
+    const char *driver = NULL;
 
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--config") && i + 1 < argc) {
@@ -139,35 +149,59 @@ int main(int argc, char **argv)
     }
 
     apply_logging_config(&cfg.logging);
-    LOG_INF(CORE, "fake CDC-MBIM starting on driver=%s device=%s", driver, device);
+    if (device)
+        snprintf(cfg.usb.udc_device, sizeof(cfg.usb.udc_device), "%s", device);
+    if (driver)
+        snprintf(cfg.usb.udc_driver, sizeof(cfg.usb.udc_driver), "%s", driver);
+
+    enum usb_profile profile;
+    struct usb_identity identity = { .vid = cfg.usb.vid, .pid = cfg.usb.pid };
+    static struct usb_profile_descriptors descriptors;
+    snprintf(identity.serial, sizeof(identity.serial), "%s", cfg.device.serial);
+    if (usb_profile_parse(cfg.usb.profile, &profile) < 0 ||
+        usb_profile_build(&descriptors, profile, &identity) < 0) {
+        LOG_ERR(CORE, "USB profile %s is not available", cfg.usb.profile);
+        return 1;
+    }
+
+    struct usb_backend *backend = NULL;
+    if (cfg.usb.backend == UE_USB_BACKEND_RAW_GADGET) {
+        backend = usb_raw_gadget_create(cfg.usb.udc_driver, cfg.usb.udc_device,
+                                        &g_shutdown_requested);
+        if (!backend)
+            LOG_ERR(CORE, "Raw Gadget backend unavailable on driver=%s device=%s: %s",
+                    cfg.usb.udc_driver, cfg.usb.udc_device, strerror(errno));
+    } else {
+        LOG_ERR(CORE, "USB backend not supported by this build");
+    }
+    if (!backend)
+        return 1;
+
+    struct usb_dev *dev = usb_dev_create(backend, &descriptors.set,
+                                         core_usb_function_ops(), NULL);
+    if (!dev) {
+        backend->ops->destroy(backend);
+        return 1;
+    }
+    LOG_INF(CORE, "fake CDC-MBIM starting: backend=%s profile=%s id=%04x:%04x",
+            backend->ops->name, usb_profile_name(profile), cfg.usb.vid, cfg.usb.pid);
 
     if (state_bridge_init_default_with_config(&cfg) < 0) {
         LOG_ERR(CORE, "failed to init state bridge");
-        return 1;
-    }
-
-    int fd = usb_raw_open_dev();
-    if (fd < 0) {
-        state_bridge_shutdown_default();
-        return 1;
-    }
-    if (usb_raw_init_dev(fd, driver, device) < 0) {
-        close(fd);
-        state_bridge_shutdown_default();
+        usb_dev_destroy(dev);
         return 1;
     }
 
     struct usb_worker acm;
-    if (usb_worker_start(&acm, acm_worker, &fd) != 0) {
+    if (usb_worker_start(&acm, acm_worker, dev) != 0) {
         LOG_ERR(CORE, "failed to start ACM worker");
-        close(fd);
         state_bridge_shutdown_default();
+        usb_dev_destroy(dev);
         return 1;
     }
+    usb_worker_set_wake(&acm, wake_usb, dev);
 
-    LOG_INF(CORE, "fake CDC-MBIM ready on driver=%s device=%s", driver, device);
-
-    ep0_loop(fd);
+    int rc = core_run(dev);
 
     usb_worker_request_stop(&acm);
     if (usb_worker_join(&acm) != 0) {
@@ -175,6 +209,6 @@ int main(int argc, char **argv)
         return 1;
     }
     state_bridge_shutdown_default();
-    close(fd);
-    return 0;
+    usb_dev_destroy(dev);
+    return rc < 0 ? 1 : 0;
 }

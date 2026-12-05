@@ -1,13 +1,11 @@
 #define _GNU_SOURCE
 
 #include <errno.h>
-#include <linux/usb/raw_gadget.h>
 #include <pthread.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
-#include <sys/ioctl.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -21,8 +19,9 @@
 #include "mbim_frontend/mbim_ntb.h"
 #include "mbim_frontend/mbim_vendor_qmux.h"
 #include "mbim_frontend/mbim_voice.h"
-#include "mbim_frontend/usb_transport.h"
 #include "ep0/ep0_request.h"
+#include "usb/usb_dev.h"
+#include "usb/usb_profile.h"
 #include "state_bridge/state_bridge.h"
 #include "ue_engine/ue_engine.h"
 #include "common/log.h"
@@ -31,22 +30,11 @@
 static uint8_t last_mbim_cmd[4096];
 static uint32_t last_mbim_cmd_len = 0;
 
-struct bulk_io
-{
-    struct usb_raw_ep_io io;
-    char data[4096];
-};
-
 static uint8_t last_mbim_resp[4096];
 static uint32_t last_mbim_resp_len = 0;
 static bool g_pending_mbim_work_prev = false;
 
 struct core_runtime_context {
-    bool eps_enabled;
-    int mbim_ep_int;
-    int mbim_ep_out;
-    int mbim_ep_in;
-    int acm_ep_int;
     struct mbim_indications_state mbim_ind_state;
     struct mbim_vendor_qmux_state qmux_state;
     bool mbim_connect_activated;
@@ -76,11 +64,6 @@ struct core_runtime_context {
 };
 
 static struct core_runtime_context g_core_ctx = {
-    .eps_enabled = false,
-    .mbim_ep_int = -1,
-    .mbim_ep_out = -1,
-    .mbim_ep_in = -1,
-    .acm_ep_int = -1,
     .mbim_connect_activated = false,
     .mbim_connect_session_id = 0,
     .pending_lte_attach_status_ind = false,
@@ -89,11 +72,8 @@ static struct core_runtime_context g_core_ctx = {
     .ep0_get_in_progress = false,
 };
 
-/* Raw gadget FD, set during ep0_loop for downlink data delivery */
-static int g_gadget_fd = -1;
-
-int acm_ep_out = -1;
-int acm_ep_in = -1;
+/* USB device, set during core_run() for data delivery and notifications. */
+static struct usb_dev *g_usb_dev;
 
 static const char *cid_name(uint32_t cid)
 {
@@ -194,10 +174,6 @@ uint32_t core_debug_last_ep0_get_len(void)
     return g_last_ep0_get_len;
 }
 
-bool core_debug_use_static_ep0_in_buf(void)
-{
-    return g_debug_use_static_ep0_in_buf;
-}
 
 static void bridge_request_register_cb(void *user)
 {
@@ -729,7 +705,7 @@ static bool mbim_held_dequeue(uint8_t *out, uint32_t *out_len)
     return true;
 }
 
-static void mbim_send_response_available_notification(int fd)
+static void mbim_send_response_available_notification(struct usb_dev *dev)
 {
     static const uint8_t mbim_response_available[8] = {
         0xa1, 0x01,
@@ -738,8 +714,9 @@ static void mbim_send_response_available_notification(int fd)
         0x00, 0x00
     };
 
-    if (g_core_ctx.mbim_ep_int >= 0) {
-        struct bulk_io notif;
+    int ep_int = dev ? usb_dev_ep(dev, USB_EP_MBIM_NOTIFY) : -1;
+
+    if (ep_int >= 0) {
         bool has_work = core_has_pending_mbim_work();
         uint32_t head_id = 0;
         bool head_is_attached = false;
@@ -768,18 +745,17 @@ static void mbim_send_response_available_notification(int fd)
                     "NOTIF for head id=none queue_count=%d head_slot=%d tail_slot=%d",
                     mbim_resp_queue_count(), mbim_resp_head, mbim_resp_tail);
         }
-        memset(&notif, 0, sizeof(notif));
-        notif.io.ep = g_core_ctx.mbim_ep_int;
-        notif.io.flags = 0;
-        notif.io.length = sizeof(mbim_response_available);
-        memcpy(notif.data, mbim_response_available, sizeof(mbim_response_available));
-        mbim_log_hex("MBIM NOTIF PAYLOAD", (const uint8_t *)notif.data, notif.io.length);
+        mbim_log_hex("MBIM NOTIF PAYLOAD", mbim_response_available,
+                     sizeof(mbim_response_available));
         errno = 0;
-        int nr = ioctl(fd, USB_RAW_IOCTL_EP_WRITE, &notif.io);
-        LOG_DBG(CORE, "MBIM NOTIF POST head_id=%u rv=%d errno=%d len=%u",
-                head_id, nr, errno, notif.io.length);
+        /* ASYNC: queued until the host polls the interrupt endpoint, so the
+         * EP0 thread never waits for it (Raw Gadget still blocks as before). */
+        int nr = usb_dev_ep_write(dev, ep_int, mbim_response_available,
+                                  sizeof(mbim_response_available), USB_IO_ASYNC);
+        LOG_DBG(CORE, "MBIM NOTIF POST head_id=%u rv=%d errno=%d len=%zu",
+                head_id, nr, errno, sizeof(mbim_response_available));
         LOG_DBG(CORE, "MBIM NOTIF write ep=%d rv=%d errno=%d queue_count=%d has_work=%s",
-                g_core_ctx.mbim_ep_int, nr, errno, mbim_resp_queue_count(),
+                ep_int, nr, errno, mbim_resp_queue_count(),
                 has_work ? "yes" : "no");
         g_last_notified_head_id = head_id;
         g_last_notified_head_is_ps_attached = head_is_attached;
@@ -790,7 +766,7 @@ static void mbim_send_response_available_notification(int fd)
             LOG_DBG(CORE, "CRITICAL NOTIF PACKET_SERVICE_ATTACHED head_id=%u %s", head_id, head_desc);
     } else {
         LOG_DBG(CORE, "MBIM NOTIF skipped ep=%d queue_count=%d",
-                g_core_ctx.mbim_ep_int, mbim_resp_queue_count());
+                ep_int, mbim_resp_queue_count());
     }
 }
 
@@ -803,7 +779,7 @@ static void mbim_mark_notification_needed(const char *reason)
             g_core_ctx.notif_armed ? "yes" : "no");
 }
 
-static void mbim_try_send_deferred_notification(int fd, const char *reason)
+static void mbim_try_send_deferred_notification(struct usb_dev *dev, const char *reason)
 {
     bool has_work;
     const char *decision = "return_no_pending";
@@ -821,7 +797,7 @@ static void mbim_try_send_deferred_notification(int fd, const char *reason)
         head_present = true;
     }
 
-    if (fd < 0 || g_core_ctx.mbim_ep_int < 0)
+    if (!dev || usb_dev_ep(dev, USB_EP_MBIM_NOTIFY) < 0)
         return;
 
     if (!g_core_ctx.notif_pending) {
@@ -890,7 +866,7 @@ static void mbim_try_send_deferred_notification(int fd, const char *reason)
         return;
     }
 
-    mbim_send_response_available_notification(fd);
+    mbim_send_response_available_notification(dev);
     g_core_ctx.notif_armed = true;
     g_core_ctx.notif_pending = false;
     decision = "send";
@@ -1177,23 +1153,20 @@ static uint32_t dl_fifo_pop(uint8_t *out, uint32_t cap)
 static void *mbim_dl_worker(struct usb_worker *worker)
 {
     while (usb_worker_running(worker)) {
-        struct bulk_io tx;
-        uint32_t n = dl_fifo_pop((uint8_t *)tx.data, sizeof(tx.data));
-        int fd = g_gadget_fd;
-        int ep = g_core_ctx.mbim_ep_in;
+        uint8_t tx[4096];
+        uint32_t n = dl_fifo_pop(tx, sizeof(tx));
+        struct usb_dev *dev = g_usb_dev;
+        int ep = dev ? usb_dev_ep(dev, USB_EP_MBIM_IN) : -1;
         int rv;
 
         if (n == 0) {
             usleep(200);          /* nothing queued */
             continue;
         }
-        if (fd < 0 || ep < 0)
+        if (ep < 0)
             continue;             /* EP not up: drop (already dequeued) */
 
-        tx.io.ep = ep;
-        tx.io.flags = 0;
-        tx.io.length = (__u32)n;
-        rv = ioctl(fd, USB_RAW_IOCTL_EP_WRITE, &tx.io);
+        rv = usb_dev_ep_write(dev, ep, tx, n, 0);
         if (rv < 0)
             usleep(1000);         /* host not draining / EP error: back off */
     }
@@ -1215,7 +1188,7 @@ static int core_mbim_dl_callback(int psi, const uint8_t *data,
     (void)user_data;
     (void)psi;
 
-    if (g_gadget_fd < 0 || g_core_ctx.mbim_ep_in < 0)
+    if (!g_usb_dev || usb_dev_ep(g_usb_dev, USB_EP_MBIM_IN) < 0)
         return -1;
     if (!g_core_ctx.mbim_connect_activated)
         return -1;
@@ -1395,24 +1368,19 @@ static void ul_deframe_cb(void *user, const uint8_t *dg, uint32_t dg_len)
 static void *mbim_data_worker(struct usb_worker *worker)
 {
     while (usb_worker_running(worker)) {
-        struct bulk_io rx;
-        int fd = g_gadget_fd;
-        int ep = g_core_ctx.mbim_ep_out;
+        uint8_t rx[4096];
+        struct usb_dev *dev = g_usb_dev;
+        int ep = dev ? usb_dev_ep(dev, USB_EP_MBIM_OUT) : -1;
         int rv;
 
-        if (fd < 0 || ep < 0) {
+        if (ep < 0) {
             usleep(10000);   /* data EP not up yet */
             continue;
         }
 
-        memset(&rx, 0, sizeof(rx));
-        rx.io.ep = ep;
-        rx.io.flags = 0;
-        rx.io.length = sizeof(rx.data);
-
-        rv = ioctl(fd, USB_RAW_IOCTL_EP_READ, &rx.io);
+        rv = usb_dev_ep_read(dev, ep, rx, sizeof(rx));
         if (rv > 0)
-            mbim_ntb16_deframe((const uint8_t *)rx.data, (uint32_t)rv,
+            mbim_ntb16_deframe(rx, (uint32_t)rv,
                                ul_deframe_cb, NULL);
         else if (rv < 0)
             usleep(5000);    /* EP disabled / reset / error: back off */
@@ -1526,8 +1494,8 @@ static void core_ep0_tick(void *user)
     }
     g_pending_mbim_work_prev = pending_work;
 
-    if (g_gadget_fd >= 0) {
-        drain_pending_indications(g_gadget_fd);
+    if (g_usb_dev) {
+        drain_pending_indications(0);
         if (!mbim_resp_queue_empty() &&
             mbim_is_packet_service_attached(mbim_resp_queue[mbim_resp_head].data,
                                             mbim_resp_queue[mbim_resp_head].len)) {
@@ -1537,13 +1505,13 @@ static void core_ep0_tick(void *user)
         }
         if (mbim_resp_pending()) {
             mbim_mark_notification_needed("ep0_tick");
-            mbim_try_send_deferred_notification(g_gadget_fd, "ep0_tick");
+            mbim_try_send_deferred_notification(g_usb_dev, "ep0_tick");
         }
     }
 }
 
-static enum ep0_result core_on_send_encapsulated_command(int fd,
-                                                          struct usb_raw_control_io *io,
+static enum ep0_result core_on_send_encapsulated_command(struct usb_dev *dev,
+                                                          struct usb_ctrl_io *io,
                                                           uint16_t w_length,
                                                           void *user)
 {
@@ -1566,8 +1534,8 @@ static enum ep0_result core_on_send_encapsulated_command(int fd,
     if (copy_len > sizeof(last_mbim_cmd))
         copy_len = sizeof(last_mbim_cmd);
 
-    io->inner.length = copy_len;
-    if (usb_transport_ep0_read(fd, io) < 0)
+    io->length = copy_len;
+    if (usb_dev_ep0_read(dev, io) < 0)
         return EP0_STALL_REQ;
     LOG_DBG(CORE, "USB SEND_ENCAPS read_complete bytes=%u buf_ptr=%p",
             copy_len, (void *)io->data);
@@ -1624,13 +1592,13 @@ static enum ep0_result core_on_send_encapsulated_command(int fd,
         LOG_DBG(CORE, "USB SEND_ENCAPS prepared_response none host_wLength=%u", w_length);
     }
 
-    mbim_try_send_deferred_notification(fd, "send_encapsulated_command");
+    mbim_try_send_deferred_notification(dev, "send_encapsulated_command");
 
     return EP0_CONSUMED_REQ;
 }
 
-static enum ep0_result core_on_get_encapsulated_response(int fd,
-                                                          struct usb_raw_control_io *io,
+static enum ep0_result core_on_get_encapsulated_response(struct usb_dev *dev,
+                                                          struct usb_ctrl_io *io,
                                                           uint16_t w_length,
                                                           void *user)
 {
@@ -1773,7 +1741,8 @@ static enum ep0_result core_on_get_encapsulated_response(int fd,
     }
 
     /* Convert any pending indications (no-op while a held COMMAND remains). */
-    drain_pending_indications(fd);
+    (void)dev;
+    drain_pending_indications(0);
 
     g_core_ctx.ep0_get_in_progress = false;
 
@@ -1789,8 +1758,8 @@ static enum ep0_result core_on_get_encapsulated_response(int fd,
      * ResponseAvailable as pending here -- it must NOT be emitted from inside
      * the GET handler.
      *
-     * This handler returns to ep0_dispatch_loop(), which only THEN writes the
-     * current GET's data/status stages on EP0 (usb_transport_ep0_write). If we
+     * This handler returns to the USB core EP0 loop, which only THEN writes the
+     * current GET's data/status stages on EP0 (usb_dev run_control). If we
      * fired the interrupt-EP doorbell now, it would race ahead of the in-flight
      * EP0 control transfer. cdc_wdm/cdc_mbim hold a *single* RESPONSE_AVAILABLE:
      * a notification that arrives while a GET response is still outstanding is
@@ -1837,7 +1806,7 @@ static enum ep0_result core_on_get_encapsulated_response(int fd,
     if (resp_len == 0)
         LOG_WRN(CORE, "USB GET_ENCAPS decision=short_or_empty reason=resp_len_zero");
 
-    io->inner.length = resp_len;
+    io->length = resp_len;
     return EP0_REPLY_REQ;
 }
 
@@ -1971,7 +1940,7 @@ static void prepare_mbim_response(void)
                                                  NULL)) {
                 LOG_DBG(CORE, "queued QMI_CTL_SYNC COMMAND_DONE queue_count=%d", mbim_resp_queue_count());
                 mbim_mark_notification_needed("qmi_ctl_sync_command_done");
-                mbim_try_send_deferred_notification(g_gadget_fd, "qmi_ctl_sync_command_done");
+                mbim_try_send_deferred_notification(g_usb_dev, "qmi_ctl_sync_command_done");
             }
             return;
         }
@@ -1981,9 +1950,73 @@ static void prepare_mbim_response(void)
     }
 }
 
-void ep0_loop(int fd)
+static const struct ep0_request_context g_req_ctx = {
+    .on_send_encapsulated_command = core_on_send_encapsulated_command,
+    .on_get_encapsulated_response = core_on_get_encapsulated_response,
+    .user = NULL,
+};
+
+static enum ep0_result core_usb_setup(struct usb_dev *dev,
+                                      const struct usb_setup *setup,
+                                      struct usb_ctrl_io *io, void *user)
 {
-    g_gadget_fd = fd;
+    (void)user;
+    return ep0_handle_class_request(dev, setup, io, &g_req_ctx);
+}
+
+/* The host side of the MBIM session is gone for good (USB/IP connection
+ * closed, cable pulled): nothing queued for it can be delivered, and a
+ * doorbell left armed would silence the next session. */
+static void core_mbim_session_lost(void)
+{
+    mbim_resp_head = mbim_resp_tail = 0;
+    mbim_held_head = mbim_held_tail = 0;
+    reset_qmi_ctl_sync_state();
+    reset_mbim_standard_indication_state();
+}
+
+static void core_usb_bus_event(struct usb_dev *dev, enum usb_event_type type,
+                               void *user)
+{
+    (void)dev;
+    (void)user;
+    if (type == USB_EVENT_RESET) {
+        /* The host session dies with the bus reset: a deferred command
+         * could never receive its COMMAND_DONE. */
+        core_abandon_deferred_commands("USB reset");
+    } else if (type == USB_EVENT_DISCONNECT) {
+        core_abandon_deferred_commands("USB disconnect");
+        core_mbim_session_lost();
+    }
+}
+
+static void core_usb_tick(struct usb_dev *dev, void *user)
+{
+    (void)dev;
+    core_ep0_tick(user);
+}
+
+static const struct usb_function_ops g_core_usb_ops = {
+    .setup = core_usb_setup,
+    .bus_event = core_usb_bus_event,
+    .tick = core_usb_tick,
+};
+
+const struct usb_function_ops *core_usb_function_ops(void)
+{
+    return &g_core_usb_ops;
+}
+
+static void core_interrupt_usb(void *arg)
+{
+    usb_dev_interrupt(arg);
+}
+
+int core_run(struct usb_dev *dev)
+{
+    int rc;
+
+    g_usb_dev = dev;
 
     /* Wire downlink data delivery: ue_up → state_bridge → MBIM data EP */
     state_bridge_set_downlink_callback(core_mbim_dl_callback, NULL);
@@ -1992,22 +2025,13 @@ void ep0_loop(int fd)
      * this control loop). */
     if (core_start_data_worker() < 0) {
         state_bridge_set_downlink_callback(NULL, NULL);
-        return;
+        g_usb_dev = NULL;
+        return -1;
     }
-    struct ep0_request_context req_ctx = {
-        .eps_enabled = &g_core_ctx.eps_enabled,
-        .mbim_ep_int = &g_core_ctx.mbim_ep_int,
-        .mbim_ep_out = &g_core_ctx.mbim_ep_out,
-        .mbim_ep_in = &g_core_ctx.mbim_ep_in,
-        .acm_ep_int = &g_core_ctx.acm_ep_int,
-        .acm_ep_out = &acm_ep_out,
-        .acm_ep_in = &acm_ep_in,
-        .on_send_encapsulated_command = core_on_send_encapsulated_command,
-        .on_get_encapsulated_response = core_on_get_encapsulated_response,
-        .user = NULL,
-    };
+    usb_worker_set_wake(&g_mbim_ul_worker, core_interrupt_usb, dev);
+    usb_worker_set_wake(&g_mbim_dl_worker, core_interrupt_usb, dev);
 
-    ep0_dispatch_loop(fd, ep0_handle_request, core_ep0_tick, &req_ctx);
+    rc = usb_dev_run(dev, &g_shutdown_requested);
     state_bridge_set_downlink_callback(NULL, NULL);
     usb_worker_request_stop(&g_mbim_ul_worker);
     usb_worker_request_stop(&g_mbim_dl_worker);
@@ -2015,5 +2039,6 @@ void ep0_loop(int fd)
     int dl_join_rc = usb_worker_join(&g_mbim_dl_worker);
     if (ul_join_rc != 0 || dl_join_rc != 0)
         LOG_ERR(CORE, "failed to join MBIM data workers");
-    g_gadget_fd = -1;
+    g_usb_dev = NULL;
+    return rc;
 }

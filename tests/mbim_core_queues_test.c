@@ -1,4 +1,4 @@
-/* Linux-only: exercise the production EP0 queues and IMS-to-MBIM adapter. */
+/* Exercise the production EP0 queues and IMS-to-MBIM adapter. */
 #include <signal.h>
 #include <fcntl.h>
 #include <stdarg.h>
@@ -8,42 +8,9 @@ atomic_int g_shutdown_requested;
 #include "../src/state_bridge/state_bridge.c"
 #include "../src/core.c"
 #include "../src/ims_service/ims_ip.h"
+#include "../src/usb/usb_raw_gadget.h"
 
 #include <assert.h>
-
-static int fake_enable_fail_at = -1;
-static int fake_enable_count;
-static int fake_disable_count;
-static int fake_disabled[6];
-
-int __real_ioctl(int fd, unsigned long request, ...);
-
-int __wrap_ioctl(int fd, unsigned long request, ...)
-{
-    va_list ap;
-    va_start(ap, request);
-    if (fd == 9876) {
-        if (request == USB_RAW_IOCTL_EP_ENABLE) {
-            int current = fake_enable_count++;
-            va_end(ap);
-            if (current == fake_enable_fail_at) {
-                errno = EIO;
-                return -1;
-            }
-            return current + 1;
-        }
-        if (request == USB_RAW_IOCTL_EP_DISABLE) {
-            fake_disabled[fake_disable_count++] = va_arg(ap, int);
-            va_end(ap);
-            return 0;
-        }
-        va_end(ap);
-        assert(0);
-    }
-    void *arg = va_arg(ap, void *);
-    va_end(ap);
-    return __real_ioctl(fd, request, arg);
-}
 
 static void response(uint32_t tid)
 {
@@ -155,31 +122,16 @@ static void test_sms_when_queue_fills(void)
 
 static void test_init_failure(void)
 {
-    int fd = open("/dev/null", O_RDWR);
     char name[256];
-    assert(fd >= 0);
     memset(name, 'x', sizeof(name));
     name[sizeof(name) - 1] = '\0';
-    assert(usb_raw_init_dev(fd, name, "test") == -1);
+    /* An oversized UDC name is refused before anything is opened. */
+    assert(usb_raw_gadget_create(name, "test", &g_shutdown_requested) == NULL);
+#ifdef __linux__
     assert(errno == ENAMETOOLONG);
-    /* A device that rejects INIT must return to the caller, not exit(). */
-    assert(usb_raw_init_dev(fd, "test", "test") == -1);
-    assert(close(fd) == 0);
-
-    for (int fail = 0; fail < 6; ++fail) {
-        int endpoints[6] = { -1, -1, -1, -1, -1, -1 };
-        fake_enable_fail_at = fail;
-        fake_enable_count = fake_disable_count = 0;
-        assert(usb_transport_enable_endpoints(9876, &endpoints[0], &endpoints[1],
-                                              &endpoints[2], &endpoints[3],
-                                              &endpoints[4], &endpoints[5]) == -1);
-        assert(fake_enable_count == fail + 1);
-        assert(fake_disable_count == fail);
-        for (int i = 0; i < fail; ++i)
-            assert(fake_disabled[i] == fail - i);
-        for (int i = 0; i < 6; ++i)
-            assert(endpoints[i] == -1);
-    }
+#else
+    assert(errno == ENAMETOOLONG || errno == ENOTSUP);
+#endif
 }
 
 /*

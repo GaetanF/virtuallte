@@ -1,0 +1,96 @@
+/*
+ * USB device core, independent of the transport.
+ *
+ * Owns the descriptors, the configuration / alternate-setting / halt state and
+ * the standard EP0 requests; class and vendor requests go to the function
+ * layer (MBIM, ACM...). Functions move data with usb_dev_ep_read/write on the
+ * handles returned by usb_dev_ep(). The transport is a struct usb_backend.
+ */
+#ifndef USB_DEV_H
+#define USB_DEV_H
+
+#include <stdatomic.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "usb_backend.h"
+#include "usb_ch9.h"
+
+enum ep0_result {
+    EP0_STALL_REQ = 0,
+    EP0_REPLY_REQ = 1,     /* io->length bytes: IN data, or OUT data to read */
+    EP0_CONSUMED_REQ = 2,  /* the handler already ran the data/status stage */
+};
+
+#define USB_CTRL_MAX 4096
+
+struct usb_ctrl_io {
+    uint32_t length;
+    uint8_t data[USB_CTRL_MAX];
+};
+
+#define USB_MAX_STRINGS 16
+
+struct usb_descriptor_set {
+    uint8_t device[USB_DT_DEVICE_SIZE];
+    uint8_t qualifier[10];
+    const uint8_t *config;          /* full configuration descriptor */
+    size_t config_len;
+    uint16_t langid;
+    const char *strings[USB_MAX_STRINGS]; /* index 1..; NULL: fallback */
+    const char *string_fallback;
+};
+
+struct usb_dev;
+
+struct usb_function_ops {
+    /* Class and vendor requests. */
+    enum ep0_result (*setup)(struct usb_dev *dev, const struct usb_setup *setup,
+                             struct usb_ctrl_io *io, void *user);
+    /* Endpoints became usable (true) or unusable (false). */
+    void (*configured)(struct usb_dev *dev, bool configured, void *user);
+    void (*set_interface)(struct usb_dev *dev, uint8_t intf, uint8_t alt,
+                          void *user);
+    /* CONNECT, RESET or DISCONNECT seen on the bus. */
+    void (*bus_event)(struct usb_dev *dev, enum usb_event_type type, void *user);
+    /* Called on every loop iteration (at least every ~10 ms) on the EP0
+     * thread, outside any control transfer. */
+    void (*tick)(struct usb_dev *dev, void *user);
+};
+
+/* Takes ownership of the backend. desc must outlive the device. */
+struct usb_dev *usb_dev_create(struct usb_backend *backend,
+                               const struct usb_descriptor_set *desc,
+                               const struct usb_function_ops *ops, void *user);
+void usb_dev_destroy(struct usb_dev *dev);
+
+/* Start the backend and run the EP0 loop until *stop or a fatal error. */
+int usb_dev_run(struct usb_dev *dev, const atomic_int *stop);
+
+unsigned usb_dev_caps(const struct usb_dev *dev);
+
+/* Endpoint handle for an address of the configuration, -1 while unusable. */
+int usb_dev_ep(struct usb_dev *dev, uint8_t address);
+int usb_dev_ep_read(struct usb_dev *dev, int ep, void *buf, uint32_t len);
+int usb_dev_ep_write(struct usb_dev *dev, int ep, const void *buf, uint32_t len,
+                     unsigned flags);
+/* Wake every blocked endpoint call (worker shutdown). */
+void usb_dev_interrupt(struct usb_dev *dev);
+
+/* From a setup handler: run the OUT data stage into io->data (io->length). */
+int usb_dev_ep0_read(struct usb_dev *dev, struct usb_ctrl_io *io);
+
+/* Current alternate setting of an interface (EP0 thread). */
+uint8_t usb_dev_alt(const struct usb_dev *dev, uint8_t intf);
+
+/* Build a string descriptor (exposed for tests). */
+size_t usb_dev_string_descriptor(const struct usb_descriptor_set *desc,
+                                 uint8_t index, uint8_t *out, size_t cap);
+/* One control request through the standard/function dispatch, without the
+ * data stage (exposed for tests). */
+enum ep0_result usb_dev_handle_setup(struct usb_dev *dev,
+                                     const struct usb_setup *setup,
+                                     struct usb_ctrl_io *io);
+
+#endif
