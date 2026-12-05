@@ -1,0 +1,73 @@
+# USB qualification: backends, profiles, AT port, USB audio
+
+What was run for the USB work (core, built-in USB/IP server, AT engine,
+UAC1 audio, packaging), and at which level. Three kinds of evidence are
+kept apart:
+
+- **unit**: `make check` binaries, with a fake USB backend or a fake modem;
+- **protocol**: the USB/IP wire protocol over real sockets, with no kernel
+  driver (`usbip_engine_test`, `usbip_server_test`);
+- **real driver**: Linux kernel drivers and stock tools on the other side
+  (`vhci_hcd`, `usbip`, `cdc_mbim`, `cdc_acm`, `snd-usb-audio`,
+  `raw_gadget` + `dummy_hcd`, `mbimcli`, ModemManager, `aplay`/`arecord`).
+
+## Lab
+
+- Linux: Ubuntu 24.04.5 arm64 VM (Lima), kernel 6.8.0, usbip-utils 2.0,
+  ModemManager 1.23.4, mbimcli 1.31.2, alsa-utils 1.2.9. `dummy_hcd` is
+  built out of tree (Ubuntu does not ship it).
+- macOS 26.6 host for the native server; the VM reaches it through Lima's
+  host forwarding.
+- No gNB, 5GC or IMS core. Everything that needs the network (registration,
+  data, SMS end to end, calls) is covered by unit and integration tests
+  only; see [ims-qualification.md](ims-qualification.md) and
+  [voice-qualification.md](voice-qualification.md) for the lab procedures.
+
+## Scenarios
+
+| # | Scenario | Level | Result |
+|---|---|---|---|
+| 1 | Raw Gadget, historical profile | real driver | `dummy_hcd` + `raw_gadget`: enumerates 2c7c:0800, `cdc_mbim` and `cdc_acm` bind, MBIM device caps, AT replies. Descriptors byte-identical to cc12dbe (unit: `usb_descriptors_test` golden). |
+| 2 | USB/IP, server and client in one Linux VM | real driver | `vhci_hcd` attach over 127.0.0.1; MBIM, AT, detach / re-attach, busy import refused, server restart. |
+| 3 | USB/IP between two Linux hosts | real driver, **partial** | Server in a network namespace on 10.99.0.1, client in the root namespace over a veth link: list, attach, MBIM, AT, 5 s capture in 5.03 s. Two network stacks, one kernel: two separate machines were not available. The default loopback listen is not reachable from the other namespace. |
+| 4 | Native macOS server, Linux client | real driver | `mbim-acm-audio` served from macOS: the 7 interfaces bind (`cdc_mbim`, `cdc_acm`, `snd-usb-audio`), AT and MBIM work, full-duplex audio 10 s in 10.03 s. Isochronous gate: 1000 packets/s each way. |
+| 5 | Enumeration and drivers | real driver | `cdc_mbim` on 0-1, `cdc_acm` on 2-3, `snd-usb-audio` on 4-6 (`/proc/asound`: 8000 Hz S16_LE mono, OUT adaptive, IN async, 1 ms). Raw Gadget with `mbim-acm-audio` is refused at startup. |
+| 6 | MBIM data, SMS, voice | unit | No network in the lab. `mbim_*`, `ims_*`, `mbim_core_queues_test` (MT SMS stored even when no MBIM host reads), `ims_call_flow_test` (call audio through the socket and through the USB PCM bridge). MBIM control over the real drivers: scenarios 1-4. |
+| 7 | AT commands, AT/MBIM consistency | unit + real driver | `at_engine_test` (fake modem: registration, PDP, SMS PDU/text, calls, URCs, threads). Over `cdc_acm` with both backends: identity, SIM, CFUN and MBIM radio state agree both ways, contexts, SMS store, unknown commands ERROR, 55 reply sizes around 512/1024 bytes (ZLP), session reset on re-attach. ModemManager probes the port once and uses it (`ttyACM0 (at)`). |
+| 8 | Bidirectional USB audio | real driver + unit | `aplay` and `arecord` alone and together at real-time rate, five open/close cycles, detach while streaming, re-attach. Call audio through USB: unit (`usb_pcm_test`, `ims_call_flow_test`). |
+| 9 | Reset, disconnect, reconnect, URB cancellation | protocol + real driver | `usbip_engine_test` (UNLINK races, limits, stress), `usbip_server_test`; real: 66 UNLINKs from the host drivers, detach during MBIM/AT/iso traffic, reconnect, server restart. |
+| 10 | Restart and automatic attach | real driver | Debian package: `virtuallte-attach@` attaches on start, again after SIGKILL + restart, detaches on stop; `virtuallte-gadget@` loads `raw_gadget`/`dummy_hcd` only for a Raw Gadget instance; a USB/IP instance loads no USB module. |
+| 11 | Several instances | real driver | Two USB/IP instances (ports 3240, 3241, distinct IMSIs) and one Raw Gadget instance at once under systemd. |
+| 12 | Cuttlefish MBIM voice and PCM contract | unit | `voice_audio.*`, `mbim_voice.*` and their tests are unchanged since cc12dbe; `voice_audio_test`, `mbim_voice_test`, `ims_call_flow_test` (socket client) pass. A connected socket client always takes the call audio over USB. |
+
+Builds and sanitizers: `make check` on macOS and Linux;
+on Linux, the 35 test binaries again under ASan + LSan + UBSan
+(`-fno-sanitize-recover`, leak detection on) and under TSan, all passing.
+The whole binary ran under TSan during USB/IP attach, MBIM, AT and audio
+traffic with no report. The Debian package builds with `dpkg-buildpackage`
+(its `make test` passes) and installs on Ubuntu 24.04.
+
+## Known limits and open points
+
+- ModemManager ends in `failed: sim-missing` with both profiles because MBIM
+  `PIN` is not implemented; it was already so at cc12dbe.
+- MikroTik RouterOS was not available in the lab: its recognition of both
+  compositions is not qualified here. The `mbim-acm` descriptors are
+  byte-identical to the historical ones.
+- The AT port answers `+CSQ: 99,99` (no signal is modelled) and `ERROR` to
+  `+QENG` and `+QCAINFO`, which the old stub faked.
+- USB/IP has no authentication: listen on loopback (the default) or on a
+  trusted network only.
+
+## Re-running
+
+```sh
+make check                                    # unit + protocol, any OS
+make usb-qual                                 # isochronous gate tools
+# [usb] backend=usbip, profile=mbim-acm-audio
+./virtuallte --config ue1.conf
+sudo modprobe vhci-hcd snd-usb-audio          # on the Linux client
+sudo usbip attach -r <server> -b 1-1
+mbimcli -d /dev/cdc-wdm0 -p --query-device-caps
+arecord -D hw:<card>,0 -f S16_LE -r 8000 -c 1 -d 10 cap.wav
+```
