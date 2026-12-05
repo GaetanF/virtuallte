@@ -39,6 +39,7 @@ sysconfdir     ?= /etc
 unitdir        ?= /lib/systemd/system
 modulesloaddir ?= $(prefix)/lib/modules-load.d
 modprobedir    ?= $(sysconfdir)/modprobe.d
+libexecdir     ?= $(prefix)/libexec
 confdir        := $(sysconfdir)/virtuallte
 
 # Standalone unit tests (compiled+run by `make check`). ue_network_backend_test
@@ -117,6 +118,10 @@ install: $(TARGET)
 	install -D -m 0755 $(TARGET) $(DESTDIR)$(sbindir)/virtuallte
 	install -D -m 0644 packaging/virtuallte@.service \
 		$(DESTDIR)$(unitdir)/virtuallte@.service
+	install -D -m 0644 packaging/virtuallte-attach@.service \
+		$(DESTDIR)$(unitdir)/virtuallte-attach@.service
+	install -D -m 0755 packaging/virtuallte-usbip-attach \
+		$(DESTDIR)$(libexecdir)/virtuallte/usbip-attach
 	install -D -m 0644 packaging/virtuallte.modules-load.conf \
 		$(DESTDIR)$(modulesloaddir)/virtuallte.conf
 	# Shipped DISABLED: modprobe.d only loads *.conf, so the .example suffix

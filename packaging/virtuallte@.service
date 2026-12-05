@@ -5,6 +5,9 @@ After=network-online.target
 Wants=network-online.target
 # Each instance reads its own config: virtuallte@ue1 -> /etc/virtuallte/ue1.conf
 ConditionPathExists=/etc/virtuallte/%i.conf
+# Local USB/IP attachment, only when the instance asks for it ([usbip]
+# auto_attach=true); a no-op for Raw Gadget instances.
+Wants=virtuallte-attach@%i.service
 
 [Service]
 Type=simple

@@ -1,0 +1,85 @@
+#!/bin/sh
+# Attach / detach a VirtualLTE instance served by the built-in USB/IP server
+# to this host's vhci_hcd. Driven by virtuallte-attach@.service; reads the
+# instance's [usb] backend and [usbip] listen, port, busid, auto_attach.
+#
+#   virtuallte-usbip-attach check|attach|detach <instance>
+#
+# check exits 0 only for backend=usbip with auto_attach enabled, so the unit
+# is skipped (not failed) everywhere else.
+set -eu
+
+action=${1:-}
+instance=${2:-}
+conf=${VIRTUALLTE_CONFDIR:-/etc/virtuallte}/$instance.conf
+
+case "$instance" in
+    ''|*/*|.*) echo "usage: $0 check|attach|detach <instance>" >&2; exit 2 ;;
+esac
+[ -r "$conf" ] || { echo "$conf: not readable" >&2; exit 2; }
+
+# ini_get SECTION KEY DEFAULT: last value wins, case-insensitive names,
+# inline "#"/";" comments and surrounding blanks stripped.
+ini_get() {
+    awk -v sec="$1" -v key="$2" -v def="$3" '
+        BEGIN { s = tolower(sec); k = tolower(key); v = def }
+        /^[ \t]*[#;]/ { next }
+        /^[ \t]*\[/ { cur = tolower($0); gsub(/^[ \t]*\[|\][ \t]*$/, "", cur); next }
+        cur == s {
+            line = $0; sub(/[ \t]+[#;].*$/, "", line)
+            n = index(line, "="); if (!n) next
+            name = substr(line, 1, n - 1); gsub(/^[ \t]+|[ \t]+$/, "", name)
+            if (tolower(name) != k) next
+            val = substr(line, n + 1); gsub(/^[ \t]+|[ \t]+$/, "", val); v = val
+        }
+        END { print v }' "$conf"
+}
+
+backend=$(ini_get usb backend raw-gadget)
+auto=$(ini_get usbip auto_attach false)
+listen=$(ini_get usbip listen 127.0.0.1)
+port=$(ini_get usbip port 3240)
+busid=$(ini_get usbip busid 1-1)
+
+# A wildcard listen address is reached through the loopback.
+case "$listen" in
+    0.0.0.0|'*') host=127.0.0.1 ;;
+    ::|'[::]') host=::1 ;;
+    *) host=$listen ;;
+esac
+
+# The vhci port currently attached to usbip://host:port/busid, if any.
+attached_port() {
+    usbip port 2>/dev/null | awk -v url="usbip://$host:$port/$busid" '
+        /^Port [0-9]+:/ { p = $2; sub(/:$/, "", p); p += 0 }
+        index($0, url) { print p; exit }'
+}
+
+case "$action" in
+check)
+    [ "$backend" = usbip ] || exit 1
+    case "$(echo "$auto" | tr 'A-Z' 'a-z')" in
+        1|yes|true|on) exit 0 ;;
+        *) exit 1 ;;
+    esac
+    ;;
+attach)
+    modprobe vhci-hcd
+    [ -z "$(attached_port)" ] || exit 0
+    # The server comes up asynchronously after its unit starts.
+    i=0
+    while ! usbip --tcp-port "$port" attach -r "$host" -b "$busid"; do
+        i=$((i + 1))
+        [ "$i" -lt 20 ] || { echo "attach to $host:$port/$busid failed" >&2; exit 1; }
+        sleep 0.5
+    done
+    ;;
+detach)
+    p=$(attached_port)
+    [ -z "$p" ] || usbip detach -p "$p"
+    ;;
+*)
+    echo "usage: $0 check|attach|detach <instance>" >&2
+    exit 2
+    ;;
+esac

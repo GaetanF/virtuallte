@@ -68,6 +68,32 @@ enabled=false
 # audio_socket=/run/virtuallte/ue1/audio.sock
 # audio_socket_mode=0660
 
+# USB device. backend: raw-gadget (default, Linux raw_gadget + a UDC such as
+# dummy_hcd) or usbip (built-in USB/IP server, no kernel module on this
+# host). profile: mbim-acm (default; "mbim" is an alias). vid/pid default to
+# the historical 2c7c:0800.
+[usb]
+backend=raw-gadget
+profile=mbim-acm
+# vid=2c7c
+# pid=0800
+
+[raw_gadget]
+driver=dummy_udc
+device=dummy_udc.0
+
+# Built-in USB/IP server (backend=usbip). USB/IP has no authentication or
+# encryption: keep the loopback unless remote clients must attach, and then
+# restrict access to the port. Give each instance its own port. auto_attach
+# makes virtuallte-attach@<instance>.service attach it to this host's
+# vhci_hcd; remote clients run `usbip --tcp-port <port> attach -r <host> -b
+# <busid>` themselves.
+[usbip]
+listen=127.0.0.1
+port=3240
+busid=1-1
+auto_attach=false
+
 # Optional capture of the internal IMS user plane (raw IP on the IMS PDU
 # session) as a libpcap file, for inspecting SIP/RTP with Wireshark/tcpdump.
 [pcap]

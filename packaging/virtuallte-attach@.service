@@ -1,0 +1,31 @@
+[Unit]
+Description=Attach VirtualLTE instance %i to this host over USB/IP
+Documentation=file:/usr/share/doc/virtuallte/README.md
+# Pulled in by virtuallte@%i.service; skipped unless /etc/virtuallte/%i.conf
+# says [usb] backend=usbip and [usbip] auto_attach=true. Remote clients run
+# `usbip attach` themselves: nothing here is needed on the server host.
+BindsTo=virtuallte@%i.service
+After=virtuallte@%i.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecCondition=/usr/libexec/virtuallte/usbip-attach check %i
+ExecStart=/usr/libexec/virtuallte/usbip-attach attach %i
+ExecStop=/usr/libexec/virtuallte/usbip-attach detach %i
+
+# --- Privilege separation ---
+# The USB/IP server (virtuallte@%i) does not attach anything itself. This
+# unit only loads vhci-hcd and writes the vhci attach/detach files in sysfs.
+CapabilityBoundingSet=CAP_SYS_MODULE CAP_DAC_OVERRIDE
+NoNewPrivileges=yes
+ProtectSystem=full
+ProtectHome=yes
+PrivateTmp=yes
+ProtectControlGroups=yes
+ProtectKernelLogs=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
