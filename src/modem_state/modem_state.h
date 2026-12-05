@@ -28,6 +28,9 @@ struct modem_ip_config {
 
 /* DNN of the internal IMS PDU session (never offered to the MBIM host). */
 #define MODEM_IMS_DNN "ims"
+/* Largest incoming SMS PDU ([SCA][TPDU]) one slot of the SMS store holds;
+ * the state bridge accepts nothing larger, so what it accepts can be stored. */
+#define MODEM_SMS_PDU_MAX 256
 
 /* Real state of the data PDU session (mirrors the engine SM state). */
 enum modem_data_state {

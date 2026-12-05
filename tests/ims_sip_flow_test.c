@@ -7,6 +7,8 @@
  * service's internal-PDU callbacks.
  */
 
+#include <errno.h>
+
 #include "sip_test_peer.h"
 
 #include "../src/ims_service/ims_digest.h"
@@ -97,6 +99,7 @@ static int cseq_num(const struct peer_msg *m)
 struct mt_capture {
     pthread_mutex_t lock;
     int count;
+    int refuse;          /* returned instead of accepting (0: accept) */
     uint8_t pdu[512];
     size_t len;
 };
@@ -106,6 +109,11 @@ static int sms_dl(const uint8_t *pdu, size_t len, void *ud)
     struct mt_capture *c = ud;
 
     pthread_mutex_lock(&c->lock);
+    if (c->refuse) {
+        int rc = c->refuse;
+        pthread_mutex_unlock(&c->lock);
+        return rc;
+    }
     c->count++;
     memcpy(c->pdu, pdu, len);
     c->len = len;
@@ -131,6 +139,40 @@ static void *stop_thread(void *ud)
     ims_service_stop(s->svc);
     s->took_ms = test_now_ms() - t0;
     return NULL;
+}
+
+/* One MT MESSAGE carrying `rp` from the IP-SM-GW: the UE answers 200 to it
+ * and then sends its RP answer in a new MESSAGE, returned in *rp_out. */
+static void mt_round(struct sip_peer *peer, const uint8_t *rp, size_t rp_len,
+                     const char *tag, uint8_t *rp_out, size_t *rp_out_len)
+{
+    char hdr[1024], v[512];
+    uint8_t buf[1200];
+    struct peer_msg m;
+    const uint8_t *body;
+    size_t n, blen;
+
+    n = (size_t)snprintf(hdr, sizeof(hdr),
+        "MESSAGE sip:208010123456789@10.60.0.2:5062 SIP/2.0\r\n"
+        "Via: SIP/2.0/UDP 10.60.0.1:5060;branch=z9hG4bK%s\r\n"
+        "From: <sip:+33611223344@ims.test>;tag=mt1\r\n"
+        "To: <sip:+33600000001@ims.test>\r\n"
+        "P-Asserted-Identity: <sip:ipsmgw@ims.test>\r\n"
+        "Call-ID: %s@ims.test\r\nCSeq: 1 MESSAGE\r\n"
+        "Content-Type: application/vnd.3gpp.sms\r\n"
+        "Content-Length: %zu\r\n\r\n", tag, tag, rp_len);
+    memcpy(buf, hdr, n);
+    memcpy(buf + n, rp, rp_len);
+    peer_inject_bytes(peer, buf, n + rp_len, 5060, 5062);
+    /* The SIP transaction is acknowledged whatever the RP outcome. */
+    assert(peer_wait(peer, "SIP/2.0 200", 2000, &m) == 0);
+    assert(peer_wait(peer, "MESSAGE sip:ipsmgw@ims.test", 2000, &m) == 0);
+    assert(sip_hdr(m.text, "Route", v, sizeof(v)) == 0);
+    body = sip_body(&m, &blen);
+    assert(blen <= 16);
+    memcpy(rp_out, body, blen);
+    *rp_out_len = blen;
+    peer_respond(peer, &m, 200, "OK", NULL, NULL, NULL, 0);
 }
 
 int main(void)
@@ -300,6 +342,59 @@ int main(void)
         assert(mt.count == 1);
         /* [SCA = RP-OA LV][TPDU] */
         assert(mt.pdu[0] == 0x07 && mt.pdu[1] == 0x91 && mt.len == 8 + 0x0e);
+        pthread_mutex_unlock(&mt.lock);
+    }
+
+    /* 7b. No room in the frontend: RP-ERROR cause 22 (TP-FCS memory
+     *     capacity exceeded) and nothing delivered; the SC's retransmission
+     *     is evaluated again (not taken for a duplicate) and refused while
+     *     full; once there is room it is accepted and RP-ACKed, and a later
+     *     retransmission of it is RP-ACKed without a second delivery. A PDU
+     *     the frontend can never keep gets cause 111. */
+    {
+        static const uint8_t rpdata2[] = {
+            0x01, 0x08,                               /* RP-DATA n->ms, MR=8 */
+            0x07, 0x91, 0x33, 0x06, 0x00, 0x00, 0x10, 0xf0,
+            0x00,
+            0x0e, 0x04, 0x0b, 0x91, 0x33, 0x16, 0x21, 0x43, 0xf4, 0x00, 0x00,
+            0x62, 0x10, 0x21, 0x01 };
+        static const uint8_t rpdata3[] = {
+            0x01, 0x09,
+            0x07, 0x91, 0x33, 0x06, 0x00, 0x00, 0x10, 0xf0,
+            0x00,
+            0x0e, 0x04, 0x0b, 0x91, 0x33, 0x16, 0x21, 0x43, 0xf4, 0x00, 0x00,
+            0x62, 0x10, 0x21, 0x02 };
+        static const uint8_t err22[] = {0x04, 0x08, 0x01, 0x16, 0x41, 0x03, 0x00, 0xd3, 0x00};
+        static const uint8_t err111[] = {0x04, 0x09, 0x01, 0x6f, 0x41, 0x03, 0x00, 0xff, 0x00};
+        uint8_t rp[16];
+        size_t rpl;
+
+        pthread_mutex_lock(&mt.lock);
+        mt.refuse = -ENOSPC;
+        pthread_mutex_unlock(&mt.lock);
+        mt_round(&peer, rpdata2, sizeof(rpdata2), "full1", rp, &rpl);
+        assert(rpl == sizeof(err22) && !memcmp(rp, err22, rpl));
+        mt_round(&peer, rpdata2, sizeof(rpdata2), "full2", rp, &rpl);
+        assert(rpl == sizeof(err22) && !memcmp(rp, err22, rpl));
+        pthread_mutex_lock(&mt.lock);
+        assert(mt.count == 1);
+        mt.refuse = 0;
+        pthread_mutex_unlock(&mt.lock);
+
+        mt_round(&peer, rpdata2, sizeof(rpdata2), "room1", rp, &rpl);
+        assert(rpl == 6 && rp[0] == 0x02 && rp[1] == 0x08);
+        mt_round(&peer, rpdata2, sizeof(rpdata2), "room2", rp, &rpl);
+        assert(rpl == 6 && rp[0] == 0x02 && rp[1] == 0x08);
+        pthread_mutex_lock(&mt.lock);
+        assert(mt.count == 2 && mt.pdu[mt.len - 1] == 0x01);
+        mt.refuse = -EMSGSIZE;
+        pthread_mutex_unlock(&mt.lock);
+
+        mt_round(&peer, rpdata3, sizeof(rpdata3), "big1", rp, &rpl);
+        assert(rpl == sizeof(err111) && !memcmp(rp, err111, rpl));
+        pthread_mutex_lock(&mt.lock);
+        assert(mt.count == 2);
+        mt.refuse = 0;
         pthread_mutex_unlock(&mt.lock);
     }
 

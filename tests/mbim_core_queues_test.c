@@ -174,6 +174,82 @@ static void test_sms_store_full(void)
     reset_mbim_standard_indication_state();
 }
 
+/* Marker (pdu[1]) of the newest stored message, for full-size test PDUs;
+ * the 16-byte ones are counted apart. */
+static void record_newest(int *markers, int *n, int *extra)
+{
+    uint32_t idx[8];
+    uint8_t out[MODEM_SMS_PDU_MAX];
+    size_t cnt = mbim_handlers_sms_store_list(idx, 8), len;
+    bool unread;
+
+    assert(cnt > 0);
+    assert(mbim_handlers_sms_store_get(idx[cnt - 1], out, sizeof(out), &len, &unread));
+    if (len == MODEM_SMS_PDU_MAX)
+        markers[(*n)++] = out[1];
+    else
+        (*extra)++;
+}
+
+/* Store (8) and bridge queue full: the next SMS is refused with -ENOSPC
+ * (RP-ERROR 22 upstream), nothing accepted is ever lost, and capacity freed
+ * in the store makes room in the queue again. Oversized PDUs are refused
+ * up front (-EMSGSIZE): what the bridge accepts always fits a store slot. */
+static void test_sms_saturation(void)
+{
+    static uint8_t pdu[MODEM_SMS_PDU_MAX + 1];
+    int accepted = 0;
+    uint32_t d;
+
+    memset(pdu, 0x11, sizeof(pdu));
+    pdu[0] = 0;
+    mbim_handlers_sms_store_reset();
+    reset_mbim_standard_indication_state();
+    while (state_bridge_has_pending_sms())
+        core_store_incoming_sms(), mbim_handlers_sms_store_reset();
+
+    assert(bridge_sms_downlink_cb(pdu, MODEM_SMS_PDU_MAX + 1, g_default_bridge) == -EMSGSIZE);
+    for (int i = 0; i < 8; i++)
+        assert(mbim_handlers_sms_store_append(pdu, 16, NULL));
+    for (;;) {
+        pdu[1] = (uint8_t)accepted;
+        int rc = bridge_sms_downlink_cb(pdu, MODEM_SMS_PDU_MAX, g_default_bridge);
+        if (rc == -ENOSPC)
+            break;
+        assert(rc == 0);
+        accepted++;
+    }
+    assert(accepted >= 8);                     /* the queue's own capacity */
+    core_store_incoming_sms();                 /* store full: all held */
+    assert(bridge_sms_downlink_cb(pdu, 16, g_default_bridge) == -ENOSPC);
+
+    /* One message deleted: one comes in from the queue, one more fits. */
+    int markers[32], n_markers = 0, extra = 0;
+
+    assert(mbim_handlers_sms_store_delete(MBIM_SMS_FLAG_INDEX, 1, &d) && d == 1);
+    core_store_incoming_sms();
+    record_newest(markers, &n_markers, &extra);
+    assert(bridge_sms_downlink_cb(pdu, 16, g_default_bridge) == 0);
+    assert(bridge_sms_downlink_cb(pdu, 16, g_default_bridge) == -ENOSPC);
+
+    /* Everything accepted reaches the store, once and in order, as room
+     * appears. */
+    while (state_bridge_has_pending_sms()) {
+        uint32_t idx[8];
+
+        assert(mbim_handlers_sms_store_list(idx, 8) == 8);
+        assert(mbim_handlers_sms_store_delete(MBIM_SMS_FLAG_INDEX, idx[0], &d));
+        core_store_incoming_sms();
+        record_newest(markers, &n_markers, &extra);
+    }
+    assert(n_markers == accepted && extra == 1);
+    for (int k = 0; k < accepted; k++)
+        assert(markers[k] == k);
+    assert(!state_bridge_has_pending_sms());
+    mbim_handlers_sms_store_reset();
+    reset_mbim_standard_indication_state();
+}
+
 static void test_init_failure(void)
 {
     char name[256];
@@ -742,6 +818,7 @@ int main(void)
     test_order_and_saturation();
     test_sms_when_queue_fills();
     test_sms_store_full();
+    test_sms_saturation();
     test_deferred_sms_send_lifecycle();
     test_deferred_connect();
     test_voice_indications();

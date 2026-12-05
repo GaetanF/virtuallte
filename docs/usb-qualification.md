@@ -61,10 +61,9 @@ were run again at the final revision.
   `mbim-acm` descriptors and the MBIM data classes are the historical ones),
   Open5GS/Kamailio (registration, data, SMS and calls end to end, AT network
   commands), Cuttlefish (voice contract with the real frontend).
-- Incoming SMS: the IMS side sends RP-ACK before the message reaches the
-  store (unchanged). A full store now holds messages in the bridge queue
-  (16); beyond that they are dropped after being acknowledged. Answering
-  RP-ERROR "memory capacity exceeded" would be an IMS change, not done.
+- Incoming SMS saturation: RP-ACK only once the SMS is accepted (store, or
+  the internal queue that holds it until stored); otherwise RP-ERROR cause 22.
+  No RP-SMMA when room comes back: see ims-qualification.md §6.
 - ModemManager logs "MBIM error: Busy" while it probes QMI over MBIM; it then
   concludes the device is not QMI capable, as it should.
 - Basic-connect CIDs without a handler (SIGNAL_STATE, HOME_PROVIDER,

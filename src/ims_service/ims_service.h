@@ -14,6 +14,9 @@ struct ims_service;
 typedef int (*ims_service_tx_ip_cb)(const uint8_t *packet,
                                     size_t packet_len,
                                     void *user_data);
+/* Incoming SMS for the frontend. Returns 0 once the frontend keeps it (it is
+ * then RP-ACKed), -ENOSPC when it has no room (RP-ERROR cause 22), another
+ * negative errno when it cannot take it at all (RP-ERROR cause 111). */
 typedef int (*ims_service_sms_downlink_cb)(const uint8_t *pdu,
                                            size_t pdu_len,
                                            void *user_data);

@@ -233,6 +233,28 @@ static void send_rp_ack(struct ims_service *svc, const char *target, uint8_t mr)
         LOG_WRN(IMS, "IMS SMS RP-ACK send failed (mr=%u)", mr);
 }
 
+static void send_rp_error(struct ims_service *svc, const char *target, uint8_t mr,
+                          uint8_t cause)
+{
+    uint8_t err[9];
+    size_t len = ims_sms_build_rp_error(mr, cause, err);
+
+    if (send_sms_message(svc, target, err, len, on_message_response, svc) == 0)
+        LOG_WRN(IMS, "IMS SMS MT refused: RP-ERROR cause %u sent (mr=%u) to %s",
+                cause, mr, target);
+    else
+        LOG_WRN(IMS, "IMS SMS RP-ERROR send failed (mr=%u)", mr);
+}
+
+/*
+ * Two acknowledgements, distinct: the SIP 200 to the MESSAGE (sent before
+ * this, it only says the request arrived) and the RP-layer answer in a new
+ * MESSAGE to the SC. RP-ACK means the UE took the SMS: it is sent only once
+ * the frontend accepted it (the state bridge keeps it until it is stored).
+ * When the frontend cannot take it, RP-ERROR: cause 22 "memory capacity
+ * exceeded" when there is no room, which makes the SC keep the message and
+ * retry it later.
+ */
 static void handle_sms_request(struct ims_service *svc,
                                const struct ims_sip_msg *req)
 {
@@ -243,6 +265,8 @@ static void handle_sms_request(struct ims_service *svc,
     ims_service_sms_downlink_cb cb;
     void *cb_data;
     bool matched;
+    int rc;
+    uint8_t refuse = 0;
 
     if (!ims_sip_msg_body(req, "application/vnd.3gpp.sms", &body, &len))
         return;
@@ -270,27 +294,37 @@ static void handle_sms_request(struct ims_service *svc,
         LOG_WRN(IMS, "IMS SMS MT: malformed RPDU len=%zu", len);
         return;
     case IMS_SMS_MT_DUPLICATE:
-        LOG_INF(IMS, "IMS SMS MT duplicate (retransmit), re-ACK only");
+        LOG_INF(IMS, "IMS SMS MT duplicate of an accepted SMS (retransmit), re-ACK only");
         break;
     case IMS_SMS_MT_DELIVER:
         pthread_mutex_lock(&svc->lock);
         cb = svc->sms_dl_cb;
         cb_data = svc->sms_dl_cb_data;
         pthread_mutex_unlock(&svc->lock);
-        if (cb && cb(mt.pdu, mt.pdu_len, cb_data) == 0)
+        rc = cb ? cb(mt.pdu, mt.pdu_len, cb_data) : -ENOSPC;
+        if (rc == 0) {
+            ims_sms_relay_accepted(&svc->relay, body, len);
             LOG_INF(IMS, "IMS SMS received (MT) %zu bytes", mt.pdu_len);
+        } else {
+            refuse = rc == -ENOSPC ? IMS_RP_CAUSE_MEMORY_EXCEEDED
+                                   : IMS_RP_CAUSE_PROTOCOL_ERROR;
+        }
         break;
     }
 
-    /* TS 24.341 §5.3.2.4: the RP-ACK goes back to the SC, identified by the
-     * asserted identity of the delivering MESSAGE (From as a fallback). */
+    /* TS 24.341 §5.3.2.4: the RP answer goes back to the SC, identified by
+     * the asserted identity of the delivering MESSAGE (From as a fallback). */
     if (ims_sip_msg_header(req, "P-Asserted-Identity", 0, hdr, sizeof(hdr)) >= 0)
         addr_spec(hdr, sender, sizeof(sender));
     else if (ims_sip_msg_from_uri(req, hdr, sizeof(hdr)) >= 0)
         addr_spec(hdr, sender, sizeof(sender));
     else
         sender[0] = '\0';
-    if (sender[0])
+    if (!sender[0])
+        return;
+    if (refuse)
+        send_rp_error(svc, sender, mt.mr, refuse);
+    else
         send_rp_ack(svc, sender, mt.mr);
 }
 

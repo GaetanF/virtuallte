@@ -272,17 +272,20 @@ static int bridge_sms_downlink_cb(const uint8_t *pdu, size_t len, void *user_dat
     struct state_bridge *b = user_data;
 
     if (!b || !pdu || len == 0)
-        return -1;
-    if (len > sizeof(b->sms_queue[0].data)) {
-        LOG_WRN(SBRG, "incoming SMS too large len=%zu", len);
-        return -1;
+        return -EINVAL;
+    if (len > MODEM_SMS_PDU_MAX) {
+        LOG_WRN(SBRG, "incoming SMS too large for the store len=%zu", len);
+        return -EMSGSIZE;
     }
 
+    /* Accepted means kept: the queue is only ever drained into the store
+     * (which holds messages here while it is full), so the SMS can be
+     * RP-ACKed. Full: refused, the network keeps it. */
     pthread_mutex_lock(&b->sms_lock);
     if (sms_queue_full(b)) {
         pthread_mutex_unlock(&b->sms_lock);
-        LOG_WRN(SBRG, "incoming SMS queue full, dropping");
-        return -1;
+        LOG_WRN(SBRG, "incoming SMS queue full: refused (memory capacity exceeded)");
+        return -ENOSPC;
     }
 
     memcpy(b->sms_queue[b->sms_tail].data, pdu, len);

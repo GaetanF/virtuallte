@@ -70,7 +70,7 @@ static void init_command_done(uint8_t *resp, const uint8_t *cmd, uint32_t tid, u
 /* ---- Internal SMS store (incoming SMS over IMS, read by the host) ---- */
 
 #define MBIM_SMS_STORE_MAX 8
-#define MBIM_SMS_PDU_MAX   256
+#define MBIM_SMS_PDU_MAX   MODEM_SMS_PDU_MAX
 
 struct mbim_sms_store_entry {
     bool used;

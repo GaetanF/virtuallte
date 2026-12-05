@@ -85,15 +85,27 @@ part of the `SEND_ENCAPSULATED_COMMAND` transfer.
 ## 5. SMS mobile-terminated (MT)
 
 1. Send an SMS to the UE's MSISDN from the network side.
-2. Expect the SIP `MESSAGE` to be acknowledged with `200 OK`, the RP-ACK
-   (`0x02`, MS -> Network, echoing the RP-MR) to be sent back, and the PDU to be
-   queued for the host.
-3. `SMS_READ` / the unsolicited `SMS_READ` indication delivers the messages. The
-   store holds at most `MBIM_SMS_STORE_MAX` messages; a full store is reported
-   via `MESSAGE_STORE_STATUS` (`MESSAGE_STORE_FULL`) and new messages are
-   rejected instead of overwriting unread ones.
+2. Expect the SIP `MESSAGE` to be acknowledged with `200 OK` (the request
+   arrived), then the RP answer in a new `MESSAGE` to the SC: RP-ACK (`0x02`,
+   echoing the RP-MR) once the UE has accepted the PDU for the host.
+3. `SMS_READ` / the unsolicited `SMS_READ` indication delivers the messages (and
+   AT `+CMTI` / `+CMGL`). The store holds at most `MBIM_SMS_STORE_MAX` (8)
+   messages and never overwrites unread ones; a full store holds newer
+   messages in the UE's internal queue (15) until the host deletes one.
+4. Saturation (store and queue full): the SMS still gets `200 OK`, then
+   RP-ERROR (`0x04`) with RP-Cause 22 "memory capacity exceeded" and TP-FCS
+   0xD3; the SC keeps it. A retransmission is evaluated again (RP-ACK once
+   there is room); the retransmission of an SMS already accepted is RP-ACKed
+   again and not delivered twice. Log: `IMS SMS MT refused: RP-ERROR cause 22`.
 
 ## 6. Known limits
+
+- After an RP-ERROR cause 22 the UE does not send RP-SMMA (memory available,
+  TS 24.011 §7.3.2) when room comes back: SMMA over IMS is not implemented.
+  The SC delivers the waiting messages on its own retry schedule, which on
+  some networks is only after the next registration, so delivery can be
+  delayed, not lost. The internal queue lives in memory only: SMS accepted
+  but not yet stored are lost if VirtualLTE stops (no persistence).
 
 - SMS over NAS is out of scope; only SMS over IMS is implemented.
 - IMS security agreement (IPsec, Sec-Agree), SRTP and dedicated QoS flows /

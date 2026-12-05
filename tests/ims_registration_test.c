@@ -228,8 +228,26 @@ static void test_sms_addressing(void)
            mt.report == IMS_RP_RESPONSE_ACK);
     ims_sms_classify_mt(&relay, rp_data, sizeof(rp_data), &mt);
     assert(mt.kind == IMS_SMS_MT_DELIVER && mt.mr == 9);
+    /* Not accepted (refused with RP-ERROR): its retransmission is new. */
+    ims_sms_classify_mt(&relay, rp_data, sizeof(rp_data), &mt);
+    assert(mt.kind == IMS_SMS_MT_DELIVER);
+    /* Accepted: the retransmission is a duplicate. */
+    ims_sms_relay_accepted(&relay, rp_data, sizeof(rp_data));
     ims_sms_classify_mt(&relay, rp_data, sizeof(rp_data), &mt);
     assert(mt.kind == IMS_SMS_MT_DUPLICATE);
+
+    /* RP-ERROR (MS->N), TS 24.011 §7.3.4: MTI 4, MR, RP-Cause LV, RP-UD with
+     * an SMS-DELIVER-REPORT whose TP-FCS matches the cause. */
+    {
+        uint8_t e[9];
+        static const uint8_t full[] = {0x04, 0x09, 0x01, 0x16, 0x41, 0x03, 0x00, 0xd3, 0x00};
+        static const uint8_t other[] = {0x04, 0x0a, 0x01, 0x6f, 0x41, 0x03, 0x00, 0xff, 0x00};
+
+        assert(ims_sms_build_rp_error(9, IMS_RP_CAUSE_MEMORY_EXCEEDED, e) == 9);
+        assert(!memcmp(e, full, 9));
+        assert(ims_sms_build_rp_error(10, IMS_RP_CAUSE_PROTOCOL_ERROR, e) == 9);
+        assert(!memcmp(e, other, 9));
+    }
 }
 
 int main(void)

@@ -78,16 +78,22 @@ void ims_sms_classify_mt(struct ims_sms_relay *relay, const uint8_t *body,
     }
     out->pdu_len = (size_t)pdu_len;
     /* The SMSC retransmits an un-acked SMS with the identical RPDU (TP-SCTS
-     * included), whereas a distinct SMS always differs. */
+     * included), whereas a distinct SMS always differs. Only an accepted
+     * one counts: a refused SMS sent again must be evaluated again. */
     if (len == relay->last_mt_len && !memcmp(body, relay->last_mt, len)) {
         out->kind = IMS_SMS_MT_DUPLICATE;
         return;
     }
+    out->kind = IMS_SMS_MT_DELIVER;
+}
+
+void ims_sms_relay_accepted(struct ims_sms_relay *relay, const uint8_t *body,
+                            size_t len)
+{
     if (len <= sizeof(relay->last_mt)) {
         memcpy(relay->last_mt, body, len);
         relay->last_mt_len = len;
     }
-    out->kind = IMS_SMS_MT_DELIVER;
 }
 
 size_t ims_sms_build_rp_ack(uint8_t mr, uint8_t out[6])
@@ -99,4 +105,18 @@ size_t ims_sms_build_rp_ack(uint8_t mr, uint8_t out[6])
     out[4] = 0x00;      /* SMS-DELIVER-REPORT, TP-MTI=0 */
     out[5] = 0x00;      /* TP-PI = 0 */
     return 6;
+}
+
+size_t ims_sms_build_rp_error(uint8_t mr, uint8_t cause, uint8_t out[9])
+{
+    out[0] = 0x04;      /* RP-MTI: RP-ERROR (MS -> Network) */
+    out[1] = mr;
+    out[2] = 0x01;      /* RP-Cause length */
+    out[3] = (uint8_t)(cause & 0x7f);
+    out[4] = 0x41;      /* RP-User-Data IEI */
+    out[5] = 0x03;      /* length */
+    out[6] = 0x00;      /* SMS-DELIVER-REPORT, TP-MTI=0 */
+    out[7] = cause == IMS_RP_CAUSE_MEMORY_EXCEEDED ? 0xd3 : 0xff;   /* TP-FCS */
+    out[8] = 0x00;      /* TP-PI = 0 */
+    return 9;
 }
