@@ -9,6 +9,7 @@
 
 #include <pjlib.h>
 #include <pjsip.h>
+#include <pjsip_ua.h>
 
 #include <stdbool.h>
 #include <stdint.h>
@@ -49,9 +50,18 @@ struct ims_sip_engine {
     void *tx_user;
     ims_sip_engine_req_cb req_cb;
     void *req_user;
+    /* Out-of-dialog INVITE (voice, ims_call.c). Called instead of req_cb,
+     * before any transaction exists: the dialog layer creates its own. */
+    void (*invite_cb)(void *ud, pjsip_rx_data *rdata);
+    void *invite_user;
 
     struct ims_uac uac[IMS_SIP_MAX_UAC];
 };
+
+/* Hook the out-of-dialog INVITE handler (NULL: INVITE refused with 405). */
+void ims_sip_engine_set_invite_handler(struct ims_sip_engine *eng,
+                                       void (*cb)(void *, pjsip_rx_data *),
+                                       void *ud);
 
 pjsip_hdr *ims_sip_parse_hdr(pj_pool_t *pool, const char *name,
                              const char *value);

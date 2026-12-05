@@ -6,6 +6,7 @@
 #include <stdint.h>
 
 #include "../runtime/ue_instance_config.h"
+#include "ims_call.h"
 #include "ims_sms_tracker.h"
 
 struct ims_service;
@@ -53,5 +54,27 @@ int ims_service_receive_ip(struct ims_service *svc,
                            int psi,
                            const uint8_t *packet,
                            size_t packet_len);
+
+/* ---- voice (MMTel), see ims_call.h. All calls return at once; progress is
+ * observed through the call list (ims_service_call_list / generation). ---- */
+bool ims_service_voice_enabled(const struct ims_service *svc);
+/* Allocates the CallId and queues the INVITE. The new call is in the list on
+ * return (DIALING). -ENOTSUP (voice off), -EAGAIN (not IMS-registered),
+ * -EINVAL (number), -EBUSY (a call exists or the queue is full). */
+int ims_service_call_dial(struct ims_service *svc, const char *number,
+                          uint32_t *call_id);
+/* -ENOTSUP, -ENOENT (no such call), -EINVAL (wrong state/digit), -EBUSY. */
+int ims_service_call_answer(struct ims_service *svc, uint32_t call_id);
+int ims_service_call_hangup(struct ims_service *svc, uint32_t call_id);
+int ims_service_call_dtmf(struct ims_service *svc, uint32_t call_id,
+                          char digit, unsigned duration_ms);
+/* Uplink mute: silence is sent instead of the client's microphone. */
+int ims_service_set_mute(struct ims_service *svc, bool mute);
+/* Copy of the call list (every current call, released ones briefly in state
+ * IMS_CALL_RELEASED). Returns the number of entries; *gen (optional) is the
+ * list generation, bumped on every change. */
+size_t ims_service_call_list(struct ims_service *svc, struct ims_call_info *out,
+                             size_t max, uint32_t *gen);
+uint32_t ims_service_call_generation(struct ims_service *svc);
 
 #endif

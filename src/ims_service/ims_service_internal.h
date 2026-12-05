@@ -1,0 +1,171 @@
+#ifndef IMS_SERVICE_INTERNAL_H
+#define IMS_SERVICE_INTERNAL_H
+
+/*
+ * State of the IMS service shared by its translation units (ims_service.c:
+ * worker, registration, SMS; ims_service_voice.c: calls and call audio).
+ * Nothing outside src/ims_service/ may include this header.
+ */
+
+#include <pthread.h>
+#include <stdbool.h>
+#include <stdint.h>
+
+#include "ims_call.h"
+#include "ims_registration.h"
+#include "ims_service.h"
+#include "ims_sms.h"
+#include "ims_sms_tracker.h"
+
+struct ims_sip_engine;
+struct voice_audio_server;
+
+#define IMS_SMS_QUEUE_SIZE   16
+#define IMS_SMS_PDU_MAX      512
+#define IMS_IP_QUEUE_SIZE    64
+#define IMS_IP_PACKET_MAX    2048
+#define IMS_SIP_LOCAL_PORT   5062
+#define IMS_SIP_REMOTE_PORT  5060
+/* Wait for the network's RP-ACK/RP-ERROR before completing SMS_SEND. */
+#define IMS_SMS_RP_TIMEOUT_MS 40000u
+/* Upper bound of a worker sleep while PJSIP has timers armed. */
+#define IMS_MAX_SLEEP_MS      1000u
+/* De-registration on shutdown waits at most this long for the 200 OK. */
+#define IMS_DEREG_TIMEOUT_MS  2000u
+
+struct ims_sms_item {
+    uint32_t reference;
+    uint8_t pdu[IMS_SMS_PDU_MAX];
+    size_t pdu_len;
+};
+
+struct ims_ip_item {
+    uint8_t packet[IMS_IP_PACKET_MAX];
+    size_t packet_len;
+};
+
+/* Context of one MO MESSAGE transaction (worker-thread only). */
+struct ims_mo_ctx {
+    struct ims_service *svc;
+    uint32_t reference;
+    bool used;
+};
+
+struct ims_pdu_state {
+    bool active;
+    bool has_pcscf;
+    uint8_t ipv4[4];
+    uint8_t pcscf_ipv4[4];
+};
+
+/* ---- voice ---- */
+#define IMS_CALL_CMD_QUEUE  8
+#define IMS_RTP_QUEUE_SIZE  128
+#define IMS_RTP_PACKET_MAX  1500
+
+enum ims_call_cmd_type {
+    IMS_CALL_CMD_DIAL,
+    IMS_CALL_CMD_ANSWER,
+    IMS_CALL_CMD_HANGUP,
+    IMS_CALL_CMD_DTMF,
+};
+
+struct ims_call_cmd {
+    enum ims_call_cmd_type type;
+    uint32_t id;
+    char number[IMS_CALL_NUMBER_MAX + 1];
+    char digit;
+    unsigned duration_ms;
+};
+
+struct ims_rtp_item {
+    uint16_t dst_port;
+    uint16_t len;
+    uint8_t data[IMS_RTP_PACKET_MAX];
+};
+
+struct ims_voice {
+    bool enabled;
+    char audio_socket[108];
+    struct voice_audio_server *audio;     /* thread-safe on its own */
+
+    /* --- shared, protected by svc->lock --- */
+    uint32_t next_call_id;
+    bool muted;
+    struct ims_call_cmd cmd[IMS_CALL_CMD_QUEUE];
+    int cmd_head, cmd_tail;
+    struct ims_rtp_item rtp[IMS_RTP_QUEUE_SIZE];
+    int rtp_head, rtp_tail;
+    struct ims_call_info list[IMS_CALL_MAX + IMS_CALL_CMD_QUEUE];
+    size_t n_list;
+    uint32_t gen;                          /* bumped on every list change */
+
+    /* --- worker-thread only --- */
+    struct ims_call_mgr *mgr;
+    bool identity_set;
+    uint32_t audio_call;                   /* call whose media is STARTed */
+    uint64_t next_frame_ms;
+    struct ims_call_info failed[IMS_CALL_MAX];   /* dials that never left */
+    uint64_t failed_at[IMS_CALL_MAX];
+};
+
+struct ims_service {
+    bool enabled;
+    bool sms_enabled;
+    char smsc_psi[128];
+
+    pthread_t thread;
+    bool thread_started;
+    pthread_mutex_t lock;
+    pthread_cond_t cond;
+
+    /* --- shared, protected by lock --- */
+    bool running;
+    bool registered;
+    int init_rc;
+    bool init_done;
+    struct ims_pdu_state pdu;
+    unsigned pdu_gen;
+    bool pdu_went_down;     /* a deactivation happened since the worker looked */
+    ims_service_tx_ip_cb tx_cb;
+    void *tx_cb_data;
+    ims_service_sms_downlink_cb sms_dl_cb;
+    void *sms_dl_cb_data;
+    struct ims_sms_tracker sms_tracker;
+    struct ims_sms_item sms_queue[IMS_SMS_QUEUE_SIZE];
+    int sms_head, sms_tail;
+    struct ims_ip_item ip_queue[IMS_IP_QUEUE_SIZE];
+    int ip_head, ip_tail;
+
+    /* --- worker-thread only --- */
+    struct ims_sip_engine *engine;
+    struct ims_registration reg;
+    struct ims_sms_relay relay;
+    unsigned seen_pdu_gen;
+    struct ims_pdu_state bound;
+    struct ims_mo_ctx mo_ctx[IMS_SMS_QUEUE_SIZE];
+
+    struct ims_voice voice;
+};
+
+uint64_t ims_service_now_ms(void);
+
+/* ---- voice (ims_service_voice.c) ---- */
+int ims_voice_init(struct ims_service *svc, const struct ue_instance_config *cfg);
+void ims_voice_destroy(struct ims_service *svc);
+/* Worker thread. */
+int ims_voice_worker_start(struct ims_service *svc);
+void ims_voice_worker_stop(struct ims_service *svc);
+void ims_voice_cycle(struct ims_service *svc);
+void ims_voice_pdu_down(struct ims_service *svc);
+uint64_t ims_voice_budget(struct ims_service *svc, uint64_t now);
+/* Graceful end of the calls before de-REGISTER; true while some remain. */
+bool ims_voice_end_calls(struct ims_service *svc);
+/* Under svc->lock. */
+bool ims_voice_has_work_locked(const struct ims_service *svc);
+void ims_voice_flush_locked(struct ims_service *svc);
+/* RLS rx thread: datagram for a media port. */
+int ims_voice_queue_media(struct ims_service *svc, uint16_t dst_port,
+                          const uint8_t *payload, size_t len);
+
+#endif /* IMS_SERVICE_INTERNAL_H */

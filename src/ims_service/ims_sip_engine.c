@@ -15,6 +15,7 @@
 #include <pjlib.h>
 #include <pjlib-util.h>
 #include <pjsip.h>
+#include <pjsip_ua.h>
 
 #include <pthread.h>
 #include <stdlib.h>
@@ -356,6 +357,19 @@ static pj_bool_t on_rx_request(pjsip_rx_data *rdata)
 
     if (!eng || rdata->msg_info.msg->line.req.method.id == PJSIP_ACK_METHOD)
         return PJ_FALSE;
+    /* Reaching here, a request with a To tag matched no dialog. */
+    if (rdata->msg_info.to && rdata->msg_info.to->tag.slen > 0 &&
+        rdata->msg_info.msg->line.req.method.id != PJSIP_OTHER_METHOD) {
+        pjsip_endpt_respond_stateless(eng->endpt, rdata, 481, NULL, NULL, NULL);
+        return PJ_TRUE;
+    }
+    if (rdata->msg_info.msg->line.req.method.id == PJSIP_INVITE_METHOD) {
+        if (eng->invite_cb)
+            eng->invite_cb(eng->invite_user, rdata);
+        else
+            pjsip_endpt_respond_stateless(eng->endpt, rdata, 405, NULL, NULL, NULL);
+        return PJ_TRUE;
+    }
     if (!eng->req_cb) {
         pjsip_endpt_respond_stateless(eng->endpt, rdata, 501, NULL, NULL, NULL);
         return PJ_TRUE;
@@ -406,7 +420,10 @@ int ims_sip_engine_create(struct ims_sip_engine **out)
      * (an INVITE with SDP easily exceeds the UDP threshold). */
     pjsip_cfg()->endpt.disable_tcp_switch = PJ_TRUE;
 
-    if (pjsip_tsx_layer_init_module(eng->endpt) != PJ_SUCCESS)
+    if (pjsip_tsx_layer_init_module(eng->endpt) != PJ_SUCCESS ||
+        pjsip_ua_init_module(eng->endpt, NULL) != PJ_SUCCESS ||
+        pjsip_100rel_init_module(eng->endpt) != PJ_SUCCESS ||
+        pjsip_timer_init_module(eng->endpt) != PJ_SUCCESS)
         goto fail;
 
     eng->mod.name = pj_str((char *)"virtuallte-ims");
@@ -431,6 +448,16 @@ fail:
     free(eng);
     ims_sip_runtime_thread_leave();
     return -1;
+}
+
+void ims_sip_engine_set_invite_handler(struct ims_sip_engine *eng,
+                                       void (*cb)(void *, pjsip_rx_data *),
+                                       void *ud)
+{
+    if (!eng)
+        return;
+    eng->invite_cb = cb;
+    eng->invite_user = ud;
 }
 
 void ims_sip_engine_cancel_all(struct ims_sip_engine *eng)

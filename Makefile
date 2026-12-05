@@ -45,7 +45,7 @@ confdir        := $(sysconfdir)/virtuallte
 # IMS service sources plus the shared helpers they need outside src/ims_service.
 IMS_SRC := $(wildcard src/ims_service/*.c) src/common/sms_address.c src/voice/voice_audio.c
 
-TESTS := ims_ip_test ims_digest_test apn_context_test ue_rls_test mbim_ntb_test ue_nas_security_test ue_instance_config_test mbim_indications_test ue_nas_codec_test mbim_sms_store_test mbim_connect_test voice_audio_test ims_rpdata_test ims_sms_tracker_test ims_registration_test ims_media_test ue_radio_initial_test ims_shutdown_test ims_register_identity_test ims_sip_flow_test ue_worker_test ue_autonomous_integration_test ep0_wakeup_test usb_worker_test pcap_writer_test
+TESTS := ims_ip_test ims_digest_test apn_context_test ue_rls_test mbim_ntb_test ue_nas_security_test ue_instance_config_test mbim_indications_test ue_nas_codec_test mbim_sms_store_test mbim_connect_test voice_audio_test ims_rpdata_test ims_sms_tracker_test ims_registration_test ims_media_test ue_radio_initial_test ims_shutdown_test ims_register_identity_test ims_sip_flow_test ims_call_flow_test ue_worker_test ue_autonomous_integration_test ep0_wakeup_test usb_worker_test pcap_writer_test
 ifeq ($(shell uname -s),Linux)
 TESTS += mbim_core_queues_test
 endif
@@ -67,7 +67,7 @@ HAVE_PJSIP := $(shell pkg-config --exists libpjproject 2>/dev/null && echo 1 || 
 
 # Tests whose sources pull in $(wildcard src/ims_service/*.c), and therefore
 # PJSIP at both compile and link time.
-PJSIP_TESTS := ims_shutdown_test ims_register_identity_test ims_sip_flow_test ims_media_test \
+PJSIP_TESTS := ims_shutdown_test ims_register_identity_test ims_sip_flow_test ims_call_flow_test ims_media_test \
 	       ue_worker_test ue_autonomous_integration_test mbim_core_queues_test
 
 ifeq ($(HAVE_PJSIP),1)
@@ -200,6 +200,9 @@ tests/ims_media_test: tests/ims_media_test.c $(IMS_SRC) src/runtime/ue_instance_
 
 tests/ims_sip_flow_test: tests/ims_sip_flow_test.c tests/sip_test_peer.h $(IMS_SRC) src/runtime/ue_instance_config.c src/common/log.c src/ue_engine/ue_nas_security.c
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
+
+tests/ims_call_flow_test: tests/ims_call_flow_test.c tests/sip_test_peer.h $(IMS_SRC) src/runtime/ue_instance_config.c src/common/log.c src/ue_engine/ue_nas_security.c
+	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS) -lm
 
 tests/ue_worker_test: tests/ue_worker_test.c src/state_bridge/state_bridge.c $(wildcard src/ue_engine/*.c) $(IMS_SRC) src/apn_context/apn_context.c src/runtime/ue_instance_config.c src/runtime/ue_timers.c src/modem_state/modem_state.c src/common/log.c src/common/pcap_writer.c
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $^ $(LDLIBS)

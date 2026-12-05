@@ -25,93 +25,24 @@
 #include "ims_sip_engine.h"
 #include "ims_sms.h"
 #include "ims_sms_tracker.h"
-
-#define IMS_SMS_QUEUE_SIZE   16
-#define IMS_SMS_PDU_MAX      512
-#define IMS_IP_QUEUE_SIZE    64
-#define IMS_IP_PACKET_MAX    2048
-#define IMS_SIP_LOCAL_PORT   5062
-#define IMS_SIP_REMOTE_PORT  5060
-/* Wait for the network's RP-ACK/RP-ERROR before completing SMS_SEND. */
-#define IMS_SMS_RP_TIMEOUT_MS 40000u
-/* Upper bound of a worker sleep while PJSIP has timers armed. */
-#define IMS_MAX_SLEEP_MS      1000u
-/* De-registration on shutdown waits at most this long for the 200 OK. */
-#define IMS_DEREG_TIMEOUT_MS  2000u
-
-struct ims_sms_item {
-    uint32_t reference;
-    uint8_t pdu[IMS_SMS_PDU_MAX];
-    size_t pdu_len;
-};
-
-struct ims_ip_item {
-    uint8_t packet[IMS_IP_PACKET_MAX];
-    size_t packet_len;
-};
-
-/* Context of one MO MESSAGE transaction (worker-thread only). */
-struct ims_mo_ctx {
-    struct ims_service *svc;
-    uint32_t reference;
-    bool used;
-};
-
-struct ims_pdu_state {
-    bool active;
-    bool has_pcscf;
-    uint8_t ipv4[4];
-    uint8_t pcscf_ipv4[4];
-};
-
-struct ims_service {
-    bool enabled;
-    bool sms_enabled;
-    char smsc_psi[128];
-
-    pthread_t thread;
-    bool thread_started;
-    pthread_mutex_t lock;
-    pthread_cond_t cond;
-
-    /* --- shared, protected by lock --- */
-    bool running;
-    bool registered;
-    int init_rc;
-    bool init_done;
-    struct ims_pdu_state pdu;
-    unsigned pdu_gen;
-    bool pdu_went_down;     /* a deactivation happened since the worker looked */
-    ims_service_tx_ip_cb tx_cb;
-    void *tx_cb_data;
-    ims_service_sms_downlink_cb sms_dl_cb;
-    void *sms_dl_cb_data;
-    struct ims_sms_tracker sms_tracker;
-    struct ims_sms_item sms_queue[IMS_SMS_QUEUE_SIZE];
-    int sms_head, sms_tail;
-    struct ims_ip_item ip_queue[IMS_IP_QUEUE_SIZE];
-    int ip_head, ip_tail;
-
-    /* --- worker-thread only --- */
-    struct ims_sip_engine *engine;
-    struct ims_registration reg;
-    struct ims_sms_relay relay;
-    unsigned seen_pdu_gen;
-    struct ims_pdu_state bound;
-    struct ims_mo_ctx mo_ctx[IMS_SMS_QUEUE_SIZE];
-};
+#include "ims_service_internal.h"
 
 /* ------------------------------------------------------------------------ */
 /* helpers                                                                   */
 /* ------------------------------------------------------------------------ */
 
-static uint64_t now_ms(void)
+uint64_t ims_service_now_ms(void)
 {
     struct timespec ts;
 
     if (clock_gettime(CLOCK_MONOTONIC, &ts) < 0)
         return 0;
     return (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
+}
+
+static uint64_t now_ms(void)
+{
+    return ims_service_now_ms();
 }
 
 static void abs_deadline(uint64_t delay_ms, struct timespec *out)
@@ -445,6 +376,8 @@ static void apply_pdu_state(struct ims_service *svc,
     if (!usable) {
         if (was_usable)
             LOG_INF(IMS, "IMS PDU gone: registration dropped");
+        /* Calls end locally (state 6, audio STOP) before the transport goes. */
+        ims_voice_pdu_down(svc);
         ims_sip_engine_cancel_all(svc->engine);
         memset(svc->mo_ctx, 0, sizeof(svc->mo_ctx));
         ims_reg_reset(&svc->reg);
@@ -494,6 +427,9 @@ static uint64_t sleep_budget(struct ims_service *svc, int engine_ms,
     if (ims_reg_next_deadline(&svc->reg, &deadline))
         budget = deadline > now ? (deadline - now < budget ? deadline - now : budget)
                                 : 0;
+    deadline = ims_voice_budget(svc, now);
+    if (deadline < budget)
+        budget = deadline;
     if (ims_sip_engine_pending(svc->engine) > 0 && budget > IMS_MAX_SLEEP_MS)
         budget = IMS_MAX_SLEEP_MS;
     return budget;
@@ -511,7 +447,8 @@ static void worker_cycle(struct ims_service *svc, uint64_t budget_ms,
     /* Sleep only when there is nothing to do; a stop request (seen while not
      * yet stopping) also ends the sleep. */
     if ((stopping || svc->running) && sms_queue_empty(svc) &&
-        ip_queue_empty(svc) && svc->pdu_gen == svc->seen_pdu_gen &&
+        ip_queue_empty(svc) && !ims_voice_has_work_locked(svc) &&
+        svc->pdu_gen == svc->seen_pdu_gen &&
         budget_ms > 0) {
         if (budget_ms == UINT64_MAX) {
             pthread_cond_wait(&svc->cond, &svc->lock);
@@ -571,18 +508,38 @@ static void worker_cycle(struct ims_service *svc, uint64_t budget_ms,
     }
 
     publish_registered(svc);
+    ims_voice_cycle(svc);
+}
+
+/* Calls are ended (BYE/CANCEL) before de-REGISTER, within the same bound. */
+static void worker_end_calls(struct ims_service *svc, uint64_t deadline)
+{
+    if (!ims_sip_engine_ready(svc->engine) || !ims_voice_end_calls(svc))
+        return;
+    while (ims_call_live_count(svc->voice.mgr) > 0) {
+        uint64_t now = now_ms();
+
+        if (now >= deadline) {
+            LOG_WRN(IMS, "IMS calls not cleared before stop, dropping");
+            break;
+        }
+        (void)ims_sip_engine_poll(svc->engine);
+        worker_cycle(svc, deadline - now < 20 ? deadline - now : 20, true);
+    }
 }
 
 static void worker_deregister(struct ims_service *svc)
 {
-    uint64_t deadline;
+    uint64_t deadline, stop_by = now_ms() + IMS_DEREG_TIMEOUT_MS;
 
+    /* One bound for the whole stop: calls get half of it at most. */
+    worker_end_calls(svc, now_ms() + IMS_DEREG_TIMEOUT_MS / 2);
     if (!ims_reg_is_registered(&svc->reg) || !ims_sip_engine_ready(svc->engine))
         return;
     if (ims_reg_stop(&svc->reg, now_ms()) != IMS_REG_EV_SEND)
         return;
     send_register(svc);
-    deadline = now_ms() + IMS_DEREG_TIMEOUT_MS;
+    deadline = stop_by;
     while (svc->reg.state == IMS_REG_DEREGISTERING) {
         uint64_t now = now_ms();
         int engine_ms;
@@ -608,6 +565,11 @@ static void *ims_worker(void *arg)
     } else {
         ims_sip_engine_set_tx_callback(svc->engine, engine_tx, svc);
         ims_sip_engine_set_request_callback(svc->engine, on_sip_request, svc);
+        if (ims_voice_worker_start(svc) != 0) {
+            ims_sip_engine_destroy(svc->engine);
+            svc->engine = NULL;
+            rc = -ENODEV;
+        }
     }
     pthread_mutex_lock(&svc->lock);
     svc->init_rc = rc;
@@ -631,6 +593,7 @@ static void *ims_worker(void *arg)
     }
 
     worker_deregister(svc);
+    ims_voice_worker_stop(svc);
     ims_sip_engine_destroy(svc->engine);
     svc->engine = NULL;
     publish_registered(svc);
@@ -664,11 +627,13 @@ int ims_service_init(struct ims_service **out,
     ims_reg_init(&svc->reg, &id);
     pthread_mutex_init(&svc->lock, NULL);
     pthread_cond_init(&svc->cond, NULL);
+    (void)ims_voice_init(svc, cfg);
 
     if (svc->enabled) {
         svc->running = true;
         rc = pthread_create(&svc->thread, NULL, ims_worker, svc);
         if (rc != 0) {
+            ims_voice_destroy(svc);
             pthread_cond_destroy(&svc->cond);
             pthread_mutex_destroy(&svc->lock);
             free(svc);
@@ -682,6 +647,7 @@ int ims_service_init(struct ims_service **out,
         pthread_mutex_unlock(&svc->lock);
         if (rc != 0) {
             pthread_join(svc->thread, NULL);
+            ims_voice_destroy(svc);
             pthread_cond_destroy(&svc->cond);
             pthread_mutex_destroy(&svc->lock);
             free(svc);
@@ -718,6 +684,7 @@ void ims_service_destroy(struct ims_service *svc)
     if (!svc)
         return;
     ims_service_stop(svc);
+    ims_voice_destroy(svc);
     pthread_cond_destroy(&svc->cond);
     pthread_mutex_destroy(&svc->lock);
     free(svc);
@@ -769,6 +736,7 @@ void ims_service_set_pdu_active(struct ims_service *svc,
             /* Queued work belongs to the torn-down session. */
             svc->sms_head = svc->sms_tail = 0;
             svc->ip_head = svc->ip_tail = 0;
+            ims_voice_flush_locked(svc);
             svc->registered = false;
             ims_sms_tracker_clear(&svc->sms_tracker, now_ms());
         }
@@ -889,8 +857,12 @@ int ims_service_receive_ip(struct ims_service *svc, int psi,
         return -1;
     /* Only SIP is queued for the worker here; anything else on the IMS PDU is
      * not ours. */
-    if (ims_ip_parse_udp_ipv4(packet, packet_len, &udp) != 0 ||
-        udp.dst_port != IMS_SIP_LOCAL_PORT)
+    if (ims_ip_parse_udp_ipv4(packet, packet_len, &udp) != 0)
+        return -1;
+    if (ims_call_is_media_port(udp.dst_port))
+        return ims_voice_queue_media(svc, udp.dst_port, udp.payload,
+                                     udp.payload_len);
+    if (udp.dst_port != IMS_SIP_LOCAL_PORT)
         return -1;
 
     pthread_mutex_lock(&svc->lock);
