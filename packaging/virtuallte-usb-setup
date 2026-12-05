@@ -51,11 +51,17 @@ case "$listen" in
     *) host=$listen ;;
 esac
 
-# The vhci port currently attached to usbip://host:port/busid, if any.
+# The vhci port currently attached to usbip://host:port/busid, if any: the
+# URL must match whole, so this instance never touches another's device.
 attached_port() {
     usbip port 2>/dev/null | awk -v url="usbip://$host:$port/$busid" '
         /^Port [0-9]+:/ { p = $2; sub(/:$/, "", p); p += 0 }
-        index($0, url) { print p; exit }'
+        { for (i = 1; i <= NF; i++) if ($i == url) { print p; exit } }'
+}
+
+need_usbip() {
+    command -v usbip >/dev/null 2>&1 ||
+        { echo "usbip not found: install the usbip package for auto_attach" >&2; exit 1; }
 }
 
 case "$action" in
@@ -76,6 +82,7 @@ check)
     esac
     ;;
 attach)
+    need_usbip
     modprobe vhci-hcd
     [ -z "$(attached_port)" ] || exit 0
     # The server comes up asynchronously after its unit starts.
@@ -87,6 +94,7 @@ attach)
     done
     ;;
 detach)
+    need_usbip
     p=$(attached_port)
     [ -z "$p" ] || usbip detach -p "$p"
     ;;
