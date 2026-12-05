@@ -176,6 +176,14 @@ int ue_instance_config_load_file(struct ue_instance_config *cfg, const char *pat
                 if (parse_sms_transport(value, &mode) == 0)
                     cfg->sms.transport = mode;
             }
+        } else if (!strcasecmp(section, "pcap")) {
+            if (!strcasecmp(key, "enabled")) {
+                bool b;
+                if (parse_bool(value, &b) == 0)
+                    cfg->pcap.enabled = b;
+            } else if (!strcasecmp(key, "path")) {
+                snprintf(cfg->pcap.path, sizeof(cfg->pcap.path), "%s", value);
+            }
         } else if (!strcasecmp(section, "logging")) {
             if (!strcasecmp(key, "level"))
                 snprintf(cfg->logging.level, sizeof(cfg->logging.level), "%s", value);
@@ -229,6 +237,10 @@ int ue_instance_config_set_defaults(struct ue_instance_config *cfg)
     cfg->ims.enabled = true;
     cfg->sms.enabled = true;
     cfg->sms.transport = UE_SMS_TRANSPORT_IMS;
+
+    /* Capture is opt-in: opening a file on every start would surprise users. */
+    cfg->pcap.enabled = false;
+    cfg->pcap.path[0] = '\0';
 
     cfg->use_real_backend = false;
 

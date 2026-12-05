@@ -1,0 +1,486 @@
+/* Linux-only: exercise the production EP0 queues and IMS-to-MBIM adapter. */
+#include <signal.h>
+#include <fcntl.h>
+#include <stdarg.h>
+#include <stdatomic.h>
+#include <unistd.h>
+atomic_int g_shutdown_requested;
+#include "../src/state_bridge/state_bridge.c"
+#include "../src/core.c"
+#include "../src/ims_service/ims_ip.h"
+
+#include <assert.h>
+
+static int fake_enable_fail_at = -1;
+static int fake_enable_count;
+static int fake_disable_count;
+static int fake_disabled[6];
+
+int __real_ioctl(int fd, unsigned long request, ...);
+
+int __wrap_ioctl(int fd, unsigned long request, ...)
+{
+    va_list ap;
+    va_start(ap, request);
+    if (fd == 9876) {
+        if (request == USB_RAW_IOCTL_EP_ENABLE) {
+            int current = fake_enable_count++;
+            va_end(ap);
+            if (current == fake_enable_fail_at) {
+                errno = EIO;
+                return -1;
+            }
+            return current + 1;
+        }
+        if (request == USB_RAW_IOCTL_EP_DISABLE) {
+            fake_disabled[fake_disable_count++] = va_arg(ap, int);
+            va_end(ap);
+            return 0;
+        }
+        va_end(ap);
+        assert(0);
+    }
+    void *arg = va_arg(ap, void *);
+    va_end(ap);
+    return __real_ioctl(fd, request, arg);
+}
+
+static void response(uint32_t tid)
+{
+    uint8_t data[48] = {0};
+    put_le32(data, MBIM_COMMAND_DONE);
+    put_le32(data + 4, sizeof(data));
+    put_le32(data + 8, tid);
+    mbim_resp_enqueue(data, sizeof(data), "test");
+}
+
+static void queue_bridge_indication(enum mbim_bridge_indication ind)
+{
+    pthread_mutex_lock(&g_default_bridge->engine_lock);
+    ind_enqueue(g_default_bridge, ind);
+    pthread_mutex_unlock(&g_default_bridge->engine_lock);
+}
+
+static void test_order_and_saturation(void)
+{
+    uint8_t output[4096], held[48] = {0};
+    uint32_t held_len;
+
+    response(1);
+    queue_bridge_indication(MBIM_BRIDGE_IND_REGISTER_SEARCHING);
+    drain_pending_indications(-1);
+    assert(mbim_resp_dequeue(output) == 48);
+    assert(get_le32(output) == MBIM_COMMAND_DONE && get_le32(output + 8) == 1);
+    assert(mbim_resp_dequeue(output) > 0);
+    assert(get_le32(output) == MBIM_INDICATE_STATUS_MSG);
+    assert(get_le32(output + 36) == MBIM_CID_REGISTER_STATE);
+
+    assert(mbim_hold_command(held, sizeof(held)));
+    queue_bridge_indication(MBIM_BRIDGE_IND_REGISTER_SEARCHING);
+    drain_pending_indications(-1);
+    assert(mbim_resp_queue_empty());
+    assert(state_bridge_has_pending_indication());
+    assert(mbim_held_dequeue(held, &held_len));
+    drain_pending_indications(-1);
+    assert(mbim_resp_dequeue(output) > 0);
+
+    for (unsigned i = 0; i < MBIM_HELD_QUEUE_SIZE - 1; ++i) {
+        put_le32(held + 8, i + 50);
+        assert(mbim_hold_command(held, sizeof(held)));
+    }
+    assert(mbim_held_queue_full());
+    assert(!mbim_hold_command(held, sizeof(held)));
+    for (unsigned i = 0; i < MBIM_HELD_QUEUE_SIZE - 1; ++i) {
+        assert(mbim_held_dequeue(held, &held_len));
+        assert(get_le32(held + 8) == i + 50);
+    }
+
+    for (unsigned i = 0; i < MBIM_RESP_QUEUE_SIZE - 1; ++i)
+        response(i + 10);
+    assert(mbim_resp_queue_full());
+    queue_bridge_indication(MBIM_BRIDGE_IND_REGISTER_SEARCHING);
+    drain_pending_indications(-1);
+    assert(state_bridge_has_pending_indication());
+    assert(mbim_resp_dequeue(output) == 48);
+    assert(get_le32(output + 8) == 10);
+    drain_pending_indications(-1);
+    assert(!state_bridge_has_pending_indication());
+    for (unsigned i = 1; i < MBIM_RESP_QUEUE_SIZE - 1; ++i) {
+        assert(mbim_resp_dequeue(output) == 48);
+        assert(get_le32(output + 8) == i + 10);
+    }
+    assert(mbim_resp_dequeue(output) > 0);
+    assert(get_le32(output) == MBIM_INDICATE_STATUS_MSG);
+    assert(mbim_resp_queue_empty());
+}
+
+static void test_sms_when_queue_fills(void)
+{
+    static const uint8_t pdu[] = { 0, 4, 0x0b, 0x91, 0x33, 0x56, 0x70, 0x46 };
+    uint8_t output[4096];
+
+    for (unsigned i = 0; i < MBIM_RESP_QUEUE_SIZE - 1; ++i)
+        response(100 + i);
+    assert(bridge_sms_downlink_cb(pdu, sizeof(pdu), g_default_bridge) == 0);
+    drain_pending_indications(-1);
+    assert(state_bridge_has_pending_sms());
+    assert(mbim_resp_dequeue(output) == 48);
+    assert(get_le32(output + 8) == 100);
+    drain_pending_indications(-1);
+    assert(mbim_resp_queue_full());
+    assert(g_core_ctx.pending_sms_read_ind);
+    assert(!state_bridge_has_pending_sms());
+
+    assert(mbim_resp_dequeue(output) == 48);
+    assert(get_le32(output + 8) == 101);
+    drain_pending_indications(-1);
+    assert(!g_core_ctx.pending_sms_read_ind);
+    for (unsigned i = 2; i < MBIM_RESP_QUEUE_SIZE - 1; ++i) {
+        assert(mbim_resp_dequeue(output) == 48);
+        assert(get_le32(output + 8) == 100 + i);
+    }
+    assert(mbim_resp_dequeue(output) > 0);
+    assert(get_le32(output) == MBIM_INDICATE_STATUS_MSG);
+    assert(get_le32(output + 36) == MBIM_CID_SMS_MESSAGE_STORE_STATUS);
+    assert(mbim_resp_dequeue(output) > 0);
+    assert(get_le32(output) == MBIM_INDICATE_STATUS_MSG);
+    assert(get_le32(output + 36) == MBIM_CID_SMS_READ);
+    const uint8_t *info = output + 44;
+    assert(get_le32(info + 4) == 1);
+    const uint8_t *record = info + get_le32(info + 8);
+    assert(get_le32(record + 12) == sizeof(pdu));
+    assert(memcmp(record + get_le32(record + 8), pdu, sizeof(pdu)) == 0);
+    assert(mbim_resp_queue_empty());
+}
+
+static void test_init_failure(void)
+{
+    int fd = open("/dev/null", O_RDWR);
+    char name[256];
+    assert(fd >= 0);
+    memset(name, 'x', sizeof(name));
+    name[sizeof(name) - 1] = '\0';
+    assert(usb_raw_init_dev(fd, name, "test") == -1);
+    assert(errno == ENAMETOOLONG);
+    /* A device that rejects INIT must return to the caller, not exit(). */
+    assert(usb_raw_init_dev(fd, "test", "test") == -1);
+    assert(close(fd) == 0);
+
+    for (int fail = 0; fail < 6; ++fail) {
+        int endpoints[6] = { -1, -1, -1, -1, -1, -1 };
+        fake_enable_fail_at = fail;
+        fake_enable_count = fake_disable_count = 0;
+        assert(usb_transport_enable_endpoints(9876, &endpoints[0], &endpoints[1],
+                                              &endpoints[2], &endpoints[3],
+                                              &endpoints[4], &endpoints[5]) == -1);
+        assert(fake_enable_count == fail + 1);
+        assert(fake_disable_count == fail);
+        for (int i = 0; i < fail; ++i)
+            assert(fake_disabled[i] == fail - i);
+        for (int i = 0; i < 6; ++i)
+            assert(endpoints[i] == -1);
+    }
+}
+
+/*
+ * Deferred SMS_SEND lifecycle (core.c + ims_sms_tracker.c): the COMMAND_DONE
+ * for an SMS_SEND must be emitted exactly once, with the right status, for
+ * every way the RP outcome can end:
+ *   - RP-ACK from the network            -> SUCCESS
+ *   - radio off / IMS PDU session down   -> FAILURE (the tracker is cleared)
+ *   - safety deadline without an answer  -> SMS_NETWORK_TIMEOUT
+ *   - USB reset/disconnect (abandon)     -> nothing (the host is gone)
+ *
+ * The IMS side is driven through the real service: a SIP 200 OK to the
+ * REGISTER registers the UE, the MO send leaves on the internal IP path, and
+ * the RP-ACK arrives as a SIP MESSAGE on the same path.
+ */
+static int fake_tx_count;
+
+static int fake_tx_cb(const uint8_t *packet, size_t packet_len, void *user_data)
+{
+    (void)packet;
+    (void)packet_len;
+    (void)user_data;
+    fake_tx_count++;
+    return 0;
+}
+
+static uint64_t test_now_ms(void)
+{
+    struct timespec ts;
+
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
+}
+
+/* Mirror the state the bridge engine thread propagates every 10 ms, so the
+ * scenario does not race it: engine.ctx.ims_pdu_active and the ims_service
+ * view are set together. */
+static void set_ims_pdu_state(bool active)
+{
+    static const uint8_t ue_ip[4] = { 10, 60, 0, 2 };
+    static const uint8_t pcscf_ip[4] = { 10, 60, 0, 1 };
+    struct state_bridge *b = g_default_bridge;
+
+    pthread_mutex_lock(&b->engine_lock);
+    b->engine.ctx.ims_pdu_active = active;
+    b->engine.ctx.ims_has_pcscf = active;
+    if (active)
+        memcpy(b->engine.ctx.ims_ip.ipv4_addr, ue_ip, 4);
+    pthread_mutex_unlock(&b->engine_lock);
+
+    ims_service_set_pdu_active(b->ims, active, ue_ip, active, pcscf_ip);
+}
+
+static void inject_sip(const void *msg, size_t msg_len,
+                       uint16_t sport, uint16_t dport)
+{
+    static const uint8_t cscf[4] = { 10, 60, 0, 1 };
+    static const uint8_t ue[4] = { 10, 60, 0, 2 };
+    uint8_t pkt[2048];
+    int n = ims_ip_build_udp_ipv4(pkt, sizeof(pkt), cscf, ue,
+                                  sport, dport,
+                                  (const uint8_t *)msg, msg_len);
+
+    assert(n > 0);
+    assert(ims_service_receive_ip(g_default_bridge->ims, 0, pkt,
+                                  (size_t)n) == 0);
+}
+
+static void ims_wait_registered(bool want)
+{
+    for (int i = 0; i < 3000; i++) {
+        if (ims_service_registered(g_default_bridge->ims) == want)
+            return;
+        usleep(1000);
+    }
+    assert(!"IMS registration state never reached");
+}
+
+static void ims_accept_register(void)
+{
+    static const char ok[] =
+        "SIP/2.0 200 OK\r\n"
+        "Via: SIP/2.0/UDP pcscf.ims.local:5060;branch=z9hG4bK-l0\r\n"
+        "From: <sip:alice@virtuallte.test>;tag=l0\r\n"
+        "To: <sip:alice@virtuallte.test>;tag=pcscf\r\n"
+        "Call-ID: deferred-sms-l0\r\n"
+        "CSeq: 1 REGISTER\r\n"
+        "Contact: <sip:alice@10.60.0.2:5062>\r\n"
+        "Expires: 6000\r\n"
+        "Content-Length: 0\r\n"
+        "\r\n";
+
+    inject_sip(ok, sizeof(ok) - 1, 5060 /* pcscf */, 5062 /* ue */);
+    ims_wait_registered(true);
+}
+
+/* RP-ACK (network -> MS): RP-MTI 0x03, RP-MR echoed, as the SIP body. */
+static void ims_inject_rp_ack(uint8_t rp_mr)
+{
+    static const char hdr[] =
+        "MESSAGE sip:alice@10.60.0.2:5062 SIP/2.0\r\n"
+        "Via: SIP/2.0/UDP pcscf.ims.local:5060;branch=z9hG4bK-rpack\r\n"
+        "From: <sip:smsc@virtuallte.test>;tag=rpack\r\n"
+        "To: <sip:alice@virtuallte.test>\r\n"
+        "Call-ID: deferred-sms-l0\r\n"
+        "CSeq: 2 MESSAGE\r\n"
+        "Content-Type: application/vnd.3gpp.sms\r\n"
+        "Content-Length: 2\r\n"
+        "\r\n";
+    uint8_t msg[512];
+    size_t len = sizeof(hdr) - 1;
+
+    memcpy(msg, hdr, len);
+    msg[len++] = 0x03;
+    msg[len++] = rp_mr;
+    inject_sip(msg, len, 5060, 5062);
+}
+
+static void build_sms_send_command(uint8_t *cmd, size_t cap, uint32_t *cmd_len,
+                                   uint32_t tid)
+{
+    static const uint8_t pdu[] = {
+        0x00, 0x04, 0x0b, 0x91, 0x33, 0x56, 0x70, 0x46
+    };
+    uint32_t ib_len = 12 + (uint32_t)sizeof(pdu);
+
+    assert(48u + ib_len <= cap);
+    memset(cmd, 0, 48u + ib_len);
+    put_le32(&cmd[0], MBIM_COMMAND_MSG);
+    put_le32(&cmd[4], 48 + ib_len);
+    put_le32(&cmd[8], tid);
+    put_le32(&cmd[12], 1);
+    memcpy(&cmd[20], UUID_SMS, 16);
+    put_le32(&cmd[36], MBIM_CID_SMS_SEND);
+    put_le32(&cmd[40], 1);                  /* Set */
+    put_le32(&cmd[44], ib_len);
+    /* InformationBuffer: Format, PduDataOffset (relative to ib+4),
+     * PduDataSize, then the PDU at ib+4+8. */
+    put_le32(&cmd[48], 0);
+    put_le32(&cmd[52], 8);
+    put_le32(&cmd[56], (uint32_t)sizeof(pdu));
+    memcpy(&cmd[60], pdu, sizeof(pdu));
+    *cmd_len = 48 + ib_len;
+}
+
+/* Same bookkeeping core.c performs when mbim_handlers defers the command. */
+static void arm_deferred_sms(uint32_t tid,
+                             const struct mbim_deferred_command *d,
+                             uint64_t deadline_ms)
+{
+    g_core_ctx.sms_send_pending = true;
+    g_core_ctx.sms_send_tid = tid;
+    g_core_ctx.sms_send_cid = d->cid;
+    g_core_ctx.sms_send_ref = d->message_reference;
+    memcpy(g_core_ctx.sms_send_header, d->header,
+           sizeof(g_core_ctx.sms_send_header));
+    g_core_ctx.sms_send_deadline_ms = deadline_ms;
+}
+
+static uint32_t submit_sms_send(struct mbim_handler_actions *actions,
+                                struct mbim_deferred_command *deferred,
+                                uint32_t tid)
+{
+    uint8_t cmd[128], resp[512];
+    uint32_t cmd_len = 0, resp_len = 0;
+
+    build_sms_send_command(cmd, sizeof(cmd), &cmd_len, tid);
+    memset(deferred, 0, sizeof(*deferred));
+    assert(mbim_handlers_handle_command(cmd, cmd_len, &g_modem_state, actions,
+                                        resp, &resp_len, NULL, deferred));
+    assert(deferred->pending);
+    assert(resp_len == 0);      /* no COMMAND_DONE until the RP outcome */
+    assert(deferred->message_reference != 0);
+    return deferred->message_reference;
+}
+
+static void wait_tx_count(int want)
+{
+    for (int i = 0; i < 3000 && fake_tx_count < want; i++)
+        usleep(1000);
+    assert(fake_tx_count >= want);
+}
+
+/* Tick until the deferred send completes. The RP outcome is produced by the
+ * IMS worker thread, so the first tick may legitimately still see it pending;
+ * the tracker must never be polled directly here (that would consume it). */
+static void tick_until_done(void)
+{
+    for (int i = 0; i < 3000 && g_core_ctx.sms_send_pending; i++) {
+        core_ep0_tick(NULL);
+        if (g_core_ctx.sms_send_pending)
+            usleep(1000);
+    }
+}
+
+static void drain_responses(void)
+{
+    uint8_t output[4096];
+
+    while (mbim_resp_dequeue(output) > 0)
+        ;
+}
+
+static void assert_done_status(uint32_t tid, uint32_t status)
+{
+    uint8_t output[4096];
+
+    assert(mbim_resp_dequeue(output) == 48);
+    assert(get_le32(output) == MBIM_COMMAND_DONE);
+    assert(get_le32(output + 8) == tid);
+    assert(get_le32(output + 40) == status);
+    drain_responses();
+}
+
+static void test_deferred_sms_send_lifecycle(void)
+{
+    struct mbim_handler_actions actions;
+    struct mbim_deferred_command deferred;
+    uint32_t ref;
+    int base;
+    bool done = false;
+    enum ims_sms_result result = IMS_SMS_RESULT_NONE;
+
+    memset(&actions, 0, sizeof(actions));
+    actions.send_sms_ims = bridge_send_sms_ims_cb;
+    actions.sms_enabled = state_bridge_sms_enabled();
+    actions.ims_enabled = state_bridge_ims_enabled();
+    actions.ims_registered = state_bridge_ims_registered();
+
+    ims_service_set_tx_callback(g_default_bridge->ims, fake_tx_cb, NULL);
+    drain_responses();
+
+    /* --- 1. RP-ACK: the deferred send completes with SUCCESS --- */
+    set_ims_pdu_state(true);
+    ims_accept_register();
+    fake_tx_count = 0;
+
+    ref = submit_sms_send(&actions, &deferred, 42);
+    arm_deferred_sms(42, &deferred, test_now_ms() + 45000);
+    wait_tx_count(fake_tx_count + 1);    /* the MO send left on the path */
+
+    ims_inject_rp_ack((uint8_t)ref);
+    tick_until_done();
+    assert(!g_core_ctx.sms_send_pending);
+    assert_done_status(42, MBIM_STATUS_SUCCESS);
+
+    /* --- 2. radio off while a send is pending: FAILURE out --- */
+    base = fake_tx_count;
+    ref = submit_sms_send(&actions, &deferred, 43);
+    arm_deferred_sms(43, &deferred, test_now_ms() + 45000);
+    wait_tx_count(base + 1);
+
+    /* Radio off drops the IMS PDU session; the bridge propagates
+     * ims_pdu_active=false, which tears down the tracker (clear). */
+    set_ims_pdu_state(false);
+    ims_wait_registered(false);
+
+    tick_until_done();
+    assert(!g_core_ctx.sms_send_pending);
+    assert_done_status(43, MBIM_STATUS_FAILURE);
+
+    /* --- 3. safety deadline when no RP answer ever comes --- */
+    set_ims_pdu_state(true);
+    ims_accept_register();
+
+    base = fake_tx_count;
+    ref = submit_sms_send(&actions, &deferred, 44);
+    arm_deferred_sms(44, &deferred, test_now_ms() - 1000);  /* expired */
+    wait_tx_count(base + 1);
+
+    tick_until_done();
+    assert(!g_core_ctx.sms_send_pending);
+    assert_done_status(44, MBIM_STATUS_SMS_NETWORK_TIMEOUT);
+
+    /* --- 4. USB reset/disconnect: abandoned, no COMMAND_DONE --- */
+    base = fake_tx_count;
+    ref = submit_sms_send(&actions, &deferred, 45);
+    arm_deferred_sms(45, &deferred, test_now_ms() + 45000);
+    wait_tx_count(base + 1);
+    drain_responses();
+
+    core_abandon_deferred_sms_send("USB reset");
+    assert(!g_core_ctx.sms_send_pending);
+    /* Idempotent: a disconnect right after the reset changes nothing. */
+    core_abandon_deferred_sms_send("USB disconnect");
+    core_abandon_deferred_sms_send("USB reset");
+    assert(!g_core_ctx.sms_send_pending);
+    assert(mbim_resp_queue_empty());
+
+    /* The tracker slot was released with it: the reference is unknown now. */
+    assert(state_bridge_poll_sms_result(ref, &done, &result) == -1);
+}
+
+int main(void)
+{
+    modem_state_init_defaults(&g_modem_state);
+    assert(state_bridge_init_default() == 0);
+    test_order_and_saturation();
+    test_sms_when_queue_fills();
+    test_deferred_sms_send_lifecycle();
+    test_init_failure();
+    state_bridge_shutdown_default();
+    return 0;
+}

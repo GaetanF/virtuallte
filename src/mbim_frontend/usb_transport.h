@@ -19,11 +19,11 @@ struct usb_raw_control_io
 };
 
 int usb_raw_open_dev(void);
-void usb_raw_init_dev(int fd, const char *driver, const char *device);
+int usb_raw_init_dev(int fd, const char *driver, const char *device);
 
 int usb_transport_ep0_write(int fd, struct usb_raw_control_io *io);
 int usb_transport_ep0_read(int fd, struct usb_raw_control_io *io);
-void usb_transport_ep0_stall(int fd);
+int usb_transport_ep0_stall(int fd);
 
 const uint8_t *usb_transport_ntb_params(size_t *len);
 const uint8_t *usb_transport_line_coding(size_t *len);
@@ -35,7 +35,7 @@ const void *usb_transport_device_descriptor(void);
 size_t usb_transport_qualifier_descriptor_size(void);
 const void *usb_transport_qualifier_descriptor(void);
 
-void usb_transport_enable_endpoints(int fd,
+int usb_transport_enable_endpoints(int fd,
                                     int *mbim_ep_int,
                                     int *mbim_ep_out,
                                     int *mbim_ep_in,

@@ -27,8 +27,9 @@ void ue_engine_deinit(struct ue_engine *engine)
 {
     if (!engine)
         return;
-    ue_up_deinit(&engine->ctx.up);
+    /* The RLS receive thread can still call into the user plane until joined. */
     ue_ran_transport_deinit(&engine->ctx.ran);
+    ue_up_deinit(&engine->ctx.up);
     memset(engine, 0, sizeof(*engine));
 }
 

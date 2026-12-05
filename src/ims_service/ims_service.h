@@ -6,6 +6,7 @@
 #include <stdint.h>
 
 #include "../runtime/ue_instance_config.h"
+#include "ims_sms_tracker.h"
 
 struct ims_service;
 
@@ -18,6 +19,8 @@ typedef int (*ims_service_sms_downlink_cb)(const uint8_t *pdu,
 
 int ims_service_init(struct ims_service **out,
                      const struct ue_instance_config *cfg);
+/* Stop the worker while retaining the service for in-flight receive callbacks. */
+void ims_service_stop(struct ims_service *svc);
 void ims_service_destroy(struct ims_service *svc);
 
 bool ims_service_enabled(const struct ims_service *svc);
@@ -38,6 +41,14 @@ int ims_service_submit_sms(struct ims_service *svc,
                            const uint8_t *pdu,
                            size_t pdu_len,
                            uint32_t *reference);
+/* Poll the RP-layer outcome of a submitted SMS (see ims_sms_tracker.h). */
+int ims_service_poll_sms_result(struct ims_service *svc,
+                                uint32_t reference,
+                                bool *done,
+                                enum ims_sms_result *result);
+/* Abandon a pending submission (host closed/reset MBIM): mark it failed so its
+ * RP-MR slot is freed and not confused with a later message. */
+int ims_service_cancel_sms(struct ims_service *svc, uint32_t reference);
 int ims_service_receive_ip(struct ims_service *svc,
                            int psi,
                            const uint8_t *packet,

@@ -50,7 +50,10 @@ static uint32_t utf16le_ascii_to_cstr(char *dst, uint32_t dst_len,
 
 static void init_command_done(uint8_t *resp, const uint8_t *cmd, uint32_t tid, uint32_t cid)
 {
-    memset(resp, 0, 4096);
+    /* Only the COMMAND_DONE header is written here; the InformationBuffer is
+     * filled by each handler. Clear just the header so callers may pass a
+     * response buffer smaller than the core's 4 KiB. */
+    memset(resp, 0, 48);
     put_le32(&resp[0], MBIM_COMMAND_DONE);
     put_le32(&resp[8], tid);
     put_le32(&resp[12], 1);
@@ -90,8 +93,10 @@ bool mbim_handlers_sms_store_append(const uint8_t *pdu, uint32_t pdu_len,
             break;
         }
     }
+    /* A full store is reported as such (MESSAGE_STORE_STATUS) and the message
+     * is rejected instead of silently overwriting an unread one. */
     if (slot < 0)
-        slot = 0;   /* store full: overwrite oldest slot */
+        return false;
 
     g_sms_store[slot].used = true;
     g_sms_store[slot].unread = true;
@@ -117,12 +122,81 @@ bool mbim_handlers_sms_store_has_unread(uint32_t *message_index)
     return false;
 }
 
-static void sms_store_delete(uint32_t index)
+uint32_t mbim_handlers_sms_store_capacity(void)
 {
-    for (int i = 0; i < MBIM_SMS_STORE_MAX; i++) {
-        if (g_sms_store[i].used && (index == 0 || g_sms_store[i].index == index))
-            memset(&g_sms_store[i], 0, sizeof(g_sms_store[i]));
+    return MBIM_SMS_STORE_MAX;
+}
+
+uint32_t mbim_handlers_sms_store_used(void)
+{
+    uint32_t used = 0;
+
+    for (int i = 0; i < MBIM_SMS_STORE_MAX; i++)
+        if (g_sms_store[i].used)
+            used++;
+    return used;
+}
+
+bool mbim_handlers_sms_store_is_full(void)
+{
+    return mbim_handlers_sms_store_used() >= MBIM_SMS_STORE_MAX;
+}
+
+/* MbimSmsFlag filter; only messages held by the PDU store are addressable. */
+static bool sms_flag_matches(uint32_t flag,
+                             const struct mbim_sms_store_entry *e)
+{
+    if (!e->used)
+        return false;
+    switch (flag) {
+    case MBIM_SMS_FLAG_ALL:   return true;
+    case MBIM_SMS_FLAG_NEW:   return e->unread;
+    case MBIM_SMS_FLAG_OLD:   return !e->unread;
+    case MBIM_SMS_FLAG_SENT:
+    case MBIM_SMS_FLAG_DRAFT: return false;   /* not tracked separately */
+    default:                  return false;
     }
+}
+
+bool mbim_handlers_sms_store_delete(uint32_t flag, uint32_t index,
+                                    uint32_t *deleted)
+{
+    bool matched = false;
+
+    if (deleted)
+        *deleted = 0;
+
+    for (int i = 0; i < MBIM_SMS_STORE_MAX; i++) {
+        bool hit;
+
+        if (flag == MBIM_SMS_FLAG_INDEX)
+            hit = g_sms_store[i].used && g_sms_store[i].index == index;
+        else
+            hit = sms_flag_matches(flag, &g_sms_store[i]);
+
+        if (!hit)
+            continue;
+        memset(&g_sms_store[i], 0, sizeof(g_sms_store[i]));
+        matched = true;
+        if (deleted)
+            (*deleted)++;
+    }
+
+    LOG_DBG(MBIM, "SMS store delete flag=%u index=%u matched=%s count=%u",
+            flag, index, matched ? "yes" : "no",
+            deleted ? *deleted : 0);
+    /*
+     * Only Flag=Index can fail: an unknown MessageIndex is a caller error and
+     * maps to MBIM_STATUS_INVALID_MEMORY_INDEX. Deleting All/New/Old/Sent/Draft
+     * is idempotent, so an empty (or non-matching) selection still succeeds.
+     */
+    return (flag == MBIM_SMS_FLAG_INDEX) ? matched : true;
+}
+
+void mbim_handlers_sms_store_reset(void)
+{
+    memset(g_sms_store, 0, sizeof(g_sms_store));
+    g_sms_next_index = 1;
 }
 
 /*
@@ -165,28 +239,35 @@ static bool sms_extract_send_pdu(const uint8_t *ib, uint32_t ib_len,
 }
 
 enum sms_read_mode {
-    SMS_READ_QUERY,      /* host read (Flag=All): all stored, mark read (New->Old) */
-    SMS_READ_QUERY_NEW,  /* host read (Flag=New): only unread, mark read           */
-    SMS_READ_NOTIFY,     /* unsolicited push: not-yet-notified msgs, keep them New */
+    SMS_READ_QUERY,       /* host read (Flag=All): all stored, mark read       */
+    SMS_READ_QUERY_NEW,   /* host read (Flag=New): only unread, mark read      */
+    SMS_READ_QUERY_OLD,   /* host read (Flag=Old): only already-read messages  */
+    SMS_READ_QUERY_INDEX, /* host read (Flag=Index): exactly one message index */
+    SMS_READ_QUERY_NONE,  /* host read (Flag=Sent/Draft): nothing stored       */
+    SMS_READ_NOTIFY,      /* unsolicited push: not-yet-notified msgs, keep New */
 };
 
 static bool sms_entry_included(const struct mbim_sms_store_entry *e,
-                               enum sms_read_mode mode)
+                               enum sms_read_mode mode,
+                               uint32_t wanted_index)
 {
     if (!e->used)
         return false;
     switch (mode) {
-    case SMS_READ_QUERY_NEW: return e->unread;     /* only new/unread */
-    case SMS_READ_NOTIFY:    return !e->notified;  /* not yet pushed  */
+    case SMS_READ_QUERY_NEW:   return e->unread;
+    case SMS_READ_QUERY_OLD:   return !e->unread;
+    case SMS_READ_QUERY_INDEX: return e->index == wanted_index;
+    case SMS_READ_QUERY_NONE:  return false;
+    case SMS_READ_NOTIFY:      return !e->notified;
     case SMS_READ_QUERY:
-    default:                 return true;          /* everything      */
+    default:                   return true;
     }
 }
 
 /*
  * Build an MBIM_SMS_READ_INFO into `out` from the stored messages.
- *  - QUERY  (host SMS_READ): include all stored; status = New/Old per `unread`;
- *    mark them read (unread=false) so a re-read shows Old.
+ *  - QUERY* (host SMS_READ): include the requested messages; status = New/Old
+ *    per `unread`; mark the returned ones read so a re-read shows Old.
  *  - NOTIFY (unsolicited SMS_READ indication): include messages not yet pushed;
  *    status = New; mark `notified` only — the message stays New until the host
  *    actually reads it via a query (so it doesn't get stuck New, nor flip to Old
@@ -194,7 +275,8 @@ static bool sms_entry_included(const struct mbim_sms_store_entry *e,
  * Returns the SMS_READ_INFO length, or 0 on overflow.
  */
 static uint32_t sms_build_read_info(uint8_t *out, uint32_t out_cap,
-                                    enum sms_read_mode mode)
+                                    enum sms_read_mode mode,
+                                    uint32_t wanted_index)
 {
     struct mbim_wire_builder b;
     uint32_t count = 0;
@@ -203,7 +285,7 @@ static uint32_t sms_build_read_info(uint8_t *out, uint32_t out_cap,
     uint32_t info_len;
 
     for (int i = 0; i < MBIM_SMS_STORE_MAX; i++)
-        if (sms_entry_included(&g_sms_store[i], mode))
+        if (sms_entry_included(&g_sms_store[i], mode, wanted_index))
             count++;
 
     mbim_wire_init(&b, out, out_cap);
@@ -226,7 +308,7 @@ static uint32_t sms_build_read_info(uint8_t *out, uint32_t out_cap,
         uint32_t pdu_padded;
         uint32_t rec_size;
 
-        if (!sms_entry_included(&g_sms_store[i], mode))
+        if (!sms_entry_included(&g_sms_store[i], mode, wanted_index))
             continue;
 
         rec_off = mbim_wire_reserve(&b, sizeof(*rec));
@@ -262,6 +344,55 @@ static uint32_t sms_build_read_info(uint8_t *out, uint32_t out_cap,
     return info_len;
 }
 
+int mbim_handlers_build_sms_read_query(uint8_t *out, uint32_t out_cap,
+                                       uint32_t flag, uint32_t index,
+                                       uint32_t *out_len)
+{
+    enum sms_read_mode mode;
+    uint32_t len;
+
+    if (out_len)
+        *out_len = 0;
+    if (!out)
+        return -1;
+
+    switch (flag) {
+    case MBIM_SMS_FLAG_ALL:   mode = SMS_READ_QUERY;       break;
+    case MBIM_SMS_FLAG_NEW:   mode = SMS_READ_QUERY_NEW;   break;
+    case MBIM_SMS_FLAG_OLD:   mode = SMS_READ_QUERY_OLD;   break;
+    case MBIM_SMS_FLAG_INDEX: mode = SMS_READ_QUERY_INDEX; break;
+    case MBIM_SMS_FLAG_SENT:
+    case MBIM_SMS_FLAG_DRAFT: mode = SMS_READ_QUERY_NONE;  break;
+    default:                  return -1;
+    }
+
+    if (mode == SMS_READ_QUERY_INDEX) {
+        bool found = false;
+
+        for (int i = 0; i < MBIM_SMS_STORE_MAX; i++) {
+            if (g_sms_store[i].used && g_sms_store[i].index == index) {
+                found = true;
+                break;
+            }
+        }
+        if (!found)
+            return -1;
+    }
+
+    /* SENT/DRAFT are not stored: return an empty, successful result. */
+    if (flag == MBIM_SMS_FLAG_SENT || flag == MBIM_SMS_FLAG_DRAFT) {
+        len = sms_build_read_info(out, out_cap, mode, 0);
+    } else {
+        len = sms_build_read_info(out, out_cap, mode, index);
+    }
+
+    if (len == 0)
+        return -1;
+    if (out_len)
+        *out_len = len;
+    return 0;
+}
+
 /*
  * Build an SMS_READ_INFO carrying the not-yet-pushed messages for an unsolicited
  * SMS_READ indication (status New, kept New). Returns true if ≥1 message included.
@@ -284,7 +415,7 @@ bool mbim_handlers_build_sms_read_indication(uint8_t *out, uint32_t out_cap,
     if (!any)
         return false;
 
-    len = sms_build_read_info(out, out_cap, SMS_READ_NOTIFY);
+    len = sms_build_read_info(out, out_cap, SMS_READ_NOTIFY, 0);
     if (out_len)
         *out_len = len;
     return len > 0;
@@ -300,7 +431,8 @@ static bool handle_vendor_command(const uint8_t *cmd,
                                   uint32_t cmd_type,
                                   uint8_t *resp,
                                   uint32_t *resp_len,
-                                  struct mbim_vendor_event *vendor_event)
+                                  struct mbim_vendor_event *vendor_event,
+                                  struct mbim_deferred_command *deferred)
 {
     uint32_t vendor_payload_len = 0;
     bool is_ext_qmux;
@@ -552,9 +684,31 @@ static bool handle_vendor_command(const uint8_t *cmd,
         init_command_done(resp, cmd, tid, cid);
 
         if (cid == MBIM_CID_SMS_CONFIGURATION) {
-            /* MBIM_SMS_CONFIGURATION_INFO (umbim sms_configuration): 24B fixed
-             * + scaddress string. PDU format, store initialized, no SC addr. */
             struct mbim_wire_builder b;
+
+            if (cmd_type == 1) {
+                /* MBIM_SMS_CONFIGURATION set: Format + ScAddress. Only PDU is
+                 * supported; the SCA travels in each submitted PDU, so accept
+                 * and ignore ScAddress rather than failing the host startup. */
+                uint32_t format = (vendor_payload_len >= 4)
+                                      ? get_le32(&cmd[48]) : 0xffffffffu;
+
+                if (format != 0) {
+                    put_le32(&resp[4], 48);
+                    put_le32(&resp[40], MBIM_STATUS_SMS_FORMAT_NOT_SUPPORTED);
+                    put_le32(&resp[44], 0);
+                    *resp_len = 48;
+                    LOG_WRN(MBIM, "SMS_CONFIGURATION set rejected format=%u", format);
+                    return true;
+                }
+                put_le32(&resp[4], 48);
+                put_le32(&resp[44], 0);
+                *resp_len = 48;
+                LOG_DBG(MBIM, "SMS_CONFIGURATION set format=PDU accepted");
+                return true;
+            }
+
+            /* MBIM_SMS_CONFIGURATION_INFO: 24B fixed + scaddress string. */
             struct mbim_sms_configuration *c;
             struct mbim_string sca_ref;
             uint32_t info_len;
@@ -565,7 +719,8 @@ static bool handle_vendor_command(const uint8_t *cmd,
             mbim_wire_append_string(&b, "", &sca_ref);  /* no service-centre addr */
             put_le32(&c->smsstoragestate, 1);           /* Initialized */
             put_le32(&c->format, 0);                    /* PDU */
-            put_le32(&c->maxmessages, 100);
+            /* Advertise the real PDU store capacity (MBIM_SMS_STORE_MAX). */
+            put_le32(&c->maxmessages, mbim_handlers_sms_store_capacity());
             put_le32(&c->cdmashortmessagesize, 0);
             mbim_wire_put_string(&c->scaddress, sca_ref);
 
@@ -574,27 +729,52 @@ static bool handle_vendor_command(const uint8_t *cmd,
             put_le32(&resp[44], info_len);
             *resp_len = 48 + info_len;
             mbim_wire_finalize(&b, "SMS_CONFIGURATION");
-            LOG_DBG(MBIM, "SMS_CONFIGURATION %s info_len=%u",
-                    cmd_type == 1 ? "set" : "query", info_len);
+            LOG_DBG(MBIM, "SMS_CONFIGURATION query info_len=%u capacity=%u",
+                    info_len, mbim_handlers_sms_store_capacity());
             return true;
         }
 
         if (cid == MBIM_CID_SMS_READ) {
             /*
-             * MBIM_SMS_READ_REQ: Format @ib[0], Flag @ib[4]=cmd[52], Index @ib[8].
-             * Honour Flag=New: a host that polls SMS_READ must get each message
-             * only once, otherwise it re-receives the whole store on every poll
-             * and the inbox keeps duplicating. New -> only unread (then marked
-             * Old); anything else -> all stored.
+             * MBIM_SMS_READ_REQ: Format @ib[0], Flag @ib[4], MessageIndex @ib[8].
+             * Flag=New returns only unread messages (then marks them Old), so a
+             * polling host does not re-receive the whole store; Flag=Index reads
+             * exactly one entry; Sent/Draft are not tracked and yield an empty
+             * list. An unknown Index is reported as INVALID_MEMORY_INDEX.
              */
-            uint32_t flag = (cmd_len >= 56) ? get_le32(&cmd[52]) : MBIM_SMS_FLAG_ALL;
-            enum sms_read_mode mode =
-                (flag == MBIM_SMS_FLAG_NEW) ? SMS_READ_QUERY_NEW : SMS_READ_QUERY;
-            uint32_t info_len = sms_build_read_info(&resp[48], MBIM_INFOBUF_CAP, mode);
+            uint32_t format = (vendor_payload_len >= 4)
+                                  ? get_le32(&cmd[48]) : 0;
+            uint32_t flag = (vendor_payload_len >= 8)
+                                ? get_le32(&cmd[52]) : MBIM_SMS_FLAG_ALL;
+            uint32_t index = (vendor_payload_len >= 12)
+                                 ? get_le32(&cmd[56]) : 0;
+            uint32_t info_len = 0;
+            int rc;
+
+            if (format != 0) {
+                put_le32(&resp[4], 48);
+                put_le32(&resp[40], MBIM_STATUS_SMS_FORMAT_NOT_SUPPORTED);
+                put_le32(&resp[44], 0);
+                *resp_len = 48;
+                LOG_WRN(MBIM, "SMS_READ rejected format=%u", format);
+                return true;
+            }
+
+            rc = mbim_handlers_build_sms_read_query(&resp[48], MBIM_INFOBUF_CAP,
+                                                    flag, index, &info_len);
+            if (rc != 0) {
+                put_le32(&resp[4], 48);
+                put_le32(&resp[40], MBIM_STATUS_INVALID_PARAMETERS);
+                put_le32(&resp[44], 0);
+                *resp_len = 48;
+                LOG_WRN(MBIM, "SMS_READ invalid flag=%u index=%u", flag, index);
+                return true;
+            }
             put_le32(&resp[4], 48 + info_len);
             put_le32(&resp[44], info_len);
             *resp_len = 48 + info_len;
-            LOG_DBG(MBIM, "SMS_READ query flag=%u -> info_len=%u", flag, info_len);
+            LOG_DBG(MBIM, "SMS_READ flag=%u index=%u -> info_len=%u",
+                    flag, index, info_len);
             return true;
         }
 
@@ -603,37 +783,45 @@ static bool handle_vendor_command(const uint8_t *cmd,
             struct mbim_sms_message_store_status *s =
                 (struct mbim_sms_message_store_status *)&resp[48];
             uint32_t msg_index = 0;
+            uint32_t flags = MBIM_SMS_STATUS_FLAG_NONE;
             bool has_unread = mbim_handlers_sms_store_has_unread(&msg_index);
 
-            put_le32(&s->flag,
-                     has_unread ? MBIM_SMS_STATUS_FLAG_NEW_MESSAGE : MBIM_SMS_STATUS_FLAG_NONE);
+            if (mbim_handlers_sms_store_is_full())
+                flags |= MBIM_SMS_STATUS_FLAG_MESSAGE_STORE_FULL;
+            if (has_unread)
+                flags |= MBIM_SMS_STATUS_FLAG_NEW_MESSAGE;
+
+            put_le32(&s->flag, flags);
             put_le32(&s->messageindex, msg_index);
             put_le32(&resp[4], 48 + (uint32_t)sizeof(*s));
             put_le32(&resp[44], (uint32_t)sizeof(*s));
             *resp_len = 48 + (uint32_t)sizeof(*s);
-            LOG_DBG(MBIM, "SMS_MESSAGE_STORE_STATUS unread=%s index=%u",
-                    has_unread ? "yes" : "no", msg_index);
+            LOG_DBG(MBIM, "SMS_MESSAGE_STORE_STATUS unread=%s full=%s index=%u",
+                    has_unread ? "yes" : "no",
+                    mbim_handlers_sms_store_is_full() ? "yes" : "no", msg_index);
             return true;
         }
 
         if (cid == MBIM_CID_SMS_SEND) {
-            /* MBIM_SMS_SEND_INFO (umbim sms_send): send the PDU over IMS only. */
+            /* MBIM_SMS_SEND_INFO (umbim sms_send): send the PDU over IMS only.
+             * Success is only reported once the network answered at the RP layer
+             * (RP-ACK) or the relay timer expires; never on mere queueing. */
             uint8_t pdu[MBIM_SMS_PDU_MAX];
             uint32_t pdu_len = 0;
             struct mbim_sms_send *s = (struct mbim_sms_send *)&resp[48];
             uint32_t ref = 0;
-            bool sent = false;
+            bool queued = false;
 
             if (sms_extract_send_pdu(&cmd[48], vendor_payload_len,
                                      pdu, sizeof(pdu), &pdu_len) &&
                 actions && actions->send_sms_ims &&
                 actions->send_sms_ims(actions->user, pdu, pdu_len, &ref) == 0)
-                sent = true;
+                queued = true;
 
-            if (!sent) {
+            if (!queued) {
                 /* COMMAND_DONE with failure status, no InformationBuffer. */
                 put_le32(&resp[4], 48);
-                put_le32(&resp[40], 1);   /* MBIM_STATUS_FAILURE */
+                put_le32(&resp[40], MBIM_STATUS_FAILURE);
                 put_le32(&resp[44], 0);
                 *resp_len = 48;
                 LOG_WRN(MBIM, "SMS_SEND failed pdu_len=%u ims_registered=%s",
@@ -641,24 +829,49 @@ static bool handle_vendor_command(const uint8_t *cmd,
                 return true;
             }
 
+            if (deferred) {
+                deferred->pending = true;
+                deferred->tid = tid;
+                deferred->cid = cid;
+                deferred->message_reference = ref;
+                memcpy(deferred->header, cmd, sizeof(deferred->header));
+                put_le32(&resp[4], 0);
+                put_le32(&resp[44], 0);
+                *resp_len = 0;   /* COMMAND_DONE emitted when RP outcome is known */
+                LOG_INF(MBIM, "SMS_SEND deferred ref=%u pdu_len=%u (await RP-ACK)",
+                        ref, pdu_len);
+                return true;
+            }
+
             put_le32(&s->messagereference, ref);
             put_le32(&resp[4], 48 + (uint32_t)sizeof(*s));
             put_le32(&resp[44], (uint32_t)sizeof(*s));
             *resp_len = 48 + (uint32_t)sizeof(*s);
-            LOG_DBG(MBIM, "SMS_SEND -> reference=%u pdu_len=%u", ref, pdu_len);
+            LOG_DBG(MBIM, "SMS_SEND -> reference=%u pdu_len=%u (sync path)",
+                    ref, pdu_len);
             return true;
         }
 
         if (cid == MBIM_CID_SMS_DELETE) {
-            uint32_t index = 0;
-            if (vendor_payload_len >= 12)
-                index = get_le32(&cmd[48 + 8]);
-            sms_store_delete(index);
-            /* No InformationBuffer in the response. */
+            /* MBIM_SMS_DELETE_REQ: Flag @ib[0], MessageIndex @ib[4]. */
+            uint32_t flag = (vendor_payload_len >= 4)
+                                ? get_le32(&cmd[48]) : MBIM_SMS_FLAG_ALL;
+            uint32_t index = (vendor_payload_len >= 8)
+                                 ? get_le32(&cmd[52]) : 0;
+            uint32_t deleted = 0;
+            bool ok = mbim_handlers_sms_store_delete(flag, index, &deleted);
+
             put_le32(&resp[4], 48);
             put_le32(&resp[44], 0);
             *resp_len = 48;
-            LOG_DBG(MBIM, "SMS_DELETE index=%u -> success", index);
+            if (!ok) {
+                put_le32(&resp[40], MBIM_STATUS_INVALID_MEMORY_INDEX);
+                LOG_WRN(MBIM, "SMS_DELETE flag=%u index=%u -> not found",
+                        flag, index);
+                return true;
+            }
+            LOG_DBG(MBIM, "SMS_DELETE flag=%u index=%u -> deleted=%u",
+                    flag, index, deleted);
             return true;
         }
 
@@ -685,7 +898,8 @@ bool mbim_handlers_handle_command(const uint8_t *cmd,
                                   const struct mbim_handler_actions *actions,
                                   uint8_t *resp,
                                   uint32_t *resp_len,
-                                  struct mbim_vendor_event *vendor_event)
+                                  struct mbim_vendor_event *vendor_event,
+                                  struct mbim_deferred_command *deferred)
 {
     uint32_t tid;
     uint32_t cid;
@@ -695,6 +909,8 @@ bool mbim_handlers_handle_command(const uint8_t *cmd,
 
     if (!cmd || !resp || !resp_len || cmd_len < 48)
         return false;
+    if (deferred)
+        memset(deferred, 0, sizeof(*deferred));
 
     tid = get_le32(&cmd[8]);
     cid = get_le32(&cmd[36]);
@@ -704,7 +920,7 @@ bool mbim_handlers_handle_command(const uint8_t *cmd,
 
     if (!is_basic)
         return handle_vendor_command(cmd, cmd_len, state, actions, tid, cid, ib_len, cmd_type,
-                                     resp, resp_len, vendor_event);
+                                     resp, resp_len, vendor_event, deferred);
 
     LOG_DBG(MBIM, "command tid=%u cid=%u cmd_type=%u ib_len=%u", tid, cid, cmd_type, ib_len);
 
@@ -936,9 +1152,10 @@ bool mbim_handlers_handle_command(const uint8_t *cmd,
         put_le32(&r->registermode, 1);
         put_le32(&r->availabledataclasses, state->packet_attached ? 0x20 : 0);
         put_le32(&r->currentcellularclass, 1);
-        put_le32(&resp[4], 92);
-        put_le32(&resp[44], 44);
-        *resp_len = 92;
+        put_le32(&r->registrationflag, 0);
+        put_le32(&resp[4], 48 + (uint32_t)sizeof(*r));
+        put_le32(&resp[44], (uint32_t)sizeof(*r));
+        *resp_len = 48 + (uint32_t)sizeof(*r);
         return true;
     } else if (cid == MBIM_CID_PACKET_SERVICE) {
         /* struct mbim_basic_connect_packet_service (28B fixed). uplinkspeed /

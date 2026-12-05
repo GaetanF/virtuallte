@@ -48,6 +48,10 @@ static void write_config_file(const char *path)
             "enabled = true\n"
             "transport = ims\n"
             "\n"
+            "[pcap]\n"
+            "enabled = yes\n"
+            "path = /tmp/ims-capture.pcap\n"
+            "\n"
             "[logging]\n"
             "level = trace\n"
             "\n"
@@ -67,6 +71,8 @@ static void test_defaults_and_finalize(void)
     assert(cfg.ims.enabled);
     assert(cfg.sms.enabled);
     assert(cfg.sms.transport == UE_SMS_TRANSPORT_IMS);
+    assert(!cfg.pcap.enabled);
+    assert(cfg.pcap.path[0] == '\0');
     assert(!cfg.use_real_backend);
     assert(ue_instance_config_validate(&cfg) == 0);
 
@@ -110,6 +116,8 @@ static void test_load_file(void)
     assert(cfg.ims.enabled);
     assert(cfg.sms.enabled);
     assert(cfg.sms.transport == UE_SMS_TRANSPORT_IMS);
+    assert(cfg.pcap.enabled);
+    assert(!strcmp(cfg.pcap.path, "/tmp/ims-capture.pcap"));
     assert(!strcmp(cfg.logging.level, "trace"));
     assert(cfg.logging.domain_count == 2);
     assert(!strcmp(cfg.logging.domain_names[0], "MBIM"));

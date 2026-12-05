@@ -9,6 +9,7 @@
 #include "acm_at.h"
 #include "../core.h"
 #include "../common/log.h"
+#include "../common/usb_worker.h"
 
 struct bulk_io
 {
@@ -35,11 +36,11 @@ static void log_at_data(const char *label, const char *data, int len)
     LOG_DBG(ACM, "%s %d bytes: [%s]", label, len, safe);
 }
 
-void *acm_worker(void *arg)
+void *acm_worker(struct usb_worker *worker)
 {
-    int fd = *(int *)arg;
+    int fd = *(int *)worker->arg;
 
-    while (1)
+    while (usb_worker_running(worker))
     {
         if (acm_ep_out < 0 || acm_ep_in < 0)
         {

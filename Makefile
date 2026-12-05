@@ -41,7 +41,10 @@ confdir        := $(sysconfdir)/virtuallte
 
 # Standalone unit tests (compiled+run by `make check`). ue_network_backend_test
 # is intentionally excluded: it depends on headers that are not in the tree.
-TESTS := ims_ip_test ims_digest_test apn_context_test ue_rls_test mbim_ntb_test ue_nas_security_test ue_instance_config_test mbim_indications_test ue_nas_codec_test mbim_sms_store_test ims_rpdata_test
+TESTS := ims_ip_test ims_digest_test apn_context_test ue_rls_test mbim_ntb_test ue_nas_security_test ue_instance_config_test mbim_indications_test ue_nas_codec_test mbim_sms_store_test ims_rpdata_test ims_sms_tracker_test ue_radio_initial_test ims_shutdown_test ue_worker_test ue_autonomous_integration_test ep0_wakeup_test usb_worker_test pcap_writer_test
+ifeq ($(shell uname -s),Linux)
+TESTS += mbim_core_queues_test
+endif
 TEST_BINS := $(addprefix tests/,$(TESTS))
 
 .PHONY: all clean install check test
@@ -103,8 +106,33 @@ tests/ue_nas_codec_test: tests/ue_nas_codec_test.c src/ue_engine/ue_nas_encode.c
 tests/mbim_sms_store_test: tests/mbim_sms_store_test.c src/mbim_frontend/mbim_handlers.c src/mbim_frontend/mbim_wire.c src/mbim_frontend/mbim_protocol.c src/common/log.c src/common/utils.c
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $^ $(LDLIBS)
 
+tests/pcap_writer_test: tests/pcap_writer_test.c src/common/pcap_writer.c
+
+tests/ims_sms_tracker_test: tests/ims_sms_tracker_test.c src/ims_service/ims_sms_tracker.c
+
 tests/ims_rpdata_test: tests/ims_rpdata_test.c src/ims_service/ims_rpdata.c
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $^ $(LDLIBS)
+
+tests/ue_radio_initial_test: tests/ue_radio_initial_test.c $(wildcard src/ue_engine/*.c) src/runtime/ue_instance_config.c src/runtime/ue_timers.c src/modem_state/modem_state.c src/common/log.c
+	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $^ $(LDLIBS)
+
+tests/ims_shutdown_test: tests/ims_shutdown_test.c $(wildcard src/ims_service/*.c) src/runtime/ue_instance_config.c src/common/log.c src/ue_engine/ue_nas_security.c
+	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $^ $(LDLIBS)
+
+tests/ue_worker_test: tests/ue_worker_test.c src/state_bridge/state_bridge.c $(wildcard src/ue_engine/*.c) $(wildcard src/ims_service/*.c) src/apn_context/apn_context.c src/runtime/ue_instance_config.c src/runtime/ue_timers.c src/modem_state/modem_state.c src/common/log.c src/common/pcap_writer.c
+	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $^ $(LDLIBS)
+
+tests/ue_autonomous_integration_test: tests/ue_autonomous_integration_test.c src/state_bridge/state_bridge.c $(wildcard src/ue_engine/*.c) $(wildcard src/ims_service/*.c) src/apn_context/apn_context.c src/runtime/ue_instance_config.c src/runtime/ue_timers.c src/modem_state/modem_state.c src/common/log.c src/common/pcap_writer.c
+	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $^ $(LDLIBS)
+
+tests/ep0_wakeup_test: tests/ep0_wakeup_test.c src/ep0/ep0_wakeup.c
+	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $^ $(LDLIBS)
+
+tests/usb_worker_test: tests/usb_worker_test.c src/common/usb_worker.c
+	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $^ $(LDLIBS)
+
+tests/mbim_core_queues_test: tests/mbim_core_queues_test.c src/core.c src/state_bridge/state_bridge.c $(filter-out src/core.c src/main.c src/state_bridge/state_bridge.c,$(SRC))
+	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(filter-out src/core.c src/state_bridge/state_bridge.c,$^) $(LDLIBS) -Wl,--wrap=ioctl
 
 clean:
 	rm -f $(TARGET) $(OBJ) $(TEST_BINS)

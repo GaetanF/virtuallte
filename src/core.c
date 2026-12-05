@@ -8,6 +8,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <time.h>
 #include <unistd.h>
 
 
@@ -23,6 +24,7 @@
 #include "state_bridge/state_bridge.h"
 #include "ue_engine/ue_engine.h"
 #include "common/log.h"
+#include "common/usb_worker.h"
 
 static uint8_t last_mbim_cmd[4096];
 static uint32_t last_mbim_cmd_len = 0;
@@ -48,6 +50,13 @@ struct core_runtime_context {
     bool mbim_connect_activated;
     uint32_t mbim_connect_session_id;
     bool pending_lte_attach_status_ind;
+    bool pending_sms_read_ind;
+    bool sms_send_pending;
+    uint32_t sms_send_tid;
+    uint32_t sms_send_cid;
+    uint32_t sms_send_ref;
+    uint64_t sms_send_deadline_ms;
+    uint8_t sms_send_header[48];
     bool notif_pending;
     bool notif_armed;
     bool ep0_get_in_progress;
@@ -209,10 +218,29 @@ static void reset_qmi_ctl_sync_state(void)
     mbim_vendor_qmux_reset(&g_core_ctx.qmux_state);
 }
 
+/*
+ * The host session owning a deferred SMS_SEND is going away (MBIM CLOSE, a new
+ * OPEN after a USB reset, a USB RESET/DISCONNECT event, or a device reset).
+ * Its COMMAND_DONE can no longer be delivered, so drop the pending command and
+ * release the IMS tracker slot; otherwise the RP-MR stays reserved until the
+ * relay timeout and could be confused with a later message.
+ */
+void core_abandon_deferred_sms_send(const char *reason)
+{
+    if (!g_core_ctx.sms_send_pending)
+        return;
+    (void)state_bridge_cancel_sms_result(g_core_ctx.sms_send_ref);
+    LOG_INF(CORE, "SMS_SEND tid=%u ref=%u abandoned (%s)",
+            g_core_ctx.sms_send_tid, g_core_ctx.sms_send_ref, reason);
+    g_core_ctx.sms_send_pending = false;
+}
+
 static void reset_mbim_standard_indication_state(void)
 {
     mbim_indications_reset(&g_core_ctx.mbim_ind_state);
     g_core_ctx.pending_lte_attach_status_ind = false;
+    g_core_ctx.pending_sms_read_ind = false;
+    core_abandon_deferred_sms_send("MBIM session reset");
     g_core_ctx.notif_pending = false;
     g_core_ctx.notif_armed = false;
     g_core_ctx.ep0_get_in_progress = false;
@@ -524,6 +552,8 @@ static bool core_has_pending_mbim_work(void)
     if (state_bridge_has_pending_sms())
         return true;
     if (g_core_ctx.pending_lte_attach_status_ind)
+        return true;
+    if (g_core_ctx.pending_sms_read_ind)
         return true;
     return false;
 }
@@ -974,11 +1004,9 @@ static uint32_t dl_fifo_pop(uint8_t *out, uint32_t cap)
 }
 
 /* Dedicated thread: blocking-writes queued NTBs to the MBIM data IN endpoint. */
-static void *mbim_dl_worker(void *arg)
+static void *mbim_dl_worker(struct usb_worker *worker)
 {
-    (void)arg;
-
-    for (;;) {
+    while (usb_worker_running(worker)) {
         struct bulk_io tx;
         uint32_t n = dl_fifo_pop((uint8_t *)tx.data, sizeof(tx.data));
         int fd = g_gadget_fd;
@@ -1144,8 +1172,12 @@ static void drain_pending_indications(int fd)
      * this is what makes ModemManager fetch the inbox (it does not read on
      * SMS_MESSAGE_STORE_STATUS alone).
      */
-    if (sms_arrived && !mbim_resp_queue_full())
+    if (sms_arrived)
+        g_core_ctx.pending_sms_read_ind = true;
+    if (g_core_ctx.pending_sms_read_ind && !mbim_resp_queue_full()) {
         mbim_emit_sms_read_indication(fd);
+        g_core_ctx.pending_sms_read_ind = false;
+    }
 }
 
 /*
@@ -1160,8 +1192,6 @@ static void drain_pending_indications(int fd)
  */
 static void ul_deframe_cb(void *user, const uint8_t *dg, uint32_t dg_len)
 {
-    struct ue_engine *engine;
-
     (void)user;
 
     /*
@@ -1172,18 +1202,14 @@ static void ul_deframe_cb(void *user, const uint8_t *dg, uint32_t dg_len)
      */
     if (!g_core_ctx.mbim_connect_activated)
         return;
-    engine = state_bridge_default_engine();
-    if (engine)
-        ue_engine_inject_uplink_ip(engine, dg, dg_len);
+    state_bridge_inject_uplink_ip(dg, dg_len);
 }
 
 /* Dedicated thread: blocking-reads the MBIM data OUT endpoint, deframes the
  * NTB16 into IP datagrams and injects them into the engine uplink path. */
-static void *mbim_data_worker(void *arg)
+static void *mbim_data_worker(struct usb_worker *worker)
 {
-    (void)arg;
-
-    for (;;) {
+    while (usb_worker_running(worker)) {
         struct bulk_io rx;
         int fd = g_gadget_fd;
         int ep = g_core_ctx.mbim_ep_out;
@@ -1210,24 +1236,82 @@ static void *mbim_data_worker(void *arg)
     return NULL;
 }
 
-static void core_start_data_worker(void)
+static struct usb_worker g_mbim_ul_worker;
+static struct usb_worker g_mbim_dl_worker;
+
+static int core_start_data_worker(void)
 {
-    pthread_t tid;
-
-    if (pthread_create(&tid, NULL, mbim_data_worker, NULL) != 0)
+    if (usb_worker_start(&g_mbim_ul_worker, mbim_data_worker, NULL) != 0) {
         LOG_ERR(CORE, "failed to start MBIM uplink data-plane worker thread");
-    else
-        LOG_INF(CORE, "MBIM uplink data-plane worker thread started");
+        return -1;
+    }
 
-    if (pthread_create(&tid, NULL, mbim_dl_worker, NULL) != 0)
+    if (usb_worker_start(&g_mbim_dl_worker, mbim_dl_worker, NULL) != 0) {
         LOG_ERR(CORE, "failed to start MBIM downlink data-plane worker thread");
-    else
-        LOG_INF(CORE, "MBIM downlink data-plane worker thread started");
+        usb_worker_join(&g_mbim_ul_worker);
+        return -1;
+    }
+    return 0;
 }
 
 static void core_ep0_tick(void *user)
 {
     (void)user;
+
+    /* Complete a deferred SMS_SEND once the RP layer answered or timed out. */
+    if (g_core_ctx.sms_send_pending) {
+        bool done = false;
+        enum ims_sms_result result = IMS_SMS_RESULT_NONE;
+        uint32_t status = MBIM_STATUS_SUCCESS;
+        int rc = state_bridge_poll_sms_result(g_core_ctx.sms_send_ref,
+                                              &done, &result);
+
+        if (rc != 0) {
+            done = true;
+            status = MBIM_STATUS_FAILURE;
+        } else if (done) {
+            switch (result) {
+            case IMS_SMS_RESULT_ACK:
+                status = MBIM_STATUS_SUCCESS;
+                break;
+            case IMS_SMS_RESULT_TIMEOUT:
+                status = MBIM_STATUS_SMS_NETWORK_TIMEOUT;
+                break;
+            case IMS_SMS_RESULT_ERROR:
+            case IMS_SMS_RESULT_SEND_FAILED:
+            default:
+                status = MBIM_STATUS_FAILURE;
+                break;
+            }
+        }
+        if (!done && g_core_ctx.sms_send_deadline_ms > 0) {
+            struct timespec ts;
+            clock_gettime(CLOCK_MONOTONIC, &ts);
+            uint64_t now = (uint64_t)ts.tv_sec * 1000u +
+                           (uint64_t)ts.tv_nsec / 1000000u;
+            if (now >= g_core_ctx.sms_send_deadline_ms)
+                done = true, status = MBIM_STATUS_SMS_NETWORK_TIMEOUT;
+        }
+        if (done) {
+            uint8_t resp[48];
+
+            memset(resp, 0, sizeof(resp));
+            put_le32(&resp[0], MBIM_COMMAND_DONE);
+            put_le32(&resp[4], 48);
+            put_le32(&resp[8], g_core_ctx.sms_send_tid);
+            put_le32(&resp[12], 1);
+            put_le32(&resp[16], 0);
+            memcpy(&resp[20], &g_core_ctx.sms_send_header[20], 16);
+            put_le32(&resp[36], g_core_ctx.sms_send_cid);
+            put_le32(&resp[40], status);
+            put_le32(&resp[44], 0);
+            g_core_ctx.sms_send_pending = false;
+            mbim_resp_enqueue(resp, sizeof(resp), "sms_send_done");
+            mbim_mark_notification_needed("sms_send_done");
+            LOG_INF(CORE, "SMS_SEND completed tid=%u ref=%u status=0x%08x",
+                    g_core_ctx.sms_send_tid, g_core_ctx.sms_send_ref, status);
+        }
+    }
 
     if (g_notif_ticks_since_last >= 0)
         g_notif_ticks_since_last++;
@@ -1239,8 +1323,7 @@ static void core_ep0_tick(void *user)
     /*
      * Uplink is now injected directly from the data-plane worker thread
      * (ul_deframe_cb) and downlink is delivered from the RLS receive thread, so
-     * neither rides this tick anymore. The engine control-plane tick still runs
-     * here via state_bridge_poll().
+     * neither rides this tick anymore. The UE engine runs independently.
      */
     state_bridge_poll();
     g_core_ctx.mbim_connect_activated = g_modem_state.connect_activated;
@@ -1298,7 +1381,8 @@ static enum ep0_result core_on_send_encapsulated_command(int fd,
         copy_len = sizeof(last_mbim_cmd);
 
     io->inner.length = copy_len;
-    usb_transport_ep0_read(fd, io);
+    if (usb_transport_ep0_read(fd, io) < 0)
+        return EP0_STALL_REQ;
     LOG_DBG(CORE, "USB SEND_ENCAPS read_complete bytes=%u buf_ptr=%p",
             copy_len, (void *)io->data);
 
@@ -1587,6 +1671,9 @@ static void prepare_mbim_response(void)
     if (msg_type == MBIM_OPEN_MSG)
     {
         reset_qmi_ctl_sync_state();
+        /* A new host session never inherits a deferred SMS from the previous
+         * one (possible after a USB reset without a CLOSE). */
+        core_abandon_deferred_sms_send("MBIM open");
         put_le32(&last_mbim_resp[0], MBIM_OPEN_DONE);
         put_le32(&last_mbim_resp[4], 16);
         put_le32(&last_mbim_resp[8], tid);
@@ -1618,6 +1705,7 @@ static void prepare_mbim_response(void)
             .user = NULL,
         };
         struct mbim_vendor_event vendor_event = {0};
+        struct mbim_deferred_command deferred = {0};
 
         /* The MBIM command header (cid/cmd_type/ib_len) spans bytes [0..47];
          * the InformationBuffer starts at [48]. Reject a truncated command
@@ -1643,8 +1731,29 @@ static void prepare_mbim_response(void)
                                           &actions,
                                           last_mbim_resp,
                                           &last_mbim_resp_len,
-                                          &vendor_event)) {
+                                          &vendor_event,
+                                          &deferred)) {
             last_mbim_resp_len = 0;
+            return;
+        }
+
+        if (deferred.pending) {
+            struct timespec ts;
+
+            clock_gettime(CLOCK_MONOTONIC, &ts);
+            g_core_ctx.sms_send_pending = true;
+            g_core_ctx.sms_send_tid = deferred.tid;
+            g_core_ctx.sms_send_cid = deferred.cid;
+            g_core_ctx.sms_send_ref = deferred.message_reference;
+            memcpy(g_core_ctx.sms_send_header, deferred.header,
+                   sizeof(g_core_ctx.sms_send_header));
+            /* Safety net slightly above the IMS relay timer (40 s). */
+            g_core_ctx.sms_send_deadline_ms =
+                (uint64_t)ts.tv_sec * 1000u +
+                (uint64_t)ts.tv_nsec / 1000000u + 45000u;
+            last_mbim_resp_len = 0;
+            LOG_INF(CORE, "SMS_SEND deferred tid=%u ref=%u (awaiting RP outcome)",
+                    deferred.tid, deferred.message_reference);
             return;
         }
 
@@ -1678,8 +1787,10 @@ void ep0_loop(int fd)
 
     /* Uplink data path runs on its own thread (blocking EP read must not stall
      * this control loop). */
-    core_start_data_worker();
-
+    if (core_start_data_worker() < 0) {
+        state_bridge_set_downlink_callback(NULL, NULL);
+        return;
+    }
     struct ep0_request_context req_ctx = {
         .eps_enabled = &g_core_ctx.eps_enabled,
         .mbim_ep_int = &g_core_ctx.mbim_ep_int,
@@ -1694,4 +1805,12 @@ void ep0_loop(int fd)
     };
 
     ep0_dispatch_loop(fd, ep0_handle_request, core_ep0_tick, &req_ctx);
+    state_bridge_set_downlink_callback(NULL, NULL);
+    usb_worker_request_stop(&g_mbim_ul_worker);
+    usb_worker_request_stop(&g_mbim_dl_worker);
+    int ul_join_rc = usb_worker_join(&g_mbim_ul_worker);
+    int dl_join_rc = usb_worker_join(&g_mbim_dl_worker);
+    if (ul_join_rc != 0 || dl_join_rc != 0)
+        LOG_ERR(CORE, "failed to join MBIM data workers");
+    g_gadget_fd = -1;
 }

@@ -48,6 +48,12 @@ enabled=true
 enabled=true
 transport=ims
 
+# Optional capture of the internal IMS user plane (raw IP on the IMS PDU
+# session) as a libpcap file, for inspecting SIP/RTP with Wireshark/tcpdump.
+[pcap]
+enabled=false
+path=/var/log/virtuallte-ims.pcap
+
 [logging]
 level=info
 

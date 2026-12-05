@@ -144,13 +144,14 @@ enum ep0_result ep0_handle_request(int fd,
                     *ctx->eps_enabled ? "yes" : "no");
             if (!*ctx->eps_enabled)
             {
-                usb_transport_enable_endpoints(fd,
+                if (usb_transport_enable_endpoints(fd,
                                                ctx->mbim_ep_int,
                                                ctx->mbim_ep_out,
                                                ctx->mbim_ep_in,
                                                ctx->acm_ep_int,
                                                ctx->acm_ep_out,
-                                               ctx->acm_ep_in);
+                                               ctx->acm_ep_in) < 0)
+                    return EP0_STALL_REQ;
 
                 *ctx->eps_enabled = true;
             }

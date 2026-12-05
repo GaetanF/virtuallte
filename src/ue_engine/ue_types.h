@@ -97,6 +97,7 @@ struct ue_engine_snapshot {
 
     enum ue_mm_state mm_state;
     enum ue_sm_state sm_state;
+    bool ims_pdu_active;
     enum ue_mm_procedure mm_procedure;
     enum ue_sm_procedure sm_procedure;
     enum ue_mm_proc_step mm_proc_step;

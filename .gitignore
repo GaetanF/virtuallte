@@ -9,6 +9,11 @@
 # Local UE config at repo root (packaging/*.conf.example is tracked)
 /*.conf
 
+# PJSIP PoC (poc/pjsip) build outputs
+/poc/pjsip/poc
+/poc/pjsip/.prefix/
+/poc/pjsip/.cache/
+
 # Debian packaging build outputs
 /debian/virtuallte/
 /debian/.debhelper/

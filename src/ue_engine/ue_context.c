@@ -26,7 +26,8 @@ int ue_context_init_from_config(struct ue_context *ctx,
     memset(ctx, 0, sizeof(*ctx));
     ctx->ue_id = ue_id;
     ctx->cfg = *cfg;
-    ctx->radio_on = true;
+    /* The RAN transport is started only by RADIO_STATE ON. */
+    ctx->radio_on = false;
     ctx->sim_ready = cfg->sim.sim_present;
 
     ue_mm_init(&ctx->mm, ctx->radio_on, ctx->sim_ready);
@@ -97,6 +98,7 @@ void ue_context_refresh_snapshot(struct ue_context *ctx)
 
     s->running = ctx->running;
     s->radio_on = ctx->radio_on;
+    s->ims_pdu_active = ctx->ims_pdu_active;
     s->sim_ready = ctx->sim_ready;
     s->mm_state = ctx->mm.state;
     s->sm_state = ctx->sm.state;

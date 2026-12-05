@@ -109,6 +109,35 @@ static void test_parse_rejects_bad_input(void)
     assert(ims_rp_data_to_mbim_pdu(zero_ud, sizeof(zero_ud), out, sizeof(out), NULL) < 0);
 }
 
+static void test_parse_mo_response(void)
+{
+    uint8_t mr = 0xbe;
+    uint8_t cause = 0xbe;
+    static const uint8_t ack[] = {0x03, 0x2a};
+    static const uint8_t err[] = {0x05, 0x2b, 0x02, 0x8d, 0x00};
+
+    /* RP-ACK (n->ms): no cause. */
+    assert(ims_rp_parse_response(ack, sizeof(ack), &mr, &cause) ==
+           IMS_RP_RESPONSE_ACK);
+    assert(mr == 0x2a);
+    assert(cause == 0);
+
+    /* RP-ERROR (n->ms): MR + RP-Cause LV, first cause octet reported. */
+    assert(ims_rp_parse_response(err, sizeof(err), &mr, &cause) ==
+           IMS_RP_RESPONSE_ERROR);
+    assert(mr == 0x2b);
+    assert(cause == 0x8d);
+
+    /* An MO-direction RP-DATA body (or anything else) is not a response. */
+    {
+        static const uint8_t data[] = {0x00, 0x01, 0x00, 0x00, 0x01, 0xd0};
+        assert(ims_rp_parse_response(data, sizeof(data), &mr, &cause) ==
+               IMS_RP_RESPONSE_NONE);
+    }
+    assert(ims_rp_parse_response(ack, 1, &mr, &cause) == IMS_RP_RESPONSE_NONE);
+    assert(ims_rp_parse_response(NULL, 0, &mr, &cause) == IMS_RP_RESPONSE_NONE);
+}
+
 int main(void)
 {
     test_build_mo_with_sca();
@@ -117,5 +146,6 @@ int main(void)
     test_parse_mt();
     test_parse_mt_with_ud_iei();
     test_parse_rejects_bad_input();
+    test_parse_mo_response();
     return 0;
 }

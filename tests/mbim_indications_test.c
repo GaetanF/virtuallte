@@ -28,6 +28,14 @@ static bool capture_enqueue(void *user, const uint8_t *data, uint32_t len)
     return true;
 }
 
+static bool reject_enqueue(void *user, const uint8_t *data, uint32_t len)
+{
+    (void)user;
+    (void)data;
+    (void)len;
+    return false;
+}
+
 static const uint8_t *assert_indication(struct capture *c,
                                         const uint8_t *uuid,
                                         uint32_t cid,
@@ -103,11 +111,30 @@ static void test_once_only_stateful_indications(void)
     assert(c.count == 1);
 }
 
+static void test_enqueue_failure_allows_retry(void)
+{
+    struct mbim_indications_state st;
+    struct capture c = {0};
+
+    mbim_indications_reset(&st);
+    assert(!mbim_indications_emit_radio_state(&st, reject_enqueue, NULL));
+    assert(mbim_indications_emit_radio_state(&st, capture_enqueue, &c));
+    assert_indication(&c, UUID_BASIC_CONNECT, MBIM_CID_RADIO_STATE, 8);
+
+    memset(&c, 0, sizeof(c));
+    assert(!mbim_indications_emit_sms_message_store_status(reject_enqueue, NULL, 42));
+    assert(mbim_indications_emit_sms_message_store_status(capture_enqueue, &c, 42));
+    const uint8_t *p = assert_indication(&c, UUID_SMS,
+                                         MBIM_CID_SMS_MESSAGE_STORE_STATUS, 8);
+    assert(le32(p + 4) == 42);
+}
+
 int main(void)
 {
     test_sms_store_status();
     test_packet_service_attached();
     test_register_home_truncates_operator_fields();
     test_once_only_stateful_indications();
+    test_enqueue_failure_allows_retry();
     return 0;
 }

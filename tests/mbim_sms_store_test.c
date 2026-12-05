@@ -1,14 +1,17 @@
 /*
  * Tests for the MBIM SMS store and the SMS_READ_INFO builder (public API only,
- * no changes to src/). Guards two regressions that were fixed:
+ * no changes to src/). Guards the SMS regressions fixed in L0:
  *   1. SMS_READ_INFO wire layout: 8-byte header (Format + ElementCount) with the
- *      {offset,size} ref list INLINE at offset 8 (a 16-byte header made ref[0]
- *      bogus and the host never displayed the SMS).
- *   2. Read-status lifecycle: the unsolicited SMS_READ indication marks a message
- *      "notified" but keeps it New (unread); it must not be re-pushed, and stays
- *      New until the host reads it via a query.
+ *      {offset,size} ref list INLINE at offset 8.
+ *   2. Read-status lifecycle: the unsolicited SMS_READ indication marks a
+ *      message "notified" but keeps it New (unread) until the host reads it.
+ *   3. Real store capacity: appends past MBIM_SMS_STORE_MAX are rejected and
+ *      MESSAGE_STORE_STATUS advertises the FULL flag.
+ *   4. SMS_READ/SMS_DELETE honour MbimSmsFlag and MessageIndex (Index=unknown is
+ *      an error instead of deleting everything).
  */
 #include "../src/mbim_frontend/mbim_handlers.h"
+#include "../src/mbim_frontend/mbim_protocol.h"
 
 #include <assert.h>
 #include <stdint.h>
@@ -18,6 +21,14 @@ static uint32_t le32(const uint8_t *p)
 {
     return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
            ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static void put32(uint8_t *p, uint32_t v)
+{
+    p[0] = (uint8_t)v;
+    p[1] = (uint8_t)(v >> 8);
+    p[2] = (uint8_t)(v >> 16);
+    p[3] = (uint8_t)(v >> 24);
 }
 
 /* A representative MT SMS PDU: [SCA-len=0][SMS-DELIVER TPDU bytes]. */
@@ -30,6 +41,7 @@ static void test_store_append_and_unread(void)
     uint32_t idx = 0;
     uint32_t midx = 0;
 
+    mbim_handlers_sms_store_reset();
     assert(mbim_handlers_sms_store_append(pdu_a, sizeof(pdu_a), &idx));
     assert(idx >= 1);
 
@@ -40,6 +52,42 @@ static void test_store_append_and_unread(void)
     assert(!mbim_handlers_sms_store_append(pdu_a, 0, &idx));
 }
 
+static void test_store_capacity_and_full_flag(void)
+{
+    uint8_t cmd[48];
+    uint8_t resp[512];
+    uint32_t resp_len = 0;
+    uint32_t idx = 0;
+    uint32_t cap = mbim_handlers_sms_store_capacity();
+
+    mbim_handlers_sms_store_reset();
+    assert(cap > 0);
+    for (uint32_t i = 0; i < cap; i++)
+        assert(mbim_handlers_sms_store_append(pdu_a, sizeof(pdu_a), &idx));
+    assert(mbim_handlers_sms_store_used() == cap);
+    assert(mbim_handlers_sms_store_is_full());
+
+    /* The store no longer silently overwrites slot 0 when full. */
+    assert(!mbim_handlers_sms_store_append(pdu_a, sizeof(pdu_a), &idx));
+    assert(mbim_handlers_sms_store_used() == cap);
+
+    /* MESSAGE_STORE_STATUS must advertise MESSAGE_STORE_FULL (bit 0). */
+    memset(cmd, 0, sizeof(cmd));
+    put32(&cmd[0], MBIM_COMMAND_MSG);
+    put32(&cmd[4], sizeof(cmd));
+    put32(&cmd[8], 7);
+    put32(&cmd[12], 1);
+    memcpy(&cmd[20], UUID_SMS, 16);
+    put32(&cmd[36], MBIM_CID_SMS_MESSAGE_STORE_STATUS);
+    put32(&cmd[40], 0);
+    put32(&cmd[44], 0);
+    assert(mbim_handlers_handle_command(cmd, sizeof(cmd), NULL, NULL,
+                                        resp, &resp_len, NULL, NULL));
+    assert(resp_len == 48 + 8);
+    assert(le32(&resp[40]) == MBIM_STATUS_SUCCESS);
+    assert(le32(&resp[48]) & MBIM_SMS_STATUS_FLAG_MESSAGE_STORE_FULL);
+}
+
 static void test_read_indication_wire_format_and_lifecycle(void)
 {
     uint8_t buf[512];
@@ -48,8 +96,8 @@ static void test_read_indication_wire_format_and_lifecycle(void)
     uint32_t count, ref_off, ref_size, pdu_off, pdu_size;
     const uint8_t *rec;
 
-    /* has_unread already true from the previous test; capture the index. */
-    assert(mbim_handlers_sms_store_has_unread(&idx));
+    mbim_handlers_sms_store_reset();
+    assert(mbim_handlers_sms_store_append(pdu_a, sizeof(pdu_a), &idx));
 
     assert(mbim_handlers_build_sms_read_indication(buf, sizeof(buf), &len));
     assert(len >= 8);
@@ -82,9 +130,84 @@ static void test_read_indication_wire_format_and_lifecycle(void)
     assert(mbim_handlers_sms_store_has_unread(&idx));
 }
 
+static void test_read_flags_and_index(void)
+{
+    uint8_t buf[512];
+    uint32_t len = 0;
+    uint32_t idx_a = 0, idx_b = 0;
+
+    mbim_handlers_sms_store_reset();
+    assert(mbim_handlers_sms_store_append(pdu_a, sizeof(pdu_a), &idx_a));
+    assert(mbim_handlers_sms_store_append(pdu_a, sizeof(pdu_a), &idx_b));
+    assert(idx_a != idx_b);
+
+    /* Flag=Index returns exactly the requested entry and marks it Old. */
+    assert(mbim_handlers_build_sms_read_query(buf, sizeof(buf),
+                                              MBIM_SMS_FLAG_INDEX, idx_b,
+                                              &len) == 0);
+    assert(le32(buf + 4) == 1);
+    assert(le32(buf + 16) == idx_b);          /* record at 8 + 8-byte ref */
+    assert(le32(buf + 20) == 0);              /* still New when fetched */
+
+    /* Unknown index is an error. */
+    assert(mbim_handlers_build_sms_read_query(buf, sizeof(buf),
+                                              MBIM_SMS_FLAG_INDEX, 0xbeef,
+                                              &len) != 0);
+
+    /* Flag=New now returns only idx_a (idx_b was read). */
+    assert(mbim_handlers_build_sms_read_query(buf, sizeof(buf),
+                                              MBIM_SMS_FLAG_NEW, 0,
+                                              &len) == 0);
+    assert(le32(buf + 4) == 1);
+    assert(le32(buf + 16) == idx_a);
+    assert(le32(buf + 20) == 0);              /* New at delivery, then marked Old */
+
+    /* Flag=Old returns both (both have been read by now). */
+    assert(mbim_handlers_build_sms_read_query(buf, sizeof(buf),
+                                              MBIM_SMS_FLAG_OLD, 0,
+                                              &len) == 0);
+    assert(le32(buf + 4) == 2);
+
+    /* Sent/Draft are not tracked: empty but successful. */
+    assert(mbim_handlers_build_sms_read_query(buf, sizeof(buf),
+                                              MBIM_SMS_FLAG_SENT, 0,
+                                              &len) == 0);
+    assert(len == 8 && le32(buf + 4) == 0);
+}
+
+static void test_delete_flags(void)
+{
+    uint32_t idx_a = 0, idx_b = 0, deleted = 0;
+
+    mbim_handlers_sms_store_reset();
+    assert(mbim_handlers_sms_store_append(pdu_a, sizeof(pdu_a), &idx_a));
+    assert(mbim_handlers_sms_store_append(pdu_a, sizeof(pdu_a), &idx_b));
+
+    /* Index deletion removes one entry, an unknown index is NOT_FOUND. */
+    assert(mbim_handlers_sms_store_delete(MBIM_SMS_FLAG_INDEX, idx_a, &deleted));
+    assert(deleted == 1 && mbim_handlers_sms_store_used() == 1);
+    assert(!mbim_handlers_sms_store_delete(MBIM_SMS_FLAG_INDEX, idx_a, &deleted));
+
+    /* New deletes the remaining unread message; a second pass deletes nothing
+     * but still succeeds (idempotent selection). */
+    assert(mbim_handlers_sms_store_delete(MBIM_SMS_FLAG_NEW, 0, &deleted));
+    assert(deleted == 1 && mbim_handlers_sms_store_used() == 0);
+    assert(mbim_handlers_sms_store_delete(MBIM_SMS_FLAG_NEW, 0, &deleted));
+    assert(deleted == 0);
+
+    /* All/New/Old are idempotent: a no-op selection still succeeds. */
+    assert(mbim_handlers_sms_store_delete(MBIM_SMS_FLAG_ALL, 0, &deleted));
+    assert(deleted == 0);
+    assert(mbim_handlers_sms_store_delete(MBIM_SMS_FLAG_NEW, 0, &deleted));
+    assert(deleted == 0);
+}
+
 int main(void)
 {
     test_store_append_and_unread();
+    test_store_capacity_and_full_flag();
     test_read_indication_wire_format_and_lifecycle();
+    test_read_flags_and_index();
+    test_delete_flags();
     return 0;
 }

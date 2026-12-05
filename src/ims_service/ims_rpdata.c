@@ -84,3 +84,33 @@ int ims_rp_data_to_mbim_pdu(const uint8_t *rp, size_t rp_len,
     mbim += ud_len;
     return (int)mbim;
 }
+
+enum ims_rp_response_kind ims_rp_parse_response(const uint8_t *rp,
+                                                size_t rp_len,
+                                                uint8_t *out_mr,
+                                                uint8_t *out_cause)
+{
+    uint8_t mti;
+
+    if (out_mr)
+        *out_mr = 0;
+    if (out_cause)
+        *out_cause = 0;
+    if (!rp || rp_len < 2)
+        return IMS_RP_RESPONSE_NONE;
+
+    mti = (uint8_t)(rp[0] & 0x07);
+    if (mti != 0x03 && mti != 0x05)
+        return IMS_RP_RESPONSE_NONE;
+
+    if (out_mr)
+        *out_mr = rp[1];
+
+    if (mti == 0x03)
+        return IMS_RP_RESPONSE_ACK;
+
+    /* RP-ERROR (n->ms): MTI | MR | RP-Cause (LV). */
+    if (rp_len >= 4 && rp[2] >= 1 && out_cause)
+        *out_cause = rp[3];
+    return IMS_RP_RESPONSE_ERROR;
+}

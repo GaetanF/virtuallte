@@ -4,12 +4,23 @@
 #include <string.h>
 #include <strings.h>
 #include <unistd.h>
+#include <signal.h>
 
 #include "common/log.h"
+#include "common/usb_worker.h"
 #include "core.h"
 #include "acm/acm_worker.h"
 #include "state_bridge/state_bridge.h"
 #include "runtime/ue_instance_config.h"
+
+_Static_assert(ATOMIC_INT_LOCK_FREE == 2, "signal flag must be lock-free");
+atomic_int g_shutdown_requested;
+
+static void request_shutdown(int sig)
+{
+    (void)sig;
+    atomic_store_explicit(&g_shutdown_requested, 1, memory_order_relaxed);
+}
 
 static enum log_domain resolve_domain(const char *name)
 {
@@ -70,6 +81,18 @@ static void apply_logging_config(const struct ue_logging_config *lc)
 
 int main(int argc, char **argv)
 {
+    sigset_t stop_signals;
+    struct sigaction action = {0};
+    sigemptyset(&stop_signals);
+    sigaddset(&stop_signals, SIGINT);
+    sigaddset(&stop_signals, SIGTERM);
+    if (pthread_sigmask(SIG_BLOCK, &stop_signals, NULL) != 0)
+        return 1;
+    action.sa_handler = request_shutdown;
+    sigemptyset(&action.sa_mask);
+    if (sigaction(SIGINT, &action, NULL) < 0 ||
+        sigaction(SIGTERM, &action, NULL) < 0)
+        return 1;
     setbuf(stdout, NULL);
     modem_state_init_defaults(&g_modem_state);
 
@@ -124,15 +147,33 @@ int main(int argc, char **argv)
     }
 
     int fd = usb_raw_open_dev();
-    usb_raw_init_dev(fd, driver, device);
+    if (fd < 0) {
+        state_bridge_shutdown_default();
+        return 1;
+    }
+    if (usb_raw_init_dev(fd, driver, device) < 0) {
+        close(fd);
+        state_bridge_shutdown_default();
+        return 1;
+    }
 
-    pthread_t acm_tid;
-    pthread_create(&acm_tid, NULL, acm_worker, &fd);
+    struct usb_worker acm;
+    if (usb_worker_start(&acm, acm_worker, &fd) != 0) {
+        LOG_ERR(CORE, "failed to start ACM worker");
+        close(fd);
+        state_bridge_shutdown_default();
+        return 1;
+    }
 
     LOG_INF(CORE, "fake CDC-MBIM ready on driver=%s device=%s", driver, device);
 
     ep0_loop(fd);
 
+    usb_worker_request_stop(&acm);
+    if (usb_worker_join(&acm) != 0) {
+        LOG_ERR(CORE, "failed to join ACM worker");
+        return 1;
+    }
     state_bridge_shutdown_default();
     close(fd);
     return 0;

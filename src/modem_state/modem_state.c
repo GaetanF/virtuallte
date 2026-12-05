@@ -10,10 +10,10 @@ void modem_state_init_defaults(struct modem_state *st)
 
     st->sim_ready = true;
     st->radio_hw_on = true;
-    st->radio_sw_on = true;
-    st->registered_home = true;
-    st->packet_attached = true;
-    st->serving_connected = true;
+    st->radio_sw_on = false;
+    st->registered_home = false;
+    st->packet_attached = false;
+    st->serving_connected = false;
     st->connect_activated = false;
     st->connect_session_id = 0;
 

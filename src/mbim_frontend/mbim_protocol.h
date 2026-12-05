@@ -12,6 +12,16 @@
 #define MBIM_INDICATE_STATUS_MSG 0x80000007
 #define MBIM_STATUS_SUCCESS 0x00000000
 
+/* MbimStatusError values (subset used by the SMS service). */
+#define MBIM_STATUS_FAILURE                     0x00000002u
+#define MBIM_STATUS_NOT_REGISTERED              0x00000007u
+#define MBIM_STATUS_INVALID_PARAMETERS          0x00000015u
+#define MBIM_STATUS_SMS_UNKNOWN_SMSC_ADDRESS    0x00000064u
+#define MBIM_STATUS_SMS_NETWORK_TIMEOUT         0x00000065u
+#define MBIM_STATUS_SMS_FORMAT_NOT_SUPPORTED    0x00000068u
+#define MBIM_STATUS_INVALID_MEMORY_INDEX        0x0000001eu
+#define MBIM_STATUS_MEMORY_FULL                 0x0000001fu
+
 #define MBIM_CID_DEVICE_CAPS                   1
 #define MBIM_CID_SUBSCRIBER_READY_STATUS       2
 #define MBIM_CID_RADIO_STATE                   3
@@ -45,10 +55,13 @@
 #define MBIM_SMS_STATUS_FLAG_MESSAGE_STORE_FULL 0x00000001u
 #define MBIM_SMS_STATUS_FLAG_NEW_MESSAGE       0x00000002u
 
-/* MBIM_SMS_READ_REQ Flag (MbimSmsFlag). */
+/* MBIM_SMS_READ_REQ / MBIM_SMS_DELETE_REQ Flag (MbimSmsFlag). */
 #define MBIM_SMS_FLAG_ALL                      0x00000000u
 #define MBIM_SMS_FLAG_INDEX                    0x00000001u
 #define MBIM_SMS_FLAG_NEW                      0x00000002u
+#define MBIM_SMS_FLAG_OLD                      0x00000003u
+#define MBIM_SMS_FLAG_SENT                     0x00000004u
+#define MBIM_SMS_FLAG_DRAFT                    0x00000005u
 
 extern const uint8_t UUID_BASIC_CONNECT[16];
 extern const uint8_t UUID_EXT_QMUX[16];

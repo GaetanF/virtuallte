@@ -1,4 +1,5 @@
 #include "ep0_dispatch.h"
+#include "ep0_wakeup.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -8,6 +9,14 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <unistd.h>
+
+#ifndef USB_RAW_EVENT_RESET
+#define USB_RAW_EVENT_RESET 5
+#endif
+
+#ifndef USB_RAW_EVENT_DISCONNECT
+#define USB_RAW_EVENT_DISCONNECT 6
+#endif
 
 #include "../common/log.h"
 #include "../core.h"
@@ -65,11 +74,24 @@ void ep0_dispatch_loop(int fd,
                        void *user)
 {
     static struct usb_raw_control_io g_static_in_io;
+    struct ep0_wakeup wakeup;
+    int wake_rc = ep0_wakeup_start(&wakeup, &g_shutdown_requested);
+    if (wake_rc != 0) {
+        LOG_ERR(EP0, "cannot start EP0 wake worker: %s", strerror(wake_rc));
+        return;
+    }
+    /* All workers, including the wake worker just created, inherit blocked
+     * termination signals. Only the EP0 owner handles shutdown requests. */
+    sigset_t stop_signals;
+    sigemptyset(&stop_signals);
+    sigaddset(&stop_signals, SIGINT);
+    sigaddset(&stop_signals, SIGTERM);
+    pthread_sigmask(SIG_UNBLOCK, &stop_signals, NULL);
     int flags = fcntl(fd, F_GETFL, 0);
     if (flags >= 0)
         fcntl(fd, F_SETFL, flags | O_NONBLOCK);
 
-    while (true)
+    while (!atomic_load_explicit(&g_shutdown_requested, memory_order_relaxed))
     {
         struct usb_raw_control_event event;
         struct usb_raw_control_io io;
@@ -81,13 +103,21 @@ void ep0_dispatch_loop(int fd,
         memset(&event, 0, sizeof(event));
         event.inner.length = sizeof(event.ctrl);
 
-        if (ioctl(fd, USB_RAW_IOCTL_EVENT_FETCH, (struct usb_raw_event *)&event) < 0) {
-            if (errno == EAGAIN || errno == EINTR) {
-                usleep(1000);
+        ep0_wakeup_enter_fetch(&wakeup);
+        int fetch_rc = ioctl(fd, USB_RAW_IOCTL_EVENT_FETCH, (struct usb_raw_event *)&event);
+        int fetch_errno = errno;
+        ep0_wakeup_leave_fetch(&wakeup);
+        if (fetch_rc < 0) {
+            if (fetch_errno == EAGAIN || fetch_errno == EINTR) {
+                if (atomic_load_explicit(&g_shutdown_requested, memory_order_relaxed))
+                    break;
+                if (fetch_errno == EAGAIN)
+                    usleep(1000);
                 continue;
             }
+            errno = fetch_errno;
             perror("USB_RAW_IOCTL_EVENT_FETCH");
-            exit(EXIT_FAILURE);
+            break;
         }
 
         if (event.inner.type == USB_RAW_EVENT_CONNECT)
@@ -99,12 +129,16 @@ void ep0_dispatch_loop(int fd,
         if (event.inner.type == USB_RAW_EVENT_RESET)
         {
             LOG_INF(EP0, "EVENT RESET");
+            /* The host session dies with the bus reset: a deferred SMS_SEND
+             * could never receive its COMMAND_DONE. */
+            core_abandon_deferred_sms_send("USB reset");
             continue;
         }
 
         if (event.inner.type == USB_RAW_EVENT_DISCONNECT)
         {
             LOG_INF(EP0, "EVENT DISCONNECT");
+            core_abandon_deferred_sms_send("USB disconnect");
             continue;
         }
 
@@ -131,6 +165,8 @@ void ep0_dispatch_loop(int fd,
                 event.ctrl.wLength);
 
         result = handler(fd, &event, &io, user);
+        if (atomic_load_explicit(&g_shutdown_requested, memory_order_relaxed))
+            break;
 
         LOG_DBG(EP0, "USB EP0 HANDLER result=%d req=0x%02x io_len=%u",
                 result, event.ctrl.bRequest, io.inner.length);
@@ -151,7 +187,8 @@ void ep0_dispatch_loop(int fd,
                     event.ctrl.wValue,
                     event.ctrl.wIndex,
                     event.ctrl.wLength);
-            usb_transport_ep0_stall(fd);
+            if (usb_transport_ep0_stall(fd) < 0)
+                break;
             continue;
         }
 
@@ -196,13 +233,16 @@ void ep0_dispatch_loop(int fd,
         }
 
         if (event.ctrl.bRequestType & USB_DIR_IN) {
-            usb_transport_ep0_write(fd, active_io);
+            if (usb_transport_ep0_write(fd, active_io) < 0)
+                break;
             LOG_DBG(EP0, "USB EP0 COMPLETE dir=in req=0x%02x sent=%u",
                     event.ctrl.bRequest, active_io->inner.length);
         } else {
-            usb_transport_ep0_read(fd, &io);
+            if (usb_transport_ep0_read(fd, &io) < 0)
+                break;
             LOG_DBG(EP0, "USB EP0 COMPLETE dir=out req=0x%02x recv=%u",
                     event.ctrl.bRequest, io.inner.length);
         }
     }
+    ep0_wakeup_stop(&wakeup);
 }

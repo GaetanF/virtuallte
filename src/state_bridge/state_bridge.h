@@ -7,9 +7,11 @@
 
 #include "../runtime/ue_instance_config.h"
 #include "../apn_context/apn_context.h"
+#include "../ims_service/ims_sms_tracker.h"
 
 struct state_bridge;
 struct ue_engine;
+struct ue_engine_snapshot;
 struct ue_instance_config;
 
 enum mbim_bridge_indication {
@@ -32,6 +34,8 @@ int state_bridge_init_default_with_config(const struct ue_instance_config *cfg);
 void state_bridge_shutdown_default(void);
 
 int state_bridge_poll(void);
+/* Copy the engine snapshot without driving it or involving MBIM. */
+int state_bridge_get_snapshot(struct ue_engine_snapshot *out);
 int state_bridge_set_radio(bool on);
 int state_bridge_request_register(void);
 int state_bridge_request_connect(const char *apn);
@@ -42,6 +46,12 @@ bool state_bridge_has_pending_indication(void);
 /* SMS over IMS (IMS-only: no SMS-over-NAS path). */
 int state_bridge_send_sms_ims(const uint8_t *sms_pdu, size_t sms_pdu_len,
                               uint32_t *reference);
+/* Poll the RP-layer outcome of a submitted SMS. Returns 0 while the reference
+ * is tracked (done=false when still pending), -1 when unknown. */
+int state_bridge_poll_sms_result(uint32_t reference, bool *done,
+                                 enum ims_sms_result *result);
+/* Abandon a pending submission when its MBIM command can no longer complete. */
+int state_bridge_cancel_sms_result(uint32_t reference);
 int state_bridge_upsert_apn_context(const char *apn,
                                     enum apn_context_ip_type ip_type,
                                     enum apn_context_source source,
@@ -54,7 +64,7 @@ bool state_bridge_sms_enabled(void);
 enum ue_sms_transport_mode state_bridge_sms_transport(void);
 bool state_bridge_ims_registered(void);
 
-struct ue_engine *state_bridge_default_engine(void);
+int state_bridge_inject_uplink_ip(const uint8_t *packet, size_t len);
 
 /*
  * Downlink data delivery callback type.

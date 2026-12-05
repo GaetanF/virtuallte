@@ -1,6 +1,7 @@
 #ifndef ACM_WORKER_H
 #define ACM_WORKER_H
 
-void *acm_worker(void *arg);
+struct usb_worker;
+void *acm_worker(struct usb_worker *worker);
 
 #endif

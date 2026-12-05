@@ -51,14 +51,6 @@ static void usb_log_hex(const char *tag, const uint8_t *buf, uint32_t len)
 #define EP_MAX_PACKET_BULK 512
 #define EP_MAX_PACKET_INT 16
 
-#define ENABLE_EP(var, desc)                                              \
-    do                                                                    \
-    {                                                                     \
-        errno = 0;                                                        \
-        var = ioctl(fd, USB_RAW_IOCTL_EP_ENABLE, desc);                   \
-        LOG_DBG(CORE, #var "=%d errno=%d (%s)", var, errno, strerror(errno)); \
-    } while (0)
-
 static struct usb_device_descriptor usb_device = {
     .bLength = USB_DT_DEVICE_SIZE,
     .bDescriptorType = USB_DT_DEVICE,
@@ -164,29 +156,35 @@ int usb_raw_open_dev(void)
     int fd = open("/dev/raw-gadget", O_RDWR);
     if (fd < 0) {
         perror("open /dev/raw-gadget");
-        exit(EXIT_FAILURE);
+        return -1;
     }
     return fd;
 }
 
-void usb_raw_init_dev(int fd, const char *driver, const char *device)
+int usb_raw_init_dev(int fd, const char *driver, const char *device)
 {
     struct usb_raw_init arg;
     memset(&arg, 0, sizeof(arg));
 
+    if (strlen(driver) >= sizeof(arg.driver_name) ||
+        strlen(device) >= sizeof(arg.device_name)) {
+        errno = ENAMETOOLONG;
+        return -1;
+    }
     strcpy((char *)&arg.driver_name[0], driver);
     strcpy((char *)&arg.device_name[0], device);
     arg.speed = USB_SPEED_HIGH;
 
     if (ioctl(fd, USB_RAW_IOCTL_INIT, &arg) < 0) {
         perror("USB_RAW_IOCTL_INIT");
-        exit(EXIT_FAILURE);
+        return -1;
     }
 
     if (ioctl(fd, USB_RAW_IOCTL_RUN, 0) < 0) {
         perror("USB_RAW_IOCTL_RUN");
-        exit(EXIT_FAILURE);
+        return -1;
     }
+    return 0;
 }
 
 int usb_transport_ep0_write(int fd, struct usb_raw_control_io *io)
@@ -205,7 +203,7 @@ int usb_transport_ep0_write(int fd, struct usb_raw_control_io *io)
     if (rv < 0) {
         LOG_ERR(EP0, "USB EP0_WRITE error rv=%d errno=%d", rv, errno);
         perror("USB_RAW_IOCTL_EP0_WRITE");
-        exit(EXIT_FAILURE);
+        return -1;
     }
     LOG_DBG(EP0, "USB EP0_WRITE done rv=%d requested=%u", rv, io->inner.length);
     if (crit_ctx || usb_buf_is_ps_attached((const uint8_t *)io->data, io->inner.length)) {
@@ -225,20 +223,21 @@ int usb_transport_ep0_read(int fd, struct usb_raw_control_io *io)
     if (rv < 0) {
         LOG_ERR(EP0, "USB EP0_READ error rv=%d errno=%d", rv, errno);
         perror("USB_RAW_IOCTL_EP0_READ");
-        exit(EXIT_FAILURE);
+        return -1;
     }
     LOG_DBG(EP0, "USB EP0_READ done rv=%d requested=%u", rv, io->inner.length);
     return rv;
 }
 
-void usb_transport_ep0_stall(int fd)
+int usb_transport_ep0_stall(int fd)
 {
     LOG_WRN(EP0, "USB EP0_STALL submit");
     int rv = ioctl(fd, USB_RAW_IOCTL_EP0_STALL, 0);
     if (rv < 0) {
         perror("USB_RAW_IOCTL_EP0_STALL");
-        exit(EXIT_FAILURE);
+        return -1;
     }
+    return 0;
 }
 
 const uint8_t *usb_transport_ntb_params(size_t *len)
@@ -272,7 +271,7 @@ int usb_transport_build_config(char *data, int length)
         0x09, USB_DT_INTERFACE, 0x00, 0x00, 0x01, 0x02, 0x0e, 0x00, 0x00,
         0x05, 0x24, 0x00, 0x10, 0x01,
         0x05, 0x24, 0x06, 0x00, 0x01,
-        0x0c, 0x24, 0x1b, 0x00, 0x01, 0x00, 0x10, 0x08, 0x80, 0x05, 0x00, 0x06,
+        0x0c, 0x24, 0x1b, 0x00, 0x01, 0x00, 0x10, 0x08, 0x80, 0x00, 0x08, 0x06,
         0x08, 0x24, 0x1c, 0x00, 0x01, 0x20, 0x00, 0x00,
         0x07, USB_DT_ENDPOINT, 0x81, USB_ENDPOINT_XFER_INT, 0x10, 0x00, 0x09,
         0x09, USB_DT_INTERFACE, 0x01, 0x00, 0x00, 0x0a, 0x00, 0x02, 0x00,
@@ -357,7 +356,7 @@ const void *usb_transport_qualifier_descriptor(void)
     return &usb_qualifier;
 }
 
-void usb_transport_enable_endpoints(int fd,
+int usb_transport_enable_endpoints(int fd,
                                     int *mbim_ep_int,
                                     int *mbim_ep_out,
                                     int *mbim_ep_in,
@@ -365,6 +364,12 @@ void usb_transport_enable_endpoints(int fd,
                                     int *acm_ep_out,
                                     int *acm_ep_in)
 {
+    const struct usb_endpoint_descriptor *descriptors[] = {
+        &ep_int_in, &ep_bulk_out, &ep_bulk_in,
+        &ep_acm_int_in, &ep_acm_bulk_out, &ep_acm_bulk_in,
+    };
+    int enabled[6];
+    int count = 0;
     LOG_DBG(CORE,
             "USB CFG enable begin desc_addrs mbim_int=0x%02x mbim_out=0x%02x mbim_in=0x%02x acm_int=0x%02x acm_out=0x%02x acm_in=0x%02x",
             ep_int_in.bEndpointAddress,
@@ -374,13 +379,27 @@ void usb_transport_enable_endpoints(int fd,
             ep_acm_bulk_out.bEndpointAddress,
             ep_acm_bulk_in.bEndpointAddress);
 
-    ENABLE_EP(*mbim_ep_int, &ep_int_in);
-    ENABLE_EP(*mbim_ep_out, &ep_bulk_out);
-    ENABLE_EP(*mbim_ep_in, &ep_bulk_in);
-
-    ENABLE_EP(*acm_ep_int, &ep_acm_int_in);
-    ENABLE_EP(*acm_ep_out, &ep_acm_bulk_out);
-    ENABLE_EP(*acm_ep_in, &ep_acm_bulk_in);
+    for (count = 0; count < 6; ++count) {
+        enabled[count] = ioctl(fd, USB_RAW_IOCTL_EP_ENABLE, descriptors[count]);
+        if (enabled[count] < 0) {
+            int saved_errno = errno;
+            while (count > 0) {
+                --count;
+                if (ioctl(fd, USB_RAW_IOCTL_EP_DISABLE, enabled[count]) < 0)
+                    LOG_WRN(CORE, "failed to roll back endpoint %d", enabled[count]);
+            }
+            errno = saved_errno;
+            return -1;
+        }
+    }
+    /* Publish endpoint IDs only after the whole group has succeeded, so the
+     * data workers cannot enter an ioctl while rollback is in progress. */
+    *mbim_ep_int = enabled[0];
+    *mbim_ep_out = enabled[1];
+    *mbim_ep_in = enabled[2];
+    *acm_ep_int = enabled[3];
+    *acm_ep_out = enabled[4];
+    *acm_ep_in = enabled[5];
 
     LOG_INF(CORE, "EP enabled: mbim int=%d out=%d in=%d | acm int=%d out=%d in=%d",
            *mbim_ep_int, *mbim_ep_out, *mbim_ep_in,
@@ -390,4 +409,5 @@ void usb_transport_enable_endpoints(int fd,
             *acm_ep_int, *acm_ep_out, *acm_ep_in);
     LOG_DBG(CORE, "endpoint enabled ep_int=%d ep_out=%d ep_in=%d",
             *mbim_ep_int, *mbim_ep_out, *mbim_ep_in);
+    return 0;
 }

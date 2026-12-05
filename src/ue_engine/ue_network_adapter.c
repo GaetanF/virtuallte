@@ -19,8 +19,8 @@
 
 #include "../common/log.h"
 
-static struct ue_ran_transport_ctx *g_transport = NULL;
-static struct ue_nas_security_ctx *g_nas_sec = NULL;
+static _Thread_local struct ue_ran_transport_ctx *g_transport = NULL;
+static _Thread_local struct ue_nas_security_ctx *g_nas_sec = NULL;
 
 void ue_network_adapter_set_transport(struct ue_ran_transport_ctx *transport)
 {

@@ -14,6 +14,7 @@
 #include "ims_digest.h"
 #include "ims_ip.h"
 #include "ims_rpdata.h"
+#include "ims_sms_tracker.h"
 
 #define IMS_SMS_QUEUE_SIZE 16
 #define IMS_SMS_PDU_MAX    512
@@ -26,6 +27,8 @@
 /* Retransmit an unanswered initial REGISTER (SIP/UDP has no transport ACK). */
 #define IMS_REGISTER_RETRY_MS    4000u
 #define IMS_REGISTER_MAX_ATTEMPTS 5
+/* Wait for the network's RP-ACK/RP-ERROR before completing SMS_SEND. */
+#define IMS_SMS_RP_TIMEOUT_MS 40000u
 
 struct ims_sms_item {
     uint32_t reference;
@@ -64,7 +67,7 @@ struct ims_service {
     void *tx_cb_data;
     ims_service_sms_downlink_cb sms_dl_cb;
     void *sms_dl_cb_data;
-    uint32_t next_sms_reference;
+    struct ims_sms_tracker sms_tracker;
     uint32_t next_sip_cseq;
     char realm[96];
     char impi[160];
@@ -866,9 +869,37 @@ static void ims_handle_sip_message(struct ims_service *svc,
     ims_send_sip_message_ok(svc, payload, hdr_len);
 
     /*
-     * Only RP-DATA (n->ms) carries an SMS for the host. RP-ACK/RP-ERROR (the
-     * network's response to our MO) is acknowledged at SIP level above and
-     * otherwise ignored here.
+     * Network -> MS relay responses to our MO: correlate by RP-MR and complete
+     * the pending SMS_SEND. The SIP transaction itself was acknowledged above.
+     */
+    {
+        enum ims_rp_response_kind kind;
+        uint8_t cause = 0;
+
+        kind = ims_rp_parse_response(body, content_len, &rp_mr, &cause);
+        if (kind == IMS_RP_RESPONSE_ACK || kind == IMS_RP_RESPONSE_ERROR) {
+            enum ims_sms_result result = (kind == IMS_RP_RESPONSE_ACK)
+                                             ? IMS_SMS_RESULT_ACK
+                                             : IMS_SMS_RESULT_ERROR;
+            bool matched;
+
+            pthread_mutex_lock(&svc->lock);
+            matched = ims_sms_tracker_on_response(&svc->sms_tracker, rp_mr,
+                                                  result);
+            pthread_mutex_unlock(&svc->lock);
+            if (kind == IMS_RP_RESPONSE_ACK)
+                LOG_INF(IMS, "IMS SMS RP-ACK mr=%u matched=%s", rp_mr,
+                        matched ? "yes" : "no");
+            else
+                LOG_WRN(IMS, "IMS SMS RP-ERROR mr=%u cause=0x%02x matched=%s",
+                        rp_mr, cause, matched ? "yes" : "no");
+            return;
+        }
+    }
+
+    /*
+     * Only RP-DATA (n->ms) carries an SMS for the host. Any other body was
+     * acknowledged at SIP level and is otherwise irrelevant.
      */
     if ((body[0] & 0x07) != 0x01) {
         LOG_DBG(IMS, "IMS SMS MT: non-RP-DATA body (mti=%u), SIP-acked only",
@@ -1429,6 +1460,11 @@ static void *ims_worker(void *arg)
                         sms_item.reference,
                         registered ? "yes" : "no",
                         pdu_ready ? "yes" : "no");
+                pthread_mutex_lock(&svc->lock);
+                (void)ims_sms_tracker_mark_reference(&svc->sms_tracker,
+                                                     sms_item.reference,
+                                                     IMS_SMS_RESULT_SEND_FAILED);
+                pthread_mutex_unlock(&svc->lock);
             }
         }
     }
@@ -1452,7 +1488,7 @@ int ims_service_init(struct ims_service **out,
 
     svc->enabled = cfg->ims.enabled;
     svc->sms_enabled = cfg->sms.enabled;
-    svc->next_sms_reference = 1;
+    ims_sms_tracker_init(&svc->sms_tracker);
     svc->next_sip_cseq = 2;
     ims_build_identity(svc, cfg);
     pthread_mutex_init(&svc->lock, NULL);
@@ -1483,7 +1519,7 @@ int ims_service_init(struct ims_service **out,
     return 0;
 }
 
-void ims_service_destroy(struct ims_service *svc)
+void ims_service_stop(struct ims_service *svc)
 {
     if (!svc)
         return;
@@ -1493,9 +1529,18 @@ void ims_service_destroy(struct ims_service *svc)
     pthread_cond_signal(&svc->cond);
     pthread_mutex_unlock(&svc->lock);
 
-    if (svc->thread_started)
+    if (svc->thread_started) {
         pthread_join(svc->thread, NULL);
+        svc->thread_started = false;
+    }
+}
 
+void ims_service_destroy(struct ims_service *svc)
+{
+    if (!svc)
+        return;
+
+    ims_service_stop(svc);
     pthread_cond_destroy(&svc->cond);
     pthread_mutex_destroy(&svc->lock);
     free(svc);
@@ -1544,6 +1589,7 @@ void ims_service_set_pdu_active(struct ims_service *svc,
         /* Drop any queued SMS / inbound IP from the torn-down IMS session. */
         svc->sms_head = svc->sms_tail = 0;
         svc->ip_head = svc->ip_tail = 0;
+        ims_sms_tracker_clear(&svc->sms_tracker, ims_now_ms());
     }
     svc->pdu_active = active;
     if (active && ipv4)
@@ -1607,7 +1653,12 @@ int ims_service_submit_sms(struct ims_service *svc,
         return -ENOSPC;
     }
 
-    ref = svc->next_sms_reference++;
+    ref = ims_sms_tracker_add(&svc->sms_tracker, ims_now_ms(),
+                              IMS_SMS_RP_TIMEOUT_MS);
+    if (ref == 0) {
+        pthread_mutex_unlock(&svc->lock);
+        return -ENOSPC;
+    }
     svc->sms_queue[svc->sms_tail].reference = ref;
     memcpy(svc->sms_queue[svc->sms_tail].pdu, pdu, pdu_len);
     svc->sms_queue[svc->sms_tail].pdu_len = pdu_len;
@@ -1617,6 +1668,46 @@ int ims_service_submit_sms(struct ims_service *svc,
 
     if (reference)
         *reference = ref;
+    return 0;
+}
+
+int ims_service_cancel_sms(struct ims_service *svc, uint32_t reference)
+{
+    bool ok;
+
+    if (!svc || reference == 0)
+        return -1;
+    pthread_mutex_lock(&svc->lock);
+    ok = ims_sms_tracker_discard(&svc->sms_tracker, reference, ims_now_ms());
+    pthread_mutex_unlock(&svc->lock);
+    return ok ? 0 : -1;
+}
+
+int ims_service_poll_sms_result(struct ims_service *svc,
+                                uint32_t reference,
+                                bool *done,
+                                enum ims_sms_result *result)
+{
+    enum ims_sms_result r = IMS_SMS_RESULT_NONE;
+    int rc;
+
+    if (done)
+        *done = false;
+    if (result)
+        *result = IMS_SMS_RESULT_NONE;
+    if (!svc)
+        return -1;
+
+    pthread_mutex_lock(&svc->lock);
+    rc = ims_sms_tracker_poll(&svc->sms_tracker, reference, ims_now_ms(), &r);
+    pthread_mutex_unlock(&svc->lock);
+
+    if (rc != 0)
+        return -1;
+    if (done)
+        *done = (r != IMS_SMS_RESULT_NONE);
+    if (result)
+        *result = r;
     return 0;
 }
 

@@ -59,6 +59,15 @@ struct ue_sms_config {
     enum ue_sms_transport_mode transport;
 };
 
+/*
+ * Optional capture of the internal IMS user plane (raw IPv4/IPv6 frames on the
+ * internal PDU session) to a libpcap file for lab qualification.
+ */
+struct ue_pcap_config {
+    bool enabled;
+    char path[256];
+};
+
 struct ue_instance_config {
     struct ue_device_identity device;
     struct ue_sim_profile sim;
@@ -66,6 +75,7 @@ struct ue_instance_config {
     struct ue_ran_config ran;
     struct ue_ims_config ims;
     struct ue_sms_config sms;
+    struct ue_pcap_config pcap;
     struct ue_logging_config logging;
     bool use_real_backend;
 };

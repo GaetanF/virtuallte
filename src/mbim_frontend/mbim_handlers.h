@@ -33,18 +33,48 @@ struct mbim_vendor_event {
     uint32_t qmi_payload_len;
 };
 
+/*
+ * A command whose COMMAND_DONE cannot be produced synchronously. SMS_SEND is
+ * the only case today: it must not report success until the network answered
+ * with RP-ACK (or failed/timed out). Core stores the header below and emits the
+ * final COMMAND_DONE from its EP0 tick once the IMS service reports a result.
+ */
+struct mbim_deferred_command {
+    bool pending;
+    uint32_t tid;
+    uint32_t cid;
+    uint32_t message_reference;
+    uint8_t header[48];   /* original MBIM_COMMAND_MSG header, for the reply */
+};
+
 bool mbim_handlers_handle_command(const uint8_t *cmd,
                                   uint32_t cmd_len,
                                   struct modem_state *state,
                                   const struct mbim_handler_actions *actions,
                                   uint8_t *resp,
                                   uint32_t *resp_len,
-                                  struct mbim_vendor_event *vendor_event);
+                                  struct mbim_vendor_event *vendor_event,
+                                  struct mbim_deferred_command *deferred);
 
 /* Internal SMS store: incoming SMS PDUs delivered to the host via SMS_READ. */
 bool mbim_handlers_sms_store_append(const uint8_t *pdu, uint32_t pdu_len,
                                     uint32_t *message_index);
 bool mbim_handlers_sms_store_has_unread(uint32_t *message_index);
+uint32_t mbim_handlers_sms_store_capacity(void);
+uint32_t mbim_handlers_sms_store_used(void);
+bool mbim_handlers_sms_store_is_full(void);
+/* Delete by MbimSmsFlag/MessageIndex. Returns false only for Flag=INDEX when
+ * the index is unknown (caller maps it to MBIM_STATUS_INVALID_MEMORY_INDEX). */
+bool mbim_handlers_sms_store_delete(uint32_t flag, uint32_t index,
+                                    uint32_t *deleted);
+/* Test isolation: clear the store and the message-index counter. */
+void mbim_handlers_sms_store_reset(void);
+
+/* Build an SMS_READ_INFO for a host query. Returns 0 on success, -ENOENT when
+ * Flag=INDEX names an unknown message. */
+int mbim_handlers_build_sms_read_query(uint8_t *out, uint32_t out_cap,
+                                       uint32_t flag, uint32_t index,
+                                       uint32_t *out_len);
 
 /* Build an MBIM_SMS_READ_INFO with the unread (new) messages for an unsolicited
  * SMS_READ indication (marks them read). Returns true if >=1 message included. */

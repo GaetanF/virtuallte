@@ -1,23 +1,48 @@
 #include "state_bridge.h"
 
 #include "../common/log.h"
+#include "../common/pcap_writer.h"
 #include <errno.h>
 #include <pthread.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <stdatomic.h>
+#include <time.h>
 
 #include "../modem_state/modem_state.h"
 #include "../ims_service/ims_service.h"
 #include "../ue_engine/ue_engine.h"
+#include "../ue_engine/ue_network_adapter.h"
 #include "../ue_engine/ue_up.h"
 #include "../runtime/ue_instance_config.h"
 #include "../runtime/ue_timers.h"
 
+enum bridge_command_type {
+    BRIDGE_RADIO, BRIDGE_REGISTER, BRIDGE_CONNECT, BRIDGE_DISCONNECT
+};
+
+struct bridge_command {
+    enum bridge_command_type type;
+    bool on;
+    const char *apn;
+    int result;
+    bool done;
+    pthread_cond_t done_cond;
+    struct bridge_command *next;
+};
+
 struct state_bridge {
     struct ue_engine engine;
+    pthread_t engine_thread;
+    pthread_mutex_t engine_lock;
+    atomic_bool engine_running;
+    bool engine_thread_started;
+    struct bridge_command *cmd_head;
+    struct bridge_command *cmd_tail;
     struct ims_service *ims;
+    struct pcap_writer *pcap;
     struct apn_context_manager apn_contexts;
     struct ue_engine_snapshot prev;
     enum mbim_bridge_indication ind_queue[16];
@@ -35,6 +60,113 @@ struct state_bridge {
 };
 
 static struct state_bridge *g_default_bridge;
+
+static void ind_enqueue(struct state_bridge *b, enum mbim_bridge_indication ind);
+
+static void bridge_execute_commands(struct state_bridge *b)
+{
+    struct bridge_command *cmd;
+    while ((cmd = b->cmd_head) != NULL) {
+        b->cmd_head = cmd->next;
+        if (!b->cmd_head)
+            b->cmd_tail = NULL;
+        switch (cmd->type) {
+        case BRIDGE_RADIO:
+            cmd->result = ue_engine_set_radio(&b->engine, cmd->on);
+            break;
+        case BRIDGE_REGISTER:
+            ind_enqueue(b, MBIM_BRIDGE_IND_REGISTER_SEARCHING);
+            cmd->result = ue_engine_request_register(&b->engine);
+            break;
+        case BRIDGE_CONNECT:
+            if (!ue_engine_snapshot(&b->engine)->radio_on) {
+                ue_engine_set_radio(&b->engine, true);
+                ue_engine_request_register(&b->engine);
+            }
+            cmd->result = ue_engine_request_connect(&b->engine, cmd->apn);
+            break;
+        case BRIDGE_DISCONNECT:
+            (void)ue_engine_request_disconnect(&b->engine);
+            cmd->result = ue_engine_set_radio(&b->engine, false);
+            break;
+        }
+        cmd->done = true;
+        pthread_cond_signal(&cmd->done_cond);
+    }
+}
+
+static int bridge_submit(struct state_bridge *b, struct bridge_command *cmd)
+{
+    int rc;
+    if (!b)
+        return -ENODEV;
+    pthread_cond_init(&cmd->done_cond, NULL);
+    cmd->done = false;
+    cmd->next = NULL;
+    pthread_mutex_lock(&b->engine_lock);
+    if (!atomic_load(&b->engine_running)) {
+        pthread_mutex_unlock(&b->engine_lock);
+        pthread_cond_destroy(&cmd->done_cond);
+        return -ENODEV;
+    }
+    if (b->cmd_tail)
+        b->cmd_tail->next = cmd;
+    else
+        b->cmd_head = cmd;
+    b->cmd_tail = cmd;
+    while (!cmd->done)
+        pthread_cond_wait(&cmd->done_cond, &b->engine_lock);
+    rc = cmd->result;
+    pthread_mutex_unlock(&b->engine_lock);
+    pthread_cond_destroy(&cmd->done_cond);
+    return rc;
+}
+
+static void *bridge_engine_worker(void *arg)
+{
+    struct state_bridge *b = arg;
+    uint64_t deadline = ue_timers_now_ms();
+
+    ue_network_adapter_set_transport(&b->engine.ctx.ran);
+    ue_network_adapter_set_security_ctx(&b->engine.ctx.nas_sec);
+    for (;;) {
+        pthread_mutex_lock(&b->engine_lock);
+        bridge_execute_commands(b);
+        if (!atomic_load(&b->engine_running)) {
+            pthread_mutex_unlock(&b->engine_lock);
+            break;
+        }
+        (void)ue_engine_tick(&b->engine, ue_timers_now_ms());
+        if (b->engine.ctx.mm.state == UE_MM_REGISTERED_HOME &&
+            apn_context_get_ims(&b->apn_contexts) &&
+            !b->engine.ctx.ims_pdu_requested)
+            (void)ue_engine_request_ims_pdu(&b->engine);
+        ims_service_set_pdu_active(b->ims, b->engine.ctx.ims_pdu_active,
+                                   b->engine.ctx.ims_ip.ipv4_addr,
+                                   b->engine.ctx.ims_has_pcscf,
+                                   b->engine.ctx.ims_pcscf_ipv4);
+        pthread_mutex_unlock(&b->engine_lock);
+        deadline += 10;
+        uint64_t now = ue_timers_now_ms();
+        if (deadline <= now)
+            deadline = now + 10;
+        struct timespec delay = {
+            .tv_sec = (time_t)((deadline - now) / 1000),
+            .tv_nsec = (long)((deadline - now) % 1000) * 1000000L,
+        };
+        while (nanosleep(&delay, &delay) < 0 && errno == EINTR)
+            ;
+    }
+    return NULL;
+}
+
+static void bridge_drain_downlink(void *arg)
+{
+    struct state_bridge *b = arg;
+    pthread_mutex_lock(&b->engine_lock);
+    ue_up_process_downlink(&b->engine.ctx.up);
+    pthread_mutex_unlock(&b->engine_lock);
+}
 
 int state_bridge_init_with_config(struct state_bridge **out_bridge,
                                   const struct ue_instance_config *cfg);
@@ -170,7 +302,11 @@ static int bridge_ims_ip_uplink_cb(const uint8_t *packet,
 
     if (!b)
         return -1;
-    return ue_engine_inject_ims_ip(&b->engine, packet, packet_len);
+    pcap_writer_write(b->pcap, packet, packet_len);
+    pthread_mutex_lock(&b->engine_lock);
+    int rc = ue_engine_inject_ims_ip(&b->engine, packet, packet_len);
+    pthread_mutex_unlock(&b->engine_lock);
+    return rc;
 }
 
 /* RLS rx thread -> downlink IP packet for the internal IMS session. */
@@ -181,6 +317,7 @@ static int bridge_ims_ip_downlink_cb(int psi, const uint8_t *data,
 
     if (!b)
         return -1;
+    pcap_writer_write(b->pcap, data, len);
     return ims_service_receive_ip(b->ims, psi, data, len);
 }
 
@@ -204,6 +341,7 @@ int state_bridge_init_with_config(struct state_bridge **out_bridge,
         return -1;
 
     pthread_mutex_init(&bridge->sms_lock, NULL);
+    pthread_mutex_init(&bridge->engine_lock, NULL);
     if (ue_engine_init(&bridge->engine, cfg, 1) < 0)
         goto fail;
 
@@ -226,25 +364,45 @@ int state_bridge_init_with_config(struct state_bridge **out_bridge,
 
     if (ims_service_init(&bridge->ims, cfg) < 0)
         goto fail;
+
+    if (cfg->pcap.enabled && cfg->pcap.path[0] != '\0') {
+        if (pcap_writer_open(&bridge->pcap, cfg->pcap.path) < 0)
+            LOG_WRN(SBRG, "pcap: cannot open %s; capture disabled",
+                    cfg->pcap.path);
+        else
+            LOG_INF(SBRG, "pcap: capturing internal IMS traffic to %s",
+                    cfg->pcap.path);
+    }
+
     ims_service_set_tx_callback(bridge->ims, bridge_ims_ip_uplink_cb, bridge);
     ims_service_set_sms_downlink_callback(bridge->ims, bridge_sms_downlink_cb, bridge);
     /* IMS-only: downlink IMS IP packets routed from the RLS rx thread. */
     ue_up_set_internal_downlink_callback(&bridge->engine.ctx.up,
                                          bridge_ims_ip_downlink_cb,
                                          bridge);
+    ue_ran_transport_set_data_rx_cb(&bridge->engine.ctx.ran,
+                                    bridge_drain_downlink, bridge);
 
     if (ue_engine_start(&bridge->engine) < 0)
         goto fail;
     bridge->prev = *ue_engine_snapshot(&bridge->engine);
+    atomic_store(&bridge->engine_running, true);
+    if (pthread_create(&bridge->engine_thread, NULL, bridge_engine_worker, bridge) != 0) {
+        atomic_store(&bridge->engine_running, false);
+        goto fail;
+    }
+    bridge->engine_thread_started = true;
 
     *out_bridge = bridge;
     return 0;
 
 fail:
-    /* Tear the engine down first (joins the RLS threads) so no internal-session
-     * downlink callback can still reach the IMS service being freed below. */
+    /* Stop IMS uplink first; retain the service until RLS callbacks have ended. */
+    ims_service_stop(bridge->ims);
     ue_engine_deinit(&bridge->engine);
     ims_service_destroy(bridge->ims);
+    pcap_writer_close(bridge->pcap);
+    pthread_mutex_destroy(&bridge->engine_lock);
     pthread_mutex_destroy(&bridge->sms_lock);
     free(bridge);
     return -1;
@@ -253,14 +411,17 @@ fail:
 void state_bridge_destroy(struct state_bridge *bridge)
 {
     if (bridge) {
-        /*
-         * Order matters: ue_engine_stop()+deinit() stop and join the RLS RX/HB
-         * threads, after which bridge_ims_ip_downlink_cb() -> ims_service_receive_ip()
-         * can no longer run. Only then is it safe to destroy the IMS service.
-         */
+        /* IMS must stop sending before engine teardown. Keep the service alive
+         * until the RLS receive thread has also stopped invoking callbacks. */
+        atomic_store(&bridge->engine_running, false);
+        if (bridge->engine_thread_started)
+            pthread_join(bridge->engine_thread, NULL);
+        ims_service_stop(bridge->ims);
         ue_engine_stop(&bridge->engine);
         ue_engine_deinit(&bridge->engine);
         ims_service_destroy(bridge->ims);
+        pcap_writer_close(bridge->pcap);
+        pthread_mutex_destroy(&bridge->engine_lock);
         pthread_mutex_destroy(&bridge->sms_lock);
     }
     free(bridge);
@@ -291,21 +452,29 @@ void state_bridge_shutdown_default(void)
     g_default_bridge = NULL;
 }
 
+int state_bridge_get_snapshot(struct ue_engine_snapshot *out)
+{
+    if (!g_default_bridge || !out)
+        return -ENODEV;
+    pthread_mutex_lock(&g_default_bridge->engine_lock);
+    *out = *ue_engine_snapshot(&g_default_bridge->engine);
+    pthread_mutex_unlock(&g_default_bridge->engine_lock);
+    return 0;
+}
+
 int state_bridge_poll(void)
 {
     const struct ue_engine_snapshot *snap;
-    uint64_t now_ms;
 
     if (!g_default_bridge)
         return -ENODEV;
 
-    now_ms = ue_timers_now_ms();
-    if (ue_engine_tick(&g_default_bridge->engine, now_ms) < 0)
-        return -1;
-
+    pthread_mutex_lock(&g_default_bridge->engine_lock);
     snap = ue_engine_snapshot(&g_default_bridge->engine);
-    if (!snap)
+    if (!snap) {
+        pthread_mutex_unlock(&g_default_bridge->engine_lock);
         return -1;
+    }
 
     g_modem_state.radio_hw_on = true;
     g_modem_state.radio_sw_on = snap->radio_on;
@@ -346,23 +515,6 @@ int state_bridge_poll(void)
             snap->radio_on ? "on" : "off",
             g_modem_state.registered_home ? "yes" : "no",
             g_modem_state.packet_attached ? "yes" : "no");
-
-    /*
-     * SMS over IMS: once registered, request the internal IMS PDU session, and
-     * keep the IMS service informed of its PDU/P-CSCF state so its worker can
-     * (re)run SIP REGISTER. request_ims_pdu is internally idempotent and guards
-     * on radio/registration/RRC/nas-security preconditions.
-     */
-    if (snap->mm_state == UE_MM_REGISTERED_HOME &&
-        state_bridge_has_ims_context() &&
-        !g_default_bridge->engine.ctx.ims_pdu_requested) {
-        (void)ue_engine_request_ims_pdu(&g_default_bridge->engine);
-    }
-    ims_service_set_pdu_active(g_default_bridge->ims,
-                               g_default_bridge->engine.ctx.ims_pdu_active,
-                               g_default_bridge->engine.ctx.ims_ip.ipv4_addr,
-                               g_default_bridge->engine.ctx.ims_has_pcscf,
-                               g_default_bridge->engine.ctx.ims_pcscf_ipv4);
 
     if (g_default_bridge->prev.mm_state != snap->mm_state ||
         g_default_bridge->prev.sm_state != snap->sm_state) {
@@ -407,71 +559,70 @@ int state_bridge_poll(void)
     }
 
     g_default_bridge->prev = *snap;
+    pthread_mutex_unlock(&g_default_bridge->engine_lock);
     return 0;
 }
 
 int state_bridge_set_radio(bool on)
 {
-    if (!g_default_bridge)
-        return -ENODEV;
+    struct bridge_command cmd = { .type = BRIDGE_RADIO, .on = on };
     LOG_INF(SBRG, "set_radio %s", on ? "ON" : "OFF");
-    return ue_engine_set_radio(&g_default_bridge->engine, on);
+    return bridge_submit(g_default_bridge, &cmd);
 }
 
 int state_bridge_request_register(void)
 {
-    if (!g_default_bridge)
-        return -ENODEV;
+    struct bridge_command cmd = { .type = BRIDGE_REGISTER };
     LOG_INF(SBRG, "request_register");
-    ind_enqueue(g_default_bridge, MBIM_BRIDGE_IND_REGISTER_SEARCHING);
-    LOG_DBG(SBRG, "indication enqueued type=%d", MBIM_BRIDGE_IND_REGISTER_SEARCHING);
-    return ue_engine_request_register(&g_default_bridge->engine);
+    return bridge_submit(g_default_bridge, &cmd);
 }
 
 int state_bridge_request_connect(const char *apn)
 {
-    const struct ue_engine_snapshot *snap;
-
-    if (!g_default_bridge)
-        return -ENODEV;
+    struct bridge_command cmd = { .type = BRIDGE_CONNECT, .apn = apn };
     LOG_INF(SBRG, "request_connect apn=%s", apn);
-    snap = ue_engine_snapshot(&g_default_bridge->engine);
-    if (snap && !snap->radio_on) {
-        LOG_INF(SBRG, "request_connect while radio OFF -> radio ON + fresh registration");
-        ue_engine_set_radio(&g_default_bridge->engine, true);
-        ue_engine_request_register(&g_default_bridge->engine);
-    }
-    return ue_engine_request_connect(&g_default_bridge->engine, apn);
+    return bridge_submit(g_default_bridge, &cmd);
 }
 
 int state_bridge_request_disconnect(void)
 {
-    if (!g_default_bridge)
-        return -ENODEV;
+    struct bridge_command cmd = { .type = BRIDGE_DISCONNECT };
     LOG_INF(SBRG, "request_disconnect -> full UE context reset");
-    (void)ue_engine_request_disconnect(&g_default_bridge->engine);
-    return ue_engine_set_radio(&g_default_bridge->engine, false);
+    return bridge_submit(g_default_bridge, &cmd);
 }
 
 enum mbim_bridge_indication state_bridge_next_indication(void)
 {
-    enum mbim_bridge_indication ind = ind_dequeue(g_default_bridge);
+    enum mbim_bridge_indication ind;
+    if (!g_default_bridge)
+        return MBIM_BRIDGE_IND_NONE;
+    pthread_mutex_lock(&g_default_bridge->engine_lock);
+    ind = ind_dequeue(g_default_bridge);
+    pthread_mutex_unlock(&g_default_bridge->engine_lock);
     LOG_DBG(SBRG, "state_bridge_next_indication -> %d", ind);
     return ind;
 }
 
 bool state_bridge_has_pending_indication(void)
 {
+    bool pending;
     if (!g_default_bridge)
         return false;
-    return !ind_queue_empty(g_default_bridge);
+    pthread_mutex_lock(&g_default_bridge->engine_lock);
+    pending = !ind_queue_empty(g_default_bridge);
+    pthread_mutex_unlock(&g_default_bridge->engine_lock);
+    return pending;
 }
 
-struct ue_engine *state_bridge_default_engine(void)
+int state_bridge_inject_uplink_ip(const uint8_t *packet, size_t len)
 {
+    int rc;
     if (!g_default_bridge)
-        return NULL;
-    return &g_default_bridge->engine;
+        return -ENODEV;
+    pthread_mutex_lock(&g_default_bridge->engine_lock);
+    rc = ue_engine_inject_uplink_ip(&g_default_bridge->engine, packet, len);
+    pthread_mutex_unlock(&g_default_bridge->engine_lock);
+    return rc;
 }
 
 /* ---- SMS over IMS (IMS-only) ---- */
@@ -486,21 +637,46 @@ int state_bridge_send_sms_ims(const uint8_t *sms_pdu, size_t sms_pdu_len,
                                   reference);
 }
 
+int state_bridge_poll_sms_result(uint32_t reference, bool *done,
+                                 enum ims_sms_result *result)
+{
+    if (!g_default_bridge || !g_default_bridge->ims)
+        return -1;
+    return ims_service_poll_sms_result(g_default_bridge->ims, reference,
+                                       done, result);
+}
+
+int state_bridge_cancel_sms_result(uint32_t reference)
+{
+    if (!g_default_bridge || !g_default_bridge->ims)
+        return -1;
+    return ims_service_cancel_sms(g_default_bridge->ims, reference);
+}
+
 int state_bridge_upsert_apn_context(const char *apn,
                                     enum apn_context_ip_type ip_type,
                                     enum apn_context_source source,
                                     uint32_t *out_id)
 {
+    int rc;
     if (!g_default_bridge)
         return -ENODEV;
-    return apn_context_upsert(&g_default_bridge->apn_contexts, apn, ip_type,
-                              source, out_id);
+    pthread_mutex_lock(&g_default_bridge->engine_lock);
+    rc = apn_context_upsert(&g_default_bridge->apn_contexts, apn, ip_type,
+                            source, out_id);
+    pthread_mutex_unlock(&g_default_bridge->engine_lock);
+    return rc;
 }
 
 bool state_bridge_has_ims_context(void)
 {
-    return g_default_bridge &&
-           apn_context_get_ims(&g_default_bridge->apn_contexts) != NULL;
+    bool result;
+    if (!g_default_bridge)
+        return false;
+    pthread_mutex_lock(&g_default_bridge->engine_lock);
+    result = apn_context_get_ims(&g_default_bridge->apn_contexts) != NULL;
+    pthread_mutex_unlock(&g_default_bridge->engine_lock);
+    return result;
 }
 
 bool state_bridge_has_pending_sms(void)
@@ -587,10 +763,12 @@ int state_bridge_set_downlink_callback(state_bridge_dl_cb cb, void *user_data)
     if (!g_default_bridge)
         return -1;
 
+    pthread_mutex_lock(&g_default_bridge->engine_lock);
     g_dl_callback = cb;
     g_dl_user_data = user_data;
 
     ue_up_set_downlink_callback(&g_default_bridge->engine.ctx.up,
                                 bridge_dl_adapter, NULL);
+    pthread_mutex_unlock(&g_default_bridge->engine_lock);
     return 0;
 }
