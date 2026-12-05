@@ -216,6 +216,14 @@ static void audio_route(struct ims_voice *v, uint32_t call)
     if (usb == v->audio_usb)
         return;
     v->audio_usb = usb;
+    if (!usb) {
+        struct usb_pcm_stats st;
+
+        usb_pcm_get_stats(&st);
+        LOG_DBG(IMS, "USB audio losses so far: uplink %u dropped / %u frames short, "
+                "downlink %u dropped / %u underrun (samples)",
+                st.up_dropped, st.up_short, st.down_dropped, st.down_underrun);
+    }
     usb_pcm_set_routed(usb);
     if (call)
         LOG_INF(IMS, "IMS call %u: audio on %s", call, usb ? "USB audio" : "PCM socket");
