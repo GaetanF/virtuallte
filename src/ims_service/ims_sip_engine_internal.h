@@ -58,6 +58,9 @@ struct ims_sip_engine {
     struct ims_uac uac[IMS_SIP_MAX_UAC];
 };
 
+/* Number of live PJSIP/PJMEDIA pools (leak checks in tests). */
+size_t ims_sip_engine_pools_in_use(const struct ims_sip_engine *eng);
+
 /* Hook the out-of-dialog INVITE handler (NULL: INVITE refused with 405). */
 void ims_sip_engine_set_invite_handler(struct ims_sip_engine *eng,
                                        void (*cb)(void *, pjsip_rx_data *),

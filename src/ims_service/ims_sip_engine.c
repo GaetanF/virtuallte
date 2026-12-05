@@ -450,6 +450,11 @@ fail:
     return -1;
 }
 
+size_t ims_sip_engine_pools_in_use(const struct ims_sip_engine *eng)
+{
+    return eng && eng->cp_init ? eng->cp.used_count : 0;
+}
+
 void ims_sip_engine_set_invite_handler(struct ims_sip_engine *eng,
                                        void (*cb)(void *, pjsip_rx_data *),
                                        void *ud)

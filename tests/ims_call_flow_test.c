@@ -11,6 +11,8 @@
 #include <errno.h>
 
 #include "../src/common/log.h"
+#include "../src/ims_service/ims_service_internal.h"
+#include "../src/ims_service/ims_sip_engine_internal.h"
 #include "../src/runtime/ue_instance_config.h"
 
 #define PEER_RTP_PORT 50000
@@ -81,6 +83,16 @@ static void rtp_reset(void)
     g_rtp.pcma = g_rtp.dtmf = g_rtp.other = g_rtp.dtmf_end = 0;
     g_rtp.voiced = 0;
     pthread_mutex_unlock(&g_rtp.lock);
+}
+
+static int __attribute__((unused)) rtp_voiced(void)   /* Linux audio checks */
+{
+    int v;
+
+    pthread_mutex_lock(&g_rtp.lock);
+    v = g_rtp.voiced;
+    pthread_mutex_unlock(&g_rtp.lock);
+    return v;
 }
 
 static void rtp_get(int *pcma, int *dtmf, int *dtmf_end)
@@ -476,7 +488,7 @@ static void test_mo_call(struct sip_peer *peer, struct ims_service *svc)
         assert(frames >= 25 && frames <= 60);
         assert(peak > 3000);
         /* Uplink: the host microphone reaches the network. */
-        assert(g_rtp.voiced >= 10);
+        assert(rtp_voiced() >= 10);
 #endif
     }
     rtp_get(&pcma, &dtmf, &dtmf_end);
@@ -547,9 +559,40 @@ static void test_mo_call(struct sip_peer *peer, struct ims_service *svc)
         (void)audio_drain(id, &peak);
         ms_sleep(20);
     }
-    assert(g_rtp.voiced == 0);
+    assert(rtp_voiced() == 0);
 #endif
     assert(ims_service_set_mute(svc, false) == 0);
+#ifdef __linux__
+    /* The audio client drops mid-call (the call goes on: RTP keeps flowing),
+     * then comes back: START again, and frames resume both ways. */
+    {
+        double peak = 0;
+        int frames = 0, p0, p1, d, e;
+
+        close(g_audio_fd);
+        rtp_get(&p0, &d, &e);
+        for (uint16_t q = 300; q < 315; q++) {
+            send_rtp(peer, q);
+            ms_sleep(20);
+        }
+        rtp_get(&p1, &d, &e);
+        assert(p1 - p0 >= 8);
+        assert(find_call(svc, id, &c) && c.state == IMS_CALL_ACTIVE);
+        audio_connect();
+        assert(audio_wait_type(VOICE_AUDIO_START, id, 1000) == 0);
+        pthread_mutex_lock(&g_rtp.lock);
+        g_rtp.voiced = 0;
+        pthread_mutex_unlock(&g_rtp.lock);
+        for (uint16_t q = 320; q < 345; q++) {
+            send_rtp(peer, q);
+            audio_send_tone(id);
+            frames += audio_drain(id, &peak);
+            ms_sleep(20);
+        }
+        assert(frames >= 15 && peak > 3000);
+        assert(rtp_voiced() >= 5);
+    }
+#endif
 
     /* Local hangup: BYE in the dialog, released with normal clearing. */
     assert(ims_service_call_hangup(svc, id) == 0);
@@ -708,6 +751,123 @@ static void test_mo_failure(struct sip_peer *peer, struct ims_service *svc)
     assert(find_call(svc, id, &c) && c.end_cause == 486);
 }
 
+
+/* ---- races and resource release ---- */
+
+/* PDU down and up again before the worker wakes: the coalesced wakeup must
+ * still end the call (no BYE: that network context is gone) and register
+ * afresh. */
+static void test_pdu_bounce(struct sip_peer *peer, struct ims_service *svc)
+{
+    struct ims_call_info c;
+    struct peer_msg inv, m;
+    uint32_t id;
+
+    id = mo_establish(peer, svc, &inv);
+    ims_service_set_pdu_active(svc, false, NULL, false, NULL);
+    peer_activate(peer);
+    assert(wait_state(svc, id, IMS_CALL_RELEASED, 1000));
+    assert(find_call(svc, id, &c) && c.end_cause == IMS_CALL_CAUSE_NETWORK_LOST);
+    do_register(peer, svc);
+    assert(peer_wait(peer, "BYE ", 200, &m) != 0);
+    wait_idle(svc);
+}
+
+/* HANGUP right after DIAL, before any provisional response: the CANCEL
+ * waits for the 1xx (RFC 3261 9.1), then the call ends with 487. */
+static void test_hangup_before_1xx(struct sip_peer *peer, struct ims_service *svc)
+{
+    struct ims_call_info c;
+    struct peer_msg inv, m;
+    uint32_t id;
+
+    assert(ims_service_call_dial(svc, "+33611223344", &id) == 0);
+    assert(ims_service_call_hangup(svc, id) == 0);
+    assert(peer_wait(peer, "INVITE ", 3000, &inv) == 0);
+    assert(peer_wait(peer, "CANCEL ", 300, &m) != 0);
+    peer_respond(peer, &inv, 100, "Trying", NULL, NULL, NULL, 0);
+    assert(peer_wait(peer, "CANCEL ", 2000, &m) == 0);
+    peer_respond(peer, &m, 200, "OK", NULL, NULL, NULL, 0);
+    peer_respond(peer, &inv, 487, "Request Terminated", NULL, NULL, NULL, 0);
+    assert(peer_wait(peer, "ACK ", 2000, &m) == 0);
+    assert(wait_state(svc, id, IMS_CALL_RELEASED, 2000));
+    assert(find_call(svc, id, &c) && c.end_cause == 487);
+    wait_idle(svc);
+}
+
+/* The caller gives up while the UE rings: 200 to CANCEL, 487 to INVITE. */
+static void test_mt_remote_cancel(struct sip_peer *peer, struct ims_service *svc)
+{
+    struct ims_call_info c;
+    struct peer_msg m;
+    char to[256];
+    uint32_t id;
+
+    mt_invite(peer, "mt-cancel@ims.test", "mtc1");
+    assert(peer_wait(peer, "SIP/2.0 180", 2000, &m) == 0);
+    sip_hdr(m.text, "To", to, sizeof(to));
+    id = wait_any(svc, IMS_CALL_INCOMING, 2000, NULL);
+    assert(id);
+    /* CANCEL: same branch, To without tag (RFC 3261 9.1). */
+    peer_in_dialog(peer, "CANCEL", "sip:208010123456789@10.60.0.2:5062",
+                   "<sip:+33677777777@ims.test;user=phone>;tag=caller1",
+                   "<tel:+33600000001>", "mt-cancel@ims.test", 1, "mtc1", false);
+    assert(peer_wait(peer, "SIP/2.0 200", 2000, &m) == 0);
+    assert(sip_hdr(m.text, "CSeq", to, sizeof(to)) == 0 && strstr(to, "CANCEL"));
+    assert(peer_wait(peer, "SIP/2.0 487", 2000, &m) == 0);
+    assert(wait_state(svc, id, IMS_CALL_RELEASED, 2000));
+    assert(find_call(svc, id, &c) && c.end_cause == 487);
+    assert(ims_service_call_answer(svc, id) == -ENOENT);
+    wait_idle(svc);
+}
+
+/* Pools in use once the transaction timers have run (or `target` reached). */
+static size_t settle_pools(struct ims_service *s, size_t target)
+{
+    size_t n = ims_sip_engine_pools_in_use(s->engine);
+
+    for (int i = 0; i < 80 && n > target; i++) {      /* up to 8 s */
+        ms_sleep(100);
+        n = ims_sip_engine_pools_in_use(s->engine);
+    }
+    return n;
+}
+
+/* Many complete calls must not grow PJSIP/PJMEDIA memory: every dialog,
+ * transaction and media session is released. */
+static void test_no_pool_growth(struct sip_peer *peer, struct ims_service *svc)
+{
+    struct ims_service *s = svc;
+    size_t base = 0, after;
+
+    /* One call first so lazily created pools (codecs, ...) exist. */
+    for (int round = 0; round < 6; round++) {
+        struct peer_msg inv, m;
+        uint32_t id = mo_establish(peer, svc, &inv);
+
+        for (uint16_t q = 1; q <= 5; q++) {
+            send_rtp(peer, q);
+            ms_sleep(20);
+        }
+        assert(ims_service_call_hangup(svc, id) == 0);
+        assert(peer_wait(peer, "BYE ", 2000, &m) == 0);
+        peer_respond(peer, &m, 200, "OK", NULL, NULL, NULL, 0);
+        assert(wait_state(svc, id, IMS_CALL_RELEASED, 2000));
+        wait_idle(svc);
+        if (round == 0) {
+            settle_pools(s, 0);
+            base = ims_sip_engine_pools_in_use(s->engine);
+        }
+    }
+    /* BYE client transactions stay in Timer K (T4 = 5 s over UDP) and keep
+     * their dialog until then: let the timers run, then nothing may remain
+     * beyond what one call left. */
+    after = settle_pools(s, base);
+    fprintf(stderr, "pools in use: after 1 call %zu, after 6 calls %zu\n", base, after);
+    assert(base > 0);
+    assert(after <= base + 2);
+}
+
 static void test_pdu_loss(struct sip_peer *peer, struct ims_service *svc)
 {
     struct ims_call_info c;
@@ -844,6 +1004,10 @@ int main(void)
     wait_idle(svc);
     test_pdu_loss_ringing(&peer, svc);
     wait_idle(svc);
+    test_pdu_bounce(&peer, svc);
+    test_hangup_before_1xx(&peer, svc);
+    test_mt_remote_cancel(&peer, svc);
+    test_no_pool_growth(&peer, svc);
     test_stop_with_call(&peer, svc);
     ims_service_destroy(svc);
 #ifdef __linux__

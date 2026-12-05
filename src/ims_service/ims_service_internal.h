@@ -107,6 +107,7 @@ struct ims_voice {
     uint64_t next_frame_ms;
     struct ims_call_info failed[IMS_CALL_MAX];   /* dials that never left */
     uint64_t failed_at[IMS_CALL_MAX];
+    struct ims_rtp_item rx_item;           /* RTP being handed to the media */
 };
 
 struct ims_service {

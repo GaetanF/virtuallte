@@ -278,21 +278,21 @@ void ims_voice_cycle(struct ims_service *svc)
 
     /* RTP first: it feeds the jitter buffers the clock is about to read. */
     for (;;) {
-        static struct ims_rtp_item item;      /* worker-thread only */
+        struct ims_rtp_item *item = &v->rx_item;
 
         pthread_mutex_lock(&svc->lock);
         have = v->rtp_head != v->rtp_tail;
         if (have) {
             rtp = &v->rtp[v->rtp_head];
-            item.dst_port = rtp->dst_port;
-            item.len = rtp->len;
-            memcpy(item.data, rtp->data, rtp->len);
+            item->dst_port = rtp->dst_port;
+            item->len = rtp->len;
+            memcpy(item->data, rtp->data, rtp->len);
             v->rtp_head = (v->rtp_head + 1) % IMS_RTP_QUEUE_SIZE;
         }
         pthread_mutex_unlock(&svc->lock);
         if (!have)
             break;
-        (void)ims_call_rx_media(v->mgr, item.dst_port, item.data, item.len);
+        (void)ims_call_rx_media(v->mgr, item->dst_port, item->data, item->len);
     }
 
     for (;;) {

@@ -275,7 +275,41 @@ static void disconnect_then_reconnect(struct loopback *lb)
     assert(snapshot_matches(UE_SM_ACTIVE, &snap));
 }
 
-static void run_scenario(bool stop_during_auth, bool disconnect_cycle)
+/*
+ * Radio OFF tears down everything, the IMS PDU included (ims_service then
+ * ends calls and registration); radio ON registers afresh and brings both
+ * PDU sessions back without any host CONNECT (data was still wanted).
+ */
+static void radio_off_then_on(struct loopback *lb)
+{
+    struct ue_engine_snapshot snap;
+    bool down = false;
+
+    assert(state_bridge_set_radio(false) == 0);
+    for (int i = 0; i < 200 && !down; ++i) {
+        const struct timespec delay = { 0, 10000000 };
+        assert(state_bridge_get_snapshot(&snap) == 0);
+        down = !snap.radio_on && !snap.ims_pdu_active &&
+               snap.sm_state == UE_SM_INACTIVE;
+        if (!down)
+            nanosleep(&delay, NULL);
+    }
+    assert(down);
+    /* Nothing comes back while the radio is off. */
+    lb->setup = lb->setup_complete = lb->auth = lb->security = false;
+    lb->internet = lb->ims = false;
+    loopback_pump(lb, 1000, NULL);
+    assert(!lb->setup && !lb->internet && !lb->ims);
+    assert(state_bridge_get_snapshot(&snap) == 0 && !snap.ims_pdu_active);
+
+    assert(state_bridge_set_radio(true) == 0);
+    assert(loopback_pump(lb, 10000, both_up));
+    assert(lb->setup && lb->auth && lb->security);
+    assert(snapshot_matches(UE_SM_ACTIVE, &snap));
+    assert(snap.radio_on);
+}
+
+static void run_scenario(bool stop_during_auth, int cycle)
 {
     struct ue_instance_config cfg;
     struct sockaddr_in local = { .sin_family = AF_INET,
@@ -311,16 +345,21 @@ static void run_scenario(bool stop_during_auth, bool disconnect_cycle)
     assert(lb.setup && lb.setup_complete && lb.auth && lb.security &&
            lb.internet && lb.ims);
     assert(snapshot_matches(UE_SM_ACTIVE, &snap));
-    if (disconnect_cycle)
+    if (cycle == 1)
         disconnect_then_reconnect(&lb);
+    if (cycle == 2) {
+        radio_off_then_on(&lb);
+        radio_off_then_on(&lb);         /* and again: nothing left over */
+    }
     state_bridge_shutdown_default();
     close(lb.fd);
 }
 
 int main(void)
 {
-    run_scenario(false, false);
-    run_scenario(true, false);
-    run_scenario(false, true);
+    run_scenario(false, 0);
+    run_scenario(true, 0);
+    run_scenario(false, 1);
+    run_scenario(false, 2);
     return 0;
 }
