@@ -114,4 +114,3 @@ bool ims_call_is_media_port(uint16_t port)
     return port >= IMS_CALL_RTP_BASE &&
            port < IMS_CALL_RTP_BASE + 2u * IMS_CALL_MAX;
 }
-
