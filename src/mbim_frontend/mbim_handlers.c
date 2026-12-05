@@ -1312,6 +1312,9 @@ bool mbim_handlers_handle_command(const uint8_t *cmd,
             (struct mbim_basic_connect_register_state *)&resp[48];
 
         LOG_DBG(MBIM, "REGISTER_STATE query");
+        /* Only the 48-byte header is cleared by the caller: the provider and
+         * roaming-text references must not inherit the previous response. */
+        memset(r, 0, sizeof(*r));
 
         if (cmd_type != 0) {
             if (actions && actions->request_register)
