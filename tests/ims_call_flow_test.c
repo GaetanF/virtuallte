@@ -38,6 +38,10 @@ struct rtp_obs {
     int voiced;          /* PCMA packets that are not A-law silence */
     int dtmf_end;
     uint16_t src_port;
+    /* PCMA payloads kept while `keep` is set (sample integrity checks). */
+    bool keep;
+    int n_kept;
+    uint8_t kept[64][160];
 };
 
 static struct rtp_obs g_rtp = { .lock = PTHREAD_MUTEX_INITIALIZER };
@@ -57,6 +61,8 @@ static int rtp_hook(void *ud, const struct ims_udp_packet *udp)
             int loud = 0;
 
             o->pcma++;
+            if (o->keep && o->n_kept < 64)
+                memcpy(o->kept[o->n_kept++], udp->payload + 12, 160);
             for (size_t i = 12; i < udp->payload_len; i++) {
                 uint8_t v = udp->payload[i] ^ 0x55;    /* undo even-bit flip */
                 if ((v & 0x7f) > 0x20)
@@ -111,6 +117,8 @@ static void rtp_get(int *pcma, int *dtmf, int *dtmf_end)
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <unistd.h>
+
+#include <pjmedia/alaw_ulaw.h>
 
 #include "../src/voice/usb_pcm.h"
 #include "../src/voice/voice_audio.h"
@@ -262,7 +270,20 @@ static uint8_t lin2alaw(int pcm)
     return (uint8_t)(aval ^ mask);
 }
 
+static void send_rtp_payload(struct sip_peer *p, uint16_t seq, const uint8_t *payload);
+
 static void send_rtp(struct sip_peer *p, uint16_t seq)
+{
+    uint8_t pl[160];
+
+    /* 1 kHz tone: what the host should hear on the downlink. */
+    for (int i = 0; i < 160; i++)
+        pl[i] = lin2alaw((int)(8000.0 * __builtin_sin(
+            2.0 * 3.14159265358979 * 1000.0 * (double)(seq * 160u + (unsigned)i) / 8000.0)));
+    send_rtp_payload(p, seq, pl);
+}
+
+static void send_rtp_payload(struct sip_peer *p, uint16_t seq, const uint8_t *payload)
 {
     uint8_t rtp[12 + 160], pkt[300];
     int n;
@@ -277,10 +298,7 @@ static void send_rtp(struct sip_peer *p, uint16_t seq)
     rtp[6] = (uint8_t)((seq * 160u) >> 8);
     rtp[7] = (uint8_t)(seq * 160u);
     rtp[8] = 0x11;
-    /* 1 kHz tone: what the host should hear on the downlink. */
-    for (int i = 0; i < 160; i++)
-        rtp[12 + i] = lin2alaw((int)(8000.0 * __builtin_sin(
-            2.0 * 3.14159265358979 * 1000.0 * (double)(seq * 160u + (unsigned)i) / 8000.0)));
+    memcpy(rtp + 12, payload, 160);
     n = ims_ip_build_udp_ipv4(pkt, sizeof(pkt), p->pcscf_ip, p->ue_ip,
                               PEER_RTP_PORT, g_ue_rtp, rtp, sizeof(rtp));
     assert(n > 0);
@@ -610,6 +628,109 @@ static void test_mo_call(struct sip_peer *peer, struct ims_service *svc)
             assert(usb_peak > 3000);          /* network tone to the host */
             assert(rtp_voiced() >= 5);        /* host tone to the network */
             assert(st.down_dropped < 160 * 4);
+        }
+        /* Sample integrity, both ways, through the USB bridge and G.711
+         * (pjmedia's codec is the reference: its table encoder rounds 508 of
+         * the 65536 inputs differently from the ITU code above):
+         * - uplink: a pseudo-random host stream reaches RTP as exactly its
+         *   A-law encoding, frame after frame, no sample slipped;
+         * - downlink: random A-law payloads reach the host as exactly their
+         *   decoded samples, all at one phase (no slip). Frames that the
+         *   jitter buffer concealed (PLC) are the network side's business
+         *   and are only counted.
+         * Paced on absolute 20 ms deadlines, as the network would. */
+        {
+            enum { FR = 40, TAIL = 12 };
+            static int16_t up[FR * 160], heard[(FR + TAIL) * 160];
+            static uint8_t down[FR][160];
+            uint32_t lcg = 12345;
+            int matched_up = 0, matched_down = 0;
+            long last_off = -1, phase = -1;
+            bool contiguous = true, one_phase = true;
+            struct timespec next;
+            struct usb_pcm_stats st0, st2;
+
+            for (int i = 0; i < FR * 160; i++) {
+                lcg = lcg * 1103515245u + 12345u;
+                up[i] = (int16_t)((int)(lcg >> 16 & 0x7fff) - 16384);
+            }
+            for (int f = 0; f < FR; f++)
+                for (int i = 0; i < 160; i++) {
+                    lcg = lcg * 1103515245u + 12345u;
+                    down[f][i] = (uint8_t)(lcg >> 16);
+                }
+            ms_sleep(100);
+            /* Nothing read the capture side meanwhile: restart it, as a
+             * host does, so its ring starts empty. */
+            usb_pcm_set_streaming(USB_PCM_HOST_CAPTURE, false);
+            usb_pcm_set_streaming(USB_PCM_HOST_CAPTURE, true);
+            usb_pcm_get_stats(&st0);
+            pthread_mutex_lock(&g_rtp.lock);
+            g_rtp.n_kept = 0;
+            g_rtp.keep = true;
+            pthread_mutex_unlock(&g_rtp.lock);
+            clock_gettime(CLOCK_MONOTONIC, &next);
+            for (int f = 0; f < FR + TAIL; f++) {
+                if (f < FR) {
+                    send_rtp_payload(peer, (uint16_t)(400 + f), down[f]);
+                    usb_pcm_host_write(up + f * 160, 160);
+                } else {
+                    send_rtp(peer, (uint16_t)(400 + f));   /* keeps the stream going */
+                }
+                usb_pcm_host_read(heard + f * 160, 160);
+                next.tv_nsec += 20000000L;
+                if (next.tv_nsec >= 1000000000L) {
+                    next.tv_nsec -= 1000000000L;
+                    next.tv_sec++;
+                }
+                clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &next, NULL);
+            }
+            pthread_mutex_lock(&g_rtp.lock);
+            g_rtp.keep = false;
+            /* Uplink: each RTP frame is the A-law of one 160-sample window. */
+            for (int k = 0; k < g_rtp.n_kept; k++) {
+                for (long off = 0; off + 160 <= FR * 160; off++) {
+                    int i = 0;
+                    while (i < 160 && pjmedia_linear2alaw(up[off + i]) == g_rtp.kept[k][i])
+                        i++;
+                    if (i == 160) {
+                        if (last_off >= 0 && off != last_off + 160)
+                            contiguous = false;
+                        last_off = off;
+                        matched_up++;
+                        break;
+                    }
+                }
+            }
+            pthread_mutex_unlock(&g_rtp.lock);
+            /* Downlink: each network frame decoded, sample for sample. */
+            for (int f = 0; f < FR; f++) {
+                for (long off = 0; off + 160 <= (FR + TAIL) * 160; off++) {
+                    int i = 0;
+                    while (i < 160 && heard[off + i] == pjmedia_alaw2linear(down[f][i]))
+                        i++;
+                    if (i == 160) {
+                        if (phase >= 0 && off % 160 != phase)
+                            one_phase = false;
+                        phase = off % 160;
+                        matched_down++;
+                        break;
+                    }
+                }
+            }
+            usb_pcm_get_stats(&st2);
+            fprintf(stderr, "USB PCM integrity: uplink %d/%d host frames exact in RTP%s; "
+                    "downlink %d/%d network frames exact on USB%s\n",
+                    matched_up, FR, contiguous ? ", contiguous" : " (SLIP)",
+                    matched_down, FR, one_phase ? ", one phase" : " (SLIP)");
+            fprintf(stderr, "USB PCM bridge: up dropped %u short %u, down dropped %u underrun %u\n",
+                    st2.up_dropped - st0.up_dropped, st2.up_short - st0.up_short,
+                    st2.down_dropped - st0.down_dropped, st2.down_underrun - st0.down_underrun);
+            assert(contiguous && one_phase);
+            assert(matched_up >= FR - 4);
+            assert(matched_down >= FR / 2);
+            /* The bridge itself lost nothing while streaming. */
+            assert(st2.up_dropped == st0.up_dropped && st2.down_dropped == st0.down_dropped);
         }
         /* The socket client comes back while USB still streams: it wins. */
         audio_connect();
