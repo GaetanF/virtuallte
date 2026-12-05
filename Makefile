@@ -45,7 +45,7 @@ confdir        := $(sysconfdir)/virtuallte
 # IMS service sources plus the shared helpers they need outside src/ims_service.
 IMS_SRC := $(wildcard src/ims_service/*.c) src/common/sms_address.c src/voice/voice_audio.c
 
-TESTS := ims_ip_test ims_digest_test apn_context_test ue_rls_test mbim_ntb_test ue_nas_security_test ue_instance_config_test mbim_indications_test ue_nas_codec_test mbim_sms_store_test mbim_connect_test voice_audio_test ims_rpdata_test ims_sms_tracker_test ims_registration_test ims_media_test ue_radio_initial_test ims_shutdown_test ims_register_identity_test ims_sip_flow_test ims_call_flow_test ue_worker_test ue_autonomous_integration_test ep0_wakeup_test usb_worker_test pcap_writer_test
+TESTS := ims_ip_test ims_digest_test apn_context_test ue_rls_test mbim_ntb_test ue_nas_security_test ue_instance_config_test mbim_indications_test ue_nas_codec_test mbim_sms_store_test mbim_connect_test mbim_voice_test voice_audio_test ims_rpdata_test ims_sms_tracker_test ims_registration_test ims_media_test ue_radio_initial_test ims_shutdown_test ims_register_identity_test ims_sip_flow_test ims_call_flow_test ue_worker_test ue_autonomous_integration_test ep0_wakeup_test usb_worker_test pcap_writer_test
 ifeq ($(shell uname -s),Linux)
 TESTS += mbim_core_queues_test
 endif
@@ -165,10 +165,13 @@ tests/mbim_indications_test: tests/mbim_indications_test.c src/mbim_frontend/mbi
 tests/ue_nas_codec_test: tests/ue_nas_codec_test.c src/ue_engine/ue_nas_encode.c src/ue_engine/ue_nas_decode.c src/common/log.c
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $^ $(LDLIBS)
 
-tests/mbim_sms_store_test: tests/mbim_sms_store_test.c src/modem_state/modem_state.c src/mbim_frontend/mbim_handlers.c src/mbim_frontend/mbim_connect.c src/common/sms_address.c src/mbim_frontend/mbim_wire.c src/mbim_frontend/mbim_protocol.c src/common/log.c src/common/utils.c
+tests/mbim_sms_store_test: tests/mbim_sms_store_test.c src/modem_state/modem_state.c src/mbim_frontend/mbim_handlers.c src/mbim_frontend/mbim_voice.c src/mbim_frontend/mbim_connect.c src/common/sms_address.c src/mbim_frontend/mbim_wire.c src/mbim_frontend/mbim_protocol.c src/common/log.c src/common/utils.c
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $^ $(LDLIBS)
 
-tests/mbim_connect_test: tests/mbim_connect_test.c src/mbim_frontend/mbim_handlers.c src/mbim_frontend/mbim_connect.c src/common/sms_address.c src/mbim_frontend/mbim_wire.c src/mbim_frontend/mbim_protocol.c src/modem_state/modem_state.c src/common/log.c src/common/utils.c
+tests/mbim_connect_test: tests/mbim_connect_test.c src/mbim_frontend/mbim_handlers.c src/mbim_frontend/mbim_voice.c src/mbim_frontend/mbim_connect.c src/common/sms_address.c src/mbim_frontend/mbim_wire.c src/mbim_frontend/mbim_protocol.c src/modem_state/modem_state.c src/common/log.c src/common/utils.c
+	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $^ $(LDLIBS)
+
+tests/mbim_voice_test: tests/mbim_voice_test.c src/mbim_frontend/mbim_voice.c src/mbim_frontend/mbim_handlers.c src/mbim_frontend/mbim_connect.c src/common/sms_address.c src/mbim_frontend/mbim_wire.c src/mbim_frontend/mbim_protocol.c src/modem_state/modem_state.c src/common/log.c src/common/utils.c
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $^ $(LDLIBS)
 
 tests/voice_audio_test: tests/voice_audio_test.c src/voice/voice_audio.c src/common/log.c

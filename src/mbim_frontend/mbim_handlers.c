@@ -12,6 +12,7 @@
 #include "../modem_state/modem_state.h"
 #include "mbim_connect.h"
 #include "mbim_protocol.h"
+#include "mbim_voice.h"
 #include "mbim_wire.h"
 
 /* InformationBuffer capacity = response buffer (last_mbim_resp[4096]) minus the
@@ -1086,6 +1087,24 @@ bool mbim_handlers_handle_command(const uint8_t *cmd,
     ib_len = get_le32(&cmd[44]);
     is_basic = uuid_eq(&cmd[20], UUID_BASIC_CONNECT);
 
+    if (uuid_eq(&cmd[20], UUID_VIRTUALLTE_VOICE)) {
+        uint32_t info_len = 0, status;
+
+        init_command_done(resp, cmd, tid, cid);
+        if (ib_len > cmd_len - 48)
+            ib_len = cmd_len - 48;
+        status = mbim_voice_handle(actions ? actions->voice : NULL, cid,
+                                   cmd_type == 1, &cmd[48], ib_len, &resp[48],
+                                   MBIM_INFOBUF_CAP, &info_len);
+        put_le32(&resp[40], status);
+        if (status != MBIM_STATUS_SUCCESS)
+            info_len = 0;
+        put_le32(&resp[4], 48 + info_len);
+        put_le32(&resp[44], info_len);
+        *resp_len = 48 + info_len;
+        return true;
+    }
+
     if (!is_basic)
         return handle_vendor_command(cmd, cmd_len, state, actions, tid, cid, ib_len, cmd_type,
                                      resp, resp_len, vendor_event, deferred);
@@ -1430,7 +1449,7 @@ bool mbim_handlers_handle_command(const uint8_t *cmd,
          */
         static const struct {
             const uint8_t *uuid;
-            uint32_t cids[5];
+            uint32_t cids[7];
             uint32_t cidcount;
         } services[] = {
             { UUID_EXT_QMUX, { 1 }, 1 },
@@ -1441,8 +1460,16 @@ bool mbim_handlers_handle_command(const uint8_t *cmd,
             { UUID_SMS,
               { MBIM_CID_SMS_CONFIGURATION, MBIM_CID_SMS_READ, MBIM_CID_SMS_SEND,
                 MBIM_CID_SMS_DELETE, MBIM_CID_SMS_MESSAGE_STORE_STATUS }, 5 },
+            /* Last: listed only when voice is enabled, so the voice-off
+             * answer is unchanged byte for byte. */
+            { UUID_VIRTUALLTE_VOICE,
+              { MBIM_VOICE_CID_CAPABILITIES, MBIM_VOICE_CID_DIAL,
+                MBIM_VOICE_CID_ANSWER, MBIM_VOICE_CID_HANGUP,
+                MBIM_VOICE_CID_DTMF, MBIM_VOICE_CID_CALL_LIST,
+                MBIM_VOICE_CID_MUTE }, MBIM_VOICE_CID_COUNT },
         };
-        const uint32_t nsvc = sizeof(services) / sizeof(services[0]);
+        const bool voice = actions && actions->voice && actions->voice->enabled;
+        const uint32_t nsvc = sizeof(services) / sizeof(services[0]) - (voice ? 0 : 1);
         const uint32_t cids_off = (uint32_t)offsetof(struct mbimdeviceserviceelement, cids);
         struct mbim_wire_builder b;
         struct mbim_basic_connect_device_services *ds;
@@ -1482,7 +1509,8 @@ bool mbim_handlers_handle_command(const uint8_t *cmd,
         put_le32(&resp[44], info_len);
         *resp_len = total_msg_len;
         mbim_wire_finalize(&b, "DEVICE_SERVICES");
-        LOG_DBG(MBIM, "DEVICE_SERVICES announce QMUX[1] BCE[1,3,4] SMS[1,2,3,4,5]");
+        LOG_DBG(MBIM, "DEVICE_SERVICES announce QMUX[1] BCE[1,3,4] SMS[1,2,3,4,5]%s",
+                voice ? " VOICE[1..7]" : "");
         return true;
     }
 

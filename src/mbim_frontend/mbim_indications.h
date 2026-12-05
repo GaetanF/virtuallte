@@ -29,6 +29,9 @@ bool mbim_indications_emit_sms_message_store_status(
     void *user,
     uint32_t message_index);
 
+bool mbim_indications_emit_voice_call_list(mbim_indications_enqueue_fn enqueue,
+                                           void *user, const uint8_t *info,
+                                           uint32_t info_len);
 bool mbim_indications_emit_sms_read(mbim_indications_enqueue_fn enqueue,
                                     void *user,
                                     const uint8_t *info, uint32_t info_len);

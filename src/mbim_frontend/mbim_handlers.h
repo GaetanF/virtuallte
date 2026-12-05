@@ -5,6 +5,7 @@
 #include <stdint.h>
 
 struct modem_state;
+struct mbim_voice_ops;
 
 struct mbim_handler_actions {
     void (*request_register)(void *user);
@@ -20,6 +21,9 @@ struct mbim_handler_actions {
     bool ims_enabled;
     bool ims_registered;
     bool connect_pending;     /* a deferred CONNECT awaits completion */
+    /* VirtualLTE voice service (mbim_voice.h); NULL or !enabled: not
+     * announced in DEVICE_SERVICES, commands answer NO_DEVICE_SUPPORT. */
+    const struct mbim_voice_ops *voice;
     void *user;
 };
 

@@ -20,6 +20,7 @@
 #include "mbim_frontend/mbim_protocol.h"
 #include "mbim_frontend/mbim_ntb.h"
 #include "mbim_frontend/mbim_vendor_qmux.h"
+#include "mbim_frontend/mbim_voice.h"
 #include "mbim_frontend/usb_transport.h"
 #include "ep0/ep0_request.h"
 #include "state_bridge/state_bridge.h"
@@ -52,6 +53,10 @@ struct core_runtime_context {
     uint32_t mbim_connect_session_id;
     bool pending_lte_attach_status_ind;
     bool pending_sms_read_ind;
+    /* Voice CALL_LIST indication: due when the IMS call list generation
+     * moved; the list itself is read when the indication is built. */
+    bool pending_voice_ind;
+    uint32_t voice_gen_seen;
     bool sms_send_pending;
     uint32_t sms_send_tid;
     uint32_t sms_send_cid;
@@ -141,6 +146,11 @@ static const char *cid_name_svc(const uint8_t *uuid, uint32_t cid)
         return cid_name_sms(cid);
     if (memcmp(uuid, UUID_EXT_QMUX, 16) == 0)
         return "QMUX";
+    if (memcmp(uuid, UUID_VIRTUALLTE_VOICE, 16) == 0) {
+        static const char *const names[] = { "?", "CAPABILITIES", "DIAL",
+            "ANSWER", "HANGUP", "DTMF", "CALL_LIST", "MUTE" };
+        return cid < 8 ? names[cid] : "UNKNOWN";
+    }
     return cid_name(cid);
 }
 
@@ -312,6 +322,7 @@ static void reset_mbim_standard_indication_state(void)
     mbim_indications_reset(&g_core_ctx.mbim_ind_state);
     g_core_ctx.pending_lte_attach_status_ind = false;
     g_core_ctx.pending_sms_read_ind = false;
+    g_core_ctx.pending_voice_ind = false;
     core_abandon_deferred_commands("MBIM session reset");
     g_core_ctx.notif_pending = false;
     g_core_ctx.notif_armed = false;
@@ -419,6 +430,8 @@ static void mbim_describe_item(char *buf, size_t n, const uint8_t *d, uint32_t l
             service = "sms";
         else if (memcmp(svc_uuid, UUID_EXT_QMUX, 16) == 0)
             service = "qmux";
+        else if (memcmp(svc_uuid, UUID_VIRTUALLTE_VOICE, 16) == 0)
+            service = "voice";
         else
             service = "other";
     }
@@ -626,6 +639,10 @@ static bool core_has_pending_mbim_work(void)
     if (g_core_ctx.pending_lte_attach_status_ind)
         return true;
     if (g_core_ctx.pending_sms_read_ind)
+        return true;
+    if (g_core_ctx.pending_voice_ind ||
+        (state_bridge_voice_enabled() &&
+         state_bridge_voice_generation() != g_core_ctx.voice_gen_seen))
         return true;
     return false;
 }
@@ -979,6 +996,87 @@ static void mbim_emit_sms_read_indication(int fd)
         mbim_indications_emit_sms_read(mbim_enqueue_indication_blob, &fd, info, info_len);
 }
 
+/* ---- voice: state bridge <-> MBIM voice service ---- */
+
+static size_t core_voice_list(void *user, struct mbim_voice_call *out,
+                              size_t max)
+{
+    struct ims_call_info calls[MBIM_VOICE_MAX_CALLS];
+    size_t n;
+
+    (void)user;
+    if (max > MBIM_VOICE_MAX_CALLS)
+        max = MBIM_VOICE_MAX_CALLS;
+    n = state_bridge_voice_list(calls, max, NULL);
+    for (size_t i = 0; i < n; i++) {
+        out[i].id = calls[i].id;
+        out[i].state = (uint32_t)calls[i].state;
+        out[i].mt = calls[i].mt;
+        out[i].end_cause = calls[i].end_cause;
+        snprintf(out[i].number, sizeof(out[i].number), "%s", calls[i].number);
+    }
+    return n;
+}
+
+static int core_voice_dial(void *u, const char *n, uint32_t *id)
+{
+    (void)u;
+    return state_bridge_voice_dial(n, id);
+}
+
+static int core_voice_answer(void *u, uint32_t id)
+{
+    (void)u;
+    return state_bridge_voice_answer(id);
+}
+
+static int core_voice_hangup(void *u, uint32_t id)
+{
+    (void)u;
+    return state_bridge_voice_hangup(id);
+}
+
+static int core_voice_dtmf(void *u, uint32_t id, char d, uint32_t ms)
+{
+    (void)u;
+    return state_bridge_voice_dtmf(id, d, ms);
+}
+
+static int core_voice_mute(void *u, bool m)
+{
+    (void)u;
+    return state_bridge_voice_mute(m);
+}
+
+static const struct mbim_voice_ops *core_voice_ops(void)
+{
+    static struct mbim_voice_ops ops = {
+        /* G.711 is narrowband: 8 kHz PCM only (contract §4). */
+        .audio_formats = MBIM_VOICE_AUDIO_PCM8K,
+        .dial = core_voice_dial,
+        .answer = core_voice_answer,
+        .hangup = core_voice_hangup,
+        .dtmf = core_voice_dtmf,
+        .mute = core_voice_mute,
+        .list = core_voice_list,
+    };
+
+    ops.enabled = state_bridge_voice_enabled();
+    return &ops;
+}
+
+static void mbim_emit_voice_call_list_indication(int fd)
+{
+    struct mbim_voice_call calls[MBIM_VOICE_MAX_CALLS];
+    uint8_t info[4 + MBIM_VOICE_MAX_CALLS * (8 + 24 + 2 * MBIM_VOICE_NUMBER_MAX)];
+    size_t n = core_voice_list(NULL, calls, MBIM_VOICE_MAX_CALLS);
+    uint32_t len = mbim_voice_build_call_list(info, sizeof(info), calls, n);
+
+    if (len && mbim_indications_emit_voice_call_list(mbim_enqueue_indication_blob,
+                                                     &fd, info, len))
+        LOG_INF(CORE, "voice CALL_LIST indication calls=%zu", n);
+}
+
 static void mbim_emit_register_state_searching_indication(int fd)
 {
     mbim_indications_emit_register_state_searching(mbim_enqueue_indication_blob, &fd);
@@ -1249,6 +1347,21 @@ static void drain_pending_indications(int fd)
     if (g_core_ctx.pending_sms_read_ind && !mbim_resp_queue_full()) {
         mbim_emit_sms_read_indication(fd);
         g_core_ctx.pending_sms_read_ind = false;
+    }
+
+    /* Voice: one CALL_LIST indication per change of the call list (changes
+     * made while the queue is full coalesce; the list is always complete). */
+    if (state_bridge_voice_enabled()) {
+        uint32_t gen = state_bridge_voice_generation();
+
+        if (gen != g_core_ctx.voice_gen_seen) {
+            g_core_ctx.voice_gen_seen = gen;
+            g_core_ctx.pending_voice_ind = true;
+        }
+        if (g_core_ctx.pending_voice_ind && !mbim_resp_queue_full()) {
+            mbim_emit_voice_call_list_indication(fd);
+            g_core_ctx.pending_voice_ind = false;
+        }
     }
 }
 
@@ -1776,6 +1889,7 @@ static void prepare_mbim_response(void)
             .ims_enabled = state_bridge_ims_enabled(),
             .ims_registered = state_bridge_ims_registered(),
             .connect_pending = g_core_ctx.connect_pending,
+            .voice = core_voice_ops(),
             .user = NULL,
         };
         struct mbim_vendor_event vendor_event = {0};

@@ -72,5 +72,6 @@ extern const uint8_t UUID_BASIC_CONNECT[16];
 extern const uint8_t UUID_EXT_QMUX[16];
 extern const uint8_t UUID_BASIC_CONNECT_EXTENSIONS[16];
 extern const uint8_t UUID_SMS[16];
+extern const uint8_t UUID_VIRTUALLTE_VOICE[16];
 
 #endif

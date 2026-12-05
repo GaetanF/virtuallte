@@ -768,6 +768,60 @@ bool state_bridge_ims_registered(void)
     return g_default_bridge && ims_service_registered(g_default_bridge->ims);
 }
 
+/* ---- voice (IMS MMTel), see ims_service.h ---- */
+
+bool state_bridge_voice_enabled(void)
+{
+    return g_default_bridge && ims_service_voice_enabled(g_default_bridge->ims);
+}
+
+int state_bridge_voice_dial(const char *number, uint32_t *call_id)
+{
+    if (!g_default_bridge)
+        return -ENOTSUP;
+    return ims_service_call_dial(g_default_bridge->ims, number, call_id);
+}
+
+int state_bridge_voice_answer(uint32_t call_id)
+{
+    return g_default_bridge ? ims_service_call_answer(g_default_bridge->ims, call_id)
+                            : -ENOTSUP;
+}
+
+int state_bridge_voice_hangup(uint32_t call_id)
+{
+    return g_default_bridge ? ims_service_call_hangup(g_default_bridge->ims, call_id)
+                            : -ENOTSUP;
+}
+
+int state_bridge_voice_dtmf(uint32_t call_id, char digit, unsigned duration_ms)
+{
+    return g_default_bridge ? ims_service_call_dtmf(g_default_bridge->ims, call_id,
+                                                    digit, duration_ms)
+                            : -ENOTSUP;
+}
+
+int state_bridge_voice_mute(bool mute)
+{
+    return g_default_bridge ? ims_service_set_mute(g_default_bridge->ims, mute)
+                            : -ENOTSUP;
+}
+
+size_t state_bridge_voice_list(struct ims_call_info *out, size_t max,
+                               uint32_t *gen)
+{
+    if (gen)
+        *gen = 0;
+    return g_default_bridge ? ims_service_call_list(g_default_bridge->ims, out,
+                                                    max, gen)
+                            : 0;
+}
+
+uint32_t state_bridge_voice_generation(void)
+{
+    return g_default_bridge ? ims_service_call_generation(g_default_bridge->ims) : 0;
+}
+
 /*
  * Downlink callback adapter: matches ue_up_downlink_cb signature,
  * forwards to the registered state_bridge_dl_cb.

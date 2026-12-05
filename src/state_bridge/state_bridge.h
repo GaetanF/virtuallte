@@ -7,6 +7,7 @@
 
 #include "../runtime/ue_instance_config.h"
 #include "../apn_context/apn_context.h"
+#include "../ims_service/ims_call.h"
 #include "../ims_service/ims_sms_tracker.h"
 
 struct state_bridge;
@@ -61,6 +62,18 @@ bool state_bridge_has_pending_sms(void);
 bool state_bridge_pop_sms(uint8_t *out, size_t out_cap, size_t *out_len);
 bool state_bridge_ims_enabled(void);
 bool state_bridge_sms_enabled(void);
+
+/* IMS voice (MMTel). Errors as ims_service_call_*: -ENOTSUP voice off,
+ * -EAGAIN not registered, -EINVAL/-ENOENT bad request, -EBUSY busy. */
+bool state_bridge_voice_enabled(void);
+int state_bridge_voice_dial(const char *number, uint32_t *call_id);
+int state_bridge_voice_answer(uint32_t call_id);
+int state_bridge_voice_hangup(uint32_t call_id);
+int state_bridge_voice_dtmf(uint32_t call_id, char digit, unsigned duration_ms);
+int state_bridge_voice_mute(bool mute);
+size_t state_bridge_voice_list(struct ims_call_info *out, size_t max,
+                               uint32_t *gen);
+uint32_t state_bridge_voice_generation(void);
 enum ue_sms_transport_mode state_bridge_sms_transport(void);
 bool state_bridge_ims_registered(void);
 

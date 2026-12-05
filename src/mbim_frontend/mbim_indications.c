@@ -103,6 +103,20 @@ bool mbim_indications_emit_sms_read(mbim_indications_enqueue_fn enqueue,
     return true;
 }
 
+bool mbim_indications_emit_voice_call_list(mbim_indications_enqueue_fn enqueue,
+                                           void *user, const uint8_t *info,
+                                           uint32_t info_len)
+{
+    /* An empty list is 4 bytes (CallCount 0), never 0. */
+    if (!info || info_len < 4)
+        return false;
+    if (!queue_indication_uuid_cid(enqueue, user, UUID_VIRTUALLTE_VOICE,
+                                   6 /* CALL_LIST */, info, info_len))
+        return false;
+    LOG_DBG(MBIM, "emitted voice CALL_LIST indication info_len=%u", info_len);
+    return true;
+}
+
 bool mbim_indications_emit_sms_message_store_status(
     mbim_indications_enqueue_fn enqueue,
     void *user,

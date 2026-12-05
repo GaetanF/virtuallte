@@ -605,6 +605,125 @@ static void test_deferred_connect(void)
     g_modem_state = saved;
 }
 
+static int wait_voice_gen_change(uint32_t from)
+{
+    for (int i = 0; i < 6000; i++) {     /* > IMS_CALL_LINGER_MS */
+        if (state_bridge_voice_generation() != from)
+            return 0;
+        usleep(1000);
+    }
+    return -1;
+}
+
+/* Next response must be a voice CALL_LIST indication; returns its count and
+ * the first call's state. */
+static uint32_t expect_call_list_ind(uint32_t *state0)
+{
+    uint8_t output[4096];
+    const uint8_t *info;
+
+    assert(mbim_resp_dequeue(output) > 0);
+    assert(get_le32(output) == MBIM_INDICATE_STATUS_MSG);
+    assert(memcmp(output + 20, UUID_VIRTUALLTE_VOICE, 16) == 0);
+    assert(get_le32(output + 36) == MBIM_VOICE_CID_CALL_LIST);
+    info = output + 44;
+    if (get_le32(info) > 0 && state0)
+        *state0 = get_le32(info + get_le32(info + 4) + 4);
+    return get_le32(info);
+}
+
+/* Core turns every change of the IMS call list into exactly one CALL_LIST
+ * indication, keeps it pending across a full response queue, and drops it
+ * on MBIM reset. Uses a voice-enabled IMS service in place of the bridge's. */
+static void test_voice_indications(void)
+{
+    struct state_bridge *b = g_default_bridge;
+    struct ims_service *saved = b->ims, *voice;
+    struct ue_instance_config cfg = b->engine.ctx.cfg;
+    uint32_t id = 0, gen, st;
+    uint8_t output[4096];
+
+    cfg.ims.enabled = true;
+    cfg.voice.enabled = true;
+    cfg.voice.audio_socket[0] = '\0';
+    /* One PJSIP engine per process: the bridge's service stops first (last
+     * IMS scenario of this binary; shutdown still destroys it). */
+    ims_service_stop(saved);
+    assert(ims_service_init(&voice, &cfg) == 0);
+    ims_service_set_tx_callback(voice, fake_tx_cb, NULL);
+    pthread_mutex_lock(&fake_reg_lock);
+    fake_reg_new = false;              /* drop the old service's de-REGISTER */
+    pthread_mutex_unlock(&fake_reg_lock);
+    pthread_mutex_lock(&b->engine_lock);
+    b->ims = voice;
+    pthread_mutex_unlock(&b->engine_lock);
+    assert(state_bridge_voice_enabled());
+    drain_responses();
+    set_ims_pdu_state(true);
+    ims_accept_register();
+    g_core_ctx.voice_gen_seen = state_bridge_voice_generation();
+
+    /* Nothing changed: nothing to send. */
+    assert(!g_core_ctx.pending_voice_ind);
+    drain_pending_indications(-1);
+    assert(mbim_resp_queue_empty());
+
+    /* DIAL: one indication listing the new call (dialing). */
+    gen = state_bridge_voice_generation();
+    assert(state_bridge_voice_dial("+33611223344", &id) == 0 && id);
+    assert(state_bridge_voice_generation() != gen);
+    drain_pending_indications(-1);
+    assert(expect_call_list_ind(&st) == 1 && st == IMS_CALL_DIALING);
+    assert(mbim_resp_queue_empty());
+    /* The INVITE goes out; the call is unchanged (still dialing): no new
+     * indication however often core looks. */
+    usleep(100 * 1000);
+    for (int i = 0; i < 5; i++)
+        drain_pending_indications(-1);
+    assert(mbim_resp_queue_empty());
+
+    /* Release while the response queue is full: the indication waits. */
+    for (unsigned i = 0; i < MBIM_RESP_QUEUE_SIZE - 1; ++i)
+        response(300 + i);
+    assert(mbim_resp_queue_full());
+    gen = state_bridge_voice_generation();
+    set_ims_pdu_state(false);          /* the call ends locally (cause 38) */
+    assert(wait_voice_gen_change(gen) == 0);
+    drain_pending_indications(-1);
+    assert(g_core_ctx.pending_voice_ind);
+    assert(mbim_resp_dequeue(output) == 48);
+    drain_pending_indications(-1);
+    assert(!g_core_ctx.pending_voice_ind);
+    for (unsigned i = 1; i < MBIM_RESP_QUEUE_SIZE - 1; ++i)
+        assert(mbim_resp_dequeue(output) == 48);
+    assert(expect_call_list_ind(&st) == 1 && st == IMS_CALL_RELEASED);
+    assert(mbim_resp_queue_empty());
+
+    /* The released call leaves the list: a last, empty indication. Then an
+     * MBIM reset drops a pending one (the host re-queries after OPEN). */
+    gen = state_bridge_voice_generation();
+    assert(wait_voice_gen_change(gen) == 0);
+    for (unsigned i = 0; i < MBIM_RESP_QUEUE_SIZE - 1; ++i)
+        response(400 + i);
+    drain_pending_indications(-1);
+    assert(g_core_ctx.pending_voice_ind);
+    reset_mbim_standard_indication_state();
+    assert(!g_core_ctx.pending_voice_ind);
+    drain_responses();
+    drain_pending_indications(-1);
+    assert(mbim_resp_queue_empty());
+    {
+        struct ims_call_info list[4];
+        assert(ims_service_call_list(voice, list, 4, NULL) == 0);
+    }
+
+    pthread_mutex_lock(&b->engine_lock);
+    b->ims = saved;
+    pthread_mutex_unlock(&b->engine_lock);
+    ims_service_destroy(voice);
+    assert(!state_bridge_voice_enabled());
+}
+
 int main(void)
 {
     modem_state_init_defaults(&g_modem_state);
@@ -618,6 +737,7 @@ int main(void)
     test_sms_when_queue_fills();
     test_deferred_sms_send_lifecycle();
     test_deferred_connect();
+    test_voice_indications();
     test_init_failure();
     state_bridge_shutdown_default();
     return 0;
