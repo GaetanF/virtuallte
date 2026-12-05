@@ -15,6 +15,7 @@
 #include "../src/modem_state/modem_state.h"
 
 #include <assert.h>
+#include <stdio.h>
 #include <stdint.h>
 #include <string.h>
 
@@ -348,6 +349,33 @@ static void test_sca(void)
     assert(!strcmp(st.sms_sca, "+33609001390"));
 }
 
+/* The AT frontend's view of the same store: list, get, mark read. A message
+ * read through AT is Old for MBIM and is not pushed again in SMS_READ. */
+static void test_at_accessors(void)
+{
+    uint8_t buf[2048], pdu[256];
+    uint32_t a = 0, b = 0, idx[8];
+    size_t len = 0;
+    uint32_t ilen = 0;
+    bool unread = false;
+
+    mbim_handlers_sms_store_reset();
+    assert(mbim_handlers_sms_store_append(pdu_a, sizeof(pdu_a), &a));
+    assert(mbim_handlers_sms_store_append(pdu_a, sizeof(pdu_a), &b));
+    assert(mbim_handlers_sms_store_list(idx, 8) == 2 && idx[0] == a && idx[1] == b);
+    assert(mbim_handlers_sms_store_get(b, pdu, sizeof(pdu), &len, &unread));
+    assert(len == sizeof(pdu_a) && !memcmp(pdu, pdu_a, len) && unread);
+    assert(!mbim_handlers_sms_store_get(b, pdu, 4, &len, &unread));   /* too small */
+    assert(!mbim_handlers_sms_store_get(99, pdu, sizeof(pdu), &len, &unread));
+
+    mbim_handlers_sms_store_mark_read(a);
+    mbim_handlers_sms_store_mark_read(b);
+    assert(mbim_handlers_sms_store_get(a, pdu, sizeof(pdu), &len, &unread) && !unread);
+    assert(!mbim_handlers_sms_store_has_unread(NULL));
+    assert(!mbim_handlers_build_sms_read_indication(buf, sizeof(buf), &ilen));
+    mbim_handlers_sms_store_reset();
+}
+
 int main(void)
 {
     test_store_append_and_unread();
@@ -356,5 +384,7 @@ int main(void)
     test_read_flags_and_index();
     test_delete_flags();
     test_sca();
+    test_at_accessors();
+    printf("mbim_sms_store_test: OK\n");
     return 0;
 }
