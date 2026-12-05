@@ -1535,9 +1535,14 @@ static void run_line(struct at_engine *at)
         snprintf(at->line, sizeof(at->line), "%s", at->last);
         l = at->line;
     }
-    if (strncasecmp(l, "AT", 2)) {
+    /* Characters before the "AT" prefix are not part of the command line
+     * (a stray byte left by a previous client, line noise): skip to the
+     * first prefix. A line without one is ignored (V.250 5.2.1). */
+    while (*l && strncasecmp(l, "AT", 2))
+        l++;
+    if (!*l) {
         at->line_len = 0;
-        return;             /* not a command line: ignored (V.250 5.2.1) */
+        return;
     }
     snprintf(at->last, sizeof(at->last), "%s", l);
     LOG_DBG(ACM, "AT command line: %s", l);

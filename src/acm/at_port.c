@@ -298,6 +298,8 @@ void *acm_tx_worker(struct usb_worker *worker)
 
         if (n < 0)
             break;
+        if (n == 0)
+            continue;       /* output wait timed out */
         log_bytes("ACM TX", tx, n);
         while (off < n && usb_worker_running(worker)) {
             int ep = usb_dev_ep(dev, USB_EP_ACM_IN);

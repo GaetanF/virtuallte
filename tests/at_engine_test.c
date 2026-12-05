@@ -206,6 +206,10 @@ static void test_basics(void)
 {
     new_session();
     expect("AT", "\r\nOK\r\n");
+    /* Bytes before the prefix are skipped; a line without one is ignored. */
+    expect("AAT", "\r\nOK\r\n");
+    expect("x\x01" "AT+CGMI", "\r\nQuectel\r\n\r\nOK\r\n");
+    expect("hello", "");
     expect("at", "\r\nOK\r\n");
     expect("ATI", "\r\nQuectel\r\nRM520N-GL\r\nRevision: FAKA01\r\n\r\nOK\r\n");
     expect("AT+CGMI", "\r\nQuectel\r\n\r\nOK\r\n");
