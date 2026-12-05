@@ -511,10 +511,29 @@ static void test_isochronous(void)
     assert(r->h.u.ret_submit.actual_length == 64);
     assert(r->payload_len == 2 * USBIP_ISO_DESC_SIZE);
 
-    /* Nobody reading: OUT packets are dropped, the URB still completes. */
-    assert(submit_iso(e, 62, 5, false, 4, 32, out) == 0);
+    /* Nobody reading: the URB still completes, the packets wait in the
+     * bounded FIFO and come out in order. */
+    assert(submit_iso(e, 62, 5, false, 2, 32, out) == 0);
     wait_reply(62);
-    assert(find(62)->h.u.ret_submit.actual_length == 128);
+    assert(find(62)->h.u.ret_submit.actual_length == 64);
+    assert(usbip_engine_ep_read(e, SLOT_ISO_OUT, got, sizeof(got)) == 32);
+    assert(!memcmp(got, out, 32));
+    assert(usbip_engine_ep_read(e, SLOT_ISO_OUT, got, sizeof(got)) == 32);
+    assert(!memcmp(got, out + 32, 32));
+
+    /* Overflow: only the newest ISO_FIFO_PKTS (32) packets are kept. */
+    {
+        uint8_t big[40 * 32];
+        for (int i = 0; i < 40; i++)
+            memset(big + i * 32, i, 32);
+        assert(submit_iso(e, 64, 5, false, 40, 32, big) == 0);
+        wait_reply(64);
+        assert(usbip_engine_ep_read(e, SLOT_ISO_OUT, got, sizeof(got)) == 32);
+        assert(got[0] == 8);                 /* packets 0..7 dropped */
+        for (int i = 9; i < 40; i++)
+            assert(usbip_engine_ep_read(e, SLOT_ISO_OUT, got, sizeof(got)) == 32 &&
+                   got[0] == i);
+    }
 
     usbip_engine_destroy(e);
 }

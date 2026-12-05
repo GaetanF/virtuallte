@@ -12,6 +12,7 @@
 #define EP_SLOTS 32
 #define ASYNC_MAX 8         /* queued USB_IO_ASYNC writes per endpoint */
 #define EVENT_MAX 8
+#define ISO_FIFO_PKTS 32    /* isochronous OUT packets held for the device */
 
 struct urb {
     struct urb *next;
@@ -56,6 +57,12 @@ struct ep {
     struct urb *urbs, *urbs_tail;
     struct req *reqs, *reqs_tail;
     int async_count;
+    /* Isochronous OUT: packets received while no read was waiting, like the
+     * requests a gadget driver keeps queued on a real UDC. Bounded; when
+     * full the oldest packet is dropped (latency stays bounded). */
+    uint8_t *fifo;
+    uint32_t fifo_len[ISO_FIFO_PKTS];
+    int fifo_head, fifo_count;
 };
 
 struct usbip_engine {
@@ -363,6 +370,40 @@ static void pump(struct usbip_engine *e, struct ep *ep)
 
 /* ---- isochronous frame clock ------------------------------------------- */
 
+static void fifo_push(struct ep *ep, const uint8_t *data, uint32_t len)
+{
+    int idx;
+
+    if (ep->fifo_count == ISO_FIFO_PKTS) {
+        ep->fifo_head = (ep->fifo_head + 1) % ISO_FIFO_PKTS;
+        ep->fifo_count--;
+    }
+    idx = (ep->fifo_head + ep->fifo_count) % ISO_FIFO_PKTS;
+    if (len > ep->maxp)
+        len = ep->maxp;
+    memcpy(ep->fifo + (size_t)idx * ep->maxp, data, len);
+    ep->fifo_len[idx] = len;
+    ep->fifo_count++;
+}
+
+static uint32_t fifo_pop(struct ep *ep, uint8_t *dst, uint32_t cap)
+{
+    uint32_t n = ep->fifo_len[ep->fifo_head];
+
+    if (n > cap)
+        n = cap;
+    memcpy(dst, ep->fifo + (size_t)ep->fifo_head * ep->maxp, n);
+    ep->fifo_head = (ep->fifo_head + 1) % ISO_FIFO_PKTS;
+    ep->fifo_count--;
+    return n;
+}
+
+static void fifo_clear(struct ep *ep)
+{
+    ep->fifo_head = 0;
+    ep->fifo_count = 0;
+}
+
 static void iso_service(struct usbip_engine *e, struct ep *ep)
 {
     struct urb *u = ep->urbs;
@@ -391,10 +432,10 @@ static void iso_service(struct usbip_engine *e, struct ep *ep)
         /* The host transmitted the packet whether or not anyone listens. */
         d->actual_length = d->length;
         d->status = 0;
-        if (r) {
-            uint32_t n = d->length < r->len ? d->length : r->len;
-            memcpy(r->buf, u->buf + d->offset, n);
-            r->actual = n;
+        if (ep->enabled && ep->fifo)
+            fifo_push(ep, u->buf + d->offset, d->length);
+        if (r && ep->fifo_count) {
+            r->actual = fifo_pop(ep, r->buf, r->len);
             finish_req(e, ep, r, 0);
         }
     }
@@ -480,7 +521,11 @@ struct usbip_engine *usbip_engine_create(const uint8_t *config, size_t config_le
             ep->addr = d[2];
             ep->in = (d[2] & USB_DIR_IN) != 0;
             ep->type = d[3] & USB_ENDPOINT_XFERTYPE_MASK;
-            ep->maxp = (uint32_t)(w & 0x7ff) * (((w >> 11) & 3) + 1);
+            /* The same address may appear in several alternate settings:
+             * keep the largest packet size. */
+            uint32_t maxp = (uint32_t)(w & 0x7ff) * (((w >> 11) & 3) + 1);
+            if (maxp > ep->maxp)
+                ep->maxp = maxp;
             if (!ep->maxp)
                 ep->maxp = 1;
             /* High speed: 2^(bInterval-1) microframes of 125 us. */
@@ -491,6 +536,14 @@ struct usbip_engine *usbip_engine_create(const uint8_t *config, size_t config_le
                 e->has_iso = true;
         }
         off += d[0];
+    }
+    for (int i = 0; i < EP_SLOTS; i++) {
+        struct ep *ep = &e->eps[i];
+        if (ep->exists && !ep->in && ep->type == USB_ENDPOINT_XFER_ISOC &&
+            !(ep->fifo = malloc((size_t)ISO_FIFO_PKTS * ep->maxp))) {
+            usbip_engine_destroy(e);
+            return NULL;
+        }
     }
     if (e->has_iso) {
         if (pthread_create(&e->clock, NULL, iso_clock, e) != 0) {
@@ -536,8 +589,10 @@ void usbip_engine_destroy(struct usbip_engine *e)
         pthread_join(e->clock, NULL);
     pthread_mutex_lock(&e->lock);
     drop_session_urbs(e);
-    for (int i = 0; i < EP_SLOTS; i++)
+    for (int i = 0; i < EP_SLOTS; i++) {
         fail_reqs(e, &e->eps[i], ESHUTDOWN);
+        free(e->eps[i].fifo);
+    }
     pthread_mutex_unlock(&e->lock);
     pthread_cond_destroy(&e->cond);
     pthread_mutex_destroy(&e->lock);
@@ -570,6 +625,7 @@ void usbip_engine_detach(struct usbip_engine *e)
         for (int i = 0; i < EP_SLOTS; i++) {
             e->eps[i].enabled = false;
             e->eps[i].halted = false;
+            fifo_clear(&e->eps[i]);
             fail_reqs(e, &e->eps[i], ESHUTDOWN);
         }
         push_event(e, USB_EVENT_DISCONNECT);
@@ -875,6 +931,7 @@ int usbip_engine_ep_disable(struct usbip_engine *e, int slot)
     ep = ep_at(e, slot);
     if (ep) {
         ep->enabled = false;
+        fifo_clear(ep);
         fail_reqs(e, ep, ESHUTDOWN);
     }
     pthread_mutex_unlock(&e->lock);
@@ -944,6 +1001,11 @@ int usbip_engine_ep_read(struct usbip_engine *e, int slot, void *buf, uint32_t l
         pthread_mutex_unlock(&e->lock);
         errno = ep && !ep->in ? ESHUTDOWN : EINVAL;
         return -1;
+    }
+    if (ep->fifo_count) {
+        rc = (int)fifo_pop(ep, buf, len);
+        pthread_mutex_unlock(&e->lock);
+        return rc;
     }
     rc = run_req(e, ep, &r);
     pthread_mutex_unlock(&e->lock);
