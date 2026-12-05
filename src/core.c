@@ -12,6 +12,7 @@
 
 #include "core.h"
 #include "acm/at_port.h"
+#include "uac/uac_port.h"
 #include "common/utils.h"
 #include "mbim_frontend/mbim_connect.h"
 #include "mbim_frontend/mbim_indications.h"
@@ -1997,10 +1998,12 @@ static void core_usb_bus_event(struct usb_dev *dev, enum usb_event_type type,
          * could never receive its COMMAND_DONE. */
         core_abandon_deferred_commands("USB reset");
         at_port_reset();
+        uac_reset();
     } else if (type == USB_EVENT_DISCONNECT) {
         core_abandon_deferred_commands("USB disconnect");
         core_mbim_session_lost();
         at_port_reset();
+        uac_reset();
     }
 }
 
@@ -2010,8 +2013,20 @@ static void core_usb_configured(struct usb_dev *dev, bool configured, void *user
 {
     (void)dev;
     (void)user;
-    if (!configured)
+    if (!configured) {
         at_port_reset();
+        uac_reset();
+    }
+}
+
+/* MBIM and ACM ignore alternate settings (their endpoints stay enabled);
+ * the audio streaming interfaces start and stop on them. */
+static void core_usb_set_interface(struct usb_dev *dev, uint8_t intf, uint8_t alt,
+                                   void *user)
+{
+    (void)dev;
+    (void)user;
+    uac_set_interface(intf, alt);
 }
 
 static void core_usb_tick(struct usb_dev *dev, void *user)
@@ -2024,6 +2039,7 @@ static const struct usb_function_ops g_core_usb_ops = {
     .setup = core_usb_setup,
     .bus_event = core_usb_bus_event,
     .configured = core_usb_configured,
+    .set_interface = core_usb_set_interface,
     .tick = core_usb_tick,
 };
 

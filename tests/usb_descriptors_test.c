@@ -88,6 +88,51 @@ int main(void)
     assert(io.length == 8 && io.data[2] == 'u' && io.data[4] == 'e' && io.data[6] == '2');
     usb_dev_destroy(dev);
 
+    /* mbim-acm-audio: the historical device and configuration, interface
+     * count and total length aside, followed by the UAC1 function. */
+    id.vid = 0x2c7c;
+    id.pid = 0x0800;
+    snprintf(id.serial, sizeof(id.serial), "%s", "deadbeef0001");
+    assert(usb_profile_build(&d, USB_PROFILE_MBIM_ACM_AUDIO, &id) == 0);
+    fake_init(&fake, 0);
+    dev = usb_dev_create(&fake.base, &d.set, &no_function, NULL);
+    get_descriptor(dev, USB_DT_DEVICE, 0);
+    SAME(golden_device);
+    get_descriptor(dev, USB_DT_CONFIG, 0);
+    {
+        size_t base = sizeof(golden_config), off, total = io.data[2] | io.data[3] << 8;
+        int intfs = 0, alts = 0, eps = 0, iads = 0;
+
+        assert(io.length == total && total > base);
+        assert(io.data[4] == 7);
+        assert(!memcmp(io.data, golden_config, 2));
+        assert(!memcmp(io.data + 5, golden_config + 5, base - 5));
+        for (off = base; off + 2 <= total && io.data[off] >= 2; off += io.data[off]) {
+            const uint8_t *x = io.data + off;
+            if (x[1] == USB_DT_INTERFACE_ASSOCIATION) {
+                iads++;
+                assert(x[2] == USB_INTF_AUDIO_CONTROL && x[3] == 3 && x[4] == 1);
+            } else if (x[1] == USB_DT_INTERFACE) {
+                assert(x[2] >= USB_INTF_AUDIO_CONTROL && x[2] <= USB_INTF_AUDIO_IN && x[5] == 1);
+                if (x[3] == 0)
+                    intfs++;
+                else
+                    alts++;
+            } else if (x[1] == USB_DT_ENDPOINT) {
+                eps++;
+                assert(x[0] == 9 && (x[3] & 3) == 1 && x[4] == 18 && x[5] == 0 && x[6] == 4);
+                assert(x[2] == USB_EP_AUDIO_OUT || x[2] == USB_EP_AUDIO_IN);
+            } else if (x[1] == USB_DT_CS_INTERFACE && x[2] == 0x02 && x[0] == 0x0b) {
+                /* Type I: 1 channel, 2-byte subframes, 16 bits, 8000 Hz. */
+                assert(x[4] == 1 && x[5] == 2 && x[6] == 16 && x[7] == 1);
+                assert((x[8] | x[9] << 8 | x[10] << 16) == USB_AUDIO_RATE);
+            }
+        }
+        assert(off == total);
+        assert(iads == 1 && intfs == 3 && alts == 2 && eps == 2);
+    }
+    usb_dev_destroy(dev);
+
     printf("usb_descriptors_test: OK\n");
     return 0;
 }

@@ -11,6 +11,7 @@
 #include "common/usb_worker.h"
 #include "core.h"
 #include "acm/at_port.h"
+#include "uac/uac_port.h"
 #include "state_bridge/state_bridge.h"
 #include "runtime/ue_instance_config.h"
 #include "usb/usb_dev.h"
@@ -195,42 +196,53 @@ int main(int argc, char **argv)
     LOG_INF(CORE, "fake CDC-MBIM starting: backend=%s profile=%s id=%04x:%04x",
             backend->ops->name, usb_profile_name(profile), cfg.usb.vid, cfg.usb.pid);
 
+    /* The audio streaming endpoints are isochronous: refuse a transport
+     * that cannot carry them rather than enumerate a broken device. */
+    if (profile == USB_PROFILE_MBIM_ACM_AUDIO &&
+        !(usb_dev_caps(dev) & USB_BACKEND_CAP_ISO)) {
+        LOG_ERR(CORE, "USB profile %s needs isochronous transfers, which the %s backend "
+                "does not provide (use [usb] backend = usbip)",
+                usb_profile_name(profile), backend->ops->name);
+        usb_dev_destroy(dev);
+        return 1;
+    }
+
     if (state_bridge_init_default_with_config(&cfg) < 0) {
         LOG_ERR(CORE, "failed to init state bridge");
         usb_dev_destroy(dev);
         return 1;
     }
 
-    /* The AT port: engine on the EP0 thread, one thread per ACM endpoint. */
-    struct usb_worker acm_rx, acm_tx;
-    if (at_port_init(&cfg) < 0 ||
-        usb_worker_start(&acm_rx, acm_rx_worker, dev) != 0) {
-        LOG_ERR(CORE, "failed to start the AT port");
-        at_port_shutdown();
-        state_bridge_shutdown_default();
-        usb_dev_destroy(dev);
-        return 1;
-    }
-    usb_worker_set_wake(&acm_rx, wake_usb, dev);
-    if (usb_worker_start(&acm_tx, acm_tx_worker, dev) != 0) {
-        LOG_ERR(CORE, "failed to start the AT port");
-        usb_worker_request_stop(&acm_rx);
-        usb_worker_join(&acm_rx);
-        at_port_shutdown();
-        state_bridge_shutdown_default();
-        usb_dev_destroy(dev);
-        return 1;
-    }
-    usb_worker_set_wake(&acm_tx, wake_usb, dev);
+    /* Endpoint threads: the AT port (engine on the EP0 thread, one thread
+     * per ACM endpoint), then the audio streaming endpoints if any. */
+    static void *(*const bodies[])(struct usb_worker *) = {
+        acm_rx_worker, acm_tx_worker, uac_out_worker, uac_in_worker,
+    };
+    struct usb_worker workers[4];
+    int n_workers = profile == USB_PROFILE_MBIM_ACM_AUDIO ? 4 : 2;
+    int started = 0;
+    int rc = -1;
 
-    int rc = core_run(dev);
+    if (at_port_init(&cfg) == 0) {
+        for (; started < n_workers; started++) {
+            if (usb_worker_start(&workers[started], bodies[started], dev) != 0)
+                break;
+            usb_worker_set_wake(&workers[started], wake_usb, dev);
+        }
+    }
+    if (started == n_workers)
+        rc = core_run(dev);
+    else
+        LOG_ERR(CORE, "failed to start the USB function threads");
 
-    usb_worker_request_stop(&acm_rx);
-    usb_worker_request_stop(&acm_tx);
+    for (int i = 0; i < started; i++)
+        usb_worker_request_stop(&workers[i]);
     at_port_stop_output();
-    if (usb_worker_join(&acm_rx) != 0 || usb_worker_join(&acm_tx) != 0) {
-        LOG_ERR(CORE, "failed to join the ACM workers");
-        return 1;
+    for (int i = 0; i < started; i++) {
+        if (usb_worker_join(&workers[i]) != 0) {
+            LOG_ERR(CORE, "failed to join a USB function thread");
+            return 1;
+        }
     }
     at_port_shutdown();
     state_bridge_shutdown_default();

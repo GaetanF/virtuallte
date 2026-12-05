@@ -40,6 +40,17 @@ enum usb_profile {
 #define USB_INTF_ACM_CONTROL  2
 #define USB_INTF_ACM_DATA     3
 
+/* mbim-acm-audio only: UAC1, 8 kHz mono S16LE both ways (the 20 ms PCM
+ * frames of the voice engine), 1 ms isochronous packets. "OUT" is the host
+ * playing (call uplink), "IN" the host capturing (call downlink). */
+#define USB_INTF_AUDIO_CONTROL 4
+#define USB_INTF_AUDIO_OUT     5
+#define USB_INTF_AUDIO_IN      6
+#define USB_EP_AUDIO_OUT    0x07
+#define USB_EP_AUDIO_IN     0x88
+#define USB_AUDIO_RATE      8000
+#define USB_AUDIO_PKT_SAMPLES 8     /* per 1 ms packet */
+
 struct usb_identity {
     uint16_t vid;
     uint16_t pid;

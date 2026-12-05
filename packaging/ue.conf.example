@@ -63,6 +63,9 @@ transport=ims
 # endpoint (created at startup with its directories). audio_socket_mode is
 # its permission bits: 0660 by default, so the audio client (e.g. Cuttlefish)
 # must run with VirtualLTE's group; 0666 opens it to every local user.
+# With profile=mbim-acm-audio, call audio goes to the USB sound card instead
+# while no socket client is connected and the host streams; a connected
+# socket client always has priority.
 [voice]
 enabled=false
 # audio_socket=/run/virtuallte/ue1/audio.sock
@@ -70,8 +73,10 @@ enabled=false
 
 # USB device. backend: raw-gadget (default, Linux raw_gadget + a UDC such as
 # dummy_hcd) or usbip (built-in USB/IP server, no kernel module on this
-# host). profile: mbim-acm (default; "mbim" is an alias). vid/pid default to
-# the historical 2c7c:0800.
+# host). profile: mbim-acm (default; "mbim" is an alias) or mbim-acm-audio
+# (the same device plus a USB Audio Class 1 sound card, 8 kHz mono, carrying
+# the call audio; needs isochronous transfers, so backend=usbip). vid/pid
+# default to the historical 2c7c:0800.
 [usb]
 backend=raw-gadget
 profile=mbim-acm

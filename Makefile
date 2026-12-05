@@ -12,6 +12,7 @@ SRC := \
 	$(wildcard src/mbim_frontend/*.c) \
 	$(wildcard src/modem_state/*.c) \
 	$(wildcard src/state_bridge/*.c) \
+	$(wildcard src/uac/*.c) \
 	$(wildcard src/ue_engine/*.c) \
 	$(wildcard src/usb/*.c) \
 	$(wildcard src/voice/*.c) \
