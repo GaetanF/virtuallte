@@ -478,6 +478,12 @@ static void run_control(struct usb_dev *dev, const struct usb_event *ev)
 
     if (s.wLength < io.length)
         io.length = s.wLength;
+    if (io.length > sizeof(io.data)) {
+        LOG_WRN(EP0, "USB EP0 req=0x%02x data stage of %u bytes too long: STALL",
+                s.bRequest, io.length);
+        b->ops->ep0_stall(b);
+        return;
+    }
 
     if (s.bRequestType & USB_DIR_IN) {
         /*

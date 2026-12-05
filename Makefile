@@ -46,7 +46,7 @@ confdir        := $(sysconfdir)/virtuallte
 # IMS service sources plus the shared helpers they need outside src/ims_service.
 IMS_SRC := $(wildcard src/ims_service/*.c) src/common/sms_address.c src/voice/voice_audio.c
 
-TESTS := ims_ip_test ims_digest_test apn_context_test ue_rls_test mbim_ntb_test ue_nas_security_test ue_instance_config_test mbim_indications_test ue_nas_codec_test mbim_sms_store_test mbim_connect_test mbim_voice_test voice_audio_test ims_call_util_test ims_rpdata_test ims_sms_tracker_test ims_registration_test ims_media_test ue_radio_initial_test ims_shutdown_test ims_register_identity_test ims_sip_flow_test ims_call_flow_test ue_worker_test ue_autonomous_integration_test ep0_wakeup_test usb_worker_test pcap_writer_test usb_descriptors_test usb_dev_test
+TESTS := ims_ip_test ims_digest_test apn_context_test ue_rls_test mbim_ntb_test ue_nas_security_test ue_instance_config_test mbim_indications_test ue_nas_codec_test mbim_sms_store_test mbim_connect_test mbim_voice_test voice_audio_test ims_call_util_test ims_rpdata_test ims_sms_tracker_test ims_registration_test ims_media_test ue_radio_initial_test ims_shutdown_test ims_register_identity_test ims_sip_flow_test ims_call_flow_test ue_worker_test ue_autonomous_integration_test ep0_wakeup_test usb_worker_test pcap_writer_test usb_descriptors_test usb_dev_test usbip_engine_test
 TESTS += mbim_core_queues_test
 
 # --- PJSIP detection -------------------------------------------------------
@@ -227,6 +227,9 @@ tests/mbim_core_queues_test: tests/mbim_core_queues_test.c src/core.c src/state_
 USB_CORE_SRC := src/usb/usb_dev.c src/usb/usb_profile.c src/common/log.c
 
 tests/usb_descriptors_test: tests/usb_descriptors_test.c tests/usb_descriptors_golden.h $(USB_CORE_SRC) src/ep0/ep0_request.c
+	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
+
+tests/usbip_engine_test: tests/usbip_engine_test.c src/usb/usbip_engine.c src/usb/usbip_proto.c src/common/log.c
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
 
 tests/usb_dev_test: tests/usb_dev_test.c tests/usb_fake_backend.h $(USB_CORE_SRC)

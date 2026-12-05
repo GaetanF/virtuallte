@@ -111,6 +111,13 @@ struct ue_usb_config {
     uint16_t pid;
     char udc_driver[128];     /* Raw Gadget UDC, e.g. dummy_udc */
     char udc_device[128];     /* e.g. dummy_udc.0 */
+    /* [usbip] built-in server. listen defaults to the loopback: USB/IP has
+     * no authentication or encryption. auto_attach is used by the packaged
+     * systemd attach unit, not by the server. */
+    char usbip_listen[64];
+    uint16_t usbip_port;
+    char usbip_busid[32];
+    bool usbip_auto_attach;
 };
 
 struct ue_instance_config {

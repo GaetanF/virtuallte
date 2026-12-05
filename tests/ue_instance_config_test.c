@@ -190,10 +190,42 @@ static void test_voice(void)
     assert(ue_instance_config_validate(&cfg) != 0);
 }
 
+static void test_usb(void)
+{
+    struct ue_instance_config cfg;
+
+    /* Defaults: historical Raw Gadget setup; USB/IP on the loopback only. */
+    assert(ue_instance_config_set_defaults(&cfg) == 0);
+    assert(cfg.usb.backend == UE_USB_BACKEND_RAW_GADGET);
+    assert(!strcmp(cfg.usb.profile, "mbim-acm"));
+    assert(cfg.usb.vid == 0x2c7c && cfg.usb.pid == 0x0800);
+    assert(!strcmp(cfg.usb.usbip_listen, "127.0.0.1") && cfg.usb.usbip_port == 3240);
+    assert(!strcmp(cfg.usb.usbip_busid, "1-1") && !cfg.usb.usbip_auto_attach);
+
+    assert(load_snippet(&cfg, "[usb]\nbackend=usbip\nprofile=mbim\npid=0801\n"
+                              "[usbip]\nlisten=0.0.0.0\nport=3241\nbusid=2-3\n"
+                              "auto_attach=yes\n") == 0);
+    assert(cfg.usb.backend == UE_USB_BACKEND_USBIP && cfg.usb.pid == 0x0801);
+    assert(!strcmp(cfg.usb.usbip_listen, "0.0.0.0") && cfg.usb.usbip_port == 3241);
+    assert(!strcmp(cfg.usb.usbip_busid, "2-3") && cfg.usb.usbip_auto_attach);
+    assert(ue_instance_config_validate(&cfg) == 0);
+
+    assert(load_snippet(&cfg, "[usbip]\nport=0\n") != 0);
+    assert(load_snippet(&cfg, "[usbip]\nport=65536\n") != 0);
+    assert(load_snippet(&cfg, "[usbip]\nport=32a\n") != 0);
+    assert(load_snippet(&cfg, "[usbip]\nauto_attach=maybe\n") != 0);
+    assert(load_snippet(&cfg, "[usbip]\nbusid=1 1\n") == 0);
+    assert(ue_instance_config_validate(&cfg) != 0);
+    assert(load_snippet(&cfg, "[usb]\nprofile=mbim-only\n") == 0);
+    assert(ue_instance_config_validate(&cfg) != 0);
+    assert(load_snippet(&cfg, "[usb]\nbackend=usbredir\n") != 0);
+}
+
 int main(void)
 {
     test_defaults_and_finalize();
     test_load_file();
     test_voice();
+    test_usb();
     return 0;
 }

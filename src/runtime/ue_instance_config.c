@@ -121,6 +121,34 @@ static int parse_raw_gadget_key(struct ue_usb_config *usb, const char *key,
     return 0;
 }
 
+static int parse_usbip_key(struct ue_usb_config *usb, const char *key,
+                           const char *value)
+{
+    if (!strcasecmp(key, "listen"))
+        return copy_value(usb->usbip_listen, sizeof(usb->usbip_listen), value);
+    if (!strcasecmp(key, "port")) {
+        char *end;
+        unsigned long v;
+
+        errno = 0;
+        v = strtoul(value, &end, 10);
+        if (!*value || *end || errno || v == 0 || v > 65535)
+            return -1;
+        usb->usbip_port = (uint16_t)v;
+        return 0;
+    }
+    if (!strcasecmp(key, "busid"))
+        return copy_value(usb->usbip_busid, sizeof(usb->usbip_busid), value);
+    if (!strcasecmp(key, "auto_attach")) {
+        bool b;
+        if (parse_bool(value, &b) < 0)
+            return -1;
+        usb->usbip_auto_attach = b;
+        return 0;
+    }
+    return 0;
+}
+
 int ue_instance_config_load_file(struct ue_instance_config *cfg, const char *path)
 {
     FILE *f;
@@ -298,6 +326,11 @@ int ue_instance_config_load_file(struct ue_instance_config *cfg, const char *pat
                 fclose(f);
                 return -1;
             }
+        } else if (!strcasecmp(section, "usbip")) {
+            if (parse_usbip_key(&cfg->usb, key, value) < 0) {
+                fclose(f);
+                return -1;
+            }
         } else if (!strcasecmp(section, "raw_gadget") ||
                    !strcasecmp(section, "raw-gadget")) {
             if (parse_raw_gadget_key(&cfg->usb, key, value) < 0) {
@@ -376,6 +409,10 @@ int ue_instance_config_set_defaults(struct ue_instance_config *cfg)
     cfg->usb.pid = 0x0800;
     snprintf(cfg->usb.udc_driver, sizeof(cfg->usb.udc_driver), "%s", "dummy_udc");
     snprintf(cfg->usb.udc_device, sizeof(cfg->usb.udc_device), "%s", "dummy_udc.0");
+    snprintf(cfg->usb.usbip_listen, sizeof(cfg->usb.usbip_listen), "%s", "127.0.0.1");
+    cfg->usb.usbip_port = 3240;
+    snprintf(cfg->usb.usbip_busid, sizeof(cfg->usb.usbip_busid), "%s", "1-1");
+    cfg->usb.usbip_auto_attach = false;
 
     return 0;
 }
@@ -426,6 +463,13 @@ int ue_instance_config_validate(const struct ue_instance_config *cfg)
     if (strcasecmp(cfg->usb.profile, "mbim") &&
         strcasecmp(cfg->usb.profile, "mbim-acm") &&
         strcasecmp(cfg->usb.profile, "mbim-acm-audio"))
+        return -1;
+    /* busid: what `usbip attach -b` names, kept to sysfs-like characters. */
+    if (!cfg->usb.usbip_busid[0] ||
+        strspn(cfg->usb.usbip_busid, "0123456789abcdefghijklmnopqrstuvwxyz"
+                                     "ABCDEFGHIJKLMNOPQRSTUVWXYZ.-:_") !=
+            strlen(cfg->usb.usbip_busid) ||
+        !cfg->usb.usbip_listen[0])
         return -1;
     /* The USB serial is a string descriptor: printable ASCII only. */
     for (const char *c = cfg->device.serial; *c; c++)

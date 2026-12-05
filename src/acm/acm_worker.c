@@ -51,7 +51,12 @@ void *acm_worker(struct usb_worker *worker)
         {
             if (errno == EINTR || errno == EAGAIN)
                 continue;
-            LOG_ERR(ACM, "ACM read errno=%d", errno);
+            /* ESHUTDOWN: endpoint gone with the host (disconnect, reset,
+             * deconfiguration); it comes back on the next SET_CONFIGURATION. */
+            if (errno == ESHUTDOWN)
+                LOG_DBG(ACM, "ACM read: endpoint shut down");
+            else
+                LOG_ERR(ACM, "ACM read errno=%d", errno);
             usleep(100000);
             continue;
         }
@@ -71,7 +76,10 @@ void *acm_worker(struct usb_worker *worker)
         int wr = usb_dev_ep_write(dev, ep_in, resp, len, 0);
         if (wr < 0)
         {
-            LOG_ERR(ACM, "ACM write errno=%d", errno);
+            if (errno == ESHUTDOWN)
+                LOG_DBG(ACM, "ACM write: endpoint shut down");
+            else
+                LOG_ERR(ACM, "ACM write errno=%d", errno);
             usleep(100000);
             continue;
         }

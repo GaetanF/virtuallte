@@ -16,6 +16,7 @@
 #include "usb/usb_dev.h"
 #include "usb/usb_profile.h"
 #include "usb/usb_raw_gadget.h"
+#include "usb/usb_usbip.h"
 
 _Static_assert(ATOMIC_INT_LOCK_FREE == 2, "signal flag must be lock-free");
 atomic_int g_shutdown_requested;
@@ -172,7 +173,15 @@ int main(int argc, char **argv)
             LOG_ERR(CORE, "Raw Gadget backend unavailable on driver=%s device=%s: %s",
                     cfg.usb.udc_driver, cfg.usb.udc_device, strerror(errno));
     } else {
-        LOG_ERR(CORE, "USB backend not supported by this build");
+        struct usbip_server_config ucfg;
+        memset(&ucfg, 0, sizeof(ucfg));
+        snprintf(ucfg.listen, sizeof(ucfg.listen), "%s", cfg.usb.usbip_listen);
+        snprintf(ucfg.busid, sizeof(ucfg.busid), "%s", cfg.usb.usbip_busid);
+        ucfg.port = cfg.usb.usbip_port;
+        backend = usb_usbip_create(&ucfg, descriptors.set.device,
+                                   descriptors.set.config, descriptors.set.config_len);
+        if (!backend)
+            LOG_ERR(CORE, "USB/IP backend unavailable: %s", strerror(errno));
     }
     if (!backend)
         return 1;
