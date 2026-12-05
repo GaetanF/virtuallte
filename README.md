@@ -2,8 +2,8 @@
 
 VirtualLTE is a **userspace virtual 5G/LTE UE** (User Equipment). It speaks the
 UERANSIM **RLS** protocol toward a gNB over UDP and presents itself to the host
-operating system as a **USB CDC-MBIM modem** through the Linux **USB raw-gadget**
-interface. From the host's point of view it behaves like a real cellular modem
+operating system as a **USB CDC-MBIM modem**, either through the Linux **USB
+raw-gadget** interface or through its **built-in USB/IP server**. From the host's point of view it behaves like a real cellular modem
 (ModemManager, MikroTik RouterOS, etc.); from the network's point of view it is a
 standard 5G UE.
 
@@ -17,7 +17,13 @@ flow without any physical radio.
 - **User plane**: Ethernet/IP PDU data path over RLS, decoupled onto dedicated
   RX/TX threads so throughput and ping latency do not track the USB control loop.
 - **USB CDC-MBIM frontend**: device caps, registration/packet-service state,
-  connect, IP configuration and SMS service over the raw-gadget UDC.
+  connect, IP configuration, SMS and voice services.
+- **AT port** (CDC-ACM): a V.250 / TS 27.007 / TS 27.005 command interpreter
+  over the same modem state as MBIM (identity, SIM, radio, registration, PDP
+  contexts, SMS in PDU and text mode, calls, unsolicited codes). Commands it
+  does not implement answer `ERROR`.
+- **USB Audio** (optional `mbim-acm-audio` profile): a UAC1 sound card,
+  8 kHz mono, carrying the call audio when no PCM socket client is connected.
 - **SMS over IMS** (userspace, no extra network interface): a dedicated IMS PDU
   session, SIP `REGISTER` with AKA/MD5 digest, and SMS as SIP `MESSAGE`
   (`application/vnd.3gpp.sms`) carrying 3GPP RP-DATA. Both **mobile-originated**
@@ -25,8 +31,12 @@ flow without any physical radio.
 
 ## Requirements
 
-- Linux with the **`raw_gadget`** kernel module (and a UDC such as the one
-  provided by **`dummy_hcd`** for a fully virtual setup).
+- One USB backend:
+  - **Raw Gadget** (default, Linux only): the `raw_gadget` kernel module and a
+    UDC, e.g. the one of `dummy_hcd` for a fully virtual setup;
+  - **USB/IP** (Linux or macOS): no USB kernel module on the VirtualLTE host;
+    the host that uses the modem runs the standard Linux USB/IP client
+    (`usbip`, `vhci_hcd`). Needed for the audio profile (isochronous).
 - A reachable gNB (UERANSIM-compatible RLS endpoint) and a 5G core (e.g. Open5GS).
 - SMS over IMS additionally needs an IMS core: an `ims` DNN provisioned in the
   SMF with a **P-CSCF** address, and a reachable P-CSCF / IP-SM-GW.
@@ -45,9 +55,9 @@ make check                 # unit and integration tests
 ```
 
 The Makefile picks up `third_party/pjproject` automatically (any other
-`libpjproject` visible to `pkg-config` also works). The product is Linux-only
-(it includes `<linux/usb/raw_gadget.h>`); on macOS, `brew install pjproject`
-is enough to run `make check`.
+`libpjproject` visible to `pkg-config` also works). On macOS
+(`brew install pjproject`) the same binary builds with the USB/IP backend
+only, and `make check` runs.
 
 ## Debian package
 
@@ -60,7 +70,11 @@ The package installs:
 
 - `/usr/sbin/virtuallte` — the executable.
 - `/lib/systemd/system/virtuallte@.service` — a systemd template, one unit per UE.
-- `/usr/lib/modules-load.d/virtuallte.conf` — loads `raw_gadget` and `dummy_hcd` at boot.
+- `/lib/systemd/system/virtuallte-gadget@.service` — loads `raw_gadget` (and
+  `dummy_hcd` for `driver=dummy_udc`) before a **Raw Gadget** instance only.
+- `/lib/systemd/system/virtuallte-attach@.service` — attaches a **USB/IP**
+  instance to the local `vhci_hcd` when its config sets `auto_attach=true`.
+- `/usr/libexec/virtuallte/usb-setup` — the helper behind both.
 - `/etc/modprobe.d/virtuallte.conf.example` — an **inert** CDC-driver blacklist (see below).
 - `/etc/virtuallte/ue1.conf.example` — a sample configuration.
 
@@ -96,9 +110,32 @@ Run several UEs by creating more config files (`ue2.conf`, …) and enabling
 ### Manually
 
 ```sh
+# Raw Gadget backend
 sudo modprobe raw_gadget dummy_hcd
-sudo ./virtual-mbim --config /etc/virtuallte/ue1.conf
+sudo ./virtuallte --config /etc/virtuallte/ue1.conf
+
+# USB/IP backend ([usb] backend=usbip): no root needed for the server
+./virtuallte --config ue1.conf
+sudo modprobe vhci-hcd                          # on the host using the modem
+sudo usbip attach -r <server> -b 1-1            # [usbip] busid
 ```
+
+### USB backends and profiles
+
+`[usb] backend` selects the transport, `[usb] profile` the composition; any
+profile works with any backend that can carry it:
+
+| profile | interfaces | backend |
+|---|---|---|
+| `mbim-acm` (default, alias `mbim`) | 0-1 MBIM, 2-3 CDC-ACM AT port; byte-identical to the historical device | both |
+| `mbim-acm-audio` | the same, plus 4-6 USB Audio Class 1 | USB/IP (isochronous) |
+
+Both use 2c7c:0800 by default (`[usb] vid`/`pid` change it). The USB/IP
+server listens on `127.0.0.1:3240` by default; set `[usbip] listen` to serve
+other hosts (USB/IP has no authentication: use a trusted network). The call
+audio goes to a connected PCM socket client first (`[voice] audio_socket`,
+the Cuttlefish contract), otherwise to the USB sound card while the host
+streams.
 
 ## Configuration
 

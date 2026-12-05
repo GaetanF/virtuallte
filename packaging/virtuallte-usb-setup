@@ -1,12 +1,14 @@
 #!/bin/sh
-# Attach / detach a VirtualLTE instance served by the built-in USB/IP server
-# to this host's vhci_hcd. Driven by virtuallte-attach@.service; reads the
-# instance's [usb] backend and [usbip] listen, port, busid, auto_attach.
+# Host-side USB setup of a VirtualLTE instance, by backend: kernel modules
+# only for Raw Gadget (virtuallte-gadget@.service), local vhci_hcd attach /
+# detach only for a USB/IP instance that asks for it
+# (virtuallte-attach@.service). A USB/IP server needs no USB kernel module.
 #
-#   virtuallte-usbip-attach check|attach|detach <instance>
+#   usb-setup gadget-check|gadget-load <instance>
+#   usb-setup check|attach|detach <instance>
 #
-# check exits 0 only for backend=usbip with auto_attach enabled, so the unit
-# is skipped (not failed) everywhere else.
+# The *check actions exit 0 only when the instance needs the step, so the
+# unit is skipped (not failed) everywhere else.
 set -eu
 
 action=${1:-}
@@ -14,7 +16,7 @@ instance=${2:-}
 conf=${VIRTUALLTE_CONFDIR:-/etc/virtuallte}/$instance.conf
 
 case "$instance" in
-    ''|*/*|.*) echo "usage: $0 check|attach|detach <instance>" >&2; exit 2 ;;
+    ''|*/*|.*) echo "usage: $0 gadget-check|gadget-load|check|attach|detach <instance>" >&2; exit 2 ;;
 esac
 [ -r "$conf" ] || { echo "$conf: not readable" >&2; exit 2; }
 
@@ -35,7 +37,8 @@ ini_get() {
         END { print v }' "$conf"
 }
 
-backend=$(ini_get usb backend raw-gadget)
+backend=$(ini_get usb backend raw-gadget | tr 'A-Z_' 'a-z-')
+udc=$(ini_get raw_gadget driver dummy_udc)
 auto=$(ini_get usbip auto_attach false)
 listen=$(ini_get usbip listen 127.0.0.1)
 port=$(ini_get usbip port 3240)
@@ -56,6 +59,15 @@ attached_port() {
 }
 
 case "$action" in
+gadget-check)
+    [ "$backend" = raw-gadget ]
+    ;;
+gadget-load)
+    modprobe raw_gadget
+    # The fully virtual setup: dummy_hcd provides the dummy_udc UDC. A real
+    # UDC (driver=<hardware UDC>) needs nothing more.
+    [ "$udc" != dummy_udc ] || modprobe dummy_hcd
+    ;;
 check)
     [ "$backend" = usbip ] || exit 1
     case "$(echo "$auto" | tr 'A-Z' 'a-z')" in
@@ -79,7 +91,7 @@ detach)
     [ -z "$p" ] || usbip detach -p "$p"
     ;;
 *)
-    echo "usage: $0 check|attach|detach <instance>" >&2
+    echo "usage: $0 gadget-check|gadget-load|check|attach|detach <instance>" >&2
     exit 2
     ;;
 esac

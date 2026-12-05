@@ -39,7 +39,6 @@ prefix         ?= /usr
 sbindir        ?= $(prefix)/sbin
 sysconfdir     ?= /etc
 unitdir        ?= /lib/systemd/system
-modulesloaddir ?= $(prefix)/lib/modules-load.d
 modprobedir    ?= $(sysconfdir)/modprobe.d
 libexecdir     ?= $(prefix)/libexec
 confdir        := $(sysconfdir)/virtuallte
@@ -122,10 +121,10 @@ install: $(TARGET)
 		$(DESTDIR)$(unitdir)/virtuallte@.service
 	install -D -m 0644 packaging/virtuallte-attach@.service \
 		$(DESTDIR)$(unitdir)/virtuallte-attach@.service
-	install -D -m 0755 packaging/virtuallte-usbip-attach \
-		$(DESTDIR)$(libexecdir)/virtuallte/usbip-attach
-	install -D -m 0644 packaging/virtuallte.modules-load.conf \
-		$(DESTDIR)$(modulesloaddir)/virtuallte.conf
+	install -D -m 0644 packaging/virtuallte-gadget@.service \
+		$(DESTDIR)$(unitdir)/virtuallte-gadget@.service
+	install -D -m 0755 packaging/virtuallte-usb-setup \
+		$(DESTDIR)$(libexecdir)/virtuallte/usb-setup
 	# Shipped DISABLED: modprobe.d only loads *.conf, so the .example suffix
 	# keeps the CDC-driver blacklist inert until the admin renames it.
 	install -D -m 0644 packaging/virtuallte.blacklist.conf \

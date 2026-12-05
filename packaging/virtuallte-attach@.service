@@ -10,9 +10,9 @@ After=virtuallte@%i.service
 [Service]
 Type=oneshot
 RemainAfterExit=yes
-ExecCondition=/usr/libexec/virtuallte/usbip-attach check %i
-ExecStart=/usr/libexec/virtuallte/usbip-attach attach %i
-ExecStop=/usr/libexec/virtuallte/usbip-attach detach %i
+ExecCondition=/usr/libexec/virtuallte/usb-setup check %i
+ExecStart=/usr/libexec/virtuallte/usb-setup attach %i
+ExecStop=/usr/libexec/virtuallte/usb-setup detach %i
 
 # --- Privilege separation ---
 # The USB/IP server (virtuallte@%i) does not attach anything itself. This

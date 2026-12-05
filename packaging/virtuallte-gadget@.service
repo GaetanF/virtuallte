@@ -1,0 +1,29 @@
+[Unit]
+Description=Kernel modules for VirtualLTE Raw Gadget instance %i
+Documentation=file:/usr/share/doc/virtuallte/README.md
+# Pulled in by virtuallte@%i.service; skipped unless /etc/virtuallte/%i.conf
+# says [usb] backend=raw-gadget (the default). Loads raw_gadget, and
+# dummy_hcd for the fully virtual dummy_udc. USB/IP instances load nothing.
+Before=virtuallte@%i.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecCondition=/usr/libexec/virtuallte/usb-setup gadget-check %i
+ExecStart=/usr/libexec/virtuallte/usb-setup gadget-load %i
+
+# --- Privilege separation ---
+# The UE (virtuallte@%i) loads no module itself.
+CapabilityBoundingSet=CAP_SYS_MODULE
+NoNewPrivileges=yes
+ProtectSystem=full
+ProtectHome=yes
+PrivateTmp=yes
+PrivateNetwork=yes
+ProtectControlGroups=yes
+ProtectKernelLogs=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+RestrictAddressFamilies=AF_UNIX AF_NETLINK
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
