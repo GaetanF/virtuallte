@@ -216,6 +216,17 @@ int ue_instance_config_load_file(struct ue_instance_config *cfg, const char *pat
                     return -1;
                 }
                 memcpy(cfg->voice.audio_socket, value, strlen(value) + 1);
+            } else if (!strcasecmp(key, "audio_socket_mode")) {
+                /* Octal permission bits, e.g. 0660 or 660. */
+                unsigned long m;
+
+                if (!*value || strspn(value, "01234567") != strlen(value) ||
+                    strlen(value) > 4) {
+                    fclose(f);
+                    return -1;
+                }
+                m = strtoul(value, NULL, 8);
+                cfg->voice.audio_socket_mode = (unsigned)m;
             }
         } else if (!strcasecmp(section, "pcap")) {
             if (!strcasecmp(key, "enabled")) {
@@ -282,6 +293,7 @@ int ue_instance_config_set_defaults(struct ue_instance_config *cfg)
     /* Voice is opt-in: hosts that only know data/SMS see no change. */
     cfg->voice.enabled = false;
     cfg->voice.audio_socket[0] = '\0';
+    cfg->voice.audio_socket_mode = UE_VOICE_SOCKET_MODE_DEFAULT;
 
     /* Capture is opt-in: opening a file on every start would surprise users. */
     cfg->pcap.enabled = false;
@@ -334,6 +346,10 @@ int ue_instance_config_validate(const struct ue_instance_config *cfg)
     if (cfg->voice.enabled && !cfg->ims.enabled)
         return -1;
     if (cfg->voice.audio_socket[0] && cfg->voice.audio_socket[0] != '/')
+        return -1;
+    /* Permission bits only, and the owner (VirtualLTE) keeps read/write. */
+    if ((cfg->voice.audio_socket_mode & ~0777u) ||
+        (cfg->voice.audio_socket_mode & 0600u) != 0600u)
         return -1;
 
     return 0;

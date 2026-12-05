@@ -243,7 +243,8 @@ static int ensure_parent_dir(const char *path)
     return -errno;
 }
 
-int voice_audio_server_start(const char *path, struct voice_audio_server **out)
+int voice_audio_server_start(const char *path, unsigned mode,
+                             struct voice_audio_server **out)
 {
     struct voice_audio_server *srv;
     struct sockaddr_un addr;
@@ -275,7 +276,7 @@ int voice_audio_server_start(const char *path, struct voice_audio_server **out)
     snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", path);
     (void)unlink(path);                        /* stale socket of a restart */
     if (bind(srv->listen_fd, (struct sockaddr *)&addr, sizeof(addr)) < 0 ||
-        chmod(path, 0666) < 0 || listen(srv->listen_fd, 2) < 0 ||
+        chmod(path, (mode_t)(mode & 0777u)) < 0 || listen(srv->listen_fd, 2) < 0 ||
         pipe(srv->wake) < 0) {
         rc = -errno;
         goto fail;

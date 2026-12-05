@@ -41,7 +41,8 @@ int ims_voice_init(struct ims_service *svc, const struct ue_instance_config *cfg
         return 0;
     }
     /* The contract wants the socket to exist before the frontend starts. */
-    rc = voice_audio_server_start(v->audio_socket, &v->audio);
+    rc = voice_audio_server_start(v->audio_socket, cfg->voice.audio_socket_mode,
+                                  &v->audio);
     if (rc != 0)
         LOG_ERR(IMS, "voice audio socket unavailable (%d): calls have no audio", rc);
     return 0;

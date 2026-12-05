@@ -73,10 +73,15 @@ struct ue_sms_config {
  * SMS only and the MBIM voice service is not announced, so existing hosts see
  * exactly the same device. audio_socket is the SOCK_SEQPACKET PCM endpoint of
  * the Cuttlefish voice contract; empty means calls run without host audio.
+ * audio_socket_mode is its permission bits (default 0660: owner and group;
+ * the frontend user must share the group, or use 0666).
  */
+#define UE_VOICE_SOCKET_MODE_DEFAULT 0660u
+
 struct ue_voice_config {
     bool enabled;
     char audio_socket[108];   /* sizeof(sockaddr_un.sun_path) */
+    unsigned audio_socket_mode;
 };
 
 /*

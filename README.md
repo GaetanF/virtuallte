@@ -114,7 +114,7 @@ Key sections:
 | `[backend]`        | `mode=real`.                                                  |
 | `[ims]`            | `enabled` — enable IMS (SMS, voice); `realm`/`impi`/`impu` overrides. |
 | `[sms]`            | `enabled`, `transport` (`ims`), `sca` (default SMSC address), `smsc_psi`. |
-| `[voice]`          | `enabled` — IMS voice (MMTel); `audio_socket` — PCM socket path. See [docs/ims-voice.md](docs/ims-voice.md). |
+| `[voice]`          | `enabled` — IMS voice (MMTel); `audio_socket` — PCM socket path, `audio_socket_mode` (default `0660`). See [docs/ims-voice.md](docs/ims-voice.md). |
 | `[logging]`        | global `level`; `[logging.domains]` for per-domain levels.    |
 
 Log domains include `mbim`, `ran`, `mm`, `sm`, `up`, `rrc`, `nas`, `ims`.

@@ -16,17 +16,31 @@ Voice is **off by default**. With `[voice] enabled=false`, nothing changes:
 ## Configuration
 
 ```ini
+; voice needs IMS
 [ims]
-enabled=true          # voice needs IMS
+enabled=true
 
 [voice]
 enabled=true
-audio_socket=/run/virtuallte/ue1/audio.sock   # optional, absolute path
+; optional, absolute path
+audio_socket=/run/virtuallte/ue1/audio.sock
+; optional, default 0660
+audio_socket_mode=0660
 ```
 
-The socket is created at startup, with every missing directory, and set to
-mode 0666. Give each instance its own directory. Without `audio_socket`,
-calls still run, but nobody hears them.
+Comments must sit on their own line (`;` or `#`): the loader does not strip
+trailing comments.
+
+The socket is created at startup, with every missing directory (0755).
+Give each instance its own directory. Without `audio_socket`, calls still
+run, but nobody hears them.
+
+`audio_socket_mode` sets the socket permission bits (octal, default `0660`).
+The client must be able to write to the socket: run it as VirtualLTE's user
+or group, or use `0666` to allow any local user. The owner always keeps
+read/write; other values fail config validation. Note: the Cuttlefish
+contract text says "0666"; with the 0660 default, give the Cuttlefish user
+VirtualLTE's group, or set `0666` explicitly.
 
 ## Signalling
 

@@ -60,10 +60,13 @@ transport=ims
 # IMS voice (MMTel, G.711 A-law/u-law). Off by default: nothing changes for
 # existing MBIM hosts. When on, REGISTER advertises MMTel and the VirtualLTE
 # voice MBIM service is announced. audio_socket is the SOCK_SEQPACKET PCM
-# endpoint (created at startup, mode 0666, in its own directory).
+# endpoint (created at startup with its directories). audio_socket_mode is
+# its permission bits: 0660 by default, so the audio client (e.g. Cuttlefish)
+# must run with VirtualLTE's group; 0666 opens it to every local user.
 [voice]
 enabled=false
 # audio_socket=/run/virtuallte/ue1/audio.sock
+# audio_socket_mode=0660
 
 # Optional capture of the internal IMS user plane (raw IP on the IMS PDU
 # session) as a libpcap file, for inspecting SIP/RTP with Wireshark/tcpdump.

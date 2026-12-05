@@ -136,9 +136,64 @@ static void test_load_file(void)
     assert(ue_instance_config_validate(&cfg) != 0);
 }
 
+static int load_snippet(struct ue_instance_config *cfg, const char *text)
+{
+    char path[] = "/tmp/virtuallte-voice-test-XXXXXX";
+    int fd = mkstemp(path), rc;
+    FILE *f;
+
+    assert(fd >= 0);
+    f = fdopen(fd, "w");
+    assert(f);
+    fputs(text, f);
+    fclose(f);
+    assert(ue_instance_config_set_defaults(cfg) == 0);
+    rc = ue_instance_config_load_file(cfg, path);
+    unlink(path);
+    return rc;
+}
+
+static void test_voice(void)
+{
+    struct ue_instance_config cfg;
+
+    /* Defaults: off, no socket, 0660. */
+    assert(ue_instance_config_set_defaults(&cfg) == 0);
+    assert(!cfg.voice.enabled && !cfg.voice.audio_socket[0]);
+    assert(cfg.voice.audio_socket_mode == 0660);
+
+    assert(load_snippet(&cfg, "[ims]\nenabled=true\n[voice]\nenabled=true\n"
+                              "audio_socket=/run/vlte/ue1/audio.sock\n"
+                              "audio_socket_mode=0666\n") == 0);
+    assert(cfg.voice.enabled && !strcmp(cfg.voice.audio_socket,
+                                        "/run/vlte/ue1/audio.sock"));
+    assert(cfg.voice.audio_socket_mode == 0666);
+    assert(ue_instance_config_validate(&cfg) == 0);
+    assert(load_snippet(&cfg, "[voice]\naudio_socket_mode=600\n") == 0 &&
+           cfg.voice.audio_socket_mode == 0600);
+    assert(ue_instance_config_validate(&cfg) == 0);
+
+    /* Not octal, too long, empty: rejected at load. */
+    assert(load_snippet(&cfg, "[voice]\naudio_socket_mode=0668\n") != 0);
+    assert(load_snippet(&cfg, "[voice]\naudio_socket_mode=rw\n") != 0);
+    assert(load_snippet(&cfg, "[voice]\naudio_socket_mode=00660\n") != 0);
+    assert(load_snippet(&cfg, "[voice]\naudio_socket_mode=\n") != 0);
+    /* Owner must keep rw; no special bits. */
+    assert(load_snippet(&cfg, "[voice]\naudio_socket_mode=0066\n") == 0);
+    assert(ue_instance_config_validate(&cfg) != 0);
+    assert(load_snippet(&cfg, "[voice]\naudio_socket_mode=4660\n") == 0);
+    assert(ue_instance_config_validate(&cfg) != 0);
+    /* Relative socket path, voice without IMS: invalid. */
+    assert(load_snippet(&cfg, "[ims]\nenabled=true\n[voice]\naudio_socket=a.sock\n") == 0);
+    assert(ue_instance_config_validate(&cfg) != 0);
+    assert(load_snippet(&cfg, "[ims]\nenabled=false\n[voice]\nenabled=true\n") == 0);
+    assert(ue_instance_config_validate(&cfg) != 0);
+}
+
 int main(void)
 {
     test_defaults_and_finalize();
     test_load_file();
+    test_voice();
     return 0;
 }

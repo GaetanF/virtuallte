@@ -113,10 +113,19 @@ static void test_server(void)
     assert(mkdtemp(dir));
     /* The dedicated directory (and its parents) is created if missing. */
     snprintf(path, sizeof(path), "%s/run/cvd-1/audio.sock", dir);
-    assert(voice_audio_server_start("relative.sock", &srv) < 0);
-    assert(voice_audio_server_start(path, &srv) == 0);
+    assert(voice_audio_server_start("relative.sock", 0660, &srv) < 0);
+    /* Configured permission bits, applied as given (umask does not apply). */
+    {
+        mode_t old = umask(077);
+        assert(voice_audio_server_start(path, 0600, &srv) == 0);
+        umask(old);
+    }
     assert(stat(path, &st) == 0 && S_ISSOCK(st.st_mode) &&
-           (st.st_mode & 0777) == 0666);
+           (st.st_mode & 0777) == 0600);
+    voice_audio_server_stop(srv);
+    assert(stat(path, &st) != 0);
+    assert(voice_audio_server_start(path, 0660, &srv) == 0);
+    assert(stat(path, &st) == 0 && (st.st_mode & 0777) == 0660);
 
     /* Media up before any client: START arrives on connect. */
     voice_audio_media_start(srv, 5);
