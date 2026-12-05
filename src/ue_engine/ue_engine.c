@@ -1,6 +1,8 @@
 #include "ue_engine.h"
 
+#include <errno.h>
 #include <string.h>
+#include <strings.h>
 #include <stdlib.h>
 #include <stdio.h>
 
@@ -1318,8 +1320,10 @@ static int engine_real_tick(struct ue_context *ctx, uint64_t now_ms)
         }
     }
 
-    /* 4. If MM registered and no SM session, auto-connect (like sim path) */
-    if (ctx->mm.state == UE_MM_REGISTERED_HOME &&
+    /* 4. If MM registered and no SM session, auto-connect while the host
+     *    wants data (ue_engine_request_disconnect clears the intent). */
+    if (ctx->data_wanted &&
+        ctx->mm.state == UE_MM_REGISTERED_HOME &&
         ctx->sm.state == UE_SM_INACTIVE &&
         !ctx->sm.connect_requested &&
         !ctx->sm.disconnect_requested) {
@@ -1676,6 +1680,12 @@ int ue_engine_request_connect(struct ue_engine *engine, const char *dnn)
     if (!engine)
         return -1;
 
+    /* One data session: never relabel a live/pending one with another DNN. */
+    if (dnn && dnn[0] && engine->ctx.sm.state != UE_SM_INACTIVE &&
+        strcasecmp(dnn, engine->ctx.sm.active_dnn) != 0)
+        return -EBUSY;
+
+    engine->ctx.data_wanted = true;
     before = engine->ctx.sm.state;
     proc_before = engine->ctx.sm.procedure;
     step_before = engine->ctx.sm.proc_step;
@@ -1698,6 +1708,7 @@ int ue_engine_request_disconnect(struct ue_engine *engine)
     if (!engine)
         return -1;
 
+    engine->ctx.data_wanted = false;
     before = engine->ctx.sm.state;
     proc_before = engine->ctx.sm.procedure;
     step_before = engine->ctx.sm.proc_step;

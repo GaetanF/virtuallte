@@ -26,5 +26,8 @@ bool core_debug_use_static_ep0_in_buf(void);
  * when nothing is pending.
  */
 void core_abandon_deferred_sms_send(const char *reason);
+/* The host session is gone: drop every deferred command (SMS_SEND and
+ * CONNECT) and the host's CONNECT SessionId binding. */
+void core_abandon_deferred_commands(const char *reason);
 
 #endif

@@ -86,8 +86,8 @@ static void bridge_execute_commands(struct state_bridge *b)
             cmd->result = ue_engine_request_connect(&b->engine, cmd->apn);
             break;
         case BRIDGE_DISCONNECT:
-            (void)ue_engine_request_disconnect(&b->engine);
-            cmd->result = ue_engine_set_radio(&b->engine, false);
+            /* Data only: the radio, the registration and the IMS PDU stay. */
+            cmd->result = ue_engine_request_disconnect(&b->engine);
             break;
         }
         cmd->done = true;
@@ -441,9 +441,16 @@ int state_bridge_init_default(void)
 
 int state_bridge_init_default_with_config(const struct ue_instance_config *cfg)
 {
+    int rc;
+
     if (g_default_bridge)
         return 0;
-    return state_bridge_init_with_config(&g_default_bridge, cfg);
+    rc = state_bridge_init_with_config(&g_default_bridge, cfg);
+    /* Static modem configuration seen by the MBIM frontend. */
+    if (rc == 0 && cfg)
+        snprintf(g_modem_state.sms_sca, sizeof(g_modem_state.sms_sca), "%s",
+                 cfg->sms.sca);
+    return rc;
 }
 
 void state_bridge_shutdown_default(void)
@@ -483,7 +490,26 @@ int state_bridge_poll(void)
     g_modem_state.packet_attached = (snap->sm_state == UE_SM_ACTIVE);
     g_modem_state.serving_connected = g_modem_state.registered_home;
     g_modem_state.connect_activated = (snap->sm_state == UE_SM_ACTIVE);
-    g_modem_state.connect_session_id = snap->session_id;
+    switch (snap->sm_state) {
+    case UE_SM_ESTABLISHING:
+        g_modem_state.data_state = MODEM_DATA_ACTIVATING;
+        break;
+    case UE_SM_ACTIVE:
+        g_modem_state.data_state = MODEM_DATA_ACTIVE;
+        break;
+    case UE_SM_RELEASING:
+        g_modem_state.data_state = MODEM_DATA_DEACTIVATING;
+        break;
+    case UE_SM_INACTIVE:
+    default:
+        g_modem_state.data_state = MODEM_DATA_INACTIVE;
+        break;
+    }
+    g_modem_state.data_attempt = snap->sm_establishment_attempt_id;
+    g_modem_state.data_rejected =
+        snap->sm_state == UE_SM_INACTIVE &&
+        snap->sm_last_cause == UE_SM_CAUSE_ESTABLISH_REJECTED;
+    g_modem_state.data_nw_error = snap->sm_last_reject_cause_code;
 
     snprintf(g_modem_state.identity.imsi, sizeof(g_modem_state.identity.imsi), "%s", snap->imsi);
     snprintf(g_modem_state.identity.iccid, sizeof(g_modem_state.identity.iccid), "%s", snap->iccid);

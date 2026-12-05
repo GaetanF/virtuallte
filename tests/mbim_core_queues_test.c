@@ -524,6 +524,87 @@ static void test_deferred_sms_send_lifecycle(void)
     assert(state_bridge_poll_sms_result(ref, &done, &result) == -1);
 }
 
+static void arm_deferred_connect(uint32_t tid, uint32_t session_id,
+                                 bool activate, uint64_t deadline_ms)
+{
+    memset(g_core_ctx.connect_header, 0, sizeof(g_core_ctx.connect_header));
+    put_le32(&g_core_ctx.connect_header[0], MBIM_COMMAND_MSG);
+    put_le32(&g_core_ctx.connect_header[8], tid);
+    memcpy(&g_core_ctx.connect_header[20], UUID_BASIC_CONNECT, 16);
+    put_le32(&g_core_ctx.connect_header[36], MBIM_CID_CONNECT);
+    g_core_ctx.connect_pending = true;
+    g_core_ctx.connect_activate = activate;
+    g_core_ctx.connect_session_id = session_id;
+    g_core_ctx.connect_start_attempt = g_modem_state.data_attempt;
+    g_core_ctx.connect_deadline_ms = deadline_ms;
+}
+
+static void assert_connect_done(uint32_t tid, uint32_t status,
+                                uint32_t session_id, uint32_t act_state)
+{
+    uint8_t output[4096];
+
+    assert(mbim_resp_dequeue(output) == 48 + MBIM_CONNECT_INFO_LEN);
+    assert(get_le32(output) == MBIM_COMMAND_DONE);
+    assert(get_le32(output + 8) == tid);
+    assert(get_le32(output + 36) == MBIM_CID_CONNECT);
+    assert(get_le32(output + 40) == status);
+    assert(get_le32(output + 48) == session_id);
+    assert(get_le32(output + 52) == act_state);
+    drain_responses();
+}
+
+/* Deferred CONNECT: answered on the real data PDU outcome, not on request.
+ * g_modem_state is driven directly (core_complete_deferred_connect reads it
+ * after state_bridge_poll in the real tick). */
+static void test_deferred_connect(void)
+{
+    struct modem_state saved = g_modem_state;
+
+    drain_responses();
+
+    /* Activation completes once the session is ACTIVE. */
+    g_modem_state.data_state = MODEM_DATA_ACTIVATING;
+    arm_deferred_connect(60, 2, true, test_now_ms() + 60000);
+    core_complete_deferred_connect();
+    assert(g_core_ctx.connect_pending && mbim_resp_queue_empty());
+    g_modem_state.data_state = MODEM_DATA_ACTIVE;
+    core_complete_deferred_connect();
+    assert(!g_core_ctx.connect_pending);
+    assert_connect_done(60, MBIM_STATUS_SUCCESS, 2,
+                        MBIM_ACTIVATION_STATE_ACTIVATED);
+
+    /* Deadline: failure, and the host binding is dropped. */
+    g_modem_state.data_state = MODEM_DATA_ACTIVATING;
+    g_modem_state.connect_session_bound = true;
+    arm_deferred_connect(61, 2, true, test_now_ms() - 1);
+    core_complete_deferred_connect();
+    assert(!g_core_ctx.connect_pending && !g_modem_state.connect_session_bound);
+    assert_connect_done(61, MBIM_STATUS_FAILURE, 2,
+                        MBIM_ACTIVATION_STATE_ACTIVATING);
+
+    /* Deactivation completes once INACTIVE. */
+    g_modem_state.data_state = MODEM_DATA_DEACTIVATING;
+    arm_deferred_connect(62, 0, false, test_now_ms() + 60000);
+    core_complete_deferred_connect();
+    assert(g_core_ctx.connect_pending);
+    g_modem_state.data_state = MODEM_DATA_INACTIVE;
+    core_complete_deferred_connect();
+    assert_connect_done(62, MBIM_STATUS_SUCCESS, 0,
+                        MBIM_ACTIVATION_STATE_DEACTIVATED);
+
+    /* A dead host session drops the answer. */
+    g_modem_state.data_state = MODEM_DATA_ACTIVATING;
+    arm_deferred_connect(63, 0, true, test_now_ms() + 60000);
+    g_modem_state.connect_session_bound = true;
+    core_abandon_deferred_commands("USB reset");
+    assert(!g_core_ctx.connect_pending && mbim_resp_queue_empty());
+    /* The next host session may use any SessionId. */
+    assert(!g_modem_state.connect_session_bound);
+
+    g_modem_state = saved;
+}
+
 int main(void)
 {
     modem_state_init_defaults(&g_modem_state);
@@ -536,6 +617,7 @@ int main(void)
     test_order_and_saturation();
     test_sms_when_queue_fills();
     test_deferred_sms_send_lifecycle();
+    test_deferred_connect();
     test_init_failure();
     state_bridge_shutdown_default();
     return 0;

@@ -97,6 +97,28 @@ uint32_t mbim_wire_write_utf16le(uint8_t *dst, const char *src)
     return len * 2;
 }
 
+int mbim_wire_read_ascii(const uint8_t *base, uint32_t base_len,
+                         uint32_t offset, uint32_t size, char *out, size_t cap)
+{
+    if (!out || cap == 0)
+        return -1;
+    out[0] = '\0';
+    if (size == 0)
+        return 0;
+    if (!base || (size & 1u) || (uint64_t)offset + size > base_len ||
+        size / 2 >= cap)
+        return -1;
+    for (uint32_t i = 0; i < size / 2; i++) {
+        uint16_t c = (uint16_t)(base[offset + 2 * i] |
+                                (base[offset + 2 * i + 1] << 8));
+        if (c < 0x20 || c > 0x7e)
+            return -1;
+        out[i] = (char)c;
+    }
+    out[size / 2] = '\0';
+    return 0;
+}
+
 bool mbim_wire_append_string(struct mbim_wire_builder *b, const char *ascii,
                              struct mbim_string *out)
 {

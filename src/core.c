@@ -14,6 +14,7 @@
 
 #include "core.h"
 #include "common/utils.h"
+#include "mbim_frontend/mbim_connect.h"
 #include "mbim_frontend/mbim_indications.h"
 #include "mbim_frontend/mbim_handlers.h"
 #include "mbim_frontend/mbim_protocol.h"
@@ -57,6 +58,13 @@ struct core_runtime_context {
     uint32_t sms_send_ref;
     uint64_t sms_send_deadline_ms;
     uint8_t sms_send_header[48];
+    /* Deferred CONNECT (see mbim_connect.h). */
+    bool connect_pending;
+    bool connect_activate;
+    uint32_t connect_session_id;
+    uint32_t connect_start_attempt;
+    uint64_t connect_deadline_ms;
+    uint8_t connect_header[48];
     bool notif_pending;
     bool notif_armed;
     bool ep0_get_in_progress;
@@ -187,16 +195,16 @@ static void bridge_request_register_cb(void *user)
     state_bridge_request_register();
 }
 
-static void bridge_request_connect_cb(void *user, const char *apn)
+static int bridge_request_connect_cb(void *user, const char *apn)
 {
     (void)user;
-    state_bridge_request_connect(apn);
+    return state_bridge_request_connect(apn);
 }
 
-static void bridge_request_disconnect_cb(void *user)
+static int bridge_request_disconnect_cb(void *user)
 {
     (void)user;
-    state_bridge_request_disconnect();
+    return state_bridge_request_disconnect();
 }
 
 static void bridge_set_radio_cb(void *user, bool on)
@@ -235,12 +243,76 @@ void core_abandon_deferred_sms_send(const char *reason)
     g_core_ctx.sms_send_pending = false;
 }
 
+/* Same as above for a deferred CONNECT: the PDU intent already reached the
+ * engine and stands; only the answer is dropped. */
+static void core_abandon_deferred_connect(const char *reason)
+{
+    if (!g_core_ctx.connect_pending)
+        return;
+    LOG_INF(CORE, "CONNECT tid=%u abandoned (%s)",
+            get_le32(&g_core_ctx.connect_header[8]), reason);
+    g_core_ctx.connect_pending = false;
+}
+
+void core_abandon_deferred_commands(const char *reason)
+{
+    core_abandon_deferred_sms_send(reason);
+    core_abandon_deferred_connect(reason);
+    /* The SessionId belonged to the dead host session; the next host binds
+     * its own (the data PDU itself is left as it is). */
+    g_modem_state.connect_session_bound = false;
+}
+
+static uint64_t core_now_ms(void)
+{
+    struct timespec ts;
+
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
+}
+
+static void mbim_resp_enqueue(const uint8_t *data, uint32_t len, const char *source);
+static void mbim_mark_notification_needed(const char *reason);
+
+/* Answer a deferred CONNECT once the data PDU reached the requested state,
+ * was rejected, or the deadline passed (the intent is then withdrawn so the
+ * session does not come up after a reported failure). */
+static void core_complete_deferred_connect(void)
+{
+    uint32_t status, act_state, nw_error;
+    uint8_t resp[48 + MBIM_CONNECT_INFO_LEN];
+    bool expired;
+    uint32_t len;
+
+    if (!g_core_ctx.connect_pending)
+        return;
+    expired = core_now_ms() >= g_core_ctx.connect_deadline_ms;
+    if (!mbim_connect_poll(&g_modem_state, g_core_ctx.connect_activate,
+                           g_core_ctx.connect_start_attempt, expired,
+                           &status, &act_state, &nw_error))
+        return;
+    if (status != MBIM_STATUS_SUCCESS && g_core_ctx.connect_activate) {
+        (void)state_bridge_request_disconnect();
+        g_modem_state.connect_session_bound = false;
+    }
+    len = mbim_connect_build_done(resp, sizeof(resp), g_core_ctx.connect_header,
+                                  status, g_core_ctx.connect_session_id,
+                                  act_state, nw_error);
+    g_core_ctx.connect_pending = false;
+    mbim_resp_enqueue(resp, len, "connect_done");
+    mbim_mark_notification_needed("connect_done");
+    LOG_INF(CORE, "CONNECT completed tid=%u session_id=%u state=%u status=0x%08x nw_error=%u%s",
+            get_le32(&g_core_ctx.connect_header[8]),
+            g_core_ctx.connect_session_id, act_state, status, nw_error,
+            expired ? " (deadline)" : "");
+}
+
 static void reset_mbim_standard_indication_state(void)
 {
     mbim_indications_reset(&g_core_ctx.mbim_ind_state);
     g_core_ctx.pending_lte_attach_status_ind = false;
     g_core_ctx.pending_sms_read_ind = false;
-    core_abandon_deferred_sms_send("MBIM session reset");
+    core_abandon_deferred_commands("MBIM session reset");
     g_core_ctx.notif_pending = false;
     g_core_ctx.notif_armed = false;
     g_core_ctx.ep0_get_in_progress = false;
@@ -1328,6 +1400,7 @@ static void core_ep0_tick(void *user)
     state_bridge_poll();
     g_core_ctx.mbim_connect_activated = g_modem_state.connect_activated;
     g_core_ctx.mbim_connect_session_id = g_modem_state.connect_session_id;
+    core_complete_deferred_connect();
 
     bool pending_work = core_has_pending_mbim_work();
     if (pending_work && !g_pending_mbim_work_prev) {
@@ -1673,7 +1746,7 @@ static void prepare_mbim_response(void)
         reset_qmi_ctl_sync_state();
         /* A new host session never inherits a deferred SMS from the previous
          * one (possible after a USB reset without a CLOSE). */
-        core_abandon_deferred_sms_send("MBIM open");
+        core_abandon_deferred_commands("MBIM open");
         put_le32(&last_mbim_resp[0], MBIM_OPEN_DONE);
         put_le32(&last_mbim_resp[4], 16);
         put_le32(&last_mbim_resp[8], tid);
@@ -1702,6 +1775,7 @@ static void prepare_mbim_response(void)
             .sms_enabled = state_bridge_sms_enabled(),
             .ims_enabled = state_bridge_ims_enabled(),
             .ims_registered = state_bridge_ims_registered(),
+            .connect_pending = g_core_ctx.connect_pending,
             .user = NULL,
         };
         struct mbim_vendor_event vendor_event = {0};
@@ -1734,6 +1808,21 @@ static void prepare_mbim_response(void)
                                           &vendor_event,
                                           &deferred)) {
             last_mbim_resp_len = 0;
+            return;
+        }
+
+        if (deferred.pending && deferred.kind == MBIM_DEFERRED_CONNECT) {
+            g_core_ctx.connect_pending = true;
+            g_core_ctx.connect_activate = deferred.activate;
+            g_core_ctx.connect_session_id = deferred.session_id;
+            g_core_ctx.connect_start_attempt = deferred.start_attempt;
+            memcpy(g_core_ctx.connect_header, deferred.header,
+                   sizeof(g_core_ctx.connect_header));
+            g_core_ctx.connect_deadline_ms = core_now_ms() + MBIM_CONNECT_DEADLINE_MS;
+            last_mbim_resp_len = 0;
+            LOG_INF(CORE, "CONNECT deferred tid=%u session_id=%u %s",
+                    deferred.tid, deferred.session_id,
+                    deferred.activate ? "activate" : "deactivate");
             return;
         }
 

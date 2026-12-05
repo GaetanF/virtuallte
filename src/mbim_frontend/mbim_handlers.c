@@ -1,13 +1,16 @@
 #include "mbim_handlers.h"
 
+#include <errno.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdio.h>
 #include <string.h>
 
 #include "../common/log.h"
+#include "../common/sms_address.h"
 #include "../common/utils.h"
 #include "../modem_state/modem_state.h"
+#include "mbim_connect.h"
 #include "mbim_protocol.h"
 #include "mbim_wire.h"
 
@@ -246,6 +249,31 @@ enum sms_read_mode {
     SMS_READ_QUERY_NONE,  /* host read (Flag=Sent/Draft): nothing stored       */
     SMS_READ_NOTIFY,      /* unsolicited push: not-yet-notified msgs, keep New */
 };
+
+/* Give an SCA-less submitted PDU the modem's SCA (SMS_CONFIGURATION or
+ * [sms] sca), as a real modem does: the IMS relay needs it for RP-DA and the
+ * MO Request-URI. Without a configured SCA the PDU is left untouched. */
+static bool sms_apply_default_sca(const struct modem_state *state,
+                                  uint8_t *pdu, uint32_t cap, uint32_t *len)
+{
+    uint8_t tmp[MBIM_SMS_PDU_MAX];
+    int n;
+
+    if (!state)
+        return true;
+    n = sms_pdu_insert_sca(pdu, *len, state->sms_sca, tmp, sizeof(tmp));
+
+    if (n < 0 || (uint32_t)n > cap) {
+        LOG_WRN(MBIM, "SMS_SEND: cannot insert SCA %s", state->sms_sca);
+        return false;
+    }
+    if (n > 0) {
+        memcpy(pdu, tmp, (size_t)n);
+        *len = (uint32_t)n;
+        LOG_DBG(MBIM, "SMS_SEND: inserted SCA %s", state->sms_sca);
+    }
+    return true;
+}
 
 static bool sms_entry_included(const struct mbim_sms_store_entry *e,
                                enum sms_read_mode mode,
@@ -687,11 +715,14 @@ static bool handle_vendor_command(const uint8_t *cmd,
             struct mbim_wire_builder b;
 
             if (cmd_type == 1) {
-                /* MBIM_SMS_CONFIGURATION set: Format + ScAddress. Only PDU is
-                 * supported; the SCA travels in each submitted PDU, so accept
-                 * and ignore ScAddress rather than failing the host startup. */
+                /* MBIM_SET_SMS_CONFIGURATION: Format @0, ScAddress {offset,
+                 * size} @4/@8 (offset from the InformationBuffer). Only PDU is
+                 * supported. A non-empty ScAddress becomes the SCA inserted
+                 * into submitted PDUs that carry none. */
                 uint32_t format = (vendor_payload_len >= 4)
                                       ? get_le32(&cmd[48]) : 0xffffffffu;
+                char sca[sizeof(((struct modem_state *)0)->sms_sca)];
+                uint8_t lv[12];
 
                 if (format != 0) {
                     put_le32(&resp[4], 48);
@@ -701,10 +732,28 @@ static bool handle_vendor_command(const uint8_t *cmd,
                     LOG_WRN(MBIM, "SMS_CONFIGURATION set rejected format=%u", format);
                     return true;
                 }
+                sca[0] = '\0';
+                if (vendor_payload_len >= 12 &&
+                    (mbim_wire_read_ascii(&cmd[48], vendor_payload_len,
+                                          get_le32(&cmd[52]), get_le32(&cmd[56]),
+                                          sca, sizeof(sca)) != 0 ||
+                     (sca[0] && sms_sca_from_string(sca, lv, sizeof(lv)) < 0))) {
+                    put_le32(&resp[4], 48);
+                    put_le32(&resp[40], MBIM_STATUS_INVALID_PARAMETERS);
+                    put_le32(&resp[44], 0);
+                    *resp_len = 48;
+                    LOG_WRN(MBIM, "SMS_CONFIGURATION set rejected: bad ScAddress");
+                    return true;
+                }
+                /* An empty ScAddress keeps the current one (hosts send it
+                 * empty when they only select the PDU format). */
+                if (sca[0] && state)
+                    snprintf(state->sms_sca, sizeof(state->sms_sca), "%s", sca);
                 put_le32(&resp[4], 48);
                 put_le32(&resp[44], 0);
                 *resp_len = 48;
-                LOG_DBG(MBIM, "SMS_CONFIGURATION set format=PDU accepted");
+                LOG_INF(MBIM, "SMS_CONFIGURATION set format=PDU sca=%s",
+                        (state && state->sms_sca[0]) ? state->sms_sca : "(none)");
                 return true;
             }
 
@@ -716,7 +765,7 @@ static bool handle_vendor_command(const uint8_t *cmd,
             mbim_wire_init(&b, &resp[48], MBIM_INFOBUF_CAP);
             c = (struct mbim_sms_configuration *)b.buf;
             mbim_wire_reserve(&b, sizeof(*c));
-            mbim_wire_append_string(&b, "", &sca_ref);  /* no service-centre addr */
+            mbim_wire_append_string(&b, state ? state->sms_sca : "", &sca_ref);
             put_le32(&c->smsstoragestate, 1);           /* Initialized */
             put_le32(&c->format, 0);                    /* PDU */
             /* Advertise the real PDU store capacity (MBIM_SMS_STORE_MAX). */
@@ -814,6 +863,7 @@ static bool handle_vendor_command(const uint8_t *cmd,
 
             if (sms_extract_send_pdu(&cmd[48], vendor_payload_len,
                                      pdu, sizeof(pdu), &pdu_len) &&
+                sms_apply_default_sca(state, pdu, sizeof(pdu), &pdu_len) &&
                 actions && actions->send_sms_ims &&
                 actions->send_sms_ims(actions->user, pdu, pdu_len, &ref) == 0)
                 queued = true;
@@ -831,6 +881,7 @@ static bool handle_vendor_command(const uint8_t *cmd,
 
             if (deferred) {
                 deferred->pending = true;
+                deferred->kind = MBIM_DEFERRED_SMS_SEND;
                 deferred->tid = tid;
                 deferred->cid = cid;
                 deferred->message_reference = ref;
@@ -890,6 +941,123 @@ static bool handle_vendor_command(const uint8_t *cmd,
 
     *resp_len = 48 + vendor_payload_len;
     return true;
+}
+
+static void connect_reply(uint8_t *resp, uint32_t *resp_len, uint32_t status,
+                          uint32_t session_id, uint32_t activation_state)
+{
+    put_le32(&resp[40], status);
+    if (status != MBIM_STATUS_SUCCESS) {
+        put_le32(&resp[4], 48);
+        put_le32(&resp[44], 0);
+        *resp_len = 48;
+        return;
+    }
+    mbim_connect_build_info(&resp[48], session_id, activation_state, 0);
+    put_le32(&resp[4], 48 + MBIM_CONNECT_INFO_LEN);
+    put_le32(&resp[44], MBIM_CONNECT_INFO_LEN);
+    *resp_len = 48 + MBIM_CONNECT_INFO_LEN;
+}
+
+static bool connect_defer(const uint8_t *cmd, const struct modem_state *state,
+                          const struct mbim_connect_request *req,
+                          struct mbim_deferred_command *deferred,
+                          uint32_t *resp_len)
+{
+    if (!deferred)
+        return false;
+    deferred->pending = true;
+    deferred->kind = MBIM_DEFERRED_CONNECT;
+    deferred->tid = get_le32(&cmd[8]);
+    deferred->cid = MBIM_CID_CONNECT;
+    deferred->session_id = req->session_id;
+    deferred->activate = req->activate;
+    deferred->start_attempt = state->data_attempt;
+    memcpy(deferred->header, cmd, sizeof(deferred->header));
+    *resp_len = 0;
+    return true;
+}
+
+/* MBIM_CID_CONNECT: see mbim_connect.h for the session model. */
+static bool handle_connect(const uint8_t *cmd, uint32_t cmd_len,
+                           uint32_t cmd_type, uint32_t ib_len,
+                           struct modem_state *state,
+                           const struct mbim_handler_actions *actions,
+                           uint8_t *resp, uint32_t *resp_len,
+                           struct mbim_deferred_command *deferred)
+{
+    /* Gate on the real buffer length, not only the host-declared ib_len. */
+    uint32_t n = ib_len < cmd_len - 48 ? ib_len : cmd_len - 48;
+    const uint8_t *ib = &cmd[48];
+    struct mbim_connect_request req;
+    struct mbim_connect_decision d;
+    uint32_t status;
+    int rc;
+
+    if (cmd_type != 1) {
+        uint32_t sid = n >= 4 ? get_le32(ib) : state->connect_session_id;
+        uint32_t st = mbim_connect_query_state(state, sid);
+
+        LOG_DBG(MBIM, "CONNECT query session_id=%u -> state=%u", sid, st);
+        connect_reply(resp, resp_len, MBIM_STATUS_SUCCESS, sid, st);
+        return true;
+    }
+
+    status = mbim_connect_parse_set(ib, n, &req);
+    if (status != MBIM_STATUS_SUCCESS) {
+        LOG_WRN(MBIM, "CONNECT set rejected: malformed request status=0x%08x",
+                status);
+        connect_reply(resp, resp_len, status, 0, 0);
+        return true;
+    }
+    mbim_connect_decide(state, &req, actions && actions->ims_enabled,
+                        actions && actions->connect_pending, &d);
+    LOG_INF(MBIM, "CONNECT set session_id=%u %s apn='%s' ip_type=%u data=%d",
+            req.session_id, req.activate ? "activate" : "deactivate",
+            req.access_string, req.ip_type, (int)state->data_state);
+
+    switch (d.action) {
+    case MBIM_CONNECT_ACT_REPLY:
+        if (d.status == MBIM_STATUS_SUCCESS && req.activate) {
+            state->connect_session_id = req.session_id;
+            state->connect_session_bound = true;
+        }
+        if (d.status != MBIM_STATUS_SUCCESS)
+            LOG_WRN(MBIM, "CONNECT set refused status=0x%08x", d.status);
+        connect_reply(resp, resp_len, d.status, req.session_id,
+                      d.activation_state);
+        return true;
+
+    case MBIM_CONNECT_ACT_STOP:
+    case MBIM_CONNECT_ACT_STOP_REPLY:
+        if (actions && actions->request_disconnect)
+            (void)actions->request_disconnect(actions->user);
+        state->connect_session_bound = false;
+        if (d.action == MBIM_CONNECT_ACT_STOP &&
+            connect_defer(cmd, state, &req, deferred, resp_len))
+            return true;
+        connect_reply(resp, resp_len, MBIM_STATUS_SUCCESS, req.session_id,
+                      MBIM_ACTIVATION_STATE_DEACTIVATED);
+        return true;
+
+    case MBIM_CONNECT_ACT_START:
+        rc = (actions && actions->request_connect)
+                 ? actions->request_connect(actions->user, d.dnn) : -1;
+        if (rc != 0) {
+            connect_reply(resp, resp_len,
+                          rc == -EBUSY ? MBIM_STATUS_MAX_ACTIVATED_CONTEXTS
+                                       : MBIM_STATUS_FAILURE, 0, 0);
+            return true;
+        }
+        state->connect_session_id = req.session_id;
+        state->connect_session_bound = true;
+        if (connect_defer(cmd, state, &req, deferred, resp_len))
+            return true;
+        connect_reply(resp, resp_len, MBIM_STATUS_SUCCESS, req.session_id,
+                      mbim_connect_query_state(state, req.session_id));
+        return true;
+    }
+    return false;
 }
 
 bool mbim_handlers_handle_command(const uint8_t *cmd,
@@ -1183,50 +1351,8 @@ bool mbim_handlers_handle_command(const uint8_t *cmd,
         *resp_len = 48;
         return true;
     } else if (cid == MBIM_CID_CONNECT) {
-        /* struct mbim_basic_connect_connect (36B fixed). */
-        struct mbim_basic_connect_connect *c =
-            (struct mbim_basic_connect_connect *)&resp[48];
-        static const uint8_t uuid_context_type_internet[16] = {
-            0x7e,0x5e,0x2a,0x7e,0x4e,0x6f,0x72,0x72,
-            0x73,0x6b,0x65,0x6e,0x7e,0x5e,0x2a,0x7e
-        };
-        uint32_t activationstate;
-
-        if (cmd_type == 1) {
-            /* cmd[52..55] is IB offset 4; gate on the real buffer length, not the
-             * host-declared ib_len. */
-            uint32_t activation_command =
-                (ib_len >= 8 && cmd_len >= 56) ? get_le32(&cmd[52]) : 1;
-            LOG_DBG(MBIM, "CONNECT set session_id=%u activation_command=%u",
-                    state->connect_session_id, activation_command);
-            if (activation_command == 0) {
-                if (actions && actions->request_disconnect)
-                    actions->request_disconnect(actions->user);
-                state->connect_activated = false;
-                state->connect_session_id = 0;
-                activationstate = 3;         /* DEACTIVATED */
-            } else {
-                if (actions && actions->request_connect)
-                    actions->request_connect(actions->user, state->apn);
-                state->connect_activated = true;
-                state->connect_session_id = 0;
-                activationstate = 1;         /* ACTIVATED */
-            }
-        } else {
-            LOG_DBG(MBIM, "CONNECT query");
-            activationstate = state->connect_activated ? 1 : 3; /* ACTIVATED:DEACTIVATED */
-        }
-
-        put_le32(&c->sessionid, state->connect_session_id);
-        put_le32(&c->activationstate, activationstate);
-        put_le32(&c->voicecallstate, 0);
-        put_le32(&c->iptype, 1);            /* IPV4 */
-        memcpy(c->contexttype, uuid_context_type_internet, 16);
-        put_le32(&c->nwerror, 0);
-        put_le32(&resp[4], 48 + (uint32_t)sizeof(*c));
-        put_le32(&resp[44], (uint32_t)sizeof(*c));
-        *resp_len = 48 + (uint32_t)sizeof(*c);
-        return true;
+        return handle_connect(cmd, cmd_len, cmd_type, ib_len, state, actions,
+                              resp, resp_len, deferred);
     } else if (cid == MBIM_CID_IP_CONFIGURATION) {
         /*
          * struct mbim_basic_connect_ip_configuration (60B fixed), then a

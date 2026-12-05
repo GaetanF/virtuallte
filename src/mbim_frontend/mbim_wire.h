@@ -38,6 +38,7 @@
  */
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 #include "../common/log.h"
@@ -452,6 +453,12 @@ void mbim_wire_put_string(struct mbim_string *dst, struct mbim_string v);
 
 /* Low-level: write ASCII as UTF-16LE at dst, return bytes written (2*len). */
 uint32_t mbim_wire_write_utf16le(uint8_t *dst, const char *src);
+
+/* Read a host string ({offset,size} relative to base, UTF-16LE) as printable
+ * ASCII. size 0 yields "". Returns 0, or -1 if out of bounds, odd-sized, too
+ * long for cap, or not printable ASCII. */
+int mbim_wire_read_ascii(const uint8_t *base, uint32_t base_len,
+                         uint32_t offset, uint32_t size, char *out, size_t cap);
 
 static inline uint32_t mbim_wire_len(const struct mbim_wire_builder *b)
 {

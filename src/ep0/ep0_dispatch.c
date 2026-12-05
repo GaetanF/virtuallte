@@ -129,16 +129,16 @@ void ep0_dispatch_loop(int fd,
         if (event.inner.type == USB_RAW_EVENT_RESET)
         {
             LOG_INF(EP0, "EVENT RESET");
-            /* The host session dies with the bus reset: a deferred SMS_SEND
+            /* The host session dies with the bus reset: a deferred command
              * could never receive its COMMAND_DONE. */
-            core_abandon_deferred_sms_send("USB reset");
+            core_abandon_deferred_commands("USB reset");
             continue;
         }
 
         if (event.inner.type == USB_RAW_EVENT_DISCONNECT)
         {
             LOG_INF(EP0, "EVENT DISCONNECT");
-            core_abandon_deferred_sms_send("USB disconnect");
+            core_abandon_deferred_commands("USB disconnect");
             continue;
         }
 

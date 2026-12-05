@@ -15,14 +15,6 @@
 #include "ims_sip_engine.h"
 
 #define IMS_SMS_RPDU_MAX 600
-#define IMS_SMS_MAX_PENDING_ACKS 8
-
-/* Decode an SCA in 27.005 LV form ([len][TON/NPI][BCD...]) to "+digits" or
- * "digits". Returns the digit count, 0 when absent, <0 when malformed. */
-int ims_sms_sca_to_string(const uint8_t *lv, size_t lv_len, char *out,
-                          size_t cap);
-/* Encode "+33612345678" into LV form. Returns the LV size or <0. */
-int ims_sms_sca_from_string(const char *sca, uint8_t *lv, size_t cap);
 
 /* MO addressing (TS 24.341 §5.3.1.2): the SC PSI when configured, else a tel
  * URI of the SCA carried by the PDU, else the recipient at the home realm. */

@@ -6,6 +6,7 @@
 
 #include "../src/ims_service/ims_registration.h"
 #include "../src/ims_service/ims_sms.h"
+#include "../src/common/sms_address.h"
 
 static const uint8_t IP[4] = {10, 60, 0, 2};
 
@@ -205,11 +206,11 @@ static void test_sms_addressing(void)
     static const uint8_t rp_ack[] = {0x03, 0x05};
     static const uint8_t rp_data[] = {0x01, 0x09, 0x00, 0x00, 0x02, 0x04, 0x00};
 
-    assert(ims_sms_sca_from_string("+33609001390", lv, sizeof(lv)) == 8);
+    assert(sms_sca_from_string("+33609001390", lv, sizeof(lv)) == 8);
     assert(!memcmp(lv, with_sca, 8));
-    assert(ims_sms_sca_to_string(lv, 8, s, sizeof(s)) == 11 && !strcmp(s, "+33609001390"));
-    assert(ims_sms_sca_from_string("12a", lv, sizeof(lv)) < 0);
-    assert(ims_sms_sca_to_string(no_sca, sizeof(no_sca), s, sizeof(s)) == 0);
+    assert(sms_sca_to_string(lv, 8, s, sizeof(s)) == 11 && !strcmp(s, "+33609001390"));
+    assert(sms_sca_from_string("12a", lv, sizeof(lv)) < 0);
+    assert(sms_sca_to_string(no_sca, sizeof(no_sca), s, sizeof(s)) == 0);
 
     assert(ims_sms_mo_request_uri(with_sca, sizeof(with_sca), "sip:smsc@ims.test",
                                   "realm", uri, sizeof(uri)) == 0);

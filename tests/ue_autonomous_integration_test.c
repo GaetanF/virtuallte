@@ -6,10 +6,12 @@
 #include "../src/ue_engine/ue_rls.h"
 #include "../src/ue_engine/ue_rrc.h"
 #include "../src/runtime/ue_timers.h"
+#include "../src/modem_state/modem_state.h"
 
 #include <arpa/inet.h>
 #include <assert.h>
 #include <errno.h>
+#include <stdio.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/time.h>
@@ -110,124 +112,215 @@ static void send_protected(int fd, const struct sockaddr_in *ue, uint8_t sht,
     send_nas(fd, ue, pdu, len + 7);
 }
 
-static void run_scenario(bool stop_during_auth)
+/* Scripted gNB/core state for one UE. */
+struct loopback {
+    int fd;
+    struct sockaddr_in ue;
+    struct ue_nas_keys keys;
+    uint8_t seq;
+    bool setup, setup_complete, auth, security;
+    bool internet, ims;
+    bool stop_during_auth;
+    int internet_est;        /* PDU Session Establishment Requests on PSI 1 */
+    int releases;            /* PDU Session Release Requests answered */
+};
+
+/* Serve one RLS datagram. Returns false on receive timeout. */
+static bool loopback_step(struct loopback *lb)
+{
+    uint8_t wire[2048], nas[1024];
+    socklen_t ue_len = sizeof(lb->ue);
+    ssize_t n = recvfrom(lb->fd, wire, sizeof(wire), 0,
+                         (struct sockaddr *)&lb->ue, &ue_len);
+    struct ue_rls_message msg;
+
+    if (n < 0) {
+        assert(errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR);
+        return false;
+    }
+    if (ue_rls_decode(wire, (size_t)n, &msg) < 0)
+        return true;
+    if (msg.type == UE_RLS_HEARTBEAT) {
+        uint8_t ack[17] = { 3,3,2,8,5, 0x11,0x22,0x33,0x44,
+                            0x55,0x66,0x77,0x88, 0xff,0xff,0xff,0xb0 };
+        assert(sendto(lb->fd, ack, sizeof(ack), 0, (struct sockaddr *)&lb->ue,
+                      sizeof(lb->ue)) == sizeof(ack));
+        return true;
+    }
+    if (msg.type != UE_RLS_PDU_TRANSMISSION ||
+        msg.u.pdu_tx.pdu_type != UE_RLS_PDU_TYPE_RRC)
+        return true;
+    if (msg.u.pdu_tx.payload == UE_RRC_CHANNEL_UL_CCCH && !lb->setup) {
+        const uint8_t rrc_setup[] = { 0x20 };
+        lb->setup = true;
+        send_rrc(lb->fd, &lb->ue, UE_RRC_CHANNEL_DL_CCCH, rrc_setup,
+                 sizeof(rrc_setup));
+        return true;
+    }
+    if (!lb->setup_complete && lb->setup &&
+        msg.u.pdu_tx.payload == UE_RRC_CHANNEL_UL_DCCH) {
+        lb->setup_complete = true;
+        send_auth(lb->fd, &lb->ue, &lb->keys);
+        return true;
+    }
+    int nas_len = extract_ul_nas(msg.u.pdu_tx.pdu, msg.u.pdu_tx.pdu_len,
+                                 nas, sizeof(nas));
+    if (nas_len < 3)
+        return true;
+    uint8_t *plain = nas;
+    int plen = nas_len;
+    if (nas[1] != 0 && nas_len > 7) {
+        plain += 7;
+        plen -= 7;
+    }
+    if (plain[2] == NAS_MSG_AUTHENTICATION_RESPONSE && !lb->auth) {
+        const uint8_t smc[] = { 0x7e,0,NAS_MSG_SECURITY_MODE_COMMAND,2,0 };
+        assert(plen == 21 && plain[3] == 0x2d && plain[4] == 16);
+        assert(memcmp(plain + 5, lb->keys.res_star, 16) == 0);
+        lb->auth = true;
+        send_protected(lb->fd, &lb->ue, 3, 0, smc, sizeof(smc), &lb->keys);
+    } else if (plain[2] == NAS_MSG_SECURITY_MODE_COMPLETE && !lb->security) {
+        const uint8_t accept[] = { 0x7e,0,NAS_MSG_REGISTRATION_ACCEPT,1,1 };
+        lb->security = true;
+        send_protected(lb->fd, &lb->ue, 2, lb->seq++, accept, sizeof(accept),
+                       &lb->keys);
+    } else if (lb->security && plen >= 10 && plain[2] == 0x67 &&
+               plain[6] == 0x2e && plain[9] == NAS_MSG_PDU_SESSION_EST_REQUEST) {
+        uint8_t psi = plain[7], pti = plain[8];
+        uint8_t accept[] = { 0x7e,0,NAS_MSG_DL_NAS_TRANSPORT,1,0,14,
+                             0x2e,psi,pti,NAS_MSG_PDU_SESSION_EST_ACCEPT,
+                             1,0,0,0,0x29,5,1,10,0,0,1 };
+        send_protected(lb->fd, &lb->ue, 2, lb->seq++, accept, sizeof(accept),
+                       &lb->keys);
+        if (psi == 1) {
+            lb->internet = true;
+            lb->internet_est++;
+        } else {
+            lb->ims = true;
+        }
+    } else if (lb->security && plen >= 10 && plain[2] == 0x67 &&
+               plain[6] == 0x2e &&
+               plain[9] == NAS_MSG_PDU_SESSION_RELEASE_REQUEST) {
+        uint8_t psi = plain[7], pti = plain[8];
+        const uint8_t cmd[] = { 0x7e,0,NAS_MSG_DL_NAS_TRANSPORT,1,0,5,
+                                0x2e,psi,pti,NAS_MSG_PDU_SESSION_RELEASE_COMMAND,
+                                0x24 };
+        send_protected(lb->fd, &lb->ue, 2, lb->seq++, cmd, sizeof(cmd),
+                       &lb->keys);
+        lb->releases++;
+        if (psi == 1)
+            lb->internet = false;
+    }
+    return true;
+}
+
+/* Serve the UE for up to ms, stopping early once done(lb) holds. */
+static bool loopback_pump(struct loopback *lb, uint64_t ms,
+                          bool (*done)(const struct loopback *))
+{
+    uint64_t deadline = ue_timers_now_ms() + ms;
+
+    while (ue_timers_now_ms() < deadline) {
+        if (done && done(lb))
+            return true;
+        (void)loopback_step(lb);
+        if (lb->stop_during_auth && lb->setup_complete)
+            return true;
+    }
+    return done ? done(lb) : true;
+}
+
+static bool both_up(const struct loopback *lb)
+{
+    return lb->internet && lb->ims;
+}
+
+static bool snapshot_matches(enum ue_sm_state sm, struct ue_engine_snapshot *snap)
+{
+    for (int i = 0; i < 200; ++i) {
+        const struct timespec delay = { 0, 10000000 };
+        assert(state_bridge_get_snapshot(snap) == 0);
+        if (snap->mm_state == UE_MM_REGISTERED_HOME && snap->sm_state == sm &&
+            snap->ims_pdu_active)
+            return true;
+        nanosleep(&delay, NULL);
+    }
+    return false;
+}
+
+/*
+ * Host DISCONNECT releases only the data PDU: the radio, the 5GMM
+ * registration and the IMS PDU stay, and auto-connect does not undo it. A
+ * later CONNECT brings the data session back.
+ */
+static void disconnect_then_reconnect(struct loopback *lb)
+{
+    struct ue_engine_snapshot snap;
+    int est_before = lb->internet_est;
+
+    assert(state_bridge_request_disconnect() == 0);
+    loopback_pump(lb, 3000, NULL);
+    assert(lb->releases == 1);
+    assert(snapshot_matches(UE_SM_INACTIVE, &snap));
+    assert(snap.radio_on);
+    /* No re-establishment on its own. */
+    loopback_pump(lb, 1500, NULL);
+    assert(lb->internet_est == est_before);
+    assert(state_bridge_get_snapshot(&snap) == 0);
+    assert(snap.sm_state == UE_SM_INACTIVE && snap.ims_pdu_active);
+
+    assert(state_bridge_request_connect("internet") == 0);
+    assert(loopback_pump(lb, 5000, both_up));
+    assert(lb->internet_est == est_before + 1);
+    assert(snapshot_matches(UE_SM_ACTIVE, &snap));
+}
+
+static void run_scenario(bool stop_during_auth, bool disconnect_cycle)
 {
     struct ue_instance_config cfg;
     struct sockaddr_in local = { .sin_family = AF_INET,
                                  .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
-    struct sockaddr_in ue = {0};
     socklen_t local_len = sizeof(local);
     struct timeval timeout = { .tv_sec = 0, .tv_usec = 100000 };
-    uint8_t wire[2048], nas[1024];
-    bool setup = false, setup_complete = false, auth = false, security = false;
-    bool internet = false, ims = false;
-    uint8_t seq = 1;
-    struct ue_nas_keys keys;
-    int fd = socket(AF_INET, SOCK_DGRAM, 0);
-    assert(fd >= 0);
-    assert(bind(fd, (struct sockaddr *)&local, sizeof(local)) == 0);
-    assert(getsockname(fd, (struct sockaddr *)&local, &local_len) == 0);
-    assert(setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) == 0);
+    struct loopback lb = { .seq = 1, .stop_during_auth = stop_during_auth };
+    struct ue_engine_snapshot snap;
+
+    lb.fd = socket(AF_INET, SOCK_DGRAM, 0);
+    assert(lb.fd >= 0);
+    assert(bind(lb.fd, (struct sockaddr *)&local, sizeof(local)) == 0);
+    assert(getsockname(lb.fd, (struct sockaddr *)&local, &local_len) == 0);
+    assert(setsockopt(lb.fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) == 0);
     assert(ue_instance_config_set_defaults(&cfg) == 0);
     cfg.ims.enabled = true;
     cfg.ran.gnb_port = ntohs(local.sin_port);
+    snprintf(cfg.sms.sca, sizeof(cfg.sms.sca), "+33609001390");
     assert(ue_instance_config_finalize(&cfg, 1, false) == 0);
+    modem_state_init_defaults(&g_modem_state);
     assert(state_bridge_init_default_with_config(&cfg) == 0);
+    /* [sms] sca seeds the SCA the MBIM frontend reports and inserts. */
+    assert(!strcmp(g_modem_state.sms_sca, "+33609001390"));
     assert(state_bridge_set_radio(true) == 0);
 
-    uint64_t deadline = ue_timers_now_ms() + 10000;
-    while (ue_timers_now_ms() < deadline && !(internet && ims)) {
-        socklen_t ue_len = sizeof(ue);
-        ssize_t n = recvfrom(fd, wire, sizeof(wire), 0,
-                             (struct sockaddr *)&ue, &ue_len);
-        struct ue_rls_message msg;
-        if (n < 0) {
-            assert(errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR);
-            continue;
-        }
-        if (ue_rls_decode(wire, (size_t)n, &msg) < 0)
-            continue;
-        if (msg.type == UE_RLS_HEARTBEAT) {
-            uint8_t ack[17] = { 3,3,2,8,5, 0x11,0x22,0x33,0x44,
-                                0x55,0x66,0x77,0x88, 0xff,0xff,0xff,0xb0 };
-            assert(sendto(fd, ack, sizeof(ack), 0, (struct sockaddr *)&ue,
-                          sizeof(ue)) == sizeof(ack));
-            continue;
-        }
-        if (msg.type != UE_RLS_PDU_TRANSMISSION ||
-            msg.u.pdu_tx.pdu_type != UE_RLS_PDU_TYPE_RRC)
-            continue;
-        if (msg.u.pdu_tx.payload == UE_RRC_CHANNEL_UL_CCCH && !setup) {
-            const uint8_t rrc_setup[] = { 0x20 };
-            setup = true;
-            send_rrc(fd, &ue, UE_RRC_CHANNEL_DL_CCCH, rrc_setup, sizeof(rrc_setup));
-            continue;
-        }
-        if (!setup_complete && setup &&
-            msg.u.pdu_tx.payload == UE_RRC_CHANNEL_UL_DCCH) {
-            setup_complete = true;
-            send_auth(fd, &ue, &keys);
-            if (stop_during_auth)
-                break;
-            continue;
-        }
-        int nas_len = extract_ul_nas(msg.u.pdu_tx.pdu, msg.u.pdu_tx.pdu_len,
-                                     nas, sizeof(nas));
-        if (nas_len < 3)
-            continue;
-        uint8_t *plain = nas;
-        int plen = nas_len;
-        if (nas[1] != 0 && nas_len > 7) {
-            plain += 7;
-            plen -= 7;
-        }
-        if (plain[2] == NAS_MSG_AUTHENTICATION_RESPONSE && !auth) {
-            const uint8_t smc[] = { 0x7e,0,NAS_MSG_SECURITY_MODE_COMMAND,2,0 };
-            assert(plen == 21 && plain[3] == 0x2d && plain[4] == 16);
-            assert(memcmp(plain + 5, keys.res_star, 16) == 0);
-            auth = true;
-            send_protected(fd, &ue, 3, 0, smc, sizeof(smc), &keys);
-        } else if (plain[2] == NAS_MSG_SECURITY_MODE_COMPLETE && !security) {
-            const uint8_t accept[] = { 0x7e,0,NAS_MSG_REGISTRATION_ACCEPT,1,1 };
-            security = true;
-            send_protected(fd, &ue, 2, seq++, accept, sizeof(accept), &keys);
-        } else if (security && plen >= 10 && plain[2] == 0x67 &&
-                   plain[6] == 0x2e && plain[9] == NAS_MSG_PDU_SESSION_EST_REQUEST) {
-            uint8_t psi = plain[7], pti = plain[8];
-            uint8_t accept[] = { 0x7e,0,NAS_MSG_DL_NAS_TRANSPORT,1,0,14,
-                                 0x2e,psi,pti,NAS_MSG_PDU_SESSION_EST_ACCEPT,
-                                 1,0,0,0,0x29,5,1,10,0,0,1 };
-            send_protected(fd, &ue, 2, seq++, accept, sizeof(accept), &keys);
-            if (psi == 1) internet = true;
-            else ims = true;
-        }
-    }
+    loopback_pump(&lb, 10000, both_up);
     if (stop_during_auth) {
-        assert(setup && setup_complete);
+        assert(lb.setup && lb.setup_complete);
         state_bridge_shutdown_default();
-        close(fd);
+        close(lb.fd);
         return;
     }
-    assert(setup && setup_complete && auth && security && internet && ims);
-    struct ue_engine_snapshot snap;
-    for (int i = 0; i < 100; ++i) {
-        const struct timespec delay = { 0, 10000000 };
-        assert(state_bridge_get_snapshot(&snap) == 0);
-        if (snap.mm_state == UE_MM_REGISTERED_HOME &&
-            snap.sm_state == UE_SM_ACTIVE && snap.ims_pdu_active)
-            break;
-        nanosleep(&delay, NULL);
-    }
-    assert(snap.mm_state == UE_MM_REGISTERED_HOME);
-    assert(snap.sm_state == UE_SM_ACTIVE);
-    assert(snap.ims_pdu_active);
+    assert(lb.setup && lb.setup_complete && lb.auth && lb.security &&
+           lb.internet && lb.ims);
+    assert(snapshot_matches(UE_SM_ACTIVE, &snap));
+    if (disconnect_cycle)
+        disconnect_then_reconnect(&lb);
     state_bridge_shutdown_default();
-    close(fd);
+    close(lb.fd);
 }
 
 int main(void)
 {
-    run_scenario(false);
-    run_scenario(true);
+    run_scenario(false, false);
+    run_scenario(true, false);
+    run_scenario(false, true);
     return 0;
 }

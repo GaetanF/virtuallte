@@ -12,6 +12,7 @@
  */
 #include "../src/mbim_frontend/mbim_handlers.h"
 #include "../src/mbim_frontend/mbim_protocol.h"
+#include "../src/modem_state/modem_state.h"
 
 #include <assert.h>
 #include <stdint.h>
@@ -202,6 +203,151 @@ static void test_delete_flags(void)
     assert(deleted == 0);
 }
 
+/* ---- SCA: SMS_CONFIGURATION set/query and insertion into SMS_SEND ---- */
+
+static uint8_t sent_pdu[256];
+static uint32_t sent_len;
+
+static int capture_send(void *user, const uint8_t *pdu, uint32_t pdu_len,
+                        uint32_t *reference)
+{
+    (void)user;
+    memcpy(sent_pdu, pdu, pdu_len);
+    sent_len = pdu_len;
+    *reference = 1;
+    return 0;
+}
+
+static uint32_t sms_cmd(uint8_t *cmd, uint32_t cid, uint32_t cmd_type,
+                        const uint8_t *ib, uint32_t ib_len)
+{
+    memset(cmd, 0, 48);
+    put32(&cmd[0], MBIM_COMMAND_MSG);
+    put32(&cmd[4], 48 + ib_len);
+    put32(&cmd[8], 9);
+    put32(&cmd[12], 1);
+    memcpy(&cmd[20], UUID_SMS, 16);
+    put32(&cmd[36], cid);
+    put32(&cmd[40], cmd_type);
+    put32(&cmd[44], ib_len);
+    if (ib_len)
+        memcpy(&cmd[48], ib, ib_len);
+    return 48 + ib_len;
+}
+
+static uint32_t sms_config_ib(uint8_t *ib, const char *sca)
+{
+    size_t n = strlen(sca);
+
+    memset(ib, 0, 12);
+    put32(&ib[0], 0);                         /* PDU */
+    put32(&ib[4], n ? 12 : 0);
+    put32(&ib[8], (uint32_t)n * 2);
+    for (size_t i = 0; i < n; i++) {
+        ib[12 + 2 * i] = (uint8_t)sca[i];
+        ib[13 + 2 * i] = 0;
+    }
+    return 12 + (uint32_t)n * 2;
+}
+
+/* SCA string of a SMS_CONFIGURATION query (MBIM_SMS_CONFIGURATION_INFO). */
+static void query_sca(struct modem_state *st, char *out)
+{
+    uint8_t cmd[64], resp[1024];
+    uint32_t len = sms_cmd(cmd, MBIM_CID_SMS_CONFIGURATION, 0, NULL, 0);
+    uint32_t resp_len = 0, off, size;
+
+    assert(mbim_handlers_handle_command(cmd, len, st, NULL, resp, &resp_len,
+                                        NULL, NULL));
+    assert(le32(&resp[40]) == MBIM_STATUS_SUCCESS);
+    off = le32(&resp[48 + 16]);               /* ScAddress {offset, size} */
+    size = le32(&resp[48 + 20]);
+    for (uint32_t i = 0; i < size / 2; i++)
+        out[i] = (char)resp[48 + off + 2 * i];
+    out[size / 2] = '\0';
+}
+
+static uint32_t set_sca(struct modem_state *st, const char *sca)
+{
+    uint8_t ib[128], cmd[256], resp[512];
+    uint32_t len = sms_cmd(cmd, MBIM_CID_SMS_CONFIGURATION, 1, ib,
+                           sms_config_ib(ib, sca));
+    uint32_t resp_len = 0;
+
+    memcpy(&cmd[48], ib, len - 48);
+    assert(mbim_handlers_handle_command(cmd, len, st, NULL, resp, &resp_len,
+                                        NULL, NULL));
+    return le32(&resp[40]);
+}
+
+static void send_pdu(struct modem_state *st, const uint8_t *pdu, uint32_t n)
+{
+    struct mbim_handler_actions actions = { .send_sms_ims = capture_send,
+                                            .sms_enabled = true,
+                                            .ims_enabled = true,
+                                            .ims_registered = true };
+    struct mbim_deferred_command deferred;
+    uint8_t ib[256], cmd[512], resp[512];
+    uint32_t len, resp_len = 0;
+
+    put32(&ib[0], 0);
+    put32(&ib[4], 8);                         /* relative to ib + 4 */
+    put32(&ib[8], n);
+    memcpy(&ib[12], pdu, n);
+    len = sms_cmd(cmd, MBIM_CID_SMS_SEND, 1, ib, 12 + n);
+    sent_len = 0;
+    assert(mbim_handlers_handle_command(cmd, len, st, &actions, resp, &resp_len,
+                                        NULL, &deferred));
+    assert(deferred.pending && deferred.kind == MBIM_DEFERRED_SMS_SEND);
+}
+
+static void test_sca(void)
+{
+    /* SMS-SUBMIT to +33611223344, no SCA (first octet 0). */
+    static const uint8_t no_sca[] = {
+        0x00, 0x01, 0x00, 0x0b, 0x91, 0x33, 0x16, 0x21, 0x32, 0x43, 0xf4,
+        0x00, 0x00, 0x00
+    };
+    /* Same TPDU, own SCA +33609001390. */
+    static const uint8_t own_sca[] = {
+        0x07, 0x91, 0x33, 0x06, 0x09, 0x10, 0x93, 0xf0,
+        0x01, 0x00, 0x0b, 0x91, 0x33, 0x16, 0x21, 0x32, 0x43, 0xf4,
+        0x00, 0x00, 0x00
+    };
+    struct modem_state st;
+    char sca[32];
+
+    modem_state_init_defaults(&st);
+
+    /* No SCA anywhere: query empty, PDU forwarded byte-identical. */
+    query_sca(&st, sca);
+    assert(sca[0] == '\0');
+    send_pdu(&st, no_sca, sizeof(no_sca));
+    assert(sent_len == sizeof(no_sca) && !memcmp(sent_pdu, no_sca, sent_len));
+
+    /* Host sets an SCA: stored, reported, inserted into SCA-less PDUs. */
+    assert(set_sca(&st, "+33609001390") == MBIM_STATUS_SUCCESS);
+    query_sca(&st, sca);
+    assert(!strcmp(sca, "+33609001390"));
+    send_pdu(&st, no_sca, sizeof(no_sca));
+    assert(sent_len == sizeof(own_sca) && !memcmp(sent_pdu, own_sca, sent_len));
+
+    /* A PDU with its own SCA is never rewritten. */
+    {
+        uint8_t other[sizeof(own_sca)];
+        memcpy(other, own_sca, sizeof(other));
+        other[3] = 0x07;                       /* a different SCA digit */
+        send_pdu(&st, other, sizeof(other));
+        assert(sent_len == sizeof(other) && !memcmp(sent_pdu, other, sent_len));
+    }
+
+    /* Format-only set keeps the SCA; a malformed one is refused. */
+    assert(set_sca(&st, "") == MBIM_STATUS_SUCCESS);
+    assert(!strcmp(st.sms_sca, "+33609001390"));
+    assert(set_sca(&st, "12a") == MBIM_STATUS_INVALID_PARAMETERS);
+    assert(!strcmp(st.sms_sca, "+33609001390"));
+}
+
 int main(void)
 {
     test_store_append_and_unread();
@@ -209,5 +355,6 @@ int main(void)
     test_read_indication_wire_format_and_lifecycle();
     test_read_flags_and_index();
     test_delete_flags();
+    test_sca();
     return 0;
 }

@@ -8,8 +8,10 @@ struct modem_state;
 
 struct mbim_handler_actions {
     void (*request_register)(void *user);
-    void (*request_connect)(void *user, const char *apn);
-    void (*request_disconnect)(void *user);
+    /* Data PDU session only (never the IMS one). 0 on success; -EBUSY when
+     * another DNN is already up/pending. */
+    int (*request_connect)(void *user, const char *apn);
+    int (*request_disconnect)(void *user);
     void (*set_radio)(void *user, bool on);
     /* SMS over IMS (IMS-only). Returns 0 on success and fills *reference. */
     int (*send_sms_ims)(void *user, const uint8_t *pdu, uint32_t pdu_len,
@@ -17,6 +19,7 @@ struct mbim_handler_actions {
     bool sms_enabled;
     bool ims_enabled;
     bool ims_registered;
+    bool connect_pending;     /* a deferred CONNECT awaits completion */
     void *user;
 };
 
@@ -34,16 +37,29 @@ struct mbim_vendor_event {
 };
 
 /*
- * A command whose COMMAND_DONE cannot be produced synchronously. SMS_SEND is
- * the only case today: it must not report success until the network answered
- * with RP-ACK (or failed/timed out). Core stores the header below and emits the
- * final COMMAND_DONE from its EP0 tick once the IMS service reports a result.
+ * A command whose COMMAND_DONE cannot be produced synchronously:
+ *  - SMS_SEND must not report success until the network answered with RP-ACK
+ *    (or failed/timed out);
+ *  - CONNECT reports the real PDU session outcome (accepted, rejected,
+ *    released), not the mere request.
+ * Core stores the header below and emits the final COMMAND_DONE from its EP0
+ * tick once the outcome is known.
  */
+enum mbim_deferred_kind {
+    MBIM_DEFERRED_NONE = 0,
+    MBIM_DEFERRED_SMS_SEND,
+    MBIM_DEFERRED_CONNECT,
+};
+
 struct mbim_deferred_command {
     bool pending;
+    enum mbim_deferred_kind kind;
     uint32_t tid;
     uint32_t cid;
-    uint32_t message_reference;
+    uint32_t message_reference;   /* SMS_SEND */
+    uint32_t session_id;          /* CONNECT: host SessionId to echo */
+    bool activate;                /* CONNECT: requested direction */
+    uint32_t start_attempt;       /* CONNECT: data_attempt when requested */
     uint8_t header[48];   /* original MBIM_COMMAND_MSG header, for the reply */
 };
 

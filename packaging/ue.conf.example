@@ -51,6 +51,11 @@ enabled=true
 [sms]
 enabled=true
 transport=ims
+# Default service centre address, inserted in submitted PDUs without one and
+# reported by MBIM SMS_CONFIGURATION (the host may change it).
+# sca=+33609001390
+# Optional SMSC PSI (Request-URI of MO MESSAGE); default: tel:<SCA> or home realm.
+# smsc_psi=sip:smsc@ims.example.test
 
 # Optional capture of the internal IMS user plane (raw IP on the IMS PDU
 # session) as a libpcap file, for inspecting SIP/RTP with Wireshark/tcpdump.

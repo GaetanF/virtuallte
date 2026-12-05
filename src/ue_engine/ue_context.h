@@ -32,6 +32,14 @@ struct ue_context {
     struct ue_instance_config cfg;
     struct ue_mm_ctx mm;
     struct ue_sm_ctx sm;
+    /*
+     * Host intent for the data PDU session. SM's connect/disconnect flags are
+     * one-shot (cleared when MM is not registered or once a procedure ends),
+     * so auto-connect after registration is gated on this durable flag: a host
+     * DISCONNECT stays disconnected, a CONNECT issued before registration is
+     * honoured once registered. True at boot (autonomous data session).
+     */
+    bool data_wanted;
 
     /* User plane data path (target: real IP traffic) */
     struct ue_up_ctx up;

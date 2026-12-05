@@ -1,0 +1,203 @@
+#include "mbim_connect.h"
+
+#include <string.h>
+#include <strings.h>
+
+#include "../common/utils.h"
+#include "mbim_protocol.h"
+#include "mbim_wire.h"
+
+/* MBIMContextTypeInternet */
+static const uint8_t context_type_internet[16] = {
+    0x7e, 0x5e, 0x2a, 0x7e, 0x4e, 0x6f, 0x72, 0x72,
+    0x73, 0x6b, 0x65, 0x6e, 0x7e, 0x5e, 0x2a, 0x7e
+};
+
+/*
+ * MBIM_SET_CONNECT:
+ *   0 SessionId  4 ActivationCommand  8/12 AccessString (offset/size, UTF-16LE,
+ *   offset from the InformationBuffer start)  16/20 UserName  24/28 Password
+ *   32 Compression  36 AuthProtocol  40 IPType  44 ContextType (UUID)
+ */
+uint32_t mbim_connect_parse_set(const uint8_t *ib, uint32_t ib_len,
+                                struct mbim_connect_request *out)
+{
+    uint32_t off, size, cmd;
+
+    if (!ib || !out)
+        return MBIM_STATUS_INVALID_PARAMETERS;
+    memset(out, 0, sizeof(*out));
+    /* Hosts in the field send at least SessionId + ActivationCommand; accept
+     * a short buffer as "default DNN, default IP type". */
+    if (ib_len < 8)
+        return MBIM_STATUS_INVALID_PARAMETERS;
+    out->session_id = get_le32(&ib[0]);
+    cmd = get_le32(&ib[4]);
+    if (cmd > 1)
+        return MBIM_STATUS_INVALID_PARAMETERS;
+    out->activate = (cmd == 1);
+    if (ib_len >= 44)
+        out->ip_type = get_le32(&ib[40]);
+    if (ib_len < 16)
+        return MBIM_STATUS_SUCCESS;
+
+    off = get_le32(&ib[8]);
+    size = get_le32(&ib[12]);
+    /* DNN labels are printable ASCII without spaces (TS 23.003 §9.1). */
+    if (mbim_wire_read_ascii(ib, ib_len, off, size, out->access_string,
+                             sizeof(out->access_string)) != 0 ||
+        strchr(out->access_string, ' '))
+        return MBIM_STATUS_INVALID_ACCESS_STRING;
+    return MBIM_STATUS_SUCCESS;
+}
+
+static bool session_owned_by_other(const struct modem_state *st,
+                                   uint32_t session_id)
+{
+    return st->connect_session_bound && st->connect_session_id != session_id;
+}
+
+static void reply(struct mbim_connect_decision *out, uint32_t status,
+                  uint32_t state)
+{
+    out->action = MBIM_CONNECT_ACT_REPLY;
+    out->status = status;
+    out->activation_state = state;
+}
+
+void mbim_connect_decide(const struct modem_state *st,
+                         const struct mbim_connect_request *req,
+                         bool ims_enabled, bool busy,
+                         struct mbim_connect_decision *out)
+{
+    const char *dnn = req->access_string[0] ? req->access_string : st->apn;
+    bool same_dnn = !req->access_string[0] ||
+                    !strcasecmp(req->access_string, st->apn);
+
+    memset(out, 0, sizeof(*out));
+    if (busy) {
+        reply(out, MBIM_STATUS_BUSY, MBIM_ACTIVATION_STATE_UNKNOWN);
+        return;
+    }
+
+    if (!req->activate) {
+        /* Another host session id: nothing of ours to tear down. */
+        if (session_owned_by_other(st, req->session_id)) {
+            reply(out, MBIM_STATUS_SUCCESS, MBIM_ACTIVATION_STATE_DEACTIVATED);
+            return;
+        }
+        out->action = (st->data_state == MODEM_DATA_INACTIVE)
+                          ? MBIM_CONNECT_ACT_STOP_REPLY : MBIM_CONNECT_ACT_STOP;
+        out->status = MBIM_STATUS_SUCCESS;
+        out->activation_state = MBIM_ACTIVATION_STATE_DEACTIVATED;
+        return;
+    }
+
+    /* The IMS PDU is internal; the host never gets (or tears down) it. */
+    if (ims_enabled && req->access_string[0] &&
+        !strcasecmp(req->access_string, MODEM_IMS_DNN)) {
+        reply(out, MBIM_STATUS_INVALID_ACCESS_STRING,
+              MBIM_ACTIVATION_STATE_DEACTIVATED);
+        return;
+    }
+
+    /* One data session: a second id, or another DNN while one is up. */
+    if (st->data_state != MODEM_DATA_INACTIVE &&
+        (session_owned_by_other(st, req->session_id) || !same_dnn)) {
+        reply(out, MBIM_STATUS_MAX_ACTIVATED_CONTEXTS,
+              MBIM_ACTIVATION_STATE_DEACTIVATED);
+        return;
+    }
+
+    if (st->data_state == MODEM_DATA_ACTIVE) {
+        reply(out, MBIM_STATUS_SUCCESS, MBIM_ACTIVATION_STATE_ACTIVATED);
+        return;
+    }
+    out->action = MBIM_CONNECT_ACT_START;
+    out->dnn = dnn;
+}
+
+uint32_t mbim_connect_query_state(const struct modem_state *st,
+                                  uint32_t session_id)
+{
+    if (session_owned_by_other(st, session_id))
+        return MBIM_ACTIVATION_STATE_DEACTIVATED;
+    switch (st->data_state) {
+    case MODEM_DATA_ACTIVE:
+        return MBIM_ACTIVATION_STATE_ACTIVATED;
+    case MODEM_DATA_ACTIVATING:
+        return MBIM_ACTIVATION_STATE_ACTIVATING;
+    case MODEM_DATA_DEACTIVATING:
+        return MBIM_ACTIVATION_STATE_DEACTIVATING;
+    case MODEM_DATA_INACTIVE:
+    default:
+        return MBIM_ACTIVATION_STATE_DEACTIVATED;
+    }
+}
+
+bool mbim_connect_poll(const struct modem_state *st, bool activate,
+                       uint32_t start_attempt, bool deadline_passed,
+                       uint32_t *status, uint32_t *activation_state,
+                       uint32_t *nw_error)
+{
+    *nw_error = 0;
+    if (activate) {
+        if (st->data_state == MODEM_DATA_ACTIVE) {
+            *status = MBIM_STATUS_SUCCESS;
+            *activation_state = MBIM_ACTIVATION_STATE_ACTIVATED;
+            return true;
+        }
+        /* A new attempt ended in a reject (or T3580 exhaustion). */
+        if (st->data_rejected && st->data_attempt != start_attempt) {
+            *status = MBIM_STATUS_FAILURE;
+            *activation_state = MBIM_ACTIVATION_STATE_DEACTIVATED;
+            *nw_error = st->data_nw_error;
+            return true;
+        }
+    } else if (st->data_state == MODEM_DATA_INACTIVE) {
+        *status = MBIM_STATUS_SUCCESS;
+        *activation_state = MBIM_ACTIVATION_STATE_DEACTIVATED;
+        return true;
+    }
+    if (deadline_passed) {
+        *status = MBIM_STATUS_FAILURE;
+        *activation_state = mbim_connect_query_state(st, st->connect_session_id);
+        return true;
+    }
+    return false;
+}
+
+void mbim_connect_build_info(uint8_t out[MBIM_CONNECT_INFO_LEN],
+                             uint32_t session_id, uint32_t activation_state,
+                             uint32_t nw_error)
+{
+    memset(out, 0, MBIM_CONNECT_INFO_LEN);
+    put_le32(&out[0], session_id);
+    put_le32(&out[4], activation_state);
+    put_le32(&out[8], 0);                          /* VoiceCallState: none */
+    put_le32(&out[12], MBIM_CONTEXT_IP_TYPE_IPV4); /* the engine is IPv4 */
+    memcpy(&out[16], context_type_internet, 16);
+    put_le32(&out[32], nw_error);
+}
+
+uint32_t mbim_connect_build_done(uint8_t *out, uint32_t cap,
+                                 const uint8_t cmd_header[48],
+                                 uint32_t status, uint32_t session_id,
+                                 uint32_t activation_state, uint32_t nw_error)
+{
+    const uint32_t len = 48 + MBIM_CONNECT_INFO_LEN;
+
+    if (!out || cap < len)
+        return 0;
+    memset(out, 0, 48);
+    put_le32(&out[0], MBIM_COMMAND_DONE);
+    put_le32(&out[4], len);
+    memcpy(&out[8], &cmd_header[8], 4);            /* TransactionId */
+    put_le32(&out[12], 1);
+    put_le32(&out[16], 0);
+    memcpy(&out[20], &cmd_header[20], 20);         /* service UUID + CID */
+    put_le32(&out[40], status);
+    put_le32(&out[44], MBIM_CONNECT_INFO_LEN);
+    mbim_connect_build_info(&out[48], session_id, activation_state, nw_error);
+    return len;
+}

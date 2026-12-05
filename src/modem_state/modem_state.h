@@ -26,6 +26,17 @@ struct modem_ip_config {
     uint32_t mtu;
 };
 
+/* DNN of the internal IMS PDU session (never offered to the MBIM host). */
+#define MODEM_IMS_DNN "ims"
+
+/* Real state of the data PDU session (mirrors the engine SM state). */
+enum modem_data_state {
+    MODEM_DATA_INACTIVE = 0,
+    MODEM_DATA_ACTIVATING,
+    MODEM_DATA_ACTIVE,
+    MODEM_DATA_DEACTIVATING,
+};
+
 struct modem_state {
     bool sim_ready;
     bool radio_hw_on;
@@ -33,9 +44,19 @@ struct modem_state {
     bool registered_home;
     bool packet_attached;
     bool serving_connected;
-    bool connect_activated;
+    bool connect_activated;          /* data PDU ACTIVE (data-plane gate) */
+    /* MBIM SessionId the host activated the data session with. Owned by the
+     * MBIM frontend; never the 5GS PDU session id. */
     uint32_t connect_session_id;
-    char apn[64];
+    bool connect_session_bound;      /* host has claimed connect_session_id */
+    enum modem_data_state data_state;
+    uint32_t data_attempt;           /* establishment attempt counter */
+    bool data_rejected;              /* last attempt rejected/abandoned */
+    uint32_t data_nw_error;          /* 5GSM cause of the last reject */
+    char apn[64];                    /* DNN of the data session (or default) */
+    /* SMS service-centre address ("+digits"), from [sms] sca or set by the
+     * host with SMS_CONFIGURATION. Empty = none. */
+    char sms_sca[24];
     struct modem_identity identity;
     struct modem_operator oper;
     struct modem_ip_config ip;

@@ -112,8 +112,8 @@ Key sections:
 | `[network]`        | `mcc`, `mnc`, `dnn`, operator name, `pdu_type`, `slice_sst`.  |
 | `[ran]`            | `gnb_address`, `gnb_port` (RLS, default 4997).                |
 | `[backend]`        | `mode=real`.                                                  |
-| `[ims]`            | `enabled` — enable SMS over IMS.                              |
-| `[sms]`            | `enabled`, `transport` (`ims`).                               |
+| `[ims]`            | `enabled` — enable IMS (SMS); `realm`/`impi`/`impu` overrides. |
+| `[sms]`            | `enabled`, `transport` (`ims`), `sca` (default SMSC address), `smsc_psi`. |
 | `[logging]`        | global `level`; `[logging.domains]` for per-domain levels.    |
 
 Log domains include `mbim`, `ran`, `mm`, `sm`, `up`, `rrc`, `nas`, `ims`.

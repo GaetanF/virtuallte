@@ -1,0 +1,356 @@
+/*
+ * MBIM_CID_CONNECT: request parsing, the single-session decision table, the
+ * deferred completion rules and the handler wiring (actions + deferred slot).
+ * Portable: no gadget, no engine.
+ */
+#include "../src/mbim_frontend/mbim_connect.h"
+#include "../src/mbim_frontend/mbim_handlers.h"
+#include "../src/mbim_frontend/mbim_protocol.h"
+#include "../src/modem_state/modem_state.h"
+
+#include <assert.h>
+#include <errno.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+static uint32_t le32(const uint8_t *p)
+{
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+           ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static void put32(uint8_t *p, uint32_t v)
+{
+    p[0] = (uint8_t)v;
+    p[1] = (uint8_t)(v >> 8);
+    p[2] = (uint8_t)(v >> 16);
+    p[3] = (uint8_t)(v >> 24);
+}
+
+/* MBIM_SET_CONNECT IB with an UTF-16LE AccessString after the fixed part. */
+static uint32_t build_set_ib(uint8_t *ib, uint32_t session, uint32_t command,
+                             const char *apn, uint32_t ip_type)
+{
+    uint32_t n = MBIM_CONNECT_SET_FIXED_LEN;
+    size_t alen = apn ? strlen(apn) : 0;
+
+    memset(ib, 0, MBIM_CONNECT_SET_FIXED_LEN);
+    put32(&ib[0], session);
+    put32(&ib[4], command);
+    if (alen) {
+        put32(&ib[8], n);
+        put32(&ib[12], (uint32_t)alen * 2);
+        for (size_t i = 0; i < alen; i++) {
+            ib[n + 2 * i] = (uint8_t)apn[i];
+            ib[n + 2 * i + 1] = 0;
+        }
+        n += (uint32_t)alen * 2;
+        n = (n + 3u) & ~3u;
+    }
+    put32(&ib[40], ip_type);
+    return n;
+}
+
+static void base_state(struct modem_state *st, enum modem_data_state data)
+{
+    modem_state_init_defaults(st);
+    st->data_state = data;
+    st->connect_activated = (data == MODEM_DATA_ACTIVE);
+    strcpy(st->apn, "internet");
+}
+
+static void test_parse(void)
+{
+    uint8_t ib[256];
+    struct mbim_connect_request r;
+    uint32_t n;
+
+    n = build_set_ib(ib, 3, 1, "web.lab", 3);
+    assert(mbim_connect_parse_set(ib, n, &r) == MBIM_STATUS_SUCCESS);
+    assert(r.session_id == 3 && r.activate && r.ip_type == 3);
+    assert(!strcmp(r.access_string, "web.lab"));
+
+    n = build_set_ib(ib, 0, 0, NULL, 0);
+    assert(mbim_connect_parse_set(ib, n, &r) == MBIM_STATUS_SUCCESS);
+    assert(!r.activate && r.access_string[0] == '\0');
+
+    /* SessionId + ActivationCommand only. */
+    assert(mbim_connect_parse_set(ib, 8, &r) == MBIM_STATUS_SUCCESS);
+    assert(mbim_connect_parse_set(ib, 4, &r) == MBIM_STATUS_INVALID_PARAMETERS);
+
+    n = build_set_ib(ib, 0, 2, NULL, 0);
+    assert(mbim_connect_parse_set(ib, n, &r) == MBIM_STATUS_INVALID_PARAMETERS);
+
+    n = build_set_ib(ib, 0, 1, "internet", 1);
+    put32(&ib[12], 15);                          /* odd UTF-16 size */
+    assert(mbim_connect_parse_set(ib, n, &r) == MBIM_STATUS_INVALID_ACCESS_STRING);
+    n = build_set_ib(ib, 0, 1, "internet", 1);
+    put32(&ib[8], 250);                          /* out of the buffer */
+    assert(mbim_connect_parse_set(ib, n, &r) == MBIM_STATUS_INVALID_ACCESS_STRING);
+    n = build_set_ib(ib, 0, 1, "inter net", 1);  /* not a DNN */
+    assert(mbim_connect_parse_set(ib, n, &r) == MBIM_STATUS_INVALID_ACCESS_STRING);
+    n = build_set_ib(ib, 0, 1, "internet", 1);
+    ib[MBIM_CONNECT_SET_FIXED_LEN + 1] = 0x01;   /* non-ASCII code unit */
+    assert(mbim_connect_parse_set(ib, n, &r) == MBIM_STATUS_INVALID_ACCESS_STRING);
+}
+
+static void test_decide(void)
+{
+    struct modem_state st;
+    struct mbim_connect_request r = { .session_id = 0, .activate = true };
+    struct mbim_connect_decision d;
+
+    /* Already up on the default DNN (auto-connect): answer at once. */
+    base_state(&st, MODEM_DATA_ACTIVE);
+    mbim_connect_decide(&st, &r, true, false, &d);
+    assert(d.action == MBIM_CONNECT_ACT_REPLY && d.status == MBIM_STATUS_SUCCESS &&
+           d.activation_state == MBIM_ACTIVATION_STATE_ACTIVATED);
+    strcpy(r.access_string, "INTERNET");          /* DNNs are case-insensitive */
+    mbim_connect_decide(&st, &r, true, false, &d);
+    assert(d.action == MBIM_CONNECT_ACT_REPLY && d.status == MBIM_STATUS_SUCCESS);
+
+    /* Another DNN, or another session id, while one is up. */
+    strcpy(r.access_string, "other");
+    mbim_connect_decide(&st, &r, true, false, &d);
+    assert(d.status == MBIM_STATUS_MAX_ACTIVATED_CONTEXTS);
+    r.access_string[0] = '\0';
+    st.connect_session_bound = true;
+    st.connect_session_id = 0;
+    r.session_id = 1;
+    mbim_connect_decide(&st, &r, true, false, &d);
+    assert(d.status == MBIM_STATUS_MAX_ACTIVATED_CONTEXTS);
+    r.session_id = 0;
+
+    /* The IMS DNN is internal. */
+    base_state(&st, MODEM_DATA_INACTIVE);
+    strcpy(r.access_string, "ims");
+    mbim_connect_decide(&st, &r, true, false, &d);
+    assert(d.status == MBIM_STATUS_INVALID_ACCESS_STRING);
+    mbim_connect_decide(&st, &r, false, false, &d);   /* no IMS: plain DNN */
+    assert(d.action == MBIM_CONNECT_ACT_START && !strcmp(d.dnn, "ims"));
+
+    /* Inactive: request with the AccessString, or the default DNN. */
+    strcpy(r.access_string, "web.lab");
+    mbim_connect_decide(&st, &r, true, false, &d);
+    assert(d.action == MBIM_CONNECT_ACT_START && !strcmp(d.dnn, "web.lab"));
+    r.access_string[0] = '\0';
+    mbim_connect_decide(&st, &r, true, false, &d);
+    assert(d.action == MBIM_CONNECT_ACT_START && !strcmp(d.dnn, "internet"));
+
+    /* A pending CONNECT makes the next one busy. */
+    mbim_connect_decide(&st, &r, true, true, &d);
+    assert(d.action == MBIM_CONNECT_ACT_REPLY && d.status == MBIM_STATUS_BUSY);
+
+    /* Deactivate: wait while there is something to release. */
+    r.activate = false;
+    mbim_connect_decide(&st, &r, true, false, &d);
+    assert(d.action == MBIM_CONNECT_ACT_STOP_REPLY);
+    base_state(&st, MODEM_DATA_ACTIVE);
+    mbim_connect_decide(&st, &r, true, false, &d);
+    assert(d.action == MBIM_CONNECT_ACT_STOP);
+    st.connect_session_bound = true;
+    st.connect_session_id = 4;
+    mbim_connect_decide(&st, &r, true, false, &d);  /* not the host's session */
+    assert(d.action == MBIM_CONNECT_ACT_REPLY &&
+           d.activation_state == MBIM_ACTIVATION_STATE_DEACTIVATED);
+}
+
+static void test_query_and_poll(void)
+{
+    struct modem_state st;
+    uint32_t status, act, nw;
+
+    base_state(&st, MODEM_DATA_ACTIVATING);
+    assert(mbim_connect_query_state(&st, 0) == MBIM_ACTIVATION_STATE_ACTIVATING);
+    st.data_state = MODEM_DATA_DEACTIVATING;
+    assert(mbim_connect_query_state(&st, 0) == MBIM_ACTIVATION_STATE_DEACTIVATING);
+    st.data_state = MODEM_DATA_ACTIVE;
+    st.connect_session_bound = true;
+    st.connect_session_id = 2;
+    assert(mbim_connect_query_state(&st, 2) == MBIM_ACTIVATION_STATE_ACTIVATED);
+    assert(mbim_connect_query_state(&st, 0) == MBIM_ACTIVATION_STATE_DEACTIVATED);
+
+    /* Activation: pending until ACTIVE. */
+    base_state(&st, MODEM_DATA_ACTIVATING);
+    st.data_attempt = 5;
+    assert(!mbim_connect_poll(&st, true, 4, false, &status, &act, &nw));
+    st.data_state = MODEM_DATA_ACTIVE;
+    assert(mbim_connect_poll(&st, true, 4, false, &status, &act, &nw));
+    assert(status == MBIM_STATUS_SUCCESS && act == MBIM_ACTIVATION_STATE_ACTIVATED);
+
+    /* A reject left over from before the request is not ours. */
+    base_state(&st, MODEM_DATA_INACTIVE);
+    st.data_rejected = true;
+    st.data_attempt = 7;
+    st.data_nw_error = 27;
+    assert(!mbim_connect_poll(&st, true, 7, false, &status, &act, &nw));
+    st.data_attempt = 8;
+    assert(mbim_connect_poll(&st, true, 7, false, &status, &act, &nw));
+    assert(status == MBIM_STATUS_FAILURE && nw == 27 &&
+           act == MBIM_ACTIVATION_STATE_DEACTIVATED);
+
+    /* Deadline. */
+    base_state(&st, MODEM_DATA_ACTIVATING);
+    assert(mbim_connect_poll(&st, true, 0, true, &status, &act, &nw));
+    assert(status == MBIM_STATUS_FAILURE);
+
+    /* Deactivation: pending until INACTIVE. */
+    base_state(&st, MODEM_DATA_DEACTIVATING);
+    assert(!mbim_connect_poll(&st, false, 0, false, &status, &act, &nw));
+    st.data_state = MODEM_DATA_INACTIVE;
+    assert(mbim_connect_poll(&st, false, 0, false, &status, &act, &nw));
+    assert(status == MBIM_STATUS_SUCCESS && act == MBIM_ACTIVATION_STATE_DEACTIVATED);
+}
+
+static void test_build_done(void)
+{
+    uint8_t hdr[48] = {0}, out[128];
+    uint32_t len;
+
+    put32(&hdr[0], MBIM_COMMAND_MSG);
+    put32(&hdr[8], 0x1234);
+    memcpy(&hdr[20], UUID_BASIC_CONNECT, 16);
+    put32(&hdr[36], MBIM_CID_CONNECT);
+    assert(mbim_connect_build_done(out, 50, hdr, 0, 0, 1, 0) == 0);
+    len = mbim_connect_build_done(out, sizeof(out), hdr, MBIM_STATUS_FAILURE, 3,
+                                  MBIM_ACTIVATION_STATE_DEACTIVATED, 26);
+    assert(len == 84);
+    assert(le32(&out[0]) == MBIM_COMMAND_DONE && le32(&out[4]) == 84);
+    assert(le32(&out[8]) == 0x1234 && le32(&out[12]) == 1 && le32(&out[16]) == 0);
+    assert(!memcmp(&out[20], UUID_BASIC_CONNECT, 16));
+    assert(le32(&out[36]) == MBIM_CID_CONNECT);
+    assert(le32(&out[40]) == MBIM_STATUS_FAILURE && le32(&out[44]) == 36);
+    assert(le32(&out[48]) == 3 && le32(&out[52]) == MBIM_ACTIVATION_STATE_DEACTIVATED);
+    assert(le32(&out[60]) == MBIM_CONTEXT_IP_TYPE_IPV4 && le32(&out[80]) == 26);
+}
+
+/* ---- handler wiring ---- */
+
+static struct {
+    int connects, disconnects;
+    char apn[64];
+    int connect_rc;
+} fake;
+
+static int fake_connect(void *user, const char *apn)
+{
+    (void)user;
+    fake.connects++;
+    snprintf(fake.apn, sizeof(fake.apn), "%s", apn);
+    return fake.connect_rc;
+}
+
+static int fake_disconnect(void *user)
+{
+    (void)user;
+    fake.disconnects++;
+    return 0;
+}
+
+static uint32_t build_cmd(uint8_t *cmd, uint32_t tid, uint32_t cmd_type,
+                          const uint8_t *ib, uint32_t ib_len)
+{
+    memset(cmd, 0, 48);
+    put32(&cmd[0], MBIM_COMMAND_MSG);
+    put32(&cmd[4], 48 + ib_len);
+    put32(&cmd[8], tid);
+    put32(&cmd[12], 1);
+    memcpy(&cmd[20], UUID_BASIC_CONNECT, 16);
+    put32(&cmd[36], MBIM_CID_CONNECT);
+    put32(&cmd[40], cmd_type);
+    put32(&cmd[44], ib_len);
+    memcpy(&cmd[48], ib, ib_len);
+    return 48 + ib_len;
+}
+
+static void test_handler(void)
+{
+    struct modem_state st;
+    struct mbim_handler_actions actions = {
+        .request_connect = fake_connect,
+        .request_disconnect = fake_disconnect,
+        .ims_enabled = true,
+    };
+    struct mbim_deferred_command deferred;
+    struct mbim_vendor_event ev;
+    uint8_t ib[256], cmd[512], resp[4096];
+    uint32_t n, len, resp_len;
+
+    /* Auto-connected session, host activates session 0: immediate answer. */
+    base_state(&st, MODEM_DATA_ACTIVE);
+    memset(&fake, 0, sizeof(fake));
+    n = build_set_ib(ib, 0, 1, NULL, 1);
+    len = build_cmd(cmd, 7, 1, ib, n);
+    assert(mbim_handlers_handle_command(cmd, len, &st, &actions, resp, &resp_len,
+                                        &ev, &deferred));
+    assert(!deferred.pending && resp_len == 84);
+    assert(le32(&resp[40]) == MBIM_STATUS_SUCCESS);
+    assert(le32(&resp[48]) == 0 && le32(&resp[52]) == MBIM_ACTIVATION_STATE_ACTIVATED);
+    assert(fake.connects == 0 && st.connect_session_bound);
+
+    /* Query echoes the requested session id (never the 5GS PSI). */
+    put32(ib, 0);
+    len = build_cmd(cmd, 8, 0, ib, 4);
+    assert(mbim_handlers_handle_command(cmd, len, &st, &actions, resp, &resp_len,
+                                        &ev, &deferred));
+    assert(resp_len == 84 && le32(&resp[48]) == 0 &&
+           le32(&resp[52]) == MBIM_ACTIVATION_STATE_ACTIVATED);
+
+    /* Deactivate: release requested, answer deferred; radio untouched. */
+    n = build_set_ib(ib, 0, 0, NULL, 1);
+    len = build_cmd(cmd, 9, 1, ib, n);
+    assert(mbim_handlers_handle_command(cmd, len, &st, &actions, resp, &resp_len,
+                                        &ev, &deferred));
+    assert(deferred.pending && deferred.kind == MBIM_DEFERRED_CONNECT);
+    assert(!deferred.activate && deferred.tid == 9 && resp_len == 0);
+    assert(fake.disconnects == 1 && !st.connect_session_bound);
+
+    /* Inactive, host activates session 5 on another APN: deferred. */
+    base_state(&st, MODEM_DATA_INACTIVE);
+    st.data_attempt = 3;
+    n = build_set_ib(ib, 5, 1, "web.lab", 1);
+    len = build_cmd(cmd, 10, 1, ib, n);
+    assert(mbim_handlers_handle_command(cmd, len, &st, &actions, resp, &resp_len,
+                                        &ev, &deferred));
+    assert(deferred.pending && deferred.activate && deferred.session_id == 5);
+    assert(deferred.start_attempt == 3 && !memcmp(deferred.header, cmd, 48));
+    assert(fake.connects == 1 && !strcmp(fake.apn, "web.lab"));
+    assert(st.connect_session_bound && st.connect_session_id == 5);
+
+    /* While pending: BUSY, no second request. */
+    actions.connect_pending = true;
+    assert(mbim_handlers_handle_command(cmd, len, &st, &actions, resp, &resp_len,
+                                        &ev, &deferred));
+    assert(!deferred.pending && resp_len == 48 &&
+           le32(&resp[40]) == MBIM_STATUS_BUSY && fake.connects == 1);
+    actions.connect_pending = false;
+
+    /* The engine refuses (another DNN pending): MAX_ACTIVATED_CONTEXTS. */
+    base_state(&st, MODEM_DATA_INACTIVE);
+    fake.connect_rc = -EBUSY;
+    assert(mbim_handlers_handle_command(cmd, len, &st, &actions, resp, &resp_len,
+                                        &ev, &deferred));
+    assert(!deferred.pending && le32(&resp[40]) == MBIM_STATUS_MAX_ACTIVATED_CONTEXTS);
+    assert(!st.connect_session_bound);
+    fake.connect_rc = 0;
+
+    /* The internal IMS APN is refused. */
+    n = build_set_ib(ib, 0, 1, "ims", 1);
+    len = build_cmd(cmd, 11, 1, ib, n);
+    assert(mbim_handlers_handle_command(cmd, len, &st, &actions, resp, &resp_len,
+                                        &ev, &deferred));
+    assert(le32(&resp[40]) == MBIM_STATUS_INVALID_ACCESS_STRING);
+    assert(fake.connects == 2);       /* not even requested */
+}
+
+int main(void)
+{
+    test_parse();
+    test_decide();
+    test_query_and_poll();
+    test_build_done();
+    test_handler();
+    printf("mbim_connect_test: OK\n");
+    return 0;
+}
