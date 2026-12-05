@@ -43,6 +43,9 @@ static void write_config_file(const char *path)
             "\n"
             "[ims]\n"
             "enabled = yes\n"
+            "realm = ims.example.test\n"
+            "impi = subscriber@ims.example.test\n"
+            "impu = sip:alice@ims.example.test\n"
             "\n"
             "[sms]\n"
             "enabled = true\n"
@@ -69,6 +72,7 @@ static void test_defaults_and_finalize(void)
     assert(!strcmp(cfg.network.dnn, "internet"));
     assert(cfg.sim.sim_present);
     assert(cfg.ims.enabled);
+    assert(!cfg.ims.realm[0] && !cfg.ims.impi[0] && !cfg.ims.impu[0]);
     assert(cfg.sms.enabled);
     assert(cfg.sms.transport == UE_SMS_TRANSPORT_IMS);
     assert(!cfg.pcap.enabled);
@@ -114,6 +118,9 @@ static void test_load_file(void)
     assert(!strcmp(cfg.ran.gnb_address, "10.0.0.1"));
     assert(cfg.ran.gnb_port == 38412);
     assert(cfg.ims.enabled);
+    assert(!strcmp(cfg.ims.realm, "ims.example.test"));
+    assert(!strcmp(cfg.ims.impi, "subscriber@ims.example.test"));
+    assert(!strcmp(cfg.ims.impu, "sip:alice@ims.example.test"));
     assert(cfg.sms.enabled);
     assert(cfg.sms.transport == UE_SMS_TRANSPORT_IMS);
     assert(cfg.pcap.enabled);
@@ -125,6 +132,8 @@ static void test_load_file(void)
     assert(!strcmp(cfg.logging.domain_names[1], "NAS"));
     assert(!strcmp(cfg.logging.domain_levels[1], "trace"));
     assert(ue_instance_config_validate(&cfg) == 0);
+    snprintf(cfg.ims.impu, sizeof(cfg.ims.impu), "tel:123");
+    assert(ue_instance_config_validate(&cfg) != 0);
 }
 
 int main(void)

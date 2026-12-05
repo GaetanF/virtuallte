@@ -165,6 +165,26 @@ int ue_instance_config_load_file(struct ue_instance_config *cfg, const char *pat
                 bool b;
                 if (parse_bool(value, &b) == 0)
                     cfg->ims.enabled = b;
+            } else if (!strcasecmp(key, "realm") ||
+                       !strcasecmp(key, "impi") ||
+                       !strcasecmp(key, "impu")) {
+                char *dest;
+                size_t cap;
+                if (!strcasecmp(key, "realm")) {
+                    dest = cfg->ims.realm;
+                    cap = sizeof(cfg->ims.realm);
+                } else if (!strcasecmp(key, "impi")) {
+                    dest = cfg->ims.impi;
+                    cap = sizeof(cfg->ims.impi);
+                } else {
+                    dest = cfg->ims.impu;
+                    cap = sizeof(cfg->ims.impu);
+                }
+                if (strlen(value) >= cap) {
+                    fclose(f);
+                    return -1;
+                }
+                memcpy(dest, value, strlen(value) + 1);
             }
         } else if (!strcasecmp(section, "sms")) {
             if (!strcasecmp(key, "enabled")) {
@@ -265,6 +285,14 @@ int ue_instance_config_validate(const struct ue_instance_config *cfg)
 
     if (is_empty(cfg->network.mcc) || is_empty(cfg->network.mnc) ||
         is_empty(cfg->network.dnn) || is_empty(cfg->network.operator_long))
+        return -1;
+
+    /* These values are used in SIP headers. Do not allow header injection or
+     * whitespace, and require an explicitly configured IMPU to be a SIP URI. */
+    if (strpbrk(cfg->ims.realm, " \t\r\n\"<>") ||
+        strpbrk(cfg->ims.impi, " \t\r\n\"<>") ||
+        strpbrk(cfg->ims.impu, " \t\r\n\"<>") ||
+        (cfg->ims.impu[0] && strncasecmp(cfg->ims.impu, "sip:", 4)))
         return -1;
 
     return 0;

@@ -195,14 +195,14 @@ static void test_init_failure(void)
  * REGISTER registers the UE, the MO send leaves on the internal IP path, and
  * the RP-ACK arrives as a SIP MESSAGE on the same path.
  */
-static int fake_tx_count;
+static atomic_int fake_tx_count;
 
 static int fake_tx_cb(const uint8_t *packet, size_t packet_len, void *user_data)
 {
     (void)packet;
     (void)packet_len;
     (void)user_data;
-    fake_tx_count++;
+    atomic_fetch_add(&fake_tx_count, 1);
     return 0;
 }
 
@@ -358,9 +358,9 @@ static uint32_t submit_sms_send(struct mbim_handler_actions *actions,
 
 static void wait_tx_count(int want)
 {
-    for (int i = 0; i < 3000 && fake_tx_count < want; i++)
+    for (int i = 0; i < 3000 && atomic_load(&fake_tx_count) < want; i++)
         usleep(1000);
-    assert(fake_tx_count >= want);
+    assert(atomic_load(&fake_tx_count) >= want);
 }
 
 /* Tick until the deferred send completes. The RP outcome is produced by the
@@ -415,11 +415,12 @@ static void test_deferred_sms_send_lifecycle(void)
     /* --- 1. RP-ACK: the deferred send completes with SUCCESS --- */
     set_ims_pdu_state(true);
     ims_accept_register();
-    fake_tx_count = 0;
+    atomic_store(&fake_tx_count, 0);
 
+    base = atomic_load(&fake_tx_count);
     ref = submit_sms_send(&actions, &deferred, 42);
     arm_deferred_sms(42, &deferred, test_now_ms() + 45000);
-    wait_tx_count(fake_tx_count + 1);    /* the MO send left on the path */
+    wait_tx_count(base + 1);    /* the MO send left on the path */
 
     ims_inject_rp_ack((uint8_t)ref);
     tick_until_done();
@@ -427,7 +428,7 @@ static void test_deferred_sms_send_lifecycle(void)
     assert_done_status(42, MBIM_STATUS_SUCCESS);
 
     /* --- 2. radio off while a send is pending: FAILURE out --- */
-    base = fake_tx_count;
+    base = atomic_load(&fake_tx_count);
     ref = submit_sms_send(&actions, &deferred, 43);
     arm_deferred_sms(43, &deferred, test_now_ms() + 45000);
     wait_tx_count(base + 1);
@@ -445,7 +446,7 @@ static void test_deferred_sms_send_lifecycle(void)
     set_ims_pdu_state(true);
     ims_accept_register();
 
-    base = fake_tx_count;
+    base = atomic_load(&fake_tx_count);
     ref = submit_sms_send(&actions, &deferred, 44);
     arm_deferred_sms(44, &deferred, test_now_ms() - 1000);  /* expired */
     wait_tx_count(base + 1);
@@ -455,7 +456,7 @@ static void test_deferred_sms_send_lifecycle(void)
     assert_done_status(44, MBIM_STATUS_SMS_NETWORK_TIMEOUT);
 
     /* --- 4. USB reset/disconnect: abandoned, no COMMAND_DONE --- */
-    base = fake_tx_count;
+    base = atomic_load(&fake_tx_count);
     ref = submit_sms_send(&actions, &deferred, 45);
     arm_deferred_sms(45, &deferred, test_now_ms() + 45000);
     wait_tx_count(base + 1);

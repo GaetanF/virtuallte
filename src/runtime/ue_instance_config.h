@@ -52,6 +52,10 @@ enum ue_sms_transport_mode {
 
 struct ue_ims_config {
     bool enabled;
+    /* Empty values retain the IMSI/PLMN-derived identities. */
+    char realm[96];
+    char impi[160];
+    char impu[180];
 };
 
 struct ue_sms_config {

@@ -43,6 +43,10 @@ mode=real
 # SMS over IMS (SIP). Requires an "ims" DNN with a reachable P-CSCF.
 [ims]
 enabled=true
+# Optional overrides. Empty or omitted values use IMSI and PLMN derivation.
+# realm=ims.example.test
+# impi=subscriber@ims.example.test
+# impu=sip:subscriber@ims.example.test
 
 [sms]
 enabled=true

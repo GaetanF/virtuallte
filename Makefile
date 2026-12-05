@@ -41,15 +41,59 @@ confdir        := $(sysconfdir)/virtuallte
 
 # Standalone unit tests (compiled+run by `make check`). ue_network_backend_test
 # is intentionally excluded: it depends on headers that are not in the tree.
-TESTS := ims_ip_test ims_digest_test apn_context_test ue_rls_test mbim_ntb_test ue_nas_security_test ue_instance_config_test mbim_indications_test ue_nas_codec_test mbim_sms_store_test ims_rpdata_test ims_sms_tracker_test ue_radio_initial_test ims_shutdown_test ue_worker_test ue_autonomous_integration_test ep0_wakeup_test usb_worker_test pcap_writer_test
+TESTS := ims_ip_test ims_digest_test apn_context_test ue_rls_test mbim_ntb_test ue_nas_security_test ue_instance_config_test mbim_indications_test ue_nas_codec_test mbim_sms_store_test ims_rpdata_test ims_sms_tracker_test ue_radio_initial_test ims_shutdown_test ims_register_identity_test ue_worker_test ue_autonomous_integration_test ep0_wakeup_test usb_worker_test pcap_writer_test
 ifeq ($(shell uname -s),Linux)
 TESTS += mbim_core_queues_test
 endif
+
+# --- PJSIP detection -------------------------------------------------------
+# The IMS SIP engine (src/ims_service/ims_sip_engine.c) is built on PJSIP, so
+# anything that links the whole of src/ims_service/ needs it. Detection mirrors
+# poc/pjsip/Makefile: pkg-config libpjproject. When the package is absent the
+# dependent tests SKIP -- they are never reported as passing -- and the product
+# binary stops with an actionable message, since it cannot be built without its
+# SIP engine.
+HAVE_PJSIP := $(shell pkg-config --exists libpjproject 2>/dev/null && echo 1 || echo 0)
+
+# Tests whose sources pull in $(wildcard src/ims_service/*.c), and therefore
+# PJSIP at both compile and link time.
+PJSIP_TESTS := ims_shutdown_test ims_register_identity_test \
+	       ue_worker_test ue_autonomous_integration_test mbim_core_queues_test
+
+ifeq ($(HAVE_PJSIP),1)
+override CPPFLAGS += $(shell pkg-config --cflags libpjproject)
+UNAME_S := $(shell uname -s)
+ifeq ($(UNAME_S),Darwin)
+# Homebrew's pjproject uses CoreFoundation for GUIDs; pkg-config does not list
+# the framework.
+override LDLIBS += $(shell pkg-config --libs libpjproject) -framework CoreFoundation
+else
+# The static view of the .pc carries Libs.private (libm for fmod, librt,
+# pthread, OpenSSL) that plain --libs omits; the static pjproject archives need
+# them at link time.
+override LDLIBS += $(shell pkg-config --libs --static libpjproject)
+endif
+else
+TESTS := $(filter-out $(PJSIP_TESTS),$(TESTS))
+endif
+
 TEST_BINS := $(addprefix tests/,$(TESTS))
 
 .PHONY: all clean install check test
 
+# Guard runs before $(TARGET) so a missing PJSIP reports the reason instead of
+# a wall of "pjsip/pjsip_module.h: No such file" errors.
+ifeq ($(HAVE_PJSIP),0)
+.PHONY: require-pjsip
+require-pjsip:
+	@echo "make: *** pkg-config libpjproject not found." >&2
+	@echo "      The IMS SIP engine (src/ims_service/ims_sip_engine.c) requires PJSIP;" >&2
+	@echo "      install it (e.g. apt install libpjproject-dev / brew install pjproject)." >&2
+	@exit 1
+all: require-pjsip $(TARGET)
+else
 all: $(TARGET)
+endif
 
 $(TARGET): $(OBJ)
 	$(CC) $(LDFLAGS) -o $@ $^ $(LDLIBS)
@@ -73,6 +117,11 @@ install: $(TARGET)
 
 # `make check`/`test` (the latter is what Debian's dh_auto_test runs).
 check test: $(TEST_BINS)
+ifeq ($(HAVE_PJSIP),0)
+	@for t in $(PJSIP_TESTS); do \
+	  echo "SKIP $$t: pkg-config libpjproject not found"; \
+	done
+endif
 	@for t in $(TEST_BINS); do echo "RUN $$t"; ./$$t || exit 1; done
 	@echo "All tests passed"
 
@@ -107,8 +156,10 @@ tests/mbim_sms_store_test: tests/mbim_sms_store_test.c src/mbim_frontend/mbim_ha
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $^ $(LDLIBS)
 
 tests/pcap_writer_test: tests/pcap_writer_test.c src/common/pcap_writer.c
+	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $^ $(LDLIBS)
 
 tests/ims_sms_tracker_test: tests/ims_sms_tracker_test.c src/ims_service/ims_sms_tracker.c
+	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $^ $(LDLIBS)
 
 tests/ims_rpdata_test: tests/ims_rpdata_test.c src/ims_service/ims_rpdata.c
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $^ $(LDLIBS)
@@ -117,6 +168,9 @@ tests/ue_radio_initial_test: tests/ue_radio_initial_test.c $(wildcard src/ue_eng
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $^ $(LDLIBS)
 
 tests/ims_shutdown_test: tests/ims_shutdown_test.c $(wildcard src/ims_service/*.c) src/runtime/ue_instance_config.c src/common/log.c src/ue_engine/ue_nas_security.c
+	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $^ $(LDLIBS)
+
+tests/ims_register_identity_test: tests/ims_register_identity_test.c $(wildcard src/ims_service/*.c) src/runtime/ue_instance_config.c src/common/log.c src/ue_engine/ue_nas_security.c
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $^ $(LDLIBS)
 
 tests/ue_worker_test: tests/ue_worker_test.c src/state_bridge/state_bridge.c $(wildcard src/ue_engine/*.c) $(wildcard src/ims_service/*.c) src/apn_context/apn_context.c src/runtime/ue_instance_config.c src/runtime/ue_timers.c src/modem_state/modem_state.c src/common/log.c src/common/pcap_writer.c
