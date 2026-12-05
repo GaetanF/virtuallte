@@ -112,6 +112,7 @@ static void rtp_get(int *pcma, int *dtmf, int *dtmf_end)
 #include <sys/un.h>
 #include <unistd.h>
 
+#include "../src/voice/usb_pcm.h"
 #include "../src/voice/voice_audio.h"
 
 static char g_audio_dir[] = "/tmp/vlte-call-XXXXXX";
@@ -578,12 +579,45 @@ static void test_mo_call(struct sip_peer *peer, struct ims_service *svc)
         rtp_get(&p1, &d, &e);
         assert(p1 - p0 >= 8);
         assert(find_call(svc, id, &c) && c.state == IMS_CALL_ACTIVE);
+
+        /* No socket client and the USB host streams (mbim-acm-audio):
+         * the call audio goes through USB audio both ways. */
+        {
+            double usb_peak = 0;
+            int16_t tone[160], got[160];
+            struct usb_pcm_stats st;
+
+            usb_pcm_set_streaming(USB_PCM_HOST_PLAY, true);
+            usb_pcm_set_streaming(USB_PCM_HOST_CAPTURE, true);
+            pthread_mutex_lock(&g_rtp.lock);
+            g_rtp.voiced = 0;
+            pthread_mutex_unlock(&g_rtp.lock);
+            for (uint16_t q = 315; q < 345; q++) {
+                for (int i = 0; i < 160; i++)
+                    tone[i] = (int16_t)(8000.0 * sin(2.0 * M_PI * 440.0 * i / 8000.0));
+                send_rtp(peer, q);
+                usb_pcm_host_write(tone, 160);
+                usb_pcm_host_read(got, 160);
+                double acc = 0;
+                for (int i = 0; i < 160; i++)
+                    acc += (double)got[i] * got[i];
+                acc = sqrt(acc / 160);
+                if (acc > usb_peak)
+                    usb_peak = acc;
+                ms_sleep(20);
+            }
+            usb_pcm_get_stats(&st);
+            assert(usb_peak > 3000);          /* network tone to the host */
+            assert(rtp_voiced() >= 5);        /* host tone to the network */
+            assert(st.down_dropped < 160 * 4);
+        }
+        /* The socket client comes back while USB still streams: it wins. */
         audio_connect();
         assert(audio_wait_type(VOICE_AUDIO_START, id, 1000) == 0);
         pthread_mutex_lock(&g_rtp.lock);
         g_rtp.voiced = 0;
         pthread_mutex_unlock(&g_rtp.lock);
-        for (uint16_t q = 320; q < 345; q++) {
+        for (uint16_t q = 345; q < 370; q++) {
             send_rtp(peer, q);
             audio_send_tone(id);
             frames += audio_drain(id, &peak);
@@ -591,6 +625,7 @@ static void test_mo_call(struct sip_peer *peer, struct ims_service *svc)
         }
         assert(frames >= 15 && peak > 3000);
         assert(rtp_voiced() >= 5);
+        usb_pcm_reset();
     }
 #endif
 

@@ -105,6 +105,7 @@ struct ims_voice {
     bool identity_set;
     uint32_t audio_call;                   /* call whose media is STARTed */
     uint64_t next_frame_ms;
+    bool audio_usb;                        /* call audio routed to USB */
     struct ims_call_info failed[IMS_CALL_MAX];   /* dials that never left */
     uint64_t failed_at[IMS_CALL_MAX];
     struct ims_rtp_item rx_item;           /* RTP being handed to the media */

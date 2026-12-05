@@ -12,6 +12,7 @@
 #include <string.h>
 
 #include "../common/log.h"
+#include "../voice/usb_pcm.h"
 #include "../voice/voice_audio.h"
 #include "ims_call.h"
 #include "ims_service_internal.h"
@@ -19,6 +20,8 @@
 #define MEDIA_PERIOD_MS 20u
 /* A worker woken this late resynchronises its clock instead of bursting. */
 #define MEDIA_MAX_LAG_MS 100u
+
+static void audio_route(struct ims_voice *v, uint32_t call);
 
 /* ------------------------------------------------------------------------ */
 /* lifecycle                                                                 */
@@ -37,7 +40,7 @@ int ims_voice_init(struct ims_service *svc, const struct ue_instance_config *cfg
     snprintf(v->audio_socket, sizeof(v->audio_socket), "%s",
              cfg->voice.audio_socket);
     if (!v->audio_socket[0]) {
-        LOG_WRN(IMS, "voice enabled without [voice] audio_socket: calls have no audio");
+        LOG_WRN(IMS, "voice enabled without [voice] audio_socket: call audio only through USB audio, if any");
         return 0;
     }
     /* The contract wants the socket to exist before the frontend starts. */
@@ -113,6 +116,7 @@ void ims_voice_worker_stop(struct ims_service *svc)
     if (!svc->voice.mgr)
         return;
     audio_follow(svc, 0);
+    audio_route(&svc->voice, 0);
     ims_call_mgr_destroy(svc->voice.mgr);
     svc->voice.mgr = NULL;
 }
@@ -198,6 +202,25 @@ static void run_command(struct ims_service *svc, const struct ims_call_cmd *c)
         LOG_WRN(IMS, "IMS call %u: command %d failed (%d)", c->id, c->type, rc);
 }
 
+/*
+ * Where the call audio goes. A connected PCM socket client (Cuttlefish, the
+ * contract v1 peer) always wins; USB audio (mbim-acm-audio) carries the call
+ * only while no client is connected and the host streams. Re-evaluated every
+ * frame: a client may connect or leave mid-call.
+ */
+static void audio_route(struct ims_voice *v, uint32_t call)
+{
+    bool usb = call && !(v->audio && voice_audio_connected(v->audio)) &&
+               usb_pcm_streaming();
+
+    if (usb == v->audio_usb)
+        return;
+    v->audio_usb = usb;
+    usb_pcm_set_routed(usb);
+    if (call)
+        LOG_INF(IMS, "IMS call %u: audio on %s", call, usb ? "USB audio" : "PCM socket");
+}
+
 static void media_clock(struct ims_service *svc, uint64_t now)
 {
     struct ims_voice *v = &svc->voice;
@@ -206,6 +229,7 @@ static void media_clock(struct ims_service *svc, uint64_t now)
     bool muted, have_up;
 
     audio_follow(svc, call);
+    audio_route(v, call);
     if (!call)
         return;
     if (now > v->next_frame_ms + MEDIA_MAX_LAG_MS)
@@ -214,11 +238,15 @@ static void media_clock(struct ims_service *svc, uint64_t now)
         pthread_mutex_lock(&svc->lock);
         muted = v->muted;
         pthread_mutex_unlock(&svc->lock);
-        have_up = voice_audio_take_uplink(v->audio, call, up);
+        have_up = v->audio_usb ? usb_pcm_take_uplink(up)
+                               : voice_audio_take_uplink(v->audio, call, up);
         /* Muted: the microphone frame is consumed and silence goes out. */
         (void)ims_call_media_frame(v->mgr, call,
                                    (have_up && !muted) ? up : NULL, down);
-        (void)voice_audio_send_downlink(v->audio, call, down);
+        if (v->audio_usb)
+            usb_pcm_put_downlink(down);
+        else
+            (void)voice_audio_send_downlink(v->audio, call, down);
         v->next_frame_ms += MEDIA_PERIOD_MS;
     }
 }

@@ -46,9 +46,9 @@ confdir        := $(sysconfdir)/virtuallte
 # Standalone unit tests (compiled+run by `make check`). ue_network_backend_test
 # is intentionally excluded: it depends on headers that are not in the tree.
 # IMS service sources plus the shared helpers they need outside src/ims_service.
-IMS_SRC := $(wildcard src/ims_service/*.c) src/common/sms_address.c src/voice/voice_audio.c
+IMS_SRC := $(wildcard src/ims_service/*.c) src/common/sms_address.c src/voice/voice_audio.c src/voice/usb_pcm.c
 
-TESTS := ims_ip_test ims_digest_test apn_context_test ue_rls_test mbim_ntb_test ue_nas_security_test ue_instance_config_test mbim_indications_test ue_nas_codec_test mbim_sms_store_test mbim_connect_test mbim_voice_test voice_audio_test ims_call_util_test ims_rpdata_test ims_sms_tracker_test ims_registration_test ims_media_test ue_radio_initial_test ims_shutdown_test ims_register_identity_test ims_sip_flow_test ims_call_flow_test ue_worker_test ue_autonomous_integration_test ep0_wakeup_test usb_worker_test pcap_writer_test usb_descriptors_test usb_dev_test usbip_engine_test usbip_server_test at_engine_test
+TESTS := ims_ip_test ims_digest_test apn_context_test ue_rls_test mbim_ntb_test ue_nas_security_test ue_instance_config_test mbim_indications_test ue_nas_codec_test mbim_sms_store_test mbim_connect_test mbim_voice_test voice_audio_test ims_call_util_test ims_rpdata_test ims_sms_tracker_test ims_registration_test ims_media_test ue_radio_initial_test ims_shutdown_test ims_register_identity_test ims_sip_flow_test ims_call_flow_test ue_worker_test ue_autonomous_integration_test ep0_wakeup_test usb_worker_test pcap_writer_test usb_descriptors_test usb_dev_test usbip_engine_test usbip_server_test at_engine_test usb_pcm_test
 TESTS += mbim_core_queues_test
 
 # --- PJSIP detection -------------------------------------------------------
@@ -180,6 +180,9 @@ tests/mbim_voice_test: tests/mbim_voice_test.c src/mbim_frontend/mbim_voice.c sr
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $^ $(LDLIBS)
 
 tests/voice_audio_test: tests/voice_audio_test.c src/voice/voice_audio.c src/common/log.c
+	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $^ -pthread $(LDLIBS)
+
+tests/usb_pcm_test: tests/usb_pcm_test.c src/voice/usb_pcm.c
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $^ -pthread $(LDLIBS)
 
 tests/pcap_writer_test: tests/pcap_writer_test.c src/common/pcap_writer.c
