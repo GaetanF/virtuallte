@@ -2,8 +2,17 @@
 # Build with Debian hardening flags; dh drives the standard build/install.
 export DEB_BUILD_MAINT_OPTIONS = hardening=+all
 
+# No distribution ships libpjproject-dev: link the pinned upstream release
+# (tools/build-pjproject.sh, checksum-verified) statically when the build
+# environment does not already provide one.
+export PKG_CONFIG_PATH := $(CURDIR)/third_party/pjproject/lib/pkgconfig$(if $(PKG_CONFIG_PATH),:$(PKG_CONFIG_PATH))
+
 %:
 	dh $@
+
+override_dh_auto_build:
+	pkg-config --exists libpjproject || tools/build-pjproject.sh
+	dh_auto_build
 
 # virtuallte@.service is a template: it is enabled per instance by the admin
 # (e.g. systemctl enable virtuallte@ue1), so do not auto-enable/start it.

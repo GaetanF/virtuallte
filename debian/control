@@ -2,7 +2,7 @@ Source: virtuallte
 Section: net
 Priority: optional
 Maintainer: Gaëtan Ferez <gaetan@ferez.fr>
-Build-Depends: debhelper-compat (= 13)
+Build-Depends: debhelper-compat (= 13), pkg-config, curl, ca-certificates
 Standards-Version: 4.6.2
 Rules-Requires-Root: no
 Homepage: https://github.com/gaetanf/virtuallte

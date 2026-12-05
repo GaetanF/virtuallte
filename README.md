@@ -33,16 +33,26 @@ flow without any physical radio.
 
 ## Building
 
+The IMS stack is built on **PJSIP/PJMEDIA 2.18** (pjproject). No distribution
+ships `libpjproject-dev`, so the pinned upstream release is built once,
+checksum-verified, into `third_party/pjproject` (ignored by git) and linked
+statically:
+
 ```sh
-make            # produces ./virtuallte
+tools/build-pjproject.sh   # once: download, verify SHA-256, build, install
+make                       # produces ./virtuallte
+make check                 # unit and integration tests
 ```
 
-This is Linux-only (it includes `<linux/usb/raw_gadget.h>`).
+The Makefile picks up `third_party/pjproject` automatically (any other
+`libpjproject` visible to `pkg-config` also works). The product is Linux-only
+(it includes `<linux/usb/raw_gadget.h>`); on macOS, `brew install pjproject`
+is enough to run `make check`.
 
 ## Debian package
 
 ```sh
-dpkg-buildpackage -us -uc -b
+dpkg-buildpackage -us -uc -b   # builds the pinned pjproject first if needed
 sudo apt install ../virtuallte_*.deb
 ```
 

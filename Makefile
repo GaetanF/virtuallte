@@ -53,11 +53,17 @@ endif
 # dependent tests SKIP -- they are never reported as passing -- and the product
 # binary stops with an actionable message, since it cannot be built without its
 # SIP engine.
+# tools/build-pjproject.sh installs the pinned release here (Linux: no
+# distribution ships libpjproject-dev); it is preferred when present.
+PJPROJECT_LOCAL := $(CURDIR)/third_party/pjproject/lib/pkgconfig
+ifneq ($(wildcard $(PJPROJECT_LOCAL)/libpjproject.pc),)
+export PKG_CONFIG_PATH := $(PJPROJECT_LOCAL)$(if $(PKG_CONFIG_PATH),:$(PKG_CONFIG_PATH))
+endif
 HAVE_PJSIP := $(shell pkg-config --exists libpjproject 2>/dev/null && echo 1 || echo 0)
 
 # Tests whose sources pull in $(wildcard src/ims_service/*.c), and therefore
 # PJSIP at both compile and link time.
-PJSIP_TESTS := ims_shutdown_test ims_register_identity_test \
+PJSIP_TESTS := ims_shutdown_test ims_register_identity_test ims_sip_flow_test \
 	       ue_worker_test ue_autonomous_integration_test mbim_core_queues_test
 
 ifeq ($(HAVE_PJSIP),1)
@@ -88,7 +94,8 @@ ifeq ($(HAVE_PJSIP),0)
 require-pjsip:
 	@echo "make: *** pkg-config libpjproject not found." >&2
 	@echo "      The IMS SIP engine (src/ims_service/ims_sip_engine.c) requires PJSIP;" >&2
-	@echo "      install it (e.g. apt install libpjproject-dev / brew install pjproject)." >&2
+	@echo "      Linux: run tools/build-pjproject.sh (pinned, checksum-verified)." >&2
+	@echo "      macOS: brew install pjproject." >&2
 	@exit 1
 all: require-pjsip $(TARGET)
 else

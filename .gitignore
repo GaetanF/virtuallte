@@ -21,3 +21,5 @@
 /debian/debhelper-build-stamp
 /debian/*.substvars
 /debian/*.debhelper.log
+# pinned pjproject build (tools/build-pjproject.sh)
+/third_party/
