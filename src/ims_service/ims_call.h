@@ -46,6 +46,13 @@ struct ims_call_info {
     char number[IMS_CALL_NUMBER_MAX + 1];
 };
 
+/* Field-wise equality of two call lists (padding and bytes past the
+ * number's NUL are ignored: never compare ims_call_info with memcmp). */
+bool ims_call_info_equal(const struct ims_call_info *a,
+                         const struct ims_call_info *b);
+bool ims_call_list_equal(const struct ims_call_info *a, size_t na,
+                         const struct ims_call_info *b, size_t nb);
+
 /* Contract number syntax: 1..64 chars, optional leading '+', then 0-9 * #. */
 bool ims_call_number_valid(const char *number);
 /* Request-URI for a dialled number: tel:+E164 for '+' numbers, else

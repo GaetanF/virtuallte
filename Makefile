@@ -45,7 +45,7 @@ confdir        := $(sysconfdir)/virtuallte
 # IMS service sources plus the shared helpers they need outside src/ims_service.
 IMS_SRC := $(wildcard src/ims_service/*.c) src/common/sms_address.c src/voice/voice_audio.c
 
-TESTS := ims_ip_test ims_digest_test apn_context_test ue_rls_test mbim_ntb_test ue_nas_security_test ue_instance_config_test mbim_indications_test ue_nas_codec_test mbim_sms_store_test mbim_connect_test mbim_voice_test voice_audio_test ims_rpdata_test ims_sms_tracker_test ims_registration_test ims_media_test ue_radio_initial_test ims_shutdown_test ims_register_identity_test ims_sip_flow_test ims_call_flow_test ue_worker_test ue_autonomous_integration_test ep0_wakeup_test usb_worker_test pcap_writer_test
+TESTS := ims_ip_test ims_digest_test apn_context_test ue_rls_test mbim_ntb_test ue_nas_security_test ue_instance_config_test mbim_indications_test ue_nas_codec_test mbim_sms_store_test mbim_connect_test mbim_voice_test voice_audio_test ims_call_util_test ims_rpdata_test ims_sms_tracker_test ims_registration_test ims_media_test ue_radio_initial_test ims_shutdown_test ims_register_identity_test ims_sip_flow_test ims_call_flow_test ue_worker_test ue_autonomous_integration_test ep0_wakeup_test usb_worker_test pcap_writer_test
 ifeq ($(shell uname -s),Linux)
 TESTS += mbim_core_queues_test
 endif
@@ -196,6 +196,9 @@ tests/ims_register_identity_test: tests/ims_register_identity_test.c $(IMS_SRC) 
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $^ $(LDLIBS)
 
 tests/ims_registration_test: tests/ims_registration_test.c src/ims_service/ims_registration.c src/ims_service/ims_sms.c src/common/sms_address.c src/ims_service/ims_rpdata.c src/ims_service/ims_digest.c src/runtime/ue_instance_config.c src/common/log.c src/ue_engine/ue_nas_security.c
+	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $^ $(LDLIBS)
+
+tests/ims_call_util_test: tests/ims_call_util_test.c src/ims_service/ims_call_util.c
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $^ $(LDLIBS)
 
 tests/ims_media_test: tests/ims_media_test.c $(IMS_SRC) src/runtime/ue_instance_config.c src/common/log.c src/ue_engine/ue_nas_security.c

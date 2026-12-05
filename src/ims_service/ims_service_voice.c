@@ -230,8 +230,6 @@ static void publish_list(struct ims_service *svc, uint64_t now)
     struct ims_call_info list[IMS_CALL_MAX + IMS_CALL_CMD_QUEUE];
     size_t n;
 
-    /* Compared with memcmp below: no stale stack bytes (padding, past the
-     * number's NUL) may differ between two identical lists. */
     memset(list, 0, sizeof(list));
     n = ims_call_list(v->mgr, list, IMS_CALL_MAX, now);
 
@@ -255,7 +253,9 @@ static void publish_list(struct ims_service *svc, uint64_t now)
         snprintf(list[n].number, sizeof(list[n].number), "%s", v->cmd[i].number);
         n++;
     }
-    if (n != v->n_list || memcmp(list, v->list, n * sizeof(list[0])) != 0) {
+    /* Field-wise: a byte compare would see padding/stack garbage as a
+     * change and emit a CALL_LIST indication every cycle. */
+    if (!ims_call_list_equal(list, n, v->list, v->n_list)) {
         memcpy(v->list, list, n * sizeof(list[0]));
         v->n_list = n;
         v->gen++;
