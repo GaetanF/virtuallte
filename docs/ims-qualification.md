@@ -69,15 +69,21 @@ With `[voice] enabled = false` (default) the Contact advertises SMS only: no
 1. On the host, submit a PDU-mode SMS via MBIM (`SMS_SEND`).
 2. The modem must **not** answer `COMMAND_DONE` immediately. It sends the SIP
    `MESSAGE` (`application/vnd.3gpp.sms`, RP-DATA with RP-MR = low byte of the
-   MBIM message reference) and waits.
+   modem's internal send reference) and waits. The TPDU, TP-MR included, goes
+   out as the host wrote it.
 3. Expect in the logs:
    - `IMS SMS MESSAGE sent ref=<n>`;
    - on the network's RP-ACK: `IMS SMS RP-ACK mr=<n> matched=yes`, followed by
-     `SMS_SEND completed ... status=0x00000000`;
+     `SMS_SEND completed ... tp_mr=<m> status=0x00000000`; the `COMMAND_DONE`
+     carries `MBIM_SMS_SEND_INFO` (4 bytes, MessageReference = the TP-MR of
+     the submitted TPDU, UINT32 LE), as `+CMGS: <mr>` does on the AT port;
    - on RP-ERROR: `IMS SMS RP-ERROR ... matched=yes`, and `COMMAND_DONE` with
      `MBIM_STATUS_FAILURE`;
    - on silence: `COMMAND_DONE` with `MBIM_STATUS_SMS_NETWORK_TIMEOUT`
      (`0x65`) after the 40 s relay timer (plus the core's 45 s safety net).
+   Failures carry no InformationBuffer. `mbim_sms_send_libmbim_test` checks
+   these replies with libmbim's parser; `make check` builds it only where
+   `pkg-config mbim-glib` finds the development package.
 
 The `COMMAND_DONE` is delivered on the next `GET_ENCAPSULATED_RESPONSE`, not as
 part of the `SEND_ENCAPSULATED_COMMAND` transfer.

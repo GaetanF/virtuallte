@@ -53,7 +53,8 @@ struct core_runtime_context {
     bool sms_send_pending;
     uint32_t sms_send_tid;
     uint32_t sms_send_cid;
-    uint32_t sms_send_ref;
+    uint32_t sms_send_ref;          /* IMS tracker reference (poll, cancel) */
+    uint8_t sms_send_tp_mr;         /* MessageReference of the reply */
     uint64_t sms_send_deadline_ms;
     uint8_t sms_send_header[48];
     /* Deferred CONNECT (see mbim_connect.h). */
@@ -1501,23 +1502,17 @@ static void core_ep0_tick(void *user)
                 done = true, status = MBIM_STATUS_SMS_NETWORK_TIMEOUT;
         }
         if (done) {
-            uint8_t resp[48];
+            uint8_t resp[48 + MBIM_SMS_SEND_INFO_LEN];
+            uint32_t len = mbim_handlers_build_sms_send_done(
+                g_core_ctx.sms_send_header, status, g_core_ctx.sms_send_tp_mr,
+                resp, sizeof(resp));
 
-            memset(resp, 0, sizeof(resp));
-            put_le32(&resp[0], MBIM_COMMAND_DONE);
-            put_le32(&resp[4], 48);
-            put_le32(&resp[8], g_core_ctx.sms_send_tid);
-            put_le32(&resp[12], 1);
-            put_le32(&resp[16], 0);
-            memcpy(&resp[20], &g_core_ctx.sms_send_header[20], 16);
-            put_le32(&resp[36], g_core_ctx.sms_send_cid);
-            put_le32(&resp[40], status);
-            put_le32(&resp[44], 0);
             g_core_ctx.sms_send_pending = false;
-            mbim_resp_enqueue(resp, sizeof(resp), "sms_send_done");
+            mbim_resp_enqueue(resp, len, "sms_send_done");
             mbim_mark_notification_needed("sms_send_done");
-            LOG_INF(CORE, "SMS_SEND completed tid=%u ref=%u status=0x%08x",
-                    g_core_ctx.sms_send_tid, g_core_ctx.sms_send_ref, status);
+            LOG_INF(CORE, "SMS_SEND completed tid=%u ref=%u tp_mr=%u status=0x%08x",
+                    g_core_ctx.sms_send_tid, g_core_ctx.sms_send_ref,
+                    g_core_ctx.sms_send_tp_mr, status);
         }
     }
 
@@ -1973,6 +1968,7 @@ static void prepare_mbim_response(void)
             g_core_ctx.sms_send_tid = deferred.tid;
             g_core_ctx.sms_send_cid = deferred.cid;
             g_core_ctx.sms_send_ref = deferred.message_reference;
+            g_core_ctx.sms_send_tp_mr = deferred.tp_mr;
             memcpy(g_core_ctx.sms_send_header, deferred.header,
                    sizeof(g_core_ctx.sms_send_header));
             /* Safety net slightly above the IMS relay timer (40 s). */
@@ -1980,8 +1976,8 @@ static void prepare_mbim_response(void)
                 (uint64_t)ts.tv_sec * 1000u +
                 (uint64_t)ts.tv_nsec / 1000000u + 45000u;
             last_mbim_resp_len = 0;
-            LOG_INF(CORE, "SMS_SEND deferred tid=%u ref=%u (awaiting RP outcome)",
-                    deferred.tid, deferred.message_reference);
+            LOG_INF(CORE, "SMS_SEND deferred tid=%u ref=%u tp_mr=%u (awaiting RP outcome)",
+                    deferred.tid, deferred.message_reference, deferred.tp_mr);
             return;
         }
 

@@ -406,34 +406,43 @@ static void ims_accept_register(void)
     ims_wait_registered(true);
 }
 
-/* RP-ACK (network -> MS): RP-MTI 0x03, RP-MR echoed, as the SIP body. */
-static void ims_inject_rp_ack(uint8_t rp_mr)
+/* RP-ACK (network -> MS): RP-MTI 0x03, RP-MR echoed, as the SIP body;
+ * with a cause, RP-ERROR instead (RP-MTI 0x05, cause LV). */
+static void ims_inject_rp_answer(uint8_t rp_mr, uint8_t cause)
 {
-    static const char hdr[] =
+    uint8_t msg[512];
+    /* A new SIP transaction per answer: the branch carries MR and cause. */
+    size_t len = (size_t)snprintf((char *)msg, sizeof(msg),
         "MESSAGE sip:alice@10.60.0.2:5062 SIP/2.0\r\n"
-        "Via: SIP/2.0/UDP pcscf.ims.local:5060;branch=z9hG4bK-rpack\r\n"
+        "Via: SIP/2.0/UDP pcscf.ims.local:5060;branch=z9hG4bK-rp%u-%u\r\n"
         "From: <sip:smsc@virtuallte.test>;tag=rpack\r\n"
         "To: <sip:alice@virtuallte.test>\r\n"
         "Call-ID: deferred-sms-l0\r\n"
         "CSeq: 2 MESSAGE\r\n"
         "Content-Type: application/vnd.3gpp.sms\r\n"
-        "Content-Length: 2\r\n"
-        "\r\n";
-    uint8_t msg[512];
-    size_t len = sizeof(hdr) - 1;
+        "Content-Length: %u\r\n"
+        "\r\n", rp_mr, cause, cause ? 4u : 2u);
 
-    memcpy(msg, hdr, len);
-    msg[len++] = 0x03;
+    msg[len++] = cause ? 0x05 : 0x03;
     msg[len++] = rp_mr;
+    if (cause) {
+        msg[len++] = 0x01;
+        msg[len++] = cause;
+    }
     inject_sip(msg, len, 5060, 5062);
+}
+
+static void ims_inject_rp_ack(uint8_t rp_mr)
+{
+    ims_inject_rp_answer(rp_mr, 0);
 }
 
 static void build_sms_send_command(uint8_t *cmd, size_t cap, uint32_t *cmd_len,
                                    uint32_t tid)
 {
-    /* [SCA-len=0] SMS-SUBMIT to +33611223344, empty user data. */
+    /* [SCA-len=0] SMS-SUBMIT, TP-MR 0x2a, to +33611223344, empty user data. */
     static const uint8_t pdu[] = {
-        0x00, 0x01, 0x00, 0x0b, 0x91, 0x33, 0x16, 0x21, 0x32, 0x43, 0xf4,
+        0x00, 0x01, 0x2a, 0x0b, 0x91, 0x33, 0x16, 0x21, 0x32, 0x43, 0xf4,
         0x00, 0x00, 0x00
     };
     uint32_t ib_len = 12 + (uint32_t)sizeof(pdu);
@@ -466,6 +475,7 @@ static void arm_deferred_sms(uint32_t tid,
     g_core_ctx.sms_send_tid = tid;
     g_core_ctx.sms_send_cid = d->cid;
     g_core_ctx.sms_send_ref = d->message_reference;
+    g_core_ctx.sms_send_tp_mr = d->tp_mr;
     memcpy(g_core_ctx.sms_send_header, d->header,
            sizeof(g_core_ctx.sms_send_header));
     g_core_ctx.sms_send_deadline_ms = deadline_ms;
@@ -485,6 +495,7 @@ static uint32_t submit_sms_send(struct mbim_handler_actions *actions,
     assert(deferred->pending);
     assert(resp_len == 0);      /* no COMMAND_DONE until the RP outcome */
     assert(deferred->message_reference != 0);
+    assert(deferred->tp_mr == 0x2a);
     return deferred->message_reference;
 }
 
@@ -515,11 +526,34 @@ static void drain_responses(void)
         ;
 }
 
+/* SUCCESS: the whole COMMAND_DONE, MessageReference = TP-MR (0x2a). */
+static void assert_done_success(uint32_t tid)
+{
+    uint8_t want[52] = {
+        0x03, 0x00, 0x00, 0x80,  52, 0, 0, 0,  0, 0, 0, 0,  1, 0, 0, 0,
+        0, 0, 0, 0
+    };
+    uint8_t output[4096];
+
+    put_le32(&want[8], tid);
+    memcpy(&want[20], UUID_SMS, 16);
+    put_le32(&want[36], MBIM_CID_SMS_SEND);
+    put_le32(&want[40], MBIM_STATUS_SUCCESS);
+    put_le32(&want[44], 4);
+    put_le32(&want[48], 0x2a);
+    assert(mbim_resp_dequeue(output) == sizeof(want));
+    assert(!memcmp(output, want, sizeof(want)));
+    drain_responses();
+}
+
+/* Any other outcome: the status alone, no InformationBuffer. */
 static void assert_done_status(uint32_t tid, uint32_t status)
 {
     uint8_t output[4096];
 
     assert(mbim_resp_dequeue(output) == 48);
+    assert(get_le32(output + 4) == 48 && get_le32(output + 44) == 0);
+    assert(get_le32(output + 36) == MBIM_CID_SMS_SEND);
     assert(get_le32(output) == MBIM_COMMAND_DONE);
     assert(get_le32(output + 8) == tid);
     assert(get_le32(output + 40) == status);
@@ -557,7 +591,18 @@ static void test_deferred_sms_send_lifecycle(void)
     ims_inject_rp_ack((uint8_t)ref);
     tick_until_done();
     assert(!g_core_ctx.sms_send_pending);
-    assert_done_status(42, MBIM_STATUS_SUCCESS);
+    assert_done_success(42);
+
+    /* --- 1b. RP-ERROR from the network: FAILURE, no buffer --- */
+    base = atomic_load(&fake_tx_count);
+    ref = submit_sms_send(&actions, &deferred, 46);
+    arm_deferred_sms(46, &deferred, test_now_ms() + 45000);
+    wait_tx_count(base + 1);
+
+    ims_inject_rp_answer((uint8_t)ref, 21 /* short message transfer rejected */);
+    tick_until_done();
+    assert(!g_core_ctx.sms_send_pending);
+    assert_done_status(46, MBIM_STATUS_FAILURE);
 
     /* --- 2. radio off while a send is pending: FAILURE out --- */
     base = atomic_load(&fake_tx_count);

@@ -61,7 +61,8 @@ struct mbim_deferred_command {
     enum mbim_deferred_kind kind;
     uint32_t tid;
     uint32_t cid;
-    uint32_t message_reference;   /* SMS_SEND */
+    uint32_t message_reference;   /* SMS_SEND: IMS tracker reference (poll) */
+    uint8_t tp_mr;                /* SMS_SEND: TP-MR of the submitted TPDU */
     uint32_t session_id;          /* CONNECT: host SessionId to echo */
     bool activate;                /* CONNECT: requested direction */
     uint32_t start_attempt;       /* CONNECT: data_attempt when requested */
@@ -76,6 +77,14 @@ bool mbim_handlers_handle_command(const uint8_t *cmd,
                                   uint32_t *resp_len,
                                   struct mbim_vendor_event *vendor_event,
                                   struct mbim_deferred_command *deferred);
+
+/* COMMAND_DONE for an SMS_SEND, from the command header. SUCCESS carries
+ * MBIM_SMS_SEND_INFO (MessageReference = TP-MR, UINT32 LE); any other status
+ * has no InformationBuffer. Returns the length (52 or 48), 0 if cap < 52. */
+#define MBIM_SMS_SEND_INFO_LEN 4u
+uint32_t mbim_handlers_build_sms_send_done(const uint8_t header[48],
+                                           uint32_t status, uint8_t tp_mr,
+                                           uint8_t *out, uint32_t cap);
 
 /* Internal SMS store: incoming SMS PDUs delivered to the host via SMS_READ. */
 bool mbim_handlers_sms_store_append(const uint8_t *pdu, uint32_t pdu_len,

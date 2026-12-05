@@ -319,6 +319,45 @@ static bool sms_apply_default_sca(const struct modem_state *state,
     return true;
 }
 
+/* TP-MR of a 27.005 PDU ([SCA LV][TPDU]): the second TPDU octet of an
+ * SMS-SUBMIT (or SMS-COMMAND), which the host chose and which goes to the
+ * network unchanged. It is the MessageReference MBIM reports, as +CMGS does. */
+static bool sms_submit_tp_mr(const uint8_t *pdu, uint32_t len, uint8_t *mr)
+{
+    uint32_t tp = (uint32_t)pdu[0] + 1;
+    uint8_t mti;
+
+    if (len < tp + 2)
+        return false;
+    mti = pdu[tp] & 0x03;
+    if (mti != 0x01 && mti != 0x02)
+        return false;
+    *mr = pdu[tp + 1];
+    return true;
+}
+
+uint32_t mbim_handlers_build_sms_send_done(const uint8_t header[48],
+                                           uint32_t status, uint8_t tp_mr,
+                                           uint8_t *out, uint32_t cap)
+{
+    uint32_t ib_len = status == MBIM_STATUS_SUCCESS ? MBIM_SMS_SEND_INFO_LEN : 0;
+
+    if (cap < 48 + MBIM_SMS_SEND_INFO_LEN)
+        return 0;
+    memset(out, 0, 48 + ib_len);
+    put_le32(&out[0], MBIM_COMMAND_DONE);
+    put_le32(&out[4], 48 + ib_len);
+    memcpy(&out[8], &header[8], 4);         /* TransactionId */
+    put_le32(&out[12], 1);                  /* TotalFragments */
+    put_le32(&out[16], 0);                  /* CurrentFragment */
+    memcpy(&out[20], &header[20], 20);      /* DeviceServiceId, CID */
+    put_le32(&out[40], status);
+    put_le32(&out[44], ib_len);
+    if (ib_len)
+        put_le32(&out[48], tp_mr);          /* MessageReference */
+    return 48 + ib_len;
+}
+
 static bool sms_entry_included(const struct mbim_sms_store_entry *e,
                                enum sms_read_mode mode,
                                uint32_t wanted_index)
@@ -901,23 +940,21 @@ static bool handle_vendor_command(const uint8_t *cmd,
              * (RP-ACK) or the relay timer expires; never on mere queueing. */
             uint8_t pdu[MBIM_SMS_PDU_MAX];
             uint32_t pdu_len = 0;
-            struct mbim_sms_send *s = (struct mbim_sms_send *)&resp[48];
             uint32_t ref = 0;
+            uint8_t tp_mr = 0;
             bool queued = false;
 
             if (sms_extract_send_pdu(&cmd[48], vendor_payload_len,
                                      pdu, sizeof(pdu), &pdu_len) &&
                 sms_apply_default_sca(state, pdu, sizeof(pdu), &pdu_len) &&
+                sms_submit_tp_mr(pdu, pdu_len, &tp_mr) &&
                 actions && actions->send_sms_ims &&
                 actions->send_sms_ims(actions->user, pdu, pdu_len, &ref) == 0)
                 queued = true;
 
             if (!queued) {
-                /* COMMAND_DONE with failure status, no InformationBuffer. */
-                put_le32(&resp[4], 48);
-                put_le32(&resp[40], MBIM_STATUS_FAILURE);
-                put_le32(&resp[44], 0);
-                *resp_len = 48;
+                *resp_len = mbim_handlers_build_sms_send_done(
+                    cmd, MBIM_STATUS_FAILURE, 0, resp, 48 + MBIM_SMS_SEND_INFO_LEN);
                 LOG_WRN(MBIM, "SMS_SEND failed pdu_len=%u ims_registered=%s",
                         pdu_len, (actions && actions->ims_registered) ? "yes" : "no");
                 return true;
@@ -929,21 +966,20 @@ static bool handle_vendor_command(const uint8_t *cmd,
                 deferred->tid = tid;
                 deferred->cid = cid;
                 deferred->message_reference = ref;
+                deferred->tp_mr = tp_mr;
                 memcpy(deferred->header, cmd, sizeof(deferred->header));
                 put_le32(&resp[4], 0);
                 put_le32(&resp[44], 0);
                 *resp_len = 0;   /* COMMAND_DONE emitted when RP outcome is known */
-                LOG_INF(MBIM, "SMS_SEND deferred ref=%u pdu_len=%u (await RP-ACK)",
-                        ref, pdu_len);
+                LOG_INF(MBIM, "SMS_SEND deferred ref=%u tp_mr=%u pdu_len=%u (await RP-ACK)",
+                        ref, tp_mr, pdu_len);
                 return true;
             }
 
-            put_le32(&s->messagereference, ref);
-            put_le32(&resp[4], 48 + (uint32_t)sizeof(*s));
-            put_le32(&resp[44], (uint32_t)sizeof(*s));
-            *resp_len = 48 + (uint32_t)sizeof(*s);
-            LOG_DBG(MBIM, "SMS_SEND -> reference=%u pdu_len=%u (sync path)",
-                    ref, pdu_len);
+            *resp_len = mbim_handlers_build_sms_send_done(
+                cmd, MBIM_STATUS_SUCCESS, tp_mr, resp, 48 + MBIM_SMS_SEND_INFO_LEN);
+            LOG_DBG(MBIM, "SMS_SEND -> tp_mr=%u ref=%u pdu_len=%u (sync path)",
+                    tp_mr, ref, pdu_len);
             return true;
         }
 

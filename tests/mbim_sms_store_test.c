@@ -215,7 +215,7 @@ static int capture_send(void *user, const uint8_t *pdu, uint32_t pdu_len,
     (void)user;
     memcpy(sent_pdu, pdu, pdu_len);
     sent_len = pdu_len;
-    *reference = 1;
+    *reference = 300;           /* tracker reference, not the TP-MR */
     return 0;
 }
 
@@ -376,6 +376,80 @@ static void test_at_accessors(void)
     mbim_handlers_sms_store_reset();
 }
 
+/* SMS_SEND replies, byte for byte: MessageReference is the TP-MR of the
+ * submitted TPDU (not the IMS tracker reference), UINT32 LE, on SUCCESS only;
+ * the immediate and deferred paths share the builder. */
+static void test_sms_send_done(void)
+{
+    /* SMS-SUBMIT, TP-MR 0x2a, no SCA. */
+    static const uint8_t pdu[] = {
+        0x00, 0x01, 0x2a, 0x0b, 0x91, 0x33, 0x16, 0x21, 0x32, 0x43, 0xf4,
+        0x00, 0x00, 0x00
+    };
+    static const uint8_t done_ok[52] = {
+        0x03, 0x00, 0x00, 0x80,  52, 0, 0, 0,  0x4b, 0, 0, 0,  1, 0, 0, 0,
+        0, 0, 0, 0,
+        0x53, 0x3f, 0xbe, 0xeb, 0x14, 0xfe, 0x44, 0x67,
+        0x9f, 0x90, 0x33, 0xa2, 0x23, 0xe5, 0x6c, 0x3f,
+        3, 0, 0, 0,  0, 0, 0, 0,  4, 0, 0, 0,  0x2a, 0, 0, 0
+    };
+    struct mbim_handler_actions actions = { .send_sms_ims = capture_send,
+                                            .sms_enabled = true,
+                                            .ims_enabled = true,
+                                            .ims_registered = true };
+    struct mbim_deferred_command deferred;
+    struct modem_state st;
+    uint8_t ib[64], cmd[256], resp[512];
+    uint32_t len, resp_len = 0;
+
+    modem_state_init_defaults(&st);
+    st.sms_sca[0] = '\0';
+    put32(&ib[0], 0);
+    put32(&ib[4], 8);
+    put32(&ib[8], sizeof(pdu));
+    memcpy(&ib[12], pdu, sizeof(pdu));
+    len = sms_cmd(cmd, MBIM_CID_SMS_SEND, 1, ib, 12 + sizeof(pdu));
+    put32(&cmd[8], 0x4b);                     /* tid 75 */
+
+    /* Immediate. */
+    assert(mbim_handlers_handle_command(cmd, len, &st, &actions, resp,
+                                        &resp_len, NULL, NULL));
+    assert(resp_len == sizeof(done_ok));
+    assert(!memcmp(resp, done_ok, sizeof(done_ok)));
+
+    /* Deferred: nothing now, then the same reply once RP-ACK came. */
+    memset(&deferred, 0, sizeof(deferred));
+    assert(mbim_handlers_handle_command(cmd, len, &st, &actions, resp,
+                                        &resp_len, NULL, &deferred));
+    assert(resp_len == 0 && deferred.pending);
+    assert(deferred.message_reference == 300 && deferred.tp_mr == 0x2a);
+    memset(resp, 0xee, sizeof(resp));
+    resp_len = mbim_handlers_build_sms_send_done(deferred.header,
+                                                 MBIM_STATUS_SUCCESS,
+                                                 deferred.tp_mr, resp,
+                                                 sizeof(resp));
+    assert(resp_len == sizeof(done_ok));
+    assert(!memcmp(resp, done_ok, sizeof(done_ok)));
+
+    /* RP-ERROR / timeout: the same header, the status, no buffer. */
+    resp_len = mbim_handlers_build_sms_send_done(deferred.header,
+                                                 MBIM_STATUS_SMS_NETWORK_TIMEOUT,
+                                                 deferred.tp_mr, resp,
+                                                 sizeof(resp));
+    assert(resp_len == 48);
+    assert(le32(&resp[4]) == 48 && le32(&resp[44]) == 0);
+    assert(le32(&resp[40]) == MBIM_STATUS_SMS_NETWORK_TIMEOUT);
+    assert(!memcmp(resp + 8, done_ok + 8, 32));
+
+    /* Not an SMS-SUBMIT (TP-MTI 0, deliver): refused, nothing sent. */
+    cmd[60 + 1] = 0x00;
+    sent_len = 0;
+    assert(mbim_handlers_handle_command(cmd, len, &st, &actions, resp,
+                                        &resp_len, NULL, &deferred));
+    assert(resp_len == 48 && le32(&resp[40]) == MBIM_STATUS_FAILURE);
+    assert(le32(&resp[44]) == 0 && sent_len == 0);
+}
+
 int main(void)
 {
     test_store_append_and_unread();
@@ -384,6 +458,7 @@ int main(void)
     test_read_flags_and_index();
     test_delete_flags();
     test_sca();
+    test_sms_send_done();
     test_at_accessors();
     printf("mbim_sms_store_test: OK\n");
     return 0;

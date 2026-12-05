@@ -90,6 +90,13 @@ else
 TESTS := $(filter-out $(PJSIP_TESTS),$(TESTS))
 endif
 
+# libmbim's own parser on the SMS_SEND replies, where its development package
+# is installed (not a build dependency).
+HAVE_MBIM_GLIB := $(shell pkg-config --exists mbim-glib 2>/dev/null && echo 1 || echo 0)
+ifeq ($(HAVE_MBIM_GLIB),1)
+TESTS += mbim_sms_send_libmbim_test
+endif
+
 TEST_BINS := $(addprefix tests/,$(TESTS))
 
 .PHONY: all clean install check test
@@ -139,6 +146,9 @@ ifeq ($(HAVE_PJSIP),0)
 	@for t in $(PJSIP_TESTS); do \
 	  echo "SKIP $$t: pkg-config libpjproject not found"; \
 	done
+endif
+ifeq ($(HAVE_MBIM_GLIB),0)
+	@echo "SKIP mbim_sms_send_libmbim_test: pkg-config mbim-glib not found"
 endif
 	@for t in $(TEST_BINS); do echo "RUN $$t"; ./$$t || exit 1; done
 	@echo "All tests passed"
@@ -232,6 +242,9 @@ tests/ep0_wakeup_test: tests/ep0_wakeup_test.c src/ep0/ep0_wakeup.c
 
 tests/usb_worker_test: tests/usb_worker_test.c src/common/usb_worker.c
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $^ $(LDLIBS)
+
+tests/mbim_sms_send_libmbim_test: tests/mbim_sms_send_libmbim_test.c src/modem_state/modem_state.c src/mbim_frontend/mbim_handlers.c src/mbim_frontend/mbim_voice.c src/mbim_frontend/mbim_connect.c src/common/sms_address.c src/mbim_frontend/mbim_wire.c src/mbim_frontend/mbim_protocol.c src/common/log.c src/common/utils.c
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(shell pkg-config --cflags mbim-glib) -o $@ $^ $(LDLIBS) $(shell pkg-config --libs mbim-glib)
 
 tests/mbim_core_queues_test: tests/mbim_core_queues_test.c src/core.c src/state_bridge/state_bridge.c $(filter-out src/core.c src/main.c src/state_bridge/state_bridge.c,$(SRC))
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(filter-out src/core.c src/state_bridge/state_bridge.c,$^) $(LDLIBS)
