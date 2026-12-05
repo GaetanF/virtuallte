@@ -372,8 +372,10 @@ static void handle_connection(struct usbip_backend *b, int fd, const char *peer)
                               sizeof(reply) - USBIP_OP_COMMON_SIZE, &b->info, false);
         set_recv_timeout(fd, 0);
         /* Attach before replying: the client may submit right away. */
-        if (start_session(b, fd, peer) < 0)
-            goto close;
+        if (start_session(b, fd, peer) < 0) {
+            reap_session(b, true);      /* the session owns and closes fd */
+            return;
+        }
         if (send_all(fd, reply, USBIP_OP_COMMON_SIZE + n) < 0) {
             reap_session(b, true);
             return;
