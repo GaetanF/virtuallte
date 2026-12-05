@@ -149,10 +149,17 @@ Automated tests (`make check`):
 | Test | Covers |
 |---|---|
 | `ims_media_test` | PJMEDIA loopback: PCMA tone, RFC 4733 DTMF, SDP negotiation |
-| `ims_call_flow_test` | fake P-CSCF: MO, MT, busy, reject, CANCEL, failure, re-INVITE refresh, PDU loss (active, alerting, incoming), BYE before de-REGISTER, voice off (405); on Linux also the audio socket end to end (START/STOP, downlink tone, uplink to RTP, mute) |
+| `ims_call_flow_test` | fake P-CSCF: MO, MT, busy, reject, CANCEL (local, before any 1xx, and remote), failure, re-INVITE refresh, PDU loss (active, alerting, incoming) and PDU down/up bounce, BYE before de-REGISTER, voice off (405), no PJSIP pool growth over repeated calls; on Linux also the audio socket end to end (START/STOP, downlink tone, uplink to RTP, mute, client reconnect mid-call) |
+| `ims_call_util_test` | number syntax, Request-URI, caller number; call-list equality ignores padding (CALL_LIST indications only on real changes) |
+| `ue_autonomous_integration_test` | radio off/on twice: IMS PDU dropped and restored |
 | `voice_audio_test` | audio packet codec; socket server on Linux |
 | `mbim_core_queues_test` | core: one CALL_LIST indication per list change and none otherwise, pending across a full queue, dropped on MBIM reset (Linux) |
 | `mbim_voice_test` | CALL_LIST encoding against the Cuttlefish decoder rules, commands and statuses, DEVICE_SERVICES golden copy |
+
+Against a Cuttlefish checkout (not part of `make check`), `tools/check-cuttlefish-contract.sh /path/to/android-cuttlefish` compiles the
+real Cuttlefish voice codec and audio header helpers with our C code and
+cross-checks the bytes both ways. The lab procedure is in
+[voice-qualification.md](voice-qualification.md).
 
 ## Known limits (v1)
 
@@ -163,5 +170,5 @@ Automated tests (`make check`):
 - **Out of scope**: no IPsec (Sec-Agree), SRTP, dedicated QoS bearer or
   preconditions; no EVS/AMR, G.711 only. Networks that require AMR will
   answer 488.
-- **Not yet qualified on a real network**: network qualification
-  (Open5GS/Kamailio) is a separate step.
+- **Not yet qualified on a real network**: see
+  [voice-qualification.md](voice-qualification.md).
