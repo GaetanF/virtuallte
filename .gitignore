@@ -23,3 +23,7 @@
 /debian/*.debhelper.log
 # pinned pjproject build (tools/build-pjproject.sh)
 /third_party/
+
+# USB qualification tools (make usb-qual)
+/tools/usb-qual/iso_gate_dev
+/tools/usb-qual/iso_gate_client

@@ -241,3 +241,17 @@ tests/usb_dev_test: tests/usb_dev_test.c tests/usb_fake_backend.h $(USB_CORE_SRC
 clean:
 	rm -f $(TARGET) $(OBJ) $(TEST_BINS)
 	rm -rf tests/*.dSYM
+
+# --- USB qualification tools (not part of the product or of `make check`) ---
+# iso_gate_dev: isochronous test device on the built-in USB/IP server.
+# iso_gate_client: its Linux libusb counterpart, run over vhci_hcd.
+USB_QUAL_DEV_SRC := tools/usb-qual/iso_gate_dev.c src/usb/usb_usbip.c src/usb/usbip_engine.c src/usb/usbip_proto.c $(USB_CORE_SRC)
+
+tools/usb-qual/iso_gate_dev: $(USB_QUAL_DEV_SRC)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -Isrc -o $@ $(filter %.c,$^) $(LDLIBS)
+
+tools/usb-qual/iso_gate_client: tools/usb-qual/iso_gate_client.c
+	$(CC) $(CFLAGS) -o $@ $< -lusb-1.0
+
+.PHONY: usb-qual
+usb-qual: tools/usb-qual/iso_gate_dev $(if $(filter Linux,$(shell uname -s)),tools/usb-qual/iso_gate_client)
