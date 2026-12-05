@@ -265,8 +265,14 @@ USB_QUAL_DEV_SRC := tools/usb-qual/iso_gate_dev.c src/usb/usb_usbip.c src/usb/us
 tools/usb-qual/iso_gate_dev: $(USB_QUAL_DEV_SRC)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -Isrc -o $@ $(filter %.c,$^) $(LDLIBS)
 
+# uac_loop_dev: the UAC function and PCM bridge with the uplink looped back.
+UAC_LOOP_SRC := tools/usb-qual/uac_loop_dev.c src/uac/uac_port.c src/voice/usb_pcm.c src/common/usb_worker.c src/usb/usb_usbip.c src/usb/usbip_engine.c src/usb/usbip_proto.c $(USB_CORE_SRC)
+
+tools/usb-qual/uac_loop_dev: $(UAC_LOOP_SRC)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -Isrc -o $@ $(filter %.c,$^) -pthread $(LDLIBS)
+
 tools/usb-qual/iso_gate_client: tools/usb-qual/iso_gate_client.c
 	$(CC) $(CFLAGS) -o $@ $< -lusb-1.0
 
 .PHONY: usb-qual
-usb-qual: tools/usb-qual/iso_gate_dev $(if $(filter Linux,$(shell uname -s)),tools/usb-qual/iso_gate_client)
+usb-qual: tools/usb-qual/iso_gate_dev tools/usb-qual/uac_loop_dev $(if $(filter Linux,$(shell uname -s)),tools/usb-qual/iso_gate_client)

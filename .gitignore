@@ -27,3 +27,4 @@
 # USB qualification tools (make usb-qual)
 /tools/usb-qual/iso_gate_dev
 /tools/usb-qual/iso_gate_client
+/tools/usb-qual/uac_loop_dev
