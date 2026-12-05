@@ -127,6 +127,53 @@ static void test_sms_when_queue_fills(void)
     assert(mbim_resp_queue_empty());
 }
 
+/* A full store holds incoming SMS in the bridge (no loss); an announcement
+ * of a message deleted before MBIM saw it is dropped. */
+static void test_sms_store_full(void)
+{
+    static const uint8_t pdu[] = { 0, 4, 0x0b, 0x91, 0x33, 0x56, 0x70, 0x46 };
+    uint8_t output[4096];
+    uint32_t idx[8], d;
+    size_t n;
+
+    mbim_handlers_sms_store_reset();
+    reset_mbim_standard_indication_state();
+    while (mbim_resp_dequeue(output) > 0)
+        ;
+    for (int i = 0; i < 8; i++)
+        assert(mbim_handlers_sms_store_append(pdu, sizeof(pdu), NULL));
+    assert(mbim_handlers_sms_store_is_full());
+
+    assert(bridge_sms_downlink_cb(pdu, sizeof(pdu), g_default_bridge) == 0);
+    assert(bridge_sms_downlink_cb(pdu, sizeof(pdu), g_default_bridge) == 0);
+    core_store_incoming_sms();
+    assert(state_bridge_has_pending_sms());          /* held, not dropped */
+    assert(g_core_ctx.n_pending_sms_status == 0);
+
+    /* One slot frees: exactly one message comes in, index 9. */
+    assert(mbim_handlers_sms_store_delete(MBIM_SMS_FLAG_INDEX, 1, &d) && d == 1);
+    core_store_incoming_sms();
+    assert(mbim_handlers_sms_store_is_full() && state_bridge_has_pending_sms());
+    assert(g_core_ctx.n_pending_sms_status == 1 && g_core_ctx.pending_sms_status[0] == 9);
+
+    /* Deleted (e.g. through AT) before MBIM announced it: no announcement. */
+    assert(mbim_handlers_sms_store_delete(MBIM_SMS_FLAG_INDEX, 9, &d) && d == 1);
+    core_store_incoming_sms();                        /* the second one: 10 */
+    assert(!state_bridge_has_pending_sms());
+    assert(g_core_ctx.n_pending_sms_status == 1 && g_core_ctx.pending_sms_status[0] == 10);
+    drain_pending_indications(-1);
+    assert(g_core_ctx.n_pending_sms_status == 0);
+    assert(mbim_resp_dequeue(output) > 0);
+    assert(get_le32(output + 36) == MBIM_CID_SMS_MESSAGE_STORE_STATUS);
+    assert(get_le32(output + 44 + 4) == 10);
+    n = mbim_handlers_sms_store_list(idx, 8);
+    assert(n == 8 && idx[7] == 10);
+    while (mbim_resp_dequeue(output) > 0)
+        ;
+    mbim_handlers_sms_store_reset();
+    reset_mbim_standard_indication_state();
+}
+
 static void test_init_failure(void)
 {
     char name[256];
@@ -694,6 +741,7 @@ int main(void)
     assert(state_bridge_init_default() == 0);
     test_order_and_saturation();
     test_sms_when_queue_fills();
+    test_sms_store_full();
     test_deferred_sms_send_lifecycle();
     test_deferred_connect();
     test_voice_indications();

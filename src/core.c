@@ -1230,13 +1230,42 @@ static int core_mbim_dl_callback(int psi, const uint8_t *data,
  * the AT port (+CMTI, +CMGL) must see them even when no MBIM host reads its
  * indications. The MBIM announcements follow in drain_pending_indications.
  */
+/* Drop announcements of messages no longer in the store (deleted, e.g. through
+ * AT, before MBIM could announce them). Afterwards the list holds at most
+ * the store's capacity. */
+static void core_prune_sms_status(void)
+{
+    uint32_t present[8];
+    size_t n_present = mbim_handlers_sms_store_list(present, 8);
+    int kept = 0;
+
+    for (int i = 0; i < g_core_ctx.n_pending_sms_status; i++) {
+        bool found = false;
+        for (size_t j = 0; j < n_present; j++)
+            found |= present[j] == g_core_ctx.pending_sms_status[i];
+        if (found)
+            g_core_ctx.pending_sms_status[kept++] = g_core_ctx.pending_sms_status[i];
+    }
+    g_core_ctx.n_pending_sms_status = kept;
+}
+
 static void core_store_incoming_sms(void)
 {
-    while (state_bridge_has_pending_sms()) {
+    static bool held_logged;
+
+    /* A full store leaves messages in the bridge queue (16) until the host
+     * deletes one, instead of dropping them. */
+    if (state_bridge_has_pending_sms() && mbim_handlers_sms_store_is_full()) {
+        if (!held_logged)
+            LOG_WRN(CORE, "SMS store full: incoming SMS held until a message is deleted");
+        held_logged = true;
+        return;
+    }
+    held_logged = false;
+    while (!mbim_handlers_sms_store_is_full() && state_bridge_has_pending_sms()) {
         uint8_t pdu[512];
         size_t pdu_len = 0;
         uint32_t message_index = 0;
-        int n = g_core_ctx.n_pending_sms_status;
 
         if (!state_bridge_pop_sms(pdu, sizeof(pdu), &pdu_len))
             break;
@@ -1244,9 +1273,8 @@ static void core_store_incoming_sms(void)
             LOG_WRN(CORE, "failed to store incoming SMS len=%zu", pdu_len);
             continue;
         }
-        /* The store holds 8 messages, so does this list. */
-        if (n < (int)(sizeof(g_core_ctx.pending_sms_status) / sizeof(uint32_t)))
-            g_core_ctx.pending_sms_status[g_core_ctx.n_pending_sms_status++] = message_index;
+        core_prune_sms_status();
+        g_core_ctx.pending_sms_status[g_core_ctx.n_pending_sms_status++] = message_index;
         g_core_ctx.pending_sms_read_ind = true;
         at_port_sms_stored(message_index);
     }
@@ -1329,6 +1357,8 @@ static void drain_pending_indications(int fd)
 
     /* Incoming SMS (stored by core_store_incoming_sms): new-message status,
      * one indication per message. */
+    if (g_core_ctx.n_pending_sms_status)
+        core_prune_sms_status();
     while (g_core_ctx.n_pending_sms_status && !mbim_resp_queue_full()) {
         mbim_emit_sms_store_status_indication(fd, g_core_ctx.pending_sms_status[0]);
         g_core_ctx.n_pending_sms_status--;
