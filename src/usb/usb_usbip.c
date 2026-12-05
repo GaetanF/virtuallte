@@ -28,6 +28,7 @@
 #endif
 
 #define HANDSHAKE_TIMEOUT_S 5
+#define HANDSHAKE_MAX 4     /* connections in handshake at once */
 
 struct session {
     int fd;
@@ -54,6 +55,21 @@ struct usbip_backend {
 
     pthread_mutex_t session_lock;   /* guards `session` */
     struct session *session;
+    /* Serialises IMPORT: busy check and session start are one step. */
+    pthread_mutex_t import_lock;
+
+    /* Handshakes run on their own threads so a silent client cannot hold
+     * up the others. Sockets still in handshake, shut down on stop. */
+    pthread_mutex_t hs_lock;
+    pthread_cond_t hs_cond;
+    int hs_fd[HANDSHAKE_MAX];       /* -1: free slot */
+    int hs_active;
+};
+
+struct handshake {
+    struct usbip_backend *b;
+    int fd, slot;
+    char peer[64];
 };
 
 static struct usbip_backend *ub(struct usb_backend *b)
@@ -318,7 +334,15 @@ static int start_session(struct usbip_backend *b, int fd, const char *peer)
 
 /* ---- connection setup -------------------------------------------------- */
 
-static void handle_connection(struct usbip_backend *b, int fd, const char *peer)
+/* The socket leaves the handshake set (stop no longer shuts it down). */
+static void hs_release(struct usbip_backend *b, int slot)
+{
+    pthread_mutex_lock(&b->hs_lock);
+    b->hs_fd[slot] = -1;
+    pthread_mutex_unlock(&b->hs_lock);
+}
+
+static void handle_connection(struct usbip_backend *b, int fd, int slot, const char *peer)
 {
     uint8_t op[USBIP_OP_COMMON_SIZE];
     uint8_t reply[USBIP_OP_COMMON_SIZE + 4 + USBIP_DEVICE_SIZE + 32 * USBIP_INTERFACE_SIZE];
@@ -357,11 +381,13 @@ static void handle_connection(struct usbip_backend *b, int fd, const char *peer)
             LOG_WRN(EP0, "usbip %s: import of unknown busid %s", peer, busid);
             goto close;
         }
+        pthread_mutex_lock(&b->import_lock);
         reap_session(b, false);
         pthread_mutex_lock(&b->session_lock);
-        busy = b->session != NULL;
+        busy = b->session != NULL || atomic_load(&b->stopping);
         pthread_mutex_unlock(&b->session_lock);
         if (busy) {
+            pthread_mutex_unlock(&b->import_lock);
             usbip_pack_op_common(reply, USBIP_OP_REP_IMPORT, USBIP_ST_DEV_BUSY);
             send_all(fd, reply, USBIP_OP_COMMON_SIZE);
             LOG_WRN(EP0, "usbip %s: import refused, device in use", peer);
@@ -371,22 +397,76 @@ static void handle_connection(struct usbip_backend *b, int fd, const char *peer)
         n = usbip_pack_device(reply + USBIP_OP_COMMON_SIZE,
                               sizeof(reply) - USBIP_OP_COMMON_SIZE, &b->info, false);
         set_recv_timeout(fd, 0);
+        hs_release(b, slot);
         /* Attach before replying: the client may submit right away. */
-        if (start_session(b, fd, peer) < 0) {
+        if (start_session(b, fd, peer) < 0 ||
+            send_all(fd, reply, USBIP_OP_COMMON_SIZE + n) < 0) {
             reap_session(b, true);      /* the session owns and closes fd */
+            pthread_mutex_unlock(&b->import_lock);
             return;
         }
-        if (send_all(fd, reply, USBIP_OP_COMMON_SIZE + n) < 0) {
-            reap_session(b, true);
-            return;
-        }
+        pthread_mutex_unlock(&b->import_lock);
         LOG_INF(EP0, "usbip %s: imported busid %s", peer, busid);
         return;     /* the session owns fd */
     }
 
     LOG_WRN(EP0, "usbip %s: unexpected request 0x%04x", peer, code);
 close:
+    hs_release(b, slot);
     close(fd);
+}
+
+static void *handshake_thread(void *arg)
+{
+    struct handshake *h = arg;
+    struct usbip_backend *b = h->b;
+
+    handle_connection(b, h->fd, h->slot, h->peer);
+    free(h);
+    pthread_mutex_lock(&b->hs_lock);
+    b->hs_active--;
+    pthread_cond_broadcast(&b->hs_cond);
+    pthread_mutex_unlock(&b->hs_lock);
+    return NULL;
+}
+
+static void start_handshake(struct usbip_backend *b, int fd, const char *peer)
+{
+    struct handshake *h = calloc(1, sizeof(*h));
+    pthread_attr_t attr;
+    pthread_t t;
+    int slot = -1;
+
+    pthread_mutex_lock(&b->hs_lock);
+    for (int i = 0; i < HANDSHAKE_MAX && slot < 0; i++)
+        if (b->hs_fd[i] < 0)
+            slot = i;
+    if (!h || slot < 0) {
+        pthread_mutex_unlock(&b->hs_lock);
+        LOG_WRN(EP0, "usbip %s: too many pending connections, closed", peer);
+        free(h);
+        close(fd);
+        return;
+    }
+    b->hs_fd[slot] = fd;
+    b->hs_active++;
+    pthread_mutex_unlock(&b->hs_lock);
+
+    h->b = b;
+    h->fd = fd;
+    h->slot = slot;
+    snprintf(h->peer, sizeof(h->peer), "%s", peer);
+    pthread_attr_init(&attr);
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    if (pthread_create(&t, &attr, handshake_thread, h) != 0) {
+        hs_release(b, slot);
+        pthread_mutex_lock(&b->hs_lock);
+        b->hs_active--;
+        pthread_mutex_unlock(&b->hs_lock);
+        free(h);
+        close(fd);
+    }
+    pthread_attr_destroy(&attr);
 }
 
 static void *acceptor(void *arg)
@@ -410,7 +490,7 @@ static void *acceptor(void *arg)
                     NI_NUMERICHOST | NI_NUMERICSERV);
         snprintf(peer, sizeof(peer), "%s:%s", host, port);
         socket_options(fd);
-        handle_connection(b, fd, peer);
+        start_handshake(b, fd, peer);
     }
     return NULL;
 }
@@ -538,6 +618,14 @@ static void ub_stop(struct usb_backend *base)
         close(b->listen_fd);
         b->listen_fd = -1;
     }
+    /* Cut the handshakes short and wait for their threads. */
+    pthread_mutex_lock(&b->hs_lock);
+    for (int i = 0; i < HANDSHAKE_MAX; i++)
+        if (b->hs_fd[i] >= 0)
+            shutdown(b->hs_fd[i], SHUT_RDWR);
+    while (b->hs_active)
+        pthread_cond_wait(&b->hs_cond, &b->hs_lock);
+    pthread_mutex_unlock(&b->hs_lock);
     reap_session(b, true);
     usbip_engine_stop(b->engine);
 }
@@ -549,6 +637,9 @@ static void ub_destroy(struct usb_backend *base)
     ub_stop(base);
     usbip_engine_destroy(b->engine);
     pthread_mutex_destroy(&b->session_lock);
+    pthread_mutex_destroy(&b->import_lock);
+    pthread_cond_destroy(&b->hs_cond);
+    pthread_mutex_destroy(&b->hs_lock);
     free(b);
 }
 
@@ -607,6 +698,11 @@ struct usb_backend *usb_usbip_create(const struct usbip_server_config *cfg,
     b->listen_fd = -1;
     atomic_init(&b->stopping, false);
     pthread_mutex_init(&b->session_lock, NULL);
+    pthread_mutex_init(&b->import_lock, NULL);
+    pthread_mutex_init(&b->hs_lock, NULL);
+    pthread_cond_init(&b->hs_cond, NULL);
+    for (int i = 0; i < HANDSHAKE_MAX; i++)
+        b->hs_fd[i] = -1;
     b->base.ops = &usbip_ops;
     b->base.caps = USB_BACKEND_CAP_ISO;
     return &b->base;

@@ -180,7 +180,12 @@ int main(void)
     assert(dev);
     assert(pthread_create(&t, NULL, run, dev) == 0);
 
+    /* A client that connects and says nothing does not hold up others. */
+    int silent = dial();
+
     /* DEVLIST: one device, then the server closes. */
+    struct timeval t0, t1;
+    gettimeofday(&t0, NULL);
     fd = dial();
     op(fd, USBIP_OP_REQ_DEVLIST);
     assert(get_all(fd, m, sizeof(m)) == 1);
@@ -191,6 +196,8 @@ int main(void)
     assert(dl[4 + 300] == 0x2c && dl[4 + 301] == 0x7c);           /* idVendor */
     assert(get_all(fd, data, 4 * USBIP_INTERFACE_SIZE) == 1);     /* 4 interfaces */
     wait_closed(fd);
+    gettimeofday(&t1, NULL);
+    assert((t1.tv_sec - t0.tv_sec) * 1000 + (t1.tv_usec - t0.tv_usec) / 1000 < 1000);
 
     /* Unknown protocol version: dropped without reply. */
     fd = dial();
@@ -269,8 +276,16 @@ int main(void)
     submit(fd, 1, 9, USBIP_DIR_IN, 8, NULL);
     wait_closed(fd);
 
+    /* Stop with a handshake still pending (the silent client) and five more
+     * than the server takes at once. */
+    int extra[5];
+    for (int i = 0; i < 5; i++)
+        extra[i] = dial();
     atomic_store(&stop, 1);
     pthread_join(t, NULL);
+    close(silent);
+    for (int i = 0; i < 5; i++)
+        close(extra[i]);
     usb_dev_destroy(dev);
     printf("usbip_server_test: OK\n");
     return 0;
