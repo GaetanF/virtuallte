@@ -1,0 +1,112 @@
+/*
+ * AT command interpreter of the CDC-ACM port (V.250, TS 27.007, TS 27.005).
+ *
+ * A frontend of the modem, like MBIM, on the same state: commands run on the
+ * EP0 thread (at_engine_tick, from core_ep0_tick), where the MBIM handlers,
+ * g_modem_state and the SMS store live, and act through `struct at_ops`.
+ * The ACM threads only move bytes: at_engine_input() from the OUT endpoint
+ * reader, at_engine_output() for the IN endpoint writer.
+ *
+ * Unsupported commands answer ERROR; nothing is acknowledged that the modem
+ * did not do.
+ */
+#ifndef AT_ENGINE_H
+#define AT_ENGINE_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+/* Registration status of TS 27.007 +CREG/+CEREG/+C5GREG <stat>. */
+enum at_reg {
+    AT_REG_NOT_SEARCHING = 0,
+    AT_REG_HOME = 1,
+    AT_REG_SEARCHING = 2,
+    AT_REG_DENIED = 3,
+};
+
+enum at_data_state { AT_DATA_INACTIVE, AT_DATA_ACTIVATING, AT_DATA_ACTIVE, AT_DATA_DEACTIVATING };
+
+/* What the modem is, read on every use (one derivation for AT and MBIM). */
+struct at_modem_view {
+    bool sim_ready;
+    bool radio_on;
+    enum at_reg reg;
+    enum at_data_state data_state;
+    uint32_t data_attempt;
+    char data_apn[64];
+    char plmn[16];
+    char oper_long[64];
+    char manufacturer[64], model[64], firmware[64];
+    char imei[32], imsi[32], iccid[40];
+    char sca[24];
+};
+
+enum at_sms_result { AT_SMS_PENDING, AT_SMS_ACK, AT_SMS_ERROR, AT_SMS_TIMEOUT };
+
+/* Call states are those of +CLCC <stat> (ims_call_state), RELEASED = 6. */
+#define AT_CALL_RELEASED 6
+struct at_call {
+    uint32_t id;
+    int state;
+    bool mt;
+    uint32_t end_cause;     /* SIP status when released */
+    char number[65];
+};
+
+/* Called on the EP0 thread only. Return values: 0 or a negative errno, as
+ * the state_bridge functions they wrap. */
+struct at_ops {
+    void (*view)(void *user, struct at_modem_view *v);
+    int (*set_radio)(void *user, bool on);
+    int (*request_register)(void *user);
+    int (*request_connect)(void *user, const char *apn);
+    int (*request_disconnect)(void *user);
+    int (*set_sca)(void *user, const char *sca);
+
+    int (*sms_send)(void *user, const uint8_t *pdu, size_t len, uint32_t *ref);
+    enum at_sms_result (*sms_poll)(void *user, uint32_t ref);
+    void (*sms_cancel)(void *user, uint32_t ref);
+    /* Message store shared with MBIM: indices are the store's. */
+    size_t (*sms_list)(void *user, uint32_t *index, size_t max);
+    bool (*sms_get)(void *user, uint32_t index, uint8_t *pdu, size_t cap,
+                    size_t *len, bool *unread);
+    void (*sms_mark_read)(void *user, uint32_t index);
+    bool (*sms_delete)(void *user, uint32_t index);
+    void (*sms_usage)(void *user, uint32_t *used, uint32_t *total);
+
+    int (*voice_dial)(void *user, const char *number, uint32_t *id);
+    int (*voice_answer)(void *user, uint32_t id);
+    int (*voice_hangup)(void *user, uint32_t id);
+    size_t (*voice_list)(void *user, struct at_call *out, size_t max, uint32_t *gen);
+};
+
+struct at_config {
+    char operator_short[32];
+    char pdp_type[8];       /* "IP", "IPV6" or "IPV4V6": the configured PDU type */
+    char default_apn[64];
+};
+
+struct at_engine;
+
+struct at_engine *at_engine_create(const struct at_ops *ops, void *user,
+                                   const struct at_config *cfg);
+void at_engine_destroy(struct at_engine *at);
+
+/* Any thread: bytes received from the host. */
+void at_engine_input(struct at_engine *at, const void *buf, size_t len);
+/* Any thread: next bytes for the host. Blocks up to timeout_ms; returns the
+ * byte count, 0 on timeout, -1 once at_engine_shutdown() was called. */
+int at_engine_output(struct at_engine *at, void *buf, size_t cap, int timeout_ms);
+void at_engine_shutdown(struct at_engine *at);
+
+/* EP0 thread. */
+void at_engine_tick(struct at_engine *at, uint64_t now_ms);
+/* Host gone (disconnect, reset, deconfigure): a fresh session. */
+void at_engine_reset(struct at_engine *at);
+/* CDC SET_CONTROL_LINE_STATE: unsolicited codes are only sent with DTR. */
+void at_engine_set_dtr(struct at_engine *at, bool dtr);
+/* An MT message was stored at `index` (+CMTI). */
+void at_engine_sms_stored(struct at_engine *at, uint32_t index);
+
+#endif

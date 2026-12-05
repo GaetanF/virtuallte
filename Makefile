@@ -4,6 +4,7 @@ TARGET := virtuallte
 
 SRC := \
 	$(wildcard src/acm/*.c) \
+	$(wildcard src/at/*.c) \
 	$(wildcard src/apn_context/*.c) \
 	$(wildcard src/common/*.c) \
 	$(wildcard src/ep0/*.c) \
@@ -47,7 +48,7 @@ confdir        := $(sysconfdir)/virtuallte
 # IMS service sources plus the shared helpers they need outside src/ims_service.
 IMS_SRC := $(wildcard src/ims_service/*.c) src/common/sms_address.c src/voice/voice_audio.c
 
-TESTS := ims_ip_test ims_digest_test apn_context_test ue_rls_test mbim_ntb_test ue_nas_security_test ue_instance_config_test mbim_indications_test ue_nas_codec_test mbim_sms_store_test mbim_connect_test mbim_voice_test voice_audio_test ims_call_util_test ims_rpdata_test ims_sms_tracker_test ims_registration_test ims_media_test ue_radio_initial_test ims_shutdown_test ims_register_identity_test ims_sip_flow_test ims_call_flow_test ue_worker_test ue_autonomous_integration_test ep0_wakeup_test usb_worker_test pcap_writer_test usb_descriptors_test usb_dev_test usbip_engine_test usbip_server_test
+TESTS := ims_ip_test ims_digest_test apn_context_test ue_rls_test mbim_ntb_test ue_nas_security_test ue_instance_config_test mbim_indications_test ue_nas_codec_test mbim_sms_store_test mbim_connect_test mbim_voice_test voice_audio_test ims_call_util_test ims_rpdata_test ims_sms_tracker_test ims_registration_test ims_media_test ue_radio_initial_test ims_shutdown_test ims_register_identity_test ims_sip_flow_test ims_call_flow_test ue_worker_test ue_autonomous_integration_test ep0_wakeup_test usb_worker_test pcap_writer_test usb_descriptors_test usb_dev_test usbip_engine_test usbip_server_test at_engine_test
 TESTS += mbim_core_queues_test
 
 # --- PJSIP detection -------------------------------------------------------
@@ -238,6 +239,9 @@ tests/usbip_engine_test: tests/usbip_engine_test.c src/usb/usbip_engine.c src/us
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
 
 tests/usbip_server_test: tests/usbip_server_test.c src/usb/usb_usbip.c src/usb/usbip_engine.c src/usb/usbip_proto.c $(USB_CORE_SRC)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
+
+tests/at_engine_test: tests/at_engine_test.c src/at/at_engine.c src/at/sms_codec.c src/common/sms_address.c src/common/log.c
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
 
 tests/usb_dev_test: tests/usb_dev_test.c tests/usb_fake_backend.h $(USB_CORE_SRC)

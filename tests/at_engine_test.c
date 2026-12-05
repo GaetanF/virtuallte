@@ -1,0 +1,650 @@
+/*
+ * AT engine over a fake modem: line handling, result codes, the TS 27.007 /
+ * 27.005 commands, deferred completion (+CGACT, +CMGS), SMS input mode, the
+ * shared message store, voice and unsolicited codes, session reset, and the
+ * byte rings under concurrent feeder / reader threads.
+ */
+#include <assert.h>
+#include <errno.h>
+#include <pthread.h>
+#include <stdatomic.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+#include "at/at_engine.h"
+#include "at/sms_codec.h"
+
+/* ---- fake modem -------------------------------------------------------- */
+
+static struct {
+    struct at_modem_view v;
+    int radio_calls, register_calls, connect_calls, disconnect_calls;
+    int connect_rc, dial_rc;
+    char connect_apn[64];
+    uint8_t sent[256];
+    size_t sent_len;
+    int send_rc;
+    enum at_sms_result sms_result;
+    bool cancelled;
+    struct { bool used, unread; uint32_t index; uint8_t pdu[200]; size_t len; } store[8];
+    struct at_call calls[4];
+    size_t ncalls;
+    uint32_t gen;
+    char dialled[65];
+    uint32_t answered, hung;
+} m;
+
+static void f_view(void *u, struct at_modem_view *v) { (void)u; *v = m.v; }
+static int f_radio(void *u, bool on) { (void)u; m.radio_calls++; m.v.radio_on = on; return 0; }
+static int f_register(void *u) { (void)u; m.register_calls++; return 0; }
+static int f_connect(void *u, const char *apn)
+{
+    (void)u;
+    m.connect_calls++;
+    snprintf(m.connect_apn, sizeof(m.connect_apn), "%s", apn);
+    return m.connect_rc;
+}
+static int f_disconnect(void *u) { (void)u; m.disconnect_calls++; return 0; }
+static int f_set_sca(void *u, const char *s) { (void)u; snprintf(m.v.sca, sizeof(m.v.sca), "%s", s); return 0; }
+static int f_send(void *u, const uint8_t *p, size_t n, uint32_t *ref)
+{
+    (void)u;
+    memcpy(m.sent, p, n);
+    m.sent_len = n;
+    *ref = 77;
+    return m.send_rc;
+}
+static enum at_sms_result f_poll(void *u, uint32_t ref) { (void)u; assert(ref == 77); return m.sms_result; }
+static void f_cancel(void *u, uint32_t ref) { (void)u; (void)ref; m.cancelled = true; }
+static size_t f_list(void *u, uint32_t *idx, size_t max)
+{
+    size_t n = 0;
+    (void)u;
+    for (int i = 0; i < 8 && n < max; i++)
+        if (m.store[i].used)
+            idx[n++] = m.store[i].index;
+    return n;
+}
+static int find_slot(uint32_t index)
+{
+    for (int i = 0; i < 8; i++)
+        if (m.store[i].used && m.store[i].index == index)
+            return i;
+    return -1;
+}
+static bool f_get(void *u, uint32_t index, uint8_t *pdu, size_t cap, size_t *len, bool *unread)
+{
+    int i = find_slot(index);
+    (void)u;
+    if (i < 0 || m.store[i].len > cap)
+        return false;
+    memcpy(pdu, m.store[i].pdu, m.store[i].len);
+    *len = m.store[i].len;
+    *unread = m.store[i].unread;
+    return true;
+}
+static void f_mark_read(void *u, uint32_t index) { (void)u; m.store[find_slot(index)].unread = false; }
+static bool f_delete(void *u, uint32_t index)
+{
+    int i = find_slot(index);
+    (void)u;
+    if (i < 0)
+        return false;
+    m.store[i].used = false;
+    return true;
+}
+static void f_usage(void *u, uint32_t *used, uint32_t *total)
+{
+    (void)u;
+    *used = 0;
+    for (int i = 0; i < 8; i++)
+        *used += m.store[i].used;
+    *total = 8;
+}
+static int f_dial(void *u, const char *num, uint32_t *id)
+{
+    (void)u;
+    if (m.dial_rc)
+        return m.dial_rc;
+    snprintf(m.dialled, sizeof(m.dialled), "%s", num);
+    *id = 5;
+    return 0;
+}
+static int f_answer(void *u, uint32_t id) { (void)u; m.answered = id; return 0; }
+static int f_hangup(void *u, uint32_t id) { (void)u; m.hung = id; return 0; }
+static size_t f_vlist(void *u, struct at_call *out, size_t max, uint32_t *gen)
+{
+    (void)u;
+    size_t n = m.ncalls < max ? m.ncalls : max;
+    memcpy(out, m.calls, n * sizeof(*out));
+    *gen = m.gen;
+    return n;
+}
+
+static const struct at_ops ops = {
+    .view = f_view, .set_radio = f_radio, .request_register = f_register,
+    .request_connect = f_connect, .request_disconnect = f_disconnect,
+    .set_sca = f_set_sca, .sms_send = f_send, .sms_poll = f_poll,
+    .sms_cancel = f_cancel, .sms_list = f_list, .sms_get = f_get,
+    .sms_mark_read = f_mark_read, .sms_delete = f_delete, .sms_usage = f_usage,
+    .voice_dial = f_dial, .voice_answer = f_answer, .voice_hangup = f_hangup,
+    .voice_list = f_vlist,
+};
+
+static void reset_modem(void)
+{
+    memset(&m, 0, sizeof(m));
+    m.v.sim_ready = true;
+    m.v.radio_on = true;
+    m.v.reg = AT_REG_HOME;
+    strcpy(m.v.plmn, "20801");
+    strcpy(m.v.oper_long, "EllaLab");
+    strcpy(m.v.manufacturer, "Quectel");
+    strcpy(m.v.model, "RM520N-GL");
+    strcpy(m.v.firmware, "FAKA01");
+    strcpy(m.v.imei, "867530900000001");
+    strcpy(m.v.imsi, "208010123456789");
+    strcpy(m.v.iccid, "8933012345678901234");
+    strcpy(m.v.sca, "+33600000000");
+}
+
+/* ---- harness ----------------------------------------------------------- */
+
+static struct at_engine *at;
+static uint64_t clock_ms = 1000;
+static char got[32768];
+
+static void tick(int n)
+{
+    for (int i = 0; i < n; i++) {
+        clock_ms += 10;
+        at_engine_tick(at, clock_ms);
+    }
+}
+
+static const char *drain(void)
+{
+    size_t k = 0;
+    int n;
+    while ((n = at_engine_output(at, got + k, sizeof(got) - 1 - k, 0)) > 0)
+        k += (size_t)n;
+    got[k] = '\0';
+    return got;
+}
+
+/* Send a line (echo off), return what came back. */
+static const char *cmd(const char *line)
+{
+    at_engine_input(at, line, strlen(line));
+    at_engine_input(at, "\r", 1);
+    tick(1);
+    return drain();
+}
+
+static void expect(const char *line, const char *want)
+{
+    const char *r = cmd(line);
+    if (strcmp(r, want)) {
+        fprintf(stderr, "%s\n  got:  [%s]\n  want: [%s]\n", line, r, want);
+        abort();
+    }
+}
+
+static void new_session(void)
+{
+    at_engine_reset(at);
+    tick(1);
+    drain();
+    expect("ATE0", "ATE0\r\r\nOK\r\n");   /* echo still on for this one */
+}
+
+/* ---- tests ------------------------------------------------------------- */
+
+static void test_basics(void)
+{
+    new_session();
+    expect("AT", "\r\nOK\r\n");
+    expect("at", "\r\nOK\r\n");
+    expect("ATI", "\r\nQuectel\r\nRM520N-GL\r\nRevision: FAKA01\r\n\r\nOK\r\n");
+    expect("AT+CGMI", "\r\nQuectel\r\n\r\nOK\r\n");
+    expect("AT+CGMM;+CGMR", "\r\nRM520N-GL\r\nFAKA01\r\n\r\nOK\r\n");
+    expect("AT+CGSN", "\r\n867530900000001\r\n\r\nOK\r\n");
+    expect("AT+CGSN=1", "\r\n+CGSN: \"867530900000001\"\r\n\r\nOK\r\n");
+    expect("AT+CIMI", "\r\n208010123456789\r\n\r\nOK\r\n");
+    expect("AT+QCCID", "\r\n+QCCID: 8933012345678901234\r\n\r\nOK\r\n");
+    expect("AT+EGMR=0,7", "\r\n+EGMR: \"867530900000001\"\r\n\r\nOK\r\n");
+    expect("AT+CLCC=?", "\r\nOK\r\n");
+    /* ModemManager's probe of this port. */
+    expect("ATX4", "\r\nOK\r\n");
+    expect("AT&C1", "\r\nOK\r\n");
+    expect("ATH", "\r\nOK\r\n");
+    /* Unknown, vendor or malformed: ERROR, never a fake OK. */
+    expect("AT+QFASTBOOT=?", "\r\nERROR\r\n");
+    expect("AT+QGMR?", "\r\nFAKA01\r\n\r\nOK\r\n");
+    expect("AT+QENG=\"servingcell\"", "\r\nERROR\r\n");
+    expect("ATS0=0", "\r\nERROR\r\n");
+    expect("AT+CGMI;+NOPE;+CGMM", "\r\nQuectel\r\n\r\nERROR\r\n");
+    /* CMEE formats. */
+    expect("AT+CMEE=1", "\r\nOK\r\n");
+    expect("AT+CFUN=7", "\r\n+CME ERROR: 4\r\n");
+    expect("AT+CMEE=2", "\r\nOK\r\n");
+    expect("AT+CFUN=7", "\r\n+CME ERROR: operation not supported\r\n");
+    expect("AT+CMEE?", "\r\n+CMEE: 2\r\n\r\nOK\r\n");
+    /* Numeric results. */
+    expect("ATV0", "0\r");
+    expect("AT+CGMI", "Quectel\r\n0\r");
+    expect("AT+NOPE", "4\r");
+    expect("ATV1", "\r\nOK\r\n");
+    /* Not a command line: ignored. */
+    expect("hello", "");
+    /* A/ repeats. */
+    at_engine_input(at, "A/", 2);
+    tick(1);
+    assert(!strcmp(drain(), "\r\nOK\r\n"));     /* last was ATV1 */
+    /* Echo and backspace. */
+    expect("ATE1", "\r\nOK\r\n");
+    at_engine_input(at, "ATXX\b0\r", 7);
+    tick(1);
+    assert(!strcmp(drain(), "ATXX\b0\r\r\nOK\r\n"));
+    expect("ATE0", "ATE0\r\r\nOK\r\n");
+    /* Over-long line. */
+    {
+        char big[700];
+        memset(big, 'A', sizeof(big) - 1);
+        big[sizeof(big) - 1] = '\0';
+        big[1] = 'T';
+        expect(big, "\r\nERROR\r\n");
+    }
+    /* SIM missing. */
+    m.v.sim_ready = false;
+    expect("AT+CMEE=1;+CIMI", "\r\n+CME ERROR: 10\r\n");
+    expect("AT+CPIN?", "\r\n+CME ERROR: 10\r\n");
+    m.v.sim_ready = true;
+    expect("AT+CPIN?", "\r\n+CPIN: READY\r\n\r\nOK\r\n");
+    expect("AT+CPIN=\"1234\"", "\r\n+CME ERROR: 3\r\n");
+}
+
+static void test_network(void)
+{
+    new_session();
+    expect("AT+CMEE=1", "\r\nOK\r\n");
+    expect("AT+CFUN?", "\r\n+CFUN: 1\r\n\r\nOK\r\n");
+    expect("AT+CFUN=4", "\r\nOK\r\n");
+    assert(!m.v.radio_on && m.radio_calls == 1);
+    expect("AT+CFUN?", "\r\n+CFUN: 4\r\n\r\nOK\r\n");
+    expect("AT+CFUN=1", "\r\nOK\r\n");
+    expect("AT+CFUN=1,1", "\r\n+CME ERROR: 4\r\n");
+    expect("AT+CSQ", "\r\n+CSQ: 99,99\r\n\r\nOK\r\n");
+    expect("AT+COPS?", "\r\n+COPS: 0,0,\"EllaLab\",7\r\n\r\nOK\r\n");
+    expect("AT+COPS=3,2;+COPS?", "\r\n+COPS: 0,2,\"20801\",7\r\n\r\nOK\r\n");
+    expect("AT+COPS=0", "\r\nOK\r\n");
+    assert(m.register_calls == 1);
+    expect("AT+COPS=1,2,\"20801\"", "\r\n+CME ERROR: 4\r\n");
+    expect("AT+COPS=2", "\r\n+CME ERROR: 4\r\n");
+    /* One registration status for every command, as MBIM reports it. */
+    expect("AT+CREG?;+CGREG?;+CEREG?;+C5GREG?",
+           "\r\n+CREG: 0,1\r\n+CGREG: 0,1\r\n+CEREG: 0,1\r\n+C5GREG: 0,1\r\n\r\nOK\r\n");
+    expect("AT+CEREG=1;+C5GREG=2", "\r\nOK\r\n");
+    expect("AT+CEREG=5", "\r\n+CME ERROR: 4\r\n");
+    m.v.reg = AT_REG_SEARCHING;
+    tick(20);
+    assert(!strcmp(drain(), "\r\n+CEREG: 2\r\n\r\n+C5GREG: 2\r\n"));
+    expect("AT+COPS?", "\r\n+COPS: 0\r\n\r\nOK\r\n");
+    m.v.reg = AT_REG_HOME;
+    tick(20);
+    assert(!strcmp(drain(), "\r\n+CEREG: 1\r\n\r\n+C5GREG: 1\r\n"));
+    /* No URC without DTR. */
+    at_engine_set_dtr(at, false);
+    m.v.reg = AT_REG_SEARCHING;
+    tick(20);
+    assert(!strcmp(drain(), ""));
+    at_engine_set_dtr(at, true);
+    m.v.reg = AT_REG_HOME;
+    tick(20);
+    assert(!strcmp(drain(), "\r\n+CEREG: 1\r\n\r\n+C5GREG: 1\r\n"));
+}
+
+static void test_pdp(void)
+{
+    new_session();
+    expect("AT+CMEE=1", "\r\nOK\r\n");
+    expect("AT+CGDCONT?", "\r\n+CGDCONT: 1,\"IPV4V6\",\"internet\",\"\",0,0\r\n\r\nOK\r\n");
+    expect("AT+CGDCONT=2,\"IP\",\"other\"", "\r\n+CME ERROR: 4\r\n");     /* type */
+    expect("AT+CGDCONT=2,\"IPV4V6\",\"other\"", "\r\nOK\r\n");
+    expect("AT+CGACT?", "\r\n+CGACT: 1,0\r\n+CGACT: 2,0\r\n\r\nOK\r\n");
+
+    /* Activation completes when the session is up. */
+    expect("AT+CGACT=1,2", "");
+    assert(m.connect_calls == 1 && !strcmp(m.connect_apn, "other"));
+    tick(50);
+    assert(!strcmp(drain(), ""));
+    m.v.data_state = AT_DATA_ACTIVE;
+    strcpy(m.v.data_apn, "other");
+    tick(1);
+    assert(!strcmp(drain(), "\r\nOK\r\n"));
+    expect("AT+CGACT?", "\r\n+CGACT: 1,0\r\n+CGACT: 2,1\r\n\r\nOK\r\n");
+    expect("AT+CGACT=1,2", "\r\nOK\r\n");            /* already active */
+
+    /* The other frontend (or another APN) holds the data PDU. */
+    m.connect_rc = -EBUSY;
+    expect("AT+CGACT=1,1", "\r\n+CME ERROR: 3\r\n");
+    m.connect_rc = 0;
+
+    /* Deactivation; commands typed meanwhile wait. */
+    expect("AT+CGACT=0,2;+CGMI", "");
+    at_engine_input(at, "AT\r", 3);
+    tick(5);
+    assert(!strcmp(drain(), ""));
+    m.v.data_state = AT_DATA_INACTIVE;
+    tick(2);
+    assert(!strcmp(drain(), "\r\nQuectel\r\n\r\nOK\r\n\r\nOK\r\n"));
+    assert(m.disconnect_calls == 1);
+
+    /* A failed attempt. */
+    m.v.data_attempt = 3;
+    expect("AT+CGACT=1,1", "");
+    m.v.data_attempt = 4;
+    tick(2);
+    assert(!strcmp(drain(), "\r\n+CME ERROR: 148\r\n"));
+    /* Timeout: the request is withdrawn. */
+    expect("AT+CGACT=1,1", "");
+    tick(6100);
+    assert(!strcmp(drain(), "\r\n+CME ERROR: 148\r\n"));
+    assert(m.disconnect_calls == 2);
+    /* No PPP / circuit data on this port. */
+    expect("ATD*99#", "\r\nNO CARRIER\r\n");
+}
+
+static void store_put(int slot, uint32_t index, bool unread, const char *hex)
+{
+    m.store[slot].used = true;
+    m.store[slot].unread = unread;
+    m.store[slot].index = index;
+    m.store[slot].len = (size_t)sms_hex_decode(hex, strlen(hex), m.store[slot].pdu, 200);
+}
+
+/* SCA +33600000000, DELIVER from +33612345678, "hello" */
+#define DELIVER_HELLO "07913306000000F0040B913316325476F80000622150123400400" "5E8329BFD06"
+
+static void test_sms(void)
+{
+    new_session();
+    expect("AT+CMGF?", "\r\n+CMGF: 0\r\n\r\nOK\r\n");
+    expect("AT+CPMS?", "\r\n+CPMS: \"ME\",0,8,\"ME\",0,8,\"ME\",0,8\r\n\r\nOK\r\n");
+    expect("AT+CPMS=\"SM\"", "\r\n+CMS ERROR: 302\r\n");
+    expect("AT+CSCA?", "\r\n+CSCA: \"+33600000000\",145\r\n\r\nOK\r\n");
+    expect("AT+CSCA=\"+33611111111\",145", "\r\nOK\r\n");
+    assert(!strcmp(m.v.sca, "+33611111111"));
+    expect("AT+CSCA=\"abc\"", "\r\n+CMS ERROR: 304\r\n");
+    expect("AT+CNMI=2,1,0,0,0", "\r\nOK\r\n");
+    expect("AT+CNMI=2,2,0,0,0", "\r\n+CMS ERROR: 303\r\n");   /* direct +CMT not offered */
+
+    /* MT message stored by the core: +CMTI. */
+    store_put(0, 3, true, DELIVER_HELLO);
+    at_engine_sms_stored(at, 3);
+    assert(!strcmp(drain(), "\r\n+CMTI: \"ME\",3\r\n"));
+
+    /* PDU mode read, list, delete with the store's indices. */
+    expect("AT+CMGL=4", "\r\n+CMGL: 3,0,,24\r\n" DELIVER_HELLO "\r\n\r\nOK\r\n");
+    assert(!m.store[0].unread);      /* listed: now read, for MBIM too */
+    expect("AT+CMGR=3", "\r\n+CMGR: 1,,24\r\n" DELIVER_HELLO "\r\n\r\nOK\r\n");
+    expect("AT+CMGL", "\r\nOK\r\n");                 /* default: unread only */
+    expect("AT+CMGR=9", "\r\n+CMS ERROR: 321\r\n");
+
+    /* Text mode. */
+    expect("AT+CMGF=1", "\r\nOK\r\n");
+    expect("AT+CMGR=3",
+           "\r\n+CMGR: \"REC READ\",\"+33612345678\",,\"26/12/05,21:43:00+04\"\r\nhello\r\n\r\nOK\r\n");
+    expect("AT+CMGL=\"ALL\"",
+           "\r\n+CMGL: 3,\"REC READ\",\"+33612345678\",,\"26/12/05,21:43:00+04\"\r\nhello\r\n\r\nOK\r\n");
+    expect("AT+CMGL=4", "\r\n+CMS ERROR: 305\r\n");
+    expect("AT+CMGD=3", "\r\nOK\r\n");
+    expect("AT+CMGD=3", "\r\n+CMS ERROR: 321\r\n");
+
+    /* Text mode send: prompt, text, Ctrl-Z, completion on RP-ACK. */
+    expect("AT+CMGS=\"+33612345678\"", "\r\n> ");
+    at_engine_input(at, "hi@\x1a", 4);
+    tick(1);
+    assert(!strcmp(drain(), ""));
+    m.sms_result = AT_SMS_ACK;
+    tick(1);
+    assert(!strcmp(drain(), "\r\n+CMGS: 1\r\n\r\nOK\r\n"));
+    /* SCA inserted, SUBMIT to +33612345678, GSM 7-bit "hi@" */
+    {
+        assert(m.sent[0] == 7 && m.sent[8] == 0x11 && m.sent[9] == 1);
+    }
+    m.sms_result = AT_SMS_PENDING;
+
+    /* Characters IRA cannot carry, ESC cancels, timeout. */
+    expect("AT+CMGS=\"+33612345678\"", "\r\n> ");
+    at_engine_input(at, "\x1b", 1);
+    tick(1);
+    assert(!strcmp(drain(), "\r\nOK\r\n"));
+    expect("AT+CMGS=\"+33612345678\"", "\r\n> ");
+    at_engine_input(at, "x\x1a", 2);
+    tick(4600);
+    assert(!strcmp(drain(), "\r\n+CMS ERROR: 332\r\n") && m.cancelled);
+
+    /* PDU mode send. */
+    expect("AT+CMGF=0", "\r\nOK\r\n");
+    m.send_rc = -EAGAIN;
+    expect("AT+CMGS=19", "\r\n> ");
+    at_engine_input(at, "0011420B913316325476F80000A705E8329BFD06\x1a", 41);
+    tick(1);
+    assert(!strcmp(drain(), "\r\n+CMS ERROR: 331\r\n"));     /* not IMS-registered */
+    m.send_rc = 0;
+    m.sms_result = AT_SMS_ACK;
+    expect("AT+CMGS=19", "\r\n> ");
+    at_engine_input(at, "0011420B913316325476F80000A705E8329BFD06\x1a", 41);
+    tick(2);
+    assert(!strcmp(drain(), "\r\n+CMGS: 66\r\n\r\nOK\r\n"));  /* TP-MR 0x42 */
+    assert(m.sent[0] == 7);                                   /* default SCA added */
+    expect("AT+CMGS=18", "\r\n> ");                           /* wrong length */
+    at_engine_input(at, "0011420B913316325476F80000A705E8329BFD06\x1a", 41);
+    tick(1);
+    assert(!strcmp(drain(), "\r\n+CMS ERROR: 304\r\n"));
+    m.sms_result = AT_SMS_ERROR;
+    expect("AT+CMGS=19", "\r\n> ");
+    at_engine_input(at, "0011420B913316325476F80000A705E8329BFD06\x1a", 41);
+    tick(2);
+    assert(!strcmp(drain(), "\r\n+CMS ERROR: 500\r\n"));
+
+    /* No +CMTI with CNMI mt=0. */
+    expect("AT+CNMI=0,0", "\r\nOK\r\n");
+    at_engine_sms_stored(at, 4);
+    assert(!strcmp(drain(), ""));
+}
+
+static void test_voice(void)
+{
+    new_session();
+    expect("AT+CMEE=1;+CLIP=1", "\r\nOK\r\n");
+    expect("ATD+33612345678;", "\r\nOK\r\n");
+    assert(!strcmp(m.dialled, "+33612345678"));
+    expect("ATD+3361234567x;", "\r\nERROR\r\n");
+    m.dial_rc = -EAGAIN;
+    expect("ATD123;", "\r\n+CME ERROR: 30\r\n");
+    m.dial_rc = -ENOTSUP;
+    expect("ATD123;", "\r\n+CME ERROR: 4\r\n");
+    m.dial_rc = 0;
+
+    /* MO call alerting, answered, then hung up by the remote. */
+    m.calls[0] = (struct at_call){ .id = 5, .state = 3, .number = "+33612345678" };
+    m.ncalls = 1;
+    m.gen++;
+    tick(20);
+    assert(!strcmp(drain(), ""));
+    expect("AT+CLCC", "\r\n+CLCC: 5,0,3,0,0,\"+33612345678\",145\r\n\r\nOK\r\n");
+    m.calls[0].state = 0;
+    m.gen++;
+    tick(20);
+    m.calls[0].state = 6;
+    m.calls[0].end_cause = 200;
+    m.gen++;
+    tick(20);
+    assert(!strcmp(drain(), "\r\nNO CARRIER\r\n"));
+    expect("AT+CLCC", "\r\nOK\r\n");
+
+    /* Busy callee. */
+    m.calls[0] = (struct at_call){ .id = 6, .state = 2, .number = "123" };
+    m.gen++;
+    tick(20);
+    m.calls[0].state = 6;
+    m.calls[0].end_cause = 486;
+    m.gen++;
+    tick(20);
+    assert(!strcmp(drain(), "\r\nBUSY\r\n"));
+
+    /* MT call: RING + CLIP, repeated, ATA. */
+    m.calls[0] = (struct at_call){ .id = 7, .state = 4, .mt = true, .number = "0612345678" };
+    m.gen++;
+    tick(20);
+    assert(!strcmp(drain(), "\r\nRING\r\n\r\n+CLIP: \"0612345678\",129\r\n"));
+    tick(310);
+    assert(!strcmp(drain(), "\r\nRING\r\n\r\n+CLIP: \"0612345678\",129\r\n"));
+    expect("ATA", "\r\nOK\r\n");
+    assert(m.answered == 7);
+    m.calls[0].state = 0;
+    m.gen++;
+    tick(20);
+    expect("ATH", "\r\nOK\r\n");
+    assert(m.hung == 7);
+    m.ncalls = 0;
+    m.gen++;
+    tick(20);
+    assert(!strcmp(drain(), "\r\nNO CARRIER\r\n"));      /* gone without RELEASED */
+    expect("ATA", "\r\nNO CARRIER\r\n");                 /* nothing to answer */
+}
+
+static void test_urc_held_and_reset(void)
+{
+    new_session();
+    expect("AT+CNMI=2,1", "\r\nOK\r\n");
+    /* During SMS input the +CMTI waits for the final result. */
+    expect("AT+CMGS=19", "\r\n> ");
+    store_put(1, 9, true, DELIVER_HELLO);
+    at_engine_sms_stored(at, 9);
+    assert(!strcmp(drain(), ""));
+    at_engine_input(at, "\x1b", 1);
+    tick(1);
+    assert(!strcmp(drain(), "\r\nOK\r\n\r\n+CMTI: \"ME\",9\r\n"));
+
+    /* A reset drops the session: settings, pending SMS, queued output. */
+    m.sms_result = AT_SMS_PENDING;
+    expect("AT+CMGS=19", "\r\n> ");
+    at_engine_input(at, "0011420B913316325476F80000A705E8329BFD06\x1a", 41);
+    tick(1);
+    m.cancelled = false;
+    at_engine_reset(at);
+    assert(m.cancelled);
+    tick(1);
+    assert(!strcmp(drain(), ""));
+    expect("AT+CNMI?", "AT+CNMI?\r\r\n+CNMI: 0,0,0,0,0\r\n\r\nOK\r\n");   /* echo is back */
+}
+
+/* ---- concurrency: feeder and reader threads against the ticking thread -- */
+
+static atomic_int stop_threads;
+static atomic_ulong bytes_out;
+
+static void *feeder(void *arg)
+{
+    (void)arg;
+    while (!atomic_load(&stop_threads)) {
+        at_engine_input(at, "AT+CGMI\r", 8);
+        usleep(200);
+    }
+    return NULL;
+}
+
+static void *reader(void *arg)
+{
+    char buf[512];
+    (void)arg;
+    for (;;) {
+        int n = at_engine_output(at, buf, sizeof(buf), 50);
+        if (n < 0)
+            break;
+        atomic_fetch_add(&bytes_out, (unsigned long)n);
+    }
+    return NULL;
+}
+
+static void test_threads(void)
+{
+    pthread_t f, r;
+
+    new_session();
+    assert(pthread_create(&f, NULL, feeder, NULL) == 0);
+    assert(pthread_create(&r, NULL, reader, NULL) == 0);
+    for (int i = 0; i < 3000; i++) {
+        clock_ms += 10;
+        at_engine_tick(at, clock_ms);
+        if (i == 1500)
+            at_engine_reset(at);
+        usleep(100);
+    }
+    atomic_store(&stop_threads, 1);
+    pthread_join(f, NULL);
+    at_engine_shutdown(at);
+    pthread_join(r, NULL);
+    assert(atomic_load(&bytes_out) > 1000);
+    assert(at_engine_output(at, got, 10, 0) == -1);
+}
+
+static void test_codec(void)
+{
+    uint8_t t[200];
+    struct sms_deliver d;
+    uint8_t mr;
+    int n;
+
+    /* GSM 7-bit with the extension table. */
+    n = sms_submit_encode("+33612345678", "a{b}", 4, SMS_CS_IRA, t, sizeof(t));
+    assert(n > 0 && t[n - 7] == 6);              /* UDL: 6 septets in 6 octets */
+    assert(sms_submit_check(t, (size_t)n, &mr) == 0);
+    /* Not in GSM 7-bit: UCS2. */
+    n = sms_submit_encode("123", "4E2D006C4E2D", 12, SMS_CS_UCS2, t, sizeof(t));
+    assert(n > 0 && t[n - 9] == 0x08 && t[n - 7] == 6);
+    n = sms_submit_encode("123", "`", 1, SMS_CS_IRA, t, sizeof(t));
+    assert(n > 0 && t[n - 5] == 0x08);
+    assert(sms_submit_encode("12a", "x", 1, SMS_CS_IRA, t, sizeof(t)) == -1);
+    assert(sms_submit_encode("123", "\xe9", 1, SMS_CS_IRA, t, sizeof(t)) == -2);
+    {
+        char longtext[200];
+        memset(longtext, 'x', 161);
+        assert(sms_submit_encode("123", longtext, 161, SMS_CS_IRA, t, sizeof(t)) == -3);
+        assert(sms_submit_encode("123", longtext, 160, SMS_CS_IRA, t, sizeof(t)) > 0);
+    }
+    /* DELIVER decode, UCS2 output. */
+    n = sms_hex_decode(DELIVER_HELLO, strlen(DELIVER_HELLO), t, sizeof(t));
+    assert(n == 32);
+    assert(sms_deliver_decode(t + 8, (size_t)n - 8, SMS_CS_UCS2, &d) == 0);
+    assert(!strcmp(d.text, "00680065006C006C006F"));
+    assert(sms_deliver_decode(t + 8, 5, SMS_CS_IRA, &d) == -1);
+    assert(sms_hex_decode("0G", 2, t, 1) == -1);
+}
+
+int main(void)
+{
+    reset_modem();
+    struct at_config cfg = { .operator_short = "Ella", .pdp_type = "IPV4V6",
+                             .default_apn = "internet" };
+    at = at_engine_create(&ops, NULL, &cfg);
+    assert(at);
+    test_codec();
+    test_basics();
+    test_network();
+    test_pdp();
+    test_sms();
+    reset_modem();
+    test_voice();
+    reset_modem();
+    test_urc_held_and_reset();
+    test_threads();
+    at_engine_destroy(at);
+    printf("at_engine_test: OK\n");
+    return 0;
+}
