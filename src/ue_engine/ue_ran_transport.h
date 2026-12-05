@@ -95,7 +95,9 @@ struct ue_ran_rx_entry {
  * Main RAN transport runtime context.
  */
 struct ue_ran_transport_ctx {
-    enum ue_ran_transport_state state;
+    /* Written under hb_lock or by the rx thread's tick, read lock-free by
+     * the engine (ue_ran_transport_is_connected): atomic. */
+    _Atomic enum ue_ran_transport_state state;
 
     /* gNB search list */
     struct ue_ran_gnb_endpoint gnb_list[UE_RAN_TRANSPORT_MAX_GNB];
@@ -156,7 +158,7 @@ struct ue_ran_transport_ctx {
     pthread_mutex_t hb_lock;
     pthread_t       hb_thread;
     bool            hb_thread_started;
-    bool            hb_run;
+    _Atomic bool    hb_run;            /* cleared by deinit, polled by hb */
 
     /*
      * Dedicated RLS receive thread. Sole reader of socket_fd: it decodes every
@@ -177,7 +179,7 @@ struct ue_ran_transport_ctx {
     pthread_mutex_t rx_lock;
     pthread_t       rx_thread;
     bool            rx_thread_started;
-    bool            rx_run;
+    _Atomic bool    rx_run;            /* cleared by deinit, polled by rx */
 
     /* Invoked on the rx thread after each receive batch to drain DATA PDUs. */
     void          (*on_data_rx)(void *ctx);
