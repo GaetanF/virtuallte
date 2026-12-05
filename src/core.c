@@ -1994,7 +1994,18 @@ static enum ep0_result core_usb_setup(struct usb_dev *dev,
                                       const struct usb_setup *setup,
                                       struct usb_ctrl_io *io, void *user)
 {
+    uint8_t recip = setup->bRequestType & USB_RECIP_MASK;
+    uint8_t target = (uint8_t)(setup->wIndex & 0xff);
+
     (void)user;
+    /* The audio function has no control to serve: its class requests are
+     * stalled here, before the CDC/MBIM dispatch (which keys on bRequest
+     * only) could mistake them for its own. */
+    if ((recip == USB_RECIP_INTERFACE && target >= USB_INTF_AUDIO_CONTROL &&
+         target <= USB_INTF_AUDIO_IN) ||
+        (recip == USB_RECIP_ENDPOINT &&
+         (target == USB_EP_AUDIO_OUT || target == USB_EP_AUDIO_IN)))
+        return EP0_STALL_REQ;
     return ep0_handle_class_request(dev, setup, io, &g_req_ctx);
 }
 
