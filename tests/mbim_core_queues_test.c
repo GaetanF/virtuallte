@@ -282,6 +282,11 @@ static atomic_int fake_tx_count;
 static pthread_mutex_t fake_reg_lock = PTHREAD_MUTEX_INITIALIZER;
 static char fake_reg[4096];
 static bool fake_reg_new;
+/* Last SIP MESSAGE the UE sent to an SC address (MO RP-DATA routed by the
+ * SCA; the SUBMITs of the other cases, and their retransmissions since the
+ * fake network never answers 200, go to the recipient instead). */
+static char fake_msg[4096];
+static size_t fake_msg_len;
 
 static int fake_tx_cb(const uint8_t *packet, size_t packet_len, void *user_data)
 {
@@ -297,6 +302,15 @@ static int fake_tx_cb(const uint8_t *packet, size_t packet_len, void *user_data)
         fake_reg_new = true;
         pthread_mutex_unlock(&fake_reg_lock);
         return 0;
+    }
+    if (ims_ip_parse_udp_ipv4(packet, packet_len, &udp) == 0 &&
+        udp.payload_len < sizeof(fake_msg) &&
+        !memcmp(udp.payload, "MESSAGE tel:", 12)) {
+        pthread_mutex_lock(&fake_reg_lock);
+        memcpy(fake_msg, udp.payload, udp.payload_len);
+        fake_msg[udp.payload_len] = '\0';     /* headers end before the body */
+        fake_msg_len = udp.payload_len;
+        pthread_mutex_unlock(&fake_reg_lock);
     }
     atomic_fetch_add(&fake_tx_count, 1);
     return 0;
@@ -400,6 +414,8 @@ static void ims_accept_register(void)
                  "SIP/2.0 200 OK\r\nVia: %s\r\nFrom: %s\r\nTo: %s;tag=pcscf\r\n"
                  "Call-ID: %s\r\nCSeq: %s\r\n"
                  "Contact: <sip:alice@10.60.0.2:5062>;expires=6000\r\n"
+                 /* A real S-CSCF route: SC addresses (tel:) need one. */
+                 "Service-Route: <sip:orig@pcscf.ims.local:5060;lr>\r\n"
                  "Content-Length: 0\r\n\r\n", via, from, to, callid, cseq);
     assert(n > 0 && (size_t)n < sizeof(ok));
     inject_sip(ok, (size_t)n, 5060 /* pcscf */, 5062 /* ue */);
@@ -437,15 +453,28 @@ static void ims_inject_rp_ack(uint8_t rp_mr)
     ims_inject_rp_answer(rp_mr, 0);
 }
 
+/* [SCA-len=0] SMS-SUBMIT, TP-MR 0x2a, to +33611223344, empty user data. */
+static const uint8_t SUBMIT_PDU[] = {
+    0x00, 0x01, 0x2a, 0x0b, 0x91, 0x33, 0x16, 0x21, 0x32, 0x43, 0xf4,
+    0x00, 0x00, 0x00
+};
+/* SCA +33609001390, then SMS-COMMAND (TS 23.040 §9.2.2.4): TP-MTI 2,
+ * TP-MR 0x2b, PID 0, CT 2 (delete the previously submitted message), MN 0x2a,
+ * TP-DA +33611223344, no command data. */
+static const uint8_t COMMAND_PDU[] = {
+    0x07, 0x91, 0x33, 0x06, 0x09, 0x10, 0x93, 0xf0,
+    0x02, 0x2b, 0x00, 0x02, 0x2a, 0x0b, 0x91, 0x33, 0x16, 0x21, 0x32, 0x43,
+    0xf4, 0x00
+};
+static const uint8_t *g_send_pdu = SUBMIT_PDU;
+static size_t g_send_pdu_len = sizeof(SUBMIT_PDU);
+static uint8_t g_send_tp_mr = 0x2a;
+
 static void build_sms_send_command(uint8_t *cmd, size_t cap, uint32_t *cmd_len,
                                    uint32_t tid)
 {
-    /* [SCA-len=0] SMS-SUBMIT, TP-MR 0x2a, to +33611223344, empty user data. */
-    static const uint8_t pdu[] = {
-        0x00, 0x01, 0x2a, 0x0b, 0x91, 0x33, 0x16, 0x21, 0x32, 0x43, 0xf4,
-        0x00, 0x00, 0x00
-    };
-    uint32_t ib_len = 12 + (uint32_t)sizeof(pdu);
+    const uint8_t *pdu = g_send_pdu;
+    uint32_t ib_len = 12 + (uint32_t)g_send_pdu_len;
 
     assert(48u + ib_len <= cap);
     memset(cmd, 0, 48u + ib_len);
@@ -461,8 +490,8 @@ static void build_sms_send_command(uint8_t *cmd, size_t cap, uint32_t *cmd_len,
      * PduDataSize, then the PDU at ib+4+8. */
     put_le32(&cmd[48], 0);
     put_le32(&cmd[52], 8);
-    put_le32(&cmd[56], (uint32_t)sizeof(pdu));
-    memcpy(&cmd[60], pdu, sizeof(pdu));
+    put_le32(&cmd[56], (uint32_t)g_send_pdu_len);
+    memcpy(&cmd[60], pdu, g_send_pdu_len);
     *cmd_len = 48 + ib_len;
 }
 
@@ -495,7 +524,7 @@ static uint32_t submit_sms_send(struct mbim_handler_actions *actions,
     assert(deferred->pending);
     assert(resp_len == 0);      /* no COMMAND_DONE until the RP outcome */
     assert(deferred->message_reference != 0);
-    assert(deferred->tp_mr == 0x2a);
+    assert(deferred->tp_mr == g_send_tp_mr);
     return deferred->message_reference;
 }
 
@@ -526,8 +555,8 @@ static void drain_responses(void)
         ;
 }
 
-/* SUCCESS: the whole COMMAND_DONE, MessageReference = TP-MR (0x2a). */
-static void assert_done_success(uint32_t tid)
+/* SUCCESS: the whole COMMAND_DONE, MessageReference = TP-MR. */
+static void assert_done_success(uint32_t tid, uint8_t tp_mr)
 {
     uint8_t want[52] = {
         0x03, 0x00, 0x00, 0x80,  52, 0, 0, 0,  0, 0, 0, 0,  1, 0, 0, 0,
@@ -540,7 +569,7 @@ static void assert_done_success(uint32_t tid)
     put_le32(&want[36], MBIM_CID_SMS_SEND);
     put_le32(&want[40], MBIM_STATUS_SUCCESS);
     put_le32(&want[44], 4);
-    put_le32(&want[48], 0x2a);
+    put_le32(&want[48], tp_mr);
     assert(mbim_resp_dequeue(output) == sizeof(want));
     assert(!memcmp(output, want, sizeof(want)));
     drain_responses();
@@ -591,7 +620,47 @@ static void test_deferred_sms_send_lifecycle(void)
     ims_inject_rp_ack((uint8_t)ref);
     tick_until_done();
     assert(!g_core_ctx.sms_send_pending);
-    assert_done_success(42);
+    assert_done_success(42, 0x2a);
+
+    /* --- 1a. SMS-COMMAND: relayed to the SC with its TPDU untouched, the
+     * reply carries its own TP-MR --- */
+    g_send_pdu = COMMAND_PDU;
+    g_send_pdu_len = sizeof(COMMAND_PDU);
+    g_send_tp_mr = 0x2b;
+    pthread_mutex_lock(&fake_reg_lock);
+    fake_msg_len = 0;
+    pthread_mutex_unlock(&fake_reg_lock);
+    ref = submit_sms_send(&actions, &deferred, 47);
+    arm_deferred_sms(47, &deferred, test_now_ms() + 45000);
+    for (int i = 0; i < 3000; i++) {         /* this send's MESSAGE */
+        pthread_mutex_lock(&fake_reg_lock);
+        if (fake_msg_len)
+            break;
+        pthread_mutex_unlock(&fake_reg_lock);
+        usleep(1000);
+    }
+    assert(fake_msg_len);                     /* lock held from here */
+    assert(!strncmp(fake_msg, "MESSAGE tel:+33609001390 ", 25));
+    {
+        const char *body = strstr(fake_msg, "\r\n\r\n");
+        size_t tp = sizeof(COMMAND_PDU) - 8;    /* TPDU after the SCA LV */
+
+        assert(body);
+        body += 4;
+        /* RP-DATA: MTI 0, RP-MR, RP-OA empty, RP-DA = SCA LV, RP-UD = TPDU. */
+        assert((size_t)(fake_msg + fake_msg_len - body) == 3 + 8 + 1 + tp);
+        assert(body[0] == 0x00 && (uint8_t)body[1] == (uint8_t)ref);
+        assert(body[2] == 0x00 && !memcmp(body + 3, COMMAND_PDU, 8));
+        assert((uint8_t)body[11] == tp && !memcmp(body + 12, COMMAND_PDU + 8, tp));
+    }
+    pthread_mutex_unlock(&fake_reg_lock);
+    ims_inject_rp_ack((uint8_t)ref);
+    tick_until_done();
+    assert(!g_core_ctx.sms_send_pending);
+    assert_done_success(47, 0x2b);
+    g_send_pdu = SUBMIT_PDU;
+    g_send_pdu_len = sizeof(SUBMIT_PDU);
+    g_send_tp_mr = 0x2a;
 
     /* --- 1b. RP-ERROR from the network: FAILURE, no buffer --- */
     base = atomic_load(&fake_tx_count);

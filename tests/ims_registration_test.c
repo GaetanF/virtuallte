@@ -203,6 +203,14 @@ static void test_sms_addressing(void)
                                        0x21, 0x32, 0x43, 0xf4, 0x00, 0x00, 0x00};
     static const uint8_t no_sca[] = {0x00, 0x01, 0x00, 0x0b, 0x91, 0x33, 0x16,
                                      0x21, 0x32, 0x43, 0xf4, 0x00, 0x00, 0x00};
+    /* SMS-COMMAND (MTI 2, MR 0x2b, CT 2, MN 0x2a, DA +33611223344). */
+    static const uint8_t cmd_sca[] = {0x07, 0x91, 0x33, 0x06, 0x09, 0x10, 0x93,
+                                      0xf0, 0x02, 0x2b, 0x00, 0x02, 0x2a, 0x0b,
+                                      0x91, 0x33, 0x16, 0x21, 0x32, 0x43, 0xf4,
+                                      0x00};
+    static const uint8_t cmd_no_sca[] = {0x00, 0x02, 0x2b, 0x00, 0x02, 0x2a,
+                                         0x0b, 0x91, 0x33, 0x16, 0x21, 0x32,
+                                         0x43, 0xf4, 0x00};
     static const uint8_t rp_ack[] = {0x03, 0x05};
     static const uint8_t rp_data[] = {0x01, 0x09, 0x00, 0x00, 0x02, 0x04, 0x00};
 
@@ -221,6 +229,17 @@ static void test_sms_addressing(void)
     assert(ims_sms_mo_request_uri(no_sca, sizeof(no_sca), NULL, "realm",
                                   uri, sizeof(uri)) == 0);
     assert(!strcmp(uri, "sip:+33611223344@realm;user=phone"));
+    /* SMS-COMMAND goes to the SC (PSI or SCA). Its TP-DA names the original
+     * recipient, never a route: without SC address it cannot leave. */
+    assert(ims_sms_mo_request_uri(cmd_sca, sizeof(cmd_sca), "", "realm",
+                                  uri, sizeof(uri)) == 0);
+    assert(!strcmp(uri, "tel:+33609001390"));
+    assert(ims_sms_mo_request_uri(cmd_no_sca, sizeof(cmd_no_sca),
+                                  "sip:smsc@ims.test", "realm",
+                                  uri, sizeof(uri)) == 0);
+    assert(!strcmp(uri, "sip:smsc@ims.test"));
+    assert(ims_sms_mo_request_uri(cmd_no_sca, sizeof(cmd_no_sca), NULL, "realm",
+                                  uri, sizeof(uri)) == -1);
 
     ims_sms_relay_reset(&relay);
     ims_sms_classify_mt(&relay, rp_ack, sizeof(rp_ack), &mt);

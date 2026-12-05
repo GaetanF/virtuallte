@@ -81,6 +81,12 @@ With `[voice] enabled = false` (default) the Contact advertises SMS only: no
      `MBIM_STATUS_FAILURE`;
    - on silence: `COMMAND_DONE` with `MBIM_STATUS_SMS_NETWORK_TIMEOUT`
      (`0x65`) after the 40 s relay timer (plus the core's 45 s safety net).
+   An SMS-COMMAND (TP-MTI 2) takes the same path and reports its own TP-MR;
+   it is addressed to the SC only (`smsc_psi`, else `tel:<SCA>`), never to
+   its TP-DA, so it needs one of the two. Any other TP-MTI is refused.
+   A `tel:` Request-URI is routed through the Service-Route of the
+   registration: without one (and without `smsc_psi`) the MESSAGE cannot
+   leave and `SMS_SEND` fails. The AT port has no `+CMGC`.
    Failures carry no InformationBuffer. `mbim_sms_send_libmbim_test` checks
    these replies with libmbim's parser; `make check` builds it only where
    `pkg-config mbim-glib` finds the development package.

@@ -441,6 +441,26 @@ static void test_sms_send_done(void)
     assert(le32(&resp[40]) == MBIM_STATUS_SMS_NETWORK_TIMEOUT);
     assert(!memcmp(resp + 8, done_ok + 8, 32));
 
+    /* SMS-COMMAND (TP-MTI 2, TP-MR 0x2b): sent as is, its TP-MR reported. */
+    {
+        static const uint8_t cmd_pdu[] = {
+            0x00, 0x02, 0x2b, 0x00, 0x02, 0x2a, 0x0b, 0x91, 0x33, 0x16, 0x21,
+            0x32, 0x43, 0xf4, 0x00
+        };
+        uint8_t c2[256];
+        uint32_t l2;
+
+        put32(&ib[8], sizeof(cmd_pdu));
+        memcpy(&ib[12], cmd_pdu, sizeof(cmd_pdu));
+        l2 = sms_cmd(c2, MBIM_CID_SMS_SEND, 1, ib, 12 + sizeof(cmd_pdu));
+        sent_len = 0;
+        assert(mbim_handlers_handle_command(c2, l2, &st, &actions, resp,
+                                            &resp_len, NULL, NULL));
+        assert(resp_len == 52 && le32(&resp[40]) == MBIM_STATUS_SUCCESS);
+        assert(le32(&resp[48]) == 0x2b);
+        assert(sent_len == sizeof(cmd_pdu) && !memcmp(sent_pdu, cmd_pdu, sent_len));
+    }
+
     /* Not an SMS-SUBMIT (TP-MTI 0, deliver): refused, nothing sent. */
     cmd[60 + 1] = 0x00;
     sent_len = 0;
