@@ -15,6 +15,7 @@
 /* MbimStatusError values (subset used by the SMS service). */
 #define MBIM_STATUS_BUSY                        0x00000001u
 #define MBIM_STATUS_FAILURE                     0x00000002u
+#define MBIM_STATUS_SIM_NOT_INSERTED            0x00000003u
 #define MBIM_STATUS_NOT_REGISTERED              0x00000007u
 #define MBIM_STATUS_NO_DEVICE_SUPPORT           0x00000009u
 #define MBIM_STATUS_MAX_ACTIVATED_CONTEXTS      0x0000000du
@@ -30,6 +31,8 @@
 #define MBIM_CID_DEVICE_CAPS                   1
 #define MBIM_CID_SUBSCRIBER_READY_STATUS       2
 #define MBIM_CID_RADIO_STATE                   3
+#define MBIM_CID_PIN                           4
+#define MBIM_CID_PIN_LIST                      5
 #define MBIM_CID_REGISTER_STATE                9
 #define MBIM_CID_PACKET_SERVICE                10
 #define MBIM_CID_SIGNAL_STATE                  11

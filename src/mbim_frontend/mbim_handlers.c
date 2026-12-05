@@ -1236,7 +1236,7 @@ bool mbim_handlers_handle_command(const uint8_t *cmd,
         struct mbim_basic_connect_subscriber_ready_status *s;
         const char *imsi = state->sim_ready ? state->identity.imsi : "";
         const char *iccid = state->sim_ready ? state->identity.iccid : "";
-        uint32_t readystate = state->sim_ready ? 1u : 0u; /* INITIALIZED:NOT_INIT */
+        uint32_t readystate = state->sim_ready ? 1u : 2u; /* INITIALIZED : SIM_NOT_INSERTED */
         struct mbim_string id_ref, icc_ref;
         uint32_t info_len, total_msg_len;
 
@@ -1270,6 +1270,31 @@ bool mbim_handlers_handle_command(const uint8_t *cmd,
         mbim_dump_subscriber_ready_model(readystate, imsi, iccid, 0, 0);
         mbim_dump_subscriber_ready_wire(s, info_len, total_msg_len);
         mbim_wire_hexdump("SUBSCRIBER_READY_STATUS", b.buf, info_len);
+        return true;
+    } else if (cid == MBIM_CID_PIN || cid == MBIM_CID_PIN_LIST) {
+        /*
+         * The virtual SIM has no PIN at all (nothing to enter, enable or
+         * change), so: PIN_INFO {PinType None, PinState Unlocked,
+         * RemainingAttempts 0}; PIN_LIST_INFO with the ten MBIM_PIN_DESC
+         * entries in PinModeNotSupported; every PIN operation is not
+         * supported. Without a SIM both are SIM_NOT_INSERTED, as
+         * SUBSCRIBER_READY_STATUS and AT+CPIN say.
+         */
+        uint32_t info_len = 0, status = MBIM_STATUS_SUCCESS;
+
+        if (!state->sim_ready)
+            status = MBIM_STATUS_SIM_NOT_INSERTED;
+        else if (cmd_type != 0)
+            status = MBIM_STATUS_NO_DEVICE_SUPPORT;
+        else
+            info_len = cid == MBIM_CID_PIN ? 12u : 10u * 16u;
+        memset(&resp[48], 0, info_len);
+        LOG_DBG(MBIM, "%s %s -> status=%u", cid == MBIM_CID_PIN ? "PIN" : "PIN_LIST",
+                cmd_type ? "set" : "query", status);
+        put_le32(&resp[40], status);
+        put_le32(&resp[4], 48 + info_len);
+        put_le32(&resp[44], info_len);
+        *resp_len = 48 + info_len;
         return true;
     } else if (cid == MBIM_CID_PROVISIONED_CONTEXTS) {
         /*
