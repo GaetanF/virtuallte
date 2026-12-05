@@ -40,6 +40,9 @@ kept apart:
 | 11 | Several instances | real driver | Two USB/IP instances (ports 3240, 3241, distinct IMSIs) and one Raw Gadget instance at once under systemd. Stopping, restarting or crashing one never detaches the other, nor a device attached by hand (exact URL match, also checked with a fake `usbip port` listing busids 1-1 and 1-10). |
 | 12 | Cuttlefish MBIM voice and PCM contract | unit | `voice_audio.*`, `mbim_voice.*` and their tests are unchanged since cc12dbe; `voice_audio_test`, `mbim_voice_test`, `ims_call_flow_test` (socket client) pass. A connected socket client always takes the call audio over USB. |
 
+Stability of the wall-clock paced call test: 30 plain runs, 10 under
+ASan + LSan + UBSan and 10 under TSan, all passing.
+
 Builds and sanitizers: `make check` on macOS and Linux;
 on Linux, the 35 test binaries again under ASan + LSan + UBSan
 (`-fno-sanitize-recover`, leak detection on) and under TSan, all passing.
@@ -64,6 +67,15 @@ were run again at the final revision.
   RP-ERROR "memory capacity exceeded" would be an IMS change, not done.
 - ModemManager logs "MBIM error: Busy" while it probes QMI over MBIM; it then
   concludes the device is not QMI capable, as it should.
+- Basic-connect CIDs without a handler (SIGNAL_STATE, HOME_PROVIDER,
+  PREFERRED_PROVIDERS, VISIBLE_PROVIDERS, PACKET_STATISTICS, ...) still answer
+  SUCCESS with an empty buffer, as at cc12dbe. They do not stop ModemManager's
+  initialization; a registered modem will query some of them: to check in the
+  Open5GS validation.
+- AT registration: `+CREG` and `+CGREG` report 0 like `+CEREG` (no CS or GPRS
+  registration in a 5GS-only UE). A host that polls only `+CREG` sees the
+  modem unregistered; mirroring the 5GS status there again is a one-function
+  change (`reg_stat` in `src/at/at_engine.c`).
 - The AT port answers `+CSQ: 99,99` (no signal is modelled) and `ERROR` to
   `+QENG` and `+QCAINFO`, which the old stub faked.
 - USB/IP has no authentication: listen on loopback (the default) or on a
