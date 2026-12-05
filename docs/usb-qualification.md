@@ -33,7 +33,7 @@ kept apart:
 | 4 | Native macOS server, Linux client | real driver | `mbim-acm-audio` served from macOS: the 7 interfaces bind (`cdc_mbim`, `cdc_acm`, `snd-usb-audio`), AT and MBIM work, full-duplex audio 10 s in 10.03 s. Isochronous gate: 1000 packets/s each way. |
 | 5 | Enumeration and drivers | real driver | `cdc_mbim` on 0-1, `cdc_acm` on 2-3, `snd-usb-audio` on 4-6 (`/proc/asound`: 8000 Hz S16_LE mono, OUT adaptive, IN async, 1 ms). Raw Gadget with `mbim-acm-audio` is refused at startup. |
 | 6 | MBIM data, SMS, voice | unit | No network in the lab. `mbim_*`, `ims_*`, `mbim_core_queues_test` (MT SMS stored even when no MBIM host reads), `ims_call_flow_test` (call audio through the socket and through the USB PCM bridge). MBIM control over the real drivers: scenarios 1-4. |
-| 7 | AT commands, AT/MBIM consistency | unit + real driver | `at_engine_test` (fake modem: registration, PDP, SMS PDU/text, calls, URCs, threads). Over `cdc_acm` with both backends: identity, SIM, CFUN and MBIM radio state agree both ways, contexts, SMS store, unknown commands ERROR, 55 reply sizes around 512/1024 bytes (ZLP), session reset on re-attach. ModemManager probes the port once and uses it (`ttyACM0 (at)`). |
+| 7 | AT commands, AT/MBIM consistency | unit + real driver | `at_engine_test` (fake modem: registration, PDP, SMS PDU/text, calls, URCs, threads). Over `cdc_acm` with both backends: identity, SIM, CFUN and MBIM radio state agree both ways, contexts, SMS store, unknown commands ERROR, 55 reply sizes around 512/1024 bytes (ZLP), session reset on re-attach. ModemManager probes the port once and uses it (`ttyACM0 (at)`). The glue to the network actions (`+CGACT`, `+CMGS`, `+CMTI` on MT SMS, `ATD`/`ATA`/`+CLCC` on real calls) is wired but has not run against the real engine: no network. |
 | 8 | Bidirectional USB audio | real driver + unit | `aplay` and `arecord` alone and together at real-time rate, five open/close cycles, detach while streaming, re-attach. Call audio through USB: unit (`usb_pcm_test`, `ims_call_flow_test`). |
 | 9 | Reset, disconnect, reconnect, URB cancellation | protocol + real driver | `usbip_engine_test` (UNLINK races, limits, stress), `usbip_server_test`; real: 66 UNLINKs from the host drivers, detach during MBIM/AT/iso traffic, reconnect, server restart. |
 | 10 | Restart and automatic attach | real driver | Debian package: `virtuallte-attach@` attaches on start, again after SIGKILL + restart, detaches on stop; `virtuallte-gadget@` loads `raw_gadget`/`dummy_hcd` only for a Raw Gadget instance; a USB/IP instance loads no USB module. |
@@ -46,6 +46,11 @@ on Linux, the 35 test binaries again under ASan + LSan + UBSan
 The whole binary ran under TSan during USB/IP attach, MBIM, AT and audio
 traffic with no report. The Debian package builds with `dpkg-buildpackage`
 (its `make test` passes) and installs on Ubuntu 24.04.
+
+Scenarios 2, 4 (gate) and 9 were measured when the USB/IP server was
+written; the transport (`usb_dev.c`, `usbip_*.c`, `usb_usbip.c`,
+`usb_raw_gadget.c`) has not changed since, and scenarios 2, 4, 8, 10 and 11
+were run again at the final revision.
 
 ## Known limits and open points
 
