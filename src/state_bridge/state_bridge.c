@@ -328,12 +328,12 @@ static void *bridge_engine_worker(void *arg)
     return NULL;
 }
 
+/* RLS thread: the user plane routes under its own lock, not engine_lock,
+ * so downlink never waits for an engine tick. */
 static void bridge_drain_downlink(void *arg)
 {
     struct state_bridge *b = arg;
-    pthread_mutex_lock(&b->engine_lock);
     ue_up_process_downlink(&b->engine.ctx.up);
-    pthread_mutex_unlock(&b->engine_lock);
 }
 
 int state_bridge_init_with_config(struct state_bridge **out_bridge,
@@ -476,10 +476,8 @@ static int bridge_ims_ip_uplink_cb(const uint8_t *packet,
     if (!b)
         return -1;
     pcap_writer_write(b->pcap, packet, packet_len);
-    pthread_mutex_lock(&b->engine_lock);
-    int rc = ue_engine_inject_ims_ip(&b->engine, packet, packet_len);
-    pthread_mutex_unlock(&b->engine_lock);
-    return rc;
+    /* No engine_lock: the user plane picks the session under its own. */
+    return ue_engine_inject_ims_ip(&b->engine, packet, packet_len);
 }
 
 /* RLS rx thread -> downlink IP packet for the internal IMS session. */
@@ -872,13 +870,11 @@ bool state_bridge_has_pending_indication(void)
 
 int state_bridge_inject_uplink_ip(const uint8_t *packet, size_t len)
 {
-    int rc;
     if (!g_default_bridge)
         return -ENODEV;
-    pthread_mutex_lock(&g_default_bridge->engine_lock);
-    rc = ue_engine_inject_uplink_ip(&g_default_bridge->engine, packet, len);
-    pthread_mutex_unlock(&g_default_bridge->engine_lock);
-    return rc;
+    /* MBIM uplink worker. No engine_lock: the user plane picks the session
+     * under its own lock and sends outside it (non-blocking socket). */
+    return ue_engine_inject_uplink_ip(&g_default_bridge->engine, packet, len);
 }
 
 /* ---- SMS over IMS (IMS-only) ---- */
@@ -1061,33 +1057,14 @@ uint32_t state_bridge_voice_generation(void)
     return g_default_bridge ? ims_service_call_generation(g_default_bridge->ims) : 0;
 }
 
-/*
- * Downlink callback adapter: matches ue_up_downlink_cb signature,
- * forwards to the registered state_bridge_dl_cb.
- */
-static state_bridge_dl_cb g_dl_callback = NULL;
-static void *g_dl_user_data = NULL;
-
-static int bridge_dl_adapter(int psi, const uint8_t *data,
-                             size_t len, void *user_data)
-{
-    (void)user_data;
-    if (g_dl_callback)
-        return g_dl_callback(psi, data, len, g_dl_user_data);
-    return -1;
-}
-
+/* The MBIM downlink callback (same signature as ue_up_downlink_cb). Set
+ * under the user plane's lock: once this returns, the previous callback is
+ * not running and is not called again. */
 int state_bridge_set_downlink_callback(state_bridge_dl_cb cb, void *user_data)
 {
     if (!g_default_bridge)
         return -1;
 
-    pthread_mutex_lock(&g_default_bridge->engine_lock);
-    g_dl_callback = cb;
-    g_dl_user_data = user_data;
-
-    ue_up_set_downlink_callback(&g_default_bridge->engine.ctx.up,
-                                bridge_dl_adapter, NULL);
-    pthread_mutex_unlock(&g_default_bridge->engine_lock);
+    ue_up_set_downlink_callback(&g_default_bridge->engine.ctx.up, cb, user_data);
     return 0;
 }

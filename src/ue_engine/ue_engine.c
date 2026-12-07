@@ -1453,12 +1453,12 @@ int ue_engine_inject_ims_ip(struct ue_engine *engine,
                             const uint8_t *ip_packet,
                             size_t len)
 {
-    if (!engine || !engine->ctx.ims_pdu_active)
+    if (!engine)
         return -1;
-    return ue_up_send_internal_uplink(&engine->ctx.up,
-                                      engine->ctx.ims_psi,
-                                      ip_packet,
-                                      len);
+    /* Any thread: the IMS PDU session is the bound internal session (bound
+     * when the IMS PDU is accepted, unbound when it goes down), picked under
+     * the user plane's lock rather than from the engine's fields. */
+    return ue_up_send_internal_uplink(&engine->ctx.up, 0, ip_packet, len);
 }
 
 int ue_engine_request_ims_pdu(struct ue_engine *engine)
