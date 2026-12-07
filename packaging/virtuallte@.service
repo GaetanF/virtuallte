@@ -13,7 +13,9 @@ After=virtuallte-gadget@%i.service
 
 [Service]
 Type=simple
-ExecStart=/usr/sbin/virtuallte --config /etc/virtuallte/%i.conf
+# Group of the control and audio sockets (0660); see virtuallte.sysusers.
+Group=virtuallte
+ExecStart=/usr/sbin/virtuallte --config /etc/virtuallte/%i.conf --instance %i
 Restart=on-failure
 RestartSec=3
 

@@ -61,8 +61,9 @@ transport=ims
 # existing MBIM hosts. When on, REGISTER advertises MMTel and the VirtualLTE
 # voice MBIM service is announced. audio_socket is the SOCK_SEQPACKET PCM
 # endpoint (created at startup with its directories). audio_socket_mode is
-# its permission bits: 0660 by default, so the audio client (e.g. Cuttlefish)
-# must run with VirtualLTE's group; 0666 opens it to every local user.
+# its permission bits: 0660 by default and owned by the virtuallte group,
+# so the audio client (e.g. Cuttlefish) must run in that group; 0666 opens it to
+# every local user.
 # With profile=mbim-acm-audio, call audio goes to the USB sound card instead
 # while no socket client is connected and the host streams; a connected
 # socket client always has priority.

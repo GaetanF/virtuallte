@@ -13,6 +13,7 @@
 #include "acm/at_port.h"
 #include "uac/uac_port.h"
 #include "state_bridge/state_bridge.h"
+#include "runtime/instance.h"
 #include "runtime/ue_instance_config.h"
 #include "usb/usb_dev.h"
 #include "usb/usb_profile.h"
@@ -119,9 +120,22 @@ int main(int argc, char **argv)
     const char *device = NULL;
     const char *driver = NULL;
 
+    const char *instance_arg = NULL;
+
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--config") && i + 1 < argc) {
             config_path = argv[++i];
+            continue;
+        }
+
+        if (!strcmp(argv[i], "--instance")) {
+            if (i + 1 >= argc || !instance_name_valid(argv[i + 1])) {
+                fprintf(stderr, "usage: %s [--config FILE] [--instance NAME] "
+                        "[UDC_DEVICE [UDC_DRIVER]]\n"
+                        "  NAME: 1-32 characters among a-z 0-9 _ -\n", argv[0]);
+                return 2;
+            }
+            instance_arg = argv[++i];
             continue;
         }
 
@@ -151,6 +165,35 @@ int main(int argc, char **argv)
     }
 
     apply_logging_config(&cfg.logging);
+
+    /* Take the instance lock before anything else touches the runtime
+     * directory or opens a listening socket (USB/IP port, audio socket). */
+    struct instance_runtime instance_rt;
+    char instance_name[INSTANCE_NAME_MAX + 1];
+    int exit_code = 1;
+    int irc = 0;
+    if (instance_arg)
+        snprintf(instance_name, sizeof(instance_name), "%s", instance_arg);
+    else
+        irc = instance_name_from_config(config_path, instance_name,
+                                        sizeof(instance_name));
+    if (irc == 0)
+        irc = instance_runtime_open(instance_name, &instance_rt);
+    if (irc < 0) {
+        if (irc == -EADDRINUSE)
+            LOG_ERR(CORE, "instance %s already running", instance_name);
+        else if (irc == -EINVAL) {
+            const char *base = config_path ? strrchr(config_path, '/') : NULL;
+            base = base ? base + 1 : config_path;
+            LOG_ERR(CORE, "config file name '%s' gives an invalid instance name "
+                    "(allowed: a-z 0-9 _ -, 1-32 chars, starting with a-z or 0-9); "
+                    "use --instance NAME", base ? base : "(none)");
+        }
+        else
+            LOG_ERR(CORE, "instance %s: runtime directory unusable: %s",
+                    instance_name, strerror(-irc));
+        return 1;
+    }
     if (device)
         snprintf(cfg.usb.udc_device, sizeof(cfg.usb.udc_device), "%s", device);
     if (driver)
@@ -163,7 +206,7 @@ int main(int argc, char **argv)
     if (usb_profile_parse(cfg.usb.profile, &profile) < 0 ||
         usb_profile_build(&descriptors, profile, &identity) < 0) {
         LOG_ERR(CORE, "USB profile %s is not available", cfg.usb.profile);
-        return 1;
+        goto out;
     }
 
     struct usb_backend *backend = NULL;
@@ -185,16 +228,16 @@ int main(int argc, char **argv)
             LOG_ERR(CORE, "USB/IP backend unavailable: %s", strerror(errno));
     }
     if (!backend)
-        return 1;
+        goto out;
 
     struct usb_dev *dev = usb_dev_create(backend, &descriptors.set,
                                          core_usb_function_ops(), NULL);
     if (!dev) {
         backend->ops->destroy(backend);
-        return 1;
+        goto out;
     }
-    LOG_INF(CORE, "fake CDC-MBIM starting: backend=%s profile=%s id=%04x:%04x",
-            backend->ops->name, usb_profile_name(profile), cfg.usb.vid, cfg.usb.pid);
+    LOG_INF(CORE, "fake CDC-MBIM starting: instance=%s backend=%s profile=%s id=%04x:%04x",
+            instance_rt.name, backend->ops->name, usb_profile_name(profile), cfg.usb.vid, cfg.usb.pid);
 
     /* The audio streaming endpoints are isochronous: refuse a transport
      * that cannot carry them rather than enumerate a broken device. */
@@ -204,13 +247,13 @@ int main(int argc, char **argv)
                 "does not provide (use [usb] backend = usbip)",
                 usb_profile_name(profile), backend->ops->name);
         usb_dev_destroy(dev);
-        return 1;
+        goto out;
     }
 
     if (state_bridge_init_default_with_config(&cfg) < 0) {
         LOG_ERR(CORE, "failed to init state bridge");
         usb_dev_destroy(dev);
-        return 1;
+        goto out;
     }
 
     /* Endpoint threads: the AT port (engine on the EP0 thread, one thread
@@ -241,11 +284,14 @@ int main(int argc, char **argv)
     for (int i = 0; i < started; i++) {
         if (usb_worker_join(&workers[i]) != 0) {
             LOG_ERR(CORE, "failed to join a USB function thread");
-            return 1;
+            goto out;
         }
     }
     at_port_shutdown();
     state_bridge_shutdown_default();
     usb_dev_destroy(dev);
-    return rc < 0 ? 1 : 0;
+    exit_code = rc < 0 ? 1 : 0;
+out:
+    instance_runtime_close(&instance_rt);
+    return exit_code;
 }
