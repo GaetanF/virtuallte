@@ -4,8 +4,15 @@
 Starts N daemons (USB/IP backend on the loopback) in a profile, lets them
 settle, then samples /proc over R windows and reports per instance:
 CPU (user, system, and on-CPU time from schedstat), context switches per
-second per named thread, RSS, thread count, and the control-socket
-round-trip latency (EP0 wake-up + processing).
+second per named thread, RSS, thread count, open descriptors (also summed
+over the instances), the control-socket round-trip latency (EP0 wake-up +
+processing) and the end-to-end latency of the vlte CLI (tools/vlte status:
+interpreter start, connect, request).
+
+Instances are started together and brought up concurrently (radio on sent to
+all, then each one's data connect retried until accepted, without waiting
+for the others): the startup section gives the time from spawn to control
+socket and, for registered, to registered + data + IMS, per instance.
 
 Profiles:
   radio-off    radio off, nothing attached
@@ -22,6 +29,7 @@ Examples (from the build tree):
   tools/bench/vlte-bench run --profile radio-on
   tools/bench/vlte-bench run --profile registered --instances 10 --json out.json
   tools/bench/vlte-bench run --profile audio --attach
+  tools/bench/vlte-bench run --profile registered --instances 50 --cli-samples 10
   tools/bench/vlte-bench measure --pid 1234 --duration 30
 """
 
@@ -94,6 +102,7 @@ def proc_sample(pid):
         "utime": int(fields[11]), "stime": int(fields[12]),
         "rss_kib": int(status["VmRSS"].split()[0]),
         "threads": int(status["Threads"]),
+        "fds": len(os.listdir("/proc/%d/fd" % pid)),
     }
 
 
@@ -121,7 +130,7 @@ def window(pid, a, b):
         "cpu_sys_pct": (b["stime"] - a["stime"]) / CLK_TCK / dt * 100,
         "cpu_oncpu_pct": oncpu / 1e9 / dt * 100,
         "cs_per_s": sum(v["cs"] for v in per_name.values()),
-        "rss_kib": b["rss_kib"], "threads": b["threads"],
+        "rss_kib": b["rss_kib"], "threads": b["threads"], "fds": b["fds"],
         "partial_threads": partial + len(set(a["tasks"]) - set(b["tasks"])),
         "per_thread": per_name,
     }
@@ -272,6 +281,7 @@ class Fleet:
             self.sink = socket.socket(type=socket.SOCK_DGRAM)
             self.sink.bind(("127.0.0.1", gnb_port))
         self.usbip_ports = free_ports(n, socket.SOCK_STREAM)
+        t_spawn = self.t_spawn = time.monotonic()
         for i in range(n):
             name = "b%d" % i
             conf = os.path.join(self.tmp, name + ".conf")
@@ -282,9 +292,11 @@ class Fleet:
             self.procs.append(subprocess.Popen(
                 [a.daemon, "--config", conf, "--instance", name],
                 stdout=log, stderr=subprocess.STDOUT))
+        self.ctl_ready_s = []
         for i in range(n):
             path = os.path.join(self.tmp, "run", "b%d" % i, "control.sock")
             self.ctls.append(Ctl(path, timeout=30))
+            self.ctl_ready_s.append(time.monotonic() - t_spawn)
         if a.attach:
             for p in self.usbip_ports:
                 subprocess.run(["sudo", "usbip", "--tcp-port", str(p), "attach",
@@ -297,15 +309,33 @@ class Fleet:
                 r = c.req("radio on")
                 if not r.get("ok"):
                     raise RuntimeError("radio on: %s" % r)
+        self.registered_s = []
         if a.profile == "registered":
-            for c in self.ctls:
-                wait_until(lambda: self.check_core() and
-                           (c.req("data connect")["ok"] or None), 30,
-                           "data connect")
-            for c in self.ctls:
-                wait_until(lambda: self.check_core() and registered(c), 60,
-                           "registered + data + IMS")
+            self.bring_up(t0, 30 + n)
         self.settle_s = time.monotonic() - t0
+
+    def bring_up(self, t0, timeout):
+        """All instances at once: each one's data connect is retried until
+        accepted, then it is watched until registered + data + IMS. Records
+        each instance's time from radio on."""
+        n = len(self.ctls)
+        connected, done = [False] * n, [None] * n
+        deadline = time.monotonic() + timeout
+        while None in done:
+            self.check_core()
+            if time.monotonic() > deadline:
+                raise RuntimeError("timeout: %d/%d instances registered + "
+                                   "data + IMS" % (n - done.count(None), n))
+            for i, c in enumerate(self.ctls):
+                if done[i] is not None:
+                    continue
+                if not connected[i]:
+                    connected[i] = bool(c.req("data connect").get("ok"))
+                if connected[i] and registered(c):
+                    done[i] = time.monotonic() - t0
+            time.sleep(0.01)
+        self.registered_s = done
+        self.spawn_registered_s = time.monotonic() - self.t_spawn
 
     def check_core(self):
         if self.core and self.core.poll() is not None:
@@ -386,7 +416,12 @@ def pct(values, q):
     return v[min(len(v) - 1, int(q * len(v)))]
 
 
-def summarize(windows, rtts):
+def dist(values):
+    return {"p50": round(pct(values, .5), 3), "p99": round(pct(values, .99), 3),
+            "max": round(max(values), 3), "n": len(values)}
+
+
+def summarize(windows, rtts, cli=None):
     """windows: list (repeats) of lists (instances) of window()."""
     def per_inst(key):
         """One value per instance (mean over the repeats): the spread shows
@@ -408,16 +443,20 @@ def summarize(windows, rtts):
         } for name, ds in names.items()}
     out = {}
     for key in ("cpu_user_pct", "cpu_sys_pct", "cpu_oncpu_pct", "cs_per_s",
-                "rss_kib", "threads"):
+                "rss_kib", "threads", "fds"):
         v = per_inst(key)
         out[key] = {"median": round(statistics.median(v), 3),
                     "min": round(min(v), 3), "max": round(max(v), 3)}
+    # Whole fleet: sums over the instances (mean over the repeats).
+    out["total"] = {key: round(sum(per_inst(key)), 3)
+                    for key in ("cpu_oncpu_pct", "cs_per_s", "rss_kib",
+                                "threads", "fds")}
     out["per_thread"] = dict(sorted(threads.items(),
                                     key=lambda kv: -kv[1]["cs_per_s"]))
     if rtts:
-        out["ctl_rtt_ms"] = {"p50": round(pct(rtts, .5), 3),
-                             "p99": round(pct(rtts, .99), 3),
-                             "max": round(max(rtts), 3), "n": len(rtts)}
+        out["ctl_rtt_ms"] = dist(rtts)
+    if cli:
+        out["cli_ms"] = dist(cli)
     return out
 
 
@@ -427,14 +466,32 @@ def print_report(meta, s):
     for key, label in (("cpu_oncpu_pct", "CPU on-cpu %/instance"),
                        ("cpu_user_pct", "  user %"), ("cpu_sys_pct", "  sys %"),
                        ("cs_per_s", "ctx switches/s/instance"),
-                       ("rss_kib", "RSS KiB"), ("threads", "threads")):
+                       ("rss_kib", "RSS KiB"), ("threads", "threads"),
+                       ("fds", "descriptors")):
         v = s[key]
         print("%-26s median %-10s [%s .. %s]" % (label, v["median"], v["min"],
                                                 v["max"]))
-    if "ctl_rtt_ms" in s:
-        r = s["ctl_rtt_ms"]
-        print("%-26s p50 %s  p99 %s  max %s  (n=%d)" % (
-            "ctl status RTT ms", r["p50"], r["p99"], r["max"], r["n"]))
+    t = s["total"]
+    print("%-26s cpu %s%%  cs/s %s  RSS %s KiB  threads %s  fds %s" % (
+        "fleet total", t["cpu_oncpu_pct"], t["cs_per_s"], t["rss_kib"],
+        t["threads"], t["fds"]))
+    for key, label in (("ctl_rtt_ms", "ctl status RTT ms"),
+                       ("cli_ms", "vlte status (CLI) ms")):
+        if key in s:
+            r = s[key]
+            print("%-26s p50 %s  p99 %s  max %s  (n=%d)" % (
+                label, r["p50"], r["p99"], r["max"], r["n"]))
+    st = meta.get("startup")
+    if st:
+        for key, label in (("ctl_ready_s", "startup: spawn->ctl s"),
+                           ("registered_s", "startup: radio->reg s")):
+            if key in st:
+                r = st[key]
+                print("%-26s p50 %s  p99 %s  max %s  (n=%d)" % (
+                    label, r["p50"], r["p99"], r["max"], r["n"]))
+        if "all_registered_from_spawn_s" in st:
+            print("%-26s %s" % ("startup: spawn->all reg s",
+                                st["all_registered_from_spawn_s"]))
     print("%-16s %6s %10s %9s" % ("thread", "count", "cs/s", "cpu%"))
     for name, d in s["per_thread"].items():
         print("%-16s %6s %10s %9s" % (name, d["count"], d["cs_per_s"],
@@ -451,6 +508,11 @@ def cmd_run(a):
     try:
         fleet.start()
         meta["settle_s"] = round(fleet.settle_s, 2)
+        meta["startup"] = {"ctl_ready_s": dist(fleet.ctl_ready_s)}
+        if fleet.registered_s:
+            meta["startup"]["registered_s"] = dist(fleet.registered_s)
+            meta["startup"]["all_registered_from_spawn_s"] = round(
+                fleet.spawn_registered_s, 3)
         time.sleep(a.warmup)
         for p in fleet.procs:
             if p.poll() is not None:
@@ -460,10 +522,20 @@ def cmd_run(a):
         fleet.check_alive()
         # Latency after the windows: the probes are wake-ups themselves. A
         # random gap, so the probes do not phase-lock with a periodic tick.
-        rtts = []
-        for c in fleet.ctls[:min(len(fleet.ctls), 4)]:
+        # Probed instances spread over the fleet (first, last, between).
+        n = len(fleet.ctls)
+        probed = sorted({round(k * (n - 1) / 3) for k in range(min(n, 4))})
+        rtts, cli = [], []
+        for i in probed:
             for _ in range(a.rtt_samples):
-                rtts.append(c.rtt())
+                rtts.append(fleet.ctls[i].rtt())
+                time.sleep(random.uniform(0, 2 * a.rtt_gap))
+        for i in probed:
+            for _ in range(a.cli_samples):
+                t0 = time.perf_counter()
+                subprocess.run([a.cli, "-i", "b%d" % i, "status"], check=True,
+                               stdout=subprocess.DEVNULL)
+                cli.append((time.perf_counter() - t0) * 1e3)
                 time.sleep(random.uniform(0, 2 * a.rtt_gap))
     except BaseException:
         fleet.failed = True
@@ -471,7 +543,7 @@ def cmd_run(a):
     finally:
         rcs = fleet.stop()
     meta["exit_codes"] = rcs
-    s = summarize(windows, rtts)
+    s = summarize(windows, rtts, cli)
     print_report(meta, s)
     if a.json:
         with open(a.json, "w") as f:
@@ -513,7 +585,11 @@ def main():
     r.add_argument("--daemon", default=os.path.join(TOP, "virtuallte"))
     r.add_argument("--fake-core", default=os.path.join(HERE, "fake_core"))
     r.add_argument("--rtt-samples", type=int, default=50,
-                   help="control-socket status requests per instance (4 max)")
+                   help="control-socket status requests per probed "
+                        "instance (4 probed, spread over the fleet)")
+    r.add_argument("--cli-samples", type=int, default=5,
+                   help="tools/vlte status runs per probed instance")
+    r.add_argument("--cli", default=os.path.join(TOP, "tools", "vlte"))
     r.add_argument("--rtt-gap", type=float, default=0.02,
                    help="mean idle seconds between two latency probes")
     r.add_argument("--log-level", default="warn")
