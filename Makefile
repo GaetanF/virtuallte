@@ -163,6 +163,10 @@ install: $(TARGET)
 	# Group of the control and audio sockets (virtuallte@.service Group=).
 	install -D -m 0644 packaging/virtuallte.sysusers \
 		$(DESTDIR)$(sysusersdir)/virtuallte.conf
+	# Create it now on a live install; a staged one (DESTDIR, packages)
+	# leaves that to the package or to `systemd-sysusers` on the target.
+	$(if $(DESTDIR),,command -v systemd-sysusers >/dev/null && \
+		systemd-sysusers $(sysusersdir)/virtuallte.conf || true)
 	# vlte and the legacy vlte-voice/vlte-audio (Debian: virtuallte-tools).
 	install -d -m 0755 $(DESTDIR)$(bindir) $(DESTDIR)$(pythondir)/vlte
 	install -m 0755 tools/vlte tools/vlte-voice tools/vlte-audio \
@@ -214,9 +218,14 @@ check-instances: $(TARGET)
 	@tests/vlte_multi_instance_test.sh ./$(TARGET)
 endif
 
-# Golden tests of the Python tools (tools/vlte-voice, tools/vlte-audio).
+# Golden tests of the Python tools (tools/vlte, vlte-voice, vlte-audio).
+PYTHON3 ?= python3
 check-tools:
-	python3 -m unittest discover -s tests/tools
+	@if command -v $(PYTHON3) >/dev/null 2>&1; then \
+	  echo "RUN tests/tools"; $(PYTHON3) -m unittest discover -s tests/tools; \
+	else \
+	  echo "SKIP tests/tools: $(PYTHON3) not found"; \
+	fi
 
 tests/instance_test: tests/instance_test.c src/runtime/instance.c src/common/log.c
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $^ $(LDLIBS)
