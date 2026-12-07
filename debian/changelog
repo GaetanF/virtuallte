@@ -1,3 +1,17 @@
+virtuallte (0.2.0) unstable; urgency=medium
+
+  * Add IMS registration and voice call support.
+  * Add SMS over IMS with MBIM integration.
+  * Add USB composite modem support with MBIM, CDC-ACM and USB Audio.
+  * Add bidirectional audio streaming for voice calls.
+  * Extend AT command support.
+  * Improve modem state management and USB request handling.
+  * Improve ModemManager compatibility.
+  * Update Debian packaging and build infrastructure.
+  * Extend automated test coverage.
+
+ -- Gaëtan Ferez <gaetan@ferez.fr>  Mon, 07 Dec 2026 10:00:00 +0000
+
 virtuallte (0.1.0) unstable; urgency=medium
 
   * Initial release.
