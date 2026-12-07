@@ -1043,6 +1043,9 @@ static void test_sms_send_ack(void)
     assert(exec(1, "s2", "sms send 0611 x") == NULL);
     n = expected_pdu(want, "+33600000000", "0611", "0078", 2);
     expect_sent(want, n);
+    /* Pending: the tick asks to run again at the tracking deadline (the
+     * EP0 loop has no other reason to then). */
+    assert(ctl_cmd_tick() == g_now + 45000);
     m.poll = AT_SMS_ACK;
     ctl_cmd_tick();
     EXPECT_EQ(g_log[1].line, "{\"id\":\"s2\",\"ok\":true,\"result\":{\"mr\":2}}");

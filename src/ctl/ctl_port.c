@@ -207,6 +207,10 @@ static void mark_gone_locked(struct ctl_client *c, bool overflow)
         atomic_store(&c->gone, true);
         if (c->subscribed)
             atomic_fetch_sub(&g_subscribers, 1);
+        /* A deferred request (sms send) is released by the EP0 tick when
+         * it sees the client gone: tell it now. */
+        if (c->deferred && g_wake)
+            g_wake(g_wake_arg);
     }
     purge_queued_locked(c);
 }

@@ -301,7 +301,7 @@ static void test_network(void)
     expect("AT+C5GREG?", "\r\n+C5GREG: 2,1,,,11\r\n\r\nOK\r\n");
     expect("AT+CEREG=5", "\r\n+CME ERROR: 4\r\n");
     m.v.reg = AT_REG_SEARCHING;
-    tick(20);
+    tick(1);        /* at the first tick after the change: no polling period */
     assert(!strcmp(drain(), "\r\n+C5GREG: 2\r\n"));
     expect("AT+COPS?", "\r\n+COPS: 0\r\n\r\nOK\r\n");
     expect("AT+CEREG?", "\r\n+CEREG: 1,0\r\n\r\nOK\r\n");
@@ -361,9 +361,12 @@ static void test_pdp(void)
     m.v.data_attempt = 4;
     tick(2);
     assert(!strcmp(drain(), "\r\n+CME ERROR: 148\r\n"));
-    /* Timeout: the request is withdrawn. */
+    /* Timeout: the request is withdrawn, at the deadline the tick returns
+     * (the EP0 loop has no other reason to run it then). */
     expect("AT+CGACT=1,1", "");
+    assert(at_engine_tick(at, clock_ms) == clock_ms + 60000);
     tick(6100);
+    assert(at_engine_tick(at, clock_ms) == UINT64_MAX);
     assert(!strcmp(drain(), "\r\n+CME ERROR: 148\r\n"));
     assert(m.disconnect_calls == 2);
     /* No PPP / circuit data on this port. */
@@ -515,6 +518,7 @@ static void test_voice(void)
     m.gen++;
     tick(20);
     assert(!strcmp(drain(), "\r\nRING\r\n\r\n+CLIP: \"0612345678\",129\r\n"));
+    assert(at_engine_tick(at, clock_ms) <= clock_ms + 3000);   /* next RING */
     tick(310);
     assert(!strcmp(drain(), "\r\nRING\r\n\r\n+CLIP: \"0612345678\",129\r\n"));
     expect("ATA", "\r\nOK\r\n");
@@ -583,6 +587,29 @@ static void *reader(void *arg)
         atomic_fetch_add(&bytes_out, (unsigned long)n);
     }
     return NULL;
+}
+
+static atomic_int wakes;
+
+static void count_wake(void *arg)
+{
+    assert(arg == &wakes);
+    atomic_fetch_add(&wakes, 1);
+}
+
+/* Host input wakes the EP0 loop (which then ticks the engine). */
+static void test_input_wake(void)
+{
+    new_session();
+    at_engine_set_wake(at, count_wake, &wakes);
+    atomic_store(&wakes, 0);
+    at_engine_input(at, "AT\r", 3);
+    assert(atomic_load(&wakes) == 1);
+    tick(1);
+    assert(!strcmp(drain(), "\r\nOK\r\n"));
+    /* Idle, nothing deferred, nobody ringing: no deadline. */
+    assert(at_engine_tick(at, clock_ms) == UINT64_MAX);
+    at_engine_set_wake(at, NULL, NULL);
 }
 
 static void test_threads(void)
@@ -656,6 +683,7 @@ int main(void)
     test_voice();
     reset_modem();
     test_urc_held_and_reset();
+    test_input_wake();
     test_threads();
     at_engine_destroy(at);
     printf("at_engine_test: OK\n");

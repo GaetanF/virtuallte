@@ -74,8 +74,10 @@ void ctl_cmd_exec(struct ctl_client *c, const char *id, const char *line, void *
 
 /* EP0 tick: completes the deferred sms sends (only while one exists) and,
  * only while a client is subscribed, compares the generations and
- * publishes the events. */
-void ctl_cmd_tick(void);
+ * publishes the events. Returns when it must run again at the latest (the
+ * earliest sms tracking deadline, on the ctl_cmd clock; UINT64_MAX: none):
+ * every other change comes with a wake-up of the EP0 loop. */
+uint64_t ctl_cmd_tick(void);
 
 /* Daemon shutdown, before ctl_port_stop(): abandons the tracking of every
  * deferred sms send (sms_cancel, WARN, no reply) and ends those requests
