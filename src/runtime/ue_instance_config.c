@@ -30,6 +30,38 @@ static char *trim(char *s)
     return s;
 }
 
+/* "MAJOR.MINOR.PATCH", each 0..255 in decimal, nothing else. */
+static int parse_rls_version(const char *s, uint8_t out[3])
+{
+    unsigned v[3];
+    int i;
+
+    if (!s || !out)
+        return -1;
+    for (i = 0; i < 3; i++) {
+        unsigned n = 0;
+        int digits = 0;
+
+        while (*s >= '0' && *s <= '9') {
+            n = n * 10u + (unsigned)(*s - '0');
+            if (n > 255u || ++digits > 3)
+                return -1;
+            s++;
+        }
+        if (!digits)
+            return -1;
+        v[i] = n;
+        if (i < 2 && *s++ != '.')
+            return -1;
+    }
+    if (*s)
+        return -1;
+    out[0] = (uint8_t)v[0];
+    out[1] = (uint8_t)v[1];
+    out[2] = (uint8_t)v[2];
+    return 0;
+}
+
 static int parse_bool(const char *s, bool *out)
 {
     if (!s || !out)
@@ -245,6 +277,13 @@ int ue_instance_config_load_file(struct ue_instance_config *cfg, const char *pat
                 snprintf(cfg->ran.gnb_address, sizeof(cfg->ran.gnb_address), "%s", value);
             else if (!strcasecmp(key, "gnb_port"))
                 cfg->ran.gnb_port = (uint16_t)atoi(value);
+            else if (!strcasecmp(key, "rls_version")) {
+                if (parse_rls_version(value, cfg->ran.rls_version) < 0) {
+                    fclose(f);
+                    return -1;
+                }
+                cfg->ran.rls_version_set = true;
+            }
         } else if (!strcasecmp(section, "ims")) {
             if (!strcasecmp(key, "enabled")) {
                 bool b;

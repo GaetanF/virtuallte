@@ -36,6 +36,10 @@ slice_sst=1
 # UERANSIM-compatible gNB (RLS) endpoint.
 gnb_address=10.203.0.2
 gnb_port=4997
+# UERANSIM version of the gNB, written in every RLS header. The gNB drops
+# datagrams carrying another version, so keep it in step with the gNB's
+# UERANSIM release. Default: 3.4.0.
+# rls_version=3.4.0
 
 [backend]
 mode=real

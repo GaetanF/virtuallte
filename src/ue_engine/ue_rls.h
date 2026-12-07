@@ -9,7 +9,8 @@
  *
  * Wire format matches UERANSIM exactly (src/lib/rls/rls_pdu.cpp):
  *   Byte 0:     0x03 (compatibility marker)
- *   Bytes 1-3:  version (Major=3, Minor=2, Patch=8)
+ *   Bytes 1-3:  UERANSIM version (major, minor, patch); must match the gNB.
+ *               Default 3.4.0, overridable with [ran] rls_version.
  *   Byte 4:     message type
  *   Bytes 5-12: STI (uint64, big-endian)
  *   Bytes 13+:  message-specific payload
@@ -26,12 +27,22 @@
 #include <stdint.h>
 
 /*
- * UERANSIM version constants for RLS protocol.
- * Must match the gNB we connect to.
+ * UERANSIM version carried in every RLS header. A UERANSIM gNB drops any
+ * datagram whose version differs from its own, so this must match the gNB
+ * we connect to: the default follows the lab gNB, and [ran] rls_version
+ * overrides it per instance.
  */
-#define UE_RLS_VERSION_MAJOR 3
-#define UE_RLS_VERSION_MINOR 2
-#define UE_RLS_VERSION_PATCH 8
+struct ue_rls_version {
+    uint8_t major;
+    uint8_t minor;
+    uint8_t patch;
+};
+
+#define UE_RLS_DEFAULT_VERSION_MAJOR 3
+#define UE_RLS_DEFAULT_VERSION_MINOR 4
+#define UE_RLS_DEFAULT_VERSION_PATCH 0
+
+extern const struct ue_rls_version ue_rls_default_version;
 
 #define UE_RLS_COMPAT_MARKER 0x03
 
@@ -106,7 +117,8 @@ struct ue_rls_message {
  * Encode a HEARTBEAT message.
  * Returns number of bytes written to buf, or -1 on error.
  */
-int ue_rls_encode_heartbeat(uint8_t *buf, size_t buf_len,
+int ue_rls_encode_heartbeat(const struct ue_rls_version *ver,
+                            uint8_t *buf, size_t buf_len,
                             uint64_t sti,
                             int32_t x, int32_t y, int32_t z);
 
@@ -114,7 +126,8 @@ int ue_rls_encode_heartbeat(uint8_t *buf, size_t buf_len,
  * Encode a PDU_TRANSMISSION message (RRC or DATA).
  * Returns number of bytes written to buf, or -1 on error.
  */
-int ue_rls_encode_pdu_transmission(uint8_t *buf, size_t buf_len,
+int ue_rls_encode_pdu_transmission(const struct ue_rls_version *ver,
+                                   uint8_t *buf, size_t buf_len,
                                    uint64_t sti,
                                    enum ue_rls_pdu_type pdu_type,
                                    uint32_t pdu_id,
@@ -125,16 +138,21 @@ int ue_rls_encode_pdu_transmission(uint8_t *buf, size_t buf_len,
  * Encode a PDU_TRANSMISSION_ACK message.
  * Returns number of bytes written to buf, or -1 on error.
  */
-int ue_rls_encode_pdu_ack(uint8_t *buf, size_t buf_len,
+int ue_rls_encode_pdu_ack(const struct ue_rls_version *ver,
+                          uint8_t *buf, size_t buf_len,
                           uint64_t sti,
                           const uint32_t *pdu_ids, uint32_t count);
 
 /*
  * Decode an RLS message from raw bytes.
  * The pdu pointer in pdu_tx points into data[] - valid only while data[] lives.
- * Returns 0 on success, -1 on decode error.
+ * Returns 0 on success, UE_RLS_ERR_VERSION when the header is well formed
+ * but carries another version than *ver (the peer runs another UERANSIM
+ * release), -1 on any other decode error.
  */
-int ue_rls_decode(const uint8_t *data, size_t len,
+#define UE_RLS_ERR_VERSION (-2)
+int ue_rls_decode(const struct ue_rls_version *ver,
+                  const uint8_t *data, size_t len,
                   struct ue_rls_message *out);
 
 #endif

@@ -49,23 +49,31 @@ static uint64_t get_be64(const uint8_t *p)
 /*
  * Write the common RLS header (13 bytes).
  */
-static int rls_write_header(uint8_t *buf, size_t buf_len,
+const struct ue_rls_version ue_rls_default_version = {
+    UE_RLS_DEFAULT_VERSION_MAJOR,
+    UE_RLS_DEFAULT_VERSION_MINOR,
+    UE_RLS_DEFAULT_VERSION_PATCH,
+};
+
+static int rls_write_header(const struct ue_rls_version *ver,
+                            uint8_t *buf, size_t buf_len,
                             enum ue_rls_msg_type type, uint64_t sti)
 {
     if (buf_len < UE_RLS_HEADER_SIZE)
         return -1;
 
     buf[0] = UE_RLS_COMPAT_MARKER;
-    buf[1] = UE_RLS_VERSION_MAJOR;
-    buf[2] = UE_RLS_VERSION_MINOR;
-    buf[3] = UE_RLS_VERSION_PATCH;
+    buf[1] = ver->major;
+    buf[2] = ver->minor;
+    buf[3] = ver->patch;
     buf[4] = (uint8_t)type;
     put_be64(buf + 5, sti);
 
     return UE_RLS_HEADER_SIZE;
 }
 
-int ue_rls_encode_heartbeat(uint8_t *buf, size_t buf_len,
+int ue_rls_encode_heartbeat(const struct ue_rls_version *ver,
+                            uint8_t *buf, size_t buf_len,
                             uint64_t sti,
                             int32_t x, int32_t y, int32_t z)
 {
@@ -73,10 +81,10 @@ int ue_rls_encode_heartbeat(uint8_t *buf, size_t buf_len,
     size_t total = UE_RLS_HEADER_SIZE + 12;
     uint32_t ux, uy, uz;
 
-    if (!buf || buf_len < total)
+    if (!ver || !buf || buf_len < total)
         return -1;
 
-    rls_write_header(buf, buf_len, UE_RLS_HEARTBEAT, sti);
+    rls_write_header(ver, buf, buf_len, UE_RLS_HEARTBEAT, sti);
 
     memcpy(&ux, &x, sizeof(ux));
     memcpy(&uy, &y, sizeof(uy));
@@ -88,7 +96,8 @@ int ue_rls_encode_heartbeat(uint8_t *buf, size_t buf_len,
     return (int)total;
 }
 
-int ue_rls_encode_pdu_transmission(uint8_t *buf, size_t buf_len,
+int ue_rls_encode_pdu_transmission(const struct ue_rls_version *ver,
+                                   uint8_t *buf, size_t buf_len,
                                    uint64_t sti,
                                    enum ue_rls_pdu_type pdu_type,
                                    uint32_t pdu_id,
@@ -98,12 +107,12 @@ int ue_rls_encode_pdu_transmission(uint8_t *buf, size_t buf_len,
     /* Header (13) + pduType(1) + pduId(4) + payload(4) + pduLen(4) + pdu = 26 + pdu_len */
     size_t total = UE_RLS_HEADER_SIZE + 1 + 4 + 4 + 4 + pdu_len;
 
-    if (!buf || buf_len < total)
+    if (!ver || !buf || buf_len < total)
         return -1;
     if (pdu_len > UE_RLS_MAX_PDU_SIZE)
         return -1;
 
-    rls_write_header(buf, buf_len, UE_RLS_PDU_TRANSMISSION, sti);
+    rls_write_header(ver, buf, buf_len, UE_RLS_PDU_TRANSMISSION, sti);
 
     buf[13] = (uint8_t)pdu_type;
     put_be32(buf + 14, pdu_id);
@@ -116,17 +125,18 @@ int ue_rls_encode_pdu_transmission(uint8_t *buf, size_t buf_len,
     return (int)total;
 }
 
-int ue_rls_encode_pdu_ack(uint8_t *buf, size_t buf_len,
+int ue_rls_encode_pdu_ack(const struct ue_rls_version *ver,
+                          uint8_t *buf, size_t buf_len,
                           uint64_t sti,
                           const uint32_t *pdu_ids, uint32_t count)
 {
     size_t total = UE_RLS_HEADER_SIZE + 4 + (size_t)count * 4;
     uint32_t i;
 
-    if (!buf || buf_len < total)
+    if (!ver || !buf || buf_len < total)
         return -1;
 
-    rls_write_header(buf, buf_len, UE_RLS_PDU_TRANSMISSION_ACK, sti);
+    rls_write_header(ver, buf, buf_len, UE_RLS_PDU_TRANSMISSION_ACK, sti);
 
     put_be32(buf + 13, count);
     for (i = 0; i < count; i++)
@@ -135,7 +145,8 @@ int ue_rls_encode_pdu_ack(uint8_t *buf, size_t buf_len,
     return (int)total;
 }
 
-int ue_rls_decode(const uint8_t *data, size_t len,
+int ue_rls_decode(const struct ue_rls_version *ver,
+                  const uint8_t *data, size_t len,
                   struct ue_rls_message *out)
 {
     uint8_t msg_type_byte;
@@ -144,7 +155,7 @@ int ue_rls_decode(const uint8_t *data, size_t len,
     size_t remaining;
     uint32_t pdu_len, count, i;
 
-    if (!data || !out || len < UE_RLS_HEADER_SIZE)
+    if (!ver || !data || !out || len < UE_RLS_HEADER_SIZE)
         return -1;
 
     /* Check compatibility marker */
@@ -152,10 +163,9 @@ int ue_rls_decode(const uint8_t *data, size_t len,
         return -1;
 
     /* Check version */
-    if (data[1] != UE_RLS_VERSION_MAJOR ||
-        data[2] != UE_RLS_VERSION_MINOR ||
-        data[3] != UE_RLS_VERSION_PATCH)
-        return -1;
+    if (data[1] != ver->major || data[2] != ver->minor ||
+        data[3] != ver->patch)
+        return UE_RLS_ERR_VERSION;
 
     msg_type_byte = data[4];
     sti = get_be64(data + 5);

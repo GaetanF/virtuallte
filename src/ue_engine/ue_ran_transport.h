@@ -112,6 +112,14 @@ struct ue_ran_transport_ctx {
     /* UE identity for RLS */
     uint64_t sti;
 
+    /* UERANSIM version written in / expected from every RLS header.
+     * Set before start (ue_ran_transport_set_rls_version), then read-only. */
+    struct ue_rls_version rls_version;
+    /* rx thread only: last foreign version reported, so a gNB running
+     * another UERANSIM release is logged once, not per datagram. */
+    struct ue_rls_version rls_mismatch_seen;
+    bool rls_mismatch_logged;
+
     /* Real UDP socket */
     int socket_fd;
 
@@ -187,6 +195,11 @@ struct ue_ran_transport_ctx {
 };
 
 void ue_ran_transport_init(struct ue_ran_transport_ctx *t);
+
+/* Override the RLS version (default ue_rls_default_version). Call before
+ * the transport starts: the rx and heartbeat threads read it unlocked. */
+void ue_ran_transport_set_rls_version(struct ue_ran_transport_ctx *t,
+                                      const struct ue_rls_version *ver);
 
 int ue_ran_transport_configure(struct ue_ran_transport_ctx *t,
                                const char *gnb_addresses[],

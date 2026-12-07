@@ -125,6 +125,7 @@ void ue_ran_transport_init(struct ue_ran_transport_ctx *t)
     t->socket_fd = -1;
     t->serving_cell_id = -1;
     t->next_cell_id = 1;
+    t->rls_version = ue_rls_default_version;
     t->heartbeat_interval_ms = UE_RAN_DEFAULT_HB_INTERVAL;
     t->heartbeat_timeout_ms = UE_RAN_DEFAULT_HB_TIMEOUT;
     t->next_pdu_id = 1;
@@ -176,7 +177,7 @@ static void *ran_hb_worker(void *arg)
                 if (resolve_endpoint(t->gnb_list[i].address,
                                      t->gnb_list[i].port, &ss, &ss_len) < 0)
                     continue;
-                enc = ue_rls_encode_heartbeat(buf, sizeof(buf), t->sti, 0, 0, 0);
+                enc = ue_rls_encode_heartbeat(&t->rls_version, buf, sizeof(buf), t->sti, 0, 0, 0);
                 if (enc > 0)
                     sendto(t->socket_fd, buf, (size_t)enc, 0,
                            (struct sockaddr *)&ss, ss_len);
@@ -186,6 +187,13 @@ static void *ran_hb_worker(void *arg)
         usleep(t->heartbeat_interval_ms * 1000u);
     }
     return NULL;
+}
+
+void ue_ran_transport_set_rls_version(struct ue_ran_transport_ctx *t,
+                                      const struct ue_rls_version *ver)
+{
+    if (t && ver)
+        t->rls_version = *ver;
 }
 
 int ue_ran_transport_configure(struct ue_ran_transport_ctx *t,
@@ -528,7 +536,7 @@ static void send_heartbeats(struct ue_ran_transport_ctx *t, uint64_t now_ms)
                              &ss, &ss_len) < 0)
             continue;
 
-        enc_len = ue_rls_encode_heartbeat(t->tx_buf, sizeof(t->tx_buf),
+        enc_len = ue_rls_encode_heartbeat(&t->rls_version, t->tx_buf, sizeof(t->tx_buf),
                                           t->sti, 0, 0, 0);
         if (enc_len <= 0)
             continue;
@@ -554,7 +562,7 @@ static void send_pending_acks(struct ue_ran_transport_ctx *t, uint64_t now_ms)
     if (!cell)
         goto clear;
 
-    enc_len = ue_rls_encode_pdu_ack(t->tx_buf, sizeof(t->tx_buf),
+    enc_len = ue_rls_encode_pdu_ack(&t->rls_version, t->tx_buf, sizeof(t->tx_buf),
                                     t->sti,
                                     t->pending_ack_ids,
                                     (uint32_t)t->pending_ack_count);
@@ -697,8 +705,29 @@ static bool peer_is_known(struct ue_ran_transport_ctx *t,
     return false;
 }
 
+/* A UERANSIM gNB silently drops datagrams carrying another version than
+ * its own, and so do we: without this line a version skew looks like a
+ * dead gNB. Logged once per foreign version. */
+static void report_rls_version_mismatch(struct ue_ran_transport_ctx *t,
+                                        const uint8_t *hdr)
+{
+    struct ue_rls_version seen = { hdr[1], hdr[2], hdr[3] };
+
+    if (t->rls_mismatch_logged && seen.major == t->rls_mismatch_seen.major &&
+        seen.minor == t->rls_mismatch_seen.minor &&
+        seen.patch == t->rls_mismatch_seen.patch)
+        return;
+    t->rls_mismatch_seen = seen;
+    t->rls_mismatch_logged = true;
+    LOG_WRN(RAN, "gNB speaks RLS %u.%u.%u, this UE %u.%u.%u: datagrams dropped "
+            "(set [ran] rls_version to the gNB's UERANSIM version)",
+            seen.major, seen.minor, seen.patch, t->rls_version.major,
+            t->rls_version.minor, t->rls_version.patch);
+}
+
 static int receive_pending(struct ue_ran_transport_ctx *t, uint64_t now_ms)
 {
+    int rc;
     struct sockaddr_storage peer_addr;
     socklen_t peer_len;
     ssize_t n;
@@ -731,7 +760,12 @@ static int receive_pending(struct ue_ran_transport_ctx *t, uint64_t now_ms)
             continue;
         }
 
-        if (ue_rls_decode(t->rx_buf, (size_t)n, &msg) < 0) {
+        rc = ue_rls_decode(&t->rls_version, t->rx_buf, (size_t)n, &msg);
+        if (rc == UE_RLS_ERR_VERSION) {
+            report_rls_version_mismatch(t, t->rx_buf);
+            continue;
+        }
+        if (rc < 0) {
             LOG_TRC(RAN, "RLS decode failed for %zd bytes", n);
             continue;
         }
@@ -882,7 +916,7 @@ int ue_ran_transport_send_nas_pdu(struct ue_ran_transport_ctx *t,
 
     LOG_TRC(RAN, "send_nas_pdu %zu bytes rrc_ch=%u", len, rrc_channel);
 
-    enc_len = ue_rls_encode_pdu_transmission(txbuf, sizeof(txbuf),
+    enc_len = ue_rls_encode_pdu_transmission(&t->rls_version, txbuf, sizeof(txbuf),
                                              t->sti,
                                              UE_RLS_PDU_TYPE_RRC,
                                              t->next_pdu_id++,
@@ -937,7 +971,7 @@ int ue_ran_transport_send_data_pdu(struct ue_ran_transport_ctx *t,
      * DATA PDUs use pduId=0 (no retransmission tracking).
      * payload = PSI, matching UERANSIM ctl_task.cpp:handleUplinkDataDelivery.
      */
-    enc_len = ue_rls_encode_pdu_transmission(txbuf, sizeof(txbuf),
+    enc_len = ue_rls_encode_pdu_transmission(&t->rls_version, txbuf, sizeof(txbuf),
                                              t->sti,
                                              UE_RLS_PDU_TYPE_DATA,
                                              0,

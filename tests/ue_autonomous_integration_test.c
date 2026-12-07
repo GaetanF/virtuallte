@@ -24,7 +24,7 @@ static void send_rrc(int fd, const struct sockaddr_in *ue, uint32_t channel,
                      const uint8_t *pdu, size_t len)
 {
     uint8_t wire[2048];
-    int n = ue_rls_encode_pdu_transmission(wire, sizeof(wire), gnb_sti,
+    int n = ue_rls_encode_pdu_transmission(&ue_rls_default_version, wire, sizeof(wire), gnb_sti,
                                             UE_RLS_PDU_TYPE_RRC, 0,
                                             channel, pdu, (uint32_t)len);
     assert(n > 0);
@@ -138,11 +138,14 @@ static bool loopback_step(struct loopback *lb)
         assert(errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR);
         return false;
     }
-    if (ue_rls_decode(wire, (size_t)n, &msg) < 0)
+    if (ue_rls_decode(&ue_rls_default_version, wire, (size_t)n, &msg) < 0)
         return true;
     if (msg.type == UE_RLS_HEARTBEAT) {
-        uint8_t ack[17] = { 3,3,2,8,5, 0x11,0x22,0x33,0x44,
-                            0x55,0x66,0x77,0x88, 0xff,0xff,0xff,0xb0 };
+        uint8_t ack[17] = { UE_RLS_COMPAT_MARKER, UE_RLS_DEFAULT_VERSION_MAJOR,
+                            UE_RLS_DEFAULT_VERSION_MINOR,
+                            UE_RLS_DEFAULT_VERSION_PATCH, 5,
+                            0x11,0x22,0x33,0x44, 0x55,0x66,0x77,0x88,
+                            0xff,0xff,0xff,0xb0 };
         assert(sendto(lb->fd, ack, sizeof(ack), 0, (struct sockaddr *)&lb->ue,
                       sizeof(lb->ue)) == sizeof(ack));
         return true;

@@ -41,6 +41,10 @@ struct ue_logging_config {
 struct ue_ran_config {
     char gnb_address[128];
     uint16_t gnb_port;
+    /* [ran] rls_version=MAJOR.MINOR.PATCH: UERANSIM version of the gNB.
+     * Unset keeps the codec default (ue_rls.h). */
+    bool rls_version_set;
+    uint8_t rls_version[3];
 };
 
 enum ue_sms_transport_mode {

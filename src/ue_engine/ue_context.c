@@ -61,9 +61,16 @@ int ue_context_init_from_config(struct ue_context *ctx,
     if (cfg->ran.gnb_address[0]) {
         uint16_t port = cfg->ran.gnb_port ? cfg->ran.gnb_port : 4997;
         const char *addrs[1] = { cfg->ran.gnb_address };
+        if (cfg->ran.rls_version_set) {
+            struct ue_rls_version v = { cfg->ran.rls_version[0],
+                                        cfg->ran.rls_version[1],
+                                        cfg->ran.rls_version[2] };
+            ue_ran_transport_set_rls_version(&ctx->ran, &v);
+        }
         if (ue_ran_transport_configure(&ctx->ran, addrs, 1, port) == 0) {
-            LOG_INF(RAN, "configured gNB endpoint %s:%u (start deferred to radio ON)",
-                    cfg->ran.gnb_address, port);
+            LOG_INF(RAN, "configured gNB endpoint %s:%u, RLS %u.%u.%u (start deferred to radio ON)",
+                    cfg->ran.gnb_address, port, ctx->ran.rls_version.major,
+                    ctx->ran.rls_version.minor, ctx->ran.rls_version.patch);
         } else {
             LOG_ERR(RAN, "RAN transport configure failed for %s:%u",
                     cfg->ran.gnb_address, port);

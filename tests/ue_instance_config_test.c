@@ -40,6 +40,7 @@ static void write_config_file(const char *path)
             "[ran]\n"
             "gnb_address = 10.0.0.1\n"
             "gnb_port = 38412\n"
+            "rls_version = 3.2.8\n"
             "\n"
             "[ims]\n"
             "enabled = yes\n"
@@ -78,6 +79,7 @@ static void test_defaults_and_finalize(void)
     assert(!cfg.pcap.enabled);
     assert(cfg.pcap.path[0] == '\0');
     assert(!cfg.use_real_backend);
+    assert(!cfg.ran.rls_version_set);   /* codec default applies */
     assert(ue_instance_config_validate(&cfg) == 0);
 
     cfg.device.imei[0] = '\0';
@@ -117,6 +119,9 @@ static void test_load_file(void)
     assert(cfg.use_real_backend);
     assert(!strcmp(cfg.ran.gnb_address, "10.0.0.1"));
     assert(cfg.ran.gnb_port == 38412);
+    assert(cfg.ran.rls_version_set);
+    assert(cfg.ran.rls_version[0] == 3 && cfg.ran.rls_version[1] == 2 &&
+           cfg.ran.rls_version[2] == 8);
     assert(cfg.ims.enabled);
     assert(!strcmp(cfg.ims.realm, "ims.example.test"));
     assert(!strcmp(cfg.ims.impi, "subscriber@ims.example.test"));
@@ -221,11 +226,36 @@ static void test_usb(void)
     assert(load_snippet(&cfg, "[usb]\nbackend=usbredir\n") != 0);
 }
 
+static void test_rls_version(void)
+{
+    static const char *const bad[] = {
+        "", "3", "3.4", "3.4.0.1", "3.4.", ".4.0", "3..0", "256.0.0",
+        "3.4.x", "3 .4.0", "+3.4.0", "-1.4.0", "0003.4.0", "3,4,0",
+    };
+    struct ue_instance_config cfg;
+    char text[64];
+    size_t i;
+
+    assert(load_snippet(&cfg, "[ran]\nrls_version = 3.4.0\n") == 0);
+    assert(cfg.ran.rls_version_set);
+    assert(cfg.ran.rls_version[0] == 3 && cfg.ran.rls_version[1] == 4 &&
+           cfg.ran.rls_version[2] == 0);
+    assert(load_snippet(&cfg, "[ran]\nrls_version = 255.0.10\n") == 0);
+    assert(cfg.ran.rls_version[0] == 255 && cfg.ran.rls_version[2] == 10);
+    assert(load_snippet(&cfg, "[ran]\ngnb_port = 4997\n") == 0);
+    assert(!cfg.ran.rls_version_set);
+    for (i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        snprintf(text, sizeof(text), "[ran]\nrls_version = %s\n", bad[i]);
+        assert(load_snippet(&cfg, text) < 0);
+    }
+}
+
 int main(void)
 {
     test_defaults_and_finalize();
     test_load_file();
     test_voice();
     test_usb();
+    test_rls_version();
     return 0;
 }
