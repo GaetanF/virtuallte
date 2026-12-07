@@ -192,6 +192,67 @@ void mbim_wire_hexdump(const char *label, const uint8_t *buf, uint32_t len)
     }
 }
 
+bool mbim_wire_build_subscriber_ready(uint8_t *buf, uint32_t cap, bool sim_ready,
+                                      const char *imsi, const char *iccid,
+                                      const char *msisdn, uint32_t *len)
+{
+    /*
+     * MBIM_SUBSCRIBER_READY_STATUS_INFO, umbim layout (32B fixed):
+     *   off 0  readystate
+     *   off 4  subscriberid { offset, length }
+     *   off 12 simiccid     { offset, length }
+     *   off 20 readyinfo
+     *   off 24 telephonenumberscount
+     *   off 28 telephonenumbers: empty placeholder, or one OL_PAIR
+     *          (28..36) when an MSISDN is configured
+     *   off 32/36 DataBuffer: IMSI, ICCID, MSISDN (UTF-16LE, padded to 4)
+     *
+     * frame_base stays 0, so the string offsets are relative to the
+     * InformationBuffer start (umbim mbim_get_string convention).
+     */
+    struct mbim_wire_builder b;
+    struct mbim_basic_connect_subscriber_ready_status *s;
+    struct mbim_string id_ref, icc_ref, num_ref = { 0, 0 };
+    uint32_t telcount;
+
+    if (!sim_ready)
+        imsi = iccid = msisdn = "";
+    telcount = msisdn[0] ? 1u : 0u;
+
+    mbim_wire_init(&b, buf, cap);
+    s = (struct mbim_basic_connect_subscriber_ready_status *)b.buf;
+    mbim_wire_reserve(&b, sizeof(*s));            /* fixed 32B, off 0 */
+    /* The ref list starts at off 28: with one number it spans 28..36
+     * (the placeholder word plus 4 more bytes), strings follow. */
+    if (telcount)
+        mbim_wire_reserve(&b, sizeof(struct mbim_string) - 4);
+    mbim_wire_append_string(&b, imsi, &id_ref);
+    mbim_wire_append_string(&b, iccid, &icc_ref);
+    if (telcount)
+        mbim_wire_append_string(&b, msisdn, &num_ref);
+
+    if (b.overflow) {
+        *len = 0;
+        return false;
+    }
+    if (id_ref.length &&
+        id_ref.offset != sizeof(*s) + (telcount ? 4u : 0u))
+        LOG_ERR(MBIM, "SRS subscriberid off=%u unexpected", id_ref.offset);
+
+    put_le32(&s->readystate, sim_ready ? 1u : 2u); /* INITIALIZED : SIM_NOT_INSERTED */
+    mbim_wire_put_string(&s->subscriberid, id_ref);
+    mbim_wire_put_string(&s->simiccid, icc_ref);
+    put_le32(&s->readyinfo, 0);
+    put_le32(&s->telephonenumberscount, telcount);
+    put_le32(&s->telephonenumbers, 0);
+    if (telcount)
+        mbim_wire_put_string((struct mbim_string *)&b.buf[28], num_ref);
+
+    *len = mbim_wire_len(&b);
+    mbim_wire_finalize(&b, "SUBSCRIBER_READY_STATUS");
+    return !b.overflow;
+}
+
 void mbim_dump_subscriber_ready_model(uint32_t readystate, const char *imsi,
                                       const char *iccid, uint32_t readyinfo,
                                       uint32_t telcount)

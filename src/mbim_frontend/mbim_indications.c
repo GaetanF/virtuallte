@@ -413,3 +413,24 @@ bool mbim_indications_emit_lte_attach_status(mbim_indications_enqueue_fn enqueue
             attach_state, access);
     return true;
 }
+
+bool mbim_indications_emit_subscriber_ready_status(
+    mbim_indications_enqueue_fn enqueue, void *user,
+    const struct modem_state *state)
+{
+    uint8_t payload[256];
+    uint32_t info_len = 0;
+
+    if (!mbim_wire_build_subscriber_ready(payload, sizeof(payload),
+                                          state->sim_ready, state->identity.imsi,
+                                          state->identity.iccid,
+                                          state->identity.msisdn, &info_len))
+        return false;
+    if (!queue_indication_uuid_cid(enqueue, user, UUID_BASIC_CONNECT,
+                                   MBIM_CID_SUBSCRIBER_READY_STATUS,
+                                   payload, info_len))
+        return false;
+    LOG_DBG(MBIM, "emitted SUBSCRIBER_READY_STATUS indication sim_ready=%d",
+            state->sim_ready ? 1 : 0);
+    return true;
+}

@@ -7,6 +7,7 @@
 
 struct modem_state;
 struct mbim_voice_ops;
+struct mbim_subscriptions;
 
 struct mbim_handler_actions {
     void (*request_register)(void *user);
@@ -25,6 +26,8 @@ struct mbim_handler_actions {
     /* VirtualLTE voice service (mbim_voice.h); NULL or !enabled: not
      * announced in DEVICE_SERVICES, commands answer NO_DEVICE_SUPPORT. */
     const struct mbim_voice_ops *voice;
+    /* DEVICE_SERVICE_SUBSCRIBE_LIST store; NULL: the set is a no-op. */
+    struct mbim_subscriptions *subscriptions;
     void *user;
 };
 

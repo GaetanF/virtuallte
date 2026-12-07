@@ -85,4 +85,11 @@ bool mbim_indications_emit_lte_attach_status(
     void *user,
     const struct modem_state *state);
 
+/* SUBSCRIBER_READY_STATUS (Basic Connect CID 2), same InformationBuffer as the
+ * query response. */
+bool mbim_indications_emit_subscriber_ready_status(
+    mbim_indications_enqueue_fn enqueue,
+    void *user,
+    const struct modem_state *state);
+
 #endif

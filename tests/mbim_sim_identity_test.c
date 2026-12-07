@@ -1,6 +1,7 @@
 /* MBIM HOME_PROVIDER from the configured SIM identity. */
 #include "../src/mbim_frontend/mbim_handlers.h"
 #include "../src/mbim_frontend/mbim_protocol.h"
+#include "../src/mbim_frontend/mbim_subscriptions.h"
 #include "../src/modem_state/modem_state.h"
 
 #include <assert.h>
@@ -112,6 +113,10 @@ int main(void)
     assert(run(&st, MBIM_CID_SUBSCRIBER_READY_STATUS, 0, NULL, 0) == MBIM_STATUS_SUCCESS);
     assert(rd32(resp + 48 + 24) == 0);
     assert(rd32(resp + 48 + 4) == 32);   /* IMSI right after 32 fixed bytes */
+    /* Byte-identical legacy layout: IMSI 15 chars -> 32 bytes, ICCID 19 -> 40. */
+    assert(rlen == 48 + 32 + 32 + 40);
+    assert(rd32(resp + 48 + 12) == 32 + 32);   /* ICCID offset */
+    assert(rd32(resp + 48 + 16) == 38);
     ib_str(4, s, sizeof(s));
     assert(strcmp(s, "208900000000001") == 0);
     ib_str(12, s, sizeof(s));
@@ -128,12 +133,47 @@ int main(void)
     assert(rd32(resp + 48 + 32) == 24 && "ref list size is 12 chars UTF-16");
     ib_str(28, s, sizeof(s));
     assert(strcmp(s, "+33612345678") == 0);
-    assert(rd32(resp + 48 + 28) % 4 == 0 && rd32(resp + 48 + 28) >= 36);
+    assert(rd32(resp + 48 + 28) == 36 + 32 + 40);   /* exact MSISDN offset (108) */
+    assert(rlen == 48 + 36 + 32 + 40 + 24);
 
     st.sim_ready = false;
     assert(run(&st, MBIM_CID_SUBSCRIBER_READY_STATUS, 0, NULL, 0) == MBIM_STATUS_SUCCESS);
     assert(rd32(resp + 48 + 24) == 0);
     assert(rlen == 48 + 32);
+
+    /* DEVICE_SERVICE_SUBSCRIBE_LIST (CID 19) through the handler. */
+    {
+        struct mbim_subscriptions subs;
+        struct mbim_handler_actions a = {0};
+        uint8_t cmd[128] = {0}, *ib = cmd + 48;
+
+        a.subscriptions = &subs;
+        mbim_subscriptions_reset(&subs);
+        wr32(ib, 1);                       /* one element */
+        wr32(ib + 4, 12);
+        wr32(ib + 8, 24);
+        memcpy(ib + 12, UUID_BASIC_CONNECT, 16);
+        wr32(ib + 28, 1);
+        wr32(ib + 32, MBIM_CID_SUBSCRIBER_READY_STATUS);
+        wr32(cmd, MBIM_COMMAND_MSG);
+        wr32(cmd + 4, 48 + 36);
+        wr32(cmd + 8, 9);
+        wr32(cmd + 12, 1);
+        memcpy(cmd + 20, UUID_BASIC_CONNECT, 16);
+        wr32(cmd + 36, MBIM_CID_DEVICE_SERVICE_SUBSCRIBE_LIST);
+        wr32(cmd + 40, 1);
+        wr32(cmd + 44, 36);
+        assert(mbim_handlers_handle_command(cmd, 48 + 36, &st, &a, resp, &rlen, NULL, NULL));
+        assert(rd32(resp + 40) == MBIM_STATUS_SUCCESS);
+        assert(rlen == 48 + 36 && !memcmp(resp + 48, ib, 36));
+        assert(mbim_subscriptions_allows(&subs, UUID_BASIC_CONNECT, 2));
+        assert(!mbim_subscriptions_allows(&subs, UUID_BASIC_CONNECT, 3));
+
+        wr32(ib, 7);                       /* malformed */
+        assert(mbim_handlers_handle_command(cmd, 48 + 36, &st, &a, resp, &rlen, NULL, NULL));
+        assert(rd32(resp + 40) == MBIM_STATUS_INVALID_PARAMETERS && rlen == 48);
+        assert(!mbim_subscriptions_allows(&subs, UUID_BASIC_CONNECT, 3));
+    }
 
     printf("mbim_sim_identity_test: OK\n");
     return 0;

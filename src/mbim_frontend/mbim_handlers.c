@@ -12,6 +12,7 @@
 #include "../modem_state/modem_state.h"
 #include "mbim_connect.h"
 #include "mbim_protocol.h"
+#include "mbim_subscriptions.h"
 #include "mbim_voice.h"
 #include "mbim_wire.h"
 
@@ -1251,72 +1252,33 @@ bool mbim_handlers_handle_command(const uint8_t *cmd,
             return true;
         }
     } else if (cid == MBIM_CID_SUBSCRIBER_READY_STATUS) {
-        /*
-         * MBIM_SUBSCRIBER_READY_STATUS_INFO, umbim layout (32B fixed):
-         *   off 0  readystate
-         *   off 4  subscriberid { offset, length }
-         *   off 12 simiccid     { offset, length }
-         *   off 20 readyinfo
-         *   off 24 telephonenumberscount
-         *   off 28 telephonenumbers: empty placeholder, or one OL_PAIR
-         *          (28..36) when an MSISDN is configured
-         *   off 32/36 DataBuffer: IMSI, ICCID, MSISDN (UTF-16LE, padded to 4)
-         *
-         * frame_base stays 0, so the string offsets are relative to the
-         * InformationBuffer start (umbim mbim_get_string convention).
-         *
-         * Previous bug: the offsets stored 48 + fixed_len (i.e. included the
-         * MBIM header), so the host read the strings 48 bytes too far -> the
-         * malformed IMSI/ICCID seen in Wireshark.
-         */
-        struct mbim_wire_builder b;
-        struct mbim_basic_connect_subscriber_ready_status *s;
+        /* Same builder as the SUBSCRIBER_READY_STATUS indication. */
         const char *imsi = state->sim_ready ? state->identity.imsi : "";
         const char *iccid = state->sim_ready ? state->identity.iccid : "";
-        uint32_t readystate = state->sim_ready ? 1u : 2u; /* INITIALIZED : SIM_NOT_INSERTED */
-        const char *msisdn = state->sim_ready ? state->identity.msisdn : "";
-        struct mbim_string id_ref, icc_ref, num_ref;
-        uint32_t telcount = msisdn[0] ? 1u : 0u;
-        uint32_t info_len, total_msg_len;
+        uint32_t info_len = 0, total_msg_len;
 
         LOG_DBG(MBIM, "SUBSCRIBER_READY_STATUS query");
 
-        mbim_wire_init(&b, &resp[48], MBIM_INFOBUF_CAP);
-        s = (struct mbim_basic_connect_subscriber_ready_status *)b.buf;
-
-        mbim_wire_reserve(&b, sizeof(*s));            /* fixed 32B, off 0 */
-        /* The ref list starts at off 28: with one number it spans 28..36
-         * (the placeholder word plus 4 more bytes), strings follow. */
-        if (telcount)
-            mbim_wire_reserve(&b, sizeof(struct mbim_string) - 4);
-        mbim_wire_append_string(&b, imsi, &id_ref);   /* IMSI  */
-        mbim_wire_append_string(&b, iccid, &icc_ref); /* ICCID */
-        if (telcount)
-            mbim_wire_append_string(&b, msisdn, &num_ref);
-
-        if (id_ref.length &&
-            id_ref.offset != sizeof(*s) + (telcount ? 4u : 0u))
-            LOG_ERR(MBIM, "SRS subscriberid off=%u unexpected", id_ref.offset);
-
-        put_le32(&s->readystate, readystate);
-        mbim_wire_put_string(&s->subscriberid, id_ref);
-        mbim_wire_put_string(&s->simiccid, icc_ref);
-        put_le32(&s->readyinfo, 0);
-        put_le32(&s->telephonenumberscount, telcount);
-        put_le32(&s->telephonenumbers, 0);
-        if (telcount)
-            mbim_wire_put_string((struct mbim_string *)&b.buf[28], num_ref);
-
-        info_len = mbim_wire_len(&b);
+        if (!mbim_wire_build_subscriber_ready(&resp[48], MBIM_INFOBUF_CAP,
+                                              state->sim_ready, imsi, iccid,
+                                              state->identity.msisdn, &info_len)) {
+            put_le32(&resp[40], MBIM_STATUS_FAILURE);
+            put_le32(&resp[4], 48);
+            put_le32(&resp[44], 0);
+            *resp_len = 48;
+            return true;
+        }
         total_msg_len = 48 + info_len;
         put_le32(&resp[4], total_msg_len);
         put_le32(&resp[44], info_len);
         *resp_len = total_msg_len;
 
-        mbim_wire_finalize(&b, "SUBSCRIBER_READY_STATUS");
-        mbim_dump_subscriber_ready_model(readystate, imsi, iccid, 0, telcount);
-        mbim_dump_subscriber_ready_wire(s, info_len, total_msg_len);
-        mbim_wire_hexdump("SUBSCRIBER_READY_STATUS", b.buf, info_len);
+        mbim_dump_subscriber_ready_model(state->sim_ready ? 1u : 2u, imsi, iccid, 0,
+                                         get_le32(&resp[48 + 24]));
+        mbim_dump_subscriber_ready_wire(
+            (const struct mbim_basic_connect_subscriber_ready_status *)&resp[48],
+            info_len, total_msg_len);
+        mbim_wire_hexdump("SUBSCRIBER_READY_STATUS", &resp[48], info_len);
         return true;
     } else if (cid == MBIM_CID_HOME_PROVIDER) {
         /*
@@ -1598,6 +1560,31 @@ bool mbim_handlers_handle_command(const uint8_t *cmd,
         put_le32(&resp[4], 48 + (uint32_t)sizeof(*rs));
         put_le32(&resp[44], (uint32_t)sizeof(*rs));
         *resp_len = 48 + (uint32_t)sizeof(*rs);
+        return true;
+    } else if (cid == MBIM_CID_DEVICE_SERVICE_SUBSCRIBE_LIST) {
+        /*
+         * MBIM_DEVICE_SERVICE_SUBSCRIBE_LIST (set only). The accepted list
+         * is echoed; a malformed one is INVALID_PARAMETERS and the previous
+         * list stays. Without a store (tests) the command is a no-op.
+         */
+        struct mbim_subscriptions *subs = actions ? actions->subscriptions : NULL;
+        uint32_t info_len = 0, status = MBIM_STATUS_SUCCESS;
+
+        if (cmd_type != 1) {
+            status = MBIM_STATUS_NO_DEVICE_SUPPORT;
+        } else if (subs) {
+            uint32_t avail = cmd_len - 48;
+
+            status = mbim_subscriptions_set(subs, &cmd[48],
+                                            ib_len < avail ? ib_len : avail);
+            if (status == MBIM_STATUS_SUCCESS)
+                info_len = mbim_subscriptions_build(subs, &resp[48], MBIM_INFOBUF_CAP);
+        }
+        LOG_DBG(MBIM, "DEVICE_SERVICE_SUBSCRIBE_LIST set -> status=%u", status);
+        put_le32(&resp[40], status);
+        put_le32(&resp[4], 48 + info_len);
+        put_le32(&resp[44], info_len);
+        *resp_len = 48 + info_len;
         return true;
     } else if (cid == MBIM_CID_DEVICE_SERVICES) {
         /*

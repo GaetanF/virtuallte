@@ -68,7 +68,7 @@ pythondir      ?= $(prefix)/lib/virtuallte/python
 # IMS service sources plus the shared helpers they need outside src/ims_service.
 IMS_SRC := $(wildcard src/ims_service/*.c) src/common/sms_address.c src/voice/voice_audio.c src/voice/usb_pcm.c
 
-TESTS := ims_ip_test ims_digest_test apn_context_test ue_rls_test mbim_ntb_test ue_nas_security_test ue_instance_config_test mbim_indications_test ue_nas_codec_test mbim_sms_store_test mbim_connect_test mbim_voice_test voice_audio_test ims_call_util_test ims_rpdata_test ims_sms_tracker_test ims_registration_test ims_media_test ue_radio_initial_test ims_shutdown_test ims_register_identity_test ims_sip_flow_test ims_call_flow_test ue_worker_test ue_autonomous_integration_test ep0_wakeup_test usb_worker_test pcap_writer_test usb_descriptors_test usb_dev_test usbip_engine_test usbip_server_test at_engine_test usb_pcm_test mbim_pin_test mbim_sim_identity_test
+TESTS := ims_ip_test ims_digest_test apn_context_test ue_rls_test mbim_ntb_test ue_nas_security_test ue_instance_config_test mbim_indications_test ue_nas_codec_test mbim_sms_store_test mbim_connect_test mbim_voice_test voice_audio_test ims_call_util_test ims_rpdata_test ims_sms_tracker_test ims_registration_test ims_media_test ue_radio_initial_test ims_shutdown_test ims_register_identity_test ims_sip_flow_test ims_call_flow_test ue_worker_test ue_autonomous_integration_test ep0_wakeup_test usb_worker_test pcap_writer_test usb_descriptors_test usb_dev_test usbip_engine_test usbip_server_test at_engine_test usb_pcm_test mbim_pin_test mbim_sim_identity_test mbim_subscriptions_test
 TESTS += mbim_core_queues_test instance_test ctl_port_test ctl_cmd_test
 
 # --- PJSIP detection -------------------------------------------------------
@@ -265,19 +265,22 @@ tests/mbim_indications_test: tests/mbim_indications_test.c src/mbim_frontend/mbi
 tests/ue_nas_codec_test: tests/ue_nas_codec_test.c src/ue_engine/ue_nas_encode.c src/ue_engine/ue_nas_decode.c src/common/log.c
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $^ $(LDLIBS)
 
-tests/mbim_sms_store_test: tests/mbim_sms_store_test.c src/modem_state/modem_state.c src/mbim_frontend/mbim_handlers.c src/mbim_frontend/mbim_voice.c src/mbim_frontend/mbim_connect.c src/common/sms_address.c src/mbim_frontend/mbim_wire.c src/mbim_frontend/mbim_protocol.c src/common/log.c src/common/utils.c
+tests/mbim_sms_store_test: tests/mbim_sms_store_test.c src/modem_state/modem_state.c src/mbim_frontend/mbim_handlers.c src/mbim_frontend/mbim_subscriptions.c src/mbim_frontend/mbim_voice.c src/mbim_frontend/mbim_connect.c src/common/sms_address.c src/mbim_frontend/mbim_wire.c src/mbim_frontend/mbim_protocol.c src/common/log.c src/common/utils.c
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $^ $(LDLIBS)
 
-tests/mbim_connect_test: tests/mbim_connect_test.c src/mbim_frontend/mbim_handlers.c src/mbim_frontend/mbim_voice.c src/mbim_frontend/mbim_connect.c src/common/sms_address.c src/mbim_frontend/mbim_wire.c src/mbim_frontend/mbim_protocol.c src/modem_state/modem_state.c src/common/log.c src/common/utils.c
+tests/mbim_connect_test: tests/mbim_connect_test.c src/mbim_frontend/mbim_handlers.c src/mbim_frontend/mbim_subscriptions.c src/mbim_frontend/mbim_voice.c src/mbim_frontend/mbim_connect.c src/common/sms_address.c src/mbim_frontend/mbim_wire.c src/mbim_frontend/mbim_protocol.c src/modem_state/modem_state.c src/common/log.c src/common/utils.c
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $^ $(LDLIBS)
 
-tests/mbim_voice_test: tests/mbim_voice_test.c src/mbim_frontend/mbim_voice.c src/mbim_frontend/mbim_handlers.c src/mbim_frontend/mbim_connect.c src/common/sms_address.c src/mbim_frontend/mbim_wire.c src/mbim_frontend/mbim_protocol.c src/modem_state/modem_state.c src/common/log.c src/common/utils.c
+tests/mbim_voice_test: tests/mbim_voice_test.c src/mbim_frontend/mbim_voice.c src/mbim_frontend/mbim_handlers.c src/mbim_frontend/mbim_subscriptions.c src/mbim_frontend/mbim_connect.c src/common/sms_address.c src/mbim_frontend/mbim_wire.c src/mbim_frontend/mbim_protocol.c src/modem_state/modem_state.c src/common/log.c src/common/utils.c
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $^ $(LDLIBS)
 
-tests/mbim_pin_test: tests/mbim_pin_test.c src/mbim_frontend/mbim_voice.c src/mbim_frontend/mbim_handlers.c src/mbim_frontend/mbim_connect.c src/common/sms_address.c src/mbim_frontend/mbim_wire.c src/mbim_frontend/mbim_protocol.c src/modem_state/modem_state.c src/common/log.c src/common/utils.c
+tests/mbim_pin_test: tests/mbim_pin_test.c src/mbim_frontend/mbim_voice.c src/mbim_frontend/mbim_handlers.c src/mbim_frontend/mbim_subscriptions.c src/mbim_frontend/mbim_connect.c src/common/sms_address.c src/mbim_frontend/mbim_wire.c src/mbim_frontend/mbim_protocol.c src/modem_state/modem_state.c src/common/log.c src/common/utils.c
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $^ $(LDLIBS)
 
-tests/mbim_sim_identity_test: tests/mbim_sim_identity_test.c src/mbim_frontend/mbim_voice.c src/mbim_frontend/mbim_handlers.c src/mbim_frontend/mbim_connect.c src/common/sms_address.c src/mbim_frontend/mbim_wire.c src/mbim_frontend/mbim_protocol.c src/modem_state/modem_state.c src/common/log.c src/common/utils.c
+tests/mbim_sim_identity_test: tests/mbim_sim_identity_test.c src/mbim_frontend/mbim_voice.c src/mbim_frontend/mbim_handlers.c src/mbim_frontend/mbim_subscriptions.c src/mbim_frontend/mbim_connect.c src/common/sms_address.c src/mbim_frontend/mbim_wire.c src/mbim_frontend/mbim_protocol.c src/modem_state/modem_state.c src/common/log.c src/common/utils.c
+	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $^ $(LDLIBS)
+
+tests/mbim_subscriptions_test: tests/mbim_subscriptions_test.c src/mbim_frontend/mbim_subscriptions.c src/mbim_frontend/mbim_protocol.c src/common/utils.c src/common/log.c
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $^ $(LDLIBS)
 
 tests/voice_audio_test: tests/voice_audio_test.c src/voice/voice_audio.c src/common/log.c
@@ -331,7 +334,7 @@ tests/ep0_wakeup_test: tests/ep0_wakeup_test.c src/ep0/ep0_wakeup.c
 tests/usb_worker_test: tests/usb_worker_test.c src/common/usb_worker.c
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $^ $(LDLIBS)
 
-tests/mbim_sms_send_libmbim_test: tests/mbim_sms_send_libmbim_test.c src/modem_state/modem_state.c src/mbim_frontend/mbim_handlers.c src/mbim_frontend/mbim_voice.c src/mbim_frontend/mbim_connect.c src/common/sms_address.c src/mbim_frontend/mbim_wire.c src/mbim_frontend/mbim_protocol.c src/common/log.c src/common/utils.c
+tests/mbim_sms_send_libmbim_test: tests/mbim_sms_send_libmbim_test.c src/modem_state/modem_state.c src/mbim_frontend/mbim_handlers.c src/mbim_frontend/mbim_subscriptions.c src/mbim_frontend/mbim_voice.c src/mbim_frontend/mbim_connect.c src/common/sms_address.c src/mbim_frontend/mbim_wire.c src/mbim_frontend/mbim_protocol.c src/common/log.c src/common/utils.c
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(shell pkg-config --cflags mbim-glib) -o $@ $^ $(LDLIBS) $(shell pkg-config --libs mbim-glib)
 
 tests/mbim_core_queues_test: tests/mbim_core_queues_test.c src/core.c src/state_bridge/state_bridge.c $(filter-out src/core.c src/main.c src/state_bridge/state_bridge.c,$(SRC))

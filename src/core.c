@@ -20,6 +20,7 @@
 #include "mbim_frontend/mbim_indications.h"
 #include "mbim_frontend/mbim_handlers.h"
 #include "mbim_frontend/mbim_protocol.h"
+#include "mbim_frontend/mbim_subscriptions.h"
 #include "mbim_frontend/mbim_ntb.h"
 #include "mbim_frontend/mbim_vendor_qmux.h"
 #include "mbim_frontend/mbim_voice.h"
@@ -51,6 +52,12 @@ struct core_runtime_context {
     /* Voice CALL_LIST indication: due when the IMS call list generation
      * moved; the list itself is read when the indication is built. */
     bool pending_voice_ind;
+    /* DEVICE_SERVICE_SUBSCRIBE_LIST and the SUBSCRIBER_READY_STATUS baseline
+     * (last state the host was told, by query or indication). */
+    struct mbim_subscriptions subs;
+    struct mbim_srs_snapshot srs_ref;
+    bool srs_ref_valid;       /* set at MBIM OPEN: no baseline, no indication */
+    bool pending_srs_ind;
     uint32_t voice_gen_seen;
     bool sms_send_pending;
     uint32_t sms_send_tid;
@@ -313,6 +320,10 @@ static void reset_mbim_standard_indication_state(void)
     g_core_ctx.pending_sms_read_ind = false;
     g_core_ctx.n_pending_sms_status = 0;
     g_core_ctx.pending_voice_ind = false;
+    mbim_subscriptions_reset(&g_core_ctx.subs);
+    mbim_srs_snapshot_take(&g_core_ctx.srs_ref, &g_modem_state);
+    g_core_ctx.srs_ref_valid = true;
+    g_core_ctx.pending_srs_ind = false;
     core_abandon_deferred_commands("MBIM session reset");
     g_core_ctx.notif_pending = false;
     g_core_ctx.notif_armed = false;
@@ -616,6 +627,16 @@ static bool mbim_resp_has_command_response(void)
     return false;
 }
 
+static bool srs_changed(void)
+{
+    struct mbim_srs_snapshot cur;
+
+    if (!g_core_ctx.srs_ref_valid)
+        return false;
+    mbim_srs_snapshot_take(&cur, &g_modem_state);
+    return !mbim_srs_snapshot_equal(&cur, &g_core_ctx.srs_ref);
+}
+
 static bool core_has_pending_mbim_work(void)
 {
     if (mbim_resp_pending())
@@ -633,6 +654,8 @@ static bool core_has_pending_mbim_work(void)
     if (g_core_ctx.pending_voice_ind ||
         (state_bridge_voice_enabled() &&
          state_bridge_voice_generation() != g_core_ctx.voice_gen_seen))
+        return true;
+    if (g_core_ctx.pending_srs_ind || srs_changed())
         return true;
     return false;
 }
@@ -1398,6 +1421,26 @@ static void drain_pending_indications(int fd)
             g_core_ctx.pending_voice_ind = false;
         }
     }
+
+    /* SUBSCRIBER_READY_STATUS: one indication per change of what the query
+     * reports, if the host subscribed to it. Not subscribed: the baseline
+     * advances without emission. */
+    {
+        struct mbim_srs_snapshot cur;
+
+        mbim_srs_snapshot_take(&cur, &g_modem_state);
+        if (srs_changed())
+            g_core_ctx.pending_srs_ind = true;
+        if (g_core_ctx.pending_srs_ind && !mbim_resp_queue_full()) {
+            if (!mbim_subscriptions_allows(&g_core_ctx.subs, UUID_BASIC_CONNECT,
+                                           MBIM_CID_SUBSCRIBER_READY_STATUS) ||
+                mbim_indications_emit_subscriber_ready_status(
+                    mbim_enqueue_indication_blob, &fd, &g_modem_state)) {
+                g_core_ctx.srs_ref = cur;
+                g_core_ctx.pending_srs_ind = false;
+            }
+        }
+    }
 }
 
 /*
@@ -1924,6 +1967,7 @@ static void prepare_mbim_response(void)
             .ims_registered = state_bridge_ims_registered(),
             .connect_pending = g_core_ctx.connect_pending,
             .voice = core_voice_ops(),
+            .subscriptions = &g_core_ctx.subs,
             .user = NULL,
         };
         struct mbim_vendor_event vendor_event = {0};

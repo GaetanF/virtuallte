@@ -1,9 +1,11 @@
 #include "../src/mbim_frontend/mbim_indications.h"
 #include "../src/mbim_frontend/mbim_protocol.h"
+#include "../src/mbim_frontend/mbim_wire.h"
 #include "../src/modem_state/modem_state.h"
 
 #include <assert.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <string.h>
 
 struct capture {
@@ -111,6 +113,39 @@ static void test_once_only_stateful_indications(void)
     assert(c.count == 1);
 }
 
+static void test_subscriber_ready_status(void)
+{
+    struct capture c = {0};
+    struct modem_state st;
+    uint8_t info[512];
+    uint32_t info_len = 0;
+    const uint8_t *p;
+
+    memset(&st, 0, sizeof(st));
+    st.sim_ready = true;
+    snprintf(st.identity.imsi, sizeof(st.identity.imsi), "208900000000001");
+    snprintf(st.identity.iccid, sizeof(st.identity.iccid), "8933000000000000001");
+    snprintf(st.identity.msisdn, sizeof(st.identity.msisdn), "+33612345678");
+
+    assert(!mbim_indications_emit_subscriber_ready_status(reject_enqueue, NULL, &st));
+    assert(mbim_indications_emit_subscriber_ready_status(capture_enqueue, &c, &st));
+    /* Same payload as the query response (shared builder). */
+    assert(mbim_wire_build_subscriber_ready(info, sizeof(info), st.sim_ready,
+                                            st.identity.imsi, st.identity.iccid,
+                                            st.identity.msisdn, &info_len));
+    p = assert_indication(&c, UUID_BASIC_CONNECT, MBIM_CID_SUBSCRIBER_READY_STATUS,
+                          info_len);
+    assert(!memcmp(p, info, info_len));
+    assert(le32(p + 0) == 1);          /* INITIALIZED */
+    assert(le32(p + 24) == 1);         /* one telephone number */
+
+    st.sim_ready = false;
+    memset(&c, 0, sizeof(c));
+    assert(mbim_indications_emit_subscriber_ready_status(capture_enqueue, &c, &st));
+    p = assert_indication(&c, UUID_BASIC_CONNECT, MBIM_CID_SUBSCRIBER_READY_STATUS, 32);
+    assert(le32(p + 0) == 2);          /* SIM_NOT_INSERTED */
+}
+
 static void test_enqueue_failure_allows_retry(void)
 {
     struct mbim_indications_state st;
@@ -135,6 +170,7 @@ int main(void)
     test_packet_service_attached();
     test_register_home_truncates_operator_fields();
     test_once_only_stateful_indications();
+    test_subscriber_ready_status();
     test_enqueue_failure_allows_retry();
     return 0;
 }

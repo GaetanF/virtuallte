@@ -488,6 +488,14 @@ bool mbim_wire_finalize(const struct mbim_wire_builder *b, const char *cid_name)
 /* Hexdump `len` bytes of `buf` to the log at LOG_DBG / MBIM. */
 void mbim_wire_hexdump(const char *label, const uint8_t *buf, uint32_t len);
 
+/* Build the MBIM_SUBSCRIBER_READY_STATUS_INFO InformationBuffer (query
+ * response and indication share it). With !sim_ready the identity strings are
+ * ignored (SIM_NOT_INSERTED, no number); an empty msisdn leaves the legacy
+ * 32B-fixed layout. Sets *len; false on overflow. */
+bool mbim_wire_build_subscriber_ready(uint8_t *buf, uint32_t cap, bool sim_ready,
+                                      const char *imsi, const char *iccid,
+                                      const char *msisdn, uint32_t *len);
+
 /* One-line JSON of the SUBSCRIBER_READY_STATUS logical model. */
 void mbim_dump_subscriber_ready_model(uint32_t readystate, const char *imsi,
                                       const char *iccid, uint32_t readyinfo,
