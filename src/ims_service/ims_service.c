@@ -661,7 +661,13 @@ int ims_service_init(struct ims_service **out,
     ims_reg_init(&svc->reg, &id);
     pthread_mutex_init(&svc->lock, NULL);
     pthread_cond_init(&svc->cond, NULL);
-    (void)ims_voice_init(svc, cfg);
+    rc = ims_voice_init(svc, cfg);
+    if (rc != 0) {
+        pthread_cond_destroy(&svc->cond);
+        pthread_mutex_destroy(&svc->lock);
+        free(svc);
+        return rc;
+    }
 
     if (svc->enabled) {
         svc->running = true;

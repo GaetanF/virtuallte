@@ -56,7 +56,10 @@ struct voice_audio_server;
 
 /* Create the socket at `path` (stale socket replaced, parent directory
  * created if missing, socket permission bits `mode`, e.g. 0660),
- * then serve it. Returns 0, or -errno. */
+ * then serve it. The path is locked first (flock on <canonical dir>/<name>.lock,
+ * never removed, held until stop): returns -EADDRINUSE when another server,
+ * in this or another process, already owns the path (its socket is left
+ * untouched). Returns 0, or -errno. */
 int voice_audio_server_start(const char *path, unsigned mode,
                              struct voice_audio_server **out);
 void voice_audio_server_stop(struct voice_audio_server *srv);

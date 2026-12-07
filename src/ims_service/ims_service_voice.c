@@ -46,6 +46,10 @@ int ims_voice_init(struct ims_service *svc, const struct ue_instance_config *cfg
     /* The contract wants the socket to exist before the frontend starts. */
     rc = voice_audio_server_start(v->audio_socket, cfg->voice.audio_socket_mode,
                                   &v->audio);
+    if (rc == -EADDRINUSE) {
+        LOG_ERR(IMS, "voice audio socket %s is held by another instance", v->audio_socket);
+        return rc;                  /* fatal: never share a live socket */
+    }
     if (rc != 0)
         LOG_ERR(IMS, "voice audio socket unavailable (%d): calls have no audio", rc);
     return 0;

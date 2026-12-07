@@ -6,6 +6,7 @@
 #include "../src/voice/voice_audio.h"
 
 #include <assert.h>
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -50,7 +51,7 @@ static void test_codec(void)
     assert(voice_audio_frame_samples(VOICE_AUDIO_FMT_PCM16K) == 320);
 }
 
-#ifdef __linux__
+#include <libgen.h>
 #include <poll.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -96,6 +97,81 @@ static bool wait_uplink(struct voice_audio_server *srv, uint32_t call,
         sleep_ms(5);
     }
     return false;
+}
+
+struct lock_env {
+    char dir[64], path[160], alias[200];
+    struct voice_audio_server *a;
+};
+
+static void lock_env_open(struct lock_env *e)
+{
+    char tmp[64];
+
+    snprintf(e->dir, sizeof(e->dir), "/tmp/vlte-audio-lock-XXXXXX");
+    assert(mkdtemp(e->dir));
+    snprintf(e->path, sizeof(e->path), "%s/a.sock", e->dir);
+    snprintf(tmp, sizeof(tmp), "%s", e->dir);
+    /* Same directory spelled differently: <dir>/../<basename(dir)>/a.sock. */
+    snprintf(e->alias, sizeof(e->alias), "%s/../%s/a.sock", e->dir, basename(tmp));
+    assert(voice_audio_server_start(e->path, 0660, &e->a) == 0);
+    voice_audio_media_start(e->a, 3);
+}
+
+static void lock_env_close(struct lock_env *e)
+{
+    char lock[200];
+
+    voice_audio_server_stop(e->a);
+    snprintf(lock, sizeof(lock), "%s.lock", e->path);
+    assert(access(lock, F_OK) == 0);          /* the lock file is never removed */
+    unlink(lock);
+    rmdir(e->dir);
+}
+
+/* The first server still owns the path and serves its client. */
+static void lock_env_check_first_serves(struct lock_env *e)
+{
+    struct voice_audio_pkt p;
+    int fd = client_connect(e->path);
+
+    assert(client_recv(fd, &p, 1000) == 0 && p.type == VOICE_AUDIO_START &&
+           p.call_id == 3);
+    close(fd);
+}
+
+static void test_audio_lock_same_path(void)
+{
+    struct lock_env e;
+    struct voice_audio_server *b = NULL;
+
+    lock_env_open(&e);
+    assert(voice_audio_server_start(e.path, 0660, &b) == -EADDRINUSE && !b);
+    lock_env_check_first_serves(&e);
+    lock_env_close(&e);
+}
+
+static void test_audio_lock_alias_path(void)
+{
+    struct lock_env e;
+    struct voice_audio_server *b = NULL;
+
+    lock_env_open(&e);
+    assert(voice_audio_server_start(e.alias, 0660, &b) == -EADDRINUSE && !b);
+    lock_env_check_first_serves(&e);
+    lock_env_close(&e);
+}
+
+static void test_audio_lock_released(void)
+{
+    struct lock_env e;
+    struct voice_audio_server *b = NULL;
+
+    lock_env_open(&e);
+    voice_audio_server_stop(e.a);
+    assert(voice_audio_server_start(e.alias, 0660, &b) == 0);
+    e.a = b;
+    lock_env_close(&e);
 }
 
 static void test_server(void)
@@ -189,16 +265,34 @@ static void test_server(void)
     rmdir(path);
     rmdir(dir);
 }
-#endif
+
+/* SKIP only when the kernel lacks SOCK_SEQPACKET; any other error fails. */
+static bool seqpacket_available(void)
+{
+    int fd = socket(AF_UNIX, SOCK_SEQPACKET, 0);
+
+    if (fd >= 0) {
+        close(fd);
+        return true;
+    }
+    if (errno == EPROTONOSUPPORT) {
+        printf("voice_audio_test: SKIP server tests: AF_UNIX SOCK_SEQPACKET unavailable (%s)\n",
+               strerror(errno));
+        return false;
+    }
+    fprintf(stderr, "voice_audio_test: socket(SOCK_SEQPACKET): %s\n", strerror(errno));
+    abort();
+}
 
 int main(void)
 {
     test_codec();
-#ifdef __linux__
-    test_server();
-#else
-    printf("voice_audio_test: SOCK_SEQPACKET server not testable here (Linux only)\n");
-#endif
+    if (seqpacket_available()) {
+        test_server();
+        test_audio_lock_same_path();
+        test_audio_lock_alias_path();
+        test_audio_lock_released();
+    }
     printf("voice_audio_test: OK\n");
     return 0;
 }

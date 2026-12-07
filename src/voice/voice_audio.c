@@ -1,12 +1,14 @@
 #include "voice_audio.h"
 
 #include <errno.h>
+#include <limits.h>
 #include <fcntl.h>
 #include <poll.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
@@ -98,6 +100,7 @@ int voice_audio_decode(const uint8_t *in, size_t len,
 
 struct voice_audio_server {
     char path[sizeof(((struct sockaddr_un *)0)->sun_path)];
+    int lock_fd;                /* flock on <path>.lock, held until stop */
     int listen_fd;
     int client_fd;              /* -1 when no client */
     int wake[2];                /* stop pipe */
@@ -248,6 +251,10 @@ int voice_audio_server_start(const char *path, unsigned mode,
 {
     struct voice_audio_server *srv;
     struct sockaddr_un addr;
+    char canon[sizeof(addr.sun_path)];
+    char lockpath[PATH_MAX];
+    char parent[PATH_MAX], real[PATH_MAX];
+    const char *slash, *base;
     int rc;
 
     if (!path || path[0] != '/' || !out)
@@ -259,6 +266,7 @@ int voice_audio_server_start(const char *path, unsigned mode,
         return -ENOMEM;
     snprintf(srv->path, sizeof(srv->path), "%s", path);
     srv->client_fd = -1;
+    srv->lock_fd = -1;
     srv->listen_fd = -1;
     srv->wake[0] = srv->wake[1] = -1;
     pthread_mutex_init(&srv->lock, NULL);
@@ -266,6 +274,40 @@ int voice_audio_server_start(const char *path, unsigned mode,
     rc = ensure_parent_dir(path);
     if (rc)
         goto fail;
+    /* Take the path lock BEFORE touching the socket file: the lock lives on
+     * <canonical dir>/<name>.lock (never unlinked), so two spellings of one
+     * path collide and a live instance's socket is never unlinked. */
+    slash = strrchr(path, '/');
+    base = slash + 1;
+    snprintf(parent, sizeof(parent), "%.*s", slash == path ? 1 : (int)(slash - path), path);
+    if (!*base || strlen(base) > NAME_MAX - 5) {
+        rc = -EINVAL;
+        goto fail;
+    }
+    if (!realpath(parent, real)) {
+        rc = -errno;
+        goto fail;
+    }
+    if ((size_t)snprintf(canon, sizeof(canon), "%s%s%s",
+                         real, strcmp(real, "/") ? "/" : "", base) >= sizeof(canon)) {
+        rc = -ENAMETOOLONG;
+        goto fail;
+    }
+    if ((size_t)snprintf(lockpath, sizeof(lockpath), "%s.lock", canon) >= sizeof(lockpath)) {
+        rc = -ENAMETOOLONG;
+        goto fail;
+    }
+    srv->lock_fd = open(lockpath, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+    if (srv->lock_fd < 0) {
+        rc = -errno;
+        goto fail;
+    }
+    if (flock(srv->lock_fd, LOCK_EX | LOCK_NB) < 0) {
+        rc = (errno == EWOULDBLOCK) ? -EADDRINUSE : -errno;
+        goto fail;
+    }
+    snprintf(srv->path, sizeof(srv->path), "%s", canon);
+    path = srv->path;
     srv->listen_fd = socket(AF_UNIX, SOCK_SEQPACKET, 0);
     if (srv->listen_fd < 0) {
         rc = -errno;
@@ -297,6 +339,8 @@ fail:
         close(srv->wake[0]);
         close(srv->wake[1]);
     }
+    if (srv->lock_fd >= 0)
+        close(srv->lock_fd);               /* releases the flock */
     pthread_mutex_destroy(&srv->lock);
     free(srv);
     return rc;
@@ -317,6 +361,7 @@ void voice_audio_server_stop(struct voice_audio_server *srv)
     close(srv->wake[0]);
     close(srv->wake[1]);
     (void)unlink(srv->path);
+    close(srv->lock_fd);                       /* last: lock file stays */
     pthread_mutex_destroy(&srv->lock);
     free(srv);
 }
