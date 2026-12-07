@@ -1129,9 +1129,13 @@ static struct dl_pkt    g_dl_fifo[DL_FIFO_DEPTH];
 static int              g_dl_head = 0;
 static int              g_dl_tail = 0;
 static pthread_mutex_t  g_dl_lock = PTHREAD_MUTEX_INITIALIZER;
+/* Signalled on every push and by the worker's stop wake (core_wake_dl). */
+static pthread_cond_t   g_dl_cond = PTHREAD_COND_INITIALIZER;
+static uint64_t         g_dl_dropped;   /* FIFO full; under g_dl_lock */
 
 static void dl_fifo_push(const uint8_t *data, uint32_t len)
 {
+    uint64_t dropped = 0;
     int next;
 
     if (len > sizeof(g_dl_fifo[0].data))
@@ -1143,17 +1147,26 @@ static void dl_fifo_push(const uint8_t *data, uint32_t len)
         memcpy(g_dl_fifo[g_dl_tail].data, data, len);
         g_dl_fifo[g_dl_tail].len = len;
         g_dl_tail = next;
+        pthread_cond_signal(&g_dl_cond);
+    } else {
+        /* FIFO full -> drop (downlink is best-effort) */
+        dropped = ++g_dl_dropped;
     }
-    /* else: FIFO full -> drop (downlink is best-effort) */
     pthread_mutex_unlock(&g_dl_lock);
+    if (dropped % 1000 == 1)
+        LOG_WRN(CORE, "MBIM DL FIFO full: NTB dropped (%llu so far)",
+                (unsigned long long)dropped);
 }
 
-static uint32_t dl_fifo_pop(uint8_t *out, uint32_t cap)
+/* Blocks until an NTB is queued or the worker must stop (0). */
+static uint32_t dl_fifo_pop(struct usb_worker *worker, uint8_t *out, uint32_t cap)
 {
     uint32_t len = 0;
 
     pthread_mutex_lock(&g_dl_lock);
-    if (g_dl_head != g_dl_tail) {
+    while (g_dl_head == g_dl_tail && usb_worker_running(worker))
+        pthread_cond_wait(&g_dl_cond, &g_dl_lock);
+    if (g_dl_head != g_dl_tail && usb_worker_running(worker)) {
         len = g_dl_fifo[g_dl_head].len;
         if (len > cap)
             len = cap;
@@ -1167,28 +1180,38 @@ static uint32_t dl_fifo_pop(uint8_t *out, uint32_t cap)
 /* Dedicated thread: blocking-writes queued NTBs to the MBIM data IN endpoint. */
 static void *mbim_dl_worker(struct usb_worker *worker)
 {
+    unsigned backoff = 0;
+
     vlte_thread_set_name("vlte-mbim-dl");
 
     while (usb_worker_running(worker)) {
         uint8_t tx[4096];
-        uint32_t n = dl_fifo_pop(tx, sizeof(tx));
+        uint32_t n = dl_fifo_pop(worker, tx, sizeof(tx));
         struct usb_dev *dev = g_usb_dev;
         int ep = dev ? usb_dev_ep(dev, USB_EP_MBIM_IN) : -1;
         int rv;
 
-        if (n == 0) {
-            usleep(200);          /* nothing queued */
-            continue;
-        }
-        if (ep < 0)
-            continue;             /* EP not up: drop (already dequeued) */
+        if (n == 0 || ep < 0)
+            continue;             /* stopping, or EP not up: drop (dequeued) */
 
         rv = usb_dev_ep_write(dev, ep, tx, n, 0);
         if (rv < 0)
-            usleep(1000);         /* host not draining / EP error: back off */
+            usb_dev_backoff(dev, &backoff);  /* host not draining / EP error */
+        else
+            backoff = 0;
     }
 
     return NULL;
+}
+
+/* Stop wake of the downlink worker: out of the FIFO wait, and out of a
+ * blocked endpoint write. */
+static void core_wake_dl(void *arg)
+{
+    pthread_mutex_lock(&g_dl_lock);
+    pthread_cond_broadcast(&g_dl_cond);
+    pthread_mutex_unlock(&g_dl_lock);
+    usb_dev_interrupt(arg);
 }
 
 /*
@@ -1428,10 +1451,21 @@ static void ul_deframe_cb(void *user, const uint8_t *dg, uint32_t dg_len)
     state_bridge_inject_uplink_ip(dg, dg_len);
 }
 
+/* usb_dev_wait_until predicate of the uplink worker. */
+static bool ul_ep_ready(void *arg)
+{
+    struct usb_worker *worker = arg;
+
+    return !usb_worker_running(worker) ||
+           usb_dev_ep(g_usb_dev, USB_EP_MBIM_OUT) >= 0;
+}
+
 /* Dedicated thread: blocking-reads the MBIM data OUT endpoint, deframes the
  * NTB16 into IP datagrams and injects them into the engine uplink path. */
 static void *mbim_data_worker(struct usb_worker *worker)
 {
+    unsigned backoff = 0;
+
     vlte_thread_set_name("vlte-mbim-ul");
 
     while (usb_worker_running(worker)) {
@@ -1441,16 +1475,19 @@ static void *mbim_data_worker(struct usb_worker *worker)
         int rv;
 
         if (ep < 0) {
-            usleep(10000);   /* data EP not up yet */
+            if (dev)
+                usb_dev_wait_until(dev, ul_ep_ready, worker);  /* EP not up */
             continue;
         }
 
         rv = usb_dev_ep_read(dev, ep, rx, sizeof(rx));
-        if (rv > 0)
+        if (rv > 0) {
+            backoff = 0;
             mbim_ntb16_deframe(rx, (uint32_t)rv,
                                ul_deframe_cb, NULL);
-        else if (rv < 0)
-            usleep(5000);    /* EP disabled / reset / error: back off */
+        } else if (rv < 0) {
+            usb_dev_backoff(dev, &backoff);  /* EP disabled / reset / error */
+        }
     }
 
     return NULL;
@@ -2157,6 +2194,9 @@ int core_run(struct usb_dev *dev)
     int rc;
 
     g_usb_dev = dev;
+    pthread_mutex_lock(&g_dl_lock);
+    g_dl_head = g_dl_tail = 0;      /* nothing left from a previous run */
+    pthread_mutex_unlock(&g_dl_lock);
 
     /* Wire downlink data delivery: ue_up → state_bridge → MBIM data EP */
     state_bridge_set_downlink_callback(core_mbim_dl_callback, NULL);
@@ -2169,7 +2209,7 @@ int core_run(struct usb_dev *dev)
         return -1;
     }
     usb_worker_set_wake(&g_mbim_ul_worker, core_interrupt_usb, dev);
-    usb_worker_set_wake(&g_mbim_dl_worker, core_interrupt_usb, dev);
+    usb_worker_set_wake(&g_mbim_dl_worker, core_wake_dl, dev);
 
     rc = usb_dev_run(dev, &g_shutdown_requested);
     state_bridge_set_downlink_callback(NULL, NULL);

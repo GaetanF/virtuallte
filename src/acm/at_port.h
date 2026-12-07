@@ -23,6 +23,8 @@ void at_port_shutdown(void);
 struct usb_worker;
 void *acm_rx_worker(struct usb_worker *worker);
 void *acm_tx_worker(struct usb_worker *worker);
+/* usb_worker wake of acm_tx_worker (arg: the usb_dev): ends the AT output. */
+void acm_tx_wake(void *dev);
 /* Wake the TX thread for shutdown. */
 void at_port_stop_output(void);
 

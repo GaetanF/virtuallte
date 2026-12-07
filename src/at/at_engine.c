@@ -1,4 +1,5 @@
 #include "at_engine.h"
+#include "../common/mono_wait.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -153,19 +154,14 @@ void at_engine_input(struct at_engine *at, const void *buf, size_t len)
 
 int at_engine_output(struct at_engine *at, void *buf, size_t cap, int timeout_ms)
 {
-    struct timespec ts;
+    uint64_t deadline = timeout_ms < 0 ? MONO_FOREVER
+                                       : mono_now_ms() + (uint64_t)timeout_ms;
     size_t n;
 
-    clock_gettime(CLOCK_REALTIME, &ts);
-    ts.tv_sec += timeout_ms / 1000;
-    ts.tv_nsec += (long)(timeout_ms % 1000) * 1000000L;
-    if (ts.tv_nsec >= 1000000000L) {
-        ts.tv_sec++;
-        ts.tv_nsec -= 1000000000L;
-    }
     pthread_mutex_lock(&at->out_lock);
     while (!at->out_len && !at->out_shutdown)
-        if (pthread_cond_timedwait(&at->out_cond, &at->out_lock, &ts) == ETIMEDOUT)
+        if (mono_cond_wait_until(&at->out_cond, &at->out_lock, deadline) ==
+            ETIMEDOUT)
             break;
     if (at->out_shutdown) {
         pthread_mutex_unlock(&at->out_lock);
@@ -1875,7 +1871,12 @@ struct at_engine *at_engine_create(const struct at_ops *ops, void *user,
         at->cfg = *cfg;
     pthread_mutex_init(&at->in_lock, NULL);
     pthread_mutex_init(&at->out_lock, NULL);
-    pthread_cond_init(&at->out_cond, NULL);
+    if (mono_cond_init(&at->out_cond) != 0) {
+        pthread_mutex_destroy(&at->in_lock);
+        pthread_mutex_destroy(&at->out_lock);
+        free(at);
+        return NULL;
+    }
     at->dtr = -1;
     set_defaults(at);
     init_contexts(at);

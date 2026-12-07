@@ -37,12 +37,32 @@ void uac_reset(void)
     usb_pcm_reset();
 }
 
+/* usb_dev_wait_until predicates: the endpoint is up and the host streams. */
+static bool play_ready(void *arg)
+{
+    struct usb_worker *worker = arg;
+
+    return !usb_worker_running(worker) ||
+           (atomic_load(&g_play_on) &&
+            usb_dev_ep(worker->arg, USB_EP_AUDIO_OUT) >= 0);
+}
+
+static bool capture_ready(void *arg)
+{
+    struct usb_worker *worker = arg;
+
+    return !usb_worker_running(worker) ||
+           (atomic_load(&g_capture_on) &&
+            usb_dev_ep(worker->arg, USB_EP_AUDIO_IN) >= 0);
+}
+
 /* Host playback: one packet per read, S16LE (host and device are
  * little-endian, as everywhere else in this program). */
 void *uac_out_worker(struct usb_worker *worker)
 {
     struct usb_dev *dev = worker->arg;
     int16_t pkt[64];
+    unsigned backoff = 0;
 
     vlte_thread_set_name("vlte-uac-out");
 
@@ -51,16 +71,19 @@ void *uac_out_worker(struct usb_worker *worker)
         int n;
 
         if (ep < 0 || !atomic_load(&g_play_on)) {
-            usleep(2000);
+            /* Alternate setting 0 or not configured: wait for SET_INTERFACE
+             * (uac_set_interface runs before the wake). */
+            usb_dev_wait_until(dev, play_ready, worker);
             continue;
         }
         n = usb_dev_ep_read(dev, ep, pkt, sizeof(pkt));
         if (n < 0) {
             if (errno != EINTR && errno != ESHUTDOWN && errno != EAGAIN)
                 LOG_DBG(CORE, "USB audio read errno=%d", errno);
-            usleep(1000);
+            usb_dev_backoff(dev, &backoff);
             continue;
         }
+        backoff = 0;
         usb_pcm_host_write(pkt, (size_t)n / 2);
     }
     return NULL;
@@ -74,6 +97,7 @@ void *uac_in_worker(struct usb_worker *worker)
     struct usb_dev *dev = worker->arg;
     int16_t pkt[USB_AUDIO_PKT_SAMPLES];
     bool have = false;
+    unsigned backoff = 0;
 
     vlte_thread_set_name("vlte-uac-in");
 
@@ -82,7 +106,7 @@ void *uac_in_worker(struct usb_worker *worker)
 
         if (ep < 0 || !atomic_load(&g_capture_on)) {
             have = false;
-            usleep(2000);
+            usb_dev_wait_until(dev, capture_ready, worker);
             continue;
         }
         if (!have) {
@@ -91,13 +115,14 @@ void *uac_in_worker(struct usb_worker *worker)
         }
         if (usb_dev_ep_write(dev, ep, pkt, PKT_BYTES, USB_IO_ASYNC) == PKT_BYTES) {
             have = false;
+            backoff = 0;
         } else if (errno == EAGAIN) {
             usleep(500);        /* queue full: the host has not polled yet */
         } else {
             if (errno != EINTR && errno != ESHUTDOWN)
                 LOG_DBG(CORE, "USB audio write errno=%d", errno);
             have = false;
-            usleep(1000);
+            usb_dev_backoff(dev, &backoff);
         }
     }
     return NULL;

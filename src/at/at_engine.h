@@ -113,8 +113,9 @@ void at_engine_destroy(struct at_engine *at);
 
 /* Any thread: bytes received from the host. */
 void at_engine_input(struct at_engine *at, const void *buf, size_t len);
-/* Any thread: next bytes for the host. Blocks up to timeout_ms; returns the
- * byte count, 0 on timeout, -1 once at_engine_shutdown() was called. */
+/* Any thread: next bytes for the host. Blocks up to timeout_ms (< 0: until
+ * output or shutdown); returns the byte count, 0 on timeout, -1 once
+ * at_engine_shutdown() was called. */
 int at_engine_output(struct at_engine *at, void *buf, size_t cap, int timeout_ms);
 void at_engine_shutdown(struct at_engine *at);
 

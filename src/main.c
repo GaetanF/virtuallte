@@ -318,7 +318,10 @@ int main(int argc, char **argv)
         for (; started < n_workers; started++) {
             if (usb_worker_start(&workers[started], bodies[started], dev) != 0)
                 break;
-            usb_worker_set_wake(&workers[started], wake_usb, dev);
+            usb_worker_set_wake(&workers[started],
+                                bodies[started] == acm_tx_worker ? acm_tx_wake
+                                                                 : wake_usb,
+                                dev);
         }
     }
     if (started == n_workers)

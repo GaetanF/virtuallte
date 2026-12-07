@@ -297,10 +297,20 @@ static void log_bytes(const char *label, const char *data, int len)
     LOG_DBG(ACM, "%s %d bytes: [%s]", label, len, safe);
 }
 
+/* usb_dev_wait_until predicate: the ACM OUT endpoint is up. */
+static bool acm_rx_ready(void *arg)
+{
+    struct usb_worker *worker = arg;
+
+    return !usb_worker_running(worker) ||
+           usb_dev_ep(worker->arg, USB_EP_ACM_OUT) >= 0;
+}
+
 void *acm_rx_worker(struct usb_worker *worker)
 {
     struct usb_dev *dev = worker->arg;
     char rx[512];
+    unsigned backoff = 0;
 
     vlte_thread_set_name("vlte-acm-rx");
 
@@ -309,7 +319,7 @@ void *acm_rx_worker(struct usb_worker *worker)
         int n;
 
         if (ep < 0) {
-            usleep(50000);
+            usb_dev_wait_until(dev, acm_rx_ready, worker);  /* not configured */
             continue;
         }
         n = usb_dev_ep_read(dev, ep, rx, sizeof(rx));
@@ -317,15 +327,24 @@ void *acm_rx_worker(struct usb_worker *worker)
             if (errno != EINTR && errno != EAGAIN && errno != ESHUTDOWN)
                 LOG_ERR(ACM, "ACM read errno=%d", errno);
             if (errno != EINTR)
-                usleep(50000);
+                usb_dev_backoff(dev, &backoff);
             continue;
         }
+        backoff = 0;
         if (n == 0)
             continue;
         log_bytes("ACM RX", rx, n);
         at_engine_input(g_at, rx, (size_t)n);
     }
     return NULL;
+}
+
+/* Stop wake of acm_tx_worker: its output wait has no timeout, only the end
+ * of the AT output (and the endpoint interrupt) ends it. */
+void acm_tx_wake(void *dev)
+{
+    at_port_stop_output();
+    usb_dev_interrupt(dev);
 }
 
 void *acm_tx_worker(struct usb_worker *worker)
@@ -336,13 +355,14 @@ void *acm_tx_worker(struct usb_worker *worker)
     vlte_thread_set_name("vlte-acm-tx");
 
     while (usb_worker_running(worker)) {
-        int n = at_engine_output(g_at, tx, sizeof(tx), 200);
+        /* No timeout: at_port_stop_output() ends the wait at shutdown. */
+        int n = at_engine_output(g_at, tx, sizeof(tx), -1);
         int off = 0;
 
         if (n < 0)
             break;
         if (n == 0)
-            continue;       /* output wait timed out */
+            continue;
         log_bytes("ACM TX", tx, n);
         while (off < n && usb_worker_running(worker)) {
             int ep = usb_dev_ep(dev, USB_EP_ACM_IN);
