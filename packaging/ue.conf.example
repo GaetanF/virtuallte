@@ -19,6 +19,10 @@ serial=deadbeef0001
 sim_present=true
 imsi=208010123456789
 iccid=8933012345678901234
+# Optional. HPLMN (5 or 6 digits) must be a prefix of imsi; never taken from [network].
+#hplmn=20801
+# Optional. Own number, [+]digits (max 20).
+#msisdn=+33612345678
 key=00112233445566778899aabbccddeeff
 opc=4dc418d2c117c82115ce5fa6e9d9c103
 amf=8000

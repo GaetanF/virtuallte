@@ -250,6 +250,45 @@ static void test_rls_version(void)
     }
 }
 
+static void test_hplmn_msisdn(void)
+{
+    struct ue_instance_config cfg;
+    char text[128];
+
+    assert(load_snippet(&cfg, "[sim]\nimsi=208901234567890\nhplmn=20890\n") == 0);
+    assert(!strcmp(cfg.sim.hplmn, "20890"));
+    assert(load_snippet(&cfg, "[sim]\nimsi=311480123456789\nhplmn=311480\n") == 0);
+    assert(!strcmp(cfg.sim.hplmn, "311480"));
+    assert(load_snippet(&cfg, "[sim]\nimsi=208901234567890\nhplmn=2089\n") < 0);
+    assert(load_snippet(&cfg, "[sim]\nimsi=208901234567890\nhplmn=2089A\n") < 0);
+    assert(load_snippet(&cfg, "[sim]\nimsi=208901234567890\nhplmn=20892\n") < 0);
+    assert(load_snippet(&cfg, "[sim]\nimsi=208901234567890\nhplmn=2089012\n") < 0);
+    assert(load_snippet(&cfg, "[sim]\nimsi=\nhplmn=20890\n") < 0);
+    assert(load_snippet(&cfg, "[sim]\nhplmn=20890\n") < 0); /* default imsi 20801... */
+    /* [network] never supplies the HPLMN. */
+    assert(load_snippet(&cfg, "[network]\nmcc=208\nmnc=90\n") == 0);
+    assert(!cfg.sim.hplmn[0]);
+
+    assert(load_snippet(&cfg, "[sim]\nmsisdn=+33612345678\n") == 0);
+    assert(!strcmp(cfg.sim.msisdn, "+33612345678"));
+    assert(load_snippet(&cfg, "[sim]\nmsisdn=0612345678\n") == 0);
+    assert(!strcmp(cfg.sim.msisdn, "0612345678"));
+    assert(load_snippet(&cfg, "[sim]\nmsisdn=12345678901234567890\n") == 0);
+    assert(load_snippet(&cfg, "[sim]\nmsisdn=+\n") < 0);
+    assert(load_snippet(&cfg, "[sim]\nmsisdn=+33 6\n") < 0);
+    assert(load_snippet(&cfg, "[sim]\nmsisdn=123456789012345678901\n") < 0);
+    assert(load_snippet(&cfg, "[sim]\nmsisdn=+123456789012345678901\n") < 0);
+    assert(load_snippet(&cfg, "[sim]\nmsisdn=06x\n") < 0);
+    assert(load_snippet(&cfg, "[sim]\nmsisdn=++33\n") < 0);
+    assert(load_snippet(&cfg, "[sim]\nmsisdn=0123456789012345678901234567\n") < 0);
+
+    /* Backward compatibility: the shipped example (keys commented out). */
+    assert(ue_instance_config_set_defaults(&cfg) == 0);
+    snprintf(text, sizeof(text), "%s", "packaging/ue.conf.example");
+    assert(ue_instance_config_load_file(&cfg, text) == 0);
+    assert(!cfg.sim.hplmn[0] && !cfg.sim.msisdn[0]);
+}
+
 int main(void)
 {
     test_defaults_and_finalize();
@@ -257,5 +296,6 @@ int main(void)
     test_voice();
     test_usb();
     test_rls_version();
+    test_hplmn_msisdn();
     return 0;
 }

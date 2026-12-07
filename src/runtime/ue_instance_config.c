@@ -181,6 +181,44 @@ static int parse_usbip_key(struct ue_usb_config *usb, const char *key,
     return 0;
 }
 
+static bool all_digits(const char *s, size_t n)
+{
+    size_t i;
+
+    for (i = 0; i < n; i++)
+        if (s[i] < '0' || s[i] > '9')
+            return false;
+    return true;
+}
+
+int ue_sim_validate_identity(const struct ue_sim_profile *sim)
+{
+    size_t len;
+
+    if (!sim)
+        return -1;
+
+    len = strlen(sim->hplmn);
+    if (len) {
+        /* The HPLMN is never derived from [network]: it must be a prefix of IMSI. */
+        if ((len != 5 && len != 6) || !all_digits(sim->hplmn, len) ||
+            strncmp(sim->imsi, sim->hplmn, len) != 0)
+            return -1;
+    }
+
+    len = strlen(sim->msisdn);
+    if (len) {
+        const char *digits = sim->msisdn;
+
+        if (*digits == '+')
+            digits++;
+        len = strlen(digits);
+        if (len < 1 || len > 20 || !all_digits(digits, len))
+            return -1;
+    }
+    return 0;
+}
+
 int ue_instance_config_load_file(struct ue_instance_config *cfg, const char *path)
 {
     FILE *f;
@@ -236,7 +274,16 @@ int ue_instance_config_load_file(struct ue_instance_config *cfg, const char *pat
                 snprintf(cfg->sim.imsi, sizeof(cfg->sim.imsi), "%s", value);
             else if (!strcasecmp(key, "iccid"))
                 snprintf(cfg->sim.iccid, sizeof(cfg->sim.iccid), "%s", value);
-            else if (!strcasecmp(key, "key"))
+            else if (!strcasecmp(key, "hplmn") || !strcasecmp(key, "msisdn")) {
+                bool is_hplmn = !strcasecmp(key, "hplmn");
+                char *dest = is_hplmn ? cfg->sim.hplmn : cfg->sim.msisdn;
+                size_t cap = is_hplmn ? sizeof(cfg->sim.hplmn) : sizeof(cfg->sim.msisdn);
+                if (strlen(value) >= cap) {
+                    fclose(f);
+                    return -1;
+                }
+                memcpy(dest, value, strlen(value) + 1);
+            } else if (!strcasecmp(key, "key"))
                 snprintf(cfg->sim.key, sizeof(cfg->sim.key), "%s", value);
             else if (!strcasecmp(key, "opc") || !strcasecmp(key, "op"))
                 snprintf(cfg->sim.opc, sizeof(cfg->sim.opc), "%s", value);
@@ -392,7 +439,7 @@ int ue_instance_config_load_file(struct ue_instance_config *cfg, const char *pat
     }
 
     fclose(f);
-    return 0;
+    return ue_sim_validate_identity(&cfg->sim);
 }
 
 int ue_instance_config_set_defaults(struct ue_instance_config *cfg)

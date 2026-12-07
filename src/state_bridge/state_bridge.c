@@ -547,6 +547,8 @@ int state_bridge_poll(void)
 
     snprintf(g_modem_state.identity.imsi, sizeof(g_modem_state.identity.imsi), "%s", snap->imsi);
     snprintf(g_modem_state.identity.iccid, sizeof(g_modem_state.identity.iccid), "%s", snap->iccid);
+    snprintf(g_modem_state.identity.hplmn, sizeof(g_modem_state.identity.hplmn), "%s", snap->hplmn);
+    snprintf(g_modem_state.identity.msisdn, sizeof(g_modem_state.identity.msisdn), "%s", snap->msisdn);
     snprintf(g_modem_state.identity.imei, sizeof(g_modem_state.identity.imei), "%s", snap->imei);
     snprintf(g_modem_state.identity.manufacturer, sizeof(g_modem_state.identity.manufacturer), "%s", snap->manufacturer);
     snprintf(g_modem_state.identity.model, sizeof(g_modem_state.identity.model), "%s", snap->model);

@@ -16,6 +16,8 @@ struct ue_sim_profile {
     bool sim_present;
     char imsi[32];
     char iccid[40];
+    char hplmn[8];   /* optional, 5 or 6 digits, prefix of imsi; empty = unset */
+    char msisdn[24]; /* optional, [+]digits (max 20); empty = unset */
     char key[64];
     char opc[64];
     char amf[16];
@@ -140,6 +142,8 @@ struct ue_instance_config {
 
 int ue_instance_config_set_defaults(struct ue_instance_config *cfg);
 int ue_instance_config_load_file(struct ue_instance_config *cfg, const char *path);
+/* 0 if [sim] hplmn/msisdn are well formed and consistent with imsi, else -1. */
+int ue_sim_validate_identity(const struct ue_sim_profile *sim);
 int ue_instance_config_validate(const struct ue_instance_config *cfg);
 int ue_instance_config_finalize(struct ue_instance_config *cfg,
                                 unsigned int ue_id,

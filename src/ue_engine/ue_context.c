@@ -132,6 +132,8 @@ void ue_context_refresh_snapshot(struct ue_context *ctx)
     snprintf(s->imei, sizeof(s->imei), "%s", ctx->cfg.device.imei);
     snprintf(s->imsi, sizeof(s->imsi), "%s", ctx->cfg.sim.imsi);
     snprintf(s->iccid, sizeof(s->iccid), "%s", ctx->cfg.sim.iccid);
+    snprintf(s->hplmn, sizeof(s->hplmn), "%s", ctx->cfg.sim.hplmn);
+    snprintf(s->msisdn, sizeof(s->msisdn), "%s", ctx->cfg.sim.msisdn);
     snprintf(s->manufacturer, sizeof(s->manufacturer), "%s",
              ctx->cfg.device.manufacturer);
     snprintf(s->model, sizeof(s->model), "%s", ctx->cfg.device.model);

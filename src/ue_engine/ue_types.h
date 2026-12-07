@@ -120,6 +120,8 @@ struct ue_engine_snapshot {
     char imei[32];
     char imsi[32];
     char iccid[40];
+    char hplmn[8];
+    char msisdn[24];
     char manufacturer[64];
     char model[64];
     char firmware[64];
