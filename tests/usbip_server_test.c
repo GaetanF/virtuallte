@@ -282,6 +282,7 @@ int main(void)
     for (int i = 0; i < 5; i++)
         extra[i] = dial();
     atomic_store(&stop, 1);
+    usb_dev_wake_ep0();     /* the EP0 loop waits without a timeout */
     pthread_join(t, NULL);
     close(silent);
     for (int i = 0; i < 5; i++)

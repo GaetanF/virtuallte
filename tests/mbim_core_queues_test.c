@@ -541,7 +541,7 @@ static void wait_tx_count(int want)
 static void tick_until_done(void)
 {
     for (int i = 0; i < 3000 && g_core_ctx.sms_send_pending; i++) {
-        core_ep0_tick(NULL);
+        core_ep0_tick(0);
         if (g_core_ctx.sms_send_pending)
             usleep(1000);
     }

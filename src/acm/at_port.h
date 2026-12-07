@@ -29,7 +29,8 @@ void acm_tx_wake(void *dev);
 void at_port_stop_output(void);
 
 /* EP0 thread (core). */
-void at_port_tick(uint64_t now_ms);
+/* Next deadline: see at_engine_tick(). */
+uint64_t at_port_tick(uint64_t now_ms);
 void at_port_reset(void);
 void at_port_set_dtr(bool dtr);
 void at_port_sms_stored(uint32_t index);

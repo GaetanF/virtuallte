@@ -124,6 +124,13 @@ struct ue_usb_config {
     bool usbip_auto_attach;
 };
 
+/* [debug]: diagnostics, not product behaviour. */
+struct ue_debug_config {
+    /* EP0 loop safety net (ms): it never waits longer, and a tick that
+     * then finds work is logged as a missed wake-up. 0: disabled. */
+    unsigned backstop_ms;
+};
+
 struct ue_instance_config {
     struct ue_device_identity device;
     struct ue_sim_profile sim;
@@ -135,6 +142,7 @@ struct ue_instance_config {
     struct ue_pcap_config pcap;
     struct ue_usb_config usb;
     struct ue_logging_config logging;
+    struct ue_debug_config debug;
     bool use_real_backend;
 };
 

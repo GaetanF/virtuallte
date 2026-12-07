@@ -14,6 +14,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "../common/mono_wait.h"
 #include "usb_backend.h"
 #include "usb_ch9.h"
 
@@ -44,6 +45,15 @@ struct usb_descriptor_set {
 
 struct usb_dev;
 
+/* Why a tick runs (bits; several may be set). */
+#define USB_TICK_START     0x01u  /* first tick of usb_dev_run() */
+#define USB_TICK_EVENT     0x02u  /* a backend event was just handled */
+#define USB_TICK_WAKE      0x04u  /* usb_dev_wake_ep0() or a signal */
+#define USB_TICK_DEADLINE  0x08u  /* the deadline the tick returned */
+#define USB_TICK_BACKSTOP  0x10u  /* only the safety net (usb_dev_set_backstop)
+                                     expired: a tick that finds work then
+                                     means a missing wake-up */
+
 struct usb_function_ops {
     /* Class and vendor requests. */
     enum ep0_result (*setup)(struct usb_dev *dev, const struct usb_setup *setup,
@@ -54,9 +64,11 @@ struct usb_function_ops {
                           void *user);
     /* CONNECT, RESET or DISCONNECT seen on the bus. */
     void (*bus_event)(struct usb_dev *dev, enum usb_event_type type, void *user);
-    /* Called on every loop iteration (at least every ~10 ms) on the EP0
-     * thread, outside any control transfer. */
-    void (*tick)(struct usb_dev *dev, void *user);
+    /* Called on the EP0 thread, outside any control transfer: once at
+     * start, after every event, after every usb_dev_wake_ep0(), and when
+     * the deadline it last returned is reached. Returns that deadline, a
+     * mono_now_ms() time (MONO_FOREVER: none). why: USB_TICK_* bits. */
+    uint64_t (*tick)(struct usb_dev *dev, unsigned why, void *user);
 };
 
 /* Takes ownership of the backend. desc must outlive the device. */
@@ -77,6 +89,29 @@ int usb_dev_ep_write(struct usb_dev *dev, int ep, const void *buf, uint32_t len,
                      unsigned flags);
 /* Wake every blocked endpoint call (worker shutdown). */
 void usb_dev_interrupt(struct usb_dev *dev);
+
+/*
+ * Wake the EP0 loop: its next wait returns at once and the tick runs. Any
+ * thread, and async-signal-safe (a write on a pipe): the stop signals'
+ * handler calls it. Latched: a wake raised while the tick runs makes the
+ * loop tick again. A no-op outside usb_dev_run() (whose first tick sees
+ * everything anyway). One running device per process.
+ */
+void usb_dev_wake_ep0(void);
+
+/*
+ * The stop flag given to usb_dev_run() was just set: wakes the EP0 loop and
+ * has the backend end any EP0-thread call it blocks in (stop_kick).
+ * Async-signal-safe; meant for the stop signal's handler, which runs on the
+ * EP0 thread (the only one with the stop signals unblocked).
+ */
+void usb_dev_request_stop(void);
+
+/*
+ * Safety net of the EP0 loop: never wait longer than backstop_ms (0: no
+ * limit, the default). The tick then runs with USB_TICK_BACKSTOP.
+ */
+void usb_dev_set_backstop(struct usb_dev *dev, unsigned backstop_ms);
 
 /*
  * Endpoint and alternate-setting changes, for function worker threads.

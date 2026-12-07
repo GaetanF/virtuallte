@@ -1,5 +1,8 @@
 /* USB device core: standard requests, endpoint lifecycle and the EP0 loop. */
 #include <assert.h>
+#include <fcntl.h>
+#include <stdint.h>
+#include <unistd.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <time.h>
@@ -59,10 +62,21 @@ static void fn_bus_event(struct usb_dev *dev, enum usb_event_type t, void *user)
     bus_events[bus_event_count++] = t;
 }
 
-static void fn_tick(struct usb_dev *dev, void *user)
+/* Event-driven loop tests: what the tick returns and saw. */
+static _Atomic uint64_t tick_deadline = MONO_FOREVER;
+static atomic_uint tick_whys;           /* OR of every why since reset */
+static atomic_int tick_count;
+static atomic_bool tick_self_wake;      /* wake the loop from inside a tick */
+
+static uint64_t fn_tick(struct usb_dev *dev, unsigned why, void *user)
 {
     (void)dev; (void)user;
     ticks++;
+    atomic_fetch_add(&tick_count, 1);
+    atomic_fetch_or(&tick_whys, why);
+    if (atomic_exchange(&tick_self_wake, false))
+        usb_dev_wake_ep0();
+    return atomic_load(&tick_deadline);
 }
 
 static const struct usb_function_ops ops = {
@@ -249,6 +263,163 @@ static void test_loop_control_and_bus_events(bool keep_eps)
 }
 
 
+/* ---- event-driven EP0 loop ------------------------------------------- */
+
+/* The fake backend with an event fd, fed from another thread. */
+static struct {
+    pthread_mutex_t lock;
+    struct usb_event q[8];
+    int n;
+    int fds[2];
+} evq = { .lock = PTHREAD_MUTEX_INITIALIZER };
+
+static int evq_fetch(struct usb_backend *b, struct usb_event *ev, int timeout_ms)
+{
+    int got = 0;
+
+    (void)b;
+    assert(timeout_ms == 0);            /* never blocks with an event fd */
+    pthread_mutex_lock(&evq.lock);
+    if (evq.n) {
+        *ev = evq.q[0];
+        memmove(evq.q, evq.q + 1, (size_t)--evq.n * sizeof(evq.q[0]));
+        got = 1;
+    }
+    pthread_mutex_unlock(&evq.lock);
+    return got;
+}
+
+static int evq_fd(struct usb_backend *b)
+{
+    (void)b;
+    return evq.fds[0];
+}
+
+static void evq_push(enum usb_event_type t)
+{
+    pthread_mutex_lock(&evq.lock);
+    evq.q[evq.n].type = t;
+    evq.n++;
+    pthread_mutex_unlock(&evq.lock);
+    assert(write(evq.fds[1], "e", 1) == 1);
+}
+
+static struct usb_backend_ops evq_ops;
+
+static void *run_loop(void *arg)
+{
+    return (void *)(intptr_t)usb_dev_run(arg, &stop_flag);
+}
+
+static uint64_t now_ms(void);
+
+/* Waits up to max_ms for tick_count to exceed `after`. */
+static bool ticked_since(int after, unsigned max_ms)
+{
+    uint64_t end = now_ms() + max_ms;
+
+    while (now_ms() < end) {
+        if (atomic_load(&tick_count) > after)
+            return true;
+        struct timespec ts = { 0, 1000000L };
+        nanosleep(&ts, NULL);
+    }
+    return atomic_load(&tick_count) > after;
+}
+
+/* Waits up to max_ms for a tick with this why bit. */
+static bool saw_why(unsigned bit, unsigned max_ms)
+{
+    uint64_t end = now_ms() + max_ms;
+
+    while (!(atomic_load(&tick_whys) & bit) && now_ms() < end) {
+        struct timespec ts = { 0, 1000000L };
+        nanosleep(&ts, NULL);
+    }
+    return (atomic_load(&tick_whys) & bit) != 0;
+}
+
+static void test_event_loop(void)
+{
+    struct usb_dev *dev = new_dev(0);
+    pthread_t t;
+    void *rc;
+    uint64_t t0;
+    int n;
+
+    assert(pipe(evq.fds) == 0);
+    assert(fcntl(evq.fds[0], F_SETFL, O_NONBLOCK) == 0);
+    evq_ops = fake_ops;
+    evq_ops.fetch_event = evq_fetch;
+    evq_ops.event_fd = evq_fd;
+    fake.base.ops = &evq_ops;
+    atomic_store(&stop_flag, 0);
+    atomic_store(&tick_deadline, MONO_FOREVER);
+    atomic_store(&tick_whys, 0);
+    atomic_store(&tick_count, 0);
+
+    assert(pthread_create(&t, NULL, run_loop, dev) == 0);
+    assert(ticked_since(0, 1000));
+    assert(atomic_load(&tick_whys) & USB_TICK_START);
+
+    /* Idle without deadline nor safety net: no tick at all. */
+    n = atomic_load(&tick_count);
+    assert(!ticked_since(n, 200));
+
+    /* A wake-up from another thread ticks at once. */
+    atomic_store(&tick_whys, 0);
+    t0 = now_ms();
+    usb_dev_wake_ep0();
+    assert(ticked_since(n, 2000) && now_ms() - t0 < 2000);
+    assert(atomic_load(&tick_whys) & USB_TICK_WAKE);
+
+    /* Latched: a wake raised during the tick makes it tick again. */
+    n = atomic_load(&tick_count);
+    atomic_store(&tick_self_wake, true);
+    usb_dev_wake_ep0();
+    assert(ticked_since(n + 1, 1000));
+    n = atomic_load(&tick_count);
+    assert(!ticked_since(n, 100));      /* and then it rests */
+
+    /* An event: dispatched, then a tick. */
+    atomic_store(&tick_whys, 0);
+    evq_push(USB_EVENT_CONNECT);
+    assert(ticked_since(n, 1000));
+    assert(atomic_load(&tick_whys) & USB_TICK_EVENT);
+    assert(bus_event_count == 1 && bus_events[0] == USB_EVENT_CONNECT);
+
+    /* The deadline the tick returns, and not earlier. */
+    n = atomic_load(&tick_count);
+    atomic_store(&tick_whys, 0);
+    t0 = now_ms();
+    atomic_store(&tick_deadline, t0 + 60);
+    usb_dev_wake_ep0();                 /* the tick returns it */
+    assert(saw_why(USB_TICK_DEADLINE, 1000));
+    atomic_store(&tick_deadline, MONO_FOREVER);
+    assert(now_ms() - t0 >= 60);
+    usb_dev_wake_ep0();                 /* settle on "no deadline" */
+    struct timespec settle = { 0, 20 * 1000000L };
+    nanosleep(&settle, NULL);
+
+    /* The safety net, flagged as such. */
+    usb_dev_set_backstop(dev, 50);
+    atomic_store(&tick_whys, 0);
+    usb_dev_wake_ep0();                 /* re-enter the wait with it */
+    assert(saw_why(USB_TICK_BACKSTOP, 1000));
+    usb_dev_set_backstop(dev, 0);
+
+    /* Stop: flag, then wake-up (what the stop signal's handler does). */
+    t0 = now_ms();
+    atomic_store(&stop_flag, 1);
+    usb_dev_wake_ep0();
+    assert(pthread_join(t, &rc) == 0 && rc == NULL);
+    assert(now_ms() - t0 < 2000);
+    assert(fake.stopped);
+    usb_dev_destroy(dev);
+    close(evq.fds[0]);
+    close(evq.fds[1]);
+}
+
 static atomic_bool backoff_returned;
 
 /* Pokes until the back-off returned: a poke made before the back-off read
@@ -375,6 +546,7 @@ int main(void)
     test_loop_control_and_bus_events(false);
     test_loop_control_and_bus_events(true);
     test_worker_waits();
+    test_event_loop();
     printf("usb_dev_test: OK\n");
     return 0;
 }

@@ -163,7 +163,11 @@ static bool g_last_ep0_get_is_ps_attached = false;
 static uint32_t g_last_ep0_get_len = 0;
 static uint32_t g_last_notified_head_id = 0;
 static bool g_last_notified_head_is_ps_attached = false;
-static int g_notif_ticks_since_last = -1;
+/* Diagnostic: a PS-attached response notified and not fetched by the host
+ * within NOTIF_FOLLOWUP_MS. 0: no notification waiting for its GET. */
+#define NOTIF_FOLLOWUP_MS 500u
+static uint64_t g_notif_sent_ms;
+static bool g_notif_followup_warned;
 
 static void prepare_mbim_response(void);
 static void mbim_log_resp_queue(const char *tag);
@@ -774,7 +778,8 @@ static void mbim_send_response_available_notification(struct usb_dev *dev)
                 has_work ? "yes" : "no");
         g_last_notified_head_id = head_id;
         g_last_notified_head_is_ps_attached = head_is_attached;
-        g_notif_ticks_since_last = 0;
+        g_notif_sent_ms = core_now_ms();
+        g_notif_followup_warned = false;
         if (head_is_attached)
             LOG_DBG(CORE, "CRITICAL ATTACHED NOTIFIED id=%u", head_id);
         if (head_is_attached)
@@ -1511,11 +1516,43 @@ static int core_start_data_worker(void)
     return 0;
 }
 
-static void core_ep0_tick(void *user)
+static uint64_t min_deadline(uint64_t a, uint64_t b)
 {
-    (void)user;
+    return a < b ? a : b;
+}
 
-    at_port_tick(core_now_ms());
+/* Tick work seen from outside: what a tick changed. Used to tick again
+ * at once when the modem state moved (the AT and control subsystems ticked
+ * before state_bridge_poll() and must see it), and to report work that only
+ * the EP0 safety net found (a missing wake-up). */
+struct tick_marks {
+    struct modem_state state;
+    int resp_count;
+    uint32_t state_gen;
+};
+
+static void tick_marks_take(struct tick_marks *m)
+{
+    memcpy(&m->state, &g_modem_state, sizeof(m->state));
+    m->resp_count = mbim_resp_queue_count();
+    m->state_gen = state_bridge_generation();
+}
+
+static uint64_t g_backstop_work;
+static struct {
+    bool pending, state_changed;
+    int resp_before, resp_after;
+    uint32_t gen_before, gen_after;
+} g_backstop_suspect;
+
+static uint64_t core_ep0_tick(unsigned why)
+{
+    struct tick_marks before, after;
+    uint64_t now = core_now_ms();
+    uint64_t deadline;
+
+    tick_marks_take(&before);
+    deadline = at_port_tick(now);
     /* Control socket requests: executed here, on the EP0 thread (the
      * control plane does not react to USB resets: the CLI is not the host). */
     ctl_port_tick();
@@ -1547,12 +1584,11 @@ static void core_ep0_tick(void *user)
             }
         }
         if (!done && g_core_ctx.sms_send_deadline_ms > 0) {
-            struct timespec ts;
-            clock_gettime(CLOCK_MONOTONIC, &ts);
-            uint64_t now = (uint64_t)ts.tv_sec * 1000u +
-                           (uint64_t)ts.tv_nsec / 1000000u;
             if (now >= g_core_ctx.sms_send_deadline_ms)
                 done = true, status = MBIM_STATUS_SMS_NETWORK_TIMEOUT;
+            else
+                deadline = min_deadline(deadline,
+                                        g_core_ctx.sms_send_deadline_ms);
         }
         if (done) {
             uint8_t resp[48 + MBIM_SMS_SEND_INFO_LEN];
@@ -1569,11 +1605,17 @@ static void core_ep0_tick(void *user)
         }
     }
 
-    if (g_notif_ticks_since_last >= 0)
-        g_notif_ticks_since_last++;
-    if (g_last_notified_head_is_ps_attached && g_notif_ticks_since_last == 50) {
-        LOG_WRN(CORE, "WARN no_followup_get_after_notif head_id=%u ticks=%d",
-                g_last_notified_head_id, g_notif_ticks_since_last);
+    if (g_last_notified_head_is_ps_attached && g_notif_sent_ms &&
+        !g_notif_followup_warned) {
+        if (now >= g_notif_sent_ms + NOTIF_FOLLOWUP_MS) {
+            g_notif_followup_warned = true;
+            LOG_WRN(CORE, "WARN no_followup_get_after_notif head_id=%u after=%llums",
+                    g_last_notified_head_id,
+                    (unsigned long long)(now - g_notif_sent_ms));
+        } else {
+            deadline = min_deadline(deadline,
+                                    g_notif_sent_ms + NOTIF_FOLLOWUP_MS);
+        }
     }
 
     /*
@@ -1585,9 +1627,11 @@ static void core_ep0_tick(void *user)
     g_core_ctx.mbim_connect_activated = g_modem_state.connect_activated;
     g_core_ctx.mbim_connect_session_id = g_modem_state.connect_session_id;
     core_complete_deferred_connect();
+    if (g_core_ctx.connect_pending)
+        deadline = min_deadline(deadline, g_core_ctx.connect_deadline_ms);
     /* After state_bridge_poll() and the deferred CONNECT: state events
      * then describe this tick's state, not the previous one's. */
-    ctl_cmd_tick();
+    deadline = min_deadline(deadline, ctl_cmd_tick());
 
     bool pending_work = core_has_pending_mbim_work();
     if (pending_work && !g_pending_mbim_work_prev) {
@@ -1615,6 +1659,41 @@ static void core_ep0_tick(void *user)
             mbim_try_send_deferred_notification(g_usb_dev, "ep0_tick");
         }
     }
+
+    tick_marks_take(&after);
+    if (memcmp(&before.state, &after.state, sizeof(before.state)) != 0)
+        usb_dev_wake_ep0();     /* tick again: AT/ctl see the new state */
+    /* Work found by the safety net alone is a missed wake-up, unless the
+     * producer's wake-up was just on its way (published, not yet woken):
+     * confirmed when the next tick was not woken either. */
+    if (g_backstop_suspect.pending && !(why & USB_TICK_WAKE)) {
+        g_backstop_work++;
+        LOG_WRN(CORE, "EP0 safety net found work (missed wake-up #%llu): "
+                "state %s, MBIM responses %d->%d, state generation %u->%u",
+                (unsigned long long)g_backstop_work,
+                g_backstop_suspect.state_changed ? "changed" : "same",
+                g_backstop_suspect.resp_before, g_backstop_suspect.resp_after,
+                g_backstop_suspect.gen_before, g_backstop_suspect.gen_after);
+    }
+    g_backstop_suspect.pending = false;
+    if ((why & USB_TICK_BACKSTOP) &&
+        (memcmp(&before.state, &after.state, sizeof(before.state)) != 0 ||
+         before.resp_count != after.resp_count ||
+         before.state_gen != after.state_gen)) {
+        g_backstop_suspect.pending = true;
+        g_backstop_suspect.state_changed =
+            memcmp(&before.state, &after.state, sizeof(before.state)) != 0;
+        g_backstop_suspect.resp_before = before.resp_count;
+        g_backstop_suspect.resp_after = after.resp_count;
+        g_backstop_suspect.gen_before = before.state_gen;
+        g_backstop_suspect.gen_after = after.state_gen;
+    }
+    return deadline;
+}
+
+uint64_t core_backstop_work(void)
+{
+    return g_backstop_work;
 }
 
 static enum ep0_result core_on_send_encapsulated_command(struct usb_dev *dev,
@@ -1748,7 +1827,7 @@ static enum ep0_result core_on_get_encapsulated_response(struct usb_dev *dev,
     LOG_DBG(CORE,
             "GET_ENCAPS AFTER NOTIF last_notified_id=%u current_head_id=%u",
             g_last_notified_head_id, head_id);
-    g_notif_ticks_since_last = -1;
+    g_notif_sent_ms = 0;
 
     /* --- instrumentation: state at GET entry, before dequeue --- */
     resp_after = mbim_resp_queue_count() > 0 ? mbim_resp_queue_count() - 1 : 0;
@@ -2143,10 +2222,11 @@ static void core_usb_set_interface(struct usb_dev *dev, uint8_t intf, uint8_t al
     uac_set_interface(intf, alt);
 }
 
-static void core_usb_tick(struct usb_dev *dev, void *user)
+static uint64_t core_usb_tick(struct usb_dev *dev, unsigned why, void *user)
 {
     (void)dev;
-    core_ep0_tick(user);
+    (void)user;
+    return core_ep0_tick(why);
 }
 
 static const struct usb_function_ops g_core_usb_ops = {
@@ -2163,25 +2243,19 @@ const struct usb_function_ops *core_usb_function_ops(void)
 }
 
 /*
- * Wake function of the control socket (A1, A5 coordination point). It does
- * nothing today, on purpose: the EP0 loop is already periodic (usb_dev_run's
- * 10 ms fetch_event timeout on usbip, the 10 ms ep0_wakeup worker on
- * raw-gadget), so control requests are executed within the 10 ms fetch
- * timeout plus the tick time, without any new timer. It must NOT be usb_dev_interrupt(): that is the
+ * Wake of the EP0 loop for the control socket (A1, A5 coordination point)
+ * and every producer of tick work (AT input, engine snapshot, IMS, ...):
+ * usb_dev_wake_ep0(), callable from any thread, the EP0 thread included,
+ * without blocking, and latched: a wake raised during the tick (the A1
+ * self-re-wake after CTL_DRAIN_PER_TICK, ctl_client_done) makes the loop
+ * tick again at once. It must NOT be usb_dev_interrupt(): that is the
  * backends' stop primitive and aborts every endpoint transfer in flight
  * with EINTR (truncated AT replies, lost downlink NTBs on usbip).
- *
- * When EP0 becomes event-driven (CPU-idle work), this hook must become a
- * real EP0-only wake, callable from any thread and from the EP0 thread
- * itself without blocking: ctl_port calls it after queueing requests, again
- * after the per-tick cap and on ctl_client_done(), which is what keeps A1's
- * guarantee once the periodic tick is gone. That wake must be latched: one
- * raised while EP0 is inside the tick (the A1 self-re-wake, ctl_client_done)
- * must make the next fetch_event return immediately instead of being lost.
  */
 void core_wake_ep0(void *arg)
 {
     (void)arg;
+    usb_dev_wake_ep0();
 }
 
 static void core_interrupt_usb(void *arg)

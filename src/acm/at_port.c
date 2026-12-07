@@ -222,6 +222,13 @@ const struct at_ops *at_port_ops(void)
 
 /* ---- lifecycle ----------------------------------------------------------- */
 
+/* Host input arrived (acm_rx thread): the EP0 thread runs the engine. */
+static void wake_ep0(void *arg)
+{
+    (void)arg;
+    usb_dev_wake_ep0();
+}
+
 int at_port_init(const struct ue_instance_config *cfg)
 {
     struct at_config ac;
@@ -233,6 +240,8 @@ int at_port_init(const struct ue_instance_config *cfg)
     snprintf(ac.pdp_type, sizeof(ac.pdp_type), "%s",
              !strcasecmp(t, "ipv6") ? "IPV6" : !strcasecmp(t, "ipv4v6") ? "IPV4V6" : "IP");
     g_at = at_engine_create(&g_ops, NULL, &ac);
+    if (g_at)
+        at_engine_set_wake(g_at, wake_ep0, NULL);
     return g_at ? 0 : -1;
 }
 
@@ -248,10 +257,9 @@ void at_port_stop_output(void)
         at_engine_shutdown(g_at);
 }
 
-void at_port_tick(uint64_t now_ms)
+uint64_t at_port_tick(uint64_t now_ms)
 {
-    if (g_at)
-        at_engine_tick(g_at, now_ms);
+    return g_at ? at_engine_tick(g_at, now_ms) : UINT64_MAX;
 }
 
 void at_port_reset(void)

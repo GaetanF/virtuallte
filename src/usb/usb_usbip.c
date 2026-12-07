@@ -559,6 +559,11 @@ static int ub_fetch_event(struct usb_backend *b, struct usb_event *ev, int timeo
     return usbip_engine_fetch_event(ub(b)->engine, ev, timeout_ms);
 }
 
+static int ub_event_fd(struct usb_backend *b)
+{
+    return usbip_engine_event_fd(ub(b)->engine);
+}
+
 static int ub_ep0_read(struct usb_backend *b, void *buf, uint32_t len)
 {
     return usbip_engine_ep0_read(ub(b)->engine, buf, len);
@@ -656,6 +661,7 @@ static const struct usb_backend_ops usbip_ops = {
     .name = "usbip",
     .start = ub_start,
     .fetch_event = ub_fetch_event,
+    .event_fd = ub_event_fd,
     .ep0_read = ub_ep0_read,
     .ep0_write = ub_ep0_write,
     .ep0_stall = ub_ep0_stall,

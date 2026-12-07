@@ -1,10 +1,12 @@
 #include "usbip_engine.h"
 
 #include <errno.h>
+#include <fcntl.h>
 #include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
 
 #include "usb_ch9.h"
 #include "../common/log.h"
@@ -69,6 +71,9 @@ struct ep {
 struct usbip_engine {
     pthread_mutex_t lock;
     pthread_cond_t cond;
+    /* Readable when fetch_event() may return something (usbip_engine_event_fd):
+     * written on every event, control URB and stop, drained by the reader. */
+    int ev_rd, ev_wr;
     struct ep eps[EP_SLOTS];
     struct usbip_engine_limits lim;
 
@@ -120,6 +125,13 @@ static int slot_of(uint32_t ep, bool in)
     return (int)(ep & 0x0f) | (in ? 16 : 0);
 }
 
+/* Lock held. EAGAIN (pipe full) means a notification is already pending. */
+static void notify_fetch(struct usbip_engine *e)
+{
+    if (e->ev_wr >= 0)
+        (void)!write(e->ev_wr, "e", 1);
+}
+
 static void push_event(struct usbip_engine *e, enum usb_event_type t)
 {
     if (e->ev_count == EVENT_MAX) {     /* keep the latest state changes */
@@ -128,6 +140,7 @@ static void push_event(struct usbip_engine *e, enum usb_event_type t)
     }
     e->events[(e->ev_head + e->ev_count) % EVENT_MAX] = t;
     e->ev_count++;
+    notify_fetch(e);
     pthread_cond_broadcast(&e->cond);
 }
 
@@ -503,6 +516,25 @@ struct usbip_engine *usbip_engine_create(const uint8_t *config, size_t config_le
         return NULL;
     pthread_mutex_init(&e->lock, NULL);
     pthread_cond_init(&e->cond, NULL);
+    e->ev_rd = e->ev_wr = -1;
+    {
+        int fds[2];
+
+        if (pipe(fds) < 0) {
+            usbip_engine_destroy(e);
+            return NULL;
+        }
+        e->ev_rd = fds[0];
+        e->ev_wr = fds[1];
+        for (int i = 0; i < 2; i++) {
+            int fl = fcntl(fds[i], F_GETFL, 0);
+            if (fl < 0 || fcntl(fds[i], F_SETFL, fl | O_NONBLOCK) < 0 ||
+                fcntl(fds[i], F_SETFD, FD_CLOEXEC) < 0) {
+                usbip_engine_destroy(e);
+                return NULL;
+            }
+        }
+    }
     if (limits) {
         e->lim = *limits;
     } else {
@@ -599,7 +631,16 @@ void usbip_engine_destroy(struct usbip_engine *e)
     pthread_mutex_unlock(&e->lock);
     pthread_cond_destroy(&e->cond);
     pthread_mutex_destroy(&e->lock);
+    if (e->ev_rd >= 0)
+        close(e->ev_rd);
+    if (e->ev_wr >= 0)
+        close(e->ev_wr);
     free(e);
+}
+
+int usbip_engine_event_fd(struct usbip_engine *e)
+{
+    return e->ev_rd;
 }
 
 void usbip_engine_attach(struct usbip_engine *e, uint32_t devid,
@@ -727,6 +768,7 @@ int usbip_engine_submit(struct usbip_engine *e, const struct usbip_header *h,
         else
             e->ctrl = u;
         e->ctrl_tail = u;
+        notify_fetch(e);
         pthread_cond_broadcast(&e->cond);
     } else {
         u->slot = slot_of(h->ep, in);
@@ -1074,6 +1116,7 @@ void usbip_engine_stop(struct usbip_engine *e)
 {
     pthread_mutex_lock(&e->lock);
     e->stopped = true;
+    notify_fetch(e);
     pthread_cond_broadcast(&e->cond);
     pthread_mutex_unlock(&e->lock);
 }

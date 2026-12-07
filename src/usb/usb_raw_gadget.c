@@ -13,14 +13,18 @@
 
 #include <fcntl.h>
 #include <linux/usb/ch9.h>
+#include <pthread.h>
+#include <signal.h>
 #include <linux/usb/raw_gadget.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "../common/log.h"
-#include "../ep0/ep0_wakeup.h"
+#include "../common/mono_wait.h"
+#include "../common/thread_name.h"
 
 #ifndef USB_RAW_EVENT_RESET
 #define USB_RAW_EVENT_RESET 5
@@ -52,15 +56,35 @@ struct raw_gadget {
     char driver[UDC_NAME_LENGTH_MAX];
     char device[UDC_NAME_LENGTH_MAX];
     const atomic_int *stop_flag;
-    struct ep0_wakeup wakeup;
-    bool wakeup_started;
     bool stopped;
+
+    /* Event reader: a thread blocked in EVENT_FETCH (Raw Gadget has no
+     * poll() and refuses O_NONBLOCK) hands each event over to the EP0 loop
+     * through `slot` and wakes it with the pipe. It fetches the next event
+     * only once the EP0 loop has asked again (fetch_event() with the slot
+     * empty), i.e. after the previous event was handled, as when the EP0
+     * thread fetched itself. A signal only ends it, at stop. */
+    pthread_t reader;
+    pthread_t ep0_thread;       /* raw_start()'s caller: usb_dev_run() */
+    atomic_bool reader_started;
+    struct sigaction old_action;    /* RAW_READER_SIGNAL, restored at stop */
+    pthread_mutex_t lock;
+    pthread_cond_t cond;
+    bool want;                  /* the EP0 loop waits for the next event */
+    bool full;                  /* slot holds an event not yet fetched */
+    bool failed;                /* EVENT_FETCH failed: errno in fail_errno */
+    int fail_errno;
+    atomic_bool reader_stop, reader_done;
+    struct usb_event slot;
+    int ev_rd, ev_wr;
 };
 
 static struct raw_gadget *rg(struct usb_backend *b)
 {
     return (struct raw_gadget *)b;
 }
+
+static int start_reader(struct raw_gadget *g);
 
 static int raw_start(struct usb_backend *b)
 {
@@ -84,48 +108,36 @@ static int raw_start(struct usb_backend *b)
         LOG_ERR(EP0, "USB_RAW_IOCTL_RUN: %s", strerror(errno));
         return -1;
     }
-    return 0;
-}
+    {
+        int rc = start_reader(g);
 
-static int raw_fetch_event(struct usb_backend *b, struct usb_event *ev,
-                           int timeout_ms)
-{
-    struct raw_gadget *g = rg(b);
-    struct raw_control_event event;
-    int rc, err;
-
-    (void)timeout_ms;   /* the wake worker interrupts the fetch every 10 ms */
-    if (!g->wakeup_started) {
-        int flags;
-
-        rc = ep0_wakeup_start(&g->wakeup, g->stop_flag);
         if (rc != 0) {
-            LOG_ERR(EP0, "cannot start EP0 wake worker: %s", strerror(rc));
+            LOG_ERR(EP0, "cannot start the Raw Gadget event reader: %s",
+                    strerror(rc));
             errno = rc;
             return -1;
         }
-        g->wakeup_started = true;
-        flags = fcntl(g->fd, F_GETFL, 0);
-        if (flags >= 0)
-            fcntl(g->fd, F_SETFL, flags | O_NONBLOCK);
     }
+    return 0;
+}
+
+#define RAW_READER_SIGNAL SIGUSR2
+
+static void reader_signal_handler(int sig)
+{
+    (void)sig;      /* only interrupts EVENT_FETCH (no SA_RESTART) */
+}
+
+/* 1: *ev filled; 0: event to ignore; -1: errno set (EINTR included). */
+static int fetch_one(struct raw_gadget *g, struct usb_event *ev)
+{
+    struct raw_control_event event;
 
     memset(&event, 0, sizeof(event));
     event.inner.length = sizeof(event.ctrl);
-    ep0_wakeup_enter_fetch(&g->wakeup);
-    rc = ioctl(g->fd, USB_RAW_IOCTL_EVENT_FETCH, (struct usb_raw_event *)&event);
-    err = errno;
-    ep0_wakeup_leave_fetch(&g->wakeup);
-    if (rc < 0) {
-        if (err == EAGAIN || err == EINTR) {
-            if (err == EAGAIN)
-                usleep(1000);
-            return 0;
-        }
-        errno = err;
+    if (ioctl(g->fd, USB_RAW_IOCTL_EVENT_FETCH, (struct usb_raw_event *)&event) < 0)
         return -1;
-    }
-
+    memset(ev, 0, sizeof(*ev));
     switch (event.inner.type) {
     case USB_RAW_EVENT_CONNECT:
         ev->type = USB_EVENT_CONNECT;
@@ -144,6 +156,183 @@ static int raw_fetch_event(struct usb_backend *b, struct usb_event *ev,
         LOG_DBG(EP0, "EVENT type=%u len=%u", event.inner.type, event.inner.length);
         return 0;
     }
+}
+
+/* A stop was requested: the EP0 thread may be blocked in an EP0 transfer
+ * (tick or event), which only a signal ends, and a signal sent just before
+ * the ioctl started is lost. Repeat SIGTERM every 10 ms until stop_reader(),
+ * as the old EP0 wake worker did. */
+static void stop_mode(struct raw_gadget *g)
+{
+    pthread_mutex_lock(&g->lock);
+    while (!atomic_load(&g->reader_stop)) {
+        pthread_kill(g->ep0_thread, SIGTERM);
+        mono_cond_wait_until(&g->cond, &g->lock, mono_now_ms() + 10);
+    }
+    pthread_mutex_unlock(&g->lock);
+}
+
+static bool stop_requested(const struct raw_gadget *g)
+{
+    return g->stop_flag && atomic_load(g->stop_flag);
+}
+
+static void *reader_main(void *arg)
+{
+    struct raw_gadget *g = arg;
+    sigset_t set;
+
+    vlte_thread_set_name("vlte-rg-event");
+    sigemptyset(&set);
+    sigaddset(&set, SIGINT);
+    sigaddset(&set, SIGTERM);       /* stop signals: the EP0 thread's */
+    pthread_sigmask(SIG_BLOCK, &set, NULL);
+    sigemptyset(&set);
+    sigaddset(&set, RAW_READER_SIGNAL);
+    pthread_sigmask(SIG_UNBLOCK, &set, NULL);
+
+    while (!atomic_load(&g->reader_stop)) {
+        struct usb_event ev;
+        int rc;
+
+        pthread_mutex_lock(&g->lock);
+        /* Transient: the EP0 thread handles an event or has not fetched it
+         * yet. Woken by its next fetch or stop_reader(); the 10 ms bound
+         * notices a stop request (a signal does not end a condition wait),
+         * while the EP0 thread may be blocked in a transfer. Idle, the
+         * reader is in EVENT_FETCH, which the stop kick interrupts. */
+        while (!(g->want && !g->full) && !atomic_load(&g->reader_stop) &&
+               !stop_requested(g))
+            mono_cond_wait_until(&g->cond, &g->lock, mono_now_ms() + 10);
+        pthread_mutex_unlock(&g->lock);
+        if (atomic_load(&g->reader_stop))
+            break;
+        if (stop_requested(g)) {
+            stop_mode(g);
+            break;
+        }
+
+        rc = fetch_one(g, &ev);
+        if (rc == 0 || (rc < 0 && errno == EINTR))
+            continue;           /* EINTR: stop_reader() or the stop kick */
+        pthread_mutex_lock(&g->lock);
+        if (rc > 0) {
+            g->slot = ev;
+            g->full = true;
+            g->want = false;
+        } else {
+            g->failed = true;
+            g->fail_errno = errno;
+        }
+        /* Under the lock: raw_fetch_event() drains it with the slot. */
+        (void)!write(g->ev_wr, "e", 1);
+        pthread_mutex_unlock(&g->lock);
+        if (rc < 0)
+            break;
+    }
+    atomic_store(&g->reader_done, true);
+    return NULL;
+}
+
+static int start_reader(struct raw_gadget *g)
+{
+    struct sigaction action;
+    sigset_t set, old;
+    int fds[2], rc;
+
+    if (pipe(fds) < 0)
+        return errno;
+    g->ev_rd = fds[0];
+    g->ev_wr = fds[1];
+    for (int i = 0; i < 2; i++) {
+        int fl = fcntl(fds[i], F_GETFL, 0);
+        if (fl < 0 || fcntl(fds[i], F_SETFL, fl | O_NONBLOCK) < 0 ||
+            fcntl(fds[i], F_SETFD, FD_CLOEXEC) < 0)
+            return errno;
+    }
+    memset(&action, 0, sizeof(action));
+    action.sa_handler = reader_signal_handler;
+    sigemptyset(&action.sa_mask);
+    if (sigaction(RAW_READER_SIGNAL, &action, &g->old_action) < 0)
+        return errno;
+    g->want = true;         /* the first event */
+    g->ep0_thread = pthread_self();
+    /* The reader unblocks the signal for itself; no other thread gets it
+     * (it is only sent with pthread_kill). */
+    sigemptyset(&set);
+    sigaddset(&set, RAW_READER_SIGNAL);
+    pthread_sigmask(SIG_BLOCK, &set, &old);
+    rc = pthread_create(&g->reader, NULL, reader_main, g);
+    pthread_sigmask(SIG_SETMASK, &old, NULL);
+    if (rc != 0) {
+        sigaction(RAW_READER_SIGNAL, &g->old_action, NULL);
+        return rc;
+    }
+    atomic_store(&g->reader_started, true);
+    return 0;
+}
+
+static void stop_reader(struct raw_gadget *g)
+{
+    const struct timespec period = { 0, 10 * 1000000L };
+
+    if (!atomic_load(&g->reader_started))
+        return;
+    atomic_store(&g->reader_stop, true);
+    pthread_mutex_lock(&g->lock);
+    pthread_cond_broadcast(&g->cond);
+    pthread_mutex_unlock(&g->lock);
+    /* EVENT_FETCH only returns on an event or a signal. Repeat: a signal
+     * sent just before the ioctl started is lost. */
+    while (!atomic_load(&g->reader_done)) {
+        pthread_kill(g->reader, RAW_READER_SIGNAL);
+        nanosleep(&period, NULL);
+    }
+    pthread_join(g->reader, NULL);
+    atomic_store(&g->reader_started, false);
+    sigaction(RAW_READER_SIGNAL, &g->old_action, NULL);
+}
+
+static int raw_fetch_event(struct usb_backend *b, struct usb_event *ev,
+                           int timeout_ms)
+{
+    struct raw_gadget *g = rg(b);
+    int rc = 0;
+
+    (void)timeout_ms;       /* never blocks: wait for raw_event_fd() */
+    pthread_mutex_lock(&g->lock);
+    if (g->full) {
+        char buf[8];
+
+        *ev = g->slot;
+        g->full = false;    /* the next one after this one is handled */
+        while (read(g->ev_rd, buf, sizeof(buf)) > 0)
+            ;               /* its notification: no extra tick */
+        rc = 1;
+    } else if (g->failed) {
+        errno = g->fail_errno;
+        rc = -1;
+    } else if (!g->want) {
+        g->want = true;     /* the previous event is handled: fetch on */
+        pthread_cond_signal(&g->cond);
+    }
+    pthread_mutex_unlock(&g->lock);
+    return rc;
+}
+
+/* Async-signal-safe (signal handler): pthread_kill only. The reader then
+ * sees the stop flag and enters stop_mode(). */
+static void raw_stop_kick(struct usb_backend *b)
+{
+    struct raw_gadget *g = rg(b);
+
+    if (atomic_load(&g->reader_started))
+        pthread_kill(g->reader, RAW_READER_SIGNAL);
+}
+
+static int raw_event_fd(struct usb_backend *b)
+{
+    return rg(b)->ev_rd;
 }
 
 static int raw_ep0_io(struct raw_gadget *g, unsigned long req, void *buf,
@@ -265,18 +454,22 @@ static void raw_stop(struct usb_backend *b)
     if (g->stopped)
         return;
     g->stopped = true;
-    if (g->wakeup_started) {
-        ep0_wakeup_stop(&g->wakeup);
-        g->wakeup_started = false;
-    }
+    stop_reader(g);
 }
 
 static void raw_destroy(struct usb_backend *b)
 {
     struct raw_gadget *g = rg(b);
 
+    stop_reader(g);
     if (g->fd >= 0)
         close(g->fd);
+    if (g->ev_rd >= 0)
+        close(g->ev_rd);
+    if (g->ev_wr >= 0)
+        close(g->ev_wr);
+    pthread_cond_destroy(&g->cond);
+    pthread_mutex_destroy(&g->lock);
     free(g);
 }
 
@@ -284,6 +477,8 @@ static const struct usb_backend_ops raw_ops = {
     .name = "raw-gadget",
     .start = raw_start,
     .fetch_event = raw_fetch_event,
+    .event_fd = raw_event_fd,
+    .stop_kick = raw_stop_kick,
     .ep0_read = raw_ep0_read,
     .ep0_write = raw_ep0_write,
     .ep0_stall = raw_ep0_stall,
@@ -315,6 +510,13 @@ struct usb_backend *usb_raw_gadget_create(const char *driver, const char *device
     /* dummy_hcd has no isochronous endpoints; audio is not offered here. */
     g->base.caps = USB_BACKEND_CAP_KEEP_EPS;
     g->fd = -1;
+    g->ev_rd = g->ev_wr = -1;
+    pthread_mutex_init(&g->lock, NULL);
+    if (mono_cond_init(&g->cond) != 0) {
+        pthread_mutex_destroy(&g->lock);
+        free(g);
+        return NULL;
+    }
     strcpy(g->driver, driver);
     strcpy(g->device, device);
     g->stop_flag = stop_flag;

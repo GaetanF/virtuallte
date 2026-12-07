@@ -31,10 +31,12 @@ void core_abandon_deferred_sms_send(const char *reason);
 /* The host session is gone: drop every deferred command (SMS_SEND and
  * CONNECT) and the host's CONNECT SessionId binding. */
 void core_abandon_deferred_commands(const char *reason);
-/* Asks the EP0 thread to tick soon: the control socket's wake function.
- * Thread-safe, non-blocking, callable from the EP0 thread too. A no-op while
- * the EP0 loop is periodic (<= 10 ms); see core.c. */
+/* Makes the EP0 thread tick at once (usb_dev_wake_ep0): the wake function
+ * of the control socket and of every producer of tick work. Any thread,
+ * the EP0 thread included, non-blocking, latched; see core.c. */
 void core_wake_ep0(void *arg);
+/* Ticks in which only the EP0 safety net found work (missed wake-ups). */
+uint64_t core_backstop_work(void);
 /* EP0 thread. A deferred MBIM CONNECT is waiting for its answer. */
 bool core_connect_pending(void);
 

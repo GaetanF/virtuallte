@@ -5,7 +5,7 @@
 #include <string.h>
 #include <time.h>
 
-/* SIGUSR2 belongs to the EP0 wake worker. */
+/* SIGUSR2 belongs to the Raw Gadget event reader. */
 #define USB_WORKER_SIGNAL SIGUSR1
 
 static pthread_mutex_t join_lock = PTHREAD_MUTEX_INITIALIZER;
