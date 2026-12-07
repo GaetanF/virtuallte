@@ -667,6 +667,30 @@ static void test_iso_continuity_and_wait(void)
         rc = atomic_load(&iso_wait_rc);
         assert(rc == -1 && atomic_load(&iso_wait_errno) == EINTR);
     }
+    /* Detach while a writer waits: the queue it waited on is dropped, and
+     * the writer must fail (ESHUTDOWN), not queue its packet on the dead
+     * endpoint to come out first after the next attach. */
+    {
+        uint8_t pkt[32] = { 0 };
+
+        while (usbip_engine_ep_write(e, SLOT_ISO_IN, pkt, 32, USB_IO_ASYNC) == 32)
+            ;                              /* full again */
+        atomic_store(&iso_wait_rc_set, false);
+        assert(pthread_create(&th, NULL, iso_wait_one, e) == 0);
+        usleep(50 * 1000);
+        assert(!atomic_load(&iso_wait_rc_set));
+        usbip_engine_detach(e);
+        pthread_join(th, NULL);
+        assert(atomic_load(&iso_wait_rc) == -1 &&
+               atomic_load(&iso_wait_errno) == ESHUTDOWN);
+        usbip_engine_attach(e, DEVID, emit, NULL);
+        drain_events(e);
+        enable_all(e);
+        reset_replies();
+        assert(submit_iso(e, 73, 4, true, 2, 32, NULL) == 0);
+        wait_reply(73);
+        assert(find(73)->h.u.ret_submit.actual_length == 0);   /* nothing stale */
+    }
     usbip_engine_destroy(e);
 }
 

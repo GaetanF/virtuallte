@@ -1083,16 +1083,18 @@ int usbip_engine_ep_write(struct usbip_engine *e, int slot, const void *buf,
         unsigned gen = e->intr_gen;
 
         /* USB_IO_WAIT: block for room, like a gadget driver waiting for a
-         * free request, rather than have the caller sleep and retry. */
+         * free request, rather than have the caller sleep and retry. The
+         * state is checked again after every wake-up: detach and disable
+         * free the queue too, and that room is not for this packet. */
         while ((flags & USB_IO_WAIT) && ep->async_count >= ASYNC_MAX) {
+            ep->async_waiters++;
+            pthread_cond_wait(&e->cond, &e->lock);
+            ep->async_waiters--;
             if (e->stopped || !ep->enabled || gen != e->intr_gen) {
                 errno = e->stopped || !ep->enabled ? ESHUTDOWN : EINTR;
                 pthread_mutex_unlock(&e->lock);
                 return -1;
             }
-            ep->async_waiters++;
-            pthread_cond_wait(&e->cond, &e->lock);
-            ep->async_waiters--;
         }
         if (ep->async_count >= ASYNC_MAX ||
             !(r = calloc(1, sizeof(*r) + len))) {
