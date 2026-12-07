@@ -35,6 +35,16 @@ int state_bridge_init_default_with_config(const struct ue_instance_config *cfg);
 void state_bridge_shutdown_default(void);
 
 int state_bridge_poll(void);
+/* Bumped by state_bridge_poll() when a field of the control socket's
+ * "state" event differs from the previous poll: radio_on, mm_state,
+ * sm_state, ims_pdu_active, the IMS registration, the IP configuration, the
+ * GUTI, the active DNN, the PDU attempt id, the reported registration/data
+ * reject causes, or the host's data binding (connect_session_bound).
+ * plmn/operator come from the static configuration and are not compared. Written and read on the EP0 thread (state_bridge_poll's
+ * thread). The counter itself is atomic, so a read while the bridge exists
+ * is not a data race; the bridge pointer is not (it is freed at shutdown).
+ * 0 when no bridge exists. */
+uint32_t state_bridge_generation(void);
 /* Copy the engine snapshot without driving it or involving MBIM. */
 int state_bridge_get_snapshot(struct ue_engine_snapshot *out);
 int state_bridge_set_radio(bool on);

@@ -7,6 +7,7 @@
 #include <unistd.h>
 
 #include "../at/at_engine.h"
+#include "../core.h"
 #include "../common/log.h"
 #include "../common/usb_worker.h"
 #include "../mbim_frontend/mbim_handlers.h"
@@ -160,6 +161,28 @@ static int op_dial_checked(void *u, const char *num, uint32_t *id)
     return op_dial(u, num, id);
 }
 
+static int op_dtmf(void *u, uint32_t id, char digit, unsigned ms)
+{
+    (void)u;
+    return state_bridge_voice_dtmf(id, digit, ms);
+}
+
+static int op_mute(void *u, bool mute) { (void)u; return state_bridge_voice_mute(mute); }
+
+static int op_snapshot(void *u, struct ue_engine_snapshot *out)
+{
+    (void)u;
+    return state_bridge_get_snapshot(out);
+}
+
+static bool op_ims_registered(void *u) { (void)u; return state_bridge_ims_registered(); }
+static bool op_ims_enabled(void *u) { (void)u; return state_bridge_ims_enabled(); }
+static bool op_voice_enabled(void *u) { (void)u; return state_bridge_voice_enabled(); }
+static bool op_sms_enabled(void *u) { (void)u; return state_bridge_sms_enabled(); }
+static bool op_host_data_busy(void *u) { (void)u; return core_connect_pending(); }
+static bool op_host_data_bound(void *u) { (void)u; return g_modem_state.connect_session_bound; }
+static uint32_t op_state_generation(void *u) { (void)u; return state_bridge_generation(); }
+
 static const struct at_ops g_ops = {
     .view = op_view,
     .set_radio = op_set_radio,
@@ -179,7 +202,22 @@ static const struct at_ops g_ops = {
     .voice_answer = op_answer,
     .voice_hangup = op_hangup,
     .voice_list = op_voice_list,
+    .voice_dtmf = op_dtmf,
+    .voice_mute = op_mute,
+    .snapshot = op_snapshot,
+    .ims_registered = op_ims_registered,
+    .ims_enabled = op_ims_enabled,
+    .voice_enabled = op_voice_enabled,
+    .sms_enabled = op_sms_enabled,
+    .host_data_busy = op_host_data_busy,
+    .host_data_bound = op_host_data_bound,
+    .state_generation = op_state_generation,
 };
+
+const struct at_ops *at_port_ops(void)
+{
+    return &g_ops;
+}
 
 /* ---- lifecycle ----------------------------------------------------------- */
 

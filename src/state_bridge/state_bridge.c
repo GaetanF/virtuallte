@@ -45,6 +45,13 @@ struct state_bridge {
     struct pcap_writer *pcap;
     struct apn_context_manager apn_contexts;
     struct ue_engine_snapshot prev;
+    bool prev_ims_registered;
+    bool prev_host_bound;           /* g_modem_state.connect_session_bound */
+    /* state_bridge_generation(): bumped by state_bridge_poll() (EP0 thread)
+     * when a field of the control socket's "state" event changes. Written
+     * and read on the EP0 thread; atomic so that a read while the bridge
+     * exists is never a data race. */
+    atomic_uint generation;
     enum mbim_bridge_indication ind_queue[16];
     int ind_head;
     int ind_tail;
@@ -345,6 +352,7 @@ int state_bridge_init_with_config(struct state_bridge **out_bridge,
 
     pthread_mutex_init(&bridge->sms_lock, NULL);
     pthread_mutex_init(&bridge->engine_lock, NULL);
+    atomic_init(&bridge->generation, 0);
     if (ue_engine_init(&bridge->engine, cfg, 1) < 0)
         goto fail;
 
@@ -472,12 +480,35 @@ int state_bridge_get_snapshot(struct ue_engine_snapshot *out)
     return 0;
 }
 
+/* The reject causes as the control socket's status reports them (same
+ * conditions as src/ctl/ctl_cmd.c), -1 when none is reported: a stale code
+ * without a rejection must not produce an event. */
+static int64_t reg_reject_emitted(const struct ue_engine_snapshot *s)
+{
+    return s->mm_last_cause == UE_MM_CAUSE_REGISTRATION_REJECTED
+               ? (int64_t)s->mm_last_reject_cause_code : -1;
+}
+
+static int64_t data_reject_emitted(const struct ue_engine_snapshot *s)
+{
+    return s->sm_state == UE_SM_INACTIVE &&
+                   s->sm_last_cause == UE_SM_CAUSE_ESTABLISH_REJECTED
+               ? (int64_t)s->sm_last_reject_cause_code : -1;
+}
+
 int state_bridge_poll(void)
 {
     const struct ue_engine_snapshot *snap;
+    bool ims_registered;
+    /* EP0-owned (set by MBIM CONNECT, cleared by core): read on this thread. */
+    bool host_bound = g_modem_state.connect_session_bound;
 
     if (!g_default_bridge)
         return -ENODEV;
+
+    /* Read before engine_lock: ims_service_registered() takes the IMS
+     * service lock, which is never nested inside engine_lock. */
+    ims_registered = ims_service_registered(g_default_bridge->ims);
 
     pthread_mutex_lock(&g_default_bridge->engine_lock);
     snap = ue_engine_snapshot(&g_default_bridge->engine);
@@ -545,6 +576,28 @@ int state_bridge_poll(void)
             g_modem_state.registered_home ? "yes" : "no",
             g_modem_state.packet_attached ? "yes" : "no");
 
+    /* The fields of the control socket's "state" event (radio,
+     * registration, data, ims sections). plmn/operator are not compared:
+     * they come from the static configuration. */
+    if (g_default_bridge->prev.radio_on != snap->radio_on ||
+        g_default_bridge->prev.mm_state != snap->mm_state ||
+        g_default_bridge->prev.sm_state != snap->sm_state ||
+        g_default_bridge->prev.ims_pdu_active != snap->ims_pdu_active ||
+        g_default_bridge->prev_ims_registered != ims_registered ||
+        g_default_bridge->prev_host_bound != host_bound ||
+        strcmp(g_default_bridge->prev.mm_last_assigned_guti, snap->mm_last_assigned_guti) ||
+        strcmp(g_default_bridge->prev.active_dnn, snap->active_dnn) ||
+        g_default_bridge->prev.sm_establishment_attempt_id != snap->sm_establishment_attempt_id ||
+        reg_reject_emitted(&g_default_bridge->prev) != reg_reject_emitted(snap) ||
+        data_reject_emitted(&g_default_bridge->prev) != data_reject_emitted(snap) ||
+        memcmp(g_default_bridge->prev.ip.ipv4_addr, snap->ip.ipv4_addr, 4) ||
+        memcmp(g_default_bridge->prev.ip.ipv4_gw, snap->ip.ipv4_gw, 4) ||
+        memcmp(g_default_bridge->prev.ip.dns1, snap->ip.dns1, 4) ||
+        memcmp(g_default_bridge->prev.ip.dns2, snap->ip.dns2, 4) ||
+        g_default_bridge->prev.ip.mtu != snap->ip.mtu)
+        atomic_fetch_add_explicit(&g_default_bridge->generation, 1,
+                                  memory_order_relaxed);
+
     if (g_default_bridge->prev.mm_state != snap->mm_state ||
         g_default_bridge->prev.sm_state != snap->sm_state) {
         LOG_INF(SBRG, "state change mm %d->%d sm %d->%d",
@@ -588,6 +641,8 @@ int state_bridge_poll(void)
     }
 
     g_default_bridge->prev = *snap;
+    g_default_bridge->prev_ims_registered = ims_registered;
+    g_default_bridge->prev_host_bound = host_bound;
     pthread_mutex_unlock(&g_default_bridge->engine_lock);
     return 0;
 }
@@ -817,6 +872,13 @@ size_t state_bridge_voice_list(struct ims_call_info *out, size_t max,
         *gen = 0;
     return g_default_bridge ? ims_service_call_list(g_default_bridge->ims, out,
                                                     max, gen)
+                            : 0;
+}
+
+uint32_t state_bridge_generation(void)
+{
+    return g_default_bridge ? atomic_load_explicit(&g_default_bridge->generation,
+                                                   memory_order_relaxed)
                             : 0;
 }
 

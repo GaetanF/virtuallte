@@ -16,6 +16,7 @@ SRC := \
 	$(wildcard src/ue_engine/*.c) \
 	$(wildcard src/usb/*.c) \
 	$(wildcard src/voice/*.c) \
+	src/ctl/ctl_cmd.c \
 	src/ctl/ctl_port.c \
 	src/runtime/instance.c \
 	src/runtime/ue_instance_config.c \
@@ -35,6 +36,16 @@ LDLIBS  ?= -pthread
 override CPPFLAGS += -Isrc
 override CFLAGS   += -std=gnu11 -Wall -Wextra
 
+# Version reported by the control socket's hello: debian/changelog's. Only
+# [0-9A-Za-z.+~:-] is accepted (it becomes a C string literal); anything
+# else, or no changelog, leaves ctl_cmd.c's "unknown".
+# (the sed script sits in a variable: its parentheses would end $(shell).)
+VLTE_VERSION_SED := 1s/^[^(]*(\([0-9A-Za-z.+~:-]*\)).*/\1/p
+VLTE_PKG_VERSION := $(shell sed -n '$(VLTE_VERSION_SED)' '$(CURDIR)/debian/changelog' 2>/dev/null)
+VLTE_VERSION_DEF := $(if $(VLTE_PKG_VERSION),-DVLTE_VERSION='"$(VLTE_PKG_VERSION)"')
+src/ctl/ctl_cmd.o: override CPPFLAGS += $(VLTE_VERSION_DEF)
+src/ctl/ctl_cmd.o: $(wildcard $(CURDIR)/debian/changelog)
+
 # Install layout (overridable; Debian's dh sets DESTDIR).
 DESTDIR        ?=
 prefix         ?= /usr
@@ -51,7 +62,7 @@ confdir        := $(sysconfdir)/virtuallte
 IMS_SRC := $(wildcard src/ims_service/*.c) src/common/sms_address.c src/voice/voice_audio.c src/voice/usb_pcm.c
 
 TESTS := ims_ip_test ims_digest_test apn_context_test ue_rls_test mbim_ntb_test ue_nas_security_test ue_instance_config_test mbim_indications_test ue_nas_codec_test mbim_sms_store_test mbim_connect_test mbim_voice_test voice_audio_test ims_call_util_test ims_rpdata_test ims_sms_tracker_test ims_registration_test ims_media_test ue_radio_initial_test ims_shutdown_test ims_register_identity_test ims_sip_flow_test ims_call_flow_test ue_worker_test ue_autonomous_integration_test ep0_wakeup_test usb_worker_test pcap_writer_test usb_descriptors_test usb_dev_test usbip_engine_test usbip_server_test at_engine_test usb_pcm_test mbim_pin_test
-TESTS += mbim_core_queues_test instance_test ctl_port_test
+TESTS += mbim_core_queues_test instance_test ctl_port_test ctl_cmd_test
 
 # --- PJSIP detection -------------------------------------------------------
 # The IMS SIP engine (src/ims_service/ims_sip_engine.c) is built on PJSIP, so
@@ -165,6 +176,10 @@ tests/instance_test: tests/instance_test.c src/runtime/instance.c src/common/log
 
 tests/ctl_port_test: tests/ctl_port_test.c src/ctl/ctl_port.c src/ctl/ctl_port.h src/common/log.c
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(filter %.c,$^) -pthread $(LDLIBS)
+
+# ctl_cmd_test defines the ctl_port functions itself (fake transport).
+tests/ctl_cmd_test: tests/ctl_cmd_test.c src/ctl/ctl_cmd.c src/ctl/ctl_cmd.h src/at/at_engine.h src/common/log.c $(wildcard $(CURDIR)/debian/changelog)
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(VLTE_VERSION_DEF) -o $@ $(filter %.c,$^) $(LDLIBS)
 
 tests/ims_ip_test: tests/ims_ip_test.c src/ims_service/ims_ip.c
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $^ $(LDLIBS)

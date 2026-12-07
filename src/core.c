@@ -255,6 +255,11 @@ void core_abandon_deferred_commands(const char *reason)
     g_modem_state.connect_session_bound = false;
 }
 
+bool core_connect_pending(void)
+{
+    return g_core_ctx.connect_pending;
+}
+
 static uint64_t core_now_ms(void)
 {
     struct timespec ts;

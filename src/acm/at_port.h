@@ -12,7 +12,11 @@
 
 struct usb_dev;
 
+struct at_ops;
+
 int at_port_init(const struct ue_instance_config *cfg);
+/* The modem's operations (EP0 thread), shared with the control socket. */
+const struct at_ops *at_port_ops(void);
 void at_port_shutdown(void);
 
 /* ACM endpoint threads (usb_worker bodies; arg: struct usb_dev *). */

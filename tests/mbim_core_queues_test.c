@@ -920,6 +920,75 @@ static void test_voice_indications(void)
     assert(!state_bridge_voice_enabled());
 }
 
+/* state_bridge_generation(): one poll that sees a change bumps it by one;
+ * a poll that sees none leaves it. The engine thread runs, so a change of
+ * its own may land between two polls: "no change" is waited for. */
+static void test_state_generation(void)
+{
+    struct state_bridge *b = g_default_bridge;
+    uint32_t g0;
+    bool stable = false;
+
+    assert(state_bridge_poll() == 0);
+    for (int i = 0; i < 100 && !stable; i++) {
+        g0 = state_bridge_generation();
+        assert(state_bridge_poll() == 0);
+        stable = state_bridge_generation() == g0;
+    }
+    assert(stable);
+
+    pthread_mutex_lock(&b->engine_lock);
+    b->prev.radio_on = !b->prev.radio_on;
+    pthread_mutex_unlock(&b->engine_lock);
+    g0 = state_bridge_generation();
+    assert(state_bridge_poll() == 0);
+    assert(state_bridge_generation() == g0 + 1);
+
+    pthread_mutex_lock(&b->engine_lock);
+    b->prev_ims_registered = !b->prev_ims_registered;
+    pthread_mutex_unlock(&b->engine_lock);
+    g0 = state_bridge_generation();
+    assert(state_bridge_poll() == 0);
+    assert(state_bridge_generation() == g0 + 1);
+
+    pthread_mutex_lock(&b->engine_lock);
+    b->prev.ip.mtu ^= 1;
+    pthread_mutex_unlock(&b->engine_lock);
+    g0 = state_bridge_generation();
+    assert(state_bridge_poll() == 0);
+    assert(state_bridge_generation() == g0 + 1);
+
+    pthread_mutex_lock(&b->engine_lock);
+    b->prev.mm_last_assigned_guti[0] ^= 1;
+    pthread_mutex_unlock(&b->engine_lock);
+    g0 = state_bridge_generation();
+    assert(state_bridge_poll() == 0);
+    assert(state_bridge_generation() == g0 + 1);
+
+    pthread_mutex_lock(&b->engine_lock);
+    b->prev.active_dnn[0] ^= 1;
+    pthread_mutex_unlock(&b->engine_lock);
+    g0 = state_bridge_generation();
+    assert(state_bridge_poll() == 0);
+    assert(state_bridge_generation() == g0 + 1);
+
+    pthread_mutex_lock(&b->engine_lock);
+    b->prev.sm_establishment_attempt_id++;
+    pthread_mutex_unlock(&b->engine_lock);
+    g0 = state_bridge_generation();
+    assert(state_bridge_poll() == 0);
+    assert(state_bridge_generation() == g0 + 1);
+
+    /* Host data binding (EP0-owned): set, then cleared. */
+    g0 = state_bridge_generation();
+    g_modem_state.connect_session_bound = !g_modem_state.connect_session_bound;
+    assert(state_bridge_poll() == 0);
+    assert(state_bridge_generation() == g0 + 1);
+    g_modem_state.connect_session_bound = !g_modem_state.connect_session_bound;
+    assert(state_bridge_poll() == 0);
+    assert(state_bridge_generation() == g0 + 2);
+}
+
 int main(void)
 {
     modem_state_init_defaults(&g_modem_state);
@@ -929,6 +998,7 @@ int main(void)
             log_set_domain_level((enum log_domain)(1 << d), LOG_LVL_DEBUG);
     }
     assert(state_bridge_init_default() == 0);
+    test_state_generation();
     test_order_and_saturation();
     test_sms_when_queue_fills();
     test_sms_store_full();

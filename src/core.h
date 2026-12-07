@@ -31,5 +31,7 @@ void core_abandon_deferred_sms_send(const char *reason);
 /* The host session is gone: drop every deferred command (SMS_SEND and
  * CONNECT) and the host's CONNECT SessionId binding. */
 void core_abandon_deferred_commands(const char *reason);
+/* EP0 thread. A deferred MBIM CONNECT is waiting for its answer. */
+bool core_connect_pending(void);
 
 #endif

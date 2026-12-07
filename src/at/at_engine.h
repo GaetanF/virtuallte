@@ -42,6 +42,8 @@ struct at_modem_view {
     char sca[24];
 };
 
+struct ue_engine_snapshot;
+
 enum at_sms_result { AT_SMS_PENDING, AT_SMS_ACK, AT_SMS_ERROR, AT_SMS_TIMEOUT };
 
 /* Call states are those of +CLCC <stat> (ims_call_state), RELEASED = 6. */
@@ -79,6 +81,22 @@ struct at_ops {
     int (*voice_answer)(void *user, uint32_t id);
     int (*voice_hangup)(void *user, uint32_t id);
     size_t (*voice_list)(void *user, struct at_call *out, size_t max, uint32_t *gen);
+
+    /* Used by the control socket (src/ctl), never by the AT engine: a
+     * frontend that does not need them may leave them NULL. */
+    int (*voice_dtmf)(void *user, uint32_t id, char digit, unsigned ms);
+    int (*voice_mute)(void *user, bool mute);
+    int (*snapshot)(void *user, struct ue_engine_snapshot *out);
+    bool (*ims_registered)(void *user);
+    bool (*ims_enabled)(void *user);
+    bool (*voice_enabled)(void *user);
+    bool (*sms_enabled)(void *user);
+    bool (*host_data_busy)(void *user);     /* a deferred MBIM CONNECT is pending */
+    bool (*host_data_bound)(void *user);    /* the MBIM host bound the data session */
+    /* Bumped whenever a field of the radio, registration, data or ims
+     * status sections changes, host data binding included
+     * (state_bridge_generation()). */
+    uint32_t (*state_generation)(void *user);
 };
 
 struct at_config {
