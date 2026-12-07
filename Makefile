@@ -116,7 +116,7 @@ endif
 
 TEST_BINS := $(addprefix tests/,$(TESTS))
 
-.PHONY: all clean install check test check-tools check-daemon
+.PHONY: all clean install check test check-tools check-daemon check-instances
 
 # Guard runs before $(TARGET) so a missing PJSIP reports the reason instead of
 # a wall of "pjsip/pjsip_module.h: No such file" errors.
@@ -170,6 +170,7 @@ endif
 	@for t in $(TEST_BINS); do echo "RUN $$t"; ./$$t || exit 1; done
 	@$(MAKE) --no-print-directory check-tools
 	@$(MAKE) --no-print-directory check-daemon
+	@$(MAKE) --no-print-directory check-instances
 	@echo "All tests passed"
 
 # Tests of the daemon binary itself (A6 control socket collision). The
@@ -185,6 +186,19 @@ else
 check-daemon: $(TARGET)
 	@echo "RUN tests/ctl_daemon_test.sh"
 	@tests/ctl_daemon_test.sh ./$(TARGET)
+endif
+
+# Several real daemons driven by the vlte CLI (about 2 s).
+ifeq ($(UNAME_S),Darwin)
+check-instances:
+	@echo "SKIP tests/vlte_multi_instance_test.sh: the daemon does not build on $(UNAME_S) (needs <linux/usb/raw_gadget.h>)"
+else ifeq ($(HAVE_PJSIP),0)
+check-instances:
+	@echo "SKIP tests/vlte_multi_instance_test.sh: the daemon needs PJSIP (pkg-config libpjproject not found)"
+else
+check-instances: $(TARGET)
+	@echo "RUN tests/vlte_multi_instance_test.sh"
+	@tests/vlte_multi_instance_test.sh ./$(TARGET)
 endif
 
 # Golden tests of the Python tools (tools/vlte-voice, tools/vlte-audio).
