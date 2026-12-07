@@ -2,6 +2,9 @@ CC ?= gcc
 
 TARGET := virtuallte
 
+# The ctl_cmd.o rules below come before `all`: keep `make` building the daemon.
+.DEFAULT_GOAL := all
+
 SRC := \
 	$(wildcard src/acm/*.c) \
 	$(wildcard src/at/*.c) \
@@ -84,9 +87,10 @@ HAVE_PJSIP := $(shell pkg-config --exists libpjproject 2>/dev/null && echo 1 || 
 PJSIP_TESTS := ims_shutdown_test ims_register_identity_test ims_sip_flow_test ims_call_flow_test ims_media_test \
 	       ue_worker_test ue_autonomous_integration_test mbim_core_queues_test
 
+UNAME_S := $(shell uname -s)
+
 ifeq ($(HAVE_PJSIP),1)
 override CPPFLAGS += $(shell pkg-config --cflags libpjproject)
-UNAME_S := $(shell uname -s)
 ifeq ($(UNAME_S),Darwin)
 # Homebrew's pjproject is static: once PJMEDIA is linked it needs its
 # Libs.private (srtp, CoreAudio frameworks, OpenSSL). CoreFoundation (GUIDs)
@@ -112,7 +116,7 @@ endif
 
 TEST_BINS := $(addprefix tests/,$(TESTS))
 
-.PHONY: all clean install check test check-tools
+.PHONY: all clean install check test check-tools check-daemon
 
 # Guard runs before $(TARGET) so a missing PJSIP reports the reason instead of
 # a wall of "pjsip/pjsip_module.h: No such file" errors.
@@ -165,7 +169,23 @@ ifeq ($(HAVE_MBIM_GLIB),0)
 endif
 	@for t in $(TEST_BINS); do echo "RUN $$t"; ./$$t || exit 1; done
 	@$(MAKE) --no-print-directory check-tools
+	@$(MAKE) --no-print-directory check-daemon
 	@echo "All tests passed"
+
+# Tests of the daemon binary itself (A6 control socket collision). The
+# daemon is built first wherever it can be (Linux with PJSIP); elsewhere
+# this SKIPs with the reason.
+ifeq ($(UNAME_S),Darwin)
+check-daemon:
+	@echo "SKIP tests/ctl_daemon_test.sh: the daemon does not build on $(UNAME_S) (needs <linux/usb/raw_gadget.h>)"
+else ifeq ($(HAVE_PJSIP),0)
+check-daemon:
+	@echo "SKIP tests/ctl_daemon_test.sh: the daemon needs PJSIP (pkg-config libpjproject not found)"
+else
+check-daemon: $(TARGET)
+	@echo "RUN tests/ctl_daemon_test.sh"
+	@tests/ctl_daemon_test.sh ./$(TARGET)
+endif
 
 # Golden tests of the Python tools (tools/vlte-voice, tools/vlte-audio).
 check-tools:

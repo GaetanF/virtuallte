@@ -77,6 +77,12 @@ void ctl_cmd_exec(struct ctl_client *c, const char *id, const char *line, void *
  * publishes the events. */
 void ctl_cmd_tick(void);
 
+/* Daemon shutdown, before ctl_port_stop(): abandons the tracking of every
+ * deferred sms send (sms_cancel, WARN, no reply) and ends those requests
+ * with ctl_client_done(). Afterwards ctl_cmd_tick, ctl_cmd_exec and
+ * ctl_cmd_sms_stored do nothing until the next ctl_cmd_init(). */
+void ctl_cmd_shutdown(void);
+
 /* An MT message was stored at `index` (next to at_port_sms_stored). */
 void ctl_cmd_sms_stored(uint32_t index);
 

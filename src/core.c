@@ -12,6 +12,8 @@
 
 #include "core.h"
 #include "acm/at_port.h"
+#include "ctl/ctl_cmd.h"
+#include "ctl/ctl_port.h"
 #include "uac/uac_port.h"
 #include "common/utils.h"
 #include "mbim_frontend/mbim_connect.h"
@@ -1283,6 +1285,7 @@ static void core_store_incoming_sms(void)
         g_core_ctx.pending_sms_status[g_core_ctx.n_pending_sms_status++] = message_index;
         g_core_ctx.pending_sms_read_ind = true;
         at_port_sms_stored(message_index);
+        ctl_cmd_sms_stored(message_index);
     }
 }
 
@@ -1471,6 +1474,9 @@ static void core_ep0_tick(void *user)
     (void)user;
 
     at_port_tick(core_now_ms());
+    /* Control socket requests: executed here, on the EP0 thread (the
+     * control plane does not react to USB resets: the CLI is not the host). */
+    ctl_port_tick();
 
     /* Complete a deferred SMS_SEND once the RP layer answered or timed out. */
     if (g_core_ctx.sms_send_pending) {
@@ -1537,6 +1543,9 @@ static void core_ep0_tick(void *user)
     g_core_ctx.mbim_connect_activated = g_modem_state.connect_activated;
     g_core_ctx.mbim_connect_session_id = g_modem_state.connect_session_id;
     core_complete_deferred_connect();
+    /* After state_bridge_poll() and the deferred CONNECT: state events
+     * then describe this tick's state, not the previous one's. */
+    ctl_cmd_tick();
 
     bool pending_work = core_has_pending_mbim_work();
     if (pending_work && !g_pending_mbim_work_prev) {
@@ -2109,6 +2118,28 @@ static const struct usb_function_ops g_core_usb_ops = {
 const struct usb_function_ops *core_usb_function_ops(void)
 {
     return &g_core_usb_ops;
+}
+
+/*
+ * Wake function of the control socket (A1, A5 coordination point). It does
+ * nothing today, on purpose: the EP0 loop is already periodic (usb_dev_run's
+ * 10 ms fetch_event timeout on usbip, the 10 ms ep0_wakeup worker on
+ * raw-gadget), so control requests are executed within the 10 ms fetch
+ * timeout plus the tick time, without any new timer. It must NOT be usb_dev_interrupt(): that is the
+ * backends' stop primitive and aborts every endpoint transfer in flight
+ * with EINTR (truncated AT replies, lost downlink NTBs on usbip).
+ *
+ * When EP0 becomes event-driven (CPU-idle work), this hook must become a
+ * real EP0-only wake, callable from any thread and from the EP0 thread
+ * itself without blocking: ctl_port calls it after queueing requests, again
+ * after the per-tick cap and on ctl_client_done(), which is what keeps A1's
+ * guarantee once the periodic tick is gone. That wake must be latched: one
+ * raised while EP0 is inside the tick (the A1 self-re-wake, ctl_client_done)
+ * must make the next fetch_event return immediately instead of being lost.
+ */
+void core_wake_ep0(void *arg)
+{
+    (void)arg;
 }
 
 static void core_interrupt_usb(void *arg)

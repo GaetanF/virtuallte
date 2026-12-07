@@ -5,12 +5,15 @@
 #include <strings.h>
 #include <unistd.h>
 #include <errno.h>
+#include <limits.h>
 #include <signal.h>
 
 #include "common/log.h"
 #include "common/usb_worker.h"
 #include "core.h"
 #include "acm/at_port.h"
+#include "ctl/ctl_cmd.h"
+#include "ctl/ctl_port.h"
 #include "uac/uac_port.h"
 #include "state_bridge/state_bridge.h"
 #include "runtime/instance.h"
@@ -89,6 +92,36 @@ static void apply_logging_config(const struct ue_logging_config *lc)
 static void wake_usb(void *dev)
 {
     usb_dev_interrupt(dev);
+}
+
+/* The control socket <runtime>/<instance>/control.sock (mode 0660), served
+ * from the EP0 tick. Called with the instance lock held: ctl_port_start
+ * replaces a stale socket left by a killed daemon. 0 or -errno (logged). */
+static int start_control(const struct instance_runtime *rt, const char *config_path,
+                         const struct ue_instance_config *cfg)
+{
+    static char hello[8192];
+    char config_abs[PATH_MAX];
+    const char *audio = cfg->voice.enabled && cfg->voice.audio_socket[0]
+                        ? cfg->voice.audio_socket : NULL;
+    int rc = ctl_cmd_init(at_port_ops(), NULL, rt->name);
+
+    if (rc == 0) {
+        ctl_cmd_set_default_dnn(cfg->network.dnn);
+        /* Absolute, so a client knows the file whatever its cwd. */
+        if (config_path && realpath(config_path, config_abs))
+            config_path = config_abs;
+        rc = ctl_cmd_hello(hello, sizeof(hello), rt->name, config_path, audio);
+    }
+    if (rc >= 0)
+        rc = ctl_port_start(rt->control_path, 0660, hello, ctl_cmd_exec, NULL,
+                            core_wake_ep0, NULL);
+    if (rc < 0) {
+        LOG_ERR(CORE, "control socket %s: %s", rt->control_path, strerror(-rc));
+        return rc;
+    }
+    LOG_INF(CORE, "control socket %s", rt->control_path);
+    return 0;
 }
 
 int main(int argc, char **argv)
@@ -266,7 +299,10 @@ int main(int argc, char **argv)
     int started = 0;
     int rc = -1;
 
-    if (at_port_init(&cfg) == 0) {
+    int ctl_rc = 0;
+
+    if (at_port_init(&cfg) == 0 &&
+        (ctl_rc = start_control(&instance_rt, config_path, &cfg)) == 0) {
         for (; started < n_workers; started++) {
             if (usb_worker_start(&workers[started], bodies[started], dev) != 0)
                 break;
@@ -275,8 +311,14 @@ int main(int argc, char **argv)
     }
     if (started == n_workers)
         rc = core_run(dev);
-    else
+    else if (ctl_rc == 0)
         LOG_ERR(CORE, "failed to start the USB function threads");
+
+    /* The EP0 loop is over: end the deferred control requests, then close
+     * and unlink control.sock while the instance lock is still held. Both
+     * are no-ops when the control socket never started. */
+    ctl_cmd_shutdown();
+    ctl_port_stop();
 
     for (int i = 0; i < started; i++)
         usb_worker_request_stop(&workers[i]);

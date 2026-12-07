@@ -1201,12 +1201,17 @@ static void sms_pending_end(struct sms_pending *p)
 
 /* The client left: abandon the tracking (A3: an already submitted MESSAGE
  * is not recalled), no reply, release the client. */
-static void sms_pending_gone(struct sms_pending *p)
+static void sms_pending_abandon(struct sms_pending *p, const char *reason)
 {
     g.ops->sms_cancel(g.user, p->ref);
-    LOG_WRN(CORE, "sms ref=%u: client gone, tracking abandoned (already submitted: delivery not recalled)",
-            p->ref);
+    LOG_WRN(CORE, "sms ref=%u: %s, tracking abandoned (already submitted: delivery not recalled)",
+            p->ref, reason);
     sms_pending_end(p);
+}
+
+static void sms_pending_gone(struct sms_pending *p)
+{
+    sms_pending_abandon(p, "client gone");
 }
 
 static struct sms_pending *sms_slot(void)
@@ -1451,6 +1456,16 @@ void ctl_cmd_tick(void)
         sms_tick();
     if (listened())
         compare_generations();
+}
+
+void ctl_cmd_shutdown(void)
+{
+    if (!g.ops)
+        return;
+    for (size_t i = 0; i < SMS_PENDING_MAX; i++)
+        if (g.sms[i].c)
+            sms_pending_abandon(&g.sms[i], "shutdown");
+    g.ops = NULL;               /* tick, exec and sms_stored are inert now */
 }
 
 void ctl_cmd_sms_stored(uint32_t index)

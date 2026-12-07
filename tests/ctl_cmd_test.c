@@ -1150,6 +1150,38 @@ static void test_sms_cancel_is_tracking_only(void)
               "sms ref=42: client gone, tracking abandoned (already submitted: delivery not recalled)");
 }
 
+/* Shutdown abandons every pending send like a departed client (tracking
+ * only, no reply), releases the clients and leaves ctl_cmd inert. */
+static void test_shutdown_cancels_pending_sms(void)
+{
+    reset();
+    ctl_cmd_shutdown();                     /* nothing pending: no-op */
+    assert(m.cancel_calls == 0 && g_nwarn == 0);
+
+    reset();
+    m.cancel_calls = 0;
+    exec(0, "d1", "sms send 0611 hi");
+    exec(1, "d2", "sms send 0611 hi");
+    g_clients[2].subscribed = true;
+    ctl_cmd_shutdown();
+    assert(m.cancel_calls == 2 && m.cancel_ref == 42);
+    assert(g_clients[0].ndone == 1 && g_clients[1].ndone == 1);
+    assert(g_nlog == 0);
+    assert(g_nwarn == 2);
+    EXPECT_EQ(g_warn[0],
+              "sms ref=42: shutdown, tracking abandoned (already submitted: delivery not recalled)");
+    EXPECT_EQ(g_warn[1],
+              "sms ref=42: shutdown, tracking abandoned (already submitted: delivery not recalled)");
+
+    m.poll = AT_SMS_ACK;
+    m.state_gen++;
+    ctl_cmd_tick();
+    ctl_cmd_sms_stored(3);
+    ctl_cmd_shutdown();                     /* idempotent */
+    assert(g_nlog == 0 && m.cancel_calls == 2);
+    assert(g_clients[0].ndone == 1 && g_clients[1].ndone == 1);
+}
+
 static void test_sms_send_too_long(void)
 {
     char line[400] = "sms send 0611 ";
@@ -1361,6 +1393,7 @@ int main(void)
     test_sms_send_timeout();
     test_sms_send_client_gone_cancels();
     test_sms_cancel_is_tracking_only();
+    test_shutdown_cancels_pending_sms();
     test_sms_send_too_long();
     test_sms_send_non_bmp();
     test_sms_send_slots_full();
