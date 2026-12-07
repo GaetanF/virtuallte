@@ -56,8 +56,7 @@ struct core_runtime_context {
      * (last state the host was told, by query or indication). */
     struct mbim_subscriptions subs;
     struct mbim_srs_snapshot srs_ref;
-    bool srs_ref_valid;       /* set at MBIM OPEN: no baseline, no indication */
-    bool pending_srs_ind;
+    bool srs_ref_valid;       /* only between MBIM OPEN and CLOSE/session loss */
     uint32_t voice_gen_seen;
     bool sms_send_pending;
     uint32_t sms_send_tid;
@@ -313,6 +312,16 @@ static void core_complete_deferred_connect(void)
             expired ? " (deadline)" : "");
 }
 
+/* MBIM OPEN: a new host session starts with no subscribe list (everything
+ * allowed) and the current SIM state as the SRS baseline, so nothing is
+ * indicated right after OPEN. */
+static void core_mbim_open_srs_baseline(void)
+{
+    mbim_subscriptions_reset(&g_core_ctx.subs);
+    mbim_srs_snapshot_take(&g_core_ctx.srs_ref, &g_modem_state);
+    g_core_ctx.srs_ref_valid = true;
+}
+
 static void reset_mbim_standard_indication_state(void)
 {
     mbim_indications_reset(&g_core_ctx.mbim_ind_state);
@@ -320,10 +329,8 @@ static void reset_mbim_standard_indication_state(void)
     g_core_ctx.pending_sms_read_ind = false;
     g_core_ctx.n_pending_sms_status = 0;
     g_core_ctx.pending_voice_ind = false;
-    mbim_subscriptions_reset(&g_core_ctx.subs);
-    mbim_srs_snapshot_take(&g_core_ctx.srs_ref, &g_modem_state);
-    g_core_ctx.srs_ref_valid = true;
-    g_core_ctx.pending_srs_ind = false;
+    /* CLOSE / session lost: no SRS indication until the next OPEN. */
+    g_core_ctx.srs_ref_valid = false;
     core_abandon_deferred_commands("MBIM session reset");
     g_core_ctx.notif_pending = false;
     g_core_ctx.notif_armed = false;
@@ -655,7 +662,7 @@ static bool core_has_pending_mbim_work(void)
         (state_bridge_voice_enabled() &&
          state_bridge_voice_generation() != g_core_ctx.voice_gen_seen))
         return true;
-    if (g_core_ctx.pending_srs_ind || srs_changed())
+    if (srs_changed())
         return true;
     return false;
 }
@@ -1428,17 +1435,15 @@ static void drain_pending_indications(int fd)
     {
         struct mbim_srs_snapshot cur;
 
-        mbim_srs_snapshot_take(&cur, &g_modem_state);
-        if (srs_changed())
-            g_core_ctx.pending_srs_ind = true;
-        if (g_core_ctx.pending_srs_ind && !mbim_resp_queue_full()) {
+        /* Changed against the last announced state (an A->B->A while the
+         * queue is full emits nothing). */
+        if (srs_changed() && !mbim_resp_queue_full()) {
+            mbim_srs_snapshot_take(&cur, &g_modem_state);
             if (!mbim_subscriptions_allows(&g_core_ctx.subs, UUID_BASIC_CONNECT,
                                            MBIM_CID_SUBSCRIBER_READY_STATUS) ||
                 mbim_indications_emit_subscriber_ready_status(
-                    mbim_enqueue_indication_blob, &fd, &g_modem_state)) {
+                    mbim_enqueue_indication_blob, &fd, &g_modem_state))
                 g_core_ctx.srs_ref = cur;
-                g_core_ctx.pending_srs_ind = false;
-            }
         }
     }
 }
@@ -1937,6 +1942,7 @@ static void prepare_mbim_response(void)
         /* A new host session never inherits a deferred SMS from the previous
          * one (possible after a USB reset without a CLOSE). */
         core_abandon_deferred_commands("MBIM open");
+        core_mbim_open_srs_baseline();
         put_le32(&last_mbim_resp[0], MBIM_OPEN_DONE);
         put_le32(&last_mbim_resp[4], 16);
         put_le32(&last_mbim_resp[8], tid);
