@@ -6,6 +6,7 @@
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <unistd.h>
 #include "../src/voice/voice_audio.h"
 
@@ -29,19 +30,30 @@ int main(void)
         char dir[] = "/tmp/vlte-shutdown-XXXXXX";
         struct voice_audio_server *other;
         char sock[128], lock[136];
+        int probe = socket(AF_UNIX, SOCK_SEQPACKET, 0);
 
         assert(mkdtemp(dir));
         snprintf(sock, sizeof(sock), "%s/a.sock", dir);
         snprintf(lock, sizeof(lock), "%s.lock", sock);
-        if (voice_audio_server_start(sock, 0660, &other) == 0) {
+        if (probe < 0 && errno == EPROTONOSUPPORT) {
+            /* macOS: no AF_UNIX SOCK_SEQPACKET at all. */
+            printf("ims_shutdown_test: SKIP voice socket collision: AF_UNIX SOCK_SEQPACKET unavailable (%s)\n",
+                   strerror(errno));
+        } else {
+            int rc;
+
+            assert(probe >= 0);
+            close(probe);
+            rc = voice_audio_server_start(sock, 0660, &other);
+            if (rc != 0)
+                fprintf(stderr, "ims_shutdown_test: voice_audio_server_start: %s\n",
+                        strerror(-rc));
+            assert(rc == 0);
             cfg.voice.enabled = true;
             snprintf(cfg.voice.audio_socket, sizeof(cfg.voice.audio_socket), "%s", sock);
             assert(ims_service_init(&service, &cfg) == -EADDRINUSE);
             assert(service == NULL);
             voice_audio_server_stop(other);
-        } else {
-            printf("ims_shutdown_test: SKIP voice socket collision: cannot start a SOCK_SEQPACKET server here (%s)\n",
-                   strerror(errno));
         }
         unlink(lock);
         rmdir(dir);

@@ -174,6 +174,26 @@ static void test_audio_lock_released(void)
     lock_env_close(&e);
 }
 
+/* A symlink planted at <path>.lock is never followed (O_NOFOLLOW): the
+ * start fails before any socket, and nothing is created through it. Needs
+ * no SOCK_SEQPACKET. */
+static void test_audio_lock_symlink_refused(void)
+{
+    char dir[] = "/tmp/vlte-audio-ln-XXXXXX";
+    char path[96], lock[104], target[96];
+    struct voice_audio_server *srv = NULL;
+
+    assert(mkdtemp(dir));
+    snprintf(path, sizeof(path), "%s/a.sock", dir);
+    snprintf(lock, sizeof(lock), "%s.lock", path);
+    snprintf(target, sizeof(target), "%s/victim", dir);
+    assert(symlink(target, lock) == 0);
+    assert(voice_audio_server_start(path, 0660, &srv) < 0 && !srv);
+    assert(access(target, F_OK) != 0);
+    unlink(lock);
+    rmdir(dir);
+}
+
 static void test_server(void)
 {
     char dir[] = "/tmp/vlte-audio-XXXXXX";
@@ -287,6 +307,7 @@ static bool seqpacket_available(void)
 int main(void)
 {
     test_codec();
+    test_audio_lock_symlink_refused();
     if (seqpacket_available()) {
         test_server();
         test_audio_lock_same_path();

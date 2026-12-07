@@ -297,7 +297,7 @@ int voice_audio_server_start(const char *path, unsigned mode,
         rc = -ENAMETOOLONG;
         goto fail;
     }
-    srv->lock_fd = open(lockpath, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+    srv->lock_fd = open(lockpath, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
     if (srv->lock_fd < 0) {
         rc = -errno;
         goto fail;
