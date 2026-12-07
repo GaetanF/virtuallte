@@ -1,5 +1,8 @@
 /* USB device core: standard requests, endpoint lifecycle and the EP0 loop. */
 #include <assert.h>
+#include <pthread.h>
+#include <stdatomic.h>
+#include <time.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -245,6 +248,125 @@ static void test_loop_control_and_bus_events(bool keep_eps)
     usb_dev_destroy(dev);
 }
 
+
+static atomic_bool backoff_returned;
+
+/* Pokes until the back-off returned: a poke made before the back-off read
+ * the generation would otherwise be missed under load. */
+static void *interrupt_until_returned(void *arg)
+{
+    struct timespec ts = { 0, 10 * 1000000L };
+
+    while (!atomic_load(&backoff_returned)) {
+        nanosleep(&ts, NULL);
+        usb_dev_interrupt(arg);
+    }
+    return NULL;
+}
+
+/* ---- worker waits (usb_dev_wait_until, usb_dev_backoff) ---------------- */
+
+struct waiter {
+    struct usb_dev *dev;
+    atomic_bool stop;
+    atomic_int woke;          /* 1: endpoint up, 2: stopped */
+};
+
+static bool waiter_done(void *arg)
+{
+    struct waiter *w = arg;
+
+    return atomic_load(&w->stop) ||
+           usb_dev_ep(w->dev, USB_EP_MBIM_OUT) >= 0;
+}
+
+static void *waiter_main(void *arg)
+{
+    struct waiter *w = arg;
+
+    usb_dev_wait_until(w->dev, waiter_done, w);
+    atomic_store(&w->woke, atomic_load(&w->stop) ? 2 : 1);
+    return NULL;
+}
+
+static void sleep_ms(unsigned ms)
+{
+    struct timespec ts = { (time_t)(ms / 1000), (long)(ms % 1000) * 1000000L };
+    nanosleep(&ts, NULL);
+}
+
+static uint64_t now_ms(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
+}
+
+static void test_worker_waits(void)
+{
+    struct waiter w = { 0 };
+    pthread_t t;
+    unsigned delay = 0;
+    uint64_t t0;
+    struct usb_dev *dev = new_dev(0);
+
+    /* Woken by SET_CONFIGURATION (endpoints published), not by a timer. */
+    w.dev = dev;
+    atomic_init(&w.stop, false);
+    atomic_init(&w.woke, 0);
+    assert(pthread_create(&t, NULL, waiter_main, &w) == 0);
+    sleep_ms(50);
+    assert(atomic_load(&w.woke) == 0);
+    assert(std(dev, 0, USB_REQ_SET_CONFIGURATION, 1, 0, 0) == EP0_REPLY_REQ);
+    pthread_join(t, NULL);
+    assert(atomic_load(&w.woke) == 1);
+
+    /* Already true: returns at once. */
+    usb_dev_wait_until(dev, waiter_done, &w);
+
+    /* A stop flag raised before usb_dev_interrupt() is seen (the worker's
+     * stop wake): no lost wake-up. */
+    assert(std(dev, 0, USB_REQ_SET_CONFIGURATION, 0, 0, 0) == EP0_REPLY_REQ);
+    usb_dev_destroy(dev);
+    dev = new_dev(0);
+    w.dev = dev;
+    atomic_store(&w.stop, false);
+    atomic_store(&w.woke, 0);
+    assert(pthread_create(&t, NULL, waiter_main, &w) == 0);
+    sleep_ms(20);
+    atomic_store(&w.stop, true);
+    usb_dev_interrupt(dev);
+    pthread_join(t, NULL);
+    assert(atomic_load(&w.woke) == 2);
+
+    /* Back-off: 1, 2, 4 ms ... capped at 1 s. */
+    t0 = now_ms();
+    usb_dev_backoff(dev, &delay);
+    assert(delay == 2);
+    usb_dev_backoff(dev, &delay);
+    assert(delay == 4);
+    assert(now_ms() - t0 >= 3);
+    delay = 300;
+    usb_dev_backoff(dev, &delay);
+    assert(delay == 600);
+    usb_dev_backoff(dev, &delay);
+    assert(delay == USB_DEV_BACKOFF_MAX_MS);
+
+    /* ... cut short by a state change, which restarts the back-off. */
+    t0 = now_ms();
+    {
+        pthread_t poker;
+        atomic_store(&backoff_returned, false);
+        assert(pthread_create(&poker, NULL, interrupt_until_returned, dev) == 0);
+        usb_dev_backoff(dev, &delay);       /* 1000 ms unless woken */
+        atomic_store(&backoff_returned, true);
+        pthread_join(poker, NULL);
+    }
+    assert(now_ms() - t0 < 900);
+    assert(delay == 0);
+    usb_dev_destroy(dev);
+}
+
 int main(void)
 {
     test_configuration_and_endpoints();
@@ -252,6 +374,7 @@ int main(void)
     test_status_and_features();
     test_loop_control_and_bus_events(false);
     test_loop_control_and_bus_events(true);
+    test_worker_waits();
     printf("usb_dev_test: OK\n");
     return 0;
 }

@@ -7,6 +7,7 @@
 #include <string.h>
 
 #include "../common/log.h"
+#include "../common/mono_wait.h"
 
 #define USB_MAX_INTERFACES 16
 #define USB_EP_SLOTS 32
@@ -39,7 +40,23 @@ struct usb_dev {
 
     /* Read by worker threads. */
     atomic_int ep_handle[USB_EP_SLOTS];
+
+    /* Wakes the workers waiting for an endpoint or alternate-setting change
+     * (usb_dev_wait_until, usb_dev_backoff). state_gen counts the changes. */
+    pthread_mutex_t state_lock;
+    pthread_cond_t state_cond;
+    unsigned state_gen;
 };
+
+/* After any change a worker may wait for: the predicates are evaluated
+ * under state_lock, so a change made before this call is never missed. */
+static void notify_state(struct usb_dev *dev)
+{
+    pthread_mutex_lock(&dev->state_lock);
+    dev->state_gen++;
+    pthread_cond_broadcast(&dev->state_cond);
+    pthread_mutex_unlock(&dev->state_lock);
+}
 
 static int ep_slot(uint8_t address)
 {
@@ -94,6 +111,15 @@ struct usb_dev *usb_dev_create(struct usb_backend *backend,
     dev->user = user;
     for (int i = 0; i < USB_EP_SLOTS; i++)
         atomic_init(&dev->ep_handle[i], -1);
+    if (pthread_mutex_init(&dev->state_lock, NULL) != 0) {
+        free(dev);
+        return NULL;
+    }
+    if (mono_cond_init(&dev->state_cond) != 0) {
+        pthread_mutex_destroy(&dev->state_lock);
+        free(dev);
+        return NULL;
+    }
     parse_config(dev);
     return dev;
 }
@@ -104,6 +130,8 @@ void usb_dev_destroy(struct usb_dev *dev)
         return;
     dev->backend->ops->stop(dev->backend);
     dev->backend->ops->destroy(dev->backend);
+    pthread_cond_destroy(&dev->state_cond);
+    pthread_mutex_destroy(&dev->state_lock);
     free(dev);
 }
 
@@ -139,6 +167,45 @@ int usb_dev_ep_write(struct usb_dev *dev, int ep, const void *buf, uint32_t len,
 void usb_dev_interrupt(struct usb_dev *dev)
 {
     dev->backend->ops->interrupt(dev->backend);
+    notify_state(dev);
+}
+
+void usb_dev_wait_until(struct usb_dev *dev, bool (*done)(void *), void *arg)
+{
+    pthread_mutex_lock(&dev->state_lock);
+    while (!done(arg))
+        pthread_cond_wait(&dev->state_cond, &dev->state_lock);
+    pthread_mutex_unlock(&dev->state_lock);
+}
+
+void usb_dev_backoff(struct usb_dev *dev, unsigned *delay_ms)
+{
+    uint64_t deadline;
+    unsigned gen;
+
+    bool changed;
+
+    if (*delay_ms == 0)
+        *delay_ms = 1;
+    /* +1: mono_now_ms() truncates, the wait lasts at least *delay_ms. */
+    deadline = mono_now_ms() + *delay_ms + 1;
+    pthread_mutex_lock(&dev->state_lock);
+    gen = dev->state_gen;
+    while (gen == dev->state_gen &&
+           mono_cond_wait_until(&dev->state_cond, &dev->state_lock,
+                                deadline) != ETIMEDOUT)
+        ;
+    changed = gen != dev->state_gen;
+    pthread_mutex_unlock(&dev->state_lock);
+    if (changed) {
+        /* A new state (reconnect, configuration): retry promptly again. */
+        *delay_ms = 0;
+        return;
+    }
+    if (*delay_ms < USB_DEV_BACKOFF_MAX_MS)
+        *delay_ms *= 2;
+    if (*delay_ms > USB_DEV_BACKOFF_MAX_MS)
+        *delay_ms = USB_DEV_BACKOFF_MAX_MS;
 }
 
 uint8_t usb_dev_alt(const struct usb_dev *dev, uint8_t intf)
@@ -218,6 +285,7 @@ static int enable_endpoints(struct usb_dev *dev)
     for (i = 0; i < dev->ep_count; i++)
         atomic_store(&dev->ep_handle[ep_slot(dev->eps[i].address)], handles[i]);
     dev->eps_enabled = true;
+    notify_state(dev);
     LOG_INF(EP0, "USB endpoints enabled: %d", dev->ep_count);
     return 0;
 }
@@ -228,6 +296,7 @@ static void forget_endpoints(struct usb_dev *dev)
         atomic_store(&dev->ep_handle[i], -1);
     memset(dev->halted, 0, sizeof(dev->halted));
     dev->eps_enabled = false;
+    notify_state(dev);
 }
 
 static void set_configured(struct usb_dev *dev, uint8_t value)
@@ -238,6 +307,7 @@ static void set_configured(struct usb_dev *dev, uint8_t value)
     memset(dev->alt, 0, sizeof(dev->alt));
     if (was != (value != 0) && dev->ops->configured)
         dev->ops->configured(dev, value != 0, dev->user);
+    notify_state(dev);
 }
 
 static const struct usb_ep_info *find_ep(const struct usb_dev *dev, uint8_t address)
@@ -358,6 +428,7 @@ static enum ep0_result handle_standard(struct usb_dev *dev,
         dev->alt[intf] = alt;
         if (dev->ops->set_interface)
             dev->ops->set_interface(dev, intf, alt, dev->user);
+        notify_state(dev);
         io->length = 0;
         return EP0_REPLY_REQ;
     }
@@ -443,6 +514,7 @@ static void handle_bus_event(struct usb_dev *dev, enum usb_event_type type)
     }
     if (dev->ops->bus_event)
         dev->ops->bus_event(dev, type, dev->user);
+    notify_state(dev);
 }
 
 static void run_control(struct usb_dev *dev, const struct usb_event *ev)

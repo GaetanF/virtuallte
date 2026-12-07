@@ -78,6 +78,27 @@ int usb_dev_ep_write(struct usb_dev *dev, int ep, const void *buf, uint32_t len,
 /* Wake every blocked endpoint call (worker shutdown). */
 void usb_dev_interrupt(struct usb_dev *dev);
 
+/*
+ * Endpoint and alternate-setting changes, for function worker threads.
+ *
+ * usb_dev_wait_until() blocks until done(arg) holds. done() runs under the
+ * device's state lock, first at once, then again after every change of the
+ * endpoint handles, of the configuration or of an alternate setting (after
+ * the function's set_interface hook), after every bus event and after every
+ * usb_dev_interrupt(): a change made before it is never missed. A worker
+ * stopped by usb_worker_join() (whose wake calls usb_dev_interrupt()) is
+ * woken too, so done() must also be true once the worker must stop.
+ *
+ * usb_dev_backoff(): an endpoint worker's back-off after a failed transfer:
+ * waits *delay_ms (1 ms the first time) and doubles it, up to
+ * USB_DEV_BACKOFF_MAX_MS; one of the events above ends the wait early and
+ * starts the back-off over (*delay_ms = 0). Set *delay_ms back to 0 after a
+ * successful transfer.
+ */
+#define USB_DEV_BACKOFF_MAX_MS 1000u
+void usb_dev_wait_until(struct usb_dev *dev, bool (*done)(void *), void *arg);
+void usb_dev_backoff(struct usb_dev *dev, unsigned *delay_ms);
+
 /* From a setup handler: run the OUT data stage into io->data (io->length). */
 int usb_dev_ep0_read(struct usb_dev *dev, struct usb_ctrl_io *io);
 
