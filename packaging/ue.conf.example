@@ -103,7 +103,7 @@ auto_attach=false
 # session) as a libpcap file, for inspecting SIP/RTP with Wireshark/tcpdump.
 [pcap]
 enabled=false
-path=/var/log/virtuallte-ims.pcap
+path=/var/log/virtuallte/ue1-ims.pcap
 
 [logging]
 level=info

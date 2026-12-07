@@ -32,6 +32,14 @@ RestrictSUIDSGID=yes
 RestrictRealtime=yes
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
 LockPersonality=yes
+# Writable state under ProtectSystem=strict: /run/virtuallte/%i (control and
+# audio sockets) and /var/log/virtuallte (IMS pcap), both created by systemd.
+# A custom path outside these directories (audio_socket, [pcap] path) needs a
+# drop-in with ReadWritePaths=.
+RuntimeDirectory=virtuallte/%i
+RuntimeDirectoryMode=0755
+LogsDirectory=virtuallte
+LogsDirectoryMode=0750
 # Keep /dev/raw-gadget accessible (default DevicePolicy=auto); do not set
 # DevicePolicy=closed without an explicit DeviceAllow for it.
 
