@@ -124,6 +124,17 @@ static int start_control(const struct instance_runtime *rt, const char *config_p
     return 0;
 }
 
+#define NAME_RULE "1-32 characters among a-z 0-9 _ -, the first one a-z or 0-9 " \
+                  "([a-z0-9][a-z0-9_-]{0,31})"
+
+static int usage_instance(const char *argv0)
+{
+    fprintf(stderr, "usage: %s [--config FILE] [--instance NAME] "
+            "[UDC_DEVICE [UDC_DRIVER]]\n"
+            "  NAME: " NAME_RULE "\n", argv0);
+    return 2;
+}
+
 int main(int argc, char **argv)
 {
     sigset_t stop_signals;
@@ -162,13 +173,16 @@ int main(int argc, char **argv)
         }
 
         if (!strcmp(argv[i], "--instance")) {
-            if (i + 1 >= argc || !instance_name_valid(argv[i + 1])) {
-                fprintf(stderr, "usage: %s [--config FILE] [--instance NAME] "
-                        "[UDC_DEVICE [UDC_DRIVER]]\n"
-                        "  NAME: 1-32 characters among a-z 0-9 _ -\n", argv[0]);
-                return 2;
-            }
+            if (i + 1 >= argc || !instance_name_valid(argv[i + 1]))
+                return usage_instance(argv[0]);
             instance_arg = argv[++i];
+            continue;
+        }
+
+        if (!strncmp(argv[i], "--instance=", 11)) {
+            if (!instance_name_valid(argv[i] + 11))
+                return usage_instance(argv[0]);
+            instance_arg = argv[i] + 11;
             continue;
         }
 
@@ -204,24 +218,22 @@ int main(int argc, char **argv)
     struct instance_runtime instance_rt;
     char instance_name[INSTANCE_NAME_MAX + 1];
     int exit_code = 1;
-    int irc = 0;
-    if (instance_arg)
+    int irc;
+    if (instance_arg) {
         snprintf(instance_name, sizeof(instance_name), "%s", instance_arg);
-    else
-        irc = instance_name_from_config(config_path, instance_name,
-                                        sizeof(instance_name));
-    if (irc == 0)
-        irc = instance_runtime_open(instance_name, &instance_rt);
+    } else if (instance_name_from_config(config_path, instance_name,
+                                         sizeof(instance_name)) < 0) {
+        /* A usage error, as an invalid --instance: exit 2. */
+        const char *base = config_path ? strrchr(config_path, '/') : NULL;
+        base = base ? base + 1 : config_path;
+        LOG_ERR(CORE, "config file name '%s' gives an invalid instance name "
+                "(" NAME_RULE "); use --instance NAME", base ? base : "(none)");
+        return 2;
+    }
+    irc = instance_runtime_open(instance_name, &instance_rt);
     if (irc < 0) {
         if (irc == -EADDRINUSE)
             LOG_ERR(CORE, "instance %s already running", instance_name);
-        else if (irc == -EINVAL) {
-            const char *base = config_path ? strrchr(config_path, '/') : NULL;
-            base = base ? base + 1 : config_path;
-            LOG_ERR(CORE, "config file name '%s' gives an invalid instance name "
-                    "(allowed: a-z 0-9 _ -, 1-32 chars, starting with a-z or 0-9); "
-                    "use --instance NAME", base ? base : "(none)");
-        }
         else
             LOG_ERR(CORE, "instance %s: runtime directory unusable: %s",
                     instance_name, strerror(-irc));

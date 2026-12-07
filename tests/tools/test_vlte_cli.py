@@ -243,6 +243,16 @@ class Selection(CliTest):
         self.assertIn("no instance", err)
         out, err, rc = self.vlte("-i", "nope", "status")
         self.assertEqual(rc, 3)
+        self.assertIn("no instance is running", err)
+
+    def test_unknown_name_lists_the_running_ones(self):
+        a = self.server("ue1")
+        b = self.server("ue2")
+        out, err, rc = self.vlte("-i", "nope", "status")
+        self.assertEqual((out, rc), ("", 3))
+        self.assertIn("no instance nope; running:", err)
+        self.assertIn(a.path, err)
+        self.assertIn(b.path, err)
 
     def test_invalid_name_is_usage_error(self):
         self.server("ue1")
@@ -539,6 +549,21 @@ class Streaming(CliTest):
             srv.push(ev1)
             self.assertEqual(client.poll(2.0), [ev1])
 
+    def test_client_poll_keeps_a_malformed_line_error(self):
+        """A bad line after an event, in one burst: the event comes out,
+        the error is raised by the next poll() and pending() tells."""
+        srv = self.server("ue1")
+        ev1 = {"event": "sms", "seq": 1, "data": {"index": 1}}
+        with ctl.Client(srv.path, timeout=2.0) as client:
+            client.subscribe()
+            srv.push(ev1, "[1]")                # valid JSON, not an object
+            self.assertEqual(client.poll(2.0), [ev1])
+            self.assertTrue(client.pending())
+            with self.assertRaisesRegex(ctl.Unreachable, "malformed"):
+                client.poll(0)
+            self.assertFalse(client.pending())
+            self.assertEqual(client.poll(0), [])  # the connection lives on
+
     def test_shell_prints_a_burst_without_more_input(self):
         """Two events in one send(), stdin open and silent: both print."""
         ev1 = {"event": "sms", "seq": 1, "data": {"index": 1}}
@@ -548,21 +573,25 @@ class Streaming(CliTest):
             [sys.executable, TOOL, "-i", "ue1", "shell"], stdin=subprocess.PIPE,
             stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         try:
-            out = read_until(proc.stdout.fileno(), b"no calls\n", 5.0)
-            self.assertTrue(out.endswith(b"no calls\n"), out)
+            first = read_until(proc.stdout.fileno(), b"no calls\n", 5.0)
             deadline = time.monotonic() + 5.0
             while "subscribe" not in srv.requests and time.monotonic() < deadline:
                 time.sleep(0.01)
             srv.push(ev1, ev2)
             out = read_until(proc.stdout.fileno(), b"index 2\n", 3.0)
-            self.assertEqual(norm_time(out.decode()),
-                             "HH:MM:SS sms received, index 1\n"
-                             "HH:MM:SS sms received, index 2\n")
-        finally:
             proc.stdin.close()
-            self.assertEqual(proc.wait(5), 0)
-            proc.stdout.close()
-            proc.stderr.close()
+            rc = proc.wait(5)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+            for f in (proc.stdin, proc.stdout, proc.stderr):
+                f.close()
+        self.assertTrue(first.endswith(b"no calls\n"), first)
+        self.assertEqual(norm_time(out.decode()),
+                         "HH:MM:SS sms received, index 1\n"
+                         "HH:MM:SS sms received, index 2\n")
+        self.assertEqual(rc, 0)
 
     @unittest.skipUnless(HAVE_PTY, "no pty/termios here")
     def test_tty_shell_restores_terminal_on_daemon_eof(self):

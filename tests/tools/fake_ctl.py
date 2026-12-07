@@ -149,8 +149,10 @@ class FakeServer:
         return True
 
     def push(self, *objs):
-        """Events to every subscribed connection, all in one send()."""
-        raw = "\n".join(json.dumps(o) for o in objs)
+        """Events to every subscribed connection, all in one send(); a str
+        is sent as is (a raw line)."""
+        raw = "\n".join(o if isinstance(o, str) else json.dumps(o)
+                        for o in objs)
         with self._lock:
             subs = [c for c in self.conns if c[1]]
         for c in subs:

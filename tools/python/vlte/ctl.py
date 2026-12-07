@@ -279,6 +279,7 @@ class Client:
         self.timeout = timeout
         self.subscribed = False
         self.queue = []
+        self._error = None              # Unreachable met by poll()'s drain
         self._id = 0
         try:
             self.sock = _connect(path, timeout)
@@ -384,7 +385,11 @@ class Client:
     def poll(self, timeout=0.0):
         """Every event available: waits up to `timeout` for the first one,
         then takes all those already received (a burst comes out whole).
-        May be []; Unreachable on EOF with nothing left."""
+        May be []; Unreachable on EOF with nothing left. An error met after
+        some events (EOF, malformed line) is raised by the next call."""
+        if self._error is not None:
+            err, self._error = self._error, None
+            raise err
         deadline = time.monotonic() + timeout
         while not self.queue:
             obj = self.reader.read(deadline)
@@ -394,17 +399,23 @@ class Client:
         while True:
             try:
                 obj = self.reader.read(time.monotonic())
-            except Unreachable:
-                break               # EOF: reported by the next call
+            except Unreachable as e:
+                self._error = e     # reported by the next call
+                break
             if obj is None:
                 break
             self._keep(obj)
         out, self.queue = self.queue, []
+        if not out and self._error is not None:
+            err, self._error = self._error, None
+            raise err
         return out
 
     def pending(self):
-        """Something is already buffered (select() would not tell)."""
-        return bool(self.queue) or self.reader.pending()
+        """Something is already buffered (select() would not tell), or an
+        error is waiting for the next poll()."""
+        return (bool(self.queue) or self.reader.pending() or
+                self._error is not None)
 
     def events(self, timeout=None):
         """Yield events until EOF (returns) or `timeout` seconds elapse

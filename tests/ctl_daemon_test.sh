@@ -10,7 +10,9 @@
 #       (systemd removes /run/virtuallte/<i> when a unit stops): a second
 #       daemon is still refused. The first one has lost its control.sock
 #       (unreachable until restarted): accepted, the invariant is "never
-#       two daemons with one name".
+#       two daemons with one name";
+#   (d) --instance=NAME is honoured; an invalid name, from --instance=NAME
+#       or from the config file name, exits 2.
 # Usage: tests/ctl_daemon_test.sh ./virtuallte
 set -eu
 
@@ -190,5 +192,24 @@ grep -q "already running" "$TMP/e.log" || fail "daemon E was not refused by the 
 kill -0 "$D" 2>/dev/null || fail "daemon D died"
 kill -TERM "$D"
 wait_exit "$D"
+
+# --- (d) --instance=NAME; invalid names exit 2 ---------------------------
+"$DAEMON" --config "$CONF" --instance=ue9 > "$TMP/f.log" 2>&1 &
+F=$!
+PIDS="$PIDS $F"
+SOCK="$VLTE_RUNTIME_DIR/ue9/control.sock"
+HELLO=$(ctl wait) || fail "--instance=ue9 never served $SOCK"
+[ "$(field "$HELLO" instance)" = ue9 ] || fail "--instance=ue9 hello: $HELLO"
+kill -TERM "$F"
+wait_exit "$F"
+"$DAEMON" --config "$CONF" --instance=UE9 > "$TMP/g.log" 2>&1 &
+wait_exit $!
+[ "$STATUS" = 2 ] || fail "--instance=UE9 exit status $STATUS, want 2"
+grep -q "first one a-z or 0-9" "$TMP/g.log" || fail "--instance=UE9: no usage"
+cp "$CONF" "$TMP/Bad.conf"
+"$DAEMON" --config "$TMP/Bad.conf" > "$TMP/h.log" 2>&1 &
+wait_exit $!
+[ "$STATUS" = 2 ] || fail "Bad.conf exit status $STATUS, want 2"
+grep -q "invalid instance name" "$TMP/h.log" || fail "Bad.conf: no message"
 
 echo "ctl_daemon_test: test_control_socket_collision passed"

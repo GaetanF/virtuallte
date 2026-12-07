@@ -745,7 +745,12 @@ def run(parser, args, extra):
         print("usage error: invalid instance name %r (want "
               "[a-z0-9][a-z0-9_-]{0,31})" % name, file=sys.stderr)
         return 2
-    inst = ctl.select(ctl.discover(name=name), args.instance, env)
+    found = ctl.discover(name=name)
+    if name is not None and not found:
+        # Unknown name: the message lists the running ones, so probe them
+        # all (only on this error path).
+        found = ctl.discover()
+    inst = ctl.select(found, args.instance, env)
     with ctl.Client(inst.path, args.timeout) as client:
         if args.cmd == "audio":
             return run_audio(client, extra)
