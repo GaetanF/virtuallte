@@ -104,6 +104,37 @@ int main(void)
     assert(run(&st, MBIM_CID_HOME_PROVIDER, 0, NULL, 0) == MBIM_STATUS_SIM_NOT_INSERTED);
     assert(rlen == 48);
 
+    /* SUBSCRIBER_READY_STATUS: MSISDN in TelephoneNumbersRefList. */
+    st.sim_ready = true;
+    snprintf(st.identity.imsi, sizeof(st.identity.imsi), "208900000000001");
+    snprintf(st.identity.iccid, sizeof(st.identity.iccid), "8933000000000000001");
+    st.identity.msisdn[0] = 0;
+    assert(run(&st, MBIM_CID_SUBSCRIBER_READY_STATUS, 0, NULL, 0) == MBIM_STATUS_SUCCESS);
+    assert(rd32(resp + 48 + 24) == 0);
+    assert(rd32(resp + 48 + 4) == 32);   /* IMSI right after 32 fixed bytes */
+    ib_str(4, s, sizeof(s));
+    assert(strcmp(s, "208900000000001") == 0);
+    ib_str(12, s, sizeof(s));
+    assert(strcmp(s, "8933000000000000001") == 0);
+
+    snprintf(st.identity.msisdn, sizeof(st.identity.msisdn), "+33612345678");
+    assert(run(&st, MBIM_CID_SUBSCRIBER_READY_STATUS, 0, NULL, 0) == MBIM_STATUS_SUCCESS);
+    assert(rd32(resp + 48 + 24) == 1);
+    assert(rd32(resp + 48 + 4) == 36);   /* strings after the 1-entry ref list */
+    ib_str(4, s, sizeof(s));
+    assert(strcmp(s, "208900000000001") == 0);
+    ib_str(12, s, sizeof(s));
+    assert(strcmp(s, "8933000000000000001") == 0);
+    assert(rd32(resp + 48 + 32) == 24 && "ref list size is 12 chars UTF-16");
+    ib_str(28, s, sizeof(s));
+    assert(strcmp(s, "+33612345678") == 0);
+    assert(rd32(resp + 48 + 28) % 4 == 0 && rd32(resp + 48 + 28) >= 36);
+
+    st.sim_ready = false;
+    assert(run(&st, MBIM_CID_SUBSCRIBER_READY_STATUS, 0, NULL, 0) == MBIM_STATUS_SUCCESS);
+    assert(rd32(resp + 48 + 24) == 0);
+    assert(rlen == 48 + 32);
+
     printf("mbim_sim_identity_test: OK\n");
     return 0;
 }
