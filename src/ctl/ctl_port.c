@@ -7,7 +7,7 @@
  *     open client; no timer, no periodic wakeup.
  *   EP0 thread: ctl_port_tick(), ctl_client_reply(), ctl_client_defer(),
  *     ctl_client_done(), ctl_client_gone(), ctl_client_subscribe(),
- *     ctl_port_broadcast(). Never blocks, never touches a socket. Its only
+ *     ctl_port_broadcast(), ctl_port_subscribers(). Never blocks, never touches a socket. Its only
  *     syscall is a 1-byte non-blocking write to the self-pipe (EAGAIN
  *     ignored), always made with no mutex held, plus the wake callback.
  *
@@ -143,6 +143,7 @@ static bool g_running;
 static atomic_bool g_started;   /* EP0-side calls are no-ops when false */
 static atomic_bool g_stop;
 static atomic_bool g_poked;     /* a byte is (about to be) in the pipe */
+static atomic_uint g_subscribers; /* subscribed, not gone; written under g_lock */
 static int g_listen_fd = -1;
 static int g_pipe[2] = { -1, -1 };
 static pthread_t g_thread;
@@ -203,6 +204,8 @@ static void mark_gone_locked(struct ctl_client *c, bool overflow)
     if (!atomic_load(&c->gone)) {
         c->overflow = overflow;
         atomic_store(&c->gone, true);
+        if (c->subscribed)
+            atomic_fetch_sub(&g_subscribers, 1);
     }
     purge_queued_locked(c);
 }
@@ -351,8 +354,15 @@ void ctl_client_subscribe(struct ctl_client *c)
     if (!atomic_load(&g_started) || !c)
         return;
     pthread_mutex_lock(&g_lock);
+    if (!c->subscribed && !atomic_load(&c->gone))
+        atomic_fetch_add(&g_subscribers, 1);
     c->subscribed = true;
     pthread_mutex_unlock(&g_lock);
+}
+
+unsigned ctl_port_subscribers(void)
+{
+    return atomic_load(&g_subscribers);
 }
 
 void ctl_port_broadcast(const char *json_line)
@@ -982,6 +992,7 @@ void ctl_port_stop(void)
     poke_io();
     pthread_join(g_thread, NULL);
     atomic_store(&g_started, false);
+    atomic_store(&g_subscribers, 0);
 
     while (g_clients) {
         struct ctl_client *c = g_clients;

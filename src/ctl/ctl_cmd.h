@@ -19,10 +19,29 @@
  * seq, then subscribes the client; all in one EP0 step. A subscriber thus
  * receives exactly the events with a seq above its snapshot's.
  *
- * seq counts the events published since the first subscription: until a
- * client has subscribed, a detected change only moves the reference
- * generations (nobody could receive the event), so a daemon's first
- * subscriber gets seq 0.
+ * seq counts the events published while at least one client was
+ * subscribed (ctl_port_subscribers()): with no current subscriber a
+ * detected change only moves the reference generations (nobody could
+ * receive the event) and ctl_cmd_tick does no event work at all.
+ *
+ * Actions (one reply each; a result is always an object, {} when there is
+ * nothing to report), following the concurrency table of the plan:
+ *   radio on|off             {}
+ *   data connect [DNN]       {"dnn":D} or {"dnn":D,"already":true}; busy
+ *                            while a change or an MBIM CONNECT is pending
+ *                            or when active on another DNN
+ *   data disconnect [force]  {} or {"already":true}; owned when the MBIM
+ *                            host bound the session (CLI-only rule)
+ *   voice list|dial|answer|hangup|dtmf|mute
+ *                            {"calls":[...]}, {"id":N}, {}; IMS errnos as
+ *                            busy/not_registered/not_supported/not_found
+ *   sms list|read|delete     {"messages":[{index,unread,from,time}]},
+ *                            {index,unread,from,time,text}, {}
+ *   sms send NUM TEXT        deferred; {"mr":N} once sms_poll acknowledges,
+ *                            timeout after 45 s (tracking abandoned: the
+ *                            message may still be delivered). A client
+ *                            gone meanwhile: sms_cancel, WARN, no reply.
+ * voice and sms answer not_supported when the feature is disabled.
  */
 #ifndef CTL_CMD_H
 #define CTL_CMD_H
@@ -43,10 +62,19 @@ struct ctl_client;
  * the reference: nothing is reported for the state at init. 0 or -EINVAL. */
 int ctl_cmd_init(const struct at_ops *ops, void *user, const char *instance);
 
+/* The DNN `data connect` uses when none is given (the configuration's
+ * network.dnn, as AT's default context). Kept across ctl_cmd_init(). */
+void ctl_cmd_set_default_dnn(const char *dnn);
+
+/* Test-only: the monotonic clock (milliseconds) of the deferred commands. */
+void ctl_cmd_set_clock(uint64_t (*now)(void));
+
 /* The ctl_exec_fn given to ctl_port_start(). */
 void ctl_cmd_exec(struct ctl_client *c, const char *id, const char *line, void *user);
 
-/* EP0 tick: compares the generations and publishes the events. */
+/* EP0 tick: completes the deferred sms sends (only while one exists) and,
+ * only while a client is subscribed, compares the generations and
+ * publishes the events. */
 void ctl_cmd_tick(void);
 
 /* An MT message was stored at `index` (next to at_port_sms_stored). */

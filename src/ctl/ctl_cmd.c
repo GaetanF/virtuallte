@@ -5,11 +5,14 @@
 #include <stdbool.h>
 #include <stdio.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "ctl_port.h"
 #include "../at/at_engine.h"
+#include "../at/sms_codec.h"
 #include "../common/log.h"
+#include "../common/sms_address.h"
 #include "../ims_service/ims_call.h"
 #include "../ue_engine/ue_types.h"
 
@@ -39,15 +42,53 @@ _Static_assert(6 * STRING_BYTES + JSON_FIXED_MAX <= CTL_CMD_JSON_MAX,
 _Static_assert(CTL_CMD_JSON_MAX < CTL_OUT_MAX,
                "a JSON line (plus its newline) must fit a client's output buffer");
 
+#define CMGS_TIMEOUT_MS 45000    /* deferred sms send, as AT +CMGS */
+#define SMS_PENDING_MAX CTL_CLIENTS_MAX   /* one deferred request per client */
+#define SMS_LIST_MAX 32         /* the store holds 8 (MBIM_SMS_STORE_MAX) */
+#define DTMF_MS_DEFAULT 100
+#define DTMF_MS_MAX 10000
+
+/* sms list: one entry is {"index":N,"unread":B,"from":S,"time":S}, the two
+ * strings bounded by struct sms_deliver, 6 output bytes per byte at worst. */
+#define SMS_ENTRY_MAX                                                         \
+    (96 + 6 * (sizeof(((struct sms_deliver *)0)->oa) +                        \
+               sizeof(((struct sms_deliver *)0)->scts)))
+_Static_assert(SMS_LIST_MAX * SMS_ENTRY_MAX + 256 <= CTL_CMD_JSON_MAX,
+               "worst-case sms list does not fit CTL_CMD_JSON_MAX");
+
+/* A deferred `sms send`: answered from ctl_cmd_tick(). */
+struct sms_pending {
+    struct ctl_client *c;       /* NULL: free slot */
+    char id[CTL_ID_MAX + 1];
+    uint32_t ref;               /* tracker reference (sms_poll / sms_cancel) */
+    uint8_t mr;                 /* TP-MR of the submitted TPDU */
+    uint64_t deadline;
+};
+
 static struct {
     const struct at_ops *ops;
     void *user;
     char instance[INSTANCE_MAX];
     uint32_t seq;               /* last published event */
-    bool subscribed_ever;       /* seq only counts from the first subscribe */
     uint32_t state_gen;         /* reference generations */
     uint32_t calls_gen;
+    uint8_t text_mr;            /* last TP-MR, as AT's text mode */
+    unsigned nsms;              /* used slots in sms[] */
+    struct sms_pending sms[SMS_PENDING_MAX];
 } g;
+
+/* Kept across ctl_cmd_init(). */
+static char g_default_dnn[VIEW_SIZE(data_apn)];
+
+static uint64_t monotonic_ms(void)
+{
+    struct timespec ts;
+
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
+}
+
+static uint64_t (*g_now)(void) = monotonic_ms;
 
 /* ---- JSON writer ---------------------------------------------------------
  * Appends to a fixed buffer; an overflow is sticky and the line is then
@@ -529,20 +570,26 @@ static uint32_t calls_generation(void)
     return gen;
 }
 
-/* Publishes what changed since the reference generations. Before the first
- * subscription nobody can receive an event: only the references move. */
+static bool listened(void)
+{
+    return ctl_port_subscribers() > 0;
+}
+
+/* Publishes what changed since the reference generations. With no current
+ * subscriber nobody can receive an event: only the references move (and
+ * no seq is consumed). */
 static void compare_generations(void)
 {
     uint32_t sg = state_generation(), cg = calls_generation();
 
     if (sg != g.state_gen) {
         g.state_gen = sg;
-        if (g.subscribed_ever)
+        if (listened())
             publish("state", SEC_STATE);
     }
     if (cg != g.calls_gen) {
         g.calls_gen = cg;
-        if (g.subscribed_ever)
+        if (listened())
             publish("calls", 0);
     }
 }
@@ -567,11 +614,769 @@ static void cmd_status(struct ctl_client *c, const char *id, bool subscribe)
         reply_error(c, id, "failure", "status too large");
         return;
     }
-    if (ctl_client_reply(c, buf) == 0 && subscribe) {
+    if (ctl_client_reply(c, buf) == 0 && subscribe)
         ctl_client_subscribe(c);
-        g.subscribed_ever = true;
+}
+
+/* ---- action commands -------------------------------------------------------
+ * Every action answers exactly one line: a result object ({} when there is
+ * nothing to report) or an error. User input never reaches an error
+ * message; results echo it only through the escaping JSON writer. */
+
+#define ARGS_MAX 4
+
+/* Splits a copy of args on single spaces. Word count, or -1 when there are
+ * more than max words or an empty one (two spaces, a trailing space). */
+static int split_args(const char *args, char *buf, size_t cap, char **w, int max)
+{
+    int n = 0;
+    char *p;
+
+    if (snprintf(buf, cap, "%s", args) >= (int)cap)
+        return -1;
+    if (!buf[0])
+        return 0;
+    for (p = buf;; ) {
+        char *sp = strchr(p, ' ');
+
+        if (n == max)
+            return -1;
+        w[n++] = p;
+        if (!sp)
+            break;
+        *sp = '\0';
+        p = sp + 1;
+    }
+    for (int i = 0; i < n; i++)
+        if (!w[i][0])
+            return -1;
+    return n;
+}
+
+/* Decimal, no sign, no leading space, at most UINT32_MAX. */
+static bool parse_u32(const char *s, uint32_t *out)
+{
+    uint64_t v = 0;
+
+    if (!*s)
+        return false;
+    for (; *s; s++) {
+        if (*s < '0' || *s > '9')
+            return false;
+        v = v * 10 + (uint64_t)(*s - '0');
+        if (v > UINT32_MAX)
+            return false;
+    }
+    *out = (uint32_t)v;
+    return true;
+}
+
+static void reply_invalid(struct ctl_client *c, const char *id, const char *what)
+{
+    reply_error(c, id, "invalid", what);
+}
+
+/* A negative errno of the state_bridge / IMS service, as the concurrency
+ * table maps it. */
+static void reply_errno(struct ctl_client *c, const char *id, int rc)
+{
+    const char *code, *msg;
+
+    switch (rc) {
+    case -EBUSY: code = "busy"; msg = "busy"; break;
+    case -ENOSPC: code = "busy"; msg = "no free slot, try again"; break;
+    case -EAGAIN: code = "not_registered"; msg = "IMS is not registered"; break;
+    case -ENOTSUP: code = "not_supported"; msg = "not supported"; break;
+    case -ENODEV: code = "not_supported"; msg = "not available"; break;
+    case -ENOENT: code = "not_found"; msg = "no such call"; break;
+    case -EINVAL: code = "invalid"; msg = "rejected in the current state"; break;
+    case -EMSGSIZE: code = "invalid"; msg = "message too large"; break;
+    default: code = "failure"; msg = "operation failed"; break;
+    }
+    reply_error(c, id, code, msg);
+}
+
+/* Sends a result built with result_begin(); a reply that does not fit
+ * still answers (failure), so the client never waits forever. */
+static void reply_result(struct ctl_client *c, const char *id, struct jw *w)
+{
+    result_end(w);
+    if (w->over) {
+        LOG_ERR(CORE, "ctl: reply exceeds %d bytes", CTL_CMD_JSON_MAX);
+        reply_error(c, id, "failure", "reply too large");
+        return;
+    }
+    (void)ctl_client_reply(c, w->b);
+}
+
+static void reply_ok(struct ctl_client *c, const char *id)
+{
+    char buf[128];
+    struct jw w;
+
+    result_begin(&w, buf, sizeof(buf), id);
+    reply_result(c, id, &w);
+}
+
+static void reply_ok_u32(struct ctl_client *c, const char *id, const char *k, uint32_t v)
+{
+    char buf[128];
+    struct jw w;
+
+    result_begin(&w, buf, sizeof(buf), id);
+    jw_kuint(&w, k, v);
+    reply_result(c, id, &w);
+}
+
+static bool on_off(const char *s, bool *on)
+{
+    if (!strcmp(s, "on"))
+        *on = true;
+    else if (!strcmp(s, "off"))
+        *on = false;
+    else
+        return false;
+    return true;
+}
+
+/* radio on|off: idempotent, the last write wins. */
+static void cmd_radio(struct ctl_client *c, const char *id, const char *args)
+{
+    char buf[CTL_LINE_MAX], *w[ARGS_MAX];
+    bool on;
+    int rc;
+
+    if (split_args(args, buf, sizeof(buf), w, 1) != 1 || !on_off(w[0], &on)) {
+        reply_invalid(c, id, "usage: radio on|off");
+        return;
+    }
+    if (!g.ops->set_radio) {
+        reply_error(c, id, "not_supported", "not supported");
+        return;
+    }
+    rc = g.ops->set_radio(g.user, on);
+    if (rc < 0)
+        reply_errno(c, id, rc);
+    else
+        reply_ok(c, id);
+}
+
+/* A DNN as TS 23.003 labels allow (plus '_'), shorter than the view's. */
+static bool dnn_valid(const char *s)
+{
+    size_t n = strlen(s);
+
+    if (n == 0 || n >= sizeof(g_default_dnn))
+        return false;
+    for (; *s; s++)
+        if (!((*s >= 'a' && *s <= 'z') || (*s >= 'A' && *s <= 'Z') ||
+              (*s >= '0' && *s <= '9') || *s == '.' || *s == '-' || *s == '_'))
+            return false;
+    return true;
+}
+
+static void data_connect(struct ctl_client *c, const char *id, char **w, int n)
+{
+    struct at_modem_view v;
+    const char *dnn = n > 1 ? w[1] : g_default_dnn;
+    char buf[256];
+    struct jw jw;
+    int rc;
+
+    if (n > 2 || (n > 1 && !dnn_valid(w[1]))) {
+        reply_invalid(c, id, "usage: data connect [DNN]");
+        return;
+    }
+    g.ops->view(g.user, &v);
+    if (v.data_state == AT_DATA_ACTIVATING || v.data_state == AT_DATA_DEACTIVATING ||
+        call_op(g.ops->host_data_busy)) {
+        reply_error(c, id, "busy", "a data session change is in progress");
+        return;
+    }
+    if (v.data_state == AT_DATA_ACTIVE) {
+        if (strcasecmp(v.data_apn, dnn)) {
+            reply_error(c, id, "busy", "data is active on another DNN");
+            return;
+        }
+        result_begin(&jw, buf, sizeof(buf), id);
+        jw_kstr(&jw, "dnn", dnn);
+        jw_kbool(&jw, "already", true);
+        reply_result(c, id, &jw);
+        return;
+    }
+    if (!g.ops->request_connect) {
+        reply_error(c, id, "not_supported", "not supported");
+        return;
+    }
+    rc = g.ops->request_connect(g.user, dnn);
+    if (rc < 0) {
+        reply_errno(c, id, rc);
+        return;
+    }
+    result_begin(&jw, buf, sizeof(buf), id);
+    jw_kstr(&jw, "dnn", dnn);
+    reply_result(c, id, &jw);
+}
+
+static void data_disconnect(struct ctl_client *c, const char *id, char **w, int n)
+{
+    struct at_modem_view v;
+    bool force = n == 2 && !strcmp(w[1], "force");
+    char buf[128];
+    struct jw jw;
+    int rc;
+
+    if (n > 2 || (n == 2 && !force)) {
+        reply_invalid(c, id, "usage: data disconnect [force]");
+        return;
+    }
+    g.ops->view(g.user, &v);
+    if (v.data_state == AT_DATA_INACTIVE) {
+        result_begin(&jw, buf, sizeof(buf), id);
+        jw_kbool(&jw, "already", true);
+        reply_result(c, id, &jw);
+        return;
+    }
+    /* CLI-only rule: the MBIM host's session is not taken away silently. */
+    if (call_op(g.ops->host_data_bound) && !force) {
+        reply_error(c, id, "owned", "the data session belongs to the MBIM host (use force)");
+        return;
+    }
+    if (!g.ops->request_disconnect) {
+        reply_error(c, id, "not_supported", "not supported");
+        return;
+    }
+    rc = g.ops->request_disconnect(g.user);
+    if (rc < 0)
+        reply_errno(c, id, rc);
+    else
+        reply_ok(c, id);
+}
+
+static void cmd_data(struct ctl_client *c, const char *id, const char *args)
+{
+    char buf[CTL_LINE_MAX], *w[ARGS_MAX];
+    int n = split_args(args, buf, sizeof(buf), w, 3);
+
+    if (n >= 1 && !strcmp(w[0], "connect"))
+        data_connect(c, id, w, n);
+    else if (n >= 1 && !strcmp(w[0], "disconnect"))
+        data_disconnect(c, id, w, n);
+    else if (n >= 1)
+        reply_error(c, id, "unknown_command", "unknown data command");
+    else
+        reply_invalid(c, id, "usage: data connect [DNN] | data disconnect [force]");
+}
+
+/* The first call whose state is in `states` (a +CLCC <stat> bit mask). */
+static bool find_call(unsigned states, uint32_t *id)
+{
+    struct at_call calls[IMS_CALL_MAX];
+    uint32_t gen;
+    size_t n = g.ops->voice_list ? g.ops->voice_list(g.user, calls, IMS_CALL_MAX, &gen) : 0;
+
+    for (size_t i = 0; i < n && i < IMS_CALL_MAX; i++)
+        if (calls[i].state >= 0 && calls[i].state < 32 && (states >> calls[i].state & 1)) {
+            *id = calls[i].id;
+            return true;
+        }
+    return false;
+}
+
+#define CALL_BIT(s) (1u << (s))
+#define CALLS_INCOMING CALL_BIT(4)
+/* active, dialing, alerting, incoming, waiting (held is left alone) */
+#define CALLS_LIVE (CALL_BIT(0) | CALL_BIT(2) | CALL_BIT(3) | CALL_BIT(4) | CALL_BIT(5))
+
+static void voice_dial(struct ctl_client *c, const char *id, const char *num)
+{
+    uint32_t call;
+    size_t n = strlen(num);
+    int rc;
+
+    /* As ATD: digits, '*', '#', a leading '+'. */
+    if (n == 0 || n >= sizeof(((struct at_call *)0)->number) ||
+        strspn(num, "+0123456789*#") != n || strchr(num + 1, '+')) {
+        reply_invalid(c, id, "usage: voice dial NUMBER");
+        return;
+    }
+    rc = g.ops->voice_dial ? g.ops->voice_dial(g.user, num, &call) : -ENOTSUP;
+    if (rc < 0)
+        reply_errno(c, id, rc);
+    else
+        reply_ok_u32(c, id, "id", call);
+}
+
+/* voice answer|hangup [ID]: without ID, the daemon picks the incoming
+ * call (answer) or the first live one (hangup). */
+static void voice_on_call(struct ctl_client *c, const char *id, char **w, int n, bool answer)
+{
+    int (*op)(void *, uint32_t) = answer ? g.ops->voice_answer : g.ops->voice_hangup;
+    uint32_t call;
+    int rc;
+
+    if (n > 2 || (n == 2 && !parse_u32(w[1], &call))) {
+        reply_invalid(c, id, answer ? "usage: voice answer [ID]" : "usage: voice hangup [ID]");
+        return;
+    }
+    if (n == 1 && !find_call(answer ? CALLS_INCOMING : CALLS_LIVE, &call)) {
+        reply_error(c, id, "not_found", answer ? "no incoming call" : "no call in progress");
+        return;
+    }
+    rc = op ? op(g.user, call) : -ENOTSUP;
+    if (rc < 0)
+        reply_errno(c, id, rc);
+    else
+        reply_ok_u32(c, id, "id", call);
+}
+
+/* voice dtmf ID DIGIT [MS]: one digit per request. */
+static void voice_dtmf(struct ctl_client *c, const char *id, char **w, int n)
+{
+    uint32_t call, ms = DTMF_MS_DEFAULT;
+    int rc;
+
+    if (n < 3 || n > 4 || !parse_u32(w[1], &call) || strlen(w[2]) != 1 ||
+        !strchr("0123456789*#ABCD", w[2][0]) ||
+        (n == 4 && (!parse_u32(w[3], &ms) || ms == 0 || ms > DTMF_MS_MAX))) {
+        reply_invalid(c, id, "usage: voice dtmf ID DIGIT [MS]: one of 0-9 * # A-D, MS 1-10000");
+        return;
+    }
+    rc = g.ops->voice_dtmf ? g.ops->voice_dtmf(g.user, call, w[2][0], ms) : -ENOTSUP;
+    if (rc < 0)
+        reply_errno(c, id, rc);
+    else
+        reply_ok(c, id);
+}
+
+static void voice_list(struct ctl_client *c, const char *id)
+{
+    char buf[CTL_CMD_JSON_MAX];
+    struct jw w;
+
+    result_begin(&w, buf, sizeof(buf), id);
+    write_calls(&w);
+    reply_result(c, id, &w);
+}
+
+static void cmd_voice(struct ctl_client *c, const char *id, const char *args)
+{
+    char buf[CTL_LINE_MAX], *w[ARGS_MAX];
+    int n = split_args(args, buf, sizeof(buf), w, ARGS_MAX);
+    bool on;
+    int rc;
+
+    if (n < 1) {
+        reply_invalid(c, id, "usage: voice list|dial|answer|hangup|dtmf|mute");
+        return;
+    }
+    if (!call_op(g.ops->voice_enabled)) {
+        reply_error(c, id, "not_supported", "voice is disabled");
+        return;
+    }
+    if (!strcmp(w[0], "list")) {
+        if (n != 1)
+            reply_invalid(c, id, "usage: voice list");
+        else
+            voice_list(c, id);
+    } else if (!strcmp(w[0], "dial")) {
+        voice_dial(c, id, n == 2 ? w[1] : "");
+    } else if (!strcmp(w[0], "answer")) {
+        voice_on_call(c, id, w, n, true);
+    } else if (!strcmp(w[0], "hangup")) {
+        voice_on_call(c, id, w, n, false);
+    } else if (!strcmp(w[0], "dtmf")) {
+        voice_dtmf(c, id, w, n);
+    } else if (!strcmp(w[0], "mute")) {
+        if (n != 2 || !on_off(w[1], &on)) {
+            reply_invalid(c, id, "usage: voice mute on|off");
+            return;
+        }
+        rc = g.ops->voice_mute ? g.ops->voice_mute(g.user, on) : -ENOTSUP;
+        if (rc < 0)
+            reply_errno(c, id, rc);
+        else
+            reply_ok(c, id);
+    } else {
+        reply_error(c, id, "unknown_command", "unknown voice command");
     }
 }
+
+/* ---- SMS ------------------------------------------------------------------ */
+
+/* sms send text: the rest of the line, \\ and \n unescaped. -1 on any
+ * other escape (or a trailing backslash). */
+static int sms_unescape(const char *s, char *out, size_t cap)
+{
+    size_t k = 0;
+
+    for (; *s; s++) {
+        char ch = *s;
+
+        if (ch == '\\') {
+            s++;
+            if (*s == '\\')
+                ch = '\\';
+            else if (*s == 'n')
+                ch = '\n';
+            else
+                return -1;
+        }
+        if (k + 1 >= cap)
+            return -1;
+        out[k++] = ch;
+    }
+    out[k] = '\0';
+    return (int)k;
+}
+
+/* UTF-8 -> UCS2 hex quads (BMP only). -1 on invalid UTF-8 or a character
+ * outside the BMP. */
+static int utf8_to_quads(const char *s, size_t n, char *out, size_t cap)
+{
+    const unsigned char *p = (const unsigned char *)s;
+    size_t i = 0, k = 0;
+
+    while (i < n) {
+        size_t len = utf8_seq(p + i, n - i);
+        unsigned cp;
+
+        if (len == 0 || len == 4)
+            return -1;
+        cp = len == 1 ? p[i]
+           : len == 2 ? (unsigned)(p[i] & 0x1f) << 6 | (p[i + 1] & 0x3f)
+           : (unsigned)(p[i] & 0x0f) << 12 | (unsigned)(p[i + 1] & 0x3f) << 6 |
+             (p[i + 2] & 0x3f);
+        if (k + 5 > cap)
+            return -1;
+        snprintf(out + k, 5, "%04X", cp);
+        k += 4;
+        i += len;
+    }
+    out[k] = '\0';
+    return (int)k;
+}
+
+static int hex4(const char *s)
+{
+    uint8_t b[2];
+
+    return sms_hex_decode(s, 4, b, 2) == 2 ? b[0] << 8 | b[1] : -1;
+}
+
+static size_t put_utf8(unsigned cp, char *out)
+{
+    if (cp < 0x80) {
+        out[0] = (char)cp;
+        return 1;
+    }
+    if (cp < 0x800) {
+        out[0] = (char)(0xc0 | cp >> 6);
+        out[1] = (char)(0x80 | (cp & 0x3f));
+        return 2;
+    }
+    if (cp < 0x10000) {
+        out[0] = (char)(0xe0 | cp >> 12);
+        out[1] = (char)(0x80 | (cp >> 6 & 0x3f));
+        out[2] = (char)(0x80 | (cp & 0x3f));
+        return 3;
+    }
+    out[0] = (char)(0xf0 | cp >> 18);
+    out[1] = (char)(0x80 | (cp >> 12 & 0x3f));
+    out[2] = (char)(0x80 | (cp >> 6 & 0x3f));
+    out[3] = (char)(0x80 | (cp & 0x3f));
+    return 4;
+}
+
+/* UCS2 hex quads (sms_deliver_decode's UCS2 output) -> UTF-8. A surrogate
+ * pair becomes its code point, a lone surrogate U+FFFD. out holds 4 bytes
+ * per quad plus the NUL. */
+static void quads_to_utf8(const char *q, char *out, size_t cap)
+{
+    size_t n = strlen(q) / 4, k = 0;
+
+    for (size_t i = 0; i < n && k + 5 <= cap; i++) {
+        int u = hex4(q + 4 * i);
+        unsigned cp;
+
+        if (u < 0)
+            break;
+        cp = (unsigned)u;
+        if (cp >= 0xd800 && cp <= 0xdbff && i + 1 < n) {
+            int lo = hex4(q + 4 * (i + 1));
+            if (lo >= 0xdc00 && lo <= 0xdfff) {
+                cp = 0x10000 + ((cp - 0xd800) << 10) + ((unsigned)lo - 0xdc00);
+                i++;
+            } else {
+                cp = 0xfffd;
+            }
+        } else if (cp >= 0xd800 && cp <= 0xdfff) {
+            cp = 0xfffd;
+        }
+        k += put_utf8(cp, out + k);
+    }
+    out[k] = '\0';
+}
+
+/* The stored message at index, decoded (UCS2 for its text). */
+static bool sms_load(uint32_t index, struct sms_deliver *d, bool *unread, bool *decoded)
+{
+    uint8_t pdu[256];
+    size_t len;
+    int sca;
+
+    if (!g.ops->sms_get || !g.ops->sms_get(g.user, index, pdu, sizeof(pdu), &len, unread))
+        return false;
+    sca = sms_pdu_sca_len(pdu, len);
+    *decoded = sca >= 0 && sms_deliver_decode(pdu + sca, len - (size_t)sca, SMS_CS_UCS2, d) == 0;
+    return true;
+}
+
+/* sms list: the headers (index, unread, from, time); the text is read with
+ * sms read, which marks the message read (as +CMGR and MBIM do). */
+static void sms_list(struct ctl_client *c, const char *id)
+{
+    char buf[CTL_CMD_JSON_MAX];
+    uint32_t idx[SMS_LIST_MAX];
+    size_t n = g.ops->sms_list ? g.ops->sms_list(g.user, idx, SMS_LIST_MAX) : 0;
+    struct jw w;
+
+    result_begin(&w, buf, sizeof(buf), id);
+    jw_arr(&w, "messages");
+    for (size_t i = 0; i < n && i < SMS_LIST_MAX; i++) {
+        struct sms_deliver d;
+        bool unread, decoded;
+
+        if (!sms_load(idx[i], &d, &unread, &decoded))
+            continue;
+        jw_obj(&w, NULL);
+        jw_kuint(&w, "index", idx[i]);
+        jw_kbool(&w, "unread", unread);
+        if (decoded) {
+            jw_kfield_opt(&w, "from", d.oa);
+            jw_kfield_opt(&w, "time", d.scts);
+        }
+        jw_obj_end(&w);
+    }
+    jw_arr_end(&w);
+    reply_result(c, id, &w);
+}
+
+static void sms_read(struct ctl_client *c, const char *id, uint32_t index)
+{
+    char buf[CTL_CMD_JSON_MAX], text[sizeof(((struct sms_deliver *)0)->text)];
+    struct sms_deliver d;
+    bool unread, decoded;
+    struct jw w;
+
+    if (!sms_load(index, &d, &unread, &decoded)) {
+        reply_error(c, id, "not_found", "no such message");
+        return;
+    }
+    if (!decoded) {
+        reply_error(c, id, "failure", "the stored message cannot be decoded");
+        return;
+    }
+    /* 4 UTF-8 bytes at most per quad of 4 hex digits: text[] is enough. */
+    quads_to_utf8(d.text, text, sizeof(text));
+    result_begin(&w, buf, sizeof(buf), id);
+    jw_kuint(&w, "index", index);
+    jw_kbool(&w, "unread", unread);
+    jw_kfield_opt(&w, "from", d.oa);
+    jw_kfield_opt(&w, "time", d.scts);
+    jw_kfield(&w, "text", text);
+    reply_result(c, id, &w);
+    if (unread && g.ops->sms_mark_read)
+        g.ops->sms_mark_read(g.user, index);
+}
+
+static void sms_pending_end(struct sms_pending *p)
+{
+    struct ctl_client *c = p->c;
+
+    memset(p, 0, sizeof(*p));
+    g.nsms--;
+    ctl_client_done(c);
+}
+
+/* The client left: abandon the tracking (A3: an already submitted MESSAGE
+ * is not recalled), no reply, release the client. */
+static void sms_pending_gone(struct sms_pending *p)
+{
+    g.ops->sms_cancel(g.user, p->ref);
+    LOG_WRN(CORE, "sms ref=%u: client gone, tracking abandoned (already submitted: delivery not recalled)",
+            p->ref);
+    sms_pending_end(p);
+}
+
+static struct sms_pending *sms_slot(void)
+{
+    for (int pass = 0; pass < 2; pass++) {
+        for (size_t i = 0; i < SMS_PENDING_MAX; i++)
+            if (!g.sms[i].c)
+                return &g.sms[i];
+        /* Full: release the slots of clients that left (ctl_port may run
+         * several requests before the next ctl_cmd_tick). */
+        for (size_t i = 0; i < SMS_PENDING_MAX; i++)
+            if (g.sms[i].c && ctl_client_gone(g.sms[i].c))
+                sms_pending_gone(&g.sms[i]);
+    }
+    return NULL;
+}
+
+/* As AT+CMGS in text mode: [SCA of view.sca][SMS-SUBMIT TPDU], the TP-MR
+ * set from a counter; deferred until sms_poll answers or 45 s. */
+static void sms_send(struct ctl_client *c, const char *id, const char *rest)
+{
+    const char *sp = strchr(rest, ' ');
+    char num[32], text[CTL_LINE_MAX], quads[4 * CTL_LINE_MAX + 1];
+    uint8_t pdu[200], with_sca[220], mr;
+    const uint8_t *send = pdu;
+    struct at_modem_view v;
+    struct sms_pending *p;
+    size_t plen;
+    uint32_t ref;
+    int n, rc;
+
+    if (!sp || sp == rest || (size_t)(sp - rest) >= sizeof(num)) {
+        reply_invalid(c, id, "usage: sms send NUMBER TEXT");
+        return;
+    }
+    snprintf(num, sizeof(num), "%.*s", (int)(sp - rest), rest);
+    n = sms_unescape(sp + 1, text, sizeof(text));
+    if (n < 0) {
+        reply_invalid(c, id, "text: only \\\\ and \\n are escapes");
+        return;
+    }
+    n = utf8_to_quads(text, (size_t)n, quads, sizeof(quads));
+    if (n < 0) {
+        reply_invalid(c, id, "text: invalid UTF-8 or a character outside the BMP");
+        return;
+    }
+    n = sms_submit_encode(num, quads, (size_t)n, SMS_CS_UCS2, pdu + 1, sizeof(pdu) - 1);
+    if (n == -3) {
+        reply_error(c, id, "too_long", "text longer than one SMS (160 GSM or 70 UCS2 characters)");
+        return;
+    }
+    if (n < 0) {
+        reply_invalid(c, id, n == -1 ? "invalid number" : "text cannot be encoded");
+        return;
+    }
+    if (!g.ops->sms_send || !g.ops->sms_poll || !g.ops->sms_cancel) {
+        reply_error(c, id, "not_supported", "not supported");
+        return;
+    }
+    p = sms_slot();
+    if (!p) {
+        reply_error(c, id, "busy", "too many messages in progress");
+        return;
+    }
+    pdu[2] = ++g.text_mr;               /* TP-MR, as AT's text mode */
+    if (sms_submit_check(pdu + 1, (size_t)n, &mr) < 0) {
+        reply_error(c, id, "failure", "invalid SMS-SUBMIT");
+        return;
+    }
+    pdu[0] = 0;                         /* default SCA, inserted below */
+    plen = (size_t)n + 1;
+    g.ops->view(g.user, &v);
+    rc = sms_pdu_insert_sca(pdu, plen, v.sca, with_sca, sizeof(with_sca));
+    if (rc > 0) {
+        send = with_sca;
+        plen = (size_t)rc;
+    }
+    rc = g.ops->sms_send(g.user, send, plen, &ref);
+    if (rc < 0) {
+        reply_errno(c, id, rc);
+        return;
+    }
+    p->c = c;
+    snprintf(p->id, sizeof(p->id), "%s", id);
+    p->ref = ref;
+    p->mr = mr;
+    p->deadline = g_now() + CMGS_TIMEOUT_MS;
+    g.nsms++;
+    ctl_client_defer(c);
+}
+
+/* Each tick while a send is deferred: the client gone first, then the
+ * tracker's result, then the deadline. */
+static void sms_tick(void)
+{
+    uint64_t now = g_now();
+
+    for (size_t i = 0; i < SMS_PENDING_MAX; i++) {
+        struct sms_pending *p = &g.sms[i];
+        enum at_sms_result r;
+
+        if (!p->c)
+            continue;
+        if (ctl_client_gone(p->c)) {
+            sms_pending_gone(p);
+            continue;
+        }
+        r = g.ops->sms_poll(g.user, p->ref);
+        if (r == AT_SMS_ACK) {
+            reply_ok_u32(p->c, p->id, "mr", p->mr);
+        } else if (r == AT_SMS_ERROR) {
+            reply_error(p->c, p->id, "failure", "rejected by the network");
+        } else if (r == AT_SMS_TIMEOUT) {
+            reply_error(p->c, p->id, "timeout", "no delivery report from the network");
+        } else if (now >= p->deadline) {
+            g.ops->sms_cancel(g.user, p->ref);
+            LOG_DBG(CORE, "ctl: sms ref=%u: no result after %d ms, tracking abandoned",
+                    p->ref, CMGS_TIMEOUT_MS);
+            reply_error(p->c, p->id, "timeout",
+                        "delivery unknown: tracking abandoned, the message may still be delivered");
+        } else {
+            continue;
+        }
+        sms_pending_end(p);
+    }
+}
+
+static void cmd_sms(struct ctl_client *c, const char *id, const char *args)
+{
+    char buf[CTL_LINE_MAX], *w[ARGS_MAX];
+    int n;
+    uint32_t index;
+
+    if (!call_op(g.ops->sms_enabled)) {
+        reply_error(c, id, "not_supported", "SMS is disabled");
+        return;
+    }
+    if (!strncmp(args, "send ", 5) || !strcmp(args, "send")) {
+        sms_send(c, id, args[4] ? args + 5 : "");
+        return;
+    }
+    n = split_args(args, buf, sizeof(buf), w, 2);
+    if (n == 1 && !strcmp(w[0], "list")) {
+        sms_list(c, id);
+    } else if (n >= 1 && (!strcmp(w[0], "read") || !strcmp(w[0], "delete"))) {
+        if (n != 2 || !parse_u32(w[1], &index)) {
+            reply_invalid(c, id, w[0][0] == 'r' ? "usage: sms read INDEX" : "usage: sms delete INDEX");
+        } else if (w[0][0] == 'r') {
+            sms_read(c, id, index);
+        } else if (!g.ops->sms_delete || !g.ops->sms_delete(g.user, index)) {
+            reply_error(c, id, "not_found", "no such message");
+        } else {
+            reply_ok(c, id);
+        }
+    } else if (n >= 1 && strcmp(w[0], "list")) {
+        reply_error(c, id, "unknown_command", "unknown sms command");
+    } else {
+        reply_invalid(c, id, "usage: sms list|read IDX|delete IDX|send NUM TEXT");
+    }
+}
+
+static const struct {
+    const char *verb;
+    void (*fn)(struct ctl_client *c, const char *id, const char *args);
+} actions[] = {
+    { "radio", cmd_radio },
+    { "data", cmd_data },
+    { "voice", cmd_voice },
+    { "sms", cmd_sms },
+};
 
 void ctl_cmd_exec(struct ctl_client *c, const char *id, const char *line, void *user)
 {
@@ -600,11 +1405,26 @@ void ctl_cmd_exec(struct ctl_client *c, const char *id, const char *line, void *
         cmd_status(c, id, !strcmp(verb, "subscribe"));
         return;
     }
+    for (size_t i = 0; i < sizeof(actions) / sizeof(actions[0]); i++)
+        if (!strcmp(verb, actions[i].verb)) {
+            actions[i].fn(c, id, args);
+            return;
+        }
     snprintf(msg, sizeof(msg), "unknown command: %s", verb);
     reply_error(c, id, "unknown_command", msg);
 }
 
 /* ---- lifecycle and hooks --------------------------------------------------- */
+
+void ctl_cmd_set_default_dnn(const char *dnn)
+{
+    snprintf(g_default_dnn, sizeof(g_default_dnn), "%s", dnn ? dnn : "");
+}
+
+void ctl_cmd_set_clock(uint64_t (*now)(void))
+{
+    g_now = now ? now : monotonic_ms;
+}
 
 int ctl_cmd_init(const struct at_ops *ops, void *user, const char *instance)
 {
@@ -619,12 +1439,17 @@ int ctl_cmd_init(const struct at_ops *ops, void *user, const char *instance)
     return 0;
 }
 
-/* Until a client has subscribed nobody can receive an event: no work at
- * all (in particular no voice_list, which takes the IMS lock). subscribe
- * runs the comparison itself first and resynchronises the references. */
+/* While nobody is subscribed no event work at all (in particular no
+ * voice_list, which takes the IMS lock): subscribe runs the comparison
+ * itself first and resynchronises the references (A2). Deferred sms sends
+ * are polled only while one exists. */
 void ctl_cmd_tick(void)
 {
-    if (g.ops && g.subscribed_ever)
+    if (!g.ops)
+        return;
+    if (g.nsms)
+        sms_tick();
+    if (listened())
         compare_generations();
 }
 
@@ -633,7 +1458,7 @@ void ctl_cmd_sms_stored(uint32_t index)
     char buf[128];
     struct jw w;
 
-    if (!g.ops || !g.subscribed_ever)
+    if (!g.ops || !listened())
         return;
     jw_init(&w, buf, sizeof(buf));
     jw_obj(&w, NULL);

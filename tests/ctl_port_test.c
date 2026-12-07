@@ -1191,6 +1191,54 @@ static void test_start_errors(void)
 
 #define RUN(t) do { printf("RUN %s\n", #t); t(); } while (0)
 
+static void subs_job(void *a) { *(unsigned *)a = ctl_port_subscribers(); }
+static unsigned subscribers(void)
+{
+    unsigned n;
+
+    ep0_run(subs_job, &n);
+    return n;
+}
+static bool subscribers_reach(unsigned want)
+{
+    for (int i = 0; i < 400; i++) {
+        if (subscribers() == want)
+            return true;
+        sleep_ms(5);
+    }
+    return false;
+}
+
+/* ctl_port_subscribers counts the subscribed clients that are not gone:
+ * a repeated subscribe counts once, a non-subscriber's departure changes
+ * nothing, the last subscriber leaving brings it back to 0. */
+static void test_subscribers_count(void)
+{
+    port_up();
+    assert(subscribers() == 0);
+    struct conn *a = conn_open();
+    struct conn *b = conn_open();
+    struct conn *c = conn_open();
+    conn_send(a, "s1 subscribe\n");
+    expect_echo(a, "s1", "subscribe");
+    conn_send(a, "s2 subscribe\n");
+    expect_echo(a, "s2", "subscribe");
+    assert(subscribers() == 1);
+    conn_send(b, "s3 subscribe\n");
+    expect_echo(b, "s3", "subscribe");
+    assert(subscribers() == 2);
+    conn_close(c);
+    sleep_ms(50);
+    assert(subscribers() == 2);
+    conn_close(a);
+    assert(subscribers_reach(1));
+    conn_close(b);
+    assert(subscribers_reach(0));
+    assert_healthy();
+    port_down();
+    assert(ctl_port_subscribers() == 0);
+}
+
 int main(void)
 {
     char tmpl[] = "/tmp/vlte-ctl-XXXXXX";
@@ -1221,6 +1269,7 @@ int main(void)
     RUN(test_accept_emfile_no_spin);
     RUN(test_full_close_after_half_close_is_gone);
     RUN(test_start_errors);
+    RUN(test_subscribers_count);
 
     pthread_mutex_lock(&ep_mu);
     ep_quit = true;

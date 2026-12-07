@@ -1,7 +1,10 @@
-/* ctl_cmd: status, subscribe and events, over a fake at_ops and a fake
- * ctl_port (this file defines the ctl_port functions ctl_cmd calls). */
+/* ctl_cmd: status, subscribe, events and the action commands, over a fake
+ * at_ops and a fake ctl_port (this file defines the ctl_port functions
+ * ctl_cmd calls), a fake clock and a fake log_write (src/common/log.c is
+ * not linked: the WARN lines are captured here). */
 #include <assert.h>
 #include <errno.h>
+#include <stdarg.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -12,6 +15,9 @@
 #include "../src/ctl/ctl_cmd.h"
 #include "../src/ctl/ctl_port.h"
 #include "../src/at/at_engine.h"
+#include "../src/at/sms_codec.h"
+#include "../src/common/log.h"
+#include "../src/common/sms_address.h"
 #include "../src/ims_service/ims_call.h"
 #include "../src/ue_engine/ue_types.h"
 
@@ -22,6 +28,7 @@ struct ctl_client {
     bool subscribed;
     bool gone;
     bool fail_reply;        /* next replies return -ENOSPC */
+    int ndefer, ndone;
 };
 
 #define LOG_MAX 64
@@ -32,7 +39,7 @@ static struct {
 } g_log[LOG_MAX];
 static int g_nlog;
 
-#define NCLIENTS 3
+#define NCLIENTS (CTL_CLIENTS_MAX + 1)
 static struct ctl_client g_clients[NCLIENTS];
 
 static void log_line(int client, bool event, const char *line)
@@ -57,16 +64,55 @@ int ctl_client_reply(struct ctl_client *c, const char *json_line)
     return 0;
 }
 
-void ctl_client_defer(struct ctl_client *c) { (void)c; }
-void ctl_client_done(struct ctl_client *c) { (void)c; }
+void ctl_client_defer(struct ctl_client *c) { c->ndefer++; }
+void ctl_client_done(struct ctl_client *c)
+{
+    assert(c->ndone < c->ndefer);       /* done only ends a deferred request */
+    c->ndone++;
+}
 bool ctl_client_gone(const struct ctl_client *c) { return c->gone; }
 void ctl_client_subscribe(struct ctl_client *c) { c->subscribed = true; }
+
+/* Same contract as ctl_port: subscribed clients that are not gone. */
+unsigned ctl_port_subscribers(void)
+{
+    unsigned n = 0;
+    for (int i = 0; i < NCLIENTS; i++)
+        n += g_clients[i].subscribed && !g_clients[i].gone;
+    return n;
+}
 
 void ctl_port_broadcast(const char *json_line)
 {
     for (int i = 0; i < NCLIENTS; i++)
         if (g_clients[i].subscribed && !g_clients[i].gone)
             log_line(i, true, json_line);
+}
+
+/* ---- fake log and clock ------------------------------------------------- */
+
+#define WARN_MAX 8
+static char g_warn[WARN_MAX][256];
+static int g_nwarn;
+
+void log_write(enum log_domain dom, enum log_level lvl, const char *fmt, ...)
+{
+    va_list ap;
+
+    (void)dom;
+    if (lvl != LOG_LVL_WARN || g_nwarn >= WARN_MAX)
+        return;
+    va_start(ap, fmt);
+    vsnprintf(g_warn[g_nwarn++], sizeof(g_warn[0]), fmt, ap);
+    va_end(ap);
+}
+
+static uint64_t g_now = 1000000;
+static int g_clock_reads;
+static uint64_t fake_now(void)
+{
+    g_clock_reads++;
+    return g_now;
 }
 
 /* ---- fake modem --------------------------------------------------------- */
@@ -82,6 +128,21 @@ static struct {
     bool ims_enabled, ims_registered, voice_enabled, sms_enabled;
     bool host_busy, host_bound;
     uint32_t sms_used, sms_total;
+
+    /* actions */
+    int rc;                         /* returned by every action op */
+    int radio_calls; bool radio_on_arg;
+    int connect_calls; char connect_apn[64];
+    int disconnect_calls;
+    int sms_send_calls; uint8_t sent[256]; size_t sent_len;
+    enum at_sms_result poll; int poll_calls;
+    int cancel_calls; uint32_t cancel_ref;
+    struct { uint32_t index; uint8_t pdu[256]; size_t len; bool unread; } store[4];
+    size_t nstore;
+    int dial_calls; char dial_number[80];
+    int answer_calls, hangup_calls; uint32_t call_arg;
+    int dtmf_calls; char dtmf_digit; unsigned dtmf_ms;
+    int mute_calls; bool mute_arg;
 } m;
 
 static void f_view(void *u, struct at_modem_view *v) { (void)u; *v = m.v; }
@@ -122,8 +183,117 @@ static bool f_host_busy(void *u) { (void)u; return m.host_busy; }
 static bool f_host_bound(void *u) { (void)u; return m.host_bound; }
 static uint32_t f_state_gen(void *u) { (void)u; return m.state_gen; }
 
+static int f_set_radio(void *u, bool on) { (void)u; m.radio_calls++; m.radio_on_arg = on; return m.rc; }
+static int f_connect(void *u, const char *apn)
+{
+    (void)u;
+    m.connect_calls++;
+    snprintf(m.connect_apn, sizeof(m.connect_apn), "%s", apn);
+    return m.rc;
+}
+static int f_disconnect(void *u) { (void)u; m.disconnect_calls++; return m.rc; }
+
+static int f_sms_send(void *u, const uint8_t *pdu, size_t len, uint32_t *ref)
+{
+    (void)u;
+    m.sms_send_calls++;
+    assert(len <= sizeof(m.sent));
+    memcpy(m.sent, pdu, len);
+    m.sent_len = len;
+    *ref = 42;
+    return m.rc;
+}
+static enum at_sms_result f_sms_poll(void *u, uint32_t ref)
+{
+    (void)u;
+    assert(ref == 42);
+    m.poll_calls++;
+    return m.poll;
+}
+static void f_sms_cancel(void *u, uint32_t ref) { (void)u; m.cancel_calls++; m.cancel_ref = ref; }
+
+static size_t f_sms_list(void *u, uint32_t *index, size_t max)
+{
+    size_t n = 0;
+    (void)u;
+    for (size_t i = 0; i < m.nstore && n < max; i++)
+        index[n++] = m.store[i].index;
+    return n;
+}
+static int store_find(uint32_t index)
+{
+    for (size_t i = 0; i < m.nstore; i++)
+        if (m.store[i].index == index)
+            return (int)i;
+    return -1;
+}
+static bool f_sms_get(void *u, uint32_t index, uint8_t *pdu, size_t cap, size_t *len,
+                      bool *unread)
+{
+    int i = store_find(index);
+    (void)u;
+    if (i < 0 || m.store[i].len > cap)
+        return false;
+    memcpy(pdu, m.store[i].pdu, m.store[i].len);
+    *len = m.store[i].len;
+    *unread = m.store[i].unread;
+    return true;
+}
+static void f_sms_mark_read(void *u, uint32_t index)
+{
+    int i = store_find(index);
+    (void)u;
+    if (i >= 0)
+        m.store[i].unread = false;
+}
+static bool f_sms_delete(void *u, uint32_t index)
+{
+    int i = store_find(index);
+    (void)u;
+    if (i < 0)
+        return false;
+    m.store[i] = m.store[--m.nstore];
+    return true;
+}
+
+static int f_dial(void *u, const char *number, uint32_t *id)
+{
+    (void)u;
+    m.dial_calls++;
+    snprintf(m.dial_number, sizeof(m.dial_number), "%s", number);
+    *id = 5;
+    return m.rc;
+}
+static int f_answer(void *u, uint32_t id) { (void)u; m.answer_calls++; m.call_arg = id; return m.rc; }
+static int f_hangup(void *u, uint32_t id) { (void)u; m.hangup_calls++; m.call_arg = id; return m.rc; }
+static int f_dtmf(void *u, uint32_t id, char d, unsigned ms)
+{
+    (void)u;
+    m.dtmf_calls++;
+    m.call_arg = id;
+    m.dtmf_digit = d;
+    m.dtmf_ms = ms;
+    return m.rc;
+}
+static int f_mute(void *u, bool on) { (void)u; m.mute_calls++; m.mute_arg = on; return m.rc; }
+
 static const struct at_ops ops = {
     .view = f_view,
+    .set_radio = f_set_radio,
+    .request_connect = f_connect,
+    .request_disconnect = f_disconnect,
+    .sms_send = f_sms_send,
+    .sms_poll = f_sms_poll,
+    .sms_cancel = f_sms_cancel,
+    .sms_list = f_sms_list,
+    .sms_get = f_sms_get,
+    .sms_mark_read = f_sms_mark_read,
+    .sms_delete = f_sms_delete,
+    .voice_dial = f_dial,
+    .voice_answer = f_answer,
+    .voice_hangup = f_hangup,
+    .voice_dtmf = f_dtmf,
+    .voice_mute = f_mute,
     .sms_usage = f_usage,
     .voice_list = f_vlist,
     .snapshot = f_snapshot,
@@ -191,7 +361,10 @@ static void reset(void)
     for (int i = 0; i < NCLIENTS; i++)
         g_clients[i].idx = i;
     g_nlog = 0;
+    g_nwarn = 0;
     assert(ctl_cmd_init(&ops, NULL, "ue1") == 0);
+    ctl_cmd_set_default_dnn("internet");
+    m.poll = AT_SMS_PENDING;
 }
 
 static const char *exec(int client, const char *id, const char *line)
@@ -454,6 +627,21 @@ static void test_tick_idle_before_subscribe(void)
     g_vlist_calls = 0;
     ctl_cmd_tick();
     assert(g_vlist_calls == 1);
+
+    /* The last subscriber left: idle again (no voice_list, no clock). */
+    g_clients[0].gone = true;
+    g_vlist_calls = 0;
+    g_clock_reads = 0;
+    for (int i = 0; i < 100; i++)
+        ctl_cmd_tick();
+    assert(g_vlist_calls == 0 && g_clock_reads == 0);
+    /* A change while nobody listens consumes no seq: the next subscriber
+     * gets it in its snapshot, then seq 1 for the following change. */
+    m.state_gen++;
+    EXPECT_HAS(exec(1, "s2", "subscribe"), ",\"seq\":0}}");
+    m.state_gen++;
+    ctl_cmd_tick();
+    EXPECT_HAS(nth_event(1, 0), "{\"event\":\"state\",\"seq\":1,");
 }
 
 static void test_no_event_without_change(void)
@@ -605,8 +793,544 @@ static void test_worst_case_fits(void)
     _Static_assert(CTL_CMD_JSON_MAX < CTL_OUT_MAX, "a JSON line must fit the output buffer");
 }
 
+
+/* ---- action commands ---------------------------------------------------- */
+
+#define OK_EMPTY(id) "{\"id\":\"" id "\",\"ok\":true,\"result\":{}}"
+#define ERR(id, code) "{\"id\":\"" id "\",\"ok\":false,\"error\":{\"code\":\"" code "\""
+
+static void test_radio_off_on(void)
+{
+    reset();
+    EXPECT_EQ(exec(0, "r1", "radio off"), OK_EMPTY("r1"));
+    assert(m.radio_calls == 1 && !m.radio_on_arg);
+    EXPECT_EQ(exec(0, "r2", "radio on"), OK_EMPTY("r2"));
+    assert(m.radio_calls == 2 && m.radio_on_arg);
+    m.rc = -EIO;
+    EXPECT_HAS(exec(0, "r3", "radio on"), ERR("r3", "failure"));
+}
+
+static void test_radio_bad_arg(void)
+{
+    reset();
+    EXPECT_HAS(exec(0, "r1", "radio"), ERR("r1", "invalid"));
+    EXPECT_HAS(exec(0, "r2", "radio maybe"), ERR("r2", "invalid"));
+    EXPECT_HAS(exec(0, "r3", "radio on now"), ERR("r3", "invalid"));
+    EXPECT_HAS(exec(0, "r4", "radio ON"), ERR("r4", "invalid"));
+    assert(m.radio_calls == 0);
+}
+
+static void test_data_connect_busy_when_host_pending(void)
+{
+    reset();
+    m.v.data_state = AT_DATA_INACTIVE;
+    m.host_busy = true;
+    EXPECT_HAS(exec(0, "d1", "data connect"), ERR("d1", "busy"));
+    m.host_busy = false;
+    m.v.data_state = AT_DATA_ACTIVATING;
+    EXPECT_HAS(exec(0, "d2", "data connect"), ERR("d2", "busy"));
+    m.v.data_state = AT_DATA_DEACTIVATING;
+    EXPECT_HAS(exec(0, "d3", "data connect internet"), ERR("d3", "busy"));
+    assert(m.connect_calls == 0);
+
+    /* Inactive: requested, answered at acceptance. Default DNN, then an
+     * explicit one. */
+    m.v.data_state = AT_DATA_INACTIVE;
+    EXPECT_EQ(exec(0, "d4", "data connect"),
+              "{\"id\":\"d4\",\"ok\":true,\"result\":{\"dnn\":\"internet\"}}");
+    assert(m.connect_calls == 1 && !strcmp(m.connect_apn, "internet"));
+    EXPECT_EQ(exec(0, "d5", "data connect ims.test"),
+              "{\"id\":\"d5\",\"ok\":true,\"result\":{\"dnn\":\"ims.test\"}}");
+    assert(m.connect_calls == 2 && !strcmp(m.connect_apn, "ims.test"));
+    m.rc = -EBUSY;
+    EXPECT_HAS(exec(0, "d6", "data connect"), ERR("d6", "busy"));
+    EXPECT_HAS(exec(0, "d7", "data connect a b"), ERR("d7", "invalid"));
+    EXPECT_HAS(exec(0, "d8", "data connect a\"b"), ERR("d8", "invalid"));
+    EXPECT_HAS(exec(0, "d9", "data"), ERR("d9", "invalid"));
+    EXPECT_HAS(exec(0, "da", "data frob"), ERR("da", "unknown_command"));
+}
+
+static void test_data_connect_already_same_dnn(void)
+{
+    reset();        /* active on "internet", the default DNN */
+    EXPECT_EQ(exec(0, "d1", "data connect"),
+              "{\"id\":\"d1\",\"ok\":true,\"result\":{\"dnn\":\"internet\",\"already\":true}}");
+    EXPECT_EQ(exec(0, "d2", "data connect INTERNET"),
+              "{\"id\":\"d2\",\"ok\":true,\"result\":{\"dnn\":\"INTERNET\",\"already\":true}}");
+    assert(m.connect_calls == 0);
+}
+
+static void test_data_connect_other_dnn_busy(void)
+{
+    reset();
+    EXPECT_HAS(exec(0, "d1", "data connect other"), ERR("d1", "busy"));
+    ctl_cmd_set_default_dnn("other");
+    EXPECT_HAS(exec(0, "d2", "data connect"), ERR("d2", "busy"));
+    assert(m.connect_calls == 0);
+}
+
+static void test_data_disconnect_owned(void)
+{
+    reset();
+    m.host_bound = true;
+    EXPECT_HAS(exec(0, "d1", "data disconnect"), ERR("d1", "owned"));
+    assert(m.disconnect_calls == 0);
+    EXPECT_HAS(exec(0, "d2", "data disconnect now"), ERR("d2", "invalid"));
+    assert(m.disconnect_calls == 0);
+}
+
+static void test_data_disconnect_force(void)
+{
+    reset();
+    m.host_bound = true;
+    EXPECT_EQ(exec(0, "d1", "data disconnect force"), OK_EMPTY("d1"));
+    assert(m.disconnect_calls == 1);
+    m.host_bound = false;
+    EXPECT_EQ(exec(0, "d2", "data disconnect"), OK_EMPTY("d2"));
+    assert(m.disconnect_calls == 2);
+    m.v.data_state = AT_DATA_INACTIVE;
+    EXPECT_EQ(exec(0, "d3", "data disconnect"),
+              "{\"id\":\"d3\",\"ok\":true,\"result\":{\"already\":true}}");
+    assert(m.disconnect_calls == 2);
+}
+
+static void test_voice_errno_mapping(void)
+{
+    static const struct { int rc; const char *code; } map[] = {
+        { -EBUSY, "busy" }, { -EAGAIN, "not_registered" }, { -ENOTSUP, "not_supported" },
+        { -ENOENT, "not_found" }, { -EINVAL, "invalid" }, { -EIO, "failure" },
+    };
+    char want[128];
+
+    reset();
+    for (size_t i = 0; i < sizeof(map) / sizeof(map[0]); i++) {
+        m.rc = map[i].rc;
+        snprintf(want, sizeof(want), ERR("v", "%s"), map[i].code);
+        EXPECT_HAS(exec(0, "v", "voice dial +33611223344"), want);
+        EXPECT_HAS(exec(0, "v", "voice answer 1"), want);
+        EXPECT_HAS(exec(0, "v", "voice hangup 1"), want);
+        EXPECT_HAS(exec(0, "v", "voice dtmf 1 5"), want);
+        EXPECT_HAS(exec(0, "v", "voice mute on"), want);
+    }
+    m.rc = 0;
+    EXPECT_EQ(exec(0, "v1", "voice dial +33611223344"),
+              "{\"id\":\"v1\",\"ok\":true,\"result\":{\"id\":5}}");
+    assert(!strcmp(m.dial_number, "+33611223344"));
+    EXPECT_HAS(exec(0, "v2", "voice dial 12a"), ERR("v2", "invalid"));
+    EXPECT_HAS(exec(0, "v3", "voice dial 1+2"), ERR("v3", "invalid"));
+    EXPECT_HAS(exec(0, "v4", "voice dial"), ERR("v4", "invalid"));
+    EXPECT_EQ(exec(0, "v5", "voice mute off"), OK_EMPTY("v5"));
+    assert(!m.mute_arg);
+    EXPECT_HAS(exec(0, "v6", "voice mute"), ERR("v6", "invalid"));
+    EXPECT_HAS(exec(0, "v7", "voice frob"), ERR("v7", "unknown_command"));
+    EXPECT_EQ(exec(0, "v8", "voice list"),
+              "{\"id\":\"v8\",\"ok\":true,\"result\":{\"calls\":[{\"id\":1,\"state\":\"active\","
+              "\"direction\":\"mo\",\"number\":\"+33611223344\"}]}}");
+
+    /* Voice disabled: not_supported before any op. */
+    m.voice_enabled = false;
+    m.dial_calls = 0;
+    EXPECT_HAS(exec(0, "v9", "voice dial 123"), ERR("v9", "not_supported"));
+    EXPECT_HAS(exec(0, "va", "voice list"), ERR("va", "not_supported"));
+    assert(m.dial_calls == 0);
+}
+
+static void test_voice_answer_default_incoming(void)
+{
+    reset();
+    m.ncalls = 3;
+    m.calls[1].id = 7; m.calls[1].state = 5;  /* waiting */
+    m.calls[2].id = 9; m.calls[2].state = 4;  /* incoming */
+    EXPECT_EQ(exec(0, "a1", "voice answer"),
+              "{\"id\":\"a1\",\"ok\":true,\"result\":{\"id\":9}}");
+    assert(m.answer_calls == 1 && m.call_arg == 9);
+    EXPECT_EQ(exec(0, "a2", "voice answer 7"),
+              "{\"id\":\"a2\",\"ok\":true,\"result\":{\"id\":7}}");
+    assert(m.call_arg == 7);
+    m.ncalls = 1;
+    EXPECT_HAS(exec(0, "a3", "voice answer"), ERR("a3", "not_found"));
+    assert(m.answer_calls == 2);
+    EXPECT_HAS(exec(0, "a4", "voice answer x"), ERR("a4", "invalid"));
+    EXPECT_HAS(exec(0, "a5", "voice answer -1"), ERR("a5", "invalid"));
+    EXPECT_HAS(exec(0, "a6", "voice answer 99999999999"), ERR("a6", "invalid"));
+}
+
+static void test_voice_hangup_default_live(void)
+{
+    static const int live[] = { 0, 2, 3, 4, 5 };
+
+    reset();
+    for (size_t i = 0; i < sizeof(live) / sizeof(live[0]); i++) {
+        m.ncalls = 2;
+        m.calls[0].id = 1; m.calls[0].state = AT_CALL_RELEASED;
+        m.calls[1].id = 3; m.calls[1].state = live[i];
+        m.hangup_calls = 0;
+        EXPECT_EQ(exec(0, "h", "voice hangup"),
+                  "{\"id\":\"h\",\"ok\":true,\"result\":{\"id\":3}}");
+        assert(m.hangup_calls == 1 && m.call_arg == 3);
+    }
+    m.calls[1].state = 1;   /* held only: not a default target */
+    m.hangup_calls = 0;
+    EXPECT_HAS(exec(0, "h2", "voice hangup"), ERR("h2", "not_found"));
+    EXPECT_EQ(exec(0, "h3", "voice hangup 3"),
+              "{\"id\":\"h3\",\"ok\":true,\"result\":{\"id\":3}}");
+    assert(m.hangup_calls == 1);
+}
+
+static void test_voice_dtmf_one_digit(void)
+{
+    reset();
+    EXPECT_HAS(exec(0, "t1", "voice dtmf 1 12"), ERR("t1", "invalid"));
+    EXPECT_HAS(exec(0, "t2", "voice dtmf 1 e"), ERR("t2", "invalid"));
+    EXPECT_HAS(exec(0, "t3", "voice dtmf 1 a"), ERR("t3", "invalid"));
+    EXPECT_HAS(exec(0, "t4", "voice dtmf 1"), ERR("t4", "invalid"));
+    EXPECT_HAS(exec(0, "t5", "voice dtmf 1 5 0"), ERR("t5", "invalid"));
+    EXPECT_HAS(exec(0, "t6", "voice dtmf 1 5 100 x"), ERR("t6", "invalid"));
+    assert(m.dtmf_calls == 0);
+    EXPECT_EQ(exec(0, "t7", "voice dtmf 1 #"), OK_EMPTY("t7"));
+    assert(m.dtmf_calls == 1 && m.call_arg == 1 && m.dtmf_digit == '#' && m.dtmf_ms == 100);
+    EXPECT_EQ(exec(0, "t8", "voice dtmf 2 D 250"), OK_EMPTY("t8"));
+    assert(m.call_arg == 2 && m.dtmf_digit == 'D' && m.dtmf_ms == 250);
+}
+
+/* [SCA of sca][TPDU of quads] with TP-MR = mr. */
+static size_t expected_pdu(uint8_t *out, const char *sca, const char *da, const char *quads,
+                           uint8_t mr)
+{
+    uint8_t tpdu[200];
+    int n = sms_submit_encode(da, quads, strlen(quads), SMS_CS_UCS2, tpdu, sizeof(tpdu));
+    int s = sms_sca_from_string(sca, out, 16);
+
+    assert(n > 0 && s > 0);
+    tpdu[1] = mr;
+    memcpy(out + s, tpdu, (size_t)n);
+    return (size_t)s + (size_t)n;
+}
+
+static void expect_sent(const uint8_t *want, size_t n)
+{
+    if (m.sent_len != n || memcmp(m.sent, want, n)) {
+        fprintf(stderr, "sent PDU (%zu bytes) differs from expected (%zu bytes)\n",
+                m.sent_len, n);
+        abort();
+    }
+}
+
+static void test_sms_send_ack(void)
+{
+    uint8_t want[256];
+    size_t n;
+
+    reset();
+    /* "héllo" (é is in the GSM 7-bit alphabet: sms_submit_encode picks). */
+    assert(exec(0, "s1", "sms send +33611223344 h\xc3\xa9llo") == NULL);
+    assert(m.sms_send_calls == 1);
+    n = expected_pdu(want, "+33600000000", "+33611223344", "006800E9006C006C006F", 1);
+    expect_sent(want, n);
+    assert(g_clients[0].ndefer == 1 && g_clients[0].ndone == 0);
+
+    ctl_cmd_tick();                 /* pending */
+    assert(m.poll_calls == 1 && g_nlog == 0);
+    m.poll = AT_SMS_ACK;
+    ctl_cmd_tick();
+    EXPECT_EQ(g_log[0].line, "{\"id\":\"s1\",\"ok\":true,\"result\":{\"mr\":1}}");
+    assert(g_nlog == 1 && g_clients[0].ndone == 1 && m.cancel_calls == 0);
+    ctl_cmd_tick();
+    assert(m.poll_calls == 2 && g_nlog == 1);
+
+    /* The next message gets the next TP-MR. */
+    m.poll = AT_SMS_PENDING;
+    assert(exec(1, "s2", "sms send 0611 x") == NULL);
+    n = expected_pdu(want, "+33600000000", "0611", "0078", 2);
+    expect_sent(want, n);
+    m.poll = AT_SMS_ACK;
+    ctl_cmd_tick();
+    EXPECT_EQ(g_log[1].line, "{\"id\":\"s2\",\"ok\":true,\"result\":{\"mr\":2}}");
+
+    /* Network outcomes. */
+    m.poll = AT_SMS_ERROR;
+    exec(0, "s3", "sms send 0611 x");
+    ctl_cmd_tick();
+    EXPECT_HAS(g_log[2].line, ERR("s3", "failure"));
+    m.poll = AT_SMS_TIMEOUT;
+    exec(0, "s4", "sms send 0611 x");
+    ctl_cmd_tick();
+    EXPECT_HAS(g_log[3].line, ERR("s4", "timeout"));
+    assert(g_clients[0].ndone == 3 && m.cancel_calls == 0);
+
+    /* Without an SCA the PDU carries the empty one. */
+    m.v.sca[0] = '\0';
+    m.poll = AT_SMS_PENDING;
+    exec(2, "s5", "sms send 0611 x");
+    assert(m.sent[0] == 0 && m.sent[1] == 0x11 && m.sent[2] == 5);
+}
+
+static void test_sms_send_escape(void)
+{
+    uint8_t want[256];
+    size_t n;
+
+    reset();
+    exec(0, "e1", "sms send +33611223344 a\\nb");
+    n = expected_pdu(want, "+33600000000", "+33611223344", "0061000A0062", 1);
+    expect_sent(want, n);
+    m.poll = AT_SMS_ACK;
+    ctl_cmd_tick();
+
+    m.poll = AT_SMS_PENDING;
+    exec(0, "e2", "sms send +33611223344 \\\\ \"x\"");
+    n = expected_pdu(want, "+33600000000", "+33611223344", "005C0020002200780022", 2);
+    expect_sent(want, n);
+    m.poll = AT_SMS_ACK;
+    ctl_cmd_tick();
+
+    m.sms_send_calls = 0;
+    EXPECT_HAS(exec(0, "e3", "sms send 0611 a\\tb"), ERR("e3", "invalid"));
+    EXPECT_HAS(exec(0, "e4", "sms send 0611 ab\\"), ERR("e4", "invalid"));
+    EXPECT_HAS(exec(0, "e5", "sms send 0611"), ERR("e5", "invalid"));
+    EXPECT_HAS(exec(0, "e6", "sms send 06x1 hi"), ERR("e6", "invalid"));
+    EXPECT_HAS(exec(0, "e7", "sms send 0611 \xff"), ERR("e7", "invalid"));
+    assert(m.sms_send_calls == 0);
+}
+
+static void test_sms_send_timeout(void)
+{
+    reset();
+    exec(0, "t1", "sms send 0611 hi");
+    g_now += 44999;
+    ctl_cmd_tick();
+    assert(g_nlog == 0 && m.cancel_calls == 0);
+    g_now += 1;
+    ctl_cmd_tick();
+    assert(m.cancel_calls == 1 && m.cancel_ref == 42);
+    EXPECT_EQ(g_log[0].line,
+              "{\"id\":\"t1\",\"ok\":false,\"error\":{\"code\":\"timeout\",\"message\":"
+              "\"delivery unknown: tracking abandoned, the message may still be delivered\"}}");
+    assert(g_clients[0].ndone == 1);
+    ctl_cmd_tick();
+    assert(m.cancel_calls == 1 && g_nlog == 1);
+}
+
+static void test_sms_send_client_gone_cancels(void)
+{
+    reset();
+    exec(0, "g1", "sms send 0611 hi");
+    exec(1, "g2", "sms send 0611 hi");
+    g_clients[0].gone = true;
+    m.poll = AT_SMS_ACK;            /* even with a result available */
+    ctl_cmd_tick();
+    assert(m.cancel_calls == 1 && m.cancel_ref == 42);
+    assert(g_clients[0].ndone == 1);
+    for (int i = 0; i < g_nlog; i++)
+        assert(g_log[i].client != 0);
+    /* The other client is unaffected. */
+    EXPECT_EQ(g_log[0].line, "{\"id\":\"g2\",\"ok\":true,\"result\":{\"mr\":2}}");
+    for (int i = 0; i < 5; i++)
+        ctl_cmd_tick();
+    assert(m.cancel_calls == 1 && g_clients[0].ndone == 1);
+}
+
+/* A3: sms_cancel only abandons the tracking of an already submitted
+ * message; the timeout text and the WARN line say so. */
+static void test_sms_cancel_is_tracking_only(void)
+{
+    reset();
+    exec(0, "c1", "sms send 0611 hi");
+    g_now += 45000;
+    ctl_cmd_tick();
+    EXPECT_EQ(g_log[0].line,
+              "{\"id\":\"c1\",\"ok\":false,\"error\":{\"code\":\"timeout\",\"message\":"
+              "\"delivery unknown: tracking abandoned, the message may still be delivered\"}}");
+
+    exec(1, "c2", "sms send 0611 hi");
+    g_clients[1].gone = true;
+    ctl_cmd_tick();
+    assert(g_nwarn == 1);
+    EXPECT_EQ(g_warn[0],
+              "sms ref=42: client gone, tracking abandoned (already submitted: delivery not recalled)");
+}
+
+static void test_sms_send_too_long(void)
+{
+    char line[400] = "sms send 0611 ";
+    size_t k = strlen(line);
+
+    reset();
+    memset(line + k, 'a', 161);
+    line[k + 161] = '\0';
+    EXPECT_HAS(exec(0, "l1", line), ERR("l1", "too_long"));
+    line[k + 160] = '\0';
+    assert(exec(0, "l2", line) == NULL);        /* 160 GSM characters fit */
+    m.poll = AT_SMS_ACK;
+    ctl_cmd_tick();
+    /* 71 UCS2 characters (Cyrillic, not in GSM 7-bit) do not. */
+    line[k] = '\0';
+    for (int i = 0; i < 71; i++)
+        strcat(line, "\xd0\xb6");
+    EXPECT_HAS(exec(0, "l3", line), ERR("l3", "too_long"));
+    assert(m.sms_send_calls == 1);
+    line[strlen(line) - 2] = '\0';             /* 70 fit */
+    assert(exec(0, "l4", line) == NULL);
+    assert(m.sms_send_calls == 2 && m.sent[m.sent_len - 141] == 140);
+}
+
+static void test_sms_send_non_bmp(void)
+{
+    reset();
+    EXPECT_HAS(exec(0, "n1", "sms send 0611 \xf0\x9f\x93\xb1"), ERR("n1", "invalid"));
+    assert(m.sms_send_calls == 0);
+}
+
+static void test_sms_send_errors(void)
+{
+    static const struct { int rc; const char *code; } map[] = {
+        { -ENOSPC, "busy" }, { -EAGAIN, "not_registered" }, { -ENODEV, "not_supported" },
+        { -EINVAL, "invalid" }, { -EMSGSIZE, "invalid" }, { -EIO, "failure" },
+    };
+    char want[128];
+
+    reset();
+    for (size_t i = 0; i < sizeof(map) / sizeof(map[0]); i++) {
+        m.rc = map[i].rc;
+        snprintf(want, sizeof(want), ERR("x", "%s"), map[i].code);
+        EXPECT_HAS(exec(0, "x", "sms send 0611 hi"), want);
+    }
+    assert(g_clients[0].ndefer == 0);
+    m.rc = 0;
+    m.sms_enabled = false;
+    m.sms_send_calls = 0;
+    EXPECT_HAS(exec(0, "y", "sms send 0611 hi"), ERR("y", "not_supported"));
+    EXPECT_HAS(exec(0, "z", "sms list"), ERR("z", "not_supported"));
+    assert(m.sms_send_calls == 0);
+    m.sms_enabled = true;
+    EXPECT_HAS(exec(0, "u", "sms frob"), ERR("u", "unknown_command"));
+}
+
+/* SMS-DELIVER from +33611223344, UCS2 "é€\n\"", 2026-12-07 10:20:30 +01. */
+static void store_ucs2(uint32_t index, bool unread)
+{
+    static const uint8_t pdu[] = {
+        0x00,                                       /* no SCA */
+        0x04, 0x0b, 0x91, 0x33, 0x16, 0x21, 0x32, 0x43, 0xf4,
+        0x00, 0x08,                                 /* PID, DCS UCS2 */
+        0x62, 0x21, 0x70, 0x01, 0x02, 0x03, 0x40,   /* SCTS */
+        0x08, 0x00, 0xe9, 0x20, 0xac, 0x00, 0x0a, 0x00, 0x22,
+    };
+    size_t i = m.nstore++;
+
+    m.store[i].index = index;
+    memcpy(m.store[i].pdu, pdu, sizeof(pdu));
+    m.store[i].len = sizeof(pdu);
+    m.store[i].unread = unread;
+}
+
+static void test_sms_read_decodes_utf8(void)
+{
+    reset();
+    store_ucs2(3, true);
+    EXPECT_EQ(exec(0, "r1", "sms read 3"),
+              "{\"id\":\"r1\",\"ok\":true,\"result\":{\"index\":3,\"unread\":true,"
+              "\"from\":\"+33611223344\",\"time\":\"26/12/07,10:20:30+04\","
+              "\"text\":\"\xc3\xa9\xe2\x82\xac\\u000a\\\"\"}}");
+    assert(!m.store[0].unread);     /* read, as +CMGR and MBIM do */
+    EXPECT_HAS(exec(0, "r2", "sms read 3"), "\"unread\":false");
+    EXPECT_EQ(exec(0, "l", "sms list"),
+              "{\"id\":\"l\",\"ok\":true,\"result\":{\"messages\":[{\"index\":3,"
+              "\"unread\":false,\"from\":\"+33611223344\","
+              "\"time\":\"26/12/07,10:20:30+04\"}]}}");
+    EXPECT_HAS(exec(0, "r3", "sms read 4"), ERR("r3", "not_found"));
+    EXPECT_HAS(exec(0, "r4", "sms read"), ERR("r4", "invalid"));
+    EXPECT_HAS(exec(0, "r5", "sms read 3x"), ERR("r5", "invalid"));
+}
+
+static void test_sms_delete_missing(void)
+{
+    reset();
+    store_ucs2(3, false);
+    EXPECT_HAS(exec(0, "d1", "sms delete 9"), ERR("d1", "not_found"));
+    EXPECT_EQ(exec(0, "d2", "sms delete 3"), OK_EMPTY("d2"));
+    assert(m.nstore == 0);
+    EXPECT_HAS(exec(0, "d3", "sms delete 3"), ERR("d3", "not_found"));
+    EXPECT_EQ(exec(0, "l", "sms list"),
+              "{\"id\":\"l\",\"ok\":true,\"result\":{\"messages\":[]}}");
+}
+
+/* sms list at its worst (every header field at its maximum, escaped) fits
+ * CTL_CMD_JSON_MAX. */
+static void test_sms_list_worst_case_fits(void)
+{
+    uint8_t pdu[64];
+    size_t k = 0;
+    const char *r;
+
+    reset();
+    /* Alphanumeric OA: 11 septets of LF (0x0a), each escaped as \u000a. */
+    uint8_t sept[11];
+    unsigned acc = 0, bits = 0;
+
+    memset(sept, 0x0a, sizeof(sept));
+    pdu[k++] = 0x00;                    /* no SCA */
+    pdu[k++] = 0x04;
+    pdu[k++] = 20;                      /* 20 semi-octets = 10 octets */
+    pdu[k++] = 0xd0;                    /* alphanumeric */
+    for (size_t i = 0; i < sizeof(sept); i++) {
+        acc |= (unsigned)sept[i] << bits;
+        bits += 7;
+        while (bits >= 8 && k < 14) {
+            pdu[k++] = (uint8_t)acc;
+            acc >>= 8;
+            bits -= 8;
+        }
+    }
+    while (k < 14)
+        pdu[k++] = (uint8_t)acc, acc >>= 8;
+    pdu[k++] = 0x00;                    /* PID */
+    pdu[k++] = 0x00;                    /* DCS */
+    for (int i = 0; i < 7; i++)
+        pdu[k++] = 0x99;                /* SCTS */
+    pdu[k++] = 0;                       /* UDL */
+    for (size_t i = 0; i < 4; i++) {
+        m.store[i].index = UINT32_MAX - (uint32_t)i;
+        memcpy(m.store[i].pdu, pdu, k);
+        m.store[i].len = k;
+    }
+    m.nstore = 4;
+    r = exec(0, "1234567890abcdef", "sms list");
+    assert(r && strlen(r) < CTL_CMD_JSON_MAX);
+    EXPECT_HAS(r, "\"index\":4294967295,");
+    EXPECT_HAS(r, "\"from\":\"\\u000a\\u000a");
+}
+
+/* Every slot held (one deferred send per client): a slot whose client left
+ * is released for a new send (cancel, WARN, done); none left: busy and
+ * nothing submitted. */
+static void test_sms_send_slots_full(void)
+{
+    char id[8];
+
+    reset();
+    for (int i = 0; i < CTL_CLIENTS_MAX; i++) {
+        snprintf(id, sizeof(id), "f%d", i);
+        assert(exec(i, id, "sms send 0611 hi") == NULL);
+    }
+    assert(m.sms_send_calls == CTL_CLIENTS_MAX);
+    EXPECT_HAS(exec(CTL_CLIENTS_MAX, "x1", "sms send 0611 hi"), ERR("x1", "busy"));
+    assert(m.sms_send_calls == CTL_CLIENTS_MAX && m.cancel_calls == 0);
+
+    g_clients[3].gone = true;
+    assert(exec(CTL_CLIENTS_MAX, "x2", "sms send 0611 hi") == NULL);
+    assert(m.sms_send_calls == CTL_CLIENTS_MAX + 1);
+    assert(m.cancel_calls == 1 && g_nwarn == 1 && g_clients[3].ndone == 1);
+    m.poll = AT_SMS_ACK;
+    ctl_cmd_tick();
+    for (int i = 0; i <= CTL_CLIENTS_MAX; i++)
+        assert(g_clients[i].ndone == g_clients[i].ndefer);
+    assert(m.cancel_calls == 1);
+}
+
 int main(void)
 {
+    ctl_cmd_set_clock(fake_now);
     test_status_fields();
     test_status_omits_empty();
     test_status_reject_causes();
@@ -621,6 +1345,29 @@ int main(void)
     test_subscribe_reply_failure_not_subscribed();
     test_hello_without_audio();
     test_worst_case_fits();
+    test_radio_off_on();
+    test_radio_bad_arg();
+    test_data_connect_busy_when_host_pending();
+    test_data_connect_already_same_dnn();
+    test_data_connect_other_dnn_busy();
+    test_data_disconnect_owned();
+    test_data_disconnect_force();
+    test_voice_errno_mapping();
+    test_voice_answer_default_incoming();
+    test_voice_hangup_default_live();
+    test_voice_dtmf_one_digit();
+    test_sms_send_ack();
+    test_sms_send_escape();
+    test_sms_send_timeout();
+    test_sms_send_client_gone_cancels();
+    test_sms_cancel_is_tracking_only();
+    test_sms_send_too_long();
+    test_sms_send_non_bmp();
+    test_sms_send_slots_full();
+    test_sms_send_errors();
+    test_sms_read_decodes_utf8();
+    test_sms_delete_missing();
+    test_sms_list_worst_case_fits();
     printf("ctl_cmd_test: all tests passed\n");
     return 0;
 }

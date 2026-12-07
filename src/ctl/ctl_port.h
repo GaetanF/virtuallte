@@ -95,6 +95,16 @@ void ctl_port_broadcast(const char *json_line);
 /* EP0. Marks the client as subscribed to broadcasts. */
 void ctl_client_subscribe(struct ctl_client *c);
 
+/* Number of subscribed clients that are not gone: the clients a broadcast
+ * would reach. Lock-free (one atomic load), callable from any thread; it
+ * lets the EP0 skip all event work when nobody listens. Only the EP0
+ * raises it (ctl_client_subscribe); the I/O thread may lower it at any
+ * time (a subscriber leaves), so on the EP0 a 0 stays 0 until the EP0
+ * itself subscribes a client, and a non-zero value may be stale by one
+ * departure (a broadcast then reaches nobody: harmless). A half-closed
+ * subscriber still counts until it is closed. */
+unsigned ctl_port_subscribers(void);
+
 /* Test-only: number of times the I/O thread returned from poll() since
  * the process started. Lets tests check that an idle port does not spin. */
 unsigned long ctl_port_debug_io_loops(void);

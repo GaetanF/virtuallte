@@ -177,8 +177,9 @@ tests/instance_test: tests/instance_test.c src/runtime/instance.c src/common/log
 tests/ctl_port_test: tests/ctl_port_test.c src/ctl/ctl_port.c src/ctl/ctl_port.h src/common/log.c
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(filter %.c,$^) -pthread $(LDLIBS)
 
-# ctl_cmd_test defines the ctl_port functions itself (fake transport).
-tests/ctl_cmd_test: tests/ctl_cmd_test.c src/ctl/ctl_cmd.c src/ctl/ctl_cmd.h src/at/at_engine.h src/common/log.c $(wildcard $(CURDIR)/debian/changelog)
+# ctl_cmd_test defines the ctl_port functions itself (fake transport) and
+# log_write (it captures the WARN lines): src/common/log.c is not linked.
+tests/ctl_cmd_test: tests/ctl_cmd_test.c src/ctl/ctl_cmd.c src/ctl/ctl_cmd.h src/at/at_engine.h src/at/sms_codec.c src/common/sms_address.c $(wildcard $(CURDIR)/debian/changelog)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(VLTE_VERSION_DEF) -o $@ $(filter %.c,$^) $(LDLIBS)
 
 tests/ims_ip_test: tests/ims_ip_test.c src/ims_service/ims_ip.c
