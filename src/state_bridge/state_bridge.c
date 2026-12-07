@@ -46,6 +46,8 @@ struct state_bridge {
     struct pcap_writer *pcap;
     struct apn_context_manager apn_contexts;
     struct ue_engine_snapshot prev;
+    /* Engine thread: the snapshot the frontends were last woken for. */
+    struct ue_engine_snapshot woken;
     bool prev_ims_registered;
     bool prev_host_bound;           /* g_modem_state.connect_session_bound */
     /* state_bridge_generation(): bumped by state_bridge_poll() (EP0 thread)
@@ -68,6 +70,32 @@ struct state_bridge {
 };
 
 static struct state_bridge *g_default_bridge;
+
+/* state_bridge_set_wake(): the EP0 loop's wake-up, called after every
+ * change state_bridge_poll() and the frontends' tick read. */
+static void (*g_wake)(void *);
+static void *g_wake_arg;
+
+void state_bridge_set_wake(void (*wake)(void *), void *arg)
+{
+    g_wake = wake;
+    g_wake_arg = arg;
+}
+
+static void wake_frontends(void)
+{
+    void (*wake)(void *) = g_wake;
+
+    if (wake)
+        wake(g_wake_arg);
+}
+
+/* IMS worker / voice threads: registration, call list, SMS results. */
+static void bridge_ims_notify_cb(void *user_data)
+{
+    (void)user_data;
+    wake_frontends();
+}
 
 static void ind_enqueue(struct state_bridge *b, enum mbim_bridge_indication ind);
 
@@ -140,6 +168,8 @@ static void *bridge_engine_worker(void *arg)
     ue_network_adapter_set_transport(&b->engine.ctx.ran);
     ue_network_adapter_set_security_ctx(&b->engine.ctx.nas_sec);
     for (;;) {
+        bool changed;
+
         pthread_mutex_lock(&b->engine_lock);
         bridge_execute_commands(b);
         if (!atomic_load(&b->engine_running)) {
@@ -155,7 +185,15 @@ static void *bridge_engine_worker(void *arg)
                                    b->engine.ctx.ims_ip.ipv4_addr,
                                    b->engine.ctx.ims_has_pcscf,
                                    b->engine.ctx.ims_pcscf_ipv4);
+        /* The snapshot is refreshed only on this thread (commands, tick):
+         * a change is published (under the lock) before the wake-up. */
+        changed = memcmp(&b->woken, &b->engine.ctx.snapshot,
+                         sizeof(b->woken)) != 0;
+        if (changed)
+            memcpy(&b->woken, &b->engine.ctx.snapshot, sizeof(b->woken));
         pthread_mutex_unlock(&b->engine_lock);
+        if (changed)
+            wake_frontends();
         deadline += 10;
         uint64_t now = ue_timers_now_ms();
         if (deadline <= now)
@@ -211,6 +249,7 @@ static void ind_enqueue(struct state_bridge *b, enum mbim_bridge_indication ind)
 
     b->ind_queue[b->ind_tail] = ind;
     b->ind_tail = (b->ind_tail + 1) % 16;
+    wake_frontends();
     LOG_DBG(SBRG, "indication queued type=%d count=%d head=%d tail=%d",
             ind, ind_queue_count(b), b->ind_head, b->ind_tail);
 }
@@ -303,6 +342,7 @@ static int bridge_sms_downlink_cb(const uint8_t *pdu, size_t len, void *user_dat
     b->sms_tail = (b->sms_tail + 1) % 16;
     pthread_mutex_unlock(&b->sms_lock);
     LOG_DBG(SBRG, "incoming SMS queued len=%zu", len);
+    wake_frontends();
     return 0;
 }
 
@@ -390,6 +430,7 @@ int state_bridge_init_with_config(struct state_bridge **out_bridge,
 
     ims_service_set_tx_callback(bridge->ims, bridge_ims_ip_uplink_cb, bridge);
     ims_service_set_sms_downlink_callback(bridge->ims, bridge_sms_downlink_cb, bridge);
+    ims_service_set_notify_callback(bridge->ims, bridge_ims_notify_cb, bridge);
     /* IMS-only: downlink IMS IP packets routed from the RLS rx thread. */
     ue_up_set_internal_downlink_callback(&bridge->engine.ctx.up,
                                          bridge_ims_ip_downlink_cb,
