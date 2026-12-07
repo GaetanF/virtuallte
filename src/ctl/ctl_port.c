@@ -77,6 +77,7 @@
 #include "ctl_port.h"
 
 #include "../common/log.h"
+#include "../common/thread_name.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -793,6 +794,8 @@ static void *io_main(void *arg)
 {
     struct pollfd pfd[2 + CTL_CLIENTS_MAX];
     struct ctl_client *pc[2 + CTL_CLIENTS_MAX];
+
+    vlte_thread_set_name("vlte-ctl");
 
     (void)arg;
     while (!atomic_load(&g_stop)) {

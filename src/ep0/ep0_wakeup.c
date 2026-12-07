@@ -1,4 +1,5 @@
 #include "ep0_wakeup.h"
+#include "../common/thread_name.h"
 
 #include <errno.h>
 #include <string.h>
@@ -15,6 +16,8 @@ static void *wake_worker(void *arg)
 {
     struct ep0_wakeup *wakeup = arg;
     const struct timespec period = { .tv_sec = 0, .tv_nsec = 10000000 };
+
+    vlte_thread_set_name("vlte-ep0-wake");
 
     while (atomic_load(&wakeup->running)) {
         struct timespec remaining = period;

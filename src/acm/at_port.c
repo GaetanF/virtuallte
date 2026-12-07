@@ -17,6 +17,7 @@
 #include "../ue_engine/ue_types.h"
 #include "../usb/usb_dev.h"
 #include "../usb/usb_profile.h"
+#include "../common/thread_name.h"
 
 static struct at_engine *g_at;
 
@@ -301,6 +302,8 @@ void *acm_rx_worker(struct usb_worker *worker)
     struct usb_dev *dev = worker->arg;
     char rx[512];
 
+    vlte_thread_set_name("vlte-acm-rx");
+
     while (usb_worker_running(worker)) {
         int ep = usb_dev_ep(dev, USB_EP_ACM_OUT);
         int n;
@@ -329,6 +332,8 @@ void *acm_tx_worker(struct usb_worker *worker)
 {
     struct usb_dev *dev = worker->arg;
     char tx[4096];
+
+    vlte_thread_set_name("vlte-acm-tx");
 
     while (usb_worker_running(worker)) {
         int n = at_engine_output(g_at, tx, sizeof(tx), 200);

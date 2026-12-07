@@ -10,6 +10,7 @@
 #include "../usb/usb_dev.h"
 #include "../usb/usb_profile.h"
 #include "../voice/usb_pcm.h"
+#include "../common/thread_name.h"
 
 #define PKT_BYTES (USB_AUDIO_PKT_SAMPLES * 2)
 
@@ -43,6 +44,8 @@ void *uac_out_worker(struct usb_worker *worker)
     struct usb_dev *dev = worker->arg;
     int16_t pkt[64];
 
+    vlte_thread_set_name("vlte-uac-out");
+
     while (usb_worker_running(worker)) {
         int ep = usb_dev_ep(dev, USB_EP_AUDIO_OUT);
         int n;
@@ -71,6 +74,8 @@ void *uac_in_worker(struct usb_worker *worker)
     struct usb_dev *dev = worker->arg;
     int16_t pkt[USB_AUDIO_PKT_SAMPLES];
     bool have = false;
+
+    vlte_thread_set_name("vlte-uac-in");
 
     while (usb_worker_running(worker)) {
         int ep = usb_dev_ep(dev, USB_EP_AUDIO_IN);

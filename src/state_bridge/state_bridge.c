@@ -18,6 +18,7 @@
 #include "../ue_engine/ue_up.h"
 #include "../runtime/ue_instance_config.h"
 #include "../runtime/ue_timers.h"
+#include "../common/thread_name.h"
 
 enum bridge_command_type {
     BRIDGE_RADIO, BRIDGE_REGISTER, BRIDGE_CONNECT, BRIDGE_DISCONNECT
@@ -133,6 +134,8 @@ static void *bridge_engine_worker(void *arg)
 {
     struct state_bridge *b = arg;
     uint64_t deadline = ue_timers_now_ms();
+
+    vlte_thread_set_name("vlte-engine");
 
     ue_network_adapter_set_transport(&b->engine.ctx.ran);
     ue_network_adapter_set_security_ctx(&b->engine.ctx.nas_sec);

@@ -30,6 +30,7 @@
 #include "ue_engine/ue_engine.h"
 #include "common/log.h"
 #include "common/usb_worker.h"
+#include "common/thread_name.h"
 
 static uint8_t last_mbim_cmd[4096];
 static uint32_t last_mbim_cmd_len = 0;
@@ -1166,6 +1167,8 @@ static uint32_t dl_fifo_pop(uint8_t *out, uint32_t cap)
 /* Dedicated thread: blocking-writes queued NTBs to the MBIM data IN endpoint. */
 static void *mbim_dl_worker(struct usb_worker *worker)
 {
+    vlte_thread_set_name("vlte-mbim-dl");
+
     while (usb_worker_running(worker)) {
         uint8_t tx[4096];
         uint32_t n = dl_fifo_pop(tx, sizeof(tx));
@@ -1429,6 +1432,8 @@ static void ul_deframe_cb(void *user, const uint8_t *dg, uint32_t dg_len)
  * NTB16 into IP datagrams and injects them into the engine uplink path. */
 static void *mbim_data_worker(struct usb_worker *worker)
 {
+    vlte_thread_set_name("vlte-mbim-ul");
+
     while (usb_worker_running(worker)) {
         uint8_t rx[4096];
         struct usb_dev *dev = g_usb_dev;

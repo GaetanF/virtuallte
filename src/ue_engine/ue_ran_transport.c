@@ -27,6 +27,7 @@
 #include <sys/types.h>
 
 #include "../common/log.h"
+#include "../common/thread_name.h"
 
 static void *ran_hb_worker(void *arg);
 static void *ran_rx_worker(void *arg);
@@ -164,6 +165,8 @@ static void *ran_hb_worker(void *arg)
 {
     struct ue_ran_transport_ctx *t = arg;
     uint8_t buf[64];
+
+    vlte_thread_set_name("vlte-rls-hb");
 
     while (t->hb_run) {
         pthread_mutex_lock(&t->hb_lock);
@@ -857,6 +860,8 @@ int ue_ran_transport_tick(struct ue_ran_transport_ctx *t, uint64_t now_ms)
 static void *ran_rx_worker(void *arg)
 {
     struct ue_ran_transport_ctx *t = (struct ue_ran_transport_ctx *)arg;
+
+    vlte_thread_set_name("vlte-rls-rx");
 
     while (t->rx_run) {
         struct pollfd pfd;

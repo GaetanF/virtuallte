@@ -26,6 +26,7 @@
 #include "ims_sms.h"
 #include "ims_sms_tracker.h"
 #include "ims_service_internal.h"
+#include "../common/thread_name.h"
 
 /* ------------------------------------------------------------------------ */
 /* helpers                                                                   */
@@ -592,6 +593,8 @@ static void *ims_worker(void *arg)
 {
     struct ims_service *svc = arg;
     int rc = 0;
+
+    vlte_thread_set_name("vlte-ims");
 
     if (ims_sip_engine_create(&svc->engine) != 0) {
         LOG_ERR(IMS, "IMS SIP engine create failed");

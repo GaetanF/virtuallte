@@ -8,6 +8,7 @@
 
 #include "usb_ch9.h"
 #include "../common/log.h"
+#include "../common/thread_name.h"
 
 #define EP_SLOTS 32
 #define ASYNC_MAX 8         /* queued USB_IO_ASYNC writes per endpoint */
@@ -451,6 +452,8 @@ static void iso_service(struct usbip_engine *e, struct ep *ep)
 static void *iso_clock(void *arg)
 {
     struct usbip_engine *e = arg;
+
+    vlte_thread_set_name("vlte-iso-clk");
 
     pthread_mutex_lock(&e->lock);
     while (!e->stopped) {

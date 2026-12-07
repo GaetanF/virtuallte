@@ -22,6 +22,7 @@
 #include "usbip_engine.h"
 #include "usbip_proto.h"
 #include "../common/log.h"
+#include "../common/thread_name.h"
 
 #ifndef MSG_NOSIGNAL
 #define MSG_NOSIGNAL 0      /* macOS: SO_NOSIGPIPE is set on the socket */
@@ -164,6 +165,8 @@ static void *session_tx(void *arg)
 {
     struct session *s = arg;
 
+    vlte_thread_set_name("vlte-usbip-tx");
+
     for (;;) {
         struct usbip_msg *m;
 
@@ -237,6 +240,8 @@ static void *session_rx(void *arg)
 {
     struct usbip_backend *b = arg;
     struct session *s;
+
+    vlte_thread_set_name("vlte-usbip-rx");
 
     pthread_mutex_lock(&b->session_lock);
     s = b->session;
@@ -421,6 +426,8 @@ static void *handshake_thread(void *arg)
     struct handshake *h = arg;
     struct usbip_backend *b = h->b;
 
+    vlte_thread_set_name("vlte-usbip-hs");
+
     handle_connection(b, h->fd, h->slot, h->peer);
     free(h);
     pthread_mutex_lock(&b->hs_lock);
@@ -472,6 +479,8 @@ static void start_handshake(struct usbip_backend *b, int fd, const char *peer)
 static void *acceptor(void *arg)
 {
     struct usbip_backend *b = arg;
+
+    vlte_thread_set_name("vlte-usbip-acc");
 
     while (!atomic_load(&b->stopping)) {
         struct pollfd pfd = { .fd = b->listen_fd, .events = POLLIN };
