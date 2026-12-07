@@ -1,0 +1,635 @@
+"""tools/vlte against a fake control socket (and the fake MBIM modem for
+the legacy --device path)."""
+
+import json
+import os
+import select
+import struct
+import subprocess
+import sys
+import threading
+import time
+import unittest
+from unittest import mock
+
+from fake_ctl import (DROP, SILENT, Chunked, Err, FakeServer, Seq, rmtree,
+                      short_tmpdir)
+from fake_mbim import FakeModem, VOICE_UUID, call_list, norm_time, run_tool
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+TOOL = os.path.join(HERE, "..", "..", "tools", "vlte")
+sys.path.insert(0, os.path.join(HERE, "..", "..", "tools", "python"))
+from vlte import ctl  # noqa: E402
+
+try:
+    import pty  # noqa: F401  (probe: openpty below needs a pty driver)
+    import termios
+    for _fd in os.openpty():
+        os.close(_fd)
+    HAVE_PTY = True
+except (ImportError, OSError):
+    HAVE_PTY = False
+
+NUM = "+33611223344"
+STATUS = {
+    "instance": "ue1",
+    "modem": {"manufacturer": "VirtualLTE", "model": "vLTE",
+              "imei": "350000000000001"},
+    "sim": {"ready": True, "imsi": "001010000000001"},
+    "radio": {"on": True},
+    "registration": {"state": "registered", "mm_state": "registered",
+                     "plmn": "00101"},
+    "data": {"state": "active", "dnn": "internet", "ipv4": "10.45.0.2",
+             "dns": ["8.8.8.8", "1.1.1.1"], "mtu": 1400, "attempt": 1,
+             "host_bound": False},
+    "ims": {"enabled": True, "pdu_active": True, "registered": True},
+    "voice": {"enabled": True, "calls": [
+        {"id": 1, "state": "active", "direction": "mo", "number": NUM},
+        {"id": 2, "state": "incoming", "direction": "mt"},
+        {"id": 3, "state": "unknown", "direction": "mt", "number": "+1"}]},
+    "sms": {"enabled": True, "used": 1, "capacity": 8},
+}
+
+
+def read_until(fd, marker, timeout):
+    """Bytes read from fd until `marker` is seen, EOF or timeout."""
+    out = b""
+    end = time.monotonic() + timeout
+    while marker not in out:
+        left = end - time.monotonic()
+        if left <= 0 or not select.select([fd], [], [], left)[0]:
+            break
+        try:
+            data = os.read(fd, 4096)
+        except OSError:
+            break
+        if not data:
+            break
+        out += data
+    return out
+
+
+def calls_event(seq, calls):
+    return {"event": "calls", "seq": seq, "data": {"calls": calls}}
+
+
+class CliTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = short_tmpdir()
+        self.addCleanup(rmtree, self.tmp)
+        self.rt = os.path.join(self.tmp, "run")
+        self.conf = os.path.join(self.tmp, "conf")
+        os.mkdir(self.rt)
+        os.mkdir(self.conf)
+        for p in (mock.patch.object(ctl, "CONF_DIR", self.conf),
+                  mock.patch.object(ctl, "SYSTEM_RUNTIME",
+                                    os.path.join(self.tmp, "sys")),
+                  mock.patch.object(ctl, "HELLO_TIMEOUT", 1.0)):
+            p.start()
+            self.addCleanup(p.stop)
+        env = mock.patch.dict(os.environ, {"VLTE_RUNTIME_DIR": self.rt})
+        env.start()
+        self.addCleanup(env.stop)
+        for k in ("VLTE_INSTANCE", "XDG_RUNTIME_DIR"):
+            os.environ.pop(k, None)
+
+    def server(self, name, responses=None, runtime=None, **kw):
+        srv = FakeServer(runtime or self.rt, name, responses, **kw).start()
+        self.addCleanup(srv.stop)
+        return srv
+
+    def vlte(self, *argv, stdin=None, env=None):
+        with mock.patch.dict(os.environ, env or {}):
+            return run_tool(TOOL, list(argv), stdin)
+
+    def stale(self, name):
+        srv = FakeServer(self.rt, name).start()
+        srv.stop(unlink=False)
+        return srv
+
+    def denied(self, name):
+        if os.geteuid() == 0:
+            self.skipTest("root bypasses socket permissions")
+        srv = self.server(name)
+        os.chmod(srv.path, 0)
+        return srv
+
+
+class Discovery(CliTest):
+    def test_list_states(self):
+        self.server("ue1")
+        self.stale("ue2")
+        open(os.path.join(self.conf, "ue3.conf"), "w").close()
+        open(os.path.join(self.conf, "ue1.conf"), "w").close()
+        want = {"ue1": "running", "ue2": "stale", "ue3": "stopped"}
+        if os.geteuid() != 0:           # root bypasses socket permissions
+            self.denied("ue4")
+            want["ue4"] = "denied"
+        out, err, rc = self.vlte("list", "--json")
+        self.assertEqual((err, rc), ("", 0))
+        self.assertEqual(len(out.splitlines()), 1)
+        got = {i["name"]: i["state"] for i in json.loads(out)["instances"]}
+        self.assertEqual(got, want)
+        ue1 = [i for i in json.loads(out)["instances"] if i["name"] == "ue1"][0]
+        self.assertEqual(ue1["path"], os.path.join(self.rt, "ue1", "control.sock"))
+        self.assertEqual(ue1["pid"], os.getpid())
+        out, err, rc = self.vlte("list")
+        lines = out.splitlines()
+        self.assertEqual(lines[0].split(), ["NAME", "STATE", "PID", "VERSION", "PATH"])
+        self.assertEqual(lines[1].split()[:2], ["ue1", "running"])
+        self.assertEqual(lines[3].split(), ["ue3", "stopped", "-", "-",
+                                            os.path.join(self.conf, "ue3.conf")])
+
+    def test_list_empty(self):
+        self.assertEqual(self.vlte("list"), ("no instance\n", "", 0))
+
+    def test_list_denied_vs_stale(self):
+        self.denied("ue1")
+        self.stale("ue2")
+        out, err, rc = self.vlte("--json", "list")
+        got = {i["name"]: i["state"] for i in json.loads(out)["instances"]}
+        self.assertEqual(got, {"ue1": "denied", "ue2": "stale"})
+        out, err, rc = self.vlte("-i", "ue1", "status")
+        self.assertEqual(rc, 5)
+        self.assertIn("virtuallte", err)
+        out, err, rc = self.vlte("-i", "ue2", "status")
+        self.assertEqual(rc, 3)
+        self.assertIn("instance ue2 is not running (stale socket", err)
+        # the only live instance is denied: 5, not 3
+        out, err, rc = self.vlte("status")
+        self.assertEqual(rc, 5)
+        self.assertIn("'virtuallte' group", err)
+
+    def test_list_does_not_hang_on_a_mute_socket(self):
+        srv = self.server("ue1")
+        srv.hello = SILENT
+        with mock.patch.object(ctl, "HELLO_TIMEOUT", 0.2):
+            srv._send = lambda entry, obj, _s=srv._send: (
+                True if obj is SILENT else _s(entry, obj))
+            t0 = time.monotonic()
+            out, err, rc = self.vlte("list", "--json")
+        self.assertLess(time.monotonic() - t0, 2.0)
+        self.assertEqual(json.loads(out)["instances"][0]["state"], "running")
+
+    def test_runtime_dir_mirrors_daemon(self):
+        self.assertEqual(ctl.runtime_dir(), self.rt)
+        with mock.patch.dict(os.environ, {"XDG_RUNTIME_DIR": "/x"}):
+            os.environ.pop("VLTE_RUNTIME_DIR")
+            want = "/x/virtuallte" if os.geteuid() else ctl.SYSTEM_RUNTIME
+            self.assertEqual(ctl.runtime_dir(), want)
+            self.assertEqual(ctl.runtime_dirs(), [ctl.SYSTEM_RUNTIME, "/x/virtuallte"])
+
+
+class Selection(CliTest):
+    def two(self):
+        for n in ("ue1", "ue2"):
+            self.server(n, {"status": {"instance": n}})
+
+    def test_select_priority(self):
+        self.two()
+        _, _, rc = self.vlte("status")
+        self.assertEqual(rc, 3)
+        out, _, rc = self.vlte("--json", "status", env={"VLTE_INSTANCE": "ue2"})
+        self.assertEqual((json.loads(out)["instance"], rc), ("ue2", 0))
+        out, _, rc = self.vlte("status", "--json", "-i", "ue1",
+                               env={"VLTE_INSTANCE": "ue2"})
+        self.assertEqual((json.loads(out)["instance"], rc), ("ue1", 0))
+        out, _, rc = self.vlte("-i", "ue2", "--json", "status")
+        self.assertEqual((json.loads(out)["instance"], rc), ("ue2", 0))
+
+    def test_select_implicit_single_running(self):
+        self.server("ue1", {"status": {"instance": "ue1"}})
+        open(os.path.join(self.conf, "ue3.conf"), "w").close()
+        self.stale("ue2")
+        out, err, rc = self.vlte("--json", "status")
+        self.assertEqual((json.loads(out)["instance"], rc), ("ue1", 0))
+
+    def test_stopped_never_implicit(self):
+        open(os.path.join(self.conf, "ue3.conf"), "w").close()
+        out, err, rc = self.vlte("status")
+        self.assertEqual(rc, 3)
+        self.assertIn("no instance is running", err)
+        out, err, rc = self.vlte("-i", "ue3", "status")
+        self.assertEqual(rc, 3)
+        self.assertIn("ue3 is stopped", err)
+
+    def test_select_ambiguous_exit_3(self):
+        self.two()
+        out, err, rc = self.vlte("status")
+        self.assertEqual((out, rc), ("", 3))
+        self.assertIn("ue1", err)
+        self.assertIn("ue2", err)
+        self.assertIn("--instance", err)
+
+    def test_select_ambiguous_across_bases(self):
+        sysrt = os.path.join(self.tmp, "sys")
+        xdg = os.path.join(self.tmp, "xdg")
+        a = self.server("ue1", runtime=sysrt)
+        b = self.server("ue1", runtime=os.path.join(xdg, "virtuallte"))
+        os.environ.pop("VLTE_RUNTIME_DIR")
+        env = {"XDG_RUNTIME_DIR": xdg}
+        for argv in (["status"], ["-i", "ue1", "status"]):
+            out, err, rc = self.vlte(*argv, env=env)
+            self.assertEqual(rc, 3)
+            self.assertIn(a.path, err)
+            self.assertIn(b.path, err)
+        out, err, rc = self.vlte("--json", "list", env=env)
+        self.assertEqual(sorted(i["path"] for i in json.loads(out)["instances"]),
+                         sorted([a.path, b.path]))
+
+    def test_select_none_exit_3(self):
+        out, err, rc = self.vlte("status")
+        self.assertEqual((out, rc), ("", 3))
+        self.assertIn("no instance", err)
+        out, err, rc = self.vlte("-i", "nope", "status")
+        self.assertEqual(rc, 3)
+
+    def test_invalid_name_is_usage_error(self):
+        self.server("ue1")
+        for argv, env in ((["-i", "", "status"], {}),
+                          (["-i", "UE1", "status"], {}),
+                          (["-i", "../ue1", "status"], {}),
+                          (["status"], {"VLTE_INSTANCE": "a b"})):
+            out, err, rc = self.vlte(*argv, env=env)
+            self.assertEqual(rc, 2, (argv, env))
+            self.assertIn("invalid instance name", err)
+
+    def test_named_probe_only_that_instance(self):
+        self.server("ue1", {"status": {"instance": "ue1"}})
+        self.server("ue2")
+        with mock.patch.object(ctl, "_probe", wraps=ctl._probe) as probe:
+            out, err, rc = self.vlte("-i", "ue1", "--json", "status")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual([c.args[0] for c in probe.call_args_list],
+                         [os.path.join(self.rt, "ue1", "control.sock")])
+
+    def test_select_unit(self):
+        I = ctl.Instance
+        run = [I("a", "running", "/r/a"), I("b", "stopped", "/c/b.conf")]
+        self.assertEqual(ctl.select(run, None, None).name, "a")
+        self.assertEqual(ctl.select(run, None, "a").name, "a")
+        with self.assertRaises(ctl.SelectError) as cm:
+            ctl.select(run, None, "b")
+        self.assertEqual(cm.exception.code, 3)
+        with self.assertRaises(ctl.SelectError) as cm:
+            ctl.select([I("a", "denied", "/r/a")], "a", None)
+        self.assertEqual(cm.exception.code, 5)
+
+
+class Commands(CliTest):
+    def test_status_json_passthrough(self):
+        srv = self.server("ue1", {"status": STATUS})
+        out, err, rc = self.vlte("--json", "status")
+        self.assertEqual((err, rc), ("", 0))
+        self.assertEqual(out.count("\n"), 1)
+        self.assertEqual(json.loads(out), STATUS)
+        self.assertEqual(srv.requests, ["status"])
+
+    def test_status_human_sections(self):
+        self.server("ue1", {"status": STATUS})
+        out, err, rc = self.vlte("status")
+        self.assertEqual((err, rc), ("", 0))
+        lines = out.splitlines()
+        for want in ("instance: ue1", "radio:", "  on: yes",
+                     "registration:", "  plmn: 00101",
+                     "data:", "  dns: 8.8.8.8, 1.1.1.1", "  host_bound: no",
+                     "voice:", "  calls:",
+                     "    call 1 MO active +33611223344",
+                     "    call 2 MT incoming (unknown)",
+                     "    call 3 MT 255 +1",
+                     "sms:", "  capacity: 8"):
+            self.assertIn(want, lines)
+        order = [l for l in lines if not l.startswith(" ")]
+        self.assertEqual(order, ["instance: ue1", "modem:", "sim:", "radio:",
+                                 "registration:", "data:", "ims:", "voice:",
+                                 "sms:"])
+        for fake in ("signal", "rssi", "roaming", "coverage"):
+            self.assertNotIn(fake, out)
+
+    def test_error_exit_1(self):
+        self.server("ue1", {"radio on": Err("busy", "busy")})
+        out, err, rc = self.vlte("radio", "on")
+        self.assertEqual((out, err, rc), ("", "error: busy: busy\n", 1))
+
+    def test_radio_ok(self):
+        srv = self.server("ue1", {"radio off": {}})
+        self.assertEqual(self.vlte("radio", "off"), ("radio off\n", "", 0))
+        self.assertEqual(self.vlte("radio", "off", "--json"), ("{}\n", "", 0))
+        self.assertEqual(srv.requests, ["radio off", "radio off"])
+
+    def test_request_timeout_exit_4(self):
+        self.server("ue1", {"status": SILENT})
+        t0 = time.monotonic()
+        out, err, rc = self.vlte("--timeout", "0.3", "status")
+        self.assertEqual(rc, 4)
+        self.assertIn("no answer", err)
+        self.assertLess(time.monotonic() - t0, 3.0)
+
+    def test_unreachable_exit_4(self):
+        self.server("ue1", {"status": DROP})
+        out, err, rc = self.vlte("status")
+        self.assertEqual(rc, 4)
+        self.assertIn("closed", err)
+
+    def test_correlation_with_interleaved_events(self):
+        noise = [{"event": "state", "seq": 3, "data": {"radio": {"on": False}}},
+                 {"id": "77", "ok": True, "result": {"wrong": True}},
+                 {"id": None, "ok": True, "result": {"wrong": True}}]
+        self.server("ue1", {"status": {"instance": "ue1"}},
+                    before={"status": noise})
+        out, err, rc = self.vlte("--json", "status")
+        self.assertEqual((json.loads(out), err, rc), ({"instance": "ue1"}, "", 0))
+
+    def test_dtmf_one_request_per_digit(self):
+        srv = self.server("ue1", {"voice dtmf 1 1 10": {}, "voice dtmf 1 # 10": {}})
+        out, err, rc = self.vlte("voice", "dtmf", "1", "1#", "--ms", "10")
+        self.assertEqual((out, err, rc), ("sent 1#\n", "", 0))
+        self.assertEqual(srv.requests, ["voice dtmf 1 1 10", "voice dtmf 1 # 10"])
+
+    def test_voice_answer_hangup_dial(self):
+        srv = self.server("ue1", {
+            "voice answer": {"id": 2}, "voice hangup 3": {"id": 3},
+            "voice dial +33611223344": {"id": 1},
+            "voice list": {"calls": [{"id": 1, "state": "dialing",
+                                      "direction": "mo", "number": NUM}]}})
+        self.assertEqual(self.vlte("voice", "answer"),
+                         ("answer call 2: accepted\n", "", 0))
+        self.assertEqual(self.vlte("voice", "hangup", "3"),
+                         ("hangup call 3: accepted\n", "", 0))
+        self.assertEqual(self.vlte("voice", "dial", NUM),
+                         ("call 1 MO dialing +33611223344\n", "", 0))
+        del srv.requests[:]
+        self.assertEqual(self.vlte("--json", "voice", "dial", NUM),
+                         ('{"id":1}\n', "", 0))
+        self.assertEqual(srv.requests, ["voice dial +33611223344"])
+
+    def test_dial_wait_ignores_an_unrelated_list(self):
+        other = {"id": 9, "state": "incoming", "direction": "mt"}
+        mine = {"id": 1, "state": "alerting", "direction": "mo", "number": NUM}
+        self.server("ue1", {"voice dial +33611223344": {"id": 1}},
+                    after={"voice dial +33611223344": [
+                        calls_event(1, [other]), calls_event(2, [other, mine]),
+                        calls_event(3, [other])]})
+        out, err, rc = self.vlte("--json", "voice", "dial", NUM, "--wait")
+        self.assertEqual((err, rc), ("", 0))
+        self.assertEqual([json.loads(l).get("seq") for l in out.splitlines()],
+                         [None, 1, 2, 3])
+
+    def test_framing_large_reply_in_pieces(self):
+        big = dict(STATUS, filler="é" * 60000)     # > 100 KiB in UTF-8 JSON
+        self.server("ue1", {"status": Chunked(big, size=1500, delay=0.002)})
+        out, err, rc = self.vlte("--json", "status")
+        self.assertEqual((err, rc), ("", 0))
+        self.assertGreater(len(out.encode()), 100 * 1024)
+        self.assertEqual(json.loads(out), big)
+
+    def test_dial_wait_follows_until_released(self):
+        rel = {"id": 1, "state": "released", "direction": "mo", "number": NUM,
+               "end_cause": 16}
+        self.server("ue1", {
+            "voice dial +33611223344": {"id": 1},
+            "voice list": {"calls": [{"id": 1, "state": "dialing",
+                                      "direction": "mo", "number": NUM}]}},
+            after={"voice list": [calls_event(1, [rel])]})
+        out, err, rc = self.vlte("voice", "dial", NUM, "--wait")
+        self.assertEqual((norm_time(out), err, rc), (
+            "call 1 MO dialing +33611223344\n"
+            "HH:MM:SS call 1 MO released +33611223344 cause=16\n", "", 0))
+
+    def test_bad_word_is_usage_error(self):
+        srv = self.server("ue1")
+        out, err, rc = self.vlte("data", "connect", "a b")
+        self.assertEqual(rc, 2)
+        self.assertEqual(srv.requests, [])
+
+    def test_sms(self):
+        srv = self.server("ue1", {
+            "sms list": {"messages": [{"index": 0, "unread": True,
+                                       "from": NUM, "time": "26/12/07,10:00:00+04"}]},
+            "sms read 0": {"index": 0, "unread": True, "from": NUM,
+                           "time": "t", "text": "hello\nworld"},
+            "sms send +33611223344 a\\\\b\\nc d": {"mr": 7}})
+        self.assertEqual(self.vlte("sms", "list"), (
+            "0 unread from +33611223344 at 26/12/07,10:00:00+04\n", "", 0))
+        self.assertEqual(self.vlte("sms", "read", "0"), (
+            "0 from +33611223344 at t\nhello\nworld\n", "", 0))
+        self.assertEqual(self.vlte("sms", "send", NUM, "a\\b\nc", "d"),
+                         ("sent, mr 7\n", "", 0))
+        self.assertEqual(srv.requests[-1], "sms send +33611223344 a\\\\b\\nc d")
+
+    def test_sms_send_waits_beyond_45s(self):
+        self.server("ue1", {"sms send +1 x": {"mr": 1}})
+        seen = []
+        real = ctl.Client.request_line
+
+        def spy(self_, line, timeout=None):
+            seen.append(timeout)
+            return real(self_, line, timeout)
+        with mock.patch.object(ctl.Client, "request_line", spy):
+            self.assertEqual(self.vlte("sms", "send", "+1", "x")[2], 0)
+        self.assertGreater(seen[-1], 45)
+
+    def test_audio_uses_hello_path(self):
+        self.server("ue1", hello={"audio_socket": "/x/audio.sock"})
+        with mock.patch("vlte.audio.main", return_value=0) as m:
+            out, err, rc = self.vlte("audio", "--tone", "1000", "--record", "r.wav")
+        self.assertEqual(rc, 0, err)
+        m.assert_called_once_with(["-s", "/x/audio.sock", "--tone", "1000",
+                                   "--record", "r.wav"])
+        with mock.patch("vlte.audio.main", return_value=0) as m:
+            self.assertEqual(self.vlte("audio", "-s", "/y")[2], 2)
+        m.assert_not_called()
+
+    def test_audio_without_socket_exit_1(self):
+        self.server("ue1")
+        with mock.patch("vlte.audio.main", return_value=0) as m:
+            out, err, rc = self.vlte("audio")
+        self.assertEqual(rc, 1)
+        self.assertIn("no audio socket", err)
+        m.assert_not_called()
+
+
+class Streaming(CliTest):
+    def test_monitor_json_until_eof(self):
+        evs = [{"event": "state", "seq": 1, "data": {"radio": {"on": False}}},
+               calls_event(2, []), {"event": "sms", "seq": 3, "data": {"index": 4}}]
+        self.server("ue1", after={"subscribe": evs + [DROP]})
+        out, err, rc = self.vlte("monitor", "--json")
+        self.assertEqual([json.loads(l) for l in out.splitlines()], evs)
+        self.assertEqual(rc, 4)
+        self.assertIn("closed", err)
+        out, err, rc = self.vlte("monitor")
+        self.assertEqual(norm_time(out), "HH:MM:SS state radio on=no\n"
+                                         "HH:MM:SS no calls\n"
+                                         "HH:MM:SS sms received, index 4\n")
+
+    def test_voice_monitor_auto_answer(self):
+        inc = {"id": 5, "state": "incoming", "direction": "mt", "number": NUM}
+        srv = self.server("ue1", {"voice answer 5": {"id": 5}}, after={
+            "subscribe": [{"event": "state", "seq": 1, "data": {}},
+                          calls_event(2, [inc])],
+            "voice answer 5": [DROP]})
+        out, err, rc = self.vlte("voice", "monitor", "--auto-answer")
+        self.assertEqual(norm_time(out), "no calls\n"
+                                         "HH:MM:SS call 5 MT incoming +33611223344\n"
+                                         "  auto-answer call 5: SUCCESS\n")
+        self.assertIn("voice answer 5", srv.requests)
+
+    def test_shell_legacy_grammar_script(self):
+        """Task 1's shell script: the same lines as vlte-voice's golden."""
+        dialing = {"id": 1, "state": "dialing", "direction": "mo", "number": NUM}
+        active = dict(dialing, state="active")
+        srv = self.server("ue1", {
+            "subscribe": {"instance": "ue1", "seq": 0,
+                          "voice": {"enabled": True, "calls": []}},
+            "voice list": Seq([{"calls": []}, {"calls": [dialing]}]),
+            "voice dial +33611223344": {"id": 1}},
+            after={"voice dial +33611223344": [calls_event(1, [active])]})
+        out, err, rc = self.vlte(
+            "-i", "ue1", "shell",
+            stdin="list\ndial +33611223344\nwait active 1 2\nquit\n")
+        self.assertEqual(norm_time(out), "no calls\n"
+                                         "no calls\n"
+                                         "call 1 MO dialing +33611223344\n"
+                                         "HH:MM:SS call 1 MO active +33611223344\n"
+                                         "call 1 active\n")
+        self.assertEqual((err, rc), ("", 0))
+        self.assertEqual(srv.requests, ["subscribe", "voice list",
+                                        "voice dial +33611223344", "voice list"])
+
+    def test_shell_full_verbs_comments_and_first_error(self):
+        srv = self.server("ue1", {"status": {"instance": "ue1"},
+                                  "radio off": {}, "voice dtmf 1 # 100": {},
+                                  "voice dial *31#0611223344": {"id": 4},
+                                  "voice list": {"calls": []},
+                                  "sms send +1 don't -x \\\\ # 1": {"mr": 2},
+                                  "data connect": Err("busy", "in progress")})
+        out, err, rc = self.vlte("shell", stdin=(
+            "# a comment\nradio off  # trailing\n--json status\n"
+            "dtmf 1 #\ndial *31#0611223344  # lab\n"
+            "sms send +1 don't -x \\ # 1\n"
+            "bogus\ndata connect\nstatus\n"))
+        self.assertEqual(norm_time(out), "no calls\n"
+                                         "radio off\n"
+                                         '{"instance":"ue1"}\n'
+                                         "sent #\n"
+                                         "no calls\n"
+                                         "sent, mr 2\n"
+                                         "unknown command: bogus\n"
+                                         "error: busy: in progress\n")
+        self.assertEqual(rc, 1)
+        self.assertEqual(srv.requests, ["subscribe", "radio off", "status",
+                                        "voice dtmf 1 # 100",
+                                        "voice dial *31#0611223344",
+                                        "voice list",
+                                        "sms send +1 don't -x \\\\ # 1",
+                                        "data connect"])
+
+    def test_client_poll_takes_a_whole_burst(self):
+        srv = self.server("ue1")
+        ev1 = {"event": "sms", "seq": 1, "data": {"index": 1}}
+        ev2 = {"event": "sms", "seq": 2, "data": {"index": 2}}
+        with ctl.Client(srv.path, timeout=2.0) as client:
+            self.assertEqual(client.hello["instance"], "ue1")
+            client.subscribe()
+            self.assertEqual(client.poll(0), [])
+            srv.push(ev1, ev2)                  # one send() for both
+            self.assertEqual(client.poll(2.0), [ev1, ev2])
+            self.assertFalse(client.pending())
+            srv.push(ev1)
+            self.assertEqual(client.poll(2.0), [ev1])
+
+    def test_shell_prints_a_burst_without_more_input(self):
+        """Two events in one send(), stdin open and silent: both print."""
+        ev1 = {"event": "sms", "seq": 1, "data": {"index": 1}}
+        ev2 = {"event": "sms", "seq": 2, "data": {"index": 2}}
+        srv = self.server("ue1")
+        proc = subprocess.Popen(
+            [sys.executable, TOOL, "-i", "ue1", "shell"], stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        try:
+            out = read_until(proc.stdout.fileno(), b"no calls\n", 5.0)
+            self.assertTrue(out.endswith(b"no calls\n"), out)
+            deadline = time.monotonic() + 5.0
+            while "subscribe" not in srv.requests and time.monotonic() < deadline:
+                time.sleep(0.01)
+            srv.push(ev1, ev2)
+            out = read_until(proc.stdout.fileno(), b"index 2\n", 3.0)
+            self.assertEqual(norm_time(out.decode()),
+                             "HH:MM:SS sms received, index 1\n"
+                             "HH:MM:SS sms received, index 2\n")
+        finally:
+            proc.stdin.close()
+            self.assertEqual(proc.wait(5), 0)
+            proc.stdout.close()
+            proc.stderr.close()
+
+    @unittest.skipUnless(HAVE_PTY, "no pty/termios here")
+    def test_tty_shell_restores_terminal_on_daemon_eof(self):
+        master, slave = os.openpty()
+        self.addCleanup(os.close, master)
+        self.addCleanup(os.close, slave)
+        before = termios.tcgetattr(slave)
+        self.assertTrue(before[3] & termios.ECHO and before[3] & termios.ICANON)
+        srv = self.server("ue1")
+        proc = subprocess.Popen([sys.executable, TOOL, "-i", "ue1", "shell"],
+                                stdin=slave,
+                                stdout=slave, stderr=slave,
+                                start_new_session=True)
+        out = read_until(master, b"> ", 5.0)       # at the readline prompt
+        self.assertIn(b"> ", out)
+        srv.drop()                                  # daemon EOF
+        drain = threading.Thread(target=read_until, args=(master, b"\0", 3.0),
+                                 daemon=True)
+        drain.start()
+        self.assertEqual(proc.wait(5), 4)
+        after = termios.tcgetattr(slave)
+        self.assertTrue(after[3] & termios.ECHO, "ECHO left off")
+        self.assertTrue(after[3] & termios.ICANON, "ICANON left off")
+
+    def test_shell_wait_timeout(self):
+        self.server("ue1")
+        out, err, rc = self.vlte("shell", stdin="wait active 1 0.2\n")
+        self.assertEqual((out, rc), ("no calls\nerror: timeout waiting for active\n", 1))
+
+
+class DeviceMode(unittest.TestCase):
+    def test_device_mode_is_legacy(self):
+        calls = call_list([(2, 0, False, 0, NUM), (3, 4, True, 0, "")])
+        with FakeModem({(VOICE_UUID, 6): (0, calls)}) as modem:
+            out, err, rc = run_tool(TOOL, ["--device", "/dev/cdc-wdm0",
+                                           "voice", "list"])
+        self.assertEqual(out, "call 2 MO active +33611223344\n"
+                              "call 3 MT incoming (unknown)\n")
+        self.assertEqual((err, rc), ("", 0))
+        self.assertEqual(modem.commands, [(VOICE_UUID, 6, False, b"")])
+
+    def test_device_mode_dtmf_and_status_error(self):
+        with FakeModem({(VOICE_UUID, 5): (0, b"")}) as modem:
+            out, err, rc = run_tool(TOOL, ["-d", "/dev/cdc-wdm1", "voice",
+                                           "dtmf", "1", "12", "--ms", "10"])
+        self.assertEqual((out, err, rc), ("sent 12\n", "", 0))
+        self.assertEqual(modem.commands, [
+            (VOICE_UUID, 5, True, struct.pack("<III", 1, 0x31, 10)),
+            (VOICE_UUID, 5, True, struct.pack("<III", 1, 0x32, 10))])
+        with FakeModem({(VOICE_UUID, 6): (7, b"")}):
+            out, err, rc = run_tool(TOOL, ["--device", "/dev/cdc-wdm0",
+                                           "voice", "list"])
+        self.assertEqual((out, err, rc),
+                         ("", "error: CALL_LIST: NOT_REGISTERED\n", 1))
+
+    def test_device_mode_voice_only(self):
+        out, err, rc = run_tool(TOOL, ["--device", "/dev/cdc-wdm0", "status"])
+        self.assertEqual(rc, 2)
+        self.assertIn("MBIM", err)
+
+    def test_help_documents_mbim_path(self):
+        res = subprocess.run([sys.executable, TOOL, "--help"],
+                             capture_output=True, text=True, cwd="/")
+        self.assertEqual(res.returncode, 0)
+        self.assertIn("--device", res.stdout)
+        self.assertIn("legacy MBIM path", res.stdout)
+
+
+if __name__ == "__main__":
+    unittest.main()
