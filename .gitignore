@@ -1,5 +1,7 @@
 # Build artifacts
 **/*.o
+# make: header dependencies of the objects (-MMD)
+/src/**/*.d
 /virtuallte
 
 # Unit-test binaries and macOS debug bundles
