@@ -37,6 +37,14 @@ void ims_service_set_pdu_active(struct ims_service *svc,
 void ims_service_set_tx_callback(struct ims_service *svc,
                                  ims_service_tx_ip_cb cb,
                                  void *user_data);
+/* Called on an IMS thread, with the service lock held (it must only wake
+ * someone, without blocking or calling back into the service), after a
+ * change visible through ims_service_registered(),
+ * ims_service_poll_sms_result() or the call list. */
+typedef void (*ims_service_notify_cb)(void *user_data);
+void ims_service_set_notify_callback(struct ims_service *svc,
+                                     ims_service_notify_cb cb, void *user_data);
+
 void ims_service_set_sms_downlink_callback(struct ims_service *svc,
                                            ims_service_sms_downlink_cb cb,
                                            void *user_data);

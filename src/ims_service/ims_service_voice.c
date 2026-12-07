@@ -300,6 +300,7 @@ static void publish_list(struct ims_service *svc, uint64_t now)
         memcpy(v->list, list, n * sizeof(list[0]));
         v->n_list = n;
         v->gen++;
+        ims_service_notify_locked(svc);
     }
     pthread_mutex_unlock(&svc->lock);
 }
@@ -500,6 +501,7 @@ int ims_service_call_dial(struct ims_service *svc, const char *number,
                          sizeof(v->list[0].number), "%s", number);
                 v->n_list++;
                 v->gen++;
+                ims_service_notify_locked(svc);
             }
         }
     }

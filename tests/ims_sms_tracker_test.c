@@ -66,6 +66,28 @@ static void test_error_and_timeout(void)
     assert(r == IMS_SMS_RESULT_TIMEOUT);
 }
 
+/* expire(): what the IMS worker uses to wake the pollers at the deadline. */
+static void test_expire(void)
+{
+    struct ims_sms_tracker t;
+    enum ims_sms_result r = IMS_SMS_RESULT_NONE;
+    uint64_t next;
+    uint32_t a, b;
+
+    ims_sms_tracker_init(&t);
+    assert(!ims_sms_tracker_expire(&t, 0, &next) && next == UINT64_MAX);
+    a = ims_sms_tracker_add(&t, 0, 100);
+    b = ims_sms_tracker_add(&t, 0, 300);
+    assert(!ims_sms_tracker_expire(&t, 50, &next) && next == 100);
+    /* An answered entry no longer has a deadline. */
+    assert(ims_sms_tracker_on_response(&t, (uint8_t)b, IMS_SMS_RESULT_ACK));
+    assert(!ims_sms_tracker_expire(&t, 50, &next) && next == 100);
+    assert(ims_sms_tracker_expire(&t, 100, &next) && next == UINT64_MAX);
+    assert(!ims_sms_tracker_expire(&t, 200, &next));     /* once */
+    assert(ims_sms_tracker_poll(&t, a, 100, &r) == 0 && r == IMS_SMS_RESULT_TIMEOUT);
+    assert(ims_sms_tracker_poll(&t, b, 100, &r) == 0 && r == IMS_SMS_RESULT_ACK);
+}
+
 static void test_local_send_failure(void)
 {
     struct ims_sms_tracker t;
@@ -177,6 +199,7 @@ int main(void)
 {
     test_add_and_pending_poll();
     test_error_and_timeout();
+    test_expire();
     test_local_send_failure();
     test_discard_frees_slot();
     test_rp_mr_reuse_guard();

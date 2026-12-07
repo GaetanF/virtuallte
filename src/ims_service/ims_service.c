@@ -195,8 +195,9 @@ static void on_mo_sms_response(void *ud, int status,
     /* No relay-layer answer can follow a failed SIP transaction. */
     LOG_WRN(IMS, "IMS SMS MESSAGE ref=%u failed (status %d)", reference, status);
     pthread_mutex_lock(&svc->lock);
-    (void)ims_sms_tracker_mark_reference(&svc->sms_tracker, reference,
-                                         IMS_SMS_RESULT_SEND_FAILED);
+    if (ims_sms_tracker_mark_reference(&svc->sms_tracker, reference,
+                                       IMS_SMS_RESULT_SEND_FAILED))
+        ims_service_notify_locked(svc);
     pthread_mutex_unlock(&svc->lock);
 }
 
@@ -280,6 +281,8 @@ static void handle_sms_request(struct ims_service *svc,
                                               mt.report == IMS_RP_RESPONSE_ACK
                                                   ? IMS_SMS_RESULT_ACK
                                                   : IMS_SMS_RESULT_ERROR);
+        if (matched)
+            ims_service_notify_locked(svc);
         pthread_mutex_unlock(&svc->lock);
         if (mt.report == IMS_RP_RESPONSE_ACK)
             LOG_INF(IMS, "IMS SMS RP-ACK mr=%u matched=%s", mt.mr,
@@ -396,8 +399,9 @@ fail:
     LOG_WRN(IMS, "IMS SMS MESSAGE send failed ref=%u registered=%s",
             it->reference, ims_reg_is_registered(&svc->reg) ? "yes" : "no");
     pthread_mutex_lock(&svc->lock);
-    (void)ims_sms_tracker_mark_reference(&svc->sms_tracker, it->reference,
-                                         IMS_SMS_RESULT_SEND_FAILED);
+    if (ims_sms_tracker_mark_reference(&svc->sms_tracker, it->reference,
+                                       IMS_SMS_RESULT_SEND_FAILED))
+        ims_service_notify_locked(svc);
     pthread_mutex_unlock(&svc->lock);
 }
 
@@ -441,12 +445,21 @@ static void apply_pdu_state(struct ims_service *svc,
         send_register(svc);
 }
 
+void ims_service_notify_locked(struct ims_service *svc)
+{
+    if (svc->notify_cb)
+        svc->notify_cb(svc->notify_cb_data);
+}
+
 static void publish_registered(struct ims_service *svc)
 {
     bool reg = ims_reg_is_registered(&svc->reg);
 
     pthread_mutex_lock(&svc->lock);
-    svc->registered = reg;
+    if (svc->registered != reg) {
+        svc->registered = reg;
+        ims_service_notify_locked(svc);
+    }
     pthread_mutex_unlock(&svc->lock);
 }
 
@@ -465,6 +478,14 @@ static uint64_t sleep_budget(struct ims_service *svc, int engine_ms,
     deadline = ims_voice_budget(svc, now);
     if (deadline < budget)
         budget = deadline;
+    /* SMS relay timeouts: the frontends polling them are woken then. */
+    pthread_mutex_lock(&svc->lock);
+    if (ims_sms_tracker_expire(&svc->sms_tracker, now, &deadline))
+        ims_service_notify_locked(svc);
+    pthread_mutex_unlock(&svc->lock);
+    if (deadline != UINT64_MAX)
+        budget = deadline > now ? (deadline - now < budget ? deadline - now : budget)
+                                : 0;
     if (ims_sip_engine_pending(svc->engine) > 0 && budget > IMS_MAX_SLEEP_MS)
         budget = IMS_MAX_SLEEP_MS;
     return budget;
@@ -800,6 +821,17 @@ void ims_service_set_tx_callback(struct ims_service *svc,
     pthread_mutex_lock(&svc->lock);
     svc->tx_cb = cb;
     svc->tx_cb_data = user_data;
+    pthread_mutex_unlock(&svc->lock);
+}
+
+void ims_service_set_notify_callback(struct ims_service *svc,
+                                     ims_service_notify_cb cb, void *user_data)
+{
+    if (!svc)
+        return;
+    pthread_mutex_lock(&svc->lock);
+    svc->notify_cb = cb;
+    svc->notify_cb_data = user_data;
     pthread_mutex_unlock(&svc->lock);
 }
 

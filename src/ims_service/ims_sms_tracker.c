@@ -89,6 +89,27 @@ uint32_t ims_sms_tracker_add(struct ims_sms_tracker *t,
     return reference;
 }
 
+bool ims_sms_tracker_expire(struct ims_sms_tracker *t, uint64_t now_ms,
+                            uint64_t *next)
+{
+    bool expired = false;
+
+    *next = UINT64_MAX;
+    for (int i = 0; i < IMS_SMS_TRACKER_MAX; i++) {
+        struct ims_sms_tracker_entry *e = &t->entries[i];
+
+        if (!e->used || e->result != IMS_SMS_RESULT_NONE)
+            continue;
+        if (now_ms >= e->deadline_ms) {
+            e->result = IMS_SMS_RESULT_TIMEOUT;
+            expired = true;
+        } else if (e->deadline_ms < *next) {
+            *next = e->deadline_ms;
+        }
+    }
+    return expired;
+}
+
 bool ims_sms_tracker_on_response(struct ims_sms_tracker *t, uint8_t rp_mr,
                                  enum ims_sms_result result)
 {

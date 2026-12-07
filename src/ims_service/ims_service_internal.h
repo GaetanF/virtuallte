@@ -133,6 +133,8 @@ struct ims_service {
     void *tx_cb_data;
     ims_service_sms_downlink_cb sms_dl_cb;
     void *sms_dl_cb_data;
+    ims_service_notify_cb notify_cb;    /* svc->lock: ims_service_notify_locked */
+    void *notify_cb_data;
     struct ims_sms_tracker sms_tracker;
     struct ims_sms_item sms_queue[IMS_SMS_QUEUE_SIZE];
     int sms_head, sms_tail;
@@ -169,5 +171,8 @@ void ims_voice_flush_locked(struct ims_service *svc);
 /* RLS rx thread: datagram for a media port. */
 int ims_voice_queue_media(struct ims_service *svc, uint16_t dst_port,
                           const uint8_t *payload, size_t len);
+
+/* svc->lock held: tell the frontends something they poll changed. */
+void ims_service_notify_locked(struct ims_service *svc);
 
 #endif /* IMS_SERVICE_INTERNAL_H */
