@@ -13,19 +13,19 @@
  *     and the acknowledgements, expires the cells, and sleeps in poll()
  *     until a datagram, a wake-up or its next deadline: no periodic tick.
  *   - vlte-rls-dns: only when a configured gNB is a hostname (see "Name
- *     resolution" below), so that getaddrinfo() never runs on the datagram
- *     path, under a transport lock, or under the engine's lock.
+ *     resolution" below). getaddrinfo() runs in a killable helper process,
+ *     never on the datagram path, under a lock, or in this process.
  *   - the engine thread sends NAS/RRC PDUs and consumes nas_queue; the
  *     uplink data paths send DATA PDUs.
  */
 
 #include "ue_ran_transport.h"
 #include "ue_rls.h"
+#include "ue_ran_resolver.h"
 
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
-#include <netdb.h>
 #include <poll.h>
 #include <pthread.h>
 #include <stdatomic.h>
@@ -61,8 +61,11 @@ enum {
  *   - while CONNECTED, not renewed: the serving cell's address is the one
  *     its datagrams come from. A gNB that moves stops answering, the link
  *     is lost, and the name is resolved again;
- *   - a failure is retried after 1 s, doubling up to UE_RAN_DNS_RETRY_MAX_MS,
- *     and keeps the last address that resolved;
+ *   - a failure, or no answer within UE_RAN_DNS_TIMEOUT_MS, is retried
+ *     after 1 s, doubling up to UE_RAN_DNS_RETRY_MAX_MS, and keeps the last
+ *     address that resolved;
+ *   - the lookup runs in a helper process (ue_ran_resolver.h): radio off
+ *     and shutdown kill it instead of waiting for the name server;
  *   - nothing is resolved while the transport is stopped.
  * An IPv4 literal is converted once, by add_gnb, and never renewed.
  */
@@ -70,6 +73,7 @@ enum {
     UE_RAN_DNS_RENEW_MS      = 60000,
     UE_RAN_DNS_RETRY_MIN_MS  = 1000,
     UE_RAN_DNS_RETRY_MAX_MS  = 30000,
+    UE_RAN_DNS_TIMEOUT_MS    = 10000,   /* helper killed after this */
 };
 
 /* ---- Queue helpers ---- */
@@ -163,7 +167,7 @@ void ue_ran_transport_init(struct ue_ran_transport_ctx *t)
 
     pthread_mutex_init(&t->link_lock, NULL);
     pthread_mutex_init(&t->rx_lock, NULL);
-    mono_cond_init(&t->dns_cond);
+    t->dns_wake_rd = t->dns_wake_wr = -1;
     t->rx_thread_started = false;
     t->rx_run = false;
     t->dns_thread_started = false;
@@ -275,27 +279,98 @@ static bool any_hostname(const struct ue_ran_transport_ctx *t)
 
 /* ---- Name resolution (vlte-rls-dns) ---- */
 
-/* Blocking: called without any lock. */
-static int resolve_hostname(const char *address, uint16_t port,
-                            struct sockaddr_in *out)
+static void dns_wake(struct ue_ran_transport_ctx *t)
 {
-    struct addrinfo hints, *res = NULL;
+    static const uint8_t one = 1;
 
-    memset(&hints, 0, sizeof(hints));
-    hints.ai_family = AF_INET;
-    hints.ai_socktype = SOCK_DGRAM;
-    if (getaddrinfo(address, NULL, &hints, &res) != 0 || !res)
-        return -1;
-    if (res->ai_addrlen < sizeof(*out)) {
-        freeaddrinfo(res);
-        return -1;
-    }
-    memcpy(out, res->ai_addr, sizeof(*out));
-    out->sin_port = htons(port);
-    freeaddrinfo(res);
-    return 0;
+    if (t->dns_wake_wr >= 0)
+        (void)!write(t->dns_wake_wr, &one, 1);
 }
 
+static void dns_drain(struct ue_ran_transport_ctx *t)
+{
+    uint8_t buf[64];
+
+    while (read(t->dns_wake_rd, buf, sizeof(buf)) > 0)
+        ;
+}
+
+/* Sleep until woken or timeout_ms (-1: no timeout). */
+static void dns_sleep(struct ue_ran_transport_ctx *t, int timeout_ms)
+{
+    struct pollfd p = { .fd = t->dns_wake_rd, .events = POLLIN };
+
+    (void)poll(&p, 1, timeout_ms);
+    dns_drain(t);
+}
+
+/* A resolution in progress must give way: deinit or radio off. */
+static bool dns_must_abort(struct ue_ran_transport_ctx *t)
+{
+    bool abort_now;
+
+    pthread_mutex_lock(&t->link_lock);
+    abort_now = !t->dns_run || t->state == UE_RAN_TRANSPORT_IDLE;
+    pthread_mutex_unlock(&t->link_lock);
+    return abort_now;
+}
+
+/*
+ * Resolve one hostname through the helper process (ue_ran_resolver.h),
+ * waiting on its pipe and on the wake-up pipe: 1 resolved, 0 failed or
+ * timed out, -1 abandoned (deinit or radio off). Never blocks past a
+ * wake-up or UE_RAN_DNS_TIMEOUT_MS.
+ */
+static int resolve_hostname(struct ue_ran_transport_ctx *t,
+                            const struct ue_ran_gnb_endpoint *ep,
+                            struct sockaddr_in *out)
+{
+    uint64_t deadline = mono_now_ms() + UE_RAN_DNS_TIMEOUT_MS;
+    uint32_t ipv4;
+    pid_t pid;
+    int fd;
+
+    if (ue_ran_resolver_spawn(ep->address, &pid, &fd) < 0)
+        return 0;
+    for (;;) {
+        struct pollfd p[2] = {
+            { .fd = fd, .events = POLLIN },
+            { .fd = t->dns_wake_rd, .events = POLLIN },
+        };
+        uint64_t now = mono_now_ms();
+        int n;
+
+        if (now >= deadline) {
+            LOG_WRN(RAN, "gNB %s: name resolution timed out after %d ms",
+                    ep->address, UE_RAN_DNS_TIMEOUT_MS);
+            ue_ran_resolver_abort(pid, fd);
+            return 0;
+        }
+        n = poll(p, 2, (int)(deadline - now));
+        if (n > 0 && p[1].revents) {
+            dns_drain(t);
+            if (dns_must_abort(t)) {
+                ue_ran_resolver_abort(pid, fd);
+                return -1;
+            }
+        }
+        if (n > 0 && p[0].revents)
+            break;
+    }
+    if (ue_ran_resolver_finish(pid, fd, &ipv4) < 0)
+        return 0;
+    memset(out, 0, sizeof(*out));
+    out->sin_family = AF_INET;
+    out->sin_addr.s_addr = ipv4;
+    out->sin_port = htons(ep->port);
+    return 1;
+}
+
+/*
+ * vlte-rls-dns. Sleeps on its wake-up pipe (start, stop, link loss, deinit
+ * write it) until the next renewal; resolves in a helper process it can
+ * kill at once, so radio off and shutdown never wait for the resolver.
+ */
 static void *ran_dns_worker(void *arg)
 {
     struct ue_ran_transport_ctx *t = arg;
@@ -305,37 +380,53 @@ static void *ran_dns_worker(void *arg)
 
     vlte_thread_set_name("vlte-rls-dns");
 
-    pthread_mutex_lock(&t->link_lock);
-    while (t->dns_run) {
-        enum ue_ran_transport_state st = t->state;
+    for (;;) {
+        enum ue_ran_transport_state st;
         uint64_t now = mono_now_ms();
         struct sockaddr_in got[UE_RAN_TRANSPORT_MAX_GNB];
         bool ok[UE_RAN_TRANSPORT_MAX_GNB];
-        bool all_ok = true, fresh = false;
+        bool all_ok = true, fresh = false, run, kick, abandoned = false;
+
+        pthread_mutex_lock(&t->link_lock);
+        run = t->dns_run;
+        st = t->state;
+        kick = t->dns_kick;
+        if (st == UE_RAN_TRANSPORT_IDLE)
+            t->dns_kick = false;   /* start sets it with SEARCHING */
+        pthread_mutex_unlock(&t->link_lock);
+        if (!run)
+            break;
 
         if (st == UE_RAN_TRANSPORT_IDLE ||
-            (st == UE_RAN_TRANSPORT_CONNECTED && !t->dns_kick)) {
-            t->dns_kick = false;
+            (st == UE_RAN_TRANSPORT_CONNECTED && !kick)) {
             next_try_ms = 0;
-            (void)mono_cond_wait_until(&t->dns_cond, &t->link_lock,
-                                       MONO_FOREVER);
+            dns_sleep(t, -1);
             continue;
         }
-        if (!t->dns_kick && now < next_try_ms) {
-            (void)mono_cond_wait_until(&t->dns_cond, &t->link_lock,
-                                       next_try_ms);
+        if (!kick && now < next_try_ms) {
+            uint64_t d = next_try_ms - now;
+            dns_sleep(t, d > INT_MAX ? INT_MAX : (int)d);
             continue;
         }
+        pthread_mutex_lock(&t->link_lock);
         t->dns_kick = false;
         pthread_mutex_unlock(&t->link_lock);
 
         /* gnb_list names and ports are read-only once started. */
-        for (int i = 0; i < t->gnb_count; i++) {
-            ok[i] = t->gnb_list[i].literal ||
-                    resolve_hostname(t->gnb_list[i].address,
-                                     t->gnb_list[i].port, &got[i]) == 0;
+        for (int i = 0; i < t->gnb_count && !abandoned; i++) {
+            int rc = 1;
+
+            if (!t->gnb_list[i].literal)
+                rc = resolve_hostname(t, &t->gnb_list[i], &got[i]);
+            if (rc < 0)
+                abandoned = true;
+            ok[i] = rc > 0;
             if (!ok[i])
                 all_ok = false;
+        }
+        if (abandoned) {
+            next_try_ms = 0;
+            continue;
         }
 
         pthread_mutex_lock(&t->link_lock);
@@ -355,6 +446,7 @@ static void *ran_dns_worker(void *arg)
             ep->addr_len = sizeof(got[i]);
             ep->resolved = true;
         }
+        pthread_mutex_unlock(&t->link_lock);
         now = mono_now_ms();
         if (all_ok) {
             if (failing)
@@ -377,7 +469,6 @@ static void *ran_dns_worker(void *arg)
             ran_wake(t);
         }
     }
-    pthread_mutex_unlock(&t->link_lock);
     return NULL;
 }
 
@@ -387,7 +478,7 @@ static void dns_kick_locked(struct ue_ran_transport_ctx *t)
     if (!t->dns_thread_started)
         return;
     t->dns_kick = true;
-    pthread_cond_signal(&t->dns_cond);
+    dns_wake(t);
 }
 
 /* ---- Start / Stop ---- */
@@ -473,17 +564,26 @@ int ue_ran_transport_start(struct ue_ran_transport_ctx *t)
     }
 
     if (!t->dns_thread_started && any_hostname(t)) {
-        pthread_mutex_lock(&t->link_lock);
-        t->dns_run = true;
-        t->dns_kick = true;
-        /* Under link_lock: the rx thread reads it (dns_kick_locked). */
-        if (pthread_create(&t->dns_thread, NULL, ran_dns_worker, t) == 0) {
-            t->dns_thread_started = true;
+        int p[2];
+
+        if (pipe(p) == 0 && set_nonblock_cloexec(p[0]) == 0 &&
+            set_nonblock_cloexec(p[1]) == 0) {
+            t->dns_wake_rd = p[0];
+            t->dns_wake_wr = p[1];
+            pthread_mutex_lock(&t->link_lock);
+            t->dns_run = true;
+            t->dns_kick = true;
+            /* Under link_lock: the rx thread reads it (dns_kick_locked). */
+            if (pthread_create(&t->dns_thread, NULL, ran_dns_worker, t) == 0) {
+                t->dns_thread_started = true;
+            } else {
+                t->dns_run = false;
+                LOG_ERR(RAN, "failed to start gNB name resolution thread");
+            }
+            pthread_mutex_unlock(&t->link_lock);
         } else {
-            t->dns_run = false;
-            LOG_ERR(RAN, "failed to start gNB name resolution thread");
+            LOG_ERR(RAN, "gNB name resolution unavailable: pipe errno=%d", errno);
         }
-        pthread_mutex_unlock(&t->link_lock);
     }
 
     ran_wake(t);
@@ -514,8 +614,9 @@ void ue_ran_transport_stop(struct ue_ran_transport_ctx *t)
     memset(t->cells, 0, sizeof(t->cells));
     t->cell_count = 0;
     t->serving_cell_id = -1;
+    /* A resolution in progress is abandoned (its helper killed). */
     if (t->dns_thread_started)
-        pthread_cond_signal(&t->dns_cond);
+        dns_wake(t);
     pthread_mutex_unlock(&t->link_lock);
 
     pthread_mutex_lock(&t->rx_lock);
@@ -548,9 +649,9 @@ void ue_ran_transport_deinit(struct ue_ran_transport_ctx *t)
 
     /*
      * Join the threads BEFORE wiping the context, or they keep touching t
-     * (mutexes, queues) after the memset (use-after-free). The rx thread
-     * returns as soon as it is woken; the resolver once its current
-     * getaddrinfo() returns.
+     * (mutexes, queues) after the memset (use-after-free). Both return as
+     * soon as they are woken: the resolver kills its helper process, if
+     * any, without waiting for the name server.
      */
     if (t->rx_thread_started) {
         t->rx_run = false;
@@ -563,7 +664,7 @@ void ue_ran_transport_deinit(struct ue_ran_transport_ctx *t)
     if (t->dns_thread_started) {
         pthread_mutex_lock(&t->link_lock);
         t->dns_run = false;
-        pthread_cond_signal(&t->dns_cond);
+        dns_wake(t);
         pthread_mutex_unlock(&t->link_lock);
         pthread_join(t->dns_thread, NULL);
         t->dns_thread_started = false;
@@ -574,14 +675,18 @@ void ue_ran_transport_deinit(struct ue_ran_transport_ctx *t)
         close(t->wake_rd);
     if (t->wake_wr >= 0)
         close(t->wake_wr);
+    if (t->dns_wake_rd >= 0)
+        close(t->dns_wake_rd);
+    if (t->dns_wake_wr >= 0)
+        close(t->dns_wake_wr);
 
-    pthread_cond_destroy(&t->dns_cond);
     pthread_mutex_destroy(&t->rx_lock);
     pthread_mutex_destroy(&t->link_lock);
 
     memset(t, 0, sizeof(*t));
     t->socket_fd = -1;
     t->wake_rd = t->wake_wr = -1;
+    t->dns_wake_rd = t->dns_wake_wr = -1;
     t->serving_cell_id = -1;
 }
 

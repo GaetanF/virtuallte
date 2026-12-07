@@ -16,6 +16,7 @@
 #include "ctl/ctl_port.h"
 #include "uac/uac_port.h"
 #include "state_bridge/state_bridge.h"
+#include "ue_engine/ue_ran_resolver.h"
 #include "runtime/instance.h"
 #include "runtime/ue_instance_config.h"
 #include "usb/usb_dev.h"
@@ -140,6 +141,14 @@ int main(int argc, char **argv)
 {
     sigset_t stop_signals;
     struct sigaction action = {0};
+    /* This executable doubles as the gNB name resolver helper. */
+    int resolver_rc = ue_ran_resolver_main(argc, argv);
+
+    if (resolver_rc >= 0)
+        return resolver_rc;
+    if (ue_ran_resolver_use_self() < 0)
+        LOG_WRN(RAN, "own executable not found: gNB hostnames cannot be "
+                "resolved (IP addresses work)");
     sigemptyset(&stop_signals);
     sigaddset(&stop_signals, SIGINT);
     sigaddset(&stop_signals, SIGTERM);

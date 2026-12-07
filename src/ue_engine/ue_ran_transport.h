@@ -209,13 +209,13 @@ struct ue_ran_transport_ctx {
     bool            nas_queued;        /* rx thread: this step queued NAS */
 
     /* Name resolution thread (vlte-rls-dns): only when a gNB is a
-     * hostname. dns_cond (with link_lock) wakes it on start, stop, a
-     * state change and deinit. */
+     * hostname. Its pipe wakes it on start, stop, link loss and deinit;
+     * it also aborts a resolution in progress (helper process killed). */
     pthread_t       dns_thread;
     bool            dns_thread_started;
     bool            dns_run;           /* under link_lock */
     bool            dns_kick;          /* under link_lock: resolve now */
-    pthread_cond_t  dns_cond;
+    int             dns_wake_rd, dns_wake_wr;
 
     /* Invoked on the rx thread after each receive batch to drain DATA PDUs. */
     void          (*on_data_rx)(void *ctx);

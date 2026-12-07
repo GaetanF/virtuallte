@@ -9,6 +9,7 @@
  *   - a hostname is resolved off the datagram path and heartbeated;
  *   - concurrent senders during stop/start cycles, then deinit (TSan).
  */
+#include "../src/ue_engine/ue_ran_resolver.h"
 #include "../src/ue_engine/ue_ran_transport.h"
 #include "../src/ue_engine/ue_rls.h"
 #include "../src/common/mono_wait.h"
@@ -21,7 +22,9 @@
 #include <stdatomic.h>
 #include <stdio.h>
 #include <string.h>
+#include <errno.h>
 #include <sys/socket.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 static int g_gnb = -1;
@@ -306,11 +309,61 @@ static void test_concurrent_stop_start(void)
     printf("  concurrent senders with stop/start cycles ok\n");
 }
 
-int main(void)
+/* True when this process has no child left, running or zombie. */
+static bool no_children(void)
 {
+    return waitpid(-1, NULL, WNOHANG) < 0 && errno == ECHILD;
+}
+
+/*
+ * A name server that never answers (the helper for "hang.test" sleeps for
+ * ever): radio off and deinit kill the helper at once and reap it.
+ */
+static void test_resolver_hang(void)
+{
+    struct ue_ran_transport_ctx t;
+    uint64_t start;
+
+    configure(&t, "hang.test");
+    assert(ue_ran_transport_start(&t) == 0);
+    usleep(200 * 1000);
+    assert(!no_children());           /* the helper is resolving */
+    start = mono_now_ms();
+    ue_ran_transport_stop(&t);        /* radio off */
+    assert(mono_now_ms() - start < 50);
+    for (int i = 0; i < 100 && !no_children(); i++)
+        usleep(2000);
+    assert(no_children());            /* killed and reaped */
+
+    assert(ue_ran_transport_start(&t) == 0);   /* radio on: resolving */
+    usleep(200 * 1000);
+    assert(!no_children());
+    start = mono_now_ms();
+    ue_ran_transport_deinit(&t);
+    assert(mono_now_ms() - start < 300);
+    assert(no_children());
+    printf("  unanswered resolution: radio off and deinit kill the helper ok\n");
+}
+
+int main(int argc, char **argv)
+{
+    /* This test binary is its own resolver helper; "hang.test" never
+     * answers, like an unreachable name server. */
+    if (argc == 3 && strcmp(argv[1], UE_RAN_RESOLVER_ARG) == 0 &&
+        strcmp(argv[2], "hang.test") == 0) {
+        for (;;)
+            pause();
+    }
+    {
+        int rc = ue_ran_resolver_main(argc, argv);
+        if (rc >= 0)
+            return rc;
+    }
+    assert(ue_ran_resolver_use_self() == 0);
     gnb_open();
     test_link();
     test_hostname();
+    test_resolver_hang();
     test_concurrent_stop_start();
     close(g_gnb);
     printf("ue_ran_transport_test: all tests passed\n");

@@ -258,7 +258,7 @@ tests/ims_digest_test: tests/ims_digest_test.c src/ims_service/ims_digest.c
 tests/apn_context_test: tests/apn_context_test.c src/apn_context/apn_context.c src/common/log.c
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
 
-tests/ue_ran_transport_test: tests/ue_ran_transport_test.c src/ue_engine/ue_ran_transport.c src/ue_engine/ue_rls.c src/common/log.c
+tests/ue_ran_transport_test: tests/ue_ran_transport_test.c src/ue_engine/ue_ran_transport.c src/ue_engine/ue_ran_resolver.c src/ue_engine/ue_rls.c src/common/log.c
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
 
 tests/ue_rls_test: tests/ue_rls_test.c src/ue_engine/ue_rls.c
