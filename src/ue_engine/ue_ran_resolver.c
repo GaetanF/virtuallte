@@ -3,6 +3,10 @@
  * (see ue_ran_resolver.h).
  */
 
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE         /* pipe2 */
+#endif
+
 #include "ue_ran_resolver.h"
 
 #include <dirent.h>
@@ -140,11 +144,18 @@ int ue_ran_resolver_spawn(const char *hostname, pid_t *pid, int *fd)
                 "(ue_ran_resolver_use_self)");
         return -1;
     }
+#if defined(__linux__)
+    /* Close-on-exec from the start: no other spawn can inherit it. */
+    if (pipe2(p, O_CLOEXEC) < 0)
+        return -1;
+    if (fcntl(p[0], F_SETFL, O_NONBLOCK) < 0) {
+#else
     if (pipe(p) < 0)
         return -1;
     if (fcntl(p[0], F_SETFD, FD_CLOEXEC) < 0 ||
         fcntl(p[1], F_SETFD, FD_CLOEXEC) < 0 ||
         fcntl(p[0], F_SETFL, O_NONBLOCK) < 0) {
+#endif
         close(p[0]);
         close(p[1]);
         return -1;

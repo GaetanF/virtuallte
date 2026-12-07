@@ -19,6 +19,10 @@
  *     uplink data paths send DATA PDUs.
  */
 
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE         /* pipe2 */
+#endif
+
 #include "ue_ran_transport.h"
 #include "ue_rls.h"
 #include "ue_ran_resolver.h"
@@ -73,7 +77,10 @@ enum {
     UE_RAN_DNS_RENEW_MS      = 60000,
     UE_RAN_DNS_RETRY_MIN_MS  = 1000,
     UE_RAN_DNS_RETRY_MAX_MS  = 30000,
-    UE_RAN_DNS_TIMEOUT_MS    = 10000,   /* helper killed after this */
+    /* Helper killed after this. Above glibc's worst case for one name
+     * (RES_TIMEOUT 5 s x 2 attempts x 3 name servers): a slow resolver
+     * that works still answers. Stop never waits for it. */
+    UE_RAN_DNS_TIMEOUT_MS    = 35000,
 };
 
 /* ---- Queue helpers ---- */
@@ -566,8 +573,12 @@ int ue_ran_transport_start(struct ue_ran_transport_ctx *t)
     if (!t->dns_thread_started && any_hostname(t)) {
         int p[2];
 
+#if defined(__linux__)
+        if (pipe2(p, O_CLOEXEC | O_NONBLOCK) == 0) {
+#else
         if (pipe(p) == 0 && set_nonblock_cloexec(p[0]) == 0 &&
             set_nonblock_cloexec(p[1]) == 0) {
+#endif
             t->dns_wake_rd = p[0];
             t->dns_wake_wr = p[1];
             pthread_mutex_lock(&t->link_lock);

@@ -149,6 +149,10 @@ int main(int argc, char **argv)
     if (ue_ran_resolver_use_self() < 0)
         LOG_WRN(RAN, "own executable not found: gNB hostnames cannot be "
                 "resolved (IP addresses work)");
+    /* SIGCHLD ignored by whoever started us would make the kernel reap the
+     * resolver helpers behind our back (and their pid could be reused
+     * before we kill it): the default disposition keeps them ours. */
+    signal(SIGCHLD, SIG_DFL);
     sigemptyset(&stop_signals);
     sigaddset(&stop_signals, SIGINT);
     sigaddset(&stop_signals, SIGTERM);

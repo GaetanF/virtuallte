@@ -309,10 +309,24 @@ static void test_concurrent_stop_start(void)
     printf("  concurrent senders with stop/start cycles ok\n");
 }
 
-/* True when this process has no child left, running or zombie. */
+/* True when this process has no child left, running or zombie. Does not
+ * reap (WNOWAIT): the reaping checked is the resolver's own. */
 static bool no_children(void)
 {
-    return waitpid(-1, NULL, WNOHANG) < 0 && errno == ECHILD;
+    siginfo_t si;
+
+    memset(&si, 0, sizeof(si));
+    return waitid(P_ALL, 0, &si, WEXITED | WNOHANG | WNOWAIT) < 0 &&
+           errno == ECHILD;
+}
+
+/* Wait (bounded) for the DNS thread to have spawned its helper. */
+static void wait_helper(void)
+{
+    for (int i = 0; i < 2000 && no_children(); i++)
+        usleep(1000);
+    assert(!no_children());
+    usleep(20 * 1000);                /* past the spawn, into the lookup */
 }
 
 /*
@@ -326,18 +340,16 @@ static void test_resolver_hang(void)
 
     configure(&t, "hang.test");
     assert(ue_ran_transport_start(&t) == 0);
-    usleep(200 * 1000);
-    assert(!no_children());           /* the helper is resolving */
+    wait_helper();                    /* the helper is resolving */
     start = mono_now_ms();
     ue_ran_transport_stop(&t);        /* radio off */
     assert(mono_now_ms() - start < 50);
-    for (int i = 0; i < 100 && !no_children(); i++)
+    for (int i = 0; i < 1000 && !no_children(); i++)
         usleep(2000);
-    assert(no_children());            /* killed and reaped */
+    assert(no_children());            /* killed and reaped by the resolver */
 
     assert(ue_ran_transport_start(&t) == 0);   /* radio on: resolving */
-    usleep(200 * 1000);
-    assert(!no_children());
+    wait_helper();
     start = mono_now_ms();
     ue_ran_transport_deinit(&t);
     assert(mono_now_ms() - start < 300);
