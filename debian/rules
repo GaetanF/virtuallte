@@ -18,3 +18,11 @@ override_dh_auto_build:
 # (e.g. systemctl enable virtuallte@ue1), so do not auto-enable/start it.
 override_dh_installsystemd:
 	dh_installsystemd --no-enable --no-start --name=virtuallte@
+
+# The "virtuallte" group of virtuallte@.service (Group=), created at install
+# time from debian/virtuallte.sysusers (-> packaging/virtuallte.sysusers):
+# dh_installsysusers installs the file and the postinst snippet (the copy
+# make install puts in debian/tmp is in debian/not-installed). debhelper
+# 13.3+ has the tool but only runs it in the sequence from compat 14 on.
+execute_before_dh_installtmpfiles:
+	dh_installsysusers

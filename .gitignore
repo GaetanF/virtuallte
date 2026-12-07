@@ -16,11 +16,14 @@
 
 # Debian packaging build outputs
 /debian/virtuallte/
+/debian/virtuallte-tools/
+/debian/tmp/
 /debian/.debhelper/
 /debian/files
 /debian/debhelper-build-stamp
 /debian/*.substvars
 /debian/*.debhelper.log
+/debian/*.debhelper
 # pinned pjproject build (tools/build-pjproject.sh)
 /third_party/
 

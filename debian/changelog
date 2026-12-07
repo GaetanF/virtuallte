@@ -1,3 +1,17 @@
+virtuallte (0.3.0) unstable; urgency=medium
+
+  * Add vlte, a command-line client for every running instance, over a
+    per-instance control socket (/run/virtuallte/<instance>/control.sock).
+  * New package virtuallte-tools: vlte, vlte-voice and vlte-audio.
+  * Create the "virtuallte" group (sysusers); members may use the control
+    and audio sockets without root.
+  * One runtime directory per instance, with an instance lock; refuse an
+    invalid instance name.
+  * RLS protocol version 3.4.0 by default, configurable with [ran]
+    rls_version.
+
+ -- Gaëtan Ferez <gaetan@ferez.fr>  Mon, 07 Dec 2026 16:00:00 +0000
+
 virtuallte (0.2.0) unstable; urgency=medium
 
   * Add IMS registration and voice call support.

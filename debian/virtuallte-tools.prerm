@@ -1,0 +1,10 @@
+#!/bin/sh
+set -e
+
+# Python writes __pycache__ next to the vlte package when root runs the
+# tools; dpkg does not own it and would leave the directory behind.
+rm -rf /usr/lib/virtuallte/python/vlte/__pycache__
+
+#DEBHELPER#
+
+exit 0

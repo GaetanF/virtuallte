@@ -2,7 +2,7 @@ Source: virtuallte
 Section: net
 Priority: optional
 Maintainer: Gaëtan Ferez <gaetan@ferez.fr>
-Build-Depends: debhelper-compat (= 13), pkg-config, curl, ca-certificates
+Build-Depends: debhelper-compat (= 13), debhelper (>= 13.3), pkg-config, curl, ca-certificates
 Standards-Version: 4.6.2
 Rules-Requires-Root: no
 Homepage: https://github.com/gaetanf/virtuallte
@@ -10,6 +10,7 @@ Homepage: https://github.com/gaetanf/virtuallte
 Package: virtuallte
 Architecture: linux-any
 Depends: ${shlibs:Depends}, ${misc:Depends}, kmod
+Recommends: virtuallte-tools
 Suggests: usbip
 Description: virtual 5G/LTE UE exposed as a USB CDC-MBIM modem
  VirtualLTE is a userspace UE (user equipment) that speaks the UERANSIM RLS
@@ -26,3 +27,20 @@ Description: virtual 5G/LTE UE exposed as a USB CDC-MBIM modem
  Each UE instance is driven by a configuration file under /etc/virtuallte/ and
  managed by the virtuallte@.service systemd template. For example,
  "virtuallte@ue1" reads /etc/virtuallte/ue1.conf.
+ .
+ The control and audio sockets of each instance belong to the "virtuallte"
+ group, created by this package.
+
+Package: virtuallte-tools
+Architecture: all
+Depends: python3, ${misc:Depends}
+Suggests: virtuallte
+Description: command-line tools for VirtualLTE UE instances
+ vlte drives the running VirtualLTE instances of this host through their
+ control sockets: list the instances, read the modem, SIM, registration,
+ data, IMS, voice and SMS status, switch the radio, open or close the data
+ session, place and answer IMS voice calls, send and read SMS, and follow
+ events. Members of the "virtuallte" group can use it without root.
+ .
+ It also ships vlte-voice (MBIM voice service client on a cdc-wdm node) and
+ vlte-audio (PCM socket client) for the Linux voice qualification.

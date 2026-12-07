@@ -18,6 +18,8 @@ Group=virtuallte
 ExecStart=/usr/sbin/virtuallte --config /etc/virtuallte/%i.conf --instance %i
 Restart=on-failure
 RestartSec=3
+# Exit 2 = invalid --instance %i (e.g. upper case): restarting cannot help.
+RestartPreventExitStatus=2
 
 # --- Sandboxing ---
 # Runs as root: a Raw Gadget instance needs /dev/raw-gadget and a UDC. The

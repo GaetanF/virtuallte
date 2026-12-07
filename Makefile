@@ -53,11 +53,15 @@ src/ctl/ctl_cmd.o: $(wildcard $(CURDIR)/debian/changelog)
 DESTDIR        ?=
 prefix         ?= /usr
 sbindir        ?= $(prefix)/sbin
+bindir         ?= $(prefix)/bin
 sysconfdir     ?= /etc
 unitdir        ?= /lib/systemd/system
 modprobedir    ?= $(sysconfdir)/modprobe.d
 libexecdir     ?= $(prefix)/libexec
 confdir        := $(sysconfdir)/virtuallte
+sysusersdir    ?= $(prefix)/lib/sysusers.d
+# The vlte package: tools/vlte* add this directory to sys.path.
+pythondir      ?= $(prefix)/lib/virtuallte/python
 
 # Standalone unit tests (compiled+run by `make check`). ue_network_backend_test
 # is intentionally excluded: it depends on headers that are not in the tree.
@@ -156,6 +160,15 @@ install: $(TARGET)
 	install -d -m 0755 $(DESTDIR)$(confdir)
 	install -D -m 0644 packaging/ue.conf.example \
 		$(DESTDIR)$(confdir)/ue1.conf.example
+	# Group of the control and audio sockets (virtuallte@.service Group=).
+	install -D -m 0644 packaging/virtuallte.sysusers \
+		$(DESTDIR)$(sysusersdir)/virtuallte.conf
+	# vlte and the legacy vlte-voice/vlte-audio (Debian: virtuallte-tools).
+	install -d -m 0755 $(DESTDIR)$(bindir) $(DESTDIR)$(pythondir)/vlte
+	install -m 0755 tools/vlte tools/vlte-voice tools/vlte-audio \
+		$(DESTDIR)$(bindir)/
+	install -m 0644 $(wildcard tools/python/vlte/*.py) \
+		$(DESTDIR)$(pythondir)/vlte/
 
 # `make check`/`test` (the latter is what Debian's dh_auto_test runs).
 check test: $(TEST_BINS)
