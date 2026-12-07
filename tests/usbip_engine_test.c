@@ -12,6 +12,8 @@
 #include <string.h>
 #include <unistd.h>
 
+#include "common/mono_wait.h"
+#include "usb/usb_backend.h"
 #include "usb/usb_ch9.h"
 #include "usb/usbip_engine.h"
 #include "usb/usbip_proto.h"
@@ -538,6 +540,136 @@ static void test_isochronous(void)
     usbip_engine_destroy(e);
 }
 
+/* ---- isochronous continuity with a waiting producer -------------------- */
+
+#define ISO_RUN 160
+
+static atomic_bool iso_feed_run, iso_feed_done;
+static atomic_int iso_wait_rc, iso_wait_errno;
+static atomic_bool iso_wait_rc_set;
+
+static void *iso_wait_one(void *arg)
+{
+    uint8_t pkt[32] = { 0 };
+    int rc = usbip_engine_ep_write(arg, SLOT_ISO_IN, pkt, 32,
+                                   USB_IO_ASYNC | USB_IO_WAIT);
+
+    atomic_store(&iso_wait_errno, errno);
+    atomic_store(&iso_wait_rc, rc);
+    atomic_store(&iso_wait_rc_set, true);
+    return NULL;
+}
+
+/* Producer as uac_in_worker: queue ahead, waiting for room when full. */
+static void *iso_feeder(void *arg)
+{
+    struct usbip_engine *e = arg;
+    uint8_t pkt[32];
+    uint8_t seq = 1;
+
+    while (atomic_load(&iso_feed_run)) {
+        memset(pkt, seq, sizeof(pkt));
+        if (usbip_engine_ep_write(e, SLOT_ISO_IN, pkt, 32,
+                                  USB_IO_ASYNC | USB_IO_WAIT) == 32)
+            seq = (uint8_t)(seq == 255 ? 1 : seq + 1);
+        else if (errno == ESHUTDOWN)
+            break;
+    }
+    atomic_store(&iso_feed_done, true);
+    return NULL;
+}
+
+/*
+ * A 160-packet IN URB (what the reply collector holds) fed by a USB_IO_WAIT producer: paced at 1 ms per
+ * packet (the frame clock's cadence), every packet full (no underrun), in
+ * order. Then a waiting writer is released by an interrupt.
+ */
+static void test_iso_continuity_and_wait(void)
+{
+    struct usbip_engine *e = new_engine();
+    struct usbip_iso_desc d;
+    struct reply *r;
+    pthread_t th;
+    uint64_t t0, took;
+    int full = 0;
+
+    enable_all(e);
+    drain_events(e);
+    atomic_store(&iso_feed_run, true);
+    assert(pthread_create(&th, NULL, iso_feeder, e) == 0);
+    usleep(20 * 1000);                     /* the queue fills up */
+    t0 = mono_now_ms();
+    assert(submit_iso(e, 70, 4, true, ISO_RUN, 32, NULL) == 0);
+    for (int i = 0; i < 2000 && !find(70); i++)
+        usleep(1000);
+    took = mono_now_ms() - t0;
+    r = find(70);
+    assert(r);
+    printf("  iso: %d packets in %llu ms\n", ISO_RUN, (unsigned long long)took);
+    assert(took >= ISO_RUN - 5);           /* 1 ms per packet, not faster */
+    assert(r->h.u.ret_submit.number_of_packets == ISO_RUN);
+    for (int i = 0; i < ISO_RUN; i++) {
+        usbip_unpack_iso_desc(r->payload + r->h.u.ret_submit.actual_length +
+                              (size_t)i * USBIP_ISO_DESC_SIZE, &d);
+        if (d.actual_length == 32)
+            full++;
+    }
+    /* Every slot full, unless the feeder thread was held up for longer
+     * than its queue (8 ms) on a loaded machine. */
+    printf("  iso: %d/%d packets full\n", full, ISO_RUN);
+    assert(full >= ISO_RUN - 8);
+    for (int i = 1; i < full; i++) {
+        uint8_t a = r->payload[(size_t)(i - 1) * 32], b = r->payload[(size_t)i * 32];
+        assert(b == (uint8_t)(a == 255 ? 1 : a + 1));   /* in order, no gap */
+    }
+
+    /* All streams drained, then a new URB after a pause: paced from its
+     * start again, not served in a catch-up burst of stale slots. */
+    {
+        uint8_t out[20 * 32];
+        uint64_t t1;
+
+        memset(out, 0x5a, sizeof(out));
+        assert(submit_iso(e, 71, 5, false, 2, 32, out) == 0);
+        wait_reply(71);
+        usleep(40 * 1000);                 /* the clock sleeps, no URB anywhere */
+        t1 = mono_now_ms();
+        assert(submit_iso(e, 72, 5, false, 20, 32, out) == 0);
+        wait_reply(72);
+        printf("  iso: 20 packets after a pause in %llu ms\n",
+               (unsigned long long)(mono_now_ms() - t1));
+        assert(mono_now_ms() - t1 >= 17);
+    }
+
+    /* No URB: the queue stays full and the writer waits; an interrupt (the
+     * worker's stop) releases it with EINTR. */
+    atomic_store(&iso_feed_run, false);
+    while (!atomic_load(&iso_feed_done)) {
+        usbip_engine_interrupt(e);         /* the feeder leaves its wait */
+        usleep(1000);
+    }
+    pthread_join(th, NULL);
+    {
+        uint8_t pkt[32] = { 0 };
+        int rc;
+
+        while (usbip_engine_ep_write(e, SLOT_ISO_IN, pkt, 32, USB_IO_ASYNC) == 32)
+            ;                              /* full */
+        assert(errno == EAGAIN);           /* plain ASYNC still fails fast */
+        assert(pthread_create(&th, NULL, iso_wait_one, e) == 0);
+        usleep(50 * 1000);
+        assert(!atomic_load(&iso_wait_rc_set));   /* still waiting */
+        while (!atomic_load(&iso_wait_rc_set)) {
+            usbip_engine_interrupt(e);
+            usleep(1000);
+        }
+        pthread_join(th, NULL);
+        rc = atomic_load(&iso_wait_rc);
+        assert(rc == -1 && atomic_load(&iso_wait_errno) == EINTR);
+    }
+    usbip_engine_destroy(e);
+}
+
 /* ---- one reply per URB under concurrency ------------------------------ */
 
 #define STRESS_URBS 4000
@@ -631,6 +763,7 @@ int main(void)
     test_validation();
     test_interrupt_and_detach();
     test_isochronous();
+    test_iso_continuity_and_wait();
     test_stress_one_reply();
     printf("usbip_engine_test: OK\n");
     return 0;

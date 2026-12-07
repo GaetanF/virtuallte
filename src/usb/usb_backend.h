@@ -23,6 +23,9 @@
                               completes it when the host polls (bounded: fails
                               with EAGAIN when the endpoint queue is full).
                               Backends without queues treat it as blocking. */
+#define USB_IO_WAIT  0x4u  /* with USB_IO_ASYNC: when the endpoint queue is
+                              full, wait for room (or stop, disable,
+                              interrupt) instead of failing with EAGAIN */
 
 /* Backend capabilities */
 #define USB_BACKEND_CAP_ISO        0x1u /* isochronous endpoints really work */

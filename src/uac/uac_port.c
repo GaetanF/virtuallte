@@ -113,11 +113,16 @@ void *uac_in_worker(struct usb_worker *worker)
             usb_pcm_host_read(pkt, USB_AUDIO_PKT_SAMPLES);
             have = true;
         }
-        if (usb_dev_ep_write(dev, ep, pkt, PKT_BYTES, USB_IO_ASYNC) == PKT_BYTES) {
+        /* Queue full: wait for the host to take a packet (USB_IO_WAIT),
+         * so each packet is queued the moment there is room. Alternate
+         * setting 0 does not release this wait (the endpoint stays
+         * enabled): the packet in hand joins the ones already queued and
+         * goes out when the host streams again; stop, detach and disable
+         * release it. */
+        if (usb_dev_ep_write(dev, ep, pkt, PKT_BYTES,
+                             USB_IO_ASYNC | USB_IO_WAIT) == PKT_BYTES) {
             have = false;
             backoff = 0;
-        } else if (errno == EAGAIN) {
-            usleep(500);        /* queue full: the host has not polled yet */
         } else {
             if (errno != EINTR && errno != ESHUTDOWN)
                 LOG_DBG(CORE, "USB audio write errno=%d", errno);

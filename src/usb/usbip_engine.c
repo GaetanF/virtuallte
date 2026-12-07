@@ -10,6 +10,7 @@
 
 #include "usb_ch9.h"
 #include "../common/log.h"
+#include "../common/mono_wait.h"
 #include "../common/thread_name.h"
 
 #define EP_SLOTS 32
@@ -60,6 +61,7 @@ struct ep {
     struct urb *urbs, *urbs_tail;
     struct req *reqs, *reqs_tail;
     int async_count;
+    int async_waiters;      /* USB_IO_WAIT writers waiting for room */
     /* Isochronous OUT: packets received while no read was waiting, like the
      * requests a gadget driver keeps queued on a real UDC. Bounded; when
      * full the oldest packet is dropped (latency stays bounded). */
@@ -70,7 +72,13 @@ struct ep {
 
 struct usbip_engine {
     pthread_mutex_t lock;
+    /* Readers/writers, fetch and requests. The frame clock has its own
+     * iso_cond: signalled when an isochronous endpoint gets its first URB
+     * and on stop (detach drops the URBs: the clock then finds none at its
+     * next deadline and sleeps), so that it neither wakes every waiter at each
+     * frame nor is woken by every unrelated event. Both are monotonic. */
     pthread_cond_t cond;
+    pthread_cond_t iso_cond;
     /* Readable when fetch_event() may return something (usbip_engine_event_fd):
      * written on every event, control URB and stop, drained by the reader. */
     int ev_rd, ev_wr;
@@ -104,20 +112,6 @@ static uint64_t now_us(void)
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (uint64_t)ts.tv_sec * 1000000u + (uint64_t)ts.tv_nsec / 1000u;
-}
-
-/* pthread_cond_timedwait takes CLOCK_REALTIME deadlines (portable default). */
-static void wait_for(struct usbip_engine *e, uint64_t usec)
-{
-    struct timespec ts;
-    clock_gettime(CLOCK_REALTIME, &ts);
-    ts.tv_sec += (time_t)(usec / 1000000u);
-    ts.tv_nsec += (long)(usec % 1000000u) * 1000;
-    if (ts.tv_nsec >= 1000000000L) {
-        ts.tv_sec++;
-        ts.tv_nsec -= 1000000000L;
-    }
-    pthread_cond_timedwait(&e->cond, &e->lock, &ts);
 }
 
 static int slot_of(uint32_t ep, bool in)
@@ -275,6 +269,8 @@ static void finish_req(struct usbip_engine *e, struct ep *ep, struct req *r, int
     if (r->async) {
         ep->async_count--;
         free(r);
+        if (ep->async_waiters)
+            pthread_cond_broadcast(&e->cond);   /* room for USB_IO_WAIT */
     } else {
         pthread_cond_broadcast(&e->cond);
     }
@@ -462,6 +458,12 @@ static void iso_service(struct usbip_engine *e, struct ep *ep)
     }
 }
 
+/*
+ * The frame clock: services each isochronous endpoint with URBs once per
+ * interval, on absolute monotonic deadlines (microseconds). With no
+ * isochronous URB queued anywhere it sleeps until one arrives (iso_cond),
+ * instead of rechecking every 100 ms.
+ */
 static void *iso_clock(void *arg)
 {
     struct usbip_engine *e = arg;
@@ -470,8 +472,7 @@ static void *iso_clock(void *arg)
 
     pthread_mutex_lock(&e->lock);
     while (!e->stopped) {
-        uint64_t now = now_us(), next = now + 100000;
-        bool active = false;
+        uint64_t now = mono_now_us(), next = MONO_FOREVER;
 
         for (int i = 0; i < EP_SLOTS; i++) {
             struct ep *ep = &e->eps[i];
@@ -482,7 +483,6 @@ static void *iso_clock(void *arg)
                 ep->next_us = 0;    /* restart on the next URB */
                 continue;
             }
-            active = true;
             if (ep->next_us == 0)
                 ep->next_us = now;
             /* Catch up at most a few slots after a scheduling hiccup. */
@@ -492,13 +492,13 @@ static void *iso_clock(void *arg)
                 iso_service(e, ep);
                 ep->next_us += ep->interval_us;
             }
-            if (ep->urbs && ep->next_us < next)
+            if (!ep->urbs)
+                ep->next_us = 0;    /* drained: the next URB starts afresh,
+                                       not with a catch-up burst */
+            else if (ep->next_us < next)
                 next = ep->next_us;
         }
-        if (active)
-            wait_for(e, next > now ? next - now : 0);
-        else
-            wait_for(e, 100000);
+        (void)mono_cond_wait_until_us(&e->iso_cond, &e->lock, next);
     }
     pthread_mutex_unlock(&e->lock);
     return NULL;
@@ -515,7 +515,8 @@ struct usbip_engine *usbip_engine_create(const uint8_t *config, size_t config_le
     if (!e)
         return NULL;
     pthread_mutex_init(&e->lock, NULL);
-    pthread_cond_init(&e->cond, NULL);
+    mono_cond_init(&e->cond);
+    mono_cond_init(&e->iso_cond);
     e->ev_rd = e->ev_wr = -1;
     {
         int fds[2];
@@ -630,6 +631,7 @@ void usbip_engine_destroy(struct usbip_engine *e)
     }
     pthread_mutex_unlock(&e->lock);
     pthread_cond_destroy(&e->cond);
+    pthread_cond_destroy(&e->iso_cond);
     pthread_mutex_destroy(&e->lock);
     if (e->ev_rd >= 0)
         close(e->ev_rd);
@@ -775,6 +777,8 @@ int usbip_engine_submit(struct usbip_engine *e, const struct usbip_header *h,
         if (type == USB_ENDPOINT_XFER_ISOC && u->npackets == 0) {
             complete_urb(e, u);
         } else {
+            bool first = !ep->urbs;
+
             if (ep->urbs_tail)
                 ep->urbs_tail->next = u;
             else
@@ -782,6 +786,9 @@ int usbip_engine_submit(struct usbip_engine *e, const struct usbip_header *h,
             ep->urbs_tail = u;
             pump(e, ep);
             pthread_cond_broadcast(&e->cond);
+            /* An idle frame clock starts this endpoint's cadence. */
+            if (type == USB_ENDPOINT_XFER_ISOC && first)
+                pthread_cond_signal(&e->iso_cond);
         }
     }
     pthread_mutex_unlock(&e->lock);
@@ -890,7 +897,8 @@ int usbip_engine_fetch_event(struct usbip_engine *e, struct usb_event *ev, int t
         }
         if (waited || timeout_ms <= 0)
             break;
-        wait_for(e, (uint64_t)timeout_ms * 1000u);
+        (void)mono_cond_wait_until(&e->cond, &e->lock,
+                                   mono_now_ms() + (uint64_t)timeout_ms);
         waited = true;
     }
     pthread_mutex_unlock(&e->lock);
@@ -1016,8 +1024,8 @@ static int run_req(struct usbip_engine *e, struct ep *ep, struct req *r)
         ep->reqs = r;
     ep->reqs_tail = r;
     pump(e, ep);
-    if (ep->type == USB_ENDPOINT_XFER_ISOC)
-        pthread_cond_broadcast(&e->cond);   /* wake the frame clock */
+    /* An isochronous request is served at the next frame: the clock runs
+     * while the endpoint has URBs, and sleeps only when it has none. */
     while (!r->done) {
         if (e->stopped || !ep->enabled || gen != e->intr_gen) {
             int err = e->stopped || !ep->enabled ? ESHUTDOWN : EINTR;
@@ -1072,7 +1080,20 @@ int usbip_engine_ep_write(struct usbip_engine *e, int slot, const void *buf,
     }
     if (flags & USB_IO_ASYNC) {
         struct req *r;
+        unsigned gen = e->intr_gen;
 
+        /* USB_IO_WAIT: block for room, like a gadget driver waiting for a
+         * free request, rather than have the caller sleep and retry. */
+        while ((flags & USB_IO_WAIT) && ep->async_count >= ASYNC_MAX) {
+            if (e->stopped || !ep->enabled || gen != e->intr_gen) {
+                errno = e->stopped || !ep->enabled ? ESHUTDOWN : EINTR;
+                pthread_mutex_unlock(&e->lock);
+                return -1;
+            }
+            ep->async_waiters++;
+            pthread_cond_wait(&e->cond, &e->lock);
+            ep->async_waiters--;
+        }
         if (ep->async_count >= ASYNC_MAX ||
             !(r = calloc(1, sizeof(*r) + len))) {
             pthread_mutex_unlock(&e->lock);
@@ -1091,8 +1112,6 @@ int usbip_engine_ep_write(struct usbip_engine *e, int slot, const void *buf,
             ep->reqs = r;
         ep->reqs_tail = r;
         pump(e, ep);
-        if (ep->type == USB_ENDPOINT_XFER_ISOC)
-            pthread_cond_broadcast(&e->cond);
         pthread_mutex_unlock(&e->lock);
         return (int)len;
     }
@@ -1118,6 +1137,7 @@ void usbip_engine_stop(struct usbip_engine *e)
     e->stopped = true;
     notify_fetch(e);
     pthread_cond_broadcast(&e->cond);
+    pthread_cond_signal(&e->iso_cond);
     pthread_mutex_unlock(&e->lock);
 }
 

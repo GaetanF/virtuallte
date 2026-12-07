@@ -31,6 +31,14 @@ static inline uint64_t mono_now_ms(void)
     return (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
 }
 
+static inline uint64_t mono_now_us(void)
+{
+    struct timespec ts;
+
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000u + (uint64_t)ts.tv_nsec / 1000u;
+}
+
 static inline int mono_cond_init(pthread_cond_t *cond)
 {
 #if defined(__APPLE__)
@@ -74,6 +82,35 @@ static inline int mono_cond_wait_until(pthread_cond_t *cond,
 #else
     ts.tv_sec = (time_t)(deadline_ms / 1000u);
     ts.tv_nsec = (long)(deadline_ms % 1000u) * 1000000L;
+    return pthread_cond_timedwait(cond, lock, &ts);
+#endif
+}
+
+/* mono_cond_wait_until with a microsecond deadline (mono_now_us() base),
+ * for the isochronous frame clock. MONO_FOREVER waits without deadline. */
+static inline int mono_cond_wait_until_us(pthread_cond_t *cond,
+                                          pthread_mutex_t *lock,
+                                          uint64_t deadline_us)
+{
+    struct timespec ts;
+    uint64_t now;
+
+    if (deadline_us == MONO_FOREVER)
+        return pthread_cond_wait(cond, lock);
+    now = mono_now_us();
+    if (deadline_us <= now)
+        return ETIMEDOUT;
+#if defined(__APPLE__)
+    {
+        uint64_t rel = deadline_us - now;
+
+        ts.tv_sec = (time_t)(rel / 1000000u);
+        ts.tv_nsec = (long)(rel % 1000000u) * 1000L;
+        return pthread_cond_timedwait_relative_np(cond, lock, &ts);
+    }
+#else
+    ts.tv_sec = (time_t)(deadline_us / 1000000u);
+    ts.tv_nsec = (long)(deadline_us % 1000000u) * 1000L;
     return pthread_cond_timedwait(cond, lock, &ts);
 #endif
 }
