@@ -99,7 +99,7 @@ endif
 
 TEST_BINS := $(addprefix tests/,$(TESTS))
 
-.PHONY: all clean install check test
+.PHONY: all clean install check test check-tools
 
 # Guard runs before $(TARGET) so a missing PJSIP reports the reason instead of
 # a wall of "pjsip/pjsip_module.h: No such file" errors.
@@ -151,7 +151,12 @@ ifeq ($(HAVE_MBIM_GLIB),0)
 	@echo "SKIP mbim_sms_send_libmbim_test: pkg-config mbim-glib not found"
 endif
 	@for t in $(TEST_BINS); do echo "RUN $$t"; ./$$t || exit 1; done
+	@$(MAKE) --no-print-directory check-tools
 	@echo "All tests passed"
+
+# Golden tests of the Python tools (tools/vlte-voice, tools/vlte-audio).
+check-tools:
+	python3 -m unittest discover -s tests/tools
 
 tests/ims_ip_test: tests/ims_ip_test.c src/ims_service/ims_ip.c
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $^ $(LDLIBS)
