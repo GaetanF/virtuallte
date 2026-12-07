@@ -53,7 +53,8 @@ struct core_runtime_context {
      * moved; the list itself is read when the indication is built. */
     bool pending_voice_ind;
     /* DEVICE_SERVICE_SUBSCRIBE_LIST and the SUBSCRIBER_READY_STATUS baseline
-     * (last state the host was told, by query or indication). */
+     * (state at MBIM OPEN, then the last state indicated, or silently
+     * advanced when the host is not subscribed; a query does not move it). */
     struct mbim_subscriptions subs;
     struct mbim_srs_snapshot srs_ref;
     bool srs_ref_valid;       /* only between MBIM OPEN and CLOSE/session loss */

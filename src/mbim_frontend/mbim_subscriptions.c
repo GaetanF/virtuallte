@@ -1,5 +1,6 @@
 #include "mbim_subscriptions.h"
 
+#include <stdio.h>
 #include <string.h>
 
 #include "../common/utils.h"
@@ -93,9 +94,9 @@ void mbim_srs_snapshot_take(struct mbim_srs_snapshot *out,
     out->sim_ready = st->sim_ready;
     if (!st->sim_ready)
         return;
-    strncpy(out->imsi, st->identity.imsi, sizeof(out->imsi) - 1);
-    strncpy(out->iccid, st->identity.iccid, sizeof(out->iccid) - 1);
-    strncpy(out->msisdn, st->identity.msisdn, sizeof(out->msisdn) - 1);
+    snprintf(out->imsi, sizeof(out->imsi), "%s", st->identity.imsi);
+    snprintf(out->iccid, sizeof(out->iccid), "%s", st->identity.iccid);
+    snprintf(out->msisdn, sizeof(out->msisdn), "%s", st->identity.msisdn);
 }
 
 bool mbim_srs_snapshot_equal(const struct mbim_srs_snapshot *a,
