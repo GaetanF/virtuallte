@@ -33,6 +33,7 @@
 #define MBIM_CID_RADIO_STATE                   3
 #define MBIM_CID_PIN                           4
 #define MBIM_CID_PIN_LIST                      5
+#define MBIM_CID_HOME_PROVIDER                 6
 #define MBIM_CID_REGISTER_STATE                9
 #define MBIM_CID_PACKET_SERVICE                10
 #define MBIM_CID_SIGNAL_STATE                  11

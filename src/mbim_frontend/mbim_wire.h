@@ -89,6 +89,18 @@ struct mbim_basic_connect_subscriber_ready_status {
     uint32_t telephonenumbers;
 } __attribute__((packed));
 
+/* ID 6: Home Provider (MBIM_PROVIDER, MBIM 1.0 10.5.9) */
+struct mbim_basic_connect_provider {
+    struct mbim_string providerid;
+    /* enum MbimProviderState */
+    uint32_t providerstate;
+    struct mbim_string providername;
+    /* enum MbimCellularClass */
+    uint32_t cellularclass;
+    uint32_t rssi;
+    uint32_t errorrate;
+} __attribute__((packed));
+
 /* ID 3: Radio State */
 struct mbim_basic_connect_radio_state {
     /* enum MbimRadioSwitchState */

@@ -1307,6 +1307,47 @@ bool mbim_handlers_handle_command(const uint8_t *cmd,
         mbim_dump_subscriber_ready_wire(s, info_len, total_msg_len);
         mbim_wire_hexdump("SUBSCRIBER_READY_STATUS", b.buf, info_len);
         return true;
+    } else if (cid == MBIM_CID_HOME_PROVIDER) {
+        /*
+         * MBIM_PROVIDER (32B fixed + DataBuffer), the home network taken
+         * only from the configured SIM identity (identity.hplmn). The
+         * registered/visited oper.plmn is never used here.
+         */
+        const char *hplmn = state->identity.hplmn;
+        uint32_t info_len = 0, status = MBIM_STATUS_SUCCESS;
+
+        if (!state->sim_ready) {
+            status = MBIM_STATUS_SIM_NOT_INSERTED;
+        } else if (cmd_type != 0) {
+            status = MBIM_STATUS_NO_DEVICE_SUPPORT;
+        } else if (hplmn[0] == '\0') {
+            LOG_WRN(MBIM, "HOME_PROVIDER: FAILURE, [sim] hplmn is not configured");
+            status = MBIM_STATUS_FAILURE;
+        } else {
+            struct mbim_wire_builder b;
+            struct mbim_basic_connect_provider *p;
+            struct mbim_string id_ref, name_ref;
+
+            mbim_wire_init(&b, &resp[48], MBIM_INFOBUF_CAP);
+            p = (struct mbim_basic_connect_provider *)b.buf;
+            mbim_wire_reserve(&b, sizeof(*p));
+            mbim_wire_append_string(&b, hplmn, &id_ref);
+            mbim_wire_append_string(&b, "", &name_ref);
+            mbim_wire_put_string(&p->providerid, id_ref);
+            put_le32(&p->providerstate, 1);   /* HOME */
+            mbim_wire_put_string(&p->providername, name_ref);
+            put_le32(&p->cellularclass, 1);   /* GSM */
+            put_le32(&p->rssi, 99);           /* unknown */
+            put_le32(&p->errorrate, 99);      /* unknown */
+            mbim_wire_finalize(&b, "HOME_PROVIDER");
+            info_len = mbim_wire_len(&b);
+        }
+        LOG_DBG(MBIM, "HOME_PROVIDER %s -> status=%u", cmd_type ? "set" : "query", status);
+        put_le32(&resp[40], status);
+        put_le32(&resp[4], 48 + info_len);
+        put_le32(&resp[44], info_len);
+        *resp_len = 48 + info_len;
+        return true;
     } else if (cid == MBIM_CID_PIN || cid == MBIM_CID_PIN_LIST) {
         /*
          * The virtual SIM has no PIN at all (nothing to enter, enable or

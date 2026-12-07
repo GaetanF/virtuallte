@@ -24,6 +24,8 @@ _Static_assert(sizeof(struct mbim_basic_connect_connect) == 36,
                "connect must be 36 bytes (umbim)");
 _Static_assert(sizeof(struct mbim_basic_connect_ip_configuration) == 60,
                "ip_configuration must be 60 bytes (umbim)");
+_Static_assert(sizeof(struct mbim_basic_connect_provider) == 32,
+               "provider must be 32 bytes (MBIM_PROVIDER)");
 _Static_assert(sizeof(struct mbim_basic_connect_radio_state) == 8,
                "radio_state must be 8 bytes (umbim)");
 _Static_assert(sizeof(struct mbim_basic_connect_device_services) == 12,

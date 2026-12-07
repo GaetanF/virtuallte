@@ -1,0 +1,109 @@
+/* MBIM HOME_PROVIDER from the configured SIM identity. */
+#include "../src/mbim_frontend/mbim_handlers.h"
+#include "../src/mbim_frontend/mbim_protocol.h"
+#include "../src/modem_state/modem_state.h"
+
+#include <assert.h>
+#include <stdio.h>
+#include <string.h>
+
+static uint32_t rd32(const uint8_t *p)
+{
+    return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 |
+           (uint32_t)p[3] << 24;
+}
+
+static void wr32(uint8_t *p, uint32_t v)
+{
+    p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8);
+    p[2] = (uint8_t)(v >> 16); p[3] = (uint8_t)(v >> 24);
+}
+
+static uint8_t resp[8192];
+static uint32_t rlen;
+
+/* Run one basic-connect command; returns the status. */
+static uint32_t run(struct modem_state *st, uint32_t cid, uint32_t type,
+                    const uint8_t *ib, uint32_t ib_len)
+{
+    uint8_t cmd[128] = {0};
+    struct mbim_handler_actions a = {0};
+
+    wr32(cmd, MBIM_COMMAND_MSG);
+    wr32(cmd + 4, 48 + ib_len);
+    wr32(cmd + 8, 9);
+    wr32(cmd + 12, 1);
+    memcpy(cmd + 20, UUID_BASIC_CONNECT, 16);
+    wr32(cmd + 36, cid);
+    wr32(cmd + 40, type);
+    wr32(cmd + 44, ib_len);
+    if (ib_len)
+        memcpy(cmd + 48, ib, ib_len);
+    assert(mbim_handlers_handle_command(cmd, 48 + ib_len, st, &a, resp, &rlen, NULL, NULL));
+    assert(rd32(resp) == MBIM_COMMAND_DONE && rd32(resp + 4) == rlen);
+    assert(rd32(resp + 8) == 9 && rd32(resp + 36) == cid);
+    assert(rd32(resp + 44) == rlen - 48);
+    return rd32(resp + 40);
+}
+
+/* Decode the UTF-16LE string {off,size} of the InformationBuffer (resp+48). */
+static void ib_str(uint32_t off_field, char *out, size_t cap)
+{
+    uint32_t off = rd32(resp + 48 + off_field), sz = rd32(resp + 48 + off_field + 4);
+    size_t i;
+
+    assert(sz % 2 == 0 && sz / 2 < cap);
+    if (sz)
+        assert(off >= 32 && off % 4 == 0 && 48 + off + sz <= rlen);
+    for (i = 0; i < sz / 2; i++) {
+        assert(resp[48 + off + 2 * i + 1] == 0);
+        out[i] = (char)resp[48 + off + 2 * i];
+    }
+    out[i] = 0;
+}
+
+int main(void)
+{
+    struct modem_state st;
+    uint8_t set[4] = {0};
+    char s[32];
+
+    modem_state_init_defaults(&st);
+    st.sim_ready = true;
+    snprintf(st.identity.hplmn, sizeof(st.identity.hplmn), "20890");
+
+    assert(run(&st, MBIM_CID_HOME_PROVIDER, 0, NULL, 0) == MBIM_STATUS_SUCCESS);
+    assert(rlen == 48 + 32 + 12);        /* 32 fixed + "20890" padded to 12 */
+    assert(rd32(resp + 48 + 4) == 10 && rd32(resp + 48) == 32);
+    ib_str(0, s, sizeof(s));
+    assert(strcmp(s, "20890") == 0);
+    assert(rd32(resp + 48 + 8) == 1);    /* ProviderState HOME */
+    assert(rd32(resp + 48 + 12) == 0 && rd32(resp + 48 + 16) == 0); /* name empty */
+    assert(rd32(resp + 48 + 20) == 1);   /* CellularClass GSM */
+    assert(rd32(resp + 48 + 24) == 99);  /* Rssi */
+    assert(rd32(resp + 48 + 28) == 99);  /* ErrorRate */
+
+    /* The visited network is never the provider. */
+    snprintf(st.oper.plmn, sizeof(st.oper.plmn), "20892");
+    assert(run(&st, MBIM_CID_HOME_PROVIDER, 0, NULL, 0) == MBIM_STATUS_SUCCESS);
+    ib_str(0, s, sizeof(s));
+    assert(strcmp(s, "20890") == 0);
+
+    /* Not configured: FAILURE, empty buffer. */
+    st.identity.hplmn[0] = 0;
+    assert(run(&st, MBIM_CID_HOME_PROVIDER, 0, NULL, 0) == MBIM_STATUS_FAILURE);
+    assert(rlen == 48);
+
+    /* Set is not supported. */
+    snprintf(st.identity.hplmn, sizeof(st.identity.hplmn), "20890");
+    assert(run(&st, MBIM_CID_HOME_PROVIDER, 1, set, sizeof(set)) == MBIM_STATUS_NO_DEVICE_SUPPORT);
+    assert(rlen == 48);
+
+    /* No SIM. */
+    st.sim_ready = false;
+    assert(run(&st, MBIM_CID_HOME_PROVIDER, 0, NULL, 0) == MBIM_STATUS_SIM_NOT_INSERTED);
+    assert(rlen == 48);
+
+    printf("mbim_sim_identity_test: OK\n");
+    return 0;
+}
