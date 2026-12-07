@@ -130,6 +130,7 @@ int instance_runtime_open(const char *name, struct instance_runtime *out)
 {
     const char *base = instance_runtime_base();
     char lock_path[160];
+    struct stat st;
     size_t sun_cap = sizeof(((struct sockaddr_un *)0)->sun_path);
     int fd, rc;
 
@@ -151,13 +152,15 @@ int instance_runtime_open(const char *name, struct instance_runtime *out)
     }
     snprintf(out->name, sizeof(out->name), "%s", name);
 
+    /* The lock sits in the base, next to the instance directory and not in
+     * it: systemd removes /run/virtuallte/<name> (RuntimeDirectory=) when a
+     * unit stops, even one refused because a hand-run daemon holds the
+     * name, which must not take the lock away from that daemon. Taken
+     * before the instance directory is touched. */
     rc = check_dir(base, true);
-    if (rc == 0)
-        rc = check_dir(out->dir, false);
     if (rc < 0)
         goto fail;
-
-    snprintf(lock_path, sizeof(lock_path), "%s/instance.lock", out->dir);
+    snprintf(lock_path, sizeof(lock_path), "%s/%s.lock", base, name);
     fd = open(lock_path, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
     if (fd < 0) {
         rc = -errno;
@@ -165,8 +168,21 @@ int instance_runtime_open(const char *name, struct instance_runtime *out)
                 errno == EACCES || errno == EPERM ? PERM_HINT : "");
         goto fail;
     }
+    /* A sticky base lets other users create files: the lock must be ours. */
+    if (fstat(fd, &st) < 0 || !S_ISREG(st.st_mode) || st.st_uid != geteuid()) {
+        LOG_ERR(CORE, "%s is not a regular file owned by uid %u", lock_path,
+                (unsigned)geteuid());
+        close(fd);
+        rc = -EPERM;
+        goto fail;
+    }
     if (flock(fd, LOCK_EX | LOCK_NB) < 0) {
         rc = errno == EWOULDBLOCK ? -EADDRINUSE : -errno;
+        close(fd);
+        goto fail;
+    }
+    rc = check_dir(out->dir, false);
+    if (rc < 0) {
         close(fd);
         goto fail;
     }

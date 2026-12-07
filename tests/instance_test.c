@@ -84,8 +84,11 @@ static void test_open_creates_modes(void)
     snprintf(p, sizeof(p), "%s/ue1/control.sock", g_root);
     assert(!strcmp(rt.control_path, p));
     assert(stat(rt.dir, &st) == 0 && (st.st_mode & 07777) == 0755);
-    snprintf(p, sizeof(p), "%s/ue1/instance.lock", g_root);
+    snprintf(p, sizeof(p), "%s/ue1.lock", g_root);
     assert(stat(p, &st) == 0 && (st.st_mode & 07777) == 0600);
+    snprintf(p, sizeof(p), "%s/ue1/instance.lock", g_root);
+    assert(stat(p, &st) < 0); /* nothing inside the directory */
+    snprintf(p, sizeof(p), "%s/ue1.lock", g_root);
     instance_runtime_close(&rt);
     assert(rt.lock_fd < 0);
     assert(stat(p, &st) == 0); /* never unlinked */
@@ -180,16 +183,42 @@ static void test_sticky_root_accepted(void)
     assert(instance_runtime_open("ue1", &rt) == -EPERM);
 }
 
+/* systemd removes /run/virtuallte/<name> when a unit stops, even one that
+ * was refused because another daemon holds the name: the lock survives. */
+static void test_lock_survives_directory_removal(void)
+{
+    struct instance_runtime rt;
+    char cmd[320];
+
+    fresh_root();
+    assert(instance_runtime_open("ue1", &rt) == 0);
+    snprintf(cmd, sizeof(cmd), "rm -rf '%s/ue1'", g_root);
+    assert(system(cmd) == 0);
+    assert(child_open_rc() == 10);
+    instance_runtime_close(&rt);
+    assert(child_open_rc() == 0);
+}
+
+static void test_rejects_foreign_lock_file(void)
+{
+    struct instance_runtime rt;
+    char lock[300];
+
+    fresh_root();
+    snprintf(lock, sizeof(lock), "%s/ue1.lock", g_root);
+    assert(mkdir(lock, 0700) == 0); /* not a regular file */
+    assert(instance_runtime_open("ue1", &rt) < 0);
+    assert(rt.lock_fd < 0);
+}
+
 static void test_rejects_symlinked_lock(void)
 {
     struct instance_runtime rt;
-    char dir[300], lock[320], target[320];
+    char lock[320], target[320];
 
     fresh_root();
-    snprintf(dir, sizeof(dir), "%s/ue1", g_root);
-    assert(mkdir(dir, 0755) == 0);
     snprintf(target, sizeof(target), "%s/victim", g_root);
-    snprintf(lock, sizeof(lock), "%s/instance.lock", dir);
+    snprintf(lock, sizeof(lock), "%s/ue1.lock", g_root);
     assert(symlink(target, lock) == 0);
     assert(instance_runtime_open("ue1", &rt) < 0);
     assert(rt.lock_fd < 0);
@@ -239,6 +268,8 @@ int main(void)
     test_rejects_symlink();
     test_sticky_root_accepted();
     test_rejects_symlinked_lock();
+    test_lock_survives_directory_removal();
+    test_rejects_foreign_lock_file();
     test_base_selection();
     test_bad_name_and_long_path();
     cleanup_roots();

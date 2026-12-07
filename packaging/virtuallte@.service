@@ -42,6 +42,10 @@ LockPersonality=yes
 # drop-in with ReadWritePaths=.
 RuntimeDirectory=virtuallte/%i
 RuntimeDirectoryMode=0755
+# The instance lock /run/virtuallte/%i.lock lives in the base, not in
+# /run/virtuallte/%i, which systemd removes whenever this unit stops (also
+# when it is refused because a hand-run daemon already holds the name).
+ReadWritePaths=/run/virtuallte
 LogsDirectory=virtuallte
 LogsDirectoryMode=0750
 # Keep /dev/raw-gadget accessible (default DevicePolicy=auto); do not set

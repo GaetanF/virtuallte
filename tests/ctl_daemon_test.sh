@@ -5,7 +5,12 @@
 #       listener) is replaced on start;
 #   (b) a live control.sock is never replaced: a second daemon for the same
 #       instance is refused by the instance lock before touching it;
-#   and SIGTERM unlinks control.sock and exits 0.
+#   and SIGTERM unlinks control.sock and exits 0;
+#   (c) the instance lock survives the removal of the instance directory
+#       (systemd removes /run/virtuallte/<i> when a unit stops): a second
+#       daemon is still refused. The first one has lost its control.sock
+#       (unreachable until restarted): accepted, the invariant is "never
+#       two daemons with one name".
 # Usage: tests/ctl_daemon_test.sh ./virtuallte
 set -eu
 
@@ -169,5 +174,21 @@ kill -TERM "$C"
 wait_exit "$C"
 [ "$STATUS" = 0 ] || fail "SIGTERM exit status $STATUS, want 0"
 [ ! -e "$SOCK" ] || fail "control.sock left after SIGTERM"
+
+# --- (c) the lock survives the removal of the instance directory ---------
+start d
+D=$PID
+HELLO=$(ctl wait) || fail "daemon D never served $SOCK"
+[ "$(field "$HELLO" pid)" = "$D" ] || fail "hello pid $(field "$HELLO" pid) != $D"
+rm -rf "$VLTE_RUNTIME_DIR/ctltest"          # what systemd does on unit stop
+[ -f "$VLTE_RUNTIME_DIR/ctltest.lock" ] || fail "instance lock not in the base"
+start e
+E=$PID
+wait_exit "$E"
+[ "$STATUS" = 1 ] || fail "daemon E exit status $STATUS, want 1"
+grep -q "already running" "$TMP/e.log" || fail "daemon E was not refused by the lock"
+kill -0 "$D" 2>/dev/null || fail "daemon D died"
+kill -TERM "$D"
+wait_exit "$D"
 
 echo "ctl_daemon_test: test_control_socket_collision passed"

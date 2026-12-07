@@ -164,7 +164,7 @@ def discover(runtime=None, conf_dir=None, timeout=None, name=None):
         for inst in names:
             path = os.path.join(base, inst, CONTROL_NAME)
             if not os.path.lexists(path):
-                continue            # stopped cleanly (instance.lock stays)
+                continue            # stopped cleanly (or <name>.lock)
             state, hello = _probe(path, timeout)
             out.append(Instance(inst, state, path, hello))
     known = {i.name for i in out}

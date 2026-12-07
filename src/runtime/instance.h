@@ -7,9 +7,12 @@
 /* Instance identity and per-instance runtime directory.
  *
  * The directory is <base>/<name>, base being VLTE_RUNTIME_DIR or
- * the root described at instance_runtime_base(). Opening it takes an exclusive flock() on
- * <dir>/instance.lock before anything else touches files there, so two
- * daemons can never share an instance. The lock file is never unlinked. */
+ * the root described at instance_runtime_base(). Opening it takes an
+ * exclusive flock() on <base>/<name>.lock before anything touches the
+ * directory, so two daemons can never share an instance. The lock lives
+ * outside the directory because systemd removes /run/virtuallte/<name>
+ * (RuntimeDirectory=) whenever a unit stops; the base is never removed, and
+ * the lock file is never unlinked. */
 
 #define INSTANCE_NAME_MAX 32
 
@@ -35,7 +38,8 @@ int instance_name_from_config(const char *config_path, char *out, size_t cap);
 const char *instance_runtime_base(void);
 
 /* 0, -EINVAL (bad name), -ENAMETOOLONG (control socket path too long),
- * -EPERM (unsafe directory: symlink, foreign owner, group/other writable),
+ * -EPERM (unsafe directory: symlink, foreign owner, group/other writable;
+ * or a lock that is not a regular file owned by the euid),
  * -EADDRINUSE (lock held), or -errno. */
 int instance_runtime_open(const char *name, struct instance_runtime *out);
 
