@@ -608,10 +608,30 @@ class Streaming(CliTest):
         out = read_until(master, b"> ", 5.0)       # at the readline prompt
         self.assertIn(b"> ", out)
         srv.drop()                                  # daemon EOF
-        drain = threading.Thread(target=read_until, args=(master, b"\0", 3.0),
-                                 daemon=True)
-        drain.start()
-        self.assertEqual(proc.wait(5), 4)
+        # Keep the pty drained while the shell exits, then stop and join the
+        # reader before the cleanups close the master under it.
+        stop_r, stop_w = os.pipe()
+        self.addCleanup(os.close, stop_r)
+        self.addCleanup(os.close, stop_w)
+
+        def drain():
+            while True:
+                ready = select.select([master, stop_r], [], [], 3.0)[0]
+                if not ready or stop_r in ready:
+                    return
+                try:
+                    if not os.read(master, 4096):
+                        return
+                except OSError:
+                    return
+
+        reader = threading.Thread(target=drain)
+        reader.start()
+        try:
+            self.assertEqual(proc.wait(5), 4)
+        finally:
+            os.write(stop_w, b"x")
+            reader.join()
         after = termios.tcgetattr(slave)
         self.assertTrue(after[3] & termios.ECHO, "ECHO left off")
         self.assertTrue(after[3] & termios.ICANON, "ICANON left off")
