@@ -1,6 +1,7 @@
 #include "state_bridge.h"
 
 #include "../common/log.h"
+#include "../common/mono_wait.h"
 #include "../common/pcap_writer.h"
 #include <errno.h>
 #include <pthread.h>
@@ -38,6 +39,16 @@ struct state_bridge {
     struct ue_engine engine;
     pthread_t engine_thread;
     pthread_mutex_t engine_lock;
+    /* The engine worker sleeps on engine_cond (with engine_lock) until its
+     * next deadline or engine_wake: a latch set under engine_lock by every
+     * producer (commands, the RLS thread, APN contexts, shutdown). */
+    pthread_cond_t engine_cond;
+    bool engine_wake;
+    /* Engine thread: the IMS PDU state last given to ims_service. */
+    struct {
+        bool valid, active, has_pcscf;
+        uint8_t ipv4[4], pcscf[4];
+    } ims_pub;
     atomic_bool engine_running;
     bool engine_thread_started;
     struct bridge_command *cmd_head;
@@ -88,6 +99,31 @@ static void wake_frontends(void)
 
     if (wake)
         wake(g_wake_arg);
+}
+
+/* engine_lock held: the engine worker re-ticks now. */
+static void engine_wake_locked(struct state_bridge *b)
+{
+    b->engine_wake = true;
+    pthread_cond_signal(&b->engine_cond);
+}
+
+/* RLS thread, no transport lock held: NAS queued or link state changed. */
+static void bridge_ran_event_cb(void *arg)
+{
+    struct state_bridge *b = arg;
+
+    pthread_mutex_lock(&b->engine_lock);
+    engine_wake_locked(b);
+    pthread_mutex_unlock(&b->engine_lock);
+}
+
+/* [debug] backstop_ms for the engine worker: 0 = off. */
+static atomic_uint g_engine_backstop_ms = 1000;
+
+void state_bridge_set_backstop(unsigned ms)
+{
+    atomic_store(&g_engine_backstop_ms, ms);
 }
 
 /* IMS worker / voice threads: registration, call list, SMS results. */
@@ -150,6 +186,7 @@ static int bridge_submit(struct state_bridge *b, struct bridge_command *cmd)
     else
         b->cmd_head = cmd;
     b->cmd_tail = cmd;
+    engine_wake_locked(b);
     while (!cmd->done)
         pthread_cond_wait(&cmd->done_cond, &b->engine_lock);
     rc = cmd->result;
@@ -158,53 +195,136 @@ static int bridge_submit(struct state_bridge *b, struct bridge_command *cmd)
     return rc;
 }
 
+/*
+ * Engine thread, engine_lock held: tick until the engine's own state is
+ * stable (a tick may leave work for the next one: a request it set, a state
+ * it entered), at most 8 times. True if anything changed.
+ */
+static bool bridge_engine_step(struct state_bridge *b, uint64_t *tick_ms)
+{
+    struct ue_engine_progress before, after;
+    bool changed = false;
+
+    for (int i = 0; i < 8; i++) {
+        ue_engine_progress_mark(&b->engine, &before);
+        *tick_ms = ue_timers_now_ms();
+        (void)ue_engine_tick(&b->engine, *tick_ms);
+        if (b->engine.ctx.mm.state == UE_MM_REGISTERED_HOME &&
+            apn_context_get_ims(&b->apn_contexts) &&
+            !b->engine.ctx.ims_pdu_requested)
+            (void)ue_engine_request_ims_pdu(&b->engine);
+        ue_engine_progress_mark(&b->engine, &after);
+        if (memcmp(&before, &after, sizeof(before)) == 0)
+            return changed;
+        changed = true;
+    }
+    LOG_DBG(SBRG, "engine still progressing after 8 ticks: next pass at once");
+    b->engine_wake = true;
+    return changed;
+}
+
+/*
+ * The engine worker: sleeps until a producer wakes it or the engine's next
+ * deadline (MM/SM/RRC timers), with an instrumented backstop like the EP0
+ * loop's ([debug] backstop_ms): a backstop pass that finds work is a missed
+ * wake-up or deadline, and is logged.
+ */
 static void *bridge_engine_worker(void *arg)
 {
     struct state_bridge *b = arg;
-    uint64_t deadline = ue_timers_now_ms();
+    bool backstop = false, suspect = false;
 
     vlte_thread_set_name("vlte-engine");
 
     ue_network_adapter_set_transport(&b->engine.ctx.ran);
     ue_network_adapter_set_security_ctx(&b->engine.ctx.nas_sec);
+    pthread_mutex_lock(&b->engine_lock);
     for (;;) {
-        bool changed;
+        bool changed, pub_ims;
+        bool ims_active, ims_has_pcscf;
+        uint8_t ims_ip[4], ims_pcscf[4];
+        uint64_t deadline, wait_until, tick_ms;
+        unsigned backstop_ms;
+        int rc;
 
-        pthread_mutex_lock(&b->engine_lock);
+        /* A backstop pass found work: a defect, unless the wake-up for it
+         * was merely late (the RLS thread queues a PDU, then wakes us). */
+        if (suspect && !b->engine_wake)
+            LOG_WRN(SBRG, "engine backstop pass found work: missed wake-up or deadline");
+        suspect = false;
+        b->engine_wake = false;
         bridge_execute_commands(b);
-        if (!atomic_load(&b->engine_running)) {
-            pthread_mutex_unlock(&b->engine_lock);
+        if (!atomic_load(&b->engine_running))
             break;
-        }
-        (void)ue_engine_tick(&b->engine, ue_timers_now_ms());
-        if (b->engine.ctx.mm.state == UE_MM_REGISTERED_HOME &&
-            apn_context_get_ims(&b->apn_contexts) &&
-            !b->engine.ctx.ims_pdu_requested)
-            (void)ue_engine_request_ims_pdu(&b->engine);
-        ims_service_set_pdu_active(b->ims, b->engine.ctx.ims_pdu_active,
-                                   b->engine.ctx.ims_ip.ipv4_addr,
-                                   b->engine.ctx.ims_has_pcscf,
-                                   b->engine.ctx.ims_pcscf_ipv4);
+        changed = bridge_engine_step(b, &tick_ms);
+        suspect = backstop && changed;
+
         /* The snapshot is refreshed only on this thread (commands, tick):
          * a change is published (under the lock) before the wake-up. */
         changed = memcmp(&b->woken, &b->engine.ctx.snapshot,
                          sizeof(b->woken)) != 0;
         if (changed)
             memcpy(&b->woken, &b->engine.ctx.snapshot, sizeof(b->woken));
-        pthread_mutex_unlock(&b->engine_lock);
-        if (changed)
-            wake_frontends();
-        deadline += 10;
-        uint64_t now = ue_timers_now_ms();
-        if (deadline <= now)
-            deadline = now + 10;
-        struct timespec delay = {
-            .tv_sec = (time_t)((deadline - now) / 1000),
-            .tv_nsec = (long)((deadline - now) % 1000) * 1000000L,
-        };
-        while (nanosleep(&delay, &delay) < 0 && errno == EINTR)
-            ;
+
+        /* ims_service takes its own lock: called after engine_lock is
+         * released, and only on a change. */
+        ims_active = b->engine.ctx.ims_pdu_active;
+        ims_has_pcscf = b->engine.ctx.ims_has_pcscf;
+        memcpy(ims_ip, b->engine.ctx.ims_ip.ipv4_addr, 4);
+        memcpy(ims_pcscf, b->engine.ctx.ims_pcscf_ipv4, 4);
+        pub_ims = !b->ims_pub.valid || b->ims_pub.active != ims_active ||
+                  b->ims_pub.has_pcscf != ims_has_pcscf ||
+                  memcmp(b->ims_pub.ipv4, ims_ip, 4) != 0 ||
+                  memcmp(b->ims_pub.pcscf, ims_pcscf, 4) != 0;
+        if (pub_ims) {
+            b->ims_pub.valid = true;
+            b->ims_pub.active = ims_active;
+            b->ims_pub.has_pcscf = ims_has_pcscf;
+            memcpy(b->ims_pub.ipv4, ims_ip, 4);
+            memcpy(b->ims_pub.pcscf, ims_pcscf, 4);
+        }
+        deadline = ue_engine_next_deadline(&b->engine);
+
+        if (pub_ims || changed) {
+            pthread_mutex_unlock(&b->engine_lock);
+            if (pub_ims)
+                ims_service_set_pdu_active(b->ims, ims_active, ims_ip,
+                                           ims_has_pcscf, ims_pcscf);
+            if (changed)
+                wake_frontends();
+            pthread_mutex_lock(&b->engine_lock);
+        }
+
+        /* A deadline already due after a full step would spin: a deadline
+         * the tick does not clear is a defect, reported once. */
+        if (deadline <= tick_ms && !b->engine_wake) {
+            static bool spin_warned;
+            if (!spin_warned)
+                LOG_WRN(SBRG, "engine deadline not cleared by its tick: "
+                        "retrying every 10 ms");
+            spin_warned = true;
+            deadline = ue_timers_now_ms() + 10;
+        }
+
+        /* Sleep: wake-ups set while unlocked are latched in engine_wake. */
+        backstop = false;
+        backstop_ms = atomic_load(&g_engine_backstop_ms);
+        wait_until = deadline;
+        if (backstop_ms) {
+            uint64_t bs = ue_timers_now_ms() + backstop_ms;
+            if (bs < wait_until)
+                wait_until = bs;
+        }
+        rc = 0;
+        while (!b->engine_wake && !b->cmd_head &&
+               atomic_load(&b->engine_running) && rc != ETIMEDOUT)
+            rc = mono_cond_wait_until(&b->engine_cond, &b->engine_lock,
+                                      wait_until);
+        if (rc == ETIMEDOUT && !b->engine_wake && !b->cmd_head &&
+            ue_timers_now_ms() < deadline)
+            backstop = true;
     }
+    pthread_mutex_unlock(&b->engine_lock);
     return NULL;
 }
 
@@ -395,6 +515,7 @@ int state_bridge_init_with_config(struct state_bridge **out_bridge,
 
     pthread_mutex_init(&bridge->sms_lock, NULL);
     pthread_mutex_init(&bridge->engine_lock, NULL);
+    mono_cond_init(&bridge->engine_cond);
     atomic_init(&bridge->generation, 0);
     if (ue_engine_init(&bridge->engine, cfg, 1) < 0)
         goto fail;
@@ -437,6 +558,8 @@ int state_bridge_init_with_config(struct state_bridge **out_bridge,
                                          bridge);
     ue_ran_transport_set_data_rx_cb(&bridge->engine.ctx.ran,
                                     bridge_drain_downlink, bridge);
+    ue_ran_transport_set_event_cb(&bridge->engine.ctx.ran,
+                                  bridge_ran_event_cb, bridge);
 
     if (ue_engine_start(&bridge->engine) < 0)
         goto fail;
@@ -457,6 +580,7 @@ fail:
     ue_engine_deinit(&bridge->engine);
     ims_service_destroy(bridge->ims);
     pcap_writer_close(bridge->pcap);
+    pthread_cond_destroy(&bridge->engine_cond);
     pthread_mutex_destroy(&bridge->engine_lock);
     pthread_mutex_destroy(&bridge->sms_lock);
     free(bridge);
@@ -468,7 +592,10 @@ void state_bridge_destroy(struct state_bridge *bridge)
     if (bridge) {
         /* IMS must stop sending before engine teardown. Keep the service alive
          * until the RLS receive thread has also stopped invoking callbacks. */
+        pthread_mutex_lock(&bridge->engine_lock);
         atomic_store(&bridge->engine_running, false);
+        engine_wake_locked(bridge);
+        pthread_mutex_unlock(&bridge->engine_lock);
         if (bridge->engine_thread_started)
             pthread_join(bridge->engine_thread, NULL);
         ims_service_stop(bridge->ims);
@@ -476,6 +603,7 @@ void state_bridge_destroy(struct state_bridge *bridge)
         ue_engine_deinit(&bridge->engine);
         ims_service_destroy(bridge->ims);
         pcap_writer_close(bridge->pcap);
+        pthread_cond_destroy(&bridge->engine_cond);
         pthread_mutex_destroy(&bridge->engine_lock);
         pthread_mutex_destroy(&bridge->sms_lock);
     }
@@ -792,6 +920,8 @@ int state_bridge_upsert_apn_context(const char *apn,
     pthread_mutex_lock(&g_default_bridge->engine_lock);
     rc = apn_context_upsert(&g_default_bridge->apn_contexts, apn, ip_type,
                             source, out_id);
+    /* An IMS context may make the engine request the IMS PDU. */
+    engine_wake_locked(g_default_bridge);
     pthread_mutex_unlock(&g_default_bridge->engine_lock);
     return rc;
 }

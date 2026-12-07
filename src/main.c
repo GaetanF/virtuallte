@@ -297,6 +297,7 @@ int main(int argc, char **argv)
     }
 
     usb_dev_set_backstop(dev, cfg.debug.backstop_ms);
+    state_bridge_set_backstop(cfg.debug.backstop_ms);
     state_bridge_set_wake(core_wake_ep0, NULL);
     if (state_bridge_init_default_with_config(&cfg) < 0) {
         LOG_ERR(CORE, "failed to init state bridge");

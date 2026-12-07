@@ -40,6 +40,11 @@ int state_bridge_poll(void);
  * engine snapshot, bridge indication, incoming SMS, IMS registration, call
  * list, SMS outcome. Set before state_bridge_init*(). */
 void state_bridge_set_wake(void (*wake)(void *), void *arg);
+
+/* The engine worker's backstop ([debug] backstop_ms, 0 = off): the longest
+ * it sleeps without a wake-up or a deadline. A backstop pass that finds
+ * work is logged as a missed wake-up. */
+void state_bridge_set_backstop(unsigned ms);
 /* Bumped by state_bridge_poll() when a field of the control socket's
  * "state" event differs from the previous poll: radio_on, mm_state,
  * sm_state, ims_pdu_active, the IMS registration, the IP configuration, the

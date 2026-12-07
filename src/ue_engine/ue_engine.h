@@ -22,6 +22,29 @@ int ue_engine_stop(struct ue_engine *engine);
 
 int ue_engine_tick(struct ue_engine *engine, uint64_t now_ms);
 
+/*
+ * Monotonic time (ue_timers_now_ms) at which a tick has time-driven work
+ * (MM/SM/RRC timers), UINT64_MAX if none. Read after a tick, under the same
+ * lock as the tick.
+ */
+uint64_t ue_engine_next_deadline(const struct ue_engine *engine);
+
+/*
+ * What the tick's own decisions depend on. A tick that changes it may have
+ * left work for the next tick (a request it set, a state it entered), so
+ * the caller ticks again until it is stable.
+ */
+struct ue_engine_progress {
+    struct ue_mm_ctx mm;
+    struct ue_sm_ctx sm;
+    int rrc_state, ran_state, up_state;
+    bool radio_on, data_wanted, waiting_core_response;
+    bool ims_pdu_requested, ims_pdu_establishing, ims_pdu_active;
+    bool has_session;
+};
+void ue_engine_progress_mark(const struct ue_engine *engine,
+                             struct ue_engine_progress *out);
+
 int ue_engine_set_radio(struct ue_engine *engine, bool on);
 int ue_engine_request_register(struct ue_engine *engine);
 int ue_engine_request_periodic_update(struct ue_engine *engine);
