@@ -70,6 +70,7 @@ IMS_SRC := $(wildcard src/ims_service/*.c) src/common/sms_address.c src/voice/vo
 
 TESTS := ims_ip_test ims_digest_test apn_context_test ue_rls_test mbim_ntb_test ue_nas_security_test ue_instance_config_test mbim_indications_test ue_nas_codec_test mbim_sms_store_test mbim_connect_test mbim_voice_test voice_audio_test ims_call_util_test ims_rpdata_test ims_sms_tracker_test ims_registration_test ims_media_test ue_radio_initial_test ims_shutdown_test ims_register_identity_test ims_sip_flow_test ims_call_flow_test ue_worker_test ue_autonomous_integration_test usb_worker_test pcap_writer_test usb_descriptors_test usb_dev_test usbip_engine_test usbip_server_test at_engine_test usb_pcm_test mbim_pin_test
 TESTS += mbim_core_queues_test instance_test ctl_port_test ctl_cmd_test mono_wait_test
+TESTS += ue_ran_transport_test
 
 # --- PJSIP detection -------------------------------------------------------
 # The IMS SIP engine (src/ims_service/ims_sip_engine.c) is built on PJSIP, so
@@ -255,6 +256,9 @@ tests/ims_digest_test: tests/ims_digest_test.c src/ims_service/ims_digest.c
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
 
 tests/apn_context_test: tests/apn_context_test.c src/apn_context/apn_context.c src/common/log.c
+	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
+
+tests/ue_ran_transport_test: tests/ue_ran_transport_test.c src/ue_engine/ue_ran_transport.c src/ue_engine/ue_rls.c src/common/log.c
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
 
 tests/ue_rls_test: tests/ue_rls_test.c src/ue_engine/ue_rls.c
