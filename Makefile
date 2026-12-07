@@ -374,3 +374,13 @@ tools/usb-qual/iso_gate_client: tools/usb-qual/iso_gate_client.c
 
 .PHONY: usb-qual
 usb-qual: tools/usb-qual/iso_gate_dev tools/usb-qual/uac_loop_dev $(if $(filter Linux,$(shell uname -s)),tools/usb-qual/iso_gate_client)
+
+# --- Benchmark tools (not part of the product or of `make check`) -----------
+# fake_core: scripted loopback gNB/core/P-CSCF for tools/bench/vlte-bench.
+FAKE_CORE_SRC := tools/bench/fake_core.c src/ue_engine/ue_rls.c src/ue_engine/ue_rrc.c src/ue_engine/ue_nas_security.c src/ims_service/ims_ip.c src/common/log.c
+
+tools/bench/fake_core: $(FAKE_CORE_SRC) $(wildcard src/ue_engine/*.h src/ims_service/ims_ip.h)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(FAKE_CORE_SRC) -pthread
+
+.PHONY: bench-tools
+bench-tools: $(TARGET) tools/bench/fake_core

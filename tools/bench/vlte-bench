@@ -1,0 +1,532 @@
+#!/usr/bin/env python3
+"""vlte-bench: reproducible idle-CPU benchmark of virtuallte instances (Linux).
+
+Starts N daemons (USB/IP backend on the loopback) in a profile, lets them
+settle, then samples /proc over R windows and reports per instance:
+CPU (user, system, and on-CPU time from schedstat), context switches per
+second per named thread, RSS, thread count, and the control-socket
+round-trip latency (EP0 wake-up + processing).
+
+Profiles:
+  radio-off    radio off, nothing attached
+  radio-on     radio on, no gNB answers (cell search)
+  registered   radio on against tools/bench/fake_core: registered, internet
+               PDU connected, IMS PDU up and IMS registered
+  audio        mbim-acm-audio profile, radio off (attach it to stream)
+
+--attach imports every instance into this host's vhci_hcd (sudo usbip),
+so host drivers (cdc_mbim, cdc_acm, snd-usb-audio, ModemManager...) poll
+it: the difference with an unattached run is the host's share.
+
+Examples (from the build tree):
+  tools/bench/vlte-bench run --profile radio-on
+  tools/bench/vlte-bench run --profile registered --instances 10 --json out.json
+  tools/bench/vlte-bench run --profile audio --attach
+  tools/bench/vlte-bench measure --pid 1234 --duration 30
+"""
+
+import argparse
+import random
+import json
+import os
+import shutil
+import signal
+import socket
+import statistics
+import subprocess
+import sys
+import tempfile
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+TOP = os.path.dirname(os.path.dirname(HERE))
+CLK_TCK = os.sysconf("SC_CLK_TCK")
+PAGE = os.sysconf("SC_PAGE_SIZE")
+
+# Credentials and PLMN expected by fake_core.
+SIM = dict(imsi="208010123456789", key="00112233445566778899aabbccddeeff",
+           opc="63bfa50ee6523365ff14c1f45f88737d", mcc="208", mnc="01")
+
+
+# ---------------------------------------------------------------- /proc
+
+
+def read(path):
+    with open(path) as f:
+        return f.read()
+
+
+def task_sample(pid, tid):
+    base = "/proc/%d/task/%d" % (pid, tid)
+    st = read(base + "/stat")
+    fields = st[st.rindex(")") + 2:].split()
+    status = dict(l.split(":", 1) for l in read(base + "/status").splitlines()
+                  if ":" in l)
+    try:
+        oncpu_ns = int(read(base + "/schedstat").split()[0])
+    except OSError:
+        sys.exit("vlte-bench: %s/schedstat unreadable (CONFIG_SCHED_INFO?): "
+                 "no on-CPU time" % base)
+    return {
+        "name": read(base + "/comm").strip(),
+        "utime": int(fields[11]), "stime": int(fields[12]),
+        "vcs": int(status["voluntary_ctxt_switches"]),
+        "nvcs": int(status["nonvoluntary_ctxt_switches"]),
+        "oncpu_ns": oncpu_ns,
+    }
+
+
+def proc_sample(pid):
+    """Per-task counters (tasks that exit between samples drop out)."""
+    tasks = {}
+    for t in os.listdir("/proc/%d/task" % pid):
+        try:
+            tasks[int(t)] = task_sample(pid, int(t))
+        except (OSError, KeyError, ValueError):
+            pass
+    st = read("/proc/%d/stat" % pid)
+    fields = st[st.rindex(")") + 2:].split()
+    status = dict(l.split(":", 1) for l in read("/proc/%d/status" % pid)
+                  .splitlines() if ":" in l)
+    return {
+        "t": time.monotonic(), "tasks": tasks,
+        # whole process, exited threads included
+        "utime": int(fields[11]), "stime": int(fields[12]),
+        "rss_kib": int(status["VmRSS"].split()[0]),
+        "threads": int(status["Threads"]),
+    }
+
+
+def window(pid, a, b):
+    dt = b["t"] - a["t"]
+    """Threads present at both ends of the window (same tid and name) are
+    counted; those born or gone inside it are only in user/sys (whole
+    process) and in "partial_threads"."""
+    per_name = {}
+    oncpu = 0
+    partial = 0
+    for tid, tb in b["tasks"].items():
+        ta = a["tasks"].get(tid)
+        if not ta or ta["name"] != tb["name"]:
+            partial += 1
+            continue
+        d = per_name.setdefault(tb["name"], {"n": 0, "cs": 0.0, "cpu": 0.0})
+        d["n"] += 1
+        d["cs"] += (tb["vcs"] + tb["nvcs"] - ta["vcs"] - ta["nvcs"]) / dt
+        d["cpu"] += (tb["oncpu_ns"] - ta["oncpu_ns"]) / 1e9 / dt * 100
+        oncpu += tb["oncpu_ns"] - ta["oncpu_ns"]
+    return {
+        "pid": pid, "seconds": dt,
+        "cpu_user_pct": (b["utime"] - a["utime"]) / CLK_TCK / dt * 100,
+        "cpu_sys_pct": (b["stime"] - a["stime"]) / CLK_TCK / dt * 100,
+        "cpu_oncpu_pct": oncpu / 1e9 / dt * 100,
+        "cs_per_s": sum(v["cs"] for v in per_name.values()),
+        "rss_kib": b["rss_kib"], "threads": b["threads"],
+        "partial_threads": partial + len(set(a["tasks"]) - set(b["tasks"])),
+        "per_thread": per_name,
+    }
+
+
+def measure(pids, seconds):
+    a = {p: proc_sample(p) for p in pids}
+    time.sleep(seconds)
+    b = {p: proc_sample(p) for p in pids}
+    return [window(p, a[p], b[p]) for p in pids]
+
+
+# ------------------------------------------------------- control socket
+
+
+class Ctl:
+    def __init__(self, path, timeout=10):
+        deadline = time.monotonic() + timeout
+        while True:
+            s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            s.settimeout(10)
+            try:
+                s.connect(path)
+                break
+            except OSError:
+                s.close()
+                if time.monotonic() > deadline:
+                    raise RuntimeError("no control socket at %s" % path)
+                time.sleep(0.05)
+        self.s = s
+        self.f = s.makefile("rwb")
+        self.hello = json.loads(self.f.readline())
+        self.n = 0
+
+    def req(self, line):
+        self.n += 1
+        rid = "b%d" % self.n
+        self.f.write(("%s %s\n" % (rid, line)).encode())
+        self.f.flush()
+        while True:
+            r = json.loads(self.f.readline())
+            if r.get("id") == rid:
+                return r
+
+    def rtt(self, line="status"):
+        t0 = time.perf_counter()
+        r = self.req(line)
+        if not r.get("ok"):
+            raise RuntimeError("%s: %s" % (line, r))
+        return (time.perf_counter() - t0) * 1e3
+
+    def close(self):
+        self.s.close()
+
+
+# ------------------------------------------------------------- instances
+
+
+def free_ports(n, kind):
+    socks, ports = [], []
+    for _ in range(n):
+        s = socket.socket(type=kind)
+        s.bind(("127.0.0.1", 0))
+        socks.append(s)
+        ports.append(s.getsockname()[1])
+    for s in socks:
+        s.close()
+    return ports
+
+
+def write_conf(path, prof, usbip_port, gnb_port, loglevel):
+    usb_profile = "mbim-acm-audio" if prof == "audio" else "mbim-acm"
+    with open(path, "w") as f:
+        f.write("""[sim]
+sim_present=true
+imsi={imsi}
+key={key}
+opc={opc}
+amf=8000
+[network]
+mcc={mcc}
+mnc={mnc}
+dnn=internet
+[ran]
+gnb_address=127.0.0.1
+gnb_port={gnb}
+[ims]
+enabled={ims}
+[sms]
+enabled=true
+transport=ims
+[voice]
+enabled={voice}
+[usb]
+backend=usbip
+profile={usb}
+[usbip]
+listen=127.0.0.1
+port={port}
+busid=1-1
+auto_attach=false
+[logging]
+level={log}
+""".format(gnb=gnb_port, port=usbip_port, usb=usb_profile, log=loglevel,
+           ims="true" if prof == "registered" else "false",
+           voice="true" if prof == "registered" else "false",
+           **SIM))
+
+
+def wait_until(pred, timeout, what):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        v = pred()
+        if v:
+            return v
+        time.sleep(0.2)
+    raise RuntimeError("timeout waiting for " + what)
+
+
+def registered(ctl):
+    st = ctl.req("status")["result"]
+    return (st.get("registration", {}).get("state") == "registered" and
+            st.get("data", {}).get("state") == "active" and
+            st.get("ims", {}).get("registered") is True)
+
+
+class Fleet:
+    def __init__(self, args):
+        self.args = args
+        self.tmp = tempfile.mkdtemp(prefix="vlte-bench-")
+        self.procs, self.ctls, self.attached, self.logs = [], [], [], []
+        self.core = None
+        self.sink = None
+        self.failed = False
+        os.environ["VLTE_RUNTIME_DIR"] = os.path.join(self.tmp, "run")
+
+    def start(self):
+        a = self.args
+        n = a.instances
+        gnb_port = free_ports(1, socket.SOCK_DGRAM)[0]
+        if a.profile == "registered":
+            self.core = subprocess.Popen(
+                [a.fake_core, "-q", "-p", str(gnb_port)],
+                stdout=subprocess.DEVNULL)
+        else:
+            # Nobody answers, but the heartbeats are received (no ICMP
+            # port unreachable back to the UE).
+            self.sink = socket.socket(type=socket.SOCK_DGRAM)
+            self.sink.bind(("127.0.0.1", gnb_port))
+        self.usbip_ports = free_ports(n, socket.SOCK_STREAM)
+        for i in range(n):
+            name = "b%d" % i
+            conf = os.path.join(self.tmp, name + ".conf")
+            write_conf(conf, a.profile, self.usbip_ports[i], gnb_port,
+                       a.log_level)
+            log = open(os.path.join(self.tmp, name + ".log"), "w")
+            self.logs.append(log)
+            self.procs.append(subprocess.Popen(
+                [a.daemon, "--config", conf, "--instance", name],
+                stdout=log, stderr=subprocess.STDOUT))
+        for i in range(n):
+            path = os.path.join(self.tmp, "run", "b%d" % i, "control.sock")
+            self.ctls.append(Ctl(path, timeout=30))
+        if a.attach:
+            for p in self.usbip_ports:
+                subprocess.run(["sudo", "usbip", "--tcp-port", str(p), "attach",
+                                "-r", "127.0.0.1", "-b", "1-1"], check=True,
+                               stdout=subprocess.DEVNULL)
+                self.attached.append(p)
+        t0 = time.monotonic()
+        if a.profile in ("radio-on", "registered"):
+            for c in self.ctls:
+                r = c.req("radio on")
+                if not r.get("ok"):
+                    raise RuntimeError("radio on: %s" % r)
+        if a.profile == "registered":
+            for c in self.ctls:
+                wait_until(lambda: self.check_core() and
+                           (c.req("data connect")["ok"] or None), 30,
+                           "data connect")
+            for c in self.ctls:
+                wait_until(lambda: self.check_core() and registered(c), 60,
+                           "registered + data + IMS")
+        self.settle_s = time.monotonic() - t0
+
+    def check_core(self):
+        if self.core and self.core.poll() is not None:
+            raise RuntimeError("fake_core exited (%s)" % self.core.returncode)
+        return True
+
+    def check_alive(self):
+        """After the windows: every daemon still runs and, for registered,
+        is still registered (else the numbers describe another state)."""
+        for p in self.procs:
+            if p.poll() is not None:
+                raise RuntimeError("daemon %d exited (%s)" % (p.pid,
+                                                             p.returncode))
+        self.check_core()
+        if self.args.profile == "registered":
+            for i, c in enumerate(self.ctls):
+                if not registered(c):
+                    raise RuntimeError("instance b%d left the registered "
+                                       "state during the run" % i)
+
+    def pids(self):
+        return [p.pid for p in self.procs]
+
+    def detach(self):
+        """Detach only the vhci ports imported by this run."""
+        try:
+            out = subprocess.run(["usbip", "port"], capture_output=True,
+                                 text=True, timeout=10).stdout
+        except (OSError, subprocess.SubprocessError) as e:
+            print("vlte-bench: usbip port: %s" % e, file=sys.stderr)
+            return
+        port = None
+        for line in out.splitlines():
+            line = line.strip()
+            if line.startswith("Port "):
+                port = line.split()[1].rstrip(":")
+            elif port and "-> usbip://127.0.0.1:" in line:
+                tcp = int(line.split("127.0.0.1:")[1].split("/")[0])
+                if tcp in self.attached:
+                    subprocess.run(["sudo", "usbip", "detach", "-p", port],
+                                   stdout=subprocess.DEVNULL,
+                                   stderr=subprocess.DEVNULL)
+                port = None
+
+    def stop(self):
+        for c in self.ctls:
+            c.close()
+        if self.attached:
+            self.detach()
+        for p in self.procs:
+            p.send_signal(signal.SIGTERM)
+        rcs = []
+        for p in self.procs:
+            try:
+                rcs.append(p.wait(timeout=15))
+            except subprocess.TimeoutExpired:
+                p.kill()
+                rcs.append("killed")
+        for log in self.logs:
+            log.close()
+        if self.sink:
+            self.sink.close()
+        if self.core:
+            self.core.terminate()
+            self.core.wait()
+        if self.args.keep or self.failed:
+            print("logs kept in", self.tmp, file=sys.stderr)
+        else:
+            shutil.rmtree(self.tmp, ignore_errors=True)
+        return rcs
+
+
+# ----------------------------------------------------------------- report
+
+
+def pct(values, q):
+    v = sorted(values)
+    return v[min(len(v) - 1, int(q * len(v)))]
+
+
+def summarize(windows, rtts):
+    """windows: list (repeats) of lists (instances) of window()."""
+    def per_inst(key):
+        """One value per instance (mean over the repeats): the spread shows
+        the instances, not the repeats."""
+        return [statistics.mean(rep[i][key] for rep in windows)
+                for i in range(len(windows[0]))]
+
+    names = {}
+    for rep in windows:
+        for w in rep:
+            for name, d in w["per_thread"].items():
+                names.setdefault(name, []).append(d)
+    n_win = sum(len(rep) for rep in windows)
+    threads = {
+        name: {
+            "count": round(sum(d["n"] for d in ds) / n_win, 2),
+            "cs_per_s": round(sum(d["cs"] for d in ds) / n_win, 1),
+            "cpu_pct": round(sum(d["cpu"] for d in ds) / n_win, 3),
+        } for name, ds in names.items()}
+    out = {}
+    for key in ("cpu_user_pct", "cpu_sys_pct", "cpu_oncpu_pct", "cs_per_s",
+                "rss_kib", "threads"):
+        v = per_inst(key)
+        out[key] = {"median": round(statistics.median(v), 3),
+                    "min": round(min(v), 3), "max": round(max(v), 3)}
+    out["per_thread"] = dict(sorted(threads.items(),
+                                    key=lambda kv: -kv[1]["cs_per_s"]))
+    if rtts:
+        out["ctl_rtt_ms"] = {"p50": round(pct(rtts, .5), 3),
+                             "p99": round(pct(rtts, .99), 3),
+                             "max": round(max(rtts), 3), "n": len(rtts)}
+    return out
+
+
+def print_report(meta, s):
+    print("== %(profile)s x%(instances)d  (%(repeat)d x %(duration)ss, "
+          "attach=%(attach)s)" % meta)
+    for key, label in (("cpu_oncpu_pct", "CPU on-cpu %/instance"),
+                       ("cpu_user_pct", "  user %"), ("cpu_sys_pct", "  sys %"),
+                       ("cs_per_s", "ctx switches/s/instance"),
+                       ("rss_kib", "RSS KiB"), ("threads", "threads")):
+        v = s[key]
+        print("%-26s median %-10s [%s .. %s]" % (label, v["median"], v["min"],
+                                                v["max"]))
+    if "ctl_rtt_ms" in s:
+        r = s["ctl_rtt_ms"]
+        print("%-26s p50 %s  p99 %s  max %s  (n=%d)" % (
+            "ctl status RTT ms", r["p50"], r["p99"], r["max"], r["n"]))
+    print("%-16s %6s %10s %9s" % ("thread", "count", "cs/s", "cpu%"))
+    for name, d in s["per_thread"].items():
+        print("%-16s %6s %10s %9s" % (name, d["count"], d["cs_per_s"],
+                                      d["cpu_pct"]))
+
+
+# ------------------------------------------------------------------- main
+
+
+def cmd_run(a):
+    fleet = Fleet(a)
+    meta = {k: getattr(a, k) for k in ("profile", "instances", "repeat",
+                                       "duration", "attach", "warmup")}
+    try:
+        fleet.start()
+        meta["settle_s"] = round(fleet.settle_s, 2)
+        time.sleep(a.warmup)
+        for p in fleet.procs:
+            if p.poll() is not None:
+                raise RuntimeError("daemon %d exited (%s)" % (p.pid,
+                                                             p.returncode))
+        windows = [measure(fleet.pids(), a.duration) for _ in range(a.repeat)]
+        fleet.check_alive()
+        # Latency after the windows: the probes are wake-ups themselves. A
+        # random gap, so the probes do not phase-lock with a periodic tick.
+        rtts = []
+        for c in fleet.ctls[:min(len(fleet.ctls), 4)]:
+            for _ in range(a.rtt_samples):
+                rtts.append(c.rtt())
+                time.sleep(random.uniform(0, 2 * a.rtt_gap))
+    except BaseException:
+        fleet.failed = True
+        raise
+    finally:
+        rcs = fleet.stop()
+    meta["exit_codes"] = rcs
+    s = summarize(windows, rtts)
+    print_report(meta, s)
+    if a.json:
+        with open(a.json, "w") as f:
+            json.dump({"meta": meta, "summary": s, "windows": windows}, f,
+                      indent=1)
+    return 0 if all(rc == 0 for rc in rcs) else 1
+
+
+def cmd_measure(a):
+    windows = [measure(a.pid, a.duration) for _ in range(a.repeat)]
+    s = summarize(windows, [])
+    print_report({"profile": "pid " + ",".join(map(str, a.pid)),
+                  "instances": len(a.pid), "repeat": a.repeat,
+                  "duration": a.duration, "attach": "?"}, s)
+    if a.json:
+        with open(a.json, "w") as f:
+            json.dump({"summary": s, "windows": windows}, f, indent=1)
+    return 0
+
+
+def on_sigterm(sig, frame):
+    raise SystemExit(128 + sig)     # runs the cleanup (finally) of cmd_run
+
+
+def main():
+    signal.signal(signal.SIGTERM, on_sigterm)
+    ap = argparse.ArgumentParser(description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    r = sub.add_parser("run", help="start instances in a profile and measure")
+    r.add_argument("--profile", required=True,
+                   choices=["radio-off", "radio-on", "registered", "audio"])
+    r.add_argument("--instances", type=int, default=1)
+    r.add_argument("--warmup", type=float, default=10)
+    r.add_argument("--duration", type=float, default=30)
+    r.add_argument("--repeat", type=int, default=3)
+    r.add_argument("--attach", action="store_true",
+                   help="import the devices into vhci_hcd (sudo usbip)")
+    r.add_argument("--daemon", default=os.path.join(TOP, "virtuallte"))
+    r.add_argument("--fake-core", default=os.path.join(HERE, "fake_core"))
+    r.add_argument("--rtt-samples", type=int, default=50,
+                   help="control-socket status requests per instance (4 max)")
+    r.add_argument("--rtt-gap", type=float, default=0.02,
+                   help="mean idle seconds between two latency probes")
+    r.add_argument("--log-level", default="warn")
+    r.add_argument("--json")
+    r.add_argument("--keep", action="store_true", help="keep configs/logs")
+    m = sub.add_parser("measure", help="measure running processes")
+    m.add_argument("--pid", type=int, nargs="+", required=True)
+    m.add_argument("--duration", type=float, default=30)
+    m.add_argument("--repeat", type=int, default=1)
+    m.add_argument("--json")
+    a = ap.parse_args()
+    return cmd_run(a) if a.cmd == "run" else cmd_measure(a)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
