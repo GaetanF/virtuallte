@@ -71,6 +71,8 @@ void ims_ipsec_salt_for(const struct ims_esp_keys *k, enum ims_esp_slot slot, ui
 unsigned ims_esp_slot_dir(enum ims_esp_slot s);
 /* 0 client port, 1 server port: the sending port's role in its pair. */
 unsigned ims_esp_slot_role(enum ims_esp_slot s);
+/* "OUT_UC_PS", "OUT_US_PC", "IN_PC_US" or "IN_PS_UC"; "?" out of range. */
+const char *ims_esp_slot_name(enum ims_esp_slot s);
 
 /* Wipes *k (all zero); NULL is a no-op. */
 void ims_ipsec_keys_wipe(struct ims_esp_keys *k);

@@ -132,6 +132,11 @@ static void test_slot_dir_role(void)
     assert(ims_esp_slot_dir(IMS_ESP_OUT_US_PC) == 0 && ims_esp_slot_role(IMS_ESP_OUT_US_PC) == 1);
     assert(ims_esp_slot_dir(IMS_ESP_IN_PC_US) == 1 && ims_esp_slot_role(IMS_ESP_IN_PC_US) == 0);
     assert(ims_esp_slot_dir(IMS_ESP_IN_PS_UC) == 1 && ims_esp_slot_role(IMS_ESP_IN_PS_UC) == 1);
+    assert(!strcmp(ims_esp_slot_name(IMS_ESP_OUT_UC_PS), "OUT_UC_PS"));
+    assert(!strcmp(ims_esp_slot_name(IMS_ESP_OUT_US_PC), "OUT_US_PC"));
+    assert(!strcmp(ims_esp_slot_name(IMS_ESP_IN_PC_US), "IN_PC_US"));
+    assert(!strcmp(ims_esp_slot_name(IMS_ESP_IN_PS_UC), "IN_PS_UC"));
+    assert(!strcmp(ims_esp_slot_name(IMS_ESP_NSLOT), "?"));
 }
 
 static void test_salts_distinct_per_sa(void)

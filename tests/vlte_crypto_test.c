@@ -7,8 +7,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include <openssl/opensslv.h>
-
 static int failures;
 
 #define CHECK(cond)                                                          \
@@ -57,7 +55,6 @@ static int all_zero(const uint8_t *p, size_t n)
 
 static void test_version_at_least_3(void)
 {
-    CHECK(OPENSSL_VERSION_NUMBER >= 0x30000000L);
     CHECK(vlte_crypto_version_number() >= 0x30000000UL);
     CHECK(vlte_crypto_init() == 0);
     CHECK(vlte_crypto_init() == 0); /* idempotent */

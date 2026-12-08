@@ -35,13 +35,6 @@ static int test_consume(_Atomic int *budget)
 #define test_count_decrypt() ((void)0)
 #endif
 
-static const char *const SLOT_NAME[IMS_ESP_NSLOT] = {
-    [IMS_ESP_OUT_UC_PS] = "OUT_UC_PS",
-    [IMS_ESP_OUT_US_PC] = "OUT_US_PC",
-    [IMS_ESP_IN_PC_US]  = "IN_PC_US",
-    [IMS_ESP_IN_PS_UC]  = "IN_PS_UC",
-};
-
 static const char *suite_name(enum ims_esp_suite s)
 {
     switch (s) {
@@ -140,7 +133,8 @@ int ims_esp_install(struct ims_esp *e, const struct ims_esp_set_params *p, uint6
     for (int i = 0; i < IMS_ESP_NSLOT; i++)
         LOG_CRYPTO("ESP SA", REF,
                    "slot=%s spi=%u ue_port=%u pcscf_port=%u suite=%s salt=%s",
-                   SLOT_NAME[i], (unsigned)e->sa[i].spi, (unsigned)e->sa[i].ue_port,
+                   ims_esp_slot_name((enum ims_esp_slot)i), (unsigned)e->sa[i].spi,
+                   (unsigned)e->sa[i].ue_port,
                    (unsigned)e->sa[i].pcscf_port, suite_name(e->keys.suite),
                    LOG_HEX(e->sa[i].salt, 4));
     LOG_DBG(IMS, "esp: SA set installed suite=%s spi uc=%u us=%u pc=%u ps=%u "
@@ -595,7 +589,7 @@ int ims_esp_encap(struct ims_esp *e, const uint8_t *ip, size_t ip_len,
     *out_len = total;
     /* The IV is public (it is on the wire); the key and salt never appear. */
     LOG_CRYPTO("ESP encap", encap_ref(e->keys.suite), "slot=%s spi=%u seq=%u iv=%s suite=%s",
-               SLOT_NAME[slot], (unsigned)sa->spi, (unsigned)seq,
+               ims_esp_slot_name(slot), (unsigned)sa->spi, (unsigned)seq,
                LOG_HEX(esp + ESP_HDR_LEN, iv_len), suite_name(e->keys.suite));
     return IMS_ESP_OK;
 }
@@ -841,13 +835,13 @@ int ims_esp_decap(struct ims_esp *e, const uint8_t *ip, size_t ip_len,
     sa->c.bytes += udp_len;
     *out_len = total;
     LOG_CRYPTO("ESP decap", decap_ref(e->keys.suite), "slot=%s spi=%u seq=%u result=ok suite=%s",
-               SLOT_NAME[slot], (unsigned)spi, (unsigned)seq, suite_name(e->keys.suite));
+               ims_esp_slot_name(slot), (unsigned)spi, (unsigned)seq, suite_name(e->keys.suite));
     return IMS_ESP_OK;
 
 fail:
     vlte_crypto_cleanse(out, written);
     LOG_CRYPTO("ESP decap", decap_ref(e->keys.suite), "slot=%s spi=%u seq=%u result=%s suite=%s",
-               SLOT_NAME[slot], (unsigned)spi, (unsigned)seq, result,
+               ims_esp_slot_name(slot), (unsigned)spi, (unsigned)seq, result,
                suite_name(e->keys.suite));
     return rc;
 }

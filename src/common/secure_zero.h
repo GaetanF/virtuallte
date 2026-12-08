@@ -8,8 +8,9 @@
  * heap buffers: K, OP, OPc and the like.
  *
  * It needs no library, so any code may use it, whether or not it links the
- * OpenSSL facade (vlte_crypto); the facade's own buffers are wiped with
- * OPENSSL_cleanse inside vlte_crypto.c. Header-only, like thread_name.h.
+ * OpenSSL facade: the configuration loader and the IMS registration use it.
+ * Code that links the facade may wipe with vlte_crypto_cleanse
+ * (OPENSSL_cleanse) instead. Header-only, like thread_name.h.
  */
 
 #include <stddef.h>

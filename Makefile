@@ -489,7 +489,7 @@ XFRM_DRIVER_SRC := tests/xfrm/esp_xfrm_driver.c src/ims_service/ims_esp.c src/im
 ifeq ($(UNAME_S),Linux)
 tests/xfrm/esp_xfrm_driver: $(XFRM_DRIVER_SRC)
 	@if [ -n "$$SUDO_USER" ]; then echo "make: run 'make xfrm-check' as the user, not under sudo (no root-owned build output)" >&2; exit 1; fi
-	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(XFRM_DRIVER_SRC) $(shell pkg-config --libs libcrypto)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -pthread -o $@ $(XFRM_DRIVER_SRC) $(LDLIBS)
 
 xfrm-check: tests/xfrm/esp_xfrm_driver
 	@if [ "$$(id -u)" = 0 ] || ! command -v sudo >/dev/null; then \

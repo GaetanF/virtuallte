@@ -94,7 +94,8 @@ int ims_ipsec_derive(enum ims_esp_suite s, const uint8_t ck_im[16], const uint8_
 
                 ims_ipsec_salt_for(out, (enum ims_esp_slot)i, salt);
                 LOG_CRYPTO("salt", REF, "aes-gcm-us: slot=%s dir=%u role=%u salt=%s",
-                           SLOT_NAME[i], ims_esp_slot_dir((enum ims_esp_slot)i),
+                           ims_esp_slot_name((enum ims_esp_slot)i),
+                           ims_esp_slot_dir((enum ims_esp_slot)i),
                            ims_esp_slot_role((enum ims_esp_slot)i), LOG_HEX(salt, 4));
                 vlte_crypto_cleanse(salt, sizeof(salt));
             }
@@ -132,6 +133,11 @@ unsigned ims_esp_slot_dir(enum ims_esp_slot s)
 unsigned ims_esp_slot_role(enum ims_esp_slot s)
 {
     return s == IMS_ESP_OUT_US_PC || s == IMS_ESP_IN_PS_UC;
+}
+
+const char *ims_esp_slot_name(enum ims_esp_slot s)
+{
+    return (unsigned)s < IMS_ESP_NSLOT ? SLOT_NAME[s] : "?";
 }
 
 void ims_ipsec_keys_wipe(struct ims_esp_keys *k)
