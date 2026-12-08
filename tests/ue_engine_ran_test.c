@@ -7,6 +7,9 @@
  *     as a Registration Reject are not one.
  *   - a Registration Reject keeps its raw 5GMM cause in the snapshot (7,
  *     which MM has no name for, and 3).
+ *   - a temporary reject (#22) followed by RRCRelease, as UERANSIM sends
+ *     them, is retried: each attempt rides a fresh RRC setup.
+ *   - an RRCRelease while registered returns RRC to idle and keeps MM.
  */
 #define LOOPBACK_GNB_ENGINE_RIG
 #include "loopback_gnb.h"
@@ -104,12 +107,106 @@ static void run_reject(uint8_t cause)
     printf("  reject #%u kept raw ok\n", (unsigned)cause);
 }
 
+/* UERANSIM on a rejected registration: the Reject, then the AMF releases
+ * the context and the gNB sends RRCRelease. */
+static void send_reject_then_release(struct engine_rig *r)
+{
+    if (!r->answer_setup)
+        return;
+    send_reject(r);
+    rig_send_rrc_release(r);
+}
+
+/*
+ * Every registration is rejected with #22 (congestion) and the connection
+ * released: the initial attempt and its 2 retries (UE_MM_DEFAULT_MAX_RETRIES
+ * in ue_mm.c) each leave in an RRCSetupComplete, then MM gives up.
+ */
+static void test_temporary_reject_retried(void)
+{
+    static struct engine_rig r;
+    const struct ue_engine_snapshot *s;
+
+    rig_init(&r, "208010123456789");
+    r.answer_hb = true;
+    r.answer_setup = true;
+    r.on_setup_complete = send_reject_then_release;
+    reject_cause = 22;
+    assert(ue_engine_set_radio(&r.e, true) == 0);
+    (void)rig_pump(&r, 6000, NULL);
+
+    s = ue_engine_snapshot(&r.e);
+    printf("  reject #22 + release: setup_requests=%d reg_requests=%d "
+           "rrc_state=%d mm.state=%d snapshot code=%u\n",
+           r.setup_requests, r.reg_requests, (int)r.e.ctx.rrc_state,
+           (int)r.e.ctx.mm.state, (unsigned)s->mm_last_reject_cause_code);
+    assert(r.reg_requests == 3);
+    assert(r.setup_requests == 3);
+    assert(r.e.ctx.mm.state == UE_MM_DEREGISTERED);
+    assert(s->mm_last_reject_cause_code == 22);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  temporary reject retried ok\n");
+}
+
+/*
+ * Registered and RRC-connected, the gNB releases the connection: RRC goes
+ * idle, the registration stays and no new registration starts (the UE has
+ * no service-request path yet: it waits in RRC idle).
+ */
+static void test_rrc_release_while_registered_keeps_mm(void)
+{
+    static struct engine_rig r;
+    int setups, regs, ul;
+
+    rig_init(&r, "208010123456789");
+    r.answer_hb = true;
+    r.answer_setup = false;
+    assert(ue_engine_set_radio(&r.e, true) == 0);
+    assert(rig_pump(&r, 2000, setup_requested)); /* link connected */
+    assert(ue_ran_transport_is_connected(&r.e.ctx.ran));
+
+    r.e.ctx.mm.state = UE_MM_REGISTERED_HOME;
+    r.e.ctx.mm.register_requested = false;
+    r.e.ctx.rrc_state = UE_RRC_CONNECTED;
+    r.e.ctx.waiting_core_response = false;
+    /*
+     * TODO(R5): data_wanted is cleared because, with data wanted, SM sends
+     * its PDU Session Establishment as UL NAS while RRC is IDLE: there is
+     * no service-request path yet. Once service request exists, R5 must
+     * flip this test to data_wanted = true.
+     */
+    r.e.ctx.data_wanted = false;
+    setups = r.setup_requests;
+    regs = r.reg_requests;
+    ul = r.ul_nas;
+    rig_send_rrc_release(&r);
+    (void)rig_pump(&r, 1000, NULL);
+
+    printf("  release while registered: rrc_state=%d mm.state=%d "
+           "setup_requests=%d->%d reg_requests=%d->%d ul_nas=%d->%d\n",
+           (int)r.e.ctx.rrc_state, (int)r.e.ctx.mm.state, setups,
+           r.setup_requests, regs, r.reg_requests, ul, r.ul_nas);
+    assert(r.e.ctx.rrc_state == UE_RRC_IDLE);
+    assert(r.e.ctx.mm.state == UE_MM_REGISTERED_HOME);
+    assert(r.setup_requests == setups);
+    assert(r.reg_requests == regs);
+    assert(r.ul_nas == ul);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  release while registered keeps MM ok\n");
+}
+
 int main(void)
 {
     printf("ue_engine_ran_test\n");
     test_broadcast_not_dedicated();
     run_reject(7);   /* 5GS services not allowed: no name in MM */
     run_reject(3);   /* illegal UE: permanent */
+    test_temporary_reject_retried();
+    test_rrc_release_while_registered_keeps_mm();
     printf("ue_engine_ran_test: all passed\n");
     return 0;
 }

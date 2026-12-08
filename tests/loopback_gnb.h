@@ -199,6 +199,23 @@ static inline void loopback_gnb_send_dl_nas(const struct loopback_gnb *g,
     (void)rc;
 }
 
+/*
+ * RRCRelease on DL-DCCH, as UERANSIM's gNB sends it when the AMF releases
+ * the UE context: c1, index 2, transaction id 0, criticalExtensions
+ * rrcRelease, no optional IE.
+ */
+static inline void loopback_gnb_send_rrc_release(const struct loopback_gnb *g,
+                                                 const struct sockaddr_in *to,
+                                                 uint64_t sti)
+{
+    static const uint8_t rrc_release[] = { 0x10, 0x00 };
+    int rc = loopback_gnb_send_rrc(g, to, sti, UE_RRC_CHANNEL_DL_DCCH,
+                                   rrc_release, sizeof(rrc_release));
+
+    assert(rc == 0);
+    (void)rc;
+}
+
 /* The NAS PDU of a ULInformationTransfer (UL-DCCH): its length, or -1. */
 static inline int loopback_gnb_extract_ul_nas(const uint8_t *rrc, size_t len,
                                               uint8_t *nas, size_t cap)
@@ -296,6 +313,12 @@ static inline void rig_send_dl_nas(struct engine_rig *r, const uint8_t *nas,
 {
     assert(r->ue_known);
     loopback_gnb_send_dl_nas(&r->gnb, &r->ue, r->sti, nas, len);
+}
+
+static inline void rig_send_rrc_release(struct engine_rig *r)
+{
+    assert(r->ue_known);
+    loopback_gnb_send_rrc_release(&r->gnb, &r->ue, r->sti);
 }
 
 /* Serve one datagram from the UE, waiting up to timeout_ms: false when

@@ -206,6 +206,17 @@ static void engine_reset_rrc_tracking(struct ue_context *ctx)
     ctx->no_dl_warned = false;
 }
 
+/*
+ * RRCRelease: the connection is gone, RRC is idle again. MM is left alone:
+ * a registration still wanted (a retry after a reject) gets a fresh RRC
+ * setup at step 5b; a registered UE stays registered, in RRC idle.
+ */
+static void engine_handle_rrc_release(struct ue_context *ctx)
+{
+    engine_reset_rrc_tracking(ctx);
+    LOG_INF(RRC, "RRCRelease received");
+}
+
 static void engine_clear_nas_identity_context(struct ue_context *ctx)
 {
     memset(&ctx->nas_sec, 0, sizeof(ctx->nas_sec));
@@ -1121,6 +1132,38 @@ static void engine_handle_rrc_setup(struct ue_context *ctx,
 }
 
 /*
+ * A decoded DL-DCCH message, on the channel's own decoder or the fallback
+ * (which logs less): DLInformationTransfer to NAS, RRCSetup, RRCRelease.
+ */
+static void engine_dispatch_dl_dcch(struct ue_context *ctx,
+                                    const struct ue_rrc_message *rrc_msg,
+                                    uint64_t now_ms, bool fallback)
+{
+    if (rrc_msg->type == UE_RRC_DL_INFO_TRANSFER &&
+        rrc_msg->nas_pdu && rrc_msg->nas_len > 0) {
+        if (!fallback) {
+            uint32_t i;
+            char hex[512] = "";
+            int hpos = 0;
+            uint32_t dump = rrc_msg->nas_len < 96 ? rrc_msg->nas_len : 96;
+            for (i = 0; i < dump && hpos < (int)sizeof(hex) - 4; i++)
+                hpos += snprintf(hex + hpos, sizeof(hex) - (size_t)hpos,
+                                 "%s%02x", i ? " " : "", rrc_msg->nas_pdu[i]);
+            LOG_TRC(NAS, "DLInformationTransfer NAS len=%u hex=%s%s",
+                    rrc_msg->nas_len, hex, rrc_msg->nas_len > dump ? " ..." : "");
+        }
+        LOG_DBG(NAS, "DLInformationTransfer%s: NAS PDU %d bytes",
+                fallback ? " fallback" : "", rrc_msg->nas_len);
+        decode_and_process_nas(ctx, (uint8_t *)rrc_msg->nas_pdu,
+                               rrc_msg->nas_len);
+    } else if (rrc_msg->type == UE_RRC_SETUP) {
+        engine_handle_rrc_setup(ctx, rrc_msg, now_ms);
+    } else if (rrc_msg->type == UE_RRC_RELEASE) {
+        engine_handle_rrc_release(ctx);
+    }
+}
+
+/*
  * Broadcast RRC (MIB on BCCH-BCH, SIB1 on BCCH-DL-SCH, paging on PCCH):
  * never a dedicated RRC message nor NAS. Dropped for now; decoding SIB1
  * comes with cell selection.
@@ -1315,26 +1358,7 @@ static int engine_real_tick(struct ue_context *ctx, uint64_t now_ms)
                     LOG_DBG(RRC, "DL-DCCH decoded: type=%d tx_id=%u%s",
                             rrc_msg.type, rrc_msg.rrc_transaction_id,
                             ctx->waiting_core_response ? " [post-setup]" : "");
-                    if (rrc_msg.type == UE_RRC_DL_INFO_TRANSFER &&
-                        rrc_msg.nas_pdu && rrc_msg.nas_len > 0) {
-                        {
-                            uint32_t i;
-                            char hex[512] = "";
-                            int hpos = 0;
-                            uint32_t dump = rrc_msg.nas_len < 96 ? rrc_msg.nas_len : 96;
-                            for (i = 0; i < dump && hpos < (int)sizeof(hex) - 4; i++)
-                                hpos += snprintf(hex + hpos, sizeof(hex) - (size_t)hpos,
-                                                 "%s%02x", i ? " " : "", rrc_msg.nas_pdu[i]);
-                            LOG_TRC(NAS, "DLInformationTransfer NAS len=%u hex=%s%s",
-                                    rrc_msg.nas_len, hex, rrc_msg.nas_len > dump ? " ..." : "");
-                        }
-                        LOG_DBG(NAS, "DLInformationTransfer: NAS PDU %d bytes", rrc_msg.nas_len);
-                        decode_and_process_nas(ctx,
-                                               (uint8_t *)rrc_msg.nas_pdu,
-                                               rrc_msg.nas_len);
-                    } else if (rrc_msg.type == UE_RRC_SETUP) {
-                        engine_handle_rrc_setup(ctx, &rrc_msg, now_ms);
-                    }
+                    engine_dispatch_dl_dcch(ctx, &rrc_msg, now_ms, false);
                     decoded = true;
                 }
             }
@@ -1348,15 +1372,7 @@ static int engine_real_tick(struct ue_context *ctx, uint64_t now_ms)
                     LOG_DBG(RRC, "DL-DCCH fallback decoded: type=%d%s",
                             rrc_msg.type,
                             ctx->waiting_core_response ? " [post-setup]" : "");
-                    if (rrc_msg.type == UE_RRC_DL_INFO_TRANSFER &&
-                        rrc_msg.nas_pdu && rrc_msg.nas_len > 0) {
-                        LOG_DBG(NAS, "DLInformationTransfer fallback: NAS PDU %d bytes", rrc_msg.nas_len);
-                        decode_and_process_nas(ctx,
-                                               (uint8_t *)rrc_msg.nas_pdu,
-                                               rrc_msg.nas_len);
-                    } else if (rrc_msg.type == UE_RRC_SETUP) {
-                        engine_handle_rrc_setup(ctx, &rrc_msg, now_ms);
-                    }
+                    engine_dispatch_dl_dcch(ctx, &rrc_msg, now_ms, true);
                     continue;
                 }
 

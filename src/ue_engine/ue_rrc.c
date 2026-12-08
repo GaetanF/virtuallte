@@ -538,10 +538,15 @@ int ue_rrc_decode_dl_dcch(const uint8_t *data, size_t len,
      *   0 rrcReconfiguration, 1 rrcResume, 2 rrcRelease, 3 rrcReestablishment,
      *   4 securityModeCommand, 5 dlInformationTransfer, ...
      * RRCSetup is NOT in DL-DCCH (it is carried on DL-CCCH, see
-     * ue_rrc_decode_dl_ccch). Only dlInformationTransfer is handled here; the
-     * NAS-bearing message we need post-connection.
+     * ue_rrc_decode_dl_ccch). Handled here: dlInformationTransfer, the
+     * NAS-bearing message we need post-connection, and rrcRelease, whose
+     * transaction id and IEs the UE does not use (it only returns to idle).
      */
     switch (c1_index) {
+    case 2:  /* rrcRelease */
+        out->type = UE_RRC_RELEASE;
+        return 0;
+
     case 5:  /* dlInformationTransfer */
         return decode_dl_info_transfer(&br, out, data);
 
