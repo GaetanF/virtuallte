@@ -29,7 +29,7 @@ int main(void)
     {
         char dir[] = "/tmp/vlte-shutdown-XXXXXX";
         struct voice_audio_server *other;
-        char sock[128], lock[136];
+        char sock[sizeof(cfg.voice.audio_socket)], lock[sizeof(sock) + 8];
         int probe = socket(AF_UNIX, SOCK_SEQPACKET, 0);
 
         assert(mkdtemp(dir));
