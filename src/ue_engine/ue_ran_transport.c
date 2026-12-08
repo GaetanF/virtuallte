@@ -578,6 +578,11 @@ int ue_ran_transport_start(struct ue_ran_transport_ctx *t)
     memset(t->cells, 0, sizeof(t->cells));
     t->cell_count = 0;
     set_serving_cell_locked(t, -1);
+    /* The change marked by stop() (a stopped transport never steps to
+     * deliver it) belongs to the old session: replayed, it would wake the
+     * engine at the first step of this one, no cell heard. The engine
+     * tracks the change itself by serving_epoch. */
+    t->serving_changed = false;
     t->sti = sti;
     t->socket_fd = fd;
     t->state = UE_RAN_TRANSPORT_SEARCHING;

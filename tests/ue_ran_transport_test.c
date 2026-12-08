@@ -462,6 +462,45 @@ static void test_restart_drops_queued_rrc(void)
     printf("  queued RRC dropped at restart, new one tagged with the new cell ok\n");
 }
 
+/*
+ * stop() clears the serving cell, which marks a change for the engine; the
+ * transport, stopped, does not step to deliver it. A start must not replay
+ * it: no cell heard yet, so the first steps of the new session (heartbeats,
+ * nothing received) wake no one.
+ */
+static void test_restart_no_stale_serving_event(void)
+{
+    struct ue_ran_transport_ctx t;
+    struct sockaddr_in ue;
+    int ev;
+
+    configure(&t, "127.0.0.1");
+    assert(ue_ran_transport_start(&t) == 0);
+    assert(loopback_gnb_wait_heartbeat(&g_gnb, 500, &ue, NULL) == 0);
+    ev = atomic_load(&g_events);
+    gnb_send_hb_ack(&ue);
+    assert(wait_state(&t, UE_RAN_TRANSPORT_CONNECTED, 200));
+    assert(wait_events_above(ev, 200));   /* the connect event */
+
+    ue_ran_transport_stop(&t);
+    loopback_gnb_drain(&g_gnb);
+    ev = atomic_load(&g_events);
+    assert(ue_ran_transport_start(&t) == 0);
+    /* The new session stepped (its first heartbeat), heard nothing. A
+     * replayed change would fire at the end of that very step: 50 ms is
+     * ample to see it, and a slow run can only hide it, not invent it. */
+    assert(loopback_gnb_wait_heartbeat(&g_gnb, 500, &ue, NULL) == 0);
+    usleep(50000);
+    printf("  restart: events %d -> %d, state=%d\n", ev,
+           atomic_load(&g_events), (int)t.state);
+    assert(t.state == UE_RAN_TRANSPORT_SEARCHING);
+    assert(atomic_load(&g_events) == ev);
+
+    ue_ran_transport_deinit(&t);
+    loopback_gnb_drain(&g_gnb);
+    printf("  restart replays no serving-cell change ok\n");
+}
+
 /* True when this process has no child left, running or zombie. Does not
  * reap (WNOWAIT): the reaping checked is the resolver's own. */
 static bool no_children(void)
@@ -888,6 +927,7 @@ int main(int argc, char **argv)
     test_resolver_hang();
     test_concurrent_stop_start();
     test_restart_drops_queued_rrc();
+    test_restart_no_stale_serving_event();
     loopback_gnb_close(&g_gnb);
     loopback_gnb_close(&g_gnb2);
     printf("ue_ran_transport_test: all tests passed\n");
