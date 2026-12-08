@@ -17,6 +17,11 @@
 #define ASYNC_MAX 8         /* queued USB_IO_ASYNC writes per endpoint */
 #define EVENT_MAX 8
 #define ISO_FIFO_PKTS 32    /* isochronous OUT packets held for the device */
+/* Endpoint handles: the slot in the low bits, the endpoint's flush
+ * generation above (usbip_engine_ep_flush), so that a handle taken before a
+ * flush no longer reaches the endpoint. */
+#define SLOT_BITS 5
+#define HANDLE_GEN_MASK 0xffffu
 
 struct urb {
     struct urb *next;
@@ -62,6 +67,7 @@ struct ep {
     struct req *reqs, *reqs_tail;
     int async_count;
     int async_waiters;      /* USB_IO_WAIT writers waiting for room */
+    unsigned gen;           /* flush generation, part of the handle */
     /* Isochronous OUT: packets received while no read was waiting, like the
      * requests a gadget driver keeps queued on a real UDC. Bounded; when
      * full the oldest packet is dropped (latency stays bounded). */
@@ -950,21 +956,38 @@ int usbip_engine_ep0_stall(struct usbip_engine *e)
     return rc < 0 ? rc : 0;
 }
 
-static struct ep *ep_at(struct usbip_engine *e, int ep)
+static int handle_of(const struct ep *ep, int slot)
 {
-    if (ep < 0 || ep >= EP_SLOTS || !e->eps[ep].exists)
+    return slot | (int)((ep->gen & HANDLE_GEN_MASK) << SLOT_BITS);
+}
+
+/* The endpoint a handle names (lock held). NULL with *err: EINVAL for no
+ * such endpoint, ESHUTDOWN for a handle from before a flush. */
+static struct ep *ep_at(struct usbip_engine *e, int h, int *err)
+{
+    int slot = h & (EP_SLOTS - 1);
+    struct ep *ep;
+
+    if (h < 0 || !e->eps[slot].exists) {
+        *err = EINVAL;
         return NULL;
-    return &e->eps[ep];
+    }
+    ep = &e->eps[slot];
+    if (h != handle_of(ep, slot)) {
+        *err = ESHUTDOWN;
+        return NULL;
+    }
+    return ep;
 }
 
 int usbip_engine_ep_enable(struct usbip_engine *e, const uint8_t *desc)
 {
     int slot = slot_of(desc[2], desc[2] & USB_DIR_IN);
-    struct ep *ep;
+    struct ep *ep = &e->eps[slot];
+    int h;
 
     pthread_mutex_lock(&e->lock);
-    ep = ep_at(e, slot);
-    if (!ep || (desc[2] & USB_ENDPOINT_NUMBER_MASK) == 0) {
+    if (!ep->exists || (desc[2] & USB_ENDPOINT_NUMBER_MASK) == 0) {
         pthread_mutex_unlock(&e->lock);
         errno = EINVAL;
         return -1;
@@ -972,16 +995,18 @@ int usbip_engine_ep_enable(struct usbip_engine *e, const uint8_t *desc)
     ep->enabled = true;
     ep->halted = false;
     pump(e, ep);
+    h = handle_of(ep, slot);
     pthread_mutex_unlock(&e->lock);
-    return slot;
+    return h;
 }
 
-int usbip_engine_ep_disable(struct usbip_engine *e, int slot)
+int usbip_engine_ep_disable(struct usbip_engine *e, int h)
 {
     struct ep *ep;
+    int err;
 
     pthread_mutex_lock(&e->lock);
-    ep = ep_at(e, slot);
+    ep = ep_at(e, h, &err);
     if (ep) {
         ep->enabled = false;
         fifo_clear(ep);
@@ -989,28 +1014,54 @@ int usbip_engine_ep_disable(struct usbip_engine *e, int slot)
     }
     pthread_mutex_unlock(&e->lock);
     if (!ep) {
-        errno = EINVAL;
+        errno = err;
         return -1;
     }
     return 0;
 }
 
-int usbip_engine_ep_set_halt(struct usbip_engine *e, int slot, bool halt)
+int usbip_engine_ep_set_halt(struct usbip_engine *e, int h, bool halt)
 {
     struct ep *ep;
+    int err;
 
     pthread_mutex_lock(&e->lock);
-    ep = ep_at(e, slot);
+    ep = ep_at(e, h, &err);
     if (ep) {
         ep->halted = halt;
         pump(e, ep);
     }
     pthread_mutex_unlock(&e->lock);
     if (!ep) {
-        errno = EINVAL;
+        errno = err;
         return -1;
     }
     return 0;
+}
+
+int usbip_engine_ep_flush(struct usbip_engine *e, int h)
+{
+    struct ep *ep;
+    int err;
+
+    pthread_mutex_lock(&e->lock);
+    ep = ep_at(e, h, &err);
+    if (ep) {
+        ep->gen++;
+        h = handle_of(ep, h & (EP_SLOTS - 1));
+        fifo_clear(ep);
+        /* Queued data the host has not taken, and the calls blocked on the
+         * endpoint (readers, writers, USB_IO_WAIT writers waiting for
+         * room): all ECANCELED. */
+        fail_reqs(e, ep, ECANCELED);
+        pthread_cond_broadcast(&e->cond);
+    }
+    pthread_mutex_unlock(&e->lock);
+    if (!ep) {
+        errno = err;
+        return -1;
+    }
+    return h;
 }
 
 /* Queue r on the endpoint and wait for it (lock held). */
@@ -1042,17 +1093,17 @@ static int run_req(struct usbip_engine *e, struct ep *ep, struct req *r)
     return (int)r->actual;
 }
 
-int usbip_engine_ep_read(struct usbip_engine *e, int slot, void *buf, uint32_t len)
+int usbip_engine_ep_read(struct usbip_engine *e, int h, void *buf, uint32_t len)
 {
     struct req r = { .buf = buf, .len = len };
     struct ep *ep;
-    int rc;
+    int rc, err;
 
     pthread_mutex_lock(&e->lock);
-    ep = ep_at(e, slot);
+    ep = ep_at(e, h, &err);
     if (!ep || ep->in || !ep->enabled || e->stopped) {
         pthread_mutex_unlock(&e->lock);
-        errno = ep && !ep->in ? ESHUTDOWN : EINVAL;
+        errno = !ep ? err : !ep->in ? ESHUTDOWN : EINVAL;
         return -1;
     }
     if (ep->fifo_count) {
@@ -1065,33 +1116,35 @@ int usbip_engine_ep_read(struct usbip_engine *e, int slot, void *buf, uint32_t l
     return rc;
 }
 
-int usbip_engine_ep_write(struct usbip_engine *e, int slot, const void *buf,
+int usbip_engine_ep_write(struct usbip_engine *e, int h, const void *buf,
                           uint32_t len, unsigned flags)
 {
     struct ep *ep;
-    int rc;
+    int rc, err;
 
     pthread_mutex_lock(&e->lock);
-    ep = ep_at(e, slot);
+    ep = ep_at(e, h, &err);
     if (!ep || !ep->in || !ep->enabled || e->stopped) {
         pthread_mutex_unlock(&e->lock);
-        errno = ep && ep->in ? ESHUTDOWN : EINVAL;
+        errno = !ep ? err : ep->in ? ESHUTDOWN : EINVAL;
         return -1;
     }
     if (flags & USB_IO_ASYNC) {
         struct req *r;
-        unsigned gen = e->intr_gen;
+        unsigned gen = e->intr_gen, flush_gen = ep->gen;
 
         /* USB_IO_WAIT: block for room, like a gadget driver waiting for a
          * free request, rather than have the caller sleep and retry. The
-         * state is checked again after every wake-up: detach and disable
-         * free the queue too, and that room is not for this packet. */
+         * state is checked again after every wake-up: detach, disable and
+         * flush free the queue too, and that room is not for this packet. */
         while ((flags & USB_IO_WAIT) && ep->async_count >= ASYNC_MAX) {
             ep->async_waiters++;
             pthread_cond_wait(&e->cond, &e->lock);
             ep->async_waiters--;
-            if (e->stopped || !ep->enabled || gen != e->intr_gen) {
-                errno = e->stopped || !ep->enabled ? ESHUTDOWN : EINTR;
+            if (e->stopped || !ep->enabled || gen != e->intr_gen ||
+                flush_gen != ep->gen) {
+                errno = e->stopped || !ep->enabled ? ESHUTDOWN :
+                        flush_gen != ep->gen ? ECANCELED : EINTR;
                 pthread_mutex_unlock(&e->lock);
                 return -1;
             }

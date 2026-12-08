@@ -155,6 +155,37 @@ static void test_configuration_and_endpoints(void)
     usb_dev_destroy(dev);
 }
 
+/* usb_dev_ep_flush: the backend's new handle replaces the old one. */
+static int flushes;
+
+static int flush_bump(struct usb_backend *b, int ep)
+{
+    (void)b;
+    flushes++;
+    return ep + 100;
+}
+
+static void test_ep_flush(void)
+{
+    struct usb_backend_ops with_flush;
+    struct usb_dev *dev = new_dev(0);
+
+    /* Not configured: nothing to flush. */
+    assert(usb_dev_ep_flush(dev, USB_EP_MBIM_IN) == 0);
+    assert(std(dev, 0, USB_REQ_SET_CONFIGURATION, 1, 0, 0) == EP0_REPLY_REQ);
+    /* A backend without the call (Raw Gadget): ENOTSUP, handle kept. */
+    errno = 0;
+    assert(usb_dev_ep_flush(dev, USB_EP_MBIM_IN) == -1 && errno == ENOTSUP);
+    assert(usb_dev_ep(dev, USB_EP_MBIM_IN) == 3);
+    with_flush = fake_ops;
+    with_flush.ep_flush = flush_bump;
+    fake.base.ops = &with_flush;
+    assert(usb_dev_ep_flush(dev, USB_EP_MBIM_IN) == 0);
+    assert(flushes == 1 && usb_dev_ep(dev, USB_EP_MBIM_IN) == 103);
+    assert(usb_dev_ep(dev, USB_EP_MBIM_OUT) == 2);   /* the others keep theirs */
+    usb_dev_destroy(dev);
+}
+
 static void test_enable_rollback(void)
 {
     for (int fail = 0; fail < 6; ++fail) {
@@ -542,6 +573,7 @@ int main(void)
 {
     test_configuration_and_endpoints();
     test_enable_rollback();
+    test_ep_flush();
     test_status_and_features();
     test_loop_control_and_bus_events(false);
     test_loop_control_and_bus_events(true);

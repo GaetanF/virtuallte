@@ -246,6 +246,24 @@ int usb_dev_ep_write(struct usb_dev *dev, int ep, const void *buf, uint32_t len,
     return dev->backend->ops->ep_write(dev->backend, ep, buf, len, flags);
 }
 
+int usb_dev_ep_flush(struct usb_dev *dev, uint8_t address)
+{
+    atomic_int *slot = &dev->ep_handle[ep_slot(address)];
+    int h = atomic_load(slot);
+
+    if (h < 0)
+        return 0;
+    if (!dev->backend->ops->ep_flush) {
+        errno = ENOTSUP;
+        return -1;
+    }
+    h = dev->backend->ops->ep_flush(dev->backend, h);
+    if (h < 0)
+        return -1;
+    atomic_store(slot, h);
+    return 0;
+}
+
 void usb_dev_interrupt(struct usb_dev *dev)
 {
     dev->backend->ops->interrupt(dev->backend);

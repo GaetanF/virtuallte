@@ -622,6 +622,11 @@ static int ub_ep_read(struct usb_backend *b, int ep, void *buf, uint32_t len)
     return usbip_engine_ep_read(ub(b)->engine, ep, buf, len);
 }
 
+static int ub_ep_flush(struct usb_backend *b, int ep)
+{
+    return usbip_engine_ep_flush(ub(b)->engine, ep);
+}
+
 static int ub_ep_write(struct usb_backend *b, int ep, const void *buf,
                        uint32_t len, unsigned flags)
 {
@@ -696,6 +701,7 @@ static const struct usb_backend_ops usbip_ops = {
     .ep_set_halt = ub_ep_set_halt,
     .ep_read = ub_ep_read,
     .ep_write = ub_ep_write,
+    .ep_flush = ub_ep_flush,
     .configure = ub_configure,
     .interrupt = ub_interrupt,
     .stop = ub_stop,

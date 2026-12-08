@@ -694,6 +694,122 @@ static void test_iso_continuity_and_wait(void)
     usbip_engine_destroy(e);
 }
 
+/* ---- flush: the end of a stream (alternate setting change) ------------ */
+
+struct ep_call {
+    struct usbip_engine *e;
+    int h;
+    bool write;
+    atomic_bool done;
+    int rc, err;
+};
+
+static void *ep_call_run(void *arg)
+{
+    struct ep_call *c = arg;
+    uint8_t pkt[32];
+    int rc;
+
+    memset(pkt, 0xee, sizeof(pkt));
+    rc = c->write ? usbip_engine_ep_write(c->e, c->h, pkt, 32,
+                                          USB_IO_ASYNC | USB_IO_WAIT)
+                  : usbip_engine_ep_read(c->e, c->h, pkt, 32);
+    c->err = errno;
+    c->rc = rc;
+    atomic_store(&c->done, true);
+    return NULL;
+}
+
+static void ep_call_start(struct ep_call *c, pthread_t *th)
+{
+    assert(pthread_create(th, NULL, ep_call_run, c) == 0);
+    usleep(50 * 1000);
+    assert(!atomic_load(&c->done));         /* blocked */
+}
+
+/*
+ * The host leaves a stream (alternate setting 0) and comes back: what the
+ * old stream left must not come out in the new one. The flush drops the
+ * queued IN packets and the buffered OUT ones, releases the calls blocked
+ * on the endpoint (ECANCELED), and changes the handle, so that a packet
+ * made for the old stream and written after the flush is refused.
+ */
+static void test_ep_flush(void)
+{
+    struct usbip_engine *e = new_engine();
+    struct ep_call c;
+    uint8_t pkt[32], out[64], got[32];
+    pthread_t th;
+    struct reply *r;
+    int h = SLOT_ISO_IN, h2, ho;
+
+    enable_all(e);
+    drain_events(e);
+
+    /* IN, old stream: a full queue and a writer waiting for room. */
+    memset(pkt, 0xaa, sizeof(pkt));
+    while (usbip_engine_ep_write(e, h, pkt, 32, USB_IO_ASYNC) == 32)
+        ;
+    assert(errno == EAGAIN);
+    memset(&c, 0, sizeof(c));
+    c.e = e; c.h = h; c.write = true;
+    ep_call_start(&c, &th);
+    h2 = usbip_engine_ep_flush(e, h);
+    assert(h2 >= 0 && h2 != h);
+    pthread_join(th, NULL);
+    assert(c.rc == -1 && c.err == ECANCELED);   /* released, not queued */
+    /* A packet of the old stream written after the flush: refused. */
+    assert(usbip_engine_ep_write(e, h, pkt, 32, USB_IO_ASYNC) == -1 &&
+           errno == ESHUTDOWN);
+    assert(usbip_engine_ep_write(e, h, pkt, 32, 0) == -1 && errno == ESHUTDOWN);
+    /* The new stream starts empty... */
+    assert(submit_iso(e, 80, 4, true, 2, 32, NULL) == 0);
+    wait_reply(80);
+    assert(find(80)->h.u.ret_submit.actual_length == 0);
+    /* ...and carries what is written with the new handle. */
+    memset(pkt, 0xbb, sizeof(pkt));
+    assert(usbip_engine_ep_write(e, h2, pkt, 32, USB_IO_ASYNC) == 32);
+    assert(submit_iso(e, 81, 4, true, 1, 32, NULL) == 0);
+    wait_reply(81);
+    r = find(81);
+    assert(r->h.u.ret_submit.actual_length == 32 && r->payload[0] == 0xbb);
+
+    /* OUT: packets the device had not read yet are dropped... */
+    memset(out, 0x11, sizeof(out));
+    assert(submit_iso(e, 82, 5, false, 2, 32, out) == 0);
+    wait_reply(82);
+    ho = usbip_engine_ep_flush(e, SLOT_ISO_OUT);
+    assert(ho >= 0 && ho != SLOT_ISO_OUT);
+    assert(usbip_engine_ep_read(e, SLOT_ISO_OUT, got, 32) == -1 && errno == ESHUTDOWN);
+    /* ...a read blocked on the endpoint is released... */
+    memset(&c, 0, sizeof(c));
+    c.e = e; c.h = ho; c.write = false;
+    ep_call_start(&c, &th);
+    ho = usbip_engine_ep_flush(e, ho);
+    assert(ho >= 0);
+    pthread_join(th, NULL);
+    assert(c.rc == -1 && c.err == ECANCELED);
+    /* ...and the next stream's packets come through. */
+    memset(out, 0x22, sizeof(out));
+    assert(submit_iso(e, 83, 5, false, 1, 32, out) == 0);
+    assert(usbip_engine_ep_read(e, ho, got, sizeof(got)) == 32 && got[0] == 0x22);
+    wait_reply(83);
+
+    /* The other endpoints keep their handles; a handle stays a valid
+     * non-negative int however many flushes. */
+    assert(usbip_engine_ep_set_halt(e, SLOT_BULK_IN, false) == 0);
+    for (int i = 0; i < 70000; i++) {
+        h2 = usbip_engine_ep_flush(e, h2);
+        assert(h2 >= 0 && (h2 & 31) == SLOT_ISO_IN);
+    }
+    assert(usbip_engine_ep_write(e, h2, pkt, 32, USB_IO_ASYNC) == 32);
+    /* Disable and detach still use the current handle. */
+    assert(usbip_engine_ep_disable(e, h2) == 0);
+    assert(usbip_engine_ep_write(e, h2, pkt, 32, USB_IO_ASYNC) == -1 &&
+           errno == ESHUTDOWN);
+    usbip_engine_destroy(e);
+}
+
 /* ---- one reply per URB under concurrency ------------------------------ */
 
 #define STRESS_URBS 4000
@@ -788,6 +904,7 @@ int main(void)
     test_interrupt_and_detach();
     test_isochronous();
     test_iso_continuity_and_wait();
+    test_ep_flush();
     test_stress_one_reply();
     printf("usbip_engine_test: OK\n");
     return 0;

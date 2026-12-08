@@ -76,6 +76,7 @@ int usbip_engine_ep0_stall(struct usbip_engine *e);
 int usbip_engine_ep_enable(struct usbip_engine *e, const uint8_t *desc);
 int usbip_engine_ep_disable(struct usbip_engine *e, int ep);
 int usbip_engine_ep_set_halt(struct usbip_engine *e, int ep, bool halt);
+int usbip_engine_ep_flush(struct usbip_engine *e, int ep);
 int usbip_engine_ep_read(struct usbip_engine *e, int ep, void *buf, uint32_t len);
 int usbip_engine_ep_write(struct usbip_engine *e, int ep, const void *buf,
                           uint32_t len, unsigned flags);

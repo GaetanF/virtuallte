@@ -89,6 +89,15 @@ int usb_dev_ep_write(struct usb_dev *dev, int ep, const void *buf, uint32_t len,
                      unsigned flags);
 /* Wake every blocked endpoint call (worker shutdown). */
 void usb_dev_interrupt(struct usb_dev *dev);
+/*
+ * EP0 thread (a function's set_interface hook): drop what the endpoint holds
+ * that the host has not taken and fail the calls blocked on it (ECANCELED),
+ * then give the endpoint a new handle (usb_dev_ep). A worker that took the
+ * old handle before producing its data gets ESHUTDOWN when it writes it:
+ * nothing produced before the flush is sent after it. 0 when the endpoint is
+ * not enabled; -1/ENOTSUP when the backend cannot (Raw Gadget).
+ */
+int usb_dev_ep_flush(struct usb_dev *dev, uint8_t address);
 
 /*
  * Wake the EP0 loop: its next wait returns at once and the tick runs. Any

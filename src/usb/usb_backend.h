@@ -75,6 +75,15 @@ struct usb_backend_ops {
     int (*ep_read)(struct usb_backend *b, int ep, void *buf, uint32_t len);
     int (*ep_write)(struct usb_backend *b, int ep, const void *buf,
                     uint32_t len, unsigned flags);
+    /* Optional. Drop what the endpoint holds that the other side has not
+     * taken (queued USB_IO_ASYNC data, buffered OUT packets) and fail the
+     * calls blocked on it, USB_IO_WAIT writers included, with ECANCELED.
+     * Returns the endpoint's new handle: calls made with the old one fail
+     * with ESHUTDOWN, so that data produced before the flush cannot be
+     * queued after it. A real UDC's usb_ep_dequeue() of every request.
+     * Raw Gadget has none (its transfers end only when the host polls, or
+     * on disable). */
+    int (*ep_flush)(struct usb_backend *b, int ep);
     /* SET_CONFIGURATION accepted: the device is now configured. */
     int (*configure)(struct usb_backend *b);
     /* Wake every blocked call (they fail with EINTR). */
