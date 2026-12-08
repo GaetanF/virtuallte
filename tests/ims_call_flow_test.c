@@ -9,6 +9,7 @@
 #include "sip_test_peer.h"
 
 #include <errno.h>
+#include <stdatomic.h>
 
 #include "../src/common/log.h"
 #include "../src/ims_service/ims_service_internal.h"
@@ -1099,6 +1100,82 @@ static void test_pdu_loss_ringing(struct sip_peer *peer, struct ims_service *svc
 }
 
 /*
+ * The PDU goes while the worker is inside a cycle, after it took the PDU
+ * state for that cycle: here from its own transmit path, as it answers an MT
+ * INVITE while draining datagrams. ims_service_set_pdu_active() withdraws the
+ * registration at once; the end of that cycle must not publish the stale one
+ * again (registered with no PDU, until the next cycle).
+ */
+struct mid_cycle {
+    struct sip_peer *peer;
+    struct ims_service *svc;
+    atomic_int armed;
+    atomic_int fired;
+    atomic_int stale;              /* registered published with the PDU down */
+};
+
+static int mid_cycle_tx(const uint8_t *packet, size_t len, void *ud)
+{
+    struct mid_cycle *mc = ud;
+
+    if (atomic_exchange(&mc->armed, 0)) {
+        ims_service_set_pdu_active(mc->svc, false, NULL, false, NULL);
+        atomic_store(&mc->fired, 1);
+    }
+    return peer_tx(packet, len, mc->peer);
+}
+
+static void mid_cycle_notify(void *ud)  /* IMS thread, service lock held */
+{
+    struct mid_cycle *mc = ud;
+
+    if (mc->svc->registered && !mc->svc->pdu.active)
+        atomic_fetch_add(&mc->stale, 1);
+}
+
+static void test_pdu_down_mid_cycle(struct sip_peer *peer,
+                                    struct ims_service *svc)
+{
+    struct mid_cycle mc = {.peer = peer, .svc = svc};
+    struct ims_call_info list[16], c;
+    uint32_t last = 0, id = 0;
+    uint64_t end;
+    size_t n;
+
+    assert(ims_service_registered(svc));
+    n = ims_service_call_list(svc, list, 16, NULL);
+    for (size_t i = 0; i < n; i++)
+        last = list[i].id > last ? list[i].id : last;
+
+    atomic_store(&mc.armed, 1);
+    ims_service_set_notify_callback(svc, mid_cycle_notify, &mc);
+    ims_service_set_tx_callback(svc, mid_cycle_tx, &mc);
+    mt_invite(peer, "mt-mid@ims.test", "mtmid");
+
+    /* The call is released by the cycle after the one that saw the INVITE:
+     * that one has published its state by then. */
+    end = test_now_ms() + 3000;
+    while (!id) {
+        n = ims_service_call_list(svc, list, 16, NULL);
+        for (size_t i = 0; i < n; i++)
+            if (list[i].id > last && list[i].state == IMS_CALL_RELEASED)
+                id = list[i].id;
+        assert(test_now_ms() < end);
+        if (!id)
+            ms_sleep(5);
+    }
+    ims_service_set_notify_callback(svc, NULL, NULL);
+    ims_service_set_tx_callback(svc, peer_tx, peer);
+    assert(atomic_load(&mc.fired));
+    assert(find_call(svc, id, &c) && c.end_cause == IMS_CALL_CAUSE_NETWORK_LOST);
+    assert(atomic_load(&mc.stale) == 0);
+    assert(!ims_service_registered(svc));
+
+    reregister(peer, svc);
+    wait_idle(svc);
+}
+
+/*
  * The identity of MO INVITEs comes from P-Associated-URI only. Without a
  * usable entry (no header, or only the temporary IMPU) MO calls are
  * refused at once while MT calls are delivered; a display name, a
@@ -1261,6 +1338,7 @@ int main(void)
     test_hangup_before_1xx(&peer, svc);
     test_mt_remote_cancel(&peer, svc);
     test_no_pool_growth(&peer, svc);
+    test_pdu_down_mid_cycle(&peer, svc);
     test_identity_from_network(&peer, svc);
     test_stop_with_call(&peer, svc);
     ims_service_destroy(svc);

@@ -481,6 +481,14 @@ static void publish_registered(struct ims_service *svc)
     bool mo = reg && ims_reg_mo_identity(&svc->reg);
 
     pthread_mutex_lock(&svc->lock);
+    /* The PDU changed during this cycle (ims_service_set_pdu_active, which
+     * withdraws the registration when it goes down): reg belongs to the
+     * binding being replaced and is never published again. The next cycle,
+     * woken by the change, applies it and publishes what follows. While
+     * stopping, a change is taken without being applied: no PDU, no
+     * registration either. */
+    if (svc->pdu_gen != svc->seen_pdu_gen || !svc->pdu.active)
+        reg = mo = false;
     if (svc->registered != reg || svc->mo_identity != mo) {
         svc->registered = reg;
         svc->mo_identity = mo;
