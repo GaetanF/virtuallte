@@ -125,6 +125,19 @@ bool ims_sec_policy_allows(enum ims_sec_policy p, enum ims_sec_alg a,
 const char *ims_sec_suite_name(enum ims_sec_suite s);
 
 void ims_secagree_list_init(struct ims_sec_list *l);
+/*
+ * Parses one Security-Server or Security-Verify header value (RFC 3329,
+ * TS 33.203 Annex H) and appends its mechanisms to l, and its value (outer
+ * SP/HTAB trimmed) to l->raw_hdr, joined by ", ". The value must already be
+ * unfolded: CR and LF are syntax errors. A quoted-string value is accepted
+ * only on an extension parameter of a non-ipsec-3gpp mechanism (RFC 3329
+ * digest;d-ver="..."). Syntax only: no policy, no F6 rule.
+ * Returns IMS_SECAGREE_OK, or E_ARG (NULL, or a corrupt l: n above the
+ * maximum or raw_hdr without a NUL), E_EMPTY, E_SYNTAX, E_TOO_LONG
+ * (a mechanism >= IMS_SECAGREE_RAW_MAX bytes, or raw_hdr would reach
+ * IMS_SECAGREE_HDR_MAX) or E_TOO_MANY (more than IMS_SECAGREE_MAX_MECH in l).
+ * On any error l is left exactly as it was.
+ */
 int  ims_secagree_parse(struct ims_sec_list *l, const char *value);   /* S1-7; appends */
 int  ims_secagree_select(enum ims_sec_policy p, const struct ims_sec_local *l,
                          const struct ims_sec_list *server, struct ims_sec_choice *out); /* S1-8 */
