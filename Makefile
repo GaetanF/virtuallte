@@ -100,9 +100,10 @@ override CPPFLAGS += $(shell pkg-config --cflags libpjproject)
 ifeq ($(UNAME_S),Darwin)
 # Homebrew's pjproject is static: once PJMEDIA is linked it needs its
 # Libs.private (srtp, CoreAudio frameworks, OpenSSL). CoreFoundation (GUIDs)
-# is not listed, and -lssl comes without the OpenSSL keg path.
+# is not listed, and -lssl comes without the OpenSSL keg path: the libcrypto
+# block below adds that keg's -L (the same keg, so one libcrypto).
 override LDLIBS += $(shell pkg-config --libs --static libpjproject) -framework CoreFoundation \
-	$(shell pkg-config --libs openssl 2>/dev/null) -Wl,-no_warn_duplicate_libraries
+	-Wl,-no_warn_duplicate_libraries
 else
 # The static view of the .pc carries Libs.private (libm for fmod, librt,
 # pthread, OpenSSL) that plain --libs omits; the static pjproject archives need
@@ -112,6 +113,23 @@ endif
 else
 TESTS := $(filter-out $(PJSIP_TESTS),$(TESTS))
 endif
+
+# --- libcrypto (OpenSSL >= 3.0) detection -----------------------------------
+# src/common/vlte_crypto.c, the only file that includes <openssl/...>, wraps
+# OpenSSL's EVP for IMS IPsec (HMAC, AES-GCM/CBC). macOS: Homebrew's openssl
+# keg, the one pjproject already links; Linux: libssl-dev.
+HAVE_LIBCRYPTO := $(shell pkg-config --exists 'libcrypto >= 3.0' 2>/dev/null && echo 1 || echo 0)
+# S2-3 appends ims_ipsec_kdf_test, S2-4 ims_esp_test.
+CRYPTO_TESTS := vlte_crypto_test
+TESTS += $(CRYPTO_TESTS)
+ifeq ($(HAVE_LIBCRYPTO),1)
+override CPPFLAGS += $(shell pkg-config --cflags libcrypto)
+override LDLIBS   += $(shell pkg-config --libs libcrypto)
+else
+TESTS := $(filter-out $(CRYPTO_TESTS) $(PJSIP_TESTS),$(TESTS))
+endif
+# ims_esp.c (S2-4) joins $(wildcard src/ims_service/*.c) and needs it.
+IMS_SRC += src/common/vlte_crypto.c
 
 # libmbim's own parser on the SMS_SEND replies, where its development package
 # is installed (not a build dependency).
@@ -134,10 +152,17 @@ require-pjsip:
 	@echo "      Linux: run tools/build-pjproject.sh (pinned, checksum-verified)." >&2
 	@echo "      macOS: brew install pjproject." >&2
 	@exit 1
-all: require-pjsip $(TARGET)
-else
-all: $(TARGET)
 endif
+ifeq ($(HAVE_LIBCRYPTO),0)
+.PHONY: require-libcrypto
+require-libcrypto:
+	@echo "make: *** pkg-config 'libcrypto >= 3.0' not found." >&2
+	@echo "      The crypto facade (src/common/vlte_crypto.c) requires OpenSSL >= 3.0;" >&2
+	@echo "      Linux: apt install libssl-dev." >&2
+	@echo "      macOS: brew install openssl (the same keg pjproject uses)." >&2
+	@exit 1
+endif
+all: $(if $(filter 0,$(HAVE_PJSIP)),require-pjsip) $(if $(filter 0,$(HAVE_LIBCRYPTO)),require-libcrypto) $(TARGET)
 
 $(TARGET): $(OBJ)
 	$(CC) $(LDFLAGS) -o $@ $^ $(LDLIBS)
@@ -190,11 +215,19 @@ ifeq ($(HAVE_PJSIP),0)
 	  echo "SKIP $$t: pkg-config libpjproject not found"; \
 	done
 endif
+ifeq ($(HAVE_LIBCRYPTO),0)
+	@for t in $(CRYPTO_TESTS) $(if $(filter 1,$(HAVE_PJSIP)),$(PJSIP_TESTS)); do \
+	  echo "SKIP $$t: pkg-config 'libcrypto >= 3.0' not found"; \
+	done
+endif
 ifeq ($(HAVE_MBIM_GLIB),0)
 	@echo "SKIP mbim_sms_send_libmbim_test: pkg-config mbim-glib not found"
 	@echo "SKIP mbim_sim_libmbim_test: pkg-config mbim-glib not found"
 endif
 	@for t in $(TEST_BINS); do echo "RUN $$t"; ./$$t || exit 1; done
+ifeq ($(HAVE_LIBCRYPTO),1)
+	@echo "RUN tests/vlte_crypto_test --first-init-race"; ./tests/vlte_crypto_test --first-init-race
+endif
 	@$(MAKE) --no-print-directory check-tools
 	@$(MAKE) --no-print-directory check-daemon
 	@$(MAKE) --no-print-directory check-instances
@@ -209,6 +242,9 @@ check-daemon:
 else ifeq ($(HAVE_PJSIP),0)
 check-daemon:
 	@echo "SKIP tests/ctl_daemon_test.sh: the daemon needs PJSIP (pkg-config libpjproject not found)"
+else ifeq ($(HAVE_LIBCRYPTO),0)
+check-daemon:
+	@echo "SKIP tests/ctl_daemon_test.sh: the daemon needs OpenSSL (pkg-config 'libcrypto >= 3.0' not found)"
 else
 check-daemon: $(TARGET)
 	@echo "RUN tests/ctl_daemon_test.sh"
@@ -222,6 +258,9 @@ check-instances:
 else ifeq ($(HAVE_PJSIP),0)
 check-instances:
 	@echo "SKIP tests/vlte_multi_instance_test.sh: the daemon needs PJSIP (pkg-config libpjproject not found)"
+else ifeq ($(HAVE_LIBCRYPTO),0)
+check-instances:
+	@echo "SKIP tests/vlte_multi_instance_test.sh: the daemon needs OpenSSL (pkg-config 'libcrypto >= 3.0' not found)"
 else
 check-instances: $(TARGET)
 	@echo "RUN tests/vlte_multi_instance_test.sh"
@@ -255,6 +294,9 @@ tests/ims_ip_test: tests/ims_ip_test.c src/ims_service/ims_ip.c
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
 
 tests/ims_digest_test: tests/ims_digest_test.c src/ims_service/ims_digest.c src/common/log.c
+	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
+
+tests/vlte_crypto_test: tests/vlte_crypto_test.c src/common/vlte_crypto.c
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
 
 tests/ims_secagree_test: tests/ims_secagree_test.c src/ims_service/ims_secagree.c src/ims_service/ims_secagree.h
