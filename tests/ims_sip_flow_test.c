@@ -8,10 +8,13 @@
  */
 
 #include <errno.h>
+#include <unistd.h>
 
 #include "sip_test_peer.h"
 
+#include "../src/common/log.h"
 #include "../src/ims_service/ims_digest.h"
+#include "../src/ims_service/ims_service_internal.h"
 #include "../src/runtime/ue_instance_config.h"
 #include "../src/ue_engine/ue_nas_security.h"
 
@@ -489,6 +492,85 @@ int main(void)
         assert(peer_wait(&peer, "MESSAGE sip:+33611223344", 3000, &m) == 0);
         assert(sip_hdr(m.text, "From", v, sizeof(v)) == 0);
         assert(strstr(v, "<sip:long@ims.test>"));
+        ims_service_destroy(svc);
+    }
+    /* 11. The receive path takes one IPv4/UDP datagram of at most
+     *     IMS_IP_PACKET_MAX bytes, with no reassembly: an oversize datagram
+     *     and a fragment are dropped, with one warning (size and header
+     *     fields, never the payload) however many follow within the rate
+     *     limit; a SIP datagram is still accepted. */
+    {
+        static uint8_t body[2100], big[2200];
+        uint8_t small[300];
+        char log[4096];
+        FILE *f;
+        int saved, n, big_n, small_n;
+        size_t got;
+        const char *w;
+
+        memset(body, 'S', sizeof(body));
+        log_init();                         /* default levels: warnings shown */
+        assert(ims_service_init(&svc, &cfg) == 0);
+        peer_init(&peer, svc);
+        big_n = ims_ip_build_udp_ipv4(big, sizeof(big), peer.pcscf_ip, peer.ue_ip, 5060,
+                                      5062, body, sizeof(body));
+        assert(big_n == 2128 && big_n > IMS_IP_PACKET_MAX);
+        small_n = ims_ip_build_udp_ipv4(small, sizeof(small), peer.pcscf_ip, peer.ue_ip,
+                                        5060, 5062, body, 100);
+        assert(small_n > 0);
+
+        f = tmpfile();
+        assert(f);
+        fflush(stderr);
+        saved = dup(2);
+        assert(saved >= 0 && dup2(fileno(f), 2) >= 0);
+        for (n = 0; n < 3; n++)
+            assert(ims_service_receive_ip(svc, 2, big, (size_t)big_n) == -1);
+        small[6] = 0x20;                    /* More Fragments, offset 0 */
+        small[7] = 0;
+        assert(ims_service_receive_ip(svc, 2, small, (size_t)small_n) == -1);
+        small[6] = 0x00;
+        small[7] = 0x40;                    /* last fragment, offset 512 */
+        assert(ims_service_receive_ip(svc, 2, small, (size_t)small_n) == -1);
+        small[6] = 0x40;                    /* DF only: not a fragment */
+        small[7] = 0;
+        assert(ims_service_receive_ip(svc, 2, small, (size_t)small_n) == 0);
+        fflush(stderr);
+        assert(dup2(saved, 2) >= 0);
+        close(saved);
+        rewind(f);
+        got = fread(log, 1, sizeof(log) - 1, f);
+        log[got] = '\0';
+        fclose(f);
+
+        /* Oversize: one line with the size; the two repeats and both
+         * fragments fall within the rate limit and are not logged. */
+        w = strstr(log, "IMS rx datagram dropped: oversize (");
+        assert(w);
+        assert(strstr(w, "(2128 bytes, limit 2048"));
+        assert(!strstr(w + 1, "IMS rx datagram dropped"));
+        assert(!strstr(log, "SSSS"));
+        ims_service_destroy(svc);
+
+        /* A fragment alone is reported with its flags and offset. */
+        assert(ims_service_init(&svc, &cfg) == 0);
+        f = tmpfile();
+        assert(f);
+        fflush(stderr);
+        saved = dup(2);
+        assert(saved >= 0 && dup2(fileno(f), 2) >= 0);
+        small[6] = 0x20 | 0x40;
+        small[7] = 0x0a;
+        assert(ims_service_receive_ip(svc, 2, small, (size_t)small_n) == -1);
+        fflush(stderr);
+        assert(dup2(saved, 2) >= 0);
+        close(saved);
+        rewind(f);
+        got = fread(log, 1, sizeof(log) - 1, f);
+        log[got] = '\0';
+        fclose(f);
+        assert(strstr(log, "IMS rx datagram dropped: fragmented (128 bytes"));
+        assert(strstr(log, "MF, DF, frag offset 80, proto 17"));
         ims_service_destroy(svc);
     }
     printf("ims_sip_flow_test: OK\n");

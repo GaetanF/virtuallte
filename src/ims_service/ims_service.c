@@ -921,15 +921,62 @@ int ims_service_poll_sms_result(struct ims_service *svc, uint32_t reference,
     return 0;
 }
 
+/* Warn about a datagram the receive path cannot carry: larger than
+ * IMS_IP_PACKET_MAX, or an IPv4 fragment (no reassembly). Size and IP header
+ * fields only, never payload. One line per second at most; the packets
+ * dropped in between are counted in the next line. */
+static void ims_rx_drop_warn(struct ims_service *svc, const uint8_t *packet,
+                             size_t packet_len, const char *why)
+{
+    char detail[96] = "";
+    uint64_t now = now_ms();
+    unsigned suppressed = 0;
+
+    if ((packet[0] >> 4) == 4 && packet_len >= 20)
+        snprintf(detail, sizeof(detail),
+                 ", ip id 0x%04x, %s%sfrag offset %u, proto %u",
+                 (unsigned)((packet[4] << 8) | packet[5]),
+                 (packet[6] & 0x20) ? "MF, " : "",
+                 (packet[6] & 0x40) ? "DF, " : "",
+                 (unsigned)((((packet[6] & 0x1f) << 8) | packet[7]) * 8),
+                 (unsigned)packet[9]);
+    pthread_mutex_lock(&svc->lock);
+    if (svc->rx_drop_log_ms != 0 && now - svc->rx_drop_log_ms < IMS_RX_DROP_LOG_MS) {
+        svc->rx_drop_suppressed++;
+        pthread_mutex_unlock(&svc->lock);
+        return;
+    }
+    svc->rx_drop_log_ms = now ? now : 1;
+    suppressed = svc->rx_drop_suppressed;
+    svc->rx_drop_suppressed = 0;
+    pthread_mutex_unlock(&svc->lock);
+    if (suppressed)
+        LOG_WRN(IMS, "IMS rx datagram dropped: %s (%zu bytes, limit %d%s); "
+                "%u similar drops since the last warning",
+                why, packet_len, IMS_IP_PACKET_MAX, detail, suppressed);
+    else
+        LOG_WRN(IMS, "IMS rx datagram dropped: %s (%zu bytes, limit %d%s)",
+                why, packet_len, IMS_IP_PACKET_MAX, detail);
+}
+
 int ims_service_receive_ip(struct ims_service *svc, int psi,
                            const uint8_t *packet, size_t packet_len)
 {
     struct ims_udp_packet udp;
 
     (void)psi;
-    if (!svc || !packet || packet_len == 0 || !svc->enabled ||
-        packet_len > IMS_IP_PACKET_MAX)
+    if (!svc || !packet || packet_len == 0 || !svc->enabled)
         return -1;
+    if (packet_len > IMS_IP_PACKET_MAX) {
+        ims_rx_drop_warn(svc, packet, packet_len, "oversize");
+        return -1;
+    }
+    /* No IPv4 reassembly: a fragment of a UDP datagram is not a SIP message. */
+    if (packet_len >= 20 && (packet[0] >> 4) == 4 && packet[9] == 17 &&
+        ((packet[6] & 0x3f) | packet[7]) != 0) {
+        ims_rx_drop_warn(svc, packet, packet_len, "fragmented");
+        return -1;
+    }
     /* Only SIP is queued for the worker here; anything else on the IMS PDU is
      * not ours. */
     if (ims_ip_parse_udp_ipv4(packet, packet_len, &udp) != 0)
