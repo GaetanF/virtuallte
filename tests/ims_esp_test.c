@@ -20,7 +20,9 @@
  * backend failures, and the body builder against RFC 3602 4 cases #5 and #6.
  */
 #include <assert.h>
+#include <ctype.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -536,18 +538,27 @@ static size_t expect_ct(const char *salt_hex, uint32_t spi, uint32_t seq,
     return n + 16;
 }
 
-/* Decrypts the ESP part esp[0..esp_len) with salt into pt; returns the
- * plaintext length. */
-static size_t open_esp(const char *salt_hex, const uint8_t *esp, size_t esp_len, uint8_t *pt)
+/* The same under any key and salt; returns the facade's result. */
+static int open_esp_key(const uint8_t ck[16], const uint8_t salt[4], const uint8_t *esp,
+                        size_t esp_len, uint8_t *pt)
 {
     uint8_t nonce[12];
     size_t n = esp_len - 16 - 16;
 
-    unhex(salt_hex, nonce, 4);
+    memcpy(nonce, salt, 4);
     memcpy(nonce + 4, esp + 8, 8);
-    assert(vlte_crypto_aes128_gcm_open(ck_im, nonce, esp, 8, esp + 16, n,
-                                       esp + 16 + n, pt) == 0);
-    return n;
+    return vlte_crypto_aes128_gcm_open(ck, nonce, esp, 8, esp + 16, n, esp + 16 + n, pt);
+}
+
+/* Decrypts the ESP part esp[0..esp_len) with salt into pt; returns the
+ * plaintext length. */
+static size_t open_esp(const char *salt_hex, const uint8_t *esp, size_t esp_len, uint8_t *pt)
+{
+    uint8_t salt[4];
+
+    unhex(salt_hex, salt, 4);
+    assert(open_esp_key(ck_im, salt, esp, esp_len, pt) == 0);
+    return esp_len - 16 - 16;
 }
 
 static void test_encap_ipv4_gcm_layout(void)
@@ -1085,11 +1096,12 @@ static size_t peer_pt(const uint8_t *udp, size_t udp_len, uint8_t nh, uint8_t *p
  * The P-CSCF side, written straight on the AES-GCM facade (RFC 4106, RFC 4303
  * transport mode): the IP header hdr_src[0..hlen) with protocol / next
  * header 50 and the new length, then SPI | Seq | IV = Seq | sealed pt | ICV.
- * flip_tag flips one ICV bit. Returns the packet length.
+ * The key is ck, the nonce salt || IV. flip_tag flips one ICV bit. Returns
+ * the packet length.
  */
-static size_t peer_seal(const uint8_t *hdr_src, size_t hlen, uint32_t spi,
-                        const char *salt_hex, uint32_t seq, const uint8_t *pt,
-                        size_t pt_len, int flip_tag, uint8_t *out)
+static size_t peer_seal_key(const uint8_t ck[16], const uint8_t salt[4],
+                            const uint8_t *hdr_src, size_t hlen, uint32_t spi, uint32_t seq,
+                            const uint8_t *pt, size_t pt_len, int flip_tag, uint8_t *out)
 {
     uint8_t nonce[12], *esp = out + hlen;
     size_t esp_len = 8 + 8 + pt_len + 16, total = hlen + esp_len;
@@ -1109,13 +1121,24 @@ static size_t peer_seal(const uint8_t *hdr_src, size_t hlen, uint32_t spi,
     esp[6] = (uint8_t)(seq >> 8); esp[7] = (uint8_t)seq;
     memset(esp + 8, 0, 4);
     memcpy(esp + 12, esp + 4, 4);
-    unhex(salt_hex, nonce, 4);
+    memcpy(nonce, salt, 4);
     memcpy(nonce + 4, esp + 8, 8);
-    assert(vlte_crypto_aes128_gcm_seal(ck_im, nonce, esp, 8, pt, pt_len, esp + 16,
+    assert(vlte_crypto_aes128_gcm_seal(ck, nonce, esp, 8, pt, pt_len, esp + 16,
                                        esp + 16 + pt_len) == 0);
     if (flip_tag)
         esp[16 + pt_len + 3] ^= 0x10;
     return total;
+}
+
+/* peer_seal_key under the set-1 CK_IM and a salt given in hex. */
+static size_t peer_seal(const uint8_t *hdr_src, size_t hlen, uint32_t spi,
+                        const char *salt_hex, uint32_t seq, const uint8_t *pt,
+                        size_t pt_len, int flip_tag, uint8_t *out)
+{
+    uint8_t salt[4];
+
+    unhex(salt_hex, salt, 4);
+    return peer_seal_key(ck_im, salt, hdr_src, hlen, spi, seq, pt, pt_len, flip_tag, out);
 }
 
 /* The ESP packet of an inner IP/UDP packet, with a standard trailer. */
@@ -2616,6 +2639,375 @@ static void test_cbc_log_diag_on(void)
     free(log);
 }
 
+/* --- no key outside the crypto diagnostic ------------------------------- */
+
+#define V_GCM_BASE      "89273db6"              /* the 32 low bits of the salt KDF output */
+
+/* Every secret of the set-1 keys under the three suites, as hex. */
+static const char *const ALL_SECRETS[] = {
+    V_CK_IM, V_IK_IM, V_IK_ESP_SHA256, V_IK_ESP_SHA1, V_GCM_BASE,
+    V_SALT_UC_PS, V_SALT_US_PC, V_SALT_PC_US, V_SALT_PS_UC,
+};
+#define N_ALL_SECRETS (sizeof(ALL_SECRETS) / sizeof(ALL_SECRETS[0]))
+
+static const enum ims_esp_suite ALL_SUITES[] = {
+    IMS_ESP_SUITE_AES_GCM_US, IMS_ESP_SUITE_HMAC_SHA256_AES_CBC,
+    IMS_ESP_SUITE_HMAC_SHA1_AES_CBC,
+};
+#define N_SUITES (sizeof(ALL_SUITES) / sizeof(ALL_SUITES[0]))
+
+/* s in upper case, into buf (cap 80). */
+static const char *upper(const char *s, char buf[80])
+{
+    size_t i;
+
+    for (i = 0; s[i] && i < 79; i++)
+        buf[i] = (char)toupper((unsigned char)s[i]);
+    buf[i] = '\0';
+    return buf;
+}
+
+/* True when the secret, in either case, is on a line of the kind asked
+ * (crypto = 1: [crypto] lines, 0: every other line). */
+static int secret_on(const char *log, int crypto, const char *step, const char *secret)
+{
+    char up[80];
+
+    return count_lines(log, crypto, step, secret) + count_lines(log, crypto, step,
+                                                                upper(secret, up)) > 0;
+}
+
+/* One set of suite s, captured from its install: three packets out, three
+ * packets in (sequence numbers 1, 2, 3), a replay of 3, a bad ICV on 4, then
+ * the expiry and a destroy. */
+static char *run_suite_flow(enum ims_esp_suite s)
+{
+    struct ims_esp e;
+    struct test_rng rng = { 0, 0, 0 };
+    uint8_t ip[128], out[256], esp[256], in[128], pt[128];
+    size_t ip_len, out_len = 0, n;
+    int saved = capture_begin();
+
+    if (s == IMS_ESP_SUITE_AES_GCM_US)
+        install_1(&e);
+    else
+        install_cbc(&e, s, &rng);
+    ip_len = build_v4(ip, sizeof(ip), 5100, 6101, SIP_PAYLOAD, SIP_LEN);
+    for (int i = 0; i < 3; i++)
+        assert(ims_esp_encap(&e, ip, ip_len, out, sizeof(out), &out_len, 2000) == IMS_ESP_OK);
+    for (uint32_t seq = 1; seq <= 3; seq++) {
+        if (s == IMS_ESP_SUITE_AES_GCM_US)
+            assert(decap_seq(&e, seq) == IMS_ESP_OK);
+        else
+            assert(decap(&e, esp, peer_cbc_sip(s, seq, esp), 2000) == IMS_ESP_OK);
+    }
+    ip_len = inner_v4(in, sizeof(in), 6101, 5100, SIP_PAYLOAD, SIP_LEN);
+    if (s == IMS_ESP_SUITE_AES_GCM_US) {
+        assert(decap_seq(&e, 3) == IMS_ESP_E_REPLAY);
+        n = peer_pt(in + 20, ip_len - 20, 17, pt);
+        assert(decap(&e, esp, peer_seal(in, 20, SPI_PS_UC, V_SALT_PS_UC, 4, pt, n, 1, esp),
+                     2000) == IMS_ESP_E_ICV);
+    } else {
+        assert(decap(&e, esp, peer_cbc_sip(s, 3, esp), 2000) == IMS_ESP_E_REPLAY);
+        n = cbc_pt(in + 20, ip_len - 20, 17, pt);
+        assert(decap(&e, esp, peer_cbc_seal(s, in, 20, SPI_PS_UC, 4, V_IV_2, pt, n, 0, 1, esp),
+                     2000) == IMS_ESP_E_ICV);
+    }
+    ims_esp_tick(&e, 241000);
+    assert(!e.active);
+    ims_esp_destroy(&e);
+    return capture_end(saved);
+}
+
+static void expect_packet_lines(const char *log)
+{
+    char want[96];
+
+    for (unsigned seq = 1; seq <= 3; seq++) {
+        snprintf(want, sizeof(want), "slot=OUT_UC_PS spi=2000002 seq=%u iv=", seq);
+        assert(count_lines(log, 1, "ESP encap", want) == 1);
+        snprintf(want, sizeof(want), "slot=IN_PS_UC spi=1000001 seq=%u result=ok", seq);
+        assert(count_lines(log, 1, "ESP decap", want) == 1);
+    }
+    /* The bad ICV reaches the ICV step and is logged; the replay is not. */
+    assert(count_lines(log, 1, "ESP decap", "slot=IN_PS_UC spi=1000001 seq=4 result=icv") == 1);
+    assert(count_lines(log, 1, "ESP encap", NULL) == 3);
+    assert(count_lines(log, 1, "ESP decap", NULL) == 4);
+}
+
+/*
+ * With the diagnostic off, global TRACE shows none of CK_IM, IK_IM, IK_ESP
+ * (both HMAC suites), the GCM salt base or the four slot salts, in either
+ * case. With it on, each shows on a [crypto] line of its own step (TS 33.203
+ * Annex I / H, RFC 4106 nonce salt), the per-packet lines carry seq=, and no
+ * ordinary line ever shows one.
+ */
+static void test_esp_no_leak_at_trace(void)
+{
+    char *log;
+
+    assert(!log_crypto_enabled());
+    log_set_level(LOG_LVL_TRACE);
+    log_set_domain_level(LOG_DOM_ALL, LOG_LVL_TRACE);
+    for (size_t k = 0; k < N_SUITES; k++) {
+        log = run_suite_flow(ALL_SUITES[k]);
+        assert(count_lines(log, 1, NULL, NULL) == 0);
+        /* The capture really holds the module's ordinary DEBUG lines, so a
+         * key logged at TRACE or DEBUG would be in what is scanned. ims_esp
+         * has no ordinary per-packet line: the set's install and expiry
+         * are its only ones. */
+        assert(count_lines(log, 0, NULL, "esp: SA set installed suite=") == 1);
+        assert(count_lines(log, 0, NULL, "esp: SA set expired") == 1);
+        for (size_t i = 0; i < N_ALL_SECRETS; i++) {
+            if (secret_on(log, 0, NULL, ALL_SECRETS[i])) {
+                fprintf(stderr, "suite %d: secret %zu (%s) logged, diagnostic off:\n%s\n",
+                        (int)ALL_SUITES[k], i, ALL_SECRETS[i], log);
+                assert(0);
+            }
+        }
+        free(log);
+    }
+
+    log_crypto_set_enabled(true);
+    for (size_t k = 0; k < N_SUITES; k++) {
+        enum ims_esp_suite s = ALL_SUITES[k];
+
+        log = run_suite_flow(s);
+        if (s == IMS_ESP_SUITE_AES_GCM_US) {
+            assert(count_lines(log, 1, "GCM salt base", V_CK_IM V_IK_IM) == 1);
+            assert(count_lines(log, 1, "GCM salt base", "base=" V_GCM_BASE) == 1);
+            assert(count_lines(log, 1, "salt", NULL) == IMS_ESP_NSLOT);
+            for (int i = 0; i < IMS_ESP_NSLOT; i++) {
+                char want[32];
+
+                snprintf(want, sizeof(want), "salt=%s", V_SALT[i]);
+                assert(count_lines(log, 1, "salt", want) == 1);
+            }
+            assert(count_lines(log, 1, "IK_ESP", NULL) == 0);
+        } else if (s == IMS_ESP_SUITE_HMAC_SHA256_AES_CBC) {
+            assert(count_lines(log, 1, "IK_ESP", V_CK_IM V_IK_IM) == 1);
+            assert(count_lines(log, 1, "IK_ESP", "-> out=" V_IK_ESP_SHA256) == 1);
+            assert(count_lines(log, 1, "GCM salt base", NULL) == 0);
+            assert(count_lines(log, 1, "salt", NULL) == 0);
+        } else {
+            /* IK_ESP = IK_IM || 0^32: CK_IM takes no part. */
+            assert(count_lines(log, 1, "IK_ESP", "-> " V_IK_ESP_SHA1) == 1);
+            assert(!secret_on(log, 1, NULL, V_CK_IM));
+            assert(count_lines(log, 1, "GCM salt base", NULL) == 0);
+            assert(count_lines(log, 1, "salt", NULL) == 0);
+        }
+        expect_packet_lines(log);
+        for (size_t i = 0; i < N_ALL_SECRETS; i++) {
+            if (secret_on(log, 0, NULL, ALL_SECRETS[i]) ||
+                secret_on(log, 1, "ESP encap", ALL_SECRETS[i]) ||
+                secret_on(log, 1, "ESP decap", ALL_SECRETS[i])) {
+                fprintf(stderr, "suite %d: secret %zu (%s) off its KDF line:\n%s\n",
+                        (int)s, i, ALL_SECRETS[i], log);
+                assert(0);
+            }
+        }
+        free(log);
+    }
+    log_crypto_set_enabled(false);
+    log_set_level(LOG_LVL_INFO);
+    log_set_domain_level(LOG_DOM_ALL, LOG_LVL_INFO);
+}
+
+/* --- isolation between contexts ----------------------------------------- */
+
+/* What the P-CSCF of one set holds: CK_IM, and the per-slot salts derived
+ * from CK_IM || IK_IM (TS 33.203 Annex H). */
+struct esp_peer { uint8_t ck[16], salt[IMS_ESP_NSLOT][4]; };
+
+static void peer_init(struct esp_peer *pk, const uint8_t ck[16], const uint8_t ik[16])
+{
+    struct ims_esp_keys k;
+
+    assert(ims_ipsec_derive(IMS_ESP_SUITE_AES_GCM_US, ck, ik, &k) == 0);
+    memcpy(pk->ck, ck, 16);
+    for (int i = 0; i < IMS_ESP_NSLOT; i++)
+        ims_ipsec_salt_for(&k, (enum ims_esp_slot)i, pk->salt[i]);
+    ims_ipsec_keys_wipe(&k);
+}
+
+/* Set 1's SPIs and ports under the keys ck, ik. */
+static void install_keys(struct ims_esp *e, const uint8_t ck[16], const uint8_t ik[16])
+{
+    struct ims_esp_set_params p = params_1();
+
+    memcpy(p.ck_im, ck, 16);
+    memcpy(p.ik_im, ik, 16);
+    ims_esp_init(e, NULL);
+    assert(ims_esp_install(e, &p, 1000) == IMS_ESP_OK);
+    wipe_params(&p);
+}
+
+/* The SIP packet 6101 -> 5100 on IN_PS_UC, sealed by peer pk. */
+static size_t peer_sip_key(const struct esp_peer *pk, uint32_t seq, uint8_t *out)
+{
+    uint8_t in[128], pt[128];
+    size_t in_len = inner_v4(in, sizeof(in), 6101, 5100, SIP_PAYLOAD, SIP_LEN);
+    size_t n = peer_pt(in + 20, in_len - 20, 17, pt);
+
+    return peer_seal_key(pk->ck, pk->salt[IMS_ESP_IN_PS_UC], in, 20, SPI_PS_UC, seq, pt, n,
+                         0, out);
+}
+
+/* One packet out on OUT_UC_PS, opened by peer pk, and one packet in on
+ * IN_PS_UC with sequence number seq, sealed by pk. Returns 0 when both
+ * carry the SIP text through, else the failed step: 1 encap, 2 peer open,
+ * 3 decap. */
+static int roundtrip(struct ims_esp *e, const struct esp_peer *pk, uint32_t seq)
+{
+    uint8_t ip[128], out[256], pt[128], esp[256];
+    size_t ip_len, out_len = 0, esp_len;
+    struct ims_udp_packet u;
+
+    ip_len = build_v4(ip, sizeof(ip), 5100, 6101, SIP_PAYLOAD, SIP_LEN);
+    if (ims_esp_encap(e, ip, ip_len, out, sizeof(out), &out_len, 2000) != IMS_ESP_OK ||
+        out_len != V4_OUT_LEN || be16(out + 24) != (uint16_t)(seq >> 16) ||
+        be16(out + 26) != (uint16_t)seq)
+        return 1;
+    if (open_esp_key(pk->ck, pk->salt[IMS_ESP_OUT_UC_PS], out + 20, out_len - 20, pt) != 0 ||
+        memcmp(pt, ip + 20, UDP_LEN) != 0)
+        return 2;
+
+    esp_len = peer_sip_key(pk, seq, esp);
+    if (ims_esp_decap(e, esp, esp_len, out, sizeof(out), &out_len, 2000) != IMS_ESP_OK ||
+        ims_ip_parse_udp_ipv4(out, out_len, &u) != 0 || u.payload_len != SIP_LEN ||
+        memcmp(u.payload, SIP_PAYLOAD, SIP_LEN) != 0)
+        return 3;
+    return 0;
+}
+
+/* Set-1 keys with one bit of CK_IM and one of IK_IM flipped. */
+static void flipped_keys(uint8_t ck[16], uint8_t ik[16])
+{
+    memcpy(ck, ck_im, 16);
+    memcpy(ik, ik_im, 16);
+    ck[0] ^= 0x80;
+    ik[15] ^= 0x01;
+}
+
+/* Two sets with the same SPIs and ports but other keys: a packet is
+ * authenticated against its own set's key only (RFC 4303 3.4.4), each set
+ * keeps its own counters and sequence numbers, and destroying one leaves the
+ * other's keys in place. */
+static void test_two_contexts_isolated(void)
+{
+    struct ims_esp a, b;
+    struct esp_peer pa, pb;
+    uint8_t ck_b[16], ik_b[16], esp[256], ip[128], out[256], pt[128];
+    size_t esp_len, ip_len, out_len = 0;
+
+    flipped_keys(ck_b, ik_b);
+    peer_init(&pa, ck_im, ik_im);
+    peer_init(&pb, ck_b, ik_b);
+    install_keys(&a, ck_im, ik_im);
+    install_keys(&b, ck_b, ik_b);
+    for (int i = 0; i < IMS_ESP_NSLOT; i++) {
+        assert(memcmp(a.sa[i].salt, pa.salt[i], 4) == 0);
+        assert(memcmp(b.sa[i].salt, pb.salt[i], 4) == 0);
+        assert(memcmp(a.sa[i].salt, b.sa[i].salt, 4) != 0);
+    }
+
+    /* A's peer: refused by B at the ICV, before B's window moves. */
+    esp_len = peer_sip_key(&pa, 1, esp);
+    assert(decap(&b, esp, esp_len, 2000) == IMS_ESP_E_ICV);
+    assert(decap(&a, esp, esp_len, 2000) == IMS_ESP_OK);
+    assert(b.sa[IMS_ESP_IN_PS_UC].c.icv_fail == 1 && b.sa[IMS_ESP_IN_PS_UC].c.packets == 0);
+    assert(b.sa[IMS_ESP_IN_PS_UC].seq == 0 && b.sa[IMS_ESP_IN_PS_UC].replay_bitmap == 0);
+    assert(a.sa[IMS_ESP_IN_PS_UC].c.icv_fail == 0 && a.sa[IMS_ESP_IN_PS_UC].c.packets == 1);
+    assert(a.sa[IMS_ESP_IN_PS_UC].seq == 1);
+    /* And the other way round, on a sequence number A has not seen (a
+     * duplicate is dropped before its ICV is checked, RFC 4303 3.4.3). */
+    esp_len = peer_sip_key(&pb, 5, esp);
+    assert(decap(&a, esp, esp_len, 2000) == IMS_ESP_E_ICV);
+    assert(decap(&b, esp, esp_len, 2000) == IMS_ESP_OK);
+    assert(a.sa[IMS_ESP_IN_PS_UC].c.icv_fail == 1 && a.sa[IMS_ESP_IN_PS_UC].c.packets == 1);
+    assert(b.sa[IMS_ESP_IN_PS_UC].c.icv_fail == 1 && b.sa[IMS_ESP_IN_PS_UC].c.packets == 1);
+
+    /* Outbound: own sequence numbers, own key. */
+    ip_len = build_v4(ip, sizeof(ip), 5100, 6101, SIP_PAYLOAD, SIP_LEN);
+    assert(ims_esp_encap(&a, ip, ip_len, out, sizeof(out), &out_len, 2000) == IMS_ESP_OK);
+    assert(ims_esp_encap(&a, ip, ip_len, out, sizeof(out), &out_len, 2000) == IMS_ESP_OK);
+    assert(ims_esp_encap(&b, ip, ip_len, out, sizeof(out), &out_len, 2000) == IMS_ESP_OK);
+    assert(a.sa[IMS_ESP_OUT_UC_PS].seq == 2 && a.sa[IMS_ESP_OUT_UC_PS].c.packets == 2);
+    assert(b.sa[IMS_ESP_OUT_UC_PS].seq == 1 && b.sa[IMS_ESP_OUT_UC_PS].c.packets == 1);
+    assert(open_esp_key(pa.ck, pa.salt[IMS_ESP_OUT_UC_PS], out + 20, out_len - 20, pt) != 0);
+    assert(open_esp_key(pb.ck, pb.salt[IMS_ESP_OUT_UC_PS], out + 20, out_len - 20, pt) == 0);
+
+    /* Destroying A leaves B whole. */
+    ims_esp_destroy(&a);
+    assert(!a.active && b.active);
+    assert(decap(&a, esp, esp_len, 2000) == IMS_ESP_E_NOT_ACTIVE);
+    assert(roundtrip(&b, &pb, 2) == 0);
+    assert(b.sa[IMS_ESP_IN_PS_UC].c.packets == 2 && b.sa[IMS_ESP_OUT_UC_PS].c.packets == 2);
+    assert(a.sa[IMS_ESP_IN_PS_UC].c.packets == 1);
+    ims_esp_destroy(&b);
+}
+
+/* --- contexts on separate threads --------------------------------------- */
+
+#define THREAD_ROUNDS 5000u
+
+/* Everything one thread touches: its own set and its own peer; the keys are
+ * copies made before the thread starts. */
+struct esp_thread {
+    uint8_t ck[16], ik[16];
+    struct esp_peer peer;
+    struct ims_esp e;
+    int rc;
+};
+
+static void *esp_thread_main(void *arg)
+{
+    struct esp_thread *t = arg;
+
+    t->rc = -1;
+    install_keys(&t->e, t->ck, t->ik);
+    for (uint32_t seq = 1; seq <= THREAD_ROUNDS; seq++) {
+        int step = roundtrip(&t->e, &t->peer, seq);
+
+        if (step != 0) {
+            fprintf(stderr, "thread round trip %u failed at step %d\n", (unsigned)seq, step);
+            return NULL;
+        }
+    }
+    if (t->e.sa[IMS_ESP_OUT_UC_PS].c.packets != THREAD_ROUNDS ||
+        t->e.sa[IMS_ESP_IN_PS_UC].c.packets != THREAD_ROUNDS ||
+        t->e.sa[IMS_ESP_IN_PS_UC].c.icv_fail != 0) {
+        fprintf(stderr, "thread counters: out %llu in %llu icv_fail %llu\n",
+                (unsigned long long)t->e.sa[IMS_ESP_OUT_UC_PS].c.packets,
+                (unsigned long long)t->e.sa[IMS_ESP_IN_PS_UC].c.packets,
+                (unsigned long long)t->e.sa[IMS_ESP_IN_PS_UC].c.icv_fail);
+        return NULL;
+    }
+    ims_esp_destroy(&t->e);
+    t->rc = 0;
+    return NULL;
+}
+
+/* Two sets used at once from two threads: with no state shared between
+ * contexts, ThreadSanitizer has nothing to report. */
+static void test_two_contexts_threads(void)
+{
+    struct esp_thread t[2];
+    pthread_t th[2];
+
+    memcpy(t[0].ck, ck_im, 16);
+    memcpy(t[0].ik, ik_im, 16);
+    flipped_keys(t[1].ck, t[1].ik);
+    for (int i = 0; i < 2; i++)
+        peer_init(&t[i].peer, t[i].ck, t[i].ik);
+    for (int i = 0; i < 2; i++)
+        assert(pthread_create(&th[i], NULL, esp_thread_main, &t[i]) == 0);
+    for (int i = 0; i < 2; i++)
+        assert(pthread_join(th[i], NULL) == 0);
+    for (int i = 0; i < 2; i++)
+        assert(t[i].rc == 0);
+}
+
 int main(void)
 {
     unhex(V_CK_IM, ck_im, sizeof(ck_im));
@@ -2679,6 +3071,9 @@ int main(void)
     test_cbc_suites_lab_compat_only();
     test_cbc_log_diag_off();
     test_cbc_log_diag_on();
+    test_esp_no_leak_at_trace();
+    test_two_contexts_isolated();
+    test_two_contexts_threads();
     printf("ims_esp_test: all passed\n");
     return 0;
 }
