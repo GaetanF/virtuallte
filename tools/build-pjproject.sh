@@ -71,8 +71,16 @@ echo "==> configuring (prefix=$PREFIX)"
     # G.711 is built in; video and sound devices are not needed: call audio
     # goes through the VirtualLTE PCM socket, and headless CI stays reproducible.
     # No TLS/SRTP (out of scope): --disable-ssl drops the OpenSSL dependency.
+    # The other codecs and media libraries are never used, and two of them
+    # are not free software (iLBC: RFC 3951 code without a licence; G.722.1:
+    # Polycom patent terms): none of them is built.
     CFLAGS="${CFLAGS:-} -fPIC" ./configure --prefix="$PREFIX" --disable-video \
-        --disable-sound --disable-shared --disable-ssl
+        --disable-sound --disable-shared --disable-ssl \
+        --disable-ilbc-codec --disable-g7221-codec --disable-gsm-codec \
+        --disable-speex-codec --disable-speex-aec --disable-g722-codec \
+        --disable-l16-codec \
+        --disable-opencore-amr --disable-opus --disable-bcg729 \
+        --disable-libsrtp --disable-libyuv --disable-libwebrtc
 )
 
 echo "==> building"

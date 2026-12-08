@@ -6,6 +6,18 @@ Files: *
 Copyright: 2025-2026 Gaëtan Ferez <gaetan@ferez.fr>
 License: AGPL-3.0-or-later
 
+Files: third_party/.cache/pjproject-2.18/*
+Copyright: 2008-2026 Teluu Inc.
+           2003-2008 Benny Prijono <benny@prijono.org>
+License: GPL-2.0-or-later
+Comment: Not in the source package. tools/build-pjproject.sh downloads the
+ pinned pjproject 2.18 release (SHA-256 checked) when the build environment
+ has no libpjproject, and the daemon links it statically. Only G.711 is
+ built among its codecs: iLBC, G.722.1, GSM, Speex (codec and echo
+ canceller), G.722, L16, AMR, Opus, bcg729, libsrtp, libyuv and libwebrtc
+ are disabled, so no third-party library bundled with pjproject is linked
+ into the daemon.
+
 License: AGPL-3.0-or-later
  This program is free software: you can redistribute it and/or modify it
  under the terms of the GNU Affero General Public License as published by
@@ -23,3 +35,12 @@ License: AGPL-3.0-or-later
  The complete text of the GNU Affero General Public License version 3 is
  distributed with this package in /usr/share/doc/virtuallte/LICENSE and is
  also available at <https://www.gnu.org/licenses/agpl-3.0.txt>.
+
+License: GPL-2.0-or-later
+ This program is free software; you can redistribute it and/or modify it
+ under the terms of the GNU General Public License as published by the Free
+ Software Foundation; either version 2 of the License, or (at your option)
+ any later version.
+ .
+ On Debian systems, the complete text of the GNU General Public License
+ version 2 can be found in /usr/share/common-licenses/GPL-2.
