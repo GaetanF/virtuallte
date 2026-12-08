@@ -5,6 +5,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "ue_plmn.h"
+
 struct ue_device_identity {
     char imei[32];
     char manufacturer[64];
@@ -33,6 +35,10 @@ struct ue_sim_profile {
 };
 
 struct ue_network_profile {
+    /* The serving PLMN: the network the UE selects and attaches through (the
+     * lab gNB's PLMN; the UE decodes no system information). It names the
+     * serving network in 5G-AKA and the PLMN the UE reports once registered;
+     * it is never the SIM's home PLMN. MCC 3 digits, MNC 2 or 3 digits. */
     char mcc[8];
     char mnc[8];
     char dnn[64];
@@ -149,13 +155,6 @@ struct ue_instance_config {
     bool use_real_backend;
 };
 
-/* Home PLMN of the SIM: MCC = imsi[0..3), MNC = the next mnc_length digits. */
-struct ue_home_plmn {
-    char mcc[4];
-    char mnc[4];
-    uint8_t mnc_length;   /* strlen(mnc): 2 or 3 */
-};
-
 int ue_instance_config_set_defaults(struct ue_instance_config *cfg);
 /*
  * Applies the file over cfg. On failure returns < 0 and, when err is not
@@ -172,11 +171,12 @@ int ue_instance_config_load_file(struct ue_instance_config *cfg, const char *pat
 int ue_sim_validate_identity(const struct ue_sim_profile *sim, char *err,
                              size_t err_cap);
 /*
- * The SIM's home PLMN, derived from imsi and mnc_length only. 0 on success;
+ * The SIM's home PLMN, derived from imsi and mnc_length only: MCC =
+ * imsi[0..3), MNC = the next mnc_length digits. 0 on success;
  * -1 without a SIM or when the identity is not coherent (out is then
  * zeroed). The serving network ([network] mcc/mnc) is never consulted.
  */
-int ue_sim_home_plmn(const struct ue_sim_profile *sim, struct ue_home_plmn *out);
+int ue_sim_home_plmn(const struct ue_sim_profile *sim, struct ue_plmn *out);
 int ue_instance_config_validate(const struct ue_instance_config *cfg);
 int ue_instance_config_finalize(struct ue_instance_config *cfg,
                                 unsigned int ue_id,

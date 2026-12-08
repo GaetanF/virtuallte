@@ -12,7 +12,8 @@
  * and [sim] mnc_length only: [network] says 208/92, with the radio off and the
  * UE not registered, then registered.
  */
-static void check_home_plmn(const char *imsi, uint8_t mnc_length, const char *hplmn)
+static void check_home_plmn(const char *imsi, uint8_t mnc_length, const char *hplmn,
+                            const char *home_mcc, const char *home_mnc)
 {
     struct ue_instance_config cfg;
     struct ue_engine engine;
@@ -26,6 +27,13 @@ static void check_home_plmn(const char *imsi, uint8_t mnc_length, const char *hp
     assert(ue_instance_config_finalize(&cfg, 1, false) == 0);
     assert(ue_engine_init(&engine, &cfg, 1) == 0);
     assert(ue_engine_start(&engine) == 0);
+    /* The UE state keeps the home PLMN (SIM) apart from the serving PLMN
+     * ([network]); the SUCI takes the IMSI split by its MNC length. */
+    assert(!strcmp(engine.ctx.home_plmn.mcc, home_mcc));
+    assert(!strcmp(engine.ctx.home_plmn.mnc, home_mnc));
+    assert(!strcmp(engine.ctx.serving_plmn.mcc, "208"));
+    assert(!strcmp(engine.ctx.serving_plmn.mnc, "92"));
+    assert(engine.ctx.mm.mnc_length == mnc_length);
     snap = ue_engine_snapshot(&engine);
     assert(!snap->radio_on);
     assert(snap->mm_state != UE_MM_REGISTERED_HOME);
@@ -69,7 +77,29 @@ int main(void)
     ue_engine_stop(&engine);
     ue_engine_deinit(&engine);
 
-    check_home_plmn("208901234567890", 2, "20890");
-    check_home_plmn("310410123456789", 3, "310410");
+    check_home_plmn("208901234567890", 2, "20890", "208", "90");
+    check_home_plmn("310410123456789", 3, "310410", "310", "410");
+
+    /* No SIM: no home PLMN (nothing is guessed from [network]), and the
+     * serving PLMN is known. */
+    assert(ue_instance_config_set_defaults(&cfg) == 0);
+    cfg.sim.sim_present = false;
+    assert(ue_instance_config_finalize(&cfg, 1, false) == 0);
+    assert(ue_engine_init(&engine, &cfg, 1) == 0);
+    assert(!ue_plmn_is_set(&engine.ctx.home_plmn));
+    assert(!strcmp(engine.ctx.serving_plmn.mcc, "208"));
+    assert(!strcmp(engine.ctx.serving_plmn.mnc, "01"));
+    assert(engine.ctx.mm.mnc_length == 0);
+    assert(!ue_engine_snapshot(&engine)->hplmn[0]);
+    ue_engine_deinit(&engine);
+
+    /* No valid serving PLMN: no engine (5G-AKA needs the serving network
+     * name), even for a configuration that skipped validation. */
+    assert(ue_instance_config_set_defaults(&cfg) == 0);
+    snprintf(cfg.network.mnc, sizeof(cfg.network.mnc), "ab");
+    assert(ue_engine_init(&engine, &cfg, 1) < 0);
+    snprintf(cfg.network.mnc, sizeof(cfg.network.mnc), "01");
+    cfg.network.mcc[0] = '\0';
+    assert(ue_engine_init(&engine, &cfg, 1) < 0);
     return 0;
 }

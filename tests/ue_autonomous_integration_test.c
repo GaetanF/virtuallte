@@ -64,7 +64,28 @@ static int extract_ul_nas(const uint8_t *rrc, size_t len, uint8_t *nas,
     return (int)n;
 }
 
-static void send_auth(int fd, const struct sockaddr_in *ue, struct ue_nas_keys *keys)
+/*
+ * The subscriber the scripted core expects: its IMSI with the MNC length,
+ * the serving PLMN of the gNB ([network]), the serving network name the
+ * core derives 5G-AKA keys from, and the SUCI octets the UE must send.
+ */
+struct subscriber {
+    const char *imsi;
+    int mnc_length;
+    const char *mcc, *mnc;
+    const char *snn;
+    uint8_t suci[13];
+    bool identity_request;   /* ask for the SUCI again before AKA */
+};
+
+static const struct subscriber default_subscriber = {
+    "208010123456789", 2, "208", "01", "5G:mnc001.mcc208.3gppnetwork.org",
+    { 0x01, 0x02, 0xf8, 0x10, 0, 0, 0, 0, 0x10, 0x32, 0x54, 0x76, 0x98 },
+    false,
+};
+
+static void send_auth(int fd, const struct sockaddr_in *ue, struct ue_nas_keys *keys,
+                      const struct subscriber *sub)
 {
     static const uint8_t k[16] = {
         0x00,0x11,0x22,0x33,0x44,0x55,0x66,0x77,
@@ -82,8 +103,7 @@ static void send_auth(int fd, const struct sockaddr_in *ue, struct ue_nas_keys *
     uint8_t nas[45] = { 0x7e,0,NAS_MSG_AUTHENTICATION_REQUEST,0,2,0,0,0x21 };
     assert(ue_milenage_compute(opc, k, rand, sqn, amf, &m) == 0);
     assert(ue_nas_derive_keys(m.ck, m.ik, m.ak, rand, m.res, sqn,
-                              "5G:mnc001.mcc208.3gppnetwork.org",
-                              "208010123456789", abba, sizeof(abba),
+                              sub->snn, sub->imsi, abba, sizeof(abba),
                               UE_NIA2, UE_NEA0, keys) == 0);
     memcpy(nas + 8, rand, 16);
     nas[24] = 0x20;
@@ -112,6 +132,26 @@ static void send_protected(int fd, const struct sockaddr_in *ue, uint8_t sht,
     send_nas(fd, ue, pdu, len + 7);
 }
 
+/* True when the bytes of pat appear in buf at any bit offset (UPER RRC). */
+static bool contains_bits(const uint8_t *buf, size_t len, const uint8_t *pat,
+                          size_t pat_len)
+{
+    for (size_t bit = 0; bit + pat_len * 8 <= len * 8; ++bit) {
+        size_t i;
+        for (i = 0; i < pat_len; ++i) {
+            size_t at = bit + i * 8, byte = at / 8, shift = at % 8;
+            unsigned v = (unsigned)(buf[byte] << shift) & 0xff;
+            if (shift)
+                v |= buf[byte + 1] >> (8 - shift);
+            if (v != pat[i])
+                break;
+        }
+        if (i == pat_len)
+            return true;
+    }
+    return false;
+}
+
 /* Scripted gNB/core state for one UE. */
 struct loopback {
     int fd;
@@ -121,6 +161,10 @@ struct loopback {
     bool setup, setup_complete, auth, security;
     bool internet, ims;
     bool stop_during_auth;
+    const struct subscriber *sub;
+    bool suci_setup_complete;   /* SUCI seen in RRCSetupComplete */
+    bool suci_identity;         /* SUCI seen in the Identity Response */
+    bool suci_smc;              /* SUCI seen in the SMC Complete container */
     int internet_est;        /* PDU Session Establishment Requests on PSI 1 */
     int releases;            /* PDU Session Release Requests answered */
 };
@@ -163,7 +207,16 @@ static bool loopback_step(struct loopback *lb)
     if (!lb->setup_complete && lb->setup &&
         msg.u.pdu_tx.payload == UE_RRC_CHANNEL_UL_DCCH) {
         lb->setup_complete = true;
-        send_auth(lb->fd, &lb->ue, &lb->keys);
+        lb->suci_setup_complete = contains_bits(msg.u.pdu_tx.pdu,
+                                                msg.u.pdu_tx.pdu_len,
+                                                lb->sub->suci,
+                                                sizeof(lb->sub->suci));
+        if (lb->sub->identity_request) {
+            const uint8_t identity_request[] = { 0x7e, 0, NAS_MSG_IDENTITY_REQUEST, 1 };
+            send_nas(lb->fd, &lb->ue, identity_request, sizeof(identity_request));
+        } else {
+            send_auth(lb->fd, &lb->ue, &lb->keys, lb->sub);
+        }
         return true;
     }
     int nas_len = extract_ul_nas(msg.u.pdu_tx.pdu, msg.u.pdu_tx.pdu_len,
@@ -176,7 +229,13 @@ static bool loopback_step(struct loopback *lb)
         plain += 7;
         plen -= 7;
     }
-    if (plain[2] == NAS_MSG_AUTHENTICATION_RESPONSE && !lb->auth) {
+    if (plain[2] == NAS_MSG_IDENTITY_REQUEST + 1 && !lb->auth) {
+        /* Identity Response: 5GS mobile identity LV-E, then the SUCI. */
+        lb->suci_identity = plen == 5 + (int)sizeof(lb->sub->suci) &&
+                            plain[3] == 0 && plain[4] == sizeof(lb->sub->suci) &&
+                            !memcmp(plain + 5, lb->sub->suci, sizeof(lb->sub->suci));
+        send_auth(lb->fd, &lb->ue, &lb->keys, lb->sub);
+    } else if (plain[2] == NAS_MSG_AUTHENTICATION_RESPONSE && !lb->auth) {
         const uint8_t smc[] = { 0x7e,0,NAS_MSG_SECURITY_MODE_COMMAND,2,0 };
         assert(plen == 21 && plain[3] == 0x2d && plain[4] == 16);
         assert(memcmp(plain + 5, lb->keys.res_star, 16) == 0);
@@ -184,6 +243,9 @@ static bool loopback_step(struct loopback *lb)
         send_protected(lb->fd, &lb->ue, 3, 0, smc, sizeof(smc), &lb->keys);
     } else if (plain[2] == NAS_MSG_SECURITY_MODE_COMPLETE && !lb->security) {
         const uint8_t accept[] = { 0x7e,0,NAS_MSG_REGISTRATION_ACCEPT,1,1 };
+        /* NEA0: the Registration Request in the NAS container is clear. */
+        lb->suci_smc = contains_bits(plain, (size_t)plen, lb->sub->suci,
+                                     sizeof(lb->sub->suci));
         lb->security = true;
         send_protected(lb->fd, &lb->ue, 2, lb->seq++, accept, sizeof(accept),
                        &lb->keys);
@@ -312,14 +374,16 @@ static void radio_off_then_on(struct loopback *lb)
     assert(snap.radio_on);
 }
 
-static void run_scenario(bool stop_during_auth, int cycle)
+static void run_scenario_with(const struct subscriber *sub, bool stop_during_auth,
+                              int cycle)
 {
     struct ue_instance_config cfg;
     struct sockaddr_in local = { .sin_family = AF_INET,
                                  .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
     socklen_t local_len = sizeof(local);
     struct timeval timeout = { .tv_sec = 0, .tv_usec = 100000 };
-    struct loopback lb = { .seq = 1, .stop_during_auth = stop_during_auth };
+    struct loopback lb = { .seq = 1, .stop_during_auth = stop_during_auth,
+                           .sub = sub };
     struct ue_engine_snapshot snap;
 
     lb.fd = socket(AF_INET, SOCK_DGRAM, 0);
@@ -328,6 +392,10 @@ static void run_scenario(bool stop_during_auth, int cycle)
     assert(getsockname(lb.fd, (struct sockaddr *)&local, &local_len) == 0);
     assert(setsockopt(lb.fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) == 0);
     assert(ue_instance_config_set_defaults(&cfg) == 0);
+    snprintf(cfg.sim.imsi, sizeof(cfg.sim.imsi), "%s", sub->imsi);
+    cfg.sim.mnc_length = (uint8_t)sub->mnc_length;
+    snprintf(cfg.network.mcc, sizeof(cfg.network.mcc), "%s", sub->mcc);
+    snprintf(cfg.network.mnc, sizeof(cfg.network.mnc), "%s", sub->mnc);
     cfg.ims.enabled = true;
     cfg.ran.gnb_port = ntohs(local.sin_port);
     snprintf(cfg.sms.sca, sizeof(cfg.sms.sca), "+33609001390");
@@ -347,6 +415,10 @@ static void run_scenario(bool stop_during_auth, int cycle)
     }
     assert(lb.setup && lb.setup_complete && lb.auth && lb.security &&
            lb.internet && lb.ims);
+    /* SUCI of the home PLMN wherever the UE sends one; RES* (checked by
+     * the core) proves the serving network name. */
+    assert(lb.suci_setup_complete && lb.suci_smc);
+    assert(lb.suci_identity == sub->identity_request);
     assert(snapshot_matches(UE_SM_ACTIVE, &snap));
     if (cycle == 1)
         disconnect_then_reconnect(&lb);
@@ -358,8 +430,33 @@ static void run_scenario(bool stop_during_auth, int cycle)
     close(lb.fd);
 }
 
+static void run_scenario(bool stop_during_auth, int cycle)
+{
+    run_scenario_with(&default_subscriber, stop_during_auth, cycle);
+}
+
+/*
+ * Home PLMN 208/90 (IMSI 20890..., MNC length 2) served by 208/92: the SUCI
+ * names the home network 208/90 with MSIN 1234567890, the serving network
+ * name is 5G:mnc092.mcc208.3gppnetwork.org.
+ */
+static const struct subscriber visited_2digit = {
+    "208901234567890", 2, "208", "92", "5G:mnc092.mcc208.3gppnetwork.org",
+    { 0x01, 0x02, 0xf8, 0x09, 0, 0, 0, 0, 0x21, 0x43, 0x65, 0x87, 0x09 },
+    true,
+};
+
+/* Home PLMN 310/410 (3-digit MNC) served by 310/260: MSIN 123456789. */
+static const struct subscriber visited_3digit = {
+    "310410123456789", 3, "310", "260", "5G:mnc260.mcc310.3gppnetwork.org",
+    { 0x01, 0x13, 0x00, 0x14, 0, 0, 0, 0, 0x21, 0x43, 0x65, 0x87, 0xf9 },
+    true,
+};
+
 int main(void)
 {
+    run_scenario_with(&visited_2digit, false, 0);
+    run_scenario_with(&visited_3digit, false, 0);
     run_scenario(false, 0);
     run_scenario(true, 0);
     run_scenario(false, 1);

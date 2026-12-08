@@ -102,13 +102,12 @@ struct ue_mm_registration_result ue_network_mm_submit_registration(
 
     memset(&result, 0, sizeof(result));
 
-    LOG_DBG(NAS, "submit_registration REAL: suci=%s plmn=%s%s",
-            req->suci, req->plmn_mcc, req->plmn_mnc);
+    LOG_DBG(NAS, "submit_registration REAL: home PLMN MNC length %u",
+            (unsigned)req->mnc_length);
 
     nas_len = ue_nas_encode_registration_request(nas_buf, sizeof(nas_buf),
-                                                 req->suci,
-                                                 req->plmn_mcc,
-                                                 req->plmn_mnc,
+                                                 req->imsi,
+                                                 req->mnc_length,
                                                  0,
                                                   1 /* initial */,
                                                   NULL, 0,

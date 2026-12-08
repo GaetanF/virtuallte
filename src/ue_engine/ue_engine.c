@@ -162,6 +162,31 @@ static uint8_t engine_reg_ngksi(const struct ue_context *ctx)
     return 7;
 }
 
+/*
+ * The Registration Request every path sends. Its mobile identity is the
+ * stored 5G-GUTI when there is one, else the SUCI of the home PLMN: the
+ * IMSI split by the SIM's MNC length, never by the serving PLMN. Without a
+ * SIM (no home PLMN) no SUCI is built and -1 is returned.
+ */
+static int engine_encode_registration_request(const struct ue_context *ctx,
+                                              uint8_t *buf, size_t cap,
+                                              int initial_cleartext)
+{
+    if (!ctx->guti_len && !ue_plmn_is_set(&ctx->home_plmn)) {
+        LOG_ERR(NAS, "no home PLMN (no SIM): no SUCI, Registration Request not sent");
+        return -1;
+    }
+    return ue_nas_encode_registration_request(
+        buf, cap,
+        ctx->cfg.sim.imsi,
+        (unsigned)strlen(ctx->home_plmn.mnc),
+        ctx->cfg.network.slice_sst,
+        engine_reg_type(&ctx->mm),
+        ctx->guti_len ? ctx->guti : NULL, ctx->guti_len,
+        engine_reg_ngksi(ctx),
+        initial_cleartext);
+}
+
 static void engine_reset_rrc_tracking(struct ue_context *ctx)
 {
     ctx->rrc_state = UE_RRC_IDLE;
@@ -750,8 +775,12 @@ static void engine_process_nas_event(struct ue_context *ctx,
             ctx->reg_ngksi_valid = true;
         }
 
-        snprintf(snn, sizeof(snn), "5G:mnc%03d.mcc%03d.3gppnetwork.org",
-                 atoi(ctx->cfg.network.mnc), atoi(ctx->cfg.network.mcc));
+        /* 5G-AKA binds the keys to the serving network (TS 33.501
+         * 6.1.1.4); the SUPI is the IMSI. */
+        if (ue_plmn_serving_network_name(&ctx->serving_plmn, snn, sizeof(snn)) < 0) {
+            LOG_ERR(NAS, "Authentication Request: no serving PLMN, no serving network name");
+            break;
+        }
         snprintf(supi, sizeof(supi), "%s", ctx->cfg.sim.imsi);
 
         if (ue_nas_derive_keys(ctx->nas_sec.milenage.ck,
@@ -905,15 +934,8 @@ static void engine_process_nas_event(struct ue_context *ctx,
             ctx->smc_last_ngksi = ngksi;
         }
 
-        reg_container_len = ue_nas_encode_registration_request(
-            reg_container, sizeof(reg_container),
-            ctx->cfg.sim.imsi,
-            ctx->cfg.network.mcc,
-            ctx->cfg.network.mnc,
-            ctx->cfg.network.slice_sst,
-            engine_reg_type(&ctx->mm),
-            ctx->guti_len ? ctx->guti : NULL, ctx->guti_len,
-            engine_reg_ngksi(ctx),
+        reg_container_len = engine_encode_registration_request(
+            ctx, reg_container, sizeof(reg_container),
             0 /* complete initial NAS in SMC container */);
         if (reg_container_len > 0) {
             LOG_DBG(NAS, "Security Mode Complete includes NAS container len=%d",
@@ -935,18 +957,21 @@ static void engine_process_nas_event(struct ue_context *ctx,
     case UE_NAS_EVENT_IDENTITY_REQUEST: {
         /*
          * Identity Request from the network (requesting SUCI).
-         * Send Identity Response with our SUCI (IMSI in null scheme).
+         * Send Identity Response with our SUCI (null scheme) of the home
+         * PLMN; without a SIM there is no SUCI to send.
          */
         uint8_t nas_buf[64];
-        int nas_len;
+        int nas_len = -1;
 
         LOG_INF(NAS, "Identity Request received");
-        nas_len = ue_nas_encode_identity_response(nas_buf, sizeof(nas_buf),
-                                                   ctx->cfg.sim.imsi,
-                                                   ctx->cfg.network.mcc,
-                                                   ctx->cfg.network.mnc);
+        if (ue_plmn_is_set(&ctx->home_plmn))
+            nas_len = ue_nas_encode_identity_response(
+                nas_buf, sizeof(nas_buf), ctx->cfg.sim.imsi,
+                (unsigned)strlen(ctx->home_plmn.mnc));
         if (nas_len > 0)
             engine_send_nas_uplink(ctx, nas_buf, nas_len, false);
+        else
+            LOG_ERR(NAS, "Identity Response not sent: no SUCI (no home PLMN)");
         break;
     }
 
@@ -1006,15 +1031,8 @@ static void engine_handle_rrc_setup(struct ue_context *ctx,
      * in RRCSetupComplete, not sent before RRCSetupRequest.
      */
     if (ctx->mm.state == UE_MM_REGISTERING && ctx->mm.register_requested) {
-        reg_len = ue_nas_encode_registration_request(
-            reg_buf, sizeof(reg_buf),
-            ctx->cfg.sim.imsi,
-            ctx->cfg.network.mcc,
-            ctx->cfg.network.mnc,
-            ctx->cfg.network.slice_sst,
-            engine_reg_type(&ctx->mm),
-            ctx->guti_len ? ctx->guti : NULL, ctx->guti_len,
-            engine_reg_ngksi(ctx),
+        reg_len = engine_encode_registration_request(
+            ctx, reg_buf, sizeof(reg_buf),
             1 /* initial cleartext in RRCSetupComplete */);
 
         if (reg_len > 0) {
@@ -1370,12 +1388,8 @@ static int engine_real_tick(struct ue_context *ctx, uint64_t now_ms)
         ctx->mm.pending_reg_type != UE_MM_REG_INITIAL &&
         !ctx->waiting_core_response) {
         uint8_t reg_buf[256];
-        int reg_len = ue_nas_encode_registration_request(
-            reg_buf, sizeof(reg_buf),
-            ctx->cfg.sim.imsi, ctx->cfg.network.mcc, ctx->cfg.network.mnc,
-            ctx->cfg.network.slice_sst, engine_reg_type(&ctx->mm),
-            ctx->guti_len ? ctx->guti : NULL, ctx->guti_len,
-            engine_reg_ngksi(ctx),
+        int reg_len = engine_encode_registration_request(
+            ctx, reg_buf, sizeof(reg_buf),
             0 /* protected mobility/periodic request */);
         if (reg_len > 0) {
             LOG_INF(MM, "sending %s Registration Request (type=%u) via ULInformationTransfer",

@@ -30,6 +30,15 @@ struct ue_context {
     bool sim_ready;
 
     struct ue_instance_config cfg;
+    /*
+     * Home PLMN: from the SIM (IMSI and its MNC length), unset without a
+     * SIM. It names the home network in the SUCI. Serving PLMN: the network
+     * the UE attaches through ([network] mcc/mnc). It names the serving
+     * network in 5G-AKA, and is the registered PLMN while registered. The
+     * home PLMN is never taken from the serving PLMN, nor the reverse.
+     */
+    struct ue_plmn home_plmn;
+    struct ue_plmn serving_plmn;
     struct ue_mm_ctx mm;
     struct ue_sm_ctx sm;
     /*

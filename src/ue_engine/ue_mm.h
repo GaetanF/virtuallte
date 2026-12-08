@@ -20,8 +20,7 @@ struct ue_mm_ctx {
     uint32_t registration_attempt_id;
     char last_assigned_guti[32];
     char imsi[32];
-    char mcc[8];
-    char mnc[8];
+    uint8_t mnc_length;   /* MNC digits in imsi (home PLMN); 0 = no SIM */
     enum ue_mm_reg_type pending_reg_type;
     enum ue_mm_reg_trigger pending_reg_trigger;
     uint64_t next_step_deadline_ms;
@@ -30,10 +29,10 @@ struct ue_mm_ctx {
 void ue_mm_init(struct ue_mm_ctx *mm, bool radio_on, bool sim_present);
 void ue_mm_on_radio(struct ue_mm_ctx *mm, bool on);
 void ue_mm_on_sim(struct ue_mm_ctx *mm, bool sim_ready);
+/* The SIM identity the SUCI is built from: IMSI and its MNC length. */
 void ue_mm_set_profile(struct ue_mm_ctx *mm,
                        const char *imsi,
-                       const char *mcc,
-                       const char *mnc);
+                       uint8_t mnc_length);
 void ue_mm_request_register(struct ue_mm_ctx *mm);
 void ue_mm_request_mobility_update(struct ue_mm_ctx *mm);
 void ue_mm_request_periodic_update(struct ue_mm_ctx *mm);

@@ -254,7 +254,7 @@ int ue_sim_validate_identity(const struct ue_sim_profile *sim, char *err, size_t
     return 0;
 }
 
-int ue_sim_home_plmn(const struct ue_sim_profile *sim, struct ue_home_plmn *out)
+int ue_sim_home_plmn(const struct ue_sim_profile *sim, struct ue_plmn *out)
 {
     if (!out)
         return -1;
@@ -263,7 +263,6 @@ int ue_sim_home_plmn(const struct ue_sim_profile *sim, struct ue_home_plmn *out)
         return -1;
     memcpy(out->mcc, sim->imsi, 3);
     memcpy(out->mnc, sim->imsi + 3, sim->mnc_length);
-    out->mnc_length = sim->mnc_length;
     return 0;
 }
 
@@ -466,10 +465,19 @@ int ue_instance_config_load_file(struct ue_instance_config *cfg, const char *pat
                     cfg->sim.sim_present = b;
             }
         } else if (!strcasecmp(section, "network")) {
-            if (!strcasecmp(key, "mcc"))
+            if (!strcasecmp(key, "mcc")) {
+                if (!ue_plmn_mcc_valid(value)) {
+                    set_err(err, err_cap, "[network] mcc=%s: expected 3 digits", value);
+                    goto fail;
+                }
                 snprintf(cfg->network.mcc, sizeof(cfg->network.mcc), "%s", value);
-            else if (!strcasecmp(key, "mnc"))
+            } else if (!strcasecmp(key, "mnc")) {
+                if (!ue_plmn_mnc_valid(value)) {
+                    set_err(err, err_cap, "[network] mnc=%s: expected 2 or 3 digits", value);
+                    goto fail;
+                }
                 snprintf(cfg->network.mnc, sizeof(cfg->network.mnc), "%s", value);
+            }
             else if (!strcasecmp(key, "dnn") || !strcasecmp(key, "apn"))
                 snprintf(cfg->network.dnn, sizeof(cfg->network.dnn), "%s", value);
             else if (!strcasecmp(key, "operator_long"))
@@ -606,6 +614,7 @@ int ue_instance_config_load_file(struct ue_instance_config *cfg, const char *pat
 
 bad_value:
     set_err(err, err_cap, "[%s] %s=%s: invalid value", section, key, value);
+fail:
     fclose(f);
     return -1;
 }
@@ -692,7 +701,7 @@ int ue_instance_config_validate(const struct ue_instance_config *cfg)
     if (ue_sim_validate_identity(&cfg->sim, NULL, 0) < 0)
         return -1;
 
-    if (is_empty(cfg->network.mcc) || is_empty(cfg->network.mnc) ||
+    if (!ue_plmn_mcc_valid(cfg->network.mcc) || !ue_plmn_mnc_valid(cfg->network.mnc) ||
         is_empty(cfg->network.dnn) || is_empty(cfg->network.operator_long))
         return -1;
 

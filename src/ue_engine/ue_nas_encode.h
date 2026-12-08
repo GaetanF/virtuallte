@@ -57,16 +57,16 @@
  *   + 5GS mobile identity (SUCI, LV-E)
  *   + UE security capability (TLV)
  *
- * imsi: IMSI string (e.g. "001010000000001")
- * mcc/mnc: PLMN strings (e.g. "001", "01")
+ * imsi, mnc_length: the SIM's IMSI and the number of MNC digits in it (2 or
+ *   3); the SUCI names the home PLMN they give (see ue_nas_encode_suci).
+ *   Unused when a 5G-GUTI is given.
  * initial_cleartext: omit non-cleartext IEs for InitialUEMessage.
  *
  * Returns encoded length, or -1 on error.
  */
 int ue_nas_encode_registration_request(uint8_t *buf, size_t buf_len,
                                        const char *imsi,
-                                       const char *mcc,
-                                       const char *mnc,
+                                       unsigned mnc_length,
                                        uint8_t slice_sst,
                                        uint8_t reg_type,
                                        const uint8_t *guti,
@@ -155,8 +155,7 @@ int ue_nas_encode_security_mode_complete(uint8_t *buf, size_t buf_len,
  */
 int ue_nas_encode_identity_response(uint8_t *buf, size_t buf_len,
                                     const char *imsi,
-                                    const char *mcc,
-                                    const char *mnc);
+                                    unsigned mnc_length);
 
 /*
  * Encode a UL NAS Transport carrying a PDU Session Establishment Request.
@@ -209,12 +208,15 @@ int ue_nas_encode_pdu_session_release_request(uint8_t *buf, size_t buf_len,
                                               uint8_t psi, uint8_t pti);
 
 /*
- * Helper: encode SUCI mobile identity into buffer.
- * Returns number of bytes written, or -1 on error.
+ * Encode the SUCI (null scheme) of the IMSI into buf. The home network
+ * identifier is the IMSI's MCC and its first mnc_length (2 or 3) MNC digits,
+ * the MSIN the remaining digits (TS 23.003 2.2B, TS 24.501 9.11.3.4). The
+ * IMSI must be digits only, at most 15, with at least one MSIN digit.
+ * Returns number of bytes written, or -1 on error (no SUCI is built without
+ * a valid MNC length).
  */
 int ue_nas_encode_suci(uint8_t *buf, size_t buf_len,
                        const char *imsi,
-                       const char *mcc,
-                       const char *mnc);
+                       unsigned mnc_length);
 
 #endif

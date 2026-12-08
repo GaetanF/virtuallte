@@ -69,18 +69,17 @@ static void write_config_file(const char *path)
 static void assert_home(const struct ue_instance_config *cfg, const char *mcc,
                         const char *mnc)
 {
-    struct ue_home_plmn home;
+    struct ue_plmn home;
 
     assert(ue_sim_home_plmn(&cfg->sim, &home) == 0);
     assert(!strcmp(home.mcc, mcc));
     assert(!strcmp(home.mnc, mnc));
-    assert((size_t)home.mnc_length == strlen(mnc));
 }
 
 static void test_defaults_and_finalize(void)
 {
     struct ue_instance_config cfg;
-    struct ue_home_plmn home;
+    struct ue_plmn home;
 
     assert(ue_instance_config_set_defaults(&cfg) == 0);
     /* The built-in subscriber is coherent: IMSI 20801... with a 2-digit MNC. */
@@ -360,7 +359,7 @@ static void test_sim_identity(void)
     assert(load_snippet(&cfg, "[sim]\nsim_present=false\nimsi=\n") == 0);
     assert(!cfg.sim.imsi[0] && cfg.sim.mnc_length == 0);
     {
-        struct ue_home_plmn home;
+        struct ue_plmn home;
         assert(ue_sim_home_plmn(&cfg.sim, &home) < 0);
     }
     assert(ue_instance_config_validate(&cfg) == 0);
@@ -419,6 +418,49 @@ static void test_sim_identity(void)
     assert(strstr(g_err, "hplmn") && strstr(g_err, "without imsi"));
 }
 
+/* [network] mcc/mnc name the serving PLMN: 3 digits, then 2 or 3 digits. */
+static void test_network_plmn(void)
+{
+    static const char *const bad_mcc[] = {
+        "20", "2088", "2a8", "", "-08", "2 8", "0123456789",
+    };
+    static const char *const bad_mnc[] = {
+        "9", "9201", "ab", "", "-1", "9 2", "0123456789",
+    };
+    struct ue_instance_config cfg;
+    char text[96];
+    size_t i;
+
+    assert(load_snippet(&cfg, "[network]\nmcc=208\nmnc=92\n") == 0);
+    assert(!strcmp(cfg.network.mcc, "208") && !strcmp(cfg.network.mnc, "92"));
+    assert(load_snippet(&cfg, "[network]\nmcc=310\nmnc=260\n") == 0);
+    assert(!strcmp(cfg.network.mcc, "310") && !strcmp(cfg.network.mnc, "260"));
+    assert(load_snippet(&cfg, "[network]\nmnc=001\n") == 0);
+    for (i = 0; i < sizeof(bad_mcc) / sizeof(bad_mcc[0]); i++) {
+        snprintf(text, sizeof(text), "[network]\nmcc=%s\n", bad_mcc[i]);
+        assert(load_snippet(&cfg, text) < 0);
+        assert(strstr(g_err, "[network] mcc"));
+    }
+    for (i = 0; i < sizeof(bad_mnc) / sizeof(bad_mnc[0]); i++) {
+        snprintf(text, sizeof(text), "[network]\nmnc=%s\n", bad_mnc[i]);
+        assert(load_snippet(&cfg, text) < 0);
+        assert(strstr(g_err, "[network] mnc"));
+    }
+
+    /* The same rule for the built-in or programmatic configuration. */
+    assert(ue_instance_config_set_defaults(&cfg) == 0);
+    assert(ue_instance_config_validate(&cfg) == 0);
+    snprintf(cfg.network.mnc, sizeof(cfg.network.mnc), "ab");
+    assert(ue_instance_config_validate(&cfg) != 0);
+    snprintf(cfg.network.mnc, sizeof(cfg.network.mnc), "9");
+    assert(ue_instance_config_validate(&cfg) != 0);
+    snprintf(cfg.network.mnc, sizeof(cfg.network.mnc), "92");
+    snprintf(cfg.network.mcc, sizeof(cfg.network.mcc), "20");
+    assert(ue_instance_config_validate(&cfg) != 0);
+    snprintf(cfg.network.mcc, sizeof(cfg.network.mcc), "208");
+    assert(ue_instance_config_validate(&cfg) == 0);
+}
+
 static void test_msisdn(void)
 {
     struct ue_instance_config cfg;
@@ -461,6 +503,7 @@ int main(void)
     test_usb();
     test_rls_version();
     test_sim_identity();
+    test_network_plmn();
     test_msisdn();
     test_example();
     return 0;

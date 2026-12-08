@@ -31,9 +31,22 @@ int ue_context_init_from_config(struct ue_context *ctx,
     ctx->data_wanted = true;
     ctx->sim_ready = cfg->sim.sim_present;
 
+    /* No SIM, no home PLMN: the UE then builds no SUCI and never guesses
+     * one from the serving network. */
+    (void)ue_sim_home_plmn(&cfg->sim, &ctx->home_plmn);
+    /* The serving PLMN names the serving network in 5G-AKA: no UE without
+     * one. */
+    if (ue_plmn_set(&ctx->serving_plmn, cfg->network.mcc, cfg->network.mnc) < 0) {
+        LOG_ERR(ENGINE, "[network] mcc=%s mnc=%s is not a PLMN",
+                cfg->network.mcc, cfg->network.mnc);
+        return -1;
+    }
+
     ue_mm_init(&ctx->mm, ctx->radio_on, ctx->sim_ready);
     ue_sm_init(&ctx->sm, cfg->network.dnn);
-    ue_mm_set_profile(&ctx->mm, cfg->sim.imsi, cfg->network.mcc, cfg->network.mnc);
+    ue_mm_set_profile(&ctx->mm, cfg->sim.imsi,
+                      ue_plmn_is_set(&ctx->home_plmn)
+                          ? (uint8_t)strlen(ctx->home_plmn.mnc) : 0);
     ue_sm_set_profile(&ctx->sm, cfg->network.dnn, cfg->network.pdu_type);
 
     /* Initialize user plane and RAN transport (target modules) */
@@ -97,7 +110,6 @@ int ue_context_init_from_config(struct ue_context *ctx,
 void ue_context_refresh_snapshot(struct ue_context *ctx)
 {
     struct ue_engine_snapshot *s;
-    struct ue_home_plmn home;
 
     if (!ctx)
         return;
@@ -134,9 +146,8 @@ void ue_context_refresh_snapshot(struct ue_context *ctx)
     snprintf(s->imsi, sizeof(s->imsi), "%s", ctx->cfg.sim.imsi);
     snprintf(s->iccid, sizeof(s->iccid), "%s", ctx->cfg.sim.iccid);
     /* Home PLMN from the SIM identity alone, whatever the radio and the
-     * registration; left empty (memset above) without a SIM. */
-    if (ue_sim_home_plmn(&ctx->cfg.sim, &home) == 0)
-        snprintf(s->hplmn, sizeof(s->hplmn), "%s%s", home.mcc, home.mnc);
+     * registration; left empty without a SIM. */
+    (void)ue_plmn_format(&ctx->home_plmn, s->hplmn, sizeof(s->hplmn));
     snprintf(s->msisdn, sizeof(s->msisdn), "%s", ctx->cfg.sim.msisdn);
     snprintf(s->manufacturer, sizeof(s->manufacturer), "%s",
              ctx->cfg.device.manufacturer);
@@ -144,8 +155,7 @@ void ue_context_refresh_snapshot(struct ue_context *ctx)
     snprintf(s->firmware, sizeof(s->firmware), "%s", ctx->cfg.device.firmware);
     snprintf(s->serial, sizeof(s->serial), "%s", ctx->cfg.device.serial);
 
-    snprintf(s->plmn, sizeof(s->plmn), "%s%s",
-             ctx->cfg.network.mcc, ctx->cfg.network.mnc);
+    (void)ue_plmn_format(&ctx->serving_plmn, s->plmn, sizeof(s->plmn));
     snprintf(s->operator_name, sizeof(s->operator_name), "%s",
              ctx->cfg.network.operator_long);
 
