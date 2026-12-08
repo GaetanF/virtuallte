@@ -119,7 +119,7 @@ endif
 # OpenSSL's EVP for IMS IPsec (HMAC, AES-GCM/CBC). macOS: Homebrew's openssl
 # keg, the one pjproject already links; Linux: libssl-dev.
 HAVE_LIBCRYPTO := $(shell pkg-config --exists 'libcrypto >= 3.0' 2>/dev/null && echo 1 || echo 0)
-CRYPTO_TESTS := vlte_crypto_test ims_ipsec_kdf_test
+CRYPTO_TESTS := vlte_crypto_test ims_ipsec_kdf_test ims_esp_test
 TESTS += $(CRYPTO_TESTS)
 ifeq ($(HAVE_LIBCRYPTO),1)
 override CPPFLAGS += $(shell pkg-config --cflags libcrypto)
@@ -127,7 +127,7 @@ override LDLIBS   += $(shell pkg-config --libs libcrypto)
 else
 TESTS := $(filter-out $(CRYPTO_TESTS) $(PJSIP_TESTS),$(TESTS))
 endif
-# ims_esp.c (S2-4) joins $(wildcard src/ims_service/*.c) and needs it.
+# The IMS sources ($(wildcard src/ims_service/*.c)) call the crypto facade.
 IMS_SRC += src/common/vlte_crypto.c
 
 # libmbim's own parser on the SMS_SEND replies, where its development package
@@ -299,6 +299,9 @@ tests/vlte_crypto_test: tests/vlte_crypto_test.c src/common/vlte_crypto.c
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
 
 tests/ims_ipsec_kdf_test: tests/ims_ipsec_kdf_test.c src/ims_service/ims_ipsec_kdf.c src/ims_service/ims_ipsec_kdf.h src/common/vlte_crypto.c src/common/log.c src/ue_engine/ue_nas_security.c
+	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
+
+tests/ims_esp_test: tests/ims_esp_test.c src/ims_service/ims_esp.c src/ims_service/ims_esp.h src/ims_service/ims_ipsec_kdf.c src/ims_service/ims_ipsec_kdf.h src/ims_service/ims_secagree.h src/common/vlte_crypto.c src/common/log.c
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
 
 tests/ims_secagree_test: tests/ims_secagree_test.c src/ims_service/ims_secagree.c src/ims_service/ims_secagree.h

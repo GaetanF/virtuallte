@@ -1,0 +1,152 @@
+#ifndef IMS_ESP_H
+#define IMS_ESP_H
+
+/*
+ * One IMS-AKA ESP security association set (TS 33.203 §7.1): the four
+ * unidirectional transport-mode SAs between the UE's protected ports
+ * (port_uc, port_us) and the P-CSCF's (port_pc, port_ps), their keys, their
+ * common lifetime and their counters. The slot table (which SPI and which
+ * ports each SA uses) is the one of ims_ipsec_kdf.h.
+ *
+ * Coexistence of SA sets (TS 33.203 §7.4): during a re-registration the old
+ * and the new SA sets live side by side until the old one is dropped. One
+ * struct ims_esp is ONE set; the caller holds two independent instances, old
+ * and new, and demultiplexes inbound packets by SPI across them with
+ * ims_esp_has_spi(). This module keeps no global or static mutable state, so
+ * instances never share anything.
+ *
+ * Time: event-driven, no timer thread. The owner's event loop asks
+ * ims_esp_next_deadline() for the expiry instant and calls ims_esp_tick() at
+ * or after it; the set then destroys itself. Times are milliseconds of the
+ * caller's monotonic clock.
+ *
+ * Secrets: keys and salts are logged on the crypto diagnostic channel only
+ * (LOG_CRYPTO), never on an ordinary log line.
+ */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "ims_ipsec_kdf.h"
+
+#define IMS_ESP_REPLAY_WINDOW 64          /* RFC 4303 3.4.3; 32 minimum */
+
+/* Random source (IVs of the CBC suites). NULL ops to ims_esp_init means
+ * vlte_crypto_random. Returns 0 on success. */
+struct ims_esp_ops { int (*random)(void *user, uint8_t *buf, size_t n); void *user; };
+
+struct ims_esp_counters { uint64_t packets, bytes, icv_fail, replay, malformed, pad_err,
+                          nh_err, port_mismatch, seq_exhausted, expired; };
+
+struct ims_esp_sa {
+    enum ims_esp_slot slot; uint32_t spi; uint16_t ue_port, pcscf_port;
+    uint8_t salt[4];              /* aes-gcm-us only, else zero */
+    uint32_t seq;                 /* OUT: last sent (0 = none). IN: highest accepted */
+    uint64_t replay_bitmap;       /* IN: bit i = seq - i accepted */
+    struct ims_esp_counters c;
+};
+
+/*
+ * spi_uc/spi_us/port_uc/port_us: our Security-Client values; spi_pc/spi_ps/
+ * port_pc/port_ps: the P-CSCF's Security-Server values (TS 33.203 §7.2).
+ * ck_im/ik_im are read only: the caller owns them and wipes them.
+ */
+struct ims_esp_set_params {
+    enum ims_esp_suite suite; uint8_t ck_im[16], ik_im[16];
+    uint32_t spi_uc, spi_us, spi_pc, spi_ps;
+    uint16_t port_uc, port_us, port_pc, port_ps;
+    uint64_t lifetime_ms;         /* from install time; ims_esp_set_expiry moves it */
+};
+
+struct ims_esp {
+    bool active; struct ims_esp_ops ops; struct ims_esp_keys keys;
+    struct ims_esp_sa sa[IMS_ESP_NSLOT]; uint64_t expires_at_ms;
+    /* Errors not tied to one SA, and set expiries. */
+    struct { uint64_t unknown_spi, malformed, too_big, rng_fail, not_active, no_sa,
+             expired; } g;
+};
+
+/*
+ * Return codes, and the counter each one increments on the packet path
+ * (protect / unprotect). The control calls (install, set_expiry) count
+ * nothing.
+ *   IMS_ESP_OK                 sa.c.packets += 1, sa.c.bytes += payload length
+ *   IMS_ESP_E_ARG              none (caller error)
+ *   IMS_ESP_E_ACTIVE           none (install on an active set)
+ *   IMS_ESP_E_NOT_ACTIVE       g.not_active
+ *   IMS_ESP_E_EXPIRED          sa.c.expired (lifetime passed, tick not yet run)
+ *   IMS_ESP_E_SEQ_EXHAUSTED    sa.c.seq_exhausted (RFC 4303 3.3.3, no cycling)
+ *   IMS_ESP_E_NO_SA            g.no_sa (no outbound SA for the flow)
+ *   IMS_ESP_E_UNKNOWN_SPI      g.unknown_spi
+ *   IMS_ESP_E_REPLAY           sa.c.replay
+ *   IMS_ESP_E_ICV              sa.c.icv_fail
+ *   IMS_ESP_E_MALFORMED        sa.c.malformed once the SA is known, else g.malformed
+ *   IMS_ESP_E_PAD              sa.c.pad_err
+ *   IMS_ESP_E_NH               sa.c.nh_err
+ *   IMS_ESP_E_PORTS            sa.c.port_mismatch
+ *   IMS_ESP_E_TOO_BIG          g.too_big
+ *   IMS_ESP_E_RNG              g.rng_fail
+ *   IMS_ESP_E_CRYPTO           none (crypto backend failure)
+ * g.expired counts the sets ims_esp_tick() destroyed at their lifetime end.
+ */
+enum { IMS_ESP_OK = 0, IMS_ESP_E_ARG = -1, IMS_ESP_E_ACTIVE = -2, IMS_ESP_E_NOT_ACTIVE = -3,
+       IMS_ESP_E_EXPIRED = -4, IMS_ESP_E_SEQ_EXHAUSTED = -5, IMS_ESP_E_NO_SA = -6,
+       IMS_ESP_E_UNKNOWN_SPI = -7, IMS_ESP_E_REPLAY = -8, IMS_ESP_E_ICV = -9,
+       IMS_ESP_E_MALFORMED = -10, IMS_ESP_E_PAD = -11, IMS_ESP_E_NH = -12,
+       IMS_ESP_E_PORTS = -13, IMS_ESP_E_TOO_BIG = -14, IMS_ESP_E_RNG = -15,
+       IMS_ESP_E_CRYPTO = -16 };
+
+/* An inactive, all-zero set with ops (NULL: vlte_crypto_random). */
+void ims_esp_init(struct ims_esp *e, const struct ims_esp_ops *ops);
+
+/*
+ * Derives the keys of p->suite from CK_IM/IK_IM (TS 33.203 Annex I), fills
+ * the four SAs per the slot table with seq 0, and sets the expiry to
+ * now_ms + lifetime_ms. Emits one crypto-channel line per SA (slot, SPI,
+ * ports, suite, salt). The per-SA counters start at zero with each new set;
+ * the g counters accumulate over the life of the instance.
+ *
+ * Refused, with e left unchanged:
+ *   IMS_ESP_E_ACTIVE  e is active: a new key set needs ims_esp_destroy first;
+ *   IMS_ESP_E_ARG     NULL e or p; a suite other than aes-gcm-us (the CBC
+ *                     suites are not implemented yet); lifetime_ms 0 or
+ *                     now_ms + lifetime_ms overflowing; SPIs or ports failing
+ *                     ims_sec_pair_valid() (ims_secagree.h), the one validity
+ *                     rule of the security agreement;
+ *   IMS_ESP_E_CRYPTO  the key derivation failed.
+ * Every intermediate copy of the keys is wiped on every path.
+ *
+ * FRESH KEYS REQUIRED: CK_IM/IK_IM must come from a fresh AKA run. Sequence
+ * numbers restart at 0 on each install, so installing the same CK/IK again
+ * (after a destroy or an expiry) reuses the GCM key and salt with the same
+ * sequence numbers, i.e. reuses AES-GCM nonces (RFC 4106 §3.1, RFC 4303 §3.3.3).
+ */
+int  ims_esp_install(struct ims_esp *e, const struct ims_esp_set_params *p, uint64_t now_ms);
+
+/* Wipes the keys, every salt, sequence number and replay window, SPI and
+ * port; the set becomes inactive. Counters (g and per SA) are kept, readable
+ * until the next install. NULL is a no-op. */
+void ims_esp_destroy(struct ims_esp *e);
+
+/* Moves the expiry of an active set to expires_at_ms. IMS_ESP_E_NOT_ACTIVE on
+ * an inactive set, IMS_ESP_E_ARG for NULL e or expires_at_ms 0. */
+int  ims_esp_set_expiry(struct ims_esp *e, uint64_t expires_at_ms);
+
+/* True with *at_ms = the expiry instant while the set is active. */
+bool ims_esp_next_deadline(const struct ims_esp *e, uint64_t *at_ms);
+
+/* At or after the expiry: destroys the set and counts g.expired. */
+void ims_esp_tick(struct ims_esp *e, uint64_t now_ms);
+
+/* The SA of slot s; NULL when e is inactive or s is out of range. */
+const struct ims_esp_sa *ims_esp_sa_get(const struct ims_esp *e, enum ims_esp_slot s);
+
+/* True when e is active and one of its inbound SAs (IN_PC_US, IN_PS_UC) has
+ * this SPI: the demultiplexer across coexisting sets. */
+bool ims_esp_has_spi(const struct ims_esp *e, uint32_t spi);
+
+/* A static name for an IMS_ESP_* code. */
+const char *ims_esp_strerror(int rc);
+
+#endif /* IMS_ESP_H */
