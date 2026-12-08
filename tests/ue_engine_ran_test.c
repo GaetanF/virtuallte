@@ -10,6 +10,8 @@
  *   - a temporary reject (#22) followed by RRCRelease, as UERANSIM sends
  *     them, is retried: each attempt rides a fresh RRC setup.
  *   - an RRCRelease while registered returns RRC to idle and keeps MM.
+ *   - a cold start with a silent gNB searches with no deadline (no engine
+ *     wake-up at all), and registers once the gNB answers.
  */
 #define LOOPBACK_GNB_ENGINE_RIG
 #include "loopback_gnb.h"
@@ -199,6 +201,55 @@ static void test_rrc_release_while_registered_keeps_mm(void)
     printf("  release while registered keeps MM ok\n");
 }
 
+static bool setup_seen(struct engine_rig *r)
+{
+    return r->setup_requests >= 1;
+}
+
+/*
+ * Cold start, the gNB silent: MM is ticked at injected times one cell-
+ * selection step apart (arm, retry 1, retry 2, then what used to give up),
+ * and on to a minute later; the transport, real-time, stays searching.
+ * MM keeps searching and the engine asks for no wake-up. Once the gNB
+ * answers, the cell appearing wakes the engine and registration starts.
+ */
+static void test_cold_start_silent_gnb_then_back(void)
+{
+    static struct engine_rig r;
+    static const uint64_t steps[] = { 0, 1300, 2600, 3900, 60000 };
+    uint64_t now, next;
+
+    rig_init(&r, "208010123456789");
+    r.answer_hb = false;
+    r.answer_setup = false;
+    assert(ue_engine_set_radio(&r.e, true) == 0);
+    now = ue_timers_now_ms();
+    for (size_t i = 0; i < sizeof(steps) / sizeof(steps[0]); i++) {
+        int rc = ue_engine_tick(&r.e, now + steps[i]);
+
+        assert(rc == 0);
+        (void)rc;
+        next = ue_engine_next_deadline(&r.e);
+        printf("  silent gNB +%llu ms: mm.state=%d step=%d requested=%d "
+               "next_deadline=%llu\n", (unsigned long long)steps[i],
+               (int)r.e.ctx.mm.state, (int)r.e.ctx.mm.proc_step,
+               (int)r.e.ctx.mm.register_requested, (unsigned long long)next);
+        assert(r.e.ctx.mm.state == UE_MM_SEARCHING);
+        assert(next == UINT64_MAX);
+    }
+
+    r.answer_hb = true;
+    (void)rig_pump(&r, 2500, setup_seen);
+    printf("  gNB back: setup_requests=%d mm.state=%d\n", r.setup_requests,
+           (int)r.e.ctx.mm.state);
+    assert(r.setup_requests >= 1);
+    assert(r.e.ctx.mm.state == UE_MM_REGISTERING);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  cold start, silent gNB then back ok\n");
+}
+
 int main(void)
 {
     printf("ue_engine_ran_test\n");
@@ -207,6 +258,7 @@ int main(void)
     run_reject(3);   /* illegal UE: permanent */
     test_temporary_reject_retried();
     test_rrc_release_while_registered_keeps_mm();
+    test_cold_start_silent_gnb_then_back();
     printf("ue_engine_ran_test: all passed\n");
     return 0;
 }

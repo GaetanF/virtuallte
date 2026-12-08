@@ -15,7 +15,7 @@ enum {
 static void mm_enter_deregistered(struct ue_mm_ctx *mm,
                                   enum ue_mm_last_cause cause,
                                   bool clear_request);
-static void mm_retry_registration_attempt(struct ue_mm_ctx *mm, uint64_t next_deadline_ms);
+static void mm_retry_registration_attempt(struct ue_mm_ctx *mm);
 
 static void mm_start_registration_procedure(struct ue_mm_ctx *mm);
 
@@ -70,7 +70,7 @@ static void mm_handle_reject_by_procedure(struct ue_mm_ctx *mm,
     }
 
     if (reject_class == UE_REJECT_TEMPORARY && mm->retry_count < mm->max_retries) {
-        mm_retry_registration_attempt(mm, 0);
+        mm_retry_registration_attempt(mm);
         return;
     }
 
@@ -177,7 +177,8 @@ static void mm_set_pending_periodic_update(struct ue_mm_ctx *mm)
     mm->pending_reg_trigger = UE_MM_REG_TRIGGER_PERIODIC_UPDATE;
 }
 
-static void mm_retry_registration_attempt(struct ue_mm_ctx *mm, uint64_t next_deadline_ms)
+/* The next attempt waits for a cell, with no deadline (see ue_mm_tick). */
+static void mm_retry_registration_attempt(struct ue_mm_ctx *mm)
 {
     mm->retry_count++;
     mm->registration_attempt_id++;
@@ -187,24 +188,7 @@ static void mm_retry_registration_attempt(struct ue_mm_ctx *mm, uint64_t next_de
     mm->last_cause = UE_MM_CAUSE_REGISTRATION_RETRY;
     mm->last_reject_class = UE_REJECT_TEMPORARY;
     mm->last_reject_cause_code = UE_MM_REG_REJECT_NONE;
-    mm->next_step_deadline_ms = next_deadline_ms;
-}
-
-static void mm_handle_wait_cell_selection(struct ue_mm_ctx *mm, uint64_t now_ms)
-{
-    if (mm->next_step_deadline_ms == 0)
-        mm->next_step_deadline_ms = now_ms + UE_MM_TIMEOUT_MS;
-
-    if (now_ms < mm->next_step_deadline_ms)
-        return;
-
-    if (mm->retry_count < mm->max_retries) {
-        mm_retry_registration_attempt(mm, now_ms + UE_MM_TIMEOUT_MS);
-        return;
-    }
-
-    mm_enter_deregistered(mm, UE_MM_CAUSE_REGISTRATION_TIMEOUT, true);
-    mm->last_reject_class = UE_REJECT_TEMPORARY;
+    mm->next_step_deadline_ms = 0;
 }
 
 static void mm_handle_wait_registration_response(struct ue_mm_ctx *mm, uint64_t now_ms)
@@ -216,7 +200,7 @@ static void mm_handle_wait_registration_response(struct ue_mm_ctx *mm, uint64_t 
         return;
 
     if (mm->retry_count < mm->max_retries) {
-        mm_retry_registration_attempt(mm, now_ms + UE_MM_TIMEOUT_MS);
+        mm_retry_registration_attempt(mm);
         return;
     }
 
@@ -401,12 +385,16 @@ void ue_mm_on_registration_reject(struct ue_mm_ctx *mm, uint8_t gmm_cause)
 
 void ue_mm_tick(struct ue_mm_ctx *mm, uint64_t now_ms)
 {
+    /*
+     * SEARCHING / WAIT_CELL_SELECTION: no suitable cell (R0: transport not
+     * CONNECTED). Searching has no deadline and consumes no retry: the
+     * engine moves MM to REGISTERING (step 5) once the transport, which
+     * wakes it on its state change, has a cell.
+     */
     if (mm->state == UE_MM_SEARCHING &&
         mm->register_requested &&
-        mm->proc_step == UE_MM_STEP_WAIT_CELL_SELECTION) {
-        mm_handle_wait_cell_selection(mm, now_ms);
+        mm->proc_step == UE_MM_STEP_WAIT_CELL_SELECTION)
         return;
-    }
 
     if (mm->state == UE_MM_REGISTERING &&
         mm->register_requested &&

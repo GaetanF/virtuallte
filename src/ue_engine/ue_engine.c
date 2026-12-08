@@ -1625,14 +1625,13 @@ uint64_t ue_engine_next_deadline(const struct ue_engine *engine)
         return UINT64_MAX;
     ctx = &engine->ctx;
 
-    /* MM: retry/timeout of the registration (ue_mm_tick), paused while the
-     * post-setup window waits for the core. */
+    /* MM: registration response timeout (ue_mm_tick), paused while the
+     * post-setup window waits for the core. Searching for a cell has no
+     * deadline: the transport's state change wakes the engine. */
     if (!ctx->waiting_core_response && ctx->mm.register_requested &&
         ctx->mm.next_step_deadline_ms != 0 &&
-        ((ctx->mm.state == UE_MM_SEARCHING &&
-          ctx->mm.proc_step == UE_MM_STEP_WAIT_CELL_SELECTION) ||
-         (ctx->mm.state == UE_MM_REGISTERING &&
-          ctx->mm.proc_step == UE_MM_STEP_WAIT_REGISTRATION_RESPONSE)))
+        ctx->mm.state == UE_MM_REGISTERING &&
+        ctx->mm.proc_step == UE_MM_STEP_WAIT_REGISTRATION_RESPONSE)
         next = min_u64(next, ctx->mm.next_step_deadline_ms);
 
     /* SM: T3580 retransmission, release wait (ue_sm_tick). */

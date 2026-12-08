@@ -4,6 +4,9 @@
  *   - a Registration Reject keeps the raw 5GMM cause (TS 24.501 §9.11.3.2)
  *     in last_reject_cause_code until the next attempt clears it; a cause
  *     MM has no name for (7, 111) is kept as it came, never rewritten to 22.
+ *   - searching for a cell has no deadline: with no cell, MM stays
+ *     SEARCHING / WAIT_CELL_SELECTION, registration still requested, no
+ *     retry consumed, however long it waits.
  */
 #include "../src/ue_engine/ue_mm.h"
 
@@ -55,6 +58,29 @@ static void test_raw_cause_kept(uint8_t cause, enum ue_reject_class cls)
     assert(mm.last_reject_cause_code == cause);
 }
 
+/* No cell ever: the ticks never move MM, nor arm a deadline. */
+static void test_no_cell_no_deadline(void)
+{
+    static const uint64_t ticks[] = { 1000, 2200, 3400, 4600, 60000 };
+    struct ue_mm_ctx mm;
+
+    ue_mm_init(&mm, true, true);
+    ue_mm_request_register(&mm);
+    for (size_t i = 0; i < sizeof(ticks) / sizeof(ticks[0]); i++) {
+        ue_mm_tick(&mm, ticks[i]);
+        printf("  t=%llu: state=%d step=%d requested=%d retries=%d "
+               "deadline=%llu\n", (unsigned long long)ticks[i],
+               (int)mm.state, (int)mm.proc_step, (int)mm.register_requested,
+               mm.retry_count, (unsigned long long)mm.next_step_deadline_ms);
+        assert(mm.state == UE_MM_SEARCHING);
+        assert(mm.proc_step == UE_MM_STEP_WAIT_CELL_SELECTION);
+        assert(mm.register_requested);
+        assert(mm.retry_count == 0);
+        assert(mm.next_step_deadline_ms == 0);
+    }
+    printf("  no cell: searching with no deadline ok\n");
+}
+
 int main(void)
 {
     printf("ue_mm_test\n");
@@ -66,6 +92,7 @@ int main(void)
     test_raw_cause_kept(22, UE_REJECT_TEMPORARY);
     test_raw_cause_kept(111, UE_REJECT_TEMPORARY);  /* protocol error, unspecified */
     printf("  raw causes 3 7 11 12 22 111 kept ok\n");
+    test_no_cell_no_deadline();
     printf("ue_mm_test: all passed\n");
     return 0;
 }
