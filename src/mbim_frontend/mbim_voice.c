@@ -4,6 +4,7 @@
  */
 
 #include "mbim_voice.h"
+#include "../at/at_redact.h"
 
 #include <errno.h>
 #include <string.h>
@@ -131,6 +132,11 @@ uint32_t mbim_voice_handle(const struct mbim_voice_ops *ops, uint32_t cid,
                                  sizeof(number)) != 0 ||
             !number[0])
             return MBIM_STATUS_INVALID_PARAMETERS;
+        if (at_dial_secret_mmi(number)) {
+            /* A PIN/PUK/password string: refused, and never logged. */
+            LOG_INF(MBIM, "voice DIAL refused: supplementary-service string");
+            return MBIM_STATUS_NO_DEVICE_SUPPORT;
+        }
         rc = ops->dial ? ops->dial(ops->user, number, &id) : -ENOTSUP;
         LOG_INF(MBIM, "voice DIAL %s -> rc=%d id=%u", number, rc, id);
         if (rc != 0)

@@ -15,6 +15,7 @@
 
 #include "at/at_engine.h"
 #include "at/sms_codec.h"
+#include "common/log.h"
 
 /* ---- fake modem -------------------------------------------------------- */
 
@@ -470,6 +471,55 @@ static void test_sms(void)
     assert(!strcmp(drain(), ""));
 }
 
+/* No PIN, PUK or password reaches the log, on any way a line can run. */
+static void test_secrets_not_logged(void)
+{
+    static const char *const secrets[] = { "1234", "9876", "4321", "11112222", "5555", "7777" };
+    char path[] = "/tmp/at_engine_log_XXXXXX";
+    char txt[16384];
+    enum log_level old = log_get_domain_level(LOG_DOM_ACM);
+    int fd = mkstemp(path), saved;
+    ssize_t n;
+
+    assert(fd >= 0);
+    new_session();
+    log_set_domain_level(LOG_DOM_ACM, LOG_LVL_DEBUG);
+    fflush(stderr);
+    saved = dup(2);
+    dup2(fd, 2);
+
+    cmd("AT+CPIN=1234");
+    cmd("A/");
+    cmd("AT+CFUN=1;+CPIN=9876");
+    cmd("AT+CLCK=\"SC\",1,\"4321\"");
+    cmd("ATD**05*11112222*5555*5555#;");    /* not a call */
+    cmd("ATD**04*1234*5555*5555#");
+    cmd("ATD**0 4*1234*5555*(5555)#;");
+    cmd("ATD-**05*9876*7777*7777#;");
+    cmd("AT+CPWD=\"SC\",1234,7777");
+    cmd("ATE1");
+
+    fflush(stderr);
+    dup2(saved, 2);
+    close(saved);
+    log_set_domain_level(LOG_DOM_ACM, old);
+    assert(lseek(fd, 0, SEEK_SET) == 0);
+    n = read(fd, txt, sizeof(txt) - 1);
+    assert(n > 0);
+    txt[n] = '\0';
+    close(fd);
+    unlink(path);
+
+    assert(strstr(txt, "AT command line: AT+CPIN=***"));
+    assert(strstr(txt, "AT+CFUN=1;+CPIN=***"));
+    assert(strstr(txt, "AT+CLCK=\"SC\",1,***"));
+    assert(strstr(txt, "AT+CPWD=\"SC\",***,***"));
+    assert(strstr(txt, "AT response:") || strstr(txt, "AT result:"));
+    for (size_t i = 0; i < sizeof(secrets) / sizeof(secrets[0]); i++)
+        assert(!strstr(txt, secrets[i]));
+    assert(m.dialled[0] == '\0');          /* the MMI strings were not dialled */
+}
+
 static void test_voice(void)
 {
     new_session();
@@ -654,6 +704,8 @@ int main(void)
     test_sms();
     reset_modem();
     test_voice();
+    reset_modem();
+    test_secrets_not_logged();
     reset_modem();
     test_urc_held_and_reset();
     test_threads();

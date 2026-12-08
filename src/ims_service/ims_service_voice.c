@@ -11,6 +11,7 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "../at/at_redact.h"
 #include "../common/log.h"
 #include "../voice/usb_pcm.h"
 #include "../voice/voice_audio.h"
@@ -476,6 +477,8 @@ int ims_service_call_dial(struct ims_service *svc, const char *number,
         return -ENOTSUP;
     if (!ims_call_number_valid(number))
         return -EINVAL;
+    if (at_dial_secret_mmi(number))
+        return -ENOTSUP;    /* PIN/PUK/password string: not a call, never logged */
     memset(&c, 0, sizeof(c));
     c.type = IMS_CALL_CMD_DIAL;
     snprintf(c.number, sizeof(c.number), "%s", number);

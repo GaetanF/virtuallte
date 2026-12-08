@@ -1143,6 +1143,9 @@ int main(void)
     /* Not registered yet: dialing is refused, numbers are validated. */
     assert(ims_service_call_dial(svc, "+33611223344", NULL) == -EAGAIN);
     assert(ims_service_call_dial(svc, "+33-6", NULL) == -EINVAL);
+    /* PIN / PUK / password strings are not calls: refused before any queue or log. */
+    assert(ims_service_call_dial(svc, "**05*12345678*1111*1111#", NULL) == -ENOTSUP);
+    assert(ims_service_call_dial(svc, "**04*1234*5678*5678#", NULL) == -ENOTSUP);
     assert(ims_service_call_answer(svc, 99) == -ENOENT);
 
     peer_activate(&peer);

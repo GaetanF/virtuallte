@@ -273,27 +273,13 @@ void at_port_sms_stored(uint32_t index)
 
 /* ---- ACM endpoint threads ---------------------------------------------- */
 
+/* Only the size: the bytes can carry a PIN, a PUK or a facility password (the
+ * command line, and its echo on the way back). The engine logs each command
+ * line redacted (at_redact_line). */
 static void log_bytes(const char *label, const char *data, int len)
 {
-    char safe[256];
-    int pos = 0;
-
-    if (log_get_domain_level(LOG_DOM_ACM) < LOG_LVL_DEBUG)
-        return;
-    for (int i = 0; i < len && pos < (int)sizeof(safe) - 5; i++) {
-        unsigned char c = (unsigned char)data[i];
-        if (c == '\r') {
-            safe[pos++] = '\\'; safe[pos++] = 'r';
-        } else if (c == '\n') {
-            safe[pos++] = '\\'; safe[pos++] = 'n';
-        } else if (c < 0x20 || c >= 0x7f) {
-            pos += snprintf(safe + pos, sizeof(safe) - (size_t)pos, "\\x%02x", c);
-        } else {
-            safe[pos++] = (char)c;
-        }
-    }
-    safe[pos] = '\0';
-    LOG_DBG(ACM, "%s %d bytes: [%s]", label, len, safe);
+    (void)data;
+    LOG_DBG(ACM, "%s %d bytes", label, len);
 }
 
 void *acm_rx_worker(struct usb_worker *worker)

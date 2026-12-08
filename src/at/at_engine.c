@@ -10,6 +10,7 @@
 #include <strings.h>
 #include <time.h>
 
+#include "at_redact.h"
 #include "sms_codec.h"
 #include "../common/log.h"
 #include "../common/sms_address.h"
@@ -223,6 +224,26 @@ static const char *cme_text(int e)
     }
 }
 
+/* The information text of the line, on one log line. The port's byte dump is
+ * gone (it carried the echo of a PIN): this is what the host is answered. */
+static void log_response(const struct at_engine *at)
+{
+    char t[256];
+    size_t k = 0;
+
+    if (log_get_domain_level(LOG_DOM_ACM) < LOG_LVL_DEBUG)
+        return;
+    for (size_t i = 0; i < at->resp_len && k + 1 < sizeof(t); i++) {
+        char c = at->resp[i];
+
+        if (c == '\r')
+            continue;
+        t[k++] = c == '\n' ? '|' : c;
+    }
+    t[k] = '\0';
+    LOG_DBG(ACM, "AT response: %s", t);
+}
+
 /* Information text of the line, then its final result code. */
 static void finish(struct at_engine *at, enum res r)
 {
@@ -231,6 +252,7 @@ static void finish(struct at_engine *at, enum res r)
     int num = 0;
 
     if (at->resp_len) {
+        log_response(at);
         if (at->verbose)
             out_str(at, "\r\n");
         out_put(at, at->resp, at->resp_len);
@@ -261,6 +283,7 @@ static void finish(struct at_engine *at, enum res r)
     default:
         return;
     }
+    LOG_DBG(ACM, "AT result: %s", word);
     if (at->quiet)
         return;
     if (word[0] == '+') {
@@ -1179,6 +1202,8 @@ static enum res cmd_dial(struct at_engine *at, const char *s)
     number[k] = '\0';
     if (!k)
         return R_ERROR;
+    if (at_dial_secret_mmi(number))
+        return cme(at, 4);          /* a PIN/PUK/password string is not a call */
     if (!voice)
         return R_NO_CARRIER;        /* no circuit or PPP data on this port */
     rc = at->ops->voice_dial(at->user, number, &id);
@@ -1545,7 +1570,13 @@ static void run_line(struct at_engine *at)
         return;
     }
     snprintf(at->last, sizeof(at->last), "%s", l);
-    LOG_DBG(ACM, "AT command line: %s", l);
+    if (log_get_domain_level(LOG_DOM_ACM) >= LOG_LVL_DEBUG) {
+        /* Never the line itself: it may carry a PIN, a PUK or a password. */
+        char red[AT_REDACT_BUF(LINE_MAX_AT)];
+
+        at_redact_line(l, red, sizeof(red));
+        LOG_DBG(ACM, "AT command line: %s", red);
+    }
     at->resp_len = 0;
     execute(at, l + 2);
 }

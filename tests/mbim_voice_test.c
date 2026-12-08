@@ -250,6 +250,11 @@ static void test_commands(void)
     fb.rc = -EBUSY;
     assert(run(&g_ops, resp, &rl) == MBIM_STATUS_BUSY);
     fb.rc = 0;
+    /* A PIN / PUK / password string is not a call: refused, never dialled. */
+    fb.dialled[0] = '\0';
+    dial_ib("**05*12345678*1111*1111#", ib, &ibl);
+    make_cmd(UUID_VIRTUALLTE_VOICE, MBIM_VOICE_CID_DIAL, 1, ib, ibl);
+    assert(run(&g_ops, resp, &rl) == MBIM_STATUS_NO_DEVICE_SUPPORT && !fb.dialled[0]);
     /* Empty number, bad offset: INVALID_PARAMETERS. */
     dial_ib("", ib, &ibl);
     make_cmd(UUID_VIRTUALLTE_VOICE, MBIM_VOICE_CID_DIAL, 1, ib, ibl);
