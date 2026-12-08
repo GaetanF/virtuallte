@@ -264,6 +264,13 @@ static void engine_forget_network_context(struct ue_context *ctx)
     (void)ue_ran_transport_refresh_sti(&ctx->ran);
 
     /*
+     * The serving cell is the network's too: the next one heard is a first
+     * cell (block 1c). Radio off stops the transport, but the engine does
+     * not tick while off, so it never sees the cell go by serving_epoch.
+     */
+    ctx->ran_had_serving_cell = false;
+
+    /*
      * Drop the host data binding: the network no longer has its PDU
      * session. Kept, ue_up_tick would resume it (SUSPENDED -> ACTIVE) on the
      * next link-up with the stale PSI, before any new session exists. Only

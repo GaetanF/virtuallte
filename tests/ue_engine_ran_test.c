@@ -316,6 +316,40 @@ static void test_forget_drops_host_binding(void)
     printf("  forgetting the network context drops the host binding ok\n");
 }
 
+static bool had_serving_cell(struct engine_rig *r)
+{
+    return r->e.ctx.ran_had_serving_cell;
+}
+
+/*
+ * A serving cell, then radio off: the engine does not tick while the radio
+ * is off, so it never sees the cell go. The first cell after radio on must
+ * still be a first cell (DEBUG, the transport logs it at INFO), not a
+ * change of serving cell: forgetting the network context forgets it too.
+ */
+static void test_first_cell_after_radio_off(void)
+{
+    static struct engine_rig r;
+
+    rig_init(&r, "208010123456789");
+    r.answer_hb = true;
+    r.answer_setup = false;
+    assert(ue_engine_set_radio(&r.e, true) == 0);
+    assert(rig_pump(&r, 2000, had_serving_cell));
+
+    assert(ue_engine_set_radio(&r.e, false) == 0);
+    printf("  radio off: ran_had_serving_cell=%d\n",
+           (int)r.e.ctx.ran_had_serving_cell);
+    assert(!r.e.ctx.ran_had_serving_cell);
+
+    assert(ue_engine_set_radio(&r.e, true) == 0);
+    assert(rig_pump(&r, 2000, had_serving_cell));
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  the first cell after radio off is a first cell ok\n");
+}
+
 int main(void)
 {
     printf("ue_engine_ran_test\n");
@@ -326,6 +360,7 @@ int main(void)
     test_rrc_release_while_registered_keeps_mm();
     test_cold_start_silent_gnb_then_back();
     test_forget_drops_host_binding();
+    test_first_cell_after_radio_off();
     printf("ue_engine_ran_test: all passed\n");
     return 0;
 }
