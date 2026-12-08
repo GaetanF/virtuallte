@@ -480,6 +480,20 @@ static void test_msisdn(void)
 }
 
 /* The shipped example loads as is: coherent SIM identity, no MSISDN. */
+static void test_backstop(void)
+{
+    struct ue_instance_config cfg;
+
+    assert(load_snippet(&cfg, "[debug]\nbackstop_ms=0\n") == 0);
+    assert(cfg.debug.backstop_ms == 0);
+    assert(load_snippet(&cfg, "[debug]\nbackstop_ms=60000\n") == 0);
+    assert(load_snippet(&cfg, "[debug]\nbackstop_ms=60001\n") < 0);
+    assert(strstr(g_err, "backstop_ms=60001") && strstr(g_err, "60000"));
+    assert(load_snippet(&cfg, "[debug]\nbackstop_ms=1s\n") < 0);
+    assert(strstr(g_err, "backstop_ms=1s"));
+    assert(load_snippet(&cfg, "[debug]\nbackstop_ms=\n") < 0);
+}
+
 static void test_example(void)
 {
     struct ue_instance_config cfg;
@@ -505,6 +519,7 @@ int main(void)
     test_sim_identity();
     test_network_plmn();
     test_msisdn();
+    test_backstop();
     test_example();
     return 0;
 }

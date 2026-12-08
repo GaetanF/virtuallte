@@ -602,8 +602,10 @@ int ue_instance_config_load_file(struct ue_instance_config *cfg, const char *pat
                 errno = 0;
                 v = strtoul(value, &end, 10);
                 if (*value == '\0' || *end != '\0' || errno || v > 60000) {
-                    fclose(f);      /* 0 (disabled) .. 60000 ms */
-                    return -1;
+                    set_err(err, err_cap,
+                            "[debug] backstop_ms=%s: expected 0 (off) to "
+                            "60000 ms", value);
+                    goto fail;
                 }
                 cfg->debug.backstop_ms = (unsigned)v;
             }
