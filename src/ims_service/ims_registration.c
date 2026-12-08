@@ -1,5 +1,6 @@
 #include "ims_registration.h"
 
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -23,19 +24,28 @@ static const char k_mmtel_tag[] =
 /* helpers                                                                   */
 /* ------------------------------------------------------------------------ */
 
-static void random_hex(char *out, size_t out_sz, size_t nbytes)
+/* A Call-ID, From tag or cnonce from the system entropy source. There is no
+ * fallback: a predictable value would let an observer guess the next
+ * identifiers, so a failure is reported and nothing is sent. Returns 0, or
+ * -1 with out = "". */
+static int random_hex(char *out, size_t out_sz, size_t nbytes)
 {
     uint8_t b[16];
     size_t i;
 
+    out[0] = '\0';
     if (nbytes > sizeof(b))
         nbytes = sizeof(b);
-    if (getentropy(b, nbytes) != 0)
-        for (i = 0; i < nbytes; i++)
-            b[i] = (uint8_t)rand();
-    out[0] = '\0';
+    if (getentropy(b, nbytes) != 0) {
+        int err = errno;
+
+        LOG_ERR(IMS, "IMS: no system entropy (getentropy: %s): no REGISTER sent",
+                strerror(err));
+        return -1;
+    }
     for (i = 0; i < nbytes && i * 2 + 2 < out_sz; i++)
         snprintf(out + i * 2, out_sz - i * 2, "%02x", b[i]);
+    return 0;
 }
 
 static int hex_nibble(char c)
@@ -144,17 +154,24 @@ static void enter_backoff(struct ims_registration *reg, uint64_t now_ms)
     forget_public_ids(reg);
 }
 
-static void new_binding(struct ims_registration *reg)
+/* Returns -1, with no Call-ID and no From tag, when entropy fails. */
+static int new_binding(struct ims_registration *reg)
 {
     char rnd[33];
 
-    random_hex(rnd, sizeof(rnd), 12);
+    reg->call_id[0] = '\0';
+    reg->from_tag[0] = '\0';
+    if (random_hex(rnd, sizeof(rnd), 12) != 0 ||
+        random_hex(reg->from_tag, sizeof(reg->from_tag), 6) != 0) {
+        reg->from_tag[0] = '\0';
+        return -1;
+    }
     snprintf(reg->call_id, sizeof(reg->call_id), "%s@virtuallte", rnd);
-    random_hex(reg->from_tag, sizeof(reg->from_tag), 6);
     reg->cseq = 0;
     reg->have_challenge = false;
     reg->nc = 0;
     reg->auth_rounds = 0;
+    return 0;
 }
 
 /* ------------------------------------------------------------------------ */
@@ -405,7 +422,6 @@ enum ims_reg_event ims_reg_start(struct ims_registration *reg,
                                  uint16_t local_port,
                                  uint64_t now_ms)
 {
-    (void)now_ms;
     memcpy(reg->local_ip, local_ip, 4);
     reg->local_port = local_port;
     snprintf(reg->contact, sizeof(reg->contact),
@@ -413,7 +429,11 @@ enum ims_reg_event ims_reg_start(struct ims_registration *reg,
              reg->id.contact_user,
              local_ip[0], local_ip[1], local_ip[2], local_ip[3], local_port,
              reg->id.mmtel ? k_mmtel_tag : "");
-    new_binding(reg);
+    if (new_binding(reg) != 0) {
+        /* Nothing goes out; the attempt is retried at the backoff deadline. */
+        enter_backoff(reg, now_ms);
+        return IMS_REG_EV_FAILED;
+    }
     reg->n_service_routes = 0;
     forget_public_ids(reg);
     reg->requested_expires = IMS_REG_DEFAULT_EXPIRES;
@@ -482,9 +502,11 @@ static int build_authorization(struct ims_registration *reg, char *out,
     password = (const char *)res;
     password_len = sizeof(res);
 
+    /* RFC 2617 §3.2.2: a cnonce only with qop. */
+    if (c->qop_auth && random_hex(cnonce, sizeof(cnonce), 8) != 0)
+        return -1;
     reg->nc++;
     snprintf(nc, sizeof(nc), "%08x", reg->nc);
-    random_hex(cnonce, sizeof(cnonce), 8);
     if (ims_digest_md5_response(response, reg->id.impi, c->realm,
                                 (const uint8_t *)password, password_len,
                                 "REGISTER", uri, c->nonce,
@@ -637,7 +659,10 @@ enum ims_reg_event ims_reg_tick(struct ims_registration *reg, uint64_t now_ms)
         unsigned failures = reg->failures;
         enum ims_reg_event ev = ims_reg_start(reg, reg->local_ip,
                                               reg->local_port, now_ms);
-        reg->failures = failures;
+        /* A retry that failed again (no entropy) keeps its count, so the
+         * backoff keeps growing. */
+        if (ev != IMS_REG_EV_FAILED)
+            reg->failures = failures;
         return ev;
     }
     return IMS_REG_EV_NONE;

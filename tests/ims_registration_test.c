@@ -1,14 +1,74 @@
 /* Registration state machine, without PJSIP. */
 
 #include <assert.h>
+#include <errno.h>
+#include <stdbool.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "../src/ims_service/ims_registration.h"
 #include "../src/ims_service/ims_sms.h"
 #include "../src/common/sms_address.h"
+#include "../src/ue_engine/ue_nas_security.h"
 
 static const uint8_t IP[4] = {10, 60, 0, 2};
+
+/* ------------------------------------------------------------------------ */
+/* entropy seam                                                              */
+/* ------------------------------------------------------------------------ */
+
+/* The test binary defines getentropy() and rand(); being linked with
+ * ims_registration.o, these definitions win over the C library's. The
+ * entropy tests only run once probe_entropy_seam() has shown that the
+ * module's draws go through the fake (a sanitizer runtime or a fortified
+ * build could route them elsewhere): otherwise they SKIP visibly. */
+static bool g_entropy_fail;        /* every draw fails */
+static unsigned g_entropy_fail_at; /* only draw number N fails (1-based) */
+static unsigned g_entropy_calls;
+static unsigned g_rand_calls;
+static uint8_t g_entropy_ctr;
+
+int getentropy(void *buf, size_t n)
+{
+    uint8_t *b = buf;
+    size_t i;
+
+    g_entropy_calls++;
+    if (g_entropy_fail ||
+        (g_entropy_fail_at && g_entropy_calls == g_entropy_fail_at)) {
+        errno = EIO;
+        return -1;
+    }
+    for (i = 0; i < n; i++)
+        b[i] = g_entropy_ctr++;
+    return 0;
+}
+
+#if defined(__GLIBC__)
+/* _FORTIFY_SOURCE turns a fixed-size getentropy() into this. */
+int __getentropy_chk(void *buf, size_t n, size_t buflen);
+int __getentropy_chk(void *buf, size_t n, size_t buflen)
+{
+    if (n > buflen)
+        abort();
+    return getentropy(buf, n);
+}
+#endif
+
+int rand(void)
+{
+    g_rand_calls++;
+    return 4;
+}
+
+static void entropy_reset(void)
+{
+    g_entropy_fail = false;
+    g_entropy_fail_at = 0;
+    g_entropy_calls = 0;
+    g_rand_calls = 0;
+}
 
 static struct ims_reg_identity identity(void)
 {
@@ -533,6 +593,223 @@ static void test_sms_addressing(void)
     }
 }
 
+/* ------------------------------------------------------------------------ */
+/* entropy failure (D11)                                                     */
+/* ------------------------------------------------------------------------ */
+
+/* base64(RAND || SQN^AK || AMF || MAC-A) for the identity() keys (TS 35.208
+ * test set 1): a challenge the UE accepts. */
+static void make_nonce(char *out)
+{
+    static const char t[] =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    static const uint8_t k[16] = {0x46,0x5b,0x5c,0xe8,0xb1,0x99,0xb4,0x9f,
+                                  0xaa,0x5f,0x0a,0x2e,0xe2,0x38,0xa6,0xbc};
+    static const uint8_t opc[16] = {0xcd,0x63,0xcb,0x71,0x95,0x4a,0x9f,0x4e,
+                                    0x48,0xa5,0x99,0x4e,0x37,0xa0,0x2b,0xaf};
+    static const uint8_t rnd[16] = {0x23,0x55,0x3c,0xbe,0x96,0x37,0xa8,0x9d,
+                                    0x21,0x8a,0xe6,0x4d,0xae,0x47,0xbf,0x35};
+    static const uint8_t sqn[6] = {0xff,0x9b,0xb4,0xd0,0xb6,0x07};
+    static const uint8_t amf[2] = {0xb9,0xb9};
+    struct ue_milenage_result r;
+    uint8_t raw[33];
+    size_t o = 0, i;
+
+    assert(ue_milenage_compute(opc, k, rnd, sqn, amf, &r) == 0);
+    memcpy(raw, rnd, 16);
+    for (i = 0; i < 6; i++)
+        raw[16 + i] = sqn[i] ^ r.ak[i];
+    memcpy(raw + 22, amf, 2);
+    memcpy(raw + 24, r.mac_a, 8);
+    raw[32] = 0;
+    for (i = 0; i < 32; i += 3) {
+        uint32_t v = (uint32_t)raw[i] << 16 | (uint32_t)raw[i + 1] << 8 |
+                     (i + 2 < 32 ? raw[i + 2] : 0);
+        out[o++] = t[v >> 18];
+        out[o++] = t[(v >> 12) & 63];
+        out[o++] = i + 1 < 32 ? t[(v >> 6) & 63] : '=';
+        out[o++] = i + 2 < 32 ? t[v & 63] : '=';
+    }
+    out[o] = '\0';
+}
+
+static struct ims_reg_response challenge(bool qop_auth)
+{
+    struct ims_reg_response r = response(401, 0);
+
+    r.has_challenge = true;
+    snprintf(r.challenge.realm, sizeof(r.challenge.realm), "ims.test");
+    snprintf(r.challenge.algorithm, sizeof(r.challenge.algorithm), "AKAv1-MD5");
+    make_nonce(r.challenge.nonce);
+    r.challenge.qop_auth = qop_auth;
+    return r;
+}
+
+/* The module's draws reach the fake getentropy(). */
+static bool probe_entropy_seam(void)
+{
+    struct ims_reg_identity id = identity();
+    struct ims_registration reg;
+
+    entropy_reset();
+    ims_reg_init(&reg, &id);
+    (void)ims_reg_start(&reg, IP, 5062, 0);
+    return g_entropy_calls > 0;
+}
+
+/* What goes on the wire, for the record. */
+static void show_wire(const char *what, struct ims_registration *reg)
+{
+    struct ims_reg_request req;
+    const char *cn;
+
+    if (ims_reg_build_request(reg, &req) != 0) {
+        printf("  %s: no REGISTER built\n", what);
+        return;
+    }
+    cn = strstr(req.authorization, "cnonce=");
+    printf("  %s: Call-ID=%s From-tag=%s %.*s (rand() calls %u)\n", what,
+           req.req.call_id, req.req.from_tag, cn ? 26 : 9,
+           cn ? cn : "no cnonce", g_rand_calls);
+}
+
+static void test_no_entropy_fails_explicitly(void)
+{
+    struct ims_reg_identity id = identity();
+    struct ims_registration reg;
+    enum ims_reg_event ev;
+
+    entropy_reset();
+    ims_reg_init(&reg, &id);
+    g_entropy_fail = true;
+    ev = ims_reg_start(&reg, IP, 5062, 1000);
+    printf("  no entropy: ims_reg_start=%d state=%d retry_at=%llu call_id='%s' "
+           "from_tag='%s' rand() calls %u\n", (int)ev, (int)reg.state,
+           (unsigned long long)reg.retry_at_ms, reg.call_id, reg.from_tag,
+           g_rand_calls);
+    if (ev == IMS_REG_EV_SEND)
+        show_wire("no entropy", &reg);
+    assert(ev == IMS_REG_EV_FAILED);
+    assert(reg.state == IMS_REG_BACKOFF);
+    assert(reg.retry_at_ms > 1000);
+    assert(reg.call_id[0] == '\0' && reg.from_tag[0] == '\0');
+    assert(g_rand_calls == 0);
+    assert(!ims_reg_is_registered(&reg));
+}
+
+/* F14(b): the Call-ID drawn, the From tag not: no half binding is kept. */
+static void test_no_entropy_no_half_binding(void)
+{
+    struct ims_reg_identity id = identity();
+    struct ims_registration reg;
+
+    entropy_reset();
+    ims_reg_init(&reg, &id);
+    g_entropy_fail_at = 2;
+    assert(ims_reg_start(&reg, IP, 5062, 1000) == IMS_REG_EV_FAILED);
+    assert(g_entropy_calls == 2);
+    assert(reg.call_id[0] == '\0' && reg.from_tag[0] == '\0');
+    assert(g_rand_calls == 0);
+}
+
+static void test_backoff_retry_recovers(void)
+{
+    struct ims_reg_identity id = identity();
+    struct ims_registration reg;
+    struct ims_reg_request req;
+    uint64_t at;
+
+    entropy_reset();
+    ims_reg_init(&reg, &id);
+    g_entropy_fail = true;
+    assert(ims_reg_start(&reg, IP, 5062, 1000) == IMS_REG_EV_FAILED);
+    assert(ims_reg_next_deadline(&reg, &at) && at == reg.retry_at_ms);
+
+    g_entropy_fail = false;
+    assert(ims_reg_tick(&reg, reg.retry_at_ms - 1) == IMS_REG_EV_NONE);
+    assert(ims_reg_tick(&reg, reg.retry_at_ms) == IMS_REG_EV_SEND);
+    assert(reg.state == IMS_REG_REGISTERING && reg.call_id[0] && reg.from_tag[0]);
+    assert(ims_reg_build_request(&reg, &req) == 0);
+    assert(req.req.call_id[0] && req.req.from_tag[0] && req.req.cseq == 1);
+    assert(g_rand_calls == 0);
+}
+
+/* F14(a): the retry path keeps counting, so the backoff grows against a
+ * source that stays broken. */
+static void test_backoff_grows_without_entropy(void)
+{
+    struct ims_reg_identity id = identity();
+    struct ims_registration reg;
+
+    entropy_reset();
+    ims_reg_init(&reg, &id);
+    g_entropy_fail = true;
+    assert(ims_reg_start(&reg, IP, 5062, 1000) == IMS_REG_EV_FAILED);
+    assert(reg.failures == 1 && reg.retry_at_ms == 1000 + 5000);
+    assert(ims_reg_tick(&reg, 6000) == IMS_REG_EV_FAILED);
+    assert(reg.state == IMS_REG_BACKOFF);
+    assert(reg.failures == 2 && reg.retry_at_ms == 6000 + 10000);
+    assert(ims_reg_tick(&reg, 16000) == IMS_REG_EV_FAILED);
+    assert(reg.failures == 3 && reg.retry_at_ms == 16000 + 20000);
+
+    g_entropy_fail = false;
+    assert(ims_reg_tick(&reg, 36000) == IMS_REG_EV_SEND);
+    assert(g_rand_calls == 0);
+}
+
+static void test_no_entropy_no_cnonce(void)
+{
+    struct ims_reg_identity id = identity();
+    struct ims_registration reg;
+    struct ims_reg_request req;
+    struct ims_reg_response r = challenge(true);
+    struct ims_reg_response none = response(0, 0);
+
+    entropy_reset();
+    ims_reg_init(&reg, &id);
+    assert(ims_reg_start(&reg, IP, 5062, 0) == IMS_REG_EV_SEND);
+    assert(ims_reg_build_request(&reg, &req) == 0);
+
+    /* Control: with entropy, the challenge is answered with a cnonce. */
+    assert(ims_reg_on_response(&reg, &r, 0) == IMS_REG_EV_SEND);
+    assert(ims_reg_build_request(&reg, &req) == 0);
+    assert(strstr(req.authorization, "qop=auth") &&
+           strstr(req.authorization, "cnonce=\""));
+
+    /* Without: no Authorization, no REGISTER. */
+    assert(ims_reg_on_response(&reg, &r, 0) == IMS_REG_EV_SEND);
+    g_entropy_fail = true;
+    g_entropy_calls = 0;
+    show_wire("no entropy, qop=auth", &reg);
+    assert(g_entropy_calls == 1);
+    assert(ims_reg_build_request(&reg, &req) == -1);
+    assert(g_rand_calls == 0);
+
+    /* The service reports the unsent request as unanswered: backoff. */
+    assert(ims_reg_on_response(&reg, &none, 0) == IMS_REG_EV_FAILED);
+    assert(reg.state == IMS_REG_BACKOFF);
+}
+
+/* F14(c): a challenge without qop takes no cnonce, so draws nothing. */
+static void test_no_qop_draws_no_cnonce(void)
+{
+    struct ims_reg_identity id = identity();
+    struct ims_registration reg;
+    struct ims_reg_request req;
+    struct ims_reg_response r = challenge(false);
+
+    entropy_reset();
+    ims_reg_init(&reg, &id);
+    assert(ims_reg_start(&reg, IP, 5062, 0) == IMS_REG_EV_SEND);
+    assert(ims_reg_on_response(&reg, &r, 0) == IMS_REG_EV_SEND);
+    g_entropy_fail = true;
+    g_entropy_calls = 0;
+    assert(ims_reg_build_request(&reg, &req) == 0);
+    assert(g_entropy_calls == 0 && g_rand_calls == 0);
+    assert(!strstr(req.authorization, "cnonce") &&
+           !strstr(req.authorization, "qop"));
+}
+
 int main(void)
 {
     test_home_domain();
@@ -545,6 +822,18 @@ int main(void)
     test_challenge_loop_and_mac();
     test_deregistration();
     test_sms_addressing();
+    if (probe_entropy_seam()) {
+        test_no_entropy_fails_explicitly();
+        test_no_entropy_no_half_binding();
+        test_backoff_retry_recovers();
+        test_backoff_grows_without_entropy();
+        test_no_entropy_no_cnonce();
+        test_no_qop_draws_no_cnonce();
+    } else {
+        printf("ims_registration_test: SKIP entropy tests "
+               "(getentropy seam not live)\n");
+    }
+    entropy_reset();
     printf("ims_registration_test: OK\n");
     return 0;
 }
