@@ -8,6 +8,11 @@
  * Encapsulation (RFC 4303 transport mode, RFC 4106 AES-GCM): the layout, the
  * IV / sequence number, an independent AES-GCM recomputation, the refusals
  * (each leaving the sequence number unconsumed) and the counters.
+ *
+ * Decapsulation (RFC 4303 3.4): packets built by a P-CSCF peer straight on
+ * the AES-GCM facade; the anti-replay window (RFC 4303 3.4.3), moved only by
+ * an authentic packet; the trailer, inner packet and port checks; the
+ * refusals, each leaving no plaintext in out; and the crypto lines.
  */
 #include <assert.h>
 #include <fcntl.h>
@@ -1014,6 +1019,638 @@ static void test_init_ops_and_strerror(void)
     assert(strcmp(ims_esp_strerror(1), "unknown") == 0);
 }
 
+/* --- decapsulation ------------------------------------------------------ */
+
+#define SPI_PS_UC  1000001u                     /* IN_PS_UC: port_ps 6101 -> port_uc 5100 */
+#define SPI_PC_US  1000002u                     /* IN_PC_US: port_pc 6100 -> port_us 5101 */
+
+/* The inner packet the UE should get: P-CSCF -> UE over IPv4. */
+static size_t inner_v4(uint8_t *b, size_t cap, uint16_t sp, uint16_t dp,
+                       const void *pl, size_t n)
+{
+    int len = ims_ip_build_udp_ipv4(b, cap, PCSCF_V4, UE_V4, sp, dp, pl, n);
+
+    assert(len > 0);
+    return (size_t)len;
+}
+
+/* The same over IPv6: fd00::1 -> fd00::2. */
+static size_t inner_v6(uint8_t *b, size_t cap, uint16_t sp, uint16_t dp,
+                       const void *pl, size_t n)
+{
+    size_t len = build_v6(b, cap, sp, dp, pl, n, 17);
+
+    b[23] = 1;
+    b[39] = 2;
+    return len;
+}
+
+static size_t ip_hdr_len(const uint8_t *ip)
+{
+    return (ip[0] >> 4) == 4 ? (size_t)(ip[0] & 0x0F) * 4 : 40;
+}
+
+/* The ESP plaintext the P-CSCF builds: UDP | 01 02 .. | pad length | nh. */
+static size_t peer_pt(const uint8_t *udp, size_t udp_len, uint8_t nh, uint8_t *pt)
+{
+    size_t pad = (4 - (udp_len + 2) % 4) % 4;
+
+    memcpy(pt, udp, udp_len);
+    for (size_t i = 0; i < pad; i++)
+        pt[udp_len + i] = (uint8_t)(i + 1);
+    pt[udp_len + pad] = (uint8_t)pad;
+    pt[udp_len + pad + 1] = nh;
+    return udp_len + pad + 2;
+}
+
+/*
+ * The P-CSCF side, written straight on the AES-GCM facade (RFC 4106, RFC 4303
+ * transport mode): the IP header hdr_src[0..hlen) with protocol / next
+ * header 50 and the new length, then SPI | Seq | IV = Seq | sealed pt | ICV.
+ * flip_tag flips one ICV bit. Returns the packet length.
+ */
+static size_t peer_seal(const uint8_t *hdr_src, size_t hlen, uint32_t spi,
+                        const char *salt_hex, uint32_t seq, const uint8_t *pt,
+                        size_t pt_len, int flip_tag, uint8_t *out)
+{
+    uint8_t nonce[12], *esp = out + hlen;
+    size_t esp_len = 8 + 8 + pt_len + 16, total = hlen + esp_len;
+
+    memcpy(out, hdr_src, hlen);
+    if ((out[0] >> 4) == 4) {
+        out[9] = 50;
+        put16(out + 2, (uint16_t)total);
+        v4_fix_csum(out);
+    } else {
+        out[6] = 50;
+        put16(out + 4, (uint16_t)esp_len);
+    }
+    esp[0] = (uint8_t)(spi >> 24); esp[1] = (uint8_t)(spi >> 16);
+    esp[2] = (uint8_t)(spi >> 8); esp[3] = (uint8_t)spi;
+    esp[4] = (uint8_t)(seq >> 24); esp[5] = (uint8_t)(seq >> 16);
+    esp[6] = (uint8_t)(seq >> 8); esp[7] = (uint8_t)seq;
+    memset(esp + 8, 0, 4);
+    memcpy(esp + 12, esp + 4, 4);
+    unhex(salt_hex, nonce, 4);
+    memcpy(nonce + 4, esp + 8, 8);
+    assert(vlte_crypto_aes128_gcm_seal(ck_im, nonce, esp, 8, pt, pt_len, esp + 16,
+                                       esp + 16 + pt_len) == 0);
+    if (flip_tag)
+        esp[16 + pt_len + 3] ^= 0x10;
+    return total;
+}
+
+/* The ESP packet of an inner IP/UDP packet, with a standard trailer. */
+static size_t peer_esp(const uint8_t *inner, size_t inner_len, uint32_t spi,
+                       const char *salt_hex, uint32_t seq, uint8_t *out)
+{
+    uint8_t pt[2048];
+    size_t h = ip_hdr_len(inner), n;
+
+    assert(inner_len - h + 5 <= sizeof(pt));
+    n = peer_pt(inner + h, inner_len - h, 17, pt);
+    return peer_seal(inner, h, spi, salt_hex, seq, pt, n, 0, out);
+}
+
+/* The SIP packet 6101 -> 5100 on IN_PS_UC with sequence number seq. */
+static size_t peer_sip(uint32_t seq, uint8_t *out)
+{
+    uint8_t in[128];
+    size_t n = inner_v4(in, sizeof(in), 6101, 5100, SIP_PAYLOAD, SIP_LEN);
+
+    return peer_esp(in, n, SPI_PS_UC, V_SALT_PS_UC, seq, out);
+}
+
+static int decap(struct ims_esp *e, const uint8_t *ip, size_t ip_len, uint64_t now)
+{
+    uint8_t out[256];
+    size_t out_len = 12345;
+    int rc = ims_esp_decap(e, ip, ip_len, out, sizeof(out), &out_len, now);
+
+    assert(rc == IMS_ESP_OK ? out_len > 0 : out_len == 0);
+    return rc;
+}
+
+static int decap_seq(struct ims_esp *e, uint32_t seq)
+{
+    uint8_t esp[256];
+
+    return decap(e, esp, peer_sip(seq, esp), 2000);
+}
+
+/* True when the SIP text is nowhere in b[0..n). */
+static int no_payload(const uint8_t *b, size_t n)
+{
+    for (size_t i = 0; i + 8 <= n; i++)
+        if (memcmp(b + i, "REGISTER", 8) == 0)
+            return 0;
+    return 1;
+}
+
+static void test_decap_ipv4_roundtrip(void)
+{
+    struct ims_esp e;
+    uint8_t in[128], esp[256], out[256];
+    size_t in_len, esp_len, out_len = 0;
+    struct ims_udp_packet u;
+    const struct ims_esp_sa *sa;
+
+    install_1(&e);
+    in_len = inner_v4(in, sizeof(in), 6101, 5100, SIP_PAYLOAD, SIP_LEN);
+    esp_len = peer_esp(in, in_len, SPI_PS_UC, V_SALT_PS_UC, 1, esp);
+    assert(esp_len == V4_OUT_LEN);
+
+    assert(ims_esp_decap(&e, esp, esp_len, out, sizeof(out), &out_len, 2000) == IMS_ESP_OK);
+    assert(out_len == in_len);
+    assert(memcmp(out, in, in_len) == 0);       /* proto 17, length and checksum back */
+    assert(v4_csum_ok(out));
+    assert(ims_ip_parse_udp_ipv4(out, out_len, &u) == 0);
+    assert(u.src_port == 6101 && u.dst_port == 5100);
+    assert(u.payload_len == SIP_LEN && memcmp(u.payload, SIP_PAYLOAD, SIP_LEN) == 0);
+
+    sa = ims_esp_sa_get(&e, IMS_ESP_IN_PS_UC);
+    assert(sa->c.packets == 1 && sa->c.bytes == UDP_LEN);
+    assert(sa->seq == 1 && sa->replay_bitmap == 1);
+    assert(e.sa[IMS_ESP_IN_PC_US].c.packets == 0);
+
+    /* The other inbound SA: 6100 -> 5101 under SPI 1000002. */
+    in_len = inner_v4(in, sizeof(in), 6100, 5101, SIP_PAYLOAD, SIP_LEN);
+    esp_len = peer_esp(in, in_len, SPI_PC_US, V_SALT_PC_US, 1, esp);
+    assert(ims_esp_decap(&e, esp, esp_len, out, sizeof(out), &out_len, 2000) == IMS_ESP_OK);
+    assert(out_len == in_len && memcmp(out, in, in_len) == 0);
+    assert(e.sa[IMS_ESP_IN_PC_US].c.packets == 1);
+    ims_esp_destroy(&e);
+}
+
+static void test_decap_ipv6_roundtrip(void)
+{
+    struct ims_esp e;
+    uint8_t in[128], esp[256], out[256];
+    size_t in_len, esp_len, out_len = 0;
+
+    install_1(&e);
+    in_len = inner_v6(in, sizeof(in), 6101, 5100, SIP_PAYLOAD, SIP_LEN);
+    esp_len = peer_esp(in, in_len, SPI_PS_UC, V_SALT_PS_UC, 1, esp);
+    assert(esp_len == V6_OUT_LEN && esp[6] == 50);
+
+    assert(ims_esp_decap(&e, esp, esp_len, out, sizeof(out), &out_len, 2000) == IMS_ESP_OK);
+    assert(out_len == in_len);
+    assert(memcmp(out, in, in_len) == 0);       /* next header 17, payload length */
+    assert(out[6] == 17 && be16(out + 4) == UDP_LEN);
+    assert(be16(out + 40) == 6101 && be16(out + 42) == 5100);
+    assert(memcmp(out + 48, SIP_PAYLOAD, SIP_LEN) == 0);
+    assert(e.sa[IMS_ESP_IN_PS_UC].c.packets == 1);
+    assert(e.sa[IMS_ESP_IN_PS_UC].c.bytes == UDP_LEN);
+    ims_esp_destroy(&e);
+}
+
+/* Padding lengths 0..3 (UDP payload lengths 2..5). */
+static void test_decap_padding_lengths(void)
+{
+    struct ims_esp e;
+    uint8_t in[128], esp[256], out[256];
+    size_t in_len, out_len;
+
+    install_1(&e);
+    for (uint32_t plen = 2; plen <= 5; plen++) {
+        in_len = inner_v4(in, sizeof(in), 6101, 5100, "ABCDE", plen);
+        out_len = 0;
+        assert(ims_esp_decap(&e, esp, peer_esp(in, in_len, SPI_PS_UC, V_SALT_PS_UC, plen, esp),
+                             out, sizeof(out), &out_len, 2000) == IMS_ESP_OK);
+        assert(out_len == in_len && memcmp(out, in, in_len) == 0);
+    }
+    ims_esp_destroy(&e);
+}
+
+static void test_decap_replay(void)
+{
+    struct ims_esp e;
+    uint8_t esp[256];
+    size_t n;
+
+    install_1(&e);
+    n = peer_sip(1, esp);
+    assert(decap(&e, esp, n, 2000) == IMS_ESP_OK);
+    assert(decap(&e, esp, n, 2000) == IMS_ESP_E_REPLAY);
+    assert(e.sa[IMS_ESP_IN_PS_UC].c.replay == 1);
+    assert(e.sa[IMS_ESP_IN_PS_UC].c.packets == 1);
+    ims_esp_destroy(&e);
+}
+
+/* The window moves only for an authentic packet: a forged high sequence
+ * number fails the ICV check before it could advance the window. */
+static void test_forged_high_seq_does_not_move_window(void)
+{
+    struct ims_esp e;
+    uint8_t in[128], esp[256], pt[128];
+    size_t in_len, n;
+
+    install_1(&e);
+    for (uint32_t s = 1; s <= 3; s++)
+        assert(decap_seq(&e, s) == IMS_ESP_OK);
+    in_len = inner_v4(in, sizeof(in), 6101, 5100, SIP_PAYLOAD, SIP_LEN);
+    n = peer_pt(in + 20, in_len - 20, 17, pt);
+    n = peer_seal(in, 20, SPI_PS_UC, V_SALT_PS_UC, 1000, pt, n, 1, esp);
+    assert(decap(&e, esp, n, 2000) == IMS_ESP_E_ICV);
+    assert(e.sa[IMS_ESP_IN_PS_UC].c.icv_fail == 1);
+    assert(e.sa[IMS_ESP_IN_PS_UC].seq == 3 && e.sa[IMS_ESP_IN_PS_UC].replay_bitmap == 7);
+    assert(decap_seq(&e, 4) == IMS_ESP_OK);
+    assert(e.sa[IMS_ESP_IN_PS_UC].seq == 4);
+    assert(e.sa[IMS_ESP_IN_PS_UC].c.packets == 4);
+    ims_esp_destroy(&e);
+}
+
+static void test_seq_zero_rejected(void)
+{
+    struct ims_esp e;
+
+    install_1(&e);
+    assert(decap_seq(&e, 0) == IMS_ESP_E_MALFORMED);
+    assert(e.sa[IMS_ESP_IN_PS_UC].c.malformed == 1);
+    assert(e.g.malformed == 0);
+    assert(e.sa[IMS_ESP_IN_PS_UC].seq == 0 && e.sa[IMS_ESP_IN_PS_UC].replay_bitmap == 0);
+    ims_esp_destroy(&e);
+}
+
+static void test_below_window_rejected(void)
+{
+    struct ims_esp e;
+
+    install_1(&e);
+    assert(decap_seq(&e, 100) == IMS_ESP_OK);
+    assert(decap_seq(&e, 36) == IMS_ESP_E_REPLAY);      /* 36 + 64 <= 100 */
+    assert(decap_seq(&e, 37) == IMS_ESP_OK);            /* the window's last slot */
+    assert(decap_seq(&e, 37) == IMS_ESP_E_REPLAY);
+    assert(e.sa[IMS_ESP_IN_PS_UC].c.replay == 2);
+    assert(e.sa[IMS_ESP_IN_PS_UC].seq == 100);
+    /* A jump past the window clears it. */
+    assert(decap_seq(&e, 100 + 64 + 10) == IMS_ESP_OK);
+    assert(e.sa[IMS_ESP_IN_PS_UC].replay_bitmap == 1);
+    assert(decap_seq(&e, 100 + 11) == IMS_ESP_OK);
+    assert(decap_seq(&e, 100 + 10) == IMS_ESP_E_REPLAY);
+    ims_esp_destroy(&e);
+}
+
+/* The window's edges: a jump of exactly the window size clears it, and the
+ * arithmetic holds at the top of the sequence space. */
+static void test_window_edges(void)
+{
+    struct ims_esp e;
+
+    install_1(&e);
+    assert(decap_seq(&e, 1) == IMS_ESP_OK);
+    assert(decap_seq(&e, 1 + 64) == IMS_ESP_OK);
+    assert(e.sa[IMS_ESP_IN_PS_UC].replay_bitmap == 1);
+    assert(decap_seq(&e, 1) == IMS_ESP_E_REPLAY);
+
+    e.sa[IMS_ESP_IN_PS_UC].seq = UINT32_MAX - 1;
+    e.sa[IMS_ESP_IN_PS_UC].replay_bitmap = 1;
+    assert(decap_seq(&e, UINT32_MAX) == IMS_ESP_OK);
+    assert(e.sa[IMS_ESP_IN_PS_UC].seq == UINT32_MAX);
+    assert(e.sa[IMS_ESP_IN_PS_UC].replay_bitmap == 3);
+    assert(decap_seq(&e, UINT32_MAX) == IMS_ESP_E_REPLAY);
+    assert(decap_seq(&e, UINT32_MAX - 65) == IMS_ESP_E_REPLAY);
+    assert(decap_seq(&e, UINT32_MAX - 63) == IMS_ESP_OK);
+    ims_esp_destroy(&e);
+}
+
+static void test_out_of_order_inside_window(void)
+{
+    struct ims_esp e;
+
+    install_1(&e);
+    assert(decap_seq(&e, 5) == IMS_ESP_OK);
+    assert(decap_seq(&e, 3) == IMS_ESP_OK);
+    assert(decap_seq(&e, 4) == IMS_ESP_OK);
+    assert(decap_seq(&e, 3) == IMS_ESP_E_REPLAY);
+    assert(e.sa[IMS_ESP_IN_PS_UC].seq == 5);
+    assert(e.sa[IMS_ESP_IN_PS_UC].replay_bitmap == 7);
+    assert(e.sa[IMS_ESP_IN_PS_UC].c.packets == 3 && e.sa[IMS_ESP_IN_PS_UC].c.replay == 1);
+    ims_esp_destroy(&e);
+}
+
+/* Only the inbound SPIs (the ones the UE chose) are looked up. */
+static void test_unknown_spi(void)
+{
+    struct ims_esp e;
+    uint8_t in[128], esp[256];
+    size_t n;
+
+    install_1(&e);
+    n = inner_v4(in, sizeof(in), 6101, 5100, SIP_PAYLOAD, SIP_LEN);
+    n = peer_esp(in, n, 2000002, V_SALT_PS_UC, 1, esp);
+    assert(decap(&e, esp, n, 2000) == IMS_ESP_E_UNKNOWN_SPI);
+    assert(e.g.unknown_spi == 1);
+    for (int s = 0; s < IMS_ESP_NSLOT; s++)
+        assert(e.sa[s].c.icv_fail == 0 && e.sa[s].c.packets == 0);
+    ims_esp_destroy(&e);
+}
+
+/* An inactive (here destroyed) set has SPI 0 in every slot: nothing
+ * matches, SPI 0 included. */
+static void test_decap_not_active(void)
+{
+    struct ims_esp e;
+    uint8_t in[128], esp[256];
+    size_t n;
+
+    install_1(&e);
+    ims_esp_destroy(&e);
+    assert(decap_seq(&e, 1) == IMS_ESP_E_NOT_ACTIVE);
+    n = inner_v4(in, sizeof(in), 6101, 5100, SIP_PAYLOAD, SIP_LEN);
+    n = peer_esp(in, n, 0, V_SALT_PS_UC, 1, esp);
+    assert(decap(&e, esp, n, 2000) == IMS_ESP_E_NOT_ACTIVE);
+    assert(e.g.not_active == 2 && e.g.unknown_spi == 0);
+    ims_esp_destroy(&e);
+}
+
+/*
+ * Authentic packets whose trailer is wrong. The ICV verified, so the
+ * sequence number is consumed (RFC 4303 3.4.3): sent again, it is a replay.
+ */
+static void test_bad_padding_and_nh(void)
+{
+    struct ims_esp e;
+    uint8_t in[128], esp[256], pt[128];
+    size_t in_len, n;
+
+    install_1(&e);
+    /* 35 bytes of UDP | 01 02 04 | 3 | 17 */
+    in_len = inner_v4(in, sizeof(in), 6101, 5100, SIP_PAYLOAD, SIP_LEN - 1);
+    memcpy(pt, in + 20, in_len - 20);
+    n = in_len - 20;
+    pt[n++] = 1; pt[n++] = 2; pt[n++] = 4; pt[n++] = 3; pt[n++] = 17;
+    n = peer_seal(in, 20, SPI_PS_UC, V_SALT_PS_UC, 1, pt, n, 0, esp);
+    assert(decap(&e, esp, n, 2000) == IMS_ESP_E_PAD);
+    assert(e.sa[IMS_ESP_IN_PS_UC].c.pad_err == 1);
+    assert(decap(&e, esp, n, 2000) == IMS_ESP_E_REPLAY);
+    assert(e.sa[IMS_ESP_IN_PS_UC].c.replay == 1);
+
+    /* A pad length beyond the data. */
+    memcpy(pt, in + 20, in_len - 20);
+    n = in_len - 20;
+    pt[n++] = 1; pt[n++] = 2; pt[n++] = 3; pt[n++] = 200; pt[n++] = 17;
+    n = peer_seal(in, 20, SPI_PS_UC, V_SALT_PS_UC, 2, pt, n, 0, esp);
+    assert(decap(&e, esp, n, 2000) == IMS_ESP_E_PAD);
+    assert(e.sa[IMS_ESP_IN_PS_UC].c.pad_err == 2);
+
+    /* Good padding, next header 6. */
+    in_len = inner_v4(in, sizeof(in), 6101, 5100, SIP_PAYLOAD, SIP_LEN);
+    n = peer_pt(in + 20, in_len - 20, 6, pt);
+    n = peer_seal(in, 20, SPI_PS_UC, V_SALT_PS_UC, 3, pt, n, 0, esp);
+    assert(decap(&e, esp, n, 2000) == IMS_ESP_E_NH);
+    assert(e.sa[IMS_ESP_IN_PS_UC].c.nh_err == 1);
+    assert(decap(&e, esp, n, 2000) == IMS_ESP_E_REPLAY);
+
+    assert(e.sa[IMS_ESP_IN_PS_UC].c.packets == 0);
+    assert(e.sa[IMS_ESP_IN_PS_UC].seq == 3);
+    ims_esp_destroy(&e);
+}
+
+static void test_inner_ports_mismatch(void)
+{
+    struct ims_esp e;
+    uint8_t in[128], esp[256];
+    size_t n;
+
+    install_1(&e);
+    /* IN_PS_UC carries 6101 -> 5100 only. */
+    n = inner_v4(in, sizeof(in), 6101, 5101, SIP_PAYLOAD, SIP_LEN);
+    assert(decap(&e, esp, peer_esp(in, n, SPI_PS_UC, V_SALT_PS_UC, 1, esp), 2000) ==
+           IMS_ESP_E_PORTS);
+    n = inner_v4(in, sizeof(in), 6100, 5100, SIP_PAYLOAD, SIP_LEN);
+    assert(decap(&e, esp, peer_esp(in, n, SPI_PS_UC, V_SALT_PS_UC, 2, esp), 2000) ==
+           IMS_ESP_E_PORTS);
+    /* Reversed ports. */
+    n = inner_v4(in, sizeof(in), 5100, 6101, SIP_PAYLOAD, SIP_LEN);
+    assert(decap(&e, esp, peer_esp(in, n, SPI_PS_UC, V_SALT_PS_UC, 3, esp), 2000) ==
+           IMS_ESP_E_PORTS);
+    assert(e.sa[IMS_ESP_IN_PS_UC].c.port_mismatch == 3);
+    assert(e.sa[IMS_ESP_IN_PS_UC].c.packets == 0);
+    ims_esp_destroy(&e);
+}
+
+/* An authentic packet whose inner UDP length disagrees with the decrypted
+ * length: the rebuilt packet must pass the encap input rules. */
+static void test_inner_malformed(void)
+{
+    struct ims_esp e;
+    uint8_t in[128], esp[256];
+    size_t n;
+
+    install_1(&e);
+    n = inner_v4(in, sizeof(in), 6101, 5100, SIP_PAYLOAD, SIP_LEN);
+    put16(in + 24, UDP_LEN - 1);
+    assert(decap(&e, esp, peer_esp(in, n, SPI_PS_UC, V_SALT_PS_UC, 1, esp), 2000) ==
+           IMS_ESP_E_MALFORMED);
+    put16(in + 24, UDP_LEN + 1);
+    assert(decap(&e, esp, peer_esp(in, n, SPI_PS_UC, V_SALT_PS_UC, 2, esp), 2000) ==
+           IMS_ESP_E_MALFORMED);
+    assert(e.sa[IMS_ESP_IN_PS_UC].c.malformed == 2);
+    assert(e.g.malformed == 0);
+    assert(e.sa[IMS_ESP_IN_PS_UC].c.packets == 0);
+    ims_esp_destroy(&e);
+}
+
+/* Every buffer is exactly the packet's size, so ASan sees any read past it.
+ * The IP length field always equals the (short) length: the ESP minimum is
+ * what refuses. */
+static void test_truncated(void)
+{
+    static const size_t LEN[] = { 0, 20, 20 + 31, 20 + 8 + 8 + 16, 20 + 8 + 8 + 9 + 16 };
+    struct ims_esp e;
+    uint8_t good[256], out[256];
+    size_t good_len, out_len;
+    uint64_t m = 0;
+
+    install_1(&e);
+    good_len = peer_sip(1, good);
+    for (size_t i = 0; i < sizeof(LEN) / sizeof(LEN[0]); i++) {
+        size_t n = LEN[i];
+        uint8_t *ip = malloc(n ? n : 1);
+
+        assert(ip && n <= good_len);
+        memcpy(ip, good, n);
+        if (n >= 20) {
+            put16(ip + 2, (uint16_t)n);
+            v4_fix_csum(ip);
+        }
+        out_len = 12345;
+        assert(ims_esp_decap(&e, ip, n, out, sizeof(out), &out_len, 2000) ==
+               IMS_ESP_E_MALFORMED);
+        assert(out_len == 0 && e.g.malformed == ++m);
+        free(ip);
+    }
+    /* IPv6: the fixed header and 31 bytes. */
+    {
+        uint8_t in[128], *ip = malloc(40 + 31);
+        size_t n = inner_v6(in, sizeof(in), 6101, 5100, SIP_PAYLOAD, SIP_LEN);
+
+        n = peer_esp(in, n, SPI_PS_UC, V_SALT_PS_UC, 1, good);
+        assert(ip && n > 71);
+        memcpy(ip, good, 71);
+        put16(ip + 4, 31);
+        assert(decap(&e, ip, 71, 2000) == IMS_ESP_E_MALFORMED);
+        assert(e.g.malformed == ++m);
+        free(ip);
+    }
+    /* An authentic ESP packet too short for a UDP header and its trailer. */
+    {
+        uint8_t hdr[20], pt[9] = { 0x17, 0xD5, 0x13, 0xEC, 0, 9, 0, 0, 0 }, esp[128];
+        size_t n;
+
+        inner_v4(esp, sizeof(esp), 6101, 5100, SIP_PAYLOAD, 0);
+        memcpy(hdr, esp, 20);
+        n = peer_seal(hdr, 20, SPI_PS_UC, V_SALT_PS_UC, 1, pt, sizeof(pt), 0, esp);
+        assert(decap(&e, esp, n, 2000) == IMS_ESP_E_MALFORMED);
+        assert(e.g.malformed == ++m);
+    }
+    assert(e.sa[IMS_ESP_IN_PS_UC].c.malformed == 0);
+    assert(e.sa[IMS_ESP_IN_PS_UC].seq == 0);
+    ims_esp_destroy(&e);
+}
+
+/* The outer packet: one unfragmented IPv4 or IPv6 packet carrying ESP. */
+static void test_decap_outer_malformed(void)
+{
+    struct ims_esp e;
+    uint8_t good[256], ip[256], in[128];
+    size_t len, n;
+    uint64_t m = 0;
+
+    install_1(&e);
+    len = peer_sip(1, good);
+
+#define BROKEN(stmt, ip_len)                                                   \
+    do {                                                                       \
+        memcpy(ip, good, sizeof(good));                                        \
+        stmt;                                                                  \
+        v4_fix_csum(ip);                                                       \
+        assert(decap(&e, ip, (ip_len), 2000) == IMS_ESP_E_MALFORMED);          \
+        assert(e.g.malformed == ++m);                                          \
+    } while (0)
+
+    BROKEN(put16(ip + 6, 0x2000), len);                  /* MF set */
+    BROKEN(put16(ip + 6, 0x0010), len);                  /* fragment offset */
+    BROKEN(ip[0] = 0x44, len);                           /* IHL 4 */
+    BROKEN(ip[0] = 0x4F, len);                           /* IHL 15 */
+    BROKEN((void)0, len - 1);                            /* shorter than the total length */
+    BROKEN((void)0, len + 1);                            /* trailing byte */
+    BROKEN(ip[9] = 17, len);                             /* not ESP */
+    BROKEN(ip[0] = 0x55, len);                           /* version 5 */
+#undef BROKEN
+
+    n = inner_v6(in, sizeof(in), 6101, 5100, SIP_PAYLOAD, SIP_LEN);
+    len = peer_esp(in, n, SPI_PS_UC, V_SALT_PS_UC, 1, good);
+    memcpy(ip, good, len);
+    ip[6] = 0;                                          /* hop-by-hop before ESP */
+    assert(decap(&e, ip, len, 2000) == IMS_ESP_E_MALFORMED);
+    assert(e.g.malformed == ++m);
+    memcpy(ip, good, len);
+    assert(decap(&e, ip, len - 1, 2000) == IMS_ESP_E_MALFORMED);
+    assert(e.g.malformed == ++m);
+
+    for (int s = 0; s < IMS_ESP_NSLOT; s++)
+        assert(e.sa[s].c.malformed == 0 && e.sa[s].c.icv_fail == 0);
+    /* The good packet still goes through. */
+    assert(decap(&e, good, len, 2000) == IMS_ESP_OK);
+    ims_esp_destroy(&e);
+}
+
+static void test_decap_expired(void)
+{
+    struct ims_esp e;
+    uint8_t esp[256];
+
+    install_1(&e);                                      /* expires at 241000 */
+    assert(decap_seq(&e, 1) == IMS_ESP_OK);
+    assert(decap(&e, esp, peer_sip(2, esp), 241000) == IMS_ESP_E_EXPIRED);
+    assert(e.sa[IMS_ESP_IN_PS_UC].c.expired == 1);
+    assert(e.sa[IMS_ESP_IN_PS_UC].seq == 1);
+    assert(e.g.expired == 0);
+    ims_esp_destroy(&e);
+}
+
+/* Each refusal from the AEAD step on wipes all it wrote in out: the
+ * outer length minus the ESP header, IV and ICV. */
+static void test_decap_errors_leave_no_plaintext(void)
+{
+    struct ims_esp e;
+    uint8_t in[128], esp[256], out[256], pt[128];
+    size_t in_len, n, out_len;
+    int rc;
+
+    install_1(&e);
+#define EXPECT_WIPED(ip, ip_len, want)                                           \
+    do {                                                                         \
+        size_t l_ = (ip_len);                                                    \
+        memset(out, 0xA5, sizeof(out));                                          \
+        out_len = 12345;                                                         \
+        rc = ims_esp_decap(&e, (ip), l_, out, sizeof(out), &out_len, 2000);      \
+        assert(rc == (want) && out_len == 0);                                    \
+        assert(all_zero(out, l_ - 32));                                          \
+        assert(no_payload(out, sizeof(out)));                                    \
+    } while (0)
+
+    in_len = inner_v4(in, sizeof(in), 6101, 5100, SIP_PAYLOAD, SIP_LEN);
+    n = peer_pt(in + 20, in_len - 20, 17, pt);
+    pt[UDP_LEN] = 9;                                    /* padding 09 02 */
+    EXPECT_WIPED(esp, peer_seal(in, 20, SPI_PS_UC, V_SALT_PS_UC, 1, pt, n, 0, esp),
+                 IMS_ESP_E_PAD);
+    n = peer_pt(in + 20, in_len - 20, 4, pt);
+    EXPECT_WIPED(esp, peer_seal(in, 20, SPI_PS_UC, V_SALT_PS_UC, 2, pt, n, 0, esp),
+                 IMS_ESP_E_NH);
+    n = peer_pt(in + 20, in_len - 20, 17, pt);
+    EXPECT_WIPED(esp, peer_seal(in, 20, SPI_PS_UC, V_SALT_PS_UC, 3, pt, n, 1, esp),
+                 IMS_ESP_E_ICV);
+    in_len = inner_v4(in, sizeof(in), 6101, 5101, SIP_PAYLOAD, SIP_LEN);
+    EXPECT_WIPED(esp, peer_esp(in, in_len, SPI_PS_UC, V_SALT_PS_UC, 4, esp), IMS_ESP_E_PORTS);
+    in_len = inner_v4(in, sizeof(in), 6101, 5100, SIP_PAYLOAD, SIP_LEN);
+    put16(in + 24, UDP_LEN - 2);
+    EXPECT_WIPED(esp, peer_esp(in, in_len, SPI_PS_UC, V_SALT_PS_UC, 5, esp),
+                 IMS_ESP_E_MALFORMED);
+
+    /* A crypto backend failure: counted apart, the window unchanged. */
+    ims_esp_test_fail_open = 1;
+    EXPECT_WIPED(esp, peer_sip(6, esp), IMS_ESP_E_CRYPTO);
+    assert(ims_esp_test_fail_open == 0);
+    assert(e.g.crypto_fail == 1);
+    assert(e.sa[IMS_ESP_IN_PS_UC].seq == 5);
+    assert(decap_seq(&e, 6) == IMS_ESP_OK);
+#undef EXPECT_WIPED
+    ims_esp_destroy(&e);
+}
+
+static void test_decap_args(void)
+{
+    struct ims_esp e;
+    uint8_t esp[256], out[256], buf[512];
+    size_t n, out_len = 0;
+
+    install_1(&e);
+    n = peer_sip(1, esp);
+    assert(ims_esp_decap(NULL, esp, n, out, sizeof(out), &out_len, 2000) == IMS_ESP_E_ARG);
+    assert(ims_esp_decap(&e, NULL, n, out, sizeof(out), &out_len, 2000) == IMS_ESP_E_ARG);
+    assert(ims_esp_decap(&e, esp, n, NULL, sizeof(out), &out_len, 2000) == IMS_ESP_E_ARG);
+    assert(ims_esp_decap(&e, esp, n, out, sizeof(out), NULL, 2000) == IMS_ESP_E_ARG);
+
+    /* No in-place decapsulation, no overlap. */
+    memcpy(buf, esp, n);
+    assert(ims_esp_decap(&e, buf, n, buf, sizeof(buf), &out_len, 2000) == IMS_ESP_E_ARG);
+    assert(ims_esp_decap(&e, buf, n, buf + n - 1, 100, &out_len, 2000) == IMS_ESP_E_ARG);
+    assert(out_len == 0);
+    assert(all_zero(&e.g, sizeof(e.g)));
+    assert(e.sa[IMS_ESP_IN_PS_UC].seq == 0);
+
+    /* out must hold the outer packet minus 32 bytes (ESP header, IV, ICV). */
+    assert(ims_esp_decap(&e, esp, n, out, n - 33, &out_len, 2000) == IMS_ESP_E_TOO_BIG);
+    assert(out_len == 0 && e.g.too_big == 1);
+    assert(e.sa[IMS_ESP_IN_PS_UC].seq == 0);
+    assert(ims_esp_decap(&e, buf, n, buf + n, n - 32, &out_len, 2000) == IMS_ESP_OK);
+    assert(out_len == 20 + UDP_LEN);
+    ims_esp_destroy(&e);
+}
+
 /* --- logging ------------------------------------------------------------ */
 
 static const char LOG_PATH[] = "tests/.ims_esp_test.log";
@@ -1177,6 +1814,99 @@ static void test_log_diag_on(void)
     free(log);
 }
 
+/* Decapsulation attempts of every kind: seven reach the AEAD step (ok, icv,
+ * pad, nh, ports, inner malformed, crypto), five do not (replay, unknown SPI, outer malformed,
+ * seq 0, expired). */
+static char *run_decap_flow(void)
+{
+    struct ims_esp e;
+    uint8_t in[128], esp[256], pt[128];
+    size_t in_len, n;
+    int saved;
+
+    install_1(&e);
+    saved = capture_begin();
+    assert(decap_seq(&e, 1) == IMS_ESP_OK);
+    assert(decap_seq(&e, 1) == IMS_ESP_E_REPLAY);
+    in_len = inner_v4(in, sizeof(in), 6101, 5100, SIP_PAYLOAD, SIP_LEN);
+    n = peer_pt(in + 20, in_len - 20, 17, pt);
+    assert(decap(&e, esp, peer_seal(in, 20, SPI_PS_UC, V_SALT_PS_UC, 7, pt, n, 1, esp),
+                 2000) == IMS_ESP_E_ICV);
+    pt[UDP_LEN] = 5;
+    assert(decap(&e, esp, peer_seal(in, 20, SPI_PS_UC, V_SALT_PS_UC, 2, pt, n, 0, esp),
+                 2000) == IMS_ESP_E_PAD);
+    n = peer_pt(in + 20, in_len - 20, 6, pt);
+    assert(decap(&e, esp, peer_seal(in, 20, SPI_PS_UC, V_SALT_PS_UC, 3, pt, n, 0, esp),
+                 2000) == IMS_ESP_E_NH);
+    in_len = inner_v4(in, sizeof(in), 6101, 5101, SIP_PAYLOAD, SIP_LEN);
+    assert(decap(&e, esp, peer_esp(in, in_len, SPI_PS_UC, V_SALT_PS_UC, 4, esp), 2000) ==
+           IMS_ESP_E_PORTS);
+    in_len = inner_v4(in, sizeof(in), 6101, 5100, SIP_PAYLOAD, SIP_LEN);
+    put16(in + 24, UDP_LEN - 1);
+    assert(decap(&e, esp, peer_esp(in, in_len, SPI_PS_UC, V_SALT_PS_UC, 8, esp), 2000) ==
+           IMS_ESP_E_MALFORMED);
+    ims_esp_test_fail_open = 1;
+    assert(decap_seq(&e, 9) == IMS_ESP_E_CRYPTO);
+    in_len = inner_v4(in, sizeof(in), 6101, 5100, SIP_PAYLOAD, SIP_LEN);
+    assert(decap(&e, esp, peer_esp(in, in_len, 2000002, V_SALT_PS_UC, 5, esp), 2000) ==
+           IMS_ESP_E_UNKNOWN_SPI);
+    n = peer_sip(5, esp);
+    assert(decap(&e, esp, n - 1, 2000) == IMS_ESP_E_MALFORMED);
+    assert(decap_seq(&e, 0) == IMS_ESP_E_MALFORMED);
+    assert(decap(&e, esp, n, 241000) == IMS_ESP_E_EXPIRED);
+    ims_esp_destroy(&e);
+    return capture_end(saved);
+}
+
+static void test_decap_log_diag_off(void)
+{
+    char *log;
+
+    assert(!log_crypto_enabled());
+    log_set_level(LOG_LVL_TRACE);
+    log_set_domain_level(LOG_DOM_ALL, LOG_LVL_TRACE);
+    log = run_decap_flow();
+    log_set_level(LOG_LVL_INFO);
+    log_set_domain_level(LOG_DOM_ALL, LOG_LVL_INFO);
+
+    assert(count_lines(log, 1, NULL, NULL) == 0);
+    /* No ordinary line per packet, and never the plaintext. */
+    assert(count_lines(log, 0, NULL, "decap") == 0);
+    assert(!strstr(log, "REGISTER"));
+    for (size_t i = 0; i < sizeof(SECRETS) / sizeof(SECRETS[0]); i++)
+        assert(!strstr(log, SECRETS[i]));
+    free(log);
+}
+
+static void test_decap_log_diag_on(void)
+{
+    char *log;
+
+    log_crypto_set_enabled(true);
+    log = run_decap_flow();
+    log_crypto_set_enabled(false);
+
+    /* One line per attempt that reached the AEAD step, with its result. */
+    assert(count_lines(log, 1, "ESP decap", NULL) == 7);
+    assert(count_lines(log, 1, "ESP decap", "RFC 4303") == 7);
+    assert(count_lines(log, 1, "ESP decap", "slot=IN_PS_UC spi=1000001 seq=1 result=ok") == 1);
+    assert(count_lines(log, 1, "ESP decap", "slot=IN_PS_UC spi=1000001 seq=7 result=icv") == 1);
+    assert(count_lines(log, 1, "ESP decap", "slot=IN_PS_UC spi=1000001 seq=2 result=pad") == 1);
+    assert(count_lines(log, 1, "ESP decap", "slot=IN_PS_UC spi=1000001 seq=3 result=nh") == 1);
+    assert(count_lines(log, 1, "ESP decap",
+                       "slot=IN_PS_UC spi=1000001 seq=4 result=ports") == 1);
+    assert(count_lines(log, 1, "ESP decap",
+                       "slot=IN_PS_UC spi=1000001 seq=8 result=malformed") == 1);
+    assert(count_lines(log, 1, "ESP decap",
+                       "slot=IN_PS_UC spi=1000001 seq=9 result=crypto") == 1);
+    assert(count_lines(log, 1, NULL, NULL) == 7);
+    assert(count_lines(log, 0, NULL, "decap") == 0);
+    assert(!strstr(log, "REGISTER"));
+    for (size_t i = 0; i < sizeof(SECRETS) / sizeof(SECRETS[0]); i++)
+        assert(!strstr(log, SECRETS[i]));
+    free(log);
+}
+
 int main(void)
 {
     unhex(V_CK_IM, ck_im, sizeof(ck_im));
@@ -1205,8 +1935,29 @@ int main(void)
     test_encap_too_big_for_ip_length();
     test_encap_crypto_failure();
     test_encap_args();
+    test_decap_ipv4_roundtrip();
+    test_decap_ipv6_roundtrip();
+    test_decap_padding_lengths();
+    test_decap_replay();
+    test_forged_high_seq_does_not_move_window();
+    test_seq_zero_rejected();
+    test_below_window_rejected();
+    test_out_of_order_inside_window();
+    test_window_edges();
+    test_unknown_spi();
+    test_decap_not_active();
+    test_bad_padding_and_nh();
+    test_inner_ports_mismatch();
+    test_inner_malformed();
+    test_truncated();
+    test_decap_outer_malformed();
+    test_decap_expired();
+    test_decap_errors_leave_no_plaintext();
+    test_decap_args();
     test_log_diag_off();
     test_log_diag_on();
+    test_decap_log_diag_off();
+    test_decap_log_diag_on();
     printf("ims_esp_test: all passed\n");
     return 0;
 }

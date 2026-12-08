@@ -11,18 +11,22 @@
 #ifdef IMS_ESP_TESTING
 #include <stdatomic.h>
 _Atomic int ims_esp_test_fail_seal;
+_Atomic int ims_esp_test_fail_open;
 
-/* Consumes one forced failure, if any. */
-static int test_seal_fails(void)
+/* Consumes one forced failure from *budget, if any. */
+static int test_consume(_Atomic int *budget)
 {
-    int n = atomic_load(&ims_esp_test_fail_seal);
+    int n = atomic_load(budget);
 
-    while (n > 0 && !atomic_compare_exchange_weak(&ims_esp_test_fail_seal, &n, n - 1))
+    while (n > 0 && !atomic_compare_exchange_weak(budget, &n, n - 1))
         ;
     return n > 0;
 }
+#define test_seal_fails() test_consume(&ims_esp_test_fail_seal)
+#define test_open_fails() test_consume(&ims_esp_test_fail_open)
 #else
 #define test_seal_fails() 0
+#define test_open_fails() 0
 #endif
 
 static const char *const SLOT_NAME[IMS_ESP_NSLOT] = {
@@ -243,12 +247,18 @@ static uint16_t ipv4_checksum(const uint8_t *h, size_t n)
     return (uint16_t)~sum;
 }
 
+static uint32_t rd32(const uint8_t *p)
+{
+    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3];
+}
+
 /*
- * Checks ip as one unfragmented IPv4 or IPv6 packet whose payload is exactly
- * one UDP datagram. Returns the IP header length (the UDP header follows it)
- * and the IP version, or 0 when the packet is refused.
+ * Checks ip as one unfragmented IPv4 or IPv6 packet of exactly ip_len bytes
+ * whose protocol / next header is proto (IPv6: no extension header). Returns
+ * the IP header length and the IP version, or 0 when the packet is refused.
  */
-static size_t parse_udp_packet(const uint8_t *ip, size_t ip_len, unsigned *version)
+static size_t parse_ip_packet(const uint8_t *ip, size_t ip_len, uint8_t proto,
+                              unsigned *version)
 {
     size_t hdr;
 
@@ -267,22 +277,50 @@ static size_t parse_udp_packet(const uint8_t *ip, size_t ip_len, unsigned *versi
         /* RFC 791: MF flag or a fragment offset makes it a fragment. */
         if (rd16(ip + 6) & 0x3FFF)
             return 0;
-        if (ip[9] != IPPROTO_UDP_)
+        if (ip[9] != proto)
             return 0;
     } else if (*version == 6) {
         hdr = 40;
         if (ip_len < hdr || (size_t)rd16(ip + 4) + hdr != ip_len)
             return 0;
-        /* UDP directly after the fixed header: extension headers are not
-         * supported. */
-        if (ip[6] != IPPROTO_UDP_)
+        /* The payload directly after the fixed header: extension headers
+         * are not supported. */
+        if (ip[6] != proto)
             return 0;
     } else {
         return 0;
     }
-    if (ip_len - hdr < UDP_HDR_LEN || rd16(ip + hdr + 4) != ip_len - hdr)
+    return hdr;
+}
+
+/*
+ * Checks ip as one unfragmented IPv4 or IPv6 packet whose payload is exactly
+ * one UDP datagram. Returns the IP header length (the UDP header follows it)
+ * and the IP version, or 0 when the packet is refused.
+ */
+static size_t parse_udp_packet(const uint8_t *ip, size_t ip_len, unsigned *version)
+{
+    size_t hdr = parse_ip_packet(ip, ip_len, IPPROTO_UDP_, version);
+
+    if (hdr == 0 || ip_len - hdr < UDP_HDR_LEN || rd16(ip + hdr + 4) != ip_len - hdr)
         return 0;
     return hdr;
+}
+
+/* Sets protocol / next header and the length fields of the IP header h
+ * (hdr bytes, IP version version) for a packet of total bytes; IPv4 gets
+ * its header checksum recomputed. total fits the 16-bit fields. */
+static void set_ip_header(uint8_t *h, size_t hdr, unsigned version, uint8_t proto, size_t total)
+{
+    if (version == 4) {
+        h[9] = proto;
+        wr16(h + 2, (uint16_t)total);
+        wr16(h + 10, 0);
+        wr16(h + 10, ipv4_checksum(h, hdr));
+    } else {
+        h[6] = proto;
+        wr16(h + 4, (uint16_t)(total - hdr));
+    }
 }
 
 /* True when [a, a + an) and [b, b + bn) share a byte. */
@@ -367,15 +405,7 @@ int ims_esp_encap(struct ims_esp *e, const uint8_t *ip, size_t ip_len,
 
     /* The IP header, protocol / next header ESP, new length. */
     memcpy(out, ip, hdr);
-    if (version == 4) {
-        out[9] = IPPROTO_ESP_;
-        wr16(out + 2, (uint16_t)total);
-        wr16(out + 10, 0);
-        wr16(out + 10, ipv4_checksum(out, hdr));
-    } else {
-        out[6] = IPPROTO_ESP_;
-        wr16(out + 4, (uint16_t)esp_len);
-    }
+    set_ip_header(out, hdr, version, IPPROTO_ESP_, total);
 
     /* SPI | Seq | IV (= Seq, 64-bit big-endian, unique per key: RFC 4106 3.1). */
     esp = out + hdr;
@@ -415,6 +445,198 @@ int ims_esp_encap(struct ims_esp *e, const uint8_t *ip, size_t ip_len,
                SLOT_NAME[slot], (unsigned)sa->spi, (unsigned)seq,
                LOG_HEX(esp + ESP_HDR_LEN, GCM_IV_LEN));
     return IMS_ESP_OK;
+}
+
+/* --- decapsulation (RFC 4303 3.4, RFC 4106 AES-GCM) ---------------------- */
+
+#define DECAP_REF     "RFC 4303 3.4.3, RFC 4106"
+#define ESP_GCM_OVERHEAD (ESP_HDR_LEN + GCM_IV_LEN + GCM_ICV_LEN)
+#define ESP_MIN_CT    (UDP_HDR_LEN + 2u)  /* a UDP header, pad length, next header */
+
+/* The inbound slot whose SPI is spi, or -1. */
+static int in_slot_for(const struct ims_esp *e, uint32_t spi)
+{
+    static const enum ims_esp_slot IN[] = { IMS_ESP_IN_PC_US, IMS_ESP_IN_PS_UC };
+
+    for (size_t i = 0; i < sizeof(IN) / sizeof(IN[0]); i++)
+        if (e->sa[IN[i]].spi == spi)
+            return (int)IN[i];
+    return -1;
+}
+
+/* RFC 4303 3.4.3: seq was already accepted, or lies at or below the bottom
+ * of the window. The window is not touched. */
+static bool replay_seen(const struct ims_esp_sa *sa, uint32_t seq)
+{
+    uint32_t diff;
+
+    if (seq > sa->seq)
+        return false;
+    diff = sa->seq - seq;
+    if (diff >= IMS_ESP_REPLAY_WINDOW)
+        return true;
+    return (sa->replay_bitmap >> diff) & 1u;
+}
+
+/* Marks seq accepted; bit i of the bitmap stands for (highest - i). */
+static void replay_accept(struct ims_esp_sa *sa, uint32_t seq)
+{
+    if (seq > sa->seq) {
+        uint32_t shift = seq - sa->seq;
+
+        sa->replay_bitmap = shift >= IMS_ESP_REPLAY_WINDOW ? 0 : sa->replay_bitmap << shift;
+        sa->replay_bitmap |= 1u;
+        sa->seq = seq;
+    } else {
+        sa->replay_bitmap |= (uint64_t)1 << (sa->seq - seq);
+    }
+}
+
+int ims_esp_decap(struct ims_esp *e, const uint8_t *ip, size_t ip_len,
+                  uint8_t *out, size_t out_cap, size_t *out_len, uint64_t now_ms)
+{
+    struct ims_esp_sa *sa;
+    const uint8_t *esp;
+    size_t hdr, ct_len, pad, udp_len, total, written;
+    uint8_t *pt, nonce[12];
+    unsigned version = 0, inner_version = 0;
+    uint32_t spi, seq;
+    const char *result;
+    int slot, rc;
+
+    if (out_len)
+        *out_len = 0;
+    if (!e || !ip || !out || !out_len)
+        return IMS_ESP_E_ARG;
+    if (ranges_overlap(ip, ip_len, out, out_cap))
+        return IMS_ESP_E_ARG;
+    /* Before the SPI lookup: a destroyed set has SPI 0 in every slot. */
+    if (!e->active) {
+        e->g.not_active++;
+        return IMS_ESP_E_NOT_ACTIVE;
+    }
+    hdr = parse_ip_packet(ip, ip_len, IPPROTO_ESP_, &version);
+    if (hdr == 0 || ip_len - hdr < ESP_GCM_OVERHEAD + ESP_MIN_CT) {
+        e->g.malformed++;
+        return IMS_ESP_E_MALFORMED;
+    }
+    /* The plaintext is decrypted into out after the IP header. */
+    written = ip_len - ESP_GCM_OVERHEAD;
+    if (out_cap < written) {
+        e->g.too_big++;
+        return IMS_ESP_E_TOO_BIG;
+    }
+    esp = ip + hdr;
+    ct_len = ip_len - hdr - ESP_GCM_OVERHEAD;
+    spi = rd32(esp);
+    seq = rd32(esp + 4);
+
+    slot = in_slot_for(e, spi);
+    if (slot < 0) {
+        e->g.unknown_spi++;
+        return IMS_ESP_E_UNKNOWN_SPI;
+    }
+    sa = &e->sa[slot];
+    if (now_ms >= e->expires_at_ms) {
+        sa->c.expired++;
+        return IMS_ESP_E_EXPIRED;
+    }
+    /* No ESN: the first sequence number sent is 1 (RFC 4303 3.3.3). */
+    if (seq == 0) {
+        sa->c.malformed++;
+        return IMS_ESP_E_MALFORMED;
+    }
+    /* Pre-check only: the window moves once the ICV is verified. This counts
+     * unauthenticated packets too; it changes no other state. */
+    if (replay_seen(sa, seq)) {
+        sa->c.replay++;
+        return IMS_ESP_E_REPLAY;
+    }
+
+    /* Nonce = salt || IV (RFC 4106 4); AAD = SPI || Seq (RFC 4106 5). The
+     * open wipes pt when the tag does not match: nothing is released. */
+    pt = out + hdr;
+    memcpy(nonce, sa->salt, 4);
+    memcpy(nonce + 4, esp + ESP_HDR_LEN, GCM_IV_LEN);
+    if (test_open_fails()) {
+        rc = IMS_ESP_E_CRYPTO;
+        result = "crypto";
+        e->g.crypto_fail++;
+        goto fail;
+    }
+    if (vlte_crypto_aes128_gcm_open(e->keys.ck_esp, nonce, esp, ESP_HDR_LEN,
+                                    esp + ESP_HDR_LEN + GCM_IV_LEN, ct_len,
+                                    esp + ESP_HDR_LEN + GCM_IV_LEN + ct_len, pt) != 0) {
+        rc = IMS_ESP_E_ICV;
+        result = "icv";
+        sa->c.icv_fail++;
+        goto fail;
+    }
+
+    /* Authentic: the sequence number is consumed now (RFC 4303 3.4.3), even
+     * if the checks below refuse the packet. */
+    replay_accept(sa, seq);
+
+    /* Trailer (RFC 4303 2.4, 2.6): padding 1, 2, ..., pad length, next
+     * header. ct_len >= ESP_MIN_CT, so both trailer bytes exist. */
+    pad = pt[ct_len - 2];
+    if (pad > ct_len - 2) {
+        rc = IMS_ESP_E_PAD;
+        result = "pad";
+        sa->c.pad_err++;
+        goto fail;
+    }
+    udp_len = ct_len - 2 - pad;
+    for (size_t i = 0; i < pad; i++) {
+        if (pt[udp_len + i] != (uint8_t)(i + 1)) {
+            rc = IMS_ESP_E_PAD;
+            result = "pad";
+            sa->c.pad_err++;
+            goto fail;
+        }
+    }
+    if (pt[ct_len - 1] != IPPROTO_UDP_) {
+        rc = IMS_ESP_E_NH;
+        result = "nh";
+        sa->c.nh_err++;
+        goto fail;
+    }
+
+    /* The inner packet: the outer header back to UDP, then the same rules
+     * as an encap input. It is shorter than the outer packet, so its
+     * lengths fit. */
+    total = hdr + udp_len;
+    memcpy(out, ip, hdr);
+    set_ip_header(out, hdr, version, IPPROTO_UDP_, total);
+    if (parse_udp_packet(out, total, &inner_version) != hdr) {
+        rc = IMS_ESP_E_MALFORMED;
+        result = "malformed";
+        sa->c.malformed++;
+        goto fail;
+    }
+    if (rd16(pt) != sa->pcscf_port || rd16(pt + 2) != sa->ue_port) {
+        rc = IMS_ESP_E_PORTS;
+        result = "ports";
+        sa->c.port_mismatch++;
+        goto fail;
+    }
+
+    vlte_crypto_cleanse(nonce, sizeof(nonce));
+    /* The trailer is not part of the result. */
+    vlte_crypto_cleanse(out + total, written - total);
+    sa->c.packets++;
+    sa->c.bytes += udp_len;
+    *out_len = total;
+    LOG_CRYPTO("ESP decap", DECAP_REF, "slot=%s spi=%u seq=%u result=ok",
+               SLOT_NAME[slot], (unsigned)spi, (unsigned)seq);
+    return IMS_ESP_OK;
+
+fail:
+    vlte_crypto_cleanse(out, written);
+    vlte_crypto_cleanse(nonce, sizeof(nonce));
+    LOG_CRYPTO("ESP decap", DECAP_REF, "slot=%s spi=%u seq=%u result=%s",
+               SLOT_NAME[slot], (unsigned)spi, (unsigned)seq, result);
+    return rc;
 }
 
 const char *ims_esp_strerror(int rc)
