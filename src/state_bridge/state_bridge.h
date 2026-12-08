@@ -95,7 +95,6 @@ int state_bridge_voice_mute(bool mute);
 size_t state_bridge_voice_list(struct ims_call_info *out, size_t max,
                                uint32_t *gen);
 uint32_t state_bridge_voice_generation(void);
-enum ue_sms_transport_mode state_bridge_sms_transport(void);
 bool state_bridge_ims_registered(void);
 
 int state_bridge_inject_uplink_ip(const uint8_t *packet, size_t len);

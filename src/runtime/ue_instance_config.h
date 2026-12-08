@@ -64,13 +64,6 @@ struct ue_ran_config {
     uint8_t rls_version[3];
 };
 
-enum ue_sms_transport_mode {
-    UE_SMS_TRANSPORT_AUTO = 0,
-    UE_SMS_TRANSPORT_IMS,
-    /* SMS over NAS is not supported (IMS-only); the "nas" config value is
-     * rejected by the parser. */
-};
-
 struct ue_ims_config {
     bool enabled;
     /* Empty values retain the IMSI/PLMN-derived identities. */
@@ -80,8 +73,7 @@ struct ue_ims_config {
 };
 
 struct ue_sms_config {
-    bool enabled;
-    enum ue_sms_transport_mode transport;
+    bool enabled;     /* SMS goes over IMS only: [sms] transport=ims */
     /* Service-centre address ("+33612000000") used when the host submits a
      * PDU without SCA and reported by SMS_CONFIGURATION; host may override. */
     char sca[24];
@@ -160,7 +152,6 @@ struct ue_instance_config {
     struct ue_usb_config usb;
     struct ue_logging_config logging;
     struct ue_debug_config debug;
-    bool use_real_backend;
 };
 
 int ue_instance_config_set_defaults(struct ue_instance_config *cfg);

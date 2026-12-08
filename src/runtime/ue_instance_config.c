@@ -81,22 +81,6 @@ static int parse_bool(const char *s, bool *out)
     return -1;
 }
 
-static int parse_sms_transport(const char *s, enum ue_sms_transport_mode *out)
-{
-    if (!s || !out)
-        return -1;
-    if (!strcasecmp(s, "auto")) {
-        *out = UE_SMS_TRANSPORT_AUTO;
-        return 0;
-    }
-    if (!strcasecmp(s, "ims")) {
-        *out = UE_SMS_TRANSPORT_IMS;
-        return 0;
-    }
-    /* "nas" is intentionally unsupported (IMS-only) -> rejected. */
-    return -1;
-}
-
 static int copy_value(char *dest, size_t cap, const char *value)
 {
     size_t n = strlen(value);
@@ -489,14 +473,13 @@ int ue_instance_config_load_file(struct ue_instance_config *cfg, const char *pat
             else if (!strcasecmp(key, "slice_sst"))
                 cfg->network.slice_sst = (uint8_t)atoi(value);
         } else if (!strcasecmp(section, "backend")) {
-            if (!strcasecmp(key, "mode")) {
-                bool b;
-                if (parse_bool(value, &b) == 0)
-                    cfg->use_real_backend = b;
-                else if (!strcasecmp(value, "real") || !strcasecmp(value, "true") || !strcasecmp(value, "1") || !strcasecmp(value, "yes") || !strcasecmp(value, "on"))
-                    cfg->use_real_backend = true;
-                else
-                    cfg->use_real_backend = false;
+            /* One backend, the real network: "real" is accepted for older
+             * files, anything else is refused rather than ignored. */
+            if (!strcasecmp(key, "mode") && strcasecmp(value, "real")) {
+                set_err(err, err_cap,
+                        "[backend] mode=%s: the only backend is the real "
+                        "network (mode=real, or leave the key out)", value);
+                goto fail;
             }
         } else if (!strcasecmp(section, "ran")) {
             if (!strcasecmp(key, "gnb_address"))
@@ -540,9 +523,12 @@ int ue_instance_config_load_file(struct ue_instance_config *cfg, const char *pat
                 if (parse_bool(value, &b) == 0)
                     cfg->sms.enabled = b;
             } else if (!strcasecmp(key, "transport")) {
-                enum ue_sms_transport_mode mode;
-                if (parse_sms_transport(value, &mode) == 0)
-                    cfg->sms.transport = mode;
+                if (strcasecmp(value, "ims")) {
+                    set_err(err, err_cap,
+                            "[sms] transport=%s: SMS goes over IMS only "
+                            "(transport=ims, or leave the key out)", value);
+                    goto fail;
+                }
             } else if (!strcasecmp(key, "sca") || !strcasecmp(key, "smsc_psi")) {
                 char *dest = !strcasecmp(key, "sca") ? cfg->sms.sca : cfg->sms.smsc_psi;
                 size_t cap = !strcasecmp(key, "sca") ? sizeof(cfg->sms.sca)
@@ -665,10 +651,9 @@ int ue_instance_config_set_defaults(struct ue_instance_config *cfg)
     snprintf(cfg->ran.gnb_address, sizeof(cfg->ran.gnb_address), "%s", "127.0.0.1");
     cfg->ran.gnb_port = 4997;
 
-    /* SMS over IMS only: enable IMS + SMS and force the IMS transport. */
+    /* SMS over IMS only: enable IMS + SMS. */
     cfg->ims.enabled = true;
     cfg->sms.enabled = true;
-    cfg->sms.transport = UE_SMS_TRANSPORT_IMS;
 
     /* Voice is opt-in: hosts that only know data/SMS see no change. */
     cfg->voice.enabled = false;
@@ -680,7 +665,6 @@ int ue_instance_config_set_defaults(struct ue_instance_config *cfg)
     cfg->pcap.path[0] = '\0';
     cfg->debug.backstop_ms = 1000;
 
-    cfg->use_real_backend = false;
 
     /* Existing installations keep Raw Gadget and the historical device. */
     cfg->usb.backend = UE_USB_BACKEND_RAW_GADGET;

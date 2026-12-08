@@ -56,9 +56,6 @@ gnb_port=4997
 # UERANSIM release. Default: 3.4.0.
 # rls_version=3.4.0
 
-[backend]
-mode=real
-
 # SMS over IMS (SIP). Requires an "ims" DNN with a reachable P-CSCF.
 [ims]
 enabled=true
@@ -74,7 +71,6 @@ enabled=true
 
 [sms]
 enabled=true
-transport=ims
 # Default service centre address, inserted in submitted PDUs without one and
 # reported by MBIM SMS_CONFIGURATION (the host may change it).
 # sca=+33609001390

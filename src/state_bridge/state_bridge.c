@@ -988,13 +988,6 @@ bool state_bridge_sms_enabled(void)
     return g_default_bridge && g_default_bridge->engine.ctx.cfg.sms.enabled;
 }
 
-enum ue_sms_transport_mode state_bridge_sms_transport(void)
-{
-    if (!g_default_bridge)
-        return UE_SMS_TRANSPORT_AUTO;
-    return g_default_bridge->engine.ctx.cfg.sms.transport;
-}
-
 bool state_bridge_ims_registered(void)
 {
     return g_default_bridge && ims_service_registered(g_default_bridge->ims);

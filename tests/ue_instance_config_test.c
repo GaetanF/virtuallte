@@ -93,10 +93,8 @@ static void test_defaults_and_finalize(void)
     assert(cfg.ims.enabled);
     assert(!cfg.ims.realm[0] && !cfg.ims.impi[0] && !cfg.ims.impu[0]);
     assert(cfg.sms.enabled);
-    assert(cfg.sms.transport == UE_SMS_TRANSPORT_IMS);
     assert(!cfg.pcap.enabled);
     assert(cfg.pcap.path[0] == '\0');
-    assert(!cfg.use_real_backend);
     assert(!cfg.ran.rls_version_set);   /* codec default applies */
     assert(ue_instance_config_validate(&cfg) == 0);
 
@@ -155,7 +153,6 @@ static void test_load_file(void)
     assert(!strcmp(cfg.network.operator_long, "VeryLongOperatorName"));
     assert(!strcmp(cfg.network.pdu_type, "ipv4v6"));
     assert(cfg.network.slice_sst == 1);
-    assert(cfg.use_real_backend);
     assert(!strcmp(cfg.ran.gnb_address, "10.0.0.1"));
     assert(cfg.ran.gnb_port == 38412);
     assert(cfg.ran.rls_version_set);
@@ -166,7 +163,6 @@ static void test_load_file(void)
     assert(!strcmp(cfg.ims.impi, "subscriber@ims.example.test"));
     assert(!strcmp(cfg.ims.impu, "sip:alice@ims.example.test"));
     assert(cfg.sms.enabled);
-    assert(cfg.sms.transport == UE_SMS_TRANSPORT_IMS);
     assert(cfg.pcap.enabled);
     assert(!strcmp(cfg.pcap.path, "/tmp/ims-capture.pcap"));
     assert(!strcmp(cfg.logging.level, "trace"));
@@ -480,6 +476,20 @@ static void test_msisdn(void)
 }
 
 /* The shipped example loads as is: coherent SIM identity, no MSISDN. */
+static void test_retired_keys(void)
+{
+    struct ue_instance_config cfg;
+
+    /* Accepted when they state what is true anyway... */
+    assert(load_snippet(&cfg, "[backend]\nmode=real\n[sms]\ntransport=IMS\n") == 0);
+    /* ...refused, with the reason, when they ask for something else. */
+    assert(load_snippet(&cfg, "[backend]\nmode=sim\n") < 0);
+    assert(strstr(g_err, "[backend] mode=sim") && strstr(g_err, "real"));
+    assert(load_snippet(&cfg, "[sms]\ntransport=nas\n") < 0);
+    assert(strstr(g_err, "[sms] transport=nas") && strstr(g_err, "IMS"));
+    assert(load_snippet(&cfg, "[sms]\ntransport=auto\n") < 0);
+}
+
 static void test_backstop(void)
 {
     struct ue_instance_config cfg;
@@ -519,6 +529,7 @@ int main(void)
     test_sim_identity();
     test_network_plmn();
     test_msisdn();
+    test_retired_keys();
     test_backstop();
     test_example();
     return 0;
