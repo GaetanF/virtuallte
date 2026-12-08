@@ -14,6 +14,11 @@
  *     wake-up at all), and registers once the gNB answers.
  *   - forgetting the network context (RAN loss while registered, radio
  *     off) drops the host data binding: no stale PSI is resumed.
+ *   - the rig's virtual clock: an engine deadline fires on virtual time,
+ *     rig_run_until wakes the engine once per deadline reached, a downlink
+ *     the rig sends during it is handled before virtual time moves on, and
+ *     after every tick that changes nothing the engine's next deadline lies
+ *     after that tick, and no wake-up exceeds 8 ticks.
  */
 #define LOOPBACK_GNB_ENGINE_RIG
 #include "loopback_gnb.h"
@@ -361,6 +366,206 @@ static void test_first_cell_after_radio_off(void)
     printf("  the first cell after radio off is a first cell ok\n");
 }
 
+static bool two_setups(struct engine_rig *r)
+{
+    return r->setup_requests >= 2;
+}
+
+/*
+ * The RRCSetupRequest goes unanswered: advancing the virtual clock past the
+ * 3000 ms RRC setup timeout makes the engine drop RRC to idle, and the next
+ * tick sends a second RRCSetupRequest. Less than 3 s of real time passes
+ * since the first one, so only virtual time can have expired it.
+ */
+static void test_rig_virtual_clock_drives_deadline(void)
+{
+    static struct engine_rig r;
+    uint64_t first_request_ms, t0, real_ms;
+
+    rig_init(&r, "208010123456789");
+    r.answer_hb = true;
+    r.answer_setup = false;
+    assert(ue_engine_set_radio(&r.e, true) == 0);
+    assert(rig_pump(&r, 2000, setup_requested));
+    assert(r.e.ctx.rrc_state == UE_RRC_SETUP_REQUESTED);
+    first_request_ms = r.e.ctx.rrc_setup_request_ms;
+
+    t0 = ue_timers_now_ms();
+    rig_advance(&r, 3001);
+    assert(rig_pump(&r, 1000, two_setups));
+    real_ms = ue_timers_now_ms() - t0;
+
+    printf("  virtual +3001 ms: setup_requests=%d rrc_state=%d real=%llu ms "
+           "since first request=%llu ms\n", r.setup_requests,
+           (int)r.e.ctx.rrc_state, (unsigned long long)real_ms,
+           (unsigned long long)(ue_timers_now_ms() - first_request_ms));
+    assert(r.setup_requests == 2);
+    assert(real_ms < 1000);
+    assert(ue_timers_now_ms() - first_request_ms < 3000);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  virtual clock drives the RRC setup timeout ok\n");
+}
+
+/*
+ * A constructed state with exactly one deadline: an RRCSetupRequest stamped
+ * now, registration no longer requested (so MM arms nothing and the expiry
+ * starts no new setup). Ten virtual seconds in 100 ms steps wake the engine
+ * on a deadline once, at the RRC setup timeout.
+ */
+static void test_rig_counts_deadline_ticks(void)
+{
+    static struct engine_rig r;
+    uint64_t next;
+
+    rig_init(&r, "208010123456789");
+    r.answer_hb = true;
+    r.answer_setup = false;
+    assert(ue_engine_set_radio(&r.e, true) == 0);
+    assert(rig_pump(&r, 2000, setup_requested));
+    assert(r.e.ctx.rrc_state == UE_RRC_SETUP_REQUESTED);
+
+    r.e.ctx.mm.register_requested = false;
+    rig_advance(&r, 0);   /* MM drops its timer: no registration wanted */
+    r.e.ctx.rrc_setup_request_ms = rig_now(&r);
+    next = ue_engine_next_deadline(&r.e);
+    assert(next == r.e.ctx.rrc_setup_request_ms + 3001);
+    r.deadline_ticks = 0;
+    r.rig_ticks = 0;
+
+    (void)rig_run_until(&r, 10000, 100, NULL);
+
+    printf("  one deadline over 10 s: deadline_ticks=%llu rig_ticks=%llu "
+           "rrc_state=%d setup_requests=%d next_deadline=%llu\n",
+           (unsigned long long)r.deadline_ticks,
+           (unsigned long long)r.rig_ticks, (int)r.e.ctx.rrc_state,
+           r.setup_requests,
+           (unsigned long long)ue_engine_next_deadline(&r.e));
+    assert(r.deadline_ticks == 1);
+    assert(r.rig_ticks <= 3);   /* the expiry, its settling tick, spare */
+    assert(r.e.ctx.rrc_state == UE_RRC_IDLE);
+    assert(r.setup_requests == 1);
+    assert(ue_engine_next_deadline(&r.e) == UINT64_MAX);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  deadline ticks counted ok\n");
+}
+
+static bool setup_completed(struct engine_rig *r)
+{
+    return r->setup_completes >= 1;
+}
+
+static bool rrc_connected(struct engine_rig *r)
+{
+    return r->e.ctx.rrc_state == UE_RRC_CONNECTED;
+}
+
+/*
+ * The gNB answers an RRCSetupRequest inside rig_run_until: the first
+ * request goes unanswered (sent under rig_pump, before answering is
+ * turned on), the virtual clock expires it, and the gNB answers the
+ * second one. The UE handles that RRCSetup at the virtual time the gNB
+ * sent it, within the same step (the rig waits for the UE's wake-up before
+ * moving virtual time on), so well before the request's own 3000 ms
+ * timeout: RRC CONNECTED with exactly two requests and the
+ * RRCSetupComplete sent.
+ */
+static void test_rig_downlink_handled_on_virtual_time(void)
+{
+    static struct engine_rig r;
+    uint64_t dl, gap;
+
+    rig_init(&r, "208010123456789");
+    r.answer_hb = true;
+    r.answer_setup = false;
+    assert(ue_engine_set_radio(&r.e, true) == 0);
+    assert(rig_pump(&r, 2000, setup_requested));
+    r.answer_setup = true;
+    dl = r.dl_sent;
+
+    assert(rig_run_until(&r, 10000, 100, rrc_connected));
+    gap = r.e.ctx.rrc_setup_complete_ms - r.last_dl_ms;
+    assert(r.setup_requests == 2);
+    (void)rig_pump(&r, 500, setup_completed);  /* serve the complete */
+
+    printf("  setup answered in virtual time: setup_requests=%d "
+           "setup_completes=%d rrc_state=%d dl_sent=%llu->%llu "
+           "RRCSetup->complete=%llu virtual ms\n",
+           r.setup_requests, r.setup_completes, (int)r.e.ctx.rrc_state,
+           (unsigned long long)dl, (unsigned long long)r.dl_sent,
+           (unsigned long long)gap);
+    assert(gap < 100);
+    assert(r.dl_sent == dl + 1);
+    assert(r.setup_requests == 2);
+    assert(r.setup_completes == 1);
+    assert(r.e.ctx.rrc_state == UE_RRC_CONNECTED);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  downlink handled on virtual time ok\n");
+}
+
+/*
+ * Cold start against a core that never answers: the gNB completes the
+ * first RRC setup (in real time), then stops answering. Sixty virtual
+ * seconds take the engine through the post-setup registration window (the
+ * no-downlink warning and the give-up), the MM registration timer, RRC
+ * setup retries and their timeouts. After every wake-up the next deadline
+ * is later than its last tick, or none: the engine never asks to be woken
+ * at once with nothing to do, and every wake-up settles within 8 ticks.
+ *
+ * The give-up tick itself leaves MM's registration deadline, armed before
+ * the RRCSetupComplete and not watched during the window, in the past: MM
+ * times out on the very next tick rather than 1200 ms after the give-up.
+ * That tick changed the state, so it is followed at once anyway, and the
+ * invariant is not checked on it. It is counted in
+ * past_deadline_progressing and pinned at 1: the MM registration deadline
+ * survives the 15 s core-response give-up. Once that deadline no longer
+ * survives the give-up, the count must become 0.
+ */
+static void test_rig_no_spin_invariant(void)
+{
+    static struct engine_rig r;
+
+    rig_init(&r, "208010123456789");
+    r.answer_hb = true;
+    r.answer_setup = true;
+    assert(ue_engine_set_radio(&r.e, true) == 0);
+    assert(rig_pump(&r, 2000, setup_completed));
+    assert(r.e.ctx.waiting_core_response);
+    r.answer_setup = false;
+    r.deadline_ticks = 0;
+    r.nospin_checks = 0;
+    r.nospin_armed_checks = 0;
+    r.past_deadline_progressing = 0;
+    r.settle_capped = 0;
+
+    (void)rig_run_until(&r, 60000, 100, NULL);
+
+    printf("  60 virtual s: checks=%llu armed=%llu deadline_ticks=%llu "
+           "past_deadline_progressing=%llu settle_capped=%llu "
+           "setup_requests=%d setup_completes=%d mm.state=%d rrc_state=%d\n",
+           (unsigned long long)r.nospin_checks,
+           (unsigned long long)r.nospin_armed_checks,
+           (unsigned long long)r.deadline_ticks,
+           (unsigned long long)r.past_deadline_progressing,
+           (unsigned long long)r.settle_capped, r.setup_requests,
+           r.setup_completes, (int)r.e.ctx.mm.state, (int)r.e.ctx.rrc_state);
+    assert(r.settle_capped == 0);
+    assert(r.past_deadline_progressing == 1);
+    assert(r.nospin_checks > 0);
+    assert(r.nospin_armed_checks > 0);
+    assert(r.deadline_ticks >= 3);   /* warning, give-up, setup timeout */
+    assert(r.setup_requests >= 2);   /* a setup started after the window */
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  no-spin invariant held ok\n");
+}
+
 int main(void)
 {
     printf("ue_engine_ran_test\n");
@@ -372,6 +577,10 @@ int main(void)
     test_cold_start_silent_gnb_then_back();
     test_forget_drops_host_binding();
     test_first_cell_after_radio_off();
+    test_rig_virtual_clock_drives_deadline();
+    test_rig_counts_deadline_ticks();
+    test_rig_downlink_handled_on_virtual_time();
+    test_rig_no_spin_invariant();
     printf("ue_engine_ran_test: all passed\n");
     return 0;
 }

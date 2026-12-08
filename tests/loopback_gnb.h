@@ -23,6 +23,28 @@
  * With LOOPBACK_GNB_ENGINE_RIG defined before the include (the test then
  * links the UE engine), the engine rig below is available too: a UE engine
  * ticked by the test thread against one fake gNB, with NAS-in-RRC builders.
+ *
+ * The engine rig runs the engine on a virtual clock: rig_now() is the real
+ * monotonic time plus clock_skew_ms, and every tick the rig makes passes
+ * rig_now() as the engine's now_ms. rig_advance() and rig_run_until() move
+ * the skew forward, so NAS and RRC timers of seconds or minutes expire at
+ * once. Only the engine follows that clock:
+ *   - the RLS transport's thread stamps cells, heartbeats and their timeouts
+ *     with the real monotonic clock, and the fake gNB's socket I/O is real.
+ *     Advancing virtual time does not make the transport LOST, and an
+ *     engine timer measured against socket traffic (a heartbeat, a radio
+ *     link failure) can disagree with virtual time;
+ *   - so whatever needs the transport or a downlink (finding the cell, an
+ *     RRCSetup, a DL NAS message) is driven with rig_pump(), real time and
+ *     bounded, and rig_advance() is kept for stretches whose outcome does
+ *     not depend on when a downlink lands: the UE handles a downlink on its
+ *     own thread, in real time, while virtual time may cover seconds in a
+ *     millisecond;
+ *   - rig_run_until() closes that gap for the downlinks the rig itself
+ *     sends (dl_sent): before it advances virtual time again, it waits, in
+ *     bounded real time, for the transport to wake the engine, and asserts
+ *     the wake-up came. A downlink is then handled at the virtual time it
+ *     was sent, not seconds of virtual time later.
  */
 
 #include "../src/common/mono_wait.h"
@@ -32,6 +54,7 @@
 #include <assert.h>
 #include <netinet/in.h>
 #include <poll.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <string.h>
 #include <sys/socket.h>
@@ -264,9 +287,126 @@ struct engine_rig {
     uint8_t last_ul_nas[128];
     int last_ul_nas_len;
     void (*on_setup_complete)(struct engine_rig *rig);
+
+    uint64_t clock_skew_ms;         /* virtual minus real */
+    uint64_t last_tick_ms;          /* now_ms of the last rig tick */
+    /* Set by the transport's thread when it queued a downlink PDU or
+     * changed state: the engine's wake-up, as the bridge gets it. */
+    atomic_bool woken;
+    /* Transport wake-ups so far, under ev_lock, signalled on ev_cond. */
+    uint64_t events;
+    pthread_mutex_t ev_lock;
+    pthread_cond_t ev_cond;
+    /* Downlink RRC PDUs the gNB sent (rig_send_rrc, rig_send_dl_nas,
+     * rig_send_rrc_release), and rig_now() when the last one left. */
+    uint64_t dl_sent, last_dl_ms;
+    /* Engine ticks the rig made, all paths. */
+    uint64_t rig_ticks;
+    /* rig_run_until wake-ups because the engine's next deadline was
+     * reached (whether or not transport input came with it). */
+    uint64_t deadline_ticks;
+    /* Ticks the no-spin invariant was checked after, and those of them
+     * that left a deadline pending (not UINT64_MAX). */
+    uint64_t nospin_checks, nospin_armed_checks;
+    /* Ticks that changed the engine's state and left a deadline at or
+     * before them: not a spin, the engine is ticked again at once anyway,
+     * but a timer that fires on that next tick rather than at its time. */
+    uint64_t past_deadline_progressing;
+    /* rig_run_until wake-ups still progressing after 8 ticks. */
+    uint64_t settle_capped;
 };
 
 #define ENGINE_RIG_STI 0x1122334455667788ull
+
+/* The transport's thread: the engine has something to look at. */
+static inline void rig_on_transport_event(void *ctx)
+{
+    struct engine_rig *r = ctx;
+
+    pthread_mutex_lock(&r->ev_lock);
+    r->events++;
+    atomic_store(&r->woken, true);
+    pthread_cond_signal(&r->ev_cond);
+    pthread_mutex_unlock(&r->ev_lock);
+}
+
+/* The engine's clock: real monotonic time plus the virtual skew. */
+static inline uint64_t rig_now(const struct engine_rig *r)
+{
+    return ue_timers_now_ms() + r->clock_skew_ms;
+}
+
+/*
+ * After a tick at now that left the engine's state unchanged, the engine's
+ * next deadline is later than now, or there is none: a deadline at or
+ * before that tick would wake the engine again at once, with nothing to do
+ * (a spin). This is where the engine worker reads the deadline: after a
+ * step whose last tick changed nothing. A tick that did change the state is
+ * followed by another at once whatever the deadline says, so it is not
+ * checked (see past_deadline_progressing). Checked against the tick's own
+ * now_ms, since real time keeps moving rig_now() after the tick.
+ */
+static inline void rig_assert_no_spin(struct engine_rig *r)
+{
+    uint64_t next = ue_engine_next_deadline(&r->e);
+
+    if (next != UINT64_MAX && next <= r->last_tick_ms) {
+        fprintf(stderr, "engine rig: next deadline %llu not after the tick "
+                "at %llu (mm.state=%d step=%d deadline=%llu retry=%d "
+                "rrc_state=%d waiting_core=%d)\n",
+                (unsigned long long)next, (unsigned long long)r->last_tick_ms,
+                (int)r->e.ctx.mm.state, (int)r->e.ctx.mm.proc_step,
+                (unsigned long long)r->e.ctx.mm.next_step_deadline_ms,
+                r->e.ctx.mm.retry_count, (int)r->e.ctx.rrc_state,
+                (int)r->e.ctx.waiting_core_response);
+        assert(next > r->last_tick_ms);
+    }
+    r->nospin_checks++;
+    if (next != UINT64_MAX)
+        r->nospin_armed_checks++;
+}
+
+/* One engine tick at rig_now(). */
+static inline void rig_tick(struct engine_rig *r)
+{
+    int rc;
+
+    r->last_tick_ms = rig_now(r);
+    r->rig_ticks++;
+    rc = ue_engine_tick(&r->e, r->last_tick_ms);
+    assert(rc == 0);
+    (void)rc;
+}
+
+/*
+ * One tick at rig_now(), then the no-spin invariant if it changed nothing.
+ * True when the tick changed the engine's state (ue_engine_progress_mark).
+ */
+static inline bool rig_tick_checked(struct engine_rig *r)
+{
+    struct ue_engine_progress before, after;
+    uint64_t next;
+
+    ue_engine_progress_mark(&r->e, &before);
+    rig_tick(r);
+    ue_engine_progress_mark(&r->e, &after);
+    if (memcmp(&before, &after, sizeof(before)) == 0) {
+        rig_assert_no_spin(r);
+        return false;
+    }
+    next = ue_engine_next_deadline(&r->e);
+    if (next != UINT64_MAX && next <= r->last_tick_ms)
+        r->past_deadline_progressing++;
+    return true;
+}
+
+/* Move the virtual clock ms forward, then tick the engine once at the new
+ * time. */
+static inline void rig_advance(struct engine_rig *r, uint64_t ms)
+{
+    r->clock_skew_ms += ms;
+    (void)rig_tick_checked(r);
+}
 
 static inline void rig_init(struct engine_rig *r, const char *imsi)
 {
@@ -284,6 +424,12 @@ static inline void rig_init(struct engine_rig *r, const char *imsi)
     assert(rc == 0);
     rc = ue_engine_init(&r->e, &cfg, 1);
     assert(rc == 0);
+    atomic_init(&r->woken, false);
+    rc = pthread_mutex_init(&r->ev_lock, NULL);
+    assert(rc == 0);
+    rc = mono_cond_init(&r->ev_cond);
+    assert(rc == 0);
+    ue_ran_transport_set_event_cb(&r->e.ctx.ran, rig_on_transport_event, r);
     rc = ue_engine_start(&r->e);
     assert(rc == 0);
     (void)rc;
@@ -292,7 +438,9 @@ static inline void rig_init(struct engine_rig *r, const char *imsi)
 static inline void rig_deinit(struct engine_rig *r)
 {
     ue_engine_stop(&r->e);
-    ue_engine_deinit(&r->e);
+    ue_engine_deinit(&r->e);          /* joins the transport's thread */
+    pthread_cond_destroy(&r->ev_cond);
+    pthread_mutex_destroy(&r->ev_lock);
     loopback_gnb_close(&r->gnb);
 }
 
@@ -305,6 +453,8 @@ static inline void rig_send_rrc(struct engine_rig *r, uint32_t ch,
     assert(r->ue_known);
     rc = loopback_gnb_send_rrc(&r->gnb, &r->ue, r->sti, ch, pdu, len);
     assert(rc == 0);
+    r->dl_sent++;
+    r->last_dl_ms = rig_now(r);
     (void)rc;
 }
 
@@ -313,12 +463,16 @@ static inline void rig_send_dl_nas(struct engine_rig *r, const uint8_t *nas,
 {
     assert(r->ue_known);
     loopback_gnb_send_dl_nas(&r->gnb, &r->ue, r->sti, nas, len);
+    r->dl_sent++;
+    r->last_dl_ms = rig_now(r);
 }
 
 static inline void rig_send_rrc_release(struct engine_rig *r)
 {
     assert(r->ue_known);
     loopback_gnb_send_rrc_release(&r->gnb, &r->ue, r->sti);
+    r->dl_sent++;
+    r->last_dl_ms = rig_now(r);
 }
 
 /* Serve one datagram from the UE, waiting up to timeout_ms: false when
@@ -376,14 +530,14 @@ static inline bool rig_serve(struct engine_rig *r, int timeout_ms)
 static inline bool rig_pump(struct engine_rig *r, uint64_t ms,
                             bool (*done)(struct engine_rig *))
 {
-    uint64_t end = ue_timers_now_ms() + ms;
+    uint64_t end = ue_timers_now_ms() + ms;   /* real: socket I/O is */
 
     for (;;) {
-        uint64_t now = ue_timers_now_ms();
-        int rc = ue_engine_tick(&r->e, now);
+        uint64_t now;
 
-        assert(rc == 0);
-        (void)rc;
+        atomic_store(&r->woken, false);       /* this tick takes it */
+        rig_tick(r);                          /* at rig_now() */
+        now = ue_timers_now_ms();
         if (done && done(r))
             return true;
         if (now >= end)
@@ -391,6 +545,100 @@ static inline bool rig_pump(struct engine_rig *r, uint64_t ms,
         if (rig_serve(r, (int)(end - now < 10 ? end - now : 10)))
             while (rig_serve(r, 0))
                 ;                       /* the rest of a burst */
+    }
+}
+
+/*
+ * Tick until the engine's own state is stable (a tick may leave work for
+ * the next: a request it set, a state it entered), at most 8 times, as the
+ * engine worker does; the no-spin invariant is checked after the tick that
+ * changed nothing. False when the engine was still progressing after 8
+ * ticks (counted in settle_capped).
+ */
+static inline bool rig_settle(struct engine_rig *r)
+{
+    for (int i = 0; i < 8; i++)
+        if (!rig_tick_checked(r))
+            return true;
+    r->settle_capped++;
+    return false;
+}
+
+/*
+ * Advance virtual time by step_ms per iteration, up to virtual_ms in all,
+ * stopping early once done(r) holds (done may be NULL). Between steps the
+ * gNB serves what the UE sent, without waiting. The engine is woken as the
+ * engine worker wakes it, never on a period: when its next deadline is
+ * reached (counted in deadline_ticks), when the transport signalled an
+ * event, or when the previous wake-up left it still progressing. A timer
+ * the engine does not report in ue_engine_next_deadline therefore never
+ * fires here. The iteration count is fixed by virtual_ms / step_ms, not by
+ * the real time it takes. Returns done(r) at the end (true without done).
+ *
+ * When the gNB sent a downlink while serving, virtual time stays put until
+ * the transport has woken the engine for it (a wake-up counted after the
+ * serving began), at most RIG_DL_WAKE_MS of real time: the wake-up must
+ * come, so a downlink is handled at the virtual time it was sent. Only the
+ * rig's own downlinks are waited for: an ack to a heartbeat is not.
+ * The uplink is not waited for either: what the UE sends on a tick is
+ * served at the next step only if the loopback has delivered it by then
+ * (on macOS it may not have), so the gNB may see it a step or more of
+ * virtual time later.
+ */
+#define RIG_DL_WAKE_MS 500
+
+/* Wait, in real time, until the transport has woken the engine more than
+ * events_before times; asserts it did within RIG_DL_WAKE_MS. */
+static inline void rig_wait_dl_wake(struct engine_rig *r,
+                                    uint64_t events_before)
+{
+    uint64_t until = mono_now_ms() + RIG_DL_WAKE_MS;
+    int rc = 0;
+    bool woke;
+
+    pthread_mutex_lock(&r->ev_lock);
+    while (r->events == events_before && rc != ETIMEDOUT)
+        rc = mono_cond_wait_until(&r->ev_cond, &r->ev_lock, until);
+    woke = r->events != events_before;
+    pthread_mutex_unlock(&r->ev_lock);
+    if (!woke)
+        fprintf(stderr, "engine rig: no engine wake-up within %d ms of a "
+                "downlink\n", RIG_DL_WAKE_MS);
+    assert(woke);
+}
+
+static inline bool rig_run_until(struct engine_rig *r, uint64_t virtual_ms,
+                                 uint64_t step_ms,
+                                 bool (*done)(struct engine_rig *))
+{
+    uint64_t elapsed = 0;
+    bool progressing = false;
+
+    assert(step_ms > 0);
+    for (;;) {
+        bool due, woken;
+        uint64_t dl_before = r->dl_sent, events_before;
+
+        if (done && done(r))
+            return true;
+        if (elapsed >= virtual_ms)
+            return done ? done(r) : true;
+        r->clock_skew_ms += step_ms;
+        elapsed += step_ms;
+        pthread_mutex_lock(&r->ev_lock);
+        events_before = r->events;
+        pthread_mutex_unlock(&r->ev_lock);
+        while (rig_serve(r, 0))
+            ;
+        if (r->dl_sent != dl_before)
+            rig_wait_dl_wake(r, events_before);
+        due = ue_engine_next_deadline(&r->e) <= rig_now(r);
+        woken = atomic_exchange(&r->woken, false);
+        if (!due && !woken && !progressing)
+            continue;
+        if (due)
+            r->deadline_ticks++;
+        progressing = !rig_settle(r);
     }
 }
 
