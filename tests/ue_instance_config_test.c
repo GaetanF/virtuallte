@@ -490,6 +490,21 @@ static void test_retired_keys(void)
     assert(load_snippet(&cfg, "[sms]\ntransport=auto\n") < 0);
 }
 
+static void test_logging(void)
+{
+    struct ue_instance_config cfg;
+
+    assert(load_snippet(&cfg, "[logging]\nlevel=off\n[logging.domains]\n"
+                              "ims=trace\nstate_bridge=warn\n") == 0);
+    assert(cfg.logging.domain_count == 2);
+    assert(load_snippet(&cfg, "[logging]\nlevel=verbose\n") < 0);
+    assert(strstr(g_err, "level=verbose") && strstr(g_err, "trace"));
+    assert(load_snippet(&cfg, "[logging.domains]\nims=loud\n") < 0);
+    assert(strstr(g_err, "ims=loud"));
+    assert(load_snippet(&cfg, "[logging.domains]\nradio=debug\n") < 0);
+    assert(strstr(g_err, "radio") && strstr(g_err, "unknown domain"));
+}
+
 static void test_backstop(void)
 {
     struct ue_instance_config cfg;
@@ -530,6 +545,7 @@ int main(void)
     test_network_plmn();
     test_msisdn();
     test_retired_keys();
+    test_logging();
     test_backstop();
     test_example();
     return 0;

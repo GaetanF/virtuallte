@@ -1,5 +1,7 @@
 #include "ue_instance_config.h"
 
+#include "../common/log.h"
+
 #include <ctype.h>
 #include <errno.h>
 #include <stdarg.h>
@@ -596,9 +598,19 @@ int ue_instance_config_load_file(struct ue_instance_config *cfg, const char *pat
                 cfg->debug.backstop_ms = (unsigned)v;
             }
         } else if (!strcasecmp(section, "logging")) {
-            if (!strcasecmp(key, "level"))
+            if (!strcasecmp(key, "level")) {
+                if (log_parse_level(value, NULL) < 0)
+                    goto bad_level;
                 snprintf(cfg->logging.level, sizeof(cfg->logging.level), "%s", value);
+            }
         } else if (!strcasecmp(section, "logging.domains")) {
+            if (!log_domain_from_name(key)) {
+                set_err(err, err_cap, "[logging.domains] %s: unknown domain",
+                        key);
+                goto fail;
+            }
+            if (log_parse_level(value, NULL) < 0)
+                goto bad_level;
             if (cfg->logging.domain_count < 16) {
                 int idx = cfg->logging.domain_count;
                 snprintf(cfg->logging.domain_names[idx],
@@ -615,6 +627,10 @@ int ue_instance_config_load_file(struct ue_instance_config *cfg, const char *pat
 
 bad_value:
     set_err(err, err_cap, "[%s] %s=%s: invalid value", section, key, value);
+    goto fail;
+bad_level:
+    set_err(err, err_cap, "[%s] %s=%s: expected off, error, warn, info, "
+            "debug or trace", section, key, value);
 fail:
     fclose(f);
     return -1;
