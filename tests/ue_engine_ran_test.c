@@ -12,6 +12,8 @@
  *   - an RRCRelease while registered returns RRC to idle and keeps MM.
  *   - a cold start with a silent gNB searches with no deadline (no engine
  *     wake-up at all), and registers once the gNB answers.
+ *   - forgetting the network context (RAN loss while registered, radio
+ *     off) drops the host data binding: no stale PSI is resumed.
  */
 #define LOOPBACK_GNB_ENGINE_RIG
 #include "loopback_gnb.h"
@@ -19,7 +21,9 @@
 #include "../src/ue_engine/ue_types.h"
 
 #include <assert.h>
+#include <stdatomic.h>
 #include <stdio.h>
+#include <string.h>
 
 static bool setup_requested(struct engine_rig *r)
 {
@@ -250,6 +254,68 @@ static void test_cold_start_silent_gnb_then_back(void)
     printf("  cold start, silent gNB then back ok\n");
 }
 
+static void bind_host_session(struct ue_engine *e)
+{
+    struct ue_engine_runtime_ip ip;
+    int rc;
+
+    memset(&ip, 0, sizeof(ip));
+    ip.ipv4_addr[0] = 10;
+    ip.ipv4_addr[3] = 1;                /* 10.0.0.1 */
+    rc = ue_up_bind_session(&e->ctx.up, 1, "internet", "ipv4", &ip);
+    assert(rc == 0);
+    (void)rc;
+    assert(e->ctx.up.has_session && e->ctx.up.host_psi == 1);
+}
+
+/*
+ * A host session is bound (PSI 1), then the network context is forgotten,
+ * on the two paths that do it: RAN loss while registered (engine tick,
+ * block 1b) and radio off. The gNB stays silent: no link ever comes up, so
+ * the session is BINDING; it must come out unbound (IDLE, PSI 0), else the
+ * next link-up resumes it as ACTIVE on a PSI the network no longer has.
+ */
+static void test_forget_drops_host_binding(void)
+{
+    static struct engine_rig r;
+    static const uint8_t pkt[20] = { 0x45 };
+    int rc;
+
+    rig_init(&r, "208010123456789");
+    assert(ue_engine_set_radio(&r.e, true) == 0);
+
+    /* RAN loss while registered with an active PDU session. */
+    bind_host_session(&r.e);
+    r.e.ctx.sm.state = UE_SM_ACTIVE;
+    r.e.ctx.mm.state = UE_MM_REGISTERED_HOME;
+    /* No serving cell: the rx thread leaves LOST as it is. */
+    atomic_store(&r.e.ctx.ran.state, UE_RAN_TRANSPORT_LOST);
+    rc = ue_engine_tick(&r.e, ue_timers_now_ms());
+    assert(rc == 0);
+    printf("  RAN loss: has_session=%d host_psi=%d up.state=%d\n",
+           (int)r.e.ctx.up.has_session, r.e.ctx.up.host_psi,
+           (int)r.e.ctx.up.state);
+    assert(!r.e.ctx.up.has_session);
+    assert(r.e.ctx.up.host_psi == 0);
+    assert(r.e.ctx.up.state == UE_UP_IDLE);
+    assert(ue_up_send_uplink(&r.e.ctx.up, pkt, sizeof(pkt)) == -1);
+
+    /* Radio off. */
+    bind_host_session(&r.e);
+    rc = ue_engine_set_radio(&r.e, false);
+    assert(rc == 0);
+    (void)rc;
+    printf("  radio off: has_session=%d host_psi=%d up.state=%d\n",
+           (int)r.e.ctx.up.has_session, r.e.ctx.up.host_psi,
+           (int)r.e.ctx.up.state);
+    assert(!r.e.ctx.up.has_session);
+    assert(r.e.ctx.up.host_psi == 0);
+    assert(r.e.ctx.up.state == UE_UP_IDLE);
+
+    rig_deinit(&r);
+    printf("  forgetting the network context drops the host binding ok\n");
+}
+
 int main(void)
 {
     printf("ue_engine_ran_test\n");
@@ -259,6 +325,7 @@ int main(void)
     test_temporary_reject_retried();
     test_rrc_release_while_registered_keeps_mm();
     test_cold_start_silent_gnb_then_back();
+    test_forget_drops_host_binding();
     printf("ue_engine_ran_test: all passed\n");
     return 0;
 }

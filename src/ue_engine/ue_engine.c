@@ -264,6 +264,16 @@ static void engine_forget_network_context(struct ue_context *ctx)
     (void)ue_ran_transport_refresh_sti(&ctx->ran);
 
     /*
+     * Drop the host data binding: the network no longer has its PDU
+     * session. Kept, ue_up_tick would resume it (SUSPENDED -> ACTIVE) on the
+     * next link-up with the stale PSI, before any new session exists. Only
+     * when one is bound, so a context with none logs nothing. has_session
+     * is written on this (engine) thread only; up->lock is a leaf lock.
+     */
+    if (ctx->up.has_session)
+        ue_up_unbind_session(&ctx->up);
+
+    /*
      * Drop the internal IMS PDU session too. The next state_bridge_poll then
      * propagates ims_pdu_active=false to ims_service (set_pdu_active), which
      * tears down SIP registration. Without this, IMS state survived a radio
