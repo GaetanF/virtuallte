@@ -8,6 +8,7 @@ atomic_int g_shutdown_requested;
 #include "../src/state_bridge/state_bridge.c"
 #include "../src/core.c"
 #include "../src/ims_service/ims_ip.h"
+#include "../src/mbim_frontend/mbim_wire.h"
 #include "../src/usb/usb_raw_gadget.h"
 
 #include <assert.h>
@@ -1108,6 +1109,116 @@ static void test_srs_indications(void)
     g_modem_state = saved;
 }
 
+/* SUBSCRIBER_READY_STATUS query: TelephoneNumbersCount, and the first
+ * number (ASCII) in *number. */
+static uint32_t srs_query(char *number, size_t cap)
+{
+    uint8_t cmd[48] = {0}, resp[512];
+    uint32_t resp_len = 0, count;
+    const uint8_t *ib = resp + 48;
+
+    put_le32(cmd, MBIM_COMMAND_MSG);
+    put_le32(cmd + 4, 48);
+    put_le32(cmd + 8, 9);
+    put_le32(cmd + 12, 1);
+    memcpy(cmd + 20, UUID_BASIC_CONNECT, 16);
+    put_le32(cmd + 36, MBIM_CID_SUBSCRIBER_READY_STATUS);
+    assert(mbim_handlers_handle_command(cmd, 48, &g_modem_state, NULL, resp,
+                                        &resp_len, NULL, NULL));
+    assert(get_le32(resp + 40) == MBIM_STATUS_SUCCESS);
+    count = get_le32(ib + 24);
+    number[0] = '\0';
+    if (count)
+        assert(mbim_wire_read_ascii(ib, get_le32(resp + 44), get_le32(ib + 28),
+                                    get_le32(ib + 32), number, cap) == 0);
+    return count;
+}
+
+/*
+ * The public user identities learned at IMS registration (P-Associated-URI)
+ * stay in IMS: they never become SIM data (identity.msisdn, SRS
+ * TelephoneNumbers). A provisioned EF_MSISDN ([sim] msisdn) is reported as
+ * is, while IMS uses the identity the network gave.
+ */
+static void check_identity_separation(const char *sim_msisdn)
+{
+    char number[64];
+
+    /* A fresh registration. */
+    set_ims_pdu_state(false);
+    ims_wait_registered(false);
+    pthread_mutex_lock(&fake_reg_lock);
+    fake_reg_new = false;
+    pthread_mutex_unlock(&fake_reg_lock);
+    set_ims_pdu_state(true);
+    ims_accept_register();
+    for (int i = 0; i < 100; i++) {
+        assert(state_bridge_poll() == 0);
+        usleep(1000);
+    }
+    /* IMS sends from the learned identity: an SMS-COMMAND to the SC. */
+    pthread_mutex_lock(&fake_reg_lock);
+    fake_msg_len = 0;
+    pthread_mutex_unlock(&fake_reg_lock);
+    assert(state_bridge_send_sms_ims(COMMAND_PDU, sizeof(COMMAND_PDU), NULL) == 0);
+    for (int i = 0; i < 3000; i++) {
+        bool sent;
+
+        pthread_mutex_lock(&fake_reg_lock);
+        sent = fake_msg_len != 0;
+        if (sent) {
+            char from[256];
+
+            sip_copy_hdr(fake_msg, "\r\nFrom:", from, sizeof(from));
+            assert(strstr(from, "<sip:+33600000099@virtuallte.test>"));
+        }
+        pthread_mutex_unlock(&fake_reg_lock);
+        if (sent)
+            break;
+        assert(i < 2999);
+        usleep(1000);
+    }
+    assert(!strcmp(g_modem_state.identity.msisdn, sim_msisdn));
+    if (sim_msisdn[0]) {
+        assert(srs_query(number, sizeof(number)) == 1);
+        assert(!strcmp(number, sim_msisdn));
+    } else {
+        assert(srs_query(number, sizeof(number)) == 0);
+    }
+    set_ims_pdu_state(false);
+    ims_wait_registered(false);
+}
+
+static void set_sim_msisdn(const char *msisdn)
+{
+    struct state_bridge *b = g_default_bridge;
+
+    pthread_mutex_lock(&b->engine_lock);
+    snprintf(b->engine.ctx.cfg.sim.msisdn, sizeof(b->engine.ctx.cfg.sim.msisdn),
+             "%s", msisdn);
+    ue_context_refresh_snapshot(&b->engine.ctx);
+    pthread_mutex_unlock(&b->engine_lock);
+}
+
+static void test_learned_impu_is_not_sim_data(void)
+{
+    struct modem_state saved = g_modem_state;
+
+    drain_responses();
+    g_modem_state.sim_ready = true;
+    /* The default configuration: no [sim] msisdn. */
+    assert(!g_default_bridge->engine.ctx.cfg.sim.msisdn[0]);
+    check_identity_separation("");
+
+    /* A provisioned EF_MSISDN ([sim] msisdn) differing from the IMPU. */
+    set_sim_msisdn("+33612345678");
+    check_identity_separation("+33612345678");
+    set_sim_msisdn("");
+    assert(state_bridge_poll() == 0);
+    g_modem_state = saved;
+    drain_responses();
+}
+
 int main(void)
 {
     modem_state_init_defaults(&g_modem_state);
@@ -1123,6 +1234,7 @@ int main(void)
     test_sms_store_full();
     test_sms_saturation();
     test_deferred_sms_send_lifecycle();
+    test_learned_impu_is_not_sim_data();
     test_deferred_connect();
     test_voice_indications();
     test_srs_indications();
