@@ -444,7 +444,7 @@ tests/uac_port_test: tests/uac_port_test.c tests/usb_fake_backend.h src/uac/uac_
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
 
 clean:
-	rm -f $(TARGET) $(OBJ) $(OBJ:.o=.d) $(TEST_BINS)
+	rm -f $(TARGET) $(OBJ) $(OBJ:.o=.d) $(TEST_BINS) tests/xfrm/esp_xfrm_driver
 	rm -rf tests/*.dSYM
 
 # --- USB qualification tools (not part of the product or of `make check`) ---
@@ -477,6 +477,31 @@ tools/bench/fake_core: $(FAKE_CORE_SRC) $(wildcard src/ue_engine/*.h src/ims_ser
 .PHONY: bench-tools
 bench-tools: $(TARGET) tools/bench/fake_core
 
+# --- ims_esp against Linux XFRM (not part of `make check`) -----------------
+# esp_xfrm_driver bridges ims_esp and the kernel through two network
+# namespaces. Run `make xfrm-check` as the user, not under sudo: the driver
+# is built unprivileged and only the script runs as root (through `sudo`,
+# SEED and COUNT passed on), so the tree gets no root-owned file. Without
+# root or a usable sudo the script prints SKIP. Building under sudo is refused.
+XFRM_DRIVER_SRC := tests/xfrm/esp_xfrm_driver.c src/ims_service/ims_esp.c src/ims_service/ims_ipsec_kdf.c src/ims_service/ims_secagree.c src/common/vlte_crypto.c src/common/log.c
+
+.PHONY: xfrm-check
+ifeq ($(UNAME_S),Linux)
+tests/xfrm/esp_xfrm_driver: $(XFRM_DRIVER_SRC)
+	@if [ -n "$$SUDO_USER" ]; then echo "make: run 'make xfrm-check' as the user, not under sudo (no root-owned build output)" >&2; exit 1; fi
+	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(XFRM_DRIVER_SRC) $(shell pkg-config --libs libcrypto)
+
+xfrm-check: tests/xfrm/esp_xfrm_driver
+	@if [ "$$(id -u)" = 0 ] || ! command -v sudo >/dev/null; then \
+	  tests/xfrm/esp_xfrm_interop.sh; \
+	else \
+	  sudo env SEED="$$SEED" COUNT="$$COUNT" tests/xfrm/esp_xfrm_interop.sh; \
+	fi
+else
+xfrm-check:
+	@echo "SKIP tests/xfrm/esp_xfrm_interop.sh: Linux XFRM only (this is $(UNAME_S))"
+endif
+
 # Every test and tool program is rebuilt when a header changes (see HDRS).
 $(TEST_BINS) tools/usb-qual/iso_gate_dev tools/usb-qual/uac_loop_dev \
-	tools/usb-qual/iso_gate_client tools/bench/fake_core: $(HDRS)
+	tools/usb-qual/iso_gate_client tools/bench/fake_core tests/xfrm/esp_xfrm_driver: $(HDRS)
