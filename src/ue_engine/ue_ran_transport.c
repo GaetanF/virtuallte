@@ -39,6 +39,7 @@
 #include <unistd.h>
 #include <arpa/inet.h>
 #include <netinet/in.h>
+#include <sys/random.h>
 #include <sys/socket.h>
 #include <sys/types.h>
 
@@ -48,6 +49,7 @@
 
 static void *ran_rx_worker(void *arg);
 static void *ran_dns_worker(void *arg);
+static void set_serving_cell_locked(struct ue_ran_transport_ctx *t, int id);
 
 enum {
     UE_RAN_DEFAULT_RLS_PORT    = 4997,
@@ -151,6 +153,24 @@ static int set_nonblock_cloexec(int fd)
     return 0;
 }
 
+/*
+ * A fresh RLS STI from the system entropy source. UERANSIM's gNB indexes
+ * its UEs by STI (and the RRCSetupRequest reuses it as randomValue), so two
+ * UEs, or one UE across context resets, must not repeat one. 0 is never
+ * used. No weaker fallback: -1 when no entropy is available.
+ */
+static int ran_draw_sti(uint64_t *out)
+{
+    uint64_t sti = 0;
+
+    while (sti == 0) {
+        if (getentropy(&sti, sizeof(sti)) != 0)
+            return -1;
+    }
+    *out = sti;
+    return 0;
+}
+
 /* ---- Init / Config ---- */
 
 void ue_ran_transport_init(struct ue_ran_transport_ctx *t)
@@ -168,9 +188,7 @@ void ue_ran_transport_init(struct ue_ran_transport_ctx *t)
     t->heartbeat_interval_ms = UE_RAN_DEFAULT_HB_INTERVAL;
     t->heartbeat_timeout_ms = UE_RAN_DEFAULT_HB_TIMEOUT;
     t->next_pdu_id = 1;
-
-    /* Random STI */
-    t->sti = ((uint64_t)(uint32_t)rand() << 32) | (uint64_t)(uint32_t)rand();
+    /* sti stays 0: drawn by every start and context reset. */
 
     pthread_mutex_init(&t->link_lock, NULL);
     pthread_mutex_init(&t->rx_lock, NULL);
@@ -515,12 +533,20 @@ static void close_retired_locked(struct ue_ran_transport_ctx *t)
 
 int ue_ran_transport_start(struct ue_ran_transport_ctx *t)
 {
+    uint64_t sti;
     int fd;
 
     if (!t)
         return -1;
     if (t->gnb_count == 0)
         return -1;
+
+    /* A new STI per session, drawn before anything changes. */
+    if (ran_draw_sti(&sti) < 0) {
+        LOG_ERR(RAN, "no entropy for the RLS STI errno=%d: transport not "
+                "started", errno);
+        return -1;
+    }
 
     /* Open UDP socket */
     fd = socket(AF_INET, SOCK_DGRAM, 0);
@@ -551,7 +577,13 @@ int ue_ran_transport_start(struct ue_ran_transport_ctx *t)
         retire_fd_locked(t, t->socket_fd);
     memset(t->cells, 0, sizeof(t->cells));
     t->cell_count = 0;
-    t->serving_cell_id = -1;
+    set_serving_cell_locked(t, -1);
+    /* The change marked by stop() (a stopped transport never steps to
+     * deliver it) belongs to the old session: replayed, it would wake the
+     * engine at the first step of this one, no cell heard. The engine
+     * tracks the change itself by serving_epoch. */
+    t->serving_changed = false;
+    t->sti = sti;
     t->socket_fd = fd;
     t->state = UE_RAN_TRANSPORT_SEARCHING;
     dns_kick_locked(t);
@@ -624,7 +656,7 @@ void ue_ran_transport_stop(struct ue_ran_transport_ctx *t)
     t->state = UE_RAN_TRANSPORT_IDLE;
     memset(t->cells, 0, sizeof(t->cells));
     t->cell_count = 0;
-    t->serving_cell_id = -1;
+    set_serving_cell_locked(t, -1);
     /* A resolution in progress is abandoned (its helper killed). */
     if (t->dns_thread_started)
         dns_wake(t);
@@ -638,17 +670,23 @@ void ue_ran_transport_stop(struct ue_ran_transport_ctx *t)
     LOG_INF(RAN, "transport stopped");
 }
 
-void ue_ran_transport_refresh_sti(struct ue_ran_transport_ctx *t)
+int ue_ran_transport_refresh_sti(struct ue_ran_transport_ctx *t)
 {
     uint64_t sti;
 
     if (!t)
-        return;
-    sti = ((uint64_t)(uint32_t)rand() << 32) | (uint64_t)(uint32_t)rand();
+        return -1;
+    /* Drawn outside the lock; published under it for the senders. */
+    if (ran_draw_sti(&sti) < 0) {
+        LOG_ERR(RAN, "no entropy for the RLS STI errno=%d: previous STI "
+                "kept", errno);
+        return -1;
+    }
     pthread_mutex_lock(&t->link_lock);
     t->sti = sti;
     pthread_mutex_unlock(&t->link_lock);
     LOG_DBG(RAN, "RLS STI refreshed");
+    return 0;
 }
 
 void ue_ran_transport_deinit(struct ue_ran_transport_ctx *t)
@@ -698,10 +736,21 @@ void ue_ran_transport_deinit(struct ue_ran_transport_ctx *t)
     t->socket_fd = -1;
     t->wake_rd = t->wake_wr = -1;
     t->dns_wake_rd = t->dns_wake_wr = -1;
-    t->serving_cell_id = -1;
+    set_serving_cell_locked(t, -1);   /* no thread left to wake */
 }
 
 /* ---- Cell management (link_lock held) ---- */
+
+/* The one writer of serving_cell_id: a change (none <-> some included) bumps
+ * serving_epoch and has the rx thread wake the engine (ran_step). */
+static void set_serving_cell_locked(struct ue_ran_transport_ctx *t, int id)
+{
+    if (t->serving_cell_id == id)
+        return;
+    t->serving_cell_id = id;
+    atomic_fetch_add(&t->serving_epoch, 1);
+    t->serving_changed = true;
+}
 
 static struct ue_ran_cell_info *find_cell_by_sti(struct ue_ran_transport_ctx *t,
                                                   uint64_t sti)
@@ -740,9 +789,15 @@ static struct ue_ran_cell_info *alloc_cell(struct ue_ran_transport_ctx *t)
     return NULL;
 }
 
+/*
+ * The strongest cell serves. The current serving cell is kept unless
+ * another is strictly stronger: equal cells never ping-pong, and a static
+ * radio never changes cell (nor wakes the engine) on a heartbeat ack.
+ */
 static void select_best_serving_cell(struct ue_ran_transport_ctx *t)
 {
-    int i, best_dbm = -999, best_id = -1;
+    const struct ue_ran_cell_info *cur = find_cell_by_id(t, t->serving_cell_id);
+    int i, best_dbm = cur ? cur->dbm : -999, best_id = cur ? cur->cell_id : -1;
 
     for (i = 0; i < UE_RAN_TRANSPORT_MAX_CELLS; i++) {
         if (t->cells[i].valid && t->cells[i].dbm > best_dbm) {
@@ -750,7 +805,7 @@ static void select_best_serving_cell(struct ue_ran_transport_ctx *t)
             best_id = t->cells[i].cell_id;
         }
     }
-    t->serving_cell_id = best_id;
+    set_serving_cell_locked(t, best_id);
 }
 
 /* Cells whose last heartbeat ack is older than heartbeat_timeout_ms. */
@@ -925,7 +980,21 @@ static void handle_pdu_transmission(struct ue_ran_transport_ctx *t,
         t->pending_ack_ids[t->pending_ack_count++] = pdu->pdu_id;
 
     if (pdu->pdu_type == UE_RLS_PDU_TYPE_RRC) {
-        /* NAS/RRC PDU → NAS queue (consumed by the engine thread). */
+        struct ue_ran_cell_info *cell;
+        int cell_id = -1;
+
+        /* The source cell, under link_lock and released before rx_lock is
+         * taken: the two are never nested. A stop/start in between bumps
+         * session_gen, checked again under rx_lock below. */
+        pthread_mutex_lock(&t->link_lock);
+        if (t->session_gen == t->rx_session_gen) {
+            cell = find_cell_by_sti(t, pdu->sti);
+            if (cell)
+                cell_id = cell->cell_id;
+        }
+        pthread_mutex_unlock(&t->link_lock);
+
+        /* RRC PDU → NAS queue (consumed by the engine thread). */
         pthread_mutex_lock(&t->rx_lock);
         if (t->session_gen != t->rx_session_gen) {
             /* Read from the previous session's socket: start/stop cleared
@@ -944,11 +1013,13 @@ static void handle_pdu_transmission(struct ue_ran_transport_ctx *t,
         e->pdu_type = UE_RLS_PDU_TYPE_RRC;
         e->psi = 0;
         e->rrc_channel = pdu->payload;  /* DL_CCCH=2, DL_DCCH=3, etc. */
+        e->cell_id = cell_id;
+        e->cell_sti = pdu->sti;
         e->len = (pdu->pdu_len <= UE_RAN_RX_PDU_MAX) ? pdu->pdu_len : UE_RAN_RX_PDU_MAX;
         if (pdu->pdu && e->len > 0)
             memcpy(e->data, pdu->pdu, e->len);
-        LOG_TRC(RAN, "NAS queue: enqueued RRC PDU %u bytes ch=%u (queued=%d)",
-                e->len, e->rrc_channel,
+        LOG_TRC(RAN, "NAS queue: enqueued RRC PDU %u bytes ch=%u cell=%d (queued=%d)",
+                e->len, e->rrc_channel, e->cell_id,
                 (t->nas_queue_tail - t->nas_queue_head + UE_RAN_RX_QUEUE_SIZE) % UE_RAN_RX_QUEUE_SIZE);
         pthread_mutex_unlock(&t->rx_lock);
         t->nas_queued = true;
@@ -1124,7 +1195,7 @@ static int ran_step(struct ue_ran_transport_ctx *t, int fd, uint64_t now_ms,
                     uint64_t *next_deadline_ms)
 {
     int events = 0, rx;
-    bool changed, more = false, hb_kick;
+    bool changed, serving_changed, more = false, hb_kick;
     uint64_t next;
 
     expire_cells(t, now_ms);
@@ -1159,6 +1230,8 @@ static int ran_step(struct ue_ran_transport_ctx *t, int fd, uint64_t now_ms,
 
     pthread_mutex_lock(&t->link_lock);
     changed = update_state_locked(t);
+    serving_changed = t->serving_changed;
+    t->serving_changed = false;
     next = next_cell_expiry_locked(t);
     pthread_mutex_unlock(&t->link_lock);
 
@@ -1174,7 +1247,7 @@ static int ran_step(struct ue_ran_transport_ctx *t, int fd, uint64_t now_ms,
 
     /* Wake the engine without any transport lock held: it takes its own
      * lock, then rx_lock to dequeue. */
-    if ((changed || t->nas_queued) && t->on_event)
+    if ((changed || serving_changed || t->nas_queued) && t->on_event)
         t->on_event(t->on_event_ctx);
     t->nas_queued = false;
 
@@ -1351,11 +1424,11 @@ int ue_ran_transport_send_data_pdu(struct ue_ran_transport_ctx *t,
     return 0;
 }
 
-/* ---- Receive NAS PDU ---- */
+/* ---- Receive downlink RRC PDU ---- */
 
-int ue_ran_transport_recv_nas_pdu(struct ue_ran_transport_ctx *t,
+int ue_ran_transport_recv_rrc_pdu(struct ue_ran_transport_ctx *t,
                                   uint8_t *buf, size_t buf_len,
-                                  uint32_t *rrc_channel_out)
+                                  struct ue_ran_rrc_meta *meta)
 {
     struct ue_ran_rx_entry *e;
     uint32_t copy_len;
@@ -1373,9 +1446,13 @@ int ue_ran_transport_recv_nas_pdu(struct ue_ran_transport_ctx *t,
 
     copy_len = (e->len <= (uint32_t)buf_len) ? e->len : (uint32_t)buf_len;
     memcpy(buf, e->data, copy_len);
-    if (rrc_channel_out)
-        *rrc_channel_out = e->rrc_channel;
-    LOG_TRC(RAN, "NAS PDU recv %u bytes ch=%u", copy_len, e->rrc_channel);
+    if (meta) {
+        meta->channel = e->rrc_channel;
+        meta->cell_id = e->cell_id;
+        meta->cell_sti = e->cell_sti;
+    }
+    LOG_TRC(RAN, "RRC PDU recv %u bytes ch=%u cell=%d", copy_len,
+            e->rrc_channel, e->cell_id);
     rx_queue_pop(&t->nas_queue_head);
     pthread_mutex_unlock(&t->rx_lock);
 
@@ -1432,4 +1509,29 @@ int ue_ran_transport_serving_cell_dbm(const struct ue_ran_transport_ctx *t)
     }
     pthread_mutex_unlock(&m->link_lock);
     return dbm;
+}
+
+bool ue_ran_transport_get_serving_cell(const struct ue_ran_transport_ctx *t,
+                                       struct ue_ran_serving_cell *out)
+{
+    struct ue_ran_transport_ctx *m = (struct ue_ran_transport_ctx *)t;
+    const struct ue_ran_cell_info *cell;
+
+    out->cell_id = -1;
+    out->sti = 0;
+    out->dbm = -999;
+    out->epoch = 0;
+    if (!t)
+        return false;
+
+    pthread_mutex_lock(&m->link_lock);
+    out->epoch = atomic_load(&m->serving_epoch);
+    cell = find_cell_by_id(m, m->serving_cell_id);
+    if (cell) {
+        out->cell_id = cell->cell_id;
+        out->sti = cell->sti;
+        out->dbm = cell->dbm;
+    }
+    pthread_mutex_unlock(&m->link_lock);
+    return cell != NULL;
 }

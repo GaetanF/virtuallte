@@ -382,9 +382,11 @@ static void radio_off_then_on(struct loopback *lb)
  * Connectivity loss: the gNB stops answering. Its cell expires, the link is
  * LOST, and the engine (woken by the transport, no backstop) drops the
  * registration and the PDU sessions; once the gNB answers again the UE
- * registers afresh and brings both sessions back.
+ * registers afresh and brings both sessions back. With extra_silent_ms the
+ * gNB stays silent that much longer after the drop: searching has no
+ * deadline, so the UE still comes back once the gNB answers.
  */
-static void gnb_lost_then_back(struct loopback *lb)
+static void gnb_lost_then_back(struct loopback *lb, uint64_t extra_silent_ms)
 {
     struct ue_engine_snapshot snap;
     bool dropped = false;
@@ -400,6 +402,8 @@ static void gnb_lost_then_back(struct loopback *lb)
     assert(dropped);
     /* Heartbeat timeout 2 s, then at most one heartbeat interval. */
     assert(ue_timers_now_ms() - start < 3500);
+    if (extra_silent_ms)
+        loopback_pump(lb, extra_silent_ms, NULL);
 
     lb->silent = false;
     lb->setup = lb->setup_complete = lb->auth = lb->security = false;
@@ -408,8 +412,16 @@ static void gnb_lost_then_back(struct loopback *lb)
     assert(loopback_pump(lb, 10000, both_up));
     assert(lb->setup && lb->auth && lb->security);
     assert(snapshot_matches(UE_SM_ACTIVE, &snap));
-    printf("  gNB lost and back: re-registered in %llu ms\n",
+    printf("  gNB lost (+%llu ms silent) and back: re-registered in %llu ms\n",
+           (unsigned long long)extra_silent_ms,
            (unsigned long long)(ue_timers_now_ms() - start));
+}
+
+/* The gNB stays silent 5 s past the drop, longer than the old 3 x 1200 ms
+ * cell-selection retries after which MM gave up for good. */
+static void gnb_lost_long_then_back(struct loopback *lb)
+{
+    gnb_lost_then_back(lb, 5000);
 }
 
 static void run_scenario_with(const struct subscriber *sub, bool stop_during_auth,
@@ -483,7 +495,9 @@ static void run_scenario_with(const struct subscriber *sub, bool stop_during_aut
         radio_off_then_on(&lb);         /* and again: nothing left over */
     }
     if (cycle == 3)
-        gnb_lost_then_back(&lb);
+        gnb_lost_then_back(&lb, 0);
+    if (cycle == 4)
+        gnb_lost_long_then_back(&lb);
     state_bridge_shutdown_default();
     close(lb.fd);
 }
@@ -523,5 +537,6 @@ int main(void)
     run_scenario(false, 1);
     run_scenario(false, 2);
     run_scenario(false, 3);
+    run_scenario(false, 4);
     return 0;
 }

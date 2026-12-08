@@ -311,22 +311,19 @@ bool mbim_indications_emit_register_state(struct mbim_indications_state *st,
     return true;
 }
 
-bool mbim_indications_emit_radio_state(struct mbim_indications_state *st,
-                                       mbim_indications_enqueue_fn enqueue,
-                                       void *user)
+bool mbim_indications_emit_radio_state(mbim_indications_enqueue_fn enqueue,
+                                       void *user, bool hw_on, bool sw_on)
 {
-    uint8_t payload[8];
-    if (st->radio_state_sent)
-        return false;
-    memset(payload, 0, sizeof(payload));
-    put_le32(&payload[0], 1);
-    put_le32(&payload[4], 1);
+    struct mbim_basic_connect_radio_state rs;
 
-    if (!queue_indication_uuid_cid(enqueue, user, UUID_BASIC_CONNECT, 3, payload, sizeof(payload)))
+    put_le32(&rs.hwradiostate, hw_on ? 1 : 0);
+    put_le32(&rs.swradiostate, sw_on ? 1 : 0);
+    if (!queue_indication_uuid_cid(enqueue, user, UUID_BASIC_CONNECT,
+                                   MBIM_CID_RADIO_STATE, (const uint8_t *)&rs,
+                                   (uint32_t)sizeof(rs)))
         return false;
-    st->radio_state_sent = true;
-    LOG_DBG(MBIM, "emitted MBIM_RADIO_STATE indication");
-    LOG_DBG(MBIM, "emit indication type=%d", 3);
+    LOG_DBG(MBIM, "emitted MBIM_RADIO_STATE indication hw=%u sw=%u",
+            hw_on ? 1u : 0u, sw_on ? 1u : 0u);
     return true;
 }
 

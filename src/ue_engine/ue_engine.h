@@ -41,6 +41,7 @@ struct ue_engine_progress {
     bool radio_on, data_wanted, waiting_core_response;
     bool ims_pdu_requested, ims_pdu_establishing, ims_pdu_active;
     bool has_session;
+    uint32_t ran_serving_epoch;
 };
 void ue_engine_progress_mark(const struct ue_engine *engine,
                              struct ue_engine_progress *out);

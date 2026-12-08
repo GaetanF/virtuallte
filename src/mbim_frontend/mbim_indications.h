@@ -10,7 +10,6 @@ struct mbim_indications_state {
     bool sms_cfg_sent;
     bool packet_service_sent;
     bool register_state_sent;
-    bool radio_state_sent;
 };
 
 typedef bool (*mbim_indications_enqueue_fn)(void *user,
@@ -71,10 +70,11 @@ bool mbim_indications_emit_register_state(
     mbim_indications_enqueue_fn enqueue,
     void *user);
 
-bool mbim_indications_emit_radio_state(
-    struct mbim_indications_state *st,
-    mbim_indications_enqueue_fn enqueue,
-    void *user);
+/* RADIO_STATE (Basic Connect CID 3), MBIM_RADIO_STATE_INFO {HwRadioState,
+ * SwRadioState}. Every call emits: one indication per change is the
+ * caller's rule. */
+bool mbim_indications_emit_radio_state(mbim_indications_enqueue_fn enqueue,
+                                       void *user, bool hw_on, bool sw_on);
 
 bool mbim_indications_emit_connect(
     mbim_indications_enqueue_fn enqueue,

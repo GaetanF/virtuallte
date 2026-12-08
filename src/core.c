@@ -59,6 +59,9 @@ struct core_runtime_context {
     struct mbim_subscriptions subs;
     struct mbim_srs_snapshot srs_ref;
     bool srs_ref_valid;       /* only between MBIM OPEN and CLOSE/session loss */
+    /* RADIO_STATE baseline (hw, sw): same rule as srs_ref. */
+    bool radio_ref_valid;
+    bool radio_ref_hw, radio_ref_sw;
     uint32_t voice_gen_seen;
     bool sms_send_pending;
     uint32_t sms_send_tid;
@@ -326,6 +329,9 @@ static void core_mbim_open_srs_baseline(void)
     mbim_subscriptions_reset(&g_core_ctx.subs);
     mbim_srs_snapshot_take(&g_core_ctx.srs_ref, &g_modem_state);
     g_core_ctx.srs_ref_valid = true;
+    g_core_ctx.radio_ref_hw = g_modem_state.radio_hw_on;
+    g_core_ctx.radio_ref_sw = g_modem_state.radio_sw_on;
+    g_core_ctx.radio_ref_valid = true;
 }
 
 static void reset_mbim_standard_indication_state(void)
@@ -337,6 +343,7 @@ static void reset_mbim_standard_indication_state(void)
     g_core_ctx.pending_voice_ind = false;
     /* CLOSE / session lost: no SRS indication until the next OPEN. */
     g_core_ctx.srs_ref_valid = false;
+    g_core_ctx.radio_ref_valid = false;
     core_abandon_deferred_commands("MBIM session reset");
     g_core_ctx.notif_pending = false;
     g_core_ctx.notif_armed = false;
@@ -650,6 +657,15 @@ static bool srs_changed(void)
     return !mbim_srs_snapshot_equal(&cur, &g_core_ctx.srs_ref);
 }
 
+/* RADIO_STATE: the radio state moved against the last announced (or
+ * baseline) value, between OPEN and CLOSE. */
+static bool radio_state_changed(void)
+{
+    return g_core_ctx.radio_ref_valid &&
+           (g_modem_state.radio_hw_on != g_core_ctx.radio_ref_hw ||
+            g_modem_state.radio_sw_on != g_core_ctx.radio_ref_sw);
+}
+
 static bool core_has_pending_mbim_work(void)
 {
     if (mbim_resp_pending())
@@ -669,6 +685,8 @@ static bool core_has_pending_mbim_work(void)
          state_bridge_voice_generation() != g_core_ctx.voice_gen_seen))
         return true;
     if (srs_changed())
+        return true;
+    if (radio_state_changed())
         return true;
     return false;
 }
@@ -1119,11 +1137,6 @@ __attribute__((unused)) static void mbim_emit_register_state_indication(int fd)
     mbim_indications_emit_register_state(&g_core_ctx.mbim_ind_state, mbim_enqueue_indication_blob, &fd);
 }
 
-__attribute__((unused)) static void mbim_emit_radio_state_indication(int fd)
-{
-    mbim_indications_emit_radio_state(&g_core_ctx.mbim_ind_state, mbim_enqueue_indication_blob, &fd);
-}
-
 __attribute__((unused)) static void mbim_emit_connect_indication(int fd)
 {
     mbim_indications_emit_connect(mbim_enqueue_indication_blob, &fd);
@@ -1476,6 +1489,22 @@ static void drain_pending_indications(int fd)
                 mbim_indications_emit_subscriber_ready_status(
                     mbim_enqueue_indication_blob, &fd, &g_modem_state))
                 g_core_ctx.srs_ref = cur;
+        }
+    }
+
+    /* RADIO_STATE: same rule, one indication per change of (hw, sw)
+     * against the last announced state, whoever made it (CLI, AT, or the
+     * host's own SET once state_bridge_poll publishes it). */
+    if (radio_state_changed() && !mbim_resp_queue_full()) {
+        bool hw = g_modem_state.radio_hw_on;
+        bool sw = g_modem_state.radio_sw_on;
+
+        if (!mbim_subscriptions_allows(&g_core_ctx.subs, UUID_BASIC_CONNECT,
+                                       MBIM_CID_RADIO_STATE) ||
+            mbim_indications_emit_radio_state(mbim_enqueue_indication_blob,
+                                              &fd, hw, sw)) {
+            g_core_ctx.radio_ref_hw = hw;
+            g_core_ctx.radio_ref_sw = sw;
         }
     }
 }

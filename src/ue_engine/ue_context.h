@@ -55,6 +55,9 @@ struct ue_context {
 
     /* RAN transport toward gNB (target: real RLS/UDP) */
     struct ue_ran_transport_ctx ran;
+    /* ran.serving_epoch last acted on by the engine tick. */
+    uint32_t ran_serving_epoch_seen;
+    bool ran_had_serving_cell;   /* at ran_serving_epoch_seen */
 
     /* RRC connection state */
     enum ue_rrc_state rrc_state;

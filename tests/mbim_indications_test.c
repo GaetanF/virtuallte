@@ -181,16 +181,30 @@ static void test_register_roaming(void)
     assert(!memcmp(p + 48, "2\0" "0\0" "8\0" "9\0" "2\0", 10));
 }
 
-static void test_once_only_stateful_indications(void)
+/* RADIO_STATE: every call emits (one indication per change is the caller's
+ * rule), with the hardware and software radio states given. */
+static void test_radio_state(void)
 {
-    struct mbim_indications_state st;
     struct capture c = {0};
+    const uint8_t *p;
 
-    mbim_indications_reset(&st);
-    assert(mbim_indications_emit_radio_state(&st, capture_enqueue, &c));
-    assert_indication(&c, UUID_BASIC_CONNECT, MBIM_CID_RADIO_STATE, 8);
-    assert(!mbim_indications_emit_radio_state(&st, capture_enqueue, &c));
-    assert(c.count == 1);
+    assert(mbim_indications_emit_radio_state(capture_enqueue, &c, true, false));
+    p = assert_indication(&c, UUID_BASIC_CONNECT, MBIM_CID_RADIO_STATE, 8);
+    assert(le32(p) == 1);
+    assert(le32(p + 4) == 0);
+
+    assert(mbim_indications_emit_radio_state(capture_enqueue, &c, true, true));
+    assert(c.count == 2);
+    c.count = 1;                       /* assert_indication checks the last one */
+    p = assert_indication(&c, UUID_BASIC_CONNECT, MBIM_CID_RADIO_STATE, 8);
+    assert(le32(p) == 1);
+    assert(le32(p + 4) == 1);
+
+    c.count = 0;
+    assert(mbim_indications_emit_radio_state(capture_enqueue, &c, false, true));
+    p = assert_indication(&c, UUID_BASIC_CONNECT, MBIM_CID_RADIO_STATE, 8);
+    assert(le32(p) == 0);
+    assert(le32(p + 4) == 1);
 }
 
 static void test_subscriber_ready_status(void)
@@ -228,12 +242,10 @@ static void test_subscriber_ready_status(void)
 
 static void test_enqueue_failure_allows_retry(void)
 {
-    struct mbim_indications_state st;
     struct capture c = {0};
 
-    mbim_indications_reset(&st);
-    assert(!mbim_indications_emit_radio_state(&st, reject_enqueue, NULL));
-    assert(mbim_indications_emit_radio_state(&st, capture_enqueue, &c));
+    assert(!mbim_indications_emit_radio_state(reject_enqueue, NULL, true, true));
+    assert(mbim_indications_emit_radio_state(capture_enqueue, &c, true, true));
     assert_indication(&c, UUID_BASIC_CONNECT, MBIM_CID_RADIO_STATE, 8);
 
     memset(&c, 0, sizeof(c));
@@ -250,7 +262,7 @@ int main(void)
     test_packet_service_attached();
     test_register_home_operator_name();
     test_register_roaming();
-    test_once_only_stateful_indications();
+    test_radio_state();
     test_subscriber_ready_status();
     test_enqueue_failure_allows_retry();
     return 0;

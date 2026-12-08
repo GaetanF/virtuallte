@@ -1,6 +1,7 @@
 #include "ue_engine.h"
 
 #include <errno.h>
+#include <stdatomic.h>
 #include <string.h>
 #include <strings.h>
 #include <stdlib.h>
@@ -205,6 +206,17 @@ static void engine_reset_rrc_tracking(struct ue_context *ctx)
     ctx->no_dl_warned = false;
 }
 
+/*
+ * RRCRelease: the connection is gone, RRC is idle again. MM is left alone:
+ * a registration still wanted (a retry after a reject) gets a fresh RRC
+ * setup at step 5b; a registered UE stays registered, in RRC idle.
+ */
+static void engine_handle_rrc_release(struct ue_context *ctx)
+{
+    engine_reset_rrc_tracking(ctx);
+    LOG_INF(RRC, "RRCRelease received");
+}
+
 static void engine_clear_nas_identity_context(struct ue_context *ctx)
 {
     memset(&ctx->nas_sec, 0, sizeof(ctx->nas_sec));
@@ -248,7 +260,25 @@ static void engine_forget_network_context(struct ue_context *ctx)
     engine_reset_rrc_tracking(ctx);
     engine_clear_nas_identity_context(ctx);
     engine_clear_sm_runtime(ctx);
-    ue_ran_transport_refresh_sti(&ctx->ran);
+    /* On failure (logged) the previous STI, also entropy-drawn, stays. */
+    (void)ue_ran_transport_refresh_sti(&ctx->ran);
+
+    /*
+     * The serving cell is the network's too: the next one heard is a first
+     * cell (block 1c). Radio off stops the transport, but the engine does
+     * not tick while off, so it never sees the cell go by serving_epoch.
+     */
+    ctx->ran_had_serving_cell = false;
+
+    /*
+     * Drop the host data binding: the network no longer has its PDU
+     * session. Kept, ue_up_tick would resume it (SUSPENDED -> ACTIVE) on the
+     * next link-up with the stale PSI, before any new session exists. Only
+     * when one is bound, so a context with none logs nothing. has_session
+     * is written on this (engine) thread only; up->lock is a leaf lock.
+     */
+    if (ctx->up.has_session)
+        ue_up_unbind_session(&ctx->up);
 
     /*
      * Drop the internal IMS PDU session too. The next state_bridge_poll then
@@ -549,20 +579,12 @@ static void engine_process_nas_event(struct ue_context *ctx,
 
     case UE_NAS_EVENT_REGISTRATION_REJECT: {
         /*
-         * Real registration rejected by the network.
-         * Map 5GMM cause to our reject cause enum.
+         * Real registration rejected by the network: MM gets the raw 5GMM
+         * cause, classifies it and keeps it.
          */
-        enum ue_mm_reg_reject_cause cause = UE_MM_REG_REJECT_CONGESTION;
-        switch (event->mm_cause) {
-        case 3:  cause = UE_MM_REG_REJECT_ILLEGAL_UE; break;
-        case 11: cause = UE_MM_REG_REJECT_PLMN_NOT_ALLOWED; break;
-        case 12: cause = UE_MM_REG_REJECT_TA_NOT_ALLOWED; break;
-        case 22: cause = UE_MM_REG_REJECT_CONGESTION; break;
-        default: cause = UE_MM_REG_REJECT_CONGESTION; break;
-        }
         LOG_WRN(MM, "Registration Reject cause=%u", event->mm_cause);
         ctx->waiting_core_response = false;
-        ue_mm_on_registration_reject(&ctx->mm, cause);
+        ue_mm_on_registration_reject(&ctx->mm, event->mm_cause);
         break;
     }
 
@@ -1127,6 +1149,54 @@ static void engine_handle_rrc_setup(struct ue_context *ctx,
 }
 
 /*
+ * A decoded DL-DCCH message, on the channel's own decoder or the fallback
+ * (which logs less): DLInformationTransfer to NAS, RRCSetup, RRCRelease.
+ */
+static void engine_dispatch_dl_dcch(struct ue_context *ctx,
+                                    const struct ue_rrc_message *rrc_msg,
+                                    uint64_t now_ms, bool fallback)
+{
+    if (rrc_msg->type == UE_RRC_DL_INFO_TRANSFER &&
+        rrc_msg->nas_pdu && rrc_msg->nas_len > 0) {
+        if (!fallback) {
+            uint32_t i;
+            char hex[512] = "";
+            int hpos = 0;
+            uint32_t dump = rrc_msg->nas_len < 96 ? rrc_msg->nas_len : 96;
+            for (i = 0; i < dump && hpos < (int)sizeof(hex) - 4; i++)
+                hpos += snprintf(hex + hpos, sizeof(hex) - (size_t)hpos,
+                                 "%s%02x", i ? " " : "", rrc_msg->nas_pdu[i]);
+            LOG_TRC(NAS, "DLInformationTransfer NAS len=%u hex=%s%s",
+                    rrc_msg->nas_len, hex, rrc_msg->nas_len > dump ? " ..." : "");
+        }
+        LOG_DBG(NAS, "DLInformationTransfer%s: NAS PDU %d bytes",
+                fallback ? " fallback" : "", rrc_msg->nas_len);
+        decode_and_process_nas(ctx, (uint8_t *)rrc_msg->nas_pdu,
+                               rrc_msg->nas_len);
+    } else if (rrc_msg->type == UE_RRC_SETUP) {
+        engine_handle_rrc_setup(ctx, rrc_msg, now_ms);
+    } else if (rrc_msg->type == UE_RRC_RELEASE) {
+        engine_handle_rrc_release(ctx);
+    }
+}
+
+/*
+ * Broadcast RRC (MIB on BCCH-BCH, SIB1 on BCCH-DL-SCH, paging on PCCH):
+ * never a dedicated RRC message nor NAS. Dropped for now; decoding SIB1
+ * comes with cell selection.
+ */
+static void engine_handle_broadcast(struct ue_context *ctx,
+                                    const struct ue_ran_rrc_meta *meta,
+                                    const uint8_t *pdu, size_t len)
+{
+    (void)ctx;
+    (void)pdu;
+    LOG_TRC(RRC, "broadcast ch=%u %zu bytes from cell %d (sti %016llx) dropped",
+            meta->channel, len, meta->cell_id,
+            (unsigned long long)meta->cell_sti);
+}
+
+/*
  * Initiate RRC connection setup by sending RRCSetupRequest.
  */
 static void engine_initiate_rrc_setup(struct ue_context *ctx, uint64_t now_ms)
@@ -1198,6 +1268,23 @@ static int engine_real_tick(struct ue_context *ctx, uint64_t now_ms)
     }
 
     /*
+     * 1c. Serving cell change (the transport wakes us on it). Recorded only:
+     * what a change while RRC CONNECTED means (RLF, reselection) is not
+     * decided here. cell_id is the transport's local counter, not an NCI.
+     */
+    if (atomic_load(&ctx->ran.serving_epoch) != ctx->ran_serving_epoch_seen) {
+        struct ue_ran_serving_cell sc;
+        bool has_cell = ue_ran_transport_get_serving_cell(&ctx->ran, &sc);
+
+        ctx->ran_serving_epoch_seen = sc.epoch;
+        if (has_cell && ctx->ran_had_serving_cell)
+            LOG_INF(RAN, "serving cell changed id=%d", sc.cell_id);
+        else if (has_cell)   /* first cell: the transport logs it at INFO */
+            LOG_DBG(RAN, "serving cell changed id=%d", sc.cell_id);
+        ctx->ran_had_serving_cell = has_cell;
+    }
+
+    /*
      * 2. MM/SM ticks for timeout handling.
      *
      * In REAL backend, once the initial NAS was sent in RRCSetupComplete,
@@ -1218,18 +1305,37 @@ static int engine_real_tick(struct ue_context *ctx, uint64_t now_ms)
      *   b) Handle RRCSetup by sending RRCSetupComplete
      *   c) Decode the NAS PDU and inject into MM/SM
      *
-     * The rrc_channel from RLS payload tells us which decode path to try first:
-     *   DL_CCCH = 2 (CCCH: RRCSetup)
-     *   DL_DCCH = 3 (DCCH: DLInformationTransfer, RRCRelease, etc.)
+     * The channel from the RLS payload routes the PDU before any decode:
+     *   BCCH-BCH, BCCH-DL-SCH, PCCH: broadcast (engine_handle_broadcast),
+     *     never a dedicated RRC message nor NAS;
+     *   DL_CCCH = 2 (CCCH: RRCSetup), DL_DCCH = 3 (DCCH:
+     *     DLInformationTransfer, RRCRelease, etc.): which decoder to try
+     *     first, the other one and raw NAS as fallbacks;
+     *   anything else (uplink channels, unknown values): dropped.
      */
     {
-        uint32_t rrc_channel = 0;
-        while ((nas_len = ue_ran_transport_recv_nas_pdu(&ctx->ran,
+        struct ue_ran_rrc_meta meta;
+        while ((nas_len = ue_ran_transport_recv_rrc_pdu(&ctx->ran,
                                                         nas_buf,
                                                         sizeof(nas_buf),
-                                                        &rrc_channel)) > 0) {
+                                                        &meta)) > 0) {
+            const uint32_t rrc_channel = meta.channel;
             struct ue_rrc_message rrc_msg;
             bool decoded = false;
+
+            if (rrc_channel == UE_RRC_CHANNEL_BCCH_BCH ||
+                rrc_channel == UE_RRC_CHANNEL_BCCH_DL_SCH ||
+                rrc_channel == UE_RRC_CHANNEL_PCCH) {
+                engine_handle_broadcast(ctx, &meta, nas_buf, (size_t)nas_len);
+                continue;
+            }
+            if (rrc_channel != UE_RRC_CHANNEL_DL_CCCH &&
+                rrc_channel != UE_RRC_CHANNEL_DL_DCCH) {
+                LOG_DBG(RRC, "DL PDU on channel %u (%d bytes, cell %d) dropped: "
+                        "not a downlink channel", rrc_channel, nas_len,
+                        meta.cell_id);
+                continue;
+            }
 
             LOG_TRC(RRC, "DL PDU %d bytes ch=%u, attempting RRC decode", nas_len, rrc_channel);
             if (nas_len >= 8)
@@ -1269,31 +1375,12 @@ static int engine_real_tick(struct ue_context *ctx, uint64_t now_ms)
                     LOG_DBG(RRC, "DL-DCCH decoded: type=%d tx_id=%u%s",
                             rrc_msg.type, rrc_msg.rrc_transaction_id,
                             ctx->waiting_core_response ? " [post-setup]" : "");
-                    if (rrc_msg.type == UE_RRC_DL_INFO_TRANSFER &&
-                        rrc_msg.nas_pdu && rrc_msg.nas_len > 0) {
-                        {
-                            uint32_t i;
-                            char hex[512] = "";
-                            int hpos = 0;
-                            uint32_t dump = rrc_msg.nas_len < 96 ? rrc_msg.nas_len : 96;
-                            for (i = 0; i < dump && hpos < (int)sizeof(hex) - 4; i++)
-                                hpos += snprintf(hex + hpos, sizeof(hex) - (size_t)hpos,
-                                                 "%s%02x", i ? " " : "", rrc_msg.nas_pdu[i]);
-                            LOG_TRC(NAS, "DLInformationTransfer NAS len=%u hex=%s%s",
-                                    rrc_msg.nas_len, hex, rrc_msg.nas_len > dump ? " ..." : "");
-                        }
-                        LOG_DBG(NAS, "DLInformationTransfer: NAS PDU %d bytes", rrc_msg.nas_len);
-                        decode_and_process_nas(ctx,
-                                               (uint8_t *)rrc_msg.nas_pdu,
-                                               rrc_msg.nas_len);
-                    } else if (rrc_msg.type == UE_RRC_SETUP) {
-                        engine_handle_rrc_setup(ctx, &rrc_msg, now_ms);
-                    }
+                    engine_dispatch_dl_dcch(ctx, &rrc_msg, now_ms, false);
                     decoded = true;
                 }
             }
 
-            /* Fallback: try both decoders if channel unknown or first try failed */
+            /* Fallback (dedicated channels only): the first decoder failed */
             if (!decoded) {
                 int ret_dc, ret_cc;
                 ret_dc = ue_rrc_decode_dl_dcch(nas_buf, (size_t)nas_len, &rrc_msg);
@@ -1302,15 +1389,7 @@ static int engine_real_tick(struct ue_context *ctx, uint64_t now_ms)
                     LOG_DBG(RRC, "DL-DCCH fallback decoded: type=%d%s",
                             rrc_msg.type,
                             ctx->waiting_core_response ? " [post-setup]" : "");
-                    if (rrc_msg.type == UE_RRC_DL_INFO_TRANSFER &&
-                        rrc_msg.nas_pdu && rrc_msg.nas_len > 0) {
-                        LOG_DBG(NAS, "DLInformationTransfer fallback: NAS PDU %d bytes", rrc_msg.nas_len);
-                        decode_and_process_nas(ctx,
-                                               (uint8_t *)rrc_msg.nas_pdu,
-                                               rrc_msg.nas_len);
-                    } else if (rrc_msg.type == UE_RRC_SETUP) {
-                        engine_handle_rrc_setup(ctx, &rrc_msg, now_ms);
-                    }
+                    engine_dispatch_dl_dcch(ctx, &rrc_msg, now_ms, true);
                     continue;
                 }
 
@@ -1335,9 +1414,9 @@ static int engine_real_tick(struct ue_context *ctx, uint64_t now_ms)
                     continue;
                 }
 
-                /* Classification: broadcast vs dedicated */
+                /* Dedicated channel, no RRC decoder took it. */
                 if (ctx->waiting_core_response) {
-                    LOG_DBG(RRC, "post-setup PDU #%u: ch=%u %d bytes — not RRC (likely broadcast)",
+                    LOG_DBG(RRC, "post-setup PDU #%u: ch=%u %d bytes not RRC, trying raw NAS",
                             ctx->post_setup_pdu_count, rrc_channel, nas_len);
                 } else {
                     LOG_DBG(RRC, "DL PDU ch=%u %d bytes: all decoders failed, trying raw NAS",
@@ -1563,14 +1642,13 @@ uint64_t ue_engine_next_deadline(const struct ue_engine *engine)
         return UINT64_MAX;
     ctx = &engine->ctx;
 
-    /* MM: retry/timeout of the registration (ue_mm_tick), paused while the
-     * post-setup window waits for the core. */
+    /* MM: registration response timeout (ue_mm_tick), paused while the
+     * post-setup window waits for the core. Searching for a cell has no
+     * deadline: the transport's state change wakes the engine. */
     if (!ctx->waiting_core_response && ctx->mm.register_requested &&
         ctx->mm.next_step_deadline_ms != 0 &&
-        ((ctx->mm.state == UE_MM_SEARCHING &&
-          ctx->mm.proc_step == UE_MM_STEP_WAIT_CELL_SELECTION) ||
-         (ctx->mm.state == UE_MM_REGISTERING &&
-          ctx->mm.proc_step == UE_MM_STEP_WAIT_REGISTRATION_RESPONSE)))
+        ctx->mm.state == UE_MM_REGISTERING &&
+        ctx->mm.proc_step == UE_MM_STEP_WAIT_REGISTRATION_RESPONSE)
         next = min_u64(next, ctx->mm.next_step_deadline_ms);
 
     /* SM: T3580 retransmission, release wait (ue_sm_tick). */
@@ -1615,6 +1693,7 @@ void ue_engine_progress_mark(const struct ue_engine *engine,
     out->ims_pdu_establishing = ctx->ims_pdu_establishing;
     out->ims_pdu_active = ctx->ims_pdu_active;
     out->has_session = ctx->up.has_session;
+    out->ran_serving_epoch = atomic_load(&ctx->ran.serving_epoch);
 }
 
 int ue_engine_set_radio(struct ue_engine *engine, bool on)

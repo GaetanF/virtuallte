@@ -78,6 +78,7 @@ enum ue_rrc_msg_type {
     UE_RRC_SETUP_REQUEST,          /* UL-CCCH: RRCSetupRequest */
     UE_RRC_SETUP,                  /* DL-CCCH: RRCSetup */
     UE_RRC_SETUP_COMPLETE,         /* UL-DCCH: RRCSetupComplete */
+    UE_RRC_RELEASE,                /* DL-DCCH: RRCRelease (c1 index 2) */
 };
 
 /*
