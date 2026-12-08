@@ -77,8 +77,19 @@ struct ue_ran_config {
     uint8_t rls_version[3];
 };
 
+/* [ims] ipsec: no fallback mode, a Security-Client is either sent or not. */
+enum ue_ims_ipsec_mode { UE_IMS_IPSEC_DISABLED = 0, UE_IMS_IPSEC_REQUIRED };
+/* [ims] ipsec_policy: the algorithms the UE offers (TS 33.203). */
+enum ue_ims_ipsec_policy { UE_IMS_IPSEC_POLICY_STANDARD = 0,
+                           UE_IMS_IPSEC_POLICY_LAB_COMPAT };
+
+const char *ue_ims_ipsec_mode_name(enum ue_ims_ipsec_mode m);
+const char *ue_ims_ipsec_policy_name(enum ue_ims_ipsec_policy p);
+
 struct ue_ims_config {
     bool enabled;
+    enum ue_ims_ipsec_mode ipsec;          /* default DISABLED */
+    enum ue_ims_ipsec_policy ipsec_policy; /* default STANDARD */
     /* Empty values retain the IMSI/PLMN-derived identities. */
     char realm[96];
     char impi[160];

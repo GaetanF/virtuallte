@@ -69,6 +69,11 @@ enabled=true
 # realm=ims.example.test
 # impi=subscriber@ims.example.test
 # impu=sip:subscriber@ims.example.test
+# IMS IPsec (TS 33.203). ipsec = disabled (default) or required; there is no
+# fallback mode. ipsec_policy = standard (aes-gcm-us) or lab-compat (adds
+# aes-cbc with hmac-sha2-256-128 or hmac-sha-1-96).
+# ipsec=disabled
+# ipsec_policy=standard
 
 [sms]
 enabled=true

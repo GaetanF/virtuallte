@@ -183,6 +183,16 @@ static bool all_digits(const char *s, size_t n)
 static void set_err(char *err, size_t cap, const char *fmt, ...)
     __attribute__((format(printf, 3, 4)));
 
+const char *ue_ims_ipsec_mode_name(enum ue_ims_ipsec_mode m)
+{
+    return m == UE_IMS_IPSEC_REQUIRED ? "required" : "disabled";
+}
+
+const char *ue_ims_ipsec_policy_name(enum ue_ims_ipsec_policy p)
+{
+    return p == UE_IMS_IPSEC_POLICY_LAB_COMPAT ? "lab-compat" : "standard";
+}
+
 static void set_err(char *err, size_t cap, const char *fmt, ...)
 {
     va_list ap;
@@ -629,6 +639,31 @@ static int load_file(struct ue_instance_config *cfg, const char *path,
                     goto bad_value;
                 }
                 memcpy(dest, value, strlen(value) + 1);
+            } else if (!strcasecmp(key, "ipsec")) {
+                if (!strcasecmp(value, "disabled"))
+                    cfg->ims.ipsec = UE_IMS_IPSEC_DISABLED;
+                else if (!strcasecmp(value, "required"))
+                    cfg->ims.ipsec = UE_IMS_IPSEC_REQUIRED;
+                else {
+                    set_err(err, err_cap,
+                            "[ims] ipsec=%s: expected disabled or required "
+                            "(there is no fallback mode)", value);
+                    goto fail;
+                }
+            } else if (!strcasecmp(key, "ipsec_policy")) {
+                if (!strcasecmp(value, "standard"))
+                    cfg->ims.ipsec_policy = UE_IMS_IPSEC_POLICY_STANDARD;
+                else if (!strcasecmp(value, "lab-compat"))
+                    cfg->ims.ipsec_policy = UE_IMS_IPSEC_POLICY_LAB_COMPAT;
+                else {
+                    set_err(err, err_cap,
+                            "[ims] ipsec_policy=%s: expected standard or "
+                            "lab-compat", value);
+                    goto fail;
+                }
+            } else if (!strncasecmp(key, "ipsec", 5)) {
+                set_err(err, err_cap, "[ims] %s: unknown key", key);
+                goto fail;
             }
         } else if (!strcasecmp(section, "sms")) {
             if (!strcasecmp(key, "enabled")) {

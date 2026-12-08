@@ -235,6 +235,41 @@ static void test_voice(void)
     assert(ue_instance_config_validate(&cfg) != 0);
 }
 
+static void test_ims_ipsec_keys(void)
+{
+    struct ue_instance_config cfg;
+
+    assert(ue_instance_config_set_defaults(&cfg) == 0);
+    assert(cfg.ims.ipsec == UE_IMS_IPSEC_DISABLED);
+    assert(cfg.ims.ipsec_policy == UE_IMS_IPSEC_POLICY_STANDARD);
+    assert(!strcmp(ue_ims_ipsec_mode_name(UE_IMS_IPSEC_DISABLED), "disabled"));
+    assert(!strcmp(ue_ims_ipsec_mode_name(UE_IMS_IPSEC_REQUIRED), "required"));
+    assert(!strcmp(ue_ims_ipsec_policy_name(UE_IMS_IPSEC_POLICY_STANDARD), "standard"));
+    assert(!strcmp(ue_ims_ipsec_policy_name(UE_IMS_IPSEC_POLICY_LAB_COMPAT), "lab-compat"));
+
+    assert(load_snippet(&cfg, "[ims]\nipsec=required\n") == 0);
+    assert(cfg.ims.ipsec == UE_IMS_IPSEC_REQUIRED);
+    assert(load_snippet(&cfg, "[ims]\nipsec=Disabled\n") == 0);
+    assert(cfg.ims.ipsec == UE_IMS_IPSEC_DISABLED);
+    assert(load_snippet(&cfg, "[ims]\nipsec_policy=lab-compat\n") == 0);
+    assert(cfg.ims.ipsec_policy == UE_IMS_IPSEC_POLICY_LAB_COMPAT);
+    assert(load_snippet(&cfg, "[ims]\nipsec_policy=STANDARD\n") == 0);
+    assert(cfg.ims.ipsec_policy == UE_IMS_IPSEC_POLICY_STANDARD);
+
+    assert(load_snippet(&cfg, "[ims]\nipsec=preferred\n") != 0);
+    assert(strstr(g_err, "[ims] ipsec=preferred: expected disabled or required "
+                         "(there is no fallback mode)"));
+    assert(load_snippet(&cfg, "[ims]\nipsec=\n") != 0);
+    assert(strstr(g_err, "[ims] ipsec="));
+    assert(load_snippet(&cfg, "[ims]\nipsec_policy=lab_compat\n") != 0);
+    assert(strstr(g_err, "expected standard or lab-compat"));
+    assert(load_snippet(&cfg, "[ims]\nipsec_policy=\n") != 0);
+    assert(load_snippet(&cfg, "[ims]\nipsec_foo=1\n") != 0);
+    assert(strstr(g_err, "[ims] ipsec_foo: unknown key"));
+    assert(load_snippet(&cfg, "[ims]\nipsec_port_range=5100-5199\n") != 0);
+    assert(strstr(g_err, "unknown key"));
+}
+
 static void test_usb(void)
 {
     struct ue_instance_config cfg;
@@ -717,6 +752,7 @@ int main(void)
     test_defaults_and_finalize();
     test_load_file();
     test_voice();
+    test_ims_ipsec_keys();
     test_usb();
     test_rls_version();
     test_sim_identity();
