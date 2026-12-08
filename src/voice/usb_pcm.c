@@ -21,6 +21,7 @@ static int16_t g_up_buf[UP_CAP], g_down_buf[DOWN_CAP];
 static struct {
     pthread_mutex_t lock;
     bool streaming[2];
+    unsigned gen[2];            /* stream generation, per direction */
     bool routed;
     bool down_primed;
     struct ring up, down;
@@ -77,11 +78,22 @@ void usb_pcm_set_streaming(enum usb_pcm_dir dir, bool on)
 {
     pthread_mutex_lock(&g.lock);
     g.streaming[dir] = on;
+    g.gen[dir]++;
     if (dir == USB_PCM_HOST_PLAY)
         clear_up();
     else
         clear_down();
     pthread_mutex_unlock(&g.lock);
+}
+
+unsigned usb_pcm_stream_gen(enum usb_pcm_dir dir)
+{
+    unsigned gen;
+
+    pthread_mutex_lock(&g.lock);
+    gen = g.gen[dir];
+    pthread_mutex_unlock(&g.lock);
+    return gen;
 }
 
 bool usb_pcm_streaming(void)
@@ -98,6 +110,8 @@ void usb_pcm_reset(void)
 {
     pthread_mutex_lock(&g.lock);
     g.streaming[0] = g.streaming[1] = false;
+    g.gen[0]++;
+    g.gen[1]++;
     clear_up();
     clear_down();
     pthread_mutex_unlock(&g.lock);
@@ -107,6 +121,15 @@ void usb_pcm_host_write(const int16_t *s, size_t n)
 {
     pthread_mutex_lock(&g.lock);
     if (g.routed && g.streaming[USB_PCM_HOST_PLAY])
+        g.st.up_dropped += (uint32_t)ring_push(&g.up, s, n);
+    pthread_mutex_unlock(&g.lock);
+}
+
+void usb_pcm_host_write_stream(const int16_t *s, size_t n, unsigned gen)
+{
+    pthread_mutex_lock(&g.lock);
+    if (gen == g.gen[USB_PCM_HOST_PLAY] && g.routed &&
+        g.streaming[USB_PCM_HOST_PLAY])
         g.st.up_dropped += (uint32_t)ring_push(&g.up, s, n);
     pthread_mutex_unlock(&g.lock);
 }

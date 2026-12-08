@@ -77,7 +77,9 @@ struct usb_backend_ops {
                     uint32_t len, unsigned flags);
     /* Optional. Drop what the endpoint holds that the other side has not
      * taken (queued USB_IO_ASYNC data, buffered OUT packets) and fail the
-     * calls blocked on it, USB_IO_WAIT writers included, with ECANCELED.
+     * calls blocked on it, USB_IO_WAIT writers included, with ECANCELED
+     * (a transfer partly done is dropped too: meant for streams, where the
+     * rest of a packet has no use).
      * Returns the endpoint's new handle: calls made with the old one fail
      * with ESHUTDOWN, so that data produced before the flush cannot be
      * queued after it. A real UDC's usb_ep_dequeue() of every request.

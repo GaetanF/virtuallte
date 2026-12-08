@@ -182,12 +182,43 @@ static void test_threads(void)
     usb_pcm_set_routed(false);
 }
 
+/* A playback packet read for a stream the host has since left (alternate
+ * setting 0, then 1 again) must not reach the new stream's ring. */
+static void test_stream_gen(void)
+{
+    int16_t pkt[8], got[USB_PCM_FRAME];
+    unsigned old, cur;
+
+    usb_pcm_reset();
+    usb_pcm_set_routed(true);
+    usb_pcm_set_streaming(USB_PCM_HOST_PLAY, true);
+    old = usb_pcm_stream_gen(USB_PCM_HOST_PLAY);
+    usb_pcm_set_streaming(USB_PCM_HOST_PLAY, false);
+    usb_pcm_set_streaming(USB_PCM_HOST_PLAY, true);
+    cur = usb_pcm_stream_gen(USB_PCM_HOST_PLAY);
+    assert(cur != old);
+    ramp(pkt, 8, 500);
+    for (int i = 0; i < USB_PCM_FRAME / 8; i++)
+        usb_pcm_host_write_stream(pkt, 8, old);   /* old stream: refused */
+    assert(!usb_pcm_take_uplink(got));
+    for (int i = 0; i < USB_PCM_FRAME / 8; i++) {
+        ramp(pkt, 8, (int16_t)(i * 8));
+        usb_pcm_host_write_stream(pkt, 8, cur);
+    }
+    assert(usb_pcm_take_uplink(got) && is_ramp(got, USB_PCM_FRAME, 0));
+    /* A reset (bus reset, deconfiguration) ends the stream too. */
+    usb_pcm_reset();
+    assert(usb_pcm_stream_gen(USB_PCM_HOST_PLAY) != cur);
+    usb_pcm_set_routed(false);
+}
+
 int main(void)
 {
     test_not_routed();
     test_uplink();
     test_downlink();
     test_threads();
+    test_stream_gen();
     printf("usb_pcm_test: OK\n");
     return 0;
 }

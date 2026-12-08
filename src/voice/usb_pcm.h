@@ -32,8 +32,11 @@ struct usb_pcm_stats {
 };
 
 /* UAC side (EP0 thread): a streaming alternate setting was selected or
- * left. Clears that direction. */
+ * left. Clears that direction and starts a new stream generation. */
 void usb_pcm_set_streaming(enum usb_pcm_dir dir, bool on);
+/* The direction's stream generation, changed by every
+ * usb_pcm_set_streaming(). */
+unsigned usb_pcm_stream_gen(enum usb_pcm_dir dir);
 /* Host is streaming in at least one direction. */
 bool usb_pcm_streaming(void);
 /* Bus reset, disconnect, deconfiguration: both directions stop. */
@@ -41,6 +44,10 @@ void usb_pcm_reset(void);
 
 /* UAC function threads. */
 void usb_pcm_host_write(const int16_t *s, size_t n);
+/* usb_pcm_host_write() of samples read for stream generation gen: dropped
+ * if the host has changed streams since (checked under the ring's lock, so
+ * a packet of the old stream never lands in the new stream's ring). */
+void usb_pcm_host_write_stream(const int16_t *s, size_t n, unsigned gen);
 void usb_pcm_host_read(int16_t *s, size_t n);   /* always fills n */
 
 /* Media clock (IMS worker). Routing on or off clears both directions. */

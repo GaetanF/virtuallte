@@ -20,12 +20,16 @@ static atomic_bool g_play_on, g_capture_on;
 /*
  * Stop, then (alt 1) start a stream, in this order:
  *  - the worker is gated off first, so that it stops producing;
- *  - the PCM ring of the old stream is emptied;
  *  - the endpoint is flushed: the packets queued for the host (capture) or
  *    buffered from it (playback) are dropped, a write waiting for room is
- *    released, and the handle changes, so that a packet the worker was
- *    making from the old stream is refused when it writes it, however late;
- *  - only then is the worker let on to the new stream, with the new handle.
+ *    released, and the handle changes, so that a capture packet the worker
+ *    was making from the old stream is refused when it writes it, however
+ *    late;
+ *  - the PCM ring is emptied and its stream generation changes, so that a
+ *    playback packet the worker read for the old stream is refused when it
+ *    pushes it (usb_pcm_host_write_stream), however late;
+ *  - only then is the worker let on to the new stream, with the new handle
+ *    and generation, which it takes before it reads its next packet.
  * Raw Gadget has no flush (ENOTSUP, ignored), but it does not serve the
  * audio function either: it has no isochronous transfers.
  */
@@ -33,9 +37,9 @@ static void stream_switch(struct usb_dev *dev, atomic_bool *on, uint8_t ep,
                           enum usb_pcm_dir dir, bool start)
 {
     atomic_store(on, false);
-    usb_pcm_set_streaming(dir, start);
     if (usb_dev_ep_flush(dev, ep) < 0 && errno != ENOTSUP)
         LOG_WRN(CORE, "USB audio ep 0x%02x flush failed errno=%d", ep, errno);
+    usb_pcm_set_streaming(dir, start);
     atomic_store(on, start);
 }
 
@@ -104,6 +108,9 @@ void *uac_out_worker(struct usb_worker *worker)
     vlte_thread_set_name("vlte-uac-out");
 
     while (usb_worker_running(worker)) {
+        /* Generation first: one taken after a stream change goes with
+         * that change's handle (see stream_switch). */
+        unsigned gen = usb_pcm_stream_gen(USB_PCM_HOST_PLAY);
         int ep = usb_dev_ep(dev, USB_EP_AUDIO_OUT);
         int n;
 
@@ -119,7 +126,7 @@ void *uac_out_worker(struct usb_worker *worker)
             continue;
         }
         backoff = 0;
-        usb_pcm_host_write(pkt, (size_t)n / 2);
+        usb_pcm_host_write_stream(pkt, (size_t)n / 2, gen);
     }
     return NULL;
 }

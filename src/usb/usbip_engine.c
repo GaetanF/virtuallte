@@ -22,6 +22,7 @@
  * flush no longer reaches the endpoint. */
 #define SLOT_BITS 5
 #define HANDLE_GEN_MASK 0xffffu
+_Static_assert(EP_SLOTS == 1 << SLOT_BITS, "handle slot bits");
 
 struct urb {
     struct urb *next;
