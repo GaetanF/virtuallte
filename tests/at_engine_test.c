@@ -460,6 +460,12 @@ static void test_sms(void)
     at_engine_input(at, "0011420B913316325476F80000A705E8329BFD06\x1a", 41);
     tick(1);
     assert(!strcmp(drain(), "\r\n+CMS ERROR: 331\r\n"));     /* not IMS-registered */
+    m.send_rc = -EACCES;
+    expect("AT+CMGS=19", "\r\n> ");
+    at_engine_input(at, "0011420B913316325476F80000A705E8329BFD06\x1a", 41);
+    tick(1);
+    /* IMS-registered without a public user identity to send from. */
+    assert(!strcmp(drain(), "\r\n+CMS ERROR: 302\r\n"));
     m.send_rc = 0;
     m.sms_result = AT_SMS_ACK;
     expect("AT+CMGS=19", "\r\n> ");
@@ -543,6 +549,8 @@ static void test_voice(void)
     expect("ATD123;", "\r\n+CME ERROR: 30\r\n");
     m.dial_rc = -ENOTSUP;
     expect("ATD123;", "\r\n+CME ERROR: 4\r\n");
+    m.dial_rc = -EACCES;                    /* no IMS identity to call from */
+    expect("ATD123;", "\r\n+CME ERROR: 3\r\n");
     m.dial_rc = 0;
 
     /* MO call alerting, answered, then hung up by the remote. */

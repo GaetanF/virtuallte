@@ -129,6 +129,7 @@ static void test_codec(void)
     assert(mbim_voice_status(0) == MBIM_STATUS_SUCCESS);
     assert(mbim_voice_status(-ENOTSUP) == MBIM_STATUS_NO_DEVICE_SUPPORT);
     assert(mbim_voice_status(-EAGAIN) == MBIM_STATUS_NOT_REGISTERED);
+    assert(mbim_voice_status(-EACCES) == MBIM_STATUS_FAILURE);   /* no IMS identity */
     assert(mbim_voice_status(-EINVAL) == MBIM_STATUS_INVALID_PARAMETERS);
     assert(mbim_voice_status(-ENOENT) == MBIM_STATUS_INVALID_PARAMETERS);
     assert(mbim_voice_status(-EBUSY) == MBIM_STATUS_BUSY);

@@ -690,6 +690,8 @@ static void reply_errno(struct ctl_client *c, const char *id, int rc)
     case -EBUSY: code = "busy"; msg = "busy"; break;
     case -ENOSPC: code = "busy"; msg = "no free slot, try again"; break;
     case -EAGAIN: code = "not_registered"; msg = "IMS is not registered"; break;
+    case -EACCES: code = "failure";
+                  msg = "no IMS public user identity from P-Associated-URI"; break;
     case -ENOTSUP: code = "not_supported"; msg = "not supported"; break;
     case -ENODEV: code = "not_supported"; msg = "not available"; break;
     case -ENOENT: code = "not_found"; msg = "no such call"; break;

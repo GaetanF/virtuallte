@@ -1165,6 +1165,7 @@ static enum res send_sms_body(struct at_engine *at)
     switch (rc) {
     case 0: break;
     case -EAGAIN: return cms(at, 331);
+    case -EACCES: return cms(at, 302);     /* no IMS identity to send from */
     case -ENODEV: return cms(at, 303);
     case -EINVAL:
     case -EMSGSIZE: return cms(at, 304);
@@ -1211,6 +1212,7 @@ static enum res cmd_dial(struct at_engine *at, const char *s)
     case 0: return R_OK;
     case -ENOTSUP: return cme(at, 4);
     case -EAGAIN: return cme(at, 30);
+    case -EACCES:                          /* no IMS identity to call from */
     case -EBUSY: return cme(at, 3);
     default: return cme(at, 50);
     }

@@ -926,6 +926,7 @@ static void test_voice_errno_mapping(void)
     static const struct { int rc; const char *code; } map[] = {
         { -EBUSY, "busy" }, { -EAGAIN, "not_registered" }, { -ENOTSUP, "not_supported" },
         { -ENOENT, "not_found" }, { -EINVAL, "invalid" }, { -EIO, "failure" },
+        { -EACCES, "failure" },
     };
     char want[128];
 
@@ -1245,6 +1246,7 @@ static void test_sms_send_errors(void)
     static const struct { int rc; const char *code; } map[] = {
         { -ENOSPC, "busy" }, { -EAGAIN, "not_registered" }, { -ENODEV, "not_supported" },
         { -EINVAL, "invalid" }, { -EMSGSIZE, "invalid" }, { -EIO, "failure" },
+        { -EACCES, "failure" },
     };
     char want[128];
 
