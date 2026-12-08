@@ -529,7 +529,8 @@ static void test_example(void)
                                         err, sizeof(err)) == 0);
     assert(!err[0]);
     assert(cfg.sim.mnc_length == 2);
-    assert_home(&cfg, "208", "01");
+    assert_home(&cfg, "001", "01");
+    assert(!strcmp(cfg.network.mcc, "001") && !strcmp(cfg.ran.gnb_address, "127.0.0.1"));
     assert(!cfg.sim.msisdn[0]);
     assert(ue_instance_config_finalize(&cfg, 1, false) == 0);
 }

@@ -659,8 +659,8 @@ int ue_instance_config_set_defaults(struct ue_instance_config *cfg)
     snprintf(cfg->network.mcc, sizeof(cfg->network.mcc), "%s", "208");
     snprintf(cfg->network.mnc, sizeof(cfg->network.mnc), "%s", "01");
     snprintf(cfg->network.dnn, sizeof(cfg->network.dnn), "%s", "internet");
-    snprintf(cfg->network.operator_long, sizeof(cfg->network.operator_long), "%s", "EllaLab");
-    snprintf(cfg->network.operator_short, sizeof(cfg->network.operator_short), "%s", "EllaLab");
+    snprintf(cfg->network.operator_long, sizeof(cfg->network.operator_long), "%s", "VirtualLTE");
+    snprintf(cfg->network.operator_short, sizeof(cfg->network.operator_short), "%s", "VirtualLTE");
     snprintf(cfg->network.pdu_type, sizeof(cfg->network.pdu_type), "%s", "ipv4");
     cfg->network.slice_sst = 1;  /* default: eMBB */
 

@@ -18,9 +18,10 @@ serial=deadbeef0001
 [sim]
 sim_present=true
 # IMSI: MCC (3 digits), MNC (mnc_length digits), MSIN; 15 digits at most.
-imsi=208010123456789
+# 001/01 is the 3GPP test network: replace with your subscriber's IMSI.
+imsi=001010000000001
 # Number of MNC digits in imsi (2 or 3), as USIM EF_AD. Required with imsi:
-# the home PLMN is imsi's first 3 + mnc_length digits, here 20801. It names
+# the home PLMN is imsi's first 3 + mnc_length digits, here 00101. It names
 # the home network in the SUCI, the IMS home domain and MBIM HOME_PROVIDER,
 # and is never taken from [network].
 mnc_length=2
@@ -29,27 +30,27 @@ iccid=8933012345678901234
 # reported to the host only. Unset: the host is told no number. IMS calls and
 # SMS do not need it: they use the identity the network returns at IMS
 # registration (P-Associated-URI).
-#msisdn=+33612345678
+#msisdn=+12025550101
 key=00112233445566778899aabbccddeeff
 opc=4dc418d2c117c82115ce5fa6e9d9c103
 amf=8000
 
 [network]
-# Serving PLMN: the network the UE attaches through (the lab gNB), not the
+# Serving PLMN: the network the UE attaches through (its gNB), not the
 # SIM's home PLMN. mcc 3 digits, mnc 2 or 3 digits. Used for the 5G-AKA
 # serving network name and reported as the registered PLMN; registered on a
 # PLMN other than the home PLMN, the UE reports roaming.
-mcc=208
+mcc=001
 mnc=01
 dnn=internet
-operator_long=EllaLab
-operator_short=EllaLab
+operator_long=VirtualLTE
+operator_short=VirtualLTE
 pdu_type=ipv4
 slice_sst=1
 
 [ran]
-# UERANSIM-compatible gNB (RLS) endpoint.
-gnb_address=10.203.0.2
+# UERANSIM-compatible gNB (RLS) endpoint: address or host name.
+gnb_address=127.0.0.1
 gnb_port=4997
 # UERANSIM version of the gNB, written in every RLS header. The gNB drops
 # datagrams carrying another version, so keep it in step with the gNB's
@@ -73,7 +74,7 @@ enabled=true
 enabled=true
 # Default service centre address, inserted in submitted PDUs without one and
 # reported by MBIM SMS_CONFIGURATION (the host may change it).
-# sca=+33609001390
+# sca=+12025550100
 # Optional SMSC PSI (Request-URI of MO MESSAGE); default: tel:<SCA> or home realm.
 # smsc_psi=sip:smsc@ims.example.test
 

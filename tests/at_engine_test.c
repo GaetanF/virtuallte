@@ -147,7 +147,7 @@ static void reset_modem(void)
     m.v.radio_on = true;
     m.v.reg = AT_REG_HOME;
     strcpy(m.v.plmn, "20801");
-    strcpy(m.v.oper_long, "EllaLab");
+    strcpy(m.v.oper_long, "VirtualLTE");
     strcpy(m.v.manufacturer, "Quectel");
     strcpy(m.v.model, "RM520N-GL");
     strcpy(m.v.firmware, "FAKA01");
@@ -288,7 +288,7 @@ static void test_network(void)
     expect("AT+CFUN=1", "\r\nOK\r\n");
     expect("AT+CFUN=1,1", "\r\n+CME ERROR: 4\r\n");
     expect("AT+CSQ", "\r\n+CSQ: 99,99\r\n\r\nOK\r\n");
-    expect("AT+COPS?", "\r\n+COPS: 0,0,\"EllaLab\",11\r\n\r\nOK\r\n");
+    expect("AT+COPS?", "\r\n+COPS: 0,0,\"VirtualLTE\",11\r\n\r\nOK\r\n");
     expect("AT+COPS=3,2;+COPS?", "\r\n+COPS: 0,2,\"20801\",11\r\n\r\nOK\r\n");
     expect("AT+COPS=0", "\r\nOK\r\n");
     assert(m.register_calls == 1);
