@@ -127,6 +127,7 @@ struct ims_service {
     bool running;
     bool registered;
     bool mo_identity;       /* registered with an identity for MO requests */
+    unsigned aka_keys_anomalies;  /* 401s that carried CK/IK */
     int init_rc;
     bool init_done;
     struct ims_pdu_state pdu;

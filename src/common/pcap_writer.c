@@ -1,9 +1,12 @@
 #include "pcap_writer.h"
 
+#include <fcntl.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #include <sys/time.h>
 
 #define PCAP_SNAPLEN   65535u
@@ -41,10 +44,19 @@ int pcap_writer_open(struct pcap_writer **out, const char *path)
     if (!w)
         return -1;
 
-    w->fp = fopen(path, "wb");
-    if (!w->fp) {
-        free(w);
-        return -1;
+    /* Capture files may hold key material: readable by owner and group only,
+     * whatever the umask, and also when an older file is overwritten. */
+    {
+        int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC,
+                      PCAP_FILE_MODE);
+
+        if (fd < 0 || fchmod(fd, PCAP_FILE_MODE) != 0 ||
+            !(w->fp = fdopen(fd, "wb"))) {
+            if (fd >= 0)
+                close(fd);
+            free(w);
+            return -1;
+        }
     }
 
     /* libpcap global header, host is little-endian on every supported target. */

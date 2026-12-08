@@ -29,6 +29,9 @@ void ims_service_destroy(struct ims_service *svc);
 
 bool ims_service_enabled(const struct ims_service *svc);
 bool ims_service_registered(struct ims_service *svc);
+/* Challenges received with CK/IK left in by the P-CSCF (a network
+ * non-conformance, TS 33.203 §7.1; the keys are never used). */
+unsigned ims_service_aka_keys_anomalies(struct ims_service *svc);
 void ims_service_set_pdu_active(struct ims_service *svc,
                                 bool active,
                                 const uint8_t ipv4[4],
