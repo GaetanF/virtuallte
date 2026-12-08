@@ -310,7 +310,6 @@ imsi={imsi}
 mnc_length={mnc_length}
 key={key}
 opc={opc}
-amf=8000
 [network]
 mcc={mcc}
 mnc={mnc}

@@ -197,7 +197,6 @@ int main(void)
     assert(!cfg.sim.msisdn[0] && !cfg.ims.impu[0]);
     snprintf(cfg.sim.key, sizeof(cfg.sim.key), "%s", K_HEX);
     snprintf(cfg.sim.opc, sizeof(cfg.sim.opc), "%s", OPC_HEX);
-    snprintf(cfg.sim.amf, sizeof(cfg.sim.amf), "%s", "8000");
     assert(ims_service_init(&svc, &cfg) == 0);
     peer_init(&peer, svc);
     ims_service_set_sms_downlink_callback(svc, sms_dl, &mt);

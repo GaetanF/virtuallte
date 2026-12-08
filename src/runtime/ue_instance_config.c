@@ -565,7 +565,9 @@ static int load_file(struct ue_instance_config *cfg, const char *path,
                 }
             }
             else if (!strcasecmp(key, "amf"))
-                snprintf(cfg->sim.amf, sizeof(cfg->sim.amf), "%s", value);
+                /* Still accepted so older files load: the AMF the USIM
+                 * verifies MAC-A with is the one in AUTN (TS 33.102 6.3.3). */
+                LOG_WRN(CORE, "[sim] amf is ignored: the AMF comes from AUTN");
             else if (!strcasecmp(key, "sim_present")) {
                 bool b;
                 if (parse_bool(value, &b) < 0)
@@ -836,7 +838,6 @@ int ue_instance_config_set_defaults(struct ue_instance_config *cfg)
     snprintf(cfg->sim.key, sizeof(cfg->sim.key), "%s", "00112233445566778899aabbccddeeff");
     snprintf(cfg->sim.opc, sizeof(cfg->sim.opc), "%s", "63bfa50ee6523365ff14c1f45f88737d");
     cfg->sim.opc_source = UE_SIM_OPC_DEFAULT;
-    snprintf(cfg->sim.amf, sizeof(cfg->sim.amf), "%s", "8000");
 
     snprintf(cfg->network.mcc, sizeof(cfg->network.mcc), "%s", "208");
     snprintf(cfg->network.mnc, sizeof(cfg->network.mnc), "%s", "01");
@@ -891,7 +892,7 @@ int ue_instance_config_validate(const struct ue_instance_config *cfg)
 
     if (cfg->sim.sim_present) {
         if (is_empty(cfg->sim.imsi) || is_empty(cfg->sim.iccid) ||
-            is_empty(cfg->sim.key) || is_empty(cfg->sim.opc) || is_empty(cfg->sim.amf))
+            is_empty(cfg->sim.key) || is_empty(cfg->sim.opc))
             return -1;
     }
     /* Same rules as a loaded file: covers the built-in defaults and the

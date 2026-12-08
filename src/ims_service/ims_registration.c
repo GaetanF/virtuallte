@@ -396,7 +396,6 @@ void ims_reg_identity_from_config(struct ims_reg_identity *id,
     snprintf(id->contact_user, sizeof(id->contact_user), "%s", cfg->sim.imsi);
     snprintf(id->k, sizeof(id->k), "%s", cfg->sim.key);
     snprintf(id->opc, sizeof(id->opc), "%s", cfg->sim.opc);
-    snprintf(id->amf, sizeof(id->amf), "%s", cfg->sim.amf);
     id->mmtel = cfg->voice.enabled;
 }
 

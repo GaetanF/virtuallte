@@ -12,6 +12,7 @@
 #include <assert.h>
 #include <errno.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/time.h>
@@ -86,9 +87,11 @@ static const struct subscriber default_subscriber = {
     false, "20801", false,
 };
 
+/* autn_amf: the AMF field the core puts in AUTN; NULL means 0x8000. */
 static void send_auth(int fd, const struct sockaddr_in *ue, struct ue_nas_keys *keys,
-                      const struct subscriber *sub)
+                      const struct subscriber *sub, const uint8_t *autn_amf)
 {
+    static const uint8_t amf_5g[2] = { 0x80,0x00 };
     static const uint8_t k[16] = {
         0x00,0x11,0x22,0x33,0x44,0x55,0x66,0x77,
         0x88,0x99,0xaa,0xbb,0xcc,0xdd,0xee,0xff
@@ -99,7 +102,7 @@ static void send_auth(int fd, const struct sockaddr_in *ue, struct ue_nas_keys *
     };
     const uint8_t rand[16] = { 1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16 };
     const uint8_t sqn[6] = { 0,0,0,0,0,1 };
-    const uint8_t amf[2] = { 0x80,0x00 };
+    const uint8_t *amf = autn_amf ? autn_amf : amf_5g;
     struct ue_milenage_result m;
     const uint8_t abba[2] = { 0, 0 };
     uint8_t nas[45] = { 0x7e,0,NAS_MSG_AUTHENTICATION_REQUEST,0,2,0,0,0x21 };
@@ -170,6 +173,8 @@ struct loopback {
     bool suci_smc;              /* SUCI seen in the SMC Complete container */
     int internet_est;        /* PDU Session Establishment Requests on PSI 1 */
     int releases;            /* PDU Session Release Requests answered */
+    const uint8_t *autn_amf; /* AMF sent in AUTN; NULL means 0x8000 */
+    int auth_failure_cause;  /* last Authentication Failure cause, -1 none */
 };
 
 /* Serve one RLS datagram. Returns false on receive timeout. */
@@ -219,7 +224,7 @@ static bool loopback_step(struct loopback *lb)
             const uint8_t identity_request[] = { 0x7e, 0, NAS_MSG_IDENTITY_REQUEST, 1 };
             send_nas(lb->fd, &lb->ue, identity_request, sizeof(identity_request));
         } else {
-            send_auth(lb->fd, &lb->ue, &lb->keys, lb->sub);
+            send_auth(lb->fd, &lb->ue, &lb->keys, lb->sub, lb->autn_amf);
         }
         return true;
     }
@@ -238,7 +243,9 @@ static bool loopback_step(struct loopback *lb)
         lb->suci_identity = plen == 5 + (int)sizeof(lb->sub->suci) &&
                             plain[3] == 0 && plain[4] == sizeof(lb->sub->suci) &&
                             !memcmp(plain + 5, lb->sub->suci, sizeof(lb->sub->suci));
-        send_auth(lb->fd, &lb->ue, &lb->keys, lb->sub);
+        send_auth(lb->fd, &lb->ue, &lb->keys, lb->sub, lb->autn_amf);
+    } else if (plain[2] == NAS_MSG_AUTHENTICATION_FAILURE && plen >= 4) {
+        lb->auth_failure_cause = plain[3];
     } else if (plain[2] == NAS_MSG_AUTHENTICATION_RESPONSE && !lb->auth) {
         const uint8_t smc[] = { 0x7e,0,NAS_MSG_SECURITY_MODE_COMMAND,2,0 };
         assert(plen == 21 && plain[3] == 0x2d && plain[4] == 16);
@@ -412,24 +419,38 @@ static void gnb_lost_then_back(struct loopback *lb)
            (unsigned long long)(ue_timers_now_ms() - start));
 }
 
-static void run_scenario_with(const struct subscriber *sub, bool stop_during_auth,
-                              int cycle)
+/*
+ * Opens the scripted gNB socket and starts the UE for lb->sub with the radio
+ * on. conf, when not NULL, is a configuration file text the UE loads first
+ * (as ue.conf would be), before the test's own settings.
+ */
+static void start_ue(struct loopback *lb, const char *conf)
 {
+    const struct subscriber *sub = lb->sub;
     struct ue_instance_config cfg;
     struct sockaddr_in local = { .sin_family = AF_INET,
                                  .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
     socklen_t local_len = sizeof(local);
     struct timeval timeout = { .tv_sec = 0, .tv_usec = 100000 };
-    struct loopback lb = { .seq = 1, .stop_during_auth = stop_during_auth,
-                           .sub = sub };
-    struct ue_engine_snapshot snap;
 
-    lb.fd = socket(AF_INET, SOCK_DGRAM, 0);
-    assert(lb.fd >= 0);
-    assert(bind(lb.fd, (struct sockaddr *)&local, sizeof(local)) == 0);
-    assert(getsockname(lb.fd, (struct sockaddr *)&local, &local_len) == 0);
-    assert(setsockopt(lb.fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) == 0);
+    lb->fd = socket(AF_INET, SOCK_DGRAM, 0);
+    assert(lb->fd >= 0);
+    assert(bind(lb->fd, (struct sockaddr *)&local, sizeof(local)) == 0);
+    assert(getsockname(lb->fd, (struct sockaddr *)&local, &local_len) == 0);
+    assert(setsockopt(lb->fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) == 0);
     assert(ue_instance_config_set_defaults(&cfg) == 0);
+    if (conf) {
+        char path[] = "/tmp/vlte-autonomous-XXXXXX";
+        char err[256];
+        int fd = mkstemp(path);
+        FILE *f;
+
+        assert(fd >= 0);
+        f = fdopen(fd, "w");
+        assert(f && fputs(conf, f) >= 0 && fclose(f) == 0);
+        assert(ue_instance_config_load_file(&cfg, path, err, sizeof(err)) == 0);
+        unlink(path);
+    }
     snprintf(cfg.sim.imsi, sizeof(cfg.sim.imsi), "%s", sub->imsi);
     cfg.sim.mnc_length = (uint8_t)sub->mnc_length;
     snprintf(cfg.network.mcc, sizeof(cfg.network.mcc), "%s", sub->mcc);
@@ -443,6 +464,16 @@ static void run_scenario_with(const struct subscriber *sub, bool stop_during_aut
     /* [sms] sca seeds the SCA the MBIM frontend reports and inserts. */
     assert(!strcmp(g_modem_state.sms_sca, "+33609001390"));
     assert(state_bridge_set_radio(true) == 0);
+}
+
+static void run_scenario_with(const struct subscriber *sub, bool stop_during_auth,
+                              int cycle)
+{
+    struct loopback lb = { .seq = 1, .stop_during_auth = stop_during_auth,
+                           .sub = sub, .auth_failure_cause = -1 };
+    struct ue_engine_snapshot snap;
+
+    start_ue(&lb, NULL);
 
     {
         uint64_t start = ue_timers_now_ms();
@@ -512,10 +543,34 @@ static const struct subscriber visited_3digit = {
     true, "310260", true,
 };
 
+static bool auth_answered(const struct loopback *lb)
+{
+    return lb->auth || lb->auth_failure_cause >= 0;
+}
+
+/*
+ * The USIM computes XMAC with the AMF it receives in AUTN (TS 33.102
+ * 6.3.3), whatever [sim] amf says: a 5GC sending AMF 0x8000 to a UE
+ * configured with amf=0000 is authenticated (RES*, no MAC failure #20).
+ */
+static void auth_uses_autn_amf(void)
+{
+    struct loopback lb = { .seq = 1, .sub = &default_subscriber,
+                           .auth_failure_cause = -1 };
+
+    start_ue(&lb, "[sim]\namf = 0000\n");
+    assert(loopback_pump(&lb, 5000, auth_answered));
+    assert(lb.auth_failure_cause == -1);
+    assert(lb.auth);
+    state_bridge_shutdown_default();
+    close(lb.fd);
+}
+
 int main(void)
 {
     /* No engine backstop: every wake-up and deadline must be real. */
     state_bridge_set_backstop(0);
+    auth_uses_autn_amf();
     run_scenario_with(&visited_2digit, false, 0);
     run_scenario_with(&visited_3digit, false, 0);
     run_scenario(false, 0);

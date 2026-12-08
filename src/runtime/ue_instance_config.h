@@ -43,7 +43,6 @@ struct ue_sim_profile {
     char msisdn[24]; /* optional, [+]digits (max 20); empty = unset */
     char key[64];
     char opc[64];    /* always the OPc (hex), whatever key the file used */
-    char amf[16];
     enum ue_sim_opc_source opc_source; /* for the crypto diag line and docs only */
 };
 

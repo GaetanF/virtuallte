@@ -150,7 +150,6 @@ static void run_register(bool keys, enum log_level lvl, bool malformed,
     assert(ue_instance_config_set_defaults(&cfg) == 0);
     snprintf(cfg.sim.key, sizeof(cfg.sim.key), "%s", K_HEX);
     snprintf(cfg.sim.opc, sizeof(cfg.sim.opc), "%s", OPC_HEX);
-    snprintf(cfg.sim.amf, sizeof(cfg.sim.amf), "%s", "8000");
     assert(ims_service_init(&svc, &cfg) == 0);
     peer_init(&peer, svc);
     peer_activate(&peer);

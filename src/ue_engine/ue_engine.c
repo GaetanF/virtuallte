@@ -709,9 +709,11 @@ static void engine_process_nas_event(struct ue_context *ctx,
                    LOG_HEX(event->auth_autn, 16));
 
         if (parse_hex_bytes(ctx->cfg.sim.key, k, sizeof(k)) < 0 ||
-            parse_hex_bytes(ctx->cfg.sim.opc, opc, sizeof(opc)) < 0 ||
-            parse_hex_bytes(ctx->cfg.sim.amf, amf, sizeof(amf)) < 0)
+            parse_hex_bytes(ctx->cfg.sim.opc, opc, sizeof(opc)) < 0)
             break;
+        /* AUTN = SQN^AK || AMF || MAC (TS 33.102 6.3.2): XMAC is f1 over the
+         * AMF the network sent, never a configured one (TS 33.102 6.3.3). */
+        memcpy(amf, event->auth_autn + 6, sizeof(amf));
 
         memcpy(ctx->nas_sec.rand, event->auth_rand, 16);
         memcpy(ctx->nas_sec.sqn_xor_ak, event->auth_autn, 6);

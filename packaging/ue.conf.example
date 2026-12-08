@@ -33,7 +33,6 @@ iccid=8933012345678901234
 #msisdn=+12025550101
 key=00112233445566778899aabbccddeeff
 opc=4dc418d2c117c82115ce5fa6e9d9c103
-amf=8000
 
 [network]
 # Serving PLMN: the network the UE attaches through (its gNB), not the
