@@ -1,3 +1,4 @@
+#include "../src/modem_state/modem_state.h"
 #include "../src/state_bridge/state_bridge.h"
 #include "../src/ue_engine/ue_engine.h"
 
@@ -5,6 +6,7 @@
 #include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <string.h>
 #include <time.h>
 
 static double seconds(const struct timespec *t)
@@ -40,8 +42,18 @@ int main(void)
 
     assert(ue_instance_config_set_defaults(&cfg) == 0);
     cfg.ims.enabled = true;
+    /* Home PLMN 208/90 from the SIM, attached network 208/92. */
+    snprintf(cfg.sim.imsi, sizeof(cfg.sim.imsi), "208901234567890");
+    cfg.sim.mnc_length = 2;
+    snprintf(cfg.network.mcc, sizeof(cfg.network.mcc), "208");
+    snprintf(cfg.network.mnc, sizeof(cfg.network.mnc), "92");
     assert(ue_instance_config_finalize(&cfg, 1, false) == 0);
     assert(state_bridge_init_default_with_config(&cfg) == 0);
+    /* The MBIM state carries the SIM's home PLMN with the radio off. */
+    assert(state_bridge_poll() == 0);
+    assert(!g_modem_state.radio_sw_on && !g_modem_state.registered_home);
+    assert(strcmp(g_modem_state.identity.hplmn, "20890") == 0);
+    assert(strcmp(g_modem_state.oper.plmn, "20892") == 0);
 
     assert(clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &cpu_before) == 0);
     nanosleep(&idle, NULL);

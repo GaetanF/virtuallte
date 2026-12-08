@@ -200,8 +200,10 @@ int main(int argc, char **argv)
         config_path = getenv("FAKE_MBIM_CONFIG");
 
     if (config_path) {
-        if (ue_instance_config_load_file(&cfg, config_path) < 0) {
-            fprintf(stderr, "failed to load config file: %s\n", config_path);
+        char err[256];
+
+        if (ue_instance_config_load_file(&cfg, config_path, err, sizeof(err)) < 0) {
+            fprintf(stderr, "failed to load config file: %s: %s\n", config_path, err);
             return 1;
         }
     }

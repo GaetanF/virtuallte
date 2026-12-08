@@ -17,17 +17,23 @@ serial=deadbeef0001
 
 [sim]
 sim_present=true
+# IMSI: MCC (3 digits), MNC (mnc_length digits), MSIN; 15 digits at most.
 imsi=208010123456789
+# Number of MNC digits in imsi (2 or 3), as USIM EF_AD. Required with imsi:
+# the home PLMN (MBIM HOME_PROVIDER) is imsi's first 3 + mnc_length digits,
+# here 20801. It is never taken from [network].
+mnc_length=2
 iccid=8933012345678901234
-# Optional. HPLMN (5 or 6 digits) must be a prefix of imsi; never taken from [network].
-#hplmn=20801
-# Optional. Own number, [+]digits (max 20).
+# Optional. Number provisioned on the SIM (EF_MSISDN), [+]digits (max 20).
+# Unset: the host is told no number.
 #msisdn=+33612345678
 key=00112233445566778899aabbccddeeff
 opc=4dc418d2c117c82115ce5fa6e9d9c103
 amf=8000
 
 [network]
+# PLMN of the network the UE attaches through (the lab gNB), not the SIM's
+# home PLMN.
 mcc=208
 mnc=01
 dnn=internet

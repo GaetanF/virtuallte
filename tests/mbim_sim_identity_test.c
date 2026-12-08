@@ -90,6 +90,26 @@ int main(void)
     ib_str(0, s, sizeof(s));
     assert(strcmp(s, "20890") == 0);
 
+    /* Neither the radio state nor the registration changes the answer. */
+    st.radio_sw_on = false;
+    st.registered_home = false;
+    assert(run(&st, MBIM_CID_HOME_PROVIDER, 0, NULL, 0) == MBIM_STATUS_SUCCESS);
+    ib_str(0, s, sizeof(s));
+    assert(strcmp(s, "20890") == 0);
+    st.radio_sw_on = true;
+    st.registered_home = true;
+    assert(run(&st, MBIM_CID_HOME_PROVIDER, 0, NULL, 0) == MBIM_STATUS_SUCCESS);
+    ib_str(0, s, sizeof(s));
+    assert(strcmp(s, "20890") == 0);
+
+    /* A 3-digit MNC: ProviderId has 6 digits. */
+    snprintf(st.identity.hplmn, sizeof(st.identity.hplmn), "310410");
+    assert(run(&st, MBIM_CID_HOME_PROVIDER, 0, NULL, 0) == MBIM_STATUS_SUCCESS);
+    assert(rd32(resp + 48 + 4) == 12);
+    ib_str(0, s, sizeof(s));
+    assert(strcmp(s, "310410") == 0);
+    snprintf(st.identity.hplmn, sizeof(st.identity.hplmn), "20890");
+
     /* Not configured: FAILURE, empty buffer. */
     st.identity.hplmn[0] = 0;
     assert(run(&st, MBIM_CID_HOME_PROVIDER, 0, NULL, 0) == MBIM_STATUS_FAILURE);

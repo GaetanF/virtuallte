@@ -1282,9 +1282,10 @@ bool mbim_handlers_handle_command(const uint8_t *cmd,
         return true;
     } else if (cid == MBIM_CID_HOME_PROVIDER) {
         /*
-         * MBIM_PROVIDER (32B fixed + DataBuffer), the home network taken
-         * only from the configured SIM identity (identity.hplmn). The
-         * registered/visited oper.plmn is never used here.
+         * MBIM_PROVIDER (32B fixed + DataBuffer). ProviderId is the SIM's
+         * home PLMN (identity.hplmn: the IMSI's MCC and its first
+         * [sim] mnc_length MNC digits), whatever the radio state and the
+         * registration. The registered/visited oper.plmn is never used.
          */
         const char *hplmn = state->identity.hplmn;
         uint32_t info_len = 0, status = MBIM_STATUS_SUCCESS;
@@ -1294,7 +1295,7 @@ bool mbim_handlers_handle_command(const uint8_t *cmd,
         } else if (cmd_type != 0) {
             status = MBIM_STATUS_NO_DEVICE_SUPPORT;
         } else if (hplmn[0] == '\0') {
-            LOG_WRN(MBIM, "HOME_PROVIDER: FAILURE, [sim] hplmn is not configured");
+            LOG_WRN(MBIM, "HOME_PROVIDER: FAILURE, no home PLMN (IMSI and [sim] mnc_length)");
             status = MBIM_STATUS_FAILURE;
         } else {
             struct mbim_wire_builder b;
