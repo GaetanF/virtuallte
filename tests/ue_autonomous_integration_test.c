@@ -566,11 +566,33 @@ static void auth_uses_autn_amf(void)
     close(lb.fd);
 }
 
+/*
+ * An ME accessing 5G checks that the AMF separation bit (bit 0, the MSB) of
+ * AUTN is 1 (TS 33.501 6.1.3.2 step 7): a challenge with a valid MAC but
+ * AMF 0x0000 is refused with Authentication Failure #26 "non-5G
+ * authentication unacceptable" (TS 24.501 5.4.1.3.6 b), and no RES* is
+ * sent.
+ */
+static void auth_refuses_separation_bit_0(void)
+{
+    static const uint8_t amf_non_5g[2] = { 0x7f, 0xff };
+    struct loopback lb = { .seq = 1, .sub = &default_subscriber,
+                           .autn_amf = amf_non_5g, .auth_failure_cause = -1 };
+
+    start_ue(&lb, NULL);
+    assert(loopback_pump(&lb, 5000, auth_answered));
+    assert(lb.auth_failure_cause == 26);
+    assert(!lb.auth);
+    state_bridge_shutdown_default();
+    close(lb.fd);
+}
+
 int main(void)
 {
     /* No engine backstop: every wake-up and deadline must be real. */
     state_bridge_set_backstop(0);
     auth_uses_autn_amf();
+    auth_refuses_separation_bit_0();
     run_scenario_with(&visited_2digit, false, 0);
     run_scenario_with(&visited_3digit, false, 0);
     run_scenario(false, 0);

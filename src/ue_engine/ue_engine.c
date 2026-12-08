@@ -788,9 +788,26 @@ static void engine_process_nas_event(struct ue_context *ctx,
             break;
         }
 
-        /* Accept this challenge: record the highest accepted SQN and ngKSI. */
+        /* The USIM accepts AUTN (MAC and SQN): it records the SQN. */
         memcpy(ctx->auth_sqn_ms, sqn, 6);
         ctx->auth_sqn_ms_valid = true;
+
+        /*
+         * Then the ME accessing 5G checks the AMF separation bit, bit 0 (the
+         * MSB) of the AUTN AMF (TS 33.501 6.1.3.2 step 7, TS 33.102 annex
+         * H): 0 means a non-5G vector, refused with Authentication Failure
+         * #26 (TS 24.501 5.4.1.3.6 b). No RES*, no keys, no ngKSI.
+         */
+        if (!(amf[0] & 0x80)) {
+            uint8_t fbuf[16];
+            int flen = ue_nas_encode_auth_failure(fbuf, sizeof(fbuf), 0x1a, NULL, 0);
+            LOG_WRN(NAS, "AUTN AMF separation bit is 0: non-5G authentication refused");
+            if (flen > 0)
+                engine_send_nas_uplink(ctx, fbuf, flen, false);
+            break;
+        }
+
+        /* Accept this challenge: record its ngKSI. */
         if (event->has_ngksi) {
             ctx->reg_ngksi = event->ngksi;
             ctx->reg_ngksi_valid = true;

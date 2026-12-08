@@ -113,7 +113,8 @@ int ue_nas_encode_auth_response(uint8_t *buf, size_t buf_len,
 
 /*
  * Encode an Authentication Failure (TS 24.501 §8.2.4).
- * cause: 0x14 MAC failure, 0x15 synch failure.
+ * cause: 0x14 MAC failure, 0x15 synch failure, 0x1a non-5G authentication
+ * unacceptable (TS 24.501 9.11.3.2).
  * auts/auts_len: AUTS resync token for synch failure (else NULL/0).
  * Returns encoded length, or -1 on error.
  */
