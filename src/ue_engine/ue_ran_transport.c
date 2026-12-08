@@ -975,7 +975,21 @@ static void handle_pdu_transmission(struct ue_ran_transport_ctx *t,
         t->pending_ack_ids[t->pending_ack_count++] = pdu->pdu_id;
 
     if (pdu->pdu_type == UE_RLS_PDU_TYPE_RRC) {
-        /* NAS/RRC PDU → NAS queue (consumed by the engine thread). */
+        struct ue_ran_cell_info *cell;
+        int cell_id = -1;
+
+        /* The source cell, under link_lock and released before rx_lock is
+         * taken: the two are never nested. A stop/start in between bumps
+         * session_gen, checked again under rx_lock below. */
+        pthread_mutex_lock(&t->link_lock);
+        if (t->session_gen == t->rx_session_gen) {
+            cell = find_cell_by_sti(t, pdu->sti);
+            if (cell)
+                cell_id = cell->cell_id;
+        }
+        pthread_mutex_unlock(&t->link_lock);
+
+        /* RRC PDU → NAS queue (consumed by the engine thread). */
         pthread_mutex_lock(&t->rx_lock);
         if (t->session_gen != t->rx_session_gen) {
             /* Read from the previous session's socket: start/stop cleared
@@ -994,11 +1008,13 @@ static void handle_pdu_transmission(struct ue_ran_transport_ctx *t,
         e->pdu_type = UE_RLS_PDU_TYPE_RRC;
         e->psi = 0;
         e->rrc_channel = pdu->payload;  /* DL_CCCH=2, DL_DCCH=3, etc. */
+        e->cell_id = cell_id;
+        e->cell_sti = pdu->sti;
         e->len = (pdu->pdu_len <= UE_RAN_RX_PDU_MAX) ? pdu->pdu_len : UE_RAN_RX_PDU_MAX;
         if (pdu->pdu && e->len > 0)
             memcpy(e->data, pdu->pdu, e->len);
-        LOG_TRC(RAN, "NAS queue: enqueued RRC PDU %u bytes ch=%u (queued=%d)",
-                e->len, e->rrc_channel,
+        LOG_TRC(RAN, "NAS queue: enqueued RRC PDU %u bytes ch=%u cell=%d (queued=%d)",
+                e->len, e->rrc_channel, e->cell_id,
                 (t->nas_queue_tail - t->nas_queue_head + UE_RAN_RX_QUEUE_SIZE) % UE_RAN_RX_QUEUE_SIZE);
         pthread_mutex_unlock(&t->rx_lock);
         t->nas_queued = true;
@@ -1403,11 +1419,11 @@ int ue_ran_transport_send_data_pdu(struct ue_ran_transport_ctx *t,
     return 0;
 }
 
-/* ---- Receive NAS PDU ---- */
+/* ---- Receive downlink RRC PDU ---- */
 
-int ue_ran_transport_recv_nas_pdu(struct ue_ran_transport_ctx *t,
+int ue_ran_transport_recv_rrc_pdu(struct ue_ran_transport_ctx *t,
                                   uint8_t *buf, size_t buf_len,
-                                  uint32_t *rrc_channel_out)
+                                  struct ue_ran_rrc_meta *meta)
 {
     struct ue_ran_rx_entry *e;
     uint32_t copy_len;
@@ -1425,9 +1441,13 @@ int ue_ran_transport_recv_nas_pdu(struct ue_ran_transport_ctx *t,
 
     copy_len = (e->len <= (uint32_t)buf_len) ? e->len : (uint32_t)buf_len;
     memcpy(buf, e->data, copy_len);
-    if (rrc_channel_out)
-        *rrc_channel_out = e->rrc_channel;
-    LOG_TRC(RAN, "NAS PDU recv %u bytes ch=%u", copy_len, e->rrc_channel);
+    if (meta) {
+        meta->channel = e->rrc_channel;
+        meta->cell_id = e->cell_id;
+        meta->cell_sti = e->cell_sti;
+    }
+    LOG_TRC(RAN, "RRC PDU recv %u bytes ch=%u cell=%d", copy_len,
+            e->rrc_channel, e->cell_id);
     rx_queue_pop(&t->nas_queue_head);
     pthread_mutex_unlock(&t->rx_lock);
 

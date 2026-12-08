@@ -1129,6 +1129,22 @@ static void engine_handle_rrc_setup(struct ue_context *ctx,
 }
 
 /*
+ * Broadcast RRC (MIB on BCCH-BCH, SIB1 on BCCH-DL-SCH, paging on PCCH):
+ * never a dedicated RRC message nor NAS. Dropped for now; decoding SIB1
+ * comes with cell selection.
+ */
+static void engine_handle_broadcast(struct ue_context *ctx,
+                                    const struct ue_ran_rrc_meta *meta,
+                                    const uint8_t *pdu, size_t len)
+{
+    (void)ctx;
+    (void)pdu;
+    LOG_TRC(RRC, "broadcast ch=%u %zu bytes from cell %d (sti %016llx) dropped",
+            meta->channel, len, meta->cell_id,
+            (unsigned long long)meta->cell_sti);
+}
+
+/*
  * Initiate RRC connection setup by sending RRCSetupRequest.
  */
 static void engine_initiate_rrc_setup(struct ue_context *ctx, uint64_t now_ms)
@@ -1237,18 +1253,37 @@ static int engine_real_tick(struct ue_context *ctx, uint64_t now_ms)
      *   b) Handle RRCSetup by sending RRCSetupComplete
      *   c) Decode the NAS PDU and inject into MM/SM
      *
-     * The rrc_channel from RLS payload tells us which decode path to try first:
-     *   DL_CCCH = 2 (CCCH: RRCSetup)
-     *   DL_DCCH = 3 (DCCH: DLInformationTransfer, RRCRelease, etc.)
+     * The channel from the RLS payload routes the PDU before any decode:
+     *   BCCH-BCH, BCCH-DL-SCH, PCCH: broadcast (engine_handle_broadcast),
+     *     never a dedicated RRC message nor NAS;
+     *   DL_CCCH = 2 (CCCH: RRCSetup), DL_DCCH = 3 (DCCH:
+     *     DLInformationTransfer, RRCRelease, etc.): which decoder to try
+     *     first, the other one and raw NAS as fallbacks;
+     *   anything else (uplink channels, unknown values): dropped.
      */
     {
-        uint32_t rrc_channel = 0;
-        while ((nas_len = ue_ran_transport_recv_nas_pdu(&ctx->ran,
+        struct ue_ran_rrc_meta meta;
+        while ((nas_len = ue_ran_transport_recv_rrc_pdu(&ctx->ran,
                                                         nas_buf,
                                                         sizeof(nas_buf),
-                                                        &rrc_channel)) > 0) {
+                                                        &meta)) > 0) {
+            const uint32_t rrc_channel = meta.channel;
             struct ue_rrc_message rrc_msg;
             bool decoded = false;
+
+            if (rrc_channel == UE_RRC_CHANNEL_BCCH_BCH ||
+                rrc_channel == UE_RRC_CHANNEL_BCCH_DL_SCH ||
+                rrc_channel == UE_RRC_CHANNEL_PCCH) {
+                engine_handle_broadcast(ctx, &meta, nas_buf, (size_t)nas_len);
+                continue;
+            }
+            if (rrc_channel != UE_RRC_CHANNEL_DL_CCCH &&
+                rrc_channel != UE_RRC_CHANNEL_DL_DCCH) {
+                LOG_DBG(RRC, "DL PDU on channel %u (%d bytes, cell %d) dropped: "
+                        "not a downlink channel", rrc_channel, nas_len,
+                        meta.cell_id);
+                continue;
+            }
 
             LOG_TRC(RRC, "DL PDU %d bytes ch=%u, attempting RRC decode", nas_len, rrc_channel);
             if (nas_len >= 8)
@@ -1312,7 +1347,7 @@ static int engine_real_tick(struct ue_context *ctx, uint64_t now_ms)
                 }
             }
 
-            /* Fallback: try both decoders if channel unknown or first try failed */
+            /* Fallback (dedicated channels only): the first decoder failed */
             if (!decoded) {
                 int ret_dc, ret_cc;
                 ret_dc = ue_rrc_decode_dl_dcch(nas_buf, (size_t)nas_len, &rrc_msg);
@@ -1354,9 +1389,9 @@ static int engine_real_tick(struct ue_context *ctx, uint64_t now_ms)
                     continue;
                 }
 
-                /* Classification: broadcast vs dedicated */
+                /* Dedicated channel, no RRC decoder took it. */
                 if (ctx->waiting_core_response) {
-                    LOG_DBG(RRC, "post-setup PDU #%u: ch=%u %d bytes — not RRC (likely broadcast)",
+                    LOG_DBG(RRC, "post-setup PDU #%u: ch=%u %d bytes not RRC, trying raw NAS",
                             ctx->post_setup_pdu_count, rrc_channel, nas_len);
                 } else {
                     LOG_DBG(RRC, "DL PDU ch=%u %d bytes: all decoders failed, trying raw NAS",

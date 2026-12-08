@@ -4,10 +4,13 @@
  *   - one heartbeat per interval, on cadence, nothing in between;
  *   - heartbeat ack -> CONNECTED, silence -> LOST, each waking the engine
  *     (event callback) without any polling;
- *   - downlink RRC queued for the engine (event) and acknowledged;
+ *   - downlink RRC queued for the engine (event), tagged with its source
+ *     cell, and acknowledged;
  *   - stop silences the link at once; start again (radio off -> on);
  *   - a hostname is resolved off the datagram path and heartbeated;
- *   - concurrent senders during stop/start cycles, then deinit (TSan);
+ *   - concurrent senders and a downlink RRC flood during stop/start
+ *     cycles, then deinit (TSan); no PDU of a stopped session survives,
+ *     with its cell or any other;
  *   - the RLS STI: drawn per process, at every start and context reset,
  *     and published safely to concurrent senders;
  *   - a change of serving cell wakes the engine once; a static radio (and
@@ -113,7 +116,8 @@ static void test_link(void)
         const uint8_t pdu[3] = { 0xaa, 0xbb, 0xcc };
         struct ue_rls_message msg;
         struct sockaddr_in from;
-        uint32_t ch = 0;
+        struct ue_ran_rrc_meta meta;
+        struct ue_ran_serving_cell sc;
         int n, type;
         bool acked = false;
 
@@ -130,12 +134,29 @@ static void test_link(void)
         for (int i = 0; i < 100 && atomic_load(&g_events) == ev; i++)
             usleep(2000);
         assert(atomic_load(&g_events) > ev);
-        assert(ue_ran_transport_recv_nas_pdu(&t, got, sizeof(got), &ch) == 3);
-        assert(ch == UE_RRC_CHANNEL_DL_DCCH && memcmp(got, pdu, 3) == 0);
+        n = ue_ran_transport_recv_rrc_pdu(&t, got, sizeof(got), &meta);
+        assert(n == 3);
+        assert(meta.channel == UE_RRC_CHANNEL_DL_DCCH && memcmp(got, pdu, 3) == 0);
+        /* Tagged with its source: the serving cell, by the STI it carried. */
+        assert(ue_ran_transport_get_serving_cell(&t, &sc));
+        assert(meta.cell_sti == 0x1122334455667788ULL);
+        assert(meta.cell_id == sc.cell_id && sc.cell_id >= 0);
         while (!acked && (type = loopback_gnb_recv(&g_gnb, 500, &msg, &from, buf, sizeof(buf))) >= 0)
             if (type == UE_RLS_PDU_TRANSMISSION_ACK)
                 acked = msg.u.pdu_ack.count == 1 && msg.u.pdu_ack.pdu_ids[0] == 7;
         assert(acked);
+
+        /* From an STI no heartbeat ack announced: no cell (-1), the STI
+         * kept as sent. */
+        ev = atomic_load(&g_events);
+        n = loopback_gnb_send_rrc(&g_gnb, &ue, 0x0badcafe0badcafeULL,
+                                  UE_RRC_CHANNEL_DL_DCCH, pdu, 3);
+        assert(n == 0);
+        for (int i = 0; i < 100 && atomic_load(&g_events) == ev; i++)
+            usleep(2000);
+        n = ue_ran_transport_recv_rrc_pdu(&t, got, sizeof(got), &meta);
+        assert(n == 3);
+        assert(meta.cell_id == -1 && meta.cell_sti == 0x0badcafe0badcafeULL);
 
         /* Uplink NAS reaches the serving cell. */
         assert(ue_ran_transport_send_nas_pdu(&t, pdu, 3, UE_RRC_CHANNEL_UL_DCCH) == 0);
@@ -222,36 +243,201 @@ static void *sender(void *arg)
     return NULL;
 }
 
-/* Senders racing radio off/on cycles and an acknowledging gNB. */
+/*
+ * The gNB's side of the flood: downlink RRC to the UE's current address
+ * (it changes at every start), as fast as the socket takes it.
+ */
+struct flood_arg {
+    atomic_bool *run;
+    pthread_mutex_t lock;        /* ue, ue_known */
+    struct sockaddr_in ue;
+    bool ue_known;
+    atomic_int sent;
+};
+
+static void *dl_flooder(void *arg)
+{
+    struct flood_arg *f = arg;
+    const uint8_t pdu[8] = { 0x28, 0x01, 0x02, 0x03 };
+
+    while (atomic_load(f->run)) {
+        struct sockaddr_in to;
+        bool known;
+
+        pthread_mutex_lock(&f->lock);
+        to = f->ue;
+        known = f->ue_known;
+        pthread_mutex_unlock(&f->lock);
+        /* Errors tolerated: a closed socket, ENOBUFS on macOS. */
+        if (known && loopback_gnb_send_rrc(&g_gnb, &to, DEFAULT_CELL_STI,
+                                           UE_RRC_CHANNEL_DL_DCCH, pdu,
+                                           sizeof(pdu)) == 0)
+            atomic_fetch_add(&f->sent, 1);
+        usleep(100);
+    }
+    return NULL;
+}
+
+/*
+ * The engine's side: dequeues as the engine does. A PDU dequeued once the
+ * current session began (cell_floor published after start) carries no
+ * cell or one of that session: cell ids only grow, so one below the floor
+ * is a stale entry of a stopped session.
+ */
+struct drain_arg {
+    struct ue_ran_transport_ctx *t;
+    atomic_bool *run;
+    atomic_int cell_floor;
+    atomic_int drained, tagged;
+};
+
+static void *dl_drainer(void *arg)
+{
+    struct drain_arg *d = arg;
+    uint8_t buf[64];
+
+    while (atomic_load(d->run)) {
+        struct ue_ran_rrc_meta meta;
+        int cell_floor = atomic_load(&d->cell_floor);
+        int n = ue_ran_transport_recv_rrc_pdu(d->t, buf, sizeof(buf), &meta);
+
+        if (n <= 0) {
+            usleep(200);
+            continue;
+        }
+        assert(n == 8 && meta.channel == UE_RRC_CHANNEL_DL_DCCH);
+        assert(meta.cell_sti == DEFAULT_CELL_STI);
+        assert(meta.cell_id == -1 || meta.cell_id >= cell_floor);
+        atomic_fetch_add(&d->drained, 1);
+        if (meta.cell_id >= 0)
+            atomic_fetch_add(&d->tagged, 1);
+    }
+    return NULL;
+}
+
+/*
+ * Senders racing radio off/on cycles and an acknowledging gNB that floods
+ * downlink RRC, dequeued by an engine-side thread: no deadlock between
+ * link_lock and rx_lock, no stale entry (TSan).
+ */
 static void test_concurrent_stop_start(void)
 {
+    static struct flood_arg f;
+    static struct drain_arg d;
     struct ue_ran_transport_ctx t;
     atomic_bool run = true;
     struct sender_arg a = { &t, &run };
-    pthread_t th[2];
+    pthread_t th[4];
     struct sockaddr_in ue;
     uint64_t start;
+    int cell_floor = 0;
+
+    memset(&f, 0, sizeof(f));
+    memset(&d, 0, sizeof(d));
+    f.run = &run;
+    assert(pthread_mutex_init(&f.lock, NULL) == 0);
+    d.t = &t;
+    d.run = &run;
 
     configure(&t, "127.0.0.1");
     assert(ue_ran_transport_start(&t) == 0);
     for (int i = 0; i < 2; i++)
         assert(pthread_create(&th[i], NULL, sender, &a) == 0);
+    assert(pthread_create(&th[2], NULL, dl_flooder, &f) == 0);
+    assert(pthread_create(&th[3], NULL, dl_drainer, &d) == 0);
     for (int cycle = 0; cycle < 20; cycle++) {
-        if (loopback_gnb_wait_heartbeat(&g_gnb, 300, &ue, NULL) == 0)
+        struct ue_ran_serving_cell sc;
+
+        if (loopback_gnb_wait_heartbeat(&g_gnb, 300, &ue, NULL) == 0) {
+            pthread_mutex_lock(&f.lock);
+            f.ue = ue;
+            f.ue_known = true;
+            pthread_mutex_unlock(&f.lock);
             gnb_send_hb_ack(&ue);
+        }
         usleep(5000);
+        if (ue_ran_transport_get_serving_cell(&t, &sc) && sc.cell_id >= cell_floor)
+            cell_floor = sc.cell_id + 1;
         ue_ran_transport_stop(&t);
         assert(ue_ran_transport_refresh_sti(&t) == 0);
         assert(ue_ran_transport_start(&t) == 0);
+        atomic_store(&d.cell_floor, cell_floor);
     }
     atomic_store(&run, false);
-    for (int i = 0; i < 2; i++)
+    for (int i = 0; i < 4; i++)
         pthread_join(th[i], NULL);
     start = mono_now_ms();
     ue_ran_transport_deinit(&t);
     assert(mono_now_ms() - start < 300);
     loopback_gnb_drain(&g_gnb);
-    printf("  concurrent senders with stop/start cycles ok\n");
+    pthread_mutex_destroy(&f.lock);
+    printf("  flood: %d DL RRC sent, %d dequeued (%d with their cell)\n",
+           atomic_load(&f.sent), atomic_load(&d.drained),
+           atomic_load(&d.tagged));
+    assert(atomic_load(&d.drained) > 0 && atomic_load(&d.tagged) > 0);
+    printf("  concurrent senders, DL flood with stop/start cycles ok\n");
+}
+
+/* Wait (bounded) for the engine event count to pass ev. */
+static void wait_event_after(int ev)
+{
+    for (int i = 0; i < 100 && atomic_load(&g_events) == ev; i++)
+        usleep(2000);
+    assert(atomic_load(&g_events) > ev);
+}
+
+/*
+ * A PDU queued in a session that radio off/on ended is gone with it; the
+ * next one carries the new session's cell.
+ */
+static void test_restart_drops_queued_rrc(void)
+{
+    const uint8_t pdu[3] = { 0xaa, 0xbb, 0xcc };
+    struct ue_ran_transport_ctx t;
+    struct ue_ran_serving_cell sc1, sc2;
+    struct ue_ran_rrc_meta meta;
+    struct sockaddr_in ue;
+    uint8_t got[16];
+    int ev, n;
+
+    configure(&t, "127.0.0.1");
+    assert(ue_ran_transport_start(&t) == 0);
+    assert(loopback_gnb_wait_heartbeat(&g_gnb, 500, &ue, NULL) == 0);
+    gnb_send_hb_ack(&ue);
+    assert(wait_state(&t, UE_RAN_TRANSPORT_CONNECTED, 200));
+    assert(ue_ran_transport_get_serving_cell(&t, &sc1));
+
+    ev = atomic_load(&g_events);
+    n = loopback_gnb_send_rrc(&g_gnb, &ue, DEFAULT_CELL_STI,
+                              UE_RRC_CHANNEL_DL_DCCH, pdu, sizeof(pdu));
+    assert(n == 0);
+    wait_event_after(ev);             /* queued, not dequeued */
+
+    ue_ran_transport_stop(&t);
+    assert(ue_ran_transport_start(&t) == 0);
+    n = ue_ran_transport_recv_rrc_pdu(&t, got, sizeof(got), &meta);
+    assert(n == 0);                   /* gone with its session */
+
+    loopback_gnb_drain(&g_gnb);
+    assert(loopback_gnb_wait_heartbeat(&g_gnb, 500, &ue, NULL) == 0);
+    gnb_send_hb_ack(&ue);
+    assert(wait_state(&t, UE_RAN_TRANSPORT_CONNECTED, 200));
+    assert(ue_ran_transport_get_serving_cell(&t, &sc2));
+    ev = atomic_load(&g_events);
+    n = loopback_gnb_send_rrc(&g_gnb, &ue, DEFAULT_CELL_STI,
+                              UE_RRC_CHANNEL_DL_DCCH, pdu, sizeof(pdu));
+    assert(n == 0);
+    wait_event_after(ev);
+    n = ue_ran_transport_recv_rrc_pdu(&t, got, sizeof(got), &meta);
+    assert(n == 3);
+    printf("  restart: cell %d -> %d, PDU tagged %d\n", sc1.cell_id,
+           sc2.cell_id, meta.cell_id);
+    assert(sc2.cell_id != sc1.cell_id);
+    assert(meta.cell_id == sc2.cell_id && meta.cell_sti == DEFAULT_CELL_STI);
+
+    ue_ran_transport_deinit(&t);
+    loopback_gnb_drain(&g_gnb);
+    printf("  queued RRC dropped at restart, new one tagged with the new cell ok\n");
 }
 
 /* True when this process has no child left, running or zombie. Does not
@@ -691,6 +877,7 @@ int main(int argc, char **argv)
     test_hostname();
     test_resolver_hang();
     test_concurrent_stop_start();
+    test_restart_drops_queued_rrc();
     loopback_gnb_close(&g_gnb);
     loopback_gnb_close(&g_gnb2);
     printf("ue_ran_transport_test: all tests passed\n");

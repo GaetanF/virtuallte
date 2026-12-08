@@ -91,6 +91,8 @@ struct ue_ran_rx_entry {
     enum ue_rls_pdu_type pdu_type;
     int psi;                      /* for DATA PDUs */
     uint32_t rrc_channel;         /* RRC channel type from RLS payload (DL_CCCH=2, DL_DCCH=3) */
+    int cell_id;                  /* RRC: transport cell id of the source, -1 if unknown */
+    uint64_t cell_sti;            /* RRC: gNB STI the PDU carried (RAN-provided) */
     uint8_t data[UE_RAN_RX_PDU_MAX];
     uint32_t len;
 };
@@ -294,9 +296,22 @@ int ue_ran_transport_send_data_pdu(struct ue_ran_transport_ctx *t,
                                    int psi,
                                    const uint8_t *data, size_t len);
 
-int ue_ran_transport_recv_nas_pdu(struct ue_ran_transport_ctx *t,
+/*
+ * A downlink RRC PDU and where it came from. cell_id is the transport-local
+ * counter of the cell whose STI the PDU carried (never an NCI), -1 when no
+ * heartbeat ack of that STI is known; cell_sti is the STI as sent.
+ */
+struct ue_ran_rrc_meta {
+    uint32_t channel;    /* UE_RRC_CHANNEL_* from the RLS payload */
+    int      cell_id;    /* transport cell id of the source, -1 if unknown */
+    uint64_t cell_sti;   /* gNB STI from the PDU (RAN-provided) */
+};
+
+/* Next queued downlink RRC PDU: its length (> 0) with *meta filled, 0 when
+ * the queue is empty, -1 on bad arguments. */
+int ue_ran_transport_recv_rrc_pdu(struct ue_ran_transport_ctx *t,
                                   uint8_t *buf, size_t buf_len,
-                                  uint32_t *rrc_channel_out);
+                                  struct ue_ran_rrc_meta *meta);
 
 int ue_ran_transport_recv_data_pdu(struct ue_ran_transport_ctx *t,
                                    int *psi,
