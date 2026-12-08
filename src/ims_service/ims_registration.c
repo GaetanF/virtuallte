@@ -14,6 +14,8 @@
 #define IMS_REG_BACKOFF_MAX_MS  120000u
 #define IMS_REG_MAX_AUTH_ROUNDS     2
 
+static void forget_public_ids(struct ims_registration *reg);
+
 static const char k_mmtel_tag[] =
     ";+g.3gpp.icsi-ref=\"urn%3Aurn-7%3A3gpp-service.ims.icsi.mmtel\"";
 
@@ -139,6 +141,7 @@ static void enter_backoff(struct ims_registration *reg, uint64_t now_ms)
     reg->refresh_at_ms = 0;
     reg->have_challenge = false;
     reg->n_service_routes = 0;
+    forget_public_ids(reg);
 }
 
 static void new_binding(struct ims_registration *reg)
@@ -154,20 +157,187 @@ static void new_binding(struct ims_registration *reg)
     reg->auth_rounds = 0;
 }
 
+/* ------------------------------------------------------------------------ */
+/* public user identities (P-Associated-URI)                                 */
+/* ------------------------------------------------------------------------ */
+
+static bool scheme_is(const char *uri, const char *scheme)
+{
+    size_t n = strlen(scheme);
+
+    return !strncasecmp(uri, scheme, n) && uri[n] == ':';
+}
+
+static bool usable_scheme(const char *uri)
+{
+    return scheme_is(uri, "sip") || scheme_is(uri, "sips") || scheme_is(uri, "tel");
+}
+
+/* Skip a quoted string starting at *p == '"'; returns the char after the
+ * closing quote, or NULL if it is unterminated. */
+static const char *skip_quoted(const char *p)
+{
+    for (p++; *p; p++) {
+        if (*p == '\\' && p[1])
+            p++;
+        else if (*p == '"')
+            return p + 1;
+    }
+    return NULL;
+}
+
+/* Store uri[0..len) in out if it is a usable URI that also fits as "<uri>". */
+static bool store_uri(const char *uri, size_t len, char *out)
+{
+    size_t i;
+
+    if (len == 0 || len + 3 > IMS_SIP_URI_MAX)
+        return false;
+    for (i = 0; i < len; i++)
+        if ((unsigned char)uri[i] <= ' ' || strchr("<>\",", uri[i]))
+            return false;
+    memcpy(out, uri, len);
+    out[len] = '\0';
+    return usable_scheme(out);
+}
+
+int ims_reg_parse_pau(const char *value, char (*out)[IMS_SIP_URI_MAX], int n,
+                      int max)
+{
+    const char *p = value;
+
+    if (!value || !out)
+        return n;
+    while (*p && n < max) {
+        const char *start, *uri = NULL, *end = NULL;
+        bool bad = false;
+
+        /* One entry: [display-name] <uri> *(;param), or a bare addr-spec. */
+        while (*p == ' ' || *p == '\t')
+            p++;
+        start = p;
+        while (*p && *p != ',') {
+            if (*p == '"') {
+                p = skip_quoted(p);
+                if (!p)
+                    return n;
+            } else if (*p == '<' && !uri) {
+                /* The URI ends at '>'; a ',' first ends a malformed entry
+                 * and the next entry starts after it. */
+                uri = p + 1;
+                end = strpbrk(uri, ">,");
+                if (!end)
+                    return n;
+                if (*end == ',') {
+                    bad = true;
+                    p = end;
+                    continue;
+                }
+                p = end + 1;
+            } else if (*p == '<') {
+                bad = true;                       /* a second URI */
+                p++;
+            } else {
+                p++;
+            }
+        }
+        if (!uri) {
+            /* Bare addr-spec: up to its parameters. */
+            uri = start;
+            end = start + strcspn(start, ";,");
+            while (end > uri && (end[-1] == ' ' || end[-1] == '\t'))
+                end--;
+        }
+        if (!bad && store_uri(uri, (size_t)(end - uri), out[n]))
+            n++;
+        if (*p == ',')
+            p++;
+    }
+    return n;
+}
+
+/* The URI names the temporary IMPU: same user and host, scheme sip or sips,
+ * URI parameters ignored, compared without case. */
+static bool is_temp_impu(const struct ims_reg_identity *id, const char *uri)
+{
+    const char *t = id->temp_impu, *u = uri;
+    size_t tl, ul;
+
+    if (!t[0])
+        return false;
+    if (scheme_is(u, "sips"))
+        u += 5;
+    else if (scheme_is(u, "sip"))
+        u += 4;
+    else
+        return false;
+    t += 4;                                       /* "sip:" */
+    tl = strcspn(t, ";?");
+    ul = strcspn(u, ";?");
+    return tl == ul && !strncasecmp(t, u, tl);
+}
+
 static void pick_public_uri(struct ims_registration *reg)
 {
     int i;
 
-    if (!reg->id.impu_configured) {
-        for (i = 0; i < reg->n_pau; i++) {
-            if (!strncasecmp(reg->pau[i], "<sip:", 5)) {
-                snprintf(reg->public_uri, sizeof(reg->public_uri), "%s",
-                         reg->pau[i]);
-                return;
-            }
+    reg->public_uri[0] = '\0';
+    if (reg->id.impu_configured) {
+        snprintf(reg->public_uri, sizeof(reg->public_uri), "<%s>", reg->id.impu);
+        return;
+    }
+    for (i = 0; i < reg->n_pau; i++) {
+        if (usable_scheme(reg->pau[i]) && !is_temp_impu(&reg->id, reg->pau[i])) {
+            snprintf(reg->public_uri, sizeof(reg->public_uri), "<%s>", reg->pau[i]);
+            return;
         }
     }
-    snprintf(reg->public_uri, sizeof(reg->public_uri), "<%s>", reg->id.impu);
+}
+
+/* Identities learned from the network belong to one registration. */
+static void forget_public_ids(struct ims_registration *reg)
+{
+    reg->n_pau = 0;
+    pick_public_uri(reg);
+}
+
+static void learn_public_ids(struct ims_registration *reg,
+                             const struct ims_reg_response *rsp)
+{
+    int i;
+
+    reg->n_pau = 0;
+    for (i = 0; i < rsp->n_pau && i < IMS_REG_MAX_PAU; i++)
+        snprintf(reg->pau[reg->n_pau++], IMS_SIP_URI_MAX, "%s", rsp->pau[i]);
+    pick_public_uri(reg);
+    if (reg->id.impu_configured) {
+        bool listed = false;
+
+        for (i = 0; i < reg->n_pau; i++)
+            listed |= !strcasecmp(reg->pau[i], reg->id.impu);
+        if (reg->n_pau > 0 && !listed)
+            LOG_WRN(IMS, "IMS: configured [ims] impu is not among the %d "
+                    "P-Associated-URI entries; MO requests use it anyway",
+                    reg->n_pau);
+        return;
+    }
+    if (!reg->public_uri[0])
+        LOG_WRN(IMS, "IMS: %s; MO calls and SMS are refused until a "
+                "registration provides one",
+                !rsp->pau_present ? "no P-Associated-URI in the REGISTER 2xx"
+                : reg->n_pau ? "P-Associated-URI lists only the temporary IMPU"
+                             : "P-Associated-URI lists no usable URI (empty, "
+                               "or no sip, sips or tel URI)");
+}
+
+const char *ims_reg_mo_identity(const struct ims_registration *reg)
+{
+    return reg->public_uri[0] ? reg->public_uri : NULL;
+}
+
+const char *ims_reg_answer_identity(const struct ims_registration *reg)
+{
+    return reg->public_uri[0] ? reg->public_uri : reg->registered_uri;
 }
 
 /* ------------------------------------------------------------------------ */
@@ -195,12 +365,16 @@ void ims_reg_identity_from_config(struct ims_reg_identity *id,
         snprintf(id->impi, sizeof(id->impi), "%s", cfg->ims.impi);
     else if (id->realm[0] && has_imsi)
         snprintf(id->impi, sizeof(id->impi), "%s@%s", cfg->sim.imsi, id->realm);
+    /* Temporary public user identity (TS 23.003 13.4B). The network bars it
+     * for other requests; the UE uses it for REGISTER only. */
+    if (id->realm[0] && has_imsi)
+        snprintf(id->temp_impu, sizeof(id->temp_impu), "sip:%s@%s",
+                 cfg->sim.imsi, id->realm);
     if (cfg->ims.impu[0]) {
         snprintf(id->impu, sizeof(id->impu), "%s", cfg->ims.impu);
         id->impu_configured = true;
-    } else if (id->realm[0] && has_imsi) {
-        /* Temporary public identity (TS 23.003 13.4B). */
-        snprintf(id->impu, sizeof(id->impu), "sip:%s@%s", cfg->sim.imsi, id->realm);
+    } else {
+        snprintf(id->impu, sizeof(id->impu), "%s", id->temp_impu);
     }
     snprintf(id->contact_user, sizeof(id->contact_user), "%s", cfg->sim.imsi);
     snprintf(id->k, sizeof(id->k), "%s", cfg->sim.key);
@@ -214,6 +388,8 @@ void ims_reg_init(struct ims_registration *reg,
 {
     memset(reg, 0, sizeof(*reg));
     reg->id = *id;
+    if (id->impu[0])
+        snprintf(reg->registered_uri, sizeof(reg->registered_uri), "<%s>", id->impu);
     pick_public_uri(reg);
 }
 
@@ -239,6 +415,7 @@ enum ims_reg_event ims_reg_start(struct ims_registration *reg,
              reg->id.mmtel ? k_mmtel_tag : "");
     new_binding(reg);
     reg->n_service_routes = 0;
+    forget_public_ids(reg);
     reg->requested_expires = IMS_REG_DEFAULT_EXPIRES;
     reg->state = IMS_REG_REGISTERING;
     reg->refresh_at_ms = 0;
@@ -260,6 +437,8 @@ enum ims_reg_event ims_reg_stop(struct ims_registration *reg, uint64_t now_ms)
         reg->state = IMS_REG_IDLE;
         reg->refresh_at_ms = 0;
         reg->retry_at_ms = 0;
+        reg->n_service_routes = 0;
+        forget_public_ids(reg);
         return IMS_REG_EV_NONE;
     }
 }
@@ -384,6 +563,7 @@ static enum ims_reg_event on_success(struct ims_registration *reg,
         reg->state = IMS_REG_IDLE;
         reg->refresh_at_ms = 0;
         reg->n_service_routes = 0;
+        forget_public_ids(reg);
         return IMS_REG_EV_DEREGISTERED;
     }
 
@@ -402,12 +582,8 @@ static enum ims_reg_event on_success(struct ims_registration *reg,
     for (i = 0; i < rsp->n_service_routes && i < IMS_REG_MAX_ROUTES; i++)
         snprintf(reg->service_routes[i], IMS_SIP_URI_MAX, "%s",
                  rsp->service_routes[i]);
-    if (rsp->n_pau > 0) {
-        reg->n_pau = rsp->n_pau;
-        for (i = 0; i < rsp->n_pau && i < IMS_REG_MAX_PAU; i++)
-            snprintf(reg->pau[i], IMS_SIP_URI_MAX, "%s", rsp->pau[i]);
-    }
-    pick_public_uri(reg);
+    /* P-Associated-URI of every 2xx replaces the learned identities. */
+    learn_public_ids(reg, rsp);
     return IMS_REG_EV_REGISTERED;
 }
 
@@ -437,6 +613,7 @@ enum ims_reg_event ims_reg_on_response(struct ims_registration *reg,
         reg->state = IMS_REG_IDLE;
         reg->refresh_at_ms = 0;
         reg->n_service_routes = 0;
+        forget_public_ids(reg);
         return IMS_REG_EV_DEREGISTERED;
     }
 

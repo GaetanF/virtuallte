@@ -27,6 +27,9 @@ struct ims_sip_msg;
 struct ims_sip_uas;
 
 #define IMS_SIP_URI_MAX 256
+/* Longest header ims_sip_msg_header() reads: more than a whole received
+ * message (PJSIP_MAX_PKT_LEN). */
+#define IMS_SIP_HDR_MAX 4200
 
 /*
  * pjlib is initialised once per process and never shut down: the engine is
@@ -138,8 +141,9 @@ int ims_sip_engine_poll(struct ims_sip_engine *eng);
 
 int ims_sip_msg_status(const struct ims_sip_msg *m);
 bool ims_sip_msg_is_request(const struct ims_sip_msg *m, const char *method);
-/* Value of the idx-th header named `name` (case-insensitive). Returns the
- * value length, or -1 when absent. */
+/* Value of the idx-th header named `name` (case-insensitive), cut to cap.
+ * Returns the value length, -1 when absent, -2 when present but it cannot be
+ * printed. */
 int ims_sip_msg_header(const struct ims_sip_msg *m, const char *name,
                        unsigned idx, char *buf, size_t cap);
 /* Every name-addr carried by all `name` headers (comma lists split), printed

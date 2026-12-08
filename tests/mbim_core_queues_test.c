@@ -416,6 +416,8 @@ static void ims_accept_register(void)
                  "Contact: <sip:alice@10.60.0.2:5062>;expires=6000\r\n"
                  /* A real S-CSCF route: SC addresses (tel:) need one. */
                  "Service-Route: <sip:orig@pcscf.ims.local:5060;lr>\r\n"
+                 /* The public identity the core associates with the IMSI. */
+                 "P-Associated-URI: <sip:+33600000099@virtuallte.test>\r\n"
                  "Content-Length: 0\r\n\r\n", via, from, to, callid, cseq);
     assert(n > 0 && (size_t)n < sizeof(ok));
     inject_sip(ok, (size_t)n, 5060 /* pcscf */, 5062 /* ue */);

@@ -44,16 +44,18 @@ static void test_identity(void)
     assert(!strcmp(id.realm, "ims.mnc001.mcc208.3gppnetwork.org"));
     assert(!id.impu_configured && !id.mmtel);
 
-    /* Derived IMPU: the first SIP P-Associated-URI becomes the identity. */
+    /* Derived identity: the first P-Associated-URI entry, whatever its
+     * scheme, is the identity of MO requests. */
     ims_reg_init(&reg, &id);
     ims_reg_start(&reg, IP, 5062, 0);
     r.n_pau = 2;
-    snprintf(r.pau[0], sizeof(r.pau[0]), "<tel:+33600000001>");
-    snprintf(r.pau[1], sizeof(r.pau[1]), "<sip:+33600000001@ims.test>");
+    snprintf(r.pau[0], sizeof(r.pau[0]), "tel:+33600000001");
+    snprintf(r.pau[1], sizeof(r.pau[1]), "sip:+33600000001@ims.test");
     assert(ims_reg_on_response(&reg, &r, 0) == IMS_REG_EV_REGISTERED);
-    assert(!strcmp(reg.public_uri, "<sip:+33600000001@ims.test>"));
+    assert(!strcmp(ims_reg_mo_identity(&reg), "<tel:+33600000001>"));
 
-    /* An explicitly configured IMPU always wins. */
+    /* An explicitly configured IMPU always wins, even with no
+     * P-Associated-URI at all. */
     snprintf(cfg.ims.impu, sizeof(cfg.ims.impu), "sip:me@ims.example");
     cfg.voice.enabled = true;
     ims_reg_identity_from_config(&id, &cfg);
@@ -62,7 +64,188 @@ static void test_identity(void)
     ims_reg_start(&reg, IP, 5062, 0);
     assert(strstr(reg.contact, "+g.3gpp.icsi-ref"));
     assert(ims_reg_on_response(&reg, &r, 0) == IMS_REG_EV_REGISTERED);
-    assert(!strcmp(reg.public_uri, "<sip:me@ims.example>"));
+    assert(!strcmp(ims_reg_mo_identity(&reg), "<sip:me@ims.example>"));
+    r.n_pau = 0;
+    ims_reg_start(&reg, IP, 5062, 0);
+    assert(ims_reg_on_response(&reg, &r, 0) == IMS_REG_EV_REGISTERED);
+    assert(!strcmp(ims_reg_mo_identity(&reg), "<sip:me@ims.example>"));
+}
+
+/* RFC 3455 4.1: a comma-separated list of name-addr, each with an optional
+ * display name and header parameters; only sip, sips and tel URIs are kept. */
+static void test_pau_parsing(void)
+{
+    char out[IMS_REG_MAX_PAU][IMS_SIP_URI_MAX];
+    char longv[IMS_SIP_URI_MAX + 64];
+    int n;
+
+    n = ims_reg_parse_pau("\"Alice Smith\" <sip:+33600000001@ims.test;user=phone>"
+                          ";x-param=1, <sips:alice@ims.test> ,\t<tel:+33600000001>",
+                          out, 0, IMS_REG_MAX_PAU);
+    assert(n == 3);
+    assert(!strcmp(out[0], "sip:+33600000001@ims.test;user=phone"));
+    assert(!strcmp(out[1], "sips:alice@ims.test"));
+    assert(!strcmp(out[2], "tel:+33600000001"));
+
+    /* Quoted display names may hold commas, brackets and escapes; token
+     * display names; a second header instance appends. */
+    n = ims_reg_parse_pau("\"Doe, John <x> \\\"J\\\"\" <sip:john@ims.test>",
+                          out, 0, IMS_REG_MAX_PAU);
+    assert(n == 1 && !strcmp(out[0], "sip:john@ims.test"));
+    n = ims_reg_parse_pau("Bob <SIP:bob@ims.test>", out, n, IMS_REG_MAX_PAU);
+    assert(n == 2 && !strcmp(out[1], "SIP:bob@ims.test"));
+
+    /* A bare addr-spec is accepted; its parameters are header parameters. */
+    n = ims_reg_parse_pau("tel:+33600000002;foo=bar", out, 0, IMS_REG_MAX_PAU);
+    assert(n == 1 && !strcmp(out[0], "tel:+33600000002"));
+
+    /* Other schemes, unterminated, empty and oversized entries are dropped;
+     * the next entries count. */
+    n = ims_reg_parse_pau("<mailto:a@b>, <sip:broken@ims.test, <sip:ok@ims.test>",
+                          out, 0, IMS_REG_MAX_PAU);
+    assert(n == 1 && !strcmp(out[0], "sip:ok@ims.test"));
+    n = ims_reg_parse_pau("<sip:a@ims.test>, <sip:unterminated", out, 0,
+                          IMS_REG_MAX_PAU);
+    assert(n == 1 && !strcmp(out[0], "sip:a@ims.test"));
+    n = ims_reg_parse_pau("<mailto:a@b>, <>, <sip:ok@ims.test>", out, 0,
+                          IMS_REG_MAX_PAU);
+    assert(n == 1 && !strcmp(out[0], "sip:ok@ims.test"));
+    n = ims_reg_parse_pau("", out, 0, IMS_REG_MAX_PAU);
+    assert(n == 0);
+    memset(longv, 0, sizeof(longv));
+    longv[0] = '<';
+    memcpy(longv + 1, "sip:", 4);
+    memset(longv + 5, 'a', IMS_SIP_URI_MAX);
+    strcat(longv, ">, <tel:+1>");
+    n = ims_reg_parse_pau(longv, out, 0, IMS_REG_MAX_PAU);
+    assert(n == 1 && !strcmp(out[0], "tel:+1"));
+
+    /* At most max entries. */
+    n = ims_reg_parse_pau("<tel:+1>, <tel:+2>, <tel:+3>", out, IMS_REG_MAX_PAU - 1,
+                          IMS_REG_MAX_PAU);
+    assert(n == IMS_REG_MAX_PAU);
+}
+
+static struct ims_reg_response response_pau(const char *value)
+{
+    struct ims_reg_response r = response(200, 3600);
+
+    r.pau_present = value != NULL;
+    if (value)
+        r.n_pau = ims_reg_parse_pau(value, r.pau, 0, IMS_REG_MAX_PAU);
+    return r;
+}
+
+static void expect_identity(const char *pau, const char *want)
+{
+    struct ims_reg_identity id = identity();
+    struct ims_registration reg;
+    struct ims_reg_response r = response_pau(pau);
+    const char *got;
+
+    ims_reg_init(&reg, &id);
+    ims_reg_start(&reg, IP, 5062, 0);
+    assert(ims_reg_on_response(&reg, &r, 0) == IMS_REG_EV_REGISTERED);
+    got = ims_reg_mo_identity(&reg);
+    if (!want) {
+        assert(!got);
+        /* MT answers (RP-ACK) keep the registered identity. */
+        assert(!strcmp(ims_reg_answer_identity(&reg),
+                       "<sip:208010123456789@ims.mnc001.mcc208.3gppnetwork.org>"));
+    } else {
+        assert(got && !strcmp(got, want));
+        assert(!strcmp(ims_reg_answer_identity(&reg), want));
+    }
+}
+
+/* The identity of MO requests: the first P-Associated-URI entry that is not
+ * the temporary IMPU (REGISTER only), never a fallback to it. */
+static void test_pau_selection(void)
+{
+    expect_identity("\"Alice\" <sip:+33600000001@ims.test;user=phone>, <tel:+33600000001>",
+                    "<sip:+33600000001@ims.test;user=phone>");
+    expect_identity("<sips:alice@ims.test>", "<sips:alice@ims.test>");
+    expect_identity("<tel:+33600000001>", "<tel:+33600000001>");
+    expect_identity("<sip:208010123456789@ims.mnc001.mcc208.3gppnetwork.org>, "
+                    "<sip:+33600000001@ims.test>",
+                    "<sip:+33600000001@ims.test>");
+    expect_identity("<SIP:208010123456789@IMS.mnc001.mcc208.3gppnetwork.ORG;transport=udp>, "
+                    "<tel:+33600000001>",
+                    "<tel:+33600000001>");
+    /* Only the temporary IMPU, nothing usable, or no header: none. */
+    expect_identity("<sip:208010123456789@ims.mnc001.mcc208.3gppnetwork.org>", NULL);
+    expect_identity("<mailto:a@b>", NULL);
+    expect_identity(NULL, NULL);
+}
+
+/* The learned list belongs to one registration: replaced by every 2xx,
+ * cleared by a new initial REGISTER, a failure (backoff) and a
+ * de-registration. */
+static void test_pau_lifecycle(void)
+{
+    struct ims_reg_identity id = identity();
+    struct ims_registration reg;
+    struct ims_reg_response r;
+    uint64_t at;
+
+    ims_reg_init(&reg, &id);
+    assert(!ims_reg_mo_identity(&reg));
+    ims_reg_start(&reg, IP, 5062, 0);
+    r = response_pau("<sip:+33600000001@ims.test>");
+    assert(ims_reg_on_response(&reg, &r, 0) == IMS_REG_EV_REGISTERED);
+    assert(!strcmp(ims_reg_mo_identity(&reg), "<sip:+33600000001@ims.test>"));
+
+    /* Re-REGISTER 200 OK: re-learned. */
+    assert(ims_reg_tick(&reg, reg.refresh_at_ms) == IMS_REG_EV_SEND);
+    r = response_pau("<tel:+33600000002>");
+    assert(ims_reg_on_response(&reg, &r, 0) == IMS_REG_EV_REGISTERED);
+    assert(!strcmp(ims_reg_mo_identity(&reg), "<tel:+33600000002>"));
+    assert(reg.n_pau == 1);
+    /* A 2xx without the header leaves nothing learned. */
+    assert(ims_reg_tick(&reg, reg.refresh_at_ms) == IMS_REG_EV_SEND);
+    r = response_pau(NULL);
+    assert(ims_reg_on_response(&reg, &r, 0) == IMS_REG_EV_REGISTERED);
+    assert(!ims_reg_mo_identity(&reg) && reg.n_pau == 0);
+
+    /* New initial REGISTER on the same registration. */
+    assert(ims_reg_tick(&reg, reg.refresh_at_ms) == IMS_REG_EV_SEND);
+    r = response_pau("<sip:+33600000001@ims.test>");
+    assert(ims_reg_on_response(&reg, &r, 0) == IMS_REG_EV_REGISTERED);
+    ims_reg_start(&reg, IP, 5062, 0);
+    assert(!ims_reg_mo_identity(&reg) && reg.n_pau == 0);
+
+    /* Failure: backoff, then the retry. */
+    r = response_pau("<sip:+33600000001@ims.test>");
+    assert(ims_reg_on_response(&reg, &r, 0) == IMS_REG_EV_REGISTERED);
+    assert(ims_reg_tick(&reg, reg.refresh_at_ms) == IMS_REG_EV_SEND);
+    r = response(503, 0);
+    assert(ims_reg_on_response(&reg, &r, 0) == IMS_REG_EV_FAILED);
+    assert(!ims_reg_mo_identity(&reg) && reg.n_pau == 0);
+    assert(ims_reg_next_deadline(&reg, &at));
+    assert(ims_reg_tick(&reg, at) == IMS_REG_EV_SEND);
+    assert(!ims_reg_mo_identity(&reg));
+
+    /* De-registration, answered or not. */
+    r = response_pau("<sip:+33600000001@ims.test>");
+    assert(ims_reg_on_response(&reg, &r, at) == IMS_REG_EV_REGISTERED);
+    assert(ims_reg_stop(&reg, at) == IMS_REG_EV_SEND);
+    r = response(200, 0);
+    assert(ims_reg_on_response(&reg, &r, at) == IMS_REG_EV_DEREGISTERED);
+    assert(!ims_reg_mo_identity(&reg) && reg.n_pau == 0);
+    ims_reg_start(&reg, IP, 5062, 0);
+    r = response_pau("<sip:+33600000001@ims.test>");
+    assert(ims_reg_on_response(&reg, &r, 0) == IMS_REG_EV_REGISTERED);
+    ims_reg_stop(&reg, 0);
+    r = response(0, 0);
+    assert(ims_reg_on_response(&reg, &r, 0) == IMS_REG_EV_DEREGISTERED);
+    assert(!ims_reg_mo_identity(&reg) && reg.n_pau == 0);
+
+    /* PDU loss. */
+    ims_reg_start(&reg, IP, 5062, 0);
+    r = response_pau("<sip:+33600000001@ims.test>");
+    assert(ims_reg_on_response(&reg, &r, 0) == IMS_REG_EV_REGISTERED);
+    ims_reg_reset(&reg);
+    assert(!ims_reg_mo_identity(&reg) && reg.n_pau == 0);
 }
 
 /*
@@ -354,6 +537,9 @@ int main(void)
 {
     test_home_domain();
     test_identity();
+    test_pau_parsing();
+    test_pau_selection();
+    test_pau_lifecycle();
     test_build_and_refresh_timing();
     test_backoff();
     test_challenge_loop_and_mac();

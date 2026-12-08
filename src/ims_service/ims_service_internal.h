@@ -124,6 +124,7 @@ struct ims_service {
     /* --- shared, protected by lock --- */
     bool running;
     bool registered;
+    bool mo_identity;       /* registered with an identity for MO requests */
     int init_rc;
     bool init_done;
     struct ims_pdu_state pdu;

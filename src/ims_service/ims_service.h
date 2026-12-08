@@ -41,6 +41,9 @@ void ims_service_set_sms_downlink_callback(struct ims_service *svc,
                                            ims_service_sms_downlink_cb cb,
                                            void *user_data);
 
+/* Queue an MO SMS (RP-DATA in a SIP MESSAGE). -ENODEV (SMS off), -EMSGSIZE,
+ * -EAGAIN (not IMS-registered), -EACCES (registered, but the network gave no
+ * public user identity to send from), -ENOSPC (queue full). */
 int ims_service_submit_sms(struct ims_service *svc,
                            const uint8_t *pdu,
                            size_t pdu_len,
@@ -63,7 +66,9 @@ int ims_service_receive_ip(struct ims_service *svc,
 bool ims_service_voice_enabled(const struct ims_service *svc);
 /* Allocates the CallId and queues the INVITE. The new call is in the list on
  * return (DIALING). -ENOTSUP (voice off), -EAGAIN (not IMS-registered),
- * -EINVAL (number), -EBUSY (a call exists or the queue is full). */
+ * -EACCES (registered, but the network gave no public user identity to call
+ * from: see ims_reg_mo_identity), -EINVAL (number), -EBUSY (a call exists or
+ * the queue is full). */
 int ims_service_call_dial(struct ims_service *svc, const char *number,
                           uint32_t *call_id);
 /* -ENOTSUP, -ENOENT (no such call), -EINVAL (wrong state/digit), -EBUSY. */

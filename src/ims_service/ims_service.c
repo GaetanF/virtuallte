@@ -120,8 +120,22 @@ static void on_register_response(void *ud, int status,
         r.n_service_routes = ims_sip_msg_name_addrs(rsp, "Service-Route",
                                                     r.service_routes,
                                                     IMS_REG_MAX_ROUTES);
-        r.n_pau = ims_sip_msg_name_addrs(rsp, "P-Associated-URI", r.pau,
-                                         IMS_REG_MAX_PAU);
+        char pau[IMS_SIP_HDR_MAX];
+        int rc;
+
+        /* Every instance; one that cannot be read is skipped, the next
+         * ones count. */
+        for (unsigned idx = 0;
+             (rc = ims_sip_msg_header(rsp, "P-Associated-URI", idx, pau,
+                                      sizeof(pau))) != -1;
+             idx++) {
+            r.pau_present = true;
+            if (rc < 0) {
+                LOG_WRN(IMS, "IMS P-Associated-URI header %u unreadable, skipped", idx);
+                continue;
+            }
+            r.n_pau = ims_reg_parse_pau(pau, r.pau, r.n_pau, IMS_REG_MAX_PAU);
+        }
     }
 
     ev = ims_reg_on_response(&svc->reg, &r, now_ms());
@@ -131,8 +145,9 @@ static void on_register_response(void *ud, int status,
         send_register(svc);
         break;
     case IMS_REG_EV_REGISTERED:
-        LOG_INF(IMS, "IMS SIP REGISTER accepted (expires=%u) as %s",
-                svc->reg.granted_expires, svc->reg.public_uri);
+        LOG_INF(IMS, "IMS SIP REGISTER accepted (expires=%u), MO identity %s",
+                svc->reg.granted_expires,
+                svc->reg.public_uri[0] ? svc->reg.public_uri : "none");
         for (i = 0; i < svc->reg.n_service_routes; i++)
             LOG_INF(IMS, "IMS Service-Route[%d]: %s", i, svc->reg.service_routes[i]);
         for (i = 0; i < svc->reg.n_pau; i++)
@@ -199,7 +214,8 @@ static void on_mo_sms_response(void *ud, int status,
     pthread_mutex_unlock(&svc->lock);
 }
 
-static int send_sms_message(struct ims_service *svc, const char *request_uri,
+static int send_sms_message(struct ims_service *svc, const char *from,
+                            const char *request_uri,
                             const uint8_t *rpdu, size_t rpdu_len,
                             ims_sip_engine_resp_cb cb, void *cb_data)
 {
@@ -211,7 +227,7 @@ static int send_sms_message(struct ims_service *svc, const char *request_uri,
     memset(&req, 0, sizeof(req));
     req.method = "MESSAGE";
     req.request_uri = request_uri;
-    req.from_uri = svc->reg.public_uri;
+    req.from_uri = from;
     req.to_uri = to;
     req.cseq = -1;
     req.routes = route_ptrs(&svc->reg, routes);
@@ -227,7 +243,8 @@ static void send_rp_ack(struct ims_service *svc, const char *target, uint8_t mr)
     uint8_t ack[6];
     size_t len = ims_sms_build_rp_ack(mr, ack);
 
-    if (send_sms_message(svc, target, ack, len, on_message_response, svc) == 0)
+    if (send_sms_message(svc, ims_reg_answer_identity(&svc->reg), target, ack,
+                         len, on_message_response, svc) == 0)
         LOG_INF(IMS, "IMS SMS RP-ACK sent (mr=%u) to %s", mr, target);
     else
         LOG_WRN(IMS, "IMS SMS RP-ACK send failed (mr=%u)", mr);
@@ -239,7 +256,8 @@ static void send_rp_error(struct ims_service *svc, const char *target, uint8_t m
     uint8_t err[9];
     size_t len = ims_sms_build_rp_error(mr, cause, err);
 
-    if (send_sms_message(svc, target, err, len, on_message_response, svc) == 0)
+    if (send_sms_message(svc, ims_reg_answer_identity(&svc->reg), target, err,
+                         len, on_message_response, svc) == 0)
         LOG_WRN(IMS, "IMS SMS MT refused: RP-ERROR cause %u sent (mr=%u) to %s",
                 cause, mr, target);
     else
@@ -360,11 +378,17 @@ static void send_mo_sms(struct ims_service *svc, const struct ims_sms_item *it)
 {
     uint8_t rpdu[IMS_SMS_RPDU_MAX];
     char request_uri[IMS_SIP_URI_MAX];
+    const char *from = ims_reg_mo_identity(&svc->reg);
     struct ims_mo_ctx *ctx;
     int rpdu_len, i;
 
     if (!ims_reg_is_registered(&svc->reg))
         goto fail;
+    if (!from) {
+        LOG_WRN(IMS, "IMS SMS ref=%u refused: no public user identity from "
+                "P-Associated-URI (the temporary IMPU is for REGISTER only)", it->reference);
+        goto fail;
+    }
     rpdu_len = ims_build_rp_data(it->pdu, it->pdu_len, (uint8_t)it->reference,
                                  rpdu, sizeof(rpdu));
     if (rpdu_len <= 0 ||
@@ -382,7 +406,7 @@ static void send_mo_sms(struct ims_service *svc, const struct ims_sms_item *it)
     ctx->svc = svc;
     ctx->reference = it->reference;
     ctx->used = true;
-    if (send_sms_message(svc, request_uri, rpdu, (size_t)rpdu_len,
+    if (send_sms_message(svc, from, request_uri, rpdu, (size_t)rpdu_len,
                          on_mo_sms_response, ctx) != 0) {
         ctx->used = false;
         goto fail;
@@ -443,9 +467,11 @@ static void apply_pdu_state(struct ims_service *svc,
 static void publish_registered(struct ims_service *svc)
 {
     bool reg = ims_reg_is_registered(&svc->reg);
+    bool mo = reg && ims_reg_mo_identity(&svc->reg);
 
     pthread_mutex_lock(&svc->lock);
     svc->registered = reg;
+    svc->mo_identity = mo;
     pthread_mutex_unlock(&svc->lock);
 }
 
@@ -780,6 +806,7 @@ void ims_service_set_pdu_active(struct ims_service *svc,
             svc->ip_head = svc->ip_tail = 0;
             ims_voice_flush_locked(svc);
             svc->registered = false;
+            svc->mo_identity = false;
             ims_sms_tracker_clear(&svc->sms_tracker, now_ms());
         }
         pthread_cond_broadcast(&svc->cond);
@@ -830,6 +857,12 @@ int ims_service_submit_sms(struct ims_service *svc, const uint8_t *pdu,
     if (!svc->registered) {
         pthread_mutex_unlock(&svc->lock);
         return -EAGAIN;
+    }
+    if (!svc->mo_identity) {
+        pthread_mutex_unlock(&svc->lock);
+        LOG_WRN(IMS, "IMS SMS refused: no public user identity from "
+                "P-Associated-URI (the temporary IMPU is for REGISTER only)");
+        return -EACCES;
     }
     if (((svc->sms_tail + 1) % IMS_SMS_QUEUE_SIZE) == svc->sms_head) {
         pthread_mutex_unlock(&svc->lock);
