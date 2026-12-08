@@ -232,6 +232,8 @@ static inline int loopback_gnb_extract_ul_nas(const uint8_t *rrc, size_t len,
  *               disarms, then on_setup_complete(rig) (may be NULL) scripts
  *               the answer. Otherwise a NAS uplink: ul_nas++, the NAS in
  *               last_ul_nas.
+ *               With answer_setup false, on_setup_complete fires on a
+ *               completion the UE made up too: check answer_setup first.
  */
 struct engine_rig {
     struct ue_engine e;

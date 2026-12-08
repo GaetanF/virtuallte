@@ -70,7 +70,7 @@ IMS_SRC := $(wildcard src/ims_service/*.c) src/common/sms_address.c src/voice/vo
 
 TESTS := ims_ip_test ue_plmn_test ims_digest_test apn_context_test ue_rls_test mbim_ntb_test ue_nas_security_test ue_instance_config_test mbim_indications_test ue_nas_codec_test mbim_sms_store_test mbim_connect_test mbim_voice_test voice_audio_test ims_call_util_test ims_rpdata_test ims_sms_tracker_test ims_registration_test ims_media_test ue_radio_initial_test ims_shutdown_test ims_register_identity_test ims_sip_flow_test ims_call_flow_test ue_worker_test ue_autonomous_integration_test usb_worker_test pcap_writer_test usb_descriptors_test usb_dev_test usbip_engine_test usbip_server_test at_engine_test at_redact_test usb_pcm_test mbim_pin_test mbim_sim_identity_test mbim_subscriptions_test uac_port_test ims_aka_conformance_test log_test
 TESTS += mbim_core_queues_test instance_test ctl_port_test ctl_cmd_test mono_wait_test
-TESTS += ue_ran_transport_test ue_engine_ran_test
+TESTS += ue_ran_transport_test ue_engine_ran_test ue_mm_test
 
 # --- PJSIP detection -------------------------------------------------------
 # The IMS SIP engine (src/ims_service/ims_sip_engine.c) is built on PJSIP, so
@@ -323,6 +323,12 @@ tests/ue_radio_initial_test: tests/ue_radio_initial_test.c $(wildcard src/ue_eng
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
 
 tests/ue_engine_ran_test: tests/ue_engine_ran_test.c tests/loopback_gnb.h $(wildcard src/ue_engine/*.c) src/runtime/ue_instance_config.c src/runtime/ue_plmn.c src/runtime/ue_timers.c src/modem_state/modem_state.c src/common/log.c
+	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
+
+# ue_mm_test pulls src/ue_engine/*.c: ue_mm.c calls
+# ue_network_mm_submit_registration (ue_network_adapter.c), which pulls in the
+# NAS codec and security, RRC and the RAN transport.
+tests/ue_mm_test: tests/ue_mm_test.c $(wildcard src/ue_engine/*.c) src/runtime/ue_instance_config.c src/runtime/ue_plmn.c src/runtime/ue_timers.c src/modem_state/modem_state.c src/common/log.c
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
 
 tests/ims_shutdown_test: tests/ims_shutdown_test.c $(IMS_SRC) src/runtime/ue_instance_config.c src/runtime/ue_plmn.c src/common/log.c src/ue_engine/ue_nas_security.c

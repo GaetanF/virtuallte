@@ -39,7 +39,9 @@ void ue_mm_request_periodic_update(struct ue_mm_ctx *mm);
 void ue_mm_on_cell_found(struct ue_mm_ctx *mm);
 void ue_mm_transition_to_registering(struct ue_mm_ctx *mm);
 void ue_mm_on_registration_accept(struct ue_mm_ctx *mm);
-void ue_mm_on_registration_reject(struct ue_mm_ctx *mm, enum ue_mm_reg_reject_cause reject_cause);
+/* gmm_cause: the raw 5GMM cause octet (TS 24.501 §9.11.3.2), kept in
+ * last_reject_cause_code until the next attempt. */
+void ue_mm_on_registration_reject(struct ue_mm_ctx *mm, uint8_t gmm_cause);
 void ue_mm_tick(struct ue_mm_ctx *mm, uint64_t now_ms);
 
 #endif

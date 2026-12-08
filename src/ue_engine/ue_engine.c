@@ -551,20 +551,12 @@ static void engine_process_nas_event(struct ue_context *ctx,
 
     case UE_NAS_EVENT_REGISTRATION_REJECT: {
         /*
-         * Real registration rejected by the network.
-         * Map 5GMM cause to our reject cause enum.
+         * Real registration rejected by the network: MM gets the raw 5GMM
+         * cause, classifies it and keeps it.
          */
-        enum ue_mm_reg_reject_cause cause = UE_MM_REG_REJECT_CONGESTION;
-        switch (event->mm_cause) {
-        case 3:  cause = UE_MM_REG_REJECT_ILLEGAL_UE; break;
-        case 11: cause = UE_MM_REG_REJECT_PLMN_NOT_ALLOWED; break;
-        case 12: cause = UE_MM_REG_REJECT_TA_NOT_ALLOWED; break;
-        case 22: cause = UE_MM_REG_REJECT_CONGESTION; break;
-        default: cause = UE_MM_REG_REJECT_CONGESTION; break;
-        }
         LOG_WRN(MM, "Registration Reject cause=%u", event->mm_cause);
         ctx->waiting_core_response = false;
-        ue_mm_on_registration_reject(&ctx->mm, cause);
+        ue_mm_on_registration_reject(&ctx->mm, event->mm_cause);
         break;
     }
 

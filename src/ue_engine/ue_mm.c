@@ -38,9 +38,11 @@ static void mm_invoke_pending_registration(struct ue_mm_ctx *mm)
     mm_start_registration_procedure(mm);
 }
 
-static enum ue_reject_class mm_reject_class_from_cause(enum ue_mm_reg_reject_cause cause)
+/* gmm_cause: the raw 5GMM cause octet. Causes without a name here are
+ * temporary. */
+static enum ue_reject_class mm_reject_class_from_cause(uint8_t gmm_cause)
 {
-    switch (cause) {
+    switch (gmm_cause) {
     case UE_MM_REG_REJECT_CONGESTION:
         return UE_REJECT_TEMPORARY;
     case UE_MM_REG_REJECT_ILLEGAL_UE:
@@ -54,12 +56,12 @@ static enum ue_reject_class mm_reject_class_from_cause(enum ue_mm_reg_reject_cau
 }
 
 static void mm_handle_reject_by_procedure(struct ue_mm_ctx *mm,
-                                          enum ue_mm_reg_reject_cause reject_cause)
+                                          uint8_t gmm_cause)
 {
-    enum ue_reject_class reject_class = mm_reject_class_from_cause(reject_cause);
+    enum ue_reject_class reject_class = mm_reject_class_from_cause(gmm_cause);
 
     mm->last_reject_class = reject_class;
-    mm->last_reject_cause_code = reject_cause;
+    mm->last_reject_cause_code = gmm_cause;
 
     if (mm->procedure != UE_MM_PROC_REGISTRATION ||
         mm->proc_step != UE_MM_STEP_WAIT_REGISTRATION_RESPONSE) {
@@ -125,7 +127,7 @@ static void mm_handle_registration_submit_result(struct ue_mm_ctx *mm,
     mm->last_reject_class = result->reject_class;
     mm->last_reject_cause_code = result->reject_cause;
 
-    mm_handle_reject_by_procedure(mm, result->reject_cause);
+    mm_handle_reject_by_procedure(mm, (uint8_t)result->reject_cause);
 }
 
 static void mm_enter_deregistered(struct ue_mm_ctx *mm,
@@ -140,7 +142,7 @@ static void mm_enter_deregistered(struct ue_mm_ctx *mm,
         mm->register_requested = false;
         mm->retry_count = 0;
     }
-    mm->last_reject_cause_code = UE_MM_REG_REJECT_NONE;
+    /* last_reject_cause_code is kept: the next attempt clears it. */
     mm->next_step_deadline_ms = 0;
 }
 
@@ -390,10 +392,10 @@ void ue_mm_on_registration_accept(struct ue_mm_ctx *mm)
     }
 }
 
-void ue_mm_on_registration_reject(struct ue_mm_ctx *mm, enum ue_mm_reg_reject_cause reject_cause)
+void ue_mm_on_registration_reject(struct ue_mm_ctx *mm, uint8_t gmm_cause)
 {
     if (mm->state == UE_MM_REGISTERING && mm->register_requested) {
-        mm_handle_reject_by_procedure(mm, reject_cause);
+        mm_handle_reject_by_procedure(mm, gmm_cause);
     }
 }
 
