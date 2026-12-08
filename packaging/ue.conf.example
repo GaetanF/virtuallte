@@ -25,8 +25,10 @@ imsi=208010123456789
 # and is never taken from [network].
 mnc_length=2
 iccid=8933012345678901234
-# Optional. Number provisioned on the SIM (EF_MSISDN), [+]digits (max 20).
-# Unset: the host is told no number.
+# Optional. Number provisioned on the SIM (EF_MSISDN), [+]digits (max 20),
+# reported to the host only. Unset: the host is told no number. IMS calls and
+# SMS do not need it: they use the identity the network returns at IMS
+# registration (P-Associated-URI).
 #msisdn=+33612345678
 key=00112233445566778899aabbccddeeff
 opc=4dc418d2c117c82115ce5fa6e9d9c103
@@ -61,7 +63,11 @@ mode=real
 [ims]
 enabled=true
 # Optional overrides. Empty or omitted: realm = home network domain
-# ims.mnc<MNC>.mcc<MCC>.3gppnetwork.org of the home PLMN, impi/impu from imsi.
+# ims.mnc<MNC>.mcc<MCC>.3gppnetwork.org of the home PLMN, impi from imsi; the
+# REGISTER uses the temporary IMPU sip:<imsi>@realm and MO calls and SMS the
+# first P-Associated-URI entry that is not it (none: MO refused). impu is an
+# explicit override for cores without P-Associated-URI: REGISTER and every MO
+# request use it, whatever the network lists.
 # realm=ims.example.test
 # impi=subscriber@ims.example.test
 # impu=sip:subscriber@ims.example.test
