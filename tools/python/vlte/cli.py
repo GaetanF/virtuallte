@@ -43,7 +43,7 @@ shell lines: the vlte-voice grammar
   dial NUMBER | answer [ID] | hangup [ID] | dtmf ID DIGITS [MS]
   mute on|off | radio on|off | list | wait STATE [ID] [SECONDS]
   sleep SECONDS | quit | # comment
-plus every one-shot command: status, data ..., voice ..., sms ...
+plus every one-shot command: status, stats, data ..., voice ..., sms ...
 """
 
 
@@ -147,6 +147,22 @@ def cmd_status(client, args):
     return res, render_status(res)
 
 
+def render_stats(res):
+    return [
+        "engine wake-ups: %s (event %s, deadline %s, backstop %s)" % (
+            res.get("loops"), res.get("by_event"), res.get("by_deadline"),
+            res.get("by_backstop")),
+        "still progressing after the tick cap: %s"
+        % res.get("still_progressing"),
+        "progress mark: %s bytes" % res.get("progress_size"),
+        "UE context: %s bytes" % res.get("context_size")]
+
+
+def cmd_stats(client, args):
+    res = client.request("stats")
+    return res, render_stats(res)
+
+
 def cmd_radio(client, args):
     return client.request("radio", args.on), ["radio %s" % args.on]
 
@@ -242,6 +258,7 @@ def cmd_sms_send(client, args):
 
 COMMANDS = {
     "status": cmd_status,
+    "stats": cmd_stats,
     "radio": cmd_radio,
     "data connect": cmd_data_connect,
     "data disconnect": cmd_data_disconnect,
@@ -628,6 +645,8 @@ def build_parser():
 
     add(sub, "list", help="instances: running, stopped, stale, denied")
     add(sub, "status", help="modem, SIM, radio, registration, data, IMS, voice, SMS")
+    add(sub, "stats", help="engine wake-ups by cause, progress mark and "
+        "UE context sizes")
     opt = add(sub, "radio", help="software radio (as AT+CFUN / MBIM RADIO_STATE)")
     opt.add_argument("on", choices=["on", "off"])
     data = add(sub, "data", help="data session")

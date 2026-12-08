@@ -316,6 +316,29 @@ class Commands(CliTest):
         for fake in ("signal", "rssi", "roaming", "coverage"):
             self.assertNotIn(fake, out)
 
+    def test_stats_human_and_json(self):
+        stats = {"loops": 120, "by_event": 60, "by_deadline": 0,
+                 "by_backstop": 60, "still_progressing": 0,
+                 "progress_size": 304, "context_size": 571128}
+        srv = self.server("ue1", {"stats": stats})
+        out, err, rc = self.vlte("stats")
+        self.assertEqual((err, rc), ("", 0))
+        self.assertEqual(out.splitlines(), [
+            "engine wake-ups: 120 (event 60, deadline 0, backstop 60)",
+            "still progressing after the tick cap: 0",
+            "progress mark: 304 bytes",
+            "UE context: 571128 bytes"])
+        out, err, rc = self.vlte("--json", "stats")
+        self.assertEqual((err, rc), ("", 0))
+        self.assertEqual(json.loads(out), stats)
+        self.assertEqual(srv.requests, ["stats", "stats"])
+
+    def test_stats_not_supported_exit_1(self):
+        self.server("ue1", {"stats": Err("not_supported", "not supported")})
+        out, err, rc = self.vlte("stats")
+        self.assertEqual((out, err, rc),
+                         ("", "error: not_supported: not supported\n", 1))
+
     def test_error_exit_1(self):
         self.server("ue1", {"radio on": Err("busy", "busy")})
         out, err, rc = self.vlte("radio", "on")

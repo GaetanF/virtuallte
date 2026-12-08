@@ -184,6 +184,22 @@ static bool op_host_data_busy(void *u) { (void)u; return core_connect_pending();
 static bool op_host_data_bound(void *u) { (void)u; return g_modem_state.connect_session_bound; }
 static uint32_t op_state_generation(void *u) { (void)u; return state_bridge_generation(); }
 
+static int op_wake_stats(void *u, struct at_wake_stats *out)
+{
+    struct state_bridge_wake_stats st;
+
+    (void)u;
+    state_bridge_wake_stats(&st);
+    out->loops = st.loops;
+    out->by_event = st.by_event;
+    out->by_deadline = st.by_deadline;
+    out->by_backstop = st.by_backstop;
+    out->still_progressing = st.still_progressing;
+    out->progress_size = state_bridge_progress_size();
+    out->context_size = state_bridge_context_size();
+    return 0;
+}
+
 static const struct at_ops g_ops = {
     .view = op_view,
     .set_radio = op_set_radio,
@@ -213,6 +229,7 @@ static const struct at_ops g_ops = {
     .host_data_busy = op_host_data_busy,
     .host_data_bound = op_host_data_bound,
     .state_generation = op_state_generation,
+    .wake_stats = op_wake_stats,
 };
 
 const struct at_ops *at_port_ops(void)
