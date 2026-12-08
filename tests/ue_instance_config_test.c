@@ -235,6 +235,38 @@ static void test_voice(void)
     assert(ue_instance_config_validate(&cfg) != 0);
 }
 
+static void test_bool_keys(void)
+{
+    static const struct { const char *sec, *key, *extra; } k[] = {
+        { "sim", "sim_present", "" },
+        { "ims", "enabled", "" },
+        { "sms", "enabled", "" },
+        { "voice", "enabled", "" },
+        { "pcap", "enabled", "" },
+        { "usbip", "auto_attach", "" },
+    };
+    static const char *const yes[] = { "1", "true", "YES", "On" };
+    static const char *const no[] = { "0", "False", "no", "OFF" };
+    struct ue_instance_config cfg;
+    char buf[128], want[64];
+    size_t i, j;
+
+    for (i = 0; i < sizeof(k) / sizeof(k[0]); i++) {
+        snprintf(buf, sizeof(buf), "[%s]\n%s=garbage\n", k[i].sec, k[i].key);
+        assert(load_snippet(&cfg, buf) != 0);
+        snprintf(want, sizeof(want), "[%s] %s=garbage", k[i].sec, k[i].key);
+        assert(strstr(g_err, want));
+        snprintf(buf, sizeof(buf), "[%s]\n%s=\n", k[i].sec, k[i].key);
+        assert(load_snippet(&cfg, buf) != 0);
+        for (j = 0; j < 4; j++) {
+            snprintf(buf, sizeof(buf), "[%s]\n%s=%s\n", k[i].sec, k[i].key, yes[j]);
+            assert(load_snippet(&cfg, buf) == 0);
+            snprintf(buf, sizeof(buf), "[%s]\n%s=%s\n", k[i].sec, k[i].key, no[j]);
+            assert(load_snippet(&cfg, buf) == 0);
+        }
+    }
+}
+
 static void test_ims_ipsec_keys(void)
 {
     struct ue_instance_config cfg;
@@ -753,6 +785,7 @@ int main(void)
     test_load_file();
     test_voice();
     test_ims_ipsec_keys();
+    test_bool_keys();
     test_usb();
     test_rls_version();
     test_sim_identity();

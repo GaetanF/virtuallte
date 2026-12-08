@@ -568,8 +568,9 @@ static int load_file(struct ue_instance_config *cfg, const char *path,
                 snprintf(cfg->sim.amf, sizeof(cfg->sim.amf), "%s", value);
             else if (!strcasecmp(key, "sim_present")) {
                 bool b;
-                if (parse_bool(value, &b) == 0)
-                    cfg->sim.sim_present = b;
+                if (parse_bool(value, &b) < 0)
+                    goto bad_bool;
+                cfg->sim.sim_present = b;
             }
         } else if (!strcasecmp(section, "network")) {
             if (!strcasecmp(key, "mcc")) {
@@ -618,8 +619,9 @@ static int load_file(struct ue_instance_config *cfg, const char *path,
         } else if (!strcasecmp(section, "ims")) {
             if (!strcasecmp(key, "enabled")) {
                 bool b;
-                if (parse_bool(value, &b) == 0)
-                    cfg->ims.enabled = b;
+                if (parse_bool(value, &b) < 0)
+                    goto bad_bool;
+                cfg->ims.enabled = b;
             } else if (!strcasecmp(key, "realm") ||
                        !strcasecmp(key, "impi") ||
                        !strcasecmp(key, "impu")) {
@@ -668,8 +670,9 @@ static int load_file(struct ue_instance_config *cfg, const char *path,
         } else if (!strcasecmp(section, "sms")) {
             if (!strcasecmp(key, "enabled")) {
                 bool b;
-                if (parse_bool(value, &b) == 0)
-                    cfg->sms.enabled = b;
+                if (parse_bool(value, &b) < 0)
+                    goto bad_bool;
+                cfg->sms.enabled = b;
             } else if (!strcasecmp(key, "transport")) {
                 if (strcasecmp(value, "ims")) {
                     set_err(err, err_cap,
@@ -689,8 +692,9 @@ static int load_file(struct ue_instance_config *cfg, const char *path,
         } else if (!strcasecmp(section, "voice")) {
             if (!strcasecmp(key, "enabled")) {
                 bool b;
-                if (parse_bool(value, &b) == 0)
-                    cfg->voice.enabled = b;
+                if (parse_bool(value, &b) < 0)
+                    goto bad_bool;
+                cfg->voice.enabled = b;
             } else if (!strcasecmp(key, "audio_socket")) {
                 if (strlen(value) >= sizeof(cfg->voice.audio_socket)) {
                     goto bad_value;
@@ -710,8 +714,9 @@ static int load_file(struct ue_instance_config *cfg, const char *path,
         } else if (!strcasecmp(section, "pcap")) {
             if (!strcasecmp(key, "enabled")) {
                 bool b;
-                if (parse_bool(value, &b) == 0)
-                    cfg->pcap.enabled = b;
+                if (parse_bool(value, &b) < 0)
+                    goto bad_bool;
+                cfg->pcap.enabled = b;
             } else if (!strcasecmp(key, "path")) {
                 snprintf(cfg->pcap.path, sizeof(cfg->pcap.path), "%s", value);
             }
@@ -776,6 +781,10 @@ static int load_file(struct ue_instance_config *cfg, const char *path,
 
 bad_value:
     set_err(err, err_cap, "[%s] %s=%s: invalid value", section, key, value);
+    goto fail;
+bad_bool:
+    set_err(err, err_cap, "[%s] %s=%s: expected true or false (1, 0, yes, no, on, off)",
+            section, key, value);
     goto fail;
 bad_level:
     set_err(err, err_cap, "[%s] %s=%s: expected off, error, warn, info, "
