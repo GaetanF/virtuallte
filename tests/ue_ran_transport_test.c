@@ -67,6 +67,23 @@ static bool wait_state(struct ue_ran_transport_ctx *t,
     return t->state == st;
 }
 
+/*
+ * Wait (bounded) for the engine event count to pass ev. The transport
+ * publishes a state before it calls on_event: after a wait_state, the
+ * event may not have been counted yet.
+ */
+static bool wait_events_above(int ev, int timeout_ms)
+{
+    uint64_t end = mono_now_ms() + (uint64_t)timeout_ms;
+
+    while (mono_now_ms() < end) {
+        if (atomic_load(&g_events) > ev)
+            return true;
+        usleep(2000);
+    }
+    return atomic_load(&g_events) > ev;
+}
+
 static void configure(struct ue_ran_transport_ctx *t, const char *addr)
 {
     const char *addrs[1] = { addr };
@@ -108,7 +125,7 @@ static void test_link(void)
     gnb_send_hb_ack(&ue);
     ack_at = mono_now_ms();
     assert(wait_state(&t, UE_RAN_TRANSPORT_CONNECTED, 200));
-    assert(atomic_load(&g_events) > ev);
+    assert(wait_events_above(ev, 200));
 
     /* Downlink RRC: queued for the engine (event), then acknowledged. */
     {
@@ -175,7 +192,7 @@ static void test_link(void)
         uint64_t lost_after = mono_now_ms() - ack_at;
         assert(lost_after >= 1990 && lost_after <= 2400);
     }
-    assert(atomic_load(&g_events) > ev);
+    assert(wait_events_above(ev, 200));
     assert(ue_ran_transport_send_nas_pdu(&t, (const uint8_t *)"x", 1,
                                          UE_RRC_CHANNEL_UL_DCCH) < 0);
 
@@ -403,8 +420,11 @@ static void test_restart_drops_queued_rrc(void)
     configure(&t, "127.0.0.1");
     assert(ue_ran_transport_start(&t) == 0);
     assert(loopback_gnb_wait_heartbeat(&g_gnb, 500, &ue, NULL) == 0);
+    ev = atomic_load(&g_events);
     gnb_send_hb_ack(&ue);
     assert(wait_state(&t, UE_RAN_TRANSPORT_CONNECTED, 200));
+    /* The connect event first, so it is not taken for the PDU's below. */
+    assert(wait_events_above(ev, 200));
     assert(ue_ran_transport_get_serving_cell(&t, &sc1));
 
     ev = atomic_load(&g_events);
@@ -420,8 +440,10 @@ static void test_restart_drops_queued_rrc(void)
 
     loopback_gnb_drain(&g_gnb);
     assert(loopback_gnb_wait_heartbeat(&g_gnb, 500, &ue, NULL) == 0);
+    ev = atomic_load(&g_events);
     gnb_send_hb_ack(&ue);
     assert(wait_state(&t, UE_RAN_TRANSPORT_CONNECTED, 200));
+    assert(wait_events_above(ev, 200));
     assert(ue_ran_transport_get_serving_cell(&t, &sc2));
     ev = atomic_load(&g_events);
     n = loopback_gnb_send_rrc(&g_gnb, &ue, DEFAULT_CELL_STI,
@@ -743,18 +765,6 @@ static bool wait_serving_dbm(const struct ue_ran_transport_ctx *t, int dbm,
         usleep(2000);
     }
     return ue_ran_transport_serving_cell_dbm(t) == dbm;
-}
-
-static bool wait_events_above(int ev, int timeout_ms)
-{
-    uint64_t end = mono_now_ms() + (uint64_t)timeout_ms;
-
-    while (mono_now_ms() < end) {
-        if (atomic_load(&g_events) > ev)
-            return true;
-        usleep(2000);
-    }
-    return atomic_load(&g_events) > ev;
 }
 
 static void test_serving_cell_change(void)
