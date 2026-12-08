@@ -39,6 +39,7 @@
 #include <unistd.h>
 #include <arpa/inet.h>
 #include <netinet/in.h>
+#include <sys/random.h>
 #include <sys/socket.h>
 #include <sys/types.h>
 
@@ -151,6 +152,24 @@ static int set_nonblock_cloexec(int fd)
     return 0;
 }
 
+/*
+ * A fresh RLS STI from the system entropy source. UERANSIM's gNB indexes
+ * its UEs by STI (and the RRCSetupRequest reuses it as randomValue), so two
+ * UEs, or one UE across context resets, must not repeat one. 0 is never
+ * used. No weaker fallback: -1 when no entropy is available.
+ */
+static int ran_draw_sti(uint64_t *out)
+{
+    uint64_t sti = 0;
+
+    while (sti == 0) {
+        if (getentropy(&sti, sizeof(sti)) != 0)
+            return -1;
+    }
+    *out = sti;
+    return 0;
+}
+
 /* ---- Init / Config ---- */
 
 void ue_ran_transport_init(struct ue_ran_transport_ctx *t)
@@ -168,9 +187,7 @@ void ue_ran_transport_init(struct ue_ran_transport_ctx *t)
     t->heartbeat_interval_ms = UE_RAN_DEFAULT_HB_INTERVAL;
     t->heartbeat_timeout_ms = UE_RAN_DEFAULT_HB_TIMEOUT;
     t->next_pdu_id = 1;
-
-    /* Random STI */
-    t->sti = ((uint64_t)(uint32_t)rand() << 32) | (uint64_t)(uint32_t)rand();
+    /* sti stays 0: drawn by every start and context reset. */
 
     pthread_mutex_init(&t->link_lock, NULL);
     pthread_mutex_init(&t->rx_lock, NULL);
@@ -515,12 +532,20 @@ static void close_retired_locked(struct ue_ran_transport_ctx *t)
 
 int ue_ran_transport_start(struct ue_ran_transport_ctx *t)
 {
+    uint64_t sti;
     int fd;
 
     if (!t)
         return -1;
     if (t->gnb_count == 0)
         return -1;
+
+    /* A new STI per session, drawn before anything changes. */
+    if (ran_draw_sti(&sti) < 0) {
+        LOG_ERR(RAN, "no entropy for the RLS STI errno=%d: transport not "
+                "started", errno);
+        return -1;
+    }
 
     /* Open UDP socket */
     fd = socket(AF_INET, SOCK_DGRAM, 0);
@@ -552,6 +577,7 @@ int ue_ran_transport_start(struct ue_ran_transport_ctx *t)
     memset(t->cells, 0, sizeof(t->cells));
     t->cell_count = 0;
     t->serving_cell_id = -1;
+    t->sti = sti;
     t->socket_fd = fd;
     t->state = UE_RAN_TRANSPORT_SEARCHING;
     dns_kick_locked(t);
@@ -638,17 +664,23 @@ void ue_ran_transport_stop(struct ue_ran_transport_ctx *t)
     LOG_INF(RAN, "transport stopped");
 }
 
-void ue_ran_transport_refresh_sti(struct ue_ran_transport_ctx *t)
+int ue_ran_transport_refresh_sti(struct ue_ran_transport_ctx *t)
 {
     uint64_t sti;
 
     if (!t)
-        return;
-    sti = ((uint64_t)(uint32_t)rand() << 32) | (uint64_t)(uint32_t)rand();
+        return -1;
+    /* Drawn outside the lock; published under it for the senders. */
+    if (ran_draw_sti(&sti) < 0) {
+        LOG_ERR(RAN, "no entropy for the RLS STI errno=%d: previous STI "
+                "kept", errno);
+        return -1;
+    }
     pthread_mutex_lock(&t->link_lock);
     t->sti = sti;
     pthread_mutex_unlock(&t->link_lock);
     LOG_DBG(RAN, "RLS STI refreshed");
+    return 0;
 }
 
 void ue_ran_transport_deinit(struct ue_ran_transport_ctx *t)

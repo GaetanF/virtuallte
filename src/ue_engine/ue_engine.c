@@ -248,7 +248,8 @@ static void engine_forget_network_context(struct ue_context *ctx)
     engine_reset_rrc_tracking(ctx);
     engine_clear_nas_identity_context(ctx);
     engine_clear_sm_runtime(ctx);
-    ue_ran_transport_refresh_sti(&ctx->ran);
+    /* On failure (logged) the previous STI, also entropy-drawn, stays. */
+    (void)ue_ran_transport_refresh_sti(&ctx->ran);
 
     /*
      * Drop the internal IMS PDU session too. The next state_bridge_poll then

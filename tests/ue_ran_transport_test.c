@@ -7,7 +7,9 @@
  *   - downlink RRC queued for the engine (event) and acknowledged;
  *   - stop silences the link at once; start again (radio off -> on);
  *   - a hostname is resolved off the datagram path and heartbeated;
- *   - concurrent senders during stop/start cycles, then deinit (TSan).
+ *   - concurrent senders during stop/start cycles, then deinit (TSan);
+ *   - the RLS STI: drawn per process, at every start and context reset,
+ *     and published safely to concurrent senders.
  */
 #include "../src/ue_engine/ue_ran_resolver.h"
 #include "../src/ue_engine/ue_ran_transport.h"
@@ -82,6 +84,26 @@ static int gnb_wait_heartbeat(int timeout_ms, struct sockaddr_in *from)
         if (gnb_recv((int)(end - now), &msg, from, buf, sizeof(buf)) ==
             UE_RLS_HEARTBEAT)
             return 0;
+    }
+}
+
+/* Wait for a heartbeat and return its STI (other messages skipped). */
+static int gnb_wait_heartbeat_sti(int timeout_ms, struct sockaddr_in *from,
+                                  uint64_t *sti)
+{
+    uint64_t end = mono_now_ms() + (uint64_t)timeout_ms;
+    uint8_t buf[512];
+    struct ue_rls_message msg;
+
+    for (;;) {
+        uint64_t now = mono_now_ms();
+        if (now >= end)
+            return -1;
+        if (gnb_recv((int)(end - now), &msg, from, buf, sizeof(buf)) ==
+            UE_RLS_HEARTBEAT) {
+            *sti = msg.u.heartbeat.sti;
+            return 0;
+        }
     }
 }
 
@@ -296,7 +318,7 @@ static void test_concurrent_stop_start(void)
             gnb_send_hb_ack(&ue);
         usleep(5000);
         ue_ran_transport_stop(&t);
-        ue_ran_transport_refresh_sti(&t);
+        assert(ue_ran_transport_refresh_sti(&t) == 0);
         assert(ue_ran_transport_start(&t) == 0);
     }
     atomic_store(&run, false);
@@ -357,6 +379,229 @@ static void test_resolver_hang(void)
     printf("  unanswered resolution: radio off and deinit kill the helper ok\n");
 }
 
+/*
+ * Two UE processes started the same way carry different STIs. UERANSIM's
+ * gNB indexes its UEs by STI: a shared one merges both into one context.
+ * Runs first in main: the parent forks with no transport or thread alive.
+ */
+static void test_sti_distinct_across_processes(void)
+{
+    int gate[2];
+    pid_t pid[2];
+    uint16_t port[2] = { 0, 0 };
+    uint64_t sti[2] = { 0, 0 };
+    int seen = 0;
+    uint64_t end;
+
+    assert(pipe(gate) == 0);
+    for (int i = 0; i < 2; i++) {
+        pid[i] = fork();
+        assert(pid[i] >= 0);
+        if (pid[i] == 0) {
+            struct ue_ran_transport_ctx t;
+            char c;
+
+            close(gate[1]);
+            configure(&t, "127.0.0.1");
+            close(g_gnb);             /* the parent is the gNB */
+            if (ue_ran_transport_start(&t) != 0)
+                _exit(2);
+            while (read(gate[0], &c, 1) < 0 && errno == EINTR)
+                ;                     /* until the parent closes it */
+            ue_ran_transport_deinit(&t);
+            _exit(0);
+        }
+    }
+    close(gate[0]);
+
+    end = mono_now_ms() + 1500;
+    while (seen < 2 && mono_now_ms() < end) {
+        struct sockaddr_in ue;
+        uint64_t s;
+        uint16_t p;
+
+        if (gnb_wait_heartbeat_sti((int)(end - mono_now_ms()), &ue, &s) < 0)
+            break;
+        p = ntohs(ue.sin_port);
+        if (seen == 1 && p == port[0])
+            continue;
+        port[seen] = p;
+        sti[seen] = s;
+        seen++;
+    }
+    close(gate[1]);                   /* children: deinit and exit */
+    for (int i = 0; i < 2; i++) {
+        int st;
+
+        assert(waitpid(pid[i], &st, 0) == pid[i]);
+        assert(WIFEXITED(st) && WEXITSTATUS(st) == 0);
+    }
+    gnb_drain();
+    printf("  two processes: port %u sti %016llx, port %u sti %016llx\n",
+           port[0], (unsigned long long)sti[0],
+           port[1], (unsigned long long)sti[1]);
+    assert(seen == 2 && port[0] != port[1]);
+    assert(sti[0] != 0 && sti[1] != 0);
+    assert(sti[0] != sti[1]);
+    printf("  STI distinct across processes ok\n");
+}
+
+/* A new STI at every start (radio on) and at every context reset. */
+static void test_sti_lifecycle(void)
+{
+    struct ue_ran_transport_ctx t;
+    struct sockaddr_in ue;
+    uint64_t s1, s2, s3;
+
+    configure(&t, "127.0.0.1");
+    assert(ue_ran_transport_start(&t) == 0);
+    assert(gnb_wait_heartbeat_sti(500, &ue, &s1) == 0);
+
+    ue_ran_transport_stop(&t);
+    usleep(50 * 1000);
+    gnb_drain();                      /* no stale heartbeat of session 1 */
+    assert(ue_ran_transport_start(&t) == 0);
+    assert(gnb_wait_heartbeat_sti(500, &ue, &s2) == 0);
+    printf("  start: s1 %016llx, restart: s2 %016llx\n",
+           (unsigned long long)s1, (unsigned long long)s2);
+    assert(s1 != 0 && s2 != 0);
+    assert(s2 != s1);
+
+    assert(ue_ran_transport_refresh_sti(&t) == 0);
+    gnb_drain();                      /* heartbeats with s2 already arrived */
+    assert(gnb_wait_heartbeat_sti(1500, &ue, &s3) == 0);
+    printf("  refresh: s3 %016llx\n", (unsigned long long)s3);
+    assert(s3 != 0 && s3 != s2);
+
+    ue_ran_transport_deinit(&t);
+    gnb_drain();
+    printf("  STI new at each start and refresh ok\n");
+}
+
+#define STI_ROUNDS 200
+
+struct sti_race {
+    struct ue_ran_transport_ctx *t;
+    uint64_t drawn[STI_ROUNDS];
+    int sent;
+};
+
+/* The only writer of t->sti while it runs: what it reads back is drawn. */
+static void *sti_refresher(void *arg)
+{
+    struct sti_race *r = arg;
+
+    for (int i = 0; i < STI_ROUNDS; i++) {
+        assert(ue_ran_transport_refresh_sti(r->t) == 0);
+        pthread_mutex_lock(&r->t->link_lock);
+        r->drawn[i] = r->t->sti;
+        pthread_mutex_unlock(&r->t->link_lock);
+    }
+    return NULL;
+}
+
+static void *sti_sender(void *arg)
+{
+    struct sti_race *r = arg;
+    const uint8_t pdu[4] = { 0x7e, 0x00, 0x41, 0x01 };
+
+    for (int i = 0; i < STI_ROUNDS; i++)
+        if (ue_ran_transport_send_nas_pdu(r->t, pdu, sizeof(pdu),
+                                          UE_RRC_CHANNEL_UL_DCCH) == 0)
+            r->sent++;
+    return NULL;
+}
+
+static bool sti_known(const struct sti_race *r, uint64_t initial, uint64_t s)
+{
+    if (s == initial)
+        return true;
+    for (int i = 0; i < STI_ROUNDS; i++)
+        if (r->drawn[i] == s)
+            return true;
+    return false;
+}
+
+/*
+ * Context resets racing the uplink: every datagram carries an STI that was
+ * drawn (never a torn or foreign one), and the last drawn one is in use.
+ */
+static void test_sti_refresh_concurrent(void)
+{
+    static uint64_t observed[4 * STI_ROUNDS];
+    static struct sti_race r;
+    struct ue_ran_transport_ctx t;
+    struct sockaddr_in ue, from;
+    struct ue_rls_message msg;
+    uint8_t buf[512];
+    uint64_t initial, end;
+    pthread_t th[2];
+    int nobs = 0, type;
+
+    memset(&r, 0, sizeof(r));
+    r.t = &t;
+    configure(&t, "127.0.0.1");
+    assert(ue_ran_transport_start(&t) == 0);
+    assert(gnb_wait_heartbeat_sti(500, &ue, &initial) == 0);
+    gnb_send_hb_ack(&ue);
+    for (int i = 0; i < 100 && !ue_ran_transport_is_connected(&t); i++)
+        usleep(2000);
+    assert(ue_ran_transport_is_connected(&t));
+
+    assert(pthread_create(&th[0], NULL, sti_refresher, &r) == 0);
+    assert(pthread_create(&th[1], NULL, sti_sender, &r) == 0);
+    /* The gNB reads what arrives while both run. */
+    end = mono_now_ms() + 1000;
+    while (mono_now_ms() < end && nobs < (int)(sizeof(observed) / sizeof(observed[0]))) {
+        type = gnb_recv(50, &msg, &from, buf, sizeof(buf));
+        if (type == UE_RLS_PDU_TRANSMISSION)
+            observed[nobs++] = msg.u.pdu_tx.sti;
+        else if (type == UE_RLS_HEARTBEAT)
+            observed[nobs++] = msg.u.heartbeat.sti;
+        else if (type < 0)
+            break;                    /* quiet: both threads are done */
+    }
+    for (int i = 0; i < 2; i++)
+        pthread_join(th[i], NULL);
+    /* Whatever is still queued was sent before the joins. */
+    while (nobs < (int)(sizeof(observed) / sizeof(observed[0])) &&
+           (type = gnb_recv(0, &msg, &from, buf, sizeof(buf))) >= 0) {
+        if (type == UE_RLS_PDU_TRANSMISSION)
+            observed[nobs++] = msg.u.pdu_tx.sti;
+        else if (type == UE_RLS_HEARTBEAT)
+            observed[nobs++] = msg.u.heartbeat.sti;
+    }
+
+    assert(r.sent > 0 && nobs > 0);
+    for (int i = 0; i < nobs; i++)
+        assert(sti_known(&r, initial, observed[i]));
+    for (int i = 0; i < STI_ROUNDS; i++)
+        assert(r.drawn[i] != 0);
+
+    /* The last drawn STI is the one in use. */
+    {
+        const uint8_t pdu[2] = { 0x7e, 0x00 };
+
+        /* A fresh ack: the cell must not time out, however slow the run. */
+        gnb_send_hb_ack(&ue);
+        for (int i = 0; i < 100 && !ue_ran_transport_is_connected(&t); i++)
+            usleep(2000);
+        assert(ue_ran_transport_is_connected(&t));
+        gnb_drain();
+        assert(ue_ran_transport_send_nas_pdu(&t, pdu, sizeof(pdu),
+                                             UE_RRC_CHANNEL_UL_DCCH) == 0);
+        while ((type = gnb_recv(500, &msg, &from, buf, sizeof(buf))) >= 0 &&
+               type != UE_RLS_PDU_TRANSMISSION)
+            ;
+        assert(type == UE_RLS_PDU_TRANSMISSION);
+        assert(msg.u.pdu_tx.sti == r.drawn[STI_ROUNDS - 1]);
+    }
+    ue_ran_transport_deinit(&t);
+    gnb_drain();
+    printf("  %d sends, %d datagrams observed during %d refreshes ok\n",
+           r.sent, nobs, STI_ROUNDS);
+}
+
 int main(int argc, char **argv)
 {
     /* This test binary is its own resolver helper; "hang.test" never
@@ -373,6 +618,9 @@ int main(int argc, char **argv)
     }
     assert(ue_ran_resolver_use_self() == 0);
     gnb_open();
+    test_sti_distinct_across_processes();   /* forks: before any thread */
+    test_sti_lifecycle();
+    test_sti_refresh_concurrent();
     test_link();
     test_hostname();
     test_resolver_hang();

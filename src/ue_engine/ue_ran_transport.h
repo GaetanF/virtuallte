@@ -118,7 +118,10 @@ struct ue_ran_transport_ctx {
     int serving_cell_id;
     int next_cell_id;
 
-    /* UE identity for RLS */
+    /* UE identity for RLS, also the RRCSetupRequest randomValue. Drawn
+     * from the system entropy source at every start and context reset
+     * (refresh_sti), never 0 once started. Written under link_lock; the
+     * engine thread, its only writer, may read it without the lock. */
     uint64_t sti;
 
     /* UERANSIM version written in / expected from every RLS header.
@@ -245,7 +248,8 @@ int ue_ran_transport_add_gnb(struct ue_ran_transport_ctx *t,
 
 int ue_ran_transport_start(struct ue_ran_transport_ctx *t);
 void ue_ran_transport_stop(struct ue_ran_transport_ctx *t);
-void ue_ran_transport_refresh_sti(struct ue_ran_transport_ctx *t);
+/* New STI (context reset): 0, or -1 with the previous one kept. */
+int ue_ran_transport_refresh_sti(struct ue_ran_transport_ctx *t);
 void ue_ran_transport_deinit(struct ue_ran_transport_ctx *t);
 
 /*
