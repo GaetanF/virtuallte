@@ -23,6 +23,18 @@ struct ue_device_identity {
  * "hplmn" is accepted only as an equivalent spelling (5 or 6 digits, the
  * IMSI prefix, mnc_length = its length - 3) and is not stored.
  */
+/*
+ * Where sim.opc came from: the built-in value (no op or opc in the file),
+ * [sim] opc= (the OPc itself), or [sim] op= (the operator key OP, converted
+ * at load to OPc = E_K(OP) xor OP, TS 35.206 4.1, with the file's key=).
+ * op and opc are exclusive in one file.
+ */
+enum ue_sim_opc_source {
+    UE_SIM_OPC_DEFAULT = 0,
+    UE_SIM_OPC_CONFIGURED,
+    UE_SIM_OPC_FROM_OP,
+};
+
 struct ue_sim_profile {
     bool sim_present;
     char imsi[32];   /* digits only, MCC + MNC + MSIN, at most 15 (TS 23.003 2.2) */
@@ -30,8 +42,9 @@ struct ue_sim_profile {
     uint8_t mnc_length; /* 2 or 3; 0 = unknown, refused by validation */
     char msisdn[24]; /* optional, [+]digits (max 20); empty = unset */
     char key[64];
-    char opc[64];
+    char opc[64];    /* always the OPc (hex), whatever key the file used */
     char amf[16];
+    enum ue_sim_opc_source opc_source; /* for the crypto diag line and docs only */
 };
 
 struct ue_network_profile {

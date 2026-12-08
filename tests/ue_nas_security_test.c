@@ -48,6 +48,42 @@ static void test_hmac_vector(void)
     assert(!memcmp(out, expected, sizeof(out)));
 }
 
+/*
+ * TS 35.208 test set 1, pinned on the in-tree Milenage. The values are the
+ * 35.208 set-1 values as recalled (the specification text is not on disk);
+ * they were reproduced by this Milenage on 2026-12-08, and OPc was checked
+ * independently with openssl enc -aes-128-ecb (E_K(OP) xor OP).
+ */
+static void test_milenage_ts35208_set1(void)
+{
+    uint8_t k[16], rand[16], sqn[6], amf[2], op[16], opc[16];
+    uint8_t want_opc[16], want_mac[8], want_res[8], want_ck[16], want_ik[16];
+    uint8_t want_ak[6];
+    struct ue_milenage_result r;
+
+    hex_to_bytes("465b5ce8b199b49faa5f0a2ee238a6bc", k, sizeof(k));
+    hex_to_bytes("23553cbe9637a89d218ae64dae47bf35", rand, sizeof(rand));
+    hex_to_bytes("ff9bb4d0b607", sqn, sizeof(sqn));
+    hex_to_bytes("b9b9", amf, sizeof(amf));
+    hex_to_bytes("cdc202d5123e20f62b6d676ac72cb318", op, sizeof(op));
+    hex_to_bytes("cd63cb71954a9f4e48a5994e37a02baf", want_opc, sizeof(want_opc));
+    hex_to_bytes("4a9ffac354dfafb3", want_mac, sizeof(want_mac));
+    hex_to_bytes("a54211d5e3ba50bf", want_res, sizeof(want_res));
+    hex_to_bytes("b40ba9a3c58b2a05bbf0d987b21bf8cb", want_ck, sizeof(want_ck));
+    hex_to_bytes("f769bcd751044604127672711c6d3441", want_ik, sizeof(want_ik));
+    hex_to_bytes("aa689c648370", want_ak, sizeof(want_ak));
+
+    assert(ue_milenage_opc(opc, k, op) == 0);
+    assert(!memcmp(opc, want_opc, sizeof(opc)));
+    memset(&r, 0, sizeof(r));
+    assert(ue_milenage_compute(opc, k, rand, sqn, amf, &r) == 0);
+    assert(!memcmp(r.mac_a, want_mac, sizeof(want_mac)));
+    assert(!memcmp(r.res, want_res, sizeof(want_res)));
+    assert(!memcmp(r.ck, want_ck, sizeof(want_ck)));
+    assert(!memcmp(r.ik, want_ik, sizeof(want_ik)));
+    assert(!memcmp(r.ak, want_ak, sizeof(want_ak)));
+}
+
 static void test_count_and_protect_parse_only(void)
 {
     struct ue_nas_security_ctx ctx;
@@ -99,6 +135,7 @@ int main(void)
     test_aes128_ecb_vector();
     test_cmac_vector();
     test_hmac_vector();
+    test_milenage_ts35208_set1();
     test_count_and_protect_parse_only();
     return 0;
 }

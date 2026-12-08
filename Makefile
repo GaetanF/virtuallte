@@ -277,7 +277,7 @@ tests/ue_nas_security_test: tests/ue_nas_security_test.c src/ue_engine/ue_nas_se
 tests/ue_plmn_test: tests/ue_plmn_test.c src/runtime/ue_plmn.c
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
 
-tests/ue_instance_config_test: tests/ue_instance_config_test.c src/runtime/ue_instance_config.c src/runtime/ue_plmn.c src/common/log.c
+tests/ue_instance_config_test: tests/ue_instance_config_test.c src/runtime/ue_instance_config.c src/runtime/ue_plmn.c src/common/log.c src/ue_engine/ue_nas_security.c
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
 
 tests/mbim_indications_test: tests/mbim_indications_test.c src/mbim_frontend/mbim_indications.c src/mbim_frontend/mbim_protocol.c src/mbim_frontend/mbim_wire.c src/common/log.c src/common/utils.c
