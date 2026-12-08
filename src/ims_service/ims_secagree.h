@@ -138,9 +138,33 @@ void ims_secagree_list_init(struct ims_sec_list *l);
  * IMS_SECAGREE_HDR_MAX) or E_TOO_MANY (more than IMS_SECAGREE_MAX_MECH in l).
  * On any error l is left exactly as it was.
  */
-int  ims_secagree_parse(struct ims_sec_list *l, const char *value);   /* S1-7; appends */
+int  ims_secagree_parse(struct ims_sec_list *l, const char *value);   /* appends */
+/*
+ * Chooses the P-CSCF mechanism to protect with (TS 33.203 §7.2). A candidate
+ * is an ipsec-3gpp mechanism without mediasec, with prot=esp and mod=trans,
+ * with all four of spi-c/spi-s/port-c/port-s, whose (alg, ealg) policy p
+ * allows (ims_sec_policy_allows) and whose values pass ims_sec_pair_valid()
+ * against l. Among candidates: highest q first (an absent q ranks as 0),
+ * then the order of the P-CSCF's list.
+ * There is no fallback: an offer without a suite inside p, including one
+ * with no or a null ealg, yields IMS_SECAGREE_E_NO_COMMON with out->reason
+ * naming the policy only (no header content). out is always cleared first
+ * (suite NONE); on OK it holds the suite, the index in server->m and the
+ * P-CSCF's SPIs and ports.
+ * Returns IMS_SECAGREE_OK, E_NO_COMMON, or E_ARG (out, l or server NULL,
+ * unknown policy, l failing ims_sec_local_valid(), or server->n above the
+ * maximum).
+ */
 int  ims_secagree_select(enum ims_sec_policy p, const struct ims_sec_local *l,
-                         const struct ims_sec_list *server, struct ims_sec_choice *out); /* S1-8 */
-int  ims_secagree_verify_value(const struct ims_sec_list *server, char *out, size_t cap); /* S1-8 */
+                         const struct ims_sec_list *server, struct ims_sec_choice *out);
+/*
+ * Writes the Security-Verify value: server->raw_hdr verbatim, every
+ * mechanism in the order received (TS 24.229 §5.1.1.5.1), never
+ * re-serialised. Returns the length written (without the NUL), E_ARG (NULL,
+ * or raw_hdr without a NUL), E_EMPTY (nothing was parsed) or E_TOO_LONG when
+ * cap is too small. On every error, out is an empty string when it is not
+ * NULL and cap > 0.
+ */
+int  ims_secagree_verify_value(const struct ims_sec_list *server, char *out, size_t cap);
 
 #endif

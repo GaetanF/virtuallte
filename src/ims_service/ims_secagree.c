@@ -441,3 +441,88 @@ int ims_secagree_parse(struct ims_sec_list *l, const char *value)
     l->raw_hdr[have + sep + vlen] = '\0';
     return IMS_SECAGREE_OK;
 }
+
+/* ---- Selection and Security-Verify (S1-8) ------------------------------ */
+
+static const char *policy_name(enum ims_sec_policy p)
+{
+    return p == IMS_SEC_POLICY_LAB_COMPAT ? "lab-compat" : "standard";
+}
+
+/*
+ * A usable candidate: ipsec-3gpp over ESP transport, not media security,
+ * all four of spi-c/spi-s/port-c/port-s, a suite inside the policy and a
+ * pair that passes the shared validity rule.
+ */
+static bool candidate(enum ims_sec_policy p, const struct ims_sec_local *l,
+                      const struct ims_sec_mech *m, enum ims_sec_suite *suite)
+{
+    if (!m->ipsec_3gpp || m->mediasec || !m->prot_esp || !m->mod_trans)
+        return false;
+    if (!m->has_spi_c || !m->has_spi_s || !m->has_port_c || !m->has_port_s)
+        return false;
+    if (!ims_sec_policy_allows(p, m->alg, m->ealg, suite))
+        return false;
+    return ims_sec_pair_valid(l, m->spi_c, m->spi_s, m->port_c, m->port_s);
+}
+
+int ims_secagree_select(enum ims_sec_policy p, const struct ims_sec_local *l,
+                        const struct ims_sec_list *server, struct ims_sec_choice *out)
+{
+    if (out == NULL)
+        return IMS_SECAGREE_E_ARG;
+    memset(out, 0, sizeof *out);          /* suite NONE, reason "" */
+    if (!policy_known(p) || !ims_sec_local_valid(l) || server == NULL ||
+        server->n > IMS_SECAGREE_MAX_MECH)
+        return IMS_SECAGREE_E_ARG;
+
+    /* Highest q first (absent q = 0), then the P-CSCF's order. */
+    int best = -1;
+    unsigned best_q = 0;
+    enum ims_sec_suite best_suite = IMS_SEC_SUITE_NONE;
+    for (unsigned i = 0; i < server->n; i++) {
+        const struct ims_sec_mech *m = &server->m[i];
+        enum ims_sec_suite s;
+        if (!candidate(p, l, m, &s))
+            continue;
+        unsigned q = m->has_q ? m->q_milli : 0;
+        if (best < 0 || q > best_q) {
+            best = (int)i;
+            best_q = q;
+            best_suite = s;
+        }
+    }
+
+    if (best < 0) {
+        /* No fallback: never a weaker suite, never NULL encryption. */
+        snprintf(out->reason, sizeof out->reason, "no mechanism in policy %s",
+                 policy_name(p));
+        return IMS_SECAGREE_E_NO_COMMON;
+    }
+    const struct ims_sec_mech *m = &server->m[best];
+    out->suite = best_suite;
+    out->index = (unsigned)best;
+    out->spi_pc = m->spi_c;
+    out->spi_ps = m->spi_s;
+    out->port_pc = m->port_c;
+    out->port_ps = m->port_s;
+    return IMS_SECAGREE_OK;
+}
+
+int ims_secagree_verify_value(const struct ims_sec_list *server, char *out, size_t cap)
+{
+    if (out != NULL && cap > 0)
+        out[0] = '\0';                    /* every error leaves an empty string */
+    if (server == NULL || out == NULL)
+        return IMS_SECAGREE_E_ARG;
+    const char *nul = memchr(server->raw_hdr, '\0', sizeof server->raw_hdr);
+    if (nul == NULL)
+        return IMS_SECAGREE_E_ARG;
+    size_t len = (size_t)(nul - server->raw_hdr);
+    if (len == 0)
+        return IMS_SECAGREE_E_EMPTY;
+    if (len >= cap)
+        return IMS_SECAGREE_E_TOO_LONG;
+    memcpy(out, server->raw_hdr, len + 1);
+    return (int)len;
+}

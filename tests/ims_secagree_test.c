@@ -662,6 +662,273 @@ static void test_parse_garbage_never_crashes(void)
     }
 }
 
+/* ---- Selection and Security-Verify (S1-8) ------------------------------ */
+
+#define SRV ";spi-c=2000001;spi-s=2000002;port-c=6100;port-s=6101"
+#define S_GCM  "ipsec-3gpp;alg=null;ealg=aes-gcm-us" SRV
+#define S_SHA2 "ipsec-3gpp;alg=hmac-sha2-256-128;ealg=aes-cbc" SRV
+#define S_SHA1 "ipsec-3gpp;alg=hmac-sha-1-96;ealg=aes-cbc" SRV
+
+static const enum ims_sec_policy POLS[] = { IMS_SEC_POLICY_STANDARD,
+                                            IMS_SEC_POLICY_LAB_COMPAT };
+
+/* Parses value into a fresh list, then selects under p. */
+static int sel(enum ims_sec_policy p, const char *value, struct ims_sec_choice *c)
+{
+    struct ims_sec_list l;
+    ims_secagree_list_init(&l);
+    if (ims_secagree_parse(&l, value) != IMS_SECAGREE_OK) {
+        fprintf(stderr, "parse failed: %s\n", value);
+        failures++;
+        return 1;
+    }
+    memset(c, 0xA5, sizeof *c);
+    return ims_secagree_select(p, &L0, &l, c);
+}
+
+static void expect_ok(enum ims_sec_policy p, const char *value, unsigned index,
+                      enum ims_sec_suite suite)
+{
+    struct ims_sec_choice c;
+    int rc = sel(p, value, &c);
+    if (rc != IMS_SECAGREE_OK || c.index != index || c.suite != suite) {
+        fprintf(stderr, "policy %d: rc=%d index=%u suite=%d, want index %u suite %d: %s\n",
+                (int)p, rc, c.index, (int)c.suite, index, (int)suite, value);
+        failures++;
+    }
+}
+
+static void expect_no_common(const char *value)
+{
+    for (size_t i = 0; i < sizeof POLS / sizeof POLS[0]; i++) {
+        struct ims_sec_choice c;
+        int rc = sel(POLS[i], value, &c);
+        if (rc != IMS_SECAGREE_E_NO_COMMON || c.suite != IMS_SEC_SUITE_NONE) {
+            fprintf(stderr, "policy %d: rc=%d suite=%d, want E_NO_COMMON: %s\n",
+                    (int)POLS[i], rc, (int)c.suite, value);
+            failures++;
+        }
+    }
+}
+
+static void test_select_standard_picks_gcm_us(void)
+{
+    const char *v = "ipsec-3gpp;q=0.9;alg=hmac-sha-1-96;ealg=aes-cbc" SRV ", "
+                    "ipsec-3gpp;q=0.1;alg=null;ealg=aes-gcm-us" SRV;
+    expect_ok(IMS_SEC_POLICY_STANDARD, v, 1, IMS_SEC_SUITE_AES_GCM_US);
+    expect_ok(IMS_SEC_POLICY_LAB_COMPAT, v, 0, IMS_SEC_SUITE_HMAC_SHA1_AES_CBC);
+
+    struct ims_sec_choice c;
+    CHECK(sel(IMS_SEC_POLICY_STANDARD, v, &c) == IMS_SECAGREE_OK);
+    CHECK(c.spi_pc == 2000001 && c.spi_ps == 2000002);
+    CHECK(c.port_pc == 6100 && c.port_ps == 6101);
+}
+
+static void test_select_q_then_order(void)
+{
+    const char *a = "ipsec-3gpp;q=0.5;alg=hmac-sha2-256-128;ealg=aes-cbc" SRV;
+    const char *b = "ipsec-3gpp;q=0.5;alg=hmac-sha-1-96;ealg=aes-cbc" SRV;
+    char v[1024];
+    snprintf(v, sizeof v, "%s, %s, %s", a, b, S_GCM);
+    expect_ok(IMS_SEC_POLICY_LAB_COMPAT, v, 0, IMS_SEC_SUITE_HMAC_SHA256_AES_CBC);
+    snprintf(v, sizeof v, "%s, %s, %s", b, a, S_GCM);
+    expect_ok(IMS_SEC_POLICY_LAB_COMPAT, v, 0, IMS_SEC_SUITE_HMAC_SHA1_AES_CBC);
+    /* A higher q later in the list wins; an absent q ranks as 0. */
+    snprintf(v, sizeof v, "%s, %s", S_GCM,
+             "ipsec-3gpp;q=0.001;alg=hmac-sha-1-96;ealg=aes-cbc" SRV);
+    expect_ok(IMS_SEC_POLICY_LAB_COMPAT, v, 1, IMS_SEC_SUITE_HMAC_SHA1_AES_CBC);
+    snprintf(v, sizeof v, "%s, %s", S_SHA1, S_GCM);
+    expect_ok(IMS_SEC_POLICY_LAB_COMPAT, v, 0, IMS_SEC_SUITE_HMAC_SHA1_AES_CBC);
+    /* q=0.5 and q=0.500 are equal: list order wins over our own preference. */
+    snprintf(v, sizeof v, "%s, %s",
+             "ipsec-3gpp;q=0.5;alg=hmac-sha-1-96;ealg=aes-cbc" SRV,
+             "ipsec-3gpp;q=0.500;alg=null;ealg=aes-gcm-us" SRV);
+    expect_ok(IMS_SEC_POLICY_LAB_COMPAT, v, 0, IMS_SEC_SUITE_HMAC_SHA1_AES_CBC);
+}
+
+static void test_absent_ealg_is_null_and_refused(void)
+{
+    expect_no_common("ipsec-3gpp;alg=hmac-sha-1-96" SRV);
+}
+
+static void test_explicit_null_ealg_refused(void)
+{
+    expect_no_common("ipsec-3gpp;alg=hmac-sha2-256-128;ealg=null" SRV);
+}
+
+static void test_invalid_pairs_rejected(void)
+{
+    expect_no_common("ipsec-3gpp;alg=null;ealg=aes-cbc" SRV);
+    expect_no_common("ipsec-3gpp;alg=hmac-sha2-256-128;ealg=aes-gcm-us" SRV);
+    expect_no_common("ipsec-3gpp;alg=aes-gmac-us;ealg=null" SRV);
+    expect_no_common("ipsec-3gpp;alg=null;ealg=aes-gcm" SRV);
+    expect_no_common("ipsec-3gpp;ealg=aes-gcm-us" SRV);            /* no alg */
+}
+
+static void test_policy_standard_rejects_lab_suites(void)
+{
+    const char *v = S_SHA1 ", " S_SHA2;
+    struct ims_sec_choice c;
+    CHECK(sel(IMS_SEC_POLICY_STANDARD, v, &c) == IMS_SECAGREE_E_NO_COMMON);
+    CHECK(c.suite == IMS_SEC_SUITE_NONE);
+    CHECK_STR(c.reason, "no mechanism in policy standard");
+    expect_ok(IMS_SEC_POLICY_LAB_COMPAT, v, 0, IMS_SEC_SUITE_HMAC_SHA1_AES_CBC);
+
+    CHECK(sel(IMS_SEC_POLICY_LAB_COMPAT, "ipsec-3gpp;alg=null;ealg=null" SRV, &c) ==
+          IMS_SECAGREE_E_NO_COMMON);
+    CHECK_STR(c.reason, "no mechanism in policy lab-compat");
+}
+
+static void test_md5_des_never(void)
+{
+    expect_no_common("ipsec-3gpp;alg=hmac-md5-96;ealg=des-ede3-cbc" SRV);
+    expect_no_common("ipsec-3gpp;alg=hmac-md5-96;ealg=aes-cbc" SRV);
+    expect_no_common("ipsec-3gpp;alg=hmac-sha-1-96;ealg=des-ede3-cbc" SRV);
+}
+
+static void test_skip_unusable(void)
+{
+    const char *v =
+        "ipsec-3gpp;alg=null;ealg=aes-gcm-us;mediasec" SRV ", "
+        "ipsec-3gpp;alg=null;ealg=aes-gcm-us;prot=ah" SRV ", "
+        "ipsec-3gpp;alg=null;ealg=aes-gcm-us;mod=tun" SRV ", "
+        "tls;q=1", /* split below: at most 8 mechanisms per list */
+        *w =
+        "ipsec-3gpp;alg=null;ealg=aes-gcm-us;spi-c=2000001;port-c=6100;port-s=6101, "
+        "ipsec-3gpp;alg=null;ealg=aes-gcm-us;spi-c=1000001;spi-s=2000002;"
+        "port-c=6100;port-s=6101, "
+        "ipsec-3gpp;q=0.2;alg=null;ealg=aes-gcm-us;spi-c=3000001;spi-s=3000002;"
+        "port-c=7100;port-s=7101";
+    struct ims_sec_list l;
+    ims_secagree_list_init(&l);
+    CHECK(ims_secagree_parse(&l, v) == IMS_SECAGREE_OK);
+    CHECK(ims_secagree_parse(&l, w) == IMS_SECAGREE_OK);
+    CHECK(l.n == 7);
+    for (size_t i = 0; i < sizeof POLS / sizeof POLS[0]; i++) {
+        struct ims_sec_choice c;
+        CHECK(ims_secagree_select(POLS[i], &L0, &l, &c) == IMS_SECAGREE_OK);
+        CHECK(c.index == 6 && c.suite == IMS_SEC_SUITE_AES_GCM_US);
+        CHECK(c.spi_pc == 3000001 && c.spi_ps == 3000002);
+        CHECK(c.port_pc == 7100 && c.port_ps == 7101);
+    }
+    /* Each of them alone: nothing usable. */
+    expect_no_common("ipsec-3gpp;alg=null;ealg=aes-gcm-us;mediasec" SRV);
+    expect_no_common("ipsec-3gpp;alg=null;ealg=aes-gcm-us;prot=ah" SRV);
+    expect_no_common("ipsec-3gpp;alg=null;ealg=aes-gcm-us;mod=tun" SRV);
+    expect_no_common("tls;q=1");
+    expect_no_common("digest;d-ver=\"0123456789abcdef\"");
+    expect_no_common("ipsec-3gpp;alg=null;ealg=aes-gcm-us;spi-s=2;port-c=6100;port-s=6101");
+    expect_no_common("ipsec-3gpp;alg=null;ealg=aes-gcm-us;spi-c=2000001;spi-s=2000002;"
+                     "port-s=6101");
+    expect_no_common("ipsec-3gpp;alg=null;ealg=aes-gcm-us;spi-c=2000001;spi-s=2000002;"
+                     "port-c=6100");
+    /* SPI sanity: reserved, equal to each other, or equal to a UE SPI. */
+    expect_no_common("ipsec-3gpp;alg=null;ealg=aes-gcm-us;spi-c=255;spi-s=2000002;"
+                     "port-c=6100;port-s=6101");
+    expect_no_common("ipsec-3gpp;alg=null;ealg=aes-gcm-us;spi-c=2000001;spi-s=2000001;"
+                     "port-c=6100;port-s=6101");
+    expect_no_common("ipsec-3gpp;alg=null;ealg=aes-gcm-us;spi-c=2000001;spi-s=1000002;"
+                     "port-c=6100;port-s=6101");
+}
+
+static void test_port_rules(void)
+{
+    expect_no_common("ipsec-3gpp;alg=null;ealg=aes-gcm-us;spi-c=2000001;spi-s=2000002;"
+                     "port-c=5060;port-s=6101");
+    expect_no_common("ipsec-3gpp;alg=null;ealg=aes-gcm-us;spi-c=2000001;spi-s=2000002;"
+                     "port-c=6100;port-s=5061");
+    expect_no_common("ipsec-3gpp;alg=null;ealg=aes-gcm-us;spi-c=2000001;spi-s=2000002;"
+                     "port-c=6100;port-s=6100");
+    /* port_pc == port_uc is allowed: different hosts. */
+    expect_ok(IMS_SEC_POLICY_STANDARD,
+              "ipsec-3gpp;alg=null;ealg=aes-gcm-us;spi-c=2000001;spi-s=2000002;"
+              "port-c=5100;port-s=6101",
+              0, IMS_SEC_SUITE_AES_GCM_US);
+    /* A skipped mechanism does not hide a valid one after it. */
+    expect_ok(IMS_SEC_POLICY_STANDARD,
+              "ipsec-3gpp;q=1;alg=null;ealg=aes-gcm-us;spi-c=2000001;spi-s=2000002;"
+              "port-c=5060;port-s=6101, " S_GCM,
+              1, IMS_SEC_SUITE_AES_GCM_US);
+}
+
+static void test_select_args(void)
+{
+    struct ims_sec_list l;
+    struct ims_sec_choice c;
+    ims_secagree_list_init(&l);
+    CHECK(ims_secagree_parse(&l, S_GCM) == IMS_SECAGREE_OK);
+    CHECK(ims_secagree_select(IMS_SEC_POLICY_STANDARD, &L0, &l, NULL) == IMS_SECAGREE_E_ARG);
+    memset(&c, 0xA5, sizeof c);
+    CHECK(ims_secagree_select(IMS_SEC_POLICY_STANDARD, NULL, &l, &c) == IMS_SECAGREE_E_ARG);
+    CHECK(c.suite == IMS_SEC_SUITE_NONE);
+    CHECK(ims_secagree_select(IMS_SEC_POLICY_STANDARD, &L0, NULL, &c) == IMS_SECAGREE_E_ARG);
+    CHECK(ims_secagree_select((enum ims_sec_policy)7, &L0, &l, &c) == IMS_SECAGREE_E_ARG);
+    CHECK(c.suite == IMS_SEC_SUITE_NONE);
+    struct ims_sec_local bad = L0;
+    bad.port_us = bad.port_uc;
+    CHECK(ims_secagree_select(IMS_SEC_POLICY_STANDARD, &bad, &l, &c) == IMS_SECAGREE_E_ARG);
+    struct ims_sec_list corrupt = l;
+    corrupt.n = IMS_SECAGREE_MAX_MECH + 1;
+    CHECK(ims_secagree_select(IMS_SEC_POLICY_STANDARD, &L0, &corrupt, &c) ==
+          IMS_SECAGREE_E_ARG);
+    /* An empty list has nothing in common. */
+    ims_secagree_list_init(&l);
+    CHECK(ims_secagree_select(IMS_SEC_POLICY_STANDARD, &L0, &l, &c) ==
+          IMS_SECAGREE_E_NO_COMMON);
+    CHECK(c.suite == IMS_SEC_SUITE_NONE);
+}
+
+static void test_verify_echo_verbatim(void)
+{
+    const char *h1 = "IPSEC-3GPP ;Q=0.1;  ALG=hmac-sha-1-96 ;ealg = AES-CBC"
+                     ";spi-c=2000001;spi-s=2000002;port-c=6100;port-s=6101";
+    const char *h2 = "ipsec-3gpp;q=0.05; alg=Null;ealg=aes-gcm-us;spi-c=3000001"
+                     ";spi-s=3000002;port-c=7100;port-s=7101,digest;d-ver=\"a, b\"";
+    char want[1024];
+    snprintf(want, sizeof want, "%s, %s", h1, h2);
+    struct ims_sec_list l;
+    ims_secagree_list_init(&l);
+    CHECK(ims_secagree_parse(&l, "  \t" ) == IMS_SECAGREE_E_EMPTY);
+    char space[1024];
+    snprintf(space, sizeof space, " %s\t", h1);
+    CHECK(ims_secagree_parse(&l, space) == IMS_SECAGREE_OK);
+    CHECK(ims_secagree_parse(&l, h2) == IMS_SECAGREE_OK);
+
+    struct ims_sec_choice c;
+    CHECK(ims_secagree_select(IMS_SEC_POLICY_STANDARD, &L0, &l, &c) == IMS_SECAGREE_OK);
+    CHECK(c.index == 1);
+
+    char out[1024];
+    int n = ims_secagree_verify_value(&l, out, sizeof out);
+    CHECK(n == (int)strlen(want));
+    CHECK_STR(out, want);
+
+    /* Exact fit, one byte short, NULL. */
+    size_t len = strlen(want);
+    CHECK(ims_secagree_verify_value(&l, out, len + 1) == (int)len);
+    memcpy(out, "sentinel", 9);
+    CHECK(ims_secagree_verify_value(&l, out, len) == IMS_SECAGREE_E_TOO_LONG);
+    CHECK(out[0] == '\0');
+    memcpy(out, "sentinel", 9);
+    CHECK(ims_secagree_verify_value(&l, out, 0) == IMS_SECAGREE_E_TOO_LONG);
+    CHECK(out[0] == 's');                 /* cap 0: out untouched */
+    CHECK(ims_secagree_verify_value(NULL, out, sizeof out) == IMS_SECAGREE_E_ARG);
+    CHECK(out[0] == '\0');
+    CHECK(ims_secagree_verify_value(&l, NULL, sizeof out) == IMS_SECAGREE_E_ARG);
+
+    /* Nothing received: nothing to echo. */
+    struct ims_sec_list empty;
+    ims_secagree_list_init(&empty);
+    memcpy(out, "sentinel", 9);
+    CHECK(ims_secagree_verify_value(&empty, out, sizeof out) == IMS_SECAGREE_E_EMPTY);
+    CHECK(out[0] == '\0');
+    struct ims_sec_list corrupt = l;
+    memset(corrupt.raw_hdr, 'x', sizeof corrupt.raw_hdr);
+    memcpy(out, "sentinel", 9);
+    CHECK(ims_secagree_verify_value(&corrupt, out, sizeof out) == IMS_SECAGREE_E_ARG);
+    CHECK(out[0] == '\0');
+}
+
 int main(void)
 {
     test_client_standard();
@@ -684,6 +951,17 @@ int main(void)
     test_parse_rejects_corrupt_list();
     test_parse_bounds();
     test_parse_garbage_never_crashes();
+    test_select_standard_picks_gcm_us();
+    test_select_q_then_order();
+    test_absent_ealg_is_null_and_refused();
+    test_explicit_null_ealg_refused();
+    test_invalid_pairs_rejected();
+    test_policy_standard_rejects_lab_suites();
+    test_md5_des_never();
+    test_skip_unusable();
+    test_port_rules();
+    test_select_args();
+    test_verify_echo_verbatim();
     if (failures) {
         fprintf(stderr, "ims_secagree_test: %d failure(s)\n", failures);
         return EXIT_FAILURE;
