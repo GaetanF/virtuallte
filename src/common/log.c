@@ -9,6 +9,8 @@
 #include <string.h>
 #include <stdarg.h>
 #include <time.h>
+#include <errno.h>
+#include <unistd.h>
 
 static enum log_level g_global_level = LOG_LVL_INFO;
 static enum log_level g_domain_levels[LOG_DOM_COUNT];
@@ -181,4 +183,129 @@ void log_usb_dbg(const char *fmt, ...)
 void log_set_usb_debug(int enabled)
 {
     g_usb_debug = enabled;
+}
+
+/* --- crypto diagnostic channel (see log.h) --- */
+atomic_bool log_crypto_enabled_flag = false;
+
+#define CRYPTO_LINE_MAX 1024
+
+/* The always-on emitter: no level test. One line in one buffer, one write().
+ * With step != NULL the text follows "crypto: <step> (<ref>): ". */
+static void emit_line(const char *lvl, const char *dom, const char *step,
+                      const char *ref, const char *fmt, va_list args)
+{
+    char line[CRYPTO_LINE_MAX];
+    struct timespec ts;
+    struct tm tm_info;
+    size_t len, off = 0;
+    int n;
+
+    clock_gettime(CLOCK_REALTIME, &ts);
+    localtime_r(&ts.tv_sec, &tm_info);
+    n = snprintf(line, sizeof(line), "[%02d:%02d:%02d.%03ld][%s][%s] ",
+                 tm_info.tm_hour, tm_info.tm_min, tm_info.tm_sec,
+                 (long)(ts.tv_nsec / 1000000), lvl, dom);
+    if (n < 0)
+        return;
+    len = (size_t)n < sizeof(line) - 1 ? (size_t)n : sizeof(line) - 1;
+    if (step) {
+        n = snprintf(line + len, sizeof(line) - len, "crypto: %s (%s): ",
+                     step, ref ? ref : "?");
+        if (n > 0)
+            len += (size_t)n < sizeof(line) - len ? (size_t)n
+                                                  : sizeof(line) - len - 1;
+    }
+    n = vsnprintf(line + len, sizeof(line) - len, fmt, args);
+    if (n < 0)
+        n = 0;
+    if ((size_t)n >= sizeof(line) - len) {     /* cut: ends with "...\n" */
+        len = sizeof(line) - 1;
+        memcpy(line + len - 3, "...", 3);
+    } else {
+        len += (size_t)n;
+    }
+    for (size_t i = 0; i < len; i++)
+        if (line[i] == '\n' || line[i] == '\r')
+            line[i] = ' ';
+    line[len++] = '\n';
+
+    while (off < len) {
+        ssize_t w = write(STDERR_FILENO, line + off, len - off);
+        if (w < 0) {
+            if (errno == EINTR)
+                continue;
+            return;
+        }
+        off += (size_t)w;
+    }
+}
+
+static void emit_notice(const char *fmt, ...)
+{
+    va_list args;
+
+    va_start(args, fmt);
+    emit_line(log_level_name(LOG_LVL_WARN), log_domain_name(LOG_DOM_CORE),
+              NULL, NULL, fmt, args);
+    va_end(args);
+}
+
+void log_crypto_set_enabled(bool on)
+{
+    bool was = atomic_exchange(&log_crypto_enabled_flag, on);
+
+    if (was == on)
+        return;
+    /* Not through log_write: the level must not hide this notice. */
+    if (on)
+        emit_notice("crypto diagnostic enabled: secrets will be logged");
+    else
+        emit_notice("crypto diagnostic disabled");
+}
+
+bool log_crypto_enabled(void)
+{
+    return atomic_load(&log_crypto_enabled_flag);
+}
+
+void log_crypto_write(const char *step, const char *ref, const char *fmt, ...)
+{
+    va_list args;
+
+    va_start(args, fmt);
+    emit_line("CRY", "crypto", step ? step : "?", ref, fmt, args);
+    va_end(args);
+}
+
+const char *log_hex(char *buf, size_t cap, const uint8_t *b, size_t n)
+{
+    static const char digits[] = "0123456789abcdef";
+    size_t i, o = 0;
+    bool cut = false;
+
+    if (!buf || cap == 0)
+        return buf;
+    if (!b && n > 0) {
+        buf[0] = '\0';
+        return buf;
+    }
+    if (n > LOG_HEX_MAX)
+        cut = true, n = LOG_HEX_MAX;
+    for (i = 0; i < n; i++) {
+        /* two digits and the NUL must fit; otherwise cut here */
+        if (o + 2 + 1 > cap) {
+            cut = true;
+            break;
+        }
+        buf[o++] = digits[b[i] >> 4];
+        buf[o++] = digits[b[i] & 15];
+    }
+    if (cut) {
+        size_t k;
+        for (k = 0; k < 3 && o + 1 < cap; k++)
+            buf[o++] = '.';
+    }
+    buf[o] = '\0';
+    return buf;
 }

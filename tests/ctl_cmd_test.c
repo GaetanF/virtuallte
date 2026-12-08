@@ -107,6 +107,22 @@ void log_write(enum log_domain dom, enum log_level lvl, const char *fmt, ...)
     va_end(ap);
 }
 
+/* The crypto channel: ctl_cmd does not use it; these satisfy log.h. */
+atomic_bool log_crypto_enabled_flag;
+void log_crypto_set_enabled(bool on) { atomic_store(&log_crypto_enabled_flag, on); }
+bool log_crypto_enabled(void) { return atomic_load(&log_crypto_enabled_flag); }
+void log_crypto_write(const char *step, const char *ref, const char *fmt, ...)
+{
+    (void)step; (void)ref; (void)fmt;
+}
+const char *log_hex(char *buf, size_t cap, const uint8_t *b, size_t n)
+{
+    (void)b; (void)n;
+    if (buf && cap)
+        buf[0] = '\0';
+    return buf;
+}
+
 static uint64_t g_now = 1000000;
 static int g_clock_reads;
 static uint64_t fake_now(void)
