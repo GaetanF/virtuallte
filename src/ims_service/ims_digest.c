@@ -6,6 +6,7 @@
 #include <string.h>
 
 #include "../common/log.h"
+#include "../common/secure_zero.h"
 
 struct md5_ctx {
     uint32_t a, b, c, d;
@@ -170,6 +171,7 @@ int ims_digest_md5_response(char out_hex[33],
     char ha1[33];
     char ha2[33];
     const uint8_t colon = ':';
+    int rc = 0;
 
     if (!out_hex || !username || !realm || !password || !method || !uri || !nonce)
         return -EINVAL;
@@ -195,8 +197,10 @@ int ims_digest_md5_response(char out_hex[33],
     md5_update_str(&ctx, ha1); md5_update(&ctx, &colon, 1);
     md5_update_str(&ctx, nonce); md5_update(&ctx, &colon, 1);
     if (qop && qop[0]) {
-        if (!nc || !cnonce)
-            return -EINVAL;
+        if (!nc || !cnonce) {
+            rc = -EINVAL;
+            goto out;
+        }
         md5_update_str(&ctx, nc); md5_update(&ctx, &colon, 1);
         md5_update_str(&ctx, cnonce); md5_update(&ctx, &colon, 1);
         md5_update_str(&ctx, qop); md5_update(&ctx, &colon, 1);
@@ -204,5 +208,10 @@ int ims_digest_md5_response(char out_hex[33],
     md5_update_str(&ctx, ha2);
     md5_final(&ctx, d);
     hex16(d, out_hex);
-    return 0;
+out:
+    /* HA1 is a password equivalent; ctx and d last held state derived from it. */
+    secure_zero(&ctx, sizeof(ctx));
+    secure_zero(d, sizeof(d));
+    secure_zero(ha1, sizeof(ha1));
+    return rc;
 }

@@ -105,6 +105,18 @@ static int b64_decode(const char *in, uint8_t *out, size_t cap)
     return (int)o;
 }
 
+/* Compares n bytes in a time that depends on n only, not on where a and b
+ * first differ, so a MAC check leaks nothing about the expected MAC. */
+static bool equal_ct(const uint8_t *a, const uint8_t *b, size_t n)
+{
+    uint8_t diff = 0;
+    size_t i;
+
+    for (i = 0; i < n; i++)
+        diff |= (uint8_t)(a[i] ^ b[i]);
+    return diff == 0;
+}
+
 /*
  * IMS AKA (RFC 3310, TS 33.203): nonce = base64(RAND || AUTN [|| server data]),
  * AUTN = SQN^AK || AMF || MAC-A. The digest password is RES.
@@ -140,7 +152,7 @@ static int aka_res(const struct ims_reg_identity *id, const char *nonce,
     /* Logged before the MAC check: a MAC failure is when it is needed. */
     if (log_crypto_enabled())
         ue_milenage_log_crypto(k, opc, id->opc_from_op, raw, raw + 16, amf, &r);
-    if (memcmp(r.mac_a, raw + 16 + 8, 8) != 0) {
+    if (!equal_ct(r.mac_a, raw + 16 + 8, 8)) {
         rc = -2;                            /* network not authenticated */
         goto out;
     }
@@ -512,27 +524,34 @@ static int build_authorization(struct ims_registration *reg, char *out,
     rc = aka_res(&reg->id, c->nonce, res);
     if (rc == -2) {
         LOG_WRN(IMS, "IMS AKA: MAC mismatch, network not authenticated");
-        return -1;
+        rc = -1;
+        goto out;
     }
     if (rc < 0) {
         LOG_WRN(IMS, "IMS AKA: cannot compute RES (nonce or SIM keys)");
-        return -1;
+        rc = -1;
+        goto out;
     }
     password = (const char *)res;
     password_len = sizeof(res);
 
     /* RFC 2617 §3.2.2: a cnonce only with qop. */
-    if (c->qop_auth && random_hex(cnonce, sizeof(cnonce), 8) != 0)
-        return -1;
+    if (c->qop_auth && random_hex(cnonce, sizeof(cnonce), 8) != 0) {
+        rc = -1;
+        goto out;
+    }
     reg->nc++;
     snprintf(nc, sizeof(nc), "%08x", reg->nc);
-    if (ims_digest_md5_response(response, reg->id.impi, c->realm,
-                                (const uint8_t *)password, password_len,
-                                "REGISTER", uri, c->nonce,
-                                c->qop_auth ? nc : NULL,
-                                c->qop_auth ? cnonce : NULL,
-                                c->qop_auth ? "auth" : NULL) < 0)
-        return -1;
+    rc = ims_digest_md5_response(response, reg->id.impi, c->realm,
+                                 (const uint8_t *)password, password_len,
+                                 "REGISTER", uri, c->nonce,
+                                 c->qop_auth ? nc : NULL,
+                                 c->qop_auth ? cnonce : NULL,
+                                 c->qop_auth ? "auth" : NULL);
+    if (rc < 0) {
+        rc = -1;
+        goto out;
+    }
     LOG_CRYPTO("IMS digest response", "RFC 2617 3.2.2.1",
                "MD5(HA1:nonce%s:HA2(REGISTER:%s)) nonce=%s nc=%s cnonce=%s"
                " qop=%s -> response=%s",
@@ -553,7 +572,11 @@ static int build_authorization(struct ims_registration *reg, char *out,
                   "uri=\"%s\", response=\"%s\", algorithm=%s%s%s",
                   reg->id.impi, c->realm, c->nonce, uri, response,
                   c->algorithm, qop_part, opaque_part);
-    return (rc > 0 && (size_t)rc < cap) ? 0 : -1;
+    rc = (rc > 0 && (size_t)rc < cap) ? 0 : -1;
+out:
+    /* RES is the digest password: wiped on every path, success included. */
+    secure_zero(res, sizeof(res));
+    return rc;
 }
 
 int ims_reg_build_request(struct ims_registration *reg,
