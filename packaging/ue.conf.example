@@ -20,8 +20,9 @@ sim_present=true
 # IMSI: MCC (3 digits), MNC (mnc_length digits), MSIN; 15 digits at most.
 imsi=208010123456789
 # Number of MNC digits in imsi (2 or 3), as USIM EF_AD. Required with imsi:
-# the home PLMN (MBIM HOME_PROVIDER) is imsi's first 3 + mnc_length digits,
-# here 20801. It is never taken from [network].
+# the home PLMN is imsi's first 3 + mnc_length digits, here 20801. It names
+# the home network in the SUCI, the IMS home domain and MBIM HOME_PROVIDER,
+# and is never taken from [network].
 mnc_length=2
 iccid=8933012345678901234
 # Optional. Number provisioned on the SIM (EF_MSISDN), [+]digits (max 20).
@@ -32,8 +33,10 @@ opc=4dc418d2c117c82115ce5fa6e9d9c103
 amf=8000
 
 [network]
-# PLMN of the network the UE attaches through (the lab gNB), not the SIM's
-# home PLMN.
+# Serving PLMN: the network the UE attaches through (the lab gNB), not the
+# SIM's home PLMN. mcc 3 digits, mnc 2 or 3 digits. Used for the 5G-AKA
+# serving network name and reported as the registered PLMN; registered on a
+# PLMN other than the home PLMN, the UE reports roaming.
 mcc=208
 mnc=01
 dnn=internet
@@ -57,7 +60,8 @@ mode=real
 # SMS over IMS (SIP). Requires an "ims" DNN with a reachable P-CSCF.
 [ims]
 enabled=true
-# Optional overrides. Empty or omitted values use IMSI and PLMN derivation.
+# Optional overrides. Empty or omitted: realm = home network domain
+# ims.mnc<MNC>.mcc<MCC>.3gppnetwork.org of the home PLMN, impi/impu from imsi.
 # realm=ims.example.test
 # impi=subscriber@ims.example.test
 # impu=sip:subscriber@ims.example.test
