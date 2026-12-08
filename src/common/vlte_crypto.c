@@ -181,16 +181,17 @@ int vlte_crypto_aes128_gcm_open(const uint8_t key[16], const uint8_t nonce[12],
         ((pt == NULL || ct == NULL) && len > 0)) {
         if (len <= INT_MAX)
             vlte_crypto_cleanse(pt, len);
-        return -1;
+        return -2;
     }
 
     EVP_CIPHER_CTX *ctx = EVP_CIPHER_CTX_new();
     if (ctx == NULL) {
         vlte_crypto_cleanse(pt, len);
-        return -1;
+        return -2;
     }
 
-    int rc = -1, outl = 0, finl = 0;
+    /* -2 for any failure before the tag check, -1 for the tag check. */
+    int rc = -2, outl = 0, finl = 0;
     uint8_t fin[AES_BLOCK];
     uint8_t want[GCM_TAG_LEN]; /* the param API takes a non-const buffer */
     for (size_t i = 0; i < sizeof want; i++)
@@ -210,8 +211,10 @@ int vlte_crypto_aes128_gcm_open(const uint8_t key[16], const uint8_t nonce[12],
     if (EVP_CIPHER_CTX_set_params(ctx, params) != 1)
         goto out;
     /* Verifies the tag. */
-    if (EVP_DecryptFinal_ex(ctx, fin, &finl) != 1 || finl != 0 || (size_t)outl != len)
+    if (EVP_DecryptFinal_ex(ctx, fin, &finl) != 1 || finl != 0 || (size_t)outl != len) {
+        rc = -1;
         goto out;
+    }
     rc = 0;
 out:
     EVP_CIPHER_CTX_free(ctx);

@@ -558,18 +558,21 @@ int ims_esp_decap(struct ims_esp *e, const uint8_t *ip, size_t ip_len,
     pt = out + hdr;
     memcpy(nonce, sa->salt, 4);
     memcpy(nonce + 4, esp + ESP_HDR_LEN, GCM_IV_LEN);
-    if (test_open_fails()) {
-        rc = IMS_ESP_E_CRYPTO;
-        result = "crypto";
-        e->g.crypto_fail++;
-        goto fail;
-    }
-    if (vlte_crypto_aes128_gcm_open(e->keys.ck_esp, nonce, esp, ESP_HDR_LEN,
-                                    esp + ESP_HDR_LEN + GCM_IV_LEN, ct_len,
-                                    esp + ESP_HDR_LEN + GCM_IV_LEN + ct_len, pt) != 0) {
+    /* -1: the tag does not match; any other failure is the backend's. */
+    rc = test_open_fails() ? -2 :
+         vlte_crypto_aes128_gcm_open(e->keys.ck_esp, nonce, esp, ESP_HDR_LEN,
+                                     esp + ESP_HDR_LEN + GCM_IV_LEN, ct_len,
+                                     esp + ESP_HDR_LEN + GCM_IV_LEN + ct_len, pt);
+    if (rc == -1) {
         rc = IMS_ESP_E_ICV;
         result = "icv";
         sa->c.icv_fail++;
+        goto fail;
+    }
+    if (rc != 0) {
+        rc = IMS_ESP_E_CRYPTO;
+        result = "crypto";
+        e->g.crypto_fail++;
         goto fail;
     }
 

@@ -52,8 +52,10 @@ int vlte_crypto_hmac_sha1(const uint8_t *key, size_t key_len,
 int vlte_crypto_aes128_gcm_seal(const uint8_t key[16], const uint8_t nonce[12],
                                 const uint8_t *aad, size_t aad_len,
                                 const uint8_t *pt, size_t len, uint8_t *ct, uint8_t tag[16]);
-/* -1 on tag mismatch (or any failure), and then pt[0..len) is wiped.
- * pt may equal ct (in place). */
+/* 0 when the tag verifies. -1 when it does not (tag, AAD or ciphertext
+ * altered): an inauthentic input. -2 for any other failure: bad arguments,
+ * library initialisation, or a backend error before the tag check. On -1 and
+ * -2, pt[0..len) is wiped (when len <= INT_MAX). pt may equal ct (in place). */
 int vlte_crypto_aes128_gcm_open(const uint8_t key[16], const uint8_t nonce[12],
                                 const uint8_t *aad, size_t aad_len,
                                 const uint8_t *ct, size_t len, const uint8_t tag[16],

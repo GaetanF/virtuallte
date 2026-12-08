@@ -136,6 +136,19 @@ static void test_gcm_kat(void)
     memcpy(bad, a, alen);
     bad[alen - 1] ^= 0x01;
     CHECK(vlte_crypto_aes128_gcm_open(k, n, bad, alen, NULL, 0, gtag, NULL) == -1);
+
+    /* A failure other than the tag check: -2, never -1, and pt still wiped. */
+    memset(pt, 0xAA, sizeof pt);
+    CHECK(vlte_crypto_aes128_gcm_open(NULL, n, a, alen, ct, plen, tag, pt) == -2);
+    CHECK(all_zero(pt, plen));
+    memset(pt, 0xAA, sizeof pt);
+    CHECK(vlte_crypto_aes128_gcm_open(k, NULL, a, alen, ct, plen, tag, pt) == -2);
+    CHECK(all_zero(pt, plen));
+    memset(pt, 0xAA, sizeof pt);
+    CHECK(vlte_crypto_aes128_gcm_open(k, n, NULL, alen, ct, plen, tag, pt) == -2);
+    CHECK(all_zero(pt, plen));
+    CHECK(vlte_crypto_aes128_gcm_open(k, n, a, alen, ct, plen, NULL, pt) == -2);
+    CHECK(vlte_crypto_aes128_gcm_open(k, n, a, alen, NULL, plen, tag, pt) == -2);
 }
 
 static void test_hmac_sha256_kat(void)

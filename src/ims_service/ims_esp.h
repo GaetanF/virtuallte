@@ -94,9 +94,7 @@ struct ims_esp {
  *   IMS_ESP_E_PORTS            sa.c.port_mismatch
  *   IMS_ESP_E_TOO_BIG          g.too_big
  *   IMS_ESP_E_RNG              g.rng_fail
- *   IMS_ESP_E_CRYPTO           g.crypto_fail (crypto backend failure; on GCM decap
- *                              the backend reports any failure as a tag mismatch,
- *                              so a real one is counted as E_ICV: see decap)
+ *   IMS_ESP_E_CRYPTO           g.crypto_fail (crypto backend failure)
  * g.expired counts the sets ims_esp_tick() destroyed at their lifetime end.
  */
 enum { IMS_ESP_OK = 0, IMS_ESP_E_ARG = -1, IMS_ESP_E_ACTIVE = -2, IMS_ESP_E_NOT_ACTIVE = -3,
@@ -271,11 +269,8 @@ int  ims_esp_encap(struct ims_esp *e, const uint8_t *ip, size_t ip_len,
  *   IMS_ESP_E_ICV          the tag does not match;
  *   IMS_ESP_E_PAD, _NH     step 8;
  *   IMS_ESP_E_PORTS        step 10;
- *   IMS_ESP_E_CRYPTO       the AEAD backend failed. The GCM open of
- *                          vlte_crypto reports any failure as -1, like a tag
- *                          mismatch, so a real backend failure is counted as
- *                          E_ICV (fail-closed: nothing released, window
- *                          unchanged).
+ *   IMS_ESP_E_CRYPTO       the AEAD backend failed (nothing released,
+ *                          window unchanged).
  * On any error *out_len is 0 and out holds no plaintext: whatever was written
  * there is wiped. The window is unchanged on every error before step 7.
  *
