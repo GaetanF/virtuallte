@@ -74,7 +74,7 @@ struct ims_call_hooks {
 
 /* Identity of the registered UE (copied). routes = Service-Route set. */
 struct ims_call_identity {
-    const char *from;          /* "<sip:impu>" */
+    const char *from;          /* "<uri>" for MO INVITEs, "" for none */
     const char *contact;       /* REGISTER Contact (with MMTel tag) */
     const char *realm;
     const char *const *routes;
@@ -93,7 +93,8 @@ void ims_call_mgr_destroy(struct ims_call_mgr *mgr);
 void ims_call_set_identity(struct ims_call_mgr *mgr,
                            const struct ims_call_identity *id);
 
-/* Returns 0, -EAGAIN (not registered), -EBUSY (a call exists), -EINVAL. */
+/* Returns 0, -EAGAIN (not registered), -EACCES (registered without an MO
+ * identity: identity from is ""), -EBUSY (a call exists), -EINVAL. */
 int ims_call_dial(struct ims_call_mgr *mgr, uint32_t id, const char *number);
 int ims_call_answer(struct ims_call_mgr *mgr, uint32_t id);
 int ims_call_hangup(struct ims_call_mgr *mgr, uint32_t id);

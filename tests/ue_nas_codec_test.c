@@ -11,7 +11,7 @@ static void test_suci_and_identity_response(void)
     uint8_t msg[64];
     int len;
 
-    len = ue_nas_encode_suci(suci, sizeof(suci), "001010000000001", "001", "01");
+    len = ue_nas_encode_suci(suci, sizeof(suci), "001010000000001", 2);
     assert(len == 13);
     assert(suci[0] == 0x01);
     assert(suci[1] == 0x00);
@@ -21,11 +21,40 @@ static void test_suci_and_identity_response(void)
     assert(suci[6] == 0x00 && suci[7] == 0x00);
     assert(!memcmp(suci + 8, "\x00\x00\x00\x00\x10", 5));
 
-    assert(ue_nas_encode_suci(suci, 4, "001010000000001", "001", "01") < 0);
-    assert(ue_nas_encode_suci(suci, sizeof(suci), "001010000000001", "00", "01") < 0);
+    assert(ue_nas_encode_suci(suci, 4, "001010000000001", 2) < 0);
 
+    /* Home network identifier and MSIN come from the IMSI split by its MNC
+     * length (TS 23.003 2.2B, TS 24.501 9.11.3.4). */
+    len = ue_nas_encode_suci(suci, sizeof(suci), "208901234567890", 2);
+    assert(len == 13);
+    assert(!memcmp(suci, "\x01\x02\xf8\x09\x00\x00\x00\x00", 8));
+    assert(!memcmp(suci + 8, "\x21\x43\x65\x87\x09", 5));
+    /* 3-digit MNC: 310/410, MSIN 123456789 (odd, filler F). */
+    len = ue_nas_encode_suci(suci, sizeof(suci), "310410123456789", 3);
+    assert(len == 13);
+    assert(!memcmp(suci, "\x01\x13\x00\x14\x00\x00\x00\x00", 8));
+    assert(!memcmp(suci + 8, "\x21\x43\x65\x87\xf9", 5));
+    /* The same IMSI read with a 2-digit MNC is another subscriber: 310/41,
+     * MSIN 0123456789. */
+    len = ue_nas_encode_suci(suci, sizeof(suci), "310410123456789", 2);
+    assert(len == 13);
+    assert(!memcmp(suci, "\x01\x13\xf0\x14\x00\x00\x00\x00", 8));
+    assert(!memcmp(suci + 8, "\x10\x32\x54\x76\x98", 5));
+
+    /* No MNC length, a bad one, no MSIN or a non-digit: no SUCI. */
+    assert(ue_nas_encode_suci(suci, sizeof(suci), "208901234567890", 0) < 0);
+    assert(ue_nas_encode_suci(suci, sizeof(suci), "208901234567890", 1) < 0);
+    assert(ue_nas_encode_suci(suci, sizeof(suci), "208901234567890", 4) < 0);
+    assert(ue_nas_encode_suci(suci, sizeof(suci), "20890", 2) < 0);
+    assert(ue_nas_encode_suci(suci, sizeof(suci), "208901", 2) == 9);
+    assert(ue_nas_encode_suci(suci, sizeof(suci), "2089012345678A0", 2) < 0);
+    assert(ue_nas_encode_suci(suci, sizeof(suci), "", 2) < 0);
+    assert(ue_nas_encode_suci(suci, sizeof(suci), NULL, 2) < 0);
+
+    len = ue_nas_encode_suci(suci, sizeof(suci), "001010000000001", 2);
+    assert(len == 13);
     len = ue_nas_encode_identity_response(msg, sizeof(msg),
-                                          "001010000000001", "001", "01");
+                                          "001010000000001", 2);
     assert(len > 3);
     assert(msg[0] == NAS_EPD_5GMM);
     assert(msg[1] == NAS_SHT_NOT_PROTECTED);

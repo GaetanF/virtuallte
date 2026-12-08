@@ -2,6 +2,7 @@
 #include "ue_mm_messages.h"
 #include "ue_network_adapter.h"
 
+#include <stdio.h>
 #include <string.h>
 
 #include "../common/log.h"
@@ -83,12 +84,8 @@ static int mm_build_registration_request(struct ue_mm_ctx *mm,
     req->reg_type = mm->pending_reg_type;
     req->trigger = mm->pending_reg_trigger;
     req->with_sim = true;
-    strncpy(req->suci, mm->imsi, sizeof(req->suci) - 1);
-    req->suci[sizeof(req->suci) - 1] = '\0';
-    strncpy(req->plmn_mcc, mm->mcc, sizeof(req->plmn_mcc) - 1);
-    req->plmn_mcc[sizeof(req->plmn_mcc) - 1] = '\0';
-    strncpy(req->plmn_mnc, mm->mnc, sizeof(req->plmn_mnc) - 1);
-    req->plmn_mnc[sizeof(req->plmn_mnc) - 1] = '\0';
+    snprintf(req->imsi, sizeof(req->imsi), "%s", mm->imsi);
+    req->mnc_length = mm->mnc_length;
     return 0;
 }
 
@@ -299,8 +296,7 @@ void ue_mm_on_sim(struct ue_mm_ctx *mm, bool sim_ready)
 
 void ue_mm_set_profile(struct ue_mm_ctx *mm,
                        const char *imsi,
-                       const char *mcc,
-                       const char *mnc)
+                       uint8_t mnc_length)
 {
     if (!mm)
         return;
@@ -309,14 +305,7 @@ void ue_mm_set_profile(struct ue_mm_ctx *mm,
         strncpy(mm->imsi, imsi, sizeof(mm->imsi) - 1);
         mm->imsi[sizeof(mm->imsi) - 1] = '\0';
     }
-    if (mcc) {
-        strncpy(mm->mcc, mcc, sizeof(mm->mcc) - 1);
-        mm->mcc[sizeof(mm->mcc) - 1] = '\0';
-    }
-    if (mnc) {
-        strncpy(mm->mnc, mnc, sizeof(mm->mnc) - 1);
-        mm->mnc[sizeof(mm->mnc) - 1] = '\0';
-    }
+    mm->mnc_length = mnc_length;
 }
 
 void ue_mm_request_register(struct ue_mm_ctx *mm)

@@ -19,7 +19,7 @@ enum mbim_bridge_indication {
     MBIM_BRIDGE_IND_NONE = 0,
     MBIM_BRIDGE_IND_REGISTER_SEARCHING,
     MBIM_BRIDGE_IND_REGISTER_DEREGISTERED,
-    MBIM_BRIDGE_IND_REGISTER_HOME,
+    MBIM_BRIDGE_IND_REGISTERED,
     MBIM_BRIDGE_IND_PACKET_ATTACHING,
     MBIM_BRIDGE_IND_PACKET_ATTACHED,
     MBIM_BRIDGE_IND_PACKET_DETACHED,
@@ -50,7 +50,8 @@ void state_bridge_set_backstop(unsigned ms);
  * sm_state, ims_pdu_active, the IMS registration, the IP configuration, the
  * GUTI, the active DNN, the PDU attempt id, the reported registration/data
  * reject causes, or the host's data binding (connect_session_bound).
- * plmn/operator come from the static configuration and are not compared. Written and read on the EP0 thread (state_bridge_poll's
+ * plmn/operator/roaming follow mm_state and the static configuration and
+ * are not compared. Written and read on the EP0 thread (state_bridge_poll's
  * thread). The counter itself is atomic, so a read while the bridge exists
  * is not a data race; the bridge pointer is not (it is freed at shutdown).
  * 0 when no bridge exists. */

@@ -12,6 +12,7 @@
 #include "../modem_state/modem_state.h"
 #include "mbim_connect.h"
 #include "mbim_protocol.h"
+#include "mbim_subscriptions.h"
 #include "mbim_voice.h"
 #include "mbim_wire.h"
 
@@ -1251,61 +1252,75 @@ bool mbim_handlers_handle_command(const uint8_t *cmd,
             return true;
         }
     } else if (cid == MBIM_CID_SUBSCRIBER_READY_STATUS) {
-        /*
-         * MBIM_SUBSCRIBER_READY_STATUS_INFO, umbim layout (32B fixed):
-         *   off 0  readystate
-         *   off 4  subscriberid { offset, length }
-         *   off 12 simiccid     { offset, length }
-         *   off 20 readyinfo
-         *   off 24 telephonenumberscount
-         *   off 28 telephonenumbers (array placeholder, empty here)
-         *   off 32 DataBuffer: IMSI then ICCID (UTF-16LE, padded to 4)
-         *
-         * frame_base stays 0, so the string offsets are relative to the
-         * InformationBuffer start (umbim mbim_get_string convention).
-         *
-         * Previous bug: the offsets stored 48 + fixed_len (i.e. included the
-         * MBIM header), so the host read the strings 48 bytes too far -> the
-         * malformed IMSI/ICCID seen in Wireshark.
-         */
-        struct mbim_wire_builder b;
-        struct mbim_basic_connect_subscriber_ready_status *s;
+        /* Same builder as the SUBSCRIBER_READY_STATUS indication. */
         const char *imsi = state->sim_ready ? state->identity.imsi : "";
         const char *iccid = state->sim_ready ? state->identity.iccid : "";
-        uint32_t readystate = state->sim_ready ? 1u : 2u; /* INITIALIZED : SIM_NOT_INSERTED */
-        struct mbim_string id_ref, icc_ref;
-        uint32_t info_len, total_msg_len;
+        uint32_t info_len = 0, total_msg_len;
 
         LOG_DBG(MBIM, "SUBSCRIBER_READY_STATUS query");
 
-        mbim_wire_init(&b, &resp[48], MBIM_INFOBUF_CAP);
-        s = (struct mbim_basic_connect_subscriber_ready_status *)b.buf;
-
-        mbim_wire_reserve(&b, sizeof(*s));            /* fixed 32B, off 0 */
-        mbim_wire_append_string(&b, imsi, &id_ref);   /* IMSI  -> off 32  */
-        mbim_wire_append_string(&b, iccid, &icc_ref); /* ICCID -> after   */
-
-        if (id_ref.length && id_ref.offset != sizeof(*s))
-            LOG_ERR(MBIM, "SRS subscriberid off=%u expected=%zu",
-                    id_ref.offset, sizeof(*s));
-
-        put_le32(&s->readystate, readystate);
-        mbim_wire_put_string(&s->subscriberid, id_ref);
-        mbim_wire_put_string(&s->simiccid, icc_ref);
-        put_le32(&s->readyinfo, 0);
-        put_le32(&s->telephonenumberscount, 0);
-        put_le32(&s->telephonenumbers, 0);
-
-        info_len = mbim_wire_len(&b);
+        if (!mbim_wire_build_subscriber_ready(&resp[48], MBIM_INFOBUF_CAP,
+                                              state->sim_ready, imsi, iccid,
+                                              state->identity.msisdn, &info_len)) {
+            put_le32(&resp[40], MBIM_STATUS_FAILURE);
+            put_le32(&resp[4], 48);
+            put_le32(&resp[44], 0);
+            *resp_len = 48;
+            return true;
+        }
         total_msg_len = 48 + info_len;
         put_le32(&resp[4], total_msg_len);
         put_le32(&resp[44], info_len);
         *resp_len = total_msg_len;
 
-        mbim_wire_finalize(&b, "SUBSCRIBER_READY_STATUS");
-        mbim_dump_subscriber_ready_model(readystate, imsi, iccid, 0, 0);
-        mbim_dump_subscriber_ready_wire(s, info_len, total_msg_len);
-        mbim_wire_hexdump("SUBSCRIBER_READY_STATUS", b.buf, info_len);
+        mbim_dump_subscriber_ready_model(state->sim_ready ? 1u : 2u, imsi, iccid, 0,
+                                         get_le32(&resp[48 + 24]));
+        mbim_dump_subscriber_ready_wire(
+            (const struct mbim_basic_connect_subscriber_ready_status *)&resp[48],
+            info_len, total_msg_len);
+        mbim_wire_hexdump("SUBSCRIBER_READY_STATUS", &resp[48], info_len);
+        return true;
+    } else if (cid == MBIM_CID_HOME_PROVIDER) {
+        /*
+         * MBIM_PROVIDER (32B fixed + DataBuffer). ProviderId is the SIM's
+         * home PLMN (identity.hplmn: the IMSI's MCC and its first
+         * [sim] mnc_length MNC digits), whatever the radio state and the
+         * registration. The registered PLMN (oper.plmn) is never used.
+         */
+        const char *hplmn = state->identity.hplmn;
+        uint32_t info_len = 0, status = MBIM_STATUS_SUCCESS;
+
+        if (!state->sim_ready) {
+            status = MBIM_STATUS_SIM_NOT_INSERTED;
+        } else if (cmd_type != 0) {
+            status = MBIM_STATUS_NO_DEVICE_SUPPORT;
+        } else if (hplmn[0] == '\0') {
+            LOG_WRN(MBIM, "HOME_PROVIDER: FAILURE, no home PLMN (IMSI and [sim] mnc_length)");
+            status = MBIM_STATUS_FAILURE;
+        } else {
+            struct mbim_wire_builder b;
+            struct mbim_basic_connect_provider *p;
+            struct mbim_string id_ref, name_ref;
+
+            mbim_wire_init(&b, &resp[48], MBIM_INFOBUF_CAP);
+            p = (struct mbim_basic_connect_provider *)b.buf;
+            mbim_wire_reserve(&b, sizeof(*p));
+            mbim_wire_append_string(&b, hplmn, &id_ref);
+            mbim_wire_append_string(&b, "", &name_ref);
+            mbim_wire_put_string(&p->providerid, id_ref);
+            put_le32(&p->providerstate, 1);   /* HOME */
+            mbim_wire_put_string(&p->providername, name_ref);
+            put_le32(&p->cellularclass, 1);   /* GSM */
+            put_le32(&p->rssi, 99);           /* unknown */
+            put_le32(&p->errorrate, 99);      /* unknown */
+            mbim_wire_finalize(&b, "HOME_PROVIDER");
+            info_len = mbim_wire_len(&b);
+        }
+        LOG_DBG(MBIM, "HOME_PROVIDER %s -> status=%u", cmd_type ? "set" : "query", status);
+        put_le32(&resp[40], status);
+        put_le32(&resp[4], 48 + info_len);
+        put_le32(&resp[44], info_len);
+        *resp_len = 48 + info_len;
         return true;
     } else if (cid == MBIM_CID_PIN || cid == MBIM_CID_PIN_LIST) {
         /*
@@ -1411,7 +1426,7 @@ bool mbim_handlers_handle_command(const uint8_t *cmd,
         return true;
     } else if (cid == MBIM_CID_REGISTER_STATE) {
         /* struct mbim_basic_connect_register_state (48B fixed) over the
-         * InformationBuffer; provider strings stay {0,0} (none advertised). */
+         * InformationBuffer. */
         struct mbim_basic_connect_register_state *r =
             (struct mbim_basic_connect_register_state *)&resp[48];
 
@@ -1436,21 +1451,29 @@ bool mbim_handlers_handle_command(const uint8_t *cmd,
             return true;
         }
 
-        /*
-         * QUERY response keeps the historical 44-byte InformationBuffer: the
-         * trailing registrationflag is intentionally left out (RouterOS
-         * accepts it that way), only the scalars + empty provider refs.
-         */
-        put_le32(&r->nwerror, 0);
-        put_le32(&r->registerstate, state->registered_home ? 3 : 1);
-        put_le32(&r->registermode, 1);
-        put_le32(&r->availabledataclasses, state->packet_attached ? 0x20 : 0);
-        put_le32(&r->currentcellularclass, 1);
-        put_le32(&r->registrationflag, 0);
-        put_le32(&resp[4], 48 + (uint32_t)sizeof(*r));
-        put_le32(&resp[44], (uint32_t)sizeof(*r));
-        *resp_len = 48 + (uint32_t)sizeof(*r);
-        return true;
+        {
+            /* QUERY: the same MBIM_REGISTRATION_STATE_INFO as the
+             * indication. DEREGISTERED (1) with no provider; HOME (3), or
+             * ROAMING (4) when the registered PLMN is not the home PLMN,
+             * with the registered PLMN and its operator as provider, so a
+             * host that opens the session while registered learns them. */
+            struct mbim_register_state_fields f = {
+                .registerstate = !state->registered ? 1 : state->roaming ? 4 : 3,
+                .availabledataclasses = state->packet_attached ? 0x20 : 0,
+                .registrationflag = 0,
+                .with_provider = state->registered,
+                .provider_id = state->oper.plmn,
+                .provider_name = state->oper.name,
+            };
+            uint32_t info_len;
+
+            if (!mbim_wire_build_register_state(&resp[48], MBIM_INFOBUF_CAP, &f, &info_len))
+                return false;
+            put_le32(&resp[4], 48 + info_len);
+            put_le32(&resp[44], info_len);
+            *resp_len = 48 + info_len;
+            return true;
+        }
     } else if (cid == MBIM_CID_PACKET_SERVICE) {
         /* struct mbim_basic_connect_packet_service (28B fixed). uplinkspeed /
          * downlinkspeed are 64-bit; written as low/high halves. */
@@ -1546,6 +1569,31 @@ bool mbim_handlers_handle_command(const uint8_t *cmd,
         put_le32(&resp[4], 48 + (uint32_t)sizeof(*rs));
         put_le32(&resp[44], (uint32_t)sizeof(*rs));
         *resp_len = 48 + (uint32_t)sizeof(*rs);
+        return true;
+    } else if (cid == MBIM_CID_DEVICE_SERVICE_SUBSCRIBE_LIST) {
+        /*
+         * MBIM_DEVICE_SERVICE_SUBSCRIBE_LIST (set only). The accepted list
+         * is echoed; a malformed one is INVALID_PARAMETERS and the previous
+         * list stays. Without a store (tests) the command is a no-op.
+         */
+        struct mbim_subscriptions *subs = actions ? actions->subscriptions : NULL;
+        uint32_t info_len = 0, status = MBIM_STATUS_SUCCESS;
+
+        if (cmd_type != 1) {
+            status = MBIM_STATUS_NO_DEVICE_SUPPORT;
+        } else if (subs) {
+            uint32_t avail = cmd_len - 48;
+
+            status = mbim_subscriptions_set(subs, &cmd[48],
+                                            ib_len < avail ? ib_len : avail);
+            if (status == MBIM_STATUS_SUCCESS)
+                info_len = mbim_subscriptions_build(subs, &resp[48], MBIM_INFOBUF_CAP);
+        }
+        LOG_DBG(MBIM, "DEVICE_SERVICE_SUBSCRIBE_LIST set -> status=%u", status);
+        put_le32(&resp[40], status);
+        put_le32(&resp[4], 48 + info_len);
+        put_le32(&resp[44], info_len);
+        *resp_len = 48 + info_len;
         return true;
     } else if (cid == MBIM_CID_DEVICE_SERVICES) {
         /*

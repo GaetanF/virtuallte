@@ -15,6 +15,7 @@
 #include "ue_nas_encode.h"
 #include "ue_nas_decode.h"   /* for NAS_EPD_*, NAS_MSG_* constants */
 
+#include <stdbool.h>
 #include <string.h>
 
 #include "../common/log.h"
@@ -85,7 +86,7 @@ static int bcd_validate_plmn(const uint8_t *plmn)
 /*
  * Validate entire SUCI buffer with context-aware BCD checks.
  */
-static int suci_validate_bcd(const uint8_t *suci, size_t suci_len)
+static int suci_validate_bcd(const uint8_t *suci, size_t suci_len, bool msin_odd)
 {
     size_t i;
 
@@ -96,9 +97,15 @@ static int suci_validate_bcd(const uint8_t *suci, size_t suci_len)
     if (bcd_validate_strict(suci[4], "routing-ind-1") < 0) return -1;
     if (bcd_validate_strict(suci[5], "routing-ind-2") < 0) return -1;
 
-    /* MSIN: bytes 8+ (strict digits, no filler in encoded output) */
+    /* MSIN: bytes 8+, digits; an odd-length MSIN ends with the 0xF end
+     * mark in the last high nibble (TS 24.501 9.11.3.4). */
     for (i = 8; i < suci_len; i++) {
-        if (bcd_validate_strict(suci[i], "MSIN") < 0) return -1;
+        uint8_t b = suci[i];
+        if (msin_odd && i + 1 == suci_len) {
+            if ((b & 0xF0) != 0xF0) return -1;
+            b &= 0x0F;
+        }
+        if (bcd_validate_strict(b, "MSIN") < 0) return -1;
     }
 
     LOG_DBG(NAS, "  SUCI BCD validation OK (plmn+routing+msin)");
@@ -106,67 +113,43 @@ static int suci_validate_bcd(const uint8_t *suci, size_t suci_len)
 }
 
 /*
- * Encode SUCI (5GS Mobile Identity for SUPI type IMSI, null scheme).
- *
- * TS 24.501 §9.11.3.4, Figure 9.11.3.4.1:
- *   Octet 1: SUPI format(3 bits) | Identity type(3 bits) = 0b000 | 0b0001
- *            Lower nibble of MCC digit 1 in bits 5-8
- *            → Actually: octet 1 = (MCC1 << 4) | (SUPI_format << 4 & 0x70) | type
- *
- * Simplified layout (from UERANSIM NasHelper::IE5gsMobileIdentity):
- *   Byte 0: Identity type=SUCI(1) | SUPI format=IMSI(0) → 0x01
- *            Actually bit layout: [spare:1][SUPI_fmt:3][odd/even:1][type:3]
- *            For SUCI: type=0b001, SUPI_fmt=0b000, odd/even depends on MSIN length
- *   Byte 1-2: MCC+MNC in BCD (same as EPS/LTE)
- *            Byte 1: MCC digit 2 | MCC digit 1
- *            Byte 2: MNC digit 3 | MCC digit 3
- *            Byte 3: MNC digit 2 | MNC digit 1
- *   Byte 3-4: Routing indicator BCD = 0x00 0x00 (not configured, digits only)
- *   Byte 5: Protection scheme id = 0x00 (null scheme)
- *   Byte 6: Home network public key identifier = 0x00
- *   Byte 7+: Scheme output = MSIN in BCD
- *
- * Wait, the actual format from 24.501 Figure 9.11.3.4.1:
- *   Octet 1: [MCC digit 2(4b) | MCC digit 1(4b)]  — but first we have the type
- *
- * Let me follow UERANSIM exactly. In UERANSIM (src/lib/nas/ie4.cpp,
- * IESuciMobileIdentity encode):
- *   Byte 0: (identity type & 0x07) | (SUPI format << 4)
- *           identity type = SUCI = 1
- *           SUPI format = IMSI = 0
- *           → 0x01
- *   Bytes 1-3: MCC/MNC BCD (standard 3GPP encoding)
- *     Byte 1: MCC2 << 4 | MCC1
- *     Byte 2: MNC3 << 4 | MCC3  (MNC3 = 0xF if 2-digit MNC)
- *     Byte 3: MNC2 << 4 | MNC1
- *   Bytes 4-5: Routing indicator BCD = 0x00 0x00 (not configured, must be valid BCD digits)
- *   Byte 6: Protection scheme = 0x00
- *   Byte 7: HN public key id = 0x00
- *   Bytes 8+: MSIN in BCD
+ * Encode SUCI (5GS Mobile Identity for SUPI type IMSI, null scheme),
+ * TS 24.501 9.11.3.4 (value part, as UERANSIM IESuciMobileIdentity):
+ *   Byte 0: spare | SUPI format = IMSI (000) | spare | type = SUCI (001)
+ *           -> 0x01 (a SUCI has no odd/even indicator)
+ *   Byte 1: MCC2 << 4 | MCC1
+ *   Byte 2: MNC3 << 4 | MCC3   (MNC3 = 0xF for a 2-digit MNC)
+ *   Byte 3: MNC2 << 4 | MNC1
+ *   Bytes 4-5: Routing indicator BCD = 0x00 0x00 (not configured, must be
+ *              valid BCD digits)
+ *   Byte 6: Protection scheme = 0x00 (null)
+ *   Byte 7: Home network public key identifier = 0x00
+ *   Bytes 8+: MSIN in BCD; an odd-length MSIN ends with the 0xF end mark
  */
 int ue_nas_encode_suci(uint8_t *buf, size_t buf_len,
                        const char *imsi,
-                       const char *mcc,
-                       const char *mnc)
+                       unsigned mnc_length)
 {
-    size_t imsi_len, mcc_len, mnc_len, msin_start, msin_len;
+    size_t imsi_len, msin_start, msin_len;
     size_t pos = 0;
     size_t i;
     int mcc1, mcc2, mcc3, mnc1, mnc2, mnc3;
+    const char *mcc, *mnc;
 
-    if (!buf || !imsi || !mcc || !mnc)
+    if (!buf || !imsi)
+        return -1;
+    if (mnc_length != 2 && mnc_length != 3)
         return -1;
 
+    /* The home network identifier is the IMSI's MCC and MNC; the MSIN is
+     * the rest (TS 23.003 2.2, 2.2B). */
     imsi_len = strlen(imsi);
-    mcc_len = strlen(mcc);
-    mnc_len = strlen(mnc);
-
-    if (mcc_len != 3 || (mnc_len != 2 && mnc_len != 3))
+    msin_start = 3 + mnc_length;
+    if (imsi_len <= msin_start || imsi_len > 15 ||
+        strspn(imsi, "0123456789") != imsi_len)
         return -1;
-    if (imsi_len < mcc_len + mnc_len)
-        return -1;
-
-    msin_start = mcc_len + mnc_len;
+    mcc = imsi;
+    mnc = imsi + 3;
     msin_len = imsi_len - msin_start;
 
     /* Need at least: 1 (type) + 3 (PLMN) + 2 (routing) + 1 (scheme) + 1 (keyid) + ceil(msin_len/2) */
@@ -181,7 +164,7 @@ int ue_nas_encode_suci(uint8_t *buf, size_t buf_len,
     mcc3 = digit_val(mcc[2]);
     mnc1 = digit_val(mnc[0]);
     mnc2 = digit_val(mnc[1]);
-    mnc3 = (mnc_len == 3) ? digit_val(mnc[2]) : -1;  /* 0xF filler */
+    mnc3 = (mnc_length == 3) ? digit_val(mnc[2]) : -1;  /* 0xF filler */
 
     /* Byte 0: identity type = SUCI(1), SUPI format = IMSI(0) */
     buf[pos++] = 0x01;
@@ -214,8 +197,9 @@ int ue_nas_encode_suci(uint8_t *buf, size_t buf_len,
         buf[pos++] = bcd_pack(d1, d2);
     }
 
-    /* SUCI BCD validation: ensure all nibbles are valid digits (0-9) */
-    if (suci_validate_bcd(buf, pos) < 0) {
+    /* SUCI BCD validation: digits everywhere, except the MNC3 filler and
+     * the MSIN end mark */
+    if (suci_validate_bcd(buf, pos, (msin_len & 1) != 0) < 0) {
         LOG_ERR(NAS, "SUCI BCD validation FAILED — encoding rejected");
         return -1;
     }
@@ -224,9 +208,8 @@ int ue_nas_encode_suci(uint8_t *buf, size_t buf_len,
                  "routing=%02x%02x scheme=0x%02x keyid=0x%02x msin_len=%zu",
             pos, buf[0], buf[1], buf[2], buf[3],
             buf[4], buf[5], buf[6], buf[7], msin_len);
-    LOG_DBG(NAS, "  PLMN digits: MCC=%c%c%c MNC=%c%c%s",
-            mcc[0], mcc[1], mcc[2], mnc[0], mnc[1],
-            (mnc_len == 3) ? "" : "(2-digit)");
+    LOG_DBG(NAS, "  home network identifier: MCC=%.3s MNC=%.*s",
+            mcc, (int)mnc_length, mnc);
     LOG_DBG(NAS, "  routing indicator: 0x%02x%02x (BCD: %c%c%c%c)",
             buf[4], buf[5],
             '0' + ((buf[4] >> 4) & 0xF), '0' + (buf[4] & 0xF),
@@ -242,7 +225,8 @@ int ue_nas_encode_suci(uint8_t *buf, size_t buf_len,
  * reg_type: 1=initial, 2=mobility update, 3=periodic update.
  * guti/guti_len: when non-NULL, the raw 5GS mobile identity value (a 5G-GUTI
  *                received in a prior Registration Accept) is replayed as the
- *                mobile identity. Otherwise a SUCI is built from imsi/mcc/mnc.
+ *                mobile identity. Otherwise a SUCI is built from imsi and
+ *                mnc_length (see ue_nas_encode_suci).
  *
  * UERANSIM anchor: register.cpp sendInitialRegistration/sendMobilityRegistration
  *   RegistrationRequest::onBuild order:
@@ -255,8 +239,7 @@ int ue_nas_encode_suci(uint8_t *buf, size_t buf_len,
  */
 int ue_nas_encode_registration_request(uint8_t *buf, size_t buf_len,
                                        const char *imsi,
-                                       const char *mcc,
-                                       const char *mnc,
+                                       unsigned mnc_length,
                                        uint8_t slice_sst,
                                        uint8_t reg_type,
                                        const uint8_t *guti,
@@ -280,7 +263,7 @@ int ue_nas_encode_registration_request(uint8_t *buf, size_t buf_len,
         mid = guti;
         mid_len = (int)guti_len;
     } else {
-        mid_len = ue_nas_encode_suci(suci_buf, sizeof(suci_buf), imsi, mcc, mnc);
+        mid_len = ue_nas_encode_suci(suci_buf, sizeof(suci_buf), imsi, mnc_length);
         if (mid_len < 0)
             return -1;
         mid = suci_buf;
@@ -570,8 +553,7 @@ int ue_nas_encode_security_mode_complete(uint8_t *buf, size_t buf_len,
  */
 int ue_nas_encode_identity_response(uint8_t *buf, size_t buf_len,
                                     const char *imsi,
-                                    const char *mcc,
-                                    const char *mnc)
+                                    unsigned mnc_length)
 {
     size_t pos = 0;
     uint8_t suci_buf[64];
@@ -580,7 +562,7 @@ int ue_nas_encode_identity_response(uint8_t *buf, size_t buf_len,
     if (!buf || buf_len < 16)
         return -1;
 
-    suci_len = ue_nas_encode_suci(suci_buf, sizeof(suci_buf), imsi, mcc, mnc);
+    suci_len = ue_nas_encode_suci(suci_buf, sizeof(suci_buf), imsi, mnc_length);
     if (suci_len < 0)
         return -1;
 

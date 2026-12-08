@@ -23,7 +23,14 @@ enum at_reg {
     AT_REG_HOME = 1,
     AT_REG_SEARCHING = 2,
     AT_REG_DENIED = 3,
+    AT_REG_ROAMING = 5,       /* registered on a PLMN other than the home PLMN */
 };
+
+/* Registered, on the home PLMN or roaming. */
+static inline bool at_reg_registered(enum at_reg r)
+{
+    return r == AT_REG_HOME || r == AT_REG_ROAMING;
+}
 
 enum at_data_state { AT_DATA_INACTIVE, AT_DATA_ACTIVATING, AT_DATA_ACTIVE, AT_DATA_DEACTIVATING };
 
@@ -35,7 +42,7 @@ struct at_modem_view {
     enum at_data_state data_state;
     uint32_t data_attempt;
     char data_apn[64];
-    char plmn[16];
+    char plmn[16];            /* registered PLMN; empty when not registered */
     char oper_long[64];
     char manufacturer[64], model[64], firmware[64];
     char imei[32], imsi[32], iccid[40];

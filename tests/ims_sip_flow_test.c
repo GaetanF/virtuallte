@@ -8,10 +8,13 @@
  */
 
 #include <errno.h>
+#include <unistd.h>
 
 #include "sip_test_peer.h"
 
+#include "../src/common/log.h"
 #include "../src/ims_service/ims_digest.h"
+#include "../src/ims_service/ims_service_internal.h"
 #include "../src/runtime/ue_instance_config.h"
 #include "../src/ue_engine/ue_nas_security.h"
 
@@ -190,6 +193,8 @@ int main(void)
     int cseq;
 
     assert(ue_instance_config_set_defaults(&cfg) == 0);
+    /* No subscriber number anywhere: SMS never needs one. */
+    assert(!cfg.sim.msisdn[0] && !cfg.ims.impu[0]);
     snprintf(cfg.sim.key, sizeof(cfg.sim.key), "%s", K_HEX);
     snprintf(cfg.sim.opc, sizeof(cfg.sim.opc), "%s", OPC_HEX);
     snprintf(cfg.sim.amf, sizeof(cfg.sim.amf), "%s", "8000");
@@ -240,16 +245,19 @@ int main(void)
     assert(sip_hdr(m.text, "Authorization", v, sizeof(v)) == 0);
     assert(strstr(v, "nc=00000002"));
     check_digest(v, nonce, IMPI, REALM, "sip:ims.mnc001.mcc208.3gppnetwork.org");
+    /* The refresh's P-Associated-URI replaces the learned identities: the
+     * temporary IMPU listed first is skipped, a display name is dropped. */
     peer_respond(&peer, &m, 200, "OK",
                  "Contact: <sip:208010123456789@10.60.0.2:5062>;expires=3600\r\n"
                  "Service-Route: <sip:orig@scscf.ims.test:6060;lr>\r\n"
-                 "P-Associated-URI: <sip:+33600000001@ims.test>\r\n",
+                 "P-Associated-URI: <sip:208010123456789@ims.mnc001.mcc208.3gppnetwork.org>, "
+                 "\"Alice\" <tel:+33600000001>;x=1\r\n",
                  NULL, NULL, 0);
     nanosleep(&(struct timespec){0, 200 * 1000 * 1000}, NULL);
     assert(ims_service_registered(svc));
 
     /* 6. MO SMS: no SCA, no PSI -> recipient at the home realm. Route from
-     *    Service-Route, From = asserted public identity. */
+     *    Service-Route, From = the identity learned from P-Associated-URI. */
     {
         /* [SCA-len=0] SUBMIT: 01 MR=00 DA-len=0b 91 (+33611223344) PID DCS UDL "hi" */
         static const uint8_t pdu[] = {0x00, 0x01, 0x00, 0x0b, 0x91, 0x33, 0x16,
@@ -267,7 +275,7 @@ int main(void)
         assert(sip_hdr(m.text, "Route", v, sizeof(v)) == 0);
         assert(strstr(v, "sip:orig@scscf.ims.test:6060;lr"));
         assert(sip_hdr(m.text, "From", v, sizeof(v)) == 0);
-        assert(strstr(v, "sip:+33600000001@ims.test"));
+        assert(strstr(v, "<tel:+33600000001>") && !strstr(v, "208010123456789"));
         assert(sip_hdr(m.text, "Content-Type", v, sizeof(v)) == 0);
         assert(!strcmp(v, "application/vnd.3gpp.sms"));
         body = sip_body(&m, &blen);
@@ -334,6 +342,8 @@ int main(void)
             assert(peer_wait(&peer, "SIP/2.0 200", 2000, &m) == 0);
             assert(peer_wait(&peer, "MESSAGE sip:ipsmgw@ims.test", 2000, &m) == 0);
             assert(sip_hdr(m.text, "Route", v, sizeof(v)) == 0);
+            assert(sip_hdr(m.text, "From", v, sizeof(v)) == 0);
+            assert(strstr(v, "<tel:+33600000001>"));
             body = sip_body(&m, &blen);
             assert(blen == 6 && body[0] == 0x02 && body[1] == 0x07);
             peer_respond(&peer, &m, 200, "OK", NULL, NULL, NULL, 0);
@@ -416,6 +426,153 @@ int main(void)
     }
     assert(!ims_service_registered(svc));
     ims_service_destroy(svc);
+
+    /* 9. A 200 OK without P-Associated-URI: no identity for MO requests.
+     *    MO SMS is refused at once, never sent with the temporary IMPU; MT
+     *    SMS is delivered and answered. */
+    {
+        static const uint8_t pdu[] = {0x00, 0x01, 0x00, 0x0b, 0x91, 0x33, 0x16,
+                                      0x21, 0x32, 0x43, 0xf4, 0x00, 0x00, 0x02,
+                                      0xe8, 0x34};
+        static const uint8_t rpdata[] = {
+            0x01, 0x0a, 0x07, 0x91, 0x33, 0x06, 0x00, 0x00, 0x10, 0xf0, 0x00,
+            0x0e, 0x04, 0x0b, 0x91, 0x33, 0x16, 0x21, 0x43, 0xf4, 0x00, 0x00,
+            0x62, 0x10, 0x21, 0x03 };
+        uint8_t rp[16];
+        size_t rpl;
+        uint32_t ref = 0;
+
+        assert(ims_service_init(&svc, &cfg) == 0);
+        peer_init(&peer, svc);
+        ims_service_set_sms_downlink_callback(svc, sms_dl, &mt);
+        peer_activate(&peer);
+        assert(peer_wait(&peer, "REGISTER ", 3000, &m) == 0);
+        peer_respond(&peer, &m, 200, "OK",
+                     "Contact: <sip:208010123456789@10.60.0.2:5062>;expires=3600\r\n"
+                     "Service-Route: <sip:orig@scscf.ims.test:6060;lr>\r\n",
+                     NULL, NULL, 0);
+        assert(wait_until(is_registered, svc, 2000) == 0);
+        assert(ims_service_submit_sms(svc, pdu, sizeof(pdu), &ref) == -EACCES);
+        assert(peer_wait(&peer, "MESSAGE sip:+33611223344", 300, &m) != 0);
+
+        mt_round(&peer, rpdata, sizeof(rpdata), "noid1", rp, &rpl);
+        assert(rpl == 6 && rp[0] == 0x02 && rp[1] == 0x0a);
+        pthread_mutex_lock(&mt.lock);
+        assert(mt.count == 3 && mt.pdu[mt.len - 1] == 0x03);
+        pthread_mutex_unlock(&mt.lock);
+        ims_service_destroy(svc);
+    }
+
+    /* 10. A P-Associated-URI header of 1.4 kB (a long quoted display name,
+     *     the received message near the IMS_IP_PACKET_MAX bound) is read
+     *     whole: its URI is the identity of MO requests. */
+    {
+        static const uint8_t pdu[] = {0x00, 0x01, 0x00, 0x0b, 0x91, 0x33, 0x16,
+                                      0x21, 0x32, 0x43, 0xf4, 0x00, 0x00, 0x02,
+                                      0xe8, 0x34};
+        char hdrs[3200];
+        size_t n;
+        uint32_t ref = 0;
+
+        n = (size_t)snprintf(hdrs, sizeof(hdrs),
+                             "Contact: <sip:208010123456789@10.60.0.2:5062>;expires=3600\r\n"
+                             "Service-Route: <sip:orig@scscf.ims.test:6060;lr>\r\n"
+                             "P-Associated-URI: \"");
+        memset(hdrs + n, 'x', 1400);
+        n += 1400;
+        snprintf(hdrs + n, sizeof(hdrs) - n,
+                 "\" <sip:long@ims.test>\r\nP-Associated-URI: <tel:+33600000003>\r\n");
+        assert(ims_service_init(&svc, &cfg) == 0);
+        peer_init(&peer, svc);
+        peer_activate(&peer);
+        assert(peer_wait(&peer, "REGISTER ", 3000, &m) == 0);
+        peer_respond(&peer, &m, 200, "OK", hdrs, NULL, NULL, 0);
+        assert(wait_until(is_registered, svc, 2000) == 0);
+        assert(ims_service_submit_sms(svc, pdu, sizeof(pdu), &ref) == 0);
+        assert(peer_wait(&peer, "MESSAGE sip:+33611223344", 3000, &m) == 0);
+        assert(sip_hdr(m.text, "From", v, sizeof(v)) == 0);
+        assert(strstr(v, "<sip:long@ims.test>"));
+        ims_service_destroy(svc);
+    }
+    /* 11. The receive path takes one IPv4/UDP datagram of at most
+     *     IMS_IP_PACKET_MAX bytes, with no reassembly: an oversize datagram
+     *     and a fragment are dropped, with one warning (size and header
+     *     fields, never the payload) however many follow within the rate
+     *     limit; a SIP datagram is still accepted. */
+    {
+        static uint8_t body[2100], big[2200];
+        uint8_t small[300];
+        char log[4096];
+        FILE *f;
+        int saved, n, big_n, small_n;
+        size_t got;
+        const char *w;
+
+        memset(body, 'S', sizeof(body));
+        log_init();                         /* default levels: warnings shown */
+        assert(ims_service_init(&svc, &cfg) == 0);
+        peer_init(&peer, svc);
+        big_n = ims_ip_build_udp_ipv4(big, sizeof(big), peer.pcscf_ip, peer.ue_ip, 5060,
+                                      5062, body, sizeof(body));
+        assert(big_n == 2128 && big_n > IMS_IP_PACKET_MAX);
+        small_n = ims_ip_build_udp_ipv4(small, sizeof(small), peer.pcscf_ip, peer.ue_ip,
+                                        5060, 5062, body, 100);
+        assert(small_n > 0);
+
+        f = tmpfile();
+        assert(f);
+        fflush(stderr);
+        saved = dup(2);
+        assert(saved >= 0 && dup2(fileno(f), 2) >= 0);
+        for (n = 0; n < 3; n++)
+            assert(ims_service_receive_ip(svc, 2, big, (size_t)big_n) == -1);
+        small[6] = 0x20;                    /* More Fragments, offset 0 */
+        small[7] = 0;
+        assert(ims_service_receive_ip(svc, 2, small, (size_t)small_n) == -1);
+        small[6] = 0x00;
+        small[7] = 0x40;                    /* last fragment, offset 512 */
+        assert(ims_service_receive_ip(svc, 2, small, (size_t)small_n) == -1);
+        small[6] = 0x40;                    /* DF only: not a fragment */
+        small[7] = 0;
+        assert(ims_service_receive_ip(svc, 2, small, (size_t)small_n) == 0);
+        fflush(stderr);
+        assert(dup2(saved, 2) >= 0);
+        close(saved);
+        rewind(f);
+        got = fread(log, 1, sizeof(log) - 1, f);
+        log[got] = '\0';
+        fclose(f);
+
+        /* Oversize: one line with the size; the two repeats and both
+         * fragments fall within the rate limit and are not logged. */
+        w = strstr(log, "IMS rx datagram dropped: oversize (");
+        assert(w);
+        assert(strstr(w, "(2128 bytes, limit 2048"));
+        assert(!strstr(w + 1, "IMS rx datagram dropped"));
+        assert(!strstr(log, "SSSS"));
+        ims_service_destroy(svc);
+
+        /* A fragment alone is reported with its flags and offset. */
+        assert(ims_service_init(&svc, &cfg) == 0);
+        f = tmpfile();
+        assert(f);
+        fflush(stderr);
+        saved = dup(2);
+        assert(saved >= 0 && dup2(fileno(f), 2) >= 0);
+        small[6] = 0x20 | 0x40;
+        small[7] = 0x0a;
+        assert(ims_service_receive_ip(svc, 2, small, (size_t)small_n) == -1);
+        fflush(stderr);
+        assert(dup2(saved, 2) >= 0);
+        close(saved);
+        rewind(f);
+        got = fread(log, 1, sizeof(log) - 1, f);
+        log[got] = '\0';
+        fclose(f);
+        assert(strstr(log, "IMS rx datagram dropped: fragmented (128 bytes"));
+        assert(strstr(log, "MF, DF, frag offset 80, proto 17"));
+        ims_service_destroy(svc);
+    }
     printf("ims_sip_flow_test: OK\n");
     return 0;
 }

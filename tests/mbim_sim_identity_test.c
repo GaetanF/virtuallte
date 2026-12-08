@@ -1,0 +1,242 @@
+/* MBIM HOME_PROVIDER from the configured SIM identity. */
+#include "../src/mbim_frontend/mbim_handlers.h"
+#include "../src/mbim_frontend/mbim_protocol.h"
+#include "../src/mbim_frontend/mbim_subscriptions.h"
+#include "../src/modem_state/modem_state.h"
+
+#include <assert.h>
+#include <stdio.h>
+#include <string.h>
+
+static uint32_t rd32(const uint8_t *p)
+{
+    return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 |
+           (uint32_t)p[3] << 24;
+}
+
+static void wr32(uint8_t *p, uint32_t v)
+{
+    p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8);
+    p[2] = (uint8_t)(v >> 16); p[3] = (uint8_t)(v >> 24);
+}
+
+static uint8_t resp[8192];
+static uint32_t rlen;
+
+/* Run one basic-connect command; returns the status. */
+static uint32_t run(struct modem_state *st, uint32_t cid, uint32_t type,
+                    const uint8_t *ib, uint32_t ib_len)
+{
+    uint8_t cmd[128] = {0};
+    struct mbim_handler_actions a = {0};
+
+    wr32(cmd, MBIM_COMMAND_MSG);
+    wr32(cmd + 4, 48 + ib_len);
+    wr32(cmd + 8, 9);
+    wr32(cmd + 12, 1);
+    memcpy(cmd + 20, UUID_BASIC_CONNECT, 16);
+    wr32(cmd + 36, cid);
+    wr32(cmd + 40, type);
+    wr32(cmd + 44, ib_len);
+    if (ib_len)
+        memcpy(cmd + 48, ib, ib_len);
+    assert(mbim_handlers_handle_command(cmd, 48 + ib_len, st, &a, resp, &rlen, NULL, NULL));
+    assert(rd32(resp) == MBIM_COMMAND_DONE && rd32(resp + 4) == rlen);
+    assert(rd32(resp + 8) == 9 && rd32(resp + 36) == cid);
+    assert(rd32(resp + 44) == rlen - 48);
+    return rd32(resp + 40);
+}
+
+/* Decode the UTF-16LE string {off,size} of the InformationBuffer (resp+48). */
+static void ib_str(uint32_t off_field, char *out, size_t cap)
+{
+    uint32_t off = rd32(resp + 48 + off_field), sz = rd32(resp + 48 + off_field + 4);
+    size_t i;
+
+    assert(sz % 2 == 0 && sz / 2 < cap);
+    if (sz)
+        assert(off >= 32 && off % 4 == 0 && 48 + off + sz <= rlen);
+    for (i = 0; i < sz / 2; i++) {
+        assert(resp[48 + off + 2 * i + 1] == 0);
+        out[i] = (char)resp[48 + off + 2 * i];
+    }
+    out[i] = 0;
+}
+
+int main(void)
+{
+    struct modem_state st;
+    uint8_t set[4] = {0};
+    char s[32];
+
+    modem_state_init_defaults(&st);
+    st.sim_ready = true;
+    snprintf(st.identity.hplmn, sizeof(st.identity.hplmn), "20890");
+
+    assert(run(&st, MBIM_CID_HOME_PROVIDER, 0, NULL, 0) == MBIM_STATUS_SUCCESS);
+    assert(rlen == 48 + 32 + 12);        /* 32 fixed + "20890" padded to 12 */
+    assert(rd32(resp + 48 + 4) == 10 && rd32(resp + 48) == 32);
+    ib_str(0, s, sizeof(s));
+    assert(strcmp(s, "20890") == 0);
+    assert(rd32(resp + 48 + 8) == 1);    /* ProviderState HOME */
+    assert(rd32(resp + 48 + 12) == 0 && rd32(resp + 48 + 16) == 0); /* name empty */
+    assert(rd32(resp + 48 + 20) == 1);   /* CellularClass GSM */
+    assert(rd32(resp + 48 + 24) == 99);  /* Rssi */
+    assert(rd32(resp + 48 + 28) == 99);  /* ErrorRate */
+
+    /* The visited network is never the provider. */
+    snprintf(st.oper.plmn, sizeof(st.oper.plmn), "20892");
+    assert(run(&st, MBIM_CID_HOME_PROVIDER, 0, NULL, 0) == MBIM_STATUS_SUCCESS);
+    ib_str(0, s, sizeof(s));
+    assert(strcmp(s, "20890") == 0);
+
+    /* Neither the radio state nor the registration changes the answer. */
+    st.radio_sw_on = false;
+    st.registered = false;
+    assert(run(&st, MBIM_CID_HOME_PROVIDER, 0, NULL, 0) == MBIM_STATUS_SUCCESS);
+    ib_str(0, s, sizeof(s));
+    assert(strcmp(s, "20890") == 0);
+    st.radio_sw_on = true;
+    st.registered = true;
+    assert(run(&st, MBIM_CID_HOME_PROVIDER, 0, NULL, 0) == MBIM_STATUS_SUCCESS);
+    ib_str(0, s, sizeof(s));
+    assert(strcmp(s, "20890") == 0);
+
+    /* Roaming does not change the home provider either. */
+    st.roaming = true;
+    assert(run(&st, MBIM_CID_HOME_PROVIDER, 0, NULL, 0) == MBIM_STATUS_SUCCESS);
+    ib_str(0, s, sizeof(s));
+    assert(strcmp(s, "20890") == 0);
+    assert(rd32(resp + 48 + 8) == 1);    /* ProviderState HOME */
+    st.roaming = false;
+
+    /* REGISTER_STATE: HOME (3) when the registered PLMN is the home PLMN,
+     * ROAMING (4) otherwise, DEREGISTERED (1) when not registered. */
+    st.registered = true;
+    assert(run(&st, MBIM_CID_REGISTER_STATE, 0, NULL, 0) == MBIM_STATUS_SUCCESS);
+    assert(rd32(resp + 48 + 4) == 3);
+    st.roaming = true;
+    assert(run(&st, MBIM_CID_REGISTER_STATE, 0, NULL, 0) == MBIM_STATUS_SUCCESS);
+    assert(rd32(resp + 48 + 4) == 4);
+    st.registered = false;
+    st.roaming = false;
+    assert(run(&st, MBIM_CID_REGISTER_STATE, 0, NULL, 0) == MBIM_STATUS_SUCCESS);
+    assert(rd32(resp + 48 + 4) == 1);
+    /* Not registered: the 48-byte fixed part only, no provider. */
+    assert(rlen == 48 + 48);
+    assert(rd32(resp + 48 + 20) == 0 && rd32(resp + 48 + 24) == 0);
+    assert(rd32(resp + 48 + 28) == 0 && rd32(resp + 48 + 32) == 0);
+    /* Registered: the same fixed part, plus the registered PLMN and its
+     * operator as ProviderId/ProviderName, as in the indication. */
+    st.registered = true;
+    st.packet_attached = true;
+    snprintf(st.oper.name, sizeof(st.oper.name), "Visited");
+    assert(run(&st, MBIM_CID_REGISTER_STATE, 0, NULL, 0) == MBIM_STATUS_SUCCESS);
+    assert(rlen == 48 + 76);
+    assert(rd32(resp + 48) == 0 && rd32(resp + 48 + 4) == 3);
+    assert(rd32(resp + 48 + 8) == 1 && rd32(resp + 48 + 12) == 0x20);
+    assert(rd32(resp + 48 + 16) == 1);
+    assert(rd32(resp + 48 + 36) == 0 && rd32(resp + 48 + 40) == 0); /* roaming text */
+    assert(rd32(resp + 48 + 44) == 0);                               /* registrationflag */
+    ib_str(20, s, sizeof(s));
+    assert(strcmp(s, "20892") == 0);
+    ib_str(28, s, sizeof(s));
+    assert(strcmp(s, "Visited") == 0);
+    st.packet_attached = false;
+
+    /* A 3-digit MNC: ProviderId has 6 digits. */
+    snprintf(st.identity.hplmn, sizeof(st.identity.hplmn), "310410");
+    assert(run(&st, MBIM_CID_HOME_PROVIDER, 0, NULL, 0) == MBIM_STATUS_SUCCESS);
+    assert(rd32(resp + 48 + 4) == 12);
+    ib_str(0, s, sizeof(s));
+    assert(strcmp(s, "310410") == 0);
+    snprintf(st.identity.hplmn, sizeof(st.identity.hplmn), "20890");
+
+    /* Not configured: FAILURE, empty buffer. */
+    st.identity.hplmn[0] = 0;
+    assert(run(&st, MBIM_CID_HOME_PROVIDER, 0, NULL, 0) == MBIM_STATUS_FAILURE);
+    assert(rlen == 48);
+
+    /* Set is not supported. */
+    snprintf(st.identity.hplmn, sizeof(st.identity.hplmn), "20890");
+    assert(run(&st, MBIM_CID_HOME_PROVIDER, 1, set, sizeof(set)) == MBIM_STATUS_NO_DEVICE_SUPPORT);
+    assert(rlen == 48);
+
+    /* No SIM. */
+    st.sim_ready = false;
+    assert(run(&st, MBIM_CID_HOME_PROVIDER, 0, NULL, 0) == MBIM_STATUS_SIM_NOT_INSERTED);
+    assert(rlen == 48);
+
+    /* SUBSCRIBER_READY_STATUS: MSISDN in TelephoneNumbersRefList. */
+    st.sim_ready = true;
+    snprintf(st.identity.imsi, sizeof(st.identity.imsi), "208900000000001");
+    snprintf(st.identity.iccid, sizeof(st.identity.iccid), "8933000000000000001");
+    st.identity.msisdn[0] = 0;
+    assert(run(&st, MBIM_CID_SUBSCRIBER_READY_STATUS, 0, NULL, 0) == MBIM_STATUS_SUCCESS);
+    assert(rd32(resp + 48 + 24) == 0);
+    assert(rd32(resp + 48 + 4) == 32);   /* IMSI right after 32 fixed bytes */
+    /* Byte-identical legacy layout: IMSI 15 chars -> 32 bytes, ICCID 19 -> 40. */
+    assert(rlen == 48 + 32 + 32 + 40);
+    assert(rd32(resp + 48 + 12) == 32 + 32);   /* ICCID offset */
+    assert(rd32(resp + 48 + 16) == 38);
+    ib_str(4, s, sizeof(s));
+    assert(strcmp(s, "208900000000001") == 0);
+    ib_str(12, s, sizeof(s));
+    assert(strcmp(s, "8933000000000000001") == 0);
+
+    snprintf(st.identity.msisdn, sizeof(st.identity.msisdn), "+33612345678");
+    assert(run(&st, MBIM_CID_SUBSCRIBER_READY_STATUS, 0, NULL, 0) == MBIM_STATUS_SUCCESS);
+    assert(rd32(resp + 48 + 24) == 1);
+    assert(rd32(resp + 48 + 4) == 36);   /* strings after the 1-entry ref list */
+    ib_str(4, s, sizeof(s));
+    assert(strcmp(s, "208900000000001") == 0);
+    ib_str(12, s, sizeof(s));
+    assert(strcmp(s, "8933000000000000001") == 0);
+    assert(rd32(resp + 48 + 32) == 24 && "ref list size is 12 chars UTF-16");
+    ib_str(28, s, sizeof(s));
+    assert(strcmp(s, "+33612345678") == 0);
+    assert(rd32(resp + 48 + 28) == 36 + 32 + 40);   /* exact MSISDN offset (108) */
+    assert(rlen == 48 + 36 + 32 + 40 + 24);
+
+    st.sim_ready = false;
+    assert(run(&st, MBIM_CID_SUBSCRIBER_READY_STATUS, 0, NULL, 0) == MBIM_STATUS_SUCCESS);
+    assert(rd32(resp + 48 + 24) == 0);
+    assert(rlen == 48 + 32);
+
+    /* DEVICE_SERVICE_SUBSCRIBE_LIST (CID 19) through the handler. */
+    {
+        struct mbim_subscriptions subs;
+        struct mbim_handler_actions a = {0};
+        uint8_t cmd[128] = {0}, *ib = cmd + 48;
+
+        a.subscriptions = &subs;
+        mbim_subscriptions_reset(&subs);
+        wr32(ib, 1);                       /* one element */
+        wr32(ib + 4, 12);
+        wr32(ib + 8, 24);
+        memcpy(ib + 12, UUID_BASIC_CONNECT, 16);
+        wr32(ib + 28, 1);
+        wr32(ib + 32, MBIM_CID_SUBSCRIBER_READY_STATUS);
+        wr32(cmd, MBIM_COMMAND_MSG);
+        wr32(cmd + 4, 48 + 36);
+        wr32(cmd + 8, 9);
+        wr32(cmd + 12, 1);
+        memcpy(cmd + 20, UUID_BASIC_CONNECT, 16);
+        wr32(cmd + 36, MBIM_CID_DEVICE_SERVICE_SUBSCRIBE_LIST);
+        wr32(cmd + 40, 1);
+        wr32(cmd + 44, 36);
+        assert(mbim_handlers_handle_command(cmd, 48 + 36, &st, &a, resp, &rlen, NULL, NULL));
+        assert(rd32(resp + 40) == MBIM_STATUS_SUCCESS);
+        assert(rlen == 48 + 36 && !memcmp(resp + 48, ib, 36));
+        assert(mbim_subscriptions_allows(&subs, UUID_BASIC_CONNECT, 2));
+        assert(!mbim_subscriptions_allows(&subs, UUID_BASIC_CONNECT, 3));
+
+        wr32(ib, 7);                       /* malformed */
+        assert(mbim_handlers_handle_command(cmd, 48 + 36, &st, &a, resp, &rlen, NULL, NULL));
+        assert(rd32(resp + 40) == MBIM_STATUS_INVALID_PARAMETERS && rlen == 48);
+        assert(!mbim_subscriptions_allows(&subs, UUID_BASIC_CONNECT, 3));
+    }
+
+    printf("mbim_sim_identity_test: OK\n");
+    return 0;
+}

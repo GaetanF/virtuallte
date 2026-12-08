@@ -10,6 +10,8 @@ enum ue_mm_state {
     UE_MM_DEREGISTERED,
     UE_MM_SEARCHING,
     UE_MM_REGISTERING,
+    /* 5GMM-REGISTERED, on the home PLMN or not: the snapshot's roaming
+     * tells which. */
     UE_MM_REGISTERED_HOME,
 };
 
@@ -120,13 +122,19 @@ struct ue_engine_snapshot {
     char imei[32];
     char imsi[32];
     char iccid[40];
+    char hplmn[8];
+    char msisdn[24];
     char manufacturer[64];
     char model[64];
     char firmware[64];
     char serial[64];
 
-    char plmn[16];
+    /* The PLMN the UE is registered on and its operator name; empty while
+     * not registered. roaming: registered on a PLMN other than the home
+     * PLMN (hplmn). */
+    char registered_plmn[16];
     char operator_name[64];
+    bool roaming;
 
     struct ue_engine_runtime_ip ip;
 };

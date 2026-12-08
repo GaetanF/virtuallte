@@ -2,7 +2,10 @@
 #define UE_INSTANCE_CONFIG_H
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
+
+#include "ue_plmn.h"
 
 struct ue_device_identity {
     char imei[32];
@@ -12,16 +15,30 @@ struct ue_device_identity {
     char serial[64];
 };
 
+/*
+ * The subscriber's nominal identity is imsi plus mnc_length, the number of
+ * MNC digits inside the IMSI (2 or 3, as USIM EF_AD): the home PLMN is
+ * computed from them (ue_sim_home_plmn) and never configured or taken from
+ * [network]. A file that sets imsi must set mnc_length too; the [sim] key
+ * "hplmn" is accepted only as an equivalent spelling (5 or 6 digits, the
+ * IMSI prefix, mnc_length = its length - 3) and is not stored.
+ */
 struct ue_sim_profile {
     bool sim_present;
-    char imsi[32];
+    char imsi[32];   /* digits only, MCC + MNC + MSIN, at most 15 (TS 23.003 2.2) */
     char iccid[40];
+    uint8_t mnc_length; /* 2 or 3; 0 = unknown, refused by validation */
+    char msisdn[24]; /* optional, [+]digits (max 20); empty = unset */
     char key[64];
     char opc[64];
     char amf[16];
 };
 
 struct ue_network_profile {
+    /* The serving PLMN: the network the UE selects and attaches through (the
+     * lab gNB's PLMN; the UE decodes no system information). It names the
+     * serving network in 5G-AKA and the PLMN the UE reports once registered;
+     * it is never the SIM's home PLMN. MCC 3 digits, MNC 2 or 3 digits. */
     char mcc[8];
     char mnc[8];
     char dnn[64];
@@ -147,7 +164,27 @@ struct ue_instance_config {
 };
 
 int ue_instance_config_set_defaults(struct ue_instance_config *cfg);
-int ue_instance_config_load_file(struct ue_instance_config *cfg, const char *path);
+/*
+ * Applies the file over cfg. On failure returns < 0 and, when err is not
+ * NULL, writes a one-line reason into err (always NUL-terminated).
+ */
+int ue_instance_config_load_file(struct ue_instance_config *cfg, const char *path,
+                                 char *err, size_t err_cap);
+/*
+ * 0 if the SIM identity is coherent, else -1 with a reason in err (may be
+ * NULL). With a SIM, or with an IMSI configured: imsi is 3 MCC digits, then
+ * mnc_length (2 or 3) MNC digits, then at least one MSIN digit, digits only
+ * and at most 15. msisdn, when set, is [+] then 1 to 20 digits.
+ */
+int ue_sim_validate_identity(const struct ue_sim_profile *sim, char *err,
+                             size_t err_cap);
+/*
+ * The SIM's home PLMN, derived from imsi and mnc_length only: MCC =
+ * imsi[0..3), MNC = the next mnc_length digits. 0 on success;
+ * -1 without a SIM or when the identity is not coherent (out is then
+ * zeroed). The serving network ([network] mcc/mnc) is never consulted.
+ */
+int ue_sim_home_plmn(const struct ue_sim_profile *sim, struct ue_plmn *out);
 int ue_instance_config_validate(const struct ue_instance_config *cfg);
 int ue_instance_config_finalize(struct ue_instance_config *cfg,
                                 unsigned int ue_id,

@@ -521,6 +521,8 @@ int ims_call_dial(struct ims_call_mgr *mgr, uint32_t id, const char *number)
         return -EINVAL;
     if (!mgr->registered || !ims_sip_engine_ready(mgr->eng))
         return -EAGAIN;
+    if (!mgr->from[0])
+        return -EACCES;                 /* no identity to call from */
     if (ims_call_live_count(mgr) > 0)
         return -EBUSY;
     if (ims_call_target_uri(number, mgr->realm, target, sizeof(target)) != 0)

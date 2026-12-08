@@ -11,6 +11,7 @@
 #include <strings.h>
 #include <time.h>
 
+#include "at_redact.h"
 #include "sms_codec.h"
 #include "../common/log.h"
 #include "../common/sms_address.h"
@@ -229,6 +230,26 @@ static const char *cme_text(int e)
     }
 }
 
+/* The information text of the line, on one log line. The port's byte dump is
+ * gone (it carried the echo of a PIN): this is what the host is answered. */
+static void log_response(const struct at_engine *at)
+{
+    char t[256];
+    size_t k = 0;
+
+    if (log_get_domain_level(LOG_DOM_ACM) < LOG_LVL_DEBUG)
+        return;
+    for (size_t i = 0; i < at->resp_len && k + 1 < sizeof(t); i++) {
+        char c = at->resp[i];
+
+        if (c == '\r')
+            continue;
+        t[k++] = c == '\n' ? '|' : c;
+    }
+    t[k] = '\0';
+    LOG_DBG(ACM, "AT response: %s", t);
+}
+
 /* Information text of the line, then its final result code. */
 static void finish(struct at_engine *at, enum res r)
 {
@@ -237,6 +258,7 @@ static void finish(struct at_engine *at, enum res r)
     int num = 0;
 
     if (at->resp_len) {
+        log_response(at);
         if (at->verbose)
             out_str(at, "\r\n");
         out_put(at, at->resp, at->resp_len);
@@ -267,6 +289,7 @@ static void finish(struct at_engine *at, enum res r)
     default:
         return;
     }
+    LOG_DBG(ACM, "AT result: %s", word);
     if (at->quiet)
         return;
     if (word[0] == '+') {
@@ -613,7 +636,7 @@ static enum res cmd_cops(struct at_engine *at, enum variant var, const struct ar
     view(at, &v);
     switch (var) {
     case V_TEST:
-        if (v.reg == AT_REG_HOME) {
+        if (at_reg_registered(v.reg)) {
             char l[64], s[64];
             oper_name(at, &v, 0, l, sizeof(l));
             oper_name(at, &v, 1, s, sizeof(s));
@@ -623,7 +646,7 @@ static enum res cmd_cops(struct at_engine *at, enum variant var, const struct ar
         }
         return R_OK;
     case V_READ:
-        if (v.reg == AT_REG_HOME) {
+        if (at_reg_registered(v.reg)) {
             oper_name(at, &v, at->cops_format, name, sizeof(name));
             info(at, "+COPS: 0,%d,\"%s\",%d", at->cops_format, name, COPS_ACT);
         } else {
@@ -676,7 +699,7 @@ static void reg_fields(int which, int n, const struct at_modem_view *v, char *ou
 {
     int stat = reg_stat(which, v);
 
-    if (which == REG_5GS && n == 2 && (stat == AT_REG_HOME))
+    if (which == REG_5GS && n == 2 && at_reg_registered((enum at_reg)stat))
         snprintf(out, cap, "%d,,,%d", stat, COPS_ACT);
     else
         snprintf(out, cap, "%d", stat);
@@ -1148,6 +1171,7 @@ static enum res send_sms_body(struct at_engine *at)
     switch (rc) {
     case 0: break;
     case -EAGAIN: return cms(at, 331);
+    case -EACCES: return cms(at, 302);     /* no IMS identity to send from */
     case -ENODEV: return cms(at, 303);
     case -EINVAL:
     case -EMSGSIZE: return cms(at, 304);
@@ -1185,6 +1209,8 @@ static enum res cmd_dial(struct at_engine *at, const char *s)
     number[k] = '\0';
     if (!k)
         return R_ERROR;
+    if (at_dial_secret_mmi(number))
+        return cme(at, 4);          /* a PIN/PUK/password string is not a call */
     if (!voice)
         return R_NO_CARRIER;        /* no circuit or PPP data on this port */
     rc = at->ops->voice_dial(at->user, number, &id);
@@ -1192,6 +1218,7 @@ static enum res cmd_dial(struct at_engine *at, const char *s)
     case 0: return R_OK;
     case -ENOTSUP: return cme(at, 4);
     case -EAGAIN: return cme(at, 30);
+    case -EACCES:                          /* no IMS identity to call from */
     case -EBUSY: return cme(at, 3);
     default: return cme(at, 50);
     }
@@ -1551,7 +1578,13 @@ static void run_line(struct at_engine *at)
         return;
     }
     snprintf(at->last, sizeof(at->last), "%s", l);
-    LOG_DBG(ACM, "AT command line: %s", l);
+    if (log_get_domain_level(LOG_DOM_ACM) >= LOG_LVL_DEBUG) {
+        /* Never the line itself: it may carry a PIN, a PUK or a password. */
+        char red[AT_REDACT_BUF(LINE_MAX_AT)];
+
+        at_redact_line(l, red, sizeof(red));
+        LOG_DBG(ACM, "AT command line: %s", red);
+    }
     at->resp_len = 0;
     execute(at, l + 2);
 }

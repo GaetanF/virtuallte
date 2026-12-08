@@ -485,6 +485,33 @@ static void test_status_omits_empty(void)
     EXPECT_LACKS(r, "\"coverage\"");
 }
 
+/* The registered PLMN and its operator exist only while registered; a
+ * registration on another PLMN than the home PLMN reads "roaming". */
+static void test_status_registered_plmn(void)
+{
+    const char *r;
+
+    known_modem();
+    m.v.reg = AT_REG_SEARCHING;
+    m.snap.mm_state = UE_MM_REGISTERING;
+    r = exec(0, "1", "status");
+    EXPECT_HAS(r, "\"registration\":{\"state\":\"searching\",\"mm_state\":\"registering\"");
+    EXPECT_LACKS(r, "\"plmn\"");
+    EXPECT_LACKS(r, "\"operator\"");
+    m.v.reg = AT_REG_NOT_SEARCHING;
+    m.snap.mm_state = UE_MM_DEREGISTERED;
+    r = exec(0, "2", "status");
+    EXPECT_LACKS(r, "\"plmn\"");
+    EXPECT_LACKS(r, "\"operator\"");
+
+    m.v.reg = AT_REG_ROAMING;
+    m.snap.mm_state = UE_MM_REGISTERED_HOME;
+    SET(m.v.plmn, "20892");
+    r = exec(0, "3", "status");
+    EXPECT_HAS(r, "\"registration\":{\"state\":\"roaming\",\"mm_state\":\"registered\","
+                  "\"plmn\":\"20892\",\"operator\":\"Test Network\"");
+}
+
 static void test_status_reject_causes(void)
 {
     const char *r;
@@ -899,6 +926,7 @@ static void test_voice_errno_mapping(void)
     static const struct { int rc; const char *code; } map[] = {
         { -EBUSY, "busy" }, { -EAGAIN, "not_registered" }, { -ENOTSUP, "not_supported" },
         { -ENOENT, "not_found" }, { -EINVAL, "invalid" }, { -EIO, "failure" },
+        { -EACCES, "failure" },
     };
     char want[128];
 
@@ -1221,6 +1249,7 @@ static void test_sms_send_errors(void)
     static const struct { int rc; const char *code; } map[] = {
         { -ENOSPC, "busy" }, { -EAGAIN, "not_registered" }, { -ENODEV, "not_supported" },
         { -EINVAL, "invalid" }, { -EMSGSIZE, "invalid" }, { -EIO, "failure" },
+        { -EACCES, "failure" },
     };
     char want[128];
 
@@ -1368,6 +1397,7 @@ int main(void)
     ctl_cmd_set_clock(fake_now);
     test_status_fields();
     test_status_omits_empty();
+    test_status_registered_plmn();
     test_status_reject_causes();
     test_unknown_command();
     test_json_escaping();

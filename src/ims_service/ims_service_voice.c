@@ -11,6 +11,7 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "../at/at_redact.h"
 #include "../common/log.h"
 #include "../voice/usb_pcm.h"
 #include "../voice/voice_audio.h"
@@ -140,6 +141,7 @@ static void sync_identity(struct ims_service *svc)
         memset(&id, 0, sizeof(id));
         for (int i = 0; i < svc->reg.n_service_routes; i++)
             routes[i] = svc->reg.service_routes[i];
+        /* "" without an MO identity: MT calls only. */
         id.from = svc->reg.public_uri;
         id.contact = svc->reg.contact;
         id.realm = svc->reg.id.realm;
@@ -187,8 +189,9 @@ static void run_command(struct ims_service *svc, const struct ims_call_cmd *c)
         rc = ims_call_dial(v->mgr, c->id, c->number);
         if (rc != 0) {
             LOG_WRN(IMS, "IMS call %u: dial failed (%d)", c->id, rc);
-            /* SIP 503-like local failure, or 480 when not registered. */
-            record_failed_dial(v, c, rc == -EAGAIN ? 480u : 503u,
+            /* SIP 503-like local failure, 480 when not registered, 403
+             * without an identity to call from. */
+            record_failed_dial(v, c, rc == -EAGAIN ? 480u : rc == -EACCES ? 403u : 503u,
                                ims_service_now_ms());
         }
         return;
@@ -477,6 +480,8 @@ int ims_service_call_dial(struct ims_service *svc, const char *number,
         return -ENOTSUP;
     if (!ims_call_number_valid(number))
         return -EINVAL;
+    if (at_dial_secret_mmi(number))
+        return -ENOTSUP;    /* PIN/PUK/password string: not a call, never logged */
     memset(&c, 0, sizeof(c));
     c.type = IMS_CALL_CMD_DIAL;
     snprintf(c.number, sizeof(c.number), "%s", number);
@@ -484,6 +489,8 @@ int ims_service_call_dial(struct ims_service *svc, const char *number,
     pthread_mutex_lock(&svc->lock);
     if (!svc->registered) {
         rc = -EAGAIN;
+    } else if (!svc->mo_identity) {
+        rc = -EACCES;
     } else if (list_has_live_locked(&svc->voice)) {
         rc = -EBUSY;
     } else {
@@ -506,6 +513,9 @@ int ims_service_call_dial(struct ims_service *svc, const char *number,
         }
     }
     pthread_mutex_unlock(&svc->lock);
+    if (rc == -EACCES)
+        LOG_WRN(IMS, "IMS MO call refused: no public user identity from "
+                "P-Associated-URI (the temporary IMPU is for REGISTER only)");
     if (rc == 0 && call_id)
         *call_id = c.id;
     LOG_INF(IMS, "IMS call dial %s -> %s id=%u", number, rc ? "refused" : "queued",

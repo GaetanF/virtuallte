@@ -826,11 +826,14 @@ static const pjsip_hdr *find_named(const pjsip_msg *msg, const char *name,
     return pjsip_msg_find_hdr_by_name(msg, &n, start);
 }
 
+_Static_assert(IMS_SIP_HDR_MAX > PJSIP_MAX_PKT_LEN,
+               "a header of any received message fits IMS_SIP_HDR_MAX");
+
 int ims_sip_msg_header(const struct ims_sip_msg *m, const char *name,
                        unsigned idx, char *buf, size_t cap)
 {
     const pjsip_hdr *h;
-    char tmp[2048];
+    char tmp[IMS_SIP_HDR_MAX];
     int n;
     const char *colon;
 
@@ -846,7 +849,7 @@ int ims_sip_msg_header(const struct ims_sip_msg *m, const char *name,
         return -1;
     n = pjsip_hdr_print_on((pjsip_hdr *)h, tmp, sizeof(tmp) - 1);
     if (n < 0)
-        return -1;
+        return -2;
     tmp[n] = '\0';
     colon = strchr(tmp, ':');
     colon = colon ? colon + 1 : tmp;

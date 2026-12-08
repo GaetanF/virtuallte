@@ -2,6 +2,7 @@
 
 #include <ctype.h>
 #include <errno.h>
+#include <stdarg.h>
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
@@ -181,24 +182,202 @@ static int parse_usbip_key(struct ue_usb_config *usb, const char *key,
     return 0;
 }
 
-int ue_instance_config_load_file(struct ue_instance_config *cfg, const char *path)
+static bool all_digits(const char *s, size_t n)
+{
+    size_t i;
+
+    for (i = 0; i < n; i++)
+        if (s[i] < '0' || s[i] > '9')
+            return false;
+    return true;
+}
+
+static void set_err(char *err, size_t cap, const char *fmt, ...)
+    __attribute__((format(printf, 3, 4)));
+
+static void set_err(char *err, size_t cap, const char *fmt, ...)
+{
+    va_list ap;
+
+    if (!err || !cap)
+        return;
+    va_start(ap, fmt);
+    vsnprintf(err, cap, fmt, ap);
+    va_end(ap);
+}
+
+int ue_sim_validate_identity(const struct ue_sim_profile *sim, char *err, size_t err_cap)
+{
+    size_t len;
+
+    if (!sim) {
+        set_err(err, err_cap, "no SIM profile");
+        return -1;
+    }
+
+    if (sim->sim_present && !sim->imsi[0]) {
+        set_err(err, err_cap, "[sim] imsi is required when sim_present=true");
+        return -1;
+    }
+    if (sim->sim_present || sim->imsi[0]) {
+        /* TS 23.003 2.2: MCC (3) + MNC (2 or 3) + MSIN, 15 digits at most.
+         * mnc_length is checked first: the IMSI bounds depend on it. */
+        if (sim->mnc_length != 2 && sim->mnc_length != 3) {
+            set_err(err, err_cap,
+                    "[sim] mnc_length must be 2 or 3 (MNC digits in the IMSI)");
+            return -1;
+        }
+        len = strlen(sim->imsi);
+        if (!all_digits(sim->imsi, len) || len > 15 ||
+            len < 3u + sim->mnc_length + 1u) {
+            set_err(err, err_cap,
+                    "[sim] imsi=%s: expected digits only, MCC (3) + MNC (%u) + "
+                    "MSIN (at least 1), 15 digits at most",
+                    sim->imsi, (unsigned)sim->mnc_length);
+            return -1;
+        }
+    }
+
+    len = strlen(sim->msisdn);
+    if (len) {
+        const char *digits = sim->msisdn;
+
+        if (*digits == '+')
+            digits++;
+        len = strlen(digits);
+        if (len < 1 || len > 20 || !all_digits(digits, len)) {
+            set_err(err, err_cap, "[sim] msisdn=%s: expected [+] then 1 to 20 digits",
+                    sim->msisdn);
+            return -1;
+        }
+    }
+    return 0;
+}
+
+int ue_sim_home_plmn(const struct ue_sim_profile *sim, struct ue_plmn *out)
+{
+    if (!out)
+        return -1;
+    memset(out, 0, sizeof(*out));
+    if (!sim || !sim->sim_present || ue_sim_validate_identity(sim, NULL, 0) < 0)
+        return -1;
+    memcpy(out->mcc, sim->imsi, 3);
+    memcpy(out->mnc, sim->imsi + 3, sim->mnc_length);
+    return 0;
+}
+
+/*
+ * The [sim] identity keys seen in one file, resolved once the whole file is
+ * read so that key order does not matter.
+ */
+struct sim_keys {
+    bool imsi;
+    bool mnc_length;
+    bool hplmn;
+    char mnc_length_value[8];
+    char hplmn_value[8];
+};
+
+/*
+ * A file states the SIM identity as a whole: a non-empty imsi with its
+ * mnc_length (or hplmn), or neither. Half of it is never paired with the
+ * built-in other half. An empty imsi means "no IMSI" (a SIM-less device).
+ */
+static int resolve_sim_identity(struct ue_sim_profile *sim, const struct sim_keys *k,
+                                char *err, size_t err_cap)
+{
+    bool has_imsi = k->imsi && sim->imsi[0];
+    uint8_t n = 0;
+    size_t hlen = 0;
+
+    if ((k->mnc_length || k->hplmn) && !has_imsi) {
+        set_err(err, err_cap,
+                "[sim] %s is set without imsi: set imsi in the same file "
+                "(the SIM identity is imsi and its MNC length together)",
+                k->mnc_length ? "mnc_length" : "hplmn");
+        return -1;
+    }
+
+    if (k->mnc_length) {
+        if (!strcmp(k->mnc_length_value, "2")) {
+            n = 2;
+        } else if (!strcmp(k->mnc_length_value, "3")) {
+            n = 3;
+        } else {
+            set_err(err, err_cap, "[sim] mnc_length=%s: must be 2 or 3",
+                    k->mnc_length_value);
+            return -1;
+        }
+    }
+    if (k->hplmn) {
+        hlen = strlen(k->hplmn_value);
+        if ((hlen != 5 && hlen != 6) || !all_digits(k->hplmn_value, hlen)) {
+            set_err(err, err_cap,
+                    "[sim] hplmn=%s: must be 5 or 6 digits (MCC + MNC); "
+                    "prefer mnc_length=2 or mnc_length=3", k->hplmn_value);
+            return -1;
+        }
+        if (n && n != hlen - 3) {
+            set_err(err, err_cap,
+                    "[sim] hplmn=%s has a %u-digit MNC but mnc_length=%u",
+                    k->hplmn_value, (unsigned)(hlen - 3), (unsigned)n);
+            return -1;
+        }
+        n = (uint8_t)(hlen - 3);
+    }
+
+    if (n) {
+        sim->mnc_length = n;
+    } else if (k->imsi && !has_imsi) {
+        sim->mnc_length = 0;
+    } else if (has_imsi) {
+        /* The built-in MNC length belongs to the built-in IMSI only. */
+        sim->mnc_length = 0;
+        set_err(err, err_cap,
+                "[sim] imsi=%s is set without its MNC length: add mnc_length=2 "
+                "or mnc_length=3 (number of MNC digits in the IMSI)", sim->imsi);
+        return -1;
+    }
+
+    if (ue_sim_validate_identity(sim, err, err_cap) < 0)
+        return -1;
+
+    /* hplmn restates the IMSI's MCC + MNC: it must be its prefix. */
+    if (k->hplmn && strncmp(sim->imsi, k->hplmn_value, hlen) != 0) {
+        set_err(err, err_cap, "[sim] hplmn=%s is not the prefix of imsi=%s",
+                k->hplmn_value, sim->imsi);
+        return -1;
+    }
+    return 0;
+}
+
+int ue_instance_config_load_file(struct ue_instance_config *cfg, const char *path,
+                                 char *err, size_t err_cap)
 {
     FILE *f;
     char line[512];
     char section[32] = "";
+    const char *key = "";
+    const char *value = "";
+    struct sim_keys sim_keys = {0};
+    int rc;
 
-    if (!cfg || !path)
+    set_err(err, err_cap, "%s", "");
+    if (!cfg || !path) {
+        set_err(err, err_cap, "no configuration path");
         return -1;
+    }
 
     f = fopen(path, "r");
-    if (!f)
-        return -errno;
+    if (!f) {
+        rc = -errno;
+        set_err(err, err_cap, "cannot open: %s", strerror(-rc));
+        return rc;
+    }
 
     while (fgets(line, sizeof(line), f)) {
         char *s = trim(line);
         char *eq;
-        char *key;
-        char *value;
 
         if (*s == '\0' || *s == '#' || *s == ';')
             continue;
@@ -232,11 +411,49 @@ int ue_instance_config_load_file(struct ue_instance_config *cfg, const char *pat
             else if (!strcasecmp(key, "serial"))
                 snprintf(cfg->device.serial, sizeof(cfg->device.serial), "%s", value);
         } else if (!strcasecmp(section, "sim")) {
-            if (!strcasecmp(key, "imsi"))
-                snprintf(cfg->sim.imsi, sizeof(cfg->sim.imsi), "%s", value);
-            else if (!strcasecmp(key, "iccid"))
+            if (!strcasecmp(key, "imsi")) {
+                if (sim_keys.imsi) {
+                    set_err(err, err_cap, "[sim] imsi is set twice");
+                    fclose(f);
+                    return -1;
+                }
+                sim_keys.imsi = true;
+                if (copy_value(cfg->sim.imsi, sizeof(cfg->sim.imsi), value) < 0) {
+                    set_err(err, err_cap, "[sim] imsi: longer than 15 digits");
+                    fclose(f);
+                    return -1;
+                }
+            } else if (!strcasecmp(key, "mnc_length") || !strcasecmp(key, "hplmn")) {
+                bool is_hplmn = !strcasecmp(key, "hplmn");
+                char *dest = is_hplmn ? sim_keys.hplmn_value : sim_keys.mnc_length_value;
+                size_t cap = is_hplmn ? sizeof(sim_keys.hplmn_value)
+                                      : sizeof(sim_keys.mnc_length_value);
+
+                bool *seen = is_hplmn ? &sim_keys.hplmn : &sim_keys.mnc_length;
+
+                if (*seen) {
+                    set_err(err, err_cap, "[sim] %s is set twice", key);
+                    fclose(f);
+                    return -1;
+                }
+                *seen = true;
+                if (copy_value(dest, cap, value) < 0) {
+                    set_err(err, err_cap, "[sim] %s=%s: too long", key, value);
+                    fclose(f);
+                    return -1;
+                }
+            } else if (!strcasecmp(key, "iccid"))
                 snprintf(cfg->sim.iccid, sizeof(cfg->sim.iccid), "%s", value);
-            else if (!strcasecmp(key, "key"))
+            else if (!strcasecmp(key, "msisdn")) {
+                char *dest = cfg->sim.msisdn;
+                size_t cap = sizeof(cfg->sim.msisdn);
+                if (strlen(value) >= cap) {
+                    set_err(err, err_cap, "[sim] msisdn: too long");
+                    fclose(f);
+                    return -1;
+                }
+                memcpy(dest, value, strlen(value) + 1);
+            } else if (!strcasecmp(key, "key"))
                 snprintf(cfg->sim.key, sizeof(cfg->sim.key), "%s", value);
             else if (!strcasecmp(key, "opc") || !strcasecmp(key, "op"))
                 snprintf(cfg->sim.opc, sizeof(cfg->sim.opc), "%s", value);
@@ -248,10 +465,19 @@ int ue_instance_config_load_file(struct ue_instance_config *cfg, const char *pat
                     cfg->sim.sim_present = b;
             }
         } else if (!strcasecmp(section, "network")) {
-            if (!strcasecmp(key, "mcc"))
+            if (!strcasecmp(key, "mcc")) {
+                if (!ue_plmn_mcc_valid(value)) {
+                    set_err(err, err_cap, "[network] mcc=%s: expected 3 digits", value);
+                    goto fail;
+                }
                 snprintf(cfg->network.mcc, sizeof(cfg->network.mcc), "%s", value);
-            else if (!strcasecmp(key, "mnc"))
+            } else if (!strcasecmp(key, "mnc")) {
+                if (!ue_plmn_mnc_valid(value)) {
+                    set_err(err, err_cap, "[network] mnc=%s: expected 2 or 3 digits", value);
+                    goto fail;
+                }
                 snprintf(cfg->network.mnc, sizeof(cfg->network.mnc), "%s", value);
+            }
             else if (!strcasecmp(key, "dnn") || !strcasecmp(key, "apn"))
                 snprintf(cfg->network.dnn, sizeof(cfg->network.dnn), "%s", value);
             else if (!strcasecmp(key, "operator_long"))
@@ -279,8 +505,7 @@ int ue_instance_config_load_file(struct ue_instance_config *cfg, const char *pat
                 cfg->ran.gnb_port = (uint16_t)atoi(value);
             else if (!strcasecmp(key, "rls_version")) {
                 if (parse_rls_version(value, cfg->ran.rls_version) < 0) {
-                    fclose(f);
-                    return -1;
+                    goto bad_value;
                 }
                 cfg->ran.rls_version_set = true;
             }
@@ -305,8 +530,7 @@ int ue_instance_config_load_file(struct ue_instance_config *cfg, const char *pat
                     cap = sizeof(cfg->ims.impu);
                 }
                 if (strlen(value) >= cap) {
-                    fclose(f);
-                    return -1;
+                    goto bad_value;
                 }
                 memcpy(dest, value, strlen(value) + 1);
             }
@@ -324,8 +548,7 @@ int ue_instance_config_load_file(struct ue_instance_config *cfg, const char *pat
                 size_t cap = !strcasecmp(key, "sca") ? sizeof(cfg->sms.sca)
                                                      : sizeof(cfg->sms.smsc_psi);
                 if (strlen(value) >= cap) {
-                    fclose(f);
-                    return -1;
+                    goto bad_value;
                 }
                 memcpy(dest, value, strlen(value) + 1);
             }
@@ -336,8 +559,7 @@ int ue_instance_config_load_file(struct ue_instance_config *cfg, const char *pat
                     cfg->voice.enabled = b;
             } else if (!strcasecmp(key, "audio_socket")) {
                 if (strlen(value) >= sizeof(cfg->voice.audio_socket)) {
-                    fclose(f);
-                    return -1;
+                    goto bad_value;
                 }
                 memcpy(cfg->voice.audio_socket, value, strlen(value) + 1);
             } else if (!strcasecmp(key, "audio_socket_mode")) {
@@ -346,8 +568,7 @@ int ue_instance_config_load_file(struct ue_instance_config *cfg, const char *pat
 
                 if (!*value || strspn(value, "01234567") != strlen(value) ||
                     strlen(value) > 4) {
-                    fclose(f);
-                    return -1;
+                    goto bad_value;
                 }
                 m = strtoul(value, NULL, 8);
                 cfg->voice.audio_socket_mode = (unsigned)m;
@@ -362,19 +583,16 @@ int ue_instance_config_load_file(struct ue_instance_config *cfg, const char *pat
             }
         } else if (!strcasecmp(section, "usb")) {
             if (parse_usb_key(&cfg->usb, key, value) < 0) {
-                fclose(f);
-                return -1;
+                goto bad_value;
             }
         } else if (!strcasecmp(section, "usbip")) {
             if (parse_usbip_key(&cfg->usb, key, value) < 0) {
-                fclose(f);
-                return -1;
+                goto bad_value;
             }
         } else if (!strcasecmp(section, "raw_gadget") ||
                    !strcasecmp(section, "raw-gadget")) {
             if (parse_raw_gadget_key(&cfg->usb, key, value) < 0) {
-                fclose(f);
-                return -1;
+                goto bad_value;
             }
         } else if (!strcasecmp(section, "debug")) {
             if (!strcasecmp(key, "backstop_ms")) {
@@ -405,7 +623,13 @@ int ue_instance_config_load_file(struct ue_instance_config *cfg, const char *pat
     }
 
     fclose(f);
-    return 0;
+    return resolve_sim_identity(&cfg->sim, &sim_keys, err, err_cap);
+
+bad_value:
+    set_err(err, err_cap, "[%s] %s=%s: invalid value", section, key, value);
+fail:
+    fclose(f);
+    return -1;
 }
 
 int ue_instance_config_set_defaults(struct ue_instance_config *cfg)
@@ -422,6 +646,7 @@ int ue_instance_config_set_defaults(struct ue_instance_config *cfg)
 
     cfg->sim.sim_present = true;
     snprintf(cfg->sim.imsi, sizeof(cfg->sim.imsi), "%s", "208010123456789");
+    cfg->sim.mnc_length = 2;   /* home PLMN 208/01 */
     snprintf(cfg->sim.iccid, sizeof(cfg->sim.iccid), "%s", "8933012345678901234");
     snprintf(cfg->sim.key, sizeof(cfg->sim.key), "%s", "00112233445566778899aabbccddeeff");
     snprintf(cfg->sim.opc, sizeof(cfg->sim.opc), "%s", "63bfa50ee6523365ff14c1f45f88737d");
@@ -485,8 +710,12 @@ int ue_instance_config_validate(const struct ue_instance_config *cfg)
             is_empty(cfg->sim.key) || is_empty(cfg->sim.opc) || is_empty(cfg->sim.amf))
             return -1;
     }
+    /* Same rules as a loaded file: covers the built-in defaults and the
+     * autogenerated lab subscriber. */
+    if (ue_sim_validate_identity(&cfg->sim, NULL, 0) < 0)
+        return -1;
 
-    if (is_empty(cfg->network.mcc) || is_empty(cfg->network.mnc) ||
+    if (!ue_plmn_mcc_valid(cfg->network.mcc) || !ue_plmn_mnc_valid(cfg->network.mnc) ||
         is_empty(cfg->network.dnn) || is_empty(cfg->network.operator_long))
         return -1;
 
@@ -548,8 +777,11 @@ int ue_instance_config_finalize(struct ue_instance_config *cfg,
         snprintf(cfg->device.imei, sizeof(cfg->device.imei), "8675309%08u", ue_id % 100000000U);
 
     if (allow_lab_autogen_subscriber && cfg->sim.sim_present) {
-        if (is_empty(cfg->sim.imsi))
+        if (is_empty(cfg->sim.imsi)) {
+            /* Test PLMN 001/01, then a 10-digit MSIN. */
             snprintf(cfg->sim.imsi, sizeof(cfg->sim.imsi), "00101%010u", ue_id % 1000000000U);
+            cfg->sim.mnc_length = 2;
+        }
         if (is_empty(cfg->sim.iccid))
             snprintf(cfg->sim.iccid, sizeof(cfg->sim.iccid), "890100100000%07u", ue_id % 10000000U);
     }

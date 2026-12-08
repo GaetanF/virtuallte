@@ -129,6 +129,7 @@ static void test_codec(void)
     assert(mbim_voice_status(0) == MBIM_STATUS_SUCCESS);
     assert(mbim_voice_status(-ENOTSUP) == MBIM_STATUS_NO_DEVICE_SUPPORT);
     assert(mbim_voice_status(-EAGAIN) == MBIM_STATUS_NOT_REGISTERED);
+    assert(mbim_voice_status(-EACCES) == MBIM_STATUS_FAILURE);   /* no IMS identity */
     assert(mbim_voice_status(-EINVAL) == MBIM_STATUS_INVALID_PARAMETERS);
     assert(mbim_voice_status(-ENOENT) == MBIM_STATUS_INVALID_PARAMETERS);
     assert(mbim_voice_status(-EBUSY) == MBIM_STATUS_BUSY);
@@ -250,6 +251,11 @@ static void test_commands(void)
     fb.rc = -EBUSY;
     assert(run(&g_ops, resp, &rl) == MBIM_STATUS_BUSY);
     fb.rc = 0;
+    /* A PIN / PUK / password string is not a call: refused, never dialled. */
+    fb.dialled[0] = '\0';
+    dial_ib("**05*12345678*1111*1111#", ib, &ibl);
+    make_cmd(UUID_VIRTUALLTE_VOICE, MBIM_VOICE_CID_DIAL, 1, ib, ibl);
+    assert(run(&g_ops, resp, &rl) == MBIM_STATUS_NO_DEVICE_SUPPORT && !fb.dialled[0]);
     /* Empty number, bad offset: INVALID_PARAMETERS. */
     dial_ib("", ib, &ibl);
     make_cmd(UUID_VIRTUALLTE_VOICE, MBIM_VOICE_CID_DIAL, 1, ib, ibl);

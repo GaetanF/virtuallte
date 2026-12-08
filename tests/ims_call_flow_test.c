@@ -406,21 +406,29 @@ static void wait_idle(struct ims_service *svc)
     }
 }
 
-static void do_register(struct sip_peer *peer, struct ims_service *svc)
+/* Answer the next REGISTER with 200 OK; pau is the P-Associated-URI header
+ * line(s), or "" for none. */
+static void do_register_pau(struct sip_peer *peer, struct ims_service *svc,
+                            const char *pau)
 {
     struct peer_msg m;
-    char v[512];
+    char v[512], hdrs[768];
 
     assert(peer_wait(peer, "REGISTER ", 3000, &m) == 0);
     assert(sip_hdr(m.text, "Contact", v, sizeof(v)) == 0);
     /* Voice enabled: MMTel ICSI advertised next to SMS. */
     assert(strstr(v, "icsi-ref") && strstr(v, "mmtel"));
-    peer_respond(peer, &m, 200, "OK",
-                 "Contact: <sip:208010123456789@10.60.0.2:5062>;expires=3600\r\n"
-                 "Service-Route: <sip:orig@scscf.ims.test:6060;lr>\r\n"
-                 "P-Associated-URI: <sip:+33600000001@ims.test>, <tel:+33600000001>\r\n",
-                 NULL, NULL, 0);
+    snprintf(hdrs, sizeof(hdrs),
+             "Contact: <sip:208010123456789@10.60.0.2:5062>;expires=3600\r\n"
+             "Service-Route: <sip:orig@scscf.ims.test:6060;lr>\r\n%s", pau);
+    peer_respond(peer, &m, 200, "OK", hdrs, NULL, NULL, 0);
     assert(wait_until(is_registered, svc, 2000) == 0);
+}
+
+static void do_register(struct sip_peer *peer, struct ims_service *svc)
+{
+    do_register_pau(peer, svc,
+                    "P-Associated-URI: <sip:+33600000001@ims.test>, <tel:+33600000001>\r\n");
 }
 
 /* ---- scenarios ---- */
@@ -1090,6 +1098,90 @@ static void test_pdu_loss_ringing(struct sip_peer *peer, struct ims_service *svc
     wait_idle(svc);
 }
 
+/*
+ * The identity of MO INVITEs comes from P-Associated-URI only. Without a
+ * usable entry (no header, or only the temporary IMPU) MO calls are
+ * refused at once while MT calls are delivered; a display name, a
+ * sips URI and the temporary IMPU listed first are handled.
+ */
+static void reregister_pau(struct sip_peer *peer, struct ims_service *svc,
+                           const char *pau)
+{
+    ims_service_set_pdu_active(svc, false, NULL, false, NULL);
+    assert(!ims_service_registered(svc));
+    peer_activate(peer);
+    do_register_pau(peer, svc, pau);
+}
+
+static void test_identity_from_network(struct sip_peer *peer,
+                                       struct ims_service *svc)
+{
+    struct ims_call_info c;
+    struct peer_msg inv, m;
+    char v[512], to[256];
+    uint32_t id;
+
+    static const char *const none[] = {
+        "",
+        "P-Associated-URI: <sip:208010123456789@ims.mnc001.mcc208.3gppnetwork.org>\r\n",
+    };
+
+    for (size_t i = 0; i < sizeof(none) / sizeof(none[0]); i++) {
+        reregister_pau(peer, svc, none[i]);
+        assert(ims_service_call_dial(svc, "+33611223344", &id) == -EACCES);
+        assert(peer_wait(peer, "INVITE ", 300, &m) != 0);
+
+        /* MT: the call is presented. */
+        snprintf(v, sizeof(v), "mt-noid-%zu@ims.test", i);
+        snprintf(to, sizeof(to), "mtnoid%zu", i);
+        mt_invite(peer, v, to);
+        assert(peer_wait(peer, "SIP/2.0 180", 2000, &m) == 0);
+        id = wait_any(svc, IMS_CALL_INCOMING, 2000, NULL);
+        assert(id);
+        assert(ims_service_call_hangup(svc, id) == 0);
+        assert(peer_wait(peer, "SIP/2.0 603", 2000, &m) == 0);
+        {
+            char tohdr[256];
+
+            sip_hdr(m.text, "To", tohdr, sizeof(tohdr));
+            peer_in_dialog(peer, "ACK", "sip:208010123456789@10.60.0.2:5062",
+                           "<sip:+33677777777@ims.test;user=phone>;tag=caller1",
+                           tohdr, v, 1, to, false);
+        }
+        assert(wait_state(svc, id, IMS_CALL_RELEASED, 2000));
+        wait_idle(svc);
+    }
+
+    /* Temporary IMPU first, then a display name and a sips URI. */
+    reregister_pau(peer, svc,
+                   "P-Associated-URI: <sip:208010123456789@ims.mnc001.mcc208.3gppnetwork.org>, "
+                   "\"Alice, home\" <sips:alice@ims.test>;x=1\r\n"
+                   "P-Associated-URI: <tel:+33600000001>\r\n");
+    assert(ims_service_call_dial(svc, "+33688888888", &id) == 0);
+    assert(peer_wait(peer, "INVITE ", 3000, &inv) == 0);
+    assert(sip_hdr(inv.text, "From", v, sizeof(v)) == 0);
+    assert(strstr(v, "sips:alice@ims.test") && !strstr(v, "208010123456789"));
+    peer_respond(peer, &inv, 486, "Busy Here", NULL, NULL, NULL, 0);
+    assert(peer_wait(peer, "ACK ", 2000, &m) == 0);
+    assert(wait_state(svc, id, IMS_CALL_RELEASED, 2000));
+    assert(find_call(svc, id, &c) && c.end_cause == 486);
+    wait_idle(svc);
+
+    /* A tel URI only. */
+    reregister_pau(peer, svc, "P-Associated-URI: <tel:+33600000001>\r\n");
+    assert(ims_service_call_dial(svc, "+33688888888", &id) == 0);
+    assert(peer_wait(peer, "INVITE ", 3000, &inv) == 0);
+    assert(sip_hdr(inv.text, "From", v, sizeof(v)) == 0);
+    assert(strstr(v, "<tel:+33600000001>"));
+    peer_respond(peer, &inv, 486, "Busy Here", NULL, NULL, NULL, 0);
+    assert(peer_wait(peer, "ACK ", 2000, &m) == 0);
+    assert(wait_state(svc, id, IMS_CALL_RELEASED, 2000));
+    wait_idle(svc);
+
+    reregister_pau(peer, svc,
+                   "P-Associated-URI: <sip:+33600000001@ims.test>, <tel:+33600000001>\r\n");
+}
+
 static void test_stop_with_call(struct sip_peer *peer, struct ims_service *svc)
 {
     struct peer_msg inv, m;
@@ -1124,6 +1216,8 @@ int main(void)
             log_set_domain_level((enum log_domain)(1 << d), LOG_LVL_DEBUG);
     }
     assert(ue_instance_config_set_defaults(&cfg) == 0);
+    /* No subscriber number anywhere: calls never need one. */
+    assert(!cfg.sim.msisdn[0] && !cfg.ims.impu[0]);
     cfg.voice.enabled = true;
 #ifdef __linux__
     assert(mkdtemp(g_audio_dir));
@@ -1143,6 +1237,9 @@ int main(void)
     /* Not registered yet: dialing is refused, numbers are validated. */
     assert(ims_service_call_dial(svc, "+33611223344", NULL) == -EAGAIN);
     assert(ims_service_call_dial(svc, "+33-6", NULL) == -EINVAL);
+    /* PIN / PUK / password strings are not calls: refused before any queue or log. */
+    assert(ims_service_call_dial(svc, "**05*12345678*1111*1111#", NULL) == -ENOTSUP);
+    assert(ims_service_call_dial(svc, "**04*1234*5678*5678#", NULL) == -ENOTSUP);
     assert(ims_service_call_answer(svc, 99) == -ENOENT);
 
     peer_activate(&peer);
@@ -1164,6 +1261,7 @@ int main(void)
     test_hangup_before_1xx(&peer, svc);
     test_mt_remote_cancel(&peer, svc);
     test_no_pool_growth(&peer, svc);
+    test_identity_from_network(&peer, svc);
     test_stop_with_call(&peer, svc);
     ims_service_destroy(svc);
 #ifdef __linux__

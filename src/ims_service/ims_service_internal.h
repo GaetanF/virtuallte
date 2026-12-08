@@ -24,6 +24,8 @@ struct voice_audio_server;
 #define IMS_SMS_PDU_MAX      512
 #define IMS_IP_QUEUE_SIZE    64
 #define IMS_IP_PACKET_MAX    2048
+/* At most one rx-drop warning per interval; the others are counted. */
+#define IMS_RX_DROP_LOG_MS   1000u
 #define IMS_SIP_LOCAL_PORT   5062
 #define IMS_SIP_REMOTE_PORT  5060
 /* Wait for the network's RP-ACK/RP-ERROR before completing SMS_SEND. */
@@ -124,6 +126,7 @@ struct ims_service {
     /* --- shared, protected by lock --- */
     bool running;
     bool registered;
+    bool mo_identity;       /* registered with an identity for MO requests */
     int init_rc;
     bool init_done;
     struct ims_pdu_state pdu;
@@ -140,6 +143,9 @@ struct ims_service {
     int sms_head, sms_tail;
     struct ims_ip_item ip_queue[IMS_IP_QUEUE_SIZE];
     int ip_head, ip_tail;
+    /* Rate limit of the "datagram dropped" warning (under lock). */
+    uint64_t rx_drop_log_ms;
+    unsigned rx_drop_suppressed;
 
     /* --- worker-thread only --- */
     struct ims_sip_engine *engine;

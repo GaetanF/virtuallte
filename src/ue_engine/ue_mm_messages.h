@@ -35,9 +35,8 @@ struct ue_mm_registration_request {
     enum ue_mm_reg_type reg_type;
     enum ue_mm_reg_trigger trigger;
     bool with_sim;
-    char suci[32];
-    char plmn_mcc[8];
-    char plmn_mnc[8];
+    char imsi[32];          /* the SUCI is built from imsi and mnc_length */
+    uint8_t mnc_length;
 };
 
 struct ue_mm_registration_result {

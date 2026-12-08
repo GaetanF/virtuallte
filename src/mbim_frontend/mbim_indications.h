@@ -61,7 +61,7 @@ bool mbim_indications_emit_register_state_deregistered(
     mbim_indications_enqueue_fn enqueue,
     void *user);
 
-bool mbim_indications_emit_register_state_home(
+bool mbim_indications_emit_register_state_registered(
     mbim_indications_enqueue_fn enqueue,
     void *user,
     const struct modem_state *state);
@@ -81,6 +81,13 @@ bool mbim_indications_emit_connect(
     void *user);
 
 bool mbim_indications_emit_lte_attach_status(
+    mbim_indications_enqueue_fn enqueue,
+    void *user,
+    const struct modem_state *state);
+
+/* SUBSCRIBER_READY_STATUS (Basic Connect CID 2), same InformationBuffer as the
+ * query response. */
+bool mbim_indications_emit_subscriber_ready_status(
     mbim_indications_enqueue_fn enqueue,
     void *user,
     const struct modem_state *state);

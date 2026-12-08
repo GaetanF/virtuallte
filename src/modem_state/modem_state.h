@@ -8,12 +8,15 @@ struct modem_identity {
     char imei[32];
     char imsi[32];
     char iccid[40];
+    char hplmn[8];
+    char msisdn[24];
     char manufacturer[64];
     char model[64];
     char firmware[64];
     char serial[64];
 };
 
+/* The registered PLMN and its operator name; empty while not registered. */
 struct modem_operator {
     char plmn[16];
     char name[64];
@@ -44,7 +47,8 @@ struct modem_state {
     bool sim_ready;
     bool radio_hw_on;
     bool radio_sw_on;
-    bool registered_home;
+    bool registered;                 /* 5GMM-REGISTERED */
+    bool roaming;                    /* registered on a PLMN != home PLMN */
     bool packet_attached;
     bool serving_connected;
     bool connect_activated;          /* data PDU ACTIVE (data-plane gate) */

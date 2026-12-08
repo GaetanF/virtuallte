@@ -8,6 +8,7 @@ atomic_int g_shutdown_requested;
 #include "../src/state_bridge/state_bridge.c"
 #include "../src/core.c"
 #include "../src/ims_service/ims_ip.h"
+#include "../src/mbim_frontend/mbim_wire.h"
 #include "../src/usb/usb_raw_gadget.h"
 
 #include <assert.h>
@@ -416,6 +417,8 @@ static void ims_accept_register(void)
                  "Contact: <sip:alice@10.60.0.2:5062>;expires=6000\r\n"
                  /* A real S-CSCF route: SC addresses (tel:) need one. */
                  "Service-Route: <sip:orig@pcscf.ims.local:5060;lr>\r\n"
+                 /* The public identity the core associates with the IMSI. */
+                 "P-Associated-URI: <sip:+33600000099@virtuallte.test>\r\n"
                  "Content-Length: 0\r\n\r\n", via, from, to, callid, cseq);
     assert(n > 0 && (size_t)n < sizeof(ok));
     inject_sip(ok, (size_t)n, 5060 /* pcscf */, 5062 /* ue */);
@@ -989,6 +992,233 @@ static void test_state_generation(void)
     assert(state_bridge_generation() == g0 + 2);
 }
 
+/* ---- SUBSCRIBER_READY_STATUS indications (OPEN/CLOSE, subscribe list) ---- */
+static void host_msg(uint32_t type)
+{
+    memset(last_mbim_cmd, 0, 48);
+    put_le32(&last_mbim_cmd[0], type);
+    put_le32(&last_mbim_cmd[4], 16);
+    put_le32(&last_mbim_cmd[8], 77);
+    last_mbim_cmd_len = 16;
+    prepare_mbim_response();
+    drain_responses();
+}
+
+static void set_subscription(const uint8_t *uuid, uint32_t ncid, uint32_t cid)
+{
+    uint8_t cmd[128] = {0}, resp[512];
+    uint32_t resp_len = 0, n = 48;
+    struct mbim_handler_actions a = { .subscriptions = &g_core_ctx.subs };
+
+    put_le32(cmd, MBIM_COMMAND_MSG);
+    put_le32(cmd + 8, 5);
+    put_le32(cmd + 12, 1);
+    memcpy(cmd + 20, UUID_BASIC_CONNECT, 16);
+    put_le32(cmd + 36, MBIM_CID_DEVICE_SERVICE_SUBSCRIBE_LIST);
+    put_le32(cmd + 40, 1);
+    put_le32(cmd + 48, 1);
+    put_le32(cmd + 52, 12);
+    put_le32(cmd + 56, 20 + 4 * ncid);
+    memcpy(cmd + 60, uuid, 16);
+    put_le32(cmd + 76, ncid);
+    if (ncid)
+        put_le32(cmd + 80, cid);
+    n = 48 + 12 + 20 + 4 * ncid;
+    put_le32(cmd + 4, n);
+    put_le32(cmd + 44, n - 48);
+    assert(mbim_handlers_handle_command(cmd, n, &g_modem_state, &a, resp,
+                                        &resp_len, NULL, NULL));
+    assert(get_le32(resp + 40) == MBIM_STATUS_SUCCESS);
+}
+
+static bool is_srs_ind(const uint8_t *m)
+{
+    return get_le32(m) == MBIM_INDICATE_STATUS_MSG &&
+           !memcmp(m + 20, UUID_BASIC_CONNECT, 16) &&
+           get_le32(m + 36) == MBIM_CID_SUBSCRIBER_READY_STATUS;
+}
+
+static void test_srs_indications(void)
+{
+    uint8_t out[4096];
+    struct modem_state saved = g_modem_state;
+
+    drain_responses();
+    g_modem_state.sim_ready = true;
+    snprintf(g_modem_state.identity.msisdn, sizeof(g_modem_state.identity.msisdn), "%s", "");
+    /* Before any OPEN: a change is not announced. */
+    host_msg(MBIM_CLOSE_MSG);
+    snprintf(g_modem_state.identity.msisdn, sizeof(g_modem_state.identity.msisdn), "+33600000001");
+    drain_pending_indications(-1);
+    assert(mbim_resp_queue_empty());
+
+    /* OPEN takes the baseline: nothing right after it, even though the state
+     * differs from what it was at CLOSE. */
+    host_msg(MBIM_OPEN_MSG);
+    drain_pending_indications(-1);
+    assert(mbim_resp_queue_empty());
+
+    /* A change after OPEN: exactly one indication, the new payload. */
+    snprintf(g_modem_state.identity.msisdn, sizeof(g_modem_state.identity.msisdn), "+33600000002");
+    drain_pending_indications(-1);
+    assert(mbim_resp_dequeue(out) > 0 && is_srs_ind(out));
+    assert(mbim_resp_queue_empty());
+    drain_pending_indications(-1);
+    assert(mbim_resp_queue_empty());
+
+    /* Subscribed to another service only: baseline advances silently. */
+    set_subscription(UUID_SMS, 0, 0);
+    snprintf(g_modem_state.identity.msisdn, sizeof(g_modem_state.identity.msisdn), "+33600000003");
+    drain_pending_indications(-1);
+    assert(mbim_resp_queue_empty());
+    set_subscription(UUID_BASIC_CONNECT, 1, MBIM_CID_SUBSCRIBER_READY_STATUS);
+    drain_pending_indications(-1);
+    assert(mbim_resp_queue_empty());      /* not re-announced after the fact */
+
+    /* Queue full: nothing lost, emitted once there is room. */
+    snprintf(g_modem_state.identity.msisdn, sizeof(g_modem_state.identity.msisdn), "+33600000004");
+    for (uint32_t i = 0; !mbim_resp_queue_full(); i++)
+        response(100 + i);
+    drain_pending_indications(-1);
+    assert(mbim_resp_queue_full());
+    assert(mbim_resp_dequeue(out) == 48);
+    drain_pending_indications(-1);
+    {
+        bool seen = false;
+        while (!mbim_resp_queue_empty())
+            if (mbim_resp_dequeue(out) > 0 && is_srs_ind(out))
+                seen = true;
+        assert(seen);
+    }
+    drain_pending_indications(-1);
+    assert(mbim_resp_queue_empty());
+
+    /* A stale subscribe list does not survive a new OPEN (nor the baseline). */
+    set_subscription(UUID_SMS, 0, 0);
+    host_msg(MBIM_OPEN_MSG);
+    snprintf(g_modem_state.identity.msisdn, sizeof(g_modem_state.identity.msisdn), "+33600000005");
+    drain_pending_indications(-1);
+    assert(mbim_resp_dequeue(out) > 0 && is_srs_ind(out));
+
+    /* After CLOSE: silent again. */
+    host_msg(MBIM_CLOSE_MSG);
+    snprintf(g_modem_state.identity.msisdn, sizeof(g_modem_state.identity.msisdn), "+33600000006");
+    drain_pending_indications(-1);
+    assert(mbim_resp_queue_empty());
+
+    g_modem_state = saved;
+}
+
+/* SUBSCRIBER_READY_STATUS query: TelephoneNumbersCount, and the first
+ * number (ASCII) in *number. */
+static uint32_t srs_query(char *number, size_t cap)
+{
+    uint8_t cmd[48] = {0}, resp[512];
+    uint32_t resp_len = 0, count;
+    const uint8_t *ib = resp + 48;
+
+    put_le32(cmd, MBIM_COMMAND_MSG);
+    put_le32(cmd + 4, 48);
+    put_le32(cmd + 8, 9);
+    put_le32(cmd + 12, 1);
+    memcpy(cmd + 20, UUID_BASIC_CONNECT, 16);
+    put_le32(cmd + 36, MBIM_CID_SUBSCRIBER_READY_STATUS);
+    assert(mbim_handlers_handle_command(cmd, 48, &g_modem_state, NULL, resp,
+                                        &resp_len, NULL, NULL));
+    assert(get_le32(resp + 40) == MBIM_STATUS_SUCCESS);
+    count = get_le32(ib + 24);
+    number[0] = '\0';
+    if (count)
+        assert(mbim_wire_read_ascii(ib, get_le32(resp + 44), get_le32(ib + 28),
+                                    get_le32(ib + 32), number, cap) == 0);
+    return count;
+}
+
+/*
+ * The public user identities learned at IMS registration (P-Associated-URI)
+ * stay in IMS: they never become SIM data (identity.msisdn, SRS
+ * TelephoneNumbers). A provisioned EF_MSISDN ([sim] msisdn) is reported as
+ * is, while IMS uses the identity the network gave.
+ */
+static void check_identity_separation(const char *sim_msisdn)
+{
+    char number[64];
+
+    /* A fresh registration. */
+    set_ims_pdu_state(false);
+    ims_wait_registered(false);
+    pthread_mutex_lock(&fake_reg_lock);
+    fake_reg_new = false;
+    pthread_mutex_unlock(&fake_reg_lock);
+    set_ims_pdu_state(true);
+    ims_accept_register();
+    for (int i = 0; i < 100; i++) {
+        assert(state_bridge_poll() == 0);
+        usleep(1000);
+    }
+    /* IMS sends from the learned identity: an SMS-COMMAND to the SC. */
+    pthread_mutex_lock(&fake_reg_lock);
+    fake_msg_len = 0;
+    pthread_mutex_unlock(&fake_reg_lock);
+    assert(state_bridge_send_sms_ims(COMMAND_PDU, sizeof(COMMAND_PDU), NULL) == 0);
+    for (int i = 0; i < 3000; i++) {
+        bool sent;
+
+        pthread_mutex_lock(&fake_reg_lock);
+        sent = fake_msg_len != 0;
+        if (sent) {
+            char from[256];
+
+            sip_copy_hdr(fake_msg, "\r\nFrom:", from, sizeof(from));
+            assert(strstr(from, "<sip:+33600000099@virtuallte.test>"));
+        }
+        pthread_mutex_unlock(&fake_reg_lock);
+        if (sent)
+            break;
+        assert(i < 2999);
+        usleep(1000);
+    }
+    assert(!strcmp(g_modem_state.identity.msisdn, sim_msisdn));
+    if (sim_msisdn[0]) {
+        assert(srs_query(number, sizeof(number)) == 1);
+        assert(!strcmp(number, sim_msisdn));
+    } else {
+        assert(srs_query(number, sizeof(number)) == 0);
+    }
+    set_ims_pdu_state(false);
+    ims_wait_registered(false);
+}
+
+static void set_sim_msisdn(const char *msisdn)
+{
+    struct state_bridge *b = g_default_bridge;
+
+    pthread_mutex_lock(&b->engine_lock);
+    snprintf(b->engine.ctx.cfg.sim.msisdn, sizeof(b->engine.ctx.cfg.sim.msisdn),
+             "%s", msisdn);
+    ue_context_refresh_snapshot(&b->engine.ctx);
+    pthread_mutex_unlock(&b->engine_lock);
+}
+
+static void test_learned_impu_is_not_sim_data(void)
+{
+    struct modem_state saved = g_modem_state;
+
+    drain_responses();
+    g_modem_state.sim_ready = true;
+    /* The default configuration: no [sim] msisdn. */
+    assert(!g_default_bridge->engine.ctx.cfg.sim.msisdn[0]);
+    check_identity_separation("");
+
+    /* A provisioned EF_MSISDN ([sim] msisdn) differing from the IMPU. */
+    set_sim_msisdn("+33612345678");
+    check_identity_separation("+33612345678");
+    set_sim_msisdn("");
+    assert(state_bridge_poll() == 0);
+    g_modem_state = saved;
+    drain_responses();
+}
+
 int main(void)
 {
     modem_state_init_defaults(&g_modem_state);
@@ -1004,8 +1234,10 @@ int main(void)
     test_sms_store_full();
     test_sms_saturation();
     test_deferred_sms_send_lifecycle();
+    test_learned_impu_is_not_sim_data();
     test_deferred_connect();
     test_voice_indications();
+    test_srs_indications();
     test_init_failure();
     state_bridge_shutdown_default();
     return 0;
