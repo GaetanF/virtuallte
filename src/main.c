@@ -34,61 +34,22 @@ static void request_shutdown(int sig)
     usb_dev_request_stop();     /* async-signal-safe: wakes the EP0 loop */
 }
 
-static enum log_domain resolve_domain(const char *name)
-{
-    if (!strcasecmp(name, "mbim"))     return LOG_DOM_MBIM;
-    if (!strcasecmp(name, "acm"))      return LOG_DOM_ACM;
-    if (!strcasecmp(name, "ep0"))      return LOG_DOM_EP0;
-    if (!strcasecmp(name, "core"))     return LOG_DOM_CORE;
-    if (!strcasecmp(name, "engine"))   return LOG_DOM_ENGINE;
-    if (!strcasecmp(name, "mm"))       return LOG_DOM_MM;
-    if (!strcasecmp(name, "sm"))       return LOG_DOM_SM;
-    if (!strcasecmp(name, "up"))       return LOG_DOM_UP;
-    if (!strcasecmp(name, "ran"))      return LOG_DOM_RAN;
-    if (!strcasecmp(name, "rrc"))      return LOG_DOM_RRC;
-    if (!strcasecmp(name, "nas"))      return LOG_DOM_NAS;
-    if (!strcasecmp(name, "qmi"))      return LOG_DOM_QMI;
-    if (!strcasecmp(name, "sbrg") || !strcasecmp(name, "state_bridge"))
-        return LOG_DOM_STATE_BR;
-    if (!strcasecmp(name, "ims"))      return LOG_DOM_IMS;
-    return 0;
-}
-
 static void apply_logging_config(const struct ue_logging_config *lc)
 {
+    enum log_level lvl;
     int i;
 
     log_init();
-
-    if (lc->level[0])
-        log_set_level(LOG_LVL_OFF); /* will be overridden below */
-
+    /* Validated at load time (ue_instance_config.c): unknown names are
+     * skipped here, never mapped to a level. */
     for (i = 0; i < lc->domain_count; i++) {
-        enum log_domain dom = resolve_domain(lc->domain_names[i]);
-        if (dom && lc->domain_levels[i][0]) {
-            enum log_level lvl = LOG_LVL_OFF;
-            const char *lv = lc->domain_levels[i];
-            if (!strcasecmp(lv, "error")) lvl = LOG_LVL_ERROR;
-            else if (!strcasecmp(lv, "warn"))  lvl = LOG_LVL_WARN;
-            else if (!strcasecmp(lv, "info"))  lvl = LOG_LVL_INFO;
-            else if (!strcasecmp(lv, "debug")) lvl = LOG_LVL_DEBUG;
-            else if (!strcasecmp(lv, "trace")) lvl = LOG_LVL_TRACE;
-            else if (!strcasecmp(lv, "off"))   lvl = LOG_LVL_OFF;
-            log_set_domain_level(dom, lvl);
-        }
-    }
+        enum log_domain dom = log_domain_from_name(lc->domain_names[i]);
 
-    /* Global level applied last, overrides unset domains */
-    if (lc->level[0]) {
-        enum log_level lvl = LOG_LVL_INFO;
-        if (!strcasecmp(lc->level, "error")) lvl = LOG_LVL_ERROR;
-        else if (!strcasecmp(lc->level, "warn"))  lvl = LOG_LVL_WARN;
-        else if (!strcasecmp(lc->level, "info"))  lvl = LOG_LVL_INFO;
-        else if (!strcasecmp(lc->level, "debug")) lvl = LOG_LVL_DEBUG;
-        else if (!strcasecmp(lc->level, "trace")) lvl = LOG_LVL_TRACE;
-        else if (!strcasecmp(lc->level, "off"))   lvl = LOG_LVL_OFF;
-        log_set_level(lvl);
+        if (dom && log_parse_level(lc->domain_levels[i], &lvl) == 0)
+            log_set_domain_level(dom, lvl);
     }
+    if (lc->level[0] && log_parse_level(lc->level, &lvl) == 0)
+        log_set_level(lvl);
 }
 
 static void wake_usb(void *dev)

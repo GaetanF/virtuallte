@@ -3,16 +3,19 @@
  */
 #include "log.h"
 
+#include <stdbool.h>
 #include <stdio.h>
+#include <strings.h>
 #include <string.h>
 #include <stdarg.h>
 #include <time.h>
 
 static enum log_level g_global_level = LOG_LVL_INFO;
 static enum log_level g_domain_levels[LOG_DOM_COUNT];
+static bool g_domain_set[LOG_DOM_COUNT];   /* false: the global level applies */
 
 static const char *g_level_names[] = {
-    "ERR", "WRN", "INF", "DBG", "TRC", "OFF"
+    "ERR", "WRN", "INF", "DBG", "TRC"
 };
 
 static const char *g_domain_names[] = {
@@ -21,29 +24,40 @@ static const char *g_domain_names[] = {
     "nas", "qmi", "sbrg", "ims"
 };
 
+static enum log_level clamp_level(enum log_level level)
+{
+    if (level < LOG_LVL_OFF)
+        return LOG_LVL_OFF;
+    if (level > LOG_LVL_TRACE)
+        return LOG_LVL_TRACE;
+    return level;
+}
+
 void log_init(void)
 {
     int i;
     g_global_level = LOG_LVL_INFO;
-    for (i = 0; i < LOG_DOM_COUNT; i++)
-        g_domain_levels[i] = LOG_LVL_OFF; /* unset, use global */
+    for (i = 0; i < LOG_DOM_COUNT; i++) {
+        g_domain_levels[i] = LOG_LVL_INFO;
+        g_domain_set[i] = false;
+    }
 }
 
 void log_set_level(enum log_level level)
 {
-    if (level > LOG_LVL_OFF)
-        level = LOG_LVL_OFF;
-    g_global_level = level;
+    g_global_level = clamp_level(level);
 }
 
 void log_set_domain_level(enum log_domain dom, enum log_level level)
 {
     int i;
-    if (level > LOG_LVL_OFF)
-        level = LOG_LVL_OFF;
+
+    level = clamp_level(level);
     for (i = 0; i < LOG_DOM_COUNT; i++) {
-        if (dom & (1 << i))
+        if (dom & (1 << i)) {
             g_domain_levels[i] = level;
+            g_domain_set[i] = true;
+        }
     }
 }
 
@@ -57,11 +71,45 @@ enum log_level log_get_domain_level(enum log_domain dom)
     int i;
     for (i = 0; i < LOG_DOM_COUNT; i++) {
         if (dom & (1 << i)) {
-            if (g_domain_levels[i] != LOG_LVL_OFF)
+            if (g_domain_set[i])
                 return g_domain_levels[i];
         }
     }
     return g_global_level;
+}
+
+int log_parse_level(const char *s, enum log_level *out)
+{
+    static const struct { const char *name; enum log_level lvl; } t[] = {
+        {"off", LOG_LVL_OFF}, {"error", LOG_LVL_ERROR}, {"warn", LOG_LVL_WARN},
+        {"info", LOG_LVL_INFO}, {"debug", LOG_LVL_DEBUG},
+        {"trace", LOG_LVL_TRACE},
+    };
+    size_t i;
+
+    for (i = 0; s && i < sizeof(t) / sizeof(t[0]); i++) {
+        if (!strcasecmp(s, t[i].name)) {
+            if (out)
+                *out = t[i].lvl;
+            return 0;
+        }
+    }
+    return -1;
+}
+
+enum log_domain log_domain_from_name(const char *name)
+{
+    int i;
+
+    if (!name)
+        return 0;
+    if (!strcasecmp(name, "state_bridge"))
+        return LOG_DOM_STATE_BR;
+    for (i = 0; i < LOG_DOM_COUNT; i++) {
+        if (!strcasecmp(name, g_domain_names[i]))
+            return (enum log_domain)(1 << i);
+    }
+    return 0;
 }
 
 const char *log_domain_name(enum log_domain dom)
@@ -76,7 +124,9 @@ const char *log_domain_name(enum log_domain dom)
 
 const char *log_level_name(enum log_level lvl)
 {
-    if (lvl <= LOG_LVL_OFF)
+    if (lvl == LOG_LVL_OFF)
+        return "OFF";
+    if (lvl >= LOG_LVL_ERROR && lvl <= LOG_LVL_TRACE)
         return g_level_names[lvl];
     return "???";
 }
@@ -131,38 +181,4 @@ void log_usb_dbg(const char *fmt, ...)
 void log_set_usb_debug(int enabled)
 {
     g_usb_debug = enabled;
-}
-
-void log_load_config(const char *level_str, const char **domain_strs,
-                     const enum log_domain *domain_ids, int domain_count)
-{
-    int i;
-    static const char *level_names[] = {
-        "error", "warn", "info", "debug", "trace", "off", NULL
-    };
-    static const enum log_level level_vals[] = {
-        LOG_LVL_ERROR, LOG_LVL_WARN, LOG_LVL_INFO,
-        LOG_LVL_DEBUG, LOG_LVL_TRACE, LOG_LVL_OFF
-    };
-
-    if (level_str) {
-        for (i = 0; level_names[i]; i++) {
-            if (!strcasecmp(level_str, level_names[i])) {
-                log_set_level(level_vals[i]);
-                break;
-            }
-        }
-    }
-
-    for (i = 0; i < domain_count; i++) {
-        if (!domain_strs[i] || !domain_ids[i])
-            continue;
-        int j;
-        for (j = 0; level_names[j]; j++) {
-            if (!strcasecmp(domain_strs[i], level_names[j])) {
-                log_set_domain_level(domain_ids[j], level_vals[j]);
-                break;
-            }
-        }
-    }
 }

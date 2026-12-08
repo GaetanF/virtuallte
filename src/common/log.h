@@ -17,12 +17,12 @@
 
 /* --- Log levels --- */
 enum log_level {
+    LOG_LVL_OFF   = -1,     /* below every message level: nothing passes */
     LOG_LVL_ERROR = 0,
     LOG_LVL_WARN  = 1,
     LOG_LVL_INFO  = 2,
     LOG_LVL_DEBUG = 3,
     LOG_LVL_TRACE = 4,
-    LOG_LVL_OFF   = 5,
 };
 
 /* --- Log domains (bitmask) --- */
@@ -51,8 +51,12 @@ void log_set_level(enum log_level level);
 void log_set_domain_level(enum log_domain dom, enum log_level level);
 enum log_level log_get_level(void);
 enum log_level log_get_domain_level(enum log_domain dom);
-void log_load_config(const char *level_str, const char **domain_strs,
-                     const enum log_domain *domain_ids, int domain_count);
+/* "off", "error", "warn", "info", "debug", "trace" (any case). Returns 0, or
+ * -1 for an unknown name. */
+int log_parse_level(const char *s, enum log_level *out);
+/* A domain by its configuration name ("state_bridge" is an alias of
+ * "sbrg"); 0 when unknown. */
+enum log_domain log_domain_from_name(const char *name);
 
 /* --- Core log function --- */
 void log_write(enum log_domain dom, enum log_level lvl,
