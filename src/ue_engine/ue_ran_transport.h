@@ -115,8 +115,15 @@ struct ue_ran_transport_ctx {
     /* Cell tracking */
     struct ue_ran_cell_info cells[UE_RAN_TRANSPORT_MAX_CELLS];
     int cell_count;
-    int serving_cell_id;
+    int serving_cell_id;   /* -1: none; changed only by set_serving_cell_locked */
     int next_cell_id;
+
+    /* Bumped on every change of serving cell, none <-> some included.
+     * Written under link_lock, read lock-free by the engine. */
+    _Atomic uint32_t serving_epoch;
+    /* Under link_lock: the serving cell changed since the rx thread last
+     * woke the engine (cleared by ran_step, which then wakes it). */
+    bool serving_changed;
 
     /* UE identity for RLS, also the RRCSetupRequest randomValue. Drawn
      * from the system entropy source at every start and context reset
@@ -173,7 +180,8 @@ struct ue_ran_transport_ctx {
     /*
      * Locking:
      *   - link_lock guards socket_fd, state transitions, the cell table
-     *     (cells[]/cell_count/serving_cell_id/next_cell_id), the resolved
+     *     (cells[]/cell_count/serving_cell_id/serving_changed/next_cell_id;
+     *     serving_epoch is also read lock-free), the resolved
      *     gNB addresses, sti, next_pdu_id and the tx statistics. Every
      *     sendto() runs under it: the socket is non-blocking, and stop()
      *     cannot close the descriptor in between.
@@ -225,7 +233,8 @@ struct ue_ran_transport_ctx {
     void           *on_data_rx_ctx;
 
     /* Invoked on the rx thread, no transport lock held, after a step that
-     * queued a NAS/RRC PDU or changed the state: wakes the engine. */
+     * queued a NAS/RRC PDU, changed the state or the serving cell: wakes
+     * the engine. */
     void          (*on_event)(void *ctx);
     void           *on_event_ctx;
 };
@@ -271,8 +280,8 @@ void ue_ran_transport_set_data_rx_cb(struct ue_ran_transport_ctx *t,
 
 /*
  * Register the engine's wake-up: called on the rx thread, without any
- * transport lock held, when a NAS/RRC PDU was queued or the transport state
- * changed. Set before ue_ran_transport_start.
+ * transport lock held, when a NAS/RRC PDU was queued, the transport state
+ * changed or the serving cell changed. Set before ue_ran_transport_start.
  */
 void ue_ran_transport_set_event_cb(struct ue_ran_transport_ctx *t,
                                    void (*cb)(void *), void *ctx);
@@ -295,5 +304,22 @@ int ue_ran_transport_recv_data_pdu(struct ue_ran_transport_ctx *t,
 
 bool ue_ran_transport_is_connected(const struct ue_ran_transport_ctx *t);
 int ue_ran_transport_serving_cell_dbm(const struct ue_ran_transport_ctx *t);
+
+/*
+ * The serving cell as the RLS link sees it. cell_id is a transport-local
+ * counter, never an NCI; sti and dbm are what the gNB sent (dbm is
+ * UERANSIM's distance-based figure, diagnostic only).
+ */
+struct ue_ran_serving_cell {
+    int      cell_id;     /* transport-local counter, NOT an NCI */
+    uint64_t sti;         /* gNB STI (RAN-provided) */
+    int      dbm;         /* RAN link dBm (UERANSIM distance), diagnostic only */
+    uint32_t epoch;       /* bumped on every change of serving cell (incl. none <-> some) */
+};
+
+/* Snapshot of the serving cell, under link_lock. False: no serving cell
+ * (out->cell_id is then -1, out->epoch still valid). */
+bool ue_ran_transport_get_serving_cell(const struct ue_ran_transport_ctx *t,
+                                       struct ue_ran_serving_cell *out);
 
 #endif

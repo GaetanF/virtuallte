@@ -49,6 +49,7 @@
 
 static void *ran_rx_worker(void *arg);
 static void *ran_dns_worker(void *arg);
+static void set_serving_cell_locked(struct ue_ran_transport_ctx *t, int id);
 
 enum {
     UE_RAN_DEFAULT_RLS_PORT    = 4997,
@@ -576,7 +577,7 @@ int ue_ran_transport_start(struct ue_ran_transport_ctx *t)
         retire_fd_locked(t, t->socket_fd);
     memset(t->cells, 0, sizeof(t->cells));
     t->cell_count = 0;
-    t->serving_cell_id = -1;
+    set_serving_cell_locked(t, -1);
     t->sti = sti;
     t->socket_fd = fd;
     t->state = UE_RAN_TRANSPORT_SEARCHING;
@@ -650,7 +651,7 @@ void ue_ran_transport_stop(struct ue_ran_transport_ctx *t)
     t->state = UE_RAN_TRANSPORT_IDLE;
     memset(t->cells, 0, sizeof(t->cells));
     t->cell_count = 0;
-    t->serving_cell_id = -1;
+    set_serving_cell_locked(t, -1);
     /* A resolution in progress is abandoned (its helper killed). */
     if (t->dns_thread_started)
         dns_wake(t);
@@ -730,10 +731,21 @@ void ue_ran_transport_deinit(struct ue_ran_transport_ctx *t)
     t->socket_fd = -1;
     t->wake_rd = t->wake_wr = -1;
     t->dns_wake_rd = t->dns_wake_wr = -1;
-    t->serving_cell_id = -1;
+    set_serving_cell_locked(t, -1);   /* no thread left to wake */
 }
 
 /* ---- Cell management (link_lock held) ---- */
+
+/* The one writer of serving_cell_id: a change (none <-> some included) bumps
+ * serving_epoch and has the rx thread wake the engine (ran_step). */
+static void set_serving_cell_locked(struct ue_ran_transport_ctx *t, int id)
+{
+    if (t->serving_cell_id == id)
+        return;
+    t->serving_cell_id = id;
+    atomic_fetch_add(&t->serving_epoch, 1);
+    t->serving_changed = true;
+}
 
 static struct ue_ran_cell_info *find_cell_by_sti(struct ue_ran_transport_ctx *t,
                                                   uint64_t sti)
@@ -772,9 +784,15 @@ static struct ue_ran_cell_info *alloc_cell(struct ue_ran_transport_ctx *t)
     return NULL;
 }
 
+/*
+ * The strongest cell serves. The current serving cell is kept unless
+ * another is strictly stronger: equal cells never ping-pong, and a static
+ * radio never changes cell (nor wakes the engine) on a heartbeat ack.
+ */
 static void select_best_serving_cell(struct ue_ran_transport_ctx *t)
 {
-    int i, best_dbm = -999, best_id = -1;
+    const struct ue_ran_cell_info *cur = find_cell_by_id(t, t->serving_cell_id);
+    int i, best_dbm = cur ? cur->dbm : -999, best_id = cur ? cur->cell_id : -1;
 
     for (i = 0; i < UE_RAN_TRANSPORT_MAX_CELLS; i++) {
         if (t->cells[i].valid && t->cells[i].dbm > best_dbm) {
@@ -782,7 +800,7 @@ static void select_best_serving_cell(struct ue_ran_transport_ctx *t)
             best_id = t->cells[i].cell_id;
         }
     }
-    t->serving_cell_id = best_id;
+    set_serving_cell_locked(t, best_id);
 }
 
 /* Cells whose last heartbeat ack is older than heartbeat_timeout_ms. */
@@ -1156,7 +1174,7 @@ static int ran_step(struct ue_ran_transport_ctx *t, int fd, uint64_t now_ms,
                     uint64_t *next_deadline_ms)
 {
     int events = 0, rx;
-    bool changed, more = false, hb_kick;
+    bool changed, serving_changed, more = false, hb_kick;
     uint64_t next;
 
     expire_cells(t, now_ms);
@@ -1191,6 +1209,8 @@ static int ran_step(struct ue_ran_transport_ctx *t, int fd, uint64_t now_ms,
 
     pthread_mutex_lock(&t->link_lock);
     changed = update_state_locked(t);
+    serving_changed = t->serving_changed;
+    t->serving_changed = false;
     next = next_cell_expiry_locked(t);
     pthread_mutex_unlock(&t->link_lock);
 
@@ -1206,7 +1226,7 @@ static int ran_step(struct ue_ran_transport_ctx *t, int fd, uint64_t now_ms,
 
     /* Wake the engine without any transport lock held: it takes its own
      * lock, then rx_lock to dequeue. */
-    if ((changed || t->nas_queued) && t->on_event)
+    if ((changed || serving_changed || t->nas_queued) && t->on_event)
         t->on_event(t->on_event_ctx);
     t->nas_queued = false;
 
@@ -1464,4 +1484,29 @@ int ue_ran_transport_serving_cell_dbm(const struct ue_ran_transport_ctx *t)
     }
     pthread_mutex_unlock(&m->link_lock);
     return dbm;
+}
+
+bool ue_ran_transport_get_serving_cell(const struct ue_ran_transport_ctx *t,
+                                       struct ue_ran_serving_cell *out)
+{
+    struct ue_ran_transport_ctx *m = (struct ue_ran_transport_ctx *)t;
+    const struct ue_ran_cell_info *cell;
+
+    out->cell_id = -1;
+    out->sti = 0;
+    out->dbm = -999;
+    out->epoch = 0;
+    if (!t)
+        return false;
+
+    pthread_mutex_lock(&m->link_lock);
+    out->epoch = atomic_load(&m->serving_epoch);
+    cell = find_cell_by_id(m, m->serving_cell_id);
+    if (cell) {
+        out->cell_id = cell->cell_id;
+        out->sti = cell->sti;
+        out->dbm = cell->dbm;
+    }
+    pthread_mutex_unlock(&m->link_lock);
+    return cell != NULL;
 }

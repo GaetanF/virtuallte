@@ -9,12 +9,15 @@
  *   - a hostname is resolved off the datagram path and heartbeated;
  *   - concurrent senders during stop/start cycles, then deinit (TSan);
  *   - the RLS STI: drawn per process, at every start and context reset,
- *     and published safely to concurrent senders.
+ *     and published safely to concurrent senders;
+ *   - a change of serving cell wakes the engine once; a static radio (and
+ *     equal cells) neither changes cell nor wakes it on heartbeat acks.
  */
 #include "../src/ue_engine/ue_ran_resolver.h"
 #include "../src/ue_engine/ue_ran_transport.h"
 #include "../src/ue_engine/ue_rls.h"
 #include "../src/common/mono_wait.h"
+#include "loopback_gnb.h"
 
 #include <arpa/inet.h>
 #include <assert.h>
@@ -29,9 +32,12 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
-static int g_gnb = -1;
-static uint16_t g_port;
+/* Two fake gNBs: A (g_gnb) for every test, B (g_gnb2) for a change of
+ * serving cell. */
+static struct loopback_gnb g_gnb = { -1, 0 }, g_gnb2 = { -1, 0 };
 static atomic_int g_events;
+
+#define DEFAULT_CELL_STI 0x1122334455667788ull
 
 static void on_event(void *arg)
 {
@@ -39,93 +45,10 @@ static void on_event(void *arg)
     atomic_fetch_add(&g_events, 1);
 }
 
-static void gnb_open(void)
-{
-    struct sockaddr_in a;
-    socklen_t al = sizeof(a);
-
-    g_gnb = socket(AF_INET, SOCK_DGRAM, 0);
-    assert(g_gnb >= 0);
-    memset(&a, 0, sizeof(a));
-    a.sin_family = AF_INET;
-    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    assert(bind(g_gnb, (struct sockaddr *)&a, sizeof(a)) == 0);
-    assert(getsockname(g_gnb, (struct sockaddr *)&a, &al) == 0);
-    g_port = ntohs(a.sin_port);
-}
-
-/* Next RLS message from the UE within timeout_ms: its type, or -1. */
-static int gnb_recv(int timeout_ms, struct ue_rls_message *msg,
-                    struct sockaddr_in *from, uint8_t *buf, size_t cap)
-{
-    struct pollfd p = { .fd = g_gnb, .events = POLLIN };
-    socklen_t fl = sizeof(*from);
-    ssize_t n;
-
-    if (poll(&p, 1, timeout_ms) <= 0)
-        return -1;
-    n = recvfrom(g_gnb, buf, cap, 0, (struct sockaddr *)from, &fl);
-    if (n <= 0 || ue_rls_decode(&ue_rls_default_version, buf, (size_t)n, msg) < 0)
-        return -1;
-    return (int)msg->type;
-}
-
-/* Wait for a heartbeat (other messages skipped). */
-static int gnb_wait_heartbeat(int timeout_ms, struct sockaddr_in *from)
-{
-    uint64_t end = mono_now_ms() + (uint64_t)timeout_ms;
-    uint8_t buf[512];
-    struct ue_rls_message msg;
-
-    for (;;) {
-        uint64_t now = mono_now_ms();
-        if (now >= end)
-            return -1;
-        if (gnb_recv((int)(end - now), &msg, from, buf, sizeof(buf)) ==
-            UE_RLS_HEARTBEAT)
-            return 0;
-    }
-}
-
-/* Wait for a heartbeat and return its STI (other messages skipped). */
-static int gnb_wait_heartbeat_sti(int timeout_ms, struct sockaddr_in *from,
-                                  uint64_t *sti)
-{
-    uint64_t end = mono_now_ms() + (uint64_t)timeout_ms;
-    uint8_t buf[512];
-    struct ue_rls_message msg;
-
-    for (;;) {
-        uint64_t now = mono_now_ms();
-        if (now >= end)
-            return -1;
-        if (gnb_recv((int)(end - now), &msg, from, buf, sizeof(buf)) ==
-            UE_RLS_HEARTBEAT) {
-            *sti = msg.u.heartbeat.sti;
-            return 0;
-        }
-    }
-}
-
-/* Discard whatever the UE already sent. */
-static void gnb_drain(void)
-{
-    struct pollfd p = { .fd = g_gnb, .events = POLLIN };
-    uint8_t buf[2048];
-
-    while (poll(&p, 1, 0) > 0)
-        (void)recv(g_gnb, buf, sizeof(buf), 0);
-}
-
+/* gNB A acknowledges as the default cell, at -80 dBm. */
 static void gnb_send_hb_ack(const struct sockaddr_in *to)
 {
-    uint8_t ack[17] = { UE_RLS_COMPAT_MARKER, UE_RLS_DEFAULT_VERSION_MAJOR,
-                        UE_RLS_DEFAULT_VERSION_MINOR,
-                        UE_RLS_DEFAULT_VERSION_PATCH, UE_RLS_HEARTBEAT_ACK,
-                        0x11,0x22,0x33,0x44, 0x55,0x66,0x77,0x88,
-                        0xff,0xff,0xff,0xb0 };
-    assert(sendto(g_gnb, ack, sizeof(ack), 0, (const struct sockaddr *)to,
-                  sizeof(*to)) == (ssize_t)sizeof(ack));
+    loopback_gnb_send_hb_ack(&g_gnb, to, DEFAULT_CELL_STI, -80);
 }
 
 static bool wait_state(struct ue_ran_transport_ctx *t,
@@ -147,7 +70,7 @@ static void configure(struct ue_ran_transport_ctx *t, const char *addr)
 
     ue_ran_transport_init(t);
     ue_ran_transport_set_event_cb(t, on_event, NULL);
-    assert(ue_ran_transport_configure(t, addrs, 1, g_port) == 0);
+    assert(ue_ran_transport_configure(t, addrs, 1, g_gnb.port) == 0);
 }
 
 /* Heartbeats on a 1 s cadence, connection, loss, downlink, stop/start. */
@@ -164,7 +87,7 @@ static void test_link(void)
 
     /* Not acknowledged: SEARCHING, exactly one heartbeat per interval. */
     while (mono_now_ms() - start < 3400) {
-        if (gnb_wait_heartbeat(100, &ue) == 0) {
+        if (loopback_gnb_wait_heartbeat(&g_gnb, 100, &ue, NULL) == 0) {
             uint64_t now = mono_now_ms();
             if (beats > 0)
                 assert(now - prev >= 900 && now - prev <= 1300);
@@ -202,21 +125,21 @@ static void test_link(void)
                                            UE_RLS_PDU_TYPE_RRC, 7,
                                            UE_RRC_CHANNEL_DL_DCCH, pdu, 3);
         assert(n > 0);
-        assert(sendto(g_gnb, wire, (size_t)n, 0, (struct sockaddr *)&ue,
+        assert(sendto(g_gnb.fd, wire, (size_t)n, 0, (struct sockaddr *)&ue,
                       sizeof(ue)) == n);
         for (int i = 0; i < 100 && atomic_load(&g_events) == ev; i++)
             usleep(2000);
         assert(atomic_load(&g_events) > ev);
         assert(ue_ran_transport_recv_nas_pdu(&t, got, sizeof(got), &ch) == 3);
         assert(ch == UE_RRC_CHANNEL_DL_DCCH && memcmp(got, pdu, 3) == 0);
-        while (!acked && (type = gnb_recv(500, &msg, &from, buf, sizeof(buf))) >= 0)
+        while (!acked && (type = loopback_gnb_recv(&g_gnb, 500, &msg, &from, buf, sizeof(buf))) >= 0)
             if (type == UE_RLS_PDU_TRANSMISSION_ACK)
                 acked = msg.u.pdu_ack.count == 1 && msg.u.pdu_ack.pdu_ids[0] == 7;
         assert(acked);
 
         /* Uplink NAS reaches the serving cell. */
         assert(ue_ran_transport_send_nas_pdu(&t, pdu, 3, UE_RRC_CHANNEL_UL_DCCH) == 0);
-        while ((type = gnb_recv(500, &msg, &from, buf, sizeof(buf))) >= 0 &&
+        while ((type = loopback_gnb_recv(&g_gnb, 500, &msg, &from, buf, sizeof(buf))) >= 0 &&
                type != UE_RLS_PDU_TRANSMISSION)
             ;
         assert(type == UE_RLS_PDU_TRANSMISSION &&
@@ -236,7 +159,7 @@ static void test_link(void)
                                          UE_RRC_CHANNEL_UL_DCCH) < 0);
 
     /* Still heartbeating while LOST; an ack reconnects. */
-    assert(gnb_wait_heartbeat(1200, &ue) == 0);
+    assert(loopback_gnb_wait_heartbeat(&g_gnb, 1200, &ue, NULL) == 0);
     gnb_send_hb_ack(&ue);
     assert(wait_state(&t, UE_RAN_TRANSPORT_CONNECTED, 200));
 
@@ -244,13 +167,13 @@ static void test_link(void)
     ue_ran_transport_stop(&t);
     assert(t.state == UE_RAN_TRANSPORT_IDLE);
     usleep(50 * 1000);
-    gnb_drain();   /* one may have been in flight */
-    assert(gnb_wait_heartbeat(1500, &ue) < 0);
+    loopback_gnb_drain(&g_gnb);   /* one may have been in flight */
+    assert(loopback_gnb_wait_heartbeat(&g_gnb, 1500, &ue, NULL) < 0);
 
     /* Radio on again: a fresh session heartbeats at once. */
     start = mono_now_ms();
     assert(ue_ran_transport_start(&t) == 0);
-    assert(gnb_wait_heartbeat(300, &ue) == 0);
+    assert(loopback_gnb_wait_heartbeat(&g_gnb, 300, &ue, NULL) == 0);
     assert(mono_now_ms() - start < 300);
     gnb_send_hb_ack(&ue);
     assert(wait_state(&t, UE_RAN_TRANSPORT_CONNECTED, 200));
@@ -271,7 +194,7 @@ static void test_hostname(void)
     configure(&t, "localhost");
     assert(!t.gnb_list[0].literal && !t.gnb_list[0].resolved);
     assert(ue_ran_transport_start(&t) == 0);
-    assert(gnb_wait_heartbeat(1500, &ue) == 0);
+    assert(loopback_gnb_wait_heartbeat(&g_gnb, 1500, &ue, NULL) == 0);
     gnb_send_hb_ack(&ue);
     assert(wait_state(&t, UE_RAN_TRANSPORT_CONNECTED, 300));
     start = mono_now_ms();
@@ -314,7 +237,7 @@ static void test_concurrent_stop_start(void)
     for (int i = 0; i < 2; i++)
         assert(pthread_create(&th[i], NULL, sender, &a) == 0);
     for (int cycle = 0; cycle < 20; cycle++) {
-        if (gnb_wait_heartbeat(300, &ue) == 0)
+        if (loopback_gnb_wait_heartbeat(&g_gnb, 300, &ue, NULL) == 0)
             gnb_send_hb_ack(&ue);
         usleep(5000);
         ue_ran_transport_stop(&t);
@@ -327,7 +250,7 @@ static void test_concurrent_stop_start(void)
     start = mono_now_ms();
     ue_ran_transport_deinit(&t);
     assert(mono_now_ms() - start < 300);
-    gnb_drain();
+    loopback_gnb_drain(&g_gnb);
     printf("  concurrent senders with stop/start cycles ok\n");
 }
 
@@ -403,7 +326,8 @@ static void test_sti_distinct_across_processes(void)
 
             close(gate[1]);
             configure(&t, "127.0.0.1");
-            close(g_gnb);             /* the parent is the gNB */
+            close(g_gnb.fd);          /* the parent is the gNB */
+            close(g_gnb2.fd);
             if (ue_ran_transport_start(&t) != 0)
                 _exit(2);
             while (read(gate[0], &c, 1) < 0 && errno == EINTR)
@@ -420,7 +344,7 @@ static void test_sti_distinct_across_processes(void)
         uint64_t s;
         uint16_t p;
 
-        if (gnb_wait_heartbeat_sti((int)(end - mono_now_ms()), &ue, &s) < 0)
+        if (loopback_gnb_wait_heartbeat(&g_gnb, (int)(end - mono_now_ms()), &ue, &s) < 0)
             break;
         p = ntohs(ue.sin_port);
         if (seen == 1 && p == port[0])
@@ -436,7 +360,7 @@ static void test_sti_distinct_across_processes(void)
         assert(waitpid(pid[i], &st, 0) == pid[i]);
         assert(WIFEXITED(st) && WEXITSTATUS(st) == 0);
     }
-    gnb_drain();
+    loopback_gnb_drain(&g_gnb);
     printf("  two processes: port %u sti %016llx, port %u sti %016llx\n",
            port[0], (unsigned long long)sti[0],
            port[1], (unsigned long long)sti[1]);
@@ -455,26 +379,26 @@ static void test_sti_lifecycle(void)
 
     configure(&t, "127.0.0.1");
     assert(ue_ran_transport_start(&t) == 0);
-    assert(gnb_wait_heartbeat_sti(500, &ue, &s1) == 0);
+    assert(loopback_gnb_wait_heartbeat(&g_gnb, 500, &ue, &s1) == 0);
 
     ue_ran_transport_stop(&t);
     usleep(50 * 1000);
-    gnb_drain();                      /* no stale heartbeat of session 1 */
+    loopback_gnb_drain(&g_gnb);                      /* no stale heartbeat of session 1 */
     assert(ue_ran_transport_start(&t) == 0);
-    assert(gnb_wait_heartbeat_sti(500, &ue, &s2) == 0);
+    assert(loopback_gnb_wait_heartbeat(&g_gnb, 500, &ue, &s2) == 0);
     printf("  start: s1 %016llx, restart: s2 %016llx\n",
            (unsigned long long)s1, (unsigned long long)s2);
     assert(s1 != 0 && s2 != 0);
     assert(s2 != s1);
 
     assert(ue_ran_transport_refresh_sti(&t) == 0);
-    gnb_drain();                      /* heartbeats with s2 already arrived */
-    assert(gnb_wait_heartbeat_sti(1500, &ue, &s3) == 0);
+    loopback_gnb_drain(&g_gnb);                      /* heartbeats with s2 already arrived */
+    assert(loopback_gnb_wait_heartbeat(&g_gnb, 1500, &ue, &s3) == 0);
     printf("  refresh: s3 %016llx\n", (unsigned long long)s3);
     assert(s3 != 0 && s3 != s2);
 
     ue_ran_transport_deinit(&t);
-    gnb_drain();
+    loopback_gnb_drain(&g_gnb);
     printf("  STI new at each start and refresh ok\n");
 }
 
@@ -542,7 +466,7 @@ static void test_sti_refresh_concurrent(void)
     r.t = &t;
     configure(&t, "127.0.0.1");
     assert(ue_ran_transport_start(&t) == 0);
-    assert(gnb_wait_heartbeat_sti(500, &ue, &initial) == 0);
+    assert(loopback_gnb_wait_heartbeat(&g_gnb, 500, &ue, &initial) == 0);
     gnb_send_hb_ack(&ue);
     for (int i = 0; i < 100 && !ue_ran_transport_is_connected(&t); i++)
         usleep(2000);
@@ -553,7 +477,7 @@ static void test_sti_refresh_concurrent(void)
     /* The gNB reads what arrives while both run. */
     end = mono_now_ms() + 1000;
     while (mono_now_ms() < end && nobs < (int)(sizeof(observed) / sizeof(observed[0]))) {
-        type = gnb_recv(50, &msg, &from, buf, sizeof(buf));
+        type = loopback_gnb_recv(&g_gnb, 50, &msg, &from, buf, sizeof(buf));
         if (type == UE_RLS_PDU_TRANSMISSION)
             observed[nobs++] = msg.u.pdu_tx.sti;
         else if (type == UE_RLS_HEARTBEAT)
@@ -565,7 +489,7 @@ static void test_sti_refresh_concurrent(void)
         pthread_join(th[i], NULL);
     /* Whatever is still queued was sent before the joins. */
     while (nobs < (int)(sizeof(observed) / sizeof(observed[0])) &&
-           (type = gnb_recv(0, &msg, &from, buf, sizeof(buf))) >= 0) {
+           (type = loopback_gnb_recv(&g_gnb, 0, &msg, &from, buf, sizeof(buf))) >= 0) {
         if (type == UE_RLS_PDU_TRANSMISSION)
             observed[nobs++] = msg.u.pdu_tx.sti;
         else if (type == UE_RLS_HEARTBEAT)
@@ -587,19 +511,158 @@ static void test_sti_refresh_concurrent(void)
         for (int i = 0; i < 100 && !ue_ran_transport_is_connected(&t); i++)
             usleep(2000);
         assert(ue_ran_transport_is_connected(&t));
-        gnb_drain();
+        loopback_gnb_drain(&g_gnb);
         assert(ue_ran_transport_send_nas_pdu(&t, pdu, sizeof(pdu),
                                              UE_RRC_CHANNEL_UL_DCCH) == 0);
-        while ((type = gnb_recv(500, &msg, &from, buf, sizeof(buf))) >= 0 &&
+        while ((type = loopback_gnb_recv(&g_gnb, 500, &msg, &from, buf, sizeof(buf))) >= 0 &&
                type != UE_RLS_PDU_TRANSMISSION)
             ;
         assert(type == UE_RLS_PDU_TRANSMISSION);
         assert(msg.u.pdu_tx.sti == r.drawn[STI_ROUNDS - 1]);
     }
     ue_ran_transport_deinit(&t);
-    gnb_drain();
+    loopback_gnb_drain(&g_gnb);
     printf("  %d sends, %d datagrams observed during %d refreshes ok\n",
            r.sent, nobs, STI_ROUNDS);
+}
+
+/* ---- Serving cell: a change wakes the engine, a static radio does not ---- */
+
+#define CELL_A_STI 0xA1ull
+#define CELL_B_STI 0xB2ull
+
+/* Endpoint A = g_gnb, endpoint B = g_gnb2: started, and the UE's address
+ * learnt from A's first heartbeat. */
+static void start_two_gnbs(struct ue_ran_transport_ctx *t,
+                           struct sockaddr_in *ue)
+{
+    configure(t, "127.0.0.1");
+    assert(ue_ran_transport_add_gnb(t, "127.0.0.1", g_gnb2.port) == 0);
+    loopback_gnb_drain(&g_gnb);
+    loopback_gnb_drain(&g_gnb2);
+    assert(ue_ran_transport_start(t) == 0);
+    assert(loopback_gnb_wait_heartbeat(&g_gnb, 500, ue, NULL) == 0);
+}
+
+/* The UE has processed every ack up to one that set the serving cell's dBm
+ * to dbm (acks from both gNBs reach its single socket in order). */
+static bool wait_serving_dbm(const struct ue_ran_transport_ctx *t, int dbm,
+                             int timeout_ms)
+{
+    uint64_t end = mono_now_ms() + (uint64_t)timeout_ms;
+
+    while (mono_now_ms() < end) {
+        if (ue_ran_transport_serving_cell_dbm(t) == dbm)
+            return true;
+        usleep(2000);
+    }
+    return ue_ran_transport_serving_cell_dbm(t) == dbm;
+}
+
+static bool wait_events_above(int ev, int timeout_ms)
+{
+    uint64_t end = mono_now_ms() + (uint64_t)timeout_ms;
+
+    while (mono_now_ms() < end) {
+        if (atomic_load(&g_events) > ev)
+            return true;
+        usleep(2000);
+    }
+    return atomic_load(&g_events) > ev;
+}
+
+static void test_serving_cell_change(void)
+{
+    struct ue_ran_transport_ctx t;
+    struct ue_ran_serving_cell sc;
+    struct sockaddr_in ue;
+    uint32_t e_a;
+    int ev;
+
+    start_two_gnbs(&t, &ue);
+    loopback_gnb_send_hb_ack(&g_gnb, &ue, CELL_A_STI, -80);
+    assert(wait_state(&t, UE_RAN_TRANSPORT_CONNECTED, 200));
+    assert(wait_serving_dbm(&t, -80, 200));
+    assert(ue_ran_transport_get_serving_cell(&t, &sc));
+    assert(sc.sti == CELL_A_STI && sc.dbm == -80);
+    e_a = sc.epoch;
+
+    /* B is heard stronger: the serving cell moves to B, and the engine is
+     * woken although the transport stays CONNECTED. */
+    ev = atomic_load(&g_events);
+    loopback_gnb_send_hb_ack(&g_gnb2, &ue, CELL_B_STI, -60);
+    assert(wait_serving_dbm(&t, -60, 200));
+    assert(t.state == UE_RAN_TRANSPORT_CONNECTED);
+    assert(wait_events_above(ev, 200));
+    assert(ue_ran_transport_get_serving_cell(&t, &sc));
+    assert(sc.sti == CELL_B_STI && sc.dbm == -60);
+    assert(sc.epoch == e_a + 1);
+
+    /* A static radio: acks from both cells, unchanged, neither change the
+     * serving cell nor wake the engine. The last ack (B at -61) marks the
+     * end: once its dBm is seen, every ack before it was processed. */
+    usleep(20000);   /* let the wake-up above settle */
+    ev = atomic_load(&g_events);
+    for (int i = 0; i < 10; i++) {
+        loopback_gnb_send_hb_ack(&g_gnb, &ue, CELL_A_STI, -80);
+        loopback_gnb_send_hb_ack(&g_gnb2, &ue, CELL_B_STI, -60);
+    }
+    loopback_gnb_send_hb_ack(&g_gnb2, &ue, CELL_B_STI, -61);
+    assert(wait_serving_dbm(&t, -61, 500));
+    usleep(20000);
+    assert(ue_ran_transport_get_serving_cell(&t, &sc));
+    assert(sc.sti == CELL_B_STI && sc.epoch == e_a + 1);
+    assert(t.state == UE_RAN_TRANSPORT_CONNECTED);
+    assert(atomic_load(&g_events) == ev);
+
+    ue_ran_transport_deinit(&t);
+    loopback_gnb_drain(&g_gnb);
+    loopback_gnb_drain(&g_gnb2);
+    printf("  serving cell change: one wake-up, none per ack ok\n");
+}
+
+/* Equal cells: the serving one is kept, whatever the slot order. */
+static void test_serving_cell_stable_on_equal_dbm(void)
+{
+    struct ue_ran_transport_ctx t;
+    struct ue_ran_serving_cell sc;
+    struct sockaddr_in ue;
+    uint32_t e_b;
+    int ev;
+
+    start_two_gnbs(&t, &ue);
+    /* A first: it takes the lower slot of the cell table. */
+    loopback_gnb_send_hb_ack(&g_gnb, &ue, CELL_A_STI, -90);
+    assert(wait_state(&t, UE_RAN_TRANSPORT_CONNECTED, 200));
+    assert(wait_serving_dbm(&t, -90, 200));
+    ev = atomic_load(&g_events);
+    loopback_gnb_send_hb_ack(&g_gnb2, &ue, CELL_B_STI, -70);
+    assert(wait_serving_dbm(&t, -70, 200));
+    assert(wait_events_above(ev, 200));   /* B's switch woke the engine */
+    assert(ue_ran_transport_get_serving_cell(&t, &sc));
+    assert(sc.sti == CELL_B_STI);
+    e_b = sc.epoch;
+
+    /* A rises to B's level: alternating acks, B stays. */
+    usleep(20000);
+    ev = atomic_load(&g_events);
+    for (int i = 0; i < 20; i++) {
+        if (i % 2 == 0)
+            loopback_gnb_send_hb_ack(&g_gnb, &ue, CELL_A_STI, -70);
+        else
+            loopback_gnb_send_hb_ack(&g_gnb2, &ue, CELL_B_STI, -70);
+    }
+    loopback_gnb_send_hb_ack(&g_gnb2, &ue, CELL_B_STI, -69);   /* end mark */
+    assert(wait_serving_dbm(&t, -69, 500));
+    usleep(20000);
+    assert(ue_ran_transport_get_serving_cell(&t, &sc));
+    assert(sc.sti == CELL_B_STI && sc.epoch == e_b);
+    assert(atomic_load(&g_events) == ev);
+
+    ue_ran_transport_deinit(&t);
+    loopback_gnb_drain(&g_gnb);
+    loopback_gnb_drain(&g_gnb2);
+    printf("  equal cells: the serving one is kept ok\n");
 }
 
 int main(int argc, char **argv)
@@ -617,15 +680,19 @@ int main(int argc, char **argv)
             return rc;
     }
     assert(ue_ran_resolver_use_self() == 0);
-    gnb_open();
+    loopback_gnb_open(&g_gnb);
+    loopback_gnb_open(&g_gnb2);
     test_sti_distinct_across_processes();   /* forks: before any thread */
     test_sti_lifecycle();
     test_sti_refresh_concurrent();
     test_link();
+    test_serving_cell_change();
+    test_serving_cell_stable_on_equal_dbm();
     test_hostname();
     test_resolver_hang();
     test_concurrent_stop_start();
-    close(g_gnb);
+    loopback_gnb_close(&g_gnb);
+    loopback_gnb_close(&g_gnb2);
     printf("ue_ran_transport_test: all tests passed\n");
     return 0;
 }

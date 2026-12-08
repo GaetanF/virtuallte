@@ -1,6 +1,7 @@
 #include "ue_engine.h"
 
 #include <errno.h>
+#include <stdatomic.h>
 #include <string.h>
 #include <strings.h>
 #include <stdlib.h>
@@ -1199,6 +1200,23 @@ static int engine_real_tick(struct ue_context *ctx, uint64_t now_ms)
     }
 
     /*
+     * 1c. Serving cell change (the transport wakes us on it). Recorded only:
+     * what a change while RRC CONNECTED means (RLF, reselection) is not
+     * decided here. cell_id is the transport's local counter, not an NCI.
+     */
+    if (atomic_load(&ctx->ran.serving_epoch) != ctx->ran_serving_epoch_seen) {
+        struct ue_ran_serving_cell sc;
+        bool has_cell = ue_ran_transport_get_serving_cell(&ctx->ran, &sc);
+
+        ctx->ran_serving_epoch_seen = sc.epoch;
+        if (has_cell && ctx->ran_had_serving_cell)
+            LOG_INF(RAN, "serving cell changed id=%d", sc.cell_id);
+        else if (has_cell)   /* first cell: the transport logs it at INFO */
+            LOG_DBG(RAN, "serving cell changed id=%d", sc.cell_id);
+        ctx->ran_had_serving_cell = has_cell;
+    }
+
+    /*
      * 2. MM/SM ticks for timeout handling.
      *
      * In REAL backend, once the initial NAS was sent in RRCSetupComplete,
@@ -1616,6 +1634,7 @@ void ue_engine_progress_mark(const struct ue_engine *engine,
     out->ims_pdu_establishing = ctx->ims_pdu_establishing;
     out->ims_pdu_active = ctx->ims_pdu_active;
     out->has_session = ctx->up.has_session;
+    out->ran_serving_epoch = atomic_load(&ctx->ran.serving_epoch);
 }
 
 int ue_engine_set_radio(struct ue_engine *engine, bool on)
