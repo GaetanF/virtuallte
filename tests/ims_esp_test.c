@@ -4,6 +4,10 @@
  *
  * CK_IM / IK_IM are the CK / IK of TS 35.208 test set 1; the salts are the
  * ones of tests/ims_ipsec_kdf_test.c.
+ *
+ * Encapsulation (RFC 4303 transport mode, RFC 4106 AES-GCM): the layout, the
+ * IV / sequence number, an independent AES-GCM recomputation, the refusals
+ * (each leaving the sequence number unconsumed) and the counters.
  */
 #include <assert.h>
 #include <fcntl.h>
@@ -13,7 +17,9 @@
 #include <unistd.h>
 
 #include "../src/common/log.h"
+#include "../src/common/vlte_crypto.h"
 #include "../src/ims_service/ims_esp.h"
+#include "../src/ims_service/ims_ip.h"
 
 #define V_CK_IM        "b40ba9a3c58b2a05bbf0d987b21bf8cb"
 #define V_IK_IM        "f769bcd751044604127672711c6d3441"
@@ -391,6 +397,598 @@ static void test_two_sets_coexist(void)
     wipe_params(&pb);
 }
 
+/* --- encapsulation ------------------------------------------------------ */
+
+static const char SIP_PAYLOAD[] = "REGISTER sip:ims SIP/2.0\r\n\r\n";
+#define SIP_LEN      28u                        /* strlen(SIP_PAYLOAD) */
+#define UDP_LEN      36u                        /* 8 + 28 */
+#define CT_LEN       40u                        /* 36 + pad 2 + 2, multiple of 4 */
+#define ESP_LEN      72u                        /* 8 + 8 + 40 + 16 */
+#define V4_OUT_LEN   92u                        /* 20 + 72 */
+#define V6_OUT_LEN   112u                       /* 40 + 72 */
+
+static const uint8_t UE_V4[4] = { 10, 46, 0, 2 }, PCSCF_V4[4] = { 10, 46, 0, 1 };
+
+static uint16_t be16(const uint8_t *p)
+{
+    return (uint16_t)((p[0] << 8) | p[1]);
+}
+
+static void put16(uint8_t *p, uint16_t v)
+{
+    p[0] = (uint8_t)(v >> 8);
+    p[1] = (uint8_t)v;
+}
+
+/* RFC 1071 one's complement sum over n bytes (n even). */
+static uint16_t ones_sum(const uint8_t *p, size_t n)
+{
+    uint32_t s = 0;
+
+    for (size_t i = 0; i + 1 < n; i += 2)
+        s += be16(p + i);
+    while (s >> 16)
+        s = (s & 0xFFFF) + (s >> 16);
+    return (uint16_t)s;
+}
+
+static int v4_csum_ok(const uint8_t *h)
+{
+    return ones_sum(h, (size_t)(h[0] & 0x0F) * 4) == 0xFFFF;
+}
+
+static void v4_fix_csum(uint8_t *h)
+{
+    put16(h + 10, 0);
+    put16(h + 10, (uint16_t)~ones_sum(h, (size_t)(h[0] & 0x0F) * 4));
+}
+
+static size_t build_v4(uint8_t *b, size_t cap, uint16_t sp, uint16_t dp,
+                       const void *pl, size_t n)
+{
+    int len = ims_ip_build_udp_ipv4(b, cap, UE_V4, PCSCF_V4, sp, dp, pl, n);
+
+    assert(len > 0);
+    return (size_t)len;
+}
+
+/* fd00::2 -> fd00::1, next header nh, then a UDP header whose checksum is a
+ * marker (encap leaves it untouched). */
+static size_t build_v6(uint8_t *b, size_t cap, uint16_t sp, uint16_t dp,
+                       const void *pl, size_t n, uint8_t nh)
+{
+    size_t udp_len = 8 + n;
+
+    assert(cap >= 40 + udp_len && udp_len <= 0xFFFF);
+    memset(b, 0, 48);
+    b[0] = 0x60;
+    put16(b + 4, (uint16_t)udp_len);
+    b[6] = nh;
+    b[7] = 64;
+    b[8] = 0xfd; b[23] = 2;
+    b[24] = 0xfd; b[39] = 1;
+    put16(b + 40, sp);
+    put16(b + 42, dp);
+    put16(b + 44, (uint16_t)udp_len);
+    put16(b + 46, 0xBEEF);
+    if (n)
+        memcpy(b + 48, pl, n);
+    return 40 + udp_len;
+}
+
+static void install_1(struct ims_esp *e)
+{
+    struct ims_esp_set_params p = params_1();
+
+    ims_esp_init(e, NULL);
+    assert(ims_esp_install(e, &p, 1000) == IMS_ESP_OK);
+    wipe_params(&p);
+}
+
+/*
+ * The expected ciphertext || ICV, computed here from the RFC 4106 / RFC 4303
+ * rules: nonce = salt || IV(seq, 64-bit BE), AAD = SPI || Seq, plaintext =
+ * UDP | 01 02 .. | pad length | 17 with (udp_len + 2) padded to 4.
+ */
+static size_t expect_ct(const char *salt_hex, uint32_t spi, uint32_t seq,
+                        const uint8_t *udp, size_t udp_len, uint8_t *ct_tag)
+{
+    uint8_t nonce[12], aad[8], pt[2048];
+    size_t pad = (4 - (udp_len + 2) % 4) % 4, n = udp_len + pad + 2;
+
+    assert(n <= sizeof(pt));
+    unhex(salt_hex, nonce, 4);
+    memset(nonce + 4, 0, 4);
+    nonce[8] = (uint8_t)(seq >> 24); nonce[9] = (uint8_t)(seq >> 16);
+    nonce[10] = (uint8_t)(seq >> 8); nonce[11] = (uint8_t)seq;
+    aad[0] = (uint8_t)(spi >> 24); aad[1] = (uint8_t)(spi >> 16);
+    aad[2] = (uint8_t)(spi >> 8); aad[3] = (uint8_t)spi;
+    memcpy(aad + 4, nonce + 8, 4);
+    memcpy(pt, udp, udp_len);
+    for (size_t i = 0; i < pad; i++)
+        pt[udp_len + i] = (uint8_t)(i + 1);
+    pt[udp_len + pad] = (uint8_t)pad;
+    pt[udp_len + pad + 1] = 17;
+    assert(vlte_crypto_aes128_gcm_seal(ck_im, nonce, aad, 8, pt, n, ct_tag, ct_tag + n) == 0);
+    return n + 16;
+}
+
+/* Decrypts the ESP part esp[0..esp_len) with salt into pt; returns the
+ * plaintext length. */
+static size_t open_esp(const char *salt_hex, const uint8_t *esp, size_t esp_len, uint8_t *pt)
+{
+    uint8_t nonce[12];
+    size_t n = esp_len - 16 - 16;
+
+    unhex(salt_hex, nonce, 4);
+    memcpy(nonce + 4, esp + 8, 8);
+    assert(vlte_crypto_aes128_gcm_open(ck_im, nonce, esp, 8, esp + 16, n,
+                                       esp + 16 + n, pt) == 0);
+    return n;
+}
+
+static void test_encap_ipv4_gcm_layout(void)
+{
+    struct ims_esp e;
+    uint8_t ip[128], out[256], want[128];
+    size_t ip_len, out_len = 0, want_len;
+
+    install_1(&e);
+    ip_len = build_v4(ip, sizeof(ip), 5100, 6101, SIP_PAYLOAD, SIP_LEN);
+    assert(ip_len == 20 + UDP_LEN);
+
+    assert(ims_esp_encap(&e, ip, ip_len, out, sizeof(out), &out_len, 2000) == IMS_ESP_OK);
+    assert(out_len == V4_OUT_LEN);
+    assert(out[0] == 0x45 && out[9] == 50);
+    assert(be16(out + 2) == V4_OUT_LEN);
+    assert(v4_csum_ok(out));
+    /* The rest of the header is the input's. */
+    assert(memcmp(out + 4, ip + 4, 5) == 0);
+    assert(memcmp(out + 12, ip + 12, 8) == 0);
+
+    assert_hex(out + 20, 4, "001e8482");                /* SPI 2000002 */
+    assert_hex(out + 24, 4, "00000001");                /* Seq */
+    assert_hex(out + 28, 8, "0000000000000001");        /* IV */
+
+    want_len = expect_ct(V_SALT_UC_PS, 2000002, 1, ip + 20, UDP_LEN, want);
+    assert(want_len == CT_LEN + 16);
+    assert(memcmp(out + 36, want, want_len) == 0);
+
+    assert(e.sa[IMS_ESP_OUT_UC_PS].seq == 1);
+    assert(e.sa[IMS_ESP_OUT_UC_PS].c.packets == 1);
+    assert(e.sa[IMS_ESP_OUT_UC_PS].c.bytes == ESP_LEN);
+    assert(e.sa[IMS_ESP_OUT_US_PC].c.packets == 0);
+    ims_esp_destroy(&e);
+}
+
+/* IPv4 options are carried over and covered by the new header checksum. */
+static void test_encap_ipv4_options_kept(void)
+{
+    struct ims_esp e;
+    uint8_t ip[128], out[256], want[128];
+    size_t out_len = 0;
+
+    install_1(&e);
+    build_v4(ip + 4, sizeof(ip) - 4, 5100, 6101, SIP_PAYLOAD, SIP_LEN);
+    memmove(ip, ip + 4, 20);                    /* header */
+    ip[20] = 0x01; ip[21] = 0x01; ip[22] = 0x01; ip[23] = 0x00;   /* NOP NOP NOP EOL */
+    ip[0] = 0x46;
+    put16(ip + 2, 24 + UDP_LEN);
+    v4_fix_csum(ip);
+
+    assert(ims_esp_encap(&e, ip, 24 + UDP_LEN, out, sizeof(out), &out_len, 2000) == IMS_ESP_OK);
+    assert(out_len == 24 + ESP_LEN);
+    assert(out[0] == 0x46 && out[9] == 50 && be16(out + 2) == 24 + ESP_LEN);
+    assert_hex(out + 20, 4, "01010100");
+    assert(v4_csum_ok(out));
+    assert_hex(out + 24, 4, "001e8482");
+    expect_ct(V_SALT_UC_PS, 2000002, 1, ip + 24, UDP_LEN, want);
+    assert(memcmp(out + 40, want, CT_LEN + 16) == 0);
+    assert(e.sa[IMS_ESP_OUT_UC_PS].c.bytes == ESP_LEN);
+    ims_esp_destroy(&e);
+}
+
+static void test_gcm_iv_is_seq_and_strictly_increasing(void)
+{
+    struct ims_esp e;
+    uint8_t ip[128], out[256], want[128];
+    size_t ip_len, out_len;
+    static const char *const SEQ[] = { "00000001", "00000002", "00000003" };
+    static const char *const IV[] = { "0000000000000001", "0000000000000002",
+                                      "0000000000000003" };
+
+    install_1(&e);
+    ip_len = build_v4(ip, sizeof(ip), 5100, 6101, SIP_PAYLOAD, SIP_LEN);
+    for (uint32_t i = 0; i < 3; i++) {
+        out_len = 0;
+        assert(ims_esp_encap(&e, ip, ip_len, out, sizeof(out), &out_len, 2000) == IMS_ESP_OK);
+        assert_hex(out + 24, 4, SEQ[i]);
+        assert_hex(out + 28, 8, IV[i]);
+        expect_ct(V_SALT_UC_PS, 2000002, i + 1, ip + 20, UDP_LEN, want);
+        assert(memcmp(out + 36, want, CT_LEN + 16) == 0);
+    }
+    assert(e.sa[IMS_ESP_OUT_UC_PS].seq == 3);
+    assert(e.sa[IMS_ESP_OUT_UC_PS].c.packets == 3);
+    assert(e.sa[IMS_ESP_OUT_UC_PS].c.bytes == 3 * ESP_LEN);
+    ims_esp_destroy(&e);
+}
+
+static void test_same_plaintext_two_out_sas_differs(void)
+{
+    struct ims_esp e;
+    uint8_t ip_a[128], ip_b[128], out_a[256], out_b[256], want[128];
+    size_t la, lb, oa = 0, ob = 0;
+
+    install_1(&e);
+    la = build_v4(ip_a, sizeof(ip_a), 5100, 6101, SIP_PAYLOAD, SIP_LEN);
+    lb = build_v4(ip_b, sizeof(ip_b), 5101, 6100, SIP_PAYLOAD, SIP_LEN);
+    assert(ims_esp_encap(&e, ip_a, la, out_a, sizeof(out_a), &oa, 2000) == IMS_ESP_OK);
+    assert(ims_esp_encap(&e, ip_b, lb, out_b, sizeof(out_b), &ob, 2000) == IMS_ESP_OK);
+    assert(oa == V4_OUT_LEN && ob == V4_OUT_LEN);
+
+    assert_hex(out_b + 20, 4, "001e8481");             /* SPI 2000001 */
+    assert_hex(out_b + 24, 4, "00000001");
+    assert(memcmp(out_a + 36, out_b + 36, CT_LEN + 16) != 0);
+    expect_ct(V_SALT_US_PC, 2000001, 1, ip_b + 20, UDP_LEN, want);
+    assert(memcmp(out_b + 36, want, CT_LEN + 16) == 0);
+    assert(e.sa[IMS_ESP_OUT_UC_PS].c.packets == 1);
+    assert(e.sa[IMS_ESP_OUT_US_PC].c.packets == 1);
+    assert(e.sa[IMS_ESP_OUT_US_PC].seq == 1);
+    ims_esp_destroy(&e);
+}
+
+static void test_encap_ipv6_layout(void)
+{
+    struct ims_esp e;
+    uint8_t ip[128], out[256], pt[128], want[128];
+    size_t ip_len, out_len = 0, n;
+
+    install_1(&e);
+    ip_len = build_v6(ip, sizeof(ip), 5100, 6101, SIP_PAYLOAD, SIP_LEN, 17);
+    assert(ims_esp_encap(&e, ip, ip_len, out, sizeof(out), &out_len, 2000) == IMS_ESP_OK);
+    assert(out_len == V6_OUT_LEN);
+    assert(out[0] == 0x60 && out[6] == 50 && out[7] == 64);
+    assert(be16(out + 4) == ESP_LEN);
+    assert(memcmp(out + 8, ip + 8, 32) == 0);
+    assert_hex(out + 40, 4, "001e8482");
+    assert_hex(out + 44, 4, "00000001");
+    assert_hex(out + 48, 8, "0000000000000001");
+
+    n = open_esp(V_SALT_UC_PS, out + 40, ESP_LEN, pt);
+    assert(n == CT_LEN);
+    assert(memcmp(pt, ip + 40, UDP_LEN) == 0);           /* UDP checksum untouched */
+    assert_hex(pt + UDP_LEN, 4, "01020211");             /* pad 1 2, pad len 2, NH 17 */
+    expect_ct(V_SALT_UC_PS, 2000002, 1, ip + 40, UDP_LEN, want);
+    assert(memcmp(out + 56, want, CT_LEN + 16) == 0);
+    assert(e.sa[IMS_ESP_OUT_UC_PS].c.packets == 1);
+    assert(e.sa[IMS_ESP_OUT_UC_PS].c.bytes == ESP_LEN);
+    ims_esp_destroy(&e);
+}
+
+/* Each padding length 0..3 (UDP payload lengths 2..5), checked by
+ * decryption. */
+static void test_encap_padding_lengths(void)
+{
+    struct ims_esp e;
+    uint8_t ip[128], out[256], pt[128];
+    size_t ip_len, out_len, n;
+
+    install_1(&e);
+    for (size_t plen = 2; plen <= 5; plen++) {
+        size_t udp = 8 + plen, pad = (4 - (udp + 2) % 4) % 4;
+
+        ip_len = build_v6(ip, sizeof(ip), 5100, 6101, "ABCDE", plen, 17);
+        out_len = 0;
+        assert(ims_esp_encap(&e, ip, ip_len, out, sizeof(out), &out_len, 2000) == IMS_ESP_OK);
+        n = open_esp(V_SALT_UC_PS, out + 40, out_len - 40, pt);
+        assert(n == udp + pad + 2 && n % 4 == 0);
+        assert(memcmp(pt, ip + 40, udp) == 0);
+        for (size_t i = 0; i < pad; i++)
+            assert(pt[udp + i] == i + 1);
+        assert(pt[udp + pad] == pad && pt[udp + pad + 1] == 17);
+    }
+    ims_esp_destroy(&e);
+}
+
+/* A refused encap: the return code, out_len 0 and no sequence number used. */
+static void expect_encap_refused(struct ims_esp *e, const uint8_t *ip, size_t ip_len,
+                                 size_t out_cap, uint64_t now, int want)
+{
+    uint8_t out[256];
+    uint32_t seq[IMS_ESP_NSLOT];
+    size_t out_len = 12345;
+
+    assert(out_cap <= sizeof(out));
+    for (int i = 0; i < IMS_ESP_NSLOT; i++)
+        seq[i] = e->sa[i].seq;
+    assert(ims_esp_encap(e, ip, ip_len, out, out_cap, &out_len, now) == want);
+    assert(out_len == 0);
+    for (int i = 0; i < IMS_ESP_NSLOT; i++) {
+        assert(e->sa[i].seq == seq[i]);
+    }
+}
+
+static void test_encap_ipv6_ext_header_refused(void)
+{
+    struct ims_esp e;
+    uint8_t ip[128];
+    size_t ip_len;
+
+    install_1(&e);
+    ip_len = build_v6(ip, sizeof(ip), 5100, 6101, SIP_PAYLOAD, SIP_LEN, 0);   /* hop-by-hop */
+    expect_encap_refused(&e, ip, ip_len, 256, 2000, IMS_ESP_E_MALFORMED);
+    assert(e.g.malformed == 1);
+    ip_len = build_v6(ip, sizeof(ip), 5100, 6101, SIP_PAYLOAD, SIP_LEN, 6);   /* TCP */
+    expect_encap_refused(&e, ip, ip_len, 256, 2000, IMS_ESP_E_MALFORMED);
+    assert(e.g.malformed == 2);
+    assert(e.sa[IMS_ESP_OUT_UC_PS].c.malformed == 0);
+    assert(e.sa[IMS_ESP_OUT_UC_PS].seq == 0 && e.sa[IMS_ESP_OUT_UC_PS].c.packets == 0);
+    ims_esp_destroy(&e);
+}
+
+static void test_encap_ipv6_malformed(void)
+{
+    struct ims_esp e;
+    uint8_t ip[128];
+    size_t ip_len;
+    uint64_t m = 0;
+
+    install_1(&e);
+    ip_len = build_v6(ip, sizeof(ip), 5100, 6101, SIP_PAYLOAD, SIP_LEN, 17);
+    /* Shorter than the payload length says. */
+    expect_encap_refused(&e, ip, ip_len - 1, 256, 2000, IMS_ESP_E_MALFORMED);
+    assert(e.g.malformed == ++m);
+    /* Trailing bytes. */
+    expect_encap_refused(&e, ip, ip_len + 1, 256, 2000, IMS_ESP_E_MALFORMED);
+    assert(e.g.malformed == ++m);
+    /* Shorter than the fixed header. */
+    expect_encap_refused(&e, ip, 39, 256, 2000, IMS_ESP_E_MALFORMED);
+    assert(e.g.malformed == ++m);
+    /* Fixed header only, no UDP header. */
+    ip[4] = 0; ip[5] = 0;
+    expect_encap_refused(&e, ip, 40, 256, 2000, IMS_ESP_E_MALFORMED);
+    assert(e.g.malformed == ++m);
+    /* UDP length inconsistent with the payload length. */
+    ip_len = build_v6(ip, sizeof(ip), 5100, 6101, SIP_PAYLOAD, SIP_LEN, 17);
+    put16(ip + 44, UDP_LEN - 1);
+    expect_encap_refused(&e, ip, ip_len, 256, 2000, IMS_ESP_E_MALFORMED);
+    assert(e.g.malformed == ++m);
+    assert(e.sa[IMS_ESP_OUT_UC_PS].seq == 0);
+    ims_esp_destroy(&e);
+}
+
+/* One IPv4 field broken at a time, the header checksum fixed after it so
+ * that the refusal comes from the field. */
+static void test_encap_ipv4_malformed(void)
+{
+    struct ims_esp e;
+    uint8_t good[128], ip[128];
+    size_t len;
+    uint64_t m = 0;
+
+    install_1(&e);
+    len = build_v4(good, sizeof(good), 5100, 6101, SIP_PAYLOAD, SIP_LEN);
+
+#define BROKEN(stmt, ip_len)                                                   \
+    do {                                                                       \
+        memcpy(ip, good, sizeof(good));                                        \
+        stmt;                                                                  \
+        v4_fix_csum(ip);                                                       \
+        expect_encap_refused(&e, ip, (ip_len), 256, 2000, IMS_ESP_E_MALFORMED); \
+        assert(e.g.malformed == ++m);                                          \
+        assert(e.sa[IMS_ESP_OUT_UC_PS].c.malformed == 0);                      \
+    } while (0)
+
+    BROKEN(put16(ip + 6, 0x2000), len);                  /* MF set */
+    BROKEN(put16(ip + 6, 0x4001), len);                  /* DF, offset 1 */
+    BROKEN(put16(ip + 6, 0x0010), len);                  /* offset 16 */
+    BROKEN(ip[0] = 0x44, len);                           /* IHL 4 */
+    BROKEN(ip[0] = 0x40, len);                           /* IHL 0 */
+    BROKEN((void)0, len - 1);                            /* ip_len < total length */
+    BROKEN((void)0, len + 1);                            /* trailing byte */
+    BROKEN(put16(ip + 2, (uint16_t)(len - 1)), len - 1); /* UDP length > IP payload */
+    BROKEN(put16(ip + 24, UDP_LEN - 1), len);            /* UDP length < IP payload */
+    BROKEN(put16(ip + 24, 7), len);                      /* UDP length < 8 */
+    BROKEN(ip[9] = 6, len);                              /* TCP */
+    BROKEN(ip[9] = 50, len);                             /* already ESP */
+    BROKEN(ip[0] = 0x55, len);                           /* version 5 */
+    BROKEN((void)0, 19);                                 /* shorter than a header */
+    BROKEN(put16(ip + 2, 24), 24);                       /* no full UDP header */
+    BROKEN(ip[0] = 0x4F, len);                           /* IHL 15 > the packet's header room */
+#undef BROKEN
+
+    /* Empty input. */
+    expect_encap_refused(&e, good, 0, 256, 2000, IMS_ESP_E_MALFORMED);
+    assert(e.g.malformed == ++m);
+    assert(e.sa[IMS_ESP_OUT_UC_PS].seq == 0 && e.sa[IMS_ESP_OUT_UC_PS].c.packets == 0);
+
+    /* The good packet still goes out with seq 1. */
+    {
+        uint8_t out[256];
+        size_t out_len = 0;
+
+        assert(ims_esp_encap(&e, good, len, out, sizeof(out), &out_len, 2000) == IMS_ESP_OK);
+        assert_hex(out + 24, 4, "00000001");
+    }
+    ims_esp_destroy(&e);
+}
+
+static void test_seq_exhaustion_refuses(void)
+{
+    struct ims_esp e;
+    uint8_t ip[128], out[256];
+    size_t ip_len, out_len = 0;
+
+    install_1(&e);
+    ip_len = build_v4(ip, sizeof(ip), 5100, 6101, SIP_PAYLOAD, SIP_LEN);
+    e.sa[IMS_ESP_OUT_UC_PS].seq = UINT32_MAX - 1;
+    assert(ims_esp_encap(&e, ip, ip_len, out, sizeof(out), &out_len, 2000) == IMS_ESP_OK);
+    assert_hex(out + 24, 4, "ffffffff");
+    assert_hex(out + 28, 8, "00000000ffffffff");
+    expect_encap_refused(&e, ip, ip_len, 256, 2000, IMS_ESP_E_SEQ_EXHAUSTED);
+    assert(e.sa[IMS_ESP_OUT_UC_PS].seq == UINT32_MAX);
+    assert(e.sa[IMS_ESP_OUT_UC_PS].c.seq_exhausted == 1);
+    assert(e.sa[IMS_ESP_OUT_UC_PS].c.packets == 1);
+    /* The other outbound SA is unaffected. */
+    ip_len = build_v4(ip, sizeof(ip), 5101, 6100, SIP_PAYLOAD, SIP_LEN);
+    assert(ims_esp_encap(&e, ip, ip_len, out, sizeof(out), &out_len, 2000) == IMS_ESP_OK);
+    assert_hex(out + 24, 4, "00000001");
+    ims_esp_destroy(&e);
+}
+
+static void test_encap_no_sa_and_expired(void)
+{
+    struct ims_esp e;
+    uint8_t ip[128], out[256];
+    size_t ip_len, out_len = 0;
+
+    install_1(&e);                                      /* expires at 241000 */
+    ip_len = build_v4(ip, sizeof(ip), 5100, 5060, SIP_PAYLOAD, SIP_LEN);
+    expect_encap_refused(&e, ip, ip_len, 256, 2000, IMS_ESP_E_NO_SA);
+    assert(e.g.no_sa == 1);
+    /* Reversed ports, and a cross pair (port_uc -> port_pc), select no
+     * outbound SA. */
+    ip_len = build_v4(ip, sizeof(ip), 6101, 5100, SIP_PAYLOAD, SIP_LEN);
+    expect_encap_refused(&e, ip, ip_len, 256, 2000, IMS_ESP_E_NO_SA);
+    ip_len = build_v4(ip, sizeof(ip), 5100, 6100, SIP_PAYLOAD, SIP_LEN);
+    expect_encap_refused(&e, ip, ip_len, 256, 2000, IMS_ESP_E_NO_SA);
+    assert(e.g.no_sa == 3);
+
+    ip_len = build_v4(ip, sizeof(ip), 5100, 6101, SIP_PAYLOAD, SIP_LEN);
+    assert(ims_esp_encap(&e, ip, ip_len, out, sizeof(out), &out_len, 240999) == IMS_ESP_OK);
+    expect_encap_refused(&e, ip, ip_len, 256, 241000, IMS_ESP_E_EXPIRED);
+    assert(e.sa[IMS_ESP_OUT_UC_PS].c.expired == 1);
+    assert(e.sa[IMS_ESP_OUT_UC_PS].seq == 1);
+    assert(e.g.expired == 0);                           /* sets destroyed by tick only */
+
+    /* Destroyed: not active. */
+    ims_esp_tick(&e, 241000);
+    expect_encap_refused(&e, ip, ip_len, 256, 241000, IMS_ESP_E_NOT_ACTIVE);
+    assert(e.g.not_active == 1);
+    ims_esp_destroy(&e);
+}
+
+static void test_encap_too_big(void)
+{
+    struct ims_esp e;
+    uint8_t ip[128], out[256];
+    size_t ip_len, out_len = 0;
+
+    install_1(&e);
+    ip_len = build_v4(ip, sizeof(ip), 5100, 6101, SIP_PAYLOAD, SIP_LEN);
+    expect_encap_refused(&e, ip, ip_len, ip_len + 10, 2000, IMS_ESP_E_TOO_BIG);
+    assert(e.g.too_big == 1);
+    expect_encap_refused(&e, ip, ip_len, V4_OUT_LEN - 1, 2000, IMS_ESP_E_TOO_BIG);
+    assert(e.g.too_big == 2);
+    assert(e.sa[IMS_ESP_OUT_UC_PS].seq == 0 && e.sa[IMS_ESP_OUT_UC_PS].c.packets == 0);
+
+    /* Exactly the room needed is enough, and the next packet has seq 1. */
+    assert(ims_esp_encap(&e, ip, ip_len, out, V4_OUT_LEN, &out_len, 2000) == IMS_ESP_OK);
+    assert(out_len == V4_OUT_LEN);
+    assert_hex(out + 24, 4, "00000001");
+    ims_esp_destroy(&e);
+}
+
+/* An input whose ESP packet would not fit the 16-bit IP length field. */
+static void test_encap_too_big_for_ip_length(void)
+{
+    static uint8_t pl[65535], ip[65535 + 40], out[65535 + 128];
+    struct ims_esp e;
+    size_t ip_len, out_len = 0;
+
+    install_1(&e);
+    memset(pl, 'x', sizeof(pl));
+    ip_len = build_v4(ip, sizeof(ip), 5100, 6101, pl, 65535 - 28);
+    assert(ip_len == 65535);
+    assert(ims_esp_encap(&e, ip, ip_len, out, sizeof(out), &out_len, 2000) == IMS_ESP_E_TOO_BIG);
+    assert(out_len == 0 && e.g.too_big == 1);
+
+    ip_len = build_v6(ip, sizeof(ip), 5100, 6101, pl, 65535 - 8, 17);
+    assert(ims_esp_encap(&e, ip, ip_len, out, sizeof(out), &out_len, 2000) == IMS_ESP_E_TOO_BIG);
+    assert(out_len == 0 && e.g.too_big == 2);
+    assert(e.sa[IMS_ESP_OUT_UC_PS].seq == 0);
+
+    /* The ciphertext is a multiple of 4, so the largest IPv4 ESP packet is
+     * 65532 bytes: 20 + 16 + 65480 + 16, from 65478 bytes of UDP (no
+     * padding). One more UDP byte takes 3 bytes of padding: 65536. */
+    ip_len = build_v4(ip, sizeof(ip), 5100, 6101, pl, 65479 - 8);
+    assert(ims_esp_encap(&e, ip, ip_len, out, sizeof(out), &out_len, 2000) == IMS_ESP_E_TOO_BIG);
+    assert(out_len == 0 && e.g.too_big == 3);
+    ip_len = build_v4(ip, sizeof(ip), 5100, 6101, pl, 65478 - 8);
+    assert(ims_esp_encap(&e, ip, ip_len, out, sizeof(out), &out_len, 2000) == IMS_ESP_OK);
+    assert(out_len == 65532 && be16(out + 2) == 65532 && v4_csum_ok(out));
+    assert(e.sa[IMS_ESP_OUT_UC_PS].seq == 1);
+    ims_esp_destroy(&e);
+}
+
+/* A crypto backend failure: counted, nothing usable left in out, no
+ * sequence number consumed. */
+static void test_encap_crypto_failure(void)
+{
+    struct ims_esp e;
+    uint8_t ip[128], out[256];
+    size_t ip_len, out_len = 12345;
+
+    install_1(&e);
+    ip_len = build_v4(ip, sizeof(ip), 5100, 6101, SIP_PAYLOAD, SIP_LEN);
+    memset(out, 0xA5, sizeof(out));
+    ims_esp_test_fail_seal = 1;
+    assert(ims_esp_encap(&e, ip, ip_len, out, sizeof(out), &out_len, 2000) == IMS_ESP_E_CRYPTO);
+    assert(ims_esp_test_fail_seal == 0);
+    assert(out_len == 0);
+    assert(e.g.crypto_fail == 1);
+    assert(e.sa[IMS_ESP_OUT_UC_PS].seq == 0 && e.sa[IMS_ESP_OUT_UC_PS].c.packets == 0);
+    assert(all_zero(out, V4_OUT_LEN));                  /* the written region is wiped */
+    for (size_t i = V4_OUT_LEN; i < sizeof(out); i++)
+        assert(out[i] == 0xA5);
+
+    /* The next packet goes out with seq 1. */
+    assert(ims_esp_encap(&e, ip, ip_len, out, sizeof(out), &out_len, 2000) == IMS_ESP_OK);
+    assert_hex(out + 24, 4, "00000001");
+    assert(e.g.crypto_fail == 1);
+    ims_esp_destroy(&e);
+}
+
+static void test_encap_args(void)
+{
+    struct ims_esp e;
+    uint8_t ip[128], out[256];
+    size_t ip_len, out_len = 0;
+
+    install_1(&e);
+    ip_len = build_v4(ip, sizeof(ip), 5100, 6101, SIP_PAYLOAD, SIP_LEN);
+    assert(ims_esp_encap(NULL, ip, ip_len, out, sizeof(out), &out_len, 2000) == IMS_ESP_E_ARG);
+    assert(ims_esp_encap(&e, NULL, ip_len, out, sizeof(out), &out_len, 2000) == IMS_ESP_E_ARG);
+    assert(ims_esp_encap(&e, ip, ip_len, NULL, sizeof(out), &out_len, 2000) == IMS_ESP_E_ARG);
+    assert(ims_esp_encap(&e, ip, ip_len, out, sizeof(out), NULL, 2000) == IMS_ESP_E_ARG);
+
+    /* Overlapping buffers: in place, out inside ip, ip inside out, and a
+     * partial overlap; adjacent buffers are fine. */
+    {
+        uint8_t buf[512];
+        size_t l;
+
+        memcpy(buf, ip, ip_len);
+        assert(ims_esp_encap(&e, buf, ip_len, buf, sizeof(buf), &l, 2000) == IMS_ESP_E_ARG);
+        assert(l == 0);
+        assert(ims_esp_encap(&e, buf, ip_len, buf + 10, 200, &l, 2000) == IMS_ESP_E_ARG);
+        memcpy(buf + 100, ip, ip_len);
+        assert(ims_esp_encap(&e, buf + 100, ip_len, buf, 101, &l, 2000) == IMS_ESP_E_ARG);
+        assert(ims_esp_encap(&e, buf + 100, ip_len, buf + 100 + ip_len - 1, 200, &l, 2000) ==
+               IMS_ESP_E_ARG);
+        assert(e.sa[IMS_ESP_OUT_UC_PS].seq == 0);
+        assert(ims_esp_encap(&e, buf + 100, ip_len, buf + 100 + ip_len, 200, &l, 2000) ==
+               IMS_ESP_OK);
+        assert(l == V4_OUT_LEN);
+        e.sa[IMS_ESP_OUT_UC_PS].seq = 0;
+        e.sa[IMS_ESP_OUT_UC_PS].c.packets = 0;
+        e.sa[IMS_ESP_OUT_UC_PS].c.bytes = 0;
+    }
+    assert(e.sa[IMS_ESP_OUT_UC_PS].seq == 0);
+    assert(all_zero(&e.g, sizeof(e.g)));
+    ims_esp_destroy(&e);
+}
+
 static int fake_random(void *user, uint8_t *buf, size_t n)
 {
     (void)user;
@@ -496,9 +1094,22 @@ static char *run_lifecycle(void)
     struct ims_esp_set_params p = params_1();
     int saved = capture_begin();
 
+    uint8_t ip[128], out[256];
+    size_t ip_len, out_len = 0;
+
     ims_esp_init(&e, NULL);
     assert(ims_esp_install(&e, &p, 1000) == IMS_ESP_OK);
     assert(ims_esp_install(&e, &p, 1000) == IMS_ESP_E_ACTIVE);
+    /* Two packets out, and three refusals that must log nothing. */
+    ip_len = build_v4(ip, sizeof(ip), 5100, 6101, SIP_PAYLOAD, SIP_LEN);
+    assert(ims_esp_encap(&e, ip, ip_len, out, sizeof(out), &out_len, 2000) == IMS_ESP_OK);
+    assert(ims_esp_encap(&e, ip, ip_len, out, ip_len, &out_len, 2000) == IMS_ESP_E_TOO_BIG);
+    assert(ims_esp_encap(&e, ip, ip_len - 1, out, sizeof(out), &out_len, 2000) ==
+           IMS_ESP_E_MALFORMED);
+    assert(ims_esp_encap(&e, ip, ip_len, out, sizeof(out), &out_len, 241000) ==
+           IMS_ESP_E_EXPIRED);
+    ip_len = build_v4(ip, sizeof(ip), 5101, 6100, SIP_PAYLOAD, SIP_LEN);
+    assert(ims_esp_encap(&e, ip, ip_len, out, sizeof(out), &out_len, 2000) == IMS_ESP_OK);
     ims_esp_tick(&e, 241000);
     assert(ims_esp_install(&e, &p, 300000) == IMS_ESP_OK);
     ims_esp_destroy(&e);
@@ -547,6 +1158,16 @@ static void test_log_diag_on(void)
     assert(count_lines(log, 1, "ESP SA", "slot=IN_PS_UC spi=1000001 ue_port=5100 "
                        "pcscf_port=6101 suite=aes-gcm-us salt=" V_SALT_PS_UC) == 2);
     assert(count_lines(log, 1, "ESP SA", "TS 33.203") == 2 * IMS_ESP_NSLOT);
+    /* One line per packet sent, none for a refusal; the IV, never the
+     * nonce (which holds the salt) nor the key. */
+    assert(count_lines(log, 1, "ESP encap", NULL) == 2);
+    assert(count_lines(log, 1, "ESP encap", "RFC 4106") == 2);
+    assert(count_lines(log, 1, "ESP encap",
+                       "slot=OUT_UC_PS spi=2000002 seq=1 iv=0000000000000001") == 1);
+    assert(count_lines(log, 1, "ESP encap",
+                       "slot=OUT_US_PC spi=2000001 seq=1 iv=0000000000000001") == 1);
+    for (size_t i = 0; i < sizeof(SECRETS) / sizeof(SECRETS[0]); i++)
+        assert(count_lines(log, 1, "ESP encap", SECRETS[i]) == 0);
     for (size_t i = 0; i < sizeof(SECRETS) / sizeof(SECRETS[0]); i++) {
         if (count_lines(log, 0, NULL, SECRETS[i])) {
             fprintf(stderr, "secret %zu (%s) on an ordinary line:\n%s\n", i, SECRETS[i], log);
@@ -569,6 +1190,21 @@ int main(void)
     test_reinstall_after_destroy_restarts_seq();
     test_two_sets_coexist();
     test_init_ops_and_strerror();
+    test_encap_ipv4_gcm_layout();
+    test_encap_ipv4_options_kept();
+    test_gcm_iv_is_seq_and_strictly_increasing();
+    test_same_plaintext_two_out_sas_differs();
+    test_encap_ipv6_layout();
+    test_encap_padding_lengths();
+    test_encap_ipv6_ext_header_refused();
+    test_encap_ipv6_malformed();
+    test_encap_ipv4_malformed();
+    test_seq_exhaustion_refuses();
+    test_encap_no_sa_and_expired();
+    test_encap_too_big();
+    test_encap_too_big_for_ip_length();
+    test_encap_crypto_failure();
+    test_encap_args();
     test_log_diag_off();
     test_log_diag_on();
     printf("ims_esp_test: all passed\n");

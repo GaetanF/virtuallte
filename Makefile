@@ -301,8 +301,8 @@ tests/vlte_crypto_test: tests/vlte_crypto_test.c src/common/vlte_crypto.c
 tests/ims_ipsec_kdf_test: tests/ims_ipsec_kdf_test.c src/ims_service/ims_ipsec_kdf.c src/ims_service/ims_ipsec_kdf.h src/common/vlte_crypto.c src/common/log.c src/ue_engine/ue_nas_security.c
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
 
-tests/ims_esp_test: tests/ims_esp_test.c src/ims_service/ims_esp.c src/ims_service/ims_esp.h src/ims_service/ims_ipsec_kdf.c src/ims_service/ims_ipsec_kdf.h src/ims_service/ims_secagree.h src/common/vlte_crypto.c src/common/log.c
-	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
+tests/ims_esp_test: tests/ims_esp_test.c src/ims_service/ims_esp.c src/ims_service/ims_esp.h src/ims_service/ims_ipsec_kdf.c src/ims_service/ims_ipsec_kdf.h src/ims_service/ims_secagree.h src/ims_service/ims_ip.c src/ims_service/ims_ip.h src/common/vlte_crypto.c src/common/log.c
+	$(CC) $(CPPFLAGS) -DIMS_ESP_TESTING $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
 
 tests/ims_secagree_test: tests/ims_secagree_test.c src/ims_service/ims_secagree.c src/ims_service/ims_secagree.h
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)

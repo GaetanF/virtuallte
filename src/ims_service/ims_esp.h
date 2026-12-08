@@ -64,7 +64,7 @@ struct ims_esp {
     struct ims_esp_sa sa[IMS_ESP_NSLOT]; uint64_t expires_at_ms;
     /* Errors not tied to one SA, and set expiries. */
     struct { uint64_t unknown_spi, malformed, too_big, rng_fail, not_active, no_sa,
-             expired; } g;
+             expired, crypto_fail; } g;
 };
 
 /*
@@ -72,7 +72,7 @@ struct ims_esp {
  * (protect / unprotect). The control calls (install, set_expiry) count
  * nothing.
  *   IMS_ESP_OK                 sa.c.packets += 1, sa.c.bytes += payload length
- *   IMS_ESP_E_ARG              none (caller error)
+ *   IMS_ESP_E_ARG              none (caller error, overlapping buffers included)
  *   IMS_ESP_E_ACTIVE           none (install on an active set)
  *   IMS_ESP_E_NOT_ACTIVE       g.not_active
  *   IMS_ESP_E_EXPIRED          sa.c.expired (lifetime passed, tick not yet run)
@@ -82,12 +82,15 @@ struct ims_esp {
  *   IMS_ESP_E_REPLAY           sa.c.replay
  *   IMS_ESP_E_ICV              sa.c.icv_fail
  *   IMS_ESP_E_MALFORMED        sa.c.malformed once the SA is known, else g.malformed
+ *                              (always g.malformed on encap: the SA is chosen
+ *                              from ports that are trusted only once the
+ *                              packet is valid)
  *   IMS_ESP_E_PAD              sa.c.pad_err
  *   IMS_ESP_E_NH               sa.c.nh_err
  *   IMS_ESP_E_PORTS            sa.c.port_mismatch
  *   IMS_ESP_E_TOO_BIG          g.too_big
  *   IMS_ESP_E_RNG              g.rng_fail
- *   IMS_ESP_E_CRYPTO           none (crypto backend failure)
+ *   IMS_ESP_E_CRYPTO           g.crypto_fail (crypto backend failure)
  * g.expired counts the sets ims_esp_tick() destroyed at their lifetime end.
  */
 enum { IMS_ESP_OK = 0, IMS_ESP_E_ARG = -1, IMS_ESP_E_ACTIVE = -2, IMS_ESP_E_NOT_ACTIVE = -3,
@@ -145,6 +148,71 @@ const struct ims_esp_sa *ims_esp_sa_get(const struct ims_esp *e, enum ims_esp_sl
 /* True when e is active and one of its inbound SAs (IN_PC_US, IN_PS_UC) has
  * this SPI: the demultiplexer across coexisting sets. */
 bool ims_esp_has_spi(const struct ims_esp *e, uint32_t spi);
+
+/*
+ * Encapsulates one outbound packet in ESP, transport mode (RFC 4303 §3.1.1),
+ * with aes-gcm-us (RFC 4106; TS 33.203 Annex I).
+ *
+ * ip, ip_len: exactly one IPv4 or IPv6 packet carrying UDP, as built by
+ * ims_ip or pjsip:
+ *   IPv4: IHL >= 5 (options are kept), total length == ip_len, not a
+ *         fragment (MF clear, fragment offset 0), protocol 17;
+ *   IPv6: the fixed header directly followed by UDP (next header 17),
+ *         40 + payload length == ip_len. Extension headers are not supported.
+ * In both, the UDP length must equal the IP payload length. Anything else,
+ * trailing bytes beyond the IP length included, is IMS_ESP_E_MALFORMED.
+ *
+ * The SA is the outbound one whose ports are the UDP (source, destination)
+ * ports: (port_uc, port_ps) -> OUT_UC_PS, (port_us, port_pc) -> OUT_US_PC
+ * (the slot table of ims_ipsec_kdf.h); any other flow is IMS_ESP_E_NO_SA.
+ *
+ * out (capacity out_cap) receives:
+ *   IP header | SPI(4) | Seq(4) | IV(8) | ciphertext | ICV(16)
+ * - The IP header is the input's, with protocol / next header 50 and the
+ *   total / payload length updated. The IPv4 header checksum is recomputed;
+ *   the UDP checksum is inside the encrypted payload and left untouched
+ *   (RFC 4303 §3.1.1).
+ * - Seq is the SA's next sequence number (no ESN, RFC 4303 §2.2.1); the IV is
+ *   Seq as a 64-bit big-endian number, unique per key (RFC 4106 §3.1).
+ * - Nonce = salt of the SA || IV; AAD = SPI || Seq (RFC 4106 §4, §5).
+ * - Plaintext = UDP header and payload | padding 1, 2, ... | pad length |
+ *   next header 17, padded so that its length is a multiple of 4
+ *   (RFC 4303 §2.4, §2.5).
+ * *out_len is set to the length of the ESP packet on success.
+ *
+ * Refusals, counted per the map above:
+ *   IMS_ESP_E_ARG           NULL e, ip, out or out_len, or out[0..out_cap)
+ *                           overlapping ip[0..ip_len) (no in-place
+ *                           encapsulation: the output is longer than the
+ *                           input and is built front to back);
+ *   IMS_ESP_E_NOT_ACTIVE    e is not active;
+ *   IMS_ESP_E_MALFORMED     the input breaks a rule above;
+ *   IMS_ESP_E_NO_SA         no outbound SA for the ports;
+ *   IMS_ESP_E_EXPIRED       now_ms >= the set's expiry;
+ *   IMS_ESP_E_SEQ_EXHAUSTED the SA has sent sequence number 2^32 - 1, its
+ *                           last (RFC 4303 §3.3.3: no cycling; a new SA set
+ *                           is needed);
+ *   IMS_ESP_E_TOO_BIG       out_cap is too small, or the ESP packet would
+ *                           not fit the 16-bit IP length field;
+ *   IMS_ESP_E_CRYPTO        the AEAD backend failed.
+ * On any error, *out_len is 0, the content of out is undefined (whatever
+ * was written there is wiped on a crypto failure) and must not be sent, and
+ * the sequence number is not consumed: a sequence number, hence a GCM
+ * nonce, is used only for a packet that was fully produced.
+ *
+ * On success the SA counts packets += 1 and bytes += the ESP payload length,
+ * i.e. *out_len minus the IP header (ESP header, IV, ciphertext and ICV).
+ * One crypto-channel line per packet ("ESP encap": slot, SPI, seq, IV); no
+ * ordinary log line per packet.
+ */
+int  ims_esp_encap(struct ims_esp *e, const uint8_t *ip, size_t ip_len,
+                   uint8_t *out, size_t out_cap, size_t *out_len, uint64_t now_ms);
+
+#ifdef IMS_ESP_TESTING
+/* Unit tests only (never in the daemon build): while non-zero, each seal
+ * fails as a crypto backend failure would, and decrements it. */
+extern _Atomic int ims_esp_test_fail_seal;
+#endif
 
 /* A static name for an IMS_ESP_* code. */
 const char *ims_esp_strerror(int rc);
