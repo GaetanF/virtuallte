@@ -206,7 +206,8 @@ static void test_list_init(void)
     CHECK(l.raw_hdr[0] == '\0');
 }
 
-/* F6: the shared port/SPI rule, used here and by select (S1-8) and ESP (S2-4). */
+/* The shared port/SPI rule, used by the Security-Client, by selection and
+ * by the ESP engine. */
 static void test_validity_rule(void)
 {
     struct ims_sec_local l = L0;
@@ -239,7 +240,7 @@ static void test_validity_rule(void)
     CHECK(!ims_sec_pair_valid(NULL, 2000001, 2000002, 6100, 6101));
 }
 
-/* ---- S1-7: Security-Server / Security-Verify parsing ------------------- */
+/* ---- Security-Server / Security-Verify parsing ------------------------- */
 
 #define V24229 "ipsec-3gpp; q=0.1; alg=hmac-sha-1-96; ealg=aes-cbc; spi-c=3333; " \
                "spi-s=4444; port-c=6100; port-s=6101"
@@ -314,7 +315,7 @@ static void test_parse_defaults_and_flags(void)
     CHECK(!l.m[0].ealg_present && l.m[0].ealg == IMS_SEC_EALG_NULL);
     CHECK(l.m[0].prot_esp && l.m[0].mod_trans);
     CHECK(!l.m[0].has_q && !l.m[0].has_spi_s && !l.m[0].has_port_s);
-    CHECK(l.m[0].has_spi_c && l.m[0].spi_c == 0);       /* syntax only, no F6 rule */
+    CHECK(l.m[0].has_spi_c && l.m[0].spi_c == 0);       /* syntax only, no port/SPI rule */
     CHECK(l.m[0].has_port_c && l.m[0].port_c == 65535);
 
     /* Explicit values, mediasec, extension parameters, other mechanisms. */
@@ -662,7 +663,7 @@ static void test_parse_garbage_never_crashes(void)
     }
 }
 
-/* ---- Selection and Security-Verify (S1-8) ------------------------------ */
+/* ---- Selection and Security-Verify ------------------------------------- */
 
 #define SRV ";spi-c=2000001;spi-s=2000002;port-c=6100;port-s=6101"
 #define S_GCM  "ipsec-3gpp;alg=null;ealg=aes-gcm-us" SRV

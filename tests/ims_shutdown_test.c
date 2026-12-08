@@ -37,7 +37,7 @@ static int init_logged(struct ims_service **svc, const struct ue_instance_config
     return rc;
 }
 
-/* S1-5: ipsec=required must never register unprotected. */
+/* ipsec=required must never register unprotected. */
 static void test_required_refuses_to_start(void)
 {
     struct ue_instance_config cfg;

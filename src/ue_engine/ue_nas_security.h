@@ -62,8 +62,8 @@ int ue_milenage_compute(const uint8_t *opc, const uint8_t *k,
                         struct ue_milenage_result *out);
 
 /*
- * The crypto diagnostic lines of one Milenage run (the A22 channel, see
- * LOG_CRYPTO): "Milenage f5 AK", "Milenage f1 MAC-A" and "Milenage f2-f4".
+ * The crypto diagnostic lines of one Milenage run (the crypto diagnostic
+ * channel, see LOG_CRYPTO): "Milenage f5 AK", "Milenage f1 MAC-A" and "Milenage f2-f4".
  * They print K, OPc, RES, CK and IK; nothing is printed, and nothing is
  * computed, while the channel is off.
  *

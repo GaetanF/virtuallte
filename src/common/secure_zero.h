@@ -7,9 +7,9 @@
  * goes out of scope may be optimised out). For secrets held in stack or
  * heap buffers: K, OP, OPc and the like.
  *
- * Code that links the OpenSSL facade (a later task) wipes with
- * OPENSSL_cleanse; secure_zero is for code that does not link the facade,
- * such as the configuration loader. Header-only, like thread_name.h.
+ * It needs no library, so any code may use it, whether or not it links the
+ * OpenSSL facade (vlte_crypto); the facade's own buffers are wiped with
+ * OPENSSL_cleanse inside vlte_crypto.c. Header-only, like thread_name.h.
  */
 
 #include <stddef.h>

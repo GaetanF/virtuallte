@@ -271,7 +271,7 @@ static void test_registration(void)
     free(traced.log);
 }
 
-/* --- the crypto diagnostic (A22) ---------------------------------------- */
+/* --- the crypto diagnostic (LOG_CRYPTO) --------------------------------- */
 
 enum { S_K, S_OPC, S_CK, S_IK, S_RES, S_HA1, S_COUNT };
 

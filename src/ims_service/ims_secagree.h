@@ -131,7 +131,8 @@ void ims_secagree_list_init(struct ims_sec_list *l);
  * SP/HTAB trimmed) to l->raw_hdr, joined by ", ". The value must already be
  * unfolded: CR and LF are syntax errors. A quoted-string value is accepted
  * only on an extension parameter of a non-ipsec-3gpp mechanism (RFC 3329
- * digest;d-ver="..."). Syntax only: no policy, no F6 rule.
+ * digest;d-ver="..."). Syntax only: no policy, and no port/SPI
+ * validity rule (selection applies it through ims_sec_pair_valid).
  * Returns IMS_SECAGREE_OK, or E_ARG (NULL, or a corrupt l: n above the
  * maximum or raw_hdr without a NUL), E_EMPTY, E_SYNTAX, E_TOO_LONG
  * (a mechanism >= IMS_SECAGREE_RAW_MAX bytes, or raw_hdr would reach

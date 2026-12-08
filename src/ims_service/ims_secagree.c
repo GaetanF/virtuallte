@@ -104,7 +104,7 @@ void ims_secagree_list_init(struct ims_sec_list *l)
         memset(l, 0, sizeof *l);
 }
 
-/* ---- Security-Server / Security-Verify parsing (S1-7) ------------------ */
+/* ---- Security-Server / Security-Verify parsing ------------------------- */
 
 /*
  * Grammar (RFC 3329 §2.2, TS 33.203 Annex H, RFC 3261 §25.1):
@@ -442,7 +442,7 @@ int ims_secagree_parse(struct ims_sec_list *l, const char *value)
     return IMS_SECAGREE_OK;
 }
 
-/* ---- Selection and Security-Verify (S1-8) ------------------------------ */
+/* ---- Selection and Security-Verify ------------------------------------- */
 
 static const char *policy_name(enum ims_sec_policy p)
 {

@@ -214,7 +214,7 @@ wait_exit $!
 [ "$STATUS" = 2 ] || fail "Bad.conf exit status $STATUS, want 2"
 grep -q "invalid instance name" "$TMP/h.log" || fail "Bad.conf: no message"
 
-# --- S1-5: [ims] ipsec=required refuses to start --------------------------
+# --- [ims] ipsec=required refuses to start -------------------------------
 sed -e 's/^enabled=false/enabled=true\nipsec=required/' "$CONF" > "$TMP/ipsec.conf"
 grep -q '^ipsec=required' "$TMP/ipsec.conf" || fail "ipsec.conf premise"
 "$DAEMON" --config "$TMP/ipsec.conf" --instance=ipsec1 > "$TMP/i.log" 2>&1 &

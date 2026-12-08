@@ -594,7 +594,7 @@ static void test_sms_addressing(void)
 }
 
 /* ------------------------------------------------------------------------ */
-/* entropy failure (D11)                                                     */
+/* entropy failure                                                          */
 /* ------------------------------------------------------------------------ */
 
 /* base64(RAND || SQN^AK || AMF || MAC-A) for the identity() keys (TS 35.208
@@ -697,7 +697,7 @@ static void test_no_entropy_fails_explicitly(void)
     assert(!ims_reg_is_registered(&reg));
 }
 
-/* F14(b): the Call-ID drawn, the From tag not: no half binding is kept. */
+/* The Call-ID drawn, the From tag not: no half binding is kept. */
 static void test_no_entropy_no_half_binding(void)
 {
     struct ims_reg_identity id = identity();
@@ -734,7 +734,7 @@ static void test_backoff_retry_recovers(void)
     assert(g_rand_calls == 0);
 }
 
-/* F14(a): the retry path keeps counting, so the backoff grows against a
+/* The retry path keeps counting, so the backoff grows against a
  * source that stays broken. */
 static void test_backoff_grows_without_entropy(void)
 {
@@ -790,7 +790,7 @@ static void test_no_entropy_no_cnonce(void)
     assert(reg.state == IMS_REG_BACKOFF);
 }
 
-/* F14(c): a challenge without qop takes no cnonce, so draws nothing. */
+/* A challenge without qop takes no cnonce, so draws nothing. */
 static void test_no_qop_draws_no_cnonce(void)
 {
     struct ims_reg_identity id = identity();

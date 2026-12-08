@@ -76,7 +76,8 @@ NS_PC=$PFX-pc
 UE4=10.99.0.1 PC4=10.99.0.2
 UE6=fd00:99::1 PC6=fd00:99::2
 
-# TS 35.208 set 1, keys of TS 33.203 Annex I (esp-kdf-interpretation, §5).
+# TS 35.208 set 1; ESP keys derived per TS 33.203 Annex I with the KDF of
+# TS 33.220 Annex B.
 CK=b40ba9a3c58b2a05bbf0d987b21bf8cb
 IK_SHA1=f769bcd751044604127672711c6d344100000000
 IK_SHA256=9e98fd635ce304d820de064bea152b645b2fa171ba99416e3a3e90f5f9687c9e
