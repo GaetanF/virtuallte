@@ -58,7 +58,8 @@ CLK_TCK = os.sysconf("SC_CLK_TCK")
 PAGE = os.sysconf("SC_PAGE_SIZE")
 
 # Credentials and PLMN expected by fake_core.
-SIM = dict(imsi="208010123456789", key="00112233445566778899aabbccddeeff",
+SIM = dict(imsi="208010123456789", mnc_length=2,
+           key="00112233445566778899aabbccddeeff",
            opc="63bfa50ee6523365ff14c1f45f88737d", mcc="208", mnc="01")
 
 
@@ -306,6 +307,7 @@ def write_conf(path, prof, usbip_port, gnb_port, loglevel, backstop_ms=None):
         f.write("""[sim]
 sim_present=true
 imsi={imsi}
+mnc_length={mnc_length}
 key={key}
 opc={opc}
 amf=8000
