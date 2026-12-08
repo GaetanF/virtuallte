@@ -1109,6 +1109,91 @@ static void test_srs_indications(void)
     g_modem_state = saved;
 }
 
+static bool is_radio_ind(const uint8_t *m)
+{
+    return get_le32(m) == MBIM_INDICATE_STATUS_MSG &&
+           !memcmp(m + 20, UUID_BASIC_CONNECT, 16) &&
+           get_le32(m + 36) == MBIM_CID_RADIO_STATE &&
+           get_le32(m + 40) == 8;
+}
+
+/* RADIO_STATE: one indication per change of (hw, sw), between OPEN and
+ * CLOSE, only if subscribed, never lost to a full queue, payload from the
+ * real state. */
+static void test_radio_state_indications(void)
+{
+    uint8_t out[4096];
+    struct modem_state saved = g_modem_state;
+
+    drain_responses();
+    g_modem_state.radio_hw_on = true;
+    g_modem_state.radio_sw_on = false;
+    /* Before any OPEN: a change is not announced. */
+    host_msg(MBIM_CLOSE_MSG);
+    g_modem_state.radio_sw_on = !g_modem_state.radio_sw_on;
+    drain_pending_indications(-1);
+    assert(mbim_resp_queue_empty());
+
+    /* OPEN takes the baseline: nothing right after it. */
+    host_msg(MBIM_OPEN_MSG);
+    drain_pending_indications(-1);
+    assert(mbim_resp_queue_empty());
+
+    /* A change after OPEN: exactly one indication, the real state. */
+    g_modem_state.radio_sw_on = !g_modem_state.radio_sw_on;
+    drain_pending_indications(-1);
+    assert(mbim_resp_dequeue(out) > 0 && is_radio_ind(out));
+    assert(get_le32(out + 44) == 1);
+    assert(get_le32(out + 48) == (g_modem_state.radio_sw_on ? 1u : 0u));
+    assert(mbim_resp_queue_empty());
+    drain_pending_indications(-1);
+    assert(mbim_resp_queue_empty());
+
+    /* And the next change: one more, following the state back. */
+    g_modem_state.radio_sw_on = !g_modem_state.radio_sw_on;
+    drain_pending_indications(-1);
+    assert(mbim_resp_dequeue(out) > 0 && is_radio_ind(out));
+    assert(get_le32(out + 48) == (g_modem_state.radio_sw_on ? 1u : 0u));
+    assert(mbim_resp_queue_empty());
+
+    /* Subscribed to another service only: baseline advances silently. */
+    set_subscription(UUID_SMS, 0, 0);
+    g_modem_state.radio_sw_on = !g_modem_state.radio_sw_on;
+    drain_pending_indications(-1);
+    assert(mbim_resp_queue_empty());
+    set_subscription(UUID_BASIC_CONNECT, 1, MBIM_CID_RADIO_STATE);
+    drain_pending_indications(-1);
+    assert(mbim_resp_queue_empty());      /* not re-announced after the fact */
+
+    /* Queue full: nothing lost, emitted exactly once when there is room. */
+    g_modem_state.radio_sw_on = !g_modem_state.radio_sw_on;
+    for (uint32_t i = 0; !mbim_resp_queue_full(); i++)
+        response(200 + i);
+    drain_pending_indications(-1);
+    assert(mbim_resp_queue_full());
+    assert(mbim_resp_dequeue(out) == 48);
+    drain_pending_indications(-1);
+    {
+        int seen = 0;
+        while (!mbim_resp_queue_empty())
+            if (mbim_resp_dequeue(out) > 0 && is_radio_ind(out)) {
+                seen++;
+                assert(get_le32(out + 48) == (g_modem_state.radio_sw_on ? 1u : 0u));
+            }
+        assert(seen == 1);
+    }
+    drain_pending_indications(-1);
+    assert(mbim_resp_queue_empty());
+
+    /* After CLOSE: silent again. */
+    host_msg(MBIM_CLOSE_MSG);
+    g_modem_state.radio_sw_on = !g_modem_state.radio_sw_on;
+    drain_pending_indications(-1);
+    assert(mbim_resp_queue_empty());
+
+    g_modem_state = saved;
+}
+
 /* SUBSCRIBER_READY_STATUS query: TelephoneNumbersCount, and the first
  * number (ASCII) in *number. */
 static uint32_t srs_query(char *number, size_t cap)
@@ -1238,6 +1323,7 @@ int main(void)
     test_deferred_connect();
     test_voice_indications();
     test_srs_indications();
+    test_radio_state_indications();
     test_init_failure();
     state_bridge_shutdown_default();
     return 0;
