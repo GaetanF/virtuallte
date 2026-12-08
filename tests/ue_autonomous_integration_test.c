@@ -526,10 +526,76 @@ static const struct subscriber visited_3digit = {
     true, "310260", true,
 };
 
+static uint64_t stats_wait_ms(const struct state_bridge_wake_stats *base,
+                              struct state_bridge_wake_stats *now,
+                              uint64_t limit_ms)
+{
+    uint64_t start = ue_timers_now_ms();
+
+    for (;;) {
+        const struct timespec delay = { 0, 1000000 };
+
+        state_bridge_wake_stats(now);
+        if (now->by_event > base->by_event ||
+            ue_timers_now_ms() - start >= limit_ms)
+            return ue_timers_now_ms() - start;
+        nanosleep(&delay, NULL);
+    }
+}
+
+/*
+ * A register request is a command: it wakes the engine worker, counted as
+ * an event wake-up, never as a backstop pass (the backstop is off). The
+ * counters are process-wide and only grow, so the checks are on deltas;
+ * each pass after a sleep counts once, under its cause, and loops is the
+ * sum of the causes.
+ */
+static void test_wake_stats_counts_one_event_wake(void)
+{
+    struct ue_instance_config cfg;
+    struct state_bridge_wake_stats base, now;
+    uint64_t took;
+
+    assert(ue_instance_config_set_defaults(&cfg) == 0);
+    snprintf(cfg.sim.imsi, sizeof(cfg.sim.imsi), "%s", default_subscriber.imsi);
+    cfg.sim.mnc_length = (uint8_t)default_subscriber.mnc_length;
+    snprintf(cfg.network.mcc, sizeof(cfg.network.mcc), "%s", default_subscriber.mcc);
+    snprintf(cfg.network.mnc, sizeof(cfg.network.mnc), "%s", default_subscriber.mnc);
+    assert(ue_instance_config_finalize(&cfg, 1, false) == 0);
+    modem_state_init_defaults(&g_modem_state);
+    assert(state_bridge_init_default_with_config(&cfg) == 0);
+    /* A command done: the worker's first pass (which follows no sleep, and
+     * may run the next command without a wake-up) is over. */
+    assert(state_bridge_set_radio(false) == 0);
+
+    state_bridge_wake_stats(&base);
+    assert(base.loops == base.by_event + base.by_deadline + base.by_backstop);
+    assert(state_bridge_request_register() == 0);
+    took = stats_wait_ms(&base, &now, 200);
+    assert(now.by_event >= base.by_event + 1);
+    assert(took < 200);
+    assert(now.by_backstop == 0);
+    assert(now.loops == now.by_event + now.by_deadline + now.by_backstop);
+    assert(now.loops > base.loops);
+
+    assert(state_bridge_progress_size() == sizeof(struct ue_engine_progress));
+    assert(state_bridge_context_size() == sizeof(struct ue_context));
+    /* The progress mark is copied up to 8 times per wake-up. */
+    assert(state_bridge_progress_size() < 1024);
+    printf("  wake stats: loops %llu event %llu deadline %llu backstop %llu "
+           "progress %zu B context %zu B\n",
+           (unsigned long long)now.loops, (unsigned long long)now.by_event,
+           (unsigned long long)now.by_deadline,
+           (unsigned long long)now.by_backstop,
+           state_bridge_progress_size(), state_bridge_context_size());
+    state_bridge_shutdown_default();
+}
+
 int main(void)
 {
     /* No engine backstop: every wake-up and deadline must be real. */
     state_bridge_set_backstop(0);
+    test_wake_stats_counts_one_event_wake();
     run_scenario_with(&visited_2digit, false, 0);
     run_scenario_with(&visited_3digit, false, 0);
     run_scenario(false, 0);

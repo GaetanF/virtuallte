@@ -45,6 +45,26 @@ void state_bridge_set_wake(void (*wake)(void *), void *arg);
  * it sleeps without a wake-up or a deadline. A backstop pass that finds
  * work is logged as a missed wake-up. */
 void state_bridge_set_backstop(unsigned ms);
+
+/* The engine worker's wake-ups since the process started (every bridge of
+ * the process adds to them; never reset). Each pass after a sleep is
+ * counted once, under the cause that ended the sleep; the first pass of a
+ * worker follows no sleep and is not counted. */
+struct state_bridge_wake_stats {
+    uint64_t loops;            /* passes after a sleep: the sum of the three causes */
+    uint64_t by_event;         /* a producer's wake-up or a command (also the
+                                * pass that follows still_progressing) */
+    uint64_t by_deadline;      /* the sleep reached the engine's next deadline */
+    uint64_t by_backstop;      /* backstop pass: the deadline was not reached */
+    uint64_t still_progressing;/* a step stopped at its tick cap, still changing */
+};
+/* Any thread: relaxed loads, no lock taken, the worker is not woken. */
+void state_bridge_wake_stats(struct state_bridge_wake_stats *out);
+/* The engine's progress mark (struct ue_engine_progress), copied twice per
+ * tick and up to 8 ticks per pass, and the UE context (struct ue_context),
+ * in bytes. */
+size_t state_bridge_progress_size(void);
+size_t state_bridge_context_size(void);
 /* Bumped by state_bridge_poll() when a field of the control socket's
  * "state" event differs from the previous poll: radio_on, mm_state,
  * sm_state, ims_pdu_active, the IMS registration, the IP configuration, the

@@ -126,6 +126,38 @@ void state_bridge_set_backstop(unsigned ms)
     atomic_store(&g_engine_backstop_ms, ms);
 }
 
+/* Written by the engine worker only (one relaxed increment per wake-up),
+ * read by any thread. */
+static _Atomic uint64_t g_wake_by_event, g_wake_by_deadline, g_wake_by_backstop;
+static _Atomic uint64_t g_wake_still_progressing;
+
+static void wake_count(_Atomic uint64_t *c)
+{
+    atomic_fetch_add_explicit(c, 1, memory_order_relaxed);
+}
+
+void state_bridge_wake_stats(struct state_bridge_wake_stats *out)
+{
+    out->by_event = atomic_load_explicit(&g_wake_by_event, memory_order_relaxed);
+    out->by_deadline = atomic_load_explicit(&g_wake_by_deadline,
+                                            memory_order_relaxed);
+    out->by_backstop = atomic_load_explicit(&g_wake_by_backstop,
+                                            memory_order_relaxed);
+    out->still_progressing = atomic_load_explicit(&g_wake_still_progressing,
+                                                  memory_order_relaxed);
+    out->loops = out->by_event + out->by_deadline + out->by_backstop;
+}
+
+size_t state_bridge_progress_size(void)
+{
+    return sizeof(struct ue_engine_progress);
+}
+
+size_t state_bridge_context_size(void)
+{
+    return sizeof(struct ue_context);
+}
+
 /* IMS worker / voice threads: registration, call list, SMS results. */
 static void bridge_ims_notify_cb(void *user_data)
 {
@@ -219,6 +251,7 @@ static bool bridge_engine_step(struct state_bridge *b, uint64_t *tick_ms)
         changed = true;
     }
     LOG_DBG(SBRG, "engine still progressing after 8 ticks: next pass at once");
+    wake_count(&g_wake_still_progressing);
     b->engine_wake = true;
     return changed;
 }
@@ -320,9 +353,17 @@ static void *bridge_engine_worker(void *arg)
                atomic_load(&b->engine_running) && rc != ETIMEDOUT)
             rc = mono_cond_wait_until(&b->engine_cond, &b->engine_lock,
                                       wait_until);
-        if (rc == ETIMEDOUT && !b->engine_wake && !b->cmd_head &&
-            ue_timers_now_ms() < deadline)
+        /* What ended the sleep: a wake-up, a command or the shutdown (its
+         * wake-up) first; otherwise the timeout, before the engine's
+         * deadline (the backstop) or at it. */
+        if (b->engine_wake || b->cmd_head || rc != ETIMEDOUT) {
+            wake_count(&g_wake_by_event);
+        } else if (ue_timers_now_ms() < deadline) {
             backstop = true;
+            wake_count(&g_wake_by_backstop);
+        } else {
+            wake_count(&g_wake_by_deadline);
+        }
     }
     pthread_mutex_unlock(&b->engine_lock);
     return NULL;
