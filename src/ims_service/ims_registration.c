@@ -177,23 +177,29 @@ static void pick_public_uri(struct ims_registration *reg)
 void ims_reg_identity_from_config(struct ims_reg_identity *id,
                                   const struct ue_instance_config *cfg)
 {
-    int mnc = cfg->network.mnc[0] ? atoi(cfg->network.mnc) : 0;
+    struct ue_plmn home;
+    /* IMPI and temporary IMPU are derived from the IMSI of a present SIM
+     * only. */
+    bool has_imsi = cfg->sim.sim_present && cfg->sim.imsi[0];
 
     memset(id, 0, sizeof(*id));
+    /* The home network domain names the subscriber's home PLMN, from the
+     * IMSI and its MNC length (TS 23.003 13.2), never the serving PLMN.
+     * Without a SIM there is none, and realm, IMPI and IMPU are empty
+     * unless [ims] sets them. */
     if (cfg->ims.realm[0])
         snprintf(id->realm, sizeof(id->realm), "%s", cfg->ims.realm);
-    else
-        snprintf(id->realm, sizeof(id->realm),
-                 "ims.mnc%03d.mcc%03d.3gppnetwork.org",
-                 mnc, atoi(cfg->network.mcc));
+    else if (ue_sim_home_plmn(&cfg->sim, &home) == 0)
+        (void)ue_plmn_ims_home_domain(&home, id->realm, sizeof(id->realm));
     if (cfg->ims.impi[0])
         snprintf(id->impi, sizeof(id->impi), "%s", cfg->ims.impi);
-    else
+    else if (id->realm[0] && has_imsi)
         snprintf(id->impi, sizeof(id->impi), "%s@%s", cfg->sim.imsi, id->realm);
     if (cfg->ims.impu[0]) {
         snprintf(id->impu, sizeof(id->impu), "%s", cfg->ims.impu);
         id->impu_configured = true;
-    } else {
+    } else if (id->realm[0] && has_imsi) {
+        /* Temporary public identity (TS 23.003 13.4B). */
         snprintf(id->impu, sizeof(id->impu), "sip:%s@%s", cfg->sim.imsi, id->realm);
     }
     snprintf(id->contact_user, sizeof(id->contact_user), "%s", cfg->sim.imsi);
@@ -331,6 +337,9 @@ int ims_reg_build_request(struct ims_registration *reg,
 
     if (reg->state != IMS_REG_REGISTERING && reg->state != IMS_REG_REFRESHING &&
         reg->state != IMS_REG_DEREGISTERING)
+        return -1;
+    /* No home domain or identity (no SIM and no [ims] override). */
+    if (!reg->id.realm[0] || !reg->id.impi[0] || !reg->id.impu[0])
         return -1;
 
     memset(out, 0, sizeof(*out));

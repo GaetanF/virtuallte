@@ -85,3 +85,14 @@ int ue_plmn_serving_network_name(const struct ue_plmn *serving, char *out,
                          snprintf(out, cap, "5G:mnc%s%s.mcc%s.3gppnetwork.org",
                                   mnc_pad(serving), serving->mnc, serving->mcc));
 }
+
+int ue_plmn_ims_home_domain(const struct ue_plmn *home, char *out, size_t cap)
+{
+    if (!out)
+        return -1;
+    if (!ue_plmn_is_set(home))
+        return write_checked(out, cap, -1);
+    return write_checked(out, cap,
+                         snprintf(out, cap, "ims.mnc%s%s.mcc%s.3gppnetwork.org",
+                                  mnc_pad(home), home->mnc, home->mcc));
+}

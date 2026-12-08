@@ -1,4 +1,5 @@
-/* PLMN value type: validation, formatting and the serving network name. */
+/* PLMN value type: validation, formatting, serving network name and IMS
+ * home network domain. */
 #include "../src/runtime/ue_plmn.h"
 
 #include <assert.h>
@@ -64,6 +65,18 @@ static void test_strings(void)
     assert(ue_plmn_serving_network_name(&p, s, sizeof(s)) > 0);
     assert(!strcmp(s, "5G:mnc001.mcc208.3gppnetwork.org"));
 
+    /* IMS home network domain, MNC on 3 digits (TS 23.003 13.2). */
+    assert(ue_plmn_set(&p, "208", "90") == 0);
+    assert(ue_plmn_ims_home_domain(&p, s, sizeof(s)) > 0);
+    assert(!strcmp(s, "ims.mnc090.mcc208.3gppnetwork.org"));
+    assert(ue_plmn_set(&p, "310", "410") == 0);
+    assert(ue_plmn_ims_home_domain(&p, s, sizeof(s)) > 0);
+    assert(!strcmp(s, "ims.mnc410.mcc310.3gppnetwork.org"));
+    strcpy(s, "x");
+    assert(ue_plmn_ims_home_domain(&none, s, sizeof(s)) < 0 && !s[0]);
+    assert(ue_plmn_ims_home_domain(&p, s, 20) < 0 && !s[0]);
+
+    assert(ue_plmn_set(&p, "208", "001") == 0);
     /* Unset PLMN or short buffer: -1 and an empty string. */
     strcpy(s, "x");
     assert(ue_plmn_format(&none, s, sizeof(s)) < 0 && !s[0]);

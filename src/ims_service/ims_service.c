@@ -698,9 +698,11 @@ int ims_service_init(struct ims_service **out,
     LOG_INF(IMS, "IMS service init enabled=%s sms_enabled=%s voice=%s",
             svc->enabled ? "yes" : "no", svc->sms_enabled ? "yes" : "no",
             id.mmtel ? "yes" : "no");
-    if (svc->enabled)
+    if (svc->enabled && id.realm[0])
         LOG_INF(IMS, "IMS identity realm=%s impi=%s impu=%s",
                 id.realm, id.impi, id.impu);
+    else if (svc->enabled)
+        LOG_WRN(IMS, "IMS identity: no home network domain (no SIM) and no [ims] realm: no REGISTER");
     *out = svc;
     return 0;
 }

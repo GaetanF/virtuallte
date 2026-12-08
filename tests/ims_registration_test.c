@@ -65,6 +65,87 @@ static void test_identity(void)
     assert(!strcmp(reg.public_uri, "<sip:me@ims.example>"));
 }
 
+/*
+ * The IMS home network domain, IMPI, temporary IMPU and REGISTER
+ * Request-URI come from the home PLMN (IMSI and its MNC length), not from
+ * the serving PLMN [network] (TS 23.003 13.2, 13.3, 13.4B).
+ */
+static void check_home_domain(const char *imsi, uint8_t mnc_length,
+                              const char *mcc, const char *mnc,
+                              const char *domain)
+{
+    struct ue_instance_config cfg;
+    struct ims_reg_identity id;
+    struct ims_registration reg;
+    struct ims_reg_request req;
+    char want[160];
+
+    assert(ue_instance_config_set_defaults(&cfg) == 0);
+    snprintf(cfg.sim.imsi, sizeof(cfg.sim.imsi), "%s", imsi);
+    cfg.sim.mnc_length = mnc_length;
+    snprintf(cfg.network.mcc, sizeof(cfg.network.mcc), "%s", mcc);
+    snprintf(cfg.network.mnc, sizeof(cfg.network.mnc), "%s", mnc);
+    assert(ue_instance_config_validate(&cfg) == 0);
+    ims_reg_identity_from_config(&id, &cfg);
+    assert(!strcmp(id.realm, domain));
+    snprintf(want, sizeof(want), "%s@%s", imsi, domain);
+    assert(!strcmp(id.impi, want));
+    snprintf(want, sizeof(want), "sip:%s@%s", imsi, domain);
+    assert(!strcmp(id.impu, want));
+
+    ims_reg_init(&reg, &id);
+    assert(ims_reg_start(&reg, IP, 5062, 0) == IMS_REG_EV_SEND);
+    assert(ims_reg_build_request(&reg, &req) == 0);
+    snprintf(want, sizeof(want), "sip:%s", domain);
+    assert(!strcmp(req.request_uri, want));
+    snprintf(want, sizeof(want), "<sip:%s@%s>", imsi, domain);
+    assert(!strcmp(req.from_to, want));
+    assert(strstr(req.authorization, "realm=\""));
+    snprintf(want, sizeof(want), "realm=\"%s\"", domain);
+    assert(strstr(req.authorization, want));
+}
+
+static void test_home_domain(void)
+{
+    struct ue_instance_config cfg;
+    struct ims_reg_identity id;
+    struct ims_registration reg;
+    struct ims_reg_request req;
+
+    check_home_domain("208901234567890", 2, "208", "92",
+                      "ims.mnc090.mcc208.3gppnetwork.org");
+    check_home_domain("310410123456789", 3, "310", "260",
+                      "ims.mnc410.mcc310.3gppnetwork.org");
+
+    /* No SIM: no home domain, and none is taken from [network]. No
+     * REGISTER can be built without an identity. */
+    assert(ue_instance_config_set_defaults(&cfg) == 0);
+    cfg.sim.sim_present = false;
+    ims_reg_identity_from_config(&id, &cfg);
+    assert(!id.realm[0] && !id.impi[0] && !id.impu[0]);
+    ims_reg_init(&reg, &id);
+    ims_reg_start(&reg, IP, 5062, 0);
+    assert(ims_reg_build_request(&reg, &req) != 0);
+
+    /* An explicit [ims] realm applies; the absent SIM's IMSI gives no IMPI
+     * or IMPU, so there is nothing to REGISTER. */
+    snprintf(cfg.ims.realm, sizeof(cfg.ims.realm), "ims.example.org");
+    ims_reg_identity_from_config(&id, &cfg);
+    assert(!strcmp(id.realm, "ims.example.org"));
+    assert(!id.impi[0] && !id.impu[0]);
+    ims_reg_init(&reg, &id);
+    ims_reg_start(&reg, IP, 5062, 0);
+    assert(ims_reg_build_request(&reg, &req) != 0);
+    /* With explicit [ims] impi and impu too, IMS registers without a SIM
+     * identity. */
+    snprintf(cfg.ims.impi, sizeof(cfg.ims.impi), "user@ims.example.org");
+    snprintf(cfg.ims.impu, sizeof(cfg.ims.impu), "sip:user@ims.example.org");
+    ims_reg_identity_from_config(&id, &cfg);
+    ims_reg_init(&reg, &id);
+    ims_reg_start(&reg, IP, 5062, 0);
+    assert(ims_reg_build_request(&reg, &req) == 0);
+}
+
 static void test_build_and_refresh_timing(void)
 {
     struct ims_reg_identity id = identity();
@@ -271,6 +352,7 @@ static void test_sms_addressing(void)
 
 int main(void)
 {
+    test_home_domain();
     test_identity();
     test_build_and_refresh_timing();
     test_backoff();
