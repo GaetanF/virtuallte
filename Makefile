@@ -121,7 +121,17 @@ endif
 
 TEST_BINS := $(addprefix tests/,$(TESTS))
 
-.PHONY: all clean install check test check-tools check-daemon check-instances
+# Every test's log, the seed and the run conditions are kept under
+# $(TEST_LOG_ROOT)/<run>/ and never deleted (`make clean-test-logs` is manual).
+# TSAN labels the run: 1 when the build flags enable ThreadSanitizer.
+TEST_LOG_ROOT ?= test-logs
+TSAN := $(if $(findstring -fsanitize=thread,$(CFLAGS) $(LDFLAGS)),1,0)
+RUN_TESTS = CC="$(CC)" CFLAGS="$(CFLAGS)" LDFLAGS="$(LDFLAGS)" TSAN=$(TSAN) tools/run-tests
+# Runs a suite in the current run directory (VLTE_TEST_RUNDIR, set by
+# `check`), or in a new one when the suite is made on its own.
+RUN_IN = $(RUN_TESTS) --in "$${VLTE_TEST_RUNDIR:-$$($(RUN_TESTS) --init $(TEST_LOG_ROOT))}"
+
+.PHONY: all clean clean-test-logs install check test check-tools check-daemon check-instances
 
 # Guard runs before $(TARGET) so a missing PJSIP reports the reason instead of
 # a wall of "pjsip/pjsip_module.h: No such file" errors.
@@ -193,45 +203,49 @@ ifeq ($(HAVE_MBIM_GLIB),0)
 	@echo "SKIP mbim_sms_send_libmbim_test: pkg-config mbim-glib not found"
 	@echo "SKIP mbim_sim_libmbim_test: pkg-config mbim-glib not found"
 endif
-	@for t in $(TEST_BINS); do echo "RUN $$t"; ./$$t || exit 1; done
-	@$(MAKE) --no-print-directory check-tools
-	@$(MAKE) --no-print-directory check-daemon
-	@$(MAKE) --no-print-directory check-instances
-	@echo "All tests passed"
+	@rd=$$($(RUN_TESTS) --init $(TEST_LOG_ROOT)) || exit 1; export VLTE_TEST_RUNDIR=$$rd; rc=0; \
+	$(RUN_TESTS) --in $$rd $(TEST_BINS) || rc=1; \
+	if [ $$rc = 0 ]; then \
+	  $(MAKE) -k --no-print-directory check-tools check-daemon check-instances || rc=1; \
+	else \
+	  for s in check-tools check-daemon check-instances; do \
+	    echo "not run: $$s (the unit tests failed)" | tee -a $$rd/NOT_RUN; \
+	  done; \
+	fi; \
+	if [ $$rc = 0 ]; then echo "All tests passed"; else echo "FAILED: see $$rd"; fi; \
+	exit $$rc
 
 # Tests of the daemon binary itself (A6 control socket collision). The
 # daemon is built first wherever it can be (Linux with PJSIP); elsewhere
 # this SKIPs with the reason.
 ifeq ($(UNAME_S),Darwin)
 check-daemon:
-	@echo "SKIP tests/ctl_daemon_test.sh: the daemon does not build on $(UNAME_S) (needs <linux/usb/raw_gadget.h>)"
+	@$(RUN_IN) --name ctl_daemon_test -- echo "SKIP tests/ctl_daemon_test.sh: the daemon does not build on $(UNAME_S) (needs <linux/usb/raw_gadget.h>)"
 else ifeq ($(HAVE_PJSIP),0)
 check-daemon:
-	@echo "SKIP tests/ctl_daemon_test.sh: the daemon needs PJSIP (pkg-config libpjproject not found)"
+	@$(RUN_IN) --name ctl_daemon_test -- echo "SKIP tests/ctl_daemon_test.sh: the daemon needs PJSIP (pkg-config libpjproject not found)"
 else
 check-daemon: $(TARGET)
-	@echo "RUN tests/ctl_daemon_test.sh"
-	@tests/ctl_daemon_test.sh ./$(TARGET)
+	@$(RUN_IN) --name ctl_daemon_test -- tests/ctl_daemon_test.sh ./$(TARGET)
 endif
 
 # Several real daemons driven by the vlte CLI (about 2 s).
 ifeq ($(UNAME_S),Darwin)
 check-instances:
-	@echo "SKIP tests/vlte_multi_instance_test.sh: the daemon does not build on $(UNAME_S) (needs <linux/usb/raw_gadget.h>)"
+	@$(RUN_IN) --name vlte_multi_instance_test -- echo "SKIP tests/vlte_multi_instance_test.sh: the daemon does not build on $(UNAME_S) (needs <linux/usb/raw_gadget.h>)"
 else ifeq ($(HAVE_PJSIP),0)
 check-instances:
-	@echo "SKIP tests/vlte_multi_instance_test.sh: the daemon needs PJSIP (pkg-config libpjproject not found)"
+	@$(RUN_IN) --name vlte_multi_instance_test -- echo "SKIP tests/vlte_multi_instance_test.sh: the daemon needs PJSIP (pkg-config libpjproject not found)"
 else
 check-instances: $(TARGET)
-	@echo "RUN tests/vlte_multi_instance_test.sh"
-	@tests/vlte_multi_instance_test.sh ./$(TARGET)
+	@$(RUN_IN) --name vlte_multi_instance_test -- tests/vlte_multi_instance_test.sh ./$(TARGET)
 endif
 
 # Golden tests of the Python tools (tools/vlte, vlte-voice, vlte-audio).
 PYTHON3 ?= python3
 check-tools:
 	@if command -v $(PYTHON3) >/dev/null 2>&1; then \
-	  echo "RUN tests/tools"; $(PYTHON3) -m unittest discover -s tests/tools; \
+	  $(RUN_IN) --name check-tools -- $(PYTHON3) -m unittest discover -s tests/tools; \
 	else \
 	  echo "SKIP tests/tools: $(PYTHON3) not found"; \
 	fi
@@ -397,6 +411,9 @@ tests/usb_dev_test: tests/usb_dev_test.c tests/usb_fake_backend.h $(USB_CORE_SRC
 # The real UAC function and USB device core; the PCM bridge is the test's own.
 tests/uac_port_test: tests/uac_port_test.c tests/usb_fake_backend.h src/uac/uac_port.c src/common/usb_worker.c $(USB_CORE_SRC)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
+
+clean-test-logs:
+	rm -rf $(TEST_LOG_ROOT)
 
 clean:
 	rm -f $(TARGET) $(OBJ) $(OBJ:.o=.d) $(TEST_BINS)

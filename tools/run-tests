@@ -1,0 +1,182 @@
+#!/bin/sh
+# run-tests <logroot> <test>...
+# run-tests --init <logroot>
+# run-tests --in <rundir> [--name <name> --] <test>... | <command> [args...]
+#
+# Runs tests, keeps the log of each one (passed or not) and records the
+# conditions of the run, so that a failure can be named and reproduced:
+#
+#   <logroot>/<UTC yyyymmddTHHMMSSZ>-<git short sha | nogit>[-N]/
+#       <test>.log       stdout and stderr of the test
+#       conditions.txt   platform, compiler, CFLAGS, LDFLAGS, TSAN, MAKEFLAGS,
+#                        VLTE_TEST_SEED, branch, commit, dirty, start time
+#       FAILED           one line per failing test:
+#                        test=<name> exit=<code> seed=<seed> platform=<os> tsan=<0|1>
+#
+# The first form creates a run directory and runs the tests in it. --init
+# only creates it (the directory goes to stdout) and --in runs more tests in
+# an existing one, so that one `make check` gives one directory. With --name,
+# the words after `--` are one command with arguments, logged under <name>.
+# VLTE_TEST_RUNDIR (the run directory) is exported to the tests.
+#
+# VLTE_TEST_SEED is exported to the tests (an existing value is kept;
+# otherwise a random 31-bit one). TSAN (0 or 1) is set by the caller from the
+# build flags; it only labels the run. A failure does not stop the remaining
+# tests; the exit status is 1 if any test failed. A directory is never reused,
+# deleted or overwritten: a second run in the same second gets a -2 suffix.
+#
+# Branch and commit come from VLTE_TEST_COMMIT / VLTE_TEST_BRANCH when set
+# (a tree exported without .git, a VM), else from the git repository whose
+# top level is this source tree (never a parent repository), else "nogit".
+set -u
+
+mode=new
+rundir=
+name=
+while [ $# -gt 0 ]; do
+	case $1 in
+	--init) mode=init; shift ;;
+	--in) mode=in; rundir=${2:?}; shift 2 ;;
+	--name) name=${2:?}; shift 2 ;;
+	--) shift; break ;;
+	*) break ;;
+	esac
+done
+
+if [ "$mode" = new ] || [ "$mode" = init ]; then
+	if [ $# -lt 1 ]; then
+		echo "usage: run-tests <logroot> <test>..." >&2
+		exit 2
+	fi
+	logroot=$1
+	shift
+fi
+
+tsan=${TSAN:-0}
+platform=$(uname -s)
+
+make_rundir() {
+	start=$(date -u +%Y%m%dT%H%M%SZ)
+	root=$(cd "$(dirname "$0")/.." && pwd -P)
+	branch=${VLTE_TEST_BRANCH:-}
+	commit=${VLTE_TEST_COMMIT:-}
+	dirty=${VLTE_TEST_DIRTY:-unknown}
+	# An empty lookup must not reach cd: some shells treat `cd ""` as success.
+	top=$(git -C "$root" rev-parse --show-toplevel 2>/dev/null)
+	[ -z "$top" ] || top=$(cd "$top" 2>/dev/null && pwd -P)
+	if [ -n "$top" ] && [ "$top" = "$root" ]; then
+		[ -n "$commit" ] || commit=$(git -C "$root" rev-parse HEAD 2>/dev/null)
+		[ -n "$branch" ] || branch=$(git -C "$root" rev-parse --abbrev-ref HEAD 2>/dev/null)
+		if [ -z "${VLTE_TEST_DIRTY:-}" ] && [ -n "$commit" ]; then
+			if [ -n "$(git -C "$root" status --porcelain 2>/dev/null)" ]; then
+				dirty=1
+			else
+				dirty=0
+			fi
+		fi
+	fi
+	commit=${commit:-nogit}
+	branch=${branch:-nogit}
+	if [ "$commit" = nogit ]; then sha=nogit; else sha=$(printf %.7s "$commit"); fi
+
+	if [ -z "${VLTE_TEST_SEED:-}" ]; then
+		# od is portable (BSD and GNU); date +%N is not available on macOS.
+		n=$(od -An -N4 -tu4 /dev/urandom | tr -d ' \n')
+		VLTE_TEST_SEED=$((n % 2147483648))
+	fi
+
+	mkdir -p "$logroot" || exit 2
+	base=$logroot/$start-$sha
+	rundir=$base
+	n=1
+	until mkdir "$rundir" 2>/dev/null; do
+		n=$((n + 1))
+		rundir=$base-$n
+		if [ $n -gt 1000 ]; then
+			echo "run-tests: cannot create a run directory under $logroot" >&2
+			exit 2
+		fi
+	done
+
+	cc_version=$(${CC:-cc} --version 2>/dev/null | sed -n 1p)
+	{
+		echo "uname=$(uname -a)"
+		echo "compiler=${cc_version:-unknown}"
+		echo "CFLAGS=${CFLAGS-}"
+		echo "LDFLAGS=${LDFLAGS-}"
+		echo "TSAN=$tsan"
+		echo "MAKEFLAGS=${MAKEFLAGS-}"
+		echo "VLTE_TEST_SEED=$VLTE_TEST_SEED"
+		echo "branch=$branch"
+		echo "commit=$commit"
+		echo "dirty=$dirty"
+		echo "start=$start"
+	} >"$rundir/conditions.txt"
+}
+
+if [ "$mode" = in ]; then
+	if [ ! -d "$rundir" ]; then
+		echo "run-tests: no run directory $rundir" >&2
+		exit 2
+	fi
+	if [ -z "${VLTE_TEST_SEED:-}" ]; then
+		VLTE_TEST_SEED=$(sed -n 's/^VLTE_TEST_SEED=//p' "$rundir/conditions.txt")
+	fi
+else
+	make_rundir
+fi
+export VLTE_TEST_SEED
+VLTE_TEST_RUNDIR=$rundir
+export VLTE_TEST_RUNDIR
+
+if [ "$mode" = init ]; then
+	echo "test logs: $rundir" >&2
+	echo "$rundir"
+	exit 0
+fi
+[ "$mode" = in ] || echo "test logs: $rundir"
+
+failed=0
+
+# run_one <name> <command> [args...]
+run_one() {
+	rname=$1
+	shift
+	# One status file per test: invocations sharing a run directory (make -j)
+	# must not read each other's, nor a previous test's.
+	rc_file=$rundir/.exit-$rname
+	rm -f "$rc_file"
+	echo "RUN $rname"
+	# The pipeline's status is tee's; the test's own is carried in rc_file.
+	{
+		"$@"
+		echo $? >"$rc_file"
+	} 2>&1 | tee "$rundir/$rname.log"
+	# A missing or empty status (the runner's shell was interrupted) is a failure.
+	rc=$(cat "$rc_file" 2>/dev/null)
+	case $rc in
+	'' | *[!0-9]*) rc=255 ;;
+	esac
+	if [ "$rc" != 0 ]; then
+		failed=1
+		line="test=$rname exit=$rc seed=$VLTE_TEST_SEED platform=$platform tsan=$tsan"
+		echo "$line" >>"$rundir/FAILED"
+		echo "FAILED $line (log: $rundir/$rname.log)"
+	fi
+	rm -f "$rc_file"
+}
+
+if [ -n "$name" ]; then
+	run_one "$name" "$@"
+else
+	for t in "$@"; do
+		case $t in
+		*/*) ;;
+		*) t=./$t ;;
+		esac
+		run_one "$(basename "$t")" "$t"
+	done
+fi
+
+[ $failed -eq 0 ] || exit 1
+exit 0
