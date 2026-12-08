@@ -78,6 +78,17 @@ static void send_reject(struct engine_rig *r)
     rig_send_dl_nas(r, nas, sizeof(nas));
 }
 
+/* MM gave up on a rejected registration: DEREGISTERED is final (a retry
+ * goes through SEARCHING), in the context and in the snapshot. */
+static bool registration_rejected(struct engine_rig *r)
+{
+    const struct ue_engine_snapshot *s = ue_engine_snapshot(&r->e);
+
+    return r->e.ctx.mm.state == UE_MM_DEREGISTERED &&
+           s->mm_state == UE_MM_DEREGISTERED &&
+           s->mm_last_cause == UE_MM_CAUSE_REGISTRATION_REJECTED;
+}
+
 /*
  * The network rejects the registration with cause: the snapshot shows it,
  * raw. No retry (max_retries = 0): a temporary cause would otherwise start
@@ -95,7 +106,7 @@ static void run_reject(uint8_t cause)
     reject_cause = cause;
     r.e.ctx.mm.max_retries = 0;
     assert(ue_engine_set_radio(&r.e, true) == 0);
-    (void)rig_pump(&r, 1000, NULL);
+    (void)rig_pump(&r, 10000, registration_rejected);
 
     s = ue_engine_snapshot(&r.e);
     printf("  reject #%u: setup_completes=%d mm.state=%d last_cause=%d "
@@ -139,7 +150,7 @@ static void test_temporary_reject_retried(void)
     r.on_setup_complete = send_reject_then_release;
     reject_cause = 22;
     assert(ue_engine_set_radio(&r.e, true) == 0);
-    (void)rig_pump(&r, 6000, NULL);
+    (void)rig_pump(&r, 20000, registration_rejected);
 
     s = ue_engine_snapshot(&r.e);
     printf("  reject #22 + release: setup_requests=%d reg_requests=%d "

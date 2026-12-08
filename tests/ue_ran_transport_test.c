@@ -815,9 +815,12 @@ static void test_serving_cell_change(void)
     int ev;
 
     start_two_gnbs(&t, &ue);
+    ev = atomic_load(&g_events);
     loopback_gnb_send_hb_ack(&g_gnb, &ue, CELL_A_STI, -80);
     assert(wait_state(&t, UE_RAN_TRANSPORT_CONNECTED, 200));
     assert(wait_serving_dbm(&t, -80, 200));
+    /* The connect event first, so it is not taken for B's below. */
+    assert(wait_events_above(ev, 200));
     assert(ue_ran_transport_get_serving_cell(&t, &sc));
     assert(sc.sti == CELL_A_STI && sc.dbm == -80);
     e_a = sc.epoch;
@@ -836,15 +839,14 @@ static void test_serving_cell_change(void)
     /* A static radio: acks from both cells, unchanged, neither change the
      * serving cell nor wake the engine. The last ack (B at -61) marks the
      * end: once its dBm is seen, every ack before it was processed. */
-    usleep(20000);   /* let the wake-up above settle */
-    ev = atomic_load(&g_events);
+    ev = atomic_load(&g_events);   /* B's wake-up counted above */
     for (int i = 0; i < 10; i++) {
         loopback_gnb_send_hb_ack(&g_gnb, &ue, CELL_A_STI, -80);
         loopback_gnb_send_hb_ack(&g_gnb2, &ue, CELL_B_STI, -60);
     }
     loopback_gnb_send_hb_ack(&g_gnb2, &ue, CELL_B_STI, -61);
     assert(wait_serving_dbm(&t, -61, 500));
-    usleep(20000);
+    usleep(20000);   /* a wake-up from the last step would show by now */
     assert(ue_ran_transport_get_serving_cell(&t, &sc));
     assert(sc.sti == CELL_B_STI && sc.epoch == e_a + 1);
     assert(t.state == UE_RAN_TRANSPORT_CONNECTED);
@@ -867,9 +869,12 @@ static void test_serving_cell_stable_on_equal_dbm(void)
 
     start_two_gnbs(&t, &ue);
     /* A first: it takes the lower slot of the cell table. */
+    ev = atomic_load(&g_events);
     loopback_gnb_send_hb_ack(&g_gnb, &ue, CELL_A_STI, -90);
     assert(wait_state(&t, UE_RAN_TRANSPORT_CONNECTED, 200));
     assert(wait_serving_dbm(&t, -90, 200));
+    /* The connect event first, so it is not taken for B's below. */
+    assert(wait_events_above(ev, 200));
     ev = atomic_load(&g_events);
     loopback_gnb_send_hb_ack(&g_gnb2, &ue, CELL_B_STI, -70);
     assert(wait_serving_dbm(&t, -70, 200));
@@ -879,8 +884,7 @@ static void test_serving_cell_stable_on_equal_dbm(void)
     e_b = sc.epoch;
 
     /* A rises to B's level: alternating acks, B stays. */
-    usleep(20000);
-    ev = atomic_load(&g_events);
+    ev = atomic_load(&g_events);   /* B's wake-up counted above */
     for (int i = 0; i < 20; i++) {
         if (i % 2 == 0)
             loopback_gnb_send_hb_ack(&g_gnb, &ue, CELL_A_STI, -70);
@@ -889,7 +893,7 @@ static void test_serving_cell_stable_on_equal_dbm(void)
     }
     loopback_gnb_send_hb_ack(&g_gnb2, &ue, CELL_B_STI, -69);   /* end mark */
     assert(wait_serving_dbm(&t, -69, 500));
-    usleep(20000);
+    usleep(20000);   /* a wake-up from the last step would show by now */
     assert(ue_ran_transport_get_serving_cell(&t, &sc));
     assert(sc.sti == CELL_B_STI && sc.epoch == e_b);
     assert(atomic_load(&g_events) == ev);
