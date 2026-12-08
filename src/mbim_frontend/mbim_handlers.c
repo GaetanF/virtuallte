@@ -1285,7 +1285,7 @@ bool mbim_handlers_handle_command(const uint8_t *cmd,
          * MBIM_PROVIDER (32B fixed + DataBuffer). ProviderId is the SIM's
          * home PLMN (identity.hplmn: the IMSI's MCC and its first
          * [sim] mnc_length MNC digits), whatever the radio state and the
-         * registration. The registered/visited oper.plmn is never used.
+         * registration. The registered PLMN (oper.plmn) is never used.
          */
         const char *hplmn = state->identity.hplmn;
         uint32_t info_len = 0, status = MBIM_STATUS_SUCCESS;
@@ -1426,7 +1426,7 @@ bool mbim_handlers_handle_command(const uint8_t *cmd,
         return true;
     } else if (cid == MBIM_CID_REGISTER_STATE) {
         /* struct mbim_basic_connect_register_state (48B fixed) over the
-         * InformationBuffer; provider strings stay {0,0} (none advertised). */
+         * InformationBuffer. */
         struct mbim_basic_connect_register_state *r =
             (struct mbim_basic_connect_register_state *)&resp[48];
 
@@ -1451,21 +1451,29 @@ bool mbim_handlers_handle_command(const uint8_t *cmd,
             return true;
         }
 
-        /*
-         * QUERY response keeps the historical 44-byte InformationBuffer: the
-         * trailing registrationflag is intentionally left out (RouterOS
-         * accepts it that way), only the scalars + empty provider refs.
-         */
-        put_le32(&r->nwerror, 0);
-        put_le32(&r->registerstate, state->registered_home ? 3 : 1);
-        put_le32(&r->registermode, 1);
-        put_le32(&r->availabledataclasses, state->packet_attached ? 0x20 : 0);
-        put_le32(&r->currentcellularclass, 1);
-        put_le32(&r->registrationflag, 0);
-        put_le32(&resp[4], 48 + (uint32_t)sizeof(*r));
-        put_le32(&resp[44], (uint32_t)sizeof(*r));
-        *resp_len = 48 + (uint32_t)sizeof(*r);
-        return true;
+        {
+            /* QUERY: the same MBIM_REGISTRATION_STATE_INFO as the
+             * indication. DEREGISTERED (1) with no provider; HOME (3), or
+             * ROAMING (4) when the registered PLMN is not the home PLMN,
+             * with the registered PLMN and its operator as provider, so a
+             * host that opens the session while registered learns them. */
+            struct mbim_register_state_fields f = {
+                .registerstate = !state->registered ? 1 : state->roaming ? 4 : 3,
+                .availabledataclasses = state->packet_attached ? 0x20 : 0,
+                .registrationflag = 0,
+                .with_provider = state->registered,
+                .provider_id = state->oper.plmn,
+                .provider_name = state->oper.name,
+            };
+            uint32_t info_len;
+
+            if (!mbim_wire_build_register_state(&resp[48], MBIM_INFOBUF_CAP, &f, &info_len))
+                return false;
+            put_le32(&resp[4], 48 + info_len);
+            put_le32(&resp[44], info_len);
+            *resp_len = 48 + info_len;
+            return true;
+        }
     } else if (cid == MBIM_CID_PACKET_SERVICE) {
         /* struct mbim_basic_connect_packet_service (28B fixed). uplinkspeed /
          * downlinkspeed are 64-bit; written as low/high halves. */

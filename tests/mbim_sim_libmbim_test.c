@@ -1,7 +1,8 @@
 /*
  * SIM identity messages through libmbim's own parsers, as ModemManager and
- * Cuttlefish read them: HOME_PROVIDER and SUBSCRIBER_READY_STATUS responses,
- * and the SUBSCRIBER_READY_STATUS indication. Built only when the mbim-glib
+ * Cuttlefish read them: HOME_PROVIDER, SUBSCRIBER_READY_STATUS and
+ * REGISTER_STATE responses, and the SUBSCRIBER_READY_STATUS and
+ * REGISTER_STATE indications. Built only when the mbim-glib
  * development package is installed (see the Makefile).
  */
 #include <assert.h>
@@ -98,6 +99,30 @@ static void check_subscriber(MbimMessage *m, bool notification, const char *msis
     g_strfreev(numbers);
 }
 
+static void check_register_state(MbimMessage *m, bool notification,
+                                 MbimRegisterState want, const char *id,
+                                 const char *name)
+{
+    GError *error = NULL;
+    MbimRegisterState state = 0;
+    gchar *pid = NULL, *pname = NULL, *roaming = NULL;
+    gboolean ok;
+
+    ok = notification
+        ? mbim_message_register_state_notification_parse(
+              m, NULL, &state, NULL, NULL, NULL, &pid, &pname, &roaming, NULL, &error)
+        : mbim_message_register_state_response_parse(
+              m, NULL, &state, NULL, NULL, NULL, &pid, &pname, &roaming, NULL, &error);
+    assert(ok && error == NULL);
+    assert(state == want);
+    assert(strcmp(pid ? pid : "", id) == 0);
+    assert(strcmp(pname ? pname : "", name) == 0);
+    assert(!roaming || !roaming[0]);
+    g_free(pid);
+    g_free(pname);
+    g_free(roaming);
+}
+
 int main(void)
 {
     struct modem_state st;
@@ -141,6 +166,46 @@ int main(void)
     assert(mbim_indications_emit_subscriber_ready_status(capture, NULL, &st));
     m = load(MBIM_MESSAGE_TYPE_INDICATE_STATUS, MBIM_CID_SUBSCRIBER_READY_STATUS);
     check_subscriber(m, true, MSISDN);
+    mbim_message_unref(m);
+
+    /* REGISTER_STATE: the query and the indication carry the registered PLMN
+     * and its operator while registered; nothing while not registered. */
+    snprintf(st.oper.name, sizeof(st.oper.name), "Visited");
+    st.registered = true;
+    st.roaming = true;
+    query(&st, MBIM_CID_REGISTER_STATE);
+    m = load(MBIM_MESSAGE_TYPE_COMMAND_DONE, MBIM_CID_REGISTER_STATE);
+    check_register_state(m, false, MBIM_REGISTER_STATE_ROAMING, "20892", "Visited");
+    mbim_message_unref(m);
+    assert(mbim_indications_emit_register_state_registered(capture, NULL, &st));
+    m = load(MBIM_MESSAGE_TYPE_INDICATE_STATUS, MBIM_CID_REGISTER_STATE);
+    check_register_state(m, true, MBIM_REGISTER_STATE_ROAMING, "20892", "Visited");
+    mbim_message_unref(m);
+    st.roaming = false;
+    query(&st, MBIM_CID_REGISTER_STATE);
+    m = load(MBIM_MESSAGE_TYPE_COMMAND_DONE, MBIM_CID_REGISTER_STATE);
+    check_register_state(m, false, MBIM_REGISTER_STATE_HOME, "20892", "Visited");
+    mbim_message_unref(m);
+    /* A long operator name round-trips whole. */
+    snprintf(st.oper.name, sizeof(st.oper.name), "Bouygues Telecom");
+    query(&st, MBIM_CID_REGISTER_STATE);
+    m = load(MBIM_MESSAGE_TYPE_COMMAND_DONE, MBIM_CID_REGISTER_STATE);
+    check_register_state(m, false, MBIM_REGISTER_STATE_HOME, "20892", "Bouygues Telecom");
+    mbim_message_unref(m);
+    assert(mbim_indications_emit_register_state_registered(capture, NULL, &st));
+    m = load(MBIM_MESSAGE_TYPE_INDICATE_STATUS, MBIM_CID_REGISTER_STATE);
+    check_register_state(m, true, MBIM_REGISTER_STATE_HOME, "20892", "Bouygues Telecom");
+    mbim_message_unref(m);
+    /* A non-ASCII (UTF-8) name round-trips as UTF-8. */
+    snprintf(st.oper.name, sizeof(st.oper.name), "Orange R\xc3\xa9union");
+    query(&st, MBIM_CID_REGISTER_STATE);
+    m = load(MBIM_MESSAGE_TYPE_COMMAND_DONE, MBIM_CID_REGISTER_STATE);
+    check_register_state(m, false, MBIM_REGISTER_STATE_HOME, "20892", "Orange R\xc3\xa9union");
+    mbim_message_unref(m);
+    st.registered = false;
+    query(&st, MBIM_CID_REGISTER_STATE);
+    m = load(MBIM_MESSAGE_TYPE_COMMAND_DONE, MBIM_CID_REGISTER_STATE);
+    check_register_state(m, false, MBIM_REGISTER_STATE_DEREGISTERED, "", "");
     mbim_message_unref(m);
 
     printf("mbim_sim_libmbim_test: libmbim %d.%d.%d OK\n",

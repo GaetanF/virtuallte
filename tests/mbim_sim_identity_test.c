@@ -92,15 +92,57 @@ int main(void)
 
     /* Neither the radio state nor the registration changes the answer. */
     st.radio_sw_on = false;
-    st.registered_home = false;
+    st.registered = false;
     assert(run(&st, MBIM_CID_HOME_PROVIDER, 0, NULL, 0) == MBIM_STATUS_SUCCESS);
     ib_str(0, s, sizeof(s));
     assert(strcmp(s, "20890") == 0);
     st.radio_sw_on = true;
-    st.registered_home = true;
+    st.registered = true;
     assert(run(&st, MBIM_CID_HOME_PROVIDER, 0, NULL, 0) == MBIM_STATUS_SUCCESS);
     ib_str(0, s, sizeof(s));
     assert(strcmp(s, "20890") == 0);
+
+    /* Roaming does not change the home provider either. */
+    st.roaming = true;
+    assert(run(&st, MBIM_CID_HOME_PROVIDER, 0, NULL, 0) == MBIM_STATUS_SUCCESS);
+    ib_str(0, s, sizeof(s));
+    assert(strcmp(s, "20890") == 0);
+    assert(rd32(resp + 48 + 8) == 1);    /* ProviderState HOME */
+    st.roaming = false;
+
+    /* REGISTER_STATE: HOME (3) when the registered PLMN is the home PLMN,
+     * ROAMING (4) otherwise, DEREGISTERED (1) when not registered. */
+    st.registered = true;
+    assert(run(&st, MBIM_CID_REGISTER_STATE, 0, NULL, 0) == MBIM_STATUS_SUCCESS);
+    assert(rd32(resp + 48 + 4) == 3);
+    st.roaming = true;
+    assert(run(&st, MBIM_CID_REGISTER_STATE, 0, NULL, 0) == MBIM_STATUS_SUCCESS);
+    assert(rd32(resp + 48 + 4) == 4);
+    st.registered = false;
+    st.roaming = false;
+    assert(run(&st, MBIM_CID_REGISTER_STATE, 0, NULL, 0) == MBIM_STATUS_SUCCESS);
+    assert(rd32(resp + 48 + 4) == 1);
+    /* Not registered: the 48-byte fixed part only, no provider. */
+    assert(rlen == 48 + 48);
+    assert(rd32(resp + 48 + 20) == 0 && rd32(resp + 48 + 24) == 0);
+    assert(rd32(resp + 48 + 28) == 0 && rd32(resp + 48 + 32) == 0);
+    /* Registered: the same fixed part, plus the registered PLMN and its
+     * operator as ProviderId/ProviderName, as in the indication. */
+    st.registered = true;
+    st.packet_attached = true;
+    snprintf(st.oper.name, sizeof(st.oper.name), "Visited");
+    assert(run(&st, MBIM_CID_REGISTER_STATE, 0, NULL, 0) == MBIM_STATUS_SUCCESS);
+    assert(rlen == 48 + 76);
+    assert(rd32(resp + 48) == 0 && rd32(resp + 48 + 4) == 3);
+    assert(rd32(resp + 48 + 8) == 1 && rd32(resp + 48 + 12) == 0x20);
+    assert(rd32(resp + 48 + 16) == 1);
+    assert(rd32(resp + 48 + 36) == 0 && rd32(resp + 48 + 40) == 0); /* roaming text */
+    assert(rd32(resp + 48 + 44) == 0);                               /* registrationflag */
+    ib_str(20, s, sizeof(s));
+    assert(strcmp(s, "20892") == 0);
+    ib_str(28, s, sizeof(s));
+    assert(strcmp(s, "Visited") == 0);
+    st.packet_attached = false;
 
     /* A 3-digit MNC: ProviderId has 6 digits. */
     snprintf(st.identity.hplmn, sizeof(st.identity.hplmn), "310410");

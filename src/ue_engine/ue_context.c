@@ -155,9 +155,19 @@ void ue_context_refresh_snapshot(struct ue_context *ctx)
     snprintf(s->firmware, sizeof(s->firmware), "%s", ctx->cfg.device.firmware);
     snprintf(s->serial, sizeof(s->serial), "%s", ctx->cfg.device.serial);
 
-    (void)ue_plmn_format(&ctx->serving_plmn, s->plmn, sizeof(s->plmn));
-    snprintf(s->operator_name, sizeof(s->operator_name), "%s",
-             ctx->cfg.network.operator_long);
+    /* Registered PLMN: the serving PLMN the registration was accepted on,
+     * only while registered. The UE decodes no PLMN from the network (no
+     * SIB1, GUTI or TAI list), so it is the configured serving PLMN. */
+    if (ctx->mm.state == UE_MM_REGISTERED_HOME) {
+        struct ue_plmn registered = ctx->serving_plmn;
+
+        (void)ue_plmn_format(&registered, s->registered_plmn,
+                             sizeof(s->registered_plmn));
+        snprintf(s->operator_name, sizeof(s->operator_name), "%s",
+                 ctx->cfg.network.operator_long);
+        s->roaming = ue_plmn_registration(&ctx->home_plmn, &registered) ==
+                     UE_PLMN_REG_ROAMING;
+    }
 
     if (ctx->sm.state == UE_SM_ACTIVE)
         s->ip = ctx->sm.ip;

@@ -51,9 +51,10 @@ int main(void)
     assert(state_bridge_init_default_with_config(&cfg) == 0);
     /* The MBIM state carries the SIM's home PLMN with the radio off. */
     assert(state_bridge_poll() == 0);
-    assert(!g_modem_state.radio_sw_on && !g_modem_state.registered_home);
+    assert(!g_modem_state.radio_sw_on && !g_modem_state.registered);
     assert(strcmp(g_modem_state.identity.hplmn, "20890") == 0);
-    assert(strcmp(g_modem_state.oper.plmn, "20892") == 0);
+    /* Not registered: no registered PLMN, not roaming. */
+    assert(!g_modem_state.oper.plmn[0] && !g_modem_state.roaming);
 
     assert(clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &cpu_before) == 0);
     nanosleep(&idle, NULL);

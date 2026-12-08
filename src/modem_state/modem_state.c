@@ -11,7 +11,8 @@ void modem_state_init_defaults(struct modem_state *st)
     st->sim_ready = true;
     st->radio_hw_on = true;
     st->radio_sw_on = false;
-    st->registered_home = false;
+    st->registered = false;
+    st->roaming = false;
     st->packet_attached = false;
     st->serving_connected = false;
     st->connect_activated = false;
@@ -27,8 +28,8 @@ void modem_state_init_defaults(struct modem_state *st)
     strcpy(st->identity.firmware, "FAKA01");
     strcpy(st->identity.serial, "FAKE-0001");
 
-    strcpy(st->oper.plmn, "20801");
-    strcpy(st->oper.name, "EllaLab");
+    st->oper.plmn[0] = '\0';
+    st->oper.name[0] = '\0';
 
     st->ip.ipv4_addr[0] = 1;
     st->ip.ipv4_addr[1] = 2;

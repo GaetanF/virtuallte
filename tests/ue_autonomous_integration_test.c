@@ -76,12 +76,14 @@ struct subscriber {
     const char *snn;
     uint8_t suci[13];
     bool identity_request;   /* ask for the SUCI again before AKA */
+    const char *registered_plmn;
+    bool roaming;            /* registered PLMN != home PLMN */
 };
 
 static const struct subscriber default_subscriber = {
     "208010123456789", 2, "208", "01", "5G:mnc001.mcc208.3gppnetwork.org",
     { 0x01, 0x02, 0xf8, 0x10, 0, 0, 0, 0, 0x10, 0x32, 0x54, 0x76, 0x98 },
-    false,
+    false, "20801", false,
 };
 
 static void send_auth(int fd, const struct sockaddr_in *ue, struct ue_nas_keys *keys,
@@ -420,6 +422,12 @@ static void run_scenario_with(const struct subscriber *sub, bool stop_during_aut
     assert(lb.suci_setup_complete && lb.suci_smc);
     assert(lb.suci_identity == sub->identity_request);
     assert(snapshot_matches(UE_SM_ACTIVE, &snap));
+    /* Registered on the serving PLMN; roaming when it is not the home one. */
+    assert(!strcmp(snap.registered_plmn, sub->registered_plmn));
+    assert(snap.roaming == sub->roaming);
+    assert(state_bridge_poll() == 0);
+    assert(g_modem_state.registered && g_modem_state.roaming == sub->roaming);
+    assert(!strcmp(g_modem_state.oper.plmn, sub->registered_plmn));
     if (cycle == 1)
         disconnect_then_reconnect(&lb);
     if (cycle == 2) {
@@ -438,19 +446,20 @@ static void run_scenario(bool stop_during_auth, int cycle)
 /*
  * Home PLMN 208/90 (IMSI 20890..., MNC length 2) served by 208/92: the SUCI
  * names the home network 208/90 with MSIN 1234567890, the serving network
- * name is 5G:mnc092.mcc208.3gppnetwork.org.
+ * name is 5G:mnc092.mcc208.3gppnetwork.org, and the UE registers roaming
+ * on 20892.
  */
 static const struct subscriber visited_2digit = {
     "208901234567890", 2, "208", "92", "5G:mnc092.mcc208.3gppnetwork.org",
     { 0x01, 0x02, 0xf8, 0x09, 0, 0, 0, 0, 0x21, 0x43, 0x65, 0x87, 0x09 },
-    true,
+    true, "20892", true,
 };
 
 /* Home PLMN 310/410 (3-digit MNC) served by 310/260: MSIN 123456789. */
 static const struct subscriber visited_3digit = {
     "310410123456789", 3, "310", "260", "5G:mnc260.mcc310.3gppnetwork.org",
     { 0x01, 0x13, 0x00, 0x14, 0, 0, 0, 0, 0x21, 0x43, 0x65, 0x87, 0xf9 },
-    true,
+    true, "310260", true,
 };
 
 int main(void)

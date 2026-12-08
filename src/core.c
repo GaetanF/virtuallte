@@ -1103,9 +1103,9 @@ static void mbim_emit_register_state_searching_indication(int fd)
     mbim_indications_emit_register_state_searching(mbim_enqueue_indication_blob, &fd);
 }
 
-static void mbim_emit_register_state_home_indication(int fd)
+static void mbim_emit_register_state_registered_indication(int fd)
 {
-    mbim_indications_emit_register_state_home(mbim_enqueue_indication_blob, &fd, &g_modem_state);
+    mbim_indications_emit_register_state_registered(mbim_enqueue_indication_blob, &fd, &g_modem_state);
 }
 
 __attribute__((unused)) static void mbim_emit_register_state_indication(int fd)
@@ -1362,8 +1362,8 @@ static void drain_pending_indications(int fd)
             mbim_emit_register_state_searching_indication(fd);
         } else if (next_ind == MBIM_BRIDGE_IND_REGISTER_DEREGISTERED) {
             mbim_indications_emit_register_state_deregistered(mbim_enqueue_indication_blob, &fd);
-        } else if (next_ind == MBIM_BRIDGE_IND_REGISTER_HOME) {
-            mbim_emit_register_state_home_indication(fd);
+        } else if (next_ind == MBIM_BRIDGE_IND_REGISTERED) {
+            mbim_emit_register_state_registered_indication(fd);
         } else if (next_ind == MBIM_BRIDGE_IND_PACKET_ATTACHING) {
             mbim_emit_packet_service_attaching_indication(fd);
         } else if (next_ind == MBIM_BRIDGE_IND_PACKET_ATTACHED) {

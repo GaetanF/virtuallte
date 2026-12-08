@@ -61,7 +61,7 @@ bool mbim_indications_emit_register_state_deregistered(
     mbim_indications_enqueue_fn enqueue,
     void *user);
 
-bool mbim_indications_emit_register_state_home(
+bool mbim_indications_emit_register_state_registered(
     mbim_indications_enqueue_fn enqueue,
     void *user,
     const struct modem_state *state);

@@ -48,4 +48,20 @@ int ue_plmn_serving_network_name(const struct ue_plmn *serving, char *out,
  * "ims.mnc<MNC on 3 digits>.mcc<MCC>.3gppnetwork.org". */
 int ue_plmn_ims_home_domain(const struct ue_plmn *home, char *out, size_t cap);
 
+/* How a registration stands against the home PLMN. */
+enum ue_plmn_registration {
+    UE_PLMN_REG_NONE = 0,   /* not registered */
+    UE_PLMN_REG_HOME,       /* registered PLMN = home PLMN */
+    UE_PLMN_REG_ROAMING,    /* registered PLMN != home PLMN */
+};
+
+/*
+ * NONE without a registered PLMN; ROAMING when the registered PLMN differs
+ * from the home PLMN; HOME otherwise. The UE holds no equivalent home PLMN
+ * list, so only the home PLMN itself counts as home. Without a home PLMN
+ * there is nothing to compare with and the registration counts as HOME.
+ */
+enum ue_plmn_registration ue_plmn_registration(const struct ue_plmn *home,
+                                               const struct ue_plmn *registered);
+
 #endif

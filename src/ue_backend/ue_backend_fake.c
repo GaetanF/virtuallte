@@ -1,5 +1,6 @@
 #include "ue_backend.h"
 
+#include <stdio.h>
 #include <string.h>
 #include <time.h>
 #include <stdint.h>
@@ -72,12 +73,24 @@ static int fake_stop(void)
     return 0;
 }
 
+/* Registered on the built-in home PLMN 20801 (never roaming), with its
+ * operator; nothing while not registered. */
+static void fake_set_registered(bool registered)
+{
+    g_fake.state.registered = registered;
+    g_fake.state.roaming = false;
+    snprintf(g_fake.state.oper.plmn, sizeof(g_fake.state.oper.plmn), "%s",
+             registered ? "20801" : "");
+    snprintf(g_fake.state.oper.name, sizeof(g_fake.state.oper.name), "%s",
+             registered ? "EllaLab" : "");
+}
+
 static int fake_set_radio(bool on)
 {
     g_fake.state.radio_sw_on = on;
 
     if (!on) {
-        g_fake.state.registered_home = false;
+        fake_set_registered(false);
         g_fake.state.packet_attached = false;
         g_fake.state.serving_connected = false;
         g_fake.state.connect_activated = false;
@@ -96,7 +109,7 @@ static int fake_request_register(void)
     if (!g_fake.state.radio_sw_on)
         return 0;
 
-    g_fake.state.registered_home = false;
+    fake_set_registered(false);
     g_fake.state.packet_attached = false;
     g_fake.state.serving_connected = false;
 
@@ -145,7 +158,7 @@ static int fake_poll(struct modem_state *state)
     }
 
     if (g_fake.reg_phase == FAKE_REG_SEARCHING && t >= g_fake.reg_deadline_ms) {
-        g_fake.state.registered_home = true;
+        fake_set_registered(true);
         g_fake.state.serving_connected = true;
         g_fake.reg_phase = FAKE_REG_HOME;
         g_fake.pkt_phase = FAKE_PKT_ATTACHING;

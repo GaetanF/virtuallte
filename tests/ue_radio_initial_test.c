@@ -13,7 +13,8 @@
  * UE not registered, then registered.
  */
 static void check_home_plmn(const char *imsi, uint8_t mnc_length, const char *hplmn,
-                            const char *home_mcc, const char *home_mnc)
+                            const char *home_mcc, const char *home_mnc,
+                            bool roaming)
 {
     struct ue_instance_config cfg;
     struct ue_engine engine;
@@ -38,13 +39,19 @@ static void check_home_plmn(const char *imsi, uint8_t mnc_length, const char *hp
     assert(!snap->radio_on);
     assert(snap->mm_state != UE_MM_REGISTERED_HOME);
     assert(strcmp(snap->hplmn, hplmn) == 0);
-    assert(strcmp(snap->plmn, "20892") == 0);
-    /* Registered: same home PLMN. */
+    /* Not registered: no registered PLMN, no operator, not roaming. */
+    assert(!snap->registered_plmn[0] && !snap->operator_name[0]);
+    assert(!snap->roaming);
+    /* Registered: same home PLMN; the registered PLMN is the serving one,
+     * roaming when it is not the home PLMN. */
     engine.ctx.mm.state = UE_MM_REGISTERED_HOME;
     ue_context_refresh_snapshot(&engine.ctx);
     snap = ue_engine_snapshot(&engine);
     assert(snap->mm_state == UE_MM_REGISTERED_HOME);
     assert(strcmp(snap->hplmn, hplmn) == 0);
+    assert(strcmp(snap->registered_plmn, "20892") == 0);
+    assert(strcmp(snap->operator_name, cfg.network.operator_long) == 0);
+    assert(snap->roaming == roaming);
     ue_engine_stop(&engine);
     ue_engine_deinit(&engine);
 }
@@ -58,7 +65,9 @@ int main(void)
     modem_state_init_defaults(&modem);
     assert(modem.radio_hw_on);
     assert(!modem.radio_sw_on);
-    assert(!modem.registered_home);
+    assert(!modem.registered && !modem.roaming);
+    /* Nothing registered yet: no registered PLMN to report. */
+    assert(!modem.oper.plmn[0] && !modem.oper.name[0]);
     assert(!modem.packet_attached);
 
     assert(ue_instance_config_set_defaults(&cfg) == 0);
@@ -77,8 +86,9 @@ int main(void)
     ue_engine_stop(&engine);
     ue_engine_deinit(&engine);
 
-    check_home_plmn("208901234567890", 2, "20890", "208", "90");
-    check_home_plmn("310410123456789", 3, "310410", "310", "410");
+    check_home_plmn("208901234567890", 2, "20890", "208", "90", true);
+    check_home_plmn("310410123456789", 3, "310410", "310", "410", true);
+    check_home_plmn("208921234567890", 2, "20892", "208", "92", false);
 
     /* No SIM: no home PLMN (nothing is guessed from [network]), and the
      * serving PLMN is known. */

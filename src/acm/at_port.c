@@ -33,10 +33,10 @@ static void op_view(void *user, struct at_modem_view *v)
     (void)user;
     v->sim_ready = st->sim_ready;
     v->radio_on = st->radio_sw_on;
-    /* MBIM REGISTER_STATE reports registered_home; the engine tells whether
-     * a registration is under way. */
-    if (st->registered_home)
-        v->reg = AT_REG_HOME;
+    /* Registered as MBIM REGISTER_STATE reports it (home or roaming); the
+     * engine tells whether a registration is under way. */
+    if (st->registered)
+        v->reg = st->roaming ? AT_REG_ROAMING : AT_REG_HOME;
     else if (state_bridge_get_snapshot(&snap) == 0 &&
              (snap.mm_state == UE_MM_SEARCHING || snap.mm_state == UE_MM_REGISTERING))
         v->reg = AT_REG_SEARCHING;

@@ -96,3 +96,13 @@ int ue_plmn_ims_home_domain(const struct ue_plmn *home, char *out, size_t cap)
                          snprintf(out, cap, "ims.mnc%s%s.mcc%s.3gppnetwork.org",
                                   mnc_pad(home), home->mnc, home->mcc));
 }
+
+enum ue_plmn_registration ue_plmn_registration(const struct ue_plmn *home,
+                                               const struct ue_plmn *registered)
+{
+    if (!ue_plmn_is_set(registered))
+        return UE_PLMN_REG_NONE;
+    if (ue_plmn_is_set(home) && !ue_plmn_equal(home, registered))
+        return UE_PLMN_REG_ROAMING;
+    return UE_PLMN_REG_HOME;
+}

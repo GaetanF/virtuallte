@@ -192,6 +192,116 @@ void mbim_wire_hexdump(const char *label, const uint8_t *buf, uint32_t len)
     }
 }
 
+/* Decode one UTF-8 character at s into *cp; returns its byte length. A
+ * malformed, overlong or surrogate sequence decodes as U+FFFD over 1 byte. */
+static size_t utf8_decode(const unsigned char *s, uint32_t *cp)
+{
+    uint32_t c = s[0], min;
+    size_t k, i;
+
+    if (c < 0x80) {
+        *cp = c;
+        return 1;
+    }
+    if ((c & 0xe0) == 0xc0) {
+        k = 2; c &= 0x1f; min = 0x80;
+    } else if ((c & 0xf0) == 0xe0) {
+        k = 3; c &= 0x0f; min = 0x800;
+    } else if ((c & 0xf8) == 0xf0) {
+        k = 4; c &= 0x07; min = 0x10000;
+    } else {
+        *cp = 0xfffd;
+        return 1;
+    }
+    for (i = 1; i < k; i++) {
+        if ((s[i] & 0xc0) != 0x80) {
+            *cp = 0xfffd;
+            return 1;
+        }
+        c = (c << 6) | (s[i] & 0x3f);
+    }
+    if (c < min || c > 0x10ffff || (c >= 0xd800 && c <= 0xdfff)) {
+        *cp = 0xfffd;
+        return 1;
+    }
+    *cp = c;
+    return k;
+}
+
+/* UTF-8 src as UTF-16LE into a slot of slot_cap bytes; returns the bytes
+ * written. The string is cut to the whole characters that fit (a surrogate
+ * pair is never split). dst may be NULL to measure only. */
+static uint32_t put_utf16le_slot(uint8_t *dst, const char *src, uint32_t slot_cap)
+{
+    const unsigned char *p = (const unsigned char *)(src ? src : "");
+    uint32_t n = 0;
+
+    while (*p) {
+        uint32_t cp;
+        size_t k = utf8_decode(p, &cp);
+        uint32_t units[2], nu = 1;
+
+        if (cp >= 0x10000) {
+            units[0] = 0xd800 | ((cp - 0x10000) >> 10);
+            units[1] = 0xdc00 | ((cp - 0x10000) & 0x3ff);
+            nu = 2;
+        } else {
+            units[0] = cp;
+        }
+        if (n + 2 * nu > slot_cap)
+            break;
+        for (uint32_t i = 0; i < nu; i++, n += 2) {
+            if (dst) {
+                dst[n] = (uint8_t)(units[i] & 0xff);
+                dst[n + 1] = (uint8_t)(units[i] >> 8);
+            }
+        }
+        p += k;
+    }
+    return n;
+}
+
+bool mbim_wire_build_register_state(uint8_t *buf, uint32_t cap,
+                                    const struct mbim_register_state_fields *f,
+                                    uint32_t *len)
+{
+    struct mbim_basic_connect_register_state *r =
+        (struct mbim_basic_connect_register_state *)buf;
+    const uint32_t fixed = (uint32_t)sizeof(*r);           /* 48 */
+    const uint32_t id_off = fixed, id_slot = 12;           /* [48..59] */
+    const uint32_t name_off = fixed + id_slot;             /* 60 */
+    const uint32_t name_max = MBIM_REGISTER_STATE_MAX_LEN - name_off;
+    uint32_t name_len = 0;
+    uint32_t need = fixed;
+
+    if (f->with_provider) {
+        name_len = put_utf16le_slot(NULL, f->provider_name, name_max);
+        need = name_off + mbim_align4(name_len);
+    }
+    if (cap < need) {
+        *len = 0;
+        return false;
+    }
+    memset(buf, 0, need);
+    put_le32(&r->nwerror, 0);
+    put_le32(&r->registerstate, f->registerstate);
+    put_le32(&r->registermode, 1);                 /* automatic */
+    put_le32(&r->availabledataclasses, f->availabledataclasses);
+    put_le32(&r->currentcellularclass, 1);         /* GSM */
+    if (f->with_provider) {
+        uint32_t id_len = put_utf16le_slot(buf + id_off, f->provider_id, id_slot);
+
+        name_len = put_utf16le_slot(buf + name_off, f->provider_name, name_len);
+        mbim_wire_put_string(&r->providerid,
+                             (struct mbim_string){ id_len ? id_off : 0, id_len });
+        mbim_wire_put_string(&r->providername,
+                             (struct mbim_string){ name_len ? name_off : 0, name_len });
+    }
+    put_le32(&r->registrationflag, f->registrationflag);
+    *len = need;
+    return true;
+}
+
 bool mbim_wire_build_subscriber_ready(uint8_t *buf, uint32_t cap, bool sim_ready,
                                       const char *imsi, const char *iccid,
                                       const char *msisdn, uint32_t *len)

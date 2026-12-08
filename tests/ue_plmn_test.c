@@ -1,5 +1,5 @@
-/* PLMN value type: validation, formatting, serving network name and IMS
- * home network domain. */
+/* PLMN value type: validation, formatting, serving network name, IMS home
+ * network domain and the home/roaming comparison. */
 #include "../src/runtime/ue_plmn.h"
 
 #include <assert.h>
@@ -86,10 +86,36 @@ static void test_strings(void)
     assert(ue_plmn_format(&p, s, 5) < 0 && !s[0]);
 }
 
+/* HOME vs ROAMING: the registered PLMN against the home PLMN. */
+static void test_registration(void)
+{
+    struct ue_plmn home, registered, none;
+
+    memset(&none, 0, sizeof(none));
+    assert(ue_plmn_set(&home, "208", "90") == 0);
+    assert(ue_plmn_set(&registered, "208", "90") == 0);
+    assert(ue_plmn_registration(&home, &registered) == UE_PLMN_REG_HOME);
+    assert(ue_plmn_set(&registered, "208", "92") == 0);
+    assert(ue_plmn_registration(&home, &registered) == UE_PLMN_REG_ROAMING);
+    assert(ue_plmn_registration(&home, &none) == UE_PLMN_REG_NONE);
+    assert(ue_plmn_registration(&none, &none) == UE_PLMN_REG_NONE);
+    /* Nothing to compare with: not claimed as roaming. */
+    assert(ue_plmn_registration(&none, &registered) == UE_PLMN_REG_HOME);
+    /* 3-digit MNC: 310/410 home, 310/260 or 310/41 registered. */
+    assert(ue_plmn_set(&home, "310", "410") == 0);
+    assert(ue_plmn_set(&registered, "310", "410") == 0);
+    assert(ue_plmn_registration(&home, &registered) == UE_PLMN_REG_HOME);
+    assert(ue_plmn_set(&registered, "310", "260") == 0);
+    assert(ue_plmn_registration(&home, &registered) == UE_PLMN_REG_ROAMING);
+    assert(ue_plmn_set(&registered, "310", "41") == 0);
+    assert(ue_plmn_registration(&home, &registered) == UE_PLMN_REG_ROAMING);
+}
+
 int main(void)
 {
     test_valid();
     test_equal();
     test_strings();
+    test_registration();
     return 0;
 }

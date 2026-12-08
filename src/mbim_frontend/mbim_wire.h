@@ -496,6 +496,37 @@ bool mbim_wire_build_subscriber_ready(uint8_t *buf, uint32_t cap, bool sim_ready
                                       const char *imsi, const char *iccid,
                                       const char *msisdn, uint32_t *len);
 
+/* The values of one MBIM_REGISTRATION_STATE_INFO. */
+struct mbim_register_state_fields {
+    uint32_t registerstate;          /* MbimRegisterState */
+    uint32_t availabledataclasses;   /* MbimDataClass */
+    uint32_t registrationflag;       /* MbimRegistrationFlag */
+    bool with_provider;              /* registered: carry the provider */
+    const char *provider_id;         /* registered PLMN, MCC+MNC */
+    const char *provider_name;       /* its operator name */
+};
+
+/* Largest MBIM_REGISTRATION_STATE_INFO the builder produces: the 48-byte
+ * fixed part, the 12-byte ProviderId slot and a ProviderName of at most 20
+ * UTF-16 code units, 40 bytes (Windows WWAN abbreviates network names longer
+ * than 20 characters). */
+#define MBIM_REGISTER_STATE_MAX_LEN (48u + 12u + 40u)
+
+/*
+ * Build the MBIM_REGISTRATION_STATE_INFO InformationBuffer (query response
+ * and indication share it): the 48-byte fixed part (NwError 0, RegisterMode
+ * automatic, CurrentCellularClass GSM, no roaming text). With with_provider,
+ * ProviderId (at most 6 characters) follows at offset 48 in a 12-byte slot
+ * and ProviderName at offset 60, UTF-16LE padded to 4 bytes: the operator
+ * name (UTF-8), cut to the whole characters that fit in 20 UTF-16 code
+ * units. An empty string has the reference {0,0}. Without, both references
+ * are {0,0} and the buffer is 48 bytes. Sets *len; false if cap is too
+ * small.
+ */
+bool mbim_wire_build_register_state(uint8_t *buf, uint32_t cap,
+                                    const struct mbim_register_state_fields *f,
+                                    uint32_t *len);
+
 /* One-line JSON of the SUBSCRIBER_READY_STATUS logical model. */
 void mbim_dump_subscriber_ready_model(uint32_t readystate, const char *imsi,
                                       const char *iccid, uint32_t readyinfo,

@@ -630,7 +630,7 @@ static enum res cmd_cops(struct at_engine *at, enum variant var, const struct ar
     view(at, &v);
     switch (var) {
     case V_TEST:
-        if (v.reg == AT_REG_HOME) {
+        if (at_reg_registered(v.reg)) {
             char l[64], s[64];
             oper_name(at, &v, 0, l, sizeof(l));
             oper_name(at, &v, 1, s, sizeof(s));
@@ -640,7 +640,7 @@ static enum res cmd_cops(struct at_engine *at, enum variant var, const struct ar
         }
         return R_OK;
     case V_READ:
-        if (v.reg == AT_REG_HOME) {
+        if (at_reg_registered(v.reg)) {
             oper_name(at, &v, at->cops_format, name, sizeof(name));
             info(at, "+COPS: 0,%d,\"%s\",%d", at->cops_format, name, COPS_ACT);
         } else {
@@ -693,7 +693,7 @@ static void reg_fields(int which, int n, const struct at_modem_view *v, char *ou
 {
     int stat = reg_stat(which, v);
 
-    if (which == REG_5GS && n == 2 && (stat == AT_REG_HOME))
+    if (which == REG_5GS && n == 2 && at_reg_registered((enum at_reg)stat))
         snprintf(out, cap, "%d,,,%d", stat, COPS_ACT);
     else
         snprintf(out, cap, "%d", stat);

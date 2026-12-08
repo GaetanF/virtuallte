@@ -318,6 +318,18 @@ static void test_network(void)
     m.v.reg = AT_REG_HOME;
     tick(20);
     assert(!strcmp(drain(), "\r\n+C5GREG: 1,,,11\r\n"));
+
+    /* Registered on a PLMN other than the home PLMN: stat 5 (registered,
+     * roaming); +COPS names the registered PLMN. */
+    m.v.reg = AT_REG_ROAMING;
+    strcpy(m.v.plmn, "20892");
+    strcpy(m.v.oper_long, "Visited");
+    tick(20);
+    assert(!strcmp(drain(), "\r\n+C5GREG: 5,,,11\r\n"));
+    expect("AT+C5GREG?", "\r\n+C5GREG: 2,5,,,11\r\n\r\nOK\r\n");
+    expect("AT+CREG?", "\r\n+CREG: 0,0\r\n\r\nOK\r\n");
+    expect("AT+COPS?", "\r\n+COPS: 0,2,\"20892\",11\r\n\r\nOK\r\n");
+    expect("AT+COPS=3,0;+COPS?", "\r\n+COPS: 0,0,\"Visited\",11\r\n\r\nOK\r\n");
 }
 
 static void test_pdp(void)

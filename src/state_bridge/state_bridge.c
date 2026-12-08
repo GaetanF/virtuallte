@@ -520,9 +520,10 @@ int state_bridge_poll(void)
     g_modem_state.radio_hw_on = true;
     g_modem_state.radio_sw_on = snap->radio_on;
     g_modem_state.sim_ready = snap->sim_ready;
-    g_modem_state.registered_home = (snap->mm_state == UE_MM_REGISTERED_HOME);
+    g_modem_state.registered = (snap->mm_state == UE_MM_REGISTERED_HOME);
+    g_modem_state.roaming = g_modem_state.registered && snap->roaming;
     g_modem_state.packet_attached = (snap->sm_state == UE_SM_ACTIVE);
-    g_modem_state.serving_connected = g_modem_state.registered_home;
+    g_modem_state.serving_connected = g_modem_state.registered;
     g_modem_state.connect_activated = (snap->sm_state == UE_SM_ACTIVE);
     switch (snap->sm_state) {
     case UE_SM_ESTABLISHING:
@@ -554,7 +555,7 @@ int state_bridge_poll(void)
     snprintf(g_modem_state.identity.model, sizeof(g_modem_state.identity.model), "%s", snap->model);
     snprintf(g_modem_state.identity.firmware, sizeof(g_modem_state.identity.firmware), "%s", snap->firmware);
     snprintf(g_modem_state.identity.serial, sizeof(g_modem_state.identity.serial), "%s", snap->serial);
-    snprintf(g_modem_state.oper.plmn, sizeof(g_modem_state.oper.plmn), "%s", snap->plmn);
+    snprintf(g_modem_state.oper.plmn, sizeof(g_modem_state.oper.plmn), "%s", snap->registered_plmn);
     snprintf(g_modem_state.oper.name, sizeof(g_modem_state.oper.name), "%s", snap->operator_name);
     snprintf(g_modem_state.apn, sizeof(g_modem_state.apn), "%s", snap->active_dnn);
 
@@ -575,12 +576,13 @@ int state_bridge_poll(void)
     LOG_TRC(SBRG, "poll mm=%d sm=%d radio=%s registered=%s packet=%s",
             snap->mm_state, snap->sm_state,
             snap->radio_on ? "on" : "off",
-            g_modem_state.registered_home ? "yes" : "no",
+            g_modem_state.registered ? "yes" : "no",
             g_modem_state.packet_attached ? "yes" : "no");
 
     /* The fields of the control socket's "state" event (radio,
-     * registration, data, ims sections). plmn/operator are not compared:
-     * they come from the static configuration. */
+     * registration, data, ims sections). plmn/operator/roaming are not
+     * compared: they follow mm_state (registered or not) and the static
+     * configuration. */
     if (g_default_bridge->prev.radio_on != snap->radio_on ||
         g_default_bridge->prev.mm_state != snap->mm_state ||
         g_default_bridge->prev.sm_state != snap->sm_state ||
@@ -609,8 +611,8 @@ int state_bridge_poll(void)
 
     if (g_default_bridge->prev.mm_state != UE_MM_REGISTERED_HOME &&
         snap->mm_state == UE_MM_REGISTERED_HOME) {
-        ind_enqueue(g_default_bridge, MBIM_BRIDGE_IND_REGISTER_HOME);
-        LOG_DBG(SBRG, "indication enqueued type=%d", MBIM_BRIDGE_IND_REGISTER_HOME);
+        ind_enqueue(g_default_bridge, MBIM_BRIDGE_IND_REGISTERED);
+        LOG_DBG(SBRG, "indication enqueued type=%d", MBIM_BRIDGE_IND_REGISTERED);
     }
 
     if (g_default_bridge->prev.mm_state == UE_MM_REGISTERED_HOME &&

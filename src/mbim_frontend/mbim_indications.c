@@ -9,19 +9,6 @@
 #include "mbim_protocol.h"
 #include "mbim_wire.h"
 
-/* Write src as UTF-16LE into dst, at most `cap` bytes (truncates). Returns the
- * number of bytes written. */
-static uint32_t write_utf16le_ascii(uint8_t *dst, const char *src, uint32_t cap)
-{
-    uint32_t n = 0;
-
-    for (const char *p = src; *p && n + 2 <= cap; p++) {
-        dst[n++] = (uint8_t)*p;
-        dst[n++] = 0;
-    }
-    return n;
-}
-
 static bool queue_indication_uuid_cid(mbim_indications_enqueue_fn enqueue,
                                       void *user,
                                       const uint8_t *service_id,
@@ -267,34 +254,34 @@ bool mbim_indications_emit_register_state_deregistered(mbim_indications_enqueue_
     return true;
 }
 
-bool mbim_indications_emit_register_state_home(mbim_indications_enqueue_fn enqueue,
-                                                 void *user,
-                                                 const struct modem_state *state)
+bool mbim_indications_emit_register_state_registered(mbim_indications_enqueue_fn enqueue,
+                                                      void *user,
+                                                      const struct modem_state *state)
 {
-    uint8_t payload[76];
-    uint32_t plmn_len;
-    uint32_t name_len;
+    /* HOME (3), or ROAMING (4) when the registered PLMN is not the home
+     * PLMN; ProviderId/ProviderName name the registered PLMN. Same builder
+     * as the REGISTER_STATE query. */
+    struct mbim_register_state_fields f = {
+        .registerstate = 3,
+        .availabledataclasses = 0x20,
+        .registrationflag = 2,
+        .with_provider = true,
+    };
+    uint8_t payload[MBIM_REGISTER_STATE_MAX_LEN];
+    uint32_t payload_len;
 
     if (!state)
         return false;
-
-    memset(payload, 0, sizeof(payload));
-    put_le32(&payload[0], 0);
-    put_le32(&payload[4], 3);
-    put_le32(&payload[8], 1);
-    put_le32(&payload[12], 0x20);
-    put_le32(&payload[16], 1);
-    put_le32(&payload[20], 48);
-    plmn_len = write_utf16le_ascii(&payload[48], state->oper.plmn, 12); /* [48..59] */
-    put_le32(&payload[24], plmn_len);
-    put_le32(&payload[28], 60);
-    name_len = write_utf16le_ascii(&payload[60], state->oper.name, 16); /* [60..75] */
-    put_le32(&payload[32], name_len);
-    put_le32(&payload[44], 2);
-
-    if (!queue_indication_uuid_cid(enqueue, user, UUID_BASIC_CONNECT, MBIM_CID_REGISTER_STATE, payload, sizeof(payload)))
+    f.registerstate = state->roaming ? 4 : 3;
+    f.provider_id = state->oper.plmn;
+    f.provider_name = state->oper.name;
+    if (!mbim_wire_build_register_state(payload, sizeof(payload), &f, &payload_len))
         return false;
-    LOG_DBG(MBIM, "emitted MBIM_REGISTER_STATE home indication");
+
+    if (!queue_indication_uuid_cid(enqueue, user, UUID_BASIC_CONNECT, MBIM_CID_REGISTER_STATE, payload, payload_len))
+        return false;
+    LOG_DBG(MBIM, "emitted MBIM_REGISTER_STATE %s indication",
+            state->roaming ? "roaming" : "home");
     LOG_DBG(MBIM, "emit indication type=%d", MBIM_CID_REGISTER_STATE);
     LOG_DBG(MBIM, "REGISTER_STATE indication registered=%s", "yes");
     return true;

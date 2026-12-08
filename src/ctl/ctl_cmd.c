@@ -357,6 +357,7 @@ static const char *reg_name(enum at_reg r)
 {
     switch (r) {
     case AT_REG_HOME: return "registered";
+    case AT_REG_ROAMING: return "roaming";
     case AT_REG_SEARCHING: return "searching";
     /* +CREG 3 (denied) is not produced by the view: the engine retries. */
     default: return "not_searching";
@@ -462,8 +463,11 @@ static void write_status(struct jw *w, unsigned mask)
         jw_kstr(w, "state", reg_name(v->reg));    /* as +CREG */
         if (md.have_snap)
             jw_kstr(w, "mm_state", mm_name(s->mm_state));
-        jw_kfield_opt(w, "plmn", v->plmn);
-        jw_kfield_opt(w, "operator", v->oper_long);
+        /* The registered PLMN: only while registered. */
+        if (at_reg_registered(v->reg)) {
+            jw_kfield_opt(w, "plmn", v->plmn);
+            jw_kfield_opt(w, "operator", v->oper_long);
+        }
         if (md.have_snap) {
             jw_kfield_opt(w, "guti", s->mm_last_assigned_guti);
             if (s->mm_last_cause == UE_MM_CAUSE_REGISTRATION_REJECTED)

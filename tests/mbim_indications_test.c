@@ -79,7 +79,9 @@ static void test_packet_service_attached(void)
     assert(le32(p + 20) == 100000000);
 }
 
-static void test_register_home_truncates_operator_fields(void)
+/* ProviderName carries the operator name, UTF-16LE padded to 4, cut to 20
+ * characters. */
+static void test_register_home_operator_name(void)
 {
     struct capture c = {0};
     struct modem_state st;
@@ -87,18 +89,96 @@ static void test_register_home_truncates_operator_fields(void)
 
     memset(&st, 0, sizeof(st));
     strcpy(st.oper.plmn, "00101");
-    strcpy(st.oper.name, "OperatorNameLongerThanEightAsciiChars");
+    strcpy(st.oper.name, "Bouygues Telecom");
 
-    assert(mbim_indications_emit_register_state_home(capture_enqueue, &c, &st));
-    p = assert_indication(&c, UUID_BASIC_CONNECT, MBIM_CID_REGISTER_STATE, 76);
+    st.registered = true;
+    assert(mbim_indications_emit_register_state_registered(capture_enqueue, &c, &st));
+    p = assert_indication(&c, UUID_BASIC_CONNECT, MBIM_CID_REGISTER_STATE, 60 + 32);
     assert(le32(p + 4) == 3);
     assert(le32(p + 12) == 0x20);
     assert(le32(p + 20) == 48);
     assert(le32(p + 24) == 10);
     assert(!memcmp(p + 48, "0\0" "0\0" "1\0" "0\0" "1\0", 10));
     assert(le32(p + 28) == 60);
-    assert(le32(p + 32) == 16);
+    assert(le32(p + 32) == 32);
+    for (size_t i = 0; i < 16; i++)
+        assert(p[60 + 2 * i] == (uint8_t)"Bouygues Telecom"[i] && p[61 + 2 * i] == 0);
+
+    /* Longer than 20 characters: cut to whole characters, 40 bytes. */
+    strcpy(st.oper.name, "OperatorNameLongerThanTwentyAsciiChars");
+    c.count = 0;
+    assert(mbim_indications_emit_register_state_registered(capture_enqueue, &c, &st));
+    p = assert_indication(&c, UUID_BASIC_CONNECT, MBIM_CID_REGISTER_STATE, 60 + 40);
+    assert(le32(p + 32) == 40);
     assert(!memcmp(p + 60, "O\0" "p\0" "e\0" "r\0" "a\0" "t\0" "o\0" "r\0", 16));
+    assert(p[60 + 38] == 'h' && p[61 + 38] == 0);   /* 20th character */
+
+    /* UTF-8 names are encoded as UTF-16LE: "Orange Réunion" is 14
+     * characters, 28 bytes. */
+    strcpy(st.oper.name, "Orange R\xc3\xa9union");
+    c.count = 0;
+    assert(mbim_indications_emit_register_state_registered(capture_enqueue, &c, &st));
+    p = assert_indication(&c, UUID_BASIC_CONNECT, MBIM_CID_REGISTER_STATE, 60 + 28);
+    assert(le32(p + 32) == 28);
+    assert(p[60 + 16] == 0xe9 && p[61 + 16] == 0x00 && p[60 + 18] == 'u');
+
+    /* The cut counts characters, not bytes: 21 x U+00E9 (42 UTF-8 bytes)
+     * are cut to 20 characters (40 bytes of UTF-16LE); a character outside
+     * the BMP takes a surrogate pair and is never split. */
+    memset(st.oper.name, 0, sizeof(st.oper.name));
+    for (int i = 0; i < 21; i++)
+        memcpy(st.oper.name + 2 * i, "\xc3\xa9", 2);
+    c.count = 0;
+    assert(mbim_indications_emit_register_state_registered(capture_enqueue, &c, &st));
+    p = assert_indication(&c, UUID_BASIC_CONNECT, MBIM_CID_REGISTER_STATE, 60 + 40);
+    assert(le32(p + 32) == 40 && p[60 + 38] == 0xe9 && p[61 + 38] == 0x00);
+    strcpy(st.oper.name, "ABCDEFGHIJKLMNOPQRS\xf0\x9f\x93\xb6");   /* 19 + U+1F4F6 */
+    c.count = 0;
+    assert(mbim_indications_emit_register_state_registered(capture_enqueue, &c, &st));
+    p = assert_indication(&c, UUID_BASIC_CONNECT, MBIM_CID_REGISTER_STATE, 60 + 40);
+    assert(le32(p + 32) == 38 && p[60 + 36] == 'S');
+    strcpy(st.oper.name, "ABCDEFGHIJKLMNOPQR\xf0\x9f\x93\xb6");    /* 18 + U+1F4F6 */
+    c.count = 0;
+    assert(mbim_indications_emit_register_state_registered(capture_enqueue, &c, &st));
+    p = assert_indication(&c, UUID_BASIC_CONNECT, MBIM_CID_REGISTER_STATE, 60 + 40);
+    assert(le32(p + 32) == 40);
+    assert(p[60 + 36] == 0x3d && p[61 + 36] == 0xd8 &&     /* D83D DCF6 */
+           p[60 + 38] == 0xf6 && p[61 + 38] == 0xdc);
+    /* Malformed UTF-8 becomes U+FFFD. */
+    strcpy(st.oper.name, "A\xff" "B");
+    c.count = 0;
+    assert(mbim_indications_emit_register_state_registered(capture_enqueue, &c, &st));
+    p = assert_indication(&c, UUID_BASIC_CONNECT, MBIM_CID_REGISTER_STATE, 60 + 8);
+    assert(le32(p + 32) == 6 && p[62] == 0xfd && p[63] == 0xff && p[64] == 'B');
+
+    /* No operator name: the empty-string reference {0,0}. */
+    st.oper.name[0] = '\0';
+    c.count = 0;
+    assert(mbim_indications_emit_register_state_registered(capture_enqueue, &c, &st));
+    p = assert_indication(&c, UUID_BASIC_CONNECT, MBIM_CID_REGISTER_STATE, 60);
+    assert(le32(p + 20) == 48 && le32(p + 24) == 10);
+    assert(le32(p + 28) == 0 && le32(p + 32) == 0);
+}
+
+/* Registered on a PLMN that is not the home PLMN: RegisterState ROAMING,
+ * ProviderId the registered PLMN. */
+static void test_register_roaming(void)
+{
+    struct capture c = {0};
+    struct modem_state st;
+    const uint8_t *p;
+
+    memset(&st, 0, sizeof(st));
+    st.registered = true;
+    st.roaming = true;
+    strcpy(st.identity.hplmn, "20890");
+    strcpy(st.oper.plmn, "20892");
+    strcpy(st.oper.name, "Visited");
+    assert(mbim_indications_emit_register_state_registered(capture_enqueue, &c, &st));
+    p = assert_indication(&c, UUID_BASIC_CONNECT, MBIM_CID_REGISTER_STATE, 76);
+    assert(le32(p + 4) == 4);
+    assert(le32(p + 24) == 10);
+    assert(!memcmp(p + 48, "2\0" "0\0" "8\0" "9\0" "2\0", 10));
 }
 
 static void test_once_only_stateful_indications(void)
@@ -168,7 +248,8 @@ int main(void)
 {
     test_sms_store_status();
     test_packet_service_attached();
-    test_register_home_truncates_operator_fields();
+    test_register_home_operator_name();
+    test_register_roaming();
     test_once_only_stateful_indications();
     test_subscriber_ready_status();
     test_enqueue_failure_allows_retry();
