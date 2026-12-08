@@ -53,6 +53,15 @@ enum ue_ran_transport_state {
 struct ue_ran_gnb_endpoint {
     char address[64];
     uint16_t port;           /* RLS port (default 4997) */
+    /* The address is an IPv4 literal: resolved once by add_gnb, never
+     * renewed. Otherwise a hostname, resolved by the vlte-rls-dns thread
+     * (see "Name resolution" in ue_ran_transport.c). */
+    bool literal;
+    /* Resolved address, under link_lock: what the heartbeats and the peer
+     * check use. Never resolved on the datagram path. */
+    bool resolved;
+    uint8_t addr_storage[16];   /* struct sockaddr_in */
+    uint32_t addr_len;
 };
 
 /*
@@ -95,8 +104,8 @@ struct ue_ran_rx_entry {
  * Main RAN transport runtime context.
  */
 struct ue_ran_transport_ctx {
-    /* Written under hb_lock or by the rx thread's tick, read lock-free by
-     * the engine (ue_ran_transport_is_connected): atomic. */
+    /* Written under link_lock, read lock-free by the engine and the data
+     * paths (ue_ran_transport_is_connected): atomic. */
     _Atomic enum ue_ran_transport_state state;
 
     /* gNB search list */
@@ -123,8 +132,9 @@ struct ue_ran_transport_ctx {
     /* Real UDP socket */
     int socket_fd;
 
-    /* Heartbeat timing */
-    uint64_t last_heartbeat_ms;
+    /* Heartbeat timing (rx thread): next_heartbeat_ms is an absolute
+     * deadline, advanced by one interval per emission; 0 = send now. */
+    uint64_t next_heartbeat_ms;
     uint32_t heartbeat_interval_ms;
     uint32_t heartbeat_timeout_ms;
 
@@ -158,40 +168,63 @@ struct ue_ran_transport_ctx {
     uint64_t rx_bytes;
 
     /*
-     * Dedicated RLS heartbeat thread. Keeps the link alive (sends heartbeats
-     * every interval) even when the engine main-thread tick stalls on a
-     * blocking EP0 transfer, which would otherwise let the gNB time us out
-     * ("signal lost"). hb_lock guards socket_fd/state access shared with it.
+     * Locking:
+     *   - link_lock guards socket_fd, state transitions, the cell table
+     *     (cells[]/cell_count/serving_cell_id/next_cell_id), the resolved
+     *     gNB addresses, sti, next_pdu_id and the tx statistics. Every
+     *     sendto() runs under it: the socket is non-blocking, and stop()
+     *     cannot close the descriptor in between.
+     *   - rx_lock guards nas_queue, produced by the rx thread and consumed by
+     *     the engine thread.
+     *   - data_queue, pending_ack_*, next_heartbeat_ms and last_ack_send_ms
+     *     belong to the rx thread.
      */
-    pthread_mutex_t hb_lock;
-    pthread_t       hb_thread;
-    bool            hb_thread_started;
-    _Atomic bool    hb_run;            /* cleared by deinit, polled by hb */
+    pthread_mutex_t link_lock;
 
     /*
-     * Dedicated RLS receive thread. Sole reader of socket_fd: it decodes every
-     * incoming RLS datagram off the engine main thread, so downlink data and
-     * NAS are no longer gated by the (frequently blocked) EP0 control loop.
-     *
-     * Locking after this change:
-     *   - hb_lock guards socket_fd, state AND the cell table
-     *     (cells[]/cell_count/serving_cell_id/next_cell_id), which the rx thread
-     *     writes and the sender threads (NAS on EP0, DATA on the uplink worker)
-     *     read.
-     *   - rx_lock guards nas_queue, produced by the rx thread and consumed by
-     *     the engine main thread.
-     *   - data_queue and pending_ack_* stay single-threaded on the rx thread.
-     *   - tx_buf is only touched by the rx thread (acks/heartbeats); the NAS and
-     *     DATA senders encode into their own local buffers.
+     * Dedicated RLS thread (vlte-rls-rx), started once by the first
+     * ue_ran_transport_start: sole reader of the socket, and the only
+     * timer of the link. It sleeps in poll() on the socket and on wake_rd
+     * until the earliest of: the next heartbeat, the next cell expiry, the
+     * next acknowledgement batch. While the transport is IDLE it waits on
+     * wake_rd alone. start/stop/deinit write wake_wr.
      */
-    pthread_mutex_t rx_lock;
     pthread_t       rx_thread;
     bool            rx_thread_started;
-    _Atomic bool    rx_run;            /* cleared by deinit, polled by rx */
+    _Atomic bool    rx_run;            /* cleared by deinit */
+    int             wake_rd, wake_wr;  /* non-blocking self-pipe */
+    pthread_mutex_t rx_lock;
+
+    /* stop() hands the socket to the rx thread, which may be polling it,
+     * and the rx thread closes it (under link_lock). */
+    int             retired_fd[4];
+    int             retired_count;
+
+    /* Bumped by start (under link_lock): the rx thread resets the state it
+     * owns (heartbeat and ack timers, data queue) when it sees a new
+     * session, instead of start() writing it under the running thread. */
+    _Atomic uint32_t session_gen;      /* bumped by start and stop */
+    uint32_t        rx_session_gen;    /* rx thread */
+    _Atomic bool    hb_now;            /* a gNB was just resolved */
+    bool            nas_queued;        /* rx thread: this step queued NAS */
+
+    /* Name resolution thread (vlte-rls-dns): only when a gNB is a
+     * hostname. Its pipe wakes it on start, stop, link loss and deinit;
+     * it also aborts a resolution in progress (helper process killed). */
+    pthread_t       dns_thread;
+    bool            dns_thread_started;
+    bool            dns_run;           /* under link_lock */
+    bool            dns_kick;          /* under link_lock: resolve now */
+    int             dns_wake_rd, dns_wake_wr;
 
     /* Invoked on the rx thread after each receive batch to drain DATA PDUs. */
     void          (*on_data_rx)(void *ctx);
     void           *on_data_rx_ctx;
+
+    /* Invoked on the rx thread, no transport lock held, after a step that
+     * queued a NAS/RRC PDU or changed the state: wakes the engine. */
+    void          (*on_event)(void *ctx);
+    void           *on_event_ctx;
 };
 
 void ue_ran_transport_init(struct ue_ran_transport_ctx *t);
@@ -215,7 +248,14 @@ void ue_ran_transport_stop(struct ue_ran_transport_ctx *t);
 void ue_ran_transport_refresh_sti(struct ue_ran_transport_ctx *t);
 void ue_ran_transport_deinit(struct ue_ran_transport_ctx *t);
 
-int ue_ran_transport_tick(struct ue_ran_transport_ctx *t, uint64_t now_ms);
+/*
+ * One step of the link (rx thread): expire cells, heartbeats due, receive,
+ * acknowledgements due, state transitions. Returns the number of events, or
+ * -1 on a socket error; *next_deadline_ms (may be NULL) receives the
+ * monotonic time of the next timer (UINT64_MAX: none).
+ */
+int ue_ran_transport_tick(struct ue_ran_transport_ctx *t, uint64_t now_ms,
+                          uint64_t *next_deadline_ms);
 
 /*
  * Register a callback invoked on the dedicated rx thread right after each
@@ -224,6 +264,14 @@ int ue_ran_transport_tick(struct ue_ran_transport_ctx *t, uint64_t now_ms);
  */
 void ue_ran_transport_set_data_rx_cb(struct ue_ran_transport_ctx *t,
                                      void (*cb)(void *), void *ctx);
+
+/*
+ * Register the engine's wake-up: called on the rx thread, without any
+ * transport lock held, when a NAS/RRC PDU was queued or the transport state
+ * changed. Set before ue_ran_transport_start.
+ */
+void ue_ran_transport_set_event_cb(struct ue_ran_transport_ctx *t,
+                                   void (*cb)(void *), void *ctx);
 
 int ue_ran_transport_send_nas_pdu(struct ue_ran_transport_ctx *t,
                                   const uint8_t *pdu, size_t len,

@@ -1305,9 +1305,10 @@ static void sms_send(struct ctl_client *c, const char *id, const char *rest)
 
 /* Each tick while a send is deferred: the client gone first, then the
  * tracker's result, then the deadline. */
-static void sms_tick(void)
+static uint64_t sms_tick(void)
 {
     uint64_t now = g_now();
+    uint64_t next = UINT64_MAX;
 
     for (size_t i = 0; i < SMS_PENDING_MAX; i++) {
         struct sms_pending *p = &g.sms[i];
@@ -1333,10 +1334,13 @@ static void sms_tick(void)
             reply_error(p->c, p->id, "timeout",
                         "delivery unknown: tracking abandoned, the message may still be delivered");
         } else {
+            if (p->deadline < next)
+                next = p->deadline;
             continue;
         }
         sms_pending_end(p);
     }
+    return next;
 }
 
 static void cmd_sms(struct ctl_client *c, const char *id, const char *args)
@@ -1448,14 +1452,17 @@ int ctl_cmd_init(const struct at_ops *ops, void *user, const char *instance)
  * voice_list, which takes the IMS lock): subscribe runs the comparison
  * itself first and resynchronises the references (A2). Deferred sms sends
  * are polled only while one exists. */
-void ctl_cmd_tick(void)
+uint64_t ctl_cmd_tick(void)
 {
+    uint64_t next = UINT64_MAX;
+
     if (!g.ops)
-        return;
+        return next;
     if (g.nsms)
-        sms_tick();
+        next = sms_tick();
     if (listened())
         compare_generations();
+    return next;
 }
 
 void ctl_cmd_shutdown(void)

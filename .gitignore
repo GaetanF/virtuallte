@@ -1,5 +1,7 @@
 # Build artifacts
 **/*.o
+# make: header dependencies of the objects (-MMD)
+/src/**/*.d
 /virtuallte
 
 # Unit-test binaries and macOS debug bundles
@@ -31,6 +33,9 @@
 /tools/usb-qual/iso_gate_dev
 /tools/usb-qual/iso_gate_client
 /tools/usb-qual/uac_loop_dev
+
+# Benchmark tools (make bench-tools)
+/tools/bench/fake_core
 
 # Python bytecode
 __pycache__/

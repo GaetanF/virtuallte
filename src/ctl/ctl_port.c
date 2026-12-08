@@ -77,6 +77,7 @@
 #include "ctl_port.h"
 
 #include "../common/log.h"
+#include "../common/thread_name.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -206,6 +207,10 @@ static void mark_gone_locked(struct ctl_client *c, bool overflow)
         atomic_store(&c->gone, true);
         if (c->subscribed)
             atomic_fetch_sub(&g_subscribers, 1);
+        /* A deferred request (sms send) is released by the EP0 tick when
+         * it sees the client gone: tell it now. */
+        if (c->deferred && g_wake)
+            g_wake(g_wake_arg);
     }
     purge_queued_locked(c);
 }
@@ -793,6 +798,8 @@ static void *io_main(void *arg)
 {
     struct pollfd pfd[2 + CTL_CLIENTS_MAX];
     struct ctl_client *pc[2 + CTL_CLIENTS_MAX];
+
+    vlte_thread_set_name("vlte-ctl");
 
     (void)arg;
     while (!atomic_load(&g_stop)) {

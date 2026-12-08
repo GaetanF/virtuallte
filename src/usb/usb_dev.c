@@ -1,12 +1,16 @@
 #include "usb_dev.h"
 
 #include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #include "../common/log.h"
+#include "../common/mono_wait.h"
 
 #define USB_MAX_INTERFACES 16
 #define USB_EP_SLOTS 32
@@ -39,7 +43,95 @@ struct usb_dev {
 
     /* Read by worker threads. */
     atomic_int ep_handle[USB_EP_SLOTS];
+
+    /* Wakes the workers waiting for an endpoint or alternate-setting change
+     * (usb_dev_wait_until, usb_dev_backoff). state_gen counts the changes. */
+    pthread_mutex_t state_lock;
+    pthread_cond_t state_cond;
+    unsigned state_gen;
+
+    atomic_uint backstop_ms;       /* usb_dev_set_backstop(): any time */
 };
+
+/* EP0 loop wake-up (usb_dev_wake_ep0): a non-blocking pipe created with the
+ * first device and never closed, so that a thread (or a signal handler)
+ * that loaded the write end can never write to a reused descriptor. */
+static pthread_once_t g_wake_once = PTHREAD_ONCE_INIT;
+static atomic_int g_wake_rd = -1, g_wake_wr = -1;
+
+static int nonblocking_pipe(int fds[2])
+{
+    if (pipe(fds) < 0)
+        return -1;
+    for (int i = 0; i < 2; i++) {
+        int fl = fcntl(fds[i], F_GETFL, 0);
+        if (fl < 0 || fcntl(fds[i], F_SETFL, fl | O_NONBLOCK) < 0 ||
+            fcntl(fds[i], F_SETFD, FD_CLOEXEC) < 0) {
+            close(fds[0]);
+            close(fds[1]);
+            return -1;
+        }
+    }
+    return 0;
+}
+
+static void drain_fd(int fd)
+{
+    char buf[64];
+
+    while (read(fd, buf, sizeof(buf)) > 0)
+        ;
+}
+
+static void wake_pipe_create(void)
+{
+    int fds[2];
+
+    if (nonblocking_pipe(fds) == 0) {
+        atomic_store(&g_wake_rd, fds[0]);
+        atomic_store(&g_wake_wr, fds[1]);
+    }
+}
+
+void usb_dev_wake_ep0(void)
+{
+    int saved = errno;
+    int fd = atomic_load(&g_wake_wr);
+
+    /* EAGAIN: the pipe is full, a wake is already pending. */
+    if (fd >= 0)
+        (void)!write(fd, "w", 1);
+    errno = saved;
+}
+
+/* The backend usb_dev_run() serves, for usb_dev_request_stop(). */
+static _Atomic(struct usb_backend *) g_running_backend;
+
+void usb_dev_request_stop(void)
+{
+    int saved = errno;
+    struct usb_backend *b = atomic_load(&g_running_backend);
+
+    usb_dev_wake_ep0();
+    if (b && b->ops->stop_kick)
+        b->ops->stop_kick(b);
+    errno = saved;
+}
+
+void usb_dev_set_backstop(struct usb_dev *dev, unsigned backstop_ms)
+{
+    atomic_store(&dev->backstop_ms, backstop_ms);
+}
+
+/* After any change a worker may wait for: the predicates are evaluated
+ * under state_lock, so a change made before this call is never missed. */
+static void notify_state(struct usb_dev *dev)
+{
+    pthread_mutex_lock(&dev->state_lock);
+    dev->state_gen++;
+    pthread_cond_broadcast(&dev->state_cond);
+    pthread_mutex_unlock(&dev->state_lock);
+}
 
 static int ep_slot(uint8_t address)
 {
@@ -94,6 +186,22 @@ struct usb_dev *usb_dev_create(struct usb_backend *backend,
     dev->user = user;
     for (int i = 0; i < USB_EP_SLOTS; i++)
         atomic_init(&dev->ep_handle[i], -1);
+    if (pthread_mutex_init(&dev->state_lock, NULL) != 0) {
+        free(dev);
+        return NULL;
+    }
+    if (mono_cond_init(&dev->state_cond) != 0) {
+        pthread_mutex_destroy(&dev->state_lock);
+        free(dev);
+        return NULL;
+    }
+    pthread_once(&g_wake_once, wake_pipe_create);
+    if (atomic_load(&g_wake_rd) < 0) {
+        pthread_cond_destroy(&dev->state_cond);
+        pthread_mutex_destroy(&dev->state_lock);
+        free(dev);
+        return NULL;
+    }
     parse_config(dev);
     return dev;
 }
@@ -104,6 +212,8 @@ void usb_dev_destroy(struct usb_dev *dev)
         return;
     dev->backend->ops->stop(dev->backend);
     dev->backend->ops->destroy(dev->backend);
+    pthread_cond_destroy(&dev->state_cond);
+    pthread_mutex_destroy(&dev->state_lock);
     free(dev);
 }
 
@@ -136,9 +246,66 @@ int usb_dev_ep_write(struct usb_dev *dev, int ep, const void *buf, uint32_t len,
     return dev->backend->ops->ep_write(dev->backend, ep, buf, len, flags);
 }
 
+int usb_dev_ep_flush(struct usb_dev *dev, uint8_t address)
+{
+    atomic_int *slot = &dev->ep_handle[ep_slot(address)];
+    int h = atomic_load(slot);
+
+    if (h < 0)
+        return 0;
+    if (!dev->backend->ops->ep_flush) {
+        errno = ENOTSUP;
+        return -1;
+    }
+    h = dev->backend->ops->ep_flush(dev->backend, h);
+    if (h < 0)
+        return -1;
+    atomic_store(slot, h);
+    return 0;
+}
+
 void usb_dev_interrupt(struct usb_dev *dev)
 {
     dev->backend->ops->interrupt(dev->backend);
+    notify_state(dev);
+}
+
+void usb_dev_wait_until(struct usb_dev *dev, bool (*done)(void *), void *arg)
+{
+    pthread_mutex_lock(&dev->state_lock);
+    while (!done(arg))
+        pthread_cond_wait(&dev->state_cond, &dev->state_lock);
+    pthread_mutex_unlock(&dev->state_lock);
+}
+
+void usb_dev_backoff(struct usb_dev *dev, unsigned *delay_ms)
+{
+    uint64_t deadline;
+    unsigned gen;
+
+    bool changed;
+
+    if (*delay_ms == 0)
+        *delay_ms = 1;
+    /* +1: mono_now_ms() truncates, the wait lasts at least *delay_ms. */
+    deadline = mono_now_ms() + *delay_ms + 1;
+    pthread_mutex_lock(&dev->state_lock);
+    gen = dev->state_gen;
+    while (gen == dev->state_gen &&
+           mono_cond_wait_until(&dev->state_cond, &dev->state_lock,
+                                deadline) != ETIMEDOUT)
+        ;
+    changed = gen != dev->state_gen;
+    pthread_mutex_unlock(&dev->state_lock);
+    if (changed) {
+        /* A new state (reconnect, configuration): retry promptly again. */
+        *delay_ms = 0;
+        return;
+    }
+    if (*delay_ms < USB_DEV_BACKOFF_MAX_MS)
+        *delay_ms *= 2;
+    if (*delay_ms > USB_DEV_BACKOFF_MAX_MS)
+        *delay_ms = USB_DEV_BACKOFF_MAX_MS;
 }
 
 uint8_t usb_dev_alt(const struct usb_dev *dev, uint8_t intf)
@@ -218,6 +385,7 @@ static int enable_endpoints(struct usb_dev *dev)
     for (i = 0; i < dev->ep_count; i++)
         atomic_store(&dev->ep_handle[ep_slot(dev->eps[i].address)], handles[i]);
     dev->eps_enabled = true;
+    notify_state(dev);
     LOG_INF(EP0, "USB endpoints enabled: %d", dev->ep_count);
     return 0;
 }
@@ -228,6 +396,7 @@ static void forget_endpoints(struct usb_dev *dev)
         atomic_store(&dev->ep_handle[i], -1);
     memset(dev->halted, 0, sizeof(dev->halted));
     dev->eps_enabled = false;
+    notify_state(dev);
 }
 
 static void set_configured(struct usb_dev *dev, uint8_t value)
@@ -238,6 +407,7 @@ static void set_configured(struct usb_dev *dev, uint8_t value)
     memset(dev->alt, 0, sizeof(dev->alt));
     if (was != (value != 0) && dev->ops->configured)
         dev->ops->configured(dev, value != 0, dev->user);
+    notify_state(dev);
 }
 
 static const struct usb_ep_info *find_ep(const struct usb_dev *dev, uint8_t address)
@@ -358,6 +528,7 @@ static enum ep0_result handle_standard(struct usb_dev *dev,
         dev->alt[intf] = alt;
         if (dev->ops->set_interface)
             dev->ops->set_interface(dev, intf, alt, dev->user);
+        notify_state(dev);
         io->length = 0;
         return EP0_REPLY_REQ;
     }
@@ -443,6 +614,7 @@ static void handle_bus_event(struct usb_dev *dev, enum usb_event_type type)
     }
     if (dev->ops->bus_event)
         dev->ops->bus_event(dev, type, dev->user);
+    notify_state(dev);
 }
 
 static void run_control(struct usb_dev *dev, const struct usb_event *ev)
@@ -503,11 +675,30 @@ static void run_control(struct usb_dev *dev, const struct usb_event *ev)
     }
 }
 
+static void dispatch_event(struct usb_dev *dev, const struct usb_event *ev)
+{
+    switch (ev->type) {
+    case USB_EVENT_CONNECT:
+    case USB_EVENT_RESET:
+    case USB_EVENT_DISCONNECT:
+        handle_bus_event(dev, ev->type);
+        break;
+    case USB_EVENT_CONTROL:
+        run_control(dev, ev);
+        break;
+    default:
+        LOG_DBG(EP0, "EVENT type=%d ignored", (int)ev->type);
+        break;
+    }
+}
+
 int usb_dev_run(struct usb_dev *dev, const atomic_int *stop)
 {
     struct usb_backend *b = dev->backend;
     sigset_t stop_signals;
-    int rc = 0;
+    unsigned why, spins = 0;
+    uint64_t spin_window = mono_now_ms(), spin_reported = 0;
+    int rc = 0, efd, wake_rd;
 
     if (b->ops->start(b) < 0) {
         LOG_ERR(EP0, "USB backend %s failed to start errno=%d", b->ops->name, errno);
@@ -520,15 +711,32 @@ int usb_dev_run(struct usb_dev *dev, const atomic_int *stop)
     sigaddset(&stop_signals, SIGTERM);
     pthread_sigmask(SIG_UNBLOCK, &stop_signals, NULL);
 
+    atomic_store(&g_running_backend, b);
+    efd = b->ops->event_fd ? b->ops->event_fd(b) : -1;
+    wake_rd = atomic_load(&g_wake_rd);
+    why = USB_TICK_START;
     while (!atomic_load_explicit(stop, memory_order_relaxed)) {
         struct usb_event ev;
-        int got;
+        struct pollfd pfd[2];
+        uint64_t deadline = MONO_FOREVER, now;
+        int got, timeout;
+        unsigned backstop_ms;
+        bool backstop = false;
 
+        /* Drain the wake-ups before the tick: one raised while it runs
+         * stays in the pipe and makes the poll below return at once. */
+        drain_fd(wake_rd);
         if (dev->ops->tick)
-            dev->ops->tick(dev, dev->user);
+            deadline = dev->ops->tick(dev, why, dev->user);
+        why = 0;
 
         memset(&ev, 0, sizeof(ev));
-        got = b->ops->fetch_event(b, &ev, 10);
+        if (efd >= 0) {
+            drain_fd(efd);          /* then fetch: no event is left behind */
+            got = b->ops->fetch_event(b, &ev, 0);
+        } else {
+            got = b->ops->fetch_event(b, &ev, 10);
+        }
         if (got < 0) {
             if (!atomic_load_explicit(stop, memory_order_relaxed)) {
                 LOG_ERR(EP0, "USB backend %s event fetch failed errno=%d",
@@ -537,24 +745,61 @@ int usb_dev_run(struct usb_dev *dev, const atomic_int *stop)
             }
             break;
         }
-        if (got == 0)
+        if (got > 0) {
+            dispatch_event(dev, &ev);
+            why = USB_TICK_EVENT;
             continue;
-
-        switch (ev.type) {
-        case USB_EVENT_CONNECT:
-        case USB_EVENT_RESET:
-        case USB_EVENT_DISCONNECT:
-            handle_bus_event(dev, ev.type);
-            break;
-        case USB_EVENT_CONTROL:
-            run_control(dev, &ev);
-            break;
-        default:
-            LOG_DBG(EP0, "EVENT type=%d ignored", (int)ev.type);
-            break;
         }
+        if (efd < 0) {
+            why = USB_TICK_DEADLINE;    /* polled backend: tick every 10 ms */
+            continue;
+        }
+
+        now = mono_now_ms();
+        if (deadline == MONO_FOREVER)
+            timeout = -1;
+        else if (deadline <= now)
+            timeout = 0;
+        else
+            timeout = deadline - now > INT32_MAX ? INT32_MAX
+                                                 : (int)(deadline - now);
+        backstop_ms = atomic_load(&dev->backstop_ms);
+        if (backstop_ms &&
+            (timeout < 0 || (unsigned)timeout > backstop_ms)) {
+            timeout = (int)backstop_ms;
+            backstop = true;
+        }
+        pfd[0].fd = efd;
+        pfd[0].events = POLLIN;
+        pfd[1].fd = wake_rd;
+        pfd[1].events = POLLIN;
+        pfd[0].revents = pfd[1].revents = 0;
+        got = poll(pfd, 2, timeout);
+        if (got < 0)
+            why = USB_TICK_WAKE;        /* EINTR: a signal (stop?) */
+        else if (got == 0)
+            why = backstop ? USB_TICK_BACKSTOP : USB_TICK_DEADLINE;
+        else if (pfd[1].revents)
+            why = USB_TICK_WAKE;
+        /* pfd[0] alone: the event is fetched after the next tick. */
+
+        /* A tick that keeps returning a past deadline, or waking itself,
+         * spins: report it (it is a bug), at most once a minute. */
+        now = mono_now_ms();
+        if (now - spin_window >= 1000) {
+            if (spins > 1000 && now - spin_reported >= 60000) {
+                LOG_WRN(EP0, "EP0 loop busy: %u ticks without USB event in %llu ms "
+                        "(a tick deadline in the past, or a wake-up per tick)",
+                        spins, (unsigned long long)(now - spin_window));
+                spin_reported = now;
+            }
+            spin_window = now;
+            spins = 0;
+        }
+        spins++;
     }
     pthread_sigmask(SIG_BLOCK, &stop_signals, NULL);
+    atomic_store(&g_running_backend, NULL);
     b->ops->stop(b);
     if (dev->configuration)
         set_configured(dev, 0);

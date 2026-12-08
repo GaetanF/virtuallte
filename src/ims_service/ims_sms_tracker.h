@@ -53,6 +53,12 @@ void ims_sms_tracker_init(struct ims_sms_tracker *t);
 uint32_t ims_sms_tracker_add(struct ims_sms_tracker *t,
                              uint64_t now_ms, uint64_t timeout_ms);
 
+/* Time out the pending entries whose deadline passed (as poll would).
+ * Returns true if one did; *next: the earliest deadline still pending
+ * (UINT64_MAX: none). Lets the owner wake the pollers at the deadline. */
+bool ims_sms_tracker_expire(struct ims_sms_tracker *t, uint64_t now_ms,
+                            uint64_t *next);
+
 /* Match a network RP-ACK/RP-ERROR by RP-MR. Only a pending entry matches. */
 bool ims_sms_tracker_on_response(struct ims_sms_tracker *t, uint8_t rp_mr,
                                  enum ims_sms_result result);

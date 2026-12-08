@@ -55,6 +55,7 @@ struct ue_context {
     uint64_t rrc_setup_complete_ms;  /* timestamp of RRCSetupComplete sent */
     uint32_t post_setup_pdu_count;   /* PDUs received after RRCSetupComplete */
     bool waiting_core_response;      /* true = waiting for AMF/core response */
+    bool no_dl_warned;               /* "no downlink PDU" logged for this window */
 
     /* NAS security context (REAL backend) */
     struct ue_nas_security_ctx nas_sec;

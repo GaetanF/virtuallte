@@ -24,6 +24,7 @@
  * ue_up handles the internal routing, not the host-facing I/O.
  */
 
+#include <pthread.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -99,6 +100,17 @@ typedef int (*ue_up_internal_downlink_cb)(int psi,
  * Ownership: embedded in ue_context, one per UE instance.
  */
 struct ue_up_ctx {
+    /*
+     * Guards every field below. The engine thread is the only writer of the
+     * sessions, the state and the transport link (always under lock), so it
+     * reads them without it. The data paths take it: uplink senders (MBIM
+     * uplink worker, IMS) to pick the session, the RLS thread to route the
+     * downlink and call the callbacks, which are non-blocking (MBIM DL FIFO,
+     * IMS queue). Network I/O (sendto) runs outside it, and the engine's
+     * own lock is not involved: data never waits for an engine tick.
+     */
+    pthread_mutex_t lock;
+
     enum ue_up_state state;
 
     /* Host-visible active session kept for the MBIM data path. */
@@ -109,6 +121,7 @@ struct ue_up_ctx {
      * exposed to the host but still use the same RLS DATA path. */
     struct ue_up_session sessions[16];
     int host_psi;
+    int internal_psi;           /* the bound internal session (IMS), or 0 */
 
     /* Link to RAN transport for data PDU send/recv */
     struct ue_ran_transport_ctx *transport;
@@ -199,6 +212,7 @@ void ue_up_unbind_session_psi(struct ue_up_ctx *up, int psi);
  */
 int ue_up_send_uplink(struct ue_up_ctx *up,
                        const uint8_t *ip_packet, size_t len);
+/* psi 0: the bound internal session (the IMS PDU), if any. */
 int ue_up_send_internal_uplink(struct ue_up_ctx *up,
                                int psi,
                                const uint8_t *ip_packet, size_t len);

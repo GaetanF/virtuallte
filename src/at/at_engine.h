@@ -113,13 +113,21 @@ void at_engine_destroy(struct at_engine *at);
 
 /* Any thread: bytes received from the host. */
 void at_engine_input(struct at_engine *at, const void *buf, size_t len);
-/* Any thread: next bytes for the host. Blocks up to timeout_ms; returns the
- * byte count, 0 on timeout, -1 once at_engine_shutdown() was called. */
+/* Any thread: next bytes for the host. Blocks up to timeout_ms (< 0: until
+ * output or shutdown); returns the byte count, 0 on timeout, -1 once
+ * at_engine_shutdown() was called. */
 int at_engine_output(struct at_engine *at, void *buf, size_t cap, int timeout_ms);
 void at_engine_shutdown(struct at_engine *at);
 
-/* EP0 thread. */
-void at_engine_tick(struct at_engine *at, uint64_t now_ms);
+/* Any thread, before input arrives: called after every at_engine_input()
+ * so that the EP0 thread ticks (the EP0 loop's wake-up). */
+void at_engine_set_wake(struct at_engine *at, void (*wake)(void *), void *arg);
+
+/* EP0 thread. Returns the time (now_ms clock) at which it must run again
+ * at the latest, UINT64_MAX if none: a deferred command's deadline, the
+ * next RING. Any other change (input, modem state, calls) comes with a
+ * wake-up of the EP0 loop. */
+uint64_t at_engine_tick(struct at_engine *at, uint64_t now_ms);
 /* Host gone (disconnect, reset, deconfigure): a fresh session. */
 void at_engine_reset(struct at_engine *at);
 /* CDC SET_CONTROL_LINE_STATE: unsolicited codes are only sent with DTR. */

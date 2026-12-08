@@ -121,6 +121,7 @@ struct loopback {
     bool setup, setup_complete, auth, security;
     bool internet, ims;
     bool stop_during_auth;
+    bool silent;             /* gNB unreachable: every datagram dropped */
     int internet_est;        /* PDU Session Establishment Requests on PSI 1 */
     int releases;            /* PDU Session Release Requests answered */
 };
@@ -138,7 +139,8 @@ static bool loopback_step(struct loopback *lb)
         assert(errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR);
         return false;
     }
-    if (ue_rls_decode(&ue_rls_default_version, wire, (size_t)n, &msg) < 0)
+    if (lb->silent ||
+        ue_rls_decode(&ue_rls_default_version, wire, (size_t)n, &msg) < 0)
         return true;
     if (msg.type == UE_RLS_HEARTBEAT) {
         uint8_t ack[17] = { UE_RLS_COMPAT_MARKER, UE_RLS_DEFAULT_VERSION_MAJOR,
@@ -312,6 +314,40 @@ static void radio_off_then_on(struct loopback *lb)
     assert(snap.radio_on);
 }
 
+/*
+ * Connectivity loss: the gNB stops answering. Its cell expires, the link is
+ * LOST, and the engine (woken by the transport, no backstop) drops the
+ * registration and the PDU sessions; once the gNB answers again the UE
+ * registers afresh and brings both sessions back.
+ */
+static void gnb_lost_then_back(struct loopback *lb)
+{
+    struct ue_engine_snapshot snap;
+    bool dropped = false;
+    uint64_t start = ue_timers_now_ms();
+
+    lb->silent = true;
+    while (!dropped && ue_timers_now_ms() - start < 5000) {
+        loopback_pump(lb, 100, NULL);
+        assert(state_bridge_get_snapshot(&snap) == 0);
+        dropped = snap.mm_state != UE_MM_REGISTERED_HOME &&
+                  snap.sm_state != UE_SM_ACTIVE;
+    }
+    assert(dropped);
+    /* Heartbeat timeout 2 s, then at most one heartbeat interval. */
+    assert(ue_timers_now_ms() - start < 3500);
+
+    lb->silent = false;
+    lb->setup = lb->setup_complete = lb->auth = lb->security = false;
+    lb->internet = lb->ims = false;
+    start = ue_timers_now_ms();
+    assert(loopback_pump(lb, 10000, both_up));
+    assert(lb->setup && lb->auth && lb->security);
+    assert(snapshot_matches(UE_SM_ACTIVE, &snap));
+    printf("  gNB lost and back: re-registered in %llu ms\n",
+           (unsigned long long)(ue_timers_now_ms() - start));
+}
+
 static void run_scenario(bool stop_during_auth, int cycle)
 {
     struct ue_instance_config cfg;
@@ -338,7 +374,19 @@ static void run_scenario(bool stop_during_auth, int cycle)
     assert(!strcmp(g_modem_state.sms_sca, "+33609001390"));
     assert(state_bridge_set_radio(true) == 0);
 
-    loopback_pump(&lb, 10000, both_up);
+    {
+        uint64_t start = ue_timers_now_ms();
+
+        loopback_pump(&lb, 10000, both_up);
+        if (!stop_during_auth) {
+            uint64_t took = ue_timers_now_ms() - start;
+
+            printf("  registered with both PDU sessions in %llu ms\n",
+                   (unsigned long long)took);
+            /* Every step is driven by an event: no 1 s backstop pass. */
+            assert(took < 1500);
+        }
+    }
     if (stop_during_auth) {
         assert(lb.setup && lb.setup_complete);
         state_bridge_shutdown_default();
@@ -354,15 +402,20 @@ static void run_scenario(bool stop_during_auth, int cycle)
         radio_off_then_on(&lb);
         radio_off_then_on(&lb);         /* and again: nothing left over */
     }
+    if (cycle == 3)
+        gnb_lost_then_back(&lb);
     state_bridge_shutdown_default();
     close(lb.fd);
 }
 
 int main(void)
 {
+    /* No engine backstop: every wake-up and deadline must be real. */
+    state_bridge_set_backstop(0);
     run_scenario(false, 0);
     run_scenario(true, 0);
     run_scenario(false, 1);
     run_scenario(false, 2);
+    run_scenario(false, 3);
     return 0;
 }

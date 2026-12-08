@@ -17,6 +17,7 @@
 #include "../ue_engine/ue_types.h"
 #include "../usb/usb_dev.h"
 #include "../usb/usb_profile.h"
+#include "../common/thread_name.h"
 
 static struct at_engine *g_at;
 
@@ -221,6 +222,13 @@ const struct at_ops *at_port_ops(void)
 
 /* ---- lifecycle ----------------------------------------------------------- */
 
+/* Host input arrived (acm_rx thread): the EP0 thread runs the engine. */
+static void wake_ep0(void *arg)
+{
+    (void)arg;
+    usb_dev_wake_ep0();
+}
+
 int at_port_init(const struct ue_instance_config *cfg)
 {
     struct at_config ac;
@@ -232,6 +240,8 @@ int at_port_init(const struct ue_instance_config *cfg)
     snprintf(ac.pdp_type, sizeof(ac.pdp_type), "%s",
              !strcasecmp(t, "ipv6") ? "IPV6" : !strcasecmp(t, "ipv4v6") ? "IPV4V6" : "IP");
     g_at = at_engine_create(&g_ops, NULL, &ac);
+    if (g_at)
+        at_engine_set_wake(g_at, wake_ep0, NULL);
     return g_at ? 0 : -1;
 }
 
@@ -247,10 +257,9 @@ void at_port_stop_output(void)
         at_engine_shutdown(g_at);
 }
 
-void at_port_tick(uint64_t now_ms)
+uint64_t at_port_tick(uint64_t now_ms)
 {
-    if (g_at)
-        at_engine_tick(g_at, now_ms);
+    return g_at ? at_engine_tick(g_at, now_ms) : UINT64_MAX;
 }
 
 void at_port_reset(void)
@@ -296,17 +305,29 @@ static void log_bytes(const char *label, const char *data, int len)
     LOG_DBG(ACM, "%s %d bytes: [%s]", label, len, safe);
 }
 
+/* usb_dev_wait_until predicate: the ACM OUT endpoint is up. */
+static bool acm_rx_ready(void *arg)
+{
+    struct usb_worker *worker = arg;
+
+    return !usb_worker_running(worker) ||
+           usb_dev_ep(worker->arg, USB_EP_ACM_OUT) >= 0;
+}
+
 void *acm_rx_worker(struct usb_worker *worker)
 {
     struct usb_dev *dev = worker->arg;
     char rx[512];
+    unsigned backoff = 0;
+
+    vlte_thread_set_name("vlte-acm-rx");
 
     while (usb_worker_running(worker)) {
         int ep = usb_dev_ep(dev, USB_EP_ACM_OUT);
         int n;
 
         if (ep < 0) {
-            usleep(50000);
+            usb_dev_wait_until(dev, acm_rx_ready, worker);  /* not configured */
             continue;
         }
         n = usb_dev_ep_read(dev, ep, rx, sizeof(rx));
@@ -314,9 +335,10 @@ void *acm_rx_worker(struct usb_worker *worker)
             if (errno != EINTR && errno != EAGAIN && errno != ESHUTDOWN)
                 LOG_ERR(ACM, "ACM read errno=%d", errno);
             if (errno != EINTR)
-                usleep(50000);
+                usb_dev_backoff(dev, &backoff);
             continue;
         }
+        backoff = 0;
         if (n == 0)
             continue;
         log_bytes("ACM RX", rx, n);
@@ -325,19 +347,30 @@ void *acm_rx_worker(struct usb_worker *worker)
     return NULL;
 }
 
+/* Stop wake of acm_tx_worker: its output wait has no timeout, only the end
+ * of the AT output (and the endpoint interrupt) ends it. */
+void acm_tx_wake(void *dev)
+{
+    at_port_stop_output();
+    usb_dev_interrupt(dev);
+}
+
 void *acm_tx_worker(struct usb_worker *worker)
 {
     struct usb_dev *dev = worker->arg;
     char tx[4096];
 
+    vlte_thread_set_name("vlte-acm-tx");
+
     while (usb_worker_running(worker)) {
-        int n = at_engine_output(g_at, tx, sizeof(tx), 200);
+        /* No timeout: at_port_stop_output() ends the wait at shutdown. */
+        int n = at_engine_output(g_at, tx, sizeof(tx), -1);
         int off = 0;
 
         if (n < 0)
             break;
         if (n == 0)
-            continue;       /* output wait timed out */
+            continue;
         log_bytes("ACM TX", tx, n);
         while (off < n && usb_worker_running(worker)) {
             int ep = usb_dev_ep(dev, USB_EP_ACM_IN);

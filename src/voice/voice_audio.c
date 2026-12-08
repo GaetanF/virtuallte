@@ -15,6 +15,7 @@
 #include <unistd.h>
 
 #include "../common/log.h"
+#include "../common/thread_name.h"
 
 #ifndef MSG_NOSIGNAL
 #define MSG_NOSIGNAL 0
@@ -172,6 +173,8 @@ static void *server_thread(void *arg)
 {
     struct voice_audio_server *srv = arg;
     uint8_t buf[VOICE_AUDIO_MAX_PKT + 16];
+
+    vlte_thread_set_name("vlte-audio");
 
     for (;;) {
         struct pollfd pfd[3];

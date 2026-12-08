@@ -59,6 +59,14 @@ int ue_engine_stop(struct ue_engine *engine)
  * integrity_only: when true, send SMC with
  * INTEGRITY_PROTECTED_CIPHERED_NEW_CTX (0x04), matching UERANSIM behavior.
  */
+
+/* RRC timers of engine_real_tick, also read by ue_engine_next_deadline. */
+enum {
+    UE_ENGINE_RRC_SETUP_MS      = 3000,   /* RRCSetupRequest unanswered   */
+    UE_ENGINE_NO_DL_WARN_MS     = 5000,   /* nothing after SetupComplete  */
+    UE_ENGINE_CORE_RESPONSE_MS  = 15000,  /* registration window          */
+};
+
 static int engine_send_nas_uplink(struct ue_context *ctx,
                                   const uint8_t *nas_pdu, int nas_len,
                                   bool integrity_only)
@@ -169,6 +177,7 @@ static void engine_reset_rrc_tracking(struct ue_context *ctx)
     ctx->rrc_setup_complete_ms = 0;
     ctx->post_setup_pdu_count = 0;
     ctx->waiting_core_response = false;
+    ctx->no_dl_warned = false;
 }
 
 static void engine_clear_nas_identity_context(struct ue_context *ctx)
@@ -1093,6 +1102,7 @@ static void engine_handle_rrc_setup(struct ue_context *ctx,
     ctx->rrc_setup_complete_ms = now_ms;
     ctx->post_setup_pdu_count = 0;
     ctx->waiting_core_response = true;
+    ctx->no_dl_warned = false;
     LOG_DBG(RRC, "post-setup window opened at %lu ms (delta from request: %lu ms)",
             (unsigned long)now_ms,
             (unsigned long)(now_ms - ctx->rrc_setup_request_ms));
@@ -1386,12 +1396,13 @@ static int engine_real_tick(struct ue_context *ctx, uint64_t now_ms)
             ctx->waiting_core_response = true;
             ctx->rrc_setup_complete_ms = now_ms;
             ctx->post_setup_pdu_count = 0;
+            ctx->no_dl_warned = false;
         }
     }
 
     /* 5c. RRC setup timeout: retry after 3 seconds */
     if (ctx->rrc_state == UE_RRC_SETUP_REQUESTED &&
-        now_ms - ctx->rrc_setup_request_ms > 3000) {
+        now_ms - ctx->rrc_setup_request_ms > UE_ENGINE_RRC_SETUP_MS) {
         LOG_INF(RRC, "RRC setup timeout, resetting to IDLE");
         ctx->rrc_state = UE_RRC_IDLE;  /* allow retry on next tick */
     }
@@ -1401,14 +1412,17 @@ static int engine_real_tick(struct ue_context *ctx, uint64_t now_ms)
         ctx->rrc_state == UE_RRC_CONNECTED &&
         ctx->mm.state == UE_MM_REGISTERING) {
         uint64_t elapsed = now_ms - ctx->rrc_setup_complete_ms;
-        if (elapsed > 15000) {
+        if (elapsed > UE_ENGINE_CORE_RESPONSE_MS) {
             LOG_WRN(RRC, "no core response after %lu ms, %u PDUs seen — giving up",
                     (unsigned long)elapsed, ctx->post_setup_pdu_count);
             ctx->waiting_core_response = false;
             ctx->rrc_state = UE_RRC_IDLE;
-        } else if (elapsed > 5000 && ctx->post_setup_pdu_count == 0) {
+        } else if (elapsed > UE_ENGINE_NO_DL_WARN_MS &&
+                   ctx->post_setup_pdu_count == 0 && !ctx->no_dl_warned) {
+            /* Once per window: this tick runs on every event and deadline. */
             LOG_WRN(RRC, "no downlink PDU received after %lu ms since RRCSetupComplete",
                     (unsigned long)elapsed);
+            ctx->no_dl_warned = true;
         }
     }
 
@@ -1439,12 +1453,12 @@ int ue_engine_inject_ims_ip(struct ue_engine *engine,
                             const uint8_t *ip_packet,
                             size_t len)
 {
-    if (!engine || !engine->ctx.ims_pdu_active)
+    if (!engine)
         return -1;
-    return ue_up_send_internal_uplink(&engine->ctx.up,
-                                      engine->ctx.ims_psi,
-                                      ip_packet,
-                                      len);
+    /* Any thread: the IMS PDU session is the bound internal session (bound
+     * when the IMS PDU is accepted, unbound when it goes down), picked under
+     * the user plane's lock rather than from the engine's fields. */
+    return ue_up_send_internal_uplink(&engine->ctx.up, 0, ip_packet, len);
 }
 
 int ue_engine_request_ims_pdu(struct ue_engine *engine)
@@ -1512,6 +1526,81 @@ int ue_engine_tick(struct ue_engine *engine, uint64_t now_ms)
 
     ue_context_refresh_snapshot(&engine->ctx);
     return 0;
+}
+
+static uint64_t min_u64(uint64_t a, uint64_t b)
+{
+    return a < b ? a : b;
+}
+
+/*
+ * The time-driven conditions of engine_real_tick, with the same tests: the
+ * first moment one of them becomes true without any event. Everything else
+ * the tick does follows an event (a command, a NAS PDU, a transport state
+ * change) or a change of the tick's own state, which the caller re-ticks
+ * for (ue_engine_progress_mark).
+ */
+uint64_t ue_engine_next_deadline(const struct ue_engine *engine)
+{
+    const struct ue_context *ctx;
+    uint64_t next = UINT64_MAX;
+
+    if (!engine || !engine->ctx.radio_on)
+        return UINT64_MAX;
+    ctx = &engine->ctx;
+
+    /* MM: retry/timeout of the registration (ue_mm_tick), paused while the
+     * post-setup window waits for the core. */
+    if (!ctx->waiting_core_response && ctx->mm.register_requested &&
+        ctx->mm.next_step_deadline_ms != 0 &&
+        ((ctx->mm.state == UE_MM_SEARCHING &&
+          ctx->mm.proc_step == UE_MM_STEP_WAIT_CELL_SELECTION) ||
+         (ctx->mm.state == UE_MM_REGISTERING &&
+          ctx->mm.proc_step == UE_MM_STEP_WAIT_REGISTRATION_RESPONSE)))
+        next = min_u64(next, ctx->mm.next_step_deadline_ms);
+
+    /* SM: T3580 retransmission, release wait (ue_sm_tick). */
+    if (ctx->sm.next_step_deadline_ms != 0 &&
+        ((ctx->sm.state == UE_SM_ESTABLISHING &&
+          ctx->sm.proc_step == UE_SM_STEP_WAIT_ESTABLISH_RESPONSE) ||
+         (ctx->sm.state == UE_SM_RELEASING &&
+          ctx->sm.proc_step == UE_SM_STEP_WAIT_RELEASE_COMPLETE)))
+        next = min_u64(next, ctx->sm.next_step_deadline_ms);
+
+    /* 5c: RRCSetupRequest unanswered ("> 3000"). */
+    if (ctx->rrc_state == UE_RRC_SETUP_REQUESTED)
+        next = min_u64(next, ctx->rrc_setup_request_ms + UE_ENGINE_RRC_SETUP_MS + 1);
+
+    /* 5e: post-setup window. */
+    if (ctx->waiting_core_response && ctx->rrc_state == UE_RRC_CONNECTED &&
+        ctx->mm.state == UE_MM_REGISTERING) {
+        if (!ctx->no_dl_warned && ctx->post_setup_pdu_count == 0)
+            next = min_u64(next, ctx->rrc_setup_complete_ms +
+                                 UE_ENGINE_NO_DL_WARN_MS + 1);
+        next = min_u64(next, ctx->rrc_setup_complete_ms +
+                             UE_ENGINE_CORE_RESPONSE_MS + 1);
+    }
+    return next;
+}
+
+void ue_engine_progress_mark(const struct ue_engine *engine,
+                             struct ue_engine_progress *out)
+{
+    const struct ue_context *ctx = &engine->ctx;
+
+    memset(out, 0, sizeof(*out));
+    memcpy(&out->mm, &ctx->mm, sizeof(out->mm));
+    memcpy(&out->sm, &ctx->sm, sizeof(out->sm));
+    out->rrc_state = (int)ctx->rrc_state;
+    out->ran_state = (int)ctx->ran.state;
+    out->up_state = (int)ctx->up.state;
+    out->radio_on = ctx->radio_on;
+    out->data_wanted = ctx->data_wanted;
+    out->waiting_core_response = ctx->waiting_core_response;
+    out->ims_pdu_requested = ctx->ims_pdu_requested;
+    out->ims_pdu_establishing = ctx->ims_pdu_establishing;
+    out->ims_pdu_active = ctx->ims_pdu_active;
+    out->has_session = ctx->up.has_session;
 }
 
 int ue_engine_set_radio(struct ue_engine *engine, bool on)

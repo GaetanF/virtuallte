@@ -68,8 +68,9 @@ pythondir      ?= $(prefix)/lib/virtuallte/python
 # IMS service sources plus the shared helpers they need outside src/ims_service.
 IMS_SRC := $(wildcard src/ims_service/*.c) src/common/sms_address.c src/voice/voice_audio.c src/voice/usb_pcm.c
 
-TESTS := ims_ip_test ims_digest_test apn_context_test ue_rls_test mbim_ntb_test ue_nas_security_test ue_instance_config_test mbim_indications_test ue_nas_codec_test mbim_sms_store_test mbim_connect_test mbim_voice_test voice_audio_test ims_call_util_test ims_rpdata_test ims_sms_tracker_test ims_registration_test ims_media_test ue_radio_initial_test ims_shutdown_test ims_register_identity_test ims_sip_flow_test ims_call_flow_test ue_worker_test ue_autonomous_integration_test ep0_wakeup_test usb_worker_test pcap_writer_test usb_descriptors_test usb_dev_test usbip_engine_test usbip_server_test at_engine_test usb_pcm_test mbim_pin_test
-TESTS += mbim_core_queues_test instance_test ctl_port_test ctl_cmd_test
+TESTS := ims_ip_test ims_digest_test apn_context_test ue_rls_test mbim_ntb_test ue_nas_security_test ue_instance_config_test mbim_indications_test ue_nas_codec_test mbim_sms_store_test mbim_connect_test mbim_voice_test voice_audio_test ims_call_util_test ims_rpdata_test ims_sms_tracker_test ims_registration_test ims_media_test ue_radio_initial_test ims_shutdown_test ims_register_identity_test ims_sip_flow_test ims_call_flow_test ue_worker_test ue_autonomous_integration_test usb_worker_test pcap_writer_test usb_descriptors_test usb_dev_test usbip_engine_test usbip_server_test at_engine_test usb_pcm_test mbim_pin_test uac_port_test
+TESTS += mbim_core_queues_test instance_test ctl_port_test ctl_cmd_test mono_wait_test
+TESTS += ue_ran_transport_test
 
 # --- PJSIP detection -------------------------------------------------------
 # The IMS SIP engine (src/ims_service/ims_sip_engine.c) is built on PJSIP, so
@@ -140,8 +141,15 @@ endif
 $(TARGET): $(OBJ)
 	$(CC) $(LDFLAGS) -o $@ $^ $(LDLIBS)
 
+# Header dependencies: the daemon's objects list the headers they include
+# (-MMD -MP, in src/**/*.d); the tests and tools, built straight from their
+# sources, depend on every header of the tree (coarse, never stale).
 %.o: %.c
-	$(CC) $(CPPFLAGS) $(CFLAGS) -c -o $@ $<
+	$(CC) $(CPPFLAGS) $(CFLAGS) -MMD -MP -c -o $@ $<
+
+-include $(OBJ:.o=.d)
+
+HDRS := $(wildcard src/*.h src/*/*.h tests/*.h)
 
 install: $(TARGET)
 	install -D -m 0755 $(TARGET) $(DESTDIR)$(sbindir)/virtuallte
@@ -227,8 +235,11 @@ check-tools:
 	  echo "SKIP tests/tools: $(PYTHON3) not found"; \
 	fi
 
+tests/mono_wait_test: tests/mono_wait_test.c src/common/mono_wait.h
+	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ tests/mono_wait_test.c $(LDLIBS)
+
 tests/instance_test: tests/instance_test.c src/runtime/instance.c src/common/log.c
-	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $^ $(LDLIBS)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
 
 tests/ctl_port_test: tests/ctl_port_test.c src/ctl/ctl_port.c src/ctl/ctl_port.h src/common/log.c
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(filter %.c,$^) -pthread $(LDLIBS)
@@ -239,76 +250,79 @@ tests/ctl_cmd_test: tests/ctl_cmd_test.c src/ctl/ctl_cmd.c src/ctl/ctl_cmd.h src
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(VLTE_VERSION_DEF) -o $@ $(filter %.c,$^) $(LDLIBS)
 
 tests/ims_ip_test: tests/ims_ip_test.c src/ims_service/ims_ip.c
-	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $^ $(LDLIBS)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
 
 tests/ims_digest_test: tests/ims_digest_test.c src/ims_service/ims_digest.c
-	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $^ $(LDLIBS)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
 
 tests/apn_context_test: tests/apn_context_test.c src/apn_context/apn_context.c src/common/log.c
-	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $^ $(LDLIBS)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
+
+tests/ue_ran_transport_test: tests/ue_ran_transport_test.c src/ue_engine/ue_ran_transport.c src/ue_engine/ue_ran_resolver.c src/ue_engine/ue_rls.c src/common/log.c
+	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
 
 tests/ue_rls_test: tests/ue_rls_test.c src/ue_engine/ue_rls.c
-	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $^ $(LDLIBS)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
 
 tests/mbim_ntb_test: tests/mbim_ntb_test.c src/mbim_frontend/mbim_ntb.c
-	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $^ $(LDLIBS)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
 
 tests/ue_nas_security_test: tests/ue_nas_security_test.c src/ue_engine/ue_nas_security.c src/common/log.c
-	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $^ $(LDLIBS)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
 
 tests/ue_instance_config_test: tests/ue_instance_config_test.c src/runtime/ue_instance_config.c
-	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $^ $(LDLIBS)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
 
 tests/mbim_indications_test: tests/mbim_indications_test.c src/mbim_frontend/mbim_indications.c src/mbim_frontend/mbim_protocol.c src/mbim_frontend/mbim_wire.c src/common/log.c src/common/utils.c
-	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $^ $(LDLIBS)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
 
 tests/ue_nas_codec_test: tests/ue_nas_codec_test.c src/ue_engine/ue_nas_encode.c src/ue_engine/ue_nas_decode.c src/common/log.c
-	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $^ $(LDLIBS)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
 
 tests/mbim_sms_store_test: tests/mbim_sms_store_test.c src/modem_state/modem_state.c src/mbim_frontend/mbim_handlers.c src/mbim_frontend/mbim_voice.c src/mbim_frontend/mbim_connect.c src/common/sms_address.c src/mbim_frontend/mbim_wire.c src/mbim_frontend/mbim_protocol.c src/common/log.c src/common/utils.c
-	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $^ $(LDLIBS)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
 
 tests/mbim_connect_test: tests/mbim_connect_test.c src/mbim_frontend/mbim_handlers.c src/mbim_frontend/mbim_voice.c src/mbim_frontend/mbim_connect.c src/common/sms_address.c src/mbim_frontend/mbim_wire.c src/mbim_frontend/mbim_protocol.c src/modem_state/modem_state.c src/common/log.c src/common/utils.c
-	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $^ $(LDLIBS)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
 
 tests/mbim_voice_test: tests/mbim_voice_test.c src/mbim_frontend/mbim_voice.c src/mbim_frontend/mbim_handlers.c src/mbim_frontend/mbim_connect.c src/common/sms_address.c src/mbim_frontend/mbim_wire.c src/mbim_frontend/mbim_protocol.c src/modem_state/modem_state.c src/common/log.c src/common/utils.c
-	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $^ $(LDLIBS)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
 
 tests/mbim_pin_test: tests/mbim_pin_test.c src/mbim_frontend/mbim_voice.c src/mbim_frontend/mbim_handlers.c src/mbim_frontend/mbim_connect.c src/common/sms_address.c src/mbim_frontend/mbim_wire.c src/mbim_frontend/mbim_protocol.c src/modem_state/modem_state.c src/common/log.c src/common/utils.c
-	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $^ $(LDLIBS)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
 
 tests/voice_audio_test: tests/voice_audio_test.c src/voice/voice_audio.c src/common/log.c
-	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $^ -pthread $(LDLIBS)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(filter %.c,$^) -pthread $(LDLIBS)
 
 tests/usb_pcm_test: tests/usb_pcm_test.c src/voice/usb_pcm.c
-	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $^ -pthread $(LDLIBS)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(filter %.c,$^) -pthread $(LDLIBS)
 
 tests/pcap_writer_test: tests/pcap_writer_test.c src/common/pcap_writer.c
-	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $^ $(LDLIBS)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
 
 tests/ims_sms_tracker_test: tests/ims_sms_tracker_test.c src/ims_service/ims_sms_tracker.c
-	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $^ $(LDLIBS)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
 
 tests/ims_rpdata_test: tests/ims_rpdata_test.c src/ims_service/ims_rpdata.c
-	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $^ $(LDLIBS)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
 
 tests/ue_radio_initial_test: tests/ue_radio_initial_test.c $(wildcard src/ue_engine/*.c) src/runtime/ue_instance_config.c src/runtime/ue_timers.c src/modem_state/modem_state.c src/common/log.c
-	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $^ $(LDLIBS)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
 
 tests/ims_shutdown_test: tests/ims_shutdown_test.c $(IMS_SRC) src/runtime/ue_instance_config.c src/common/log.c src/ue_engine/ue_nas_security.c
-	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $^ $(LDLIBS)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
 
 tests/ims_register_identity_test: tests/ims_register_identity_test.c $(IMS_SRC) src/runtime/ue_instance_config.c src/common/log.c src/ue_engine/ue_nas_security.c
-	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $^ $(LDLIBS)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
 
 tests/ims_registration_test: tests/ims_registration_test.c src/ims_service/ims_registration.c src/ims_service/ims_sms.c src/common/sms_address.c src/ims_service/ims_rpdata.c src/ims_service/ims_digest.c src/runtime/ue_instance_config.c src/common/log.c src/ue_engine/ue_nas_security.c
-	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $^ $(LDLIBS)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
 
 tests/ims_call_util_test: tests/ims_call_util_test.c src/ims_service/ims_call_util.c
-	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $^ $(LDLIBS)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
 
 tests/ims_media_test: tests/ims_media_test.c $(IMS_SRC) src/runtime/ue_instance_config.c src/common/log.c src/ue_engine/ue_nas_security.c
-	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $^ $(LDLIBS) -lm
+	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS) -lm
 
 tests/ims_sip_flow_test: tests/ims_sip_flow_test.c tests/sip_test_peer.h $(IMS_SRC) src/runtime/ue_instance_config.c src/common/log.c src/ue_engine/ue_nas_security.c
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
@@ -317,22 +331,19 @@ tests/ims_call_flow_test: tests/ims_call_flow_test.c tests/sip_test_peer.h $(IMS
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS) -lm
 
 tests/ue_worker_test: tests/ue_worker_test.c src/state_bridge/state_bridge.c $(wildcard src/ue_engine/*.c) $(IMS_SRC) src/apn_context/apn_context.c src/runtime/ue_instance_config.c src/runtime/ue_timers.c src/modem_state/modem_state.c src/common/log.c src/common/pcap_writer.c
-	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $^ $(LDLIBS)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
 
 tests/ue_autonomous_integration_test: tests/ue_autonomous_integration_test.c src/state_bridge/state_bridge.c $(wildcard src/ue_engine/*.c) $(IMS_SRC) src/apn_context/apn_context.c src/runtime/ue_instance_config.c src/runtime/ue_timers.c src/modem_state/modem_state.c src/common/log.c src/common/pcap_writer.c
-	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $^ $(LDLIBS)
-
-tests/ep0_wakeup_test: tests/ep0_wakeup_test.c src/ep0/ep0_wakeup.c
-	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $^ $(LDLIBS)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
 
 tests/usb_worker_test: tests/usb_worker_test.c src/common/usb_worker.c
-	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $^ $(LDLIBS)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
 
 tests/mbim_sms_send_libmbim_test: tests/mbim_sms_send_libmbim_test.c src/modem_state/modem_state.c src/mbim_frontend/mbim_handlers.c src/mbim_frontend/mbim_voice.c src/mbim_frontend/mbim_connect.c src/common/sms_address.c src/mbim_frontend/mbim_wire.c src/mbim_frontend/mbim_protocol.c src/common/log.c src/common/utils.c
-	$(CC) $(CPPFLAGS) $(CFLAGS) $(shell pkg-config --cflags mbim-glib) -o $@ $^ $(LDLIBS) $(shell pkg-config --libs mbim-glib)
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(shell pkg-config --cflags mbim-glib) -o $@ $(filter %.c,$^) $(LDLIBS) $(shell pkg-config --libs mbim-glib)
 
 tests/mbim_core_queues_test: tests/mbim_core_queues_test.c src/core.c src/state_bridge/state_bridge.c $(filter-out src/core.c src/main.c src/state_bridge/state_bridge.c,$(SRC))
-	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(filter-out src/core.c src/state_bridge/state_bridge.c,$^) $(LDLIBS)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(filter-out src/core.c src/state_bridge/state_bridge.c,$(filter %.c,$^)) $(LDLIBS)
 
 USB_CORE_SRC := src/usb/usb_dev.c src/usb/usb_profile.c src/common/log.c
 
@@ -351,8 +362,12 @@ tests/at_engine_test: tests/at_engine_test.c src/at/at_engine.c src/at/sms_codec
 tests/usb_dev_test: tests/usb_dev_test.c tests/usb_fake_backend.h $(USB_CORE_SRC)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
 
+# The real UAC function and USB device core; the PCM bridge is the test's own.
+tests/uac_port_test: tests/uac_port_test.c tests/usb_fake_backend.h src/uac/uac_port.c src/common/usb_worker.c $(USB_CORE_SRC)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
+
 clean:
-	rm -f $(TARGET) $(OBJ) $(TEST_BINS)
+	rm -f $(TARGET) $(OBJ) $(OBJ:.o=.d) $(TEST_BINS)
 	rm -rf tests/*.dSYM
 
 # --- USB qualification tools (not part of the product or of `make check`) ---
@@ -374,3 +389,17 @@ tools/usb-qual/iso_gate_client: tools/usb-qual/iso_gate_client.c
 
 .PHONY: usb-qual
 usb-qual: tools/usb-qual/iso_gate_dev tools/usb-qual/uac_loop_dev $(if $(filter Linux,$(shell uname -s)),tools/usb-qual/iso_gate_client)
+
+# --- Benchmark tools (not part of the product or of `make check`) -----------
+# fake_core: scripted loopback gNB/core/P-CSCF for tools/bench/vlte-bench.
+FAKE_CORE_SRC := tools/bench/fake_core.c src/ue_engine/ue_rls.c src/ue_engine/ue_rrc.c src/ue_engine/ue_nas_security.c src/ims_service/ims_ip.c src/common/log.c
+
+tools/bench/fake_core: $(FAKE_CORE_SRC) $(wildcard src/ue_engine/*.h src/ims_service/ims_ip.h)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(FAKE_CORE_SRC) -pthread
+
+.PHONY: bench-tools
+bench-tools: $(TARGET) tools/bench/fake_core
+
+# Every test and tool program is rebuilt when a header changes (see HDRS).
+$(TEST_BINS) tools/usb-qual/iso_gate_dev tools/usb-qual/uac_loop_dev \
+	tools/usb-qual/iso_gate_client tools/bench/fake_core: $(HDRS)

@@ -35,6 +35,16 @@ int state_bridge_init_default_with_config(const struct ue_instance_config *cfg);
 void state_bridge_shutdown_default(void);
 
 int state_bridge_poll(void);
+/* The EP0 loop's wake-up (any thread, non-blocking), called once a change
+ * that state_bridge_poll() or the frontends' polls would see is published:
+ * engine snapshot, bridge indication, incoming SMS, IMS registration, call
+ * list, SMS outcome. Set before state_bridge_init*(). */
+void state_bridge_set_wake(void (*wake)(void *), void *arg);
+
+/* The engine worker's backstop ([debug] backstop_ms, 0 = off): the longest
+ * it sleeps without a wake-up or a deadline. A backstop pass that finds
+ * work is logged as a missed wake-up. */
+void state_bridge_set_backstop(unsigned ms);
 /* Bumped by state_bridge_poll() when a field of the control socket's
  * "state" event differs from the previous poll: radio_on, mm_state,
  * sm_state, ims_pdu_active, the IMS registration, the IP configuration, the

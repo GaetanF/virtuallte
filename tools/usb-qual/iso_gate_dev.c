@@ -170,6 +170,7 @@ static void on_signal(int sig)
 {
     (void)sig;
     atomic_store(&stop, 1);
+    usb_dev_request_stop();     /* the EP0 loop waits without a timeout */
 }
 
 int main(int argc, char **argv)

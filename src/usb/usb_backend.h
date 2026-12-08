@@ -23,6 +23,9 @@
                               completes it when the host polls (bounded: fails
                               with EAGAIN when the endpoint queue is full).
                               Backends without queues treat it as blocking. */
+#define USB_IO_WAIT  0x4u  /* with USB_IO_ASYNC: when the endpoint queue is
+                              full, wait for room (or stop, disable,
+                              interrupt) instead of failing with EAGAIN */
 
 /* Backend capabilities */
 #define USB_BACKEND_CAP_ISO        0x1u /* isochronous endpoints really work */
@@ -50,6 +53,15 @@ struct usb_backend_ops {
     int (*start)(struct usb_backend *b);
     /* 1: *ev filled; 0: nothing within timeout_ms (or interrupted); -1 fatal. */
     int (*fetch_event)(struct usb_backend *b, struct usb_event *ev, int timeout_ms);
+    /* Optional. A non-blocking file descriptor that becomes readable when
+     * fetch_event() may have something to return: an event, or a fatal
+     * error (stopped backend). The EP0 loop drains it (reads until EAGAIN),
+     * then calls fetch_event(b, ev, 0) once; after an event it ticks and
+     * starts over, so it waits for the fd in poll() only once
+     * fetch_event() returned 0. A backend without it is polled with
+     * fetch_event(b, ev, 10), every 10 ms. Calling fetch_event() also tells
+     * the backend that the previous event has been handled. */
+    int (*event_fd)(struct usb_backend *b);
     /* Control transfer of the last CONTROL event: data stage + status. */
     int (*ep0_read)(struct usb_backend *b, void *buf, uint32_t len);
     int (*ep0_write)(struct usb_backend *b, const void *buf, uint32_t len,
@@ -63,10 +75,26 @@ struct usb_backend_ops {
     int (*ep_read)(struct usb_backend *b, int ep, void *buf, uint32_t len);
     int (*ep_write)(struct usb_backend *b, int ep, const void *buf,
                     uint32_t len, unsigned flags);
+    /* Optional. Drop what the endpoint holds that the other side has not
+     * taken (queued USB_IO_ASYNC data, buffered OUT packets) and fail the
+     * calls blocked on it, USB_IO_WAIT writers included, with ECANCELED
+     * (a transfer partly done is dropped too: meant for streams, where the
+     * rest of a packet has no use).
+     * Returns the endpoint's new handle: calls made with the old one fail
+     * with ESHUTDOWN, so that data produced before the flush cannot be
+     * queued after it. A real UDC's usb_ep_dequeue() of every request.
+     * Raw Gadget has none (its transfers end only when the host polls, or
+     * on disable). */
+    int (*ep_flush)(struct usb_backend *b, int ep);
     /* SET_CONFIGURATION accepted: the device is now configured. */
     int (*configure)(struct usb_backend *b);
     /* Wake every blocked call (they fail with EINTR). */
     void (*interrupt)(struct usb_backend *b);
+    /* Optional, async-signal-safe: a stop was requested (usb_dev_request_stop,
+     * from the stop signal's handler). The backend makes sure the EP0 thread
+     * cannot stay blocked in one of its calls (Raw Gadget: EP0 transfers
+     * only end on a signal). */
+    void (*stop_kick)(struct usb_backend *b);
     /* Stop serving; blocked and later calls fail. Idempotent. */
     void (*stop)(struct usb_backend *b);
     void (*destroy)(struct usb_backend *b);

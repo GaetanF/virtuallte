@@ -16,6 +16,7 @@
 #include "ctl/ctl_port.h"
 #include "uac/uac_port.h"
 #include "state_bridge/state_bridge.h"
+#include "ue_engine/ue_ran_resolver.h"
 #include "runtime/instance.h"
 #include "runtime/ue_instance_config.h"
 #include "usb/usb_dev.h"
@@ -30,6 +31,7 @@ static void request_shutdown(int sig)
 {
     (void)sig;
     atomic_store_explicit(&g_shutdown_requested, 1, memory_order_relaxed);
+    usb_dev_request_stop();     /* async-signal-safe: wakes the EP0 loop */
 }
 
 static enum log_domain resolve_domain(const char *name)
@@ -139,6 +141,18 @@ int main(int argc, char **argv)
 {
     sigset_t stop_signals;
     struct sigaction action = {0};
+    /* This executable doubles as the gNB name resolver helper. */
+    int resolver_rc = ue_ran_resolver_main(argc, argv);
+
+    if (resolver_rc >= 0)
+        return resolver_rc;
+    if (ue_ran_resolver_use_self() < 0)
+        LOG_WRN(RAN, "own executable not found: gNB hostnames cannot be "
+                "resolved (IP addresses work)");
+    /* SIGCHLD ignored by whoever started us would make the kernel reap the
+     * resolver helpers behind our back (and their pid could be reused
+     * before we kill it): the default disposition keeps them ours. */
+    signal(SIGCHLD, SIG_DFL);
     sigemptyset(&stop_signals);
     sigaddset(&stop_signals, SIGINT);
     sigaddset(&stop_signals, SIGTERM);
@@ -295,6 +309,9 @@ int main(int argc, char **argv)
         goto out;
     }
 
+    usb_dev_set_backstop(dev, cfg.debug.backstop_ms);
+    state_bridge_set_backstop(cfg.debug.backstop_ms);
+    state_bridge_set_wake(core_wake_ep0, NULL);
     if (state_bridge_init_default_with_config(&cfg) < 0) {
         LOG_ERR(CORE, "failed to init state bridge");
         usb_dev_destroy(dev);
@@ -318,7 +335,10 @@ int main(int argc, char **argv)
         for (; started < n_workers; started++) {
             if (usb_worker_start(&workers[started], bodies[started], dev) != 0)
                 break;
-            usb_worker_set_wake(&workers[started], wake_usb, dev);
+            usb_worker_set_wake(&workers[started],
+                                bodies[started] == acm_tx_worker ? acm_tx_wake
+                                                                 : wake_usb,
+                                dev);
         }
     }
     if (started == n_workers)

@@ -22,6 +22,7 @@
 #include "usbip_engine.h"
 #include "usbip_proto.h"
 #include "../common/log.h"
+#include "../common/thread_name.h"
 
 #ifndef MSG_NOSIGNAL
 #define MSG_NOSIGNAL 0      /* macOS: SO_NOSIGPIPE is set on the socket */
@@ -52,6 +53,9 @@ struct usbip_backend {
     pthread_t acceptor;
     bool acceptor_started;
     atomic_bool stopping;
+    /* Wakes the acceptor: stop, and a session that ended (to be joined so
+     * the device can be imported again). Non-blocking, close-on-exec. */
+    int acc_wake_rd, acc_wake_wr;
 
     pthread_mutex_t session_lock;   /* guards `session` */
     struct session *session;
@@ -75,6 +79,13 @@ struct handshake {
 static struct usbip_backend *ub(struct usb_backend *b)
 {
     return (struct usbip_backend *)b;
+}
+
+static void acceptor_wake(struct usbip_backend *b)
+{
+    /* A full pipe already holds a wake-up. */
+    if (b->acc_wake_wr >= 0)
+        (void)!write(b->acc_wake_wr, "w", 1);
 }
 
 /* ---- socket helpers ---------------------------------------------------- */
@@ -164,6 +175,8 @@ static void *session_tx(void *arg)
 {
     struct session *s = arg;
 
+    vlte_thread_set_name("vlte-usbip-tx");
+
     for (;;) {
         struct usbip_msg *m;
 
@@ -238,6 +251,8 @@ static void *session_rx(void *arg)
     struct usbip_backend *b = arg;
     struct session *s;
 
+    vlte_thread_set_name("vlte-usbip-rx");
+
     pthread_mutex_lock(&b->session_lock);
     s = b->session;
     pthread_mutex_unlock(&b->session_lock);
@@ -266,6 +281,7 @@ static void *session_rx(void *arg)
     usbip_engine_detach(b->engine);
     LOG_INF(EP0, "usbip %s: detached", s->peer);
     session_kill(s);
+    acceptor_wake(b);   /* join this session now */
     return NULL;
 }
 
@@ -421,6 +437,8 @@ static void *handshake_thread(void *arg)
     struct handshake *h = arg;
     struct usbip_backend *b = h->b;
 
+    vlte_thread_set_name("vlte-usbip-hs");
+
     handle_connection(b, h->fd, h->slot, h->peer);
     free(h);
     pthread_mutex_lock(&b->hs_lock);
@@ -473,15 +491,27 @@ static void *acceptor(void *arg)
 {
     struct usbip_backend *b = arg;
 
+    vlte_thread_set_name("vlte-usbip-acc");
+
+    /* Sleeps until a connection, a session's end or stop: no timeout. */
     while (!atomic_load(&b->stopping)) {
-        struct pollfd pfd = { .fd = b->listen_fd, .events = POLLIN };
+        struct pollfd pfd[2] = {
+            { .fd = b->listen_fd, .events = POLLIN },
+            { .fd = b->acc_wake_rd, .events = POLLIN },
+        };
         struct sockaddr_storage ss;
         socklen_t sl = sizeof(ss);
         char host[48] = "?", port[8] = "?", peer[64];
+        char drain[16];
         int fd;
 
         reap_session(b, false);
-        if (poll(&pfd, 1, 200) <= 0)
+        if (poll(pfd, 2, -1) <= 0)
+            continue;
+        if (pfd[1].revents)
+            while (read(b->acc_wake_rd, drain, sizeof(drain)) > 0)
+                ;
+        if (!(pfd[0].revents & POLLIN))
             continue;
         fd = accept(b->listen_fd, (struct sockaddr *)&ss, &sl);
         if (fd < 0)
@@ -550,6 +580,11 @@ static int ub_fetch_event(struct usb_backend *b, struct usb_event *ev, int timeo
     return usbip_engine_fetch_event(ub(b)->engine, ev, timeout_ms);
 }
 
+static int ub_event_fd(struct usb_backend *b)
+{
+    return usbip_engine_event_fd(ub(b)->engine);
+}
+
 static int ub_ep0_read(struct usb_backend *b, void *buf, uint32_t len)
 {
     return usbip_engine_ep0_read(ub(b)->engine, buf, len);
@@ -587,6 +622,11 @@ static int ub_ep_read(struct usb_backend *b, int ep, void *buf, uint32_t len)
     return usbip_engine_ep_read(ub(b)->engine, ep, buf, len);
 }
 
+static int ub_ep_flush(struct usb_backend *b, int ep)
+{
+    return usbip_engine_ep_flush(ub(b)->engine, ep);
+}
+
 static int ub_ep_write(struct usb_backend *b, int ep, const void *buf,
                        uint32_t len, unsigned flags)
 {
@@ -610,6 +650,7 @@ static void ub_stop(struct usb_backend *base)
 
     if (atomic_exchange(&b->stopping, true))
         return;
+    acceptor_wake(b);
     if (b->acceptor_started) {
         pthread_join(b->acceptor, NULL);
         b->acceptor_started = false;
@@ -640,6 +681,10 @@ static void ub_destroy(struct usb_backend *base)
     pthread_mutex_destroy(&b->import_lock);
     pthread_cond_destroy(&b->hs_cond);
     pthread_mutex_destroy(&b->hs_lock);
+    if (b->acc_wake_rd >= 0)
+        close(b->acc_wake_rd);
+    if (b->acc_wake_wr >= 0)
+        close(b->acc_wake_wr);
     free(b);
 }
 
@@ -647,6 +692,7 @@ static const struct usb_backend_ops usbip_ops = {
     .name = "usbip",
     .start = ub_start,
     .fetch_event = ub_fetch_event,
+    .event_fd = ub_event_fd,
     .ep0_read = ub_ep0_read,
     .ep0_write = ub_ep0_write,
     .ep0_stall = ub_ep0_stall,
@@ -655,6 +701,7 @@ static const struct usb_backend_ops usbip_ops = {
     .ep_set_halt = ub_ep_set_halt,
     .ep_read = ub_ep_read,
     .ep_write = ub_ep_write,
+    .ep_flush = ub_ep_flush,
     .configure = ub_configure,
     .interrupt = ub_interrupt,
     .stop = ub_stop,
@@ -696,6 +743,22 @@ struct usb_backend *usb_usbip_create(const struct usbip_server_config *cfg,
         return NULL;
     }
     b->listen_fd = -1;
+    b->acc_wake_rd = b->acc_wake_wr = -1;
+    {
+        int p[2];
+
+        if (pipe(p) < 0) {
+            usbip_engine_destroy(b->engine);
+            free(b);
+            return NULL;
+        }
+        b->acc_wake_rd = p[0];
+        b->acc_wake_wr = p[1];
+        for (int i = 0; i < 2; i++) {
+            fcntl(p[i], F_SETFL, fcntl(p[i], F_GETFL, 0) | O_NONBLOCK);
+            fcntl(p[i], F_SETFD, FD_CLOEXEC);
+        }
+    }
     atomic_init(&b->stopping, false);
     pthread_mutex_init(&b->session_lock, NULL);
     pthread_mutex_init(&b->import_lock, NULL);

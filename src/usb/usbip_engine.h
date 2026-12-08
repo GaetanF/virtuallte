@@ -67,12 +67,16 @@ int usbip_engine_unlink(struct usbip_engine *e, const struct usbip_header *h);
 
 /* Device side, see struct usb_backend_ops. */
 int usbip_engine_fetch_event(struct usbip_engine *e, struct usb_event *ev, int timeout_ms);
+/* Non-blocking fd, readable when fetch_event() may return an event or fail
+ * (stopped): see usb_backend_ops.event_fd. Owned by the engine. */
+int usbip_engine_event_fd(struct usbip_engine *e);
 int usbip_engine_ep0_read(struct usbip_engine *e, void *buf, uint32_t len);
 int usbip_engine_ep0_write(struct usbip_engine *e, const void *buf, uint32_t len);
 int usbip_engine_ep0_stall(struct usbip_engine *e);
 int usbip_engine_ep_enable(struct usbip_engine *e, const uint8_t *desc);
 int usbip_engine_ep_disable(struct usbip_engine *e, int ep);
 int usbip_engine_ep_set_halt(struct usbip_engine *e, int ep, bool halt);
+int usbip_engine_ep_flush(struct usbip_engine *e, int ep);
 int usbip_engine_ep_read(struct usbip_engine *e, int ep, void *buf, uint32_t len);
 int usbip_engine_ep_write(struct usbip_engine *e, int ep, const void *buf,
                           uint32_t len, unsigned flags);

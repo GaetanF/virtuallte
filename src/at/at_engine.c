@@ -1,4 +1,5 @@
 #include "at_engine.h"
+#include "../common/mono_wait.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -27,7 +28,6 @@
 #define CGACT_TIMEOUT_MS 60000
 #define CMGS_TIMEOUT_MS  45000
 #define RING_PERIOD_MS   3000
-#define POLL_PERIOD_MS   100
 
 /* Final result of one command. */
 enum res { R_OK, R_ERROR, R_CME, R_CMS, R_NO_CARRIER, R_BUSY, R_NO_ANSWER, R_DEFER, R_PROMPT };
@@ -108,12 +108,15 @@ struct at_engine {
     size_t urc_len;
     int dtr;                    /* -1 unknown (treated as on), 0, 1 */
 
-    uint64_t now, next_poll;
+    uint64_t now;
     bool synced;
     enum at_reg last_reg;
     uint32_t voice_gen;
     struct seen_call calls[CALLS_MAX];
     uint64_t next_ring;
+
+    void (*wake)(void *);       /* at_engine_set_wake() */
+    void *wake_arg;
 };
 
 /* ---- byte rings -------------------------------------------------------- */
@@ -149,23 +152,26 @@ void at_engine_input(struct at_engine *at, const void *buf, size_t len)
     memcpy(at->in + at->in_len, buf, len);
     at->in_len += len;
     pthread_mutex_unlock(&at->in_lock);
+    if (at->wake)
+        at->wake(at->wake_arg);         /* published first, then woken */
+}
+
+void at_engine_set_wake(struct at_engine *at, void (*wake)(void *), void *arg)
+{
+    at->wake = wake;
+    at->wake_arg = arg;
 }
 
 int at_engine_output(struct at_engine *at, void *buf, size_t cap, int timeout_ms)
 {
-    struct timespec ts;
+    uint64_t deadline = timeout_ms < 0 ? MONO_FOREVER
+                                       : mono_now_ms() + (uint64_t)timeout_ms;
     size_t n;
 
-    clock_gettime(CLOCK_REALTIME, &ts);
-    ts.tv_sec += timeout_ms / 1000;
-    ts.tv_nsec += (long)(timeout_ms % 1000) * 1000000L;
-    if (ts.tv_nsec >= 1000000000L) {
-        ts.tv_sec++;
-        ts.tv_nsec -= 1000000000L;
-    }
     pthread_mutex_lock(&at->out_lock);
     while (!at->out_len && !at->out_shutdown)
-        if (pthread_cond_timedwait(&at->out_cond, &at->out_lock, &ts) == ETIMEDOUT)
+        if (mono_cond_wait_until(&at->out_cond, &at->out_lock, deadline) ==
+            ETIMEDOUT)
             break;
     if (at->out_shutdown) {
         pthread_mutex_unlock(&at->out_lock);
@@ -1800,33 +1806,45 @@ static void resync(struct at_engine *at)
     at->synced = true;
 }
 
-void at_engine_tick(struct at_engine *at, uint64_t now_ms)
+uint64_t at_engine_tick(struct at_engine *at, uint64_t now_ms)
 {
+    struct at_modem_view v;
+    bool ringing = false;
+    uint64_t next = UINT64_MAX;
+
     at->now = now_ms;
     if (!at->synced)
         resync(at);
     if (at->mode == M_DEFERRED)
         complete_deferred(at);
     process_input(at);
-    if (at->now >= at->next_poll) {
-        struct at_modem_view v;
-        bool ringing = false;
-
-        at->next_poll = at->now + POLL_PERIOD_MS;
-        view(at, &v);
-        poll_registration(at, &v);
-        for (int i = 0; i < CALLS_MAX; i++)
-            ringing |= at->calls[i].used && at->calls[i].state == 4;
-        {
-            struct at_call c[CALLS_MAX];
-            uint32_t gen;
-            size_t n = at->ops->voice_list(at->user, c, CALLS_MAX, &gen);
-            (void)n;
-            if (gen != at->voice_gen || (ringing && at->now >= at->next_ring))
-                poll_calls(at, false);
-        }
+    /* Unsolicited result codes: evaluated on every tick, which runs on
+     * every change (the EP0 loop is woken by them), so they leave at once,
+     * in the order seen, and only between responses (flush_urcs). */
+    view(at, &v);
+    poll_registration(at, &v);
+    for (int i = 0; i < CALLS_MAX; i++)
+        ringing |= at->calls[i].used && at->calls[i].state == 4;
+    {
+        struct at_call c[CALLS_MAX];
+        uint32_t gen;
+        size_t n = at->ops->voice_list(at->user, c, CALLS_MAX, &gen);
+        (void)n;
+        if (gen != at->voice_gen || (ringing && at->now >= at->next_ring))
+            poll_calls(at, false);
     }
     flush_urcs(at);
+
+    /* When to run again without any wake-up: the deferred command's
+     * deadline, the next RING. */
+    if (at->mode == M_DEFERRED)
+        next = at->deadline;
+    ringing = false;
+    for (int i = 0; i < CALLS_MAX; i++)
+        ringing |= at->calls[i].used && at->calls[i].state == 4;
+    if (ringing && at->next_ring < next)
+        next = at->next_ring;
+    return next;
 }
 
 void at_engine_reset(struct at_engine *at)
@@ -1875,7 +1893,12 @@ struct at_engine *at_engine_create(const struct at_ops *ops, void *user,
         at->cfg = *cfg;
     pthread_mutex_init(&at->in_lock, NULL);
     pthread_mutex_init(&at->out_lock, NULL);
-    pthread_cond_init(&at->out_cond, NULL);
+    if (mono_cond_init(&at->out_cond) != 0) {
+        pthread_mutex_destroy(&at->in_lock);
+        pthread_mutex_destroy(&at->out_lock);
+        free(at);
+        return NULL;
+    }
     at->dtr = -1;
     set_defaults(at);
     init_contexts(at);

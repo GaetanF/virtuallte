@@ -376,6 +376,19 @@ int ue_instance_config_load_file(struct ue_instance_config *cfg, const char *pat
                 fclose(f);
                 return -1;
             }
+        } else if (!strcasecmp(section, "debug")) {
+            if (!strcasecmp(key, "backstop_ms")) {
+                char *end;
+                unsigned long v;
+
+                errno = 0;
+                v = strtoul(value, &end, 10);
+                if (*value == '\0' || *end != '\0' || errno || v > 60000) {
+                    fclose(f);      /* 0 (disabled) .. 60000 ms */
+                    return -1;
+                }
+                cfg->debug.backstop_ms = (unsigned)v;
+            }
         } else if (!strcasecmp(section, "logging")) {
             if (!strcasecmp(key, "level"))
                 snprintf(cfg->logging.level, sizeof(cfg->logging.level), "%s", value);
@@ -438,6 +451,7 @@ int ue_instance_config_set_defaults(struct ue_instance_config *cfg)
     /* Capture is opt-in: opening a file on every start would surprise users. */
     cfg->pcap.enabled = false;
     cfg->pcap.path[0] = '\0';
+    cfg->debug.backstop_ms = 1000;
 
     cfg->use_real_backend = false;
 
