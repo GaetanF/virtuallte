@@ -40,8 +40,8 @@ static enum ep0_result setup(struct usb_dev *d, const struct usb_setup *s,
 
 static void set_interface(struct usb_dev *d, uint8_t intf, uint8_t alt, void *user)
 {
-    (void)d; (void)user;
-    uac_set_interface(intf, alt);
+    (void)user;
+    uac_set_interface(d, intf, alt);
 }
 
 static void configured(struct usb_dev *d, bool on, void *user)

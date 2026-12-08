@@ -2217,9 +2217,8 @@ static void core_usb_configured(struct usb_dev *dev, bool configured, void *user
 static void core_usb_set_interface(struct usb_dev *dev, uint8_t intf, uint8_t alt,
                                    void *user)
 {
-    (void)dev;
     (void)user;
-    uac_set_interface(intf, alt);
+    uac_set_interface(dev, intf, alt);
 }
 
 static uint64_t core_usb_tick(struct usb_dev *dev, unsigned why, void *user)

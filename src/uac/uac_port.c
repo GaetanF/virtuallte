@@ -17,17 +17,54 @@
 /* Streaming alternate settings, written on the EP0 thread. */
 static atomic_bool g_play_on, g_capture_on;
 
-void uac_set_interface(uint8_t intf, uint8_t alt)
+/*
+ * Stop, then (alt 1) start a stream, in this order:
+ *  - the worker is gated off first, so that it stops producing;
+ *  - the PCM ring of the old stream is emptied;
+ *  - the endpoint is flushed: the packets queued for the host (capture) or
+ *    buffered from it (playback) are dropped, a write waiting for room is
+ *    released, and the handle changes, so that a packet the worker was
+ *    making from the old stream is refused when it writes it, however late;
+ *  - only then is the worker let on to the new stream, with the new handle.
+ * Raw Gadget has no flush (ENOTSUP, ignored), but it does not serve the
+ * audio function either: it has no isochronous transfers.
+ */
+static void stream_switch(struct usb_dev *dev, atomic_bool *on, uint8_t ep,
+                          enum usb_pcm_dir dir, bool start)
+{
+    atomic_store(on, false);
+    usb_pcm_set_streaming(dir, start);
+    if (usb_dev_ep_flush(dev, ep) < 0 && errno != ENOTSUP)
+        LOG_WRN(CORE, "USB audio ep 0x%02x flush failed errno=%d", ep, errno);
+    atomic_store(on, start);
+}
+
+void uac_set_interface(struct usb_dev *dev, uint8_t intf, uint8_t alt)
 {
     if (intf == USB_INTF_AUDIO_OUT) {
-        atomic_store(&g_play_on, alt == 1);
-        usb_pcm_set_streaming(USB_PCM_HOST_PLAY, alt == 1);
+        stream_switch(dev, &g_play_on, USB_EP_AUDIO_OUT, USB_PCM_HOST_PLAY,
+                      alt == 1);
         LOG_DBG(CORE, "USB audio playback %s", alt == 1 ? "started" : "stopped");
     } else if (intf == USB_INTF_AUDIO_IN) {
-        atomic_store(&g_capture_on, alt == 1);
-        usb_pcm_set_streaming(USB_PCM_HOST_CAPTURE, alt == 1);
+        stream_switch(dev, &g_capture_on, USB_EP_AUDIO_IN,
+                      USB_PCM_HOST_CAPTURE, alt == 1);
         LOG_DBG(CORE, "USB audio capture %s", alt == 1 ? "started" : "stopped");
     }
+}
+
+/* A transfer failed: ECANCELED (flush) and ESHUTDOWN with a handle the
+ * flush replaced are the end of a stream, not an error, and the new stream
+ * starts at once. */
+static void transfer_failed(struct usb_dev *dev, uint8_t addr, int ep,
+                            unsigned *backoff, const char *what)
+{
+    int err = errno;
+
+    if (err == ECANCELED || (err == ESHUTDOWN && usb_dev_ep(dev, addr) != ep))
+        return;
+    if (err != EINTR && err != ESHUTDOWN && err != EAGAIN)
+        LOG_DBG(CORE, "USB audio %s errno=%d", what, err);
+    usb_dev_backoff(dev, backoff);
 }
 
 void uac_reset(void)
@@ -78,9 +115,7 @@ void *uac_out_worker(struct usb_worker *worker)
         }
         n = usb_dev_ep_read(dev, ep, pkt, sizeof(pkt));
         if (n < 0) {
-            if (errno != EINTR && errno != ESHUTDOWN && errno != EAGAIN)
-                LOG_DBG(CORE, "USB audio read errno=%d", errno);
-            usb_dev_backoff(dev, &backoff);
+            transfer_failed(dev, USB_EP_AUDIO_OUT, ep, &backoff, "read");
             continue;
         }
         backoff = 0;
@@ -91,12 +126,13 @@ void *uac_out_worker(struct usb_worker *worker)
 
 /* Host capture: one 1 ms packet at a time, queued ahead (USB_IO_ASYNC) so
  * the host's frame clock paces the stream; silence when no call is routed,
- * so a capture never stalls. */
+ * so a capture never stalls. Each packet is made after the handle it is
+ * written with is taken: if the stream changes in between, the flush has
+ * replaced the handle and the write is refused (see stream_switch). */
 void *uac_in_worker(struct usb_worker *worker)
 {
     struct usb_dev *dev = worker->arg;
     int16_t pkt[USB_AUDIO_PKT_SAMPLES];
-    bool have = false;
     unsigned backoff = 0;
 
     vlte_thread_set_name("vlte-uac-in");
@@ -105,30 +141,19 @@ void *uac_in_worker(struct usb_worker *worker)
         int ep = usb_dev_ep(dev, USB_EP_AUDIO_IN);
 
         if (ep < 0 || !atomic_load(&g_capture_on)) {
-            have = false;
             usb_dev_wait_until(dev, capture_ready, worker);
             continue;
         }
-        if (!have) {
-            usb_pcm_host_read(pkt, USB_AUDIO_PKT_SAMPLES);
-            have = true;
-        }
+        usb_pcm_host_read(pkt, USB_AUDIO_PKT_SAMPLES);
         /* Queue full: wait for the host to take a packet (USB_IO_WAIT),
          * so each packet is queued the moment there is room. Alternate
-         * setting 0 does not release this wait (the endpoint stays
-         * enabled): the packet in hand joins the ones already queued and
-         * goes out when the host streams again; stop, detach and disable
-         * release it. */
+         * setting changes (flush), stop, detach and disable release it;
+         * the packet is then dropped. */
         if (usb_dev_ep_write(dev, ep, pkt, PKT_BYTES,
-                             USB_IO_ASYNC | USB_IO_WAIT) == PKT_BYTES) {
-            have = false;
+                             USB_IO_ASYNC | USB_IO_WAIT) == PKT_BYTES)
             backoff = 0;
-        } else {
-            if (errno != EINTR && errno != ESHUTDOWN)
-                LOG_DBG(CORE, "USB audio write errno=%d", errno);
-            have = false;
-            usb_dev_backoff(dev, &backoff);
-        }
+        else
+            transfer_failed(dev, USB_EP_AUDIO_IN, ep, &backoff, "write");
     }
     return NULL;
 }
