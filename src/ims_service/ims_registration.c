@@ -8,6 +8,7 @@
 #include <sys/random.h>
 
 #include "../common/log.h"
+#include "../common/secure_zero.h"
 #include "../ue_engine/ue_nas_security.h"
 #include "ims_digest.h"
 
@@ -107,31 +108,49 @@ static int b64_decode(const char *in, uint8_t *out, size_t cap)
 /*
  * IMS AKA (RFC 3310, TS 33.203): nonce = base64(RAND || AUTN [|| server data]),
  * AUTN = SQN^AK || AMF || MAC-A. The digest password is RES.
+ *
+ * K, OPc and the Milenage outputs are wiped before every return. The crypto
+ * diagnostic reads them in place, before the wipe: nothing is copied for it.
  */
 static int aka_res(const struct ims_reg_identity *id, const char *nonce,
                    uint8_t res[8])
 {
     uint8_t raw[128], k[16], opc[16], sqn[6], amf[2];
     struct ue_milenage_result r;
-    int len, i;
+    int len, i, rc = -1;
 
+    memset(&r, 0, sizeof(r));
     len = b64_decode(nonce, raw, sizeof(raw));
     if (len < 32)
-        return -1;
+        goto out;
+    LOG_CRYPTO("IMS-AKA challenge", "TS 33.203 6.1.1; RFC 3310 3.2",
+               "nonce=base64(RAND||AUTN%s) RAND=%s AUTN=%s",
+               len > 32 ? "||server data" : "",
+               LOG_HEX(raw, 16), LOG_HEX(raw + 16, 16));
     if (parse_hex(id->k, k, 16) || parse_hex(id->opc, opc, 16))
-        return -1;
+        goto out;
     memcpy(amf, raw + 16 + 6, 2);           /* AMF as sent in AUTN */
     memset(sqn, 0, sizeof(sqn));
     if (ue_milenage_compute(opc, k, raw, sqn, amf, &r) < 0)
-        return -1;
+        goto out;
     for (i = 0; i < 6; i++)
         sqn[i] = raw[16 + i] ^ r.ak[i];
     if (ue_milenage_compute(opc, k, raw, sqn, amf, &r) < 0)
-        return -1;
-    if (memcmp(r.mac_a, raw + 16 + 8, 8) != 0)
-        return -2;                          /* network not authenticated */
+        goto out;
+    /* Logged before the MAC check: a MAC failure is when it is needed. */
+    if (log_crypto_enabled())
+        ue_milenage_log_crypto(k, opc, id->opc_from_op, raw, raw + 16, amf, &r);
+    if (memcmp(r.mac_a, raw + 16 + 8, 8) != 0) {
+        rc = -2;                            /* network not authenticated */
+        goto out;
+    }
     memcpy(res, r.res, 8);
-    return 0;
+    rc = 0;
+out:
+    secure_zero(k, sizeof(k));
+    secure_zero(opc, sizeof(opc));
+    secure_zero(&r, sizeof(r));
+    return rc;
 }
 
 static uint64_t backoff_ms(unsigned failures)
@@ -396,6 +415,7 @@ void ims_reg_identity_from_config(struct ims_reg_identity *id,
     snprintf(id->contact_user, sizeof(id->contact_user), "%s", cfg->sim.imsi);
     snprintf(id->k, sizeof(id->k), "%s", cfg->sim.key);
     snprintf(id->opc, sizeof(id->opc), "%s", cfg->sim.opc);
+    id->opc_from_op = cfg->sim.opc_source == UE_SIM_OPC_FROM_OP;
     id->mmtel = cfg->voice.enabled;
 }
 
@@ -513,6 +533,12 @@ static int build_authorization(struct ims_registration *reg, char *out,
                                 c->qop_auth ? cnonce : NULL,
                                 c->qop_auth ? "auth" : NULL) < 0)
         return -1;
+    LOG_CRYPTO("IMS digest response", "RFC 2617 3.2.2.1",
+               "MD5(HA1:nonce%s:HA2(REGISTER:%s)) nonce=%s nc=%s cnonce=%s"
+               " qop=%s -> response=%s",
+               c->qop_auth ? ":nc:cnonce:qop" : "", uri, c->nonce,
+               c->qop_auth ? nc : "-", c->qop_auth ? cnonce : "-",
+               c->qop_auth ? "auth" : "-", response);
     if (c->qop_auth)
         snprintf(qop_part, sizeof(qop_part),
                  ", qop=auth, nc=%s, cnonce=\"%s\"", nc, cnonce);

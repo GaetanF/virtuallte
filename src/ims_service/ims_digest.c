@@ -5,6 +5,8 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "../common/log.h"
+
 struct md5_ctx {
     uint32_t a, b, c, d;
     uint64_t len;
@@ -178,6 +180,10 @@ int ims_digest_md5_response(char out_hex[33],
     md5_update(&ctx, password, password_len);
     md5_final(&ctx, d);
     hex16(d, ha1);
+    LOG_CRYPTO("IMS digest HA1", "RFC 3310 3.3; RFC 2617 3.2.2.2",
+               "MD5(username:realm:password) username=%s realm=%s"
+               " password(RES)=%s -> HA1=%s",
+               username, realm, LOG_HEX(password, password_len), ha1);
 
     md5_init(&ctx);
     md5_update_str(&ctx, method); md5_update(&ctx, &colon, 1);
