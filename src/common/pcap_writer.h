@@ -15,7 +15,13 @@
  * The writer is safe to call from the IMS worker thread and the RLS receive
  * thread concurrently; a mutex serialises record writes. A NULL writer is
  * accepted everywhere, so call sites do not need to branch on "capture off".
+ *
+ * A record is the packet exactly as it crossed the observation point (bytes,
+ * headers and checksums untouched), sensitive content included: the file is
+ * created PCAP_FILE_MODE whatever the umask.
  */
+
+#define PCAP_FILE_MODE 0640
 
 struct pcap_writer;
 

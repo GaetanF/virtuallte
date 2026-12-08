@@ -124,6 +124,7 @@ struct ims_service {
     /* --- shared, protected by lock --- */
     bool running;
     bool registered;
+    unsigned aka_keys_anomalies;  /* 401s that carried CK/IK */
     int init_rc;
     bool init_done;
     struct ims_pdu_state pdu;

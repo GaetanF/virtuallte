@@ -117,6 +117,16 @@ static void on_register_response(void *ud, int status,
     if (rsp) {
         r.expires = ims_sip_msg_expires(rsp, 0);
         r.has_challenge = ims_sip_msg_challenge(rsp, &r.challenge) == 0;
+        if (r.challenge.aka_keys_present) {
+            /* Observable, never hidden; the values stay in the TRACE dump of
+             * the message, not in this line. */
+            LOG_WRN(IMS, "IMS conformance: the P-CSCF left CK/IK in the %d "
+                    "challenge (TS 33.203 7.1); ignored, keys computed locally",
+                    status);
+            pthread_mutex_lock(&svc->lock);
+            svc->aka_keys_anomalies++;
+            pthread_mutex_unlock(&svc->lock);
+        }
         r.n_service_routes = ims_sip_msg_name_addrs(rsp, "Service-Route",
                                                     r.service_routes,
                                                     IMS_REG_MAX_ROUTES);
@@ -745,6 +755,18 @@ bool ims_service_registered(struct ims_service *svc)
     r = svc->registered;
     pthread_mutex_unlock(&svc->lock);
     return r;
+}
+
+unsigned ims_service_aka_keys_anomalies(struct ims_service *svc)
+{
+    unsigned n;
+
+    if (!svc)
+        return 0;
+    pthread_mutex_lock(&svc->lock);
+    n = svc->aka_keys_anomalies;
+    pthread_mutex_unlock(&svc->lock);
+    return n;
 }
 
 void ims_service_set_pdu_active(struct ims_service *svc,

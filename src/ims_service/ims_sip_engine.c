@@ -985,10 +985,19 @@ int ims_sip_msg_challenge(const struct ims_sip_msg *m,
     const pjsip_digest_challenge *d;
     static const pj_str_t digest = {"Digest", 6};
     static const pj_str_t auth = {"auth", 4};
+    static const pj_str_t ck = {"ck", 2}, ik = {"ik", 2};
 
     if (!m || !m->msg || !out)
         return -1;
     memset(out, 0, sizeof(*out));
+    for (h = pjsip_msg_find_hdr(m->msg, PJSIP_H_WWW_AUTHENTICATE, NULL); h;
+         h = pjsip_msg_find_hdr(m->msg, PJSIP_H_WWW_AUTHENTICATE, h->next)) {
+        const pjsip_param *p = &h->challenge.digest.other_param;
+
+        if (pj_stricmp(&h->scheme, &digest) == 0 &&
+            (pjsip_param_find(p, &ck) || pjsip_param_find(p, &ik)))
+            out->aka_keys_present = true;
+    }
     for (h = pjsip_msg_find_hdr(m->msg, PJSIP_H_WWW_AUTHENTICATE, NULL); h;
          h = pjsip_msg_find_hdr(m->msg, PJSIP_H_WWW_AUTHENTICATE, h->next)) {
         if (pj_stricmp(&h->scheme, &digest) == 0)

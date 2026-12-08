@@ -162,6 +162,10 @@ struct ims_sip_challenge {
     char opaque[128];
     bool qop_auth;
     bool stale;
+    /* A ck= or ik= parameter in a WWW-Authenticate header: the P-CSCF did not
+     * remove CK/IK (TS 33.203 §7.1). Only the presence is recorded: the UE
+     * computes its own keys and never reads these. */
+    bool aka_keys_present;
 };
 /* First Digest WWW-Authenticate challenge. Returns 0 when found. */
 int ims_sip_msg_challenge(const struct ims_sip_msg *m,
