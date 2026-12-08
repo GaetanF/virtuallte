@@ -13,6 +13,11 @@
  * the AES-GCM facade; the anti-replay window (RFC 4303 3.4.3), moved only by
  * an authentic packet; the trailer, inner packet and port checks; the
  * refusals, each leaving no plaintext in out; and the crypto lines.
+ *
+ * HMAC + AES-CBC (lab-compat): the layout (random IV, RFC 3602; ICV the
+ * HMAC-SHA-256-128 of RFC 4868 or HMAC-SHA-1-96 of RFC 2404 over SPI..C),
+ * the ICV checked before any decryption, the minimum lengths, RNG and
+ * backend failures, and the body builder against RFC 3602 4 cases #5 and #6.
  */
 #include <assert.h>
 #include <fcntl.h>
@@ -25,6 +30,7 @@
 #include "../src/common/vlte_crypto.h"
 #include "../src/ims_service/ims_esp.h"
 #include "../src/ims_service/ims_ip.h"
+#include "../src/ims_service/ims_secagree.h"
 
 #define V_CK_IM        "b40ba9a3c58b2a05bbf0d987b21bf8cb"
 #define V_IK_IM        "f769bcd751044604127672711c6d3441"
@@ -198,13 +204,25 @@ static void test_install_args(void)
     p = params_1(); p.port_ps = p.port_pc;     expect_refused(&p, 1000, IMS_ESP_E_ARG);
     p = params_1(); p.lifetime_ms = 0;         expect_refused(&p, 1000, IMS_ESP_E_ARG);
     p = params_1(); p.lifetime_ms = UINT64_MAX; expect_refused(&p, 1000, IMS_ESP_E_ARG);
-    /* Only aes-gcm-us for now: the CBC suites and unknown values are refused. */
-    p = params_1(); p.suite = IMS_ESP_SUITE_HMAC_SHA256_AES_CBC;
-    expect_refused(&p, 1000, IMS_ESP_E_ARG);
-    p = params_1(); p.suite = IMS_ESP_SUITE_HMAC_SHA1_AES_CBC;
-    expect_refused(&p, 1000, IMS_ESP_E_ARG);
+    /* An unknown suite is a caller error, not a key derivation failure. */
     p = params_1(); p.suite = (enum ims_esp_suite)99;
     expect_refused(&p, 1000, IMS_ESP_E_ARG);
+    p = params_1(); p.suite = (enum ims_esp_suite)0;
+    expect_refused(&p, 1000, IMS_ESP_E_ARG);
+
+    /* The two CBC suites install (the lab-compat policy selects them). */
+    for (int s = IMS_ESP_SUITE_HMAC_SHA256_AES_CBC; s <= IMS_ESP_SUITE_HMAC_SHA1_AES_CBC; s++) {
+        ims_esp_init(&e, NULL);
+        p = params_1();
+        p.suite = (enum ims_esp_suite)s;
+        assert(ims_esp_install(&e, &p, 1000) == IMS_ESP_OK);
+        assert(e.active && e.keys.suite == (enum ims_esp_suite)s);
+        assert(e.keys.ik_len == (s == IMS_ESP_SUITE_HMAC_SHA256_AES_CBC ? 32u : 20u));
+        for (int i = 0; i < IMS_ESP_NSLOT; i++)
+            assert(all_zero(e.sa[i].salt, 4));
+        wipe_params(&p);
+        ims_esp_destroy(&e);
+    }
 
     ims_esp_init(&e, NULL);
     p = params_1();
@@ -1651,6 +1669,603 @@ static void test_decap_args(void)
     ims_esp_destroy(&e);
 }
 
+/* --- HMAC + AES-CBC suites (lab-compat) ---------------------------------- */
+
+/* IK_ESP of HMAC-SHA2-256-128: KDF(0x5A) of tests/ims_ipsec_kdf_test.c. */
+#define V_IK_ESP_SHA256 "9e98fd635ce304d820de064bea152b645b2fa171ba99416e3a3e90f5f9687c9e"
+/* IK_ESP of HMAC-SHA-1-96: IK_IM || 0^32. */
+#define V_IK_ESP_SHA1   V_IK_IM "00000000"
+#define V_IV_1          "000102030405060708090a0b0c0d0e0f"
+#define V_IV_2          "101112131415161718191a1b1c1d1e1f"
+
+/* SIP over IPv4: 36 bytes of UDP, padding 10 for (36 + 2) aligned to 16. */
+#define CBC_CT_LEN      48u
+
+/* A counting random source: call k fills bytes 16k, 16k + 1, ... (so the
+ * first IV is 00 01 .. 0f); fails while fail > 0. */
+struct test_rng { unsigned calls; uint8_t next; int fail; };
+
+static int test_random(void *user, uint8_t *buf, size_t n)
+{
+    struct test_rng *r = user;
+
+    if (r->fail > 0) {
+        r->fail--;
+        memset(buf, 0x77, n);                   /* a failing source may scribble */
+        return -1;
+    }
+    for (size_t i = 0; i < n; i++)
+        buf[i] = r->next++;
+    r->calls++;
+    return 0;
+}
+
+static size_t cbc_icv_len(enum ims_esp_suite s)
+{
+    return s == IMS_ESP_SUITE_HMAC_SHA256_AES_CBC ? 16 : 12;
+}
+
+static void install_cbc(struct ims_esp *e, enum ims_esp_suite s, struct test_rng *rng)
+{
+    struct ims_esp_set_params p = params_1();
+    struct ims_esp_ops ops = { test_random, rng };
+
+    p.suite = s;
+    ims_esp_init(e, &ops);
+    assert(ims_esp_install(e, &p, 1000) == IMS_ESP_OK);
+    wipe_params(&p);
+}
+
+/* The full HMAC of data[0..n) under the IK_ESP of suite s, in mac (32). */
+static void ref_hmac(enum ims_esp_suite s, const uint8_t *data, size_t n, uint8_t mac[32])
+{
+    uint8_t key[32];
+    struct vlte_iov iov = { data, n };
+
+    if (s == IMS_ESP_SUITE_HMAC_SHA256_AES_CBC) {
+        unhex(V_IK_ESP_SHA256, key, 32);
+        assert(vlte_crypto_hmac_sha256(key, 32, &iov, 1, mac) == 0);
+    } else {
+        unhex(V_IK_ESP_SHA1, key, 20);
+        assert(vlte_crypto_hmac_sha1(key, 20, &iov, 1, mac) == 0);
+    }
+}
+
+/* The CBC plaintext: payload | 01 02 .. | pad length | nh, (len + 2)
+ * aligned to 16 (RFC 3602 2.4, RFC 4303 2.4). */
+static size_t cbc_pt(const uint8_t *payload, size_t len, uint8_t nh, uint8_t *pt)
+{
+    size_t pad = (16 - (len + 2) % 16) % 16;
+
+    memcpy(pt, payload, len);
+    for (size_t i = 0; i < pad; i++)
+        pt[len + i] = (uint8_t)(i + 1);
+    pt[len + pad] = (uint8_t)pad;
+    pt[len + pad + 1] = nh;
+    return len + pad + 2;
+}
+
+/*
+ * The P-CSCF side, straight on the crypto facade: hdr_src[0..hlen) with
+ * protocol / next header 50 and the new length, then SPI | Seq | IV |
+ * AES-CBC(CK, IV, pt) | ICV = HMAC(IK_ESP, SPI..ciphertext) truncated.
+ * flip_ct flips one ciphertext bit after the ICV is computed; flip_icv flips
+ * the ICV's last byte.
+ */
+static size_t peer_cbc_seal(enum ims_esp_suite s, const uint8_t *hdr_src, size_t hlen,
+                            uint32_t spi, uint32_t seq, const char *iv_hex,
+                            const uint8_t *pt, size_t pt_len, int flip_ct, int flip_icv,
+                            uint8_t *out)
+{
+    uint8_t *esp = out + hlen, mac[32];
+    size_t icv = cbc_icv_len(s), esp_len = 8 + 16 + pt_len + icv, total = hlen + esp_len;
+
+    assert(pt_len % 16 == 0 && pt_len > 0);
+    memcpy(out, hdr_src, hlen);
+    if ((out[0] >> 4) == 4) {
+        out[9] = 50;
+        put16(out + 2, (uint16_t)total);
+        v4_fix_csum(out);
+    } else {
+        out[6] = 50;
+        put16(out + 4, (uint16_t)esp_len);
+    }
+    esp[0] = (uint8_t)(spi >> 24); esp[1] = (uint8_t)(spi >> 16);
+    esp[2] = (uint8_t)(spi >> 8); esp[3] = (uint8_t)spi;
+    esp[4] = (uint8_t)(seq >> 24); esp[5] = (uint8_t)(seq >> 16);
+    esp[6] = (uint8_t)(seq >> 8); esp[7] = (uint8_t)seq;
+    unhex(iv_hex, esp + 8, 16);
+    assert(vlte_crypto_aes128_cbc_encrypt(ck_im, esp + 8, pt, pt_len, esp + 24) == 0);
+    ref_hmac(s, esp, 24 + pt_len, mac);
+    memcpy(esp + 24 + pt_len, mac, icv);
+    if (flip_ct)
+        esp[24 + 5] ^= 0x01;
+    if (flip_icv)
+        esp[24 + pt_len + icv - 1] ^= 0x80;
+    return total;
+}
+
+/* The ESP packet of an inner IP/UDP packet with a standard CBC trailer. */
+static size_t peer_cbc(enum ims_esp_suite s, const uint8_t *inner, size_t inner_len,
+                       uint32_t spi, uint32_t seq, uint8_t *out)
+{
+    uint8_t pt[2048];
+    size_t h = ip_hdr_len(inner), n;
+
+    assert(inner_len - h + 17 <= sizeof(pt));
+    n = cbc_pt(inner + h, inner_len - h, 17, pt);
+    return peer_cbc_seal(s, inner, h, spi, seq, V_IV_2, pt, n, 0, 0, out);
+}
+
+static size_t peer_cbc_sip(enum ims_esp_suite s, uint32_t seq, uint8_t *out)
+{
+    uint8_t in[128];
+    size_t n = inner_v4(in, sizeof(in), 6101, 5100, SIP_PAYLOAD, SIP_LEN);
+
+    return peer_cbc(s, in, n, SPI_PS_UC, seq, out);
+}
+
+/* Layout of one CBC packet sent on OUT_UC_PS: IV from ops.random, body equal
+ * to an independent AES-CBC, ICV equal to the truncated HMAC over SPI ||
+ * Seq || IV || C (RFC 4303 2, RFC 3602 3, RFC 4868 2.3 / RFC 2404 2). */
+static void check_cbc_layout(enum ims_esp_suite s)
+{
+    struct ims_esp e;
+    struct test_rng rng = { 0, 0, 0 };
+    uint8_t ip[128], out[256], iv[16], pt[128], ct[128], mac[32];
+    size_t ip_len, out_len = 0, icv = cbc_icv_len(s), n;
+    size_t esp_len = 8 + 16 + CBC_CT_LEN + icv;
+
+    install_cbc(&e, s, &rng);
+    ip_len = build_v4(ip, sizeof(ip), 5100, 6101, SIP_PAYLOAD, SIP_LEN);
+    assert(ims_esp_encap(&e, ip, ip_len, out, sizeof(out), &out_len, 2000) == IMS_ESP_OK);
+    assert(rng.calls == 1);
+    assert(out_len == 20 + 8 + 16 + CBC_CT_LEN + icv);
+    assert(out[0] == 0x45 && out[9] == 50 && be16(out + 2) == out_len && v4_csum_ok(out));
+    assert(memcmp(out + 12, ip + 12, 8) == 0);
+    assert_hex(out + 20, 4, "001e8482");                /* SPI 2000002 */
+    assert_hex(out + 24, 4, "00000001");                /* Seq */
+    assert_hex(out + 28, 16, V_IV_1);                   /* IV, from ops.random */
+
+    n = cbc_pt(ip + 20, UDP_LEN, 17, pt);
+    assert(n == CBC_CT_LEN);
+    assert_hex(pt + UDP_LEN, 12, "0102030405060708090a0a11");
+    unhex(V_IV_1, iv, 16);
+    assert(vlte_crypto_aes128_cbc_encrypt(ck_im, iv, pt, n, ct) == 0);
+    assert(memcmp(out + 44, ct, CBC_CT_LEN) == 0);
+
+    ref_hmac(s, out + 20, 8 + 16 + CBC_CT_LEN, mac);
+    assert(memcmp(out + 44 + CBC_CT_LEN, mac, icv) == 0);
+
+    assert(e.sa[IMS_ESP_OUT_UC_PS].seq == 1);
+    assert(e.sa[IMS_ESP_OUT_UC_PS].c.packets == 1);
+    assert(e.sa[IMS_ESP_OUT_UC_PS].c.bytes == esp_len);
+
+    /* The next packet: a fresh IV, never the previous one. */
+    assert(ims_esp_encap(&e, ip, ip_len, out, sizeof(out), &out_len, 2000) == IMS_ESP_OK);
+    assert(rng.calls == 2);
+    assert_hex(out + 24, 4, "00000002");
+    assert_hex(out + 28, 16, V_IV_2);
+    unhex(V_IV_2, iv, 16);
+    assert(vlte_crypto_aes128_cbc_encrypt(ck_im, iv, pt, n, ct) == 0);
+    assert(memcmp(out + 44, ct, CBC_CT_LEN) == 0);
+    ref_hmac(s, out + 20, 8 + 16 + CBC_CT_LEN, mac);
+    assert(memcmp(out + 44 + CBC_CT_LEN, mac, icv) == 0);
+    ims_esp_destroy(&e);
+}
+
+static void test_cbc_sha256_layout(void)
+{
+    check_cbc_layout(IMS_ESP_SUITE_HMAC_SHA256_AES_CBC);
+}
+
+static void test_cbc_sha1_layout(void)
+{
+    check_cbc_layout(IMS_ESP_SUITE_HMAC_SHA1_AES_CBC);
+}
+
+/* IPv6 and every padding length 0..15 (UDP payload lengths 6..21), each
+ * checked by an independent decryption. */
+static void test_cbc_encap_padding_lengths(void)
+{
+    struct ims_esp e;
+    struct test_rng rng = { 0, 0, 0 };
+    static const char PL[] = "ABCDEFGHIJKLMNOPQRSTU";
+    uint8_t ip[128], out[256], pt[128];
+    size_t ip_len, out_len;
+
+    install_cbc(&e, IMS_ESP_SUITE_HMAC_SHA256_AES_CBC, &rng);
+    for (size_t plen = 6; plen <= 21; plen++) {
+        size_t udp = 8 + plen, pad = (16 - (udp + 2) % 16) % 16, n = udp + pad + 2;
+
+        ip_len = build_v6(ip, sizeof(ip), 5100, 6101, PL, plen, 17);
+        out_len = 0;
+        assert(ims_esp_encap(&e, ip, ip_len, out, sizeof(out), &out_len, 2000) == IMS_ESP_OK);
+        assert(out_len == 40 + 8 + 16 + n + 16);
+        assert(out[6] == 50 && be16(out + 4) == out_len - 40);
+        assert(n % 16 == 0);
+        assert(vlte_crypto_aes128_cbc_decrypt(ck_im, out + 48, out + 64, n, pt) == 0);
+        assert(memcmp(pt, ip + 40, udp) == 0);
+        for (size_t i = 0; i < pad; i++)
+            assert(pt[udp + i] == i + 1);
+        assert(pt[udp + pad] == pad && pt[udp + pad + 1] == 17);
+    }
+    ims_esp_destroy(&e);
+}
+
+static void check_cbc_roundtrip(enum ims_esp_suite s)
+{
+    struct ims_esp e;
+    struct test_rng rng = { 0, 0, 0 };
+    uint8_t in[128], esp[256], out[256], pt[128];
+    size_t in_len, n, out_len = 0;
+    int calls;
+
+    install_cbc(&e, s, &rng);
+    in_len = inner_v4(in, sizeof(in), 6101, 5100, SIP_PAYLOAD, SIP_LEN);
+    n = cbc_pt(in + 20, in_len - 20, 17, pt);
+
+    /* A flipped ciphertext bit: refused on the ICV, never decrypted. */
+    calls = ims_esp_test_decrypt_calls;
+    memset(out, 0xA5, sizeof(out));
+    out_len = 12345;
+    assert(ims_esp_decap(&e, esp, peer_cbc_seal(s, in, 20, SPI_PS_UC, 1, V_IV_2, pt, n, 1, 0, esp),
+                         out, sizeof(out), &out_len, 2000) == IMS_ESP_E_ICV);
+    assert(out_len == 0 && ims_esp_test_decrypt_calls == calls);
+    assert(no_payload(out, sizeof(out)));
+    assert(e.sa[IMS_ESP_IN_PS_UC].c.icv_fail == 1);
+    assert(e.sa[IMS_ESP_IN_PS_UC].seq == 0 && e.sa[IMS_ESP_IN_PS_UC].replay_bitmap == 0);
+
+    /* The last ICV byte flipped: the whole truncated ICV is compared. */
+    assert(decap(&e, esp, peer_cbc_seal(s, in, 20, SPI_PS_UC, 1, V_IV_2, pt, n, 0, 1, esp),
+                 2000) == IMS_ESP_E_ICV);
+    assert(ims_esp_test_decrypt_calls == calls);
+    assert(e.sa[IMS_ESP_IN_PS_UC].c.icv_fail == 2);
+
+    /* A forged high sequence number does not move the window. */
+    assert(decap(&e, esp, peer_cbc_seal(s, in, 20, SPI_PS_UC, 1000, V_IV_2, pt, n, 1, 0, esp),
+                 2000) == IMS_ESP_E_ICV);
+    assert(e.sa[IMS_ESP_IN_PS_UC].seq == 0);
+
+    /* Valid: the inner packet back, decrypted once. */
+    n = peer_cbc(s, in, in_len, SPI_PS_UC, 1, esp);
+    assert(n == 20 + 8 + 16 + CBC_CT_LEN + cbc_icv_len(s));
+    assert(ims_esp_decap(&e, esp, n, out, sizeof(out), &out_len, 2000) == IMS_ESP_OK);
+    assert(ims_esp_test_decrypt_calls == calls + 1);
+    assert(out_len == in_len && memcmp(out, in, in_len) == 0 && v4_csum_ok(out));
+    assert(e.sa[IMS_ESP_IN_PS_UC].c.packets == 1);
+    assert(e.sa[IMS_ESP_IN_PS_UC].c.bytes == UDP_LEN);
+    assert(e.sa[IMS_ESP_IN_PS_UC].seq == 1 && e.sa[IMS_ESP_IN_PS_UC].replay_bitmap == 1);
+
+    /* Replayed: refused before the ICV, so before any decryption. */
+    assert(decap(&e, esp, n, 2000) == IMS_ESP_E_REPLAY);
+    assert(ims_esp_test_decrypt_calls == calls + 1);
+    assert(e.sa[IMS_ESP_IN_PS_UC].c.replay == 1);
+
+    /* The other inbound SA, over IPv6. */
+    in_len = inner_v6(in, sizeof(in), 6100, 5101, SIP_PAYLOAD, SIP_LEN);
+    n = peer_cbc(s, in, in_len, SPI_PC_US, 1, esp);
+    assert(ims_esp_decap(&e, esp, n, out, sizeof(out), &out_len, 2000) == IMS_ESP_OK);
+    assert(out_len == in_len && memcmp(out, in, in_len) == 0);
+    assert(e.sa[IMS_ESP_IN_PC_US].c.packets == 1);
+    ims_esp_destroy(&e);
+}
+
+static void test_cbc_roundtrip_and_icv_first(void)
+{
+    check_cbc_roundtrip(IMS_ESP_SUITE_HMAC_SHA256_AES_CBC);
+    check_cbc_roundtrip(IMS_ESP_SUITE_HMAC_SHA1_AES_CBC);
+}
+
+/* Authentic packets that fail a later check consume their sequence number,
+ * as with GCM (RFC 4303 3.4.3); each leaves no plaintext in out. */
+static void test_cbc_authentic_but_refused(void)
+{
+    const enum ims_esp_suite s = IMS_ESP_SUITE_HMAC_SHA1_AES_CBC;
+    struct ims_esp e;
+    struct test_rng rng = { 0, 0, 0 };
+    uint8_t in[128], esp[256], out[256], pt[128];
+    size_t in_len, n, l, out_len;
+
+    install_cbc(&e, s, &rng);
+#define EXPECT_WIPED(ip_len, want)                                               \
+    do {                                                                         \
+        l = (ip_len);                                                            \
+        memset(out, 0xA5, sizeof(out));                                          \
+        out_len = 12345;                                                         \
+        assert(ims_esp_decap(&e, esp, l, out, sizeof(out), &out_len, 2000) == (want)); \
+        assert(out_len == 0 && all_zero(out, l - 8 - 16 - 12));                  \
+        assert(no_payload(out, sizeof(out)));                                    \
+    } while (0)
+
+    in_len = inner_v4(in, sizeof(in), 6101, 5100, SIP_PAYLOAD, SIP_LEN);
+    n = cbc_pt(in + 20, in_len - 20, 17, pt);
+    pt[UDP_LEN + 4] = 9;                                /* padding 01 02 03 04 09 .. */
+    EXPECT_WIPED(peer_cbc_seal(s, in, 20, SPI_PS_UC, 1, V_IV_1, pt, n, 0, 0, esp), IMS_ESP_E_PAD);
+    assert(e.sa[IMS_ESP_IN_PS_UC].c.pad_err == 1);
+    assert(decap(&e, esp, l, 2000) == IMS_ESP_E_REPLAY);
+    n = cbc_pt(in + 20, in_len - 20, 17, pt);
+    pt[n - 2] = 47;                                     /* pad length beyond the data */
+    EXPECT_WIPED(peer_cbc_seal(s, in, 20, SPI_PS_UC, 2, V_IV_1, pt, n, 0, 0, esp), IMS_ESP_E_PAD);
+    n = cbc_pt(in + 20, in_len - 20, 6, pt);
+    EXPECT_WIPED(peer_cbc_seal(s, in, 20, SPI_PS_UC, 3, V_IV_1, pt, n, 0, 0, esp), IMS_ESP_E_NH);
+    assert(e.sa[IMS_ESP_IN_PS_UC].c.nh_err == 1);
+    in_len = inner_v4(in, sizeof(in), 6101, 5101, SIP_PAYLOAD, SIP_LEN);
+    EXPECT_WIPED(peer_cbc(s, in, in_len, SPI_PS_UC, 4, esp), IMS_ESP_E_PORTS);
+    assert(e.sa[IMS_ESP_IN_PS_UC].c.port_mismatch == 1);
+    in_len = inner_v4(in, sizeof(in), 6101, 5100, SIP_PAYLOAD, SIP_LEN);
+    put16(in + 24, UDP_LEN - 1);
+    EXPECT_WIPED(peer_cbc(s, in, in_len, SPI_PS_UC, 5, esp), IMS_ESP_E_MALFORMED);
+    assert(e.sa[IMS_ESP_IN_PS_UC].c.malformed == 1);
+#undef EXPECT_WIPED
+    for (uint32_t q = 1; q <= 5; q++) {
+        put16(in + 24, UDP_LEN);
+        assert(decap(&e, esp, peer_cbc(s, in, in_len, SPI_PS_UC, q, esp), 2000) ==
+               IMS_ESP_E_REPLAY);
+    }
+    assert(e.sa[IMS_ESP_IN_PS_UC].seq == 5 && e.sa[IMS_ESP_IN_PS_UC].c.packets == 0);
+    assert(decap(&e, esp, peer_cbc(s, in, in_len, SPI_PS_UC, 6, esp), 2000) == IMS_ESP_OK);
+    ims_esp_destroy(&e);
+}
+
+/* The minimum CBC packet (RFC 4303 2, RFC 3602 3): ESP header, IV, one
+ * block, ICV; the ciphertext a non-zero multiple of 16. Each buffer is
+ * exactly the packet's size so that ASan sees any read past it. */
+static void check_cbc_lengths(enum ims_esp_suite s)
+{
+    struct ims_esp e;
+    struct test_rng rng = { 0, 0, 0 };
+    size_t icv = cbc_icv_len(s), min = 20 + 8 + 16 + 16 + icv;
+    const size_t bad[] = { 20 + 8 + 16 + icv, min - 1, min + 1, min + 15, 20 + 8 + 16 + icv + 8 };
+    uint8_t in[64], pt[16], good[128], out[256];
+    size_t n, out_len;
+    uint64_t m = 0;
+
+    install_cbc(&e, s, &rng);
+    /* An empty UDP datagram: 8 bytes, padding 6, one block. */
+    n = inner_v4(in, sizeof(in), 6101, 5100, "", 0);
+    assert(cbc_pt(in + 20, 8, 17, pt) == 16);
+    n = peer_cbc_seal(s, in, 20, SPI_PS_UC, 1, V_IV_1, pt, 16, 0, 0, good);
+    assert(n == min);
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        uint8_t *ip = malloc(bad[i]);
+
+        assert(ip);
+        memset(ip, 0, bad[i]);
+        memcpy(ip, good, bad[i] < n ? bad[i] : n);
+        put16(ip + 2, (uint16_t)bad[i]);
+        v4_fix_csum(ip);
+        out_len = 12345;
+        assert(ims_esp_decap(&e, ip, bad[i], out, sizeof(out), &out_len, 2000) ==
+               IMS_ESP_E_MALFORMED);
+        assert(out_len == 0 && e.g.malformed == ++m);
+        free(ip);
+    }
+    assert(e.sa[IMS_ESP_IN_PS_UC].c.malformed == 0 && e.sa[IMS_ESP_IN_PS_UC].c.icv_fail == 0);
+
+    /* out must hold the outer packet minus ESP header, IV and ICV. */
+    assert(ims_esp_decap(&e, good, n, out, n - 24 - icv - 1, &out_len, 2000) ==
+           IMS_ESP_E_TOO_BIG);
+    assert(e.g.too_big == 1);
+    assert(ims_esp_decap(&e, good, n, out, n - 24 - icv, &out_len, 2000) == IMS_ESP_OK);
+    assert(out_len == 28 && memcmp(out, in, 28) == 0);
+    ims_esp_destroy(&e);
+}
+
+static void test_cbc_decap_lengths(void)
+{
+    check_cbc_lengths(IMS_ESP_SUITE_HMAC_SHA256_AES_CBC);
+    check_cbc_lengths(IMS_ESP_SUITE_HMAC_SHA1_AES_CBC);
+}
+
+/* RNG failure: E_RNG, nothing usable in out, no sequence number used; the
+ * next packet takes seq 1 with a fresh IV. */
+static void test_cbc_rng_failure(void)
+{
+    struct ims_esp e;
+    struct test_rng rng = { 0, 0, 1 };
+    uint8_t ip[128], out[256];
+    size_t ip_len, out_len = 12345, total = 20 + 8 + 16 + CBC_CT_LEN + 16;
+
+    install_cbc(&e, IMS_ESP_SUITE_HMAC_SHA256_AES_CBC, &rng);
+    ip_len = build_v4(ip, sizeof(ip), 5100, 6101, SIP_PAYLOAD, SIP_LEN);
+    memset(out, 0xA5, sizeof(out));
+    assert(ims_esp_encap(&e, ip, ip_len, out, sizeof(out), &out_len, 2000) == IMS_ESP_E_RNG);
+    assert(out_len == 0);
+    assert(e.g.rng_fail == 1 && e.g.crypto_fail == 0);
+    assert(e.sa[IMS_ESP_OUT_UC_PS].seq == 0 && e.sa[IMS_ESP_OUT_UC_PS].c.packets == 0);
+    assert(all_zero(out, total));                       /* the IV the source scribbled too */
+    for (size_t i = total; i < sizeof(out); i++)
+        assert(out[i] == 0xA5);
+
+    assert(ims_esp_encap(&e, ip, ip_len, out, sizeof(out), &out_len, 2000) == IMS_ESP_OK);
+    assert_hex(out + 24, 4, "00000001");
+    assert_hex(out + 28, 16, V_IV_1);
+    assert(e.g.rng_fail == 1);
+
+    /* GCM draws no random IV: a failing source does not matter there. */
+    {
+        struct ims_esp g;
+        struct test_rng bad = { 0, 0, 100 };
+        struct ims_esp_ops ops = { test_random, &bad };
+        struct ims_esp_set_params p = params_1();
+
+        ims_esp_init(&g, &ops);
+        assert(ims_esp_install(&g, &p, 1000) == IMS_ESP_OK);
+        assert(ims_esp_encap(&g, ip, ip_len, out, sizeof(out), &out_len, 2000) == IMS_ESP_OK);
+        assert(bad.fail == 100 && g.g.rng_fail == 0);
+        wipe_params(&p);
+        ims_esp_destroy(&g);
+    }
+    ims_esp_destroy(&e);
+}
+
+/* A backend failure of the cipher or the MAC: E_CRYPTO, g.crypto_fail, out
+ * wiped, no sequence number consumed and the window unchanged. */
+static void test_cbc_crypto_failures(void)
+{
+    struct ims_esp e;
+    struct test_rng rng = { 0, 0, 0 };
+    uint8_t ip[128], out[256], esp[256];
+    size_t ip_len, n, out_len = 12345, total = 20 + 8 + 16 + CBC_CT_LEN + 16;
+    int calls;
+
+    install_cbc(&e, IMS_ESP_SUITE_HMAC_SHA256_AES_CBC, &rng);
+    ip_len = build_v4(ip, sizeof(ip), 5100, 6101, SIP_PAYLOAD, SIP_LEN);
+
+    ims_esp_test_fail_seal = 1;                         /* AES-CBC encrypt */
+    memset(out, 0xA5, sizeof(out));
+    assert(ims_esp_encap(&e, ip, ip_len, out, sizeof(out), &out_len, 2000) == IMS_ESP_E_CRYPTO);
+    assert(ims_esp_test_fail_seal == 0 && out_len == 0 && e.g.crypto_fail == 1);
+    assert(all_zero(out, total) && out[total] == 0xA5);
+    ims_esp_test_fail_mac = 1;                          /* HMAC */
+    memset(out, 0xA5, sizeof(out));
+    assert(ims_esp_encap(&e, ip, ip_len, out, sizeof(out), &out_len, 2000) == IMS_ESP_E_CRYPTO);
+    assert(ims_esp_test_fail_mac == 0 && out_len == 0 && e.g.crypto_fail == 2);
+    assert(all_zero(out, total) && no_payload(out, sizeof(out)));
+    assert(e.sa[IMS_ESP_OUT_UC_PS].seq == 0 && e.sa[IMS_ESP_OUT_UC_PS].c.packets == 0);
+    assert(ims_esp_encap(&e, ip, ip_len, out, sizeof(out), &out_len, 2000) == IMS_ESP_OK);
+    assert_hex(out + 24, 4, "00000001");
+
+    /* Decap: the MAC fails before anything is decrypted. */
+    n = peer_cbc_sip(IMS_ESP_SUITE_HMAC_SHA256_AES_CBC, 1, esp);
+    calls = ims_esp_test_decrypt_calls;
+    ims_esp_test_fail_mac = 1;
+    assert(decap(&e, esp, n, 2000) == IMS_ESP_E_CRYPTO);
+    assert(ims_esp_test_fail_mac == 0 && e.g.crypto_fail == 3);
+    assert(ims_esp_test_decrypt_calls == calls);
+    assert(e.sa[IMS_ESP_IN_PS_UC].seq == 0 && e.sa[IMS_ESP_IN_PS_UC].c.icv_fail == 0);
+    /* The ICV verified, then the decryption fails: nothing released and,
+     * as for every E_CRYPTO, the window unchanged. */
+    ims_esp_test_fail_open = 1;
+    memset(out, 0xA5, sizeof(out));
+    out_len = 12345;
+    assert(ims_esp_decap(&e, esp, n, out, sizeof(out), &out_len, 2000) == IMS_ESP_E_CRYPTO);
+    assert(ims_esp_test_fail_open == 0 && e.g.crypto_fail == 4 && out_len == 0);
+    assert(all_zero(out, n - 40) && no_payload(out, sizeof(out)));
+    assert(e.sa[IMS_ESP_IN_PS_UC].seq == 0 && e.sa[IMS_ESP_IN_PS_UC].replay_bitmap == 0);
+    assert(decap(&e, esp, n, 2000) == IMS_ESP_OK);
+    assert(e.sa[IMS_ESP_IN_PS_UC].seq == 1);
+    ims_esp_destroy(&e);
+}
+
+/* Strips the blanks of an RFC hex dump. */
+static size_t unhex_sp(const char *h, uint8_t *b, size_t cap)
+{
+    char tight[512];
+    size_t n = 0;
+
+    for (; *h; h++)
+        if (*h != ' ') {
+            assert(n + 1 < sizeof(tight));
+            tight[n++] = *h;
+        }
+    tight[n] = '\0';
+    assert(n % 2 == 0 && n / 2 <= cap);
+    unhex(tight, b, n / 2);
+    return n / 2;
+}
+
+/*
+ * RFC 3602 4, cases #5 and #6: complete transport-mode ESP packets (ICMP,
+ * next header 01). Copied verbatim from the RFC text. The body builder gets
+ * each case's key, IV, data and next header; the padding, pad length and
+ * ciphertext it produces must be the case's own.
+ */
+static const struct rfc3602_case {
+    int num;
+    const char *key, *iv, *data, *padding, *pad_len, *next_header, *pre, *encrypted;
+} RFC3602[] = {
+    {
+        5,
+        /* Key */ "90d382b4 10eeba7a d938c46c ec1a82bf",
+        /* IV */ "e96e8c08 ab465763 fd098d45 dd3ff893",
+        /* Data (64 bytes) */
+        "08000ebd a70a0000 8e9c083d b95b0700 08090a0b 0c0d0e0f 10111213 14151617"
+        "18191a1b 1c1d1e1f 20212223 24252627 28292a2b 2c2d2e2f 30313233 34353637",
+        /* Padding */ "01020304 05060708 090a0b0c 0d0e",
+        /* Pad length */ "0e",
+        /* Next header: 01 (ICMP) */ "01",
+        /* Pre-encryption Data with padding, pad length and next header (80 bytes) */
+        "08000ebd a70a0000 8e9c083d b95b0700 08090a0b 0c0d0e0f 10111213 14151617"
+        "18191a1b 1c1d1e1f 20212223 24252627 28292a2b 2c2d2e2f 30313233 34353637"
+        "01020304 05060708 090a0b0c 0d0e0e01",
+        /* Encrypted Data (80 bytes) */
+        "f663c25d 325c18c6 a9453e19 4e120849 a4870b66 cc6b9965 330013b4 898dc856"
+        "a4699e52 3a55db08 0b59ec3a 8e4b7e52 775b07d1 db34ed9c 538ab50c 551b874a"
+        "a269add0 47ad2d59 13ac19b7 cfbad4a6",
+    },
+    {
+        6,
+        /* Key */ "90d382b4 10eeba7a d938c46c ec1a82bf",
+        /* IV */ "69d08df7 d203329d b093fc49 24e5bd80",
+        /* Data (28 bytes) */
+        "0800b5e8 a80a0500 a69c083d 0b660e00 77777777 77777777 77777777",
+        /* Padding */ "0102",
+        /* Pad length */ "02",
+        /* Next header: 01 (ICMP) */ "01",
+        /* Pre-encryption Data with padding, pad length and next header (32 bytes) */
+        "0800b5e8 a80a0500 a69c083d 0b660e00 77777777 77777777 77777777 01020201",
+        /* Encrypted Data (32 bytes) */
+        "f5199588 1ec4e0c4 488987ce 742e8109 689bb379 d2d750c0 d915dca3 46a89f75",
+    },
+};
+
+static void test_cbc_body_rfc3602_case(void)
+{
+    for (size_t c = 0; c < sizeof(RFC3602) / sizeof(RFC3602[0]); c++) {
+        const struct rfc3602_case *v = &RFC3602[c];
+        uint8_t key[16], iv[16], data[128], padding[16], pad_len, nh, pre[128], want[128];
+        uint8_t body[128], back[128];
+        size_t data_len, padding_len, pre_len, want_len, body_len = 0;
+
+        assert(unhex_sp(v->key, key, sizeof(key)) == 16);
+        assert(unhex_sp(v->iv, iv, sizeof(iv)) == 16);
+        data_len = unhex_sp(v->data, data, sizeof(data));
+        padding_len = unhex_sp(v->padding, padding, sizeof(padding));
+        assert(unhex_sp(v->pad_len, &pad_len, 1) == 1 && pad_len == padding_len);
+        assert(unhex_sp(v->next_header, &nh, 1) == 1);
+        pre_len = unhex_sp(v->pre, pre, sizeof(pre));
+        want_len = unhex_sp(v->encrypted, want, sizeof(want));
+        assert(pre_len == data_len + padding_len + 2 && want_len == pre_len);
+
+        assert(ims_esp_test_cbc_body(key, iv, data, data_len, nh, body, sizeof(body),
+                                     &body_len) == IMS_ESP_OK);
+        if (body_len != want_len || memcmp(body, want, want_len) != 0) {
+            fprintf(stderr, "RFC 3602 case #%d: ciphertext mismatch\n", v->num);
+            assert(0);
+        }
+        /* And the plaintext under it is the case's padded data. */
+        assert(vlte_crypto_aes128_cbc_decrypt(key, iv, body, body_len, back) == 0);
+        assert(memcmp(back, pre, pre_len) == 0);
+        assert(memcmp(back + data_len, padding, padding_len) == 0);
+
+        /* Too small an output: refused, nothing encrypted. */
+        assert(ims_esp_test_cbc_body(key, iv, data, data_len, nh, body, want_len - 1,
+                                     &body_len) == IMS_ESP_E_TOO_BIG);
+        assert(body_len == 0);
+    }
+}
+
+/* ims_esp does not enforce the policy: the security agreement does, and only
+ * lab-compat selects a CBC suite (ims_secagree.h). */
+static void test_cbc_suites_lab_compat_only(void)
+{
+    enum ims_sec_suite s = IMS_SEC_SUITE_AES_GCM_US;
+
+    assert(!ims_sec_policy_allows(IMS_SEC_POLICY_STANDARD, IMS_SEC_ALG_HMAC_SHA256_128,
+                                  IMS_SEC_EALG_AES_CBC, NULL));
+    assert(!ims_sec_policy_allows(IMS_SEC_POLICY_STANDARD, IMS_SEC_ALG_HMAC_SHA1_96,
+                                  IMS_SEC_EALG_AES_CBC, &s));
+    assert(s == IMS_SEC_SUITE_NONE);
+    assert(ims_sec_policy_allows(IMS_SEC_POLICY_LAB_COMPAT, IMS_SEC_ALG_HMAC_SHA256_128,
+                                 IMS_SEC_EALG_AES_CBC, &s));
+    assert(s == IMS_SEC_SUITE_HMAC_SHA256_AES_CBC);
+    assert(ims_sec_policy_allows(IMS_SEC_POLICY_LAB_COMPAT, IMS_SEC_ALG_HMAC_SHA1_96,
+                                 IMS_SEC_EALG_AES_CBC, &s));
+    assert(s == IMS_SEC_SUITE_HMAC_SHA1_AES_CBC);
+}
+
 /* --- logging ------------------------------------------------------------ */
 
 static const char LOG_PATH[] = "tests/.ims_esp_test.log";
@@ -1799,6 +2414,7 @@ static void test_log_diag_on(void)
      * nonce (which holds the salt) nor the key. */
     assert(count_lines(log, 1, "ESP encap", NULL) == 2);
     assert(count_lines(log, 1, "ESP encap", "RFC 4106") == 2);
+    assert(count_lines(log, 1, "ESP encap", "iv=0000000000000001 suite=aes-gcm-us") == 2);
     assert(count_lines(log, 1, "ESP encap",
                        "slot=OUT_UC_PS spi=2000002 seq=1 iv=0000000000000001") == 1);
     assert(count_lines(log, 1, "ESP encap",
@@ -1900,10 +2516,103 @@ static void test_decap_log_diag_on(void)
     assert(count_lines(log, 1, "ESP decap",
                        "slot=IN_PS_UC spi=1000001 seq=9 result=crypto") == 1);
     assert(count_lines(log, 1, NULL, NULL) == 7);
+    assert(count_lines(log, 1, "ESP decap", "suite=aes-gcm-us") == 7);
     assert(count_lines(log, 0, NULL, "decap") == 0);
     assert(!strstr(log, "REGISTER"));
     for (size_t i = 0; i < sizeof(SECRETS) / sizeof(SECRETS[0]); i++)
         assert(!strstr(log, SECRETS[i]));
+    free(log);
+}
+
+/* The CBC keys, as they would appear if logged. */
+static const char *const CBC_SECRETS[] = {
+    V_CK_IM, V_IK_IM, V_IK_ESP_SHA256, "9e98fd635ce3", "REGISTER",
+};
+
+/* A CBC set: an install, one packet out, then inbound: ok, icv, pad and
+ * crypto (four reach the ICV step), and a replay (does not). */
+static char *run_cbc_flow(void)
+{
+    const enum ims_esp_suite s = IMS_ESP_SUITE_HMAC_SHA256_AES_CBC;
+    struct ims_esp e;
+    struct test_rng rng = { 0, 0, 0 };
+    uint8_t ip[128], out[256], in[128], esp[256], pt[128];
+    size_t ip_len, out_len = 0, n;
+    int saved = capture_begin();
+
+    install_cbc(&e, s, &rng);
+    ip_len = build_v4(ip, sizeof(ip), 5100, 6101, SIP_PAYLOAD, SIP_LEN);
+    assert(ims_esp_encap(&e, ip, ip_len, out, sizeof(out), &out_len, 2000) == IMS_ESP_OK);
+    assert(decap(&e, esp, peer_cbc_sip(s, 1, esp), 2000) == IMS_ESP_OK);
+    assert(decap(&e, esp, peer_cbc_sip(s, 1, esp), 2000) == IMS_ESP_E_REPLAY);
+    ip_len = inner_v4(in, sizeof(in), 6101, 5100, SIP_PAYLOAD, SIP_LEN);
+    n = cbc_pt(in + 20, ip_len - 20, 17, pt);
+    assert(decap(&e, esp, peer_cbc_seal(s, in, 20, SPI_PS_UC, 7, V_IV_2, pt, n, 1, 0, esp),
+                 2000) == IMS_ESP_E_ICV);
+    pt[UDP_LEN] = 5;
+    assert(decap(&e, esp, peer_cbc_seal(s, in, 20, SPI_PS_UC, 2, V_IV_2, pt, n, 0, 0, esp),
+                 2000) == IMS_ESP_E_PAD);
+    ims_esp_test_fail_open = 1;
+    assert(decap(&e, esp, peer_cbc_sip(s, 9, esp), 2000) == IMS_ESP_E_CRYPTO);
+    ims_esp_destroy(&e);
+    return capture_end(saved);
+}
+
+static void test_cbc_log_diag_off(void)
+{
+    char *log;
+
+    assert(!log_crypto_enabled());
+    log_set_level(LOG_LVL_TRACE);
+    log_set_domain_level(LOG_DOM_ALL, LOG_LVL_TRACE);
+    log = run_cbc_flow();
+    log_set_level(LOG_LVL_INFO);
+    log_set_domain_level(LOG_DOM_ALL, LOG_LVL_INFO);
+
+    assert(count_lines(log, 1, NULL, NULL) == 0);
+    assert(count_lines(log, 0, NULL, "decap") == 0);
+    assert(count_lines(log, 0, NULL, "encap") == 0);
+    for (size_t i = 0; i < sizeof(CBC_SECRETS) / sizeof(CBC_SECRETS[0]); i++)
+        assert(!strstr(log, CBC_SECRETS[i]));
+    free(log);
+}
+
+static void test_cbc_log_diag_on(void)
+{
+    char *log;
+
+    log_crypto_set_enabled(true);
+    log = run_cbc_flow();
+    log_crypto_set_enabled(false);
+
+    /* The SA lines carry the suite; a CBC SA has no salt. */
+    assert(count_lines(log, 1, "ESP SA", "suite=hmac-sha2-256-128/aes-cbc salt=00000000") ==
+           IMS_ESP_NSLOT);
+    /* One encap line: the suite and the IV (public), RFC 3602 cited. */
+    assert(count_lines(log, 1, "ESP encap", NULL) == 1);
+    assert(count_lines(log, 1, "ESP encap", "RFC 3602") == 1);
+    assert(count_lines(log, 1, "ESP encap", "slot=OUT_UC_PS spi=2000002 seq=1 iv=" V_IV_1
+                       " suite=hmac-sha2-256-128/aes-cbc") == 1);
+    /* One decap line per attempt that reached the ICV step. */
+    assert(count_lines(log, 1, "ESP decap", NULL) == 4);
+    assert(count_lines(log, 1, "ESP decap", "RFC 4303") == 4);
+    assert(count_lines(log, 1, "ESP decap", "suite=hmac-sha2-256-128/aes-cbc") == 4);
+    assert(count_lines(log, 1, "ESP decap", "slot=IN_PS_UC spi=1000001 seq=1 result=ok") == 1);
+    assert(count_lines(log, 1, "ESP decap", "seq=7 result=icv") == 1);
+    assert(count_lines(log, 1, "ESP decap", "seq=2 result=pad") == 1);
+    assert(count_lines(log, 1, "ESP decap", "seq=9 result=crypto") == 1);
+    assert(count_lines(log, 0, NULL, "decap") == 0);
+    /* The KDF's own diagnostic line shows the keys (ims_ipsec_kdf.h); the
+     * ESP lines and the ordinary lines never do. */
+    for (size_t i = 0; i < sizeof(CBC_SECRETS) / sizeof(CBC_SECRETS[0]); i++) {
+        if (count_lines(log, 1, "ESP SA", CBC_SECRETS[i]) ||
+            count_lines(log, 1, "ESP encap", CBC_SECRETS[i]) ||
+            count_lines(log, 1, "ESP decap", CBC_SECRETS[i]) ||
+            count_lines(log, 0, NULL, CBC_SECRETS[i])) {
+            fprintf(stderr, "CBC secret %zu (%s) logged:\n%s\n", i, CBC_SECRETS[i], log);
+            assert(0);
+        }
+    }
     free(log);
 }
 
@@ -1958,6 +2667,18 @@ int main(void)
     test_log_diag_on();
     test_decap_log_diag_off();
     test_decap_log_diag_on();
+    test_cbc_sha256_layout();
+    test_cbc_sha1_layout();
+    test_cbc_encap_padding_lengths();
+    test_cbc_roundtrip_and_icv_first();
+    test_cbc_authentic_but_refused();
+    test_cbc_decap_lengths();
+    test_cbc_rng_failure();
+    test_cbc_crypto_failures();
+    test_cbc_body_rfc3602_case();
+    test_cbc_suites_lab_compat_only();
+    test_cbc_log_diag_off();
+    test_cbc_log_diag_on();
     printf("ims_esp_test: all passed\n");
     return 0;
 }

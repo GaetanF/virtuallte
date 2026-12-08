@@ -12,6 +12,8 @@
 #include <stdatomic.h>
 _Atomic int ims_esp_test_fail_seal;
 _Atomic int ims_esp_test_fail_open;
+_Atomic int ims_esp_test_fail_mac;
+_Atomic int ims_esp_test_decrypt_calls;
 
 /* Consumes one forced failure from *budget, if any. */
 static int test_consume(_Atomic int *budget)
@@ -24,9 +26,13 @@ static int test_consume(_Atomic int *budget)
 }
 #define test_seal_fails() test_consume(&ims_esp_test_fail_seal)
 #define test_open_fails() test_consume(&ims_esp_test_fail_open)
+#define test_mac_fails()  test_consume(&ims_esp_test_fail_mac)
+#define test_count_decrypt() atomic_fetch_add(&ims_esp_test_decrypt_calls, 1)
 #else
 #define test_seal_fails() 0
 #define test_open_fails() 0
+#define test_mac_fails()  0
+#define test_count_decrypt() ((void)0)
 #endif
 
 static const char *const SLOT_NAME[IMS_ESP_NSLOT] = {
@@ -98,8 +104,10 @@ int ims_esp_install(struct ims_esp *e, const struct ims_esp_set_params *p, uint6
         return IMS_ESP_E_ARG;
     if (e->active)
         return IMS_ESP_E_ACTIVE;
-    /* The CBC suites are not implemented yet. */
-    if (p->suite != IMS_ESP_SUITE_AES_GCM_US)
+    /* Any known suite: which one may be used is the security agreement's
+     * policy (ims_secagree_select), not checked here. */
+    if (p->suite != IMS_ESP_SUITE_AES_GCM_US && p->suite != IMS_ESP_SUITE_HMAC_SHA256_AES_CBC &&
+        p->suite != IMS_ESP_SUITE_HMAC_SHA1_AES_CBC)
         return IMS_ESP_E_ARG;
     if (p->lifetime_ms == 0 || p->lifetime_ms > UINT64_MAX - now_ms)
         return IMS_ESP_E_ARG;
@@ -206,15 +214,47 @@ bool ims_esp_has_spi(const struct ims_esp *e, uint32_t spi)
            (e->sa[IMS_ESP_IN_PC_US].spi == spi || e->sa[IMS_ESP_IN_PS_UC].spi == spi);
 }
 
-/* --- encapsulation (RFC 4303 transport mode, RFC 4106 AES-GCM) ----------- */
+/* --- encapsulation (RFC 4303 transport mode) ----------------------------- */
 
-#define ENCAP_REF   "RFC 4106 3.1, RFC 4303 2"
 #define IPPROTO_UDP_ 17u
 #define IPPROTO_ESP_ 50u
 #define ESP_HDR_LEN  8u                 /* SPI, Seq (RFC 4303 2) */
 #define GCM_IV_LEN   8u                 /* RFC 4106 3.1 */
 #define GCM_ICV_LEN  16u                /* RFC 4106 6: 16-octet ICV */
+#define GCM_ALIGN    4u                 /* RFC 4303 2.4; GCM needs no block (RFC 4106 3.2) */
+#define CBC_IV_LEN   16u                /* RFC 3602 3: one AES block */
+#define CBC_BLOCK    16u                /* RFC 3602 2.4 */
+#define SHA256_ICV_LEN 16u              /* HMAC-SHA-256-128, RFC 4868 2.3 */
+#define SHA1_ICV_LEN   12u              /* HMAC-SHA-1-96, RFC 2404 2 */
 #define UDP_HDR_LEN  8u
+
+static bool suite_is_cbc(enum ims_esp_suite s)
+{
+    return s == IMS_ESP_SUITE_HMAC_SHA256_AES_CBC || s == IMS_ESP_SUITE_HMAC_SHA1_AES_CBC;
+}
+
+static size_t suite_iv_len(enum ims_esp_suite s)
+{
+    return suite_is_cbc(s) ? CBC_IV_LEN : GCM_IV_LEN;
+}
+
+static size_t suite_icv_len(enum ims_esp_suite s)
+{
+    switch (s) {
+    case IMS_ESP_SUITE_HMAC_SHA256_AES_CBC: return SHA256_ICV_LEN;
+    case IMS_ESP_SUITE_HMAC_SHA1_AES_CBC:   return SHA1_ICV_LEN;
+    default:                                return GCM_ICV_LEN;
+    }
+}
+
+static const char *encap_ref(enum ims_esp_suite s)
+{
+    switch (s) {
+    case IMS_ESP_SUITE_HMAC_SHA256_AES_CBC: return "RFC 3602 3, RFC 4868 2.3, RFC 4303 2";
+    case IMS_ESP_SUITE_HMAC_SHA1_AES_CBC:   return "RFC 3602 3, RFC 2404 2, RFC 4303 2";
+    default:                                return "RFC 4106 3.1, RFC 4303 2";
+    }
+}
 
 static uint16_t rd16(const uint8_t *p)
 {
@@ -347,15 +387,140 @@ static int out_slot_for(const struct ims_esp *e, uint16_t src, uint16_t dst)
     return -1;
 }
 
+/* The length of payload (len bytes) | padding | pad length | next header,
+ * padded so that it is a multiple of align (RFC 4303 2.4). */
+static size_t padded_len(size_t len, size_t align)
+{
+    return len + 2 + (align - (len + 2) % align) % align;
+}
+
+/* Writes payload | padding 1, 2, 3, ... | pad length | nh into dst (RFC 4303
+ * 2.4: the default padding bytes), padded to align; returns its length.
+ * dst does not overlap payload. */
+static size_t build_plaintext(uint8_t *dst, const uint8_t *payload, size_t len, uint8_t nh,
+                              size_t align)
+{
+    size_t n = padded_len(len, align), pad = n - len - 2;
+
+    memcpy(dst, payload, len);
+    for (size_t i = 0; i < pad; i++)
+        dst[len + i] = (uint8_t)(i + 1);
+    dst[len + pad] = (uint8_t)pad;
+    dst[len + pad + 1] = nh;
+    return n;
+}
+
+/*
+ * The CBC body: payload | padding | pad length | nh, aligned to the AES block
+ * (RFC 3602 2.4), encrypted in place in out under key and iv. On a failure
+ * *out_len is 0 and out holds no plaintext.
+ */
+static int cbc_body(const uint8_t key[16], const uint8_t iv[16], const uint8_t *payload,
+                    size_t len, uint8_t nh, uint8_t *out, size_t out_cap, size_t *out_len)
+{
+    size_t n;
+
+    *out_len = 0;
+    if (len > out_cap || padded_len(len, CBC_BLOCK) > out_cap)
+        return IMS_ESP_E_TOO_BIG;
+    n = build_plaintext(out, payload, len, nh, CBC_BLOCK);
+    if (test_seal_fails() || vlte_crypto_aes128_cbc_encrypt(key, iv, out, n, out) != 0) {
+        vlte_crypto_cleanse(out, n);
+        return IMS_ESP_E_CRYPTO;
+    }
+    *out_len = n;
+    return IMS_ESP_OK;
+}
+
+#ifdef IMS_ESP_TESTING
+int ims_esp_test_cbc_body(const uint8_t key[16], const uint8_t iv[16], const uint8_t *payload,
+                          size_t len, uint8_t next_header, uint8_t *out, size_t out_cap,
+                          size_t *out_len)
+{
+    if (out_len)
+        *out_len = 0;
+    if (!key || !iv || !payload || !out || !out_len || ranges_overlap(payload, len, out, out_cap))
+        return IMS_ESP_E_ARG;
+    return cbc_body(key, iv, payload, len, next_header, out, out_cap, out_len);
+}
+#endif
+
+/* The full HMAC of a CBC suite over data[0..n) into mac; the ICV is its first
+ * suite_icv_len() bytes (RFC 4868 2.3, RFC 2404 2). One iov piece: the
+ * authenticated part, SPI to the end of the ciphertext, is contiguous. */
+static int cbc_mac(const struct ims_esp_keys *k, const uint8_t *data, size_t n, uint8_t mac[32])
+{
+    struct vlte_iov iov = { data, n };
+
+    if (test_mac_fails())
+        return -1;
+    if (k->suite == IMS_ESP_SUITE_HMAC_SHA256_AES_CBC)
+        return vlte_crypto_hmac_sha256(k->ik_esp, k->ik_len, &iov, 1, mac);
+    return vlte_crypto_hmac_sha1(k->ik_esp, k->ik_len, &iov, 1, mac);
+}
+
+/*
+ * aes-gcm-us: IV = Seq as a 64-bit big-endian number, unique per key (RFC 4106
+ * 3.1); nonce = salt || IV (RFC 4106 4); AAD = SPI || Seq (RFC 4106 5). esp
+ * holds SPI | Seq; the plaintext is sealed in place after the IV, the ICV
+ * follows it. ct_len is padded_len(udp_len, GCM_ALIGN).
+ */
+static int encap_gcm(const struct ims_esp *e, const struct ims_esp_sa *sa, const uint8_t *udp,
+                     size_t udp_len, uint8_t *esp, size_t ct_len)
+{
+    uint8_t *pt = esp + ESP_HDR_LEN + GCM_IV_LEN, nonce[12];
+    int rc = IMS_ESP_OK;
+
+    wr32(esp + 8, 0);
+    memcpy(esp + 12, esp + 4, 4);
+    build_plaintext(pt, udp, udp_len, IPPROTO_UDP_, GCM_ALIGN);
+    memcpy(nonce, sa->salt, 4);
+    memcpy(nonce + 4, esp + ESP_HDR_LEN, GCM_IV_LEN);
+    if (test_seal_fails() ||
+        vlte_crypto_aes128_gcm_seal(e->keys.ck_esp, nonce, esp, ESP_HDR_LEN,
+                                    pt, ct_len, pt, pt + ct_len) != 0)
+        rc = IMS_ESP_E_CRYPTO;
+    vlte_crypto_cleanse(nonce, sizeof(nonce));
+    return rc;
+}
+
+/*
+ * HMAC + AES-CBC: a fresh random IV for each packet, never zero or reused
+ * (RFC 3602 2.1, 3: the IV must be unpredictable); the CBC body after it;
+ * then the ICV, the truncated HMAC over SPI | Seq | IV | ciphertext
+ * (RFC 4303 2.8; RFC 4868 2.3 / RFC 2404 2). esp holds SPI | Seq.
+ */
+static int encap_cbc(struct ims_esp *e, const uint8_t *udp, size_t udp_len, uint8_t *esp,
+                     size_t ct_len)
+{
+    uint8_t *iv = esp + ESP_HDR_LEN, *ct = iv + CBC_IV_LEN, mac[32];
+    size_t n = 0;
+    int rc;
+
+    if (e->ops.random(e->ops.user, iv, CBC_IV_LEN) != 0)
+        return IMS_ESP_E_RNG;
+    rc = cbc_body(e->keys.ck_esp, iv, udp, udp_len, IPPROTO_UDP_, ct, ct_len, &n);
+    if (rc != IMS_ESP_OK)
+        return rc;
+    if (cbc_mac(&e->keys, esp, ESP_HDR_LEN + CBC_IV_LEN + ct_len, mac) != 0) {
+        vlte_crypto_cleanse(mac, sizeof(mac));
+        return IMS_ESP_E_CRYPTO;
+    }
+    memcpy(ct + ct_len, mac, suite_icv_len(e->keys.suite));
+    vlte_crypto_cleanse(mac, sizeof(mac));
+    return IMS_ESP_OK;
+}
+
 int ims_esp_encap(struct ims_esp *e, const uint8_t *ip, size_t ip_len,
                   uint8_t *out, size_t out_cap, size_t *out_len, uint64_t now_ms)
 {
     struct ims_esp_sa *sa;
-    size_t hdr, udp_len, pad, ct_len, esp_len, total;
-    uint8_t *esp, *pt, nonce[12];
+    size_t hdr, udp_len, iv_len, ct_len, esp_len, total;
+    uint8_t *esp;
     unsigned version = 0;
     uint32_t seq;
-    int slot;
+    bool cbc;
+    int slot, rc;
 
     if (out_len)
         *out_len = 0;
@@ -389,11 +554,12 @@ int ims_esp_encap(struct ims_esp *e, const uint8_t *ip, size_t ip_len,
     }
 
     /* Plaintext = UDP | padding | pad length | next header, a multiple of 4
-     * (RFC 4303 2.4; GCM needs no block alignment, RFC 4106 3.2). */
+     * for GCM, of the AES block for CBC (RFC 4303 2.4, RFC 3602 2.4). */
+    cbc = suite_is_cbc(e->keys.suite);
+    iv_len = suite_iv_len(e->keys.suite);
     udp_len = ip_len - hdr;
-    pad = (4 - (udp_len + 2) % 4) % 4;
-    ct_len = udp_len + pad + 2;
-    esp_len = ESP_HDR_LEN + GCM_IV_LEN + ct_len + GCM_ICV_LEN;
+    ct_len = padded_len(udp_len, cbc ? CBC_BLOCK : GCM_ALIGN);
+    esp_len = ESP_HDR_LEN + iv_len + ct_len + suite_icv_len(e->keys.suite);
     total = hdr + esp_len;
     /* IPv4 total length / IPv6 payload length are 16-bit fields. */
     if ((version == 4 ? total : esp_len) > 0xFFFF || total > out_cap) {
@@ -403,55 +569,49 @@ int ims_esp_encap(struct ims_esp *e, const uint8_t *ip, size_t ip_len,
 
     seq = sa->seq + 1;          /* committed only once the packet is complete */
 
-    /* The IP header, protocol / next header ESP, new length. */
+    /* The IP header, protocol / next header ESP, new length; SPI | Seq. */
     memcpy(out, ip, hdr);
     set_ip_header(out, hdr, version, IPPROTO_ESP_, total);
-
-    /* SPI | Seq | IV (= Seq, 64-bit big-endian, unique per key: RFC 4106 3.1). */
     esp = out + hdr;
     wr32(esp, sa->spi);
     wr32(esp + 4, seq);
-    wr32(esp + 8, 0);
-    wr32(esp + 12, seq);
 
-    /* Plaintext in place, then sealed in place; the ICV follows. Padding
-     * bytes are 1, 2, 3 (RFC 4303 2.4). */
-    pt = esp + ESP_HDR_LEN + GCM_IV_LEN;
-    memcpy(pt, ip + hdr, udp_len);
-    for (size_t i = 0; i < pad; i++)
-        pt[udp_len + i] = (uint8_t)(i + 1);
-    pt[udp_len + pad] = (uint8_t)pad;
-    pt[udp_len + pad + 1] = IPPROTO_UDP_;
-
-    /* Nonce = salt || IV (RFC 4106 4); AAD = SPI || Seq (RFC 4106 5). */
-    memcpy(nonce, sa->salt, 4);
-    memcpy(nonce + 4, esp + ESP_HDR_LEN, GCM_IV_LEN);
-    if (test_seal_fails() ||
-        vlte_crypto_aes128_gcm_seal(e->keys.ck_esp, nonce, esp, ESP_HDR_LEN,
-                                    pt, ct_len, pt, pt + ct_len) != 0) {
-        /* out may hold plaintext: leave nothing that could be sent. */
+    rc = cbc ? encap_cbc(e, ip + hdr, udp_len, esp, ct_len)
+             : encap_gcm(e, sa, ip + hdr, udp_len, esp, ct_len);
+    if (rc != IMS_ESP_OK) {
+        /* out may hold plaintext, or a header ready to go: leave nothing
+         * that could be sent. The sequence number is not consumed. */
         vlte_crypto_cleanse(out, total);
-        vlte_crypto_cleanse(nonce, sizeof(nonce));
-        e->g.crypto_fail++;
-        return IMS_ESP_E_CRYPTO;
+        if (rc == IMS_ESP_E_RNG)
+            e->g.rng_fail++;
+        else
+            e->g.crypto_fail++;
+        return rc;
     }
-    vlte_crypto_cleanse(nonce, sizeof(nonce));
 
     sa->seq = seq;
     sa->c.packets++;
     sa->c.bytes += esp_len;
     *out_len = total;
-    LOG_CRYPTO("ESP encap", ENCAP_REF, "slot=%s spi=%u seq=%u iv=%s",
+    /* The IV is public (it is on the wire); the key and salt never appear. */
+    LOG_CRYPTO("ESP encap", encap_ref(e->keys.suite), "slot=%s spi=%u seq=%u iv=%s suite=%s",
                SLOT_NAME[slot], (unsigned)sa->spi, (unsigned)seq,
-               LOG_HEX(esp + ESP_HDR_LEN, GCM_IV_LEN));
+               LOG_HEX(esp + ESP_HDR_LEN, iv_len), suite_name(e->keys.suite));
     return IMS_ESP_OK;
 }
 
-/* --- decapsulation (RFC 4303 3.4, RFC 4106 AES-GCM) ---------------------- */
+/* --- decapsulation (RFC 4303 3.4) ---------------------------------------- */
 
-#define DECAP_REF     "RFC 4303 3.4.3, RFC 4106"
-#define ESP_GCM_OVERHEAD (ESP_HDR_LEN + GCM_IV_LEN + GCM_ICV_LEN)
 #define ESP_MIN_CT    (UDP_HDR_LEN + 2u)  /* a UDP header, pad length, next header */
+
+static const char *decap_ref(enum ims_esp_suite s)
+{
+    switch (s) {
+    case IMS_ESP_SUITE_HMAC_SHA256_AES_CBC: return "RFC 4303 3.4.3, 3.4.4, RFC 4868, RFC 3602";
+    case IMS_ESP_SUITE_HMAC_SHA1_AES_CBC:   return "RFC 4303 3.4.3, 3.4.4, RFC 2404, RFC 3602";
+    default:                                return "RFC 4303 3.4.3, RFC 4106";
+    }
+}
 
 /* The inbound slot whose SPI is spi, or -1. */
 static int in_slot_for(const struct ims_esp *e, uint32_t spi)
@@ -492,16 +652,66 @@ static void replay_accept(struct ims_esp_sa *sa, uint32_t seq)
     }
 }
 
+/*
+ * aes-gcm-us: nonce = salt || IV (RFC 4106 4), AAD = SPI || Seq (RFC 4106 5).
+ * 0 when the tag verifies, -1 when it does not, -2 for a backend failure; on
+ * -1 and -2 the open has wiped pt.
+ */
+static int open_gcm(const struct ims_esp *e, const struct ims_esp_sa *sa, const uint8_t *esp,
+                    size_t ct_len, uint8_t *pt)
+{
+    uint8_t nonce[12];
+    int rc;
+
+    memcpy(nonce, sa->salt, 4);
+    memcpy(nonce + 4, esp + ESP_HDR_LEN, GCM_IV_LEN);
+    rc = test_open_fails() ? -2 :
+         vlte_crypto_aes128_gcm_open(e->keys.ck_esp, nonce, esp, ESP_HDR_LEN,
+                                     esp + ESP_HDR_LEN + GCM_IV_LEN, ct_len,
+                                     esp + ESP_HDR_LEN + GCM_IV_LEN + ct_len, pt);
+    vlte_crypto_cleanse(nonce, sizeof(nonce));
+    return rc == 0 || rc == -1 ? rc : -2;
+}
+
+/*
+ * HMAC + AES-CBC (RFC 4303 3.4.4): the ICV is recomputed over SPI | Seq | IV |
+ * ciphertext and compared in constant time BEFORE anything is decrypted, so a
+ * forged packet never reaches the cipher. Same return values as open_gcm;
+ * pt is written only by a decryption.
+ */
+static int open_cbc(const struct ims_esp *e, const uint8_t *esp, size_t ct_len, uint8_t *pt)
+{
+    const size_t auth_len = ESP_HDR_LEN + CBC_IV_LEN + ct_len;
+    uint8_t mac[32];
+    bool ok;
+
+    if (cbc_mac(&e->keys, esp, auth_len, mac) != 0) {
+        vlte_crypto_cleanse(mac, sizeof(mac));
+        return -2;
+    }
+    ok = vlte_crypto_equal(mac, esp + auth_len, suite_icv_len(e->keys.suite));
+    vlte_crypto_cleanse(mac, sizeof(mac));
+    if (!ok)
+        return -1;
+    test_count_decrypt();
+    if (test_open_fails() ||
+        vlte_crypto_aes128_cbc_decrypt(e->keys.ck_esp, esp + ESP_HDR_LEN,
+                                       esp + ESP_HDR_LEN + CBC_IV_LEN, ct_len, pt) != 0)
+        return -2;
+    return 0;
+}
+
 int ims_esp_decap(struct ims_esp *e, const uint8_t *ip, size_t ip_len,
                   uint8_t *out, size_t out_cap, size_t *out_len, uint64_t now_ms)
 {
     struct ims_esp_sa *sa;
     const uint8_t *esp;
-    size_t hdr, ct_len, pad, udp_len, total, written;
-    uint8_t *pt, nonce[12];
+    size_t hdr, overhead, min_ct, ct_len, pad, udp_len, total, written;
+    uint8_t *pt;
     unsigned version = 0, inner_version = 0;
     uint32_t spi, seq;
     const char *result;
+    bool cbc;
     int slot, rc;
 
     if (out_len)
@@ -515,19 +725,26 @@ int ims_esp_decap(struct ims_esp *e, const uint8_t *ip, size_t ip_len,
         e->g.not_active++;
         return IMS_ESP_E_NOT_ACTIVE;
     }
+    /* The suite is the set's, so the minimum is known before the SPI. GCM:
+     * room for a UDP header and the trailer. CBC: at least one block, and
+     * whole blocks only (RFC 3602 2.4). */
+    cbc = suite_is_cbc(e->keys.suite);
+    overhead = ESP_HDR_LEN + suite_iv_len(e->keys.suite) + suite_icv_len(e->keys.suite);
+    min_ct = cbc ? CBC_BLOCK : ESP_MIN_CT;
     hdr = parse_ip_packet(ip, ip_len, IPPROTO_ESP_, &version);
-    if (hdr == 0 || ip_len - hdr < ESP_GCM_OVERHEAD + ESP_MIN_CT) {
+    if (hdr == 0 || ip_len - hdr < overhead + min_ct ||
+        (cbc && (ip_len - hdr - overhead) % CBC_BLOCK != 0)) {
         e->g.malformed++;
         return IMS_ESP_E_MALFORMED;
     }
     /* The plaintext is decrypted into out after the IP header. */
-    written = ip_len - ESP_GCM_OVERHEAD;
+    written = ip_len - overhead;
     if (out_cap < written) {
         e->g.too_big++;
         return IMS_ESP_E_TOO_BIG;
     }
     esp = ip + hdr;
-    ct_len = ip_len - hdr - ESP_GCM_OVERHEAD;
+    ct_len = ip_len - hdr - overhead;
     spi = rd32(esp);
     seq = rd32(esp + 4);
 
@@ -553,16 +770,10 @@ int ims_esp_decap(struct ims_esp *e, const uint8_t *ip, size_t ip_len,
         return IMS_ESP_E_REPLAY;
     }
 
-    /* Nonce = salt || IV (RFC 4106 4); AAD = SPI || Seq (RFC 4106 5). The
-     * open wipes pt when the tag does not match: nothing is released. */
+    /* -1: the ICV does not match; -2: a backend failure, before or (CBC)
+     * after the ICV check. Either way nothing is released. */
     pt = out + hdr;
-    memcpy(nonce, sa->salt, 4);
-    memcpy(nonce + 4, esp + ESP_HDR_LEN, GCM_IV_LEN);
-    /* -1: the tag does not match; any other failure is the backend's. */
-    rc = test_open_fails() ? -2 :
-         vlte_crypto_aes128_gcm_open(e->keys.ck_esp, nonce, esp, ESP_HDR_LEN,
-                                     esp + ESP_HDR_LEN + GCM_IV_LEN, ct_len,
-                                     esp + ESP_HDR_LEN + GCM_IV_LEN + ct_len, pt);
+    rc = cbc ? open_cbc(e, esp, ct_len, pt) : open_gcm(e, sa, esp, ct_len, pt);
     if (rc == -1) {
         rc = IMS_ESP_E_ICV;
         result = "icv";
@@ -576,8 +787,8 @@ int ims_esp_decap(struct ims_esp *e, const uint8_t *ip, size_t ip_len,
         goto fail;
     }
 
-    /* Authentic: the sequence number is consumed now (RFC 4303 3.4.3), even
-     * if the checks below refuse the packet. */
+    /* Authentic and decrypted: the sequence number is consumed now
+     * (RFC 4303 3.4.3), even if the checks below refuse the packet. */
     replay_accept(sa, seq);
 
     /* Trailer (RFC 4303 2.4, 2.6): padding 1, 2, ..., pad length, next
@@ -624,21 +835,20 @@ int ims_esp_decap(struct ims_esp *e, const uint8_t *ip, size_t ip_len,
         goto fail;
     }
 
-    vlte_crypto_cleanse(nonce, sizeof(nonce));
     /* The trailer is not part of the result. */
     vlte_crypto_cleanse(out + total, written - total);
     sa->c.packets++;
     sa->c.bytes += udp_len;
     *out_len = total;
-    LOG_CRYPTO("ESP decap", DECAP_REF, "slot=%s spi=%u seq=%u result=ok",
-               SLOT_NAME[slot], (unsigned)spi, (unsigned)seq);
+    LOG_CRYPTO("ESP decap", decap_ref(e->keys.suite), "slot=%s spi=%u seq=%u result=ok suite=%s",
+               SLOT_NAME[slot], (unsigned)spi, (unsigned)seq, suite_name(e->keys.suite));
     return IMS_ESP_OK;
 
 fail:
     vlte_crypto_cleanse(out, written);
-    vlte_crypto_cleanse(nonce, sizeof(nonce));
-    LOG_CRYPTO("ESP decap", DECAP_REF, "slot=%s spi=%u seq=%u result=%s",
-               SLOT_NAME[slot], (unsigned)spi, (unsigned)seq, result);
+    LOG_CRYPTO("ESP decap", decap_ref(e->keys.suite), "slot=%s spi=%u seq=%u result=%s suite=%s",
+               SLOT_NAME[slot], (unsigned)spi, (unsigned)seq, result,
+               suite_name(e->keys.suite));
     return rc;
 }
 

@@ -22,6 +22,12 @@
  *
  * Secrets: keys and salts are logged on the crypto diagnostic channel only
  * (LOG_CRYPTO), never on an ordinary log line.
+ *
+ * Suites (ims_ipsec_kdf.h): aes-gcm-us (RFC 4106), and HMAC-SHA-256-128
+ * (RFC 4868) or HMAC-SHA-1-96 (RFC 2404) with AES-CBC (RFC 3602). This module
+ * does NOT enforce the security policy: it runs whichever suite it is given.
+ * The suite comes from ims_secagree_select(), which applies the policy, and
+ * only the lab-compat policy selects the CBC suites (ims_secagree.h).
  */
 
 #include <stdbool.h>
@@ -32,8 +38,9 @@
 
 #define IMS_ESP_REPLAY_WINDOW 64          /* RFC 4303 3.4.3; 32 minimum */
 
-/* Random source (IVs of the CBC suites). NULL ops to ims_esp_init means
- * vlte_crypto_random. Returns 0 on success. */
+/* Random source: the per-packet IV of the CBC suites (aes-gcm-us draws
+ * nothing). NULL ops to ims_esp_init means vlte_crypto_random. Returns 0 on
+ * success; on failure no packet is sent (IMS_ESP_E_RNG). */
 struct ims_esp_ops { int (*random)(void *user, uint8_t *buf, size_t n); void *user; };
 
 struct ims_esp_counters { uint64_t packets, bytes, icv_fail, replay, malformed, pad_err,
@@ -116,8 +123,7 @@ void ims_esp_init(struct ims_esp *e, const struct ims_esp_ops *ops);
  *
  * Refused, with e left unchanged:
  *   IMS_ESP_E_ACTIVE  e is active: a new key set needs ims_esp_destroy first;
- *   IMS_ESP_E_ARG     NULL e or p; a suite other than aes-gcm-us (the CBC
- *                     suites are not implemented yet); lifetime_ms 0 or
+ *   IMS_ESP_E_ARG     NULL e or p; an unknown suite; lifetime_ms 0 or
  *                     now_ms + lifetime_ms overflowing; SPIs or ports failing
  *                     ims_sec_pair_valid() (ims_secagree.h), the one validity
  *                     rule of the security agreement;
@@ -128,6 +134,9 @@ void ims_esp_init(struct ims_esp *e, const struct ims_esp_ops *ops);
  * numbers restart at 0 on each install, so installing the same CK/IK again
  * (after a destroy or an expiry) reuses the GCM key and salt with the same
  * sequence numbers, i.e. reuses AES-GCM nonces (RFC 4106 §3.1, RFC 4303 §3.3.3).
+ *
+ * The suite is installed as given: the policy that allows it is checked by
+ * the security agreement, not here (see the top of this file).
  */
 int  ims_esp_install(struct ims_esp *e, const struct ims_esp_set_params *p, uint64_t now_ms);
 
@@ -155,7 +164,7 @@ bool ims_esp_has_spi(const struct ims_esp *e, uint32_t spi);
 
 /*
  * Encapsulates one outbound packet in ESP, transport mode (RFC 4303 §3.1.1),
- * with aes-gcm-us (RFC 4106; TS 33.203 Annex I).
+ * with the set's suite (TS 33.203 Annex I).
  *
  * ip, ip_len: exactly one IPv4 or IPv6 packet carrying UDP, as built by
  * ims_ip or pjsip:
@@ -170,18 +179,27 @@ bool ims_esp_has_spi(const struct ims_esp *e, uint32_t spi);
  * ports: (port_uc, port_ps) -> OUT_UC_PS, (port_us, port_pc) -> OUT_US_PC
  * (the slot table of ims_ipsec_kdf.h); any other flow is IMS_ESP_E_NO_SA.
  *
- * out (capacity out_cap) receives:
+ * out (capacity out_cap) receives, with aes-gcm-us:
  *   IP header | SPI(4) | Seq(4) | IV(8) | ciphertext | ICV(16)
+ * and with an HMAC + AES-CBC suite:
+ *   IP header | SPI(4) | Seq(4) | IV(16) | ciphertext | ICV(16 or 12)
  * - The IP header is the input's, with protocol / next header 50 and the
  *   total / payload length updated. The IPv4 header checksum is recomputed;
  *   the UDP checksum is inside the encrypted payload and left untouched
  *   (RFC 4303 §3.1.1).
- * - Seq is the SA's next sequence number (no ESN, RFC 4303 §2.2.1); the IV is
- *   Seq as a 64-bit big-endian number, unique per key (RFC 4106 §3.1).
- * - Nonce = salt of the SA || IV; AAD = SPI || Seq (RFC 4106 §4, §5).
+ * - Seq is the SA's next sequence number (no ESN, RFC 4303 §2.2.1).
  * - Plaintext = UDP header and payload | padding 1, 2, ... | pad length |
- *   next header 17, padded so that its length is a multiple of 4
- *   (RFC 4303 §2.4, §2.5).
+ *   next header 17 (RFC 4303 §2.4, §2.5), its length padded to a multiple
+ *   of 4 (GCM) or of the 16-byte AES block (CBC, RFC 3602 §2.4).
+ * - aes-gcm-us: the IV is Seq as a 64-bit big-endian number, unique per key
+ *   (RFC 4106 §3.1); nonce = salt of the SA || IV, AAD = SPI || Seq
+ *   (RFC 4106 §4, §5).
+ * - CBC: the IV is 16 fresh bytes from ops.random for every packet, never
+ *   zero nor reused (RFC 3602 §2.1, §3); the ciphertext is AES-128-CBC under
+ *   CK_ESP; the ICV is the HMAC under IK_ESP over SPI | Seq | IV |
+ *   ciphertext (RFC 4303 §2.8), truncated to its first 16 bytes for
+ *   HMAC-SHA-256-128 (RFC 4868 §2.3) or 12 bytes for HMAC-SHA-1-96
+ *   (RFC 2404 §2).
  * *out_len is set to the length of the ESP packet on success.
  *
  * Refusals, counted per the map above:
@@ -198,45 +216,59 @@ bool ims_esp_has_spi(const struct ims_esp *e, uint32_t spi);
  *                           is needed);
  *   IMS_ESP_E_TOO_BIG       out_cap is too small, or the ESP packet would
  *                           not fit the 16-bit IP length field;
- *   IMS_ESP_E_CRYPTO        the AEAD backend failed.
+ *   IMS_ESP_E_RNG           CBC: the random source failed (no IV, so no
+ *                           packet: never a zero or a reused IV);
+ *   IMS_ESP_E_CRYPTO        the cipher (AEAD, AES-CBC) or HMAC backend failed.
  * On any error, *out_len is 0, the content of out is undefined (whatever
- * was written there is wiped on a crypto failure) and must not be sent, and
- * the sequence number is not consumed: a sequence number, hence a GCM
- * nonce, is used only for a packet that was fully produced.
+ * was written there is wiped on an RNG or crypto failure) and must not be
+ * sent, and the sequence number is not consumed: a sequence number, hence a
+ * GCM nonce, is used only for a packet that was fully produced.
  *
  * On success the SA counts packets += 1 and bytes += the ESP payload length,
  * i.e. *out_len minus the IP header (ESP header, IV, ciphertext and ICV).
- * One crypto-channel line per packet ("ESP encap": slot, SPI, seq, IV); no
- * ordinary log line per packet.
+ * One crypto-channel line per packet ("ESP encap": slot, SPI, seq, IV,
+ * suite; the IV is public, never a key or salt); no ordinary log line per
+ * packet.
  */
 int  ims_esp_encap(struct ims_esp *e, const uint8_t *ip, size_t ip_len,
                    uint8_t *out, size_t out_cap, size_t *out_len, uint64_t now_ms);
 
 /*
  * Decapsulates one inbound ESP packet, transport mode (RFC 4303 §3.4), with
- * aes-gcm-us (RFC 4106; TS 33.203 Annex I).
+ * the set's suite (TS 33.203 Annex I).
  *
  * ip, ip_len: exactly one IPv4 or IPv6 packet carrying ESP:
  *   IPv4: IHL >= 5 (options are kept), total length == ip_len, not a
  *         fragment, protocol 50;
  *   IPv6: the fixed header directly followed by ESP (next header 50),
  *         40 + payload length == ip_len. Extension headers are not supported.
- * The ESP part is SPI(4) | Seq(4) | IV(8) | ciphertext | ICV(16), with at
- * least 10 bytes of ciphertext (a UDP header, pad length, next header).
+ * The ESP part, with its overhead (ESP header, IV and ICV):
+ *   aes-gcm-us  SPI(4) | Seq(4) | IV(8) | ciphertext | ICV(16): 32 bytes;
+ *               at least 10 bytes of ciphertext (a UDP header, pad length,
+ *               next header);
+ *   CBC         SPI(4) | Seq(4) | IV(16) | ciphertext | ICV: 40 bytes with
+ *               HMAC-SHA-256-128 (ICV 16), 36 with HMAC-SHA-1-96 (ICV 12);
+ *               the ciphertext a non-zero multiple of 16 (RFC 3602 §2.4).
  *
  * Processing order (RFC 4303 §3.4.1 to §3.4.4):
- *  1. the outer packet rules above, and out_cap >= ip_len - 32;
+ *  1. the outer packet rules above, the ESP minimum of the suite, and
+ *     out_cap >= ip_len - overhead;
  *  2. SPI lookup among the inbound SAs only (IN_PC_US, IN_PS_UC);
  *  3. the set's lifetime;
  *  4. Seq 0 is never sent (RFC 4303 §3.3.3): malformed;
  *  5. replay pre-check without update (RFC 4303 §3.4.3): a sequence number
  *     already accepted, or at or below the window's bottom
  *     (seq + IMS_ESP_REPLAY_WINDOW <= highest accepted), is a replay;
- *  6. AES-GCM open, nonce = salt || IV, AAD = SPI || Seq (RFC 4106 §4, §5),
- *     plaintext written into out;
- *  7. the ICV verified, the window is updated: the packet is authentic and
- *     its sequence number is consumed (RFC 4303 §3.4.3), whatever the checks
- *     below then decide. Sent again, it is a replay;
+ *  6. aes-gcm-us: AES-GCM open, nonce = salt || IV, AAD = SPI || Seq
+ *     (RFC 4106 §4, §5), plaintext written into out.
+ *     CBC: the HMAC over SPI | Seq | IV | ciphertext, its truncation compared
+ *     in constant time with the ICV BEFORE any decryption (RFC 4303 §3.4.4);
+ *     only then AES-CBC decryption into out;
+ *  7. the ICV verified and the plaintext out, the window is updated: the
+ *     packet is authentic and its sequence number is consumed (RFC 4303
+ *     §3.4.3), whatever the checks below then decide. Sent again, it is a
+ *     replay. A backend failure at step 6 (after the ICV check, for CBC)
+ *     leaves the window unchanged;
  *  8. the trailer: pad length <= the bytes before it, padding bytes 1, 2, ...
  *     (RFC 4303 §2.4), next header 17;
  *  9. the rebuilt packet passes the encap input rules (one UDP datagram whose
@@ -246,8 +278,8 @@ int  ims_esp_encap(struct ims_esp *e, const uint8_t *ip, size_t ip_len,
  * The window only moves at step 7, never for a packet that fails the ICV, so
  * a forged sequence number cannot advance it.
  *
- * out (capacity out_cap, at least ip_len - 32: the decryption is done in
- * place in out) receives the inner packet: the outer IP header with protocol
+ * out (capacity out_cap, at least ip_len - overhead: the plaintext is
+ * written in out) receives the inner packet: the outer IP header with protocol
  * / next header 17 and the total / payload length updated, the IPv4 header
  * checksum recomputed, then the UDP datagram as the peer sent it (its
  * checksum untouched). An IPv4 result is accepted by ims_ip_parse_udp_ipv4.
@@ -269,26 +301,42 @@ int  ims_esp_encap(struct ims_esp *e, const uint8_t *ip, size_t ip_len,
  *   IMS_ESP_E_ICV          the tag does not match;
  *   IMS_ESP_E_PAD, _NH     step 8;
  *   IMS_ESP_E_PORTS        step 10;
- *   IMS_ESP_E_CRYPTO       the AEAD backend failed (nothing released,
- *                          window unchanged).
+ *   IMS_ESP_E_CRYPTO       the cipher or HMAC backend failed (nothing
+ *                          released, window unchanged).
  * On any error *out_len is 0 and out holds no plaintext: whatever was written
  * there is wiped. The window is unchanged on every error before step 7.
  *
  * On success the SA counts packets += 1 and bytes += the inner UDP datagram
  * length. Each attempt that reaches step 6 logs one crypto-channel line
  * ("ESP decap": slot, SPI, seq, result ok / icv / pad / nh / malformed /
- * ports / crypto), never a key, salt or plaintext; no ordinary log line per
- * packet.
+ * ports / crypto, suite), never a key, salt or plaintext; no ordinary log
+ * line per packet.
  */
 int  ims_esp_decap(struct ims_esp *e, const uint8_t *ip, size_t ip_len,
                    uint8_t *out, size_t out_cap, size_t *out_len, uint64_t now_ms);
 
 #ifdef IMS_ESP_TESTING
-/* Unit tests only (never in the daemon build): while non-zero, each seal
- * (ims_esp_test_fail_seal) or open (ims_esp_test_fail_open) fails as a crypto
- * backend failure would, and decrements it. */
+/* Unit tests only (never in the daemon build). While non-zero, each of these
+ * steps fails as a crypto backend failure would, and decrements it:
+ *   ims_esp_test_fail_seal  the encap cipher (AES-GCM seal, AES-CBC encrypt);
+ *   ims_esp_test_fail_open  the decap cipher (AES-GCM open, AES-CBC decrypt);
+ *   ims_esp_test_fail_mac   the HMAC of a CBC suite, encap or decap. */
 extern _Atomic int ims_esp_test_fail_seal;
 extern _Atomic int ims_esp_test_fail_open;
+extern _Atomic int ims_esp_test_fail_mac;
+/* The number of AES-CBC decryptions attempted by ims_esp_decap. */
+extern _Atomic int ims_esp_test_decrypt_calls;
+/*
+ * The CBC body builder that ims_esp_encap uses: payload[0..len) | padding
+ * 1, 2, ... | pad length | next_header, (len + 2) aligned to 16, encrypted
+ * with AES-128-CBC under key and iv into out (RFC 3602 2.4, RFC 4303 2.4).
+ * IMS_ESP_OK with *out_len the ciphertext length; IMS_ESP_E_ARG (a NULL
+ * argument, or payload and out overlapping), IMS_ESP_E_TOO_BIG or
+ * IMS_ESP_E_CRYPTO with *out_len 0 and out[0..out_cap) holding no plaintext.
+ */
+int ims_esp_test_cbc_body(const uint8_t key[16], const uint8_t iv[16], const uint8_t *payload,
+                          size_t len, uint8_t next_header, uint8_t *out, size_t out_cap,
+                          size_t *out_len);
 #endif
 
 /* A static name for an IMS_ESP_* code. */
