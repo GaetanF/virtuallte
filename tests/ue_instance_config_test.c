@@ -243,6 +243,7 @@ static void test_bool_keys(void)
         { "sms", "enabled", "" },
         { "voice", "enabled", "" },
         { "pcap", "enabled", "" },
+        { "diag", "crypto", "" },
         { "usbip", "auto_attach", "" },
     };
     static const char *const yes[] = { "1", "true", "YES", "On" };
@@ -572,6 +573,33 @@ static void test_logging(void)
     assert(strstr(g_err, "radio") && strstr(g_err, "unknown domain"));
 }
 
+static void test_diag(void)
+{
+    struct ue_instance_config cfg;
+
+    assert(ue_instance_config_set_defaults(&cfg) == 0);
+    assert(!cfg.diag.crypto);
+    assert(load_snippet(&cfg, "[diag]\ncrypto=true\n") == 0);
+    assert(cfg.diag.crypto);
+    assert(load_snippet(&cfg, "[diag]\ncrypto=yes\n") == 0);
+    assert(cfg.diag.crypto);
+    assert(load_snippet(&cfg, "[diag]\ncrypto=off\n") == 0);
+    assert(!cfg.diag.crypto);
+    /* A repeated key: the last one wins, as in the other sections. */
+    assert(load_snippet(&cfg, "[diag]\ncrypto=true\ncrypto=false\n") == 0);
+    assert(!cfg.diag.crypto);
+    assert(load_snippet(&cfg, "[diag]\ncrypto=maybe\n") != 0);
+    assert(strstr(g_err, "[diag] crypto=maybe: expected true or false"));
+    assert(load_snippet(&cfg, "[diag]\ncrypto=\n") != 0);
+    assert(load_snippet(&cfg, "[diag]\nother=1\n") != 0);
+    assert(strstr(g_err, "[diag] other: unknown key"));
+    /* The crypto channel is not a log domain: say where it is set. */
+    assert(load_snippet(&cfg, "[logging.domains]\ncrypto=trace\n") != 0);
+    assert(strstr(g_err, "[diag] crypto"));
+    assert(load_snippet(&cfg, "[logging.domains]\nradio=debug\n") != 0);
+    assert(!strstr(g_err, "[diag]"));
+}
+
 static void test_backstop(void)
 {
     struct ue_instance_config cfg;
@@ -793,6 +821,7 @@ int main(void)
     test_msisdn();
     test_retired_keys();
     test_logging();
+    test_diag();
     test_backstop();
     test_example();
     test_op_converted_to_opc();

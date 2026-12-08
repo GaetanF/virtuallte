@@ -748,6 +748,16 @@ static int load_file(struct ue_instance_config *cfg, const char *path,
                 }
                 cfg->debug.backstop_ms = (unsigned)v;
             }
+        } else if (!strcasecmp(section, "diag")) {
+            if (!strcasecmp(key, "crypto")) {
+                bool b;
+                if (parse_bool(value, &b) < 0)
+                    goto bad_bool;
+                cfg->diag.crypto = b;
+            } else {
+                set_err(err, err_cap, "[diag] %s: unknown key", key);
+                goto fail;
+            }
         } else if (!strcasecmp(section, "logging")) {
             if (!strcasecmp(key, "level")) {
                 if (log_parse_level(value, NULL) < 0)
@@ -756,8 +766,9 @@ static int load_file(struct ue_instance_config *cfg, const char *path,
             }
         } else if (!strcasecmp(section, "logging.domains")) {
             if (!log_domain_from_name(key)) {
-                set_err(err, err_cap, "[logging.domains] %s: unknown domain",
-                        key);
+                set_err(err, err_cap, "[logging.domains] %s: unknown domain%s",
+                        key, strcasecmp(key, "crypto") ? "" :
+                        " (use [diag] crypto)");
                 goto fail;
             }
             if (log_parse_level(value, NULL) < 0)

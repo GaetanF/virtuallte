@@ -189,6 +189,9 @@ int main(int argc, char **argv)
     }
 
     apply_logging_config(&cfg.logging);
+    /* After the logging setup: the switch-on notice is a WARN. */
+    if (cfg.diag.crypto)
+        log_crypto_set_enabled(true);
 
     /* Take the instance lock before anything else touches the runtime
      * directory or opens a listening socket (USB/IP port, audio socket). */

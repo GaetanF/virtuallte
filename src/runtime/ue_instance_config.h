@@ -157,6 +157,11 @@ struct ue_usb_config {
     bool usbip_auto_attach;
 };
 
+/* [diag] crypto: the crypto diagnostic channel (log.h), off by default. */
+struct ue_diag_config {
+    bool crypto;
+};
+
 /* [debug]: diagnostics, not product behaviour. */
 struct ue_debug_config {
     /* EP0 loop safety net (ms): it never waits longer, and a tick that
@@ -176,6 +181,7 @@ struct ue_instance_config {
     struct ue_usb_config usb;
     struct ue_logging_config logging;
     struct ue_debug_config debug;
+    struct ue_diag_config diag;
 };
 
 int ue_instance_config_set_defaults(struct ue_instance_config *cfg);
