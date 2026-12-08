@@ -107,9 +107,14 @@ void log_write(enum log_domain dom, enum log_level lvl, const char *fmt, ...)
     va_end(ap);
 }
 
-/* The crypto channel: ctl_cmd does not use it; these satisfy log.h. */
+/* The crypto channel: `diag crypto` drives it; the stub records the calls. */
 atomic_bool log_crypto_enabled_flag;
-void log_crypto_set_enabled(bool on) { atomic_store(&log_crypto_enabled_flag, on); }
+static int g_crypto_sets;
+void log_crypto_set_enabled(bool on)
+{
+    g_crypto_sets++;
+    atomic_store(&log_crypto_enabled_flag, on);
+}
 bool log_crypto_enabled(void) { return atomic_load(&log_crypto_enabled_flag); }
 void log_crypto_write(const char *step, const char *ref, const char *fmt, ...)
 {
@@ -853,6 +858,28 @@ static void test_radio_off_on(void)
     EXPECT_HAS(exec(0, "r3", "radio on"), ERR("r3", "failure"));
 }
 
+static void test_diag_crypto(void)
+{
+    reset();
+    atomic_store(&log_crypto_enabled_flag, false);
+    g_crypto_sets = 0;
+    EXPECT_HAS(exec(0, "k0", "diag crypto status"), "\"crypto\":false");
+    EXPECT_EQ(exec(0, "k1", "diag crypto on"), OK_EMPTY("k1"));
+    assert(log_crypto_enabled() && g_crypto_sets == 1);
+    EXPECT_HAS(exec(0, "k2", "diag crypto status"), "\"crypto\":true");
+    EXPECT_EQ(exec(0, "k3", "diag crypto off"), OK_EMPTY("k3"));
+    assert(!log_crypto_enabled() && g_crypto_sets == 2);
+    EXPECT_HAS(exec(0, "k4", "diag crypto status"), "\"crypto\":false");
+    assert(g_crypto_sets == 2);                 /* status changes nothing */
+    EXPECT_HAS(exec(0, "k5", "diag crypto"), ERR("k5", "invalid"));
+    EXPECT_HAS(exec(0, "k6", "diag crypto maybe"), ERR("k6", "invalid"));
+    EXPECT_HAS(exec(0, "k7", "diag crypto on now"), ERR("k7", "invalid"));
+    EXPECT_HAS(exec(0, "k10", "diag crypto ON"), ERR("k10", "invalid"));
+    EXPECT_HAS(exec(0, "k8", "diag"), ERR("k8", "invalid"));
+    EXPECT_HAS(exec(0, "k9", "diag foo on"), ERR("k9", "unknown_command"));
+    assert(g_crypto_sets == 2 && !log_crypto_enabled());
+}
+
 static void test_radio_bad_arg(void)
 {
     reset();
@@ -1428,6 +1455,7 @@ int main(void)
     test_worst_case_fits();
     test_radio_off_on();
     test_radio_bad_arg();
+    test_diag_crypto();
     test_data_connect_busy_when_host_pending();
     test_data_connect_already_same_dnn();
     test_data_connect_other_dnn_busy();

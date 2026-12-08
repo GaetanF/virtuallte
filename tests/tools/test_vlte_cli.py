@@ -327,6 +327,37 @@ class Commands(CliTest):
         self.assertEqual(self.vlte("radio", "off", "--json"), ("{}\n", "", 0))
         self.assertEqual(srv.requests, ["radio off", "radio off"])
 
+    def test_diag_crypto(self):
+        srv = self.server("ue1", {"diag crypto on": {}, "diag crypto off": {},
+                                  "diag crypto status": {"crypto": True}})
+        self.assertEqual(self.vlte("diag", "crypto", "on"),
+                         ("diag crypto on\n", "", 0))
+        self.assertEqual(self.vlte("diag", "crypto", "off", "--json"),
+                         ("{}\n", "", 0))
+        self.assertEqual(self.vlte("diag", "crypto", "status"),
+                         ("crypto: on\n", "", 0))
+        self.assertEqual(self.vlte("diag", "crypto", "status", "--json"),
+                         ('{"crypto":true}\n', "", 0))
+        self.assertEqual(srv.requests, ["diag crypto on", "diag crypto off",
+                                        "diag crypto status",
+                                        "diag crypto status"])
+
+    def test_diag_crypto_status_off_and_bad_args(self):
+        self.server("ue1", {"diag crypto status": {"crypto": False}})
+        self.assertEqual(self.vlte("diag", "crypto", "status"),
+                         ("crypto: off\n", "", 0))
+        self.assertEqual(self.vlte("diag", "crypto")[2], 2)
+        self.assertEqual(self.vlte("diag", "crypto", "maybe")[2], 2)
+
+    def test_diag_crypto_addresses_one_instance(self):
+        a = self.server("ue1", {"diag crypto on": {}})
+        b = self.server("ue2", {"diag crypto on": {}})
+        self.assertEqual(self.vlte("-i", "ue2", "diag", "crypto", "on")[2], 0)
+        self.assertEqual((a.requests, b.requests), ([], ["diag crypto on"]))
+        out, err, rc = self.vlte("diag", "crypto", "on")     # two running
+        self.assertNotEqual(rc, 0)
+        self.assertEqual((a.requests, b.requests), ([], ["diag crypto on"]))
+
     def test_request_timeout_exit_4(self):
         self.server("ue1", {"status": SILENT})
         t0 = time.monotonic()

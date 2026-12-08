@@ -151,6 +151,13 @@ def cmd_radio(client, args):
     return client.request("radio", args.on), ["radio %s" % args.on]
 
 
+def cmd_diag_crypto(client, args):
+    res = client.request("diag", "crypto", args.on)
+    if args.on == "status":
+        return res, ["crypto: %s" % ("on" if res.get("crypto") else "off")]
+    return res, ["diag crypto %s" % args.on]
+
+
 def cmd_data_connect(client, args):
     res = client.request("data", "connect", *([args.apn] if args.apn else []))
     if res.get("already"):
@@ -243,6 +250,7 @@ def cmd_sms_send(client, args):
 COMMANDS = {
     "status": cmd_status,
     "radio": cmd_radio,
+    "diag crypto": cmd_diag_crypto,
     "data connect": cmd_data_connect,
     "data disconnect": cmd_data_disconnect,
     "voice list": cmd_voice_list,
@@ -630,6 +638,10 @@ def build_parser():
     add(sub, "status", help="modem, SIM, radio, registration, data, IMS, voice, SMS")
     opt = add(sub, "radio", help="software radio (as AT+CFUN / MBIM RADIO_STATE)")
     opt.add_argument("on", choices=["on", "off"])
+    diag = add(sub, "diag", help="diagnostics")
+    dgsub = diag.add_subparsers(dest="sub", required=True, metavar="TOPIC")
+    opt = add(dgsub, "crypto", help="crypto diagnostic log (keys, AKA values)")
+    opt.add_argument("on", choices=["on", "off", "status"], metavar="on|off|status")
     data = add(sub, "data", help="data session")
     dsub = data.add_subparsers(dest="sub", required=True, metavar="ACTION")
     opt = add(dsub, "connect")

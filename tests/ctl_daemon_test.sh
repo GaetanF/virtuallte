@@ -149,6 +149,8 @@ MODE=$(stat -c %a "$SOCK")
 [ "$MODE" = 660 ] || fail "control.sock mode $MODE"
 R=$(ctl req "1 status")
 case "$R" in *'"ok":true'*'"instance":"ctltest"'*) ;; *) fail "status: $R" ;; esac
+R=$(ctl req "2 diag crypto status")
+case "$R" in *'"ok":true'*'"crypto":false'*) ;; *) fail "diag crypto status: $R" ;; esac
 
 # --- (b) a live socket is never replaced --------------------------------
 INODE=$(stat -c %i "$SOCK")

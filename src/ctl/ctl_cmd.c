@@ -1383,6 +1383,30 @@ static void cmd_sms(struct ctl_client *c, const char *id, const char *args)
     }
 }
 
+/* diag crypto on|off|status: the crypto diagnostic channel of this process.
+ * Process-local, so it needs no engine hook. */
+static void cmd_diag(struct ctl_client *c, const char *id, const char *args)
+{
+    char buf[CTL_LINE_MAX], *w[ARGS_MAX];
+    int n = split_args(args, buf, sizeof(buf), w, 2);
+
+    if (n >= 1 && strcmp(w[0], "crypto")) {
+        reply_error(c, id, "unknown_command", "unknown diag command");
+    } else if (n == 2 && !strcmp(w[1], "status")) {
+        char out[128];
+        struct jw jw;
+
+        result_begin(&jw, out, sizeof(out), id);
+        jw_kbool(&jw, "crypto", log_crypto_enabled());
+        reply_result(c, id, &jw);
+    } else if (n == 2 && (!strcmp(w[1], "on") || !strcmp(w[1], "off"))) {
+        log_crypto_set_enabled(w[1][1] == 'n');
+        reply_ok(c, id);
+    } else {
+        reply_invalid(c, id, "usage: diag crypto on|off|status");
+    }
+}
+
 static const struct {
     const char *verb;
     void (*fn)(struct ctl_client *c, const char *id, const char *args);
@@ -1391,6 +1415,7 @@ static const struct {
     { "data", cmd_data },
     { "voice", cmd_voice },
     { "sms", cmd_sms },
+    { "diag", cmd_diag },
 };
 
 void ctl_cmd_exec(struct ctl_client *c, const char *id, const char *line, void *user)
