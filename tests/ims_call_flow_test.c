@@ -613,12 +613,19 @@ static void test_mo_call(struct sip_peer *peer, struct ims_service *svc)
             double usb_peak = 0;
             int16_t tone[160], got[160];
             struct usb_pcm_stats st;
+            struct timespec next;
 
             usb_pcm_set_streaming(USB_PCM_HOST_PLAY, true);
             usb_pcm_set_streaming(USB_PCM_HOST_CAPTURE, true);
             pthread_mutex_lock(&g_rtp.lock);
             g_rtp.voiced = 0;
             pthread_mutex_unlock(&g_rtp.lock);
+            /* The media clock fills the capture ring every 20 ms of
+             * monotonic time, catching up after a stall: the host reads on
+             * absolute 20 ms deadlines too, as an isochronous host does,
+             * so that a late wakeup here is made up rather than piling up
+             * in the ring. */
+            clock_gettime(CLOCK_MONOTONIC, &next);
             for (uint16_t q = 315; q < 345; q++) {
                 for (int i = 0; i < 160; i++)
                     tone[i] = (int16_t)(8000.0 * sin(2.0 * M_PI * 440.0 * i / 8000.0));
@@ -631,7 +638,12 @@ static void test_mo_call(struct sip_peer *peer, struct ims_service *svc)
                 acc = sqrt(acc / 160);
                 if (acc > usb_peak)
                     usb_peak = acc;
-                ms_sleep(20);
+                next.tv_nsec += 20000000L;
+                if (next.tv_nsec >= 1000000000L) {
+                    next.tv_nsec -= 1000000000L;
+                    next.tv_sec++;
+                }
+                clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &next, NULL);
             }
             usb_pcm_get_stats(&st);
             assert(usb_peak > 3000);          /* network tone to the host */
