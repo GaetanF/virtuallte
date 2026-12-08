@@ -695,6 +695,19 @@ int ims_service_init(struct ims_service **out,
     if (!out || !cfg)
         return -EINVAL;
     *out = NULL;
+    /* S1-5: protected registration does not exist yet. A `required` instance
+     * must never register unprotected, so it refuses to start (S3 removes
+     * this gate). Nothing is created or bound before the refusal. */
+    if (cfg->ims.enabled && cfg->ims.ipsec == UE_IMS_IPSEC_REQUIRED) {
+        if (cfg->ims.ipsec_policy == UE_IMS_IPSEC_POLICY_LAB_COMPAT)
+            LOG_WRN(IMS, "IMS: [ims] ipsec_policy=lab-compat offers the weaker "
+                    "hmac-sha2-256-128 and hmac-sha-1-96 algorithms in addition to "
+                    "the standard profile");
+        LOG_ERR(IMS, "IMS: [ims] ipsec=required, but IPsec registration is not "
+                "available in this build: refusing to start rather than register "
+                "unprotected");
+        return -ENOTSUP;
+    }
     svc = calloc(1, sizeof(*svc));
     if (!svc)
         return -ENOMEM;
