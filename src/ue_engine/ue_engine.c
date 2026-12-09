@@ -356,8 +356,9 @@ static void engine_reset_rrc_tracking(struct ue_context *ctx)
     ctx->n1_connected = false;
     ctx->secure_exchange_established = false;
     /* A Security Mode Command answered on this connection is answered
-     * again only on it (a T3560 retransmission): on the next one the same
-     * octets are a replay, checked as any command. */
+     * again, octet for octet, only on it (a T3560 resend kept as sent,
+     * accepted against 1054 for interoperability): on the next one the
+     * same octets are a replay, checked as any command. */
     ctx->smc_last_valid = false;
     ctx->auth_challenge_open = false;
     ctx->rrc_setup_unanswered = false;
@@ -1620,9 +1621,11 @@ static void engine_process_nas_event(struct ue_context *ctx,
         }
 
         /* The same command again, octet for octet, on the connection
-         * that answered it: a network retransmitting the command it keeps
-         * for T3560 (§5.4.2.7 b) has not had the Complete; answered
-         * again, as the first was. */
+         * that answered it: answered again, as the first was, for a
+         * network that resends the command it keeps for T3560 (§5.4.2.7
+         * b) instead of protecting it anew at the next COUNT as 1042
+         * asks. An interoperability accommodation: within one connection
+         * it accepts a DL COUNT a second time, which 1054 forbids. */
         if (ctx->secure_exchange_established &&
             ctx->dl_sec_hdr_valid && ctx->dl_sec_hdr_sht == NAS_SHT_INTEGRITY_PROTECTED_NEW_CTX &&
             ctx->smc_last_valid &&

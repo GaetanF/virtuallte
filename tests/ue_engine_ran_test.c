@@ -5774,7 +5774,11 @@ static void test_secctx_new_smc(void)
 
     /* The old context protects nothing more: its Configuration Update
      * Command is discarded, and the next uplink is the answer to a control
-     * under the new context, at COUNT 1. */
+     * under the new context, at COUNT 1. While 5G AKA still writes the new
+     * K_AMF into the current context, the old keys are already gone before
+     * the command, so this step proves little; it says something once the
+     * current context keeps its keys until the Security Mode Command
+     * (§4.4.2.6, 1032). */
     before = r.ul_nas;
     send_protected_settle(&r, &s, cuc_ack, sizeof(cuc_ack));
     assert_unanswered_since(&r, &s2, before);
@@ -5786,10 +5790,13 @@ static void test_secctx_new_smc(void)
 }
 
 /*
- * Invalidated: radio off, then on. Nothing persists across switch-off
- * here (no 5G NAS security context is kept in the USIM or the ME's
- * non-volatile memory): the registration at radio on is in clear, ngKSI 7,
- * with the SUCI.
+ * Radio off, then on: the context is gone, but no clause invalidates it.
+ * §4.4.2.1.3 (24501.txt:968; 965 for leaving 5GMM-DEREGISTERED) has the UE
+ * store the current native 5G NAS security context in the USIM or
+ * non-volatile memory on entering 5GMM-DEREGISTERED, and use it again.
+ * This UE keeps none there yet: the row pins that current behaviour (the
+ * registration at radio on in clear, ngKSI 7, with the SUCI) and is to be
+ * inverted when the context and the 5G-GUTI persist across switch-off.
  */
 static void test_secctx_radio_off_on(void)
 {
@@ -5815,9 +5822,12 @@ static void test_secctx_radio_off_on(void)
 
 /*
  * The same Security Mode Command again, octet for octet: on the connection
- * that answered it, a network retransmitting the command it keeps for
- * T3560 (§5.4.2.7 b, 24501.txt:5364) has not had the Complete, and is
- * answered again. On a later connection it can only be a replay, even
+ * that answered it, a network resending the command it keeps for T3560
+ * (§5.4.2.7 b, 24501.txt:5364) has not had the Complete, and is answered
+ * again. That is an interoperability accommodation, not the text: a
+ * retransmitted message is protected at the next COUNT (1042), and
+ * accepting the same COUNT twice departs from 1054 within one connection.
+ * On a later connection it can only be a replay, even
  * once the network has established secure exchange there: its COUNT was
  * accepted (1054), it fails its integrity check above the stored DL COUNT
  * (1044) and is answered Security Mode Reject #24 (5340, 5342), protected
