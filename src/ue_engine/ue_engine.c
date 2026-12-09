@@ -823,6 +823,16 @@ static void engine_process_nas_event(struct ue_context *ctx,
 /* T3516 (TS 24.501 table 10.2.1): 30 s from the 5G AKA challenge. */
 #define ENGINE_T3516_MS 30000u
 
+/*
+ * The integrity check of a Security Mode Command under the context it
+ * names (base_ctx), with the algorithms it selects; out_count is the DL
+ * COUNT it passed at. A context the UE already uses (the current one, same
+ * K_AMF) has accepted DL COUNTs: the estimate is above the stored one
+ * (§4.4.3.1, 24501.txt:1044), since "a given NAS COUNT value shall be
+ * accepted at most one time" (1054), so a replayed command fails here. A
+ * context new from 5G AKA (a new K_AMF) has accepted none: the command may
+ * be checked at COUNT 0 (5303).
+ */
 static int verify_smc_new_context_mac(struct ue_context *ctx,
                                       const struct ue_nas_security_ctx *base_ctx,
                                       const uint8_t *smc_payload,
@@ -833,16 +843,18 @@ static int verify_smc_new_context_mac(struct ue_context *ctx,
                                       uint8_t enc_alg,
                                       uint8_t ngksi,
                                       struct ue_nas_keys *out_keys,
-                                      bool *out_used_count0)
+                                      struct ue_nas_count *out_count)
 {
     struct ue_nas_security_ctx tmp;
     uint32_t mac_calc;
     uint32_t mac_rx;
     uint8_t mac_msg[1 + 256];
     size_t mac_msg_len;
+    bool same_kamf;
 
-    if (!ctx || !base_ctx || !smc_payload || smc_payload_len == 0 || !out_keys || !out_used_count0)
+    if (!ctx || !base_ctx || !smc_payload || smc_payload_len == 0 || !out_keys || !out_count)
         return -1;
+    same_kamf = base_ctx == &ctx->nas_sec;
     if (!ctx->dl_sec_hdr_valid ||
         ctx->dl_sec_hdr_sht != NAS_SHT_INTEGRITY_PROTECTED_NEW_CTX)
         return -1;
@@ -868,6 +880,11 @@ static int verify_smc_new_context_mac(struct ue_context *ctx,
             (unsigned)ngksi, (unsigned)int_alg, (unsigned)enc_alg);
 
     mac_rx = ctx->dl_sec_hdr_mac;
+    if (same_kamf && ctx->dl_sec_hdr_sqn <= tmp.dl_count.sqn) {
+        if (tmp.dl_count.overflow == 0xffff)
+            return -1;
+        tmp.dl_count.overflow++;
+    }
     tmp.dl_count.sqn = ctx->dl_sec_hdr_sqn;
     mac_msg[0] = ctx->dl_sec_hdr_sqn;
     memcpy(mac_msg + 1, smc_payload, smc_payload_len);
@@ -903,8 +920,14 @@ static int verify_smc_new_context_mac(struct ue_context *ctx,
     }
 
     if (mac_calc == mac_rx) {
-        *out_used_count0 = false;
+        *out_count = tmp.dl_count;
         return 0;
+    }
+    if (same_kamf) {
+        LOG_WRN(NAS, "Security Mode Command for the current context not "
+                "above its DL COUNT 0x%06x, or its MAC is wrong",
+                (unsigned)ue_nas_count_value(&base_ctx->dl_count));
+        return -1;
     }
 
     tmp.dl_count.overflow = 0;
@@ -939,7 +962,7 @@ static int verify_smc_new_context_mac(struct ue_context *ctx,
                 (unsigned)ue_nas_count_value(&tmp.dl_count));
     }
     if (mac_calc == mac_rx) {
-        *out_used_count0 = true;
+        *out_count = tmp.dl_count;
         return 0;
     }
 
@@ -1558,7 +1581,7 @@ static void engine_process_nas_event(struct ue_context *ctx,
         uint8_t ngksi = 0;
         bool duplicate_smc = false;
         bool smc_mac_ok = false;
-        bool smc_count0 = false;
+        struct ue_nas_count smc_count = { 0, 0 };
         bool using_non_current = false;
         struct ue_nas_security_ctx *target_ctx = NULL;
         struct ue_nas_keys derived_keys;
@@ -1628,7 +1651,7 @@ static void engine_process_nas_event(struct ue_context *ctx,
                                        enc_alg,
                                        ngksi,
                                        &derived_keys,
-                                       &smc_count0) == 0) {
+                                       &smc_count) == 0) {
             smc_mac_ok = true;
         }
 
@@ -1665,11 +1688,9 @@ static void engine_process_nas_event(struct ue_context *ctx,
             if (event->has_ngksi)
                 target_ctx->ngksi = ngksi;
             /* The command passed its integrity check at its own COUNT,
-             * which is now the stored DL COUNT (§4.4.3.3): a later
-             * downlink at or below it is a replay. */
-            if (smc_count0)
-                target_ctx->dl_count.overflow = 0;
-            target_ctx->dl_count.sqn = ctx->dl_sec_hdr_sqn;
+             * which is now the stored DL COUNT (§4.4.3.3, 5303-5304): a
+             * later downlink at or below it is a replay. */
+            target_ctx->dl_count = smc_count;
             target_ctx->active = true;
             if (using_non_current) {
                 ctx->nas_sec = *target_ctx;

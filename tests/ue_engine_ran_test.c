@@ -5251,6 +5251,57 @@ static void test_smc_replayed_caps_altered_rejected(void)
 }
 
 /*
+ * A Security Mode Command of the last connection replayed on a new one,
+ * before secure exchange: the current context (ngKSI 0) has accepted DL
+ * COUNTs 0 and 1, and "for a given 5G NAS security context, a given NAS
+ * COUNT value shall be accepted at most one time" (24501.txt:1054). Its
+ * integrity check, at a COUNT estimated above the stored one (1044),
+ * fails: §5.4.2.5 (5340, 5342) answers Security Mode Reject #24, under
+ * the context in use (5345). The stored DL COUNT is not lowered (1064
+ * moves it only after a successful check): the old Registration Accept
+ * replayed after it is discarded too, no Registration Complete answers it.
+ */
+static void test_smc_replay_on_new_connection_rejected(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s, s_old;
+    uint8_t accept_dl[512], plain[128];
+    size_t accept_len;
+    int before, n;
+
+    update_on_new_connection(&r, &s);
+    assert(s.dl_count == 2);
+    accept_len = s.last_dl_len;              /* the Accept, at COUNT 1 */
+    memcpy(accept_dl, s.last_dl, accept_len);
+
+    /* The Security Mode Command of the registration, byte for byte: the
+     * same octets (rig_establish_security), at DL COUNT 0. */
+    s_old = s;
+    s_old.dl_count = 0;
+    before = r.ul_nas;
+    send_smc(&r, &s_old, (uint8_t)((UE_NEA2 << 4) | UE_NIA2), 0, ue_caps,
+             sizeof(ue_caps), false);
+    assert(rig_wait_ul(&r, before, 3000));
+    n = rig_unprotect_ul(&r, &s, plain, sizeof(plain));
+    printf("  replayed SMC on a new connection: UL sht=0x%02x n=%d "
+           "type=0x%02x dl_count=0x%06x\n", r.last_ul_nas[1], n,
+           n >= 3 ? plain[2] : 0,
+           (unsigned)ue_nas_count_value(&r.e.ctx.nas_sec.dl_count));
+    assert(is_smc_reject(plain, n, 24));
+    assert(ue_nas_count_value(&r.e.ctx.nas_sec.dl_count) == 1);
+    assert(!r.e.ctx.secure_exchange_established);
+
+    before = r.ul_nas;
+    send_plain_settle(&r, accept_dl, accept_len);
+    assert_unanswered_since(&r, &s, before);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  a replayed Security Mode Command is rejected, the DL COUNT "
+           "kept ok\n");
+}
+
+/*
  * The security context table: which events keep the 5G NAS security
  * context (it protects the next uplink, at the UL COUNT that follows the
  * last one, under the same ngKSI) and which invalidate it (no ngKSI, no
@@ -5822,6 +5873,7 @@ int main(void)
     test_smc_mac_failure_keeps_t3540();
     test_smc_unsupported_algorithms_rejected();
     test_smc_replayed_caps_altered_rejected();
+    test_smc_replay_on_new_connection_rejected();
     test_secctx_rrc_release();
     test_secctx_t3510_local_release();
     test_secctx_t3540_local_release();
