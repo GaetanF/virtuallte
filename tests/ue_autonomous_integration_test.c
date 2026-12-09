@@ -776,11 +776,17 @@ static void test_down_up_between_polls_seen(void)
     assert(g_modem_state.connect_activated);
     assert(state_bridge_get_snapshot(&snap) == 0);
     printf("  down and up between polls: sm_state=%d host gen %u -> %u "
-           "ims gen %u -> %u\n", (int)snap.sm_state, (unsigned)gen0,
-           (unsigned)snap.host_session_gen, (unsigned)ims0,
+           "(reason %u cause %u) ims gen %u -> %u\n", (int)snap.sm_state,
+           (unsigned)gen0, (unsigned)snap.host_session_gen,
+           (unsigned)snap.host_release_reason,
+           (unsigned)snap.host_release_cause, (unsigned)ims0,
            (unsigned)snap.ims_session_gen);
     assert(snap.sm_state == UE_SM_ACTIVE);
     assert(snap.host_session_gen == gen0 + 1);
+    /* The core's Release Command (#36 "regular deactivation") answered
+     * the UE's request. */
+    assert(snap.host_release_reason == UE_DROP_UE_RELEASE);
+    assert(snap.host_release_cause == 36);
     assert(snap.ims_session_gen == ims0);
 
     state_bridge_shutdown_default();

@@ -2192,9 +2192,12 @@ static void test_release_wait_expiry_unbinds(void)
     n = rig_unprotect_ul(&r, &s, plain, sizeof(plain));
     assert(n > 0 && ul_sm_type(plain, n, &psi, &pti) == SM_MT_REL_REQUEST);
 
-    /* Short of the wait's end: still waiting, still bound. */
+    /* Short of the wait's end: still waiting, still bound, the wait ending
+     * 16 s after the request. Stopped 1 s short: the rig's clock is real
+     * time plus the virtual skew, and real time runs on meanwhile. */
+    assert(r.e.ctx.sm.next_step_deadline_ms == sent_at + 16000);
     left = sent_at + 16000 - rig_now(&r);
-    (void)rig_run_until(&r, left - 100, 100, sm_inactive);
+    (void)rig_run_until(&r, left - 1000, 100, sm_inactive);
     printf("  release wait, %llu ms after the request: sm.state=%d "
            "has_session=%d gen=%u\n",
            (unsigned long long)(rig_now(&r) - sent_at), (int)r.e.ctx.sm.state,
@@ -2205,7 +2208,7 @@ static void test_release_wait_expiry_unbinds(void)
     assert(ue_engine_snapshot(&r.e)->host_session_gen == gen0);
 
     /* Past it (16001 ms): released locally. */
-    assert(rig_run_until(&r, 200, 100, sm_inactive));
+    assert(rig_run_until(&r, 1200, 100, sm_inactive));
     printf("  release wait, %llu ms after the request: sm.state=%d "
            "has_session=%d gen=%u reason=%u cause=%u\n",
            (unsigned long long)(rig_now(&r) - sent_at), (int)r.e.ctx.sm.state,
