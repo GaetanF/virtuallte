@@ -1796,16 +1796,26 @@ static void engine_process_nas_event(struct ue_context *ctx,
                 "registration_requested=%d)",
                 event->config_update_ack_requested,
                 event->config_update_red);
-        /* §5.4.4.3: T3346 stops. A registration requested is held by MM
-         * until N1 is released (engine_enter_rrc_idle). */
-        engine_apply_mm_actions(
-            ctx, ue_mm_on_configuration_update_command(&ctx->mm,
-                                     event->config_update_ack_requested,
-                                     event->config_update_red,
-                                     event->config_update_no_other_ie,
-                                     ctx->up.state == UE_UP_ACTIVE,
-                                     now_ms),
-            now_ms);
+        /* §5.4.4.3: T3346 stops. A registration requested waits in MM for
+         * the release of N1 (engine_enter_rrc_idle), or starts at once
+         * when the network says N1 is kept. */
+        {
+            const struct ue_mm_config_update cu = {
+                .ack_requested = event->config_update_ack_requested,
+                .registration_requested = event->config_update_red,
+                .no_other_ie = event->config_update_no_other_ie,
+                .release_not_required = event->config_update_release_not_required,
+                .nssai_allowed = event->config_update_has_allowed_nssai,
+                .nssai_configured = event->config_update_has_configured_nssai,
+                .nssrg = event->config_update_has_nssrg,
+                .nssci = event->config_update_nssci,
+            };
+
+            engine_apply_mm_actions(
+                ctx, ue_mm_on_configuration_update_command(
+                         &ctx->mm, &cu, ctx->up.state == UE_UP_ACTIVE, now_ms),
+                now_ms);
+        }
         if (event->config_update_ack_requested) {
             uint8_t nas_buf[8];
             int nas_len = ue_nas_encode_configuration_update_complete(nas_buf, sizeof(nas_buf));
@@ -2537,6 +2547,13 @@ static int engine_real_tick(struct ue_context *ctx, uint64_t now_ms)
 
     /* 6. Tick user plane: process downlink data, state transitions */
     ue_up_tick(&ctx->up, now_ms);
+    {
+        bool up_active = ctx->up.state == UE_UP_ACTIVE;
+
+        if (up_active && !ctx->up_active_seen)
+            ue_mm_on_user_plane_set_up(&ctx->mm);
+        ctx->up_active_seen = up_active;
+    }
 
     return 0;
 }

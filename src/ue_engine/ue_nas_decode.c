@@ -354,6 +354,90 @@ static void walk_deregistration_request(const uint8_t *pdu, size_t len,
 }
 
 /*
+ * CONFIGURATION UPDATE COMMAND IEs (table 8.2.19.1.1) from the first one.
+ * Type 1 IEIs (high bit set) are one octet; 0x70 to 0x7F and 0x67 are TLV-E;
+ * 0x46 and 0x47 are TV of 2 and 8 octets; every other one is TLV. What is
+ * read: the Configuration update indication (D-, §9.11.3.18), the
+ * Additional configuration indication (C-, §9.11.3.74, bit 1 "release of
+ * N1 NAS signalling connection not required"), the Network slicing
+ * indication (9-, §9.11.3.36, bit 1 subscription changed), and the presence
+ * of the allowed NSSAI (15), configured NSSAI (31) and NSSRG information
+ * (70). A length that runs past the message ends the walk; nothing is then
+ * known of the IEs after it, and "no other IE" is not claimed.
+ */
+static void walk_configuration_update(const uint8_t *pdu, size_t len,
+                                      struct ue_nas_event *event)
+{
+    size_t pos = 3;
+    bool other = false, complete = true;
+
+    while (pos < len) {
+        uint8_t iei = pdu[pos];
+        size_t vlen;
+
+        if (iei >= 0x80) {
+            switch (iei >> 4) {
+            case 0x0D:
+                event->config_update_ack_requested = (iei & 0x01) != 0;
+                event->config_update_red = (iei & 0x02) != 0;
+                break;
+            case 0x0C:
+                event->config_update_release_not_required = (iei & 0x01) != 0;
+                other = true;
+                break;
+            case 0x09:
+                event->config_update_nssci = (iei & 0x01) != 0;
+                other = true;
+                break;
+            default:
+                other = true;
+                break;
+            }
+            pos++;
+            continue;
+        }
+        other = true;
+        if (iei == 0x46 || iei == 0x47) {
+            size_t total = iei == 0x46 ? 2 : 8;
+
+            if (len - pos < total) {
+                complete = false;
+                break;
+            }
+            pos += total;
+            continue;
+        }
+        if (iei_is_tlve(iei) || iei == 0x67) {
+            if (pos + 3 > len) {
+                complete = false;
+                break;
+            }
+            vlen = ((size_t)pdu[pos + 1] << 8) | pdu[pos + 2];
+            pos += 3;
+        } else {
+            if (pos + 2 > len) {
+                complete = false;
+                break;
+            }
+            vlen = pdu[pos + 1];
+            pos += 2;
+        }
+        if (vlen > len - pos) {
+            complete = false;
+            break;
+        }
+        pos += vlen;
+        if (iei == 0x15)
+            event->config_update_has_allowed_nssai = true;
+        else if (iei == 0x31)
+            event->config_update_has_configured_nssai = true;
+        else if (iei == 0x70)
+            event->config_update_has_nssrg = true;
+    }
+    event->config_update_no_other_ie = complete && !other;
+}
+
+/*
  * Decode a plain 5GMM message (EPD=0x7E, SHT=0x00).
  * Minimum 3 bytes: EPD + SHT + MsgType
  */
@@ -552,16 +636,7 @@ static int decode_mm_message(const uint8_t *pdu, size_t len,
 
     case NAS_MSG_CONFIGURATION_UPDATE_COMMAND:
         event->type = UE_NAS_EVENT_CONFIG_UPDATE_COMMAND;
-        /*
-         * configurationUpdateIndication is the first optional IE (IE1, IEI in
-         * high nibble = 0xD). Bit 1 of its value = acknowledgement requested
-         * (ACK), bit 2 = registration requested (RED), §9.11.3.18.
-         */
-        if (len >= 4 && (pdu[3] >> 4) == 0x0D) {
-            event->config_update_ack_requested = (pdu[3] & 0x01) != 0;
-            event->config_update_red = (pdu[3] & 0x02) != 0;
-            event->config_update_no_other_ie = (len == 4);
-        }
+        walk_configuration_update(pdu, len, event);
         return 0;
 
     case NAS_MSG_DL_NAS_TRANSPORT:

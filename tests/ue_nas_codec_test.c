@@ -841,6 +841,64 @@ static void test_config_update_red_bit(void)
     assert(!ev.config_update_red);
 }
 
+/*
+ * CONFIGURATION UPDATE COMMAND IE walk (table 8.2.19.1.1): D- indication
+ * (TV 1), 77 5G-GUTI (TLV-E), 54 TAI list (TLV), 15 allowed NSSAI (TLV),
+ * 46 local time zone (TV 2), 9- network slicing indication (TV 1, bit 1
+ * NSSCI, §9.11.3.36), 31 configured NSSAI (TLV), 70 NSSRG (TLV-E), C-
+ * additional configuration indication (TV 1, bit 1 SCMR, §9.11.3.74).
+ * The hand-written vectors follow those formats.
+ */
+static void test_config_update_ie_walk(void)
+{
+    struct ue_nas_event ev;
+    static const uint8_t hdr[3] = { 0x7e, 0x00, 0x54 };
+    uint8_t m[64];
+    size_t n;
+
+#define BUILD(...) do { static const uint8_t t_[] = { __VA_ARGS__ };        \
+        memcpy(m, hdr, 3); memcpy(m + 3, t_, sizeof(t_));                  \
+        n = 3 + sizeof(t_);                                                \
+        memset(&ev, 0, sizeof(ev));                                        \
+        assert(ue_nas_decode_event(m, n, &ev) == 0); } while (0)
+
+    /* "release not required" after a GUTI (TLV-E, 2 octets of length). */
+    BUILD(0xD2, 0x77, 0x00, 0x02, 0xAA, 0xBB, 0xC1);
+    assert(ev.config_update_red && ev.config_update_release_not_required);
+    assert(!ev.config_update_no_other_ie);
+    assert(!ev.config_update_has_allowed_nssai &&
+           !ev.config_update_has_configured_nssai &&
+           !ev.config_update_has_nssrg && !ev.config_update_nssci);
+
+    /* C0: SCMR clear, "no additional information". */
+    BUILD(0xD2, 0xC0);
+    assert(!ev.config_update_release_not_required);
+
+    /* Allowed NSSAI (15, TLV), TAI list (54), local time zone (46, TV 2),
+     * configured NSSAI (31), NSSRG (70, TLV-E), NSSCI (91). */
+    BUILD(0xD2, 0x54, 0x02, 0x01, 0x02, 0x46, 0x11, 0x15, 0x02, 0x01, 0x01,
+          0x31, 0x02, 0x01, 0x02, 0x70, 0x00, 0x01, 0x00, 0x91);
+    assert(ev.config_update_has_allowed_nssai &&
+           ev.config_update_has_configured_nssai && ev.config_update_has_nssrg);
+    assert(ev.config_update_nssci && !ev.config_update_no_other_ie);
+    BUILD(0xD2, 0x90);                    /* NSSCI clear */
+    assert(!ev.config_update_nssci);
+
+    /* An IE of unknown IEI is skipped by its length. */
+    BUILD(0xD2, 0x3C, 0x01, 0xFF, 0x15, 0x02, 0x01, 0x01);
+    assert(ev.config_update_red && ev.config_update_has_allowed_nssai);
+
+    /* The indication need not come first. */
+    BUILD(0x54, 0x01, 0x00, 0xD3);
+    assert(ev.config_update_red && ev.config_update_ack_requested);
+
+    /* A length past the end: what came before is kept, no "only IE". */
+    BUILD(0xD2, 0x15, 0x05, 0x01);
+    assert(ev.config_update_red && !ev.config_update_no_other_ie &&
+           !ev.config_update_has_allowed_nssai);
+#undef BUILD
+}
+
 int main(void)
 {
     test_suci_and_identity_response();
@@ -868,5 +926,6 @@ int main(void)
     test_decode_identity_type();
     test_smc_replayed_caps_and_smc_reject();
     test_config_update_red_bit();
+    test_config_update_ie_walk();
     return 0;
 }

@@ -6324,6 +6324,62 @@ static void test_red_only_t3540_expiry_releases_and_updates(void)
     printf("  RED alone: T3540 bounds the wait, one update ok\n");
 }
 
+/*
+ * §5.4.4.3 c (24501.txt:5719-5725): RED (D2, no acknowledgement) and an
+ * Additional configuration indication C1, "release of N1 NAS signalling
+ * connection not required" (§9.11.3.74): the registration update leaves
+ * at once on the existing connection, with no RRCRelease and no new RRC
+ * setup: one protected Registration Request of type 2.
+ */
+static void test_red_release_not_required_updates_on_connection(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    static const uint8_t cmd[] = { 0x7e, 0x00, 0x54, 0xD2, 0xC1 };
+    uint8_t plain[256];
+    int before, setups, n;
+
+    rig_init(&r, "208010123456789");
+    assert(rig_register(&r, &s));
+    setups = r.setup_requests;
+    before = r.ul_nas;
+    send_protected_settle(&r, &s, cmd, sizeof(cmd));
+    assert(rig_wait_ul(&r, before, 3000));
+    n = rig_unprotect_ul(&r, &s, plain, sizeof(plain));
+    printf("  release not required: UL type=0x%02x reg_type=%d\n",
+           n > 2 ? plain[2] : 0, n > 3 ? plain[3] & 0x07 : -1);
+    assert(n > 3 && plain[2] == 0x41 && (plain[3] & 0x07) == 2);
+    assert(r.setup_requests == setups);
+    assert(r.e.ctx.mm.pending_reg_trigger == UE_MM_REG_TRIGGER_CONFIG_UPDATE);
+    assert(!r.e.ctx.mm.config_update_registration_pending);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  RED with release not required: update on the connection ok\n");
+}
+
+/* The user plane set up while T3540 runs for a RED-only Command stops it
+ * (24501.txt:3683). */
+static void test_red_t3540_stopped_by_user_plane(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+
+    rig_init(&r, "208010123456789");
+    assert(rig_register(&r, &s));
+    red_command_answered(&r, &s, true, true);
+    assert(ue_nas_timer_running(&r.e.ctx.mm.timers.t3540));
+    bind_host_session(&r.e);
+    rig_tick(&r);                     /* the engine's next tick */
+    assert(r.e.ctx.up.state == UE_UP_ACTIVE);
+    assert(!ue_nas_timer_running(&r.e.ctx.mm.timers.t3540));
+    assert(r.e.ctx.mm.config_update_registration_pending);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  RED T3540 stopped when the user plane is set up ok\n");
+}
+
 static void test_red_forgotten_on_radio_off(void)
 {
     static struct engine_rig r;
@@ -6452,6 +6508,8 @@ int main(void)
     test_red_after_ran_loss_registers_once();
     test_red_forgotten_on_radio_off();
     test_red_only_t3540_expiry_releases_and_updates();
+    test_red_release_not_required_updates_on_connection();
+    test_red_t3540_stopped_by_user_plane();
     printf("ue_engine_ran_test: all passed\n");
     return 0;
 }

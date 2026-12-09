@@ -758,6 +758,7 @@ void ue_mm_init(struct ue_mm_ctx *mm, bool radio_on, bool sim_present)
     mm->n1_mode_attempts = 0;
     mm->answer_discarded = false;
     mm->t3540_after_accept = false;
+    mm->t3540_for_config_update = false;
     mm->config_update_registration_pending = false;
     memset(&mm->timers, 0, sizeof(mm->timers));
     mm->timers.t3502_value_ms = UE_MM_T3502_DEFAULT_MS;
@@ -1223,6 +1224,7 @@ void ue_mm_start_t3540(struct ue_mm_ctx *mm, uint64_t now_ms)
 {
     ue_nas_timer_start(&mm->timers.t3540, now_ms, UE_MM_T3540_MS);
     mm->t3540_after_accept = false;
+    mm->t3540_for_config_update = false;
     LOG_DBG(MM, "T3540 started: %u ms", (unsigned)UE_MM_T3540_MS);
 }
 
@@ -1554,27 +1556,53 @@ unsigned ue_mm_on_dl_nas_transport(struct ue_mm_ctx *mm)
     return mm_stop_t3346(mm);
 }
 
-unsigned ue_mm_on_configuration_update_command(struct ue_mm_ctx *mm,
-                                                bool ack_requested,
-                                                bool registration_requested,
-                                                bool no_other_ie,
-                                                bool up_established,
-                                                uint64_t now_ms)
+unsigned ue_mm_on_configuration_update_command(
+    struct ue_mm_ctx *mm, const struct ue_mm_config_update *c,
+    bool up_established, uint64_t now_ms)
 {
-    if (ack_requested)
+    if (c->ack_requested)
         mm_network_signalling_stops_t3540(mm);
-    /* One update, however many Commands ask for it before the release. */
-    if (registration_requested && mm->state == UE_MM_REGISTERED_HOME) {
-        mm->config_update_registration_pending = true;
-        LOG_DBG(MM, "registration update asked: it waits for the release "
-                "of the N1 signalling connection");
-        /* §5.3.1.3 e: the wait for the release is bounded by T3540 when
-         * the Command carries nothing else and no user-plane resources
-         * are set up. */
-        if (no_other_ie && !up_established)
-            ue_mm_start_t3540(mm, now_ms);
+    if (c->registration_requested && mm->state == UE_MM_REGISTERED_HOME) {
+        bool slicing = c->nssai_allowed || c->nssai_configured || c->nssrg ||
+                       c->nssci;
+
+        if (c->release_not_required && !slicing) {
+            /* §5.4.4.3 c (24501.txt:5719-5725): no release is coming; the
+             * registration update for mobility and periodic registration
+             * update starts on the existing N1 signalling connection. */
+            LOG_INF(MM, "registration update asked, release of N1 not "
+                    "required: started at once");
+            mm_request_registration(mm, mm_set_pending_config_update,
+                                    "configuration update registration");
+        } else {
+            /* One update, however many Commands ask for it before the
+             * release. */
+            mm->config_update_registration_pending = true;
+            LOG_DBG(MM, "registration update asked: it waits for the "
+                    "release of the N1 signalling connection");
+            /* §5.3.1.3 e (24501.txt:3617-3621): T3540 starts when the
+             * Command carries a new allowed or configured NSSAI, or the
+             * network slicing subscription change indication, or no other
+             * information element, and no user-plane resources are set
+             * up. */
+            if ((c->nssai_allowed || c->nssai_configured || c->nssci ||
+                 c->no_other_ie) && !up_established) {
+                ue_mm_start_t3540(mm, now_ms);
+                mm->t3540_for_config_update = true;
+            }
+        }
     }
     return mm_stop_t3346(mm);
+}
+
+void ue_mm_on_user_plane_set_up(struct ue_mm_ctx *mm)
+{
+    if (!mm->t3540_for_config_update ||
+        !ue_nas_timer_running(&mm->timers.t3540))
+        return;
+    ue_nas_timer_stop(&mm->timers.t3540);
+    mm->t3540_for_config_update = false;
+    LOG_DBG(MM, "T3540 stopped: the user-plane resources are set up");
 }
 
 /*

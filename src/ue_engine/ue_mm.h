@@ -181,6 +181,9 @@ struct ue_mm_ctx {
      * the registration update (§5.5.1.3.2 c) starts once the N1 signalling
      * connection is released (§5.4.4.3). */
     bool config_update_registration_pending;
+    /* T3540 was started for such a Command (§5.3.1.3 e): the user plane
+     * being set up stops it. */
+    bool t3540_for_config_update;
 };
 
 void ue_mm_init(struct ue_mm_ctx *mm, bool radio_on, bool sim_present);
@@ -267,12 +270,22 @@ unsigned ue_mm_on_registration_reject_ex(struct ue_mm_ctx *mm,
  * e): its expiry releases N1 locally. Returns the
  * ue_mm_action bits. */
 unsigned ue_mm_on_dl_nas_transport(struct ue_mm_ctx *mm);
-unsigned ue_mm_on_configuration_update_command(struct ue_mm_ctx *mm,
-                                                bool ack_requested,
-                                                bool registration_requested,
-                                                bool no_other_ie,
-                                                bool up_established,
-                                                uint64_t now_ms);
+/* The parts of a Configuration Update Command the update decisions read. */
+struct ue_mm_config_update {
+    bool ack_requested;
+    bool registration_requested;            /* RED */
+    bool no_other_ie;                       /* the indication is the only IE */
+    bool release_not_required;              /* Additional configuration ind. */
+    bool nssai_allowed, nssai_configured;   /* new NSSAI carried */
+    bool nssrg;                             /* NSSRG information carried */
+    bool nssci;                             /* slicing subscription changed */
+};
+unsigned ue_mm_on_configuration_update_command(
+    struct ue_mm_ctx *mm, const struct ue_mm_config_update *c,
+    bool up_established, uint64_t now_ms);
+/* The user-plane resources for PDU sessions are set up (§5.3.1.3 e): a T3540
+ * started for a Command that requested registration stops. */
+void ue_mm_on_user_plane_set_up(struct ue_mm_ctx *mm);
 /* T3540 starts (§5.3.1.3): the network is expected to release N1, and the
  * UE releases it locally on expiry. */
 void ue_mm_start_t3540(struct ue_mm_ctx *mm, uint64_t now_ms);

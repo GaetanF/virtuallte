@@ -388,6 +388,17 @@ static void test_t3511_expiry_restarts_registration(void)
     printf("  T3511 expiry restarts the registration ok\n");
 }
 
+/* A Configuration Update Command as MM is told of it (no NSSAI, no release
+ * indication); the NSSAI and release cases build the struct themselves. */
+static unsigned cuc(struct ue_mm_ctx *mm, bool ack, bool red, bool no_other,
+                    bool up, uint64_t now_ms)
+{
+    const struct ue_mm_config_update c = { .ack_requested = ack,
+        .registration_requested = red, .no_other_ie = no_other };
+
+    return ue_mm_on_configuration_update_command(mm, &c, up, now_ms);
+}
+
 /* A registered UE whose mobility update has started (no request yet). */
 static void mm_update_started(struct ue_mm_ctx *mm)
 {
@@ -1764,7 +1775,7 @@ static void test_t3346_stopped_by_config_update_command(void)
 
     mm_update_congested(&mm);
     assert(ue_nas_timer_running(&mm.timers.t3540));
-    act = ue_mm_on_configuration_update_command(&mm, true, false, false, false, 0);
+    act = cuc(&mm, true, false, false, false, 0);
     assert(!ue_nas_timer_running(&mm.timers.t3346));
     assert(ue_nas_timer_running(&mm.timers.t3540));
     assert(act == UE_MM_ACT_NONE && mm.register_requested);
@@ -1789,9 +1800,9 @@ static void test_t3540_after_accept_stopped_by_network_signalling(void)
     assert(!ue_nas_timer_running(&mm.timers.t3540));
 
     ue_mm_start_t3540_after_accept(&mm, 1000);
-    (void)ue_mm_on_configuration_update_command(&mm, false, false, false, false, 0);
+    (void)cuc(&mm, false, false, false, false, 0);
     assert(ue_nas_timer_running(&mm.timers.t3540));
-    (void)ue_mm_on_configuration_update_command(&mm, true, false, false, false, 0);
+    (void)cuc(&mm, true, false, false, false, 0);
     assert(!ue_nas_timer_running(&mm.timers.t3540));
 
     ue_mm_start_t3540_after_accept(&mm, 1000);
@@ -1803,7 +1814,7 @@ static void test_t3540_after_accept_stopped_by_network_signalling(void)
     ue_mm_start_t3540(&mm, 2000);
     (void)ue_mm_on_dl_nas_transport(&mm);
     ue_mm_on_network_common_procedure(&mm);
-    (void)ue_mm_on_configuration_update_command(&mm, true, false, false, false, 0);
+    (void)cuc(&mm, true, false, false, false, 0);
     assert(mm.timers.t3540.expires_ms == 12000);
     printf("  T3540 after an Accept stopped by network signalling only "
            "ok\n");
@@ -1832,8 +1843,8 @@ static void test_red_update_starts_at_n1_release(void)
 
     mm_registered_idle_procedure(&mm);
     id = mm.registration_attempt_id;
-    (void)ue_mm_on_configuration_update_command(&mm, true, true, false, false, 0);
-    (void)ue_mm_on_configuration_update_command(&mm, false, true, false, false, 0);
+    (void)cuc(&mm, true, true, false, false, 0);
+    (void)cuc(&mm, false, true, false, false, 0);
     assert(mm.procedure == UE_MM_PROC_IDLE && !mm.register_requested);
     assert(mm.registration_attempt_id == id);
 
@@ -1861,12 +1872,12 @@ static void test_red_absent_or_not_registered_asks_nothing(void)
     struct ue_mm_ctx mm;
 
     mm_registered_idle_procedure(&mm);
-    (void)ue_mm_on_configuration_update_command(&mm, true, false, false, false, 0);
+    (void)cuc(&mm, true, false, false, false, 0);
     ue_mm_on_idle(&mm, 5000);
     assert(mm.procedure == UE_MM_PROC_IDLE && !mm.register_requested);
 
     ue_mm_init(&mm, true, true);                 /* DEREGISTERED */
-    (void)ue_mm_on_configuration_update_command(&mm, true, true, false, false, 0);
+    (void)cuc(&mm, true, true, false, false, 0);
     assert(!mm.config_update_registration_pending);
     printf("  no RED, or not registered: nothing owed ok\n");
 }
@@ -1878,7 +1889,7 @@ static void test_red_forgotten_on_leaving_registered(void)
     struct ue_mm_ctx mm;
 
     mm_registered_idle_procedure(&mm);
-    (void)ue_mm_on_configuration_update_command(&mm, true, true, false, false, 0);
+    (void)cuc(&mm, true, true, false, false, 0);
     ue_mm_on_radio(&mm, false);
     assert(!mm.config_update_registration_pending);
     ue_mm_on_radio(&mm, true);
@@ -1886,12 +1897,12 @@ static void test_red_forgotten_on_leaving_registered(void)
     assert(mm.procedure == UE_MM_PROC_IDLE && !mm.register_requested);
 
     mm_registered_idle_procedure(&mm);
-    (void)ue_mm_on_configuration_update_command(&mm, true, true, false, false, 0);
+    (void)cuc(&mm, true, true, false, false, 0);
     ue_mm_on_sim(&mm, false);
     assert(!mm.config_update_registration_pending);
 
     mm_registered_idle_procedure(&mm);
-    (void)ue_mm_on_configuration_update_command(&mm, true, true, false, false, 0);
+    (void)cuc(&mm, true, true, false, false, 0);
     (void)ue_mm_on_nw_deregistration(&mm,
         &(struct ue_mm_nw_dereg){ .reregistration_required = false,
                                    .has_cause = true, .cause = 11 }, 1000);
@@ -1915,8 +1926,7 @@ static void test_red_only_starts_t3540_without_user_plane(void)
 
     /* RED alone, no user plane: T3540 runs, 10 s from the Command. */
     mm_registered_idle_procedure(&mm);
-    (void)ue_mm_on_configuration_update_command(&mm, true, true, true, false,
-                                                1000);
+    (void)cuc(&mm, true, true, true, false, 1000);
     assert(ue_nas_timer_running(&mm.timers.t3540));
     assert(mm.timers.t3540.expires_ms == 1000 + UE_MM_T3540_MS);
     act = ue_mm_tick(&mm, 1000 + UE_MM_T3540_MS - 1, &env_n1);
@@ -1930,25 +1940,139 @@ static void test_red_only_starts_t3540_without_user_plane(void)
 
     /* A release before the expiry stops T3540; the update starts once. */
     mm_registered_idle_procedure(&mm);
-    (void)ue_mm_on_configuration_update_command(&mm, true, true, true, false,
-                                                1000);
+    (void)cuc(&mm, true, true, true, false, 1000);
     ue_mm_on_idle(&mm, 2000);
     assert(!ue_nas_timer_running(&mm.timers.t3540));
     assert(mm.procedure == UE_MM_PROC_REGISTRATION);
 
     /* Not started: user-plane resources set up, other IEs, no RED. */
     mm_registered_idle_procedure(&mm);
-    (void)ue_mm_on_configuration_update_command(&mm, true, true, true, true,
-                                                1000);
+    (void)cuc(&mm, true, true, true, true, 1000);
     assert(!ue_nas_timer_running(&mm.timers.t3540));
     assert(mm.config_update_registration_pending);
-    (void)ue_mm_on_configuration_update_command(&mm, true, true, false,
-                                                false, 1000);
+    (void)cuc(&mm, true, true, false, false, 1000);
     assert(!ue_nas_timer_running(&mm.timers.t3540));
-    (void)ue_mm_on_configuration_update_command(&mm, true, false, true,
-                                                false, 1000);
+    (void)cuc(&mm, true, false, true, false, 1000);
     assert(!ue_nas_timer_running(&mm.timers.t3540));
     printf("  RED alone without user plane starts T3540 ok\n");
+}
+
+static unsigned cuc_full(struct ue_mm_ctx *mm,
+                         const struct ue_mm_config_update *c, bool up,
+                         uint64_t now_ms)
+{
+    return ue_mm_on_configuration_update_command(mm, c, up, now_ms);
+}
+
+/*
+ * §5.4.4.3 c (24501.txt:5719-5725): RED with an Additional configuration
+ * indication "release of N1 NAS signalling connection not required" and no
+ * allowed NSSAI, configured NSSAI, NSSRG information or slicing
+ * subscription change indication: "the UE shall, after the completion of
+ * the generic UE configuration update procedure, start a registration
+ * procedure for mobility and periodic registration update via the existing
+ * N1 NAS signalling connection". With any of those it is case a: wait for
+ * the release.
+ */
+static void test_red_release_not_required_starts_at_once(void)
+{
+    struct ue_mm_ctx mm;
+    uint32_t id;
+    struct ue_mm_config_update c = { .ack_requested = true,
+        .registration_requested = true, .release_not_required = true };
+
+    mm_registered_idle_procedure(&mm);
+    id = mm.registration_attempt_id;
+    (void)cuc_full(&mm, &c, false, 1000);
+    assert(mm.procedure == UE_MM_PROC_REGISTRATION);
+    assert(mm.registration_attempt_id == id + 1);
+    assert(mm.pending_reg_type == UE_MM_REG_MOBILITY_UPDATE);
+    assert(mm.pending_reg_trigger == UE_MM_REG_TRIGGER_CONFIG_UPDATE);
+    assert(!mm.config_update_registration_pending);
+    assert(!ue_nas_timer_running(&mm.timers.t3540));
+
+    /* With an NSSRG: case a, nothing at once, no T3540 (not in §5.3.1.3 e). */
+    mm_registered_idle_procedure(&mm);
+    c.nssrg = true;
+    (void)cuc_full(&mm, &c, false, 1000);
+    assert(mm.procedure == UE_MM_PROC_IDLE &&
+           mm.config_update_registration_pending);
+    assert(!ue_nas_timer_running(&mm.timers.t3540));
+
+    /* Without RED: nothing. */
+    mm_registered_idle_procedure(&mm);
+    c.nssrg = false;
+    c.registration_requested = false;
+    (void)cuc_full(&mm, &c, false, 1000);
+    assert(mm.procedure == UE_MM_PROC_IDLE && !mm.register_requested);
+
+    /* Under T3511 the request waits for it like any other. */
+    mm_update_sent(&mm, 1000);
+    (void)ue_mm_tick(&mm, 16000, &env_n1);
+    assert(ue_nas_timer_running(&mm.timers.t3511));
+    c.registration_requested = true;
+    (void)cuc_full(&mm, &c, false, 16000);
+    assert(mm.procedure == UE_MM_PROC_IDLE && mm.register_requested);
+    printf("  RED, release not required: update at once (not with NSSAI "
+           "IEs) ok\n");
+}
+
+/*
+ * §5.3.1.3 e (24501.txt:3617-3621): T3540 starts when the Command with RED
+ * carries "i) either new allowed NSSAI information or new configured NSSAI
+ * information or both; ii) the network slicing subscription change
+ * indication; or iii) no other information elements; and 2) the
+ * user-plane resources for PDU sessions have not been set up". It stops
+ * when "the user-plane resources for PDU sessions are set up"
+ * (24501.txt:3683), and only then, not for another T3540.
+ */
+static void test_red_nssai_cases_start_t3540(void)
+{
+    static const struct { bool allowed, configured, nssci, nssrg; } rows[] = {
+        { true, false, false, false }, { false, true, false, false },
+        { false, false, true, false },
+    };
+    struct ue_mm_ctx mm;
+    size_t i;
+
+    for (i = 0; i < sizeof(rows) / sizeof(rows[0]); i++) {
+        struct ue_mm_config_update c = { .registration_requested = true,
+            .nssai_allowed = rows[i].allowed,
+            .nssai_configured = rows[i].configured, .nssci = rows[i].nssci };
+
+        mm_registered_idle_procedure(&mm);
+        (void)cuc_full(&mm, &c, false, 1000);
+        assert(ue_nas_timer_running(&mm.timers.t3540));
+        assert(mm.timers.t3540.expires_ms == 1000 + UE_MM_T3540_MS);
+        assert(mm.config_update_registration_pending);
+        assert(mm.procedure == UE_MM_PROC_IDLE);
+
+        /* The user plane set up stops it; the update still waits. */
+        ue_mm_on_user_plane_set_up(&mm);
+        assert(!ue_nas_timer_running(&mm.timers.t3540));
+        assert(mm.config_update_registration_pending);
+
+        /* Not with the user plane already set up. */
+        mm_registered_idle_procedure(&mm);
+        (void)cuc_full(&mm, &c, true, 1000);
+        assert(!ue_nas_timer_running(&mm.timers.t3540));
+    }
+    /* Another IE (NSSRG alone, a GUTI): none of i, ii, iii. */
+    {
+        struct ue_mm_config_update c = { .registration_requested = true,
+                                          .nssrg = true };
+
+        mm_registered_idle_procedure(&mm);
+        (void)cuc_full(&mm, &c, false, 1000);
+        assert(!ue_nas_timer_running(&mm.timers.t3540));
+    }
+    /* A T3540 of another origin is left alone by the user plane. */
+    mm_registered_idle_procedure(&mm);
+    ue_mm_start_t3540(&mm, 1000);
+    ue_mm_on_user_plane_set_up(&mm);
+    assert(ue_nas_timer_running(&mm.timers.t3540));
+    printf("  RED with NSSAI IEs or NSSCI: T3540 per §5.3.1.3 e, stopped by "
+           "the user plane ok\n");
 }
 
 /* Under T3511 (a failed update) the request waits for the timer, as any
@@ -1960,7 +2084,7 @@ static void test_red_deferred_by_t3511(void)
     mm_update_sent(&mm, 1000);
     (void)ue_mm_tick(&mm, 1000 + 15000, &env_n1);   /* T3510 expiry */
     assert(ue_nas_timer_running(&mm.timers.t3511));
-    (void)ue_mm_on_configuration_update_command(&mm, false, true, false, false, 0);
+    (void)cuc(&mm, false, true, false, false, 0);
     ue_mm_on_idle(&mm, 17000);
     assert(mm.procedure == UE_MM_PROC_IDLE && mm.register_requested);
     assert(ue_nas_timer_running(&mm.timers.t3511));
@@ -3797,6 +3921,8 @@ int main(void)
     test_red_forgotten_on_leaving_registered();
     test_red_deferred_by_t3511();
     test_red_only_starts_t3540_without_user_plane();
+    test_red_release_not_required_starts_at_once();
+    test_red_nssai_cases_start_t3540();
     printf("ue_mm_test: all passed\n");
     return 0;
 }

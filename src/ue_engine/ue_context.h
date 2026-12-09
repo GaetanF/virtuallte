@@ -95,6 +95,9 @@ struct ue_context {
      * (§4.4.3.5): the tick releases N1 locally and deletes the ngKSI of
      * the current 5G NAS security context, before any other uplink. */
     bool nas_count_wrap_pending;
+    /* The user plane was active at the last engine tick: its becoming
+     * active is told to 5GMM once. */
+    bool up_active_seen;
     /*
      * Authentication is under way on this N1 connection: an Authentication
      * Request arrived at auth_challenge_ms and no Security Mode Command,

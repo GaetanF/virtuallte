@@ -232,6 +232,16 @@ struct ue_nas_event {
     bool config_update_red;
     /* The indication is the only IE of the Command. */
     bool config_update_no_other_ie;
+    /* Additional configuration indication: "release of N1 NAS signalling
+     * connection not required" (§9.11.3.74). */
+    bool config_update_release_not_required;
+    /* Network slicing indication: subscription changed (§9.11.3.36). */
+    bool config_update_nssci;
+    /* The Command carries an allowed NSSAI, a configured NSSAI, NSSRG
+     * information. */
+    bool config_update_has_allowed_nssai;
+    bool config_update_has_configured_nssai;
+    bool config_update_has_nssrg;
 };
 
 /*
