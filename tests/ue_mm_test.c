@@ -698,43 +698,58 @@ static void test_t3502_expiry_resets_counter_and_restarts(void)
 }
 
 /*
- * The host asks for the registration again while T3511 runs: the new
- * procedure starts at once, and when T3511 expires before its request has
- * left, T3511 just stops: no second procedure is started over it.
+ * An update that failed below 5 with the TAI in the list and 5U1 stays
+ * REGISTERED.NORMAL-SERVICE under T3511. There a new registration trigger
+ * starts its update at once (§5.2.3.2.1 a, 24501.txt:3455), and when T3511
+ * then expires before that request has left, it just stops: no second
+ * procedure is started over it.
  */
+static const struct ue_mm_env env_tai = { .rrc_connected = true,
+                                          .cell_available = true,
+                                          .tai_in_list = true };
+
 static void test_t3511_expiry_with_procedure_running_no_restart(void)
 {
     struct ue_mm_ctx mm;
+    uint64_t now = 1000;
     uint32_t attempt_id;
 
-    mm_registration_sent(&mm, 1000);
-    (void)ue_mm_tick(&mm, 16000, &env_cell);
-    assert(mm.timers.t3511.expires_ms == 26000);
-    ue_mm_request_register(&mm);
-    assert(mm.state == UE_MM_SEARCHING);
+    mm_update_started(&mm);
+    mm.pending_reg_trigger = UE_MM_REG_TRIGGER_LL_FAILURE;
+    (void)mm_attempt_times_out(&mm, &now, &env_tai);
+    assert(mm.substate == UE_MM_SUB_NORMAL_SERVICE);
+    assert(mm.timers.t3511.expires_ms == now + 10000);
+    ue_mm_request_mobility_update(&mm);
+    assert(ue_mm_update_in_progress(&mm));
     attempt_id = mm.registration_attempt_id;
-    assert(!(ue_mm_tick(&mm, 26000, &env_cell) &
+    assert(!(ue_mm_tick(&mm, now + 10000, &env_tai) &
              UE_MM_ACT_START_REGISTRATION));
     assert(!ue_nas_timer_running(&mm.timers.t3511));
     assert(mm.registration_attempt_id == attempt_id);
-    assert(mm.state == UE_MM_SEARCHING);
+    assert(ue_mm_update_in_progress(&mm));
     assert(mm.proc_step == UE_MM_STEP_WAIT_CELL_SELECTION);
     assert(ue_mm_next_deadline(&mm) == UINT64_MAX);
     printf("  T3511 expiry with a procedure running starts no other ok\n");
 }
 
-/* Table 10.2.1: T3511 and T3502 stop when a Registration Request is sent. */
+/*
+ * Table 10.2.1: T3511 and T3502 stop when a Registration Request is sent.
+ * T3511: the NORMAL-SERVICE update above, whose new request leaves while
+ * T3511 runs. T3502: no request may leave while it runs (see the deferral
+ * tests), so the stop is checked on the sending itself.
+ */
 static void test_retry_timers_stopped_on_registration_sent(void)
 {
     struct ue_mm_ctx mm;
     uint64_t now = 1000;
 
-    mm_registration_sent(&mm, now);
-    (void)ue_mm_tick(&mm, now + 15000, &env_cell);
+    mm_update_started(&mm);
+    mm.pending_reg_trigger = UE_MM_REG_TRIGGER_LL_FAILURE;
+    (void)mm_attempt_times_out(&mm, &now, &env_tai);
     assert(ue_nas_timer_running(&mm.timers.t3511));
-    ue_mm_request_register(&mm);           /* the host asks again */
+    ue_mm_request_mobility_update(&mm);
     ue_mm_transition_to_registering(&mm);
-    ue_mm_on_registration_sent(&mm, now + 16000);
+    ue_mm_on_registration_sent(&mm, now + 1000);
     assert(!ue_nas_timer_running(&mm.timers.t3511));
 
     now = 1000;
@@ -742,12 +757,105 @@ static void test_retry_timers_stopped_on_registration_sent(void)
     ue_mm_request_register(&mm);
     (void)mm_fail_n(&mm, &now, &env_cell, 5);
     assert(ue_nas_timer_running(&mm.timers.t3502));
-    ue_mm_request_register(&mm);
-    ue_mm_transition_to_registering(&mm);
     ue_mm_on_registration_sent(&mm, now + 1000);
     assert(!ue_nas_timer_running(&mm.timers.t3502));
     assert(!ue_nas_timer_running(&mm.timers.t3511));
     printf("  T3511 and T3502 stop when a request is sent ok\n");
+}
+
+/*
+ * §5.2.2.3.3 (24501.txt:3387-3390): in DEREGISTERED.ATTEMPTING-REGISTRATION
+ * the initial registration starts on the expiry of T3502 or T3511; while
+ * they run only emergency services or high-priority access may start one,
+ * and this UE has neither. A host request during T3502 only records that
+ * the registration is wanted: no procedure, T3502 untouched; at its expiry
+ * exactly one procedure starts.
+ */
+static void test_request_during_t3502_waits_for_expiry(void)
+{
+    struct ue_mm_ctx mm;
+    uint64_t now = 1000, t3502_at;
+    uint32_t attempt_id;
+
+    ue_mm_init(&mm, true, true);
+    ue_mm_request_register(&mm);
+    (void)mm_fail_n(&mm, &now, &env_cell, 5);
+    t3502_at = mm.timers.t3502.expires_ms;
+    attempt_id = mm.registration_attempt_id;
+
+    ue_mm_request_register(&mm);
+    printf("  register during T3502: state=%d procedure=%d t3502=%llu "
+           "(was %llu)\n", (int)mm.state, (int)mm.procedure,
+           (unsigned long long)mm.timers.t3502.expires_ms,
+           (unsigned long long)t3502_at);
+    assert(mm.register_requested);
+    assert(mm.state == UE_MM_DEREGISTERED);
+    assert(mm.procedure == UE_MM_PROC_IDLE);
+    assert(mm.registration_attempt_id == attempt_id);
+    assert(mm.timers.t3502.expires_ms == t3502_at);
+
+    assert(ue_mm_tick(&mm, t3502_at - 1, &env_cell) == UE_MM_ACT_NONE);
+    assert(mm.procedure == UE_MM_PROC_IDLE);
+    assert(ue_mm_tick(&mm, t3502_at, &env_cell) &
+           UE_MM_ACT_START_REGISTRATION);
+    assert(mm.registration_attempt_id == attempt_id + 1);
+    assert(mm.state == UE_MM_SEARCHING);
+    assert(mm.procedure == UE_MM_PROC_REGISTRATION);
+    assert(mm.attempt_counter == 0);
+    printf("  a register request during T3502 waits for its expiry ok\n");
+}
+
+/* The same with T3511 (24501.txt:3387-3388: emergency only). */
+static void test_request_during_t3511_waits_for_expiry(void)
+{
+    struct ue_mm_ctx mm;
+    uint32_t attempt_id;
+
+    mm_registration_sent(&mm, 1000);
+    (void)ue_mm_tick(&mm, 16000, &env_cell);
+    assert(mm.substate == UE_MM_SUB_ATTEMPTING_REGISTRATION);
+    attempt_id = mm.registration_attempt_id;
+    ue_mm_request_register(&mm);
+    assert(mm.procedure == UE_MM_PROC_IDLE);
+    assert(mm.state == UE_MM_DEREGISTERED);
+    assert(mm.registration_attempt_id == attempt_id);
+    assert(mm.timers.t3511.expires_ms == 26000);
+    assert(ue_mm_tick(&mm, 26000, &env_cell) & UE_MM_ACT_START_REGISTRATION);
+    assert(mm.registration_attempt_id == attempt_id + 1);
+    assert(mm.state == UE_MM_SEARCHING);
+    printf("  a register request during T3511 waits for its expiry ok\n");
+}
+
+/*
+ * §5.2.3.2.3 b (24501.txt:3469): in REGISTERED.ATTEMPTING-REGISTRATION-
+ * UPDATE the update starts on the expiry of T3502 or T3511; an upper-layer
+ * request bypasses them only for emergency or high-priority access (e, e1,
+ * e2), which this UE has not. A mobility or periodic request then only
+ * records the wish, and the pending update is kept.
+ */
+static void test_update_request_during_t3511_waits_for_expiry(void)
+{
+    struct ue_mm_ctx mm;
+    uint64_t now = 1000;
+    uint32_t attempt_id;
+
+    mm_update_started(&mm);
+    (void)mm_attempt_times_out(&mm, &now, &env_cell);
+    assert(mm.substate == UE_MM_SUB_ATTEMPTING_REGISTRATION_UPDATE);
+    attempt_id = mm.registration_attempt_id;
+    ue_mm_request_periodic_update(&mm);
+    ue_mm_request_register(&mm);
+    assert(!ue_mm_update_in_progress(&mm));
+    assert(mm.procedure == UE_MM_PROC_IDLE);
+    assert(mm.registration_attempt_id == attempt_id);
+    assert(mm.pending_reg_type == UE_MM_REG_MOBILITY_UPDATE);
+    assert(mm.pending_reg_trigger == UE_MM_REG_TRIGGER_MOBILITY_CHANGE);
+    assert(mm.timers.t3511.expires_ms == now + 10000);
+    assert(ue_mm_tick(&mm, now + 10000, &env_cell) &
+           UE_MM_ACT_START_REGISTRATION);
+    assert(ue_mm_update_in_progress(&mm));
+    assert(mm.registration_attempt_id == attempt_id + 1);
+    printf("  an update request during T3511 waits for its expiry ok\n");
 }
 
 /* Radio off and SIM removal end the registration: T3511 and T3502 stop. */
@@ -951,6 +1059,9 @@ int main(void)
     test_t3502_expiry_resets_counter_and_restarts();
     test_t3511_expiry_with_procedure_running_no_restart();
     test_retry_timers_stopped_on_registration_sent();
+    test_request_during_t3502_waits_for_expiry();
+    test_request_during_t3511_waits_for_expiry();
+    test_update_request_during_t3511_waits_for_expiry();
     test_retry_timers_stopped_on_radio_off_and_sim_removal();
     test_never_final_deregistered();
     test_lower_layer_failure_counts_attempt();

@@ -231,8 +231,8 @@ static unsigned mm_on_t3502_expiry(struct ue_mm_ctx *mm)
  * T3502 does. Neither ends the registration: it stays requested.
  *
  * An initial registration waits in DEREGISTERED.ATTEMPTING-REGISTRATION; at
- * 5 it also sets 5U2 and deletes the 5G-GUTI and ngKSI (and the TAI list
- * and last visited TAI the engine holds with them).
+ * 5 it also sets 5U2 and deletes the 5G-GUTI and ngKSI (the TAI list and
+ * last visited TAI it would delete too are not held yet).
  *
  * An update stays REGISTERED: below 5, NORMAL-SERVICE keeping 5U1 when the
  * current TAI is in the list, the update status is 5U1 and the trigger is
@@ -463,8 +463,33 @@ void ue_mm_set_profile(struct ue_mm_ctx *mm,
     mm->mnc_length = mnc_length;
 }
 
+/*
+ * In an ATTEMPTING substate, T3511 and T3502 hold the next attempt: the
+ * registration starts on their expiry (§5.2.2.3.3 a, §5.2.3.2.3 b). Only
+ * emergency services and high-priority access may start one while they run
+ * (b, b1, b2; e, e1, e2), and this UE has neither. A request then only
+ * records that the registration is wanted, keeping the pending one; the
+ * expiry starts it (mm_restart_if_required). In NORMAL-SERVICE, with T3511
+ * running after a failed update, a new trigger starts at once (§5.2.3.2.1).
+ */
+static bool mm_request_deferred(struct ue_mm_ctx *mm)
+{
+    if (mm->substate != UE_MM_SUB_ATTEMPTING_REGISTRATION &&
+        mm->substate != UE_MM_SUB_ATTEMPTING_REGISTRATION_UPDATE)
+        return false;
+    if (!ue_nas_timer_running(&mm->timers.t3511) &&
+        !ue_nas_timer_running(&mm->timers.t3502))
+        return false;
+    mm->register_requested = true;
+    LOG_DBG(MM, "registration requested: waits for %s to expire",
+            ue_nas_timer_running(&mm->timers.t3511) ? "T3511" : "T3502");
+    return true;
+}
+
 void ue_mm_request_register(struct ue_mm_ctx *mm)
 {
+    if (mm_request_deferred(mm))
+        return;
     mm->register_requested = true;
     mm_set_pending_initial_registration(mm);
     mm_invoke_pending_registration(mm);
@@ -472,6 +497,8 @@ void ue_mm_request_register(struct ue_mm_ctx *mm)
 
 void ue_mm_request_mobility_update(struct ue_mm_ctx *mm)
 {
+    if (mm_request_deferred(mm))
+        return;
     mm->register_requested = true;
     mm_set_pending_mobility_update(mm);
     mm_invoke_pending_registration(mm);
@@ -479,6 +506,8 @@ void ue_mm_request_mobility_update(struct ue_mm_ctx *mm)
 
 void ue_mm_request_periodic_update(struct ue_mm_ctx *mm)
 {
+    if (mm_request_deferred(mm))
+        return;
     mm->register_requested = true;
     mm_set_pending_periodic_update(mm);
     mm_invoke_pending_registration(mm);

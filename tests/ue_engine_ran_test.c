@@ -171,6 +171,7 @@ static void send_reject_then_release(struct engine_rig *r)
  * (720 s) instead, and nothing leaves while it runs. The registration stays
  * requested throughout. The UE holds a 5G-GUTI from an earlier
  * registration: the fifth failure of an initial registration deletes it.
+ * A host request during T3502 waits for its expiry.
  */
 static uint8_t rejects_wanted;
 
@@ -237,6 +238,41 @@ static void test_temporary_reject_retried(void)
     assert(r.reg_requests == 5);
     assert(r.e.ctx.mm.register_requested);
     assert(ue_nas_timer_running(&r.e.ctx.mm.timers.t3502));
+
+    /*
+     * The host asks to register during T3502 (24501.txt:3387-3390: only
+     * emergency or high-priority access may start one now, and this UE has
+     * neither): nothing leaves and T3502 runs on. At its expiry exactly one
+     * Registration Request leaves; its reject counts attempt 1 afresh.
+     */
+    {
+        uint64_t t3502_at = r.e.ctx.mm.timers.t3502.expires_ms;
+
+        assert(ue_engine_request_register(&r.e) == 0);
+        (void)rig_pump(&r, 1000, NULL);
+        printf("  register during T3502: setup_requests=%d reg_requests=%d "
+               "t3502=%llu (was %llu) procedure=%d\n", r.setup_requests,
+               r.reg_requests,
+               (unsigned long long)r.e.ctx.mm.timers.t3502.expires_ms,
+               (unsigned long long)t3502_at, (int)r.e.ctx.mm.procedure);
+        assert(r.setup_requests == 5);
+        assert(r.reg_requests == 5);
+        assert(r.e.ctx.mm.timers.t3502.expires_ms == t3502_at);
+        assert(r.e.ctx.mm.procedure == UE_MM_PROC_IDLE);
+
+        rig_advance(&r, t3502_at - rig_now(&r));   /* T3502 expires */
+        rejects_wanted = 1;
+        assert(rig_pump(&r, 5000, reject_counted));
+        (void)rig_pump(&r, 1000, NULL);
+        printf("  T3502 expiry: setup_requests=%d reg_requests=%d "
+               "attempt_counter=%u t3511=%d\n", r.setup_requests,
+               r.reg_requests, (unsigned)r.e.ctx.mm.attempt_counter,
+               (int)ue_nas_timer_running(&r.e.ctx.mm.timers.t3511));
+        assert(r.reg_requests == 6);
+        assert(r.setup_requests == 6);
+        assert(r.e.ctx.mm.attempt_counter == 1);
+        assert(ue_nas_timer_running(&r.e.ctx.mm.timers.t3511));
+    }
 
     (void)ue_engine_set_radio(&r.e, false);
     rig_deinit(&r);
