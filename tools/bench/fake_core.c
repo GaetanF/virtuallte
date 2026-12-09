@@ -29,6 +29,12 @@
  *                       setup and the heartbeats are still answered)
  *   modify <ue> <psi> <hex>   send the given 5GSM PDU Session Modification
  *                       Command (the whole message, EPD 0x2e first)
+ *   reauth <ue|*> [seq=N]   authenticate a registered UE again on its NAS
+ *                       connection (TS 24.501 §5.4.1.3: the AMF may at any
+ *                       time), with a new ngKSI; seq=N first sets the
+ *                       subscriber's next SEQ to N (1..2^43-1), so that a
+ *                       SEQ below the USIM's draws a synch failure. A
+ *                       Security Mode Command takes the new keys into use.
  * <ue> is the UE number in the milestone lines, or * for every UE.
  *
  * The UE's [sim] must use the key/OPc below and mcc 208 / mnc 01 (the
@@ -107,6 +113,11 @@ struct ue {
     char supi[FC_SUPI_MAX];     /* from the SUCI of its Registration Request */
     uint8_t rand[16];           /* of the challenge outstanding */
     bool challenged;            /* an Authentication Request is unanswered */
+    /* The keys of the challenge outstanding, in use from its Security Mode
+     * Command on (`keys` protects everything sent until then). */
+    struct ue_nas_keys new_keys;
+    uint8_t ngksi;              /* of the challenge outstanding or last one */
+    bool reauth;                /* authenticating again while registered */
     uint8_t seq;
     uint32_t pdu_id;
     bool setup, setup_complete, auth, security;
@@ -285,13 +296,14 @@ static void send_auth(struct ue *u)
     uint64_t seq = fc_hss_seq_he(&g_hss, u->supi);
 
     if (fc_hss_auth_request(&g_hss, u->supi, sim_k, sim_opc, u->rand,
-                            &u->keys, nas, sizeof(nas)) < 0) {
+                            &u->new_keys, nas, sizeof(nas)) < 0) {
         log_write(LOG_DOM_NAS, LOG_LVL_WARN, "ue%u: no authentication "
                   "vector (SEQ exhausted or no entropy)", u->idx);
         return;
     }
     log_write(LOG_DOM_NAS, LOG_LVL_DEBUG, "ue%u: challenge SEQ %llu", u->idx,
               (unsigned long long)seq);
+    nas[3] = u->ngksi;              /* ngKSI: native, value 0..6 */
     u->challenged = true;
     send_nas(u, nas, sizeof(nas));
 }
@@ -645,14 +657,26 @@ static void serve(const uint8_t *wire, size_t n, const struct sockaddr_in *from)
         u->challenged) {
         auth_failure(u, plain, (size_t)plen);
     } else if (plain[2] == NAS_MSG_AUTHENTICATION_RESPONSE && !u->auth) {
-        const uint8_t smc[] = { 0x7e,0,NAS_MSG_SECURITY_MODE_COMMAND,2,0 };
-        if (plen != 21 || memcmp(plain + 5, u->keys.res_star, 16) != 0) {
+        /* NIA2/NEA0, then the ngKSI of the challenge (TS 24.501 §8.2.25). */
+        const uint8_t smc[] = { 0x7e,0,NAS_MSG_SECURITY_MODE_COMMAND,2,
+                                u->ngksi };
+        if (plen != 21 || memcmp(plain + 5, u->new_keys.res_star, 16) != 0) {
             note(u, "authentication failed (check [sim] key/opc)");
             return;
         }
         u->auth = true;
         u->challenged = false;
+        u->keys = u->new_keys;
+        memset(&u->new_keys, 0, sizeof(u->new_keys));
+        /* The new context's downlink count starts at 0 with the Security
+         * Mode Command; what follows counts from there, as after the first
+         * authentication. */
+        u->seq = 0;
         send_protected(u, 3, 0, smc, sizeof(smc));
+    } else if (plain[2] == NAS_MSG_SECURITY_MODE_COMPLETE && u->reauth &&
+               u->auth) {
+        u->reauth = false;
+        note(u, "re-authenticated");
     } else if (plain[2] == NAS_MSG_SECURITY_MODE_COMPLETE && !u->security) {
         const uint8_t accept[] = { 0x7e,0,NAS_MSG_REGISTRATION_ACCEPT,1,1 };
         u->security = true;
@@ -789,6 +813,8 @@ static void cmd_forget(char **arg, int na, const char *line)
         if (!u->used)
             continue;
         memset(&u->keys, 0, sizeof(u->keys));
+        memset(&u->new_keys, 0, sizeof(u->new_keys));
+        u->reauth = u->challenged = false;
         u->seq = 0;
         u->auth = u->security = false;
         u->ims_registered = false;
@@ -864,6 +890,43 @@ static void cmd_modify(char **arg, int na, const char *line)
     reply("ok modify %zu ue", sent);
 }
 
+static void cmd_reauth(char **arg, int na, const char *line)
+{
+    unsigned long seq = 0;
+    unsigned sent = 0;
+
+    if (na < 2 || na > 3)
+        return reply("err usage: reauth <ue|*> [seq=N]");
+    if (na == 3 && (strncmp(arg[2], "seq=", 4) ||
+                    !parse_uint(arg[2] + 4, FC_SEQ_MAX, &seq) || seq < 1))
+        return reply("err bad seq");
+    if (!ue_selector_ok(arg[1]))
+        return reply("err no such ue");
+    log_write(LOG_DOM_NAS, LOG_LVL_INFO, "command: %s", line);
+    for (int i = 0; i < MAX_UES; i++) {
+        struct ue *u = &g_ues[i];
+
+        if (!ue_selected(arg[1], u) || !reachable(u) || !u->supi[0])
+            continue;
+        if (seq && fc_hss_set_seq_he(&g_hss, u->supi, seq) != 0)
+            continue;
+        /* A new challenge, under a new ngKSI (0..6, 7 means none). */
+        if (!u->reauth)
+            u->ngksi = (uint8_t)((u->ngksi + 1) % 7);
+        u->auth = false;
+        u->reauth = true;
+        u->challenged = false;
+        send_auth(u);
+        if (u->challenged) {
+            sent++;
+        } else {                    /* no vector: the old context stays */
+            u->auth = true;
+            u->reauth = false;
+        }
+    }
+    reply("ok reauth %u ue", sent);
+}
+
 /* One command line. */
 static void command(char *line)
 {
@@ -900,6 +963,8 @@ static void command(char *line)
         reply("ok silence %s", arg[1]);
     } else if (!strcmp(arg[0], "modify")) {
         cmd_modify(arg, na, orig);
+    } else if (!strcmp(arg[0], "reauth")) {
+        cmd_reauth(arg, na, orig);
     } else {
         reply("err unknown");
     }

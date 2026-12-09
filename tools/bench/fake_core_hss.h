@@ -55,6 +55,11 @@ void fc_hss_init(struct fc_hss *h, uint64_t initial_seq);
  * subscriber not seen yet). Reads only. */
 uint64_t fc_hss_seq_he(const struct fc_hss *h, const char *supi);
 
+/* Sets the SEQ the next vector of `supi` carries (creating its entry), as
+ * an operator would to replay an old counter: 1..FC_SEQ_MAX, else -1 and
+ * nothing changes. Also -1 for an empty SUPI. */
+int fc_hss_set_seq_he(struct fc_hss *h, const char *supi, uint64_t seq);
+
 /* Takes the SQN of one vector for `supi`: SEQ_HE with IND 0, written as 6
  * octets; SEQ_HE then counts one more. Every domain that challenges the
  * subscriber (NAS here, an IMS registrar) takes its SQN here. -1 for an

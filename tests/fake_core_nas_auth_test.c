@@ -248,6 +248,36 @@ static void test_fc_seq_counter_shared_accessor(void)
     CHECK(fc_hss_take_sqn(&hss, "", sqn) == -1);
 }
 
+static void test_fc_hss_set_seq_he(void)
+{
+    struct challenge c;
+
+    fc_hss_init(&hss, FC_SEQ_DEFAULT);
+    CHECK(challenge(SUPI, &c) == 0);
+    CHECK(challenge(SUPI, &c) == 0);
+    CHECK(c.seq == 2);
+    /* Back to 1 (below what the USIM has accepted): the next vector
+     * carries it, and counting goes on from there. */
+    CHECK(fc_hss_set_seq_he(&hss, SUPI, 1) == 0);
+    CHECK(fc_hss_seq_he(&hss, SUPI) == 1);
+    CHECK(challenge(SUPI, &c) == 0);
+    CHECK(c.seq == 1);
+    CHECK(c.mac_ok && c.res_star_ok);
+    CHECK(fc_hss_seq_he(&hss, SUPI) == 2);
+    /* Never below 1, never above the last SEQ, never without a SUPI:
+     * refused, the counter unchanged. */
+    CHECK(fc_hss_set_seq_he(&hss, SUPI, 0) == -1);
+    CHECK(fc_hss_set_seq_he(&hss, SUPI, FC_SEQ_MAX + 1) == -1);
+    CHECK(fc_hss_set_seq_he(&hss, "", 5) == -1);
+    CHECK(fc_hss_seq_he(&hss, SUPI) == 2);
+    CHECK(fc_hss_set_seq_he(&hss, SUPI, FC_SEQ_MAX) == 0);
+    CHECK(challenge(SUPI, &c) == 0);
+    CHECK(c.seq == FC_SEQ_MAX);
+    /* A subscriber not seen yet gets its entry at that SEQ. */
+    CHECK(fc_hss_set_seq_he(&hss, OTHER, 500) == 0);
+    CHECK(fc_hss_seq_he(&hss, OTHER) == 500);
+}
+
 static void test_fc_hss_full_table_gives_up_least_recent(void)
 {
     char supi[FC_SUPI_MAX];
@@ -275,6 +305,7 @@ int main(void)
     test_fc_nas_auts_resyncs_and_registers();
     test_fc_nas_bad_mac_s_rejected();
     test_fc_seq_counter_shared_accessor();
+    test_fc_hss_set_seq_he();
     test_fc_hss_full_table_gives_up_least_recent();
     if (failures) {
         fprintf(stderr, "fake_core_nas_auth_test: %d failure(s)\n", failures);

@@ -62,6 +62,14 @@ uint64_t fc_hss_seq_he(const struct fc_hss *h, const char *supi)
     return s ? s->seq_he : h->initial_seq;
 }
 
+int fc_hss_set_seq_he(struct fc_hss *h, const char *supi, uint64_t seq)
+{
+    if (!supi_ok(supi) || seq < 1 || seq > FC_SEQ_MAX)
+        return -1;
+    entry(h, supi)->seq_he = seq;
+    return 0;
+}
+
 static void put48(uint8_t b[6], uint64_t v)
 {
     for (int i = 5; i >= 0; i--, v >>= 8)

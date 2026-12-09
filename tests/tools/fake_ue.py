@@ -260,6 +260,10 @@ class Ue:
     def challenge(self):
         """(RAND, SQN) of the next Authentication Request, its MAC-A
         checked (TS 33.102 §6.3.3)."""
+        return self.challenge_ksi()[:2]
+
+    def challenge_ksi(self):
+        """As challenge, and the request's ngKSI."""
         nas = self.recv_nas()
         assert nas is not None, "no Authentication Request"
         auth = plain_nas(nas)
@@ -268,17 +272,21 @@ class Ue:
         sqn = _xor(autn[:6], milenage_f2345(K, OPC, rand)[3])
         assert milenage_f1(K, OPC, rand, sqn, autn[6:8]) == autn[8:], \
             "MAC-A does not verify"
-        return rand, sqn
+        return rand, sqn, auth[3] & 7
 
     def answer(self, rand):
         """The Authentication Response to RAND, then the Security Mode
-        Complete."""
+        Complete; returns the Security Mode Command as received (its
+        security header included)."""
         res, ck, ik, _ = milenage_f2345(K, OPC, rand)
         self.send_nas(bytes([0x7e, 0, 0x57, 0x2d, 0x10]) +
                       res_star(ck, ik, rand, res))
-        smc = plain_nas(self.recv_nas())
+        nas = self.recv_nas()
+        assert nas is not None, "no Security Mode Command"
+        smc = plain_nas(nas)
         assert smc[2] == 0x5d, "expected Security Mode Command"
         self.send_nas(bytes([0x7e, 0, 0x5e]))
+        return nas
 
     def authenticate(self):
         """Answer an Authentication Request and the Security Mode Command;

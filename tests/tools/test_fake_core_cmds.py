@@ -194,6 +194,63 @@ class AuthTest(unittest.TestCase):
         for secret in (fake_ue.K, fake_ue.OPC, rand, rand2):
             self.assertNotIn(secret.hex(), log)
 
+    def reauth_done(self, ue, rand, ngksi):
+        """Answer the re-authentication: Security Mode Command (integrity
+        protected with the new context, SHT 3) with the request's ngKSI."""
+        smc = ue.answer(rand)
+        self.assertEqual(smc[1], 3)
+        self.assertEqual(fake_ue.plain_nas(smc)[4] & 7, ngksi)
+        # No Registration Accept follows: the UE stays registered.
+        self.assertIsNone(ue.recv_nas(0.3))
+
+    def test_reauth_registered_ue(self):
+        core = self.core()
+        ue = core.ue()
+        self.assertEqual(fake_ue.seq_ind(ue.register()), (1, 0))
+        self.assertEqual(core.cmd("reauth 0"), "ok reauth 1 ue")
+        rand, sqn, ngksi = ue.challenge_ksi()
+        # A new challenge on the NAS connection: the next SEQ, a new ngKSI.
+        self.assertEqual(fake_ue.seq_ind(sqn), (2, 0))
+        self.assertEqual(ngksi, 1)
+        self.reauth_done(ue, rand, 1)
+        # Again, on every registered UE: ngKSI 2.
+        self.assertEqual(core.cmd("reauth *"), "ok reauth 1 ue")
+        rand, sqn, ngksi = ue.challenge_ksi()
+        self.assertEqual((fake_ue.seq_ind(sqn), ngksi), ((3, 0), 2))
+        self.reauth_done(ue, rand, 2)
+        # The session goes on: a PDU session is still served.
+        ue.establish(1, 5)
+        sm, _ = ue.sm_message()
+        self.assertEqual(sm[3], 0xc2)
+        self.assertIn("command: reauth 0", core.log())
+
+    def test_reauth_behind_resyncs(self):
+        core = self.core("--initial-seq", "50")
+        ue = core.ue()
+        self.assertEqual(fake_ue.seq_ind(ue.register()), (50, 0))
+        self.assertEqual(core.cmd("reauth 0 seq=1"), "ok reauth 1 ue")
+        rand, sqn, ngksi = ue.challenge_ksi()
+        self.assertEqual(fake_ue.seq_ind(sqn), (1, 0))
+        # The USIM has accepted SEQ 50: SEQ 1 is not fresh, synch failure.
+        ue.synch_failure(rand, (50 << 5).to_bytes(6, "big"))
+        rand2, sqn2, ngksi2 = ue.challenge_ksi()
+        self.assertEqual(fake_ue.seq_ind(sqn2), (51, 0))
+        self.assertEqual(ngksi2, ngksi)
+        self.reauth_done(ue, rand2, ngksi)
+        log = core.log()
+        for secret in (fake_ue.K, fake_ue.OPC, rand, rand2):
+            self.assertNotIn(secret.hex(), log)
+
+    def test_reauth_arguments(self):
+        core = self.core()
+        self.assertEqual(core.cmd("reauth"),
+                         "err usage: reauth <ue|*> [seq=N]")
+        self.assertEqual(core.cmd("reauth 7"), "err no such ue")
+        for bad in ("seq=0", "seq=x", "seq=", "seq=8796093022208", "1"):
+            self.assertEqual(core.cmd("reauth * " + bad), "err bad seq")
+        # No registered UE: nothing to send.
+        self.assertEqual(core.cmd("reauth *"), "ok reauth 0 ue")
+
     def test_bad_mac_s_rejected(self):
         core = self.core()
         ue = core.ue()
