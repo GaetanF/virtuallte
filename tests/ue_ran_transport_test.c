@@ -491,11 +491,12 @@ static void test_restart_drops_queued_rrc(void)
     wait_event_after(ev);             /* queued, not dequeued */
 
     ue_ran_transport_stop(&t);
+    /* Start sends the first heartbeat at once: drained after it, it is lost. */
+    loopback_gnb_drain(&g_gnb);
     assert(ue_ran_transport_start(&t) == 0);
     n = ue_ran_transport_recv_rrc_pdu(&t, got, sizeof(got), &meta);
     assert(n == 0);                   /* gone with its session */
 
-    loopback_gnb_drain(&g_gnb);
     assert(loopback_gnb_wait_heartbeat(&g_gnb, 500, &ue, NULL) == 0);
     ev = atomic_load(&g_events);
     gnb_send_hb_ack(&ue);
