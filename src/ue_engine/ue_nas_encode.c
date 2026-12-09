@@ -220,16 +220,13 @@ int ue_nas_encode_suci(uint8_t *buf, size_t buf_len,
     return (int)pos;
 }
 
-/* The three forms of a Registration Request this encoder writes. */
+/* The two forms of a Registration Request this encoder writes. */
 enum reg_req_form {
     /* Every IE the UE sends (table 8.2.6.1.1 order). */
     REG_REQ_COMPLETE,
-    /* The plain initial message without a valid 5G NAS security context:
-     * the cleartext IEs, and the requested NSSAI the gNB may read for AMF
-     * selection. */
-    REG_REQ_INITIAL_PLAIN,
-    /* The cleartext IEs of TS 24.501 §4.4.6 only, for the protected
-     * initial message that carries the rest in a NAS message container. */
+    /* The cleartext IEs of TS 24.501 §4.4.6 only: the plain initial message
+     * without a valid 5G NAS security context, and the outer part of the
+     * protected one, which carries the rest in a NAS message container. */
     REG_REQ_CLEARTEXT_ONLY,
 };
 
@@ -260,9 +257,10 @@ static size_t put_psi_bitmap(uint8_t *b, uint8_t iei, uint16_t psis)
  *     ngKSI|regType, mobileIdentity, mmCapability(0x10), ueSecurityCapability(0x2E),
  *     requestedNSSAI(0x2F), updateType(0x53)
  *
- * The plain initial form omits IEs Open5GS rejects in an unprotected
- * InitialUEMessage. requestedNSSAI is kept there because the gNB uses it
- * for AMF selection and strips it before forwarding the NAS PDU.
+ * The cleartext form carries the IEs TS 24.501 §4.4.6 lists as cleartext
+ * and no other: without a security context, the rest (requested NSSAI
+ * included) reaches the network in the Security Mode Complete's NAS
+ * message container.
  */
 static int encode_reg_req(uint8_t *buf, size_t buf_len, const char *imsi,
                           unsigned mnc_length, uint8_t slice_sst,
@@ -301,7 +299,7 @@ static int encode_reg_req(uint8_t *buf, size_t buf_len, const char *imsi,
     if (complete)
         need += 3 + 3 + (o->has_ul_data_status ? 4 : 0) +
                 (o->has_pdu_status ? 4 : 0);        /* 10, 53, 40, 50 */
-    if (form != REG_REQ_CLEARTEXT_ONLY && slice_sst > 0)
+    if (complete && slice_sst > 0)
         need += 4;                                  /* 2F */
     if (buf_len < need)
         return -1;
@@ -354,7 +352,7 @@ static int encode_reg_req(uint8_t *buf, size_t buf_len, const char *imsi,
      * requestedNSSAI (IEI=0x2F, TLV). One S-NSSAI entry (SST only):
      *   total len=2, entry_len=1, entry_value=<SST>. Omitted if slice_sst==0.
      */
-    if (form != REG_REQ_CLEARTEXT_ONLY && slice_sst > 0) {
+    if (complete && slice_sst > 0) {
         buf[pos++] = 0x2F;
         buf[pos++] = 0x02;
         buf[pos++] = 0x01;
@@ -381,9 +379,8 @@ static int encode_reg_req(uint8_t *buf, size_t buf_len, const char *imsi,
     LOG_DBG(NAS, "Registration Request: regType=%u ngKSI/regType=0x%02x mid_len=%d total=%zu (%s, %s)",
             reg_type, buf[3], mid_len, pos,
             (guti && guti_len > 0) ? "GUTI" : "SUCI",
-            form == REG_REQ_COMPLETE ? "complete" :
-            form == REG_REQ_INITIAL_PLAIN ? "initial-cleartext" : "cleartext-only");
-    if (form != REG_REQ_CLEARTEXT_ONLY && slice_sst > 0)
+            complete ? "complete" : "cleartext");
+    if (complete && slice_sst > 0)
         LOG_DBG(NAS, "  requestedNSSAI: SST=%u (encoded)", slice_sst);
 
     return (int)pos;
@@ -400,7 +397,7 @@ int ue_nas_encode_registration_request_ex(uint8_t *buf, size_t len,
 {
     return encode_reg_req(buf, len, imsi, mnc_length, slice_sst, guti,
                           guti_len, ngksi, o,
-                          initial_cleartext ? REG_REQ_INITIAL_PLAIN
+                          initial_cleartext ? REG_REQ_CLEARTEXT_ONLY
                                             : REG_REQ_COMPLETE);
 }
 
@@ -429,7 +426,7 @@ int ue_nas_encode_registration_request(uint8_t *buf, size_t buf_len,
  * NAS message container (IEI 0x71, TLV-E, §9.11.3.33) after the cleartext
  * IEs, and the whole is integrity protected (SHT 1). The ciphering and the
  * MAC use the same UL NAS COUNT, which the message consumes like any other
- * protected uplink. Without one, the plain initial form goes unprotected.
+ * protected uplink. Without one, the cleartext IEs go unprotected.
  */
 int ue_nas_build_initial_registration(uint8_t *out, size_t cap,
                                       struct ue_nas_security_ctx *sec,
@@ -446,7 +443,7 @@ int ue_nas_build_initial_registration(uint8_t *out, size_t cap,
 
     if (!sec || !sec->active || ngksi >= 7)
         return encode_reg_req(out, cap, imsi, mnc_length, slice_sst, guti,
-                              guti_len, ngksi, o, REG_REQ_INITIAL_PLAIN);
+                              guti_len, ngksi, o, REG_REQ_CLEARTEXT_ONLY);
 
     full_len = encode_reg_req(full, sizeof(full), imsi, mnc_length,
                               slice_sst, guti, guti_len, ngksi, o,

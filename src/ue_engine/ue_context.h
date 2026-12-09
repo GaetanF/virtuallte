@@ -8,6 +8,7 @@
 #include "../runtime/ue_instance_config.h"
 #include "ue_mm.h"
 #include "ue_nas_decode.h"
+#include "ue_nas_encode.h"
 #include "ue_nas_security.h"
 #include "ue_ran_transport.h"
 #include "ue_sm.h"
@@ -106,6 +107,11 @@ struct ue_context {
      * subsequent (mobility/periodic) Registration Requests. */
     uint8_t reg_ngksi;
     bool reg_ngksi_valid;
+    /* The initial Registration Request of the current N1 signalling
+     * connection, as sent (valid while RRC stays connected). */
+    bool initial_reg_valid;
+    uint8_t initial_reg_ngksi;
+    struct ue_nas_reg_req_opts initial_reg_opts;
 
     /* T3512 periodic registration timer value (seconds) from Reg. Accept. */
     uint32_t t3512_seconds;

@@ -192,14 +192,14 @@ static uint8_t engine_reg_type(const struct ue_mm_ctx *mm)
 }
 
 /*
- * ngKSI to advertise in a Registration Request: the network-assigned key set
- * identifier for mobility/periodic updates with an existing security context,
- * otherwise 7 ("no key available") for initial registration.
+ * ngKSI to advertise in a Registration Request, whatever its type: the one
+ * of the current 5G NAS security context when it is valid (active, and
+ * named), otherwise 7, "no key is available" (TS 24.501 §9.11.3.32).
  */
 static uint8_t engine_reg_ngksi(const struct ue_context *ctx)
 {
-    if (ctx->reg_ngksi_valid && engine_reg_type(&ctx->mm) != 1)
-        return ctx->reg_ngksi;
+    if (ctx->nas_sec.active && ctx->nas_sec.ngksi < 7)
+        return ctx->nas_sec.ngksi;
     return 7;
 }
 
@@ -261,10 +261,8 @@ static int engine_build_initial_registration(struct ue_context *ctx,
         .follow_on = true,
     };
     uint8_t ngksi = engine_reg_ngksi(ctx);
+    int n;
 
-    /* A protected message names the context that protects it. */
-    if (ngksi != 7 && ctx->nas_sec.active)
-        ngksi = ctx->nas_sec.ngksi;
     if (!ctx->guti_len && !ue_plmn_is_set(&ctx->home_plmn)) {
         LOG_ERR(NAS, "no home PLMN (no SIM): no SUCI, Registration Request not sent");
         return -1;
@@ -273,18 +271,46 @@ static int engine_build_initial_registration(struct ue_context *ctx,
         o.has_pdu_status = true;
         o.pdu_status = engine_pdu_session_status(ctx);
     }
-    return ue_nas_build_initial_registration(
+    n = ue_nas_build_initial_registration(
         buf, cap, &ctx->nas_sec,
         ctx->cfg.sim.imsi,
         (unsigned)strlen(ctx->home_plmn.mnc),
         ctx->cfg.network.slice_sst,
         ctx->guti_len ? ctx->guti : NULL, ctx->guti_len,
         ngksi, &o);
+    /* Kept for the Security Mode Complete of this connection, whose NAS
+     * message container is this same request, entire (§4.4.6 a). */
+    ctx->initial_reg_valid = n > 0;
+    ctx->initial_reg_opts = o;
+    ctx->initial_reg_ngksi = ngksi;
+    return n;
+}
+
+/*
+ * The complete Registration Request for the Security Mode Complete's NAS
+ * message container (TS 24.501 §4.4.6 a, §5.4.2.3): the initial message
+ * this connection carried, with its ngKSI and its IEs, when it carried one;
+ * otherwise the request as it stands now.
+ */
+static int engine_encode_smc_container(const struct ue_context *ctx,
+                                       uint8_t *buf, size_t cap)
+{
+    if (!ctx->initial_reg_valid)
+        return engine_encode_registration_request(ctx, buf, cap, 0);
+    if (!ctx->guti_len && !ue_plmn_is_set(&ctx->home_plmn))
+        return -1;
+    return ue_nas_encode_registration_request_ex(
+        buf, cap, ctx->cfg.sim.imsi,
+        (unsigned)strlen(ctx->home_plmn.mnc),
+        ctx->cfg.network.slice_sst,
+        ctx->guti_len ? ctx->guti : NULL, ctx->guti_len,
+        ctx->initial_reg_ngksi, &ctx->initial_reg_opts, 0);
 }
 
 static void engine_reset_rrc_tracking(struct ue_context *ctx)
 {
     ctx->rrc_state = UE_RRC_IDLE;
+    ctx->initial_reg_valid = false;
     ctx->rrc_setup_request_ms = 0;
     ctx->rrc_setup_complete_ms = 0;
     ctx->post_setup_pdu_count = 0;
@@ -330,6 +356,7 @@ static void engine_clear_nas_identity_context(struct ue_context *ctx)
     ctx->auth_sqn_ms_valid = false;
     ctx->reg_ngksi = 7;
     ctx->reg_ngksi_valid = false;
+    ctx->initial_reg_valid = false;
     ctx->t3512_seconds = 0;
     ctx->tai_list_valid = false;
     ctx->tai_list_len = 0;
@@ -1149,9 +1176,8 @@ static void engine_process_nas_event(struct ue_context *ctx,
             ctx->smc_last_ngksi = ngksi;
         }
 
-        reg_container_len = engine_encode_registration_request(
-            ctx, reg_container, sizeof(reg_container),
-            0 /* complete initial NAS in SMC container */);
+        reg_container_len = engine_encode_smc_container(
+            ctx, reg_container, sizeof(reg_container));
         if (reg_container_len > 0) {
             LOG_DBG(NAS, "Security Mode Complete includes NAS container len=%d",
                     reg_container_len);
@@ -1687,6 +1713,9 @@ static int engine_real_tick(struct ue_context *ctx, uint64_t now_ms)
             ctx, reg_buf, sizeof(reg_buf),
             0 /* protected mobility/periodic request */);
         if (reg_len > 0) {
+            /* Not an initial message: a later Security Mode Complete
+             * carries the request as it then stands. */
+            ctx->initial_reg_valid = false;
             LOG_INF(MM, "sending %s Registration Request (type=%u) via ULInformationTransfer",
                     ctx->mm.pending_reg_trigger == UE_MM_REG_TRIGGER_PERIODIC_UPDATE
                         ? "periodic" : "mobility",

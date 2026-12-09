@@ -2192,6 +2192,153 @@ static void test_idle_update_is_integrity_protected(void)
     printf("  an update from idle is integrity protected ok\n");
 }
 
+/* True when the Registration Request at msg (plain, 7e 00 41) holds the
+ * PDU session status 50 02 <lo> <hi> as an IE, walked by the layout of
+ * table 8.2.6.1.1: octet 4 ngKSI|type, the LV-E mobile identity, then the
+ * optional IEs: IEIs with bit 8 set are type 1 (one octet), IEIs 7x are
+ * TLV-E, the others TLV. */
+static bool reg_req_has_pdu_status(const uint8_t *m, size_t n, uint8_t lo,
+                                   uint8_t hi)
+{
+    size_t p;
+
+    if (n < 6 || m[0] != 0x7e || m[1] != 0x00 || m[2] != 0x41)
+        return false;
+    p = 6 + (((size_t)m[4] << 8) | m[5]);
+    while (p + 1 < n) {
+        uint8_t iei = m[p];
+
+        if (iei & 0x80) {
+            p += 1;                             /* type 1 */
+        } else if ((iei & 0xf0) == 0x70) {
+            if (p + 3 > n)
+                return false;
+            p += 3 + (((size_t)m[p + 1] << 8) | m[p + 2]);
+        } else {
+            if (iei == 0x50 && m[p + 1] == 2 && p + 4 <= n &&
+                m[p + 2] == lo && m[p + 3] == hi)
+                return true;
+            p += 2 + m[p + 1];
+        }
+    }
+    return false;
+}
+
+/*
+ * The update from IDLE leaves plain, without a valid 5G NAS security
+ * context: cleartext IEs only (TS 24.501 §4.4.6 a), so no PDU session
+ * status and no requested NSSAI. The network authenticates and runs the
+ * security mode control: the Security Mode Complete's NAS message container
+ * carries the entire Registration Request (§4.4.6 a 1, §5.4.2.3), the one
+ * that was sent, with its PDU session status 50 02 02 00 (PSI 1).
+ */
+static void test_smc_container_is_the_sent_request(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint8_t plain[256];
+    size_t i, clen;
+    int n;
+
+    rig_init(&r, "208010123456789");
+    r.e.ctx.cfg.network.slice_sst = 1;
+    assert(rig_register(&r, &s));
+    bind_host_session(&r.e);
+    r.e.ctx.sm.state = UE_SM_ACTIVE;
+    r.e.ctx.sm.session_id = 1;
+    ue_context_refresh_snapshot(&r.e.ctx);
+    rig_send_rrc_release(&r);
+    (void)rig_pump(&r, 300, NULL);
+    /* The context is no longer valid. The rig's AKA reuses RAND and SQN 1,
+     * so its new SMC repeats the first one byte for byte: what the UE
+     * remembers of both goes too, as when its context is deleted. */
+    r.e.ctx.nas_sec.active = false;
+    r.e.ctx.nas_sec.ngksi = 7;
+    r.e.ctx.auth_sqn_ms_valid = false;
+    r.e.ctx.smc_last_valid = false;
+
+    setups_wanted = r.setup_completes + 1;
+    assert(ue_engine_request_mobility_update(&r.e) == 0);
+    assert(rig_pump(&r, 5000, setups_reached));
+    /* Plain: 7e 00 41, ngKSI 7 | FOR | mobility (0x7a), the 5G-GUTI
+     * (LV-E 00 0b), UE security capability 2e 02 a0 a0, and nothing else. */
+    printf("  plain idle update: len=%d sht=0x%02x type=0x%02x\n",
+           r.last_setup_nas_len, r.last_setup_nas[1], r.last_setup_nas[3]);
+    assert(r.last_setup_nas_len == 6 + 11 + 4);
+    assert(r.last_setup_nas[1] == 0x00 && r.last_setup_nas[2] == 0x41);
+    assert(r.last_setup_nas[3] == 0x7a);
+    assert(!memcmp(r.last_setup_nas + 17, "\x2e\x02\xa0\xa0", 4));
+
+    assert(rig_establish_security(&r, &s, UE_NIA2, UE_NEA2));
+    /* Security Mode Complete, SHT 4 at UL COUNT 0: 7e 00 5e, then 71 and
+     * the container (TLV-E). */
+    n = nas_rig_unprotect(&s.keys, s.nia, s.nea, 0, NAS_RIG_UPLINK,
+                          r.last_ul_nas, (size_t)r.last_ul_nas_len, plain,
+                          sizeof(plain));
+    assert(n > 6 && plain[2] == 0x5e && plain[3] == 0x71);
+    clen = ((size_t)plain[4] << 8) | plain[5];
+    assert(6 + clen <= (size_t)n);
+    printf("  SMC Complete container len=%zu:", clen);
+    for (i = 0; i < clen; i++)
+        printf(" %02x", plain[6 + i]);
+    printf("\n");
+    /* The request that was sent: same ngKSI and type octet. */
+    assert(plain[6 + 3] == 0x7a);
+    assert(reg_req_has_pdu_status(plain + 6, clen, 0x02, 0x00));
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  the SMC Complete container is the request that was sent ok\n");
+}
+
+/*
+ * An initial registration (type 1) asked for in RRC idle while a valid 5G
+ * NAS security context is current: protected like the update (§4.4.6 b 1),
+ * SHT 1, ngKSI 0 of the context, type 001 with FOR (0x09), the MAC at the
+ * next UL COUNT, and no PDU session status (an initial registration does
+ * not carry one, §5.5.1.3.2 applies to updates).
+ */
+static void test_idle_initial_registration_is_integrity_protected(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint8_t plain[256], val[256];
+    size_t p, vlen;
+    int n;
+
+    rig_init(&r, "208010123456789");
+    assert(rig_register(&r, &s));
+    rig_send_rrc_release(&r);
+    (void)rig_pump(&r, 300, NULL);
+    assert(r.e.ctx.rrc_state == UE_RRC_IDLE);
+
+    setups_wanted = r.setup_completes + 1;
+    assert(ue_engine_request_register(&r.e) == 0);
+    assert(rig_pump(&r, 5000, setups_reached));
+    printf("  idle initial registration: len=%d sht=0x%02x\n",
+           r.last_setup_nas_len, r.last_setup_nas[1]);
+    assert(r.last_setup_nas[1] == NAS_RIG_SHT_INT);
+    n = rig_unprotect_ul_pdu(&s, r.last_setup_nas, r.last_setup_nas_len,
+                             plain, sizeof(plain));
+    assert(n > 0);
+    assert(s.ul_count_seen == 2);
+    assert(plain[2] == 0x41 && plain[3] == 0x09);
+    p = 6 + 11 + 4;
+    assert(plain[p] == 0x71);
+    vlen = ((size_t)plain[p + 1] << 8) | plain[p + 2];
+    assert(p + 3 + vlen == (size_t)n);
+    memcpy(val, plain + p + 3, vlen);
+    assert(ue_nas_cipher((enum ue_nas_ciphering_alg)s.nea, s.ul_count_seen,
+                         NAS_RIG_BEARER, NAS_RIG_UPLINK, s.keys.knas_enc,
+                         val, vlen) == 0);
+    assert(val[2] == 0x41 && val[3] == 0x09);
+    assert(!reg_req_has_pdu_status(val, vlen, 0x00, 0x00));
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  an initial registration from idle is integrity protected ok\n");
+}
+
 int main(void)
 {
     printf("ue_engine_ran_test\n");
@@ -2235,6 +2382,8 @@ int main(void)
     test_update_keeps_sm_active_and_up_bound();
     test_update_failure_keeps_sessions();
     test_idle_update_is_integrity_protected();
+    test_smc_container_is_the_sent_request();
+    test_idle_initial_registration_is_integrity_protected();
     printf("ue_engine_ran_test: all passed\n");
     return 0;
 }

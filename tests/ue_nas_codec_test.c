@@ -594,6 +594,10 @@ static void test_initial_nas_protected_with_container(void)
                                                     &o, 1);
     assert(n == ref_len && !memcmp(out, ref, (size_t)n));
     assert(out[1] == 0x00);
+    /* Cleartext IEs only (§4.4.6): header, ngKSI|type, the 5G-GUTI and UE
+     * security capability; no requested NSSAI though a slice is set. */
+    assert(n == 4 + 2 + (int)sizeof(guti) + 4);
+    assert(!memcmp(out + n - 4, "\x2e\x02\xa0\xa0", 4));
     n = ue_nas_build_initial_registration(out, sizeof(out), &sec,
                                           "208010123456789", 2, 1,
                                           guti, sizeof(guti), 7, &o);

@@ -87,7 +87,8 @@ struct ue_nas_reg_req_opts {
 
 /*
  * The Registration Request with the IEs of o. initial_cleartext gives the
- * plain initial form (no 5GMM capability, update type or status IEs);
+ * cleartext IEs of TS 24.501 §4.4.6 only (no 5GMM capability, requested
+ * NSSAI, update type or status IEs);
  * otherwise the complete message, IEs in table 8.2.6.1.1 order.
  * Returns encoded length, or -1 on error.
  */
@@ -107,7 +108,7 @@ struct ue_nas_security_ctx;
  * NAS security context (sec active, ngksi not 7): the cleartext IEs and a
  * NAS message container (0x71) holding the complete message with its value
  * ciphered, the whole integrity protected (SHT 1); it takes one UL NAS
- * COUNT, used for both. Without one: the plain initial form, unprotected.
+ * COUNT, used for both. Without one: the cleartext IEs, unprotected.
  * Returns the length written to out, or -1 on error.
  */
 int ue_nas_build_initial_registration(uint8_t *out, size_t cap,
