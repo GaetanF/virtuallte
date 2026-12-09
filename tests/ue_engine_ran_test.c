@@ -3910,7 +3910,7 @@ static void test_nw_dereg_not_required_cause3(void)
  * "Re-registration not required" with #22 and T3346 value 5f 01 21 (GPRS
  * timer 2, 1 minute; table 8.2.14.1.1: 7e 00 47, De-registration type
  * 0x01, 58 16, 5f 01 21). §5.3.1.3 j)2 (24501.txt:3647): T3540 starts;
- * with no RRCRelease its expiry releases N1 locally (3655). The initial
+ * with no RRCRelease its expiry releases N1 locally (3657). The initial
  * registration waits for T3346 (24501.txt:9561-9563, §5.2.2.3.3 a).
  */
 static void test_nw_dereg_cause22_t3540_releases_n1(void)
@@ -3932,12 +3932,6 @@ static void test_nw_dereg_cause22_t3540_releases_n1(void)
     assert(n == 3 && ul_is(plain, n, 0x48));
     t3540 = r.e.ctx.mm.timers.t3540.expires_ms;
     t3346 = r.e.ctx.mm.timers.t3346.expires_ms;
-    printf("  dereg not required #22: mm=%d sub=%d t3540=%d at %llu t3346 "
-           "at %llu now=%llu\n", (int)r.e.ctx.mm.state,
-           (int)r.e.ctx.mm.substate,
-           (int)ue_nas_timer_running(&r.e.ctx.mm.timers.t3540),
-           (unsigned long long)t3540, (unsigned long long)t3346,
-           (unsigned long long)rig_now(&r));
     assert(r.e.ctx.mm.state == UE_MM_DEREGISTERED &&
            r.e.ctx.mm.substate == UE_MM_SUB_ATTEMPTING_REGISTRATION);
     assert(ue_nas_timer_running(&r.e.ctx.mm.timers.t3540));

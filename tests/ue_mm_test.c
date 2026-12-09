@@ -3356,7 +3356,7 @@ static void test_nw_dereg_not_required_cause11(void)
  * UE "shall start the timer T3540 if [it] receives the 5GMM cause value
  * #22 along with a T3346 value in a message different from the SERVICE
  * REJECT message" and T3346 is neither zero nor deactivated; at its expiry
- * the UE releases N1 locally (3655) and registers at T3346's. Without a
+ * the UE releases N1 locally (3657) and registers at T3346's. Without a
  * T3346, "an abnormal case".
  */
 static void test_nw_dereg_not_required_cause22(void)

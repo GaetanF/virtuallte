@@ -1606,7 +1606,7 @@ unsigned ue_mm_on_nw_deregistration(struct ue_mm_ctx *mm,
         ue_nas_timer_start(&mm->timers.t3346, now_ms, d->t3346_ms);
         /* §5.3.1.3 j)2 (24501.txt:3647): #22 with a T3346 value neither
          * zero nor deactivated in a message other than a Service Reject
-         * starts T3540; its expiry releases N1 locally (3655). */
+         * starts T3540; its expiry releases N1 locally (3657). */
         ue_mm_start_t3540(mm, now_ms);
         LOG_WRN(MM, "de-registered by the network #22: next attempt in "
                 "%llu ms (T3346)", (unsigned long long)d->t3346_ms);
