@@ -1801,7 +1801,10 @@ static void engine_process_nas_event(struct ue_context *ctx,
         engine_apply_mm_actions(
             ctx, ue_mm_on_configuration_update_command(&ctx->mm,
                                      event->config_update_ack_requested,
-                                     event->config_update_red),
+                                     event->config_update_red,
+                                     event->config_update_no_other_ie,
+                                     ctx->up.state == UE_UP_ACTIVE,
+                                     now_ms),
             now_ms);
         if (event->config_update_ack_requested) {
             uint8_t nas_buf[8];

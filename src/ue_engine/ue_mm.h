@@ -262,12 +262,17 @@ unsigned ue_mm_on_registration_reject_ex(struct ue_mm_ctx *mm,
  * acknowledgement (§5.3.1.3). A Command with "registration requested"
  * (§5.4.4.3) in REGISTERED makes ue_mm_on_idle start one registration
  * update for mobility and periodic registration update (§5.5.1.3.2 c)
- * when N1 is released; it is forgotten on leaving REGISTERED. Returns the
+ * when N1 is released; it is forgotten on leaving REGISTERED. With no
+ * other IE and no user-plane resources set up, T3540 starts too (§5.3.1.3
+ * e): its expiry releases N1 locally. Returns the
  * ue_mm_action bits. */
 unsigned ue_mm_on_dl_nas_transport(struct ue_mm_ctx *mm);
 unsigned ue_mm_on_configuration_update_command(struct ue_mm_ctx *mm,
                                                 bool ack_requested,
-                                                bool registration_requested);
+                                                bool registration_requested,
+                                                bool no_other_ie,
+                                                bool up_established,
+                                                uint64_t now_ms);
 /* T3540 starts (§5.3.1.3): the network is expected to release N1, and the
  * UE releases it locally on expiry. */
 void ue_mm_start_t3540(struct ue_mm_ctx *mm, uint64_t now_ms);

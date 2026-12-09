@@ -230,6 +230,8 @@ struct ue_nas_event {
      * requested. */
     bool config_update_ack_requested;
     bool config_update_red;
+    /* The indication is the only IE of the Command. */
+    bool config_update_no_other_ie;
 };
 
 /*

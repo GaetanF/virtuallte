@@ -560,6 +560,7 @@ static int decode_mm_message(const uint8_t *pdu, size_t len,
         if (len >= 4 && (pdu[3] >> 4) == 0x0D) {
             event->config_update_ack_requested = (pdu[3] & 0x01) != 0;
             event->config_update_red = (pdu[3] & 0x02) != 0;
+            event->config_update_no_other_ie = (len == 4);
         }
         return 0;
 

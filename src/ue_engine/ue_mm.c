@@ -1556,7 +1556,10 @@ unsigned ue_mm_on_dl_nas_transport(struct ue_mm_ctx *mm)
 
 unsigned ue_mm_on_configuration_update_command(struct ue_mm_ctx *mm,
                                                 bool ack_requested,
-                                                bool registration_requested)
+                                                bool registration_requested,
+                                                bool no_other_ie,
+                                                bool up_established,
+                                                uint64_t now_ms)
 {
     if (ack_requested)
         mm_network_signalling_stops_t3540(mm);
@@ -1565,6 +1568,11 @@ unsigned ue_mm_on_configuration_update_command(struct ue_mm_ctx *mm,
         mm->config_update_registration_pending = true;
         LOG_DBG(MM, "registration update asked: it waits for the release "
                 "of the N1 signalling connection");
+        /* §5.3.1.3 e: the wait for the release is bounded by T3540 when
+         * the Command carries nothing else and no user-plane resources
+         * are set up. */
+        if (no_other_ie && !up_established)
+            ue_mm_start_t3540(mm, now_ms);
     }
     return mm_stop_t3346(mm);
 }

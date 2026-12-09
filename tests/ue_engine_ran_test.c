@@ -6142,8 +6142,9 @@ static void test_red_triggers_update_after_release(void)
 
     red_command_answered(&r, &s, true, true);
     assert(r.e.ctx.mm.config_update_registration_pending);
-    /* Nothing leaves while the connection stands. */
-    (void)rig_run_until(&r, 20000, 100, NULL);
+    /* Nothing leaves while the connection stands: 9 s, inside T3540, which
+     * a Command with nothing else starts (§5.3.1.3 e). */
+    (void)rig_run_until(&r, 9000, 100, NULL);
     assert(r.setup_requests == setups && r.reg_requests == regs);
     assert(r.e.ctx.mm.procedure == UE_MM_PROC_IDLE);
 
@@ -6283,6 +6284,46 @@ static void test_red_after_ran_loss_registers_once(void)
     printf("  RED, N1 lost with the radio: one registration follows ok\n");
 }
 
+/*
+ * RED alone with no user plane (§5.3.1.3 e, 24501.txt:3617-3621): T3540
+ * starts at the Command. The network never releases: at its expiry (10 s,
+ * virtual) N1 is released locally and one Registration Request of type 2
+ * follows on a new RRC connection.
+ */
+static void test_red_only_t3540_expiry_releases_and_updates(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint64_t t3540;
+    int setups, type;
+
+    rig_init(&r, "208010123456789");
+    assert(rig_register(&r, &s));
+    assert(r.e.ctx.up.state != UE_UP_ACTIVE);
+    setups = r.setup_requests;
+
+    red_command_answered(&r, &s, true, true);    /* D3, no other IE */
+    assert(ue_nas_timer_running(&r.e.ctx.mm.timers.t3540));
+    t3540 = r.e.ctx.mm.timers.t3540.expires_ms;
+    assert(t3540 <= rig_now(&r) + UE_MM_T3540_MS);
+    assert(r.setup_requests == setups);
+
+    setups_wanted = r.setup_completes + 1;
+    (void)rig_run_until(&r, t3540 - rig_now(&r) + 100, 100, NULL);
+    assert(rig_now(&r) >= t3540);
+    assert(rig_pump(&r, 5000, setups_reached));
+    type = red_reg_type(&r, &s);
+    printf("  RED alone, no release: T3540 expiry, setup type=%d\n", type);
+    assert(type == 2);
+    assert(!ue_nas_timer_running(&r.e.ctx.mm.timers.t3540));
+    (void)rig_run_until(&r, 5000, 100, NULL);
+    assert(r.setup_requests == setups + 1);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  RED alone: T3540 bounds the wait, one update ok\n");
+}
+
 static void test_red_forgotten_on_radio_off(void)
 {
     static struct engine_rig r;
@@ -6410,6 +6451,7 @@ int main(void)
     test_red_plain_command_discarded();
     test_red_after_ran_loss_registers_once();
     test_red_forgotten_on_radio_off();
+    test_red_only_t3540_expiry_releases_and_updates();
     printf("ue_engine_ran_test: all passed\n");
     return 0;
 }

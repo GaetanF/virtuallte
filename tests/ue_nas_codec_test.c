@@ -818,6 +818,18 @@ static void test_config_update_red_bit(void)
         assert(ev.config_update_ack_requested == rows[i].ack);
         assert(ev.config_update_red == rows[i].red);
     }
+    /* No other IE after the indication: D2 and D3 are the whole message
+     * (24501.txt:3620 iii); one more IE (here the 5G-GUTI IEI 77 and its
+     * length) is "another information element". */
+    pdu[3] = 0xD2;
+    assert(ue_nas_decode_event(pdu, sizeof(pdu), &ev) == 0);
+    assert(ev.config_update_no_other_ie);
+    {
+        uint8_t more[8] = { 0x7e, 0x00, 0x54, 0xD2, 0x77, 0x00, 0x01, 0x00 };
+
+        assert(ue_nas_decode_event(more, sizeof(more), &ev) == 0);
+        assert(ev.config_update_red && !ev.config_update_no_other_ie);
+    }
     /* No indication IE: neither bit is read. */
     memset(&ev, 0xA5, sizeof(ev));
     assert(ue_nas_decode_event(pdu, 3, &ev) == 0);
