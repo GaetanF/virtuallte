@@ -70,7 +70,7 @@ IMS_SRC := $(wildcard src/ims_service/*.c) src/common/sms_address.c src/voice/vo
 
 TESTS := ims_ip_test ue_plmn_test ims_digest_test apn_context_test ue_rls_test mbim_ntb_test ue_nas_security_test ue_instance_config_test mbim_indications_test ue_nas_codec_test mbim_sms_store_test mbim_connect_test mbim_voice_test voice_audio_test ims_call_util_test ims_rpdata_test ims_sms_tracker_test ims_registration_test ims_media_test ue_radio_initial_test ims_shutdown_test ims_register_identity_test ims_sip_flow_test ims_call_flow_test ue_worker_test ue_autonomous_integration_test usb_worker_test pcap_writer_test usb_descriptors_test usb_dev_test usbip_engine_test usbip_server_test at_engine_test at_redact_test usb_pcm_test mbim_pin_test mbim_sim_identity_test mbim_subscriptions_test uac_port_test ims_aka_conformance_test log_test ims_clock_step_test
 TESTS += mbim_core_queues_test instance_test ctl_port_test ctl_cmd_test mono_wait_test
-TESTS += ue_ran_transport_test ue_engine_ran_test ue_mm_test
+TESTS += ue_ran_transport_test ue_engine_ran_test ue_mm_test nas_dl_builder_test
 TESTS += ims_secagree_test
 
 # --- PJSIP detection -------------------------------------------------------
@@ -139,7 +139,22 @@ endif
 
 TEST_BINS := $(addprefix tests/,$(TESTS))
 
-.PHONY: all clean install check test check-tools check-daemon check-instances
+# Test-only seams (the engine clock's advance, ...) compile in the test
+# binaries alone: each builds from sources, never from the daemon's objects,
+# and the daemon's flags never carry this define.
+$(TEST_BINS): override CPPFLAGS += -DVLTE_TEST_HOOKS
+
+# Every test's log, the seed and the run conditions are kept under
+# $(TEST_LOG_ROOT)/<run>/ and never deleted (`make clean-test-logs` is manual).
+# TSAN labels the run: 1 when the build flags enable ThreadSanitizer.
+TEST_LOG_ROOT ?= test-logs
+TSAN := $(if $(findstring -fsanitize=thread,$(CFLAGS) $(LDFLAGS)),1,0)
+RUN_TESTS = CC="$(CC)" CFLAGS="$(CFLAGS)" LDFLAGS="$(LDFLAGS)" TSAN=$(TSAN) tools/run-tests
+# Runs a suite in the current run directory (VLTE_TEST_RUNDIR, set by
+# `check`), or in a new one when the suite is made on its own.
+RUN_IN = $(RUN_TESTS) --in "$${VLTE_TEST_RUNDIR:-$$($(RUN_TESTS) --init $(TEST_LOG_ROOT))}"
+
+.PHONY: all clean clean-test-logs install check test check-tools check-daemon check-instances
 
 # Guard runs before $(TARGET) so a missing PJSIP reports the reason instead of
 # a wall of "pjsip/pjsip_module.h: No such file" errors.
@@ -223,57 +238,79 @@ ifeq ($(HAVE_MBIM_GLIB),0)
 	@echo "SKIP mbim_sms_send_libmbim_test: pkg-config mbim-glib not found"
 	@echo "SKIP mbim_sim_libmbim_test: pkg-config mbim-glib not found"
 endif
-	@for t in $(TEST_BINS); do echo "RUN $$t"; ./$$t || exit 1; done
-ifeq ($(HAVE_LIBCRYPTO),1)
-	@echo "RUN tests/vlte_crypto_test --first-init-race"; ./tests/vlte_crypto_test --first-init-race
-endif
-	@$(MAKE) --no-print-directory check-tools
-	@$(MAKE) --no-print-directory check-daemon
-	@$(MAKE) --no-print-directory check-instances
-	@echo "All tests passed"
+	@rd=$$($(RUN_TESTS) --init $(TEST_LOG_ROOT)) || exit 1; export VLTE_TEST_RUNDIR=$$rd; rc=0; \
+	$(RUN_TESTS) --in $$rd $(TEST_BINS) || rc=1; \
+	$(if $(filter 1,$(HAVE_LIBCRYPTO)),if [ $$rc = 0 ]; then \
+	  $(RUN_TESTS) --in $$rd --name vlte_crypto_first_init_race -- ./tests/vlte_crypto_test --first-init-race || rc=1; \
+	fi; \
+	)if [ $$rc = 0 ]; then \
+	  $(MAKE) -k --no-print-directory check-tools check-daemon check-instances || rc=1; \
+	else \
+	  for s in check-tools check-daemon check-instances; do \
+	    echo "not run: $$s (the unit tests failed)" | tee -a $$rd/NOT_RUN; \
+	  done; \
+	fi; \
+	if [ $$rc = 0 ]; then echo "All tests passed"; else echo "FAILED: see $$rd"; fi; \
+	exit $$rc
 
 # Tests of the daemon binary itself (A6 control socket collision). The
 # daemon is built first wherever it can be (Linux with PJSIP); elsewhere
 # this SKIPs with the reason.
 ifeq ($(UNAME_S),Darwin)
 check-daemon:
-	@echo "SKIP tests/ctl_daemon_test.sh: the daemon does not build on $(UNAME_S) (needs <linux/usb/raw_gadget.h>)"
+	@$(RUN_IN) --name ctl_daemon_test -- echo "SKIP tests/ctl_daemon_test.sh: the daemon does not build on $(UNAME_S) (needs <linux/usb/raw_gadget.h>)"
 else ifeq ($(HAVE_PJSIP),0)
 check-daemon:
-	@echo "SKIP tests/ctl_daemon_test.sh: the daemon needs PJSIP (pkg-config libpjproject not found)"
+	@$(RUN_IN) --name ctl_daemon_test -- echo "SKIP tests/ctl_daemon_test.sh: the daemon needs PJSIP (pkg-config libpjproject not found)"
 else ifeq ($(HAVE_LIBCRYPTO),0)
 check-daemon:
-	@echo "SKIP tests/ctl_daemon_test.sh: the daemon needs OpenSSL (pkg-config 'libcrypto >= 3.0' not found)"
+	@$(RUN_IN) --name ctl_daemon_test -- echo "SKIP tests/ctl_daemon_test.sh: the daemon needs OpenSSL (pkg-config 'libcrypto >= 3.0' not found)"
 else
 check-daemon: $(TARGET)
-	@echo "RUN tests/ctl_daemon_test.sh"
-	@tests/ctl_daemon_test.sh ./$(TARGET)
+	@$(RUN_IN) --name ctl_daemon_test -- tests/ctl_daemon_test.sh ./$(TARGET)
 endif
 
 # Several real daemons driven by the vlte CLI (about 2 s).
 ifeq ($(UNAME_S),Darwin)
 check-instances:
-	@echo "SKIP tests/vlte_multi_instance_test.sh: the daemon does not build on $(UNAME_S) (needs <linux/usb/raw_gadget.h>)"
+	@$(RUN_IN) --name vlte_multi_instance_test -- echo "SKIP tests/vlte_multi_instance_test.sh: the daemon does not build on $(UNAME_S) (needs <linux/usb/raw_gadget.h>)"
 else ifeq ($(HAVE_PJSIP),0)
 check-instances:
-	@echo "SKIP tests/vlte_multi_instance_test.sh: the daemon needs PJSIP (pkg-config libpjproject not found)"
+	@$(RUN_IN) --name vlte_multi_instance_test -- echo "SKIP tests/vlte_multi_instance_test.sh: the daemon needs PJSIP (pkg-config libpjproject not found)"
 else ifeq ($(HAVE_LIBCRYPTO),0)
 check-instances:
-	@echo "SKIP tests/vlte_multi_instance_test.sh: the daemon needs OpenSSL (pkg-config 'libcrypto >= 3.0' not found)"
+	@$(RUN_IN) --name vlte_multi_instance_test -- echo "SKIP tests/vlte_multi_instance_test.sh: the daemon needs OpenSSL (pkg-config 'libcrypto >= 3.0' not found)"
 else
 check-instances: $(TARGET)
-	@echo "RUN tests/vlte_multi_instance_test.sh"
-	@tests/vlte_multi_instance_test.sh ./$(TARGET)
+	@$(RUN_IN) --name vlte_multi_instance_test -- tests/vlte_multi_instance_test.sh ./$(TARGET)
+endif
+
+# The daemon carries no test seam (VLTE_TEST_HOOKS): checked on its symbols
+# where it builds, once it is built; the script SKIPs on Darwin.
+NO_SEAMS_TEST := tests/no_offset_in_production_symbols_test.sh
+ifeq ($(UNAME_S),Darwin)
+NO_SEAMS_CMD = $(NO_SEAMS_TEST) ./$(TARGET)
+else ifeq ($(HAVE_PJSIP),0)
+NO_SEAMS_CMD = echo "SKIP $(NO_SEAMS_TEST): the daemon needs PJSIP (pkg-config libpjproject not found)"
+else
+check-tools: $(TARGET)
+NO_SEAMS_CMD = $(NO_SEAMS_TEST) ./$(TARGET)
 endif
 
 # Golden tests of the Python tools (tools/vlte, vlte-voice, vlte-audio).
 PYTHON3 ?= python3
+# tests/tools/test_fake_core_cmds.py drives the bench's fake core.
+check-tools: tools/bench/fake_core
 check-tools:
-	@if command -v $(PYTHON3) >/dev/null 2>&1; then \
-	  echo "RUN tests/tools"; $(PYTHON3) -m unittest discover -s tests/tools; \
+	@rd=$${VLTE_TEST_RUNDIR:-$$($(RUN_TESTS) --init $(TEST_LOG_ROOT))} || exit 1; \
+	export VLTE_TEST_RUNDIR=$$rd; rc=0; \
+	$(RUN_IN) --name no_offset_in_production_symbols_test -- $(NO_SEAMS_CMD) || rc=1; \
+	if command -v $(PYTHON3) >/dev/null 2>&1; then \
+	  $(RUN_IN) --name check-tools -- $(PYTHON3) -m unittest discover -s tests/tools || rc=1; \
 	else \
 	  echo "SKIP tests/tools: $(PYTHON3) not found"; \
-	fi
+	fi; \
+	exit $$rc
 
 tests/mono_wait_test: tests/mono_wait_test.c src/common/mono_wait.h
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ tests/mono_wait_test.c $(LDLIBS)
@@ -337,6 +374,9 @@ tests/mbim_indications_test: tests/mbim_indications_test.c src/mbim_frontend/mbi
 tests/ue_nas_codec_test: tests/ue_nas_codec_test.c src/ue_engine/ue_nas_encode.c src/ue_engine/ue_nas_decode.c src/common/log.c
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
 
+tests/nas_dl_builder_test: tests/nas_dl_builder_test.c tests/nas_dl_builder.h src/ue_engine/ue_nas_decode.c src/common/log.c
+	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
+
 tests/mbim_sms_store_test: tests/mbim_sms_store_test.c src/modem_state/modem_state.c src/mbim_frontend/mbim_handlers.c src/mbim_frontend/mbim_subscriptions.c src/mbim_frontend/mbim_voice.c src/mbim_frontend/mbim_connect.c src/common/sms_address.c src/mbim_frontend/mbim_wire.c src/mbim_frontend/mbim_protocol.c src/common/log.c src/common/utils.c
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
 
@@ -373,7 +413,7 @@ tests/ims_rpdata_test: tests/ims_rpdata_test.c src/ims_service/ims_rpdata.c
 tests/ue_radio_initial_test: tests/ue_radio_initial_test.c $(wildcard src/ue_engine/*.c) src/runtime/ue_instance_config.c src/runtime/ue_plmn.c src/runtime/ue_timers.c src/modem_state/modem_state.c src/common/log.c
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
 
-tests/ue_engine_ran_test: tests/ue_engine_ran_test.c tests/loopback_gnb.h $(wildcard src/ue_engine/*.c) src/runtime/ue_instance_config.c src/runtime/ue_plmn.c src/runtime/ue_timers.c src/modem_state/modem_state.c src/common/log.c
+tests/ue_engine_ran_test: tests/ue_engine_ran_test.c tests/loopback_gnb.h tests/rrc_pcch_builder.h tests/nas_rig_security.h tests/nas_dl_builder.h $(wildcard src/ue_engine/*.c) src/runtime/ue_instance_config.c src/runtime/ue_plmn.c src/runtime/ue_timers.c src/modem_state/modem_state.c src/common/log.c
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
 
 # ue_mm_test pulls src/ue_engine/*.c: ue_mm.c calls
@@ -451,6 +491,9 @@ tests/usb_dev_test: tests/usb_dev_test.c tests/usb_fake_backend.h $(USB_CORE_SRC
 # The real UAC function and USB device core; the PCM bridge is the test's own.
 tests/uac_port_test: tests/uac_port_test.c tests/usb_fake_backend.h src/uac/uac_port.c src/common/usb_worker.c $(USB_CORE_SRC)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
+
+clean-test-logs:
+	rm -rf $(TEST_LOG_ROOT)
 
 clean:
 	rm -f $(TARGET) $(OBJ) $(OBJ:.o=.d) $(TEST_BINS) tests/xfrm/esp_xfrm_driver

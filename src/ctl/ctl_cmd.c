@@ -1,6 +1,7 @@
 #include "ctl_cmd.h"
 
 #include <errno.h>
+#include <inttypes.h>
 #include <stdarg.h>
 #include <stdbool.h>
 #include <stdio.h>
@@ -271,6 +272,12 @@ static void jw_kuint(struct jw *w, const char *k, uint32_t v)
 {
     jw_key(w, k);
     jw_fmt(w, "%u", v);
+}
+
+static void jw_ku64(struct jw *w, const char *k, uint64_t v)
+{
+    jw_key(w, k);
+    jw_fmt(w, "%" PRIu64, v);
 }
 
 /* ---- replies ------------------------------------------------------------- */
@@ -620,6 +627,42 @@ static void cmd_status(struct ctl_client *c, const char *id, bool subscribe)
     }
     if (ctl_client_reply(c, buf) == 0 && subscribe)
         ctl_client_subscribe(c);
+}
+
+/* stats: the engine worker's wake-ups by cause and the sizes of its
+ * progress mark and UE context. Counters only: the engine is not woken. */
+static void cmd_stats(struct ctl_client *c, const char *id)
+{
+    char buf[512];              /* 7 keys, 20 digits each at most */
+    struct at_wake_stats st;
+    struct jw w;
+    int rc;
+
+    if (!g.ops->wake_stats) {
+        reply_error(c, id, "not_supported", "not supported");
+        return;
+    }
+    memset(&st, 0, sizeof(st));
+    rc = g.ops->wake_stats(g.user, &st);
+    if (rc < 0) {
+        reply_error(c, id, "failure", "operation failed");
+        return;
+    }
+    result_begin(&w, buf, sizeof(buf), id);
+    jw_ku64(&w, "loops", st.loops);
+    jw_ku64(&w, "by_event", st.by_event);
+    jw_ku64(&w, "by_deadline", st.by_deadline);
+    jw_ku64(&w, "by_backstop", st.by_backstop);
+    jw_ku64(&w, "still_progressing", st.still_progressing);
+    jw_ku64(&w, "progress_size", st.progress_size);
+    jw_ku64(&w, "context_size", st.context_size);
+    result_end(&w);
+    if (w.over) {
+        LOG_ERR(CORE, "ctl: stats exceeds %zu bytes", sizeof(buf));
+        reply_error(c, id, "failure", "stats too large");
+        return;
+    }
+    (void)ctl_client_reply(c, buf);
 }
 
 /* ---- action commands -------------------------------------------------------
@@ -1436,13 +1479,17 @@ void ctl_cmd_exec(struct ctl_client *c, const char *id, const char *line, void *
     }
     snprintf(verb, sizeof(verb), "%.*s", (int)(n < sizeof(verb) ? n : sizeof(verb) - 1), line);
 
-    if (!strcmp(verb, "status") || !strcmp(verb, "subscribe")) {
+    if (!strcmp(verb, "status") || !strcmp(verb, "subscribe") ||
+        !strcmp(verb, "stats")) {
         if (*args || line[n]) {
             snprintf(msg, sizeof(msg), "%s takes no argument", verb);
             reply_error(c, id, "invalid", msg);
             return;
         }
-        cmd_status(c, id, !strcmp(verb, "subscribe"));
+        if (!strcmp(verb, "stats"))
+            cmd_stats(c, id);
+        else
+            cmd_status(c, id, !strcmp(verb, "subscribe"));
         return;
     }
     for (size_t i = 0; i < sizeof(actions) / sizeof(actions[0]); i++)

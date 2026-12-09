@@ -63,6 +63,13 @@ struct at_call {
     char number[65];
 };
 
+/* The engine worker's wake-ups by cause, and the sizes of its progress
+ * mark and UE context in bytes (state_bridge_wake_stats()). */
+struct at_wake_stats {
+    uint64_t loops, by_event, by_deadline, by_backstop, still_progressing;
+    uint64_t progress_size, context_size;
+};
+
 /* Called on the EP0 thread only. Return values: 0 or a negative errno, as
  * the state_bridge functions they wrap. */
 struct at_ops {
@@ -104,6 +111,8 @@ struct at_ops {
      * status sections changes, host data binding included
      * (state_bridge_generation()). */
     uint32_t (*state_generation)(void *user);
+    /* Reads counters only: never takes the engine lock nor wakes it. */
+    int (*wake_stats)(void *user, struct at_wake_stats *out);
 };
 
 struct at_config {

@@ -164,6 +164,7 @@ static struct {
     int answer_calls, hangup_calls; uint32_t call_arg;
     int dtmf_calls; char dtmf_digit; unsigned dtmf_ms;
     int mute_calls; bool mute_arg;
+    int wake_stats_calls;
 } m;
 
 static void f_view(void *u, struct at_modem_view *v) { (void)u; *v = m.v; }
@@ -298,6 +299,21 @@ static int f_dtmf(void *u, uint32_t id, char d, unsigned ms)
 }
 static int f_mute(void *u, bool on) { (void)u; m.mute_calls++; m.mute_arg = on; return m.rc; }
 
+/* Fixed values; loops above 2^32 to catch a 32-bit writer. */
+static int f_wake_stats(void *u, struct at_wake_stats *out)
+{
+    (void)u;
+    m.wake_stats_calls++;
+    out->loops = 4294967296ULL + 7;
+    out->by_event = 5;
+    out->by_deadline = 1;
+    out->by_backstop = 4294967296ULL + 1;
+    out->still_progressing = 3;
+    out->progress_size = 304;
+    out->context_size = 571128;
+    return 0;
+}
+
 static const struct at_ops ops = {
     .view = f_view,
     .set_radio = f_set_radio,
@@ -325,6 +341,7 @@ static const struct at_ops ops = {
     .host_data_busy = f_host_busy,
     .host_data_bound = f_host_bound,
     .state_generation = f_state_gen,
+    .wake_stats = f_wake_stats,
 };
 
 #define SET(dst, s) snprintf((dst), sizeof(dst), "%s", (s))
@@ -573,6 +590,34 @@ static void test_unknown_command(void)
               "{\"id\":\"x-4\",\"ok\":false,\"error\":{\"code\":\"invalid\","
               "\"message\":\"subscribe takes no argument\"}}");
     assert(!g_clients[0].subscribed);
+}
+
+static void test_stats_verb_reports_wake_counters(void)
+{
+    reset();
+    EXPECT_EQ(exec(0, "s1", "stats"),
+              "{\"id\":\"s1\",\"ok\":true,\"result\":{"
+              "\"loops\":4294967303,\"by_event\":5,\"by_deadline\":1,"
+              "\"by_backstop\":4294967297,\"still_progressing\":3,"
+              "\"progress_size\":304,\"context_size\":571128}}");
+    assert(m.wake_stats_calls == 1);
+    EXPECT_EQ(exec(0, "s2", "stats now"),
+              "{\"id\":\"s2\",\"ok\":false,\"error\":{\"code\":\"invalid\","
+              "\"message\":\"stats takes no argument\"}}");
+    assert(m.wake_stats_calls == 1);
+}
+
+static void test_stats_verb_without_op_errors(void)
+{
+    struct at_ops no_stats = ops;
+
+    reset();
+    no_stats.wake_stats = NULL;
+    assert(ctl_cmd_init(&no_stats, NULL, "ue1") == 0);
+    EXPECT_EQ(exec(0, "s3", "stats"),
+              "{\"id\":\"s3\",\"ok\":false,\"error\":{"
+              "\"code\":\"not_supported\",\"message\":\"not supported\"}}");
+    assert(m.wake_stats_calls == 0);
 }
 
 static void test_json_escaping(void)
@@ -1443,6 +1488,8 @@ int main(void)
     test_status_registered_plmn();
     test_status_reject_causes();
     test_unknown_command();
+    test_stats_verb_reports_wake_counters();
+    test_stats_verb_without_op_errors();
     test_json_escaping();
     test_subscribe_snapshot_then_events();
     test_no_event_without_change();

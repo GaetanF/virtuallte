@@ -14,9 +14,31 @@
  *     wake-up at all), and registers once the gNB answers.
  *   - forgetting the network context (RAN loss while registered, radio
  *     off) drops the host data binding: no stale PSI is resumed.
+ *   - one-way loss: with heartbeat acks lost, the UE goes LOST while the
+ *     gNB keeps hearing its heartbeats; with the uplink lost, it hears none.
+ *   - the rig's virtual clock: an engine deadline fires on virtual time,
+ *     rig_run_until wakes the engine once per deadline reached, a downlink
+ *     the rig sends during it is handled before virtual time moves on, and
+ *     after every tick that changes nothing the engine's next deadline lies
+ *     after that tick, and no wake-up exceeds 8 ticks.
+ *   - protected NAS: an initial registration through 5G-AKA and security
+ *     mode control (NIA2 with NEA0, and with NEA2), every protected uplink
+ *     verified by MAC at the next UL COUNT, a downlink at an old COUNT
+ *     discarded.
+ *   - reproductions of current behaviour (repro_*): a replayed protected
+ *     downlink and a plain downlink after security activation are both
+ *     processed; an establishment reject loop with no bound; a lost cell
+ *     leaving the core-response wait set, three silent core windows ending
+ *     the registration, an unanswered RRC setup ending it after ~3.6 s; a
+ *     setup request discarded for good after a local release under the same
+ *     STI; a PDU session released locally with no T3582; a Registration
+ *     Reject #9 that keeps the 5G-GUTI. confirm_* pins behaviour that is
+ *     right (the RRC setup retry every 3000 ms).
  */
 #define LOOPBACK_GNB_ENGINE_RIG
 #include "loopback_gnb.h"
+#include "nas_dl_builder.h"
+#include "rrc_pcch_builder.h"
 
 #include "../src/ue_engine/ue_types.h"
 
@@ -189,10 +211,10 @@ static void test_rrc_release_while_registered_keeps_mm(void)
     r.e.ctx.rrc_state = UE_RRC_CONNECTED;
     r.e.ctx.waiting_core_response = false;
     /*
-     * TODO(R5): data_wanted is cleared because, with data wanted, SM sends
-     * its PDU Session Establishment as UL NAS while RRC is IDLE: there is
-     * no service-request path yet. Once service request exists, R5 must
-     * flip this test to data_wanted = true.
+     * data_wanted is cleared because, with data wanted, SM sends its PDU
+     * Session Establishment as UL NAS while RRC is IDLE: there is no
+     * service request path yet. Once there is one, this test should run
+     * with data_wanted = true.
      */
     r.e.ctx.data_wanted = false;
     setups = r.setup_requests;
@@ -293,6 +315,7 @@ static void test_forget_drops_host_binding(void)
     int rc;
 
     rig_init(&r, "208010123456789");
+    r.answer_hb = false;
     assert(ue_engine_set_radio(&r.e, true) == 0);
 
     /* RAN loss while registered with an active PDU session. */
@@ -361,6 +384,1274 @@ static void test_first_cell_after_radio_off(void)
     printf("  the first cell after radio off is a first cell ok\n");
 }
 
+static bool two_setups(struct engine_rig *r)
+{
+    return r->setup_requests >= 2;
+}
+
+/*
+ * The RRCSetupRequest goes unanswered: advancing the virtual clock past the
+ * 3000 ms RRC setup timeout makes the engine drop RRC to idle, and the next
+ * tick sends a second RRCSetupRequest. Less than 3 s of real time passes
+ * since the first one, so only virtual time can have expired it.
+ */
+static void test_rig_virtual_clock_drives_deadline(void)
+{
+    static struct engine_rig r;
+    uint64_t first_request_ms, t0, real_ms;
+
+    rig_init(&r, "208010123456789");
+    r.answer_hb = true;
+    r.answer_setup = false;
+    assert(ue_engine_set_radio(&r.e, true) == 0);
+    assert(rig_pump(&r, 2000, setup_requested));
+    assert(r.e.ctx.rrc_state == UE_RRC_SETUP_REQUESTED);
+    first_request_ms = r.e.ctx.rrc_setup_request_ms;
+
+    t0 = ue_timers_now_ms();
+    rig_advance(&r, 3001);
+    assert(rig_pump(&r, 1000, two_setups));
+    real_ms = ue_timers_now_ms() - t0;
+
+    printf("  virtual +3001 ms: setup_requests=%d rrc_state=%d real=%llu ms "
+           "since first request=%llu ms\n", r.setup_requests,
+           (int)r.e.ctx.rrc_state, (unsigned long long)real_ms,
+           (unsigned long long)(ue_timers_now_ms() - first_request_ms));
+    assert(r.setup_requests == 2);
+    assert(real_ms < 1000);
+    assert(ue_timers_now_ms() - first_request_ms < 3000);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  virtual clock drives the RRC setup timeout ok\n");
+}
+
+/*
+ * A constructed state with exactly one deadline: an RRCSetupRequest stamped
+ * now, registration no longer requested (so MM arms nothing and the expiry
+ * starts no new setup). Ten virtual seconds in 100 ms steps wake the engine
+ * on a deadline once, at the RRC setup timeout.
+ */
+static void test_rig_counts_deadline_ticks(void)
+{
+    static struct engine_rig r;
+    uint64_t next;
+
+    rig_init(&r, "208010123456789");
+    r.answer_hb = true;
+    r.answer_setup = false;
+    assert(ue_engine_set_radio(&r.e, true) == 0);
+    assert(rig_pump(&r, 2000, setup_requested));
+    assert(r.e.ctx.rrc_state == UE_RRC_SETUP_REQUESTED);
+
+    r.e.ctx.mm.register_requested = false;
+    rig_advance(&r, 0);   /* MM drops its timer: no registration wanted */
+    r.e.ctx.rrc_setup_request_ms = rig_now(&r);
+    next = ue_engine_next_deadline(&r.e);
+    assert(next == r.e.ctx.rrc_setup_request_ms + 3001);
+    r.deadline_ticks = 0;
+    r.rig_ticks = 0;
+
+    (void)rig_run_until(&r, 10000, 100, NULL);
+
+    printf("  one deadline over 10 s: deadline_ticks=%llu rig_ticks=%llu "
+           "rrc_state=%d setup_requests=%d next_deadline=%llu\n",
+           (unsigned long long)r.deadline_ticks,
+           (unsigned long long)r.rig_ticks, (int)r.e.ctx.rrc_state,
+           r.setup_requests,
+           (unsigned long long)ue_engine_next_deadline(&r.e));
+    assert(r.deadline_ticks == 1);
+    assert(r.rig_ticks <= 3);   /* the expiry, its settling tick, spare */
+    assert(r.e.ctx.rrc_state == UE_RRC_IDLE);
+    assert(r.setup_requests == 1);
+    assert(ue_engine_next_deadline(&r.e) == UINT64_MAX);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  deadline ticks counted ok\n");
+}
+
+static bool setup_completed(struct engine_rig *r)
+{
+    return r->setup_completes >= 1;
+}
+
+static bool rrc_connected(struct engine_rig *r)
+{
+    return r->e.ctx.rrc_state == UE_RRC_CONNECTED;
+}
+
+/*
+ * The gNB answers an RRCSetupRequest inside rig_run_until: the first
+ * request goes unanswered (sent under rig_pump, before answering is
+ * turned on), the virtual clock expires it, and the gNB answers the
+ * second one. The UE handles that RRCSetup at the virtual time the gNB
+ * sent it, within the same step (the rig waits for the UE's wake-up before
+ * moving virtual time on), so well before the request's own 3000 ms
+ * timeout: RRC CONNECTED with exactly two requests and the
+ * RRCSetupComplete sent.
+ */
+static void test_rig_downlink_handled_on_virtual_time(void)
+{
+    static struct engine_rig r;
+    uint64_t dl, gap;
+
+    rig_init(&r, "208010123456789");
+    r.answer_hb = true;
+    r.answer_setup = false;
+    assert(ue_engine_set_radio(&r.e, true) == 0);
+    assert(rig_pump(&r, 2000, setup_requested));
+    r.answer_setup = true;
+    dl = r.dl_sent;
+
+    assert(rig_run_until(&r, 10000, 100, rrc_connected));
+    gap = r.e.ctx.rrc_setup_complete_ms - r.last_dl_ms;
+    assert(r.setup_requests == 2);
+    (void)rig_pump(&r, 500, setup_completed);  /* serve the complete */
+
+    printf("  setup answered in virtual time: setup_requests=%d "
+           "setup_completes=%d rrc_state=%d dl_sent=%llu->%llu "
+           "RRCSetup->complete=%llu virtual ms\n",
+           r.setup_requests, r.setup_completes, (int)r.e.ctx.rrc_state,
+           (unsigned long long)dl, (unsigned long long)r.dl_sent,
+           (unsigned long long)gap);
+    assert(gap < 100);
+    assert(r.dl_sent == dl + 1);
+    assert(r.setup_requests == 2);
+    assert(r.setup_completes == 1);
+    assert(r.e.ctx.rrc_state == UE_RRC_CONNECTED);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  downlink handled on virtual time ok\n");
+}
+
+/*
+ * Cold start against a core that never answers: the gNB completes the
+ * first RRC setup (in real time), then stops answering. Sixty virtual
+ * seconds take the engine through the post-setup registration window (the
+ * no-downlink warning and the give-up), the MM registration timer, RRC
+ * setup retries and their timeouts. After every wake-up the next deadline
+ * is later than its last tick, or none: the engine never asks to be woken
+ * at once with nothing to do, and every wake-up settles within 8 ticks.
+ *
+ * The give-up tick itself leaves MM's registration deadline, armed before
+ * the RRCSetupComplete and not watched during the window, in the past: MM
+ * times out on the very next tick rather than 1200 ms after the give-up.
+ * That tick changed the state, so it is followed at once anyway, and the
+ * invariant is not checked on it. It is counted in
+ * past_deadline_progressing and pinned at 1: the MM registration deadline
+ * survives the 15 s core-response give-up. Once that deadline no longer
+ * survives the give-up, the count must become 0.
+ */
+static void test_rig_no_spin_invariant(void)
+{
+    static struct engine_rig r;
+
+    rig_init(&r, "208010123456789");
+    r.answer_hb = true;
+    r.answer_setup = true;
+    assert(ue_engine_set_radio(&r.e, true) == 0);
+    assert(rig_pump(&r, 2000, setup_completed));
+    assert(r.e.ctx.waiting_core_response);
+    r.answer_setup = false;
+    r.deadline_ticks = 0;
+    r.nospin_checks = 0;
+    r.nospin_armed_checks = 0;
+    r.past_deadline_progressing = 0;
+    r.settle_capped = 0;
+
+    (void)rig_run_until(&r, 60000, 100, NULL);
+
+    printf("  60 virtual s: checks=%llu armed=%llu deadline_ticks=%llu "
+           "past_deadline_progressing=%llu settle_capped=%llu "
+           "setup_requests=%d setup_completes=%d mm.state=%d rrc_state=%d\n",
+           (unsigned long long)r.nospin_checks,
+           (unsigned long long)r.nospin_armed_checks,
+           (unsigned long long)r.deadline_ticks,
+           (unsigned long long)r.past_deadline_progressing,
+           (unsigned long long)r.settle_capped, r.setup_requests,
+           r.setup_completes, (int)r.e.ctx.mm.state, (int)r.e.ctx.rrc_state);
+    assert(r.settle_capped == 0);
+    assert(r.past_deadline_progressing == 1);
+    assert(r.nospin_checks > 0);
+    assert(r.nospin_armed_checks > 0);
+    assert(r.deadline_ticks >= 3);   /* warning, give-up, setup timeout */
+    assert(r.setup_requests >= 2);   /* a setup started after the window */
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  no-spin invariant held ok\n");
+}
+
+static bool ran_connected(struct engine_rig *r)
+{
+    return atomic_load(&r->e.ctx.ran.state) == UE_RAN_TRANSPORT_CONNECTED;
+}
+
+static bool ran_lost(struct engine_rig *r)
+{
+    return atomic_load(&r->e.ctx.ran.state) == UE_RAN_TRANSPORT_LOST;
+}
+
+/*
+ * One-way loss: the gNB stops acknowledging (answer_hb false) but still
+ * hears the UE. The UE loses the cell, and keeps heartbeating while LOST,
+ * so the gNB side sees it alive through the second after the loss. Then
+ * the uplink is lost too (drop_ul): the gNB hears nothing, and acks
+ * nothing even with answer_hb back on, so the UE stays LOST.
+ *
+ * Heartbeats run on a 1 s cadence and the ack to one lands right after it,
+ * so LOST falls the timeout after that heartbeat. With the 2 s default it
+ * falls 2001 ms after it and 999 ms before the heartbeat that follows,
+ * which leaves a 1 s observation window with about 1 ms of margin. A
+ * 1500 ms timeout puts LOST half an interval before the next heartbeat.
+ * All times here are real: the transport's clock.
+ */
+static void test_one_way_loss_keeps_gnb_side_alive(void)
+{
+    static struct engine_rig r;
+    uint64_t lost_at, hb_before;
+
+    rig_init(&r, "208010123456789");
+    r.answer_setup = false;
+    assert(r.answer_hb && !r.drop_ul);       /* the rig's defaults */
+    ue_ran_transport_test_set_hb_timeout(&r.e.ctx.ran, 1500);
+    assert(ue_engine_set_radio(&r.e, true) == 0);
+    assert(rig_pump(&r, 2000, ran_connected));
+
+    r.answer_hb = false;
+    assert(rig_pump(&r, 1500 + r.e.ctx.ran.heartbeat_interval_ms + 500,
+                    ran_lost));
+    lost_at = mono_now_ms();
+    hb_before = r.gnb_last_hb_rx_ms;
+    (void)rig_pump(&r, 1000, NULL);
+    printf("  one-way loss: last heartbeat %lld ms before LOST, next %lld ms "
+           "after\n", (long long)(lost_at - hb_before),
+           (long long)(r.gnb_last_hb_rx_ms - lost_at));
+    assert(r.gnb_last_hb_rx_ms > lost_at);
+    assert(r.gnb_last_hb_rx_ms <= mono_now_ms());
+    assert(ran_lost(&r));
+
+    /* Both ways: nothing reaches the gNB, nothing comes back. */
+    r.drop_ul = true;
+    r.answer_hb = true;
+    hb_before = r.gnb_last_hb_rx_ms;
+    (void)rig_pump(&r, 1200, NULL);
+    assert(r.gnb_last_hb_rx_ms == hb_before);
+    assert(ran_lost(&r));
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  one-way loss keeps the gNB side alive ok\n");
+}
+
+/*
+ * Configuration Update Command (TS 24.501 §8.2.19.1, table 8.2.19.1.1):
+ * EPD 7e, plain header 00, type 54, then the Configuration update
+ * indication (IEI D-, TV 1, §9.11.3.18): value bit 1 ACK = 1, so the UE
+ * must answer with a Configuration Update Complete.
+ */
+static const uint8_t cuc_ack[] = { 0x7e, 0x00, 0x54, 0xd1 };
+
+/* Configuration Update Complete (§8.2.20.1): header only, type 55. */
+static bool is_cu_complete(const uint8_t *plain, int len)
+{
+    return len == 3 && plain[0] == 0x7e && plain[1] == 0x00 &&
+           plain[2] == 0x55;
+}
+
+/*
+ * A full initial registration over protected NAS, once per algorithm pair
+ * (NIA2 with NEA0, then NIA2 with NEA2), each on a fresh UE: 5G-AKA, the
+ * Security Mode Complete verified by MAC at UL COUNT 0, a protected
+ * Registration Accept at DL COUNT 1, and the Registration Complete
+ * verified at UL COUNT 1. MM is REGISTERED with the security context the
+ * network chose.
+ */
+static void run_protected_registration(uint8_t nea)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    const struct ue_engine_snapshot *snap;
+
+    rig_init(&r, "208010123456789");
+    assert(rig_register_algs(&r, &s, UE_NIA2, nea));
+
+    snap = ue_engine_snapshot(&r.e);
+    printf("  protected registration NIA2/NEA%u: mm_state=%d sec.active=%d "
+           "enc_alg=%d ul_count_seen=%u dl_count=%u\n", (unsigned)nea,
+           (int)snap->mm_state, (int)r.e.ctx.nas_sec.active,
+           (int)r.e.ctx.nas_sec.enc_alg, (unsigned)s.ul_count_seen,
+           (unsigned)s.dl_count);
+    assert(snap->mm_state == UE_MM_REGISTERED_HOME);
+    assert(r.e.ctx.nas_sec.active);
+    assert(r.e.ctx.nas_sec.int_alg == UE_NIA2);
+    assert(r.e.ctx.nas_sec.enc_alg == (enum ue_nas_ciphering_alg)nea);
+    assert(s.active);
+    assert(s.ul_count_seen == 1);    /* SMC Complete 0, Registration Complete 1 */
+    assert(s.dl_count == 2);         /* SMC 0, Registration Accept 1 */
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+}
+
+static void test_rig_protected_registration(void)
+{
+    run_protected_registration(UE_NEA0);
+    run_protected_registration(UE_NEA2);
+    printf("  protected registration (NEA0, NEA2) ok\n");
+}
+
+/*
+ * Each protected uplink is verified at the next UL COUNT: two
+ * Configuration Update Completes, answers to two protected commands, raise
+ * ul_count_seen by one each. A Complete with one byte flipped fails the
+ * MAC and leaves ul_count_seen alone; once security is active a plain
+ * uplink is not taken as verified.
+ */
+static void test_rig_ul_count_increments(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint8_t plain[128], saved[128];
+    uint32_t seen;
+    int before, n;
+
+    rig_init(&r, "208010123456789");
+    assert(rig_register(&r, &s));
+    seen = s.ul_count_seen;
+
+    before = r.ul_nas;
+    rig_send_protected_dl(&r, &s, 2, cuc_ack, sizeof(cuc_ack));
+    assert(rig_wait_ul(&r, before, 3000));
+    memcpy(saved, r.last_ul_nas, sizeof(saved));
+    r.last_ul_nas[r.last_ul_nas_len - 1] ^= 0x01;
+    assert(rig_unprotect_ul(&r, &s, plain, sizeof(plain)) == -1);
+    assert(s.ul_count_seen == seen);
+    memcpy(r.last_ul_nas, saved, sizeof(saved));
+    n = rig_unprotect_ul(&r, &s, plain, sizeof(plain));
+    assert(n >= 0 && is_cu_complete(plain, n));
+    assert(s.ul_count_seen == seen + 1);
+
+    before = r.ul_nas;
+    rig_send_protected_dl(&r, &s, 2, cuc_ack, sizeof(cuc_ack));
+    assert(rig_wait_ul(&r, before, 3000));
+    n = rig_unprotect_ul(&r, &s, plain, sizeof(plain));
+    assert(n >= 0 && is_cu_complete(plain, n));
+    printf("  ul count: %u -> %u over two Completes\n", (unsigned)seen,
+           (unsigned)s.ul_count_seen);
+    assert(s.ul_count_seen == seen + 2);
+
+    memcpy(r.last_ul_nas, cuc_ack, 3);   /* a plain 7e 00 54 */
+    r.last_ul_nas_len = 3;
+    assert(rig_unprotect_ul(&r, &s, plain, sizeof(plain)) == -1);
+    assert(s.ul_count_seen == seen + 2);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  ul count increments ok\n");
+}
+
+/*
+ * A protected downlink at a COUNT below the UE's (here 0, the SMC's): the
+ * UE estimates the COUNT from the SQN, takes a lower SQN as a wrap of the
+ * overflow counter (TS 24.501 §4.4.3.1), the MAC then fails, and the
+ * message is discarded: no Complete, the UE's DL COUNT unchanged.
+ */
+static void test_rig_old_count_dl_discarded(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint32_t ue_dl;
+    int before;
+
+    rig_init(&r, "208010123456789");
+    assert(rig_register(&r, &s));
+    ue_dl = ue_nas_count_value(&r.e.ctx.nas_sec.dl_count);
+
+    before = r.ul_nas;
+    rig_send_protected_dl_count(&r, &s, 0, cuc_ack, sizeof(cuc_ack));
+    (void)rig_pump(&r, 1000, NULL);
+    printf("  old COUNT: ul_nas %d -> %d, UE dl_count %u -> %u\n", before,
+           r.ul_nas, (unsigned)ue_dl,
+           (unsigned)ue_nas_count_value(&r.e.ctx.nas_sec.dl_count));
+    assert(r.ul_nas == before);
+    assert(ue_nas_count_value(&r.e.ctx.nas_sec.dl_count) == ue_dl);
+    assert(s.dl_count == 2);        /* the explicit COUNT does not advance it */
+
+    /* Positive control: the same command at the next COUNT is processed and
+     * answered, so the discard above was the COUNT's doing. */
+    before = r.ul_nas;
+    rig_send_protected_dl(&r, &s, NAS_RIG_SHT_INT_CIPH, cuc_ack,
+                          sizeof(cuc_ack));
+    assert(rig_wait_ul(&r, before, 3000));
+    assert(ue_nas_count_value(&r.e.ctx.nas_sec.dl_count) == ue_dl + 1);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  old COUNT downlink discarded ok\n");
+}
+
+/*
+ * Reproduction, current behaviour: the same protected Configuration Update
+ * Command sent twice (same bytes, same COUNT) is processed twice.
+ */
+static void repro_replayed_dl_processed(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint8_t plain[128];
+    uint32_t seen, ue_dl;
+    int before, n, completes = 0;
+
+    rig_init(&r, "208010123456789");
+    assert(rig_register(&r, &s));
+
+    before = r.ul_nas;
+    rig_send_protected_dl(&r, &s, 2, cuc_ack, sizeof(cuc_ack));
+    assert(rig_wait_ul(&r, before, 3000));
+    n = rig_unprotect_ul(&r, &s, plain, sizeof(plain));
+    assert(n >= 0 && is_cu_complete(plain, n));
+    completes++;
+    seen = s.ul_count_seen;
+    ue_dl = ue_nas_count_value(&r.e.ctx.nas_sec.dl_count);
+
+    before = r.ul_nas;
+    rig_replay_last_dl(&r, &s);
+    if (rig_wait_ul(&r, before, 3000)) {
+        n = rig_unprotect_ul(&r, &s, plain, sizeof(plain));
+        assert(n >= 0 && is_cu_complete(plain, n));
+        completes++;
+    }
+    printf("  replayed DL: Configuration Update Completes=%d UE dl_count "
+           "%u -> %u ul_count_seen %u -> %u\n", completes, (unsigned)ue_dl,
+           (unsigned)ue_nas_count_value(&r.e.ctx.nas_sec.dl_count),
+           (unsigned)seen, (unsigned)s.ul_count_seen);
+    /*
+     * Defect: the replay is accepted and answered a second time. TS 24.501
+     * §4.4.3.2: a given NAS COUNT value is accepted at most once for a NAS
+     * security context, so the replay must be discarded (one Complete).
+     */
+    assert(completes == 2);
+    assert(s.ul_count_seen == seen + 1);
+    assert(ue_nas_count_value(&r.e.ctx.nas_sec.dl_count) == ue_dl);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  replayed downlink processed (current behaviour) ok\n");
+}
+
+/*
+ * Reproduction, current behaviour: after security is active, a plain
+ * (unprotected) Configuration Update Command is still processed.
+ */
+static void repro_plain_dl_after_security_processed(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint8_t plain[128];
+    int before, n = -1;
+    bool answered;
+
+    rig_init(&r, "208010123456789");
+    assert(rig_register(&r, &s));
+
+    before = r.ul_nas;
+    rig_send_dl_nas(&r, cuc_ack, sizeof(cuc_ack));
+    answered = rig_wait_ul(&r, before, 3000);
+    if (answered)
+        n = rig_unprotect_ul(&r, &s, plain, sizeof(plain));
+    printf("  plain DL after security: answered=%d complete=%d\n",
+           (int)answered, (int)(n >= 0 && is_cu_complete(plain, n)));
+    /*
+     * Defect: the plain command is processed and answered. TS 24.501
+     * §4.4.4.2: once secure exchange of NAS messages is established, the
+     * NAS in the UE does not process a NAS signalling message that did not
+     * pass the integrity check and discards it, except for the messages the
+     * clause lists (Identity Request, Authentication Request and Reject,
+     * Registration Reject, Service Reject, De-registration Accept); a
+     * Configuration Update Command is not one of them.
+     */
+    assert(answered);
+    assert(n >= 0 && is_cu_complete(plain, n));
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  plain downlink after security processed (current behaviour) "
+           "ok\n");
+}
+
+/*
+ * A silent core: the gNB accepts the RRCSetupComplete (the Registration
+ * Request inside is counted) and no NAS message ever comes back.
+ */
+static bool core_silent_completed(struct engine_rig *r)
+{
+    return r->setup_completes == 1;
+}
+
+static void test_core_silent_mode(void)
+{
+    static struct engine_rig r;
+
+    rig_init(&r, "208010123456789");
+    r.answer_setup = true;
+    r.core_silent = true;
+    r.on_setup_complete = send_reject;      /* must not run: core is silent */
+    assert(ue_engine_set_radio(&r.e, true) == 0);
+    assert(rig_pump(&r, 3000, core_silent_completed));
+    (void)rig_pump(&r, 1000, NULL);
+    printf("  core silent: setup_completes=%d reg_requests=%d dl_nas_sent=%d "
+           "mm.state=%d\n", r.setup_completes, r.reg_requests, r.dl_nas_sent,
+           (int)r.e.ctx.mm.state);
+    assert(r.setup_completes == 1);
+    assert(r.reg_requests == 1);
+    assert(r.dl_nas_sent == 0);
+    assert(r.e.ctx.mm.state == UE_MM_REGISTERING);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  core silent mode ok\n");
+}
+
+static bool fb_second_discarded(struct engine_rig *r)
+{
+    return r->fb_discarded >= 1;
+}
+
+/*
+ * A gNB that keeps the RRC context of a live STI: the first RRCSetupRequest
+ * is answered and the gNB keeps an RRC context for the UE's STI. The core
+ * never answers, the UE's registration attempt times out (T3510, TS 24.501 §5.5.1.2.7 case e) and it leaves
+ * CONNECTED on its own, with no RRCRelease from the network. Its next
+ * RRCSetupRequest comes while the UE's heartbeats keep the context alive,
+ * and is discarded.
+ */
+static void test_fb_discards_second_setup(void)
+{
+    static struct engine_rig r;
+    uint64_t hb_before;
+    uint64_t dl_before;
+    int setups_before;
+
+    rig_init(&r, "208010123456789");
+    r.fb_mode = true;
+    r.core_silent = true;
+    r.answer_setup = true;
+    assert(ue_engine_set_radio(&r.e, true) == 0);
+    assert(rig_pump(&r, 3000, core_silent_completed));
+    assert(r.fb_ctx_sti != 0);
+    assert(r.fb_ctx_sti == r.ue_sti_seen);
+    assert(r.fb_discarded == 0);
+
+    r.answer_setup = false;          /* nothing else would be answered */
+    setups_before = r.setup_requests;
+    dl_before = r.dl_sent;
+    hb_before = r.gnb_last_hb_rx_ms;
+    (void)rig_run_until(&r, 60000, 500, fb_second_discarded);
+    (void)rig_pump(&r, 200, fb_second_discarded);
+    printf("  live-context gNB: setup_requests %d -> %d discarded=%d rrc_state=%d "
+           "ctx_sti=%llx\n", setups_before, r.setup_requests,
+           r.fb_discarded, (int)r.e.ctx.rrc_state,
+           (unsigned long long)r.fb_ctx_sti);
+    assert(r.fb_discarded == 1);
+    assert(r.setup_requests == setups_before + 1);
+    assert(r.setup_completes == 1);            /* the discarded one is not */
+    assert(r.dl_sent == dl_before);            /* no RRCRelease, nothing */
+    assert(r.e.ctx.rrc_state == UE_RRC_SETUP_REQUESTED ||
+           r.e.ctx.rrc_state == UE_RRC_IDLE);  /* no RRC connection */
+    (void)rig_pump(&r, 1500, NULL);
+    assert(r.gnb_last_hb_rx_ms > hb_before);   /* heartbeats continue */
+    assert(r.fb_ctx_sti == r.ue_sti_seen);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  a live context discards the second setup request ok\n");
+}
+
+static bool fb_ctx_erased(struct engine_rig *r)
+{
+    return r->fb_ctx_sti == 0;
+}
+
+static bool second_setup_completed(struct engine_rig *r)
+{
+    return r->setup_completes == 2;
+}
+
+/*
+ * The modelled RRC context is erased after more than 2000 ms without a
+ * heartbeat from its STI, checked once per second at the most: between
+ * 2000 and 3200 ms. Here the uplink is lost (drop_ul) for up to 3600 real ms.
+ * Once it is back the UE's next RRCSetupRequest is answered.
+ */
+static void test_fb_context_expires(void)
+{
+    static struct engine_rig r;
+    uint64_t t0, erased_after, silent_for;
+
+    rig_init(&r, "208010123456789");
+    r.fb_mode = true;
+    r.core_silent = true;
+    r.answer_setup = true;
+    assert(ue_engine_set_radio(&r.e, true) == 0);
+    assert(rig_pump(&r, 3000, core_silent_completed));
+    assert(r.fb_ctx_sti != 0);
+
+    /* Real time: the context's clock is the transport's. */
+    r.drop_ul = true;
+    t0 = mono_now_ms();
+    assert(rig_pump(&r, 3600, fb_ctx_erased));
+    erased_after = mono_now_ms() - t0;
+    silent_for = mono_now_ms() - r.gnb_last_hb_rx_ms;
+    printf("  gNB context erased %llu ms after the uplink went, %llu ms "
+           "after the last heartbeat\n", (unsigned long long)erased_after,
+           (unsigned long long)silent_for);
+    /* The lower bound is strict, the upper one is the model's 3200 ms plus
+     * 400 ms for a loaded machine. */
+    assert(silent_for > 2000 && silent_for < 3200 + 400);
+    assert(r.fb_ctx_sti == 0);
+
+    r.drop_ul = false;
+    assert(r.fb_discarded == 0);
+    (void)rig_run_until(&r, 60000, 500, second_setup_completed);
+    (void)rig_pump(&r, 3000, second_setup_completed);
+    printf("  after the context expired: setup_requests=%d setup_completes=%d "
+           "discarded=%d\n", r.setup_requests, r.setup_completes,
+           r.fb_discarded);
+    assert(r.setup_completes == 2);
+    assert(r.fb_discarded == 0);
+    assert(r.fb_ctx_sti != 0);                 /* a new context */
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  gNB context expires ok\n");
+}
+
+/* RRCRelease erases the modelled context. */
+static void test_fb_release_erases_context(void)
+{
+    static struct engine_rig r;
+
+    rig_init(&r, "208010123456789");
+    r.fb_mode = true;
+    r.core_silent = true;
+    r.answer_setup = true;
+    assert(ue_engine_set_radio(&r.e, true) == 0);
+    assert(rig_pump(&r, 3000, core_silent_completed));
+    assert(r.fb_ctx_sti != 0);
+    rig_send_rrc_release(&r);
+    assert(r.fb_ctx_sti == 0);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  RRCRelease erases the gNB context ok\n");
+}
+
+/*
+ * A PCCH Paging with one ng-5G-S-TMSI record, as TS 38.331 clause 6.2.2
+ * and the UPER rules lay it out (see rrc_pcch_builder.h): choice c1, choice
+ * paging, presence 100, list length 1 as 00000, four zero bits (record
+ * extension marker, accessType absent, identity extension marker and
+ * choice), then the 48 bits.
+ * Cross-checked once offline against an asn1c encoder (UERANSIM v3.4.0).
+ */
+static void test_paging_vector_golden(void)
+{
+    static const uint8_t golden[] = { 0x20, 0x00, 0x04, 0x08, 0x0c, 0x10,
+                                      0x14, 0x18 };
+    static struct engine_rig r;
+    const uint64_t tmsi = 0x010203040506ull;
+
+    rig_init(&r, "208010123456789");
+    assert(ue_engine_set_radio(&r.e, true) == 0);
+    r.answer_setup = false;
+    assert(rig_pump(&r, 2000, setup_requested));
+    rig_send_paging(&r, &tmsi, 1);
+    assert(r.last_dl_channel == UE_RRC_CHANNEL_PCCH);
+    assert(r.last_dl_pdu_len == sizeof(golden));
+    assert(memcmp(r.last_dl_pdu, golden, sizeof(golden)) == 0);
+    assert(r.dl_sent >= 1);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  paging vector golden ok\n");
+}
+
+/*
+ * Two records, laid out bit by bit from the same clauses (not by running the
+ * encoder): the 10 header bits 0 0 100 00001 (c1, paging, presence 100,
+ * list length 2 coded as 1), then per record the four zero bits and the 48
+ * identity bits, the next record starting right after the previous one with
+ * no padding between them: 10 + 2 x 52 = 114 bits, 15 octets, the last
+ * two bits padding.
+ *   bits   0-9    0010000001
+ *   bits  10-13   0000          record 1 prefix
+ *   bits  14-61   0x010203040506
+ *   bits  62-65   0000          record 2 prefix
+ *   bits  66-113  0x0a0b0c0d0e0f
+ *   bits 114-119  000000        padding
+ */
+static void test_paging_vector_two_records_golden(void)
+{
+    static const uint8_t golden[] = { 0x20, 0x40, 0x04, 0x08, 0x0c, 0x10,
+                                      0x14, 0x18, 0x02, 0x82, 0xc3, 0x03,
+                                      0x43, 0x83, 0xc0 };
+    static struct engine_rig r;
+    const uint64_t tmsi[2] = { 0x010203040506ull, 0x0a0b0c0d0e0full };
+
+    rig_init(&r, "208010123456789");
+    assert(ue_engine_set_radio(&r.e, true) == 0);
+    r.answer_setup = false;
+    assert(rig_pump(&r, 2000, setup_requested));
+    rig_send_paging(&r, tmsi, 2);
+    assert(r.last_dl_channel == UE_RRC_CHANNEL_PCCH);
+    assert(r.last_dl_pdu_len == sizeof(golden));
+    assert(memcmp(r.last_dl_pdu, golden, sizeof(golden)) == 0);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  paging vector, two records, golden ok\n");
+}
+
+/* --- reproductions of current recovery behaviour --------------------------
+ *
+ * Each repro_* test asserts what the engine does today, defect included, so
+ * the suite stays green; the change that fixes the defect inverts its
+ * assertions. confirm_* tests pin behaviour that is right and must stay.
+ */
+
+/*
+ * The engine's next downlink handled before virtual time moves on: send the
+ * protected plain message, wait (bounded, real time) for the transport to
+ * wake the engine, then tick until the engine is stable.
+ */
+static void send_protected_settle(struct engine_rig *r, struct rig_sec *s,
+                                  const uint8_t *plain, size_t len)
+{
+    uint64_t events_before;
+
+    pthread_mutex_lock(&r->ev_lock);
+    events_before = r->events;
+    pthread_mutex_unlock(&r->ev_lock);
+    rig_send_protected_dl(r, s, NAS_RIG_SHT_INT_CIPH, plain, len);
+    rig_wait_dl_wake(r, events_before);
+    (void)rig_settle(r);
+}
+
+/* A 5GSM message to the UE, in a protected DL NAS TRANSPORT. */
+static void send_sm_settle(struct engine_rig *r, struct rig_sec *s,
+                           uint8_t psi, const uint8_t *sm, size_t sm_len)
+{
+    uint8_t nas[160];
+    int n = nb_dl_nas_transport_sm(nas, sizeof(nas), psi, sm, sm_len, -1);
+
+    assert(n > 0);
+    send_protected_settle(r, s, nas, (size_t)n);
+}
+
+/*
+ * The 5GSM message type of a plain uplink UL NAS TRANSPORT (TS 24.501
+ * §8.2.10.1: 7e 00 67, payload container type in octet 4 with 0001 "N1 SM
+ * information", payload container LV-E in octets 5-6 and on), whose payload
+ * is a 5GSM message header (§8.3.1.1: 2e, PSI, PTI, message type). 0 when
+ * the uplink is anything else.
+ */
+static uint8_t ul_sm_type(const uint8_t *plain, int n, uint8_t *psi,
+                          uint8_t *pti)
+{
+    if (n < 10 || plain[0] != 0x7e || plain[2] != 0x67 ||
+        (plain[3] & 0x0f) != 0x01 || plain[6] != 0x2e)
+        return 0;
+    *psi = plain[7];
+    *pti = plain[8];
+    return plain[9];
+}
+
+#define SM_MT_EST_REQUEST 0xC1     /* §8.3.1.1, table 9.7.2 */
+#define SM_MT_REL_REQUEST 0xD1     /* §8.3.12.1, table 9.7.2 */
+
+/*
+ * Repro (reject loop): once registered, every PDU session establishment is
+ * answered with a protected PDU SESSION ESTABLISHMENT REJECT #27 (missing or
+ * unknown DNN) that carries no back-off timer. The UE asks again at once,
+ * again and again: nothing bounds the attempts. The count over 10 virtual
+ * seconds is printed. The rig answers once per 100 ms step, so the count is
+ * bounded by the rig's cadence, not by the UE, which asks again within the
+ * wake-up that handled the reject. The change that bounds the retries
+ * inverts this to at most one request.
+ */
+static void repro_reject_loop_unbounded(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint8_t plain[256], rej[16], psi, pti;
+    int seen, reqs = 0, others = 0, lost = 0, n, rl;
+
+    rig_init(&r, "208010123456789");
+    assert(rig_register(&r, &s));
+    seen = r.ul_nas;
+
+    r.e.ctx.data_wanted = true;
+    (void)rig_settle(&r);            /* step 4: connect_requested */
+    for (int step = 0; step < 100; step++) {          /* 10 virtual s */
+        (void)rig_run_until(&r, 100, 100, NULL);
+        while (rig_serve(&r, 2))     /* loopback may deliver late */
+            ;
+        if (r.ul_nas == seen)
+            continue;
+        if (r.ul_nas - seen > 1)
+            lost += r.ul_nas - seen - 1;   /* only the last one is kept */
+        seen = r.ul_nas;
+        n = rig_unprotect_ul(&r, &s, plain, sizeof(plain));
+        if (n < 0 || ul_sm_type(plain, n, &psi, &pti) != SM_MT_EST_REQUEST) {
+            others++;
+            continue;
+        }
+        reqs++;
+        rl = nb_sm_est_reject(rej, sizeof(rej), psi, pti, 27, -1);
+        assert(rl > 0);
+        send_sm_settle(&r, &s, psi, rej, (size_t)rl);
+    }
+    printf("  reject loop: establishment requests over 10 virtual s = %d "
+           "(other uplinks %d, skipped %d) sm.state=%d\n", reqs, others,
+           lost, (int)r.e.ctx.sm.state);
+    assert(reqs >= 5);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  reject loop unbounded (current behaviour) ok\n");
+}
+
+/*
+ * Repro (stuck registration window): the gNB takes the RRCSetupComplete and
+ * the core never answers, so the UE waits for the core's response. The cell
+ * is then lost. RRC drops to idle with the transport, but the wait for the
+ * core's response stays set and MM stays REGISTERING: no registration timer
+ * runs, MM is not told. The change that ends the wait with the transport
+ * inverts this.
+ */
+static bool wait_core_set(struct engine_rig *r)
+{
+    return r->e.ctx.waiting_core_response;
+}
+
+static void repro_loss_after_setup_complete_stuck(void)
+{
+    static struct engine_rig r;
+
+    rig_init(&r, "208010123456789");
+    r.core_silent = true;
+    r.answer_setup = true;
+    ue_ran_transport_test_set_hb_timeout(&r.e.ctx.ran, 1500);
+    assert(ue_engine_set_radio(&r.e, true) == 0);
+    assert(rig_pump(&r, 3000, core_silent_completed));
+    assert(rig_pump(&r, 500, wait_core_set));
+    assert(r.e.ctx.mm.state == UE_MM_REGISTERING);
+
+    r.answer_hb = false;
+    assert(rig_pump(&r, 1500 + r.e.ctx.ran.heartbeat_interval_ms + 1000,
+                    ran_lost));
+    (void)rig_pump(&r, 100, NULL);
+    rig_advance(&r, 60000);          /* a minute of virtual time, LOST */
+    printf("  loss after setup complete: waiting_core_response=%d mm.state=%d "
+           "rrc_state=%d register_requested=%d\n",
+           (int)r.e.ctx.waiting_core_response, (int)r.e.ctx.mm.state,
+           (int)r.e.ctx.rrc_state, (int)r.e.ctx.mm.register_requested);
+    assert(ran_lost(&r));
+    assert(r.e.ctx.rrc_state == UE_RRC_IDLE);      /* reset with the link */
+    assert(r.e.ctx.waiting_core_response);         /* ... but not this */
+    assert(r.e.ctx.mm.state == UE_MM_REGISTERING);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  loss after setup complete stuck (current behaviour) ok\n");
+}
+
+/*
+ * Repro (silent core windows end the registration): the core takes the
+ * RRCSetupComplete and never answers, and the cell is lost and found
+ * between windows. The loss costs nothing: while the UE waits for the core's
+ * response the MM tick is paused, so the retry count is unchanged once the
+ * link is back. Each retry is consumed when the 15 s core-response window
+ * runs out and the 1200 ms registration deadline armed before the
+ * RRCSetupComplete, long past by then, expires on the next tick. After three
+ * windows MM is DEREGISTERED with nothing requested, for good. The change
+ * that keeps registering through a silent core inverts this.
+ */
+static int completes_wanted;
+
+static bool completes_reached(struct engine_rig *r)
+{
+    return r->setup_completes >= completes_wanted;
+}
+
+static bool wait_core_cleared(struct engine_rig *r)
+{
+    return !r->e.ctx.waiting_core_response;
+}
+
+static void repro_three_silent_core_windows_deregister(void)
+{
+    static struct engine_rig r;
+
+    rig_init(&r, "208010123456789");
+    r.core_silent = true;
+    r.answer_setup = true;
+    ue_ran_transport_test_set_hb_timeout(&r.e.ctx.ran, 1500);
+    assert(ue_engine_set_radio(&r.e, true) == 0);
+    assert(rig_pump(&r, 3000, core_silent_completed));
+
+    for (int i = 1; i <= 3; i++) {
+        r.answer_hb = false;
+        assert(rig_pump(&r, 1500 + r.e.ctx.ran.heartbeat_interval_ms + 2500,
+                        ran_lost));
+        completes_wanted = r.setup_completes + 1;
+        r.answer_hb = true;
+        assert(rig_pump(&r, 3000, ran_connected));
+        /* The registration goes out again on the new link ... */
+        assert(rig_pump(&r, 3000, completes_reached));
+        /* ... and the loss cost no retry. */
+        assert(r.e.ctx.mm.retry_count == i - 1);
+        assert(r.e.ctx.mm.register_requested);
+        /* ... and the core still says nothing: the window runs out. */
+        assert(rig_run_until(&r, 20000, 500, wait_core_cleared));
+        (void)rig_pump(&r, 100, NULL);
+        printf("  loss/back cycle %d: mm.state=%d requested=%d retry=%d "
+               "setup_requests=%d\n", i, (int)r.e.ctx.mm.state,
+               (int)r.e.ctx.mm.register_requested, r.e.ctx.mm.retry_count,
+               r.setup_requests);
+        if (i < 3) {
+            assert(r.e.ctx.mm.state != UE_MM_DEREGISTERED);
+            assert(r.e.ctx.mm.register_requested);
+            assert(r.e.ctx.mm.retry_count == i);
+        }
+    }
+    assert(r.e.ctx.mm.state == UE_MM_DEREGISTERED);
+    assert(!r.e.ctx.mm.register_requested);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  three silent core windows deregister (current behaviour) ok\n");
+}
+
+/*
+ * Repro (an unanswered RRC setup ends the registration): the gNB never
+ * answers the RRCSetupRequest. MM's 1200 ms registration step runs out three
+ * times (the initial attempt and two retries) while the RRC setup retry is
+ * still going, and MM gives up: DEREGISTERED with nothing requested, so the
+ * RRC retries stop for good. The virtual time it takes is printed. The change
+ * that keeps registering until the network answers inverts this.
+ */
+static bool mm_gave_up(struct engine_rig *r)
+{
+    return r->e.ctx.mm.state == UE_MM_DEREGISTERED;
+}
+
+static void repro_unanswered_setup_ends_registration(void)
+{
+    static struct engine_rig r;
+    uint64_t t0, gave_up_after;
+    int requests_at_give_up;
+
+    rig_init(&r, "208010123456789");
+    r.answer_hb = true;
+    r.answer_setup = false;
+    assert(ue_engine_set_radio(&r.e, true) == 0);
+    assert(rig_pump(&r, 2000, setup_requested));
+    assert(r.e.ctx.mm.state == UE_MM_REGISTERING);   /* so the give-up is real */
+    t0 = rig_now(&r);
+
+    assert(rig_run_until(&r, 13000, 100, mm_gave_up));
+    gave_up_after = rig_now(&r) - t0;
+    requests_at_give_up = r.setup_requests;
+    printf("  unanswered setup: MM DEREGISTERED %llu virtual ms after the "
+           "first request, setup_requests=%d requested=%d\n",
+           (unsigned long long)gave_up_after, requests_at_give_up,
+           (int)r.e.ctx.mm.register_requested);
+    assert(!r.e.ctx.mm.register_requested);
+    assert(gave_up_after >= 3000 && gave_up_after <= 4500);
+
+    (void)rig_run_until(&r, 20000, 100, NULL);
+    (void)rig_pump(&r, 200, NULL);
+    printf("  20 virtual s later: setup_requests=%d (was %d) mm.state=%d "
+           "rrc_state=%d\n", r.setup_requests, requests_at_give_up,
+           (int)r.e.ctx.mm.state, (int)r.e.ctx.rrc_state);
+    assert(r.e.ctx.mm.state == UE_MM_DEREGISTERED);
+    assert(r.setup_requests == requests_at_give_up);   /* retries stopped */
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  unanswered setup ends registration (current behaviour) ok\n");
+}
+
+/*
+ * Not a defect: with the gNB never answering the RRCSetupRequest, the UE
+ * sends another one every 3000 ms of virtual time (the setup timeout, then
+ * the next tick), and after each tick that changes nothing the engine's
+ * next deadline lies in the future (rig_settle checks it).
+ */
+static uint64_t retick_stamps[8];
+static int retick_count;
+
+static bool retick_record(struct engine_rig *r)
+{
+    uint64_t at = r->e.ctx.rrc_setup_request_ms;
+
+    if (r->e.ctx.rrc_state == UE_RRC_SETUP_REQUESTED && at != 0 &&
+        (retick_count == 0 || retick_stamps[retick_count - 1] != at) &&
+        retick_count < 8)
+        retick_stamps[retick_count++] = at;
+    return false;
+}
+
+static void confirm_5c_5e_retick(void)
+{
+    static struct engine_rig r;
+
+    retick_count = 0;
+    rig_init(&r, "208010123456789");
+    r.answer_hb = true;
+    r.answer_setup = false;
+    /*
+     * With the default two retries MM's 1200 ms registration step gives up
+     * after about 3.6 s (DEREGISTERED, nothing requested) and the RRC retry
+     * stops: that is pinned on its own above. Raised here to isolate the RRC
+     * setup retry from it.
+     */
+    r.e.ctx.mm.max_retries = 100;
+    assert(ue_engine_set_radio(&r.e, true) == 0);
+    assert(rig_pump(&r, 2000, setup_requested));
+    (void)retick_record(&r);
+    r.nospin_checks = 0;
+
+    (void)rig_run_until(&r, 13000, 100, retick_record);
+    (void)retick_record(&r);
+    printf("  5c retick: %d RRCSetupRequests in 13 virtual s, gaps", retick_count);
+    for (int i = 1; i < retick_count; i++)
+        printf(" %llu", (unsigned long long)(retick_stamps[i] -
+                                             retick_stamps[i - 1]));
+    printf(" ms, spin checks=%llu\n", (unsigned long long)r.nospin_checks);
+    assert(retick_count >= 5);
+    for (int i = 1; i < retick_count; i++) {
+        uint64_t gap = retick_stamps[i] - retick_stamps[i - 1];
+
+        assert(gap >= 3001 && gap <= 3001 + 100 + 50);   /* one step, slack */
+    }
+    assert(r.nospin_checks > 0);
+    assert(r.settle_capped == 0);
+    rig_assert_no_spin(&r);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  RRC setup retried every 3000 ms, no spin ok\n");
+}
+
+/*
+ * Repro (permanent setup block): the gNB keeps an RRC context for the UE's
+ * STI, the core never answers, and the UE gives up after 15 s: it goes to
+ * RRC idle on its own, with no RRCRelease, and keeps the same STI. Its
+ * heartbeats keep the gNB's context alive, so the next RRCSetupRequest is
+ * discarded: over 30 virtual seconds (real heartbeats alongside) it is
+ * discarded and only the first setup ever completes. MM then gives up on its
+ * own registration step, so no further request is made. The change that
+ * renews the STI when the UE releases locally inverts this.
+ */
+static void repro_setup_discarded_after_local_release_same_sti(void)
+{
+    static struct engine_rig r;
+    uint64_t sti_first, hb_before;
+
+    rig_init(&r, "208010123456789");
+    r.fb_mode = true;
+    r.core_silent = true;
+    r.answer_setup = true;
+    assert(ue_engine_set_radio(&r.e, true) == 0);
+    assert(rig_pump(&r, 3000, core_silent_completed));
+    assert(r.fb_ctx_sti != 0);
+    sti_first = r.ue_sti_seen;
+    hb_before = r.gnb_last_hb_rx_ms;
+
+    (void)rig_run_until(&r, 30000, 500, NULL);
+    (void)rig_pump(&r, 1500, NULL);   /* real heartbeats still arriving */
+    printf("  local release, same STI: setup_requests=%d setup_completes=%d "
+           "discarded=%d rrc_state=%d mm.state=%d requested=%d sti %s\n",
+           r.setup_requests, r.setup_completes, r.fb_discarded,
+           (int)r.e.ctx.rrc_state, (int)r.e.ctx.mm.state,
+           (int)r.e.ctx.mm.register_requested,
+           r.ue_sti_seen == sti_first ? "unchanged" : "changed");
+    assert(r.fb_discarded >= 1);
+    assert(r.setup_completes == 1);
+    assert(r.ue_sti_seen == sti_first);
+    assert(r.fb_ctx_sti == sti_first);
+    assert(r.gnb_last_hb_rx_ms > hb_before);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  setup discarded after local release, same STI (current "
+           "behaviour) ok\n");
+}
+
+/*
+ * PDU SESSION ESTABLISHMENT ACCEPT (TS 24.501 §8.3.2.1, table 8.3.2.1.1),
+ * built by hand for PSI 1:
+ *   2e 01 <pti> c2   EPD, PSI, PTI, message type (§9.7.2)
+ *   11               selected SSC mode 1 (bits 7-5) and PDU session type
+ *                    IPv4 (bits 3-1), §9.11.4.16 / §9.11.4.11
+ *   00 09 ...        authorized QoS rules, LV-E (§9.11.4.13): rule 1, length
+ *                    6, create new / default rule / one packet filter, a
+ *                    bidirectional match-all filter, precedence 255, QFI 1
+ *   06 06 03 e8 06 03 e8   session-AMBR, LV (§9.11.4.14): 1000 Mbps each way
+ *   29 05 01 0a 00 00 02   PDU address, TLV (§9.11.4.10): IPv4 10.0.0.2
+ */
+static int build_pdu_accept(uint8_t *b, size_t cap, uint8_t psi, uint8_t pti)
+{
+    static const uint8_t tail[] = {
+        0x11,
+        0x00, 0x09, 0x01, 0x00, 0x06, 0x31, 0x31, 0x01, 0x01, 0xff, 0x01,
+        0x06, 0x06, 0x03, 0xe8, 0x06, 0x03, 0xe8,
+        0x29, 0x05, 0x01, 0x0a, 0x00, 0x00, 0x02,
+    };
+
+    if (cap < 4 + sizeof(tail))
+        return -1;
+    b[0] = 0x2e;
+    b[1] = psi;
+    b[2] = pti;
+    b[3] = 0xc2;
+    memcpy(b + 4, tail, sizeof(tail));
+    return (int)(4 + sizeof(tail));
+}
+
+static bool sm_active(struct engine_rig *r)
+{
+    return r->e.ctx.sm.state == UE_SM_ACTIVE;
+}
+
+/*
+ * Repro (release without T3582): with a PDU session up, the host
+ * disconnects. The UE sends PDU SESSION RELEASE REQUEST and, on its next
+ * tick, with no PDU SESSION RELEASE COMMAND from the network, drops the
+ * session to INACTIVE locally: the release wait it armed is cancelled
+ * rather than run. TS 24.501 §6.4.3 has the UE wait in PDU SESSION INACTIVE
+ * PENDING under T3582. The change that adds that wait inverts this.
+ */
+static void repro_release_without_t3582(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint8_t plain[256], acc[64], psi, pti;
+    int before, n, an, dl_nas_before;
+
+    rig_init(&r, "208010123456789");
+    assert(rig_register(&r, &s));
+
+    before = r.ul_nas;
+    r.e.ctx.data_wanted = true;
+    (void)rig_settle(&r);
+    assert(rig_wait_ul(&r, before, 3000));
+    n = rig_unprotect_ul(&r, &s, plain, sizeof(plain));
+    assert(n > 0 && ul_sm_type(plain, n, &psi, &pti) == SM_MT_EST_REQUEST);
+    an = build_pdu_accept(acc, sizeof(acc), psi, pti);
+    assert(an > 0);
+    send_sm_settle(&r, &s, psi, acc, (size_t)an);
+    assert(rig_pump(&r, 2000, sm_active));
+
+    before = r.ul_nas;
+    dl_nas_before = r.dl_nas_sent;
+    assert(ue_engine_request_disconnect(&r.e) == 0);
+    rig_tick(&r);                    /* the release request leaves */
+    printf("  release: after one tick sm.state=%d, next deadline %llu\n",
+           (int)r.e.ctx.sm.state,
+           (unsigned long long)ue_engine_next_deadline(&r.e));
+    assert(rig_wait_ul(&r, before, 3000));
+    n = rig_unprotect_ul(&r, &s, plain, sizeof(plain));
+    assert(n > 0 && ul_sm_type(plain, n, &psi, &pti) == SM_MT_REL_REQUEST);
+    (void)rig_settle(&r);
+    printf("  release: after settling sm.state=%d last_cause=%d, DL NAS "
+           "sent since: %d\n", (int)r.e.ctx.sm.state,
+           (int)r.e.ctx.sm.last_cause, r.dl_nas_sent - dl_nas_before);
+    assert(r.dl_nas_sent == dl_nas_before);        /* no Release Command */
+    assert(r.e.ctx.sm.state == UE_SM_INACTIVE);    /* not waiting on T3582 */
+    assert(r.e.ctx.sm.proc_step == UE_SM_STEP_NONE);
+    assert(!r.e.ctx.sm.disconnect_requested);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  release without T3582 (current behaviour) ok\n");
+}
+
+/*
+ * A Registration Request's mobile identity (TS 24.501 §8.2.6.1, table
+ * 8.2.6.1.1: 7e 00 41, 5GS registration type + ngKSI, then the 5GS mobile
+ * identity LV-E, §9.11.3.4, whose first octet carries the type in bits 3-1:
+ * 001 SUCI, 010 5G-GUTI): that type, or -1 when the message is not one.
+ */
+static int reg_request_identity_type(const uint8_t *plain, int n)
+{
+    if (n < 8 || plain[0] != 0x7e || plain[2] != 0x41)
+        return -1;
+    return plain[6] & 0x07;
+}
+
+/*
+ * Repro (Registration Reject #9 while registered): the UE sends a periodic
+ * Registration Request (its mobile identity the 5G-GUTI) and the network
+ * rejects it with #9, UE identity cannot be derived by the network. The UE
+ * keeps its 5G-GUTI and security context, and its retry presents the same
+ * 5G-GUTI. TS 24.501 §5.5.1.3.5 has it delete the 5G-GUTI, last visited
+ * TAI and ngKSI, become deregistered, and register again with its SUCI.
+ * The change that does so inverts these.
+ */
+static void repro_reject9_while_registered(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint8_t plain[256], rej[16];
+    int before, n, rl, id1, id2 = -1;
+    size_t guti_before;
+
+    rig_init(&r, "208010123456789");
+    assert(rig_register(&r, &s));
+    guti_before = r.e.ctx.guti_len;
+    assert(guti_before > 0);
+
+    before = r.ul_nas;
+    assert(ue_engine_request_periodic_update(&r.e) == 0);
+    (void)rig_settle(&r);
+    assert(rig_wait_ul(&r, before, 3000));
+    n = rig_unprotect_ul(&r, &s, plain, sizeof(plain));
+    id1 = reg_request_identity_type(plain, n);
+    printf("  periodic update: identity type %d, mm.state=%d\n", id1,
+           (int)r.e.ctx.mm.state);
+    assert(id1 == 2);                        /* 5G-GUTI */
+
+    before = r.ul_nas;
+    rl = nb_registration_reject(rej, sizeof(rej), 9, -1, -1);
+    assert(rl > 0);
+    send_protected_settle(&r, &s, rej, (size_t)rl);
+    if (rig_wait_ul(&r, before, 1500)) {
+        n = rig_unprotect_ul(&r, &s, plain, sizeof(plain));
+        id2 = reg_request_identity_type(plain, n);
+    }
+    printf("  after Reject #9: mm.state=%d requested=%d retry=%d guti_len=%zu "
+           "(was %zu) reg_ngksi_valid=%d nas_sec.active=%d retry identity "
+           "type %d, uplinks %d\n", (int)r.e.ctx.mm.state,
+           (int)r.e.ctx.mm.register_requested, r.e.ctx.mm.retry_count,
+           r.e.ctx.guti_len, guti_before, (int)r.e.ctx.reg_ngksi_valid,
+           (int)r.e.ctx.nas_sec.active, id2, r.ul_nas - before);
+    assert(r.e.ctx.reg_ngksi_valid);           /* ngKSI not deleted */
+    assert(id2 == 2);                          /* retried with the GUTI */
+    assert(r.e.ctx.guti_len == guti_before);   /* GUTI not deleted */
+    assert(r.e.ctx.nas_sec.active);            /* context not deleted */
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  reject #9 while registered keeps the identity (current "
+           "behaviour) ok\n");
+}
+
 int main(void)
 {
     printf("ue_engine_ran_test\n");
@@ -372,6 +1663,30 @@ int main(void)
     test_cold_start_silent_gnb_then_back();
     test_forget_drops_host_binding();
     test_first_cell_after_radio_off();
+    test_rig_virtual_clock_drives_deadline();
+    test_rig_counts_deadline_ticks();
+    test_rig_downlink_handled_on_virtual_time();
+    test_rig_no_spin_invariant();
+    test_one_way_loss_keeps_gnb_side_alive();
+    test_rig_protected_registration();
+    test_rig_ul_count_increments();
+    test_rig_old_count_dl_discarded();
+    repro_replayed_dl_processed();
+    repro_plain_dl_after_security_processed();
+    test_core_silent_mode();
+    test_fb_discards_second_setup();
+    test_fb_context_expires();
+    test_fb_release_erases_context();
+    test_paging_vector_golden();
+    test_paging_vector_two_records_golden();
+    repro_reject_loop_unbounded();
+    repro_loss_after_setup_complete_stuck();
+    repro_three_silent_core_windows_deregister();
+    repro_unanswered_setup_ends_registration();
+    confirm_5c_5e_retick();
+    repro_setup_discarded_after_local_release_same_sti();
+    repro_release_without_t3582();
+    repro_reject9_while_registered();
     printf("ue_engine_ran_test: all passed\n");
     return 0;
 }

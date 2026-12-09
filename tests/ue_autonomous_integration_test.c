@@ -6,7 +6,9 @@
 #include "../src/ue_engine/ue_rls.h"
 #include "../src/ue_engine/ue_rrc.h"
 #include "../src/runtime/ue_timers.h"
+#include "../src/common/mono_wait.h"
 #include "../src/modem_state/modem_state.h"
+#include "nas_dl_builder.h"
 
 #include <arpa/inet.h>
 #include <assert.h>
@@ -19,7 +21,9 @@
 #include <time.h>
 #include <unistd.h>
 
-static const uint64_t gnb_sti = 0x1122334455667788ULL;
+static const uint64_t gnb_sti_initial = 0x1122334455667788ULL;
+/* The serving gNB's STI: the loopback is one gNB at a time. */
+static uint64_t gnb_sti = 0x1122334455667788ULL;
 
 static void send_rrc(int fd, const struct sockaddr_in *ue, uint32_t channel,
                      const uint8_t *pdu, size_t len)
@@ -87,9 +91,19 @@ static const struct subscriber default_subscriber = {
     false, "20801", false,
 };
 
-/* autn_amf: the AMF field the core puts in AUTN; NULL means 0x8000. */
+/*
+ * Authentication Request for the given round. Round 0 is the first vector;
+ * each later round uses a fresh RAND and a higher SQN, as a core that draws
+ * a new vector for every authentication does, and a different ngKSI (the
+ * ngKSI wraps after 7 rounds). A restarted core may reuse the previous
+ * ngKSI; the UE then drops the next protected downlink on an integrity
+ * failure, which this loopback does not exercise. The RAND used is returned
+ * in rand_out and is never logged. autn_amf: the AMF field the core puts in
+ * AUTN; NULL means 0x8000.
+ */
 static void send_auth(int fd, const struct sockaddr_in *ue, struct ue_nas_keys *keys,
-                      const struct subscriber *sub, const uint8_t *autn_amf)
+                      const struct subscriber *sub, const uint8_t *autn_amf,
+                      unsigned round, uint8_t rand_out[16])
 {
     static const uint8_t amf_5g[2] = { 0x80,0x00 };
     static const uint8_t k[16] = {
@@ -100,12 +114,15 @@ static void send_auth(int fd, const struct sockaddr_in *ue, struct ue_nas_keys *
         0x63,0xbf,0xa5,0x0e,0xe6,0x52,0x33,0x65,
         0xff,0x14,0xc1,0xf4,0x5f,0x88,0x73,0x7d
     };
-    const uint8_t rand[16] = { 1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16 };
-    const uint8_t sqn[6] = { 0,0,0,0,0,1 };
+    uint8_t rand[16] = { 1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16 };
+    const uint8_t sqn[6] = { 0,0,0,0,0,(uint8_t)(1 + round) };
     const uint8_t *amf = autn_amf ? autn_amf : amf_5g;
     struct ue_milenage_result m;
     const uint8_t abba[2] = { 0, 0 };
-    uint8_t nas[45] = { 0x7e,0,NAS_MSG_AUTHENTICATION_REQUEST,0,2,0,0,0x21 };
+    uint8_t nas[45] = { 0x7e,0,NAS_MSG_AUTHENTICATION_REQUEST,(uint8_t)(round % 7),2,0,0,0x21 };
+    for (int i = 0; i < 16; ++i)
+        rand[i] ^= (uint8_t)(round * 0x11);
+    memcpy(rand_out, rand, 16);
     assert(ue_milenage_compute(opc, k, rand, sqn, amf, &m) == 0);
     assert(ue_nas_derive_keys(m.ck, m.ik, m.ak, rand, m.res, sqn,
                               sub->snn, sub->imsi, abba, sizeof(abba),
@@ -157,6 +174,11 @@ static bool contains_bits(const uint8_t *buf, size_t len, const uint8_t *pat,
     return false;
 }
 
+enum loopback_unknown_guti {
+    LB_UNKNOWN_GUTI_IDENTITY_REQ,   /* Identity Request (SUCI) */
+    LB_UNKNOWN_GUTI_REJECT9         /* Registration / Service Reject #9 */
+};
+
 /* Scripted gNB/core state for one UE. */
 struct loopback {
     int fd;
@@ -167,6 +189,9 @@ struct loopback {
     bool internet, ims;
     bool stop_during_auth;
     bool silent;             /* gNB unreachable: every datagram dropped */
+    bool core_silent;        /* gNB up (heartbeats acked), core mute */
+    int unanswered_est;      /* Establishment Requests the mute core saw */
+    uint64_t last_est_ms;    /* ue_timers_now_ms() when it saw the last */
     const struct subscriber *sub;
     bool suci_setup_complete;   /* SUCI seen in RRCSetupComplete */
     bool suci_identity;         /* SUCI seen in the Identity Response */
@@ -175,43 +200,166 @@ struct loopback {
     int releases;            /* PDU Session Release Requests answered */
     const uint8_t *autn_amf; /* AMF sent in AUTN; NULL means 0x8000 */
     int auth_failure_cause;  /* last Authentication Failure cause, -1 none */
+    bool forget_on_next;     /* core restart: keys, GUTI and sessions dropped;
+                              * the RAN (RLS) stays alive */
+    /* What a core that lost the UE's context answers to the first message
+     * that carries the old identity. */
+    enum loopback_unknown_guti unknown_guti;
+    int identity_requests, rejects9;
+    unsigned auth_round;     /* vector number: 0 first, +1 per core restart */
+    int auths;               /* Authentication Requests sent */
+    int smc_completes;       /* Security Mode Completes received */
+    uint8_t rand_first[16], rand_last[16];
+    bool rrc_lost;           /* gNB restart: no RRC context for the UE until a
+                              * new RRCSetupRequest */
+    int ul_dropped;          /* uplink RRC PDUs dropped for want of a context */
+    int setup_requests;      /* RRCSetupRequests received */
+    int registration_requests;   /* Registration Requests received */
 };
+
+static void loopback_auth(struct loopback *lb)
+{
+    send_auth(lb->fd, &lb->ue, &lb->keys, lb->sub, lb->autn_amf,
+              lb->auth_round, lb->rand_last);
+    if (lb->auths++ == 0)
+        memcpy(lb->rand_first, lb->rand_last, sizeof(lb->rand_first));
+}
+
+/*
+ * The core restarts and forgets its UEs while the gNB side stays up: the
+ * security context and the PDU sessions are gone, and the next
+ * authentication uses a fresh vector. The first message that carries the old
+ * identity is answered per lb->unknown_guti.
+ *
+ * Limits of this model: it keeps no GUTI state (the old GUTI is simply not
+ * recognised); there is no NGAP or RRC effect, so the RRC connection
+ * survives and the authentication and security mode procedures re-run on
+ * it, which a real core restart (NG lost, RRC connection released or reset)
+ * does not give. The answers are what a core could send; they say nothing
+ * about a real network, which only lab evidence does.
+ */
+static void loopback_core_restart(struct loopback *lb)
+{
+    memset(&lb->keys, 0, sizeof(lb->keys));
+    lb->auth = lb->security = false;
+    lb->internet = lb->ims = false;
+    lb->seq = 1;
+    lb->auth_round++;
+    lb->forget_on_next = true;
+}
+
+/*
+ * The gNB process restarts: the same UDP port is rebound within 500 ms with
+ * a new STI, and every RRC context is gone. The core behind it is not
+ * involved. Modelled on UERANSIM v3.4.0, where a gNB process draws its STI
+ * at start (src/gnb/rls/task.cpp:22), takes a UE up again at its first
+ * heartbeat with a new internal UE id (src/gnb/rls/udp_task.cpp:107-130),
+ * ignores any other RLS message from an STI it has no heartbeat for
+ * (udp_task.cpp:140-144) and drops an uplink NAS for an id without NGAP
+ * context (src/gnb/ngap/nas.cpp:177-181). This loopback does not model the
+ * NG side, nor how long a real restart takes.
+ */
+static void restart_gnb(struct loopback *lb)
+{
+    struct sockaddr_in local;
+    socklen_t local_len = sizeof(local);
+    struct timeval timeout = { .tv_sec = 0, .tv_usec = 100000 };
+    int one = 1;
+    uint64_t start = mono_now_ms();
+
+    assert(getsockname(lb->fd, (struct sockaddr *)&local, &local_len) == 0);
+    close(lb->fd);
+    lb->fd = socket(AF_INET, SOCK_DGRAM, 0);
+    assert(lb->fd >= 0);
+    assert(setsockopt(lb->fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one)) == 0);
+    assert(bind(lb->fd, (struct sockaddr *)&local, sizeof(local)) == 0);
+    assert(setsockopt(lb->fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) == 0);
+    gnb_sti ^= 0x0102030405060708ULL;
+    lb->setup = lb->setup_complete = false;
+    lb->rrc_lost = true;
+    /* What the UE sends is counted from the restart. */
+    lb->ul_dropped = lb->setup_requests = lb->registration_requests = 0;
+    assert(mono_now_ms() - start < 500);
+}
+
+/* What the core and gNB do with one RLS datagram the UE sent. */
+static void loopback_handle(struct loopback *lb, const uint8_t *wire,
+                            ssize_t n);
 
 /* Serve one RLS datagram. Returns false on receive timeout. */
 static bool loopback_step(struct loopback *lb)
 {
-    uint8_t wire[2048], nas[1024];
+    uint8_t wire[2048];
     socklen_t ue_len = sizeof(lb->ue);
     ssize_t n = recvfrom(lb->fd, wire, sizeof(wire), 0,
                          (struct sockaddr *)&lb->ue, &ue_len);
-    struct ue_rls_message msg;
 
     if (n < 0) {
         assert(errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR);
         return false;
     }
+    loopback_handle(lb, wire, n);
+    return true;
+}
+
+static void loopback_handle(struct loopback *lb, const uint8_t *wire,
+                            ssize_t n)
+{
+    uint8_t nas[1024];
+    struct ue_rls_message msg;
+
     if (lb->silent ||
         ue_rls_decode(&ue_rls_default_version, wire, (size_t)n, &msg) < 0)
-        return true;
+        return;
     if (msg.type == UE_RLS_HEARTBEAT) {
         uint8_t ack[17] = { UE_RLS_COMPAT_MARKER, UE_RLS_DEFAULT_VERSION_MAJOR,
                             UE_RLS_DEFAULT_VERSION_MINOR,
                             UE_RLS_DEFAULT_VERSION_PATCH, 5,
-                            0x11,0x22,0x33,0x44, 0x55,0x66,0x77,0x88,
+                            0,0,0,0, 0,0,0,0,
                             0xff,0xff,0xff,0xb0 };
+        for (int i = 0; i < 8; ++i)     /* the gNB's STI, big-endian */
+            ack[5 + i] = (uint8_t)(gnb_sti >> (56 - 8 * i));
         assert(sendto(lb->fd, ack, sizeof(ack), 0, (struct sockaddr *)&lb->ue,
                       sizeof(lb->ue)) == sizeof(ack));
-        return true;
+        return;
     }
     if (msg.type != UE_RLS_PDU_TRANSMISSION ||
         msg.u.pdu_tx.pdu_type != UE_RLS_PDU_TYPE_RRC)
-        return true;
+        return;
+    if (msg.u.pdu_tx.payload == UE_RRC_CHANNEL_UL_CCCH)
+        lb->setup_requests++;
+    if (lb->rrc_lost) {
+        /* A restarted gNB has no context for the UE: only an
+         * RRCSetupRequest is taken up; any other uplink PDU is dropped. */
+        if (msg.u.pdu_tx.payload != UE_RRC_CHANNEL_UL_CCCH) {
+            /* Counted though dropped: a Registration Request sent now is
+             * still a Registration Request sent. */
+            uint8_t dnas[1024];
+            int dlen = extract_ul_nas(msg.u.pdu_tx.pdu, msg.u.pdu_tx.pdu_len,
+                                      dnas, sizeof(dnas));
+            const uint8_t *dp = dnas;
+
+            if (dlen > 7 && dnas[1] != 0) {
+                dp += 7;
+                dlen -= 7;
+            }
+            if ((dlen >= 3 && dp[0] == 0x7e && dp[1] == 0 &&
+                 dp[2] == NAS_MSG_REGISTRATION_REQUEST) ||
+                contains_bits(msg.u.pdu_tx.pdu, msg.u.pdu_tx.pdu_len,
+                              (const uint8_t[]){ 0x7e, 0x00, NAS_MSG_REGISTRATION_REQUEST },
+                              3))
+                lb->registration_requests++;
+            lb->ul_dropped++;
+            return;
+        }
+        lb->rrc_lost = false;
+    }
     if (msg.u.pdu_tx.payload == UE_RRC_CHANNEL_UL_CCCH && !lb->setup) {
         const uint8_t rrc_setup[] = { 0x20 };
         lb->setup = true;
         send_rrc(lb->fd, &lb->ue, UE_RRC_CHANNEL_DL_CCCH, rrc_setup,
                  sizeof(rrc_setup));
-        return true;
+        return;
     }
     if (!lb->setup_complete && lb->setup &&
         msg.u.pdu_tx.payload == UE_RRC_CHANNEL_UL_DCCH) {
@@ -220,34 +368,80 @@ static bool loopback_step(struct loopback *lb)
                                                 msg.u.pdu_tx.pdu_len,
                                                 lb->sub->suci,
                                                 sizeof(lb->sub->suci));
+        if (contains_bits(msg.u.pdu_tx.pdu, msg.u.pdu_tx.pdu_len,
+                          (const uint8_t[]){ 0x7e, 0x00, NAS_MSG_REGISTRATION_REQUEST },
+                          3))
+            lb->registration_requests++;
         if (lb->sub->identity_request) {
             const uint8_t identity_request[] = { 0x7e, 0, NAS_MSG_IDENTITY_REQUEST, 1 };
             send_nas(lb->fd, &lb->ue, identity_request, sizeof(identity_request));
         } else {
-            send_auth(lb->fd, &lb->ue, &lb->keys, lb->sub, lb->autn_amf);
+            loopback_auth(lb);
         }
-        return true;
+        return;
     }
     int nas_len = extract_ul_nas(msg.u.pdu_tx.pdu, msg.u.pdu_tx.pdu_len,
                                  nas, sizeof(nas));
     if (nas_len < 3)
-        return true;
+        return;
     uint8_t *plain = nas;
     int plen = nas_len;
     if (nas[1] != 0 && nas_len > 7) {
         plain += 7;
         plen -= 7;
     }
+    if (plain[0] == 0x7e && plain[1] == 0 && plain[2] == NAS_MSG_REGISTRATION_REQUEST)
+        lb->registration_requests++;
+    if (lb->core_silent) {
+        if (plen >= 10 && plain[2] == 0x67 && plain[6] == 0x2e &&
+            plain[9] == NAS_MSG_PDU_SESSION_EST_REQUEST) {
+            lb->unanswered_est++;
+            lb->last_est_ms = ue_timers_now_ms();
+        }
+        return;
+    }
+    if (lb->forget_on_next && plain != nas) {
+        /*
+         * Synthetic stimulus: the first integrity-protected UL message
+         * after the restart, whatever it is (here a UL NAS Transport), is
+         * answered as a core that cannot attribute it would. This is not a
+         * reproduction of Open5GS: TS 24.501 defines Registration Reject
+         * #9 only as the answer to a Registration Request, and Service
+         * Reject #9 (§5.6.1.5) as the answer to a Service Request, and the
+         * UE cannot be made to send either from this test, so only lab
+         * evidence validates what a real network does. Open5GS is believed
+         * to send an Identity Request to a Registration Request with an unknown
+         * 5G-GUTI (source v2.8.0-596, to be checked against the source; not
+         * verified against the lab). Both answers are plain: this core has
+         * no security context any more.
+         */
+        uint8_t dl[8];
+        int dl_len;
+
+        lb->forget_on_next = false;
+        if (lb->unknown_guti == LB_UNKNOWN_GUTI_IDENTITY_REQ) {
+            dl_len = nb_identity_request(dl, sizeof(dl), 1);  /* SUCI */
+            lb->identity_requests++;
+        } else {
+            /* 5GMM cause #9: UE identity cannot be derived by the network. */
+            dl_len = nb_registration_reject(dl, sizeof(dl), 9, -1, -1);
+            lb->rejects9++;
+        }
+        assert(dl_len > 0);
+        send_nas(lb->fd, &lb->ue, dl, (size_t)dl_len);
+        return;
+    }
     if (plain[2] == NAS_MSG_IDENTITY_REQUEST + 1 && !lb->auth) {
         /* Identity Response: 5GS mobile identity LV-E, then the SUCI. */
         lb->suci_identity = plen == 5 + (int)sizeof(lb->sub->suci) &&
                             plain[3] == 0 && plain[4] == sizeof(lb->sub->suci) &&
                             !memcmp(plain + 5, lb->sub->suci, sizeof(lb->sub->suci));
-        send_auth(lb->fd, &lb->ue, &lb->keys, lb->sub, lb->autn_amf);
+        loopback_auth(lb);
     } else if (plain[2] == NAS_MSG_AUTHENTICATION_FAILURE && plen >= 4) {
         lb->auth_failure_cause = plain[3];
     } else if (plain[2] == NAS_MSG_AUTHENTICATION_RESPONSE && !lb->auth) {
-        const uint8_t smc[] = { 0x7e,0,NAS_MSG_SECURITY_MODE_COMMAND,2,0 };
+        const uint8_t smc[] = { 0x7e,0,NAS_MSG_SECURITY_MODE_COMMAND,2,
+                                (uint8_t)(lb->auth_round % 7) };
         assert(plen == 21 && plain[3] == 0x2d && plain[4] == 16);
         assert(memcmp(plain + 5, lb->keys.res_star, 16) == 0);
         lb->auth = true;
@@ -258,6 +452,7 @@ static bool loopback_step(struct loopback *lb)
         lb->suci_smc = contains_bits(plain, (size_t)plen, lb->sub->suci,
                                      sizeof(lb->sub->suci));
         lb->security = true;
+        lb->smc_completes++;
         send_protected(lb->fd, &lb->ue, 2, lb->seq++, accept, sizeof(accept),
                        &lb->keys);
     } else if (lb->security && plen >= 10 && plain[2] == 0x67 &&
@@ -287,7 +482,6 @@ static bool loopback_step(struct loopback *lb)
         if (psi == 1)
             lb->internet = false;
     }
-    return true;
 }
 
 /* Serve the UE for up to ms, stopping early once done(lb) holds. */
@@ -445,6 +639,7 @@ static void start_ue(struct loopback *lb, const char *conf)
     socklen_t local_len = sizeof(local);
     struct timeval timeout = { .tv_sec = 0, .tv_usec = 100000 };
 
+    gnb_sti = gnb_sti_initial;
     lb->fd = socket(AF_INET, SOCK_DGRAM, 0);
     assert(lb->fd >= 0);
     assert(bind(lb->fd, (struct sockaddr *)&local, sizeof(local)) == 0);
@@ -580,6 +775,369 @@ static void auth_uses_autn_amf(void)
     close(lb.fd);
 }
 
+static uint64_t stats_wait_ms(const struct state_bridge_wake_stats *base,
+                              struct state_bridge_wake_stats *now,
+                              uint64_t limit_ms)
+{
+    uint64_t start = ue_timers_now_ms();
+
+    for (;;) {
+        const struct timespec delay = { 0, 1000000 };
+
+        state_bridge_wake_stats(now);
+        if (now->by_event > base->by_event ||
+            ue_timers_now_ms() - start >= limit_ms)
+            return ue_timers_now_ms() - start;
+        nanosleep(&delay, NULL);
+    }
+}
+
+/*
+ * A register request is a command: it wakes the engine worker, counted as
+ * an event wake-up, never as a backstop pass (the backstop is off). The
+ * counters are process-wide and only grow, so the checks are on deltas;
+ * each pass after a sleep counts once, under its cause, and loops is the
+ * sum of the causes.
+ */
+static void test_wake_stats_counts_one_event_wake(void)
+{
+    struct ue_instance_config cfg;
+    struct state_bridge_wake_stats base, now;
+    uint64_t took;
+
+    assert(ue_instance_config_set_defaults(&cfg) == 0);
+    snprintf(cfg.sim.imsi, sizeof(cfg.sim.imsi), "%s", default_subscriber.imsi);
+    cfg.sim.mnc_length = (uint8_t)default_subscriber.mnc_length;
+    snprintf(cfg.network.mcc, sizeof(cfg.network.mcc), "%s", default_subscriber.mcc);
+    snprintf(cfg.network.mnc, sizeof(cfg.network.mnc), "%s", default_subscriber.mnc);
+    assert(ue_instance_config_finalize(&cfg, 1, false) == 0);
+    modem_state_init_defaults(&g_modem_state);
+    assert(state_bridge_init_default_with_config(&cfg) == 0);
+    /* A command done: the worker's first pass (which follows no sleep, and
+     * may run the next command without a wake-up) is over. */
+    assert(state_bridge_set_radio(false) == 0);
+
+    state_bridge_wake_stats(&base);
+    assert(base.loops == base.by_event + base.by_deadline + base.by_backstop);
+    assert(state_bridge_request_register() == 0);
+    took = stats_wait_ms(&base, &now, 200);
+    assert(now.by_event >= base.by_event + 1);
+    assert(took < 200);
+    assert(now.by_backstop == 0);
+    assert(now.loops == now.by_event + now.by_deadline + now.by_backstop);
+    assert(now.loops > base.loops);
+
+    assert(state_bridge_progress_size() == sizeof(struct ue_engine_progress));
+    assert(state_bridge_context_size() == sizeof(struct ue_context));
+    /* The progress mark is copied up to 8 times per wake-up. */
+    assert(state_bridge_progress_size() < 1024);
+    printf("  wake stats: loops %llu event %llu deadline %llu backstop %llu "
+           "progress %zu B context %zu B\n",
+           (unsigned long long)now.loops, (unsigned long long)now.by_event,
+           (unsigned long long)now.by_deadline,
+           (unsigned long long)now.by_backstop,
+           state_bridge_progress_size(), state_bridge_context_size());
+    state_bridge_shutdown_default();
+}
+
+static bool retransmitted(const struct loopback *lb)
+{
+    return lb->unanswered_est >= 2;
+}
+
+static bool retransmitted_twice(const struct loopback *lb)
+{
+    return lb->unanswered_est >= 3;
+}
+
+/*
+ * The engine worker sleeps on CLOCK_MONOTONIC, while the engine runs on
+ * ue_timers_now_ms(), which a test may move forward. A PDU Session
+ * Establishment Request the core never answers leaves T3580 (16 s) pending;
+ * once the clock is advanced past it, the worker is woken and retransmits
+ * the request at once, without the real 16 s and without a backstop pass.
+ * An advance that leaves the re-armed T3580 200 ms ahead makes the worker
+ * sleep those 200 ms of real time, not 16 s more: its sleep on
+ * CLOCK_MONOTONIC follows the engine clock's offset.
+ */
+static void test_bridge_follows_advanced_clock(void)
+{
+    struct loopback lb = { .seq = 1, .sub = &default_subscriber };
+    struct state_bridge_wake_stats base, now;
+    struct ue_engine_snapshot snap;
+    uint64_t start, took, step;
+    bool establishing = false;
+
+    /* A backstop pass (5 s) is not expected in this test: a wake-up counted
+     * as one would be a misclassified advance or deadline. */
+    state_bridge_set_backstop(5000);
+    start_ue(&lb, NULL);
+    assert(loopback_pump(&lb, 10000, both_up));
+    assert(snapshot_matches(UE_SM_ACTIVE, &snap));
+    assert(state_bridge_request_disconnect() == 0);
+    loopback_pump(&lb, 3000, NULL);
+    assert(snapshot_matches(UE_SM_INACTIVE, &snap));
+
+    lb.core_silent = true;
+    assert(state_bridge_request_connect("internet") == 0);
+    /* The snapshot is refreshed under engine_lock by the step that sends
+     * the request and arms T3580: ESTABLISHING seen and the request at the
+     * gNB means armed. */
+    for (int i = 0; i < 200 && !(establishing && lb.unanswered_est == 1); ++i) {
+        loopback_pump(&lb, 10, NULL);
+        assert(state_bridge_get_snapshot(&snap) == 0);
+        establishing = snap.sm_state == UE_SM_ESTABLISHING;
+    }
+    assert(establishing && lb.unanswered_est == 1);
+    /* Nothing more without the advance. */
+    loopback_pump(&lb, 300, NULL);
+    assert(lb.unanswered_est == 1);
+
+    state_bridge_wake_stats(&base);
+    start = mono_now_ms();
+    ue_timers_test_advance_ms(16001);
+    (void)loopback_pump(&lb, 500, retransmitted);
+    took = mono_now_ms() - start;
+    state_bridge_wake_stats(&now);
+    assert(state_bridge_get_snapshot(&snap) == 0);
+    printf("  clock advanced 16001 ms: T3580 retransmission after %llu real ms "
+           "(event +%llu deadline +%llu backstop +%llu)\n",
+           (unsigned long long)took,
+           (unsigned long long)(now.by_event - base.by_event),
+           (unsigned long long)(now.by_deadline - base.by_deadline),
+           (unsigned long long)(now.by_backstop - base.by_backstop));
+    assert(lb.unanswered_est == 2);
+    assert(took < 500);
+    /* Still establishing (one retransmission of four), still registered,
+     * the IMS PDU untouched. */
+    assert(snap.sm_state == UE_SM_ESTABLISHING &&
+           snap.mm_state == UE_MM_REGISTERED_HOME && snap.ims_pdu_active);
+    assert(now.by_deadline > base.by_deadline || now.by_event > base.by_event);
+    assert(now.by_backstop == base.by_backstop);
+
+    /* T3580 was re-armed (16 s) by the tick that sent the retransmission,
+     * at or before last_est_ms: at most 200 ms are left after this advance.
+     * The advance's wake-up re-ticks with nothing due; the next request
+     * then comes from the deadline itself. */
+    step = 16000 - 200 - (ue_timers_now_ms() - lb.last_est_ms);
+    state_bridge_wake_stats(&base);
+    start = mono_now_ms();
+    ue_timers_test_advance_ms(step);
+    (void)loopback_pump(&lb, 700, retransmitted_twice);
+    took = mono_now_ms() - start;
+    state_bridge_wake_stats(&now);
+    printf("  clock advanced %llu ms: next T3580 retransmission after %llu real ms "
+           "(event +%llu deadline +%llu backstop +%llu)\n",
+           (unsigned long long)step, (unsigned long long)took,
+           (unsigned long long)(now.by_event - base.by_event),
+           (unsigned long long)(now.by_deadline - base.by_deadline),
+           (unsigned long long)(now.by_backstop - base.by_backstop));
+    assert(lb.unanswered_est == 3);
+    assert(took >= 100 && took < 700);
+    assert(now.by_deadline > base.by_deadline);
+    assert(now.by_backstop == base.by_backstop);
+
+    state_bridge_shutdown_default();
+    close(lb.fd);
+    state_bridge_set_backstop(0);
+}
+
+static bool got_identity_request(const struct loopback *lb)
+{
+    return lb->identity_requests >= 1;
+}
+
+static bool got_reject9(const struct loopback *lb)
+{
+    return lb->rejects9 >= 1;
+}
+
+static bool reauthenticated(const struct loopback *lb)
+{
+    return lb->smc_completes >= 2;
+}
+
+/*
+ * Both sessions up, then the core restarts and forgets the UE. The host's
+ * disconnect makes the UE send a protected Release Request; the core answers
+ * it per mode (a synthetic stimulus, see the loopback step). The UE's
+ * reaction is awaited on settled (NULL: a fixed quiet window); the snapshot
+ * taken at the end goes to snap.
+ */
+static void core_restart_answer(enum loopback_unknown_guti mode,
+                                bool (*done)(const struct loopback *),
+                                bool (*settled)(const struct loopback *),
+                                struct loopback *out,
+                                struct ue_engine_snapshot *snap)
+{
+    struct loopback *lb = out;
+
+    memset(lb, 0, sizeof(*lb));
+    lb->seq = 1;
+    lb->sub = &default_subscriber;
+    lb->unknown_guti = mode;
+    start_ue(lb, NULL);
+    assert(loopback_pump(lb, 10000, both_up));
+    assert(snapshot_matches(UE_SM_ACTIVE, snap));
+    loopback_core_restart(lb);
+    assert(state_bridge_request_disconnect() == 0);
+    assert(loopback_pump(lb, 2000, done));
+    assert(lb->identity_requests == (mode == LB_UNKNOWN_GUTI_IDENTITY_REQ));
+    assert(lb->rejects9 == (mode == LB_UNKNOWN_GUTI_REJECT9));
+    /* Let the UE react; it must neither crash nor hang. */
+    if (settled)
+        assert(loopback_pump(lb, 10000, settled));
+    loopback_pump(lb, settled ? 300 : 1500, NULL);
+    assert(state_bridge_get_snapshot(snap) == 0);
+    printf("  core restart (mode %d): mm_state %d sm_state %d, auths %d, smc %d\n",
+           (int)mode, (int)snap->mm_state, (int)snap->sm_state, lb->auths,
+           lb->smc_completes);
+    state_bridge_shutdown_default();
+    close(lb->fd);
+}
+
+/*
+ * The core asks for the SUCI; the UE answers, and the re-authentication
+ * uses a fresh RAND and a higher SQN, hence new keys.
+ */
+static void test_core_restart_identity_request_counted_and_reauth_is_fresh(void)
+{
+    struct loopback lb;
+    struct ue_engine_snapshot snap;
+
+    core_restart_answer(LB_UNKNOWN_GUTI_IDENTITY_REQ, got_identity_request,
+                        reauthenticated, &lb, &snap);
+    assert(lb.identity_requests == 1);
+    assert(lb.auths == 2);
+    assert(memcmp(lb.rand_first, lb.rand_last, sizeof(lb.rand_first)) != 0);
+    assert(lb.smc_completes == 2);
+    assert(snap.mm_state == UE_MM_REGISTERED_HOME);
+}
+
+static void test_core_restart_mode_rejects_9(void)
+{
+    struct loopback lb;
+    struct ue_engine_snapshot snap;
+
+    core_restart_answer(LB_UNKNOWN_GUTI_REJECT9, got_reject9, NULL, &lb,
+                        &snap);
+    assert(lb.rejects9 == 1);
+}
+
+static bool ue_reacted_to_restart(const struct loopback *lb)
+{
+    return lb->setup_requests > 0 || lb->registration_requests > 0 ||
+           lb->ul_dropped > 0;
+}
+
+static bool release_dropped(const struct loopback *lb)
+{
+    return lb->ul_dropped >= 1;
+}
+
+/*
+ * What a restarted gNB drops is counted, a Registration Request included
+ * (TS 24.501 §8.2.6, message type 0x41): a well-formed ULInformationTransfer
+ * carrying a plain Registration Request, then one carrying it behind the
+ * 7-octet header of a security-protected message (§9.1.1, integrity only,
+ * so the message stays readable), and one carrying another message, which
+ * is dropped without being counted as a Registration Request.
+ */
+static void inject_ul_nas(struct loopback *lb, const uint8_t *nas, size_t len)
+{
+    uint8_t rrc[256], wire[512];
+    struct ue_rrc_bitwriter bw;
+    int n;
+
+    ue_rrc_bw_init(&bw, rrc, sizeof(rrc));
+    assert(ue_rrc_bw_put_bits(&bw, 7, 5) == 0);     /* as extract_ul_nas reads */
+    assert(ue_rrc_bw_put_bits(&bw, 0, 1) == 0);
+    assert(ue_rrc_bw_put_bits(&bw, 4, 3) == 0);
+    assert(ue_rrc_bw_put_bits(&bw, len, 8) == 0);
+    assert(ue_rrc_bw_put_bytes(&bw, nas, len) == 0);
+    n = ue_rls_encode_pdu_transmission(&ue_rls_default_version, wire,
+                                       sizeof(wire), gnb_sti,
+                                       UE_RLS_PDU_TYPE_RRC, 0,
+                                       UE_RRC_CHANNEL_UL_DCCH, rrc,
+                                       (uint32_t)ue_rrc_bw_byte_len(&bw));
+    assert(n > 0);
+    loopback_handle(lb, wire, n);
+}
+
+static void test_dropped_registration_request_is_counted(void)
+{
+    static struct loopback lb;
+    static const uint8_t plain_reg[] = { 0x7e, 0x00, 0x41, 0x79, 0x00, 0x0d,
+                                         0x01, 0x02, 0xf8, 0x10, 0x00, 0x00,
+                                         0x00, 0x00, 0x00, 0x00, 0x00, 0x01 };
+    static const uint8_t protected_reg[] = { 0x7e, 0x01, 0x12, 0x34, 0x56,
+                                             0x78, 0x00,
+                                             0x7e, 0x00, 0x41, 0x79, 0x00 };
+    static const uint8_t other[] = { 0x7e, 0x00, 0x5e, 0x00, 0x00, 0x00 };
+
+    memset(&lb, 0, sizeof(lb));
+    lb.sub = &default_subscriber;
+    lb.rrc_lost = true;
+
+    inject_ul_nas(&lb, plain_reg, sizeof(plain_reg));
+    assert(lb.ul_dropped == 1 && lb.registration_requests == 1);
+    inject_ul_nas(&lb, protected_reg, sizeof(protected_reg));
+    assert(lb.ul_dropped == 2 && lb.registration_requests == 2);
+    inject_ul_nas(&lb, other, sizeof(other));
+    assert(lb.ul_dropped == 3 && lb.registration_requests == 2);
+    printf("  dropped uplink: %d dropped, %d Registration Requests counted\n",
+           lb.ul_dropped, lb.registration_requests);
+}
+
+/* Both sessions up, then the gNB restarts (see restart_gnb). */
+static void start_then_restart_gnb(struct loopback *lb)
+{
+    struct ue_engine_snapshot snap;
+
+    memset(lb, 0, sizeof(*lb));
+    lb->seq = 1;
+    lb->sub = &default_subscriber;
+    start_ue(lb, NULL);
+    assert(loopback_pump(lb, 10000, both_up));
+    assert(snapshot_matches(UE_SM_ACTIVE, &snap));
+    restart_gnb(lb);
+}
+
+/*
+ * The gNB process restarts faster than the 2 s heartbeat timeout: same port,
+ * new STI, no RRC context for the UE. The UE's cell list never empties (the
+ * new STI is acknowledged within a heartbeat interval), so the link is not
+ * LOST; when the old cell expires (2 s) the UE logs "serving cell changed".
+ * That log line is the only trace of the cell change: nothing the loopback
+ * or the snapshot sees tells it apart from no change, so only its
+ * consequences are asserted. Pins today's behaviour: the UE stays
+ * REGISTERED_HOME with its session ACTIVE and sends nothing, uplink
+ * included (a Registration Request dropped by the gNB is counted too).
+ * Inverted once a cell change in connected mode triggers a mobility
+ * registration update.
+ */
+static void repro_gnb_fast_restart(void)
+{
+    struct loopback lb;
+    struct ue_engine_snapshot snap;
+    int est_before;
+
+    start_then_restart_gnb(&lb);
+    est_before = lb.internet_est;
+    /* Past the heartbeat timeout of the old STI, bounded: stops at once if
+     * the UE reacts. */
+    assert(!loopback_pump(&lb, 3000, ue_reacted_to_restart));
+    assert(state_bridge_get_snapshot(&snap) == 0);
+    assert(snap.mm_state == UE_MM_REGISTERED_HOME);
+    assert(snap.sm_state == UE_SM_ACTIVE);
+    assert(lb.registration_requests == 0);
+    assert(lb.setup_requests == 0);
+    assert(lb.ul_dropped == 0);
+    assert(lb.internet_est == est_before);
+    state_bridge_shutdown_default();
+    close(lb.fd);
+}
+
 /*
  * An ME accessing 5G checks that the AMF separation bit (bit 0, the MSB) of
  * AUTN is 1 (TS 33.501 6.1.3.2 step 7): a challenge with a valid MAC but
@@ -601,12 +1159,44 @@ static void auth_refuses_separation_bit_0(void)
     close(lb.fd);
 }
 
+/*
+ * After the restart the gNB has no context for the UE, so an uplink NAS
+ * message reaches nobody. The host's disconnect sends a PDU Session Release
+ * Request, which the gNB drops: the UE gets no answer, does not retry within
+ * a second (T3582 is 16 s) and does not register. The UE releases the data
+ * session locally on the host's disconnect whatever the answer, so the
+ * session state is printed, not asserted. Inverted by a UE that notices an
+ * unanswered uplink NAS, not by the cell-change handling.
+ */
+static void repro_ul_nas_unanswered_after_gnb_restart(void)
+{
+    struct loopback lb;
+    struct ue_engine_snapshot snap;
+
+    start_then_restart_gnb(&lb);
+    assert(state_bridge_request_disconnect() == 0);
+    assert(loopback_pump(&lb, 3000, release_dropped));
+    loopback_pump(&lb, 1000, NULL);
+    assert(state_bridge_get_snapshot(&snap) == 0);
+    assert(lb.releases == 0 && lb.ul_dropped == 1);
+    assert(snap.mm_state == UE_MM_REGISTERED_HOME);
+    assert(lb.setup_requests == 0 && lb.registration_requests == 0);
+    printf("  gNB restart: after release request mm %d sm %d, answered %d, "
+           "UL dropped %d\n", (int)snap.mm_state, (int)snap.sm_state,
+           lb.releases, lb.ul_dropped);
+    state_bridge_shutdown_default();
+    close(lb.fd);
+}
+
 int main(void)
 {
     /* No engine backstop: every wake-up and deadline must be real. */
     state_bridge_set_backstop(0);
     auth_uses_autn_amf();
     auth_refuses_separation_bit_0();
+    test_wake_stats_counts_one_event_wake();
+    /* Early: the scenarios below then run with an advanced clock. */
+    test_bridge_follows_advanced_clock();
     run_scenario_with(&visited_2digit, false, 0);
     run_scenario_with(&visited_3digit, false, 0);
     run_scenario(false, 0);
@@ -615,5 +1205,10 @@ int main(void)
     run_scenario(false, 2);
     run_scenario(false, 3);
     run_scenario(false, 4);
+    test_core_restart_identity_request_counted_and_reauth_is_fresh();
+    test_core_restart_mode_rejects_9();
+    test_dropped_registration_request_is_counted();
+    repro_gnb_fast_restart();
+    repro_ul_nas_unanswered_after_gnb_restart();
     return 0;
 }

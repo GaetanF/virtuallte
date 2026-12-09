@@ -145,7 +145,9 @@ struct ue_ran_transport_ctx {
     int socket_fd;
 
     /* Heartbeat timing (rx thread): next_heartbeat_ms is an absolute
-     * deadline, advanced by one interval per emission; 0 = send now. */
+     * deadline, advanced by one interval per emission; 0 = send now.
+     * heartbeat_timeout_ms, the age of a cell's last ack at which the cell
+     * is dropped, is read and written under link_lock. */
     uint64_t next_heartbeat_ms;
     uint32_t heartbeat_interval_ms;
     uint32_t heartbeat_timeout_ms;
@@ -183,9 +185,9 @@ struct ue_ran_transport_ctx {
      * Locking:
      *   - link_lock guards socket_fd, state transitions, the cell table
      *     (cells[]/cell_count/serving_cell_id/serving_changed/next_cell_id;
-     *     serving_epoch is also read lock-free), the resolved
-     *     gNB addresses, sti, next_pdu_id and the tx statistics. Every
-     *     sendto() runs under it: the socket is non-blocking, and stop()
+     *     serving_epoch is also read lock-free), heartbeat_timeout_ms, the
+     *     resolved gNB addresses, sti, next_pdu_id and the tx statistics.
+     *     Every sendto() runs under it: the socket is non-blocking, and stop()
      *     cannot close the descriptor in between.
      *   - rx_lock guards nas_queue, produced by the rx thread and consumed by
      *     the engine thread.
@@ -242,6 +244,17 @@ struct ue_ran_transport_ctx {
 };
 
 void ue_ran_transport_init(struct ue_ran_transport_ctx *t);
+
+#ifdef VLTE_TEST_HOOKS
+/*
+ * Test builds only: the heartbeat timeout (default 2000 ms), under
+ * link_lock. Before start, or while the link runs: the RLS thread is woken
+ * and rearms each cell's expiry from its last ack with the new value, so it
+ * applies at once, not at the next heartbeat.
+ */
+void ue_ran_transport_test_set_hb_timeout(struct ue_ran_transport_ctx *t,
+                                          uint32_t ms);
+#endif
 
 /* Override the RLS version (default ue_rls_default_version). Call before
  * the transport starts: the rx and heartbeat threads read it unlocked. */

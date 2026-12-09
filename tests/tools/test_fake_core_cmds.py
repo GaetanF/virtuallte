@@ -1,0 +1,431 @@
+"""fake_core's command FIFO (--cmd-fifo): one command per line, one reply
+line (`ok <cmd> ...` or `err <reason>`) on stdout."""
+
+import os
+import select
+import signal
+import socket
+import subprocess
+import sys
+import time
+import unittest
+
+import fake_ue
+from fake_ctl import rmtree, short_tmpdir
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+FAKE_CORE = os.path.join(HERE, "..", "..", "tools", "bench", "fake_core")
+
+
+class Core:
+    """A fake_core with a command FIFO in a private temp dir."""
+
+    def __init__(self):
+        self.tmp = short_tmpdir()
+        self.fifo = os.path.join(self.tmp, "cmd")
+        self.log_path = os.path.join(self.tmp, "log")
+        probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        probe.bind(("127.0.0.1", 0))
+        self.port = probe.getsockname()[1]
+        probe.close()
+        self.ues = []
+        self.pending = b""          # stdout bytes read, not yet a line
+        with open(self.log_path, "wb") as log:
+            self.proc = subprocess.Popen(
+                [FAKE_CORE, "-q", "-p", str(self.port),
+                 "--cmd-fifo", self.fifo],
+                stdout=subprocess.PIPE, stderr=log)
+        self.wait_fifo()
+
+    def ue(self):
+        ue = fake_ue.Ue(self.port)
+        self.ues.append(ue)
+        return ue
+
+    def log(self):
+        with open(self.log_path, errors="replace") as f:
+            return f.read()
+
+    def wait_fifo(self):
+        end = time.monotonic() + 5
+        while not os.path.exists(self.fifo):
+            if self.proc.poll() is not None or time.monotonic() > end:
+                raise RuntimeError("fake_core did not create its FIFO "
+                                   "(exit %s)" % self.proc.poll())
+            time.sleep(0.01)
+
+    def readline(self, timeout=5):
+        """One stdout line, or a failure after `timeout` seconds. Reads the
+        descriptor itself, so that a second line that arrived with the first
+        is kept for the next call instead of hiding in a buffer select()
+        cannot see."""
+        end = time.monotonic() + timeout
+        fd = self.proc.stdout.fileno()
+        while b"\n" not in self.pending:
+            left = end - time.monotonic()
+            r = select.select([fd], [], [], max(left, 0))[0]
+            if not r:
+                raise AssertionError("no reply line")
+            data = os.read(fd, 4096)
+            if not data:
+                raise AssertionError("fake_core closed its stdout")
+            self.pending += data
+        line, self.pending = self.pending.split(b"\n", 1)
+        return line + b"\n"
+
+    def cmd(self, line, timeout=5):
+        """Send one command line, return the reply line."""
+        fd = os.open(self.fifo, os.O_WRONLY)
+        try:
+            os.write(fd, (line + "\n").encode())
+        finally:
+            os.close(fd)
+        try:
+            return self.readline(timeout).decode().rstrip("\n")
+        except AssertionError:
+            raise AssertionError("no reply to %r" % line) from None
+
+    def close(self):
+        for ue in self.ues:
+            ue.close()
+        if self.proc.poll() is None:
+            self.proc.send_signal(signal.SIGTERM)
+        try:
+            self.proc.wait(5)
+        except subprocess.TimeoutExpired:
+            self.proc.kill()
+            self.proc.wait()
+        self.proc.stdout.close()
+        rmtree(self.tmp)
+
+
+class CryptoTest(unittest.TestCase):
+    """The reference answers of the test UE's crypto, so that its chain is
+    pinned (a wrong key stream would otherwise show as a failed AKA only)."""
+
+    def test_aes128_fips197_c1(self):
+        # FIPS 197 appendix C.1
+        key = bytes.fromhex("000102030405060708090a0b0c0d0e0f")
+        pt = bytes.fromhex("00112233445566778899aabbccddeeff")
+        self.assertEqual(fake_ue.aes128_encrypt(key, pt).hex(),
+                         "69c4e0d86a7b0430d8cdb78070b4c55a")
+
+    def test_milenage_test_set_1(self):
+        # TS 35.208 test set 1 (values of TS 35.207): f1, f2, f3, f4, f5
+        k = bytes.fromhex("465b5ce8b199b49faa5f0a2ee238a6bc")
+        rand = bytes.fromhex("23553cbe9637a89d218ae64dae47bf35")
+        sqn = bytes.fromhex("ff9bb4d0b607")
+        amf = bytes.fromhex("b9b9")
+        opc = bytes.fromhex("cd63cb71954a9f4e48a5994e37a02baf")
+        self.assertEqual(fake_ue.milenage_f1(k, opc, rand, sqn, amf).hex(),
+                         "4a9ffac354dfafb3")
+        res, ck, ik, ak = fake_ue.milenage_f2345(k, opc, rand)
+        self.assertEqual(res.hex(), "a54211d5e3ba50bf")
+        self.assertEqual(ck.hex(), "b40ba9a3c58b2a05bbf0d987b21bf8cb")
+        self.assertEqual(ik.hex(), "f769bcd751044604127672711c6d3441")
+        self.assertEqual(ak.hex(), "aa689c648370")
+
+
+class CommandTest(unittest.TestCase):
+    def setUp(self):
+        self.core = Core()
+        self.addCleanup(self.core.close)
+
+    def err(self, line, reason=None):
+        reply = self.core.cmd(line)
+        self.assertTrue(reply.startswith("err "), "%r -> %r" % (line, reply))
+        if reason:
+            self.assertEqual(reply, "err " + reason)
+
+    def test_unknown_command_err(self):
+        self.assertEqual(self.core.cmd("bogus"), "err unknown")
+
+    def test_release_command_parsed(self):
+        reply = self.core.cmd("release * 1 36")
+        self.assertTrue(reply.startswith("ok release"), reply)
+        self.assertIn("0 ue", reply)
+
+    def test_silence_toggle(self):
+        self.assertEqual(self.core.cmd("silence on"), "ok silence on")
+        self.assertEqual(self.core.cmd("silence off"), "ok silence off")
+
+    def test_arguments_validated(self):
+        for line in ["release", "release * 1", "release * 0 36",
+                     "release * 16 36", "release * 1 0", "release * 1 256",
+                     "release * 1 36 x", "release * 1 36 1 2",
+                     "release 7 1 36", "release x 1 36",
+                     "release * 1 36 4294967295",     # beyond GPRS timer 3
+                     "forget now", "forget reject9 x",
+                     "reject-est", "reject-est x", "reject-est 0",
+                     "reject-est 26 x", "reject-est 26 - dnn extra",
+                     "new-ip now", "silence", "silence maybe",
+                     "silence on off",
+                     "modify", "modify * 1", "modify * 1 zz",
+                     "modify * 1 2e0100", "modify * 1 2e0100cb0",
+                     "modify * 1 2e0100d3", "modify * 1 2e0200cb",
+                     "modify * 0 2e0000cb", "modify 5 1 2e0100cb"]:
+            self.err(line)
+
+    def test_every_command_acknowledged(self):
+        for line, ok in [("forget", "ok forget 0 ue"),
+                         ("forget reject9", "ok forget 0 ue"),
+                         ("reject-est 26", "ok reject-est"),
+                         ("reject-est 26 -", "ok reject-est"),
+                         ("reject-est 26 100 ims", "ok reject-est"),
+                         ("new-ip", "ok new-ip"),
+                         ("modify * 1 2e0100cb", "ok modify 0 ue"),
+                         ("release * 1 36 60", "ok release 0 ue")]:
+            self.assertEqual(self.core.cmd(line), ok)
+
+    def test_empty_line_and_overlong_line(self):
+        fd = os.open(self.core.fifo, os.O_WRONLY)
+        os.write(fd, b"\n" + b"x" * 1000 + b"\n")
+        os.close(fd)
+        self.assertEqual(self.core.readline(), b"err line too long\n")
+        self.assertEqual(self.core.cmd("bogus"), "err unknown")
+
+    def test_writer_close_does_not_spin(self):
+        # Many writers come and go; once the last has closed the FIFO
+        # must not wake the core (POLLHUP on a read-only open would).
+        # On Linux this fails for such a spin; macOS does not report that
+        # HUP, so there the test only guards the idle CPU, it cannot
+        # detect a spin.
+        for _ in range(5):
+            self.assertEqual(self.core.cmd("new-ip"), "ok new-ip")
+        time.sleep(0.2)
+        before = _cpu(self.core.proc.pid)
+        time.sleep(1.5)
+        spent = _cpu(self.core.proc.pid) - before
+        self.assertLess(spent, 0.1, "fake_core used %.2f s of CPU idle" % spent)
+        self.assertEqual(self.core.cmd("bogus"), "err unknown")
+
+    def test_fifo_removed_at_exit(self):
+        self.core.proc.send_signal(signal.SIGTERM)
+        self.core.proc.wait(5)
+        self.assertFalse(os.path.exists(self.core.fifo))
+
+    def test_existing_fifo_is_kept(self):
+        self.core.proc.send_signal(signal.SIGTERM)
+        self.core.proc.wait(5)
+        other = os.path.join(self.core.tmp, "mine")
+        os.mkfifo(other)
+        with open(self.core.log_path, "wb") as log:
+            proc = subprocess.Popen(
+                [FAKE_CORE, "-q", "-p", "0", "--cmd-fifo", other],
+                stdout=subprocess.PIPE, stderr=log)
+        self.addCleanup(proc.stdout.close)
+        self.addCleanup(proc.wait)
+        self.addCleanup(proc.kill)
+        fd = os.open(other, os.O_WRONLY)
+        os.write(fd, b"bogus\n")
+        os.close(fd)
+        r, _, _ = select.select([proc.stdout], [], [], 5)
+        self.assertTrue(r, "no reply line")
+        self.assertEqual(proc.stdout.readline(), b"err unknown\n")
+        proc.send_signal(signal.SIGTERM)
+        proc.wait(5)
+        self.assertTrue(os.path.exists(other))
+
+    def test_not_a_fifo_refused(self):
+        path = os.path.join(self.core.tmp, "plain")
+        open(path, "w").close()
+        r = subprocess.run([FAKE_CORE, "-q", "-p", "0", "--cmd-fifo", path],
+                           capture_output=True, timeout=5)
+        self.assertEqual(r.returncode, 2)
+
+
+def _cpu(pid):
+    """User + system CPU seconds of a process (`ps -o time` has a 1 s
+    resolution on macOS, so the cputime is read in 10 ms units where the
+    platform has them)."""
+    if os.path.exists("/proc/%d/stat" % pid):
+        with open("/proc/%d/stat" % pid) as f:
+            fields = f.read().rsplit(")", 1)[1].split()
+        return (int(fields[11]) + int(fields[12])) / os.sysconf("SC_CLK_TCK")
+    out = subprocess.run(["ps", "-o", "cputime=", "-p", str(pid)],
+                         capture_output=True, text=True).stdout.strip()
+    parts = out.replace("-", ":").split(":")
+    secs = 0.0
+    for p in parts:
+        secs = secs * 60 + float(p)
+    return secs
+
+
+class NetworkTest(unittest.TestCase):
+    """Commands against a UE that registered."""
+
+    def setUp(self):
+        self.core = Core()
+        self.addCleanup(self.core.close)
+        self.ue = self.core.ue()
+
+    def registered(self):
+        self.ue.register()
+
+    def test_ue_registers(self):
+        self.registered()
+
+    def sm_of(self, expect_type, timeout=2.0):
+        sm, psi = self.ue.sm_message(timeout)
+        self.assertEqual(sm[0], 0x2e)
+        self.assertEqual(sm[3], expect_type)
+        return sm, psi
+
+    def test_release_command_wire(self):
+        self.registered()
+        self.assertEqual(self.core.cmd("release * 1 36"), "ok release 1 ue")
+        sm, psi = self.sm_of(0xd3)
+        # TS 24.501 §8.3.14: EPD, PSI, PTI 0 (network-requested), type,
+        # 5GSM cause (36: regular deactivation); PDU session ID IE.
+        self.assertEqual(sm.hex(), "2e0100d324")
+        self.assertEqual(psi, 1)
+
+    def test_release_command_backoff_ie(self):
+        self.registered()
+        # GPRS timer 3 (TS 24.008 §10.5.7.4a) in IE 0x37: unit in bits 8-6,
+        # value in bits 5-1. 60 s = 30 x 2 s; 100 s = 4 x 30 s (rounded up);
+        # 3600 s = 6 x 10 min.
+        for secs, byte in [(60, 0x7e), (100, 0x84), (3600, 0x06)]:
+            self.assertEqual(self.core.cmd("release 0 2 26 %d" % secs),
+                             "ok release 1 ue")
+            sm, psi = self.sm_of(0xd3)
+            self.assertEqual(sm.hex(), "2e0200d31a3701%02x" % byte)
+            self.assertEqual(psi, 2)
+
+    def test_release_selects_the_ue(self):
+        self.registered()
+        other = self.core.ue()
+        other.rrc_setup(fake_ue.Ue.REG_REQUEST_SUCI)
+        other.authenticate()
+        other.recv_nas()                        # Registration Accept
+        self.assertEqual(self.core.cmd("release * 1 36"), "ok release 2 ue")
+        self.sm_of(0xd3)
+        self.assertEqual(fake_ue.plain_nas(other.recv_nas())[2], 0x68)
+        # UE 1 only: the first UE (number 0) hears nothing.
+        self.assertEqual(self.core.cmd("release 1 1 36"), "ok release 1 ue")
+        self.assertIsNone(self.ue.recv_nas(0.3))
+        self.assertEqual(fake_ue.plain_nas(other.recv_nas())[2], 0x68)
+
+    def test_forget_identity_request(self):
+        self.registered()
+        self.assertEqual(self.core.cmd("forget"), "ok forget 1 ue")
+        self.ue.rrc_setup(fake_ue.Ue.REG_REQUEST_GUTI)
+        nas = fake_ue.plain_nas(self.ue.recv_nas())
+        self.assertEqual(nas.hex(), "7e005b01")     # Identity Request: SUCI
+        # The Identity Response restarts authentication.
+        self.ue.send_nas(bytes([0x7e, 0, 0x5c, 0, 2, 0x01, 0]))
+        self.ue.authenticate()
+        self.assertEqual(fake_ue.plain_nas(self.ue.recv_nas())[2], 0x42)
+
+    def test_forget_reject_9(self):
+        self.registered()
+        self.assertEqual(self.core.cmd("forget reject9"), "ok forget 1 ue")
+        self.ue.rrc_setup(fake_ue.Ue.REG_REQUEST_GUTI)
+        nas = fake_ue.plain_nas(self.ue.recv_nas())
+        self.assertEqual(nas.hex(), "7e004409")     # Registration Reject #9
+        # The UE then registers with its SUCI and is served again.
+        self.ue.rrc_setup(fake_ue.Ue.REG_REQUEST_SUCI)
+        self.ue.authenticate()
+        self.assertEqual(fake_ue.plain_nas(self.ue.recv_nas())[2], 0x42)
+
+    def test_forget_logs_no_secret(self):
+        self.registered()
+        self.core.cmd("forget")
+        log = self.core.log()
+        for line in log.splitlines():
+            if "forget" in line:
+                self.assertRegex(line, r"\] (forget|forget: 1 ue)$")
+        for secret in (fake_ue.K, fake_ue.OPC):
+            self.assertNotIn(secret.hex(), log)
+
+    def accepted(self, psi, dnn):
+        self.ue.establish(psi, 5, dnn)
+        sm, got = self.sm_of(0xc2)
+        self.assertEqual(sm[1:3], bytes([psi, 5]))
+        i = sm.index(b"\x29\x05\x01")
+        return sm[i + 3:i + 7]
+
+    def test_reject_est_with_backoff_on_dnn(self):
+        self.registered()
+        self.assertEqual(self.core.cmd("reject-est 26 100 ims"),
+                         "ok reject-est")
+        self.accepted(1, b"internet")           # another DNN: not rejected
+        self.ue.establish(2, 7, b"ims")
+        sm, psi = self.sm_of(0xc3)
+        # TS 24.501 §8.3.3: 5GSM cause 26, Back-off timer value 0x37 (100 s
+        # = 4 x 30 s); the PTI is the request's.
+        self.assertEqual(sm.hex(), "2e0207c31a370184")
+        self.assertEqual(psi, 2)
+        self.ue.establish(2, 8, b"ims")         # one-shot: accepted now
+        self.assertEqual(self.sm_of(0xc2)[0][3], 0xc2)
+
+    def test_reject_est_without_backoff_any_dnn(self):
+        self.registered()
+        self.assertEqual(self.core.cmd("reject-est 27 -"), "ok reject-est")
+        self.ue.establish(1, 3, b"internet")
+        sm, _ = self.sm_of(0xc3)
+        self.assertEqual(sm.hex(), "2e0103c31b")
+
+    def test_new_ip_on_next_accept(self):
+        self.registered()
+        first = self.accepted(1, b"internet")
+        self.assertEqual(self.accepted(1, b"internet"), first)
+        self.assertEqual(self.core.cmd("new-ip"), "ok new-ip")
+        changed = self.accepted(1, b"internet")
+        self.assertNotEqual(changed, first)
+        self.assertEqual(self.accepted(1, b"internet"), changed)  # one-shot
+
+    def test_silence_stops_nas_answers(self):
+        self.registered()
+        self.assertEqual(self.core.cmd("silence on"), "ok silence on")
+        self.ue.rrc_setup(fake_ue.Ue.REG_REQUEST_SUCI)   # radio still answers
+        self.assertIsNone(self.ue.recv_nas(0.5))
+        self.ue.establish(1, 1)
+        self.assertIsNone(self.ue.recv_nas(0.3))
+        self.assertEqual(self.core.cmd("silence off"), "ok silence off")
+        self.ue.rrc_setup(fake_ue.Ue.REG_REQUEST_SUCI)
+        self.ue.authenticate()
+        self.assertEqual(fake_ue.plain_nas(self.ue.recv_nas())[2], 0x42)
+
+    def test_two_replies_in_one_read(self):
+        self.registered()
+        fd = os.open(self.core.fifo, os.O_WRONLY)
+        try:
+            os.write(fd, b"silence off\nsilence off\n")
+        finally:
+            os.close(fd)
+        time.sleep(0.3)             # both replies are in the pipe
+        self.assertEqual(self.core.readline(), b"ok silence off\n")
+        self.assertEqual(self.core.readline(0.5), b"ok silence off\n")
+
+    def test_accept_and_release_carry_the_pdu_session_id(self):
+        self.registered()
+        # DL NAS TRANSPORT (TS 24.501 §8.2.11, table 8.2.11.1.1): payload
+        # container type 1 (N1 SM information), the payload container (LV-E),
+        # then the PDU session ID IE 0x12 (TV), which §5.4.5.3.1 requires
+        # for a 5GSM message.
+        self.ue.establish(1, 5)
+        nas = fake_ue.plain_nas(self.ue.recv_nas())
+        n = int.from_bytes(nas[4:6], "big")
+        self.assertEqual(nas[:4].hex(), "7e006801")
+        self.assertEqual(nas[6:10].hex(), "2e0105c2")  # accept, PSI 1, PTI 5
+        self.assertEqual(len(nas), 6 + n + 2)
+        self.assertEqual(nas[6 + n:].hex(), "1201")
+        # The UE's own release request: its Release Command carries it too.
+        sm = bytes([0x2e, 1, 7, 0xd1])
+        self.ue.send_nas(bytes([0x7e, 0, 0x67, 1]) +
+                         len(sm).to_bytes(2, "big") + sm + bytes([0x12, 1]))
+        nas = fake_ue.plain_nas(self.ue.recv_nas())
+        self.assertEqual(nas.hex(), "7e006801000" "52e0107d3241201")
+
+    def test_modify_command_sent(self):
+        self.registered()
+        mod = "2e0100cb2a0000"
+        self.assertEqual(self.core.cmd("modify 0 1 " + mod), "ok modify 1 ue")
+        sm, psi = self.sm_of(0xcb)
+        self.assertEqual(sm.hex(), mod)
+        self.assertEqual(psi, 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

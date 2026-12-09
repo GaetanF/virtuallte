@@ -11,6 +11,13 @@ processing) and the end-to-end latency of the vlte CLI (tools/vlte status:
 interpreter start, connect, request). The logs are scanned for the backstop
 lines (missed wake-ups); --backstop-ms sets [debug] backstop_ms.
 
+Idle wake-ups, per instance and per minute: the voluntary context switches
+of the vlte-engine and vlte-ims threads, and the engine worker's own
+counters (control verb `stats`: loops, by_event, by_deadline, by_backstop,
+still_progressing), read just before and just after each window so that
+the requests fall outside it; with the sizes of the engine's progress mark
+and UE context.
+
 Simultaneous startup: the instances are spawned back to back and their
 control sockets polled together; radio on, data connect (requested before
 registration: a best case) and the status polls are sent to every pending
@@ -127,7 +134,7 @@ def pss_kib(pid):
     return 0
 
 
-def window(pid, a, b):
+def window(pid, a, b, sa=None, sb=None):
     dt = b["t"] - a["t"]
     """Threads present at both ends of the window (same tid and name) are
     counted; those born or gone inside it are only in user/sys (whole
@@ -140,13 +147,19 @@ def window(pid, a, b):
         if not ta or ta["name"] != tb["name"]:
             partial += 1
             continue
-        d = per_name.setdefault(tb["name"], {"n": 0, "cs": 0.0, "cpu": 0.0})
+        d = per_name.setdefault(tb["name"], {"n": 0, "cs": 0.0, "vcs": 0.0,
+                                             "cpu": 0.0})
         d["n"] += 1
         d["cs"] += (tb["vcs"] + tb["nvcs"] - ta["vcs"] - ta["nvcs"]) / dt
+        d["vcs"] += (tb["vcs"] - ta["vcs"]) / dt
         d["cpu"] += (tb["oncpu_ns"] - ta["oncpu_ns"]) / 1e9 / dt * 100
         oncpu += tb["oncpu_ns"] - ta["oncpu_ns"]
+    vcs_min = {name: per_name[name]["vcs"] * 60 if name in per_name else None
+               for name in WAKE_THREADS}
     return {
         "pid": pid, "seconds": dt,
+        "vcs_per_min": vcs_min,
+        "wake": wake_window(sa, sb),
         "cpu_user_pct": (b["utime"] - a["utime"]) / CLK_TCK / dt * 100,
         "cpu_sys_pct": (b["stime"] - a["stime"]) / CLK_TCK / dt * 100,
         "cpu_oncpu_pct": oncpu / 1e9 / dt * 100,
@@ -158,15 +171,55 @@ def window(pid, a, b):
     }
 
 
-def measure(pids, seconds, own_conns=0):
+WAKE_THREADS = ("vlte-engine", "vlte-ims")
+WAKE_KEYS = ("loops", "by_event", "by_deadline", "by_backstop",
+             "still_progressing")
+
+
+def stats_sample(ctls):
+    """The `stats` of every instance (requests sent to all before any
+    reply is read), each stamped when its own reply is in: the counters
+    were read just before, so that is the closest the bench has to when."""
+    if not ctls:
+        return None
+    rids = [c.send("stats") for c in ctls]
+    out = []
+    for c, rid in zip(ctls, rids):
+        r = c.recv(rid)
+        t = time.monotonic()
+        if not r.get("ok"):
+            raise RuntimeError("stats: %s" % r)
+        res = dict(r["result"])
+        res["t"] = t
+        out.append(res)
+    return out
+
+
+def wake_window(sa, sb):
+    """Per minute between two `stats` samples, and the two sizes."""
+    if sa is None or sb is None:
+        return None
+    dt = sb["t"] - sa["t"]
+    w = {k + "_per_min": (sb[k] - sa[k]) / dt * 60 for k in WAKE_KEYS}
+    w["still_progressing"] = sb["still_progressing"] - sa["still_progressing"]
+    w["progress_size"] = sb["progress_size"]
+    w["context_size"] = sb["context_size"]
+    return w
+
+
+def measure(pids, seconds, own_conns=0, ctls=None):
+    """ctls (one per pid, same order): `stats` read around the window."""
     try:
+        sa = stats_sample(ctls)
         a = {p: proc_sample(p, own_conns) for p in pids}
         time.sleep(seconds)
         b = {p: proc_sample(p, own_conns) for p in pids}
+        sb = stats_sample(ctls)
     except OSError as e:
         raise RuntimeError("cannot sample a daemon (exited? not ours?): %s"
                            % e)
-    return [window(p, a[p], b[p]) for p in pids]
+    return [window(p, a[p], b[p], sa[i] if sa else None,
+                   sb[i] if sb else None) for i, p in enumerate(pids)]
 
 
 # ------------------------------------------------------- control socket
@@ -377,7 +430,8 @@ class Fleet:
         gnb_port = free_ports(1, socket.SOCK_DGRAM)[0]
         if a.profile == "registered":
             self.core = subprocess.Popen(
-                [a.fake_core, "-q", "-p", str(gnb_port)],
+                [a.fake_core, "-q", "-p", str(gnb_port)] +
+                (["--cmd-fifo", a.core_cmd] if a.core_cmd else []),
                 stdout=subprocess.DEVNULL)
         else:
             # Nobody answers, but the heartbeats are received (no ICMP
@@ -589,6 +643,28 @@ def summarize(windows, rtts, cli=None):
                                 "threads", "fds")}
     out["per_thread"] = dict(sorted(threads.items(),
                                     key=lambda kv: -kv[1]["cs_per_s"]))
+    # Idle wake-ups per instance and per minute (mean over the repeats).
+    wake = {}
+    for name in WAKE_THREADS:
+        v = [statistics.mean(rep[i]["vcs_per_min"][name] for rep in windows)
+             for i in range(len(windows[0]))
+             if all(rep[i]["vcs_per_min"][name] is not None for rep in windows)]
+        if v:
+            wake[name + " vcs/min"] = v
+    if all(w["wake"] for rep in windows for w in rep):
+        for key in WAKE_KEYS:
+            wake[key + "/min"] = [
+                statistics.mean(rep[i]["wake"][key + "_per_min"]
+                                for rep in windows)
+                for i in range(len(windows[0]))]
+        out["still_progressing"] = sum(w["wake"]["still_progressing"]
+                                       for rep in windows for w in rep)
+        last = windows[-1][0]["wake"]
+        out["progress_size"] = last["progress_size"]
+        out["context_size"] = last["context_size"]
+    out["wake"] = {k: {"median": round(statistics.median(v), 2),
+                       "min": round(min(v), 2), "max": round(max(v), 2)}
+                   for k, v in wake.items()}
     if rtts:
         out["ctl_rtt_ms"] = dist(rtts)
     if cli:
@@ -612,6 +688,14 @@ def print_report(meta, s):
         v = s[key]
         print("%-26s median %-10s [%s .. %s]" % (label, v["median"], v["min"],
                                                 v["max"]))
+    for key, v in s.get("wake", {}).items():
+        print("%-26s median %-10s [%s .. %s]" % (key, v["median"], v["min"],
+                                                v["max"]))
+    if "progress_size" in s:
+        print("%-26s %s (in the windows)" % ("still progressing passes",
+                                             s["still_progressing"]))
+        print("%-26s progress mark %s B  UE context %s B" % (
+            "engine sizes", s["progress_size"], s["context_size"]))
     t = s["total"]
     print("%-26s cpu %s%%  cs/s %s  PSS %s KiB  threads %s  fds %s" % (
         "fleet total", t["cpu_oncpu_pct"], t["cs_per_s"], t["pss_kib"],
@@ -666,7 +750,8 @@ def cmd_run(a):
             if p.poll() is not None:
                 raise RuntimeError("daemon %d exited (%s)" % (p.pid,
                                                              p.returncode))
-        windows = [measure(fleet.pids(), a.duration, own_conns=1)
+        windows = [measure(fleet.pids(), a.duration, own_conns=1,
+                           ctls=fleet.ctls)
                    for _ in range(a.repeat)]
         fleet.check_alive()
         # Latency after the windows: the probes are wake-ups themselves. A
@@ -741,6 +826,10 @@ def main():
                    help="import the devices into vhci_hcd (sudo usbip)")
     r.add_argument("--daemon", default=os.path.join(TOP, "virtuallte"))
     r.add_argument("--fake-core", default=os.path.join(HERE, "fake_core"))
+    r.add_argument("--core-cmd", metavar="FIFO",
+                   help="command FIFO of fake_core (its --cmd-fifo), to "
+                        "script network faults during the run; registered "
+                        "profile only")
     r.add_argument("--rtt-samples", type=int, default=50,
                    help="control-socket status requests per probed "
                         "instance (4 probed, spread over the fleet)")

@@ -4,6 +4,8 @@
  *   - one heartbeat per interval, on cadence, nothing in between;
  *   - heartbeat ack -> CONNECTED, silence -> LOST, each waking the engine
  *     (event callback) without any polling;
+ *   - a heartbeat timeout set by a test applies before start and, at once,
+ *     while the link runs;
  *   - downlink RRC queued for the engine (event), tagged with its source
  *     cell, and acknowledged;
  *   - stop silences the link at once; start again (radio off -> on);
@@ -222,6 +224,61 @@ static void test_link(void)
     printf("  link: cadence, connect, downlink, loss, stop/start ok\n");
 }
 
+/*
+ * The heartbeat timeout set by a test, before start: a gNB that acks the
+ * first heartbeat once, then falls silent, is lost about 200 ms after that
+ * ack, not 2 s. The cell's expiry is a deadline of its own, recomputed in
+ * the step that took the ack, so the loss does not wait for the next
+ * heartbeat; the bound allows one heartbeat interval past the timeout.
+ * Measured from just before start: the step that stamps the ack started
+ * after it, so the loss cannot come earlier than 200 ms after that point.
+ *
+ * Set while the link runs, the new timeout applies at once: the thread,
+ * asleep until the next heartbeat, is woken and rearms the expiry from the
+ * cell's last ack. Without the wake-up the loss would wait for that
+ * heartbeat, about one interval after the ack.
+ */
+static void test_hb_timeout_setter_200ms(void)
+{
+    struct ue_ran_transport_ctx t;
+    struct sockaddr_in ue;
+    uint64_t start, lost_after, set_at, bound;
+
+    configure(&t, "127.0.0.1");
+    ue_ran_transport_test_set_hb_timeout(&t, 200);
+    bound = 200 + t.heartbeat_interval_ms;
+    start = mono_now_ms();
+    assert(ue_ran_transport_start(&t) == 0);
+    assert(loopback_gnb_wait_heartbeat(&g_gnb, 300, &ue, NULL) == 0);
+    gnb_send_hb_ack(&ue);
+    assert(wait_state(&t, UE_RAN_TRANSPORT_CONNECTED, 200));
+    assert(wait_state(&t, UE_RAN_TRANSPORT_LOST, (int)bound + 1000));
+    lost_after = mono_now_ms() - start;
+    printf("  hb timeout 200 ms set before start: LOST %llu ms after start "
+           "(bound 200..%llu)\n", (unsigned long long)lost_after,
+           (unsigned long long)bound);
+    assert(lost_after >= 200 && lost_after <= bound);
+
+    /* Back to the default while running, reconnect, then 200 ms again. */
+    ue_ran_transport_test_set_hb_timeout(&t, 2000);
+    loopback_gnb_drain(&g_gnb);
+    assert(loopback_gnb_wait_heartbeat(&g_gnb, 1200, &ue, NULL) == 0);
+    gnb_send_hb_ack(&ue);
+    assert(wait_state(&t, UE_RAN_TRANSPORT_CONNECTED, 200));
+    set_at = mono_now_ms();
+    ue_ran_transport_test_set_hb_timeout(&t, 200);
+    assert(wait_state(&t, UE_RAN_TRANSPORT_LOST, (int)bound + 1000));
+    lost_after = mono_now_ms() - set_at;
+    printf("  hb timeout 200 ms set while running: LOST %llu ms after the "
+           "set (bound %u)\n", (unsigned long long)lost_after,
+           200 + t.heartbeat_interval_ms / 2);
+    assert(lost_after <= 200 + t.heartbeat_interval_ms / 2);
+
+    ue_ran_transport_deinit(&t);
+    loopback_gnb_drain(&g_gnb);
+    printf("  heartbeat timeout set by a test ok\n");
+}
+
 /* A hostname is resolved by the resolver thread, then heartbeated. */
 static void test_hostname(void)
 {
@@ -434,11 +491,12 @@ static void test_restart_drops_queued_rrc(void)
     wait_event_after(ev);             /* queued, not dequeued */
 
     ue_ran_transport_stop(&t);
+    /* Start sends the first heartbeat at once: drained after it, it is lost. */
+    loopback_gnb_drain(&g_gnb);
     assert(ue_ran_transport_start(&t) == 0);
     n = ue_ran_transport_recv_rrc_pdu(&t, got, sizeof(got), &meta);
     assert(n == 0);                   /* gone with its session */
 
-    loopback_gnb_drain(&g_gnb);
     assert(loopback_gnb_wait_heartbeat(&g_gnb, 500, &ue, NULL) == 0);
     ev = atomic_load(&g_events);
     gnb_send_hb_ack(&ue);
@@ -925,6 +983,7 @@ int main(int argc, char **argv)
     test_sti_lifecycle();
     test_sti_refresh_concurrent();
     test_link();
+    test_hb_timeout_setter_200ms();
     test_serving_cell_change();
     test_serving_cell_stable_on_equal_dbm();
     test_hostname();

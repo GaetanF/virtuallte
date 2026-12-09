@@ -108,7 +108,9 @@ static void engine_wake_locked(struct state_bridge *b)
     pthread_cond_signal(&b->engine_cond);
 }
 
-/* RLS thread, no transport lock held: NAS queued or link state changed. */
+/* RLS thread, no transport lock held: NAS queued or link state changed.
+ * Test builds: also the engine clock's advance, which moves the deadline
+ * the worker sleeps towards. */
 static void bridge_ran_event_cb(void *arg)
 {
     struct state_bridge *b = arg;
@@ -124,6 +126,38 @@ static atomic_uint g_engine_backstop_ms = 1000;
 void state_bridge_set_backstop(unsigned ms)
 {
     atomic_store(&g_engine_backstop_ms, ms);
+}
+
+/* Written by the engine worker only (one relaxed increment per wake-up),
+ * read by any thread. */
+static _Atomic uint64_t g_wake_by_event, g_wake_by_deadline, g_wake_by_backstop;
+static _Atomic uint64_t g_wake_still_progressing;
+
+static void wake_count(_Atomic uint64_t *c)
+{
+    atomic_fetch_add_explicit(c, 1, memory_order_relaxed);
+}
+
+void state_bridge_wake_stats(struct state_bridge_wake_stats *out)
+{
+    out->by_event = atomic_load_explicit(&g_wake_by_event, memory_order_relaxed);
+    out->by_deadline = atomic_load_explicit(&g_wake_by_deadline,
+                                            memory_order_relaxed);
+    out->by_backstop = atomic_load_explicit(&g_wake_by_backstop,
+                                            memory_order_relaxed);
+    out->still_progressing = atomic_load_explicit(&g_wake_still_progressing,
+                                                  memory_order_relaxed);
+    out->loops = out->by_event + out->by_deadline + out->by_backstop;
+}
+
+size_t state_bridge_progress_size(void)
+{
+    return sizeof(struct ue_engine_progress);
+}
+
+size_t state_bridge_context_size(void)
+{
+    return sizeof(struct ue_context);
 }
 
 /* IMS worker / voice threads: registration, call list, SMS results. */
@@ -219,6 +253,7 @@ static bool bridge_engine_step(struct state_bridge *b, uint64_t *tick_ms)
         changed = true;
     }
     LOG_DBG(SBRG, "engine still progressing after 8 ticks: next pass at once");
+    wake_count(&g_wake_still_progressing);
     b->engine_wake = true;
     return changed;
 }
@@ -315,14 +350,25 @@ static void *bridge_engine_worker(void *arg)
             if (bs < wait_until)
                 wait_until = bs;
         }
+        /* wait_until is engine time (ue_timers_now_ms()); the sleep is on
+         * CLOCK_MONOTONIC, converted at each wait since a test build may
+         * advance the engine clock meanwhile (and then wakes us). */
         rc = 0;
         while (!b->engine_wake && !b->cmd_head &&
                atomic_load(&b->engine_running) && rc != ETIMEDOUT)
             rc = mono_cond_wait_until(&b->engine_cond, &b->engine_lock,
-                                      wait_until);
-        if (rc == ETIMEDOUT && !b->engine_wake && !b->cmd_head &&
-            ue_timers_now_ms() < deadline)
+                                      ue_timers_to_mono_ms(wait_until));
+        /* What ended the sleep: a wake-up, a command or the shutdown (its
+         * wake-up) first; otherwise the timeout, before the engine's
+         * deadline (the backstop) or at it. */
+        if (b->engine_wake || b->cmd_head || rc != ETIMEDOUT) {
+            wake_count(&g_wake_by_event);
+        } else if (ue_timers_now_ms() < deadline) {
             backstop = true;
+            wake_count(&g_wake_by_backstop);
+        } else {
+            wake_count(&g_wake_by_deadline);
+        }
     }
     pthread_mutex_unlock(&b->engine_lock);
     return NULL;
@@ -563,8 +609,14 @@ int state_bridge_init_with_config(struct state_bridge **out_bridge,
         goto fail;
     bridge->prev = *ue_engine_snapshot(&bridge->engine);
     atomic_store(&bridge->engine_running, true);
+#ifdef VLTE_TEST_HOOKS
+    ue_timers_test_on_advance(bridge_ran_event_cb, bridge);
+#endif
     if (pthread_create(&bridge->engine_thread, NULL, bridge_engine_worker, bridge) != 0) {
         atomic_store(&bridge->engine_running, false);
+#ifdef VLTE_TEST_HOOKS
+        ue_timers_test_off_advance(bridge_ran_event_cb, bridge);
+#endif
         goto fail;
     }
     bridge->engine_thread_started = true;
@@ -588,6 +640,11 @@ fail:
 void state_bridge_destroy(struct state_bridge *bridge)
 {
     if (bridge) {
+#ifdef VLTE_TEST_HOOKS
+        /* No advance of the engine clock reaches the bridge after this. */
+        if (bridge->engine_thread_started)
+            ue_timers_test_off_advance(bridge_ran_event_cb, bridge);
+#endif
         /* IMS must stop sending before engine teardown. Keep the service alive
          * until the RLS receive thread has also stopped invoking callbacks. */
         pthread_mutex_lock(&bridge->engine_lock);
