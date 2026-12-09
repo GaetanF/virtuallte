@@ -2154,8 +2154,12 @@ static void run_cause9_on_update(bool release)
         assert(rig_pump(&r, 3000, setups_reached));
         assert(rig_now(&r) < t3540);
     } else {
-        assert(rig_run_until(&r, 11000, 100, setups_reached));
+        /* T3540's expiry on virtual time; the RRC setup that follows is a
+         * real-time round trip over the loopback, which rig_run_until
+         * does not wait for: rig_pump does. */
+        (void)rig_run_until(&r, t3540 - rig_now(&r) + 100, 100, NULL);
         assert(rig_now(&r) >= t3540);
+        assert(rig_pump(&r, 5000, setups_reached));
     }
     id2 = reg_request_identity_type(r.last_setup_nas, r.last_setup_nas_len);
     printf("  the initial registration: now=%llu identity type %d sht=0x%02x "
