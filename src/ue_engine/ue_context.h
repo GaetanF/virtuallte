@@ -98,6 +98,9 @@ struct ue_context {
     /* The user plane was active at the last engine tick: its becoming
      * active is told to 5GMM once. */
     bool up_active_seen;
+    /* 5GMM was REGISTERED at the last engine tick: its leaving that state
+     * ends the IMS session once. */
+    bool mm_registered_seen;
     /*
      * Authentication is under way on this N1 connection: an Authentication
      * Request arrived at auth_challenge_ms and no Security Mode Command,

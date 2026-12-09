@@ -6583,6 +6583,157 @@ static void test_red_forgotten_on_radio_off(void)
     printf("  RED forgotten on radio off ok\n");
 }
 
+/*
+ * Registered with the host's session up (rig_host_session_up), then the
+ * internal IMS session too: ue_engine_request_ims_pdu sends its
+ * establishment request, the rig accepts it (build_pdu_accept) and the
+ * session is active on its own PSI. Returns that PSI.
+ */
+static uint8_t rig_both_sessions_up(struct engine_rig *r, struct rig_sec *s)
+{
+    uint8_t plain[256], acc[64], psi, pti;
+    int before, n, an;
+
+    (void)rig_host_session_up(r, s);
+    before = r->ul_nas;
+    assert(ue_engine_request_ims_pdu(&r->e) == 0);
+    (void)rig_settle(r);
+    assert(rig_wait_ul(r, before, 3000));
+    n = rig_unprotect_ul(r, s, plain, sizeof(plain));
+    assert(n > 0 && ul_sm_type(plain, n, &psi, &pti) == SM_MT_EST_REQUEST);
+    assert(psi == r->e.ctx.ims_psi);
+    an = build_pdu_accept(acc, sizeof(acc), psi, pti);
+    assert(an > 0);
+    send_sm_settle(r, s, psi, acc, (size_t)an);
+    assert(r->e.ctx.ims_pdu_active);
+    return psi;
+}
+
+/* The PDU session status IE (IEI 0x50, length 2, §9.11.3.44) of a plain
+ * Registration Request, looked for as its three leading octets: the PSI
+ * bits (octet 3 bits 1-8: PSI 0-7, octet 4: PSI 8-15), or -1 when the
+ * request carries none. */
+static int reg_request_pdu_status(const uint8_t *nas, size_t len)
+{
+    for (size_t i = 3; i + 3 < len; i++)
+        if (nas[i] == 0x50 && nas[i + 1] == 0x02)
+            return nas[i + 2] | (nas[i + 3] << 8);
+    return -1;
+}
+
+/*
+ * A registration update rejected #9 (TS 24.501 §5.5.1.3.5, 24501.txt:
+ * 8875: "The UE shall enter the state 5GMM-DEREGISTERED"; NOTE 5, 8878:
+ * the PDU sessions are to be re-established) while the host and IMS
+ * sessions are up: no 5GSM procedure runs without a 5GMM context
+ * (§6.1.1, 24501.txt:10741), so both sessions end, the IMS one too. Its
+ * flags, P-CSCF and binding are cleared, ims_session_gen moves by one for
+ * that reason, and the initial registration that follows does not report
+ * the IMS PSI active.
+ */
+static void test_reject9_on_update_ends_ims_session(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint8_t rej[16];
+    uint32_t ims0, host0;
+    int before, rl, status;
+    uint8_t ims_psi;
+
+    rig_init(&r, "208010123456789");
+    ims_psi = rig_both_sessions_up(&r, &s);
+    r.e.ctx.data_wanted = false;     /* the host's session is not asked again */
+    ims0 = ue_engine_snapshot(&r.e)->ims_session_gen;
+    host0 = ue_engine_snapshot(&r.e)->host_session_gen;
+
+    before = r.ul_nas;
+    assert(ue_engine_request_mobility_update(&r.e) == 0);
+    (void)rig_settle(&r);
+    assert(rig_wait_ul(&r, before, 3000));
+    rl = nb_registration_reject(rej, sizeof(rej), 9, -1, -1);
+    assert(rl > 0);
+    send_protected_settle(&r, &s, rej, (size_t)rl);
+    (void)rig_settle(&r);
+    printf("  update reject #9 with IMS up: mm=%d ims active=%d requested=%d "
+           "establishing=%d pcscf=%d psi bound=%d ims gen %u -> %u reason=%u "
+           "host gen %u -> %u\n", (int)r.e.ctx.mm.state,
+           (int)r.e.ctx.ims_pdu_active, (int)r.e.ctx.ims_pdu_requested,
+           (int)r.e.ctx.ims_pdu_establishing, (int)r.e.ctx.ims_has_pcscf,
+           (int)r.e.ctx.up.sessions[ims_psi].used, (unsigned)ims0,
+           (unsigned)ue_engine_snapshot(&r.e)->ims_session_gen,
+           (unsigned)ue_engine_snapshot(&r.e)->ims_release_reason,
+           (unsigned)host0,
+           (unsigned)ue_engine_snapshot(&r.e)->host_session_gen);
+    assert(r.e.ctx.mm.state == UE_MM_DEREGISTERED);
+    assert(!r.e.ctx.ims_pdu_active && !r.e.ctx.ims_pdu_requested &&
+           !r.e.ctx.ims_pdu_establishing && !r.e.ctx.ims_has_pcscf);
+    assert(!r.e.ctx.up.sessions[ims_psi].used);
+    assert(!ue_engine_snapshot(&r.e)->ims_pdu_active);
+    assert(ue_engine_snapshot(&r.e)->ims_session_gen == ims0 + 1);
+    assert(ue_engine_snapshot(&r.e)->ims_release_reason == UE_DROP_MM_CAUSE);
+    assert(ue_engine_snapshot(&r.e)->host_session_gen == host0 + 1);
+    assert(ue_engine_snapshot(&r.e)->host_release_reason == UE_DROP_MM_CAUSE);
+
+    /* The initial registration once N1 is released. */
+    before = r.setup_completes;
+    setups_wanted = before + 1;
+    rig_send_rrc_release(&r);
+    assert(rig_pump(&r, 3000, setups_reached));
+    status = reg_request_pdu_status(r.last_setup_nas,
+                                    (size_t)r.last_setup_nas_len);
+    printf("  the next Registration Request: PDU session status %d\n", status);
+    assert(status < 0 || !(status & (1 << ims_psi)));
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  a reject #9 on an update ends the IMS session too ok\n");
+}
+
+/*
+ * A registration update rejected #22 with T3346 (§5.5.1.3.5: the UE stays
+ * 5GMM-REGISTERED, in ATTEMPTING-REGISTRATION-UPDATE) keeps both PDU
+ * sessions: nothing ends, no generation moves.
+ */
+static void test_reject22_on_update_keeps_sessions(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint32_t ims0, host0;
+    int before;
+    uint8_t ims_psi;
+
+    rig_init(&r, "208010123456789");
+    ims_psi = rig_both_sessions_up(&r, &s);
+    ims0 = ue_engine_snapshot(&r.e)->ims_session_gen;
+    host0 = ue_engine_snapshot(&r.e)->host_session_gen;
+
+    before = r.ul_nas;
+    assert(ue_engine_request_mobility_update(&r.e) == 0);
+    (void)rig_settle(&r);
+    assert(rig_wait_ul(&r, before, 3000));
+    send_protected_settle(&r, &s, reject22_t3346_60s,
+                          sizeof(reject22_t3346_60s));
+    (void)rig_settle(&r);
+    printf("  update reject #22: mm=%d substate=%d sm=%d host bound=%d ims "
+           "active=%d gens host %u -> %u ims %u -> %u\n",
+           (int)r.e.ctx.mm.state, (int)r.e.ctx.mm.substate,
+           (int)r.e.ctx.sm.state, (int)r.e.ctx.up.has_session,
+           (int)r.e.ctx.ims_pdu_active, (unsigned)host0,
+           (unsigned)ue_engine_snapshot(&r.e)->host_session_gen,
+           (unsigned)ims0,
+           (unsigned)ue_engine_snapshot(&r.e)->ims_session_gen);
+    assert(r.e.ctx.mm.state == UE_MM_REGISTERED_HOME);
+    assert(r.e.ctx.mm.substate == UE_MM_SUB_ATTEMPTING_REGISTRATION_UPDATE);
+    assert(r.e.ctx.sm.state == UE_SM_ACTIVE && r.e.ctx.up.has_session);
+    assert(r.e.ctx.ims_pdu_active && r.e.ctx.up.sessions[ims_psi].used);
+    assert(ue_engine_snapshot(&r.e)->host_session_gen == host0);
+    assert(ue_engine_snapshot(&r.e)->ims_session_gen == ims0);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  a reject #22 on an update keeps both sessions ok\n");
+}
+
 int main(void)
 {
     printf("ue_engine_ran_test\n");
@@ -6628,6 +6779,8 @@ int main(void)
     test_release_command_bumps_gen_and_unbinds();
     test_release_wait_expiry_unbinds();
     test_drop_idempotent();
+    test_reject9_on_update_ends_ims_session();
+    test_reject22_on_update_keeps_sessions();
     test_cause9_on_update_reregisters_with_suci();
     test_cause11_forbids_serving_plmn_no_attempt();
     test_forbidden_tas_clear_deadline_and_radio_off();

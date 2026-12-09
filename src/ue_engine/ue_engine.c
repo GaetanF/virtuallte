@@ -2307,13 +2307,29 @@ static int engine_real_tick(struct ue_context *ctx, uint64_t now_ms)
             ctx->waiting_core_response = false;
         engine_apply_mm_actions(ctx, actions, now_ms);
     }
-    /* A session SM ended on its own: MM not registered, else the release
-     * wait's expiry, a local release. */
-    if (ue_sm_tick(&ctx->sm, now_ms, ctx->mm.state == UE_MM_REGISTERED_HOME,
-                   ctx->nas_sec.active) & UE_SM_RES_DROPPED)
-        engine_drop_session(ctx, UE_SESS_INTERNET,
-                            ctx->mm.state == UE_MM_REGISTERED_HOME ?
-                            UE_DROP_LOCAL_T3582 : UE_DROP_MM_CAUSE, 0);
+    /*
+     * 5GMM out of the registered state: it entered 5GMM-DEREGISTERED (a
+     * reject, a network de-registration, an abort) or was switched off.
+     * Its REGISTERED.* substates (attempting update, limited service, ...)
+     * keep mm.state REGISTERED_HOME and the sessions with it. No 5GSM
+     * procedure runs without a 5GMM context (§6.1.1, 24501.txt:10741):
+     * the host's session ends through SM's tick (DROPPED, MM_CAUSE), and
+     * the IMS session on the transition, whatever the host's state.
+     */
+    {
+        bool mm_registered = ctx->mm.state == UE_MM_REGISTERED_HOME;
+
+        /* A session SM ended on its own: MM not registered, else the
+         * release wait's expiry, a local release. */
+        if (ue_sm_tick(&ctx->sm, now_ms, mm_registered,
+                       ctx->nas_sec.active) & UE_SM_RES_DROPPED)
+            engine_drop_session(ctx, UE_SESS_INTERNET,
+                                mm_registered ? UE_DROP_LOCAL_T3582 :
+                                UE_DROP_MM_CAUSE, 0);
+        if (ctx->mm_registered_seen && !mm_registered)
+            engine_drop_session(ctx, UE_SESS_IMS, UE_DROP_MM_CAUSE, 0);
+        ctx->mm_registered_seen = mm_registered;
+    }
 
     /*
      * 3. Drain received RRC PDUs → RRC unwrap → NAS decode → inject into MM/SM.
