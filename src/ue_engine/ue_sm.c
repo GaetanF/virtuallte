@@ -429,3 +429,11 @@ void ue_sm_on_pdu_session_released(struct ue_sm_ctx *sm)
         sm->retry_count = 0;
     }
 }
+
+void ue_sm_on_local_release(struct ue_sm_ctx *sm)
+{
+    if (!sm || sm->state == UE_SM_INACTIVE)
+        return;
+    sm_enter_inactive(sm, UE_SM_CAUSE_MM_NOT_REGISTERED, true, true);
+    sm->retry_count = 0;
+}

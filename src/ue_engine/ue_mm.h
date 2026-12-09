@@ -73,8 +73,11 @@ enum ue_mm_action {
 
 /* The procedure a 5GMM cause rejected: the initial registration
  * (§5.5.1.2.5), a mobility or periodic registration update (§5.5.1.3.5),
- * or a service request (§5.6.1.5). */
-enum ue_mm_reject_ctx { UE_MM_REJ_INITIAL, UE_MM_REJ_UPDATE, UE_MM_REJ_SERVICE };
+ * or a service request (§5.6.1.5); or a network Deregistration Request
+ * with "re-registration not required" (§5.5.2.3.2), whose rows hold
+ * whether the request was integrity protected or not. */
+enum ue_mm_reject_ctx { UE_MM_REJ_INITIAL, UE_MM_REJ_UPDATE, UE_MM_REJ_SERVICE,
+                        UE_MM_REJ_DEREG };
 
 /*
  * What a 5GMM cause asks of the UE, in a PLMN, over 3GPP access. A cause
@@ -267,6 +270,47 @@ void ue_mm_start_t3540_after_accept(struct ue_mm_ctx *mm, uint64_t now_ms);
  * than a Configuration Update Command that asks no acknowledgement and a
  * 5GMM STATUS: T3540 started after an Accept stops (24501.txt:3671). */
 void ue_mm_on_network_common_procedure(struct ue_mm_ctx *mm);
+/* A network Deregistration Request (§5.5.2.3), for 3GPP access, as
+ * decoded: the 5GMM cause IE and the T3346 value IE (ms, UINT32_MAX for
+ * "deactivated") when present. */
+struct ue_mm_nw_dereg {
+    bool reregistration_required;
+    bool has_cause;
+    uint8_t cause;
+    bool has_t3346;
+    uint64_t t3346_ms;
+};
+/*
+ * The network de-registers the UE (§5.5.2.3.2); the engine sends the
+ * Deregistration Accept and releases the PDU sessions locally
+ * (UE_MM_ACT_RELEASE_PDU_LOCAL_ALL, always returned). A T3540 started
+ * after an Accept stops (24501.txt:3671). "Re-registration required": the
+ * cause IE is ignored, T3346 stops, the UE enters DEREGISTERED.NORMAL-
+ * SERVICE with the 5G-GUTI and security context kept, T3540 starts (§5.3.1.3
+ * l) and an initial registration starts once N1 is released. "Not
+ * required": the row of the cause (ue_mm_cause_lookup, UE_MM_REJ_DEREG);
+ * #22 with a T3346 neither zero nor deactivated restarts T3346 and waits in
+ * ATTEMPTING-REGISTRATION; no cause, or an abnormal one, is §5.5.2.3.4 b.
+ * Returns the ue_mm_action bits.
+ */
+unsigned ue_mm_on_nw_deregistration(struct ue_mm_ctx *mm,
+                                    const struct ue_mm_nw_dereg *d,
+                                    uint64_t now_ms);
+/*
+ * An Authentication Reject the UE processes (§5.4.1.3.5): any 5GMM
+ * procedure is aborted, T3510 and T3517 stop, the UE enters DEREGISTERED.
+ * Integrity checked (item 1): 5U3, the 5G-GUTI, TAI list, ngKSI and
+ * security context deleted, the USIM invalid until switched off, the
+ * invalid-events counter at its maximum, NO-SUPI. Not integrity protected
+ * while authentication is under way (item 2; the engine checks that and
+ * discards one received otherwise): T3247 starts unless it runs; below the
+ * counter's maximum the #3 handling of §5.3.20.2 1)-a)-ii) (5U3, identity
+ * deleted, counter incremented, LIMITED-SERVICE, the USIM still valid);
+ * at it, item c (as item 1). Returns the ue_mm_action bits.
+ */
+unsigned ue_mm_on_authentication_reject(struct ue_mm_ctx *mm,
+                                        bool integrity_protected,
+                                        uint64_t now_ms);
 #ifdef VLTE_TEST_HOOKS
 /* Test builds only: the T3346 default value is drawn from fn instead of
  * the system entropy source; NULL restores it. */

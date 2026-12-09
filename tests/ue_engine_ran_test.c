@@ -66,6 +66,20 @@
  *     the RRCRelease counting the attempt; a plain #3 leaves the UE in
  *     DEREGISTERED.LIMITED-SERVICE under T3247, a deadline of the engine,
  *     whose expiry starts the initial registration again.
+ *   - a protected network Deregistration Request (§5.5.2.3.2) is answered
+ *     with a protected Deregistration Accept and the PDU sessions are
+ *     released locally; "re-registration required" (cause ignored) stops
+ *     T3346 and, once N1 is released (RRCRelease, or T3540's expiry), sends
+ *     an initial registration with the 5G-GUTI and the same ngKSI; "not
+ *     required" #3 deletes the identity after the Accept and invalidates
+ *     the USIM. A plain one is discarded (§4.4.4.2).
+ *   - an Authentication Reject (§5.4.1.3.5): plain during AKA, the UE is
+ *     DEREGISTERED.LIMITED-SERVICE under T3247 with no security context and
+ *     no attempt; protected, the USIM is invalid; plain after secure
+ *     exchange or with no authentication under way, discarded.
+ *   - a Registration Accept with an unknown comprehension required IE is
+ *     answered with a 5GMM STATUS #96 and not treated (§7.5.1); a 5GMM
+ *     STATUS from the network changes nothing.
  */
 #define LOOPBACK_GNB_ENGINE_RIG
 #include "loopback_gnb.h"
@@ -3694,6 +3708,467 @@ static void test_t3247_expiry_ends_discarded_62_wait(void)
            "ok\n");
 }
 
+/*
+ * A plain uplink is the 5GMM message type at octet 3 (TS 24.501 §8.2:
+ * 7e, security header 0, message type).
+ */
+static bool ul_is(const uint8_t *plain, int n, uint8_t type)
+{
+    return n >= 3 && plain[0] == 0x7e && plain[1] == 0x00 && plain[2] == type;
+}
+
+/* A registered UE with a host PDU session (PSI 1) bound and SM ACTIVE. */
+static void registered_with_session(struct engine_rig *r, struct rig_sec *s)
+{
+    rig_init(r, "208010123456789");
+    assert(rig_register(r, s));
+    bind_host_session(&r->e);
+    r->e.ctx.sm.state = UE_SM_ACTIVE;
+    r->e.ctx.sm.session_id = 1;
+    ue_context_refresh_snapshot(&r->e.ctx);
+    assert(r->e.ctx.up.has_session);
+}
+
+/*
+ * T3346 running, as the network starts it: a mobility update rejected #22
+ * with T3346 value 5f 01 21 (GPRS timer 2, 1 minute; table 8.2.9.1.1). The
+ * UE stays REGISTERED (§5.5.1.3.5 #22) and T3540 runs (§5.3.1.3 j).
+ */
+static void update_rejected_22(struct engine_rig *r, struct rig_sec *s)
+{
+    uint8_t plain[256], rej[16];
+    int before, n, rl;
+
+    before = r->ul_nas;
+    assert(ue_engine_request_mobility_update(&r->e) == 0);
+    (void)rig_settle(r);
+    assert(rig_wait_ul(r, before, 3000));
+    n = rig_unprotect_ul(r, s, plain, sizeof(plain));
+    assert(ul_is(plain, n, 0x41));
+    rl = nb_registration_reject(rej, sizeof(rej), 22, 0x21, -1);
+    assert(rl > 0);
+    send_protected_settle(r, s, rej, (size_t)rl);
+    assert(ue_nas_timer_running(&r->e.ctx.mm.timers.t3346));
+    assert(r->e.ctx.mm.state == UE_MM_REGISTERED_HOME);
+}
+
+/*
+ * The network's Deregistration Request (table 8.2.14.1.1, built by
+ * nb_deregistration_request_nw: 7e 00 47, De-registration type 0x05 or
+ * 0x01, then 5GMM cause 58 xx), protected and ciphered. The UE answers it
+ * with a protected Deregistration Accept, 7e 00 48 (table 8.2.15.1.1),
+ * returned stripped in plain.
+ */
+static void dereg_and_accept(struct engine_rig *r, struct rig_sec *s,
+                             bool rereg, int cause)
+{
+    uint8_t dl[16], plain[64];
+    int before, n, dn;
+
+    dn = nb_deregistration_request_nw(dl, sizeof(dl), rereg, cause);
+    assert(dn > 0);
+    before = r->ul_nas;
+    send_protected_settle(r, s, dl, (size_t)dn);
+    assert(rig_wait_ul(r, before, 3000));
+    printf("  Deregistration Accept: sht=0x%02x len=%d\n", r->last_ul_nas[1],
+           r->last_ul_nas_len);
+    assert(r->last_ul_nas[1] == NAS_RIG_SHT_INT_CIPH);
+    n = rig_unprotect_ul(r, s, plain, sizeof(plain));
+    assert(n == 3 && ul_is(plain, n, 0x48));
+}
+
+/*
+ * The network de-registers the UE with "re-registration required" and
+ * cause #9 (TS 24.501 §5.5.2.3.2, 24501.txt:9486): "stop the timer(s)
+ * T3346 [...]. The UE shall send a DEREGISTRATION ACCEPT message [...]
+ * and enter the state 5GMM-DEREGISTERED [...] after the completion of the
+ * de-registration procedure, and the release of the existing NAS
+ * signalling connection, [...] initiate an initial registration"; 9515:
+ * the 5GMM cause IE is ignored, so #9 deletes nothing. The PDU sessions are
+ * released locally (9486). No clause deletes the 5G-GUTI or the security
+ * context: the initial Registration Request (type 001, §9.11.3.7) carries
+ * the 5G-GUTI (identity type 010, §9.11.3.4) and the ngKSI of the current
+ * context (0, the first one the rig assigns), integrity protected (SHT 1,
+ * §4.4.6). T3540 starts after the procedure (§5.3.1.3 l, 3649).
+ */
+static void test_nw_dereg_reregistration_required(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint8_t plain[256];
+    int n, id;
+
+    registered_with_session(&r, &s);
+    update_rejected_22(&r, &s);
+    dereg_and_accept(&r, &s, true, 9);
+    printf("  dereg re-registration required: mm=%d t3346=%d t3540=%llu "
+           "guti_len=%zu active=%d up=%d sm=%d\n", (int)r.e.ctx.mm.state,
+           (int)ue_nas_timer_running(&r.e.ctx.mm.timers.t3346),
+           (unsigned long long)r.e.ctx.mm.timers.t3540.expires_ms,
+           r.e.ctx.guti_len, (int)r.e.ctx.nas_sec.active,
+           (int)r.e.ctx.up.has_session, (int)r.e.ctx.sm.state);
+    assert(r.e.ctx.mm.state == UE_MM_DEREGISTERED);
+    assert(!ue_nas_timer_running(&r.e.ctx.mm.timers.t3346));
+    assert(r.e.ctx.mm.timers.t3540.expires_ms ==
+           rig_now(&r) + UE_MM_T3540_MS);
+    assert(r.e.ctx.guti_len > 0 && r.e.ctx.nas_sec.active);
+    assert(!r.e.ctx.up.has_session && r.e.ctx.sm.state == UE_SM_INACTIVE);
+
+    setups_wanted = r.setup_completes + 1;
+    rig_send_rrc_release(&r);
+    assert(rig_pump(&r, 3000, setups_reached));
+    assert(r.last_setup_nas[1] == NAS_RIG_SHT_INT);
+    n = rig_unprotect_ul_pdu(&s, r.last_setup_nas, r.last_setup_nas_len,
+                             plain, sizeof(plain));
+    id = reg_request_identity_type(plain, n);
+    printf("  the initial registration: type=%u ngKSI=%u identity=%d\n",
+           (unsigned)(plain[3] & 0x07), (unsigned)((plain[3] >> 4) & 0x07),
+           id);
+    assert((plain[3] & 0x07) == 1);            /* initial registration */
+    assert(((plain[3] >> 4) & 0x07) == 0);     /* the same ngKSI */
+    assert(id == 2);                           /* 5G-GUTI */
+    assert(!ue_nas_timer_running(&r.e.ctx.mm.timers.t3540));
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  network de-registration, re-registration required: initial "
+           "registration with the 5G-GUTI ok\n");
+}
+
+/* The same with no RRCRelease: T3540's expiry releases N1 locally
+ * (§5.3.1.3, 24501.txt:3658), and the initial registration takes a fresh
+ * RRC setup. */
+static void test_nw_dereg_reregistration_t3540_expiry(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint64_t t3540;
+
+    rig_init(&r, "208010123456789");
+    assert(rig_register(&r, &s));
+    dereg_and_accept(&r, &s, true, -1);
+    t3540 = r.e.ctx.mm.timers.t3540.expires_ms;
+    setups_wanted = r.setup_completes + 1;
+    assert(rig_run_until(&r, 11000, 100, setups_reached));
+    printf("  no release: initial registration at %llu (T3540 %llu)\n",
+           (unsigned long long)rig_now(&r), (unsigned long long)t3540);
+    assert(rig_now(&r) >= t3540);
+    assert(r.last_setup_nas[1] == NAS_RIG_SHT_INT);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  network de-registration without release: T3540, then "
+           "initial registration ok\n");
+}
+
+static int setups_at_start;
+
+static bool new_setup(struct engine_rig *r)
+{
+    return r->setup_completes > setups_at_start;
+}
+
+/*
+ * "Re-registration not required" with #3 (24501.txt:9518-9525): 5U3, the
+ * 5G-GUTI, TAI list and ngKSI deleted, the USIM invalid for 5GS services,
+ * DEREGISTERED.NO-SUPI. The Deregistration Accept still leaves protected:
+ * the deletions come after it. Nothing registers again.
+ */
+static void test_nw_dereg_not_required_cause3(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+
+    registered_with_session(&r, &s);
+    dereg_and_accept(&r, &s, false, 3);
+    printf("  dereg not required #3: mm=%d sub=%d us=%d usim_invalid=%d "
+           "guti_len=%zu active=%d\n", (int)r.e.ctx.mm.state,
+           (int)r.e.ctx.mm.substate, (int)r.e.ctx.mm.update_status,
+           (int)r.e.ctx.mm.usim_invalid_5gs, r.e.ctx.guti_len,
+           (int)r.e.ctx.nas_sec.active);
+    assert(r.e.ctx.mm.state == UE_MM_DEREGISTERED &&
+           r.e.ctx.mm.substate == UE_MM_SUB_NO_SUPI);
+    assert(r.e.ctx.mm.update_status == UE_5U3_ROAMING_NOT_ALLOWED);
+    assert(r.e.ctx.mm.usim_invalid_5gs);
+    assert(r.e.ctx.guti_len == 0 && !r.e.ctx.nas_sec.active);
+    assert(!r.e.ctx.up.has_session && r.e.ctx.sm.state == UE_SM_INACTIVE);
+    assert(!ue_nas_timer_running(&r.e.ctx.mm.timers.t3540));
+
+    setups_at_start = r.setup_completes;
+    rig_send_rrc_release(&r);
+    assert(!rig_run_until(&r, 30000, 1000, new_setup));
+    (void)ue_engine_request_register(&r.e);
+    assert(!rig_run_until(&r, 30000, 1000, new_setup));
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  network de-registration #3: Accept protected, USIM invalid "
+           "ok\n");
+}
+
+/*
+ * A Deregistration Request that is not integrity protected is not one of
+ * the messages §4.4.4.2 lets the UE process (24501.txt:1100-1108; after
+ * secure exchange 1111: "the NAS shall discard this message"): no Accept,
+ * the UE stays registered.
+ */
+static void test_nw_dereg_plain_discarded(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint8_t dl[16];
+    int dn, before;
+
+    rig_init(&r, "208010123456789");
+    assert(rig_register(&r, &s));
+    dn = nb_deregistration_request_nw(dl, sizeof(dl), true, -1);
+    before = r.ul_nas;
+    rig_send_dl_nas(&r, dl, (size_t)dn);
+    (void)rig_pump(&r, 300, NULL);
+    assert(r.ul_nas == before);
+    assert(r.e.ctx.mm.state == UE_MM_REGISTERED_HOME);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  a plain Deregistration Request is discarded ok\n");
+}
+
+static bool deregistered(struct engine_rig *r)
+{
+    return r->e.ctx.mm.state == UE_MM_DEREGISTERED;
+}
+
+/*
+ * The UE has answered the rig's Authentication Request (the 5G AKA
+ * challenge of nas_rig_auth_request) during its initial registration.
+ */
+static void initial_registration_answered_challenge(struct engine_rig *r)
+{
+    struct ue_nas_keys keys;
+    uint8_t nas[128];
+    int n, before;
+
+    rig_init(r, "208010123456789");
+    r->answer_setup = true;
+    assert(ue_engine_set_radio(&r->e, true) == 0);
+    assert(rig_pump(r, 5000, rig_setup_completed));
+    n = nas_rig_auth_request(r->e.ctx.cfg.sim.imsi, r->auth_runs++, 0, &keys,
+                             nas, sizeof(nas));
+    assert(n > 0);
+    before = r->ul_nas;
+    rig_send_dl_nas(r, nas, (size_t)n);
+    assert(rig_wait_ul(r, before, 3000));
+    assert(r->last_ul_nas[2] == 0x57);         /* Authentication Response */
+}
+
+/*
+ * An Authentication Reject during 5G AKA (table 8.2.5.1.1, 7e 00 58),
+ * plain: before secure exchange §4.4.4.2 d lets the UE process it
+ * (24501.txt:1104). §5.4.1.3.5 item 2 (5112-5114), T3516 running: T3247
+ * starts (30 to 60 min) and, the invalid-events counter below its maximum,
+ * the #3 handling of §5.3.20.2 1)-a)-ii): 5U3, the 5G-GUTI, TAI list,
+ * ngKSI deleted (and with it the security context), LIMITED-SERVICE; 5136:
+ * "enter state 5GMM-DEREGISTERED". No Registration Request leaves while
+ * T3247 runs.
+ */
+static void test_auth_reject_during_aka(void)
+{
+    static struct engine_rig r;
+    uint8_t rej[8];
+    int rl;
+
+    initial_registration_answered_challenge(&r);
+    rl = nb_authentication_reject(rej, sizeof(rej));
+    rig_send_dl_nas(&r, rej, (size_t)rl);
+    assert(rig_pump(&r, 1000, deregistered));
+    printf("  plain Authentication Reject in AKA: mm=%d sub=%d active=%d "
+           "non_current=%d usim_invalid=%d t3247=%llu\n",
+           (int)r.e.ctx.mm.state, (int)r.e.ctx.mm.substate,
+           (int)r.e.ctx.nas_sec.active, (int)r.e.ctx.nas_sec_non_current_valid,
+           (int)r.e.ctx.mm.usim_invalid_5gs,
+           (unsigned long long)r.e.ctx.mm.timers.t3247.expires_ms);
+    assert(r.e.ctx.mm.state == UE_MM_DEREGISTERED);
+    assert(r.e.ctx.mm.substate == UE_MM_SUB_LIMITED_SERVICE);
+    assert(!r.e.ctx.nas_sec.active && !r.e.ctx.nas_sec_non_current_valid);
+    assert(!r.e.ctx.reg_ngksi_valid);
+    assert(ue_nas_timer_running(&r.e.ctx.mm.timers.t3247));
+    assert(!r.e.ctx.mm.usim_invalid_5gs);
+
+    setups_at_start = r.setup_completes;
+    rig_send_rrc_release(&r);
+    assert(!rig_run_until(&r, 30000, 1000, new_setup));
+    assert(r.e.ctx.mm.state == UE_MM_DEREGISTERED);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  plain Authentication Reject during AKA: deregistered under "
+           "T3247 ok\n");
+}
+
+/*
+ * An integrity checked Authentication Reject (§5.4.1.3.5 item 1,
+ * 24501.txt:5098-5100): the USIM is invalid "until switching off the UE";
+ * a registration asked for does not start, for 30 s and more.
+ */
+static void test_auth_reject_invalidates_usim(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint8_t rej[8];
+    int rl;
+
+    rig_init(&r, "208010123456789");
+    assert(rig_register(&r, &s));
+    rl = nb_authentication_reject(rej, sizeof(rej));
+    send_protected_settle(&r, &s, rej, (size_t)rl);
+    assert(r.e.ctx.mm.state == UE_MM_DEREGISTERED);
+    assert(r.e.ctx.mm.substate == UE_MM_SUB_NO_SUPI);
+    assert(r.e.ctx.mm.usim_invalid_5gs);
+    assert(!r.e.ctx.nas_sec.active && r.e.ctx.guti_len == 0);
+
+    setups_at_start = r.setup_completes;
+    rig_send_rrc_release(&r);
+    (void)ue_engine_request_register(&r.e);
+    assert(!rig_run_until(&r, 30000, 1000, new_setup));
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  protected Authentication Reject: USIM invalid, no attempt "
+           "ok\n");
+}
+
+/*
+ * Plain Authentication Rejects the UE does not process: after secure
+ * exchange (24501.txt:1111), and with no authentication under way (item 2
+ * asks for T3516 or T3520 running; item 1 for integrity).
+ */
+static void test_auth_reject_plain_discarded(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint8_t rej[8];
+    int rl = nb_authentication_reject(rej, sizeof(rej));
+
+    rig_init(&r, "208010123456789");
+    assert(rig_register(&r, &s));
+    rig_send_dl_nas(&r, rej, (size_t)rl);
+    (void)rig_pump(&r, 300, NULL);
+    assert(r.e.ctx.mm.state == UE_MM_REGISTERED_HOME);
+    assert(r.e.ctx.nas_sec.active);
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+
+    rig_init(&r, "208010123456789");
+    r.answer_setup = true;
+    assert(ue_engine_set_radio(&r.e, true) == 0);
+    assert(rig_pump(&r, 5000, rig_setup_completed));
+    rig_send_dl_nas(&r, rej, (size_t)rl);
+    (void)rig_pump(&r, 300, NULL);
+    assert(r.e.ctx.mm.state == UE_MM_REGISTERING);
+    assert(ue_nas_timer_running(&r.e.ctx.mm.timers.t3510));
+
+    /* A challenge answered 30 s ago: T3516 has expired (T3510 too: the
+     * attempt failed, and that is all). */
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    initial_registration_answered_challenge(&r);
+    r.clock_skew_ms += 30000;
+    rig_send_dl_nas(&r, rej, (size_t)rl);
+    (void)rig_pump(&r, 300, NULL);
+    assert(r.e.ctx.mm.update_status != UE_5U3_ROAMING_NOT_ALLOWED);
+    assert(!ue_nas_timer_running(&r.e.ctx.mm.timers.t3247));
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  plain Authentication Rejects outside AKA are discarded ok\n");
+}
+
+/*
+ * A Registration Accept with an IE unknown in it and "comprehension
+ * required" (IEI 0a, TLV, bits 8-5 zero: TS 24.007 §11.2.5). §7.5.1
+ * (24501.txt:14300-14308): "the UE shall return a status message (5GMM
+ * STATUS [...]) with cause #96 "invalid mandatory information"": 7e 00 64
+ * 60 (table 8.2.29.1.1), protected. The Accept is not treated: the UE
+ * stays REGISTERING under T3510, and a correct Accept then registers it.
+ */
+static void test_accept_comprehension_required_status96(void)
+{
+    static const uint8_t bad[] = {
+        0x7e, 0x00, 0x42, 0x01, 0x01,
+        0x0a, 0x01, 0x00,
+        0x77, 0x00, 0x0b, 0xf2, 0x02, 0xf8, 0x10, 0x01, 0x00, 0x40,
+        0x00, 0x00, 0x00, 0x01
+    };
+    static const uint8_t good[] = {
+        0x7e, 0x00, 0x42, 0x01, 0x01,
+        0x77, 0x00, 0x0b, 0xf2, 0x02, 0xf8, 0x10, 0x01, 0x00, 0x40,
+        0x00, 0x00, 0x00, 0x01
+    };
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint8_t plain[64];
+    int n, before;
+
+    rig_init(&r, "208010123456789");
+    assert(rig_establish_security(&r, &s, UE_NIA2, UE_NEA2));
+    r.e.ctx.data_wanted = false;
+    before = r.ul_nas;
+    send_protected_settle(&r, &s, bad, sizeof(bad));
+    assert(rig_wait_ul(&r, before, 3000));
+    n = rig_unprotect_ul(&r, &s, plain, sizeof(plain));
+    printf("  Accept with CR IE 0a: UL sht=0x%02x n=%d %02x %02x %02x %02x "
+           "mm=%d\n", r.last_ul_nas[1], n, plain[0], plain[1], plain[2],
+           plain[3], (int)r.e.ctx.mm.state);
+    assert(r.last_ul_nas[1] == NAS_RIG_SHT_INT_CIPH);
+    assert(n == 4 && ul_is(plain, n, 0x64) && plain[3] == 96);
+    assert(r.e.ctx.mm.state == UE_MM_REGISTERING);
+    assert(ue_nas_timer_running(&r.e.ctx.mm.timers.t3510));
+    assert(r.e.ctx.guti_len == 0);
+
+    before = r.ul_nas;
+    send_protected_settle(&r, &s, good, sizeof(good));
+    assert(rig_wait_ul(&r, before, 3000));
+    n = rig_unprotect_ul(&r, &s, plain, sizeof(plain));
+    assert(ul_is(plain, n, 0x43));
+    assert(rig_pump(&r, 1000, rig_registered));
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  Accept with an unknown comprehension required IE: 5GMM STATUS "
+           "#96, not treated ok\n");
+}
+
+/*
+ * A 5GMM STATUS from the network (table 8.2.29.1.1, #97): logged, nothing
+ * changes, nothing is sent; it does not stop a T3540 started after the
+ * Accept (24501.txt:3672, "except [...] a 5GMM status message").
+ */
+static void test_mm_status_changes_nothing(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    struct ue_mm_ctx mm_before;
+    uint8_t st[8];
+    int sl, before;
+
+    rig_init(&r, "208010123456789");
+    assert(rig_register(&r, &s));
+    if (!ue_nas_timer_running(&r.e.ctx.mm.timers.t3540))
+        ue_mm_start_t3540_after_accept(&r.e.ctx.mm, rig_now(&r));
+    mm_before = r.e.ctx.mm;
+    sl = nb_mm_status(st, sizeof(st), 97);
+    before = r.ul_nas;
+    send_protected_settle(&r, &s, st, (size_t)sl);
+    (void)rig_pump(&r, 200, NULL);
+    assert(r.ul_nas == before);
+    assert(memcmp(&mm_before, &r.e.ctx.mm, sizeof(mm_before)) == 0);
+    assert(ue_nas_timer_running(&r.e.ctx.mm.timers.t3540));
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  a 5GMM STATUS changes nothing ok\n");
+}
+
 int main(void)
 {
     printf("ue_engine_ran_test\n");
@@ -3759,6 +4234,15 @@ int main(void)
     test_initial_reject9_without_release_t3540_then_retry();
     test_t3346_through_radio_off();
     test_abnormal_initial_reject_retried_on_open_connection();
+    test_nw_dereg_reregistration_required();
+    test_nw_dereg_reregistration_t3540_expiry();
+    test_nw_dereg_not_required_cause3();
+    test_nw_dereg_plain_discarded();
+    test_auth_reject_during_aka();
+    test_auth_reject_invalidates_usim();
+    test_auth_reject_plain_discarded();
+    test_accept_comprehension_required_status96();
+    test_mm_status_changes_nothing();
     printf("ue_engine_ran_test: all passed\n");
     return 0;
 }

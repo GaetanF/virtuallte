@@ -496,6 +496,27 @@ int ue_nas_encode_registration_complete(uint8_t *buf, size_t buf_len)
     return 3;
 }
 
+int ue_nas_encode_deregistration_accept_nw(uint8_t *buf, size_t buf_len)
+{
+    if (!buf || buf_len < 3)
+        return -1;
+    buf[0] = NAS_EPD_5GMM;
+    buf[1] = NAS_SHT_NOT_PROTECTED;
+    buf[2] = NAS_MSG_DEREGISTRATION_ACCEPT_NW;
+    return 3;
+}
+
+int ue_nas_encode_mm_status(uint8_t *buf, size_t buf_len, uint8_t cause)
+{
+    if (!buf || buf_len < 4)
+        return -1;
+    buf[0] = NAS_EPD_5GMM;
+    buf[1] = NAS_SHT_NOT_PROTECTED;
+    buf[2] = NAS_MSG_5GMM_STATUS;
+    buf[3] = cause;
+    return 4;
+}
+
 int ue_nas_encode_deregistration_request(uint8_t *buf, size_t buf_len,
                                          int switch_off,
                                          const uint8_t *guti, size_t guti_len,

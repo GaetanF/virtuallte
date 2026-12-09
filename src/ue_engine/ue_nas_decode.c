@@ -124,20 +124,42 @@ bool ue_nas_tai_list_contains(const uint8_t *list, size_t len,
 /*
  * Walk the optional IEs of a Registration Accept (TS 24.501 table 8.2.7.1.1),
  * starting after the 5GS registration result. Each IE is stepped over by its
- * own format: IEIs 0x80..0xFF are type 1 (one octet), the IEIs the table
- * lists as TLV-E carry a two-octet length, every other IEI is TLV. A length
- * that runs past the message ends the walk and keeps what was decoded.
+ * own format, as TS 24.007 §11.2.4 has a 5GMM receiver read any IEI: 0x80 to
+ * 0xFF are type 1 (one octet), 0x70 to 0x7F TLV-E (two length octets),
+ * every other one TLV. A length that runs past the message ends the walk
+ * and keeps what was decoded.
  */
-static bool accept_iei_is_tlve(uint8_t iei)
+static bool iei_is_tlve(uint8_t iei)
+{
+    return (iei & 0xF0) == 0x70;
+}
+
+/* IEIs of table 8.2.7.1.1 below 0x80 (the type 1 IEIs are never
+ * comprehension required). */
+static bool accept_iei_known(uint8_t iei)
 {
     switch (iei) {
-    case 0x77: case 0x79: case 0x7A: case 0x73: case 0x78: case 0x76:
-    case 0x75: case 0x74: case 0x7B: case 0x70: case 0x71: case 0x7C:
-    case 0x7D: case 0x72:
+    case 0x77: case 0x4A: case 0x54: case 0x15: case 0x11: case 0x31:
+    case 0x21: case 0x50: case 0x26: case 0x72: case 0x79: case 0x27:
+    case 0x5E: case 0x5D: case 0x16: case 0x34: case 0x7A: case 0x73:
+    case 0x78: case 0x76: case 0x51: case 0x60: case 0x6E: case 0x6C:
+    case 0x6B: case 0x6A: case 0x67: case 0x39: case 0x74: case 0x75:
+    case 0x1B: case 0x1C: case 0x29: case 0x68: case 0x7B: case 0x33:
+    case 0x35: case 0x70: case 0x14: case 0x2C: case 0x13: case 0x1D:
+    case 0x1E: case 0x71: case 0x7C: case 0x3D: case 0x32: case 0x7D:
+    case 0x4B: case 0x4C: case 0x4F: case 0x5B: case 0x3C:
         return true;
     default:
         return false;
     }
+}
+
+/* TS 24.007 §11.2.5: a type 4 IEI with bits 8-5 at zero, or a type 6 IEI
+ * with bit 8 at zero and bits 7-2 at one (7E, 7F), is "comprehension
+ * required". */
+static bool iei_comprehension_required(uint8_t iei)
+{
+    return iei < 0x10 || iei == 0x7E || iei == 0x7F;
 }
 
 static void walk_registration_accept(const uint8_t *pdu, size_t len,
@@ -154,7 +176,12 @@ static void walk_registration_accept(const uint8_t *pdu, size_t len,
             pos++;
             continue;
         }
-        if (accept_iei_is_tlve(iei)) {
+        if (!accept_iei_known(iei) && iei_comprehension_required(iei) &&
+            !event->unknown_comprehension_required) {
+            event->unknown_comprehension_required = true;
+            event->unknown_cr_iei = iei;
+        }
+        if (iei_is_tlve(iei)) {
             if (pos + 3 > len)
                 return;
             vlen = ((size_t)pdu[pos + 1] << 8) | pdu[pos + 2];
@@ -265,6 +292,58 @@ static void walk_registration_reject(const uint8_t *pdu, size_t len,
         pos += vlen;
 
         if (iei == 0x5F && vlen == 1) {
+            event->t3346_ms = ue_nas_gprs_timer2_ms(v[0]);
+            event->has_t3346 = true;
+        }
+    }
+}
+
+/*
+ * Walk the optional IEs of a Deregistration Request, UE terminated (TS
+ * 24.501 table 8.2.14.1.1), after the De-registration type. 5GMM cause (58)
+ * is TV, two octets; every other IE is stepped over by the format TS 24.007
+ * §11.2.4 gives its IEI. Only the 5GMM cause and T3346 value (5F, GPRS
+ * timer 2) are read; a length that runs past the message ends the walk.
+ */
+static void walk_deregistration_request(const uint8_t *pdu, size_t len,
+                                        size_t pos, struct ue_nas_event *event)
+{
+    while (pos < len) {
+        uint8_t iei = pdu[pos];
+        const uint8_t *v;
+        size_t vlen;
+
+        if (iei >= 0x80) {
+            pos++;
+            continue;
+        }
+        if (iei == 0x58) {
+            if (pos + 2 > len)
+                return;
+            if (!event->has_mm_cause) {
+                event->mm_cause = pdu[pos + 1];
+                event->has_mm_cause = true;
+            }
+            pos += 2;
+            continue;
+        }
+        if (iei_is_tlve(iei)) {
+            if (pos + 3 > len)
+                return;
+            vlen = ((size_t)pdu[pos + 1] << 8) | pdu[pos + 2];
+            v = pdu + pos + 3;
+            pos += 3;
+        } else {
+            if (pos + 2 > len)
+                return;
+            vlen = pdu[pos + 1];
+            v = pdu + pos + 2;
+            pos += 2;
+        }
+        if (vlen > len - pos)
+            return;
+        pos += vlen;
+        if (iei == 0x5F && vlen == 1 && !event->has_t3346) {
             event->t3346_ms = ue_nas_gprs_timer2_ms(v[0]);
             event->has_t3346 = true;
         }
@@ -422,6 +501,34 @@ static int decode_mm_message(const uint8_t *pdu, size_t len,
 
     case NAS_MSG_IDENTITY_REQUEST:
         event->type = UE_NAS_EVENT_IDENTITY_REQUEST;
+        return 0;
+
+    case NAS_MSG_DEREGISTRATION_REQUEST_NW:
+        /*
+         * Deregistration Request, UE terminated (§8.2.14): octet 3 holds the
+         * De-registration type (§9.11.3.20) in bits 4-1. Bit 4 is spare in
+         * this direction: no switch off is read from it.
+         */
+        if (len < 4)
+            return -1;
+        event->type = UE_NAS_EVENT_DEREGISTRATION_REQUEST_NW;
+        event->dereg_switch_off = false;
+        event->dereg_reregistration_required = (pdu[3] & 0x04) != 0;
+        event->dereg_access = pdu[3] & 0x03;
+        walk_deregistration_request(pdu, len, 4, event);
+        return 0;
+
+    case NAS_MSG_AUTHENTICATION_REJECT:
+        /* §8.2.5: the EAP message it may carry is not used (5G AKA). */
+        event->type = UE_NAS_EVENT_AUTHENTICATION_REJECT;
+        return 0;
+
+    case NAS_MSG_5GMM_STATUS:
+        /* §8.2.29: the 5GMM cause is mandatory (V). */
+        if (len < 4)
+            return -1;
+        event->type = UE_NAS_EVENT_MM_STATUS;
+        event->mm_cause = pdu[3];
         return 0;
 
     case NAS_MSG_CONFIGURATION_UPDATE_COMMAND:

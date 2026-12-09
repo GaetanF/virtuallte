@@ -247,6 +247,86 @@ static int mm_cause_lookup_protected(uint8_t cause, enum ue_mm_reject_ctx rc,
     }
 }
 
+/*
+ * The rows of §5.5.2.3.2 for a Deregistration Request with "re-registration
+ * not required" (24501.txt:9516-9662), for a PLMN UE over 3GPP access that
+ * is not an IAB-node, a 5G-RG, a UAS UE nor on satellite access, and holds
+ * no CAG information. A cause the clause does not treat, or treats as an
+ * abnormal case for such a UE, is abnormal (§5.5.2.3.4 b). #22 is abnormal
+ * here: with a usable T3346 the caller handles it first.
+ */
+static void mm_cause_lookup_dereg(uint8_t cause, struct ue_mm_cause_actions *a)
+{
+    memset(a, 0, sizeof(*a));
+    a->next_state = UE_MM_DEREGISTERED;
+    switch (cause) {
+    case 3: case 6: case 7:
+        /* 9518-9533: 5U3, all deleted, the USIM invalid for 5GS services
+         * until switched off, DEREGISTERED.NO-SUPI. */
+        mm_row_delete_all(a);
+        a->usim_invalid_5gs = true;
+        a->permanent = true;
+        a->us = UE_5U3_ROAMING_NOT_ALLOWED;
+        a->next_sub = UE_MM_SUB_NO_SUPI;
+        return;
+    case 11:
+        /* 9536-9537: 5U3, all deleted, counter reset, forbidden PLMN,
+         * DEREGISTERED.PLMN-SEARCH. */
+        mm_row_delete_all(a);
+        a->forbid_plmn = true;
+        a->permanent = true;
+        a->reset_counter = true;
+        a->us = UE_5U3_ROAMING_NOT_ALLOWED;
+        a->next_sub = UE_MM_SUB_PLMN_SEARCH;
+        return;
+    case 12: case 13: case 15:
+        /* 9543, 9547, 9553: 5U3, TAI list deleted and, registered over one
+         * access only, 5G-GUTI and ngKSI; counter reset; the current TAI
+         * forbidden (#12 for regional provision of service, #13 and #15
+         * for roaming); #13 PLMN-SEARCH, #12 and #15 LIMITED-SERVICE. */
+        mm_row_delete_all(a);
+        a->reset_counter = true;
+        a->us = UE_5U3_ROAMING_NOT_ALLOWED;
+        a->forbid_ta_regional = cause == 12;
+        a->forbid_ta_roaming = cause != 12;
+        a->next_sub = cause == 13 ? UE_MM_SUB_PLMN_SEARCH
+                                  : UE_MM_SUB_LIMITED_SERVICE;
+        return;
+    case 27:
+        /* 9566-9567: 5U3, all deleted, counter reset, LIMITED-SERVICE. N1
+         * mode would be disabled; this UE has no other mode to fall back
+         * on. */
+        mm_row_delete_all(a);
+        a->reset_counter = true;
+        a->us = UE_5U3_ROAMING_NOT_ALLOWED;
+        a->next_sub = UE_MM_SUB_LIMITED_SERVICE;
+        return;
+    case 62:
+        /* 9579: 5U2, NORMAL-SERVICE or PLMN-SEARCH, counter reset. The
+         * rejected NSSAI is not kept: PLMN-SEARCH, so the slices just
+         * refused are not asked for again at once. */
+        a->us = UE_5U2_NOT_UPDATED;
+        a->reset_counter = true;
+        a->next_sub = UE_MM_SUB_PLMN_SEARCH;
+        return;
+    case 76:
+        /* 9622, 9638, 9641: from a non-CAG cell, with no CAG information
+         * list received and no allowed CAG list: 5U3, counter reset,
+         * DEREGISTERED.PLMN-SEARCH. */
+        a->us = UE_5U3_ROAMING_NOT_ALLOWED;
+        a->reset_counter = true;
+        a->next_sub = UE_MM_SUB_PLMN_SEARCH;
+        return;
+    case 93:
+        /* 9660: outside SNPN access operation mode, PLMN-SEARCH. */
+        a->next_sub = UE_MM_SUB_PLMN_SEARCH;
+        return;
+    default:
+        a->abnormal = true;
+        return;
+    }
+}
+
 /* The causes of 24501.txt:4343, which §5.3.20.2 handles when the reject
  * is not integrity protected. */
 static bool mm_cause_unprotected_listed(uint8_t cause)
@@ -291,6 +371,10 @@ int ue_mm_cause_lookup(uint8_t cause, enum ue_mm_reject_ctx rc,
                        bool integrity_protected,
                        struct ue_mm_cause_actions *a)
 {
+    if (a && rc == UE_MM_REJ_DEREG) {
+        mm_cause_lookup_dereg(cause, a);
+        return 0;
+    }
     if (mm_cause_lookup_protected(cause, rc, a) != 0)
         return -1;
     if (integrity_protected || !mm_cause_unprotected_listed(cause))
@@ -1449,6 +1533,186 @@ unsigned ue_mm_on_configuration_update_command(struct ue_mm_ctx *mm,
     if (ack_requested)
         mm_network_signalling_stops_t3540(mm);
     return mm_stop_t3346(mm);
+}
+
+/*
+ * The UE leaves for DEREGISTERED on a network Deregistration Request: any
+ * procedure ends (mm_enter_deregistered), a T3540 started after an Accept
+ * stops (24501.txt:3671).
+ */
+static void mm_nw_dereg_enter(struct ue_mm_ctx *mm, bool keep_request)
+{
+    mm_network_signalling_stops_t3540(mm);
+    mm_enter_deregistered(mm, UE_MM_CAUSE_NW_DEREGISTERED, !keep_request);
+    mm->last_reject_class = UE_REJECT_TEMPORARY;
+    mm->last_reject_cause_code = UE_MM_REG_REJECT_NONE;
+}
+
+unsigned ue_mm_on_nw_deregistration(struct ue_mm_ctx *mm,
+                                    const struct ue_mm_nw_dereg *d,
+                                    uint64_t now_ms)
+{
+    unsigned actions = UE_MM_ACT_RELEASE_PDU_LOCAL_ALL;
+    struct ue_mm_cause_actions a;
+    bool t3346_usable;
+
+    if (!mm || !d)
+        return UE_MM_ACT_NONE;
+
+    if (d->reregistration_required) {
+        /* 24501.txt:9486: T3346 stops, DEREGISTERED, and after the release
+         * of N1 an initial registration; 9515: the cause IE is ignored.
+         * Nothing is deleted: the request carries the 5G-GUTI. T3540
+         * starts (§5.3.1.3 l) and holds the registration until N1 is
+         * released, by the network or at its expiry. T3540 is started
+         * before T3346 stops, so the registration does not leave on the
+         * connection being closed. */
+        mm_nw_dereg_enter(mm, true);
+        mm->substate = UE_MM_SUB_NORMAL_SERVICE;
+        mm->register_requested = true;
+        mm_set_pending_initial_registration(mm);
+        ue_mm_start_t3540(mm, now_ms);
+        if (ue_nas_timer_running(&mm->timers.t3346)) {
+            ue_nas_timer_stop(&mm->timers.t3346);
+            LOG_INF(MM, "T3346 stopped: network de-registration with "
+                    "re-registration required");
+        }
+        LOG_INF(MM, "de-registered by the network: re-registration "
+                "required%s", d->has_cause ? " (5GMM cause ignored)" : "");
+        return actions;
+    }
+
+    t3346_usable = d->has_t3346 && d->t3346_ms != 0 &&
+                   d->t3346_ms != UINT32_MAX;
+    if (d->has_cause && d->cause == UE_MM_REG_REJECT_CONGESTION &&
+        t3346_usable) {
+        /* 9561-9563: T3346 restarts with the value received; 5U2, counter
+         * reset, DEREGISTERED.ATTEMPTING-REGISTRATION, whose T3346 expiry
+         * starts the initial registration (§5.2.2.3.3 a). */
+        mm_nw_dereg_enter(mm, false);
+        mm->substate = UE_MM_SUB_ATTEMPTING_REGISTRATION;
+        mm->update_status = UE_5U2_NOT_UPDATED;
+        mm->attempt_counter = 0;
+        mm->last_reject_cause_code = d->cause;
+        mm->register_requested = true;
+        mm_set_pending_initial_registration(mm);
+        ue_nas_timer_stop(&mm->timers.t3346);
+        ue_nas_timer_start(&mm->timers.t3346, now_ms, d->t3346_ms);
+        LOG_WRN(MM, "de-registered by the network #22: next attempt in "
+                "%llu ms (T3346)", (unsigned long long)d->t3346_ms);
+        return actions;
+    }
+
+    if (d->has_cause)
+        (void)ue_mm_cause_lookup(d->cause, UE_MM_REJ_DEREG, true, &a);
+    if (!d->has_cause || a.abnormal) {
+        /* §5.5.2.3.4 b (9669-9671): TAI list, 5G-GUTI and ngKSI deleted,
+         * 5U2, T3502 started, DEREGISTERED.ATTEMPTING-REGISTRATION, whose
+         * T3502 expiry starts the initial registration. */
+        mm_nw_dereg_enter(mm, false);
+        mm->substate = UE_MM_SUB_ATTEMPTING_REGISTRATION;
+        mm->update_status = UE_5U2_NOT_UPDATED;
+        if (d->has_cause)
+            mm->last_reject_cause_code = d->cause;
+        mm->last_assigned_guti[0] = '\0';
+        mm->register_requested = true;
+        mm_set_pending_initial_registration(mm);
+        actions |= UE_MM_ACT_DELETE_NAS_IDENTITY |
+                   UE_MM_ACT_DELETE_SECURITY_CTX;
+        LOG_WRN(MM, "de-registered by the network, %s%u: next attempt in "
+                "%llu ms (T3502)", d->has_cause ? "abnormal cause #" :
+                "no cause", d->has_cause ? (unsigned)d->cause : 0u,
+                (unsigned long long)mm->timers.t3502_value_ms);
+        if (mm->timers.t3502_value_ms == 0)
+            return actions | mm_on_t3502_expiry(mm);
+        ue_nas_timer_start(&mm->timers.t3502, now_ms,
+                           mm->timers.t3502_value_ms);
+        return actions;
+    }
+
+    /* The row of the cause. */
+    mm_nw_dereg_enter(mm, false);
+    mm->substate = a.next_sub;
+    if (a.us)
+        mm->update_status = a.us;
+    if (a.reset_counter)
+        mm->attempt_counter = 0;
+    if (a.usim_invalid_5gs)
+        mm->usim_invalid_5gs = true;
+    mm->last_reject_class = a.permanent ? UE_REJECT_PERMANENT
+                                        : UE_REJECT_TEMPORARY;
+    mm->last_reject_cause_code = d->cause;
+    if (a.del_guti || a.del_ngksi || a.del_tai_list) {
+        mm->last_assigned_guti[0] = '\0';
+        actions |= UE_MM_ACT_DELETE_NAS_IDENTITY;
+    }
+    if (a.del_sec_ctx)
+        actions |= UE_MM_ACT_DELETE_SECURITY_CTX;
+    LOG_WRN(MM, "de-registered by the network #%u: substate=%d us=%d%s",
+            (unsigned)d->cause, (int)mm->substate, (int)mm->update_status,
+            a.usim_invalid_5gs ? ", USIM invalid for 5GS" : "");
+    return actions;
+}
+
+/* The USIM is invalid for 5GS services until switched off, and the
+ * invalid-events counter at its maximum (§5.4.1.3.5 item 1, item 2 c). */
+static void mm_auth_reject_usim_invalid(struct ue_mm_ctx *mm)
+{
+    mm->usim_invalid_5gs = true;
+    mm->invalid_for_gprs_events = UE_MM_INVALID_EVENTS_MAX;
+    mm->substate = UE_MM_SUB_NO_SUPI;
+}
+
+unsigned ue_mm_on_authentication_reject(struct ue_mm_ctx *mm,
+                                        bool integrity_protected,
+                                        uint64_t now_ms)
+{
+    if (!mm)
+        return UE_MM_ACT_NONE;
+
+    /* 24501.txt:5136: any 5GMM procedure aborted, T3510 and T3517 stopped,
+     * DEREGISTERED (mm_enter_deregistered stops T3510). */
+    mm_enter_deregistered(mm, UE_MM_CAUSE_AUTH_REJECTED, true);
+    ue_nas_timer_stop(&mm->timers.t3517);
+    mm->last_reject_class = UE_REJECT_TEMPORARY;
+    mm->last_reject_cause_code = UE_MM_REG_REJECT_NONE;
+    /* Item 1 and item 2 a and c alike: 5U3, the 5G-GUTI, TAI list and
+     * ngKSI deleted, the registration attempt counter reset. */
+    mm->update_status = UE_5U3_ROAMING_NOT_ALLOWED;
+    mm->attempt_counter = 0;
+    mm->last_assigned_guti[0] = '\0';
+
+    if (integrity_protected) {
+        mm_auth_reject_usim_invalid(mm);
+        mm->last_reject_class = UE_REJECT_PERMANENT;
+        LOG_WRN(MM, "Authentication Reject (integrity protected): USIM "
+                "invalid for 5GS services until switched off");
+    } else {
+        if (!ue_nas_timer_running(&mm->timers.t3247)) {
+            uint64_t value = mm_t3247_value_ms();
+
+            ue_nas_timer_start(&mm->timers.t3247, now_ms, value);
+            LOG_WRN(MM, "Authentication Reject not integrity protected: "
+                    "T3247 started (%llu ms)", (unsigned long long)value);
+        }
+        if (mm->invalid_for_gprs_events < UE_MM_INVALID_EVENTS_MAX) {
+            /* Item 2 a: §5.3.20.2 1)-a)-ii) for #3. The TAI it would store
+             * as forbidden is not known to the UE. */
+            mm->invalid_for_gprs_events++;
+            mm->substate = UE_MM_SUB_LIMITED_SERVICE;
+            LOG_WRN(MM, "USIM invalid-for-GPRS events: %u of %u",
+                    (unsigned)mm->invalid_for_gprs_events,
+                    (unsigned)UE_MM_INVALID_EVENTS_MAX);
+        } else {
+            /* Item 2 c. */
+            mm_auth_reject_usim_invalid(mm);
+            mm->last_reject_class = UE_REJECT_PERMANENT;
+            LOG_WRN(MM, "Authentication Reject not integrity protected, "
+                    "invalid-events counter at its maximum: USIM invalid "
+                    "for 5GS services until switched off");
+        }
+    }
+    return UE_MM_ACT_DELETE_NAS_IDENTITY | UE_MM_ACT_DELETE_SECURITY_CTX;
 }
 
 unsigned ue_mm_tick(struct ue_mm_ctx *mm, uint64_t now_ms,

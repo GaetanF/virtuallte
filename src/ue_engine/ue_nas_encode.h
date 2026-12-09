@@ -126,6 +126,14 @@ int ue_nas_build_initial_registration(uint8_t *out, size_t cap,
  */
 int ue_nas_encode_registration_complete(uint8_t *buf, size_t buf_len);
 
+/* DEREGISTRATION ACCEPT, UE terminated (§8.2.15, table 8.2.15.1.1): the
+ * message type alone, 7e 00 48. Returns 3, or -1. */
+int ue_nas_encode_deregistration_accept_nw(uint8_t *buf, size_t buf_len);
+
+/* 5GMM STATUS (§8.2.29, table 8.2.29.1.1): 7e 00 64 and the 5GMM cause
+ * (V). Returns 4, or -1. */
+int ue_nas_encode_mm_status(uint8_t *buf, size_t buf_len, uint8_t cause);
+
 /*
  * 5GMM Deregistration Request (UE originating). When switch_off is non-zero it
  * is a "switch off" detach: fire-and-forget, no Deregistration Accept expected.

@@ -73,6 +73,10 @@ enum ue_mm_last_cause {
     UE_MM_CAUSE_REGISTRATION_RETRY,
     UE_MM_CAUSE_RADIO_OFF,
     UE_MM_CAUSE_SIM_NOT_READY,
+    /* A network Deregistration Request took the UE to DEREGISTERED. */
+    UE_MM_CAUSE_NW_DEREGISTERED,
+    /* An Authentication Reject took the UE to DEREGISTERED. */
+    UE_MM_CAUSE_AUTH_REJECTED,
 };
 
 enum ue_sm_procedure {

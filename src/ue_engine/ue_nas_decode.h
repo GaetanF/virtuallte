@@ -50,6 +50,8 @@
 #define NAS_MSG_REGISTRATION_COMPLETE         0x43
 #define NAS_MSG_REGISTRATION_REJECT           0x44
 #define NAS_MSG_DEREGISTRATION_REQUEST_UE     0x45
+#define NAS_MSG_DEREGISTRATION_REQUEST_NW     0x47  /* UE terminated */
+#define NAS_MSG_DEREGISTRATION_ACCEPT_NW      0x48  /* UE terminated */
 #define NAS_MSG_AUTHENTICATION_REQUEST        0x56
 #define NAS_MSG_AUTHENTICATION_RESPONSE       0x57
 #define NAS_MSG_AUTHENTICATION_REJECT         0x58
@@ -60,6 +62,10 @@
 #define NAS_MSG_IDENTITY_REQUEST              0x5B
 #define NAS_MSG_CONFIGURATION_UPDATE_COMMAND  0x54
 #define NAS_MSG_CONFIGURATION_UPDATE_COMPLETE 0x55
+#define NAS_MSG_5GMM_STATUS                   0x64
+
+/* 5GMM cause values (TS 24.501 §9.11.3.2) */
+#define NAS_5GMM_CAUSE_INVALID_MANDATORY_INFO 0x60  /* 96 */
 
 /* 5GSM Message Types */
 #define NAS_MSG_PDU_SESSION_EST_REQUEST       0xC1
@@ -94,6 +100,9 @@ enum ue_nas_event_type {
     UE_NAS_EVENT_IDENTITY_REQUEST,
     UE_NAS_EVENT_CONFIG_UPDATE_COMMAND,
     UE_NAS_EVENT_DL_NAS_TRANSPORT,
+    UE_NAS_EVENT_DEREGISTRATION_REQUEST_NW,
+    UE_NAS_EVENT_AUTHENTICATION_REJECT,
+    UE_NAS_EVENT_MM_STATUS,
 };
 
 /*
@@ -103,7 +112,27 @@ struct ue_nas_event {
     enum ue_nas_event_type type;
 
     /* MM fields (Registration Accept/Reject) */
-    uint8_t mm_cause;            /* 5GMM cause value (Reject) */
+    uint8_t mm_cause;            /* 5GMM cause value (Reject, Status, ...) */
+    /* The Deregistration Request carried a 5GMM cause IE (58). */
+    bool has_mm_cause;
+    /*
+     * Deregistration Request (UE terminated), De-registration type
+     * (§9.11.3.20): bit 3 re-registration required, bits 2-1 access type
+     * (1 3GPP, 2 non-3GPP, 3 both). Bit 4, switch off, is spare in the
+     * network to UE direction: dereg_switch_off is always false.
+     */
+    bool dereg_switch_off;
+    bool dereg_reregistration_required;
+    uint8_t dereg_access;
+    /*
+     * A Registration Accept carried an IE whose IEI is unknown in the
+     * message and encoded as "comprehension required" (TS 24.007 §11.2.5:
+     * a type 4 IEI with bits 8-5 at zero, a type 6 IEI 7E or 7F). §7.5.1
+     * then has the UE return a 5GMM STATUS #96; unknown_cr_iei is the first
+     * such IEI.
+     */
+    bool unknown_comprehension_required;
+    uint8_t unknown_cr_iei;
     bool has_guti;               /* 5G-GUTI present in Registration Accept */
     uint8_t guti[16];            /* raw 5GS mobile identity value (GUTI) */
     size_t guti_len;             /* length of guti[] */

@@ -88,6 +88,16 @@ struct ue_context {
      * a downlink message passed the integrity check of the current 5G NAS
      * security context (24501.txt:1025). It ends with the connection. */
     bool n1_secure_exchange;
+    /*
+     * Authentication is under way on this N1 connection: an Authentication
+     * Request arrived at auth_challenge_ms and no Security Mode Command,
+     * Registration Accept, Reject or Authentication Reject has ended it.
+     * It stands for T3516 (30 s from the challenge) and T3520 (15 s from an
+     * Authentication Failure sent for it) of §5.4.1.3.5 item 2, which the
+     * UE does not run as timers: a condition only, no deadline.
+     */
+    bool auth_challenge_open;
+    uint64_t auth_challenge_ms;
 
     /* NAS security context (REAL backend) */
     struct ue_nas_security_ctx nas_sec;

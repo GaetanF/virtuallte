@@ -40,6 +40,9 @@ void ue_sm_request_disconnect(struct ue_sm_ctx *sm);
 void ue_sm_on_pdu_session_established(struct ue_sm_ctx *sm);
 void ue_sm_on_pdu_session_reject(struct ue_sm_ctx *sm, enum ue_sm_pdu_reject_cause reject_cause);
 void ue_sm_on_pdu_session_released(struct ue_sm_ctx *sm);
+/* The PDU session is released locally, with no 5GSM signalling (the UE is
+ * de-registered): SM is INACTIVE, whatever procedure ran. */
+void ue_sm_on_local_release(struct ue_sm_ctx *sm);
 void ue_sm_tick(struct ue_sm_ctx *sm, uint64_t now_ms, bool mm_registered);
 
 #endif

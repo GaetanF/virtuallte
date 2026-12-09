@@ -348,7 +348,10 @@ static void test_accept_unknown_ie_skipped(void)
         0x7e, 0x00, 0x42, 0x01, 0x01,
         0x77, 0x00, 0x0b,
         0xf2, 0x02, 0xf8, 0x10, 0x01, 0x00, 0x40, 0x12, 0x34, 0x56, 0x78,
-        0x7f, 0x03, 0x5e, 0x01, 0xff,     /* unknown IE; its bytes look like a T3512 */
+        /* unknown TLV IE (5C is not in table 8.2.7.1.1, and not
+         * comprehension required: TS 24.007 §11.2.5); its bytes look like a
+         * T3512 */
+        0x5c, 0x03, 0x5e, 0x01, 0xff,
         0x5e, 0x01, 0xa9
     };
     struct ue_nas_event ev;
@@ -610,6 +613,131 @@ static void test_initial_nas_protected_with_container(void)
     assert(n > 0 && out[1] == 0x00);
 }
 
+/*
+ * DEREGISTRATION REQUEST (UE terminated), table 8.2.14.1.1: 7e 00 47, then
+ * the De-registration type (§9.11.3.20, 24501.txt:29449-29498) in bits 4-1
+ * with the spare half octet above: bit 4 switch off (spare in the network
+ * to UE direction, "The network shall set this bit to zero"), bit 3
+ * re-registration required, bits 2-1 access type (01 3GPP access). 0x05:
+ * re-registration required, 3GPP access.
+ */
+static void test_decode_dereg_request_rereg(void)
+{
+    static const uint8_t msg[] = { 0x7e, 0x00, 0x47, 0x05 };
+    /* The same with 5GMM cause 58 (TV, #9) and T3346 value 5F (TLV, GPRS
+     * timer 2 §9.11.2.4: 0x21 = unit 001, 1 minute, x 1). */
+    static const uint8_t with_ies[] = { 0x7e, 0x00, 0x47, 0x05,
+                                        0x58, 0x09, 0x5f, 0x01, 0x21 };
+    struct ue_nas_event ev;
+
+    assert(ue_nas_decode_event(msg, sizeof(msg), &ev) == 0);
+    assert(ev.type == UE_NAS_EVENT_DEREGISTRATION_REQUEST_NW);
+    assert(ev.dereg_switch_off == 0);
+    assert(ev.dereg_reregistration_required == 1);
+    assert(ev.dereg_access == 1);
+    assert(!ev.has_mm_cause && !ev.has_t3346);
+
+    assert(ue_nas_decode_event(with_ies, sizeof(with_ies), &ev) == 0);
+    assert(ev.type == UE_NAS_EVENT_DEREGISTRATION_REQUEST_NW);
+    assert(ev.dereg_reregistration_required == 1);
+    assert(ev.has_mm_cause && ev.mm_cause == 9);
+    assert(ev.has_t3346 && ev.t3346_ms == 60000);
+}
+
+/* 0x01: re-registration not required, 3GPP access. Bit 4 is spare in this
+ * direction: 0x09 still decodes with no switch off. */
+static void test_decode_dereg_request_no_rereg(void)
+{
+    static const uint8_t msg[] = { 0x7e, 0x00, 0x47, 0x01 };
+    static const uint8_t spare_set[] = { 0x7e, 0x00, 0x47, 0x09 };
+    struct ue_nas_event ev;
+
+    assert(ue_nas_decode_event(msg, sizeof(msg), &ev) == 0);
+    assert(ev.type == UE_NAS_EVENT_DEREGISTRATION_REQUEST_NW);
+    assert(ev.dereg_reregistration_required == 0);
+    assert(ev.dereg_access == 1);
+    assert(ev.dereg_switch_off == 0);
+
+    assert(ue_nas_decode_event(spare_set, sizeof(spare_set), &ev) == 0);
+    assert(ev.dereg_switch_off == 0);
+    assert(ev.dereg_reregistration_required == 0);
+    assert(ev.dereg_access == 1);
+}
+
+/* AUTHENTICATION REJECT, table 8.2.5.1.1: 7e 00 58 (EAP message omitted);
+ * 5GMM STATUS, table 8.2.29.1.1: 7e 00 64 and the 5GMM cause (V). */
+static void test_decode_auth_reject_and_mm_status(void)
+{
+    static const uint8_t rej[] = { 0x7e, 0x00, 0x58 };
+    static const uint8_t status[] = { 0x7e, 0x00, 0x64, 0x61 };
+    struct ue_nas_event ev;
+
+    assert(ue_nas_decode_event(rej, sizeof(rej), &ev) == 0);
+    assert(ev.type == UE_NAS_EVENT_AUTHENTICATION_REJECT);
+    assert(ue_nas_decode_event(status, sizeof(status), &ev) == 0);
+    assert(ev.type == UE_NAS_EVENT_MM_STATUS);
+    assert(ev.mm_cause == 97);
+}
+
+/* DEREGISTRATION ACCEPT (UE terminated), table 8.2.15.1.1: 7e 00 48.
+ * 5GMM STATUS #96 "invalid mandatory information" (§9.11.3.2): 7e 00 64 60. */
+static void test_encode_dereg_accept(void)
+{
+    uint8_t out[8];
+
+    assert(ue_nas_encode_deregistration_accept_nw(out, sizeof(out)) == 3);
+    assert(out[0] == 0x7e && out[1] == 0x00 && out[2] == 0x48);
+    assert(ue_nas_encode_deregistration_accept_nw(out, 2) == -1);
+    assert(ue_nas_encode_mm_status(out, sizeof(out), 96) == 4);
+    assert(!memcmp(out, "\x7e\x00\x64\x60", 4));
+    assert(ue_nas_encode_mm_status(out, 3, 96) == -1);
+}
+
+/*
+ * IEs unknown in the Registration Accept (table 8.2.7.1.1). TS 24.007
+ * §11.2.5: "A type 4 IE is encoded as 'comprehension required' if bits 5,
+ * 6, 7 and 8 of its IEI are set to zero. A type 6 IE is encoded as
+ * 'comprehension required' if bit 8 is set to zero and bits 2, 3, 4, 5, 6,
+ * and 7 of its IEI are set to one" (7E, 7F); §11.2.4: for 5GMM, IEIs 70 to
+ * 7F are TLV-E. 24.501 §7.5.1 b: such an IE makes the UE return a 5GMM
+ * STATUS #96; §7.6.1: any other unknown IE is ignored. The walk goes on
+ * either way, by the IE's format.
+ */
+static void test_accept_comprehension_required_ie(void)
+{
+    static const uint8_t tlv[] = {
+        0x7e, 0x00, 0x42, 0x01, 0x01,
+        0x0a, 0x01, 0x00,                     /* unknown, IEI 0000 1010 */
+        0x5e, 0x01, 0xa9
+    };
+    static const uint8_t tlve[] = {
+        0x7e, 0x00, 0x42, 0x01, 0x01,
+        0x7e, 0x00, 0x02, 0x5e, 0x01,         /* unknown TLV-E 7E */
+        0x5e, 0x01, 0xa9
+    };
+    static const uint8_t not_cr[] = {
+        0x7e, 0x00, 0x42, 0x01, 0x01,
+        0x7c, 0x00, 0x01, 0x00,               /* NSAG information, known */
+        0x5c, 0x01, 0x00,                     /* unknown, not CR */
+        0x6f, 0x00,                           /* unknown, not CR */
+        0x5e, 0x01, 0xa9
+    };
+    struct ue_nas_event ev;
+
+    assert(ue_nas_decode_event(tlv, sizeof(tlv), &ev) == 0);
+    assert(ev.type == UE_NAS_EVENT_REGISTRATION_ACCEPT);
+    assert(ev.unknown_comprehension_required && ev.unknown_cr_iei == 0x0a);
+    assert(ev.has_t3512 && ev.t3512_seconds == 540);
+
+    assert(ue_nas_decode_event(tlve, sizeof(tlve), &ev) == 0);
+    assert(ev.unknown_comprehension_required && ev.unknown_cr_iei == 0x7e);
+    assert(ev.has_t3512 && ev.t3512_seconds == 540);
+
+    assert(ue_nas_decode_event(not_cr, sizeof(not_cr), &ev) == 0);
+    assert(!ev.unknown_comprehension_required);
+    assert(ev.has_t3512 && ev.t3512_seconds == 540);
+}
+
 int main(void)
 {
     test_suci_and_identity_response();
@@ -629,5 +757,10 @@ int main(void)
     test_reg_req_pdu_status_ie();
     test_reg_req_ul_data_status_ie();
     test_initial_nas_protected_with_container();
+    test_decode_dereg_request_rereg();
+    test_decode_dereg_request_no_rereg();
+    test_decode_auth_reject_and_mm_status();
+    test_encode_dereg_accept();
+    test_accept_comprehension_required_ie();
     return 0;
 }

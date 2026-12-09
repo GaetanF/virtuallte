@@ -319,6 +319,7 @@ static void engine_reset_rrc_tracking(struct ue_context *ctx)
     ctx->no_dl_warned = false;
     ctx->n1_connected = false;
     ctx->n1_secure_exchange = false;
+    ctx->auth_challenge_open = false;
     ctx->rrc_setup_unanswered = false;
 }
 
@@ -420,13 +421,17 @@ static void engine_clear_nas_identity_context(struct ue_context *ctx)
 
 /*
  * The actions 5GMM asked for (ue_mm_tick, ue_mm_on_*), in this order: the
- * N1 connection released, the NAS identity and security context deleted,
- * then the registration restarted, which MM has already set up and the
- * next steps carry out.
+ * PDU sessions released locally, the N1 connection released, the NAS
+ * identity and security context deleted, then the registration restarted,
+ * which MM has already set up and the next steps carry out.
  */
+static void engine_release_pdu_sessions_local(struct ue_context *ctx);
+
 static void engine_apply_mm_actions(struct ue_context *ctx, unsigned actions,
                                     uint64_t now_ms)
 {
+    if (actions & UE_MM_ACT_RELEASE_PDU_LOCAL_ALL)
+        engine_release_pdu_sessions_local(ctx);
     if (actions & UE_MM_ACT_LOCAL_RELEASE_N1)
         engine_local_release_n1(ctx, now_ms);
     if (actions & UE_MM_ACT_DELETE_NAS_IDENTITY) {
@@ -545,23 +550,10 @@ static void engine_clear_sm_runtime(struct ue_context *ctx)
     ctx->sm.disconnect_requested = false;
 }
 
-static void engine_forget_network_context(struct ue_context *ctx)
+/* The PDU sessions are gone on the network side: the host binding and the
+ * internal IMS session are dropped. */
+static void engine_drop_pdu_bindings(struct ue_context *ctx)
 {
-    if (!ctx)
-        return;
-    engine_reset_rrc_tracking(ctx);
-    engine_clear_nas_identity_context(ctx);
-    engine_clear_sm_runtime(ctx);
-    /* On failure (logged) the previous STI, also entropy-drawn, stays. */
-    (void)ue_ran_transport_refresh_sti(&ctx->ran);
-
-    /*
-     * The serving cell is the network's too: the next one heard is a first
-     * cell (block 1c). Radio off stops the transport, but the engine does
-     * not tick while off, so it never sees the cell go by serving_epoch.
-     */
-    ctx->ran_had_serving_cell = false;
-
     /*
      * Drop the host data binding: the network no longer has its PDU
      * session. Kept, ue_up_tick would resume it (SUSPENDED -> ACTIVE) on the
@@ -588,6 +580,49 @@ static void engine_forget_network_context(struct ue_context *ctx)
 }
 
 /*
+ * The PDU sessions are released locally, with no 5GSM signalling
+ * (§5.5.2.3.2): the bindings dropped and SM INACTIVE. The host's wish for
+ * data (data_wanted) stays, so its session is established again once the
+ * UE is registered; the IMS session is asked for again by IMS.
+ */
+static void engine_release_pdu_sessions_local(struct ue_context *ctx)
+{
+    engine_drop_pdu_bindings(ctx);
+    ue_sm_on_local_release(&ctx->sm);
+    LOG_INF(SM, "PDU sessions released locally");
+}
+
+/*
+ * The 5GSM back-off timers not related to congestion control stop on a
+ * network de-registration with re-registration required (24501.txt:9486,
+ * §6.2.12). The UE runs none of them yet: nothing to stop.
+ */
+static void ue_bo_on_nw_dereg_rereg(struct ue_context *ctx)
+{
+    (void)ctx;
+}
+
+static void engine_forget_network_context(struct ue_context *ctx)
+{
+    if (!ctx)
+        return;
+    engine_reset_rrc_tracking(ctx);
+    engine_clear_nas_identity_context(ctx);
+    engine_clear_sm_runtime(ctx);
+    /* On failure (logged) the previous STI, also entropy-drawn, stays. */
+    (void)ue_ran_transport_refresh_sti(&ctx->ran);
+
+    /*
+     * The serving cell is the network's too: the next one heard is a first
+     * cell (block 1c). Radio off stops the transport, but the engine does
+     * not tick while off, so it never sees the cell go by serving_epoch.
+     */
+    ctx->ran_had_serving_cell = false;
+
+    engine_drop_pdu_bindings(ctx);
+}
+
+/*
  * The TAI list is valid only while the UE is registered: it is deleted
  * when the UE is deregistered from the 5GS (TS 24.501 §5.3.4 f), whatever
  * took it there. An RRC release leaves MM registered, and the list with it.
@@ -603,6 +638,9 @@ static void engine_drop_tai_list_unless_registered(struct ue_context *ctx)
 static void engine_process_nas_event(struct ue_context *ctx,
                                      const struct ue_nas_event *event,
                                      uint64_t now_ms, bool integrity_ok);
+
+/* T3516 (TS 24.501 table 10.2.1): 30 s from the 5G AKA challenge. */
+#define ENGINE_T3516_MS 30000u
 
 static int verify_smc_new_context_mac(struct ue_context *ctx,
                                       const struct ue_nas_security_ctx *base_ctx,
@@ -864,6 +902,19 @@ static void engine_process_nas_event(struct ue_context *ctx,
         event->type == UE_NAS_EVENT_IDENTITY_REQUEST)
         ue_mm_on_network_common_procedure(&ctx->mm);
 
+    /* Authentication under way (T3516, T3520 of §5.4.1.3.5 item 2): opened
+     * by the challenge, ended by the messages that stop T3516 (table
+     * 10.2.1) and by an Authentication Reject. */
+    if (event->type == UE_NAS_EVENT_AUTHENTICATION_REQUEST) {
+        ctx->auth_challenge_open = true;
+        ctx->auth_challenge_ms = now_ms;
+    } else if (event->type == UE_NAS_EVENT_SECURITY_MODE_COMMAND ||
+               (event->type == UE_NAS_EVENT_REGISTRATION_ACCEPT &&
+                !event->unknown_comprehension_required) ||
+               event->type == UE_NAS_EVENT_REGISTRATION_REJECT) {
+        ctx->auth_challenge_open = false;
+    }
+
     /* A DL NAS TRANSPORT, whatever it carries, stops T3346 (§5.4.5.3.3). */
     if (event->dl_nas_transport)
         engine_apply_mm_actions(ctx, ue_mm_on_dl_nas_transport(&ctx->mm),
@@ -871,6 +922,26 @@ static void engine_process_nas_event(struct ue_context *ctx,
 
     switch (event->type) {
     case UE_NAS_EVENT_REGISTRATION_ACCEPT:
+        /*
+         * An IE unknown in the message and encoded as "comprehension
+         * required" (TS 24.007 §11.2.5): §7.5.1 has the UE return a 5GMM
+         * STATUS #96 "invalid mandatory information". The Accept is a
+         * message in error and is not treated (as TS 24.008 §8.5 says it,
+         * "ignore the message except [...] return a status message"): the
+         * request still waits for its answer under T3510.
+         */
+        if (event->unknown_comprehension_required) {
+            uint8_t sbuf[8];
+            int slen = ue_nas_encode_mm_status(
+                sbuf, sizeof(sbuf), NAS_5GMM_CAUSE_INVALID_MANDATORY_INFO);
+
+            LOG_WRN(MM, "Registration Accept with unknown comprehension "
+                    "required IE 0x%02x: not treated, 5GMM STATUS #96 sent",
+                    (unsigned)event->unknown_cr_iei);
+            if (slen > 0)
+                engine_send_nas_uplink(ctx, sbuf, slen, false);
+            break;
+        }
         /*
          * Real registration accepted by the network. Drive MM to
          * REGISTERED_HOME. If the Accept carried a 5G-GUTI, store it (for reuse
@@ -1471,6 +1542,92 @@ static void engine_process_nas_event(struct ue_context *ctx,
         }
         break;
     }
+
+    case UE_NAS_EVENT_DEREGISTRATION_REQUEST_NW: {
+        /*
+         * Network-initiated de-registration (§5.5.2.3). Not one of the
+         * messages §4.4.4.2 lets the UE process without integrity
+         * protection (24501.txt:1100-1108), before or after secure exchange
+         * (1111): one that did not pass the integrity check is discarded.
+         */
+        struct ue_mm_nw_dereg d = {
+            .reregistration_required = event->dereg_reregistration_required,
+            .has_cause = event->has_mm_cause,
+            .cause = event->mm_cause,
+            .has_t3346 = event->has_t3346,
+            .t3346_ms = event->t3346_ms,
+        };
+        uint8_t abuf[8];
+        int alen;
+        unsigned actions = UE_MM_ACT_NONE;
+
+        LOG_INF(MM, "Deregistration Request received: re-registration %s, "
+                "access type %u", d.reregistration_required ?
+                "required" : "not required", (unsigned)event->dereg_access);
+        if (!integrity_ok) {
+            LOG_WRN(NAS, "Deregistration Request not integrity protected: "
+                    "discarded");
+            break;
+        }
+        /* Access type 10, non-3GPP access only: the UE is registered over
+         * 3GPP access only; it answers and keeps its state. */
+        if (event->dereg_access != 2) {
+            actions = ue_mm_on_nw_deregistration(&ctx->mm, &d, now_ms);
+            ctx->waiting_core_response = false;
+            if (d.reregistration_required)
+                ue_bo_on_nw_dereg_rereg(ctx);
+        }
+        /* The Accept leaves under the security context before any row
+         * deletes it. */
+        alen = ue_nas_encode_deregistration_accept_nw(abuf, sizeof(abuf));
+        if (alen > 0) {
+            LOG_INF(NAS, "Deregistration Accept sent");
+            engine_send_nas_uplink(ctx, abuf, alen, false);
+        }
+        if (event->dereg_access != 2 && !d.reregistration_required &&
+            d.has_cause)
+            engine_store_forbidden(ctx, d.cause, UE_MM_REJ_DEREG, true);
+        engine_apply_mm_actions(ctx, actions, now_ms);
+        break;
+    }
+
+    case UE_NAS_EVENT_AUTHENTICATION_REJECT: {
+        /*
+         * §5.4.1.3.5. Integrity checked: item 1. Not integrity protected:
+         * §4.4.4.2 d processes it only before secure exchange is
+         * established (24501.txt:1104, 1111), and item 2 only while
+         * authentication is under way (T3516 or T3520 running); outside
+         * both items it is discarded.
+         */
+        bool under_way = ctx->auth_challenge_open &&
+                         now_ms - ctx->auth_challenge_ms < ENGINE_T3516_MS;
+
+        LOG_WRN(MM, "Authentication Reject received%s",
+                integrity_ok ? " (integrity protected)" : "");
+        if (engine_plain_message_discarded(ctx, integrity_ok,
+                                           "Authentication Reject"))
+            break;
+        if (!integrity_ok && !under_way) {
+            LOG_WRN(NAS, "Authentication Reject not integrity protected "
+                    "with no authentication under way: discarded");
+            break;
+        }
+        ctx->auth_challenge_open = false;
+        ctx->waiting_core_response = false;
+        engine_apply_mm_actions(
+            ctx, ue_mm_on_authentication_reject(&ctx->mm, integrity_ok,
+                                                now_ms),
+            now_ms);
+        break;
+    }
+
+    case UE_NAS_EVENT_MM_STATUS:
+        /* A 5GMM STATUS reports an error at the network (§8.2.29): logged,
+         * nothing changes. It does not stop T3540 (24501.txt:3672). */
+        LOG_WRN(MM, "5GMM STATUS received: cause #%u%s",
+                (unsigned)event->mm_cause,
+                integrity_ok ? "" : " (not integrity protected)");
+        break;
 
     case UE_NAS_EVENT_UNKNOWN:
     case UE_NAS_EVENT_DL_NAS_TRANSPORT:
