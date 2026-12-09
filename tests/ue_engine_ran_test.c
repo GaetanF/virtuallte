@@ -6734,6 +6734,143 @@ static void test_reject22_on_update_keeps_sessions(void)
     printf("  a reject #22 on an update keeps both sessions ok\n");
 }
 
+/*
+ * The PDU session status IE of an Accept that ends a registration update
+ * (TS 24.501 §5.5.1.3.4, 24501.txt:8541-8542): "the UE shall perform a
+ * local release of all those PDU sessions [...] which are not in 5GSM state
+ * PDU SESSION INACTIVE or PDU SESSION ACTIVE PENDING on the UE side, but
+ * are indicated by the AMF as being in 5GSM state PDU SESSION INACTIVE".
+ * Bit n of the field is PSI n (§9.11.3.44: octet 3 bit 1 = PSI 0, spare;
+ * octet 4 bit 8 = PSI 15). The rig's host session is on PSI 1, IMS on PSI 2.
+ */
+static void update_accept_with_status(struct engine_rig *r, struct rig_sec *s,
+                                      bool has_status, uint16_t status)
+{
+    uint8_t b[64];
+    struct nb_accept a;
+    int before = r->ul_nas, n;
+
+    assert(ue_engine_request_mobility_update(&r->e) == 0);
+    (void)rig_settle(r);
+    assert(rig_wait_ul(r, before, 3000));
+    memset(&a, 0, sizeof(a));
+    a.has_pdu_status = has_status;
+    a.pdu_status = status;
+    n = nb_registration_accept(b, sizeof(b), &a);
+    assert(n > 0);
+    send_protected_settle(r, s, b, (size_t)n);
+    (void)rig_settle(r);
+}
+
+static void test_accept_pdu_status_releases_inactive(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint32_t ims0, host0;
+    uint8_t ims_psi;
+
+    rig_init(&r, "208010123456789");
+    ims_psi = rig_both_sessions_up(&r, &s);
+    assert(r.e.ctx.up.host_psi == 1 && ims_psi == 2);
+    ims0 = ue_engine_snapshot(&r.e)->ims_session_gen;
+    host0 = ue_engine_snapshot(&r.e)->host_session_gen;
+    r.e.ctx.data_wanted = false;    /* the host's session is not asked again */
+
+    update_accept_with_status(&r, &s, true, 0x0004);   /* PSI 2 only */
+    printf("  accept status 0x0004: host has_session=%d reason=%u gen %u -> "
+           "%u; ims active=%d gen %u -> %u\n", (int)r.e.ctx.up.has_session,
+           (unsigned)ue_engine_snapshot(&r.e)->host_release_reason,
+           (unsigned)host0, (unsigned)ue_engine_snapshot(&r.e)->host_session_gen,
+           (int)r.e.ctx.ims_pdu_active, (unsigned)ims0,
+           (unsigned)ue_engine_snapshot(&r.e)->ims_session_gen);
+    assert(!r.e.ctx.up.has_session);
+    assert(ue_engine_snapshot(&r.e)->host_release_reason == UE_DROP_PDU_STATUS);
+    assert(ue_engine_snapshot(&r.e)->host_session_gen == host0 + 1);
+    assert(r.e.ctx.ims_pdu_active && r.e.ctx.up.sessions[ims_psi].used);
+    assert(ue_engine_snapshot(&r.e)->ims_session_gen == ims0);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  an update Accept releases the sessions it reports inactive ok\n");
+}
+
+static void test_accept_without_pdu_status_keeps_all(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint32_t ims0, host0;
+
+    rig_init(&r, "208010123456789");
+    (void)rig_both_sessions_up(&r, &s);
+    ims0 = ue_engine_snapshot(&r.e)->ims_session_gen;
+    host0 = ue_engine_snapshot(&r.e)->host_session_gen;
+
+    update_accept_with_status(&r, &s, false, 0);
+    assert(r.e.ctx.up.has_session && r.e.ctx.ims_pdu_active);
+    assert(ue_engine_snapshot(&r.e)->host_session_gen == host0);
+    assert(ue_engine_snapshot(&r.e)->ims_session_gen == ims0);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  an update Accept without the status IE keeps both sessions ok\n");
+}
+
+static void test_accept_all_inactive_drops_both(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint32_t ims0, host0;
+
+    rig_init(&r, "208010123456789");
+    (void)rig_both_sessions_up(&r, &s);
+    r.e.ctx.data_wanted = false;
+    ims0 = ue_engine_snapshot(&r.e)->ims_session_gen;
+    host0 = ue_engine_snapshot(&r.e)->host_session_gen;
+
+    update_accept_with_status(&r, &s, true, 0x0000);
+    assert(!r.e.ctx.up.has_session && !r.e.ctx.ims_pdu_active);
+    assert(ue_engine_snapshot(&r.e)->host_session_gen == host0 + 1);
+    assert(ue_engine_snapshot(&r.e)->ims_session_gen == ims0 + 1);
+    assert(ue_engine_snapshot(&r.e)->host_release_reason == UE_DROP_PDU_STATUS);
+    assert(ue_engine_snapshot(&r.e)->ims_release_reason == UE_DROP_PDU_STATUS);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  an update Accept reporting nothing active drops both ok\n");
+}
+
+/* A session whose request is out (ACTIVE PENDING) is not released by a
+ * status that does not list it yet: the clause names only the sessions
+ * neither INACTIVE nor ACTIVE PENDING. */
+static void test_accept_pdu_status_spares_establishing_ims(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint8_t plain[256], psi, pti;
+    uint32_t ims0;
+    int before, n;
+
+    rig_init(&r, "208010123456789");
+    (void)rig_host_session_up(&r, &s);
+    before = r.ul_nas;
+    assert(ue_engine_request_ims_pdu(&r.e) == 0);
+    (void)rig_settle(&r);
+    assert(rig_wait_ul(&r, before, 3000));
+    n = rig_unprotect_ul(&r, &s, plain, sizeof(plain));
+    assert(n > 0 && ul_sm_type(plain, n, &psi, &pti) == SM_MT_EST_REQUEST);
+    assert(r.e.ctx.ims_pdu_establishing && !r.e.ctx.ims_pdu_active);
+    ims0 = ue_engine_snapshot(&r.e)->ims_session_gen;
+
+    update_accept_with_status(&r, &s, true, 0x0002);   /* PSI 1 only */
+    assert(r.e.ctx.up.has_session);
+    assert(r.e.ctx.ims_pdu_establishing);
+    assert(ue_engine_snapshot(&r.e)->ims_session_gen == ims0);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  an update Accept leaves a session being established ok\n");
+}
+
 int main(void)
 {
     printf("ue_engine_ran_test\n");
@@ -6854,6 +6991,10 @@ int main(void)
     test_red_only_t3540_expiry_releases_and_updates();
     test_red_release_not_required_updates_on_connection();
     test_red_t3540_stopped_by_user_plane();
+    test_accept_pdu_status_releases_inactive();
+    test_accept_without_pdu_status_keeps_all();
+    test_accept_all_inactive_drops_both();
+    test_accept_pdu_status_spares_establishing_ims();
     printf("ue_engine_ran_test: all passed\n");
     return 0;
 }

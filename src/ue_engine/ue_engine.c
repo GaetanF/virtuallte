@@ -777,6 +777,37 @@ static void engine_drop_session(struct ue_context *ctx,
 }
 
 /*
+ * The PDU session status of a Registration Accept that ends a registration
+ * update (§5.5.1.3.4, 24501.txt:8541-8542): a session the UE holds, neither
+ * INACTIVE nor ACTIVE PENDING, whose bit is 0 in nw_status (bit n = PSI n,
+ * §9.11.3.44) is released locally, with no 5GSM signalling. A session whose
+ * establishment request is out (ACTIVE PENDING) is left to its own
+ * procedure. The host's PSI is the one its user plane is bound on.
+ */
+static void engine_reconcile_pdu_status(struct ue_context *ctx,
+                                        uint16_t nw_status,
+                                        enum ue_drop_reason why)
+{
+    bool host_held = ctx->up.has_session || ctx->sm.state == UE_SM_ACTIVE ||
+                     ctx->sm.state == UE_SM_RELEASING;
+    int host_psi = ctx->up.has_session ? ctx->up.host_psi
+                                       : (int)ctx->sm.session_id;
+
+    if (host_held && host_psi >= 1 && host_psi <= 15 &&
+        !(nw_status & (1u << host_psi))) {
+        LOG_INF(SM, "PDU session %d reported inactive by the network: "
+                "released locally", host_psi);
+        engine_drop_session(ctx, UE_SESS_INTERNET, why, 0);
+    }
+    if (ctx->ims_pdu_active && ctx->ims_psi >= 1 && ctx->ims_psi <= 15 &&
+        !(nw_status & (1u << ctx->ims_psi))) {
+        LOG_INF(SM, "PDU session %u reported inactive by the network: "
+                "released locally", (unsigned)ctx->ims_psi);
+        engine_drop_session(ctx, UE_SESS_IMS, why, 0);
+    }
+}
+
+/*
  * The PDU sessions are released locally, with no 5GSM signalling
  * (§5.5.2.3.2): both sessions end. The host's wish for data (data_wanted)
  * stays, so its session is established again once the UE is registered;
@@ -1325,6 +1356,13 @@ static void engine_process_nas_event(struct ue_context *ctx,
             ctx->tai_list_valid = false;
             ctx->tai_list_len = 0;
         }
+
+        /* Only the Accept of a mobility or periodic update synchronises
+         * the PDU session status (§5.5.1.3.4); the one of an initial
+         * registration (§5.5.1.2.4) does not. */
+        if (event->has_pdu_status && mm_before == UE_MM_REGISTERED_HOME)
+            engine_reconcile_pdu_status(ctx, event->pdu_status,
+                                        UE_DROP_PDU_STATUS);
         break;
 
     case UE_NAS_EVENT_REGISTRATION_REJECT: {
