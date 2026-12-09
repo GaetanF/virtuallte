@@ -53,6 +53,10 @@
  *     it arrived integrity protected, else the default range; RRCRelease
  *     stops T3540; T3346 runs on through radio off. An initial #9 with no
  *     RRCRelease (abnormal, counted) is released by T3540 and retried.
+ *   - an initial registration rejected with an abnormal cause (#111) and no
+ *     RRCRelease is retried at T3511's expiry on the open connection
+ *     (plain as first sent, or protected after security mode control);
+ *     T3510 then ends it with a local release.
  */
 #define LOOPBACK_GNB_ENGINE_RIG
 #include "loopback_gnb.h"
@@ -1810,11 +1814,10 @@ static void repro_reject9_while_registered(void)
     assert(ue_nas_timer_running(&r.e.ctx.mm.timers.t3540));
     rig_advance(&r, 10000);              /* T3511 and T3540: the retry */
     setups_wanted = before + 1;
-    if (rig_pump(&r, 3000, setups_reached)) {
-        n = rig_unprotect_ul_pdu(&s, r.last_setup_nas, r.last_setup_nas_len,
-                                 plain, sizeof(plain));
-        id2 = reg_request_identity_type(plain, n);
-    }
+    assert(rig_pump(&r, 3000, setups_reached));
+    n = rig_unprotect_ul_pdu(&s, r.last_setup_nas, r.last_setup_nas_len,
+                             plain, sizeof(plain));
+    id2 = reg_request_identity_type(plain, n);
     printf("  after Reject #9: mm.state=%d requested=%d attempts=%u "
            "guti_len=%zu (was %zu) reg_ngksi_valid=%d nas_sec.active=%d "
            "retry identity type %d, setups %d\n", (int)r.e.ctx.mm.state,
@@ -2609,6 +2612,118 @@ static void test_t3346_through_radio_off(void)
     printf("  T3346 runs on through radio off ok\n");
 }
 
+static bool abnormal_reject_counted(struct engine_rig *r)
+{
+    return r->e.ctx.mm.attempt_counter == 1 &&
+           ue_nas_timer_running(&r->e.ctx.mm.timers.t3511) &&
+           r->e.ctx.mm.state == UE_MM_DEREGISTERED;
+}
+
+static bool t3510_failed_released(struct engine_rig *r)
+{
+    return r->e.ctx.mm.attempt_counter == 2 &&
+           r->e.ctx.rrc_state == UE_RRC_IDLE && !r->e.ctx.n1_connected;
+}
+
+/*
+ * An initial registration rejected #111 (abnormal, §5.5.1.2.7 d,
+ * 24501.txt:7745) and the network never releases the connection: no
+ * T3540 (3597). At T3511's expiry the initial registration restarts
+ * (7787) on the open N1 connection, in an ULInformationTransfer, with no
+ * new RRCSetupRequest; T3510 supervises it. Unanswered, T3510's expiry
+ * aborts it, releases N1 locally (7738) and counts attempt 2; the next
+ * attempt rides a fresh RRC setup. protect: the Reject came after security
+ * mode control, so the retry is the complete request, protected (SHT 2)
+ * like every message on the connection; otherwise it is the plain request
+ * the RRCSetupComplete carried (§4.4.6 a).
+ */
+static void run_abnormal_initial_reject_on_open_connection(bool protect)
+{
+    static const uint8_t rej111[] = { 0x7e, 0x00, 0x44, 0x6f };   /* §8.2.9 */
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint8_t first[256], plain[256];
+    int first_len, before, n;
+    uint64_t t3511, t3510;
+
+    rig_init(&r, "208010123456789");
+    r.answer_hb = true;
+    r.answer_setup = true;
+    if (protect) {
+        assert(rig_establish_security(&r, &s, UE_NIA2, UE_NEA2));
+        rig_send_protected_dl(&r, &s, 0, rej111, sizeof(rej111));
+    } else {
+        reject_cause = 0x6f;
+        r.on_setup_complete = send_reject;
+        assert(ue_engine_set_radio(&r.e, true) == 0);
+    }
+    assert(rig_pump(&r, 5000, abnormal_reject_counted));
+    r.on_setup_complete = NULL;
+    first_len = r.last_setup_nas_len;
+    memcpy(first, r.last_setup_nas, (size_t)first_len);
+    t3511 = r.e.ctx.mm.timers.t3511.expires_ms;
+    printf("  initial reject #111 (%s), no release: rrc=%d n1=%d t3511=%llu "
+           "t3540=%d\n", protect ? "protected" : "plain",
+           (int)r.e.ctx.rrc_state, (int)r.e.ctx.n1_connected,
+           (unsigned long long)t3511,
+           (int)ue_nas_timer_running(&r.e.ctx.mm.timers.t3540));
+    assert(r.e.ctx.rrc_state == UE_RRC_CONNECTED && r.e.ctx.n1_connected);
+    assert(!ue_nas_timer_running(&r.e.ctx.mm.timers.t3540));
+
+    /* T3511: the retry on the same connection. */
+    before = r.ul_nas;
+    (void)rig_run_until(&r, t3511 - rig_now(&r), 1000, NULL);
+    assert(rig_wait_ul(&r, before, 3000));
+    printf("  T3511 expiry: setup_requests=%d ul_nas=%d (was %d) sht=0x%02x "
+           "t3510=%d waiting=%d mm=%d\n", r.setup_requests, r.ul_nas, before,
+           r.last_ul_nas[1],
+           (int)ue_nas_timer_running(&r.e.ctx.mm.timers.t3510),
+           (int)r.e.ctx.waiting_core_response, (int)r.e.ctx.mm.state);
+    assert(r.setup_requests == 1 && r.setup_completes == 1);
+    assert(r.e.ctx.rrc_state == UE_RRC_CONNECTED && r.e.ctx.n1_connected);
+    assert(ue_nas_timer_running(&r.e.ctx.mm.timers.t3510));
+    assert(r.e.ctx.waiting_core_response);
+    assert(r.e.ctx.mm.state == UE_MM_REGISTERING);
+    if (protect) {
+        assert(r.last_ul_nas[1] == NAS_RIG_SHT_INT_CIPH);
+        n = rig_unprotect_ul(&r, &s, plain, sizeof(plain));
+        /* 7e 00 41, type 001 initial (§9.11.3.7), the complete message. */
+        assert(n > 4 && plain[2] == 0x41 && (plain[3] & 0x07) == 1);
+    } else {
+        assert(r.last_ul_nas_len == first_len);
+        assert(memcmp(r.last_ul_nas, first, (size_t)first_len) == 0);
+        assert(r.last_ul_nas[1] == 0x00 && r.last_ul_nas[2] == 0x41 &&
+               (r.last_ul_nas[3] & 0x07) == 1);
+    }
+
+    /* No answer: T3510 ends it, N1 released locally, attempt 2. */
+    t3510 = r.e.ctx.mm.timers.t3510.expires_ms;
+    assert(rig_run_until(&r, t3510 - rig_now(&r) + 1000, 500,
+                         t3510_failed_released));
+    assert(rig_now(&r) >= t3510);
+    assert(ue_nas_timer_running(&r.e.ctx.mm.timers.t3511));
+
+    /* T3511 again: a fresh RRC setup this time. */
+    t3511 = r.e.ctx.mm.timers.t3511.expires_ms;
+    (void)rig_run_until(&r, t3511 - rig_now(&r), 1000, NULL);
+    setups_wanted = r.setup_completes + 1;
+    assert(rig_pump(&r, 5000, setups_reached));
+    printf("  after T3510 and T3511: setup_requests=%d counter=%u\n",
+           r.setup_requests, (unsigned)r.e.ctx.mm.attempt_counter);
+    assert(r.setup_requests == 2);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+}
+
+static void test_abnormal_initial_reject_retried_on_open_connection(void)
+{
+    run_abnormal_initial_reject_on_open_connection(false);
+    run_abnormal_initial_reject_on_open_connection(true);
+    printf("  an abnormal initial reject with no release: the retry goes on "
+           "the open connection, T3510 ends it ok\n");
+}
+
 /*
  * A registered UE (NIA2) whose mobility update is rejected #22 with T3346
  * 60 s. Integrity protected as it arrived, the Reject's value is used
@@ -2891,6 +3006,7 @@ int main(void)
     test_reject22_integrity_as_received();
     test_initial_reject9_without_release_t3540_then_retry();
     test_t3346_through_radio_off();
+    test_abnormal_initial_reject_retried_on_open_connection();
     printf("ue_engine_ran_test: all passed\n");
     return 0;
 }

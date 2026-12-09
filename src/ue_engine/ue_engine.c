@@ -1800,26 +1800,40 @@ static int engine_real_tick(struct ue_context *ctx, uint64_t now_ms)
     }
 
     /*
-     * 5b-bis. Mobility / periodic registration update while already
-     * RRC-connected: send the Registration Request directly in an
-     * ULInformationTransfer (protected) instead of via RRCSetupComplete.
-     * Initial registration (pending_reg_type == INITIAL) keeps using the
-     * RRCSetupComplete path above.
+     * 5b-bis. A registration while the N1 connection is up: the Registration
+     * Request goes in an ULInformationTransfer on that connection, not via
+     * an RRCSetupComplete, and T3510 supervises it; on its expiry N1 is
+     * released locally (§5.5.1.2.7 c, §5.5.1.3.7 c). That is a mobility or
+     * periodic update, or an initial registration restarted on T3511's
+     * expiry (§5.5.1.2.7) after a Reject the network did not follow with a
+     * release.
+     *
+     * With the 5G NAS security context in use the complete message is
+     * sent, protected like every message on the connection; a later
+     * Security Mode Complete carries the request as it then stands. With
+     * none, an initial registration is the plain message with its cleartext
+     * IEs (§4.4.6 a), the one an RRCSetupComplete would carry, and the
+     * Security Mode Complete that follows carries that same request.
      */
     if (ue_mm_registration_active(&ctx->mm) &&
         ctx->mm.register_requested &&
         ctx->rrc_state == UE_RRC_CONNECTED && ctx->n1_connected &&
-        ctx->mm.pending_reg_type != UE_MM_REG_INITIAL &&
         !ctx->waiting_core_response) {
         uint8_t reg_buf[256];
-        int reg_len = engine_encode_registration_request(
-            ctx, reg_buf, sizeof(reg_buf),
-            0 /* protected mobility/periodic request */);
-        if (reg_len > 0) {
-            /* Not an initial message: a later Security Mode Complete
-             * carries the request as it then stands. */
+        bool initial = ctx->mm.pending_reg_type == UE_MM_REG_INITIAL;
+        int reg_len;
+
+        if (initial && !ctx->nas_sec.active) {
+            reg_len = engine_build_initial_registration(ctx, reg_buf,
+                                                        sizeof(reg_buf));
+        } else {
+            reg_len = engine_encode_registration_request(
+                ctx, reg_buf, sizeof(reg_buf), 0);
             ctx->initial_reg_valid = false;
+        }
+        if (reg_len > 0) {
             LOG_INF(MM, "sending %s Registration Request (type=%u) via ULInformationTransfer",
+                    initial ? "initial" :
                     ctx->mm.pending_reg_trigger == UE_MM_REG_TRIGGER_PERIODIC_UPDATE
                         ? "periodic" : "mobility",
                     engine_reg_type(&ctx->mm));
