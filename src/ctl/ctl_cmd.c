@@ -1,6 +1,7 @@
 #include "ctl_cmd.h"
 
 #include <errno.h>
+#include <inttypes.h>
 #include <stdarg.h>
 #include <stdbool.h>
 #include <stdio.h>
@@ -276,7 +277,7 @@ static void jw_kuint(struct jw *w, const char *k, uint32_t v)
 static void jw_ku64(struct jw *w, const char *k, uint64_t v)
 {
     jw_key(w, k);
-    jw_fmt(w, "%llu", (unsigned long long)v);
+    jw_fmt(w, "%" PRIu64, v);
 }
 
 /* ---- replies ------------------------------------------------------------- */

@@ -178,19 +178,20 @@ WAKE_KEYS = ("loops", "by_event", "by_deadline", "by_backstop",
 
 def stats_sample(ctls):
     """The `stats` of every instance (requests sent to all before any
-    reply is read), stamped when the replies are in."""
+    reply is read), each stamped when its own reply is in: the counters
+    were read just before, so that is the closest the bench has to when."""
     if not ctls:
         return None
     rids = [c.send("stats") for c in ctls]
     out = []
     for c, rid in zip(ctls, rids):
         r = c.recv(rid)
+        t = time.monotonic()
         if not r.get("ok"):
             raise RuntimeError("stats: %s" % r)
-        out.append(r["result"])
-    t = time.monotonic()
-    for res in out:
+        res = dict(r["result"])
         res["t"] = t
+        out.append(res)
     return out
 
 
