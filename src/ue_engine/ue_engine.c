@@ -760,8 +760,9 @@ static void engine_drop_ims_session(struct ue_context *ctx,
  * The one way a PDU session ends, whatever ended it: its user plane
  * unbound, its state INACTIVE, the end counted with why and the 5GSM cause
  * (0 = none) in the snapshot. Idempotent: an INACTIVE session is not
- * counted again. The user plane seen active (up_active_seen) follows the
- * binding, so a session set up again is told to 5GMM as new.
+ * counted again. The user plane seen active (up_active_seen) is cleared
+ * once no session keeps it active, so a session set up again is told to
+ * 5GMM as new; a rise not yet seen by the tick is left for it.
  */
 static void engine_drop_session(struct ue_context *ctx,
                                 enum ue_session_kind k,
@@ -771,7 +772,8 @@ static void engine_drop_session(struct ue_context *ctx,
         engine_drop_ims_session(ctx, why, sm_cause);
     else
         engine_drop_host_session(ctx, why, sm_cause);
-    ctx->up_active_seen = ctx->up.state == UE_UP_ACTIVE;
+    if (ctx->up.state != UE_UP_ACTIVE)
+        ctx->up_active_seen = false;
 }
 
 /*
