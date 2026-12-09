@@ -2152,8 +2152,14 @@ static void test_radio_off_twice_second_is_a_no_op(void)
     printf("  radio off twice: the second changes nothing ok\n");
 }
 
+static bool sm_not_active(struct engine_rig *r)
+{
+    return r->e.ctx.sm.state != UE_SM_ACTIVE;
+}
+
 /*
- * The RAN lost with a session believed active (forced: SM ACTIVE with MM
+ * The RAN lost for real (the gNB stops acknowledging heartbeats and the
+ * cell expires) with a session believed active (forced: SM ACTIVE with MM
  * DEREGISTERED, which the rig cannot reach otherwise), then the cell
  * back: no RRC setup.
  */
@@ -2168,9 +2174,13 @@ static void test_forbidden_plmn_ran_loss_then_cell(void)
     regs = r.reg_requests;
     setups = r.setup_requests;
     r.e.ctx.sm.state = UE_SM_ACTIVE;
-    atomic_store(&r.e.ctx.ran.state, UE_RAN_TRANSPORT_LOST);
-    assert(ue_engine_tick(&r.e, rig_now(&r)) == 0);
-    assert(r.e.ctx.sm.state != UE_SM_ACTIVE);    /* the loss was handled */
+    /* A real loss: the gNB stops acknowledging heartbeats, the cell expires. */
+    r.answer_hb = false;
+    assert(rig_pump(&r, 2000 + r.e.ctx.ran.heartbeat_interval_ms + 1000,
+                    ran_lost));
+    assert(rig_pump(&r, 2000, sm_not_active));   /* the loss was handled */
+    assert(ran_lost(&r));
+    r.answer_hb = true;                          /* the cell comes back */
     assert(r.e.ctx.mm.state == UE_MM_DEREGISTERED &&
            r.e.ctx.mm.procedure == UE_MM_PROC_IDLE &&
            !r.e.ctx.mm.register_requested);
