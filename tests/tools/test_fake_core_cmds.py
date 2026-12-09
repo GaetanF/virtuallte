@@ -20,7 +20,7 @@ FAKE_CORE = os.path.join(HERE, "..", "..", "tools", "bench", "fake_core")
 class Core:
     """A fake_core with a command FIFO in a private temp dir."""
 
-    def __init__(self):
+    def __init__(self, args=()):
         self.tmp = short_tmpdir()
         self.fifo = os.path.join(self.tmp, "cmd")
         self.log_path = os.path.join(self.tmp, "log")
@@ -33,7 +33,7 @@ class Core:
         with open(self.log_path, "wb") as log:
             self.proc = subprocess.Popen(
                 [FAKE_CORE, "-q", "-p", str(self.port),
-                 "--cmd-fifo", self.fifo],
+                 "--cmd-fifo", self.fifo] + list(args),
                 stdout=subprocess.PIPE, stderr=log)
         self.wait_fifo()
 
@@ -124,6 +124,88 @@ class CryptoTest(unittest.TestCase):
         self.assertEqual(ck.hex(), "b40ba9a3c58b2a05bbf0d987b21bf8cb")
         self.assertEqual(ik.hex(), "f769bcd751044604127672711c6d3441")
         self.assertEqual(ak.hex(), "aa689c648370")
+        # f1* and f5* (MAC-S, AK*), as the C Milenage gives them.
+        self.assertEqual(
+            fake_ue.milenage_f1star(k, opc, rand, sqn, amf).hex(),
+            "01cfaf9ec4e871e9")
+        self.assertEqual(fake_ue.milenage_f5star(k, opc, rand).hex(),
+                         "451e8beca43b")
+
+
+class AuthTest(unittest.TestCase):
+    """5G-AKA: one SEQ counter per subscriber (SQN = SEQ || IND, IND 0), a
+    fresh RAND per challenge, resynchronisation on an AUTS."""
+
+    def core(self, *args):
+        core = Core(args)
+        self.addCleanup(core.close)
+        return core
+
+    def test_seq_per_subscriber_across_ue_records(self):
+        core = self.core()
+        self.assertEqual(fake_ue.seq_ind(core.ue().register()), (1, 0))
+        # The same subscriber from another address: another UE record,
+        # the same counter.
+        self.assertEqual(fake_ue.seq_ind(core.ue().register()), (2, 0))
+        # Another subscriber has its own.
+        self.assertEqual(
+            fake_ue.seq_ind(core.ue("208010123456790").register()), (1, 0))
+        # `forget` drops the keys, not the counter.
+        ue = core.ue()
+        ue.register()                                   # SEQ 3
+        self.assertEqual(core.cmd("forget"), "ok forget 4 ue")
+        ue.rrc_setup(fake_ue.Ue.REG_REQUEST_GUTI)
+        ue.recv_nas()                                   # Identity Request
+        ue.send_nas(fake_ue.Ue.identity_response())
+        rand, sqn = ue.challenge()
+        self.assertEqual(fake_ue.seq_ind(sqn), (4, 0))
+
+    def test_rand_differs_per_challenge(self):
+        ue = self.core().ue()
+        ue.rrc_setup(fake_ue.Ue.reg_request())
+        first, _ = ue.challenge()
+        ue.rrc_setup(fake_ue.Ue.reg_request())
+        second, _ = ue.challenge()
+        self.assertNotEqual(first, second)
+
+    def test_initial_seq_option(self):
+        core = self.core("--initial-seq", "1000")
+        self.assertEqual(fake_ue.seq_ind(core.ue().register()), (1000, 0))
+        for bad in ("0", "8796093022208", "x"):
+            r = subprocess.run([FAKE_CORE, "-q", "-p", "0", "--initial-seq",
+                                bad], capture_output=True, timeout=10)
+            self.assertEqual(r.returncode, 2, bad)
+            self.assertIn(b"--initial-seq", r.stderr)
+
+    def test_auts_resyncs_and_registers(self):
+        core = self.core()
+        ue = core.ue()
+        ue.rrc_setup(fake_ue.Ue.reg_request())
+        rand, sqn = ue.challenge()
+        self.assertEqual(fake_ue.seq_ind(sqn), (1, 0))
+        # The USIM is at SEQ 100 (IND 3).
+        ue.synch_failure(rand, (100 << 5 | 3).to_bytes(6, "big"))
+        rand2, sqn2 = ue.challenge()
+        self.assertEqual(fake_ue.seq_ind(sqn2), (101, 0))
+        self.assertNotEqual(rand2, rand)
+        ue.answer(rand2)
+        self.assertEqual(fake_ue.plain_nas(ue.recv_nas())[2], 0x42)
+        log = core.log()
+        for secret in (fake_ue.K, fake_ue.OPC, rand, rand2):
+            self.assertNotIn(secret.hex(), log)
+
+    def test_bad_mac_s_rejected(self):
+        core = self.core()
+        ue = core.ue()
+        ue.rrc_setup(fake_ue.Ue.reg_request())
+        rand, _ = ue.challenge()
+        ue.synch_failure(rand, (100 << 5).to_bytes(6, "big"), bad_mac=True)
+        # Authentication Reject (TS 24.501 §8.2.5), and no new challenge.
+        self.assertEqual(ue.recv_nas().hex(), "7e0058")
+        self.assertIsNone(ue.recv_nas(0.3))
+        self.assertIn("wrong MAC-S", core.log())
+        # The counter did not move: the next challenge is SEQ 2.
+        self.assertEqual(fake_ue.seq_ind(ue.register()), (2, 0))
 
 
 class CommandTest(unittest.TestCase):

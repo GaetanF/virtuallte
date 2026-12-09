@@ -6,6 +6,8 @@
  * "registered with data and IMS" profile, without UERANSIM/Open5GS:
  *   - RLS: HEARTBEAT_ACK to every heartbeat;
  *   - RRC setup, 5G-AKA (Milenage), Security Mode, Registration Accept;
+ *     one SEQ counter per subscriber (SUPI), a random RAND per challenge,
+ *     resynchronisation on an AUTS (fake_core_hss.h);
  *   - PDU Session Establishment Accept on any PSI (internet 10.45.0.x;
  *     IMS 10.46.0.x with a P-CSCF in the ePCO);
  *   - SIP: 200 OK to REGISTER (and de-REGISTER) on the IMS PDU.
@@ -37,7 +39,7 @@
  * Derived from the scripted core of tests/ue_autonomous_integration_test.c.
  *
  * usage: fake_core [-a ADDR] [-p PORT] [-q] [--cmd-fifo PATH]
- *                  [--ims-expires S] [--stats-file PATH]
+ *                  [--ims-expires S] [--stats-file PATH] [--initial-seq N]
  *                                                (default 127.0.0.1:4997)
  * Prints one line per UE milestone (unless -q); runs until SIGINT/SIGTERM.
  * --ims-expires S is the IMS registration lifetime granted, 1..600000
@@ -48,6 +50,10 @@
  * source addresses the least recently seen slot is reused and its counters
  * are lost with it. Stopped by SIGINT/SIGTERM, fake_core exits 0, or 1
  * when the stats file cannot be written (the reason on stderr).
+ * --initial-seq N is the SEQ of a subscriber's first challenge, 1..2^43-1
+ * (default 1). A synch failure whose AUTS verifies moves the subscriber's
+ * counter past the USIM's and is answered with a new challenge; one that
+ * does not verify gets an Authentication Reject.
  */
 #include "../../src/common/log.h"
 #include "../../src/ims_service/ims_ip.h"
@@ -56,6 +62,7 @@
 #include "../../src/ue_engine/ue_ran_transport.h"
 #include "../../src/ue_engine/ue_rls.h"
 #include "../../src/ue_engine/ue_rrc.h"
+#include "fake_core_hss.h"
 #include "fake_core_sip.h"
 #include "fake_core_suci.h"
 
@@ -98,6 +105,8 @@ struct ue {
     unsigned idx;
     struct ue_nas_keys keys;
     char supi[FC_SUPI_MAX];     /* from the SUCI of its Registration Request */
+    uint8_t rand[16];           /* of the challenge outstanding */
+    bool challenged;            /* an Authentication Request is unanswered */
     uint8_t seq;
     uint32_t pdu_id;
     bool setup, setup_complete, auth, security;
@@ -118,6 +127,7 @@ struct ue {
 static uint64_t g_clock;    /* datagrams served: LRU order of the slots */
 
 static struct ue g_ues[MAX_UES];
+static struct fc_hss g_hss;         /* outlives the UE records */
 static unsigned g_next_idx;
 static int g_fd = -1;
 static bool g_quiet;
@@ -267,25 +277,58 @@ static int extract_ul_nas(const uint8_t *rrc, size_t len, uint8_t *nas,
     return (int)n;
 }
 
+/* A new challenge for the UE's subscriber: the next SEQ of its counter and
+ * a fresh RAND. */
 static void send_auth(struct ue *u)
 {
-    const uint8_t rand[16] = { 1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16 };
-    const uint8_t sqn[6] = { 0,0,0,0,0,1 };
-    const uint8_t amf[2] = { 0x80,0x00 };
-    struct ue_milenage_result m;
-    uint8_t nas[45] = { 0x7e,0,NAS_MSG_AUTHENTICATION_REQUEST,0,2,0,0,0x21 };
+    uint8_t nas[FC_AUTH_REQUEST_LEN];
+    uint64_t seq = fc_hss_seq_he(&g_hss, u->supi);
 
-    if (fc_auth_keys(u->supi, sim_k, sim_opc, rand, sqn, amf, &m,
-                     &u->keys) != 0)
+    if (fc_hss_auth_request(&g_hss, u->supi, sim_k, sim_opc, u->rand,
+                            &u->keys, nas, sizeof(nas)) < 0) {
+        log_write(LOG_DOM_NAS, LOG_LVL_WARN, "ue%u: no authentication "
+                  "vector (SEQ exhausted or no entropy)", u->idx);
         return;
-    memcpy(nas + 8, rand, 16);
-    nas[24] = 0x20;
-    nas[25] = 16;
-    for (int i = 0; i < 6; ++i)
-        nas[26 + i] = sqn[i] ^ m.ak[i];
-    memcpy(nas + 32, amf, 2);
-    memcpy(nas + 34, m.mac_a, 8);
-    send_nas(u, nas, 42);
+    }
+    log_write(LOG_DOM_NAS, LOG_LVL_DEBUG, "ue%u: challenge SEQ %llu", u->idx,
+              (unsigned long long)seq);
+    u->challenged = true;
+    send_nas(u, nas, sizeof(nas));
+}
+
+/* An Authentication Failure to the challenge outstanding. */
+static void auth_failure(struct ue *u, const uint8_t *plain, size_t len)
+{
+    const uint8_t reject[] = { 0x7e,0,NAS_MSG_AUTHENTICATION_REJECT };
+    char what[64];
+
+    switch (fc_hss_auth_failure(&g_hss, u->supi, sim_k, sim_opc, u->rand,
+                                plain, len)) {
+    case FC_AUTH_FAILURE_RESYNCED:
+        log_write(LOG_DOM_NAS, LOG_LVL_DEBUG, "ue%u: resynchronised, next "
+                  "SEQ %llu", u->idx,
+                  (unsigned long long)fc_hss_seq_he(&g_hss, u->supi));
+        note(u, "resynchronised (AUTS)");
+        send_auth(u);
+        break;
+    case FC_AUTH_FAILURE_BAD_MAC_S:
+        /* As a home network whose MAC-S check fails: no new vector. */
+        log_write(LOG_DOM_NAS, LOG_LVL_WARN, "ue%u: synch failure with a "
+                  "wrong MAC-S: authentication rejected", u->idx);
+        u->challenged = false;
+        send_nas(u, reject, sizeof(reject));
+        note(u, "authentication rejected (bad AUTS)");
+        break;
+    case FC_AUTH_FAILURE_MALFORMED:
+        log_write(LOG_DOM_NAS, LOG_LVL_WARN, "ue%u: synch failure without a "
+                  "well-formed AUTS: ignored", u->idx);
+        break;
+    case FC_AUTH_FAILURE_OTHER:
+        snprintf(what, sizeof(what), "authentication failure (#%u)",
+                 len > 3 ? plain[3] : 0u);
+        note(u, what);
+        break;
+    }
 }
 
 static void send_protected(struct ue *u, uint8_t sht, uint8_t seq,
@@ -598,13 +641,17 @@ static void serve(const uint8_t *wire, size_t n, const struct sockaddr_in *from)
         }
         return;
     }
-    if (plain[2] == NAS_MSG_AUTHENTICATION_RESPONSE && !u->auth) {
+    if (plain[2] == NAS_MSG_AUTHENTICATION_FAILURE && !u->auth &&
+        u->challenged) {
+        auth_failure(u, plain, (size_t)plen);
+    } else if (plain[2] == NAS_MSG_AUTHENTICATION_RESPONSE && !u->auth) {
         const uint8_t smc[] = { 0x7e,0,NAS_MSG_SECURITY_MODE_COMMAND,2,0 };
         if (plen != 21 || memcmp(plain + 5, u->keys.res_star, 16) != 0) {
             note(u, "authentication failed (check [sim] key/opc)");
             return;
         }
         u->auth = true;
+        u->challenged = false;
         send_protected(u, 3, 0, smc, sizeof(smc));
     } else if (plain[2] == NAS_MSG_SECURITY_MODE_COMPLETE && !u->security) {
         const uint8_t accept[] = { 0x7e,0,NAS_MSG_REGISTRATION_ACCEPT,1,1 };
@@ -967,12 +1014,14 @@ int main(int argc, char **argv)
         { "cmd-fifo", required_argument, NULL, 'c' },
         { "ims-expires", required_argument, NULL, 'e' },
         { "stats-file", required_argument, NULL, 's' },
+        { "initial-seq", required_argument, NULL, 'n' },
         { NULL, 0, NULL, 0 },
     };
     const char *addr = "127.0.0.1", *fifo = NULL;
     int port = 4997, opt;
     struct sockaddr_in sa;
     struct sigaction act;
+    uint64_t initial_seq = FC_SEQ_DEFAULT;
 
     while ((opt = getopt_long(argc, argv, "a:p:q", longopts, NULL)) != -1) {
         if (opt == 'a')
@@ -993,14 +1042,25 @@ int main(int argc, char **argv)
             g_ims_expires = (uint32_t)v;
         } else if (opt == 's')
             g_stats_path = optarg;
-        else {
+        else if (opt == 'n') {
+            unsigned long v;
+
+            if (!parse_uint(optarg, FC_SEQ_MAX, &v) || v < 1) {
+                fprintf(stderr, "fake_core: --initial-seq: 1..%llu\n",
+                        (unsigned long long)FC_SEQ_MAX);
+                return 2;
+            }
+            initial_seq = v;
+        } else {
             fprintf(stderr,
                     "usage: %s [-a ADDR] [-p PORT] [-q] [--cmd-fifo PATH]"
-                    " [--ims-expires S] [--stats-file PATH]\n",
+                    " [--ims-expires S] [--stats-file PATH]"
+                    " [--initial-seq N]\n",
                     argv[0]);
             return 2;
         }
     }
+    fc_hss_init(&g_hss, initial_seq);
     memset(&sa, 0, sizeof(sa));
     sa.sin_family = AF_INET;
     sa.sin_port = htons((uint16_t)port);
