@@ -1726,7 +1726,7 @@ static void engine_process_nas_event(struct ue_context *ctx,
         /*
          * §5.4.1.3.5. Integrity checked: item 1. Not integrity protected:
          * §4.4.4.2 d processes it only before secure exchange is
-         * established (24501.txt:1104, 1111; engine_dl_processed), and
+         * established (24501.txt:1105, 1111; engine_dl_processed), and
          * item 2 only while authentication is under way (T3516 or T3520
          * running); outside both items it is discarded.
          */

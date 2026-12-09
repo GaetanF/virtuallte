@@ -4078,7 +4078,7 @@ static void initial_registration_answered_challenge(struct engine_rig *r)
 /*
  * An Authentication Reject during 5G AKA (table 8.2.5.1.1, 7e 00 58),
  * plain: before secure exchange §4.4.4.2 d lets the UE process it
- * (24501.txt:1104). §5.4.1.3.5 item 2 (5112-5114), T3516 running: T3247
+ * (24501.txt:1105). §5.4.1.3.5 item 2 (5112-5114), T3516 running: T3247
  * starts (30 to 60 min) and, the invalid-events counter below its maximum,
  * the #3 handling of §5.3.20.2 1)-a)-ii): 5U3, the 5G-GUTI, TAI list,
  * ngKSI deleted (and with it the security context), LIMITED-SERVICE; 5136:
@@ -4316,7 +4316,7 @@ static bool attempt_counter_is_1(struct engine_rig *r)
  * A plain Registration Reject #22 with no T3346 value IE (table 8.2.9.1.1:
  * 7e 00 44 16), before any protected downlink on the new connection: it is
  * one of the messages processed without integrity protection
- * (24501.txt:1105, e), and #22 is not a cause of §5.3.20.2. With no T3346
+ * (24501.txt:1106, e), and #22 is not a cause of §5.3.20.2. With no T3346
  * value, #22 is the abnormal case of §5.5.1.3.7: the attempt counter
  * counts it.
  */
@@ -4388,7 +4388,7 @@ static void test_plain_reject_after_secure_exchange_discarded(void)
 /*
  * A plain Registration Reject #76 (7e 00 44 4c) on the new connection,
  * before secure exchange: not one of the messages processed without
- * integrity protection (24501.txt:1105, e: "if the 5GMM cause is not #76,
+ * integrity protection (24501.txt:1106, e: "if the 5GMM cause is not #76,
  * #78, #81 or #82"). Ignored: the update waits on, nothing counted.
  */
 static void test_plain_reject_cause76_discarded(void)
