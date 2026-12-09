@@ -5250,6 +5250,487 @@ static void test_smc_replayed_caps_altered_rejected(void)
            "Reject #23, context kept ok\n");
 }
 
+/*
+ * The security context table: which events keep the 5G NAS security
+ * context (it protects the next uplink, at the UL COUNT that follows the
+ * last one, under the same ngKSI) and which invalidate it (no ngKSI, no
+ * context, the next request in clear with ngKSI 7 "no key is available",
+ * §9.11.3.32, or no request at all).
+ */
+
+/* The rig's next 5G-GUTI identity octet in a Registration Request's mobile
+ * identity, the ngKSI of its octet 4 (§8.2.6.1: ngKSI bits 8-5), its
+ * registration type (bits 3-1). */
+static unsigned reg_req_ngksi(const uint8_t *plain)
+{
+    return (plain[3] >> 4) & 0x07;
+}
+
+/* The context the rig registered with is current and named: ngKSI ngksi,
+ * the 5G-GUTI kept. */
+static void assert_secctx_current(struct engine_rig *r, uint8_t ngksi)
+{
+    printf("  context: active=%d ngksi=%u reg_ngksi_valid=%d guti_len=%zu\n",
+           (int)r->e.ctx.nas_sec.active, (unsigned)r->e.ctx.nas_sec.ngksi,
+           (int)r->e.ctx.reg_ngksi_valid, r->e.ctx.guti_len);
+    assert(r->e.ctx.nas_sec.active && r->e.ctx.nas_sec.ngksi == ngksi);
+    assert(r->e.ctx.guti_len > 0);
+}
+
+/* No 5G NAS security context is left, current or not, and no ngKSI. */
+static void assert_secctx_gone(struct engine_rig *r)
+{
+    printf("  context: active=%d ngksi=%u non_current=%d reg_ngksi_valid=%d "
+           "guti_len=%zu\n", (int)r->e.ctx.nas_sec.active,
+           (unsigned)r->e.ctx.nas_sec.ngksi,
+           (int)r->e.ctx.nas_sec_non_current_valid,
+           (int)r->e.ctx.reg_ngksi_valid, r->e.ctx.guti_len);
+    assert(!r->e.ctx.nas_sec.active && r->e.ctx.nas_sec.ngksi == 7);
+    assert(!r->e.ctx.nas_sec_non_current_valid);
+    assert(!r->e.ctx.reg_ngksi_valid);
+}
+
+/*
+ * The Registration Request that opened the last connection, from 5GMM-IDLE
+ * with the current context (§4.4.2.5, 24501.txt:1025: "integrity protected
+ * with the current 5G NAS security context [...] The UE shall include the
+ * ngKSI indicating the current 5G NAS security context value"): SHT 1, its
+ * MAC verified under s at the UL COUNT right after the last one the rig saw
+ * (prev), ngKSI ngksi, the 5G-GUTI as identity.
+ */
+static void assert_setup_request_under(struct engine_rig *r,
+                                       struct rig_sec *s, uint32_t prev,
+                                       uint8_t ngksi)
+{
+    uint8_t plain[256];
+    int n;
+
+    assert(r->last_setup_nas_len > 7);
+    n = rig_unprotect_ul_pdu(s, r->last_setup_nas, r->last_setup_nas_len,
+                             plain, sizeof(plain));
+    printf("  next request: sht=0x%02x n=%d ul_count %u -> %u ngKSI=%u "
+           "identity=%d\n", r->last_setup_nas[1], n, (unsigned)prev,
+           (unsigned)s->ul_count_seen, n > 3 ? reg_req_ngksi(plain) : 9u,
+           reg_request_identity_type(plain, n));
+    assert(r->last_setup_nas[1] == NAS_RIG_SHT_INT);
+    assert(n > 7 && plain[2] == 0x41);
+    assert(s->ul_count_seen == prev + 1);
+    assert(reg_req_ngksi(plain) == ngksi);
+    assert(reg_request_identity_type(plain, n) == 2);   /* 5G-GUTI */
+}
+
+/* The UE, in 5GMM-IDLE, asked for a mobility update: the request rides a
+ * fresh RRC setup. */
+static void update_from_idle(struct engine_rig *r)
+{
+    setups_wanted = r->setup_completes + 1;
+    assert(ue_engine_request_mobility_update(&r->e) == 0);
+    assert(rig_pump(r, 5000, setups_reached));
+}
+
+/* The request after an invalidating event, in clear: plain, ngKSI 7, the
+ * SUCI as identity (the 5G-GUTI went with the context). */
+static void assert_setup_request_in_clear(struct engine_rig *r)
+{
+    printf("  next request: sht=0x%02x ngKSI=%u identity=%d\n",
+           r->last_setup_nas[1], reg_req_ngksi(r->last_setup_nas),
+           reg_request_identity_type(r->last_setup_nas,
+                                     r->last_setup_nas_len));
+    assert(r->last_setup_nas[1] == 0x00 && r->last_setup_nas[2] == 0x41);
+    assert(reg_req_ngksi(r->last_setup_nas) == 7);
+    assert(reg_request_identity_type(r->last_setup_nas,
+                                     r->last_setup_nas_len) == 1);
+}
+
+/*
+ * Kept: RRCRelease. It ends the secure exchange on the connection
+ * (24501.txt:1024: "terminated [...] when the NAS signalling connection is
+ * released"), not the context, which protects the initial message of the
+ * next connection (1025).
+ */
+static void test_secctx_rrc_release(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint32_t prev;
+
+    rig_init(&r, "208010123456789");
+    assert(rig_register(&r, &s));
+    prev = s.ul_count_seen;
+    rig_send_rrc_release(&r);
+    assert(rig_pump(&r, 3000, rrc_idle));
+    assert(!r.e.ctx.secure_exchange_established);
+    assert_secctx_current(&r, 0);
+    update_from_idle(&r);
+    assert_setup_request_under(&r, &s, prev, 0);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  RRCRelease keeps the security context ok\n");
+}
+
+static bool n1_released_attempt1(struct engine_rig *r)
+{
+    return r->e.ctx.rrc_state == UE_RRC_IDLE && !r->e.ctx.n1_connected &&
+           r->e.ctx.mm.attempt_counter == 1;
+}
+
+/*
+ * Kept: T3510's expiry on a mobility update sent on the connection.
+ * §5.5.1.3.7 c (24501.txt:9120): "abort the registration update procedure
+ * [...] the N1 NAS signalling connection, if any, shall be released
+ * locally" (no user plane is set up). Nothing deletes the context: the
+ * update restarted at T3511's expiry rides a fresh RRC setup, protected
+ * with it.
+ */
+static void test_secctx_t3510_local_release(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint8_t plain[256];
+    uint64_t t3510, t3511;
+    uint32_t prev;
+    int before, n;
+
+    rig_init(&r, "208010123456789");
+    assert(rig_register(&r, &s));
+    before = r.ul_nas;
+    assert(ue_engine_request_mobility_update(&r.e) == 0);
+    (void)rig_settle(&r);
+    assert(rig_wait_ul(&r, before, 3000));
+    n = rig_unprotect_ul(&r, &s, plain, sizeof(plain));
+    assert(ul_is(plain, n, 0x41));
+    prev = s.ul_count_seen;
+
+    t3510 = r.e.ctx.mm.timers.t3510.expires_ms;
+    assert(rig_run_until(&r, t3510 - rig_now(&r) + 1000, 500,
+                         n1_released_attempt1));
+    assert(rig_now(&r) >= t3510);
+    assert_secctx_current(&r, 0);
+
+    t3511 = r.e.ctx.mm.timers.t3511.expires_ms;
+    assert(t3511 > 0);
+    (void)rig_run_until(&r, t3511 - rig_now(&r), 1000, NULL);
+    setups_wanted = r.setup_completes + 1;
+    assert(rig_pump(&r, 5000, setups_reached));
+    assert_setup_request_under(&r, &s, prev, 0);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  T3510's local release keeps the security context ok\n");
+}
+
+/*
+ * Kept: T3540's expiry. A mobility update rejected #22 with T3346 (1 min)
+ * and no RRCRelease: T3540 runs (§5.3.1.3 j), and on its expiry "the UE
+ * shall locally release the established N1 NAS signalling connection"
+ * (24501.txt:3657), nothing more. At T3346's expiry the update rides a
+ * fresh RRC setup, protected with the same context.
+ */
+static void test_secctx_t3540_local_release(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint64_t t3540, t3346;
+    uint32_t prev;
+
+    rig_init(&r, "208010123456789");
+    assert(rig_register(&r, &s));
+    update_rejected_22(&r, &s);
+    prev = s.ul_count_seen;
+    t3540 = r.e.ctx.mm.timers.t3540.expires_ms;
+    t3346 = r.e.ctx.mm.timers.t3346.expires_ms;
+    assert(ue_nas_timer_running(&r.e.ctx.mm.timers.t3540));
+
+    assert(rig_run_until(&r, t3540 - rig_now(&r) + 1000, 500, n1_released));
+    assert(rig_now(&r) >= t3540);
+    assert_secctx_current(&r, 0);
+
+    (void)rig_run_until(&r, t3346 - rig_now(&r), 1000, NULL);
+    setups_wanted = r.setup_completes + 1;
+    assert(rig_pump(&r, 5000, setups_reached));
+    assert_setup_request_under(&r, &s, prev, 0);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  T3540's local release keeps the security context ok\n");
+}
+
+#define SECCTX_STI2 0x99aabbccddeeff00ull
+
+static bool serving_sti2(struct engine_rig *r)
+{
+    struct ue_ran_serving_cell sc;
+
+    return ue_ran_transport_get_serving_cell(&r->e.ctx.ran, &sc) &&
+           sc.sti == SECCTX_STI2;
+}
+
+/*
+ * Kept: a change of serving cell in 5GMM-IDLE. A second cell (another
+ * STI, heard stronger) serves; no clause ties the 5G NAS security context
+ * to a cell: the update on the new cell is protected with it (1025).
+ */
+static void test_secctx_cell_change(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint32_t prev;
+
+    rig_init(&r, "208010123456789");
+    assert(rig_register(&r, &s));
+    prev = s.ul_count_seen;
+    rig_send_rrc_release(&r);
+    assert(rig_pump(&r, 3000, rrc_idle));
+
+    /* The second cell, stronger than the first (-80 dBm). From now on the
+     * rig is that cell: it answers the heartbeats and the setup. */
+    loopback_gnb_send_hb_ack(&r.gnb, &r.ue, SECCTX_STI2, -60);
+    r.sti = SECCTX_STI2;
+    assert(rig_pump(&r, 3000, serving_sti2));
+    (void)rig_settle(&r);
+    assert_secctx_current(&r, 0);
+
+    update_from_idle(&r);
+    assert(serving_sti2(&r));
+    assert_setup_request_under(&r, &s, prev, 0);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  a cell change keeps the security context ok\n");
+}
+
+/*
+ * Kept: the network's de-registration with "re-registration required".
+ * 24501.txt:9486 releases the PDU sessions locally and asks for an initial
+ * registration; 9515: the 5GMM cause IE is ignored. Nothing deletes the
+ * 5G-GUTI or the context: the initial registration that follows the
+ * release is protected with it, under the same ngKSI.
+ */
+static void test_secctx_dereg_rereg_required(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint32_t prev;
+
+    rig_init(&r, "208010123456789");
+    assert(rig_register(&r, &s));
+    dereg_and_accept(&r, &s, true, 9);
+    prev = s.ul_count_seen;
+    assert(r.e.ctx.mm.state == UE_MM_DEREGISTERED);
+    assert_secctx_current(&r, 0);
+
+    setups_wanted = r.setup_completes + 1;
+    rig_send_rrc_release(&r);
+    assert(rig_pump(&r, 3000, setups_reached));
+    assert_setup_request_under(&r, &s, prev, 0);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  de-registration with re-registration required keeps the "
+           "security context ok\n");
+}
+
+/*
+ * Invalidated: a protected Registration Reject #3 to a mobility update.
+ * §5.5.1.3.5 #3 (24501.txt:8855): "delete any 5G-GUTI, last visited
+ * registered TAI, TAI list and ngKSI"; 8856: the USIM is invalid for 5GS
+ * services, so nothing registers again.
+ */
+static void test_secctx_reject3_protected(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint8_t plain[256], rej[8];
+    int before, n, rl;
+
+    rig_init(&r, "208010123456789");
+    assert(rig_register(&r, &s));
+    before = r.ul_nas;
+    assert(ue_engine_request_mobility_update(&r.e) == 0);
+    (void)rig_settle(&r);
+    assert(rig_wait_ul(&r, before, 3000));
+    n = rig_unprotect_ul(&r, &s, plain, sizeof(plain));
+    assert(ul_is(plain, n, 0x41));
+
+    rl = nb_registration_reject(rej, sizeof(rej), 3, -1, -1);
+    assert(rl > 0);
+    send_protected_settle(&r, &s, rej, (size_t)rl);
+    assert(r.e.ctx.mm.state == UE_MM_DEREGISTERED);
+    assert(r.e.ctx.mm.usim_invalid_5gs);
+    assert_secctx_gone(&r);
+    assert(r.e.ctx.guti_len == 0);
+
+    setups_at_start = r.setup_completes;
+    rig_send_rrc_release(&r);
+    (void)ue_engine_request_register(&r.e);
+    assert(!rig_run_until(&r, 30000, 1000, new_setup));
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  protected reject #3 invalidates the security context ok\n");
+}
+
+/*
+ * Invalidated: a protected Registration Reject #9 to a mobility update.
+ * §5.5.1.3.5 (24501.txt:8875): "delete any 5G-GUTI, last visited
+ * registered TAI, TAI list and ngKSI": the initial registration that
+ * follows the release is in clear, ngKSI 7, with the SUCI.
+ */
+static void test_secctx_reject9_update(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint8_t plain[256], rej[8];
+    int before, n, rl;
+
+    rig_init(&r, "208010123456789");
+    assert(rig_register(&r, &s));
+    before = r.ul_nas;
+    assert(ue_engine_request_mobility_update(&r.e) == 0);
+    (void)rig_settle(&r);
+    assert(rig_wait_ul(&r, before, 3000));
+    n = rig_unprotect_ul(&r, &s, plain, sizeof(plain));
+    assert(ul_is(plain, n, 0x41));
+
+    rl = nb_registration_reject(rej, sizeof(rej), 9, -1, -1);
+    assert(rl > 0);
+    send_protected_settle(&r, &s, rej, (size_t)rl);
+    assert_secctx_gone(&r);
+    assert(r.e.ctx.guti_len == 0);
+
+    setups_wanted = r.setup_completes + 1;
+    rig_send_rrc_release(&r);
+    assert(rig_pump(&r, 3000, setups_reached));
+    assert_setup_request_in_clear(&r);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  protected reject #9 invalidates the security context ok\n");
+}
+
+/*
+ * Invalidated: an integrity checked Authentication Reject. §5.4.1.3.5
+ * item 1 (24501.txt:5100): "delete the stored 5G-GUTI, TAI list, last
+ * visited registered TAI, ngKSI"; 5101: the USIM is invalid until
+ * switching off, so nothing registers again.
+ */
+static void test_secctx_auth_reject(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint8_t rej[8];
+    int rl;
+
+    rig_init(&r, "208010123456789");
+    assert(rig_register(&r, &s));
+    rl = nb_authentication_reject(rej, sizeof(rej));
+    assert(rl > 0);
+    send_protected_settle(&r, &s, rej, (size_t)rl);
+    assert(r.e.ctx.mm.state == UE_MM_DEREGISTERED);
+    assert(r.e.ctx.mm.usim_invalid_5gs);
+    assert_secctx_gone(&r);
+    assert(r.e.ctx.guti_len == 0);
+
+    setups_at_start = r.setup_completes;
+    rig_send_rrc_release(&r);
+    (void)ue_engine_request_register(&r.e);
+    assert(!rig_run_until(&r, 30000, 1000, new_setup));
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  Authentication Reject invalidates the security context ok\n");
+}
+
+/*
+ * Invalidated: the current context, once a new one is taken into use. The
+ * network re-authenticates the registered UE on its connection (ngKSI 1,
+ * a new RAND and SQN) and takes the new context into use with a Security
+ * Mode Command (§4.4.2.6, 24501.txt:1032). §4.4.2.1.1 b (948): "the UE
+ * shall delete the previously current 5G NAS security context"; 947 a: no
+ * non-current context is left either. The Complete is protected with the
+ * new context at UL COUNT 0 (5299-5300 a: the UL COUNT is reset), the
+ * next uplink at 1; a downlink protected with the old context is
+ * discarded. The 5G-GUTI stays.
+ */
+static void test_secctx_new_smc(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s, s2;
+    uint8_t dl[128], plain[256];
+    int before, n;
+
+    rig_init(&r, "208010123456789");
+    assert(rig_register(&r, &s));
+    assert_secctx_current(&r, 0);
+
+    memset(&s2, 0, sizeof(s2));
+    n = nas_rig_auth_request(r.e.ctx.cfg.sim.imsi, r.auth_runs++, 1,
+                             &s2.keys, dl, sizeof(dl));
+    assert(n > 0);
+    before = r.ul_nas;
+    rig_send_protected_dl(&r, &s, NAS_RIG_SHT_INT_CIPH, dl, (size_t)n);
+    assert(rig_wait_ul(&r, before, 3000));
+    printf("  re-authentication: UL sht=0x%02x len=%d\n", r.last_ul_nas[1],
+           r.last_ul_nas_len);
+    assert(r.last_ul_nas[1] == NAS_RIG_SHT_INT_CIPH);
+
+    s2.nia = UE_NIA2;
+    s2.nea = UE_NEA2;
+    assert(nas_rig_select_algs(&s2.keys, s2.nia, s2.nea) == 0);
+    before = r.ul_nas;
+    send_smc(&r, &s2, (uint8_t)((UE_NEA2 << 4) | UE_NIA2), 1, ue_caps,
+             sizeof(ue_caps), false);
+    s2.dl_count++;
+    assert(rig_wait_ul(&r, before, 3000));
+    assert(r.last_ul_nas[1] == NAS_RIG_SHT_INT_CIPH_NEW_CTX);
+    n = rig_unprotect_ul(&r, &s2, plain, sizeof(plain));
+    assert(n >= 3 && ul_is(plain, n, 0x5e) && s2.ul_count_seen == 0);
+    s2.active = true;
+    assert_secctx_current(&r, 1);
+    assert(!r.e.ctx.nas_sec_non_current_valid);
+
+    /* The old context protects nothing more: its Configuration Update
+     * Command is discarded, and the next uplink is the answer to a control
+     * under the new context, at COUNT 1. */
+    before = r.ul_nas;
+    send_protected_settle(&r, &s, cuc_ack, sizeof(cuc_ack));
+    assert_unanswered_since(&r, &s2, before);
+    assert(s2.ul_count_seen == 1);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  a new context taken into use invalidates the old one ok\n");
+}
+
+/*
+ * Invalidated: radio off, then on. Nothing persists across switch-off
+ * here (no 5G NAS security context is kept in the USIM or the ME's
+ * non-volatile memory): the registration at radio on is in clear, ngKSI 7,
+ * with the SUCI.
+ */
+static void test_secctx_radio_off_on(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+
+    rig_init(&r, "208010123456789");
+    assert(rig_register(&r, &s));
+    assert(ue_engine_set_radio(&r.e, false) == 0);
+    (void)rig_settle(&r);
+    assert_secctx_gone(&r);
+    assert(r.e.ctx.guti_len == 0);
+
+    setups_wanted = r.setup_completes + 1;
+    assert(ue_engine_set_radio(&r.e, true) == 0);
+    assert(rig_pump(&r, 5000, setups_reached));
+    assert_setup_request_in_clear(&r);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  radio off and on invalidates the security context ok\n");
+}
+
 int main(void)
 {
     printf("ue_engine_ran_test\n");
@@ -5341,6 +5822,16 @@ int main(void)
     test_smc_mac_failure_keeps_t3540();
     test_smc_unsupported_algorithms_rejected();
     test_smc_replayed_caps_altered_rejected();
+    test_secctx_rrc_release();
+    test_secctx_t3510_local_release();
+    test_secctx_t3540_local_release();
+    test_secctx_cell_change();
+    test_secctx_dereg_rereg_required();
+    test_secctx_reject3_protected();
+    test_secctx_reject9_update();
+    test_secctx_auth_reject();
+    test_secctx_new_smc();
+    test_secctx_radio_off_on();
     printf("ue_engine_ran_test: all passed\n");
     return 0;
 }
