@@ -2099,7 +2099,7 @@ static void test_cause27_n1_mode_not_allowed(void)
 static void test_cause_unknown_counter_path(void)
 {
     static const uint8_t to5[] = { 95, 96, 97, 99, 111 };
-    static const uint8_t plain[] = { 9, 10, 22, 62, 98, 100 };
+    static const uint8_t plain[] = { 9, 10, 22, 98, 100 };
     struct ue_mm_cause_actions a;
     size_t i;
 
@@ -2426,6 +2426,70 @@ static void test_initial_cause9_release_waits_for_t3511(void)
     printf("  an initial #9 released: the retry waits for T3511 ok\n");
 }
 
+/*
+ * #62, initial, 24501.txt:7572: "The UE shall abort the initial
+ * registration procedure, set the 5GS update status to 5U2 NOT UPDATED and
+ * enter state 5GMM-DEREGISTERED. ATTEMPTING-REGISTRATION or
+ * 5GMM-DEREGISTERED.PLMN-SEARCH. Additionally, the UE shall reset the
+ * registration attempt counter." Update, 8964: "[...] set the 5GS update
+ * status to 5U2 NOT UPDATED and enter state 5GMM-REGISTERED.ATTEMPTING-
+ * REGISTRATION-UPDATE. Additionally, the UE shall reset the registration
+ * attempt counter." Not an abnormal case, so T3540 starts (§5.3.1.3 a,
+ * 3597). The new registration with a requested NSSAI that leaves out the
+ * rejected S-NSSAIs is a "may" (7581, 8973) and needs a rejected NSSAI
+ * this UE does not store: none is started, no T3511 nor T3502 runs. A
+ * Service Reject has no #62 row (§5.6.1.5): abnormal there.
+ */
+static void test_cause62_no_network_slices(void)
+{
+    struct ue_mm_cause_actions a = lookup(62, UE_MM_REJ_INITIAL);
+    struct ue_mm_cause_actions u = lookup(62, UE_MM_REJ_UPDATE);
+    struct ue_mm_ctx mm;
+    uint64_t now;
+    unsigned act;
+
+    assert(!a.abnormal && !a.counter_path && a.reset_counter);
+    assert(a.us == UE_5U2_NOT_UPDATED);
+    assert(a.next_state == UE_MM_DEREGISTERED &&
+           a.next_sub == UE_MM_SUB_ATTEMPTING_REGISTRATION);
+    assert(!a.del_guti && !a.del_sec_ctx && !a.permanent &&
+           !a.initial_registration);
+    assert(!u.abnormal && u.reset_counter && u.us == UE_5U2_NOT_UPDATED);
+    assert(u.next_state == UE_MM_REGISTERED_HOME &&
+           u.next_sub == UE_MM_SUB_ATTEMPTING_REGISTRATION_UPDATE);
+    assert(lookup(62, UE_MM_REJ_SERVICE).abnormal);
+
+    mm_three_failures_then_sent(&mm, &now);
+    act = ue_mm_on_registration_reject_ex(&mm, 62, true, false, 0, now + 500,
+                                          &env_n1);
+    printf("  initial #62: counter=%u mm=%d sub=%d us=%d t3511=%d t3540=%d "
+           "act=%#x\n", (unsigned)mm.attempt_counter, (int)mm.state,
+           (int)mm.substate, (int)mm.update_status,
+           (int)ue_nas_timer_running(&mm.timers.t3511),
+           (int)ue_nas_timer_running(&mm.timers.t3540), act);
+    assert(act == UE_MM_ACT_NONE);
+    assert(mm.attempt_counter == 0);
+    assert(mm.state == UE_MM_DEREGISTERED);
+    assert(mm.substate == UE_MM_SUB_ATTEMPTING_REGISTRATION);
+    assert(mm.update_status == UE_5U2_NOT_UPDATED);
+    assert(!ue_nas_timer_running(&mm.timers.t3511) &&
+           !ue_nas_timer_running(&mm.timers.t3502));
+    assert(mm.timers.t3540.expires_ms == now + 500 + UE_MM_T3540_MS);
+    assert(mm.last_reject_class == UE_REJECT_TEMPORARY);
+    assert(!mm.register_requested && mm.procedure == UE_MM_PROC_IDLE);
+
+    mm_update_sent(&mm, 1000);
+    (void)ue_mm_on_registration_reject_ex(&mm, 62, true, false, 0, 2000,
+                                          &env_n1);
+    assert(mm.attempt_counter == 0);
+    assert(mm.state == UE_MM_REGISTERED_HOME);
+    assert(mm.substate == UE_MM_SUB_ATTEMPTING_REGISTRATION_UPDATE);
+    assert(mm.update_status == UE_5U2_NOT_UPDATED);
+    assert(!ue_nas_timer_running(&mm.timers.t3511));
+    assert(mm.timers.t3540.expires_ms == 12000);
+    printf("  #62: 5U2, ATTEMPTING substate, counter reset, T3540 ok\n");
+}
+
 int main(void)
 {
     printf("ue_mm_test\n");
@@ -2512,6 +2576,7 @@ int main(void)
     test_initial_reject22_short_t3346_waits_for_t3540();
     test_requests_during_t3540_hold_keep_it();
     test_initial_cause9_release_waits_for_t3511();
+    test_cause62_no_network_slices();
     printf("ue_mm_test: all passed\n");
     return 0;
 }

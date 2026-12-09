@@ -169,6 +169,25 @@ int ue_mm_cause_lookup(uint8_t cause, enum ue_mm_reject_ctx rc,
         else
             mm_row_delete_all(a);
         return 0;
+    case 62:
+        /* No network slices available: 5U2 and the counter reset; an
+         * initial registration waits in DEREGISTERED.ATTEMPTING-
+         * REGISTRATION, an update in REGISTERED.ATTEMPTING-REGISTRATION-
+         * UPDATE. Retrying without the rejected S-NSSAIs is only a "may",
+         * and needs a rejected NSSAI this UE does not keep: no retry. A
+         * service request has no #62 row. */
+        if (!reg) {
+            mm_row_abnormal(a, cause, rc);
+            return 0;
+        }
+        a->reset_counter = true;
+        a->us = UE_5U2_NOT_UPDATED;
+        a->next_sub = UE_MM_SUB_ATTEMPTING_REGISTRATION;
+        if (update) {
+            a->next_state = UE_MM_REGISTERED_HOME;
+            a->next_sub = UE_MM_SUB_ATTEMPTING_REGISTRATION_UPDATE;
+        }
+        return 0;
     default:
         /* #22 too: with a usable T3346 the caller handles it first. */
         mm_row_abnormal(a, cause, rc);
