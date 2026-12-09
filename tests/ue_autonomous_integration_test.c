@@ -91,9 +91,11 @@ static const struct subscriber default_subscriber = {
 /*
  * Authentication Request for the given round. Round 0 is the first vector;
  * each later round uses a fresh RAND and a higher SQN, as a core that draws
- * a new vector for every authentication does, and a different ngKSI (a new
- * context uses an ngKSI other than the current one). The RAND used is returned in
- * rand_out and is never logged.
+ * a new vector for every authentication does, and a different ngKSI (the
+ * ngKSI wraps after 7 rounds). A restarted core may reuse the previous
+ * ngKSI; the UE then drops the next protected downlink on an integrity
+ * failure, which this loopback does not exercise. The RAND used is returned
+ * in rand_out and is never logged.
  */
 static void send_auth(int fd, const struct sockaddr_in *ue, struct ue_nas_keys *keys,
                       const struct subscriber *sub, unsigned round,
@@ -312,8 +314,8 @@ static bool loopback_step(struct loopback *lb)
          * #9 only as the answer to a Registration Request, and Service
          * Reject #9 (§5.6.1.5) as the answer to a Service Request, and the
          * UE cannot be made to send either from this test, so only lab
-         * evidence validates what a real network does. Open5GS is known
-         * for an Identity Request to a Registration Request with an unknown
+         * evidence validates what a real network does. Open5GS is believed
+         * to send an Identity Request to a Registration Request with an unknown
          * 5G-GUTI (source v2.8.0-596, to be checked against the source; not
          * verified against the lab). Both answers are plain: this core has
          * no security context any more.
