@@ -3107,6 +3107,50 @@ static void test_protected_62_then_request_starts_at_once(void)
     printf("  protected #62: the next request starts at once ok\n");
 }
 
+/*
+ * A plain #62 discarded and N1 never released (24501.txt:4391): T3247's
+ * expiry ends the wait. 4407: "initiate a registration procedure, if
+ * still needed": the connection the request waited on is released
+ * locally, no attempt is counted, and the registration still wanted
+ * starts again, through the forbidden-PLMN check.
+ */
+static void test_t3247_expiry_ends_discarded_wait(void)
+{
+    struct ue_forbidden f;
+    struct ue_mm_ctx mm;
+    uint32_t attempt;
+    unsigned act;
+
+    memset(&f, 0, sizeof(f));
+    ue_mm_init(&mm, true, true);
+    (void)mm_plain_reject(&mm, 62, 10000);
+    assert(ue_mm_answer_awaited(&mm));
+    attempt = mm.registration_attempt_id;
+    act = ue_mm_on_t3247_expiry(&mm, &f);
+    printf("  T3247 expiry after a discarded #62: act=%#x awaited=%d "
+           "proc=%d step=%d attempt=%u (was %u) counter=%u\n", act,
+           (int)ue_mm_answer_awaited(&mm), (int)mm.procedure,
+           (int)mm.proc_step, (unsigned)mm.registration_attempt_id,
+           (unsigned)attempt, (unsigned)mm.attempt_counter);
+    assert(act & UE_MM_ACT_LOCAL_RELEASE_N1);
+    assert(act & UE_MM_ACT_START_REGISTRATION);
+    assert(!mm.answer_discarded && !ue_mm_answer_awaited(&mm));
+    assert(mm.procedure == UE_MM_PROC_REGISTRATION &&
+           mm.proc_step == UE_MM_STEP_WAIT_CELL_SELECTION);
+    assert(mm.registration_attempt_id == attempt + 1);
+    assert(mm.attempt_counter == 0);
+    assert(mm.pending_reg_type == UE_MM_REG_INITIAL);
+
+    /* On a forbidden PLMN the wait still ends; nothing starts. */
+    ue_mm_init(&mm, true, true);
+    (void)mm_plain_reject(&mm, 62, 10000);
+    ue_mm_set_plmn_forbidden(&mm, true);
+    act = ue_mm_on_t3247_expiry(&mm, &f);
+    assert(act == UE_MM_ACT_LOCAL_RELEASE_N1);
+    assert(!ue_mm_answer_awaited(&mm) && mm.procedure == UE_MM_PROC_IDLE);
+    printf("  T3247 expiry ends the wait of a discarded #62 ok\n");
+}
+
 int main(void)
 {
     printf("ue_mm_test\n");
@@ -3209,6 +3253,7 @@ int main(void)
     test_t3247_expiry_restores_usim_below_max();
     test_t3247_stopped_on_usim_removal_and_switch_off();
     test_protected_62_then_request_starts_at_once();
+    test_t3247_expiry_ends_discarded_wait();
     printf("ue_mm_test: all passed\n");
     return 0;
 }

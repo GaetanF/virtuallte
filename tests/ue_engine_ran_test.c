@@ -3570,7 +3570,7 @@ static unsigned rig_t3247_shortest(void)
 static void test_t3247_expiry_registers_again(void)
 {
     static struct engine_rig r;
-    uint64_t t3247;
+    uint64_t t3247, span;
 
     ue_forbidden_test_set_random(rig_t3247_shortest);
     rig_init(&r, "208010123456789");
@@ -3601,8 +3601,9 @@ static void test_t3247_expiry_registers_again(void)
     assert(r.setup_completes == 1);
 
     setups_wanted = 2;
-    assert(!rig_run_until(&r, t3247 - rig_now(&r) - 1000, 60000,
-                          setups_reached));
+    span = t3247 - rig_now(&r) - 1000;
+    assert(!rig_run_until(&r, span / 30 * 30, span / 30, setups_reached));
+    assert(rig_now(&r) < t3247);
     assert(rig_run_until(&r, 5000, 500, setups_reached));
     printf("  T3247 expired at %llu: setup_completes=%d t3247=%d next=%llu\n",
            (unsigned long long)t3247, r.setup_completes,
@@ -3617,6 +3618,80 @@ static void test_t3247_expiry_registers_again(void)
     rig_deinit(&r);
     ue_forbidden_test_set_random(NULL);
     printf("  T3247 expiry starts the initial registration again ok\n");
+}
+
+/*
+ * A plain #62 discarded (24501.txt:4391) and the network never releases
+ * the connection. T3247 is the engine's deadline the whole time; at its
+ * expiry (drawn at 30 min) the wait ends: N1 is released locally and the
+ * registration still needed (4407) rides exactly one new RRC connection.
+ */
+static bool setups_reached_more(struct engine_rig *r)
+{
+    return r->setup_completes > 1;
+}
+
+static void test_t3247_expiry_ends_discarded_62_wait(void)
+{
+    static const uint8_t rej62[] = { 0x7e, 0x00, 0x44, 0x3e };
+    static struct engine_rig r;
+    uint64_t events_before, t3247, span;
+    int reg_before, setups_before;
+
+    ue_forbidden_test_set_random(rig_t3247_shortest);
+    rig_init(&r, "208010123456789");
+    r.answer_hb = true;
+    r.answer_setup = true;
+    assert(ue_engine_set_radio(&r.e, true) == 0);
+    setups_wanted = 1;
+    assert(rig_pump(&r, 5000, setups_reached));
+    (void)rig_settle(&r);
+    reg_before = r.reg_requests;
+    setups_before = r.setup_requests;
+
+    pthread_mutex_lock(&r.ev_lock);
+    events_before = r.events;
+    pthread_mutex_unlock(&r.ev_lock);
+    rig_send_dl_nas(&r, rej62, sizeof(rej62));
+    rig_wait_dl_wake(&r, events_before);
+    (void)rig_settle(&r);
+    t3247 = r.e.ctx.mm.timers.t3247.expires_ms;
+    assert(r.e.ctx.mm.answer_discarded && t3247 != 0);
+    assert(ue_engine_next_deadline(&r.e) == t3247);
+
+    /* Up to a second before the expiry: still waiting, nothing sent, the
+     * deadline armed. */
+    span = t3247 - rig_now(&r) - 1000;
+    assert(!rig_run_until(&r, span / 30 * 30, span / 30,
+                          setups_reached_more));
+    assert(rig_now(&r) < t3247);
+    assert(ue_engine_next_deadline(&r.e) == t3247);
+    assert(r.e.ctx.rrc_state == UE_RRC_CONNECTED && r.e.ctx.n1_connected);
+    assert(r.reg_requests == reg_before);
+
+    setups_wanted = 2;
+    assert(rig_run_until(&r, 5000, 500, setups_reached));
+    (void)rig_run_until(&r, 3000, 500, NULL);
+    printf("  T3247 expired at %llu: now=%llu setup_requests=%d (was %d) "
+           "reg_requests=%d (was %d) counter=%u discarded=%d t3247=%d\n",
+           (unsigned long long)t3247, (unsigned long long)rig_now(&r),
+           r.setup_requests, setups_before, r.reg_requests, reg_before,
+           (unsigned)r.e.ctx.mm.attempt_counter,
+           (int)r.e.ctx.mm.answer_discarded,
+           (int)ue_nas_timer_running(&r.e.ctx.mm.timers.t3247));
+    assert(rig_now(&r) >= t3247);
+    assert(r.setup_requests == setups_before + 1);
+    assert(r.setup_completes == 2);
+    assert(r.reg_requests == reg_before + 1);
+    assert(!r.e.ctx.mm.answer_discarded);
+    assert(r.e.ctx.mm.attempt_counter == 0);
+    assert((r.last_setup_nas[3] & 0x07) == 1);   /* initial (§9.11.3.7) */
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    ue_forbidden_test_set_random(NULL);
+    printf("  T3247 ends a discarded #62's wait with one new connection "
+           "ok\n");
 }
 
 int main(void)
@@ -3671,6 +3746,7 @@ int main(void)
     test_plain_reject62_waits_for_release();
     test_reject_after_secure_exchange_not_handled_here();
     test_t3247_expiry_registers_again();
+    test_t3247_expiry_ends_discarded_62_wait();
     test_update_keeps_sm_active_and_up_bound();
     test_update_failure_keeps_sessions();
     test_idle_update_is_integrity_protected();

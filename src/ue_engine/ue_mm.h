@@ -277,9 +277,11 @@ struct ue_forbidden;
  * T3247 expired (24501.txt:4396-4410): the tracking areas stored for a
  * reject that was not integrity protected leave both forbidden lists; the
  * USIM is valid for 5GS services again while the invalid-events counter is
- * below its maximum; then a registration if still needed: one held by a
- * timer restarts, and in DEREGISTERED.LIMITED-SERVICE an initial
- * registration starts (§5.2.2.3.2). Returns the ue_mm_action bits.
+ * below its maximum; a request whose answer was discarded and that still
+ * waits ends, its N1 connection released locally; then a registration if
+ * still needed: one wanted restarts, and in DEREGISTERED.LIMITED-SERVICE
+ * an initial registration starts (§5.2.2.3.2). Returns the ue_mm_action
+ * bits.
  */
 unsigned ue_mm_on_t3247_expiry(struct ue_mm_ctx *mm, struct ue_forbidden *f);
 /* The UE is switched off: T3247 stops (TS 24.008 table 11.3, T3247). */

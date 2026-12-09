@@ -1175,8 +1175,22 @@ unsigned ue_mm_on_t3247_expiry(struct ue_mm_ctx *mm, struct ue_forbidden *f)
      * is not allowed: nothing to re-enable. */
     LOG_INF(MM, "T3247 expired: non-integrity forbidden areas removed, "
             "USIM %s", mm->usim_invalid_5gs ? "still invalid" : "valid");
+    /* A request whose answer was discarded (#62) still waits on a
+     * connection the network never released: the wait ends, the connection
+     * is released locally, and the registration still needed starts again
+     * (24501.txt:4407). No attempt is counted: no answer was missed. */
+    if (mm_request_in_flight(mm) && mm->answer_discarded) {
+        mm->answer_discarded = false;
+        mm->procedure = UE_MM_PROC_IDLE;
+        mm->proc_step = UE_MM_STEP_NONE;
+        if (mm->state == UE_MM_REGISTERING || mm->state == UE_MM_SEARCHING)
+            mm->state = UE_MM_DEREGISTERED;
+        LOG_WRN(MM, "T3247 expired with the answer discarded: N1 released "
+                "locally");
+        actions |= UE_MM_ACT_LOCAL_RELEASE_N1;
+    }
     if (mm->register_requested)
-        return mm_restart_if_required(mm);
+        return actions | mm_restart_if_required(mm);
     if (mm->state == UE_MM_DEREGISTERED &&
         mm->substate == UE_MM_SUB_LIMITED_SERVICE &&
         mm->procedure == UE_MM_PROC_IDLE) {
