@@ -1764,7 +1764,7 @@ static void test_t3346_stopped_by_config_update_command(void)
 
     mm_update_congested(&mm);
     assert(ue_nas_timer_running(&mm.timers.t3540));
-    act = ue_mm_on_configuration_update_command(&mm, true);
+    act = ue_mm_on_configuration_update_command(&mm, true, false);
     assert(!ue_nas_timer_running(&mm.timers.t3346));
     assert(ue_nas_timer_running(&mm.timers.t3540));
     assert(act == UE_MM_ACT_NONE && mm.register_requested);
@@ -1789,9 +1789,9 @@ static void test_t3540_after_accept_stopped_by_network_signalling(void)
     assert(!ue_nas_timer_running(&mm.timers.t3540));
 
     ue_mm_start_t3540_after_accept(&mm, 1000);
-    (void)ue_mm_on_configuration_update_command(&mm, false);
+    (void)ue_mm_on_configuration_update_command(&mm, false, false);
     assert(ue_nas_timer_running(&mm.timers.t3540));
-    (void)ue_mm_on_configuration_update_command(&mm, true);
+    (void)ue_mm_on_configuration_update_command(&mm, true, false);
     assert(!ue_nas_timer_running(&mm.timers.t3540));
 
     ue_mm_start_t3540_after_accept(&mm, 1000);
@@ -1803,10 +1803,118 @@ static void test_t3540_after_accept_stopped_by_network_signalling(void)
     ue_mm_start_t3540(&mm, 2000);
     (void)ue_mm_on_dl_nas_transport(&mm);
     ue_mm_on_network_common_procedure(&mm);
-    (void)ue_mm_on_configuration_update_command(&mm, true);
+    (void)ue_mm_on_configuration_update_command(&mm, true, false);
     assert(mm.timers.t3540.expires_ms == 12000);
     printf("  T3540 after an Accept stopped by network signalling only "
            "ok\n");
+}
+
+/* A registered UE, connected, with nothing running. */
+static void mm_registered_idle_procedure(struct ue_mm_ctx *mm)
+{
+    ue_mm_init(mm, true, true);
+    ue_mm_request_register(mm);
+    ue_mm_transition_to_registering(mm);
+    ue_mm_on_registration_accept(mm);
+}
+
+/*
+ * A Configuration Update Command with "registration requested" (§5.4.4.3,
+ * 24501.txt:5710): the registration update for mobility and periodic
+ * registration update (§5.5.1.3.2 c) starts after the release of the N1
+ * signalling connection, and not before. However many Commands ask before
+ * the release, one update starts, with trigger c.
+ */
+static void test_red_update_starts_at_n1_release(void)
+{
+    struct ue_mm_ctx mm;
+    uint32_t id;
+
+    mm_registered_idle_procedure(&mm);
+    id = mm.registration_attempt_id;
+    (void)ue_mm_on_configuration_update_command(&mm, true, true);
+    (void)ue_mm_on_configuration_update_command(&mm, false, true);
+    assert(mm.procedure == UE_MM_PROC_IDLE && !mm.register_requested);
+    assert(mm.registration_attempt_id == id);
+
+    ue_mm_on_idle(&mm, 5000);
+    assert(mm.procedure == UE_MM_PROC_REGISTRATION);
+    assert(mm.pending_reg_type == UE_MM_REG_MOBILITY_UPDATE);
+    assert(mm.pending_reg_trigger == UE_MM_REG_TRIGGER_CONFIG_UPDATE);
+    assert(mm.registration_attempt_id == id + 1);
+    assert(!mm.config_update_registration_pending);
+    assert(mm.state == UE_MM_REGISTERED_HOME);
+
+    /* A later release asks for nothing more. */
+    mm.procedure = UE_MM_PROC_IDLE;
+    mm.register_requested = false;
+    ue_mm_on_idle(&mm, 6000);
+    assert(mm.procedure == UE_MM_PROC_IDLE &&
+           mm.registration_attempt_id == id + 1);
+    printf("  a Command with RED: one update, at the N1 release ok\n");
+}
+
+/* A Command without RED asks for nothing; one in another state is not
+ * recorded. */
+static void test_red_absent_or_not_registered_asks_nothing(void)
+{
+    struct ue_mm_ctx mm;
+
+    mm_registered_idle_procedure(&mm);
+    (void)ue_mm_on_configuration_update_command(&mm, true, false);
+    ue_mm_on_idle(&mm, 5000);
+    assert(mm.procedure == UE_MM_PROC_IDLE && !mm.register_requested);
+
+    ue_mm_init(&mm, true, true);                 /* DEREGISTERED */
+    (void)ue_mm_on_configuration_update_command(&mm, true, true);
+    assert(!mm.config_update_registration_pending);
+    printf("  no RED, or not registered: nothing owed ok\n");
+}
+
+/* What was asked is forgotten on leaving REGISTERED: radio off, SIM
+ * removed, de-registered. The release that follows starts nothing. */
+static void test_red_forgotten_on_leaving_registered(void)
+{
+    struct ue_mm_ctx mm;
+
+    mm_registered_idle_procedure(&mm);
+    (void)ue_mm_on_configuration_update_command(&mm, true, true);
+    ue_mm_on_radio(&mm, false);
+    assert(!mm.config_update_registration_pending);
+    ue_mm_on_radio(&mm, true);
+    ue_mm_on_idle(&mm, 5000);
+    assert(mm.procedure == UE_MM_PROC_IDLE && !mm.register_requested);
+
+    mm_registered_idle_procedure(&mm);
+    (void)ue_mm_on_configuration_update_command(&mm, true, true);
+    ue_mm_on_sim(&mm, false);
+    assert(!mm.config_update_registration_pending);
+
+    mm_registered_idle_procedure(&mm);
+    (void)ue_mm_on_configuration_update_command(&mm, true, true);
+    (void)ue_mm_on_nw_deregistration(&mm,
+        &(struct ue_mm_nw_dereg){ .reregistration_required = false,
+                                   .has_cause = true, .cause = 11 }, 1000);
+    assert(!mm.config_update_registration_pending);
+    printf("  RED forgotten on radio off, SIM removal, de-registration "
+           "ok\n");
+}
+
+/* Under T3511 (a failed update) the request waits for the timer, as any
+ * other registration request does. */
+static void test_red_deferred_by_t3511(void)
+{
+    struct ue_mm_ctx mm;
+
+    mm_update_sent(&mm, 1000);
+    (void)ue_mm_tick(&mm, 1000 + 15000, &env_n1);   /* T3510 expiry */
+    assert(ue_nas_timer_running(&mm.timers.t3511));
+    (void)ue_mm_on_configuration_update_command(&mm, false, true);
+    ue_mm_on_idle(&mm, 17000);
+    assert(mm.procedure == UE_MM_PROC_IDLE && mm.register_requested);
+    assert(ue_nas_timer_running(&mm.timers.t3511));
+    assert(!mm.config_update_registration_pending);
+    printf("  RED under T3511 waits for its expiry ok\n");
 }
 
 /*
@@ -3633,6 +3741,10 @@ int main(void)
     test_nw_dereg_abnormal_t3502();
     test_auth_reject_protected();
     test_auth_reject_plain();
+    test_red_update_starts_at_n1_release();
+    test_red_absent_or_not_registered_asks_nothing();
+    test_red_forgotten_on_leaving_registered();
+    test_red_deferred_by_t3511();
     printf("ue_mm_test: all passed\n");
     return 0;
 }

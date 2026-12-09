@@ -554,10 +554,13 @@ static int decode_mm_message(const uint8_t *pdu, size_t len,
         event->type = UE_NAS_EVENT_CONFIG_UPDATE_COMMAND;
         /*
          * configurationUpdateIndication is the first optional IE (IE1, IEI in
-         * high nibble = 0xD). Bit 1 of its value = acknowledgement requested.
+         * high nibble = 0xD). Bit 1 of its value = acknowledgement requested
+         * (ACK), bit 2 = registration requested (RED), §9.11.3.18.
          */
-        if (len >= 4 && (pdu[3] >> 4) == 0x0D)
+        if (len >= 4 && (pdu[3] >> 4) == 0x0D) {
             event->config_update_ack_requested = (pdu[3] & 0x01) != 0;
+            event->config_update_red = (pdu[3] & 0x02) != 0;
+        }
         return 0;
 
     case NAS_MSG_DL_NAS_TRANSPORT:

@@ -177,6 +177,10 @@ struct ue_mm_ctx {
     /* T3540 was started for an Accept (§5.3.1.3 b): a DL NAS TRANSPORT or
      * a network-initiated 5GMM common procedure stops it. */
     bool t3540_after_accept;
+    /* A Configuration Update Command asked for "registration requested":
+     * the registration update (§5.5.1.3.2 c) starts once the N1 signalling
+     * connection is released (§5.4.4.3). */
+    bool config_update_registration_pending;
 };
 
 void ue_mm_init(struct ue_mm_ctx *mm, bool radio_on, bool sim_present);
@@ -255,10 +259,15 @@ unsigned ue_mm_on_registration_reject_ex(struct ue_mm_ctx *mm,
  * (§5.4.4.3) was received: T3346 stops, and a registration still wanted
  * starts once T3540 no longer holds it. A T3540 started after an Accept
  * stops on the DL NAS TRANSPORT, and on the Command when it asks for an
- * acknowledgement (§5.3.1.3). Returns the ue_mm_action bits. */
+ * acknowledgement (§5.3.1.3). A Command with "registration requested"
+ * (§5.4.4.3) in REGISTERED makes ue_mm_on_idle start one registration
+ * update for mobility and periodic registration update (§5.5.1.3.2 c)
+ * when N1 is released; it is forgotten on leaving REGISTERED. Returns the
+ * ue_mm_action bits. */
 unsigned ue_mm_on_dl_nas_transport(struct ue_mm_ctx *mm);
 unsigned ue_mm_on_configuration_update_command(struct ue_mm_ctx *mm,
-                                                bool ack_requested);
+                                                bool ack_requested,
+                                                bool registration_requested);
 /* T3540 starts (§5.3.1.3): the network is expected to release N1, and the
  * UE releases it locally on expiry. */
 void ue_mm_start_t3540(struct ue_mm_ctx *mm, uint64_t now_ms);

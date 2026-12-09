@@ -794,6 +794,41 @@ static void test_accept_comprehension_required_ie(void)
     assert(ev.has_t3512 && ev.t3512_seconds == 540);
 }
 
+/*
+ * CONFIGURATION UPDATE COMMAND, Configuration update indication (type 1,
+ * IEI D in bits 8-5, §9.11.3.18, figure 9.11.3.18.1): bit 1 ACK, bit 2
+ * RED, bits 4-3 spare. The values are written by that layout, not built by
+ * the product codec: D3 both, D2 RED only, D1 ACK only, D0 neither.
+ */
+static void test_config_update_red_bit(void)
+{
+    static const struct { uint8_t ind; bool ack, red; } rows[] = {
+        { 0xD3, true, true }, { 0xD2, false, true },
+        { 0xD1, true, false }, { 0xD0, false, false },
+    };
+    uint8_t pdu[4] = { 0x7e, 0x00, 0x54, 0 };
+    struct ue_nas_event ev;
+    size_t i;
+
+    for (i = 0; i < sizeof(rows) / sizeof(rows[0]); i++) {
+        pdu[3] = rows[i].ind;
+        memset(&ev, 0xA5, sizeof(ev));
+        assert(ue_nas_decode_event(pdu, sizeof(pdu), &ev) == 0);
+        assert(ev.type == UE_NAS_EVENT_CONFIG_UPDATE_COMMAND);
+        assert(ev.config_update_ack_requested == rows[i].ack);
+        assert(ev.config_update_red == rows[i].red);
+    }
+    /* No indication IE: neither bit is read. */
+    memset(&ev, 0xA5, sizeof(ev));
+    assert(ue_nas_decode_event(pdu, 3, &ev) == 0);
+    assert(!ev.config_update_ack_requested && !ev.config_update_red);
+    /* Another IE first (the 5G-GUTI IEI 77, not D-): no RED. */
+    pdu[3] = 0x77;
+    memset(&ev, 0xA5, sizeof(ev));
+    assert(ue_nas_decode_event(pdu, sizeof(pdu), &ev) == 0);
+    assert(!ev.config_update_red);
+}
+
 int main(void)
 {
     test_suci_and_identity_response();
@@ -820,5 +855,6 @@ int main(void)
     test_accept_comprehension_required_ie();
     test_decode_identity_type();
     test_smc_replayed_caps_and_smc_reject();
+    test_config_update_red_bit();
     return 0;
 }

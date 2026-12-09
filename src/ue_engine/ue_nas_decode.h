@@ -225,8 +225,11 @@ struct ue_nas_event {
     bool has_identity_type;
     uint8_t identity_type;
 
-    /* Configuration Update Command: acknowledgement requested flag. */
+    /* Configuration Update Command, Configuration update indication
+     * (§9.11.3.18): acknowledgement (bit 1) and registration (bit 2)
+     * requested. */
     bool config_update_ack_requested;
+    bool config_update_red;
 };
 
 /*

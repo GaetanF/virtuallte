@@ -481,12 +481,14 @@ static void mm_handle_registration_submit_result(struct ue_mm_ctx *mm,
     (void)mm_handle_reject_by_procedure(mm, (uint8_t)result->reject_cause);
 }
 
-/* REGISTERED is left: T3512 stops (§5.3.7) and no periodic update is
- * owed any more. */
+/* REGISTERED is left: T3512 stops (§5.3.7), no periodic update is owed
+ * any more, and neither is the update a Configuration Update Command asked
+ * for: there is no registration left to update. */
 static void mm_stop_t3512(struct ue_mm_ctx *mm)
 {
     ue_nas_timer_stop(&mm->timers.t3512);
     mm->t3512_pending = false;
+    mm->config_update_registration_pending = false;
 }
 
 static void mm_enter_deregistered(struct ue_mm_ctx *mm,
@@ -546,6 +548,12 @@ static void mm_set_pending_periodic_update(struct ue_mm_ctx *mm)
 {
     mm->pending_reg_type = UE_MM_REG_MOBILITY_UPDATE;
     mm->pending_reg_trigger = UE_MM_REG_TRIGGER_PERIODIC_UPDATE;
+}
+
+static void mm_set_pending_config_update(struct ue_mm_ctx *mm)
+{
+    mm->pending_reg_type = UE_MM_REG_MOBILITY_UPDATE;
+    mm->pending_reg_trigger = UE_MM_REG_TRIGGER_CONFIG_UPDATE;
 }
 
 static unsigned mm_restart_if_required(struct ue_mm_ctx *mm);
@@ -750,6 +758,7 @@ void ue_mm_init(struct ue_mm_ctx *mm, bool radio_on, bool sim_present)
     mm->n1_mode_attempts = 0;
     mm->answer_discarded = false;
     mm->t3540_after_accept = false;
+    mm->config_update_registration_pending = false;
     memset(&mm->timers, 0, sizeof(mm->timers));
     mm->timers.t3502_value_ms = UE_MM_T3502_DEFAULT_MS;
     mm->timers.t3512_value_ms = UE_MM_T3512_DEFAULT_MS;
@@ -1104,6 +1113,18 @@ void ue_mm_on_idle(struct ue_mm_ctx *mm, uint64_t now_ms)
     if (ue_nas_timer_running(&mm->timers.t3540)) {
         ue_nas_timer_stop(&mm->timers.t3540);
         (void)mm_restart_if_required(mm);
+    }
+    /* A Configuration Update Command asked for a registration update once
+     * the N1 signalling connection is released (§5.4.4.3): the network's
+     * release, a local one and the loss of the radio all end it. */
+    if (mm->config_update_registration_pending) {
+        mm->config_update_registration_pending = false;
+        if (mm->state == UE_MM_REGISTERED_HOME) {
+            LOG_INF(MM, "N1 released: registration update asked by the "
+                    "configuration update");
+            mm_request_registration(mm, mm_set_pending_config_update,
+                                    "configuration update registration");
+        }
     }
     if (mm->state != UE_MM_REGISTERED_HOME || mm->timers.t3512_value_ms == 0)
         return;
@@ -1534,10 +1555,17 @@ unsigned ue_mm_on_dl_nas_transport(struct ue_mm_ctx *mm)
 }
 
 unsigned ue_mm_on_configuration_update_command(struct ue_mm_ctx *mm,
-                                                bool ack_requested)
+                                                bool ack_requested,
+                                                bool registration_requested)
 {
     if (ack_requested)
         mm_network_signalling_stops_t3540(mm);
+    /* One update, however many Commands ask for it before the release. */
+    if (registration_requested && mm->state == UE_MM_REGISTERED_HOME) {
+        mm->config_update_registration_pending = true;
+        LOG_DBG(MM, "registration update asked: it waits for the release "
+                "of the N1 signalling connection");
+    }
     return mm_stop_t3346(mm);
 }
 

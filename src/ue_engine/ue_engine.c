@@ -1792,12 +1792,16 @@ static void engine_process_nas_event(struct ue_context *ctx,
          * (UERANSIM: receiveConfigurationUpdate). The carried GUTI/TAI/NSSAI
          * parameters are not stored (see known simplifications).
          */
-        LOG_INF(MM, "Configuration Update Command received (ack_requested=%d)",
-                event->config_update_ack_requested);
-        /* §5.4.4.3: T3346 stops. */
+        LOG_INF(MM, "Configuration Update Command received (ack_requested=%d "
+                "registration_requested=%d)",
+                event->config_update_ack_requested,
+                event->config_update_red);
+        /* §5.4.4.3: T3346 stops. A registration requested is held by MM
+         * until N1 is released (engine_enter_rrc_idle). */
         engine_apply_mm_actions(
             ctx, ue_mm_on_configuration_update_command(&ctx->mm,
-                                     event->config_update_ack_requested),
+                                     event->config_update_ack_requested,
+                                     event->config_update_red),
             now_ms);
         if (event->config_update_ack_requested) {
             uint8_t nas_buf[8];

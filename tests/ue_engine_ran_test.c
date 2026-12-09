@@ -6090,6 +6090,214 @@ static void test_smc_after_aka_reusing_ngksi_takes_new_context(void)
            "takes the new context ok\n");
 }
 
+/*
+ * CONFIGURATION UPDATE COMMAND with the Registration requested bit
+ * (§5.4.4.3, 24501.txt:5710-5716): "the UE shall, after the completion of
+ * the generic UE configuration update procedure and the release of the
+ * existing N1 NAS signalling connection [...] start a registration
+ * procedure for mobility and periodic registration update as specified in
+ * clause 5.5.1.3" (§5.5.1.3.2 c). The indication is D3, ACK and RED
+ * (§9.11.3.18): 7e 00 54 d3. The Complete goes at once; no Registration
+ * Request leaves on the connection; after the network's RRCRelease, one,
+ * registration type 2 (§9.11.3.7), in the RRCSetupComplete.
+ */
+static int red_reg_type(struct engine_rig *r, struct rig_sec *s)
+{
+    uint8_t plain[256];
+    int n = rig_unprotect_ul_pdu(s, r->last_setup_nas, r->last_setup_nas_len,
+                                 plain, sizeof(plain));
+
+    if (n < 4 || plain[0] != 0x7e || plain[2] != 0x41)
+        return -1;
+    return plain[3] & 0x07;
+}
+
+static void red_command_answered(struct engine_rig *r, struct rig_sec *s,
+                                 bool ack, bool red)
+{
+    uint8_t cmd[8];
+    uint8_t plain[64];
+    int before = r->ul_nas, n = nb_configuration_update(cmd, sizeof(cmd),
+                                                         ack, red);
+
+    assert(n > 0);
+    send_protected_settle(r, s, cmd, (size_t)n);
+    if (!ack)
+        return;
+    assert(rig_wait_ul(r, before, 3000));
+    n = rig_unprotect_ul(r, s, plain, sizeof(plain));
+    assert(n >= 0 && is_cu_complete(plain, n));
+}
+
+static void test_red_triggers_update_after_release(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    int regs, setups, type;
+
+    rig_init(&r, "208010123456789");
+    assert(rig_register(&r, &s));
+    regs = r.reg_requests;
+    setups = r.setup_requests;
+
+    red_command_answered(&r, &s, true, true);
+    assert(r.e.ctx.mm.config_update_registration_pending);
+    /* Nothing leaves while the connection stands. */
+    (void)rig_run_until(&r, 20000, 100, NULL);
+    assert(r.setup_requests == setups && r.reg_requests == regs);
+    assert(r.e.ctx.mm.procedure == UE_MM_PROC_IDLE);
+
+    setups_wanted = r.setup_completes + 1;
+    rig_send_rrc_release(&r);
+    assert(rig_pump(&r, 5000, setups_reached));
+    type = red_reg_type(&r, &s);    /* reads the COUNT: once */
+    printf("  RED then RRCRelease: setup NAS sht=0x%02x reg_type=%d "
+           "trigger=%d\n", r.last_setup_nas[1], type,
+           (int)r.e.ctx.mm.pending_reg_trigger);
+    assert(type == 2);
+    assert(r.e.ctx.mm.pending_reg_trigger == UE_MM_REG_TRIGGER_CONFIG_UPDATE);
+    assert(!r.e.ctx.mm.config_update_registration_pending);
+    assert(r.setup_completes == setups + 1);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  RED starts one update after the release ok\n");
+}
+
+/* RED alone, without the acknowledgement bit (D2): no Complete, and the
+ * update still follows the release. Two Commands before it, one update. */
+static void test_red_without_ack_and_twice_one_update(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    int setups, ul;
+
+    rig_init(&r, "208010123456789");
+    assert(rig_register(&r, &s));
+    setups = r.setup_requests;
+
+    ul = r.ul_nas;
+    red_command_answered(&r, &s, false, true);   /* D2 */
+    (void)rig_run_until(&r, 1000, 100, NULL);
+    assert(r.ul_nas == ul);                      /* no Complete asked */
+    red_command_answered(&r, &s, true, true);    /* D3 */
+
+    setups_wanted = r.setup_completes + 1;
+    rig_send_rrc_release(&r);
+    assert(rig_pump(&r, 5000, setups_reached));
+    assert(red_reg_type(&r, &s) == 2);
+    /* Nothing more once that update is answered and released again. */
+    (void)rig_run_until(&r, 5000, 100, NULL);
+    assert(r.setup_requests == setups + 1);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  RED without ACK, and two Commands: one update ok\n");
+}
+
+/* A Command that asks for no registration starts none. */
+static void test_command_without_red_starts_no_update(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    int setups;
+
+    rig_init(&r, "208010123456789");
+    assert(rig_register(&r, &s));
+    setups = r.setup_requests;
+    red_command_answered(&r, &s, true, false);   /* D1 */
+    rig_send_rrc_release(&r);
+    (void)rig_run_until(&r, 8000, 100, NULL);
+    assert(r.setup_requests == setups);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  a Command without RED starts no update ok\n");
+}
+
+/* §4.4.4.2: after secure exchange a plain Command is discarded, so it
+ * asks for nothing: no Complete, no update after the release. */
+static void test_red_plain_command_discarded(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint8_t cmd[8];
+    int n, ul, setups;
+
+    rig_init(&r, "208010123456789");
+    assert(rig_register(&r, &s));
+    setups = r.setup_requests;
+    ul = r.ul_nas;
+    n = nb_configuration_update(cmd, sizeof(cmd), true, true);
+    assert(n > 0);
+    rig_send_dl_nas(&r, cmd, (size_t)n);
+    (void)rig_run_until(&r, 1000, 100, NULL);
+    assert(r.ul_nas == ul);
+    assert(!r.e.ctx.mm.config_update_registration_pending);
+
+    rig_send_rrc_release(&r);
+    (void)rig_run_until(&r, 8000, 100, NULL);
+    assert(r.setup_requests == setups);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  a plain Command with RED is discarded ok\n");
+}
+
+/*
+ * The N1 connection lost with the radio instead of released by the
+ * network (the gNB stops acknowledging heartbeats). §5.4.4.3 says "the
+ * release of the existing N1 NAS signalling connection", whoever releases
+ * it; MM acts on the release the same way (ue_mm_on_idle, also reached by
+ * a local release). Today the engine answers a lost RAN link while
+ * registered with a registration of its own, which leaves REGISTERED: the
+ * update owed is then no longer pending, and no second registration
+ * follows the first. The registration is made once the cell is back.
+ */
+static void test_red_after_ran_loss_registers_once(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    int setups;
+
+    rig_init(&r, "208010123456789");
+    assert(rig_register(&r, &s));
+    red_command_answered(&r, &s, true, true);
+
+    r.answer_hb = false;
+    assert(rig_pump(&r, 2000 + r.e.ctx.ran.heartbeat_interval_ms + 1000,
+                    ran_lost));
+    (void)rig_run_until(&r, 500, 100, NULL);
+    assert(!r.e.ctx.mm.config_update_registration_pending);
+    assert(r.e.ctx.mm.register_requested);
+
+    setups = r.setup_completes;
+    setups_wanted = setups + 1;
+    r.answer_hb = true;
+    assert(rig_pump(&r, 8000, setups_reached));
+    (void)rig_run_until(&r, 10000, 100, NULL);
+    assert(r.setup_completes == setups + 1);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  RED, N1 lost with the radio: one registration follows ok\n");
+}
+
+static void test_red_forgotten_on_radio_off(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+
+    rig_init(&r, "208010123456789");
+    assert(rig_register(&r, &s));
+    red_command_answered(&r, &s, true, true);
+    assert(r.e.ctx.mm.config_update_registration_pending);
+    (void)ue_engine_set_radio(&r.e, false);
+    assert(!r.e.ctx.mm.config_update_registration_pending);
+    rig_deinit(&r);
+    printf("  RED forgotten on radio off ok\n");
+}
+
 int main(void)
 {
     printf("ue_engine_ran_test\n");
@@ -6196,6 +6404,12 @@ int main(void)
     test_smc_complete_container_only_when_required();
     test_initial_retry_before_secure_exchange_takes_container_form();
     test_smc_after_aka_reusing_ngksi_takes_new_context();
+    test_red_triggers_update_after_release();
+    test_red_without_ack_and_twice_one_update();
+    test_command_without_red_starts_no_update();
+    test_red_plain_command_discarded();
+    test_red_after_ran_loss_registers_once();
+    test_red_forgotten_on_radio_off();
     printf("ue_engine_ran_test: all passed\n");
     return 0;
 }
