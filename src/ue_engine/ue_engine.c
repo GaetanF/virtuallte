@@ -115,9 +115,16 @@ static int engine_send_nas_uplink(struct ue_context *ctx,
         return -1;
 
     if (ctx->nas_sec.active) {
+        /* Integrity protected once a context is in use (§4.4.4.1);
+         * ciphered only once secure exchange is established on the
+         * connection (§4.4.5, 24501.txt:1145): before, a network without
+         * the context (a core that lost it) must still read the messages
+         * it processes even with a failed MAC (1124-1126). */
         uint8_t sht = integrity_only
                       ? NAS_SHT_INTEGRITY_PROTECTED_CIPHERED_NEW_CTX
-                      : NAS_SHT_INTEGRITY_PROTECTED_CIPHERED;
+                      : ctx->secure_exchange_established
+                      ? NAS_SHT_INTEGRITY_PROTECTED_CIPHERED
+                      : NAS_SHT_INTEGRITY_PROTECTED;
         send_len = ue_nas_security_protect_with_sht(secured_buf, sizeof(secured_buf),
                                                     &ctx->nas_sec,
                                                     nas_pdu, (size_t)nas_len,
