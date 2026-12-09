@@ -842,6 +842,13 @@ static void engine_process_nas_event(struct ue_context *ctx,
 
         LOG_WRN(MM, "Registration Reject cause=%u%s", event->mm_cause,
                 integrity_ok ? " (integrity protected)" : "");
+        /* Discarded, it is not the answer: the request still waits for
+         * one under T3510. */
+        if (ue_mm_reject_discarded(event->mm_cause, integrity_ok)) {
+            LOG_WRN(MM, "Registration Reject cause=%u not integrity "
+                    "protected: discarded", event->mm_cause);
+            break;
+        }
         ctx->waiting_core_response = false;
         actions = ue_mm_on_registration_reject_ex(
             &ctx->mm, event->mm_cause, integrity_ok, event->has_t3346,

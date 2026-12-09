@@ -5,8 +5,8 @@
  *   - broadcast (BCCH, PCCH) never reaches the dedicated RRC paths nor
  *     NAS: a SIB-shaped {0x20} is not an RRCSetup, paging bytes that parse
  *     as a Registration Reject are not one.
- *   - a Registration Reject keeps its raw 5GMM cause in the snapshot (7,
- *     which MM has no name for, and 3).
+ *   - a Registration Reject keeps its raw 5GMM cause in the snapshot (7
+ *     and 3, both permanent rejects).
  *   - a temporary reject (#22) followed by RRCRelease, as UERANSIM sends
  *     them, is retried under T3511, each attempt on a fresh RRC setup; the
  *     fifth starts T3502 and nothing leaves while it runs.
@@ -35,6 +35,7 @@
  *   - a mobility update rejected #9 (§5.5.1.3.5) deletes the 5G-GUTI, TAI
  *     list, ngKSI and security context; once N1 is released (RRCRelease,
  *     or T3540's expiry) the initial registration leaves with the SUCI.
+ *     A plain Reject #76 is discarded: the request still waits.
  *   - T3510 (TS 24.501 §5.5.1.2.7 c): on a silent core it ends the wait 15 s
  *     after the request, releases the connection locally and counts the
  *     attempt; an unanswered RRC setup starts no T3510 and does not end the
@@ -1853,6 +1854,58 @@ static void run_cause9_on_update(bool release)
     rig_deinit(&r);
 }
 
+/*
+ * A plain Registration Reject #76 (7e 00 44 4c, §8.2.9) answers the
+ * initial request. 24501.txt:7420: "If the REGISTRATION REJECT message
+ * with 5GMM cause #76, #78, #81 or #82 was received without integrity
+ * protection, then the UE shall discard the message." The request still
+ * waits under its T3510: nothing is sent again, nothing counted.
+ */
+static void test_plain_reject76_discarded(void)
+{
+    static const uint8_t rej76[] = { 0x7e, 0x00, 0x44, 0x4c };
+    static struct engine_rig r;
+    uint64_t t3510, events_before;
+    int ul_before, reg_before;
+
+    rig_init(&r, "208010123456789");
+    r.answer_hb = true;
+    r.answer_setup = true;
+    assert(ue_engine_set_radio(&r.e, true) == 0);
+    setups_wanted = 1;
+    assert(rig_pump(&r, 5000, setups_reached));
+    (void)rig_settle(&r);
+    assert(r.e.ctx.waiting_core_response);
+    t3510 = r.e.ctx.mm.timers.t3510.expires_ms;
+    ul_before = r.ul_nas;
+    reg_before = r.reg_requests;
+
+    pthread_mutex_lock(&r.ev_lock);
+    events_before = r.events;
+    pthread_mutex_unlock(&r.ev_lock);
+    rig_send_dl_nas(&r, rej76, sizeof(rej76));
+    rig_wait_dl_wake(&r, events_before);
+    (void)rig_settle(&r);
+    (void)rig_pump(&r, 200, NULL);   /* an uplink, if any, reaches the gNB */
+    printf("  plain reject #76: mm=%d waiting=%d t3510=%llu (was %llu) "
+           "ul_nas=%d (was %d) reg_requests=%d counter=%u code=%u\n",
+           (int)r.e.ctx.mm.state, (int)r.e.ctx.waiting_core_response,
+           (unsigned long long)r.e.ctx.mm.timers.t3510.expires_ms,
+           (unsigned long long)t3510, r.ul_nas, ul_before, r.reg_requests,
+           (unsigned)r.e.ctx.mm.attempt_counter,
+           (unsigned)r.e.ctx.mm.last_reject_cause_code);
+    assert(r.e.ctx.waiting_core_response);
+    assert(r.e.ctx.mm.state == UE_MM_REGISTERING);
+    assert(r.e.ctx.mm.timers.t3510.expires_ms == t3510);
+    assert(r.ul_nas == ul_before && r.reg_requests == reg_before);
+    assert(r.e.ctx.mm.attempt_counter == 0);
+    assert(r.e.ctx.mm.last_reject_cause_code == 0);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  a plain reject #76 is discarded ok\n");
+}
+
 static void test_cause9_on_update_reregisters_with_suci(void)
 {
     run_cause9_on_update(false);
@@ -3021,6 +3074,7 @@ int main(void)
     repro_setup_discarded_after_local_release_same_sti();
     repro_release_without_t3582();
     test_cause9_on_update_reregisters_with_suci();
+    test_plain_reject76_discarded();
     test_update_keeps_sm_active_and_up_bound();
     test_update_failure_keeps_sessions();
     test_idle_update_is_integrity_protected();

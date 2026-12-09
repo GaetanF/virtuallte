@@ -3,7 +3,7 @@
  *
  *   - a Registration Reject keeps the raw 5GMM cause (TS 24.501 §9.11.3.2)
  *     in last_reject_cause_code until the next attempt clears it; a cause
- *     MM has no name for (7, 111) is kept as it came, never rewritten to 22.
+ *     handled as abnormal (111) is kept as it came, never rewritten to 22.
  *   - searching for a cell has no deadline: with no cell, MM stays
  *     SEARCHING / WAIT_CELL_SELECTION, registration still requested, no
  *     retry consumed, however long it waits.
@@ -1704,7 +1704,11 @@ static void mm_update_congested(struct ue_mm_ctx *mm)
 
 /*
  * A DL NAS TRANSPORT stops T3346 (24501.txt:6479); the update is then
- * started "if still necessary" (24501.txt:8935).
+ * started "if still necessary" (24501.txt:8935). The network signals on
+ * the connection: T3540 stops too, as §5.3.1.3 has it in its cases b, f
+ * and i (3674), applied to the T3540 of #22 (case j), so that the update
+ * goes on that connection uncut. A Configuration Update Command the same
+ * (3671).
  */
 static void test_t3346_stopped_by_dl_nas_transport(void)
 {
@@ -1712,8 +1716,10 @@ static void test_t3346_stopped_by_dl_nas_transport(void)
     unsigned act;
 
     mm_update_congested(&mm);
+    assert(ue_nas_timer_running(&mm.timers.t3540));
     act = ue_mm_on_dl_nas_transport(&mm);
     assert(!ue_nas_timer_running(&mm.timers.t3346));
+    assert(!ue_nas_timer_running(&mm.timers.t3540));
     assert(act & UE_MM_ACT_START_REGISTRATION);
     assert(mm.procedure == UE_MM_PROC_REGISTRATION);
 
@@ -1731,8 +1737,10 @@ static void test_t3346_stopped_by_config_update_command(void)
     unsigned act;
 
     mm_update_congested(&mm);
+    assert(ue_nas_timer_running(&mm.timers.t3540));
     act = ue_mm_on_configuration_update_command(&mm);
     assert(!ue_nas_timer_running(&mm.timers.t3346));
+    assert(!ue_nas_timer_running(&mm.timers.t3540));
     assert(act & UE_MM_ACT_START_REGISTRATION);
     printf("  Configuration Update Command stops T3346 ok\n");
 }
@@ -2362,6 +2370,62 @@ static void test_initial_reject22_short_t3346_waits_for_t3540(void)
     printf("  a registration released by T3346 waits for T3540 ok\n");
 }
 
+/*
+ * While a registration waits for T3540 (here the initial one #9 asks for
+ * after an update), a new request, a mobility or periodic trigger or a TAI
+ * change leaves it as it is: no procedure on the connection being
+ * released, and still an initial registration.
+ */
+static void test_requests_during_t3540_hold_keep_it(void)
+{
+    struct ue_mm_ctx mm;
+    int i;
+
+    for (i = 0; i < 4; i++) {
+        mm_update_sent(&mm, 1000);
+        (void)ue_mm_on_registration_reject_ex(&mm, 9, true, false, 0, 2000,
+                                              &env_n1);
+        switch (i) {
+        case 0: ue_mm_request_register(&mm); break;
+        case 1: ue_mm_request_mobility_update(&mm); break;
+        case 2: ue_mm_request_periodic_update(&mm); break;
+        default: ue_mm_on_tai_changed(&mm); break;
+        }
+        assert(mm.procedure == UE_MM_PROC_IDLE);
+        assert(mm.register_requested);
+        assert(mm.pending_reg_type == UE_MM_REG_INITIAL);
+        assert(mm.state == UE_MM_DEREGISTERED);
+        ue_mm_on_idle(&mm, 3000);
+        assert(mm.procedure == UE_MM_PROC_REGISTRATION);
+        assert(mm.pending_reg_type == UE_MM_REG_INITIAL);
+    }
+    printf("  requests while T3540 holds the registration keep it ok\n");
+}
+
+/*
+ * An initial registration rejected #9 is the abnormal case (7738): T3511
+ * holds the retry. The network's release stops T3540 (3679 points at
+ * §5.5.1.3.5 and §5.6.1.5, the update and the service request); the retry
+ * still waits for T3511.
+ */
+static void test_initial_cause9_release_waits_for_t3511(void)
+{
+    struct ue_mm_ctx mm;
+
+    mm_registration_sent(&mm, 1000);
+    (void)ue_mm_on_registration_reject_ex(&mm, 9, true, false, 0, 2000,
+                                          &env_n1);
+    assert(mm.attempt_counter == 1);
+    assert(mm.timers.t3511.expires_ms == 12000);
+    assert(ue_nas_timer_running(&mm.timers.t3540));
+    ue_mm_on_idle(&mm, 4000);
+    assert(!ue_nas_timer_running(&mm.timers.t3540));
+    assert(mm.procedure == UE_MM_PROC_IDLE);
+    assert(ue_mm_tick(&mm, 11999, &env_cell) == UE_MM_ACT_NONE);
+    assert(ue_mm_tick(&mm, 12000, &env_cell) & UE_MM_ACT_START_REGISTRATION);
+    printf("  an initial #9 released: the retry waits for T3511 ok\n");
+}
+
 int main(void)
 {
     printf("ue_mm_test\n");
@@ -2446,6 +2510,8 @@ int main(void)
     test_cause13_update_stays_registered();
     test_unprotected_76_78_81_82_discarded();
     test_initial_reject22_short_t3346_waits_for_t3540();
+    test_requests_during_t3540_hold_keep_it();
+    test_initial_cause9_release_waits_for_t3511();
     printf("ue_mm_test: all passed\n");
     return 0;
 }

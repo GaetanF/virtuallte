@@ -77,7 +77,7 @@ struct ue_mm_cause_actions {
     bool reset_counter, counter_path;
     bool initial_registration;   /* then an initial registration */
     bool abnormal, counter_to_5;
-    bool permanent;              /* the registration is not retried */
+    bool permanent;              /* shown to the host as permanent */
     enum ue_mm_state next_state;
     enum ue_mm_substate next_sub;
     enum ue_5gs_update_status us;   /* 0: left as it is */
@@ -169,6 +169,10 @@ unsigned ue_mm_on_registration_reject(struct ue_mm_ctx *mm, uint8_t gmm_cause,
  * for the causes of §5.3.1.3 a, c and j; the registration #9 or #10 asks
  * for after an update waits for N1 to be released.
  */
+/* §5.5.1.2.5, §5.5.1.3.5 (and §4.4.4.2 e): a Registration Reject with
+ * #76, #78, #81 or #82 received without integrity protection is
+ * discarded, as if it had not arrived. */
+bool ue_mm_reject_discarded(uint8_t gmm_cause, bool integrity_protected);
 unsigned ue_mm_on_registration_reject_ex(struct ue_mm_ctx *mm,
                                          uint8_t gmm_cause,
                                          bool integrity_protected,

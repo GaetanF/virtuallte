@@ -661,6 +661,21 @@ static bool mm_usim_invalid(const struct ue_mm_ctx *mm)
     return true;
 }
 
+/*
+ * A registration already wanted waits for T3540 to end (see
+ * mm_restart_if_required): a new request leaves it as it is, its type
+ * included, rather than start on the connection T3540 is about to release.
+ * Under T3346 the request is recorded as T3346 records it.
+ */
+static bool mm_t3540_holds(const struct ue_mm_ctx *mm)
+{
+    if (!mm->register_requested || mm->procedure != UE_MM_PROC_IDLE ||
+        !ue_nas_timer_running(&mm->timers.t3540))
+        return false;
+    LOG_DBG(MM, "registration requested: one already waits for T3540");
+    return true;
+}
+
 void ue_mm_request_register(struct ue_mm_ctx *mm)
 {
     if (mm_usim_invalid(mm) || mm_procedure_running(mm))
@@ -670,7 +685,7 @@ void ue_mm_request_register(struct ue_mm_ctx *mm)
         (void)mm_t3346_defers(mm);
         return;
     }
-    if (mm_request_deferred(mm))
+    if (mm_t3540_holds(mm) || mm_request_deferred(mm))
         return;
     mm->register_requested = true;
     mm_set_pending_initial_registration(mm);
@@ -686,7 +701,7 @@ void ue_mm_request_mobility_update(struct ue_mm_ctx *mm)
         (void)mm_t3346_defers(mm);
         return;
     }
-    if (mm_request_deferred(mm))
+    if (mm_t3540_holds(mm) || mm_request_deferred(mm))
         return;
     mm->register_requested = true;
     mm_set_pending_mobility_update(mm);
@@ -702,7 +717,7 @@ void ue_mm_request_periodic_update(struct ue_mm_ctx *mm)
         (void)mm_t3346_defers(mm);
         return;
     }
-    if (mm_request_deferred(mm))
+    if (mm_t3540_holds(mm) || mm_request_deferred(mm))
         return;
     mm->register_requested = true;
     mm_set_pending_periodic_update(mm);
@@ -1041,6 +1056,13 @@ static unsigned mm_apply_reject_row(struct ue_mm_ctx *mm, uint8_t gmm_cause,
     return actions;
 }
 
+bool ue_mm_reject_discarded(uint8_t gmm_cause, bool integrity_protected)
+{
+    return !integrity_protected &&
+           (gmm_cause == 76 || gmm_cause == 78 || gmm_cause == 81 ||
+            gmm_cause == 82);
+}
+
 unsigned ue_mm_on_registration_reject_ex(struct ue_mm_ctx *mm,
                                          uint8_t gmm_cause,
                                          bool integrity_protected,
@@ -1054,9 +1076,7 @@ unsigned ue_mm_on_registration_reject_ex(struct ue_mm_ctx *mm,
 
     /* §5.5.1.2.5, §5.5.1.3.5 (and §4.4.4.2 e): received without integrity
      * protection, #76, #78, #81 and #82 are discarded. */
-    if (!integrity_protected &&
-        (gmm_cause == 76 || gmm_cause == 78 || gmm_cause == 81 ||
-         gmm_cause == 82)) {
+    if (ue_mm_reject_discarded(gmm_cause, integrity_protected)) {
         LOG_WRN(MM, "Registration Reject #%u not integrity protected: "
                 "discarded", (unsigned)gmm_cause);
         return UE_MM_ACT_NONE;
@@ -1101,9 +1121,11 @@ unsigned ue_mm_on_registration_reject_ex(struct ue_mm_ctx *mm,
 /*
  * T3346 stopped by a message (§5.4.4.3, §5.4.5.3.3): what it held starts
  * if still needed (§5.5.1.2.5, §5.5.1.3.5 #22). The network signals on the
- * connection instead of releasing it: T3540 stops too, as §5.3.1.3 has it
- * for a DL NAS TRANSPORT and a network-initiated 5GMM procedure
- * (24501.txt:3671, 3674), and the registration goes on that connection.
+ * connection instead of releasing it, so T3540 stops too and the
+ * registration goes on that connection. §5.3.1.3 states this stop for a
+ * DL NAS TRANSPORT and a network-initiated 5GMM procedure in its cases b,
+ * f and i (24501.txt:3671, 3674); it is applied here to the T3540 of #22
+ * (case j) as well, which no text stops otherwise.
  */
 static unsigned mm_stop_t3346(struct ue_mm_ctx *mm)
 {
