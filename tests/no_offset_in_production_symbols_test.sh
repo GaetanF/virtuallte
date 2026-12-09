@@ -1,6 +1,7 @@
 #!/bin/sh
-# The daemon carries none of the engine clock's test seams: the advance of
-# ue_timers_now_ms() exists only in test builds (VLTE_TEST_HOOKS).
+# The daemon carries none of the test seams: the advance of
+# ue_timers_now_ms() and the RLS heartbeat timeout setter exist only in test
+# builds (VLTE_TEST_HOOKS).
 # Linux only, where the daemon is built: a missing daemon is a failure. On
 # Darwin the daemon does not build, so the check is skipped, never passed.
 # Usage: tests/no_offset_in_production_symbols_test.sh ./virtuallte
@@ -25,11 +26,12 @@ if ! printf '%s\n' "$syms" | grep -q ue_timers_to_mono_ms; then
     echo "FAIL $0: no ue_timers_to_mono_ms in $bin (stripped?): nothing checked"
     exit 1
 fi
-for sym in ue_timers_test_advance_ms g_test_offset_ms; do
+for sym in ue_timers_test_advance_ms g_test_offset_ms \
+           ue_ran_transport_test_set_hb_timeout; do
     n=$(printf '%s\n' "$syms" | grep -c "$sym" || true)
     if [ "$n" != 0 ]; then
         echo "FAIL $0: $bin has $n $sym symbol(s)"
         exit 1
     fi
 done
-echo "PASS $0: ue_timers_to_mono_ms present, no ue_timers_test_advance_ms nor g_test_offset_ms in $bin"
+echo "PASS $0: ue_timers_to_mono_ms present, no ue_timers_test_advance_ms, g_test_offset_ms nor ue_ran_transport_test_set_hb_timeout in $bin"

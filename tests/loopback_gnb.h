@@ -261,7 +261,12 @@ static inline int loopback_gnb_extract_ul_nas(const uint8_t *rrc, size_t len,
  * test thread, one fake gNB acting as cell sti.
  *
  * What the gNB does with what the UE sends (rig_pump):
- *   HEARTBEAT   acknowledged at -80 dBm when answer_hb.
+ *   anything    ignored when drop_ul (default false): the uplink is lost,
+ *               heartbeats and NAS alike, and the gNB learns nothing.
+ *   HEARTBEAT   stamped in gnb_last_hb_rx_ms (real monotonic ms), then
+ *               acknowledged at -80 dBm when answer_hb (default true).
+ *               answer_hb false with drop_ul false is a one-way loss: the
+ *               UE loses the cell while the gNB still hears it.
  *   UL-CCCH     an RRCSetupRequest: setup_requests++, and the next UL-DCCH
  *               is taken as its RRCSetupComplete (awaiting_complete, re-armed
  *               at each one). The gNB answers RRCSetup only when
@@ -282,6 +287,8 @@ struct engine_rig {
     struct sockaddr_in ue;          /* valid once ue_known */
     bool ue_known;
     bool answer_hb, answer_setup;
+    bool drop_ul;
+    uint64_t gnb_last_hb_rx_ms;     /* real ms of the last UE heartbeat */
     bool awaiting_complete;
     int setup_requests, setup_completes, reg_requests, ul_nas;
     uint8_t last_ul_nas[128];
@@ -416,6 +423,7 @@ static inline void rig_init(struct engine_rig *r, const char *imsi)
     memset(r, 0, sizeof(*r));
     loopback_gnb_open(&r->gnb);
     r->sti = ENGINE_RIG_STI;
+    r->answer_hb = true;
     rc = ue_instance_config_set_defaults(&cfg);
     assert(rc == 0);
     snprintf(cfg.sim.imsi, sizeof(cfg.sim.imsi), "%s", imsi);
@@ -487,9 +495,12 @@ static inline bool rig_serve(struct engine_rig *r, int timeout_ms)
 
     if (type < 0)
         return false;
+    if (r->drop_ul)
+        return true;
     r->ue = from;
     r->ue_known = true;
     if (type == UE_RLS_HEARTBEAT) {
+        r->gnb_last_hb_rx_ms = mono_now_ms();
         if (r->answer_hb)
             loopback_gnb_send_hb_ack(&r->gnb, &from, r->sti, -80);
         return true;

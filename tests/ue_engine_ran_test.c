@@ -14,6 +14,8 @@
  *     wake-up at all), and registers once the gNB answers.
  *   - forgetting the network context (RAN loss while registered, radio
  *     off) drops the host data binding: no stale PSI is resumed.
+ *   - one-way loss: with heartbeat acks lost, the UE goes LOST while the
+ *     gNB keeps hearing its heartbeats; with the uplink lost, it hears none.
  *   - the rig's virtual clock: an engine deadline fires on virtual time,
  *     rig_run_until wakes the engine once per deadline reached, a downlink
  *     the rig sends during it is handled before virtual time moves on, and
@@ -298,6 +300,7 @@ static void test_forget_drops_host_binding(void)
     int rc;
 
     rig_init(&r, "208010123456789");
+    r.answer_hb = false;
     assert(ue_engine_set_radio(&r.e, true) == 0);
 
     /* RAN loss while registered with an active PDU session. */
@@ -566,6 +569,67 @@ static void test_rig_no_spin_invariant(void)
     printf("  no-spin invariant held ok\n");
 }
 
+static bool ran_connected(struct engine_rig *r)
+{
+    return atomic_load(&r->e.ctx.ran.state) == UE_RAN_TRANSPORT_CONNECTED;
+}
+
+static bool ran_lost(struct engine_rig *r)
+{
+    return atomic_load(&r->e.ctx.ran.state) == UE_RAN_TRANSPORT_LOST;
+}
+
+/*
+ * One-way loss: the gNB stops acknowledging (answer_hb false) but still
+ * hears the UE. The UE loses the cell, and keeps heartbeating while LOST,
+ * so the gNB side sees it alive through the second after the loss. Then
+ * the uplink is lost too (drop_ul): the gNB hears nothing, and acks
+ * nothing even with answer_hb back on, so the UE stays LOST.
+ *
+ * Heartbeats run on a 1 s cadence and the ack to one lands right after it:
+ * with the 2 s default timeout, LOST would fall a few ms before a heartbeat
+ * that is itself 1 s after the previous one, leaving no margin in a 1 s
+ * window. A 1500 ms timeout puts LOST half an interval before the next
+ * heartbeat. All times here are real: the transport's clock.
+ */
+static void test_one_way_loss_keeps_gnb_side_alive(void)
+{
+    static struct engine_rig r;
+    uint64_t lost_at, hb_before;
+
+    rig_init(&r, "208010123456789");
+    r.answer_setup = false;
+    assert(r.answer_hb && !r.drop_ul);       /* the rig's defaults */
+    ue_ran_transport_test_set_hb_timeout(&r.e.ctx.ran, 1500);
+    assert(ue_engine_set_radio(&r.e, true) == 0);
+    assert(rig_pump(&r, 2000, ran_connected));
+
+    r.answer_hb = false;
+    assert(rig_pump(&r, 1500 + r.e.ctx.ran.heartbeat_interval_ms + 500,
+                    ran_lost));
+    lost_at = mono_now_ms();
+    hb_before = r.gnb_last_hb_rx_ms;
+    (void)rig_pump(&r, 1000, NULL);
+    printf("  one-way loss: last heartbeat %lld ms before LOST, next %lld ms "
+           "after\n", (long long)(lost_at - hb_before),
+           (long long)(r.gnb_last_hb_rx_ms - lost_at));
+    assert(r.gnb_last_hb_rx_ms > lost_at);
+    assert(r.gnb_last_hb_rx_ms <= mono_now_ms());
+    assert(ran_lost(&r));
+
+    /* Both ways: nothing reaches the gNB, nothing comes back. */
+    r.drop_ul = true;
+    r.answer_hb = true;
+    hb_before = r.gnb_last_hb_rx_ms;
+    (void)rig_pump(&r, 1200, NULL);
+    assert(r.gnb_last_hb_rx_ms == hb_before);
+    assert(ran_lost(&r));
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  one-way loss keeps the gNB side alive ok\n");
+}
+
 int main(void)
 {
     printf("ue_engine_ran_test\n");
@@ -581,6 +645,7 @@ int main(void)
     test_rig_counts_deadline_ticks();
     test_rig_downlink_handled_on_virtual_time();
     test_rig_no_spin_invariant();
+    test_one_way_loss_keeps_gnb_side_alive();
     printf("ue_engine_ran_test: all passed\n");
     return 0;
 }

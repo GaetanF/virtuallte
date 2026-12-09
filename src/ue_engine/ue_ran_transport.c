@@ -216,6 +216,19 @@ void ue_ran_transport_init(struct ue_ran_transport_ctx *t)
                 "will recheck every 50 ms", errno);
 }
 
+#ifdef VLTE_TEST_HOOKS
+void ue_ran_transport_test_set_hb_timeout(struct ue_ran_transport_ctx *t,
+                                          uint32_t ms)
+{
+    if (!t)
+        return;
+    pthread_mutex_lock(&t->link_lock);
+    t->heartbeat_timeout_ms = ms;
+    pthread_mutex_unlock(&t->link_lock);
+    ran_wake(t);   /* the thread may sleep until an expiry of the old value */
+}
+#endif
+
 void ue_ran_transport_set_data_rx_cb(struct ue_ran_transport_ctx *t,
                                      void (*cb)(void *), void *ctx)
 {
