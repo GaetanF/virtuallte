@@ -277,22 +277,35 @@ static void restart_gnb(struct loopback *lb)
     assert(mono_now_ms() - start < 500);
 }
 
+/* What the core and gNB do with one RLS datagram the UE sent. */
+static void loopback_handle(struct loopback *lb, const uint8_t *wire,
+                            ssize_t n);
+
 /* Serve one RLS datagram. Returns false on receive timeout. */
 static bool loopback_step(struct loopback *lb)
 {
-    uint8_t wire[2048], nas[1024];
+    uint8_t wire[2048];
     socklen_t ue_len = sizeof(lb->ue);
     ssize_t n = recvfrom(lb->fd, wire, sizeof(wire), 0,
                          (struct sockaddr *)&lb->ue, &ue_len);
-    struct ue_rls_message msg;
 
     if (n < 0) {
         assert(errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR);
         return false;
     }
+    loopback_handle(lb, wire, n);
+    return true;
+}
+
+static void loopback_handle(struct loopback *lb, const uint8_t *wire,
+                            ssize_t n)
+{
+    uint8_t nas[1024];
+    struct ue_rls_message msg;
+
     if (lb->silent ||
         ue_rls_decode(&ue_rls_default_version, wire, (size_t)n, &msg) < 0)
-        return true;
+        return;
     if (msg.type == UE_RLS_HEARTBEAT) {
         uint8_t ack[17] = { UE_RLS_COMPAT_MARKER, UE_RLS_DEFAULT_VERSION_MAJOR,
                             UE_RLS_DEFAULT_VERSION_MINOR,
@@ -303,11 +316,11 @@ static bool loopback_step(struct loopback *lb)
             ack[5 + i] = (uint8_t)(gnb_sti >> (56 - 8 * i));
         assert(sendto(lb->fd, ack, sizeof(ack), 0, (struct sockaddr *)&lb->ue,
                       sizeof(lb->ue)) == sizeof(ack));
-        return true;
+        return;
     }
     if (msg.type != UE_RLS_PDU_TRANSMISSION ||
         msg.u.pdu_tx.pdu_type != UE_RLS_PDU_TYPE_RRC)
-        return true;
+        return;
     if (msg.u.pdu_tx.payload == UE_RRC_CHANNEL_UL_CCCH)
         lb->setup_requests++;
     if (lb->rrc_lost) {
@@ -332,7 +345,7 @@ static bool loopback_step(struct loopback *lb)
                               3))
                 lb->registration_requests++;
             lb->ul_dropped++;
-            return true;
+            return;
         }
         lb->rrc_lost = false;
     }
@@ -341,7 +354,7 @@ static bool loopback_step(struct loopback *lb)
         lb->setup = true;
         send_rrc(lb->fd, &lb->ue, UE_RRC_CHANNEL_DL_CCCH, rrc_setup,
                  sizeof(rrc_setup));
-        return true;
+        return;
     }
     if (!lb->setup_complete && lb->setup &&
         msg.u.pdu_tx.payload == UE_RRC_CHANNEL_UL_DCCH) {
@@ -360,12 +373,12 @@ static bool loopback_step(struct loopback *lb)
         } else {
             loopback_auth(lb);
         }
-        return true;
+        return;
     }
     int nas_len = extract_ul_nas(msg.u.pdu_tx.pdu, msg.u.pdu_tx.pdu_len,
                                  nas, sizeof(nas));
     if (nas_len < 3)
-        return true;
+        return;
     uint8_t *plain = nas;
     int plen = nas_len;
     if (nas[1] != 0 && nas_len > 7) {
@@ -380,7 +393,7 @@ static bool loopback_step(struct loopback *lb)
             lb->unanswered_est++;
             lb->last_est_ms = ue_timers_now_ms();
         }
-        return true;
+        return;
     }
     if (lb->forget_on_next && plain != nas) {
         /*
@@ -411,7 +424,7 @@ static bool loopback_step(struct loopback *lb)
         }
         assert(dl_len > 0);
         send_nas(lb->fd, &lb->ue, dl, (size_t)dl_len);
-        return true;
+        return;
     }
     if (plain[2] == NAS_MSG_IDENTITY_REQUEST + 1 && !lb->auth) {
         /* Identity Response: 5GS mobile identity LV-E, then the SUCI. */
@@ -462,7 +475,6 @@ static bool loopback_step(struct loopback *lb)
         if (psi == 1)
             lb->internet = false;
     }
-    return true;
 }
 
 /* Serve the UE for up to ms, stopping early once done(lb) holds. */
@@ -895,17 +907,25 @@ static bool got_reject9(const struct loopback *lb)
     return lb->rejects9 >= 1;
 }
 
+static bool reauthenticated(const struct loopback *lb)
+{
+    return lb->smc_completes >= 2;
+}
+
 /*
  * Both sessions up, then the core restarts and forgets the UE. The host's
  * disconnect makes the UE send a protected Release Request; the core answers
- * it per mode (a synthetic stimulus, see the loopback step).
+ * it per mode (a synthetic stimulus, see the loopback step). The UE's
+ * reaction is awaited on settled (NULL: a fixed quiet window); the snapshot
+ * taken at the end goes to snap.
  */
 static void core_restart_answer(enum loopback_unknown_guti mode,
                                 bool (*done)(const struct loopback *),
-                                struct loopback *out)
+                                bool (*settled)(const struct loopback *),
+                                struct loopback *out,
+                                struct ue_engine_snapshot *snap)
 {
     struct loopback *lb = out;
-    struct ue_engine_snapshot snap;
 
     memset(lb, 0, sizeof(*lb));
     lb->seq = 1;
@@ -913,17 +933,19 @@ static void core_restart_answer(enum loopback_unknown_guti mode,
     lb->unknown_guti = mode;
     loopback_start_bridge(lb);
     assert(loopback_pump(lb, 10000, both_up));
-    assert(snapshot_matches(UE_SM_ACTIVE, &snap));
+    assert(snapshot_matches(UE_SM_ACTIVE, snap));
     loopback_core_restart(lb);
     assert(state_bridge_request_disconnect() == 0);
     assert(loopback_pump(lb, 2000, done));
     assert(lb->identity_requests == (mode == LB_UNKNOWN_GUTI_IDENTITY_REQ));
     assert(lb->rejects9 == (mode == LB_UNKNOWN_GUTI_REJECT9));
     /* Let the UE react; it must neither crash nor hang. */
-    loopback_pump(lb, 1500, NULL);
-    assert(state_bridge_get_snapshot(&snap) == 0);
+    if (settled)
+        assert(loopback_pump(lb, 10000, settled));
+    loopback_pump(lb, settled ? 300 : 1500, NULL);
+    assert(state_bridge_get_snapshot(snap) == 0);
     printf("  core restart (mode %d): mm_state %d sm_state %d, auths %d, smc %d\n",
-           (int)mode, (int)snap.mm_state, (int)snap.sm_state, lb->auths,
+           (int)mode, (int)snap->mm_state, (int)snap->sm_state, lb->auths,
            lb->smc_completes);
     state_bridge_shutdown_default();
     close(lb->fd);
@@ -936,20 +958,24 @@ static void core_restart_answer(enum loopback_unknown_guti mode,
 static void test_core_restart_identity_request_counted_and_reauth_is_fresh(void)
 {
     struct loopback lb;
+    struct ue_engine_snapshot snap;
 
     core_restart_answer(LB_UNKNOWN_GUTI_IDENTITY_REQ, got_identity_request,
-                        &lb);
+                        reauthenticated, &lb, &snap);
     assert(lb.identity_requests == 1);
     assert(lb.auths == 2);
     assert(memcmp(lb.rand_first, lb.rand_last, sizeof(lb.rand_first)) != 0);
     assert(lb.smc_completes == 2);
+    assert(snap.mm_state == UE_MM_REGISTERED_HOME);
 }
 
 static void test_core_restart_mode_rejects_9(void)
 {
     struct loopback lb;
+    struct ue_engine_snapshot snap;
 
-    core_restart_answer(LB_UNKNOWN_GUTI_REJECT9, got_reject9, &lb);
+    core_restart_answer(LB_UNKNOWN_GUTI_REJECT9, got_reject9, NULL, &lb,
+                        &snap);
     assert(lb.rejects9 == 1);
 }
 
@@ -962,6 +988,60 @@ static bool ue_reacted_to_restart(const struct loopback *lb)
 static bool release_dropped(const struct loopback *lb)
 {
     return lb->ul_dropped >= 1;
+}
+
+/*
+ * What a restarted gNB drops is counted, a Registration Request included
+ * (TS 24.501 §8.2.6, message type 0x41): a well-formed ULInformationTransfer
+ * carrying a plain Registration Request, then one carrying it behind the
+ * 7-octet header of a security-protected message (§9.1.1, integrity only,
+ * so the message stays readable), and one carrying another message, which
+ * is dropped without being counted as a Registration Request.
+ */
+static void inject_ul_nas(struct loopback *lb, const uint8_t *nas, size_t len)
+{
+    uint8_t rrc[256], wire[512];
+    struct ue_rrc_bitwriter bw;
+    int n;
+
+    ue_rrc_bw_init(&bw, rrc, sizeof(rrc));
+    assert(ue_rrc_bw_put_bits(&bw, 7, 5) == 0);     /* as extract_ul_nas reads */
+    assert(ue_rrc_bw_put_bits(&bw, 0, 1) == 0);
+    assert(ue_rrc_bw_put_bits(&bw, 4, 3) == 0);
+    assert(ue_rrc_bw_put_bits(&bw, len, 8) == 0);
+    assert(ue_rrc_bw_put_bytes(&bw, nas, len) == 0);
+    n = ue_rls_encode_pdu_transmission(&ue_rls_default_version, wire,
+                                       sizeof(wire), gnb_sti,
+                                       UE_RLS_PDU_TYPE_RRC, 0,
+                                       UE_RRC_CHANNEL_UL_DCCH, rrc,
+                                       (uint32_t)ue_rrc_bw_byte_len(&bw));
+    assert(n > 0);
+    loopback_handle(lb, wire, n);
+}
+
+static void test_dropped_registration_request_is_counted(void)
+{
+    static struct loopback lb;
+    static const uint8_t plain_reg[] = { 0x7e, 0x00, 0x41, 0x79, 0x00, 0x0d,
+                                         0x01, 0x02, 0xf8, 0x10, 0x00, 0x00,
+                                         0x00, 0x00, 0x00, 0x00, 0x00, 0x01 };
+    static const uint8_t protected_reg[] = { 0x7e, 0x01, 0x12, 0x34, 0x56,
+                                             0x78, 0x00,
+                                             0x7e, 0x00, 0x41, 0x79, 0x00 };
+    static const uint8_t other[] = { 0x7e, 0x00, 0x5e, 0x00, 0x00, 0x00 };
+
+    memset(&lb, 0, sizeof(lb));
+    lb.sub = &default_subscriber;
+    lb.rrc_lost = true;
+
+    inject_ul_nas(&lb, plain_reg, sizeof(plain_reg));
+    assert(lb.ul_dropped == 1 && lb.registration_requests == 1);
+    inject_ul_nas(&lb, protected_reg, sizeof(protected_reg));
+    assert(lb.ul_dropped == 2 && lb.registration_requests == 2);
+    inject_ul_nas(&lb, other, sizeof(other));
+    assert(lb.ul_dropped == 3 && lb.registration_requests == 2);
+    printf("  dropped uplink: %d dropped, %d Registration Requests counted\n",
+           lb.ul_dropped, lb.registration_requests);
 }
 
 /* Both sessions up, then the gNB restarts (see restart_gnb). */
@@ -1059,6 +1139,7 @@ int main(void)
     run_scenario(false, 4);
     test_core_restart_identity_request_counted_and_reauth_is_fresh();
     test_core_restart_mode_rejects_9();
+    test_dropped_registration_request_is_counted();
     repro_gnb_fast_restart();
     repro_ul_nas_unanswered_after_gnb_restart();
     return 0;
