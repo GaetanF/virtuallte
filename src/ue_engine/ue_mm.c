@@ -577,6 +577,7 @@ void ue_mm_init(struct ue_mm_ctx *mm, bool radio_on, bool sim_present)
     mm->usim_invalid_5gs = false;
     mm->plmn_forbidden = false;
     mm->forbidden_refusal_noted = false;
+    mm->t3540_after_accept = false;
     memset(&mm->timers, 0, sizeof(mm->timers));
     mm->timers.t3502_value_ms = UE_MM_T3502_DEFAULT_MS;
     mm->timers.t3512_value_ms = UE_MM_T3512_DEFAULT_MS;
@@ -1019,8 +1020,33 @@ static uint64_t mm_t3346_default_ms(void)
 void ue_mm_start_t3540(struct ue_mm_ctx *mm, uint64_t now_ms)
 {
     ue_nas_timer_start(&mm->timers.t3540, now_ms, UE_MM_T3540_MS);
+    mm->t3540_after_accept = false;
     LOG_DBG(MM, "T3540 started: %u ms", (unsigned)UE_MM_T3540_MS);
 }
+
+void ue_mm_start_t3540_after_accept(struct ue_mm_ctx *mm, uint64_t now_ms)
+{
+    ue_mm_start_t3540(mm, now_ms);
+    mm->t3540_after_accept = true;
+}
+
+/* In case b of §5.3.1.3 (24501.txt:3666-3674) the network signalling on
+ * the connection instead of releasing it stops T3540; in the other cases
+ * T3540 runs on. */
+static void mm_network_signalling_stops_t3540(struct ue_mm_ctx *mm)
+{
+    if (!mm->t3540_after_accept || !ue_nas_timer_running(&mm->timers.t3540))
+        return;
+    ue_nas_timer_stop(&mm->timers.t3540);
+    mm->t3540_after_accept = false;
+    LOG_DBG(MM, "T3540 stopped: the network signals on the connection");
+}
+
+void ue_mm_on_network_common_procedure(struct ue_mm_ctx *mm)
+{
+    mm_network_signalling_stops_t3540(mm);
+}
+
 
 /*
  * §5.3.1.3 a: T3540 starts for #7, #11, #12, #13, #15,
@@ -1192,30 +1218,30 @@ unsigned ue_mm_on_registration_reject_ex(struct ue_mm_ctx *mm,
 
 /*
  * T3346 stopped by a message (§5.4.4.3, §5.4.5.3.3): what it held starts
- * if still needed (§5.5.1.2.5, §5.5.1.3.5 #22). The network signals on the
- * connection instead of releasing it, so T3540 stops too and the
- * registration goes on that connection. §5.3.1.3 states this stop for a
- * DL NAS TRANSPORT and a network-initiated 5GMM procedure in its cases b,
- * f and i (24501.txt:3671, 3674); it is applied here to the T3540 of #22
- * (case j) as well, which no text stops otherwise.
+ * if still needed (§5.5.1.2.5, §5.5.1.3.5 #22), once T3540 no longer
+ * holds it. The T3540 of #22 (case j of §5.3.1.3) is not stopped by these
+ * messages: it ends with the release of N1 or its expiry.
  */
 static unsigned mm_stop_t3346(struct ue_mm_ctx *mm)
 {
     if (!ue_nas_timer_running(&mm->timers.t3346))
         return UE_MM_ACT_NONE;
     ue_nas_timer_stop(&mm->timers.t3346);
-    ue_nas_timer_stop(&mm->timers.t3540);
     LOG_INF(MM, "T3346 stopped by the network");
     return mm_restart_if_required(mm);
 }
 
 unsigned ue_mm_on_dl_nas_transport(struct ue_mm_ctx *mm)
 {
+    mm_network_signalling_stops_t3540(mm);
     return mm_stop_t3346(mm);
 }
 
-unsigned ue_mm_on_configuration_update_command(struct ue_mm_ctx *mm)
+unsigned ue_mm_on_configuration_update_command(struct ue_mm_ctx *mm,
+                                                bool ack_requested)
 {
+    if (ack_requested)
+        mm_network_signalling_stops_t3540(mm);
     return mm_stop_t3346(mm);
 }
 

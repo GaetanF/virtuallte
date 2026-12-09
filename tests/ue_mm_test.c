@@ -38,7 +38,8 @@
  *     case. T3346 holds every registration until its expiry, runs on into
  *     DEREGISTERED, and a DL NAS TRANSPORT or a Configuration Update
  *     Command stops it. T3540 (10 s) follows such rejects and releases N1
- *     locally on expiry; a release by the network stops it.
+ *     locally on expiry; a release by the network stops it, those messages
+ *     do not (only a T3540 started after an Accept stops on them).
  *   - the 5GMM cause table (ue_mm_cause_lookup) for an integrity protected
  *     reject of an initial registration (§5.5.1.2.5), an update
  *     (§5.5.1.3.5) and a service request (§5.6.1.5), each row quoting
@@ -1704,11 +1705,10 @@ static void mm_update_congested(struct ue_mm_ctx *mm)
 
 /*
  * A DL NAS TRANSPORT stops T3346 (24501.txt:6479); the update is then
- * started "if still necessary" (24501.txt:8935). The network signals on
- * the connection: T3540 stops too, as §5.3.1.3 has it in its cases b, f
- * and i (3674), applied to the T3540 of #22 (case j), so that the update
- * goes on that connection uncut. A Configuration Update Command the same
- * (3671).
+ * started "if still necessary" (24501.txt:8935). The T3540 of #22 (case j
+ * of §5.3.1.3) is not stopped: only cases b, f and i stop T3540 on a DL
+ * NAS TRANSPORT (24501.txt:3666, 3674). The update waits for T3540 to end,
+ * by the release of N1 or by its expiry.
  */
 static void test_t3346_stopped_by_dl_nas_transport(void)
 {
@@ -1718,8 +1718,15 @@ static void test_t3346_stopped_by_dl_nas_transport(void)
     mm_update_congested(&mm);
     assert(ue_nas_timer_running(&mm.timers.t3540));
     act = ue_mm_on_dl_nas_transport(&mm);
+    printf("  DL NAS TRANSPORT under T3346 and T3540 (j): act=%#x t3346=%d "
+           "t3540=%d proc=%d\n", act,
+           (int)ue_nas_timer_running(&mm.timers.t3346),
+           (int)ue_nas_timer_running(&mm.timers.t3540), (int)mm.procedure);
     assert(!ue_nas_timer_running(&mm.timers.t3346));
-    assert(!ue_nas_timer_running(&mm.timers.t3540));
+    assert(ue_nas_timer_running(&mm.timers.t3540));
+    assert(act == UE_MM_ACT_NONE);
+    assert(mm.procedure == UE_MM_PROC_IDLE && mm.register_requested);
+    act = ue_mm_tick(&mm, mm.timers.t3540.expires_ms, &env_n1);
     assert(act & UE_MM_ACT_START_REGISTRATION);
     assert(mm.procedure == UE_MM_PROC_REGISTRATION);
 
@@ -1730,7 +1737,8 @@ static void test_t3346_stopped_by_dl_nas_transport(void)
     printf("  DL NAS TRANSPORT stops T3346 ok\n");
 }
 
-/* A Configuration Update Command stops T3346 (24501.txt:5662). */
+/* A Configuration Update Command stops T3346 (24501.txt:5662); the T3540
+ * of #22 runs on, as for a DL NAS TRANSPORT. */
 static void test_t3346_stopped_by_config_update_command(void)
 {
     struct ue_mm_ctx mm;
@@ -1738,11 +1746,49 @@ static void test_t3346_stopped_by_config_update_command(void)
 
     mm_update_congested(&mm);
     assert(ue_nas_timer_running(&mm.timers.t3540));
-    act = ue_mm_on_configuration_update_command(&mm);
+    act = ue_mm_on_configuration_update_command(&mm, true);
     assert(!ue_nas_timer_running(&mm.timers.t3346));
-    assert(!ue_nas_timer_running(&mm.timers.t3540));
-    assert(act & UE_MM_ACT_START_REGISTRATION);
+    assert(ue_nas_timer_running(&mm.timers.t3540));
+    assert(act == UE_MM_ACT_NONE && mm.register_requested);
     printf("  Configuration Update Command stops T3346 ok\n");
+}
+
+/*
+ * T3540 started for an Accept (§5.3.1.3 b). 24501.txt:3674: "upon receipt
+ * of a DL NAS TRANSPORT message, the UE shall stop timer T3540"; 3671:
+ * "upon receipt of a message of a network-initiated 5GMM common procedure
+ * except a CONFIGURATION UPDATE COMMAND message without requesting
+ * acknowledgement or a 5GMM status message, the UE shall stop timer T3540".
+ * The same messages leave a T3540 of case a, c or j running.
+ */
+static void test_t3540_after_accept_stopped_by_network_signalling(void)
+{
+    struct ue_mm_ctx mm;
+
+    ue_mm_init(&mm, true, true);
+    ue_mm_start_t3540_after_accept(&mm, 1000);
+    (void)ue_mm_on_dl_nas_transport(&mm);
+    assert(!ue_nas_timer_running(&mm.timers.t3540));
+
+    ue_mm_start_t3540_after_accept(&mm, 1000);
+    (void)ue_mm_on_configuration_update_command(&mm, false);
+    assert(ue_nas_timer_running(&mm.timers.t3540));
+    (void)ue_mm_on_configuration_update_command(&mm, true);
+    assert(!ue_nas_timer_running(&mm.timers.t3540));
+
+    ue_mm_start_t3540_after_accept(&mm, 1000);
+    ue_mm_on_network_common_procedure(&mm);
+    assert(!ue_nas_timer_running(&mm.timers.t3540));
+
+    /* Case a/c/j: not stopped. */
+    ue_mm_start_t3540_after_accept(&mm, 1000);
+    ue_mm_start_t3540(&mm, 2000);
+    (void)ue_mm_on_dl_nas_transport(&mm);
+    ue_mm_on_network_common_procedure(&mm);
+    (void)ue_mm_on_configuration_update_command(&mm, true);
+    assert(mm.timers.t3540.expires_ms == 12000);
+    printf("  T3540 after an Accept stopped by network signalling only "
+           "ok\n");
 }
 
 /*
@@ -2657,6 +2703,7 @@ int main(void)
     test_initial_cause9_release_waits_for_t3511();
     test_cause62_no_network_slices();
     test_forbidden_plmn_refuses_every_registration();
+    test_t3540_after_accept_stopped_by_network_signalling();
     printf("ue_mm_test: all passed\n");
     return 0;
 }

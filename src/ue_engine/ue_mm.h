@@ -133,6 +133,9 @@ struct ue_mm_ctx {
      * mobility, periodic, held), go to DEBUG. Cleared when the PLMN is no
      * longer forbidden. */
     bool forbidden_refusal_noted;
+    /* T3540 was started for an Accept (§5.3.1.3 b): a DL NAS TRANSPORT or
+     * a network-initiated 5GMM common procedure stops it. */
+    bool t3540_after_accept;
 };
 
 void ue_mm_init(struct ue_mm_ctx *mm, bool radio_on, bool sim_present);
@@ -204,12 +207,23 @@ unsigned ue_mm_on_registration_reject_ex(struct ue_mm_ctx *mm,
                                          const struct ue_mm_env *env);
 /* A DL NAS TRANSPORT (§5.4.5.3.3) or a Configuration Update Command
  * (§5.4.4.3) was received: T3346 stops, and a registration still wanted
- * starts. Returns the ue_mm_action bits. */
+ * starts once T3540 no longer holds it. A T3540 started after an Accept
+ * stops on the DL NAS TRANSPORT, and on the Command when it asks for an
+ * acknowledgement (§5.3.1.3). Returns the ue_mm_action bits. */
 unsigned ue_mm_on_dl_nas_transport(struct ue_mm_ctx *mm);
-unsigned ue_mm_on_configuration_update_command(struct ue_mm_ctx *mm);
+unsigned ue_mm_on_configuration_update_command(struct ue_mm_ctx *mm,
+                                                bool ack_requested);
 /* T3540 starts (§5.3.1.3): the network is expected to release N1, and the
  * UE releases it locally on expiry. */
 void ue_mm_start_t3540(struct ue_mm_ctx *mm, uint64_t now_ms);
+/* The same after a Registration Accept (§5.3.1.3 b): then a DL NAS
+ * TRANSPORT or a network-initiated 5GMM common procedure stops it
+ * (24501.txt:3671-3674). */
+void ue_mm_start_t3540_after_accept(struct ue_mm_ctx *mm, uint64_t now_ms);
+/* A message of a network-initiated 5GMM common procedure (§5.4) other
+ * than a Configuration Update Command that asks no acknowledgement and a
+ * 5GMM STATUS: T3540 started after an Accept stops (24501.txt:3671). */
+void ue_mm_on_network_common_procedure(struct ue_mm_ctx *mm);
 #ifdef VLTE_TEST_HOOKS
 /* Test builds only: the T3346 default value is drawn from fn instead of
  * the system entropy source; NULL restores it. */

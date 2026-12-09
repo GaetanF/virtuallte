@@ -814,6 +814,13 @@ static void engine_process_nas_event(struct ue_context *ctx,
     mm_step_before = ctx->mm.proc_step;
     sm_step_before = ctx->sm.proc_step;
 
+    /* A message of a network-initiated 5GMM common procedure stops a T3540
+     * started after an Accept (§5.3.1.3, 24501.txt:3671). */
+    if (event->type == UE_NAS_EVENT_AUTHENTICATION_REQUEST ||
+        event->type == UE_NAS_EVENT_SECURITY_MODE_COMMAND ||
+        event->type == UE_NAS_EVENT_IDENTITY_REQUEST)
+        ue_mm_on_network_common_procedure(&ctx->mm);
+
     /* A DL NAS TRANSPORT, whatever it carries, stops T3346 (§5.4.5.3.3). */
     if (event->dl_nas_transport)
         engine_apply_mm_actions(ctx, ue_mm_on_dl_nas_transport(&ctx->mm),
@@ -856,7 +863,7 @@ static void engine_process_nas_event(struct ue_context *ctx,
                 !event->has_ue_radio_cap_id_deletion &&
                 ctx->up.state != UE_UP_ACTIVE &&
                 ctx->mm.state == UE_MM_REGISTERED_HOME)
-                ue_mm_start_t3540(&ctx->mm, now_ms);
+                ue_mm_start_t3540_after_accept(&ctx->mm, now_ms);
         }
 
         if (event->has_guti && event->guti_len > 0 &&
@@ -1387,7 +1394,9 @@ static void engine_process_nas_event(struct ue_context *ctx,
                 event->config_update_ack_requested);
         /* §5.4.4.3: T3346 stops. */
         engine_apply_mm_actions(
-            ctx, ue_mm_on_configuration_update_command(&ctx->mm), now_ms);
+            ctx, ue_mm_on_configuration_update_command(&ctx->mm,
+                                     event->config_update_ack_requested),
+            now_ms);
         if (event->config_update_ack_requested) {
             uint8_t nas_buf[8];
             int nas_len = ue_nas_encode_configuration_update_complete(nas_buf, sizeof(nas_buf));
