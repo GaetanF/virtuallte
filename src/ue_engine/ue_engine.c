@@ -1131,6 +1131,7 @@ static void engine_handle_rrc_setup(struct ue_context *ctx,
     uint8_t reg_buf[256];
     uint8_t complete_buf[8192];
     int reg_len, complete_len;
+    bool request_sent = false;
 
     LOG_INF(RRC, "RRCSetup received tx_id=%u", rrc_msg->rrc_transaction_id);
 
@@ -1205,6 +1206,7 @@ static void engine_handle_rrc_setup(struct ue_context *ctx,
                 if (ue_mm_update_in_progress(&ctx->mm))
                     ue_mm_transition_to_registering(&ctx->mm);
                 ue_mm_on_registration_sent(&ctx->mm, now_ms);
+                request_sent = true;
             } else {
                 LOG_ERR(RRC, "RRCSetupComplete encode failed ret=%d", complete_len);
             }
@@ -1219,7 +1221,11 @@ static void engine_handle_rrc_setup(struct ue_context *ctx,
 
     ctx->rrc_state = UE_RRC_CONNECTED;
 
-    /* Start post-setup core response window */
+    /* The core's answer is awaited only for a request that left: with no
+     * Registration Request, T3510 does not run and there is nothing to
+     * wait for. */
+    if (!request_sent)
+        return;
     ctx->rrc_setup_complete_ms = now_ms;
     ctx->post_setup_pdu_count = 0;
     ctx->waiting_core_response = true;

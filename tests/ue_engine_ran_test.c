@@ -1741,6 +1741,51 @@ static void test_update_keeps_sm_active_and_up_bound(void)
     printf("  an update keeps SM active and the user plane bound ok\n");
 }
 
+/*
+ * A late RRCSetup reaches a registered UE (the answer to an RRCSetupRequest
+ * it repeated after the 3 s setup timeout, the first one having carried the
+ * registration). No Registration Request goes out with it, so there is no
+ * core answer to wait for: the UE does not enter the wait, and a later
+ * registration update leaves as usual.
+ */
+static void test_late_rrc_setup_while_registered_no_wait(void)
+{
+    static const uint8_t rrc_setup[] = { 0x20 };
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint64_t dl_before;
+    int before;
+
+    rig_init(&r, "208010123456789");
+    assert(rig_register(&r, &s));
+    assert(!r.e.ctx.waiting_core_response);
+
+    dl_before = r.dl_sent;
+    rig_send_rrc(&r, UE_RRC_CHANNEL_DL_CCCH, rrc_setup, sizeof(rrc_setup));
+    assert(r.dl_sent == dl_before + 1);
+    (void)rig_pump(&r, 300, NULL);
+    printf("  late RRCSetup while registered: waiting_core_response=%d "
+           "rrc_state=%d mm.state=%d t3510_running=%d\n",
+           (int)r.e.ctx.waiting_core_response, (int)r.e.ctx.rrc_state,
+           (int)r.e.ctx.mm.state,
+           (int)ue_nas_timer_running(&r.e.ctx.mm.timers.t3510));
+    assert(r.e.ctx.mm.state == UE_MM_REGISTERED_HOME);
+    assert(!ue_nas_timer_running(&r.e.ctx.mm.timers.t3510));
+    assert(!r.e.ctx.waiting_core_response);
+
+    before = r.ul_nas;
+    assert(ue_engine_request_mobility_update(&r.e) == 0);
+    (void)rig_settle(&r);
+    assert(rig_wait_ul(&r, before, 3000));
+    assert(r.ul_nas == before + 1);
+    assert(r.e.ctx.waiting_core_response);
+    assert(ue_nas_timer_running(&r.e.ctx.mm.timers.t3510));
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  a late RRCSetup does not start a wait ok\n");
+}
+
 static void test_engine_deadline_includes_mm_timers(void)
 {
     static struct engine_rig r;
@@ -1769,6 +1814,7 @@ int main(void)
     test_rig_virtual_clock_drives_deadline();
     test_rig_counts_deadline_ticks();
     test_engine_deadline_includes_mm_timers();
+    test_late_rrc_setup_while_registered_no_wait();
     test_rig_downlink_handled_on_virtual_time();
     test_rig_no_spin_invariant();
     test_one_way_loss_keeps_gnb_side_alive();

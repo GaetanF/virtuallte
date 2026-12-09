@@ -9,9 +9,8 @@
  *     retry consumed, however long it waits.
  *   - T3510 (TS 24.501 §10.2): 15000 ms from the Registration Request,
  *     stopped by the Accept and the Reject; on expiry the procedure is
- *     aborted, the N1 connection released locally unless an update for case
- *     a, e or i runs with the user plane up and fewer than 4 attempts, and
- *     the attempt counted (§5.5.1.2.7 c, §5.5.1.3.7 c).
+ *     aborted, the N1 connection released locally (always, though an update
+ *     may keep it) and the attempt counted (§5.5.1.2.7 c, §5.5.1.3.7 c).
  */
 #include "../src/ue_engine/ue_mm.h"
 
@@ -303,63 +302,40 @@ static void test_t3510_expiry_retries(void)
 }
 
 /* A registered UE with a mobility update in flight. */
-static void mm_update_sent(struct ue_mm_ctx *mm, uint64_t now_ms,
-                           enum ue_mm_reg_trigger trigger)
+static void mm_update_sent(struct ue_mm_ctx *mm, uint64_t now_ms)
 {
     ue_mm_init(mm, true, true);
     ue_mm_request_register(mm);
     ue_mm_transition_to_registering(mm);
     ue_mm_on_registration_accept(mm);
     ue_mm_request_mobility_update(mm);
-    mm->pending_reg_trigger = trigger;
     ue_mm_transition_to_registering(mm);
     ue_mm_on_registration_sent(mm, now_ms);
 }
 
 /*
- * §5.5.1.3.7 c: an update for case a, e or i, with the user plane up and
- * fewer than 4 attempts counted, may keep the N1 connection. No trigger the
- * UE raises today is one of those; the rule is checked on them directly.
+ * §5.5.1.3.7 c: a mobility update (case a) with the user plane up and no
+ * attempt counted may keep the N1 connection; the UE releases it anyway.
  */
-static void test_t3510_expiry_keeps_n1_for_trigger_a_with_up(void)
+static void test_t3510_expiry_releases_n1_even_for_mobility_with_up(void)
 {
     const struct ue_mm_env up = { .rrc_connected = true,
                                   .cell_available = true,
                                   .up_established = true };
-    const struct ue_mm_env no_up = { .rrc_connected = true,
-                                     .cell_available = true };
-    static const enum ue_mm_reg_trigger kept[] = {
-        UE_MM_REG_TRIGGER_TAI_NOT_IN_LIST, UE_MM_REG_TRIGGER_S1_TO_N1,
-        UE_MM_REG_TRIGGER_SLICE_CHANGE,
-    };
     struct ue_mm_ctx mm;
     unsigned actions;
 
-    for (size_t i = 0; i < sizeof(kept) / sizeof(kept[0]); i++) {
-        mm_update_sent(&mm, 1000, kept[i]);
-        actions = ue_mm_tick(&mm, 16000, &up);
-        assert(!(actions & UE_MM_ACT_LOCAL_RELEASE_N1));
-        assert(mm.attempt_counter == 1);
-    }
-
-    /* Without the user plane: released. */
-    mm_update_sent(&mm, 1000, UE_MM_REG_TRIGGER_TAI_NOT_IN_LIST);
-    actions = ue_mm_tick(&mm, 16000, &no_up);
-    assert(actions & UE_MM_ACT_LOCAL_RELEASE_N1);
-
-    /* Four attempts already counted: released. */
-    mm_update_sent(&mm, 1000, UE_MM_REG_TRIGGER_TAI_NOT_IN_LIST);
-    mm.attempt_counter = 4;
+    mm_update_sent(&mm, 1000);
+    assert(mm.pending_reg_trigger == UE_MM_REG_TRIGGER_MOBILITY_CHANGE);
+    assert(mm.attempt_counter == 0);
     actions = ue_mm_tick(&mm, 16000, &up);
+    printf("  mobility update, T3510 expiry with UP: actions=0x%x "
+           "attempt_counter=%u\n", actions, (unsigned)mm.attempt_counter);
     assert(actions & UE_MM_ACT_LOCAL_RELEASE_N1);
-    assert(mm.attempt_counter == 5);
-
-    /* Another trigger (b, periodic): released. */
-    mm_update_sent(&mm, 1000, UE_MM_REG_TRIGGER_PERIODIC_UPDATE);
-    actions = ue_mm_tick(&mm, 16000, &up);
-    assert(actions & UE_MM_ACT_LOCAL_RELEASE_N1);
-    printf("  T3510 expiry keeps N1 for triggers a, e, i with the user "
-           "plane up ok\n");
+    assert(mm.attempt_counter == 1);
+    assert(!ue_nas_timer_running(&mm.timers.t3510));
+    printf("  T3510 expiry releases N1 even for a mobility update with the "
+           "user plane up ok\n");
 }
 
 /* The accept resets the attempt counter (§5.5.1.2.4, §5.5.1.3.4). */
@@ -401,7 +377,7 @@ int main(void)
     test_t3510_not_expired_before_deadline();
     test_t3510_expiry_aborts_with_local_release();
     test_t3510_expiry_retries();
-    test_t3510_expiry_keeps_n1_for_trigger_a_with_up();
+    test_t3510_expiry_releases_n1_even_for_mobility_with_up();
     test_accept_resets_attempt_counter();
     printf("ue_mm_test: all passed\n");
     return 0;

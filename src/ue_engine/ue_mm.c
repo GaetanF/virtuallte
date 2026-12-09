@@ -212,49 +212,28 @@ static void mm_retry_registration_attempt(struct ue_mm_ctx *mm)
 }
 
 /*
- * §5.5.1.3.7 c: an update triggered by case a, e or i of §5.5.1.3.2 may keep
- * the N1 signalling connection on T3510 expiry.
- */
-static bool mm_trigger_may_keep_n1(enum ue_mm_reg_trigger trigger)
-{
-    return trigger == UE_MM_REG_TRIGGER_TAI_NOT_IN_LIST ||
-           trigger == UE_MM_REG_TRIGGER_S1_TO_N1 ||
-           trigger == UE_MM_REG_TRIGGER_SLICE_CHANGE;
-}
-
-/*
  * T3510 expiry (TS 24.501 §5.5.1.2.7 c, §5.5.1.3.7 c): the procedure is
- * aborted and the N1 signalling connection released locally, unless an
- * update for case a, e or i runs with the user plane up and fewer than 4
- * attempts counted. The attempt is counted. A retry left starts the next
- * attempt at once; with none left, 5GMM is DEREGISTERED.
+ * aborted and the attempt counted. A retry left starts the next attempt at
+ * once; with none left, 5GMM is DEREGISTERED.
  */
-static unsigned mm_on_t3510_expiry(struct ue_mm_ctx *mm,
-                                   const struct ue_mm_env *env)
+static unsigned mm_on_t3510_expiry(struct ue_mm_ctx *mm)
 {
-    unsigned actions = UE_MM_ACT_NONE;
-    bool keep_n1 = ue_mm_update_in_progress(mm) &&
-                   mm_trigger_may_keep_n1(mm->pending_reg_trigger) &&
-                   env->up_established && mm->attempt_counter < 4;
-
     ue_nas_timer_stop(&mm->timers.t3510);
     mm->procedure = UE_MM_PROC_IDLE;
     mm->proc_step = UE_MM_STEP_NONE;
-    if (!keep_n1)
-        actions |= UE_MM_ACT_LOCAL_RELEASE_N1;
     if (mm->attempt_counter < UINT8_MAX)
         mm->attempt_counter++;
-    LOG_WRN(MM, "T3510 expired: registration aborted attempt_counter=%u%s",
-            (unsigned)mm->attempt_counter,
-            keep_n1 ? " (N1 kept)" : ", N1 released locally");
+    LOG_WRN(MM, "T3510 expired: registration aborted attempt_counter=%u, "
+            "N1 released locally", (unsigned)mm->attempt_counter);
 
-    if (mm->retry_count < mm->max_retries) {
+    if (mm->retry_count < mm->max_retries)
         mm_retry_registration_attempt(mm);
-        return actions;
+    else {
+        mm_enter_deregistered(mm, UE_MM_CAUSE_REGISTRATION_TIMEOUT, true);
+        mm->last_reject_class = UE_REJECT_TEMPORARY;
     }
-    mm_enter_deregistered(mm, UE_MM_CAUSE_REGISTRATION_TIMEOUT, true);
-    mm->last_reject_class = UE_REJECT_TEMPORARY;
-    return actions;
+    /* §5.5.1.3.7 c: keeping N1 is only a "may"; it is always released. */
+    return UE_MM_ACT_LOCAL_RELEASE_N1;
 }
 
 void ue_mm_on_registration_sent(struct ue_mm_ctx *mm, uint64_t now_ms)
@@ -479,16 +458,13 @@ void ue_mm_on_registration_reject(struct ue_mm_ctx *mm, uint8_t gmm_cause)
 unsigned ue_mm_tick(struct ue_mm_ctx *mm, uint64_t now_ms,
                     const struct ue_mm_env *env)
 {
-    static const struct ue_mm_env no_env;
-
-    if (!env)
-        env = &no_env;
+    (void)env;   /* no expiry handled here depends on it */
 
     /* T3510 supervises a Registration Request that has left. */
     if (ue_nas_timer_expired(&mm->timers.t3510, now_ms)) {
         if (ue_mm_registration_active(mm) && mm->register_requested &&
             mm->proc_step == UE_MM_STEP_WAIT_REGISTRATION_RESPONSE)
-            return mm_on_t3510_expiry(mm, env);
+            return mm_on_t3510_expiry(mm);
         ue_nas_timer_stop(&mm->timers.t3510);   /* nothing left to supervise */
     }
 

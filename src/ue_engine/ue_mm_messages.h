@@ -20,10 +20,6 @@ enum ue_mm_reg_trigger {
     UE_MM_REG_TRIGGER_LL_FAILURE,               /* f */
     UE_MM_REG_TRIGGER_AFTER_LOCAL_PDU_RELEASE,  /* m */
     UE_MM_REG_TRIGGER_CAUSE28,                  /* t */
-    /* Cases the UE does not raise; named for the T3510 expiry rule. */
-    UE_MM_REG_TRIGGER_TAI_NOT_IN_LIST,          /* a */
-    UE_MM_REG_TRIGGER_S1_TO_N1,                 /* e */
-    UE_MM_REG_TRIGGER_SLICE_CHANGE,             /* i */
 };
 
 enum ue_mm_reg_reject_cause {
