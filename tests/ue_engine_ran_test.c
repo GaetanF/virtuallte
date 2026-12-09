@@ -997,20 +997,42 @@ static void send_plain_settle(struct engine_rig *r, const uint8_t *plain,
 
 /*
  * Nothing the UE received since the before-th uplink was answered: a
- * protected Identity Request (table 8.2.21.1.1, 7e 00 5b 01, SUCI) sent now
- * is answered by the very next uplink, the Identity Response (table
- * 8.2.22.1.1, 7e 00 5c), at the next UL COUNT. Downlinks are handled in
- * order, so an answer to an earlier one would have come first. With no
- * security context (s NULL) the control is a plain Authentication Request
- * (§4.4.4.2 b; nas_rig_auth_request), answered by a plain Authentication
- * Response (table 8.2.2.1.1, 7e 00 57).
+ * protected control ctl[len] sent now is answered by the very next uplink,
+ * whose 5GMM message type is want, at the next UL COUNT. Downlinks are
+ * handled in order, so an answer to an earlier one would have come first;
+ * the control is chosen so that its answer differs from the one the
+ * discarded message would draw.
+ */
+static void assert_control_answered(struct engine_rig *r, struct rig_sec *s,
+                                    int before, const uint8_t *ctl,
+                                    size_t len, uint8_t want)
+{
+    uint8_t plain[128];
+    bool had = s->ul_seen;
+    uint32_t seen = s->ul_count_seen;
+    int n;
+
+    rig_send_protected_dl(r, s, NAS_RIG_SHT_INT_CIPH, ctl, len);
+    assert(rig_wait_ul(r, before, 3000));
+    n = rig_unprotect_ul(r, s, plain, sizeof(plain));
+    printf("  next uplink: n=%d type=0x%02x (want 0x%02x) ul_count %u -> %u\n",
+           n, n >= 3 ? plain[2] : 0, want, (unsigned)seen,
+           (unsigned)s->ul_count_seen);
+    assert(n >= 3 && plain[0] == 0x7e && plain[1] == 0x00 && plain[2] == want);
+    assert(!had || s->ul_count_seen == seen + 1);
+}
+
+/*
+ * assert_control_answered with a protected Identity Request (table
+ * 8.2.21.1.1, 7e 00 5b 01, SUCI), answered by an Identity Response (table
+ * 8.2.22.1.1, 7e 00 5c). With no security context (s NULL) the control is
+ * a plain Authentication Request (§4.4.4.2 b; nas_rig_auth_request),
+ * answered by a plain Authentication Response (table 8.2.2.1.1, 7e 00 57).
  */
 static void assert_unanswered_since(struct engine_rig *r, struct rig_sec *s,
                                     int before)
 {
-    uint8_t req[8], plain[128];
-    bool had = s && s->ul_seen;
-    uint32_t seen = s ? s->ul_count_seen : 0;
+    uint8_t req[8];
     int n = nb_identity_request(req, sizeof(req), 1);
 
     assert(n > 0);
@@ -1029,13 +1051,7 @@ static void assert_unanswered_since(struct engine_rig *r, struct rig_sec *s,
                r->last_ul_nas[2] == 0x57);
         return;
     }
-    rig_send_protected_dl(r, s, NAS_RIG_SHT_INT_CIPH, req, (size_t)n);
-    assert(rig_wait_ul(r, before, 3000));
-    n = rig_unprotect_ul(r, s, plain, sizeof(plain));
-    printf("  next uplink: n=%d type=0x%02x ul_count %u -> %u\n", n,
-           n >= 3 ? plain[2] : 0, (unsigned)seen, (unsigned)s->ul_count_seen);
-    assert(n > 3 && plain[0] == 0x7e && plain[1] == 0x00 && plain[2] == 0x5c);
-    assert(!had || s->ul_count_seen == seen + 1);
+    assert_control_answered(r, s, before, req, (size_t)n, 0x5c);
 }
 
 /*
@@ -4482,7 +4498,9 @@ static void test_plain_identity_request_rules(void)
     before = r.ul_nas;
     send_plain_settle(&r, suci, (size_t)sl);
     assert(ue_nas_timer_running(&r.e.ctx.mm.timers.t3540));
-    assert_unanswered_since(&r, &s, before);
+    /* The control is a Configuration Update Command: its Complete (55)
+     * is not the Identity Response (5c) the discarded request would draw. */
+    assert_control_answered(&r, &s, before, cuc_ack, sizeof(cuc_ack), 0x55);
 
     (void)ue_engine_set_radio(&r.e, false);
     rig_deinit(&r);
@@ -4673,15 +4691,30 @@ static void test_smc_mac_failure_rejected(void)
     s.nia = UE_NIA2;
     s.nea = UE_NEA0;
 
+    /* The plain command, then a plain Identity Request for the SUCI
+     * (processed before secure exchange, 24501.txt:1102): its Identity
+     * Response (5c) is the next uplink, not a Security Mode Reject. */
     before = r.ul_nas;
     send_plain_settle(&r, plain_smc, sizeof(plain_smc));
+    {
+        uint8_t idreq[8];
+        int il = nb_identity_request(idreq, sizeof(idreq), 1);
+
+        assert(il > 0);
+        rig_send_dl_nas(&r, idreq, (size_t)il);
+        assert(rig_wait_ul(&r, before, 3000));
+        assert(r.last_ul_nas[1] == 0x00 && r.last_ul_nas[2] == 0x5c);
+    }
+
+    before = r.ul_nas;
     send_smc(&r, &s, 0x02, 0, ue_caps, sizeof(ue_caps), true);
     assert(rig_wait_ul(&r, before, 3000));
     printf("  SMC with a bad MAC: UL %02x %02x %02x %02x len=%d active=%d "
-           "secure=%d\n", r.last_ul_nas[0], r.last_ul_nas[1],
+           "secure=%d auth_open=%d\n", r.last_ul_nas[0], r.last_ul_nas[1],
            r.last_ul_nas[2], r.last_ul_nas[3], r.last_ul_nas_len,
            (int)r.e.ctx.nas_sec.active,
-           (int)r.e.ctx.secure_exchange_established);
+           (int)r.e.ctx.secure_exchange_established,
+           (int)r.e.ctx.auth_challenge_open);
     assert(is_smc_reject(r.last_ul_nas, r.last_ul_nas_len, 24));
     assert(!r.e.ctx.nas_sec.active);
     assert(r.e.ctx.nas_sec_non_current_valid);
