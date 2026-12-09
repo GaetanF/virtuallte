@@ -425,7 +425,7 @@ static unsigned mm_fail_n(struct ue_mm_ctx *mm, uint64_t *now,
 }
 
 /*
- * §5.5.1.3.7, counter below 5 (24501.txt:9189-9190): an update triggered by
+ * §5.5.1.3.7, counter below 5 (24501.txt:9189): an update triggered by
  * a lower-layer failure (§5.5.1.3.2 f), the TAI in the list and 5U1: the UE
  * stays REGISTERED.NORMAL-SERVICE with 5U1 and starts T3511.
  */
@@ -540,7 +540,7 @@ static void test_fifth_failure_t3502_default_720000(void)
 }
 
 /*
- * §5.5.1.2.7, counter below 5 (24501.txt:7785): an initial registration
+ * §5.5.1.2.7, counter below 5 (24501.txt:7785-7786): an initial registration
  * that fails once waits in DEREGISTERED.ATTEMPTING-REGISTRATION under T3511.
  */
 static void test_initial_fail_attempting_registration(void)
@@ -567,7 +567,7 @@ static void test_initial_fail_attempting_registration(void)
 }
 
 /*
- * §5.5.1.2.7, counter equal to 5 (24501.txt:7787): the fifth failed initial
+ * §5.5.1.2.7, counter equal to 5 (24501.txt:7787-7788): the fifth failed initial
  * registration starts T3502, sets 5U2 and deletes the 5G-GUTI and ngKSI
  * (UE_MM_ACT_DELETE_NAS_IDENTITY, which the engine applies to what it
  * holds: the GUTI, the ngKSI, and with them the TAI list once one is kept;
@@ -632,7 +632,7 @@ static void test_update_fifth_failure_keeps_guti(void)
 }
 
 /*
- * §5.5.1.2.7 (24501.txt:7788): "if the value of T3502 is zero, the UE shall
+ * §5.5.1.2.7 (24501.txt:7789): "if the value of T3502 is zero, the UE shall
  * perform the actions defined for the expiry of the timer T3502": the
  * counter is reset and the registration restarts at once.
  */
@@ -667,7 +667,7 @@ static void test_t3502_zero_acts_as_expiry(void)
 }
 
 /*
- * T3502 expiry (§5.5.1.2.2, 24501.txt:6687-6689; Table 10.2.1): in an
+ * T3502 expiry (§5.5.1.1, 24501.txt:6687-6689; Table 10.2.1): in an
  * ATTEMPTING substate the counter is reset, and the registration restarts:
  * here an update, which stays in REGISTERED.
  */
@@ -870,9 +870,9 @@ static void test_lower_layer_failure_before_request_not_counted(void)
 }
 
 /*
- * §5.5.1.2.7 d: a reject with a cause not handled as such (here #22 with no
- * T3346, and #111) counts an attempt and T3511 holds the next one; an
- * update keeps REGISTERED.
+ * §5.5.1.2.7 d, §5.5.1.3.7 d: a reject with a cause not handled as such
+ * (here #22 with no T3346, and #100) counts an attempt and T3511 holds the
+ * next one; an update keeps REGISTERED.
  */
 static void test_temporary_reject_counts_attempt(void)
 {
@@ -889,7 +889,7 @@ static void test_temporary_reject_counts_attempt(void)
     assert(mm.register_requested);
 
     mm_update_sent(&mm, 1000);
-    (void)ue_mm_on_registration_reject(&mm, 111, 2000, &env_cell);
+    (void)ue_mm_on_registration_reject(&mm, 100, 2000, &env_cell);
     assert(mm.attempt_counter == 1);
     assert(mm.state == UE_MM_REGISTERED_HOME);
     assert(mm.substate == UE_MM_SUB_ATTEMPTING_REGISTRATION_UPDATE);

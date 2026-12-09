@@ -52,7 +52,7 @@ struct ue_mm_ctx {
     enum ue_reject_class last_reject_class;
     uint32_t last_reject_cause_code;
     bool register_requested;
-    /* Registration attempt counter (TS 24.501 §5.5.1.2.2, §5.5.1.2.7,
+    /* Registration attempt counter (TS 24.501 §5.5.1.1, §5.5.1.2.7,
      * §5.5.1.3.7): failed attempts, at most 5; reset on power-on, SIM,
      * accept and T3502 expiry. */
     uint8_t attempt_counter;

@@ -212,7 +212,7 @@ static unsigned mm_restart_if_required(struct ue_mm_ctx *mm);
 
 /*
  * T3502 expiry, or a T3502 of zero (§5.5.1.2.7, §5.5.1.3.7): in an
- * ATTEMPTING substate the attempt counter is reset (§5.5.1.2.2), and the
+ * ATTEMPTING substate the attempt counter is reset (§5.5.1.1), and the
  * registration restarts if still required.
  */
 static unsigned mm_on_t3502_expiry(struct ue_mm_ctx *mm)
