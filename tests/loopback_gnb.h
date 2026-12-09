@@ -345,6 +345,7 @@ struct engine_rig {
     int fb_discarded;               /* RRCSetupRequests discarded */
     bool awaiting_complete;
     int setup_requests, setup_completes, reg_requests, ul_nas;
+    unsigned auth_runs;             /* 5G-AKA runs the core has made */
     uint8_t last_ul_nas[128];
     int last_ul_nas_len;
     uint8_t last_setup_nas[128];    /* NAS of the last RRCSetupComplete */
@@ -776,8 +777,10 @@ static inline bool rig_run_until(struct engine_rig *r, uint64_t virtual_ms,
  *   rig_establish_security  RRC setup if not done yet, Authentication
  *                           Request, Response checked (RES*), Security Mode
  *                           Command (SHT 3, DL COUNT 0), Complete verified
- *                           (SHT 4, UL COUNT 0). One run per UE: a second AKA
- *                           on a UE already secured is not modelled.
+ *                           (SHT 4, UL COUNT 0). Each run is a fresh 5G-AKA
+ *                           (auth_runs: RAND and SQN of nas_rig_auth_request)
+ *                           and the network assigns ngKSI auth_runs mod 7,
+ *                           so a second run gives new keys and a new ngKSI.
  *   rig_register            the above, then a protected Registration Accept
  *                           with a 5G-GUTI, and the Registration Complete
  *                           verified. NIA2/NEA2; rig_register_algs chooses.
@@ -908,6 +911,8 @@ static inline bool rig_establish_security(struct engine_rig *r,
 {
     uint8_t nas[128], plain[128];
     int n, before;
+    unsigned run;
+    uint8_t ngksi;
 
     /* The UE's subscriber is the one the rig's core authenticates. */
     assert(strcmp(r->e.ctx.cfg.sim.key, NAS_RIG_SIM_KEY_HEX) == 0);
@@ -935,7 +940,9 @@ static inline bool rig_establish_security(struct engine_rig *r,
         }
     }
 
-    n = nas_rig_auth_request(r->e.ctx.cfg.sim.imsi, &s->keys, nas,
+    run = r->auth_runs++;
+    ngksi = (uint8_t)(run % 7);
+    n = nas_rig_auth_request(r->e.ctx.cfg.sim.imsi, run, ngksi, &s->keys, nas,
                              sizeof(nas));
     assert(n > 0);
     before = r->ul_nas;
@@ -960,7 +967,8 @@ static inline bool rig_establish_security(struct engine_rig *r,
      *   7e 00 5d       EPD, plain header, message type
      *   <nea|nia>      Selected NAS security algorithms (§9.11.3.34):
      *                  ciphering in bits 8-5, integrity in bits 4-1
-     *   00             ngKSI 0 and spare half octet
+     *   0k             spare half octet and ngKSI k, the one the
+     *                  Authentication Request assigned
      *   02 a0 a0       Replayed UE security capabilities (§9.11.3.54, LV):
      *                  5G-EA0 and 5G-EA2, 5G-IA0 and 5G-IA2, as the UE
      *                  advertises them
@@ -968,7 +976,7 @@ static inline bool rig_establish_security(struct engine_rig *r,
      */
     {
         uint8_t smc[] = { 0x7e, 0x00, 0x5d,
-                          (uint8_t)((nea << 4) | nia), 0x00,
+                          (uint8_t)((nea << 4) | nia), ngksi,
                           0x02, 0xa0, 0xa0 };
 
         if (nas_rig_select_algs(&s->keys, nia, nea) != 0)

@@ -337,7 +337,9 @@ static void engine_local_release_n1(struct ue_context *ctx)
     LOG_INF(RRC, "N1 signalling connection released locally");
 }
 
-static void engine_clear_nas_identity_context(struct ue_context *ctx)
+/* The 5G NAS security contexts, current and non-current, are deleted: the
+ * UE has none, its ngKSI is 7 "no key is available" (§9.11.3.32). */
+static void engine_delete_security_context(struct ue_context *ctx)
 {
     memset(&ctx->nas_sec, 0, sizeof(ctx->nas_sec));
     ctx->nas_sec.int_alg = UE_NIA0;
@@ -346,6 +348,11 @@ static void engine_clear_nas_identity_context(struct ue_context *ctx)
     ctx->nas_sec.ngksi = 7;
     memset(&ctx->nas_sec_non_current, 0, sizeof(ctx->nas_sec_non_current));
     ctx->nas_sec_non_current_valid = false;
+}
+
+static void engine_clear_nas_identity_context(struct ue_context *ctx)
+{
+    engine_delete_security_context(ctx);
     ctx->dl_sec_hdr_valid = false;
     ctx->smc_last_valid = false;
     ctx->smc_last_inner_len = 0;
@@ -2062,6 +2069,14 @@ int ue_engine_request_periodic_update(struct ue_engine *engine)
     ue_context_refresh_snapshot(&engine->ctx);
     return 0;
 }
+
+#ifdef VLTE_TEST_HOOKS
+void ue_engine_test_delete_security_context(struct ue_engine *engine)
+{
+    if (engine)
+        engine_delete_security_context(&engine->ctx);
+}
+#endif
 
 int ue_engine_request_mobility_update(struct ue_engine *engine)
 {

@@ -2192,36 +2192,51 @@ static void test_idle_update_is_integrity_protected(void)
     printf("  an update from idle is integrity protected ok\n");
 }
 
-/* True when the Registration Request at msg (plain, 7e 00 41) holds the
- * PDU session status 50 02 <lo> <hi> as an IE, walked by the layout of
- * table 8.2.6.1.1: octet 4 ngKSI|type, the LV-E mobile identity, then the
- * optional IEs: IEIs with bit 8 set are type 1 (one octet), IEIs 7x are
- * TLV-E, the others TLV. */
-static bool reg_req_has_pdu_status(const uint8_t *m, size_t n, uint8_t lo,
-                                   uint8_t hi)
+/* The IE iei of the Registration Request at m (plain, 7e 00 41): its
+ * offset, or 0 when it has none. Walked by the layout of table 8.2.6.1.1:
+ * octet 4 ngKSI|type, the LV-E mobile identity, then the optional IEs:
+ * IEIs with bit 8 set are type 1 (one octet; matched on their high
+ * nibble), IEIs 7x are TLV-E, the others TLV. */
+static size_t reg_req_find_ie(const uint8_t *m, size_t n, uint8_t iei)
 {
     size_t p;
 
     if (n < 6 || m[0] != 0x7e || m[1] != 0x00 || m[2] != 0x41)
-        return false;
+        return 0;
     p = 6 + (((size_t)m[4] << 8) | m[5]);
-    while (p + 1 < n) {
-        uint8_t iei = m[p];
+    while (p < n) {
+        uint8_t t = m[p];
 
-        if (iei & 0x80) {
-            p += 1;                             /* type 1 */
-        } else if ((iei & 0xf0) == 0x70) {
+        if (t & 0x80) {
+            if ((t & 0xf0) == iei)
+                return p;
+            p += 1;
+            continue;
+        }
+        if (t == iei)
+            return p;
+        if (p + 1 >= n)
+            break;
+        if ((t & 0xf0) == 0x70) {
             if (p + 3 > n)
-                return false;
+                break;
             p += 3 + (((size_t)m[p + 1] << 8) | m[p + 2]);
         } else {
-            if (iei == 0x50 && m[p + 1] == 2 && p + 4 <= n &&
-                m[p + 2] == lo && m[p + 3] == hi)
-                return true;
             p += 2 + m[p + 1];
         }
     }
-    return false;
+    return 0;
+}
+
+/* True when the Registration Request at m holds the PDU session status
+ * IE 50 02 <lo> <hi> (§9.11.3.44). */
+static bool reg_req_has_pdu_status(const uint8_t *m, size_t n, uint8_t lo,
+                                   uint8_t hi)
+{
+    size_t p = reg_req_find_ie(m, n, 0x50);
+
+    return p && p + 4 <= n && m[p + 1] == 2 && m[p + 2] == lo &&
+           m[p + 3] == hi;
 }
 
 /*
@@ -2249,13 +2264,12 @@ static void test_smc_container_is_the_sent_request(void)
     ue_context_refresh_snapshot(&r.e.ctx);
     rig_send_rrc_release(&r);
     (void)rig_pump(&r, 300, NULL);
-    /* The context is no longer valid. The rig's AKA reuses RAND and SQN 1,
-     * so its new SMC repeats the first one byte for byte: what the UE
-     * remembers of both goes too, as when its context is deleted. */
-    r.e.ctx.nas_sec.active = false;
-    r.e.ctx.nas_sec.ngksi = 7;
-    r.e.ctx.auth_sqn_ms_valid = false;
-    r.e.ctx.smc_last_valid = false;
+    /* The UE no longer has a valid 5G NAS security context; the next
+     * authentication is a fresh one (new RAND, higher SQN, ngKSI 1), so the
+     * UE's SQN check and duplicate-SMC guard run on it as they are. */
+    ue_engine_test_delete_security_context(&r.e);
+    assert(!r.e.ctx.nas_sec.active && r.e.ctx.smc_last_valid &&
+           r.e.ctx.auth_sqn_ms_valid);
 
     setups_wanted = r.setup_completes + 1;
     assert(ue_engine_request_mobility_update(&r.e) == 0);
@@ -2270,6 +2284,9 @@ static void test_smc_container_is_the_sent_request(void)
     assert(!memcmp(r.last_setup_nas + 17, "\x2e\x02\xa0\xa0", 4));
 
     assert(rig_establish_security(&r, &s, UE_NIA2, UE_NEA2));
+    /* The second 5G-AKA was taken as new: SQN 2 stored, ngKSI 1 current. */
+    assert(r.auth_runs == 2);
+    assert(r.e.ctx.auth_sqn_ms[5] == 2 && r.e.ctx.nas_sec.ngksi == 1);
     /* Security Mode Complete, SHT 4 at UL COUNT 0: 7e 00 5e, then 71 and
      * the container (TLV-E). */
     n = nas_rig_unprotect(&s.keys, s.nia, s.nea, 0, NAS_RIG_UPLINK,
@@ -2332,7 +2349,8 @@ static void test_idle_initial_registration_is_integrity_protected(void)
                          NAS_RIG_BEARER, NAS_RIG_UPLINK, s.keys.knas_enc,
                          val, vlen) == 0);
     assert(val[2] == 0x41 && val[3] == 0x09);
-    assert(!reg_req_has_pdu_status(val, vlen, 0x00, 0x00));
+    assert(reg_req_find_ie(val, vlen, 0x2e) != 0);  /* the walk works */
+    assert(reg_req_find_ie(val, vlen, 0x50) == 0);  /* no PDU session status */
 
     (void)ue_engine_set_radio(&r.e, false);
     rig_deinit(&r);

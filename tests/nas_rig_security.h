@@ -60,11 +60,14 @@ enum { NAS_RIG_UPLINK = 0, NAS_RIG_DOWNLINK = 1 };
 #define NAS_RIG_BEARER 1
 
 /*
- * 5G-AKA for the test subscriber (imsi is the SUPI) at RAND 01..10 and
- * SQN 1, then the Authentication Request for ngKSI 0 (TS 24.501 §8.2.1.1,
- * table 8.2.1.1.1):
+ * 5G-AKA number run (0, 1, ...) for the test subscriber (imsi is the SUPI):
+ * fresh on every run, as a network's are. RAND is 01..10 with its last
+ * octet 0x10 + run, SQN is 1 + run (rising, TS 33.102 §6.3.2), so run 0 is
+ * the RAND 01..10 and SQN 1 of a first authentication. Then the
+ * Authentication Request for ngKSI ngksi (TS 24.501 §8.2.1.1, table
+ * 8.2.1.1.1):
  *   7e 00 56                 EPD, plain header, message type
- *   00                       ngKSI 0 (TSC 0) and spare half octet
+ *   0k                       spare half octet, ngKSI k (TSC 0, §9.11.3.32)
  *   02 00 00                 ABBA (§9.11.3.10, LV): 0x0000
  *   21 <RAND 16>             Authentication parameter RAND (§9.11.3.16, TV)
  *   20 10 <AUTN 16>          Authentication parameter AUTN (§9.11.3.15, TLV):
@@ -72,14 +75,22 @@ enum { NAS_RIG_UPLINK = 0, NAS_RIG_DOWNLINK = 1 };
  * keys gets K_AMF and RES* (K_NAS* still for NIA2/NEA0, as the UE derives
  * them at this point). Returns the message length (42), or -1.
  */
-static inline int nas_rig_auth_request(const char *supi,
+static inline int nas_rig_auth_request(const char *supi, unsigned run,
+                                       uint8_t ngksi,
                                        struct ue_nas_keys *keys,
                                        uint8_t *nas, size_t cap)
 {
-    static const uint8_t rand[16] = { 1, 2, 3, 4, 5, 6, 7, 8,
-                                      9, 10, 11, 12, 13, 14, 15, 16 };
-    static const uint8_t sqn[6] = { 0, 0, 0, 0, 0, 1 };
+    uint8_t rand[16] = { 1, 2, 3, 4, 5, 6, 7, 8,
+                         9, 10, 11, 12, 13, 14, 15, 16 };
+    uint8_t sqn[6] = { 0, 0, 0, 0, 0, 1 };
     static const uint8_t abba[2] = { 0, 0 };
+    uint32_t seq = 1u + run;
+
+    rand[15] = (uint8_t)(0x10 + run);
+    sqn[2] = (uint8_t)(seq >> 24);
+    sqn[3] = (uint8_t)(seq >> 16);
+    sqn[4] = (uint8_t)(seq >> 8);
+    sqn[5] = (uint8_t)seq;
     struct ue_milenage_result m;
     size_t pos = 0;
 
@@ -93,7 +104,7 @@ static inline int nas_rig_auth_request(const char *supi,
     nas[pos++] = 0x7e;
     nas[pos++] = 0x00;
     nas[pos++] = 0x56;
-    nas[pos++] = 0x00;
+    nas[pos++] = (uint8_t)(ngksi & 0x07);
     nas[pos++] = sizeof(abba);
     memcpy(nas + pos, abba, sizeof(abba));
     pos += sizeof(abba);

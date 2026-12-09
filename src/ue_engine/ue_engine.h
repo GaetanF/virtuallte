@@ -50,6 +50,16 @@ int ue_engine_set_radio(struct ue_engine *engine, bool on);
 int ue_engine_request_register(struct ue_engine *engine);
 int ue_engine_request_periodic_update(struct ue_engine *engine);
 int ue_engine_request_mobility_update(struct ue_engine *engine);
+#ifdef VLTE_TEST_HOOKS
+/*
+ * Test builds only: the UE deletes its 5G NAS security contexts, current
+ * and non-current, and keeps its registration, 5G-GUTI and sessions. This
+ * is the deletion a 5GMM procedure orders for the security context alone;
+ * no procedure on this branch orders it yet, so tests reach that state
+ * here. Nothing else (SQN, last SMC) is touched.
+ */
+void ue_engine_test_delete_security_context(struct ue_engine *engine);
+#endif
 int ue_engine_request_connect(struct ue_engine *engine, const char *dnn);
 int ue_engine_request_disconnect(struct ue_engine *engine);
 int ue_engine_request_ims_pdu(struct ue_engine *engine);
