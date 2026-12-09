@@ -240,6 +240,26 @@ def check_ims(stats, t0_ms, t1_ms, expires_s, cap_s, warn_lines, registered,
     return fails
 
 
+def ims_meta(ims_stats, t0_ms, t1_ms, expires_s, cap_s, warn_lines,
+             registered):
+    """The IMS part of a run's meta: the check, the refreshes inside the
+    windows, the measured time and fake_core's raw stats (None when it
+    wrote none), kept with the run so that a failure can be read later."""
+    m = {"ims_stats": ims_stats}
+    if ims_stats is None:
+        fails = ["fake_core wrote no stats file"]
+    else:
+        fails = check_ims(ims_stats, t0_ms, t1_ms, expires_s, cap_s,
+                          warn_lines, registered)
+        m["ims_refreshes"] = sum(
+            sum(1 for t in u["refresh_ms"] if t0_ms <= t <= t1_ms)
+            for u in ims_stats["ues"])
+    m["measured_s"] = (t1_ms - t0_ms) / 1000.0
+    m["ims_check"] = {"ok": not fails, "failures": fails,
+                      "interval_s": refresh_interval(expires_s, cap_s)}
+    return m
+
+
 def refresh_cost(refresh_run, historical_run):
     """What one refresh costs the vlte-ims thread: its wake-ups and on-CPU
     time in a run with refreshes minus the same run without (same instance
@@ -965,20 +985,10 @@ def cmd_run(a):
     s = summarize(windows, rtts, cli)
     ims_failed = False
     if a.ims_expires:
-        interval = refresh_interval(a.ims_expires, meta["ims_cap_s"])
-        if fleet.ims_stats is None:
-            fails = ["fake_core wrote no stats file"]
-        else:
-            fails = check_ims(fleet.ims_stats, t0_ms, t1_ms, a.ims_expires,
-                              meta["ims_cap_s"], fleet.warn_lines,
-                              ims_registered)
-            meta["ims_refreshes"] = sum(
-                sum(1 for t in u["refresh_ms"] if t0_ms <= t <= t1_ms)
-                for u in fleet.ims_stats["ues"])
-        meta["measured_s"] = (t1_ms - t0_ms) / 1000.0
-        meta["ims_check"] = {"ok": not fails, "failures": fails,
-                             "interval_s": interval}
-        ims_failed = bool(fails)
+        meta.update(ims_meta(fleet.ims_stats, t0_ms, t1_ms, a.ims_expires,
+                             meta["ims_cap_s"], fleet.warn_lines,
+                             ims_registered))
+        ims_failed = not meta["ims_check"]["ok"]
         if a.historical:
             with open(a.historical) as f:
                 hist = json.load(f)
@@ -1075,6 +1085,8 @@ def main():
             ap.error("--ims-expires: 1..600000")
         if a.profile != "registered":
             ap.error("--ims-expires needs --profile registered")
+    if a.cmd == "run" and a.historical and a.ims_expires is None:
+        ap.error("--historical needs --ims-expires (the refresh run)")
     return cmd_run(a) if a.cmd == "run" else cmd_measure(a)
 
 

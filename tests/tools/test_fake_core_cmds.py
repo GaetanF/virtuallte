@@ -290,6 +290,33 @@ class NetworkTest(unittest.TestCase):
         self.ue.rrc_setup(fake_ue.Ue.REG_REQUEST_GUTI)
         self.assertIsNone(self.ue.recv_nas(0.5))
 
+    def test_first_ul_dcch_unparsable_logged_and_consumed(self):
+        # The first UL-DCCH PDU after the RRC setup is the setup complete,
+        # whatever it holds: one without a NAS PDU is logged, and a later
+        # Registration Request on the same RRC connection is not taken as
+        # the setup complete.
+        self.ue.rrc_setup_raw(b"\xff")
+        self.assertIsNone(self.ue.recv_nas(0.5))
+        self.assertIn("first UL-DCCH PDU without NAS", self.core.log())
+        self.ue.send_nas(fake_ue.Ue.reg_request())
+        self.assertIsNone(self.ue.recv_nas(0.5))
+        # A new RRC setup starts over.
+        self.ue.register()
+
+    def test_fragmented_nas_length_refused(self):
+        # X.691 11.9.3.8: a length determinant whose first octet starts
+        # with 11 announces a fragment, not a 14-bit length (0xc0 0x20 is
+        # no length of 32).
+        nas = fake_ue.Ue.reg_request()
+        nas += bytes(32 - len(nas))
+        self.ue.rrc_setup_raw(fake_ue._setup_complete_raw([0xc0, 0x20], nas))
+        self.assertIsNone(self.ue.recv_nas(0.5))
+        self.assertIn("first UL-DCCH PDU without NAS", self.core.log())
+        # The two-octet form (10xxxxxx) is still read.
+        self.ue.rrc_setup_raw(fake_ue._setup_complete_raw([0x80, 0x20], nas))
+        self.ue.authenticate()
+        self.assertEqual(fake_ue.plain_nas(self.ue.recv_nas())[2], 0x42)
+
     def sm_of(self, expect_type, timeout=2.0):
         sm, psi = self.ue.sm_message(timeout)
         self.assertEqual(sm[0], 0x2e)

@@ -82,7 +82,10 @@ static void header_value(char *h, const char **val)
     *val = v;
 }
 
-/* The user part of the From URI ("sip:user@host" or "<sip:user@host>"). */
+/* The user part of the From URI ("sip:user@host" or "<sip:user@host>").
+ * Empty when there is none or when it holds a character that a JSON string
+ * would need escaped (a quote, a backslash, a control character): the user
+ * is the label of the stats file. */
 static void from_user(const char *req, char *out, size_t cap)
 {
     char h[1024];
@@ -102,6 +105,9 @@ static void from_user(const char *req, char *out, size_t cap)
     n = (size_t)(at - s);
     if (n == 0 || n >= cap)
         return;
+    for (size_t i = 0; i < n; i++)
+        if (s[i] == '"' || s[i] == '\\' || (unsigned char)s[i] < 0x20)
+            return;
     memcpy(out, s, n);
     out[n] = '\0';
 }

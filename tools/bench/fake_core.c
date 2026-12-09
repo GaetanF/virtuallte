@@ -44,7 +44,10 @@
  * seconds (default 600000); a short one makes the UE refresh within a
  * bench window. --stats-file PATH receives, at exit, one JSON object with
  * the REGISTERs each UE sent (initial, refresh, de-REGISTER) and the
- * 200s that reached it.
+ * 200s that reached it. The counters live in the UE slot: beyond 1024
+ * source addresses the least recently seen slot is reused and its counters
+ * are lost with it. Stopped by SIGINT/SIGTERM, fake_core exits 0, or 1
+ * when the stats file cannot be written (the reason on stderr).
  */
 #include "../../src/common/log.h"
 #include "../../src/ims_service/ims_ip.h"
@@ -246,6 +249,8 @@ static int extract_ul_nas(const uint8_t *rrc, size_t len, uint8_t *nas,
         if (ue_rrc_br_get_bits(&br, 13, &v) < 0 ||
             ue_rrc_br_get_bits(&br, 8, &n) < 0)
             return -1;
+        if ((n & 0xc0) == 0xc0)
+            return -1;      /* a fragment (X.691 11.9.3.8): not sent here */
         if (n & 0x80) {
             if (ue_rrc_br_get_bits(&br, 8, &v) < 0)
                 return -1;
@@ -477,6 +482,7 @@ static void serve(const uint8_t *wire, size_t n, const struct sockaddr_in *from)
     uint8_t nas[1024];
     int nas_len, plen;
     uint8_t *plain;
+    bool first;
 
     if (ue_rls_decode(&ue_rls_default_version, wire, n, &msg) < 0)
         return;
@@ -524,21 +530,33 @@ static void serve(const uint8_t *wire, size_t n, const struct sockaddr_in *from)
                  sizeof(rrc_setup));
         return;
     }
+    /* The first UL-DCCH PDU after the RRC setup is the setup complete,
+     * whatever it carries. */
+    first = !u->setup_complete && u->setup &&
+            msg.u.pdu_tx.payload == UE_RRC_CHANNEL_UL_DCCH;
+    if (first)
+        u->setup_complete = true;
     nas_len = extract_ul_nas(msg.u.pdu_tx.pdu, msg.u.pdu_tx.pdu_len, nas,
                              sizeof(nas));
-    if (nas_len < 3)
-        return;
     plain = nas;
     plen = nas_len;
-    if (nas[1] != 0 && nas_len > 7) {
+    if (nas_len >= 3 && nas[1] != 0 && nas_len > 7) {
         plain += 7;
         plen -= 7;
     }
-    if (plen < 3)
+    if (nas_len < 3 || plen < 3) {
+        if (first) {
+            const uint8_t *p = msg.u.pdu_tx.pdu;
+            size_t pl = msg.u.pdu_tx.pdu_len;
+
+            log_write(LOG_DOM_NAS, LOG_LVL_WARN, "first UL-DCCH PDU without "
+                      "NAS (%zu bytes: %02x %02x %02x %02x ...): no "
+                      "registration", pl, pl > 0 ? p[0] : 0,
+                      pl > 1 ? p[1] : 0, pl > 2 ? p[2] : 0, pl > 3 ? p[3] : 0);
+        }
         return;
-    if (!u->setup_complete && u->setup &&
-        msg.u.pdu_tx.payload == UE_RRC_CHANNEL_UL_DCCH) {
-        u->setup_complete = true;
+    }
+    if (first) {
         if (!u->forgotten) {
             /* The keys are the SUPI's: no SUCI of the null scheme, no
              * authentication (a 5G-GUTI is never one: this core allocates

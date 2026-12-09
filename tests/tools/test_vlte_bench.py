@@ -224,6 +224,46 @@ class CheckImsTest(unittest.TestCase):
         self.assertTrue(any("log" in m for m in out), out)
 
 
+class ImsMetaTest(unittest.TestCase):
+    """What a run with --ims-expires records in its meta."""
+
+    def meta(self, stats):
+        return bench.ims_meta(stats, 1000 * 1000, 1600 * 1000, 120, None,
+                              [], [True])
+
+    def test_raw_stats_kept(self):
+        raw = ims_stats(ue(refresh_s=CheckImsTest.GOOD))
+        m = self.meta(raw)
+        self.assertEqual(m["ims_stats"], raw)
+        u = m["ims_stats"]["ues"][0]
+        self.assertEqual((u["registers"], u["ok_sent"]), (11, 11))
+        self.assertEqual(len(u["refresh_ms"]), 10)
+        self.assertEqual(m["ims_refreshes"], 10)
+        self.assertEqual(m["measured_s"], 600.0)
+        self.assertEqual(m["ims_check"], {"ok": True, "failures": [],
+                                          "interval_s": 60})
+        json.dumps(m)
+
+    def test_no_stats_file(self):
+        m = self.meta(None)
+        self.assertIsNone(m["ims_stats"])
+        self.assertEqual(m["ims_check"]["failures"],
+                         ["fake_core wrote no stats file"])
+        self.assertNotIn("ims_refreshes", m)
+
+
+class ArgsTest(unittest.TestCase):
+    def run_bench(self, *args):
+        return subprocess.run([sys.executable, BENCH, "run", *args],
+                              capture_output=True, text=True, timeout=30)
+
+    def test_historical_needs_ims_expires(self):
+        r = self.run_bench("--profile", "registered", "--historical",
+                           "/nonexistent.json")
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("--historical needs --ims-expires", r.stderr)
+
+
 class WarnRegexTest(unittest.TestCase):
     def test_warn_regex_matches_real_format(self):
         # The literal formats of ims_registration.c and ims_service.c.

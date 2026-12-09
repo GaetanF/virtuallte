@@ -98,6 +98,16 @@ def _setup_complete(nas):
     return (v << pad).to_bytes((nbits + pad) // 8, "big")
 
 
+def _setup_complete_raw(length_octets, body):
+    """RRC Setup Complete as _setup_complete, with the length determinant
+    given octet by octet (to send an encoding fake_core must refuse)."""
+    tail = bytes(length_octets) + body
+    v = (2 << 13) << (8 * len(tail)) | int.from_bytes(tail, "big")
+    nbits = 18 + 8 * len(tail)
+    pad = -nbits % 8
+    return (v << pad).to_bytes((nbits + pad) // 8, "big")
+
+
 def dl_rrc_nas(rrc):
     """The NAS PDU of a DL information transfer: 1+4+2+1+3 bits, an 8-bit
     length, then the bytes."""
@@ -176,6 +186,13 @@ class Ue:
         self.send_pdu(CH_UL_CCCH, b"\x00")
         assert self.recv_ccch() is not None, "no RRC Setup"
         self.send_pdu(CH_UL_DCCH, _setup_complete(first_nas))
+
+    def rrc_setup_raw(self, ul_dcch):
+        """RRC setup request, then ul_dcch (any bytes) as the first UL-DCCH
+        PDU."""
+        self.send_pdu(CH_UL_CCCH, b"\x00")
+        assert self.recv_ccch() is not None, "no RRC Setup"
+        self.send_pdu(CH_UL_DCCH, ul_dcch)
 
     def rrc_setup(self, first_nas):
         """RRC setup request, then the setup complete carrying first_nas."""

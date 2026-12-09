@@ -52,7 +52,9 @@ int fc_nas_supi(const uint8_t *plain, size_t len, char supi[FC_SUPI_MAX])
         if (d >= 15 || digit(id[i] >> 4, &supi[d++]))
             return -1;
     }
-    if (d < 7)                      /* PLMN and at least one MSIN digit */
+    /* At least 7 digits: the PLMN (5 or 6) and one MSIN digit with a
+     * three-digit MNC, two with a two-digit MNC. */
+    if (d < 7)
         return -1;
     supi[d] = '\0';
     return 0;

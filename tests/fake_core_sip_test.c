@@ -166,8 +166,39 @@ static void test_stats_json_shape(void)
     }
 }
 
+/* The From user part is the JSON label of the stats file: a quote, a
+ * backslash or a control character there would break the JSON, so such a
+ * user is not kept (the caller then labels the UE by its number). */
+static void test_from_user_unsafe_for_json_not_kept(void)
+{
+    static const char *const bad[] = { "00101\"x", "00101\\x", "00101\tx" };
+    char req[1024], out[2048];
+
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        struct fc_sip_stats st = { 0 };
+
+        snprintf(req, sizeof(req),
+                 "REGISTER sip:" DOMAIN " SIP/2.0\r\n"
+                 "From: <sip:%s@" DOMAIN ">;tag=ft1\r\n"
+                 "To: <sip:a@" DOMAIN ">\r\n"
+                 "Call-ID: A\r\nCSeq: 1 REGISTER\r\n"
+                 "Content-Length: 0\r\n\r\n", bad[i]);
+        CHECK(rx(&st, 120, req, 1, out, sizeof(out)) > 0);
+        CHECK(st.registers == 1);
+        CHECK(st.user[0] == '\0');
+    }
+    {
+        struct fc_sip_stats st = { 0 };
+
+        mk_register(req, sizeof(req), "A", 1, 3600);
+        rx(&st, 120, req, 1, out, sizeof(out));
+        CHECK(strcmp(st.user, "001010000000001") == 0);
+    }
+}
+
 int main(void)
 {
+    test_from_user_unsafe_for_json_not_kept();
     test_default_expires_historical();
     test_configured_expires_in_200();
     test_classify_initial_refresh_dereg();
