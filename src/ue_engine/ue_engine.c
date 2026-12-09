@@ -1018,20 +1018,20 @@ static void engine_process_nas_event(struct ue_context *ctx,
     sm_step_before = ctx->sm.proc_step;
 
     /* A message of a network-initiated 5GMM common procedure stops a T3540
-     * started after an Accept (§5.3.1.3, 24501.txt:3671). */
+     * started after an Accept (§5.3.1.3, 24501.txt:3671). A Security Mode
+     * Command does once it passed its integrity check (in its case). */
     if (event->type == UE_NAS_EVENT_AUTHENTICATION_REQUEST ||
-        event->type == UE_NAS_EVENT_SECURITY_MODE_COMMAND ||
         event->type == UE_NAS_EVENT_IDENTITY_REQUEST)
         ue_mm_on_network_common_procedure(&ctx->mm);
 
     /* Authentication under way (T3516, T3520 of §5.4.1.3.5 item 2): opened
      * by the challenge, ended by the messages that stop T3516 (table
-     * 10.2.1) and by an Authentication Reject. */
+     * 10.2.1; a Security Mode Command once it passed its integrity check,
+     * in its case) and by an Authentication Reject. */
     if (event->type == UE_NAS_EVENT_AUTHENTICATION_REQUEST) {
         ctx->auth_challenge_open = true;
         ctx->auth_challenge_ms = now_ms;
-    } else if (event->type == UE_NAS_EVENT_SECURITY_MODE_COMMAND ||
-               (event->type == UE_NAS_EVENT_REGISTRATION_ACCEPT &&
+    } else if ((event->type == UE_NAS_EVENT_REGISTRATION_ACCEPT &&
                 !event->unknown_comprehension_required) ||
                event->type == UE_NAS_EVENT_REGISTRATION_REJECT) {
         ctx->auth_challenge_open = false;
@@ -1573,6 +1573,11 @@ static void engine_process_nas_event(struct ue_context *ctx,
                 "integrity check failed");
             break;
         }
+        /* An authentic command of the network: a 5GMM common procedure
+         * message (T3540 stops, §5.3.1.3), and the end of authentication
+         * (T3516 stops, table 10.2.1). */
+        ue_mm_on_network_common_procedure(&ctx->mm);
+        ctx->auth_challenge_open = false;
         if (!duplicate_smc && engine_replayed_ue_sec_cap_altered(event)) {
             engine_send_security_mode_reject(
                 ctx, NAS_5GMM_CAUSE_UE_SEC_CAP_MISMATCH,

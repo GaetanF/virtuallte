@@ -4719,6 +4719,9 @@ static void test_smc_mac_failure_rejected(void)
     assert(!r.e.ctx.nas_sec.active);
     assert(r.e.ctx.nas_sec_non_current_valid);
     assert(!r.e.ctx.secure_exchange_established);
+    /* Not an authentic command: authentication is still under way
+     * (T3516 stops only for a Security Mode Command received). */
+    assert(r.e.ctx.auth_challenge_open);
 
     before = r.ul_nas;
     send_smc(&r, &s, 0x02, 0, ue_caps, sizeof(ue_caps), false);
@@ -4731,6 +4734,45 @@ static void test_smc_mac_failure_rejected(void)
     rig_deinit(&r);
     printf("  SMC failing its integrity check: Security Mode Reject #24 "
            "ok\n");
+}
+
+/*
+ * A registered UE, T3540 running after the Accept, gets a Security Mode
+ * Command for its current context that fails its integrity check: a
+ * Security Mode Reject #24, protected with the current context (5345),
+ * and nothing else. The command is not authentic: it is not "a message of
+ * a network-initiated 5GMM common procedure" received (§5.3.1.3,
+ * 24501.txt:3671), so T3540 runs on.
+ */
+static void test_smc_mac_failure_keeps_t3540(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint8_t plain[64];
+    uint64_t t3540;
+    int before, n;
+
+    rig_init(&r, "208010123456789");
+    assert(rig_register(&r, &s));
+    if (!ue_nas_timer_running(&r.e.ctx.mm.timers.t3540))
+        ue_mm_start_t3540_after_accept(&r.e.ctx.mm, rig_now(&r));
+    t3540 = r.e.ctx.mm.timers.t3540.expires_ms;
+
+    before = r.ul_nas;
+    send_smc(&r, &s, (uint8_t)((UE_NEA2 << 4) | UE_NIA2), 0, ue_caps,
+             sizeof(ue_caps), true);
+    assert(rig_wait_ul(&r, before, 3000));
+    assert(r.last_ul_nas[1] == NAS_RIG_SHT_INT_CIPH);
+    n = rig_unprotect_ul(&r, &s, plain, sizeof(plain));
+    printf("  bad-MAC SMC while registered: n=%d %02x %02x %02x %02x "
+           "t3540=%d\n", n, plain[0], plain[1], plain[2], plain[3],
+           (int)ue_nas_timer_running(&r.e.ctx.mm.timers.t3540));
+    assert(is_smc_reject(plain, n, 24));
+    assert(r.e.ctx.mm.timers.t3540.expires_ms == t3540);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  an SMC failing its integrity check stops no T3540 ok\n");
 }
 
 /*
@@ -4914,6 +4956,7 @@ int main(void)
     test_plain_accept_cr_ie_after_secure_exchange_unanswered();
     test_t3510_after_cr_ignored_accept();
     test_smc_mac_failure_rejected();
+    test_smc_mac_failure_keeps_t3540();
     test_smc_unsupported_algorithms_rejected();
     test_smc_replayed_caps_altered_rejected();
     printf("ue_engine_ran_test: all passed\n");
