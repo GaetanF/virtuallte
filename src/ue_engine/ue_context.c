@@ -124,6 +124,8 @@ void ue_context_refresh_snapshot(struct ue_context *ctx)
     s->mm_state = ctx->mm.state;
     s->sm_state = ctx->sm.state;
     s->mm_procedure = ctx->mm.procedure;
+    s->mm_substate = ctx->mm.substate;
+    s->mm_update_status = ctx->mm.update_status;
     s->sm_procedure = ctx->sm.procedure;
     s->mm_proc_step = ctx->mm.proc_step;
     s->sm_proc_step = ctx->sm.proc_step;

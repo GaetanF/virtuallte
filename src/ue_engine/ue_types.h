@@ -22,9 +22,38 @@ enum ue_sm_state {
     UE_SM_RELEASING,
 };
 
+/*
+ * 5GMM substates (TS 24.501 §5.1.3.2). The REGISTERED.* and DEREGISTERED.*
+ * sets share NORMAL_SERVICE, NO_CELL_AVAILABLE, PLMN_SEARCH and
+ * LIMITED_SERVICE; the others belong to one set, as the comments say.
+ */
+enum ue_mm_substate {
+    UE_MM_SUB_NONE = 0,
+    /* REGISTERED.* and DEREGISTERED.* */
+    UE_MM_SUB_NORMAL_SERVICE,
+    /* REGISTERED.* */
+    UE_MM_SUB_ATTEMPTING_REGISTRATION_UPDATE,
+    UE_MM_SUB_NO_CELL_AVAILABLE,
+    UE_MM_SUB_PLMN_SEARCH,
+    UE_MM_SUB_UPDATE_NEEDED,
+    UE_MM_SUB_LIMITED_SERVICE,
+    /* DEREGISTERED.* */
+    UE_MM_SUB_ATTEMPTING_REGISTRATION,
+    UE_MM_SUB_NO_SUPI,
+};
+
+/* 5GS update status (TS 24.501 §5.1.3.3). */
+enum ue_5gs_update_status {
+    UE_5U1_UPDATED = 1,
+    UE_5U2_NOT_UPDATED,
+    UE_5U3_ROAMING_NOT_ALLOWED,
+};
+
 enum ue_mm_procedure {
     UE_MM_PROC_IDLE = 0,
     UE_MM_PROC_REGISTRATION,
+    UE_MM_PROC_SERVICE_REQUEST,
+    UE_MM_PROC_DEREGISTRATION,
 };
 
 enum ue_mm_proc_step {
@@ -101,6 +130,8 @@ struct ue_engine_snapshot {
     enum ue_sm_state sm_state;
     bool ims_pdu_active;
     enum ue_mm_procedure mm_procedure;
+    enum ue_mm_substate mm_substate;
+    enum ue_5gs_update_status mm_update_status;
     enum ue_sm_procedure sm_procedure;
     enum ue_mm_proc_step mm_proc_step;
     enum ue_sm_proc_step sm_proc_step;

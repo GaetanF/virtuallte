@@ -20,6 +20,21 @@ static void mm_retry_registration_attempt(struct ue_mm_ctx *mm);
 static void mm_start_registration_procedure(struct ue_mm_ctx *mm);
 
 /*
+ * A registration update (mobility, periodic) runs while 5GMM stays
+ * REGISTERED: the state is not left, only the procedure is active.
+ */
+bool ue_mm_update_in_progress(const struct ue_mm_ctx *mm)
+{
+    return mm->state == UE_MM_REGISTERED_HOME &&
+           mm->procedure == UE_MM_PROC_REGISTRATION;
+}
+
+bool ue_mm_registration_active(const struct ue_mm_ctx *mm)
+{
+    return mm->state == UE_MM_REGISTERING || ue_mm_update_in_progress(mm);
+}
+
+/*
  * UERANSIM anchor:
  * - register.cpp: separate entry points for initial vs mobility/periodic registration.
  * - proc.cpp: procedure invocation based on pending cause/trigger.
@@ -135,6 +150,8 @@ static void mm_enter_deregistered(struct ue_mm_ctx *mm,
                                   bool clear_request)
 {
     mm->state = UE_MM_DEREGISTERED;
+    mm->substate = UE_MM_SUB_NORMAL_SERVICE;
+    mm->update_status = UE_5U2_NOT_UPDATED;
     mm->procedure = UE_MM_PROC_IDLE;
     mm->proc_step = UE_MM_STEP_NONE;
     mm->last_cause = cause;
@@ -149,14 +166,18 @@ static void mm_enter_deregistered(struct ue_mm_ctx *mm,
 static void mm_start_registration_procedure(struct ue_mm_ctx *mm)
 {
     mm->registration_attempt_id++;
-    mm->state = UE_MM_SEARCHING;
+    /* An update leaves the state, and the sessions under it, alone. */
+    if (mm->state != UE_MM_REGISTERED_HOME)
+        mm->state = UE_MM_SEARCHING;
     mm->procedure = UE_MM_PROC_REGISTRATION;
     mm->proc_step = UE_MM_STEP_WAIT_CELL_SELECTION;
     mm->last_cause = UE_MM_CAUSE_REGISTER_REQUESTED;
     mm->last_reject_class = UE_REJECT_TEMPORARY;
     mm->last_reject_cause_code = UE_MM_REG_REJECT_NONE;
     mm->next_step_deadline_ms = 0;
-    LOG_INF(MM, "registration procedure started attempt=%d state=SEARCHING", mm->registration_attempt_id);
+    LOG_INF(MM, "registration procedure started attempt=%d state=%s",
+            mm->registration_attempt_id,
+            mm->state == UE_MM_REGISTERED_HOME ? "REGISTERED" : "SEARCHING");
 }
 
 static void mm_set_pending_initial_registration(struct ue_mm_ctx *mm)
@@ -210,6 +231,8 @@ static void mm_handle_wait_registration_response(struct ue_mm_ctx *mm, uint64_t 
 
 void ue_mm_init(struct ue_mm_ctx *mm, bool radio_on, bool sim_present)
 {
+    mm->substate = UE_MM_SUB_NONE;
+    mm->update_status = UE_5U2_NOT_UPDATED;
     mm->procedure = UE_MM_PROC_IDLE;
     mm->proc_step = UE_MM_STEP_NONE;
     mm->last_cause = UE_MM_CAUSE_NONE;
@@ -232,6 +255,7 @@ void ue_mm_init(struct ue_mm_ctx *mm, bool radio_on, bool sim_present)
         return;
     }
     mm->state = sim_present ? UE_MM_DEREGISTERED : UE_MM_SIM_NOT_READY;
+    mm->substate = sim_present ? UE_MM_SUB_NORMAL_SERVICE : UE_MM_SUB_NO_SUPI;
     mm->last_cause = sim_present ? UE_MM_CAUSE_POWER_ON : UE_MM_CAUSE_SIM_NOT_READY;
     mm->last_reject_class = UE_REJECT_TEMPORARY;
     mm->last_reject_cause_code = UE_MM_REG_REJECT_NONE;
@@ -241,6 +265,8 @@ void ue_mm_on_radio(struct ue_mm_ctx *mm, bool on)
 {
     if (!on) {
         mm->state = UE_MM_POWERED_OFF;
+        mm->substate = UE_MM_SUB_NONE;
+        mm->update_status = UE_5U2_NOT_UPDATED;
         mm->procedure = UE_MM_PROC_IDLE;
         mm->proc_step = UE_MM_STEP_NONE;
         mm->last_cause = UE_MM_CAUSE_RADIO_OFF;
@@ -263,6 +289,8 @@ void ue_mm_on_sim(struct ue_mm_ctx *mm, bool sim_ready)
 {
     if (!sim_ready) {
         mm->state = UE_MM_SIM_NOT_READY;
+        mm->substate = UE_MM_SUB_NO_SUPI;
+        mm->update_status = UE_5U2_NOT_UPDATED;
         mm->procedure = UE_MM_PROC_IDLE;
         mm->proc_step = UE_MM_STEP_NONE;
         mm->last_cause = UE_MM_CAUSE_SIM_NOT_READY;
@@ -274,8 +302,10 @@ void ue_mm_on_sim(struct ue_mm_ctx *mm, bool sim_ready)
         return;
     }
 
-    if (mm->state == UE_MM_SIM_NOT_READY)
+    if (mm->state == UE_MM_SIM_NOT_READY) {
         mm->state = UE_MM_DEREGISTERED;
+        mm->substate = UE_MM_SUB_NORMAL_SERVICE;
+    }
     if (sim_ready)
         mm->last_cause = UE_MM_CAUSE_SIM_BECAME_READY;
 }
@@ -355,16 +385,21 @@ void ue_mm_transition_to_registering(struct ue_mm_ctx *mm)
 {
     if (!mm)
         return;
-    mm->state = UE_MM_REGISTERING;
+    /* An update waits for its answer without leaving REGISTERED. */
+    if (!ue_mm_update_in_progress(mm))
+        mm->state = UE_MM_REGISTERING;
     mm->proc_step = UE_MM_STEP_WAIT_REGISTRATION_RESPONSE;
     mm->next_step_deadline_ms = 0;
-    LOG_INF(MM, "transitioned to REGISTERING (attempt=%d)", mm->registration_attempt_id);
+    LOG_INF(MM, "waiting for the registration response (attempt=%d)", mm->registration_attempt_id);
 }
 
 void ue_mm_on_registration_accept(struct ue_mm_ctx *mm)
 {
-    if (mm->state == UE_MM_REGISTERING && mm->register_requested) {
+    if (ue_mm_registration_active(mm) &&
+        mm->register_requested) {
         mm->state = UE_MM_REGISTERED_HOME;
+        mm->substate = UE_MM_SUB_NORMAL_SERVICE;
+        mm->update_status = UE_5U1_UPDATED;
         mm->procedure = UE_MM_PROC_IDLE;
         mm->proc_step = UE_MM_STEP_NONE;
         mm->last_cause = UE_MM_CAUSE_REGISTRATION_ACCEPTED;
@@ -378,7 +413,8 @@ void ue_mm_on_registration_accept(struct ue_mm_ctx *mm)
 
 void ue_mm_on_registration_reject(struct ue_mm_ctx *mm, uint8_t gmm_cause)
 {
-    if (mm->state == UE_MM_REGISTERING && mm->register_requested) {
+    if (ue_mm_registration_active(mm) &&
+        mm->register_requested) {
         mm_handle_reject_by_procedure(mm, gmm_cause);
     }
 }
@@ -391,19 +427,20 @@ void ue_mm_tick(struct ue_mm_ctx *mm, uint64_t now_ms)
      * engine moves MM to REGISTERING (step 5) once the transport, which
      * wakes it on its state change, has a cell.
      */
-    if (mm->state == UE_MM_SEARCHING &&
+    if ((mm->state == UE_MM_SEARCHING || ue_mm_update_in_progress(mm)) &&
         mm->register_requested &&
         mm->proc_step == UE_MM_STEP_WAIT_CELL_SELECTION)
         return;
 
-    if (mm->state == UE_MM_REGISTERING &&
+    if (ue_mm_registration_active(mm) &&
         mm->register_requested &&
         mm->proc_step == UE_MM_STEP_WAIT_REGISTRATION_RESPONSE) {
         mm_handle_wait_registration_response(mm, now_ms);
         return;
     }
 
-    if (mm->state != UE_MM_REGISTERING && mm->state != UE_MM_SEARCHING) {
+    if (mm->state != UE_MM_REGISTERING && mm->state != UE_MM_SEARCHING &&
+        !ue_mm_update_in_progress(mm)) {
         mm->procedure = UE_MM_PROC_IDLE;
         mm->proc_step = UE_MM_STEP_NONE;
     }

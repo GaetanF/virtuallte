@@ -1652,6 +1652,47 @@ static void repro_reject9_while_registered(void)
            "behaviour) ok\n");
 }
 
+/*
+ * A mobility update while registered, with a PDU session bound: the UE
+ * stays REGISTERED and the session stays active and bound to the user
+ * plane; one protected Registration Request of type 2 goes out.
+ */
+static void test_update_keeps_sm_active_and_up_bound(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint8_t plain[256];
+    int before, n;
+
+    rig_init(&r, "208010123456789");
+    assert(rig_register(&r, &s));
+    bind_host_session(&r.e);
+    r.e.ctx.sm.state = UE_SM_ACTIVE;
+    ue_context_refresh_snapshot(&r.e.ctx);
+
+    before = r.ul_nas;
+    assert(ue_engine_request_mobility_update(&r.e) == 0);
+    (void)rig_settle(&r);
+    assert(rig_wait_ul(&r, before, 3000));
+    n = rig_unprotect_ul(&r, &s, plain, sizeof(plain));
+    assert(n > 3);
+    printf("  update: mm=%d sm=%d has_session=%d snapshot mm=%d sm=%d "
+           "regtype=%u\n", (int)r.e.ctx.mm.state, (int)r.e.ctx.sm.state,
+           (int)r.e.ctx.up.has_session, (int)r.e.ctx.snapshot.mm_state,
+           (int)r.e.ctx.snapshot.sm_state, (unsigned)(plain[3] & 0x07));
+    assert(plain[2] == 0x41);                 /* Registration Request */
+    assert((plain[3] & 0x07) == 2);           /* mobility registration updating */
+    assert(r.ul_nas == before + 1);
+    assert(r.e.ctx.snapshot.sm_state == UE_SM_ACTIVE);
+    assert(r.e.ctx.snapshot.mm_state == UE_MM_REGISTERED_HOME);
+    assert(r.e.ctx.snapshot.mm_substate == UE_MM_SUB_NORMAL_SERVICE);
+    assert(r.e.ctx.up.has_session);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  an update keeps SM active and the user plane bound ok\n");
+}
+
 int main(void)
 {
     printf("ue_engine_ran_test\n");
@@ -1687,6 +1728,7 @@ int main(void)
     repro_setup_discarded_after_local_release_same_sti();
     repro_release_without_t3582();
     repro_reject9_while_registered();
+    test_update_keeps_sm_active_and_up_bound();
     printf("ue_engine_ran_test: all passed\n");
     return 0;
 }

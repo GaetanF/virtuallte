@@ -1090,7 +1090,7 @@ static void engine_handle_rrc_setup(struct ue_context *ctx,
      * This is the correct 5G flow: NAS Registration Request is piggybacked
      * in RRCSetupComplete, not sent before RRCSetupRequest.
      */
-    if (ctx->mm.state == UE_MM_REGISTERING && ctx->mm.register_requested) {
+    if (ue_mm_registration_active(&ctx->mm) && ctx->mm.register_requested) {
         reg_len = engine_encode_registration_request(
             ctx, reg_buf, sizeof(reg_buf),
             1 /* initial cleartext in RRCSetupComplete */);
@@ -1153,6 +1153,8 @@ static void engine_handle_rrc_setup(struct ue_context *ctx,
                                              complete_buf,
                                              (size_t)complete_len,
                                              UE_RRC_CHANNEL_UL_DCCH);
+                if (ue_mm_update_in_progress(&ctx->mm))
+                    ue_mm_transition_to_registering(&ctx->mm);
             } else {
                 LOG_ERR(RRC, "RRCSetupComplete encode failed ret=%d", complete_len);
             }
@@ -1500,7 +1502,7 @@ static int engine_real_tick(struct ue_context *ctx, uint64_t now_ms)
      * Initial registration (pending_reg_type == INITIAL) keeps using the
      * RRCSetupComplete path above.
      */
-    if (ctx->mm.state == UE_MM_REGISTERING &&
+    if (ue_mm_registration_active(&ctx->mm) &&
         ctx->mm.register_requested &&
         ctx->rrc_state == UE_RRC_CONNECTED &&
         ctx->mm.pending_reg_type != UE_MM_REG_INITIAL &&
@@ -1515,6 +1517,8 @@ static int engine_real_tick(struct ue_context *ctx, uint64_t now_ms)
                         ? "periodic" : "mobility",
                     engine_reg_type(&ctx->mm));
             engine_send_nas_uplink(ctx, reg_buf, reg_len, false);
+            if (ue_mm_update_in_progress(&ctx->mm))
+                ue_mm_transition_to_registering(&ctx->mm);
             ctx->waiting_core_response = true;
             ctx->rrc_setup_complete_ms = now_ms;
             ctx->post_setup_pdu_count = 0;
@@ -1532,7 +1536,7 @@ static int engine_real_tick(struct ue_context *ctx, uint64_t now_ms)
     /* 5e. Post-setup core response window: monitor for core reply */
     if (ctx->waiting_core_response &&
         ctx->rrc_state == UE_RRC_CONNECTED &&
-        ctx->mm.state == UE_MM_REGISTERING) {
+        ue_mm_registration_active(&ctx->mm)) {
         uint64_t elapsed = now_ms - ctx->rrc_setup_complete_ms;
         if (elapsed > UE_ENGINE_CORE_RESPONSE_MS) {
             LOG_WRN(RRC, "no core response after %lu ms, %u PDUs seen — giving up",
@@ -1676,7 +1680,7 @@ uint64_t ue_engine_next_deadline(const struct ue_engine *engine)
      * deadline: the transport's state change wakes the engine. */
     if (!ctx->waiting_core_response && ctx->mm.register_requested &&
         ctx->mm.next_step_deadline_ms != 0 &&
-        ctx->mm.state == UE_MM_REGISTERING &&
+        ue_mm_registration_active(&ctx->mm) &&
         ctx->mm.proc_step == UE_MM_STEP_WAIT_REGISTRATION_RESPONSE)
         next = min_u64(next, ctx->mm.next_step_deadline_ms);
 
@@ -1694,7 +1698,7 @@ uint64_t ue_engine_next_deadline(const struct ue_engine *engine)
 
     /* 5e: post-setup window. */
     if (ctx->waiting_core_response && ctx->rrc_state == UE_RRC_CONNECTED &&
-        ctx->mm.state == UE_MM_REGISTERING) {
+        ue_mm_registration_active(&ctx->mm)) {
         if (!ctx->no_dl_warned && ctx->post_setup_pdu_count == 0)
             next = min_u64(next, ctx->rrc_setup_complete_ms +
                                  UE_ENGINE_NO_DL_WARN_MS + 1);

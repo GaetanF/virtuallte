@@ -9,6 +9,8 @@
 
 struct ue_mm_ctx {
     enum ue_mm_state state;
+    enum ue_mm_substate substate;
+    enum ue_5gs_update_status update_status;
     enum ue_mm_procedure procedure;
     enum ue_mm_proc_step proc_step;
     enum ue_mm_last_cause last_cause;
@@ -42,6 +44,12 @@ void ue_mm_on_registration_accept(struct ue_mm_ctx *mm);
 /* gmm_cause: the raw 5GMM cause octet (TS 24.501 §9.11.3.2), kept in
  * last_reject_cause_code until the next attempt. */
 void ue_mm_on_registration_reject(struct ue_mm_ctx *mm, uint8_t gmm_cause);
+/* A registration update (mobility, periodic) is running while 5GMM stays
+ * REGISTERED. */
+bool ue_mm_update_in_progress(const struct ue_mm_ctx *mm);
+/* A registration request is to be sent or answered: REGISTERING, or an
+ * update in progress. */
+bool ue_mm_registration_active(const struct ue_mm_ctx *mm);
 void ue_mm_tick(struct ue_mm_ctx *mm, uint64_t now_ms);
 
 #endif

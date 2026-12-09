@@ -81,6 +81,65 @@ static void test_no_cell_no_deadline(void)
     printf("  no cell: searching with no deadline ok\n");
 }
 
+/* A radio-on UE with a SIM starts DEREGISTERED.NORMAL_SERVICE; the accept
+ * makes it REGISTERED.NORMAL_SERVICE with update status 5U1. */
+static void test_initial_substates(void)
+{
+    struct ue_mm_ctx mm;
+
+    ue_mm_init(&mm, true, true);
+    assert(mm.state == UE_MM_DEREGISTERED);
+    assert(mm.substate == UE_MM_SUB_NORMAL_SERVICE);
+    assert(mm.update_status == UE_5U2_NOT_UPDATED);
+
+    ue_mm_request_register(&mm);
+    ue_mm_transition_to_registering(&mm);
+    ue_mm_on_registration_accept(&mm);
+    assert(mm.state == UE_MM_REGISTERED_HOME);
+    assert(mm.substate == UE_MM_SUB_NORMAL_SERVICE);
+    assert(mm.update_status == UE_5U1_UPDATED);
+    printf("  initial substates and accept ok\n");
+}
+
+/* A registration update runs inside REGISTERED: the state is not left. */
+static void test_update_keeps_registered(void)
+{
+    struct ue_mm_ctx mm;
+
+    ue_mm_init(&mm, true, true);
+    ue_mm_request_register(&mm);
+    ue_mm_transition_to_registering(&mm);
+    ue_mm_on_registration_accept(&mm);
+    assert(mm.update_status == UE_5U1_UPDATED);
+
+    ue_mm_request_mobility_update(&mm);
+    printf("  mobility update: state=%d procedure=%d step=%d substate=%d\n",
+           (int)mm.state, (int)mm.procedure, (int)mm.proc_step,
+           (int)mm.substate);
+    assert(mm.state == UE_MM_REGISTERED_HOME);
+    assert(mm.procedure == UE_MM_PROC_REGISTRATION);
+    assert(mm.proc_step == UE_MM_STEP_WAIT_CELL_SELECTION);
+    assert(mm.substate == UE_MM_SUB_NORMAL_SERVICE);
+
+    ue_mm_tick(&mm, 1000);               /* the update is not dropped */
+    assert(mm.state == UE_MM_REGISTERED_HOME);
+    assert(mm.procedure == UE_MM_PROC_REGISTRATION);
+
+    ue_mm_transition_to_registering(&mm);   /* request sent */
+    assert(mm.state == UE_MM_REGISTERED_HOME);
+    assert(mm.proc_step == UE_MM_STEP_WAIT_REGISTRATION_RESPONSE);
+    ue_mm_on_registration_accept(&mm);
+    assert(mm.state == UE_MM_REGISTERED_HOME);
+    assert(mm.procedure == UE_MM_PROC_IDLE);
+    assert(mm.update_status == UE_5U1_UPDATED);
+
+    ue_mm_request_periodic_update(&mm);
+    assert(mm.state == UE_MM_REGISTERED_HOME);
+    assert(mm.procedure == UE_MM_PROC_REGISTRATION);
+    assert(mm.proc_step == UE_MM_STEP_WAIT_CELL_SELECTION);
+    printf("  an update keeps the UE registered ok\n");
+}
+
 int main(void)
 {
     printf("ue_mm_test\n");
@@ -93,6 +152,8 @@ int main(void)
     test_raw_cause_kept(111, UE_REJECT_TEMPORARY);  /* protocol error, unspecified */
     printf("  raw causes 3 7 11 12 22 111 kept ok\n");
     test_no_cell_no_deadline();
+    test_initial_substates();
+    test_update_keeps_registered();
     printf("ue_mm_test: all passed\n");
     return 0;
 }
