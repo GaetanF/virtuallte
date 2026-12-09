@@ -702,6 +702,9 @@ static void engine_drop_tai_list_unless_registered(struct ue_context *ctx)
  * unspecified"), protected with the 5G NAS security context in use before
  * the procedure, if any, as every message after it. That context stays in
  * use, unchanged; the context the command named is not taken into use.
+ * Limitation: after a 5G AKA on the connection, the authentication step
+ * has already written the new keys into the current context, so the
+ * reject is then protected with those keys, not the old context's.
  */
 static void engine_send_security_mode_reject(struct ue_context *ctx,
                                              uint8_t cause, const char *why)
