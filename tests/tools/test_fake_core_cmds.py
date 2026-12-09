@@ -29,6 +29,7 @@ class Core:
         self.port = probe.getsockname()[1]
         probe.close()
         self.ues = []
+        self.pending = b""          # stdout bytes read, not yet a line
         with open(self.log_path, "wb") as log:
             self.proc = subprocess.Popen(
                 [FAKE_CORE, "-q", "-p", str(self.port),
@@ -54,11 +55,23 @@ class Core:
             time.sleep(0.01)
 
     def readline(self, timeout=5):
-        """One stdout line, or a failure after `timeout` seconds."""
-        r, _, _ = select.select([self.proc.stdout], [], [], timeout)
-        if not r:
-            raise AssertionError("no reply line")
-        return self.proc.stdout.readline()
+        """One stdout line, or a failure after `timeout` seconds. Reads the
+        descriptor itself, so that a second line that arrived with the first
+        is kept for the next call instead of hiding in a buffer select()
+        cannot see."""
+        end = time.monotonic() + timeout
+        fd = self.proc.stdout.fileno()
+        while b"\n" not in self.pending:
+            left = end - time.monotonic()
+            r = select.select([fd], [], [], max(left, 0))[0]
+            if not r:
+                raise AssertionError("no reply line")
+            data = os.read(fd, 4096)
+            if not data:
+                raise AssertionError("fake_core closed its stdout")
+            self.pending += data
+        line, self.pending = self.pending.split(b"\n", 1)
+        return line + b"\n"
 
     def cmd(self, line, timeout=5):
         """Send one command line, return the reply line."""
@@ -373,6 +386,37 @@ class NetworkTest(unittest.TestCase):
         self.ue.rrc_setup(fake_ue.Ue.REG_REQUEST_SUCI)
         self.ue.authenticate()
         self.assertEqual(fake_ue.plain_nas(self.ue.recv_nas())[2], 0x42)
+
+    def test_two_replies_in_one_read(self):
+        self.registered()
+        fd = os.open(self.core.fifo, os.O_WRONLY)
+        try:
+            os.write(fd, b"silence off\nsilence off\n")
+        finally:
+            os.close(fd)
+        time.sleep(0.3)             # both replies are in the pipe
+        self.assertEqual(self.core.readline(), b"ok silence off\n")
+        self.assertEqual(self.core.readline(0.5), b"ok silence off\n")
+
+    def test_accept_and_release_carry_the_pdu_session_id(self):
+        self.registered()
+        # DL NAS TRANSPORT (TS 24.501 §8.2.11, table 8.2.11.1.1): payload
+        # container type 1 (N1 SM information), the payload container (LV-E),
+        # then the PDU session ID IE 0x12 (TV), which §5.4.5.3.1 requires
+        # for a 5GSM message.
+        self.ue.establish(1, 5)
+        nas = fake_ue.plain_nas(self.ue.recv_nas())
+        n = int.from_bytes(nas[4:6], "big")
+        self.assertEqual(nas[:4].hex(), "7e006801")
+        self.assertEqual(nas[6:10].hex(), "2e0105c2")  # accept, PSI 1, PTI 5
+        self.assertEqual(len(nas), 6 + n + 2)
+        self.assertEqual(nas[6 + n:].hex(), "1201")
+        # The UE's own release request: its Release Command carries it too.
+        sm = bytes([0x2e, 1, 7, 0xd1])
+        self.ue.send_nas(bytes([0x7e, 0, 0x67, 1]) +
+                         len(sm).to_bytes(2, "big") + sm + bytes([0x12, 1]))
+        nas = fake_ue.plain_nas(self.ue.recv_nas())
+        self.assertEqual(nas.hex(), "7e006801000" "52e0107d3241201")
 
     def test_modify_command_sent(self):
         self.registered()

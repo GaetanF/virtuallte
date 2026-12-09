@@ -97,9 +97,9 @@ struct ue {
 };
 
 /* 5GMM/5GSM message types the bench needs besides ue_nas_decode.h's. */
-#define NAS_MSG_IDENTITY_RESPONSE      0x5C   /* TS 24.501 table 9.7.1 */
-#define NAS_MSG_PDU_SESSION_MOD_COMMAND 0xCB  /* TS 24.501 table 9.7.2 */
-#define NAS_5GMM_CAUSE_UE_ID_NOT_DERIVED   9      /* TS 24.501 table 9.11.3.2.1 */
+#define NAS_MSG_IDENTITY_RESPONSE          0x5C  /* TS 24.501 table 9.7.1 */
+#define NAS_MSG_PDU_SESSION_MOD_COMMAND    0xCB  /* TS 24.501 table 9.7.2 */
+#define NAS_5GMM_CAUSE_UE_ID_NOT_DERIVED   9     /* TS 24.501 table 9.11.3.2.1 */
 
 static uint64_t g_clock;    /* datagrams served: LRU order of the slots */
 
@@ -267,57 +267,6 @@ static void send_protected(struct ue *u, uint8_t sht, uint8_t seq,
     send_nas(u, pdu, len + 7);
 }
 
-/* PDU Session Establishment Accept in a DL NAS Transport. PSI 1 gets
- * 10.45.x.y; any other PSI is taken as the IMS PDU: 10.46.x.y and the
- * P-CSCF in the ePCO (container 0x000C). */
-static void accept_pdu_session(struct ue *u, uint8_t psi, uint8_t pti)
-{
-    bool ims = psi != 1;
-    unsigned host;
-    uint8_t ip[4];
-    uint8_t m[64];
-    size_t n = 0, sm;
-
-    if (g_new_ip) {                 /* `new-ip`: a fresh address this time */
-        u->ip_gen++;
-        g_new_ip = false;
-    }
-    host = u->idx + u->ip_gen * MAX_UES;
-    ip[0] = 10; ip[1] = ims ? 46 : 45;
-    ip[2] = (uint8_t)(host / 250 % 250);
-    ip[3] = (uint8_t)(host % 250 + 2);
-
-    m[n++] = 0x7e; m[n++] = 0; m[n++] = NAS_MSG_DL_NAS_TRANSPORT;
-    m[n++] = 1;                     /* payload container type: N1 SM */
-    n += 2;                         /* payload container length, below */
-    sm = n;
-    m[n++] = 0x2e; m[n++] = psi; m[n++] = pti;
-    m[n++] = NAS_MSG_PDU_SESSION_EST_ACCEPT;
-    m[n++] = 1;                     /* IPv4, SSC mode 1 */
-    m[n++] = 0; m[n++] = 0;         /* authorized QoS rules: none */
-    m[n++] = 0;                     /* session AMBR: empty */
-    m[n++] = 0x29; m[n++] = 5; m[n++] = 1;
-    memcpy(m + n, ip, 4); n += 4;
-    if (ims) {
-        const uint8_t epco[] = { 0x7b, 0, 8, 0x80, 0x00, 0x0c, 4 };
-        memcpy(m + n, epco, sizeof(epco)); n += sizeof(epco);
-        memcpy(m + n, pcscf_ip, 4); n += 4;
-        memcpy(u->ims_ip, ip, 4);
-    }
-    m[sm - 2] = (uint8_t)((n - sm) >> 8);
-    m[sm - 1] = (uint8_t)(n - sm);
-    send_protected(u, 2, u->seq++, m, n);
-    note(u, ims ? "IMS PDU session" : "internet PDU session");
-}
-
-static void release_pdu_session(struct ue *u, uint8_t psi, uint8_t pti)
-{
-    const uint8_t cmd[] = { 0x7e,0,NAS_MSG_DL_NAS_TRANSPORT,1,0,5,
-                            0x2e,psi,pti,NAS_MSG_PDU_SESSION_RELEASE_COMMAND,
-                            0x24 };
-    send_protected(u, 2, u->seq++, cmd, sizeof(cmd));
-}
-
 /* A 5GSM message in a protected DL NAS Transport (TS 24.501 §8.2.11):
  * payload container type N1 SM information, the container, then the PDU
  * session ID IE (0x12) that §5.4.5.3.1 requires. False if it does not fit
@@ -337,6 +286,50 @@ static bool send_dl_sm(struct ue *u, uint8_t psi, const uint8_t *sm,
     m[n++] = 0x12; m[n++] = psi;
     send_protected(u, 2, u->seq++, m, n);
     return true;
+}
+
+/* PDU Session Establishment Accept in a DL NAS Transport. PSI 1 gets
+ * 10.45.x.y; any other PSI is taken as the IMS PDU: 10.46.x.y and the
+ * P-CSCF in the ePCO (container 0x000C). */
+static void accept_pdu_session(struct ue *u, uint8_t psi, uint8_t pti)
+{
+    bool ims = psi != 1;
+    unsigned host;
+    uint8_t ip[4];
+    uint8_t m[64];
+    size_t n = 0;
+
+    if (g_new_ip) {                 /* `new-ip`: a fresh address this time */
+        u->ip_gen++;
+        g_new_ip = false;
+    }
+    host = u->idx + u->ip_gen * MAX_UES;
+    ip[0] = 10; ip[1] = ims ? 46 : 45;
+    ip[2] = (uint8_t)(host / 250 % 250);
+    ip[3] = (uint8_t)(host % 250 + 2);
+
+    m[n++] = 0x2e; m[n++] = psi; m[n++] = pti;
+    m[n++] = NAS_MSG_PDU_SESSION_EST_ACCEPT;
+    m[n++] = 1;                     /* IPv4, SSC mode 1 */
+    m[n++] = 0; m[n++] = 0;         /* authorized QoS rules: none */
+    m[n++] = 0;                     /* session AMBR: empty */
+    m[n++] = 0x29; m[n++] = 5; m[n++] = 1;
+    memcpy(m + n, ip, 4); n += 4;
+    if (ims) {
+        const uint8_t epco[] = { 0x7b, 0, 8, 0x80, 0x00, 0x0c, 4 };
+        memcpy(m + n, epco, sizeof(epco)); n += sizeof(epco);
+        memcpy(m + n, pcscf_ip, 4); n += 4;
+        memcpy(u->ims_ip, ip, 4);
+    }
+    (void)send_dl_sm(u, psi, m, n);
+    note(u, ims ? "IMS PDU session" : "internet PDU session");
+}
+
+static void release_pdu_session(struct ue *u, uint8_t psi, uint8_t pti)
+{
+    const uint8_t cmd[] = { 0x2e, psi, pti, NAS_MSG_PDU_SESSION_RELEASE_COMMAND,
+                            0x24 };
+    (void)send_dl_sm(u, psi, cmd, sizeof(cmd));
 }
 
 /* GPRS timer 3 (TS 24.008 §10.5.7.4a): bits 8-6 the unit, bits 5-1 the
