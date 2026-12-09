@@ -1855,6 +1855,91 @@ static void run_cause9_on_update(bool release)
 }
 
 /*
+ * A protected Registration Reject #11 to a mobility update (TS 24.501
+ * §5.5.1.3.5; 24501.txt:8888: "store the PLMN identity in the forbidden
+ * PLMN list as specified in clause 5.3.13A"). The serving PLMN, 208/01,
+ * goes into the list as it is on the wire (§9.11.3.4: MCC2 MCC1, MNC3
+ * MCC3, MNC2 MNC1, filler F for a two digit MNC): 02 F8 10. The UE then
+ * makes no registration attempt on a cell of that PLMN: the RRC release
+ * that follows is not answered with a new RRC setup. Radio off erases the
+ * list (§5.3.13A leaves it in place only while the UE is on).
+ */
+static void test_cause11_forbids_serving_plmn_no_attempt(void)
+{
+    static const uint8_t plmn[3] = {0x02, 0xF8, 0x10};
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint8_t rej[16];
+    int before, rl;
+
+    rig_init(&r, "208010123456789");
+    assert(rig_register(&r, &s));
+    assert(!ue_forbidden_plmn(&r.e.ctx.forbidden, plmn));
+
+    assert(ue_engine_request_mobility_update(&r.e) == 0);
+    (void)rig_settle(&r);
+    before = r.setup_completes;
+    rl = nb_registration_reject(rej, sizeof(rej), 11, -1, -1);
+    assert(rl > 0);
+    send_protected_settle(&r, &s, rej, (size_t)rl);
+    assert(ue_forbidden_plmn(&r.e.ctx.forbidden, plmn));
+    assert(r.e.ctx.forbidden.n_plmn == 1);
+    assert(r.e.ctx.mm.substate == UE_MM_SUB_PLMN_SEARCH);
+
+    rig_send_rrc_release(&r);
+    (void)rig_run_until(&r, 8000, 100, NULL);
+    assert(r.setup_completes == before);     /* no attempt on that PLMN */
+    assert(r.e.ctx.rrc_state == UE_RRC_IDLE);
+    /* A registration asked for later is not attempted either. */
+    assert(ue_engine_request_register(&r.e) == 0);
+    (void)rig_settle(&r);
+    (void)rig_run_until(&r, 8000, 100, NULL);
+    assert(r.setup_completes == before && r.e.ctx.rrc_state == UE_RRC_IDLE);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    assert(!ue_forbidden_plmn(&r.e.ctx.forbidden, plmn));
+    rig_deinit(&r);
+    printf("  #11 forbids the serving PLMN, no registration on it, radio off "
+           "erases it ok\n");
+}
+
+/*
+ * The periodic clear of the forbidden tracking areas is a deadline of the
+ * engine while a list is non-empty, and none otherwise; radio off erases
+ * both lists.
+ */
+static void test_forbidden_tas_clear_deadline_and_radio_off(void)
+{
+    static const uint8_t plmn[3] = {0x02, 0xF8, 0x10};
+    static struct engine_rig r;
+    uint64_t d;
+
+    rig_init(&r, "208010123456789");
+    assert(ue_engine_set_radio(&r.e, true) == 0);
+    assert(ue_engine_next_deadline(&r.e) == UINT64_MAX ||
+           ue_engine_next_deadline(&r.e) < 12ull * 3600 * 1000 + rig_now(&r));
+    ue_forbidden_add_ta(&r.e.ctx.forbidden, true, plmn, 5, false,
+                        rig_now(&r), 0);
+    d = ue_forbidden_next_deadline(&r.e.ctx.forbidden);
+    assert(d == rig_now(&r) + 43200000u);
+    assert(ue_engine_next_deadline(&r.e) <= d);
+    assert(ue_engine_tick(&r.e, d - 1) == 0);
+    assert(r.e.ctx.forbidden.n_roaming == 1);
+    assert(ue_engine_tick(&r.e, d) == 0);
+    assert(r.e.ctx.forbidden.n_roaming == 0);
+    assert(ue_forbidden_next_deadline(&r.e.ctx.forbidden) == UINT64_MAX);
+
+    ue_forbidden_add_ta(&r.e.ctx.forbidden, false, plmn, 6, false, d, 0);
+    ue_forbidden_add_plmn(&r.e.ctx.forbidden, plmn);
+    assert(ue_engine_set_radio(&r.e, false) == 0);
+    assert(r.e.ctx.forbidden.n_regional == 0 && r.e.ctx.forbidden.n_plmn == 0);
+    assert(ue_forbidden_next_deadline(&r.e.ctx.forbidden) == UINT64_MAX);
+    rig_deinit(&r);
+    printf("  TA clear is an engine deadline while non-empty; radio off "
+           "erases both lists ok\n");
+}
+
+/*
  * A plain Registration Reject #76 (7e 00 44 4c, §8.2.9) answers the
  * initial request. 24501.txt:7420: "If the REGISTRATION REJECT message
  * with 5GMM cause #76, #78, #81 or #82 was received without integrity
@@ -3074,6 +3159,8 @@ int main(void)
     repro_setup_discarded_after_local_release_same_sti();
     repro_release_without_t3582();
     test_cause9_on_update_reregisters_with_suci();
+    test_cause11_forbids_serving_plmn_no_attempt();
+    test_forbidden_tas_clear_deadline_and_radio_off();
     test_plain_reject76_discarded();
     test_update_keeps_sm_active_and_up_bound();
     test_update_failure_keeps_sessions();

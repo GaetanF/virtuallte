@@ -6,6 +6,7 @@
 #include <stdint.h>
 
 #include "../runtime/ue_instance_config.h"
+#include "ue_forbidden.h"
 #include "ue_mm.h"
 #include "ue_nas_decode.h"
 #include "ue_nas_encode.h"
@@ -43,6 +44,8 @@ struct ue_context {
     struct ue_plmn serving_plmn;
     struct ue_mm_ctx mm;
     struct ue_sm_ctx sm;
+    /* Forbidden tracking areas and PLMNs; in memory only. */
+    struct ue_forbidden forbidden;
     /*
      * Host intent for the data PDU session. SM's connect/disconnect flags are
      * one-shot (cleared when MM is not registered or once a procedure ends),

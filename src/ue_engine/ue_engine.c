@@ -425,6 +425,60 @@ static void engine_apply_mm_actions(struct ue_context *ctx, unsigned actions,
                 (unsigned)ctx->mm.attempt_counter);
 }
 
+/*
+ * The serving PLMN as it is on the wire (TS 24.501 §9.11.3.4): MCC digit 2
+ * and 1, MNC digit 3 (filler F for a two digit MNC) and MCC digit 3, MNC
+ * digit 2 and 1. False when it is not set.
+ */
+static bool engine_serving_plmn_bytes(const struct ue_context *ctx,
+                                      uint8_t out[3])
+{
+    const char *mcc = ctx->serving_plmn.mcc;
+    const char *mnc = ctx->serving_plmn.mnc;
+
+    if (!ue_plmn_is_set(&ctx->serving_plmn))
+        return false;
+    out[0] = (uint8_t)(((mcc[1] - '0') << 4) | (mcc[0] - '0'));
+    out[1] = (uint8_t)(((mnc[2] ? (mnc[2] - '0') : 0x0F) << 4) | (mcc[2] - '0'));
+    out[2] = (uint8_t)(((mnc[1] - '0') << 4) | (mnc[0] - '0'));
+    return true;
+}
+
+/* True when the serving PLMN is in the forbidden PLMN list: no
+ * registration is attempted on a cell of it (§5.3.13A, TS 23.122). */
+static bool engine_serving_plmn_forbidden(const struct ue_context *ctx)
+{
+    uint8_t plmn[3];
+
+    return engine_serving_plmn_bytes(ctx, plmn) &&
+           ue_forbidden_plmn(&ctx->forbidden, plmn);
+}
+
+/*
+ * What a protected Registration Reject stores in the forbidden lists
+ * (§5.5.1.2.5, §5.5.1.3.5, as ue_mm_cause_lookup says). The forbidden
+ * PLMN is the serving one. The current tracking area is not known to the
+ * UE (the cell's SIB1 is not decoded, and the RLS cell info carries no
+ * TAC), so a cause that forbids it stores nothing for it.
+ */
+static void engine_store_forbidden(struct ue_context *ctx, uint8_t cause,
+                                   enum ue_mm_reject_ctx rc)
+{
+    struct ue_mm_cause_actions a;
+    uint8_t plmn[3];
+
+    if (ue_mm_cause_lookup(cause, rc, &a) != 0 || a.abnormal)
+        return;
+    if (a.forbid_plmn && engine_serving_plmn_bytes(ctx, plmn)) {
+        ue_forbidden_add_plmn(&ctx->forbidden, plmn);
+        LOG_INF(MM, "PLMN %s%s stored in the forbidden PLMN list",
+                ctx->serving_plmn.mcc, ctx->serving_plmn.mnc);
+    }
+    if (a.forbid_ta_roaming || a.forbid_ta_regional)
+        LOG_WRN(MM, "cause #%u forbids the current tracking area, whose TAC "
+                "is unknown: not stored", (unsigned)cause);
+}
+
 static void engine_clear_sm_runtime(struct ue_context *ctx)
 {
     ctx->sm.session_id = 0;
@@ -850,6 +904,11 @@ static void engine_process_nas_event(struct ue_context *ctx,
             break;
         }
         ctx->waiting_core_response = false;
+        if (integrity_ok && ctx->mm.procedure == UE_MM_PROC_REGISTRATION &&
+            ctx->mm.proc_step == UE_MM_STEP_WAIT_REGISTRATION_RESPONSE)
+            engine_store_forbidden(ctx, event->mm_cause,
+                                   ctx->mm.pending_reg_type == UE_MM_REG_INITIAL ?
+                                   UE_MM_REJ_INITIAL : UE_MM_REJ_UPDATE);
         actions = ue_mm_on_registration_reject_ex(
             &ctx->mm, event->mm_cause, integrity_ok, event->has_t3346,
             event->t3346_ms, now_ms, &mm_env);
@@ -1574,6 +1633,9 @@ static int engine_real_tick(struct ue_context *ctx, uint64_t now_ms)
         return 0;
     }
 
+    /* The periodic erasure of the forbidden tracking areas. */
+    ue_forbidden_tick(&ctx->forbidden, now_ms);
+
     LOG_TRC(ENGINE, "engine_real_tick now_ms=%lu", (unsigned long)now_ms);
 
     /*
@@ -1805,7 +1867,8 @@ static int engine_real_tick(struct ue_context *ctx, uint64_t now_ms)
     if (ctx->rrc_state == UE_RRC_IDLE &&
         ue_ran_transport_is_connected(&ctx->ran) &&
         ctx->mm.register_requested &&
-        ctx->mm.procedure == UE_MM_PROC_REGISTRATION) {
+        ctx->mm.procedure == UE_MM_PROC_REGISTRATION &&
+        !engine_serving_plmn_forbidden(ctx)) {
         LOG_INF(RRC, "initiating RRC setup (register_requested, transport connected)");
         engine_initiate_rrc_setup(ctx, now_ms);
     }
@@ -2041,6 +2104,9 @@ uint64_t ue_engine_next_deadline(const struct ue_engine *engine)
      * cell has no deadline: the transport's state change wakes the engine. */
     next = min_u64(next, ue_mm_next_deadline(&ctx->mm));
 
+    /* The periodic erasure of the forbidden tracking areas, while any. */
+    next = min_u64(next, ue_forbidden_next_deadline(&ctx->forbidden));
+
     /* 5e: the no-downlink warning. */
     if (engine_no_dl_warn_pending(ctx))
         next = min_u64(next, engine_no_dl_warn_at(ctx));
@@ -2138,6 +2204,8 @@ int ue_engine_set_radio(struct ue_engine *engine, bool on)
             LOG_INF(RAN, "RAN transport stopped (radio OFF)");
         }
         engine_forget_network_context(&engine->ctx);
+        /* Switched off: both forbidden lists go (§5.3.13). */
+        ue_forbidden_clear_all(&engine->ctx.forbidden);
     }
 
     ue_mm_on_radio(&engine->ctx.mm, on);
