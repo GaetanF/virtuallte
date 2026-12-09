@@ -1236,6 +1236,7 @@ static void engine_process_nas_event(struct ue_context *ctx,
                                      uint64_t now_ms, bool integrity_ok)
 {
     enum ue_mm_state mm_before;
+    bool update_accept;
     enum ue_sm_state sm_before;
     enum ue_mm_procedure mm_proc_before;
     enum ue_sm_procedure sm_proc_before;
@@ -1243,6 +1244,7 @@ static void engine_process_nas_event(struct ue_context *ctx,
     enum ue_sm_proc_step sm_step_before;
 
     mm_before = ctx->mm.state;
+    update_accept = ctx->mm.pending_reg_type != UE_MM_REG_INITIAL;
     sm_before = ctx->sm.state;
     mm_proc_before = ctx->mm.procedure;
     sm_proc_before = ctx->sm.procedure;
@@ -1376,7 +1378,7 @@ static void engine_process_nas_event(struct ue_context *ctx,
         /* Only the Accept of a mobility or periodic update synchronises
          * the PDU session status (§5.5.1.3.4); the one of an initial
          * registration (§5.5.1.2.4) does not. */
-        if (event->has_pdu_status && mm_before == UE_MM_REGISTERED_HOME)
+        if (event->has_pdu_status && update_accept)
             engine_reconcile_pdu_status(ctx, event->pdu_status,
                                         UE_DROP_PDU_STATUS);
         break;

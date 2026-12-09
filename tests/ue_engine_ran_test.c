@@ -6945,6 +6945,51 @@ static void test_update_request_after_host_drop_clears_its_bit(void)
     printf("  a dropped session's bit is clear in the next update ok\n");
 }
 
+/* The Accept of an initial registration carries no PDU session status
+ * clause (§5.5.1.2.4; only §5.5.1.3.4 has one): a UE registered that asks an
+ * initial registration again keeps its sessions whatever the IE says. */
+static void test_initial_accept_pdu_status_not_applied(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint8_t b[64];
+    struct nb_accept a;
+    uint32_t ims0, host0;
+    int n;
+
+    rig_init(&r, "208010123456789");
+    (void)rig_both_sessions_up(&r, &s);
+    r.e.ctx.data_wanted = false;
+    ims0 = ue_engine_snapshot(&r.e)->ims_session_gen;
+    host0 = ue_engine_snapshot(&r.e)->host_session_gen;
+    rig_send_rrc_release(&r);
+    (void)rig_pump(&r, 300, NULL);
+    setups_wanted = r.setup_completes + 1;
+    assert(ue_engine_request_register(&r.e) == 0);
+    assert(rig_pump(&r, 5000, setups_reached));
+    assert(r.e.ctx.mm.pending_reg_type == UE_MM_REG_INITIAL);
+
+    memset(&a, 0, sizeof(a));
+    a.has_pdu_status = true;
+    a.pdu_status = 0x0000;
+    n = nb_registration_accept(b, sizeof(b), &a);
+    assert(n > 0);
+    send_protected_settle(&r, &s, b, (size_t)n);
+    (void)rig_settle(&r);
+    printf("  initial Accept status 0: host has_session=%d ims active=%d "
+           "gens host %u -> %u ims %u -> %u\n", (int)r.e.ctx.up.has_session,
+           (int)r.e.ctx.ims_pdu_active, (unsigned)host0,
+           (unsigned)ue_engine_snapshot(&r.e)->host_session_gen,
+           (unsigned)ims0, (unsigned)ue_engine_snapshot(&r.e)->ims_session_gen);
+    assert(r.e.ctx.up.has_session && r.e.ctx.ims_pdu_active);
+    assert(ue_engine_snapshot(&r.e)->host_session_gen == host0);
+    assert(ue_engine_snapshot(&r.e)->ims_session_gen == ims0);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  an initial registration's Accept does not apply the status ok\n");
+}
+
 int main(void)
 {
     printf("ue_engine_ran_test\n");
@@ -7071,6 +7116,7 @@ int main(void)
     test_accept_pdu_status_spares_establishing_ims();
     test_update_request_reports_established_sessions();
     test_update_request_after_host_drop_clears_its_bit();
+    test_initial_accept_pdu_status_not_applied();
     printf("ue_engine_ran_test: all passed\n");
     return 0;
 }
