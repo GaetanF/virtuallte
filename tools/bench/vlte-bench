@@ -430,7 +430,8 @@ class Fleet:
         gnb_port = free_ports(1, socket.SOCK_DGRAM)[0]
         if a.profile == "registered":
             self.core = subprocess.Popen(
-                [a.fake_core, "-q", "-p", str(gnb_port)],
+                [a.fake_core, "-q", "-p", str(gnb_port)] +
+                (["--cmd-fifo", a.core_cmd] if a.core_cmd else []),
                 stdout=subprocess.DEVNULL)
         else:
             # Nobody answers, but the heartbeats are received (no ICMP
@@ -825,6 +826,10 @@ def main():
                    help="import the devices into vhci_hcd (sudo usbip)")
     r.add_argument("--daemon", default=os.path.join(TOP, "virtuallte"))
     r.add_argument("--fake-core", default=os.path.join(HERE, "fake_core"))
+    r.add_argument("--core-cmd", metavar="FIFO",
+                   help="command FIFO of fake_core (its --cmd-fifo), to "
+                        "script network faults during the run; registered "
+                        "profile only")
     r.add_argument("--rtt-samples", type=int, default=50,
                    help="control-socket status requests per probed "
                         "instance (4 probed, spread over the fleet)")

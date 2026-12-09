@@ -260,6 +260,8 @@ endif
 
 # Golden tests of the Python tools (tools/vlte, vlte-voice, vlte-audio).
 PYTHON3 ?= python3
+# tests/tools/test_fake_core_cmds.py drives the bench's fake core.
+check-tools: tools/bench/fake_core
 check-tools:
 	@rd=$${VLTE_TEST_RUNDIR:-$$($(RUN_TESTS) --init $(TEST_LOG_ROOT))} || exit 1; \
 	export VLTE_TEST_RUNDIR=$$rd; rc=0; \
