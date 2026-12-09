@@ -2109,6 +2109,8 @@ static void test_radio_on_again_keeps_forbidden_state(void)
            (int)r.e.ctx.mm.last_reject_class);
     assert(r.e.ctx.mm.update_status == UE_5U3_ROAMING_NOT_ALLOWED);
     assert(r.e.ctx.mm.last_reject_cause_code == 11);
+    /* The refusal log names the PLMN: MCC then MNC. */
+    assert(strcmp(r.e.ctx.mm.forbidden_plmn, "20801") == 0);
 
     assert(ue_engine_set_radio(&r.e, true) == 0);
     (void)rig_settle(&r);

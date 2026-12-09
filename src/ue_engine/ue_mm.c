@@ -46,12 +46,21 @@ static bool mm_forbidden_plmn_refuses(struct ue_mm_ctx *mm, const char *what)
         return false;
     if (!mm->forbidden_refusal_noted) {
         mm->forbidden_refusal_noted = true;
-        LOG_INF(MM, "%s refused: the serving PLMN is forbidden (radio "
-                "off/on erases the list)", what);
+        LOG_INF(MM, "%s refused: PLMN %s is forbidden (radio off/on "
+                "erases the list)", what, mm->forbidden_plmn);
     } else {
-        LOG_DBG(MM, "%s refused: the serving PLMN is forbidden", what);
+        LOG_DBG(MM, "%s refused: PLMN %s is forbidden", what,
+                mm->forbidden_plmn);
     }
     return true;
+}
+
+void ue_mm_set_forbidden_plmn_name(struct ue_mm_ctx *mm, const char *mcc,
+                                   const char *mnc)
+{
+    if (mm)
+        snprintf(mm->forbidden_plmn, sizeof(mm->forbidden_plmn), "%s%s",
+                 mcc ? mcc : "", mnc ? mnc : "");
 }
 
 void ue_mm_set_plmn_forbidden(struct ue_mm_ctx *mm, bool forbidden)

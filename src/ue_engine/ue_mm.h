@@ -126,6 +126,8 @@ struct ue_mm_ctx {
      * it (ue_mm_set_plmn_forbidden). Outside REGISTERED no registration is
      * recorded or started on it (§5.3.13A, 24501.txt:3231). */
     bool plmn_forbidden;
+    /* MCC and MNC of that PLMN, for the logs. */
+    char forbidden_plmn[8];
     /* A registration refused on the forbidden PLMN was reported at INFO in
      * this forbidden episode; later refusals, of any kind (initial,
      * mobility, periodic, held), go to DEBUG. Cleared when the PLMN is no
@@ -148,6 +150,8 @@ void ue_mm_set_profile(struct ue_mm_ctx *mm,
  * recorded. A REGISTERED UE keeps its registration and its updates.
  */
 void ue_mm_set_plmn_forbidden(struct ue_mm_ctx *mm, bool forbidden);
+void ue_mm_set_forbidden_plmn_name(struct ue_mm_ctx *mm, const char *mcc,
+                                   const char *mnc);
 /* True while a registration would be refused on the forbidden PLMN. */
 bool ue_mm_registration_barred(const struct ue_mm_ctx *mm);
 void ue_mm_request_register(struct ue_mm_ctx *mm);

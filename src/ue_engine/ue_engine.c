@@ -462,6 +462,8 @@ static bool engine_serving_plmn_forbidden(const struct ue_context *ctx)
  */
 static void engine_sync_forbidden_plmn(struct ue_context *ctx)
 {
+    ue_mm_set_forbidden_plmn_name(&ctx->mm, ctx->serving_plmn.mcc,
+                                  ctx->serving_plmn.mnc);
     ue_mm_set_plmn_forbidden(&ctx->mm, engine_serving_plmn_forbidden(ctx));
 }
 
