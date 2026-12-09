@@ -50,7 +50,6 @@ struct ue_mm_registration_result {
     enum ue_mm_reg_reject_cause reject_cause;
     enum ue_mm_reg_accept_result accept_result;
     char assigned_guti[32];
-    uint32_t t3512_seconds;
 };
 
 #endif

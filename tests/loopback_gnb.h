@@ -1012,6 +1012,38 @@ static inline bool rig_registered(struct engine_rig *r)
     return ue_engine_snapshot(&r->e)->mm_state == UE_MM_REGISTERED_HOME;
 }
 
+/* rig_register_algs with the Registration Accept given (plain, 7e 00 42). */
+static inline bool rig_register_accept(struct engine_rig *r, struct rig_sec *s,
+                                       uint8_t nia, uint8_t nea,
+                                       const uint8_t *accept,
+                                       size_t accept_len)
+{
+    uint8_t plain[128];
+    int n, before;
+
+    if (!rig_establish_security(r, s, nia, nea))
+        return false;
+    /* No data session: the Registration Complete is then the only uplink
+     * that answers the Accept. */
+    r->e.ctx.data_wanted = false;
+    before = r->ul_nas;
+    rig_send_protected_dl(r, s, NAS_RIG_SHT_INT_CIPH, accept, accept_len);
+    if (!rig_wait_ul(r, before, 3000)) {
+        fprintf(stderr, "engine rig: no Registration Complete\n");
+        return false;
+    }
+    /* Registration Complete (§8.2.8.1): 7e 00 43, protected (SHT 2). */
+    n = rig_unprotect_ul(r, s, plain, sizeof(plain));
+    if (r->last_ul_nas[1] != NAS_RIG_SHT_INT_CIPH || n != 3 ||
+        plain[0] != 0x7e || plain[1] != 0x00 || plain[2] != 0x43) {
+        fprintf(stderr, "engine rig: Registration Complete not verified "
+                "(sht 0x%02x, len %d, rc %d)\n", r->last_ul_nas[1],
+                r->last_ul_nas_len, n);
+        return false;
+    }
+    return rig_pump(r, 1000, rig_registered);
+}
+
 static inline bool rig_register_algs(struct engine_rig *r, struct rig_sec *s,
                                      uint8_t nia, uint8_t nea)
 {
@@ -1029,30 +1061,8 @@ static inline bool rig_register_algs(struct engine_rig *r, struct rig_sec *s,
         0x7e, 0x00, 0x42, 0x01, 0x01, 0x77, 0x00, 0x0b, 0xf2,
         0x02, 0xf8, 0x10, 0x01, 0x00, 0x40, 0x00, 0x00, 0x00, 0x01
     };
-    uint8_t plain[128];
-    int n, before;
 
-    if (!rig_establish_security(r, s, nia, nea))
-        return false;
-    /* No data session: the Registration Complete is then the only uplink
-     * that answers the Accept. */
-    r->e.ctx.data_wanted = false;
-    before = r->ul_nas;
-    rig_send_protected_dl(r, s, NAS_RIG_SHT_INT_CIPH, accept, sizeof(accept));
-    if (!rig_wait_ul(r, before, 3000)) {
-        fprintf(stderr, "engine rig: no Registration Complete\n");
-        return false;
-    }
-    /* Registration Complete (§8.2.8.1): 7e 00 43, protected (SHT 2). */
-    n = rig_unprotect_ul(r, s, plain, sizeof(plain));
-    if (r->last_ul_nas[1] != NAS_RIG_SHT_INT_CIPH || n != 3 ||
-        plain[0] != 0x7e || plain[1] != 0x00 || plain[2] != 0x43) {
-        fprintf(stderr, "engine rig: Registration Complete not verified "
-                "(sht 0x%02x, len %d, rc %d)\n", r->last_ul_nas[1],
-                r->last_ul_nas_len, n);
-        return false;
-    }
-    return rig_pump(r, 1000, rig_registered);
+    return rig_register_accept(r, s, nia, nea, accept, sizeof(accept));
 }
 
 static inline bool rig_register(struct engine_rig *r, struct rig_sec *s)

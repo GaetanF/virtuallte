@@ -41,6 +41,10 @@
  *     request in flight ends the wait and counts an attempt; silent core
  *     windows, losses between them, never end the registration; an update
  *     that fails keeps the UE REGISTERED and its PDU session.
+ *   - an update request while an update runs sends no second request.
+ *   - T3512 (§5.3.7): started by the RRCRelease with the Accept's 540 s,
+ *     its expiry wakes the engine once and sends one RRCSetupRequest, then
+ *     the protected periodic registration update (type 3).
  */
 #define LOOPBACK_GNB_ENGINE_RIG
 #include "loopback_gnb.h"
@@ -2036,15 +2040,16 @@ static void test_late_rrc_setup_while_registered_no_wait(void)
 }
 
 /*
- * A registration update is out and the core says nothing; a second update
- * request arrives before any answer. The new procedure replaces the old one
- * and stops its T3510: the wait for the old answer ends with it, and the
- * new procedure's Registration Request goes out, under a T3510 of its own.
+ * A registration update is out and the core says nothing; another update
+ * request (mobility, periodic) arrives before any answer. The running
+ * procedure carries on: no second Registration Request leaves, and the wait
+ * for the answer stays under the first request's T3510.
  */
-static void test_update_request_during_update_sends_new_request(void)
+static void test_update_request_during_update_sends_no_second_request(void)
 {
     static struct engine_rig r;
     struct rig_sec s;
+    uint64_t t3510;
     int before;
 
     rig_init(&r, "208010123456789");
@@ -2057,28 +2062,29 @@ static void test_update_request_during_update_sends_new_request(void)
     assert(r.ul_nas == before + 1);
     assert(r.e.ctx.waiting_core_response);
     assert(ue_nas_timer_running(&r.e.ctx.mm.timers.t3510));
+    t3510 = r.e.ctx.mm.timers.t3510.expires_ms;
 
     assert(ue_engine_request_mobility_update(&r.e) == 0);
+    assert(ue_engine_request_periodic_update(&r.e) == 0);
     (void)rig_settle(&r);
-    (void)rig_wait_ul(&r, before + 1, 3000);
+    (void)rig_pump(&r, 300, NULL);
     printf("  update during update: ul_nas=%d (was %d) waiting=%d "
-           "t3510_running=%d mm.state=%d step=%d\n", r.ul_nas, before,
-           (int)r.e.ctx.waiting_core_response,
-           (int)ue_nas_timer_running(&r.e.ctx.mm.timers.t3510),
-           (int)r.e.ctx.mm.state, (int)r.e.ctx.mm.proc_step);
-    /* Never waiting for an answer that no timer supervises ... */
-    assert(!r.e.ctx.waiting_core_response ||
-           ue_nas_timer_running(&r.e.ctx.mm.timers.t3510));
-    /* ... and the new procedure's request left. */
-    assert(r.ul_nas == before + 2);
+           "t3510=%llu (was %llu) mm.state=%d step=%d trigger=%d\n",
+           r.ul_nas, before, (int)r.e.ctx.waiting_core_response,
+           (unsigned long long)r.e.ctx.mm.timers.t3510.expires_ms,
+           (unsigned long long)t3510, (int)r.e.ctx.mm.state,
+           (int)r.e.ctx.mm.proc_step, (int)r.e.ctx.mm.pending_reg_trigger);
+    assert(r.ul_nas == before + 1);
     assert(r.e.ctx.waiting_core_response);
-    assert(ue_nas_timer_running(&r.e.ctx.mm.timers.t3510));
+    assert(r.e.ctx.mm.timers.t3510.expires_ms == t3510);
     assert(r.e.ctx.mm.state == UE_MM_REGISTERED_HOME);
     assert(r.e.ctx.mm.proc_step == UE_MM_STEP_WAIT_REGISTRATION_RESPONSE);
+    assert(r.e.ctx.mm.pending_reg_trigger == UE_MM_REG_TRIGGER_MOBILITY_CHANGE);
 
     (void)ue_engine_set_radio(&r.e, false);
     rig_deinit(&r);
-    printf("  an update request during an update sends a new request ok\n");
+    printf("  an update request during an update sends no second request "
+           "ok\n");
 }
 
 static void test_engine_deadline_includes_mm_timers(void)
@@ -2357,6 +2363,108 @@ static void test_idle_initial_registration_is_integrity_protected(void)
     printf("  an initial registration from idle is integrity protected ok\n");
 }
 
+static int setup_requests_before;
+
+/*
+ * T3512 (§5.3.7, 24501.txt:4065, 4070; §5.5.1.3.2 b, 24501.txt:7840): the
+ * Accept gives 540 s; the RRCRelease takes the UE to 5GMM-IDLE and starts
+ * T3512. 540 s of virtual time later it expires: one RRCSetupRequest, then
+ * the periodic registration update (type 011, §9.11.3.7) integrity
+ * protected in the RRCSetupComplete. Over those 540 s the engine is woken
+ * by a deadline at most twice: T3512, and the setup retry should the
+ * RRCSetup be slow.
+ */
+static void test_t3512_periodic_update_after_release(void)
+{
+    /*
+     * Registration Accept (§8.2.7.1, table 8.2.7.1.1): the rig's, 7e 00 42,
+     * result 01 01, 5G-GUTI 77 00 0b f2 02 f8 10 01 00 40 00 00 00 01, then
+     * T3512 value 5e 01 a9 (TLV, GPRS timer 3 §9.11.2.5: unit 101 = 1 min,
+     * value 01001 = 9; TS 24.008 table 10.5.163a): 540 s.
+     */
+    static const uint8_t accept[] = {
+        0x7e, 0x00, 0x42, 0x01, 0x01, 0x77, 0x00, 0x0b, 0xf2,
+        0x02, 0xf8, 0x10, 0x01, 0x00, 0x40, 0x00, 0x00, 0x00, 0x01,
+        0x5e, 0x01, 0xa9
+    };
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint8_t plain[256], val[256];
+    uint64_t released_at, t3512;
+    size_t p, vlen;
+    int n;
+
+    rig_init(&r, "208010123456789");
+    assert(rig_register_accept(&r, &s, UE_NIA2, UE_NEA2, accept,
+                               sizeof(accept)));
+    assert(r.e.ctx.mm.timers.t3512_value_ms == 540000);
+    assert(!ue_nas_timer_running(&r.e.ctx.mm.timers.t3512));
+
+    released_at = rig_now(&r);
+    rig_send_rrc_release(&r);
+    (void)rig_pump(&r, 300, NULL);
+    assert(r.e.ctx.rrc_state == UE_RRC_IDLE);
+    t3512 = r.e.ctx.mm.timers.t3512.expires_ms;
+    printf("  released at %llu: t3512=%llu next deadline=%llu\n",
+           (unsigned long long)released_at, (unsigned long long)t3512,
+           (unsigned long long)ue_engine_next_deadline(&r.e));
+    assert(t3512 >= released_at + 540000 &&
+           t3512 <= rig_now(&r) + 540000);
+    assert(ue_engine_next_deadline(&r.e) == t3512);
+
+    setup_requests_before = r.setup_requests;
+    r.deadline_ticks = 0;
+    /* Virtual time up to the expiry, waking as the engine worker would;
+     * then real time for the setup, whose uplink the loopback may deliver
+     * a step late (virtual time running on would also fire the 3 s setup
+     * retry). */
+    (void)rig_run_until(&r, t3512 - rig_now(&r), 1000, NULL);
+    printf("  after the run: now=%llu mm.state=%d procedure=%d step=%d "
+           "trigger=%d rrc=%d t3512=%llu\n",
+           (unsigned long long)rig_now(&r), (int)r.e.ctx.mm.state,
+           (int)r.e.ctx.mm.procedure, (int)r.e.ctx.mm.proc_step,
+           (int)r.e.ctx.mm.pending_reg_trigger, (int)r.e.ctx.rrc_state,
+           (unsigned long long)r.e.ctx.mm.timers.t3512.expires_ms);
+    assert(r.e.ctx.mm.procedure == UE_MM_PROC_REGISTRATION);
+    setups_wanted = r.setup_completes + 1;
+    assert(rig_pump(&r, 5000, setups_reached));
+    printf("  T3512 expiry: setup_requests=%d (was %d) deadline_ticks=%llu "
+           "now=%llu setup NAS len=%d sht=0x%02x\n", r.setup_requests,
+           setup_requests_before, (unsigned long long)r.deadline_ticks,
+           (unsigned long long)rig_now(&r), r.last_setup_nas_len,
+           r.last_setup_nas_len > 1 ? r.last_setup_nas[1] : 0xff);
+    assert(rig_now(&r) >= t3512);
+    assert(r.setup_requests == setup_requests_before + 1);
+    assert(r.deadline_ticks >= 1 && r.deadline_ticks <= 2);
+
+    /* Integrity protected (SHT 1), then 7e 00 41 with ngKSI|FOR|type: the
+     * type is 011, periodic registration updating (§9.11.3.7). */
+    assert(r.last_setup_nas[0] == 0x7e);
+    assert(r.last_setup_nas[1] == NAS_RIG_SHT_INT);
+    n = rig_unprotect_ul_pdu(&s, r.last_setup_nas, r.last_setup_nas_len,
+                             plain, sizeof(plain));
+    assert(n > 6);
+    assert(plain[0] == 0x7e && plain[1] == 0x00 && plain[2] == 0x41);
+    assert((plain[3] & 0x07) == 3);
+    /* The complete message in the NAS message container 71 (§4.4.6). */
+    p = reg_req_find_ie(plain, (size_t)n, 0x71);
+    assert(p != 0);
+    vlen = ((size_t)plain[p + 1] << 8) | plain[p + 2];
+    assert(p + 3 + vlen == (size_t)n && vlen <= sizeof(val));
+    memcpy(val, plain + p + 3, vlen);
+    assert(ue_nas_cipher((enum ue_nas_ciphering_alg)s.nea, s.ul_count_seen,
+                         NAS_RIG_BEARER, NAS_RIG_UPLINK, s.keys.knas_enc,
+                         val, vlen) == 0);
+    assert(val[2] == 0x41 && (val[3] & 0x07) == 3);
+    assert(r.e.ctx.mm.pending_reg_trigger == UE_MM_REG_TRIGGER_PERIODIC_UPDATE);
+    /* Connected again: T3512 is stopped. */
+    assert(!ue_nas_timer_running(&r.e.ctx.mm.timers.t3512));
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  T3512 runs the periodic update after a release ok\n");
+}
+
 int main(void)
 {
     printf("ue_engine_ran_test\n");
@@ -2373,7 +2481,7 @@ int main(void)
     test_rig_counts_deadline_ticks();
     test_engine_deadline_includes_mm_timers();
     test_late_rrc_setup_while_registered_no_wait();
-    test_update_request_during_update_sends_new_request();
+    test_update_request_during_update_sends_no_second_request();
     test_rig_downlink_handled_on_virtual_time();
     test_rig_no_spin_invariant();
     test_one_way_loss_keeps_gnb_side_alive();
@@ -2402,6 +2510,7 @@ int main(void)
     test_idle_update_is_integrity_protected();
     test_smc_container_is_the_sent_request();
     test_idle_initial_registration_is_integrity_protected();
+    test_t3512_periodic_update_after_release();
     printf("ue_engine_ran_test: all passed\n");
     return 0;
 }

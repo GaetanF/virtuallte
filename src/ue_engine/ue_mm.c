@@ -155,6 +155,14 @@ static void mm_handle_registration_submit_result(struct ue_mm_ctx *mm,
                                         0, NULL);
 }
 
+/* REGISTERED is left: T3512 stops (§5.3.7) and no periodic update is
+ * owed any more. */
+static void mm_stop_t3512(struct ue_mm_ctx *mm)
+{
+    ue_nas_timer_stop(&mm->timers.t3512);
+    mm->t3512_pending = false;
+}
+
 static void mm_enter_deregistered(struct ue_mm_ctx *mm,
                                   enum ue_mm_last_cause cause,
                                   bool clear_request)
@@ -171,6 +179,7 @@ static void mm_enter_deregistered(struct ue_mm_ctx *mm,
     ue_nas_timer_stop(&mm->timers.t3510);
     ue_nas_timer_stop(&mm->timers.t3511);
     ue_nas_timer_stop(&mm->timers.t3502);
+    mm_stop_t3512(mm);
 }
 
 static void mm_start_registration_procedure(struct ue_mm_ctx *mm)
@@ -255,6 +264,7 @@ static unsigned mm_registration_failed(struct ue_mm_ctx *mm, uint64_t now_ms,
     if (!update) {
         mm->state = UE_MM_DEREGISTERED;
         mm->substate = UE_MM_SUB_ATTEMPTING_REGISTRATION;
+        mm_stop_t3512(mm);
     } else if (mm->attempt_counter < UE_MM_ATTEMPTS_MAX && env &&
                env->tai_in_list && mm->update_status == UE_5U1_UPDATED &&
                mm->pending_reg_trigger != UE_MM_REG_TRIGGER_CONFIG_UPDATE) {
@@ -377,6 +387,7 @@ void ue_mm_init(struct ue_mm_ctx *mm, bool radio_on, bool sim_present)
     mm->pending_reg_trigger = UE_MM_REG_TRIGGER_EXPLICIT_REQUEST;
     mm->last_assigned_guti[0] = '\0';
     mm->attempt_counter = 0;
+    mm->t3512_pending = false;
     memset(&mm->timers, 0, sizeof(mm->timers));
     mm->timers.t3502_value_ms = UE_MM_T3502_DEFAULT_MS;
     mm->timers.t3512_value_ms = UE_MM_T3512_DEFAULT_MS;
@@ -411,6 +422,7 @@ void ue_mm_on_radio(struct ue_mm_ctx *mm, bool on)
         ue_nas_timer_stop(&mm->timers.t3510);
         ue_nas_timer_stop(&mm->timers.t3511);
         ue_nas_timer_stop(&mm->timers.t3502);
+        mm_stop_t3512(mm);
         return;
     }
 
@@ -437,6 +449,7 @@ void ue_mm_on_sim(struct ue_mm_ctx *mm, bool sim_ready)
         ue_nas_timer_stop(&mm->timers.t3510);
         ue_nas_timer_stop(&mm->timers.t3511);
         ue_nas_timer_stop(&mm->timers.t3502);
+        mm_stop_t3512(mm);
         return;
     }
 
@@ -486,9 +499,23 @@ static bool mm_request_deferred(struct ue_mm_ctx *mm)
     return true;
 }
 
+/*
+ * A registration procedure is already running: it is the registration the
+ * trigger asks for, and it carries on as it is (its type, its attempt, its
+ * T3510). No second Registration Request is sent.
+ */
+static bool mm_procedure_running(const struct ue_mm_ctx *mm)
+{
+    if (mm->procedure != UE_MM_PROC_REGISTRATION)
+        return false;
+    LOG_DBG(MM, "registration requested: the running procedure answers it "
+            "(attempt=%u)", (unsigned)mm->registration_attempt_id);
+    return true;
+}
+
 void ue_mm_request_register(struct ue_mm_ctx *mm)
 {
-    if (mm_request_deferred(mm))
+    if (mm_procedure_running(mm) || mm_request_deferred(mm))
         return;
     mm->register_requested = true;
     mm_set_pending_initial_registration(mm);
@@ -497,7 +524,7 @@ void ue_mm_request_register(struct ue_mm_ctx *mm)
 
 void ue_mm_request_mobility_update(struct ue_mm_ctx *mm)
 {
-    if (mm_request_deferred(mm))
+    if (mm_procedure_running(mm) || mm_request_deferred(mm))
         return;
     mm->register_requested = true;
     mm_set_pending_mobility_update(mm);
@@ -506,7 +533,7 @@ void ue_mm_request_mobility_update(struct ue_mm_ctx *mm)
 
 void ue_mm_request_periodic_update(struct ue_mm_ctx *mm)
 {
-    if (mm_request_deferred(mm))
+    if (mm_procedure_running(mm) || mm_request_deferred(mm))
         return;
     mm->register_requested = true;
     mm_set_pending_periodic_update(mm);
@@ -558,9 +585,42 @@ void ue_mm_transition_to_registering(struct ue_mm_ctx *mm)
 
 void ue_mm_on_registration_accept(struct ue_mm_ctx *mm)
 {
+    ue_mm_on_registration_accept_ex(mm, NULL);
+}
+
+/*
+ * The Accept's timer values. T3512 (§5.3.7, §5.5.1.2.4, §5.5.1.3.4): the
+ * value received, deactivated when "deactivated" or zero; with none, the
+ * stored value (the default until one is received). T3502 (§5.3.8): the
+ * value received; the default when "deactivated", or when none came and
+ * the request was not a periodic update, which keeps the stored value.
+ */
+static void mm_apply_accept_values(struct ue_mm_ctx *mm,
+                                   const struct ue_mm_accept_values *v)
+{
+    bool periodic = mm->pending_reg_type != UE_MM_REG_INITIAL &&
+                    mm->pending_reg_trigger == UE_MM_REG_TRIGGER_PERIODIC_UPDATE;
+
+    if (v && v->has_t3512)
+        mm->timers.t3512_value_ms =
+            v->t3512_ms == UINT32_MAX ? 0 : v->t3512_ms;
+    if (v && v->has_t3502)
+        mm->timers.t3502_value_ms = v->t3502_ms == UINT32_MAX ?
+                                    UE_MM_T3502_DEFAULT_MS : v->t3502_ms;
+    else if (!periodic)
+        mm->timers.t3502_value_ms = UE_MM_T3502_DEFAULT_MS;
+}
+
+void ue_mm_on_registration_accept_ex(struct ue_mm_ctx *mm,
+                                     const struct ue_mm_accept_values *v)
+{
     ue_nas_timer_stop(&mm->timers.t3510);
     if (ue_mm_registration_active(mm) &&
         mm->register_requested) {
+        mm_apply_accept_values(mm, v);
+        /* The registration just accepted told the network the UE is
+         * there: a periodic update still owed is done. */
+        mm->t3512_pending = false;
         mm->state = UE_MM_REGISTERED_HOME;
         mm->substate = UE_MM_SUB_NORMAL_SERVICE;
         mm->update_status = UE_5U1_UPDATED;
@@ -572,6 +632,65 @@ void ue_mm_on_registration_accept(struct ue_mm_ctx *mm)
         mm->register_requested = false;
         mm->attempt_counter = 0;
     }
+}
+
+void ue_mm_on_connected(struct ue_mm_ctx *mm)
+{
+    /* T3511 stays: table 10.2.1 NOTE 5 stops it on 5GMM-CONNECTED only in
+     * the cases of §5.5.1.3.7 (an update on a fallback indication or an
+     * RRC-inactive cell change), which this UE never starts. */
+    ue_nas_timer_stop(&mm->timers.t3512);
+}
+
+void ue_mm_on_idle(struct ue_mm_ctx *mm, uint64_t now_ms)
+{
+    if (mm->state != UE_MM_REGISTERED_HOME || mm->timers.t3512_value_ms == 0)
+        return;
+    ue_nas_timer_start(&mm->timers.t3512, now_ms, mm->timers.t3512_value_ms);
+    LOG_DBG(MM, "T3512 started: %llu ms",
+            (unsigned long long)mm->timers.t3512_value_ms);
+}
+
+/* The periodic registration update (§5.5.1.3.2 b), when it starts now. */
+static unsigned mm_start_periodic_update(struct ue_mm_ctx *mm)
+{
+    uint32_t attempt = mm->registration_attempt_id;
+
+    mm->t3512_pending = false;
+    ue_mm_request_periodic_update(mm);
+    if (mm->registration_attempt_id == attempt)
+        return UE_MM_ACT_NONE;
+    LOG_INF(MM, "periodic registration update started");
+    return UE_MM_ACT_START_REGISTRATION;
+}
+
+/*
+ * T3512 expiry (§5.3.7). In 5GMM-IDLE and REGISTERED.NORMAL-SERVICE the
+ * periodic registration update starts; in another REGISTERED substate it
+ * waits for the return to NORMAL-SERVICE. A registration procedure already
+ * running does the update's work. In 5GMM-CONNECTED (where the timer only
+ * runs if the release was missed) it starts again with its value.
+ */
+static unsigned mm_on_t3512_expiry(struct ue_mm_ctx *mm, uint64_t now_ms,
+                                   const struct ue_mm_env *env)
+{
+    ue_nas_timer_stop(&mm->timers.t3512);
+    if (mm->state != UE_MM_REGISTERED_HOME ||
+        mm->procedure == UE_MM_PROC_REGISTRATION)
+        return UE_MM_ACT_NONE;
+    if (env && env->rrc_connected) {
+        ue_nas_timer_start(&mm->timers.t3512, now_ms,
+                           mm->timers.t3512_value_ms);
+        return UE_MM_ACT_NONE;
+    }
+    LOG_INF(MM, "T3512 expired");
+    if (mm->substate != UE_MM_SUB_NORMAL_SERVICE) {
+        mm->t3512_pending = true;
+        LOG_DBG(MM, "periodic registration update waits for NORMAL-SERVICE "
+                "(substate %d)", (int)mm->substate);
+        return UE_MM_ACT_NONE;
+    }
+    return mm_start_periodic_update(mm);
 }
 
 unsigned ue_mm_on_registration_reject(struct ue_mm_ctx *mm, uint8_t gmm_cause,
@@ -605,6 +724,14 @@ unsigned ue_mm_tick(struct ue_mm_ctx *mm, uint64_t now_ms,
     }
     if (ue_nas_timer_expired(&mm->timers.t3502, now_ms))
         actions |= mm_on_t3502_expiry(mm);
+
+    /* T3512, and the periodic update it left waiting for NORMAL-SERVICE. */
+    if (ue_nas_timer_expired(&mm->timers.t3512, now_ms))
+        actions |= mm_on_t3512_expiry(mm, now_ms, env);
+    else if (mm->t3512_pending && mm->state == UE_MM_REGISTERED_HOME &&
+             mm->substate == UE_MM_SUB_NORMAL_SERVICE &&
+             mm->procedure != UE_MM_PROC_REGISTRATION)
+        actions |= mm_start_periodic_update(mm);
 
     /*
      * SEARCHING / WAIT_CELL_SELECTION: no suitable cell (R0: transport not

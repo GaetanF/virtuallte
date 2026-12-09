@@ -113,9 +113,6 @@ struct ue_context {
     uint8_t initial_reg_ngksi;
     struct ue_nas_reg_req_opts initial_reg_opts;
 
-    /* T3512 periodic registration timer value (seconds) from Reg. Accept. */
-    uint32_t t3512_seconds;
-
     /* 5GS tracking area identity list of the last Registration Accept
      * (raw §9.11.3.9 value). */
     bool tai_list_valid;

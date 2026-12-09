@@ -319,21 +319,34 @@ static void engine_reset_rrc_tracking(struct ue_context *ctx)
 }
 
 /*
- * RRCRelease: the connection is gone, RRC is idle again. MM is left alone:
- * a registration still wanted (a retry after a reject) gets a fresh RRC
- * setup at step 5b; a registered UE stays registered, in RRC idle.
+ * RRC idle again. Leaving a connection for 5GMM-IDLE is MM's to know: a
+ * registered UE starts T3512 (§5.3.7).
  */
-static void engine_handle_rrc_release(struct ue_context *ctx)
+static void engine_enter_rrc_idle(struct ue_context *ctx, uint64_t now_ms)
 {
+    bool was_connected = ctx->rrc_state == UE_RRC_CONNECTED;
+
     engine_reset_rrc_tracking(ctx);
+    if (was_connected)
+        ue_mm_on_idle(&ctx->mm, now_ms);
+}
+
+/*
+ * RRCRelease: the connection is gone, RRC is idle again. MM keeps its
+ * state: a registration still wanted (a retry after a reject) gets a fresh
+ * RRC setup at step 5b; a registered UE stays registered, in 5GMM-IDLE.
+ */
+static void engine_handle_rrc_release(struct ue_context *ctx, uint64_t now_ms)
+{
+    engine_enter_rrc_idle(ctx, now_ms);
     LOG_INF(RRC, "RRCRelease received");
 }
 
 /* The N1 signalling connection is released locally: RRC is idle, with no
  * message to the network. */
-static void engine_local_release_n1(struct ue_context *ctx)
+static void engine_local_release_n1(struct ue_context *ctx, uint64_t now_ms)
 {
-    engine_reset_rrc_tracking(ctx);
+    engine_enter_rrc_idle(ctx, now_ms);
     LOG_INF(RRC, "N1 signalling connection released locally");
 }
 
@@ -364,7 +377,6 @@ static void engine_clear_nas_identity_context(struct ue_context *ctx)
     ctx->reg_ngksi = 7;
     ctx->reg_ngksi_valid = false;
     ctx->initial_reg_valid = false;
-    ctx->t3512_seconds = 0;
     ctx->tai_list_valid = false;
     ctx->tai_list_len = 0;
     ctx->mm.last_assigned_guti[0] = '\0';
@@ -378,9 +390,8 @@ static void engine_clear_nas_identity_context(struct ue_context *ctx)
 static void engine_apply_mm_actions(struct ue_context *ctx, unsigned actions,
                                     uint64_t now_ms)
 {
-    (void)now_ms;
     if (actions & UE_MM_ACT_LOCAL_RELEASE_N1)
-        engine_local_release_n1(ctx);
+        engine_local_release_n1(ctx, now_ms);
     if (actions & UE_MM_ACT_DELETE_NAS_IDENTITY) {
         /* The 5G-GUTI and ngKSI go, and with the ngKSI the security
          * context it named: the next request carries the SUCI. */
@@ -714,9 +725,21 @@ static void engine_process_nas_event(struct ue_context *ctx,
          * as the mobile identity in later registrations) and acknowledge it
          * with a REGISTRATION COMPLETE (UERANSIM register.cpp:422).
          */
-        LOG_INF(MM, "Registration Accept received");
-        ctx->waiting_core_response = false;
-        ue_mm_on_registration_accept(&ctx->mm);
+        {
+            /* T3512 and T3502 as received; MM applies them (§5.3.7,
+             * §5.3.8). */
+            struct ue_mm_accept_values v = {
+                .has_t3512 = event->has_t3512_raw,
+                .t3512_ms = event->has_t3512_raw ?
+                            ue_nas_gprs_timer3_ms(event->t3512_gprs3) : 0,
+                .has_t3502 = event->has_t3502,
+                .t3502_ms = event->t3502_ms,
+            };
+
+            LOG_INF(MM, "Registration Accept received");
+            ctx->waiting_core_response = false;
+            ue_mm_on_registration_accept_ex(&ctx->mm, &v);
+        }
 
         if (event->has_guti && event->guti_len > 0 &&
             event->guti_len <= sizeof(ctx->guti)) {
@@ -740,9 +763,6 @@ static void engine_process_nas_event(struct ue_context *ctx,
                 }
             }
         }
-
-        if (event->has_t3512)
-            ctx->t3512_seconds = event->t3512_seconds;
 
         /*
          * A received TAI list replaces the old one (§5.5.1.2.4, §5.5.1.3.4).
@@ -1364,6 +1384,7 @@ static void engine_handle_rrc_setup(struct ue_context *ctx,
     }
 
     ctx->rrc_state = UE_RRC_CONNECTED;
+    ue_mm_on_connected(&ctx->mm);
 
     /* The core's answer is awaited only for a request that left: with no
      * Registration Request, T3510 does not run and there is nothing to
@@ -1407,7 +1428,7 @@ static void engine_dispatch_dl_dcch(struct ue_context *ctx,
     } else if (rrc_msg->type == UE_RRC_SETUP) {
         engine_handle_rrc_setup(ctx, rrc_msg, now_ms);
     } else if (rrc_msg->type == UE_RRC_RELEASE) {
-        engine_handle_rrc_release(ctx);
+        engine_handle_rrc_release(ctx, now_ms);
     }
 }
 
@@ -1768,7 +1789,7 @@ static int engine_real_tick(struct ue_context *ctx, uint64_t now_ms)
                                                         &mm_env);
 
         if (ctx->rrc_state != UE_RRC_IDLE || ctx->waiting_core_response)
-            engine_reset_rrc_tracking(ctx);
+            engine_enter_rrc_idle(ctx, now_ms);
         engine_apply_mm_actions(ctx, actions, now_ms);
     }
 

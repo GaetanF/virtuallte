@@ -23,6 +23,15 @@
  *     T3511 and T3502 expiries restart the registration, T3502's resetting
  *     the counter; both stop when a request leaves, on radio off and SIM
  *     removal. The registration is never given up for good.
+ *   - T3512 (§5.3.7): the Accept's value (deactivated by "deactivated" or
+ *     zero; the stored value, 54 min by default, when absent) starts on
+ *     leaving 5GMM-CONNECTED while REGISTERED, stops on entering CONNECTED
+ *     or DEREGISTERED. Its expiry in IDLE and NORMAL-SERVICE starts the
+ *     periodic update (§5.5.1.3.2 b); in another substate the update waits
+ *     for NORMAL-SERVICE, and an accepted registration does its work. The
+ *     Accept's T3502 is used, else the default (§5.3.8).
+ *   - a trigger while a registration procedure runs leaves that procedure
+ *     as it is: no second request.
  */
 #include "../src/ue_engine/ue_mm.h"
 
@@ -1024,6 +1033,354 @@ static void test_accept_resets_attempt_counter(void)
     printf("  the accept resets the attempt counter ok\n");
 }
 
+/* Registered by an initial registration whose Accept carried v (may be
+ * NULL), still 5GMM-CONNECTED. */
+static void mm_registered_with(struct ue_mm_ctx *mm,
+                               const struct ue_mm_accept_values *v)
+{
+    ue_mm_init(mm, true, true);
+    ue_mm_request_register(mm);
+    ue_mm_transition_to_registering(mm);
+    ue_mm_on_registration_sent(mm, 0);
+    ue_mm_on_registration_accept_ex(mm, v);
+    assert(mm->state == UE_MM_REGISTERED_HOME);
+}
+
+static const struct ue_mm_accept_values t3512_540s = {
+    .has_t3512 = true, .t3512_ms = 540000,
+};
+
+/*
+ * §5.3.7 (24501.txt:4062, 4065): the Accept's T3512 value is applied, and
+ * T3512 starts with it when the UE leaves 5GMM-CONNECTED for 5GMM-IDLE.
+ * The Accept itself starts nothing: the UE is still connected.
+ */
+static void test_t3512_started_on_idle_540000(void)
+{
+    struct ue_mm_ctx mm;
+
+    mm_registered_with(&mm, &t3512_540s);
+    assert(mm.timers.t3512_value_ms == 540000);
+    assert(!ue_nas_timer_running(&mm.timers.t3512));
+    ue_mm_on_idle(&mm, 0);
+    printf("  idle after an Accept with T3512 540 s: t3512=%llu\n",
+           (unsigned long long)mm.timers.t3512.expires_ms);
+    assert(mm.timers.t3512.expires_ms == 540000);
+    assert(ue_mm_next_deadline(&mm) == 540000);
+    /* Reset and started again on each return to idle. */
+    ue_mm_on_connected(&mm);
+    ue_mm_on_idle(&mm, 100000);
+    assert(mm.timers.t3512.expires_ms == 640000);
+    printf("  T3512 started on idle with 540000 ms ok\n");
+}
+
+/* §5.3.7 (24501.txt:4065): T3512 stops when 5GMM-CONNECTED is entered. */
+static void test_t3512_stopped_on_connected(void)
+{
+    struct ue_mm_ctx mm;
+
+    mm_registered_with(&mm, &t3512_540s);
+    ue_mm_on_idle(&mm, 0);
+    assert(ue_nas_timer_running(&mm.timers.t3512));
+    ue_mm_on_connected(&mm);
+    assert(!ue_nas_timer_running(&mm.timers.t3512));
+    assert(ue_mm_next_deadline(&mm) == UINT64_MAX);
+    printf("  T3512 stopped on connected ok\n");
+}
+
+/*
+ * §5.3.7 (24501.txt:4065): T3512 stops when 5GMM-DEREGISTERED is entered:
+ * by a permanent reject of an update, radio off, SIM removal. A deferred
+ * periodic update goes with it.
+ */
+static void test_t3512_stopped_on_deregistered(void)
+{
+    const struct ue_mm_env env = { .cell_available = true };
+    struct ue_mm_ctx mm;
+
+    mm_registered_with(&mm, &t3512_540s);
+    ue_mm_on_idle(&mm, 0);
+    ue_mm_request_mobility_update(&mm);
+    ue_mm_transition_to_registering(&mm);
+    ue_mm_on_registration_sent(&mm, 1000);
+    (void)ue_mm_on_registration_reject(&mm, 3, 2000, &env);
+    assert(mm.state == UE_MM_DEREGISTERED);
+    assert(!ue_nas_timer_running(&mm.timers.t3512));
+
+    mm_registered_with(&mm, &t3512_540s);
+    ue_mm_on_idle(&mm, 0);
+    mm.t3512_pending = true;
+    ue_mm_on_radio(&mm, false);
+    assert(!ue_nas_timer_running(&mm.timers.t3512));
+    assert(!mm.t3512_pending);
+
+    mm_registered_with(&mm, &t3512_540s);
+    ue_mm_on_idle(&mm, 0);
+    mm.t3512_pending = true;
+    ue_mm_on_sim(&mm, false);
+    assert(!ue_nas_timer_running(&mm.timers.t3512));
+    assert(!mm.t3512_pending);
+    printf("  T3512 stopped on deregistered ok\n");
+}
+
+/*
+ * §5.3.7 (24501.txt:4063): a T3512 value IE "deactivated" (GPRS timer 3
+ * unit 111, decoded UINT32_MAX) or zero deactivates T3512: it never starts.
+ */
+static void test_t3512_deactivated(void)
+{
+    const struct ue_mm_accept_values deact = {
+        .has_t3512 = true, .t3512_ms = UINT32_MAX,
+    };
+    const struct ue_mm_accept_values zero = {
+        .has_t3512 = true, .t3512_ms = 0,
+    };
+    struct ue_mm_ctx mm;
+
+    mm_registered_with(&mm, &deact);
+    assert(mm.timers.t3512_value_ms == 0);
+    ue_mm_on_idle(&mm, 0);
+    assert(!ue_nas_timer_running(&mm.timers.t3512));
+    assert(ue_mm_next_deadline(&mm) == UINT64_MAX);
+
+    mm_registered_with(&mm, &zero);
+    ue_mm_on_idle(&mm, 0);
+    assert(!ue_nas_timer_running(&mm.timers.t3512));
+    printf("  T3512 deactivated (UINT32_MAX, 0) never starts ok\n");
+}
+
+/*
+ * Table 10.2.1 NOTE 2 (24501.txt:43877) and §5.5.1.3.4 (24501.txt:8251):
+ * with no T3512 value IE the stored value is used, the default 54 min when
+ * none was ever received.
+ */
+static void test_t3512_absent_uses_stored_or_default(void)
+{
+    struct ue_mm_ctx mm;
+
+    mm_registered_with(&mm, NULL);
+    assert(mm.timers.t3512_value_ms == 3240000);
+    ue_mm_on_idle(&mm, 0);
+    assert(mm.timers.t3512.expires_ms == 3240000);
+
+    mm_registered_with(&mm, &t3512_540s);
+    ue_mm_on_connected(&mm);
+    ue_mm_request_periodic_update(&mm);
+    ue_mm_transition_to_registering(&mm);
+    ue_mm_on_registration_sent(&mm, 1000);
+    ue_mm_on_registration_accept_ex(&mm, NULL);
+    assert(mm.timers.t3512_value_ms == 540000);
+    printf("  T3512 absent: the stored value, else 54 min ok\n");
+}
+
+/* Only a registered UE runs T3512. */
+static void test_t3512_not_started_unless_registered(void)
+{
+    struct ue_mm_ctx mm;
+
+    ue_mm_init(&mm, true, true);
+    ue_mm_on_idle(&mm, 0);
+    assert(!ue_nas_timer_running(&mm.timers.t3512));
+    printf("  T3512 not started while deregistered ok\n");
+}
+
+/*
+ * §5.3.7 (24501.txt:4070) and §5.5.1.3.2 b (24501.txt:7840): T3512 expiry
+ * in 5GMM-IDLE, REGISTERED.NORMAL-SERVICE, starts the periodic registration
+ * update.
+ */
+static void test_t3512_expiry_idle_requests_periodic(void)
+{
+    const struct ue_mm_env idle = { .cell_available = true };
+    struct ue_mm_ctx mm;
+    unsigned actions;
+
+    mm_registered_with(&mm, &t3512_540s);
+    ue_mm_on_idle(&mm, 0);
+    assert(ue_mm_tick(&mm, 539999, &idle) == UE_MM_ACT_NONE);
+    assert(mm.procedure == UE_MM_PROC_IDLE);
+    actions = ue_mm_tick(&mm, 540000, &idle);
+    printf("  T3512 expiry in idle: actions=0x%x procedure=%d type=%d "
+           "trigger=%d\n", actions, (int)mm.procedure,
+           (int)mm.pending_reg_type, (int)mm.pending_reg_trigger);
+    assert(actions & UE_MM_ACT_START_REGISTRATION);
+    assert(mm.pending_reg_trigger == UE_MM_REG_TRIGGER_PERIODIC_UPDATE);
+    assert(mm.pending_reg_type == UE_MM_REG_MOBILITY_UPDATE);
+    assert(mm.procedure == UE_MM_PROC_REGISTRATION);
+    assert(mm.state == UE_MM_REGISTERED_HOME);
+    assert(!ue_nas_timer_running(&mm.timers.t3512));
+    assert(!mm.t3512_pending);
+    printf("  T3512 expiry in idle requests the periodic update ok\n");
+}
+
+/*
+ * §5.3.7 (24501.txt:4071): T3512 expiring outside REGISTERED.NORMAL-SERVICE
+ * delays the periodic update until the UE returns to NORMAL-SERVICE.
+ */
+static void test_t3512_deferred_outside_normal_service(void)
+{
+    const struct ue_mm_env idle = { .cell_available = false };
+    struct ue_mm_ctx mm;
+    unsigned actions;
+
+    mm_registered_with(&mm, &t3512_540s);
+    ue_mm_on_idle(&mm, 0);
+    mm.substate = UE_MM_SUB_NO_CELL_AVAILABLE;
+    actions = ue_mm_tick(&mm, 540000, &idle);
+    printf("  T3512 expiry in NO-CELL-AVAILABLE: actions=0x%x pending=%d\n",
+           actions, (int)mm.t3512_pending);
+    assert(actions == UE_MM_ACT_NONE);
+    assert(mm.t3512_pending);
+    assert(mm.procedure == UE_MM_PROC_IDLE);
+    assert(!ue_nas_timer_running(&mm.timers.t3512));
+    assert(ue_mm_next_deadline(&mm) == UINT64_MAX);
+    assert(ue_mm_tick(&mm, 600000, &idle) == UE_MM_ACT_NONE);
+
+    mm.substate = UE_MM_SUB_NORMAL_SERVICE;
+    actions = ue_mm_tick(&mm, 600001, &idle);
+    printf("  back in NORMAL-SERVICE: actions=0x%x trigger=%d pending=%d\n",
+           actions, (int)mm.pending_reg_trigger, (int)mm.t3512_pending);
+    assert(actions & UE_MM_ACT_START_REGISTRATION);
+    assert(mm.pending_reg_trigger == UE_MM_REG_TRIGGER_PERIODIC_UPDATE);
+    assert(mm.procedure == UE_MM_PROC_REGISTRATION);
+    assert(!mm.t3512_pending);
+    printf("  T3512 expiry deferred outside NORMAL-SERVICE ok\n");
+}
+
+/* A registration accepted while the periodic update waits does the update's
+ * work: nothing is left pending. */
+static void test_t3512_pending_cleared_by_accept(void)
+{
+    const struct ue_mm_env idle = { .cell_available = true };
+    struct ue_mm_ctx mm;
+
+    mm_registered_with(&mm, &t3512_540s);
+    ue_mm_on_idle(&mm, 0);
+    mm.substate = UE_MM_SUB_ATTEMPTING_REGISTRATION_UPDATE;
+    (void)ue_mm_tick(&mm, 540000, &idle);
+    assert(mm.t3512_pending);
+    ue_mm_request_mobility_update(&mm);
+    ue_mm_transition_to_registering(&mm);
+    ue_mm_on_registration_sent(&mm, 541000);
+    ue_mm_on_registration_accept_ex(&mm, NULL);
+    assert(mm.substate == UE_MM_SUB_NORMAL_SERVICE);
+    assert(!mm.t3512_pending);
+    assert(ue_mm_tick(&mm, 542000, &idle) == UE_MM_ACT_NONE);
+    printf("  a deferred periodic update is done by the next accept ok\n");
+}
+
+/* T3512 found expired while 5GMM-CONNECTED (a release not seen): no update
+ * from CONNECTED, the timer starts again with its value (Table 10.2.1). */
+static void test_t3512_expiry_connected_restarts(void)
+{
+    const struct ue_mm_env conn = { .rrc_connected = true,
+                                    .cell_available = true };
+    struct ue_mm_ctx mm;
+
+    mm_registered_with(&mm, &t3512_540s);
+    ue_mm_on_idle(&mm, 0);
+    assert(ue_mm_tick(&mm, 540000, &conn) == UE_MM_ACT_NONE);
+    assert(mm.procedure == UE_MM_PROC_IDLE);
+    assert(mm.timers.t3512.expires_ms == 1080000);
+    printf("  T3512 expiry while connected restarts it ok\n");
+}
+
+/*
+ * A trigger while a registration procedure runs starts no second one: the
+ * running procedure keeps its type, trigger, attempt and T3510, and no
+ * second Registration Request is built.
+ */
+static void test_trigger_during_procedure_keeps_it(void)
+{
+    const struct ue_mm_env idle = { .cell_available = true };
+    struct ue_mm_ctx mm;
+    uint32_t attempt;
+
+    mm_registered_with(&mm, &t3512_540s);
+    ue_mm_on_idle(&mm, 0);
+    ue_mm_request_mobility_update(&mm);
+    ue_mm_transition_to_registering(&mm);
+    ue_mm_on_registration_sent(&mm, 530000);
+    attempt = mm.registration_attempt_id;
+
+    assert(ue_mm_tick(&mm, 540000, &idle) == UE_MM_ACT_NONE);
+    assert(!ue_nas_timer_running(&mm.timers.t3512));
+    ue_mm_request_mobility_update(&mm);
+    ue_mm_request_periodic_update(&mm);
+    ue_mm_request_register(&mm);
+    printf("  triggers during an update: attempt=%u (was %u) trigger=%d "
+           "step=%d t3510=%llu\n", (unsigned)mm.registration_attempt_id,
+           (unsigned)attempt, (int)mm.pending_reg_trigger, (int)mm.proc_step,
+           (unsigned long long)mm.timers.t3510.expires_ms);
+    assert(mm.registration_attempt_id == attempt);
+    assert(mm.pending_reg_type == UE_MM_REG_MOBILITY_UPDATE);
+    assert(mm.pending_reg_trigger == UE_MM_REG_TRIGGER_MOBILITY_CHANGE);
+    assert(mm.proc_step == UE_MM_STEP_WAIT_REGISTRATION_RESPONSE);
+    assert(mm.timers.t3510.expires_ms == 530000 + 15000);
+    assert(!mm.t3512_pending);
+    printf("  a trigger during a running procedure keeps it ok\n");
+}
+
+/*
+ * Table 10.2.1 NOTE 5 (24501.txt:43880) sends to §5.5.1.3.7
+ * (24501.txt:9189-9194): T3511 may stop on entering 5GMM-CONNECTED only for
+ * an update started on a fallback indication or an RRC-inactive cell
+ * change, which this UE never starts. T3511 keeps running.
+ */
+static void test_t3511_kept_on_connected(void)
+{
+    const struct ue_mm_env env = { .rrc_connected = true,
+                                   .cell_available = true,
+                                   .tai_in_list = true };
+    struct ue_mm_ctx mm;
+    uint64_t now = 1000;
+
+    mm_update_started(&mm);
+    (void)mm_attempt_times_out(&mm, &now, &env);
+    assert(ue_nas_timer_running(&mm.timers.t3511));
+    ue_mm_on_connected(&mm);
+    assert(ue_nas_timer_running(&mm.timers.t3511));
+    printf("  T3511 kept on connected ok\n");
+}
+
+/*
+ * §5.3.8 (24501.txt:4086-4093): the Accept's T3502 value is used; with
+ * none, the default, except after a periodic update, which keeps the stored
+ * value; "deactivated" means the default.
+ */
+static void test_accept_t3502_values(void)
+{
+    const struct ue_mm_accept_values t3502_60s = {
+        .has_t3502 = true, .t3502_ms = 60000,
+    };
+    const struct ue_mm_accept_values t3502_deact = {
+        .has_t3502 = true, .t3502_ms = UINT32_MAX,
+    };
+    struct ue_mm_ctx mm;
+
+    mm_registered_with(&mm, &t3502_60s);
+    assert(mm.timers.t3502_value_ms == 60000);
+
+    /* A periodic update accepted with none keeps it (a). */
+    ue_mm_request_periodic_update(&mm);
+    ue_mm_transition_to_registering(&mm);
+    ue_mm_on_registration_sent(&mm, 1000);
+    ue_mm_on_registration_accept_ex(&mm, NULL);
+    assert(mm.timers.t3502_value_ms == 60000);
+
+    /* A mobility update accepted with none: the default (a). */
+    ue_mm_request_mobility_update(&mm);
+    ue_mm_transition_to_registering(&mm);
+    ue_mm_on_registration_sent(&mm, 2000);
+    ue_mm_on_registration_accept_ex(&mm, NULL);
+    assert(mm.timers.t3502_value_ms == 720000);
+
+    /* Deactivated: the default (d). */
+    mm_registered_with(&mm, &t3502_deact);
+    assert(mm.timers.t3502_value_ms == 720000);
+    printf("  the Accept's T3502 value, else the default ok\n");
+}
+
 int main(void)
 {
     printf("ue_mm_test\n");
@@ -1067,6 +1424,19 @@ int main(void)
     test_lower_layer_failure_counts_attempt();
     test_lower_layer_failure_before_request_not_counted();
     test_temporary_reject_counts_attempt();
+    test_t3512_started_on_idle_540000();
+    test_t3512_stopped_on_connected();
+    test_t3512_stopped_on_deregistered();
+    test_t3512_deactivated();
+    test_t3512_absent_uses_stored_or_default();
+    test_t3512_not_started_unless_registered();
+    test_t3512_expiry_idle_requests_periodic();
+    test_t3512_deferred_outside_normal_service();
+    test_t3512_pending_cleared_by_accept();
+    test_t3512_expiry_connected_restarts();
+    test_trigger_during_procedure_keeps_it();
+    test_t3511_kept_on_connected();
+    test_accept_t3502_values();
     printf("ue_mm_test: all passed\n");
     return 0;
 }

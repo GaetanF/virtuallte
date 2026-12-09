@@ -26,6 +26,16 @@ struct ue_mm_timers {
     uint64_t t3512_value_ms;   /* UE_MM_T3512_DEFAULT_MS; 0 = deactivated */
 };
 
+/* The timer values a Registration Accept carries, as decoded: t3512_ms of
+ * 0 or UINT32_MAX (GPRS timer 3 "deactivated") deactivates T3512;
+ * t3502_ms of UINT32_MAX (deactivated) means the default value. */
+struct ue_mm_accept_values {
+    bool has_t3512;
+    uint64_t t3512_ms;
+    bool has_t3502;
+    uint64_t t3502_ms;
+};
+
 /* Actions the engine executes after ue_mm_tick / ue_mm_on_*. */
 enum ue_mm_action {
     UE_MM_ACT_NONE = 0,
@@ -63,6 +73,9 @@ struct ue_mm_ctx {
     enum ue_mm_reg_type pending_reg_type;
     enum ue_mm_reg_trigger pending_reg_trigger;
     struct ue_mm_timers timers;
+    /* T3512 expired outside REGISTERED.NORMAL-SERVICE: the periodic update
+     * waits for the return to it (§5.3.7). */
+    bool t3512_pending;
 };
 
 void ue_mm_init(struct ue_mm_ctx *mm, bool radio_on, bool sim_present);
@@ -80,6 +93,14 @@ void ue_mm_transition_to_registering(struct ue_mm_ctx *mm);
 /* The Registration Request has left: T3510 supervises it. */
 void ue_mm_on_registration_sent(struct ue_mm_ctx *mm, uint64_t now_ms);
 void ue_mm_on_registration_accept(struct ue_mm_ctx *mm);
+/* The Accept and the timer values it carries (v may be NULL: none). */
+void ue_mm_on_registration_accept_ex(struct ue_mm_ctx *mm,
+                                     const struct ue_mm_accept_values *v);
+/* 5GMM-CONNECTED entered: T3512 stops (§5.3.7). */
+void ue_mm_on_connected(struct ue_mm_ctx *mm);
+/* 5GMM-CONNECTED left for 5GMM-IDLE: while REGISTERED, T3512 starts with
+ * its value, unless deactivated (§5.3.7). */
+void ue_mm_on_idle(struct ue_mm_ctx *mm, uint64_t now_ms);
 /* gmm_cause: the raw 5GMM cause octet (TS 24.501 §9.11.3.2), kept in
  * last_reject_cause_code until the next attempt. A temporary cause counts
  * an attempt (§5.5.1.2.7 d, §5.5.1.3.7 d). Returns the ue_mm_action bits
