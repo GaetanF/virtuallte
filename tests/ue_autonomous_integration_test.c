@@ -20,7 +20,9 @@
 #include <time.h>
 #include <unistd.h>
 
-static const uint64_t gnb_sti = 0x1122334455667788ULL;
+static const uint64_t gnb_sti_initial = 0x1122334455667788ULL;
+/* The serving gNB's STI: the loopback is one gNB at a time. */
+static uint64_t gnb_sti = 0x1122334455667788ULL;
 
 static void send_rrc(int fd, const struct sockaddr_in *ue, uint32_t channel,
                      const uint8_t *pdu, size_t len)
@@ -203,6 +205,11 @@ struct loopback {
     int auths;               /* Authentication Requests sent */
     int smc_completes;       /* Security Mode Completes received */
     uint8_t rand_first[16], rand_last[16];
+    bool rrc_lost;           /* gNB restart: no RRC context for the UE until a
+                              * new RRCSetupRequest */
+    int ul_dropped;          /* uplink RRC PDUs dropped for want of a context */
+    int setup_requests;      /* RRCSetupRequests received */
+    int registration_requests;   /* Registration Requests received */
 };
 
 static void loopback_auth(struct loopback *lb)
@@ -236,6 +243,40 @@ static void loopback_core_restart(struct loopback *lb)
     lb->forget_on_next = true;
 }
 
+/*
+ * The gNB process restarts: the same UDP port is rebound within 500 ms with
+ * a new STI, and every RRC context is gone. The core behind it is not
+ * involved. Modelled on UERANSIM v3.4.0, where a gNB process draws its STI
+ * at start (src/gnb/rls/task.cpp:22), takes a UE up again at its first
+ * heartbeat with a new internal UE id (src/gnb/rls/udp_task.cpp:107-130),
+ * ignores any other RLS message from an STI it has no heartbeat for
+ * (udp_task.cpp:140-144) and drops an uplink NAS for an id without NGAP
+ * context (src/gnb/ngap/nas.cpp:177-181). This loopback does not model the
+ * NG side, nor how long a real restart takes.
+ */
+static void restart_gnb(struct loopback *lb)
+{
+    struct sockaddr_in local;
+    socklen_t local_len = sizeof(local);
+    struct timeval timeout = { .tv_sec = 0, .tv_usec = 100000 };
+    int one = 1;
+    uint64_t start = mono_now_ms();
+
+    assert(getsockname(lb->fd, (struct sockaddr *)&local, &local_len) == 0);
+    close(lb->fd);
+    lb->fd = socket(AF_INET, SOCK_DGRAM, 0);
+    assert(lb->fd >= 0);
+    assert(setsockopt(lb->fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one)) == 0);
+    assert(bind(lb->fd, (struct sockaddr *)&local, sizeof(local)) == 0);
+    assert(setsockopt(lb->fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) == 0);
+    gnb_sti ^= 0x0102030405060708ULL;
+    lb->setup = lb->setup_complete = false;
+    lb->rrc_lost = true;
+    /* What the UE sends is counted from the restart. */
+    lb->ul_dropped = lb->setup_requests = lb->registration_requests = 0;
+    assert(mono_now_ms() - start < 500);
+}
+
 /* Serve one RLS datagram. Returns false on receive timeout. */
 static bool loopback_step(struct loopback *lb)
 {
@@ -256,8 +297,10 @@ static bool loopback_step(struct loopback *lb)
         uint8_t ack[17] = { UE_RLS_COMPAT_MARKER, UE_RLS_DEFAULT_VERSION_MAJOR,
                             UE_RLS_DEFAULT_VERSION_MINOR,
                             UE_RLS_DEFAULT_VERSION_PATCH, 5,
-                            0x11,0x22,0x33,0x44, 0x55,0x66,0x77,0x88,
+                            0,0,0,0, 0,0,0,0,
                             0xff,0xff,0xff,0xb0 };
+        for (int i = 0; i < 8; ++i)     /* the gNB's STI, big-endian */
+            ack[5 + i] = (uint8_t)(gnb_sti >> (56 - 8 * i));
         assert(sendto(lb->fd, ack, sizeof(ack), 0, (struct sockaddr *)&lb->ue,
                       sizeof(lb->ue)) == sizeof(ack));
         return true;
@@ -265,6 +308,17 @@ static bool loopback_step(struct loopback *lb)
     if (msg.type != UE_RLS_PDU_TRANSMISSION ||
         msg.u.pdu_tx.pdu_type != UE_RLS_PDU_TYPE_RRC)
         return true;
+    if (msg.u.pdu_tx.payload == UE_RRC_CHANNEL_UL_CCCH)
+        lb->setup_requests++;
+    if (lb->rrc_lost) {
+        /* A restarted gNB has no context for the UE: only an
+         * RRCSetupRequest is taken up; any other uplink PDU is dropped. */
+        if (msg.u.pdu_tx.payload != UE_RRC_CHANNEL_UL_CCCH) {
+            lb->ul_dropped++;
+            return true;
+        }
+        lb->rrc_lost = false;
+    }
     if (msg.u.pdu_tx.payload == UE_RRC_CHANNEL_UL_CCCH && !lb->setup) {
         const uint8_t rrc_setup[] = { 0x20 };
         lb->setup = true;
@@ -279,6 +333,10 @@ static bool loopback_step(struct loopback *lb)
                                                 msg.u.pdu_tx.pdu_len,
                                                 lb->sub->suci,
                                                 sizeof(lb->sub->suci));
+        if (contains_bits(msg.u.pdu_tx.pdu, msg.u.pdu_tx.pdu_len,
+                          (const uint8_t[]){ 0x7e, 0x00, NAS_MSG_REGISTRATION_REQUEST },
+                          3))
+            lb->registration_requests++;
         if (lb->sub->identity_request) {
             const uint8_t identity_request[] = { 0x7e, 0, NAS_MSG_IDENTITY_REQUEST, 1 };
             send_nas(lb->fd, &lb->ue, identity_request, sizeof(identity_request));
@@ -297,6 +355,8 @@ static bool loopback_step(struct loopback *lb)
         plain += 7;
         plen -= 7;
     }
+    if (plain[0] == 0x7e && plain[1] == 0 && plain[2] == NAS_MSG_REGISTRATION_REQUEST)
+        lb->registration_requests++;
     if (lb->core_silent) {
         if (plen >= 10 && plain[2] == 0x67 && plain[6] == 0x2e &&
             plain[9] == NAS_MSG_PDU_SESSION_EST_REQUEST) {
@@ -540,6 +600,7 @@ static void loopback_start_bridge(struct loopback *lb)
     struct timeval timeout = { .tv_sec = 0, .tv_usec = 100000 };
     const struct subscriber *sub = lb->sub;
 
+    gnb_sti = gnb_sti_initial;
     lb->fd = socket(AF_INET, SOCK_DGRAM, 0);
     assert(lb->fd >= 0);
     assert(bind(lb->fd, (struct sockaddr *)&local, sizeof(local)) == 0);
@@ -875,6 +936,66 @@ static void test_core_restart_mode_rejects_9(void)
     assert(lb.rejects9 == 1);
 }
 
+static bool ue_reacted_to_restart(const struct loopback *lb)
+{
+    return lb->setup_requests > 0 || lb->registration_requests > 0;
+}
+
+static bool release_dropped(const struct loopback *lb)
+{
+    return lb->ul_dropped >= 1;
+}
+
+/*
+ * The gNB process restarts faster than the 2 s heartbeat timeout: same port,
+ * new STI, no RRC context for the UE. The UE's cell list never empties (the
+ * new STI is acknowledged within a heartbeat interval), so the link is not
+ * LOST. Pins today's behaviour: the UE stays REGISTERED_HOME with its
+ * session ACTIVE and sends nothing, while the gNB has no context for it, so
+ * an uplink NAS message it sends later reaches nobody.
+ * Inverted once a cell change in connected mode triggers a mobility
+ * registration update.
+ */
+static void repro_gnb_fast_restart(void)
+{
+    struct loopback lb = { .seq = 1, .sub = &default_subscriber };
+    struct ue_engine_snapshot snap;
+    int est_before;
+
+    loopback_start_bridge(&lb);
+    assert(loopback_pump(&lb, 10000, both_up));
+    assert(snapshot_matches(UE_SM_ACTIVE, &snap));
+    est_before = lb.internet_est;
+
+    restart_gnb(&lb);
+    /* Past the heartbeat timeout of the old STI, bounded: stops at once if
+     * the UE reacts. */
+    assert(!loopback_pump(&lb, 3000, ue_reacted_to_restart));
+    assert(state_bridge_get_snapshot(&snap) == 0);
+    assert(snap.mm_state == UE_MM_REGISTERED_HOME);
+    assert(snap.sm_state == UE_SM_ACTIVE);
+    assert(lb.registration_requests == 0);
+    assert(lb.setup_requests == 0);
+    assert(lb.internet_est == est_before);
+
+    /* A second uplink NAS trigger: the host's disconnect sends a PDU
+     * Session Release Request, which the gNB drops. The UE does not retry
+     * within a second (T3582 is 16 s) and does not register. */
+    assert(state_bridge_request_disconnect() == 0);
+    assert(loopback_pump(&lb, 3000, release_dropped));
+    loopback_pump(&lb, 1000, NULL);
+    assert(state_bridge_get_snapshot(&snap) == 0);
+    assert(lb.releases == 0 && lb.ul_dropped == 1);
+    assert(snap.mm_state == UE_MM_REGISTERED_HOME);
+    assert(lb.setup_requests == 0 && lb.registration_requests == 0);
+    printf("  gNB restart: after trigger mm %d sm %d, release answered %d, "
+           "UL dropped %d, setup requests %d, registration requests %d\n",
+           (int)snap.mm_state, (int)snap.sm_state, lb.releases, lb.ul_dropped,
+           lb.setup_requests, lb.registration_requests);
+    state_bridge_shutdown_default();
+    close(lb.fd);
+}
+
 int main(void)
 {
     /* No engine backstop: every wake-up and deadline must be real. */
@@ -892,5 +1013,6 @@ int main(void)
     run_scenario(false, 4);
     test_core_restart_identity_request_counted_and_reauth_is_fresh();
     test_core_restart_mode_rejects_9();
+    repro_gnb_fast_restart();
     return 0;
 }
