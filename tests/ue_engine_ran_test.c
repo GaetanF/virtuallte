@@ -28,12 +28,16 @@
  *   - reproductions of current behaviour (repro_*): a replayed protected
  *     downlink and a plain downlink after security activation are both
  *     processed; an establishment reject loop with no bound; a lost cell
- *     leaving the core-response wait set, three silent core windows ending
- *     the registration, an unanswered RRC setup ending it after ~3.6 s; a
- *     setup request discarded for good after a local release under the same
- *     STI; a PDU session released locally with no T3582; a Registration
- *     Reject #9 that keeps the 5G-GUTI. confirm_* pins behaviour that is
- *     right (the RRC setup retry every 3000 ms).
+ *     leaving the core-response wait set until T3510 expires, three silent
+ *     core windows ending the registration; a setup request discarded for
+ *     good after a local release under the same STI; a PDU session released
+ *     locally with no T3582; a Registration Reject #9 that keeps the
+ *     5G-GUTI. confirm_* pins behaviour that is right (the RRC setup retry
+ *     every 3000 ms).
+ *   - T3510 (TS 24.501 §5.5.1.2.7 c): on a silent core it ends the wait 15 s
+ *     after the request, releases the connection locally and counts the
+ *     attempt; an unanswered RRC setup starts no T3510 and does not end the
+ *     registration.
  */
 #define LOOPBACK_GNB_ENGINE_RIG
 #include "loopback_gnb.h"
@@ -529,20 +533,17 @@ static void test_rig_downlink_handled_on_virtual_time(void)
 /*
  * Cold start against a core that never answers: the gNB completes the
  * first RRC setup (in real time), then stops answering. Sixty virtual
- * seconds take the engine through the post-setup registration window (the
- * no-downlink warning and the give-up), the MM registration timer, RRC
- * setup retries and their timeouts. After every wake-up the next deadline
+ * seconds take the engine through the wait for the core's answer (the
+ * no-downlink warning and the T3510 expiry), RRC setup retries and their
+ * timeouts. After every wake-up the next deadline
  * is later than its last tick, or none: the engine never asks to be woken
  * at once with nothing to do, and every wake-up settles within 8 ticks.
  *
- * The give-up tick itself leaves MM's registration deadline, armed before
- * the RRCSetupComplete and not watched during the window, in the past: MM
- * times out on the very next tick rather than 1200 ms after the give-up.
- * That tick changed the state, so it is followed at once anyway, and the
- * invariant is not checked on it. It is counted in
- * past_deadline_progressing and pinned at 1: the MM registration deadline
- * survives the 15 s core-response give-up. Once that deadline no longer
- * survives the give-up, the count must become 0.
+ * T3510, started with the RRCSetupComplete, is the only registration
+ * deadline: its expiry ends the wait, releases the connection locally and
+ * starts the next attempt in the same wake-up. No deadline is left at or
+ * before a tick that changed the state (past_deadline_progressing is 0):
+ * every timer fires at its own time, never on the tick after another.
  */
 static void test_rig_no_spin_invariant(void)
 {
@@ -573,10 +574,10 @@ static void test_rig_no_spin_invariant(void)
            (unsigned long long)r.settle_capped, r.setup_requests,
            r.setup_completes, (int)r.e.ctx.mm.state, (int)r.e.ctx.rrc_state);
     assert(r.settle_capped == 0);
-    assert(r.past_deadline_progressing == 1);
+    assert(r.past_deadline_progressing == 0);
     assert(r.nospin_checks > 0);
     assert(r.nospin_armed_checks > 0);
-    assert(r.deadline_ticks >= 3);   /* warning, give-up, setup timeout */
+    assert(r.deadline_ticks >= 3);   /* warning, T3510, setup timeout */
     assert(r.setup_requests >= 2);   /* a setup started after the window */
 
     (void)ue_engine_set_radio(&r.e, false);
@@ -915,6 +916,49 @@ static void test_core_silent_mode(void)
     printf("  core silent mode ok\n");
 }
 
+/*
+ * A silent core: T3510 (15 s, TS 24.501 §10.2) runs from the
+ * RRCSetupComplete. On its expiry the UE aborts the registration, releases
+ * the connection locally (§5.5.1.2.7 c) and counts the attempt. No retry is
+ * left here, so RRC stays idle once the timer has fired.
+ */
+static bool wait_core_set(struct engine_rig *r);
+
+static void test_t3510_core_silent(void)
+{
+    static struct engine_rig r;
+    uint64_t sent_at;
+
+    rig_init(&r, "208010123456789");
+    r.answer_setup = true;
+    r.core_silent = true;
+    assert(ue_engine_set_radio(&r.e, true) == 0);
+    r.e.ctx.mm.max_retries = 0;
+    assert(rig_pump(&r, 3000, core_silent_completed));
+    assert(rig_pump(&r, 500, wait_core_set));
+    sent_at = r.e.ctx.rrc_setup_complete_ms;
+    assert(r.e.ctx.mm.timers.t3510.expires_ms == sent_at + 15000);
+    assert(ue_engine_next_deadline(&r.e) <= sent_at + 15000);
+
+    (void)rig_run_until(&r, 15001, 100, NULL);
+    printf("  T3510 core silent: rrc_state=%d waiting_core_response=%d "
+           "attempt_counter=%u mm.state=%d procedure=%d t3510=%llu\n",
+           (int)r.e.ctx.rrc_state, (int)r.e.ctx.waiting_core_response,
+           (unsigned)r.e.ctx.mm.attempt_counter, (int)r.e.ctx.mm.state,
+           (int)r.e.ctx.mm.procedure,
+           (unsigned long long)r.e.ctx.mm.timers.t3510.expires_ms);
+    assert(r.e.ctx.rrc_state == UE_RRC_IDLE);
+    assert(r.e.ctx.waiting_core_response == false);
+    assert(r.e.ctx.mm.attempt_counter == 1);
+    assert(r.e.ctx.mm.procedure == UE_MM_PROC_IDLE);
+    assert(!ue_nas_timer_running(&r.e.ctx.mm.timers.t3510));
+    assert(r.setup_completes == 1);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  T3510 on a silent core ok\n");
+}
+
 static bool fb_second_discarded(struct engine_rig *r)
 {
     return r->fb_discarded >= 1;
@@ -1225,12 +1269,14 @@ static void repro_reject_loop_unbounded(void)
 }
 
 /*
- * Repro (stuck registration window): the gNB takes the RRCSetupComplete and
- * the core never answers, so the UE waits for the core's response. The cell
- * is then lost. RRC drops to idle with the transport, but the wait for the
- * core's response stays set and MM stays REGISTERING: no registration timer
- * runs, MM is not told. The change that ends the wait with the transport
- * inverts this.
+ * Repro (registration window outlives the link): the gNB takes the
+ * RRCSetupComplete and the core never answers, so the UE waits for the
+ * core's response. The cell is then lost. RRC drops to idle with the
+ * transport, but the wait for the core's response stays set and MM stays
+ * REGISTERING: MM is not told of the loss. Only T3510, still running, ends
+ * the wait 15 s after the request: the attempt is counted and the next one
+ * waits for a cell. The change that ends the wait with the transport
+ * inverts the first part.
  */
 static bool wait_core_set(struct engine_rig *r)
 {
@@ -1254,15 +1300,30 @@ static void repro_loss_after_setup_complete_stuck(void)
     assert(rig_pump(&r, 1500 + r.e.ctx.ran.heartbeat_interval_ms + 1000,
                     ran_lost));
     (void)rig_pump(&r, 100, NULL);
-    rig_advance(&r, 60000);          /* a minute of virtual time, LOST */
     printf("  loss after setup complete: waiting_core_response=%d mm.state=%d "
-           "rrc_state=%d register_requested=%d\n",
+           "rrc_state=%d register_requested=%d t3510_running=%d\n",
            (int)r.e.ctx.waiting_core_response, (int)r.e.ctx.mm.state,
-           (int)r.e.ctx.rrc_state, (int)r.e.ctx.mm.register_requested);
+           (int)r.e.ctx.rrc_state, (int)r.e.ctx.mm.register_requested,
+           (int)ue_nas_timer_running(&r.e.ctx.mm.timers.t3510));
     assert(ran_lost(&r));
     assert(r.e.ctx.rrc_state == UE_RRC_IDLE);      /* reset with the link */
     assert(r.e.ctx.waiting_core_response);         /* ... but not this */
     assert(r.e.ctx.mm.state == UE_MM_REGISTERING);
+    assert(ue_nas_timer_running(&r.e.ctx.mm.timers.t3510));
+    assert(r.e.ctx.mm.attempt_counter == 0);
+
+    rig_advance(&r, 60000);          /* a minute of virtual time, LOST */
+    printf("  a minute later: waiting_core_response=%d mm.state=%d "
+           "rrc_state=%d register_requested=%d attempt_counter=%u\n",
+           (int)r.e.ctx.waiting_core_response, (int)r.e.ctx.mm.state,
+           (int)r.e.ctx.rrc_state, (int)r.e.ctx.mm.register_requested,
+           (unsigned)r.e.ctx.mm.attempt_counter);
+    assert(ran_lost(&r));
+    assert(r.e.ctx.rrc_state == UE_RRC_IDLE);
+    assert(!r.e.ctx.waiting_core_response);        /* T3510 ended it */
+    assert(r.e.ctx.mm.attempt_counter == 1);
+    assert(r.e.ctx.mm.state == UE_MM_SEARCHING);   /* next attempt, no cell */
+    assert(r.e.ctx.mm.register_requested);
 
     (void)ue_engine_set_radio(&r.e, false);
     rig_deinit(&r);
@@ -1274,11 +1335,10 @@ static void repro_loss_after_setup_complete_stuck(void)
  * RRCSetupComplete and never answers, and the cell is lost and found
  * between windows. The loss costs nothing: while the UE waits for the core's
  * response the MM tick is paused, so the retry count is unchanged once the
- * link is back. Each retry is consumed when the 15 s core-response window
- * runs out and the 1200 ms registration deadline armed before the
- * RRCSetupComplete, long past by then, expires on the next tick. After three
- * windows MM is DEREGISTERED with nothing requested, for good. The change
- * that keeps registering through a silent core inverts this.
+ * link is back. Each retry is consumed when T3510 (15 s from the
+ * Registration Request) expires. After three windows MM is DEREGISTERED
+ * with nothing requested, for good. The change that keeps registering
+ * through a silent core inverts this.
  */
 static int completes_wanted;
 
@@ -1337,53 +1397,48 @@ static void repro_three_silent_core_windows_deregister(void)
 }
 
 /*
- * Repro (an unanswered RRC setup ends the registration): the gNB never
- * answers the RRCSetupRequest. MM's 1200 ms registration step runs out three
- * times (the initial attempt and two retries) while the RRC setup retry is
- * still going, and MM gives up: DEREGISTERED with nothing requested, so the
- * RRC retries stop for good. The virtual time it takes is printed. The change
- * that keeps registering until the network answers inverts this.
+ * An unanswered RRC setup does not end the registration: the gNB never
+ * answers the RRCSetupRequest, no Registration Request leaves, so T3510
+ * never starts and nothing counts an attempt. MM stays REGISTERING with the
+ * registration requested, and the RRC setup is retried every 3 s for as
+ * long as it goes unanswered.
  */
-static bool mm_gave_up(struct engine_rig *r)
-{
-    return r->e.ctx.mm.state == UE_MM_DEREGISTERED;
-}
-
-static void repro_unanswered_setup_ends_registration(void)
+static void test_unanswered_setup_keeps_registering(void)
 {
     static struct engine_rig r;
-    uint64_t t0, gave_up_after;
-    int requests_at_give_up;
+    int requests_at_13s;
 
     rig_init(&r, "208010123456789");
     r.answer_hb = true;
     r.answer_setup = false;
     assert(ue_engine_set_radio(&r.e, true) == 0);
     assert(rig_pump(&r, 2000, setup_requested));
-    assert(r.e.ctx.mm.state == UE_MM_REGISTERING);   /* so the give-up is real */
-    t0 = rig_now(&r);
+    assert(r.e.ctx.mm.state == UE_MM_REGISTERING);
 
-    assert(rig_run_until(&r, 13000, 100, mm_gave_up));
-    gave_up_after = rig_now(&r) - t0;
-    requests_at_give_up = r.setup_requests;
-    printf("  unanswered setup: MM DEREGISTERED %llu virtual ms after the "
-           "first request, setup_requests=%d requested=%d\n",
-           (unsigned long long)gave_up_after, requests_at_give_up,
-           (int)r.e.ctx.mm.register_requested);
-    assert(!r.e.ctx.mm.register_requested);
-    assert(gave_up_after >= 3000 && gave_up_after <= 4500);
+    (void)rig_run_until(&r, 13000, 100, NULL);
+    requests_at_13s = r.setup_requests;
+    printf("  unanswered setup, 13 virtual s: mm.state=%d requested=%d "
+           "setup_requests=%d attempt_counter=%u mm_deadline=%llu\n",
+           (int)r.e.ctx.mm.state, (int)r.e.ctx.mm.register_requested,
+           requests_at_13s, (unsigned)r.e.ctx.mm.attempt_counter,
+           (unsigned long long)ue_mm_next_deadline(&r.e.ctx.mm));
+    assert(r.e.ctx.mm.state == UE_MM_REGISTERING);
+    assert(r.e.ctx.mm.register_requested);
+    assert(r.e.ctx.mm.attempt_counter == 0);
+    assert(ue_mm_next_deadline(&r.e.ctx.mm) == UINT64_MAX);
 
     (void)rig_run_until(&r, 20000, 100, NULL);
     (void)rig_pump(&r, 200, NULL);
     printf("  20 virtual s later: setup_requests=%d (was %d) mm.state=%d "
-           "rrc_state=%d\n", r.setup_requests, requests_at_give_up,
+           "rrc_state=%d\n", r.setup_requests, requests_at_13s,
            (int)r.e.ctx.mm.state, (int)r.e.ctx.rrc_state);
-    assert(r.e.ctx.mm.state == UE_MM_DEREGISTERED);
-    assert(r.setup_requests == requests_at_give_up);   /* retries stopped */
+    assert(r.e.ctx.mm.state == UE_MM_REGISTERING);
+    assert(r.e.ctx.mm.register_requested);
+    assert(r.setup_requests >= requests_at_13s + 5);   /* retries go on */
 
     (void)ue_engine_set_radio(&r.e, false);
     rig_deinit(&r);
-    printf("  unanswered setup ends registration (current behaviour) ok\n");
+    printf("  unanswered setup keeps registering ok\n");
 }
 
 /*
@@ -1414,13 +1469,6 @@ static void confirm_5c_5e_retick(void)
     rig_init(&r, "208010123456789");
     r.answer_hb = true;
     r.answer_setup = false;
-    /*
-     * With the default two retries MM's 1200 ms registration step gives up
-     * after about 3.6 s (DEREGISTERED, nothing requested) and the RRC retry
-     * stops: that is pinned on its own above. Raised here to isolate the RRC
-     * setup retry from it.
-     */
-    r.e.ctx.mm.max_retries = 100;
     assert(ue_engine_set_radio(&r.e, true) == 0);
     assert(rig_pump(&r, 2000, setup_requested));
     (void)retick_record(&r);
@@ -1730,6 +1778,7 @@ int main(void)
     repro_replayed_dl_processed();
     repro_plain_dl_after_security_processed();
     test_core_silent_mode();
+    test_t3510_core_silent();
     test_fb_discards_second_setup();
     test_fb_context_expires();
     test_fb_release_erases_context();
@@ -1738,7 +1787,7 @@ int main(void)
     repro_reject_loop_unbounded();
     repro_loss_after_setup_complete_stuck();
     repro_three_silent_core_windows_deregister();
-    repro_unanswered_setup_ends_registration();
+    test_unanswered_setup_keeps_registering();
     confirm_5c_5e_retick();
     repro_setup_discarded_after_local_release_same_sti();
     repro_release_without_t3582();

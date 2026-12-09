@@ -64,9 +64,41 @@ int ue_engine_stop(struct ue_engine *engine)
 /* RRC timers of engine_real_tick, also read by ue_engine_next_deadline. */
 enum {
     UE_ENGINE_RRC_SETUP_MS      = 3000,   /* RRCSetupRequest unanswered   */
-    UE_ENGINE_NO_DL_WARN_MS     = 5000,   /* nothing after SetupComplete  */
-    UE_ENGINE_CORE_RESPONSE_MS  = 15000,  /* registration window          */
+    UE_ENGINE_NO_DL_WARN_MS     = 5000,   /* nothing after the request    */
 };
+
+/* When the running T3510 was started: the Registration Request left then. */
+static uint64_t engine_t3510_started_at(const struct ue_context *ctx)
+{
+    return ctx->mm.timers.t3510.expires_ms - UE_MM_T3510_MS;
+}
+
+/* The no-downlink warning is still to come for the request in flight. */
+static bool engine_no_dl_warn_pending(const struct ue_context *ctx)
+{
+    return ctx->waiting_core_response &&
+           ue_nas_timer_running(&ctx->mm.timers.t3510) &&
+           ctx->post_setup_pdu_count == 0 && !ctx->no_dl_warned;
+}
+
+/* More than UE_ENGINE_NO_DL_WARN_MS after the request. */
+static uint64_t engine_no_dl_warn_at(const struct ue_context *ctx)
+{
+    return engine_t3510_started_at(ctx) + UE_ENGINE_NO_DL_WARN_MS + 1;
+}
+
+/* The facts 5GMM decides on. No TAI list is kept: never "in the list". */
+static struct ue_mm_env engine_mm_env(const struct ue_context *ctx)
+{
+    struct ue_mm_env env = {
+        .rrc_connected = ctx->rrc_state == UE_RRC_CONNECTED,
+        .cell_available = ue_ran_transport_is_connected(&ctx->ran),
+        .tai_in_list = false,
+        .up_established = ctx->up.state == UE_UP_ACTIVE,
+    };
+
+    return env;
+}
 
 static int engine_send_nas_uplink(struct ue_context *ctx,
                                   const uint8_t *nas_pdu, int nas_len,
@@ -215,6 +247,23 @@ static void engine_handle_rrc_release(struct ue_context *ctx)
 {
     engine_reset_rrc_tracking(ctx);
     LOG_INF(RRC, "RRCRelease received");
+}
+
+/* The N1 signalling connection is released locally: RRC is idle, with no
+ * message to the network. */
+static void engine_local_release_n1(struct ue_context *ctx)
+{
+    engine_reset_rrc_tracking(ctx);
+    LOG_INF(RRC, "N1 signalling connection released locally");
+}
+
+/* The actions 5GMM asked for (ue_mm_tick). */
+static void engine_apply_mm_actions(struct ue_context *ctx, unsigned actions,
+                                    uint64_t now_ms)
+{
+    (void)now_ms;
+    if (actions & UE_MM_ACT_LOCAL_RELEASE_N1)
+        engine_local_release_n1(ctx);
 }
 
 static void engine_clear_nas_identity_context(struct ue_context *ctx)
@@ -1155,6 +1204,7 @@ static void engine_handle_rrc_setup(struct ue_context *ctx,
                                              UE_RRC_CHANNEL_UL_DCCH);
                 if (ue_mm_update_in_progress(&ctx->mm))
                     ue_mm_transition_to_registering(&ctx->mm);
+                ue_mm_on_registration_sent(&ctx->mm, now_ms);
             } else {
                 LOG_ERR(RRC, "RRCSetupComplete encode failed ret=%d", complete_len);
             }
@@ -1163,8 +1213,8 @@ static void engine_handle_rrc_setup(struct ue_context *ctx,
         }
     } else {
         /* Should not happen: RRCSetupRequest is only sent when register_requested */
-        LOG_WRN(RRC, "RRCSetup received but MM not in REGISTERING state (mm_state=%d reg_req=%d), ignoring",
-                ctx->mm.state, ctx->mm.register_requested);
+        LOG_WRN(RRC, "RRCSetup received with no registration to send (mm_state=%d procedure=%d reg_req=%d), no Registration Request",
+                ctx->mm.state, ctx->mm.procedure, ctx->mm.register_requested);
     }
 
     ctx->rrc_state = UE_RRC_CONNECTED;
@@ -1318,13 +1368,20 @@ static int engine_real_tick(struct ue_context *ctx, uint64_t now_ms)
     /*
      * 2. MM/SM ticks for timeout handling.
      *
-     * In REAL backend, once the initial NAS was sent in RRCSetupComplete,
-     * we wait asynchronously for core response (Auth/SMC/RegAccept). During
-     * that window, MM retry timeout handling must be paused to avoid
-     * premature SEARCHING retry transitions and duplicate registration submit.
+     * MM's timers run whatever the RRC state: T3510 ends the wait for the
+     * core's answer to a Registration Request. When it stops on its own,
+     * the wait is over.
      */
-    if (!ctx->waiting_core_response)
-        ue_mm_tick(&ctx->mm, now_ms);
+    {
+        struct ue_mm_env mm_env = engine_mm_env(ctx);
+        bool t3510_was_running = ue_nas_timer_running(&ctx->mm.timers.t3510);
+        unsigned actions = ue_mm_tick(&ctx->mm, now_ms, &mm_env);
+
+        if (t3510_was_running &&
+            !ue_nas_timer_running(&ctx->mm.timers.t3510))
+            ctx->waiting_core_response = false;
+        engine_apply_mm_actions(ctx, actions, now_ms);
+    }
     ue_sm_tick(&ctx->sm, now_ms, ctx->mm.state == UE_MM_REGISTERED_HOME);
 
     /*
@@ -1519,6 +1576,7 @@ static int engine_real_tick(struct ue_context *ctx, uint64_t now_ms)
             engine_send_nas_uplink(ctx, reg_buf, reg_len, false);
             if (ue_mm_update_in_progress(&ctx->mm))
                 ue_mm_transition_to_registering(&ctx->mm);
+            ue_mm_on_registration_sent(&ctx->mm, now_ms);
             ctx->waiting_core_response = true;
             ctx->rrc_setup_complete_ms = now_ms;
             ctx->post_setup_pdu_count = 0;
@@ -1533,23 +1591,15 @@ static int engine_real_tick(struct ue_context *ctx, uint64_t now_ms)
         ctx->rrc_state = UE_RRC_IDLE;  /* allow retry on next tick */
     }
 
-    /* 5e. Post-setup core response window: monitor for core reply */
-    if (ctx->waiting_core_response &&
-        ctx->rrc_state == UE_RRC_CONNECTED &&
-        ue_mm_registration_active(&ctx->mm)) {
-        uint64_t elapsed = now_ms - ctx->rrc_setup_complete_ms;
-        if (elapsed > UE_ENGINE_CORE_RESPONSE_MS) {
-            LOG_WRN(RRC, "no core response after %lu ms, %u PDUs seen — giving up",
-                    (unsigned long)elapsed, ctx->post_setup_pdu_count);
-            ctx->waiting_core_response = false;
-            ctx->rrc_state = UE_RRC_IDLE;
-        } else if (elapsed > UE_ENGINE_NO_DL_WARN_MS &&
-                   ctx->post_setup_pdu_count == 0 && !ctx->no_dl_warned) {
-            /* Once per window: this tick runs on every event and deadline. */
-            LOG_WRN(RRC, "no downlink PDU received after %lu ms since RRCSetupComplete",
-                    (unsigned long)elapsed);
-            ctx->no_dl_warned = true;
-        }
+    /*
+     * 5e. No downlink yet, 5000 ms into T3510: a warning, once per request.
+     * T3510 itself (ue_mm_tick) ends the wait.
+     */
+    if (engine_no_dl_warn_pending(ctx) &&
+        now_ms >= engine_no_dl_warn_at(ctx)) {
+        LOG_WRN(RRC, "no downlink PDU received %lu ms after the Registration Request",
+                (unsigned long)(now_ms - engine_t3510_started_at(ctx)));
+        ctx->no_dl_warned = true;
     }
 
     /* 5d. Reset RRC state when transport is lost */
@@ -1675,15 +1725,6 @@ uint64_t ue_engine_next_deadline(const struct ue_engine *engine)
         return UINT64_MAX;
     ctx = &engine->ctx;
 
-    /* MM: registration response timeout (ue_mm_tick), paused while the
-     * post-setup window waits for the core. Searching for a cell has no
-     * deadline: the transport's state change wakes the engine. */
-    if (!ctx->waiting_core_response && ctx->mm.register_requested &&
-        ctx->mm.next_step_deadline_ms != 0 &&
-        ue_mm_registration_active(&ctx->mm) &&
-        ctx->mm.proc_step == UE_MM_STEP_WAIT_REGISTRATION_RESPONSE)
-        next = min_u64(next, ctx->mm.next_step_deadline_ms);
-
     /* SM: T3580 retransmission, release wait (ue_sm_tick). */
     if (ctx->sm.next_step_deadline_ms != 0 &&
         ((ctx->sm.state == UE_SM_ESTABLISHING &&
@@ -1696,18 +1737,13 @@ uint64_t ue_engine_next_deadline(const struct ue_engine *engine)
     if (ctx->rrc_state == UE_RRC_SETUP_REQUESTED)
         next = min_u64(next, ctx->rrc_setup_request_ms + UE_ENGINE_RRC_SETUP_MS + 1);
 
-    /* MM: the running 5GMM timers. */
+    /* MM: the running 5GMM timers (T3510 among them). Searching for a
+     * cell has no deadline: the transport's state change wakes the engine. */
     next = min_u64(next, ue_mm_next_deadline(&ctx->mm));
 
-    /* 5e: post-setup window. */
-    if (ctx->waiting_core_response && ctx->rrc_state == UE_RRC_CONNECTED &&
-        ue_mm_registration_active(&ctx->mm)) {
-        if (!ctx->no_dl_warned && ctx->post_setup_pdu_count == 0)
-            next = min_u64(next, ctx->rrc_setup_complete_ms +
-                                 UE_ENGINE_NO_DL_WARN_MS + 1);
-        next = min_u64(next, ctx->rrc_setup_complete_ms +
-                             UE_ENGINE_CORE_RESPONSE_MS + 1);
-    }
+    /* 5e: the no-downlink warning. */
+    if (engine_no_dl_warn_pending(ctx))
+        next = min_u64(next, engine_no_dl_warn_at(ctx));
     return next;
 }
 

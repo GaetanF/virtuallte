@@ -10,10 +10,13 @@ struct ue_nas_timer {
     uint64_t expires_ms;
 };
 
+/* Never yields 0, which would read as stopped: at the earliest 1. */
 static inline void ue_nas_timer_start(struct ue_nas_timer *t, uint64_t now,
                                       uint64_t ms)
 {
     t->expires_ms = now + ms;
+    if (t->expires_ms == 0)
+        t->expires_ms = 1;
 }
 
 static inline void ue_nas_timer_stop(struct ue_nas_timer *t)

@@ -8,13 +8,21 @@
 #include "ue_mm_messages.h"
 #include "ue_nas_timer.h"
 
+/* 5GMM timer values (TS 24.501 §10.2, Table 10.2.1). T3502 and T3512 are
+ * the defaults used until the network provides its own. */
+enum {
+    UE_MM_T3510_MS = 15000,
+    UE_MM_T3502_DEFAULT_MS = 720000,     /* 12 min */
+    UE_MM_T3512_DEFAULT_MS = 3240000,    /* 54 min */
+};
+
 /* The 5GMM timers (TS 24.501 §10.2) and the network-provided values of the
  * two that the network sets. */
 struct ue_mm_timers {
     struct ue_nas_timer t3510, t3511, t3502, t3512, t3517, t3525, t3346,
                         t3540, t3247;
-    uint64_t t3502_value_ms;   /* default 720000 (12 min) */
-    uint64_t t3512_value_ms;   /* default 3240000 (54 min); 0 = deactivated */
+    uint64_t t3502_value_ms;   /* UE_MM_T3502_DEFAULT_MS until provided */
+    uint64_t t3512_value_ms;   /* UE_MM_T3512_DEFAULT_MS; 0 = deactivated */
 };
 
 /* Actions the engine executes after ue_mm_tick / ue_mm_on_*. */
@@ -45,13 +53,15 @@ struct ue_mm_ctx {
     bool register_requested;
     uint8_t retry_count;
     uint8_t max_retries;
+    /* Registration attempt counter (TS 24.501 §5.5.1.2.7, §5.5.1.3.7):
+     * counts failed attempts; reset on power-on, SIM and accept. */
+    uint8_t attempt_counter;
     uint32_t registration_attempt_id;
     char last_assigned_guti[32];
     char imsi[32];
     uint8_t mnc_length;   /* MNC digits in imsi (home PLMN); 0 = no SIM */
     enum ue_mm_reg_type pending_reg_type;
     enum ue_mm_reg_trigger pending_reg_trigger;
-    uint64_t next_step_deadline_ms;
     struct ue_mm_timers timers;
 };
 
@@ -67,6 +77,8 @@ void ue_mm_request_mobility_update(struct ue_mm_ctx *mm);
 void ue_mm_request_periodic_update(struct ue_mm_ctx *mm);
 void ue_mm_on_cell_found(struct ue_mm_ctx *mm);
 void ue_mm_transition_to_registering(struct ue_mm_ctx *mm);
+/* The Registration Request has left: T3510 supervises it. */
+void ue_mm_on_registration_sent(struct ue_mm_ctx *mm, uint64_t now_ms);
 void ue_mm_on_registration_accept(struct ue_mm_ctx *mm);
 /* gmm_cause: the raw 5GMM cause octet (TS 24.501 §9.11.3.2), kept in
  * last_reject_cause_code until the next attempt. */
@@ -79,6 +91,9 @@ bool ue_mm_update_in_progress(const struct ue_mm_ctx *mm);
 bool ue_mm_registration_active(const struct ue_mm_ctx *mm);
 /* The earliest running 5GMM timer; UINT64_MAX when none runs. */
 uint64_t ue_mm_next_deadline(const struct ue_mm_ctx *mm);
-void ue_mm_tick(struct ue_mm_ctx *mm, uint64_t now_ms);
+/* The expired 5GMM timers: returns the ue_mm_action bits the engine
+ * executes. env may be NULL (no connection, no cell, no user plane). */
+unsigned ue_mm_tick(struct ue_mm_ctx *mm, uint64_t now_ms,
+                    const struct ue_mm_env *env);
 
 #endif

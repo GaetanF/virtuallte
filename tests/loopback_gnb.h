@@ -390,11 +390,11 @@ static inline void rig_assert_no_spin(struct engine_rig *r)
 
     if (next != UINT64_MAX && next <= r->last_tick_ms) {
         fprintf(stderr, "engine rig: next deadline %llu not after the tick "
-                "at %llu (mm.state=%d step=%d deadline=%llu retry=%d "
+                "at %llu (mm.state=%d step=%d mm_deadline=%llu retry=%d "
                 "rrc_state=%d waiting_core=%d)\n",
                 (unsigned long long)next, (unsigned long long)r->last_tick_ms,
                 (int)r->e.ctx.mm.state, (int)r->e.ctx.mm.proc_step,
-                (unsigned long long)r->e.ctx.mm.next_step_deadline_ms,
+                (unsigned long long)ue_mm_next_deadline(&r->e.ctx.mm),
                 r->e.ctx.mm.retry_count, (int)r->e.ctx.rrc_state,
                 (int)r->e.ctx.waiting_core_response);
         assert(next > r->last_tick_ms);
