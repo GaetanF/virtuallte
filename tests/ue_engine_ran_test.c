@@ -1693,6 +1693,20 @@ static void test_update_keeps_sm_active_and_up_bound(void)
     printf("  an update keeps SM active and the user plane bound ok\n");
 }
 
+static void test_engine_deadline_includes_mm_timers(void)
+{
+    static struct engine_rig r;
+
+    rig_init(&r, "208010123456789");
+    assert(ue_engine_set_radio(&r.e, true) == 0);
+    assert(ue_engine_next_deadline(&r.e) == UINT64_MAX);
+    r.e.ctx.mm.timers.t3502.expires_ms = rig_now(&r) + 5000;
+    assert(ue_engine_next_deadline(&r.e) == rig_now(&r) + 5000);
+    printf("  the engine deadline includes the MM timers ok\n");
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+}
+
 int main(void)
 {
     printf("ue_engine_ran_test\n");
@@ -1706,6 +1720,7 @@ int main(void)
     test_first_cell_after_radio_off();
     test_rig_virtual_clock_drives_deadline();
     test_rig_counts_deadline_ticks();
+    test_engine_deadline_includes_mm_timers();
     test_rig_downlink_handled_on_virtual_time();
     test_rig_no_spin_invariant();
     test_one_way_loss_keeps_gnb_side_alive();

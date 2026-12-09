@@ -6,6 +6,32 @@
 
 #include "ue_types.h"
 #include "ue_mm_messages.h"
+#include "ue_nas_timer.h"
+
+/* The 5GMM timers (TS 24.501 §10.2) and the network-provided values of the
+ * two that the network sets. */
+struct ue_mm_timers {
+    struct ue_nas_timer t3510, t3511, t3502, t3512, t3517, t3525, t3346,
+                        t3540, t3247;
+    uint64_t t3502_value_ms;   /* default 720000 (12 min) */
+    uint64_t t3512_value_ms;   /* default 3240000 (54 min); 0 = deactivated */
+};
+
+/* Actions the engine executes after ue_mm_tick / ue_mm_on_*. */
+enum ue_mm_action {
+    UE_MM_ACT_NONE = 0,
+    UE_MM_ACT_LOCAL_RELEASE_N1 = 1u << 0,
+    UE_MM_ACT_START_REGISTRATION = 1u << 1,
+    UE_MM_ACT_START_SERVICE_REQUEST = 1u << 2,
+    UE_MM_ACT_RELEASE_PDU_LOCAL_ALL = 1u << 3,
+    UE_MM_ACT_DELETE_NAS_IDENTITY = 1u << 4,
+    UE_MM_ACT_DELETE_SECURITY_CTX = 1u << 5,
+};
+
+/* Facts the engine gives MM at each call. */
+struct ue_mm_env {
+    bool rrc_connected, cell_available, tai_in_list, up_established;
+};
 
 struct ue_mm_ctx {
     enum ue_mm_state state;
@@ -26,6 +52,7 @@ struct ue_mm_ctx {
     enum ue_mm_reg_type pending_reg_type;
     enum ue_mm_reg_trigger pending_reg_trigger;
     uint64_t next_step_deadline_ms;
+    struct ue_mm_timers timers;
 };
 
 void ue_mm_init(struct ue_mm_ctx *mm, bool radio_on, bool sim_present);
@@ -50,6 +77,8 @@ bool ue_mm_update_in_progress(const struct ue_mm_ctx *mm);
 /* A registration request is to be sent or answered: REGISTERING, or an
  * update in progress. */
 bool ue_mm_registration_active(const struct ue_mm_ctx *mm);
+/* The earliest running 5GMM timer; UINT64_MAX when none runs. */
+uint64_t ue_mm_next_deadline(const struct ue_mm_ctx *mm);
 void ue_mm_tick(struct ue_mm_ctx *mm, uint64_t now_ms);
 
 #endif

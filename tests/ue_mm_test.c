@@ -140,6 +140,41 @@ static void test_update_keeps_registered(void)
     printf("  an update keeps the UE registered ok\n");
 }
 
+static void test_timer_primitive(void)
+{
+    struct ue_nas_timer t = {0};
+
+    assert(!ue_nas_timer_running(&t));
+    assert(ue_nas_timer_deadline(&t) == UINT64_MAX);
+    assert(!ue_nas_timer_expired(&t, 1000000));
+    ue_nas_timer_start(&t, 1000, 15000);
+    assert(ue_nas_timer_running(&t));
+    assert(ue_nas_timer_deadline(&t) == 16000);
+    assert(ue_nas_timer_expired(&t, 16000));
+    assert(!ue_nas_timer_expired(&t, 15999));
+    ue_nas_timer_stop(&t);
+    assert(!ue_nas_timer_running(&t));
+    assert(ue_nas_timer_deadline(&t) == UINT64_MAX);
+    assert(!ue_nas_timer_expired(&t, 100000));
+    printf("  NAS timer primitive ok\n");
+}
+
+static void test_mm_next_deadline_is_min(void)
+{
+    struct ue_mm_ctx mm;
+
+    ue_mm_init(&mm, true, true);
+    assert(ue_mm_next_deadline(&mm) == UINT64_MAX);
+    assert(mm.timers.t3502_value_ms == 720000);
+    assert(mm.timers.t3512_value_ms == 3240000);
+    ue_nas_timer_start(&mm.timers.t3512, 0, 50000);
+    ue_nas_timer_start(&mm.timers.t3511, 0, 20000);
+    assert(ue_mm_next_deadline(&mm) == 20000);
+    ue_nas_timer_stop(&mm.timers.t3511);
+    assert(ue_mm_next_deadline(&mm) == 50000);
+    printf("  the MM deadline is the earliest running timer ok\n");
+}
+
 int main(void)
 {
     printf("ue_mm_test\n");
@@ -154,6 +189,8 @@ int main(void)
     test_no_cell_no_deadline();
     test_initial_substates();
     test_update_keeps_registered();
+    test_timer_primitive();
+    test_mm_next_deadline_is_min();
     printf("ue_mm_test: all passed\n");
     return 0;
 }

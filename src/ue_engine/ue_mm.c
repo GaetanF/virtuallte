@@ -229,6 +229,25 @@ static void mm_handle_wait_registration_response(struct ue_mm_ctx *mm, uint64_t 
     mm->last_reject_class = UE_REJECT_TEMPORARY;
 }
 
+uint64_t ue_mm_next_deadline(const struct ue_mm_ctx *mm)
+{
+    const struct ue_nas_timer *all[] = {
+        &mm->timers.t3510, &mm->timers.t3511, &mm->timers.t3502,
+        &mm->timers.t3512, &mm->timers.t3517, &mm->timers.t3525,
+        &mm->timers.t3346, &mm->timers.t3540, &mm->timers.t3247,
+    };
+    uint64_t next = UINT64_MAX;
+    size_t i;
+
+    for (i = 0; i < sizeof(all) / sizeof(all[0]); i++) {
+        uint64_t d = ue_nas_timer_deadline(all[i]);
+
+        if (d < next)
+            next = d;
+    }
+    return next;
+}
+
 void ue_mm_init(struct ue_mm_ctx *mm, bool radio_on, bool sim_present)
 {
     mm->substate = UE_MM_SUB_NONE;
@@ -245,6 +264,9 @@ void ue_mm_init(struct ue_mm_ctx *mm, bool radio_on, bool sim_present)
     mm->retry_count = 0;
     mm->max_retries = UE_MM_DEFAULT_MAX_RETRIES;
     mm->next_step_deadline_ms = 0;
+    memset(&mm->timers, 0, sizeof(mm->timers));
+    mm->timers.t3502_value_ms = 720000;
+    mm->timers.t3512_value_ms = 3240000;
 
     if (!radio_on) {
         mm->state = UE_MM_POWERED_OFF;

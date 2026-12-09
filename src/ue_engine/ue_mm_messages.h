@@ -14,7 +14,12 @@ enum ue_mm_reg_type {
 enum ue_mm_reg_trigger {
     UE_MM_REG_TRIGGER_EXPLICIT_REQUEST = 0,
     UE_MM_REG_TRIGGER_MOBILITY_CHANGE,
-    UE_MM_REG_TRIGGER_PERIODIC_UPDATE,
+    UE_MM_REG_TRIGGER_PERIODIC_UPDATE,          /* b */
+    UE_MM_REG_TRIGGER_CONFIG_UPDATE,            /* c */
+    UE_MM_REG_TRIGGER_PAGED_WHILE_ATTEMPTING,   /* d */
+    UE_MM_REG_TRIGGER_LL_FAILURE,               /* f */
+    UE_MM_REG_TRIGGER_AFTER_LOCAL_PDU_RELEASE,  /* m */
+    UE_MM_REG_TRIGGER_CAUSE28,                  /* t */
 };
 
 enum ue_mm_reg_reject_cause {

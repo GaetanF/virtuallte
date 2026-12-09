@@ -1696,6 +1696,9 @@ uint64_t ue_engine_next_deadline(const struct ue_engine *engine)
     if (ctx->rrc_state == UE_RRC_SETUP_REQUESTED)
         next = min_u64(next, ctx->rrc_setup_request_ms + UE_ENGINE_RRC_SETUP_MS + 1);
 
+    /* MM: the running 5GMM timers. */
+    next = min_u64(next, ue_mm_next_deadline(&ctx->mm));
+
     /* 5e: post-setup window. */
     if (ctx->waiting_core_response && ctx->rrc_state == UE_RRC_CONNECTED &&
         ue_mm_registration_active(&ctx->mm)) {
