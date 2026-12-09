@@ -1,8 +1,10 @@
 #include "../src/ue_engine/ue_nas_decode.h"
 #include "../src/ue_engine/ue_nas_encode.h"
+#include "nas_dl_builder.h"
 
 #include <assert.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 
 static void test_suci_and_identity_response(void)
@@ -170,11 +172,243 @@ static void test_decode_downlink_events(void)
     assert(ev.mm_cause == 0x0b);
 }
 
+/*
+ * Registration Accept, table 8.2.7.1.1: the IEs are walked one by one, each
+ * by its own format (TV, TLV or TLV-E), so bytes inside one IE are never
+ * taken for another.
+ */
+
+/* T3512 value 5E, TLV, GPRS timer 3 (§9.11.2.5, TS 24.008 table 10.5.163a):
+ * 0xA9 = unit 101 (1 minute) x 9 = 540 s. */
+static void test_accept_tlv_t3512_540s(void)
+{
+    uint8_t b[64];
+    struct nb_accept a;
+    struct ue_nas_event ev;
+    int n;
+
+    memset(&a, 0, sizeof(a));
+    a.has_t3512 = true;
+    a.t3512_gprs3 = 0xA9;
+    n = nb_registration_accept(b, sizeof(b), &a);
+    assert(n > 0);
+    assert(ue_nas_decode_event(b, (size_t)n, &ev) == 0);
+    assert(ev.type == UE_NAS_EVENT_REGISTRATION_ACCEPT);
+    assert(ev.has_t3512_raw && ev.t3512_gprs3 == 0xA9);
+    assert(ue_nas_gprs_timer3_ms(ev.t3512_gprs3) == 540000);
+    assert(ev.has_t3512 && ev.t3512_seconds == 540);
+
+    /* Unit 111 deactivates the timer: 0 seconds, no millisecond value. */
+    assert(ue_nas_gprs_timer3_ms(0xE0) == UINT32_MAX);
+    a.t3512_gprs3 = 0xE0;
+    n = nb_registration_accept(b, sizeof(b), &a);
+    assert(ue_nas_decode_event(b, (size_t)n, &ev) == 0);
+    assert(ev.has_t3512 && ev.t3512_seconds == 0);
+
+    /* The other units of table 10.5.163a. */
+    assert(ue_nas_gprs_timer3_ms(0x01) == 600000);       /* 000: 10 min */
+    assert(ue_nas_gprs_timer3_ms(0x22) == 7200000);      /* 001: 1 h */
+    assert(ue_nas_gprs_timer3_ms(0x41) == 36000000);     /* 010: 10 h */
+    assert(ue_nas_gprs_timer3_ms(0x7F) == 62000);        /* 011: 2 s */
+    assert(ue_nas_gprs_timer3_ms(0x83) == 90000);        /* 100: 30 s */
+    assert(ue_nas_gprs_timer3_ms(0xC1) == 1152000000u);  /* 110: 320 h */
+}
+
+/* T3502 value 16, TLV, GPRS timer 2 (§9.11.2.4, TS 24.008 10.5.7.4 and
+ * table 10.5.172): bits 8-6 are the unit, bits 5-1 the value. */
+static void test_accept_t3502_one_minute(void)
+{
+    uint8_t b[64];
+    struct nb_accept a;
+    struct ue_nas_event ev;
+    int n;
+
+    memset(&a, 0, sizeof(a));
+    a.has_t3502 = true;
+    a.t3502_gprs2 = 0x21;               /* unit 001 = 1 min, value 1 */
+    n = nb_registration_accept(b, sizeof(b), &a);
+    assert(ue_nas_decode_event(b, (size_t)n, &ev) == 0);
+    assert(ev.has_t3502 && ev.t3502_ms == 60000);
+
+    a.t3502_gprs2 = 0xE0;               /* unit 111: deactivated */
+    n = nb_registration_accept(b, sizeof(b), &a);
+    assert(ue_nas_decode_event(b, (size_t)n, &ev) == 0);
+    assert(ev.has_t3502 && ev.t3502_ms == UINT32_MAX);
+
+    assert(ue_nas_gprs_timer2_ms(0x03) == 6000);        /* 000: 2 s */
+    assert(ue_nas_gprs_timer2_ms(0x41) == 360000);      /* 010: decihours = 6 min */
+    assert(ue_nas_gprs_timer2_ms(0x62) == 120000);      /* other units: 1 min */
+}
+
+/* PDU session status 50, TLV (§9.11.3.44): octet 3 = PSI(7)..PSI(0), octet 4
+ * = PSI(15)..PSI(8). */
+static void test_accept_pdu_status(void)
+{
+    static const uint8_t msg[] = {
+        0x7e, 0x00, 0x42, 0x01, 0x01,
+        0x50, 0x02, 0x02, 0x00
+    };
+    static const uint8_t msg_high[] = {
+        0x7e, 0x00, 0x42, 0x01, 0x01,
+        0x50, 0x02, 0x23, 0x80          /* PSI 1, 5 and 15; PSI(0) spare */
+    };
+    struct ue_nas_event ev;
+
+    assert(ue_nas_decode_event(msg, sizeof(msg), &ev) == 0);
+    assert(ev.has_pdu_status && ev.pdu_status == 0x0002);
+
+    assert(ue_nas_decode_event(msg_high, sizeof(msg_high), &ev) == 0);
+    assert(ev.has_pdu_status && ev.pdu_status == 0x8022);
+}
+
+/* TAI list 54 (§9.11.3.9), type of list 00: one element, MCC 001 / MNC 01
+ * (octet 2 = MCC2|MCC1 = 0x00, octet 3 = MNC3|MCC3 = 0xF1 for a two-digit
+ * MNC, octet 4 = MNC2|MNC1 = 0x10), TAC 000001. */
+static void test_accept_tai_list_contains(void)
+{
+    static const uint8_t plmn[3] = { 0x00, 0xf1, 0x10 };
+    static const uint8_t other_plmn[3] = { 0x00, 0xf1, 0x20 };
+    static const uint8_t msg[] = {
+        0x7e, 0x00, 0x42, 0x01, 0x01,
+        0x54, 0x07, 0x00, 0x00, 0xf1, 0x10, 0x00, 0x00, 0x01
+    };
+    struct ue_nas_event ev;
+
+    assert(ue_nas_decode_event(msg, sizeof(msg), &ev) == 0);
+    assert(ev.has_tai_list && ev.tai_list_len == 7);
+    assert(ue_nas_tai_list_contains(ev.tai_list, ev.tai_list_len, plmn, 1));
+    assert(!ue_nas_tai_list_contains(ev.tai_list, ev.tai_list_len, plmn, 2));
+    assert(!ue_nas_tai_list_contains(ev.tai_list, ev.tai_list_len, other_plmn, 1));
+    assert(!ue_nas_tai_list_contains(ev.tai_list, 0, plmn, 1));
+}
+
+/* Types 01 and 10 of the partial list (table 9.11.3.9.1), several partial
+ * lists in one IE, and a partial list cut short. */
+static void test_tai_list_partial_list_types(void)
+{
+    static const uint8_t plmn_a[3] = { 0x00, 0xf1, 0x10 };
+    static const uint8_t plmn_b[3] = { 0x02, 0xf8, 0x10 };
+    /* Type 01 (bits 7-6 = 01), 3 elements (00010): TAC 0x000100, 0x000101,
+     * 0x000102 of PLMN a; then type 10, 2 elements: PLMN a TAC 7, PLMN b
+     * TAC 9. */
+    static const uint8_t list[] = {
+        0x22, 0x00, 0xf1, 0x10, 0x00, 0x01, 0x00,
+        0x41, 0x00, 0xf1, 0x10, 0x00, 0x00, 0x07,
+              0x02, 0xf8, 0x10, 0x00, 0x00, 0x09
+    };
+
+    assert(ue_nas_tai_list_contains(list, sizeof(list), plmn_a, 0x100));
+    assert(ue_nas_tai_list_contains(list, sizeof(list), plmn_a, 0x102));
+    assert(!ue_nas_tai_list_contains(list, sizeof(list), plmn_a, 0x103));
+    assert(!ue_nas_tai_list_contains(list, sizeof(list), plmn_a, 0xff));
+    assert(ue_nas_tai_list_contains(list, sizeof(list), plmn_a, 7));
+    assert(ue_nas_tai_list_contains(list, sizeof(list), plmn_b, 9));
+    assert(!ue_nas_tai_list_contains(list, sizeof(list), plmn_b, 7));
+    /* The last partial list is cut: its TAIs are not read. */
+    assert(!ue_nas_tai_list_contains(list, sizeof(list) - 1, plmn_b, 9));
+    assert(!ue_nas_tai_list_contains(list, sizeof(list) - 1, plmn_a, 7));
+    assert(ue_nas_tai_list_contains(list, sizeof(list) - 1, plmn_a, 0x100));
+}
+
+/* An IE the walk does not know (0x7F here, TLV) is skipped by its length;
+ * the T3512 behind it is still decoded. */
+static void test_accept_unknown_ie_skipped(void)
+{
+    static const uint8_t msg[] = {
+        0x7e, 0x00, 0x42, 0x01, 0x01,
+        0x77, 0x00, 0x0b,
+        0xf2, 0x02, 0xf8, 0x10, 0x01, 0x00, 0x40, 0x12, 0x34, 0x56, 0x78,
+        0x7f, 0x03, 0x5e, 0x01, 0xff,     /* unknown IE; its bytes look like a T3512 */
+        0x5e, 0x01, 0xa9
+    };
+    struct ue_nas_event ev;
+
+    assert(ue_nas_decode_event(msg, sizeof(msg), &ev) == 0);
+    assert(ev.has_guti && ev.guti_len == 11);
+    assert(ev.has_t3512 && ev.t3512_seconds == 540);
+}
+
+/* Equivalent PLMNs 4A, TLV (§9.11.3.45): three octets per PLMN. */
+static void test_accept_eplmn_count(void)
+{
+    static const uint8_t msg[] = {
+        0x7e, 0x00, 0x42, 0x01, 0x01,
+        0x4a, 0x06, 0x00, 0xf1, 0x10, 0x02, 0xf8, 0x10
+    };
+    struct ue_nas_event ev;
+
+    assert(ue_nas_decode_event(msg, sizeof(msg), &ev) == 0);
+    assert(ev.has_eplmn && ev.eplmn_count == 2);
+}
+
+/* Type 1 IEs (half octet, IEI in bits 8-5) carry no length octet; the walk
+ * steps over them, and over a TLV-E it does not decode. */
+static void test_accept_skips_half_octet_and_tlve(void)
+{
+    static const uint8_t msg[] = {
+        0x7e, 0x00, 0x42, 0x01, 0x01,
+        0xb1,                                   /* MICO indication, TV */
+        0x79, 0x00, 0x02, 0x5e, 0x01,           /* LADN information, TLV-E */
+        0xa1,                                   /* NSSAI inclusion mode, TV */
+        0x5e, 0x01, 0xa2
+    };
+    struct ue_nas_event ev;
+
+    assert(ue_nas_decode_event(msg, sizeof(msg), &ev) == 0);
+    assert(ev.has_t3512 && ev.t3512_seconds == 120);
+}
+
+/* A length that runs past the end of the message stops the walk; what was
+ * decoded before it is kept and nothing past the buffer is read. */
+static void test_accept_truncated_tlv_keeps_earlier_fields(void)
+{
+    static const uint8_t msg[] = {
+        0x7e, 0x00, 0x42, 0x01, 0x01,
+        0x5e, 0x01, 0xa1,                       /* T3512, complete */
+        0x54, 0x20, 0x00, 0x00, 0xf1, 0x10      /* TAI list says 32 octets, 4 follow */
+    };
+    struct ue_nas_event ev;
+    size_t cut;
+
+    assert(ue_nas_decode_event(msg, sizeof(msg), &ev) == 0);
+    assert(ev.has_t3512 && ev.t3512_seconds == 60);
+    assert(!ev.has_tai_list);
+
+    /* Every prefix, in a buffer of exactly that size, decodes without a
+     * read past its end (checked under the sanitizers). */
+    for (cut = 3; cut <= sizeof(msg); cut++) {
+        uint8_t *tight = malloc(cut);
+        assert(tight);
+        memcpy(tight, msg, cut);
+        (void)ue_nas_decode_event(tight, cut, &ev);
+        free(tight);
+    }
+
+    /* A TLV-E whose length runs past the end. */
+    {
+        static const uint8_t e[] = {
+            0x7e, 0x00, 0x42, 0x01, 0x01, 0x5e, 0x01, 0xa1,
+            0x77, 0x00, 0x40, 0xf2, 0x02
+        };
+        assert(ue_nas_decode_event(e, sizeof(e), &ev) == 0);
+        assert(ev.has_t3512 && !ev.has_guti);
+    }
+}
+
 int main(void)
 {
     test_suci_and_identity_response();
     test_simple_uplink_encoders();
     test_pdu_session_establishment_request();
     test_decode_downlink_events();
+    test_accept_tlv_t3512_540s();
+    test_accept_t3502_one_minute();
+    test_accept_pdu_status();
+    test_accept_tai_list_contains();
+    test_tai_list_partial_list_types();
+    test_accept_unknown_ie_skipped();
+    test_accept_eplmn_count();
+    test_accept_skips_half_octet_and_tlve();
+    test_accept_truncated_tlv_keeps_earlier_fields();
     return 0;
 }

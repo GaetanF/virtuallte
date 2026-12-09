@@ -109,6 +109,12 @@ struct ue_context {
     /* T3512 periodic registration timer value (seconds) from Reg. Accept. */
     uint32_t t3512_seconds;
 
+    /* 5GS tracking area identity list of the last Registration Accept
+     * (raw §9.11.3.9 value). */
+    bool tai_list_valid;
+    uint8_t tai_list[96];
+    uint8_t tai_list_len;
+
     /*
      * Internal IMS PDU session (SMS over IMS). Not exposed to the MBIM host;
      * IP packets are produced/consumed in userspace by ims_service and routed

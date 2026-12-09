@@ -125,8 +125,7 @@ static void test_accept_decodes(void)
     CHECK(ev.has_t3512 && ev.t3512_seconds == 60);
     CHECK(ev.has_guti && ev.guti_len == sizeof(test_guti) &&
           memcmp(ev.guti, test_guti, sizeof(test_guti)) == 0);
-    /* The product decoder does not read the PDU session status IE: it is
-     * checked by the bytes above only. */
+    CHECK(ev.has_pdu_status && ev.pdu_status == 0x0002);
 }
 
 /* Every optional IE the builder supports, in the order of table 8.2.7.1.1:
@@ -167,6 +166,10 @@ static void test_accept_all_ies_in_table_order(void)
 
     CHECK(ue_nas_decode_event(b, (size_t)n, &ev) == 0);
     CHECK(ev.has_guti && ev.has_t3512 && ev.t3512_seconds == 62);
+    CHECK(ev.has_t3502 && ev.t3502_ms == 12u * 60000u);     /* 0x2C: unit 001, 12 */
+    CHECK(ev.has_tai_list && ev.tai_list_len == sizeof(tai) &&
+          memcmp(ev.tai_list, tai, sizeof(tai)) == 0);
+    CHECK(ev.has_pdu_status && ev.pdu_status == 0x8022);
 
     /* No optional IE: the registration result alone. */
     memset(&a, 0, sizeof(a));
@@ -183,15 +186,11 @@ static void test_accept_all_ies_in_table_order(void)
 }
 
 /*
- * The product decoder finds T3512 by scanning for the bytes 5e 01 from
- * octet 5 on, not by walking the IEs of table 8.2.7.1.1. A 5G-GUTI whose
- * 5G-TMSI holds those bytes is a correct encoding (§9.11.3.4), yet the
- * decoder reports a T3512 the message does not carry. Observed behaviour,
- * pinned here; the builder's bytes are right. Asserts the current, wrong
- * reading; once the decoder walks the IEs of table 8.2.7.1.1 this fails
- * and is inverted to !ev.has_t3512.
+ * The IEs of table 8.2.7.1.1 are walked one by one: a 5G-GUTI whose 5G-TMSI
+ * holds the bytes 5e 01 a2 (§9.11.3.4) is read as a GUTI, and the message
+ * carries no T3512 value IE, so none is reported.
  */
-static void repro_decoder_reads_t3512_inside_guti(void)
+static void test_decoder_ignores_t3512_bytes_inside_guti(void)
 {
     static const uint8_t guti[11] = {
         0xf2, 0x02, 0xf8, 0x10, 0x01, 0x00, 0x40, 0x5e, 0x01, 0xa2, 0x00
@@ -209,8 +208,9 @@ static void repro_decoder_reads_t3512_inside_guti(void)
                 0x7e, 0x00, 0x42, 0x01, 0x01, 0x77, 0x00, 0x0b,
                 0xf2, 0x02, 0xf8, 0x10, 0x01, 0x00, 0x40, 0x5e, 0x01, 0xa2, 0x00);
     CHECK(ue_nas_decode_event(b, (size_t)n, &ev) == 0);
-    CHECK(ev.has_guti);
-    CHECK(ev.has_t3512 && ev.t3512_seconds == 120);   /* misread: no T3512 IE */
+    CHECK(ev.has_guti && ev.guti_len == sizeof(guti) &&
+          memcmp(ev.guti, guti, sizeof(guti)) == 0);
+    CHECK(!ev.has_t3512 && !ev.has_t3512_raw);
 }
 
 /* REGISTRATION REJECT, table 8.2.9.1.1: cause V, then T3346 5f and T3502 16,
@@ -470,7 +470,7 @@ int main(void)
 {
     test_accept_decodes();
     test_accept_all_ies_in_table_order();
-    repro_decoder_reads_t3512_inside_guti();
+    test_decoder_ignores_t3512_bytes_inside_guti();
     test_reject_bytes();
     test_service_accept_reject_bytes();
     test_deregistration_request_nw_bytes();

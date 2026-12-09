@@ -105,6 +105,22 @@ struct ue_nas_event {
     size_t guti_len;             /* length of guti[] */
     bool has_t3512;              /* T3512 periodic timer present (Reg. Accept) */
     uint32_t t3512_seconds;      /* T3512 value in seconds (0 = deactivated) */
+    bool has_t3512_raw;          /* T3512 value IE present (Reg. Accept) */
+    uint8_t t3512_gprs3;         /* its raw octet, see ue_nas_gprs_timer3_ms */
+    bool has_tai_list;           /* TAI list present (Reg. Accept) */
+    uint8_t tai_list[96];        /* raw §9.11.3.9 value, first 96 octets */
+    uint8_t tai_list_len;
+    bool has_t3502;              /* T3502 value present (Reg. Accept) */
+    uint32_t t3502_ms;           /* GPRS timer 2; UINT32_MAX = deactivated */
+    bool has_pdu_status;         /* PDU session status present (Reg. Accept) */
+    uint16_t pdu_status;         /* bit n = PSI n (§9.11.3.44), PSI 0 spare */
+    bool has_eplmn;              /* equivalent PLMNs present (Reg. Accept) */
+    uint8_t eplmn_count;
+    /* T3346 is not an IE of the Registration Accept (table 8.2.7.1.1): it
+     * comes with a Registration Reject, a Service Reject or a Deregistration
+     * Request. */
+    bool has_t3346;
+    uint32_t t3346_ms;           /* GPRS timer 2; UINT32_MAX = deactivated */
 
     /* SM fields (PDU Session Accept/Reject/Release) */
     uint8_t psi;                 /* PDU Session Identity (0-15) */
@@ -172,6 +188,29 @@ struct ue_nas_event {
  */
 int ue_nas_decode_event(const uint8_t *pdu, size_t len,
                         struct ue_nas_event *event);
+
+/*
+ * GPRS timer 2 octet (§9.11.2.4, TS 24.008 10.5.7.4): unit in bits 8-6
+ * (000 2 s, 001 1 min, 010 6 min, 111 deactivated; other units are 1 min),
+ * value in bits 5-1. Returns UINT32_MAX when deactivated.
+ */
+uint32_t ue_nas_gprs_timer2_ms(uint8_t v);
+
+/*
+ * GPRS timer 3 octet (§9.11.2.5, TS 24.008 table 10.5.163a): unit in bits
+ * 8-6 (000 10 min, 001 1 h, 010 10 h, 011 2 s, 100 30 s, 101 1 min,
+ * 110 320 h, 111 deactivated), value in bits 5-1. Returns UINT32_MAX when
+ * deactivated; a duration beyond 32 bits saturates at UINT32_MAX - 1.
+ */
+uint32_t ue_nas_gprs_timer3_ms(uint8_t v);
+
+/*
+ * True when the TAI (plmn[3] in the octet order of §9.11.3.9, 24-bit tac) is
+ * in the 5GS tracking area identity list value of §9.11.3.9. Only the first
+ * 16 TAIs count, and a partial list that does not fit in len is not read.
+ */
+bool ue_nas_tai_list_contains(const uint8_t *list, size_t len,
+                              const uint8_t plmn[3], uint32_t tac);
 
 /*
  * Decode an SM message from DL_NAS_TRANSPORT payload container.

@@ -18,10 +18,7 @@
 
 #include "../common/log.h"
 
-/*
- * Decode a GPRS Timer 3 value octet (TS 24.008 §10.5.7.4a) to seconds.
- * Returns 0 for the "deactivated" unit.
- */
+/* Seconds of a GPRS timer 3 octet; 0 for the "deactivated" unit. */
 static uint32_t gprs_timer3_seconds(uint8_t v)
 {
     uint32_t value = v & 0x1F;
@@ -37,22 +34,189 @@ static uint32_t gprs_timer3_seconds(uint8_t v)
     }
 }
 
-/*
- * Best-effort extraction of the T3512 value (GPRS Timer 3, IEI 0x5E, TLV with
- * length 1) from a Registration Accept. A full per-IEI NAS walk is not
- * implemented; we scan for the "0x5E 0x01 <octet>" signature after the
- * registration result. Bounds-checked, so a false match is harmless.
- */
-static bool parse_t3512(const uint8_t *pdu, size_t len, uint32_t *out_seconds)
+uint32_t ue_nas_gprs_timer3_ms(uint8_t v)
 {
-    size_t i;
-    for (i = 5; i + 2 < len; i++) {
-        if (pdu[i] == 0x5E && pdu[i + 1] == 0x01) {
-            *out_seconds = gprs_timer3_seconds(pdu[i + 2]);
-            return true;
+    uint64_t ms;
+
+    if (((v >> 5) & 0x07) == 7)
+        return UINT32_MAX;
+    ms = (uint64_t)gprs_timer3_seconds(v) * 1000u;
+    return ms >= UINT32_MAX ? UINT32_MAX - 1 : (uint32_t)ms;
+}
+
+uint32_t ue_nas_gprs_timer2_ms(uint8_t v)
+{
+    uint32_t value = v & 0x1F;
+
+    switch ((v >> 5) & 0x07) {
+    case 0: return value * 2000u;           /* x 2 seconds */
+    case 2: return value * 360000u;         /* x 1 decihour */
+    case 7: return UINT32_MAX;              /* deactivated */
+    default: return value * 60000u;         /* x 1 minute */
+    }
+}
+
+bool ue_nas_tai_list_contains(const uint8_t *list, size_t len,
+                              const uint8_t plmn[3], uint32_t tac)
+{
+    size_t pos = 0;
+    unsigned seen = 0;
+
+    if (!list || !plmn)
+        return false;
+
+    while (pos < len && seen < 16) {
+        uint8_t hdr = list[pos];
+        unsigned type = (hdr >> 5) & 0x03;
+        unsigned n = (unsigned)(hdr & 0x1F) + 1;     /* unused values mean 16 */
+        unsigned take, j;
+        size_t need;
+
+        if (n > 16)
+            n = 16;
+        take = n < 16 - seen ? n : 16 - seen;
+
+        if (type == 0) {                 /* one PLMN, TACs listed one by one */
+            need = 1 + 3 + 3 * (size_t)n;
+            if (pos + need > len)
+                return false;
+            if (memcmp(list + pos + 1, plmn, 3) == 0) {
+                for (j = 0; j < take; j++) {
+                    const uint8_t *t = list + pos + 4 + 3 * j;
+                    if ((((uint32_t)t[0] << 16) | ((uint32_t)t[1] << 8) | t[2]) == tac)
+                        return true;
+                }
+            }
+        } else if (type == 1) {          /* one PLMN, n consecutive TACs */
+            need = 1 + 3 + 3;
+            if (pos + need > len)
+                return false;
+            if (memcmp(list + pos + 1, plmn, 3) == 0) {
+                uint32_t first = ((uint32_t)list[pos + 4] << 16) |
+                                 ((uint32_t)list[pos + 5] << 8) | list[pos + 6];
+                if (tac >= first && tac - first < take)
+                    return true;
+            }
+        } else if (type == 2) {          /* n full TAIs */
+            need = 1 + 6 * (size_t)n;
+            if (pos + need > len)
+                return false;
+            for (j = 0; j < take; j++) {
+                const uint8_t *t = list + pos + 1 + 6 * j;
+                if (memcmp(t, plmn, 3) == 0 &&
+                    ((((uint32_t)t[3] << 16) | ((uint32_t)t[4] << 8) | t[5]) == tac))
+                    return true;
+            }
+        } else {
+            return false;                /* reserved type of list */
         }
+        seen += take;
+        pos += need;
     }
     return false;
+}
+
+/*
+ * Walk the optional IEs of a Registration Accept (TS 24.501 table 8.2.7.1.1),
+ * starting after the 5GS registration result. Each IE is stepped over by its
+ * own format: IEIs 0x80..0xFF are type 1 (one octet), the IEIs the table
+ * lists as TLV-E carry a two-octet length, every other IEI is TLV. A length
+ * that runs past the message ends the walk and keeps what was decoded.
+ */
+static bool accept_iei_is_tlve(uint8_t iei)
+{
+    switch (iei) {
+    case 0x77: case 0x79: case 0x7A: case 0x73: case 0x78: case 0x76:
+    case 0x75: case 0x74: case 0x7B: case 0x70: case 0x71: case 0x7C:
+    case 0x7D: case 0x72:
+        return true;
+    default:
+        return false;
+    }
+}
+
+static void walk_registration_accept(const uint8_t *pdu, size_t len,
+                                     size_t pos, struct ue_nas_event *event)
+{
+    while (pos < len) {
+        uint8_t iei = pdu[pos];
+        const uint8_t *v;
+        size_t vlen;
+
+        if (iei >= 0x80) {               /* type 1: IEI and value in one octet */
+            pos++;
+            continue;
+        }
+        if (accept_iei_is_tlve(iei)) {
+            if (pos + 3 > len)
+                return;
+            vlen = ((size_t)pdu[pos + 1] << 8) | pdu[pos + 2];
+            v = pdu + pos + 3;
+            pos += 3;
+        } else {
+            if (pos + 2 > len)
+                return;
+            vlen = pdu[pos + 1];
+            v = pdu + pos + 2;
+            pos += 2;
+        }
+        if (vlen > len - pos)
+            return;
+        pos += vlen;
+
+        switch (iei) {
+        case 0x77:                       /* 5G-GUTI */
+            /* Identity type is the low 3 bits of the first value octet;
+             * 5G-GUTI = type 2. */
+            if (vlen > 0 && vlen <= sizeof(event->guti) && (v[0] & 0x07) == 0x02) {
+                memcpy(event->guti, v, vlen);
+                event->guti_len = vlen;
+                event->has_guti = true;
+                LOG_DBG(NAS, "Registration Accept: 5G-GUTI present (%u bytes)",
+                        (unsigned)vlen);
+            }
+            break;
+        case 0x4A:                       /* equivalent PLMNs, 3 octets each */
+            if (vlen >= 3) {
+                event->has_eplmn = true;
+                event->eplmn_count = (uint8_t)(vlen / 3);
+            }
+            break;
+        case 0x54:                       /* TAI list */
+            if (vlen > 0) {
+                size_t keep = vlen < sizeof(event->tai_list) ?
+                              vlen : sizeof(event->tai_list);
+                memcpy(event->tai_list, v, keep);
+                event->tai_list_len = (uint8_t)keep;
+                event->has_tai_list = true;
+            }
+            break;
+        case 0x50:                       /* PDU session status; PSI(0) is spare */
+            if (vlen >= 2) {
+                event->pdu_status = (uint16_t)(((uint16_t)v[1] << 8) | (v[0] & 0xFE));
+                event->has_pdu_status = true;
+            }
+            break;
+        case 0x5E:                       /* T3512 value, GPRS timer 3 */
+            if (vlen == 1) {
+                event->t3512_gprs3 = v[0];
+                event->has_t3512_raw = true;
+                event->t3512_seconds = gprs_timer3_seconds(v[0]);
+                event->has_t3512 = true;
+                LOG_DBG(NAS, "Registration Accept: T3512 = %u s",
+                        event->t3512_seconds);
+            }
+            break;
+        case 0x16:                       /* T3502 value, GPRS timer 2 */
+            if (vlen == 1) {
+                event->t3502_ms = ue_nas_gprs_timer2_ms(v[0]);
+                event->has_t3502 = true;
+            }
+            break;
+        default:                         /* not read; skipped by its length */
+            break;
+        }
+    }
 }
 
 /*
@@ -82,48 +246,14 @@ static int decode_mm_message(const uint8_t *pdu, size_t len,
         /*
          * Registration Accept (TS 24.501 §8.2.7):
          *   [3]   5GS registration result (mandatory, LV: len + value)
-         *   then optional IEs. Per RegistrationAccept::onBuild, only the
-         *   half-octet IEs 0x9/0xA/0xB may appear before the 5G-GUTI
-         *   (5GS mobile identity, IEI=0x77, TLV-E = IEI + 2-byte len + value).
+         *   then the optional IEs of table 8.2.7.1.1, walked one by one.
          *
-         * We extract the 5G-GUTI so the UE can (a) acknowledge it with a
+         * The 5G-GUTI is extracted so the UE can (a) acknowledge it with a
          * REGISTRATION COMPLETE and (b) replay it as the mobile identity in
          * later registrations.
          */
-        if (len >= 5) {
-            size_t pos = (size_t)4 + pdu[3];   /* skip 5GS registration result LV */
-
-            /* Skip optional half-octet IEs (IEI in high nibble: 0x9/0xA/0xB). */
-            while (pos < len) {
-                uint8_t hi = (pdu[pos] >> 4) & 0x0F;
-                if (hi == 0x9 || hi == 0xA || hi == 0xB) {
-                    pos++;
-                    continue;
-                }
-                break;
-            }
-
-            if (pos + 3 <= len && pdu[pos] == 0x77) {
-                uint16_t glen = ((uint16_t)pdu[pos + 1] << 8) | pdu[pos + 2];
-                /* Identity type lives in the low 3 bits of the first value
-                 * octet; 5G-GUTI = type 2 (UERANSIM encodes 0xf2). */
-                if (glen > 0 && glen <= sizeof(event->guti) &&
-                    pos + 3 + glen <= len &&
-                    (pdu[pos + 3] & 0x07) == 0x02) {
-                    memcpy(event->guti, pdu + pos + 3, glen);
-                    event->guti_len = glen;
-                    event->has_guti = true;
-                    LOG_DBG(NAS, "Registration Accept: 5G-GUTI present (%u bytes)",
-                            (unsigned)glen);
-                }
-            }
-
-            if (parse_t3512(pdu, len, &event->t3512_seconds)) {
-                event->has_t3512 = true;
-                LOG_DBG(NAS, "Registration Accept: T3512 = %u s",
-                        event->t3512_seconds);
-            }
-        }
+        if (len >= 5 && (size_t)4 + pdu[3] <= len)
+            walk_registration_accept(pdu, len, (size_t)4 + pdu[3], event);
         return 0;
 
     case NAS_MSG_REGISTRATION_REJECT:

@@ -277,6 +277,8 @@ static void engine_clear_nas_identity_context(struct ue_context *ctx)
     ctx->reg_ngksi = 7;
     ctx->reg_ngksi_valid = false;
     ctx->t3512_seconds = 0;
+    ctx->tai_list_valid = false;
+    ctx->tai_list_len = 0;
     ctx->mm.last_assigned_guti[0] = '\0';
 }
 
@@ -640,6 +642,13 @@ static void engine_process_nas_event(struct ue_context *ctx,
 
         if (event->has_t3512)
             ctx->t3512_seconds = event->t3512_seconds;
+
+        if (event->has_tai_list && event->tai_list_len > 0 &&
+            event->tai_list_len <= sizeof(ctx->tai_list)) {
+            memcpy(ctx->tai_list, event->tai_list, event->tai_list_len);
+            ctx->tai_list_len = event->tai_list_len;
+            ctx->tai_list_valid = true;
+        }
         break;
 
     case UE_NAS_EVENT_REGISTRATION_REJECT: {
