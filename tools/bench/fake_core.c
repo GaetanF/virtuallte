@@ -37,8 +37,14 @@
  * Derived from the scripted core of tests/ue_autonomous_integration_test.c.
  *
  * usage: fake_core [-a ADDR] [-p PORT] [-q] [--cmd-fifo PATH]
+ *                  [--ims-expires S] [--stats-file PATH]
  *                                                (default 127.0.0.1:4997)
  * Prints one line per UE milestone (unless -q); runs until SIGINT/SIGTERM.
+ * --ims-expires S is the IMS registration lifetime granted, 1..600000
+ * seconds (default 600000); a short one makes the UE refresh within a
+ * bench window. --stats-file PATH receives, at exit, one JSON object with
+ * the REGISTERs each UE sent (initial, refresh, de-REGISTER) and the
+ * 200s that reached it.
  */
 #include "../../src/common/log.h"
 #include "../../src/ims_service/ims_ip.h"
@@ -47,6 +53,7 @@
 #include "../../src/ue_engine/ue_ran_transport.h"
 #include "../../src/ue_engine/ue_rls.h"
 #include "../../src/ue_engine/ue_rrc.h"
+#include "fake_core_sip.h"
 
 #include <arpa/inet.h>
 #include <ctype.h>
@@ -63,6 +70,7 @@
 #include <strings.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 #define MAX_UES 1024
@@ -90,6 +98,7 @@ struct ue {
     bool setup, setup_complete, auth, security;
     uint8_t ims_ip[4];
     bool ims_registered;
+    struct fc_sip_stats sip;    /* kept across an RRC setup */
     uint64_t last_seen;
     /* Kept across an RRC setup: */
     bool forgotten;     /* its keys and GUTI were dropped (`forget`) */
@@ -107,6 +116,8 @@ static struct ue g_ues[MAX_UES];
 static unsigned g_next_idx;
 static int g_fd = -1;
 static bool g_quiet;
+static uint32_t g_ims_expires = FC_SIP_DEFAULT_EXPIRES;
+static const char *g_stats_path;
 static volatile sig_atomic_t g_stop;
 static int g_wake[2] = { -1, -1 };  /* signal handler -> poll */
 
@@ -134,6 +145,14 @@ static void on_signal(int sig)
     if (g_wake[1] >= 0)
         (void)!write(g_wake[1], "x", 1);
     errno = saved;
+}
+
+static uint64_t mono_ms(void)
+{
+    struct timespec ts;
+
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
 }
 
 static void note(const struct ue *u, const char *what)
@@ -173,7 +192,7 @@ static struct ue *ue_for(const struct sockaddr_in *a)
     return free_slot;
 }
 
-static void send_pdu(struct ue *u, enum ue_rls_pdu_type type, uint32_t payload,
+static bool send_pdu(struct ue *u, enum ue_rls_pdu_type type, uint32_t payload,
                      const uint8_t *pdu, size_t len)
 {
     uint8_t wire[4096];
@@ -181,9 +200,9 @@ static void send_pdu(struct ue *u, enum ue_rls_pdu_type type, uint32_t payload,
                                            sizeof(wire), gnb_sti, type,
                                            ++u->pdu_id, payload, pdu,
                                            (uint32_t)len);
-    if (n > 0)
-        (void)sendto(g_fd, wire, (size_t)n, 0,
-                     (const struct sockaddr *)&u->addr, sizeof(u->addr));
+    return n > 0 &&
+           sendto(g_fd, wire, (size_t)n, 0, (const struct sockaddr *)&u->addr,
+                  sizeof(u->addr)) == n;
 }
 
 /* DLInformationTransfer carrying one NAS PDU (< 128 bytes); nothing while
@@ -409,122 +428,31 @@ static void ul_transport_dnn(const uint8_t *p, size_t len, char *out,
     }
 }
 
-/* Copy the header line `name:` (compact form `c:` too) of a SIP message. */
-static size_t copy_header(const char *msg, const char *name, char compact,
-                          char *out, size_t cap)
-{
-    size_t nl = strlen(name);
-    const char *p = msg;
-
-    while (p && *p) {
-        const char *eol = strstr(p, "\r\n");
-        size_t len = eol ? (size_t)(eol - p) : strlen(p);
-
-        if (len == 0)
-            break;
-        if ((len > nl && !strncasecmp(p, name, nl) && p[nl] == ':') ||
-            (compact && len > 1 && (p[0] == compact || p[0] == (compact ^ 0x20)) &&
-             p[1] == ':')) {
-            if (len + 2 >= cap)
-                return 0;
-            memcpy(out, p, len);
-            memcpy(out + len, "\r\n", 3);
-            return len + 2;
-        }
-        p = eol ? eol + 2 : NULL;
-    }
-    return 0;
-}
-
-/* Append to a bounded buffer; false (and nothing appended) if it does not
- * fit. */
-static bool append(char *buf, size_t cap, size_t *n, const char *fmt, ...)
-    __attribute__((format(printf, 4, 5)));
-static bool append(char *buf, size_t cap, size_t *n, const char *fmt, ...)
-{
-    va_list ap;
-    int w;
-
-    if (*n >= cap)
-        return false;
-    va_start(ap, fmt);
-    w = vsnprintf(buf + *n, cap - *n, fmt, ap);
-    va_end(ap);
-    if (w < 0 || (size_t)w >= cap - *n) {
-        buf[*n] = '\0';
-        return false;
-    }
-    *n += (size_t)w;
-    return true;
-}
-
-/* A de-REGISTER: expires=0 on the Contact, or an Expires header of 0. */
-static bool is_deregister(const char *req)
-{
-    char h[1024];
-
-    if (copy_header(req, "Contact", 'm', h, sizeof(h))) {
-        const char *e = strstr(h, "expires=0");
-        if (e && (e[9] < '0' || e[9] > '9'))
-            return true;
-    }
-    return copy_header(req, "Expires", 0, h, sizeof(h)) &&
-           strtoul(h + strlen("Expires:"), NULL, 10) == 0;
-}
-
-/* Answer a SIP REGISTER with 200 OK (no challenge, long expiry). */
+/* Answer a SIP REGISTER with 200 OK (no challenge). */
 static void sip_rx(struct ue *u, uint32_t psi, const uint8_t *ip, size_t len)
 {
     struct ims_udp_packet pkt;
-    char req[4096], rsp[4096], hdr[1024], to[1024];
+    char rsp[4096];
     uint8_t out[4200];
-    size_t n = 0;
+    size_t n;
     int olen;
 
-    if (ims_ip_parse_udp_ipv4(ip, len, &pkt) != 0 || pkt.dst_port != 5060 ||
-        pkt.payload_len >= sizeof(req))
+    if (ims_ip_parse_udp_ipv4(ip, len, &pkt) != 0 || pkt.dst_port != 5060)
         return;
-    memcpy(req, pkt.payload, pkt.payload_len);
-    req[pkt.payload_len] = '\0';
-    if (strncmp(req, "REGISTER ", 9) != 0)
-        return;
-
-    if (!append(rsp, sizeof(rsp), &n, "SIP/2.0 200 OK\r\n"))
-        return;
-    for (const char *const *h = (const char *const[]){ "Via", "From", "Call-ID",
-                                                       "CSeq", NULL };
-         *h; h++) {
-        char compact = !strcmp(*h, "Via") ? 'v' : !strcmp(*h, "From") ? 'f'
-                     : !strcmp(*h, "Call-ID") ? 'i' : 0;
-        if (copy_header(req, *h, compact, hdr, sizeof(hdr)) &&
-            !append(rsp, sizeof(rsp), &n, "%s", hdr))
-            return;
+    n = fc_sip_registrar_rx(&u->sip, g_ims_expires, u->idx,
+                            (const char *)pkt.payload, pkt.payload_len,
+                            mono_ms(), rsp, sizeof(rsp));
+    if (u->sip.last_binding) {
+        u->ims_registered = !u->sip.last_dereg;
+        note(u, u->sip.last_dereg ? "IMS de-registered" : "IMS registered");
     }
-    if (copy_header(req, "To", 't', to, sizeof(to))) {
-        to[strlen(to) - 2] = '\0';
-        if (!append(rsp, sizeof(rsp), &n, "%s;tag=bench%u\r\n", to, u->idx))
-            return;
-    }
-    if (copy_header(req, "Contact", 'm', hdr, sizeof(hdr))) {
-        bool dereg = is_deregister(req);
-        char *semi;
-
-        hdr[strlen(hdr) - 2] = '\0';
-        /* Replace the Contact's own expires parameter, if any. */
-        if ((semi = strstr(hdr, ";expires=")) != NULL)
-            *semi = '\0';
-        if (!append(rsp, sizeof(rsp), &n, "%s;expires=%u\r\n", hdr,
-                    dereg ? 0u : 600000u))
-            return;
-        u->ims_registered = !dereg;
-        note(u, dereg ? "IMS de-registered" : "IMS registered");
-    }
-    if (!append(rsp, sizeof(rsp), &n, "Content-Length: 0\r\n\r\n"))
+    if (n == 0)
         return;
     olen = ims_ip_build_udp_ipv4(out, sizeof(out), pkt.dst_ip, pkt.src_ip,
                                  5060, pkt.src_port, (const uint8_t *)rsp, n);
-    if (olen > 0)
-        send_pdu(u, UE_RLS_PDU_TYPE_DATA, psi, out, (size_t)olen);
+    if (olen > 0 &&
+        send_pdu(u, UE_RLS_PDU_TYPE_DATA, psi, out, (size_t)olen))
+        fc_sip_ok_sent(&u->sip);
 }
 
 static void serve(const uint8_t *wire, size_t n, const struct sockaddr_in *from)
@@ -567,8 +495,10 @@ static void serve(const uint8_t *wire, size_t n, const struct sockaddr_in *from)
         struct sockaddr_in a = u->addr;
         unsigned idx = u->idx, ip_gen = u->ip_gen;
         bool forgotten = u->forgotten;
+        struct fc_sip_stats sip = u->sip;
 
         memset(u, 0, sizeof(*u));
+        u->sip = sip;
         u->used = true;
         u->addr = a;
         u->idx = idx;
@@ -938,10 +868,59 @@ static int cmd_open(const char *path)
     return 0;
 }
 
+/* The per-UE SIP counters as one JSON object, written to PATH.tmp and
+ * renamed over PATH (mode 0644: counters only, no secret). */
+static int stats_write(const char *path)
+{
+    char tmp[4096];
+    FILE *f;
+    int fd, first = 1;
+
+    if (snprintf(tmp, sizeof(tmp), "%s.tmp", path) >= (int)sizeof(tmp))
+        return -1;
+    fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    if (fd < 0)
+        return -1;
+    (void)fchmod(fd, 0644);
+    f = fdopen(fd, "w");
+    if (!f) {
+        close(fd);
+        return -1;
+    }
+    fprintf(f, "{\"ims_expires\":%u,\"ues\":[", (unsigned)g_ims_expires);
+    for (int i = 0; i < MAX_UES; i++) {
+        const struct ue *u = &g_ues[i];
+        char label[48];
+
+        if (!u->used)
+            continue;
+        if (u->sip.user[0])
+            snprintf(label, sizeof(label), "%s", u->sip.user);
+        else
+            snprintf(label, sizeof(label), "ue%u", u->idx);
+        fputs(first ? "" : ",", f);
+        first = 0;
+        fc_sip_stats_write(f, label, &u->sip);
+    }
+    fputs("]}\n", f);
+    if (fflush(f) != 0 || ferror(f)) {
+        fclose(f);
+        unlink(tmp);
+        return -1;
+    }
+    if (fclose(f) != 0 || rename(tmp, path) != 0) {
+        unlink(tmp);
+        return -1;
+    }
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     static const struct option longopts[] = {
         { "cmd-fifo", required_argument, NULL, 'c' },
+        { "ims-expires", required_argument, NULL, 'e' },
+        { "stats-file", required_argument, NULL, 's' },
         { NULL, 0, NULL, 0 },
     };
     const char *addr = "127.0.0.1", *fifo = NULL;
@@ -958,9 +937,20 @@ int main(int argc, char **argv)
             g_quiet = true;
         else if (opt == 'c')
             fifo = optarg;
+        else if (opt == 'e') {
+            unsigned long v;
+
+            if (!parse_uint(optarg, FC_SIP_DEFAULT_EXPIRES, &v) || v < 1) {
+                fprintf(stderr, "fake_core: --ims-expires: 1..600000\n");
+                return 2;
+            }
+            g_ims_expires = (uint32_t)v;
+        } else if (opt == 's')
+            g_stats_path = optarg;
         else {
             fprintf(stderr,
-                    "usage: %s [-a ADDR] [-p PORT] [-q] [--cmd-fifo PATH]\n",
+                    "usage: %s [-a ADDR] [-p PORT] [-q] [--cmd-fifo PATH]"
+                    " [--ims-expires S] [--stats-file PATH]\n",
                     argv[0]);
             return 2;
         }
@@ -1032,6 +1022,10 @@ int main(int argc, char **argv)
         close(g_cmd_fd);
         if (g_cmd_made)
             unlink(g_cmd_path);
+    }
+    if (g_stats_path && stats_write(g_stats_path) < 0) {
+        perror("fake_core: --stats-file");
+        return 1;
     }
     return 0;
 }
