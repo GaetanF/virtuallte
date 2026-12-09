@@ -196,9 +196,6 @@ size_t fc_sip_registrar_rx(struct fc_sip_stats *st, uint32_t granted_expires,
             return 0;
         st->last_binding = 1;
     }
-    if (granted_expires != FC_SIP_DEFAULT_EXPIRES &&
-        !append(out, cap, &n, "Expires: %u\r\n", dereg ? 0u : granted_expires))
-        return 0;
     if (!append(out, cap, &n, "Content-Length: 0\r\n\r\n"))
         return 0;
     return n;

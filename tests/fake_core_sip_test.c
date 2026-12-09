@@ -71,7 +71,7 @@ static void test_configured_expires_in_200(void)
     CHECK(n > 0);
     out[n] = '\0';
     CHECK(strstr(out, ">;expires=120\r\n") != NULL);
-    CHECK(strstr(out, "\r\nExpires: 120\r\n") != NULL);
+    CHECK(strstr(out, "xpires:") == NULL);
     CHECK(strstr(out, "600000") == NULL);
 }
 
@@ -99,7 +99,7 @@ static void test_classify_initial_refresh_dereg(void)
     CHECK(strcmp(st.user, "001010000000001") == 0);
     out[rx(&st, 120, req, 261, out, sizeof(out))] = '\0';
     CHECK(strstr(out, ";expires=0\r\n") != NULL);
-    CHECK(strstr(out, "\r\nExpires: 0\r\n") != NULL);
+    CHECK(strstr(out, "xpires:") == NULL);
 }
 
 static void test_ok_counted_only_when_sent(void)

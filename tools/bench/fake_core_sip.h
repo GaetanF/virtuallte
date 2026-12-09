@@ -30,9 +30,8 @@ struct fc_sip_stats {
 };
 
 /* The reply to one SIP request (0 when it is not a REGISTER or does not
- * fit). The granted lifetime goes in the Contact expires parameter; the
- * answer to the UE number `ue_idx` is tagged with it. A lifetime other
- * than the historical 600000 s is also stated in an Expires header. */
+ * fit). The granted lifetime goes in the Contact expires parameter only;
+ * the answer to the UE number `ue_idx` is tagged with it. */
 size_t fc_sip_registrar_rx(struct fc_sip_stats *st, uint32_t granted_expires,
                            unsigned ue_idx, const char *msg, size_t len,
                            uint64_t now_ms, char *out, size_t cap);
