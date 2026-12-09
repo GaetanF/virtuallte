@@ -122,6 +122,15 @@ struct ue_mm_ctx {
     /* #3, #6 or #7: the USIM is invalid for 5GS services until the radio
      * is switched off or the SIM removed; no registration starts. */
     bool usim_invalid_5gs;
+    /* The serving PLMN is in the forbidden PLMN list, as the engine keeps
+     * it (ue_mm_set_plmn_forbidden). Outside REGISTERED no registration is
+     * recorded or started on it (§5.3.13A, 24501.txt:3231). */
+    bool plmn_forbidden;
+    /* A registration refused on the forbidden PLMN was reported at INFO in
+     * this forbidden episode; later refusals, of any kind (initial,
+     * mobility, periodic, held), go to DEBUG. Cleared when the PLMN is no
+     * longer forbidden. */
+    bool forbidden_refusal_noted;
 };
 
 void ue_mm_init(struct ue_mm_ctx *mm, bool radio_on, bool sim_present);
@@ -131,6 +140,16 @@ void ue_mm_on_sim(struct ue_mm_ctx *mm, bool sim_ready);
 void ue_mm_set_profile(struct ue_mm_ctx *mm,
                        const char *imsi,
                        uint8_t mnc_length);
+/*
+ * Whether the serving PLMN is in the forbidden PLMN list. While it is and
+ * MM is not REGISTERED, every registration request (initial, mobility,
+ * periodic) is refused before it changes anything, and a registration held
+ * by a timer does not start: MM stays as it is, no register_requested is
+ * recorded. A REGISTERED UE keeps its registration and its updates.
+ */
+void ue_mm_set_plmn_forbidden(struct ue_mm_ctx *mm, bool forbidden);
+/* True while a registration would be refused on the forbidden PLMN. */
+bool ue_mm_registration_barred(const struct ue_mm_ctx *mm);
 void ue_mm_request_register(struct ue_mm_ctx *mm);
 void ue_mm_request_mobility_update(struct ue_mm_ctx *mm);
 void ue_mm_request_periodic_update(struct ue_mm_ctx *mm);

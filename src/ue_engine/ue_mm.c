@@ -19,7 +19,49 @@ static void mm_enter_deregistered(struct ue_mm_ctx *mm,
 static unsigned mm_registration_failed(struct ue_mm_ctx *mm, uint64_t now_ms,
                                        const struct ue_mm_env *env);
 
-static void mm_start_registration_procedure(struct ue_mm_ctx *mm);
+static bool mm_start_registration_procedure(struct ue_mm_ctx *mm);
+
+/*
+ * The one place that decides whether a registration may begin on the
+ * serving PLMN: every request (ue_mm_request_register, _mobility_update,
+ * _periodic_update, through mm_request_registration) asks it before it
+ * records anything, and every start (mm_start_registration_procedure)
+ * asks it again, so a registration held by T3511, T3502, T3346 or T3540
+ * does not start on their expiry either.
+ *
+ * On a forbidden PLMN, outside REGISTERED, the answer is no
+ * (§5.3.13A; 24501.txt:3231, the UE in DEREGISTERED.LIMITED-SERVICE):
+ * nothing changes, the refusal is reported at INFO once per forbidden
+ * episode, at DEBUG after. A REGISTERED UE keeps its registration and
+ * its updates.
+ */
+bool ue_mm_registration_barred(const struct ue_mm_ctx *mm)
+{
+    return mm && mm->plmn_forbidden && mm->state != UE_MM_REGISTERED_HOME;
+}
+
+static bool mm_forbidden_plmn_refuses(struct ue_mm_ctx *mm, const char *what)
+{
+    if (!ue_mm_registration_barred(mm))
+        return false;
+    if (!mm->forbidden_refusal_noted) {
+        mm->forbidden_refusal_noted = true;
+        LOG_INF(MM, "%s refused: the serving PLMN is forbidden (radio "
+                "off/on erases the list)", what);
+    } else {
+        LOG_DBG(MM, "%s refused: the serving PLMN is forbidden", what);
+    }
+    return true;
+}
+
+void ue_mm_set_plmn_forbidden(struct ue_mm_ctx *mm, bool forbidden)
+{
+    if (!mm)
+        return;
+    mm->plmn_forbidden = forbidden;
+    if (!forbidden)
+        mm->forbidden_refusal_noted = false;   /* the episode is over */
+}
 
 /*
  * A registration update (mobility, periodic) runs while 5GMM stays
@@ -52,7 +94,7 @@ static void mm_invoke_pending_registration(struct ue_mm_ctx *mm)
         return;
     }
 
-    mm_start_registration_procedure(mm);
+    (void)mm_start_registration_procedure(mm);
 }
 
 /*
@@ -298,8 +340,10 @@ static void mm_enter_deregistered(struct ue_mm_ctx *mm,
     mm_stop_t3512(mm);
 }
 
-static void mm_start_registration_procedure(struct ue_mm_ctx *mm)
+static bool mm_start_registration_procedure(struct ue_mm_ctx *mm)
 {
+    if (mm_forbidden_plmn_refuses(mm, "registration start"))
+        return false;
     ue_nas_timer_stop(&mm->timers.t3510);
     mm->registration_attempt_id++;
     /* An update leaves the state, and the sessions under it, alone. */
@@ -313,6 +357,7 @@ static void mm_start_registration_procedure(struct ue_mm_ctx *mm)
     LOG_INF(MM, "registration procedure started attempt=%d state=%s",
             mm->registration_attempt_id,
             mm->state == UE_MM_REGISTERED_HOME ? "REGISTERED" : "SEARCHING");
+    return true;
 }
 
 static void mm_set_pending_initial_registration(struct ue_mm_ctx *mm)
@@ -438,7 +483,8 @@ static unsigned mm_restart_if_required(struct ue_mm_ctx *mm)
         return UE_MM_ACT_NONE;
     if (mm->state != UE_MM_DEREGISTERED && mm->state != UE_MM_REGISTERED_HOME)
         return UE_MM_ACT_NONE;
-    mm_start_registration_procedure(mm);
+    if (!mm_start_registration_procedure(mm))
+        return UE_MM_ACT_NONE;
     return UE_MM_ACT_START_REGISTRATION;
 }
 
@@ -520,6 +566,8 @@ void ue_mm_init(struct ue_mm_ctx *mm, bool radio_on, bool sim_present)
     mm->attempt_counter = 0;
     mm->t3512_pending = false;
     mm->usim_invalid_5gs = false;
+    mm->plmn_forbidden = false;
+    mm->forbidden_refusal_noted = false;
     memset(&mm->timers, 0, sizeof(mm->timers));
     mm->timers.t3502_value_ms = UE_MM_T3502_DEFAULT_MS;
     mm->timers.t3512_value_ms = UE_MM_T3512_DEFAULT_MS;
@@ -695,52 +743,48 @@ static bool mm_t3540_holds(const struct ue_mm_ctx *mm)
     return true;
 }
 
-void ue_mm_request_register(struct ue_mm_ctx *mm)
+/*
+ * Every registration request goes through here, its kind given by the
+ * pending type it sets. A refused one (forbidden PLMN, USIM invalid)
+ * changes nothing; one a running procedure answers changes nothing; under
+ * T3346, T3540, T3511 or T3502 it is recorded for their end; else it
+ * starts.
+ */
+static void mm_request_registration(struct ue_mm_ctx *mm,
+                                    void (*set_pending)(struct ue_mm_ctx *),
+                                    const char *what)
 {
-    if (mm_usim_invalid(mm) || mm_procedure_running(mm))
+    if (mm_forbidden_plmn_refuses(mm, what) || mm_usim_invalid(mm) ||
+        mm_procedure_running(mm))
         return;
     if (ue_nas_timer_running(&mm->timers.t3346)) {
-        mm_set_pending_initial_registration(mm);
+        set_pending(mm);
         (void)mm_t3346_defers(mm);
         return;
     }
     if (mm_t3540_holds(mm) || mm_request_deferred(mm))
         return;
     mm->register_requested = true;
-    mm_set_pending_initial_registration(mm);
+    set_pending(mm);
     mm_invoke_pending_registration(mm);
+}
+
+void ue_mm_request_register(struct ue_mm_ctx *mm)
+{
+    mm_request_registration(mm, mm_set_pending_initial_registration,
+                            "registration request");
 }
 
 void ue_mm_request_mobility_update(struct ue_mm_ctx *mm)
 {
-    if (mm_usim_invalid(mm) || mm_procedure_running(mm))
-        return;
-    if (ue_nas_timer_running(&mm->timers.t3346)) {
-        mm_set_pending_mobility_update(mm);
-        (void)mm_t3346_defers(mm);
-        return;
-    }
-    if (mm_t3540_holds(mm) || mm_request_deferred(mm))
-        return;
-    mm->register_requested = true;
-    mm_set_pending_mobility_update(mm);
-    mm_invoke_pending_registration(mm);
+    mm_request_registration(mm, mm_set_pending_mobility_update,
+                            "mobility update request");
 }
 
 void ue_mm_request_periodic_update(struct ue_mm_ctx *mm)
 {
-    if (mm_usim_invalid(mm) || mm_procedure_running(mm))
-        return;
-    if (ue_nas_timer_running(&mm->timers.t3346)) {
-        mm_set_pending_periodic_update(mm);
-        (void)mm_t3346_defers(mm);
-        return;
-    }
-    if (mm_t3540_holds(mm) || mm_request_deferred(mm))
-        return;
-    mm->register_requested = true;
-    mm_set_pending_periodic_update(mm);
-    mm_invoke_pending_registration(mm);
+    mm_request_registration(mm, mm_set_pending_periodic_update,
+                            "periodic update request");
 }
 
 void ue_mm_on_tai_changed(struct ue_mm_ctx *mm)
@@ -757,7 +801,7 @@ void ue_mm_on_tai_changed(struct ue_mm_ctx *mm)
     mm->update_status = UE_5U2_NOT_UPDATED;
     mm->register_requested = true;
     mm_set_pending_mobility_update(mm);
-    mm_start_registration_procedure(mm);
+    (void)mm_start_registration_procedure(mm);
 }
 
 void ue_mm_on_cell_found(struct ue_mm_ctx *mm)

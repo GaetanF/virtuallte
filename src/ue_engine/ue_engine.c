@@ -455,29 +455,14 @@ static bool engine_serving_plmn_forbidden(const struct ue_context *ctx)
 }
 
 /*
- * No registration is attempted on a forbidden PLMN, for any trigger: the
- * UE not registered, its serving PLMN in the forbidden list. A registered
- * UE keeps its registration.
+ * MM decides alone whether a registration may begin (it refuses every
+ * one on a forbidden PLMN outside REGISTERED); it is told whether the
+ * serving PLMN is forbidden after every change of the list, so a host
+ * request between two ticks finds it current.
  */
-static bool engine_registration_blocked_by_forbidden_plmn(
-    const struct ue_context *ctx)
+static void engine_sync_forbidden_plmn(struct ue_context *ctx)
 {
-    return ctx->mm.state != UE_MM_REGISTERED_HOME &&
-           engine_serving_plmn_forbidden(ctx);
-}
-
-/* A refused host request: told at INFO the first time of a forbidden
- * episode, at DEBUG after. */
-static void engine_log_refused_request(struct ue_context *ctx, const char *what)
-{
-    if (!ctx->forbidden_request_noted) {
-        ctx->forbidden_request_noted = true;
-        LOG_INF(MM, "%s request refused: PLMN %s%s is forbidden (radio "
-                "off/on erases the list)", what, ctx->serving_plmn.mcc,
-                ctx->serving_plmn.mnc);
-    } else {
-        LOG_DBG(MM, "%s request refused: PLMN forbidden", what);
-    }
+    ue_mm_set_plmn_forbidden(&ctx->mm, engine_serving_plmn_forbidden(ctx));
 }
 
 /*
@@ -497,6 +482,7 @@ static void engine_store_forbidden(struct ue_context *ctx, uint8_t cause,
         return;
     if (a.forbid_plmn && engine_serving_plmn_bytes(ctx, plmn)) {
         ue_forbidden_add_plmn(&ctx->forbidden, plmn);
+        engine_sync_forbidden_plmn(ctx);
         LOG_INF(MM, "PLMN %s%s stored in the forbidden PLMN list",
                 ctx->serving_plmn.mcc, ctx->serving_plmn.mnc);
     }
@@ -1661,6 +1647,7 @@ static int engine_real_tick(struct ue_context *ctx, uint64_t now_ms)
 
     /* The periodic erasure of the forbidden tracking areas. */
     ue_forbidden_tick(&ctx->forbidden, now_ms);
+    engine_sync_forbidden_plmn(ctx);
 
     LOG_TRC(ENGINE, "engine_real_tick now_ms=%lu", (unsigned long)now_ms);
 
@@ -1872,8 +1859,7 @@ static int engine_real_tick(struct ue_context *ctx, uint64_t now_ms)
     /* 5. If MM searching and RAN transport found a cell */
     if (ctx->mm.state == UE_MM_SEARCHING &&
         ue_ran_transport_is_connected(&ctx->ran) &&
-        !ctx->waiting_core_response &&
-        !engine_registration_blocked_by_forbidden_plmn(ctx)) {
+        !ctx->waiting_core_response) {
         /*
          * Do NOT submit NAS via the adapter here. Just transition MM to
          * REGISTERING. The NAS Registration Request is sent later by
@@ -1889,13 +1875,19 @@ static int engine_real_tick(struct ue_context *ctx, uint64_t now_ms)
      * "the selected cell over 3GPP access is in a forbidden PLMN"): the UE
      * leaves PLMN-SEARCH (24501.txt:3235: left "when a cell has been
      * selected (the new substate is NORMAL-SERVICE or LIMITED-SERVICE)") for
-     * DEREGISTERED.LIMITED-SERVICE and attempts no registration. Radio off
-     * erases the list and is the way out. Reported once, on the edge.
+     * DEREGISTERED.LIMITED-SERVICE. NORMAL-SERVICE, which a power-on (radio
+     * on again while on, a RAN loss) enters, is no substate for it either
+     * (24501.txt:3229: chosen when "the PLMN ... is not in the forbidden
+     * list"). MM attempts no registration (ue_mm_registration_barred).
+     * Radio off erases the list and is the way out. Reported once, on the
+     * edge.
      */
     if (ue_ran_transport_is_connected(&ctx->ran) &&
         ctx->mm.state != UE_MM_REGISTERED_HOME &&
         engine_serving_plmn_forbidden(ctx)) {
-        if (ctx->mm.substate == UE_MM_SUB_PLMN_SEARCH)
+        if (ctx->mm.substate == UE_MM_SUB_PLMN_SEARCH ||
+            (ctx->mm.state == UE_MM_DEREGISTERED &&
+             ctx->mm.substate == UE_MM_SUB_NORMAL_SERVICE))
             ctx->mm.substate = UE_MM_SUB_LIMITED_SERVICE;
         if (!ctx->forbidden_plmn_noted) {
             ctx->forbidden_plmn_noted = true;
@@ -1905,7 +1897,6 @@ static int engine_real_tick(struct ue_context *ctx, uint64_t now_ms)
         }
     } else if (!engine_serving_plmn_forbidden(ctx)) {
         ctx->forbidden_plmn_noted = false;
-        ctx->forbidden_request_noted = false;
     }
 
     /*
@@ -1918,8 +1909,7 @@ static int engine_real_tick(struct ue_context *ctx, uint64_t now_ms)
     if (ctx->rrc_state == UE_RRC_IDLE &&
         ue_ran_transport_is_connected(&ctx->ran) &&
         ctx->mm.register_requested &&
-        ctx->mm.procedure == UE_MM_PROC_REGISTRATION &&
-        !engine_registration_blocked_by_forbidden_plmn(ctx)) {
+        ctx->mm.procedure == UE_MM_PROC_REGISTRATION) {
         LOG_INF(RRC, "initiating RRC setup (register_requested, transport connected)");
         engine_initiate_rrc_setup(ctx, now_ms);
     }
@@ -1932,8 +1922,7 @@ static int engine_real_tick(struct ue_context *ctx, uint64_t now_ms)
     if (ctx->rrc_state == UE_RRC_CONNECTED && !ctx->n1_connected &&
         ctx->rrc_setup_unanswered &&
         ue_mm_registration_active(&ctx->mm) &&
-        ctx->mm.register_requested && !ctx->waiting_core_response &&
-        !engine_registration_blocked_by_forbidden_plmn(ctx)) {
+        ctx->mm.register_requested && !ctx->waiting_core_response) {
         LOG_INF(RRC, "completing the pending RRC setup with the Registration "
                 "Request (tx_id=%u)", ctx->rrc_setup_tx_id);
         engine_complete_rrc_setup(ctx, ctx->rrc_setup_tx_id, now_ms);
@@ -1958,8 +1947,7 @@ static int engine_real_tick(struct ue_context *ctx, uint64_t now_ms)
     if (ue_mm_registration_active(&ctx->mm) &&
         ctx->mm.register_requested &&
         ctx->rrc_state == UE_RRC_CONNECTED && ctx->n1_connected &&
-        !ctx->waiting_core_response &&
-        !engine_registration_blocked_by_forbidden_plmn(ctx)) {
+        !ctx->waiting_core_response) {
         uint8_t reg_buf[256];
         bool initial = ctx->mm.pending_reg_type == UE_MM_REG_INITIAL;
         int reg_len;
@@ -2259,8 +2247,8 @@ int ue_engine_set_radio(struct ue_engine *engine, bool on)
         engine_forget_network_context(&engine->ctx);
         /* Switched off: both forbidden lists go (§5.3.13). */
         ue_forbidden_clear_all(&engine->ctx.forbidden);
+        engine_sync_forbidden_plmn(&engine->ctx);
         engine->ctx.forbidden_plmn_noted = false;
-        engine->ctx.forbidden_request_noted = false;
     }
 
     ue_mm_on_radio(&engine->ctx.mm, on);
@@ -2268,8 +2256,11 @@ int ue_engine_set_radio(struct ue_engine *engine, bool on)
 
     /* Radio ON starts a fresh initial registration after the forced cleanup. */
     if (on && engine->ctx.mm.state == UE_MM_DEREGISTERED) {
-        LOG_INF(MM, "%s registration after radio ON",
-                had_register_request ? "re-invoking pending" : "starting fresh");
+        /* On a forbidden PLMN MM refuses it, and says so. */
+        if (!ue_mm_registration_barred(&engine->ctx.mm))
+            LOG_INF(MM, "%s registration after radio ON",
+                    had_register_request ? "re-invoking pending" :
+                    "starting fresh");
         ue_mm_request_register(&engine->ctx.mm);
     }
 
@@ -2298,10 +2289,6 @@ int ue_engine_request_register(struct ue_engine *engine)
     before = engine->ctx.mm.state;
     proc_before = engine->ctx.mm.procedure;
     step_before = engine->ctx.mm.proc_step;
-    if (engine_registration_blocked_by_forbidden_plmn(&engine->ctx)) {
-        engine_log_refused_request(&engine->ctx, "registration");
-        return 0;
-    }
     ue_mm_request_register(&engine->ctx.mm);
     if (before != engine->ctx.mm.state ||
         proc_before != engine->ctx.mm.procedure ||
@@ -2323,10 +2310,6 @@ int ue_engine_request_periodic_update(struct ue_engine *engine)
     before = engine->ctx.mm.state;
     proc_before = engine->ctx.mm.procedure;
     step_before = engine->ctx.mm.proc_step;
-    if (engine_registration_blocked_by_forbidden_plmn(&engine->ctx)) {
-        engine_log_refused_request(&engine->ctx, "periodic update");
-        return 0;
-    }
     ue_mm_request_periodic_update(&engine->ctx.mm);
     if (before != engine->ctx.mm.state ||
         proc_before != engine->ctx.mm.procedure ||
@@ -2356,10 +2339,6 @@ int ue_engine_request_mobility_update(struct ue_engine *engine)
     before = engine->ctx.mm.state;
     proc_before = engine->ctx.mm.procedure;
     step_before = engine->ctx.mm.proc_step;
-    if (engine_registration_blocked_by_forbidden_plmn(&engine->ctx)) {
-        engine_log_refused_request(&engine->ctx, "mobility update");
-        return 0;
-    }
     ue_mm_request_mobility_update(&engine->ctx.mm);
     if (before != engine->ctx.mm.state ||
         proc_before != engine->ctx.mm.procedure ||

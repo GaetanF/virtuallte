@@ -1906,14 +1906,14 @@ static void test_cause11_forbids_serving_plmn_no_attempt(void)
             assert(r.e.ctx.mm.procedure == UE_MM_PROC_IDLE);
             assert(r.e.ctx.mm.substate == UE_MM_SUB_LIMITED_SERVICE);
             assert(r.reg_requests == regs);
-            assert(r.e.ctx.forbidden_request_noted);
+            assert(r.e.ctx.mm.forbidden_refusal_noted);
         }
     }
     /* Mobility and periodic update requests are refused too: MM is left
      * as it was (state, procedure, substate, register_requested) and
-     * nothing is sent. 5b-ter and 5b-bis need a pending registration with an
-     * RRC connection, which no public call reaches while forbidden (the
-     * request itself is refused), so only the entry points are tested. */
+     * nothing is sent. The other paths (radio on again, RAN loss, a
+     * Registration Request on an N1 connection still up) are in
+     * the test_forbidden_plmn_* tests below. */
     {
         int regs = r.reg_requests;
         struct ue_mm_ctx snap = r.e.ctx.mm;
@@ -1942,7 +1942,8 @@ static void test_cause11_forbids_serving_plmn_no_attempt(void)
     /* Radio off/on is the way out: the list is gone, registration goes. */
     (void)ue_engine_set_radio(&r.e, false);
     assert(!ue_forbidden_plmn(&r.e.ctx.forbidden, plmn));
-    assert(!r.e.ctx.forbidden_plmn_noted && !r.e.ctx.forbidden_request_noted);
+    assert(!r.e.ctx.forbidden_plmn_noted &&
+           !r.e.ctx.mm.forbidden_refusal_noted);
     setups_wanted = r.setup_completes + 1;
     assert(ue_engine_set_radio(&r.e, true) == 0);
     assert(rig_pump(&r, 5000, setups_reached));   /* registers again */
@@ -1951,6 +1952,138 @@ static void test_cause11_forbids_serving_plmn_no_attempt(void)
     rig_deinit(&r);
     printf("  #11 forbids the serving PLMN: limited service, no registration "
            "on it, radio off erases it ok\n");
+}
+
+/* DEREGISTERED.LIMITED-SERVICE, no procedure, no registration wanted. */
+static void assert_forbidden_limited_service(struct engine_rig *r)
+{
+    printf("    mm state=%d sub=%d proc=%d register_requested=%d\n",
+           (int)r->e.ctx.mm.state, (int)r->e.ctx.mm.substate,
+           (int)r->e.ctx.mm.procedure, (int)r->e.ctx.mm.register_requested);
+    assert(r->e.ctx.mm.state == UE_MM_DEREGISTERED);
+    assert(r->e.ctx.mm.procedure == UE_MM_PROC_IDLE);
+    assert(!r->e.ctx.mm.register_requested);
+    assert(r->e.ctx.mm.substate == UE_MM_SUB_LIMITED_SERVICE);
+}
+
+static bool rrc_released(struct engine_rig *r)
+{
+    return r->e.ctx.rrc_state == UE_RRC_IDLE;
+}
+
+/*
+ * A protected #11 to a mobility update: the serving PLMN goes into the
+ * forbidden list (24501.txt:8888); the RRC and N1 connections the Reject
+ * came on are still up. Every uplink sent so far is counted.
+ */
+static void forbidden_after_cause11(struct engine_rig *r)
+{
+    static const uint8_t plmn[3] = {0x02, 0xF8, 0x10};
+    struct rig_sec s;
+    uint8_t rej[16];
+    int rl;
+
+    rig_init(r, "208010123456789");
+    assert(rig_register(r, &s));
+    assert(ue_engine_request_mobility_update(&r->e) == 0);
+    (void)rig_settle(r);
+    rl = nb_registration_reject(rej, sizeof(rej), 11, -1, -1);
+    assert(rl > 0);
+    send_protected_settle(r, &s, rej, (size_t)rl);
+    assert(ue_forbidden_plmn(&r->e.ctx.forbidden, plmn));
+    while (rig_serve(r, 0))
+        ;                       /* the update already sent is counted */
+}
+
+/*
+ * After #11, no path starts a registration on the forbidden PLMN
+ * (24501.txt:3231): each leaves MM in DEREGISTERED.LIMITED-SERVICE with no
+ * procedure and no registration wanted, and sends nothing.
+ *
+ * Radio on again while on, with the N1 connection the Reject came on still
+ * up: no Registration Request leaves on it (no uplink NAS at all), through
+ * T3540's end and the local release.
+ */
+static void test_forbidden_plmn_radio_on_again_n1_up(void)
+{
+    static struct engine_rig r;
+    int regs, ul, setups;
+
+    forbidden_after_cause11(&r);
+    printf("  after #11: rrc=%d n1=%d\n", (int)r.e.ctx.rrc_state,
+           (int)r.e.ctx.n1_connected);
+    assert(r.e.ctx.rrc_state == UE_RRC_CONNECTED && r.e.ctx.n1_connected);
+    regs = r.reg_requests;
+    ul = r.ul_nas;
+    setups = r.setup_requests;
+    assert(ue_engine_set_radio(&r.e, true) == 0);
+    (void)rig_settle(&r);
+    (void)rig_run_until(&r, 2000, 100, NULL);
+    printf("    uplink NAS %d -> %d, Registration Requests %d -> %d\n", ul,
+           r.ul_nas, regs, r.reg_requests);
+    assert(r.ul_nas == ul && r.reg_requests == regs);
+    assert_forbidden_limited_service(&r);
+    /* Past T3540 (10 s) and its local release. */
+    (void)rig_run_until(&r, 15000, 100, NULL);
+    assert(r.ul_nas == ul && r.reg_requests == regs);
+    assert(r.setup_requests == setups);
+    assert_forbidden_limited_service(&r);
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  forbidden PLMN, radio on again with N1 up: nothing sent ok\n");
+}
+
+/* Radio on again while on, in RRC IDLE: no RRC setup. */
+static void test_forbidden_plmn_radio_on_again_idle(void)
+{
+    static struct engine_rig r;
+    int regs, setups;
+
+    forbidden_after_cause11(&r);
+    rig_send_rrc_release(&r);
+    assert(rig_pump(&r, 2000, rrc_released));
+    regs = r.reg_requests;
+    setups = r.setup_requests;
+    assert(ue_engine_set_radio(&r.e, true) == 0);
+    (void)rig_settle(&r);
+    (void)rig_run_until(&r, 8000, 100, NULL);
+    assert(r.setup_requests == setups && r.reg_requests == regs);
+    assert_forbidden_limited_service(&r);
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  forbidden PLMN, radio on again in IDLE: no RRC setup ok\n");
+}
+
+/*
+ * The RAN lost with a session believed active (forced: SM ACTIVE with MM
+ * DEREGISTERED, which the rig cannot reach otherwise), then the cell
+ * back: no RRC setup.
+ */
+static void test_forbidden_plmn_ran_loss_then_cell(void)
+{
+    static struct engine_rig r;
+    int regs, setups;
+
+    forbidden_after_cause11(&r);
+    rig_send_rrc_release(&r);
+    assert(rig_pump(&r, 2000, rrc_released));
+    regs = r.reg_requests;
+    setups = r.setup_requests;
+    r.e.ctx.sm.state = UE_SM_ACTIVE;
+    atomic_store(&r.e.ctx.ran.state, UE_RAN_TRANSPORT_LOST);
+    assert(ue_engine_tick(&r.e, rig_now(&r)) == 0);
+    assert(r.e.ctx.sm.state != UE_SM_ACTIVE);    /* the loss was handled */
+    assert(r.e.ctx.mm.state == UE_MM_DEREGISTERED &&
+           r.e.ctx.mm.procedure == UE_MM_PROC_IDLE &&
+           !r.e.ctx.mm.register_requested);
+    assert(rig_pump(&r, 3000, ran_connected));
+    (void)rig_run_until(&r, 8000, 100, NULL);
+    assert(r.setup_requests == setups && r.reg_requests == regs);
+    assert_forbidden_limited_service(&r);
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  forbidden PLMN, RAN loss then the cell back: no RRC setup "
+           "ok\n");
 }
 
 /*
@@ -3211,6 +3344,9 @@ int main(void)
     test_cause9_on_update_reregisters_with_suci();
     test_cause11_forbids_serving_plmn_no_attempt();
     test_forbidden_tas_clear_deadline_and_radio_off();
+    test_forbidden_plmn_radio_on_again_n1_up();
+    test_forbidden_plmn_radio_on_again_idle();
+    test_forbidden_plmn_ran_loss_then_cell();
     test_plain_reject76_discarded();
     test_update_keeps_sm_active_and_up_bound();
     test_update_failure_keeps_sessions();

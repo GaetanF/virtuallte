@@ -2490,6 +2490,85 @@ static void test_cause62_no_network_slices(void)
     printf("  #62: 5U2, ATTEMPTING substate, counter reset, T3540 ok\n");
 }
 
+/* What a refused registration must leave as it was. */
+static void mm_assert_unchanged(const struct ue_mm_ctx *a,
+                                const struct ue_mm_ctx *b)
+{
+    assert(a->state == b->state && a->substate == b->substate);
+    assert(a->procedure == b->procedure && a->proc_step == b->proc_step);
+    assert(a->register_requested == b->register_requested);
+    assert(a->pending_reg_type == b->pending_reg_type &&
+           a->pending_reg_trigger == b->pending_reg_trigger);
+    assert(a->registration_attempt_id == b->registration_attempt_id);
+    assert(a->update_status == b->update_status &&
+           a->attempt_counter == b->attempt_counter);
+    assert(memcmp(&a->timers, &b->timers, sizeof(a->timers)) == 0);
+}
+
+/*
+ * The serving PLMN forbidden, MM not REGISTERED (24501.txt:3231,
+ * DEREGISTERED.LIMITED-SERVICE): every request kind, with or without
+ * T3346 running, and a registration held by T3511 on its expiry, change
+ * nothing; the first refusal of the episode is reported at INFO, the rest
+ * at DEBUG (one flag for every kind). The PLMN no longer forbidden, the
+ * episode ends and a request starts. A REGISTERED UE keeps its updates.
+ */
+static void test_forbidden_plmn_refuses_every_registration(void)
+{
+    struct ue_mm_ctx mm, snap;
+
+    ue_mm_init(&mm, true, true);
+    mm.substate = UE_MM_SUB_LIMITED_SERVICE;
+    assert(!ue_mm_registration_barred(&mm));
+    ue_mm_set_plmn_forbidden(&mm, true);
+    assert(ue_mm_registration_barred(&mm));
+    assert(!mm.forbidden_refusal_noted);
+    snap = mm;
+    ue_mm_request_register(&mm);
+    assert(mm.forbidden_refusal_noted);     /* INFO, once */
+    ue_mm_request_mobility_update(&mm);
+    ue_mm_request_periodic_update(&mm);
+    ue_mm_on_tai_changed(&mm);
+    ue_mm_request_register(&mm);
+    mm_assert_unchanged(&mm, &snap);
+    assert(mm.state == UE_MM_DEREGISTERED && !mm.register_requested &&
+           mm.procedure == UE_MM_PROC_IDLE &&
+           mm.substate == UE_MM_SUB_LIMITED_SERVICE);
+
+    /* Under T3346 a request is not even recorded for its end. */
+    ue_nas_timer_start(&mm.timers.t3346, 0, 60000);
+    snap = mm;
+    ue_mm_request_register(&mm);
+    ue_mm_request_mobility_update(&mm);
+    mm_assert_unchanged(&mm, &snap);
+    assert(ue_mm_tick(&mm, 60000, NULL) == UE_MM_ACT_NONE);
+    assert(!mm.register_requested && mm.procedure == UE_MM_PROC_IDLE);
+
+    /* A registration held by T3511 does not start on its expiry. */
+    mm.register_requested = true;
+    mm.substate = UE_MM_SUB_ATTEMPTING_REGISTRATION;
+    ue_nas_timer_start(&mm.timers.t3511, 60000, 10000);
+    assert(!(ue_mm_tick(&mm, 70000, NULL) & UE_MM_ACT_START_REGISTRATION));
+    assert(mm.state == UE_MM_DEREGISTERED &&
+           mm.procedure == UE_MM_PROC_IDLE);
+
+    /* No longer forbidden: the episode ends, a request starts. */
+    ue_mm_set_plmn_forbidden(&mm, false);
+    assert(!mm.forbidden_refusal_noted && !ue_mm_registration_barred(&mm));
+    mm.register_requested = false;
+    ue_mm_request_register(&mm);
+    assert(mm.state == UE_MM_SEARCHING &&
+           mm.procedure == UE_MM_PROC_REGISTRATION);
+
+    /* REGISTERED: exempt, the update starts. */
+    mm_update_started(&mm);
+    ue_mm_set_plmn_forbidden(&mm, true);
+    assert(!ue_mm_registration_barred(&mm));
+    assert(ue_mm_update_in_progress(&mm));
+    printf("  forbidden PLMN refuses every registration outside "
+           "REGISTERED ok\n");
+}
+
 int main(void)
 {
     printf("ue_mm_test\n");
@@ -2577,6 +2656,7 @@ int main(void)
     test_requests_during_t3540_hold_keep_it();
     test_initial_cause9_release_waits_for_t3511();
     test_cause62_no_network_slices();
+    test_forbidden_plmn_refuses_every_registration();
     printf("ue_mm_test: all passed\n");
     return 0;
 }
