@@ -88,8 +88,16 @@ static const struct subscriber default_subscriber = {
     false, "20801", false,
 };
 
+/*
+ * Authentication Request for the given round. Round 0 is the first vector;
+ * each later round uses a fresh RAND and a higher SQN, as a core that draws
+ * a new vector for every authentication does, and a different ngKSI (a new
+ * context uses an ngKSI other than the current one). The RAND used is returned in
+ * rand_out and is never logged.
+ */
 static void send_auth(int fd, const struct sockaddr_in *ue, struct ue_nas_keys *keys,
-                      const struct subscriber *sub)
+                      const struct subscriber *sub, unsigned round,
+                      uint8_t rand_out[16])
 {
     static const uint8_t k[16] = {
         0x00,0x11,0x22,0x33,0x44,0x55,0x66,0x77,
@@ -99,12 +107,15 @@ static void send_auth(int fd, const struct sockaddr_in *ue, struct ue_nas_keys *
         0x63,0xbf,0xa5,0x0e,0xe6,0x52,0x33,0x65,
         0xff,0x14,0xc1,0xf4,0x5f,0x88,0x73,0x7d
     };
-    const uint8_t rand[16] = { 1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16 };
-    const uint8_t sqn[6] = { 0,0,0,0,0,1 };
+    uint8_t rand[16] = { 1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16 };
+    const uint8_t sqn[6] = { 0,0,0,0,0,(uint8_t)(1 + round) };
     const uint8_t amf[2] = { 0x80,0x00 };
     struct ue_milenage_result m;
     const uint8_t abba[2] = { 0, 0 };
-    uint8_t nas[45] = { 0x7e,0,NAS_MSG_AUTHENTICATION_REQUEST,0,2,0,0,0x21 };
+    uint8_t nas[45] = { 0x7e,0,NAS_MSG_AUTHENTICATION_REQUEST,(uint8_t)(round % 7),2,0,0,0x21 };
+    for (int i = 0; i < 16; ++i)
+        rand[i] ^= (uint8_t)(round * 0x11);
+    memcpy(rand_out, rand, 16);
     assert(ue_milenage_compute(opc, k, rand, sqn, amf, &m) == 0);
     assert(ue_nas_derive_keys(m.ck, m.ik, m.ak, rand, m.res, sqn,
                               sub->snn, sub->imsi, abba, sizeof(abba),
@@ -156,6 +167,11 @@ static bool contains_bits(const uint8_t *buf, size_t len, const uint8_t *pat,
     return false;
 }
 
+enum loopback_unknown_guti {
+    LB_UNKNOWN_GUTI_IDENTITY_REQ,   /* Identity Request (SUCI) */
+    LB_UNKNOWN_GUTI_REJECT9         /* Registration / Service Reject #9 */
+};
+
 /* Scripted gNB/core state for one UE. */
 struct loopback {
     int fd;
@@ -177,22 +193,44 @@ struct loopback {
     int releases;            /* PDU Session Release Requests answered */
     bool forget_on_next;     /* core restart: keys, GUTI and sessions dropped;
                               * the RAN (RLS) stays alive */
-    /* What a core that lost the UE's context answers to the first
-     * integrity-protected UL message it cannot verify. */
-    enum { LB_UNKNOWN_GUTI_IDENTITY_REQ, LB_UNKNOWN_GUTI_REJECT9 } unknown_guti;
+    /* What a core that lost the UE's context answers to the first message
+     * that carries the old identity. */
+    enum loopback_unknown_guti unknown_guti;
     int identity_requests, rejects9;
+    unsigned auth_round;     /* vector number: 0 first, +1 per core restart */
+    int auths;               /* Authentication Requests sent */
+    int smc_completes;       /* Security Mode Completes received */
+    uint8_t rand_first[16], rand_last[16];
 };
+
+static void loopback_auth(struct loopback *lb)
+{
+    send_auth(lb->fd, &lb->ue, &lb->keys, lb->sub, lb->auth_round,
+              lb->rand_last);
+    if (lb->auths++ == 0)
+        memcpy(lb->rand_first, lb->rand_last, sizeof(lb->rand_first));
+}
 
 /*
  * The core restarts and forgets its UEs while the gNB side stays up: the
- * security context, the GUTI and the PDU sessions are gone. The next
- * integrity-protected UL NAS message is answered per lb->unknown_guti.
+ * security context and the PDU sessions are gone, and the next
+ * authentication uses a fresh vector. The first message that carries the old
+ * identity is answered per lb->unknown_guti.
+ *
+ * Limits of this model: it keeps no GUTI state (the old GUTI is simply not
+ * recognised); there is no NGAP or RRC effect, so the RRC connection
+ * survives and the authentication and security mode procedures re-run on
+ * it, which a real core restart (NG lost, RRC connection released or reset)
+ * does not give. The answers are what a core could send; they say nothing
+ * about a real network, which only lab evidence does.
  */
 static void loopback_core_restart(struct loopback *lb)
 {
     memset(&lb->keys, 0, sizeof(lb->keys));
     lb->auth = lb->security = false;
     lb->internet = lb->ims = false;
+    lb->seq = 1;
+    lb->auth_round++;
     lb->forget_on_next = true;
 }
 
@@ -243,7 +281,7 @@ static bool loopback_step(struct loopback *lb)
             const uint8_t identity_request[] = { 0x7e, 0, NAS_MSG_IDENTITY_REQUEST, 1 };
             send_nas(lb->fd, &lb->ue, identity_request, sizeof(identity_request));
         } else {
-            send_auth(lb->fd, &lb->ue, &lb->keys, lb->sub);
+            loopback_auth(lb);
         }
         return true;
     }
@@ -266,15 +304,26 @@ static bool loopback_step(struct loopback *lb)
         return true;
     }
     if (lb->forget_on_next && plain != nas) {
-        /* A protected message under a context this core no longer has. */
+        /*
+         * Synthetic stimulus: the first integrity-protected UL message
+         * after the restart, whatever it is (here a UL NAS Transport), is
+         * answered as a core that cannot attribute it would. This is not a
+         * reproduction of Open5GS: TS 24.501 defines Registration Reject
+         * #9 only as the answer to a Registration Request, and Service
+         * Reject #9 (§5.6.1.5) as the answer to a Service Request, and the
+         * UE cannot be made to send either from this test, so only lab
+         * evidence validates what a real network does. Open5GS is known
+         * for an Identity Request to a Registration Request with an unknown
+         * 5G-GUTI (source v2.8.0-596, to be checked against the source; not
+         * verified against the lab). Both answers are plain: this core has
+         * no security context any more.
+         */
         uint8_t dl[8];
         int dl_len;
 
         lb->forget_on_next = false;
         if (lb->unknown_guti == LB_UNKNOWN_GUTI_IDENTITY_REQ) {
-            /* As Open5GS does (source v2.8.0-596; not verified against the
-             * lab): ask for the SUCI, in a plain Identity Request. */
-            dl_len = nb_identity_request(dl, sizeof(dl), 1);
+            dl_len = nb_identity_request(dl, sizeof(dl), 1);  /* SUCI */
             lb->identity_requests++;
         } else {
             /* 5GMM cause #9: UE identity cannot be derived by the network. */
@@ -290,9 +339,10 @@ static bool loopback_step(struct loopback *lb)
         lb->suci_identity = plen == 5 + (int)sizeof(lb->sub->suci) &&
                             plain[3] == 0 && plain[4] == sizeof(lb->sub->suci) &&
                             !memcmp(plain + 5, lb->sub->suci, sizeof(lb->sub->suci));
-        send_auth(lb->fd, &lb->ue, &lb->keys, lb->sub);
+        loopback_auth(lb);
     } else if (plain[2] == NAS_MSG_AUTHENTICATION_RESPONSE && !lb->auth) {
-        const uint8_t smc[] = { 0x7e,0,NAS_MSG_SECURITY_MODE_COMMAND,2,0 };
+        const uint8_t smc[] = { 0x7e,0,NAS_MSG_SECURITY_MODE_COMMAND,2,
+                                (uint8_t)(lb->auth_round % 7) };
         assert(plen == 21 && plain[3] == 0x2d && plain[4] == 16);
         assert(memcmp(plain + 5, lb->keys.res_star, 16) == 0);
         lb->auth = true;
@@ -303,6 +353,7 @@ static bool loopback_step(struct loopback *lb)
         lb->suci_smc = contains_bits(plain, (size_t)plen, lb->sub->suci,
                                      sizeof(lb->sub->suci));
         lb->security = true;
+        lb->smc_completes++;
         send_protected(lb->fd, &lb->ue, 2, lb->seq++, accept, sizeof(accept),
                        &lb->keys);
     } else if (lb->security && plen >= 10 && plain[2] == 0x67 &&
@@ -766,37 +817,60 @@ static bool got_reject9(const struct loopback *lb)
 
 /*
  * Both sessions up, then the core restarts and forgets the UE. The host's
- * disconnect makes the UE send a protected Release Request, which the core
- * answers per the chosen mode within 2 s; the UE must survive the answer.
+ * disconnect makes the UE send a protected Release Request; the core answers
+ * it per mode (a synthetic stimulus, see the loopback step).
  */
-static void core_restart_answer(int mode, bool (*done)(const struct loopback *))
+static void core_restart_answer(enum loopback_unknown_guti mode,
+                                bool (*done)(const struct loopback *),
+                                struct loopback *out)
 {
-    struct loopback lb = { .seq = 1, .sub = &default_subscriber,
-                           .unknown_guti = mode };
+    struct loopback *lb = out;
     struct ue_engine_snapshot snap;
 
-    loopback_start_bridge(&lb);
-    assert(loopback_pump(&lb, 10000, both_up));
-    loopback_core_restart(&lb);
+    memset(lb, 0, sizeof(*lb));
+    lb->seq = 1;
+    lb->sub = &default_subscriber;
+    lb->unknown_guti = mode;
+    loopback_start_bridge(lb);
+    assert(loopback_pump(lb, 10000, both_up));
+    assert(snapshot_matches(UE_SM_ACTIVE, &snap));
+    loopback_core_restart(lb);
     assert(state_bridge_request_disconnect() == 0);
-    assert(loopback_pump(&lb, 2000, done));
-    assert(lb.identity_requests == (mode == LB_UNKNOWN_GUTI_IDENTITY_REQ));
-    assert(lb.rejects9 == (mode == LB_UNKNOWN_GUTI_REJECT9));
+    assert(loopback_pump(lb, 2000, done));
+    assert(lb->identity_requests == (mode == LB_UNKNOWN_GUTI_IDENTITY_REQ));
+    assert(lb->rejects9 == (mode == LB_UNKNOWN_GUTI_REJECT9));
     /* Let the UE react; it must neither crash nor hang. */
-    loopback_pump(&lb, 500, NULL);
+    loopback_pump(lb, 1500, NULL);
     assert(state_bridge_get_snapshot(&snap) == 0);
+    printf("  core restart (mode %d): mm_state %d sm_state %d, auths %d, smc %d\n",
+           (int)mode, (int)snap.mm_state, (int)snap.sm_state, lb->auths,
+           lb->smc_completes);
     state_bridge_shutdown_default();
-    close(lb.fd);
+    close(lb->fd);
 }
 
-static void test_core_restart_mode_answers_identity_request(void)
+/*
+ * The core asks for the SUCI; the UE answers, and the re-authentication
+ * uses a fresh RAND and a higher SQN, hence new keys.
+ */
+static void test_core_restart_identity_request_counted_and_reauth_is_fresh(void)
 {
-    core_restart_answer(LB_UNKNOWN_GUTI_IDENTITY_REQ, got_identity_request);
+    struct loopback lb;
+
+    core_restart_answer(LB_UNKNOWN_GUTI_IDENTITY_REQ, got_identity_request,
+                        &lb);
+    assert(lb.identity_requests == 1);
+    assert(lb.auths == 2);
+    assert(memcmp(lb.rand_first, lb.rand_last, sizeof(lb.rand_first)) != 0);
+    assert(lb.smc_completes == 2);
 }
 
 static void test_core_restart_mode_rejects_9(void)
 {
-    core_restart_answer(LB_UNKNOWN_GUTI_REJECT9, got_reject9);
+    struct loopback lb;
+
+    core_restart_answer(LB_UNKNOWN_GUTI_REJECT9, got_reject9, &lb);
+    assert(lb.rejects9 == 1);
 }
 
 int main(void)
@@ -814,7 +888,7 @@ int main(void)
     run_scenario(false, 2);
     run_scenario(false, 3);
     run_scenario(false, 4);
-    test_core_restart_mode_answers_identity_request();
+    test_core_restart_identity_request_counted_and_reauth_is_fresh();
     test_core_restart_mode_rejects_9();
     return 0;
 }
