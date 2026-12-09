@@ -1909,7 +1909,32 @@ static void test_cause11_forbids_serving_plmn_no_attempt(void)
             assert(r.e.ctx.forbidden_request_noted);
         }
     }
-    assert(r.setup_completes == before && r.e.ctx.rrc_state == UE_RRC_IDLE);
+    /* Mobility and periodic update requests are refused too: MM is left
+     * as it was (state, procedure, substate, register_requested) and
+     * nothing is sent. 5b-ter and 5b-bis need a pending registration with an
+     * RRC connection, which no public call reaches while forbidden (the
+     * request itself is refused), so only the entry points are tested. */
+    {
+        int regs = r.reg_requests;
+        struct ue_mm_ctx snap = r.e.ctx.mm;
+
+        assert(ue_engine_request_mobility_update(&r.e) == 0);
+        (void)rig_settle(&r);
+        (void)rig_run_until(&r, 8000, 100, NULL);
+        assert(ue_engine_request_periodic_update(&r.e) == 0);
+        (void)rig_settle(&r);
+        (void)rig_run_until(&r, 8000, 100, NULL);
+        assert(r.e.ctx.mm.state == snap.state &&
+               r.e.ctx.mm.procedure == snap.procedure &&
+               r.e.ctx.mm.substate == snap.substate &&
+               r.e.ctx.mm.register_requested == snap.register_requested &&
+               r.e.ctx.mm.pending_reg_type == snap.pending_reg_type);
+        assert(r.e.ctx.mm.state == UE_MM_DEREGISTERED &&
+               r.e.ctx.mm.procedure == UE_MM_PROC_IDLE &&
+               r.e.ctx.mm.substate == UE_MM_SUB_LIMITED_SERVICE);
+        assert(r.reg_requests == regs);
+        assert(r.setup_completes == before && r.e.ctx.rrc_state == UE_RRC_IDLE);
+    }
     /* Limited service (24501.txt:3231, 3235), reported once. */
     assert(r.e.ctx.mm.substate == UE_MM_SUB_LIMITED_SERVICE);
     assert(r.e.ctx.forbidden_plmn_noted);
