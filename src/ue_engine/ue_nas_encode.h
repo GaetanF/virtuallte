@@ -198,6 +198,19 @@ int ue_nas_encode_security_mode_complete(uint8_t *buf, size_t buf_len,
                                          const uint8_t *nas_container,
                                          size_t nas_container_len);
 
+/* SECURITY MODE REJECT (§8.2.27, table 8.2.27.1.1): 7e 00 5f and the 5GMM
+ * cause (V). Returns 4, or -1. */
+int ue_nas_encode_security_mode_reject(uint8_t *buf, size_t buf_len,
+                                       uint8_t cause);
+
+/*
+ * The UE security capability the UE sends (§9.11.3.54), its contents
+ * (octets 3 and 4): 5G-EA0 and 5G-EA2 (0xA0), 5G-IA0 and 5G-IA2 (0xA0),
+ * only the algorithms the UE implements; no E-UTRA octets.
+ */
+#define UE_NAS_UE_SEC_CAP_LEN 2
+extern const uint8_t ue_nas_ue_security_capability[UE_NAS_UE_SEC_CAP_LEN];
+
 /*
  * Encode an Identity Response (SUCI).
  *

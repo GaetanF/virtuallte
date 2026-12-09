@@ -623,7 +623,10 @@ static void serve(const uint8_t *wire, size_t n, const struct sockaddr_in *from)
         return;
     }
     if (plain[2] == NAS_MSG_AUTHENTICATION_RESPONSE && !u->auth) {
-        const uint8_t smc[] = { 0x7e,0,NAS_MSG_SECURITY_MODE_COMMAND,2,0 };
+        /* Table 8.2.25.1.1: NIA2/NEA0, ngKSI 0, then the Replayed UE
+         * security capabilities (§9.11.3.54, LV) as the UE sent them. */
+        const uint8_t smc[] = { 0x7e,0,NAS_MSG_SECURITY_MODE_COMMAND,2,0,
+                                2,0xa0,0xa0 };
         if (plen != 21 || memcmp(plain + 5, u->keys.res_star, 16) != 0) {
             note(u, "authentication failed (check [sim] key/opc)");
             return;

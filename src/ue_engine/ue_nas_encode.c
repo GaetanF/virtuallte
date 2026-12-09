@@ -344,9 +344,9 @@ static int encode_reg_req(uint8_t *buf, size_t buf_len, const char *imsi,
      * SNOW3G (EA1/IA1) and ZUC (EA3/IA3) are not implemented, so not advertised.
      */
     buf[pos++] = 0x2E;
-    buf[pos++] = 0x02;
-    buf[pos++] = 0xA0;
-    buf[pos++] = 0xA0;
+    buf[pos++] = UE_NAS_UE_SEC_CAP_LEN;
+    memcpy(buf + pos, ue_nas_ue_security_capability, UE_NAS_UE_SEC_CAP_LEN);
+    pos += UE_NAS_UE_SEC_CAP_LEN;
 
     /*
      * requestedNSSAI (IEI=0x2F, TLV). One S-NSSAI entry (SST only):
@@ -666,6 +666,22 @@ int ue_nas_encode_sm_status(uint8_t *buf, size_t buf_len,
     buf[pos++] = psi;
 
     return (int)pos;
+}
+
+const uint8_t ue_nas_ue_security_capability[UE_NAS_UE_SEC_CAP_LEN] = {
+    0xA0, 0xA0
+};
+
+int ue_nas_encode_security_mode_reject(uint8_t *buf, size_t buf_len,
+                                       uint8_t cause)
+{
+    if (!buf || buf_len < 4)
+        return -1;
+    buf[0] = NAS_EPD_5GMM;
+    buf[1] = NAS_SHT_NOT_PROTECTED;
+    buf[2] = NAS_MSG_SECURITY_MODE_REJECT;
+    buf[3] = cause;
+    return 4;
 }
 
 /*

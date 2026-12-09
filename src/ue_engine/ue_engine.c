@@ -688,6 +688,72 @@ static void engine_drop_tai_list_unless_registered(struct ue_context *ctx)
     }
 }
 
+/*
+ * §5.4.2.5 (24501.txt:5340-5345): a Security Mode Command the UE cannot
+ * accept is answered with a SECURITY MODE REJECT carrying cause (#23 "UE
+ * security capabilities mismatch", #24 "security mode rejected,
+ * unspecified"), protected with the 5G NAS security context in use before
+ * the procedure, if any, as every message after it. That context stays in
+ * use, unchanged; the context the command named is not taken into use.
+ */
+static void engine_send_security_mode_reject(struct ue_context *ctx,
+                                             uint8_t cause, const char *why)
+{
+    uint8_t buf[8];
+    int len = ue_nas_encode_security_mode_reject(buf, sizeof(buf), cause);
+
+    LOG_WRN(NAS, "Security Mode Command not accepted (%s): Security Mode "
+            "Reject #%u sent", why, (unsigned)cause);
+    if (len > 0)
+        engine_send_nas_uplink(ctx, buf, len, false);
+}
+
+/* An algorithm the UE advertised in its UE security capability: bit 8 of
+ * the octet for algorithm 0, bit 7 for 1, and so on (§9.11.3.54). */
+static bool engine_alg_advertised(uint8_t octet, uint8_t alg)
+{
+    return alg < 8 && (octet & (0x80u >> alg)) != 0;
+}
+
+/*
+ * The selected NAS security algorithms (§9.11.3.34) of a Security Mode
+ * Command, as the UE can take them: present, both among those the UE
+ * advertised, and not 5G-IA0, which §5.4.2.3 (24501.txt:5292-5296) lets
+ * the UE accept only for emergency services or when a W-AGF or 5G-RG acts
+ * for another device; this UE is neither.
+ */
+static bool engine_smc_algorithms_acceptable(const struct ue_nas_event *ev)
+{
+    return ev->has_sec_algs &&
+           engine_alg_advertised(ue_nas_ue_security_capability[0],
+                                 ev->sec_enc_alg) &&
+           engine_alg_advertised(ue_nas_ue_security_capability[1],
+                                 ev->sec_int_alg) &&
+           ev->sec_int_alg != UE_NIA0;
+}
+
+/*
+ * The Replayed UE security capabilities altered from the latest values the
+ * UE sent (§5.4.2.3, 24501.txt:5284; §5.4.2.5, 5343). The UE sends octets
+ * 3 and 4 (ue_nas_ue_security_capability) and no E-UTRA algorithm: replayed
+ * octets 5 and 6, if any, must say none. Octets 7 to 10 are spare
+ * (§9.11.3.54) and not compared. A command without the IE replays nothing
+ * to compare.
+ */
+static bool engine_replayed_ue_sec_cap_altered(const struct ue_nas_event *ev)
+{
+    if (!ev->has_replayed_ue_sec_cap)
+        return false;
+    for (size_t i = 0; i < ev->replayed_ue_sec_cap_len && i < 4; i++) {
+        uint8_t sent = i < UE_NAS_UE_SEC_CAP_LEN ?
+                       ue_nas_ue_security_capability[i] : 0;
+
+        if (ev->replayed_ue_sec_cap[i] != sent)
+            return true;
+    }
+    return false;
+}
+
 static void engine_process_nas_event(struct ue_context *ctx,
                                      const struct ue_nas_event *event,
                                      uint64_t now_ms, bool integrity_ok);
@@ -1432,13 +1498,18 @@ static void engine_process_nas_event(struct ue_context *ctx,
         if (event->has_sec_algs) {
             enc_alg = event->sec_enc_alg;
             int_alg = event->sec_int_alg;
-            if (enc_alg > UE_NEA2 || enc_alg == UE_NEA1)
-                enc_alg = UE_NEA0;
-            if (int_alg > UE_NIA2 || int_alg == UE_NIA1)
-                int_alg = UE_NIA2;
         }
         if (event->has_ngksi)
             ngksi = event->ngksi;
+
+        LOG_INF(NAS, "Security Mode Command received algos=0x%02x ngKSI=%u",
+                (unsigned)(enc_alg << 4 | int_alg), (unsigned)ngksi);
+        if (!engine_smc_algorithms_acceptable(event)) {
+            engine_send_security_mode_reject(
+                ctx, NAS_5GMM_CAUSE_SECURITY_MODE_REJECTED,
+                "selected algorithms not taken by this UE");
+            break;
+        }
 
         /* The same command again on this connection (its Complete lost):
          * answered again, as the first was. */
@@ -1454,8 +1525,6 @@ static void engine_process_nas_event(struct ue_context *ctx,
                     ctx->dl_sec_hdr_mac, ctx->dl_sec_hdr_sqn);
         }
 
-        LOG_INF(NAS, "Security Mode Command received algos=0x%02x ngKSI=%u",
-                (unsigned)(enc_alg << 4 | int_alg), event->has_ngksi ? event->ngksi : 0);
         LOG_DBG(NAS, "Security Mode Command key derivation ABBA len=%u",
                 (unsigned)ctx->nas_sec.abba_len);
 
@@ -1468,8 +1537,11 @@ static void engine_process_nas_event(struct ue_context *ctx,
         }
 
         if (!target_ctx) {
-            LOG_WRN(NAS, "Security Mode Command context not found for ngKSI=%u, dropping",
+            LOG_WRN(NAS, "Security Mode Command context not found for ngKSI=%u",
                     (unsigned)ngksi);
+            engine_send_security_mode_reject(
+                ctx, NAS_5GMM_CAUSE_SECURITY_MODE_REJECTED,
+                "no security context for its ngKSI");
             break;
         }
 
@@ -1492,7 +1564,23 @@ static void engine_process_nas_event(struct ue_context *ctx,
             smc_mac_ok = true;
         }
 
-        if (smc_mac_ok && !duplicate_smc) {
+        /* §5.4.2.3 (24501.txt:5284): the integrity check, then the
+         * replayed UE security capabilities; failing either, the command
+         * cannot be accepted (§5.4.2.5), the context in use stays. */
+        if (!smc_mac_ok) {
+            engine_send_security_mode_reject(
+                ctx, NAS_5GMM_CAUSE_SECURITY_MODE_REJECTED,
+                "integrity check failed");
+            break;
+        }
+        if (!duplicate_smc && engine_replayed_ue_sec_cap_altered(event)) {
+            engine_send_security_mode_reject(
+                ctx, NAS_5GMM_CAUSE_UE_SEC_CAP_MISMATCH,
+                "replayed UE security capabilities altered");
+            break;
+        }
+
+        if (!duplicate_smc) {
             target_ctx->keys = derived_keys;
             target_ctx->int_alg = (enum ue_nas_integrity_alg)int_alg;
             target_ctx->enc_alg = (enum ue_nas_ciphering_alg)enc_alg;
@@ -1512,9 +1600,6 @@ static void engine_process_nas_event(struct ue_context *ctx,
                 ctx->nas_sec.ul_count.sqn = 0;
             }
             ctx->nas_sec.active = true;
-        } else if (!smc_mac_ok) {
-            LOG_WRN(NAS, "Security Mode Command MAC validation failed with new context, not sending SMC Complete");
-            break;
         }
         /* The command passed its integrity check: the first verified
          * downlink on this connection, if no other came before. */

@@ -442,8 +442,10 @@ static void loopback_handle(struct loopback *lb, const uint8_t *wire,
     } else if (plain[2] == NAS_MSG_AUTHENTICATION_FAILURE && plen >= 4) {
         lb->auth_failure_cause = plain[3];
     } else if (plain[2] == NAS_MSG_AUTHENTICATION_RESPONSE && !lb->auth) {
+        /* Table 8.2.25.1.1: NIA2/NEA0, the ngKSI, then the Replayed UE
+         * security capabilities (§9.11.3.54, LV) as the UE sent them. */
         const uint8_t smc[] = { 0x7e,0,NAS_MSG_SECURITY_MODE_COMMAND,2,
-                                (uint8_t)(lb->auth_round % 7) };
+                                (uint8_t)(lb->auth_round % 7), 2,0xa0,0xa0 };
         assert(plen == 21 && plain[3] == 0x2d && plain[4] == 16);
         assert(memcmp(plain + 5, lb->keys.res_star, 16) == 0);
         lb->auth = true;

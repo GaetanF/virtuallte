@@ -58,6 +58,7 @@
 #define NAS_MSG_AUTHENTICATION_FAILURE        0x59
 #define NAS_MSG_SECURITY_MODE_COMMAND         0x5D
 #define NAS_MSG_SECURITY_MODE_COMPLETE        0x5E
+#define NAS_MSG_SECURITY_MODE_REJECT          0x5F
 #define NAS_MSG_DL_NAS_TRANSPORT              0x68
 #define NAS_MSG_IDENTITY_REQUEST              0x5B
 #define NAS_MSG_CONFIGURATION_UPDATE_COMMAND  0x54
@@ -65,6 +66,8 @@
 #define NAS_MSG_5GMM_STATUS                   0x64
 
 /* 5GMM cause values (TS 24.501 §9.11.3.2) */
+#define NAS_5GMM_CAUSE_UE_SEC_CAP_MISMATCH    0x17  /* 23 */
+#define NAS_5GMM_CAUSE_SECURITY_MODE_REJECTED 0x18  /* 24 */
 #define NAS_5GMM_CAUSE_INVALID_MANDATORY_INFO 0x60  /* 96 */
 
 /* 5GS identity type, type of identity (§9.11.3.3): SUCI. */
@@ -211,6 +214,11 @@ struct ue_nas_event {
     uint8_t ngksi;
     bool has_additional_5g_sec_info;
     uint8_t additional_5g_sec_info;
+    /* Replayed UE security capabilities (§9.11.3.54, LV): its contents,
+     * 2 to 8 octets. */
+    bool has_replayed_ue_sec_cap;
+    uint8_t replayed_ue_sec_cap_len;
+    uint8_t replayed_ue_sec_cap[8];
 
     /* Identity Request: the type of identity asked for (§9.11.3.3, bits
      * 3-1 of octet 4). */

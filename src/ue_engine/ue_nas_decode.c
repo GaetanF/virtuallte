@@ -482,6 +482,16 @@ static int decode_mm_message(const uint8_t *pdu, size_t len,
             event->has_ngksi = true;
             event->ngksi = ngksi & 0x07;
 
+            /* Replayed UE security capabilities, mandatory LV after the
+             * ngKSI octet (table 8.2.25.1.1); the optional IEs follow it. */
+            if (len >= 6 && pdu[5] >= 2 && pdu[5] <= 8 &&
+                (size_t)6 + pdu[5] <= len) {
+                event->has_replayed_ue_sec_cap = true;
+                event->replayed_ue_sec_cap_len = pdu[5];
+                memcpy(event->replayed_ue_sec_cap, pdu + 6, pdu[5]);
+                pos = (size_t)6 + pdu[5];
+            }
+
             while (pos + 2 <= len) {
                 if (pdu[pos] == 0x36) {
                     uint8_t ie_len = pdu[pos + 1];

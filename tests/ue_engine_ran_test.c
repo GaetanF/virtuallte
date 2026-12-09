@@ -85,6 +85,10 @@
  *     discarded unanswered, as is a downlink failing its MAC; before it,
  *     only the listed plain messages are processed (a Reject #22 on a new
  *     connection; not #76, not an Identity Request for the IMEI).
+ *   - a Security Mode Command the UE cannot accept (§5.4.2.5) is answered
+ *     with a Security Mode Reject: #24 for a failed integrity check or
+ *     algorithms the UE does not take, #23 for altered replayed UE security
+ *     capabilities, protected with the context in use, which stays.
  */
 #define LOOPBACK_GNB_ENGINE_RIG
 #include "loopback_gnb.h"
@@ -4516,6 +4520,225 @@ static void test_plain_accept_cr_ie_after_secure_exchange_unanswered(void)
            "ok\n");
 }
 
+/*
+ * A new UE's initial registration has reached 5G AKA, the challenge
+ * (ngKSI 0) answered; s holds its keys, the SMC not sent yet.
+ */
+static void challenge_answered(struct engine_rig *r, struct rig_sec *s)
+{
+    uint8_t nas[128];
+    int n, before;
+
+    rig_init(r, "208010123456789");
+    r->answer_setup = true;
+    assert(ue_engine_set_radio(&r->e, true) == 0);
+    assert(rig_pump(r, 5000, rig_setup_completed));
+    memset(s, 0, sizeof(*s));
+    n = nas_rig_auth_request(r->e.ctx.cfg.sim.imsi, r->auth_runs++, 0,
+                             &s->keys, nas, sizeof(nas));
+    assert(n > 0);
+    before = r->ul_nas;
+    rig_send_dl_nas(r, nas, (size_t)n);
+    assert(rig_wait_ul(r, before, 3000));
+    assert(r->last_ul_nas[2] == 0x57);         /* Authentication Response */
+}
+
+/*
+ * Security Mode Command (§8.2.25.1, table 8.2.25.1.1): 7e 00 5d, the
+ * Selected NAS security algorithms (§9.11.3.34: ciphering bits 8-5,
+ * integrity bits 4-1) algs, spare half octet and ngKSI, then the Replayed
+ * UE security capabilities (§9.11.3.54, LV) caps[caps_len]. Integrity
+ * protected with the new context (SHT 3) under s's keys and algorithms, at
+ * s's next DL COUNT; flip_mac flips one octet of the MAC.
+ */
+static void send_smc(struct engine_rig *r, struct rig_sec *s, uint8_t algs,
+                     uint8_t ngksi, const uint8_t *caps, size_t caps_len,
+                     bool flip_mac)
+{
+    uint8_t smc[32], dl[64];
+    size_t len = 0;
+    int n;
+
+    smc[len++] = 0x7e;
+    smc[len++] = 0x00;
+    smc[len++] = 0x5d;
+    smc[len++] = algs;
+    smc[len++] = ngksi & 0x07;
+    smc[len++] = (uint8_t)caps_len;
+    memcpy(smc + len, caps, caps_len);
+    len += caps_len;
+    n = nas_rig_protect(&s->keys, s->nia, s->nea, NAS_RIG_SHT_INT_NEW_CTX,
+                        s->dl_count, NAS_RIG_DOWNLINK, smc, len, dl,
+                        sizeof(dl));
+    assert(n > 0);
+    if (flip_mac)
+        dl[2] ^= 0x01;
+    send_plain_settle(r, dl, (size_t)n);
+}
+
+/* What the UE advertises (§9.11.3.54): 5G-EA0 and 5G-EA2, 5G-IA0 and
+ * 5G-IA2. */
+static const uint8_t ue_caps[] = { 0xa0, 0xa0 };
+
+/*
+ * SECURITY MODE REJECT (table 8.2.27.1.1): 7e, security header 0, message
+ * type 5f (table 9.7.1), then the 5GMM cause (V, §9.11.3.2): #23 is 0x17,
+ * #24 0x18.
+ */
+static bool is_smc_reject(const uint8_t *plain, int n, uint8_t cause)
+{
+    return n == 4 && ul_is(plain, n, 0x5f) && plain[3] == cause;
+}
+
+/*
+ * §5.4.2.3 (24501.txt:5284): the UE accepts the Security Mode Command
+ * after "performing the integrity check of the message". It fails here
+ * (one MAC octet flipped): §5.4.2.5 (5340, 5342) has the UE send a
+ * SECURITY MODE REJECT #24 "security mode rejected, unspecified", under
+ * the context in use before the procedure (5345): none yet, so plain. The
+ * new context is not taken into use and secure exchange is not
+ * established. A Security Mode Command sent plain (SHT 0) before it is
+ * discarded, unanswered (24501.txt:1101: not one of the messages listed).
+ * The correct command is then accepted.
+ */
+static void test_smc_mac_failure_rejected(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint8_t plain_smc[] = { 0x7e, 0x00, 0x5d, 0x02, 0x00, 0x02, 0xa0, 0xa0 };
+    uint8_t plain[128];
+    int before, n;
+
+    challenge_answered(&r, &s);
+    assert(nas_rig_select_algs(&s.keys, UE_NIA2, UE_NEA0) == 0);
+    s.nia = UE_NIA2;
+    s.nea = UE_NEA0;
+
+    before = r.ul_nas;
+    send_plain_settle(&r, plain_smc, sizeof(plain_smc));
+    send_smc(&r, &s, 0x02, 0, ue_caps, sizeof(ue_caps), true);
+    assert(rig_wait_ul(&r, before, 3000));
+    printf("  SMC with a bad MAC: UL %02x %02x %02x %02x len=%d active=%d "
+           "secure=%d\n", r.last_ul_nas[0], r.last_ul_nas[1],
+           r.last_ul_nas[2], r.last_ul_nas[3], r.last_ul_nas_len,
+           (int)r.e.ctx.nas_sec.active,
+           (int)r.e.ctx.secure_exchange_established);
+    assert(is_smc_reject(r.last_ul_nas, r.last_ul_nas_len, 24));
+    assert(!r.e.ctx.nas_sec.active);
+    assert(r.e.ctx.nas_sec_non_current_valid);
+    assert(!r.e.ctx.secure_exchange_established);
+
+    before = r.ul_nas;
+    send_smc(&r, &s, 0x02, 0, ue_caps, sizeof(ue_caps), false);
+    assert(rig_wait_ul(&r, before, 3000));
+    n = rig_unprotect_ul(&r, &s, plain, sizeof(plain));
+    assert(n > 3 && ul_is(plain, n, 0x5e));
+    assert(r.e.ctx.nas_sec.active && r.e.ctx.secure_exchange_established);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  SMC failing its integrity check: Security Mode Reject #24 "
+           "ok\n");
+}
+
+/*
+ * Algorithms the UE did not advertise (5G-IA1 with 5G-EA0: 0x01; 5G-IA2
+ * with 5G-EA3: 0x32), and 5G-IA0 (0x00), which §5.4.2.3 (24501.txt:5292)
+ * lets the UE accept only for emergency services or a W-AGF/5G-RG acting
+ * for another device, none of which this UE is: the command cannot be
+ * accepted, SECURITY MODE REJECT #24 (5342), plain (no context yet). The
+ * UE takes no algorithm of its own instead.
+ */
+static void test_smc_unsupported_algorithms_rejected(void)
+{
+    static const uint8_t refused[] = { 0x01, 0x32, 0x00 };
+    static struct engine_rig r;
+    struct rig_sec s;
+
+    challenge_answered(&r, &s);
+    assert(nas_rig_select_algs(&s.keys, UE_NIA2, UE_NEA0) == 0);
+    s.nia = UE_NIA2;
+    s.nea = UE_NEA0;
+    for (size_t i = 0; i < sizeof(refused); i++) {
+        int before = r.ul_nas;
+
+        send_smc(&r, &s, refused[i], 0, ue_caps, sizeof(ue_caps), false);
+        assert(rig_wait_ul(&r, before, 3000));
+        printf("  SMC algs 0x%02x: UL %02x %02x %02x %02x active=%d\n",
+               refused[i], r.last_ul_nas[0], r.last_ul_nas[1],
+               r.last_ul_nas[2], r.last_ul_nas[3],
+               (int)r.e.ctx.nas_sec.active);
+        assert(is_smc_reject(r.last_ul_nas, r.last_ul_nas_len, 24));
+        assert(!r.e.ctx.nas_sec.active);
+        assert(!r.e.ctx.secure_exchange_established);
+    }
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  SMC with algorithms the UE does not take: Security Mode Reject "
+           "#24 ok\n");
+}
+
+/*
+ * A registered UE (NIA2, NEA2, ngKSI 0) gets a Security Mode Command for
+ * its current context whose Replayed UE security capabilities say 5G-IA0
+ * only (02 a0 80): altered from what the UE sent (a0 a0). §5.4.2.5
+ * (24501.txt:5343): cause #23 "UE security capabilities mismatch". The
+ * reject leaves protected with the context in use (5345), and that context
+ * stays as it was: the next protected downlink is answered under it.
+ * A command replaying the capabilities with octets 5 and 6 at zero and
+ * spare octets 7 to 10 (§9.11.3.54: "If the network includes octets 7 to
+ * 10, then the network shall also include octets 5 to 6") replays what the
+ * UE sent, no E-UTRA algorithm: it is accepted.
+ */
+static void test_smc_replayed_caps_altered_rejected(void)
+{
+    static const uint8_t altered[] = { 0xa0, 0x80 };
+    static const uint8_t padded[] = { 0xa0, 0xa0, 0, 0, 0, 0, 0, 0 };
+    static struct engine_rig r;
+    struct ue_nas_security_ctx before_ctx;
+    struct rig_sec s;
+    uint8_t plain[128];
+    int before, n;
+
+    rig_init(&r, "208010123456789");
+    assert(rig_register(&r, &s));
+    assert(r.e.ctx.nas_sec.ngksi == 0);
+    before_ctx = r.e.ctx.nas_sec;
+
+    before = r.ul_nas;
+    send_smc(&r, &s, (uint8_t)((UE_NEA2 << 4) | UE_NIA2), 0, altered,
+             sizeof(altered), false);
+    s.dl_count++;
+    assert(rig_wait_ul(&r, before, 3000));
+    assert(r.last_ul_nas[1] == NAS_RIG_SHT_INT_CIPH);
+    n = rig_unprotect_ul(&r, &s, plain, sizeof(plain));
+    printf("  SMC with altered capabilities: n=%d %02x %02x %02x %02x\n", n,
+           plain[0], plain[1], plain[2], plain[3]);
+    assert(is_smc_reject(plain, n, 23));
+    assert(memcmp(&r.e.ctx.nas_sec.keys, &before_ctx.keys,
+                  sizeof(before_ctx.keys)) == 0);
+    assert(r.e.ctx.nas_sec.active && r.e.ctx.nas_sec.ngksi == 0);
+    assert(r.e.ctx.nas_sec.int_alg == UE_NIA2 &&
+           r.e.ctx.nas_sec.enc_alg == UE_NEA2);
+    assert_unanswered_since(&r, &s, r.ul_nas);
+
+    before = r.ul_nas;
+    send_smc(&r, &s, (uint8_t)((UE_NEA2 << 4) | UE_NIA2), 0, padded,
+             sizeof(padded), false);
+    s.dl_count++;
+    assert(rig_wait_ul(&r, before, 3000));
+    n = rig_unprotect_ul(&r, &s, plain, sizeof(plain));
+    printf("  SMC with padded capabilities: n=%d type=0x%02x\n", n,
+           n >= 3 ? plain[2] : 0);
+    assert(n > 3 && ul_is(plain, n, 0x5e));
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  SMC with altered UE security capabilities: Security Mode "
+           "Reject #23, context kept ok\n");
+}
+
 int main(void)
 {
     printf("ue_engine_ran_test\n");
@@ -4597,6 +4820,9 @@ int main(void)
     test_bad_mac_discarded();
     test_plain_identity_request_rules();
     test_plain_accept_cr_ie_after_secure_exchange_unanswered();
+    test_smc_mac_failure_rejected();
+    test_smc_unsupported_algorithms_rejected();
+    test_smc_replayed_caps_altered_rejected();
     printf("ue_engine_ran_test: all passed\n");
     return 0;
 }

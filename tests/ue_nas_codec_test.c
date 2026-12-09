@@ -711,6 +711,36 @@ static void test_decode_identity_type(void)
 }
 
 /*
+ * SECURITY MODE COMMAND, table 8.2.25.1.1: 7e 00 5d, selected algorithms
+ * 02 (NIA2, NEA0), spare and ngKSI 01, Replayed UE security capabilities
+ * LV 02 a0 a0 (§9.11.3.54), then Additional 5G security information
+ * 36 01 02 (TLV, §9.11.3.12). SECURITY MODE REJECT, table 8.2.27.1.1:
+ * 7e 00 5f and the 5GMM cause, #23 = 0x17 (§9.11.3.2).
+ */
+static void test_smc_replayed_caps_and_smc_reject(void)
+{
+    static const uint8_t smc[] = { 0x7e, 0x00, 0x5d, 0x02, 0x01,
+                                   0x02, 0xa0, 0xa0, 0x36, 0x01, 0x02 };
+    static const uint8_t smc_no_caps[] = { 0x7e, 0x00, 0x5d, 0x02, 0x00 };
+    struct ue_nas_event ev;
+    uint8_t out[8];
+
+    assert(ue_nas_decode_event(smc, sizeof(smc), &ev) == 0);
+    assert(ev.type == UE_NAS_EVENT_SECURITY_MODE_COMMAND);
+    assert(ev.sec_int_alg == 2 && ev.sec_enc_alg == 0 && ev.ngksi == 1);
+    assert(ev.has_replayed_ue_sec_cap && ev.replayed_ue_sec_cap_len == 2);
+    assert(ev.replayed_ue_sec_cap[0] == 0xa0 &&
+           ev.replayed_ue_sec_cap[1] == 0xa0);
+    assert(ev.has_additional_5g_sec_info && ev.additional_5g_sec_info == 2);
+    assert(ue_nas_decode_event(smc_no_caps, sizeof(smc_no_caps), &ev) == 0);
+    assert(!ev.has_replayed_ue_sec_cap);
+
+    assert(ue_nas_encode_security_mode_reject(out, sizeof(out), 23) == 4);
+    assert(!memcmp(out, "\x7e\x00\x5f\x17", 4));
+    assert(ue_nas_encode_security_mode_reject(out, 3, 23) == -1);
+}
+
+/*
  * IEs unknown in the Registration Accept (table 8.2.7.1.1). TS 24.007
  * V19.4.0 §11.2.5: "A type 4 IE is encoded as 'comprehension required'
  * if bits 5, 6, 7 and 8 of its IEI are set to zero. A type 6 IE is encoded as
@@ -789,5 +819,6 @@ int main(void)
     test_encode_dereg_accept();
     test_accept_comprehension_required_ie();
     test_decode_identity_type();
+    test_smc_replayed_caps_and_smc_reject();
     return 0;
 }
