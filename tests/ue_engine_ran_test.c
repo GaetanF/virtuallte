@@ -4657,6 +4657,163 @@ static void send_smc(struct engine_rig *r, struct rig_sec *s, uint8_t algs,
  * 5G-IA2. */
 static const uint8_t ue_caps[] = { 0xa0, 0xa0 };
 
+/* The last uplink in clear: as sent if plain, else verified under s. */
+static int ul_in_clear(struct engine_rig *r, struct rig_sec *s,
+                       uint8_t *plain, size_t cap)
+{
+    if (r->last_ul_nas[1] == 0x00) {
+        assert((size_t)r->last_ul_nas_len <= cap);
+        memcpy(plain, r->last_ul_nas, (size_t)r->last_ul_nas_len);
+        return r->last_ul_nas_len;
+    }
+    return rig_unprotect_ul(r, s, plain, cap);
+}
+
+/*
+ * A restarted core (an AMF that lost the UE's context; the gNB released
+ * the UE, as after an NG reset): the UE, registered with a current
+ * context (ngKSI 0), comes back on a new connection with its update,
+ * protected with that context. The core cannot verify it and answers in
+ * clear before any secure exchange on the connection, as 24501.txt:1102
+ * (a, Identity Request for the SUCI) and 1103 (b, Authentication Request)
+ * allow: the UE gives its SUCI, runs 5G AKA again with a new RAND and SQN
+ * under ngKSI 1, takes the new context into use at the Security Mode
+ * Command and is registered again; what follows is verified under the
+ * new keys.
+ */
+static void test_core_restart_reauthenticates_on_new_connection(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s, s2;
+    uint8_t dl[128], plain[256], idreq[8];
+    struct ue_nas_keys old_keys;
+    int before, n, il;
+    static const uint8_t accept[] = {
+        0x7e, 0x00, 0x42, 0x01, 0x01, 0x77, 0x00, 0x0b, 0xf2,
+        0x02, 0xf8, 0x10, 0x01, 0x00, 0x40, 0x00, 0x00, 0x00, 0x02
+    };
+
+    update_on_new_connection(&r, &s);
+    assert(r.e.ctx.nas_sec.active && r.e.ctx.nas_sec.ngksi == 0);
+    old_keys = s.keys;
+
+    /* Identity Request, SUCI (table 8.2.21.1.1), in clear. */
+    il = nb_identity_request(idreq, sizeof(idreq), 1);
+    assert(il > 0);
+    before = r.ul_nas;
+    rig_send_dl_nas(&r, idreq, (size_t)il);
+    assert(rig_wait_ul(&r, before, 3000));
+    n = ul_in_clear(&r, &s, plain, sizeof(plain));
+    printf("  restarted core, Identity Request: UL sht=0x%02x type=0x%02x "
+           "identity type=%u\n", r.last_ul_nas[1], n >= 3 ? plain[2] : 0,
+           n >= 6 ? (unsigned)(plain[5] & 0x07) : 0u);
+    /* Integrity protected with the current context (4.4.4.1), not
+     * ciphered: ciphering starts once secure exchange is established on
+     * the connection (24501.txt:1145), so a core without the context can
+     * read it (1124-1126). */
+    assert(r.last_ul_nas[1] == NAS_RIG_SHT_INT);
+    /* Identity Response (table 8.2.22.1.1): 7e 00 5c, then the 5GS mobile
+     * identity (LV-E, §9.11.3.4), type of identity in octet 4, SUCI. */
+    assert(n > 6 && ul_is(plain, n, 0x5c));
+    assert((plain[5] & 0x07) == 1);
+
+    /* 5G AKA again: a new RAND and SQN (another run), ngKSI 1. */
+    memset(&s2, 0, sizeof(s2));
+    n = nas_rig_auth_request(r.e.ctx.cfg.sim.imsi, r.auth_runs++, 1,
+                             &s2.keys, dl, sizeof(dl));
+    assert(n > 0);
+    assert(memcmp(s2.keys.kamf, old_keys.kamf, sizeof(old_keys.kamf)) != 0);
+    before = r.ul_nas;
+    rig_send_dl_nas(&r, dl, (size_t)n);
+    assert(rig_wait_ul(&r, before, 3000));
+    /* Not ciphered, as above. The core processes it whatever its MAC
+     * (24501.txt:1127, c): its plain message, after the 7-octet security
+     * header (figure 9.1.1.2), is what it reads. */
+    assert(r.last_ul_nas[1] == NAS_RIG_SHT_INT);
+    n = r.last_ul_nas_len - 7;
+    assert(n > 0 && (size_t)n <= sizeof(plain));
+    memcpy(plain, r.last_ul_nas + 7, (size_t)n);
+    printf("  restarted core, Authentication Request: UL sht=0x%02x "
+           "type=0x%02x len=%d\n", r.last_ul_nas[1], n >= 3 ? plain[2] : 0, n);
+    /* Authentication Response (table 8.2.2.1.1): RES* (IEI 2d, 16). */
+    assert(n == 21 && ul_is(plain, n, 0x57) && plain[3] == 0x2d &&
+           plain[4] == 16 && memcmp(plain + 5, s2.keys.res_star, 16) == 0);
+
+    /* Security Mode Command under ngKSI 1, the new context. */
+    s2.nia = UE_NIA2;
+    s2.nea = UE_NEA2;
+    assert(nas_rig_select_algs(&s2.keys, s2.nia, s2.nea) == 0);
+    before = r.ul_nas;
+    send_smc(&r, &s2, (uint8_t)((UE_NEA2 << 4) | UE_NIA2), 1, ue_caps,
+             sizeof(ue_caps), false);
+    s2.dl_count++;
+    assert(rig_wait_ul(&r, before, 3000));
+    assert(r.last_ul_nas[1] == NAS_RIG_SHT_INT_CIPH_NEW_CTX);
+    n = rig_unprotect_ul(&r, &s2, plain, sizeof(plain));
+    assert(n > 3 && ul_is(plain, n, 0x5e) && s2.ul_count_seen == 0);
+    assert(r.e.ctx.nas_sec.active && r.e.ctx.nas_sec.ngksi == 1);
+    assert(r.e.ctx.secure_exchange_established);
+
+    /* The Accept, protected with the new context. */
+    before = r.ul_nas;
+    rig_send_protected_dl(&r, &s2, NAS_RIG_SHT_INT_CIPH, accept,
+                          sizeof(accept));
+    assert(rig_wait_ul(&r, before, 3000));
+    n = rig_unprotect_ul(&r, &s2, plain, sizeof(plain));
+    assert(n == 3 && ul_is(plain, n, 0x43));
+    assert(rig_pump(&r, 1000, rig_registered));
+    printf("  re-registered: mm=%d ngksi=%u reg_ngksi=%u\n",
+           (int)r.e.ctx.mm.state, (unsigned)r.e.ctx.nas_sec.ngksi,
+           (unsigned)r.e.ctx.reg_ngksi);
+    assert(r.e.ctx.reg_ngksi_valid && r.e.ctx.reg_ngksi == 1);
+
+    /* Later downlink: verified under the new keys, answered next. */
+    assert_unanswered_since(&r, &s2, r.ul_nas);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  a restarted core re-authenticates the UE on a new connection "
+           "ok\n");
+}
+
+/*
+ * The same restarted core answers the update with a Registration Reject
+ * #9 (UE identity cannot be derived by the network) in clear, before any
+ * secure exchange on the connection: processed (24501.txt:1106, e). The
+ * UE deletes its 5G-GUTI and its context (§5.5.1.3.5) and, once N1 is
+ * released, registers again with its SUCI, in clear.
+ */
+static void test_core_restart_reject9_on_new_connection(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint8_t rej[16];
+    int rl = nb_registration_reject(rej, sizeof(rej), 9, -1, -1);
+
+    assert(rl > 0);
+    update_on_new_connection(&r, &s);
+    send_plain_settle(&r, rej, (size_t)rl);
+    printf("  restarted core, plain reject #9: guti_len=%zu active=%d "
+           "reg_ngksi_valid=%d mm=%d\n", r.e.ctx.guti_len,
+           (int)r.e.ctx.nas_sec.active, (int)r.e.ctx.reg_ngksi_valid,
+           (int)r.e.ctx.mm.state);
+    assert(r.e.ctx.guti_len == 0);
+    assert(!r.e.ctx.nas_sec.active && !r.e.ctx.reg_ngksi_valid);
+    assert(r.e.ctx.mm.pending_reg_type == UE_MM_REG_INITIAL);
+
+    setups_wanted = r.setup_completes + 1;
+    rig_send_rrc_release(&r);
+    assert(rig_pump(&r, 3000, setups_reached));
+    assert(r.last_setup_nas[1] == 0x00);       /* plain, no context left */
+    assert((r.last_setup_nas[3] & 0x07) == 1); /* initial (§9.11.3.7) */
+    assert(reg_request_identity_type(r.last_setup_nas,
+                                     r.last_setup_nas_len) == 1); /* SUCI */
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  a restarted core's plain reject #9 brings the SUCI back ok\n");
+}
+
 /*
  * SECURITY MODE REJECT (table 8.2.27.1.1): 7e, security header 0, message
  * type 5f (table 9.7.1), then the 5GMM cause (V, §9.11.3.2): #23 is 0x17,
@@ -4949,6 +5106,8 @@ int main(void)
     test_accept_comprehension_required_status96();
     test_mm_status_changes_nothing();
     test_plain_reject_on_new_connection_processed();
+    test_core_restart_reauthenticates_on_new_connection();
+    test_core_restart_reject9_on_new_connection();
     test_plain_reject_after_secure_exchange_discarded();
     test_plain_reject_cause76_discarded();
     test_bad_mac_discarded();
