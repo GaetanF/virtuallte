@@ -1858,6 +1858,29 @@ static int engine_real_tick(struct ue_context *ctx, uint64_t now_ms)
     }
 
     /*
+     * 5a-bis. A cell of a forbidden PLMN is selected (§5.1.3.2.1.3.3, 24501.txt:3231:
+     * "the selected cell over 3GPP access is in a forbidden PLMN"): the UE
+     * leaves PLMN-SEARCH (24501.txt:3235: left "when a cell has been
+     * selected (the new substate is NORMAL-SERVICE or LIMITED-SERVICE)") for
+     * DEREGISTERED.LIMITED-SERVICE and attempts no registration. Radio off
+     * erases the list and is the way out. Reported once, on the edge.
+     */
+    if (ue_ran_transport_is_connected(&ctx->ran) &&
+        ctx->mm.state != UE_MM_REGISTERED_HOME &&
+        engine_serving_plmn_forbidden(ctx)) {
+        if (ctx->mm.substate == UE_MM_SUB_PLMN_SEARCH)
+            ctx->mm.substate = UE_MM_SUB_LIMITED_SERVICE;
+        if (!ctx->forbidden_plmn_noted) {
+            ctx->forbidden_plmn_noted = true;
+            LOG_WRN(MM, "PLMN %s%s is forbidden: limited service, no "
+                    "registration attempted (radio off/on erases the list)",
+                    ctx->serving_plmn.mcc, ctx->serving_plmn.mnc);
+        }
+    } else if (!engine_serving_plmn_forbidden(ctx)) {
+        ctx->forbidden_plmn_noted = false;
+    }
+
+    /*
      * 5b. RRC connection setup: when MM runs a registration procedure and
      * we have a cell but no RRC connection, initiate RRC setup; the
      * Registration Request rides the RRCSetupComplete. While T3511 or
@@ -2206,6 +2229,7 @@ int ue_engine_set_radio(struct ue_engine *engine, bool on)
         engine_forget_network_context(&engine->ctx);
         /* Switched off: both forbidden lists go (§5.3.13). */
         ue_forbidden_clear_all(&engine->ctx.forbidden);
+        engine->ctx.forbidden_plmn_noted = false;
     }
 
     ue_mm_on_radio(&engine->ctx.mm, on);
@@ -2243,6 +2267,10 @@ int ue_engine_request_register(struct ue_engine *engine)
     before = engine->ctx.mm.state;
     proc_before = engine->ctx.mm.procedure;
     step_before = engine->ctx.mm.proc_step;
+    if (engine_serving_plmn_forbidden(&engine->ctx))
+        LOG_INF(MM, "registration requested, none sent: PLMN %s%s is "
+                "forbidden (radio off/on erases the list)",
+                engine->ctx.serving_plmn.mcc, engine->ctx.serving_plmn.mnc);
     ue_mm_request_register(&engine->ctx.mm);
     if (before != engine->ctx.mm.state ||
         proc_before != engine->ctx.mm.procedure ||

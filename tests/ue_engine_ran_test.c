@@ -1884,7 +1884,7 @@ static void test_cause11_forbids_serving_plmn_no_attempt(void)
     send_protected_settle(&r, &s, rej, (size_t)rl);
     assert(ue_forbidden_plmn(&r.e.ctx.forbidden, plmn));
     assert(r.e.ctx.forbidden.n_plmn == 1);
-    assert(r.e.ctx.mm.substate == UE_MM_SUB_PLMN_SEARCH);
+    assert(r.e.ctx.mm.substate == UE_MM_SUB_LIMITED_SERVICE);
 
     rig_send_rrc_release(&r);
     (void)rig_run_until(&r, 8000, 100, NULL);
@@ -1895,12 +1895,22 @@ static void test_cause11_forbids_serving_plmn_no_attempt(void)
     (void)rig_settle(&r);
     (void)rig_run_until(&r, 8000, 100, NULL);
     assert(r.setup_completes == before && r.e.ctx.rrc_state == UE_RRC_IDLE);
+    /* Limited service (24501.txt:3231, 3235), reported once. */
+    assert(r.e.ctx.mm.substate == UE_MM_SUB_LIMITED_SERVICE);
+    assert(r.e.ctx.forbidden_plmn_noted);
 
+    /* Radio off/on is the way out: the list is gone, registration goes. */
     (void)ue_engine_set_radio(&r.e, false);
     assert(!ue_forbidden_plmn(&r.e.ctx.forbidden, plmn));
+    assert(!r.e.ctx.forbidden_plmn_noted);
+    setups_wanted = r.setup_completes + 1;
+    assert(ue_engine_set_radio(&r.e, true) == 0);
+    assert(rig_pump(&r, 5000, setups_reached));   /* registers again */
+    assert(r.e.ctx.mm.substate != UE_MM_SUB_LIMITED_SERVICE);
+    (void)ue_engine_set_radio(&r.e, false);
     rig_deinit(&r);
-    printf("  #11 forbids the serving PLMN, no registration on it, radio off "
-           "erases it ok\n");
+    printf("  #11 forbids the serving PLMN: limited service, no registration "
+           "on it, radio off erases it ok\n");
 }
 
 /*

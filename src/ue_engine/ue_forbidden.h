@@ -36,7 +36,8 @@ struct ue_forbidden {
 
 /*
  * Stores the tracking area in the roaming or the regional list. An entry
- * already there * keeps its place and takes the nonint value given). The first entry of an empty pair of lists starts the periodic clear: rnd picks the
+ * already there keeps its place and takes the nonint value given. The first
+ * entry of an empty pair of lists starts the periodic clear: rnd picks the
  * delay in [12 h, 24 h], both ends included.
  */
 void ue_forbidden_add_ta(struct ue_forbidden *f, bool roaming,
