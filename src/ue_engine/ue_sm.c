@@ -392,9 +392,17 @@ void ue_sm_tick(struct ue_sm_ctx *sm, uint64_t now_ms, bool mm_registered,
         return;
     }
 
+    /*
+     * A disconnect starts the UE-requested release of an active session,
+     * which consumes it; a release already running goes on under its wait
+     * (TS 24.501 §6.4.3.2); a session still being established is given up.
+     */
     if (sm->disconnect_requested) {
         if (sm->state == UE_SM_ACTIVE) {
+            sm->disconnect_requested = false;
             sm_start_release_procedure(sm);
+        } else if (sm->state == UE_SM_RELEASING) {
+            sm->disconnect_requested = false;
         } else {
             sm_enter_inactive(sm, UE_SM_CAUSE_DISCONNECT_REQUESTED, false, true);
         }

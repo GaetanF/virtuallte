@@ -31,8 +31,10 @@
  *   - reproductions of current behaviour (repro_*): an establishment reject
  *     loop with no bound; a
  *     setup request discarded for good after a local release under the
- *     same STI; a PDU session released locally with no T3582. confirm_* pins behaviour
+ *     same STI. confirm_* pins behaviour
  *     that is right (the RRC setup retry every 3000 ms).
+ *   - a UE-requested PDU session release waits for the network's command
+ *     under the 16 s release wait.
  *   - a mobility update rejected #9 (§5.5.1.3.5) deletes the 5G-GUTI, TAI
  *     list, ngKSI and security context; once N1 is released (RRCRelease,
  *     or T3540's expiry) the initial registration leaves with the SUCI.
@@ -2020,19 +2022,21 @@ static bool sm_active(struct engine_rig *r)
 }
 
 /*
- * Repro (release without T3582): with a PDU session up, the host
- * disconnects. The UE sends PDU SESSION RELEASE REQUEST and, on its next
- * tick, with no PDU SESSION RELEASE COMMAND from the network, drops the
- * session to INACTIVE locally: the release wait it armed is cancelled
- * rather than run. TS 24.501 §6.4.3 has the UE wait in PDU SESSION INACTIVE
- * PENDING under T3582. The change that adds that wait inverts this.
+ * A UE-requested release waits for the network: with a PDU session up, the
+ * host disconnects. The UE sends PDU SESSION RELEASE REQUEST and starts the
+ * release wait (16 s, the value of T3582, TS 24.501 §6.4.3.2, 24501.txt:
+ * 14127: "the UE shall start timer T3582"); with no PDU SESSION RELEASE
+ * COMMAND yet, the session stays RELEASING under that wait, and its deadline
+ * is the engine's next one. The disconnect request is consumed by the
+ * procedure: nothing cancels it on the next tick.
  */
-static void repro_release_without_t3582(void)
+static void test_release_waits_for_command(void)
 {
     static struct engine_rig r;
     struct rig_sec s;
     uint8_t plain[256], acc[64], psi, pti;
     int before, n, an, dl_nas_before;
+    uint64_t sent_at;
 
     rig_init(&r, "208010123456789");
     assert(rig_register(&r, &s));
@@ -2052,24 +2056,26 @@ static void repro_release_without_t3582(void)
     dl_nas_before = r.dl_nas_sent;
     assert(ue_engine_request_disconnect(&r.e) == 0);
     rig_tick(&r);                    /* the release request leaves */
-    printf("  release: after one tick sm.state=%d, next deadline %llu\n",
-           (int)r.e.ctx.sm.state,
-           (unsigned long long)ue_engine_next_deadline(&r.e));
+    sent_at = r.last_tick_ms;
     assert(rig_wait_ul(&r, before, 3000));
     n = rig_unprotect_ul(&r, &s, plain, sizeof(plain));
     assert(n > 0 && ul_sm_type(plain, n, &psi, &pti) == SM_MT_REL_REQUEST);
     (void)rig_settle(&r);
-    printf("  release: after settling sm.state=%d last_cause=%d, DL NAS "
-           "sent since: %d\n", (int)r.e.ctx.sm.state,
-           (int)r.e.ctx.sm.last_cause, r.dl_nas_sent - dl_nas_before);
+    printf("  release: after settling sm.state=%d step=%d, release wait "
+           "%llu ms after the request, DL NAS sent since: %d\n",
+           (int)r.e.ctx.sm.state, (int)r.e.ctx.sm.proc_step,
+           (unsigned long long)(r.e.ctx.sm.next_step_deadline_ms - sent_at),
+           r.dl_nas_sent - dl_nas_before);
     assert(r.dl_nas_sent == dl_nas_before);        /* no Release Command */
-    assert(r.e.ctx.sm.state == UE_SM_INACTIVE);    /* not waiting on T3582 */
-    assert(r.e.ctx.sm.proc_step == UE_SM_STEP_NONE);
+    assert(r.e.ctx.sm.state == UE_SM_RELEASING);
+    assert(r.e.ctx.sm.proc_step == UE_SM_STEP_WAIT_RELEASE_COMPLETE);
     assert(!r.e.ctx.sm.disconnect_requested);
+    assert(r.e.ctx.sm.next_step_deadline_ms == sent_at + 16000);
+    assert(ue_engine_next_deadline(&r.e) <= sent_at + 16000);
 
     (void)ue_engine_set_radio(&r.e, false);
     rig_deinit(&r);
-    printf("  release without T3582 (current behaviour) ok\n");
+    printf("  a UE-requested release waits for the command ok\n");
 }
 
 static int setups_wanted;
@@ -6436,7 +6442,7 @@ int main(void)
     test_unanswered_setup_keeps_registering();
     confirm_5c_5e_retick();
     repro_setup_discarded_after_local_release_same_sti();
-    repro_release_without_t3582();
+    test_release_waits_for_command();
     test_cause9_on_update_reregisters_with_suci();
     test_cause11_forbids_serving_plmn_no_attempt();
     test_forbidden_tas_clear_deadline_and_radio_off();
