@@ -149,6 +149,8 @@ static void walk_registration_accept(const uint8_t *pdu, size_t len,
         size_t vlen;
 
         if (iei >= 0x80) {               /* type 1: IEI and value in one octet */
+            if ((iei & 0xF0) == 0xE0)    /* UE radio capability ID deletion */
+                event->has_ue_radio_cap_id_deletion = true;
             pos++;
             continue;
         }
@@ -220,8 +222,51 @@ static void walk_registration_accept(const uint8_t *pdu, size_t len,
                 event->has_t3502 = true;
             }
             break;
+        case 0x39:                       /* Pending NSSAI */
+            event->has_pending_nssai = true;
+            break;
         default:                         /* not read; skipped by its length */
             break;
+        }
+    }
+}
+
+/*
+ * Walk the optional IEs of a Registration Reject (TS 24.501 table
+ * 8.2.9.1.1), starting after the 5GMM cause. Every IE there is TLV but
+ * EAP message (78), CAG information list (75) and Extended CAG information
+ * list (71), which are TLV-E. A length that runs past the message ends the
+ * walk and keeps what was decoded. Only T3346 value (5F, GPRS timer 2,
+ * §9.11.2.4) is read.
+ */
+static void walk_registration_reject(const uint8_t *pdu, size_t len,
+                                     size_t pos, struct ue_nas_event *event)
+{
+    while (pos < len) {
+        uint8_t iei = pdu[pos];
+        const uint8_t *v;
+        size_t vlen;
+
+        if (iei == 0x78 || iei == 0x75 || iei == 0x71) {
+            if (pos + 3 > len)
+                return;
+            vlen = ((size_t)pdu[pos + 1] << 8) | pdu[pos + 2];
+            v = pdu + pos + 3;
+            pos += 3;
+        } else {
+            if (pos + 2 > len)
+                return;
+            vlen = pdu[pos + 1];
+            v = pdu + pos + 2;
+            pos += 2;
+        }
+        if (vlen > len - pos)
+            return;
+        pos += vlen;
+
+        if (iei == 0x5F && vlen == 1) {
+            event->t3346_ms = ue_nas_gprs_timer2_ms(v[0]);
+            event->has_t3346 = true;
         }
     }
 }
@@ -266,11 +311,14 @@ static int decode_mm_message(const uint8_t *pdu, size_t len,
     case NAS_MSG_REGISTRATION_REJECT:
         event->type = UE_NAS_EVENT_REGISTRATION_REJECT;
         /*
-         * Registration Reject (TS 24.501 §8.2.8):
+         * Registration Reject (TS 24.501 §8.2.9):
          *   Byte 3: 5GMM cause (mandatory, V, 1 byte)
+         *   then the optional IEs of table 8.2.9.1.1.
          */
-        if (len >= 4)
+        if (len >= 4) {
             event->mm_cause = pdu[3];
+            walk_registration_reject(pdu, len, 4, event);
+        }
         return 0;
 
     case NAS_MSG_AUTHENTICATION_REQUEST:
@@ -388,6 +436,7 @@ static int decode_mm_message(const uint8_t *pdu, size_t len,
 
     case NAS_MSG_DL_NAS_TRANSPORT:
         event->type = UE_NAS_EVENT_DL_NAS_TRANSPORT;
+        event->dl_nas_transport = true;
         /*
          * DL NAS TRANSPORT (TS 24.501 §8.2.11):
          *   Byte 3: Payload container type (4 bits, lower nibble)

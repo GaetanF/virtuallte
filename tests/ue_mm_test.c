@@ -32,6 +32,13 @@
  *     Accept's T3502 is used, else the default (§5.3.8).
  *   - a trigger while a registration procedure runs leaves that procedure
  *     as it is: no second request.
+ *   - #22 with a usable T3346 (§5.5.1.2.5, §5.5.1.3.5): counter reset, 5U2,
+ *     an ATTEMPTING substate, T3346 with the IE's value when integrity
+ *     protected, else 15 - 30 min at random; without one, the abnormal
+ *     case. T3346 holds every registration until its expiry, runs on into
+ *     DEREGISTERED, and a DL NAS TRANSPORT or a Configuration Update
+ *     Command stops it. T3540 (10 s) follows such rejects and releases N1
+ *     locally on expiry; a release by the network stops it.
  */
 #include "../src/ue_engine/ue_mm.h"
 
@@ -1471,6 +1478,331 @@ static void test_tai_change_during_update_reinitiates_mobility(void)
            "ok\n");
 }
 
+/*
+ * T3346 and T3540 (TS 24.501 §5.3.9, §5.3.1.3, §5.5.1.2.5, §5.5.1.3.5).
+ * The T3346 value IE is GPRS timer 2 (table 8.2.9.1.1, 24501.txt:15995);
+ * here it is given decoded, in ms, UINT32_MAX for "deactivated".
+ */
+static const struct ue_mm_env env_n1 = { .rrc_connected = true,
+                                         .cell_available = true,
+                                         .n1_connected = true };
+
+/*
+ * #22 with T3346, integrity protected (24501.txt:7540-7543): abort, 5U2,
+ * counter reset, DEREGISTERED.ATTEMPTING-REGISTRATION, T3346 with the IE's
+ * value; and T3540 for the release (§5.3.1.3 j 2, 24501.txt:3647). The
+ * registration stays wanted, for T3346's expiry.
+ */
+static void test_reject22_protected_starts_t3346_from_ie(void)
+{
+    struct ue_mm_ctx mm;
+    unsigned act;
+
+    mm_registration_sent(&mm, 1000);
+    mm.attempt_counter = 2;
+    act = ue_mm_on_registration_reject_ex(&mm, 22, true, true, 60000, 2000,
+                                          &env_n1);
+    printf("  #22 protected, T3346 60 s at 2000: t3346=%llu t3540=%llu "
+           "counter=%u us=%d state=%d sub=%d act=%#x\n",
+           (unsigned long long)mm.timers.t3346.expires_ms,
+           (unsigned long long)mm.timers.t3540.expires_ms,
+           (unsigned)mm.attempt_counter, (int)mm.update_status,
+           (int)mm.state, (int)mm.substate, act);
+    assert(act == UE_MM_ACT_NONE);
+    assert(mm.timers.t3346.expires_ms == 2000 + 60000);
+    assert(mm.timers.t3540.expires_ms == 2000 + 10000);
+    assert(mm.attempt_counter == 0);
+    assert(mm.update_status == UE_5U2_NOT_UPDATED);
+    assert(mm.state == UE_MM_DEREGISTERED);
+    assert(mm.substate == UE_MM_SUB_ATTEMPTING_REGISTRATION);
+    assert(mm.procedure == UE_MM_PROC_IDLE);
+    assert(mm.register_requested);
+    assert(!ue_nas_timer_running(&mm.timers.t3510));
+    assert(!ue_nas_timer_running(&mm.timers.t3511));
+    assert(!ue_nas_timer_running(&mm.timers.t3502));
+    assert(mm.last_reject_cause_code == 22);
+    assert(ue_mm_next_deadline(&mm) == 12000);
+
+    /* An update rejected so (24501.txt:8930-8933) stays REGISTERED, in
+     * ATTEMPTING-REGISTRATION-UPDATE. */
+    mm_update_sent(&mm, 5000);
+    act = ue_mm_on_registration_reject_ex(&mm, 22, true, true, 60000, 6000,
+                                          &env_n1);
+    assert(act == UE_MM_ACT_NONE);
+    assert(mm.state == UE_MM_REGISTERED_HOME);
+    assert(mm.substate == UE_MM_SUB_ATTEMPTING_REGISTRATION_UPDATE);
+    assert(mm.update_status == UE_5U2_NOT_UPDATED);
+    assert(mm.attempt_counter == 0);
+    assert(mm.timers.t3346.expires_ms == 66000);
+    assert(mm.register_requested);
+    printf("  #22 protected starts T3346 with the IE's value ok\n");
+}
+
+static uint32_t fixed_random;
+
+static uint32_t mm_fixed_random(void)
+{
+    return fixed_random;
+}
+
+/*
+ * #22 with T3346, not integrity protected (24501.txt:7544): a random value
+ * from TS 24.008's default range, 15 - 30 minutes (24008.txt:37548).
+ */
+static void test_reject22_unprotected_default_range(void)
+{
+    struct ue_mm_ctx mm;
+    int i;
+
+    for (i = 0; i < 32; i++) {
+        mm_registration_sent(&mm, 1000);
+        (void)ue_mm_on_registration_reject_ex(&mm, 22, false, true, 60000,
+                                              2000, &env_n1);
+        assert(mm.timers.t3346.expires_ms >= 2000 + 900000);
+        assert(mm.timers.t3346.expires_ms <= 2000 + 1800000);
+        assert(mm.attempt_counter == 0);
+    }
+
+    /* The draw maps onto the whole range, both ends included. */
+    ue_mm_test_set_random(mm_fixed_random);
+    fixed_random = 0;
+    mm_registration_sent(&mm, 1000);
+    (void)ue_mm_on_registration_reject_ex(&mm, 22, false, true, 60000, 2000,
+                                          &env_n1);
+    assert(mm.timers.t3346.expires_ms == 2000 + UE_MM_T3346_DEFAULT_MIN_MS);
+    fixed_random = UE_MM_T3346_DEFAULT_MAX_MS - UE_MM_T3346_DEFAULT_MIN_MS;
+    mm_registration_sent(&mm, 1000);
+    (void)ue_mm_on_registration_reject_ex(&mm, 22, false, true, 60000, 2000,
+                                          &env_n1);
+    assert(mm.timers.t3346.expires_ms == 2000 + UE_MM_T3346_DEFAULT_MAX_MS);
+    ue_mm_test_set_random(NULL);
+    printf("  #22 unprotected: T3346 within 15 - 30 min ok\n");
+}
+
+/*
+ * #22 with the IE absent, zero or deactivated is the abnormal case
+ * (24501.txt:7540): the attempt counter path, T3511, no T3346, and no T3540
+ * (§5.3.1.3 a excludes a cause handled as abnormal, 24501.txt:3597).
+ */
+static void test_reject22_without_ie_is_abnormal(void)
+{
+    static const struct { bool has; uint64_t ms; } ies[] = {
+        { false, 0 }, { true, 0 }, { true, UINT32_MAX },
+    };
+    struct ue_mm_ctx mm;
+    size_t i;
+
+    for (i = 0; i < sizeof(ies) / sizeof(ies[0]); i++) {
+        mm_registration_sent(&mm, 1000);
+        (void)ue_mm_on_registration_reject_ex(&mm, 22, true, ies[i].has,
+                                              ies[i].ms, 2000, &env_n1);
+        assert(mm.attempt_counter == 1);
+        assert(mm.timers.t3511.expires_ms == 2000 + 10000);
+        assert(!ue_nas_timer_running(&mm.timers.t3346));
+        assert(!ue_nas_timer_running(&mm.timers.t3540));
+        assert(mm.substate == UE_MM_SUB_ATTEMPTING_REGISTRATION);
+    }
+    printf("  #22 without a usable T3346 is the abnormal case ok\n");
+}
+
+/*
+ * While T3346 runs no registration starts (§5.5.1.2.7 a, 24501.txt:7718;
+ * §5.5.1.3.7 a, 24501.txt:9095): a request is recorded, of the type asked,
+ * and the expiry starts it, "if still needed" (24501.txt:7545).
+ */
+static void test_t3346_blocks_registration(void)
+{
+    struct ue_mm_ctx mm;
+    unsigned act;
+
+    mm_registration_sent(&mm, 1000);
+    (void)ue_mm_on_registration_reject_ex(&mm, 22, true, true, 60000, 2000,
+                                          &env_n1);
+    ue_mm_request_register(&mm);
+    assert(mm.procedure == UE_MM_PROC_IDLE);
+    assert(mm.register_requested);
+    act = ue_mm_tick(&mm, 61999, NULL);
+    assert(!(act & UE_MM_ACT_START_REGISTRATION));
+    assert(mm.procedure == UE_MM_PROC_IDLE);
+    act = ue_mm_tick(&mm, 62000, NULL);
+    assert(act & UE_MM_ACT_START_REGISTRATION);
+    assert(mm.procedure == UE_MM_PROC_REGISTRATION);
+    assert(mm.pending_reg_type == UE_MM_REG_INITIAL);
+    assert(!ue_nas_timer_running(&mm.timers.t3346));
+
+    /* An update trigger in REGISTERED waits for it too. */
+    mm_update_sent(&mm, 5000);
+    (void)ue_mm_on_registration_reject_ex(&mm, 22, true, true, 60000, 6000,
+                                          &env_n1);
+    ue_mm_request_mobility_update(&mm);
+    ue_mm_request_periodic_update(&mm);
+    assert(mm.procedure == UE_MM_PROC_IDLE);
+    assert(!(ue_mm_tick(&mm, 65999, NULL) & UE_MM_ACT_START_REGISTRATION));
+    assert(ue_mm_tick(&mm, 66000, NULL) & UE_MM_ACT_START_REGISTRATION);
+    assert(mm.procedure == UE_MM_PROC_REGISTRATION);
+    assert(mm.pending_reg_type == UE_MM_REG_MOBILITY_UPDATE);
+    assert(mm.pending_reg_trigger == UE_MM_REG_TRIGGER_PERIODIC_UPDATE);
+
+    /* Nothing wanted at expiry: nothing starts. */
+    mm_registration_sent(&mm, 1000);
+    (void)ue_mm_on_registration_reject_ex(&mm, 22, true, true, 60000, 2000,
+                                          &env_n1);
+    mm.register_requested = false;
+    assert(ue_mm_tick(&mm, 62000, NULL) == UE_MM_ACT_NONE);
+    assert(mm.procedure == UE_MM_PROC_IDLE);
+    printf("  T3346 holds every registration until it expires ok\n");
+}
+
+/*
+ * T3346 runs on when the UE enters DEREGISTERED and stays switched on with
+ * the same USIM (24501.txt:4109): radio off and on keeps it, and the
+ * initial registration then asked for waits for it.
+ */
+static void test_t3346_kept_on_deregistered(void)
+{
+    struct ue_mm_ctx mm;
+
+    mm_update_sent(&mm, 5000);
+    (void)ue_mm_on_registration_reject_ex(&mm, 22, true, true, 60000, 6000,
+                                          &env_n1);
+    ue_mm_on_radio(&mm, false);
+    ue_mm_on_radio(&mm, true);
+    assert(mm.state == UE_MM_DEREGISTERED);
+    assert(mm.timers.t3346.expires_ms == 66000);
+    ue_mm_request_register(&mm);
+    assert(mm.procedure == UE_MM_PROC_IDLE);
+    assert(mm.timers.t3346.expires_ms == 66000);
+    assert(ue_mm_tick(&mm, 66000, NULL) & UE_MM_ACT_START_REGISTRATION);
+    assert(mm.pending_reg_type == UE_MM_REG_INITIAL);
+    printf("  T3346 kept on entering DEREGISTERED ok\n");
+}
+
+/* A registered UE whose update was rejected #22 with T3346 at 6000. */
+static void mm_update_congested(struct ue_mm_ctx *mm)
+{
+    mm_update_sent(mm, 5000);
+    (void)ue_mm_on_registration_reject_ex(mm, 22, true, true, 60000, 6000,
+                                          &env_n1);
+    assert(ue_nas_timer_running(&mm->timers.t3346));
+}
+
+/*
+ * A DL NAS TRANSPORT stops T3346 (24501.txt:6479); the update is then
+ * started "if still necessary" (24501.txt:8935).
+ */
+static void test_t3346_stopped_by_dl_nas_transport(void)
+{
+    struct ue_mm_ctx mm;
+    unsigned act;
+
+    mm_update_congested(&mm);
+    act = ue_mm_on_dl_nas_transport(&mm);
+    assert(!ue_nas_timer_running(&mm.timers.t3346));
+    assert(act & UE_MM_ACT_START_REGISTRATION);
+    assert(mm.procedure == UE_MM_PROC_REGISTRATION);
+
+    /* With T3346 not running it changes nothing. */
+    mm_registration_sent(&mm, 1000);
+    assert(ue_mm_on_dl_nas_transport(&mm) == UE_MM_ACT_NONE);
+    assert(mm.proc_step == UE_MM_STEP_WAIT_REGISTRATION_RESPONSE);
+    printf("  DL NAS TRANSPORT stops T3346 ok\n");
+}
+
+/* A Configuration Update Command stops T3346 (24501.txt:5662). */
+static void test_t3346_stopped_by_config_update_command(void)
+{
+    struct ue_mm_ctx mm;
+    unsigned act;
+
+    mm_update_congested(&mm);
+    act = ue_mm_on_configuration_update_command(&mm);
+    assert(!ue_nas_timer_running(&mm.timers.t3346));
+    assert(act & UE_MM_ACT_START_REGISTRATION);
+    printf("  Configuration Update Command stops T3346 ok\n");
+}
+
+/*
+ * T3540 (10 s, 24501.txt:43807): started by the Reject, its expiry
+ * releases N1 locally (24501.txt:3657). Started for #22 with T3346 (j),
+ * #9 and #10 (c) and a cause of (a) not handled as abnormal (#11); not for
+ * a cause handled as abnormal (#111). With no N1 left it does nothing.
+ */
+static void test_t3540_started_on_reject_and_releases_n1(void)
+{
+    static const uint8_t starts[] = { 9, 10, 11 };
+    struct ue_mm_ctx mm;
+    unsigned act;
+    size_t i;
+
+    mm_registration_sent(&mm, 1000);
+    (void)ue_mm_on_registration_reject_ex(&mm, 22, true, true, 60000, 2000,
+                                          &env_n1);
+    assert(mm.timers.t3540.expires_ms == 12000);
+    act = ue_mm_tick(&mm, 11999, &env_n1);
+    assert(!(act & UE_MM_ACT_LOCAL_RELEASE_N1));
+    act = ue_mm_tick(&mm, 12000, &env_n1);
+    printf("  T3540 at 12000: act=%#x running=%d\n", act,
+           (int)ue_nas_timer_running(&mm.timers.t3540));
+    assert(act & UE_MM_ACT_LOCAL_RELEASE_N1);
+    assert(!ue_nas_timer_running(&mm.timers.t3540));
+
+    for (i = 0; i < sizeof(starts); i++) {
+        mm_registration_sent(&mm, 1000);
+        (void)ue_mm_on_registration_reject_ex(&mm, starts[i], true, false, 0,
+                                              2000, &env_n1);
+        assert(mm.timers.t3540.expires_ms == 12000);
+    }
+    mm_registration_sent(&mm, 1000);
+    (void)ue_mm_on_registration_reject_ex(&mm, 111, true, false, 0, 2000,
+                                          &env_n1);
+    assert(!ue_nas_timer_running(&mm.timers.t3540));
+
+    /* N1 already gone at expiry: nothing to release. */
+    mm_registration_sent(&mm, 1000);
+    (void)ue_mm_on_registration_reject_ex(&mm, 11, true, false, 0, 2000,
+                                          &env_n1);
+    assert(ue_mm_tick(&mm, 12000, &env_cell) == UE_MM_ACT_NONE);
+    assert(!ue_nas_timer_running(&mm.timers.t3540));
+    printf("  T3540 releases N1 10 s after the reject ok\n");
+}
+
+/*
+ * The network releasing N1 (RRCRelease, 24501.txt:3592) stops T3540, also
+ * in DEREGISTERED; so does radio off.
+ */
+static void test_t3540_stopped_on_rrc_release(void)
+{
+    struct ue_mm_ctx mm;
+
+    mm_registration_sent(&mm, 1000);
+    (void)ue_mm_on_registration_reject_ex(&mm, 22, true, true, 60000, 2000,
+                                          &env_n1);
+    ue_mm_on_idle(&mm, 3000);
+    assert(!ue_nas_timer_running(&mm.timers.t3540));
+    assert(ue_nas_timer_running(&mm.timers.t3346));
+    assert(ue_mm_next_deadline(&mm) == 62000);
+
+    mm_registration_sent(&mm, 1000);
+    (void)ue_mm_on_registration_reject_ex(&mm, 11, true, false, 0, 2000,
+                                          &env_n1);
+    ue_mm_on_radio(&mm, false);
+    assert(!ue_nas_timer_running(&mm.timers.t3540));
+    printf("  T3540 stopped when N1 is released ok\n");
+}
+
+/* §5.3.1.3 b (24501.txt:3599): the Accept the engine finds expecting the
+ * release starts T3540 through this entry. */
+static void test_t3540_start_entry(void)
+{
+    struct ue_mm_ctx mm;
+
+    ue_mm_init(&mm, true, true);
+    ue_mm_start_t3540(&mm, 4000);
+    assert(mm.timers.t3540.expires_ms == 14000);
+    assert(ue_mm_next_deadline(&mm) == 14000);
+    printf("  T3540 started for 10000 ms ok\n");
+}
+
 int main(void)
 {
     printf("ue_mm_test\n");
@@ -1530,6 +1862,16 @@ int main(void)
     test_trigger_during_procedure_keeps_it();
     test_t3511_kept_on_connected();
     test_accept_t3502_values();
+    test_reject22_protected_starts_t3346_from_ie();
+    test_reject22_unprotected_default_range();
+    test_reject22_without_ie_is_abnormal();
+    test_t3346_blocks_registration();
+    test_t3346_kept_on_deregistered();
+    test_t3346_stopped_by_dl_nas_transport();
+    test_t3346_stopped_by_config_update_command();
+    test_t3540_started_on_reject_and_releases_n1();
+    test_t3540_stopped_on_rrc_release();
+    test_t3540_start_entry();
     printf("ue_mm_test: all passed\n");
     return 0;
 }

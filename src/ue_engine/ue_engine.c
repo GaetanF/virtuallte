@@ -478,7 +478,7 @@ static void engine_drop_tai_list_unless_registered(struct ue_context *ctx)
 
 static void engine_process_nas_event(struct ue_context *ctx,
                                      const struct ue_nas_event *event,
-                                     uint64_t now_ms);
+                                     uint64_t now_ms, bool integrity_ok);
 
 static int verify_smc_new_context_mac(struct ue_context *ctx,
                                       const struct ue_nas_security_ctx *base_ctx,
@@ -610,6 +610,9 @@ static int decode_and_process_nas(struct ue_context *ctx,
     struct ue_nas_event event;
     const uint8_t *plain = nas_pdu;
     size_t plain_len = nas_len;
+    /* This message passed the integrity check of the current 5G NAS
+     * security context: its MAC verified, so not under NIA0. */
+    bool integrity_ok = false;
 
     if (nas_len >= 2 && nas_pdu[0] == NAS_EPD_5GMM &&
         nas_pdu[1] != NAS_SHT_NOT_PROTECTED) {
@@ -671,6 +674,7 @@ static int decode_and_process_nas(struct ue_context *ctx,
                 LOG_WRN(NAS, "NAS protected DL unprotect failed (active ctx), dropping");
                 return -1;
             }
+            integrity_ok = ctx->nas_sec.int_alg != UE_NIA0;
             ctx->dl_sec_hdr_valid = true;
             ctx->dl_sec_hdr_sht = sht;
             ctx->dl_sec_hdr_mac = ((uint32_t)nas_pdu[2] << 24) |
@@ -690,7 +694,7 @@ static int decode_and_process_nas(struct ue_context *ctx,
     LOG_TRC(NAS, "NAS PDU decoded, security %s", ctx->nas_sec.active ? "active" : "inactive");
     LOG_DBG(NAS, "NAS event decoded: type=%d epd=0x%02x msg=0x%02x len=%zu",
             event.type, event.raw_epd, event.raw_msg_type, plain_len);
-    engine_process_nas_event(ctx, &event, now_ms);
+    engine_process_nas_event(ctx, &event, now_ms, integrity_ok);
     return 0;
 }
 
@@ -703,10 +707,13 @@ static int decode_and_process_nas(struct ue_context *ctx,
  *   - src/ue/nas/mm/register.cpp  : receiveRegistrationAccept/Reject
  *   - src/ue/nas/sm/establishment.cpp : receiveEstablishmentAccept/Reject
  *   - src/ue/nas/sm/release.cpp   : receiveReleaseCommand
+ *
+ * integrity_ok: the message passed the integrity check of the current 5G
+ * NAS security context.
  */
 static void engine_process_nas_event(struct ue_context *ctx,
                                      const struct ue_nas_event *event,
-                                     uint64_t now_ms)
+                                     uint64_t now_ms, bool integrity_ok)
 {
     enum ue_mm_state mm_before;
     enum ue_sm_state sm_before;
@@ -721,6 +728,11 @@ static void engine_process_nas_event(struct ue_context *ctx,
     sm_proc_before = ctx->sm.procedure;
     mm_step_before = ctx->mm.proc_step;
     sm_step_before = ctx->sm.proc_step;
+
+    /* A DL NAS TRANSPORT, whatever it carries, stops T3346 (§5.4.5.3.3). */
+    if (event->dl_nas_transport)
+        engine_apply_mm_actions(ctx, ue_mm_on_dl_nas_transport(&ctx->mm),
+                                now_ms);
 
     switch (event->type) {
     case UE_NAS_EVENT_REGISTRATION_ACCEPT:
@@ -744,6 +756,22 @@ static void engine_process_nas_event(struct ue_context *ctx,
             LOG_INF(MM, "Registration Accept received");
             ctx->waiting_core_response = false;
             ue_mm_on_registration_accept_ex(&ctx->mm, &v);
+
+            /*
+             * §5.3.1.3 b: the request left from
+             * 5GMM-IDLE (in the RRCSetupComplete) with "No follow-on request
+             * pending" and no Uplink data status, the Accept carries no
+             * Pending NSSAI nor UE radio capability ID deletion indication,
+             * and no user plane is set up: the network is expected to
+             * release N1, and T3540 supervises that.
+             */
+            if (ctx->initial_reg_valid && !ctx->initial_reg_opts.follow_on &&
+                !ctx->initial_reg_opts.has_ul_data_status &&
+                !event->has_pending_nssai &&
+                !event->has_ue_radio_cap_id_deletion &&
+                ctx->up.state != UE_UP_ACTIVE &&
+                ctx->mm.state == UE_MM_REGISTERED_HOME)
+                ue_mm_start_t3540(&ctx->mm, now_ms);
         }
 
         if (event->has_guti && event->guti_len > 0 &&
@@ -794,10 +822,12 @@ static void engine_process_nas_event(struct ue_context *ctx,
         struct ue_mm_env mm_env = engine_mm_env(ctx);
         unsigned actions;
 
-        LOG_WRN(MM, "Registration Reject cause=%u", event->mm_cause);
+        LOG_WRN(MM, "Registration Reject cause=%u%s", event->mm_cause,
+                integrity_ok ? " (integrity protected)" : "");
         ctx->waiting_core_response = false;
-        actions = ue_mm_on_registration_reject(&ctx->mm, event->mm_cause,
-                                               now_ms, &mm_env);
+        actions = ue_mm_on_registration_reject_ex(
+            &ctx->mm, event->mm_cause, integrity_ok, event->has_t3346,
+            event->t3346_ms, now_ms, &mm_env);
         engine_apply_mm_actions(ctx, actions, now_ms);
         break;
     }
@@ -1257,6 +1287,9 @@ static void engine_process_nas_event(struct ue_context *ctx,
          */
         LOG_INF(MM, "Configuration Update Command received (ack_requested=%d)",
                 event->config_update_ack_requested);
+        /* §5.4.4.3: T3346 stops. */
+        engine_apply_mm_actions(
+            ctx, ue_mm_on_configuration_update_command(&ctx->mm), now_ms);
         if (event->config_update_ack_requested) {
             uint8_t nas_buf[8];
             int nas_len = ue_nas_encode_configuration_update_complete(nas_buf, sizeof(nas_buf));

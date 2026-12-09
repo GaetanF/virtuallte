@@ -15,7 +15,15 @@ enum {
     UE_MM_T3511_MS = 10000,
     UE_MM_T3502_DEFAULT_MS = 720000,     /* 12 min */
     UE_MM_T3512_DEFAULT_MS = 3240000,    /* 54 min */
+    UE_MM_T3540_MS = 10000,
 };
+
+/* T3346 when a Registration Reject that is not integrity protected carries
+ * one: "chosen randomly from a default value range of 15 - 30 minutes"
+ * (TS 24.008 table 11.3a, T3346, NOTE 7), as TS 24.501 §5.5.1.2.5 and
+ * §5.5.1.3.5 refer to it. */
+#define UE_MM_T3346_DEFAULT_MIN_MS  900000u
+#define UE_MM_T3346_DEFAULT_MAX_MS 1800000u
 
 /* The 5GMM timers (TS 24.501 §10.2) and the network-provided values of the
  * two that the network sets. */
@@ -108,8 +116,8 @@ void ue_mm_on_registration_accept_ex(struct ue_mm_ctx *mm,
 /* 5GMM-CONNECTED entered, an initial NAS message having left: T3512 stops
  * (§5.3.7). */
 void ue_mm_on_connected(struct ue_mm_ctx *mm);
-/* 5GMM-CONNECTED left for 5GMM-IDLE: while REGISTERED, T3512 starts with
- * its value, unless deactivated (§5.3.7). */
+/* 5GMM-CONNECTED left for 5GMM-IDLE: T3540 stops (N1 is released); while
+ * REGISTERED, T3512 starts with its value, unless deactivated (§5.3.7). */
 void ue_mm_on_idle(struct ue_mm_ctx *mm, uint64_t now_ms);
 /* gmm_cause: the raw 5GMM cause octet (TS 24.501 §9.11.3.2), kept in
  * last_reject_cause_code until the next attempt. A temporary cause counts
@@ -118,6 +126,33 @@ void ue_mm_on_idle(struct ue_mm_ctx *mm, uint64_t now_ms);
 unsigned ue_mm_on_registration_reject(struct ue_mm_ctx *mm, uint8_t gmm_cause,
                                       uint64_t now_ms,
                                       const struct ue_mm_env *env);
+/*
+ * The Reject as it arrived: integrity_protected when its MAC was verified
+ * with the current 5G NAS security context; the T3346 value IE, if any, in
+ * ms (UINT32_MAX for "deactivated"). #22 with a T3346 neither zero nor
+ * deactivated holds the registration under T3346 (§5.5.1.2.5,
+ * §5.5.1.3.5); otherwise as ue_mm_on_registration_reject. T3540 starts
+ * for the causes of §5.3.1.3 a, c and j.
+ */
+unsigned ue_mm_on_registration_reject_ex(struct ue_mm_ctx *mm,
+                                         uint8_t gmm_cause,
+                                         bool integrity_protected,
+                                         bool has_t3346, uint64_t t3346_ms,
+                                         uint64_t now_ms,
+                                         const struct ue_mm_env *env);
+/* A DL NAS TRANSPORT (§5.4.5.3.3) or a Configuration Update Command
+ * (§5.4.4.3) was received: T3346 stops, and a registration still wanted
+ * starts. Returns the ue_mm_action bits. */
+unsigned ue_mm_on_dl_nas_transport(struct ue_mm_ctx *mm);
+unsigned ue_mm_on_configuration_update_command(struct ue_mm_ctx *mm);
+/* T3540 starts (§5.3.1.3): the network is expected to release N1, and the
+ * UE releases it locally on expiry. */
+void ue_mm_start_t3540(struct ue_mm_ctx *mm, uint64_t now_ms);
+#ifdef VLTE_TEST_HOOKS
+/* Test builds only: the T3346 default value is drawn from fn instead of
+ * the system entropy source; NULL restores it. */
+void ue_mm_test_set_random(uint32_t (*fn)(void));
+#endif
 /* The lower layers failed (the cell is lost) before the Accept or Reject
  * (§5.5.1.2.7 e, §5.5.1.3.7 e): counted only once the Registration Request
  * has left. Returns the ue_mm_action bits; env may be NULL. */

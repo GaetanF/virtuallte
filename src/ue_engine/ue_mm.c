@@ -4,6 +4,8 @@
 
 #include <stdio.h>
 #include <string.h>
+#include <unistd.h>
+#include <sys/random.h>
 
 #include "../common/log.h"
 
@@ -298,12 +300,18 @@ static unsigned mm_registration_failed(struct ue_mm_ctx *mm, uint64_t now_ms,
 }
 
 /*
- * T3511 or T3502 expired: the registration restarts "if still required"
- * (Table 10.2.1), unless a procedure already runs.
+ * T3511, T3502 or T3346 expired (or T3346 stopped): the registration
+ * restarts "if still required" (Table 10.2.1, §5.5.1.2.5 #22), unless a
+ * procedure already runs or another of them still runs.
  */
 static unsigned mm_restart_if_required(struct ue_mm_ctx *mm)
 {
     if (!mm->register_requested || mm->procedure != UE_MM_PROC_IDLE)
+        return UE_MM_ACT_NONE;
+    /* Another back-off still holds the attempt. */
+    if (ue_nas_timer_running(&mm->timers.t3346) ||
+        ue_nas_timer_running(&mm->timers.t3511) ||
+        ue_nas_timer_running(&mm->timers.t3502))
         return UE_MM_ACT_NONE;
     if (mm->state != UE_MM_DEREGISTERED && mm->state != UE_MM_REGISTERED_HOME)
         return UE_MM_ACT_NONE;
@@ -423,6 +431,9 @@ void ue_mm_on_radio(struct ue_mm_ctx *mm, bool on)
         ue_nas_timer_stop(&mm->timers.t3511);
         ue_nas_timer_stop(&mm->timers.t3502);
         mm_stop_t3512(mm);
+        /* No N1 connection is left to supervise. T3346 runs on: the UE
+         * stays switched on with the same USIM (§5.3.9). */
+        ue_nas_timer_stop(&mm->timers.t3540);
         return;
     }
 
@@ -514,9 +525,33 @@ static bool mm_procedure_running(const struct ue_mm_ctx *mm)
     return true;
 }
 
+/*
+ * While T3346 runs no registration starts, initial (§5.5.1.2.7 a) or update
+ * (§5.5.1.3.7 a): the exceptions are emergency, high priority, a network
+ * de-registration with re-registration required, paging and the other
+ * cases this UE does not have or that are only permitted, not required
+ * (an update in 5GMM-CONNECTED). The request is recorded, with its type,
+ * and T3346's expiry or stop starts it.
+ */
+static bool mm_t3346_defers(struct ue_mm_ctx *mm)
+{
+    if (!ue_nas_timer_running(&mm->timers.t3346))
+        return false;
+    mm->register_requested = true;
+    LOG_DBG(MM, "registration requested: waits for T3346 (congestion)");
+    return true;
+}
+
 void ue_mm_request_register(struct ue_mm_ctx *mm)
 {
-    if (mm_procedure_running(mm) || mm_request_deferred(mm))
+    if (mm_procedure_running(mm))
+        return;
+    if (ue_nas_timer_running(&mm->timers.t3346)) {
+        mm_set_pending_initial_registration(mm);
+        (void)mm_t3346_defers(mm);
+        return;
+    }
+    if (mm_request_deferred(mm))
         return;
     mm->register_requested = true;
     mm_set_pending_initial_registration(mm);
@@ -525,7 +560,14 @@ void ue_mm_request_register(struct ue_mm_ctx *mm)
 
 void ue_mm_request_mobility_update(struct ue_mm_ctx *mm)
 {
-    if (mm_procedure_running(mm) || mm_request_deferred(mm))
+    if (mm_procedure_running(mm))
+        return;
+    if (ue_nas_timer_running(&mm->timers.t3346)) {
+        mm_set_pending_mobility_update(mm);
+        (void)mm_t3346_defers(mm);
+        return;
+    }
+    if (mm_request_deferred(mm))
         return;
     mm->register_requested = true;
     mm_set_pending_mobility_update(mm);
@@ -534,7 +576,14 @@ void ue_mm_request_mobility_update(struct ue_mm_ctx *mm)
 
 void ue_mm_request_periodic_update(struct ue_mm_ctx *mm)
 {
-    if (mm_procedure_running(mm) || mm_request_deferred(mm))
+    if (mm_procedure_running(mm))
+        return;
+    if (ue_nas_timer_running(&mm->timers.t3346)) {
+        mm_set_pending_periodic_update(mm);
+        (void)mm_t3346_defers(mm);
+        return;
+    }
+    if (mm_request_deferred(mm))
         return;
     mm->register_requested = true;
     mm_set_pending_periodic_update(mm);
@@ -662,6 +711,8 @@ void ue_mm_on_connected(struct ue_mm_ctx *mm)
 
 void ue_mm_on_idle(struct ue_mm_ctx *mm, uint64_t now_ms)
 {
+    /* N1 is released: T3540 has nothing left to supervise (§5.3.1.3). */
+    ue_nas_timer_stop(&mm->timers.t3540);
     if (mm->state != UE_MM_REGISTERED_HOME || mm->timers.t3512_value_ms == 0)
         return;
     ue_nas_timer_start(&mm->timers.t3512, now_ms, mm->timers.t3512_value_ms);
@@ -719,11 +770,149 @@ unsigned ue_mm_on_registration_reject(struct ue_mm_ctx *mm, uint8_t gmm_cause,
                                       uint64_t now_ms,
                                       const struct ue_mm_env *env)
 {
+    return ue_mm_on_registration_reject_ex(mm, gmm_cause, false, false, 0,
+                                           now_ms, env);
+}
+
+#ifdef VLTE_TEST_HOOKS
+static uint32_t (*mm_test_random)(void);
+
+void ue_mm_test_set_random(uint32_t (*fn)(void))
+{
+    mm_test_random = fn;
+}
+#endif
+
+/*
+ * The T3346 default value: uniform over 15 - 30 minutes, both ends
+ * included, from the system entropy source (each instance is its own
+ * process and draws its own). Should that source fail, the longest value
+ * of the range is used.
+ */
+static uint64_t mm_t3346_default_ms(void)
+{
+    const uint32_t span = UE_MM_T3346_DEFAULT_MAX_MS -
+                          UE_MM_T3346_DEFAULT_MIN_MS + 1;
+    uint32_t r;
+
+#ifdef VLTE_TEST_HOOKS
+    if (mm_test_random)
+        return UE_MM_T3346_DEFAULT_MIN_MS + mm_test_random() % span;
+#endif
+    if (getentropy(&r, sizeof(r)) != 0) {
+        LOG_WRN(MM, "no system entropy for T3346: the longest default used");
+        return UE_MM_T3346_DEFAULT_MAX_MS;
+    }
+    return UE_MM_T3346_DEFAULT_MIN_MS + r % span;
+}
+
+void ue_mm_start_t3540(struct ue_mm_ctx *mm, uint64_t now_ms)
+{
+    ue_nas_timer_start(&mm->timers.t3540, now_ms, UE_MM_T3540_MS);
+    LOG_DBG(MM, "T3540 started: %u ms", (unsigned)UE_MM_T3540_MS);
+}
+
+/*
+ * §5.3.1.3 a: T3540 starts for #7, #11, #12, #13, #15,
+ * #27, #31, #62, #72 to #76, #78 and #80 unless the cause is handled as an
+ * abnormal case; c: for #9 and #10 whatever their handling.
+ */
+static bool mm_reject_starts_t3540(uint8_t gmm_cause, bool abnormal)
+{
+    switch (gmm_cause) {
+    case 9: case 10:
+        return true;
+    case 7: case 11: case 12: case 13: case 15: case 27: case 31: case 62:
+    case 72: case 73: case 74: case 75: case 76: case 78: case 80:
+        return !abnormal;
+    default:
+        return false;
+    }
+}
+
+/*
+ * #22 with a T3346 neither zero nor deactivated (§5.5.1.2.5, §5.5.1.3.5):
+ * the procedure is aborted, 5U2, the attempt counter reset; an initial
+ * registration waits in DEREGISTERED.ATTEMPTING-REGISTRATION, an update in
+ * REGISTERED.ATTEMPTING-REGISTRATION-UPDATE. T3346 restarts with the IE's
+ * value when the Reject was integrity protected, else with a random
+ * default. The registration stays wanted: T3346's expiry or stop starts it.
+ */
+static void mm_reject_congestion(struct ue_mm_ctx *mm, bool integrity_protected,
+                                 uint64_t t3346_ms, uint64_t now_ms)
+{
+    uint64_t value = integrity_protected ? t3346_ms : mm_t3346_default_ms();
+
+    mm->last_reject_class = UE_REJECT_TEMPORARY;
+    mm->last_reject_cause_code = UE_MM_REG_REJECT_CONGESTION;
+    mm->last_cause = UE_MM_CAUSE_REGISTRATION_REJECTED;
+    mm->procedure = UE_MM_PROC_IDLE;
+    mm->proc_step = UE_MM_STEP_NONE;
+    mm->update_status = UE_5U2_NOT_UPDATED;
+    mm->attempt_counter = 0;
+    if (mm->pending_reg_type == UE_MM_REG_INITIAL) {
+        mm->state = UE_MM_DEREGISTERED;
+        mm->substate = UE_MM_SUB_ATTEMPTING_REGISTRATION;
+        mm_stop_t3512(mm);
+    } else {
+        mm->substate = UE_MM_SUB_ATTEMPTING_REGISTRATION_UPDATE;
+    }
+    ue_nas_timer_stop(&mm->timers.t3346);
+    ue_nas_timer_start(&mm->timers.t3346, now_ms, value);
+    LOG_WRN(MM, "registration rejected for congestion: next attempt in "
+            "%llu ms (T3346, %s)", (unsigned long long)value,
+            integrity_protected ? "network value" : "default range");
+}
+
+unsigned ue_mm_on_registration_reject_ex(struct ue_mm_ctx *mm,
+                                         uint8_t gmm_cause,
+                                         bool integrity_protected,
+                                         bool has_t3346, uint64_t t3346_ms,
+                                         uint64_t now_ms,
+                                         const struct ue_mm_env *env)
+{
+    bool t3346_usable = has_t3346 && t3346_ms != 0 && t3346_ms != UINT32_MAX;
+    unsigned actions;
+
     ue_nas_timer_stop(&mm->timers.t3510);
-    if (ue_mm_registration_active(mm) &&
-        mm->register_requested)
-        return mm_handle_reject_by_procedure(mm, gmm_cause, now_ms, env);
-    return UE_MM_ACT_NONE;
+    if (!ue_mm_registration_active(mm) || !mm->register_requested)
+        return UE_MM_ACT_NONE;
+
+    if (gmm_cause == UE_MM_REG_REJECT_CONGESTION && t3346_usable &&
+        mm->procedure == UE_MM_PROC_REGISTRATION &&
+        mm->proc_step == UE_MM_STEP_WAIT_REGISTRATION_RESPONSE) {
+        mm_reject_congestion(mm, integrity_protected, t3346_ms, now_ms);
+        /* §5.3.1.3 j 2. */
+        ue_mm_start_t3540(mm, now_ms);
+        return UE_MM_ACT_NONE;
+    }
+
+    actions = mm_handle_reject_by_procedure(mm, gmm_cause, now_ms, env);
+    if (mm_reject_starts_t3540(gmm_cause,
+                               mm->last_reject_class == UE_REJECT_TEMPORARY))
+        ue_mm_start_t3540(mm, now_ms);
+    return actions;
+}
+
+/* T3346 stopped by a message (§5.4.4.3, §5.4.5.3.3): what it held starts
+ * if still needed (§5.5.1.2.5, §5.5.1.3.5 #22). */
+static unsigned mm_stop_t3346(struct ue_mm_ctx *mm)
+{
+    if (!ue_nas_timer_running(&mm->timers.t3346))
+        return UE_MM_ACT_NONE;
+    ue_nas_timer_stop(&mm->timers.t3346);
+    LOG_INF(MM, "T3346 stopped by the network");
+    return mm_restart_if_required(mm);
+}
+
+unsigned ue_mm_on_dl_nas_transport(struct ue_mm_ctx *mm)
+{
+    return mm_stop_t3346(mm);
+}
+
+unsigned ue_mm_on_configuration_update_command(struct ue_mm_ctx *mm)
+{
+    return mm_stop_t3346(mm);
 }
 
 unsigned ue_mm_tick(struct ue_mm_ctx *mm, uint64_t now_ms,
@@ -746,6 +935,26 @@ unsigned ue_mm_tick(struct ue_mm_ctx *mm, uint64_t now_ms,
     }
     if (ue_nas_timer_expired(&mm->timers.t3502, now_ms))
         actions |= mm_on_t3502_expiry(mm);
+
+    /* T3346, the congestion back-off, holds it too. */
+    if (ue_nas_timer_expired(&mm->timers.t3346, now_ms)) {
+        ue_nas_timer_stop(&mm->timers.t3346);
+        LOG_INF(MM, "T3346 expired");
+        actions |= mm_restart_if_required(mm);
+    }
+
+    /*
+     * T3540 expiry (§5.3.1.3): the network did not
+     * release N1 in time, the UE releases it locally. With no N1 left
+     * there is nothing to release.
+     */
+    if (ue_nas_timer_expired(&mm->timers.t3540, now_ms)) {
+        ue_nas_timer_stop(&mm->timers.t3540);
+        if (env && env->n1_connected) {
+            LOG_WRN(MM, "T3540 expired: N1 released locally");
+            actions |= UE_MM_ACT_LOCAL_RELEASE_N1;
+        }
+    }
 
     /*
      * T3512, and the periodic update it left waiting for NORMAL-SERVICE and

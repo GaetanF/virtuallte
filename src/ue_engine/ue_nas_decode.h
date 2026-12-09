@@ -127,6 +127,13 @@ struct ue_nas_event {
      * Request. */
     bool has_t3346;
     uint32_t t3346_ms;           /* GPRS timer 2; UINT32_MAX = deactivated */
+    /* Registration Accept (table 8.2.7.1.1): Pending NSSAI (IEI 39) and
+     * UE radio capability ID deletion indication (IEI E-) present. */
+    bool has_pending_nssai;
+    bool has_ue_radio_cap_id_deletion;
+    /* The 5GMM message was a DL NAS TRANSPORT, whatever its payload (an SM
+     * message inside is decoded into this same event). */
+    bool dl_nas_transport;
 
     /* SM fields (PDU Session Accept/Reject/Release) */
     uint8_t psi;                 /* PDU Session Identity (0-15) */

@@ -47,6 +47,10 @@
  *     the protected periodic registration update (type 3). A late
  *     RRCSetup with nothing to send is no N1 connection: T3512 keeps
  *     running and its update completes that RRC setup.
+ *   - #22 with T3346 (§5.5.1.2.5, §5.5.1.3.5): with no RRCRelease, T3540
+ *     releases N1 locally 10 s after the Reject, and T3346's expiry starts
+ *     the registration again; the Reject's T3346 value is used only when
+ *     it arrived integrity protected, else the default range.
  */
 #define LOOPBACK_GNB_ENGINE_RIG
 #include "loopback_gnb.h"
@@ -1743,6 +1747,13 @@ static void repro_release_without_t3582(void)
     printf("  release without T3582 (current behaviour) ok\n");
 }
 
+static int setups_wanted;
+
+static bool setups_reached(struct engine_rig *r)
+{
+    return r->setup_completes >= setups_wanted;
+}
+
 /*
  * A Registration Request's mobile identity (TS 24.501 §8.2.6.1, table
  * 8.2.6.1.1: 7e 00 41, 5GS registration type + ngKSI, then the 5GS mobile
@@ -1763,7 +1774,9 @@ static int reg_request_identity_type(const uint8_t *plain, int n)
  * keeps its 5G-GUTI and security context, and its retry presents the same
  * 5G-GUTI. TS 24.501 §5.5.1.3.5 has it delete the 5G-GUTI, last visited
  * TAI and ngKSI, become deregistered, and register again with its SUCI.
- * The change that does so inverts these.
+ * The change that does so inverts these. #9 starts T3540 (§5.3.1.3 c,
+ * 24501.txt:3612), which expires with T3511: N1 is released locally and
+ * the retry rides a fresh RRC setup, in its RRCSetupComplete.
  */
 static void repro_reject9_while_registered(void)
 {
@@ -1788,22 +1801,25 @@ static void repro_reject9_while_registered(void)
            (int)r.e.ctx.mm.state);
     assert(id1 == 2);                        /* 5G-GUTI */
 
-    before = r.ul_nas;
+    before = r.setup_completes;
     rl = nb_registration_reject(rej, sizeof(rej), 9, -1, -1);
     assert(rl > 0);
     send_protected_settle(&r, &s, rej, (size_t)rl);
-    rig_advance(&r, 10000);              /* T3511: the retry */
-    if (rig_wait_ul(&r, before, 1500)) {
-        n = rig_unprotect_ul(&r, &s, plain, sizeof(plain));
+    assert(ue_nas_timer_running(&r.e.ctx.mm.timers.t3540));
+    rig_advance(&r, 10000);              /* T3511 and T3540: the retry */
+    setups_wanted = before + 1;
+    if (rig_pump(&r, 3000, setups_reached)) {
+        n = rig_unprotect_ul_pdu(&s, r.last_setup_nas, r.last_setup_nas_len,
+                                 plain, sizeof(plain));
         id2 = reg_request_identity_type(plain, n);
     }
     printf("  after Reject #9: mm.state=%d requested=%d attempts=%u "
            "guti_len=%zu (was %zu) reg_ngksi_valid=%d nas_sec.active=%d "
-           "retry identity type %d, uplinks %d\n", (int)r.e.ctx.mm.state,
+           "retry identity type %d, setups %d\n", (int)r.e.ctx.mm.state,
            (int)r.e.ctx.mm.register_requested,
            (unsigned)r.e.ctx.mm.attempt_counter,
            r.e.ctx.guti_len, guti_before, (int)r.e.ctx.reg_ngksi_valid,
-           (int)r.e.ctx.nas_sec.active, id2, r.ul_nas - before);
+           (int)r.e.ctx.nas_sec.active, id2, r.setup_completes - before);
     assert(r.e.ctx.reg_ngksi_valid);           /* ngKSI not deleted */
     assert(id2 == 2);                          /* retried with the GUTI */
     assert(r.e.ctx.guti_len == guti_before);   /* GUTI not deleted */
@@ -2103,12 +2119,6 @@ static void test_engine_deadline_includes_mm_timers(void)
     rig_deinit(&r);
 }
 
-static int setups_wanted;
-
-static bool setups_reached(struct engine_rig *r)
-{
-    return r->setup_completes >= setups_wanted;
-}
 
 /*
  * Registered, then released to RRC idle with a PDU session (PSI 1) active:
@@ -2365,6 +2375,181 @@ static void test_idle_initial_registration_is_integrity_protected(void)
     printf("  an initial registration from idle is integrity protected ok\n");
 }
 
+/*
+ * Registration Reject #22 with T3346 (TS 24.501 §8.2.9, table 8.2.9.1.1,
+ * 24501.txt:15952-15995): 7e 00 44, 5GMM cause 16 (#22), then T3346 value
+ * IEI 5f, length 01, GPRS timer 2 (§9.11.2.4; TS 24.008 §10.5.7.4) 21:
+ * unit 001 = 1 minute, value 00001: 60 s.
+ */
+static const uint8_t reject22_t3346_60s[] = {
+    0x7e, 0x00, 0x44, 0x16, 0x5f, 0x01, 0x21
+};
+
+static uint32_t rig_random_zero(void)
+{
+    return 0;
+}
+
+/* The answer to the RRCSetupComplete: the plain Reject above, with no
+ * RRCRelease after it. */
+static void send_reject22_t3346(struct engine_rig *r)
+{
+    if (!r->answer_setup)
+        return;
+    rig_send_dl_nas(r, reject22_t3346_60s, sizeof(reject22_t3346_60s));
+}
+
+static bool t3346_running(struct engine_rig *r)
+{
+    return ue_nas_timer_running(&r->e.ctx.mm.timers.t3346);
+}
+
+static bool n1_released(struct engine_rig *r)
+{
+    return r->e.ctx.rrc_state == UE_RRC_IDLE && !r->e.ctx.n1_connected;
+}
+
+/*
+ * An initial registration rejected #22 with T3346, the Reject plain, and
+ * the network never releases the connection. T3346 takes a default value
+ * (24501.txt:7544; the draw fixed at the low end, 900 s) and T3540 starts
+ * (§5.3.1.3 j 2, 24501.txt:3647). 10 s of virtual time later T3540 expires
+ * and the UE releases N1 locally (24501.txt:3657): RRC idle, no N1. Nothing
+ * leaves while T3346 runs; at its expiry the registration starts again on
+ * a fresh RRC setup (24501.txt:7545), the attempt counter still 0.
+ */
+static void test_reject22_without_release_t3540_then_t3346(void)
+{
+    static struct engine_rig r;
+    uint64_t rejected_at, t3540, t3346;
+
+    ue_mm_test_set_random(rig_random_zero);
+    rig_init(&r, "208010123456789");
+    r.answer_hb = true;
+    r.answer_setup = true;
+    r.on_setup_complete = send_reject22_t3346;
+    assert(ue_engine_set_radio(&r.e, true) == 0);
+    rejected_at = rig_now(&r);
+    assert(rig_pump(&r, 5000, t3346_running));
+    t3540 = r.e.ctx.mm.timers.t3540.expires_ms;
+    t3346 = r.e.ctx.mm.timers.t3346.expires_ms;
+    printf("  reject #22 + T3346, no release: rrc=%d n1=%d mm=%d sub=%d "
+           "counter=%u t3540=%llu t3346=%llu now=%llu\n",
+           (int)r.e.ctx.rrc_state, (int)r.e.ctx.n1_connected,
+           (int)r.e.ctx.mm.state, (int)r.e.ctx.mm.substate,
+           (unsigned)r.e.ctx.mm.attempt_counter, (unsigned long long)t3540,
+           (unsigned long long)t3346, (unsigned long long)rig_now(&r));
+    assert(r.e.ctx.rrc_state == UE_RRC_CONNECTED);
+    assert(r.e.ctx.n1_connected);
+    assert(r.e.ctx.mm.state == UE_MM_DEREGISTERED);
+    assert(r.e.ctx.mm.substate == UE_MM_SUB_ATTEMPTING_REGISTRATION);
+    assert(r.e.ctx.mm.attempt_counter == 0);
+    assert(r.e.ctx.mm.register_requested);
+    assert(t3540 >= rejected_at + 10000 && t3540 <= rig_now(&r) + 10000);
+    assert(t3346 == t3540 - 10000 + UE_MM_T3346_DEFAULT_MIN_MS);
+    assert(ue_engine_next_deadline(&r.e) == t3540);
+
+    /* T3540: N1 released locally; T3346 still holds the registration. */
+    r.on_setup_complete = NULL;
+    assert(rig_run_until(&r, 11000, 100, n1_released));
+    (void)rig_settle(&r);
+    printf("  T3540 expiry: now=%llu rrc=%d n1=%d t3540=%d setups=%d "
+           "next=%llu\n", (unsigned long long)rig_now(&r),
+           (int)r.e.ctx.rrc_state, (int)r.e.ctx.n1_connected,
+           (int)ue_nas_timer_running(&r.e.ctx.mm.timers.t3540),
+           r.setup_requests,
+           (unsigned long long)ue_engine_next_deadline(&r.e));
+    assert(rig_now(&r) >= t3540);
+    assert(!ue_nas_timer_running(&r.e.ctx.mm.timers.t3540));
+    assert(r.e.ctx.mm.timers.t3346.expires_ms == t3346);
+    assert(ue_engine_next_deadline(&r.e) == t3346);
+    assert(r.setup_requests == 1 && r.reg_requests == 1);
+    assert(r.e.ctx.mm.procedure == UE_MM_PROC_IDLE);
+
+    /* T3346 expiry: the registration again, on a fresh RRC setup (real
+     * time for the setup, as in the T3512 test below). */
+    (void)rig_run_until(&r, t3346 - rig_now(&r), 1000, NULL);
+    assert(r.e.ctx.mm.procedure == UE_MM_PROC_REGISTRATION);
+    setups_wanted = r.setup_completes + 1;
+    assert(rig_pump(&r, 5000, setups_reached));
+    printf("  T3346 expiry: setup_requests=%d reg_requests=%d counter=%u\n",
+           r.setup_requests, r.reg_requests,
+           (unsigned)r.e.ctx.mm.attempt_counter);
+    assert(rig_now(&r) >= t3346);
+    assert(r.setup_requests == 2 && r.reg_requests == 2);
+    assert(r.e.ctx.mm.attempt_counter == 0);
+    assert(!ue_nas_timer_running(&r.e.ctx.mm.timers.t3346));
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    ue_mm_test_set_random(NULL);
+    printf("  a reject with no release: T3540 releases N1, T3346 retries "
+           "ok\n");
+}
+
+/*
+ * A registered UE (NIA2) whose mobility update is rejected #22 with T3346
+ * 60 s. Integrity protected as it arrived, the Reject's value is used
+ * (24501.txt:8933); the same Reject plain, though a security context is
+ * current, takes the default range (8934; the draw fixed at 900 s).
+ */
+static void run_update_reject22(bool protect)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint64_t sent_at, t3346;
+    int before;
+
+    ue_mm_test_set_random(rig_random_zero);
+    rig_init(&r, "208010123456789");
+    assert(rig_register(&r, &s));
+    before = r.ul_nas;
+    assert(ue_engine_request_mobility_update(&r.e) == 0);
+    (void)rig_settle(&r);
+    assert(rig_wait_ul(&r, before, 3000));
+
+    sent_at = rig_now(&r);
+    if (protect)
+        rig_send_protected_dl(&r, &s, 0, reject22_t3346_60s,
+                              sizeof(reject22_t3346_60s));
+    else
+        rig_send_dl_nas(&r, reject22_t3346_60s, sizeof(reject22_t3346_60s));
+    assert(rig_pump(&r, 3000, t3346_running));
+    t3346 = r.e.ctx.mm.timers.t3346.expires_ms;
+    printf("  update reject #22 %s at %llu: t3346=%llu mm=%d sub=%d "
+           "counter=%u t3540=%d\n", protect ? "protected" : "plain",
+           (unsigned long long)sent_at, (unsigned long long)t3346,
+           (int)r.e.ctx.mm.state, (int)r.e.ctx.mm.substate,
+           (unsigned)r.e.ctx.mm.attempt_counter,
+           (int)ue_nas_timer_running(&r.e.ctx.mm.timers.t3540));
+    if (protect)
+        assert(t3346 >= sent_at + 60000 && t3346 <= rig_now(&r) + 60000);
+    else
+        assert(t3346 >= sent_at + UE_MM_T3346_DEFAULT_MIN_MS &&
+               t3346 <= rig_now(&r) + UE_MM_T3346_DEFAULT_MIN_MS);
+    assert(r.e.ctx.mm.state == UE_MM_REGISTERED_HOME);
+    assert(r.e.ctx.mm.substate == UE_MM_SUB_ATTEMPTING_REGISTRATION_UPDATE);
+    assert(r.e.ctx.mm.attempt_counter == 0);
+    assert(ue_nas_timer_running(&r.e.ctx.mm.timers.t3540));
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    ue_mm_test_set_random(NULL);
+}
+
+static void test_reject22_integrity_as_received(void)
+{
+    run_update_reject22(true);
+    run_update_reject22(false);
+    printf("  T3346 from the IE only when the Reject was integrity "
+           "protected ok\n");
+}
+
+static bool rrc_idle(struct engine_rig *r)
+{
+    return r->e.ctx.rrc_state == UE_RRC_IDLE;
+}
+
 static int setup_requests_before;
 
 /*
@@ -2404,8 +2589,7 @@ static void test_t3512_periodic_update_after_release(void)
 
     released_at = rig_now(&r);
     rig_send_rrc_release(&r);
-    (void)rig_pump(&r, 300, NULL);
-    assert(r.e.ctx.rrc_state == UE_RRC_IDLE);
+    assert(rig_pump(&r, 3000, rrc_idle));
     t3512 = r.e.ctx.mm.timers.t3512.expires_ms;
     printf("  released at %llu: t3512=%llu next deadline=%llu\n",
            (unsigned long long)released_at, (unsigned long long)t3512,
@@ -2494,14 +2678,14 @@ static void test_t3512_survives_late_rrc_setup(void)
     assert(rig_register_accept(&r, &s, UE_NIA2, UE_NEA2, accept,
                                sizeof(accept)));
     rig_send_rrc_release(&r);
-    (void)rig_pump(&r, 300, NULL);
+    assert(rig_pump(&r, 3000, rrc_idle));
     t3512 = r.e.ctx.mm.timers.t3512.expires_ms;
     assert(t3512 != 0);
 
     /* The gNB answers a setup request: it now waits for the complete. */
     r.awaiting_complete = true;
     rig_send_rrc(&r, UE_RRC_CHANNEL_DL_CCCH, rrc_setup, sizeof(rrc_setup));
-    (void)rig_pump(&r, 300, NULL);
+    assert(rig_pump(&r, 3000, rrc_connected));
     printf("  late RRCSetup in idle: rrc=%d n1=%d t3512=%llu (was %llu) "
            "setup_completes=%d\n", (int)r.e.ctx.rrc_state,
            (int)r.e.ctx.n1_connected,
@@ -2580,6 +2764,8 @@ int main(void)
     test_idle_initial_registration_is_integrity_protected();
     test_t3512_periodic_update_after_release();
     test_t3512_survives_late_rrc_setup();
+    test_reject22_without_release_t3540_then_t3346();
+    test_reject22_integrity_as_received();
     printf("ue_engine_ran_test: all passed\n");
     return 0;
 }
