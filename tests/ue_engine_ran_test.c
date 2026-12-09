@@ -1810,6 +1810,91 @@ static void repro_reject9_while_registered(void)
 }
 
 /*
+ * The TAI list of a Registration Accept replaces the old one (§5.5.1.2.4,
+ * §5.5.1.3.4: "shall delete its old TAI list and store the received TAI
+ * list"); an update accepted without one leaves the old list valid
+ * (§5.5.1.3.4: "If there is no TAI list received, the UE shall consider the
+ * old TAI list as valid"); an RRC release leaves MM registered and the list
+ * with it; a UE deregistered from the 5GS deletes it (§5.3.4 f).
+ */
+static void accept_with_tai(struct engine_rig *r, struct rig_sec *s,
+                            const uint8_t *tai, size_t tai_len)
+{
+    uint8_t b[64];
+    struct nb_accept a;
+    int n;
+
+    memset(&a, 0, sizeof(a));
+    if (tai) {
+        a.has_tai_list = true;
+        memcpy(a.tai_list, tai, tai_len);
+        a.tai_list_len = tai_len;
+    }
+    n = nb_registration_accept(b, sizeof(b), &a);
+    assert(n > 0);
+    send_protected_settle(r, s, b, (size_t)n);
+}
+
+static void test_tai_list_lifetime(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    /* Type 00, one element, PLMN 208/01, TAC 1, then TAC 2. */
+    static const uint8_t list1[] = { 0x00, 0x02, 0xf8, 0x10, 0x00, 0x00, 0x01 };
+    static const uint8_t list2[] = { 0x00, 0x02, 0xf8, 0x10, 0x00, 0x00, 0x02 };
+    uint8_t rej[16];
+    int rl;
+
+    rig_init(&r, "208010123456789");
+    assert(rig_register(&r, &s));
+    assert(!r.e.ctx.tai_list_valid);        /* the rig's Accept carries none */
+
+    accept_with_tai(&r, &s, list1, sizeof(list1));
+    assert(r.e.ctx.tai_list_valid && r.e.ctx.tai_list_len == sizeof(list1));
+    assert(memcmp(r.e.ctx.tai_list, list1, sizeof(list1)) == 0);
+
+    /* RRC release: MM stays registered, the list stays. */
+    rig_send_rrc_release(&r);
+    (void)rig_pump(&r, 500, NULL);
+    assert(r.e.ctx.mm.state == UE_MM_REGISTERED_HOME);
+    assert(r.e.ctx.tai_list_valid);
+
+    /* An Accept without the IE keeps it; one with the IE replaces it. */
+    accept_with_tai(&r, &s, NULL, 0);
+    assert(r.e.ctx.tai_list_valid &&
+           memcmp(r.e.ctx.tai_list, list1, sizeof(list1)) == 0);
+    accept_with_tai(&r, &s, list2, sizeof(list2));
+    assert(r.e.ctx.tai_list_valid &&
+           memcmp(r.e.ctx.tai_list, list2, sizeof(list2)) == 0);
+
+    /* Registration not accepted: the UE is deregistered, the list goes. */
+    assert(ue_engine_request_periodic_update(&r.e) == 0);
+    (void)rig_settle(&r);
+    rl = nb_registration_reject(rej, sizeof(rej), 3, -1, -1);
+    send_protected_settle(&r, &s, rej, (size_t)rl);
+    assert(r.e.ctx.mm.state == UE_MM_DEREGISTERED);
+    assert(!r.e.ctx.tai_list_valid && r.e.ctx.tai_list_len == 0);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+
+    /* An initial registration accepted without a TAI list leaves none. */
+    rig_init(&r, "208010123456789");
+    assert(rig_register(&r, &s));
+    r.e.ctx.mm.state = UE_MM_REGISTERING;
+    r.e.ctx.mm.procedure = UE_MM_PROC_REGISTRATION;
+    r.e.ctx.mm.register_requested = true;
+    r.e.ctx.tai_list_valid = true;
+    r.e.ctx.tai_list_len = sizeof(list1);
+    accept_with_tai(&r, &s, NULL, 0);
+    assert(r.e.ctx.mm.state == UE_MM_REGISTERED_HOME);
+    assert(!r.e.ctx.tai_list_valid);
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  TAI list lifetime ok\n");
+}
+
+/*
  * A mobility update while registered, with a PDU session bound: the UE
  * stays REGISTERED and the session stays active and bound to the user
  * plane; one protected Registration Request of type 2 goes out.
@@ -2018,6 +2103,7 @@ int main(void)
     run_reject(3);   /* illegal UE: permanent */
     test_temporary_reject_retried();
     test_rrc_release_while_registered_keeps_mm();
+    test_tai_list_lifetime();
     test_cold_start_silent_gnb_then_back();
     test_forget_drops_host_binding();
     test_first_cell_after_radio_off();

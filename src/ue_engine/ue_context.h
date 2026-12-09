@@ -7,6 +7,7 @@
 
 #include "../runtime/ue_instance_config.h"
 #include "ue_mm.h"
+#include "ue_nas_decode.h"
 #include "ue_nas_security.h"
 #include "ue_ran_transport.h"
 #include "ue_sm.h"
@@ -112,7 +113,7 @@ struct ue_context {
     /* 5GS tracking area identity list of the last Registration Accept
      * (raw §9.11.3.9 value). */
     bool tai_list_valid;
-    uint8_t tai_list[96];
+    uint8_t tai_list[NAS_TAI_LIST_MAX];
     uint8_t tai_list_len;
 
     /*

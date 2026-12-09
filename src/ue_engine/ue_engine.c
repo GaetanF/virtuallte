@@ -359,6 +359,19 @@ static void engine_forget_network_context(struct ue_context *ctx)
     memset(&ctx->ims_ip, 0, sizeof(ctx->ims_ip));
 }
 
+/*
+ * The TAI list is valid only while the UE is registered: it is deleted
+ * when the UE is deregistered from the 5GS (TS 24.501 §5.3.4 f), whatever
+ * took it there. An RRC release leaves MM registered, and the list with it.
+ */
+static void engine_drop_tai_list_unless_registered(struct ue_context *ctx)
+{
+    if (ctx->mm.state != UE_MM_REGISTERED_HOME && ctx->tai_list_valid) {
+        ctx->tai_list_valid = false;
+        ctx->tai_list_len = 0;
+    }
+}
+
 static void engine_process_nas_event(struct ue_context *ctx,
                                      const struct ue_nas_event *event,
                                      uint64_t now_ms);
@@ -643,11 +656,20 @@ static void engine_process_nas_event(struct ue_context *ctx,
         if (event->has_t3512)
             ctx->t3512_seconds = event->t3512_seconds;
 
+        /*
+         * A received TAI list replaces the old one (§5.5.1.2.4, §5.5.1.3.4).
+         * An update accepted without one leaves the old list valid
+         * (§5.5.1.3.4); an initial registration accepted without one leaves
+         * none.
+         */
         if (event->has_tai_list && event->tai_list_len > 0 &&
             event->tai_list_len <= sizeof(ctx->tai_list)) {
             memcpy(ctx->tai_list, event->tai_list, event->tai_list_len);
             ctx->tai_list_len = event->tai_list_len;
             ctx->tai_list_valid = true;
+        } else if (mm_before != UE_MM_REGISTERED_HOME) {
+            ctx->tai_list_valid = false;
+            ctx->tai_list_len = 0;
         }
         break;
 
@@ -1140,6 +1162,7 @@ static void engine_process_nas_event(struct ue_context *ctx,
         break;
     }
 
+    engine_drop_tai_list_unless_registered(ctx);
     if (mm_before != ctx->mm.state ||
         mm_proc_before != ctx->mm.procedure ||
         mm_step_before != ctx->mm.proc_step)
@@ -1747,6 +1770,7 @@ int ue_engine_tick(struct ue_engine *engine, uint64_t now_ms)
 
     if (engine_real_tick(&engine->ctx, now_ms) < 0)
         return -1;
+    engine_drop_tai_list_unless_registered(&engine->ctx);
 
     ue_context_refresh_snapshot(&engine->ctx);
     return 0;
@@ -1898,6 +1922,7 @@ int ue_engine_set_radio(struct ue_engine *engine, bool on)
         ue_mm_request_register(&engine->ctx.mm);
     }
 
+    engine_drop_tai_list_unless_registered(&engine->ctx);
     if (mm_before != engine->ctx.mm.state ||
         mm_proc_before != engine->ctx.mm.procedure ||
         mm_step_before != engine->ctx.mm.proc_step)

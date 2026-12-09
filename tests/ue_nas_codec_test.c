@@ -310,6 +310,35 @@ static void test_tai_list_partial_list_types(void)
     assert(ue_nas_tai_list_contains(list, sizeof(list) - 1, plmn_a, 0x100));
 }
 
+/* The IE is at most 114 octets (§9.11.3.9), so 112 of value: sixteen partial
+ * lists of type 10 with one TAI each (7 octets), the last TAI still found.
+ * One octet more is refused, not cut. */
+static void test_tai_list_maximum_size(void)
+{
+    static const uint8_t plmn[3] = { 0x02, 0xf8, 0x10 };
+    uint8_t msg[5 + 2 + NAS_TAI_LIST_MAX + 8] = { 0x7e, 0x00, 0x42, 0x01, 0x01, 0x54 };
+    struct ue_nas_event ev;
+    size_t i, n;
+
+    for (i = 0; i < 16; i++) {
+        uint8_t *p = msg + 7 + 7 * i;
+        p[0] = 0x40;                 /* type 10, one element */
+        memcpy(p + 1, plmn, 3);
+        p[4] = 0; p[5] = 0; p[6] = (uint8_t)(i + 1);
+    }
+    msg[6] = 112;
+    n = 7 + 112;
+    assert(ue_nas_decode_event(msg, n, &ev) == 0);
+    assert(ev.has_tai_list && ev.tai_list_len == 112);
+    assert(ue_nas_tai_list_contains(ev.tai_list, ev.tai_list_len, plmn, 16));
+    assert(!ue_nas_tai_list_contains(ev.tai_list, ev.tai_list_len, plmn, 17));
+
+    msg[6] = 113;                    /* one octet beyond the maximum */
+    msg[n] = 0;
+    assert(ue_nas_decode_event(msg, n + 1, &ev) == 0);
+    assert(!ev.has_tai_list && ev.tai_list_len == 0);
+}
+
 /* An IE the walk does not know (0x7F here, TLV) is skipped by its length;
  * the T3512 behind it is still decoded. */
 static void test_accept_unknown_ie_skipped(void)
@@ -406,6 +435,7 @@ int main(void)
     test_accept_pdu_status();
     test_accept_tai_list_contains();
     test_tai_list_partial_list_types();
+    test_tai_list_maximum_size();
     test_accept_unknown_ie_skipped();
     test_accept_eplmn_count();
     test_accept_skips_half_octet_and_tlve();

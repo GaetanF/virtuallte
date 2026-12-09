@@ -18,7 +18,12 @@
 
 #include "../common/log.h"
 
-/* Seconds of a GPRS timer 3 octet; 0 for the "deactivated" unit. */
+/*
+ * Seconds of a GPRS timer 3 octet; 0 for the "deactivated" unit. Unit 110
+ * is 320 hours: TS 24.008 table 10.5.163a NOTE 1 has the UE read it so only
+ * in an integrity protected message (1 hour otherwise), and the PDUs that
+ * reach this decoder are the protected ones, unwrapped.
+ */
 static uint32_t gprs_timer3_seconds(uint8_t v)
 {
     uint32_t value = v & 0x1F;
@@ -183,11 +188,13 @@ static void walk_registration_accept(const uint8_t *pdu, size_t len,
             }
             break;
         case 0x54:                       /* TAI list */
-            if (vlen > 0) {
-                size_t keep = vlen < sizeof(event->tai_list) ?
-                              vlen : sizeof(event->tai_list);
-                memcpy(event->tai_list, v, keep);
-                event->tai_list_len = (uint8_t)keep;
+            if (vlen > sizeof(event->tai_list)) {
+                /* Longer than §9.11.3.9 allows: not stored, never cut. */
+                LOG_WRN(NAS, "Registration Accept: TAI list of %u octets refused",
+                        (unsigned)vlen);
+            } else if (vlen > 0) {
+                memcpy(event->tai_list, v, vlen);
+                event->tai_list_len = (uint8_t)vlen;
                 event->has_tai_list = true;
             }
             break;

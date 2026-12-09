@@ -75,6 +75,10 @@
 #define NAS_5GSM_CAUSE_MSG_TYPE_NOT_IMPL      0x61  /* 97 */
 #define NAS_5GSM_CAUSE_MSG_INCOMPAT_STATE     0x62  /* 98 */
 
+/* Longest value of the 5GS tracking area identity list IE (§9.11.3.9:
+ * 114 octets, less the IEI and the length octet). */
+#define NAS_TAI_LIST_MAX 112
+
 /*
  * Recognized NAS event type (what the engine needs to know).
  */
@@ -108,7 +112,9 @@ struct ue_nas_event {
     bool has_t3512_raw;          /* T3512 value IE present (Reg. Accept) */
     uint8_t t3512_gprs3;         /* its raw octet, see ue_nas_gprs_timer3_ms */
     bool has_tai_list;           /* TAI list present (Reg. Accept) */
-    uint8_t tai_list[96];        /* raw §9.11.3.9 value, first 96 octets */
+    /* raw §9.11.3.9 value; the IE is at most 114 octets (IEI and length
+     * included), so at most 112 of value */
+    uint8_t tai_list[NAS_TAI_LIST_MAX];
     uint8_t tai_list_len;
     bool has_t3502;              /* T3502 value present (Reg. Accept) */
     uint32_t t3502_ms;           /* GPRS timer 2; UINT32_MAX = deactivated */
