@@ -3856,10 +3856,12 @@ static void test_nw_dereg_reregistration_required(void)
     static struct engine_rig r;
     struct rig_sec s;
     uint8_t plain[256];
+    uint64_t sent_at;
     int n, id;
 
     registered_with_session(&r, &s);
     update_rejected_22(&r, &s);
+    sent_at = rig_now(&r);
     dereg_and_accept(&r, &s, true, 9);
     printf("  dereg re-registration required: mm=%d t3346=%d t3540=%llu "
            "guti_len=%zu active=%d up=%d sm=%d\n", (int)r.e.ctx.mm.state,
@@ -3869,7 +3871,10 @@ static void test_nw_dereg_reregistration_required(void)
            (int)r.e.ctx.up.has_session, (int)r.e.ctx.sm.state);
     assert(r.e.ctx.mm.state == UE_MM_DEREGISTERED);
     assert(!ue_nas_timer_running(&r.e.ctx.mm.timers.t3346));
-    assert(r.e.ctx.mm.timers.t3540.expires_ms ==
+    /* Started at the tick that handled the request: the rig's clock has
+     * a real-time part, so between the send and now. */
+    assert(r.e.ctx.mm.timers.t3540.expires_ms >= sent_at + UE_MM_T3540_MS &&
+           r.e.ctx.mm.timers.t3540.expires_ms <=
            rig_now(&r) + UE_MM_T3540_MS);
     assert(r.e.ctx.guti_len > 0 && r.e.ctx.nas_sec.active);
     assert(!r.e.ctx.up.has_session && r.e.ctx.sm.state == UE_SM_INACTIVE);
@@ -3980,12 +3985,13 @@ static void test_nw_dereg_cause22_t3540_releases_n1(void)
     static struct engine_rig r;
     struct rig_sec s;
     uint8_t plain[64];
-    uint64_t t3540, t3346;
+    uint64_t t3540, t3346, sent_at;
     int before, n;
 
     rig_init(&r, "208010123456789");
     assert(rig_register(&r, &s));
     before = r.ul_nas;
+    sent_at = rig_now(&r);
     send_protected_settle(&r, &s, dl, sizeof(dl));
     assert(rig_wait_ul(&r, before, 3000));
     n = rig_unprotect_ul(&r, &s, plain, sizeof(plain));
@@ -3995,7 +4001,8 @@ static void test_nw_dereg_cause22_t3540_releases_n1(void)
     assert(r.e.ctx.mm.state == UE_MM_DEREGISTERED &&
            r.e.ctx.mm.substate == UE_MM_SUB_ATTEMPTING_REGISTRATION);
     assert(ue_nas_timer_running(&r.e.ctx.mm.timers.t3540));
-    assert(t3540 == rig_now(&r) + UE_MM_T3540_MS);
+    assert(t3540 >= sent_at + UE_MM_T3540_MS &&
+           t3540 <= rig_now(&r) + UE_MM_T3540_MS);
     assert(ue_nas_timer_running(&r.e.ctx.mm.timers.t3346));
     assert(r.e.ctx.n1_connected);
 
