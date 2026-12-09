@@ -357,7 +357,7 @@ tests/ims_rpdata_test: tests/ims_rpdata_test.c src/ims_service/ims_rpdata.c
 tests/ue_radio_initial_test: tests/ue_radio_initial_test.c $(wildcard src/ue_engine/*.c) src/runtime/ue_instance_config.c src/runtime/ue_plmn.c src/runtime/ue_timers.c src/modem_state/modem_state.c src/common/log.c
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
 
-tests/ue_engine_ran_test: tests/ue_engine_ran_test.c tests/loopback_gnb.h $(wildcard src/ue_engine/*.c) src/runtime/ue_instance_config.c src/runtime/ue_plmn.c src/runtime/ue_timers.c src/modem_state/modem_state.c src/common/log.c
+tests/ue_engine_ran_test: tests/ue_engine_ran_test.c tests/loopback_gnb.h tests/nas_rig_security.h $(wildcard src/ue_engine/*.c) src/runtime/ue_instance_config.c src/runtime/ue_plmn.c src/runtime/ue_timers.c src/modem_state/modem_state.c src/common/log.c
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
 
 # ue_mm_test pulls src/ue_engine/*.c: ue_mm.c calls

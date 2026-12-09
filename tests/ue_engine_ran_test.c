@@ -21,6 +21,13 @@
  *     the rig sends during it is handled before virtual time moves on, and
  *     after every tick that changes nothing the engine's next deadline lies
  *     after that tick, and no wake-up exceeds 8 ticks.
+ *   - protected NAS: an initial registration through 5G-AKA and security
+ *     mode control (NIA2 with NEA0, and with NEA2), every protected uplink
+ *     verified by MAC at the next UL COUNT, a downlink at an old COUNT
+ *     discarded.
+ *   - reproductions of current behaviour (repro_*): a replayed protected
+ *     downlink and a plain downlink after security activation are both
+ *     processed.
  */
 #define LOOPBACK_GNB_ENGINE_RIG
 #include "loopback_gnb.h"
@@ -630,6 +637,231 @@ static void test_one_way_loss_keeps_gnb_side_alive(void)
     printf("  one-way loss keeps the gNB side alive ok\n");
 }
 
+/*
+ * Configuration Update Command (TS 24.501 §8.2.19.1, table 8.2.19.1.1):
+ * EPD 7e, plain header 00, type 54, then the Configuration update
+ * indication (IEI D-, TV 1, §9.11.3.18): value bit 1 ACK = 1, so the UE
+ * must answer with a Configuration Update Complete.
+ */
+static const uint8_t cuc_ack[] = { 0x7e, 0x00, 0x54, 0xd1 };
+
+/* Configuration Update Complete (§8.2.20.1): header only, type 55. */
+static bool is_cu_complete(const uint8_t *plain, int len)
+{
+    return len == 3 && plain[0] == 0x7e && plain[1] == 0x00 &&
+           plain[2] == 0x55;
+}
+
+/*
+ * A full initial registration over protected NAS, once per algorithm pair
+ * (NIA2 with NEA0, then NIA2 with NEA2), each on a fresh UE: 5G-AKA, the
+ * Security Mode Complete verified by MAC at UL COUNT 0, a protected
+ * Registration Accept at DL COUNT 1, and the Registration Complete
+ * verified at UL COUNT 1. MM is REGISTERED with the security context the
+ * network chose.
+ */
+static void run_protected_registration(uint8_t nea)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    const struct ue_engine_snapshot *snap;
+
+    rig_init(&r, "208010123456789");
+    assert(rig_register_algs(&r, &s, UE_NIA2, nea));
+
+    snap = ue_engine_snapshot(&r.e);
+    printf("  protected registration NIA2/NEA%u: mm_state=%d sec.active=%d "
+           "enc_alg=%d ul_count_seen=%u dl_count=%u\n", (unsigned)nea,
+           (int)snap->mm_state, (int)r.e.ctx.nas_sec.active,
+           (int)r.e.ctx.nas_sec.enc_alg, (unsigned)s.ul_count_seen,
+           (unsigned)s.dl_count);
+    assert(snap->mm_state == UE_MM_REGISTERED_HOME);
+    assert(r.e.ctx.nas_sec.active);
+    assert(r.e.ctx.nas_sec.int_alg == UE_NIA2);
+    assert(r.e.ctx.nas_sec.enc_alg == (enum ue_nas_ciphering_alg)nea);
+    assert(s.active);
+    assert(s.ul_count_seen == 1);    /* SMC Complete 0, Registration Complete 1 */
+    assert(s.dl_count == 2);         /* SMC 0, Registration Accept 1 */
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+}
+
+static void test_rig_protected_registration(void)
+{
+    run_protected_registration(UE_NEA0);
+    run_protected_registration(UE_NEA2);
+    printf("  protected registration (NEA0, NEA2) ok\n");
+}
+
+/*
+ * Each protected uplink is verified at the next UL COUNT: two
+ * Configuration Update Completes, answers to two protected commands, raise
+ * ul_count_seen by one each. A Complete with one byte flipped fails the
+ * MAC and leaves ul_count_seen alone; once security is active a plain
+ * uplink is not taken as verified.
+ */
+static void test_rig_ul_count_increments(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint8_t plain[128], saved[128];
+    uint32_t seen;
+    int before, n;
+
+    rig_init(&r, "208010123456789");
+    assert(rig_register(&r, &s));
+    seen = s.ul_count_seen;
+
+    before = r.ul_nas;
+    rig_send_protected_dl(&r, &s, 2, cuc_ack, sizeof(cuc_ack));
+    assert(rig_wait_ul(&r, before, 3000));
+    memcpy(saved, r.last_ul_nas, sizeof(saved));
+    r.last_ul_nas[r.last_ul_nas_len - 1] ^= 0x01;
+    assert(rig_unprotect_ul(&r, &s, plain, sizeof(plain)) == -1);
+    assert(s.ul_count_seen == seen);
+    memcpy(r.last_ul_nas, saved, sizeof(saved));
+    n = rig_unprotect_ul(&r, &s, plain, sizeof(plain));
+    assert(n >= 0 && is_cu_complete(plain, n));
+    assert(s.ul_count_seen == seen + 1);
+
+    before = r.ul_nas;
+    rig_send_protected_dl(&r, &s, 2, cuc_ack, sizeof(cuc_ack));
+    assert(rig_wait_ul(&r, before, 3000));
+    n = rig_unprotect_ul(&r, &s, plain, sizeof(plain));
+    assert(n >= 0 && is_cu_complete(plain, n));
+    printf("  ul count: %u -> %u over two Completes\n", (unsigned)seen,
+           (unsigned)s.ul_count_seen);
+    assert(s.ul_count_seen == seen + 2);
+
+    memcpy(r.last_ul_nas, cuc_ack, 3);   /* a plain 7e 00 54 */
+    r.last_ul_nas_len = 3;
+    assert(rig_unprotect_ul(&r, &s, plain, sizeof(plain)) == -1);
+    assert(s.ul_count_seen == seen + 2);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  ul count increments ok\n");
+}
+
+/*
+ * A protected downlink at a COUNT below the UE's (here 0, the SMC's): the
+ * UE estimates the COUNT from the SQN, takes a lower SQN as a wrap of the
+ * overflow counter (TS 24.501 §4.4.3.1), the MAC then fails, and the
+ * message is discarded: no Complete, the UE's DL COUNT unchanged.
+ */
+static void test_rig_old_count_dl_discarded(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint32_t ue_dl;
+    int before;
+
+    rig_init(&r, "208010123456789");
+    assert(rig_register(&r, &s));
+    ue_dl = ue_nas_count_value(&r.e.ctx.nas_sec.dl_count);
+
+    before = r.ul_nas;
+    rig_send_protected_dl_count(&r, &s, 0, cuc_ack, sizeof(cuc_ack));
+    (void)rig_pump(&r, 1000, NULL);
+    printf("  old COUNT: ul_nas %d -> %d, UE dl_count %u -> %u\n", before,
+           r.ul_nas, (unsigned)ue_dl,
+           (unsigned)ue_nas_count_value(&r.e.ctx.nas_sec.dl_count));
+    assert(r.ul_nas == before);
+    assert(ue_nas_count_value(&r.e.ctx.nas_sec.dl_count) == ue_dl);
+    assert(s.dl_count == 2);        /* the explicit COUNT does not advance it */
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  old COUNT downlink discarded ok\n");
+}
+
+/*
+ * Reproduction, current behaviour: the same protected Configuration Update
+ * Command sent twice (same bytes, same COUNT) is processed twice.
+ */
+static void repro_replayed_dl_processed(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint8_t plain[128];
+    uint32_t seen, ue_dl;
+    int before, n, completes = 0;
+
+    rig_init(&r, "208010123456789");
+    assert(rig_register(&r, &s));
+
+    before = r.ul_nas;
+    rig_send_protected_dl(&r, &s, 2, cuc_ack, sizeof(cuc_ack));
+    assert(rig_wait_ul(&r, before, 3000));
+    n = rig_unprotect_ul(&r, &s, plain, sizeof(plain));
+    assert(n >= 0 && is_cu_complete(plain, n));
+    completes++;
+    seen = s.ul_count_seen;
+    ue_dl = ue_nas_count_value(&r.e.ctx.nas_sec.dl_count);
+
+    before = r.ul_nas;
+    rig_replay_last_dl(&r, &s);
+    if (rig_wait_ul(&r, before, 3000)) {
+        n = rig_unprotect_ul(&r, &s, plain, sizeof(plain));
+        assert(n >= 0 && is_cu_complete(plain, n));
+        completes++;
+    }
+    printf("  replayed DL: Configuration Update Completes=%d UE dl_count "
+           "%u -> %u ul_count_seen %u -> %u\n", completes, (unsigned)ue_dl,
+           (unsigned)ue_nas_count_value(&r.e.ctx.nas_sec.dl_count),
+           (unsigned)seen, (unsigned)s.ul_count_seen);
+    /*
+     * Defect: the replay is accepted and answered a second time. TS 24.501
+     * §4.4.3.2: a given NAS COUNT value is accepted at most once for a NAS
+     * security context, so the replay must be discarded (one Complete).
+     */
+    assert(completes == 2);
+    assert(s.ul_count_seen == seen + 1);
+    assert(ue_nas_count_value(&r.e.ctx.nas_sec.dl_count) == ue_dl);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  replayed downlink processed (current behaviour) ok\n");
+}
+
+/*
+ * Reproduction, current behaviour: after security is active, a plain
+ * (unprotected) Configuration Update Command is still processed.
+ */
+static void repro_plain_dl_after_security_processed(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint8_t plain[128];
+    int before, n = -1;
+    bool answered;
+
+    rig_init(&r, "208010123456789");
+    assert(rig_register(&r, &s));
+
+    before = r.ul_nas;
+    rig_send_dl_nas(&r, cuc_ack, sizeof(cuc_ack));
+    answered = rig_wait_ul(&r, before, 3000);
+    if (answered)
+        n = rig_unprotect_ul(&r, &s, plain, sizeof(plain));
+    printf("  plain DL after security: answered=%d complete=%d\n",
+           (int)answered, (int)(n >= 0 && is_cu_complete(plain, n)));
+    /*
+     * Defect: the plain command is processed and answered. TS 24.501
+     * §4.4.4.2: once secure exchange of NAS messages is established, the UE
+     * does not process a 5GMM message that was not successfully integrity
+     * checked; a Configuration Update Command is not among the exceptions.
+     */
+    assert(answered);
+    assert(n >= 0 && is_cu_complete(plain, n));
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  plain downlink after security processed (current behaviour) "
+           "ok\n");
+}
+
 int main(void)
 {
     printf("ue_engine_ran_test\n");
@@ -646,6 +878,11 @@ int main(void)
     test_rig_downlink_handled_on_virtual_time();
     test_rig_no_spin_invariant();
     test_one_way_loss_keeps_gnb_side_alive();
+    test_rig_protected_registration();
+    test_rig_ul_count_increments();
+    test_rig_old_count_dl_discarded();
+    repro_replayed_dl_processed();
+    repro_plain_dl_after_security_processed();
     printf("ue_engine_ran_test: all passed\n");
     return 0;
 }

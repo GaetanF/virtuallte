@@ -193,6 +193,7 @@ static inline int loopback_gnb_send_rrc(const struct loopback_gnb *g,
 #include "../src/runtime/ue_timers.h"
 #include "../src/ue_engine/ue_engine.h"
 #include "../src/ue_engine/ue_rrc.h"
+#include "nas_rig_security.h"
 
 #include <stdio.h>
 
@@ -293,6 +294,7 @@ struct engine_rig {
     int setup_requests, setup_completes, reg_requests, ul_nas;
     uint8_t last_ul_nas[128];
     int last_ul_nas_len;
+    int ul_target;                  /* rig_wait_ul: ul_nas to reach */
     void (*on_setup_complete)(struct engine_rig *rig);
 
     uint64_t clock_skew_ms;         /* virtual minus real */
@@ -651,6 +653,274 @@ static inline bool rig_run_until(struct engine_rig *r, uint64_t virtual_ms,
             r->deadline_ticks++;
         progressing = !rig_settle(r);
     }
+}
+
+/*
+ * Protected NAS between the rig's core and the UE (tests/nas_rig_security.h
+ * does the security itself). All waits are rig_pump: real time, bounded.
+ * The uplink is read from last_ul_nas, so each step waits for exactly one
+ * more NAS uplink before it reads it (rig_wait_ul).
+ *
+ *   rig_establish_security  RRC setup if not done yet, Authentication
+ *                           Request, Response checked (RES*), Security Mode
+ *                           Command (SHT 3, DL COUNT 0), Complete verified
+ *                           (SHT 4, UL COUNT 0). One run per UE: a second AKA
+ *                           on a UE already secured is not modelled.
+ *   rig_register            the above, then a protected Registration Accept
+ *                           with a 5G-GUTI, and the Registration Complete
+ *                           verified. NIA2/NEA2; rig_register_algs chooses.
+ *   rig_send_protected_dl   protected at the next DL COUNT, which it consumes.
+ *   rig_send_protected_dl_count  protected at an explicit COUNT, which does
+ *                           not move the next one.
+ *   rig_replay_last_dl      the last protected downlink again, byte for byte.
+ *   rig_unprotect_ul        last_ul_nas checked (MAC at the next UL COUNT,
+ *                           estimated from its SQN) and deciphered.
+ */
+struct rig_sec {
+    struct ue_nas_keys keys;     /* K_AMF, K_NASint, K_NASenc as the UE derives them */
+    uint8_t nia, nea;            /* the algorithms the SMC selected */
+    uint32_t dl_count;           /* next DL NAS COUNT the rig uses */
+    uint32_t ul_count_seen;      /* last UL COUNT verified (valid if ul_seen) */
+    bool ul_seen;
+    uint8_t last_dl[512];        /* for replay */
+    size_t last_dl_len;
+    bool active;                 /* Security Mode Complete verified */
+};
+
+static inline bool rig_ul_target_reached(struct engine_rig *r)
+{
+    return r->ul_nas >= r->ul_target;
+}
+
+/* Wait up to ms (real) for the NAS uplink after the before-th: true when
+ * exactly one more came, so last_ul_nas holds it. */
+static inline bool rig_wait_ul(struct engine_rig *r, int before, uint64_t ms)
+{
+    r->ul_target = before + 1;
+    (void)rig_pump(r, ms, rig_ul_target_reached);
+    return r->ul_nas == before + 1 && r->last_ul_nas_len > 0;
+}
+
+/* Protect plain at count with sht and send it; kept for replay. */
+static inline void rig_send_protected_at(struct engine_rig *r,
+                                         struct rig_sec *s, uint8_t sht,
+                                         uint32_t count, const uint8_t *plain,
+                                         size_t len)
+{
+    int n = nas_rig_protect(&s->keys, s->nia, s->nea, sht, count,
+                            NAS_RIG_DOWNLINK, plain, len, s->last_dl,
+                            sizeof(s->last_dl));
+
+    assert(n > 0);
+    s->last_dl_len = (size_t)n;
+    rig_send_dl_nas(r, s->last_dl, s->last_dl_len);
+}
+
+static inline void rig_send_protected_dl(struct engine_rig *r,
+                                         struct rig_sec *s, uint8_t sht,
+                                         const uint8_t *plain, size_t len)
+{
+    rig_send_protected_at(r, s, sht ? sht : NAS_RIG_SHT_INT_CIPH, s->dl_count,
+                          plain, len);
+    s->dl_count++;
+}
+
+static inline void rig_send_protected_dl_count(struct engine_rig *r,
+                                               struct rig_sec *s,
+                                               uint32_t count,
+                                               const uint8_t *plain,
+                                               size_t len)
+{
+    rig_send_protected_at(r, s, NAS_RIG_SHT_INT_CIPH, count, plain, len);
+}
+
+static inline void rig_replay_last_dl(struct engine_rig *r,
+                                      const struct rig_sec *s)
+{
+    assert(s->last_dl_len > 0);
+    rig_send_dl_nas(r, s->last_dl, s->last_dl_len);
+}
+
+/*
+ * last_ul_nas, verified and stripped into plain: its length, or -1 when the
+ * MAC does not verify. The COUNT is estimated as the UE's peer does
+ * (TS 24.501 §4.4.3.1): the SQN is the low octet, and an SQN below the
+ * expected one means the overflow counter moved on. A plain uplink (SHT 0)
+ * passes through before the Security Mode Complete, and is -1 after it.
+ */
+static inline int rig_unprotect_ul(struct engine_rig *r, struct rig_sec *s,
+                                   uint8_t *plain, size_t cap)
+{
+    const uint8_t *in = r->last_ul_nas;
+    size_t len = r->last_ul_nas_len > 0 ? (size_t)r->last_ul_nas_len : 0;
+    uint32_t next, count;
+    int n;
+
+    if (len < 3 || in[0] != 0x7e)
+        return -1;
+    if ((in[1] & 0x0f) == NAS_RIG_SHT_PLAIN) {
+        if (s->active || len > cap)
+            return -1;
+        memcpy(plain, in, len);
+        return (int)len;
+    }
+    next = s->ul_seen ? s->ul_count_seen + 1 : 0;
+    count = (next & ~0xffu) | in[6];
+    if (in[6] < (uint8_t)next)
+        count += 0x100;
+    n = nas_rig_unprotect(&s->keys, s->nia, s->nea, count, NAS_RIG_UPLINK,
+                          in, len, plain, cap);
+    if (n < 0)
+        return -1;
+    s->ul_count_seen = count;
+    s->ul_seen = true;
+    return n;
+}
+
+static inline bool rig_setup_completed(struct engine_rig *r)
+{
+    return r->setup_completes >= 1;
+}
+
+static inline bool rig_establish_security(struct engine_rig *r,
+                                          struct rig_sec *s, uint8_t nia,
+                                          uint8_t nea)
+{
+    uint8_t nas[128], plain[128];
+    int n, before;
+
+    /* The UE's subscriber is the one the rig's core authenticates. */
+    assert(strcmp(r->e.ctx.cfg.sim.key, NAS_RIG_SIM_KEY_HEX) == 0);
+    assert(strcmp(r->e.ctx.cfg.sim.opc, NAS_RIG_SIM_OPC_HEX) == 0);
+    assert(strcmp(r->e.ctx.cfg.sim.amf, NAS_RIG_SIM_AMF_HEX) == 0);
+    assert(strcmp(r->e.ctx.cfg.network.mcc, "208") == 0);
+    assert(strcmp(r->e.ctx.cfg.network.mnc, "01") == 0);
+
+    memset(s, 0, sizeof(*s));
+    if (r->setup_completes == 0) {
+        r->answer_setup = true;
+        if (ue_engine_set_radio(&r->e, true) != 0 ||
+            !rig_pump(r, 5000, rig_setup_completed)) {
+            fprintf(stderr, "engine rig: no RRCSetupComplete\n");
+            return false;
+        }
+    }
+
+    n = nas_rig_auth_request(r->e.ctx.cfg.sim.imsi, &s->keys, nas,
+                             sizeof(nas));
+    assert(n > 0);
+    before = r->ul_nas;
+    rig_send_dl_nas(r, nas, (size_t)n);
+    if (!rig_wait_ul(r, before, 3000)) {
+        fprintf(stderr, "engine rig: no Authentication Response\n");
+        return false;
+    }
+    /* Authentication Response (TS 24.501 §8.2.2.1), plain: 7e 00 57, then
+     * the Authentication response parameter (§9.11.3.17, TLV 2d 10 RES*). */
+    if (r->last_ul_nas_len != 21 || r->last_ul_nas[0] != 0x7e ||
+        r->last_ul_nas[1] != 0x00 || r->last_ul_nas[2] != 0x57 ||
+        r->last_ul_nas[3] != 0x2d || r->last_ul_nas[4] != 16 ||
+        memcmp(r->last_ul_nas + 5, s->keys.res_star, 16) != 0) {
+        fprintf(stderr, "engine rig: Authentication Response not the "
+                "expected one (len %d)\n", r->last_ul_nas_len);
+        return false;
+    }
+
+    /*
+     * Security Mode Command (TS 24.501 §8.2.25.1, table 8.2.25.1.1):
+     *   7e 00 5d       EPD, plain header, message type
+     *   <nea|nia>      Selected NAS security algorithms (§9.11.3.34):
+     *                  ciphering in bits 8-5, integrity in bits 4-1
+     *   00             ngKSI 0 and spare half octet
+     *   02 a0 a0       Replayed UE security capabilities (§9.11.3.54, LV):
+     *                  5G-EA0 and 5G-EA2, 5G-IA0 and 5G-IA2, as the UE
+     *                  advertises them
+     * sent integrity protected with the new context (SHT 3), DL COUNT 0.
+     */
+    {
+        uint8_t smc[] = { 0x7e, 0x00, 0x5d,
+                          (uint8_t)((nea << 4) | nia), 0x00,
+                          0x02, 0xa0, 0xa0 };
+
+        if (nas_rig_select_algs(&s->keys, nia, nea) != 0)
+            return false;
+        s->nia = nia;
+        s->nea = nea;
+        before = r->ul_nas;
+        rig_send_protected_dl(r, s, NAS_RIG_SHT_INT_NEW_CTX, smc,
+                              sizeof(smc));
+    }
+    if (!rig_wait_ul(r, before, 3000)) {
+        fprintf(stderr, "engine rig: no Security Mode Complete\n");
+        return false;
+    }
+    /* Security Mode Complete (§8.2.26.1): 7e 00 5e and the NAS message
+     * container (§9.11.3.33, IEI 71), integrity protected and ciphered with
+     * the new context (SHT 4) at UL COUNT 0. */
+    n = rig_unprotect_ul(r, s, plain, sizeof(plain));
+    if (r->last_ul_nas[1] != NAS_RIG_SHT_INT_CIPH_NEW_CTX || n < 4 ||
+        s->ul_count_seen != 0 || plain[0] != 0x7e || plain[1] != 0x00 ||
+        plain[2] != 0x5e || plain[3] != 0x71) {
+        fprintf(stderr, "engine rig: Security Mode Complete not verified "
+                "(sht 0x%02x, len %d, rc %d)\n", r->last_ul_nas[1],
+                r->last_ul_nas_len, n);
+        return false;
+    }
+    s->active = true;
+    return true;
+}
+
+static inline bool rig_registered(struct engine_rig *r)
+{
+    return ue_engine_snapshot(&r->e)->mm_state == UE_MM_REGISTERED_HOME;
+}
+
+static inline bool rig_register_algs(struct engine_rig *r, struct rig_sec *s,
+                                     uint8_t nia, uint8_t nea)
+{
+    /*
+     * Registration Accept (TS 24.501 §8.2.7.1, table 8.2.7.1.1):
+     *   7e 00 42       EPD, plain header, message type
+     *   01 01          5GS registration result (§9.11.3.6, LV): 3GPP access
+     *   77 00 0b       5GS mobile identity (§9.11.3.4, TLV-E), 11 octets:
+     *   f2             5G-GUTI (type 010, figure 9.11.3.4.1)
+     *   02 f8 10       MCC 208, MNC 01
+     *   01 00 40       AMF Region ID 1, AMF Set ID 1, AMF Pointer 0
+     *   00 00 00 01    5G-TMSI
+     */
+    static const uint8_t accept[] = {
+        0x7e, 0x00, 0x42, 0x01, 0x01, 0x77, 0x00, 0x0b, 0xf2,
+        0x02, 0xf8, 0x10, 0x01, 0x00, 0x40, 0x00, 0x00, 0x00, 0x01
+    };
+    uint8_t plain[128];
+    int n, before;
+
+    if (!rig_establish_security(r, s, nia, nea))
+        return false;
+    /* No data session: the Registration Complete is then the only uplink
+     * that answers the Accept. */
+    r->e.ctx.data_wanted = false;
+    before = r->ul_nas;
+    rig_send_protected_dl(r, s, NAS_RIG_SHT_INT_CIPH, accept, sizeof(accept));
+    if (!rig_wait_ul(r, before, 3000)) {
+        fprintf(stderr, "engine rig: no Registration Complete\n");
+        return false;
+    }
+    /* Registration Complete (§8.2.8.1): 7e 00 43, protected (SHT 2). */
+    n = rig_unprotect_ul(r, s, plain, sizeof(plain));
+    if (r->last_ul_nas[1] != NAS_RIG_SHT_INT_CIPH || n != 3 ||
+        plain[0] != 0x7e || plain[1] != 0x00 || plain[2] != 0x43) {
+        fprintf(stderr, "engine rig: Registration Complete not verified "
+                "(sht 0x%02x, len %d, rc %d)\n", r->last_ul_nas[1],
+                r->last_ul_nas_len, n);
+        return false;
+    }
+    return rig_pump(r, 1000, rig_registered);
+}
+
+static inline bool rig_register(struct engine_rig *r, struct rig_sec *s)
+{
+    return rig_register_algs(r, s, UE_NIA2, UE_NEA2);
 }
 
 #endif /* LOOPBACK_GNB_ENGINE_RIG */
