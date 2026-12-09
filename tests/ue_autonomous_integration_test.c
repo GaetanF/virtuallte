@@ -8,6 +8,7 @@
 #include "../src/runtime/ue_timers.h"
 #include "../src/common/mono_wait.h"
 #include "../src/modem_state/modem_state.h"
+#include "nas_dl_builder.h"
 
 #include <arpa/inet.h>
 #include <assert.h>
@@ -174,7 +175,26 @@ struct loopback {
     bool suci_smc;              /* SUCI seen in the SMC Complete container */
     int internet_est;        /* PDU Session Establishment Requests on PSI 1 */
     int releases;            /* PDU Session Release Requests answered */
+    bool forget_on_next;     /* core restart: keys, GUTI and sessions dropped;
+                              * the RAN (RLS) stays alive */
+    /* What a core that lost the UE's context answers to the first
+     * integrity-protected UL message it cannot verify. */
+    enum { LB_UNKNOWN_GUTI_IDENTITY_REQ, LB_UNKNOWN_GUTI_REJECT9 } unknown_guti;
+    int identity_requests, rejects9;
 };
+
+/*
+ * The core restarts and forgets its UEs while the gNB side stays up: the
+ * security context, the GUTI and the PDU sessions are gone. The next
+ * integrity-protected UL NAS message is answered per lb->unknown_guti.
+ */
+static void loopback_core_restart(struct loopback *lb)
+{
+    memset(&lb->keys, 0, sizeof(lb->keys));
+    lb->auth = lb->security = false;
+    lb->internet = lb->ims = false;
+    lb->forget_on_next = true;
+}
 
 /* Serve one RLS datagram. Returns false on receive timeout. */
 static bool loopback_step(struct loopback *lb)
@@ -243,6 +263,26 @@ static bool loopback_step(struct loopback *lb)
             lb->unanswered_est++;
             lb->last_est_ms = ue_timers_now_ms();
         }
+        return true;
+    }
+    if (lb->forget_on_next && plain != nas) {
+        /* A protected message under a context this core no longer has. */
+        uint8_t dl[8];
+        int dl_len;
+
+        lb->forget_on_next = false;
+        if (lb->unknown_guti == LB_UNKNOWN_GUTI_IDENTITY_REQ) {
+            /* As Open5GS does (source v2.8.0-596; not verified against the
+             * lab): ask for the SUCI, in a plain Identity Request. */
+            dl_len = nb_identity_request(dl, sizeof(dl), 1);
+            lb->identity_requests++;
+        } else {
+            /* 5GMM cause #9: UE identity cannot be derived by the network. */
+            dl_len = nb_registration_reject(dl, sizeof(dl), 9, -1, -1);
+            lb->rejects9++;
+        }
+        assert(dl_len > 0);
+        send_nas(lb->fd, &lb->ue, dl, (size_t)dl_len);
         return true;
     }
     if (plain[2] == NAS_MSG_IDENTITY_REQUEST + 1 && !lb->auth) {
@@ -714,6 +754,51 @@ static void test_bridge_follows_advanced_clock(void)
     state_bridge_set_backstop(0);
 }
 
+static bool got_identity_request(const struct loopback *lb)
+{
+    return lb->identity_requests >= 1;
+}
+
+static bool got_reject9(const struct loopback *lb)
+{
+    return lb->rejects9 >= 1;
+}
+
+/*
+ * Both sessions up, then the core restarts and forgets the UE. The host's
+ * disconnect makes the UE send a protected Release Request, which the core
+ * answers per the chosen mode within 2 s; the UE must survive the answer.
+ */
+static void core_restart_answer(int mode, bool (*done)(const struct loopback *))
+{
+    struct loopback lb = { .seq = 1, .sub = &default_subscriber,
+                           .unknown_guti = mode };
+    struct ue_engine_snapshot snap;
+
+    loopback_start_bridge(&lb);
+    assert(loopback_pump(&lb, 10000, both_up));
+    loopback_core_restart(&lb);
+    assert(state_bridge_request_disconnect() == 0);
+    assert(loopback_pump(&lb, 2000, done));
+    assert(lb.identity_requests == (mode == LB_UNKNOWN_GUTI_IDENTITY_REQ));
+    assert(lb.rejects9 == (mode == LB_UNKNOWN_GUTI_REJECT9));
+    /* Let the UE react; it must neither crash nor hang. */
+    loopback_pump(&lb, 500, NULL);
+    assert(state_bridge_get_snapshot(&snap) == 0);
+    state_bridge_shutdown_default();
+    close(lb.fd);
+}
+
+static void test_core_restart_mode_answers_identity_request(void)
+{
+    core_restart_answer(LB_UNKNOWN_GUTI_IDENTITY_REQ, got_identity_request);
+}
+
+static void test_core_restart_mode_rejects_9(void)
+{
+    core_restart_answer(LB_UNKNOWN_GUTI_REJECT9, got_reject9);
+}
+
 int main(void)
 {
     /* No engine backstop: every wake-up and deadline must be real. */
@@ -729,5 +814,7 @@ int main(void)
     run_scenario(false, 2);
     run_scenario(false, 3);
     run_scenario(false, 4);
+    test_core_restart_mode_answers_identity_request();
+    test_core_restart_mode_rejects_9();
     return 0;
 }
