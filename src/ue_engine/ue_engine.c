@@ -254,16 +254,33 @@ static int engine_encode_registration_request(const struct ue_context *ctx,
 }
 
 /*
+ * The PSI of the host's PDU session, 0 when it has none: the PSI its user
+ * plane is bound on once established, the one of the request in flight
+ * while it is being established (the SM context keeps no PSI of an
+ * established session).
+ */
+static int engine_host_psi(const struct ue_context *ctx)
+{
+    int psi = 0;
+
+    if (ctx->up.has_session)
+        psi = ctx->up.host_psi;
+    else if (ctx->sm.state != UE_SM_INACTIVE)
+        psi = (int)ctx->sm.session_id;
+    return psi >= 1 && psi <= 15 ? psi : 0;
+}
+
+/*
  * PDU session status of a Registration Request (TS 24.501 §9.11.3.44): the
  * PDU sessions not inactive in the UE, the host's and the internal IMS one.
  */
 static uint16_t engine_pdu_session_status(const struct ue_context *ctx)
 {
     uint16_t psis = 0;
+    int host_psi = engine_host_psi(ctx);
 
-    if (ctx->sm.state != UE_SM_INACTIVE &&
-        ctx->sm.session_id >= 1 && ctx->sm.session_id <= 15)
-        psis |= (uint16_t)(1u << ctx->sm.session_id);
+    if (host_psi)
+        psis |= (uint16_t)(1u << host_psi);
     if ((ctx->ims_pdu_active || ctx->ims_pdu_establishing) &&
         ctx->ims_psi >= 1 && ctx->ims_psi <= 15)
         psis |= (uint16_t)(1u << ctx->ims_psi);
@@ -790,10 +807,9 @@ static void engine_reconcile_pdu_status(struct ue_context *ctx,
 {
     bool host_held = ctx->up.has_session || ctx->sm.state == UE_SM_ACTIVE ||
                      ctx->sm.state == UE_SM_RELEASING;
-    int host_psi = ctx->up.has_session ? ctx->up.host_psi
-                                       : (int)ctx->sm.session_id;
+    int host_psi = engine_host_psi(ctx);
 
-    if (host_held && host_psi >= 1 && host_psi <= 15 &&
+    if (host_held && host_psi &&
         !(nw_status & (1u << host_psi))) {
         LOG_INF(SM, "PDU session %d reported inactive by the network: "
                 "released locally", host_psi);

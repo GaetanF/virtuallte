@@ -6871,6 +6871,80 @@ static void test_accept_pdu_status_spares_establishing_ims(void)
     printf("  an update Accept leaves a session being established ok\n");
 }
 
+/*
+ * The PDU session status IE (§9.11.3.44: PSI n is bit n of octets 3-4) of
+ * the Registration Request an update from 5GMM-IDLE sends with a valid
+ * security context: integrity protected, the complete request ciphered in
+ * its NAS message container (§4.4.6 b 1). -1 when the request carries no
+ * such IE.
+ */
+static int idle_update_status(struct engine_rig *r, struct rig_sec *s)
+{
+    uint8_t plain[256], val[256];
+    size_t p, vlen, ie;
+    int n;
+
+    rig_send_rrc_release(r);
+    (void)rig_pump(r, 300, NULL);
+    setups_wanted = r->setup_completes + 1;
+    assert(ue_engine_request_mobility_update(&r->e) == 0);
+    assert(rig_pump(r, 5000, setups_reached));
+    n = rig_unprotect_ul_pdu(s, r->last_setup_nas, r->last_setup_nas_len,
+                             plain, sizeof(plain));
+    assert(n > 0 && plain[2] == 0x41);
+    p = 6 + 11 + 4;
+    assert(plain[p] == 0x71);
+    vlen = ((size_t)plain[p + 1] << 8) | plain[p + 2];
+    assert(p + 3 + vlen == (size_t)n);
+    memcpy(val, plain + p + 3, vlen);
+    assert(ue_nas_cipher((enum ue_nas_ciphering_alg)s->nea, s->ul_count_seen,
+                         NAS_RIG_BEARER, NAS_RIG_UPLINK, s->keys.knas_enc,
+                         val, vlen) == 0);
+    ie = reg_req_find_ie(val, vlen, 0x50);
+    return ie ? (val[ie + 2] | (val[ie + 3] << 8)) : -1;
+}
+
+/* The update's PDU session status names the established host session and
+ * the IMS one (their PSIs, 1 and 2); a session ended leaves its bit clear. */
+static void test_update_request_reports_established_sessions(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    int status;
+
+    rig_init(&r, "208010123456789");
+    (void)rig_both_sessions_up(&r, &s);
+    assert(r.e.ctx.up.host_psi == 1 && r.e.ctx.ims_psi == 2);
+    r.e.ctx.data_wanted = false;
+    status = idle_update_status(&r, &s);
+    printf("  update from idle, both up: PDU session status 0x%04x\n", status);
+    assert(status == 0x0006);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  an update reports the established sessions as active ok\n");
+}
+
+static void test_update_request_after_host_drop_clears_its_bit(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    int status;
+
+    rig_init(&r, "208010123456789");
+    (void)rig_both_sessions_up(&r, &s);
+    r.e.ctx.data_wanted = false;
+    send_release_command_36(&r, &s, 1);
+    assert(!r.e.ctx.up.has_session);
+    status = idle_update_status(&r, &s);
+    printf("  update from idle after the host drop: status 0x%04x\n", status);
+    assert(status == 0x0004);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  a dropped session's bit is clear in the next update ok\n");
+}
+
 int main(void)
 {
     printf("ue_engine_ran_test\n");
@@ -6995,6 +7069,8 @@ int main(void)
     test_accept_without_pdu_status_keeps_all();
     test_accept_all_inactive_drops_both();
     test_accept_pdu_status_spares_establishing_ims();
+    test_update_request_reports_established_sessions();
+    test_update_request_after_host_drop_clears_its_bit();
     printf("ue_engine_ran_test: all passed\n");
     return 0;
 }
