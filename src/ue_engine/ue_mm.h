@@ -289,8 +289,9 @@ struct ue_mm_nw_dereg {
  * SERVICE with the 5G-GUTI and security context kept, T3540 starts (§5.3.1.3
  * l) and an initial registration starts once N1 is released. "Not
  * required": the row of the cause (ue_mm_cause_lookup, UE_MM_REJ_DEREG);
- * #22 with a T3346 neither zero nor deactivated restarts T3346 and waits in
- * ATTEMPTING-REGISTRATION; no cause, or an abnormal one, is §5.5.2.3.4 b.
+ * #22 with a T3346 neither zero nor deactivated restarts T3346, starts
+ * T3540 (§5.3.1.3 j)2) and waits in ATTEMPTING-REGISTRATION; no cause, or
+ * an abnormal one, is §5.5.2.3.4 b.
  * Returns the ue_mm_action bits.
  */
 unsigned ue_mm_on_nw_deregistration(struct ue_mm_ctx *mm,

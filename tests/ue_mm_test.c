@@ -3352,7 +3352,12 @@ static void test_nw_dereg_not_required_cause11(void)
  * status to 5U2 NOT UPDATED, reset the registration attempt counter and
  * enter the state 5GMM-DEREGISTERED.ATTEMPTING-REGISTRATION. The UE shall
  * start timer T3346 with the value provided"; §5.2.2.3.3 a: the initial
- * registration starts at its expiry. Without one, "an abnormal case".
+ * registration starts at its expiry. §5.3.1.3 j)2 (24501.txt:3647): the
+ * UE "shall start the timer T3540 if [it] receives the 5GMM cause value
+ * #22 along with a T3346 value in a message different from the SERVICE
+ * REJECT message" and T3346 is neither zero nor deactivated; at its expiry
+ * the UE releases N1 locally (3655) and registers at T3346's. Without a
+ * T3346, "an abnormal case".
  */
 static void test_nw_dereg_not_required_cause22(void)
 {
@@ -3370,6 +3375,11 @@ static void test_nw_dereg_not_required_cause22(void)
     assert(mm.update_status == UE_5U2_NOT_UPDATED && mm.attempt_counter == 0);
     assert(mm.timers.t3346.expires_ms == 125000);
     assert(mm.register_requested && mm.pending_reg_type == UE_MM_REG_INITIAL);
+    assert(mm.timers.t3540.expires_ms == 5000 + UE_MM_T3540_MS);
+    assert(ue_mm_tick(&mm, 5000 + UE_MM_T3540_MS - 1, &env_n1) ==
+           UE_MM_ACT_NONE);
+    assert(ue_mm_tick(&mm, 5000 + UE_MM_T3540_MS, &env_n1) ==
+           UE_MM_ACT_LOCAL_RELEASE_N1);
     assert(!ue_nas_timer_running(&mm.timers.t3540));
     assert(ue_mm_tick(&mm, 124999, NULL) == UE_MM_ACT_NONE);
     assert(ue_mm_tick(&mm, 125000, NULL) == UE_MM_ACT_START_REGISTRATION);
@@ -3381,7 +3391,7 @@ static void test_nw_dereg_not_required_cause22(void)
     assert(act & UE_MM_ACT_DELETE_NAS_IDENTITY);
     assert(ue_nas_timer_running(&mm.timers.t3502));
     assert(!ue_nas_timer_running(&mm.timers.t3346));
-    printf("  dereg not required #22: T3346 restarted, then initial "
+    printf("  dereg not required #22: T3346 restarted, T3540, then initial "
            "registration ok\n");
 }
 

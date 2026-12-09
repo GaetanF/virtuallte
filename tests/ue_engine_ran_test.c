@@ -3907,6 +3907,59 @@ static void test_nw_dereg_not_required_cause3(void)
 }
 
 /*
+ * "Re-registration not required" with #22 and T3346 value 5f 01 21 (GPRS
+ * timer 2, 1 minute; table 8.2.14.1.1: 7e 00 47, De-registration type
+ * 0x01, 58 16, 5f 01 21). §5.3.1.3 j)2 (24501.txt:3647): T3540 starts;
+ * with no RRCRelease its expiry releases N1 locally (3655). The initial
+ * registration waits for T3346 (24501.txt:9561-9563, §5.2.2.3.3 a).
+ */
+static void test_nw_dereg_cause22_t3540_releases_n1(void)
+{
+    static const uint8_t dl[] = { 0x7e, 0x00, 0x47, 0x01, 0x58, 0x16,
+                                  0x5f, 0x01, 0x21 };
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint8_t plain[64];
+    uint64_t t3540, t3346;
+    int before, n;
+
+    rig_init(&r, "208010123456789");
+    assert(rig_register(&r, &s));
+    before = r.ul_nas;
+    send_protected_settle(&r, &s, dl, sizeof(dl));
+    assert(rig_wait_ul(&r, before, 3000));
+    n = rig_unprotect_ul(&r, &s, plain, sizeof(plain));
+    assert(n == 3 && ul_is(plain, n, 0x48));
+    t3540 = r.e.ctx.mm.timers.t3540.expires_ms;
+    t3346 = r.e.ctx.mm.timers.t3346.expires_ms;
+    printf("  dereg not required #22: mm=%d sub=%d t3540=%d at %llu t3346 "
+           "at %llu now=%llu\n", (int)r.e.ctx.mm.state,
+           (int)r.e.ctx.mm.substate,
+           (int)ue_nas_timer_running(&r.e.ctx.mm.timers.t3540),
+           (unsigned long long)t3540, (unsigned long long)t3346,
+           (unsigned long long)rig_now(&r));
+    assert(r.e.ctx.mm.state == UE_MM_DEREGISTERED &&
+           r.e.ctx.mm.substate == UE_MM_SUB_ATTEMPTING_REGISTRATION);
+    assert(ue_nas_timer_running(&r.e.ctx.mm.timers.t3540));
+    assert(t3540 == rig_now(&r) + UE_MM_T3540_MS);
+    assert(ue_nas_timer_running(&r.e.ctx.mm.timers.t3346));
+    assert(r.e.ctx.n1_connected);
+
+    setups_at_start = r.setup_completes;
+    assert(rig_run_until(&r, 11000, 100, n1_released));
+    printf("  no release: N1 released locally at %llu (T3540 %llu)\n",
+           (unsigned long long)rig_now(&r), (unsigned long long)t3540);
+    assert(rig_now(&r) >= t3540);
+    assert(!rig_run_until(&r, 30000, 1000, new_setup));
+    assert(rig_now(&r) < t3346);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  network de-registration #22: T3540, local release, "
+           "registration held for T3346 ok\n");
+}
+
+/*
  * A Deregistration Request that is not integrity protected is not one of
  * the messages §4.4.4.2 lets the UE process (24501.txt:1100-1108; after
  * secure exchange 1111: "the NAS shall discard this message"): no Accept,
@@ -4236,6 +4289,7 @@ int main(void)
     test_abnormal_initial_reject_retried_on_open_connection();
     test_nw_dereg_reregistration_required();
     test_nw_dereg_reregistration_t3540_expiry();
+    test_nw_dereg_cause22_t3540_releases_n1();
     test_nw_dereg_not_required_cause3();
     test_nw_dereg_plain_discarded();
     test_auth_reject_during_aka();

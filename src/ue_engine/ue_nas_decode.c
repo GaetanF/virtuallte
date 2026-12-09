@@ -134,8 +134,8 @@ static bool iei_is_tlve(uint8_t iei)
     return (iei & 0xF0) == 0x70;
 }
 
-/* IEIs of table 8.2.7.1.1 below 0x80 (the type 1 IEIs are never
- * comprehension required). */
+/* IEIs of table 8.2.7.1.1 (TS 24.501 V20.1.0) below 0x80 (the type 1
+ * IEIs are never comprehension required). */
 static bool accept_iei_known(uint8_t iei)
 {
     switch (iei) {
@@ -147,16 +147,19 @@ static bool accept_iei_known(uint8_t iei)
     case 0x1B: case 0x1C: case 0x29: case 0x68: case 0x7B: case 0x33:
     case 0x35: case 0x70: case 0x14: case 0x2C: case 0x13: case 0x1D:
     case 0x1E: case 0x71: case 0x7C: case 0x3D: case 0x32: case 0x7D:
-    case 0x4B: case 0x4C: case 0x4F: case 0x5B: case 0x3C:
+    case 0x4B: case 0x4C: case 0x4F: case 0x5B: case 0x3C: case 0x5C:
+    case 0x61: case 0x63: case 0x64:
         return true;
     default:
         return false;
     }
 }
 
-/* TS 24.007 §11.2.5: a type 4 IEI with bits 8-5 at zero, or a type 6 IEI
- * with bit 8 at zero and bits 7-2 at one (7E, 7F), is "comprehension
- * required". */
+/* TS 24.007 V19.4.0 (2025-12) §11.2.5: a type 4 IEI with bits 8-5 at
+ * zero, or a type 6 IEI with bit 8 at zero and bits 7-2 at one (7E, 7F),
+ * is "comprehension required". TS 24.501 agrees: the Accept's 7C and 7D
+ * may be sent only to a UE that will not treat them as "comprehension
+ * required" (24501.txt:15821, 15828). */
 static bool iei_comprehension_required(uint8_t iei)
 {
     return iei < 0x10 || iei == 0x7E || iei == 0x7F;

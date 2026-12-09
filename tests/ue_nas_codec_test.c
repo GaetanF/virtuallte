@@ -348,10 +348,10 @@ static void test_accept_unknown_ie_skipped(void)
         0x7e, 0x00, 0x42, 0x01, 0x01,
         0x77, 0x00, 0x0b,
         0xf2, 0x02, 0xf8, 0x10, 0x01, 0x00, 0x40, 0x12, 0x34, 0x56, 0x78,
-        /* unknown TLV IE (5C is not in table 8.2.7.1.1, and not
-         * comprehension required: TS 24.007 §11.2.5); its bytes look like a
-         * T3512 */
-        0x5c, 0x03, 0x5e, 0x01, 0xff,
+        /* unknown TLV IE (65 is not in table 8.2.7.1.1, and bits 8-5 are
+         * not zero, so not comprehension required: TS 24.007 §11.2.5);
+         * its bytes look like a T3512 */
+        0x65, 0x03, 0x5e, 0x01, 0xff,
         0x5e, 0x01, 0xa9
     };
     struct ue_nas_event ev;
@@ -695,8 +695,8 @@ static void test_encode_dereg_accept(void)
 
 /*
  * IEs unknown in the Registration Accept (table 8.2.7.1.1). TS 24.007
- * §11.2.5: "A type 4 IE is encoded as 'comprehension required' if bits 5,
- * 6, 7 and 8 of its IEI are set to zero. A type 6 IE is encoded as
+ * V19.4.0 §11.2.5: "A type 4 IE is encoded as 'comprehension required'
+ * if bits 5, 6, 7 and 8 of its IEI are set to zero. A type 6 IE is encoded as
  * 'comprehension required' if bit 8 is set to zero and bits 2, 3, 4, 5, 6,
  * and 7 of its IEI are set to one" (7E, 7F); §11.2.4: for 5GMM, IEIs 70 to
  * 7F are TLV-E. 24.501 §7.5.1 b: such an IE makes the UE return a 5GMM
@@ -715,11 +715,16 @@ static void test_accept_comprehension_required_ie(void)
         0x7e, 0x00, 0x02, 0x5e, 0x01,         /* unknown TLV-E 7E */
         0x5e, 0x01, 0xa9
     };
+    static const uint8_t tlve_7f[] = {
+        0x7e, 0x00, 0x42, 0x01, 0x01,
+        0x7f, 0x00, 0x01, 0x00,               /* unknown TLV-E 7F */
+        0x5e, 0x01, 0xa9
+    };
     static const uint8_t not_cr[] = {
         0x7e, 0x00, 0x42, 0x01, 0x01,
         0x7c, 0x00, 0x01, 0x00,               /* NSAG information, known */
-        0x5c, 0x01, 0x00,                     /* unknown, not CR */
-        0x6f, 0x00,                           /* unknown, not CR */
+        0x12, 0x01, 0x00,                     /* not in the table, not CR */
+        0x6f, 0x00,                           /* not in the table, not CR */
         0x5e, 0x01, 0xa9
     };
     struct ue_nas_event ev;
@@ -731,6 +736,10 @@ static void test_accept_comprehension_required_ie(void)
 
     assert(ue_nas_decode_event(tlve, sizeof(tlve), &ev) == 0);
     assert(ev.unknown_comprehension_required && ev.unknown_cr_iei == 0x7e);
+    assert(ev.has_t3512 && ev.t3512_seconds == 540);
+
+    assert(ue_nas_decode_event(tlve_7f, sizeof(tlve_7f), &ev) == 0);
+    assert(ev.unknown_comprehension_required && ev.unknown_cr_iei == 0x7f);
     assert(ev.has_t3512 && ev.t3512_seconds == 540);
 
     assert(ue_nas_decode_event(not_cr, sizeof(not_cr), &ev) == 0);
