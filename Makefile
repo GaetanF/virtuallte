@@ -71,7 +71,7 @@ IMS_SRC := $(wildcard src/ims_service/*.c) src/common/sms_address.c src/voice/vo
 TESTS := ims_ip_test ue_plmn_test ims_digest_test apn_context_test ue_rls_test mbim_ntb_test ue_nas_security_test ue_instance_config_test mbim_indications_test ue_nas_codec_test mbim_sms_store_test mbim_connect_test mbim_voice_test voice_audio_test ims_call_util_test ims_rpdata_test ims_sms_tracker_test ims_registration_test ims_media_test ue_radio_initial_test ims_shutdown_test ims_register_identity_test ims_sip_flow_test ims_call_flow_test ue_worker_test ue_autonomous_integration_test usb_worker_test pcap_writer_test usb_descriptors_test usb_dev_test usbip_engine_test usbip_server_test at_engine_test at_redact_test usb_pcm_test mbim_pin_test mbim_sim_identity_test mbim_subscriptions_test uac_port_test ims_aka_conformance_test log_test ims_clock_step_test
 TESTS += mbim_core_queues_test instance_test ctl_port_test ctl_cmd_test mono_wait_test
 TESTS += ue_ran_transport_test ue_engine_ran_test ue_mm_test nas_dl_builder_test
-TESTS += ims_secagree_test fake_core_sip_test
+TESTS += ims_secagree_test fake_core_sip_test fake_core_suci_test
 
 # --- PJSIP detection -------------------------------------------------------
 # The IMS SIP engine (src/ims_service/ims_sip_engine.c) is built on PJSIP, so
@@ -347,6 +347,9 @@ tests/ims_secagree_test: tests/ims_secagree_test.c src/ims_service/ims_secagree.
 tests/fake_core_sip_test: tests/fake_core_sip_test.c tools/bench/fake_core_sip.c tools/bench/fake_core_sip.h
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
 
+tests/fake_core_suci_test: tests/fake_core_suci_test.c tools/bench/fake_core_suci.c tools/bench/fake_core_suci.h src/ue_engine/ue_nas_security.c src/common/log.c
+	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
+
 tests/log_test: tests/log_test.c src/common/log.c
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
 
@@ -524,9 +527,9 @@ usb-qual: tools/usb-qual/iso_gate_dev tools/usb-qual/uac_loop_dev $(if $(filter 
 
 # --- Benchmark tools (not part of the product or of `make check`) -----------
 # fake_core: scripted loopback gNB/core/P-CSCF for tools/bench/vlte-bench.
-FAKE_CORE_SRC := tools/bench/fake_core.c tools/bench/fake_core_sip.c src/ue_engine/ue_rls.c src/ue_engine/ue_rrc.c src/ue_engine/ue_nas_security.c src/ims_service/ims_ip.c src/common/log.c
+FAKE_CORE_SRC := tools/bench/fake_core.c tools/bench/fake_core_sip.c tools/bench/fake_core_suci.c src/ue_engine/ue_rls.c src/ue_engine/ue_rrc.c src/ue_engine/ue_nas_security.c src/ims_service/ims_ip.c src/common/log.c
 
-tools/bench/fake_core: $(FAKE_CORE_SRC) $(wildcard src/ue_engine/*.h src/ims_service/ims_ip.h tools/bench/fake_core_sip.h)
+tools/bench/fake_core: $(FAKE_CORE_SRC) $(wildcard src/ue_engine/*.h src/ims_service/ims_ip.h tools/bench/fake_core_sip.h tools/bench/fake_core_suci.h)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(FAKE_CORE_SRC) -pthread
 
 .PHONY: bench-tools

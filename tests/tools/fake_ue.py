@@ -88,6 +88,16 @@ def _ul_rrc(nas):
     return (v << pad).to_bytes((nbits + pad) // 8, "big")
 
 
+def _setup_complete(nas):
+    """RRC Setup Complete (what the daemon sends): c1 index 2, transaction
+    id 0, no optional IE, PLMN 0, one length octet, the NAS bytes."""
+    head = 2 << 13 | 0                       # 5 + 2 + 1 + 6 + 4 = 18 bits
+    v = (head << 8 | len(nas)) << (8 * len(nas)) | int.from_bytes(nas, "big")
+    nbits = 18 + 8 + 8 * len(nas)
+    pad = -nbits % 8
+    return (v << pad).to_bytes((nbits + pad) // 8, "big")
+
+
 def dl_rrc_nas(rrc):
     """The NAS PDU of a DL information transfer: 1+4+2+1+3 bits, an 8-bit
     length, then the bytes."""
@@ -104,11 +114,12 @@ def plain_nas(nas):
 
 
 class Ue:
-    def __init__(self, port):
+    def __init__(self, port, imsi="208010123456789"):
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.sock.bind(("127.0.0.1", 0))
         self.addr = ("127.0.0.1", port)
         self.pdu_id = 0
+        self.imsi = imsi
 
     def close(self):
         self.sock.close()
@@ -160,21 +171,48 @@ class Ue:
                 return got[1]
         return None
 
+    def rrc_setup_complete(self, first_nas):
+        """As rrc_setup, with the NAS in an RRC Setup Complete."""
+        self.send_pdu(CH_UL_CCCH, b"\x00")
+        assert self.recv_ccch() is not None, "no RRC Setup"
+        self.send_pdu(CH_UL_DCCH, _setup_complete(first_nas))
+
     def rrc_setup(self, first_nas):
         """RRC setup request, then the setup complete carrying first_nas."""
         self.send_pdu(CH_UL_CCCH, b"\x00")
         assert self.recv_ccch() is not None, "no RRC Setup"
         self.send_nas(first_nas)
 
-    # Registration Request, 5GS mobile identity of type 1 (SUCI).
-    REG_REQUEST_SUCI = bytes([0x7e, 0, 0x41, 0x79, 0, 2, 0x01, 0])
+    @staticmethod
+    def suci(imsi="208010123456789", scheme=0):
+        """5GS mobile identity value: SUCI of a 2-digit-MNC IMSI (TS 24.501
+        9.11.3.4), routing indicator 0, the given protection scheme."""
+        d = [int(c) for c in imsi]
+        msin = d[5:]
+        out = bytes([0x01, d[1] << 4 | d[0], 0xf0 | d[2], d[4] << 4 | d[3],
+                     0, 0, scheme, 0])
+        for i in range(0, len(msin), 2):
+            hi = msin[i + 1] if i + 1 < len(msin) else 0xf
+            out += bytes([hi << 4 | msin[i]])
+        return out
+
+    @staticmethod
+    def reg_request(imsi="208010123456789", scheme=0):
+        sc = Ue.suci(imsi, scheme)
+        return bytes([0x7e, 0, 0x41, 0x79]) + struct.pack(">H", len(sc)) + sc
+
+    @staticmethod
+    def identity_response(imsi="208010123456789"):
+        sc = Ue.suci(imsi)
+        return bytes([0x7e, 0, 0x5c]) + struct.pack(">H", len(sc)) + sc
+
     # The same with a 5G-GUTI (type 2).
     REG_REQUEST_GUTI = bytes([0x7e, 0, 0x41, 0x79, 0, 2, 0xf2, 0])
 
     def register(self):
         """Registration Request, AKA and SMC; returns the Registration
         Accept's plain NAS."""
-        self.rrc_setup(self.REG_REQUEST_SUCI)
+        self.rrc_setup(self.reg_request(self.imsi))
         self.authenticate()
         accept = plain_nas(self.recv_nas())
         assert accept[2] == 0x42, "expected Registration Accept"

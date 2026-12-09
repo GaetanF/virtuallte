@@ -54,6 +54,7 @@
 #include "../../src/ue_engine/ue_rls.h"
 #include "../../src/ue_engine/ue_rrc.h"
 #include "fake_core_sip.h"
+#include "fake_core_suci.h"
 
 #include <arpa/inet.h>
 #include <ctype.h>
@@ -93,6 +94,7 @@ struct ue {
     struct sockaddr_in addr;
     unsigned idx;
     struct ue_nas_keys keys;
+    char supi[FC_SUPI_MAX];     /* from the SUCI of its Registration Request */
     uint8_t seq;
     uint32_t pdu_id;
     bool setup, setup_complete, auth, security;
@@ -227,6 +229,8 @@ static void send_nas(struct ue *u, const uint8_t *nas, size_t len)
              ue_rrc_bw_byte_len(&bw));
 }
 
+/* The NAS PDU of an UL Information Transfer or of an RRC Setup Complete
+ * (whose dedicatedNAS-Message is the Registration Request). */
 static int extract_ul_nas(const uint8_t *rrc, size_t len, uint8_t *nas,
                           size_t cap)
 {
@@ -234,11 +238,26 @@ static int extract_ul_nas(const uint8_t *rrc, size_t len, uint8_t *nas,
     uint64_t v, n;
 
     ue_rrc_br_init(&br, rrc, len);
-    if (ue_rrc_br_get_bits(&br, 5, &v) < 0 || v != 7 ||
-        ue_rrc_br_get_bits(&br, 1, &v) < 0 || v != 0 ||
-        ue_rrc_br_get_bits(&br, 3, &v) < 0 || v != 4 ||
-        ue_rrc_br_get_bits(&br, 8, &n) < 0 || n >= 128 || n > cap ||
-        ue_rrc_br_get_bytes(&br, nas, (size_t)n) < 0)
+    if (ue_rrc_br_get_bits(&br, 5, &v) < 0)
+        return -1;
+    if (v == 2) {
+        /* transaction id, critical extensions, 6 optional-IE bits and the
+         * selected PLMN, then a length of one octet (below 128) or two. */
+        if (ue_rrc_br_get_bits(&br, 13, &v) < 0 ||
+            ue_rrc_br_get_bits(&br, 8, &n) < 0)
+            return -1;
+        if (n & 0x80) {
+            if (ue_rrc_br_get_bits(&br, 8, &v) < 0)
+                return -1;
+            n = (n & 0x3f) << 8 | v;
+        }
+    } else if (v != 7 ||
+               ue_rrc_br_get_bits(&br, 1, &v) < 0 || v != 0 ||
+               ue_rrc_br_get_bits(&br, 3, &v) < 0 || v != 4 ||
+               ue_rrc_br_get_bits(&br, 8, &n) < 0 || n >= 128) {
+        return -1;
+    }
+    if (n > cap || ue_rrc_br_get_bytes(&br, nas, (size_t)n) < 0)
         return -1;
     return (int)n;
 }
@@ -248,15 +267,11 @@ static void send_auth(struct ue *u)
     const uint8_t rand[16] = { 1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16 };
     const uint8_t sqn[6] = { 0,0,0,0,0,1 };
     const uint8_t amf[2] = { 0x80,0x00 };
-    const uint8_t abba[2] = { 0, 0 };
     struct ue_milenage_result m;
     uint8_t nas[45] = { 0x7e,0,NAS_MSG_AUTHENTICATION_REQUEST,0,2,0,0,0x21 };
 
-    if (ue_milenage_compute(sim_opc, sim_k, rand, sqn, amf, &m) != 0 ||
-        ue_nas_derive_keys(m.ck, m.ik, m.ak, rand, m.res, sqn,
-                           "5G:mnc001.mcc208.3gppnetwork.org",
-                           "208010123456789", abba, sizeof(abba),
-                           UE_NIA2, UE_NEA0, &u->keys) != 0)
+    if (fc_auth_keys(u->supi, sim_k, sim_opc, rand, sqn, amf, &m,
+                     &u->keys) != 0)
         return;
     memcpy(nas + 8, rand, 16);
     nas[24] = 0x20;
@@ -509,15 +524,6 @@ static void serve(const uint8_t *wire, size_t n, const struct sockaddr_in *from)
                  sizeof(rrc_setup));
         return;
     }
-    if (!u->setup_complete && u->setup &&
-        msg.u.pdu_tx.payload == UE_RRC_CHANNEL_UL_DCCH) {
-        u->setup_complete = true;
-        if (!u->forgotten) {
-            send_auth(u);
-            return;
-        }
-        /* A forgotten UE: its first NAS is examined below. */
-    }
     nas_len = extract_ul_nas(msg.u.pdu_tx.pdu, msg.u.pdu_tx.pdu_len, nas,
                              sizeof(nas));
     if (nas_len < 3)
@@ -530,6 +536,23 @@ static void serve(const uint8_t *wire, size_t n, const struct sockaddr_in *from)
     }
     if (plen < 3)
         return;
+    if (!u->setup_complete && u->setup &&
+        msg.u.pdu_tx.payload == UE_RRC_CHANNEL_UL_DCCH) {
+        u->setup_complete = true;
+        if (!u->forgotten) {
+            /* The keys are the SUPI's: no SUCI of the null scheme, no
+             * authentication (a 5G-GUTI is never one: this core allocates
+             * none). */
+            if (fc_nas_supi(plain, plen, u->supi) != 0) {
+                log_write(LOG_DOM_NAS, LOG_LVL_WARN, "registration ignored: "
+                          "no null-scheme SUCI");
+                return;
+            }
+            send_auth(u);
+            return;
+        }
+        /* A forgotten UE: its first NAS is examined below. */
+    }
     if (u->forgotten) {
         /* The network no longer knows this UE: it asks for the identity,
          * or rejects with #9; a Registration Request carrying a SUCI, or
@@ -538,6 +561,11 @@ static void serve(const uint8_t *wire, size_t n, const struct sockaddr_in *from)
                     (plain[6] & 7) == 1;
 
         if (suci || plain[2] == NAS_MSG_IDENTITY_RESPONSE) {
+            if (fc_nas_supi(plain, plen, u->supi) != 0) {
+                log_write(LOG_DOM_NAS, LOG_LVL_WARN, "identity ignored: not "
+                          "a null-scheme SUCI");
+                return;
+            }
             u->forgotten = false;
             send_auth(u);
         } else if (g_forget_reject9) {

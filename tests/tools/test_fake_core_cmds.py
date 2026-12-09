@@ -37,8 +37,8 @@ class Core:
                 stdout=subprocess.PIPE, stderr=log)
         self.wait_fifo()
 
-    def ue(self):
-        ue = fake_ue.Ue(self.port)
+    def ue(self, imsi="208010123456789"):
+        ue = fake_ue.Ue(self.port, imsi)
         self.ues.append(ue)
         return ue
 
@@ -265,6 +265,31 @@ class NetworkTest(unittest.TestCase):
     def test_ue_registers(self):
         self.registered()
 
+    def test_registration_in_rrc_setup_complete(self):
+        other = self.core.ue("208010123456790")
+        other.rrc_setup_complete(fake_ue.Ue.reg_request("208010123456790"))
+        other.authenticate()
+        self.assertEqual(fake_ue.plain_nas(other.recv_nas())[2], 0x42)
+
+    def test_two_imsis_both_register(self):
+        other = self.core.ue("208010123456790")
+        self.registered()
+        other.register()
+
+    def test_non_null_scheme_refused(self):
+        other = self.core.ue("208010123456790")
+        other.rrc_setup(fake_ue.Ue.reg_request("208010123456790", scheme=1))
+        self.assertIsNone(other.recv_nas(0.5))
+        self.assertIn("no null-scheme SUCI", self.core.log())
+        # Not a fallback to the default subscriber: nothing was sent, and
+        # a SUCI of the null scheme is served on a new attempt.
+        other.rrc_setup(fake_ue.Ue.reg_request("208010123456790"))
+        other.authenticate()
+
+    def test_guti_registration_ignored(self):
+        self.ue.rrc_setup(fake_ue.Ue.REG_REQUEST_GUTI)
+        self.assertIsNone(self.ue.recv_nas(0.5))
+
     def sm_of(self, expect_type, timeout=2.0):
         sm, psi = self.ue.sm_message(timeout)
         self.assertEqual(sm[0], 0x2e)
@@ -295,7 +320,7 @@ class NetworkTest(unittest.TestCase):
     def test_release_selects_the_ue(self):
         self.registered()
         other = self.core.ue()
-        other.rrc_setup(fake_ue.Ue.REG_REQUEST_SUCI)
+        other.rrc_setup(fake_ue.Ue.reg_request())
         other.authenticate()
         other.recv_nas()                        # Registration Accept
         self.assertEqual(self.core.cmd("release * 1 36"), "ok release 2 ue")
@@ -313,7 +338,7 @@ class NetworkTest(unittest.TestCase):
         nas = fake_ue.plain_nas(self.ue.recv_nas())
         self.assertEqual(nas.hex(), "7e005b01")     # Identity Request: SUCI
         # The Identity Response restarts authentication.
-        self.ue.send_nas(bytes([0x7e, 0, 0x5c, 0, 2, 0x01, 0]))
+        self.ue.send_nas(fake_ue.Ue.identity_response())
         self.ue.authenticate()
         self.assertEqual(fake_ue.plain_nas(self.ue.recv_nas())[2], 0x42)
 
@@ -324,7 +349,7 @@ class NetworkTest(unittest.TestCase):
         nas = fake_ue.plain_nas(self.ue.recv_nas())
         self.assertEqual(nas.hex(), "7e004409")     # Registration Reject #9
         # The UE then registers with its SUCI and is served again.
-        self.ue.rrc_setup(fake_ue.Ue.REG_REQUEST_SUCI)
+        self.ue.rrc_setup(fake_ue.Ue.reg_request())
         self.ue.authenticate()
         self.assertEqual(fake_ue.plain_nas(self.ue.recv_nas())[2], 0x42)
 
@@ -378,12 +403,12 @@ class NetworkTest(unittest.TestCase):
     def test_silence_stops_nas_answers(self):
         self.registered()
         self.assertEqual(self.core.cmd("silence on"), "ok silence on")
-        self.ue.rrc_setup(fake_ue.Ue.REG_REQUEST_SUCI)   # radio still answers
+        self.ue.rrc_setup(fake_ue.Ue.reg_request())   # radio still answers
         self.assertIsNone(self.ue.recv_nas(0.5))
         self.ue.establish(1, 1)
         self.assertIsNone(self.ue.recv_nas(0.3))
         self.assertEqual(self.core.cmd("silence off"), "ok silence off")
-        self.ue.rrc_setup(fake_ue.Ue.REG_REQUEST_SUCI)
+        self.ue.rrc_setup(fake_ue.Ue.reg_request())
         self.ue.authenticate()
         self.assertEqual(fake_ue.plain_nas(self.ue.recv_nas())[2], 0x42)
 
