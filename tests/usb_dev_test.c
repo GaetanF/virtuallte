@@ -56,9 +56,18 @@ static void fn_set_interface(struct usb_dev *dev, uint8_t intf, uint8_t alt, voi
     alt_value = alt;
 }
 
+/* Lets a test hold the EP0 thread inside the dispatch of a bus event. */
+static atomic_bool bus_event_hold;
+static atomic_bool bus_event_entered;
+
 static void fn_bus_event(struct usb_dev *dev, enum usb_event_type t, void *user)
 {
     (void)dev; (void)user;
+    atomic_store(&bus_event_entered, true);
+    while (atomic_load(&bus_event_hold)) {
+        struct timespec ts = { 0, 1000000L };
+        nanosleep(&ts, NULL);
+    }
     bus_events[bus_event_count++] = t;
 }
 
@@ -414,9 +423,24 @@ static void test_event_loop(void)
 
     /* An event: dispatched, then a tick. */
     atomic_store(&tick_whys, 0);
+    atomic_store(&bus_event_entered, false);
+    atomic_store(&bus_event_hold, true);
     evq_push(USB_EVENT_CONNECT);
+    /* Held inside the dispatch, the loop has already ticked once for the
+     * event fd (no reason bit); the tick that carries USB_TICK_EVENT comes
+     * after the dispatch. A tick seen at this point is therefore not that
+     * one, and the event is not yet recorded. */
+    for (int i = 0; i < 1000 && !atomic_load(&bus_event_entered); i++) {
+        struct timespec ts = { 0, 1000000L };
+        nanosleep(&ts, NULL);
+    }
+    assert(atomic_load(&bus_event_entered));
     assert(ticked_since(n, 1000));
-    assert(atomic_load(&tick_whys) & USB_TICK_EVENT);
+    assert(!(atomic_load(&tick_whys) & USB_TICK_EVENT));
+    atomic_store(&bus_event_hold, false);
+    /* Wait for the event's own tick: it orders the reads below after the
+     * dispatch. */
+    assert(saw_why(USB_TICK_EVENT, 1000));
     assert(bus_event_count == 1 && bus_events[0] == USB_EVENT_CONNECT);
 
     /* The deadline the tick returns, and not earlier. */
