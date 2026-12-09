@@ -108,7 +108,9 @@ static void engine_wake_locked(struct state_bridge *b)
     pthread_cond_signal(&b->engine_cond);
 }
 
-/* RLS thread, no transport lock held: NAS queued or link state changed. */
+/* RLS thread, no transport lock held: NAS queued or link state changed.
+ * Test builds: also the engine clock's advance, which moves the deadline
+ * the worker sleeps towards. */
 static void bridge_ran_event_cb(void *arg)
 {
     struct state_bridge *b = arg;
@@ -348,11 +350,14 @@ static void *bridge_engine_worker(void *arg)
             if (bs < wait_until)
                 wait_until = bs;
         }
+        /* wait_until is engine time (ue_timers_now_ms()); the sleep is on
+         * CLOCK_MONOTONIC, converted at each wait since a test build may
+         * advance the engine clock meanwhile (and then wakes us). */
         rc = 0;
         while (!b->engine_wake && !b->cmd_head &&
                atomic_load(&b->engine_running) && rc != ETIMEDOUT)
             rc = mono_cond_wait_until(&b->engine_cond, &b->engine_lock,
-                                      wait_until);
+                                      ue_timers_to_mono_ms(wait_until));
         /* What ended the sleep: a wake-up, a command or the shutdown (its
          * wake-up) first; otherwise the timeout, before the engine's
          * deadline (the backstop) or at it. */
@@ -604,8 +609,14 @@ int state_bridge_init_with_config(struct state_bridge **out_bridge,
         goto fail;
     bridge->prev = *ue_engine_snapshot(&bridge->engine);
     atomic_store(&bridge->engine_running, true);
+#ifdef VLTE_TEST_HOOKS
+    ue_timers_test_on_advance(bridge_ran_event_cb, bridge);
+#endif
     if (pthread_create(&bridge->engine_thread, NULL, bridge_engine_worker, bridge) != 0) {
         atomic_store(&bridge->engine_running, false);
+#ifdef VLTE_TEST_HOOKS
+        ue_timers_test_off_advance(bridge_ran_event_cb, bridge);
+#endif
         goto fail;
     }
     bridge->engine_thread_started = true;
@@ -629,6 +640,11 @@ fail:
 void state_bridge_destroy(struct state_bridge *bridge)
 {
     if (bridge) {
+#ifdef VLTE_TEST_HOOKS
+        /* No advance of the engine clock reaches the bridge after this. */
+        if (bridge->engine_thread_started)
+            ue_timers_test_off_advance(bridge_ran_event_cb, bridge);
+#endif
         /* IMS must stop sending before engine teardown. Keep the service alive
          * until the RLS receive thread has also stopped invoking callbacks. */
         pthread_mutex_lock(&bridge->engine_lock);

@@ -6,6 +6,7 @@
 #include "../src/ue_engine/ue_rls.h"
 #include "../src/ue_engine/ue_rrc.h"
 #include "../src/runtime/ue_timers.h"
+#include "../src/common/mono_wait.h"
 #include "../src/modem_state/modem_state.h"
 
 #include <arpa/inet.h>
@@ -164,6 +165,9 @@ struct loopback {
     bool internet, ims;
     bool stop_during_auth;
     bool silent;             /* gNB unreachable: every datagram dropped */
+    bool core_silent;        /* gNB up (heartbeats acked), core mute */
+    int unanswered_est;      /* Establishment Requests the mute core saw */
+    uint64_t last_est_ms;    /* ue_timers_now_ms() when it saw the last */
     const struct subscriber *sub;
     bool suci_setup_complete;   /* SUCI seen in RRCSetupComplete */
     bool suci_identity;         /* SUCI seen in the Identity Response */
@@ -232,6 +236,14 @@ static bool loopback_step(struct loopback *lb)
     if (nas[1] != 0 && nas_len > 7) {
         plain += 7;
         plen -= 7;
+    }
+    if (lb->core_silent) {
+        if (plen >= 10 && plain[2] == 0x67 && plain[6] == 0x2e &&
+            plain[9] == NAS_MSG_PDU_SESSION_EST_REQUEST) {
+            lb->unanswered_est++;
+            lb->last_est_ms = ue_timers_now_ms();
+        }
+        return true;
     }
     if (plain[2] == NAS_MSG_IDENTITY_REQUEST + 1 && !lb->auth) {
         /* Identity Response: 5GS mobile identity LV-E, then the SUCI. */
@@ -424,23 +436,22 @@ static void gnb_lost_long_then_back(struct loopback *lb)
     gnb_lost_then_back(lb, 5000);
 }
 
-static void run_scenario_with(const struct subscriber *sub, bool stop_during_auth,
-                              int cycle)
+/* Bind the loopback gNB, start the bridge towards it and switch the radio
+ * on. */
+static void loopback_start_bridge(struct loopback *lb)
 {
     struct ue_instance_config cfg;
     struct sockaddr_in local = { .sin_family = AF_INET,
                                  .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
     socklen_t local_len = sizeof(local);
     struct timeval timeout = { .tv_sec = 0, .tv_usec = 100000 };
-    struct loopback lb = { .seq = 1, .stop_during_auth = stop_during_auth,
-                           .sub = sub };
-    struct ue_engine_snapshot snap;
+    const struct subscriber *sub = lb->sub;
 
-    lb.fd = socket(AF_INET, SOCK_DGRAM, 0);
-    assert(lb.fd >= 0);
-    assert(bind(lb.fd, (struct sockaddr *)&local, sizeof(local)) == 0);
-    assert(getsockname(lb.fd, (struct sockaddr *)&local, &local_len) == 0);
-    assert(setsockopt(lb.fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) == 0);
+    lb->fd = socket(AF_INET, SOCK_DGRAM, 0);
+    assert(lb->fd >= 0);
+    assert(bind(lb->fd, (struct sockaddr *)&local, sizeof(local)) == 0);
+    assert(getsockname(lb->fd, (struct sockaddr *)&local, &local_len) == 0);
+    assert(setsockopt(lb->fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) == 0);
     assert(ue_instance_config_set_defaults(&cfg) == 0);
     snprintf(cfg.sim.imsi, sizeof(cfg.sim.imsi), "%s", sub->imsi);
     cfg.sim.mnc_length = (uint8_t)sub->mnc_length;
@@ -455,6 +466,16 @@ static void run_scenario_with(const struct subscriber *sub, bool stop_during_aut
     /* [sms] sca seeds the SCA the MBIM frontend reports and inserts. */
     assert(!strcmp(g_modem_state.sms_sca, "+33609001390"));
     assert(state_bridge_set_radio(true) == 0);
+}
+
+static void run_scenario_with(const struct subscriber *sub, bool stop_during_auth,
+                              int cycle)
+{
+    struct loopback lb = { .seq = 1, .stop_during_auth = stop_during_auth,
+                           .sub = sub };
+    struct ue_engine_snapshot snap;
+
+    loopback_start_bridge(&lb);
 
     {
         uint64_t start = ue_timers_now_ms();
@@ -591,11 +612,115 @@ static void test_wake_stats_counts_one_event_wake(void)
     state_bridge_shutdown_default();
 }
 
+static bool retransmitted(const struct loopback *lb)
+{
+    return lb->unanswered_est >= 2;
+}
+
+static bool retransmitted_twice(const struct loopback *lb)
+{
+    return lb->unanswered_est >= 3;
+}
+
+/*
+ * The engine worker sleeps on CLOCK_MONOTONIC, while the engine runs on
+ * ue_timers_now_ms(), which a test may move forward. A PDU Session
+ * Establishment Request the core never answers leaves T3580 (16 s) pending;
+ * once the clock is advanced past it, the worker is woken and retransmits
+ * the request at once, without the real 16 s and without a backstop pass.
+ * An advance that leaves the re-armed T3580 200 ms ahead makes the worker
+ * sleep those 200 ms of real time, not 16 s more: its sleep on
+ * CLOCK_MONOTONIC follows the engine clock's offset.
+ */
+static void test_bridge_follows_advanced_clock(void)
+{
+    struct loopback lb = { .seq = 1, .sub = &default_subscriber };
+    struct state_bridge_wake_stats base, now;
+    struct ue_engine_snapshot snap;
+    uint64_t start, took, step;
+    bool establishing = false;
+
+    /* A backstop pass (5 s) is not expected in this test: a wake-up counted
+     * as one would be a misclassified advance or deadline. */
+    state_bridge_set_backstop(5000);
+    loopback_start_bridge(&lb);
+    assert(loopback_pump(&lb, 10000, both_up));
+    assert(snapshot_matches(UE_SM_ACTIVE, &snap));
+    assert(state_bridge_request_disconnect() == 0);
+    loopback_pump(&lb, 3000, NULL);
+    assert(snapshot_matches(UE_SM_INACTIVE, &snap));
+
+    lb.core_silent = true;
+    assert(state_bridge_request_connect("internet") == 0);
+    /* The snapshot is refreshed under engine_lock by the step that sends
+     * the request and arms T3580: ESTABLISHING seen and the request at the
+     * gNB means armed. */
+    for (int i = 0; i < 200 && !(establishing && lb.unanswered_est == 1); ++i) {
+        loopback_pump(&lb, 10, NULL);
+        assert(state_bridge_get_snapshot(&snap) == 0);
+        establishing = snap.sm_state == UE_SM_ESTABLISHING;
+    }
+    assert(establishing && lb.unanswered_est == 1);
+    /* Nothing more without the advance. */
+    loopback_pump(&lb, 300, NULL);
+    assert(lb.unanswered_est == 1);
+
+    state_bridge_wake_stats(&base);
+    start = mono_now_ms();
+    ue_timers_test_advance_ms(16001);
+    (void)loopback_pump(&lb, 500, retransmitted);
+    took = mono_now_ms() - start;
+    state_bridge_wake_stats(&now);
+    assert(state_bridge_get_snapshot(&snap) == 0);
+    printf("  clock advanced 16001 ms: T3580 retransmission after %llu real ms "
+           "(event +%llu deadline +%llu backstop +%llu)\n",
+           (unsigned long long)took,
+           (unsigned long long)(now.by_event - base.by_event),
+           (unsigned long long)(now.by_deadline - base.by_deadline),
+           (unsigned long long)(now.by_backstop - base.by_backstop));
+    assert(lb.unanswered_est == 2);
+    assert(took < 500);
+    /* Still establishing (one retransmission of four), still registered,
+     * the IMS PDU untouched. */
+    assert(snap.sm_state == UE_SM_ESTABLISHING &&
+           snap.mm_state == UE_MM_REGISTERED_HOME && snap.ims_pdu_active);
+    assert(now.by_deadline > base.by_deadline || now.by_event > base.by_event);
+    assert(now.by_backstop == base.by_backstop);
+
+    /* T3580 was re-armed (16 s) by the tick that sent the retransmission,
+     * at or before last_est_ms: at most 200 ms are left after this advance.
+     * The advance's wake-up re-ticks with nothing due; the next request
+     * then comes from the deadline itself. */
+    step = 16000 - 200 - (ue_timers_now_ms() - lb.last_est_ms);
+    state_bridge_wake_stats(&base);
+    start = mono_now_ms();
+    ue_timers_test_advance_ms(step);
+    (void)loopback_pump(&lb, 700, retransmitted_twice);
+    took = mono_now_ms() - start;
+    state_bridge_wake_stats(&now);
+    printf("  clock advanced %llu ms: next T3580 retransmission after %llu real ms "
+           "(event +%llu deadline +%llu backstop +%llu)\n",
+           (unsigned long long)step, (unsigned long long)took,
+           (unsigned long long)(now.by_event - base.by_event),
+           (unsigned long long)(now.by_deadline - base.by_deadline),
+           (unsigned long long)(now.by_backstop - base.by_backstop));
+    assert(lb.unanswered_est == 3);
+    assert(took >= 100 && took < 700);
+    assert(now.by_deadline > base.by_deadline);
+    assert(now.by_backstop == base.by_backstop);
+
+    state_bridge_shutdown_default();
+    close(lb.fd);
+    state_bridge_set_backstop(0);
+}
+
 int main(void)
 {
     /* No engine backstop: every wake-up and deadline must be real. */
     state_bridge_set_backstop(0);
     test_wake_stats_counts_one_event_wake();
+    /* Early: the scenarios below then run with an advanced clock. */
+    test_bridge_follows_advanced_clock();
     run_scenario_with(&visited_2digit, false, 0);
     run_scenario_with(&visited_3digit, false, 0);
     run_scenario(false, 0);

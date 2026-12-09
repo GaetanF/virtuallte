@@ -121,6 +121,11 @@ endif
 
 TEST_BINS := $(addprefix tests/,$(TESTS))
 
+# Test-only seams (the engine clock's advance, ...) compile in the test
+# binaries alone: each builds from sources, never from the daemon's objects,
+# and the daemon's flags never carry this define.
+$(TEST_BINS): override CPPFLAGS += -DVLTE_TEST_HOOKS
+
 # Every test's log, the seed and the run conditions are kept under
 # $(TEST_LOG_ROOT)/<run>/ and never deleted (`make clean-test-logs` is manual).
 # TSAN labels the run: 1 when the build flags enable ThreadSanitizer.
@@ -241,14 +246,30 @@ check-instances: $(TARGET)
 	@$(RUN_IN) --name vlte_multi_instance_test -- tests/vlte_multi_instance_test.sh ./$(TARGET)
 endif
 
+# The daemon carries no test seam (VLTE_TEST_HOOKS): checked on its symbols
+# where it builds, once it is built; the script SKIPs on Darwin.
+NO_SEAMS_TEST := tests/no_offset_in_production_symbols_test.sh
+ifeq ($(UNAME_S),Darwin)
+NO_SEAMS_CMD = $(NO_SEAMS_TEST) ./$(TARGET)
+else ifeq ($(HAVE_PJSIP),0)
+NO_SEAMS_CMD = echo "SKIP $(NO_SEAMS_TEST): the daemon needs PJSIP (pkg-config libpjproject not found)"
+else
+check-tools: $(TARGET)
+NO_SEAMS_CMD = $(NO_SEAMS_TEST) ./$(TARGET)
+endif
+
 # Golden tests of the Python tools (tools/vlte, vlte-voice, vlte-audio).
 PYTHON3 ?= python3
 check-tools:
-	@if command -v $(PYTHON3) >/dev/null 2>&1; then \
-	  $(RUN_IN) --name check-tools -- $(PYTHON3) -m unittest discover -s tests/tools; \
+	@rd=$${VLTE_TEST_RUNDIR:-$$($(RUN_TESTS) --init $(TEST_LOG_ROOT))} || exit 1; \
+	export VLTE_TEST_RUNDIR=$$rd; rc=0; \
+	$(RUN_IN) --name no_offset_in_production_symbols_test -- $(NO_SEAMS_CMD) || rc=1; \
+	if command -v $(PYTHON3) >/dev/null 2>&1; then \
+	  $(RUN_IN) --name check-tools -- $(PYTHON3) -m unittest discover -s tests/tools || rc=1; \
 	else \
 	  echo "SKIP tests/tools: $(PYTHON3) not found"; \
-	fi
+	fi; \
+	exit $$rc
 
 tests/mono_wait_test: tests/mono_wait_test.c src/common/mono_wait.h
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ tests/mono_wait_test.c $(LDLIBS)
