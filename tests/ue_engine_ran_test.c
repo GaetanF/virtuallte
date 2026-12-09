@@ -6029,6 +6029,57 @@ static void test_initial_retry_before_secure_exchange_takes_container_form(void)
            "the container form ok\n");
 }
 
+/*
+ * A core that re-authenticates the UE under the ngKSI the UE already uses
+ * (0), though §5.4.1.3.2 (24501.txt:5063) asks it for a different one: a
+ * restarted core on a new connection, before secure exchange, then its
+ * Security Mode Command for ngKSI 0 at DL COUNT 0. The context that 5G AKA
+ * just created (a new K_AMF, partial, §4.4.2.1.1 947 a) is the one the
+ * command takes into use: its check at COUNT 0 passes (5303), the Complete
+ * is protected with it at UL COUNT 0 (5299-5300 a) and what follows is
+ * verified under the new keys.
+ */
+static void test_smc_after_aka_reusing_ngksi_takes_new_context(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s, s2;
+    uint8_t dl[128], plain[256];
+    int before, n;
+
+    update_on_new_connection(&r, &s);
+    memset(&s2, 0, sizeof(s2));
+    n = nas_rig_auth_request(r.e.ctx.cfg.sim.imsi, r.auth_runs++, 0,
+                             &s2.keys, dl, sizeof(dl));
+    assert(n > 0);
+    before = r.ul_nas;
+    rig_send_dl_nas(&r, dl, (size_t)n);
+    assert(rig_wait_ul(&r, before, 3000));
+
+    s2.nia = UE_NIA2;
+    s2.nea = UE_NEA2;
+    assert(nas_rig_select_algs(&s2.keys, s2.nia, s2.nea) == 0);
+    before = r.ul_nas;
+    send_smc(&r, &s2, (uint8_t)((UE_NEA2 << 4) | UE_NIA2), 0, ue_caps,
+             sizeof(ue_caps), false);
+    s2.dl_count++;
+    assert(rig_wait_ul(&r, before, 3000));
+    n = rig_unprotect_ul(&r, &s2, plain, sizeof(plain));
+    printf("  SMC under the reused ngKSI 0: UL sht=0x%02x n=%d type=0x%02x "
+           "ul_count=%u\n", r.last_ul_nas[1], n, n >= 3 ? plain[2] : 0,
+           (unsigned)s2.ul_count_seen);
+    assert(r.last_ul_nas[1] == NAS_RIG_SHT_INT_CIPH_NEW_CTX);
+    assert(n >= 3 && ul_is(plain, n, 0x5e) && s2.ul_count_seen == 0);
+    s2.active = true;
+    assert_secctx_current(&r, 0);
+    assert(!r.e.ctx.nas_sec_non_current_valid);
+    assert_unanswered_since(&r, &s2, r.ul_nas);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  a Security Mode Command after 5G AKA under the same ngKSI "
+           "takes the new context ok\n");
+}
+
 int main(void)
 {
     printf("ue_engine_ran_test\n");
@@ -6134,6 +6185,7 @@ int main(void)
     test_secctx_radio_off_on();
     test_smc_complete_container_only_when_required();
     test_initial_retry_before_secure_exchange_takes_container_form();
+    test_smc_after_aka_reusing_ngksi_takes_new_context();
     printf("ue_engine_ran_test: all passed\n");
     return 0;
 }

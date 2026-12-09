@@ -1638,12 +1638,16 @@ static void engine_process_nas_event(struct ue_context *ctx,
         LOG_DBG(NAS, "Security Mode Command key derivation ABBA len=%u",
                 (unsigned)ctx->nas_sec.abba_len);
 
-        if (ctx->nas_sec.active && ctx->nas_sec.ngksi == ngksi) {
-            target_ctx = &ctx->nas_sec;
-        } else if (ctx->nas_sec_non_current_valid &&
-                   ctx->nas_sec_non_current.ngksi == ngksi) {
+        /* The context the command names by its ngKSI. The one 5G AKA has
+         * just created comes first: a core that reused the current ngKSI
+         * for it (against §5.4.1.3.2, 24501.txt:5063) means the new
+         * context, whose K_AMF is new. */
+        if (ctx->nas_sec_non_current_valid &&
+            ctx->nas_sec_non_current.ngksi == ngksi) {
             target_ctx = &ctx->nas_sec_non_current;
             using_non_current = true;
+        } else if (ctx->nas_sec.active && ctx->nas_sec.ngksi == ngksi) {
+            target_ctx = &ctx->nas_sec;
         }
 
         if (!target_ctx) {
