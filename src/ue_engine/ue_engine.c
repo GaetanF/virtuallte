@@ -311,6 +311,7 @@ static int engine_build_initial_registration(struct ue_context *ctx,
     ctx->initial_reg_valid = n > 0;
     ctx->initial_reg_opts = o;
     ctx->initial_reg_ngksi = ngksi;
+    ctx->reg_sent_ngksi = ngksi;
     return n;
 }
 
@@ -1591,7 +1592,7 @@ static void engine_process_nas_event(struct ue_context *ctx,
         struct ue_nas_keys derived_keys;
         uint8_t reg_container[256];
         int reg_container_len = -1;
-        uint8_t nas_buf[64];
+        uint8_t nas_buf[6 + sizeof(reg_container)];
         int nas_len;
 
         if (event->has_sec_algs) {
@@ -1719,13 +1720,23 @@ static void engine_process_nas_event(struct ue_context *ctx,
             ctx->smc_last_ngksi = ngksi;
         }
 
-        reg_container_len = engine_encode_smc_container(
-            ctx, reg_container, sizeof(reg_container));
-        if (reg_container_len > 0) {
-            LOG_DBG(NAS, "Security Mode Complete includes NAS container len=%d",
-                    reg_container_len);
-        } else {
-            LOG_WRN(NAS, "Security Mode Complete NAS container omitted (encode failed)");
+        /* The NAS message container (§8.2.26.3, 24501.txt:18030-18032),
+         * only during an ongoing registration procedure: when the command
+         * asks for the initial message again (RINMR, §9.11.3.12 bit 2;
+         * 5326), or when the request went with no valid 5G NAS security
+         * context (ngKSI 7; 5329). Otherwise the network had the request
+         * as the UE protected it, and the Complete carries none. */
+        if (ue_mm_registration_active(&ctx->mm) &&
+            ((event->has_additional_5g_sec_info &&
+              (event->additional_5g_sec_info & 0x02)) ||
+             ctx->reg_sent_ngksi == 7)) {
+            reg_container_len = engine_encode_smc_container(
+                ctx, reg_container, sizeof(reg_container));
+            if (reg_container_len > 0)
+                LOG_DBG(NAS, "Security Mode Complete includes NAS container len=%d",
+                        reg_container_len);
+            else
+                LOG_WRN(NAS, "Security Mode Complete NAS container omitted (encode failed)");
         }
 
         nas_len = ue_nas_encode_security_mode_complete(nas_buf, sizeof(nas_buf),
@@ -2433,6 +2444,7 @@ static int engine_real_tick(struct ue_context *ctx, uint64_t now_ms)
             reg_len = engine_encode_registration_request(
                 ctx, reg_buf, sizeof(reg_buf), 0);
             ctx->initial_reg_valid = false;
+            ctx->reg_sent_ngksi = engine_reg_ngksi(ctx);
         }
         if (reg_len > 0) {
             LOG_INF(MM, "sending %s Registration Request (type=%u) via ULInformationTransfer",

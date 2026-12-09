@@ -147,6 +147,9 @@ struct ue_context {
     bool initial_reg_valid;
     uint8_t initial_reg_ngksi;
     struct ue_nas_reg_req_opts initial_reg_opts;
+    /* The ngKSI the last Registration Request carried: 7 when it was sent
+     * with no valid 5G NAS security context. */
+    uint8_t reg_sent_ngksi;
 
     /* 5GS tracking area identity list of the last Registration Accept
      * (raw §9.11.3.9 value). */

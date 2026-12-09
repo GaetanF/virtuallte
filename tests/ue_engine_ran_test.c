@@ -4849,15 +4849,17 @@ static void challenge_answered(struct engine_rig *r, struct rig_sec *s)
  * Security Mode Command (§8.2.25.1, table 8.2.25.1.1): 7e 00 5d, the
  * Selected NAS security algorithms (§9.11.3.34: ciphering bits 8-5,
  * integrity bits 4-1) algs, spare half octet and ngKSI, then the Replayed
- * UE security capabilities (§9.11.3.54, LV) caps[caps_len]. Integrity
- * protected with the new context (SHT 3) under s's keys and algorithms, at
- * s's next DL COUNT; flip_mac flips one octet of the MAC.
+ * UE security capabilities (§9.11.3.54, LV) caps[caps_len], then the
+ * optional IEs opt[opt_len] as they are. Integrity protected with the new
+ * context (SHT 3) under s's keys and algorithms, at s's next DL COUNT;
+ * flip_mac flips one octet of the MAC.
  */
-static void send_smc(struct engine_rig *r, struct rig_sec *s, uint8_t algs,
-                     uint8_t ngksi, const uint8_t *caps, size_t caps_len,
-                     bool flip_mac)
+static void send_smc_opt(struct engine_rig *r, struct rig_sec *s,
+                         uint8_t algs, uint8_t ngksi, const uint8_t *caps,
+                         size_t caps_len, const uint8_t *opt, size_t opt_len,
+                         bool flip_mac)
 {
-    uint8_t smc[32], dl[64];
+    uint8_t smc[48], dl[80];
     size_t len = 0;
     int n;
 
@@ -4869,6 +4871,10 @@ static void send_smc(struct engine_rig *r, struct rig_sec *s, uint8_t algs,
     smc[len++] = (uint8_t)caps_len;
     memcpy(smc + len, caps, caps_len);
     len += caps_len;
+    assert(len + opt_len <= sizeof(smc));
+    if (opt_len)
+        memcpy(smc + len, opt, opt_len);
+    len += opt_len;
     n = nas_rig_protect(&s->keys, s->nia, s->nea, NAS_RIG_SHT_INT_NEW_CTX,
                         s->dl_count, NAS_RIG_DOWNLINK, smc, len, dl,
                         sizeof(dl));
@@ -4876,6 +4882,14 @@ static void send_smc(struct engine_rig *r, struct rig_sec *s, uint8_t algs,
     if (flip_mac)
         dl[2] ^= 0x01;
     send_plain_settle(r, dl, (size_t)n);
+}
+
+/* send_smc_opt with no optional IE. */
+static void send_smc(struct engine_rig *r, struct rig_sec *s, uint8_t algs,
+                     uint8_t ngksi, const uint8_t *caps, size_t caps_len,
+                     bool flip_mac)
+{
+    send_smc_opt(r, s, algs, ngksi, caps, caps_len, NULL, 0, flip_mac);
 }
 
 /* What the UE advertises (§9.11.3.54): 5G-EA0 and 5G-EA2, 5G-IA0 and
@@ -4964,18 +4978,24 @@ static void test_core_restart_reauthenticates_on_new_connection(void)
     assert(n == 21 && ul_is(plain, n, 0x57) && plain[3] == 0x2d &&
            plain[4] == 16 && memcmp(plain + 5, s2.keys.res_star, 16) == 0);
 
-    /* Security Mode Command under ngKSI 1, the new context. */
+    /* Security Mode Command under ngKSI 1, the new context. The core
+     * could not check the update: it asks for it again, RINMR set in the
+     * Additional 5G security information (24501.txt:1136; §9.11.3.12, IEI
+     * 36, length 1, bit 2), and the Complete carries it in its NAS message
+     * container (IEI 71, 5326). */
     s2.nia = UE_NIA2;
     s2.nea = UE_NEA2;
     assert(nas_rig_select_algs(&s2.keys, s2.nia, s2.nea) == 0);
     before = r.ul_nas;
-    send_smc(&r, &s2, (uint8_t)((UE_NEA2 << 4) | UE_NIA2), 1, ue_caps,
-             sizeof(ue_caps), false);
+    send_smc_opt(&r, &s2, (uint8_t)((UE_NEA2 << 4) | UE_NIA2), 1, ue_caps,
+                 sizeof(ue_caps), (const uint8_t[]){ 0x36, 0x01, 0x02 }, 3,
+                 false);
     s2.dl_count++;
     assert(rig_wait_ul(&r, before, 3000));
     assert(r.last_ul_nas[1] == NAS_RIG_SHT_INT_CIPH_NEW_CTX);
     n = rig_unprotect_ul(&r, &s2, plain, sizeof(plain));
-    assert(n > 3 && ul_is(plain, n, 0x5e) && s2.ul_count_seen == 0);
+    assert(n > 6 && ul_is(plain, n, 0x5e) && s2.ul_count_seen == 0);
+    assert(plain[3] == 0x71 && plain[6] == 0x7e && plain[8] == 0x41);
     assert(r.e.ctx.nas_sec.active && r.e.ctx.nas_sec.ngksi == 1);
     assert(r.e.ctx.secure_exchange_established);
 
@@ -5247,7 +5267,9 @@ static void test_smc_replayed_caps_altered_rejected(void)
     n = rig_unprotect_ul(&r, &s, plain, sizeof(plain));
     printf("  SMC with padded capabilities: n=%d type=0x%02x\n", n,
            n >= 3 ? plain[2] : 0);
-    assert(n > 3 && ul_is(plain, n, 0x5e));
+    /* Accepted. No registration is ongoing: no NAS message container
+     * (§8.2.26.3). */
+    assert(n == 3 && ul_is(plain, n, 0x5e));
 
     (void)ue_engine_set_radio(&r.e, false);
     rig_deinit(&r);
@@ -5742,6 +5764,10 @@ static void test_secctx_new_smc(void)
     assert(r.last_ul_nas[1] == NAS_RIG_SHT_INT_CIPH_NEW_CTX);
     n = rig_unprotect_ul(&r, &s2, plain, sizeof(plain));
     assert(n >= 3 && ul_is(plain, n, 0x5e) && s2.ul_count_seen == 0);
+    /* No registration is ongoing: no NAS message container (§8.2.26.3,
+     * 24501.txt:18030-18032). */
+    printf("  Security Mode Complete outside a registration: n=%d\n", n);
+    assert(n == 3);
     s2.active = true;
     assert_secctx_current(&r, 1);
     assert(!r.e.ctx.nas_sec_non_current_valid);
@@ -5820,7 +5846,7 @@ static void test_smc_replay_after_secure_exchange_rejected(void)
     printf("  the SMC again on its connection: UL sht=0x%02x type=0x%02x\n",
            r.last_ul_nas[1], n >= 3 ? plain[2] : 0);
     assert(r.last_ul_nas[1] == NAS_RIG_SHT_INT_CIPH_NEW_CTX);
-    assert(n > 3 && ul_is(plain, n, 0x5e));
+    assert(n >= 3 && ul_is(plain, n, 0x5e));
 
     rig_send_rrc_release(&r);
     assert(rig_pump(&r, 3000, rrc_idle));
@@ -5850,6 +5876,68 @@ static void test_smc_replay_after_secure_exchange_rejected(void)
     rig_deinit(&r);
     printf("  a Security Mode Command is answered again only on its own "
            "connection ok\n");
+}
+
+/*
+ * The Security Mode Complete's NAS message container (§8.2.26.3,
+ * 24501.txt:18030-18032): "The UE shall include this information element:
+ * a) if during an ongoing registration procedure [...] the AMF included
+ * the Additional 5G security information with the RINMR bit set [...]; or
+ * b) if during an ongoing registration procedure, the UE does not have a
+ * valid 5G NAS security context." An update from 5GMM-IDLE protected with
+ * the current context (ngKSI 0): a Security Mode Command without the IE
+ * (one that modifies the context, §4.4.2.6, 1033) draws a Complete without
+ * the container; one with RINMR (Additional 5G security information,
+ * §9.11.3.12: IEI 36, length 1, RINMR bit 2) draws the entire unciphered
+ * request the UE had sent (5326), the mobility update with the 5G-GUTI.
+ */
+static void test_smc_complete_container_only_when_required(void)
+{
+    static const uint8_t rinmr[] = { 0x36, 0x01, 0x02 };
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint8_t plain[256], sent[256];
+    size_t clen;
+    int before, n, sn;
+
+    update_on_new_connection(&r, &s);
+    s.ul_count_seen--;           /* the update read again, at its COUNT */
+    sn = rig_unprotect_ul_pdu(&s, r.last_setup_nas, r.last_setup_nas_len,
+                              sent, sizeof(sent));
+    assert(sn > 7);
+
+    before = r.ul_nas;
+    send_smc(&r, &s, (uint8_t)((UE_NEA2 << 4) | UE_NIA2), 0, ue_caps,
+             sizeof(ue_caps), false);
+    s.dl_count++;
+    assert(rig_wait_ul(&r, before, 3000));
+    n = rig_unprotect_ul(&r, &s, plain, sizeof(plain));
+    printf("  SMC without RINMR in a protected update: UL sht=0x%02x n=%d\n",
+           r.last_ul_nas[1], n);
+    assert(r.last_ul_nas[1] == NAS_RIG_SHT_INT_CIPH_NEW_CTX);
+    assert(n == 3 && ul_is(plain, n, 0x5e));
+
+    before = r.ul_nas;
+    send_smc_opt(&r, &s, (uint8_t)((UE_NEA2 << 4) | UE_NIA2), 0, ue_caps,
+                 sizeof(ue_caps), rinmr, sizeof(rinmr), false);
+    s.dl_count++;
+    assert(rig_wait_ul(&r, before, 3000));
+    n = rig_unprotect_ul(&r, &s, plain, sizeof(plain));
+    printf("  SMC with RINMR: UL n=%d type=0x%02x iei=0x%02x\n", n,
+           n >= 3 ? plain[2] : 0, n >= 4 ? plain[3] : 0);
+    assert(n > 6 && ul_is(plain, n, 0x5e) && plain[3] == 0x71);
+    clen = ((size_t)plain[4] << 8) | plain[5];
+    assert(6 + clen == (size_t)n);
+    /* The request the UE had sent: 7e 00 41, its ngKSI 0 and mobility
+     * type octet (that of the cleartext part), its 5G-GUTI. */
+    assert(plain[6] == 0x7e && plain[7] == 0x00 && plain[8] == 0x41);
+    assert(plain[9] == sent[3] && reg_req_ngksi(plain + 6) == 0);
+    assert(reg_request_identity_type(plain + 6, (int)clen) == 2);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  the Security Mode Complete carries the request only when "
+           "required ok\n");
 }
 
 int main(void)
@@ -5955,6 +6043,7 @@ int main(void)
     test_secctx_auth_reject();
     test_secctx_new_smc();
     test_secctx_radio_off_on();
+    test_smc_complete_container_only_when_required();
     printf("ue_engine_ran_test: all passed\n");
     return 0;
 }
