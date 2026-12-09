@@ -53,6 +53,13 @@ class Core:
                                    "(exit %s)" % self.proc.poll())
             time.sleep(0.01)
 
+    def readline(self, timeout=5):
+        """One stdout line, or a failure after `timeout` seconds."""
+        r, _, _ = select.select([self.proc.stdout], [], [], timeout)
+        if not r:
+            raise AssertionError("no reply line")
+        return self.proc.stdout.readline()
+
     def cmd(self, line, timeout=5):
         """Send one command line, return the reply line."""
         fd = os.open(self.fifo, os.O_WRONLY)
@@ -60,10 +67,10 @@ class Core:
             os.write(fd, (line + "\n").encode())
         finally:
             os.close(fd)
-        r, _, _ = select.select([self.proc.stdout], [], [], timeout)
-        if not r:
-            raise AssertionError("no reply to %r" % line)
-        return self.proc.stdout.readline().decode().rstrip("\n")
+        try:
+            return self.readline(timeout).decode().rstrip("\n")
+        except AssertionError:
+            raise AssertionError("no reply to %r" % line) from None
 
     def close(self):
         for ue in self.ues:
@@ -77,6 +84,33 @@ class Core:
             self.proc.wait()
         self.proc.stdout.close()
         rmtree(self.tmp)
+
+
+class CryptoTest(unittest.TestCase):
+    """The reference answers of the test UE's crypto, so that its chain is
+    pinned (a wrong key stream would otherwise show as a failed AKA only)."""
+
+    def test_aes128_fips197_c1(self):
+        # FIPS 197 appendix C.1
+        key = bytes.fromhex("000102030405060708090a0b0c0d0e0f")
+        pt = bytes.fromhex("00112233445566778899aabbccddeeff")
+        self.assertEqual(fake_ue.aes128_encrypt(key, pt).hex(),
+                         "69c4e0d86a7b0430d8cdb78070b4c55a")
+
+    def test_milenage_test_set_1(self):
+        # TS 35.208 test set 1 (values of TS 35.207): f1, f2, f3, f4, f5
+        k = bytes.fromhex("465b5ce8b199b49faa5f0a2ee238a6bc")
+        rand = bytes.fromhex("23553cbe9637a89d218ae64dae47bf35")
+        sqn = bytes.fromhex("ff9bb4d0b607")
+        amf = bytes.fromhex("b9b9")
+        opc = bytes.fromhex("cd63cb71954a9f4e48a5994e37a02baf")
+        self.assertEqual(fake_ue.milenage_f1(k, opc, rand, sqn, amf).hex(),
+                         "4a9ffac354dfafb3")
+        res, ck, ik, ak = fake_ue.milenage_f2345(k, opc, rand)
+        self.assertEqual(res.hex(), "a54211d5e3ba50bf")
+        self.assertEqual(ck.hex(), "b40ba9a3c58b2a05bbf0d987b21bf8cb")
+        self.assertEqual(ik.hex(), "f769bcd751044604127672711c6d3441")
+        self.assertEqual(ak.hex(), "aa689c648370")
 
 
 class CommandTest(unittest.TestCase):
@@ -134,13 +168,15 @@ class CommandTest(unittest.TestCase):
         fd = os.open(self.core.fifo, os.O_WRONLY)
         os.write(fd, b"\n" + b"x" * 1000 + b"\n")
         os.close(fd)
-        self.assertEqual(self.core.proc.stdout.readline(),
-                         b"err line too long\n")
+        self.assertEqual(self.core.readline(), b"err line too long\n")
         self.assertEqual(self.core.cmd("bogus"), "err unknown")
 
     def test_writer_close_does_not_spin(self):
         # Many writers come and go; once the last has closed the FIFO
         # must not wake the core (POLLHUP on a read-only open would).
+        # On Linux this fails for such a spin; macOS does not report that
+        # HUP, so there the test only guards the idle CPU, it cannot
+        # detect a spin.
         for _ in range(5):
             self.assertEqual(self.core.cmd("new-ip"), "ok new-ip")
         time.sleep(0.2)
@@ -165,9 +201,13 @@ class CommandTest(unittest.TestCase):
                 [FAKE_CORE, "-q", "-p", "0", "--cmd-fifo", other],
                 stdout=subprocess.PIPE, stderr=log)
         self.addCleanup(proc.stdout.close)
+        self.addCleanup(proc.wait)
+        self.addCleanup(proc.kill)
         fd = os.open(other, os.O_WRONLY)
         os.write(fd, b"bogus\n")
         os.close(fd)
+        r, _, _ = select.select([proc.stdout], [], [], 5)
+        self.assertTrue(r, "no reply line")
         self.assertEqual(proc.stdout.readline(), b"err unknown\n")
         proc.send_signal(signal.SIGTERM)
         proc.wait(5)
@@ -176,7 +216,7 @@ class CommandTest(unittest.TestCase):
     def test_not_a_fifo_refused(self):
         path = os.path.join(self.core.tmp, "plain")
         open(path, "w").close()
-        r = subprocess.run([FAKE_CORE, "-q", "--cmd-fifo", path],
+        r = subprocess.run([FAKE_CORE, "-q", "-p", "0", "--cmd-fifo", path],
                            capture_output=True, timeout=5)
         self.assertEqual(r.returncode, 2)
 

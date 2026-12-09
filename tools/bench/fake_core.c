@@ -99,7 +99,7 @@ struct ue {
 /* 5GMM/5GSM message types the bench needs besides ue_nas_decode.h's. */
 #define NAS_MSG_IDENTITY_RESPONSE      0x5C   /* TS 24.501 table 9.7.1 */
 #define NAS_MSG_PDU_SESSION_MOD_COMMAND 0xCB  /* TS 24.501 table 9.7.2 */
-#define NAS_5GMM_CAUSE_ILLEGAL_UE_ID   9      /* TS 24.501 table 9.11.3.2.1 */
+#define NAS_5GMM_CAUSE_UE_ID_NOT_DERIVED   9      /* TS 24.501 table 9.11.3.2.1 */
 
 static uint64_t g_clock;    /* datagrams served: LRU order of the slots */
 
@@ -619,7 +619,7 @@ static void serve(const uint8_t *wire, size_t n, const struct sockaddr_in *from)
             send_auth(u);
         } else if (g_forget_reject9) {
             const uint8_t rej[] = { 0x7e,0,NAS_MSG_REGISTRATION_REJECT,
-                                    NAS_5GMM_CAUSE_ILLEGAL_UE_ID };
+                                    NAS_5GMM_CAUSE_UE_ID_NOT_DERIVED };
             send_nas(u, rej, sizeof(rej));
             note(u, "registration rejected (#9)");
         } else {
@@ -715,10 +715,10 @@ static bool ue_selector_ok(const char *sel)
     return false;
 }
 
-/* UEs a NAS can be sent to: those past the RRC setup. */
+/* UEs a protected NAS can be sent to: those with a security context. */
 static bool reachable(const struct ue *u)
 {
-    return u->used && u->setup_complete;
+    return u->used && u->security;
 }
 
 static void cmd_release(char **arg, int na, const char *line)
@@ -996,6 +996,7 @@ int main(int argc, char **argv)
         return 2;
     memset(&act, 0, sizeof(act));
     act.sa_handler = on_signal;       /* no SA_RESTART: poll returns */
+    signal(SIGPIPE, SIG_IGN);         /* a reply reader that left */
     sigaction(SIGINT, &act, NULL);
     sigaction(SIGTERM, &act, NULL);
     if (!g_quiet) {

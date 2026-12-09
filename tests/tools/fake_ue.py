@@ -9,6 +9,7 @@ import hashlib
 import hmac
 import socket
 import struct
+import subprocess
 import time
 
 K = bytes.fromhex("00112233445566778899aabbccddeeff")
@@ -20,71 +21,41 @@ CH_DL_CCCH, CH_DL_DCCH, CH_UL_CCCH, CH_UL_DCCH = 2, 3, 5, 7
 RLS_HEARTBEAT, RLS_PDU = 4, 6
 
 
-def _rotl8(x, n):
-    return ((x << n) | (x >> (8 - n))) & 0xff
-
-
-def _sbox():
-    # The AES S-box from its definition: multiplicative inverse in
-    # GF(2^8), then the affine transform (FIPS 197 §5.1.1).
-    box = [0] * 256
-    p = q = 1
-    while True:
-        p ^= ((p << 1) & 0xff) ^ (0x1b if p & 0x80 else 0)
-        q ^= q << 1
-        q ^= q << 2
-        q ^= q << 4
-        q &= 0xff
-        if q & 0x80:
-            q ^= 0x09
-        x = q ^ _rotl8(q, 1) ^ _rotl8(q, 2) ^ _rotl8(q, 3) ^ _rotl8(q, 4)
-        box[p] = x ^ 0x63
-        if p == 1:
-            break
-    box[0] = 0x63
-    return box
-
-
-SBOX = _sbox()
-
-
-def _xt(a):
-    return ((a << 1) ^ 0x1b) & 0xff if a & 0x80 else a << 1
+def aes128_ecb(key, data):
+    """AES-128-ECB (no padding) of whole blocks by the system openssl CLI:
+    the block cipher is not reimplemented here. The key is test data."""
+    assert len(key) == 16 and len(data) % 16 == 0
+    try:
+        r = subprocess.run(
+            ["openssl", "enc", "-aes-128-ecb", "-nopad", "-nosalt",
+             "-K", key.hex()], input=data, capture_output=True, timeout=20)
+    except FileNotFoundError:
+        raise RuntimeError("the tests need the `openssl` command line tool "
+                           "in PATH (AES for Milenage)") from None
+    if r.returncode != 0 or len(r.stdout) != len(data):
+        raise RuntimeError("openssl enc failed (exit %d)" % r.returncode)
+    return r.stdout
 
 
 def aes128_encrypt(key, block):
-    w = [list(key[i:i + 4]) for i in range(0, 16, 4)]
-    rcon = 1
-    for i in range(4, 44):
-        t = list(w[i - 1])
-        if i % 4 == 0:
-            t = [SBOX[b] for b in t[1:] + t[:1]]
-            t[0] ^= rcon
-            rcon = _xt(rcon)
-        w.append([a ^ b for a, b in zip(w[i - 4], t)])
-
-    def rk(r):
-        return sum(w[4 * r:4 * r + 4], [])
-
-    s = [b ^ k for b, k in zip(block, rk(0))]
-    for rnd in range(1, 11):
-        s = [SBOX[b] for b in s]
-        s = [s[(i + 4 * (i % 4)) % 16] for i in range(16)]      # ShiftRows
-        if rnd != 10:                                           # MixColumns
-            out = []
-            for c in range(4):
-                a = s[4 * c:4 * c + 4]
-                for r in range(4):
-                    out.append(_xt(a[r]) ^ _xt(a[(r + 1) % 4]) ^
-                               a[(r + 1) % 4] ^ a[(r + 2) % 4] ^
-                               a[(r + 3) % 4])
-            s = out
-        s = [b ^ k for b, k in zip(s, rk(rnd))]
-    return bytes(s)
+    return aes128_ecb(key, block)
 
 
 def _xor(a, b):
     return bytes(x ^ y for x, y in zip(a, b))
+
+
+def _rot(x, bits):
+    n = bits // 8
+    return x[n:] + x[:n]
+
+
+def milenage_f1(k, opc, rand, sqn, amf):
+    """MAC-A of TS 35.206 (r1 = 64, c1 = 0)."""
+    temp = aes128_encrypt(k, _xor(rand, opc))
+    in1 = sqn + amf + sqn + amf
+    out1 = _xor(aes128_encrypt(k, _xor(temp, _rot(_xor(in1, opc), 64))), opc)
+    return out1[:8]
 
 
 def milenage_f2345(k, opc, rand):
@@ -92,13 +63,12 @@ def milenage_f2345(k, opc, rand):
     c2..c4 = 1, 2, 4."""
     temp = aes128_encrypt(k, _xor(rand, opc))
     base = _xor(temp, opc)
-
-    def out(r, c):
-        rot = base[r // 8:] + base[:r // 8]
-        rot = rot[:15] + bytes([rot[15] ^ c])
-        return _xor(aes128_encrypt(k, rot), opc)
-
-    o2, o3, o4 = out(0, 1), out(32, 2), out(64, 4)
+    blocks = b""
+    for r, c in ((0, 1), (32, 2), (64, 4)):
+        rot = _rot(base, r)
+        blocks += rot[:15] + bytes([rot[15] ^ c])
+    enc = aes128_ecb(k, blocks)
+    o2, o3, o4 = (_xor(enc[i:i + 16], opc) for i in (0, 16, 32))
     return o2[8:], o3, o4, o2[:6]
 
 
