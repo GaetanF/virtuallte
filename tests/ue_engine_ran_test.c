@@ -1333,10 +1333,9 @@ static void repro_loss_after_setup_complete_stuck(void)
 /*
  * Repro (silent core windows end the registration): the core takes the
  * RRCSetupComplete and never answers, and the cell is lost and found
- * between windows. The loss costs nothing: while the UE waits for the core's
- * response the MM tick is paused, so the retry count is unchanged once the
- * link is back. Each retry is consumed when T3510 (15 s from the
- * Registration Request) expires. After three windows MM is DEREGISTERED
+ * between windows. The loss costs nothing: a retry is consumed only when
+ * T3510 (15 s from the Registration Request) expires, so the retry count is
+ * unchanged once the link is back. After three windows MM is DEREGISTERED
  * with nothing requested, for good. The change that keeps registering
  * through a silent core inverts this.
  */
@@ -1786,6 +1785,52 @@ static void test_late_rrc_setup_while_registered_no_wait(void)
     printf("  a late RRCSetup does not start a wait ok\n");
 }
 
+/*
+ * A registration update is out and the core says nothing; a second update
+ * request arrives before any answer. The new procedure replaces the old one
+ * and stops its T3510: the wait for the old answer ends with it, and the
+ * new procedure's Registration Request goes out, under a T3510 of its own.
+ */
+static void test_update_request_during_update_sends_new_request(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    int before;
+
+    rig_init(&r, "208010123456789");
+    assert(rig_register(&r, &s));
+
+    before = r.ul_nas;
+    assert(ue_engine_request_mobility_update(&r.e) == 0);
+    (void)rig_settle(&r);
+    assert(rig_wait_ul(&r, before, 3000));
+    assert(r.ul_nas == before + 1);
+    assert(r.e.ctx.waiting_core_response);
+    assert(ue_nas_timer_running(&r.e.ctx.mm.timers.t3510));
+
+    assert(ue_engine_request_mobility_update(&r.e) == 0);
+    (void)rig_settle(&r);
+    (void)rig_wait_ul(&r, before + 1, 3000);
+    printf("  update during update: ul_nas=%d (was %d) waiting=%d "
+           "t3510_running=%d mm.state=%d step=%d\n", r.ul_nas, before,
+           (int)r.e.ctx.waiting_core_response,
+           (int)ue_nas_timer_running(&r.e.ctx.mm.timers.t3510),
+           (int)r.e.ctx.mm.state, (int)r.e.ctx.mm.proc_step);
+    /* Never waiting for an answer that no timer supervises ... */
+    assert(!r.e.ctx.waiting_core_response ||
+           ue_nas_timer_running(&r.e.ctx.mm.timers.t3510));
+    /* ... and the new procedure's request left. */
+    assert(r.ul_nas == before + 2);
+    assert(r.e.ctx.waiting_core_response);
+    assert(ue_nas_timer_running(&r.e.ctx.mm.timers.t3510));
+    assert(r.e.ctx.mm.state == UE_MM_REGISTERED_HOME);
+    assert(r.e.ctx.mm.proc_step == UE_MM_STEP_WAIT_REGISTRATION_RESPONSE);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  an update request during an update sends a new request ok\n");
+}
+
 static void test_engine_deadline_includes_mm_timers(void)
 {
     static struct engine_rig r;
@@ -1815,6 +1860,7 @@ int main(void)
     test_rig_counts_deadline_ticks();
     test_engine_deadline_includes_mm_timers();
     test_late_rrc_setup_while_registered_no_wait();
+    test_update_request_during_update_sends_new_request();
     test_rig_downlink_handled_on_virtual_time();
     test_rig_no_spin_invariant();
     test_one_way_loss_keeps_gnb_side_alive();

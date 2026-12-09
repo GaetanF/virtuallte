@@ -1214,7 +1214,8 @@ static void engine_handle_rrc_setup(struct ue_context *ctx,
             LOG_ERR(NAS, "Registration Request encode failed ret=%d", reg_len);
         }
     } else {
-        /* Should not happen: RRCSetupRequest is only sent when register_requested */
+        /* A late RRCSetup (the answer to a repeated request) or one with
+         * nothing to register: RRC connected, no request, no wait. */
         LOG_WRN(RRC, "RRCSetup received with no registration to send (mm_state=%d procedure=%d reg_req=%d), no Registration Request",
                 ctx->mm.state, ctx->mm.procedure, ctx->mm.register_requested);
     }
@@ -1374,17 +1375,16 @@ static int engine_real_tick(struct ue_context *ctx, uint64_t now_ms)
     /*
      * 2. MM/SM ticks for timeout handling.
      *
-     * MM's timers run whatever the RRC state: T3510 ends the wait for the
-     * core's answer to a Registration Request. When it stops on its own,
-     * the wait is over.
+     * MM's timers run whatever the RRC state. The wait for the core's
+     * answer lasts only while T3510 supervises the request: once T3510 is
+     * not running (expired, or stopped by an answer or by a new procedure
+     * between ticks), there is no answer left to wait for.
      */
     {
         struct ue_mm_env mm_env = engine_mm_env(ctx);
-        bool t3510_was_running = ue_nas_timer_running(&ctx->mm.timers.t3510);
         unsigned actions = ue_mm_tick(&ctx->mm, now_ms, &mm_env);
 
-        if (t3510_was_running &&
-            !ue_nas_timer_running(&ctx->mm.timers.t3510))
+        if (!ue_nas_timer_running(&ctx->mm.timers.t3510))
             ctx->waiting_core_response = false;
         engine_apply_mm_actions(ctx, actions, now_ms);
     }
