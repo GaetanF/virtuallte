@@ -279,6 +279,23 @@ static void test_dl_sqn_wrap_increments_overflow(void)
     assert(unprotect_copy(&ctx, pdu, n) == -2);
 }
 
+/* Stored DL COUNT 0xffff10: SQN 5 would need overflow 0x10000, past the
+ * 24-bit COUNT's wrap (§4.4.3.5), where values already accepted come back:
+ * not accepted, the stored COUNT stays. */
+static void test_dl_count_wrap_not_accepted(void)
+{
+    struct ue_nas_security_ctx ctx;
+    uint8_t pdu[64];
+    int n;
+
+    count_ctx(&ctx);
+    ctx.dl_count.overflow = 0xffff;
+    ctx.dl_count.sqn = 0x10;
+    n = dl_at(&ctx, 0x000005, pdu, sizeof(pdu));
+    assert(unprotect_copy(&ctx, pdu, n) == -1);
+    assert(ue_nas_count_value(&ctx.dl_count) == 0xffff10);
+}
+
 /* Under 5G-IA0 replay protection does not apply (24501.txt:1055): the
  * same message twice is taken twice. */
 static void test_dl_nia0_no_replay_check(void)
@@ -605,6 +622,7 @@ int main(void)
     test_dl_older_count_rejected();
     test_dl_count_not_updated_on_bad_mac();
     test_dl_sqn_wrap_increments_overflow();
+    test_dl_count_wrap_not_accepted();
     test_dl_nia0_no_replay_check();
     test_ul_count_increments_on_retransmission();
     test_near_overflow_detected();

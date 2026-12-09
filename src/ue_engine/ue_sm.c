@@ -109,6 +109,17 @@ static void sm_handle_release_submit_result(struct ue_sm_ctx *sm,
         sm->last_reject_cause_code = UE_SM_PDU_REJECT_NONE;
         return;
     }
+    /* Not sent, and nothing answered it (refused at the UL NAS COUNT's
+     * wrap): the session stays, and so does the disconnect request, which
+     * a later tick starts again. */
+    if (result->reject_cause == UE_SM_PDU_REJECT_NONE) {
+        sm->state = UE_SM_ACTIVE;
+        sm->procedure = UE_SM_PROC_IDLE;
+        sm->proc_step = UE_SM_STEP_NONE;
+        sm->next_step_deadline_ms = 0;
+        sm->pti = 0;
+        return;
+    }
 
     sm->last_reject_class = sm_reject_class_from_cause(result->reject_cause);
     sm->last_reject_cause_code = result->reject_cause;
@@ -151,6 +162,14 @@ static void sm_handle_establish_submit_result(struct ue_sm_ctx *sm,
         return;
     if (!result)
         return;
+    /* Not sent, and nothing answered it (refused at the UL NAS COUNT's
+     * wrap): no reject and no retry now; the connect request stays, and a
+     * later tick starts the procedure again. */
+    if (!result->submitted && result->reject_cause == UE_SM_PDU_REJECT_NONE) {
+        sm_enter_inactive(sm, UE_SM_CAUSE_CONNECT_REQUESTED, false, false);
+        sm->connect_requested = true;
+        return;
+    }
     if (result->submitted) {
         sm->session_id = result->selected_psi;
         sm->ip.ipv4_addr[0] = result->assigned_ipv4[0];

@@ -8,7 +8,9 @@
  * security context is active), wraps it in an RRC ULInformationTransfer and
  * sends it to the gNB via ue_ran_transport. Submits return {submitted=true}
  * as a placeholder; the real accept/reject arrives asynchronously via a
- * downlink NAS PDU handled in ue_engine.
+ * downlink NAS PDU handled in ue_engine. A session request refused at the
+ * UL NAS COUNT's wrap returns {submitted=false, reject_cause NONE}: not
+ * sent, and nothing answered it.
  */
 
 #include <stdbool.h>
@@ -42,5 +44,13 @@ void ue_network_adapter_set_transport(struct ue_ran_transport_ctx *transport);
  * outgoing NAS is protected before RRC wrapping.
  */
 void ue_network_adapter_set_security_ctx(struct ue_nas_security_ctx *nas_sec);
+
+/*
+ * The engine's flag for an uplink refused at the UL NAS COUNT's wrap
+ * (ue_nas_security_ul_wrap_refused): a session request refused there is set
+ * on it and reported not submitted, and the engine's tick then releases N1
+ * locally and deletes the ngKSI (TS 24.501 §4.4.3.5).
+ */
+void ue_network_adapter_set_count_wrap_pending(bool *wrap_pending);
 
 #endif

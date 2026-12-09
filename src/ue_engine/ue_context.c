@@ -95,6 +95,7 @@ int ue_context_init_from_config(struct ue_context *ctx,
     /* Wire network adapter to the real RAN transport. */
     ue_network_adapter_set_transport(&ctx->ran);
     ue_network_adapter_set_security_ctx(&ctx->nas_sec);
+    ue_network_adapter_set_count_wrap_pending(&ctx->nas_count_wrap_pending);
     LOG_INF(ENGINE, "backend mode: REAL");
 
     ue_context_refresh_snapshot(ctx);

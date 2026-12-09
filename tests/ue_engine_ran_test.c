@@ -98,6 +98,7 @@
 #include "nas_dl_builder.h"
 #include "rrc_pcch_builder.h"
 
+#include "../src/ue_engine/ue_network_adapter.h"
 #include "../src/ue_engine/ue_types.h"
 
 #include <assert.h>
@@ -976,6 +977,75 @@ static void test_replayed_dl_ignored(void)
     (void)ue_engine_set_radio(&r.e, false);
     rig_deinit(&r);
     printf("  replayed downlink ignored ok\n");
+}
+
+/*
+ * A PDU session establishment request at the UL NAS COUNT's wrap (TS
+ * 24.501 §4.4.3.5): the session management uplink goes through the network
+ * adapter, not engine_send_nas_uplink. UL COUNT 0xffffff: the request is
+ * not protected, nothing leaves, and the adapter reports it not submitted;
+ * N1 is still up while the request is on the stack. The tick that follows
+ * releases N1 locally and deletes the ngKSI. Then the session request of
+ * SM: no uplink is ever protected with the wrapped COUNT, and the engine
+ * settles.
+ */
+static void test_overflow_session_request_not_sent(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    struct ue_sm_pdu_session_est_request req;
+    struct ue_sm_pdu_session_est_result res;
+    int before;
+
+    rig_init(&r, "208010123456789");
+    assert(rig_register(&r, &s));
+    r.e.ctx.nas_sec.ul_count.overflow = 0xffff;
+    r.e.ctx.nas_sec.ul_count.sqn = 0xff;
+
+    memset(&req, 0, sizeof(req));
+    req.pdu_session_id = 1;
+    req.pti = 1;
+    req.request_type = UE_SM_PDU_REQUEST_INITIAL;
+    snprintf(req.dnn, sizeof(req.dnn), "internet");
+    snprintf(req.pdu_type, sizeof(req.pdu_type), "ipv4");
+    req.s_nssai_sst = 1;
+    before = r.ul_nas;
+    res = ue_network_sm_submit_establish(&req);
+    /* Still on the request's stack: nothing released yet, only flagged. */
+    assert(r.e.ctx.nas_count_wrap_pending);
+    assert(r.e.ctx.rrc_state == UE_RRC_CONNECTED && r.e.ctx.n1_connected);
+    (void)rig_pump(&r, 300, NULL);
+    printf("  session request at UL COUNT 0xffffff: submitted=%d uplinks "
+           "%d -> %d rrc_state=%d ngksi=%u\n", (int)res.submitted, before,
+           r.ul_nas, (int)r.e.ctx.rrc_state,
+           (unsigned)r.e.ctx.nas_sec.ngksi);
+    assert(!res.submitted);
+    assert(r.ul_nas == before);
+    (void)rig_settle(&r);
+    printf("  after the tick: rrc_state=%d n1=%d reg_ngksi_valid=%d "
+           "nas_sec.active=%d ngksi=%u\n", (int)r.e.ctx.rrc_state,
+           (int)r.e.ctx.n1_connected, (int)r.e.ctx.reg_ngksi_valid,
+           (int)r.e.ctx.nas_sec.active, (unsigned)r.e.ctx.nas_sec.ngksi);
+    assert(r.e.ctx.rrc_state == UE_RRC_IDLE && !r.e.ctx.n1_connected);
+    assert(!r.e.ctx.reg_ngksi_valid);
+    assert(!r.e.ctx.nas_sec.active && r.e.ctx.nas_sec.ngksi == 7);
+    assert(ue_nas_count_value(&r.e.ctx.nas_sec.ul_count) == UE_NAS_COUNT_MAX);
+
+    /* SM's own request: whatever leaves is not protected (SHT 0), so the
+     * COUNT is never reused, and the engine settles. */
+    before = r.ul_nas;
+    assert(ue_engine_request_connect(&r.e, "internet") == 0);
+    (void)rig_pump(&r, 500, NULL);
+    assert(rig_settle(&r));
+    printf("  SM request after the wrap: uplinks %d -> %d last sht=0x%02x "
+           "sm state=%d\n", before, r.ul_nas,
+           r.ul_nas > before ? r.last_ul_nas[1] : 0, (int)r.e.ctx.sm.state);
+    assert(r.ul_nas == before || r.last_ul_nas[1] == 0x00);
+    assert(ue_nas_count_value(&r.e.ctx.nas_sec.ul_count) == UE_NAS_COUNT_MAX);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  session request at the UL COUNT wrap not sent ok\n");
 }
 
 static int g_overflow_setups_wanted;
@@ -5135,6 +5205,7 @@ int main(void)
     test_rig_old_count_dl_discarded();
     test_replayed_dl_ignored();
     test_overflow_releases_and_deletes_ngksi();
+    test_overflow_session_request_not_sent();
     test_plain_dl_after_security_discarded();
     test_core_silent_mode();
     test_t3510_core_silent();

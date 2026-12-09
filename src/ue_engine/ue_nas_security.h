@@ -300,6 +300,20 @@ int ue_nas_security_unprotect(uint8_t *data, size_t len,
 bool ue_nas_security_ul_near_overflow(const struct ue_nas_security_ctx *ctx);
 
 /*
+ * Whether an uplink must not be protected with ctx because the UL NAS COUNT
+ * is at its wrap (TS 24.501 §4.4.3.5): ctx active, an integrity algorithm
+ * other than 5G-IA0, ue_nas_security_ul_near_overflow. The COUNT 0xffffff
+ * itself is left unused: the brief's one-COUNT margin, so that no protected
+ * message is ever followed by a wrapped COUNT. When refused and wrap_pending
+ * is given, *wrap_pending is set (logged once, as it is set): the sender's
+ * owner then releases the NAS
+ * signalling connection and deletes the ngKSI, after the request on the
+ * stack has returned. Every UL sender asks this before protecting.
+ */
+bool ue_nas_security_ul_wrap_refused(const struct ue_nas_security_ctx *ctx,
+                                     bool *wrap_pending);
+
+/*
  * Parse-only NAS security envelope unwrapping.
  *
  * This helper extracts security header fields and returns the inner NAS payload

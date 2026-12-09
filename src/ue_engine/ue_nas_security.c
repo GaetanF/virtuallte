@@ -851,10 +851,8 @@ int ue_nas_security_protect_with_sht(uint8_t *buf, size_t buf_len,
         return -1;
     /* The COUNT would wrap after this message: without a new K_AMF none is
      * protected with it (§4.4.3.5); under 5G-IA0 the wrap is allowed. */
-    if (ctx->int_alg != UE_NIA0 && ue_nas_security_ul_near_overflow(ctx)) {
-        LOG_WRN(NAS, "UL NAS COUNT at its wrap: message not protected");
+    if (ue_nas_security_ul_wrap_refused(ctx, NULL))
         return -1;
-    }
 
     count = ue_nas_count_value(&ctx->ul_count);
     sqn_byte = ctx->ul_count.sqn;
@@ -971,8 +969,16 @@ int ue_nas_security_unprotect(uint8_t *data, size_t len,
 
         LOG_TRC(NAS, "DL protected NAS count before: overflow=%u sqn=%u",
                 (unsigned)est.overflow, (unsigned)est.sqn);
-        if (nia0 ? sqn_byte < est.sqn : sqn_byte <= est.sqn)
+        if (nia0 ? sqn_byte < est.sqn : sqn_byte <= est.sqn) {
+            /* Past overflow 0xffff the 24-bit COUNT would wrap, and COUNT
+             * values already accepted would come back: the network re-keys
+             * before (§4.4.3.5), so such a message is not accepted. */
+            if (!nia0 && est.overflow == 0xffff) {
+                LOG_WRN(NAS, "DL protected NAS beyond the DL COUNT's wrap");
+                return -1;
+            }
             est.overflow++;
+        }
         est.sqn = sqn_byte;
         count = ue_nas_count_value(&est);
         LOG_TRC(NAS, "DL protected NAS count used: overflow=%u sqn=%u count=0x%08x",
@@ -1042,6 +1048,20 @@ int ue_nas_security_unprotect(uint8_t *data, size_t len,
 bool ue_nas_security_ul_near_overflow(const struct ue_nas_security_ctx *ctx)
 {
     return ctx && ue_nas_count_value(&ctx->ul_count) >= UE_NAS_COUNT_MAX;
+}
+
+bool ue_nas_security_ul_wrap_refused(const struct ue_nas_security_ctx *ctx,
+                                     bool *wrap_pending)
+{
+    if (!ctx || !ctx->active || ctx->int_alg == UE_NIA0 ||
+        !ue_nas_security_ul_near_overflow(ctx))
+        return false;
+    if (wrap_pending && !*wrap_pending) {
+        LOG_WRN(NAS, "UL NAS COUNT at its wrap with no new K_AMF: uplink "
+                "not sent, N1 to be released");
+        *wrap_pending = true;
+    }
+    return true;
 }
 
 int ue_nas_security_unwrap_parse_only(const uint8_t *data, size_t len,

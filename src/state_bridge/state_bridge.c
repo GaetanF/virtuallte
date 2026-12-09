@@ -273,6 +273,7 @@ static void *bridge_engine_worker(void *arg)
 
     ue_network_adapter_set_transport(&b->engine.ctx.ran);
     ue_network_adapter_set_security_ctx(&b->engine.ctx.nas_sec);
+    ue_network_adapter_set_count_wrap_pending(&b->engine.ctx.nas_count_wrap_pending);
     pthread_mutex_lock(&b->engine_lock);
     for (;;) {
         bool changed, pub_ims;

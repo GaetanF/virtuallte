@@ -21,6 +21,7 @@
 
 static _Thread_local struct ue_ran_transport_ctx *g_transport = NULL;
 static _Thread_local struct ue_nas_security_ctx *g_nas_sec = NULL;
+static _Thread_local bool *g_wrap_pending = NULL;
 
 void ue_network_adapter_set_transport(struct ue_ran_transport_ctx *transport)
 {
@@ -32,9 +33,15 @@ void ue_network_adapter_set_security_ctx(struct ue_nas_security_ctx *nas_sec)
     g_nas_sec = nas_sec;
 }
 
+void ue_network_adapter_set_count_wrap_pending(bool *wrap_pending)
+{
+    g_wrap_pending = wrap_pending;
+}
+
 /*
  * Wrap a NAS PDU in RRC ULInformationTransfer and send via RAN transport.
- * Returns 0 on success, -1 on error.
+ * Returns 0 on success, -2 when refused at the UL NAS COUNT's wrap (nothing
+ * sent, the engine's wrap flag set), -1 on error.
  */
 static int send_nas_in_rrc(const uint8_t *nas_pdu, int nas_len)
 {
@@ -50,6 +57,8 @@ static int send_nas_in_rrc(const uint8_t *nas_pdu, int nas_len)
         return -1;
     }
 
+    if (ue_nas_security_ul_wrap_refused(g_nas_sec, g_wrap_pending))
+        return -2;
     if (g_nas_sec && g_nas_sec->active) {
         send_len = ue_nas_security_protect_with_sht(secured_buf, sizeof(secured_buf),
                                                     g_nas_sec,
@@ -149,10 +158,7 @@ struct ue_sm_pdu_session_est_result ue_network_sm_submit_establish(
         req->dnn,
         req->s_nssai_sst);
 
-    if (nas_len > 0)
-        send_nas_in_rrc(nas_buf, nas_len);
-
-    result.submitted = true;
+    result.submitted = !(nas_len > 0 && send_nas_in_rrc(nas_buf, nas_len) == -2);
     result.selected_psi = psi;
     return result;
 }
@@ -173,9 +179,6 @@ struct ue_sm_pdu_session_rel_result ue_network_sm_submit_release(
     nas_len = ue_nas_encode_pdu_session_release_request(
         nas_buf, sizeof(nas_buf), psi, req->pti ? req->pti : 1);
 
-    if (nas_len > 0)
-        send_nas_in_rrc(nas_buf, nas_len);
-
-    result.submitted = true;
+    result.submitted = !(nas_len > 0 && send_nas_in_rrc(nas_buf, nas_len) == -2);
     return result;
 }

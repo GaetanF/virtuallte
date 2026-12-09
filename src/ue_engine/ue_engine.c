@@ -119,14 +119,9 @@ static int engine_send_nas_uplink(struct ue_context *ctx,
      * delete the ngKSI before its next uplink (§4.4.3.5, 24501.txt:1080),
      * which the tick does (engine_on_nas_count_wrap). Under 5G-IA0 the
      * wrap is allowed. */
-    if (ctx->nas_sec.active && ctx->nas_sec.int_alg != UE_NIA0 &&
-        ue_nas_security_ul_near_overflow(&ctx->nas_sec)) {
-        if (!ctx->nas_count_wrap_pending)
-            LOG_WRN(NAS, "UL NAS COUNT at its wrap with no new K_AMF: "
-                    "uplink not sent, N1 to be released");
-        ctx->nas_count_wrap_pending = true;
+    if (ue_nas_security_ul_wrap_refused(&ctx->nas_sec,
+                                        &ctx->nas_count_wrap_pending))
         return -1;
-    }
 
     if (ctx->nas_sec.active) {
         /* Integrity protected once a context is in use (§4.4.4.1);
@@ -298,8 +293,7 @@ static int engine_build_initial_registration(struct ue_context *ctx,
     /* From 5GMM-IDLE there is no connection to release at the UL COUNT's
      * wrap: the ngKSI is deleted before this uplink (§4.4.3.5), which then
      * leaves unprotected with ngKSI 7. */
-    if (ctx->nas_sec.active && ctx->nas_sec.int_alg != UE_NIA0 &&
-        ue_nas_security_ul_near_overflow(&ctx->nas_sec)) {
+    if (ue_nas_security_ul_wrap_refused(&ctx->nas_sec, NULL)) {
         engine_delete_current_ngksi(ctx);
         LOG_INF(NAS, "UL NAS COUNT wrap: ngKSI of the current 5G NAS "
                 "security context deleted");
@@ -419,13 +413,18 @@ static void engine_delete_current_ngksi(struct ue_context *ctx)
     ctx->reg_ngksi_valid = false;
 }
 
-/* An uplink found the UL NAS COUNT at its wrap (engine_send_nas_uplink):
- * N1 is released locally instead, and the ngKSI deleted (§4.4.3.5). */
+/* An uplink found the UL NAS COUNT at its wrap (engine_send_nas_uplink, or
+ * a session request of the network adapter): N1 is released locally
+ * instead, and the ngKSI deleted (§4.4.3.5). A context taken into use in
+ * between (a new K_AMF, its COUNT reset) is no longer at the wrap and is
+ * left alone. */
 static void engine_on_nas_count_wrap(struct ue_context *ctx, uint64_t now_ms)
 {
     if (!ctx->nas_count_wrap_pending)
         return;
     ctx->nas_count_wrap_pending = false;
+    if (!ue_nas_security_ul_wrap_refused(&ctx->nas_sec, NULL))
+        return;
     if (ctx->n1_connected || ctx->rrc_state != UE_RRC_IDLE)
         engine_local_release_n1(ctx, now_ms);
     engine_delete_current_ngksi(ctx);
