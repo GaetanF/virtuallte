@@ -1891,9 +1891,24 @@ static void test_cause11_forbids_serving_plmn_no_attempt(void)
     assert(r.setup_completes == before);     /* no attempt on that PLMN */
     assert(r.e.ctx.rrc_state == UE_RRC_IDLE);
     /* A registration asked for later is not attempted either. */
-    assert(ue_engine_request_register(&r.e) == 0);
-    (void)rig_settle(&r);
-    (void)rig_run_until(&r, 8000, 100, NULL);
+    /* Refused: MM stays DEREGISTERED.LIMITED-SERVICE, no procedure, no
+     * Registration Request over several ticks. The log lines (INFO on the
+     * first request of the episode, DEBUG after) are not captured by the
+     * rig; the episode flag stands for them. */
+    {
+        int regs = r.reg_requests, k;
+
+        for (k = 0; k < 3; k++) {
+            assert(ue_engine_request_register(&r.e) == 0);
+            (void)rig_settle(&r);
+            (void)rig_run_until(&r, 8000, 100, NULL);
+            assert(r.e.ctx.mm.state == UE_MM_DEREGISTERED);
+            assert(r.e.ctx.mm.procedure == UE_MM_PROC_IDLE);
+            assert(r.e.ctx.mm.substate == UE_MM_SUB_LIMITED_SERVICE);
+            assert(r.reg_requests == regs);
+            assert(r.e.ctx.forbidden_request_noted);
+        }
+    }
     assert(r.setup_completes == before && r.e.ctx.rrc_state == UE_RRC_IDLE);
     /* Limited service (24501.txt:3231, 3235), reported once. */
     assert(r.e.ctx.mm.substate == UE_MM_SUB_LIMITED_SERVICE);
@@ -1902,7 +1917,7 @@ static void test_cause11_forbids_serving_plmn_no_attempt(void)
     /* Radio off/on is the way out: the list is gone, registration goes. */
     (void)ue_engine_set_radio(&r.e, false);
     assert(!ue_forbidden_plmn(&r.e.ctx.forbidden, plmn));
-    assert(!r.e.ctx.forbidden_plmn_noted);
+    assert(!r.e.ctx.forbidden_plmn_noted && !r.e.ctx.forbidden_request_noted);
     setups_wanted = r.setup_completes + 1;
     assert(ue_engine_set_radio(&r.e, true) == 0);
     assert(rig_pump(&r, 5000, setups_reached));   /* registers again */

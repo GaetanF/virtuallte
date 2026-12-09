@@ -1846,7 +1846,8 @@ static int engine_real_tick(struct ue_context *ctx, uint64_t now_ms)
     /* 5. If MM searching and RAN transport found a cell */
     if (ctx->mm.state == UE_MM_SEARCHING &&
         ue_ran_transport_is_connected(&ctx->ran) &&
-        !ctx->waiting_core_response) {
+        !ctx->waiting_core_response &&
+        !engine_serving_plmn_forbidden(ctx)) {
         /*
          * Do NOT submit NAS via the adapter here. Just transition MM to
          * REGISTERING. The NAS Registration Request is sent later by
@@ -1878,6 +1879,7 @@ static int engine_real_tick(struct ue_context *ctx, uint64_t now_ms)
         }
     } else if (!engine_serving_plmn_forbidden(ctx)) {
         ctx->forbidden_plmn_noted = false;
+        ctx->forbidden_request_noted = false;
     }
 
     /*
@@ -1904,7 +1906,8 @@ static int engine_real_tick(struct ue_context *ctx, uint64_t now_ms)
     if (ctx->rrc_state == UE_RRC_CONNECTED && !ctx->n1_connected &&
         ctx->rrc_setup_unanswered &&
         ue_mm_registration_active(&ctx->mm) &&
-        ctx->mm.register_requested && !ctx->waiting_core_response) {
+        ctx->mm.register_requested && !ctx->waiting_core_response &&
+        !engine_serving_plmn_forbidden(ctx)) {
         LOG_INF(RRC, "completing the pending RRC setup with the Registration "
                 "Request (tx_id=%u)", ctx->rrc_setup_tx_id);
         engine_complete_rrc_setup(ctx, ctx->rrc_setup_tx_id, now_ms);
@@ -1929,7 +1932,8 @@ static int engine_real_tick(struct ue_context *ctx, uint64_t now_ms)
     if (ue_mm_registration_active(&ctx->mm) &&
         ctx->mm.register_requested &&
         ctx->rrc_state == UE_RRC_CONNECTED && ctx->n1_connected &&
-        !ctx->waiting_core_response) {
+        !ctx->waiting_core_response &&
+        !engine_serving_plmn_forbidden(ctx)) {
         uint8_t reg_buf[256];
         bool initial = ctx->mm.pending_reg_type == UE_MM_REG_INITIAL;
         int reg_len;
@@ -2230,6 +2234,7 @@ int ue_engine_set_radio(struct ue_engine *engine, bool on)
         /* Switched off: both forbidden lists go (§5.3.13). */
         ue_forbidden_clear_all(&engine->ctx.forbidden);
         engine->ctx.forbidden_plmn_noted = false;
+        engine->ctx.forbidden_request_noted = false;
     }
 
     ue_mm_on_radio(&engine->ctx.mm, on);
@@ -2267,10 +2272,21 @@ int ue_engine_request_register(struct ue_engine *engine)
     before = engine->ctx.mm.state;
     proc_before = engine->ctx.mm.procedure;
     step_before = engine->ctx.mm.proc_step;
-    if (engine_serving_plmn_forbidden(&engine->ctx))
-        LOG_INF(MM, "registration requested, none sent: PLMN %s%s is "
-                "forbidden (radio off/on erases the list)",
-                engine->ctx.serving_plmn.mcc, engine->ctx.serving_plmn.mnc);
+    if (engine_serving_plmn_forbidden(&engine->ctx) &&
+        engine->ctx.mm.state != UE_MM_REGISTERED_HOME) {
+        /* Refused: MM stays in limited service with no procedure. The
+         * first request of a forbidden episode is told at INFO. */
+        if (!engine->ctx.forbidden_request_noted) {
+            engine->ctx.forbidden_request_noted = true;
+            LOG_INF(MM, "registration request refused: PLMN %s%s is "
+                    "forbidden (radio off/on erases the list)",
+                    engine->ctx.serving_plmn.mcc,
+                    engine->ctx.serving_plmn.mnc);
+        } else {
+            LOG_DBG(MM, "registration request refused: PLMN forbidden");
+        }
+        return 0;
+    }
     ue_mm_request_register(&engine->ctx.mm);
     if (before != engine->ctx.mm.state ||
         proc_before != engine->ctx.mm.procedure ||

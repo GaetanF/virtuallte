@@ -48,6 +48,8 @@ struct ue_context {
     struct ue_forbidden forbidden;
     /* The forbidden serving PLMN was reported (once, on the edge). */
     bool forbidden_plmn_noted;
+    /* A refused registration request was reported (once per episode). */
+    bool forbidden_request_noted;
     /*
      * Host intent for the data PDU session. SM's connect/disconnect flags are
      * one-shot (cleared when MM is not registered or once a procedure ends),
