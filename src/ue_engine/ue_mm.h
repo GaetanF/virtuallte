@@ -23,7 +23,10 @@ struct ue_mm_timers {
     struct ue_nas_timer t3510, t3511, t3502, t3512, t3517, t3525, t3346,
                         t3540, t3247;
     uint64_t t3502_value_ms;   /* UE_MM_T3502_DEFAULT_MS until provided */
-    uint64_t t3512_value_ms;   /* UE_MM_T3512_DEFAULT_MS; 0 = deactivated */
+    /* UE_MM_T3512_DEFAULT_MS until an Accept gives one; 0 = deactivated.
+     * Kept, "deactivated" included, until a new value is received
+     * (§5.3.7, §5.5.1.3.4), across deregistration too. */
+    uint64_t t3512_value_ms;
 };
 
 /* The timer values a Registration Accept carries, as decoded: t3512_ms of
@@ -50,6 +53,9 @@ enum ue_mm_action {
 /* Facts the engine gives MM at each call. */
 struct ue_mm_env {
     bool rrc_connected, cell_available, tai_in_list, up_established;
+    /* An N1 NAS signalling connection exists: 5GMM-CONNECTED (§5.3.1.1). An
+     * RRC connection that carried no initial NAS message is not one. */
+    bool n1_connected;
 };
 
 struct ue_mm_ctx {
@@ -88,6 +94,9 @@ void ue_mm_set_profile(struct ue_mm_ctx *mm,
 void ue_mm_request_register(struct ue_mm_ctx *mm);
 void ue_mm_request_mobility_update(struct ue_mm_ctx *mm);
 void ue_mm_request_periodic_update(struct ue_mm_ctx *mm);
+/* The current TAI changed (§5.5.1.3.7 f): an update not completed yet is
+ * aborted and re-initiated at once as a mobility update, with 5U2. */
+void ue_mm_on_tai_changed(struct ue_mm_ctx *mm);
 void ue_mm_on_cell_found(struct ue_mm_ctx *mm);
 void ue_mm_transition_to_registering(struct ue_mm_ctx *mm);
 /* The Registration Request has left: T3510 supervises it. */
@@ -96,7 +105,8 @@ void ue_mm_on_registration_accept(struct ue_mm_ctx *mm);
 /* The Accept and the timer values it carries (v may be NULL: none). */
 void ue_mm_on_registration_accept_ex(struct ue_mm_ctx *mm,
                                      const struct ue_mm_accept_values *v);
-/* 5GMM-CONNECTED entered: T3512 stops (§5.3.7). */
+/* 5GMM-CONNECTED entered, an initial NAS message having left: T3512 stops
+ * (§5.3.7). */
 void ue_mm_on_connected(struct ue_mm_ctx *mm);
 /* 5GMM-CONNECTED left for 5GMM-IDLE: while REGISTERED, T3512 starts with
  * its value, unless deactivated (§5.3.7). */

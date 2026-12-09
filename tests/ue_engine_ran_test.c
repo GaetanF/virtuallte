@@ -44,7 +44,9 @@
  *   - an update request while an update runs sends no second request.
  *   - T3512 (§5.3.7): started by the RRCRelease with the Accept's 540 s,
  *     its expiry wakes the engine once and sends one RRCSetupRequest, then
- *     the protected periodic registration update (type 3).
+ *     the protected periodic registration update (type 3). A late
+ *     RRCSetup with nothing to send is no N1 connection: T3512 keeps
+ *     running and its update completes that RRC setup.
  */
 #define LOOPBACK_GNB_ENGINE_RIG
 #include "loopback_gnb.h"
@@ -2465,6 +2467,72 @@ static void test_t3512_periodic_update_after_release(void)
     printf("  T3512 runs the periodic update after a release ok\n");
 }
 
+/*
+ * Registered with T3512 540 s and released to idle; then an RRCSetup comes
+ * that no initial NAS message answers (a late one). No N1 NAS signalling
+ * connection exists, so the UE is still in 5GMM-IDLE (§5.3.1.1,
+ * 24501.txt:3526) and T3512 keeps running (24501.txt:4065). At its expiry
+ * the periodic update is the initial NAS message that completes that RRC
+ * setup: one RRCSetupComplete carrying the protected Registration Request,
+ * type 3, and no new RRCSetupRequest.
+ */
+static void test_t3512_survives_late_rrc_setup(void)
+{
+    static const uint8_t accept[] = {   /* as in the test above: T3512 540 s */
+        0x7e, 0x00, 0x42, 0x01, 0x01, 0x77, 0x00, 0x0b, 0xf2,
+        0x02, 0xf8, 0x10, 0x01, 0x00, 0x40, 0x00, 0x00, 0x00, 0x01,
+        0x5e, 0x01, 0xa9
+    };
+    static const uint8_t rrc_setup[] = { 0x20 };
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint8_t plain[256];
+    uint64_t t3512;
+    int n;
+
+    rig_init(&r, "208010123456789");
+    assert(rig_register_accept(&r, &s, UE_NIA2, UE_NEA2, accept,
+                               sizeof(accept)));
+    rig_send_rrc_release(&r);
+    (void)rig_pump(&r, 300, NULL);
+    t3512 = r.e.ctx.mm.timers.t3512.expires_ms;
+    assert(t3512 != 0);
+
+    /* The gNB answers a setup request: it now waits for the complete. */
+    r.awaiting_complete = true;
+    rig_send_rrc(&r, UE_RRC_CHANNEL_DL_CCCH, rrc_setup, sizeof(rrc_setup));
+    (void)rig_pump(&r, 300, NULL);
+    printf("  late RRCSetup in idle: rrc=%d n1=%d t3512=%llu (was %llu) "
+           "setup_completes=%d\n", (int)r.e.ctx.rrc_state,
+           (int)r.e.ctx.n1_connected,
+           (unsigned long long)r.e.ctx.mm.timers.t3512.expires_ms,
+           (unsigned long long)t3512, r.setup_completes);
+    assert(r.e.ctx.rrc_state == UE_RRC_CONNECTED);
+    assert(r.e.ctx.mm.timers.t3512.expires_ms == t3512);
+    assert(ue_engine_next_deadline(&r.e) == t3512);
+
+    setup_requests_before = r.setup_requests;
+    setups_wanted = r.setup_completes + 1;
+    (void)rig_run_until(&r, t3512 - rig_now(&r), 1000, NULL);
+    assert(rig_pump(&r, 5000, setups_reached));
+    printf("  T3512 expiry on the pending setup: setup_requests=%d (was %d) "
+           "sht=0x%02x n1=%d\n", r.setup_requests, setup_requests_before,
+           r.last_setup_nas[1], (int)r.e.ctx.n1_connected);
+    assert(r.setup_requests == setup_requests_before);
+    assert(r.last_setup_nas[1] == NAS_RIG_SHT_INT);
+    n = rig_unprotect_ul_pdu(&s, r.last_setup_nas, r.last_setup_nas_len,
+                             plain, sizeof(plain));
+    assert(n > 6 && plain[2] == 0x41 && (plain[3] & 0x07) == 3);
+    assert(r.e.ctx.n1_connected);
+    assert(r.e.ctx.waiting_core_response);
+    assert(!ue_nas_timer_running(&r.e.ctx.mm.timers.t3512));
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  T3512 survives a late RRCSetup and its update completes it "
+           "ok\n");
+}
+
 int main(void)
 {
     printf("ue_engine_ran_test\n");
@@ -2511,6 +2579,7 @@ int main(void)
     test_smc_container_is_the_sent_request();
     test_idle_initial_registration_is_integrity_protected();
     test_t3512_periodic_update_after_release();
+    test_t3512_survives_late_rrc_setup();
     printf("ue_engine_ran_test: all passed\n");
     return 0;
 }

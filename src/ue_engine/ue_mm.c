@@ -502,7 +502,8 @@ static bool mm_request_deferred(struct ue_mm_ctx *mm)
 /*
  * A registration procedure is already running: it is the registration the
  * trigger asks for, and it carries on as it is (its type, its attempt, its
- * T3510). No second Registration Request is sent.
+ * T3510). No second Registration Request is sent. Only a change of the
+ * current TAI aborts and re-initiates it (ue_mm_on_tai_changed).
  */
 static bool mm_procedure_running(const struct ue_mm_ctx *mm)
 {
@@ -538,6 +539,23 @@ void ue_mm_request_periodic_update(struct ue_mm_ctx *mm)
     mm->register_requested = true;
     mm_set_pending_periodic_update(mm);
     mm_invoke_pending_registration(mm);
+}
+
+void ue_mm_on_tai_changed(struct ue_mm_ctx *mm)
+{
+    if (!ue_mm_update_in_progress(mm)) {
+        ue_mm_request_mobility_update(mm);
+        return;
+    }
+    /* §5.5.1.3.7 f: the update in progress is aborted (its T3510 with it)
+     * and re-initiated at once for mobility; no attempt is counted. */
+    LOG_INF(MM, "current TAI changed during the update: aborted, "
+            "re-initiated as a mobility update");
+    ue_nas_timer_stop(&mm->timers.t3510);
+    mm->update_status = UE_5U2_NOT_UPDATED;
+    mm->register_requested = true;
+    mm_set_pending_mobility_update(mm);
+    mm_start_registration_procedure(mm);
 }
 
 void ue_mm_on_cell_found(struct ue_mm_ctx *mm)
@@ -636,9 +654,9 @@ void ue_mm_on_registration_accept_ex(struct ue_mm_ctx *mm,
 
 void ue_mm_on_connected(struct ue_mm_ctx *mm)
 {
-    /* T3511 stays: table 10.2.1 NOTE 5 stops it on 5GMM-CONNECTED only in
-     * the cases of §5.5.1.3.7 (an update on a fallback indication or an
-     * RRC-inactive cell change), which this UE never starts. */
+    /* T3511 keeps running: §5.5.1.3.7 (table 10.2.1 NOTE 5) says it "may"
+     * be stopped on 5GMM-CONNECTED after some updates. Kept, the retry
+     * it holds is never lost to a connection that carries no update. */
     ue_nas_timer_stop(&mm->timers.t3512);
 }
 
@@ -668,8 +686,11 @@ static unsigned mm_start_periodic_update(struct ue_mm_ctx *mm)
  * T3512 expiry (§5.3.7). In 5GMM-IDLE and REGISTERED.NORMAL-SERVICE the
  * periodic registration update starts; in another REGISTERED substate it
  * waits for the return to NORMAL-SERVICE. A registration procedure already
- * running does the update's work. In 5GMM-CONNECTED (where the timer only
- * runs if the release was missed) it starts again with its value.
+ * running does the update's work; another one (service request,
+ * de-registration) goes first (NOTE 2) and the update waits. In
+ * 5GMM-CONNECTED (where the timer only runs if the release was missed) it
+ * starts again with its value; an RRC connection with no N1 connection is
+ * 5GMM-IDLE, and the update is sent on it.
  */
 static unsigned mm_on_t3512_expiry(struct ue_mm_ctx *mm, uint64_t now_ms,
                                    const struct ue_mm_env *env)
@@ -678,13 +699,14 @@ static unsigned mm_on_t3512_expiry(struct ue_mm_ctx *mm, uint64_t now_ms,
     if (mm->state != UE_MM_REGISTERED_HOME ||
         mm->procedure == UE_MM_PROC_REGISTRATION)
         return UE_MM_ACT_NONE;
-    if (env && env->rrc_connected) {
+    if (env && env->n1_connected) {
         ue_nas_timer_start(&mm->timers.t3512, now_ms,
                            mm->timers.t3512_value_ms);
         return UE_MM_ACT_NONE;
     }
     LOG_INF(MM, "T3512 expired");
-    if (mm->substate != UE_MM_SUB_NORMAL_SERVICE) {
+    if (mm->substate != UE_MM_SUB_NORMAL_SERVICE ||
+        mm->procedure != UE_MM_PROC_IDLE) {
         mm->t3512_pending = true;
         LOG_DBG(MM, "periodic registration update waits for NORMAL-SERVICE "
                 "(substate %d)", (int)mm->substate);
@@ -725,12 +747,16 @@ unsigned ue_mm_tick(struct ue_mm_ctx *mm, uint64_t now_ms,
     if (ue_nas_timer_expired(&mm->timers.t3502, now_ms))
         actions |= mm_on_t3502_expiry(mm);
 
-    /* T3512, and the periodic update it left waiting for NORMAL-SERVICE. */
+    /*
+     * T3512, and the periodic update it left waiting for NORMAL-SERVICE and
+     * no procedure. Whatever returns MM there runs inside an engine tick or
+     * an engine command, both followed by a tick that comes here.
+     */
     if (ue_nas_timer_expired(&mm->timers.t3512, now_ms))
         actions |= mm_on_t3512_expiry(mm, now_ms, env);
     else if (mm->t3512_pending && mm->state == UE_MM_REGISTERED_HOME &&
              mm->substate == UE_MM_SUB_NORMAL_SERVICE &&
-             mm->procedure != UE_MM_PROC_REGISTRATION)
+             mm->procedure == UE_MM_PROC_IDLE)
         actions |= mm_start_periodic_update(mm);
 
     /*

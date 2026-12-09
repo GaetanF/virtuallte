@@ -70,6 +70,14 @@ struct ue_context {
     uint32_t post_setup_pdu_count;   /* PDUs received after RRCSetupComplete */
     bool waiting_core_response;      /* true = waiting for AMF/core response */
     bool no_dl_warned;               /* "no downlink PDU" logged for this window */
+    /* An initial NAS message left on this RRC connection: the N1 NAS
+     * signalling connection exists, 5GMM-CONNECTED (TS 24.501 §5.3.1.1). */
+    bool n1_connected;
+    /* An RRCSetup came with no initial NAS message to send: the RRC
+     * connection waits for its RRCSetupComplete, which the next initial
+     * NAS message completes (its transaction id). */
+    bool rrc_setup_unanswered;
+    uint8_t rrc_setup_tx_id;
 
     /* NAS security context (REAL backend) */
     struct ue_nas_security_ctx nas_sec;

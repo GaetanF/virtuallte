@@ -92,6 +92,7 @@ static struct ue_mm_env engine_mm_env(const struct ue_context *ctx)
 {
     struct ue_mm_env env = {
         .rrc_connected = ctx->rrc_state == UE_RRC_CONNECTED,
+        .n1_connected = ctx->n1_connected,
         .cell_available = ue_ran_transport_is_connected(&ctx->ran),
         .tai_in_list = false,
         .up_established = ctx->up.state == UE_UP_ACTIVE,
@@ -316,18 +317,22 @@ static void engine_reset_rrc_tracking(struct ue_context *ctx)
     ctx->post_setup_pdu_count = 0;
     ctx->waiting_core_response = false;
     ctx->no_dl_warned = false;
+    ctx->n1_connected = false;
+    ctx->rrc_setup_unanswered = false;
 }
 
 /*
- * RRC idle again. Leaving a connection for 5GMM-IDLE is MM's to know: a
- * registered UE starts T3512 (§5.3.7).
+ * RRC idle again. Leaving 5GMM-CONNECTED (an N1 NAS signalling connection,
+ * not merely an RRC one) for 5GMM-IDLE is MM's to know: a registered UE
+ * starts T3512 (§5.3.7). An RRC connection that never carried an initial
+ * NAS message left the UE in 5GMM-IDLE, its T3512 running.
  */
 static void engine_enter_rrc_idle(struct ue_context *ctx, uint64_t now_ms)
 {
-    bool was_connected = ctx->rrc_state == UE_RRC_CONNECTED;
+    bool was_n1_connected = ctx->n1_connected;
 
     engine_reset_rrc_tracking(ctx);
-    if (was_connected)
+    if (was_n1_connected)
         ue_mm_on_idle(&ctx->mm, now_ms);
 }
 
@@ -1281,19 +1286,17 @@ static void engine_process_nas_event(struct ue_context *ctx,
 }
 
 /*
- * Handle RRCSetup: send RRCSetupComplete carrying initial NAS (Registration Request).
- * Transitions RRC state from SETUP_REQUESTED → CONNECTED.
+ * The RRCSetupComplete of the RRC setup tx_id, carrying the initial NAS
+ * message (the Registration Request) when a registration is to be sent.
+ * RRC is CONNECTED either way.
  */
-static void engine_handle_rrc_setup(struct ue_context *ctx,
-                                    const struct ue_rrc_message *rrc_msg,
-                                    uint64_t now_ms)
+static void engine_complete_rrc_setup(struct ue_context *ctx,
+                                      uint8_t tx_id, uint64_t now_ms)
 {
     uint8_t reg_buf[256];
     uint8_t complete_buf[8192];
     int reg_len, complete_len;
     bool request_sent = false;
-
-    LOG_INF(RRC, "RRCSetup received tx_id=%u", rrc_msg->rrc_transaction_id);
 
     /*
      * Encode NAS Registration Request to carry inside RRCSetupComplete.
@@ -1335,7 +1338,7 @@ static void engine_handle_rrc_setup(struct ue_context *ctx,
 
             complete_len = ue_rrc_encode_setup_complete(
                 complete_buf, sizeof(complete_buf),
-                rrc_msg->rrc_transaction_id,
+                tx_id,
                 1,  /* selectedPLMN-Identity = 1 (first in SIB1 list) */
                 reg_buf, (size_t)reg_len);
             if (complete_len > 0) {
@@ -1357,7 +1360,7 @@ static void engine_handle_rrc_setup(struct ue_context *ctx,
                     }
                 }
                 LOG_DBG(RRC, "  tx_id=%u plmn_id=%u nas_pdu_len=%zu",
-                        rrc_msg->rrc_transaction_id, (unsigned)1, (size_t)reg_len);
+                        tx_id, (unsigned)1, (size_t)reg_len);
 
                 LOG_DBG(NAS, "Registration Request requestedNSSAI=%s",
                         ctx->cfg.network.slice_sst ? "encoded" : "omitted");
@@ -1370,6 +1373,11 @@ static void engine_handle_rrc_setup(struct ue_context *ctx,
                     ue_mm_transition_to_registering(&ctx->mm);
                 ue_mm_on_registration_sent(&ctx->mm, now_ms);
                 request_sent = true;
+                /* §5.3.1.1: the initial NAS message left on the RRC
+                 * connection, the N1 NAS signalling connection exists. */
+                ctx->n1_connected = true;
+                ctx->rrc_setup_unanswered = false;
+                ue_mm_on_connected(&ctx->mm);
             } else {
                 LOG_ERR(RRC, "RRCSetupComplete encode failed ret=%d", complete_len);
             }
@@ -1383,8 +1391,16 @@ static void engine_handle_rrc_setup(struct ue_context *ctx,
                 ctx->mm.state, ctx->mm.procedure, ctx->mm.register_requested);
     }
 
+    /*
+     * With no initial NAS message sent and no N1 connection yet, the UE
+     * stays in 5GMM-IDLE (§5.3.1.1): T3512 keeps running, and the next
+     * initial NAS message completes this RRC setup (step 5b-ter).
+     */
+    if (!request_sent && !ctx->n1_connected) {
+        ctx->rrc_setup_unanswered = true;
+        ctx->rrc_setup_tx_id = tx_id;
+    }
     ctx->rrc_state = UE_RRC_CONNECTED;
-    ue_mm_on_connected(&ctx->mm);
 
     /* The core's answer is awaited only for a request that left: with no
      * Registration Request, T3510 does not run and there is nothing to
@@ -1398,6 +1414,18 @@ static void engine_handle_rrc_setup(struct ue_context *ctx,
     LOG_DBG(RRC, "post-setup window opened at %lu ms (delta from request: %lu ms)",
             (unsigned long)now_ms,
             (unsigned long)(now_ms - ctx->rrc_setup_request_ms));
+}
+
+/*
+ * Handle RRCSetup: the RRCSetupComplete carries the initial NAS message
+ * (the Registration Request) when there is one.
+ */
+static void engine_handle_rrc_setup(struct ue_context *ctx,
+                                    const struct ue_rrc_message *rrc_msg,
+                                    uint64_t now_ms)
+{
+    LOG_INF(RRC, "RRCSetup received tx_id=%u", rrc_msg->rrc_transaction_id);
+    engine_complete_rrc_setup(ctx, rrc_msg->rrc_transaction_id, now_ms);
 }
 
 /*
@@ -1725,6 +1753,20 @@ static int engine_real_tick(struct ue_context *ctx, uint64_t now_ms)
     }
 
     /*
+     * 5b-ter. RRC connected by an RRCSetup that carried nothing, no N1
+     * connection: a registration now to send is the initial NAS message
+     * that completes that RRC setup (§5.3.1.1), in its RRCSetupComplete.
+     */
+    if (ctx->rrc_state == UE_RRC_CONNECTED && !ctx->n1_connected &&
+        ctx->rrc_setup_unanswered &&
+        ue_mm_registration_active(&ctx->mm) &&
+        ctx->mm.register_requested && !ctx->waiting_core_response) {
+        LOG_INF(RRC, "completing the pending RRC setup with the Registration "
+                "Request (tx_id=%u)", ctx->rrc_setup_tx_id);
+        engine_complete_rrc_setup(ctx, ctx->rrc_setup_tx_id, now_ms);
+    }
+
+    /*
      * 5b-bis. Mobility / periodic registration update while already
      * RRC-connected: send the Registration Request directly in an
      * ULInformationTransfer (protected) instead of via RRCSetupComplete.
@@ -1733,7 +1775,7 @@ static int engine_real_tick(struct ue_context *ctx, uint64_t now_ms)
      */
     if (ue_mm_registration_active(&ctx->mm) &&
         ctx->mm.register_requested &&
-        ctx->rrc_state == UE_RRC_CONNECTED &&
+        ctx->rrc_state == UE_RRC_CONNECTED && ctx->n1_connected &&
         ctx->mm.pending_reg_type != UE_MM_REG_INITIAL &&
         !ctx->waiting_core_response) {
         uint8_t reg_buf[256];

@@ -1274,6 +1274,7 @@ static void test_t3512_pending_cleared_by_accept(void)
 static void test_t3512_expiry_connected_restarts(void)
 {
     const struct ue_mm_env conn = { .rrc_connected = true,
+                                    .n1_connected = true,
                                     .cell_available = true };
     struct ue_mm_ctx mm;
 
@@ -1381,6 +1382,95 @@ static void test_accept_t3502_values(void)
     printf("  the Accept's T3502 value, else the default ok\n");
 }
 
+/*
+ * An RRC connection with no N1 NAS signalling connection is 5GMM-IDLE
+ * (§5.3.1.1, 24501.txt:3526): T3512 expiring then starts the periodic
+ * update (24501.txt:4070).
+ */
+static void test_t3512_expiry_rrc_without_n1_requests_update(void)
+{
+    const struct ue_mm_env rrc_only = { .rrc_connected = true,
+                                        .cell_available = true };
+    struct ue_mm_ctx mm;
+    unsigned actions;
+
+    mm_registered_with(&mm, &t3512_540s);
+    ue_mm_on_idle(&mm, 0);
+    actions = ue_mm_tick(&mm, 540000, &rrc_only);
+    printf("  T3512 expiry, RRC up without N1: actions=0x%x trigger=%d\n",
+           actions, (int)mm.pending_reg_trigger);
+    assert(actions & UE_MM_ACT_START_REGISTRATION);
+    assert(mm.pending_reg_trigger == UE_MM_REG_TRIGGER_PERIODIC_UPDATE);
+    assert(mm.procedure == UE_MM_PROC_REGISTRATION);
+    printf("  T3512 expiry with RRC up but no N1 starts the update ok\n");
+}
+
+/*
+ * T3512 expiring while another 5GMM procedure runs (a service request): the
+ * procedure goes first (§5.3.7 NOTE 2, 24501.txt:4072), the periodic update
+ * waits until no procedure runs.
+ */
+static void test_t3512_expiry_waits_for_other_procedure(void)
+{
+    const struct ue_mm_env idle = { .cell_available = true };
+    struct ue_mm_ctx mm;
+
+    mm_registered_with(&mm, &t3512_540s);
+    ue_mm_on_idle(&mm, 0);
+    mm.procedure = UE_MM_PROC_SERVICE_REQUEST;
+    assert(ue_mm_tick(&mm, 540000, &idle) == UE_MM_ACT_NONE);
+    assert(mm.t3512_pending);
+    mm.procedure = UE_MM_PROC_IDLE;   /* the service request is over */
+    assert(ue_mm_tick(&mm, 542000, &idle) & UE_MM_ACT_START_REGISTRATION);
+    assert(mm.pending_reg_trigger == UE_MM_REG_TRIGGER_PERIODIC_UPDATE);
+    assert(!mm.t3512_pending);
+    printf("  T3512 expiry waits for another procedure ok\n");
+}
+
+/*
+ * §5.5.1.3.7 f (24501.txt:9146-9147): the current TAI changes before the
+ * update completes: the update is aborted (T3510 stops, no attempt
+ * counted) and re-initiated at once as a mobility update, with 5U2. A
+ * repeated periodic or mobility request is still absorbed.
+ */
+static void test_tai_change_during_update_reinitiates_mobility(void)
+{
+    struct ue_mm_ctx mm;
+    uint32_t attempt;
+
+    mm_registered_with(&mm, &t3512_540s);
+    ue_mm_request_periodic_update(&mm);
+    ue_mm_transition_to_registering(&mm);
+    ue_mm_on_registration_sent(&mm, 1000);
+    attempt = mm.registration_attempt_id;
+
+    ue_mm_request_mobility_update(&mm);
+    ue_mm_request_periodic_update(&mm);
+    assert(mm.registration_attempt_id == attempt);
+    assert(mm.pending_reg_trigger == UE_MM_REG_TRIGGER_PERIODIC_UPDATE);
+    assert(ue_nas_timer_running(&mm.timers.t3510));
+
+    ue_mm_on_tai_changed(&mm);
+    printf("  TAI change during a periodic update: attempt=%u (was %u) "
+           "trigger=%d us=%d step=%d t3510=%d counter=%u\n",
+           (unsigned)mm.registration_attempt_id, (unsigned)attempt,
+           (int)mm.pending_reg_trigger, (int)mm.update_status,
+           (int)mm.proc_step, (int)ue_nas_timer_running(&mm.timers.t3510),
+           (unsigned)mm.attempt_counter);
+    assert(mm.registration_attempt_id == attempt + 1);
+    assert(mm.pending_reg_type == UE_MM_REG_MOBILITY_UPDATE);
+    assert(mm.pending_reg_trigger == UE_MM_REG_TRIGGER_MOBILITY_CHANGE);
+    assert(mm.update_status == UE_5U2_NOT_UPDATED);
+    assert(mm.state == UE_MM_REGISTERED_HOME);
+    assert(mm.procedure == UE_MM_PROC_REGISTRATION);
+    assert(mm.proc_step == UE_MM_STEP_WAIT_CELL_SELECTION);
+    assert(!ue_nas_timer_running(&mm.timers.t3510));
+    assert(mm.attempt_counter == 0);
+    assert(mm.register_requested);
+    printf("  a TAI change during an update re-initiates it for mobility "
+           "ok\n");
+}
+
 int main(void)
 {
     printf("ue_mm_test\n");
@@ -1434,6 +1524,9 @@ int main(void)
     test_t3512_deferred_outside_normal_service();
     test_t3512_pending_cleared_by_accept();
     test_t3512_expiry_connected_restarts();
+    test_t3512_expiry_rrc_without_n1_requests_update();
+    test_t3512_expiry_waits_for_other_procedure();
+    test_tai_change_during_update_reinitiates_mobility();
     test_trigger_during_procedure_keeps_it();
     test_t3511_kept_on_connected();
     test_accept_t3502_values();
