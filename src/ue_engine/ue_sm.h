@@ -48,10 +48,20 @@ void ue_sm_on_pdu_session_released(struct ue_sm_ctx *sm);
 /* The PDU session is released locally, with no 5GSM signalling (the UE is
  * de-registered): SM is INACTIVE, whatever procedure ran. */
 void ue_sm_on_local_release(struct ue_sm_ctx *sm);
+/* What a tick asks of the engine (a mask). */
+enum ue_sm_result {
+    UE_SM_RES_NONE = 0,
+    /* The tick ended the PDU session (the release wait expired, or MM is
+     * not registered): SM is already INACTIVE, and the engine ends the
+     * rest of it (its user plane binding, the count of ended sessions). */
+    UE_SM_RES_DROPPED = 1u << 0,
+};
+
 /* nas_secured: a 5G NAS security context is active, so a 5GSM message can
  * leave protected. Without one no 5GSM message is sent: a procedure started
- * waits, and its request leaves on the first tick with one. */
-void ue_sm_tick(struct ue_sm_ctx *sm, uint64_t now_ms, bool mm_registered,
-                bool nas_secured);
+ * waits, and its request leaves on the first tick with one. Returns a mask
+ * of enum ue_sm_result. */
+unsigned ue_sm_tick(struct ue_sm_ctx *sm, uint64_t now_ms, bool mm_registered,
+                    bool nas_secured);
 
 #endif

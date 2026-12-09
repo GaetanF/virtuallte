@@ -174,4 +174,11 @@ void ue_context_refresh_snapshot(struct ue_context *ctx)
 
     if (ctx->sm.state == UE_SM_ACTIVE)
         s->ip = ctx->sm.ip;
+
+    s->host_session_gen = ctx->host_session_gen;
+    s->ims_session_gen = ctx->ims_session_gen;
+    s->host_release_cause = ctx->host_release_cause;
+    s->ims_release_cause = ctx->ims_release_cause;
+    s->host_release_reason = ctx->host_release_reason;
+    s->ims_release_reason = ctx->ims_release_reason;
 }

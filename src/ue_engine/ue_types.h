@@ -102,6 +102,25 @@ enum ue_sm_last_cause {
     UE_SM_CAUSE_RADIO_OFF,
 };
 
+/* The PDU sessions the UE holds: the host's data session and the internal
+ * IMS one. */
+enum ue_session_kind {
+    UE_SESS_INTERNET = 0,
+    UE_SESS_IMS = 1,
+};
+
+/* Why a PDU session ended (the snapshot's *_release_reason). */
+enum ue_drop_reason {
+    UE_DROP_NW_RELEASE,     /* PDU SESSION RELEASE COMMAND, network-requested */
+    UE_DROP_UE_RELEASE,     /* PDU SESSION RELEASE COMMAND after the UE's request */
+    UE_DROP_LOCAL_T3582,    /* the release wait expired: released locally */
+    UE_DROP_PDU_STATUS,     /* the network reports the session inactive */
+    UE_DROP_MM_CAUSE,       /* 5GMM released the sessions locally */
+    UE_DROP_FORGET,         /* the network context forgotten (RAN lost, radio on) */
+    UE_DROP_RADIO_OFF,      /* radio switched off */
+    UE_DROP_EST_FAILED,     /* the establishment failed */
+};
+
 enum ue_reject_class {
     UE_REJECT_TEMPORARY = 0,
     UE_REJECT_PERMANENT,
@@ -172,6 +191,22 @@ struct ue_engine_snapshot {
     bool roaming;
 
     struct ue_engine_runtime_ip ip;
+
+    /*
+     * One count per PDU session kind, advanced each time an established
+     * session of that kind (ACTIVE, RELEASING, or with its user plane
+     * bound) ends, whatever ended it: a session that went down and came back
+     * between two reads shows as a new generation while sm_state (or
+     * ims_pdu_active) reads the same. The cause (5GSM cause, 0 = none) and
+     * the reason (enum ue_drop_reason) are those of the last end, valid
+     * once its generation is not 0.
+     */
+    uint32_t host_session_gen;
+    uint32_t ims_session_gen;
+    uint8_t host_release_cause;
+    uint8_t ims_release_cause;
+    uint8_t host_release_reason;
+    uint8_t ims_release_reason;
 };
 
 #endif

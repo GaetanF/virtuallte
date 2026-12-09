@@ -381,15 +381,17 @@ static void sm_send_unsent_request(struct ue_sm_ctx *sm, uint64_t now_ms)
     }
 }
 
-void ue_sm_tick(struct ue_sm_ctx *sm, uint64_t now_ms, bool mm_registered,
-                bool nas_secured)
+unsigned ue_sm_tick(struct ue_sm_ctx *sm, uint64_t now_ms, bool mm_registered,
+                    bool nas_secured)
 {
     if (!mm_registered) {
+        bool ended = sm->state != UE_SM_INACTIVE;
+
         sm_enter_inactive(sm, UE_SM_CAUSE_MM_NOT_REGISTERED, true, true);
         sm->last_reject_class = UE_REJECT_TEMPORARY;
         sm->last_reject_cause_code = UE_SM_PDU_REJECT_NONE;
         sm->retry_count = 0;
-        return;
+        return ended ? UE_SM_RES_DROPPED : UE_SM_RES_NONE;
     }
 
     /*
@@ -442,14 +444,22 @@ void ue_sm_tick(struct ue_sm_ctx *sm, uint64_t now_ms, bool mm_registered,
         }
     }
 
-    /* Bound the wait for a network RELEASE COMMAND after our RELEASE REQUEST. */
+    /*
+     * Bound the wait for a network RELEASE COMMAND after our RELEASE
+     * REQUEST, sent or held for want of a NAS security context: at its end
+     * the session is released locally (TS 24.501 §6.4.3.5 a, on T3582's
+     * last expiry; the request is not retransmitted).
+     */
     if (sm->state == UE_SM_RELEASING &&
         sm->proc_step == UE_SM_STEP_WAIT_RELEASE_COMPLETE) {
-        if (sm->next_step_deadline_ms == 0)
+        if (sm->next_step_deadline_ms == 0) {
             sm->next_step_deadline_ms = now_ms + UE_SM_RELEASE_WAIT_MS;
-        else if (now_ms >= sm->next_step_deadline_ms)
+        } else if (now_ms >= sm->next_step_deadline_ms) {
             sm_enter_inactive(sm, UE_SM_CAUSE_RELEASE_COMPLETE, true, true);
+            return UE_SM_RES_DROPPED;
+        }
     }
+    return UE_SM_RES_NONE;
 }
 
 void ue_sm_on_pdu_session_established(struct ue_sm_ctx *sm)

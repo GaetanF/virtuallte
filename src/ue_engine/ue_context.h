@@ -174,6 +174,16 @@ struct ue_context {
     uint8_t ims_pcscf_ipv4[4];
     struct ue_engine_runtime_ip ims_ip;
 
+    /* Ends of the PDU sessions (engine_drop_session), published in the
+     * snapshot: per kind, a count, and the last end's 5GSM cause (0 =
+     * none) and reason (enum ue_drop_reason). */
+    uint32_t host_session_gen;
+    uint32_t ims_session_gen;
+    uint8_t host_release_cause;
+    uint8_t ims_release_cause;
+    uint8_t host_release_reason;
+    uint8_t ims_release_reason;
+
     struct ue_engine_snapshot snapshot;
     uint32_t changed_flags;
 };

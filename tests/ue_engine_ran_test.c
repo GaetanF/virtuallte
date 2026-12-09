@@ -34,7 +34,9 @@
  *     same STI. confirm_* pins behaviour
  *     that is right (the RRC setup retry every 3000 ms).
  *   - a UE-requested PDU session release waits for the network's command
- *     under the 16 s release wait.
+ *     under the 16 s release wait. Every end of a PDU session (release
+ *     command, the release wait's expiry) unbinds its user plane and is
+ *     counted once in the snapshot's generation.
  *   - a mobility update rejected #9 (§5.5.1.3.5) deletes the 5G-GUTI, TAI
  *     list, ngKSI and security context; once N1 is released (RRCRelease,
  *     or T3540's expiry) the initial registration leaves with the SUCI.
@@ -2076,6 +2078,183 @@ static void test_release_waits_for_command(void)
     (void)ue_engine_set_radio(&r.e, false);
     rig_deinit(&r);
     printf("  a UE-requested release waits for the command ok\n");
+}
+
+/*
+ * Registered (rig_register), then the host's PDU session established: the
+ * UE asks, the rig accepts (build_pdu_accept) and the session is ACTIVE with
+ * its user plane bound. Returns the session's PSI.
+ */
+static uint8_t rig_host_session_up(struct engine_rig *r, struct rig_sec *s)
+{
+    uint8_t plain[256], acc[64], psi, pti;
+    int before, n, an;
+
+    assert(rig_register(r, s));
+    before = r->ul_nas;
+    r->e.ctx.data_wanted = true;
+    (void)rig_settle(r);
+    assert(rig_wait_ul(r, before, 3000));
+    n = rig_unprotect_ul(r, s, plain, sizeof(plain));
+    assert(n > 0 && ul_sm_type(plain, n, &psi, &pti) == SM_MT_EST_REQUEST);
+    an = build_pdu_accept(acc, sizeof(acc), psi, pti);
+    assert(an > 0);
+    send_sm_settle(r, s, psi, acc, (size_t)an);
+    assert(rig_pump(r, 2000, sm_active));
+    assert(r->e.ctx.up.has_session);
+    return psi;
+}
+
+/* A network-requested PDU SESSION RELEASE COMMAND (table 8.3.14.1.1) for
+ * psi, PTI 0 ("no procedure transaction identity assigned", §9.6), 5GSM
+ * cause #36 "regular deactivation" (§9.11.4.2), no back-off timer. */
+static void send_release_command_36(struct engine_rig *r, struct rig_sec *s,
+                                    uint8_t psi)
+{
+    uint8_t cmd[16];
+    int cn = nb_sm_release_command(cmd, sizeof(cmd), psi, 0, 36, -1);
+
+    assert(cn > 0);
+    send_sm_settle(r, s, psi, cmd, (size_t)cn);
+}
+
+/*
+ * A network-requested release of the host's session (TS 24.501 §6.3.3.3,
+ * 24501.txt:12239: "the UE considers the PDU session as released"): the
+ * session is INACTIVE, its user plane unbound, and the snapshot counts one
+ * more host session ended, with the command's cause #36 and the network's
+ * release as reason. The IMS count does not move.
+ */
+static void test_release_command_bumps_gen_and_unbinds(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint32_t gen0, ims0;
+    uint8_t psi;
+
+    rig_init(&r, "208010123456789");
+    psi = rig_host_session_up(&r, &s);
+    r.e.ctx.data_wanted = false;     /* nothing establishes it again */
+    gen0 = ue_engine_snapshot(&r.e)->host_session_gen;
+    ims0 = ue_engine_snapshot(&r.e)->ims_session_gen;
+
+    send_release_command_36(&r, &s, psi);
+    printf("  release command: sm.state=%d has_session=%d gen %u -> %u "
+           "cause=%u reason=%u\n", (int)r.e.ctx.sm.state,
+           (int)r.e.ctx.up.has_session, (unsigned)gen0,
+           (unsigned)ue_engine_snapshot(&r.e)->host_session_gen,
+           (unsigned)ue_engine_snapshot(&r.e)->host_release_cause,
+           (unsigned)ue_engine_snapshot(&r.e)->host_release_reason);
+    assert(r.e.ctx.sm.state == UE_SM_INACTIVE);
+    assert(!r.e.ctx.up.has_session);
+    assert(ue_engine_snapshot(&r.e)->host_session_gen == gen0 + 1);
+    assert(ue_engine_snapshot(&r.e)->host_release_cause == 36);
+    assert(ue_engine_snapshot(&r.e)->host_release_reason == UE_DROP_NW_RELEASE);
+    assert(ue_engine_snapshot(&r.e)->ims_session_gen == ims0);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  a release command ends the session and counts it ok\n");
+}
+
+static bool sm_inactive(struct engine_rig *r)
+{
+    return r->e.ctx.sm.state == UE_SM_INACTIVE;
+}
+
+/*
+ * The release wait's expiry: the host disconnects, the core stays silent.
+ * Up to the wait's end (16 s, T3582's value) the session is RELEASING and
+ * its user plane bound; past it the session is released locally: INACTIVE,
+ * the user plane unbound, one more host session ended, for that expiry and
+ * with no 5GSM cause. The wait runs once: TS 24.501 §6.4.3.5 a
+ * (24501.txt:14148) retransmits the request on the first four expiries and
+ * releases locally on the fifth, which the UE does not do yet.
+ */
+static void test_release_wait_expiry_unbinds(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint8_t plain[256], psi, pti;
+    uint32_t gen0;
+    uint64_t sent_at, left;
+    int before, n;
+
+    rig_init(&r, "208010123456789");
+    (void)rig_host_session_up(&r, &s);
+    gen0 = ue_engine_snapshot(&r.e)->host_session_gen;
+
+    before = r.ul_nas;
+    assert(ue_engine_request_disconnect(&r.e) == 0);
+    rig_tick(&r);                    /* the release request leaves */
+    sent_at = r.last_tick_ms;
+    assert(rig_wait_ul(&r, before, 3000));
+    n = rig_unprotect_ul(&r, &s, plain, sizeof(plain));
+    assert(n > 0 && ul_sm_type(plain, n, &psi, &pti) == SM_MT_REL_REQUEST);
+
+    /* Short of the wait's end: still waiting, still bound. */
+    left = sent_at + 16000 - rig_now(&r);
+    (void)rig_run_until(&r, left - 100, 100, sm_inactive);
+    printf("  release wait, %llu ms after the request: sm.state=%d "
+           "has_session=%d gen=%u\n",
+           (unsigned long long)(rig_now(&r) - sent_at), (int)r.e.ctx.sm.state,
+           (int)r.e.ctx.up.has_session,
+           (unsigned)ue_engine_snapshot(&r.e)->host_session_gen);
+    assert(r.e.ctx.sm.state == UE_SM_RELEASING);
+    assert(r.e.ctx.up.has_session);
+    assert(ue_engine_snapshot(&r.e)->host_session_gen == gen0);
+
+    /* Past it (16001 ms): released locally. */
+    assert(rig_run_until(&r, 200, 100, sm_inactive));
+    printf("  release wait, %llu ms after the request: sm.state=%d "
+           "has_session=%d gen=%u reason=%u cause=%u\n",
+           (unsigned long long)(rig_now(&r) - sent_at), (int)r.e.ctx.sm.state,
+           (int)r.e.ctx.up.has_session,
+           (unsigned)ue_engine_snapshot(&r.e)->host_session_gen,
+           (unsigned)ue_engine_snapshot(&r.e)->host_release_reason,
+           (unsigned)ue_engine_snapshot(&r.e)->host_release_cause);
+    assert(rig_now(&r) - sent_at >= 16000);
+    assert(!r.e.ctx.up.has_session);
+    assert(ue_engine_snapshot(&r.e)->host_session_gen == gen0 + 1);
+    assert(ue_engine_snapshot(&r.e)->host_release_reason == UE_DROP_LOCAL_T3582);
+    assert(ue_engine_snapshot(&r.e)->host_release_cause == 0);
+    assert(rig_settle(&r));
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  the release wait's expiry releases locally and unbinds ok\n");
+}
+
+/*
+ * A session ended twice is counted once: after a release command, a
+ * second one for the same PSI and then radio off find the session already
+ * INACTIVE, and the count does not move again.
+ */
+static void test_drop_idempotent(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint32_t gen0;
+    uint8_t psi;
+
+    rig_init(&r, "208010123456789");
+    psi = rig_host_session_up(&r, &s);
+    r.e.ctx.data_wanted = false;     /* nothing establishes it again */
+    gen0 = ue_engine_snapshot(&r.e)->host_session_gen;
+
+    send_release_command_36(&r, &s, psi);
+    assert(ue_engine_snapshot(&r.e)->host_session_gen == gen0 + 1);
+    send_release_command_36(&r, &s, psi);
+    (void)ue_engine_set_radio(&r.e, false);
+    printf("  two release commands and radio off: gen %u -> %u reason=%u\n",
+           (unsigned)gen0,
+           (unsigned)ue_engine_snapshot(&r.e)->host_session_gen,
+           (unsigned)ue_engine_snapshot(&r.e)->host_release_reason);
+    assert(ue_engine_snapshot(&r.e)->host_session_gen == gen0 + 1);
+    assert(ue_engine_snapshot(&r.e)->host_release_reason == UE_DROP_NW_RELEASE);
+
+    rig_deinit(&r);
+    printf("  a session ended twice is counted once ok\n");
 }
 
 static int setups_wanted;
@@ -6443,6 +6622,9 @@ int main(void)
     confirm_5c_5e_retick();
     repro_setup_discarded_after_local_release_same_sti();
     test_release_waits_for_command();
+    test_release_command_bumps_gen_and_unbinds();
+    test_release_wait_expiry_unbinds();
+    test_drop_idempotent();
     test_cause9_on_update_reregisters_with_suci();
     test_cause11_forbids_serving_plmn_no_attempt();
     test_forbidden_tas_clear_deadline_and_radio_off();

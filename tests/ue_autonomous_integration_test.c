@@ -732,6 +732,62 @@ static void run_scenario_with(const struct subscriber *sub, bool stop_during_aut
     close(lb.fd);
 }
 
+static bool released_once(const struct loopback *lb)
+{
+    return lb->releases == 1 && !lb->internet;
+}
+
+/*
+ * The host's session goes down and comes back between two
+ * state_bridge_poll calls: sm_state reads ACTIVE at both, but the
+ * snapshot's host session generation has moved by one, so whoever reads
+ * it sees that the session it knew ended. The IMS session is untouched,
+ * and so is its generation.
+ */
+static void test_down_up_between_polls_seen(void)
+{
+    struct loopback lb = { .seq = 1, .sub = &default_subscriber,
+                           .auth_failure_cause = -1 };
+    struct ue_engine_snapshot snap;
+    uint32_t gen0, ims0;
+    int est_before;
+
+    start_ue(&lb, NULL);
+    assert(loopback_pump(&lb, 10000, both_up));
+    assert(snapshot_matches(UE_SM_ACTIVE, &snap));
+    assert(state_bridge_poll() == 0);
+    assert(g_modem_state.connect_activated);
+    assert(state_bridge_get_snapshot(&snap) == 0);
+    gen0 = snap.host_session_gen;
+    ims0 = snap.ims_session_gen;
+    est_before = lb.internet_est;
+
+    /* Down (the core answers the release request with a release command)
+     * and up again, with no poll in between. */
+    assert(state_bridge_request_disconnect() == 0);
+    assert(loopback_pump(&lb, 3000, released_once));
+    assert(snapshot_matches(UE_SM_INACTIVE, &snap));
+    assert(state_bridge_request_connect("internet") == 0);
+    assert(loopback_pump(&lb, 5000, both_up));
+    assert(lb.internet_est == est_before + 1);
+    assert(snapshot_matches(UE_SM_ACTIVE, &snap));
+
+    assert(state_bridge_poll() == 0);
+    assert(g_modem_state.connect_activated);
+    assert(state_bridge_get_snapshot(&snap) == 0);
+    printf("  down and up between polls: sm_state=%d host gen %u -> %u "
+           "ims gen %u -> %u\n", (int)snap.sm_state, (unsigned)gen0,
+           (unsigned)snap.host_session_gen, (unsigned)ims0,
+           (unsigned)snap.ims_session_gen);
+    assert(snap.sm_state == UE_SM_ACTIVE);
+    assert(snap.host_session_gen == gen0 + 1);
+    assert(snap.ims_session_gen == ims0);
+
+    state_bridge_shutdown_default();
+    close(lb.fd);
+    printf("  a session down and up between two polls is seen ok\n");
+}
+
 static void run_scenario(bool stop_during_auth, int cycle)
 {
     run_scenario_with(&default_subscriber, stop_during_auth, cycle);
@@ -1205,6 +1261,7 @@ int main(void)
     run_scenario(false, 2);
     run_scenario(false, 3);
     run_scenario(false, 4);
+    test_down_up_between_polls_seen();
     test_core_restart_plain_identity_request_discarded();
     test_core_restart_plain_reject9_discarded();
     test_dropped_registration_request_is_counted();

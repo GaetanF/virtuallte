@@ -676,26 +676,69 @@ static void engine_clear_sm_runtime(struct ue_context *ctx)
     ctx->sm.disconnect_requested = false;
 }
 
-/* The PDU sessions are gone on the network side: the host binding and the
- * internal IMS session are dropped. */
-static void engine_drop_pdu_bindings(struct ue_context *ctx)
+/*
+ * The host's PDU session ends: its user plane binding is dropped (kept, the
+ * next link-up would resume it on a PSI the network no longer has), SM is
+ * INACTIVE (unless the SM tick that asked for this already made it so), and
+ * the end is counted. Only a session that was established (ACTIVE,
+ * RELEASING, or bound) is counted: one given up while being established
+ * leaves SM INACTIVE uncounted, and a session already INACTIVE is left as
+ * it is. A release command leaves an establishment in progress as it is
+ * (ue_sm_on_pdu_session_released acts on ACTIVE and RELEASING only).
+ * has_session is written on this (engine) thread only; up->lock is a leaf
+ * lock.
+ */
+static void engine_drop_host_session(struct ue_context *ctx,
+                                     enum ue_drop_reason why,
+                                     uint8_t sm_cause)
 {
-    /*
-     * Drop the host data binding: the network no longer has its PDU
-     * session. Kept, ue_up_tick would resume it (SUSPENDED -> ACTIVE) on the
-     * next link-up with the stale PSI, before any new session exists. Only
-     * when one is bound, so a context with none logs nothing. has_session
-     * is written on this (engine) thread only; up->lock is a leaf lock.
-     */
+    bool established = ctx->up.has_session ||
+                       ctx->sm.state == UE_SM_ACTIVE ||
+                       ctx->sm.state == UE_SM_RELEASING;
+
     if (ctx->up.has_session)
         ue_up_unbind_session(&ctx->up);
+    if (ctx->sm.state != UE_SM_INACTIVE) {
+        switch (why) {
+        case UE_DROP_NW_RELEASE:
+        case UE_DROP_UE_RELEASE:
+            ue_sm_on_pdu_session_released(&ctx->sm);
+            break;
+        case UE_DROP_FORGET:
+        case UE_DROP_RADIO_OFF:
+            ue_sm_on_radio(&ctx->sm, false);
+            break;
+        default:
+            ue_sm_on_local_release(&ctx->sm);
+            break;
+        }
+    }
+    if (!established)
+        return;
+    ctx->host_session_gen++;
+    ctx->host_release_reason = (uint8_t)why;
+    ctx->host_release_cause = sm_cause;
+    LOG_DBG(SM, "host PDU session ended (reason %d, 5GSM cause %u), "
+            "generation %u", (int)why, (unsigned)sm_cause,
+            (unsigned)ctx->host_session_gen);
+}
 
-    /*
-     * Drop the internal IMS PDU session too. The next state_bridge_poll then
-     * propagates ims_pdu_active=false to ims_service (set_pdu_active), which
-     * tears down SIP registration. Without this, IMS state survived a radio
-     * OFF/ON cycle (stale registration, stale up session on ims_psi).
-     */
+/*
+ * The internal IMS PDU session ends (requested, establishing or active):
+ * its binding on ims_psi and its P-CSCF and addresses are dropped. The next
+ * state_bridge_poll then propagates ims_pdu_active=false to ims_service
+ * (set_pdu_active), which tears down SIP registration. Only an active
+ * session's end is counted.
+ */
+static void engine_drop_ims_session(struct ue_context *ctx,
+                                    enum ue_drop_reason why,
+                                    uint8_t sm_cause)
+{
+    bool established = ctx->ims_pdu_active;
+
+    if (!ctx->ims_pdu_requested && !ctx->ims_pdu_establishing &&
+        !ctx->ims_pdu_active)
+        return;
     ue_up_unbind_session_psi(&ctx->up, ctx->ims_psi);
     ctx->ims_pdu_requested = false;
     ctx->ims_pdu_establishing = false;
@@ -703,18 +746,44 @@ static void engine_drop_pdu_bindings(struct ue_context *ctx)
     ctx->ims_has_pcscf = false;
     memset(ctx->ims_pcscf_ipv4, 0, sizeof(ctx->ims_pcscf_ipv4));
     memset(&ctx->ims_ip, 0, sizeof(ctx->ims_ip));
+    if (!established)
+        return;
+    ctx->ims_session_gen++;
+    ctx->ims_release_reason = (uint8_t)why;
+    ctx->ims_release_cause = sm_cause;
+    LOG_DBG(SM, "IMS PDU session ended (reason %d, 5GSM cause %u), "
+            "generation %u", (int)why, (unsigned)sm_cause,
+            (unsigned)ctx->ims_session_gen);
+}
+
+/*
+ * The one way a PDU session ends, whatever ended it: its user plane
+ * unbound, its state INACTIVE, the end counted with why and the 5GSM cause
+ * (0 = none) in the snapshot. Idempotent: an INACTIVE session is not
+ * counted again. The user plane seen active (up_active_seen) follows the
+ * binding, so a session set up again is told to 5GMM as new.
+ */
+static void engine_drop_session(struct ue_context *ctx,
+                                enum ue_session_kind k,
+                                enum ue_drop_reason why, uint8_t sm_cause)
+{
+    if (k == UE_SESS_IMS)
+        engine_drop_ims_session(ctx, why, sm_cause);
+    else
+        engine_drop_host_session(ctx, why, sm_cause);
+    ctx->up_active_seen = ctx->up.state == UE_UP_ACTIVE;
 }
 
 /*
  * The PDU sessions are released locally, with no 5GSM signalling
- * (§5.5.2.3.2): the bindings dropped and SM INACTIVE. The host's wish for
- * data (data_wanted) stays, so its session is established again once the
- * UE is registered; the IMS session is asked for again by IMS.
+ * (§5.5.2.3.2): both sessions end. The host's wish for data (data_wanted)
+ * stays, so its session is established again once the UE is registered;
+ * the IMS session is asked for again by IMS.
  */
 static void engine_release_pdu_sessions_local(struct ue_context *ctx)
 {
-    engine_drop_pdu_bindings(ctx);
-    ue_sm_on_local_release(&ctx->sm);
+    engine_drop_session(ctx, UE_SESS_INTERNET, UE_DROP_MM_CAUSE, 0);
+    engine_drop_session(ctx, UE_SESS_IMS, UE_DROP_MM_CAUSE, 0);
     LOG_INF(SM, "PDU sessions released locally");
 }
 
@@ -728,7 +797,11 @@ static void ue_bo_on_nw_dereg_rereg(struct ue_context *ctx)
     (void)ctx;
 }
 
-static void engine_forget_network_context(struct ue_context *ctx)
+/* The network's context of this UE is forgotten (why: the RAN link lost,
+ * radio on, radio off): RRC, NAS identity and SM runtime, the STI, the
+ * serving cell, and both PDU sessions end. */
+static void engine_forget_network_context(struct ue_context *ctx,
+                                          enum ue_drop_reason why)
 {
     if (!ctx)
         return;
@@ -745,7 +818,8 @@ static void engine_forget_network_context(struct ue_context *ctx)
      */
     ctx->ran_had_serving_cell = false;
 
-    engine_drop_pdu_bindings(ctx);
+    engine_drop_session(ctx, UE_SESS_INTERNET, why, 0);
+    engine_drop_session(ctx, UE_SESS_IMS, why, 0);
 }
 
 /*
@@ -1402,17 +1476,19 @@ static void engine_process_nas_event(struct ue_context *ctx,
             engine_send_nas_uplink(ctx, nas_buf, nas_len, false);
         }
 
+        /* §6.3.3.3: the UE considers the PDU session as released; after
+         * its own Release Request (RELEASING), it is the answer to it. */
         if (ctx->ims_pdu_active && event->psi == ctx->ims_psi) {
-            ctx->ims_pdu_active = false;
-            ctx->ims_pdu_requested = false;
-            ctx->ims_pdu_establishing = false;
-            ue_up_unbind_session_psi(&ctx->up, ctx->ims_psi);
+            engine_drop_session(ctx, UE_SESS_IMS, UE_DROP_NW_RELEASE,
+                                event->sm_cause);
             LOG_INF(SM, "IMS PDU Session released psi=%u", event->psi);
             break;
         }
 
-        ue_up_unbind_session(&ctx->up);
-        ue_sm_on_pdu_session_released(&ctx->sm);
+        engine_drop_session(ctx, UE_SESS_INTERNET,
+                            ctx->sm.state == UE_SM_RELEASING ?
+                            UE_DROP_UE_RELEASE : UE_DROP_NW_RELEASE,
+                            event->sm_cause);
         break;
     }
 
@@ -2182,7 +2258,7 @@ static int engine_real_tick(struct ue_context *ctx, uint64_t now_ms)
         (ctx->mm.state == UE_MM_REGISTERED_HOME ||
          ctx->sm.state == UE_SM_ACTIVE)) {
         LOG_WRN(MM, "RAN link lost while registered -> re-registering");
-        engine_forget_network_context(ctx);
+        engine_forget_network_context(ctx, UE_DROP_FORGET);
         ue_sm_on_radio(&ctx->sm, false);   /* drop PDU session locally */
         ue_mm_on_radio(&ctx->mm, false);   /* -> POWERED_OFF */
         ue_mm_on_radio(&ctx->mm, true);    /* -> DEREGISTERED */
@@ -2229,8 +2305,13 @@ static int engine_real_tick(struct ue_context *ctx, uint64_t now_ms)
             ctx->waiting_core_response = false;
         engine_apply_mm_actions(ctx, actions, now_ms);
     }
-    ue_sm_tick(&ctx->sm, now_ms, ctx->mm.state == UE_MM_REGISTERED_HOME,
-               ctx->nas_sec.active);
+    /* A session SM ended on its own: MM not registered, else the release
+     * wait's expiry, a local release. */
+    if (ue_sm_tick(&ctx->sm, now_ms, ctx->mm.state == UE_MM_REGISTERED_HOME,
+                   ctx->nas_sec.active) & UE_SM_RES_DROPPED)
+        engine_drop_session(ctx, UE_SESS_INTERNET,
+                            ctx->mm.state == UE_MM_REGISTERED_HOME ?
+                            UE_DROP_LOCAL_T3582 : UE_DROP_MM_CAUSE, 0);
 
     /*
      * 3. Drain received RRC PDUs → RRC unwrap → NAS decode → inject into MM/SM.
@@ -2761,7 +2842,7 @@ int ue_engine_set_radio(struct ue_engine *engine, bool on)
 
     /* Start/stop RAN transport with radio */
     if (on) {
-        engine_forget_network_context(&engine->ctx);
+        engine_forget_network_context(&engine->ctx, UE_DROP_FORGET);
         if (engine->ctx.ran.state == UE_RAN_TRANSPORT_IDLE &&
             engine->ctx.ran.gnb_count > 0) {
             if (ue_ran_transport_start(&engine->ctx.ran) == 0) {
@@ -2799,7 +2880,7 @@ int ue_engine_set_radio(struct ue_engine *engine, bool on)
             ue_ran_transport_stop(&engine->ctx.ran);
             LOG_INF(RAN, "RAN transport stopped (radio OFF)");
         }
-        engine_forget_network_context(&engine->ctx);
+        engine_forget_network_context(&engine->ctx, UE_DROP_RADIO_OFF);
         /* Switched off: both forbidden lists go (§5.3.13), T3247 stops
          * (TS 24.008 table 11.3). */
         ue_forbidden_clear_all(&engine->ctx.forbidden);
