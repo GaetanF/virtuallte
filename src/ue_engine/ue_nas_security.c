@@ -851,8 +851,10 @@ int ue_nas_security_protect_with_sht(uint8_t *buf, size_t buf_len,
         return -1;
     /* The COUNT would wrap after this message: without a new K_AMF none is
      * protected with it (§4.4.3.5); under 5G-IA0 the wrap is allowed. */
-    if (ue_nas_security_ul_wrap_refused(ctx, NULL))
+    if (ue_nas_security_ul_wrap_refused(ctx, NULL)) {
+        LOG_WRN(NAS, "UL NAS COUNT at its wrap: message not protected");
         return -1;
+    }
 
     count = ue_nas_count_value(&ctx->ul_count);
     sqn_byte = ctx->ul_count.sqn;

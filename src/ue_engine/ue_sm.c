@@ -106,18 +106,15 @@ static void sm_handle_release_submit_result(struct ue_sm_ctx *sm,
         return;
 
     if (result->submitted) {
+        sm->request_unsent = false;
         sm->last_reject_cause_code = UE_SM_PDU_REJECT_NONE;
         return;
     }
-    /* Not sent, and nothing answered it (refused at the UL NAS COUNT's
-     * wrap): the session stays, and so does the disconnect request, which
-     * a later tick starts again. */
+    /* Not sent, and nothing answered it (no active 5G NAS security
+     * context, or its UL COUNT at the wrap): the release waits for one,
+     * under the release wait. */
     if (result->reject_cause == UE_SM_PDU_REJECT_NONE) {
-        sm->state = UE_SM_ACTIVE;
-        sm->procedure = UE_SM_PROC_IDLE;
-        sm->proc_step = UE_SM_STEP_NONE;
-        sm->next_step_deadline_ms = 0;
-        sm->pti = 0;
+        sm->request_unsent = true;
         return;
     }
 
@@ -162,15 +159,13 @@ static void sm_handle_establish_submit_result(struct ue_sm_ctx *sm,
         return;
     if (!result)
         return;
-    /* Not sent, and nothing answered it (refused at the UL NAS COUNT's
-     * wrap): no reject and no retry now; the connect request stays, and a
-     * later tick starts the procedure again. */
-    if (!result->submitted && result->reject_cause == UE_SM_PDU_REJECT_NONE) {
-        sm_enter_inactive(sm, UE_SM_CAUSE_CONNECT_REQUESTED, false, false);
-        sm->connect_requested = true;
-        return;
-    }
-    if (result->submitted) {
+    /* Not sent, and nothing answered it (no active 5G NAS security
+     * context, or its UL COUNT at the wrap): no reject and no retry; the
+     * procedure waits for a context, under T3580, and is taken as sent in
+     * every other respect. */
+    sm->request_unsent = !result->submitted &&
+                         result->reject_cause == UE_SM_PDU_REJECT_NONE;
+    if (result->submitted || sm->request_unsent) {
         sm->session_id = result->selected_psi;
         sm->ip.ipv4_addr[0] = result->assigned_ipv4[0];
         sm->ip.ipv4_addr[1] = result->assigned_ipv4[1];
@@ -217,6 +212,7 @@ static void sm_enter_inactive(struct ue_sm_ctx *sm,
     if (clear_disconnect)
         sm->disconnect_requested = false;
     sm->next_step_deadline_ms = 0;
+    sm->request_unsent = false;
     /* Free PTI on session teardown (UERANSIM: freeProcedureTransactionId) */
     sm->pti = 0;
 }
@@ -354,7 +350,39 @@ void ue_sm_request_disconnect(struct ue_sm_ctx *sm)
     sm->last_reject_cause_code = UE_SM_PDU_REJECT_NONE;
 }
 
-void ue_sm_tick(struct ue_sm_ctx *sm, uint64_t now_ms, bool mm_registered)
+/* The running procedure's request, held for want of a NAS security
+ * context, sent now; its timer restarts from this send. */
+static void sm_send_unsent_request(struct ue_sm_ctx *sm, uint64_t now_ms)
+{
+    if (sm->state == UE_SM_ESTABLISHING &&
+        sm->proc_step == UE_SM_STEP_WAIT_ESTABLISH_RESPONSE) {
+        struct ue_sm_pdu_session_est_request req;
+        struct ue_sm_pdu_session_est_result res;
+
+        if (sm_build_establish_request(sm, &req) < 0)
+            return;
+        res = sm_submit_establish_request(&req);
+        sm->request_unsent = !res.submitted;
+        if (res.submitted)
+            sm->next_step_deadline_ms = now_ms + UE_SM_T3580_MS;
+    } else if (sm->state == UE_SM_RELEASING &&
+               sm->proc_step == UE_SM_STEP_WAIT_RELEASE_COMPLETE) {
+        struct ue_sm_pdu_session_rel_request req;
+        struct ue_sm_pdu_session_rel_result res;
+
+        if (sm_build_release_request(sm, &req) < 0)
+            return;
+        res = sm_submit_release_request(&req);
+        sm->request_unsent = !res.submitted;
+        if (res.submitted)
+            sm->next_step_deadline_ms = now_ms + UE_SM_RELEASE_WAIT_MS;
+    } else {
+        sm->request_unsent = false;
+    }
+}
+
+void ue_sm_tick(struct ue_sm_ctx *sm, uint64_t now_ms, bool mm_registered,
+                bool nas_secured)
 {
     if (!mm_registered) {
         sm_enter_inactive(sm, UE_SM_CAUSE_MM_NOT_REGISTERED, true, true);
@@ -377,6 +405,11 @@ void ue_sm_tick(struct ue_sm_ctx *sm, uint64_t now_ms, bool mm_registered)
         sm_start_establish_procedure(sm);
     }
 
+    /* A request held for want of a NAS security context leaves on the first
+     * tick with one active. */
+    if (sm->request_unsent && nas_secured)
+        sm_send_unsent_request(sm, now_ms);
+
     /*
      * T3580: retransmit the PDU Session Establishment Request on timeout,
      * reusing the same PSI/PTI (UERANSIM newTransactionTimer(3580)). After
@@ -392,7 +425,8 @@ void ue_sm_tick(struct ue_sm_ctx *sm, uint64_t now_ms, bool mm_registered)
                 sm->est_retx_count++;
                 sm->next_step_deadline_ms = now_ms + UE_SM_T3580_MS;
                 if (sm_build_establish_request(sm, &req) == 0)
-                    (void)sm_submit_establish_request(&req);
+                    sm->request_unsent =
+                        !sm_submit_establish_request(&req).submitted;
             } else {
                 sm_enter_inactive(sm, UE_SM_CAUSE_ESTABLISH_REJECTED, true, true);
                 sm->est_retx_count = 0;

@@ -8,9 +8,9 @@
  * security context is active), wraps it in an RRC ULInformationTransfer and
  * sends it to the gNB via ue_ran_transport. Submits return {submitted=true}
  * as a placeholder; the real accept/reject arrives asynchronously via a
- * downlink NAS PDU handled in ue_engine. A session request refused at the
- * UL NAS COUNT's wrap returns {submitted=false, reject_cause NONE}: not
- * sent, and nothing answered it.
+ * downlink NAS PDU handled in ue_engine. A session request with no active
+ * 5G NAS security context, or refused at the UL NAS COUNT's wrap, returns
+ * {submitted=false, reject_cause NONE}: held, not sent, nothing answered it.
  */
 
 #include <stdbool.h>

@@ -2159,7 +2159,8 @@ static int engine_real_tick(struct ue_context *ctx, uint64_t now_ms)
             ctx->waiting_core_response = false;
         engine_apply_mm_actions(ctx, actions, now_ms);
     }
-    ue_sm_tick(&ctx->sm, now_ms, ctx->mm.state == UE_MM_REGISTERED_HOME);
+    ue_sm_tick(&ctx->sm, now_ms, ctx->mm.state == UE_MM_REGISTERED_HOME,
+               ctx->nas_sec.active);
 
     /*
      * 3. Drain received RRC PDUs → RRC unwrap → NAS decode → inject into MM/SM.
@@ -2623,6 +2624,7 @@ void ue_engine_progress_mark(const struct ue_engine *engine,
     out->ims_pdu_active = ctx->ims_pdu_active;
     out->has_session = ctx->up.has_session;
     out->nas_count_wrap_pending = ctx->nas_count_wrap_pending;
+    out->nas_sec_active = ctx->nas_sec.active;
     out->ran_serving_epoch = atomic_load(&ctx->ran.serving_epoch);
 }
 

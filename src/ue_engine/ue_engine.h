@@ -42,6 +42,7 @@ struct ue_engine_progress {
     bool ims_pdu_requested, ims_pdu_establishing, ims_pdu_active;
     bool has_session;
     bool nas_count_wrap_pending;
+    bool nas_sec_active;     /* a held 5GSM request leaves once it is set */
     uint32_t ran_serving_epoch;
 };
 void ue_engine_progress_mark(const struct ue_engine *engine,

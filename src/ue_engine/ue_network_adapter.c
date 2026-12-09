@@ -133,6 +133,20 @@ struct ue_mm_registration_result ue_network_mm_submit_registration(
     return result;
 }
 
+/*
+ * A 5GSM message leaves only protected, with an active 5G NAS security
+ * context: before secure exchange the AMF processes no UL NAS TRANSPORT
+ * (TS 24.501 §4.4.4.3, 24501.txt:1113-1120). Without one the request is
+ * held (not submitted): SM sends it once a context is active.
+ */
+static bool sm_signalling_held(void)
+{
+    if (g_nas_sec && g_nas_sec->active)
+        return false;
+    LOG_DBG(NAS, "5GSM request held: no active 5G NAS security context");
+    return true;
+}
+
 struct ue_sm_pdu_session_est_result ue_network_sm_submit_establish(
     const struct ue_sm_pdu_session_est_request *req)
 {
@@ -158,7 +172,8 @@ struct ue_sm_pdu_session_est_result ue_network_sm_submit_establish(
         req->dnn,
         req->s_nssai_sst);
 
-    result.submitted = !(nas_len > 0 && send_nas_in_rrc(nas_buf, nas_len) == -2);
+    result.submitted = !sm_signalling_held() &&
+                       !(nas_len > 0 && send_nas_in_rrc(nas_buf, nas_len) == -2);
     result.selected_psi = psi;
     return result;
 }
@@ -179,6 +194,7 @@ struct ue_sm_pdu_session_rel_result ue_network_sm_submit_release(
     nas_len = ue_nas_encode_pdu_session_release_request(
         nas_buf, sizeof(nas_buf), psi, req->pti ? req->pti : 1);
 
-    result.submitted = !(nas_len > 0 && send_nas_in_rrc(nas_buf, nas_len) == -2);
+    result.submitted = !sm_signalling_held() &&
+                       !(nas_len > 0 && send_nas_in_rrc(nas_buf, nas_len) == -2);
     return result;
 }

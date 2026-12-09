@@ -28,6 +28,11 @@ struct ue_sm_ctx {
     uint8_t s_nssai_sst;
     uint64_t next_step_deadline_ms;
     uint8_t est_retx_count;  /* T3580 establishment retransmission counter */
+    /* The running procedure's request has not left: there was no active 5G
+     * NAS security context to protect it (or its UL COUNT was at the wrap).
+     * It leaves once one is active (ue_sm_tick's nas_secured), under the
+     * procedure's own timer (T3580, or the release wait). */
+    bool request_unsent;
 };
 
 void ue_sm_init(struct ue_sm_ctx *sm, const char *default_dnn);
@@ -43,6 +48,10 @@ void ue_sm_on_pdu_session_released(struct ue_sm_ctx *sm);
 /* The PDU session is released locally, with no 5GSM signalling (the UE is
  * de-registered): SM is INACTIVE, whatever procedure ran. */
 void ue_sm_on_local_release(struct ue_sm_ctx *sm);
-void ue_sm_tick(struct ue_sm_ctx *sm, uint64_t now_ms, bool mm_registered);
+/* nas_secured: a 5G NAS security context is active, so a 5GSM message can
+ * leave protected. Without one no 5GSM message is sent: a procedure started
+ * waits, and its request leaves on the first tick with one. */
+void ue_sm_tick(struct ue_sm_ctx *sm, uint64_t now_ms, bool mm_registered,
+                bool nas_secured);
 
 #endif

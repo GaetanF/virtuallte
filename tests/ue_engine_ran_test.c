@@ -1031,21 +1031,91 @@ static void test_overflow_session_request_not_sent(void)
     assert(!r.e.ctx.nas_sec.active && r.e.ctx.nas_sec.ngksi == 7);
     assert(ue_nas_count_value(&r.e.ctx.nas_sec.ul_count) == UE_NAS_COUNT_MAX);
 
-    /* SM's own request: whatever leaves is not protected (SHT 0), so the
-     * COUNT is never reused, and the engine settles. */
+    /* SM's own request after the wrap: no active 5G NAS security context,
+     * so no 5GSM message leaves at all (24501.txt:1113-1120: the AMF
+     * processes none before secure exchange). The procedure waits under
+     * T3580; no uplink leaves while the context is missing, through every
+     * retransmission, and the engine settles. */
     before = r.ul_nas;
     assert(ue_engine_request_connect(&r.e, "internet") == 0);
     (void)rig_pump(&r, 500, NULL);
     assert(rig_settle(&r));
-    printf("  SM request after the wrap: uplinks %d -> %d last sht=0x%02x "
-           "sm state=%d\n", before, r.ul_nas,
-           r.ul_nas > before ? r.last_ul_nas[1] : 0, (int)r.e.ctx.sm.state);
-    assert(r.ul_nas == before || r.last_ul_nas[1] == 0x00);
+    printf("  SM request after the wrap: uplinks %d -> %d sm state=%d\n",
+           before, r.ul_nas, (int)r.e.ctx.sm.state);
+    assert(r.ul_nas == before);
+    assert(r.e.ctx.sm.state == UE_SM_ESTABLISHING);
+    (void)rig_run_until(&r, 70000, 1000, NULL);
+    assert(rig_settle(&r));
+    printf("  70 s later: uplinks %d -> %d sm state=%d retx=%u\n", before,
+           r.ul_nas, (int)r.e.ctx.sm.state, (unsigned)r.e.ctx.sm.est_retx_count);
+    assert(r.ul_nas == before);
     assert(ue_nas_count_value(&r.e.ctx.nas_sec.ul_count) == UE_NAS_COUNT_MAX);
+
+    /* A context becomes active again (here set by the test, as a security
+     * mode control would): the waiting request leaves at once, protected,
+     * at the context's next UL COUNT. UL NAS TRANSPORT (§8.2.10): 7e 00
+     * 67, payload container type 1 (N1 SM information, §9.11.3.40). */
+    r.e.ctx.nas_sec.active = true;
+    r.e.ctx.nas_sec.ngksi = 0;
+    r.e.ctx.nas_sec.ul_count.overflow = 0;
+    r.e.ctx.nas_sec.ul_count.sqn = (uint8_t)(s.ul_count_seen + 1);
+    before = r.ul_nas;
+    (void)rig_settle(&r);
+    assert(rig_wait_ul(&r, before, 3000));
+    {
+        uint8_t plain[256];
+        int n = rig_unprotect_ul(&r, &s, plain, sizeof(plain));
+
+        printf("  context active: uplink n=%d sht=0x%02x type=0x%02x\n", n,
+               r.last_ul_nas[1], n >= 3 ? plain[2] : 0);
+        assert(r.last_ul_nas[1] != 0x00);
+        assert(n >= 4 && plain[0] == 0x7e && plain[2] == 0x67 &&
+               (plain[3] & 0x0f) == 0x01);
+    }
+    assert(rig_settle(&r));
 
     (void)ue_engine_set_radio(&r.e, false);
     rig_deinit(&r);
     printf("  session request at the UL COUNT wrap not sent ok\n");
+}
+
+/*
+ * SM's own establishment refused at the UL COUNT's wrap (the host asks to
+ * connect, UL COUNT 0xffffff): nothing leaves, N1 is released locally and
+ * the ngKSI deleted at the end of that tick, and the request waits under
+ * T3580 with no context: one establishment attempt, no uplink, and the
+ * engine settles rather than starting the procedure again on every tick.
+ */
+static void test_overflow_own_request_waits(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint32_t attempts;
+    int before;
+
+    rig_init(&r, "208010123456789");
+    assert(rig_register(&r, &s));
+    r.e.ctx.nas_sec.ul_count.overflow = 0xffff;
+    r.e.ctx.nas_sec.ul_count.sqn = 0xff;
+    attempts = r.e.ctx.sm.establishment_attempt_id;
+    before = r.ul_nas;
+    assert(ue_engine_request_connect(&r.e, "internet") == 0);
+    (void)rig_pump(&r, 500, NULL);
+    assert(rig_settle(&r));
+    printf("  own request at the wrap: uplinks %d -> %d attempts %u -> %u "
+           "rrc_state=%d ngksi=%u sm state=%d\n", before, r.ul_nas,
+           (unsigned)attempts, (unsigned)r.e.ctx.sm.establishment_attempt_id,
+           (int)r.e.ctx.rrc_state, (unsigned)r.e.ctx.nas_sec.ngksi,
+           (int)r.e.ctx.sm.state);
+    assert(r.ul_nas == before);
+    assert(r.e.ctx.rrc_state == UE_RRC_IDLE && r.e.ctx.nas_sec.ngksi == 7);
+    assert(r.e.ctx.sm.establishment_attempt_id == attempts + 1);
+    assert(r.e.ctx.sm.state == UE_SM_ESTABLISHING);
+    assert(r.settle_capped == 0);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  own session request at the UL COUNT wrap waits ok\n");
 }
 
 static int g_overflow_setups_wanted;
@@ -5206,6 +5276,7 @@ int main(void)
     test_replayed_dl_ignored();
     test_overflow_releases_and_deletes_ngksi();
     test_overflow_session_request_not_sent();
+    test_overflow_own_request_waits();
     test_plain_dl_after_security_discarded();
     test_core_silent_mode();
     test_t3510_core_silent();
