@@ -50,7 +50,9 @@
  *   - #22 with T3346 (§5.5.1.2.5, §5.5.1.3.5): with no RRCRelease, T3540
  *     releases N1 locally 10 s after the Reject, and T3346's expiry starts
  *     the registration again; the Reject's T3346 value is used only when
- *     it arrived integrity protected, else the default range.
+ *     it arrived integrity protected, else the default range; RRCRelease
+ *     stops T3540; T3346 runs on through radio off. An initial #9 with no
+ *     RRCRelease (abnormal, counted) is released by T3540 and retried.
  */
 #define LOOPBACK_GNB_ENGINE_RIG
 #include "loopback_gnb.h"
@@ -2404,6 +2406,11 @@ static bool t3346_running(struct engine_rig *r)
     return ue_nas_timer_running(&r->e.ctx.mm.timers.t3346);
 }
 
+static bool rrc_idle(struct engine_rig *r)
+{
+    return r->e.ctx.rrc_state == UE_RRC_IDLE;
+}
+
 static bool n1_released(struct engine_rig *r)
 {
     return r->e.ctx.rrc_state == UE_RRC_IDLE && !r->e.ctx.n1_connected;
@@ -2487,11 +2494,127 @@ static void test_reject22_without_release_t3540_then_t3346(void)
            "ok\n");
 }
 
+/* The answer to the RRCSetupComplete: a plain Registration Reject #9
+ * (7e 00 44 09, §8.2.9), with no RRCRelease after it. */
+static void send_reject9(struct engine_rig *r)
+{
+    static const uint8_t rej9[] = { 0x7e, 0x00, 0x44, 0x09 };
+
+    if (!r->answer_setup)
+        return;
+    rig_send_dl_nas(r, rej9, sizeof(rej9));
+}
+
+static bool t3540_running(struct engine_rig *r)
+{
+    return ue_nas_timer_running(&r->e.ctx.mm.timers.t3540);
+}
+
+static bool second_reject9_counted(struct engine_rig *r)
+{
+    return r->e.ctx.mm.attempt_counter == rejects_wanted &&
+           r->reg_requests == 2 && t3540_running(r);
+}
+
+/*
+ * An initial registration rejected #9, and the network never releases the
+ * connection. #9 is not a cause of §5.5.1.2.5 for an initial registration,
+ * so it is the abnormal case d (24501.txt:7786): counter 1, T3511. T3540
+ * starts all the same (§5.3.1.3 c, 24501.txt:3612). 10 s later both
+ * expire: N1 is released locally (3658) and the retry leaves on a fresh
+ * RRC setup, its Reject (#9 again) counting attempt 2.
+ */
+static void test_initial_reject9_without_release_t3540_then_retry(void)
+{
+    static struct engine_rig r;
+    uint64_t t3540;
+
+    rig_init(&r, "208010123456789");
+    r.answer_hb = true;
+    r.answer_setup = true;
+    r.on_setup_complete = send_reject9;
+    assert(ue_engine_set_radio(&r.e, true) == 0);
+    assert(rig_pump(&r, 5000, t3540_running));
+    t3540 = r.e.ctx.mm.timers.t3540.expires_ms;
+    printf("  initial reject #9, no release: rrc=%d n1=%d counter=%u "
+           "t3511=%llu t3540=%llu\n", (int)r.e.ctx.rrc_state,
+           (int)r.e.ctx.n1_connected, (unsigned)r.e.ctx.mm.attempt_counter,
+           (unsigned long long)r.e.ctx.mm.timers.t3511.expires_ms,
+           (unsigned long long)t3540);
+    assert(r.e.ctx.rrc_state == UE_RRC_CONNECTED && r.e.ctx.n1_connected);
+    assert(r.e.ctx.mm.attempt_counter == 1);
+    assert(r.e.ctx.mm.substate == UE_MM_SUB_ATTEMPTING_REGISTRATION);
+    assert(ue_nas_timer_running(&r.e.ctx.mm.timers.t3511));
+
+    /* The retry is rejected #9 too: attempt 2. Its RRCSetupRequest needs
+     * RRC idle, which only the local release gave. */
+    rejects_wanted = 2;
+    assert(rig_run_until(&r, 11000, 100, second_reject9_counted));
+    printf("  T3540 and T3511 expiry: now=%llu setup_requests=%d "
+           "reg_requests=%d counter=%u rrc=%d n1=%d\n",
+           (unsigned long long)rig_now(&r), r.setup_requests, r.reg_requests,
+           (unsigned)r.e.ctx.mm.attempt_counter, (int)r.e.ctx.rrc_state,
+           (int)r.e.ctx.n1_connected);
+    assert(rig_now(&r) >= t3540);
+    assert(r.setup_requests == 2 && r.reg_requests == 2);
+    assert(r.e.ctx.mm.attempt_counter == 2);
+    assert(ue_nas_timer_running(&r.e.ctx.mm.timers.t3540));
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  an initial reject #9 with no release: T3540 releases N1, the "
+           "counter retries ok\n");
+}
+
+/*
+ * T3346 runs on with the radio off (24501.txt:4109): the engine, off, has
+ * no deadline and is never woken for it. Radio on after T3346 has passed:
+ * the first tick finds it expired and the registration leaves.
+ */
+static void test_t3346_through_radio_off(void)
+{
+    static struct engine_rig r;
+    uint64_t t3346;
+
+    ue_mm_test_set_random(rig_random_zero);
+    rig_init(&r, "208010123456789");
+    r.answer_hb = true;
+    r.answer_setup = true;
+    r.on_setup_complete = send_reject22_t3346;
+    assert(ue_engine_set_radio(&r.e, true) == 0);
+    assert(rig_pump(&r, 5000, t3346_running));
+    t3346 = r.e.ctx.mm.timers.t3346.expires_ms;
+    r.on_setup_complete = NULL;
+
+    assert(ue_engine_set_radio(&r.e, false) == 0);
+    assert(r.e.ctx.mm.timers.t3346.expires_ms == t3346);
+    assert(!ue_nas_timer_running(&r.e.ctx.mm.timers.t3540));
+    assert(ue_engine_next_deadline(&r.e) == UINT64_MAX);
+    r.deadline_ticks = 0;
+    (void)rig_run_until(&r, t3346 - rig_now(&r) + 1000, 10000, NULL);
+    assert(r.deadline_ticks == 0);
+
+    assert(ue_engine_set_radio(&r.e, true) == 0);
+    setups_wanted = r.setup_completes + 1;
+    assert(rig_pump(&r, 5000, setups_reached));
+    printf("  radio on after T3346: setup_requests=%d reg_requests=%d "
+           "t3346=%d\n", r.setup_requests, r.reg_requests,
+           (int)ue_nas_timer_running(&r.e.ctx.mm.timers.t3346));
+    assert(r.reg_requests == 2);
+    assert(!ue_nas_timer_running(&r.e.ctx.mm.timers.t3346));
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    ue_mm_test_set_random(NULL);
+    printf("  T3346 runs on through radio off ok\n");
+}
+
 /*
  * A registered UE (NIA2) whose mobility update is rejected #22 with T3346
  * 60 s. Integrity protected as it arrived, the Reject's value is used
  * (24501.txt:8933); the same Reject plain, though a security context is
- * current, takes the default range (8934; the draw fixed at 900 s).
+ * current, takes the default range (8934; the draw fixed at 900 s). The
+ * RRCRelease that follows stops T3540 (3592) and leaves T3346 running.
  */
 static void run_update_reject22(bool protect)
 {
@@ -2532,6 +2655,11 @@ static void run_update_reject22(bool protect)
     assert(r.e.ctx.mm.attempt_counter == 0);
     assert(ue_nas_timer_running(&r.e.ctx.mm.timers.t3540));
 
+    rig_send_rrc_release(&r);
+    assert(rig_pump(&r, 3000, rrc_idle));
+    assert(!ue_nas_timer_running(&r.e.ctx.mm.timers.t3540));
+    assert(r.e.ctx.mm.timers.t3346.expires_ms == t3346);
+
     (void)ue_engine_set_radio(&r.e, false);
     rig_deinit(&r);
     ue_mm_test_set_random(NULL);
@@ -2543,11 +2671,6 @@ static void test_reject22_integrity_as_received(void)
     run_update_reject22(false);
     printf("  T3346 from the IE only when the Reject was integrity "
            "protected ok\n");
-}
-
-static bool rrc_idle(struct engine_rig *r)
-{
-    return r->e.ctx.rrc_state == UE_RRC_IDLE;
 }
 
 static int setup_requests_before;
@@ -2766,6 +2889,8 @@ int main(void)
     test_t3512_survives_late_rrc_setup();
     test_reject22_without_release_t3540_then_t3346();
     test_reject22_integrity_as_received();
+    test_initial_reject9_without_release_t3540_then_retry();
+    test_t3346_through_radio_off();
     printf("ue_engine_ran_test: all passed\n");
     return 0;
 }
