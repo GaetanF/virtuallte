@@ -84,10 +84,13 @@ struct ue_context {
     bool rrc_setup_unanswered;
     uint8_t rrc_setup_tx_id;
     /* Secure exchange of NAS messages is established on this N1 connection
-     * (TS 24.501 §4.4.2.5): a Security Mode Command was accepted on it, or
-     * a downlink message passed the integrity check of the current 5G NAS
-     * security context (24501.txt:1025). It ends with the connection. */
-    bool n1_secure_exchange;
+     * (TS 24.501 §4.4.2.5): set by the first downlink on it that passed an
+     * integrity check (a Security Mode Command accepted, or a message
+     * verified with the current 5G NAS security context); cleared when the
+     * connection is released, locally or by the network, and at radio off.
+     * From then on the UE processes no downlink that did not pass the
+     * integrity check (§4.4.4.2, 24501.txt:1111). */
+    bool secure_exchange_established;
     /*
      * Authentication is under way on this N1 connection: an Authentication
      * Request arrived at auth_challenge_ms and no Security Mode Command,

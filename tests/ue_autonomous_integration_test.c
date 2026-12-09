@@ -413,7 +413,9 @@ static void loopback_handle(struct loopback *lb, const uint8_t *wire,
          * to send an Identity Request to a Registration Request with an unknown
          * 5G-GUTI (source v2.8.0-596, to be checked against the source; not
          * verified against the lab). Both answers are plain: this core has
-         * no security context any more.
+         * no security context any more. They come on the connection where
+         * secure exchange was established, so the UE discards them
+         * (TS 24.501 §4.4.4.2, 24501.txt:1111).
          */
         uint8_t dl[8];
         int dl_len;
@@ -952,21 +954,15 @@ static bool got_reject9(const struct loopback *lb)
     return lb->rejects9 >= 1;
 }
 
-static bool reauthenticated(const struct loopback *lb)
-{
-    return lb->smc_completes >= 2;
-}
-
 /*
  * Both sessions up, then the core restarts and forgets the UE. The host's
  * disconnect makes the UE send a protected Release Request; the core answers
- * it per mode (a synthetic stimulus, see the loopback step). The UE's
- * reaction is awaited on settled (NULL: a fixed quiet window); the snapshot
- * taken at the end goes to snap.
+ * it per mode (a synthetic stimulus, see the loopback step), plain. The UE's
+ * reaction is awaited on a fixed quiet window; the snapshot taken at the
+ * end goes to snap.
  */
 static void core_restart_answer(enum loopback_unknown_guti mode,
                                 bool (*done)(const struct loopback *),
-                                bool (*settled)(const struct loopback *),
                                 struct loopback *out,
                                 struct ue_engine_snapshot *snap)
 {
@@ -985,9 +981,7 @@ static void core_restart_answer(enum loopback_unknown_guti mode,
     assert(lb->identity_requests == (mode == LB_UNKNOWN_GUTI_IDENTITY_REQ));
     assert(lb->rejects9 == (mode == LB_UNKNOWN_GUTI_REJECT9));
     /* Let the UE react; it must neither crash nor hang. */
-    if (settled)
-        assert(loopback_pump(lb, 10000, settled));
-    loopback_pump(lb, settled ? 300 : 1500, NULL);
+    loopback_pump(lb, 1500, NULL);
     assert(state_bridge_get_snapshot(snap) == 0);
     printf("  core restart (mode %d): mm_state %d sm_state %d, auths %d, smc %d\n",
            (int)mode, (int)snap->mm_state, (int)snap->sm_state, lb->auths,
@@ -997,31 +991,35 @@ static void core_restart_answer(enum loopback_unknown_guti mode,
 }
 
 /*
- * The core asks for the SUCI; the UE answers, and the re-authentication
- * uses a fresh RAND and a higher SQN, hence new keys.
+ * The core asks for the SUCI, plain, on the connection where secure
+ * exchange was established: the UE discards the request (24501.txt:1111).
+ * No Identity Response, so no new authentication; the UE stays registered.
  */
-static void test_core_restart_identity_request_counted_and_reauth_is_fresh(void)
+static void test_core_restart_plain_identity_request_discarded(void)
 {
     struct loopback lb;
     struct ue_engine_snapshot snap;
 
     core_restart_answer(LB_UNKNOWN_GUTI_IDENTITY_REQ, got_identity_request,
-                        reauthenticated, &lb, &snap);
+                        &lb, &snap);
     assert(lb.identity_requests == 1);
-    assert(lb.auths == 2);
-    assert(memcmp(lb.rand_first, lb.rand_last, sizeof(lb.rand_first)) != 0);
-    assert(lb.smc_completes == 2);
+    assert(!lb.suci_identity);
+    assert(lb.auths == 1);
+    assert(lb.smc_completes == 1);
     assert(snap.mm_state == UE_MM_REGISTERED_HOME);
 }
 
-static void test_core_restart_mode_rejects_9(void)
+/* The same with a plain Registration Reject #9: discarded, the UE stays
+ * registered. */
+static void test_core_restart_plain_reject9_discarded(void)
 {
     struct loopback lb;
     struct ue_engine_snapshot snap;
 
-    core_restart_answer(LB_UNKNOWN_GUTI_REJECT9, got_reject9, NULL, &lb,
-                        &snap);
+    core_restart_answer(LB_UNKNOWN_GUTI_REJECT9, got_reject9, &lb, &snap);
     assert(lb.rejects9 == 1);
+    assert(lb.auths == 1);
+    assert(snap.mm_state == UE_MM_REGISTERED_HOME);
 }
 
 static bool ue_reacted_to_restart(const struct loopback *lb)
@@ -1205,8 +1203,8 @@ int main(void)
     run_scenario(false, 2);
     run_scenario(false, 3);
     run_scenario(false, 4);
-    test_core_restart_identity_request_counted_and_reauth_is_fresh();
-    test_core_restart_mode_rejects_9();
+    test_core_restart_plain_identity_request_discarded();
+    test_core_restart_plain_reject9_discarded();
     test_dropped_registration_request_is_counted();
     repro_gnb_fast_restart();
     repro_ul_nas_unanswered_after_gnb_restart();

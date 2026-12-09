@@ -694,6 +694,23 @@ static void test_encode_dereg_accept(void)
 }
 
 /*
+ * IDENTITY REQUEST, table 8.2.21.1.1: 7e 00 5b, then the 5GS identity type
+ * (§9.11.3.3) in bits 3-1 under a spare half octet: 011 IMEI.
+ */
+static void test_decode_identity_type(void)
+{
+    static const uint8_t idreq_imei[] = { 0x7e, 0x00, 0x5b, 0xf3 };
+    static const uint8_t idreq_short[] = { 0x7e, 0x00, 0x5b };
+    struct ue_nas_event ev;
+
+    assert(ue_nas_decode_event(idreq_imei, sizeof(idreq_imei), &ev) == 0);
+    assert(ev.type == UE_NAS_EVENT_IDENTITY_REQUEST);
+    assert(ev.has_identity_type && ev.identity_type == 3);
+    assert(ue_nas_decode_event(idreq_short, sizeof(idreq_short), &ev) == 0);
+    assert(ev.type == UE_NAS_EVENT_IDENTITY_REQUEST && !ev.has_identity_type);
+}
+
+/*
  * IEs unknown in the Registration Accept (table 8.2.7.1.1). TS 24.007
  * V19.4.0 §11.2.5: "A type 4 IE is encoded as 'comprehension required'
  * if bits 5, 6, 7 and 8 of its IEI are set to zero. A type 6 IE is encoded as
@@ -771,5 +788,6 @@ int main(void)
     test_decode_auth_reject_and_mm_status();
     test_encode_dereg_accept();
     test_accept_comprehension_required_ie();
+    test_decode_identity_type();
     return 0;
 }

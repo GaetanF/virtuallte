@@ -318,7 +318,7 @@ static void engine_reset_rrc_tracking(struct ue_context *ctx)
     ctx->waiting_core_response = false;
     ctx->no_dl_warned = false;
     ctx->n1_connected = false;
-    ctx->n1_secure_exchange = false;
+    ctx->secure_exchange_established = false;
     ctx->auth_challenge_open = false;
     ctx->rrc_setup_unanswered = false;
 }
@@ -520,21 +520,74 @@ static void engine_store_forbidden(struct ue_context *ctx, uint8_t cause,
 }
 
 /*
- * Once secure exchange of NAS messages is established on the N1
- * connection, "If any NAS signalling message is received as not integrity
- * protected even though the secure exchange of NAS messages has been
- * established by the network, then the NAS shall discard this message"
- * (24501.txt:1111). True when the message is discarded.
+ * §4.4.4.2 (24501.txt:1101-1108): the messages the UE processes without
+ * integrity protection before the network has established secure exchange
+ * of NAS messages on the N1 connection: a) IDENTITY REQUEST for the SUCI,
+ * b) AUTHENTICATION REQUEST, c) AUTHENTICATION RESULT, d) AUTHENTICATION
+ * REJECT, e) REGISTRATION REJECT unless #76, #78, #81 or #82, f)
+ * DEREGISTRATION ACCEPT for non switch off, g) SERVICE REJECT unless #76
+ * or #78. The UE decodes none of c), f) and g) yet: they come as no event
+ * and are not processed at all.
  */
-static bool engine_plain_message_discarded(const struct ue_context *ctx,
-                                           bool integrity_ok,
-                                           const char *what)
+static bool nas_plain_allowed_before_secure_exchange(const struct ue_nas_event *ev)
 {
-    if (integrity_ok || !ctx->n1_secure_exchange)
+    switch (ev->type) {
+    case UE_NAS_EVENT_IDENTITY_REQUEST:
+        return ev->has_identity_type &&
+               ev->identity_type == NAS_5GS_IDENTITY_TYPE_SUCI;
+    case UE_NAS_EVENT_AUTHENTICATION_REQUEST:
+    case UE_NAS_EVENT_AUTHENTICATION_REJECT:
+        return true;
+    case UE_NAS_EVENT_REGISTRATION_REJECT:
+        return !ue_mm_reject_discarded(ev->mm_cause, false);
+    default:
         return false;
-    LOG_WRN(NAS, "%s not integrity protected after secure exchange was "
-            "established: discarded", what);
-    return true;
+    }
+}
+
+/*
+ * Whether the UE processes a downlink NAS message (§4.4.4.2). One that
+ * passed the integrity check of the current 5G NAS security context:
+ * always. A Security Mode Command integrity protected with a new 5G NAS
+ * security context (SHT 3): its own integrity check decides, in the
+ * security mode control procedure (24501.txt:1111, "specified in clause
+ * 5.4.2.5"). Any other one did not pass an integrity check: before secure
+ * exchange is established on the N1 connection, only the messages of
+ * nas_plain_allowed_before_secure_exchange; after it, none (1111: "the NAS
+ * shall discard this message"). A message not processed is discarded,
+ * whatever its type: nothing of it reaches 5GMM or 5GSM, nothing answers
+ * it, no timer moves.
+ */
+static bool engine_dl_processed(const struct ue_context *ctx,
+                                const struct ue_nas_event *ev,
+                                bool integrity_ok, uint8_t sht)
+{
+    if (integrity_ok)
+        return true;
+    if (ev->type == UE_NAS_EVENT_SECURITY_MODE_COMMAND &&
+        sht == NAS_SHT_INTEGRITY_PROTECTED_NEW_CTX)
+        return true;
+    if (ctx->secure_exchange_established) {
+        LOG_WRN(NAS, "DL NAS message 0x%02x not integrity checked after "
+                "secure exchange was established: discarded",
+                (unsigned)ev->raw_msg_type);
+        return false;
+    }
+    if (nas_plain_allowed_before_secure_exchange(ev))
+        return true;
+    LOG_WRN(NAS, "DL NAS message 0x%02x not integrity checked, not one the "
+            "UE processes before secure exchange: discarded",
+            (unsigned)ev->raw_msg_type);
+    return false;
+}
+
+/* The first downlink that passed the integrity check on the N1 connection
+ * establishes secure exchange of NAS messages on it (§4.4.2.5); the
+ * release of the connection ends it. */
+static void engine_secure_exchange_on_verified_dl(struct ue_context *ctx)
+{
+    if (ctx->n1_connected)
+        ctx->secure_exchange_established = true;
 }
 
 static void engine_clear_sm_runtime(struct ue_context *ctx)
@@ -775,10 +828,13 @@ static int decode_and_process_nas(struct ue_context *ctx,
     /* This message passed the integrity check of the current 5G NAS
      * security context: its MAC verified, so not under NIA0. */
     bool integrity_ok = false;
+    uint8_t sht = NAS_SHT_NOT_PROTECTED;
 
+    /* The security header kept is this message's: none for a plain one. */
+    ctx->dl_sec_hdr_valid = false;
     if (nas_len >= 2 && nas_pdu[0] == NAS_EPD_5GMM &&
         nas_pdu[1] != NAS_SHT_NOT_PROTECTED) {
-        uint8_t sht = nas_pdu[1];
+        sht = nas_pdu[1];
         LOG_DBG(NAS, "NAS protected DL received: len=%zu security_header_type=0x%02x",
                 nas_len, sht);
 
@@ -853,10 +909,10 @@ static int decode_and_process_nas(struct ue_context *ctx,
     if (ue_nas_decode_event(plain, plain_len, &event) < 0)
         return -1;
 
-    /* A message verified with the current 5G NAS security context: secure
-     * exchange is established on this connection (24501.txt:1025). */
-    if (integrity_ok && ctx->n1_connected)
-        ctx->n1_secure_exchange = true;
+    if (!engine_dl_processed(ctx, &event, integrity_ok, sht))
+        return 0;
+    if (integrity_ok)
+        engine_secure_exchange_on_verified_dl(ctx);
     LOG_TRC(NAS, "NAS PDU decoded, security %s", ctx->nas_sec.active ? "active" : "inactive");
     LOG_DBG(NAS, "NAS event decoded: type=%d epd=0x%02x msg=0x%02x len=%zu",
             event.type, event.raw_epd, event.raw_msg_type, plain_len);
@@ -1029,20 +1085,11 @@ static void engine_process_nas_event(struct ue_context *ctx,
         struct ue_mm_env mm_env = engine_mm_env(ctx);
         unsigned actions;
 
+        /* A plain one reaches here only before secure exchange
+         * (engine_dl_processed), and not with #76, #78, #81 or #82: MM
+         * handles it as §5.3.20.2 says. */
         LOG_WRN(MM, "Registration Reject cause=%u%s", event->mm_cause,
                 integrity_ok ? " (integrity protected)" : "");
-        /* Discarded, it is not the answer: the request still waits for
-         * one under T3510. A plain Reject once secure exchange is
-         * established never reaches MM; before, MM handles it as
-         * §5.3.20.2 says. */
-        if (engine_plain_message_discarded(ctx, integrity_ok,
-                                           "Registration Reject"))
-            break;
-        if (ue_mm_reject_discarded(event->mm_cause, integrity_ok)) {
-            LOG_WRN(MM, "Registration Reject cause=%u not integrity "
-                    "protected: discarded", event->mm_cause);
-            break;
-        }
         if (ctx->mm.procedure == UE_MM_PROC_REGISTRATION &&
             ctx->mm.proc_step == UE_MM_STEP_WAIT_REGISTRATION_RESPONSE) {
             uint8_t cause = event->mm_cause;
@@ -1393,7 +1440,10 @@ static void engine_process_nas_event(struct ue_context *ctx,
         if (event->has_ngksi)
             ngksi = event->ngksi;
 
-        if (ctx->dl_sec_hdr_valid && ctx->dl_sec_hdr_sht == NAS_SHT_INTEGRITY_PROTECTED_NEW_CTX &&
+        /* The same command again on this connection (its Complete lost):
+         * answered again, as the first was. */
+        if (ctx->secure_exchange_established &&
+            ctx->dl_sec_hdr_valid && ctx->dl_sec_hdr_sht == NAS_SHT_INTEGRITY_PROTECTED_NEW_CTX &&
             ctx->smc_last_valid &&
             ctx->smc_last_mac == ctx->dl_sec_hdr_mac &&
             ctx->smc_last_sqn == ctx->dl_sec_hdr_sqn &&
@@ -1466,9 +1516,9 @@ static void engine_process_nas_event(struct ue_context *ctx,
             LOG_WRN(NAS, "Security Mode Command MAC validation failed with new context, not sending SMC Complete");
             break;
         }
-        /* The context is taken into use: secure exchange is established on
-         * this N1 connection (§4.4.2.5). */
-        ctx->n1_secure_exchange = true;
+        /* The command passed its integrity check: the first verified
+         * downlink on this connection, if no other came before. */
+        engine_secure_exchange_on_verified_dl(ctx);
 
         if (ctx->dl_sec_hdr_valid && ctx->dl_sec_hdr_sht == NAS_SHT_INTEGRITY_PROTECTED_NEW_CTX) {
             ctx->smc_last_valid = true;
@@ -1548,7 +1598,8 @@ static void engine_process_nas_event(struct ue_context *ctx,
          * Network-initiated de-registration (§5.5.2.3). Not one of the
          * messages §4.4.4.2 lets the UE process without integrity
          * protection (24501.txt:1100-1108), before or after secure exchange
-         * (1111): one that did not pass the integrity check is discarded.
+         * (1111): only one that passed the integrity check reaches here
+         * (engine_dl_processed).
          */
         struct ue_mm_nw_dereg d = {
             .reregistration_required = event->dereg_reregistration_required,
@@ -1564,11 +1615,6 @@ static void engine_process_nas_event(struct ue_context *ctx,
         LOG_INF(MM, "Deregistration Request received: re-registration %s, "
                 "access type %u", d.reregistration_required ?
                 "required" : "not required", (unsigned)event->dereg_access);
-        if (!integrity_ok) {
-            LOG_WRN(NAS, "Deregistration Request not integrity protected: "
-                    "discarded");
-            break;
-        }
         /* Access type 10, non-3GPP access only: the UE is registered over
          * 3GPP access only; it answers and keeps its state. */
         if (event->dereg_access != 2) {
@@ -1595,18 +1641,15 @@ static void engine_process_nas_event(struct ue_context *ctx,
         /*
          * §5.4.1.3.5. Integrity checked: item 1. Not integrity protected:
          * §4.4.4.2 d processes it only before secure exchange is
-         * established (24501.txt:1104, 1111), and item 2 only while
-         * authentication is under way (T3516 or T3520 running); outside
-         * both items it is discarded.
+         * established (24501.txt:1104, 1111; engine_dl_processed), and
+         * item 2 only while authentication is under way (T3516 or T3520
+         * running); outside both items it is discarded.
          */
         bool under_way = ctx->auth_challenge_open &&
                          now_ms - ctx->auth_challenge_ms < ENGINE_T3516_MS;
 
         LOG_WRN(MM, "Authentication Reject received%s",
                 integrity_ok ? " (integrity protected)" : "");
-        if (engine_plain_message_discarded(ctx, integrity_ok,
-                                           "Authentication Reject"))
-            break;
         if (!integrity_ok && !under_way) {
             LOG_WRN(NAS, "Authentication Reject not integrity protected "
                     "with no authentication under way: discarded");

@@ -503,7 +503,13 @@ static int decode_mm_message(const uint8_t *pdu, size_t len,
         return 0;
 
     case NAS_MSG_IDENTITY_REQUEST:
+        /* Table 8.2.21.1.1: the 5GS identity type (§9.11.3.3) in bits 3-1
+         * of octet 4, a spare half octet above. */
         event->type = UE_NAS_EVENT_IDENTITY_REQUEST;
+        if (len >= 4) {
+            event->has_identity_type = true;
+            event->identity_type = pdu[3] & 0x07;
+        }
         return 0;
 
     case NAS_MSG_DEREGISTRATION_REQUEST_NW:

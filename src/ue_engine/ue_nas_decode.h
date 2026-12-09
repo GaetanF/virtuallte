@@ -67,6 +67,9 @@
 /* 5GMM cause values (TS 24.501 §9.11.3.2) */
 #define NAS_5GMM_CAUSE_INVALID_MANDATORY_INFO 0x60  /* 96 */
 
+/* 5GS identity type, type of identity (§9.11.3.3): SUCI. */
+#define NAS_5GS_IDENTITY_TYPE_SUCI            0x01
+
 /* 5GSM Message Types */
 #define NAS_MSG_PDU_SESSION_EST_REQUEST       0xC1
 #define NAS_MSG_PDU_SESSION_EST_ACCEPT        0xC2
@@ -208,6 +211,11 @@ struct ue_nas_event {
     uint8_t ngksi;
     bool has_additional_5g_sec_info;
     uint8_t additional_5g_sec_info;
+
+    /* Identity Request: the type of identity asked for (§9.11.3.3, bits
+     * 3-1 of octet 4). */
+    bool has_identity_type;
+    uint8_t identity_type;
 
     /* Configuration Update Command: acknowledgement requested flag. */
     bool config_update_ack_requested;

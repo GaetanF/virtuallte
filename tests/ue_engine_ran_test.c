@@ -27,10 +27,9 @@
  *     verified by MAC at the next UL COUNT, a downlink at an old COUNT
  *     discarded.
  *   - reproductions of current behaviour (repro_*): a replayed protected
- *     downlink and a plain downlink after security activation are both
- *     processed; an establishment reject loop with no bound; a setup request
- *     discarded for good after a local release under the same STI; a PDU
- *     session released locally with no T3582. confirm_* pins behaviour
+ *     downlink is processed; an establishment reject loop with no bound; a
+ *     setup request discarded for good after a local release under the
+ *     same STI; a PDU session released locally with no T3582. confirm_* pins behaviour
  *     that is right (the RRC setup retry every 3000 ms).
  *   - a mobility update rejected #9 (§5.5.1.3.5) deletes the 5G-GUTI, TAI
  *     list, ngKSI and security context; once N1 is released (RRCRelease,
@@ -80,6 +79,12 @@
  *   - a Registration Accept with an unknown comprehension required IE is
  *     answered with a 5GMM STATUS #96 and not treated (§7.5.1); a 5GMM
  *     STATUS from the network changes nothing.
+ *   - integrity checking in the UE (§4.4.4.2): once a downlink passed the
+ *     integrity check on the N1 connection, a plain one (a Configuration
+ *     Update Command, a Reject #22, an Identity Request, an Accept) is
+ *     discarded unanswered, as is a downlink failing its MAC; before it,
+ *     only the listed plain messages are processed (a Reject #22 on a new
+ *     connection; not #76, not an Identity Request for the IMEI).
  */
 #define LOOPBACK_GNB_ENGINE_RIG
 #include "loopback_gnb.h"
@@ -969,43 +974,93 @@ static void repro_replayed_dl_processed(void)
 }
 
 /*
- * Reproduction, current behaviour: after security is active, a plain
- * (unprotected) Configuration Update Command is still processed.
+ * The plain downlink plain[len] sent and handled: the transport has woken
+ * the engine for it (bounded, real time) and the engine is stable.
  */
-static void repro_plain_dl_after_security_processed(void)
+static void send_plain_settle(struct engine_rig *r, const uint8_t *plain,
+                              size_t len)
+{
+    uint64_t events_before;
+
+    pthread_mutex_lock(&r->ev_lock);
+    events_before = r->events;
+    pthread_mutex_unlock(&r->ev_lock);
+    rig_send_dl_nas(r, plain, len);
+    rig_wait_dl_wake(r, events_before);
+    (void)rig_settle(r);
+}
+
+/*
+ * Nothing the UE received since the before-th uplink was answered: a
+ * protected Identity Request (table 8.2.21.1.1, 7e 00 5b 01, SUCI) sent now
+ * is answered by the very next uplink, the Identity Response (table
+ * 8.2.22.1.1, 7e 00 5c), at the next UL COUNT. Downlinks are handled in
+ * order, so an answer to an earlier one would have come first. With no
+ * security context (s NULL) the control is a plain Authentication Request
+ * (§4.4.4.2 b; nas_rig_auth_request), answered by a plain Authentication
+ * Response (table 8.2.2.1.1, 7e 00 57).
+ */
+static void assert_unanswered_since(struct engine_rig *r, struct rig_sec *s,
+                                    int before)
+{
+    uint8_t req[8], plain[128];
+    bool had = s && s->ul_seen;
+    uint32_t seen = s ? s->ul_count_seen : 0;
+    int n = nb_identity_request(req, sizeof(req), 1);
+
+    assert(n > 0);
+    if (!s) {
+        struct ue_nas_keys keys;
+        uint8_t auth[64];
+        int an = nas_rig_auth_request(r->e.ctx.cfg.sim.imsi, r->auth_runs++,
+                                      0, &keys, auth, sizeof(auth));
+
+        assert(an > 0);
+        rig_send_dl_nas(r, auth, (size_t)an);
+        assert(rig_wait_ul(r, before, 3000));
+        printf("  next uplink (plain): %02x %02x %02x\n", r->last_ul_nas[0],
+               r->last_ul_nas[1], r->last_ul_nas[2]);
+        assert(r->last_ul_nas[0] == 0x7e && r->last_ul_nas[1] == 0x00 &&
+               r->last_ul_nas[2] == 0x57);
+        return;
+    }
+    rig_send_protected_dl(r, s, NAS_RIG_SHT_INT_CIPH, req, (size_t)n);
+    assert(rig_wait_ul(r, before, 3000));
+    n = rig_unprotect_ul(r, s, plain, sizeof(plain));
+    printf("  next uplink: n=%d type=0x%02x ul_count %u -> %u\n", n,
+           n >= 3 ? plain[2] : 0, (unsigned)seen, (unsigned)s->ul_count_seen);
+    assert(n > 3 && plain[0] == 0x7e && plain[1] == 0x00 && plain[2] == 0x5c);
+    assert(!had || s->ul_count_seen == seen + 1);
+}
+
+/*
+ * Secure exchange is established on the connection (security mode control
+ * and a protected Accept): a plain Configuration Update Command with
+ * acknowledgement requested is discarded (24501.txt:1111: "If any NAS
+ * signalling message is received as not integrity protected even though
+ * the secure exchange of NAS messages has been established by the network,
+ * then the NAS shall discard this message"). No Configuration Update
+ * Complete leaves.
+ */
+static void test_plain_dl_after_security_discarded(void)
 {
     static struct engine_rig r;
     struct rig_sec s;
-    uint8_t plain[128];
-    int before, n = -1;
-    bool answered;
+    int before;
 
     rig_init(&r, "208010123456789");
     assert(rig_register(&r, &s));
+    assert(r.e.ctx.secure_exchange_established);
 
     before = r.ul_nas;
-    rig_send_dl_nas(&r, cuc_ack, sizeof(cuc_ack));
-    answered = rig_wait_ul(&r, before, 3000);
-    if (answered)
-        n = rig_unprotect_ul(&r, &s, plain, sizeof(plain));
-    printf("  plain DL after security: answered=%d complete=%d\n",
-           (int)answered, (int)(n >= 0 && is_cu_complete(plain, n)));
-    /*
-     * Defect: the plain command is processed and answered. TS 24.501
-     * §4.4.4.2: once secure exchange of NAS messages is established, the
-     * NAS in the UE does not process a NAS signalling message that did not
-     * pass the integrity check and discards it, except for the messages the
-     * clause lists (Identity Request, Authentication Request and Reject,
-     * Registration Reject, Service Reject, De-registration Accept); a
-     * Configuration Update Command is not one of them.
-     */
-    assert(answered);
-    assert(n >= 0 && is_cu_complete(plain, n));
+    send_plain_settle(&r, cuc_ack, sizeof(cuc_ack));
+    assert_unanswered_since(&r, &s, before);
 
+    /* Radio off ends the connection, and secure exchange with it. */
     (void)ue_engine_set_radio(&r.e, false);
+    assert(!r.e.ctx.secure_exchange_established);
     rig_deinit(&r);
-    printf("  plain downlink after security processed (current behaviour) "
-           "ok\n");
+    printf("  plain downlink after secure exchange discarded ok\n");
 }
 
 /*
@@ -3233,7 +3288,7 @@ static void run_update_reject22(bool protect)
         assert(ue_engine_request_mobility_update(&r.e) == 0);
         assert(rig_pump(&r, 5000, setups_reached));
         (void)rig_settle(&r);
-        assert(r.e.ctx.n1_connected && !r.e.ctx.n1_secure_exchange);
+        assert(r.e.ctx.n1_connected && !r.e.ctx.secure_exchange_established);
     }
 
     sent_at = rig_now(&r);
@@ -3476,7 +3531,7 @@ static void test_plain_reject62_waits_for_release(void)
     setups_wanted = 1;
     assert(rig_pump(&r, 5000, setups_reached));
     (void)rig_settle(&r);
-    assert(r.e.ctx.waiting_core_response && !r.e.ctx.n1_secure_exchange);
+    assert(r.e.ctx.waiting_core_response && !r.e.ctx.secure_exchange_established);
     reg_before = r.reg_requests;
 
     pthread_mutex_lock(&r.ev_lock);
@@ -3533,7 +3588,7 @@ static void test_reject_after_secure_exchange_not_handled_here(void)
     assert(ue_engine_request_mobility_update(&r.e) == 0);
     (void)rig_settle(&r);
     assert(rig_wait_ul(&r, before, 3000));
-    assert(r.e.ctx.n1_secure_exchange);
+    assert(r.e.ctx.secure_exchange_established);
     t3510 = r.e.ctx.mm.timers.t3510.expires_ms;
     assert(t3510 != 0);
 
@@ -4216,6 +4271,251 @@ static void test_mm_status_changes_nothing(void)
     printf("  a 5GMM STATUS changes nothing ok\n");
 }
 
+/*
+ * A registered UE back in 5GMM-IDLE sends its mobility update on a new N1
+ * connection, integrity protected with the current context (SHT 1,
+ * §4.4.6). No protected downlink has come on it: the network has not
+ * established secure exchange on it yet.
+ */
+static void update_on_new_connection(struct engine_rig *r, struct rig_sec *s)
+{
+    rig_init(r, "208010123456789");
+    assert(rig_register(r, s));
+    rig_send_rrc_release(r);
+    assert(rig_pump(r, 3000, rrc_idle));
+    assert(!r->e.ctx.secure_exchange_established);
+    setups_wanted = r->setup_completes + 1;
+    assert(ue_engine_request_mobility_update(&r->e) == 0);
+    assert(rig_pump(r, 5000, setups_reached));
+    (void)rig_settle(r);
+    assert(r->last_setup_nas[1] == NAS_RIG_SHT_INT);
+    assert(rig_unprotect_ul_pdu(s, r->last_setup_nas, r->last_setup_nas_len,
+                                (uint8_t[256]){ 0 }, 256) > 0);
+    assert(r->e.ctx.n1_connected && r->e.ctx.waiting_core_response);
+    assert(!r->e.ctx.secure_exchange_established);
+}
+
+static bool attempt_counter_is_1(struct engine_rig *r)
+{
+    return r->e.ctx.mm.attempt_counter == 1;
+}
+
+/*
+ * A plain Registration Reject #22 with no T3346 value IE (table 8.2.9.1.1:
+ * 7e 00 44 16), before any protected downlink on the new connection: it is
+ * one of the messages processed without integrity protection
+ * (24501.txt:1105, e), and #22 is not a cause of §5.3.20.2. With no T3346
+ * value, #22 is the abnormal case of §5.5.1.3.7: the attempt counter
+ * counts it.
+ */
+static void test_plain_reject_on_new_connection_processed(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint8_t rej[8];
+    int rl = nb_registration_reject(rej, sizeof(rej), 22, -1, -1);
+
+    assert(rl == 4);
+    update_on_new_connection(&r, &s);
+    send_plain_settle(&r, rej, (size_t)rl);
+    assert(rig_pump(&r, 1000, attempt_counter_is_1));
+    printf("  plain #22 on a new connection: counter=%u mm=%d sub=%d "
+           "waiting=%d\n", (unsigned)r.e.ctx.mm.attempt_counter,
+           (int)r.e.ctx.mm.state, (int)r.e.ctx.mm.substate,
+           (int)r.e.ctx.waiting_core_response);
+    assert(r.e.ctx.mm.attempt_counter == 1);
+    assert(!r.e.ctx.waiting_core_response);
+    assert(!r.e.ctx.secure_exchange_established);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  a plain reject before secure exchange is processed ok\n");
+}
+
+/*
+ * The same plain Reject #22 on the connection where a protected downlink
+ * was verified (the Registration Accept): discarded (24501.txt:1111). The
+ * update sent on it waits on under its T3510, the counter unchanged.
+ */
+static void test_plain_reject_after_secure_exchange_discarded(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint8_t rej[8];
+    uint64_t t3510;
+    int before, rl = nb_registration_reject(rej, sizeof(rej), 22, -1, -1);
+
+    rig_init(&r, "208010123456789");
+    assert(rig_register(&r, &s));
+    before = r.ul_nas;
+    assert(ue_engine_request_mobility_update(&r.e) == 0);
+    (void)rig_settle(&r);
+    assert(rig_wait_ul(&r, before, 3000));
+    assert(rig_unprotect_ul(&r, &s, (uint8_t[256]){0}, 256) > 0);
+    assert(r.e.ctx.secure_exchange_established);
+    t3510 = r.e.ctx.mm.timers.t3510.expires_ms;
+
+    before = r.ul_nas;
+    send_plain_settle(&r, rej, (size_t)rl);
+    printf("  plain #22 after secure exchange: counter=%u waiting=%d "
+           "t3510=%llu (was %llu)\n", (unsigned)r.e.ctx.mm.attempt_counter,
+           (int)r.e.ctx.waiting_core_response,
+           (unsigned long long)r.e.ctx.mm.timers.t3510.expires_ms,
+           (unsigned long long)t3510);
+    assert(r.e.ctx.mm.attempt_counter == 0);
+    assert(r.e.ctx.waiting_core_response);
+    assert(r.e.ctx.mm.timers.t3510.expires_ms == t3510);
+    assert(ue_mm_update_in_progress(&r.e.ctx.mm));
+    assert_unanswered_since(&r, &s, before);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  a plain reject after secure exchange is discarded ok\n");
+}
+
+/*
+ * A plain Registration Reject #76 (7e 00 44 4c) on the new connection,
+ * before secure exchange: not one of the messages processed without
+ * integrity protection (24501.txt:1105, e: "if the 5GMM cause is not #76,
+ * #78, #81 or #82"). Ignored: the update waits on, nothing counted.
+ */
+static void test_plain_reject_cause76_discarded(void)
+{
+    static const uint8_t rej76[] = { 0x7e, 0x00, 0x44, 0x4c };
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint64_t t3510;
+    int before;
+
+    update_on_new_connection(&r, &s);
+    t3510 = r.e.ctx.mm.timers.t3510.expires_ms;
+    before = r.ul_nas;
+    send_plain_settle(&r, rej76, sizeof(rej76));
+    assert(r.e.ctx.mm.attempt_counter == 0);
+    assert(r.e.ctx.mm.last_reject_cause_code == 0);
+    assert(r.e.ctx.waiting_core_response);
+    assert(r.e.ctx.mm.timers.t3510.expires_ms == t3510);
+    assert_unanswered_since(&r, &s, before);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  a plain reject #76 on a new connection is ignored ok\n");
+}
+
+/*
+ * A protected Configuration Update Command (acknowledgement requested)
+ * with one octet of its MAC flipped: it fails the integrity check and is
+ * discarded (24501.txt:1111, "the NAS in the UE shall discard that
+ * message"). No Complete, the UE's DL COUNT unchanged.
+ */
+static void test_bad_mac_discarded(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint8_t dl[64];
+    uint32_t ue_dl;
+    int n, before;
+
+    rig_init(&r, "208010123456789");
+    assert(rig_register(&r, &s));
+    ue_dl = ue_nas_count_value(&r.e.ctx.nas_sec.dl_count);
+    n = nas_rig_protect(&s.keys, s.nia, s.nea, NAS_RIG_SHT_INT_CIPH,
+                        s.dl_count, NAS_RIG_DOWNLINK, cuc_ack,
+                        sizeof(cuc_ack), dl, sizeof(dl));
+    assert(n > 0);
+    dl[2] ^= 0x01;                     /* the MAC's first octet */
+    before = r.ul_nas;
+    send_plain_settle(&r, dl, (size_t)n);
+    assert(ue_nas_count_value(&r.e.ctx.nas_sec.dl_count) == ue_dl);
+    assert_unanswered_since(&r, &s, before);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  a downlink failing its MAC is discarded ok\n");
+}
+
+/*
+ * Identity Request (table 8.2.21.1.1, 7e 00 5b and the 5GS identity type,
+ * §9.11.3.3: 001 SUCI, 011 IMEI). Before secure exchange only one asking
+ * for the SUCI is processed plain (24501.txt:1102, a): a plain request for
+ * the IMEI on an initial registration's connection is discarded, a plain
+ * one for the SUCI answered. After secure exchange even the SUCI one is
+ * discarded (1111), and it stops no T3540 (a discarded message is not
+ * processed: §5.3.1.3, 24501.txt:3671, needs it received by 5GMM).
+ */
+static void test_plain_identity_request_rules(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint8_t imei[8], suci[8];
+    int before, il = nb_identity_request(imei, sizeof(imei), 3);
+    int sl = nb_identity_request(suci, sizeof(suci), 1);
+
+    assert(il == 4 && sl == 4);
+
+    rig_init(&r, "208010123456789");
+    r.answer_setup = true;
+    assert(ue_engine_set_radio(&r.e, true) == 0);
+    assert(rig_pump(&r, 5000, rig_setup_completed));
+    before = r.ul_nas;
+    send_plain_settle(&r, imei, (size_t)il);
+    assert_unanswered_since(&r, NULL, before);
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+
+    rig_init(&r, "208010123456789");
+    assert(rig_register(&r, &s));
+    if (!ue_nas_timer_running(&r.e.ctx.mm.timers.t3540))
+        ue_mm_start_t3540_after_accept(&r.e.ctx.mm, rig_now(&r));
+    before = r.ul_nas;
+    send_plain_settle(&r, suci, (size_t)sl);
+    assert(ue_nas_timer_running(&r.e.ctx.mm.timers.t3540));
+    assert_unanswered_since(&r, &s, before);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  plain Identity Requests: SUCI only, and only before secure "
+           "exchange ok\n");
+}
+
+/* A Registration Accept with an unknown comprehension required IE 0a
+ * (as test_accept_comprehension_required_status96). */
+static const uint8_t accept_cr_ie[] = {
+    0x7e, 0x00, 0x42, 0x01, 0x01,
+    0x0a, 0x01, 0x00,
+    0x77, 0x00, 0x0b, 0xf2, 0x02, 0xf8, 0x10, 0x01, 0x00, 0x40,
+    0x00, 0x00, 0x00, 0x01
+};
+
+/*
+ * The same Accept sent plain after security mode control: it is discarded
+ * before anything looks at its IEs (24501.txt:1111), so no 5GMM STATUS #96
+ * answers it; the registration waits on under T3510.
+ */
+static void test_plain_accept_cr_ie_after_secure_exchange_unanswered(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint64_t t3510;
+    int before;
+
+    rig_init(&r, "208010123456789");
+    assert(rig_establish_security(&r, &s, UE_NIA2, UE_NEA2));
+    r.e.ctx.data_wanted = false;
+    assert(r.e.ctx.secure_exchange_established);
+    t3510 = r.e.ctx.mm.timers.t3510.expires_ms;
+    before = r.ul_nas;
+    send_plain_settle(&r, accept_cr_ie, sizeof(accept_cr_ie));
+    assert(r.e.ctx.mm.state == UE_MM_REGISTERING);
+    assert(r.e.ctx.mm.timers.t3510.expires_ms == t3510);
+    assert_unanswered_since(&r, &s, before);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  a plain Accept after secure exchange draws no 5GMM STATUS "
+           "ok\n");
+}
+
 int main(void)
 {
     printf("ue_engine_ran_test\n");
@@ -4240,7 +4540,7 @@ int main(void)
     test_rig_ul_count_increments();
     test_rig_old_count_dl_discarded();
     repro_replayed_dl_processed();
-    repro_plain_dl_after_security_processed();
+    test_plain_dl_after_security_discarded();
     test_core_silent_mode();
     test_t3510_core_silent();
     test_fb_discards_second_setup();
@@ -4291,6 +4591,12 @@ int main(void)
     test_auth_reject_plain_discarded();
     test_accept_comprehension_required_status96();
     test_mm_status_changes_nothing();
+    test_plain_reject_on_new_connection_processed();
+    test_plain_reject_after_secure_exchange_discarded();
+    test_plain_reject_cause76_discarded();
+    test_bad_mac_discarded();
+    test_plain_identity_request_rules();
+    test_plain_accept_cr_ie_after_secure_exchange_unanswered();
     printf("ue_engine_ran_test: all passed\n");
     return 0;
 }
