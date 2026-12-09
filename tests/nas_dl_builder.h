@@ -386,7 +386,8 @@ static inline int nb_sm_status(uint8_t *b, size_t cap, uint8_t psi,
  * PDU SESSION MODIFICATION COMMAND, table 8.3.9.1.1: authorized QoS rules
  * 7A (§9.11.4.13), authorized QoS flow descriptions 79 (§9.11.4.12) and
  * extended protocol configuration options 7B (§9.11.4.6), all TLV-E, in
- * that table order. Each takes its value part; NULL leaves it out.
+ * that table order. Each takes its value part; NULL leaves it out, and a
+ * present one of length 0 is refused (-1).
  */
 static inline int nb_sm_mod_command(uint8_t *b, size_t cap, uint8_t psi,
                                     uint8_t pti,
@@ -396,8 +397,11 @@ static inline int nb_sm_mod_command(uint8_t *b, size_t cap, uint8_t psi,
 {
     size_t need = 4, p;
 
-    if ((qos_rules && qr_len > 0xFFFF) ||
-        (qos_flow_descs && qfd_len > 0xFFFF) || (epco && epco_len > 0xFFFF))
+    /* A TLV-E IE carries at least one octet of value (§9.11.4.6, §9.11.4.12,
+     * §9.11.4.13): a present IE of length 0 cannot be encoded. */
+    if ((qos_rules && (qr_len == 0 || qr_len > 0xFFFF)) ||
+        (qos_flow_descs && (qfd_len == 0 || qfd_len > 0xFFFF)) ||
+        (epco && (epco_len == 0 || epco_len > 0xFFFF)))
         return -1;
     if (qos_rules)
         need += 3 + qr_len;

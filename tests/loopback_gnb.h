@@ -303,8 +303,8 @@ struct engine_rig {
     uint64_t sti;                   /* the cell the gNB acts as */
     struct sockaddr_in ue;          /* valid once ue_known */
     bool ue_known;
-    bool answer_hb, answer_setup;
-    bool drop_ul;
+    bool answer_hb, answer_setup;   /* answer heartbeats, answer RRCSetupRequests */
+    bool drop_ul;                   /* the uplink is lost: nothing is heard */
     uint64_t gnb_last_hb_rx_ms;     /* real ms of the last UE heartbeat */
     uint64_t ue_sti_seen;           /* STI of the last UE heartbeat */
     bool core_silent;               /* RRCSetupComplete accepted, no NAS ever */
@@ -580,13 +580,14 @@ static inline bool rig_serve(struct engine_rig *r, int timeout_ms)
         static const uint8_t rrc_setup[] = { 0x20 };
 
         r->setup_requests++;
+        /* The context is keyed by the STI of the message's sender. */
         if (r->fb_mode && r->fb_ctx_sti != 0 &&
-            r->fb_ctx_sti == r->ue_sti_seen) {
+            r->fb_ctx_sti == msg.u.pdu_tx.sti) {
             r->fb_discarded++;           /* the context of this STI lives */
             return true;
         }
         if (r->fb_mode) {
-            r->fb_ctx_sti = r->ue_sti_seen;
+            r->fb_ctx_sti = msg.u.pdu_tx.sti;
             r->fb_ctx_last_hb_ms = mono_now_ms();
             r->fb_next_check_ms = r->fb_ctx_last_hb_ms + 1000;
         }

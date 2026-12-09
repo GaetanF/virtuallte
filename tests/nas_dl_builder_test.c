@@ -381,6 +381,11 @@ static void test_mod_command_bytes(void)
 
     n = nb_sm_mod_command(b, sizeof(b), 1, 0, NULL, 0, qfd, sizeof(qfd), NULL, 0);
     CHECK_BYTES(b, n, 0x2e, 0x01, 0x00, 0xcb, 0x79, 0x00, 0x02, 0x44, 0x55);
+
+    /* An IE that is present has a value: length 0 is refused, for each. */
+    CHECK(nb_sm_mod_command(b, sizeof(b), 1, 0, qr, 0, NULL, 0, NULL, 0) == -1);
+    CHECK(nb_sm_mod_command(b, sizeof(b), 1, 0, NULL, 0, qfd, 0, NULL, 0) == -1);
+    CHECK(nb_sm_mod_command(b, sizeof(b), 1, 0, NULL, 0, NULL, 0, epco, 0) == -1);
 }
 
 /*

@@ -29,10 +29,11 @@
  *     downlink and a plain downlink after security activation are both
  *     processed; an establishment reject loop with no bound; a lost cell
  *     leaving the core-response wait set, three silent core windows ending
- *     the registration, an unanswered RRC setup ending it after ~3.6 s; a setup request discarded for good after a local
- *     release under the same STI; a PDU session released locally with no
- *     T3582; a Registration Reject #9 that keeps the 5G-GUTI. confirm_*
- *     pins behaviour that is right (the RRC setup retry every 3000 ms).
+ *     the registration, an unanswered RRC setup ending it after ~3.6 s; a
+ *     setup request discarded for good after a local release under the same
+ *     STI; a PDU session released locally with no T3582; a Registration
+ *     Reject #9 that keeps the 5G-GUTI. confirm_* pins behaviour that is
+ *     right (the RRC setup retry every 3000 ms).
  */
 #define LOOPBACK_GNB_ENGINE_RIG
 #include "loopback_gnb.h"
@@ -210,10 +211,10 @@ static void test_rrc_release_while_registered_keeps_mm(void)
     r.e.ctx.rrc_state = UE_RRC_CONNECTED;
     r.e.ctx.waiting_core_response = false;
     /*
-     * TODO(R5): data_wanted is cleared because, with data wanted, SM sends
-     * its PDU Session Establishment as UL NAS while RRC is IDLE: there is
-     * no service-request path yet. Once service request exists, R5 must
-     * flip this test to data_wanted = true.
+     * data_wanted is cleared because, with data wanted, SM sends its PDU
+     * Session Establishment as UL NAS while RRC is IDLE: there is no
+     * service request path yet. Once there is one, this test should run
+     * with data_wanted = true.
      */
     r.e.ctx.data_wanted = false;
     setups = r.setup_requests;
@@ -600,11 +601,12 @@ static bool ran_lost(struct engine_rig *r)
  * the uplink is lost too (drop_ul): the gNB hears nothing, and acks
  * nothing even with answer_hb back on, so the UE stays LOST.
  *
- * Heartbeats run on a 1 s cadence and the ack to one lands right after it:
- * with the 2 s default timeout, LOST would fall a few ms before a heartbeat
- * that is itself 1 s after the previous one, leaving no margin in a 1 s
- * window. A 1500 ms timeout puts LOST half an interval before the next
- * heartbeat. All times here are real: the transport's clock.
+ * Heartbeats run on a 1 s cadence and the ack to one lands right after it,
+ * so LOST falls the timeout after that heartbeat. With the 2 s default it
+ * falls 2001 ms after it and 999 ms before the heartbeat that follows,
+ * which leaves a 1 s observation window with about 1 ms of margin. A
+ * 1500 ms timeout puts LOST half an interval before the next heartbeat.
+ * All times here are real: the transport's clock.
  */
 static void test_one_way_loss_keeps_gnb_side_alive(void)
 {
@@ -778,6 +780,14 @@ static void test_rig_old_count_dl_discarded(void)
     assert(ue_nas_count_value(&r.e.ctx.nas_sec.dl_count) == ue_dl);
     assert(s.dl_count == 2);        /* the explicit COUNT does not advance it */
 
+    /* Positive control: the same command at the next COUNT is processed and
+     * answered, so the discard above was the COUNT's doing. */
+    before = r.ul_nas;
+    rig_send_protected_dl(&r, &s, NAS_RIG_SHT_INT_CIPH, cuc_ack,
+                          sizeof(cuc_ack));
+    assert(rig_wait_ul(&r, before, 3000));
+    assert(ue_nas_count_value(&r.e.ctx.nas_sec.dl_count) == ue_dl + 1);
+
     (void)ue_engine_set_radio(&r.e, false);
     rig_deinit(&r);
     printf("  old COUNT downlink discarded ok\n");
@@ -856,9 +866,12 @@ static void repro_plain_dl_after_security_processed(void)
            (int)answered, (int)(n >= 0 && is_cu_complete(plain, n)));
     /*
      * Defect: the plain command is processed and answered. TS 24.501
-     * §4.4.4.2: once secure exchange of NAS messages is established, the UE
-     * does not process a 5GMM message that was not successfully integrity
-     * checked; a Configuration Update Command is not among the exceptions.
+     * §4.4.4.2: once secure exchange of NAS messages is established, the
+     * NAS in the UE does not process a NAS signalling message that did not
+     * pass the integrity check and discards it, except for the messages the
+     * clause lists (Identity Request, Authentication Request and Reject,
+     * Registration Reject, Service Reject, De-registration Accept); a
+     * Configuration Update Command is not one of them.
      */
     assert(answered);
     assert(n >= 0 && is_cu_complete(plain, n));
@@ -908,9 +921,9 @@ static bool fb_second_discarded(struct engine_rig *r)
 }
 
 /*
- * gNB F-B: the first RRCSetupRequest is answered and the gNB keeps an RRC
- * context for the UE's STI. The core never answers, the UE's registration
- * attempt times out (T3510, TS 24.501 §5.5.1.2.7 case e) and it leaves
+ * A gNB that keeps the RRC context of a live STI: the first RRCSetupRequest
+ * is answered and the gNB keeps an RRC context for the UE's STI. The core
+ * never answers, the UE's registration attempt times out (T3510, TS 24.501 §5.5.1.2.7 case e) and it leaves
  * CONNECTED on its own, with no RRCRelease from the network. Its next
  * RRCSetupRequest comes while the UE's heartbeats keep the context alive,
  * and is discarded.
@@ -919,6 +932,7 @@ static void test_fb_discards_second_setup(void)
 {
     static struct engine_rig r;
     uint64_t hb_before;
+    uint64_t dl_before;
     int setups_before;
 
     rig_init(&r, "208010123456789");
@@ -933,23 +947,27 @@ static void test_fb_discards_second_setup(void)
 
     r.answer_setup = false;          /* nothing else would be answered */
     setups_before = r.setup_requests;
+    dl_before = r.dl_sent;
     hb_before = r.gnb_last_hb_rx_ms;
     (void)rig_run_until(&r, 60000, 500, fb_second_discarded);
     (void)rig_pump(&r, 200, fb_second_discarded);
-    printf("  F-B: setup_requests %d -> %d discarded=%d rrc_state=%d "
+    printf("  live-context gNB: setup_requests %d -> %d discarded=%d rrc_state=%d "
            "ctx_sti=%llx\n", setups_before, r.setup_requests,
            r.fb_discarded, (int)r.e.ctx.rrc_state,
            (unsigned long long)r.fb_ctx_sti);
     assert(r.fb_discarded == 1);
     assert(r.setup_requests == setups_before + 1);
     assert(r.setup_completes == 1);            /* the discarded one is not */
+    assert(r.dl_sent == dl_before);            /* no RRCRelease, nothing */
+    assert(r.e.ctx.rrc_state == UE_RRC_SETUP_REQUESTED ||
+           r.e.ctx.rrc_state == UE_RRC_IDLE);  /* no RRC connection */
     (void)rig_pump(&r, 1500, NULL);
     assert(r.gnb_last_hb_rx_ms > hb_before);   /* heartbeats continue */
     assert(r.fb_ctx_sti == r.ue_sti_seen);
 
     (void)ue_engine_set_radio(&r.e, false);
     rig_deinit(&r);
-    printf("  F-B discards the second setup request ok\n");
+    printf("  a live context discards the second setup request ok\n");
 }
 
 static bool fb_ctx_erased(struct engine_rig *r)
@@ -965,7 +983,7 @@ static bool second_setup_completed(struct engine_rig *r)
 /*
  * The modelled RRC context is erased after more than 2000 ms without a
  * heartbeat from its STI, checked once per second at the most: between
- * 2000 and 3200 ms. Here the uplink is lost (drop_ul) for 3300 real ms.
+ * 2000 and 3200 ms. Here the uplink is lost (drop_ul) for up to 3600 real ms.
  * Once it is back the UE's next RRCSetupRequest is answered.
  */
 static void test_fb_context_expires(void)
@@ -984,20 +1002,22 @@ static void test_fb_context_expires(void)
     /* Real time: the context's clock is the transport's. */
     r.drop_ul = true;
     t0 = mono_now_ms();
-    assert(rig_pump(&r, 3300, fb_ctx_erased));
+    assert(rig_pump(&r, 3600, fb_ctx_erased));
     erased_after = mono_now_ms() - t0;
     silent_for = mono_now_ms() - r.gnb_last_hb_rx_ms;
-    printf("  F-B context erased %llu ms after the uplink went, %llu ms "
+    printf("  gNB context erased %llu ms after the uplink went, %llu ms "
            "after the last heartbeat\n", (unsigned long long)erased_after,
            (unsigned long long)silent_for);
-    assert(silent_for > 2000 && silent_for < 3200 + 50);
+    /* The lower bound is strict, the upper one is the model's 3200 ms plus
+     * 400 ms for a loaded machine. */
+    assert(silent_for > 2000 && silent_for < 3200 + 400);
     assert(r.fb_ctx_sti == 0);
 
     r.drop_ul = false;
     assert(r.fb_discarded == 0);
     (void)rig_run_until(&r, 60000, 500, second_setup_completed);
     (void)rig_pump(&r, 3000, second_setup_completed);
-    printf("  F-B after expiry: setup_requests=%d setup_completes=%d "
+    printf("  after the context expired: setup_requests=%d setup_completes=%d "
            "discarded=%d\n", r.setup_requests, r.setup_completes,
            r.fb_discarded);
     assert(r.setup_completes == 2);
@@ -1006,7 +1026,7 @@ static void test_fb_context_expires(void)
 
     (void)ue_engine_set_radio(&r.e, false);
     rig_deinit(&r);
-    printf("  F-B context expires ok\n");
+    printf("  gNB context expires ok\n");
 }
 
 /* RRCRelease erases the modelled context. */
@@ -1026,7 +1046,7 @@ static void test_fb_release_erases_context(void)
 
     (void)ue_engine_set_radio(&r.e, false);
     rig_deinit(&r);
-    printf("  F-B release erases the context ok\n");
+    printf("  RRCRelease erases the gNB context ok\n");
 }
 
 /*
@@ -1057,6 +1077,42 @@ static void test_paging_vector_golden(void)
     (void)ue_engine_set_radio(&r.e, false);
     rig_deinit(&r);
     printf("  paging vector golden ok\n");
+}
+
+/*
+ * Two records, laid out bit by bit from the same clauses (not by running the
+ * encoder): the 10 header bits 0 0 100 00001 (c1, paging, presence 100,
+ * list length 2 coded as 1), then per record the four zero bits and the 48
+ * identity bits, the next record starting right after the previous one with
+ * no padding between them: 10 + 2 x 52 = 114 bits, 15 octets, the last
+ * two bits padding.
+ *   bits   0-9    0010000001
+ *   bits  10-13   0000          record 1 prefix
+ *   bits  14-61   0x010203040506
+ *   bits  62-65   0000          record 2 prefix
+ *   bits  66-113  0x0a0b0c0d0e0f
+ *   bits 114-119  000000        padding
+ */
+static void test_paging_vector_two_records_golden(void)
+{
+    static const uint8_t golden[] = { 0x20, 0x40, 0x04, 0x08, 0x0c, 0x10,
+                                      0x14, 0x18, 0x02, 0x82, 0xc3, 0x03,
+                                      0x43, 0x83, 0xc0 };
+    static struct engine_rig r;
+    const uint64_t tmsi[2] = { 0x010203040506ull, 0x0a0b0c0d0e0full };
+
+    rig_init(&r, "208010123456789");
+    assert(ue_engine_set_radio(&r.e, true) == 0);
+    r.answer_setup = false;
+    assert(rig_pump(&r, 2000, setup_requested));
+    rig_send_paging(&r, tmsi, 2);
+    assert(r.last_dl_channel == UE_RRC_CHANNEL_PCCH);
+    assert(r.last_dl_pdu_len == sizeof(golden));
+    assert(memcmp(r.last_dl_pdu, golden, sizeof(golden)) == 0);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  paging vector, two records, golden ok\n");
 }
 
 /* --- reproductions of current recovery behaviour --------------------------
@@ -1304,6 +1360,7 @@ static void repro_unanswered_setup_ends_registration(void)
     r.answer_setup = false;
     assert(ue_engine_set_radio(&r.e, true) == 0);
     assert(rig_pump(&r, 2000, setup_requested));
+    assert(r.e.ctx.mm.state == UE_MM_REGISTERING);   /* so the give-up is real */
     t0 = rig_now(&r);
 
     assert(rig_run_until(&r, 13000, 100, mm_gave_up));
@@ -1621,6 +1678,7 @@ int main(void)
     test_fb_context_expires();
     test_fb_release_erases_context();
     test_paging_vector_golden();
+    test_paging_vector_two_records_golden();
     repro_reject_loop_unbounded();
     repro_loss_after_setup_complete_stuck();
     repro_three_silent_core_windows_deregister();

@@ -161,7 +161,10 @@ static inline int nas_rig_protect(const struct ue_nas_keys *keys,
 
 /*
  * The reverse of nas_rig_protect at count: the plain message into plain,
- * its length; -1 when the MAC does not verify (or it does not fit).
+ * its length; -1 when the MAC does not verify (or it does not fit). The
+ * input must be a security-protected message (EPD 7e, security header type
+ * 1 to 4, the 7-octet header of §9.1.1 and at least one octet of message):
+ * a plain message is never taken for one, whatever its length.
  */
 static inline int nas_rig_unprotect(const struct ue_nas_keys *keys,
                                     uint8_t nia, uint8_t nea,
@@ -171,7 +174,8 @@ static inline int nas_rig_unprotect(const struct ue_nas_keys *keys,
 {
     uint32_t mac, rx;
 
-    if (len < 8 || len - 7 > cap)
+    if (len < 8 || len - 7 > cap || in[0] != 0x7e ||
+        in[1] < NAS_RIG_SHT_INT || in[1] > NAS_RIG_SHT_INT_CIPH_NEW_CTX)
         return -1;
     rx = ((uint32_t)in[2] << 24) | ((uint32_t)in[3] << 16) |
          ((uint32_t)in[4] << 8) | (uint32_t)in[5];
