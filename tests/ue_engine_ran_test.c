@@ -31,6 +31,7 @@
  */
 #define LOOPBACK_GNB_ENGINE_RIG
 #include "loopback_gnb.h"
+#include "rrc_pcch_builder.h"
 
 #include "../src/ue_engine/ue_types.h"
 
@@ -862,6 +863,196 @@ static void repro_plain_dl_after_security_processed(void)
            "ok\n");
 }
 
+/*
+ * A silent core: the gNB accepts the RRCSetupComplete (the Registration
+ * Request inside is counted) and no NAS message ever comes back.
+ */
+static bool core_silent_completed(struct engine_rig *r)
+{
+    return r->setup_completes == 1;
+}
+
+static void test_core_silent_mode(void)
+{
+    static struct engine_rig r;
+
+    rig_init(&r, "208010123456789");
+    r.answer_setup = true;
+    r.core_silent = true;
+    r.on_setup_complete = send_reject;      /* must not run: core is silent */
+    assert(ue_engine_set_radio(&r.e, true) == 0);
+    assert(rig_pump(&r, 3000, core_silent_completed));
+    (void)rig_pump(&r, 1000, NULL);
+    printf("  core silent: setup_completes=%d reg_requests=%d dl_nas_sent=%d "
+           "mm.state=%d\n", r.setup_completes, r.reg_requests, r.dl_nas_sent,
+           (int)r.e.ctx.mm.state);
+    assert(r.setup_completes == 1);
+    assert(r.reg_requests == 1);
+    assert(r.dl_nas_sent == 0);
+    assert(r.e.ctx.mm.state == UE_MM_REGISTERING);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  core silent mode ok\n");
+}
+
+static bool fb_second_discarded(struct engine_rig *r)
+{
+    return r->fb_discarded >= 1;
+}
+
+/*
+ * gNB F-B: the first RRCSetupRequest is answered and the gNB keeps an RRC
+ * context for the UE's STI. The core never answers, the UE's registration
+ * attempt times out (T3510, TS 24.501 §5.5.1.2.7 case e) and it leaves
+ * CONNECTED on its own, with no RRCRelease from the network. Its next
+ * RRCSetupRequest comes while the UE's heartbeats keep the context alive,
+ * and is discarded.
+ */
+static void test_fb_discards_second_setup(void)
+{
+    static struct engine_rig r;
+    uint64_t hb_before;
+    int setups_before;
+
+    rig_init(&r, "208010123456789");
+    r.fb_mode = true;
+    r.core_silent = true;
+    r.answer_setup = true;
+    assert(ue_engine_set_radio(&r.e, true) == 0);
+    assert(rig_pump(&r, 3000, core_silent_completed));
+    assert(r.fb_ctx_sti != 0);
+    assert(r.fb_ctx_sti == r.ue_sti_seen);
+    assert(r.fb_discarded == 0);
+
+    r.answer_setup = false;          /* nothing else would be answered */
+    setups_before = r.setup_requests;
+    hb_before = r.gnb_last_hb_rx_ms;
+    (void)rig_run_until(&r, 60000, 500, fb_second_discarded);
+    (void)rig_pump(&r, 200, fb_second_discarded);
+    printf("  F-B: setup_requests %d -> %d discarded=%d rrc_state=%d "
+           "ctx_sti=%llx\n", setups_before, r.setup_requests,
+           r.fb_discarded, (int)r.e.ctx.rrc_state,
+           (unsigned long long)r.fb_ctx_sti);
+    assert(r.fb_discarded == 1);
+    assert(r.setup_requests == setups_before + 1);
+    assert(r.setup_completes == 1);            /* the discarded one is not */
+    (void)rig_pump(&r, 1500, NULL);
+    assert(r.gnb_last_hb_rx_ms > hb_before);   /* heartbeats continue */
+    assert(r.fb_ctx_sti == r.ue_sti_seen);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  F-B discards the second setup request ok\n");
+}
+
+static bool fb_ctx_erased(struct engine_rig *r)
+{
+    return r->fb_ctx_sti == 0;
+}
+
+static bool second_setup_completed(struct engine_rig *r)
+{
+    return r->setup_completes == 2;
+}
+
+/*
+ * The modelled RRC context is erased after more than 2000 ms without a
+ * heartbeat from its STI, checked once per second at the most: between
+ * 2000 and 3200 ms. Here the uplink is lost (drop_ul) for 3300 real ms.
+ * Once it is back the UE's next RRCSetupRequest is answered.
+ */
+static void test_fb_context_expires(void)
+{
+    static struct engine_rig r;
+    uint64_t t0, erased_after, silent_for;
+
+    rig_init(&r, "208010123456789");
+    r.fb_mode = true;
+    r.core_silent = true;
+    r.answer_setup = true;
+    assert(ue_engine_set_radio(&r.e, true) == 0);
+    assert(rig_pump(&r, 3000, core_silent_completed));
+    assert(r.fb_ctx_sti != 0);
+
+    /* Real time: the context's clock is the transport's. */
+    r.drop_ul = true;
+    t0 = mono_now_ms();
+    assert(rig_pump(&r, 3300, fb_ctx_erased));
+    erased_after = mono_now_ms() - t0;
+    silent_for = mono_now_ms() - r.gnb_last_hb_rx_ms;
+    printf("  F-B context erased %llu ms after the uplink went, %llu ms "
+           "after the last heartbeat\n", (unsigned long long)erased_after,
+           (unsigned long long)silent_for);
+    assert(silent_for > 2000 && silent_for < 3200 + 50);
+    assert(r.fb_ctx_sti == 0);
+
+    r.drop_ul = false;
+    assert(r.fb_discarded == 0);
+    (void)rig_run_until(&r, 60000, 500, second_setup_completed);
+    (void)rig_pump(&r, 3000, second_setup_completed);
+    printf("  F-B after expiry: setup_requests=%d setup_completes=%d "
+           "discarded=%d\n", r.setup_requests, r.setup_completes,
+           r.fb_discarded);
+    assert(r.setup_completes == 2);
+    assert(r.fb_discarded == 0);
+    assert(r.fb_ctx_sti != 0);                 /* a new context */
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  F-B context expires ok\n");
+}
+
+/* RRCRelease erases the modelled context. */
+static void test_fb_release_erases_context(void)
+{
+    static struct engine_rig r;
+
+    rig_init(&r, "208010123456789");
+    r.fb_mode = true;
+    r.core_silent = true;
+    r.answer_setup = true;
+    assert(ue_engine_set_radio(&r.e, true) == 0);
+    assert(rig_pump(&r, 3000, core_silent_completed));
+    assert(r.fb_ctx_sti != 0);
+    rig_send_rrc_release(&r);
+    assert(r.fb_ctx_sti == 0);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  F-B release erases the context ok\n");
+}
+
+/*
+ * A PCCH Paging with one ng-5G-S-TMSI record, as TS 38.331 clause 6.2.2
+ * and the UPER rules lay it out (see rrc_pcch_builder.h): choice c1, choice
+ * paging, presence 100, list length 1 as 00000, four zero bits (record
+ * extension marker, accessType absent, identity extension marker and
+ * choice), then the 48 bits.
+ * Cross-checked once offline against an asn1c encoder (UERANSIM v3.4.0).
+ */
+static void test_paging_vector_golden(void)
+{
+    static const uint8_t golden[] = { 0x20, 0x00, 0x04, 0x08, 0x0c, 0x10,
+                                      0x14, 0x18 };
+    static struct engine_rig r;
+    const uint64_t tmsi = 0x010203040506ull;
+
+    rig_init(&r, "208010123456789");
+    assert(ue_engine_set_radio(&r.e, true) == 0);
+    r.answer_setup = false;
+    assert(rig_pump(&r, 2000, setup_requested));
+    rig_send_paging(&r, &tmsi, 1);
+    assert(r.last_dl_channel == UE_RRC_CHANNEL_PCCH);
+    assert(r.last_dl_pdu_len == sizeof(golden));
+    assert(memcmp(r.last_dl_pdu, golden, sizeof(golden)) == 0);
+    assert(r.dl_sent >= 1);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  paging vector golden ok\n");
+}
+
 int main(void)
 {
     printf("ue_engine_ran_test\n");
@@ -883,6 +1074,11 @@ int main(void)
     test_rig_old_count_dl_discarded();
     repro_replayed_dl_processed();
     repro_plain_dl_after_security_processed();
+    test_core_silent_mode();
+    test_fb_discards_second_setup();
+    test_fb_context_expires();
+    test_fb_release_erases_context();
+    test_paging_vector_golden();
     printf("ue_engine_ran_test: all passed\n");
     return 0;
 }

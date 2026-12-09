@@ -194,6 +194,7 @@ static inline int loopback_gnb_send_rrc(const struct loopback_gnb *g,
 #include "../src/ue_engine/ue_engine.h"
 #include "../src/ue_engine/ue_rrc.h"
 #include "nas_rig_security.h"
+#include "rrc_pcch_builder.h"
 
 #include <stdio.h>
 
@@ -280,6 +281,21 @@ static inline int loopback_gnb_extract_ul_nas(const uint8_t *rrc, size_t len,
  *               last_ul_nas.
  *               With answer_setup false, on_setup_complete fires on a
  *               completion the UE made up too: check answer_setup first.
+ *
+ * Modes:
+ *   core_silent  the gNB takes the RRCSetupComplete (counted as above) and
+ *                never calls on_setup_complete: no NAS answer ever comes.
+ *   fb_mode      a gNB that keeps an RRC context per STI, as UERANSIM's does
+ *                (gnb/rrc/connection.cpp, handler.cpp, udp_task.cpp). An
+ *                RRCSetupRequest from an STI with a live context is
+ *                discarded (fb_discarded++, counted in setup_requests, no
+ *                RRCSetup, nothing armed). One from another STI, or when
+ *                there is none, creates the context. Every heartbeat from
+ *                the context's STI refreshes it. It is erased by an
+ *                RRCRelease the rig sends, or when more than 2000 ms pass
+ *                without such a heartbeat, the check running once per second
+ *                at the most: erased at 2000 to 3200 ms. Those times are
+ *                real ms (the transport's clock), checked as the gNB serves.
  */
 struct engine_rig {
     struct ue_engine e;
@@ -290,6 +306,13 @@ struct engine_rig {
     bool answer_hb, answer_setup;
     bool drop_ul;
     uint64_t gnb_last_hb_rx_ms;     /* real ms of the last UE heartbeat */
+    uint64_t ue_sti_seen;           /* STI of the last UE heartbeat */
+    bool core_silent;               /* RRCSetupComplete accepted, no NAS ever */
+    bool fb_mode;                   /* keep an RRC context per STI */
+    uint64_t fb_ctx_sti;            /* STI holding the context, 0 = none */
+    uint64_t fb_ctx_last_hb_ms;     /* real ms of its last heartbeat */
+    uint64_t fb_next_check_ms;      /* real ms of the next expiry check */
+    int fb_discarded;               /* RRCSetupRequests discarded */
     bool awaiting_complete;
     int setup_requests, setup_completes, reg_requests, ul_nas;
     uint8_t last_ul_nas[128];
@@ -309,6 +332,12 @@ struct engine_rig {
     /* Downlink RRC PDUs the gNB sent (rig_send_rrc, rig_send_dl_nas,
      * rig_send_rrc_release), and rig_now() when the last one left. */
     uint64_t dl_sent, last_dl_ms;
+    /* Of those, the DL NAS messages (rig_send_dl_nas). */
+    int dl_nas_sent;
+    /* The last downlink RRC PDU and its channel. */
+    uint8_t last_dl_pdu[512];
+    size_t last_dl_pdu_len;
+    uint32_t last_dl_channel;
     /* Engine ticks the rig made, all paths. */
     uint64_t rig_ticks;
     /* rig_run_until wake-ups because the engine's next deadline was
@@ -465,6 +494,10 @@ static inline void rig_send_rrc(struct engine_rig *r, uint32_t ch,
     assert(rc == 0);
     r->dl_sent++;
     r->last_dl_ms = rig_now(r);
+    r->last_dl_channel = ch;
+    r->last_dl_pdu_len = len < sizeof(r->last_dl_pdu) ?
+                         len : sizeof(r->last_dl_pdu);
+    memcpy(r->last_dl_pdu, pdu, r->last_dl_pdu_len);
     (void)rc;
 }
 
@@ -474,6 +507,7 @@ static inline void rig_send_dl_nas(struct engine_rig *r, const uint8_t *nas,
     assert(r->ue_known);
     loopback_gnb_send_dl_nas(&r->gnb, &r->ue, r->sti, nas, len);
     r->dl_sent++;
+    r->dl_nas_sent++;
     r->last_dl_ms = rig_now(r);
 }
 
@@ -483,6 +517,32 @@ static inline void rig_send_rrc_release(struct engine_rig *r)
     loopback_gnb_send_rrc_release(&r->gnb, &r->ue, r->sti);
     r->dl_sent++;
     r->last_dl_ms = rig_now(r);
+    r->fb_ctx_sti = 0;            /* the context goes with the release */
+}
+
+/* PCCH-Message Paging, one ng-5G-S-TMSI record per s_tmsi48 entry (n of
+ * 1..32), to the UE (which must be known). */
+static inline void rig_send_paging(struct engine_rig *r,
+                                   const uint64_t *s_tmsi48, size_t n)
+{
+    uint8_t pdu[RRC_PCCH_MAX_RECORDS * 7 + 4];
+    int len = rrc_pcch_build_paging(pdu, sizeof(pdu), s_tmsi48, n);
+
+    assert(len > 0);
+    rig_send_rrc(r, UE_RRC_CHANNEL_PCCH, pdu, (size_t)len);
+}
+
+/* The modelled gNB drops a context silent for more than 2000 ms, looking
+ * once per 1000 ms at the most. */
+static inline void rig_fb_check(struct engine_rig *r)
+{
+    uint64_t now = mono_now_ms();
+
+    if (!r->fb_mode || r->fb_ctx_sti == 0 || now < r->fb_next_check_ms)
+        return;
+    r->fb_next_check_ms = now + 1000;
+    if (now - r->fb_ctx_last_hb_ms > 2000)
+        r->fb_ctx_sti = 0;
 }
 
 /* Serve one datagram from the UE, waiting up to timeout_ms: false when
@@ -492,9 +552,12 @@ static inline bool rig_serve(struct engine_rig *r, int timeout_ms)
     struct ue_rls_message msg;
     struct sockaddr_in from;
     uint8_t buf[4096];
-    int type = loopback_gnb_recv(&r->gnb, timeout_ms, &msg, &from, buf,
-                                 sizeof(buf));
+    int type;
 
+    rig_fb_check(r);
+    type = loopback_gnb_recv(&r->gnb, timeout_ms, &msg, &from, buf,
+                             sizeof(buf));
+    rig_fb_check(r);
     if (type < 0)
         return false;
     if (r->drop_ul)
@@ -503,6 +566,9 @@ static inline bool rig_serve(struct engine_rig *r, int timeout_ms)
     r->ue_known = true;
     if (type == UE_RLS_HEARTBEAT) {
         r->gnb_last_hb_rx_ms = mono_now_ms();
+        r->ue_sti_seen = msg.u.heartbeat.sti;
+        if (r->fb_mode && r->fb_ctx_sti == msg.u.heartbeat.sti)
+            r->fb_ctx_last_hb_ms = r->gnb_last_hb_rx_ms;
         if (r->answer_hb)
             loopback_gnb_send_hb_ack(&r->gnb, &from, r->sti, -80);
         return true;
@@ -514,6 +580,16 @@ static inline bool rig_serve(struct engine_rig *r, int timeout_ms)
         static const uint8_t rrc_setup[] = { 0x20 };
 
         r->setup_requests++;
+        if (r->fb_mode && r->fb_ctx_sti != 0 &&
+            r->fb_ctx_sti == r->ue_sti_seen) {
+            r->fb_discarded++;           /* the context of this STI lives */
+            return true;
+        }
+        if (r->fb_mode) {
+            r->fb_ctx_sti = r->ue_sti_seen;
+            r->fb_ctx_last_hb_ms = mono_now_ms();
+            r->fb_next_check_ms = r->fb_ctx_last_hb_ms + 1000;
+        }
         r->awaiting_complete = true;
         if (r->answer_setup)
             rig_send_rrc(r, UE_RRC_CHANNEL_DL_CCCH, rrc_setup,
@@ -523,7 +599,7 @@ static inline bool rig_serve(struct engine_rig *r, int timeout_ms)
             r->awaiting_complete = false;
             r->setup_completes++;
             r->reg_requests++;
-            if (r->on_setup_complete)
+            if (r->on_setup_complete && !r->core_silent)
                 r->on_setup_complete(r);
         } else {
             r->ul_nas++;
