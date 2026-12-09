@@ -187,9 +187,11 @@ static void test_accept_all_ies_in_table_order(void)
  * octet 5 on, not by walking the IEs of table 8.2.7.1.1. A 5G-GUTI whose
  * 5G-TMSI holds those bytes is a correct encoding (§9.11.3.4), yet the
  * decoder reports a T3512 the message does not carry. Observed behaviour,
- * pinned here; the builder's bytes are right.
+ * pinned here; the builder's bytes are right. Asserts the current, wrong
+ * reading; once the decoder walks the IEs of table 8.2.7.1.1 this fails
+ * and is inverted to !ev.has_t3512.
  */
-static void test_decoder_reads_t3512_inside_guti(void)
+static void repro_decoder_reads_t3512_inside_guti(void)
 {
     static const uint8_t guti[11] = {
         0xf2, 0x02, 0xf8, 0x10, 0x01, 0x00, 0x40, 0x5e, 0x01, 0xa2, 0x00
@@ -463,7 +465,7 @@ int main(void)
 {
     test_accept_decodes();
     test_accept_all_ies_in_table_order();
-    test_decoder_reads_t3512_inside_guti();
+    repro_decoder_reads_t3512_inside_guti();
     test_reject_bytes();
     test_service_accept_reject_bytes();
     test_deregistration_request_nw_bytes();
