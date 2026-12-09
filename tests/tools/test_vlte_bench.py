@@ -3,7 +3,13 @@ of per-thread samples, without a daemon (Linux's /proc is not read)."""
 
 import importlib.machinery
 import importlib.util
+import json
 import os
+import re
+import subprocess
+import sys
+import tempfile
+import types
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -128,6 +134,205 @@ class WindowTest(unittest.TestCase):
         self.assertEqual(s["wake"]["by_backstop/min"]["max"], 120.0)
         self.assertEqual(s["progress_size"], 304)
         self.assertEqual(s["still_progressing"], 0)
+
+
+def ue(imsi="208010123456789", refresh_s=(), registers=None, ok_sent=None,
+       base=1000.0):
+    """One fake_core UE entry; refresh_s are seconds on the bench clock."""
+    r = [int(t * 1000) for t in refresh_s]
+    n = 1 + len(r) if registers is None else registers
+    return {"imsi": imsi, "registers": n, "initial": 1,
+            "refreshes": len(r), "deregisters": 0,
+            "ok_sent": n if ok_sent is None else ok_sent,
+            "first_ms": int(base * 1000), "last_ms": r[-1] if r else
+            int(base * 1000), "refresh_ms": r}
+
+
+def ims_stats(*ues, expires=120):
+    return {"ims_expires": expires, "ues": list(ues)}
+
+
+def check(stats, t0=1000.0, t1=1600.0, expires=120, cap=None, warn=(),
+          registered=(True,)):
+    return bench.check_ims(stats, int(t0 * 1000), int(t1 * 1000), expires,
+                           cap, list(warn), list(registered))
+
+
+class RefreshPolicyTest(unittest.TestCase):
+    def test_refresh_interval_matches_c_policy(self):
+        for exp, want in ((600000, 599400), (1201, 601), (1200, 600),
+                          (120, 60), (121, 61)):
+            self.assertEqual(bench.refresh_interval(exp), want, exp)
+
+    def test_cap_only_lowers(self):
+        self.assertEqual(bench.refresh_interval(600000, 300), 300)
+        self.assertEqual(bench.refresh_interval(120, 300), 60)
+
+    def test_refresh_bounds(self):
+        self.assertEqual(bench.refresh_bounds(60, 600), (9, 11))
+        self.assertEqual(bench.refresh_bounds(599400, 600), (0, 1))
+
+
+class CheckImsTest(unittest.TestCase):
+    GOOD = [1050 + 60 * i for i in range(10)]     # 1050 .. 1590
+
+    def test_clean_run_passes(self):
+        self.assertEqual(check(ims_stats(ue(refresh_s=self.GOOD))), [])
+
+    def test_passes_clean_9_and_11(self):
+        nine = [1060 + 60 * i for i in range(9)]       # 1060 .. 1540
+        eleven = [1001 + 59.9 * i for i in range(11)]  # 1001 .. 1599.9
+        self.assertEqual(check(ims_stats(ue(refresh_s=nine))), [])
+        self.assertEqual(check(ims_stats(ue(refresh_s=eleven))), [])
+
+    def test_flags_missing_refresh(self):
+        gap = [1050, 1110, 1180, 1240, 1300, 1360, 1420, 1480, 1540, 1600]
+        out = check(ims_stats(ue(refresh_s=gap)))
+        self.assertTrue(any("apart" in m for m in out), out)
+
+    def test_flags_too_few_refreshes(self):
+        out = check(ims_stats(ue(refresh_s=self.GOOD[:5])))
+        self.assertTrue(any("refreshes" in m for m in out), out)
+
+    def test_flags_late_first_refresh(self):
+        late = [1100 + 60 * i for i in range(9)]     # first 100 s after t0
+        out = check(ims_stats(ue(refresh_s=late)))
+        self.assertTrue(any("first refresh" in m for m in out), out)
+
+    def test_flags_unsent_ok(self):
+        out = check(ims_stats(ue(refresh_s=self.GOOD, ok_sent=9)))
+        self.assertTrue(any("ok_sent" in m for m in out), out)
+
+    def test_flags_warn_line(self):
+        for line in ("W IMS REGISTER rejected (status 403), retry later",
+                     "W IMS SIP REGISTER could not be sent"):
+            out = check(ims_stats(ue(refresh_s=self.GOOD)), warn=[line])
+            self.assertTrue(any("WARN" in m for m in out), out)
+
+    def test_flags_unregistered(self):
+        out = check(ims_stats(ue(refresh_s=self.GOOD)), registered=[False])
+        self.assertTrue(any("registered" in m for m in out), out)
+
+    def test_long_lifetime_needs_no_refresh(self):
+        s = ims_stats(ue(), expires=600000)
+        self.assertEqual(check(s, expires=600000), [])
+
+    def test_truncated_log_is_reported(self):
+        u = ue(refresh_s=self.GOOD)
+        u["refreshes"] = 70
+        out = check(ims_stats(u))
+        self.assertTrue(any("log" in m for m in out), out)
+
+
+class WarnRegexTest(unittest.TestCase):
+    def test_warn_regex_matches_real_format(self):
+        # The literal formats of ims_registration.c and ims_service.c.
+        lines = [
+            "IMS REGISTER %s (status %d), retry later" % ("rejected", 403),
+            "IMS REGISTER %s (status %d), retry later" % ("unanswered", 0),
+            "IMS SIP %s could not be sent" % "REGISTER (authorized)",
+        ]
+        for line in lines:
+            self.assertTrue(bench.WARN_RE.search(line), line)
+        self.assertFalse(bench.WARN_RE.search("IMS REGISTER accepted"))
+
+
+def thread_window(cpu, vcs=0.0):
+    a = proc(0.0, [task("vlte-engine", 0), task("vlte-ims", 0)])
+    b = proc(10.0, [task("vlte-engine", 0),
+                    task("vlte-ims", int(vcs * 10), 0, int(cpu * 1e8))])
+    return bench.window(1, a, b)
+
+
+class ImsSummaryTest(unittest.TestCase):
+    def test_ims_thread_summary(self):
+        windows = [[thread_window(2.0), thread_window(4.0)],
+                   [thread_window(4.0), thread_window(8.0)]]
+        s = bench.summarize(windows, [])
+        self.assertAlmostEqual(s["ims_thread_cpu_pct"]["mean"], 4.5)
+        self.assertAlmostEqual(s["ims_thread_cpu_pct"]["max"], 6.0)
+
+    def test_no_ims_thread_no_report(self):
+        a = proc(0.0, [task("vlte-engine", 0)])
+        w = bench.window(1, a, proc(10.0, [task("vlte-engine", 5)]))
+        self.assertIsNone(bench.summarize([[w]], [])["ims_thread_cpu_pct"])
+
+
+def run_record(n, cpu, vcs, refreshes=0, backstop=1000, seconds=600):
+    return {"meta": {"instances": n, "backstop_ms": backstop,
+                     "measured_s": seconds, "ims_refreshes": refreshes},
+            "summary": {"ims_thread_cpu_pct": {"mean": cpu, "max": cpu},
+                        "ims_thread_vcs_per_min": vcs}}
+
+
+class RefreshCostTest(unittest.TestCase):
+    def test_refresh_cost(self):
+        hist = run_record(2, 0.10, 6.0)
+        ref = run_record(2, 0.12, 8.0, refreshes=20)
+        c = bench.refresh_cost(ref, hist)
+        # 2 instances x 10 min x 2 extra wakes/min = 40 over 20 refreshes.
+        self.assertAlmostEqual(c["wakes_per_refresh"], 2.0)
+        # 0.02 % of 600 s x 2 instances = 0.24 s = 240 ms over 20.
+        self.assertAlmostEqual(c["cpu_ms_per_refresh"], 12.0)
+
+    def test_mismatched_runs_refused(self):
+        with self.assertRaises(ValueError):
+            bench.refresh_cost(run_record(2, 0, 0, 5), run_record(3, 0, 0))
+        with self.assertRaises(ValueError):
+            bench.refresh_cost(run_record(2, 0, 0, 5),
+                               run_record(2, 0, 0, backstop=0))
+        with self.assertRaises(ValueError):
+            bench.refresh_cost(run_record(2, 0, 0, 0), run_record(2, 0, 0))
+
+
+class InstanceIdentityTest(unittest.TestCase):
+    def test_bench_instances_distinct_imsi(self):
+        with tempfile.TemporaryDirectory() as d:
+            imsis = []
+            for k in range(3):
+                path = os.path.join(d, "b%d.conf" % k)
+                bench.write_conf(path, "registered", 1000 + k, 2000, "warn",
+                                 index=k)
+                with open(path) as f:
+                    imsis.append(re.search(r"^imsi=(\d+)$", f.read(),
+                                           re.M).group(1))
+        self.assertEqual(len(set(imsis)), 3)
+        self.assertEqual({i[:5] for i in imsis}, {"20801"})
+        self.assertEqual({len(i) for i in imsis}, {15})
+        self.assertEqual(imsis[0], bench.SIM["imsi"])
+
+
+class StatsAfterStopTest(unittest.TestCase):
+    def test_stats_read_after_stop(self):
+        script = (
+            "import json,signal,sys,time\n"
+            "def stop(*a):\n"
+            "    open(sys.argv[1],'w').write(json.dumps(%r))\n"
+            "    sys.exit(0)\n"
+            "signal.signal(signal.SIGTERM, stop)\n"
+            "print('up', flush=True)\n"
+            "time.sleep(60)\n") % ims_stats(ue(refresh_s=[1050]))
+        args = types.SimpleNamespace(keep=False, instances=0,
+                                     profile="registered")
+        fleet = bench.Fleet(args)
+        try:
+            path = os.path.join(fleet.tmp, "ims-stats.json")
+            fleet.stats_path = path
+            fleet.core = subprocess.Popen([sys.executable, "-c", script, path],
+                                          stdout=subprocess.PIPE)
+            fleet.core.stdout.readline()
+            self.assertFalse(os.path.exists(path))
+            fleet.stop()
+        finally:
+            fleet.core.stdout.close()
+            shutil_rm(fleet.tmp)
+        self.assertEqual(fleet.ims_stats["ues"][0]["refreshes"], 1)
+        self.assertFalse(os.path.exists(fleet.tmp))
+
+
+def shutil_rm(p):
+    import shutil
+    shutil.rmtree(p, ignore_errors=True)
 
 
 if __name__ == "__main__":

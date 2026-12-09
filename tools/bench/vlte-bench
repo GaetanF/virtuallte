@@ -11,6 +11,15 @@ processing) and the end-to-end latency of the vlte CLI (tools/vlte status:
 interpreter start, connect, request). The logs are scanned for the backstop
 lines (missed wake-ups); --backstop-ms sets [debug] backstop_ms.
 
+IMS refreshes: --ims-expires S makes fake_core grant that registration
+lifetime, so that every UE refreshes within the windows. After the run the
+bench checks, per UE, the refresh count against the refresh policy, the
+spacing of the refreshes, that every REGISTER got its 200, the IMS WARN lines
+of the logs and ims.registered at the end (exit 1 otherwise). Each instance
+has its own IMSI. The report gives the vlte-ims thread CPU, and with
+--historical (the --json of the same run without --ims-expires) the wakes and
+CPU per refresh.
+
 Idle wake-ups, per instance and per minute: the voluntary context switches
 of the vlte-engine and vlte-ims threads, and the engine worker's own
 counters (control verb `stats`: loops, by_event, by_deadline, by_backstop,
@@ -49,6 +58,7 @@ Examples (from the build tree):
 import argparse
 import random
 import json
+import re
 import os
 import shutil
 import signal
@@ -65,9 +75,16 @@ CLK_TCK = os.sysconf("SC_CLK_TCK")
 PAGE = os.sysconf("SC_PAGE_SIZE")
 
 # Credentials and PLMN expected by fake_core.
+# The IMSI is the default of instance 0; instance k gets its own (imsi_for).
 SIM = dict(imsi="208010123456789", mnc_length=2,
            key="00112233445566778899aabbccddeeff",
            opc="63bfa50ee6523365ff14c1f45f88737d", mcc="208", mnc="01")
+
+
+def imsi_for(k):
+    """Instance k's IMSI: the PLMN of SIM and a MSIN counted up from the
+    default one, so that no two instances share a subscriber."""
+    return "%s%010d" % (SIM["mcc"] + SIM["mnc"], 123456789 + k)
 
 
 # ---------------------------------------------------------------- /proc
@@ -132,6 +149,117 @@ def pss_kib(pid):
     except OSError:
         pass
     return 0
+
+
+# ------------------------------------------------------ IMS REGISTER checks
+
+# The IMS WARN lines that a registration gone wrong leaves: a REGISTER
+# refused or unanswered (ims_registration.c) and a SIP request that could not
+# be sent (ims_service.c).
+WARN_RE = re.compile(r"IMS REGISTER (rejected|unanswered) \(status|"
+                     r"IMS SIP .* could not be sent")
+
+# The UE's latency allowance per refresh, seconds: its worker sleeps at most
+# IMS_MAX_SLEEP_MS while a transaction is pending, plus the 200 round trip.
+REFRESH_TOL_S = 2
+
+
+def now_ms():
+    """The clock of fake_core's timestamps (clock_gettime CLOCK_MONOTONIC),
+    which time.monotonic() is not on every platform (macOS)."""
+    return int(time.clock_gettime(time.CLOCK_MONOTONIC) * 1000)
+
+
+def refresh_interval(expires_s, cap_s=None):
+    """Seconds between a registration and its refresh: the policy of
+    ims_registration.c (600 s before expiry above 1200 s, else half), lowered
+    to cap_s when a cap is set."""
+    i = expires_s - (600 if expires_s > 1200 else expires_s // 2)
+    return min(i, cap_s) if cap_s else i
+
+
+def refresh_bounds(interval_s, window_s, tol_s=REFRESH_TOL_S):
+    """(lo, hi) refreshes that a window of window_s seconds may hold, at any
+    phase against the schedule, each one tol_s early or late."""
+    lo = int(window_s // (interval_s + tol_s))
+    fast = interval_s - tol_s
+    hi = int(window_s // fast) + 1 if fast > 0 else int(window_s) + 1
+    return lo, hi
+
+
+def check_ims(stats, t0_ms, t1_ms, expires_s, cap_s, warn_lines, registered,
+              tol_s=REFRESH_TOL_S):
+    """The reasons (empty: all good) why the REGISTERs fake_core saw in
+    [t0_ms, t1_ms] do not fit the refresh policy. stats is fake_core's
+    stats file; warn_lines the daemons' log lines; registered the
+    status.ims.registered of every instance at the end of the window."""
+    fails = []
+    interval = refresh_interval(expires_s, cap_s)
+    window = (t1_ms - t0_ms) / 1000.0
+    lo, hi = refresh_bounds(interval, window, tol_s)
+    tol_ms = tol_s * 1000
+    ues = stats.get("ues", [])
+    if not ues:
+        fails.append("no UE in the fake_core stats")
+    if registered and len(ues) != len(registered):
+        fails.append("fake_core saw %d UEs for %d instances"
+                     % (len(ues), len(registered)))
+    for u in ues:
+        who = u.get("imsi", "?")
+        ts = u["refresh_ms"]
+        if u["refreshes"] > len(ts):
+            fails.append("%s: %d refreshes but the log holds %d (a longer "
+                         "lifetime keeps them all)" % (who, u["refreshes"],
+                                                       len(ts)))
+        inside = [t for t in ts if t0_ms <= t <= t1_ms]
+        if not lo <= len(inside) <= hi:
+            fails.append("%s: %d refreshes in %.0f s, expected %d..%d "
+                         "(interval %d s)" % (who, len(inside), window, lo,
+                                              hi, interval))
+        for a, b in zip(ts, ts[1:]):
+            if abs((b - a) - interval * 1000) > tol_ms:
+                fails.append("%s: refreshes %.1f s apart, expected %d s "
+                             "+/- %d" % (who, (b - a) / 1000.0, interval,
+                                         tol_s))
+        if interval <= window:
+            if not inside or inside[0] - t0_ms > interval * 1000 + tol_ms:
+                fails.append("%s: first refresh not within %d s of the "
+                             "window start" % (who, interval + tol_s))
+            if not inside or t1_ms - inside[-1] > interval * 1000 + tol_ms:
+                fails.append("%s: last refresh more than %d s before the "
+                             "window end" % (who, interval + tol_s))
+        if u["ok_sent"] != u["registers"]:
+            fails.append("%s: ok_sent %d != registers %d" % (
+                who, u["ok_sent"], u["registers"]))
+    for line in warn_lines:
+        if WARN_RE.search(line):
+            fails.append("WARN: %s" % line)
+    for i, ok in enumerate(registered):
+        if not ok:
+            fails.append("instance b%d: ims not registered at the end" % i)
+    return fails
+
+
+def refresh_cost(refresh_run, historical_run):
+    """What one refresh costs the vlte-ims thread: its wake-ups and on-CPU
+    time in a run with refreshes minus the same run without (same instance
+    count and backstop), per refresh done. Runs are the --json files
+    (meta + summary)."""
+    rm, hm = refresh_run["meta"], historical_run["meta"]
+    for key in ("instances", "backstop_ms"):
+        if rm[key] != hm[key]:
+            raise ValueError("%s differs: %s vs %s" % (key, rm[key], hm[key]))
+    if rm["ims_refreshes"] < 1:
+        raise ValueError("the refresh run did no refresh")
+    rs, hs = refresh_run["summary"], historical_run["summary"]
+    n, seconds = rm["instances"], rm["measured_s"]
+    wakes = ((rs["ims_thread_vcs_per_min"] - hs["ims_thread_vcs_per_min"]) *
+             seconds / 60.0 * n)
+    cpu_s = ((rs["ims_thread_cpu_pct"]["mean"] -
+              hs["ims_thread_cpu_pct"]["mean"]) / 100.0 * seconds * n)
+    return {"refreshes": rm["ims_refreshes"],
+            "wakes_per_refresh": wakes / rm["ims_refreshes"],
+            "cpu_ms_per_refresh": cpu_s * 1000.0 / rm["ims_refreshes"]}
 
 
 def window(pid, a, b, sa=None, sb=None):
@@ -354,7 +482,8 @@ def free_ports(n, kind):
     return ports
 
 
-def write_conf(path, prof, usbip_port, gnb_port, loglevel, backstop_ms=None):
+def write_conf(path, prof, usbip_port, gnb_port, loglevel, backstop_ms=None,
+               index=0):
     usb_profile = "mbim-acm-audio" if prof == "audio" else "mbim-acm"
     with open(path, "w") as f:
         f.write("""[sim]
@@ -391,7 +520,7 @@ level={log}
                  "[debug]\nbackstop_ms=%d\n" % backstop_ms,gnb=gnb_port, port=usbip_port, usb=usb_profile, log=loglevel,
            ims="true" if prof == "registered" else "false",
            voice="true" if prof == "registered" else "false",
-           **SIM))
+           **dict(SIM, imsi=imsi_for(index))))
 
 
 def wait_until(pred, timeout, what):
@@ -421,6 +550,11 @@ class Fleet:
         self.procs, self.ctls, self.attached, self.logs = [], [], [], []
         self.core = None
         self.sink = None
+        # fake_core writes its counters here when it exits; stop() reads
+        # them before the run directory goes.
+        self.stats_path = None
+        self.ims_stats = None
+        self.warn_lines = []
         self.failed = False
         os.environ["VLTE_RUNTIME_DIR"] = os.path.join(self.tmp, "run")
 
@@ -428,10 +562,14 @@ class Fleet:
         a = self.args
         n = a.instances
         gnb_port = free_ports(1, socket.SOCK_DGRAM)[0]
+        if a.ims_expires:
+            self.stats_path = os.path.join(self.tmp, "fake-core-stats.json")
         if a.profile == "registered":
             self.core = subprocess.Popen(
                 [a.fake_core, "-q", "-p", str(gnb_port)] +
-                (["--cmd-fifo", a.core_cmd] if a.core_cmd else []),
+                (["--cmd-fifo", a.core_cmd] if a.core_cmd else []) +
+                (["--ims-expires", str(a.ims_expires), "--stats-file",
+                  self.stats_path] if a.ims_expires else []),
                 stdout=subprocess.DEVNULL)
         else:
             # Nobody answers, but the heartbeats are received (no ICMP
@@ -443,7 +581,7 @@ class Fleet:
         for i in range(n):
             confs.append(os.path.join(self.tmp, "b%d.conf" % i))
             write_conf(confs[i], a.profile, self.usbip_ports[i], gnb_port,
-                       a.log_level, a.backstop_ms)
+                       a.log_level, a.backstop_ms, index=i)
         self.spawned = []
         for i in range(n):
             log = open(os.path.join(self.tmp, "b%d.log" % i), "w")
@@ -578,8 +716,11 @@ class Fleet:
         for i in range(len(self.logs)):
             try:
                 with open(os.path.join(self.tmp, "b%d.log" % i)) as f:
-                    self.backstop_hits += sum(
-                        1 for l in f if any(k in l for k in BACKSTOP_LINES))
+                    for l in f:
+                        if any(k in l for k in BACKSTOP_LINES):
+                            self.backstop_hits += 1
+                        if WARN_RE.search(l):
+                            self.warn_lines.append("b%d: %s" % (i, l.strip()))
             except OSError:
                 pass
         if self.sink:
@@ -587,6 +728,13 @@ class Fleet:
         if self.core:
             self.core.terminate()
             self.core.wait()
+        if self.stats_path:
+            # Written by fake_core as it exits, so only now.
+            try:
+                with open(self.stats_path) as f:
+                    self.ims_stats = json.load(f)
+            except (OSError, ValueError) as e:
+                print("vlte-bench: fake_core stats: %s" % e, file=sys.stderr)
         if self.args.keep or self.failed:
             print("logs kept in", self.tmp, file=sys.stderr)
         else:
@@ -662,6 +810,15 @@ def summarize(windows, rtts, cli=None):
         last = windows[-1][0]["wake"]
         out["progress_size"] = last["progress_size"]
         out["context_size"] = last["context_size"]
+    ims = [statistics.mean(rep[i]["per_thread"]["vlte-ims"]["cpu"]
+                           for rep in windows)
+           for i in range(len(windows[0]))
+           if all("vlte-ims" in rep[i]["per_thread"] for rep in windows)]
+    out["ims_thread_cpu_pct"] = ({"mean": round(statistics.mean(ims), 3),
+                                  "max": round(max(ims), 3)} if ims else None)
+    if wake.get("vlte-ims vcs/min"):
+        out["ims_thread_vcs_per_min"] = round(
+            statistics.mean(wake["vlte-ims vcs/min"]), 3)
     out["wake"] = {k: {"median": round(statistics.median(v), 2),
                        "min": round(min(v), 2), "max": round(max(v), 2)}
                    for k, v in wake.items()}
@@ -696,6 +853,21 @@ def print_report(meta, s):
                                              s["still_progressing"]))
         print("%-26s progress mark %s B  UE context %s B" % (
             "engine sizes", s["progress_size"], s["context_size"]))
+    if s.get("ims_thread_cpu_pct"):
+        print("%-26s mean %s  max %s" % ("vlte-ims thread cpu %",
+                                         s["ims_thread_cpu_pct"]["mean"],
+                                         s["ims_thread_cpu_pct"]["max"]))
+    if s.get("ims_refresh_cost"):
+        c = s["ims_refresh_cost"]
+        print("%-26s %.2f wakes, %.2f ms cpu  (%d refreshes)" % (
+            "cost per IMS refresh", c["wakes_per_refresh"],
+            c["cpu_ms_per_refresh"], c["refreshes"]))
+    for reason in meta.get("ims_check", {}).get("failures", []):
+        print("IMS CHECK FAILED: %s" % reason)
+    if meta.get("ims_check", {}).get("ok"):
+        print("%-26s ok (expires %s s, interval %s s)" % (
+            "IMS refresh check", meta["ims_expires"],
+            meta["ims_check"]["interval_s"]))
     t = s["total"]
     print("%-26s cpu %s%%  cs/s %s  PSS %s KiB  threads %s  fds %s" % (
         "fleet total", t["cpu_oncpu_pct"], t["cs_per_s"], t["pss_kib"],
@@ -732,6 +904,9 @@ def cmd_run(a):
     meta = {k: getattr(a, k) for k in ("profile", "instances", "repeat",
                                        "duration", "attach", "warmup")}
     meta["backstop_ms"] = 1000 if a.backstop_ms is None else a.backstop_ms
+    meta["ims_expires"] = a.ims_expires
+    meta["ims_cap_s"] = None     # the bench never sets [ims] max_refresh_interval_s
+    t0_ms = t1_ms = ims_registered = None
     meta["daemon"] = daemon_version(a.daemon)
     try:
         fleet.start()
@@ -750,9 +925,18 @@ def cmd_run(a):
             if p.poll() is not None:
                 raise RuntimeError("daemon %d exited (%s)" % (p.pid,
                                                              p.returncode))
+        t0_ms = now_ms()
         windows = [measure(fleet.pids(), a.duration, own_conns=1,
                            ctls=fleet.ctls)
                    for _ in range(a.repeat)]
+        t1_ms = now_ms()
+        if a.ims_expires:
+            # Before the stop: fake_core's counters come only at its exit,
+            # the instances' flags only while they run.
+            rids = [c.send("status") for c in fleet.ctls]
+            ims_registered = [
+                c.recv(r)["result"].get("ims", {}).get("registered") is True
+                for c, r in zip(fleet.ctls, rids)]
         fleet.check_alive()
         # Latency after the windows: the probes are wake-ups themselves. A
         # random gap, so the probes do not phase-lock with a periodic tick.
@@ -779,12 +963,36 @@ def cmd_run(a):
     meta["exit_codes"] = rcs
     meta["backstop_hits"] = fleet.backstop_hits
     s = summarize(windows, rtts, cli)
+    ims_failed = False
+    if a.ims_expires:
+        interval = refresh_interval(a.ims_expires, meta["ims_cap_s"])
+        if fleet.ims_stats is None:
+            fails = ["fake_core wrote no stats file"]
+        else:
+            fails = check_ims(fleet.ims_stats, t0_ms, t1_ms, a.ims_expires,
+                              meta["ims_cap_s"], fleet.warn_lines,
+                              ims_registered)
+            meta["ims_refreshes"] = sum(
+                sum(1 for t in u["refresh_ms"] if t0_ms <= t <= t1_ms)
+                for u in fleet.ims_stats["ues"])
+        meta["measured_s"] = (t1_ms - t0_ms) / 1000.0
+        meta["ims_check"] = {"ok": not fails, "failures": fails,
+                             "interval_s": interval}
+        ims_failed = bool(fails)
+        if a.historical:
+            with open(a.historical) as f:
+                hist = json.load(f)
+            try:
+                s["ims_refresh_cost"] = refresh_cost(
+                    {"meta": meta, "summary": s}, hist)
+            except (ValueError, KeyError) as e:
+                print("vlte-bench: no refresh cost: %s" % e, file=sys.stderr)
     print_report(meta, s)
     if a.json:
         with open(a.json, "w") as f:
             json.dump({"meta": meta, "summary": s, "windows": windows}, f,
                       indent=1)
-    return 0 if all(rc == 0 for rc in rcs) else 1
+    return 0 if all(rc == 0 for rc in rcs) and not ims_failed else 1
 
 
 def cmd_measure(a):
@@ -842,6 +1050,15 @@ def main():
     r.add_argument("--backstop-ms", type=int,
                    help="[debug] backstop_ms for every instance (default: "
                         "the daemon's, 1000; 0 = off)")
+    r.add_argument("--ims-expires", type=int, metavar="S",
+                   help="IMS registration lifetime fake_core grants, 1..600000 "
+                        "seconds (registered profile): the UEs refresh within "
+                        "the windows, and the run checks the refresh count and "
+                        "spacing, the REGISTER outcomes and the registered "
+                        "flags (exit 1 on a failure)")
+    r.add_argument("--historical", metavar="JSON",
+                   help="--json of a run at the same instances and backstop "
+                        "without --ims-expires: adds the cost per IMS refresh")
     r.add_argument("--poll-ms", type=float, default=20,
                    help="status poll period during bring-up (resolution of "
                         "the registration times)")
@@ -853,6 +1070,11 @@ def main():
     m.add_argument("--repeat", type=int, default=1)
     m.add_argument("--json")
     a = ap.parse_args()
+    if a.cmd == "run" and a.ims_expires is not None:
+        if not 1 <= a.ims_expires <= 600000:
+            ap.error("--ims-expires: 1..600000")
+        if a.profile != "registered":
+            ap.error("--ims-expires needs --profile registered")
     return cmd_run(a) if a.cmd == "run" else cmd_measure(a)
 
 
