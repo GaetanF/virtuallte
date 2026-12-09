@@ -7,14 +7,76 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <fcntl.h>
 #include <unistd.h>
 #include "../src/voice/voice_audio.h"
+
+/* ims_service_init with stderr (the log output) captured into log. */
+static int init_logged(struct ims_service **svc, const struct ue_instance_config *cfg,
+                       char *log, size_t cap)
+{
+    char path[] = "/tmp/vlte-shutdown-log-XXXXXX";
+    int fd = mkstemp(path), saved, rc;
+    ssize_t n;
+
+    assert(fd >= 0 && cap > 1);
+    unlink(path);
+    fflush(stderr);
+    saved = dup(STDERR_FILENO);
+    assert(saved >= 0);
+    assert(dup2(fd, STDERR_FILENO) == STDERR_FILENO);
+    rc = ims_service_init(svc, cfg);
+    fflush(stderr);
+    assert(dup2(saved, STDERR_FILENO) == STDERR_FILENO);
+    close(saved);
+    assert(lseek(fd, 0, SEEK_SET) == 0);
+    n = read(fd, log, cap - 1);
+    assert(n >= 0);
+    log[n] = '\0';
+    close(fd);
+    return rc;
+}
+
+/* ipsec=required must never register unprotected. */
+static void test_required_refuses_to_start(void)
+{
+    struct ue_instance_config cfg;
+    struct ims_service *service = (struct ims_service *)1;
+    char log[4096];
+
+    assert(ue_instance_config_set_defaults(&cfg) == 0);
+    cfg.ims.enabled = true;
+    cfg.ims.ipsec = UE_IMS_IPSEC_REQUIRED;
+    assert(ue_instance_config_finalize(&cfg, 1, false) == 0);
+    assert(init_logged(&service, &cfg, log, sizeof(log)) == -ENOTSUP);
+    assert(service == NULL);
+    assert(strstr(log, "ipsec=required"));
+    assert(strstr(log, "refusing to start"));
+    assert(!strstr(log, "lab-compat"));
+
+    /* lab-compat: one WARN, emitted before the refusal. */
+    cfg.ims.ipsec_policy = UE_IMS_IPSEC_POLICY_LAB_COMPAT;
+    assert(init_logged(&service, &cfg, log, sizeof(log)) == -ENOTSUP);
+    assert(service == NULL);
+    assert(strstr(log, "lab-compat"));
+    assert(strstr(log, "refusing to start"));
+    assert(strstr(log, "lab-compat") < strstr(log, "refusing to start"));
+
+    /* No IMS, nothing can go out unprotected: init succeeds. */
+    cfg.ims.enabled = false;
+    assert(init_logged(&service, &cfg, log, sizeof(log)) == 0);
+    assert(service);
+    assert(!strstr(log, "refusing"));
+    ims_service_stop(service);
+    ims_service_destroy(service);
+}
 
 int main(void)
 {
     struct ue_instance_config cfg;
     struct ims_service *service = NULL;
 
+    test_required_refuses_to_start();
     assert(ue_instance_config_set_defaults(&cfg) == 0);
     cfg.ims.enabled = true;
     assert(ue_instance_config_finalize(&cfg, 1, false) == 0);

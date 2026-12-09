@@ -61,6 +61,27 @@ int ue_milenage_compute(const uint8_t *opc, const uint8_t *k,
                         const uint8_t *amf,
                         struct ue_milenage_result *out);
 
+/*
+ * The crypto diagnostic lines of one Milenage run (the crypto diagnostic
+ * channel, see LOG_CRYPTO): "Milenage f5 AK", "Milenage f1 MAC-A" and "Milenage f2-f4".
+ * They print K, OPc, RES, CK and IK; nothing is printed, and nothing is
+ * computed, while the channel is off.
+ *
+ * k, opc: the subscriber key and OPc used (16 bytes each);
+ * opc_from_op: OPc was converted from a configured OP (prints from=op);
+ * rand: RAND (16); autn: the AUTN received (16: SQN^AK || AMF || MAC-A);
+ * amf_used: the AMF fed to f1 (2), printed beside the AUTN AMF so that a
+ * mismatch shows on the MAC line;
+ * r: the Milenage result computed with the recovered SQN.
+ *
+ * It depends on no engine state: the NAS 5G-AKA path and the IMS AKA path
+ * both call it.
+ */
+void ue_milenage_log_crypto(const uint8_t *k, const uint8_t *opc,
+                            bool opc_from_op, const uint8_t *rand,
+                            const uint8_t *autn, const uint8_t *amf_used,
+                            const struct ue_milenage_result *r);
+
 /* --- Key Derivation --- */
 
 /*

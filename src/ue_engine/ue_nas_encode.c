@@ -450,8 +450,9 @@ int ue_nas_encode_auth_response(uint8_t *buf, size_t buf_len,
  *   + optional Authentication failure parameter (IEI=0x30, TLV) carrying the
  *     AUTS resynchronisation token (14 bytes) when cause = synch failure.
  *
- * cause: 0x14 (20) MAC failure, 0x15 (21) synch failure.
- * auts/auts_len: AUTS for synch failure, or NULL/0 for MAC failure.
+ * cause: 0x14 (20) MAC failure, 0x15 (21) synch failure, 0x1a (26) non-5G
+ * authentication unacceptable.
+ * auts/auts_len: AUTS for synch failure, or NULL/0 otherwise.
  */
 int ue_nas_encode_auth_failure(uint8_t *buf, size_t buf_len, uint8_t cause,
                                const uint8_t *auts, size_t auts_len)

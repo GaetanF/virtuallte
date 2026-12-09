@@ -149,6 +149,8 @@ MODE=$(stat -c %a "$SOCK")
 [ "$MODE" = 660 ] || fail "control.sock mode $MODE"
 R=$(ctl req "1 status")
 case "$R" in *'"ok":true'*'"instance":"ctltest"'*) ;; *) fail "status: $R" ;; esac
+R=$(ctl req "2 diag crypto status")
+case "$R" in *'"ok":true'*'"crypto":false'*) ;; *) fail "diag crypto status: $R" ;; esac
 
 # --- (b) a live socket is never replaced --------------------------------
 INODE=$(stat -c %i "$SOCK")
@@ -211,5 +213,13 @@ cp "$CONF" "$TMP/Bad.conf"
 wait_exit $!
 [ "$STATUS" = 2 ] || fail "Bad.conf exit status $STATUS, want 2"
 grep -q "invalid instance name" "$TMP/h.log" || fail "Bad.conf: no message"
+
+# --- [ims] ipsec=required refuses to start -------------------------------
+sed -e 's/^enabled=false/enabled=true\nipsec=required/' "$CONF" > "$TMP/ipsec.conf"
+grep -q '^ipsec=required' "$TMP/ipsec.conf" || fail "ipsec.conf premise"
+"$DAEMON" --config "$TMP/ipsec.conf" --instance=ipsec1 > "$TMP/i.log" 2>&1 &
+wait_exit $!
+[ "$STATUS" != 0 ] || fail "ipsec=required daemon exit status 0"
+grep -q "refusing to start" "$TMP/i.log" || fail "ipsec=required: no refusal message"
 
 echo "ctl_daemon_test: test_control_socket_collision passed"

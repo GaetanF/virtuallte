@@ -20,6 +20,7 @@
 #include <time.h>
 
 #include "../common/log.h"
+#include "../common/mono_wait.h"
 #include "ims_ip.h"
 #include "ims_registration.h"
 #include "ims_sip_engine.h"
@@ -44,17 +45,6 @@ uint64_t ims_service_now_ms(void)
 static uint64_t now_ms(void)
 {
     return ims_service_now_ms();
-}
-
-static void abs_deadline(uint64_t delay_ms, struct timespec *out)
-{
-    clock_gettime(CLOCK_REALTIME, out);
-    out->tv_sec += (time_t)(delay_ms / 1000u);
-    out->tv_nsec += (long)((delay_ms % 1000u) * 1000000u);
-    if (out->tv_nsec >= 1000000000L) {
-        out->tv_sec++;
-        out->tv_nsec -= 1000000000L;
-    }
 }
 
 /* "<sip:a@b>;x" or "sip:a@b" -> "sip:a@b" */
@@ -491,6 +481,14 @@ static void publish_registered(struct ims_service *svc)
     bool mo = reg && ims_reg_mo_identity(&svc->reg);
 
     pthread_mutex_lock(&svc->lock);
+    /* The PDU changed during this cycle (ims_service_set_pdu_active, which
+     * withdraws the registration when it goes down): reg belongs to the
+     * binding being replaced and is never published again. The next cycle,
+     * woken by the change, applies it and publishes what follows. While
+     * stopping, a change is taken without being applied: no PDU, no
+     * registration either. */
+    if (svc->pdu_gen != svc->seen_pdu_gen || !svc->pdu.active)
+        reg = mo = false;
     if (svc->registered != reg || svc->mo_identity != mo) {
         svc->registered = reg;
         svc->mo_identity = mo;
@@ -542,13 +540,9 @@ static void worker_cycle(struct ims_service *svc, uint64_t budget_ms,
         ip_queue_empty(svc) && !ims_voice_has_work_locked(svc) &&
         svc->pdu_gen == svc->seen_pdu_gen &&
         budget_ms > 0) {
-        if (budget_ms == UINT64_MAX) {
-            pthread_cond_wait(&svc->cond, &svc->lock);
-        } else {
-            struct timespec ts;
-            abs_deadline(budget_ms, &ts);
-            pthread_cond_timedwait(&svc->cond, &svc->lock, &ts);
-        }
+        (void)mono_cond_wait_until(&svc->cond, &svc->lock,
+                                   budget_ms == UINT64_MAX ? MONO_FOREVER
+                                                           : now_ms() + budget_ms);
     }
     pdu_changed = svc->pdu_gen != svc->seen_pdu_gen;
     svc->seen_pdu_gen = svc->pdu_gen;
@@ -709,6 +703,19 @@ int ims_service_init(struct ims_service **out,
     if (!out || !cfg)
         return -EINVAL;
     *out = NULL;
+    /* This build has no protected registration. A `required` instance must
+     * never register unprotected, so it refuses to start. Nothing is created
+     * or bound before the refusal. */
+    if (cfg->ims.enabled && cfg->ims.ipsec == UE_IMS_IPSEC_REQUIRED) {
+        if (cfg->ims.ipsec_policy == UE_IMS_IPSEC_POLICY_LAB_COMPAT)
+            LOG_WRN(IMS, "IMS: [ims] ipsec_policy=lab-compat offers the weaker "
+                    "hmac-sha2-256-128 and hmac-sha-1-96 algorithms in addition to "
+                    "the standard profile");
+        LOG_ERR(IMS, "IMS: [ims] ipsec=required, but IPsec registration is not "
+                "available in this build: refusing to start rather than register "
+                "unprotected");
+        return -ENOTSUP;
+    }
     svc = calloc(1, sizeof(*svc));
     if (!svc)
         return -ENOMEM;
@@ -720,7 +727,14 @@ int ims_service_init(struct ims_service **out,
     ims_reg_identity_from_config(&id, cfg);
     ims_reg_init(&svc->reg, &id);
     pthread_mutex_init(&svc->lock, NULL);
-    pthread_cond_init(&svc->cond, NULL);
+    /* Deadlines on the monotonic clock: a wall-clock step neither delays the
+     * SIP timers nor turns every timed wait into an immediate timeout. */
+    rc = mono_cond_init(&svc->cond);
+    if (rc != 0) {
+        pthread_mutex_destroy(&svc->lock);
+        free(svc);
+        return -rc;
+    }
     rc = ims_voice_init(svc, cfg);
     if (rc != 0) {
         pthread_cond_destroy(&svc->cond);

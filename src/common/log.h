@@ -2,6 +2,10 @@
 #define LOG_H
 
 #include <stdarg.h>
+#include <stdatomic.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
 
 /*
  * Lightweight domain-based logging for fake_mbim.
@@ -82,6 +86,55 @@ const char *log_level_name(enum log_level lvl);
     log_write(dom, LOG_LVL_DEBUG, fmt, ##__VA_ARGS__)
 #define LOG_TRC(dom, fmt, ...) \
     log_write(dom, LOG_LVL_TRACE, fmt, ##__VA_ARGS__)
+
+/*
+ * The crypto diagnostic channel: derived keys and the intermediate values of
+ * the IMS/IPsec computations, for a lab bench that needs to compare them with
+ * a reference. It prints SECRETS.
+ *
+ * It is deliberately not a log domain and has no level: it is off by default,
+ * whatever the log level (global TRACE does not enable it), and only
+ * log_crypto_set_enabled() turns it on (the [diag] crypto option, or the
+ * control socket). Each change is announced by a WARN in the ordinary log.
+ *
+ * Each VirtualLTE instance is its own daemon process, so this process-global
+ * flag is per instance: enabling it on one instance does not touch another.
+ *
+ * LOG_CRYPTO tests the flag in the macro, before the arguments are evaluated:
+ * with the channel off it costs one relaxed atomic load and nothing else (a
+ * call in the arguments is not made). Note that LOG_TRC is not zero-cost: it
+ * evaluates its arguments and calls log_write() before testing the level.
+ *
+ * Output: "[HH:MM:SS.mmm][CRY][crypto] crypto: <step> (<ref>): <text>" on
+ * stderr, one line (a line break in the text becomes a space), written with a
+ * single write(2): atomic on pipes up to PIPE_BUF (4096 on Linux, 512 on
+ * macOS), and on files and ttys, so lines of different threads never
+ * interleave. The toggle notices use the same emitter, tagged WARN/core, and
+ * are not subject to the log level. A line
+ * of 1024 bytes or more (newline included) is cut and ends with "...".
+ */
+extern atomic_bool log_crypto_enabled_flag;
+void log_crypto_set_enabled(bool on);
+bool log_crypto_enabled(void);
+void log_crypto_write(const char *step, const char *ref, const char *fmt, ...)
+    __attribute__((format(printf, 3, 4)));
+
+/* Lowercase hex of b[0..n) into buf (capacity cap). When it does not fit, or
+ * n exceeds LOG_HEX_MAX through LOG_HEX, the digits stop and "..." follows.
+ * Always NUL-terminated for cap >= 1; returns buf. */
+const char *log_hex(char *buf, size_t cap, const uint8_t *b, size_t n);
+#define LOG_HEX_MAX 64
+/* A compound literal on the caller's stack: valid until the end of the
+ * enclosing block. */
+#define LOG_HEX(b, n) \
+    log_hex((char[LOG_HEX_MAX * 2 + 4]){0}, LOG_HEX_MAX * 2 + 4, (b), (n))
+
+#define LOG_CRYPTO(step, ref, fmt, ...)                                         \
+    do {                                                                         \
+        if (atomic_load_explicit(&log_crypto_enabled_flag,                       \
+                                 memory_order_relaxed))                          \
+            log_crypto_write((step), (ref), fmt, ##__VA_ARGS__);                 \
+    } while (0)
 
 /* Shorthand domain aliases for macro use */
 #define MBIM    LOG_DOM_MBIM

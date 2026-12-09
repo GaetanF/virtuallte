@@ -50,7 +50,7 @@ struct ims_reg_identity {
     char contact_user[64];
     char k[64];
     char opc[64];
-    char amf[16];
+    bool opc_from_op;        /* OPc converted from [sim] op= (crypto diag) */
     bool mmtel;              /* advertise MMTel (voice) in Contact */
 };
 

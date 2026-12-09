@@ -23,6 +23,18 @@ struct ue_device_identity {
  * "hplmn" is accepted only as an equivalent spelling (5 or 6 digits, the
  * IMSI prefix, mnc_length = its length - 3) and is not stored.
  */
+/*
+ * Where sim.opc came from: the built-in value (no op or opc in the file),
+ * [sim] opc= (the OPc itself), or [sim] op= (the operator key OP, converted
+ * at load to OPc = E_K(OP) xor OP, TS 35.206 4.1, with the file's key=).
+ * op and opc are exclusive in one file.
+ */
+enum ue_sim_opc_source {
+    UE_SIM_OPC_DEFAULT = 0,
+    UE_SIM_OPC_CONFIGURED,
+    UE_SIM_OPC_FROM_OP,
+};
+
 struct ue_sim_profile {
     bool sim_present;
     char imsi[32];   /* digits only, MCC + MNC + MSIN, at most 15 (TS 23.003 2.2) */
@@ -30,8 +42,8 @@ struct ue_sim_profile {
     uint8_t mnc_length; /* 2 or 3; 0 = unknown, refused by validation */
     char msisdn[24]; /* optional, [+]digits (max 20); empty = unset */
     char key[64];
-    char opc[64];
-    char amf[16];
+    char opc[64];    /* always the OPc (hex), whatever key the file used */
+    enum ue_sim_opc_source opc_source; /* for the crypto diag line and docs only */
 };
 
 struct ue_network_profile {
@@ -64,8 +76,19 @@ struct ue_ran_config {
     uint8_t rls_version[3];
 };
 
+/* [ims] ipsec: no fallback mode, a Security-Client is either sent or not. */
+enum ue_ims_ipsec_mode { UE_IMS_IPSEC_DISABLED = 0, UE_IMS_IPSEC_REQUIRED };
+/* [ims] ipsec_policy: the algorithms the UE offers (TS 33.203). */
+enum ue_ims_ipsec_policy { UE_IMS_IPSEC_POLICY_STANDARD = 0,
+                           UE_IMS_IPSEC_POLICY_LAB_COMPAT };
+
+const char *ue_ims_ipsec_mode_name(enum ue_ims_ipsec_mode m);
+const char *ue_ims_ipsec_policy_name(enum ue_ims_ipsec_policy p);
+
 struct ue_ims_config {
     bool enabled;
+    enum ue_ims_ipsec_mode ipsec;          /* default DISABLED */
+    enum ue_ims_ipsec_policy ipsec_policy; /* default STANDARD */
     /* Empty values retain the IMSI/PLMN-derived identities. */
     char realm[96];
     char impi[160];
@@ -133,6 +156,11 @@ struct ue_usb_config {
     bool usbip_auto_attach;
 };
 
+/* [diag] crypto: the crypto diagnostic channel (log.h), off by default. */
+struct ue_diag_config {
+    bool crypto;
+};
+
 /* [debug]: diagnostics, not product behaviour. */
 struct ue_debug_config {
     /* EP0 loop safety net (ms): it never waits longer, and a tick that
@@ -152,6 +180,7 @@ struct ue_instance_config {
     struct ue_usb_config usb;
     struct ue_logging_config logging;
     struct ue_debug_config debug;
+    struct ue_diag_config diag;
 };
 
 int ue_instance_config_set_defaults(struct ue_instance_config *cfg);

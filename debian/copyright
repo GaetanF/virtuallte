@@ -5,6 +5,8 @@ Source: https://github.com/gaetanf/virtuallte
 Files: *
 Copyright: 2025-2026 Gaëtan Ferez <gaetan@ferez.fr>
 License: AGPL-3.0-or-later
+Comment: The daemon links dynamically against OpenSSL libcrypto (Apache-2.0,
+ packaged separately), which is compatible with AGPL-3.0-or-later.
 
 Files: third_party/.cache/pjproject-2.18/*
 Copyright: 2008-2026 Teluu Inc.

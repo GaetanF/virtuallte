@@ -7,7 +7,10 @@
  *   not carry the values (ordinary logs);
  * - at TRACE the 401 is logged as received, keys included;
  * - a pcap record is the packet byte for byte (headers, checksum, keys),
- *   in a file created 0640 whatever the umask.
+ *   in a file created 0640 whatever the umask;
+ * - with a conforming 401, K, OPc, CK, IK, RES and HA1 are in no log line,
+ *   even at TRACE, while the crypto diagnostic is off; once it is on, each
+ *   is on the [crypto] line of its step and still on no other line.
  */
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -17,6 +20,7 @@
 
 #include "../src/common/log.h"
 #include "../src/common/pcap_writer.h"
+#include "../src/ims_service/ims_digest.h"
 #include "../src/runtime/ue_instance_config.h"
 #include "../src/ue_engine/ue_nas_security.h"
 
@@ -32,6 +36,7 @@ static const uint8_t RAND[16] = {0x23,0x55,0x3c,0xbe,0x96,0x37,0xa8,0x9d,
 static const uint8_t SQN[6] = {0xff,0x9b,0xb4,0xd0,0xb6,0x07};
 static const uint8_t AMF[2] = {0xb9,0xb9};
 static char NONCE[64];
+static uint8_t CHALLENGE[32];   /* RAND || AUTN, as sent in NONCE */
 
 static void hex_to(const char *h, uint8_t *o, size_t n)
 {
@@ -60,6 +65,7 @@ static void make_nonce(char *out)
     memcpy(raw + 22, AMF, 2);
     memcpy(raw + 24, r.mac_a, 8);
     raw[32] = 0;
+    memcpy(CHALLENGE, raw, 32);
     for (size_t i = 0; i < 32; i += 3) {
         uint32_t v = (uint32_t)raw[i] << 16 | (uint32_t)raw[i + 1] << 8 |
                      (i + 2 < 32 ? raw[i + 2] : 0);
@@ -119,38 +125,58 @@ static int find_count(const char *hay, size_t n, const char *needle)
 
 struct run {
     char response[64];
+    char username[160];     /* from the Authorization answering the 401 */
+    char realm[96];
     unsigned anomalies;
     char *log;
     size_t log_len;
 };
+
+static const char LOG_PATH[] = "tests/.ims_aka_conformance_test.log";
+
+/* stderr into LOG_PATH; returns the saved descriptor. */
+static int capture_begin(void)
+{
+    int saved, fd;
+
+    fflush(stderr);
+    saved = dup(STDERR_FILENO);
+    fd = open(LOG_PATH, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    assert(saved >= 0 && fd >= 0);
+    assert(dup2(fd, STDERR_FILENO) == STDERR_FILENO);
+    close(fd);
+    return saved;
+}
+
+static void capture_end(int saved, struct run *out)
+{
+    fflush(stderr);
+    assert(dup2(saved, STDERR_FILENO) == STDERR_FILENO);
+    close(saved);
+    out->log = slurp(LOG_PATH, &out->log_len);
+    unlink(LOG_PATH);
+}
 
 /* One registration: 401 (no qop, so the response is deterministic) with or
  * without the keys, then 200. stderr is captured into run->log. */
 static void run_register(bool keys, enum log_level lvl, bool malformed,
                          struct run *out)
 {
-    static const char log_path[] = "tests/.ims_aka_conformance_test.log";
     struct ue_instance_config cfg;
     struct ims_service *svc;
     struct sip_peer peer;
     struct peer_msg m, reg1;
     char www[512];
     const char *r;
-    int saved, fd;
+    int saved;
 
     memset(out, 0, sizeof(*out));
-    fflush(stderr);
-    saved = dup(STDERR_FILENO);
-    fd = open(log_path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
-    assert(saved >= 0 && fd >= 0);
-    assert(dup2(fd, STDERR_FILENO) == STDERR_FILENO);
-    close(fd);
+    saved = capture_begin();
     log_set_domain_level(LOG_DOM_IMS, lvl);
 
     assert(ue_instance_config_set_defaults(&cfg) == 0);
     snprintf(cfg.sim.key, sizeof(cfg.sim.key), "%s", K_HEX);
     snprintf(cfg.sim.opc, sizeof(cfg.sim.opc), "%s", OPC_HEX);
-    snprintf(cfg.sim.amf, sizeof(cfg.sim.amf), "%s", "8000");
     assert(ims_service_init(&svc, &cfg) == 0);
     peer_init(&peer, svc);
     peer_activate(&peer);
@@ -169,6 +195,22 @@ static void run_register(bool keys, enum log_level lvl, bool malformed,
     r += 10;
     assert(strchr(r, '"') && strchr(r, '"') - r < (long)sizeof(out->response));
     memcpy(out->response, r, (size_t)(strchr(r, '"') - r));
+    {
+        static const char *const names[] = { "username=\"", "realm=\"" };
+        char *const dst[] = { out->username, out->realm };
+        const size_t cap[] = { sizeof(out->username), sizeof(out->realm) };
+
+        for (int i = 0; i < 2; i++) {
+            const char *v = strstr(strstr(m.text, "Authorization:"), names[i]);
+            const char *e;
+
+            assert(v);
+            v += strlen(names[i]);
+            e = strchr(v, '"');
+            assert(e && (size_t)(e - v) < cap[i]);
+            memcpy(dst[i], v, (size_t)(e - v));
+        }
+    }
     peer_respond(&peer, &m, 200, "OK",
                  "Contact: <sip:208010123456789@10.60.0.2:5062>;expires=3600\r\n"
                  "P-Associated-URI: <sip:+33600000001@ims.test>\r\n",
@@ -193,11 +235,7 @@ static void run_register(bool keys, enum log_level lvl, bool malformed,
         pthread_join(th, NULL);
     }
     ims_service_destroy(svc);
-    fflush(stderr);
-    assert(dup2(saved, STDERR_FILENO) == STDERR_FILENO);
-    close(saved);
-    out->log = slurp(log_path, &out->log_len);
-    unlink(log_path);
+    capture_end(saved, out);
 }
 
 static int has_secret(const char *s, size_t n)
@@ -231,6 +269,262 @@ static void test_registration(void)
     free(plain.log);
     free(leaky.log);
     free(traced.log);
+}
+
+/* --- the crypto diagnostic (LOG_CRYPTO) --------------------------------- */
+
+enum { S_K, S_OPC, S_CK, S_IK, S_RES, S_HA1, S_COUNT };
+
+struct expected {
+    char secret[S_COUNT][33];   /* hex; RES is 16 digits */
+    char rand[33], autn[33];
+};
+
+static void to_hex(const uint8_t *b, size_t n, char *out)
+{
+    for (size_t i = 0; i < n; i++)
+        sprintf(out + 2 * i, "%02x", b[i]);
+    out[2 * n] = '\0';
+}
+
+/* What the UE must compute from the challenge it got (RAND, AUTN), with
+ * the username and realm it answered with. */
+static void expect_from_run(const struct run *run, struct expected *x)
+{
+    uint8_t k[16], opc[16], sqn[6], buf[256];
+    const uint8_t *rand = CHALLENGE, *autn = CHALLENGE + 16;
+    struct ue_milenage_result r;
+    size_t n;
+
+    hex_to(K_HEX, k, 16);
+    hex_to(OPC_HEX, opc, 16);
+    memset(sqn, 0, sizeof(sqn));
+    assert(ue_milenage_compute(opc, k, rand, sqn, autn + 6, &r) == 0);
+    for (int i = 0; i < 6; i++)
+        sqn[i] = autn[i] ^ r.ak[i];
+    assert(ue_milenage_compute(opc, k, rand, sqn, autn + 6, &r) == 0);
+    assert(!memcmp(r.mac_a, autn + 8, 8));
+    to_hex(k, 16, x->secret[S_K]);
+    to_hex(opc, 16, x->secret[S_OPC]);
+    to_hex(r.ck, 16, x->secret[S_CK]);
+    to_hex(r.ik, 16, x->secret[S_IK]);
+    to_hex(r.res, 8, x->secret[S_RES]);
+    /* HA1 = MD5(username ":" realm ":" RES) (RFC 3310 3.3) */
+    n = (size_t)snprintf((char *)buf, sizeof(buf), "%s:%s:",
+                         run->username, run->realm);
+    assert(n + 8 <= sizeof(buf));
+    memcpy(buf + n, r.res, 8);
+    ims_md5_hex(buf, n + 8, x->secret[S_HA1]);
+    to_hex(rand, 16, x->rand);
+    to_hex(autn, 16, x->autn);
+}
+
+static bool is_crypto_line(const char *line)
+{
+    return strstr(line, "][CRY][crypto] crypto: ") != NULL;
+}
+
+/* Counts the log lines that are (crypto) or are not (!crypto) crypto lines,
+ * of the step when given, holding needle when given. */
+static int count_lines(const struct run *run, bool crypto, const char *step,
+                       const char *needle)
+{
+    char *copy = malloc(run->log_len + 1), *save = NULL, *line;
+    int c = 0;
+
+    assert(copy);
+    memcpy(copy, run->log, run->log_len);
+    copy[run->log_len] = '\0';
+    for (line = strtok_r(copy, "\n", &save); line;
+         line = strtok_r(NULL, "\n", &save)) {
+        if (is_crypto_line(line) != crypto)
+            continue;
+        if (step) {
+            char label[96];
+
+            snprintf(label, sizeof(label), "crypto: %s (", step);
+            if (!strstr(line, label))
+                continue;
+        }
+        if (!needle || strstr(line, needle))
+            c++;
+    }
+    free(copy);
+    return c;
+}
+
+static void assert_no_ordinary_secret(const struct run *run,
+                                      const struct expected *x)
+{
+    for (int i = 0; i < S_COUNT; i++) {
+        if (count_lines(run, false, NULL, x->secret[i])) {
+            fprintf(stderr, "secret %d (%s) on an ordinary line:\n%s\n",
+                    i, x->secret[i], run->log);
+            assert(0);
+        }
+    }
+}
+
+static void set_global_trace(void)
+{
+    log_set_level(LOG_LVL_TRACE);
+    log_set_domain_level(LOG_DOM_ALL, LOG_LVL_TRACE);
+}
+
+static void restore_levels(void)
+{
+    log_set_level(LOG_LVL_INFO);
+    log_set_domain_level(LOG_DOM_ALL, LOG_LVL_INFO);
+}
+
+/* Diagnostic off, everything at TRACE, a conforming 401 (no ck/ik): no
+ * secret in any line, SIP dumps included. */
+static void test_ims_aka_no_secret_at_trace(void)
+{
+    struct expected x;
+    struct run run;
+
+    assert(!log_crypto_enabled());
+    /* PJSIP's own level was fixed at the first engine init (INFO): its
+     * internal trace is not covered here; it never sees RES or HA1. */
+    set_global_trace();
+    run_register(false, LOG_LVL_TRACE, false, &run);
+    restore_levels();
+    expect_from_run(&run, &x);
+    /* not vacuous: the TRACE dumps are there */
+    assert(find_count(run.log, run.log_len, "WWW-Authenticate:") >= 1);
+    assert(find_count(run.log, run.log_len, "Authorization:") >= 1);
+    assert(count_lines(&run, true, NULL, NULL) == 0);
+    for (int i = 0; i < S_COUNT; i++) {
+        if (find_count(run.log, run.log_len, x.secret[i])) {
+            fprintf(stderr, "secret %d (%s) logged with the diagnostic off:\n%s\n",
+                    i, x.secret[i], run.log);
+            assert(0);
+        }
+    }
+    free(run.log);
+}
+
+/* Diagnostic on: each value on its own step's [crypto] line, and on no
+ * ordinary line. */
+static void test_ims_aka_crypto_lines(void)
+{
+    static const char ch[] = "IMS-AKA challenge", f5[] = "Milenage f5 AK",
+                      f1[] = "Milenage f1 MAC-A", f24[] = "Milenage f2-f4",
+                      ha1[] = "IMS digest HA1", rsp[] = "IMS digest response";
+    struct expected x;
+    struct run run;
+
+    set_global_trace();
+    log_crypto_set_enabled(true);
+    run_register(false, LOG_LVL_TRACE, false, &run);
+    log_crypto_set_enabled(false);
+    restore_levels();
+    expect_from_run(&run, &x);
+
+    if (count_lines(&run, true, NULL, NULL) == 0) {
+        fprintf(stderr, "no [crypto] line:\n%s\n", run.log);
+        assert(0);
+    }
+    assert(count_lines(&run, true, ch, x.rand) >= 1);
+    assert(count_lines(&run, true, ch, x.autn) >= 1);
+    assert(count_lines(&run, true, ch, "TS 33.203 6.1.1; RFC 3310 3.2") >= 1);
+    assert(count_lines(&run, true, f5, x.secret[S_K]) >= 1);
+    assert(count_lines(&run, true, f5, x.secret[S_OPC]) >= 1);
+    assert(count_lines(&run, true, f1, "match") >= 1);
+    assert(count_lines(&run, true, f1, "MISMATCH") == 0);
+    assert(count_lines(&run, true, f24, x.secret[S_RES]) >= 1);
+    assert(count_lines(&run, true, f24, x.secret[S_CK]) >= 1);
+    assert(count_lines(&run, true, f24, x.secret[S_IK]) >= 1);
+    assert(count_lines(&run, true, ha1, x.secret[S_RES]) >= 1);
+    assert(count_lines(&run, true, ha1, x.secret[S_HA1]) >= 1);
+    assert(count_lines(&run, true, ha1, run.username) >= 1);
+    assert(count_lines(&run, true, ha1, "RFC 3310 3.3; RFC 2617 3.2.2.2") >= 1);
+    assert(count_lines(&run, true, rsp, run.response) >= 1);
+    assert_no_ordinary_secret(&run, &x);
+    free(run.log);
+}
+
+/* The nonce of NONCE with one MAC-A bit flipped. */
+static void make_bad_mac_nonce(char *out)
+{
+    static const char t[] =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    uint8_t raw[33];
+    size_t o = 0;
+
+    memcpy(raw, CHALLENGE, 32);
+    raw[24] ^= 0x01;                    /* first byte of MAC-A */
+    raw[32] = 0;
+    for (size_t i = 0; i < 32; i += 3) {
+        uint32_t v = (uint32_t)raw[i] << 16 | (uint32_t)raw[i + 1] << 8 |
+                     (i + 2 < 32 ? raw[i + 2] : 0);
+        out[o++] = t[v >> 18];
+        out[o++] = t[(v >> 12) & 63];
+        out[o++] = i + 1 < 32 ? t[(v >> 6) & 63] : '=';
+        out[o++] = i + 2 < 32 ? t[v & 63] : '=';
+    }
+    out[o] = '\0';
+}
+
+/* Diagnostic on, a 401 whose MAC-A is wrong: the challenge and Milenage
+ * lines are there (f1 shows the mismatch), and no digest is computed, so
+ * there is no HA1 or response line. The UE answers with no REGISTER. */
+static void test_ims_aka_crypto_lines_mac_failure(void)
+{
+    char bad[64], www[512];
+    struct ue_instance_config cfg;
+    struct ims_service *svc;
+    struct sip_peer peer;
+    struct peer_msg m, reg1;
+    struct run run;
+    int saved;
+
+    make_bad_mac_nonce(bad);
+    memset(&run, 0, sizeof(run));
+    set_global_trace();
+    log_crypto_set_enabled(true);
+    saved = capture_begin();
+
+    assert(ue_instance_config_set_defaults(&cfg) == 0);
+    snprintf(cfg.sim.key, sizeof(cfg.sim.key), "%s", K_HEX);
+    snprintf(cfg.sim.opc, sizeof(cfg.sim.opc), "%s", OPC_HEX);
+    assert(ims_service_init(&svc, &cfg) == 0);
+    peer_init(&peer, svc);
+    peer_activate(&peer);
+    assert(peer_wait(&peer, "REGISTER ", 3000, &reg1) == 0);
+    snprintf(www, sizeof(www),
+             "WWW-Authenticate: Digest realm=\"%s\", nonce=\"%s\", "
+             "algorithm=AKAv1-MD5\r\n", REALM, bad);
+    peer_respond(&peer, &reg1, 401, "Unauthorized", www, NULL, NULL, 0);
+    /* network not authenticated: no answer to the challenge */
+    assert(peer_wait(&peer, "REGISTER ", 500, &m) != 0);
+    {
+        struct stopper st = { .svc = svc };
+        pthread_t th;
+
+        assert(pthread_create(&th, NULL, stop_thread, &st) == 0);
+        if (peer_wait(&peer, "REGISTER ", 1000, &m) == 0)
+            peer_respond(&peer, &m, 200, "OK", NULL, NULL, NULL, 0);
+        pthread_join(th, NULL);
+    }
+    ims_service_destroy(svc);
+    capture_end(saved, &run);
+    log_crypto_set_enabled(false);
+    restore_levels();
+
+    assert(count_lines(&run, true, "IMS-AKA challenge", NULL) >= 1);
+    assert(count_lines(&run, true, "Milenage f5 AK", K_HEX) >= 1);
+    assert(count_lines(&run, true, "Milenage f1 MAC-A", "(MISMATCH)") >= 1);
+    assert(count_lines(&run, true, "Milenage f1 MAC-A", "(match)") == 0);
+    assert(count_lines(&run, true, "Milenage f2-f4", NULL) >= 1);
+    if (count_lines(&run, true, "IMS digest HA1", NULL) ||
+        count_lines(&run, true, "IMS digest response", NULL)) {
+        fprintf(stderr, "digest line after a MAC failure:\n%s\n", run.log);
+        assert(0);
+    }
+    assert(find_count(run.log, run.log_len, "IMS AKA: MAC mismatch") >= 1);
+    free(run.log);
 }
 
 static void test_pcap(const char *pcap_path)
@@ -280,6 +574,10 @@ int main(void)
     make_nonce(NONCE);
     test_pcap("tests/.ims_aka_conformance_test.pcap");
     test_registration();
+    /* After test_registration: PJSIP keeps the level of its first init. */
+    test_ims_aka_no_secret_at_trace();
+    test_ims_aka_crypto_lines();
+    test_ims_aka_crypto_lines_mac_failure();
     printf("ims_aka_conformance_test: OK\n");
     return 0;
 }

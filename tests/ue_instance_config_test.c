@@ -23,7 +23,7 @@ static void write_config_file(const char *path)
             "mnc_length = 2\n"
             "iccid = 8901000000000000001\n"
             "key = 00112233445566778899aabbccddeeff\n"
-            "op = 63bfa50ee6523365ff14c1f45f88737d\n"
+            "opc = 63bfa50ee6523365ff14c1f45f88737d\n"
             "amf = 8000\n"
             "\n"
             "[network]\n"
@@ -233,6 +233,74 @@ static void test_voice(void)
     assert(ue_instance_config_validate(&cfg) != 0);
     assert(load_snippet(&cfg, "[ims]\nenabled=false\n[voice]\nenabled=true\n") == 0);
     assert(ue_instance_config_validate(&cfg) != 0);
+}
+
+static void test_bool_keys(void)
+{
+    static const struct { const char *sec, *key, *extra; } k[] = {
+        { "sim", "sim_present", "" },
+        { "ims", "enabled", "" },
+        { "sms", "enabled", "" },
+        { "voice", "enabled", "" },
+        { "pcap", "enabled", "" },
+        { "diag", "crypto", "" },
+        { "usbip", "auto_attach", "" },
+    };
+    static const char *const yes[] = { "1", "true", "YES", "On" };
+    static const char *const no[] = { "0", "False", "no", "OFF" };
+    struct ue_instance_config cfg;
+    char buf[128], want[64];
+    size_t i, j;
+
+    for (i = 0; i < sizeof(k) / sizeof(k[0]); i++) {
+        snprintf(buf, sizeof(buf), "[%s]\n%s=garbage\n", k[i].sec, k[i].key);
+        assert(load_snippet(&cfg, buf) != 0);
+        snprintf(want, sizeof(want), "[%s] %s=garbage", k[i].sec, k[i].key);
+        assert(strstr(g_err, want));
+        snprintf(buf, sizeof(buf), "[%s]\n%s=\n", k[i].sec, k[i].key);
+        assert(load_snippet(&cfg, buf) != 0);
+        for (j = 0; j < 4; j++) {
+            snprintf(buf, sizeof(buf), "[%s]\n%s=%s\n", k[i].sec, k[i].key, yes[j]);
+            assert(load_snippet(&cfg, buf) == 0);
+            snprintf(buf, sizeof(buf), "[%s]\n%s=%s\n", k[i].sec, k[i].key, no[j]);
+            assert(load_snippet(&cfg, buf) == 0);
+        }
+    }
+}
+
+static void test_ims_ipsec_keys(void)
+{
+    struct ue_instance_config cfg;
+
+    assert(ue_instance_config_set_defaults(&cfg) == 0);
+    assert(cfg.ims.ipsec == UE_IMS_IPSEC_DISABLED);
+    assert(cfg.ims.ipsec_policy == UE_IMS_IPSEC_POLICY_STANDARD);
+    assert(!strcmp(ue_ims_ipsec_mode_name(UE_IMS_IPSEC_DISABLED), "disabled"));
+    assert(!strcmp(ue_ims_ipsec_mode_name(UE_IMS_IPSEC_REQUIRED), "required"));
+    assert(!strcmp(ue_ims_ipsec_policy_name(UE_IMS_IPSEC_POLICY_STANDARD), "standard"));
+    assert(!strcmp(ue_ims_ipsec_policy_name(UE_IMS_IPSEC_POLICY_LAB_COMPAT), "lab-compat"));
+
+    assert(load_snippet(&cfg, "[ims]\nipsec=required\n") == 0);
+    assert(cfg.ims.ipsec == UE_IMS_IPSEC_REQUIRED);
+    assert(load_snippet(&cfg, "[ims]\nipsec=Disabled\n") == 0);
+    assert(cfg.ims.ipsec == UE_IMS_IPSEC_DISABLED);
+    assert(load_snippet(&cfg, "[ims]\nipsec_policy=lab-compat\n") == 0);
+    assert(cfg.ims.ipsec_policy == UE_IMS_IPSEC_POLICY_LAB_COMPAT);
+    assert(load_snippet(&cfg, "[ims]\nipsec_policy=STANDARD\n") == 0);
+    assert(cfg.ims.ipsec_policy == UE_IMS_IPSEC_POLICY_STANDARD);
+
+    assert(load_snippet(&cfg, "[ims]\nipsec=preferred\n") != 0);
+    assert(strstr(g_err, "[ims] ipsec=preferred: expected disabled or required "
+                         "(there is no fallback mode)"));
+    assert(load_snippet(&cfg, "[ims]\nipsec=\n") != 0);
+    assert(strstr(g_err, "[ims] ipsec="));
+    assert(load_snippet(&cfg, "[ims]\nipsec_policy=lab_compat\n") != 0);
+    assert(strstr(g_err, "expected standard or lab-compat"));
+    assert(load_snippet(&cfg, "[ims]\nipsec_policy=\n") != 0);
+    assert(load_snippet(&cfg, "[ims]\nipsec_foo=1\n") != 0);
+    assert(strstr(g_err, "[ims] ipsec_foo: unknown key"));
+    assert(load_snippet(&cfg, "[ims]\nipsec_port_range=5100-5199\n") != 0);
+    assert(strstr(g_err, "unknown key"));
 }
 
 static void test_usb(void)
@@ -505,6 +573,33 @@ static void test_logging(void)
     assert(strstr(g_err, "radio") && strstr(g_err, "unknown domain"));
 }
 
+static void test_diag(void)
+{
+    struct ue_instance_config cfg;
+
+    assert(ue_instance_config_set_defaults(&cfg) == 0);
+    assert(!cfg.diag.crypto);
+    assert(load_snippet(&cfg, "[diag]\ncrypto=true\n") == 0);
+    assert(cfg.diag.crypto);
+    assert(load_snippet(&cfg, "[diag]\ncrypto=yes\n") == 0);
+    assert(cfg.diag.crypto);
+    assert(load_snippet(&cfg, "[diag]\ncrypto=off\n") == 0);
+    assert(!cfg.diag.crypto);
+    /* A repeated key: the last one wins, as in the other sections. */
+    assert(load_snippet(&cfg, "[diag]\ncrypto=true\ncrypto=false\n") == 0);
+    assert(!cfg.diag.crypto);
+    assert(load_snippet(&cfg, "[diag]\ncrypto=maybe\n") != 0);
+    assert(strstr(g_err, "[diag] crypto=maybe: expected true or false"));
+    assert(load_snippet(&cfg, "[diag]\ncrypto=\n") != 0);
+    assert(load_snippet(&cfg, "[diag]\nother=1\n") != 0);
+    assert(strstr(g_err, "[diag] other: unknown key"));
+    /* The crypto channel is not a log domain: say where it is set. */
+    assert(load_snippet(&cfg, "[logging.domains]\ncrypto=trace\n") != 0);
+    assert(strstr(g_err, "[diag] crypto"));
+    assert(load_snippet(&cfg, "[logging.domains]\nradio=debug\n") != 0);
+    assert(!strstr(g_err, "[diag]"));
+}
+
 static void test_backstop(void)
 {
     struct ue_instance_config cfg;
@@ -535,11 +630,190 @@ static void test_example(void)
     assert(ue_instance_config_finalize(&cfg, 1, false) == 0);
 }
 
+/* TS 35.208 test set 1: K, OP and the OPc that E_K(OP) xor OP gives. */
+#define SET1_K   "465b5ce8b199b49faa5f0a2ee238a6bc"
+#define SET1_OP  "cdc202d5123e20f62b6d676ac72cb318"
+#define SET1_OPC "cd63cb71954a9f4e48a5994e37a02baf"
+
+#define OP_WARN "[sim] op= is converted to OPc with key"
+
+/* load_snippet with stderr (the log output) captured into log. */
+static int load_snippet_logged(struct ue_instance_config *cfg, const char *text,
+                               char *log, size_t cap)
+{
+    char path[] = "/tmp/virtuallte-log-test-XXXXXX";
+    int fd = mkstemp(path), saved, rc;
+    ssize_t n;
+
+    assert(fd >= 0 && cap > 1);
+    unlink(path);
+    fflush(stderr);
+    saved = dup(STDERR_FILENO);
+    assert(saved >= 0);
+    assert(dup2(fd, STDERR_FILENO) == STDERR_FILENO);
+    rc = load_snippet(cfg, text);
+    fflush(stderr);
+    assert(dup2(saved, STDERR_FILENO) == STDERR_FILENO);
+    close(saved);
+    assert(lseek(fd, 0, SEEK_SET) == 0);
+    n = read(fd, log, cap - 1);
+    assert(n >= 0);
+    log[n] = '\0';
+    close(fd);
+    return rc;
+}
+
+static int count_lines_with(const char *text, const char *needle)
+{
+    int count = 0;
+    const char *line = text;
+
+    while (*line) {
+        const char *end = strchr(line, '\n');
+        size_t len = end ? (size_t)(end - line) : strlen(line);
+        char buf[512];
+
+        snprintf(buf, sizeof(buf), "%.*s", (int)len, line);
+        if (strstr(buf, needle))
+            count++;
+        line += len + (end ? 1 : 0);
+    }
+    return count;
+}
+
+static void test_op_warn_logged_once_without_values(void)
+{
+    struct ue_instance_config cfg;
+    char log[4096];
+
+    assert(load_snippet_logged(&cfg, "[sim]\nkey=" SET1_K "\nop=" SET1_OP "\n",
+                               log, sizeof(log)) == 0);
+    assert(count_lines_with(log, OP_WARN) == 1);
+    assert(!strstr(log, SET1_OP) && !strstr(log, SET1_K) && !strstr(log, SET1_OPC));
+
+    assert(load_snippet_logged(&cfg, "[sim]\nkey=" SET1_K "\nopc=" SET1_OPC "\n",
+                               log, sizeof(log)) == 0);
+    assert(count_lines_with(log, OP_WARN) == 0);
+    assert(!strstr(log, SET1_K) && !strstr(log, SET1_OPC));
+}
+
+static void test_opc_default_source(void)
+{
+    struct ue_instance_config cfg;
+
+    assert(ue_instance_config_set_defaults(&cfg) == 0);
+    assert(cfg.sim.opc_source == UE_SIM_OPC_DEFAULT);
+    /* A file without op or opc keeps the built-in OPc. */
+    assert(load_snippet(&cfg, "[sim]\nkey=" SET1_K "\n") == 0);
+    assert(cfg.sim.opc_source == UE_SIM_OPC_DEFAULT);
+    assert(!strcmp(cfg.sim.opc, "63bfa50ee6523365ff14c1f45f88737d"));
+}
+
+static void test_key_and_opc_hex(void)
+{
+    struct ue_instance_config cfg;
+    static const char *bad[] = {
+        "xyz", "465b5ce8b199b49faa5f0a2ee238a6b", "465b5ce8b199b49faa5f0a2ee238a6bc00",
+        "465b5ce8b199b49faa5f0a2ee238a6bg", "",
+    };
+    char text[160];
+    size_t i;
+
+    for (i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        snprintf(text, sizeof(text), "[sim]\nkey=%s\n", bad[i]);
+        assert(load_snippet(&cfg, text) < 0);
+        assert(strstr(g_err, "[sim] key: expected 32 hex digits"));
+        assert(!bad[i][0] || !strstr(g_err, bad[i]));
+
+        snprintf(text, sizeof(text), "[sim]\nopc=%s\n", bad[i]);
+        assert(load_snippet(&cfg, text) < 0);
+        assert(strstr(g_err, "[sim] opc: expected 32 hex digits"));
+        assert(!bad[i][0] || !strstr(g_err, bad[i]));
+    }
+    /* Upper-case hex digits are hex digits. */
+    assert(load_snippet(&cfg, "[sim]\nkey=465B5CE8B199B49FAA5F0A2EE238A6BC\n"
+                              "opc=CD63CB71954A9F4E48A5994E37A02BAF\n") == 0);
+}
+
+static void test_op_converted_to_opc(void)
+{
+    struct ue_instance_config cfg;
+
+    assert(load_snippet(&cfg, "[sim]\nkey=" SET1_K "\nop=" SET1_OP "\n") == 0);
+    assert(strcmp(cfg.sim.opc, SET1_OPC) == 0);
+    assert(cfg.sim.opc_source == UE_SIM_OPC_FROM_OP);
+    assert(!strcmp(cfg.sim.key, SET1_K));
+}
+
+static void test_op_before_key(void)
+{
+    struct ue_instance_config cfg;
+
+    assert(load_snippet(&cfg, "[sim]\nop=" SET1_OP "\nkey=" SET1_K "\n") == 0);
+    assert(strcmp(cfg.sim.opc, SET1_OPC) == 0);
+    assert(cfg.sim.opc_source == UE_SIM_OPC_FROM_OP);
+}
+
+static void test_opc_kept_verbatim(void)
+{
+    struct ue_instance_config cfg;
+
+    assert(load_snippet(&cfg, "[sim]\nkey=" SET1_K "\nopc=" SET1_OPC "\n") == 0);
+    assert(strcmp(cfg.sim.opc, SET1_OPC) == 0);
+    assert(cfg.sim.opc_source == UE_SIM_OPC_CONFIGURED);
+}
+
+static void test_op_and_opc_exclusive(void)
+{
+    struct ue_instance_config cfg;
+
+    assert(load_snippet(&cfg, "[sim]\nkey=" SET1_K "\nop=" SET1_OP
+                              "\nopc=" SET1_OPC "\n") < 0);
+    assert(strstr(g_err, "op and opc are exclusive"));
+    assert(!strstr(g_err, SET1_OP) && !strstr(g_err, SET1_OPC) &&
+           !strstr(g_err, SET1_K));
+    assert(load_snippet(&cfg, "[sim]\nopc=" SET1_OPC "\nkey=" SET1_K
+                              "\nop=" SET1_OP "\n") < 0);
+    assert(strstr(g_err, "op and opc are exclusive"));
+}
+
+static void test_op_bad_hex(void)
+{
+    struct ue_instance_config cfg;
+
+    /* The error names the key, never the secret value. */
+    assert(load_snippet(&cfg, "[sim]\nkey=" SET1_K "\nop=xyz\n") < 0);
+    assert(strstr(g_err, "[sim] op: expected 32 hex digits"));
+    assert(!strstr(g_err, "xyz"));
+    assert(load_snippet(&cfg, "[sim]\nkey=" SET1_K
+                              "\nop=cdc202d5123e20f62b6d676ac72cb31\n") < 0);
+    assert(strstr(g_err, "[sim] op: expected 32 hex digits"));
+    assert(!strstr(g_err, "cdc202d5123e20f62b6d676ac72cb31"));
+    assert(load_snippet(&cfg, "[sim]\nkey=" SET1_K "\nop=" SET1_OP "00\n") < 0);
+    assert(strstr(g_err, "[sim] op: expected 32 hex digits"));
+    assert(!strstr(g_err, SET1_OP));
+}
+
+static void test_op_needs_key(void)
+{
+    struct ue_instance_config cfg;
+
+    /* The built-in K is never used to convert a configured OP. */
+    assert(load_snippet(&cfg, "[sim]\nop=" SET1_OP "\n") < 0);
+    assert(strstr(g_err, "[sim] op") && strstr(g_err, "key"));
+    assert(!strstr(g_err, SET1_OP));
+    assert(load_snippet(&cfg, "[sim]\nop=" SET1_OP "\nkey=nothex\n") < 0);
+    assert(strstr(g_err, "[sim] key: expected 32 hex digits"));
+    assert(!strstr(g_err, "nothex") && !strstr(g_err, SET1_OP));
+}
+
 int main(void)
 {
     test_defaults_and_finalize();
     test_load_file();
     test_voice();
+    test_ims_ipsec_keys();
+    test_bool_keys();
     test_usb();
     test_rls_version();
     test_sim_identity();
@@ -547,7 +821,17 @@ int main(void)
     test_msisdn();
     test_retired_keys();
     test_logging();
+    test_diag();
     test_backstop();
     test_example();
+    test_op_converted_to_opc();
+    test_op_before_key();
+    test_opc_kept_verbatim();
+    test_op_and_opc_exclusive();
+    test_op_bad_hex();
+    test_op_needs_key();
+    test_op_warn_logged_once_without_values();
+    test_opc_default_source();
+    test_key_and_opc_hex();
     return 0;
 }

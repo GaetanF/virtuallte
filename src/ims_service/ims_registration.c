@@ -1,5 +1,6 @@
 #include "ims_registration.h"
 
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -7,6 +8,7 @@
 #include <sys/random.h>
 
 #include "../common/log.h"
+#include "../common/secure_zero.h"
 #include "../ue_engine/ue_nas_security.h"
 #include "ims_digest.h"
 
@@ -23,19 +25,28 @@ static const char k_mmtel_tag[] =
 /* helpers                                                                   */
 /* ------------------------------------------------------------------------ */
 
-static void random_hex(char *out, size_t out_sz, size_t nbytes)
+/* A Call-ID, From tag or cnonce from the system entropy source. There is no
+ * fallback: a predictable value would let an observer guess the next
+ * identifiers, so a failure is reported and nothing is sent. Returns 0, or
+ * -1 with out = "". */
+static int random_hex(char *out, size_t out_sz, size_t nbytes)
 {
     uint8_t b[16];
     size_t i;
 
+    out[0] = '\0';
     if (nbytes > sizeof(b))
         nbytes = sizeof(b);
-    if (getentropy(b, nbytes) != 0)
-        for (i = 0; i < nbytes; i++)
-            b[i] = (uint8_t)rand();
-    out[0] = '\0';
+    if (getentropy(b, nbytes) != 0) {
+        int err = errno;
+
+        LOG_ERR(IMS, "IMS: no system entropy (getentropy: %s): no REGISTER sent",
+                strerror(err));
+        return -1;
+    }
     for (i = 0; i < nbytes && i * 2 + 2 < out_sz; i++)
         snprintf(out + i * 2, out_sz - i * 2, "%02x", b[i]);
+    return 0;
 }
 
 static int hex_nibble(char c)
@@ -94,34 +105,64 @@ static int b64_decode(const char *in, uint8_t *out, size_t cap)
     return (int)o;
 }
 
+/* Compares n bytes in a time that depends on n only, not on where a and b
+ * first differ, so a MAC check leaks nothing about the expected MAC. */
+static bool equal_ct(const uint8_t *a, const uint8_t *b, size_t n)
+{
+    uint8_t diff = 0;
+    size_t i;
+
+    for (i = 0; i < n; i++)
+        diff |= (uint8_t)(a[i] ^ b[i]);
+    return diff == 0;
+}
+
 /*
  * IMS AKA (RFC 3310, TS 33.203): nonce = base64(RAND || AUTN [|| server data]),
  * AUTN = SQN^AK || AMF || MAC-A. The digest password is RES.
+ *
+ * K, OPc and the Milenage outputs are wiped before every return. The crypto
+ * diagnostic reads them in place, before the wipe: nothing is copied for it.
  */
 static int aka_res(const struct ims_reg_identity *id, const char *nonce,
                    uint8_t res[8])
 {
     uint8_t raw[128], k[16], opc[16], sqn[6], amf[2];
     struct ue_milenage_result r;
-    int len, i;
+    int len, i, rc = -1;
 
+    memset(&r, 0, sizeof(r));
     len = b64_decode(nonce, raw, sizeof(raw));
     if (len < 32)
-        return -1;
+        goto out;
+    LOG_CRYPTO("IMS-AKA challenge", "TS 33.203 6.1.1; RFC 3310 3.2",
+               "nonce=base64(RAND||AUTN%s) RAND=%s AUTN=%s",
+               len > 32 ? "||server data" : "",
+               LOG_HEX(raw, 16), LOG_HEX(raw + 16, 16));
     if (parse_hex(id->k, k, 16) || parse_hex(id->opc, opc, 16))
-        return -1;
+        goto out;
     memcpy(amf, raw + 16 + 6, 2);           /* AMF as sent in AUTN */
     memset(sqn, 0, sizeof(sqn));
     if (ue_milenage_compute(opc, k, raw, sqn, amf, &r) < 0)
-        return -1;
+        goto out;
     for (i = 0; i < 6; i++)
         sqn[i] = raw[16 + i] ^ r.ak[i];
     if (ue_milenage_compute(opc, k, raw, sqn, amf, &r) < 0)
-        return -1;
-    if (memcmp(r.mac_a, raw + 16 + 8, 8) != 0)
-        return -2;                          /* network not authenticated */
+        goto out;
+    /* Logged before the MAC check: a MAC failure is when it is needed. */
+    if (log_crypto_enabled())
+        ue_milenage_log_crypto(k, opc, id->opc_from_op, raw, raw + 16, amf, &r);
+    if (!equal_ct(r.mac_a, raw + 16 + 8, 8)) {
+        rc = -2;                            /* network not authenticated */
+        goto out;
+    }
     memcpy(res, r.res, 8);
-    return 0;
+    rc = 0;
+out:
+    secure_zero(k, sizeof(k));
+    secure_zero(opc, sizeof(opc));
+    secure_zero(&r, sizeof(r));
+    return rc;
 }
 
 static uint64_t backoff_ms(unsigned failures)
@@ -144,17 +185,24 @@ static void enter_backoff(struct ims_registration *reg, uint64_t now_ms)
     forget_public_ids(reg);
 }
 
-static void new_binding(struct ims_registration *reg)
+/* Returns -1, with no Call-ID and no From tag, when entropy fails. */
+static int new_binding(struct ims_registration *reg)
 {
     char rnd[33];
 
-    random_hex(rnd, sizeof(rnd), 12);
+    reg->call_id[0] = '\0';
+    reg->from_tag[0] = '\0';
+    if (random_hex(rnd, sizeof(rnd), 12) != 0 ||
+        random_hex(reg->from_tag, sizeof(reg->from_tag), 6) != 0) {
+        reg->from_tag[0] = '\0';
+        return -1;
+    }
     snprintf(reg->call_id, sizeof(reg->call_id), "%s@virtuallte", rnd);
-    random_hex(reg->from_tag, sizeof(reg->from_tag), 6);
     reg->cseq = 0;
     reg->have_challenge = false;
     reg->nc = 0;
     reg->auth_rounds = 0;
+    return 0;
 }
 
 /* ------------------------------------------------------------------------ */
@@ -379,7 +427,7 @@ void ims_reg_identity_from_config(struct ims_reg_identity *id,
     snprintf(id->contact_user, sizeof(id->contact_user), "%s", cfg->sim.imsi);
     snprintf(id->k, sizeof(id->k), "%s", cfg->sim.key);
     snprintf(id->opc, sizeof(id->opc), "%s", cfg->sim.opc);
-    snprintf(id->amf, sizeof(id->amf), "%s", cfg->sim.amf);
+    id->opc_from_op = cfg->sim.opc_source == UE_SIM_OPC_FROM_OP;
     id->mmtel = cfg->voice.enabled;
 }
 
@@ -405,7 +453,6 @@ enum ims_reg_event ims_reg_start(struct ims_registration *reg,
                                  uint16_t local_port,
                                  uint64_t now_ms)
 {
-    (void)now_ms;
     memcpy(reg->local_ip, local_ip, 4);
     reg->local_port = local_port;
     snprintf(reg->contact, sizeof(reg->contact),
@@ -413,7 +460,11 @@ enum ims_reg_event ims_reg_start(struct ims_registration *reg,
              reg->id.contact_user,
              local_ip[0], local_ip[1], local_ip[2], local_ip[3], local_port,
              reg->id.mmtel ? k_mmtel_tag : "");
-    new_binding(reg);
+    if (new_binding(reg) != 0) {
+        /* Nothing goes out; the attempt is retried at the backoff deadline. */
+        enter_backoff(reg, now_ms);
+        return IMS_REG_EV_FAILED;
+    }
     reg->n_service_routes = 0;
     forget_public_ids(reg);
     reg->requested_expires = IMS_REG_DEFAULT_EXPIRES;
@@ -473,25 +524,40 @@ static int build_authorization(struct ims_registration *reg, char *out,
     rc = aka_res(&reg->id, c->nonce, res);
     if (rc == -2) {
         LOG_WRN(IMS, "IMS AKA: MAC mismatch, network not authenticated");
-        return -1;
+        rc = -1;
+        goto out;
     }
     if (rc < 0) {
         LOG_WRN(IMS, "IMS AKA: cannot compute RES (nonce or SIM keys)");
-        return -1;
+        rc = -1;
+        goto out;
     }
     password = (const char *)res;
     password_len = sizeof(res);
 
+    /* RFC 2617 §3.2.2: a cnonce only with qop. */
+    if (c->qop_auth && random_hex(cnonce, sizeof(cnonce), 8) != 0) {
+        rc = -1;
+        goto out;
+    }
     reg->nc++;
     snprintf(nc, sizeof(nc), "%08x", reg->nc);
-    random_hex(cnonce, sizeof(cnonce), 8);
-    if (ims_digest_md5_response(response, reg->id.impi, c->realm,
-                                (const uint8_t *)password, password_len,
-                                "REGISTER", uri, c->nonce,
-                                c->qop_auth ? nc : NULL,
-                                c->qop_auth ? cnonce : NULL,
-                                c->qop_auth ? "auth" : NULL) < 0)
-        return -1;
+    rc = ims_digest_md5_response(response, reg->id.impi, c->realm,
+                                 (const uint8_t *)password, password_len,
+                                 "REGISTER", uri, c->nonce,
+                                 c->qop_auth ? nc : NULL,
+                                 c->qop_auth ? cnonce : NULL,
+                                 c->qop_auth ? "auth" : NULL);
+    if (rc < 0) {
+        rc = -1;
+        goto out;
+    }
+    LOG_CRYPTO("IMS digest response", "RFC 2617 3.2.2.1",
+               "MD5(HA1:nonce%s:HA2(REGISTER:%s)) nonce=%s nc=%s cnonce=%s"
+               " qop=%s -> response=%s",
+               c->qop_auth ? ":nc:cnonce:qop" : "", uri, c->nonce,
+               c->qop_auth ? nc : "-", c->qop_auth ? cnonce : "-",
+               c->qop_auth ? "auth" : "-", response);
     if (c->qop_auth)
         snprintf(qop_part, sizeof(qop_part),
                  ", qop=auth, nc=%s, cnonce=\"%s\"", nc, cnonce);
@@ -506,7 +572,11 @@ static int build_authorization(struct ims_registration *reg, char *out,
                   "uri=\"%s\", response=\"%s\", algorithm=%s%s%s",
                   reg->id.impi, c->realm, c->nonce, uri, response,
                   c->algorithm, qop_part, opaque_part);
-    return (rc > 0 && (size_t)rc < cap) ? 0 : -1;
+    rc = (rc > 0 && (size_t)rc < cap) ? 0 : -1;
+out:
+    /* RES is the digest password: wiped on every path, success included. */
+    secure_zero(res, sizeof(res));
+    return rc;
 }
 
 int ims_reg_build_request(struct ims_registration *reg,
@@ -637,7 +707,10 @@ enum ims_reg_event ims_reg_tick(struct ims_registration *reg, uint64_t now_ms)
         unsigned failures = reg->failures;
         enum ims_reg_event ev = ims_reg_start(reg, reg->local_ip,
                                               reg->local_port, now_ms);
-        reg->failures = failures;
+        /* A retry that failed again (no entropy) keeps its count, so the
+         * backoff keeps growing. */
+        if (ev != IMS_REG_EV_FAILED)
+            reg->failures = failures;
         return ev;
     }
     return IMS_REG_EV_NONE;

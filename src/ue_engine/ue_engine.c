@@ -726,11 +726,16 @@ static void engine_process_nas_event(struct ue_context *ctx,
         LOG_INF(NAS, "Authentication Request received");
         if (!event->has_auth_rand || !event->has_auth_autn)
             break;
+        LOG_CRYPTO("5G-AKA challenge", "TS 33.501 6.1.3.2",
+                   "RAND=%s AUTN=%s", LOG_HEX(event->auth_rand, 16),
+                   LOG_HEX(event->auth_autn, 16));
 
         if (parse_hex_bytes(ctx->cfg.sim.key, k, sizeof(k)) < 0 ||
-            parse_hex_bytes(ctx->cfg.sim.opc, opc, sizeof(opc)) < 0 ||
-            parse_hex_bytes(ctx->cfg.sim.amf, amf, sizeof(amf)) < 0)
+            parse_hex_bytes(ctx->cfg.sim.opc, opc, sizeof(opc)) < 0)
             break;
+        /* AUTN = SQN^AK || AMF || MAC (TS 33.102 6.3.2): XMAC is f1 over the
+         * AMF the network sent, never a configured one (TS 33.102 6.3.3). */
+        memcpy(amf, event->auth_autn + 6, sizeof(amf));
 
         memcpy(ctx->nas_sec.rand, event->auth_rand, 16);
         memcpy(ctx->nas_sec.sqn_xor_ak, event->auth_autn, 6);
@@ -757,6 +762,13 @@ static void engine_process_nas_event(struct ue_context *ctx,
         if (ue_milenage_compute(opc, k, event->auth_rand, sqn, amf,
                                 &ctx->nas_sec.milenage) < 0)
             break;
+
+        /* Logged before the MAC check: a MAC failure is when it is needed. */
+        if (log_crypto_enabled())
+            ue_milenage_log_crypto(k, opc,
+                                   ctx->cfg.sim.opc_source == UE_SIM_OPC_FROM_OP,
+                                   event->auth_rand, event->auth_autn, amf,
+                                   &ctx->nas_sec.milenage);
 
         memcpy(calc_autn_mac, ctx->nas_sec.milenage.mac_a, 8);
         memcpy(autn_mac, event->auth_autn + 8, 8);
@@ -798,9 +810,26 @@ static void engine_process_nas_event(struct ue_context *ctx,
             break;
         }
 
-        /* Accept this challenge: record the highest accepted SQN and ngKSI. */
+        /* The USIM accepts AUTN (MAC and SQN): it records the SQN. */
         memcpy(ctx->auth_sqn_ms, sqn, 6);
         ctx->auth_sqn_ms_valid = true;
+
+        /*
+         * Then the ME accessing 5G checks the AMF separation bit, bit 0 (the
+         * MSB) of the AUTN AMF (TS 33.501 6.1.3.2 step 7, TS 33.102 annex
+         * H): 0 means a non-5G vector, refused with Authentication Failure
+         * #26 (TS 24.501 5.4.1.3.6 b). No RES*, no keys, no ngKSI.
+         */
+        if (!(amf[0] & 0x80)) {
+            uint8_t fbuf[16];
+            int flen = ue_nas_encode_auth_failure(fbuf, sizeof(fbuf), 0x1a, NULL, 0);
+            LOG_WRN(NAS, "AUTN AMF separation bit is 0: non-5G authentication refused");
+            if (flen > 0)
+                engine_send_nas_uplink(ctx, fbuf, flen, false);
+            break;
+        }
+
+        /* Accept this challenge: record its ngKSI. */
         if (event->has_ngksi) {
             ctx->reg_ngksi = event->ngksi;
             ctx->reg_ngksi_valid = true;

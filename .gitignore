@@ -6,6 +6,7 @@
 
 # Unit-test binaries and macOS debug bundles
 /tests/*_test
+/tests/xfrm/esp_xfrm_driver
 **/*.dSYM/
 
 # Local UE config at repo root (packaging/*.conf.example is tracked)

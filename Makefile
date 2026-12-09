@@ -68,9 +68,10 @@ pythondir      ?= $(prefix)/lib/virtuallte/python
 # IMS service sources plus the shared helpers they need outside src/ims_service.
 IMS_SRC := $(wildcard src/ims_service/*.c) src/common/sms_address.c src/voice/voice_audio.c src/voice/usb_pcm.c
 
-TESTS := ims_ip_test ue_plmn_test ims_digest_test apn_context_test ue_rls_test mbim_ntb_test ue_nas_security_test ue_instance_config_test mbim_indications_test ue_nas_codec_test mbim_sms_store_test mbim_connect_test mbim_voice_test voice_audio_test ims_call_util_test ims_rpdata_test ims_sms_tracker_test ims_registration_test ims_media_test ue_radio_initial_test ims_shutdown_test ims_register_identity_test ims_sip_flow_test ims_call_flow_test ue_worker_test ue_autonomous_integration_test usb_worker_test pcap_writer_test usb_descriptors_test usb_dev_test usbip_engine_test usbip_server_test at_engine_test at_redact_test usb_pcm_test mbim_pin_test mbim_sim_identity_test mbim_subscriptions_test uac_port_test ims_aka_conformance_test log_test
+TESTS := ims_ip_test ue_plmn_test ims_digest_test apn_context_test ue_rls_test mbim_ntb_test ue_nas_security_test ue_instance_config_test mbim_indications_test ue_nas_codec_test mbim_sms_store_test mbim_connect_test mbim_voice_test voice_audio_test ims_call_util_test ims_rpdata_test ims_sms_tracker_test ims_registration_test ims_media_test ue_radio_initial_test ims_shutdown_test ims_register_identity_test ims_sip_flow_test ims_call_flow_test ue_worker_test ue_autonomous_integration_test usb_worker_test pcap_writer_test usb_descriptors_test usb_dev_test usbip_engine_test usbip_server_test at_engine_test at_redact_test usb_pcm_test mbim_pin_test mbim_sim_identity_test mbim_subscriptions_test uac_port_test ims_aka_conformance_test log_test ims_clock_step_test
 TESTS += mbim_core_queues_test instance_test ctl_port_test ctl_cmd_test mono_wait_test
 TESTS += ue_ran_transport_test ue_engine_ran_test ue_mm_test
+TESTS += ims_secagree_test
 
 # --- PJSIP detection -------------------------------------------------------
 # The IMS SIP engine (src/ims_service/ims_sip_engine.c) is built on PJSIP, so
@@ -89,7 +90,7 @@ HAVE_PJSIP := $(shell pkg-config --exists libpjproject 2>/dev/null && echo 1 || 
 
 # Tests whose sources pull in $(wildcard src/ims_service/*.c), and therefore
 # PJSIP at both compile and link time.
-PJSIP_TESTS := ims_shutdown_test ims_register_identity_test ims_sip_flow_test ims_call_flow_test ims_media_test ims_aka_conformance_test \
+PJSIP_TESTS := ims_shutdown_test ims_clock_step_test ims_register_identity_test ims_sip_flow_test ims_call_flow_test ims_media_test ims_aka_conformance_test \
 	       ue_worker_test ue_autonomous_integration_test mbim_core_queues_test
 
 UNAME_S := $(shell uname -s)
@@ -99,9 +100,10 @@ override CPPFLAGS += $(shell pkg-config --cflags libpjproject)
 ifeq ($(UNAME_S),Darwin)
 # Homebrew's pjproject is static: once PJMEDIA is linked it needs its
 # Libs.private (srtp, CoreAudio frameworks, OpenSSL). CoreFoundation (GUIDs)
-# is not listed, and -lssl comes without the OpenSSL keg path.
+# is not listed, and -lssl comes without the OpenSSL keg path: the libcrypto
+# block below adds that keg's -L (the same keg, so one libcrypto).
 override LDLIBS += $(shell pkg-config --libs --static libpjproject) -framework CoreFoundation \
-	$(shell pkg-config --libs openssl 2>/dev/null) -Wl,-no_warn_duplicate_libraries
+	-Wl,-no_warn_duplicate_libraries
 else
 # The static view of the .pc carries Libs.private (libm for fmod, librt,
 # pthread, OpenSSL) that plain --libs omits; the static pjproject archives need
@@ -111,6 +113,22 @@ endif
 else
 TESTS := $(filter-out $(PJSIP_TESTS),$(TESTS))
 endif
+
+# --- libcrypto (OpenSSL >= 3.0) detection -----------------------------------
+# src/common/vlte_crypto.c, the only file that includes <openssl/...>, wraps
+# OpenSSL's EVP for IMS IPsec (HMAC, AES-GCM/CBC). macOS: Homebrew's openssl
+# keg, the one pjproject already links; Linux: libssl-dev.
+HAVE_LIBCRYPTO := $(shell pkg-config --exists 'libcrypto >= 3.0' 2>/dev/null && echo 1 || echo 0)
+CRYPTO_TESTS := vlte_crypto_test ims_ipsec_kdf_test ims_esp_test
+TESTS += $(CRYPTO_TESTS)
+ifeq ($(HAVE_LIBCRYPTO),1)
+override CPPFLAGS += $(shell pkg-config --cflags libcrypto)
+override LDLIBS   += $(shell pkg-config --libs libcrypto)
+else
+TESTS := $(filter-out $(CRYPTO_TESTS) $(PJSIP_TESTS),$(TESTS))
+endif
+# The IMS sources ($(wildcard src/ims_service/*.c)) call the crypto facade.
+IMS_SRC += src/common/vlte_crypto.c
 
 # libmbim's own parser on the SMS_SEND replies, where its development package
 # is installed (not a build dependency).
@@ -133,10 +151,17 @@ require-pjsip:
 	@echo "      Linux: run tools/build-pjproject.sh (pinned, checksum-verified)." >&2
 	@echo "      macOS: brew install pjproject." >&2
 	@exit 1
-all: require-pjsip $(TARGET)
-else
-all: $(TARGET)
 endif
+ifeq ($(HAVE_LIBCRYPTO),0)
+.PHONY: require-libcrypto
+require-libcrypto:
+	@echo "make: *** pkg-config 'libcrypto >= 3.0' not found." >&2
+	@echo "      The crypto facade (src/common/vlte_crypto.c) requires OpenSSL >= 3.0;" >&2
+	@echo "      Linux: apt install libssl-dev." >&2
+	@echo "      macOS: brew install openssl (the same keg pjproject uses)." >&2
+	@exit 1
+endif
+all: $(if $(filter 0,$(HAVE_PJSIP)),require-pjsip) $(if $(filter 0,$(HAVE_LIBCRYPTO)),require-libcrypto) $(TARGET)
 
 $(TARGET): $(OBJ)
 	$(CC) $(LDFLAGS) -o $@ $^ $(LDLIBS)
@@ -189,11 +214,19 @@ ifeq ($(HAVE_PJSIP),0)
 	  echo "SKIP $$t: pkg-config libpjproject not found"; \
 	done
 endif
+ifeq ($(HAVE_LIBCRYPTO),0)
+	@for t in $(CRYPTO_TESTS) $(if $(filter 1,$(HAVE_PJSIP)),$(PJSIP_TESTS)); do \
+	  echo "SKIP $$t: pkg-config 'libcrypto >= 3.0' not found"; \
+	done
+endif
 ifeq ($(HAVE_MBIM_GLIB),0)
 	@echo "SKIP mbim_sms_send_libmbim_test: pkg-config mbim-glib not found"
 	@echo "SKIP mbim_sim_libmbim_test: pkg-config mbim-glib not found"
 endif
 	@for t in $(TEST_BINS); do echo "RUN $$t"; ./$$t || exit 1; done
+ifeq ($(HAVE_LIBCRYPTO),1)
+	@echo "RUN tests/vlte_crypto_test --first-init-race"; ./tests/vlte_crypto_test --first-init-race
+endif
 	@$(MAKE) --no-print-directory check-tools
 	@$(MAKE) --no-print-directory check-daemon
 	@$(MAKE) --no-print-directory check-instances
@@ -208,6 +241,9 @@ check-daemon:
 else ifeq ($(HAVE_PJSIP),0)
 check-daemon:
 	@echo "SKIP tests/ctl_daemon_test.sh: the daemon needs PJSIP (pkg-config libpjproject not found)"
+else ifeq ($(HAVE_LIBCRYPTO),0)
+check-daemon:
+	@echo "SKIP tests/ctl_daemon_test.sh: the daemon needs OpenSSL (pkg-config 'libcrypto >= 3.0' not found)"
 else
 check-daemon: $(TARGET)
 	@echo "RUN tests/ctl_daemon_test.sh"
@@ -221,6 +257,9 @@ check-instances:
 else ifeq ($(HAVE_PJSIP),0)
 check-instances:
 	@echo "SKIP tests/vlte_multi_instance_test.sh: the daemon needs PJSIP (pkg-config libpjproject not found)"
+else ifeq ($(HAVE_LIBCRYPTO),0)
+check-instances:
+	@echo "SKIP tests/vlte_multi_instance_test.sh: the daemon needs OpenSSL (pkg-config 'libcrypto >= 3.0' not found)"
 else
 check-instances: $(TARGET)
 	@echo "RUN tests/vlte_multi_instance_test.sh"
@@ -253,7 +292,19 @@ tests/ctl_cmd_test: tests/ctl_cmd_test.c src/ctl/ctl_cmd.c src/ctl/ctl_cmd.h src
 tests/ims_ip_test: tests/ims_ip_test.c src/ims_service/ims_ip.c
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
 
-tests/ims_digest_test: tests/ims_digest_test.c src/ims_service/ims_digest.c
+tests/ims_digest_test: tests/ims_digest_test.c src/ims_service/ims_digest.c src/common/log.c
+	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
+
+tests/vlte_crypto_test: tests/vlte_crypto_test.c src/common/vlte_crypto.c
+	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
+
+tests/ims_ipsec_kdf_test: tests/ims_ipsec_kdf_test.c src/ims_service/ims_ipsec_kdf.c src/ims_service/ims_ipsec_kdf.h src/common/vlte_crypto.c src/common/log.c src/ue_engine/ue_nas_security.c
+	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
+
+tests/ims_esp_test: tests/ims_esp_test.c src/ims_service/ims_esp.c src/ims_service/ims_esp.h src/ims_service/ims_ipsec_kdf.c src/ims_service/ims_ipsec_kdf.h src/ims_service/ims_secagree.c src/ims_service/ims_secagree.h src/ims_service/ims_ip.c src/ims_service/ims_ip.h src/common/vlte_crypto.c src/common/log.c
+	$(CC) $(CPPFLAGS) -DIMS_ESP_TESTING $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
+
+tests/ims_secagree_test: tests/ims_secagree_test.c src/ims_service/ims_secagree.c src/ims_service/ims_secagree.h
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
 
 tests/log_test: tests/log_test.c src/common/log.c
@@ -277,7 +328,7 @@ tests/ue_nas_security_test: tests/ue_nas_security_test.c src/ue_engine/ue_nas_se
 tests/ue_plmn_test: tests/ue_plmn_test.c src/runtime/ue_plmn.c
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
 
-tests/ue_instance_config_test: tests/ue_instance_config_test.c src/runtime/ue_instance_config.c src/runtime/ue_plmn.c src/common/log.c
+tests/ue_instance_config_test: tests/ue_instance_config_test.c src/runtime/ue_instance_config.c src/runtime/ue_plmn.c src/common/log.c src/ue_engine/ue_nas_security.c
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
 
 tests/mbim_indications_test: tests/mbim_indications_test.c src/mbim_frontend/mbim_indications.c src/mbim_frontend/mbim_protocol.c src/mbim_frontend/mbim_wire.c src/common/log.c src/common/utils.c
@@ -332,6 +383,9 @@ tests/ue_mm_test: tests/ue_mm_test.c $(wildcard src/ue_engine/*.c) src/runtime/u
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
 
 tests/ims_shutdown_test: tests/ims_shutdown_test.c $(IMS_SRC) src/runtime/ue_instance_config.c src/runtime/ue_plmn.c src/common/log.c src/ue_engine/ue_nas_security.c
+	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
+
+tests/ims_clock_step_test: tests/ims_clock_step_test.c $(IMS_SRC) src/runtime/ue_instance_config.c src/runtime/ue_plmn.c src/common/log.c src/ue_engine/ue_nas_security.c
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
 
 tests/ims_register_identity_test: tests/ims_register_identity_test.c $(IMS_SRC) src/runtime/ue_instance_config.c src/runtime/ue_plmn.c src/common/log.c src/ue_engine/ue_nas_security.c
@@ -399,7 +453,7 @@ tests/uac_port_test: tests/uac_port_test.c tests/usb_fake_backend.h src/uac/uac_
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
 
 clean:
-	rm -f $(TARGET) $(OBJ) $(OBJ:.o=.d) $(TEST_BINS)
+	rm -f $(TARGET) $(OBJ) $(OBJ:.o=.d) $(TEST_BINS) tests/xfrm/esp_xfrm_driver
 	rm -rf tests/*.dSYM
 
 # --- USB qualification tools (not part of the product or of `make check`) ---
@@ -432,6 +486,31 @@ tools/bench/fake_core: $(FAKE_CORE_SRC) $(wildcard src/ue_engine/*.h src/ims_ser
 .PHONY: bench-tools
 bench-tools: $(TARGET) tools/bench/fake_core
 
+# --- ims_esp against Linux XFRM (not part of `make check`) -----------------
+# esp_xfrm_driver bridges ims_esp and the kernel through two network
+# namespaces. Run `make xfrm-check` as the user, not under sudo: the driver
+# is built unprivileged and only the script runs as root (through `sudo`,
+# SEED and COUNT passed on), so the tree gets no root-owned file. Without
+# root or a usable sudo the script prints SKIP. Building under sudo is refused.
+XFRM_DRIVER_SRC := tests/xfrm/esp_xfrm_driver.c src/ims_service/ims_esp.c src/ims_service/ims_ipsec_kdf.c src/ims_service/ims_secagree.c src/common/vlte_crypto.c src/common/log.c
+
+.PHONY: xfrm-check
+ifeq ($(UNAME_S),Linux)
+tests/xfrm/esp_xfrm_driver: $(XFRM_DRIVER_SRC)
+	@if [ -n "$$SUDO_USER" ]; then echo "make: run 'make xfrm-check' as the user, not under sudo (no root-owned build output)" >&2; exit 1; fi
+	$(CC) $(CPPFLAGS) $(CFLAGS) -pthread -o $@ $(XFRM_DRIVER_SRC) $(LDLIBS)
+
+xfrm-check: tests/xfrm/esp_xfrm_driver
+	@if [ "$$(id -u)" = 0 ] || ! command -v sudo >/dev/null; then \
+	  tests/xfrm/esp_xfrm_interop.sh; \
+	else \
+	  sudo env SEED="$$SEED" COUNT="$$COUNT" tests/xfrm/esp_xfrm_interop.sh; \
+	fi
+else
+xfrm-check:
+	@echo "SKIP tests/xfrm/esp_xfrm_interop.sh: Linux XFRM only (this is $(UNAME_S))"
+endif
+
 # Every test and tool program is rebuilt when a header changes (see HDRS).
 $(TEST_BINS) tools/usb-qual/iso_gate_dev tools/usb-qual/uac_loop_dev \
-	tools/usb-qual/iso_gate_client tools/bench/fake_core: $(HDRS)
+	tools/usb-qual/iso_gate_client tools/bench/fake_core tests/xfrm/esp_xfrm_driver: $(HDRS)

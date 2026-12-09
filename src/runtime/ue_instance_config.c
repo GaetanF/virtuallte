@@ -1,6 +1,8 @@
 #include "ue_instance_config.h"
 
 #include "../common/log.h"
+#include "../common/secure_zero.h"
+#include "../ue_engine/ue_nas_security.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -181,6 +183,16 @@ static bool all_digits(const char *s, size_t n)
 static void set_err(char *err, size_t cap, const char *fmt, ...)
     __attribute__((format(printf, 3, 4)));
 
+const char *ue_ims_ipsec_mode_name(enum ue_ims_ipsec_mode m)
+{
+    return m == UE_IMS_IPSEC_REQUIRED ? "required" : "disabled";
+}
+
+const char *ue_ims_ipsec_policy_name(enum ue_ims_ipsec_policy p)
+{
+    return p == UE_IMS_IPSEC_POLICY_LAB_COMPAT ? "lab-compat" : "standard";
+}
+
 static void set_err(char *err, size_t cap, const char *fmt, ...)
 {
     va_list ap;
@@ -260,9 +272,102 @@ struct sim_keys {
     bool imsi;
     bool mnc_length;
     bool hplmn;
+    bool key;
+    bool op;
+    bool opc;
     char mnc_length_value[8];
     char hplmn_value[8];
+    char op_hex[64];      /* [sim] op, a secret: wiped once the file is read */
 };
+
+/* What one load holds that may be secret; wiped before the load returns. */
+struct load_scratch {
+    struct sim_keys sim;
+    char line[512];
+};
+
+/* Exactly 32 hex digits into 16 bytes; -1 otherwise (out is then cleared). */
+static int parse_hex16(const char *hex, uint8_t out[16])
+{
+    size_t i;
+
+    if (strlen(hex) != 32) {
+        secure_zero(out, 16);
+        return -1;
+    }
+    for (i = 0; i < 16; i++) {
+        char pair[3] = { hex[2 * i], hex[2 * i + 1], '\0' };
+
+        if (!isxdigit((unsigned char)pair[0]) || !isxdigit((unsigned char)pair[1])) {
+            secure_zero(out, 16);
+            return -1;
+        }
+        out[i] = (uint8_t)strtoul(pair, NULL, 16);
+    }
+    return 0;
+}
+
+/* True when hex is exactly 32 hex digits (a 128-bit K, OP or OPc). */
+static bool is_hex16(const char *hex)
+{
+    uint8_t tmp[16];
+    bool ok = parse_hex16(hex, tmp) == 0;
+
+    secure_zero(tmp, sizeof(tmp));
+    return ok;
+}
+
+/*
+ * [sim] op is the operator key OP, never the OPc: OPc = E_K(OP) xor OP
+ * (TS 35.206 4.1), computed here with the file's own key=. op and opc are
+ * exclusive, and op needs key= in the same file: the built-in K is never
+ * used for the conversion. No error or log line carries K, OP or OPc.
+ */
+static int resolve_sim_opc(struct ue_sim_profile *sim, const char *op_hex,
+                           bool opc_given, bool key_given,
+                           char *err, size_t err_cap)
+{
+    uint8_t k[16], op[16], opc[16];
+    size_t i;
+    int rc = -1;
+
+    if (opc_given)
+        sim->opc_source = UE_SIM_OPC_CONFIGURED;
+    if (!op_hex)
+        return 0;
+    if (opc_given) {
+        set_err(err, err_cap, "[sim] op and opc are exclusive: give OPc as "
+                "opc= or OP as op=");
+        return -1;
+    }
+    memset(k, 0, sizeof(k));
+    memset(opc, 0, sizeof(opc));
+    if (parse_hex16(op_hex, op) < 0) {
+        set_err(err, err_cap, "[sim] op: expected 32 hex digits");
+        goto out;
+    }
+    if (!key_given) {
+        set_err(err, err_cap, "[sim] op needs key in the same file: OPc is "
+                "computed from OP with K");
+        goto out;
+    }
+    if (parse_hex16(sim->key, k) < 0) {
+        set_err(err, err_cap, "[sim] key: expected 32 hex digits");
+        goto out;
+    }
+    ue_milenage_opc(opc, k, op);
+    for (i = 0; i < sizeof(opc); i++)
+        snprintf(sim->opc + 2 * i, sizeof(sim->opc) - 2 * i, "%02x", opc[i]);
+    sim->opc_source = UE_SIM_OPC_FROM_OP;
+    LOG_WRN(CORE, "[sim] op= is converted to OPc with key; use opc= if the "
+            "value already is an OPc");
+    rc = 0;
+out:
+    secure_zero(k, sizeof(k));
+    secure_zero(op, sizeof(op));
+    secure_zero(opc, sizeof(opc));
+    return rc;
+}
 
 /*
  * A file states the SIM identity as a whole: a non-empty imsi with its
@@ -337,15 +442,13 @@ static int resolve_sim_identity(struct ue_sim_profile *sim, const struct sim_key
     return 0;
 }
 
-int ue_instance_config_load_file(struct ue_instance_config *cfg, const char *path,
-                                 char *err, size_t err_cap)
+static int load_file(struct ue_instance_config *cfg, const char *path,
+                     char *err, size_t err_cap, struct load_scratch *sc)
 {
     FILE *f;
-    char line[512];
     char section[32] = "";
     const char *key = "";
     const char *value = "";
-    struct sim_keys sim_keys = {0};
     int rc;
 
     set_err(err, err_cap, "%s", "");
@@ -361,8 +464,8 @@ int ue_instance_config_load_file(struct ue_instance_config *cfg, const char *pat
         return rc;
     }
 
-    while (fgets(line, sizeof(line), f)) {
-        char *s = trim(line);
+    while (fgets(sc->line, sizeof(sc->line), f)) {
+        char *s = trim(sc->line);
         char *eq;
 
         if (*s == '\0' || *s == '#' || *s == ';')
@@ -398,12 +501,12 @@ int ue_instance_config_load_file(struct ue_instance_config *cfg, const char *pat
                 snprintf(cfg->device.serial, sizeof(cfg->device.serial), "%s", value);
         } else if (!strcasecmp(section, "sim")) {
             if (!strcasecmp(key, "imsi")) {
-                if (sim_keys.imsi) {
+                if (sc->sim.imsi) {
                     set_err(err, err_cap, "[sim] imsi is set twice");
                     fclose(f);
                     return -1;
                 }
-                sim_keys.imsi = true;
+                sc->sim.imsi = true;
                 if (copy_value(cfg->sim.imsi, sizeof(cfg->sim.imsi), value) < 0) {
                     set_err(err, err_cap, "[sim] imsi: longer than 15 digits");
                     fclose(f);
@@ -411,11 +514,11 @@ int ue_instance_config_load_file(struct ue_instance_config *cfg, const char *pat
                 }
             } else if (!strcasecmp(key, "mnc_length") || !strcasecmp(key, "hplmn")) {
                 bool is_hplmn = !strcasecmp(key, "hplmn");
-                char *dest = is_hplmn ? sim_keys.hplmn_value : sim_keys.mnc_length_value;
-                size_t cap = is_hplmn ? sizeof(sim_keys.hplmn_value)
-                                      : sizeof(sim_keys.mnc_length_value);
+                char *dest = is_hplmn ? sc->sim.hplmn_value : sc->sim.mnc_length_value;
+                size_t cap = is_hplmn ? sizeof(sc->sim.hplmn_value)
+                                      : sizeof(sc->sim.mnc_length_value);
 
-                bool *seen = is_hplmn ? &sim_keys.hplmn : &sim_keys.mnc_length;
+                bool *seen = is_hplmn ? &sc->sim.hplmn : &sc->sim.mnc_length;
 
                 if (*seen) {
                     set_err(err, err_cap, "[sim] %s is set twice", key);
@@ -439,16 +542,37 @@ int ue_instance_config_load_file(struct ue_instance_config *cfg, const char *pat
                     return -1;
                 }
                 memcpy(dest, value, strlen(value) + 1);
-            } else if (!strcasecmp(key, "key"))
+            } else if (!strcasecmp(key, "key")) {
+                sc->sim.key = true;
+                if (!is_hex16(value)) {
+                    set_err(err, err_cap, "[sim] key: expected 32 hex digits");
+                    goto fail;
+                }
                 snprintf(cfg->sim.key, sizeof(cfg->sim.key), "%s", value);
-            else if (!strcasecmp(key, "opc") || !strcasecmp(key, "op"))
+            } else if (!strcasecmp(key, "opc")) {
+                sc->sim.opc = true;
+                if (!is_hex16(value)) {
+                    set_err(err, err_cap, "[sim] opc: expected 32 hex digits");
+                    goto fail;
+                }
                 snprintf(cfg->sim.opc, sizeof(cfg->sim.opc), "%s", value);
+            } else if (!strcasecmp(key, "op")) {
+                /* Converted once the file is read: key may come later. */
+                sc->sim.op = true;
+                if (copy_value(sc->sim.op_hex, sizeof(sc->sim.op_hex), value) < 0) {
+                    set_err(err, err_cap, "[sim] op: expected 32 hex digits");
+                    goto fail;
+                }
+            }
             else if (!strcasecmp(key, "amf"))
-                snprintf(cfg->sim.amf, sizeof(cfg->sim.amf), "%s", value);
+                /* Still accepted so older files load: the AMF the USIM
+                 * verifies MAC-A with is the one in AUTN (TS 33.102 6.3.3). */
+                LOG_WRN(CORE, "[sim] amf is ignored: the AMF comes from AUTN");
             else if (!strcasecmp(key, "sim_present")) {
                 bool b;
-                if (parse_bool(value, &b) == 0)
-                    cfg->sim.sim_present = b;
+                if (parse_bool(value, &b) < 0)
+                    goto bad_bool;
+                cfg->sim.sim_present = b;
             }
         } else if (!strcasecmp(section, "network")) {
             if (!strcasecmp(key, "mcc")) {
@@ -497,8 +621,9 @@ int ue_instance_config_load_file(struct ue_instance_config *cfg, const char *pat
         } else if (!strcasecmp(section, "ims")) {
             if (!strcasecmp(key, "enabled")) {
                 bool b;
-                if (parse_bool(value, &b) == 0)
-                    cfg->ims.enabled = b;
+                if (parse_bool(value, &b) < 0)
+                    goto bad_bool;
+                cfg->ims.enabled = b;
             } else if (!strcasecmp(key, "realm") ||
                        !strcasecmp(key, "impi") ||
                        !strcasecmp(key, "impu")) {
@@ -518,12 +643,38 @@ int ue_instance_config_load_file(struct ue_instance_config *cfg, const char *pat
                     goto bad_value;
                 }
                 memcpy(dest, value, strlen(value) + 1);
+            } else if (!strcasecmp(key, "ipsec")) {
+                if (!strcasecmp(value, "disabled"))
+                    cfg->ims.ipsec = UE_IMS_IPSEC_DISABLED;
+                else if (!strcasecmp(value, "required"))
+                    cfg->ims.ipsec = UE_IMS_IPSEC_REQUIRED;
+                else {
+                    set_err(err, err_cap,
+                            "[ims] ipsec=%s: expected disabled or required "
+                            "(there is no fallback mode)", value);
+                    goto fail;
+                }
+            } else if (!strcasecmp(key, "ipsec_policy")) {
+                if (!strcasecmp(value, "standard"))
+                    cfg->ims.ipsec_policy = UE_IMS_IPSEC_POLICY_STANDARD;
+                else if (!strcasecmp(value, "lab-compat"))
+                    cfg->ims.ipsec_policy = UE_IMS_IPSEC_POLICY_LAB_COMPAT;
+                else {
+                    set_err(err, err_cap,
+                            "[ims] ipsec_policy=%s: expected standard or "
+                            "lab-compat", value);
+                    goto fail;
+                }
+            } else if (!strncasecmp(key, "ipsec", 5)) {
+                set_err(err, err_cap, "[ims] %s: unknown key", key);
+                goto fail;
             }
         } else if (!strcasecmp(section, "sms")) {
             if (!strcasecmp(key, "enabled")) {
                 bool b;
-                if (parse_bool(value, &b) == 0)
-                    cfg->sms.enabled = b;
+                if (parse_bool(value, &b) < 0)
+                    goto bad_bool;
+                cfg->sms.enabled = b;
             } else if (!strcasecmp(key, "transport")) {
                 if (strcasecmp(value, "ims")) {
                     set_err(err, err_cap,
@@ -543,8 +694,9 @@ int ue_instance_config_load_file(struct ue_instance_config *cfg, const char *pat
         } else if (!strcasecmp(section, "voice")) {
             if (!strcasecmp(key, "enabled")) {
                 bool b;
-                if (parse_bool(value, &b) == 0)
-                    cfg->voice.enabled = b;
+                if (parse_bool(value, &b) < 0)
+                    goto bad_bool;
+                cfg->voice.enabled = b;
             } else if (!strcasecmp(key, "audio_socket")) {
                 if (strlen(value) >= sizeof(cfg->voice.audio_socket)) {
                     goto bad_value;
@@ -564,8 +716,9 @@ int ue_instance_config_load_file(struct ue_instance_config *cfg, const char *pat
         } else if (!strcasecmp(section, "pcap")) {
             if (!strcasecmp(key, "enabled")) {
                 bool b;
-                if (parse_bool(value, &b) == 0)
-                    cfg->pcap.enabled = b;
+                if (parse_bool(value, &b) < 0)
+                    goto bad_bool;
+                cfg->pcap.enabled = b;
             } else if (!strcasecmp(key, "path")) {
                 snprintf(cfg->pcap.path, sizeof(cfg->pcap.path), "%s", value);
             }
@@ -597,6 +750,16 @@ int ue_instance_config_load_file(struct ue_instance_config *cfg, const char *pat
                 }
                 cfg->debug.backstop_ms = (unsigned)v;
             }
+        } else if (!strcasecmp(section, "diag")) {
+            if (!strcasecmp(key, "crypto")) {
+                bool b;
+                if (parse_bool(value, &b) < 0)
+                    goto bad_bool;
+                cfg->diag.crypto = b;
+            } else {
+                set_err(err, err_cap, "[diag] %s: unknown key", key);
+                goto fail;
+            }
         } else if (!strcasecmp(section, "logging")) {
             if (!strcasecmp(key, "level")) {
                 if (log_parse_level(value, NULL) < 0)
@@ -605,8 +768,9 @@ int ue_instance_config_load_file(struct ue_instance_config *cfg, const char *pat
             }
         } else if (!strcasecmp(section, "logging.domains")) {
             if (!log_domain_from_name(key)) {
-                set_err(err, err_cap, "[logging.domains] %s: unknown domain",
-                        key);
+                set_err(err, err_cap, "[logging.domains] %s: unknown domain%s",
+                        key, strcasecmp(key, "crypto") ? "" :
+                        " (use [diag] crypto)");
                 goto fail;
             }
             if (log_parse_level(value, NULL) < 0)
@@ -623,10 +787,17 @@ int ue_instance_config_load_file(struct ue_instance_config *cfg, const char *pat
     }
 
     fclose(f);
-    return resolve_sim_identity(&cfg->sim, &sim_keys, err, err_cap);
+    if (resolve_sim_opc(&cfg->sim, sc->sim.op ? sc->sim.op_hex : NULL,
+                        sc->sim.opc, sc->sim.key, err, err_cap) < 0)
+        return -1;
+    return resolve_sim_identity(&cfg->sim, &sc->sim, err, err_cap);
 
 bad_value:
     set_err(err, err_cap, "[%s] %s=%s: invalid value", section, key, value);
+    goto fail;
+bad_bool:
+    set_err(err, err_cap, "[%s] %s=%s: expected true or false (1, 0, yes, no, on, off)",
+            section, key, value);
     goto fail;
 bad_level:
     set_err(err, err_cap, "[%s] %s=%s: expected off, error, warn, info, "
@@ -634,6 +805,18 @@ bad_level:
 fail:
     fclose(f);
     return -1;
+}
+
+int ue_instance_config_load_file(struct ue_instance_config *cfg, const char *path,
+                                 char *err, size_t err_cap)
+{
+    struct load_scratch sc;
+    int rc;
+
+    memset(&sc, 0, sizeof(sc));
+    rc = load_file(cfg, path, err, err_cap, &sc);
+    secure_zero(&sc, sizeof(sc));
+    return rc;
 }
 
 int ue_instance_config_set_defaults(struct ue_instance_config *cfg)
@@ -654,7 +837,7 @@ int ue_instance_config_set_defaults(struct ue_instance_config *cfg)
     snprintf(cfg->sim.iccid, sizeof(cfg->sim.iccid), "%s", "8933012345678901234");
     snprintf(cfg->sim.key, sizeof(cfg->sim.key), "%s", "00112233445566778899aabbccddeeff");
     snprintf(cfg->sim.opc, sizeof(cfg->sim.opc), "%s", "63bfa50ee6523365ff14c1f45f88737d");
-    snprintf(cfg->sim.amf, sizeof(cfg->sim.amf), "%s", "8000");
+    cfg->sim.opc_source = UE_SIM_OPC_DEFAULT;
 
     snprintf(cfg->network.mcc, sizeof(cfg->network.mcc), "%s", "208");
     snprintf(cfg->network.mnc, sizeof(cfg->network.mnc), "%s", "01");
@@ -709,7 +892,7 @@ int ue_instance_config_validate(const struct ue_instance_config *cfg)
 
     if (cfg->sim.sim_present) {
         if (is_empty(cfg->sim.imsi) || is_empty(cfg->sim.iccid) ||
-            is_empty(cfg->sim.key) || is_empty(cfg->sim.opc) || is_empty(cfg->sim.amf))
+            is_empty(cfg->sim.key) || is_empty(cfg->sim.opc))
             return -1;
     }
     /* Same rules as a loaded file: covers the built-in defaults and the

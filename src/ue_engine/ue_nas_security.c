@@ -497,6 +497,38 @@ int ue_milenage_compute(const uint8_t *opc, const uint8_t *k,
     return 0;
 }
 
+void ue_milenage_log_crypto(const uint8_t *k, const uint8_t *opc,
+                            bool opc_from_op, const uint8_t *rand,
+                            const uint8_t *autn, const uint8_t *amf_used,
+                            const struct ue_milenage_result *r)
+{
+    uint8_t sqn[6];
+    int i;
+
+    if (!log_crypto_enabled() || !k || !opc || !rand || !autn ||
+        !amf_used || !r)
+        return;
+
+    for (i = 0; i < 6; i++)
+        sqn[i] = (uint8_t)(autn[i] ^ r->ak[i]);
+
+    LOG_CRYPTO("Milenage f5 AK", "TS 35.206 4.1; TS 33.102 6.3.3",
+               "K=%s OPc=%s%s RAND=%s -> AK=%s; SQN=(SQN^AK)^AK=%s^%s=%s",
+               LOG_HEX(k, 16), LOG_HEX(opc, 16),
+               opc_from_op ? " from=op" : "", LOG_HEX(rand, 16),
+               LOG_HEX(r->ak, 6), LOG_HEX(autn, 6), LOG_HEX(r->ak, 6),
+               LOG_HEX(sqn, 6));
+    LOG_CRYPTO("Milenage f1 MAC-A", "TS 35.206 4.1",
+               "SQN=%s AMF used=%s AUTN AMF=%s -> XMAC-A=%s;"
+               " MAC-A received=%s (%s)",
+               LOG_HEX(sqn, 6), LOG_HEX(amf_used, 2), LOG_HEX(autn + 6, 2),
+               LOG_HEX(r->mac_a, 8), LOG_HEX(autn + 8, 8),
+               memcmp(r->mac_a, autn + 8, 8) == 0 ? "match" : "MISMATCH");
+    LOG_CRYPTO("Milenage f2-f4", "TS 35.206 4.1",
+               "RES=%s CK=%s IK=%s",
+               LOG_HEX(r->res, 8), LOG_HEX(r->ck, 16), LOG_HEX(r->ik, 16));
+}
+
 /* ================================================================
  * 7. 3GPP KDF (TS 33.220) and 5G key derivation (TS 33.501 Annex A)
  * ================================================================ */
@@ -566,6 +598,43 @@ static void kdf_3p(const uint8_t *key, size_t key_len,
     ue_hmac_sha256(key, key_len, s, pos, out);
 }
 
+/*
+ * KNASenc = KDF(KAMF, FC=0x69, P0=0x01, P1=enc_alg_id)[16..31]
+ * KNASint = KDF(KAMF, FC=0x69, P0=0x02, P1=int_alg_id)[16..31]
+ * (TS 33.501 A.8). The one place both NAS keys are derived, and logged on
+ * the crypto channel: the 5G-AKA chain and the SMC re-derivation call it.
+ */
+static void derive_knas(const uint8_t *kamf, uint8_t int_alg_id,
+                        uint8_t enc_alg_id, uint8_t *knas_int,
+                        uint8_t *knas_enc)
+{
+    uint8_t kdf_out[32];
+    uint8_t alg_type;
+    uint8_t alg_id;
+
+    alg_type = 0x01;
+    alg_id = enc_alg_id;
+    ue_3gpp_kdf(kamf, 32, 0x69,
+                &alg_type, 1,
+                &alg_id, 1,
+                kdf_out);
+    memcpy(knas_enc, kdf_out + 16, 16);
+    LOG_CRYPTO("K_NASenc", "TS 33.501 A.8",
+               "key=K_AMF FC=0x69 P0=type=0x01 P1=alg=0x%02x -> out[16..31]=%s",
+               (unsigned)enc_alg_id, LOG_HEX(knas_enc, 16));
+
+    alg_type = 0x02;
+    alg_id = int_alg_id;
+    ue_3gpp_kdf(kamf, 32, 0x69,
+                &alg_type, 1,
+                &alg_id, 1,
+                kdf_out);
+    memcpy(knas_int, kdf_out + 16, 16);
+    LOG_CRYPTO("K_NASint", "TS 33.501 A.8",
+               "key=K_AMF FC=0x69 P0=type=0x02 P1=alg=0x%02x -> out[16..31]=%s",
+               (unsigned)int_alg_id, LOG_HEX(knas_int, 16));
+}
+
 int ue_nas_derive_keys(const uint8_t *ck, const uint8_t *ik,
                        const uint8_t *ak, const uint8_t *rand,
                        const uint8_t *res, const uint8_t *sqn,
@@ -600,6 +669,10 @@ int ue_nas_derive_keys(const uint8_t *ck, const uint8_t *ik,
                 (const uint8_t *)snn, (uint16_t)snn_len,
                 sqn_xor_ak, 6,
                 out->kausf);
+    LOG_CRYPTO("K_AUSF", "TS 33.501 A.2",
+               "key=CK||IK CK=%s IK=%s FC=0x6A P0=SNN=\"%s\" P1=SQN^AK=%s -> %s",
+               LOG_HEX(ck, 16), LOG_HEX(ik, 16), snn,
+               LOG_HEX(sqn_xor_ak, 6), LOG_HEX(out->kausf, 32));
 
     /*
      * KSEAF = KDF(KAUSF, 0x6C, SNN)
@@ -609,6 +682,9 @@ int ue_nas_derive_keys(const uint8_t *ck, const uint8_t *ik,
                 (const uint8_t *)snn, (uint16_t)snn_len,
                 NULL, 0,
                 out->kseaf);
+    LOG_CRYPTO("K_SEAF", "TS 33.501 A.6",
+               "key=K_AUSF FC=0x6C P0=SNN=\"%s\" -> %s",
+               snn, LOG_HEX(out->kseaf, 32));
 
     /*
      * KAMF = KDF(KSEAF, 0x6D, SUPI, ABBA)
@@ -618,34 +694,18 @@ int ue_nas_derive_keys(const uint8_t *ck, const uint8_t *ik,
                 (const uint8_t *)supi, (uint16_t)supi_len,
                 abba, (uint16_t)abba_len,
                 out->kamf);
+    LOG_CRYPTO("K_AMF", "TS 33.501 A.7.0",
+               "key=K_SEAF FC=0x6D P0=SUPI=\"%s\" P1=ABBA=%s -> %s",
+               supi ? supi : "", LOG_HEX(abba, abba_len),
+               LOG_HEX(out->kamf, 32));
 
     /*
      * KNASenc = KDF(KAMF, 0x69, alg_type=0x01, enc_alg_id)[16..31]
      * KNASint = KDF(KAMF, 0x69, alg_type=0x02, int_alg_id)[16..31]
      * TS 33.501 A.8
      */
-    {
-        uint8_t kdf_out[32];
-        uint8_t alg_type, alg_id;
-
-        /* KNASenc */
-        alg_type = 0x01;
-        alg_id = enc_alg_id;
-        ue_3gpp_kdf(out->kamf, 32, 0x69,
-                    &alg_type, 1,
-                    &alg_id, 1,
-                    kdf_out);
-        memcpy(out->knas_enc, kdf_out + 16, 16);
-
-        /* KNASint */
-        alg_type = 0x02;
-        alg_id = int_alg_id;
-        ue_3gpp_kdf(out->kamf, 32, 0x69,
-                    &alg_type, 1,
-                    &alg_id, 1,
-                    kdf_out);
-        memcpy(out->knas_int, kdf_out + 16, 16);
-    }
+    derive_knas(out->kamf, int_alg_id, enc_alg_id,
+                out->knas_int, out->knas_enc);
 
     /*
      * RES* = KDF(CK||IK, 0x6B, SNN, RAND, RES)[16..31]
@@ -659,6 +719,11 @@ int ue_nas_derive_keys(const uint8_t *ck, const uint8_t *ik,
                res, 8,
                kdf_out);
         memcpy(out->res_star, kdf_out + 16, 16);
+        LOG_CRYPTO("RES*", "TS 33.501 A.4",
+                   "key=CK||IK FC=0x6B P0=SNN=\"%s\" P1=RAND=%s P2=RES=%s"
+                   " -> out[16..31]=%s",
+                   snn, LOG_HEX(rand, 16), LOG_HEX(res, 8),
+                   LOG_HEX(out->res_star, 16));
     }
 
     return 0;
@@ -670,31 +735,10 @@ int ue_nas_derive_knas_from_kamf(const uint8_t *kamf,
                                  uint8_t *knas_int,
                                  uint8_t *knas_enc)
 {
-    uint8_t kdf_out[32];
-    uint8_t alg_type;
-    uint8_t alg_id;
-
     if (!kamf || !knas_int || !knas_enc)
         return -1;
 
-    /* KNASenc = KDF(KAMF, FC=0x69, P0=0x01, P1=enc_alg_id) */
-    alg_type = 0x01;
-    alg_id = enc_alg_id;
-    ue_3gpp_kdf(kamf, 32, 0x69,
-                &alg_type, 1,
-                &alg_id, 1,
-                kdf_out);
-    memcpy(knas_enc, kdf_out + 16, 16);
-
-    /* KNASint = KDF(KAMF, FC=0x69, P0=0x02, P1=int_alg_id) */
-    alg_type = 0x02;
-    alg_id = int_alg_id;
-    ue_3gpp_kdf(kamf, 32, 0x69,
-                &alg_type, 1,
-                &alg_id, 1,
-                kdf_out);
-    memcpy(knas_int, kdf_out + 16, 16);
-
+    derive_knas(kamf, int_alg_id, enc_alg_id, knas_int, knas_enc);
     return 0;
 }
 
