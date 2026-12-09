@@ -31,6 +31,7 @@
  * context is established.
  */
 
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -73,6 +74,49 @@ int ue_nas_encode_registration_request(uint8_t *buf, size_t buf_len,
                                        size_t guti_len,
                                        uint8_t ngksi,
                                        int initial_cleartext);
+
+/* What a Registration Request carries beyond its identity. */
+struct ue_nas_reg_req_opts {
+    uint8_t reg_type;                 /* 1 initial, 2 mobility, 3 periodic */
+    bool follow_on;                   /* Follow-on request pending (FOR bit) */
+    bool has_pdu_status;              /* PDU session status, IE 0x50 */
+    uint16_t pdu_status;              /* bit n = PSI n; PSI 0 spare */
+    bool has_ul_data_status;          /* Uplink data status, IE 0x40 */
+    uint16_t ul_data_status;          /* bit n = PSI n; PSI 0 spare */
+};
+
+/*
+ * The Registration Request with the IEs of o. initial_cleartext gives the
+ * plain initial form (no 5GMM capability, update type or status IEs);
+ * otherwise the complete message, IEs in table 8.2.6.1.1 order.
+ * Returns encoded length, or -1 on error.
+ */
+int ue_nas_encode_registration_request_ex(uint8_t *buf, size_t len,
+                                          const char *imsi,
+                                          unsigned mnc_length,
+                                          uint8_t slice_sst,
+                                          const uint8_t *guti,
+                                          size_t guti_len, uint8_t ngksi,
+                                          const struct ue_nas_reg_req_opts *o,
+                                          int initial_cleartext);
+
+struct ue_nas_security_ctx;
+
+/*
+ * The initial Registration Request (TS 24.501 §4.4.6). With a valid 5G
+ * NAS security context (sec active, ngksi not 7): the cleartext IEs and a
+ * NAS message container (0x71) holding the complete message with its value
+ * ciphered, the whole integrity protected (SHT 1); it takes one UL NAS
+ * COUNT, used for both. Without one: the plain initial form, unprotected.
+ * Returns the length written to out, or -1 on error.
+ */
+int ue_nas_build_initial_registration(uint8_t *out, size_t cap,
+                                      struct ue_nas_security_ctx *sec,
+                                      const char *imsi, unsigned mnc_length,
+                                      uint8_t slice_sst,
+                                      const uint8_t *guti, size_t guti_len,
+                                      uint8_t ngksi,
+                                      const struct ue_nas_reg_req_opts *o);
 
 /*
  * Encode a Registration Complete (TS 24.501 §8.2.39).

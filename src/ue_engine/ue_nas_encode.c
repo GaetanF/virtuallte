@@ -14,6 +14,7 @@
 
 #include "ue_nas_encode.h"
 #include "ue_nas_decode.h"   /* for NAS_EPD_*, NAS_MSG_* constants */
+#include "ue_nas_security.h"
 
 #include <stdbool.h>
 #include <string.h>
@@ -219,10 +220,36 @@ int ue_nas_encode_suci(uint8_t *buf, size_t buf_len,
     return (int)pos;
 }
 
+/* The three forms of a Registration Request this encoder writes. */
+enum reg_req_form {
+    /* Every IE the UE sends (table 8.2.6.1.1 order). */
+    REG_REQ_COMPLETE,
+    /* The plain initial message without a valid 5G NAS security context:
+     * the cleartext IEs, and the requested NSSAI the gNB may read for AMF
+     * selection. */
+    REG_REQ_INITIAL_PLAIN,
+    /* The cleartext IEs of TS 24.501 §4.4.6 only, for the protected
+     * initial message that carries the rest in a NAS message container. */
+    REG_REQ_CLEARTEXT_ONLY,
+};
+
+/* A PSI bitmap IE (PDU session status §9.11.3.44, Uplink data status
+ * §9.11.3.57): IEI, length 2, octet 3 = PSI(7)..PSI(0), octet 4 =
+ * PSI(15)..PSI(8); PSI(0) is spare and sent as 0. */
+static size_t put_psi_bitmap(uint8_t *b, uint8_t iei, uint16_t psis)
+{
+    psis &= (uint16_t)~1u;
+    b[0] = iei;
+    b[1] = 0x02;
+    b[2] = (uint8_t)(psis & 0xFF);
+    b[3] = (uint8_t)(psis >> 8);
+    return 4;
+}
+
 /*
  * Registration Request (TS 24.501 §8.2.6)
  *
- * reg_type: 1=initial, 2=mobility update, 3=periodic update.
+ * o->reg_type: 1=initial, 2=mobility update, 3=periodic update.
  * guti/guti_len: when non-NULL, the raw 5GS mobile identity value (a 5G-GUTI
  *                received in a prior Registration Accept) is replayed as the
  *                mobile identity. Otherwise a SUCI is built from imsi and
@@ -233,27 +260,27 @@ int ue_nas_encode_suci(uint8_t *buf, size_t buf_len,
  *     ngKSI|regType, mobileIdentity, mmCapability(0x10), ueSecurityCapability(0x2E),
  *     requestedNSSAI(0x2F), updateType(0x53)
  *
- * initial_cleartext omits IEs Open5GS rejects in an unprotected InitialUEMessage.
- * requestedNSSAI is intentionally kept because the local gNB uses it for AMF
- * selection and strips it before forwarding the NAS PDU to Open5GS.
+ * The plain initial form omits IEs Open5GS rejects in an unprotected
+ * InitialUEMessage. requestedNSSAI is kept there because the gNB uses it
+ * for AMF selection and strips it before forwarding the NAS PDU.
  */
-int ue_nas_encode_registration_request(uint8_t *buf, size_t buf_len,
-                                       const char *imsi,
-                                       unsigned mnc_length,
-                                       uint8_t slice_sst,
-                                       uint8_t reg_type,
-                                       const uint8_t *guti,
-                                       size_t guti_len,
-                                       uint8_t ngksi,
-                                       int initial_cleartext)
+static int encode_reg_req(uint8_t *buf, size_t buf_len, const char *imsi,
+                          unsigned mnc_length, uint8_t slice_sst,
+                          const uint8_t *guti, size_t guti_len, uint8_t ngksi,
+                          const struct ue_nas_reg_req_opts *o,
+                          enum reg_req_form form)
 {
     size_t pos = 0;
+    size_t need;
     uint8_t suci_buf[64];
     const uint8_t *mid;   /* mobile identity value */
     int mid_len;          /* mobile identity value length */
+    uint8_t reg_type;
+    bool complete = form == REG_REQ_COMPLETE;
 
-    if (!buf)
+    if (!buf || !o)
         return -1;
+    reg_type = o->reg_type;
     if (reg_type < 1 || reg_type > 3)
         reg_type = 1;
     if (ngksi > 7)
@@ -269,8 +296,14 @@ int ue_nas_encode_registration_request(uint8_t *buf, size_t buf_len,
         mid = suci_buf;
     }
 
-    /* header(4) + LV-E(2) + mid + mmCap(3) + secCap(4) + nssai(4) + updateType(3) */
-    if (buf_len < 20 + (size_t)mid_len)
+    /* header(4) + LV-E(2) + mid + secCap(4), then the form's other IEs */
+    need = 10 + (size_t)mid_len;
+    if (complete)
+        need += 3 + 3 + (o->has_ul_data_status ? 4 : 0) +
+                (o->has_pdu_status ? 4 : 0);        /* 10, 53, 40, 50 */
+    if (form != REG_REQ_CLEARTEXT_ONLY && slice_sst > 0)
+        need += 4;                                  /* 2F */
+    if (buf_len < need)
         return -1;
 
     /* EPD */
@@ -282,13 +315,12 @@ int ue_nas_encode_registration_request(uint8_t *buf, size_t buf_len,
 
     /*
      * 5GS registration type (low nibble) + ngKSI (high nibble).
-     *   low nibble:  bit4 = Follow-On Request (FOR) pending = 1
+     *   low nibble:  bit4 = Follow-On Request (FOR) pending
      *                bits1-3 = registration type (1/2/3)
      *   high nibble: ngKSI (0..6 = key set id, 7 = no key available), TSC native.
-     * UERANSIM: IE5gsRegistrationType{FOR_PENDING, ...}; ngKSI from current ctx
-     * or default ksi=7 when no security context.
      */
-    buf[pos++] = (uint8_t)(((ngksi & 0x07) << 4) | 0x08 | (reg_type & 0x07));
+    buf[pos++] = (uint8_t)(((ngksi & 0x07) << 4) | (o->follow_on ? 0x08 : 0) |
+                           (reg_type & 0x07));
 
     /* 5GS mobile identity (LV-E = 2-byte length + value) */
     buf[pos++] = (uint8_t)((mid_len >> 8) & 0xFF);
@@ -296,7 +328,7 @@ int ue_nas_encode_registration_request(uint8_t *buf, size_t buf_len,
     memcpy(buf + pos, mid, (size_t)mid_len);
     pos += (size_t)mid_len;
 
-    if (!initial_cleartext) {
+    if (complete) {
         /*
          * 5G MM capability (IEI=0x10, TLV). TS 24.501 §9.11.3.1.
          * UERANSIM: s1Mode/hoAttach/lpp all NOT_SUPPORTED -> 0x00.
@@ -322,18 +354,25 @@ int ue_nas_encode_registration_request(uint8_t *buf, size_t buf_len,
      * requestedNSSAI (IEI=0x2F, TLV). One S-NSSAI entry (SST only):
      *   total len=2, entry_len=1, entry_value=<SST>. Omitted if slice_sst==0.
      */
-    if (slice_sst > 0) {
+    if (form != REG_REQ_CLEARTEXT_ONLY && slice_sst > 0) {
         buf[pos++] = 0x2F;
         buf[pos++] = 0x02;
         buf[pos++] = 0x01;
         buf[pos++] = slice_sst;
     }
 
-    /*
-     * 5GS update type (IEI=0x53, TLV). TS 24.501 §9.11.3.9A.
-     * UERANSIM: smsRequested=NOT_SUPPORTED, ngRanRcu=NOT_NEEDED -> 0x00.
-     */
-    if (!initial_cleartext) {
+    if (complete) {
+        /* Uplink data status (0x40) before PDU session status (0x50), in
+         * the order of table 8.2.6.1.1. */
+        if (o->has_ul_data_status)
+            pos += put_psi_bitmap(buf + pos, 0x40, o->ul_data_status);
+        if (o->has_pdu_status)
+            pos += put_psi_bitmap(buf + pos, 0x50, o->pdu_status);
+
+        /*
+         * 5GS update type (IEI=0x53, TLV). TS 24.501 §9.11.3.9A.
+         * UERANSIM: smsRequested=NOT_SUPPORTED, ngRanRcu=NOT_NEEDED -> 0x00.
+         */
         buf[pos++] = 0x53;
         buf[pos++] = 0x01;
         buf[pos++] = 0x00;
@@ -342,13 +381,107 @@ int ue_nas_encode_registration_request(uint8_t *buf, size_t buf_len,
     LOG_DBG(NAS, "Registration Request: regType=%u ngKSI/regType=0x%02x mid_len=%d total=%zu (%s, %s)",
             reg_type, buf[3], mid_len, pos,
             (guti && guti_len > 0) ? "GUTI" : "SUCI",
-            initial_cleartext ? "initial-cleartext" : "complete");
-    if (slice_sst > 0)
+            form == REG_REQ_COMPLETE ? "complete" :
+            form == REG_REQ_INITIAL_PLAIN ? "initial-cleartext" : "cleartext-only");
+    if (form != REG_REQ_CLEARTEXT_ONLY && slice_sst > 0)
         LOG_DBG(NAS, "  requestedNSSAI: SST=%u (encoded)", slice_sst);
-    else
-        LOG_DBG(NAS, "  requestedNSSAI: omitted (no slice configured)");
 
     return (int)pos;
+}
+
+int ue_nas_encode_registration_request_ex(uint8_t *buf, size_t len,
+                                          const char *imsi,
+                                          unsigned mnc_length,
+                                          uint8_t slice_sst,
+                                          const uint8_t *guti,
+                                          size_t guti_len, uint8_t ngksi,
+                                          const struct ue_nas_reg_req_opts *o,
+                                          int initial_cleartext)
+{
+    return encode_reg_req(buf, len, imsi, mnc_length, slice_sst, guti,
+                          guti_len, ngksi, o,
+                          initial_cleartext ? REG_REQ_INITIAL_PLAIN
+                                            : REG_REQ_COMPLETE);
+}
+
+int ue_nas_encode_registration_request(uint8_t *buf, size_t buf_len,
+                                       const char *imsi,
+                                       unsigned mnc_length,
+                                       uint8_t slice_sst,
+                                       uint8_t reg_type,
+                                       const uint8_t *guti,
+                                       size_t guti_len,
+                                       uint8_t ngksi,
+                                       int initial_cleartext)
+{
+    struct ue_nas_reg_req_opts o = { .reg_type = reg_type, .follow_on = true };
+
+    return ue_nas_encode_registration_request_ex(buf, buf_len, imsi,
+                                                 mnc_length, slice_sst, guti,
+                                                 guti_len, ngksi, &o,
+                                                 initial_cleartext);
+}
+
+/*
+ * The initial Registration Request (TS 24.501 §4.4.6). With a valid 5G NAS
+ * security context (active, and named by an ngKSI other than 7, "no key is
+ * available", §9.11.3.32) the complete message goes, value ciphered, in a
+ * NAS message container (IEI 0x71, TLV-E, §9.11.3.33) after the cleartext
+ * IEs, and the whole is integrity protected (SHT 1). The ciphering and the
+ * MAC use the same UL NAS COUNT, which the message consumes like any other
+ * protected uplink. Without one, the plain initial form goes unprotected.
+ */
+int ue_nas_build_initial_registration(uint8_t *out, size_t cap,
+                                      struct ue_nas_security_ctx *sec,
+                                      const char *imsi, unsigned mnc_length,
+                                      uint8_t slice_sst,
+                                      const uint8_t *guti, size_t guti_len,
+                                      uint8_t ngksi,
+                                      const struct ue_nas_reg_req_opts *o)
+{
+    uint8_t full[256];
+    uint8_t outer[sizeof(full) + 128];
+    int full_len, outer_len, n = -1;
+    uint32_t count;
+
+    if (!sec || !sec->active || ngksi >= 7)
+        return encode_reg_req(out, cap, imsi, mnc_length, slice_sst, guti,
+                              guti_len, ngksi, o, REG_REQ_INITIAL_PLAIN);
+
+    full_len = encode_reg_req(full, sizeof(full), imsi, mnc_length,
+                              slice_sst, guti, guti_len, ngksi, o,
+                              REG_REQ_COMPLETE);
+    if (full_len < 0)
+        return -1;
+    outer_len = encode_reg_req(outer, sizeof(outer) - 3 - (size_t)full_len,
+                               imsi, mnc_length, slice_sst, guti, guti_len,
+                               ngksi, o, REG_REQ_CLEARTEXT_ONLY);
+    if (outer_len < 0)
+        goto out;
+
+    count = ue_nas_count_value(&sec->ul_count);
+    if (ue_nas_cipher(sec->enc_alg, count, sec->bearer, 0 /* uplink */,
+                      sec->keys.knas_enc, full, (size_t)full_len) != 0) {
+        LOG_ERR(NAS, "initial Registration Request: NAS message container not ciphered (enc_alg=%u)",
+                (unsigned)sec->enc_alg);
+        goto out;
+    }
+    outer[outer_len++] = 0x71;
+    outer[outer_len++] = (uint8_t)(full_len >> 8);
+    outer[outer_len++] = (uint8_t)(full_len & 0xFF);
+    memcpy(outer + outer_len, full, (size_t)full_len);
+    outer_len += full_len;
+
+    n = ue_nas_security_protect_with_sht(out, cap, sec, outer,
+                                         (size_t)outer_len,
+                                         NAS_SHT_INTEGRITY_PROTECTED);
+    if (n > 0)
+        LOG_DBG(NAS, "initial Registration Request protected: count=0x%08x container=%d total=%d",
+                (unsigned)count, full_len, n);
+out:
+    memset(full, 0, sizeof(full));
+    memset(outer, 0, sizeof(outer));
+    return n;
 }
 
 /*

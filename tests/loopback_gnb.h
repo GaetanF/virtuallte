@@ -259,6 +259,36 @@ static inline int loopback_gnb_extract_ul_nas(const uint8_t *rrc, size_t len,
 }
 
 /*
+ * The NAS PDU of an RRCSetupComplete (UL-DCCH, TS 38.331 UPER): c1 (1 bit
+ * 0), rrcSetupComplete (4 bits, 2), transaction id (2 bits),
+ * criticalExtensions rrcSetupComplete (1 bit 0), the presence bitmap of
+ * RRCSetupComplete-IEs (6 bits; registeredAMF, guami-Type, s-NSSAI-List and
+ * ng-5G-S-TMSI-Value must be absent), selectedPLMN-Identity (4 bits), then
+ * dedicatedNAS-Message (length octet, below 128, and the octets). Its
+ * length, or -1.
+ */
+static inline int loopback_gnb_extract_setup_complete_nas(const uint8_t *rrc,
+                                                          size_t len,
+                                                          uint8_t *nas,
+                                                          size_t cap)
+{
+    struct ue_rrc_bitreader br;
+    uint64_t v, n;
+
+    ue_rrc_br_init(&br, rrc, len);
+    if (ue_rrc_br_get_bits(&br, 1, &v) < 0 || v != 0 ||
+        ue_rrc_br_get_bits(&br, 4, &v) < 0 || v != 2 ||
+        ue_rrc_br_get_bits(&br, 2, &v) < 0 ||
+        ue_rrc_br_get_bits(&br, 1, &v) < 0 || v != 0 ||
+        ue_rrc_br_get_bits(&br, 6, &v) < 0 || (v & 0x3c) != 0 ||
+        ue_rrc_br_get_bits(&br, 4, &v) < 0 ||
+        ue_rrc_br_get_bits(&br, 8, &n) < 0 || n >= 128 || n > cap ||
+        ue_rrc_br_get_bytes(&br, nas, (size_t)n) < 0)
+        return -1;
+    return (int)n;
+}
+
+/*
  * The engine rig: one UE engine (no state_bridge, no PJSIP) ticked by the
  * test thread, one fake gNB acting as cell sti.
  *
@@ -275,8 +305,8 @@ static inline int loopback_gnb_extract_ul_nas(const uint8_t *rrc, size_t len,
  *               answer_setup; armed either way, so a setup the UE completes
  *               on its own (an RRCSetup it made up) is counted too.
  *   UL-DCCH     while armed: the RRCSetupComplete, which carries the
- *               Registration Request (setup_completes++, reg_requests++);
- *               disarms, then on_setup_complete(rig) (may be NULL) scripts
+ *               Registration Request (setup_completes++, reg_requests++,
+ *               its NAS in last_setup_nas); disarms, then on_setup_complete(rig) (may be NULL) scripts
  *               the answer. Otherwise a NAS uplink: ul_nas++, the NAS in
  *               last_ul_nas.
  *               With answer_setup false, on_setup_complete fires on a
@@ -317,6 +347,8 @@ struct engine_rig {
     int setup_requests, setup_completes, reg_requests, ul_nas;
     uint8_t last_ul_nas[128];
     int last_ul_nas_len;
+    uint8_t last_setup_nas[128];    /* NAS of the last RRCSetupComplete */
+    int last_setup_nas_len;
     int ul_target;                  /* rig_wait_ul: ul_nas to reach */
     void (*on_setup_complete)(struct engine_rig *rig);
 
@@ -600,6 +632,9 @@ static inline bool rig_serve(struct engine_rig *r, int timeout_ms)
             r->awaiting_complete = false;
             r->setup_completes++;
             r->reg_requests++;
+            r->last_setup_nas_len = loopback_gnb_extract_setup_complete_nas(
+                msg.u.pdu_tx.pdu, msg.u.pdu_tx.pdu_len, r->last_setup_nas,
+                sizeof(r->last_setup_nas));
             if (r->on_setup_complete && !r->core_silent)
                 r->on_setup_complete(r);
         } else {
@@ -752,6 +787,8 @@ static inline bool rig_run_until(struct engine_rig *r, uint64_t virtual_ms,
  *   rig_replay_last_dl      the last protected downlink again, byte for byte.
  *   rig_unprotect_ul        last_ul_nas checked (MAC at the next UL COUNT,
  *                           estimated from its SQN) and deciphered.
+ *   rig_unprotect_ul_pdu    the same for any uplink NAS PDU, such as the
+ *                           one of an RRCSetupComplete (last_setup_nas).
  */
 struct rig_sec {
     struct ue_nas_keys keys;     /* K_AMF, K_NASint, K_NASenc as the UE derives them */
@@ -825,11 +862,10 @@ static inline void rig_replay_last_dl(struct engine_rig *r,
  * expected one means the overflow counter moved on. A plain uplink (SHT 0)
  * passes through before the Security Mode Complete, and is -1 after it.
  */
-static inline int rig_unprotect_ul(struct engine_rig *r, struct rig_sec *s,
-                                   uint8_t *plain, size_t cap)
+static inline int rig_unprotect_ul_pdu(struct rig_sec *s, const uint8_t *in,
+                                       int in_len, uint8_t *plain, size_t cap)
 {
-    const uint8_t *in = r->last_ul_nas;
-    size_t len = r->last_ul_nas_len > 0 ? (size_t)r->last_ul_nas_len : 0;
+    size_t len = in_len > 0 ? (size_t)in_len : 0;
     uint32_t next, count;
     int n;
 
@@ -852,6 +888,13 @@ static inline int rig_unprotect_ul(struct engine_rig *r, struct rig_sec *s,
     s->ul_count_seen = count;
     s->ul_seen = true;
     return n;
+}
+
+static inline int rig_unprotect_ul(struct engine_rig *r, struct rig_sec *s,
+                                   uint8_t *plain, size_t cap)
+{
+    return rig_unprotect_ul_pdu(s, r->last_ul_nas, r->last_ul_nas_len, plain,
+                                cap);
 }
 
 static inline bool rig_setup_completed(struct engine_rig *r)

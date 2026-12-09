@@ -1,5 +1,6 @@
 #include "../src/ue_engine/ue_nas_decode.h"
 #include "../src/ue_engine/ue_nas_encode.h"
+#include "../src/ue_engine/ue_nas_security.h"
 #include "nas_dl_builder.h"
 
 #include <assert.h>
@@ -424,6 +425,187 @@ static void test_accept_truncated_tlv_keeps_earlier_fields(void)
     }
 }
 
+/*
+ * Registration Request, complete form (TS 24.501 table 8.2.6.1.1), SUCI of
+ * IMSI 001010000000001 (MNC on two digits), no slice, mobility updating:
+ *   7e 00 41          EPD, plain header, message type (§9.2, §9.3, §9.7)
+ *   7a                ngKSI 7 (bits 8-5, §9.11.3.32), FOR 1 (bit 4) and
+ *                     registration type 010 mobility updating (§9.11.3.7)
+ *   00 0d <SUCI>      5GS mobile identity, LV-E, 13 octets (§9.11.3.4)
+ *   10 01 00          5GMM capability (§9.11.3.1)
+ *   2e 02 a0 a0       UE security capability (§9.11.3.54)
+ *   then the optional IEs in table order: 40 Uplink data status
+ *   (§9.11.3.57) before 50 PDU session status (§9.11.3.44), and both before
+ *   53 5GS update type (§9.11.3.9A). In 40 and 50, octet 3 carries PSI(7) in
+ *   bit 8 down to PSI(0) in bit 1, octet 4 PSI(15)..PSI(8).
+ */
+static const uint8_t reg_req_head[] = {
+    0x7e, 0x00, 0x41, 0x7a, 0x00, 0x0d,
+    0x01, 0x00, 0xf1, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10,
+    0x10, 0x01, 0x00,
+    0x2e, 0x02, 0xa0, 0xa0,
+};
+
+static void test_reg_req_pdu_status_ie(void)
+{
+    static const uint8_t tail[] = { 0x50, 0x02, 0x06, 0x00,  /* PSI 1 and 2 */
+                                    0x53, 0x01, 0x00 };
+    struct ue_nas_reg_req_opts o = { .reg_type = 2, .follow_on = true,
+                                     .has_pdu_status = true,
+                                     .pdu_status = 0x0006 };
+    uint8_t msg[128];
+    int len;
+
+    len = ue_nas_encode_registration_request_ex(msg, sizeof(msg),
+                                                "001010000000001", 2, 0,
+                                                NULL, 0, 7, &o, 0);
+    assert(len == (int)(sizeof(reg_req_head) + sizeof(tail)));
+    assert(!memcmp(msg, reg_req_head, sizeof(reg_req_head)));
+    assert(!memcmp(msg + sizeof(reg_req_head), tail, sizeof(tail)));
+}
+
+static void test_reg_req_ul_data_status_ie(void)
+{
+    static const uint8_t tail[] = { 0x40, 0x02, 0x02, 0x00,  /* PSI 1 */
+                                    0x50, 0x02, 0x06, 0x00,
+                                    0x53, 0x01, 0x00 };
+    struct ue_nas_reg_req_opts o = { .reg_type = 2, .follow_on = true,
+                                     .has_pdu_status = true,
+                                     .pdu_status = 0x0006,
+                                     .has_ul_data_status = true,
+                                     .ul_data_status = 0x0002 };
+    uint8_t msg[128];
+    int len;
+
+    len = ue_nas_encode_registration_request_ex(msg, sizeof(msg),
+                                                "001010000000001", 2, 0,
+                                                NULL, 0, 7, &o, 0);
+    assert(len == (int)(sizeof(reg_req_head) + sizeof(tail)));
+    assert(!memcmp(msg, reg_req_head, sizeof(reg_req_head)));
+    assert(!memcmp(msg + sizeof(reg_req_head), tail, sizeof(tail)));
+
+    /* The wrapper is the same message without the two status IEs, and its
+     * cleartext form has none of the non-cleartext ones (§4.4.6). */
+    len = ue_nas_encode_registration_request(msg, sizeof(msg),
+                                             "001010000000001", 2, 0, 2,
+                                             NULL, 0, 7, 0);
+    assert(len == (int)sizeof(reg_req_head) + 3);
+    assert(!memcmp(msg, reg_req_head, sizeof(reg_req_head)));
+    o.reg_type = 2;
+    len = ue_nas_encode_registration_request_ex(msg, sizeof(msg),
+                                                "001010000000001", 2, 0,
+                                                NULL, 0, 7, &o, 1);
+    assert(len == 6 + 13 + 4);
+    assert(msg[len - 4] == 0x2e);
+}
+
+/*
+ * Initial NAS message with a valid 5G NAS security context (§4.4.6 b 1),
+ * NIA2/NEA2 at UL COUNT 0x0105 with fixed test keys, 5G-GUTI identity:
+ *   [0] 7e, [1] 01        integrity protected (§9.3), [2..5] MAC, [6] SQN
+ *   [7..] the plain message: 7e 00 41, ngKSI|FOR|type, 5GS mobile identity,
+ *         UE security capability, then 71 NAS message container (TLV-E,
+ *         §9.11.3.33) whose value is the complete message, ciphered.
+ * The MAC covers SQN and the plain message (TS 33.501 §6.4.3.1) at the same
+ * COUNT as the ciphering, which the message consumes.
+ */
+static void test_initial_nas_protected_with_container(void)
+{
+    static const uint8_t guti[] = { 0xf2, 0x02, 0xf8, 0x10, 0x01, 0x00, 0x40,
+                                    0x00, 0x00, 0x00, 0x01 };
+    struct ue_nas_reg_req_opts o = { .reg_type = 2, .follow_on = true,
+                                     .has_pdu_status = true,
+                                     .pdu_status = 0x0002 };
+    struct ue_nas_security_ctx sec;
+    uint8_t out[256], val[256], ref[256];
+    uint32_t mac, count;
+    size_t p, vlen;
+    int n, ref_len, i;
+
+    memset(&sec, 0, sizeof(sec));
+    sec.active = true;
+    sec.int_alg = UE_NIA2;
+    sec.enc_alg = UE_NEA2;
+    sec.bearer = 1;
+    sec.ngksi = 3;
+    for (i = 0; i < 16; i++) {
+        sec.keys.knas_int[i] = (uint8_t)(0x10 + i);
+        sec.keys.knas_enc[i] = (uint8_t)(0xa0 + i);
+    }
+    sec.ul_count.overflow = 1;
+    sec.ul_count.sqn = 5;
+    count = 0x0105;
+
+    n = ue_nas_build_initial_registration(out, sizeof(out), &sec,
+                                          "208010123456789", 2, 1,
+                                          guti, sizeof(guti), 3, &o);
+    assert(n > 7);
+    assert(out[0] == 0x7e);
+    assert(out[1] == 0x01);
+    assert(out[6] == 0x05);
+    assert(sec.ul_count.overflow == 1 && sec.ul_count.sqn == 6);
+    mac = ue_nas_compute_mac(UE_NIA2, count, 1, 0, sec.keys.knas_int,
+                             out + 6, (size_t)n - 6);
+    assert(out[2] == (uint8_t)(mac >> 24) && out[3] == (uint8_t)(mac >> 16) &&
+           out[4] == (uint8_t)(mac >> 8) && out[5] == (uint8_t)mac);
+
+    /* Cleartext IEs only, then the container. */
+    p = 7;
+    assert(out[p] == 0x7e && out[p + 1] == 0x00 && out[p + 2] == 0x41);
+    assert(out[p + 3] == 0x3a);                 /* ngKSI 3, FOR, mobility */
+    assert(out[p + 4] == 0x00 && out[p + 5] == sizeof(guti));
+    assert(!memcmp(out + p + 6, guti, sizeof(guti)));
+    p += 6 + sizeof(guti);
+    assert(!memcmp(out + p, "\x2e\x02\xa0\xa0", 4));
+    p += 4;
+    assert(out[p] == 0x71);
+    vlen = ((size_t)out[p + 1] << 8) | out[p + 2];
+    p += 3;
+    assert(p + vlen == (size_t)n);
+
+    /* Deciphered at the same COUNT: the complete message, with 0x50. */
+    memcpy(val, out + p, vlen);
+    assert(ue_nas_cipher(UE_NEA2, count, 1, 0, sec.keys.knas_enc,
+                         val, vlen) == 0);
+    ref_len = ue_nas_encode_registration_request_ex(ref, sizeof(ref),
+                                                    "208010123456789", 2, 1,
+                                                    guti, sizeof(guti), 3,
+                                                    &o, 0);
+    assert(ref_len == (int)vlen);
+    assert(!memcmp(val, ref, vlen));
+    assert(val[1] == 0x00 && val[2] == 0x41);
+    assert(!memcmp(val + vlen - 7, "\x50\x02\x02\x00\x53\x01\x00", 7));
+    assert(memcmp(out + p, ref, vlen) != 0);    /* it was ciphered */
+
+    /* The next protected uplink takes the next COUNT. */
+    n = ue_nas_security_protect_with_sht(out, sizeof(out), &sec,
+                                         (const uint8_t *)"\x7e\x00\x43", 3,
+                                         NAS_SHT_INTEGRITY_PROTECTED_CIPHERED);
+    assert(n == 10 && out[6] == 0x06);
+
+    /* Without a valid context (none, inactive, or ngKSI 7 "no key is
+     * available", §9.11.3.32): the plain cleartext message. */
+    n = ue_nas_build_initial_registration(out, sizeof(out), NULL,
+                                          "208010123456789", 2, 1,
+                                          guti, sizeof(guti), 3, &o);
+    ref_len = ue_nas_encode_registration_request_ex(ref, sizeof(ref),
+                                                    "208010123456789", 2, 1,
+                                                    guti, sizeof(guti), 3,
+                                                    &o, 1);
+    assert(n == ref_len && !memcmp(out, ref, (size_t)n));
+    assert(out[1] == 0x00);
+    n = ue_nas_build_initial_registration(out, sizeof(out), &sec,
+                                          "208010123456789", 2, 1,
+                                          guti, sizeof(guti), 7, &o);
+    assert(n > 0 && out[1] == 0x00);
+    assert(sec.ul_count.sqn == 7);              /* no COUNT consumed */
+    sec.active = false;
+    n = ue_nas_build_initial_registration(out, sizeof(out), &sec,
+                                          "208010123456789", 2, 1,
+                                          guti, sizeof(guti), 3, &o);
+    assert(n > 0 && out[1] == 0x00);
+}
+
 int main(void)
 {
     test_suci_and_identity_response();
@@ -440,5 +622,8 @@ int main(void)
     test_accept_eplmn_count();
     test_accept_skips_half_octet_and_tlve();
     test_accept_truncated_tlv_keeps_earlier_fields();
+    test_reg_req_pdu_status_ie();
+    test_reg_req_ul_data_status_ie();
+    test_initial_nas_protected_with_container();
     return 0;
 }

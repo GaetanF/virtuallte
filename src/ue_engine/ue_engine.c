@@ -228,6 +228,60 @@ static int engine_encode_registration_request(const struct ue_context *ctx,
         initial_cleartext);
 }
 
+/*
+ * PDU session status of a Registration Request (TS 24.501 §9.11.3.44): the
+ * PDU sessions not inactive in the UE, the host's and the internal IMS one.
+ */
+static uint16_t engine_pdu_session_status(const struct ue_context *ctx)
+{
+    uint16_t psis = 0;
+
+    if (ctx->sm.state != UE_SM_INACTIVE &&
+        ctx->sm.session_id >= 1 && ctx->sm.session_id <= 15)
+        psis |= (uint16_t)(1u << ctx->sm.session_id);
+    if ((ctx->ims_pdu_active || ctx->ims_pdu_establishing) &&
+        ctx->ims_psi >= 1 && ctx->ims_psi <= 15)
+        psis |= (uint16_t)(1u << ctx->ims_psi);
+    return psis;
+}
+
+/*
+ * The Registration Request that opens an N1 signalling connection from
+ * 5GMM-IDLE, for the RRCSetupComplete (TS 24.501 §4.4.6): integrity
+ * protected with the current 5G NAS security context when there is a valid
+ * one, the complete message in its NAS message container; else plain, with
+ * the cleartext IEs. A mobility or periodic update started in 5GMM-IDLE
+ * carries the PDU session status (§5.5.1.3.2).
+ */
+static int engine_build_initial_registration(struct ue_context *ctx,
+                                             uint8_t *buf, size_t cap)
+{
+    struct ue_nas_reg_req_opts o = {
+        .reg_type = engine_reg_type(&ctx->mm),
+        .follow_on = true,
+    };
+    uint8_t ngksi = engine_reg_ngksi(ctx);
+
+    /* A protected message names the context that protects it. */
+    if (ngksi != 7 && ctx->nas_sec.active)
+        ngksi = ctx->nas_sec.ngksi;
+    if (!ctx->guti_len && !ue_plmn_is_set(&ctx->home_plmn)) {
+        LOG_ERR(NAS, "no home PLMN (no SIM): no SUCI, Registration Request not sent");
+        return -1;
+    }
+    if (o.reg_type != 1) {
+        o.has_pdu_status = true;
+        o.pdu_status = engine_pdu_session_status(ctx);
+    }
+    return ue_nas_build_initial_registration(
+        buf, cap, &ctx->nas_sec,
+        ctx->cfg.sim.imsi,
+        (unsigned)strlen(ctx->home_plmn.mnc),
+        ctx->cfg.network.slice_sst,
+        ctx->guti_len ? ctx->guti : NULL, ctx->guti_len,
+        ngksi, &o);
+}
+
 static void engine_reset_rrc_tracking(struct ue_context *ctx)
 {
     ctx->rrc_state = UE_RRC_IDLE;
@@ -1194,14 +1248,12 @@ static void engine_handle_rrc_setup(struct ue_context *ctx,
      * in RRCSetupComplete, not sent before RRCSetupRequest.
      */
     if (ue_mm_registration_active(&ctx->mm) && ctx->mm.register_requested) {
-        reg_len = engine_encode_registration_request(
-            ctx, reg_buf, sizeof(reg_buf),
-            1 /* initial cleartext in RRCSetupComplete */);
+        reg_len = engine_build_initial_registration(ctx, reg_buf,
+                                                    sizeof(reg_buf));
 
         if (reg_len > 0) {
-            LOG_DBG(NAS, "Registration Request encoded %d bytes", reg_len);
-            LOG_DBG(NAS, "  IEs: EPD SHT Msg ngKSI/regType SUCI(LV-E) SecCap(TLV)%s",
-                    ctx->cfg.network.slice_sst ? " Nssai(TLV)" : "");
+            LOG_DBG(NAS, "Registration Request encoded %d bytes (sht=0x%02x)",
+                    reg_len, reg_buf[1]);
             {
                 int i;
                 for (i = 0; i < reg_len && i < 48; i += 8) {
@@ -1220,8 +1272,13 @@ static void engine_handle_rrc_setup(struct ue_context *ctx,
                     }
                 }
             }
-            LOG_DBG(NAS, "  epd=0x%02x sht=0x%02x msg=0x%02x ngKSI/regType=0x%02x",
-                    reg_buf[0], reg_buf[1], reg_buf[2], reg_buf[3]);
+            if (reg_buf[1] == NAS_SHT_NOT_PROTECTED)
+                LOG_DBG(NAS, "  epd=0x%02x sht=0x%02x msg=0x%02x ngKSI/regType=0x%02x",
+                        reg_buf[0], reg_buf[1], reg_buf[2], reg_buf[3]);
+            else if (reg_len > 10)
+                LOG_DBG(NAS, "  epd=0x%02x sht=0x%02x sqn=%u msg=0x%02x ngKSI/regType=0x%02x",
+                        reg_buf[0], reg_buf[1], reg_buf[6], reg_buf[9],
+                        reg_buf[10]);
 
             complete_len = ue_rrc_encode_setup_complete(
                 complete_buf, sizeof(complete_buf),

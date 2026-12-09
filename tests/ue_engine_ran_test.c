@@ -2095,6 +2095,103 @@ static void test_engine_deadline_includes_mm_timers(void)
     rig_deinit(&r);
 }
 
+static int setups_wanted;
+
+static bool setups_reached(struct engine_rig *r)
+{
+    return r->setup_completes >= setups_wanted;
+}
+
+/*
+ * Registered, then released to RRC idle with a PDU session (PSI 1) active:
+ * the mobility update starts from 5GMM-IDLE with a valid 5G NAS security
+ * context. Its Registration Request, the initial NAS message of the
+ * RRCSetupComplete, is integrity protected (SHT 1, TS 24.501 §4.4.6 b 1)
+ * at the next UL COUNT and carries:
+ *   7e 00 41, ngKSI 0 (the context's) | FOR | mobility updating (0x0a),
+ *   the 5G-GUTI, UE security capability 2e, and the NAS message container
+ *   71 (TLV-E, §9.11.3.33) holding the complete message ciphered with
+ *   K_NASenc at that same COUNT; in it the PDU session status 50 02 02 00
+ *   (PSI 1, §9.11.3.44), allowed from IDLE (§5.5.1.3.2).
+ * The next protected uplink, the Registration Complete, is at COUNT + 1.
+ */
+static void test_idle_update_is_integrity_protected(void)
+{
+    /* Registration Accept (§8.2.7.1): 7e 00 42, result 01 01, 5G-GUTI
+     * 77 00 0b f2 | 02 f8 10 | 01 00 40 | 00 00 00 01 (figure 9.11.3.4.1). */
+    static const uint8_t accept[] = {
+        0x7e, 0x00, 0x42, 0x01, 0x01, 0x77, 0x00, 0x0b, 0xf2,
+        0x02, 0xf8, 0x10, 0x01, 0x00, 0x40, 0x00, 0x00, 0x00, 0x01
+    };
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint8_t plain[256], val[256];
+    uint32_t update_count;
+    size_t p, vlen, i;
+    int n, before;
+    bool has_status = false;
+
+    rig_init(&r, "208010123456789");
+    assert(rig_register(&r, &s));
+    bind_host_session(&r.e);
+    r.e.ctx.sm.state = UE_SM_ACTIVE;
+    r.e.ctx.sm.session_id = 1;
+    ue_context_refresh_snapshot(&r.e.ctx);
+    rig_send_rrc_release(&r);
+    (void)rig_pump(&r, 300, NULL);
+    assert(r.e.ctx.rrc_state == UE_RRC_IDLE);
+
+    setups_wanted = r.setup_completes + 1;
+    assert(ue_engine_request_mobility_update(&r.e) == 0);
+    assert(rig_pump(&r, 5000, setups_reached));
+    printf("  idle update: setup NAS len=%d sht=0x%02x\n",
+           r.last_setup_nas_len,
+           r.last_setup_nas_len > 1 ? r.last_setup_nas[1] : 0xff);
+    assert(r.last_setup_nas_len > 7);
+    assert(r.last_setup_nas[0] == 0x7e);
+    assert(r.last_setup_nas[1] == NAS_RIG_SHT_INT);
+    n = rig_unprotect_ul_pdu(&s, r.last_setup_nas, r.last_setup_nas_len,
+                             plain, sizeof(plain));
+    assert(n >= 0);
+    update_count = s.ul_count_seen;
+    assert(update_count == 2);   /* after SMC Complete 0, Registration Complete 1 */
+
+    /* Cleartext IEs, then the container (TS 24.501 §4.4.6). */
+    assert(plain[0] == 0x7e && plain[1] == 0x00 && plain[2] == 0x41);
+    assert(plain[3] == 0x0a);
+    assert(plain[4] == 0x00 && plain[5] == 0x0b && plain[6] == 0xf2);
+    p = 6 + 11;
+    assert(plain[p] == 0x2e && plain[p + 1] == 0x02);
+    p += 4;
+    assert(plain[p] == 0x71);
+    vlen = ((size_t)plain[p + 1] << 8) | plain[p + 2];
+    p += 3;
+    assert(p + vlen == (size_t)n && vlen <= sizeof(val));
+    memcpy(val, plain + p, vlen);
+    assert(ue_nas_cipher((enum ue_nas_ciphering_alg)s.nea, update_count,
+                         NAS_RIG_BEARER, NAS_RIG_UPLINK, s.keys.knas_enc,
+                         val, vlen) == 0);
+    assert(val[0] == 0x7e && val[1] == 0x00 && val[2] == 0x41 &&
+           val[3] == 0x0a);
+    for (i = 3; i + 3 < vlen; i++)
+        if (val[i] == 0x50 && val[i + 1] == 0x02 && val[i + 2] == 0x02 &&
+            val[i + 3] == 0x00)
+            has_status = true;
+    assert(has_status);
+
+    before = r.ul_nas;
+    rig_send_protected_dl(&r, &s, NAS_RIG_SHT_INT_CIPH, accept,
+                          sizeof(accept));
+    assert(rig_wait_ul(&r, before, 3000));
+    n = rig_unprotect_ul(&r, &s, plain, sizeof(plain));
+    assert(n == 3 && plain[2] == 0x43);
+    assert(s.ul_count_seen == update_count + 1);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  an update from idle is integrity protected ok\n");
+}
+
 int main(void)
 {
     printf("ue_engine_ran_test\n");
@@ -2137,6 +2234,7 @@ int main(void)
     repro_reject9_while_registered();
     test_update_keeps_sm_active_and_up_bound();
     test_update_failure_keeps_sessions();
+    test_idle_update_is_integrity_protected();
     printf("ue_engine_ran_test: all passed\n");
     return 0;
 }
