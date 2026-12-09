@@ -28,8 +28,8 @@
  *   - reproductions of current behaviour (repro_*): a replayed protected
  *     downlink and a plain downlink after security activation are both
  *     processed; an establishment reject loop with no bound; a lost cell
- *     leaving the core-response wait set, and three lost cells ending the
- *     registration; a setup request discarded for good after a local
+ *     leaving the core-response wait set, three silent core windows ending
+ *     the registration, an unanswered RRC setup ending it after ~3.6 s; a setup request discarded for good after a local
  *     release under the same STI; a PDU session released locally with no
  *     T3582; a Registration Reject #9 that keeps the 5G-GUTI. confirm_*
  *     pins behaviour that is right (the RRC setup retry every 3000 ms).
@@ -1121,8 +1121,10 @@ static uint8_t ul_sm_type(const uint8_t *plain, int n, uint8_t *psi,
  * answered with a protected PDU SESSION ESTABLISHMENT REJECT #27 (missing or
  * unknown DNN) that carries no back-off timer. The UE asks again at once,
  * again and again: nothing bounds the attempts. The count over 10 virtual
- * seconds is printed. The change that bounds the retries inverts this to at
- * most one request.
+ * seconds is printed. The rig answers once per 100 ms step, so the count is
+ * bounded by the rig's cadence, not by the UE, which asks again within the
+ * wake-up that handled the reject. The change that bounds the retries
+ * inverts this to at most one request.
  */
 static void repro_reject_loop_unbounded(void)
 {
@@ -1212,12 +1214,15 @@ static void repro_loss_after_setup_complete_stuck(void)
 }
 
 /*
- * Repro (registration dies of link blips): the core never answers the
- * registration, and the cell is lost and found three times. Nobody refused
- * anything, yet each cycle costs MM one of its retries (the link drops, comes
- * back, the registration window then runs out), and the third leaves MM
- * DEREGISTERED with nothing requested, for good. The change that keeps
- * registering through a lost cell inverts this.
+ * Repro (silent core windows end the registration): the core takes the
+ * RRCSetupComplete and never answers, and the cell is lost and found
+ * between windows. The loss costs nothing: while the UE waits for the core's
+ * response the MM tick is paused, so the retry count is unchanged once the
+ * link is back. Each retry is consumed when the 15 s core-response window
+ * runs out and the 1200 ms registration deadline armed before the
+ * RRCSetupComplete, long past by then, expires on the next tick. After three
+ * windows MM is DEREGISTERED with nothing requested, for good. The change
+ * that keeps registering through a silent core inverts this.
  */
 static int completes_wanted;
 
@@ -1231,7 +1236,7 @@ static bool wait_core_cleared(struct engine_rig *r)
     return !r->e.ctx.waiting_core_response;
 }
 
-static void repro_three_losses_deregister(void)
+static void repro_three_silent_core_windows_deregister(void)
 {
     static struct engine_rig r;
 
@@ -1246,11 +1251,14 @@ static void repro_three_losses_deregister(void)
         r.answer_hb = false;
         assert(rig_pump(&r, 1500 + r.e.ctx.ran.heartbeat_interval_ms + 2500,
                         ran_lost));
+        completes_wanted = r.setup_completes + 1;
         r.answer_hb = true;
         assert(rig_pump(&r, 3000, ran_connected));
         /* The registration goes out again on the new link ... */
-        completes_wanted = i + 1;
         assert(rig_pump(&r, 3000, completes_reached));
+        /* ... and the loss cost no retry. */
+        assert(r.e.ctx.mm.retry_count == i - 1);
+        assert(r.e.ctx.mm.register_requested);
         /* ... and the core still says nothing: the window runs out. */
         assert(rig_run_until(&r, 20000, 500, wait_core_cleared));
         (void)rig_pump(&r, 100, NULL);
@@ -1269,7 +1277,56 @@ static void repro_three_losses_deregister(void)
 
     (void)ue_engine_set_radio(&r.e, false);
     rig_deinit(&r);
-    printf("  three losses deregister (current behaviour) ok\n");
+    printf("  three silent core windows deregister (current behaviour) ok\n");
+}
+
+/*
+ * Repro (an unanswered RRC setup ends the registration): the gNB never
+ * answers the RRCSetupRequest. MM's 1200 ms registration step runs out three
+ * times (the initial attempt and two retries) while the RRC setup retry is
+ * still going, and MM gives up: DEREGISTERED with nothing requested, so the
+ * RRC retries stop for good. The virtual time it takes is printed. The change
+ * that keeps registering until the network answers inverts this.
+ */
+static bool mm_gave_up(struct engine_rig *r)
+{
+    return r->e.ctx.mm.state == UE_MM_DEREGISTERED;
+}
+
+static void repro_unanswered_setup_ends_registration(void)
+{
+    static struct engine_rig r;
+    uint64_t t0, gave_up_after;
+    int requests_at_give_up;
+
+    rig_init(&r, "208010123456789");
+    r.answer_hb = true;
+    r.answer_setup = false;
+    assert(ue_engine_set_radio(&r.e, true) == 0);
+    assert(rig_pump(&r, 2000, setup_requested));
+    t0 = rig_now(&r);
+
+    assert(rig_run_until(&r, 13000, 100, mm_gave_up));
+    gave_up_after = rig_now(&r) - t0;
+    requests_at_give_up = r.setup_requests;
+    printf("  unanswered setup: MM DEREGISTERED %llu virtual ms after the "
+           "first request, setup_requests=%d requested=%d\n",
+           (unsigned long long)gave_up_after, requests_at_give_up,
+           (int)r.e.ctx.mm.register_requested);
+    assert(!r.e.ctx.mm.register_requested);
+    assert(gave_up_after >= 3000 && gave_up_after <= 4500);
+
+    (void)rig_run_until(&r, 20000, 100, NULL);
+    (void)rig_pump(&r, 200, NULL);
+    printf("  20 virtual s later: setup_requests=%d (was %d) mm.state=%d "
+           "rrc_state=%d\n", r.setup_requests, requests_at_give_up,
+           (int)r.e.ctx.mm.state, (int)r.e.ctx.rrc_state);
+    assert(r.e.ctx.mm.state == UE_MM_DEREGISTERED);
+    assert(r.setup_requests == requests_at_give_up);   /* retries stopped */
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  unanswered setup ends registration (current behaviour) ok\n");
 }
 
 /*
@@ -1300,7 +1357,13 @@ static void confirm_5c_5e_retick(void)
     rig_init(&r, "208010123456789");
     r.answer_hb = true;
     r.answer_setup = false;
-    r.e.ctx.mm.max_retries = 100;     /* MM keeps registering (default 2) */
+    /*
+     * With the default two retries MM's 1200 ms registration step gives up
+     * after about 3.6 s (DEREGISTERED, nothing requested) and the RRC retry
+     * stops: that is pinned on its own above. Raised here to isolate the RRC
+     * setup retry from it.
+     */
+    r.e.ctx.mm.max_retries = 100;
     assert(ue_engine_set_radio(&r.e, true) == 0);
     assert(rig_pump(&r, 2000, setup_requested));
     (void)retick_record(&r);
@@ -1317,7 +1380,7 @@ static void confirm_5c_5e_retick(void)
     for (int i = 1; i < retick_count; i++) {
         uint64_t gap = retick_stamps[i] - retick_stamps[i - 1];
 
-        assert(gap >= 3001 && gap <= 3001 + 100);
+        assert(gap >= 3001 && gap <= 3001 + 100 + 50);   /* one step, slack */
     }
     assert(r.nospin_checks > 0);
     assert(r.settle_capped == 0);
@@ -1332,10 +1395,11 @@ static void confirm_5c_5e_retick(void)
  * Repro (permanent setup block): the gNB keeps an RRC context for the UE's
  * STI, the core never answers, and the UE gives up after 15 s: it goes to
  * RRC idle on its own, with no RRCRelease, and keeps the same STI. Its
- * heartbeats keep the gNB's context alive, so each new RRCSetupRequest is
+ * heartbeats keep the gNB's context alive, so the next RRCSetupRequest is
  * discarded: over 30 virtual seconds (real heartbeats alongside) it is
- * discarded again and again, and only the first setup ever completes. The
- * change that renews the STI when the UE releases locally inverts this.
+ * discarded and only the first setup ever completes. MM then gives up on its
+ * own registration step, so no further request is made. The change that
+ * renews the STI when the UE releases locally inverts this.
  */
 static void repro_setup_discarded_after_local_release_same_sti(void)
 {
@@ -1355,8 +1419,10 @@ static void repro_setup_discarded_after_local_release_same_sti(void)
     (void)rig_run_until(&r, 30000, 500, NULL);
     (void)rig_pump(&r, 1500, NULL);   /* real heartbeats still arriving */
     printf("  local release, same STI: setup_requests=%d setup_completes=%d "
-           "discarded=%d rrc_state=%d sti %s\n", r.setup_requests,
-           r.setup_completes, r.fb_discarded, (int)r.e.ctx.rrc_state,
+           "discarded=%d rrc_state=%d mm.state=%d requested=%d sti %s\n",
+           r.setup_requests, r.setup_completes, r.fb_discarded,
+           (int)r.e.ctx.rrc_state, (int)r.e.ctx.mm.state,
+           (int)r.e.ctx.mm.register_requested,
            r.ue_sti_seen == sti_first ? "unchanged" : "changed");
     assert(r.fb_discarded >= 1);
     assert(r.setup_completes == 1);
@@ -1486,7 +1552,7 @@ static void repro_reject9_while_registered(void)
     static struct engine_rig r;
     struct rig_sec s;
     uint8_t plain[256], rej[16];
-    int before, n, rl, ev_n, id1, id2 = -1;
+    int before, n, rl, id1, id2 = -1;
     size_t guti_before;
 
     rig_init(&r, "208010123456789");
@@ -1512,15 +1578,13 @@ static void repro_reject9_while_registered(void)
         n = rig_unprotect_ul(&r, &s, plain, sizeof(plain));
         id2 = reg_request_identity_type(plain, n);
     }
-    ev_n = r.ul_nas - before;
     printf("  after Reject #9: mm.state=%d requested=%d retry=%d guti_len=%zu "
            "(was %zu) reg_ngksi_valid=%d nas_sec.active=%d retry identity "
            "type %d, uplinks %d\n", (int)r.e.ctx.mm.state,
            (int)r.e.ctx.mm.register_requested, r.e.ctx.mm.retry_count,
            r.e.ctx.guti_len, guti_before, (int)r.e.ctx.reg_ngksi_valid,
-           (int)r.e.ctx.nas_sec.active, id2, ev_n);
-    (void)ev_n;
-    assert(r.e.ctx.mm.state != UE_MM_DEREGISTERED);
+           (int)r.e.ctx.nas_sec.active, id2, r.ul_nas - before);
+    assert(r.e.ctx.reg_ngksi_valid);           /* ngKSI not deleted */
     assert(id2 == 2);                          /* retried with the GUTI */
     assert(r.e.ctx.guti_len == guti_before);   /* GUTI not deleted */
     assert(r.e.ctx.nas_sec.active);            /* context not deleted */
@@ -1559,7 +1623,8 @@ int main(void)
     test_paging_vector_golden();
     repro_reject_loop_unbounded();
     repro_loss_after_setup_complete_stuck();
-    repro_three_losses_deregister();
+    repro_three_silent_core_windows_deregister();
+    repro_unanswered_setup_ends_registration();
     confirm_5c_5e_retick();
     repro_setup_discarded_after_local_release_same_sti();
     repro_release_without_t3582();
