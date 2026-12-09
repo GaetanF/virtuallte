@@ -77,8 +77,9 @@
  *     no attempt; protected, the USIM is invalid; plain after secure
  *     exchange or with no authentication under way, discarded.
  *   - a Registration Accept with an unknown comprehension required IE is
- *     answered with a 5GMM STATUS #96 and not treated (§7.5.1); a 5GMM
- *     STATUS from the network changes nothing.
+ *     answered with a 5GMM STATUS #96 and not treated (§7.5.1), T3510 then
+ *     ending the registration; a 5GMM STATUS from the network changes
+ *     nothing.
  *   - integrity checking in the UE (§4.4.4.2): once a downlink passed the
  *     integrity check on the N1 connection, a plain one (a Configuration
  *     Update Command, a Reject #22, an Identity Request, an Accept) is
@@ -4521,6 +4522,57 @@ static void test_plain_accept_cr_ie_after_secure_exchange_unanswered(void)
 }
 
 /*
+ * After the protected Accept with the comprehension required IE (answered
+ * with 5GMM STATUS #96, not treated) nothing else comes: T3510 expires
+ * (§5.5.1.2.7 c), the UE releases N1 locally and counts the attempt, and at
+ * T3511's expiry the initial registration leaves again on a fresh RRC
+ * setup. Nothing is left stuck by the Accept that was not treated.
+ */
+static void test_t3510_after_cr_ignored_accept(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint8_t plain[64];
+    uint64_t t3510, t3511;
+    int before, n;
+
+    rig_init(&r, "208010123456789");
+    assert(rig_establish_security(&r, &s, UE_NIA2, UE_NEA2));
+    r.e.ctx.data_wanted = false;
+    before = r.ul_nas;
+    send_protected_settle(&r, &s, accept_cr_ie, sizeof(accept_cr_ie));
+    assert(rig_wait_ul(&r, before, 3000));
+    n = rig_unprotect_ul(&r, &s, plain, sizeof(plain));
+    assert(n == 4 && ul_is(plain, n, 0x64) && plain[3] == 96);
+    t3510 = r.e.ctx.mm.timers.t3510.expires_ms;
+    assert(t3510 != 0);
+
+    assert(rig_run_until(&r, t3510 - rig_now(&r) + 1000, 500,
+                         attempt_counter_is_1));
+    printf("  T3510 after an Accept not treated: now=%llu t3510=%llu "
+           "rrc=%d n1=%d mm=%d t3511=%d\n", (unsigned long long)rig_now(&r),
+           (unsigned long long)t3510, (int)r.e.ctx.rrc_state,
+           (int)r.e.ctx.n1_connected, (int)r.e.ctx.mm.state,
+           (int)ue_nas_timer_running(&r.e.ctx.mm.timers.t3511));
+    assert(rig_now(&r) >= t3510);
+    assert(r.e.ctx.rrc_state == UE_RRC_IDLE && !r.e.ctx.n1_connected);
+    assert(!r.e.ctx.secure_exchange_established);
+    assert(ue_nas_timer_running(&r.e.ctx.mm.timers.t3511));
+
+    /* T3511's expiry on virtual time; the RRC setup's round trip over the
+     * loopback in real time. */
+    t3511 = r.e.ctx.mm.timers.t3511.expires_ms;
+    setups_wanted = r.setup_completes + 1;
+    (void)rig_run_until(&r, t3511 - rig_now(&r), 1000, NULL);
+    assert(rig_now(&r) >= t3511);
+    assert(rig_pump(&r, 5000, setups_reached));
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  T3510 ends a registration whose Accept was not treated ok\n");
+}
+
+/*
  * A new UE's initial registration has reached 5G AKA, the challenge
  * (ngKSI 0) answered; s holds its keys, the SMC not sent yet.
  */
@@ -4820,6 +4872,7 @@ int main(void)
     test_bad_mac_discarded();
     test_plain_identity_request_rules();
     test_plain_accept_cr_ie_after_secure_exchange_unanswered();
+    test_t3510_after_cr_ignored_accept();
     test_smc_mac_failure_rejected();
     test_smc_unsupported_algorithms_rejected();
     test_smc_replayed_caps_altered_rejected();
