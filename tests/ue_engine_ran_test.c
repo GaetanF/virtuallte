@@ -2055,6 +2055,104 @@ static void test_forbidden_plmn_radio_on_again_idle(void)
 }
 
 /*
+ * Asking for the radio state already in effect changes nothing: a host
+ * may repeat radio-on (MBIM RADIO_STATE set, AT+CFUN=1) and 5GMM, 5GSM and
+ * the forbidden lists stay as they are. A registered UE keeps its
+ * registration and its PDU session, and sends nothing.
+ */
+static void test_radio_on_again_while_registered_changes_nothing(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    int ul, regs, setups;
+
+    rig_init(&r, "208010123456789");
+    assert(rig_register(&r, &s));
+    bind_host_session(&r.e);
+    r.e.ctx.sm.state = UE_SM_ACTIVE;
+    ue_context_refresh_snapshot(&r.e.ctx);
+    ul = r.ul_nas;
+    regs = r.reg_requests;
+    setups = r.setup_requests;
+
+    assert(ue_engine_set_radio(&r.e, true) == 0);
+    (void)rig_settle(&r);
+    (void)rig_run_until(&r, 2000, 100, NULL);
+    printf("    mm=%d sm=%d reg %d -> %d setups %d -> %d uplink %d -> %d\n",
+           (int)r.e.ctx.mm.state, (int)r.e.ctx.sm.state, regs,
+           r.reg_requests, setups, r.setup_requests, ul, r.ul_nas);
+    assert(r.e.ctx.mm.state == UE_MM_REGISTERED_HOME);
+    assert(r.e.ctx.sm.state == UE_SM_ACTIVE);
+    assert(r.reg_requests == regs && r.setup_requests == setups);
+    assert(r.ul_nas == ul);
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  radio on again while registered: registration and session "
+           "kept ok\n");
+}
+
+/*
+ * The same while deregistered on a forbidden PLMN: update status 5U3, the
+ * reject cause and the limited service stay.
+ */
+static void test_radio_on_again_keeps_forbidden_state(void)
+{
+    static struct engine_rig r;
+
+    forbidden_after_cause11(&r);
+    rig_send_rrc_release(&r);
+    assert(rig_pump(&r, 2000, rrc_released));
+    (void)rig_run_until(&r, 2000, 100, NULL);
+    printf("    before: us=%d cause=%u class=%d\n",
+           (int)r.e.ctx.mm.update_status,
+           (unsigned)r.e.ctx.mm.last_reject_cause_code,
+           (int)r.e.ctx.mm.last_reject_class);
+    assert(r.e.ctx.mm.update_status == UE_5U3_ROAMING_NOT_ALLOWED);
+    assert(r.e.ctx.mm.last_reject_cause_code == 11);
+
+    assert(ue_engine_set_radio(&r.e, true) == 0);
+    (void)rig_settle(&r);
+    printf("    after: us=%d cause=%u class=%d sub=%d\n",
+           (int)r.e.ctx.mm.update_status,
+           (unsigned)r.e.ctx.mm.last_reject_cause_code,
+           (int)r.e.ctx.mm.last_reject_class, (int)r.e.ctx.mm.substate);
+    assert(r.e.ctx.mm.update_status == UE_5U3_ROAMING_NOT_ALLOWED);
+    assert(r.e.ctx.mm.last_reject_cause_code == 11);
+    assert_forbidden_limited_service(&r);
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  radio on again, forbidden PLMN: 5U3, cause #11 and limited "
+           "service kept ok\n");
+}
+
+/* Radio off twice: the second request changes nothing. */
+static void test_radio_off_twice_second_is_a_no_op(void)
+{
+    static struct engine_rig r;
+    enum ue_mm_state st;
+    uint32_t changed;
+
+    rig_init(&r, "208010123456789");
+    assert(ue_engine_set_radio(&r.e, true) == 0);
+    assert(ue_engine_set_radio(&r.e, false) == 0);
+    st = r.e.ctx.mm.state;
+    assert(st == UE_MM_POWERED_OFF);
+    r.e.ctx.changed_flags = 0;
+    r.e.ctx.mm.last_cause = UE_MM_CAUSE_NONE;
+    assert(ue_engine_set_radio(&r.e, false) == 0);
+    changed = r.e.ctx.changed_flags;
+    printf("    second off: mm=%d changed=0x%x last_cause=%d\n",
+           (int)r.e.ctx.mm.state, (unsigned)changed,
+           (int)r.e.ctx.mm.last_cause);
+    assert(r.e.ctx.mm.state == st);
+    assert(r.e.ctx.mm.last_cause == UE_MM_CAUSE_NONE);
+    assert(changed == 0);
+    assert(!r.e.ctx.radio_on);
+    rig_deinit(&r);
+    printf("  radio off twice: the second changes nothing ok\n");
+}
+
+/*
  * The RAN lost with a session believed active (forced: SM ACTIVE with MM
  * DEREGISTERED, which the rig cannot reach otherwise), then the cell
  * back: no RRC setup.
@@ -3346,6 +3444,9 @@ int main(void)
     test_forbidden_tas_clear_deadline_and_radio_off();
     test_forbidden_plmn_radio_on_again_n1_up();
     test_forbidden_plmn_radio_on_again_idle();
+    test_radio_on_again_while_registered_changes_nothing();
+    test_radio_on_again_keeps_forbidden_state();
+    test_radio_off_twice_second_is_a_no_op();
     test_forbidden_plmn_ran_loss_then_cell();
     test_plain_reject76_discarded();
     test_update_keeps_sm_active_and_up_bound();

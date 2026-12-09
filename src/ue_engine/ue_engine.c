@@ -2184,10 +2184,20 @@ int ue_engine_set_radio(struct ue_engine *engine, bool on)
     enum ue_mm_proc_step mm_step_before;
     enum ue_sm_proc_step sm_step_before;
     bool had_register_request;
-    bool was_radio_on;
 
     if (!engine)
         return -1;
+
+    /*
+     * The radio is already in the requested state: nothing changes in
+     * 5GMM, 5GSM, the user plane or the forbidden lists, and nothing is
+     * sent. Power-on and switch-off are events, not levels.
+     */
+    if (engine->ctx.radio_on == on) {
+        LOG_DBG(ENGINE, "radio already %s: nothing to do",
+                on ? "ON" : "OFF");
+        return 0;
+    }
 
     mm_before = engine->ctx.mm.state;
     sm_before = engine->ctx.sm.state;
@@ -2198,15 +2208,13 @@ int ue_engine_set_radio(struct ue_engine *engine, bool on)
 
     /* Save registration intent before mm_on_radio may clear it */
     had_register_request = engine->ctx.mm.register_requested;
-    was_radio_on = engine->ctx.radio_on;
 
     engine->ctx.radio_on = on;
     LOG_INF(ENGINE, "radio %s", on ? "ON" : "OFF");
 
     /* Start/stop RAN transport with radio */
     if (on) {
-        if (!was_radio_on)
-            engine_forget_network_context(&engine->ctx);
+        engine_forget_network_context(&engine->ctx);
         if (engine->ctx.ran.state == UE_RAN_TRANSPORT_IDLE &&
             engine->ctx.ran.gnb_count > 0) {
             if (ue_ran_transport_start(&engine->ctx.ran) == 0) {
