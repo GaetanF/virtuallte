@@ -30,9 +30,11 @@
  *     downlink and a plain downlink after security activation are both
  *     processed; an establishment reject loop with no bound; a setup request
  *     discarded for good after a local release under the same STI; a PDU
- *     session released locally with no T3582; a Registration Reject #9 that
- *     keeps the 5G-GUTI. confirm_* pins behaviour that is right (the RRC
- *     setup retry every 3000 ms).
+ *     session released locally with no T3582. confirm_* pins behaviour
+ *     that is right (the RRC setup retry every 3000 ms).
+ *   - a mobility update rejected #9 (§5.5.1.3.5) deletes the 5G-GUTI, TAI
+ *     list, ngKSI and security context; once N1 is released (RRCRelease,
+ *     or T3540's expiry) the initial registration leaves with the SUCI.
  *   - T3510 (TS 24.501 §5.5.1.2.7 c): on a silent core it ends the wait 15 s
  *     after the request, releases the connection locally and counts the
  *     attempt; an unanswered RRC setup starts no T3510 and does not end the
@@ -53,7 +55,7 @@
  *     it arrived integrity protected, else the default range; RRCRelease
  *     stops T3540; T3346 runs on through radio off. An initial #9 with no
  *     RRCRelease (abnormal, counted) is released by T3540 and retried.
- *   - an initial registration rejected with an abnormal cause (#111) and no
+ *   - an initial registration rejected with an abnormal cause (#100) and no
  *     RRCRelease is retried at T3511's expiry on the open connection
  *     (plain as first sent, or protected after security mode control);
  *     T3510 then ends it with a local release.
@@ -1774,66 +1776,89 @@ static int reg_request_identity_type(const uint8_t *plain, int n)
 }
 
 /*
- * Repro (Registration Reject #9 while registered): the UE sends a periodic
- * Registration Request (its mobile identity the 5G-GUTI) and the network
- * rejects it with #9, UE identity cannot be derived by the network. The UE
- * keeps its 5G-GUTI and security context, and its retry presents the same
- * 5G-GUTI. TS 24.501 §5.5.1.3.5 has it delete the 5G-GUTI, last visited
- * TAI and ngKSI, become deregistered, and register again with its SUCI.
- * The change that does so inverts these. #9 starts T3540 (§5.3.1.3 c,
- * 24501.txt:3612), which expires with T3511: N1 is released locally and
- * the retry rides a fresh RRC setup, in its RRCSetupComplete.
+ * A registered UE (NIA2) whose mobility update is rejected #9, integrity
+ * protected. TS 24.501 §5.5.1.3.5 (24501.txt:8875-8876): "The UE shall set
+ * the 5GS update status to 5U2 NOT UPDATED [...] and shall delete any
+ * 5G-GUTI, last visited registered TAI, TAI list and ngKSI. The UE shall
+ * enter the state 5GMM-DEREGISTERED." / "[...] the UE shall subsequently,
+ * automatically initiate the initial registration procedure." With no
+ * 5G-GUTI left its mobile identity is the SUCI. #9 starts T3540 (§5.3.1.3
+ * c, 3612); release: the network releases N1 at once (3679: "stop timer
+ * T3540 and perform a new registration procedure"), else T3540's expiry
+ * releases it locally (3658). Either way the request rides a fresh RRC
+ * setup, plain in its RRCSetupComplete. No clause releases the PDU
+ * sessions on entering 5GMM-DEREGISTERED: the Accept's PDU session status
+ * settles them.
  */
-static void repro_reject9_while_registered(void)
+static void run_cause9_on_update(bool release)
 {
     static struct engine_rig r;
     struct rig_sec s;
     uint8_t plain[256], rej[16];
-    int before, n, rl, id1, id2 = -1;
-    size_t guti_before;
+    int before, n, rl, id1, id2;
+    uint64_t t3540;
 
     rig_init(&r, "208010123456789");
     assert(rig_register(&r, &s));
-    guti_before = r.e.ctx.guti_len;
-    assert(guti_before > 0);
+    assert(r.e.ctx.guti_len > 0);
 
     before = r.ul_nas;
-    assert(ue_engine_request_periodic_update(&r.e) == 0);
+    assert(ue_engine_request_mobility_update(&r.e) == 0);
     (void)rig_settle(&r);
     assert(rig_wait_ul(&r, before, 3000));
     n = rig_unprotect_ul(&r, &s, plain, sizeof(plain));
     id1 = reg_request_identity_type(plain, n);
-    printf("  periodic update: identity type %d, mm.state=%d\n", id1,
-           (int)r.e.ctx.mm.state);
     assert(id1 == 2);                        /* 5G-GUTI */
 
     before = r.setup_completes;
     rl = nb_registration_reject(rej, sizeof(rej), 9, -1, -1);
     assert(rl > 0);
     send_protected_settle(&r, &s, rej, (size_t)rl);
+    t3540 = r.e.ctx.mm.timers.t3540.expires_ms;
+    printf("  update reject #9 (%s): mm=%d us=%d guti_len=%zu "
+           "reg_ngksi_valid=%d nas_sec.active=%d t3540=%llu\n",
+           release ? "then RRCRelease" : "no release",
+           (int)r.e.ctx.mm.state, (int)r.e.ctx.mm.update_status,
+           r.e.ctx.guti_len, (int)r.e.ctx.reg_ngksi_valid,
+           (int)r.e.ctx.nas_sec.active, (unsigned long long)t3540);
+    assert(r.e.ctx.guti_len == 0);
+    assert(!r.e.ctx.reg_ngksi_valid);
+    assert(!r.e.ctx.nas_sec.active);
+    assert(!r.e.ctx.tai_list_valid);
+    assert(r.e.ctx.mm.update_status == UE_5U2_NOT_UPDATED);
+    assert(r.e.ctx.mm.register_requested);
+    assert(r.e.ctx.mm.pending_reg_type == UE_MM_REG_INITIAL);
     assert(ue_nas_timer_running(&r.e.ctx.mm.timers.t3540));
-    rig_advance(&r, 10000);              /* T3511 and T3540: the retry */
+    assert(r.setup_completes == before);     /* not on the old connection */
+
     setups_wanted = before + 1;
-    assert(rig_pump(&r, 3000, setups_reached));
-    n = rig_unprotect_ul_pdu(&s, r.last_setup_nas, r.last_setup_nas_len,
-                             plain, sizeof(plain));
-    id2 = reg_request_identity_type(plain, n);
-    printf("  after Reject #9: mm.state=%d requested=%d attempts=%u "
-           "guti_len=%zu (was %zu) reg_ngksi_valid=%d nas_sec.active=%d "
-           "retry identity type %d, setups %d\n", (int)r.e.ctx.mm.state,
-           (int)r.e.ctx.mm.register_requested,
-           (unsigned)r.e.ctx.mm.attempt_counter,
-           r.e.ctx.guti_len, guti_before, (int)r.e.ctx.reg_ngksi_valid,
-           (int)r.e.ctx.nas_sec.active, id2, r.setup_completes - before);
-    assert(r.e.ctx.reg_ngksi_valid);           /* ngKSI not deleted */
-    assert(id2 == 2);                          /* retried with the GUTI */
-    assert(r.e.ctx.guti_len == guti_before);   /* GUTI not deleted */
-    assert(r.e.ctx.nas_sec.active);            /* context not deleted */
+    if (release) {
+        rig_send_rrc_release(&r);
+        assert(rig_pump(&r, 3000, setups_reached));
+        assert(rig_now(&r) < t3540);
+    } else {
+        assert(rig_run_until(&r, 11000, 100, setups_reached));
+        assert(rig_now(&r) >= t3540);
+    }
+    id2 = reg_request_identity_type(r.last_setup_nas, r.last_setup_nas_len);
+    printf("  the initial registration: now=%llu identity type %d sht=0x%02x "
+           "type=%u\n", (unsigned long long)rig_now(&r), id2,
+           r.last_setup_nas[1], (unsigned)(r.last_setup_nas[3] & 0x07));
+    assert(r.last_setup_nas[1] == 0x00);       /* plain, no context left */
+    assert((r.last_setup_nas[3] & 0x07) == 1); /* initial (§9.11.3.7) */
+    assert(id2 == 1);                          /* SUCI */
+    assert(!ue_nas_timer_running(&r.e.ctx.mm.timers.t3540));
 
     (void)ue_engine_set_radio(&r.e, false);
     rig_deinit(&r);
-    printf("  reject #9 while registered keeps the identity (current "
-           "behaviour) ok\n");
+}
+
+static void test_cause9_on_update_reregisters_with_suci(void)
+{
+    run_cause9_on_update(false);
+    run_cause9_on_update(true);
+    printf("  #9 on an update: identity deleted, initial registration with "
+           "the SUCI once N1 is released ok\n");
 }
 
 /*
@@ -2626,8 +2651,9 @@ static bool t3510_failed_released(struct engine_rig *r)
 }
 
 /*
- * An initial registration rejected #111 (abnormal, §5.5.1.2.7 d,
- * 24501.txt:7745) and the network never releases the connection: no
+ * An initial registration rejected #100 (abnormal, §5.5.1.2.7 d,
+ * 24501.txt:7738; not one of the causes that set the counter to 5, 7739)
+ * and the network never releases the connection: no
  * T3540 (3597). At T3511's expiry the initial registration restarts
  * (7787) on the open N1 connection, in an ULInformationTransfer, with no
  * new RRCSetupRequest; T3510 supervises it. Unanswered, T3510's expiry
@@ -2639,7 +2665,7 @@ static bool t3510_failed_released(struct engine_rig *r)
  */
 static void run_abnormal_initial_reject_on_open_connection(bool protect)
 {
-    static const uint8_t rej111[] = { 0x7e, 0x00, 0x44, 0x6f };   /* §8.2.9 */
+    static const uint8_t rej100[] = { 0x7e, 0x00, 0x44, 0x64 };   /* §8.2.9 */
     static struct engine_rig r;
     struct rig_sec s;
     uint8_t first[256], plain[256];
@@ -2651,9 +2677,9 @@ static void run_abnormal_initial_reject_on_open_connection(bool protect)
     r.answer_setup = true;
     if (protect) {
         assert(rig_establish_security(&r, &s, UE_NIA2, UE_NEA2));
-        rig_send_protected_dl(&r, &s, 0, rej111, sizeof(rej111));
+        rig_send_protected_dl(&r, &s, 0, rej100, sizeof(rej100));
     } else {
-        reject_cause = 0x6f;
+        reject_cause = 0x64;
         r.on_setup_complete = send_reject;
         assert(ue_engine_set_radio(&r.e, true) == 0);
     }
@@ -2662,7 +2688,7 @@ static void run_abnormal_initial_reject_on_open_connection(bool protect)
     first_len = r.last_setup_nas_len;
     memcpy(first, r.last_setup_nas, (size_t)first_len);
     t3511 = r.e.ctx.mm.timers.t3511.expires_ms;
-    printf("  initial reject #111 (%s), no release: rrc=%d n1=%d t3511=%llu "
+    printf("  initial reject #100 (%s), no release: rrc=%d n1=%d t3511=%llu "
            "t3540=%d\n", protect ? "protected" : "plain",
            (int)r.e.ctx.rrc_state, (int)r.e.ctx.n1_connected,
            (unsigned long long)t3511,
@@ -2994,7 +3020,7 @@ int main(void)
     confirm_5c_5e_retick();
     repro_setup_discarded_after_local_release_same_sti();
     repro_release_without_t3582();
-    repro_reject9_while_registered();
+    test_cause9_on_update_reregisters_with_suci();
     test_update_keeps_sm_active_and_up_bound();
     test_update_failure_keeps_sessions();
     test_idle_update_is_integrity_protected();

@@ -58,6 +58,35 @@ enum ue_mm_action {
     UE_MM_ACT_DELETE_SECURITY_CTX = 1u << 5,
 };
 
+/* The procedure a 5GMM cause rejected: the initial registration
+ * (§5.5.1.2.5), a mobility or periodic registration update (§5.5.1.3.5),
+ * or a service request (§5.6.1.5). */
+enum ue_mm_reject_ctx { UE_MM_REJ_INITIAL, UE_MM_REJ_UPDATE, UE_MM_REJ_SERVICE };
+
+/*
+ * What a 5GMM cause asks of the UE, for a reject that arrived integrity
+ * protected, in a PLMN, over 3GPP access. A cause the section does not
+ * treat, or treats as an abnormal case, sets abnormal and nothing else:
+ * for a registration the attempt counter decides (counter_path,
+ * §5.5.1.2.7 d, §5.5.1.3.7 d; counter_to_5 for #95, #96, #97, #99 and
+ * #111), for a service request the UE stays REGISTERED (§5.6.1.7 i).
+ */
+struct ue_mm_cause_actions {
+    bool del_guti, del_tai_list, del_ngksi, del_sec_ctx, usim_invalid_5gs;
+    bool forbid_plmn, forbid_ta_roaming, forbid_ta_regional;
+    bool reset_counter, counter_path;
+    bool initial_registration;   /* then an initial registration */
+    bool abnormal, counter_to_5;
+    bool permanent;              /* the registration is not retried */
+    enum ue_mm_state next_state;
+    enum ue_mm_substate next_sub;
+    enum ue_5gs_update_status us;   /* 0: left as it is */
+};
+
+/* The actions of cause rejecting rc. Returns 0, -1 when out is NULL. */
+int ue_mm_cause_lookup(uint8_t cause, enum ue_mm_reject_ctx rc,
+                       struct ue_mm_cause_actions *out);
+
 /* Facts the engine gives MM at each call. */
 struct ue_mm_env {
     bool rrc_connected, cell_available, tai_in_list, up_established;
@@ -90,6 +119,9 @@ struct ue_mm_ctx {
     /* T3512 expired outside REGISTERED.NORMAL-SERVICE: the periodic update
      * waits for the return to it (§5.3.7). */
     bool t3512_pending;
+    /* #3, #6 or #7: the USIM is invalid for 5GS services until the radio
+     * is switched off or the SIM removed; no registration starts. */
+    bool usim_invalid_5gs;
 };
 
 void ue_mm_init(struct ue_mm_ctx *mm, bool radio_on, bool sim_present);
@@ -116,23 +148,26 @@ void ue_mm_on_registration_accept_ex(struct ue_mm_ctx *mm,
 /* 5GMM-CONNECTED entered, an initial NAS message having left: T3512 stops
  * (§5.3.7). */
 void ue_mm_on_connected(struct ue_mm_ctx *mm);
-/* 5GMM-CONNECTED left for 5GMM-IDLE: T3540 stops (N1 is released); while
- * REGISTERED, T3512 starts with its value, unless deactivated (§5.3.7). */
+/* 5GMM-CONNECTED left for 5GMM-IDLE: T3540 stops (N1 is released) and a
+ * registration it held starts; while REGISTERED, T3512 starts with its
+ * value, unless deactivated (§5.3.7). */
 void ue_mm_on_idle(struct ue_mm_ctx *mm, uint64_t now_ms);
 /* gmm_cause: the raw 5GMM cause octet (TS 24.501 §9.11.3.2), kept in
- * last_reject_cause_code until the next attempt. A temporary cause counts
- * an attempt (§5.5.1.2.7 d, §5.5.1.3.7 d). Returns the ue_mm_action bits
- * the engine executes; env may be NULL. */
+ * last_reject_cause_code until the next attempt; the Reject taken as not
+ * integrity protected, with no T3346. Returns the ue_mm_action bits the
+ * engine executes; env may be NULL. */
 unsigned ue_mm_on_registration_reject(struct ue_mm_ctx *mm, uint8_t gmm_cause,
                                       uint64_t now_ms,
                                       const struct ue_mm_env *env);
 /*
  * The Reject as it arrived: integrity_protected when its MAC was verified
  * with the current 5G NAS security context; the T3346 value IE, if any, in
- * ms (UINT32_MAX for "deactivated"). #22 with a T3346 neither zero nor
- * deactivated holds the registration under T3346 (§5.5.1.2.5,
- * §5.5.1.3.5); otherwise as ue_mm_on_registration_reject. T3540 starts
- * for the causes of §5.3.1.3 a, c and j.
+ * ms (UINT32_MAX for "deactivated"). A plain #76, #78, #81 or #82 is
+ * discarded. #22 with a T3346 neither zero nor deactivated holds the
+ * registration under T3346 (§5.5.1.2.5, §5.5.1.3.5); any other cause acts
+ * as ue_mm_cause_lookup says for the registration rejected. T3540 starts
+ * for the causes of §5.3.1.3 a, c and j; the registration #9 or #10 asks
+ * for after an update waits for N1 to be released.
  */
 unsigned ue_mm_on_registration_reject_ex(struct ue_mm_ctx *mm,
                                          uint8_t gmm_cause,

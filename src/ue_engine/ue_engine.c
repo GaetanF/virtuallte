@@ -368,13 +368,10 @@ static void engine_delete_security_context(struct ue_context *ctx)
     ctx->nas_sec_non_current_valid = false;
 }
 
-static void engine_clear_nas_identity_context(struct ue_context *ctx)
+/* The 5G-GUTI, the TAI list and the ngKSI are deleted: the next
+ * Registration Request carries the SUCI. */
+static void engine_clear_nas_identity(struct ue_context *ctx)
 {
-    engine_delete_security_context(ctx);
-    ctx->dl_sec_hdr_valid = false;
-    ctx->smc_last_valid = false;
-    ctx->smc_last_inner_len = 0;
-    ctx->smc_last_payload_len = 0;
     memset(ctx->guti, 0, sizeof(ctx->guti));
     ctx->guti_len = 0;
     memset(ctx->auth_sqn_ms, 0, sizeof(ctx->auth_sqn_ms));
@@ -387,10 +384,28 @@ static void engine_clear_nas_identity_context(struct ue_context *ctx)
     ctx->mm.last_assigned_guti[0] = '\0';
 }
 
+/* The 5G NAS security contexts are deleted, and with them what was kept of
+ * the last security mode control. */
+static void engine_clear_security_context(struct ue_context *ctx)
+{
+    engine_delete_security_context(ctx);
+    ctx->dl_sec_hdr_valid = false;
+    ctx->smc_last_valid = false;
+    ctx->smc_last_inner_len = 0;
+    ctx->smc_last_payload_len = 0;
+}
+
+static void engine_clear_nas_identity_context(struct ue_context *ctx)
+{
+    engine_clear_security_context(ctx);
+    engine_clear_nas_identity(ctx);
+}
+
 /*
  * The actions 5GMM asked for (ue_mm_tick, ue_mm_on_*), in this order: the
- * N1 connection released, the NAS identity deleted, then the registration
- * restarted, which MM has already set up and the next steps carry out.
+ * N1 connection released, the NAS identity and security context deleted,
+ * then the registration restarted, which MM has already set up and the
+ * next steps carry out.
  */
 static void engine_apply_mm_actions(struct ue_context *ctx, unsigned actions,
                                     uint64_t now_ms)
@@ -398,10 +413,12 @@ static void engine_apply_mm_actions(struct ue_context *ctx, unsigned actions,
     if (actions & UE_MM_ACT_LOCAL_RELEASE_N1)
         engine_local_release_n1(ctx, now_ms);
     if (actions & UE_MM_ACT_DELETE_NAS_IDENTITY) {
-        /* The 5G-GUTI and ngKSI go, and with the ngKSI the security
-         * context it named: the next request carries the SUCI. */
-        engine_clear_nas_identity_context(ctx);
-        LOG_INF(MM, "5G-GUTI and ngKSI deleted");
+        engine_clear_nas_identity(ctx);
+        LOG_INF(MM, "5G-GUTI, TAI list and ngKSI deleted");
+    }
+    if (actions & UE_MM_ACT_DELETE_SECURITY_CTX) {
+        engine_clear_security_context(ctx);
+        LOG_INF(MM, "5G NAS security context deleted");
     }
     if (actions & UE_MM_ACT_START_REGISTRATION)
         LOG_INF(MM, "registration restarted (attempt counter %u)",
@@ -816,8 +833,9 @@ static void engine_process_nas_event(struct ue_context *ctx,
 
     case UE_NAS_EVENT_REGISTRATION_REJECT: {
         /*
-         * Real registration rejected by the network: MM gets the raw 5GMM
-         * cause, classifies it and keeps it.
+         * Real registration rejected by the network: MM acts on the raw
+         * 5GMM cause as its table says (§5.5.1.2.5, §5.5.1.3.5), as the
+         * Reject arrived (integrity protected or not), and keeps it.
          */
         struct ue_mm_env mm_env = engine_mm_env(ctx);
         unsigned actions;

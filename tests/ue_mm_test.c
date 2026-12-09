@@ -39,6 +39,14 @@
  *     DEREGISTERED, and a DL NAS TRANSPORT or a Configuration Update
  *     Command stops it. T3540 (10 s) follows such rejects and releases N1
  *     locally on expiry; a release by the network stops it.
+ *   - the 5GMM cause table (ue_mm_cause_lookup) for an integrity protected
+ *     reject of an initial registration (§5.5.1.2.5), an update
+ *     (§5.5.1.3.5) and a service request (§5.6.1.5), each row quoting
+ *     24501.txt; #3, #6, #7 and #11 are permanent, the attempt counter
+ *     reset or left as each row says, set to 5 by #95, #96, #97, #99 and
+ *     #111. #9 and #10 on an update lead to an initial registration once
+ *     N1 is released (§5.3.1.3 c); a registration T3346 or T3511 releases
+ *     waits for T3540 to end. A plain #76, #78, #81 or #82 is discarded.
  */
 #include "../src/ue_engine/ue_mm.h"
 
@@ -67,7 +75,15 @@ static void test_permanent_reject_keeps_cause(void)
     assert(mm.last_reject_class == UE_REJECT_PERMANENT);
     assert(mm.last_reject_cause_code == 3);
 
+    /* The USIM is invalid until switched off: a request starts nothing and
+     * the cause stays; after radio off and on the next attempt clears it. */
     ue_mm_request_register(&mm);
+    assert(mm.procedure == UE_MM_PROC_IDLE && !mm.register_requested);
+    assert(mm.last_reject_cause_code == 3);
+    ue_mm_on_radio(&mm, false);
+    ue_mm_on_radio(&mm, true);
+    ue_mm_request_register(&mm);
+    assert(mm.procedure == UE_MM_PROC_REGISTRATION);
     assert(mm.last_reject_cause_code == 0);
     printf("  permanent reject keeps its cause until the next attempt ok\n");
 }
@@ -1803,14 +1819,557 @@ static void test_t3540_start_entry(void)
     printf("  T3540 started for 10000 ms ok\n");
 }
 
+/*
+ * The 5GMM cause table. Each row asserts what the quoted 24501.txt text
+ * asks for a PLMN UE over 3GPP access, the reject integrity protected.
+ */
+static struct ue_mm_cause_actions lookup(uint8_t cause,
+                                         enum ue_mm_reject_ctx rc)
+{
+    struct ue_mm_cause_actions a;
+
+    assert(ue_mm_cause_lookup(cause, rc, &a) == 0);
+    return a;
+}
+
+/* An initial registration of 5GMM-REGISTERED.NORMAL-SERVICE, the counter
+ * at 3 after three failures and a fourth request in flight. */
+static void mm_three_failures_then_sent(struct ue_mm_ctx *mm, uint64_t *now)
+{
+    ue_mm_init(mm, true, true);
+    ue_mm_request_register(mm);
+    *now = 1000;
+    (void)mm_fail_n(mm, now, &env_cell, 3);
+    (void)mm_next_attempt(mm, now, &env_cell);
+    ue_mm_transition_to_registering(mm);
+    ue_mm_on_registration_sent(mm, *now);
+}
+
+/*
+ * #9 on an update, 24501.txt:8875-8876: "The UE shall set the 5GS update
+ * status to 5U2 NOT UPDATED [...] and shall delete any 5G-GUTI, last
+ * visited registered TAI, TAI list and ngKSI. The UE shall enter the state
+ * 5GMM-DEREGISTERED." / "[...] the UE shall subsequently, automatically
+ * initiate the initial registration procedure."
+ * No clause releases the PDU sessions on entering 5GMM-DEREGISTERED (the
+ * state's definition, 24501.txt:3212, says nothing of them): the
+ * Registration Accept's PDU session status settles them.
+ */
+static void test_cause9_update(void)
+{
+    struct ue_mm_cause_actions a = lookup(9, UE_MM_REJ_UPDATE);
+
+    assert(a.del_guti && a.del_tai_list && a.del_ngksi && a.del_sec_ctx);
+    assert(a.initial_registration);
+    assert(a.us == UE_5U2_NOT_UPDATED);
+    assert(a.next_state == UE_MM_DEREGISTERED);
+    assert(!a.abnormal && !a.counter_path && !a.permanent);
+    assert(!a.usim_invalid_5gs && !a.reset_counter);
+    printf("  #9 on an update: 5U2, identity deleted, initial registration "
+           "ok\n");
+}
+
+/*
+ * #9 in a Service Reject, 24501.txt:10248-10249: the same deletions and
+ * 5GMM-DEREGISTERED; "[...] the UE shall perform a new initial
+ * registration procedure."
+ */
+static void test_cause9_service_reject(void)
+{
+    struct ue_mm_cause_actions a = lookup(9, UE_MM_REJ_SERVICE);
+
+    assert(a.del_guti && a.del_tai_list && a.del_ngksi && a.del_sec_ctx);
+    assert(a.initial_registration);
+    assert(a.us == UE_5U2_NOT_UPDATED);
+    assert(a.next_state == UE_MM_DEREGISTERED);
+    assert(!a.abnormal && !a.counter_path);
+    printf("  #9 in a Service Reject: as on an update ok\n");
+}
+
+/*
+ * #10 on an update, 24501.txt:8881-8882: "The UE shall enter the state
+ * 5GMM-DEREGISTERED.NORMAL-SERVICE. The UE shall delete any mapped 5G NAS
+ * security context or partial native 5G NAS security context." / "[...]
+ * the UE shall perform a new registration procedure for initial
+ * registration." This UE never holds a mapped or partial context: the
+ * 5G-GUTI and the current native context are kept. The update status is
+ * not named, it stays. The Service Reject row (10254-10255) is the same.
+ */
+static void test_cause10_update(void)
+{
+    struct ue_mm_cause_actions a = lookup(10, UE_MM_REJ_UPDATE);
+    struct ue_mm_cause_actions sr = lookup(10, UE_MM_REJ_SERVICE);
+
+    assert(a.initial_registration);
+    assert(!a.del_guti && !a.del_sec_ctx && !a.del_ngksi && !a.del_tai_list);
+    assert(a.next_state == UE_MM_DEREGISTERED);
+    assert(a.next_sub == UE_MM_SUB_NORMAL_SERVICE);
+    assert(a.us == 0);
+    assert(memcmp(&a, &sr, sizeof(a)) == 0);
+    printf("  #10 on an update or a service request: identity kept, initial "
+           "registration ok\n");
+}
+
+/*
+ * #3 and #6, 24501.txt:7475-7476 (initial), 8855-8856 (update), 10227-10228
+ * (service): "The UE shall set the 5GS update status to 5U3 ROAMING NOT
+ * ALLOWED [...] and shall delete any 5G-GUTI, last visited registered TAI,
+ * TAI list and ngKSI." / "In case of PLMN, the UE shall consider the USIM
+ * as invalid for 5GS services until switching off [...]"; then "[...]
+ * enter the state 5GMM-DEREGISTERED.NO-SUPI" (7477, 8857, 10230). Without
+ * the ngKSI the current security context cannot be named: it goes too.
+ * No PLMN text touches the registration attempt counter. #7 (7486-7488,
+ * 8865-8867, 10237-10240) is the same.
+ */
+static void test_cause3_protected(void)
+{
+    static const uint8_t causes[] = { 3, 6, 7 };
+    static const enum ue_mm_reject_ctx rcs[] = {
+        UE_MM_REJ_INITIAL, UE_MM_REJ_UPDATE, UE_MM_REJ_SERVICE };
+    size_t i, j;
+
+    for (i = 0; i < sizeof(causes); i++) {
+        for (j = 0; j < 3; j++) {
+            struct ue_mm_cause_actions a = lookup(causes[i], rcs[j]);
+
+            assert(a.usim_invalid_5gs && a.del_guti && a.del_tai_list &&
+                   a.del_ngksi && a.del_sec_ctx);
+            assert(a.us == UE_5U3_ROAMING_NOT_ALLOWED);
+            assert(a.next_state == UE_MM_DEREGISTERED);
+            assert(a.next_sub == UE_MM_SUB_NO_SUPI);
+            assert(a.permanent && !a.reset_counter && !a.abnormal);
+            assert(!a.initial_registration);
+        }
+    }
+    printf("  #3, #6, #7: USIM invalid, everything deleted, NO-SUPI ok\n");
+}
+
+/*
+ * #11, 24501.txt:7501 (initial), 8887 (update): 5U3, "[...] shall delete
+ * any 5G-GUTI, last visited registered TAI, TAI list and ngKSI. The UE
+ * shall delete the list of equivalent PLMNs and reset the registration
+ * attempt counter and store the PLMN identity in the forbidden PLMN list
+ * [...]. For 3GPP access the UE shall enter state
+ * 5GMM-DEREGISTERED.PLMN-SEARCH [...]". The Service Reject row (10261) has
+ * no counter reset. #73 (7616, 9008) asks the same of a PLMN UE.
+ */
+static void test_cause11_forbids_plmn(void)
+{
+    static const uint8_t causes[] = { 11, 73 };
+    size_t i;
+
+    for (i = 0; i < sizeof(causes); i++) {
+        struct ue_mm_cause_actions a = lookup(causes[i], UE_MM_REJ_INITIAL);
+        struct ue_mm_cause_actions u = lookup(causes[i], UE_MM_REJ_UPDATE);
+        struct ue_mm_cause_actions sr = lookup(causes[i], UE_MM_REJ_SERVICE);
+
+        assert(a.forbid_plmn && a.del_guti && a.del_tai_list &&
+               a.del_ngksi && a.del_sec_ctx);
+        assert(a.us == UE_5U3_ROAMING_NOT_ALLOWED);
+        assert(a.next_state == UE_MM_DEREGISTERED);
+        assert(a.next_sub == UE_MM_SUB_PLMN_SEARCH);
+        assert(a.reset_counter && !a.abnormal && !a.usim_invalid_5gs);
+        assert(memcmp(&a, &u, sizeof(a)) == 0);
+        assert(sr.forbid_plmn && sr.del_guti && !sr.reset_counter);
+        assert(sr.next_sub == UE_MM_SUB_PLMN_SEARCH);
+    }
+    assert(lookup(11, UE_MM_REJ_INITIAL).permanent);
+    printf("  #11 (and #73): forbidden PLMN, PLMN-SEARCH, counter reset ok\n");
+}
+
+/*
+ * #12, 24501.txt:7505 (initial), 8893 (update): 5U3, "[...] shall delete
+ * last visited registered TAI and TAI list. If the UE is not registering
+ * or has not registered to the same PLMN over both 3GPP access and
+ * non-3GPP access, the UE shall additionally delete 5G-GUTI and ngKSI.
+ * Additionally, the UE shall reset the registration attempt counter.";
+ * 7507: "[...] store the current TAI in the list of "5GS forbidden tracking
+ * areas for regional provision of service" and enter the state
+ * 5GMM-DEREGISTERED.LIMITED-SERVICE." The Service Reject row (10266-10268)
+ * has no counter reset.
+ */
+static void test_cause12_forbids_ta_regional(void)
+{
+    struct ue_mm_cause_actions a = lookup(12, UE_MM_REJ_INITIAL);
+    struct ue_mm_cause_actions u = lookup(12, UE_MM_REJ_UPDATE);
+    struct ue_mm_cause_actions sr = lookup(12, UE_MM_REJ_SERVICE);
+
+    assert(a.forbid_ta_regional && !a.forbid_ta_roaming && !a.forbid_plmn);
+    assert(a.del_tai_list && a.del_guti && a.del_ngksi && a.del_sec_ctx);
+    assert(a.us == UE_5U3_ROAMING_NOT_ALLOWED);
+    assert(a.next_state == UE_MM_DEREGISTERED);
+    assert(a.next_sub == UE_MM_SUB_LIMITED_SERVICE);
+    assert(a.reset_counter && !a.permanent && !a.abnormal);
+    assert(memcmp(&a, &u, sizeof(a)) == 0);
+    assert(sr.forbid_ta_regional && sr.del_guti && !sr.reset_counter);
+    assert(sr.next_sub == UE_MM_SUB_LIMITED_SERVICE);
+    printf("  #12: forbidden TA for regional provision, LIMITED-SERVICE ok\n");
+}
+
+/*
+ * #13, initial, 24501.txt:7511-7512: 5U3, the TAI list and last visited
+ * TAI deleted, the 5G-GUTI and ngKSI too, "Additionally, the UE shall
+ * reset the registration attempt counter."; the current TAI stored in "5GS
+ * forbidden tracking areas for roaming", "5GMM-DEREGISTERED.LIMITED-SERVICE
+ * or optionally 5GMM-DEREGISTERED.PLMN-SEARCH". On an update (8899-8900)
+ * nothing is deleted and "[...] For 3GPP acess the UE shall change to
+ * state 5GMM-REGISTERED.PLMN-SEARCH"; a Service Reject (10272) the same,
+ * with no counter. #15 (7519-7525; 8907; 10280) is forbidden for roaming
+ * too, LIMITED-SERVICE, REGISTERED on an update; a Service Reject sets no
+ * update status ("The UE shall enter the state 5GMM-REGISTERED.LIMITED-
+ * SERVICE.").
+ */
+static void test_cause13_forbids_ta_roaming(void)
+{
+    struct ue_mm_cause_actions a = lookup(13, UE_MM_REJ_INITIAL);
+    struct ue_mm_cause_actions u = lookup(13, UE_MM_REJ_UPDATE);
+    struct ue_mm_cause_actions sr = lookup(13, UE_MM_REJ_SERVICE);
+    struct ue_mm_cause_actions a15 = lookup(15, UE_MM_REJ_INITIAL);
+    struct ue_mm_cause_actions u15 = lookup(15, UE_MM_REJ_UPDATE);
+    struct ue_mm_cause_actions sr15 = lookup(15, UE_MM_REJ_SERVICE);
+
+    assert(a.forbid_ta_roaming && !a.forbid_ta_regional);
+    assert(a.del_tai_list && a.del_guti && a.del_ngksi && a.del_sec_ctx);
+    assert(a.us == UE_5U3_ROAMING_NOT_ALLOWED && a.reset_counter);
+    assert(a.next_state == UE_MM_DEREGISTERED &&
+           a.next_sub == UE_MM_SUB_LIMITED_SERVICE);
+
+    assert(u.forbid_ta_roaming && !u.del_guti && !u.del_tai_list);
+    assert(u.us == UE_5U3_ROAMING_NOT_ALLOWED && u.reset_counter);
+    assert(u.next_state == UE_MM_REGISTERED_HOME &&
+           u.next_sub == UE_MM_SUB_PLMN_SEARCH);
+    assert(sr.forbid_ta_roaming && !sr.reset_counter &&
+           sr.next_state == UE_MM_REGISTERED_HOME &&
+           sr.next_sub == UE_MM_SUB_PLMN_SEARCH);
+
+    assert(a15.forbid_ta_roaming && a15.del_guti && a15.reset_counter &&
+           a15.next_state == UE_MM_DEREGISTERED &&
+           a15.next_sub == UE_MM_SUB_LIMITED_SERVICE);
+    assert(u15.forbid_ta_roaming && !u15.del_guti && u15.reset_counter &&
+           u15.us == UE_5U3_ROAMING_NOT_ALLOWED &&
+           u15.next_state == UE_MM_REGISTERED_HOME &&
+           u15.next_sub == UE_MM_SUB_LIMITED_SERVICE);
+    assert(sr15.forbid_ta_roaming && sr15.us == 0 &&
+           sr15.next_state == UE_MM_REGISTERED_HOME &&
+           sr15.next_sub == UE_MM_SUB_LIMITED_SERVICE);
+    printf("  #13, #15: forbidden TA for roaming, per procedure ok\n");
+}
+
+/*
+ * #27, 24501.txt:7549 (initial): 5U3, everything deleted, "[...] reset the
+ * registration attempt counter and shall enter the state
+ * 5GMM-DEREGISTERED.LIMITED-SERVICE."; on an update (8941): 5U3, counter
+ * reset, "5GMM-REGISTERED.LIMITED-SERVICE", nothing deleted.
+ */
+static void test_cause27_n1_mode_not_allowed(void)
+{
+    struct ue_mm_cause_actions a = lookup(27, UE_MM_REJ_INITIAL);
+    struct ue_mm_cause_actions u = lookup(27, UE_MM_REJ_UPDATE);
+
+    assert(a.del_guti && a.del_tai_list && a.del_ngksi && a.del_sec_ctx);
+    assert(a.us == UE_5U3_ROAMING_NOT_ALLOWED && a.reset_counter);
+    assert(a.next_state == UE_MM_DEREGISTERED &&
+           a.next_sub == UE_MM_SUB_LIMITED_SERVICE);
+    assert(!u.del_guti && u.reset_counter &&
+           u.us == UE_5U3_ROAMING_NOT_ALLOWED &&
+           u.next_state == UE_MM_REGISTERED_HOME &&
+           u.next_sub == UE_MM_SUB_LIMITED_SERVICE);
+    printf("  #27: 5U3, LIMITED-SERVICE ok\n");
+}
+
+/*
+ * "Other values are considered as abnormal cases." (24501.txt:7676, 9069):
+ * the counter path of §5.5.1.2.7 d / §5.5.1.3.7 d, where "upon reception
+ * of the 5GMM causes #95, #96, #97, #99 and #111 the UE should set the
+ * registration attempt counter to 5" (7739, 9123). #9 and #10 are not rows
+ * of §5.5.1.2.5 for this UE (#10 only for a 5G-RG on wireline, 7497), nor
+ * #22 without a usable T3346 (7540). A Service Reject's other causes are
+ * case i of §5.6.1.7 (10488-10490): "The UE shall enter state
+ * 5GMM-REGISTERED. The UE shall abort the service request procedure
+ * [...]": no registration counter.
+ */
+static void test_cause_unknown_counter_path(void)
+{
+    static const uint8_t to5[] = { 95, 96, 97, 99, 111 };
+    static const uint8_t plain[] = { 9, 10, 22, 62, 98, 100 };
+    struct ue_mm_cause_actions a;
+    size_t i;
+
+    for (i = 0; i < sizeof(to5); i++) {
+        a = lookup(to5[i], UE_MM_REJ_INITIAL);
+        assert(a.abnormal && a.counter_path && a.counter_to_5);
+        a = lookup(to5[i], UE_MM_REJ_UPDATE);
+        assert(a.abnormal && a.counter_path && a.counter_to_5);
+        a = lookup(to5[i], UE_MM_REJ_SERVICE);
+        assert(a.abnormal && !a.counter_path && !a.counter_to_5);
+        assert(a.next_state == UE_MM_REGISTERED_HOME);
+    }
+    for (i = 0; i < sizeof(plain); i++) {
+        a = lookup(plain[i], UE_MM_REJ_INITIAL);
+        assert(a.abnormal && a.counter_path && !a.counter_to_5);
+        assert(!a.del_guti && !a.initial_registration && !a.permanent);
+    }
+    assert(ue_mm_cause_lookup(111, UE_MM_REJ_INITIAL, NULL) == -1);
+    printf("  other causes: the counter path, #95 #96 #97 #99 #111 at 5 ok\n");
+}
+
+/*
+ * The counter as each row says: #3 leaves it (no PLMN text on it), #11
+ * resets it, #111 sets it to 5 and the counter-5 block follows (24501.txt
+ * 7786: "incremented, unless it was already set to 5"): T3502, 5U2, the
+ * 5G-GUTI and ngKSI deleted with the security context they named.
+ */
+static void test_reject_counter_per_row(void)
+{
+    struct ue_mm_ctx mm;
+    uint64_t now;
+    unsigned act;
+
+    mm_three_failures_then_sent(&mm, &now);
+    (void)ue_mm_on_registration_reject_ex(&mm, 3, true, false, 0, now + 500,
+                                          &env_n1);
+    assert(mm.attempt_counter == 3);
+    assert(mm.last_reject_class == UE_REJECT_PERMANENT);
+    assert(mm.substate == UE_MM_SUB_NO_SUPI && mm.usim_invalid_5gs);
+    assert(mm.update_status == UE_5U3_ROAMING_NOT_ALLOWED);
+    assert(!mm.register_requested);
+
+    mm_three_failures_then_sent(&mm, &now);
+    act = ue_mm_on_registration_reject_ex(&mm, 11, true, false, 0, now + 500,
+                                          &env_n1);
+    assert(mm.attempt_counter == 0);
+    assert(mm.substate == UE_MM_SUB_PLMN_SEARCH);
+    assert(act & UE_MM_ACT_DELETE_NAS_IDENTITY);
+    assert(act & UE_MM_ACT_DELETE_SECURITY_CTX);
+    assert(!ue_nas_timer_running(&mm.timers.t3511) &&
+           !ue_nas_timer_running(&mm.timers.t3502));
+
+    mm_registration_sent(&mm, 1000);
+    act = ue_mm_on_registration_reject_ex(&mm, 111, true, false, 0, 2000,
+                                          &env_n1);
+    printf("  #111 on the first attempt: counter=%u act=%#x t3502=%llu\n",
+           (unsigned)mm.attempt_counter, act,
+           (unsigned long long)mm.timers.t3502.expires_ms);
+    assert(mm.attempt_counter == 5);
+    assert(mm.timers.t3502.expires_ms == 2000 + UE_MM_T3502_DEFAULT_MS);
+    assert(!ue_nas_timer_running(&mm.timers.t3511));
+    assert(act & UE_MM_ACT_DELETE_NAS_IDENTITY);
+    assert(act & UE_MM_ACT_DELETE_SECURITY_CTX);
+    assert(mm.register_requested);
+
+    mm_update_sent(&mm, 1000);
+    (void)ue_mm_on_registration_reject_ex(&mm, 95, true, false, 0, 2000,
+                                          &env_n1);
+    assert(mm.attempt_counter == 5);
+    assert(mm.state == UE_MM_REGISTERED_HOME);
+    assert(mm.substate == UE_MM_SUB_ATTEMPTING_REGISTRATION_UPDATE);
+    assert(ue_nas_timer_running(&mm.timers.t3502));
+    printf("  the counter left, reset or set to 5 as each cause says ok\n");
+}
+
+/*
+ * #9 on a mobility update, N1 still up: the identity and security context
+ * go (the engine deletes them on the actions), 5U2, DEREGISTERED, and the
+ * initial registration is wanted. T3540 starts (§5.3.1.3 c, 24501.txt:
+ * 3612-3613); it is not sent on that connection: "In case c) and d), upon
+ * an indication from the lower layers that the access stratum connection
+ * has been released, the UE shall stop timer T3540 and perform a new
+ * registration procedure" (3679-3680), and on T3540's expiry it "shall
+ * locally release the established N1 NAS signalling connection and [...]
+ * initiate the registration procedure" (3658).
+ */
+static void test_cause9_update_registers_after_release(void)
+{
+    struct ue_mm_ctx mm;
+    unsigned act;
+
+    mm_update_sent(&mm, 1000);
+    act = ue_mm_on_registration_reject_ex(&mm, 9, true, false, 0, 2000,
+                                          &env_n1);
+    printf("  update reject #9: act=%#x mm=%d sub=%d us=%d proc=%d req=%d "
+           "type=%d t3540=%llu\n", act, (int)mm.state, (int)mm.substate,
+           (int)mm.update_status, (int)mm.procedure,
+           (int)mm.register_requested, (int)mm.pending_reg_type,
+           (unsigned long long)mm.timers.t3540.expires_ms);
+    assert(act & UE_MM_ACT_DELETE_NAS_IDENTITY);
+    assert(act & UE_MM_ACT_DELETE_SECURITY_CTX);
+    assert(!(act & UE_MM_ACT_START_REGISTRATION));
+    assert(mm.state == UE_MM_DEREGISTERED);
+    assert(mm.update_status == UE_5U2_NOT_UPDATED);
+    assert(mm.last_assigned_guti[0] == '\0');
+    assert(mm.register_requested);
+    assert(mm.pending_reg_type == UE_MM_REG_INITIAL);
+    assert(mm.procedure == UE_MM_PROC_IDLE);
+    assert(mm.timers.t3540.expires_ms == 12000);
+    assert(!ue_nas_timer_running(&mm.timers.t3511));
+
+    /* RRCRelease at 4000: T3540 stops, the initial registration starts. */
+    ue_mm_on_idle(&mm, 4000);
+    assert(!ue_nas_timer_running(&mm.timers.t3540));
+    assert(mm.procedure == UE_MM_PROC_REGISTRATION);
+    assert(mm.state == UE_MM_SEARCHING);
+    assert(mm.pending_reg_type == UE_MM_REG_INITIAL);
+
+    /* No release: T3540's expiry releases N1 and starts it. */
+    mm_update_sent(&mm, 1000);
+    (void)ue_mm_on_registration_reject_ex(&mm, 9, true, false, 0, 2000,
+                                          &env_n1);
+    assert(ue_mm_tick(&mm, 11999, &env_n1) == UE_MM_ACT_NONE);
+    assert(mm.procedure == UE_MM_PROC_IDLE);
+    act = ue_mm_tick(&mm, 12000, &env_n1);
+    assert(act & UE_MM_ACT_LOCAL_RELEASE_N1);
+    assert(act & UE_MM_ACT_START_REGISTRATION);
+    assert(mm.procedure == UE_MM_PROC_REGISTRATION);
+
+    /* N1 already gone at the expiry: the registration all the same. */
+    mm_update_sent(&mm, 1000);
+    (void)ue_mm_on_registration_reject_ex(&mm, 9, true, false, 0, 2000,
+                                          &env_n1);
+    act = ue_mm_tick(&mm, 12000, &env_cell);
+    assert(act == UE_MM_ACT_START_REGISTRATION);
+
+    /* Radio off: nothing is left to start. */
+    mm_update_sent(&mm, 1000);
+    (void)ue_mm_on_registration_reject_ex(&mm, 9, true, false, 0, 2000,
+                                          &env_n1);
+    ue_mm_on_radio(&mm, false);
+    assert(ue_mm_next_deadline(&mm) == UINT64_MAX);
+    assert(ue_mm_tick(&mm, 12000, NULL) == UE_MM_ACT_NONE);
+    assert(mm.procedure == UE_MM_PROC_IDLE);
+    printf("  #9 on an update: the initial registration once N1 is "
+           "released ok\n");
+}
+
+/* #10 on an update: DEREGISTERED.NORMAL-SERVICE, the 5G-GUTI and context
+ * kept, the initial registration after the release as for #9. */
+static void test_cause10_update_keeps_identity(void)
+{
+    struct ue_mm_ctx mm;
+    unsigned act;
+
+    mm_update_sent(&mm, 1000);
+    snprintf(mm.last_assigned_guti, sizeof(mm.last_assigned_guti), "f00d");
+    act = ue_mm_on_registration_reject_ex(&mm, 10, true, false, 0, 2000,
+                                          &env_n1);
+    assert(!(act & (UE_MM_ACT_DELETE_NAS_IDENTITY |
+                    UE_MM_ACT_DELETE_SECURITY_CTX)));
+    assert(strcmp(mm.last_assigned_guti, "f00d") == 0);
+    assert(mm.state == UE_MM_DEREGISTERED);
+    assert(mm.substate == UE_MM_SUB_NORMAL_SERVICE);
+    assert(mm.pending_reg_type == UE_MM_REG_INITIAL);
+    assert(ue_nas_timer_running(&mm.timers.t3540));
+    ue_mm_on_idle(&mm, 3000);
+    assert(mm.procedure == UE_MM_PROC_REGISTRATION);
+    printf("  #10 on an update keeps the identity ok\n");
+}
+
+/*
+ * #13 on an update (24501.txt:8899): 5GMM-REGISTERED.PLMN-SEARCH, 5U3, the
+ * counter reset; the update has ended, nothing is retried.
+ */
+static void test_cause13_update_stays_registered(void)
+{
+    struct ue_mm_ctx mm;
+    uint64_t now = 1000;
+
+    mm_update_started(&mm);
+    (void)mm_attempt_times_out(&mm, &now, &env_cell);
+    assert(mm.attempt_counter == 1);
+    (void)mm_next_attempt(&mm, &now, &env_cell);
+    ue_mm_transition_to_registering(&mm);
+    ue_mm_on_registration_sent(&mm, now);
+    (void)ue_mm_on_registration_reject_ex(&mm, 13, true, false, 0, now + 500,
+                                          &env_n1);
+    assert(mm.state == UE_MM_REGISTERED_HOME);
+    assert(mm.substate == UE_MM_SUB_PLMN_SEARCH);
+    assert(mm.update_status == UE_5U3_ROAMING_NOT_ALLOWED);
+    assert(mm.attempt_counter == 0);
+    assert(mm.procedure == UE_MM_PROC_IDLE && !mm.register_requested);
+    assert(mm.last_reject_class == UE_REJECT_TEMPORARY);
+    assert(ue_nas_timer_running(&mm.timers.t3540));
+    printf("  #13 on an update: REGISTERED.PLMN-SEARCH ok\n");
+}
+
+/*
+ * 24501.txt:7420: "If the REGISTRATION REJECT message with 5GMM cause #76,
+ * #78, #81 or #82 was received without integrity protection, then the UE
+ * shall discard the message." (8792 for an update; §4.4.4.2 e, 1106.) The
+ * request stays in flight under T3510. Protected, #76 is an abnormal case
+ * here (this UE does not support CAG): counted.
+ */
+static void test_unprotected_76_78_81_82_discarded(void)
+{
+    static const uint8_t causes[] = { 76, 78, 81, 82 };
+    struct ue_mm_ctx mm;
+    size_t i;
+
+    for (i = 0; i < sizeof(causes); i++) {
+        mm_registration_sent(&mm, 1000);
+        assert(ue_mm_on_registration_reject_ex(&mm, causes[i], false, false,
+                                               0, 2000, &env_n1) ==
+               UE_MM_ACT_NONE);
+        assert(mm.state == UE_MM_REGISTERING);
+        assert(mm.timers.t3510.expires_ms == 16000);
+        assert(mm.attempt_counter == 0);
+        assert(mm.last_reject_cause_code == 0);
+    }
+    mm_registration_sent(&mm, 1000);
+    (void)ue_mm_on_registration_reject_ex(&mm, 76, true, false, 0, 2000,
+                                          &env_n1);
+    assert(mm.attempt_counter == 1);
+    assert(!ue_nas_timer_running(&mm.timers.t3510));
+    printf("  a plain #76 #78 #81 #82 is discarded ok\n");
+}
+
+/*
+ * An initial #22 with a T3346 (4 s) shorter than T3540 (10 s), and no
+ * release. §5.3.1.3 j starts T3540 (24501.txt:3647); nothing in the
+ * clause, nor in Table 10.2.1 (43807 sq.: "N1 NAS signalling connection
+ * released", "PDU sessions have been set up", "Other use cases see clause
+ * 5.3.1.3"), stops it when a registration starts in case j, and its expiry
+ * releases N1 locally (3657). The registration T3346's expiry asks for
+ * waits for T3540 to end, so that no release cuts it: on T3540's expiry, or
+ * at once on the network's release.
+ */
+static void test_initial_reject22_short_t3346_waits_for_t3540(void)
+{
+    struct ue_mm_ctx mm;
+    unsigned act;
+
+    mm_registration_sent(&mm, 1000);
+    (void)ue_mm_on_registration_reject_ex(&mm, 22, true, true, 4000, 2000,
+                                          &env_n1);
+    assert(mm.timers.t3346.expires_ms == 6000);
+    assert(mm.timers.t3540.expires_ms == 12000);
+    act = ue_mm_tick(&mm, 6000, &env_n1);
+    printf("  T3346 expiry with T3540 running: act=%#x proc=%d next=%llu\n",
+           act, (int)mm.procedure,
+           (unsigned long long)ue_mm_next_deadline(&mm));
+    assert(act == UE_MM_ACT_NONE);
+    assert(mm.procedure == UE_MM_PROC_IDLE && mm.register_requested);
+    assert(ue_mm_next_deadline(&mm) == 12000);
+    act = ue_mm_tick(&mm, 12000, &env_n1);
+    assert(act == (UE_MM_ACT_LOCAL_RELEASE_N1 |
+                   UE_MM_ACT_START_REGISTRATION));
+    assert(mm.procedure == UE_MM_PROC_REGISTRATION);
+
+    mm_registration_sent(&mm, 1000);
+    (void)ue_mm_on_registration_reject_ex(&mm, 22, true, true, 4000, 2000,
+                                          &env_n1);
+    assert(ue_mm_tick(&mm, 6000, &env_n1) == UE_MM_ACT_NONE);
+    ue_mm_on_idle(&mm, 8000);
+    assert(mm.procedure == UE_MM_PROC_REGISTRATION);
+    printf("  a registration released by T3346 waits for T3540 ok\n");
+}
+
 int main(void)
 {
     printf("ue_mm_test\n");
     test_permanent_reject_keeps_cause();
     test_raw_cause_kept(3, UE_REJECT_PERMANENT);
-    test_raw_cause_kept(7, UE_REJECT_TEMPORARY);
+    test_raw_cause_kept(7, UE_REJECT_PERMANENT);
     test_raw_cause_kept(11, UE_REJECT_PERMANENT);
-    test_raw_cause_kept(12, UE_REJECT_PERMANENT);
+    test_raw_cause_kept(12, UE_REJECT_TEMPORARY);   /* the TA, not the UE */
     test_raw_cause_kept(22, UE_REJECT_TEMPORARY);
     test_raw_cause_kept(111, UE_REJECT_TEMPORARY);  /* protocol error, unspecified */
     printf("  raw causes 3 7 11 12 22 111 kept ok\n");
@@ -1872,6 +2431,21 @@ int main(void)
     test_t3540_started_on_reject_and_releases_n1();
     test_t3540_stopped_on_rrc_release();
     test_t3540_start_entry();
+    test_cause9_update();
+    test_cause9_service_reject();
+    test_cause10_update();
+    test_cause3_protected();
+    test_cause11_forbids_plmn();
+    test_cause12_forbids_ta_regional();
+    test_cause13_forbids_ta_roaming();
+    test_cause27_n1_mode_not_allowed();
+    test_cause_unknown_counter_path();
+    test_reject_counter_per_row();
+    test_cause9_update_registers_after_release();
+    test_cause10_update_keeps_identity();
+    test_cause13_update_stays_registered();
+    test_unprotected_76_78_81_82_discarded();
+    test_initial_reject22_short_t3346_waits_for_t3540();
     printf("ue_mm_test: all passed\n");
     return 0;
 }
