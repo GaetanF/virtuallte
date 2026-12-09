@@ -1,6 +1,7 @@
 #include "../src/ue_engine/ue_nas_security.h"
 #include "../src/ue_engine/ue_nas_decode.h"
 #include "../src/common/log.h"
+#include "nas_rig_security.h"
 
 #include <assert.h>
 #include <fcntl.h>
@@ -131,6 +132,221 @@ static void test_count_and_protect_parse_only(void)
     assert(ue_nas_security_protect_with_sht(protected_msg, 4, &ctx,
                                             plain, sizeof(plain),
                                             NAS_SHT_INTEGRITY_PROTECTED) < 0);
+}
+
+/* --- NAS COUNT: replay, retransmission, wrap (TS 24.501 §4.4.3) ---------- */
+
+/*
+ * Configuration Update Command (TS 24.501 §8.2.19.1, table 8.2.19.1.1):
+ * EPD 7e, plain header 00, type 54, then the Configuration update
+ * indication (IEI D-, TV 1, §9.11.3.18) with ACK = 1.
+ */
+static const uint8_t cuc_ack[] = { 0x7e, 0x00, 0x54, 0xd1 };
+
+/* A current context with NIA2/NEA2 and fixed test keys (not secrets), and
+ * the stored DL COUNT 0. */
+static void count_ctx(struct ue_nas_security_ctx *ctx)
+{
+    int i;
+
+    memset(ctx, 0, sizeof(*ctx));
+    ctx->active = true;
+    ctx->int_alg = UE_NIA2;
+    ctx->enc_alg = UE_NEA2;
+    ctx->bearer = 1;
+    ctx->ngksi = 1;
+    for (i = 0; i < 16; i++) {
+        ctx->keys.knas_int[i] = (uint8_t)(0x10 + i);
+        ctx->keys.knas_enc[i] = (uint8_t)(0x40 + i);
+    }
+}
+
+/* The Configuration Update Command protected by the network at COUNT count
+ * (SHT 2, §9.1.1), built by the rig side (nas_rig_protect). */
+static int dl_at(const struct ue_nas_security_ctx *ctx, uint32_t count,
+                 uint8_t *out, size_t cap)
+{
+    int n = nas_rig_protect(&ctx->keys, (uint8_t)ctx->int_alg,
+                            (uint8_t)ctx->enc_alg, NAS_RIG_SHT_INT_CIPH,
+                            count, NAS_RIG_DOWNLINK, cuc_ack,
+                            sizeof(cuc_ack), out, cap);
+    assert(n == (int)sizeof(cuc_ack) + 7);
+    return n;
+}
+
+/* unprotect on a copy of pdu (it deciphers in place); on success the
+ * plain message must be the command. */
+static int unprotect_copy(struct ue_nas_security_ctx *ctx,
+                          const uint8_t *pdu, int n)
+{
+    uint8_t buf[64];
+    const uint8_t *plain = NULL;
+    size_t plain_len = 0;
+    int rc;
+
+    assert(n > 0 && (size_t)n <= sizeof(buf));
+    memcpy(buf, pdu, (size_t)n);
+    rc = ue_nas_security_unprotect(buf, (size_t)n, ctx, &plain, &plain_len);
+    if (rc == 0)
+        assert(plain_len == sizeof(cuc_ack) &&
+               !memcmp(plain, cuc_ack, sizeof(cuc_ack)));
+    return rc;
+}
+
+/* The same protected downlink twice: the second is a replay (§4.4.3.2,
+ * 24501.txt:1054: "a given NAS COUNT value shall be accepted at most one
+ * time"), and leaves the stored DL COUNT alone. */
+static void test_dl_replay_rejected(void)
+{
+    struct ue_nas_security_ctx ctx;
+    uint8_t pdu[64];
+    int n, rc;
+
+    count_ctx(&ctx);
+    n = dl_at(&ctx, 1, pdu, sizeof(pdu));
+    assert(unprotect_copy(&ctx, pdu, n) == 0);
+    assert(ue_nas_count_value(&ctx.dl_count) == 1);
+    rc = unprotect_copy(&ctx, pdu, n);
+    printf("  replayed DL at COUNT 1: rc=%d (want -2) stored DL COUNT %u\n",
+           rc, (unsigned)ue_nas_count_value(&ctx.dl_count));
+    assert(rc == -2);
+    assert(ue_nas_count_value(&ctx.dl_count) == 1);
+}
+
+/* COUNT 5 accepted, then a message at COUNT 4: below the stored COUNT, so
+ * not accepted (§4.4.3.2), however authentic. */
+static void test_dl_older_count_rejected(void)
+{
+    struct ue_nas_security_ctx ctx;
+    uint8_t p5[64], p4[64];
+    int n5, n4, rc;
+
+    count_ctx(&ctx);
+    n5 = dl_at(&ctx, 5, p5, sizeof(p5));
+    n4 = dl_at(&ctx, 4, p4, sizeof(p4));
+    assert(unprotect_copy(&ctx, p5, n5) == 0);
+    rc = unprotect_copy(&ctx, p4, n4);
+    printf("  DL at COUNT 4 after 5: rc=%d (want -2) stored DL COUNT %u\n",
+           rc, (unsigned)ue_nas_count_value(&ctx.dl_count));
+    assert(rc == -2);
+    assert(ue_nas_count_value(&ctx.dl_count) == 5);
+}
+
+/* A message at COUNT 9 failing its MAC leaves the stored DL COUNT at 5
+ * (§4.4.3.3, 24501.txt:1064: updated "after successful integrity
+ * protection validation"), so COUNT 6 is still accepted. */
+static void test_dl_count_not_updated_on_bad_mac(void)
+{
+    struct ue_nas_security_ctx ctx;
+    uint8_t p5[64], p9[64], p6[64];
+    int n5, n9, n6, rc;
+
+    count_ctx(&ctx);
+    n5 = dl_at(&ctx, 5, p5, sizeof(p5));
+    n9 = dl_at(&ctx, 9, p9, sizeof(p9));
+    n6 = dl_at(&ctx, 6, p6, sizeof(p6));
+    p9[2] ^= 0x01;                      /* the MAC's first octet */
+    assert(unprotect_copy(&ctx, p5, n5) == 0);
+    rc = unprotect_copy(&ctx, p9, n9);
+    printf("  bad MAC at COUNT 9: rc=%d stored DL COUNT %u (want 5)\n", rc,
+           (unsigned)ue_nas_count_value(&ctx.dl_count));
+    assert(rc == -1);
+    assert(ue_nas_count_value(&ctx.dl_count) == 5);
+    assert(unprotect_copy(&ctx, p6, n6) == 0);
+    assert(ue_nas_count_value(&ctx.dl_count) == 6);
+}
+
+/* Stored DL COUNT 0x0000ff, received SQN 0: the estimate is above the
+ * stored COUNT (24501.txt:1045), so the overflow counter moves on: COUNT
+ * 0x000100 verifies and is stored. */
+static void test_dl_sqn_wrap_increments_overflow(void)
+{
+    struct ue_nas_security_ctx ctx;
+    uint8_t pdu[64];
+    int n;
+
+    count_ctx(&ctx);
+    ctx.dl_count.overflow = 0;
+    ctx.dl_count.sqn = 0xff;
+    n = dl_at(&ctx, 0x100, pdu, sizeof(pdu));
+    assert(pdu[6] == 0x00);             /* SQN: the low octet only */
+    assert(unprotect_copy(&ctx, pdu, n) == 0);
+    printf("  SQN 255 -> 0: stored DL COUNT overflow=%u sqn=%u\n",
+           (unsigned)ctx.dl_count.overflow, (unsigned)ctx.dl_count.sqn);
+    assert(ctx.dl_count.overflow == 1 && ctx.dl_count.sqn == 0);
+    /* and the message at 0x0000ff is now a replay */
+    n = dl_at(&ctx, 0xff, pdu, sizeof(pdu));
+    assert(unprotect_copy(&ctx, pdu, n) == -2);
+}
+
+/* Under 5G-IA0 replay protection does not apply (24501.txt:1055): the
+ * same message twice is taken twice. */
+static void test_dl_nia0_no_replay_check(void)
+{
+    struct ue_nas_security_ctx ctx;
+    uint8_t pdu[64];
+    int n;
+
+    count_ctx(&ctx);
+    ctx.int_alg = UE_NIA0;
+    ctx.enc_alg = UE_NEA0;
+    n = dl_at(&ctx, 3, pdu, sizeof(pdu));
+    assert(unprotect_copy(&ctx, pdu, n) == 0);
+    assert(unprotect_copy(&ctx, pdu, n) == 0);
+}
+
+/* The same plain message protected twice (a retransmission): each is a new
+ * protected message, and the UL COUNT moves by one after each (24501.txt:
+ * 1041: "After each new or retransmitted outbound SECURITY PROTECTED 5GS
+ * NAS MESSAGE message, the sender shall increase the NAS COUNT"). */
+static void test_ul_count_increments_on_retransmission(void)
+{
+    struct ue_nas_security_ctx ctx;
+    const uint8_t cu_complete[] = { 0x7e, 0x00, 0x55 };
+    uint8_t a[64], b[64];
+    uint32_t before;
+
+    count_ctx(&ctx);
+    ctx.ul_count.sqn = 9;
+    before = ue_nas_count_value(&ctx.ul_count);
+    assert(ue_nas_security_protect(a, sizeof(a), &ctx, cu_complete,
+                                   sizeof(cu_complete)) > 0);
+    assert(ue_nas_security_protect(b, sizeof(b), &ctx, cu_complete,
+                                   sizeof(cu_complete)) > 0);
+    assert(ue_nas_count_value(&ctx.ul_count) == before + 2);
+    assert(a[6] == 9 && b[6] == 10);    /* SQN octet, §9.1.1 */
+}
+
+/* UL COUNT 0xffffff: the next protected uplink would wrap the COUNT
+ * (§4.4.3.5), and none is produced under NIA2; under 5G-IA0 the wrap is
+ * allowed (24501.txt:1082) and the COUNT goes to 0. */
+static void test_near_overflow_detected(void)
+{
+    struct ue_nas_security_ctx ctx;
+    const uint8_t cu_complete[] = { 0x7e, 0x00, 0x55 };
+    uint8_t out[64];
+    bool near;
+    int n;
+
+    count_ctx(&ctx);
+    ctx.ul_count.overflow = 0xffff;
+    ctx.ul_count.sqn = 0xfe;
+    assert(!ue_nas_security_ul_near_overflow(&ctx));
+    ctx.ul_count.sqn = 0xff;
+    near = ue_nas_security_ul_near_overflow(&ctx);
+    printf("  UL COUNT 0x%06x: near overflow=%d (want 1)\n",
+           (unsigned)ue_nas_count_value(&ctx.ul_count), (int)near);
+    assert(near);
+    n = ue_nas_security_protect(out, sizeof(out), &ctx, cu_complete,
+                                sizeof(cu_complete));
+    assert(n < 0);
+    assert(ue_nas_count_value(&ctx.ul_count) == UE_NAS_COUNT_MAX);
+
+    ctx.int_alg = UE_NIA0;
+    ctx.enc_alg = UE_NEA0;
+    assert(ue_nas_security_protect(out, sizeof(out), &ctx, cu_complete,
+                                   sizeof(cu_complete)) > 0);
+    assert(ue_nas_count_value(&ctx.ul_count) == 0);
 }
 
 /* --- crypto diagnostic lines --------------------------------------------- */
@@ -385,6 +601,13 @@ int main(void)
     test_hmac_vector();
     test_milenage_ts35208_set1();
     test_count_and_protect_parse_only();
+    test_dl_replay_rejected();
+    test_dl_older_count_rejected();
+    test_dl_count_not_updated_on_bad_mac();
+    test_dl_sqn_wrap_increments_overflow();
+    test_dl_nia0_no_replay_check();
+    test_ul_count_increments_on_retransmission();
+    test_near_overflow_detected();
     test_nas_keys_only_in_crypto_lines();
     test_knas_from_kamf_crypto_lines();
     test_milenage_crypto_lines();

@@ -359,7 +359,7 @@ tests/ue_rls_test: tests/ue_rls_test.c src/ue_engine/ue_rls.c
 tests/mbim_ntb_test: tests/mbim_ntb_test.c src/mbim_frontend/mbim_ntb.c
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
 
-tests/ue_nas_security_test: tests/ue_nas_security_test.c src/ue_engine/ue_nas_security.c src/common/log.c
+tests/ue_nas_security_test: tests/ue_nas_security_test.c tests/nas_rig_security.h src/ue_engine/ue_nas_security.c src/common/log.c
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
 
 tests/ue_plmn_test: tests/ue_plmn_test.c src/runtime/ue_plmn.c

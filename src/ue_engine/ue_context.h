@@ -91,6 +91,10 @@ struct ue_context {
      * From then on the UE processes no downlink that did not pass the
      * integrity check (§4.4.4.2, 24501.txt:1111). */
     bool secure_exchange_established;
+    /* An uplink was not sent because the UL NAS COUNT is at its wrap
+     * (§4.4.3.5): the tick releases N1 locally and deletes the ngKSI of
+     * the current 5G NAS security context, before any other uplink. */
+    bool nas_count_wrap_pending;
     /*
      * Authentication is under way on this N1 connection: an Authentication
      * Request arrived at auth_challenge_ms and no Security Mode Command,

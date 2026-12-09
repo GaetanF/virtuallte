@@ -25,9 +25,11 @@
  *   - protected NAS: an initial registration through 5G-AKA and security
  *     mode control (NIA2 with NEA0, and with NEA2), every protected uplink
  *     verified by MAC at the next UL COUNT, a downlink at an old COUNT
- *     discarded.
- *   - reproductions of current behaviour (repro_*): a replayed protected
- *     downlink is processed; an establishment reject loop with no bound; a
+ *     discarded, a replayed protected downlink ignored; at the UL COUNT's
+ *     wrap the UE releases N1 instead of sending, and its next request
+ *     carries ngKSI 7, unprotected.
+ *   - reproductions of current behaviour (repro_*): an establishment reject
+ *     loop with no bound; a
  *     setup request discarded for good after a local release under the
  *     same STI; a PDU session released locally with no T3582. confirm_* pins behaviour
  *     that is right (the RRC setup retry every 3000 ms).
@@ -890,10 +892,10 @@ static void test_rig_ul_count_increments(void)
 }
 
 /*
- * A protected downlink at a COUNT below the UE's (here 0, the SMC's): the
- * UE estimates the COUNT from the SQN, takes a lower SQN as a wrap of the
- * overflow counter (TS 24.501 §4.4.3.1), the MAC then fails, and the
- * message is discarded: no Complete, the UE's DL COUNT unchanged.
+ * A protected downlink at a COUNT below the UE's (here 0, the SMC's): its
+ * MAC verifies only at that old COUNT, which was already accepted, so it
+ * is a replay (TS 24.501 §4.4.3.2) and the message is discarded: no
+ * Complete, the UE's DL COUNT unchanged.
  */
 static void test_rig_old_count_dl_discarded(void)
 {
@@ -930,10 +932,12 @@ static void test_rig_old_count_dl_discarded(void)
 }
 
 /*
- * Reproduction, current behaviour: the same protected Configuration Update
- * Command sent twice (same bytes, same COUNT) is processed twice.
+ * The same protected Configuration Update Command sent twice (same bytes,
+ * same COUNT): a given NAS COUNT is accepted at most once for a NAS
+ * security context (TS 24.501 §4.4.3.2), so the replay is discarded: one
+ * Complete, no uplink for the replay, the UE's DL COUNT unchanged.
  */
-static void repro_replayed_dl_processed(void)
+static void test_replayed_dl_ignored(void)
 {
     static struct engine_rig r;
     struct rig_sec s;
@@ -964,18 +968,94 @@ static void repro_replayed_dl_processed(void)
            "%u -> %u ul_count_seen %u -> %u\n", completes, (unsigned)ue_dl,
            (unsigned)ue_nas_count_value(&r.e.ctx.nas_sec.dl_count),
            (unsigned)seen, (unsigned)s.ul_count_seen);
-    /*
-     * Defect: the replay is accepted and answered a second time. TS 24.501
-     * §4.4.3.2: a given NAS COUNT value is accepted at most once for a NAS
-     * security context, so the replay must be discarded (one Complete).
-     */
-    assert(completes == 2);
-    assert(s.ul_count_seen == seen + 1);
+    assert(completes == 1);
+    assert(r.ul_nas == before);
+    assert(s.ul_count_seen == seen);
     assert(ue_nas_count_value(&r.e.ctx.nas_sec.dl_count) == ue_dl);
 
     (void)ue_engine_set_radio(&r.e, false);
     rig_deinit(&r);
-    printf("  replayed downlink processed (current behaviour) ok\n");
+    printf("  replayed downlink ignored ok\n");
+}
+
+static int g_overflow_setups_wanted;
+
+static bool overflow_setups_reached(struct engine_rig *r)
+{
+    return r->setup_completes >= g_overflow_setups_wanted;
+}
+
+/*
+ * The UL NAS COUNT reaching its wrap (TS 24.501 §4.4.3.5, 24501.txt:1080):
+ * "the node (AMF or UE) in need of sending a NAS message shall instead
+ * release the NAS signalling connection. Prior to sending the next uplink
+ * NAS message, the UE shall delete the ngKSI indicating the current 5G NAS
+ * security context." UL COUNT 0xfffffe: the first Configuration Update
+ * Complete goes at that COUNT; the second would leave at 0xffffff and wrap
+ * the COUNT after it, so the UE sends nothing, releases N1 locally (RRC
+ * idle) and deletes the ngKSI. Its next request, a mobility update on a
+ * new connection, is plain with ngKSI 7 "no key is available"
+ * (§9.11.3.32), and the engine settles.
+ */
+static void test_overflow_releases_and_deletes_ngksi(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint8_t plain[128];
+    int before, n;
+
+    rig_init(&r, "208010123456789");
+    assert(rig_register(&r, &s));
+    r.e.ctx.nas_sec.ul_count.overflow = 0xffff;
+    r.e.ctx.nas_sec.ul_count.sqn = 0xfe;
+    s.ul_count_seen = 0xfffffd;          /* the rig's peer of that COUNT */
+
+    before = r.ul_nas;
+    rig_send_protected_dl(&r, &s, NAS_RIG_SHT_INT_CIPH, cuc_ack,
+                          sizeof(cuc_ack));
+    assert(rig_wait_ul(&r, before, 3000));
+    n = rig_unprotect_ul(&r, &s, plain, sizeof(plain));
+    assert(n >= 0 && is_cu_complete(plain, n));
+    assert(s.ul_count_seen == 0xfffffe);
+
+    before = r.ul_nas;
+    rig_send_protected_dl(&r, &s, NAS_RIG_SHT_INT_CIPH, cuc_ack,
+                          sizeof(cuc_ack));
+    (void)rig_wait_ul(&r, before, 1000);
+    (void)rig_settle(&r);
+    printf("  UL COUNT wrap: uplinks %d -> %d rrc_state=%d reg_ngksi_valid=%d "
+           "nas_sec.active=%d ngksi=%u n1=%d\n", before, r.ul_nas,
+           (int)r.e.ctx.rrc_state, (int)r.e.ctx.reg_ngksi_valid,
+           (int)r.e.ctx.nas_sec.active, (unsigned)r.e.ctx.nas_sec.ngksi,
+           (int)r.e.ctx.n1_connected);
+    assert(r.ul_nas == before);          /* nothing sent at 0xffffff */
+    assert(r.e.ctx.rrc_state == UE_RRC_IDLE);
+    assert(!r.e.ctx.n1_connected);
+    assert(!r.e.ctx.reg_ngksi_valid);
+    assert(!r.e.ctx.nas_sec.active && r.e.ctx.nas_sec.ngksi == 7);
+    assert(r.e.ctx.guti_len > 0);        /* only the ngKSI is deleted */
+    assert(r.e.ctx.mm.state == UE_MM_REGISTERED_HOME);
+
+    /* The next uplink: no context to protect it with. Registration
+     * Request (§8.2.6.1): 7e 00 41, then ngKSI (bits 5-8) and the 5GS
+     * registration type (bits 1-3, §9.11.3.7: 2 mobility update). */
+    g_overflow_setups_wanted = r.setup_completes + 1;
+    assert(ue_engine_request_mobility_update(&r.e) == 0);
+    assert(rig_pump(&r, 5000, overflow_setups_reached));
+    printf("  next request: sht=0x%02x type=0x%02x ngksi=%u reg_type=%u\n",
+           r.last_setup_nas[1], r.last_setup_nas[2],
+           (unsigned)((r.last_setup_nas[3] >> 4) & 0x07),
+           (unsigned)(r.last_setup_nas[3] & 0x07));
+    assert(r.last_setup_nas_len > 4);
+    assert(r.last_setup_nas[0] == 0x7e && r.last_setup_nas[1] == 0x00 &&
+           r.last_setup_nas[2] == 0x41);
+    assert(((r.last_setup_nas[3] >> 4) & 0x07) == 7);
+    assert((r.last_setup_nas[3] & 0x07) == 2);
+    assert(rig_settle(&r));
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  UL COUNT wrap releases N1 and deletes the ngKSI ok\n");
 }
 
 /*
@@ -5053,7 +5133,8 @@ int main(void)
     test_rig_protected_registration();
     test_rig_ul_count_increments();
     test_rig_old_count_dl_discarded();
-    repro_replayed_dl_processed();
+    test_replayed_dl_ignored();
+    test_overflow_releases_and_deletes_ngksi();
     test_plain_dl_after_security_discarded();
     test_core_silent_mode();
     test_t3510_core_silent();

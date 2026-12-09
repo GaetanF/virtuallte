@@ -153,6 +153,10 @@ static inline void ue_nas_count_increment(struct ue_nas_count *c)
         c->overflow++;
 }
 
+/* The largest 24-bit NAS COUNT (TS 24.501 §4.4.3.1): one more wraps it
+ * around to 0. */
+#define UE_NAS_COUNT_MAX 0xFFFFFFu
+
 /*
  * NAS integrity algorithm IDs.
  */
@@ -264,17 +268,36 @@ int ue_nas_security_protect_with_sht(uint8_t *buf, size_t buf_len,
  *
  * Verifies integrity, deciphers, and returns pointer to the plain NAS message.
  *
+ * The COUNT is estimated from the received SQN and the overflow counter so
+ * that it is above the stored DL COUNT, the largest one accepted on this
+ * context (TS 24.501 §4.4.3.1); a context taken into use by a Security Mode
+ * Command holds that command's COUNT. A message whose MAC verifies only at a
+ * COUNT not above the stored one is a replay: a given COUNT is accepted at
+ * most once (§4.4.3.2). The stored DL COUNT moves only after a successful
+ * check (§4.4.3.3). Under 5G-IA0 there is neither integrity check nor
+ * replay protection (§4.4.3.2, §4.4.3.3).
+ *
  * data: input security-protected message
  * len: input length
- * ctx: NAS security context (dl_count will be updated)
+ * ctx: NAS security context (dl_count updated on success only)
  * out_plain: set to pointer within data[] to the plain NAS message
  * out_plain_len: set to plain NAS message length
  *
- * Returns 0 on success, -1 on integrity failure or error.
+ * Returns 0 on success, -2 for a replay, -1 on integrity failure or error.
+ * Nothing is deciphered and ctx is unchanged unless it returns 0.
  */
 int ue_nas_security_unprotect(uint8_t *data, size_t len,
                               struct ue_nas_security_ctx *ctx,
                               const uint8_t **out_plain, size_t *out_plain_len);
+
+/*
+ * The UL NAS COUNT is at UE_NAS_COUNT_MAX: the next protected uplink would
+ * wrap it around (TS 24.501 §4.4.3.5). Without a new K_AMF the UE then
+ * releases the NAS signalling connection instead of sending, and deletes the
+ * ngKSI of the current context before its next uplink; under 5G-IA0 the
+ * wrap is allowed.
+ */
+bool ue_nas_security_ul_near_overflow(const struct ue_nas_security_ctx *ctx);
 
 /*
  * Parse-only NAS security envelope unwrapping.

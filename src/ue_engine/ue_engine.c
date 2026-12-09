@@ -114,6 +114,20 @@ static int engine_send_nas_uplink(struct ue_context *ctx,
     if (nas_len <= 0)
         return -1;
 
+    /* The UL NAS COUNT would wrap after this message, with no new K_AMF:
+     * the UE "shall instead release the NAS signalling connection" and
+     * delete the ngKSI before its next uplink (§4.4.3.5, 24501.txt:1080),
+     * which the tick does (engine_on_nas_count_wrap). Under 5G-IA0 the
+     * wrap is allowed. */
+    if (ctx->nas_sec.active && ctx->nas_sec.int_alg != UE_NIA0 &&
+        ue_nas_security_ul_near_overflow(&ctx->nas_sec)) {
+        if (!ctx->nas_count_wrap_pending)
+            LOG_WRN(NAS, "UL NAS COUNT at its wrap with no new K_AMF: "
+                    "uplink not sent, N1 to be released");
+        ctx->nas_count_wrap_pending = true;
+        return -1;
+    }
+
     if (ctx->nas_sec.active) {
         /* Integrity protected once a context is in use (§4.4.4.1);
          * ciphered only once secure exchange is established on the
@@ -253,6 +267,8 @@ static uint16_t engine_pdu_session_status(const struct ue_context *ctx)
     return psis;
 }
 
+static void engine_delete_current_ngksi(struct ue_context *ctx);
+
 /*
  * The Registration Request that opens an N1 signalling connection from
  * 5GMM-IDLE, for the RRCSetupComplete (TS 24.501 §4.4.6): integrity
@@ -278,6 +294,16 @@ static int engine_build_initial_registration(struct ue_context *ctx,
     if (o.reg_type != 1) {
         o.has_pdu_status = true;
         o.pdu_status = engine_pdu_session_status(ctx);
+    }
+    /* From 5GMM-IDLE there is no connection to release at the UL COUNT's
+     * wrap: the ngKSI is deleted before this uplink (§4.4.3.5), which then
+     * leaves unprotected with ngKSI 7. */
+    if (ctx->nas_sec.active && ctx->nas_sec.int_alg != UE_NIA0 &&
+        ue_nas_security_ul_near_overflow(&ctx->nas_sec)) {
+        engine_delete_current_ngksi(ctx);
+        LOG_INF(NAS, "UL NAS COUNT wrap: ngKSI of the current 5G NAS "
+                "security context deleted");
+        ngksi = engine_reg_ngksi(ctx);
     }
     n = ue_nas_build_initial_registration(
         buf, cap, &ctx->nas_sec,
@@ -378,6 +404,33 @@ static void engine_local_release_n1(struct ue_context *ctx, uint64_t now_ms)
 {
     engine_enter_rrc_idle(ctx, now_ms);
     LOG_INF(RRC, "N1 signalling connection released locally");
+}
+
+/* The ngKSI of the current 5G NAS security context is deleted (§4.4.3.5):
+ * the context can no longer be named, so it protects nothing more; the next
+ * initial NAS message carries ngKSI 7 "no key is available" (§9.11.3.32)
+ * and leaves unprotected (§4.4.6). The non-current context, the 5G-GUTI
+ * and the TAI list stay. */
+static void engine_delete_current_ngksi(struct ue_context *ctx)
+{
+    ctx->nas_sec.ngksi = 7;
+    ctx->nas_sec.active = false;
+    ctx->reg_ngksi = 7;
+    ctx->reg_ngksi_valid = false;
+}
+
+/* An uplink found the UL NAS COUNT at its wrap (engine_send_nas_uplink):
+ * N1 is released locally instead, and the ngKSI deleted (§4.4.3.5). */
+static void engine_on_nas_count_wrap(struct ue_context *ctx, uint64_t now_ms)
+{
+    if (!ctx->nas_count_wrap_pending)
+        return;
+    ctx->nas_count_wrap_pending = false;
+    if (ctx->n1_connected || ctx->rrc_state != UE_RRC_IDLE)
+        engine_local_release_n1(ctx, now_ms);
+    engine_delete_current_ngksi(ctx);
+    LOG_INF(NAS, "UL NAS COUNT wrap: ngKSI of the current 5G NAS security "
+            "context deleted");
 }
 
 /* The 5G NAS security contexts, current and non-current, are deleted: the
@@ -963,8 +1016,18 @@ static int decode_and_process_nas(struct ue_context *ctx,
             plain = inner;
             plain_len = inner_len;
         } else if (ctx->nas_sec.active) {
-            if (ue_nas_security_unprotect(nas_pdu, nas_len, &ctx->nas_sec,
-                                          &plain, &plain_len) < 0) {
+            int urc = ue_nas_security_unprotect(nas_pdu, nas_len,
+                                                &ctx->nas_sec, &plain,
+                                                &plain_len);
+
+            /* A replay (-2) is discarded as a message failing its integrity
+             * check is (§4.4.3.2, §4.4.4.2): nothing of it is processed,
+             * it establishes nothing and draws no uplink. */
+            if (urc == -2) {
+                LOG_WRN(NAS, "NAS protected DL replayed, discarded");
+                return -1;
+            }
+            if (urc < 0) {
                 LOG_WRN(NAS, "NAS protected DL unprotect failed (active ctx), dropping");
                 return -1;
             }
@@ -1602,10 +1665,12 @@ static void engine_process_nas_event(struct ue_context *ctx,
             target_ctx->bearer = 1;
             if (event->has_ngksi)
                 target_ctx->ngksi = ngksi;
-            if (smc_count0) {
+            /* The command passed its integrity check at its own COUNT,
+             * which is now the stored DL COUNT (§4.4.3.3): a later
+             * downlink at or below it is a replay. */
+            if (smc_count0)
                 target_ctx->dl_count.overflow = 0;
-                target_ctx->dl_count.sqn = 0;
-            }
+            target_ctx->dl_count.sqn = ctx->dl_sec_hdr_sqn;
             target_ctx->active = true;
             if (using_non_current) {
                 ctx->nas_sec = *target_ctx;
@@ -2479,10 +2544,14 @@ int ue_engine_request_ims_pdu(struct ue_engine *engine)
 
 int ue_engine_tick(struct ue_engine *engine, uint64_t now_ms)
 {
+    int rc;
+
     if (!engine)
         return -1;
 
-    if (engine_real_tick(&engine->ctx, now_ms) < 0)
+    rc = engine_real_tick(&engine->ctx, now_ms);
+    engine_on_nas_count_wrap(&engine->ctx, now_ms);
+    if (rc < 0)
         return -1;
     engine_drop_tai_list_unless_registered(&engine->ctx);
 
@@ -2554,6 +2623,7 @@ void ue_engine_progress_mark(const struct ue_engine *engine,
     out->ims_pdu_establishing = ctx->ims_pdu_establishing;
     out->ims_pdu_active = ctx->ims_pdu_active;
     out->has_session = ctx->up.has_session;
+    out->nas_count_wrap_pending = ctx->nas_count_wrap_pending;
     out->ran_serving_epoch = atomic_load(&ctx->ran.serving_epoch);
 }
 

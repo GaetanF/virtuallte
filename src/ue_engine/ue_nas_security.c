@@ -849,6 +849,12 @@ int ue_nas_security_protect_with_sht(uint8_t *buf, size_t buf_len,
     total = 7 + plain_len;
     if (buf_len < total)
         return -1;
+    /* The COUNT would wrap after this message: without a new K_AMF none is
+     * protected with it (§4.4.3.5); under 5G-IA0 the wrap is allowed. */
+    if (ctx->int_alg != UE_NIA0 && ue_nas_security_ul_near_overflow(ctx)) {
+        LOG_WRN(NAS, "UL NAS COUNT at its wrap: message not protected");
+        return -1;
+    }
 
     count = ue_nas_count_value(&ctx->ul_count);
     sqn_byte = ctx->ul_count.sqn;
@@ -953,14 +959,19 @@ int ue_nas_security_unprotect(uint8_t *data, size_t len,
     /* Key material (knas_int/knas_enc) is never logged, even at trace level. */
 
     /*
-     * Estimate downlink COUNT from received SQN.
-     * If received SQN < expected SQN, overflow has incremented.
+     * The estimated COUNT (§4.4.3.1): the received SQN, with the overflow
+     * counter chosen so that the COUNT is above the stored one, the largest
+     * accepted. Under 5G-IA0, with no integrity check and no replay
+     * protection (§4.4.3.2, §4.4.3.3), an SQN equal to the stored one keeps
+     * its overflow counter.
      */
     {
         struct ue_nas_count est = ctx->dl_count;
+        bool nia0 = ctx->int_alg == UE_NIA0;
+
         LOG_TRC(NAS, "DL protected NAS count before: overflow=%u sqn=%u",
                 (unsigned)est.overflow, (unsigned)est.sqn);
-        if (sqn_byte < est.sqn)
+        if (nia0 ? sqn_byte < est.sqn : sqn_byte <= est.sqn)
             est.overflow++;
         est.sqn = sqn_byte;
         count = ue_nas_count_value(&est);
@@ -976,12 +987,34 @@ int ue_nas_security_unprotect(uint8_t *data, size_t len,
         LOG_TRC(NAS, "DL protected NAS MAC: rx=0x%08x calc=0x%08x",
                 (unsigned)received_mac, (unsigned)computed_mac);
 
-        if (ctx->int_alg != UE_NIA0 && received_mac != computed_mac) {
+        if (!nia0 && received_mac != computed_mac) {
+            /* A message whose MAC verifies at the highest COUNT with its
+             * SQN not above the stored one was already accepted, or is
+             * older than the last accepted: a replay (§4.4.3.2), however
+             * authentic. Nothing is deciphered, the stored COUNT stays. */
+            struct ue_nas_count old = ctx->dl_count;
+            bool has_old = sqn_byte <= old.sqn || old.overflow > 0;
+
+            if (sqn_byte > old.sqn)
+                old.overflow--;
+            old.sqn = sqn_byte;
+            if (has_old) {
+                if (ue_nas_compute_mac(ctx->int_alg, ue_nas_count_value(&old),
+                                       ctx->bearer, 1 /* downlink */,
+                                       ctx->keys.knas_int, data + 6,
+                                       len - 6) == received_mac) {
+                    LOG_WRN(NAS, "DL protected NAS replayed: COUNT 0x%06x "
+                            "not above the last accepted 0x%06x",
+                            (unsigned)ue_nas_count_value(&old),
+                            (unsigned)ue_nas_count_value(&ctx->dl_count));
+                    return -2;
+                }
+            }
             LOG_WRN(NAS, "DL protected NAS integrity check FAILED");
             return -1;  /* integrity check failed */
         }
 
-        /* Update downlink COUNT */
+        /* The stored DL COUNT, only after a successful check (§4.4.3.3). */
         ctx->dl_count = est;
     }
 
@@ -1004,6 +1037,11 @@ int ue_nas_security_unprotect(uint8_t *data, size_t len,
     *out_plain = data + 7;
     *out_plain_len = len - 7;
     return 0;
+}
+
+bool ue_nas_security_ul_near_overflow(const struct ue_nas_security_ctx *ctx)
+{
+    return ctx && ue_nas_count_value(&ctx->ul_count) >= UE_NAS_COUNT_MAX;
 }
 
 int ue_nas_security_unwrap_parse_only(const uint8_t *data, size_t len,
