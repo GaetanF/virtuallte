@@ -5940,6 +5940,95 @@ static void test_smc_complete_container_only_when_required(void)
            "required ok\n");
 }
 
+/*
+ * The Registration Request at plain[n] (a stripped SHT 1 message, verified
+ * at COUNT count under s) in the form of §4.4.6 b 1: the cleartext IEs,
+ * then the NAS message container (IEI 71, TLV-E, §9.11.3.33) whose value,
+ * deciphered at the same COUNT (§4.4.3.4, 24501.txt:1070), is the entire
+ * request, of registration type type (§9.11.3.7).
+ */
+static void assert_container_form(const struct rig_sec *s, uint32_t count,
+                                  const uint8_t *plain, int n, uint8_t type)
+{
+    uint8_t val[256];
+    size_t p = reg_req_find_ie(plain, (size_t)n, 0x71), vlen;
+
+    printf("  request: n=%d type=%u container at %zu\n", n,
+           n > 3 ? (unsigned)(plain[3] & 0x07) : 0u, p);
+    assert(n > 7 && (plain[3] & 0x07) == type);
+    assert(p > 0);
+    vlen = ((size_t)plain[p + 1] << 8) | plain[p + 2];
+    assert(p + 3 + vlen == (size_t)n && vlen <= sizeof(val));
+    memcpy(val, plain + p + 3, vlen);
+    assert(ue_nas_cipher((enum ue_nas_ciphering_alg)s->nea, count,
+                         NAS_RIG_BEARER, NAS_RIG_UPLINK, s->keys.knas_enc,
+                         val, vlen) == 0);
+    assert(val[0] == 0x7e && val[1] == 0x00 && val[2] == 0x41);
+    assert((val[3] & 0x07) == type && reg_req_ngksi(val) == reg_req_ngksi(plain));
+}
+
+/*
+ * An initial registration restarted on the open connection before secure
+ * exchange, the context still current. The network de-registers the UE,
+ * re-registration required (nothing deleted, 24501.txt:9486, 9515); the
+ * initial registration rides the next connection, protected (SHT 1,
+ * ngKSI 0, the container); the network answers a plain Reject #100
+ * (abnormal, §5.5.1.2.7 d) before any protected downlink, so secure
+ * exchange is not established, and releases nothing. At T3511's expiry
+ * the request goes again on that connection. §5.5.1.2.2 (6836): "If the
+ * UE has a valid 5G NAS security context and the UE needs to send
+ * non-cleartext IEs, the UE shall send a REGISTRATION REQUEST message
+ * including the NAS message container IE as described in clause 4.4.6",
+ * not only from 5GMM-IDLE; 1202: its security header type is "integrity
+ * protected". It leaves at the next UL COUNT.
+ */
+static void test_initial_retry_before_secure_exchange_takes_container_form(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint8_t plain[256];
+    uint64_t t3511;
+    uint32_t prev;
+    int before, n;
+
+    rig_init(&r, "208010123456789");
+    assert(rig_register(&r, &s));
+    dereg_and_accept(&r, &s, true, 9);
+    prev = s.ul_count_seen;
+
+    reject_cause = 0x64;
+    r.on_setup_complete = send_reject;
+    setups_wanted = r.setup_completes + 1;
+    rig_send_rrc_release(&r);
+    assert(rig_pump(&r, 3000, setups_reached));
+    assert(rig_pump(&r, 3000, abnormal_reject_counted));
+    r.on_setup_complete = NULL;
+    n = rig_unprotect_ul_pdu(&s, r.last_setup_nas, r.last_setup_nas_len,
+                             plain, sizeof(plain));
+    assert(r.last_setup_nas[1] == NAS_RIG_SHT_INT && s.ul_count_seen == prev + 1);
+    assert_container_form(&s, s.ul_count_seen, plain, n, 1);
+    assert(r.e.ctx.n1_connected && !r.e.ctx.secure_exchange_established);
+    assert_secctx_current(&r, 0);
+
+    t3511 = r.e.ctx.mm.timers.t3511.expires_ms;
+    before = r.ul_nas;
+    (void)rig_run_until(&r, t3511 - rig_now(&r), 1000, NULL);
+    assert(rig_wait_ul(&r, before, 3000));
+    assert(r.setup_completes == setups_wanted);
+    printf("  retry on the open connection: sht=0x%02x len=%d\n",
+           r.last_ul_nas[1], r.last_ul_nas_len);
+    assert(r.last_ul_nas[1] == NAS_RIG_SHT_INT);
+    n = rig_unprotect_ul(&r, &s, plain, sizeof(plain));
+    assert(s.ul_count_seen == prev + 2);
+    assert_container_form(&s, s.ul_count_seen, plain, n, 1);
+    assert(ue_nas_timer_running(&r.e.ctx.mm.timers.t3510));
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  an initial registration retried before secure exchange takes "
+           "the container form ok\n");
+}
+
 int main(void)
 {
     printf("ue_engine_ran_test\n");
@@ -6044,6 +6133,7 @@ int main(void)
     test_secctx_new_smc();
     test_secctx_radio_off_on();
     test_smc_complete_container_only_when_required();
+    test_initial_retry_before_secure_exchange_takes_container_form();
     printf("ue_engine_ran_test: all passed\n");
     return 0;
 }

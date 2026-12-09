@@ -101,15 +101,41 @@ static struct ue_mm_env engine_mm_env(const struct ue_context *ctx)
     return env;
 }
 
+/* A NAS PDU, as it is to go (protected or not), in an
+ * ULInformationTransfer on the connection. */
+static int engine_send_ul_info_transfer(struct ue_context *ctx,
+                                        const uint8_t *send_pdu, int send_len)
+{
+    uint8_t rrc_buf[8192 + 64];
+    int rrc_len;
+
+    rrc_len = ue_rrc_encode_ul_info_transfer(rrc_buf, sizeof(rrc_buf),
+                                             send_pdu, (size_t)send_len);
+    if (rrc_len <= 0)
+        return -1;
+    {
+        size_t i;
+        size_t dump = (size_t)send_len < 120 ? (size_t)send_len : 120;
+        char hex[640] = "";
+        int hpos = 0;
+        for (i = 0; i < dump && hpos < (int)sizeof(hex) - 4; i++)
+            hpos += snprintf(hex + hpos, sizeof(hex) - (size_t)hpos,
+                             "%s%02x", i ? " " : "", send_pdu[i]);
+        LOG_TRC(NAS, "NAS UL payload len=%d hex=%s%s",
+                send_len, hex, (size_t)send_len > dump ? " ..." : "");
+    }
+    return ue_ran_transport_send_nas_pdu(&ctx->ran,
+                                         rrc_buf, (size_t)rrc_len,
+                                         UE_RRC_CHANNEL_UL_DCCH);
+}
+
 static int engine_send_nas_uplink(struct ue_context *ctx,
                                   const uint8_t *nas_pdu, int nas_len,
                                   bool integrity_only)
 {
     uint8_t secured_buf[8192 + 64];
-    uint8_t rrc_buf[8192 + 64];
     const uint8_t *send_pdu = nas_pdu;
     int send_len = nas_len;
-    int rrc_len;
 
     if (nas_len <= 0)
         return -1;
@@ -126,9 +152,9 @@ static int engine_send_nas_uplink(struct ue_context *ctx,
     if (ctx->nas_sec.active) {
         /* Integrity protected once a context is in use (§4.4.4.1);
          * ciphered only once secure exchange is established on the
-         * connection (§4.4.5, 24501.txt:1145): before, a network without
+         * connection (§4.4.5, 24501.txt:1146): before, a network without
          * the context (a core that lost it) must still read the messages
-         * it processes even with a failed MAC (1124-1126). */
+         * it processes even with a failed MAC (1124-1135). */
         uint8_t sht = integrity_only
                       ? NAS_SHT_INTEGRITY_PROTECTED_CIPHERED_NEW_CTX
                       : ctx->secure_exchange_established
@@ -143,26 +169,8 @@ static int engine_send_nas_uplink(struct ue_context *ctx,
         send_pdu = secured_buf;
     }
 
-    rrc_len = ue_rrc_encode_ul_info_transfer(rrc_buf, sizeof(rrc_buf),
-                                             send_pdu, (size_t)send_len);
-    if (rrc_len <= 0)
-        return -1;
-
     LOG_TRC(NAS, "NAS UL send %d bytes (protected=%s)", nas_len, ctx->nas_sec.active ? "yes" : "no");
-    {
-        size_t i;
-        size_t dump = (size_t)send_len < 120 ? (size_t)send_len : 120;
-        char hex[640] = "";
-        int hpos = 0;
-        for (i = 0; i < dump && hpos < (int)sizeof(hex) - 4; i++)
-            hpos += snprintf(hex + hpos, sizeof(hex) - (size_t)hpos,
-                             "%s%02x", i ? " " : "", send_pdu[i]);
-        LOG_TRC(NAS, "NAS UL payload len=%d hex=%s%s",
-                send_len, hex, (size_t)send_len > dump ? " ..." : "");
-    }
-    return ue_ran_transport_send_nas_pdu(&ctx->ran,
-                                         rrc_buf, (size_t)rrc_len,
-                                         UE_RRC_CHANNEL_UL_DCCH);
+    return engine_send_ul_info_transfer(ctx, send_pdu, send_len);
 }
 
 static int hex_nibble(char c)
@@ -2422,24 +2430,37 @@ static int engine_real_tick(struct ue_context *ctx, uint64_t now_ms)
      * expiry (§5.5.1.2.7) after a Reject the network did not follow with a
      * release.
      *
-     * With the 5G NAS security context in use the complete message is
-     * sent, protected like every message on the connection; a later
-     * Security Mode Complete carries the request as it then stands. With
-     * none, an initial registration is the plain message with its cleartext
-     * IEs (§4.4.6 a), the one an RRCSetupComplete would carry, and the
-     * Security Mode Complete that follows carries that same request.
+     * An initial registration before secure exchange is established on
+     * the connection takes the form of §4.4.6, as from 5GMM-IDLE: with a
+     * valid 5G NAS security context the cleartext IEs and the complete
+     * message ciphered in a NAS message container, integrity protected
+     * (§5.5.1.2.2, 24501.txt:6836; SHT 1, 1202); with none, the plain
+     * message with its cleartext IEs (§4.4.6 a), which the Security Mode
+     * Complete that follows carries entire. After secure exchange, or for
+     * an update (whose container form §5.5.1.3.2, 8060-8061, keeps to
+     * 5GMM-IDLE), the complete message is sent, protected as every message
+     * on the connection (integrity protected, and ciphered once secure
+     * exchange is established, 1146).
      */
     if (ue_mm_registration_active(&ctx->mm) &&
         ctx->mm.register_requested &&
         ctx->rrc_state == UE_RRC_CONNECTED && ctx->n1_connected &&
         !ctx->waiting_core_response) {
-        uint8_t reg_buf[256];
+        uint8_t reg_buf[512];
         bool initial = ctx->mm.pending_reg_type == UE_MM_REG_INITIAL;
-        int reg_len;
+        bool built_protected = false;
+        int reg_len = -1;
 
-        if (initial && !ctx->nas_sec.active) {
-            reg_len = engine_build_initial_registration(ctx, reg_buf,
-                                                        sizeof(reg_buf));
+        if (initial && !ctx->secure_exchange_established) {
+            /* At the UL COUNT's wrap nothing leaves: the tick releases N1
+             * and deletes the ngKSI (§4.4.3.5), as for any uplink. */
+            if (!ue_nas_security_ul_wrap_refused(&ctx->nas_sec,
+                                                 &ctx->nas_count_wrap_pending)) {
+                built_protected = ctx->nas_sec.active &&
+                                  engine_reg_ngksi(ctx) < 7;
+                reg_len = engine_build_initial_registration(ctx, reg_buf,
+                                                            sizeof(reg_buf));
+            }
         } else {
             reg_len = engine_encode_registration_request(
                 ctx, reg_buf, sizeof(reg_buf), 0);
@@ -2452,7 +2473,10 @@ static int engine_real_tick(struct ue_context *ctx, uint64_t now_ms)
                     ctx->mm.pending_reg_trigger == UE_MM_REG_TRIGGER_PERIODIC_UPDATE
                         ? "periodic" : "mobility",
                     engine_reg_type(&ctx->mm));
-            engine_send_nas_uplink(ctx, reg_buf, reg_len, false);
+            if (built_protected)
+                engine_send_ul_info_transfer(ctx, reg_buf, reg_len);
+            else
+                engine_send_nas_uplink(ctx, reg_buf, reg_len, false);
             if (ue_mm_update_in_progress(&ctx->mm))
                 ue_mm_transition_to_registering(&ctx->mm);
             ue_mm_on_registration_sent(&ctx->mm, now_ms);
