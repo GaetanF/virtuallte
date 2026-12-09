@@ -8,7 +8,8 @@
  *   - a Registration Reject keeps its raw 5GMM cause in the snapshot (7,
  *     which MM has no name for, and 3).
  *   - a temporary reject (#22) followed by RRCRelease, as UERANSIM sends
- *     them, is retried: each attempt rides a fresh RRC setup.
+ *     them, is retried under T3511, each attempt on a fresh RRC setup; the
+ *     fifth starts T3502 and nothing leaves while it runs.
  *   - an RRCRelease while registered returns RRC to idle and keeps MM.
  *   - a cold start with a silent gNB searches with no deadline (no engine
  *     wake-up at all), and registers once the gNB answers.
@@ -27,17 +28,19 @@
  *     discarded.
  *   - reproductions of current behaviour (repro_*): a replayed protected
  *     downlink and a plain downlink after security activation are both
- *     processed; an establishment reject loop with no bound; a lost cell
- *     leaving the core-response wait set until T3510 expires, three silent
- *     core windows ending the registration; a setup request discarded for
- *     good after a local release under the same STI; a PDU session released
- *     locally with no T3582; a Registration Reject #9 that keeps the
- *     5G-GUTI. confirm_* pins behaviour that is right (the RRC setup retry
- *     every 3000 ms).
+ *     processed; an establishment reject loop with no bound; a setup request
+ *     discarded for good after a local release under the same STI; a PDU
+ *     session released locally with no T3582; a Registration Reject #9 that
+ *     keeps the 5G-GUTI. confirm_* pins behaviour that is right (the RRC
+ *     setup retry every 3000 ms).
  *   - T3510 (TS 24.501 §5.5.1.2.7 c): on a silent core it ends the wait 15 s
  *     after the request, releases the connection locally and counts the
  *     attempt; an unanswered RRC setup starts no T3510 and does not end the
  *     registration.
+ *   - the attempt counter (§5.5.1.2.7, §5.5.1.3.7): a lost cell with the
+ *     request in flight ends the wait and counts an attempt; silent core
+ *     windows, losses between them, never end the registration; an update
+ *     that fails keeps the UE REGISTERED and its PDU session.
  */
 #define LOOPBACK_GNB_ENGINE_RIG
 #include "loopback_gnb.h"
@@ -104,8 +107,9 @@ static void send_reject(struct engine_rig *r)
     rig_send_dl_nas(r, nas, sizeof(nas));
 }
 
-/* MM gave up on a rejected registration: DEREGISTERED is final (a retry
- * goes through SEARCHING), in the context and in the snapshot. */
+/* MM handled a rejected registration: DEREGISTERED, in the context and in
+ * the snapshot (a temporary cause then waits for T3511 there, a next
+ * attempt goes through SEARCHING). */
 static bool registration_rejected(struct engine_rig *r)
 {
     const struct ue_engine_snapshot *s = ue_engine_snapshot(&r->e);
@@ -117,8 +121,8 @@ static bool registration_rejected(struct engine_rig *r)
 
 /*
  * The network rejects the registration with cause: the snapshot shows it,
- * raw. No retry (max_retries = 0): a temporary cause would otherwise start
- * the next attempt, which clears the code, in the same call.
+ * raw. A temporary cause counts an attempt and the next one waits for
+ * T3511 (10 s), so nothing clears the code meanwhile.
  */
 static void run_reject(uint8_t cause)
 {
@@ -130,7 +134,6 @@ static void run_reject(uint8_t cause)
     r.answer_setup = true;
     r.on_setup_complete = send_reject;
     reject_cause = cause;
-    r.e.ctx.mm.max_retries = 0;
     assert(ue_engine_set_radio(&r.e, true) == 0);
     (void)rig_pump(&r, 10000, registration_rejected);
 
@@ -161,12 +164,29 @@ static void send_reject_then_release(struct engine_rig *r)
 }
 
 /*
- * Every registration is rejected with #22 (congestion) and the connection
- * released: the initial attempt and its 2 retries (UE_MM_DEFAULT_MAX_RETRIES
- * in ue_mm.c) each leave in an RRCSetupComplete, then MM gives up.
+ * Every registration is rejected with #22 (congestion, no T3346) and the
+ * connection released, as UERANSIM does: an abnormal case (TS 24.501
+ * §5.5.1.2.7 d). Each reject counts an attempt and T3511 (10 s) holds the
+ * next one, which rides a fresh RRC setup; the fifth reject starts T3502
+ * (720 s) instead, and nothing leaves while it runs. The registration stays
+ * requested throughout. The UE holds a 5G-GUTI from an earlier
+ * registration: the fifth failure of an initial registration deletes it.
  */
+static uint8_t rejects_wanted;
+
+static bool reject_counted(struct engine_rig *r)
+{
+    return registration_rejected(r) &&
+           r->e.ctx.mm.attempt_counter == rejects_wanted &&
+           r->e.ctx.rrc_state == UE_RRC_IDLE;
+}
+
 static void test_temporary_reject_retried(void)
 {
+    /* 5G-GUTI (TS 24.501 §9.11.3.4, figure 9.11.3.4.1): type 010,
+     * MCC 208 MNC 01, AMF Region 1, Set 1, Pointer 0, 5G-TMSI 1. */
+    static const uint8_t guti[] = { 0xf2, 0x02, 0xf8, 0x10, 0x01, 0x00,
+                                    0x40, 0x00, 0x00, 0x00, 0x01 };
     static struct engine_rig r;
     const struct ue_engine_snapshot *s;
 
@@ -176,21 +196,51 @@ static void test_temporary_reject_retried(void)
     r.on_setup_complete = send_reject_then_release;
     reject_cause = 22;
     assert(ue_engine_set_radio(&r.e, true) == 0);
-    (void)rig_pump(&r, 20000, registration_rejected);
+    memcpy(r.e.ctx.guti, guti, sizeof(guti));
+    r.e.ctx.guti_len = sizeof(guti);
+    for (int i = 1; i <= 5; i++) {
+        rejects_wanted = (uint8_t)i;
+        assert(rig_pump(&r, 5000, reject_counted));
+        s = ue_engine_snapshot(&r.e);
+        printf("  reject #22 + release %d: setup_requests=%d reg_requests=%d "
+               "mm.state=%d substate=%d attempt_counter=%u t3511=%d t3502=%d "
+               "snapshot code=%u\n", i, r.setup_requests, r.reg_requests,
+               (int)r.e.ctx.mm.state, (int)r.e.ctx.mm.substate,
+               (unsigned)r.e.ctx.mm.attempt_counter,
+               (int)ue_nas_timer_running(&r.e.ctx.mm.timers.t3511),
+               (int)ue_nas_timer_running(&r.e.ctx.mm.timers.t3502),
+               (unsigned)s->mm_last_reject_cause_code);
+        assert(r.reg_requests == i);
+        assert(r.setup_requests == i);
+        assert(r.e.ctx.mm.state == UE_MM_DEREGISTERED);
+        assert(r.e.ctx.mm.substate == UE_MM_SUB_ATTEMPTING_REGISTRATION);
+        assert(r.e.ctx.mm.register_requested);
+        assert(s->mm_last_reject_cause_code == 22);
+        if (i < 5) {
+            assert(ue_nas_timer_running(&r.e.ctx.mm.timers.t3511));
+            assert(!ue_nas_timer_running(&r.e.ctx.mm.timers.t3502));
+            assert(r.e.ctx.guti_len == sizeof(guti));
+            rig_advance(&r, 10000);       /* T3511: the next attempt */
+        } else {
+            assert(ue_nas_timer_running(&r.e.ctx.mm.timers.t3502));
+            assert(!ue_nas_timer_running(&r.e.ctx.mm.timers.t3511));
+            assert(r.e.ctx.guti_len == 0);    /* deleted with the ngKSI */
+            assert(!r.e.ctx.reg_ngksi_valid);
+            assert(s->mm_last_assigned_guti[0] == '\0');
+        }
+    }
 
-    s = ue_engine_snapshot(&r.e);
-    printf("  reject #22 + release: setup_requests=%d reg_requests=%d "
-           "rrc_state=%d mm.state=%d snapshot code=%u\n",
-           r.setup_requests, r.reg_requests, (int)r.e.ctx.rrc_state,
-           (int)r.e.ctx.mm.state, (unsigned)s->mm_last_reject_cause_code);
-    assert(r.reg_requests == 3);
-    assert(r.setup_requests == 3);
-    assert(r.e.ctx.mm.state == UE_MM_DEREGISTERED);
-    assert(s->mm_last_reject_cause_code == 22);
+    /* A minute into T3502: no request, the registration still wanted. */
+    rig_advance(&r, 60000);
+    (void)rig_pump(&r, 500, NULL);
+    assert(r.setup_requests == 5);
+    assert(r.reg_requests == 5);
+    assert(r.e.ctx.mm.register_requested);
+    assert(ue_nas_timer_running(&r.e.ctx.mm.timers.t3502));
 
     (void)ue_engine_set_radio(&r.e, false);
     rig_deinit(&r);
-    printf("  temporary reject retried ok\n");
+    printf("  temporary reject retried under T3511, then T3502 ok\n");
 }
 
 /*
@@ -539,9 +589,9 @@ static void test_rig_downlink_handled_on_virtual_time(void)
  * is later than its last tick, or none: the engine never asks to be woken
  * at once with nothing to do, and every wake-up settles within 8 ticks.
  *
- * T3510, started with the RRCSetupComplete, is the only registration
- * deadline: its expiry ends the wait, releases the connection locally and
- * starts the next attempt in the same wake-up. No deadline is left at or
+ * T3510, started with the RRCSetupComplete, ends the wait on its expiry and
+ * releases the connection locally; T3511 starts the next attempt 10 s
+ * later. No deadline is left at or
  * before a tick that changed the state (past_deadline_progressing is 0):
  * every timer fires at its own time, never on the tick after another.
  */
@@ -919,8 +969,9 @@ static void test_core_silent_mode(void)
 /*
  * A silent core: T3510 (15 s, TS 24.501 §10.2) runs from the
  * RRCSetupComplete. On its expiry the UE aborts the registration, releases
- * the connection locally (§5.5.1.2.7 c) and counts the attempt. No retry is
- * left here, so RRC stays idle once the timer has fired.
+ * the connection locally (§5.5.1.2.7 c) and counts the attempt. T3511
+ * (10 s) then holds the next attempt, so RRC stays idle once the timer has
+ * fired.
  */
 static bool wait_core_set(struct engine_rig *r);
 
@@ -933,7 +984,6 @@ static void test_t3510_core_silent(void)
     r.answer_setup = true;
     r.core_silent = true;
     assert(ue_engine_set_radio(&r.e, true) == 0);
-    r.e.ctx.mm.max_retries = 0;
     assert(rig_pump(&r, 3000, core_silent_completed));
     assert(rig_pump(&r, 500, wait_core_set));
     sent_at = r.e.ctx.rrc_setup_complete_ms;
@@ -953,6 +1003,12 @@ static void test_t3510_core_silent(void)
     assert(r.e.ctx.mm.procedure == UE_MM_PROC_IDLE);
     assert(!ue_nas_timer_running(&r.e.ctx.mm.timers.t3510));
     assert(r.setup_completes == 1);
+    assert(r.e.ctx.mm.state == UE_MM_DEREGISTERED);
+    assert(r.e.ctx.mm.substate == UE_MM_SUB_ATTEMPTING_REGISTRATION);
+    /* T3511 from the expiry, which the 100 ms steps may see late. */
+    assert(r.e.ctx.mm.timers.t3511.expires_ms >= sent_at + 15000 + 10000 &&
+           r.e.ctx.mm.timers.t3511.expires_ms <= sent_at + 15000 + 10000 + 100);
+    assert(r.e.ctx.mm.register_requested);
 
     (void)ue_engine_set_radio(&r.e, false);
     rig_deinit(&r);
@@ -1269,21 +1325,20 @@ static void repro_reject_loop_unbounded(void)
 }
 
 /*
- * Repro (registration window outlives the link): the gNB takes the
+ * A lost cell ends the registration window: the gNB takes the
  * RRCSetupComplete and the core never answers, so the UE waits for the
- * core's response. The cell is then lost. RRC drops to idle with the
- * transport, but the wait for the core's response stays set and MM stays
- * REGISTERING: MM is not told of the loss. Only T3510, still running, ends
- * the wait 15 s after the request: the attempt is counted and the next one
- * waits for a cell. The change that ends the wait with the transport
- * inverts the first part.
+ * core's response. The cell is then lost: the Registration Request fails on
+ * the lower layer (TS 24.501 §5.5.1.2.7 e). T3510 stops, the wait ends with
+ * it, the attempt is counted and T3511 (10 s) holds the next one. A minute
+ * later the UE, still without a cell, searches for one, and the search
+ * counts no attempt.
  */
 static bool wait_core_set(struct engine_rig *r)
 {
     return r->e.ctx.waiting_core_response;
 }
 
-static void repro_loss_after_setup_complete_stuck(void)
+static void test_loss_after_setup_complete_resets_window(void)
 {
     static struct engine_rig r;
 
@@ -1301,16 +1356,23 @@ static void repro_loss_after_setup_complete_stuck(void)
                     ran_lost));
     (void)rig_pump(&r, 100, NULL);
     printf("  loss after setup complete: waiting_core_response=%d mm.state=%d "
-           "rrc_state=%d register_requested=%d t3510_running=%d\n",
+           "substate=%d rrc_state=%d register_requested=%d t3510_running=%d "
+           "attempt_counter=%u t3511_running=%d\n",
            (int)r.e.ctx.waiting_core_response, (int)r.e.ctx.mm.state,
-           (int)r.e.ctx.rrc_state, (int)r.e.ctx.mm.register_requested,
-           (int)ue_nas_timer_running(&r.e.ctx.mm.timers.t3510));
+           (int)r.e.ctx.mm.substate, (int)r.e.ctx.rrc_state,
+           (int)r.e.ctx.mm.register_requested,
+           (int)ue_nas_timer_running(&r.e.ctx.mm.timers.t3510),
+           (unsigned)r.e.ctx.mm.attempt_counter,
+           (int)ue_nas_timer_running(&r.e.ctx.mm.timers.t3511));
     assert(ran_lost(&r));
     assert(r.e.ctx.rrc_state == UE_RRC_IDLE);      /* reset with the link */
-    assert(r.e.ctx.waiting_core_response);         /* ... but not this */
-    assert(r.e.ctx.mm.state == UE_MM_REGISTERING);
-    assert(ue_nas_timer_running(&r.e.ctx.mm.timers.t3510));
-    assert(r.e.ctx.mm.attempt_counter == 0);
+    assert(!r.e.ctx.waiting_core_response);        /* ... and so is this */
+    assert(!ue_nas_timer_running(&r.e.ctx.mm.timers.t3510));
+    assert(r.e.ctx.mm.attempt_counter == 1);
+    assert(r.e.ctx.mm.state == UE_MM_DEREGISTERED);
+    assert(r.e.ctx.mm.substate == UE_MM_SUB_ATTEMPTING_REGISTRATION);
+    assert(ue_nas_timer_running(&r.e.ctx.mm.timers.t3511));
+    assert(r.e.ctx.mm.register_requested);
 
     rig_advance(&r, 60000);          /* a minute of virtual time, LOST */
     printf("  a minute later: waiting_core_response=%d mm.state=%d "
@@ -1320,24 +1382,25 @@ static void repro_loss_after_setup_complete_stuck(void)
            (unsigned)r.e.ctx.mm.attempt_counter);
     assert(ran_lost(&r));
     assert(r.e.ctx.rrc_state == UE_RRC_IDLE);
-    assert(!r.e.ctx.waiting_core_response);        /* T3510 ended it */
+    assert(!r.e.ctx.waiting_core_response);
     assert(r.e.ctx.mm.attempt_counter == 1);
     assert(r.e.ctx.mm.state == UE_MM_SEARCHING);   /* next attempt, no cell */
     assert(r.e.ctx.mm.register_requested);
 
     (void)ue_engine_set_radio(&r.e, false);
     rig_deinit(&r);
-    printf("  loss after setup complete stuck (current behaviour) ok\n");
+    printf("  a loss after the setup complete ends the window ok\n");
 }
 
 /*
- * Repro (silent core windows end the registration): the core takes the
+ * Silent core windows do not end the registration: the core takes the
  * RRCSetupComplete and never answers, and the cell is lost and found
- * between windows. The loss costs nothing: a retry is consumed only when
- * T3510 (15 s from the Registration Request) expires, so the retry count is
- * unchanged once the link is back. After three windows MM is DEREGISTERED
- * with nothing requested, for good. The change that keeps registering
- * through a silent core inverts this.
+ * between windows. The first loss comes with the request in flight and
+ * counts an attempt (§5.5.1.2.7 e); the later ones come while T3511 holds
+ * the next attempt, with no request out, and count nothing. Each window
+ * ends on T3510 and counts one. After three windows the UE is still in
+ * DEREGISTERED.ATTEMPTING-REGISTRATION, the registration still requested,
+ * T3511 holding the next attempt.
  */
 static int completes_wanted;
 
@@ -1351,9 +1414,10 @@ static bool wait_core_cleared(struct engine_rig *r)
     return !r->e.ctx.waiting_core_response;
 }
 
-static void repro_three_silent_core_windows_deregister(void)
+static void test_three_silent_core_windows_keep_trying(void)
 {
     static struct engine_rig r;
+    uint8_t before_loss;
 
     rig_init(&r, "208010123456789");
     r.core_silent = true;
@@ -1361,38 +1425,46 @@ static void repro_three_silent_core_windows_deregister(void)
     ue_ran_transport_test_set_hb_timeout(&r.e.ctx.ran, 1500);
     assert(ue_engine_set_radio(&r.e, true) == 0);
     assert(rig_pump(&r, 3000, core_silent_completed));
+    assert(rig_pump(&r, 500, wait_core_set));
 
     for (int i = 1; i <= 3; i++) {
+        before_loss = r.e.ctx.mm.attempt_counter;
         r.answer_hb = false;
         assert(rig_pump(&r, 1500 + r.e.ctx.ran.heartbeat_interval_ms + 2500,
                         ran_lost));
+        (void)rig_pump(&r, 100, NULL);
+        /* Only a loss with the request in flight counts. */
+        assert(r.e.ctx.mm.attempt_counter == before_loss + (i == 1 ? 1 : 0));
+        assert(ue_nas_timer_running(&r.e.ctx.mm.timers.t3511));
         completes_wanted = r.setup_completes + 1;
         r.answer_hb = true;
         assert(rig_pump(&r, 3000, ran_connected));
-        /* The registration goes out again on the new link ... */
+        /* T3511 expires: the registration goes out again on the new link. */
+        rig_advance(&r, 10000);
         assert(rig_pump(&r, 3000, completes_reached));
-        /* ... and the loss cost no retry. */
-        assert(r.e.ctx.mm.retry_count == i - 1);
         assert(r.e.ctx.mm.register_requested);
-        /* ... and the core still says nothing: the window runs out. */
+        /* ... and the core still says nothing: T3510 ends the window. */
         assert(rig_run_until(&r, 20000, 500, wait_core_cleared));
         (void)rig_pump(&r, 100, NULL);
-        printf("  loss/back cycle %d: mm.state=%d requested=%d retry=%d "
-               "setup_requests=%d\n", i, (int)r.e.ctx.mm.state,
-               (int)r.e.ctx.mm.register_requested, r.e.ctx.mm.retry_count,
+        printf("  loss/back cycle %d: mm.state=%d substate=%d requested=%d "
+               "attempt_counter=%u t3511=%d setup_requests=%d\n", i,
+               (int)r.e.ctx.mm.state, (int)r.e.ctx.mm.substate,
+               (int)r.e.ctx.mm.register_requested,
+               (unsigned)r.e.ctx.mm.attempt_counter,
+               (int)ue_nas_timer_running(&r.e.ctx.mm.timers.t3511),
                r.setup_requests);
-        if (i < 3) {
-            assert(r.e.ctx.mm.state != UE_MM_DEREGISTERED);
-            assert(r.e.ctx.mm.register_requested);
-            assert(r.e.ctx.mm.retry_count == i);
-        }
+        assert(r.e.ctx.mm.attempt_counter == i + 1);
+        assert(r.e.ctx.mm.register_requested);
+        assert(r.e.ctx.mm.state == UE_MM_DEREGISTERED);
+        assert(r.e.ctx.mm.substate == UE_MM_SUB_ATTEMPTING_REGISTRATION);
+        assert(ue_nas_timer_running(&r.e.ctx.mm.timers.t3511));
     }
-    assert(r.e.ctx.mm.state == UE_MM_DEREGISTERED);
-    assert(!r.e.ctx.mm.register_requested);
+    assert(r.e.ctx.mm.register_requested);
+    assert(r.e.ctx.mm.substate == UE_MM_SUB_ATTEMPTING_REGISTRATION);
 
     (void)ue_engine_set_radio(&r.e, false);
     rig_deinit(&r);
-    printf("  three silent core windows deregister (current behaviour) ok\n");
+    printf("  three silent core windows keep the registration going ok\n");
 }
 
 /*
@@ -1501,9 +1573,9 @@ static void confirm_5c_5e_retick(void)
  * RRC idle on its own, with no RRCRelease, and keeps the same STI. Its
  * heartbeats keep the gNB's context alive, so the next RRCSetupRequest is
  * discarded: over 30 virtual seconds (real heartbeats alongside) it is
- * discarded and only the first setup ever completes. MM then gives up on its
- * own registration step, so no further request is made. The change that
- * renews the STI when the UE releases locally inverts this.
+ * discarded and only the first setup ever completes: T3511 starts the next
+ * attempt 10 s after T3510, and its RRCSetupRequest is discarded. The change
+ * that renews the STI when the UE releases locally inverts this.
  */
 static void repro_setup_discarded_after_local_release_same_sti(void)
 {
@@ -1678,14 +1750,16 @@ static void repro_reject9_while_registered(void)
     rl = nb_registration_reject(rej, sizeof(rej), 9, -1, -1);
     assert(rl > 0);
     send_protected_settle(&r, &s, rej, (size_t)rl);
+    rig_advance(&r, 10000);              /* T3511: the retry */
     if (rig_wait_ul(&r, before, 1500)) {
         n = rig_unprotect_ul(&r, &s, plain, sizeof(plain));
         id2 = reg_request_identity_type(plain, n);
     }
-    printf("  after Reject #9: mm.state=%d requested=%d retry=%d guti_len=%zu "
-           "(was %zu) reg_ngksi_valid=%d nas_sec.active=%d retry identity "
-           "type %d, uplinks %d\n", (int)r.e.ctx.mm.state,
-           (int)r.e.ctx.mm.register_requested, r.e.ctx.mm.retry_count,
+    printf("  after Reject #9: mm.state=%d requested=%d attempts=%u "
+           "guti_len=%zu (was %zu) reg_ngksi_valid=%d nas_sec.active=%d "
+           "retry identity type %d, uplinks %d\n", (int)r.e.ctx.mm.state,
+           (int)r.e.ctx.mm.register_requested,
+           (unsigned)r.e.ctx.mm.attempt_counter,
            r.e.ctx.guti_len, guti_before, (int)r.e.ctx.reg_ngksi_valid,
            (int)r.e.ctx.nas_sec.active, id2, r.ul_nas - before);
     assert(r.e.ctx.reg_ngksi_valid);           /* ngKSI not deleted */
@@ -1738,6 +1812,61 @@ static void test_update_keeps_sm_active_and_up_bound(void)
     (void)ue_engine_set_radio(&r.e, false);
     rig_deinit(&r);
     printf("  an update keeps SM active and the user plane bound ok\n");
+}
+
+/*
+ * A mobility update, a PDU session bound, and the core says nothing: T3510
+ * expires (TS 24.501 §5.5.1.3.7 c). The update fails, not the
+ * registration: the UE stays REGISTERED, in ATTEMPTING-REGISTRATION-UPDATE
+ * with 5U2 (it keeps no TAI list, so the current TAI is never in one), T3511
+ * holds the next attempt, and the session stays active and bound.
+ */
+static void test_update_failure_keeps_sessions(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint64_t expired_at;
+    int before;
+
+    rig_init(&r, "208010123456789");
+    assert(rig_register(&r, &s));
+    bind_host_session(&r.e);
+    r.e.ctx.sm.state = UE_SM_ACTIVE;
+    ue_context_refresh_snapshot(&r.e.ctx);
+
+    before = r.ul_nas;
+    assert(ue_engine_request_mobility_update(&r.e) == 0);
+    (void)rig_settle(&r);
+    assert(rig_wait_ul(&r, before, 3000));
+    assert(r.e.ctx.waiting_core_response);
+    assert(ue_nas_timer_running(&r.e.ctx.mm.timers.t3510));
+    expired_at = r.e.ctx.mm.timers.t3510.expires_ms;
+
+    assert(rig_run_until(&r, 16000, 500, wait_core_cleared));
+    (void)rig_settle(&r);
+    printf("  update, core silent, T3510 expired: mm=%d substate=%d us=%d "
+           "attempt_counter=%u sm=%d has_session=%d rrc_state=%d t3511=%llu "
+           "snapshot mm=%d sm=%d\n", (int)r.e.ctx.mm.state,
+           (int)r.e.ctx.mm.substate, (int)r.e.ctx.mm.update_status,
+           (unsigned)r.e.ctx.mm.attempt_counter, (int)r.e.ctx.sm.state,
+           (int)r.e.ctx.up.has_session, (int)r.e.ctx.rrc_state,
+           (unsigned long long)r.e.ctx.mm.timers.t3511.expires_ms,
+           (int)r.e.ctx.snapshot.mm_state, (int)r.e.ctx.snapshot.sm_state);
+    assert(r.e.ctx.mm.state == UE_MM_REGISTERED_HOME);
+    assert(r.e.ctx.mm.substate == UE_MM_SUB_ATTEMPTING_REGISTRATION_UPDATE);
+    assert(r.e.ctx.mm.update_status == UE_5U2_NOT_UPDATED);
+    assert(r.e.ctx.mm.attempt_counter == 1);
+    assert(r.e.ctx.mm.register_requested);
+    assert(r.e.ctx.mm.timers.t3511.expires_ms >= expired_at + 10000);
+    assert(r.e.ctx.rrc_state == UE_RRC_IDLE);   /* N1 released locally */
+    assert(r.e.ctx.sm.state == UE_SM_ACTIVE);
+    assert(r.e.ctx.up.has_session);
+    assert(r.e.ctx.snapshot.mm_state == UE_MM_REGISTERED_HOME);
+    assert(r.e.ctx.snapshot.sm_state == UE_SM_ACTIVE);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  an update failure keeps the sessions ok\n");
 }
 
 /*
@@ -1877,14 +2006,15 @@ int main(void)
     test_paging_vector_golden();
     test_paging_vector_two_records_golden();
     repro_reject_loop_unbounded();
-    repro_loss_after_setup_complete_stuck();
-    repro_three_silent_core_windows_deregister();
+    test_loss_after_setup_complete_resets_window();
+    test_three_silent_core_windows_keep_trying();
     test_unanswered_setup_keeps_registering();
     confirm_5c_5e_retick();
     repro_setup_discarded_after_local_release_same_sti();
     repro_release_without_t3582();
     repro_reject9_while_registered();
     test_update_keeps_sm_active_and_up_bound();
+    test_update_failure_keeps_sessions();
     printf("ue_engine_ran_test: all passed\n");
     return 0;
 }

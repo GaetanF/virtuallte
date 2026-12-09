@@ -11,11 +11,27 @@
  *     stopped by the Accept and the Reject; on expiry the procedure is
  *     aborted, the N1 connection released locally (always, though an update
  *     may keep it) and the attempt counted (§5.5.1.2.7 c, §5.5.1.3.7 c).
+ *   - the registration attempt counter (§5.5.1.2.7, §5.5.1.3.7, "for the
+ *     cases c, d, d1 and e"): T3510 expiry, a lower-layer failure after the
+ *     request and a temporary reject each count an attempt. Below 5, T3511
+ *     (10000 ms) holds the next attempt: an initial registration waits in
+ *     DEREGISTERED.ATTEMPTING-REGISTRATION, an update stays REGISTERED
+ *     (NORMAL-SERVICE/5U1 with the TAI in the list and 5U1, else
+ *     ATTEMPTING-REGISTRATION-UPDATE/5U2). At 5, T3502 (720000 ms by
+ *     default) holds it; an initial registration also deletes its 5G-GUTI
+ *     and ngKSI, an update keeps them. A T3502 of zero acts as its expiry.
+ *     T3511 and T3502 expiries restart the registration, T3502's resetting
+ *     the counter; both stop when a request leaves, on radio off and SIM
+ *     removal. The registration is never given up for good.
  */
 #include "../src/ue_engine/ue_mm.h"
 
 #include <assert.h>
 #include <stdio.h>
+#include <string.h>
+
+static const struct ue_mm_env env_cell = { .rrc_connected = true,
+                                           .cell_available = true };
 
 static void test_permanent_reject_keeps_cause(void)
 {
@@ -24,7 +40,8 @@ static void test_permanent_reject_keeps_cause(void)
     ue_mm_init(&mm, true, true);
     ue_mm_request_register(&mm);
     ue_mm_transition_to_registering(&mm);
-    ue_mm_on_registration_reject(&mm, 3);
+    ue_mm_on_registration_sent(&mm, 1000);
+    (void)ue_mm_on_registration_reject(&mm, 3, 2000, &env_cell);
 
     printf("  after reject #3: state=%d last_cause=%d class=%d code=%u\n",
            (int)mm.state, (int)mm.last_cause, (int)mm.last_reject_class,
@@ -40,18 +57,18 @@ static void test_permanent_reject_keeps_cause(void)
 }
 
 /*
- * Each cause, with no retry left (a temporary one would otherwise start the
- * next attempt, which clears the code, in the same call).
+ * Each cause: a temporary one counts an attempt and the next one waits for
+ * T3511, so nothing clears the code in the same call.
  */
 static void test_raw_cause_kept(uint8_t cause, enum ue_reject_class cls)
 {
     struct ue_mm_ctx mm;
 
     ue_mm_init(&mm, true, true);
-    mm.max_retries = 0;
     ue_mm_request_register(&mm);
     ue_mm_transition_to_registering(&mm);
-    ue_mm_on_registration_reject(&mm, cause);
+    ue_mm_on_registration_sent(&mm, 1000);
+    (void)ue_mm_on_registration_reject(&mm, cause, 2000, &env_cell);
 
     printf("  reject #%u: state=%d class=%d code=%u\n", (unsigned)cause,
            (int)mm.state, (int)mm.last_reject_class,
@@ -73,14 +90,15 @@ static void test_no_cell_no_deadline(void)
     ue_mm_request_register(&mm);
     for (size_t i = 0; i < sizeof(ticks) / sizeof(ticks[0]); i++) {
         assert(ue_mm_tick(&mm, ticks[i], &env) == UE_MM_ACT_NONE);
-        printf("  t=%llu: state=%d step=%d requested=%d retries=%d "
+        printf("  t=%llu: state=%d step=%d requested=%d attempts=%u "
                "deadline=%llu\n", (unsigned long long)ticks[i],
                (int)mm.state, (int)mm.proc_step, (int)mm.register_requested,
-               mm.retry_count, (unsigned long long)ue_mm_next_deadline(&mm));
+               (unsigned)mm.attempt_counter,
+               (unsigned long long)ue_mm_next_deadline(&mm));
         assert(mm.state == UE_MM_SEARCHING);
         assert(mm.proc_step == UE_MM_STEP_WAIT_CELL_SELECTION);
         assert(mm.register_requested);
-        assert(mm.retry_count == 0);
+        assert(mm.attempt_counter == 0);
         assert(ue_mm_next_deadline(&mm) == UINT64_MAX);
     }
     printf("  no cell: searching with no deadline ok\n");
@@ -228,13 +246,12 @@ static void test_t3510_stopped_on_reject(void)
     struct ue_mm_ctx mm;
 
     mm_registration_sent(&mm, 1000);
-    ue_mm_on_registration_reject(&mm, 22);
-    assert(mm.register_requested);          /* a retry is left */
+    (void)ue_mm_on_registration_reject(&mm, 22, 2000, &env_cell);
+    assert(mm.register_requested);          /* still to register */
     assert(!ue_nas_timer_running(&mm.timers.t3510));
 
     mm_registration_sent(&mm, 1000);
-    mm.max_retries = 0;
-    ue_mm_on_registration_reject(&mm, 3);
+    (void)ue_mm_on_registration_reject(&mm, 3, 2000, &env_cell);
     assert(mm.state == UE_MM_DEREGISTERED);
     assert(!ue_nas_timer_running(&mm.timers.t3510));
     printf("  T3510 stopped on reject ok\n");
@@ -257,8 +274,8 @@ static void test_t3510_not_expired_before_deadline(void)
 
 /*
  * §5.5.1.2.7 c: on T3510 expiry the procedure is aborted, the N1 signalling
- * connection is released locally and the attempt is counted. No retry is
- * left here, so the procedure stays idle.
+ * connection is released locally and the attempt is counted. The procedure
+ * stays idle: the only deadline left is T3511, 10000 ms after the expiry.
  */
 static void test_t3510_expiry_aborts_with_local_release(void)
 {
@@ -268,7 +285,6 @@ static void test_t3510_expiry_aborts_with_local_release(void)
     unsigned actions;
 
     mm_registration_sent(&mm, 1000);
-    mm.max_retries = 0;
     actions = ue_mm_tick(&mm, 16000, &env);
     printf("  T3510 expiry: actions=0x%x procedure=%d attempt_counter=%u "
            "state=%d\n", actions, (int)mm.procedure,
@@ -277,12 +293,16 @@ static void test_t3510_expiry_aborts_with_local_release(void)
     assert(mm.procedure == UE_MM_PROC_IDLE);
     assert(mm.attempt_counter == 1);
     assert(!ue_nas_timer_running(&mm.timers.t3510));
-    assert(ue_mm_next_deadline(&mm) == UINT64_MAX);
+    assert(ue_mm_next_deadline(&mm) == 16000 + 10000);   /* T3511 only */
     printf("  T3510 expiry aborts with a local release ok\n");
 }
 
-/* With a retry left, the expiry starts the next attempt at once. */
-static void test_t3510_expiry_retries(void)
+/*
+ * T3511 (§5.5.1.2.7, Table 10.2.1): after a T3510 expiry, nothing happens
+ * before T3511's 10000 ms; at its expiry the registration, still required,
+ * restarts and waits for a cell.
+ */
+static void test_t3511_expiry_restarts_registration(void)
 {
     const struct ue_mm_env env = { .rrc_connected = true,
                                    .cell_available = true };
@@ -292,23 +312,45 @@ static void test_t3510_expiry_retries(void)
     mm_registration_sent(&mm, 1000);
     actions = ue_mm_tick(&mm, 16000, &env);
     assert(actions & UE_MM_ACT_LOCAL_RELEASE_N1);
+    assert(!(actions & UE_MM_ACT_START_REGISTRATION));
     assert(mm.attempt_counter == 1);
-    assert(mm.retry_count == 1);
     assert(mm.register_requested);
-    assert(mm.state == UE_MM_SEARCHING);
-    assert(mm.proc_step == UE_MM_STEP_WAIT_CELL_SELECTION);
     assert(!ue_nas_timer_running(&mm.timers.t3510));
-    printf("  T3510 expiry with a retry left starts the next attempt ok\n");
+    assert(mm.timers.t3511.expires_ms == 26000);
+
+    assert(ue_mm_tick(&mm, 25999, &env) == UE_MM_ACT_NONE);
+    assert(mm.state == UE_MM_DEREGISTERED);
+    assert(mm.procedure == UE_MM_PROC_IDLE);
+
+    actions = ue_mm_tick(&mm, 26000, &env);
+    printf("  T3511 expiry: actions=0x%x state=%d procedure=%d step=%d "
+           "attempt_counter=%u\n", actions, (int)mm.state, (int)mm.procedure,
+           (int)mm.proc_step, (unsigned)mm.attempt_counter);
+    assert(actions & UE_MM_ACT_START_REGISTRATION);
+    assert(mm.state == UE_MM_SEARCHING);
+    assert(mm.procedure == UE_MM_PROC_REGISTRATION);
+    assert(mm.proc_step == UE_MM_STEP_WAIT_CELL_SELECTION);
+    assert(mm.register_requested);
+    assert(mm.attempt_counter == 1);
+    assert(!ue_nas_timer_running(&mm.timers.t3511));
+    assert(ue_mm_next_deadline(&mm) == UINT64_MAX);
+    printf("  T3511 expiry restarts the registration ok\n");
 }
 
-/* A registered UE with a mobility update in flight. */
-static void mm_update_sent(struct ue_mm_ctx *mm, uint64_t now_ms)
+/* A registered UE whose mobility update has started (no request yet). */
+static void mm_update_started(struct ue_mm_ctx *mm)
 {
     ue_mm_init(mm, true, true);
     ue_mm_request_register(mm);
     ue_mm_transition_to_registering(mm);
     ue_mm_on_registration_accept(mm);
     ue_mm_request_mobility_update(mm);
+}
+
+/* A registered UE with a mobility update in flight. */
+static void mm_update_sent(struct ue_mm_ctx *mm, uint64_t now_ms)
+{
+    mm_update_started(mm);
     ue_mm_transition_to_registering(mm);
     ue_mm_on_registration_sent(mm, now_ms);
 }
@@ -336,6 +378,525 @@ static void test_t3510_expiry_releases_n1_even_for_mobility_with_up(void)
     assert(!ue_nas_timer_running(&mm.timers.t3510));
     printf("  T3510 expiry releases N1 even for a mobility update with the "
            "user plane up ok\n");
+}
+
+/*
+ * The attempt in progress sends its request at *now and T3510 expires
+ * 15000 ms later: *now moves to the expiry, and the expiry's actions are
+ * returned.
+ */
+static unsigned mm_attempt_times_out(struct ue_mm_ctx *mm, uint64_t *now,
+                                     const struct ue_mm_env *env)
+{
+    ue_mm_transition_to_registering(mm);
+    ue_mm_on_registration_sent(mm, *now);
+    *now += 15000;
+    return ue_mm_tick(mm, *now, env);
+}
+
+/* T3511 or T3502, whichever runs, expires at *now: the next attempt. */
+static unsigned mm_next_attempt(struct ue_mm_ctx *mm, uint64_t *now,
+                                const struct ue_mm_env *env)
+{
+    if (ue_nas_timer_running(&mm->timers.t3511))
+        *now = mm->timers.t3511.expires_ms;
+    else
+        *now = mm->timers.t3502.expires_ms;
+    return ue_mm_tick(mm, *now, env);
+}
+
+/*
+ * n failed attempts, each one after the previous one's T3511: the actions of
+ * the last failure.
+ */
+static unsigned mm_fail_n(struct ue_mm_ctx *mm, uint64_t *now,
+                          const struct ue_mm_env *env, int n)
+{
+    unsigned actions = 0;
+
+    for (int i = 1; i <= n; i++) {
+        if (i > 1)
+            assert(mm_next_attempt(mm, now, env) &
+                   UE_MM_ACT_START_REGISTRATION);
+        actions = mm_attempt_times_out(mm, now, env);
+        assert(mm->attempt_counter == i);
+    }
+    return actions;
+}
+
+/*
+ * §5.5.1.3.7, counter below 5 (24501.txt:9189-9190): an update triggered by
+ * a lower-layer failure (§5.5.1.3.2 f), the TAI in the list and 5U1: the UE
+ * stays REGISTERED.NORMAL-SERVICE with 5U1 and starts T3511.
+ */
+static void test_update_fail_below5_keeps_normal_5u1(void)
+{
+    const struct ue_mm_env env = { .rrc_connected = true,
+                                   .cell_available = true,
+                                   .tai_in_list = true };
+    struct ue_mm_ctx mm;
+    uint64_t now = 1000;
+    unsigned actions;
+
+    mm_update_started(&mm);
+    mm.pending_reg_trigger = UE_MM_REG_TRIGGER_LL_FAILURE;
+    assert(mm.update_status == UE_5U1_UPDATED);
+    actions = mm_attempt_times_out(&mm, &now, &env);
+    printf("  update (f) fails once: state=%d substate=%d us=%d t3511=%llu "
+           "attempt_counter=%u\n", (int)mm.state, (int)mm.substate,
+           (int)mm.update_status,
+           (unsigned long long)mm.timers.t3511.expires_ms,
+           (unsigned)mm.attempt_counter);
+    assert(actions & UE_MM_ACT_LOCAL_RELEASE_N1);
+    assert(mm.state == UE_MM_REGISTERED_HOME);
+    assert(mm.substate == UE_MM_SUB_NORMAL_SERVICE);
+    assert(mm.update_status == UE_5U1_UPDATED);
+    assert(mm.timers.t3511.expires_ms == now + 10000);
+    assert(!ue_nas_timer_running(&mm.timers.t3502));
+    assert(mm.attempt_counter == 1);
+    assert(mm.procedure == UE_MM_PROC_IDLE);
+    assert(mm.register_requested);
+    printf("  update failure below 5 keeps NORMAL-SERVICE and 5U1 ok\n");
+}
+
+/*
+ * §5.5.1.3.7, counter below 5 (24501.txt:9188): an update triggered by case
+ * c of §5.5.1.3.2 goes to ATTEMPTING-REGISTRATION-UPDATE with 5U2, even with
+ * the TAI in the list and 5U1.
+ */
+static void test_update_fail_trigger_c_attempting(void)
+{
+    const struct ue_mm_env env = { .rrc_connected = true,
+                                   .cell_available = true,
+                                   .tai_in_list = true };
+    struct ue_mm_ctx mm;
+    uint64_t now = 1000;
+
+    mm_update_started(&mm);
+    mm.pending_reg_trigger = UE_MM_REG_TRIGGER_CONFIG_UPDATE;
+    (void)mm_attempt_times_out(&mm, &now, &env);
+    assert(mm.state == UE_MM_REGISTERED_HOME);
+    assert(mm.substate == UE_MM_SUB_ATTEMPTING_REGISTRATION_UPDATE);
+    assert(mm.update_status == UE_5U2_NOT_UPDATED);
+    assert(mm.timers.t3511.expires_ms == now + 10000);
+    printf("  update (c) failure: ATTEMPTING-REGISTRATION-UPDATE, 5U2 ok\n");
+}
+
+/* The same with the current TAI not in the list (the UE keeps no TAI list
+ * yet, so this is what an update failure always gives). */
+static void test_update_fail_tai_not_in_list_attempting(void)
+{
+    struct ue_mm_ctx mm;
+    uint64_t now = 1000;
+
+    mm_update_started(&mm);
+    (void)mm_attempt_times_out(&mm, &now, &env_cell);
+    assert(mm.state == UE_MM_REGISTERED_HOME);
+    assert(mm.substate == UE_MM_SUB_ATTEMPTING_REGISTRATION_UPDATE);
+    assert(mm.update_status == UE_5U2_NOT_UPDATED);
+    assert(mm.timers.t3511.expires_ms == now + 10000);
+    assert(mm.register_requested);
+    printf("  update failure, TAI not in the list: ATTEMPTING-REGISTRATION-"
+           "UPDATE ok\n");
+}
+
+/*
+ * §5.5.1.3.7, counter equal to 5 (24501.txt:9197-9200): the fifth T3510
+ * expiry starts T3502 with its default 720000 ms (Table 10.2.1) instead of
+ * T3511, 5U2, REGISTERED.ATTEMPTING-REGISTRATION-UPDATE.
+ */
+static void test_fifth_failure_t3502_default_720000(void)
+{
+    struct ue_mm_ctx mm;
+    uint64_t now = 1000;
+
+    mm_update_started(&mm);
+    for (int i = 1; i <= 4; i++) {
+        (void)mm_attempt_times_out(&mm, &now, &env_cell);
+        assert(mm.attempt_counter == i);
+        assert(mm.timers.t3511.expires_ms == now + 10000);
+        assert(!ue_nas_timer_running(&mm.timers.t3502));
+        assert(mm_next_attempt(&mm, &now, &env_cell) &
+               UE_MM_ACT_START_REGISTRATION);
+        assert(mm.attempt_counter == i);   /* the restart counts nothing */
+    }
+    (void)mm_attempt_times_out(&mm, &now, &env_cell);
+    printf("  fifth failure: attempt_counter=%u t3502=%llu (now %llu) "
+           "t3511_running=%d substate=%d us=%d\n",
+           (unsigned)mm.attempt_counter,
+           (unsigned long long)mm.timers.t3502.expires_ms,
+           (unsigned long long)now,
+           (int)ue_nas_timer_running(&mm.timers.t3511), (int)mm.substate,
+           (int)mm.update_status);
+    assert(mm.attempt_counter == 5);
+    assert(mm.timers.t3502.expires_ms == now + 720000);
+    assert(!ue_nas_timer_running(&mm.timers.t3511));
+    assert(mm.state == UE_MM_REGISTERED_HOME);
+    assert(mm.substate == UE_MM_SUB_ATTEMPTING_REGISTRATION_UPDATE);
+    assert(mm.update_status == UE_5U2_NOT_UPDATED);
+    assert(mm.register_requested);
+    assert(ue_mm_next_deadline(&mm) == now + 720000);
+    printf("  the fifth failure starts T3502 at 720000 ms ok\n");
+}
+
+/*
+ * §5.5.1.2.7, counter below 5 (24501.txt:7785): an initial registration
+ * that fails once waits in DEREGISTERED.ATTEMPTING-REGISTRATION under T3511.
+ */
+static void test_initial_fail_attempting_registration(void)
+{
+    struct ue_mm_ctx mm;
+    uint64_t now;
+    unsigned actions;
+
+    mm_registration_sent(&mm, 1000);
+    now = 16000;
+    actions = ue_mm_tick(&mm, now, &env_cell);
+    printf("  initial failure: state=%d substate=%d t3511=%llu actions=0x%x\n",
+           (int)mm.state, (int)mm.substate,
+           (unsigned long long)mm.timers.t3511.expires_ms, actions);
+    assert(mm.state == UE_MM_DEREGISTERED);
+    assert(mm.substate == UE_MM_SUB_ATTEMPTING_REGISTRATION);
+    assert(mm.timers.t3511.expires_ms == now + 10000);
+    assert(!ue_nas_timer_running(&mm.timers.t3502));
+    assert(mm.update_status == UE_5U2_NOT_UPDATED);
+    assert(mm.attempt_counter == 1);
+    assert(mm.register_requested);
+    assert(!(actions & UE_MM_ACT_DELETE_NAS_IDENTITY));
+    printf("  initial failure: DEREGISTERED.ATTEMPTING-REGISTRATION ok\n");
+}
+
+/*
+ * §5.5.1.2.7, counter equal to 5 (24501.txt:7787): the fifth failed initial
+ * registration starts T3502, sets 5U2 and deletes the 5G-GUTI and ngKSI
+ * (UE_MM_ACT_DELETE_NAS_IDENTITY, which the engine applies to what it
+ * holds: the GUTI, the ngKSI, and with them the TAI list once one is kept;
+ * none is yet), staying DEREGISTERED.ATTEMPTING-REGISTRATION.
+ */
+static void test_initial_fifth_failure_deletes_guti_and_tai(void)
+{
+    struct ue_mm_ctx mm;
+    uint64_t now = 1000;
+    unsigned actions;
+
+    ue_mm_init(&mm, true, true);
+    snprintf(mm.last_assigned_guti, sizeof(mm.last_assigned_guti),
+             "%s", "f202f810010040000001");
+    ue_mm_request_register(&mm);
+    actions = mm_fail_n(&mm, &now, &env_cell, 4);
+    assert(!(actions & UE_MM_ACT_DELETE_NAS_IDENTITY));
+    assert(mm.last_assigned_guti[0] != '\0');
+    assert(mm_next_attempt(&mm, &now, &env_cell) &
+           UE_MM_ACT_START_REGISTRATION);
+    actions = mm_attempt_times_out(&mm, &now, &env_cell);
+    printf("  fifth initial failure: actions=0x%x guti='%s' us=%d t3502=%llu "
+           "state=%d substate=%d\n", actions, mm.last_assigned_guti,
+           (int)mm.update_status,
+           (unsigned long long)mm.timers.t3502.expires_ms, (int)mm.state,
+           (int)mm.substate);
+    assert(actions & UE_MM_ACT_DELETE_NAS_IDENTITY);
+    assert(mm.last_assigned_guti[0] == '\0');
+    assert(mm.update_status == UE_5U2_NOT_UPDATED);
+    assert(mm.timers.t3502.expires_ms == now + 720000);
+    assert(!ue_nas_timer_running(&mm.timers.t3511));
+    assert(mm.state == UE_MM_DEREGISTERED);
+    assert(mm.substate == UE_MM_SUB_ATTEMPTING_REGISTRATION);
+    assert(mm.attempt_counter == 5);
+    assert(mm.register_requested);
+    printf("  the fifth initial failure deletes the 5G-GUTI ok\n");
+}
+
+/* §5.5.1.3.7, counter equal to 5: an update keeps its 5G-GUTI. */
+static void test_update_fifth_failure_keeps_guti(void)
+{
+    struct ue_mm_ctx mm;
+    uint64_t now = 1000;
+    unsigned actions = 0;
+
+    mm_update_started(&mm);
+    snprintf(mm.last_assigned_guti, sizeof(mm.last_assigned_guti),
+             "%s", "f202f810010040000001");
+    for (int i = 1; i <= 5; i++) {
+        if (i > 1)
+            assert(mm_next_attempt(&mm, &now, &env_cell) &
+                   UE_MM_ACT_START_REGISTRATION);
+        actions = mm_attempt_times_out(&mm, &now, &env_cell);
+        assert(!(actions & UE_MM_ACT_DELETE_NAS_IDENTITY));
+    }
+    assert(mm.attempt_counter == 5);
+    assert(strcmp(mm.last_assigned_guti, "f202f810010040000001") == 0);
+    assert(mm.state == UE_MM_REGISTERED_HOME);
+    assert(mm.substate == UE_MM_SUB_ATTEMPTING_REGISTRATION_UPDATE);
+    assert(ue_nas_timer_running(&mm.timers.t3502));
+    printf("  the fifth update failure keeps the 5G-GUTI ok\n");
+}
+
+/*
+ * §5.5.1.2.7 (24501.txt:7788): "if the value of T3502 is zero, the UE shall
+ * perform the actions defined for the expiry of the timer T3502": the
+ * counter is reset and the registration restarts at once.
+ */
+static void test_t3502_zero_acts_as_expiry(void)
+{
+    struct ue_mm_ctx mm;
+    uint64_t now = 1000;
+    unsigned actions;
+
+    ue_mm_init(&mm, true, true);
+    mm.timers.t3502_value_ms = 0;
+    ue_mm_request_register(&mm);
+    actions = mm_fail_n(&mm, &now, &env_cell, 4);
+    assert(mm_next_attempt(&mm, &now, &env_cell) &
+           UE_MM_ACT_START_REGISTRATION);
+    actions = mm_attempt_times_out(&mm, &now, &env_cell);
+    printf("  T3502 zero, fifth failure: actions=0x%x attempt_counter=%u "
+           "t3502_running=%d state=%d procedure=%d\n", actions,
+           (unsigned)mm.attempt_counter,
+           (int)ue_nas_timer_running(&mm.timers.t3502), (int)mm.state,
+           (int)mm.procedure);
+    assert(actions & UE_MM_ACT_START_REGISTRATION);
+    assert(actions & UE_MM_ACT_DELETE_NAS_IDENTITY);
+    assert(mm.attempt_counter == 0);
+    assert(!ue_nas_timer_running(&mm.timers.t3502));
+    assert(!ue_nas_timer_running(&mm.timers.t3511));
+    assert(mm.state == UE_MM_SEARCHING);
+    assert(mm.procedure == UE_MM_PROC_REGISTRATION);
+    assert(mm.proc_step == UE_MM_STEP_WAIT_CELL_SELECTION);
+    assert(mm.register_requested);
+    printf("  a T3502 of zero acts as its expiry ok\n");
+}
+
+/*
+ * T3502 expiry (§5.5.1.2.2, 24501.txt:6687-6689; Table 10.2.1): in an
+ * ATTEMPTING substate the counter is reset, and the registration restarts:
+ * here an update, which stays in REGISTERED.
+ */
+static void test_t3502_expiry_resets_counter_and_restarts(void)
+{
+    struct ue_mm_ctx mm;
+    uint64_t now = 1000, t3502_at;
+    unsigned actions;
+
+    mm_update_started(&mm);
+    (void)mm_fail_n(&mm, &now, &env_cell, 5);
+    t3502_at = mm.timers.t3502.expires_ms;
+    assert(t3502_at == now + 720000);
+    assert(ue_mm_tick(&mm, t3502_at - 1, &env_cell) == UE_MM_ACT_NONE);
+    assert(mm.attempt_counter == 5);
+    actions = ue_mm_tick(&mm, t3502_at, &env_cell);
+    printf("  T3502 expiry: actions=0x%x attempt_counter=%u state=%d "
+           "procedure=%d step=%d\n", actions, (unsigned)mm.attempt_counter,
+           (int)mm.state, (int)mm.procedure, (int)mm.proc_step);
+    assert(actions & UE_MM_ACT_START_REGISTRATION);
+    assert(mm.attempt_counter == 0);
+    assert(!ue_nas_timer_running(&mm.timers.t3502));
+    assert(mm.state == UE_MM_REGISTERED_HOME);
+    assert(ue_mm_update_in_progress(&mm));
+    assert(mm.proc_step == UE_MM_STEP_WAIT_CELL_SELECTION);
+    assert(mm.pending_reg_type == UE_MM_REG_MOBILITY_UPDATE);
+    printf("  T3502 expiry resets the counter and restarts ok\n");
+}
+
+/*
+ * The host asks for the registration again while T3511 runs: the new
+ * procedure starts at once, and when T3511 expires before its request has
+ * left, T3511 just stops: no second procedure is started over it.
+ */
+static void test_t3511_expiry_with_procedure_running_no_restart(void)
+{
+    struct ue_mm_ctx mm;
+    uint32_t attempt_id;
+
+    mm_registration_sent(&mm, 1000);
+    (void)ue_mm_tick(&mm, 16000, &env_cell);
+    assert(mm.timers.t3511.expires_ms == 26000);
+    ue_mm_request_register(&mm);
+    assert(mm.state == UE_MM_SEARCHING);
+    attempt_id = mm.registration_attempt_id;
+    assert(!(ue_mm_tick(&mm, 26000, &env_cell) &
+             UE_MM_ACT_START_REGISTRATION));
+    assert(!ue_nas_timer_running(&mm.timers.t3511));
+    assert(mm.registration_attempt_id == attempt_id);
+    assert(mm.state == UE_MM_SEARCHING);
+    assert(mm.proc_step == UE_MM_STEP_WAIT_CELL_SELECTION);
+    assert(ue_mm_next_deadline(&mm) == UINT64_MAX);
+    printf("  T3511 expiry with a procedure running starts no other ok\n");
+}
+
+/* Table 10.2.1: T3511 and T3502 stop when a Registration Request is sent. */
+static void test_retry_timers_stopped_on_registration_sent(void)
+{
+    struct ue_mm_ctx mm;
+    uint64_t now = 1000;
+
+    mm_registration_sent(&mm, now);
+    (void)ue_mm_tick(&mm, now + 15000, &env_cell);
+    assert(ue_nas_timer_running(&mm.timers.t3511));
+    ue_mm_request_register(&mm);           /* the host asks again */
+    ue_mm_transition_to_registering(&mm);
+    ue_mm_on_registration_sent(&mm, now + 16000);
+    assert(!ue_nas_timer_running(&mm.timers.t3511));
+
+    now = 1000;
+    ue_mm_init(&mm, true, true);
+    ue_mm_request_register(&mm);
+    (void)mm_fail_n(&mm, &now, &env_cell, 5);
+    assert(ue_nas_timer_running(&mm.timers.t3502));
+    ue_mm_request_register(&mm);
+    ue_mm_transition_to_registering(&mm);
+    ue_mm_on_registration_sent(&mm, now + 1000);
+    assert(!ue_nas_timer_running(&mm.timers.t3502));
+    assert(!ue_nas_timer_running(&mm.timers.t3511));
+    printf("  T3511 and T3502 stop when a request is sent ok\n");
+}
+
+/* Radio off and SIM removal end the registration: T3511 and T3502 stop. */
+static void test_retry_timers_stopped_on_radio_off_and_sim_removal(void)
+{
+    struct ue_mm_ctx mm;
+    uint64_t now = 1000;
+
+    mm_registration_sent(&mm, now);
+    (void)ue_mm_tick(&mm, now + 15000, &env_cell);
+    assert(ue_nas_timer_running(&mm.timers.t3511));
+    ue_mm_on_radio(&mm, false);
+    assert(!ue_nas_timer_running(&mm.timers.t3511));
+    assert(ue_mm_next_deadline(&mm) == UINT64_MAX);
+
+    ue_mm_init(&mm, true, true);
+    ue_mm_request_register(&mm);
+    (void)mm_fail_n(&mm, &now, &env_cell, 5);
+    assert(ue_nas_timer_running(&mm.timers.t3502));
+    ue_mm_on_sim(&mm, false);
+    assert(!ue_nas_timer_running(&mm.timers.t3502));
+    assert(ue_mm_next_deadline(&mm) == UINT64_MAX);
+    printf("  T3511 and T3502 stop on radio off and SIM removal ok\n");
+}
+
+/*
+ * Twenty failed attempts, the T3511 and T3502 expiries in between: the
+ * registration is never given up. After every failure it is still
+ * requested and a timer holds the next attempt; every fifth failure starts
+ * T3502, whose expiry resets the counter.
+ */
+static void test_never_final_deregistered(void)
+{
+    struct ue_mm_ctx mm;
+    uint64_t now = 1000;
+    int t3502_starts = 0;
+
+    ue_mm_init(&mm, true, true);
+    ue_mm_request_register(&mm);
+    for (int i = 1; i <= 20; i++) {
+        if (i > 1)
+            assert(mm_next_attempt(&mm, &now, &env_cell) &
+                   UE_MM_ACT_START_REGISTRATION);
+        assert(mm.register_requested);
+        (void)mm_attempt_times_out(&mm, &now, &env_cell);
+        assert(mm.register_requested);
+        assert(mm.state == UE_MM_DEREGISTERED);
+        assert(mm.substate == UE_MM_SUB_ATTEMPTING_REGISTRATION);
+        assert(mm.attempt_counter == (uint8_t)((i - 1) % 5 + 1));
+        assert(ue_nas_timer_running(&mm.timers.t3511) !=
+               ue_nas_timer_running(&mm.timers.t3502));
+        if (ue_nas_timer_running(&mm.timers.t3502))
+            t3502_starts++;
+    }
+    printf("  20 failures: register_requested=%d attempt_counter=%u "
+           "T3502 started %d times\n", (int)mm.register_requested,
+           (unsigned)mm.attempt_counter, t3502_starts);
+    assert(t3502_starts == 4);
+    printf("  never a final deregistration ok\n");
+}
+
+/*
+ * §5.5.1.2.7 e: a lower-layer failure before the Accept or Reject, once the
+ * request has left (T3510 running), aborts the procedure and counts the
+ * attempt; T3511 holds the next one.
+ */
+static void test_lower_layer_failure_counts_attempt(void)
+{
+    struct ue_mm_ctx mm;
+    unsigned actions;
+
+    mm_registration_sent(&mm, 1000);
+    actions = ue_mm_on_lower_layer_failure(&mm, 3000, &env_cell);
+    printf("  lower-layer failure after the request: actions=0x%x "
+           "attempt_counter=%u state=%d substate=%d t3511=%llu\n", actions,
+           (unsigned)mm.attempt_counter, (int)mm.state, (int)mm.substate,
+           (unsigned long long)mm.timers.t3511.expires_ms);
+    assert(mm.attempt_counter == 1);
+    assert(!ue_nas_timer_running(&mm.timers.t3510));
+    assert(mm.timers.t3511.expires_ms == 3000 + 10000);
+    assert(mm.state == UE_MM_DEREGISTERED);
+    assert(mm.substate == UE_MM_SUB_ATTEMPTING_REGISTRATION);
+    assert(mm.procedure == UE_MM_PROC_IDLE);
+    assert(mm.register_requested);
+
+    /* An update keeps REGISTERED. */
+    mm_update_sent(&mm, 1000);
+    (void)ue_mm_on_lower_layer_failure(&mm, 3000, &env_cell);
+    assert(mm.attempt_counter == 1);
+    assert(mm.state == UE_MM_REGISTERED_HOME);
+    assert(mm.substate == UE_MM_SUB_ATTEMPTING_REGISTRATION_UPDATE);
+    assert(mm.timers.t3511.expires_ms == 3000 + 10000);
+    printf("  a lower-layer failure after the request counts an attempt ok\n");
+}
+
+/*
+ * No request has left (searching for a cell, or REGISTERING before the RRC
+ * connection exists): a lower-layer failure counts nothing and changes
+ * nothing.
+ */
+static void test_lower_layer_failure_before_request_not_counted(void)
+{
+    struct ue_mm_ctx mm;
+
+    ue_mm_init(&mm, true, true);
+    ue_mm_request_register(&mm);
+    assert(ue_mm_on_lower_layer_failure(&mm, 3000, &env_cell) ==
+           UE_MM_ACT_NONE);
+    assert(mm.attempt_counter == 0);
+    assert(mm.state == UE_MM_SEARCHING);
+    assert(mm.procedure == UE_MM_PROC_REGISTRATION);
+
+    ue_mm_transition_to_registering(&mm);  /* cell found, no request yet */
+    assert(ue_mm_on_lower_layer_failure(&mm, 3000, &env_cell) ==
+           UE_MM_ACT_NONE);
+    assert(mm.attempt_counter == 0);
+    assert(mm.state == UE_MM_REGISTERING);
+    assert(ue_mm_next_deadline(&mm) == UINT64_MAX);
+    printf("  a lower-layer failure before the request counts nothing ok\n");
+}
+
+/*
+ * §5.5.1.2.7 d: a reject with a cause not handled as such (here #22 with no
+ * T3346, and #111) counts an attempt and T3511 holds the next one; an
+ * update keeps REGISTERED.
+ */
+static void test_temporary_reject_counts_attempt(void)
+{
+    struct ue_mm_ctx mm;
+
+    mm_registration_sent(&mm, 1000);
+    (void)ue_mm_on_registration_reject(&mm, 22, 2000, &env_cell);
+    assert(mm.attempt_counter == 1);
+    assert(mm.state == UE_MM_DEREGISTERED);
+    assert(mm.substate == UE_MM_SUB_ATTEMPTING_REGISTRATION);
+    assert(mm.timers.t3511.expires_ms == 2000 + 10000);
+    assert(mm.last_cause == UE_MM_CAUSE_REGISTRATION_REJECTED);
+    assert(mm.last_reject_cause_code == 22);
+    assert(mm.register_requested);
+
+    mm_update_sent(&mm, 1000);
+    (void)ue_mm_on_registration_reject(&mm, 111, 2000, &env_cell);
+    assert(mm.attempt_counter == 1);
+    assert(mm.state == UE_MM_REGISTERED_HOME);
+    assert(mm.substate == UE_MM_SUB_ATTEMPTING_REGISTRATION_UPDATE);
+    assert(mm.update_status == UE_5U2_NOT_UPDATED);
+    assert(mm.timers.t3511.expires_ms == 2000 + 10000);
+    assert(mm.register_requested);
+    printf("  a temporary reject counts an attempt ok\n");
 }
 
 /* The accept resets the attempt counter (§5.5.1.2.4, §5.5.1.3.4). */
@@ -376,9 +937,25 @@ int main(void)
     test_t3510_stopped_on_reject();
     test_t3510_not_expired_before_deadline();
     test_t3510_expiry_aborts_with_local_release();
-    test_t3510_expiry_retries();
+    test_t3511_expiry_restarts_registration();
     test_t3510_expiry_releases_n1_even_for_mobility_with_up();
     test_accept_resets_attempt_counter();
+    test_update_fail_below5_keeps_normal_5u1();
+    test_update_fail_trigger_c_attempting();
+    test_update_fail_tai_not_in_list_attempting();
+    test_fifth_failure_t3502_default_720000();
+    test_initial_fail_attempting_registration();
+    test_initial_fifth_failure_deletes_guti_and_tai();
+    test_update_fifth_failure_keeps_guti();
+    test_t3502_zero_acts_as_expiry();
+    test_t3502_expiry_resets_counter_and_restarts();
+    test_t3511_expiry_with_procedure_running_no_restart();
+    test_retry_timers_stopped_on_registration_sent();
+    test_retry_timers_stopped_on_radio_off_and_sim_removal();
+    test_never_final_deregistered();
+    test_lower_layer_failure_counts_attempt();
+    test_lower_layer_failure_before_request_not_counted();
+    test_temporary_reject_counts_attempt();
     printf("ue_mm_test: all passed\n");
     return 0;
 }

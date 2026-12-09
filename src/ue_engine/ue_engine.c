@@ -257,15 +257,6 @@ static void engine_local_release_n1(struct ue_context *ctx)
     LOG_INF(RRC, "N1 signalling connection released locally");
 }
 
-/* The actions 5GMM asked for (ue_mm_tick). */
-static void engine_apply_mm_actions(struct ue_context *ctx, unsigned actions,
-                                    uint64_t now_ms)
-{
-    (void)now_ms;
-    if (actions & UE_MM_ACT_LOCAL_RELEASE_N1)
-        engine_local_release_n1(ctx);
-}
-
 static void engine_clear_nas_identity_context(struct ue_context *ctx)
 {
     memset(&ctx->nas_sec, 0, sizeof(ctx->nas_sec));
@@ -287,6 +278,28 @@ static void engine_clear_nas_identity_context(struct ue_context *ctx)
     ctx->reg_ngksi_valid = false;
     ctx->t3512_seconds = 0;
     ctx->mm.last_assigned_guti[0] = '\0';
+}
+
+/*
+ * The actions 5GMM asked for (ue_mm_tick, ue_mm_on_*), in this order: the
+ * N1 connection released, the NAS identity deleted, then the registration
+ * restarted, which MM has already set up and the next steps carry out.
+ */
+static void engine_apply_mm_actions(struct ue_context *ctx, unsigned actions,
+                                    uint64_t now_ms)
+{
+    (void)now_ms;
+    if (actions & UE_MM_ACT_LOCAL_RELEASE_N1)
+        engine_local_release_n1(ctx);
+    if (actions & UE_MM_ACT_DELETE_NAS_IDENTITY) {
+        /* The 5G-GUTI and ngKSI go, and with the ngKSI the security
+         * context it named: the next request carries the SUCI. */
+        engine_clear_nas_identity_context(ctx);
+        LOG_INF(MM, "5G-GUTI and ngKSI deleted");
+    }
+    if (actions & UE_MM_ACT_START_REGISTRATION)
+        LOG_INF(MM, "registration restarted (attempt counter %u)",
+                (unsigned)ctx->mm.attempt_counter);
 }
 
 static void engine_clear_sm_runtime(struct ue_context *ctx)
@@ -345,7 +358,8 @@ static void engine_forget_network_context(struct ue_context *ctx)
 }
 
 static void engine_process_nas_event(struct ue_context *ctx,
-                                     const struct ue_nas_event *event);
+                                     const struct ue_nas_event *event,
+                                     uint64_t now_ms);
 
 static int verify_smc_new_context_mac(struct ue_context *ctx,
                                       const struct ue_nas_security_ctx *base_ctx,
@@ -471,7 +485,8 @@ static int verify_smc_new_context_mac(struct ue_context *ctx,
 }
 
 static int decode_and_process_nas(struct ue_context *ctx,
-                                  uint8_t *nas_pdu, size_t nas_len)
+                                  uint8_t *nas_pdu, size_t nas_len,
+                                  uint64_t now_ms)
 {
     struct ue_nas_event event;
     const uint8_t *plain = nas_pdu;
@@ -556,7 +571,7 @@ static int decode_and_process_nas(struct ue_context *ctx,
     LOG_TRC(NAS, "NAS PDU decoded, security %s", ctx->nas_sec.active ? "active" : "inactive");
     LOG_DBG(NAS, "NAS event decoded: type=%d epd=0x%02x msg=0x%02x len=%zu",
             event.type, event.raw_epd, event.raw_msg_type, plain_len);
-    engine_process_nas_event(ctx, &event);
+    engine_process_nas_event(ctx, &event, now_ms);
     return 0;
 }
 
@@ -571,7 +586,8 @@ static int decode_and_process_nas(struct ue_context *ctx,
  *   - src/ue/nas/sm/release.cpp   : receiveReleaseCommand
  */
 static void engine_process_nas_event(struct ue_context *ctx,
-                                     const struct ue_nas_event *event)
+                                     const struct ue_nas_event *event,
+                                     uint64_t now_ms)
 {
     enum ue_mm_state mm_before;
     enum ue_sm_state sm_before;
@@ -631,9 +647,14 @@ static void engine_process_nas_event(struct ue_context *ctx,
          * Real registration rejected by the network: MM gets the raw 5GMM
          * cause, classifies it and keeps it.
          */
+        struct ue_mm_env mm_env = engine_mm_env(ctx);
+        unsigned actions;
+
         LOG_WRN(MM, "Registration Reject cause=%u", event->mm_cause);
         ctx->waiting_core_response = false;
-        ue_mm_on_registration_reject(&ctx->mm, event->mm_cause);
+        actions = ue_mm_on_registration_reject(&ctx->mm, event->mm_cause,
+                                               now_ms, &mm_env);
+        engine_apply_mm_actions(ctx, actions, now_ms);
         break;
     }
 
@@ -1260,7 +1281,7 @@ static void engine_dispatch_dl_dcch(struct ue_context *ctx,
         LOG_DBG(NAS, "DLInformationTransfer%s: NAS PDU %d bytes",
                 fallback ? " fallback" : "", rrc_msg->nas_len);
         decode_and_process_nas(ctx, (uint8_t *)rrc_msg->nas_pdu,
-                               rrc_msg->nas_len);
+                               rrc_msg->nas_len, now_ms);
     } else if (rrc_msg->type == UE_RRC_SETUP) {
         engine_handle_rrc_setup(ctx, rrc_msg, now_ms);
     } else if (rrc_msg->type == UE_RRC_RELEASE) {
@@ -1516,7 +1537,7 @@ static int engine_real_tick(struct ue_context *ctx, uint64_t now_ms)
                     LOG_DBG(RRC, "DL PDU ch=%u %d bytes: all decoders failed, trying raw NAS",
                             rrc_channel, nas_len);
                 }
-                decode_and_process_nas(ctx, nas_buf, (size_t)nas_len);
+                decode_and_process_nas(ctx, nas_buf, (size_t)nas_len, now_ms);
             }
         }
     }
@@ -1546,14 +1567,16 @@ static int engine_real_tick(struct ue_context *ctx, uint64_t now_ms)
     }
 
     /*
-     * 5b. RRC connection setup: when MM wants to register and we have
-     * a cell but no RRC connection, initiate RRC setup.
-     * The MM state machine will submit a Registration Request via
-     * the network adapter, but we need the RRC pipe first.
+     * 5b. RRC connection setup: when MM runs a registration procedure and
+     * we have a cell but no RRC connection, initiate RRC setup; the
+     * Registration Request rides the RRCSetupComplete. While T3511 or
+     * T3502 holds the next attempt no procedure runs, and nothing is set
+     * up, though the registration is still requested.
      */
     if (ctx->rrc_state == UE_RRC_IDLE &&
         ue_ran_transport_is_connected(&ctx->ran) &&
-        ctx->mm.register_requested) {
+        ctx->mm.register_requested &&
+        ctx->mm.procedure == UE_MM_PROC_REGISTRATION) {
         LOG_INF(RRC, "initiating RRC setup (register_requested, transport connected)");
         engine_initiate_rrc_setup(ctx, now_ms);
     }
@@ -1608,10 +1631,20 @@ static int engine_real_tick(struct ue_context *ctx, uint64_t now_ms)
         ctx->no_dl_warned = true;
     }
 
-    /* 5d. Reset RRC state when transport is lost */
-    if (!ue_ran_transport_is_connected(&ctx->ran) &&
-        ctx->rrc_state != UE_RRC_IDLE) {
-        ctx->rrc_state = UE_RRC_IDLE;
+    /*
+     * 5d. The transport is lost: RRC is idle. A Registration Request still
+     * unanswered fails on the lower layer (TS 24.501 §5.5.1.2.7 e,
+     * §5.5.1.3.7 e): its wait ends and the attempt counts. With no request
+     * out (searching, or a setup not answered yet) nothing is counted.
+     */
+    if (!ue_ran_transport_is_connected(&ctx->ran)) {
+        struct ue_mm_env mm_env = engine_mm_env(ctx);
+        unsigned actions = ue_mm_on_lower_layer_failure(&ctx->mm, now_ms,
+                                                        &mm_env);
+
+        if (ctx->rrc_state != UE_RRC_IDLE || ctx->waiting_core_response)
+            engine_reset_rrc_tracking(ctx);
+        engine_apply_mm_actions(ctx, actions, now_ms);
     }
 
     /* 6. Tick user plane: process downlink data, state transitions */

@@ -8,13 +8,14 @@
 #include "../common/log.h"
 
 enum {
-    UE_MM_DEFAULT_MAX_RETRIES = 2,
+    UE_MM_ATTEMPTS_MAX = 5,   /* TS 24.501 §5.5.1.2.7, §5.5.1.3.7 */
 };
 
 static void mm_enter_deregistered(struct ue_mm_ctx *mm,
                                   enum ue_mm_last_cause cause,
                                   bool clear_request);
-static void mm_retry_registration_attempt(struct ue_mm_ctx *mm);
+static unsigned mm_registration_failed(struct ue_mm_ctx *mm, uint64_t now_ms,
+                                       const struct ue_mm_env *env);
 
 static void mm_start_registration_procedure(struct ue_mm_ctx *mm);
 
@@ -69,8 +70,15 @@ static enum ue_reject_class mm_reject_class_from_cause(uint8_t gmm_cause)
     }
 }
 
-static void mm_handle_reject_by_procedure(struct ue_mm_ctx *mm,
-                                          uint8_t gmm_cause)
+/*
+ * A temporary cause is the abnormal case d of §5.5.1.2.7 / §5.5.1.3.7: the
+ * attempt counter decides what follows. A permanent one ends the
+ * registration.
+ */
+static unsigned mm_handle_reject_by_procedure(struct ue_mm_ctx *mm,
+                                              uint8_t gmm_cause,
+                                              uint64_t now_ms,
+                                              const struct ue_mm_env *env)
 {
     enum ue_reject_class reject_class = mm_reject_class_from_cause(gmm_cause);
 
@@ -80,15 +88,16 @@ static void mm_handle_reject_by_procedure(struct ue_mm_ctx *mm,
     if (mm->procedure != UE_MM_PROC_REGISTRATION ||
         mm->proc_step != UE_MM_STEP_WAIT_REGISTRATION_RESPONSE) {
         mm_enter_deregistered(mm, UE_MM_CAUSE_REGISTRATION_REJECTED, true);
-        return;
+        return UE_MM_ACT_NONE;
     }
 
-    if (reject_class == UE_REJECT_TEMPORARY && mm->retry_count < mm->max_retries) {
-        mm_retry_registration_attempt(mm);
-        return;
+    if (reject_class == UE_REJECT_TEMPORARY) {
+        mm->last_cause = UE_MM_CAUSE_REGISTRATION_REJECTED;
+        return mm_registration_failed(mm, now_ms, env);
     }
 
     mm_enter_deregistered(mm, UE_MM_CAUSE_REGISTRATION_REJECTED, true);
+    return UE_MM_ACT_NONE;
 }
 
 static int mm_build_registration_request(struct ue_mm_ctx *mm,
@@ -141,7 +150,9 @@ static void mm_handle_registration_submit_result(struct ue_mm_ctx *mm,
     mm->last_reject_class = result->reject_class;
     mm->last_reject_cause_code = result->reject_cause;
 
-    mm_handle_reject_by_procedure(mm, (uint8_t)result->reject_cause);
+    /* Nothing was sent: no attempt to count, the registration ends. */
+    (void)mm_handle_reject_by_procedure(mm, (uint8_t)result->reject_cause,
+                                        0, NULL);
 }
 
 static void mm_enter_deregistered(struct ue_mm_ctx *mm,
@@ -154,12 +165,12 @@ static void mm_enter_deregistered(struct ue_mm_ctx *mm,
     mm->procedure = UE_MM_PROC_IDLE;
     mm->proc_step = UE_MM_STEP_NONE;
     mm->last_cause = cause;
-    if (clear_request) {
+    if (clear_request)
         mm->register_requested = false;
-        mm->retry_count = 0;
-    }
     /* last_reject_cause_code is kept: the next attempt clears it. */
     ue_nas_timer_stop(&mm->timers.t3510);
+    ue_nas_timer_stop(&mm->timers.t3511);
+    ue_nas_timer_stop(&mm->timers.t3502);
 }
 
 static void mm_start_registration_procedure(struct ue_mm_ctx *mm)
@@ -197,48 +208,140 @@ static void mm_set_pending_periodic_update(struct ue_mm_ctx *mm)
     mm->pending_reg_trigger = UE_MM_REG_TRIGGER_PERIODIC_UPDATE;
 }
 
-/* The next attempt waits for a cell, with no deadline (see ue_mm_tick). */
-static void mm_retry_registration_attempt(struct ue_mm_ctx *mm)
+static unsigned mm_restart_if_required(struct ue_mm_ctx *mm);
+
+/*
+ * T3502 expiry, or a T3502 of zero (§5.5.1.2.7, §5.5.1.3.7): in an
+ * ATTEMPTING substate the attempt counter is reset (§5.5.1.2.2), and the
+ * registration restarts if still required.
+ */
+static unsigned mm_on_t3502_expiry(struct ue_mm_ctx *mm)
 {
+    ue_nas_timer_stop(&mm->timers.t3502);
+    if (mm->substate == UE_MM_SUB_ATTEMPTING_REGISTRATION ||
+        mm->substate == UE_MM_SUB_ATTEMPTING_REGISTRATION_UPDATE)
+        mm->attempt_counter = 0;
+    return mm_restart_if_required(mm);
+}
+
+/*
+ * The registration attempt counter (§5.5.1.2.7 and §5.5.1.3.7, "for the
+ * cases c, d, d1 and e"), once the procedure is aborted: T3510 stops, the
+ * counter grows to at most 5. Below 5, T3511 holds the next attempt; at 5,
+ * T3502 does. Neither ends the registration: it stays requested.
+ *
+ * An initial registration waits in DEREGISTERED.ATTEMPTING-REGISTRATION; at
+ * 5 it also sets 5U2 and deletes the 5G-GUTI and ngKSI (and the TAI list
+ * and last visited TAI the engine holds with them).
+ *
+ * An update stays REGISTERED: below 5, NORMAL-SERVICE keeping 5U1 when the
+ * current TAI is in the list, the update status is 5U1 and the trigger is
+ * not case c of §5.5.1.3.2 (no other of c, g, n, v is raised here); else
+ * ATTEMPTING-REGISTRATION-UPDATE with 5U2. At 5, ATTEMPTING-REGISTRATION-
+ * UPDATE with 5U2; the 5G-GUTI and TAI list are kept.
+ */
+static unsigned mm_registration_failed(struct ue_mm_ctx *mm, uint64_t now_ms,
+                                       const struct ue_mm_env *env)
+{
+    bool update = mm->pending_reg_type != UE_MM_REG_INITIAL;
+    unsigned actions = UE_MM_ACT_NONE;
+
     ue_nas_timer_stop(&mm->timers.t3510);
-    mm->retry_count++;
-    mm->registration_attempt_id++;
-    mm->state = UE_MM_SEARCHING;
-    mm->procedure = UE_MM_PROC_REGISTRATION;
-    mm->proc_step = UE_MM_STEP_WAIT_CELL_SELECTION;
-    mm->last_cause = UE_MM_CAUSE_REGISTRATION_RETRY;
-    mm->last_reject_class = UE_REJECT_TEMPORARY;
-    mm->last_reject_cause_code = UE_MM_REG_REJECT_NONE;
+    mm->procedure = UE_MM_PROC_IDLE;
+    mm->proc_step = UE_MM_STEP_NONE;
+    if (mm->attempt_counter < UE_MM_ATTEMPTS_MAX)
+        mm->attempt_counter++;
+
+    if (!update) {
+        mm->state = UE_MM_DEREGISTERED;
+        mm->substate = UE_MM_SUB_ATTEMPTING_REGISTRATION;
+    } else if (mm->attempt_counter < UE_MM_ATTEMPTS_MAX && env &&
+               env->tai_in_list && mm->update_status == UE_5U1_UPDATED &&
+               mm->pending_reg_trigger != UE_MM_REG_TRIGGER_CONFIG_UPDATE) {
+        mm->substate = UE_MM_SUB_NORMAL_SERVICE;
+    } else {
+        mm->substate = UE_MM_SUB_ATTEMPTING_REGISTRATION_UPDATE;
+        mm->update_status = UE_5U2_NOT_UPDATED;
+    }
+
+    if (mm->attempt_counter < UE_MM_ATTEMPTS_MAX) {
+        ue_nas_timer_start(&mm->timers.t3511, now_ms, UE_MM_T3511_MS);
+        LOG_WRN(MM, "registration attempt %u failed: next attempt in %u ms "
+                "(T3511)", (unsigned)mm->attempt_counter,
+                (unsigned)UE_MM_T3511_MS);
+        return actions;
+    }
+
+    mm->update_status = UE_5U2_NOT_UPDATED;
+    if (!update) {
+        mm->last_assigned_guti[0] = '\0';
+        actions |= UE_MM_ACT_DELETE_NAS_IDENTITY;
+    }
+    ue_nas_timer_stop(&mm->timers.t3511);
+    LOG_WRN(MM, "registration attempt %u failed: next attempt in %llu ms "
+            "(T3502)", (unsigned)mm->attempt_counter,
+            (unsigned long long)mm->timers.t3502_value_ms);
+    if (mm->timers.t3502_value_ms == 0)
+        return actions | mm_on_t3502_expiry(mm);
+    ue_nas_timer_start(&mm->timers.t3502, now_ms, mm->timers.t3502_value_ms);
+    return actions;
+}
+
+/*
+ * T3511 or T3502 expired: the registration restarts "if still required"
+ * (Table 10.2.1), unless a procedure already runs.
+ */
+static unsigned mm_restart_if_required(struct ue_mm_ctx *mm)
+{
+    if (!mm->register_requested || mm->procedure != UE_MM_PROC_IDLE)
+        return UE_MM_ACT_NONE;
+    if (mm->state != UE_MM_DEREGISTERED && mm->state != UE_MM_REGISTERED_HOME)
+        return UE_MM_ACT_NONE;
+    mm_start_registration_procedure(mm);
+    return UE_MM_ACT_START_REGISTRATION;
 }
 
 /*
  * T3510 expiry (TS 24.501 §5.5.1.2.7 c, §5.5.1.3.7 c): the procedure is
- * aborted and the attempt counted. A retry left starts the next attempt at
- * once; with none left, 5GMM is DEREGISTERED.
+ * aborted and the attempt counted.
  */
-static unsigned mm_on_t3510_expiry(struct ue_mm_ctx *mm)
+static unsigned mm_on_t3510_expiry(struct ue_mm_ctx *mm, uint64_t now_ms,
+                                   const struct ue_mm_env *env)
 {
     ue_nas_timer_stop(&mm->timers.t3510);
-    mm->procedure = UE_MM_PROC_IDLE;
-    mm->proc_step = UE_MM_STEP_NONE;
-    if (mm->attempt_counter < UINT8_MAX)
-        mm->attempt_counter++;
-    LOG_WRN(MM, "T3510 expired: registration aborted attempt_counter=%u, "
-            "N1 released locally", (unsigned)mm->attempt_counter);
-
-    if (mm->retry_count < mm->max_retries)
-        mm_retry_registration_attempt(mm);
-    else {
-        mm_enter_deregistered(mm, UE_MM_CAUSE_REGISTRATION_TIMEOUT, true);
-        mm->last_reject_class = UE_REJECT_TEMPORARY;
-    }
+    LOG_WRN(MM, "T3510 expired: registration aborted, N1 released locally");
+    mm->last_cause = UE_MM_CAUSE_REGISTRATION_TIMEOUT;
+    mm->last_reject_class = UE_REJECT_TEMPORARY;
     /* §5.5.1.3.7 c: keeping N1 is only a "may"; it is always released. */
-    return UE_MM_ACT_LOCAL_RELEASE_N1;
+    return UE_MM_ACT_LOCAL_RELEASE_N1 | mm_registration_failed(mm, now_ms, env);
+}
+
+/* A Registration Request has left and is not answered yet. */
+static bool mm_request_in_flight(const struct ue_mm_ctx *mm)
+{
+    return ue_mm_registration_active(mm) && mm->register_requested &&
+           mm->proc_step == UE_MM_STEP_WAIT_REGISTRATION_RESPONSE &&
+           ue_nas_timer_running(&mm->timers.t3510);
+}
+
+unsigned ue_mm_on_lower_layer_failure(struct ue_mm_ctx *mm, uint64_t now_ms,
+                                      const struct ue_mm_env *env)
+{
+    /* Searching for a cell, or a cell found but nothing sent yet: no
+     * attempt was made, none is counted. */
+    if (!mm_request_in_flight(mm))
+        return UE_MM_ACT_NONE;
+    LOG_WRN(MM, "lower layer failure before the registration response");
+    mm->last_cause = UE_MM_CAUSE_REGISTRATION_TIMEOUT;
+    mm->last_reject_class = UE_REJECT_TEMPORARY;
+    return mm_registration_failed(mm, now_ms, env);
 }
 
 void ue_mm_on_registration_sent(struct ue_mm_ctx *mm, uint64_t now_ms)
 {
     ue_nas_timer_start(&mm->timers.t3510, now_ms, UE_MM_T3510_MS);
+    ue_nas_timer_stop(&mm->timers.t3511);
+    ue_nas_timer_stop(&mm->timers.t3502);
 }
 
 uint64_t ue_mm_next_deadline(const struct ue_mm_ctx *mm)
@@ -273,8 +376,6 @@ void ue_mm_init(struct ue_mm_ctx *mm, bool radio_on, bool sim_present)
     mm->pending_reg_type = UE_MM_REG_INITIAL;
     mm->pending_reg_trigger = UE_MM_REG_TRIGGER_EXPLICIT_REQUEST;
     mm->last_assigned_guti[0] = '\0';
-    mm->retry_count = 0;
-    mm->max_retries = UE_MM_DEFAULT_MAX_RETRIES;
     mm->attempt_counter = 0;
     memset(&mm->timers, 0, sizeof(mm->timers));
     mm->timers.t3502_value_ms = UE_MM_T3502_DEFAULT_MS;
@@ -307,8 +408,9 @@ void ue_mm_on_radio(struct ue_mm_ctx *mm, bool on)
         mm->last_reject_class = UE_REJECT_TEMPORARY;
         mm->last_reject_cause_code = UE_MM_REG_REJECT_NONE;
         mm->register_requested = false;
-        mm->retry_count = 0;
         ue_nas_timer_stop(&mm->timers.t3510);
+        ue_nas_timer_stop(&mm->timers.t3511);
+        ue_nas_timer_stop(&mm->timers.t3502);
         return;
     }
 
@@ -332,8 +434,9 @@ void ue_mm_on_sim(struct ue_mm_ctx *mm, bool sim_ready)
         mm->last_reject_class = UE_REJECT_TEMPORARY;
         mm->last_reject_cause_code = UE_MM_REG_REJECT_NONE;
         mm->register_requested = false;
-        mm->retry_count = 0;
         ue_nas_timer_stop(&mm->timers.t3510);
+        ue_nas_timer_stop(&mm->timers.t3511);
+        ue_nas_timer_stop(&mm->timers.t3502);
         return;
     }
 
@@ -363,7 +466,6 @@ void ue_mm_set_profile(struct ue_mm_ctx *mm,
 void ue_mm_request_register(struct ue_mm_ctx *mm)
 {
     mm->register_requested = true;
-    mm->retry_count = 0;
     mm_set_pending_initial_registration(mm);
     mm_invoke_pending_registration(mm);
 }
@@ -371,7 +473,6 @@ void ue_mm_request_register(struct ue_mm_ctx *mm)
 void ue_mm_request_mobility_update(struct ue_mm_ctx *mm)
 {
     mm->register_requested = true;
-    mm->retry_count = 0;
     mm_set_pending_mobility_update(mm);
     mm_invoke_pending_registration(mm);
 }
@@ -379,7 +480,6 @@ void ue_mm_request_mobility_update(struct ue_mm_ctx *mm)
 void ue_mm_request_periodic_update(struct ue_mm_ctx *mm)
 {
     mm->register_requested = true;
-    mm->retry_count = 0;
     mm_set_pending_periodic_update(mm);
     mm_invoke_pending_registration(mm);
 }
@@ -441,54 +541,63 @@ void ue_mm_on_registration_accept(struct ue_mm_ctx *mm)
         mm->last_reject_class = UE_REJECT_TEMPORARY;
         mm->last_reject_cause_code = UE_MM_REG_REJECT_NONE;
         mm->register_requested = false;
-        mm->retry_count = 0;
         mm->attempt_counter = 0;
     }
 }
 
-void ue_mm_on_registration_reject(struct ue_mm_ctx *mm, uint8_t gmm_cause)
+unsigned ue_mm_on_registration_reject(struct ue_mm_ctx *mm, uint8_t gmm_cause,
+                                      uint64_t now_ms,
+                                      const struct ue_mm_env *env)
 {
     ue_nas_timer_stop(&mm->timers.t3510);
     if (ue_mm_registration_active(mm) &&
-        mm->register_requested) {
-        mm_handle_reject_by_procedure(mm, gmm_cause);
-    }
+        mm->register_requested)
+        return mm_handle_reject_by_procedure(mm, gmm_cause, now_ms, env);
+    return UE_MM_ACT_NONE;
 }
 
 unsigned ue_mm_tick(struct ue_mm_ctx *mm, uint64_t now_ms,
                     const struct ue_mm_env *env)
 {
-    (void)env;   /* no expiry handled here depends on it */
+    unsigned actions = UE_MM_ACT_NONE;
 
     /* T3510 supervises a Registration Request that has left. */
     if (ue_nas_timer_expired(&mm->timers.t3510, now_ms)) {
         if (ue_mm_registration_active(mm) && mm->register_requested &&
             mm->proc_step == UE_MM_STEP_WAIT_REGISTRATION_RESPONSE)
-            return mm_on_t3510_expiry(mm);
+            actions |= mm_on_t3510_expiry(mm, now_ms, env);
         ue_nas_timer_stop(&mm->timers.t3510);   /* nothing left to supervise */
     }
 
+    /* T3511 and T3502 hold the next attempt. */
+    if (ue_nas_timer_expired(&mm->timers.t3511, now_ms)) {
+        ue_nas_timer_stop(&mm->timers.t3511);
+        actions |= mm_restart_if_required(mm);
+    }
+    if (ue_nas_timer_expired(&mm->timers.t3502, now_ms))
+        actions |= mm_on_t3502_expiry(mm);
+
     /*
      * SEARCHING / WAIT_CELL_SELECTION: no suitable cell (R0: transport not
-     * CONNECTED). Searching has no deadline and consumes no retry: the
+     * CONNECTED). Searching has no deadline and counts no attempt: the
      * engine moves MM to REGISTERING (step 5) once the transport, which
      * wakes it on its state change, has a cell.
      */
     if ((mm->state == UE_MM_SEARCHING || ue_mm_update_in_progress(mm)) &&
         mm->register_requested &&
         mm->proc_step == UE_MM_STEP_WAIT_CELL_SELECTION)
-        return UE_MM_ACT_NONE;
+        return actions;
 
     /* Waiting for the answer: only T3510 ends the wait. */
     if (ue_mm_registration_active(mm) &&
         mm->register_requested &&
         mm->proc_step == UE_MM_STEP_WAIT_REGISTRATION_RESPONSE)
-        return UE_MM_ACT_NONE;
+        return actions;
 
     if (mm->state != UE_MM_REGISTERING && mm->state != UE_MM_SEARCHING &&
         !ue_mm_update_in_progress(mm)) {
         mm->procedure = UE_MM_PROC_IDLE;
         mm->proc_step = UE_MM_STEP_NONE;
     }
-    return UE_MM_ACT_NONE;
+    return actions;
 }

@@ -12,6 +12,7 @@
  * the defaults used until the network provides its own. */
 enum {
     UE_MM_T3510_MS = 15000,
+    UE_MM_T3511_MS = 10000,
     UE_MM_T3502_DEFAULT_MS = 720000,     /* 12 min */
     UE_MM_T3512_DEFAULT_MS = 3240000,    /* 54 min */
 };
@@ -51,10 +52,9 @@ struct ue_mm_ctx {
     enum ue_reject_class last_reject_class;
     uint32_t last_reject_cause_code;
     bool register_requested;
-    uint8_t retry_count;
-    uint8_t max_retries;
-    /* Registration attempt counter (TS 24.501 §5.5.1.2.7, §5.5.1.3.7):
-     * counts failed attempts; reset on power-on, SIM and accept. */
+    /* Registration attempt counter (TS 24.501 §5.5.1.2.2, §5.5.1.2.7,
+     * §5.5.1.3.7): failed attempts, at most 5; reset on power-on, SIM,
+     * accept and T3502 expiry. */
     uint8_t attempt_counter;
     uint32_t registration_attempt_id;
     char last_assigned_guti[32];
@@ -81,8 +81,17 @@ void ue_mm_transition_to_registering(struct ue_mm_ctx *mm);
 void ue_mm_on_registration_sent(struct ue_mm_ctx *mm, uint64_t now_ms);
 void ue_mm_on_registration_accept(struct ue_mm_ctx *mm);
 /* gmm_cause: the raw 5GMM cause octet (TS 24.501 §9.11.3.2), kept in
- * last_reject_cause_code until the next attempt. */
-void ue_mm_on_registration_reject(struct ue_mm_ctx *mm, uint8_t gmm_cause);
+ * last_reject_cause_code until the next attempt. A temporary cause counts
+ * an attempt (§5.5.1.2.7 d, §5.5.1.3.7 d). Returns the ue_mm_action bits
+ * the engine executes; env may be NULL. */
+unsigned ue_mm_on_registration_reject(struct ue_mm_ctx *mm, uint8_t gmm_cause,
+                                      uint64_t now_ms,
+                                      const struct ue_mm_env *env);
+/* The lower layers failed (the cell is lost) before the Accept or Reject
+ * (§5.5.1.2.7 e, §5.5.1.3.7 e): counted only once the Registration Request
+ * has left. Returns the ue_mm_action bits; env may be NULL. */
+unsigned ue_mm_on_lower_layer_failure(struct ue_mm_ctx *mm, uint64_t now_ms,
+                                      const struct ue_mm_env *env);
 /* A registration update (mobility, periodic) is running while 5GMM stays
  * REGISTERED. */
 bool ue_mm_update_in_progress(const struct ue_mm_ctx *mm);
