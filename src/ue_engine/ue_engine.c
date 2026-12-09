@@ -318,6 +318,7 @@ static void engine_reset_rrc_tracking(struct ue_context *ctx)
     ctx->waiting_core_response = false;
     ctx->no_dl_warned = false;
     ctx->n1_connected = false;
+    ctx->n1_secure_exchange = false;
     ctx->rrc_setup_unanswered = false;
 }
 
@@ -341,10 +342,26 @@ static void engine_enter_rrc_idle(struct ue_context *ctx, uint64_t now_ms)
  * state: a registration still wanted (a retry after a reject) gets a fresh
  * RRC setup at step 5b; a registered UE stays registered, in 5GMM-IDLE.
  */
+static void engine_apply_mm_actions(struct ue_context *ctx, unsigned actions,
+                                    uint64_t now_ms);
+
 static void engine_handle_rrc_release(struct ue_context *ctx, uint64_t now_ms)
 {
+    unsigned actions = UE_MM_ACT_NONE;
+
+    /* A request whose answer was discarded (§5.3.20.2 #62) waits for this
+     * release: "release of the NAS signalling connection received from
+     * lower layers before the REGISTRATION ACCEPT or REGISTRATION REJECT
+     * message is received" (§5.5.1.2.7 e, §5.5.1.3.7 e) counts the
+     * attempt. */
+    if (ctx->mm.answer_discarded) {
+        struct ue_mm_env mm_env = engine_mm_env(ctx);
+
+        actions = ue_mm_on_lower_layer_failure(&ctx->mm, now_ms, &mm_env);
+    }
     engine_enter_rrc_idle(ctx, now_ms);
     LOG_INF(RRC, "RRCRelease received");
+    engine_apply_mm_actions(ctx, actions, now_ms);
 }
 
 /* The N1 signalling connection is released locally: RRC is idle, with no
@@ -468,19 +485,22 @@ static void engine_sync_forbidden_plmn(struct ue_context *ctx)
 }
 
 /*
- * What a protected Registration Reject stores in the forbidden lists
- * (§5.5.1.2.5, §5.5.1.3.5, as ue_mm_cause_lookup says). The forbidden
- * PLMN is the serving one. The current tracking area is not known to the
- * UE (the cell's SIB1 is not decoded, and the RLS cell info carries no
- * TAC), so a cause that forbids it stores nothing for it.
+ * What a Registration Reject stores in the forbidden lists (§5.5.1.2.5,
+ * §5.5.1.3.5, §5.3.20.2, as ue_mm_cause_lookup says for the reject as it
+ * arrived). The forbidden PLMN is the serving one. The current tracking
+ * area is not known to the UE (the cell's SIB1 is not decoded, and the RLS
+ * cell info carries no TAC), so a cause that forbids it stores nothing for
+ * it, flagged for a reject not integrity protected or not.
  */
 static void engine_store_forbidden(struct ue_context *ctx, uint8_t cause,
-                                   enum ue_mm_reject_ctx rc)
+                                   enum ue_mm_reject_ctx rc,
+                                   bool integrity_protected)
 {
     struct ue_mm_cause_actions a;
     uint8_t plmn[3];
 
-    if (ue_mm_cause_lookup(cause, rc, &a) != 0 || a.abnormal)
+    if (ue_mm_cause_lookup(cause, rc, integrity_protected, &a) != 0 ||
+        a.abnormal)
         return;
     if (a.forbid_plmn && engine_serving_plmn_bytes(ctx, plmn)) {
         ue_forbidden_add_plmn(&ctx->forbidden, plmn);
@@ -489,8 +509,27 @@ static void engine_store_forbidden(struct ue_context *ctx, uint8_t cause,
                 ctx->serving_plmn.mcc, ctx->serving_plmn.mnc);
     }
     if (a.forbid_ta_roaming || a.forbid_ta_regional)
-        LOG_WRN(MM, "cause #%u forbids the current tracking area, whose TAC "
-                "is unknown: not stored", (unsigned)cause);
+        LOG_WRN(MM, "cause #%u forbids the current tracking area%s, whose TAC "
+                "is unknown: not stored", (unsigned)cause,
+                a.ta_nonint ? " (non-integrity protected reject)" : "");
+}
+
+/*
+ * Once secure exchange of NAS messages is established on the N1
+ * connection, "If any NAS signalling message is received as not integrity
+ * protected even though the secure exchange of NAS messages has been
+ * established by the network, then the NAS shall discard this message"
+ * (24501.txt:1111). True when the message is discarded.
+ */
+static bool engine_plain_message_discarded(const struct ue_context *ctx,
+                                           bool integrity_ok,
+                                           const char *what)
+{
+    if (integrity_ok || !ctx->n1_secure_exchange)
+        return false;
+    LOG_WRN(NAS, "%s not integrity protected after secure exchange was "
+            "established: discarded", what);
+    return true;
 }
 
 static void engine_clear_sm_runtime(struct ue_context *ctx)
@@ -776,6 +815,10 @@ static int decode_and_process_nas(struct ue_context *ctx,
     if (ue_nas_decode_event(plain, plain_len, &event) < 0)
         return -1;
 
+    /* A message verified with the current 5G NAS security context: secure
+     * exchange is established on this connection (24501.txt:1025). */
+    if (integrity_ok && ctx->n1_connected)
+        ctx->n1_secure_exchange = true;
     LOG_TRC(NAS, "NAS PDU decoded, security %s", ctx->nas_sec.active ? "active" : "inactive");
     LOG_DBG(NAS, "NAS event decoded: type=%d epd=0x%02x msg=0x%02x len=%zu",
             event.type, event.raw_epd, event.raw_msg_type, plain_len);
@@ -918,21 +961,39 @@ static void engine_process_nas_event(struct ue_context *ctx,
         LOG_WRN(MM, "Registration Reject cause=%u%s", event->mm_cause,
                 integrity_ok ? " (integrity protected)" : "");
         /* Discarded, it is not the answer: the request still waits for
-         * one under T3510. */
+         * one under T3510. A plain Reject once secure exchange is
+         * established never reaches MM; before, MM handles it as
+         * §5.3.20.2 says. */
+        if (engine_plain_message_discarded(ctx, integrity_ok,
+                                           "Registration Reject"))
+            break;
         if (ue_mm_reject_discarded(event->mm_cause, integrity_ok)) {
             LOG_WRN(MM, "Registration Reject cause=%u not integrity "
                     "protected: discarded", event->mm_cause);
             break;
         }
-        ctx->waiting_core_response = false;
-        if (integrity_ok && ctx->mm.procedure == UE_MM_PROC_REGISTRATION &&
-            ctx->mm.proc_step == UE_MM_STEP_WAIT_REGISTRATION_RESPONSE)
-            engine_store_forbidden(ctx, event->mm_cause,
+        if (ctx->mm.procedure == UE_MM_PROC_REGISTRATION &&
+            ctx->mm.proc_step == UE_MM_STEP_WAIT_REGISTRATION_RESPONSE) {
+            uint8_t cause = event->mm_cause;
+
+            engine_store_forbidden(ctx, cause,
                                    ctx->mm.pending_reg_type == UE_MM_REG_INITIAL ?
-                                   UE_MM_REJ_INITIAL : UE_MM_REJ_UPDATE);
+                                   UE_MM_REJ_INITIAL : UE_MM_REJ_UPDATE,
+                                   integrity_ok);
+            /* §5.3.20.2 item 4 (24501.txt:4382) is for a UE outside its
+             * HPLMN; this UE gets item 3 wherever it is. */
+            if (!integrity_ok && (cause == 11 || cause == 36 || cause == 73) &&
+                ue_plmn_is_set(&ctx->serving_plmn) &&
+                !ue_plmn_equal(&ctx->serving_plmn, &ctx->home_plmn))
+                LOG_WRN(MM, "plain Registration Reject #%u outside the "
+                        "HPLMN: handled as in the HPLMN", (unsigned)cause);
+        }
         actions = ue_mm_on_registration_reject_ex(
             &ctx->mm, event->mm_cause, integrity_ok, event->has_t3346,
             event->t3346_ms, now_ms, &mm_env);
+        /* A discarded #62 leaves the request waiting for the release. */
+        if (!ue_mm_answer_awaited(&ctx->mm))
+            ctx->waiting_core_response = false;
         engine_apply_mm_actions(ctx, actions, now_ms);
         break;
     }
@@ -1334,6 +1395,9 @@ static void engine_process_nas_event(struct ue_context *ctx,
             LOG_WRN(NAS, "Security Mode Command MAC validation failed with new context, not sending SMC Complete");
             break;
         }
+        /* The context is taken into use: secure exchange is established on
+         * this N1 connection (§4.4.2.5). */
+        ctx->n1_secure_exchange = true;
 
         if (ctx->dl_sec_hdr_valid && ctx->dl_sec_hdr_sht == NAS_SHT_INTEGRITY_PROTECTED_NEW_CTX) {
             ctx->smc_last_valid = true;
@@ -1714,13 +1778,20 @@ static int engine_real_tick(struct ue_context *ctx, uint64_t now_ms)
      * MM's timers run whatever the RRC state. The wait for the core's
      * answer lasts only while T3510 supervises the request: once T3510 is
      * not running (expired, or stopped by an answer or by a new procedure
-     * between ticks), there is no answer left to wait for.
+     * between ticks), there is no answer left to wait for, unless the
+     * answer was discarded (§5.3.20.2 #62) and the release is awaited.
      */
     {
         struct ue_mm_env mm_env = engine_mm_env(ctx);
         unsigned actions = ue_mm_tick(&ctx->mm, now_ms, &mm_env);
 
-        if (!ue_nas_timer_running(&ctx->mm.timers.t3510))
+        /* T3247 (§5.3.20.2) acts on the forbidden lists, kept here. */
+        if (ue_nas_timer_expired(&ctx->mm.timers.t3247, now_ms)) {
+            actions |= ue_mm_on_t3247_expiry(&ctx->mm, &ctx->forbidden);
+            engine_sync_forbidden_plmn(ctx);
+        }
+        if (!ue_nas_timer_running(&ctx->mm.timers.t3510) &&
+            !ctx->mm.answer_discarded)
             ctx->waiting_core_response = false;
         engine_apply_mm_actions(ctx, actions, now_ms);
     }
@@ -2264,8 +2335,10 @@ int ue_engine_set_radio(struct ue_engine *engine, bool on)
             LOG_INF(RAN, "RAN transport stopped (radio OFF)");
         }
         engine_forget_network_context(&engine->ctx);
-        /* Switched off: both forbidden lists go (§5.3.13). */
+        /* Switched off: both forbidden lists go (§5.3.13), T3247 stops
+         * (TS 24.008 table 11.3). */
         ue_forbidden_clear_all(&engine->ctx.forbidden);
+        ue_mm_on_switched_off(&engine->ctx.mm);
         engine_sync_forbidden_plmn(&engine->ctx);
         engine->ctx.forbidden_plmn_noted = false;
     }

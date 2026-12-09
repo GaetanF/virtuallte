@@ -54,7 +54,7 @@ void ue_forbidden_add_ta(struct ue_forbidden *f, bool roaming,
     ta_key(key, plmn, tac);
     list = roaming ? f->ta_roaming : f->ta_regional;
     n = roaming ? &f->n_roaming : &f->n_regional;
-    flags = roaming ? f->ta_nonint : NULL;
+    flags = roaming ? f->ta_nonint : f->ta_regional_nonint;
 
     at = ta_find(list, *n, key);
     if (at >= 0) {
@@ -149,7 +149,30 @@ void ue_forbidden_on_registered(struct ue_forbidden *f, const uint8_t plmn[3],
         ta_remove_at(f->ta_roaming, &f->n_roaming, f->ta_nonint, (unsigned)at);
     at = ta_find(f->ta_regional, f->n_regional, key);
     if (at >= 0)
-        ta_remove_at(f->ta_regional, &f->n_regional, NULL, (unsigned)at);
+        ta_remove_at(f->ta_regional, &f->n_regional, f->ta_regional_nonint,
+                     (unsigned)at);
+    if (f->n_roaming == 0 && f->n_regional == 0)
+        f->ta_clear_at_ms = 0;
+}
+
+static void ta_remove_flagged(uint8_t (*list)[6], uint8_t *n, bool *nonint)
+{
+    unsigned i = 0;
+
+    while (i < *n) {
+        if (nonint[i])
+            ta_remove_at(list, n, nonint, i);
+        else
+            i++;
+    }
+}
+
+void ue_forbidden_remove_nonint(struct ue_forbidden *f)
+{
+    if (!f)
+        return;
+    ta_remove_flagged(f->ta_roaming, &f->n_roaming, f->ta_nonint);
+    ta_remove_flagged(f->ta_regional, &f->n_regional, f->ta_regional_nonint);
     if (f->n_roaming == 0 && f->n_regional == 0)
         f->ta_clear_at_ms = 0;
 }
@@ -161,6 +184,7 @@ void ue_forbidden_clear_tas(struct ue_forbidden *f)
     f->n_roaming = 0;
     f->n_regional = 0;
     memset(f->ta_nonint, 0, sizeof(f->ta_nonint));
+    memset(f->ta_regional_nonint, 0, sizeof(f->ta_regional_nonint));
     f->ta_clear_at_ms = 0;
 }
 
@@ -187,3 +211,4 @@ uint64_t ue_forbidden_next_deadline(const struct ue_forbidden *f)
         return UINT64_MAX;
     return f->ta_clear_at_ms;
 }
+

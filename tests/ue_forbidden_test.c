@@ -171,6 +171,41 @@ static void test_registered_removes_ta(void)
     printf("  registered removes the tracking area ok\n");
 }
 
+/*
+ * T3247 expiry (24501.txt:4397): "remove all tracking areas from the list
+ * of "5GS forbidden tracking areas for regional provision of service" and
+ * the list of "5GS forbidden tracking areas for roaming", which were
+ * stored in these lists for non-integrity protected NAS reject message".
+ * Each flag follows its entry as the lists shift; with both lists empty
+ * the periodic clear has no deadline.
+ */
+static void test_remove_nonint_both_lists(void)
+{
+    struct ue_forbidden f;
+
+    memset(&f, 0, sizeof(f));
+    ue_forbidden_add_ta(&f, true, PLMN_A, 1, true, 1000, 0);
+    ue_forbidden_add_ta(&f, true, PLMN_A, 2, false, 1000, 0);
+    ue_forbidden_add_ta(&f, true, PLMN_A, 3, true, 1000, 0);
+    ue_forbidden_add_ta(&f, false, PLMN_B, 4, true, 1000, 0);
+    ue_forbidden_add_ta(&f, false, PLMN_B, 5, false, 1000, 0);
+    assert(f.ta_regional_nonint[0] && !f.ta_regional_nonint[1]);
+    ue_forbidden_remove_nonint(&f);
+    assert(f.n_roaming == 1 && f.n_regional == 1);
+    assert(ue_forbidden_ta(&f, PLMN_A, 2) && ue_forbidden_ta(&f, PLMN_B, 5));
+    assert(!ue_forbidden_ta(&f, PLMN_A, 1) && !ue_forbidden_ta(&f, PLMN_A, 3));
+    assert(!ue_forbidden_ta(&f, PLMN_B, 4));
+    assert(!f.ta_nonint[0] && !f.ta_regional_nonint[0]);
+    assert(ue_forbidden_next_deadline(&f) != UINT64_MAX);
+
+    memset(&f, 0, sizeof(f));
+    ue_forbidden_add_ta(&f, false, PLMN_B, 4, true, 1000, 0);
+    ue_forbidden_remove_nonint(&f);
+    assert(f.n_regional == 0);
+    assert(ue_forbidden_next_deadline(&f) == UINT64_MAX);
+    printf("  T3247 removes the non-integrity entries of both lists ok\n");
+}
+
 int main(void)
 {
     printf("ue_forbidden_test\n");
@@ -179,6 +214,7 @@ int main(void)
     test_ta_periodic_clear_between_12_and_24h();
     test_plmn_kept_until_power_off();
     test_registered_removes_ta();
+    test_remove_nonint_both_lists();
     test_random_source();
     printf("ue_forbidden_test: all ok\n");
     return 0;

@@ -60,6 +60,12 @@
  *     RRCRelease is retried at T3511's expiry on the open connection
  *     (plain as first sent, or protected after security mode control);
  *     T3510 then ends it with a local release.
+ *   - plain rejects (§5.3.20.2): once secure exchange is established on
+ *     the connection a plain Reject is discarded before MM sees it; before
+ *     it, a plain #62 is discarded with T3510 stopped and nothing resent,
+ *     the RRCRelease counting the attempt; a plain #3 leaves the UE in
+ *     DEREGISTERED.LIMITED-SERVICE under T3247, a deadline of the engine,
+ *     whose expiry starts the initial registration again.
  */
 #define LOOPBACK_GNB_ENGINE_RIG
 #include "loopback_gnb.h"
@@ -3186,7 +3192,10 @@ static void test_abnormal_initial_reject_retried_on_open_connection(void)
  * 60 s. Integrity protected as it arrived, the Reject's value is used
  * (24501.txt:8933); the same Reject plain, though a security context is
  * current, takes the default range (8934; the draw fixed at 900 s). The
- * RRCRelease that follows stops T3540 (3592) and leaves T3346 running.
+ * plain one answers an update sent from 5GMM-IDLE on a new connection,
+ * before the network established secure exchange on it: after, it would
+ * be discarded (24501.txt:1111). The RRCRelease that follows stops T3540
+ * (3592) and leaves T3346 running.
  */
 static void run_update_reject22(bool protect)
 {
@@ -3198,10 +3207,20 @@ static void run_update_reject22(bool protect)
     ue_mm_test_set_random(rig_random_zero);
     rig_init(&r, "208010123456789");
     assert(rig_register(&r, &s));
-    before = r.ul_nas;
-    assert(ue_engine_request_mobility_update(&r.e) == 0);
-    (void)rig_settle(&r);
-    assert(rig_wait_ul(&r, before, 3000));
+    if (protect) {
+        before = r.ul_nas;
+        assert(ue_engine_request_mobility_update(&r.e) == 0);
+        (void)rig_settle(&r);
+        assert(rig_wait_ul(&r, before, 3000));
+    } else {
+        rig_send_rrc_release(&r);
+        assert(rig_pump(&r, 3000, rrc_idle));
+        setups_wanted = r.setup_completes + 1;
+        assert(ue_engine_request_mobility_update(&r.e) == 0);
+        assert(rig_pump(&r, 5000, setups_reached));
+        (void)rig_settle(&r);
+        assert(r.e.ctx.n1_connected && !r.e.ctx.n1_secure_exchange);
+    }
 
     sent_at = rig_now(&r);
     if (protect)
@@ -3412,6 +3431,194 @@ static void test_t3512_survives_late_rrc_setup(void)
            "ok\n");
 }
 
+/*
+ * A plain Registration Reject #62 (7e 00 44 3e, §8.2.9) answers the
+ * initial request before any security mode control. 24501.txt:4343: "the
+ * UE shall stop timer T3510 [...] and start timer T3247"; 4391: "the UE
+ * may discard the message". Nothing is sent again while the request waits:
+ * over several virtual seconds the gNB sees one Registration Request. The
+ * RRCRelease then ends the wait as 7749 has it ("release of the NAS
+ * signalling connection received from lower layers before the
+ * REGISTRATION ACCEPT or REGISTRATION REJECT message is received"): the
+ * attempt counts and T3511 holds the next one.
+ */
+static bool attempt_counted_once(struct engine_rig *r)
+{
+    return r->e.ctx.mm.attempt_counter == 1 &&
+           ue_nas_timer_running(&r->e.ctx.mm.timers.t3511);
+}
+
+static void test_plain_reject62_waits_for_release(void)
+{
+    static const uint8_t rej62[] = { 0x7e, 0x00, 0x44, 0x3e };
+    static struct engine_rig r;
+    uint64_t events_before;
+    int reg_before;
+
+    rig_init(&r, "208010123456789");
+    r.answer_hb = true;
+    r.answer_setup = true;
+    assert(ue_engine_set_radio(&r.e, true) == 0);
+    setups_wanted = 1;
+    assert(rig_pump(&r, 5000, setups_reached));
+    (void)rig_settle(&r);
+    assert(r.e.ctx.waiting_core_response && !r.e.ctx.n1_secure_exchange);
+    reg_before = r.reg_requests;
+
+    pthread_mutex_lock(&r.ev_lock);
+    events_before = r.events;
+    pthread_mutex_unlock(&r.ev_lock);
+    rig_send_dl_nas(&r, rej62, sizeof(rej62));
+    rig_wait_dl_wake(&r, events_before);
+    (void)rig_settle(&r);
+    (void)rig_run_until(&r, 20000, 500, NULL);
+    printf("  plain reject #62: mm=%d waiting=%d t3510=%d t3247=%d "
+           "reg_requests=%d (was %d) counter=%u\n", (int)r.e.ctx.mm.state,
+           (int)r.e.ctx.waiting_core_response,
+           (int)ue_nas_timer_running(&r.e.ctx.mm.timers.t3510),
+           (int)ue_nas_timer_running(&r.e.ctx.mm.timers.t3247),
+           r.reg_requests, reg_before,
+           (unsigned)r.e.ctx.mm.attempt_counter);
+    assert(r.e.ctx.waiting_core_response);
+    assert(r.e.ctx.mm.state == UE_MM_REGISTERING);
+    assert(!ue_nas_timer_running(&r.e.ctx.mm.timers.t3510));
+    assert(ue_nas_timer_running(&r.e.ctx.mm.timers.t3247));
+    assert(r.reg_requests == reg_before);
+    assert(r.e.ctx.mm.attempt_counter == 0);
+
+    rig_send_rrc_release(&r);
+    assert(rig_pump(&r, 3000, attempt_counted_once));
+    assert(r.e.ctx.rrc_state == UE_RRC_IDLE);
+    assert(r.reg_requests == reg_before);
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  a plain reject #62 is discarded; the release counts the "
+           "attempt ok\n");
+}
+
+/*
+ * Secure exchange is established on the connection (AKA and security
+ * mode control done, the Accept protected). A plain Registration Reject #3
+ * to the mobility update that follows is discarded (24501.txt:1111: "If
+ * any NAS signalling message is received as not integrity protected even
+ * though the secure exchange of NAS messages has been established by the
+ * network, then the NAS shall discard this message"): it never reaches
+ * MM. The update waits on under its T3510; no T3247, no counter.
+ */
+static void test_reject_after_secure_exchange_not_handled_here(void)
+{
+    static const uint8_t rej3[] = { 0x7e, 0x00, 0x44, 0x03 };
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint64_t events_before, t3510;
+    int before;
+
+    rig_init(&r, "208010123456789");
+    assert(rig_register(&r, &s));
+    before = r.ul_nas;
+    assert(ue_engine_request_mobility_update(&r.e) == 0);
+    (void)rig_settle(&r);
+    assert(rig_wait_ul(&r, before, 3000));
+    assert(r.e.ctx.n1_secure_exchange);
+    t3510 = r.e.ctx.mm.timers.t3510.expires_ms;
+    assert(t3510 != 0);
+
+    pthread_mutex_lock(&r.ev_lock);
+    events_before = r.events;
+    pthread_mutex_unlock(&r.ev_lock);
+    rig_send_dl_nas(&r, rej3, sizeof(rej3));
+    rig_wait_dl_wake(&r, events_before);
+    (void)rig_settle(&r);
+    printf("  plain #3 after secure exchange: mm=%d update=%d t3510=%llu "
+           "(was %llu) t3247=%d events=%u usim_invalid=%d code=%u\n",
+           (int)r.e.ctx.mm.state, (int)ue_mm_update_in_progress(&r.e.ctx.mm),
+           (unsigned long long)r.e.ctx.mm.timers.t3510.expires_ms,
+           (unsigned long long)t3510,
+           (int)ue_nas_timer_running(&r.e.ctx.mm.timers.t3247),
+           (unsigned)r.e.ctx.mm.invalid_for_gprs_events,
+           (int)r.e.ctx.mm.usim_invalid_5gs,
+           (unsigned)r.e.ctx.mm.last_reject_cause_code);
+    assert(r.e.ctx.mm.state == UE_MM_REGISTERED_HOME);
+    assert(ue_mm_update_in_progress(&r.e.ctx.mm));
+    assert(r.e.ctx.mm.timers.t3510.expires_ms == t3510);
+    assert(!ue_nas_timer_running(&r.e.ctx.mm.timers.t3247));
+    assert(r.e.ctx.mm.invalid_for_gprs_events == 0);
+    assert(!r.e.ctx.mm.usim_invalid_5gs);
+    assert(r.e.ctx.mm.last_reject_cause_code == 0);
+    assert(r.e.ctx.waiting_core_response);
+    assert(r.e.ctx.guti_len > 0);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  a plain reject after secure exchange is discarded ok\n");
+}
+
+/*
+ * A plain #3 before security mode control (24501.txt:4352-4356): 5U3,
+ * DEREGISTERED.LIMITED-SERVICE, the USIM valid, T3247 drawn at its
+ * shortest (30 min) and reported as the engine's next deadline. At its
+ * expiry (4407, "initiate a registration procedure, if still needed";
+ * 3383, LIMITED-SERVICE: "The UE shall initiate an initial registration
+ * procedure when entering a cell which provides normal service") the
+ * initial registration rides a fresh RRC setup.
+ */
+static unsigned rig_t3247_shortest(void)
+{
+    return 0;
+}
+
+static void test_t3247_expiry_registers_again(void)
+{
+    static struct engine_rig r;
+    uint64_t t3247;
+
+    ue_forbidden_test_set_random(rig_t3247_shortest);
+    rig_init(&r, "208010123456789");
+    r.answer_hb = true;
+    r.answer_setup = true;
+    r.on_setup_complete = send_reject;
+    reject_cause = 3;
+    assert(ue_engine_set_radio(&r.e, true) == 0);
+    assert(rig_pump(&r, 10000, registration_rejected));
+    r.on_setup_complete = NULL;
+    rig_send_rrc_release(&r);
+    (void)rig_pump(&r, 500, NULL);
+    t3247 = r.e.ctx.mm.timers.t3247.expires_ms;
+    printf("  plain #3: mm=%d sub=%d us=%d usim_invalid=%d events=%u "
+           "t3247=%llu now=%llu next=%llu\n", (int)r.e.ctx.mm.state,
+           (int)r.e.ctx.mm.substate, (int)r.e.ctx.mm.update_status,
+           (int)r.e.ctx.mm.usim_invalid_5gs,
+           (unsigned)r.e.ctx.mm.invalid_for_gprs_events,
+           (unsigned long long)t3247, (unsigned long long)rig_now(&r),
+           (unsigned long long)ue_engine_next_deadline(&r.e));
+    assert(r.e.ctx.mm.substate == UE_MM_SUB_LIMITED_SERVICE);
+    assert(r.e.ctx.mm.update_status == UE_5U3_ROAMING_NOT_ALLOWED);
+    assert(!r.e.ctx.mm.usim_invalid_5gs);
+    assert(r.e.ctx.mm.invalid_for_gprs_events == 1);
+    assert(t3247 >= rig_now(&r) + UE_MM_T3247_MIN_MS - 1000 &&
+           t3247 <= rig_now(&r) + UE_MM_T3247_MIN_MS);
+    assert(ue_engine_next_deadline(&r.e) == t3247);
+    assert(r.setup_completes == 1);
+
+    setups_wanted = 2;
+    assert(!rig_run_until(&r, t3247 - rig_now(&r) - 1000, 60000,
+                          setups_reached));
+    assert(rig_run_until(&r, 5000, 500, setups_reached));
+    printf("  T3247 expired at %llu: setup_completes=%d t3247=%d next=%llu\n",
+           (unsigned long long)t3247, r.setup_completes,
+           (int)ue_nas_timer_running(&r.e.ctx.mm.timers.t3247),
+           (unsigned long long)ue_engine_next_deadline(&r.e));
+    assert(rig_now(&r) >= t3247);
+    assert(!ue_nas_timer_running(&r.e.ctx.mm.timers.t3247));
+    assert(ue_engine_next_deadline(&r.e) != t3247);
+    assert((r.last_setup_nas[3] & 0x07) == 1);   /* initial (§9.11.3.7) */
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    ue_forbidden_test_set_random(NULL);
+    printf("  T3247 expiry starts the initial registration again ok\n");
+}
+
 int main(void)
 {
     printf("ue_engine_ran_test\n");
@@ -3461,6 +3668,9 @@ int main(void)
     test_radio_off_twice_second_is_a_no_op();
     test_forbidden_plmn_ran_loss_then_cell();
     test_plain_reject76_discarded();
+    test_plain_reject62_waits_for_release();
+    test_reject_after_secure_exchange_not_handled_here();
+    test_t3247_expiry_registers_again();
     test_update_keeps_sm_active_and_up_bound();
     test_update_failure_keeps_sessions();
     test_idle_update_is_integrity_protected();

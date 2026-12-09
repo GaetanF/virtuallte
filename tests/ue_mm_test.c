@@ -48,8 +48,17 @@
  *     #111. #9 and #10 on an update lead to an initial registration once
  *     N1 is released (§5.3.1.3 c); a registration T3346 or T3511 releases
  *     waits for T3540 to end. A plain #76, #78, #81 or #82 is discarded.
+ *   - a plain reject before secure exchange (§5.3.20.2) with a listed
+ *     cause: T3510 stops, T3247 starts (30 - 60 min) unless running; #3,
+ *     #6, #7 count USIM-invalid events and invalidate the USIM only at the
+ *     maximum (3); #11, #36, #73 forbid the TA, not the PLMN; #27 counts
+ *     an N1 mode attempt; #62 is discarded, the release counting the
+ *     attempt. T3247's expiry removes the TAs flagged non-integrity,
+ *     restores the USIM below the maximum and registers again from
+ *     DEREGISTERED.LIMITED-SERVICE; USIM removal and switch-off stop it.
  */
 #include "../src/ue_engine/ue_mm.h"
+#include "../src/ue_engine/ue_forbidden.h"
 
 #include <assert.h>
 #include <stdio.h>
@@ -1882,7 +1891,7 @@ static struct ue_mm_cause_actions lookup(uint8_t cause,
 {
     struct ue_mm_cause_actions a;
 
-    assert(ue_mm_cause_lookup(cause, rc, &a) == 0);
+    assert(ue_mm_cause_lookup(cause, rc, true, &a) == 0);
     return a;
 }
 
@@ -2163,7 +2172,7 @@ static void test_cause_unknown_counter_path(void)
         assert(a.abnormal && a.counter_path && !a.counter_to_5);
         assert(!a.del_guti && !a.initial_registration && !a.permanent);
     }
-    assert(ue_mm_cause_lookup(111, UE_MM_REJ_INITIAL, NULL) == -1);
+    assert(ue_mm_cause_lookup(111, UE_MM_REJ_INITIAL, true, NULL) == -1);
     printf("  other causes: the counter path, #95 #96 #97 #99 #111 at 5 ok\n");
 }
 
@@ -2615,6 +2624,489 @@ static void test_forbidden_plmn_refuses_every_registration(void)
            "REGISTERED ok\n");
 }
 
+
+/*
+ * Rejects that are not integrity protected, received before the network
+ * established secure exchange on the N1 connection (§5.3.20.2). The
+ * T3247 draw is pinned: the forbidden-list random source, which T3247
+ * reuses, returns the value below.
+ */
+static unsigned t3247_draw;
+
+static unsigned fixed_t3247_draw(void)
+{
+    return t3247_draw;
+}
+
+static struct ue_mm_cause_actions lookup_plain(uint8_t cause,
+                                               enum ue_mm_reject_ctx rc)
+{
+    struct ue_mm_cause_actions a;
+
+    assert(ue_mm_cause_lookup(cause, rc, false, &a) == 0);
+    return a;
+}
+
+/* An initial registration in flight; the plain reject cause at now. */
+static unsigned mm_plain_reject(struct ue_mm_ctx *mm, uint8_t cause,
+                                uint64_t now)
+{
+    ue_mm_request_register(mm);
+    ue_mm_transition_to_registering(mm);
+    ue_mm_on_registration_sent(mm, now - 1000);
+    return ue_mm_on_registration_reject_ex(mm, cause, false, false, 0, now,
+                                           &env_n1);
+}
+
+/*
+ * 24501.txt:4343: "the UE shall stop timer T3510 [...] and start timer
+ * T3247 [...] with a random value uniformly drawn from the range between
+ * 30 minutes and 60 minutes"; 4352-4356 (1 a ii): "set the 5GS update
+ * status to 5U3 ROAMING NOT ALLOWED [...] and shall delete 5G-GUTI, last
+ * visited registered TAI, TAI list and ngKSI", "increment the counter for
+ * "SIM/USIM considered invalid for GPRS services" events", "store the
+ * current TAI in the list of "5GS forbidden tracking areas for roaming",
+ * memorize [...] for non-integrity protected NAS reject message and enter
+ * the state 5GMM-DEREGISTERED.LIMITED-SERVICE". The USIM stays valid.
+ */
+static void test_cause3_unprotected_counter_not_invalid(void)
+{
+    struct ue_mm_cause_actions a = lookup_plain(3, UE_MM_REJ_INITIAL);
+    struct ue_mm_ctx mm;
+    unsigned act;
+
+    assert(a.start_t3247 && a.count_invalid_events && !a.usim_invalid_5gs);
+    assert(a.us == UE_5U3_ROAMING_NOT_ALLOWED);
+    assert(a.del_guti && a.del_tai_list && a.del_ngksi);
+    assert(a.forbid_ta_roaming && a.ta_nonint && !a.forbid_plmn);
+    assert(a.next_state == UE_MM_DEREGISTERED &&
+           a.next_sub == UE_MM_SUB_LIMITED_SERVICE);
+    assert(!a.permanent && !a.abnormal);
+
+    ue_forbidden_test_set_random(fixed_t3247_draw);
+    t3247_draw = 0;
+    ue_mm_init(&mm, true, true);
+    act = mm_plain_reject(&mm, 3, 10000);
+    printf("  plain #3: usim_invalid=%d events=%u us=%d mm=%d sub=%d "
+           "t3247=%llu class=%d act=%#x\n", (int)mm.usim_invalid_5gs,
+           (unsigned)mm.invalid_for_gprs_events, (int)mm.update_status,
+           (int)mm.state, (int)mm.substate,
+           (unsigned long long)mm.timers.t3247.expires_ms,
+           (int)mm.last_reject_class, act);
+    assert(!mm.usim_invalid_5gs);
+    assert(mm.invalid_for_gprs_events == 1);
+    assert(mm.update_status == UE_5U3_ROAMING_NOT_ALLOWED);
+    assert(mm.state == UE_MM_DEREGISTERED &&
+           mm.substate == UE_MM_SUB_LIMITED_SERVICE);
+    assert(act & UE_MM_ACT_DELETE_NAS_IDENTITY);
+    assert(mm.timers.t3247.expires_ms >= 10000 + UE_MM_T3247_MIN_MS &&
+           mm.timers.t3247.expires_ms <= 10000 + UE_MM_T3247_MAX_MS);
+    assert(mm.timers.t3247.expires_ms == 10000 + UE_MM_T3247_MIN_MS);
+    assert(!ue_nas_timer_running(&mm.timers.t3510));
+    assert(mm.last_reject_class == UE_REJECT_TEMPORARY);
+
+    /* The draw's other end: 60 min. */
+    t3247_draw = UE_MM_T3247_MAX_MS - UE_MM_T3247_MIN_MS;
+    ue_mm_init(&mm, true, true);
+    (void)mm_plain_reject(&mm, 6, 10000);
+    assert(mm.timers.t3247.expires_ms == 10000 + UE_MM_T3247_MAX_MS);
+    ue_forbidden_test_set_random(NULL);
+    printf("  plain #3: counted, USIM valid, T3247 30..60 min ok\n");
+}
+
+/*
+ * 24501.txt:4351 "otherwise, if the counter [...] has a value less than a
+ * UE implementation-specific maximum value"; 4359 "iii) otherwise proceed
+ * as specified in clauses 5.5.1 and 5.6.1": the fourth plain #7 with the
+ * counter at its maximum (3) is the protected row, the USIM invalid.
+ */
+static void test_cause3_unprotected_max_then_invalid(void)
+{
+    struct ue_mm_ctx mm;
+    uint64_t t3247;
+    int i;
+
+    ue_mm_init(&mm, true, true);
+    for (i = 1; i <= 3; i++) {
+        (void)mm_plain_reject(&mm, 7, 10000 * (uint64_t)i);
+        assert(!mm.usim_invalid_5gs);
+        assert(mm.invalid_for_gprs_events == i);
+        if (i == 1)
+            t3247 = mm.timers.t3247.expires_ms;
+        /* Running, T3247 is not restarted. */
+        assert(mm.timers.t3247.expires_ms == t3247);
+    }
+    (void)mm_plain_reject(&mm, 7, 40000);
+    printf("  fourth plain #7: usim_invalid=%d events=%u sub=%d class=%d\n",
+           (int)mm.usim_invalid_5gs, (unsigned)mm.invalid_for_gprs_events,
+           (int)mm.substate, (int)mm.last_reject_class);
+    assert(mm.usim_invalid_5gs);
+    assert(mm.invalid_for_gprs_events == UE_MM_INVALID_EVENTS_MAX);
+    assert(mm.substate == UE_MM_SUB_NO_SUPI);
+    assert(mm.last_reject_class == UE_REJECT_PERMANENT);
+    assert(mm.timers.t3247.expires_ms == t3247);
+    printf("  plain #7 at the counter's maximum: USIM invalid ok\n");
+}
+
+/*
+ * 24501.txt:4369 (2): #12, #13, #15 "proceed as specified in clauses
+ * 5.5.1 and 5.6.1": the protected row; 7507 (#12): "If the REGISTRATION
+ * REJECT message is not integrity protected, the UE shall memorize the
+ * current TAI was stored in the list of "5GS forbidden tracking areas for
+ * regional provision of service" for non-integrity protected NAS reject
+ * message"; 7527 (#13, #15) the same for the roaming list.
+ */
+static void test_cause12_unprotected_normal_handling(void)
+{
+    static const uint8_t causes[] = { 12, 13, 15 };
+    size_t i;
+
+    for (i = 0; i < sizeof(causes); i++) {
+        struct ue_mm_cause_actions p = lookup(causes[i], UE_MM_REJ_INITIAL);
+        struct ue_mm_cause_actions u = lookup_plain(causes[i],
+                                                    UE_MM_REJ_INITIAL);
+
+        assert(u.start_t3247 && u.ta_nonint && !u.count_invalid_events);
+        u.start_t3247 = false;
+        u.ta_nonint = false;
+        assert(memcmp(&p, &u, sizeof(p)) == 0);
+    }
+    printf("  plain #12, #13, #15: the protected row, TA flagged ok\n");
+}
+
+/*
+ * 24501.txt:4372-4377 (3 a), #11, #36, #73 in the HPLMN: "set the 5GS
+ * update status to 5U3 ROAMING NOT ALLOWED [...] and shall delete, the
+ * 5G-GUTI, last visited registered TAI, TAI list, ngKSI [...] reset the
+ * registration attempt counter"; "store the current TAI in the list of
+ * "5GS forbidden tracking areas for roaming", memorize [...] and enter the
+ * state 5GMM-DEREGISTERED.LIMITED-SERVICE". No forbidden PLMN, nothing
+ * permanent.
+ */
+static void test_cause11_unprotected_hplmn_item3(void)
+{
+    static const uint8_t causes[] = { 11, 36, 73 };
+    size_t i;
+
+    for (i = 0; i < sizeof(causes); i++) {
+        struct ue_mm_cause_actions a = lookup_plain(causes[i],
+                                                    UE_MM_REJ_UPDATE);
+        struct ue_mm_ctx mm;
+
+        assert(a.start_t3247 && !a.abnormal);
+        assert(a.us == UE_5U3_ROAMING_NOT_ALLOWED);
+        assert(a.del_guti && a.del_tai_list && a.del_ngksi);
+        assert(a.reset_counter);
+        assert(a.forbid_ta_roaming && a.ta_nonint);
+        assert(!a.forbid_plmn && !a.permanent && !a.usim_invalid_5gs);
+        assert(a.next_state == UE_MM_DEREGISTERED &&
+               a.next_sub == UE_MM_SUB_LIMITED_SERVICE);
+
+        ue_mm_init(&mm, true, true);
+        (void)mm_plain_reject(&mm, causes[i], 10000);
+        assert(mm.state == UE_MM_DEREGISTERED &&
+               mm.substate == UE_MM_SUB_LIMITED_SERVICE);
+        assert(mm.last_reject_class == UE_REJECT_TEMPORARY);
+        assert(ue_nas_timer_running(&mm.timers.t3247));
+    }
+    printf("  plain #11, #36, #73: item 3, no forbidden PLMN ok\n");
+}
+
+/*
+ * 24501.txt:4385 (5): #27 "proceed as specified in clauses 5.5.1 and
+ * 5.6.1. Additionally, if the PLMN-specific N1 mode attempt counter [...]
+ * has a value less than a UE implementation-specific maximum value, the UE
+ * shall increment this counter". 4386 (6) names for #72 the counter "for
+ * non-3GPP access", which a UE without non-3GPP access does not keep
+ * (4335 d): #72 counts nothing.
+ */
+static void test_cause27_unprotected_counts_n1_attempt(void)
+{
+    struct ue_mm_cause_actions p = lookup(27, UE_MM_REJ_INITIAL);
+    struct ue_mm_cause_actions u = lookup_plain(27, UE_MM_REJ_INITIAL);
+    struct ue_mm_ctx mm;
+    int i;
+
+    assert(u.start_t3247 && u.count_n1_mode);
+    u.start_t3247 = false;
+    u.count_n1_mode = false;
+    assert(memcmp(&p, &u, sizeof(p)) == 0);
+    assert(!lookup_plain(72, UE_MM_REJ_INITIAL).count_n1_mode);
+
+    ue_mm_init(&mm, true, true);
+    for (i = 1; i <= (int)UE_MM_N1_MODE_ATTEMPTS_MAX + 1; i++) {
+        (void)mm_plain_reject(&mm, 27, 10000 * (uint64_t)i);
+        assert(mm.n1_mode_attempts ==
+               (i < (int)UE_MM_N1_MODE_ATTEMPTS_MAX ? (unsigned)i
+                                               : UE_MM_N1_MODE_ATTEMPTS_MAX));
+    }
+    assert(mm.substate == UE_MM_SUB_LIMITED_SERVICE);
+    (void)mm_plain_reject(&mm, 72, 90000);
+    assert(mm.n1_mode_attempts == UE_MM_N1_MODE_ATTEMPTS_MAX);
+    printf("  plain #27 counts the N1 mode attempt, #72 does not ok\n");
+}
+
+/*
+ * 24501.txt:4391 (8): "if the 5GMM cause value received is #62, the UE may
+ * discard the message". After the common step (T3510 stopped, T3247
+ * started) nothing changes: the request is still unanswered, and the
+ * release of N1 before an answer (7749: "release of the NAS signalling
+ * connection received from lower layers before the REGISTRATION ACCEPT or
+ * REGISTRATION REJECT message is received") counts the attempt.
+ */
+static void test_cause62_unprotected_discarded(void)
+{
+    struct ue_mm_cause_actions a = lookup_plain(62, UE_MM_REJ_INITIAL);
+    struct ue_mm_ctx mm;
+    unsigned act;
+
+    assert(a.discard && a.start_t3247);
+    ue_mm_init(&mm, true, true);
+    act = mm_plain_reject(&mm, 62, 10000);
+    printf("  plain #62: act=%#x mm=%d step=%d t3510=%d t3247=%d "
+           "t3540=%d awaited=%d code=%u\n", act, (int)mm.state,
+           (int)mm.proc_step, (int)ue_nas_timer_running(&mm.timers.t3510),
+           (int)ue_nas_timer_running(&mm.timers.t3247),
+           (int)ue_nas_timer_running(&mm.timers.t3540),
+           (int)ue_mm_answer_awaited(&mm),
+           (unsigned)mm.last_reject_cause_code);
+    assert(act == UE_MM_ACT_NONE);
+    assert(mm.state == UE_MM_REGISTERING);
+    assert(mm.proc_step == UE_MM_STEP_WAIT_REGISTRATION_RESPONSE);
+    assert(mm.register_requested);
+    assert(!ue_nas_timer_running(&mm.timers.t3510));
+    assert(ue_nas_timer_running(&mm.timers.t3247));
+    assert(!ue_nas_timer_running(&mm.timers.t3540));
+    assert(mm.last_reject_cause_code == UE_MM_REG_REJECT_NONE);
+    assert(ue_mm_answer_awaited(&mm));
+    /* Nothing expires for it: no tick ends the wait. */
+    assert(ue_mm_tick(&mm, 30000, &env_n1) == UE_MM_ACT_NONE);
+    assert(ue_mm_answer_awaited(&mm));
+
+    act = ue_mm_on_lower_layer_failure(&mm, 31000, &env_cell);
+    assert(mm.attempt_counter == 1);
+    assert(ue_nas_timer_running(&mm.timers.t3511));
+    assert(!ue_mm_answer_awaited(&mm));
+    printf("  plain #62 discarded; the release counts the attempt ok\n");
+}
+
+/*
+ * 24501.txt:4387 (7): the discard option is for "a UE that has indicated
+ * support for CIoT optimizations"; this UE indicates none: #31 takes the
+ * protected handling of §5.5.1 (an abnormal case there). Same for #80
+ * (4395, "proceed as specified in clauses 5.5.1").
+ */
+static void test_cause31_unprotected_normal_handling(void)
+{
+    static const uint8_t causes[] = { 31, 72, 80 };
+    size_t i;
+
+    for (i = 0; i < sizeof(causes); i++) {
+        struct ue_mm_cause_actions p = lookup(causes[i], UE_MM_REJ_INITIAL);
+        struct ue_mm_cause_actions u = lookup_plain(causes[i],
+                                                    UE_MM_REJ_INITIAL);
+
+        assert(u.start_t3247 && !u.discard);
+        u.start_t3247 = false;
+        assert(memcmp(&p, &u, sizeof(p)) == 0);
+    }
+    printf("  plain #31, #72, #80: the protected handling ok\n");
+}
+
+/*
+ * 24501.txt:4343, each cause it lists: T3510 stopped, T3247 started if
+ * not running; running, it is not restarted. A protected reject starts no
+ * T3247.
+ */
+static void test_every_listed_cause_starts_t3247_and_stops_t3510(void)
+{
+    static const uint8_t listed[] = { 3, 6, 7, 11, 12, 13, 15, 27, 31, 36,
+                                      62, 72, 73, 80 };
+    struct ue_mm_ctx mm;
+    size_t i;
+
+    for (i = 0; i < sizeof(listed); i++) {
+        ue_mm_init(&mm, true, true);
+        (void)mm_plain_reject(&mm, listed[i], 10000);
+        printf("  plain #%u: t3510=%d t3247=%llu\n", (unsigned)listed[i],
+               (int)ue_nas_timer_running(&mm.timers.t3510),
+               (unsigned long long)mm.timers.t3247.expires_ms);
+        assert(!ue_nas_timer_running(&mm.timers.t3510));
+        assert(mm.timers.t3247.expires_ms >= 10000 + UE_MM_T3247_MIN_MS &&
+               mm.timers.t3247.expires_ms <= 10000 + UE_MM_T3247_MAX_MS);
+        assert(ue_mm_next_deadline(&mm) <= mm.timers.t3247.expires_ms);
+
+        /* Already running: kept as it is. */
+        mm.timers.t3247.expires_ms = 77777;
+        mm.usim_invalid_5gs = false;
+        mm.answer_discarded = false;
+        (void)mm_plain_reject(&mm, listed[i], 20000);
+        assert(mm.timers.t3247.expires_ms == 77777);
+
+        ue_mm_init(&mm, true, true);
+        mm_registration_sent(&mm, 1000);
+        (void)ue_mm_on_registration_reject_ex(&mm, listed[i], true, false, 0,
+                                              2000, &env_n1);
+        assert(!ue_nas_timer_running(&mm.timers.t3247));
+    }
+    printf("  every listed plain cause: T3510 stopped, T3247 started ok\n");
+}
+
+/* #9 is not listed by 24501.txt:4343: a plain #9 takes the normal row,
+ * no T3247. */
+static void test_cause9_unprotected_not_in_list_normal_path(void)
+{
+    struct ue_mm_cause_actions p = lookup(9, UE_MM_REJ_UPDATE);
+    struct ue_mm_cause_actions u = lookup_plain(9, UE_MM_REJ_UPDATE);
+    struct ue_mm_ctx mm;
+
+    assert(memcmp(&p, &u, sizeof(p)) == 0);
+    assert(!u.start_t3247);
+    mm_update_sent(&mm, 1000);
+    (void)ue_mm_on_registration_reject_ex(&mm, 9, false, false, 0, 2000,
+                                          &env_n1);
+    assert(!ue_nas_timer_running(&mm.timers.t3247));
+    assert(mm.pending_reg_type == UE_MM_REG_INITIAL);
+    printf("  plain #9: the normal row, no T3247 ok\n");
+}
+
+/*
+ * 24501.txt:4397: on T3247 expiry, "remove all tracking areas from the
+ * list of "5GS forbidden tracking areas for regional provision of
+ * service" and the list of "5GS forbidden tracking areas for roaming",
+ * which were stored in these lists for non-integrity protected NAS reject
+ * message". The others stay.
+ */
+static void test_t3247_expiry_removes_nonint_tas_only(void)
+{
+    static const uint8_t plmn[3] = { 0x02, 0xf8, 0x10 };
+    struct ue_forbidden f;
+    struct ue_mm_ctx mm;
+
+    memset(&f, 0, sizeof(f));
+    ue_forbidden_add_ta(&f, true, plmn, 1, true, 0, 0);
+    ue_forbidden_add_ta(&f, true, plmn, 2, false, 0, 0);
+    ue_forbidden_add_ta(&f, false, plmn, 3, true, 0, 0);
+    ue_forbidden_add_ta(&f, false, plmn, 4, false, 0, 0);
+    ue_mm_init(&mm, true, true);
+    (void)mm_plain_reject(&mm, 13, 10000);
+    (void)ue_mm_on_t3247_expiry(&mm, &f);
+    printf("  T3247 expiry: roaming=%u regional=%u t3247=%d\n",
+           (unsigned)f.n_roaming, (unsigned)f.n_regional,
+           (int)ue_nas_timer_running(&mm.timers.t3247));
+    assert(!ue_forbidden_ta(&f, plmn, 1) && ue_forbidden_ta(&f, plmn, 2));
+    assert(!ue_forbidden_ta(&f, plmn, 3) && ue_forbidden_ta(&f, plmn, 4));
+    assert(f.n_roaming == 1 && f.n_regional == 1);
+    assert(!ue_nas_timer_running(&mm.timers.t3247));
+    assert(ue_mm_next_deadline(&mm) == UINT64_MAX ||
+           ue_mm_next_deadline(&mm) < 10000 + UE_MM_T3247_MIN_MS);
+    printf("  T3247 expiry removes the non-integrity TAs only ok\n");
+}
+
+/*
+ * 24501.txt:4398-4399: on T3247 expiry, "set the USIM to valid for 5GS
+ * services for 3GPP access, if: the counter for "SIM/USIM considered
+ * invalid for GPRS services" events has a value less than a UE
+ * implementation-specific maximum value". At the maximum it stays invalid.
+ * 4407: then "initiate a registration procedure, if still needed":
+ * DEREGISTERED.LIMITED-SERVICE starts an initial registration (3383: "The
+ * UE shall initiate an initial registration procedure when entering a cell
+ * which provides normal service").
+ */
+static void test_t3247_expiry_restores_usim_below_max(void)
+{
+    struct ue_forbidden f;
+    struct ue_mm_ctx mm;
+    unsigned act;
+    int i;
+
+    memset(&f, 0, sizeof(f));
+    ue_mm_init(&mm, true, true);
+    (void)mm_plain_reject(&mm, 3, 10000);           /* counter 1 */
+    ue_mm_request_register(&mm);
+    ue_mm_transition_to_registering(&mm);
+    ue_mm_on_registration_sent(&mm, 20000);
+    (void)ue_mm_on_registration_reject_ex(&mm, 3, true, false, 0, 21000,
+                                          &env_n1);
+    assert(mm.invalid_for_gprs_events == 1);
+    assert(mm.usim_invalid_5gs);
+    act = ue_mm_on_t3247_expiry(&mm, &f);
+    printf("  T3247 expiry, counter 1: usim_invalid=%d act=%#x\n",
+           (int)mm.usim_invalid_5gs, act);
+    assert(!mm.usim_invalid_5gs);
+
+    /* At the maximum: invalid it stays, no registration. */
+    ue_mm_init(&mm, true, true);
+    for (i = 0; i < 4; i++)
+        (void)mm_plain_reject(&mm, 3, 10000 + 1000 * (uint64_t)i);
+    assert(mm.usim_invalid_5gs);
+    act = ue_mm_on_t3247_expiry(&mm, &f);
+    assert(mm.usim_invalid_5gs && act == UE_MM_ACT_NONE);
+    assert(mm.procedure == UE_MM_PROC_IDLE);
+
+    /* LIMITED-SERVICE after a plain #3: the initial registration. */
+    ue_mm_init(&mm, true, true);
+    (void)mm_plain_reject(&mm, 3, 10000);
+    assert(mm.substate == UE_MM_SUB_LIMITED_SERVICE &&
+           !mm.register_requested);
+    act = ue_mm_on_t3247_expiry(&mm, &f);
+    assert(act & UE_MM_ACT_START_REGISTRATION);
+    assert(mm.procedure == UE_MM_PROC_REGISTRATION &&
+           mm.pending_reg_type == UE_MM_REG_INITIAL);
+    printf("  T3247 expiry restores the USIM below the maximum ok\n");
+}
+
+/*
+ * T3247 stops (TS 24.008 table 11.3, T3247, 24008.txt:37236-37237): "SIM/
+ * USIM is removed" or "the MS is switched off". The removal also erases
+ * the event counters (24501.txt:4337). Stopped, it is no deadline.
+ */
+static void test_t3247_stopped_on_usim_removal_and_switch_off(void)
+{
+    struct ue_mm_ctx mm;
+
+    ue_mm_init(&mm, true, true);
+    (void)mm_plain_reject(&mm, 3, 10000);
+    assert(ue_mm_next_deadline(&mm) <= mm.timers.t3247.expires_ms);
+    ue_mm_on_sim(&mm, false);
+    assert(!ue_nas_timer_running(&mm.timers.t3247));
+    assert(mm.invalid_for_gprs_events == 0 && mm.n1_mode_attempts == 0);
+
+    ue_mm_init(&mm, true, true);
+    (void)mm_plain_reject(&mm, 27, 10000);
+    ue_mm_on_radio(&mm, false);                 /* no switch-off by itself */
+    assert(ue_nas_timer_running(&mm.timers.t3247));
+    assert(mm.n1_mode_attempts == 1);
+    ue_mm_on_switched_off(&mm);
+    assert(!ue_nas_timer_running(&mm.timers.t3247));
+    assert(ue_mm_next_deadline(&mm) == UINT64_MAX);
+    assert(mm.n1_mode_attempts == 1);           /* only the USIM resets it */
+    printf("  T3247 stopped on USIM removal and switch-off ok\n");
+}
+
+/*
+ * After a protected #62 (24501.txt:7572: no T3511, no T3502 runs) a host
+ * registration request starts at once: nothing holds it.
+ */
+static void test_protected_62_then_request_starts_at_once(void)
+{
+    struct ue_mm_ctx mm;
+    uint32_t attempt;
+
+    mm_registration_sent(&mm, 1000);
+    (void)ue_mm_on_registration_reject_ex(&mm, 62, true, false, 0, 2000,
+                                          &env_n1);
+    assert(mm.substate == UE_MM_SUB_ATTEMPTING_REGISTRATION);
+    attempt = mm.registration_attempt_id;
+    ue_mm_request_register(&mm);
+    printf("  request after protected #62: proc=%d attempt=%u (was %u)\n",
+           (int)mm.procedure, (unsigned)mm.registration_attempt_id,
+           (unsigned)attempt);
+    assert(mm.procedure == UE_MM_PROC_REGISTRATION);
+    assert(mm.registration_attempt_id == attempt + 1);
+    printf("  protected #62: the next request starts at once ok\n");
+}
+
 int main(void)
 {
     printf("ue_mm_test\n");
@@ -2704,6 +3196,19 @@ int main(void)
     test_cause62_no_network_slices();
     test_forbidden_plmn_refuses_every_registration();
     test_t3540_after_accept_stopped_by_network_signalling();
+    test_cause3_unprotected_counter_not_invalid();
+    test_cause3_unprotected_max_then_invalid();
+    test_cause12_unprotected_normal_handling();
+    test_cause11_unprotected_hplmn_item3();
+    test_cause27_unprotected_counts_n1_attempt();
+    test_cause62_unprotected_discarded();
+    test_cause31_unprotected_normal_handling();
+    test_every_listed_cause_starts_t3247_and_stops_t3510();
+    test_cause9_unprotected_not_in_list_normal_path();
+    test_t3247_expiry_removes_nonint_tas_only();
+    test_t3247_expiry_restores_usim_below_max();
+    test_t3247_stopped_on_usim_removal_and_switch_off();
+    test_protected_62_then_request_starts_at_once();
     printf("ue_mm_test: all passed\n");
     return 0;
 }

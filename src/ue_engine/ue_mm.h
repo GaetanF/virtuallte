@@ -25,6 +25,19 @@ enum {
 #define UE_MM_T3346_DEFAULT_MIN_MS  900000u
 #define UE_MM_T3346_DEFAULT_MAX_MS 1800000u
 
+/* T3247, started by a Registration Reject that is not integrity protected
+ * (§5.3.20.2): "a random value uniformly drawn from the range between 30
+ * minutes and 60 minutes" (24501.txt:4343; TS 24.008 table 11.3, T3247,
+ * NOTE 4). */
+#define UE_MM_T3247_MIN_MS 1800000u
+#define UE_MM_T3247_MAX_MS 3600000u
+
+/* The UE implementation-specific maximum of the counter for "SIM/USIM
+ * considered invalid for GPRS services" events (§5.3.20.1 e; at most 10). */
+#define UE_MM_INVALID_EVENTS_MAX 3u
+/* The same for the N1 mode attempt counter of the serving PLMN (§5.3.20.1). */
+#define UE_MM_N1_MODE_ATTEMPTS_MAX 3u
+
 /* The 5GMM timers (TS 24.501 §10.2) and the network-provided values of the
  * two that the network sets. */
 struct ue_mm_timers {
@@ -64,12 +77,22 @@ enum ue_mm_action {
 enum ue_mm_reject_ctx { UE_MM_REJ_INITIAL, UE_MM_REJ_UPDATE, UE_MM_REJ_SERVICE };
 
 /*
- * What a 5GMM cause asks of the UE, for a reject that arrived integrity
- * protected, in a PLMN, over 3GPP access. A cause the section does not
- * treat, or treats as an abnormal case, sets abnormal and nothing else:
- * for a registration the attempt counter decides (counter_path,
- * §5.5.1.2.7 d, §5.5.1.3.7 d; counter_to_5 for #95, #96, #97, #99 and
- * #111), for a service request the UE stays REGISTERED (§5.6.1.7 i).
+ * What a 5GMM cause asks of the UE, in a PLMN, over 3GPP access. A cause
+ * the section does not treat, or treats as an abnormal case, sets abnormal
+ * and nothing else: for a registration the attempt counter decides
+ * (counter_path, §5.5.1.2.7 d, §5.5.1.3.7 d; counter_to_5 for #95, #96,
+ * #97, #99 and #111), for a service request the UE stays REGISTERED
+ * (§5.6.1.7 i).
+ *
+ * A reject that is not integrity protected, received before the network
+ * established secure exchange on the N1 connection, with a cause listed by
+ * §5.3.20.2 (24501.txt:4343) sets start_t3247 and follows that clause:
+ * a tracking area it forbids is flagged ta_nonint, so that T3247's expiry
+ * removes it; count_invalid_events asks for the counter of "SIM/USIM
+ * considered invalid for GPRS services" events (#3, #6, #7: the row
+ * applies only while the counter is below its maximum, the protected row
+ * after); count_n1_mode for the N1 mode attempt counter (#27); discard for
+ * a message the UE discards (#62).
  */
 struct ue_mm_cause_actions {
     bool del_guti, del_tai_list, del_ngksi, del_sec_ctx, usim_invalid_5gs;
@@ -78,13 +101,17 @@ struct ue_mm_cause_actions {
     bool initial_registration;   /* then an initial registration */
     bool abnormal, counter_to_5;
     bool permanent;              /* shown to the host as permanent */
+    bool start_t3247, ta_nonint, count_invalid_events, count_n1_mode;
+    bool discard;
     enum ue_mm_state next_state;
     enum ue_mm_substate next_sub;
     enum ue_5gs_update_status us;   /* 0: left as it is */
 };
 
-/* The actions of cause rejecting rc. Returns 0, -1 when out is NULL. */
+/* The actions of cause rejecting rc, the reject integrity protected or
+ * not. Returns 0, -1 when out is NULL. */
 int ue_mm_cause_lookup(uint8_t cause, enum ue_mm_reject_ctx rc,
+                       bool integrity_protected,
                        struct ue_mm_cause_actions *out);
 
 /* Facts the engine gives MM at each call. */
@@ -133,6 +160,17 @@ struct ue_mm_ctx {
      * mobility, periodic, held), go to DEBUG. Cleared when the PLMN is no
      * longer forbidden. */
     bool forbidden_refusal_noted;
+    /* The counter for "SIM/USIM considered invalid for GPRS services"
+     * events (§5.3.20.1 e), at most UE_MM_INVALID_EVENTS_MAX; reset only
+     * when the USIM is removed (24501.txt:4337). */
+    uint8_t invalid_for_gprs_events;
+    /* The N1 mode attempt counter (§5.3.20.1) of the PLMN served: this UE
+     * serves one PLMN at a time and keeps one entry. Reset with the USIM. */
+    uint8_t n1_mode_attempts;
+    /* A plain #62 was discarded with T3510 stopped (§5.3.20.2): the
+     * request is still unanswered and waits for the release of N1, which
+     * counts as §5.5.1.2.7 e / §5.5.1.3.7 e. */
+    bool answer_discarded;
     /* T3540 was started for an Accept (§5.3.1.3 b): a DL NAS TRANSPORT or
      * a network-initiated 5GMM common procedure stops it. */
     bool t3540_after_accept;
@@ -179,7 +217,7 @@ void ue_mm_on_connected(struct ue_mm_ctx *mm);
  * value, unless deactivated (§5.3.7). */
 void ue_mm_on_idle(struct ue_mm_ctx *mm, uint64_t now_ms);
 /* gmm_cause: the raw 5GMM cause octet (TS 24.501 §9.11.3.2), kept in
- * last_reject_cause_code until the next attempt; the Reject taken as not
+ * last_reject_cause_code until the next attempt; the Reject taken as
  * integrity protected, with no T3346. Returns the ue_mm_action bits the
  * engine executes; env may be NULL. */
 unsigned ue_mm_on_registration_reject(struct ue_mm_ctx *mm, uint8_t gmm_cause,
@@ -189,11 +227,16 @@ unsigned ue_mm_on_registration_reject(struct ue_mm_ctx *mm, uint8_t gmm_cause,
  * The Reject as it arrived: integrity_protected when its MAC was verified
  * with the current 5G NAS security context; the T3346 value IE, if any, in
  * ms (UINT32_MAX for "deactivated"). A plain #76, #78, #81 or #82 is
- * discarded. #22 with a T3346 neither zero nor deactivated holds the
- * registration under T3346 (§5.5.1.2.5, §5.5.1.3.5); any other cause acts
- * as ue_mm_cause_lookup says for the registration rejected. T3540 starts
- * for the causes of §5.3.1.3 a, c and j; the registration #9 or #10 asks
- * for after an update waits for N1 to be released.
+ * discarded. A plain reject is one received before the network established
+ * secure exchange on the N1 connection (the engine discards one received
+ * after): for a cause §5.3.20.2 lists, T3247 starts unless it runs, the
+ * counters it names grow, and a plain #62 is discarded, the request left
+ * waiting for the release of N1. #22 with a T3346 neither zero nor
+ * deactivated holds the registration under T3346 (§5.5.1.2.5, §5.5.1.3.5);
+ * any other cause acts as ue_mm_cause_lookup says for the registration
+ * rejected. T3540 starts for the causes of §5.3.1.3 a, c and j; the
+ * registration #9 or #10 asks for after an update waits for N1 to be
+ * released.
  */
 /* §5.5.1.2.5, §5.5.1.3.5 (and §4.4.4.2 e): a Registration Reject with
  * #76, #78, #81 or #82 received without integrity protection is
@@ -229,6 +272,21 @@ void ue_mm_on_network_common_procedure(struct ue_mm_ctx *mm);
  * the system entropy source; NULL restores it. */
 void ue_mm_test_set_random(uint32_t (*fn)(void));
 #endif
+struct ue_forbidden;
+/*
+ * T3247 expired (24501.txt:4396-4410): the tracking areas stored for a
+ * reject that was not integrity protected leave both forbidden lists; the
+ * USIM is valid for 5GS services again while the invalid-events counter is
+ * below its maximum; then a registration if still needed: one held by a
+ * timer restarts, and in DEREGISTERED.LIMITED-SERVICE an initial
+ * registration starts (§5.2.2.3.2). Returns the ue_mm_action bits.
+ */
+unsigned ue_mm_on_t3247_expiry(struct ue_mm_ctx *mm, struct ue_forbidden *f);
+/* The UE is switched off: T3247 stops (TS 24.008 table 11.3, T3247). */
+void ue_mm_on_switched_off(struct ue_mm_ctx *mm);
+/* The Registration Request is still unanswered: it left under T3510, or
+ * its answer was discarded and the release of N1 is awaited. */
+bool ue_mm_answer_awaited(const struct ue_mm_ctx *mm);
 /* The lower layers failed (the cell is lost) before the Accept or Reject
  * (§5.5.1.2.7 e, §5.5.1.3.7 e): counted only once the Registration Request
  * has left. Returns the ue_mm_action bits; env may be NULL. */

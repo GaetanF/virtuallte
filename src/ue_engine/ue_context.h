@@ -83,6 +83,11 @@ struct ue_context {
      * NAS message completes (its transaction id). */
     bool rrc_setup_unanswered;
     uint8_t rrc_setup_tx_id;
+    /* Secure exchange of NAS messages is established on this N1 connection
+     * (TS 24.501 §4.4.2.5): a Security Mode Command was accepted on it, or
+     * a downlink message passed the integrity check of the current 5G NAS
+     * security context (24501.txt:1025). It ends with the connection. */
+    bool n1_secure_exchange;
 
     /* NAS security context (REAL backend) */
     struct ue_nas_security_ctx nas_sec;

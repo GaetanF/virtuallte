@@ -1,4 +1,5 @@
 #include "ue_mm.h"
+#include "ue_forbidden.h"
 #include "ue_mm_messages.h"
 #include "ue_network_adapter.h"
 
@@ -133,8 +134,8 @@ static void mm_row_abnormal(struct ue_mm_cause_actions *a, uint8_t cause,
                       cause == 99 || cause == 111;
 }
 
-int ue_mm_cause_lookup(uint8_t cause, enum ue_mm_reject_ctx rc,
-                       struct ue_mm_cause_actions *a)
+static int mm_cause_lookup_protected(uint8_t cause, enum ue_mm_reject_ctx rc,
+                                     struct ue_mm_cause_actions *a)
 {
     bool reg = rc != UE_MM_REJ_SERVICE;
     bool update = rc != UE_MM_REJ_INITIAL;   /* update or service request */
@@ -246,12 +247,86 @@ int ue_mm_cause_lookup(uint8_t cause, enum ue_mm_reject_ctx rc,
     }
 }
 
+/* The causes of 24501.txt:4343, which §5.3.20.2 handles when the reject
+ * is not integrity protected. */
+static bool mm_cause_unprotected_listed(uint8_t cause)
+{
+    switch (cause) {
+    case 3: case 6: case 7: case 11: case 12: case 13: case 15: case 27:
+    case 31: case 36: case 62: case 72: case 73: case 80:
+        return true;
+    default:
+        return false;
+    }
+}
+
+/*
+ * §5.3.20.2 for a PLMN UE over 3GPP access, registered over no other
+ * access, the reject not integrity protected, received before secure
+ * exchange was established (the caller discards one received after):
+ *
+ * 1) #3, #6, #7 (24501.txt:4351-4358), while the invalid-events counter is
+ *    below its maximum: 5U3, the 5G-GUTI, last visited TAI, TAI list and
+ *    ngKSI deleted, the counter incremented, the registration attempt
+ *    counter reset, the TAI stored as forbidden for roaming flagged
+ *    non-integrity, DEREGISTERED.LIMITED-SERVICE. At the maximum (4359,
+ *    "otherwise proceed as specified in clauses 5.5.1 and 5.6.1") the
+ *    protected row: the caller asks for it.
+ * 2) #12, #13, #15 (4369): the protected row; a TAI it stores is flagged
+ *    non-integrity (7507, 7527).
+ * 3) #11, #36, #73 in the HPLMN (4372-4377): 5U3, all deleted, the counter
+ *    reset, the TAI forbidden for roaming flagged non-integrity,
+ *    DEREGISTERED.LIMITED-SERVICE; no forbidden PLMN. 4) Outside the HPLMN
+ *    (4382) the PLMN-specific attempt counter would grow and the protected
+ *    row apply; this UE only registers in its HPLMN, and gets item 3.
+ * 5) #27 (4385): the protected row and the N1 mode attempt counter.
+ * 6) #72 (4386): the protected row; the counter it names is the one for
+ *    non-3GPP access, kept only by a UE that supports it (4335 d).
+ * 7) #31 (4387): the discard is for a UE that indicated CIoT
+ *    optimizations; this one does not: the protected handling.
+ * 8) #62 (4391): the message is discarded.
+ * 9) #80 (4395): the protected handling of §5.5.1.
+ */
+int ue_mm_cause_lookup(uint8_t cause, enum ue_mm_reject_ctx rc,
+                       bool integrity_protected,
+                       struct ue_mm_cause_actions *a)
+{
+    if (mm_cause_lookup_protected(cause, rc, a) != 0)
+        return -1;
+    if (integrity_protected || !mm_cause_unprotected_listed(cause))
+        return 0;
+    switch (cause) {
+    case 3: case 6: case 7: case 11: case 36: case 73:
+        memset(a, 0, sizeof(*a));
+        mm_row_delete_all(a);
+        a->reset_counter = rc != UE_MM_REJ_SERVICE;
+        a->us = UE_5U3_ROAMING_NOT_ALLOWED;
+        a->forbid_ta_roaming = true;
+        a->next_state = UE_MM_DEREGISTERED;
+        a->next_sub = UE_MM_SUB_LIMITED_SERVICE;
+        a->count_invalid_events = cause == 3 || cause == 6 || cause == 7;
+        break;
+    case 27:
+        a->count_n1_mode = true;
+        break;
+    case 62:
+        memset(a, 0, sizeof(*a));
+        a->discard = true;
+        break;
+    default:
+        break;
+    }
+    a->start_t3247 = true;
+    a->ta_nonint = a->forbid_ta_roaming || a->forbid_ta_regional;
+    return 0;
+}
+
 /* The class the host is shown: a permanent reject is not retried. */
 static enum ue_reject_class mm_reject_class_from_cause(uint8_t gmm_cause)
 {
     struct ue_mm_cause_actions a;
 
-    (void)ue_mm_cause_lookup(gmm_cause, UE_MM_REJ_INITIAL, &a);
+    (void)ue_mm_cause_lookup(gmm_cause, UE_MM_REJ_INITIAL, true, &a);
     return a.permanent ? UE_REJECT_PERMANENT : UE_REJECT_TEMPORARY;
 }
 
@@ -334,6 +409,7 @@ static void mm_enter_deregistered(struct ue_mm_ctx *mm,
                                   enum ue_mm_last_cause cause,
                                   bool clear_request)
 {
+    mm->answer_discarded = false;
     mm->state = UE_MM_DEREGISTERED;
     mm->substate = UE_MM_SUB_NORMAL_SERVICE;
     mm->update_status = UE_5U2_NOT_UPDATED;
@@ -354,6 +430,7 @@ static bool mm_start_registration_procedure(struct ue_mm_ctx *mm)
     if (mm_forbidden_plmn_refuses(mm, "registration start"))
         return false;
     ue_nas_timer_stop(&mm->timers.t3510);
+    mm->answer_discarded = false;
     mm->registration_attempt_id++;
     /* An update leaves the state, and the sessions under it, alone. */
     if (mm->state != UE_MM_REGISTERED_HOME)
@@ -426,6 +503,7 @@ static unsigned mm_registration_failed(struct ue_mm_ctx *mm, uint64_t now_ms,
     unsigned actions = UE_MM_ACT_NONE;
 
     ue_nas_timer_stop(&mm->timers.t3510);
+    mm->answer_discarded = false;
     mm->procedure = UE_MM_PROC_IDLE;
     mm->proc_step = UE_MM_STEP_NONE;
     if (mm->attempt_counter < UE_MM_ATTEMPTS_MAX)
@@ -512,12 +590,18 @@ static unsigned mm_on_t3510_expiry(struct ue_mm_ctx *mm, uint64_t now_ms,
     return UE_MM_ACT_LOCAL_RELEASE_N1 | mm_registration_failed(mm, now_ms, env);
 }
 
-/* A Registration Request has left and is not answered yet. */
+/* A Registration Request has left and is not answered yet: T3510
+ * supervises it, or its answer was discarded (§5.3.20.2 #62). */
 static bool mm_request_in_flight(const struct ue_mm_ctx *mm)
 {
     return ue_mm_registration_active(mm) && mm->register_requested &&
            mm->proc_step == UE_MM_STEP_WAIT_REGISTRATION_RESPONSE &&
-           ue_nas_timer_running(&mm->timers.t3510);
+           (ue_nas_timer_running(&mm->timers.t3510) || mm->answer_discarded);
+}
+
+bool ue_mm_answer_awaited(const struct ue_mm_ctx *mm)
+{
+    return mm && mm_request_in_flight(mm);
 }
 
 unsigned ue_mm_on_lower_layer_failure(struct ue_mm_ctx *mm, uint64_t now_ms,
@@ -535,6 +619,7 @@ unsigned ue_mm_on_lower_layer_failure(struct ue_mm_ctx *mm, uint64_t now_ms,
 
 void ue_mm_on_registration_sent(struct ue_mm_ctx *mm, uint64_t now_ms)
 {
+    mm->answer_discarded = false;
     ue_nas_timer_start(&mm->timers.t3510, now_ms, UE_MM_T3510_MS);
     ue_nas_timer_stop(&mm->timers.t3511);
     ue_nas_timer_stop(&mm->timers.t3502);
@@ -577,6 +662,9 @@ void ue_mm_init(struct ue_mm_ctx *mm, bool radio_on, bool sim_present)
     mm->usim_invalid_5gs = false;
     mm->plmn_forbidden = false;
     mm->forbidden_refusal_noted = false;
+    mm->invalid_for_gprs_events = 0;
+    mm->n1_mode_attempts = 0;
+    mm->answer_discarded = false;
     mm->t3540_after_accept = false;
     memset(&mm->timers, 0, sizeof(mm->timers));
     mm->timers.t3502_value_ms = UE_MM_T3502_DEFAULT_MS;
@@ -609,6 +697,7 @@ void ue_mm_on_radio(struct ue_mm_ctx *mm, bool on)
         mm->last_reject_class = UE_REJECT_TEMPORARY;
         mm->last_reject_cause_code = UE_MM_REG_REJECT_NONE;
         mm->register_requested = false;
+        mm->answer_discarded = false;
         /* Switched off: the USIM is valid again (§5.5.1.2.5 #3). */
         mm->usim_invalid_5gs = false;
         ue_nas_timer_stop(&mm->timers.t3510);
@@ -641,7 +730,14 @@ void ue_mm_on_sim(struct ue_mm_ctx *mm, bool sim_ready)
         mm->last_reject_class = UE_REJECT_TEMPORARY;
         mm->last_reject_cause_code = UE_MM_REG_REJECT_NONE;
         mm->register_requested = false;
+        mm->answer_discarded = false;
         mm->usim_invalid_5gs = false;   /* the UICC was removed */
+        /* The event counters and the attempt counter lists are reset when
+         * the UICC is removed (24501.txt:4337); T3247 stops (TS 24.008
+         * table 11.3). */
+        mm->invalid_for_gprs_events = 0;
+        mm->n1_mode_attempts = 0;
+        ue_nas_timer_stop(&mm->timers.t3247);
         ue_nas_timer_stop(&mm->timers.t3510);
         ue_nas_timer_stop(&mm->timers.t3511);
         ue_nas_timer_stop(&mm->timers.t3502);
@@ -889,6 +985,7 @@ void ue_mm_on_registration_accept_ex(struct ue_mm_ctx *mm,
                                      const struct ue_mm_accept_values *v)
 {
     ue_nas_timer_stop(&mm->timers.t3510);
+    mm->answer_discarded = false;
     if (ue_mm_registration_active(mm) &&
         mm->register_requested) {
         mm_apply_accept_values(mm, v);
@@ -981,7 +1078,7 @@ unsigned ue_mm_on_registration_reject(struct ue_mm_ctx *mm, uint8_t gmm_cause,
                                       uint64_t now_ms,
                                       const struct ue_mm_env *env)
 {
-    return ue_mm_on_registration_reject_ex(mm, gmm_cause, false, false, 0,
+    return ue_mm_on_registration_reject_ex(mm, gmm_cause, true, false, 0,
                                            now_ms, env);
 }
 
@@ -1047,6 +1144,50 @@ void ue_mm_on_network_common_procedure(struct ue_mm_ctx *mm)
     mm_network_signalling_stops_t3540(mm);
 }
 
+/*
+ * The T3247 value: uniform over 30 - 60 minutes, both ends included, from
+ * the random source of the forbidden lists (the system entropy source,
+ * each instance its own).
+ */
+static uint64_t mm_t3247_value_ms(void)
+{
+    const uint32_t span = UE_MM_T3247_MAX_MS - UE_MM_T3247_MIN_MS + 1;
+
+    return UE_MM_T3247_MIN_MS + ue_forbidden_random() % span;
+}
+
+void ue_mm_on_switched_off(struct ue_mm_ctx *mm)
+{
+    if (mm)
+        ue_nas_timer_stop(&mm->timers.t3247);
+}
+
+unsigned ue_mm_on_t3247_expiry(struct ue_mm_ctx *mm, struct ue_forbidden *f)
+{
+    unsigned actions = UE_MM_ACT_NONE;
+
+    ue_nas_timer_stop(&mm->timers.t3247);
+    ue_forbidden_remove_nonint(f);
+    if (mm->usim_invalid_5gs &&
+        mm->invalid_for_gprs_events < UE_MM_INVALID_EVENTS_MAX)
+        mm->usim_invalid_5gs = false;
+    /* N1 mode is never disabled here and no PLMN is listed as one where it
+     * is not allowed: nothing to re-enable. */
+    LOG_INF(MM, "T3247 expired: non-integrity forbidden areas removed, "
+            "USIM %s", mm->usim_invalid_5gs ? "still invalid" : "valid");
+    if (mm->register_requested)
+        return mm_restart_if_required(mm);
+    if (mm->state == UE_MM_DEREGISTERED &&
+        mm->substate == UE_MM_SUB_LIMITED_SERVICE &&
+        mm->procedure == UE_MM_PROC_IDLE) {
+        uint32_t attempt = mm->registration_attempt_id;
+
+        ue_mm_request_register(mm);
+        if (mm->registration_attempt_id != attempt)
+            actions |= UE_MM_ACT_START_REGISTRATION;
+    }
+    return actions;
+}
 
 /*
  * §5.3.1.3 a: T3540 starts for #7, #11, #12, #13, #15,
@@ -1154,6 +1295,51 @@ static unsigned mm_apply_reject_row(struct ue_mm_ctx *mm, uint8_t gmm_cause,
     return actions;
 }
 
+/*
+ * The common step of §5.3.20.2 (24501.txt:4343) for a listed cause: T3510
+ * has stopped, T3247 starts with a value drawn in 30 - 60 min unless it
+ * runs. Then the counters the clause names. Returns false when the
+ * message is discarded (#62): the request stays unanswered, and only the
+ * release of N1 ends the wait (§5.5.1.2.7 e, §5.5.1.3.7 e).
+ */
+static bool mm_unprotected_reject_common(struct ue_mm_ctx *mm, uint8_t cause,
+                                         struct ue_mm_cause_actions *a,
+                                         uint64_t now_ms)
+{
+    if (!ue_nas_timer_running(&mm->timers.t3247)) {
+        uint64_t value = mm_t3247_value_ms();
+
+        ue_nas_timer_start(&mm->timers.t3247, now_ms, value);
+        LOG_WRN(MM, "Registration Reject #%u not integrity protected: T3247 "
+                "started (%llu ms)", (unsigned)cause,
+                (unsigned long long)value);
+    }
+    if (a->discard) {
+        mm->answer_discarded = true;
+        LOG_WRN(MM, "Registration Reject #%u not integrity protected: "
+                "discarded, the release of N1 awaited", (unsigned)cause);
+        return false;
+    }
+    if (a->count_invalid_events) {
+        if (mm->invalid_for_gprs_events < UE_MM_INVALID_EVENTS_MAX) {
+            mm->invalid_for_gprs_events++;
+            LOG_WRN(MM, "USIM invalid-for-GPRS events: %u of %u",
+                    (unsigned)mm->invalid_for_gprs_events,
+                    (unsigned)UE_MM_INVALID_EVENTS_MAX);
+        } else {
+            /* 24501.txt:4359: the counter at its maximum, the protected
+             * handling. */
+            (void)ue_mm_cause_lookup(cause,
+                                     mm->pending_reg_type == UE_MM_REG_INITIAL ?
+                                     UE_MM_REJ_INITIAL : UE_MM_REJ_UPDATE,
+                                     true, a);
+        }
+    }
+    if (a->count_n1_mode && mm->n1_mode_attempts < UE_MM_N1_MODE_ATTEMPTS_MAX)
+        mm->n1_mode_attempts++;
+    return true;
+}
+
 bool ue_mm_reject_discarded(uint8_t gmm_cause, bool integrity_protected)
 {
     return !integrity_protected &&
@@ -1183,6 +1369,15 @@ unsigned ue_mm_on_registration_reject_ex(struct ue_mm_ctx *mm,
     ue_nas_timer_stop(&mm->timers.t3510);
     if (!ue_mm_registration_active(mm) || !mm->register_requested)
         return UE_MM_ACT_NONE;
+    mm->answer_discarded = false;
+
+    (void)ue_mm_cause_lookup(gmm_cause,
+                             mm->pending_reg_type == UE_MM_REG_INITIAL ?
+                             UE_MM_REJ_INITIAL : UE_MM_REJ_UPDATE,
+                             integrity_protected, &a);
+    if (a.start_t3247 && !mm_unprotected_reject_common(mm, gmm_cause, &a,
+                                                        now_ms))
+        return UE_MM_ACT_NONE;
 
     if (gmm_cause == UE_MM_REG_REJECT_CONGESTION && t3346_usable &&
         mm->procedure == UE_MM_PROC_REGISTRATION &&
@@ -1193,9 +1388,6 @@ unsigned ue_mm_on_registration_reject_ex(struct ue_mm_ctx *mm,
         return UE_MM_ACT_NONE;
     }
 
-    (void)ue_mm_cause_lookup(gmm_cause,
-                             mm->pending_reg_type == UE_MM_REG_INITIAL ?
-                             UE_MM_REJ_INITIAL : UE_MM_REJ_UPDATE, &a);
     if (mm->procedure != UE_MM_PROC_REGISTRATION ||
         mm->proc_step != UE_MM_STEP_WAIT_REGISTRATION_RESPONSE) {
         /* No request was waiting for this answer. */
@@ -1324,3 +1516,4 @@ unsigned ue_mm_tick(struct ue_mm_ctx *mm, uint64_t now_ms,
     }
     return actions;
 }
+

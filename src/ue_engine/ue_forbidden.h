@@ -25,9 +25,10 @@ struct ue_forbidden {
     uint8_t ta_roaming[UE_FORBIDDEN_TA_MAX][6];
     uint8_t ta_regional[UE_FORBIDDEN_TA_MAX][6];
     uint8_t n_roaming, n_regional;
-    /* Per "roaming" entry: stored for a reject that was not integrity
+    /* Per entry of each list: stored for a reject that was not integrity
      * protected (§5.3.20.2), so that T3247 may remove it again. */
     bool ta_nonint[UE_FORBIDDEN_TA_MAX];
+    bool ta_regional_nonint[UE_FORBIDDEN_TA_MAX];
     uint8_t plmn[UE_FORBIDDEN_PLMN_MAX][3];
     uint8_t n_plmn;
     /* 12..24 h after the first entry; 0 while both lists are empty. */
@@ -54,6 +55,10 @@ bool ue_forbidden_plmn(const struct ue_forbidden *f, const uint8_t plmn[3]);
  * (§5.3.13). */
 void ue_forbidden_on_registered(struct ue_forbidden *f, const uint8_t plmn[3],
                                 uint32_t tac);
+
+/* T3247 expired: the entries stored for a reject that was not integrity
+ * protected leave both lists (24501.txt:4397); the others stay. */
+void ue_forbidden_remove_nonint(struct ue_forbidden *f);
 
 /* The rnd of ue_forbidden_add_ta, from the system entropy source (each
  * instance draws its own); the longest delay when that source fails. */
