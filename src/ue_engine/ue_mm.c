@@ -1394,13 +1394,15 @@ static unsigned mm_apply_reject_row(struct ue_mm_ctx *mm, uint8_t gmm_cause,
 }
 
 /*
- * The common step of §5.3.20.2 (24501.txt:4343) for a listed cause: T3510
+ * The common step of §5.3.20.2 (24501.txt:4343) for a listed cause, a the
+ * row ue_mm_cause_lookup gave for it, what the message as logged: T3510
  * has stopped, T3247 starts with a value drawn in 30 - 60 min unless it
  * runs. Then the counters the clause names. Returns false when the
  * message is discarded (#62): the request stays unanswered, and only the
  * release of N1 ends the wait (§5.5.1.2.7 e, §5.5.1.3.7 e).
  */
-static bool mm_unprotected_reject_common(struct ue_mm_ctx *mm, uint8_t cause,
+static bool mm_unprotected_reject_common(struct ue_mm_ctx *mm,
+                                         const char *what, uint8_t cause,
                                          struct ue_mm_cause_actions *a,
                                          uint64_t now_ms)
 {
@@ -1408,14 +1410,13 @@ static bool mm_unprotected_reject_common(struct ue_mm_ctx *mm, uint8_t cause,
         uint64_t value = mm_t3247_value_ms();
 
         ue_nas_timer_start(&mm->timers.t3247, now_ms, value);
-        LOG_WRN(MM, "Registration Reject #%u not integrity protected: T3247 "
-                "started (%llu ms)", (unsigned)cause,
-                (unsigned long long)value);
+        LOG_WRN(MM, "%s not integrity protected: T3247 started (%llu ms)",
+                what, (unsigned long long)value);
     }
     if (a->discard) {
         mm->answer_discarded = true;
-        LOG_WRN(MM, "Registration Reject #%u not integrity protected: "
-                "discarded, the release of N1 awaited", (unsigned)cause);
+        LOG_WRN(MM, "%s not integrity protected: discarded, the release of "
+                "N1 awaited", what);
         return false;
     }
     if (a->count_invalid_events) {
@@ -1473,9 +1474,14 @@ unsigned ue_mm_on_registration_reject_ex(struct ue_mm_ctx *mm,
                              mm->pending_reg_type == UE_MM_REG_INITIAL ?
                              UE_MM_REJ_INITIAL : UE_MM_REJ_UPDATE,
                              integrity_protected, &a);
-    if (a.start_t3247 && !mm_unprotected_reject_common(mm, gmm_cause, &a,
-                                                        now_ms))
-        return UE_MM_ACT_NONE;
+    if (a.start_t3247) {
+        char what[32];
+
+        snprintf(what, sizeof(what), "Registration Reject #%u",
+                 (unsigned)gmm_cause);
+        if (!mm_unprotected_reject_common(mm, what, gmm_cause, &a, now_ms))
+            return UE_MM_ACT_NONE;
+    }
 
     if (gmm_cause == UE_MM_REG_REJECT_CONGESTION && t3346_usable &&
         mm->procedure == UE_MM_PROC_REGISTRATION &&
@@ -1692,21 +1698,19 @@ unsigned ue_mm_on_authentication_reject(struct ue_mm_ctx *mm,
         LOG_WRN(MM, "Authentication Reject (integrity protected): USIM "
                 "invalid for 5GS services until switched off");
     } else {
-        if (!ue_nas_timer_running(&mm->timers.t3247)) {
-            uint64_t value = mm_t3247_value_ms();
+        /* Item 2: T3247 and the invalid-events counter as for a plain
+         * Registration Reject #3 (§5.3.20.2). */
+        struct ue_mm_cause_actions a;
+        bool below_max = mm->invalid_for_gprs_events <
+                         UE_MM_INVALID_EVENTS_MAX;
 
-            ue_nas_timer_start(&mm->timers.t3247, now_ms, value);
-            LOG_WRN(MM, "Authentication Reject not integrity protected: "
-                    "T3247 started (%llu ms)", (unsigned long long)value);
-        }
-        if (mm->invalid_for_gprs_events < UE_MM_INVALID_EVENTS_MAX) {
+        (void)ue_mm_cause_lookup(3, UE_MM_REJ_INITIAL, false, &a);
+        (void)mm_unprotected_reject_common(mm, "Authentication Reject", 3,
+                                           &a, now_ms);
+        if (below_max) {
             /* Item 2 a: §5.3.20.2 1)-a)-ii) for #3. The TAI it would store
              * as forbidden is not known to the UE. */
-            mm->invalid_for_gprs_events++;
-            mm->substate = UE_MM_SUB_LIMITED_SERVICE;
-            LOG_WRN(MM, "USIM invalid-for-GPRS events: %u of %u",
-                    (unsigned)mm->invalid_for_gprs_events,
-                    (unsigned)UE_MM_INVALID_EVENTS_MAX);
+            mm->substate = a.next_sub;
         } else {
             /* Item 2 c. */
             mm_auth_reject_usim_invalid(mm);
