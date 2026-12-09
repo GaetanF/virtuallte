@@ -314,6 +314,23 @@ static bool loopback_step(struct loopback *lb)
         /* A restarted gNB has no context for the UE: only an
          * RRCSetupRequest is taken up; any other uplink PDU is dropped. */
         if (msg.u.pdu_tx.payload != UE_RRC_CHANNEL_UL_CCCH) {
+            /* Counted though dropped: a Registration Request sent now is
+             * still a Registration Request sent. */
+            uint8_t dnas[1024];
+            int dlen = extract_ul_nas(msg.u.pdu_tx.pdu, msg.u.pdu_tx.pdu_len,
+                                      dnas, sizeof(dnas));
+            const uint8_t *dp = dnas;
+
+            if (dlen > 7 && dnas[1] != 0) {
+                dp += 7;
+                dlen -= 7;
+            }
+            if ((dlen >= 3 && dp[0] == 0x7e && dp[1] == 0 &&
+                 dp[2] == NAS_MSG_REGISTRATION_REQUEST) ||
+                contains_bits(msg.u.pdu_tx.pdu, msg.u.pdu_tx.pdu_len,
+                              (const uint8_t[]){ 0x7e, 0x00, NAS_MSG_REGISTRATION_REQUEST },
+                              3))
+                lb->registration_requests++;
             lb->ul_dropped++;
             return true;
         }
@@ -938,7 +955,8 @@ static void test_core_restart_mode_rejects_9(void)
 
 static bool ue_reacted_to_restart(const struct loopback *lb)
 {
-    return lb->setup_requests > 0 || lb->registration_requests > 0;
+    return lb->setup_requests > 0 || lb->registration_requests > 0 ||
+           lb->ul_dropped > 0;
 }
 
 static bool release_dropped(const struct loopback *lb)
@@ -946,28 +964,41 @@ static bool release_dropped(const struct loopback *lb)
     return lb->ul_dropped >= 1;
 }
 
+/* Both sessions up, then the gNB restarts (see restart_gnb). */
+static void start_then_restart_gnb(struct loopback *lb)
+{
+    struct ue_engine_snapshot snap;
+
+    memset(lb, 0, sizeof(*lb));
+    lb->seq = 1;
+    lb->sub = &default_subscriber;
+    loopback_start_bridge(lb);
+    assert(loopback_pump(lb, 10000, both_up));
+    assert(snapshot_matches(UE_SM_ACTIVE, &snap));
+    restart_gnb(lb);
+}
+
 /*
  * The gNB process restarts faster than the 2 s heartbeat timeout: same port,
  * new STI, no RRC context for the UE. The UE's cell list never empties (the
  * new STI is acknowledged within a heartbeat interval), so the link is not
- * LOST. Pins today's behaviour: the UE stays REGISTERED_HOME with its
- * session ACTIVE and sends nothing, while the gNB has no context for it, so
- * an uplink NAS message it sends later reaches nobody.
+ * LOST; when the old cell expires (2 s) the UE logs "serving cell changed".
+ * That log line is the only trace of the cell change: nothing the loopback
+ * or the snapshot sees tells it apart from no change, so only its
+ * consequences are asserted. Pins today's behaviour: the UE stays
+ * REGISTERED_HOME with its session ACTIVE and sends nothing, uplink
+ * included (a Registration Request dropped by the gNB is counted too).
  * Inverted once a cell change in connected mode triggers a mobility
  * registration update.
  */
 static void repro_gnb_fast_restart(void)
 {
-    struct loopback lb = { .seq = 1, .sub = &default_subscriber };
+    struct loopback lb;
     struct ue_engine_snapshot snap;
     int est_before;
 
-    loopback_start_bridge(&lb);
-    assert(loopback_pump(&lb, 10000, both_up));
-    assert(snapshot_matches(UE_SM_ACTIVE, &snap));
+    start_then_restart_gnb(&lb);
     est_before = lb.internet_est;
-
-    restart_gnb(&lb);
     /* Past the heartbeat timeout of the old STI, bounded: stops at once if
      * the UE reacts. */
     assert(!loopback_pump(&lb, 3000, ue_reacted_to_restart));
@@ -976,11 +1007,27 @@ static void repro_gnb_fast_restart(void)
     assert(snap.sm_state == UE_SM_ACTIVE);
     assert(lb.registration_requests == 0);
     assert(lb.setup_requests == 0);
+    assert(lb.ul_dropped == 0);
     assert(lb.internet_est == est_before);
+    state_bridge_shutdown_default();
+    close(lb.fd);
+}
 
-    /* A second uplink NAS trigger: the host's disconnect sends a PDU
-     * Session Release Request, which the gNB drops. The UE does not retry
-     * within a second (T3582 is 16 s) and does not register. */
+/*
+ * After the restart the gNB has no context for the UE, so an uplink NAS
+ * message reaches nobody. The host's disconnect sends a PDU Session Release
+ * Request, which the gNB drops: the UE gets no answer, does not retry within
+ * a second (T3582 is 16 s) and does not register. The UE releases the data
+ * session locally on the host's disconnect whatever the answer, so the
+ * session state is printed, not asserted. Inverted by a UE that notices an
+ * unanswered uplink NAS, not by the cell-change handling.
+ */
+static void repro_ul_nas_unanswered_after_gnb_restart(void)
+{
+    struct loopback lb;
+    struct ue_engine_snapshot snap;
+
+    start_then_restart_gnb(&lb);
     assert(state_bridge_request_disconnect() == 0);
     assert(loopback_pump(&lb, 3000, release_dropped));
     loopback_pump(&lb, 1000, NULL);
@@ -988,10 +1035,9 @@ static void repro_gnb_fast_restart(void)
     assert(lb.releases == 0 && lb.ul_dropped == 1);
     assert(snap.mm_state == UE_MM_REGISTERED_HOME);
     assert(lb.setup_requests == 0 && lb.registration_requests == 0);
-    printf("  gNB restart: after trigger mm %d sm %d, release answered %d, "
-           "UL dropped %d, setup requests %d, registration requests %d\n",
-           (int)snap.mm_state, (int)snap.sm_state, lb.releases, lb.ul_dropped,
-           lb.setup_requests, lb.registration_requests);
+    printf("  gNB restart: after release request mm %d sm %d, answered %d, "
+           "UL dropped %d\n", (int)snap.mm_state, (int)snap.sm_state,
+           lb.releases, lb.ul_dropped);
     state_bridge_shutdown_default();
     close(lb.fd);
 }
@@ -1014,5 +1060,6 @@ int main(void)
     test_core_restart_identity_request_counted_and_reauth_is_fresh();
     test_core_restart_mode_rejects_9();
     repro_gnb_fast_restart();
+    repro_ul_nas_unanswered_after_gnb_restart();
     return 0;
 }
