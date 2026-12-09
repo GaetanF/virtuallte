@@ -346,6 +346,10 @@ static void engine_reset_rrc_tracking(struct ue_context *ctx)
     ctx->no_dl_warned = false;
     ctx->n1_connected = false;
     ctx->secure_exchange_established = false;
+    /* A Security Mode Command answered on this connection is answered
+     * again only on it (a T3560 retransmission): on the next one the same
+     * octets are a replay, checked as any command. */
+    ctx->smc_last_valid = false;
     ctx->auth_challenge_open = false;
     ctx->rrc_setup_unanswered = false;
 }
@@ -1606,8 +1610,10 @@ static void engine_process_nas_event(struct ue_context *ctx,
             break;
         }
 
-        /* The same command again on this connection (its Complete lost):
-         * answered again, as the first was. */
+        /* The same command again, octet for octet, on the connection
+         * that answered it: a network retransmitting the command it keeps
+         * for T3560 (§5.4.2.7 b) has not had the Complete; answered
+         * again, as the first was. */
         if (ctx->secure_exchange_established &&
             ctx->dl_sec_hdr_valid && ctx->dl_sec_hdr_sht == NAS_SHT_INTEGRITY_PROTECTED_NEW_CTX &&
             ctx->smc_last_valid &&

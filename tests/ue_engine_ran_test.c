@@ -3061,9 +3061,10 @@ static void test_smc_container_is_the_sent_request(void)
     (void)rig_pump(&r, 300, NULL);
     /* The UE no longer has a valid 5G NAS security context; the next
      * authentication is a fresh one (new RAND, higher SQN, ngKSI 1), so the
-     * UE's SQN check and duplicate-SMC guard run on it as they are. */
+     * UE's SQN check runs on it as it is. The command answered on the
+     * released connection is not answered again on the next one. */
     ue_engine_test_delete_security_context(&r.e);
-    assert(!r.e.ctx.nas_sec.active && r.e.ctx.smc_last_valid &&
+    assert(!r.e.ctx.nas_sec.active && !r.e.ctx.smc_last_valid &&
            r.e.ctx.auth_sqn_ms_valid);
 
     setups_wanted = r.setup_completes + 1;
@@ -5782,6 +5783,71 @@ static void test_secctx_radio_off_on(void)
     printf("  radio off and on invalidates the security context ok\n");
 }
 
+/*
+ * The same Security Mode Command again, octet for octet: on the connection
+ * that answered it, a network retransmitting the command it keeps for
+ * T3560 (§5.4.2.7 b, 24501.txt:5364) has not had the Complete, and is
+ * answered again. On a later connection it can only be a replay, even
+ * once the network has established secure exchange there: its COUNT was
+ * accepted (1054), it fails its integrity check above the stored DL COUNT
+ * (1044) and is answered Security Mode Reject #24 (5340, 5342), protected
+ * and ciphered as every message after secure exchange (1146).
+ */
+static void test_smc_replay_after_secure_exchange_rejected(void)
+{
+    static const uint8_t accept[] = {
+        0x7e, 0x00, 0x42, 0x01, 0x01, 0x77, 0x00, 0x0b, 0xf2,
+        0x02, 0xf8, 0x10, 0x01, 0x00, 0x40, 0x00, 0x00, 0x00, 0x01
+    };
+    static struct engine_rig r;
+    struct rig_sec s, s_old;
+    uint8_t plain[128];
+    int before, n;
+
+    rig_init(&r, "208010123456789");
+    assert(rig_register(&r, &s));
+    s_old = s;
+    s_old.dl_count = 0;
+    before = r.ul_nas;
+    send_smc(&r, &s_old, (uint8_t)((UE_NEA2 << 4) | UE_NIA2), 0, ue_caps,
+             sizeof(ue_caps), false);
+    assert(rig_wait_ul(&r, before, 3000));
+    n = rig_unprotect_ul(&r, &s, plain, sizeof(plain));
+    printf("  the SMC again on its connection: UL sht=0x%02x type=0x%02x\n",
+           r.last_ul_nas[1], n >= 3 ? plain[2] : 0);
+    assert(r.last_ul_nas[1] == NAS_RIG_SHT_INT_CIPH_NEW_CTX);
+    assert(n > 3 && ul_is(plain, n, 0x5e));
+
+    rig_send_rrc_release(&r);
+    assert(rig_pump(&r, 3000, rrc_idle));
+    update_from_idle(&r);
+    assert(rig_unprotect_ul_pdu(&s, r.last_setup_nas, r.last_setup_nas_len,
+                                plain, sizeof(plain)) > 0);
+    before = r.ul_nas;
+    rig_send_protected_dl(&r, &s, NAS_RIG_SHT_INT_CIPH, accept,
+                          sizeof(accept));
+    assert(rig_wait_ul(&r, before, 3000));
+    n = rig_unprotect_ul(&r, &s, plain, sizeof(plain));
+    assert(n == 3 && ul_is(plain, n, 0x43));
+    assert(r.e.ctx.secure_exchange_established);
+
+    before = r.ul_nas;
+    send_smc(&r, &s_old, (uint8_t)((UE_NEA2 << 4) | UE_NIA2), 0, ue_caps,
+             sizeof(ue_caps), false);
+    assert(rig_wait_ul(&r, before, 3000));
+    n = rig_unprotect_ul(&r, &s, plain, sizeof(plain));
+    printf("  the SMC replayed on a later connection: UL sht=0x%02x n=%d "
+           "type=0x%02x\n", r.last_ul_nas[1], n, n >= 3 ? plain[2] : 0);
+    assert(r.last_ul_nas[1] == NAS_RIG_SHT_INT_CIPH);
+    assert(is_smc_reject(plain, n, 24));
+    assert(ue_nas_count_value(&r.e.ctx.nas_sec.dl_count) == s.dl_count - 1);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  a Security Mode Command is answered again only on its own "
+           "connection ok\n");
+}
+
 int main(void)
 {
     printf("ue_engine_ran_test\n");
@@ -5874,6 +5940,7 @@ int main(void)
     test_smc_unsupported_algorithms_rejected();
     test_smc_replayed_caps_altered_rejected();
     test_smc_replay_on_new_connection_rejected();
+    test_smc_replay_after_secure_exchange_rejected();
     test_secctx_rrc_release();
     test_secctx_t3510_local_release();
     test_secctx_t3540_local_release();
