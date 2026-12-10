@@ -7702,6 +7702,54 @@ static void test_ue_dereg_during_initial_registration_sent(void)
            "leaves on its connection ok\n");
 }
 
+/*
+ * The same de-registration when the update fails instead: the core never
+ * answers and T3510 expires. The update is aborted, N1 released locally
+ * and the UE stays REGISTERED (§5.5.1.3.7 c); the de-registration then
+ * starts from 5GMM-IDLE (9346), its request in the RRCSetupComplete of a
+ * new connection, with the 5G-GUTI, under T3521.
+ */
+static void test_ue_dereg_during_update_after_t3510(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint8_t plain[128];
+    uint64_t at;
+    int n, before;
+
+    rig_init(&r, "208010123456789");
+    assert(rig_register(&r, &s));
+    r.core_silent = true;
+    before = r.ul_nas;
+    assert(ue_engine_request_mobility_update(&r.e) == 0);
+    (void)rig_settle(&r);
+    assert(rig_wait_ul(&r, before, 3000));
+    assert(ue_engine_request_deregistration(&r.e) == 0);
+    (void)rig_settle(&r);
+    assert(ue_mm_update_in_progress(&r.e.ctx.mm));
+
+    at = r.e.ctx.mm.timers.t3510.expires_ms;
+    setups_wanted = r.setup_completes + 1;
+    rig_advance(&r, at > rig_now(&r) ? at - rig_now(&r) : 0);
+    (void)rig_settle(&r);
+    printf("  T3510 of the update with the de-registration waiting: mm=%d "
+           "proc=%d unsent=%d t3521=%d rrc=%d\n", (int)r.e.ctx.mm.state,
+           (int)r.e.ctx.mm.procedure, (int)r.e.ctx.mm.dereg_unsent,
+           (int)ue_nas_timer_running(&r.e.ctx.mm.timers.t3521),
+           (int)r.e.ctx.rrc_state);
+    assert(ue_mm_deregistration_running(&r.e.ctx.mm));
+    assert(rig_pump(&r, 5000, setups_reached));
+    n = rig_unprotect_ul_pdu(&s, r.last_setup_nas, r.last_setup_nas_len,
+                             plain, sizeof(plain));
+    assert_dereg_request_ue(plain, n, r.e.ctx.nas_sec.ngksi & 0x07);
+    assert(ue_nas_timer_running(&r.e.ctx.mm.timers.t3521));
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  a de-registration during an update that fails leaves from "
+           "idle ok\n");
+}
+
 int main(void)
 {
     printf("ue_engine_ran_test\n");
@@ -7840,6 +7888,7 @@ int main(void)
     test_accept_pdu_status_drops_releasing_host();
     test_ue_dereg_during_update_after_accept();
     test_ue_dereg_during_initial_registration_sent();
+    test_ue_dereg_during_update_after_t3510();
     printf("ue_engine_ran_test: all passed\n");
     return 0;
 }

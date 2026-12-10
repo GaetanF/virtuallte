@@ -2060,9 +2060,13 @@ unsigned ue_mm_tick(struct ue_mm_ctx *mm, uint64_t now_ms,
      * The de-registration the host asked for during an update starts once
      * no request of that update waits for its answer any more: accepted,
      * or failed with the UE still REGISTERED (an update that ended in
-     * DEREGISTERED has dropped it, mm_enter_deregistered).
+     * DEREGISTERED has dropped it, mm_enter_deregistered). When this tick
+     * releases N1 (T3510's expiry), it starts on the next one, from
+     * 5GMM-IDLE: a release that follows its start would abort it
+     * (§5.5.2.2.6 a).
      */
-    if (mm->dereg_after_update && !mm_request_in_flight(mm)) {
+    if (mm->dereg_after_update && !mm_request_in_flight(mm) &&
+        !(actions & UE_MM_ACT_LOCAL_RELEASE_N1)) {
         LOG_INF(MM, "registration update over: the de-registration asked "
                 "for during it starts");
         mm->dereg_after_update = false;

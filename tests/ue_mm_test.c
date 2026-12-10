@@ -4110,8 +4110,9 @@ static void test_dereg_request_during_update_waits(void)
     assert(mm.timers.t3521.expires_ms == 4000 + UE_MM_T3521_MS);
     assert(ue_mm_tick(&mm, 4001, &env_cell) == UE_MM_ACT_NONE);
 
-    /* T3510 expires: the update failed, REGISTERED kept; the
-     * de-registration starts in the same tick, no T3511 left. */
+    /* T3510 expires: the update failed, REGISTERED kept, N1 released
+     * locally. The de-registration starts on the next tick, from
+     * 5GMM-IDLE (the release would abort it, §5.5.2.2.6 a); T3511 goes. */
     mm_update_sent(&mm, 1000);
     assert(ue_mm_request_deregistration(&mm, 2000) == UE_MM_ACT_NONE);
     act = ue_mm_tick(&mm, 1000 + UE_MM_T3510_MS, &env_cell);
@@ -4119,7 +4120,11 @@ static void test_dereg_request_during_update_waits(void)
            act, (int)mm.procedure,
            (int)ue_nas_timer_running(&mm.timers.t3511));
     assert(act & UE_MM_ACT_LOCAL_RELEASE_N1);
-    assert(act & UE_MM_ACT_SEND_DEREGISTRATION);
+    assert(!(act & UE_MM_ACT_SEND_DEREGISTRATION));
+    assert(mm.procedure == UE_MM_PROC_IDLE);
+    ue_mm_on_idle(&mm, 1000 + UE_MM_T3510_MS);
+    act = ue_mm_tick(&mm, 1001 + UE_MM_T3510_MS, &env_cell);
+    assert(act == UE_MM_ACT_SEND_DEREGISTRATION);
     assert(mm.procedure == UE_MM_PROC_DEREGISTRATION);
     assert(!ue_nas_timer_running(&mm.timers.t3511));
 
