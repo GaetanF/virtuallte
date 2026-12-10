@@ -1115,28 +1115,36 @@ static void mm_apply_accept_values(struct ue_mm_ctx *mm,
         mm->timers.t3502_value_ms = UE_MM_T3502_DEFAULT_MS;
 }
 
+/*
+ * The Accept is the answer only to a Registration Request that has left and
+ * waits for it (mm_request_in_flight). Any other one (a duplicate, one for a
+ * procedure aborted since, one before the request left) is a message not
+ * compatible with the protocol state (§7.4): MM is left as it is.
+ */
 void ue_mm_on_registration_accept_ex(struct ue_mm_ctx *mm,
                                      const struct ue_mm_accept_values *v)
 {
+    if (!mm_request_in_flight(mm)) {
+        LOG_DBG(MM, "Registration Accept with no Registration Request "
+                "waiting for it: not processed");
+        return;
+    }
     ue_nas_timer_stop(&mm->timers.t3510);
     mm->answer_discarded = false;
-    if (ue_mm_registration_active(mm) &&
-        mm->register_requested) {
-        mm_apply_accept_values(mm, v);
-        /* The registration just accepted told the network the UE is
-         * there: a periodic update still owed is done. */
-        mm->t3512_pending = false;
-        mm->state = UE_MM_REGISTERED_HOME;
-        mm->substate = UE_MM_SUB_NORMAL_SERVICE;
-        mm->update_status = UE_5U1_UPDATED;
-        mm->procedure = UE_MM_PROC_IDLE;
-        mm->proc_step = UE_MM_STEP_NONE;
-        mm->last_cause = UE_MM_CAUSE_REGISTRATION_ACCEPTED;
-        mm->last_reject_class = UE_REJECT_TEMPORARY;
-        mm->last_reject_cause_code = UE_MM_REG_REJECT_NONE;
-        mm->register_requested = false;
-        mm->attempt_counter = 0;
-    }
+    mm_apply_accept_values(mm, v);
+    /* The registration just accepted told the network the UE is
+     * there: a periodic update still owed is done. */
+    mm->t3512_pending = false;
+    mm->state = UE_MM_REGISTERED_HOME;
+    mm->substate = UE_MM_SUB_NORMAL_SERVICE;
+    mm->update_status = UE_5U1_UPDATED;
+    mm->procedure = UE_MM_PROC_IDLE;
+    mm->proc_step = UE_MM_STEP_NONE;
+    mm->last_cause = UE_MM_CAUSE_REGISTRATION_ACCEPTED;
+    mm->last_reject_class = UE_REJECT_TEMPORARY;
+    mm->last_reject_cause_code = UE_MM_REG_REJECT_NONE;
+    mm->register_requested = false;
+    mm->attempt_counter = 0;
 }
 
 void ue_mm_on_connected(struct ue_mm_ctx *mm)

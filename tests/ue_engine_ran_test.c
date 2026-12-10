@@ -2085,12 +2085,24 @@ static void test_release_waits_for_command(void)
  * UE asks, the rig accepts (build_pdu_accept) and the session is ACTIVE with
  * its user plane bound. Returns the session's PSI.
  */
+static uint8_t rig_host_session_establish(struct engine_rig *r,
+                                          struct rig_sec *s);
+
 static uint8_t rig_host_session_up(struct engine_rig *r, struct rig_sec *s)
+{
+    assert(rig_register(r, s));
+    return rig_host_session_establish(r, s);
+}
+
+/* The host's PDU session established on a registered UE: the UE asks, the
+ * rig accepts, the session is ACTIVE with its user plane bound. Returns its
+ * PSI. */
+static uint8_t rig_host_session_establish(struct engine_rig *r,
+                                          struct rig_sec *s)
 {
     uint8_t plain[256], acc[64], psi, pti;
     int before, n, an;
 
-    assert(rig_register(r, s));
     before = r->ul_nas;
     r->e.ctx.data_wanted = true;
     (void)rig_settle(r);
@@ -2807,7 +2819,16 @@ static void test_cause9_on_update_reregisters_with_suci(void)
  * (§5.5.1.3.4: "If there is no TAI list received, the UE shall consider the
  * old TAI list as valid"); an RRC release leaves MM registered and the list
  * with it; a UE deregistered from the 5GS deletes it (§5.3.4 f).
+ *
+ * Each Accept answers a Registration Request out: with none, a mobility
+ * update is asked for first and its request awaited (from 5GMM-IDLE it
+ * rides a new RRCSetupComplete).
  */
+static bool answer_awaited(struct engine_rig *r)
+{
+    return ue_mm_answer_awaited(&r->e.ctx.mm);
+}
+
 static void accept_with_tai(struct engine_rig *r, struct rig_sec *s,
                             const uint8_t *tai, size_t tai_len)
 {
@@ -2815,6 +2836,11 @@ static void accept_with_tai(struct engine_rig *r, struct rig_sec *s,
     struct nb_accept a;
     int n;
 
+    if (!ue_mm_answer_awaited(&r->e.ctx.mm)) {
+        assert(ue_engine_request_mobility_update(&r->e) == 0);
+        (void)rig_settle(r);
+        assert(rig_pump(r, 5000, answer_awaited));
+    }
     memset(&a, 0, sizeof(a));
     if (tai) {
         a.has_tai_list = true;
@@ -2874,7 +2900,10 @@ static void test_tai_list_lifetime(void)
     assert(rig_register(&r, &s));
     r.e.ctx.mm.state = UE_MM_REGISTERING;
     r.e.ctx.mm.procedure = UE_MM_PROC_REGISTRATION;
+    r.e.ctx.mm.proc_step = UE_MM_STEP_WAIT_REGISTRATION_RESPONSE;
+    r.e.ctx.mm.pending_reg_type = UE_MM_REG_INITIAL;
     r.e.ctx.mm.register_requested = true;
+    ue_mm_on_registration_sent(&r.e.ctx.mm, rig_now(&r));
     r.e.ctx.tai_list_valid = true;
     r.e.ctx.tai_list_len = sizeof(list1);
     accept_with_tai(&r, &s, NULL, 0);
@@ -7343,6 +7372,220 @@ static void test_release_before_update_answer_counts_attempt(void)
            "T3511 then T3502 ok\n");
 }
 
+/*
+ * A REGISTRATION ACCEPT that answers no Registration Request out is "a
+ * message not compatible with the protocol state" (TS 24.501 §7.4,
+ * 24501.txt:14296): "the UE shall return a status message (5GMM STATUS
+ * [...]) with cause #98 "message type not compatible with protocol
+ * state"". The Accept is not processed: no 5G-GUTI stored, no
+ * REGISTRATION COMPLETE, no TAI list, no PDU session status applied.
+ *
+ * The 5GMM STATUS (table 8.2.29.1.1): 7e 00 64, then the 5GMM cause (V,
+ * §9.11.3.2) 0x62 = 98.
+ */
+static void assert_status98(struct engine_rig *r, struct rig_sec *s,
+                            int before)
+{
+    uint8_t plain[64];
+    int n;
+
+    assert(rig_wait_ul(r, before, 3000));
+    n = rig_unprotect_ul(r, s, plain, sizeof(plain));
+    printf("  answer to the Accept: n=%d %02x %02x %02x %02x\n", n, plain[0],
+           plain[1], plain[2], n > 3 ? plain[3] : 0);
+    assert(n == 4 && plain[0] == 0x7e && plain[1] == 0x00 &&
+           plain[2] == 0x64 && plain[3] == 98);
+    (void)rig_pump(r, 300, NULL);
+    assert(r->ul_nas == before + 1);           /* no Registration Complete */
+}
+
+/* Registration Accept (table 8.2.7.1.1) with a 5G-GUTI whose 5G-TMSI ends
+ * in tmsi_lsb (the rig's own one ends in 01) and a PDU session status
+ * (§9.11.3.44) reporting every PSI inactive. */
+static int accept_guti_all_inactive(uint8_t *b, size_t cap, uint8_t tmsi_lsb)
+{
+    static uint8_t guti[11] = { 0xf2, 0x02, 0xf8, 0x10, 0x01, 0x00, 0x40,
+                                0x00, 0x00, 0x00, 0x01 };
+    struct nb_accept a;
+
+    guti[10] = tmsi_lsb;
+    memset(&a, 0, sizeof(a));
+    a.guti = guti;
+    a.guti_len = sizeof(guti);
+    a.has_pdu_status = true;
+    a.pdu_status = 0x0000;
+    return nb_registration_accept(b, cap, &a);
+}
+
+/*
+ * The update's Accept is taken (Registration Complete), the host's session
+ * comes up, then the same Accept arrives again (an AMF retransmission, new
+ * COUNT): it answers nothing. Its stale status would drop the session it
+ * does not list; the session stays, its generation does not move, and the
+ * only answer is the 5GMM STATUS #98.
+ */
+static void test_duplicate_update_accept_not_processed(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint8_t b[64], plain[64];
+    uint32_t host0;
+    int n, before;
+
+    rig_init(&r, "208010123456789");
+    assert(rig_register(&r, &s));
+    before = r.ul_nas;
+    assert(ue_engine_request_mobility_update(&r.e) == 0);
+    (void)rig_settle(&r);
+    assert(rig_wait_ul(&r, before, 3000));
+    n = accept_guti_all_inactive(b, sizeof(b), 0x02);
+    assert(n > 0);
+    before = r.ul_nas;
+    send_protected_settle(&r, &s, b, (size_t)n);
+    assert(rig_wait_ul(&r, before, 3000));
+    assert(ul_is(plain, rig_unprotect_ul(&r, &s, plain, sizeof(plain)), 0x43));
+    assert(r.e.ctx.mm.procedure == UE_MM_PROC_IDLE);
+
+    (void)rig_host_session_establish(&r, &s);
+    host0 = ue_engine_snapshot(&r.e)->host_session_gen;
+    before = r.ul_nas;
+    send_protected_settle(&r, &s, b, (size_t)n);
+    printf("  duplicate update Accept: mm=%d proc=%d host bound=%d sm=%d "
+           "gen %u -> %u\n", (int)r.e.ctx.mm.state, (int)r.e.ctx.mm.procedure,
+           (int)r.e.ctx.up.has_session, (int)r.e.ctx.sm.state,
+           (unsigned)host0,
+           (unsigned)ue_engine_snapshot(&r.e)->host_session_gen);
+    assert_status98(&r, &s, before);
+    assert(r.e.ctx.up.has_session && r.e.ctx.sm.state == UE_SM_ACTIVE);
+    assert(ue_engine_snapshot(&r.e)->host_session_gen == host0);
+    assert(r.e.ctx.mm.state == UE_MM_REGISTERED_HOME);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  a duplicate update Accept is answered #98, nothing dropped, "
+           "no second Complete ok\n");
+}
+
+/*
+ * The de-registration under way (5GMM-DEREGISTERED-INITIATED): an Accept
+ * with a new 5G-GUTI answers nothing. The stored 5G-GUTI stays, no
+ * Registration Complete leaves, the de-registration runs on under T3521.
+ */
+static void test_accept_during_deregistration_not_processed(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint8_t b[64], guti[sizeof(r.e.ctx.guti)];
+    size_t guti_len;
+    int n, before;
+
+    rig_init(&r, "208010123456789");
+    assert(rig_register(&r, &s));
+    before = r.ul_nas;
+    assert(ue_engine_request_deregistration(&r.e) == 0);
+    (void)rig_settle(&r);
+    assert(rig_wait_ul(&r, before, 3000));
+    assert(ue_mm_deregistration_running(&r.e.ctx.mm));
+    memcpy(guti, r.e.ctx.guti, sizeof(guti));
+    guti_len = r.e.ctx.guti_len;
+
+    n = accept_guti_all_inactive(b, sizeof(b), 0x07);
+    assert(n > 0);
+    before = r.ul_nas;
+    send_protected_settle(&r, &s, b, (size_t)n);
+    printf("  Accept during the de-registration: mm=%d proc=%d t3521=%d "
+           "guti_len=%zu (was %zu)\n", (int)r.e.ctx.mm.state,
+           (int)r.e.ctx.mm.procedure,
+           (int)ue_nas_timer_running(&r.e.ctx.mm.timers.t3521),
+           (size_t)r.e.ctx.guti_len, guti_len);
+    assert_status98(&r, &s, before);
+    assert(r.e.ctx.guti_len == guti_len &&
+           memcmp(r.e.ctx.guti, guti, guti_len) == 0);
+    assert(ue_mm_deregistration_running(&r.e.ctx.mm));
+    assert(r.e.ctx.mm.state == UE_MM_DEREGISTERED);
+    assert(ue_nas_timer_running(&r.e.ctx.mm.timers.t3521));
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  an Accept during the de-registration is answered #98, not "
+           "processed ok\n");
+}
+
+/*
+ * The PDU session status of an update's Accept (§5.5.1.3.4, 24501.txt:
+ * 8541-8542) against the host's session: one whose establishment request
+ * is out (PDU SESSION ACTIVE PENDING) is spared; one whose release request
+ * is out (PDU SESSION INACTIVE PENDING) is neither INACTIVE nor ACTIVE
+ * PENDING, and is released locally when reported inactive.
+ */
+static void test_accept_pdu_status_spares_establishing_host(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint8_t plain[256], psi, pti;
+    uint32_t host0;
+    int before, n;
+
+    rig_init(&r, "208010123456789");
+    assert(rig_register(&r, &s));
+    before = r.ul_nas;
+    r.e.ctx.data_wanted = true;
+    (void)rig_settle(&r);
+    assert(rig_wait_ul(&r, before, 3000));
+    n = rig_unprotect_ul(&r, &s, plain, sizeof(plain));
+    assert(n > 0 && ul_sm_type(plain, n, &psi, &pti) == SM_MT_EST_REQUEST);
+    assert(r.e.ctx.sm.state == UE_SM_ESTABLISHING);
+    host0 = ue_engine_snapshot(&r.e)->host_session_gen;
+
+    update_accept_with_status(&r, &s, true, 0x0000);
+    printf("  update Accept, host establishing: sm=%d gen %u -> %u\n",
+           (int)r.e.ctx.sm.state, (unsigned)host0,
+           (unsigned)ue_engine_snapshot(&r.e)->host_session_gen);
+    assert(r.e.ctx.sm.state == UE_SM_ESTABLISHING);
+    assert(ue_engine_snapshot(&r.e)->host_session_gen == host0);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  an update Accept spares the host session being established "
+           "ok\n");
+}
+
+static void test_accept_pdu_status_drops_releasing_host(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint8_t plain[256], psi, pti;
+    uint32_t host0;
+    int before, n;
+
+    rig_init(&r, "208010123456789");
+    (void)rig_host_session_up(&r, &s);
+    before = r.ul_nas;
+    assert(ue_engine_request_disconnect(&r.e) == 0);
+    (void)rig_settle(&r);
+    assert(rig_wait_ul(&r, before, 3000));
+    n = rig_unprotect_ul(&r, &s, plain, sizeof(plain));
+    assert(n > 0 && ul_sm_type(plain, n, &psi, &pti) == SM_MT_REL_REQUEST);
+    (void)rig_settle(&r);
+    assert(r.e.ctx.sm.state == UE_SM_RELEASING);
+    host0 = ue_engine_snapshot(&r.e)->host_session_gen;
+
+    update_accept_with_status(&r, &s, true, 0x0000);
+    printf("  update Accept, host releasing: sm=%d bound=%d gen %u -> %u "
+           "reason=%u\n", (int)r.e.ctx.sm.state, (int)r.e.ctx.up.has_session,
+           (unsigned)host0,
+           (unsigned)ue_engine_snapshot(&r.e)->host_session_gen,
+           (unsigned)ue_engine_snapshot(&r.e)->host_release_reason);
+    assert(r.e.ctx.sm.state == UE_SM_INACTIVE && !r.e.ctx.up.has_session);
+    assert(ue_engine_snapshot(&r.e)->host_session_gen == host0 + 1);
+    assert(ue_engine_snapshot(&r.e)->host_release_reason == UE_DROP_PDU_STATUS);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  an update Accept releases the host session being released "
+           "ok\n");
+}
+
 int main(void)
 {
     printf("ue_engine_ran_test\n");
@@ -7475,6 +7718,10 @@ int main(void)
     test_ue_dereg_radio_cycle_then_attach();
     test_release_before_initial_answer_counts_attempt();
     test_release_before_update_answer_counts_attempt();
+    test_duplicate_update_accept_not_processed();
+    test_accept_during_deregistration_not_processed();
+    test_accept_pdu_status_spares_establishing_host();
+    test_accept_pdu_status_drops_releasing_host();
     printf("ue_engine_ran_test: all passed\n");
     return 0;
 }

@@ -70,6 +70,7 @@
 #define NAS_5GMM_CAUSE_UE_SEC_CAP_MISMATCH    0x17  /* 23 */
 #define NAS_5GMM_CAUSE_SECURITY_MODE_REJECTED 0x18  /* 24 */
 #define NAS_5GMM_CAUSE_INVALID_MANDATORY_INFO 0x60  /* 96 */
+#define NAS_5GMM_CAUSE_MSG_TYPE_INCOMPAT_STATE 0x62 /* 98 */
 
 /* 5GS identity type, type of identity (§9.11.3.3): SUCI. */
 #define NAS_5GS_IDENTITY_TYPE_SUCI            0x01

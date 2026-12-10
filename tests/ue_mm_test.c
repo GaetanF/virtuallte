@@ -168,6 +168,7 @@ static void test_initial_substates(void)
 
     ue_mm_request_register(&mm);
     ue_mm_transition_to_registering(&mm);
+    ue_mm_on_registration_sent(&mm, 0);
     ue_mm_on_registration_accept(&mm);
     assert(mm.state == UE_MM_REGISTERED_HOME);
     assert(mm.substate == UE_MM_SUB_NORMAL_SERVICE);
@@ -185,6 +186,7 @@ static void test_update_keeps_registered(void)
     ue_mm_init(&mm, true, true);
     ue_mm_request_register(&mm);
     ue_mm_transition_to_registering(&mm);
+    ue_mm_on_registration_sent(&mm, 0);
     ue_mm_on_registration_accept(&mm);
     assert(mm.update_status == UE_5U1_UPDATED);
 
@@ -204,6 +206,7 @@ static void test_update_keeps_registered(void)
     ue_mm_transition_to_registering(&mm);   /* request sent */
     assert(mm.state == UE_MM_REGISTERED_HOME);
     assert(mm.proc_step == UE_MM_STEP_WAIT_REGISTRATION_RESPONSE);
+    ue_mm_on_registration_sent(&mm, 0);
     ue_mm_on_registration_accept(&mm);
     assert(mm.state == UE_MM_REGISTERED_HOME);
     assert(mm.procedure == UE_MM_PROC_IDLE);
@@ -405,6 +408,7 @@ static void mm_update_started(struct ue_mm_ctx *mm)
     ue_mm_init(mm, true, true);
     ue_mm_request_register(mm);
     ue_mm_transition_to_registering(mm);
+    ue_mm_on_registration_sent(mm, 0);
     ue_mm_on_registration_accept(mm);
     ue_mm_request_mobility_update(mm);
 }
@@ -1826,6 +1830,7 @@ static void mm_registered_idle_procedure(struct ue_mm_ctx *mm)
     ue_mm_init(mm, true, true);
     ue_mm_request_register(mm);
     ue_mm_transition_to_registering(mm);
+    ue_mm_on_registration_sent(mm, 0);
     ue_mm_on_registration_accept(mm);
 }
 
@@ -4064,9 +4069,39 @@ static void test_dereg_request_outside_registered(void)
            "nothing sent ok\n");
 }
 
+/*
+ * A Registration Accept that answers no Registration Request out (T3510
+ * not running, no discarded answer) is a message not compatible with the
+ * protocol state (TS 24.501 §7.4, 24501.txt:14296): MM is left as it is.
+ * Registered with no procedure, nothing changes; with an update asked for
+ * but not sent yet, that update stays to be sent.
+ */
+static void test_accept_without_request_out_changes_nothing(void)
+{
+    struct ue_mm_ctx mm, before;
+
+    mm_registered_with(&mm, &t3512_540s);
+    ue_mm_on_idle(&mm, 1000);
+    memcpy(&before, &mm, sizeof(mm));
+    ue_mm_on_registration_accept_ex(&mm, NULL);
+    assert(memcmp(&mm, &before, sizeof(mm)) == 0);
+
+    ue_mm_request_mobility_update(&mm);
+    assert(ue_mm_update_in_progress(&mm) && mm.register_requested);
+    memcpy(&before, &mm, sizeof(mm));
+    ue_mm_on_registration_accept_ex(&mm, NULL);
+    printf("  Accept with the update not sent: procedure=%d step=%d "
+           "register_requested=%d\n", (int)mm.procedure, (int)mm.proc_step,
+           (int)mm.register_requested);
+    assert(memcmp(&mm, &before, sizeof(mm)) == 0);
+    assert(ue_mm_update_in_progress(&mm) && mm.register_requested);
+    printf("  an Accept with no request out changes nothing ok\n");
+}
+
 int main(void)
 {
     printf("ue_mm_test\n");
+    test_accept_without_request_out_changes_nothing();
     test_permanent_reject_keeps_cause();
     test_raw_cause_kept(3, UE_REJECT_PERMANENT);
     test_raw_cause_kept(7, UE_REJECT_PERMANENT);

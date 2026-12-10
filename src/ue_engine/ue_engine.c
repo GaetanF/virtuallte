@@ -774,6 +774,17 @@ static void engine_clear_sm_runtime(struct ue_context *ctx)
 }
 
 /*
+ * The host's PDU session is established: bound to the user plane, ACTIVE,
+ * or RELEASING (PDU SESSION INACTIVE PENDING). One being established
+ * (ACTIVE PENDING) or INACTIVE is not.
+ */
+static bool engine_host_established(const struct ue_context *ctx)
+{
+    return ctx->up.has_session || ctx->sm.state == UE_SM_ACTIVE ||
+           ctx->sm.state == UE_SM_RELEASING;
+}
+
+/*
  * The host's PDU session ends: its user plane binding is dropped (kept, the
  * next link-up would resume it on a PSI the network no longer has), SM is
  * INACTIVE (unless the SM tick that asked for this already made it so), and
@@ -789,9 +800,7 @@ static void engine_drop_host_session(struct ue_context *ctx,
                                      enum ue_drop_reason why,
                                      uint8_t sm_cause)
 {
-    bool established = ctx->up.has_session ||
-                       ctx->sm.state == UE_SM_ACTIVE ||
-                       ctx->sm.state == UE_SM_RELEASING;
+    bool established = engine_host_established(ctx);
 
     if (ctx->up.has_session)
         ue_up_unbind_session(&ctx->up);
@@ -885,8 +894,7 @@ static void engine_reconcile_pdu_status(struct ue_context *ctx,
                                         uint16_t nw_status,
                                         enum ue_drop_reason why)
 {
-    bool host_held = ctx->up.has_session || ctx->sm.state == UE_SM_ACTIVE ||
-                     ctx->sm.state == UE_SM_RELEASING;
+    bool host_held = engine_host_established(ctx);
     int host_psi = engine_host_psi(ctx);
 
     if (host_held && host_psi &&
@@ -1317,6 +1325,7 @@ static void engine_process_nas_event(struct ue_context *ctx,
 {
     enum ue_mm_state mm_before;
     bool update_accept;
+    bool answers_request;
     enum ue_sm_state sm_before;
     enum ue_mm_procedure mm_proc_before;
     enum ue_sm_procedure sm_proc_before;
@@ -1324,6 +1333,10 @@ static void engine_process_nas_event(struct ue_context *ctx,
     enum ue_sm_proc_step sm_step_before;
 
     mm_before = ctx->mm.state;
+    /* A Registration Accept or Reject answers the Registration Request
+     * that has left and waits for its answer, if one does; its type is the
+     * one of that request. */
+    answers_request = ue_mm_answer_awaited(&ctx->mm);
     update_accept = ctx->mm.pending_reg_type != UE_MM_REG_INITIAL;
     sm_before = ctx->sm.state;
     mm_proc_before = ctx->mm.procedure;
@@ -1346,7 +1359,7 @@ static void engine_process_nas_event(struct ue_context *ctx,
         ctx->auth_challenge_open = true;
         ctx->auth_challenge_ms = now_ms;
     } else if ((event->type == UE_NAS_EVENT_REGISTRATION_ACCEPT &&
-                !event->unknown_comprehension_required) ||
+                answers_request && !event->unknown_comprehension_required) ||
                event->type == UE_NAS_EVENT_REGISTRATION_REJECT) {
         ctx->auth_challenge_open = false;
     }
@@ -1358,6 +1371,26 @@ static void engine_process_nas_event(struct ue_context *ctx,
 
     switch (event->type) {
     case UE_NAS_EVENT_REGISTRATION_ACCEPT:
+        /*
+         * An Accept that answers no Registration Request out (a duplicate,
+         * the answer to a procedure aborted since, one in
+         * 5GMM-DEREGISTERED-INITIATED) is a message not compatible with the
+         * protocol state: §7.4 has the UE "return a status message (5GMM
+         * STATUS [...]) with cause #98". It is not processed: no 5G-GUTI
+         * stored, no REGISTRATION COMPLETE, no TAI list, no PDU session
+         * status applied, MM untouched.
+         */
+        if (!answers_request) {
+            uint8_t sbuf[8];
+            int slen = ue_nas_encode_mm_status(
+                sbuf, sizeof(sbuf), NAS_5GMM_CAUSE_MSG_TYPE_INCOMPAT_STATE);
+
+            LOG_WRN(MM, "Registration Accept with no Registration Request "
+                    "waiting for it: not processed, 5GMM STATUS #98 sent");
+            if (slen > 0)
+                engine_send_nas_uplink(ctx, sbuf, slen, false);
+            break;
+        }
         /*
          * An IE unknown in the message and encoded as "comprehension
          * required" (TS 24.007 §11.2.5): §7.5.1 has the UE return a 5GMM
