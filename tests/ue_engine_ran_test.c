@@ -10953,7 +10953,7 @@ static void test_rls_loss_update_in_flight(void)
 {
     static struct engine_rig r;
     struct rig_sec s;
-    int before, setups;
+    int before, setups, regs;
 
     rig_init(&r, "208010123456789");
     assert(rig_register(&r, &s));
@@ -10981,14 +10981,17 @@ static void test_rls_loss_update_in_flight(void)
     rls_t3511_expires_unsent(&r);
     assert(r.e.ctx.mm.attempt_counter == 1);
 
-    /* The cell is back: the update owed leaves, once. */
+    /* The cell is back: the update owed leaves, once (one RRC setup, one
+     * Registration Request, and the return added no update of its own). */
     setups = r.setup_completes;
+    regs = r.reg_requests;
     setups_wanted = setups + 1;
     r.core_silent = false;
     r.answer_hb = true;
     assert(rig_pump(&r, 8000, setups_reached));
     (void)rig_run_until(&r, 10000, 100, NULL);
     assert(r.setup_completes == setups + 1);
+    assert(r.reg_requests == regs + 1);
 
     (void)ue_engine_set_radio(&r.e, false);
     rig_deinit(&r);
@@ -11887,6 +11890,198 @@ static void test_recover_sr_refused_by_t3346_runs_at_its_expiry(void)
            "the expiry ok\n");
 }
 
+/*
+ * Two procedures never run at once. A SIB1 of another area (§5.5.1.3.2 a)
+ * while a service request is in progress aborts it (§5.6.1.7 d) for the
+ * one mobility update; the latched data goes with it afterwards.
+ */
+static void test_trigger_a_during_sr_one_procedure(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint8_t plain[256];
+    int before, n, regs;
+
+    (void)sr_idle_ue(&r, &s);
+    sib1_send(&r, 1);
+    sr_start(&r, UE_SR_DATA, false, false, 0);
+    regs = r.reg_requests;
+    before = r.ul_nas;
+    sib1_send(&r, 2);
+    assert(rig_wait_ul(&r, before, 3000));
+    assert(r.e.ctx.mm.procedure == UE_MM_PROC_REGISTRATION);
+    assert(!ue_mm_service_request_awaited(&r.e.ctx.mm) &&
+           !ue_nas_timer_running(&r.e.ctx.mm.timers.t3517));
+    assert(ue_nas_timer_running(&r.e.ctx.mm.timers.t3510));
+    n = rig_unprotect_ul(&r, &s, plain, sizeof(plain));
+    assert(n > 3 && plain[2] == 0x41 && (plain[3] & 7) == 2);
+    assert(r.e.ctx.mm.pending_reg_trigger == UE_MM_REG_TRIGGER_MOBILITY_CHANGE);
+    /* The same SIB1 again changes nothing: one Registration Request. */
+    sib1_send(&r, 2);
+    (void)rig_settle(&r);
+    assert(r.reg_requests <= regs + 1 && r.ul_nas == before + 1);
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  SIB1 of another area during a service request: it ends, one "
+           "update goes ok\n");
+}
+
+/* The same SIB1 while update f is in flight: it is aborted and
+ * re-initiated at once as the mobility update (§5.5.1.3.7 f), no attempt
+ * counted, one procedure. */
+static void test_trigger_a_during_update_f_one_procedure(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint32_t attempt;
+
+    (void)back_connected_ue(&r, &s);
+    sib1_send(&r, 1);
+    rls_lose_cell(&r);
+    back_req0 = r.setup_requests;
+    setups_wanted = r.setup_completes + 1;
+    r.answer_hb = true;
+    assert(rig_pump(&r, 8000, back_setup_left));
+    assert(rig_pump(&r, 3000, setups_reached));
+    assert(r.e.ctx.mm.procedure == UE_MM_PROC_REGISTRATION);
+    assert(r.e.ctx.mm.pending_reg_trigger == UE_MM_REG_TRIGGER_LL_FAILURE);
+    attempt = r.e.ctx.mm.registration_attempt_id;
+    sib1_send(&r, 2);
+    assert(r.e.ctx.mm.procedure == UE_MM_PROC_REGISTRATION);
+    assert(r.e.ctx.mm.pending_reg_trigger == UE_MM_REG_TRIGGER_MOBILITY_CHANGE);
+    assert(r.e.ctx.mm.registration_attempt_id == attempt + 1);
+    assert(r.e.ctx.mm.attempt_counter == 0);
+    sib1_send(&r, 2);                         /* the repetition: nothing */
+    assert(r.e.ctx.mm.registration_attempt_id == attempt + 1);
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  SIB1 of another area during update f: one procedure, "
+           "re-initiated as a mobility update ok\n");
+}
+
+/*
+ * The periodic update owed (§5.3.7 NOTE 2) while a service request runs
+ * goes out once when that request ends without an Accept: aborted by T3517,
+ * or rejected.
+ */
+static void owed_periodic_setup(struct engine_rig *r, struct rig_sec *s)
+{
+    uint64_t t3512;
+
+    (void)sr_idle_ue(r, s);
+    rls_lose_cell(r);
+    t3512 = r->e.ctx.mm.timers.t3512.expires_ms;
+    (void)rig_run_until(r, t3512 + 1000 - rig_now(r), 1000, NULL);
+    assert(r->e.ctx.mm.t3512_pending);
+    assert(host_ul_packet(r) < 0);
+    (void)rig_settle(r);
+    back_req0 = r->setup_requests;
+    setups_wanted = r->setup_completes + 1;
+    r->answer_hb = true;
+    assert(rig_pump(r, 8000, back_setup_left));
+    assert(rig_pump(r, 3000, setups_reached));
+    assert(r->e.ctx.mm.procedure == UE_MM_PROC_SERVICE_REQUEST);
+    assert(r->e.ctx.mm.t3512_pending);
+}
+
+static void test_owed_periodic_after_sr_aborted(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint8_t plain[256];
+    int before, n;
+
+    owed_periodic_setup(&r, &s);
+    before = r.ul_nas;
+    (void)rig_run_until(&r, 16000, 100, NULL);    /* T3517 (15 s) expires */
+    assert(rig_wait_ul(&r, before, 3000));
+    n = rig_unprotect_ul(&r, &s, plain, sizeof(plain));
+    assert(n > 3 && plain[2] == 0x41 && (plain[3] & 7) == 3);
+    assert(!r.e.ctx.mm.t3512_pending);
+    assert(r.e.ctx.mm.procedure == UE_MM_PROC_REGISTRATION);
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  service request aborted by T3517: the periodic update owed "
+           "goes out once ok\n");
+}
+
+static void test_owed_periodic_after_sr_rejected(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint8_t plain[256];
+    int before, n;
+
+    owed_periodic_setup(&r, &s);
+    before = r.ul_nas;
+    sr_reject(&r, &s, 22, 0);                  /* congestion, no T3346 value */
+    (void)rig_settle(&r);
+    printf("  rejected #22: proc=%d t3346=%d pending=%d t3540=%d\n",
+           (int)r.e.ctx.mm.procedure,
+           (int)ue_nas_timer_running(&r.e.ctx.mm.timers.t3346),
+           (int)r.e.ctx.mm.t3512_pending,
+           (int)ue_nas_timer_running(&r.e.ctx.mm.timers.t3540));
+    assert(!r.e.ctx.mm.t3512_pending);
+    (void)rig_run_until(&r, 20000, 100, NULL);
+    assert(rig_wait_ul(&r, before, 3000));
+    n = rig_unprotect_ul(&r, &s, plain, sizeof(plain));
+    printf("  after the reject: %d UL NAS, last type 0x%02x reg type %u\n",
+           r.ul_nas - before, n > 2 ? plain[2] : 0u,
+           n > 3 ? (unsigned)(plain[3] & 7) : 0u);
+    assert(n > 3 && plain[2] == 0x41 && (plain[3] & 7) == 3);
+    assert(r.ul_nas == before + 1);       /* once */
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  service request rejected: the periodic update owed goes out "
+           "once ok\n");
+}
+
+/*
+ * Update f carries no Uplink data status: the user plane stays released
+ * after its Accept (§5.5.1.3.2 f, 24501.txt:7950). T3540 runs after the
+ * Accept (§5.3.1.3 b): the data the host sends meanwhile waits, no NAS
+ * message leaves; when T3540 has released N1 locally the data's service
+ * request (type data, §5.6.1.1) goes out on a new connection.
+ */
+static void test_ul_data_after_update_f_sends_sr(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint8_t psi;
+    int before, setups;
+
+    psi = back_connected_ue(&r, &s);
+    rls_lose_cell(&r);
+    back_req0 = r.setup_requests;
+    setups_wanted = r.setup_completes + 1;
+    r.answer_hb = true;
+    assert(rig_pump(&r, 8000, back_setup_left));
+    assert(rig_pump(&r, 3000, setups_reached));
+    back_update_accept(&r, &s, (uint16_t)(1u << psi));
+    assert(r.e.ctx.up.state == UE_UP_SUSPENDED);
+    assert(ue_nas_timer_running(&r.e.ctx.mm.timers.t3540));
+
+    before = r.ul_nas;
+    setups = r.setup_completes;
+    assert(host_ul_packet(&r) < 0);
+    (void)rig_settle(&r);
+    (void)rig_run_until(&r, 5000, 100, NULL);
+    assert(r.ul_nas == before && r.setup_completes == setups);
+    assert(r.e.ctx.mm.procedure == UE_MM_PROC_IDLE);
+
+    (void)rig_run_until(&r, 8000, 100, NULL);    /* T3540 (10 s) ends */
+    assert(!ue_nas_timer_running(&r.e.ctx.mm.timers.t3540));
+    setups_wanted = setups + 1;
+    assert(rig_pump(&r, 8000, setups_reached));
+    assert(r.last_setup_nas[9] == 0x4c &&
+           (r.last_setup_nas[10] >> 4) == UE_SR_DATA);
+    assert(r.e.ctx.mm.procedure == UE_MM_PROC_SERVICE_REQUEST);
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  UL data after update f: waits for T3540, then a service "
+           "request on a new connection ok\n");
+}
+
 int main(void)
 {
     printf("ue_engine_ran_test\n");
@@ -12028,6 +12223,11 @@ int main(void)
     test_forbidden_ta_deregistered_no_attempt_then_new_area();
     test_forbidden_ta_refuses_update_and_service_request();
     test_recover_sr_refused_by_t3346_runs_at_its_expiry();
+    test_trigger_a_during_sr_one_procedure();
+    test_trigger_a_during_update_f_one_procedure();
+    test_owed_periodic_after_sr_aborted();
+    test_owed_periodic_after_sr_rejected();
+    test_ul_data_after_update_f_sends_sr();
     test_back_after_t3512_expired_runs_periodic();
     test_back_sr_first_keeps_the_periodic_update_owed();
     test_rlf_with_t3582_running_sr();
