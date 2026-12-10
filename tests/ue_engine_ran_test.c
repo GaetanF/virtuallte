@@ -9458,6 +9458,13 @@ static void test_sr_t3517_expiry_and_t3525(void)
         assert(!ue_nas_timer_running(&r.e.ctx.mm.timers.t3517));
         assert(r.ul_nas == uls);
         assert(ue_nas_timer_running(&r.e.ctx.mm.timers.t3525) == (i == 5));
+        /* §5.6.1.7 a releases "the resources allocated for the service
+         * request", not the N1 connection (named where meant, 5356): the
+         * UE stays 5GMM-CONNECTED and no new request starts on it; the
+         * network's release, a lower layer failure or an RLF ends it, and
+         * the next request then goes through (the loop's next round). */
+        assert(!ue_engine_test_request_service(&r.e, rig_now(&r),
+                                               UE_SR_DATA, true, false, 0));
         rig_send_rrc_release(&r);
         assert(rig_pump(&r, 3000, rrc_idle));
     }
@@ -9544,6 +9551,137 @@ static void test_sr_accept_t3540_case_f(void)
     rig_deinit(&r);
     printf("  Service Accept: T3540 of case f ok\n");
 }
+
+/*
+ * The PDU session status of a Service Accept and of a Service Reject
+ * (§5.6.1.4.1, 24501.txt:10010-10012; §5.6.1.5, 10177-10179): a session the
+ * UE holds, neither INACTIVE nor ACTIVE PENDING, that the status gives as
+ * inactive is released locally, through the one path every PDU session
+ * status takes (UE_DROP_PDU_STATUS), the generation bumped once. A Service
+ * Reject's status is applied "if the message is integrity protected" only
+ * (10177): a plain one (before secure exchange) is not.
+ */
+static void sr_idle_both(struct engine_rig *r, struct rig_sec *s)
+{
+    rig_init(r, "208010123456789");
+    (void)rig_both_sessions_up(r, s);
+    r->e.ctx.data_wanted = false;       /* the host's session not asked again */
+    rig_send_rrc_release(r);
+    assert(rig_pump(r, 3000, rrc_idle));
+    assert(!r->e.ctx.n1_connected);
+}
+
+static void sr_answer_with_status(struct engine_rig *r, struct rig_sec *s,
+                                  bool accept, bool plain, uint8_t cause,
+                                  uint16_t status)
+{
+    uint8_t b[16];
+    int n = accept ? nb_service_accept(b, sizeof(b), true, status)
+                   : nb_service_reject(b, sizeof(b), cause, -1);
+
+    assert(n > 0);
+    if (!accept) {                      /* the status IE after the cause */
+        n += (int)nb__pdu_status(b + n, status);
+    }
+    if (plain)
+        send_plain_settle(r, b, (size_t)n);
+    else
+        send_protected_settle(r, s, b, (size_t)n);
+}
+
+static void test_sr_accept_pdu_status_reconciles(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint32_t host0, ims0;
+    int i;
+
+    for (i = 0; i < 4; i++) {
+        /* 0: omits the host (PSI 1); 1: omits the IMS (PSI 2); 2: lists
+         * both; 3: no status IE at all. */
+        static const uint16_t status[] = { 0x0004, 0x0002, 0x0006, 0 };
+
+        sr_idle_both(&r, &s);
+        host0 = ue_engine_snapshot(&r.e)->host_session_gen;
+        ims0 = ue_engine_snapshot(&r.e)->ims_session_gen;
+        sr_start(&r, UE_SR_DATA, false, false, 0);
+        if (i == 3) {
+            uint8_t b[8];
+            int n = nb_service_accept(b, sizeof(b), false, 0);
+
+            send_protected_settle(&r, &s, b, (size_t)n);
+        } else {
+            sr_answer_with_status(&r, &s, true, false, 0, status[i]);
+        }
+        printf("  accept status case %d: host has_session=%d gen %u -> %u, "
+               "ims active=%d gen %u -> %u\n", i,
+               (int)r.e.ctx.up.has_session, (unsigned)host0,
+               (unsigned)ue_engine_snapshot(&r.e)->host_session_gen,
+               (int)r.e.ctx.ims_pdu_active, (unsigned)ims0,
+               (unsigned)ue_engine_snapshot(&r.e)->ims_session_gen);
+        assert(r.e.ctx.mm.procedure == UE_MM_PROC_IDLE);
+        assert(r.e.ctx.up.has_session == (i != 0));
+        assert(r.e.ctx.ims_pdu_active == (i != 1));
+        assert(ue_engine_snapshot(&r.e)->host_session_gen ==
+               host0 + (i == 0 ? 1u : 0u));
+        assert(ue_engine_snapshot(&r.e)->ims_session_gen ==
+               ims0 + (i == 1 ? 1u : 0u));
+        if (i == 0)
+            assert(ue_engine_snapshot(&r.e)->host_release_reason ==
+                   UE_DROP_PDU_STATUS);
+        if (i == 1)
+            assert(ue_engine_snapshot(&r.e)->ims_release_reason ==
+                   UE_DROP_PDU_STATUS);
+        (void)ue_engine_set_radio(&r.e, false);
+        rig_deinit(&r);
+    }
+    printf("  a Service Accept's PDU session status releases what it omits, "
+           "once ok\n");
+}
+
+static void test_sr_reject_pdu_status_only_when_protected(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint32_t host0, ims0;
+    int plain;
+
+    for (plain = 0; plain < 2; plain++) {
+        sr_idle_both(&r, &s);
+        host0 = ue_engine_snapshot(&r.e)->host_session_gen;
+        ims0 = ue_engine_snapshot(&r.e)->ims_session_gen;
+        sr_start(&r, UE_SR_DATA, false, false, 0);
+        if (plain)
+            assert(!r.e.ctx.secure_exchange_established);
+        /* #111, an abnormal case (§5.6.1.7 i): REGISTERED, the status
+         * given as nothing active. */
+        sr_answer_with_status(&r, &s, false, plain != 0, 111, 0x0000);
+        printf("  %s reject with status 0: host has_session=%d gen %u -> "
+               "%u, ims active=%d gen %u -> %u mm=%d\n",
+               plain ? "plain" : "protected", (int)r.e.ctx.up.has_session,
+               (unsigned)host0,
+               (unsigned)ue_engine_snapshot(&r.e)->host_session_gen,
+               (int)r.e.ctx.ims_pdu_active, (unsigned)ims0,
+               (unsigned)ue_engine_snapshot(&r.e)->ims_session_gen,
+               (int)r.e.ctx.mm.state);
+        assert(r.e.ctx.mm.state == UE_MM_REGISTERED_HOME &&
+               r.e.ctx.mm.procedure == UE_MM_PROC_IDLE);
+        assert(r.e.ctx.up.has_session == (plain != 0));
+        assert(r.e.ctx.ims_pdu_active == (plain != 0));
+        assert(ue_engine_snapshot(&r.e)->host_session_gen ==
+               host0 + (plain ? 0u : 1u));
+        assert(ue_engine_snapshot(&r.e)->ims_session_gen ==
+               ims0 + (plain ? 0u : 1u));
+        if (!plain)
+            assert(ue_engine_snapshot(&r.e)->host_release_reason ==
+                   UE_DROP_PDU_STATUS);
+        (void)ue_engine_set_radio(&r.e, false);
+        rig_deinit(&r);
+    }
+    printf("  a Service Reject's PDU session status is applied only when "
+           "integrity protected ok\n");
+}
+
 
 int main(void)
 {
@@ -9720,6 +9858,8 @@ int main(void)
     test_sr_t3517_expiry_and_t3525();
     test_sr_answer_without_request_gets_status98();
     test_sr_accept_t3540_case_f();
+    test_sr_accept_pdu_status_reconciles();
+    test_sr_reject_pdu_status_only_when_protected();
     printf("ue_engine_ran_test: all passed\n");
     return 0;
 }

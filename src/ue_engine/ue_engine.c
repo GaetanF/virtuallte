@@ -492,9 +492,9 @@ static void engine_handle_rrc_release(struct ue_context *ctx, uint64_t now_ms)
      * layers before the REGISTRATION ACCEPT or REGISTRATION REJECT message
      * is received" (§5.5.1.2.7 e, §5.5.1.3.7 e) aborts the procedure and
      * counts the attempt, whether T3510 still supervises the request or
-     * its answer was discarded (§5.3.20.2 #62) and this release awaited. */
-    /* The same release before the SERVICE ACCEPT or SERVICE REJECT aborts
-     * the service request, counting nothing (§5.6.1.7 l). */
+     * its answer was discarded (§5.3.20.2 #62) and this release awaited. The
+     * same release before the SERVICE ACCEPT or SERVICE REJECT aborts the
+     * service request, counting nothing (§5.6.1.7 l). */
     if (ue_mm_answer_awaited(&ctx->mm) ||
         ue_mm_service_request_awaited(&ctx->mm)) {
         struct ue_mm_env mm_env = engine_mm_env(ctx);
@@ -3260,6 +3260,14 @@ static int engine_real_tick(struct ue_context *ctx, uint64_t now_ms)
                     "Deregistration Request (tx_id=%u)", ctx->rrc_setup_tx_id);
             engine_complete_rrc_setup(ctx, ctx->rrc_setup_tx_id, now_ms);
         }
+    }
+
+    /* No service request runs: what its Uplink data status IE was to ask
+     * is over, however it ended (expiry, lower layer failure, a
+     * registration that started, the Accept or Reject). */
+    if (ctx->mm.procedure != UE_MM_PROC_SERVICE_REQUEST) {
+        ctx->sr_has_ul_data = false;
+        ctx->sr_ul_data_psis = 0;
     }
 
     /*
