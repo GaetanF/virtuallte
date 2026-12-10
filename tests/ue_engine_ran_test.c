@@ -107,6 +107,8 @@
 #include "../src/ue_engine/ue_types.h"
 
 #include <assert.h>
+#include <errno.h>
+#include <stdlib.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <string.h>
@@ -688,6 +690,11 @@ static void test_rig_downlink_handled_on_virtual_time(void)
  * before a tick that changed the state (past_deadline_progressing is 0):
  * every timer fires at its own time, never on the tick after another.
  */
+static bool setup_requested_twice(struct engine_rig *r)
+{
+    return r->setup_requests >= 2;
+}
+
 static void test_rig_no_spin_invariant(void)
 {
     static struct engine_rig r;
@@ -721,7 +728,9 @@ static void test_rig_no_spin_invariant(void)
     assert(r.nospin_checks > 0);
     assert(r.nospin_armed_checks > 0);
     assert(r.deadline_ticks >= 3);   /* warning, T3510, setup timeout */
-    assert(r.setup_requests >= 2);   /* a setup started after the window */
+    /* A setup started after the window: the link identity renewed by the
+     * local release is acknowledged first, on the RLS clock (real time). */
+    assert(r.setup_requests >= 2 || rig_pump(&r, 4000, setup_requested_twice));
 
     (void)ue_engine_set_radio(&r.e, false);
     rig_deinit(&r);
@@ -1404,61 +1413,6 @@ static void test_t3510_core_silent(void)
     printf("  T3510 on a silent core ok\n");
 }
 
-static bool fb_second_discarded(struct engine_rig *r)
-{
-    return r->fb_discarded >= 1;
-}
-
-/*
- * A gNB that keeps the RRC context of a live STI: the first RRCSetupRequest
- * is answered and the gNB keeps an RRC context for the UE's STI. The core
- * never answers, the UE's registration attempt times out (T3510, TS 24.501 §5.5.1.2.7 case e) and it leaves
- * CONNECTED on its own, with no RRCRelease from the network. Its next
- * RRCSetupRequest comes while the UE's heartbeats keep the context alive,
- * and is discarded.
- */
-static void test_fb_discards_second_setup(void)
-{
-    static struct engine_rig r;
-    uint64_t hb_before;
-    uint64_t dl_before;
-    int setups_before;
-
-    rig_init(&r, "208010123456789");
-    r.fb_mode = true;
-    r.core_silent = true;
-    r.answer_setup = true;
-    assert(ue_engine_set_radio(&r.e, true) == 0);
-    assert(rig_pump(&r, 3000, core_silent_completed));
-    assert(r.fb_ctx_sti != 0);
-    assert(r.fb_ctx_sti == r.ue_sti_seen);
-    assert(r.fb_discarded == 0);
-
-    r.answer_setup = false;          /* nothing else would be answered */
-    setups_before = r.setup_requests;
-    dl_before = r.dl_sent;
-    hb_before = r.gnb_last_hb_rx_ms;
-    (void)rig_run_until(&r, 60000, 500, fb_second_discarded);
-    (void)rig_pump(&r, 200, fb_second_discarded);
-    printf("  live-context gNB: setup_requests %d -> %d discarded=%d rrc_state=%d "
-           "ctx_sti=%llx\n", setups_before, r.setup_requests,
-           r.fb_discarded, (int)r.e.ctx.rrc_state,
-           (unsigned long long)r.fb_ctx_sti);
-    assert(r.fb_discarded == 1);
-    assert(r.setup_requests == setups_before + 1);
-    assert(r.setup_completes == 1);            /* the discarded one is not */
-    assert(r.dl_sent == dl_before);            /* no RRCRelease, nothing */
-    assert(r.e.ctx.rrc_state == UE_RRC_SETUP_REQUESTED ||
-           r.e.ctx.rrc_state == UE_RRC_IDLE);  /* no RRC connection */
-    (void)rig_pump(&r, 1500, NULL);
-    assert(r.gnb_last_hb_rx_ms > hb_before);   /* heartbeats continue */
-    assert(r.fb_ctx_sti == r.ue_sti_seen);
-
-    (void)ue_engine_set_radio(&r.e, false);
-    rig_deinit(&r);
-    printf("  a live context discards the second setup request ok\n");
-}
-
 static bool fb_ctx_erased(struct engine_rig *r)
 {
     return r->fb_ctx_sti == 0;
@@ -1957,19 +1911,18 @@ static void confirm_5c_5e_retick(void)
 }
 
 /*
- * Repro (permanent setup block): the gNB keeps an RRC context for the UE's
- * STI, the core never answers, and the UE gives up after 15 s: it goes to
- * RRC idle on its own, with no RRCRelease, and keeps the same STI. Its
- * heartbeats keep the gNB's context alive, so the next RRCSetupRequest is
- * discarded: over 30 virtual seconds (real heartbeats alongside) it is
- * discarded and only the first setup ever completes: T3511 starts the next
- * attempt 10 s after T3510, and its RRCSetupRequest is discarded. The change
- * that renews the STI when the UE releases locally inverts this.
+ * Local release of N1 (T3510 on a silent core): the UE leaves CONNECTED on
+ * its own, with no RRCRelease. The gNB keeps its RRC context of the UE's STI
+ * for as long as heartbeats of that STI come, and discards a new
+ * RRCSetupRequest from it, so the UE takes a new STI with the release and
+ * sends the next RRCSetupRequest once it is acknowledged. Over 30 virtual
+ * seconds (T3511 starts the next attempt 10 s after T3510), then the real
+ * time its acknowledgement takes: the request is answered.
  */
-static void repro_setup_discarded_after_local_release_same_sti(void)
+static void test_local_release_renews_sti(void)
 {
     static struct engine_rig r;
-    uint64_t sti_first, hb_before;
+    uint64_t sti_first;
 
     rig_init(&r, "208010123456789");
     r.fb_mode = true;
@@ -1979,26 +1932,291 @@ static void repro_setup_discarded_after_local_release_same_sti(void)
     assert(rig_pump(&r, 3000, core_silent_completed));
     assert(r.fb_ctx_sti != 0);
     sti_first = r.ue_sti_seen;
-    hb_before = r.gnb_last_hb_rx_ms;
 
     (void)rig_run_until(&r, 30000, 500, NULL);
-    (void)rig_pump(&r, 1500, NULL);   /* real heartbeats still arriving */
-    printf("  local release, same STI: setup_requests=%d setup_completes=%d "
-           "discarded=%d rrc_state=%d mm.state=%d requested=%d sti %s\n",
+    (void)rig_pump(&r, 4000, second_setup_completed);
+    printf("  local release: setup_requests=%d setup_completes=%d "
+           "discarded=%d rrc_gen=%u sti %s\n",
            r.setup_requests, r.setup_completes, r.fb_discarded,
-           (int)r.e.ctx.rrc_state, (int)r.e.ctx.mm.state,
-           (int)r.e.ctx.mm.register_requested,
+           r.e.ctx.rrc_gen,
            r.ue_sti_seen == sti_first ? "unchanged" : "changed");
-    assert(r.fb_discarded >= 1);
-    assert(r.setup_completes == 1);
-    assert(r.ue_sti_seen == sti_first);
-    assert(r.fb_ctx_sti == sti_first);
-    assert(r.gnb_last_hb_rx_ms > hb_before);
+    assert(r.ue_sti_seen != sti_first);
+    assert(r.fb_discarded == 0);
+    assert(r.setup_completes == 2);
+    assert(r.fb_ctx_sti == r.ue_sti_seen);
+    assert(!r.e.ctx.sti_ack_wait);
 
     (void)ue_engine_set_radio(&r.e, false);
     rig_deinit(&r);
-    printf("  setup discarded after local release, same STI (current "
-           "behaviour) ok\n");
+    printf("  a local release renews the STI, the next setup is answered ok\n");
+}
+
+/* Pump until the gNB has served a UE heartbeat newer than the last one: the
+ * cell's last ack is then as young as it gets, which gives the tests below
+ * most of the 2000 ms before it is dropped. */
+static uint64_t sync_hb_seen;
+
+static bool hb_newer_than_sync(struct engine_rig *r)
+{
+    return r->gnb_last_hb_rx_ms != sync_hb_seen;
+}
+
+static void rig_sync_hb(struct engine_rig *r)
+{
+    sync_hb_seen = r->gnb_last_hb_rx_ms;
+    assert(rig_pump(r, 1500, hb_newer_than_sync));
+}
+
+static bool sti_ack_waiting(struct engine_rig *r)
+{
+    return r->e.ctx.sti_ack_wait;
+}
+
+static bool setup_requests_two(struct engine_rig *r)
+{
+    return r->setup_requests >= 2;
+}
+
+/* Up to the local release of the first connection (T3510 on a silent
+ * core), the UE's STI before it in *sti_first, and the T3511 start of the
+ * next attempt passed: the engine wants to set up again, a new STI waits
+ * for its acknowledgement. */
+static void rig_to_renewal(struct engine_rig *r, uint64_t *sti_first)
+{
+    rig_init(r, "208010123456789");
+    r->fb_mode = true;
+    r->core_silent = true;
+    r->answer_setup = true;
+    assert(ue_engine_set_radio(&r->e, true) == 0);
+    assert(rig_pump(r, 3000, core_silent_completed));
+    *sti_first = r->ue_sti_seen;
+}
+
+/* The new STI is not acknowledged: nothing is sent, however long the RRC
+ * setup has been wanted; once it is, the request follows within two
+ * heartbeat intervals. */
+static void test_setup_waits_for_ack_of_new_sti(void)
+{
+    static struct engine_rig r;
+    uint64_t sti_first;
+    int before;
+
+    rig_to_renewal(&r, &sti_first);
+    rig_sync_hb(&r);
+    r.answer_hb = false;
+    (void)rig_run_until(&r, 30000, 500, sti_ack_waiting);
+    assert(r.e.ctx.sti_ack_wait);
+    rig_advance(&r, 11000);                  /* T3511 has run out */
+    before = r.setup_requests;
+    /* The cell is not lost in that time (2000 ms from its last ack). */
+    (void)rig_pump(&r, 900, NULL);
+    printf("  new STI not acknowledged: setup_requests=%d (was %d) wait=%d\n",
+           r.setup_requests, before, (int)r.e.ctx.sti_ack_wait);
+    assert(r.setup_requests == before);
+    assert(r.e.ctx.sti_ack_wait);
+    assert(r.e.ctx.rrc_state == UE_RRC_IDLE);
+
+    r.answer_hb = true;
+    assert(rig_pump(&r, 2 * 1000 + 600, setup_requests_two));
+    assert(r.fb_discarded == 0);
+    assert(r.ue_sti_seen != sti_first);
+    assert(!r.e.ctx.sti_ack_wait);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  RRC setup waits for the acknowledgement of the new STI ok\n");
+}
+
+static bool released_idle_registered(struct engine_rig *r)
+{
+    return r->setup_completes == 1;
+}
+
+/* An RRCRelease from the network is not a local release: same STI. */
+static void test_rrc_release_keeps_sti(void)
+{
+    static struct engine_rig r;
+    uint64_t sti_first;
+
+    rig_to_renewal(&r, &sti_first);
+    assert(released_idle_registered(&r));
+    rig_send_rrc_release(&r);
+    (void)rig_pump(&r, 1500, NULL);
+    printf("  RRCRelease: sti %s wait=%d rrc_gen=%u\n",
+           r.ue_sti_seen == sti_first ? "unchanged" : "changed",
+           (int)r.e.ctx.sti_ack_wait, r.e.ctx.rrc_gen);
+    assert(r.ue_sti_seen == sti_first);
+    assert(!r.e.ctx.sti_ack_wait);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  an RRCRelease keeps the STI ok\n");
+}
+
+/* Acks of another cell do not open the gate. Two cells, A serving: after
+ * the renewal B acknowledges twice while A's acks are held. */
+static void test_other_cell_ack_does_not_open_gate(void)
+{
+    static struct engine_rig r;
+    uint64_t sti_first;
+    int base, before;
+
+    rig_init(&r, "208010123456789");
+    rig_add_cell2(&r, 0x0102030405060708ull, -90);
+    r.fb_mode = true;
+    r.core_silent = true;
+    r.answer_setup = true;
+    assert(ue_engine_set_radio(&r.e, true) == 0);
+    assert(rig_pump(&r, 3000, core_silent_completed));
+    sti_first = r.ue_sti_seen;
+    assert(r.cell2_acks >= 1);
+
+    rig_sync_hb(&r);
+    base = r.cell2_acks;
+    r.hold_acks = true;                       /* A: acks held from now */
+    (void)rig_run_until(&r, 30000, 500, sti_ack_waiting);
+    assert(r.e.ctx.sti_ack_wait);
+    rig_advance(&r, 11000);
+    before = r.setup_requests;
+    assert(rig_pump(&r, 1300, NULL));
+    printf("  other cell: B acks %d (+%d), A held %d, setup_requests=%d "
+           "(was %d) wait=%d\n", r.cell2_acks, r.cell2_acks - base,
+           r.held_count, r.setup_requests, before,
+           (int)r.e.ctx.sti_ack_wait);
+    assert(r.cell2_acks >= base + 2);
+    assert(r.held_count >= 1);
+    assert(r.setup_requests == before);
+    assert(r.e.ctx.sti_ack_wait);
+
+    rig_release_all_held(&r);                 /* A answers */
+    assert(rig_pump(&r, 2000, setup_requests_two));
+    assert(r.fb_discarded == 0);
+    assert(r.ue_sti_seen != sti_first);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  acks of another cell do not open the gate ok\n");
+}
+
+static bool one_ack_held(struct engine_rig *r)
+{
+    return r->held_count >= 1;
+}
+
+static bool two_acks_held(struct engine_rig *r)
+{
+    return r->held_count >= 2;
+}
+
+/* The ack of the last heartbeat of the old STI arrives after the renewal:
+ * it counts for one, and alone does not open the gate. */
+static void test_late_old_sti_ack_does_not_open_gate(void)
+{
+    static struct engine_rig r;
+    uint64_t sti_first;
+    int before, old_idx;
+
+    rig_to_renewal(&r, &sti_first);
+    rig_sync_hb(&r);
+    r.hold_acks = true;
+    assert(rig_pump(&r, 1500, one_ack_held));   /* a heartbeat in flight */
+    assert(r.held[0].ue_sti == sti_first);
+    old_idx = r.held_count - 1;
+    assert(r.held[old_idx].ue_sti == sti_first);
+    (void)rig_run_until(&r, 30000, 500, sti_ack_waiting);
+    assert(r.e.ctx.sti_ack_wait);
+    rig_advance(&r, 11000);
+    /* The heartbeat sent with the renewal reaches the gNB, still unanswered. */
+    assert(rig_pump(&r, 1500, two_acks_held));
+    assert(r.held[r.held_count - 1].ue_sti != sti_first);
+    before = r.setup_requests;
+
+    rig_release_held(&r, old_idx);             /* the late ack of the old STI */
+    (void)rig_pump(&r, 300, NULL);
+    printf("  late ack of the old STI: setup_requests=%d (was %d) wait=%d\n",
+           r.setup_requests, before, (int)r.e.ctx.sti_ack_wait);
+    assert(r.setup_requests == before);
+    assert(r.e.ctx.sti_ack_wait);
+
+    rig_release_held(&r, r.held_count - 1);    /* the next ack */
+    assert(rig_pump(&r, 1500, setup_requests_two));
+    assert(r.fb_discarded == 0);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  a late ack of the old STI does not open the gate ok\n");
+}
+
+/* The test binary's getentropy(): fails the draw numbered entropy_fail_at
+ * counted from the arming (0: none), else the C library's. */
+static _Atomic unsigned entropy_calls;
+static _Atomic unsigned entropy_fail_at;
+
+int getentropy(void *buf, size_t n)
+{
+    unsigned c = atomic_fetch_add(&entropy_calls, 1) + 1;
+    unsigned f = atomic_load(&entropy_fail_at);
+    uint8_t *b = buf;
+    static uint64_t x = 0x9e3779b97f4a7c15ull;
+
+    if (f != 0 && c == f) {
+        errno = EIO;
+        return -1;
+    }
+    for (size_t i = 0; i < n; i++) {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        b[i] = (uint8_t)(x >> 24);
+    }
+    return 0;
+}
+
+#if defined(__GLIBC__)
+int __getentropy_chk(void *buf, size_t n, size_t buflen);
+int __getentropy_chk(void *buf, size_t n, size_t buflen)
+{
+    if (n > buflen)
+        abort();
+    return getentropy(buf, n);
+}
+#endif
+
+/* No entropy for the new STI: it stays, a warning says so, and the
+ * RRCSetupRequest still waits for acknowledgements, which come. */
+static void test_entropy_failure_keeps_sti(void)
+{
+    static struct engine_rig r;
+    uint64_t sti_first;
+    int before;
+
+    rig_to_renewal(&r, &sti_first);
+    rig_sync_hb(&r);
+    atomic_store(&entropy_fail_at, atomic_load(&entropy_calls) + 1);
+    r.answer_hb = false;
+    (void)rig_run_until(&r, 30000, 500, sti_ack_waiting);
+    assert(r.e.ctx.sti_ack_wait);
+    assert(atomic_load(&entropy_calls) == atomic_load(&entropy_fail_at));
+    atomic_store(&entropy_fail_at, 0);
+    assert(r.e.ctx.ran.sti == sti_first);
+    rig_advance(&r, 11000);
+    before = r.setup_requests;
+    (void)rig_pump(&r, 600, NULL);
+    printf("  entropy failure: sti %s setup_requests=%d (was %d) wait=%d\n",
+           r.ue_sti_seen == sti_first ? "kept" : "changed",
+           r.setup_requests, before, (int)r.e.ctx.sti_ack_wait);
+    assert(r.ue_sti_seen == sti_first);
+    assert(r.setup_requests == before);
+    assert(r.e.ctx.sti_ack_wait);
+
+    r.answer_hb = true;
+    assert(rig_pump(&r, 2 * 1000 + 600, setup_requests_two));
+    assert(r.ue_sti_seen == sti_first);
+    assert(!r.e.ctx.sti_ack_wait);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  an entropy failure keeps the STI, the setup still waits ok\n");
 }
 
 /*
@@ -2714,8 +2932,9 @@ static void test_forbidden_plmn_ran_loss_then_cell(void)
     setups = r.setup_requests;
     r.e.ctx.sm.state = UE_SM_ACTIVE;
     /* A real loss: the gNB stops acknowledging heartbeats, the cell expires. */
+    ue_ran_transport_test_set_hb_timeout(&r.e.ctx.ran, 1500);
     r.answer_hb = false;
-    assert(rig_pump(&r, 2000 + r.e.ctx.ran.heartbeat_interval_ms + 1000,
+    assert(rig_pump(&r, 1500 + r.e.ctx.ran.heartbeat_interval_ms + 1000,
                     ran_lost));
     assert(rig_pump(&r, 2000, sm_not_active));   /* the loss was handled */
     assert(ran_lost(&r));
@@ -3581,7 +3800,11 @@ static void test_initial_reject9_without_release_t3540_then_retry(void)
     /* The retry is rejected #9 too: attempt 2. Its RRCSetupRequest needs
      * RRC idle, which only the local release gave. */
     rejects_wanted = 2;
-    assert(rig_run_until(&r, 11000, 100, second_reject9_counted));
+    /* The fresh RRC setup waits for the new STI's acknowledgement: the RLS
+     * clock, so a little real time after the virtual 10 s. */
+    (void)rig_run_until(&r, 11000, 100, second_reject9_counted);
+    assert(second_reject9_counted(&r) ||
+           rig_pump(&r, 4000, second_reject9_counted));
     printf("  T3540 and T3511 expiry: now=%llu setup_requests=%d "
            "reg_requests=%d counter=%u rrc=%d n1=%d\n",
            (unsigned long long)rig_now(&r), r.setup_requests, r.reg_requests,
@@ -6640,8 +6863,9 @@ static void test_red_after_ran_loss_registers_once(void)
     assert(rig_register(&r, &s));
     red_command_answered(&r, &s, true, true);
 
+    ue_ran_transport_test_set_hb_timeout(&r.e.ctx.ran, 1500);
     r.answer_hb = false;
-    assert(rig_pump(&r, 2000 + r.e.ctx.ran.heartbeat_interval_ms + 1000,
+    assert(rig_pump(&r, 1500 + r.e.ctx.ran.heartbeat_interval_ms + 1000,
                     ran_lost));
     (void)rig_run_until(&r, 500, 100, NULL);
     assert(!r.e.ctx.mm.config_update_registration_pending);
@@ -9102,6 +9326,14 @@ static void test_tick_follows_t3540_expiry(void)
      * engine's own next tick asks for with a service request. */
     assert(r.e.ctx.sm.state == UE_SM_INACTIVE && r.e.ctx.sm.connect_requested);
     assert(r.e.ctx.mm.procedure == UE_MM_PROC_SERVICE_REQUEST);
+    /* The release renewed the link identity: the RRC setup waits for its
+     * acknowledgement (RLS clock), then the same tick state goes on. */
+    assert(r.e.ctx.rrc_state == UE_RRC_IDLE && r.e.ctx.sti_ack_wait);
+    for (int i = 0; i < 400 && r.e.ctx.rrc_state != UE_RRC_SETUP_REQUESTED;
+         i++) {
+        (void)rig_serve(&r, 10);
+        assert(ue_engine_tick(&r.e, t) == 0);
+    }
     assert(r.e.ctx.rrc_state == UE_RRC_SETUP_REQUESTED);
     printf("  after T3540's expiry the held request asks for the connection "
            "on the engine's own next tick: rrc=%d procedure=%d ok\n",
@@ -10203,7 +10435,6 @@ int main(void)
     test_plain_dl_after_security_discarded();
     test_core_silent_mode();
     test_t3510_core_silent();
-    test_fb_discards_second_setup();
     test_fb_context_expires();
     test_fb_release_erases_context();
     test_paging_vector_golden();
@@ -10213,7 +10444,12 @@ int main(void)
     test_three_silent_core_windows_keep_trying();
     test_unanswered_setup_keeps_registering();
     confirm_5c_5e_retick();
-    repro_setup_discarded_after_local_release_same_sti();
+    test_local_release_renews_sti();
+    test_setup_waits_for_ack_of_new_sti();
+    test_rrc_release_keeps_sti();
+    test_other_cell_ack_does_not_open_gate();
+    test_late_old_sti_ack_does_not_open_gate();
+    test_entropy_failure_keeps_sti();
     test_release_waits_for_command();
     test_release_command_bumps_gen_and_unbinds();
     test_release_wait_expiry_unbinds();

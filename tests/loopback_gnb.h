@@ -314,6 +314,13 @@ static inline int loopback_gnb_extract_setup_complete_nas(const uint8_t *rrc,
  *               With answer_setup false, on_setup_complete fires on a
  *               completion the UE made up too: check answer_setup first.
  *
+ * Acknowledgements and cells:
+ *   hold_acks    heartbeat acks are queued in held[] instead of sent, to be
+ *                released one by one (rig_release_held) or all at once
+ *                (rig_release_all_held): an ack that arrives late.
+ *   rig_add_cell2  a second, weaker cell on its own endpoint, acknowledging
+ *                at once as sti2 (cell2_hbs / cell2_acks count it).
+ *
  * Modes:
  *   core_silent  the gNB takes the RRCSetupComplete (counted as above) and
  *                never calls on_setup_complete: no NAS answer ever comes.
@@ -345,6 +352,20 @@ struct engine_rig {
     uint64_t fb_ctx_last_hb_ms;     /* real ms of its last heartbeat */
     uint64_t fb_next_check_ms;      /* real ms of the next expiry check */
     int fb_discarded;               /* RRCSetupRequests discarded */
+    /* Acknowledgements held back (hold_acks): the UE STI of each heartbeat
+     * and who it came from, released one by one (rig_release_held) or
+     * dropped. Only the serving cell's (this rig's sti) are held. */
+    bool hold_acks;
+    struct { struct sockaddr_in to; uint64_t ue_sti; bool live; } held[16];
+    int held_count;
+    /* A second cell on its own endpoint (rig_add_cell2): weaker than the
+     * first, it acknowledges every heartbeat at once when cell2_answer. */
+    struct loopback_gnb gnb2;
+    bool cell2;
+    bool cell2_answer;
+    uint64_t sti2;
+    int cell2_dbm;
+    int cell2_hbs, cell2_acks;
     bool awaiting_complete;
     int setup_requests, setup_completes, reg_requests, ul_nas;
     unsigned auth_runs;             /* 5G-AKA runs the core has made */
@@ -519,6 +540,8 @@ static inline void rig_deinit(struct engine_rig *r)
     ue_engine_deinit(&r->e);          /* joins the transport's thread */
     pthread_cond_destroy(&r->ev_cond);
     pthread_mutex_destroy(&r->ev_lock);
+    if (r->cell2)
+        loopback_gnb_close(&r->gnb2);
     loopback_gnb_close(&r->gnb);
 }
 
@@ -584,6 +607,58 @@ static inline void rig_fb_check(struct engine_rig *r)
         r->fb_ctx_sti = 0;
 }
 
+/* A second cell (must be called before the radio is on): the UE gets a
+ * second gNB endpoint, whose cell answers as sti2 at dbm. */
+static inline void rig_add_cell2(struct engine_rig *r, uint64_t sti2, int dbm)
+{
+    int rc;
+
+    loopback_gnb_open(&r->gnb2);
+    r->cell2 = true;
+    r->cell2_answer = true;
+    r->sti2 = sti2;
+    r->cell2_dbm = dbm;
+    rc = ue_ran_transport_add_gnb(&r->e.ctx.ran, "127.0.0.1", r->gnb2.port);
+    assert(rc == 0);
+    (void)rc;
+}
+
+/* Hold index i of the held acknowledgements: send it now. */
+static inline void rig_release_held(struct engine_rig *r, int i)
+{
+    assert(i >= 0 && i < r->held_count && r->held[i].live);
+    loopback_gnb_send_hb_ack(&r->gnb, &r->held[i].to, r->sti, -80);
+    r->held[i].live = false;
+}
+
+/* Send every held acknowledgement still live, in order, and hold no more. */
+static inline void rig_release_all_held(struct engine_rig *r)
+{
+    r->hold_acks = false;
+    for (int i = 0; i < r->held_count; i++)
+        if (r->held[i].live)
+            rig_release_held(r, i);
+    r->held_count = 0;
+}
+
+/* The second cell's endpoint: a heartbeat is counted and answered. */
+static inline void rig_serve_cell2(struct engine_rig *r)
+{
+    struct ue_rls_message msg;
+    struct sockaddr_in from;
+    uint8_t buf[4096];
+
+    while (loopback_gnb_recv(&r->gnb2, 0, &msg, &from, buf, sizeof(buf)) >= 0) {
+        if (msg.type != UE_RLS_HEARTBEAT)
+            continue;
+        r->cell2_hbs++;
+        if (r->cell2_answer) {
+            loopback_gnb_send_hb_ack(&r->gnb2, &from, r->sti2, r->cell2_dbm);
+            r->cell2_acks++;
+        }
+    }
+}
+
 /* Serve one datagram from the UE, waiting up to timeout_ms: false when
  * none came. */
 static inline bool rig_serve(struct engine_rig *r, int timeout_ms)
@@ -593,6 +668,8 @@ static inline bool rig_serve(struct engine_rig *r, int timeout_ms)
     uint8_t buf[4096];
     int type;
 
+    if (r->cell2)
+        rig_serve_cell2(r);
     rig_fb_check(r);
     type = loopback_gnb_recv(&r->gnb, timeout_ms, &msg, &from, buf,
                              sizeof(buf));
@@ -608,8 +685,17 @@ static inline bool rig_serve(struct engine_rig *r, int timeout_ms)
         r->ue_sti_seen = msg.u.heartbeat.sti;
         if (r->fb_mode && r->fb_ctx_sti == msg.u.heartbeat.sti)
             r->fb_ctx_last_hb_ms = r->gnb_last_hb_rx_ms;
-        if (r->answer_hb)
-            loopback_gnb_send_hb_ack(&r->gnb, &from, r->sti, -80);
+        if (r->answer_hb) {
+            if (r->hold_acks) {
+                assert(r->held_count < 16);
+                r->held[r->held_count].to = from;
+                r->held[r->held_count].ue_sti = msg.u.heartbeat.sti;
+                r->held[r->held_count].live = true;
+                r->held_count++;
+            } else {
+                loopback_gnb_send_hb_ack(&r->gnb, &from, r->sti, -80);
+            }
+        }
         return true;
     }
     if (type != UE_RLS_PDU_TRANSMISSION ||

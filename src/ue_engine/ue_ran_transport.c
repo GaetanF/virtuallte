@@ -596,6 +596,8 @@ int ue_ran_transport_start(struct ue_ran_transport_ctx *t)
      * engine at the first step of this one, no cell heard. The engine
      * tracks the change itself by serving_epoch. */
     t->serving_changed = false;
+    t->renew_armed = false;
+    t->gate_open_wake = false;
     t->sti = sti;
     t->socket_fd = fd;
     t->state = UE_RAN_TRANSPORT_SEARCHING;
@@ -670,6 +672,8 @@ void ue_ran_transport_stop(struct ue_ran_transport_ctx *t)
     memset(t->cells, 0, sizeof(t->cells));
     t->cell_count = 0;
     set_serving_cell_locked(t, -1);
+    t->renew_armed = false;
+    t->gate_open_wake = false;
     /* A resolution in progress is abandoned (its helper killed). */
     if (t->dns_thread_started)
         dns_wake(t);
@@ -700,6 +704,39 @@ int ue_ran_transport_refresh_sti(struct ue_ran_transport_ctx *t)
     pthread_mutex_unlock(&t->link_lock);
     LOG_DBG(RAN, "RLS STI refreshed");
     return 0;
+}
+
+static void send_heartbeats_locked(struct ue_ran_transport_ctx *t);
+
+int ue_ran_transport_renew_sti(struct ue_ran_transport_ctx *t,
+                               uint32_t *ack_seq_at_renewal)
+{
+    uint64_t sti = 0;
+    int rc = 0;
+
+    if (!t)
+        return -1;
+    if (ran_draw_sti(&sti) < 0) {
+        LOG_WRN(RAN, "no entropy for a new RLS STI errno=%d: previous STI "
+                "kept", errno);
+        rc = -1;
+    }
+    /* STI, base and heartbeat under one hold of link_lock: an ack counted
+     * after the base answers a heartbeat sent after, or the one in flight. */
+    pthread_mutex_lock(&t->link_lock);
+    if (rc == 0)
+        t->sti = sti;
+    t->renew_base = atomic_load(&t->hb_ack_seq);
+    t->renew_armed = true;
+    t->gate_open_wake = false;
+    if (ack_seq_at_renewal)
+        *ack_seq_at_renewal = t->renew_base;
+    if (t->state != UE_RAN_TRANSPORT_IDLE)
+        send_heartbeats_locked(t);
+    pthread_mutex_unlock(&t->link_lock);
+    if (rc == 0)
+        LOG_DBG(RAN, "RLS STI renewed");
+    return rc;
 }
 
 void ue_ran_transport_deinit(struct ue_ran_transport_ctx *t)
@@ -884,11 +921,10 @@ static int send_to_addr_locked(struct ue_ran_transport_ctx *t,
 
 /* ---- Heartbeat send (rx thread) ---- */
 
-static void send_heartbeats(struct ue_ran_transport_ctx *t)
+static void send_heartbeats_locked(struct ue_ran_transport_ctx *t)
 {
     int i, enc_len;
 
-    pthread_mutex_lock(&t->link_lock);
     enc_len = ue_rls_encode_heartbeat(&t->rls_version, t->tx_buf, sizeof(t->tx_buf),
                                       t->sti, 0, 0, 0);
     for (i = 0; enc_len > 0 && i < t->gnb_count; i++) {
@@ -899,6 +935,12 @@ static void send_heartbeats(struct ue_ran_transport_ctx *t)
         send_to_addr_locked(t, (const struct sockaddr *)ep->addr_storage,
                             (socklen_t)ep->addr_len, t->tx_buf, (size_t)enc_len);
     }
+}
+
+static void send_heartbeats(struct ue_ran_transport_ctx *t)
+{
+    pthread_mutex_lock(&t->link_lock);
+    send_heartbeats_locked(t);
     pthread_mutex_unlock(&t->link_lock);
 }
 
@@ -965,6 +1007,15 @@ static void handle_heartbeat_ack(struct ue_ran_transport_ctx *t,
 
     /* Reselect serving cell on signal change */
     select_best_serving_cell(t);
+
+    if (cell->cell_id == t->serving_cell_id) {
+        uint32_t seq = atomic_fetch_add(&t->hb_ack_seq, 1) + 1;
+
+        if (t->renew_armed && (uint32_t)(seq - t->renew_base) >= 2) {
+            t->renew_armed = false;
+            t->gate_open_wake = true;
+        }
+    }
 
     pthread_mutex_unlock(&t->link_lock);
 }
@@ -1208,7 +1259,7 @@ static int ran_step(struct ue_ran_transport_ctx *t, int fd, uint64_t now_ms,
                     uint64_t *next_deadline_ms)
 {
     int events = 0, rx;
-    bool changed, serving_changed, more = false, hb_kick;
+    bool changed, serving_changed, gate_open, more = false, hb_kick;
     uint64_t next;
 
     expire_cells(t, now_ms);
@@ -1245,6 +1296,8 @@ static int ran_step(struct ue_ran_transport_ctx *t, int fd, uint64_t now_ms,
     changed = update_state_locked(t);
     serving_changed = t->serving_changed;
     t->serving_changed = false;
+    gate_open = t->gate_open_wake;
+    t->gate_open_wake = false;
     next = next_cell_expiry_locked(t);
     pthread_mutex_unlock(&t->link_lock);
 
@@ -1260,7 +1313,8 @@ static int ran_step(struct ue_ran_transport_ctx *t, int fd, uint64_t now_ms,
 
     /* Wake the engine without any transport lock held: it takes its own
      * lock, then rx_lock to dequeue. */
-    if ((changed || serving_changed || t->nas_queued) && t->on_event)
+    if ((changed || serving_changed || gate_open || t->nas_queued) &&
+        t->on_event)
         t->on_event(t->on_event_ctx);
     t->nas_queued = false;
 

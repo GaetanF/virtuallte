@@ -190,6 +190,7 @@ struct loopback {
     bool stop_during_auth;
     bool silent;             /* gNB unreachable: every datagram dropped */
     bool core_silent;        /* gNB up (heartbeats acked), core mute */
+    bool reg_silent;         /* the core never answers the Registration Request */
     int unanswered_est;      /* Establishment Requests the mute core saw */
     uint64_t last_est_ms;    /* ue_timers_now_ms() when it saw the last */
     const struct subscriber *sub;
@@ -375,7 +376,9 @@ static void loopback_handle(struct loopback *lb, const uint8_t *wire,
                           (const uint8_t[]){ 0x7e, 0x00, NAS_MSG_REGISTRATION_REQUEST },
                           3))
             lb->registration_requests++;
-        if (lb->sub->identity_request) {
+        if (lb->reg_silent) {
+            return;
+        } else if (lb->sub->identity_request) {
             const uint8_t identity_request[] = { 0x7e, 0, NAS_MSG_IDENTITY_REQUEST, 1 };
             send_nas(lb->fd, &lb->ue, identity_request, sizeof(identity_request));
         } else {
@@ -1020,6 +1023,68 @@ static void test_bridge_follows_advanced_clock(void)
     state_bridge_set_backstop(0);
 }
 
+static bool second_setup_request(const struct loopback *lb)
+{
+    return lb->setup_requests >= 2;
+}
+
+static bool first_setup_completed(const struct loopback *lb)
+{
+    return lb->setup_complete;
+}
+
+/* Serve the UE for up to ms of real time (the loopback's own pump counts the
+ * engine clock, which the test moves). */
+static bool pump_real(struct loopback *lb, uint64_t ms,
+                      bool (*done)(const struct loopback *))
+{
+    uint64_t end = mono_now_ms() + ms;
+
+    while (mono_now_ms() < end) {
+        if (done && done(lb))
+            return true;
+        (void)loopback_step(lb);
+    }
+    return done ? done(lb) : true;
+}
+
+/*
+ * The core never answers the Registration Request: T3510 releases N1 locally
+ * and the UE takes a new RLS STI, which its next RRCSetupRequest waits to see
+ * acknowledged twice. That request is not sent on any timer: the heartbeat
+ * ack that opens the gate wakes the engine (the backstop is off), which sends
+ * it. The clock is advanced past T3510 and then T3511 (the real heartbeat
+ * interval is 1 s, so the gate is still closed when T3511 has run out).
+ */
+static void test_new_sti_gate_wakes_engine(void)
+{
+    struct loopback lb = { .seq = 1, .sub = &default_subscriber,
+                           .reg_silent = true };
+    uint64_t start, took;
+
+    start_ue(&lb, NULL);
+    assert(pump_real(&lb, 10000, first_setup_completed));
+    assert(lb.setup_requests == 1);
+    lb.setup = false;                        /* the gNB takes the next one */
+    lb.setup_complete = false;
+
+    ue_timers_test_advance_ms(15001);        /* T3510 */
+    (void)pump_real(&lb, 100, NULL);
+    ue_timers_test_advance_ms(10001);        /* T3511 */
+    start = mono_now_ms();
+    (void)pump_real(&lb, 300, NULL);
+    assert(lb.setup_requests == 1);          /* new STI not acknowledged yet */
+    assert(pump_real(&lb, 3000, second_setup_request));
+    took = mono_now_ms() - start;
+    printf("  new STI: RRCSetupRequest %llu ms after T3511, no backstop\n",
+           (unsigned long long)took);
+    assert(took < 3000);
+    assert(lb.setup_requests == 2);
+
+    state_bridge_shutdown_default();
+    close(lb.fd);
+}
+
 static bool got_identity_request(const struct loopback *lb)
 {
     return lb->identity_requests >= 1;
@@ -1341,6 +1406,7 @@ int main(void)
     test_wake_stats_counts_one_event_wake();
     /* Early: the scenarios below then run with an advanced clock. */
     test_bridge_follows_advanced_clock();
+    test_new_sti_gate_wakes_engine();
     run_scenario_with(&visited_2digit, false, 0);
     run_scenario_with(&visited_3digit, false, 0);
     run_scenario(false, 0);

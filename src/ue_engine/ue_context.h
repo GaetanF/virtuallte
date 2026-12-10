@@ -70,6 +70,15 @@ struct ue_context {
     /* RRC connection state */
     enum ue_rrc_state rrc_state;
     uint64_t rrc_setup_request_ms;  /* timestamp of last RRCSetupRequest */
+    /* +1 per local release of N1 and per new RRC establishment: what a
+     * late event of an older connection is told apart by. */
+    uint32_t rrc_gen;
+    /* The RLS link identity was renewed by a local release of N1: no
+     * RRCSetupRequest until the serving cell has acknowledged twice the
+     * heartbeats counted from sti_ack_base (ran.hb_ack_seq). Counters only,
+     * never a time. */
+    bool sti_ack_wait;
+    uint32_t sti_ack_base;
 
     /* Post-RRCSetupComplete tracking (REAL backend) */
     uint64_t rrc_setup_complete_ms;  /* timestamp of RRCSetupComplete sent */

@@ -127,6 +127,18 @@ struct ue_ran_transport_ctx {
      * woke the engine (cleared by ran_step, which then wakes it). */
     bool serving_changed;
 
+    /* Heartbeat acks received from the serving cell, +1 each (rx thread,
+     * under link_lock; read lock-free by the engine). Acks of any other
+     * cell only update that cell's dBm. Never reset, so a difference of
+     * two readings is the number of acks between them. */
+    _Atomic uint32_t hb_ack_seq;
+    /* Under link_lock: a renewal (renew_sti) is waiting for its second
+     * serving-cell ack, counted from renew_base; the ack that gets there
+     * sets gate_open_wake, which ran_step turns into an engine wake-up. */
+    bool renew_armed;
+    uint32_t renew_base;
+    bool gate_open_wake;
+
     /* UE identity for RLS, also the RRCSetupRequest randomValue. Drawn
      * from the system entropy source at every start and context reset
      * (refresh_sti), never 0 once started. Written under link_lock; the
@@ -274,6 +286,19 @@ int ue_ran_transport_start(struct ue_ran_transport_ctx *t);
 void ue_ran_transport_stop(struct ue_ran_transport_ctx *t);
 /* New STI (context reset): 0, or -1 with the previous one kept. */
 int ue_ran_transport_refresh_sti(struct ue_ran_transport_ctx *t);
+/*
+ * A new link identity while the session runs: draws a new STI (the previous
+ * one is never reused), records hb_ack_seq in *ack_seq_at_renewal (also on
+ * failure, may be NULL) and sends one heartbeat now to every endpoint. The
+ * serving-cell ack count reaching that value + 2 wakes the engine (event
+ * callback, rx thread). The gNB discards an RRCSetupRequest from an STI it
+ * still holds a context for; a new one is acknowledged, hence known to it,
+ * once two acks followed (an ack carries no UE STI: one heartbeat of the
+ * old STI may still be in flight). 0, or -1 with the previous STI kept
+ * (logged), the renewal heartbeat and the wake-up still armed.
+ */
+int ue_ran_transport_renew_sti(struct ue_ran_transport_ctx *t,
+                               uint32_t *ack_seq_at_renewal);
 void ue_ran_transport_deinit(struct ue_ran_transport_ctx *t);
 
 /*

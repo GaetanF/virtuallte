@@ -45,6 +45,7 @@ struct ue_engine_progress {
     bool nas_sec_active;     /* a held 5GSM request leaves once it is set */
     bool ul_pending;         /* uplink data waits for the connection (latch) */
     bool nas_held;           /* an engine-built 5GSM message waits for N1   */
+    bool sti_gate_open;      /* no RRCSetupRequest held for a new STI's ack */
     uint32_t ran_serving_epoch;
 };
 void ue_engine_progress_mark(const struct ue_engine *engine,

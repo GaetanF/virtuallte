@@ -588,11 +588,42 @@ static void engine_handle_rrc_release(struct ue_context *ctx, uint64_t now_ms)
     engine_apply_mm_actions(ctx, actions, now_ms);
 }
 
+/* Two serving-cell heartbeat acks counted after the renewal: the first may
+ * answer the heartbeat of the old STI that was in flight (an ack carries no
+ * UE STI), so only the second proves the new one reached the gNB. */
+#define ENGINE_STI_ACKS 2u
+
+static bool engine_sti_gate_closed(const struct ue_context *ctx)
+{
+    return ctx->sti_ack_wait &&
+           (uint32_t)(atomic_load(&ctx->ran.hb_ack_seq) - ctx->sti_ack_base) <
+               ENGINE_STI_ACKS;
+}
+
+/* The gNB keeps its RRC context of an STI as long as heartbeats of that STI
+ * come, and discards a new RRCSetupRequest from it. A new link identity,
+ * acknowledged before the next RRCSetupRequest, is what lets a new
+ * connection be set up after the UE let go of the old one on its own. */
+static void engine_renew_link_identity(struct ue_context *ctx)
+{
+    uint32_t base = 0;
+
+    ctx->rrc_gen++;
+    if (ue_ran_transport_renew_sti(&ctx->ran, &base) != 0)
+        LOG_WRN(RRC, "link identity not renewed: the request waits for an "
+                "acknowledgement of the current one");
+    ctx->sti_ack_base = base;
+    ctx->sti_ack_wait = true;
+    LOG_DBG(RRC, "link identity renewed, RRC setup waits for its "
+            "acknowledgement");
+}
+
 /* The N1 signalling connection is released locally: RRC is idle, with no
  * message to the network. */
 static void engine_local_release_n1(struct ue_context *ctx, uint64_t now_ms)
 {
     engine_enter_rrc_idle(ctx, now_ms);
+    engine_renew_link_identity(ctx);
     LOG_INF(RRC, "N1 signalling connection released locally");
 }
 
@@ -1083,6 +1114,7 @@ static void engine_forget_network_context(struct ue_context *ctx,
     ctx->nas_hold.len = 0;
     /* On failure (logged) the previous STI, also entropy-drawn, stays. */
     (void)ue_ran_transport_refresh_sti(&ctx->ran);
+    ctx->sti_ack_wait = false;   /* the gNB has no context of the old one */
 
     /*
      * The serving cell is the network's too: the next one heard is a first
@@ -2934,8 +2966,13 @@ static void engine_initiate_rrc_setup(struct ue_context *ctx, uint64_t now_ms)
                                       ? ctx->rrc_pending_cause
                                       : UE_RRC_CAUSE_MO_SIGNALLING;
     uint64_t s_tmsi = 0, id39 = 0;
-    bool part1 = engine_nas_provides_s_tmsi(ctx, &s_tmsi);
+    bool part1;
 
+    if (engine_sti_gate_closed(ctx))
+        return;
+    ctx->sti_ack_wait = false;
+    ctx->rrc_gen++;
+    part1 = engine_nas_provides_s_tmsi(ctx, &s_tmsi);
     ctx->rrc_pending_cause = 0;
     ctx->rrc_s_tmsi_part1_sent = false;
     ctx->rrc_state = UE_RRC_SETUP_REQUESTED;
@@ -3440,7 +3477,7 @@ static int engine_real_tick(struct ue_context *ctx, uint64_t now_ms)
      * T3502 holds the next attempt no procedure runs, and nothing is set
      * up, though the registration is still requested.
      */
-    if (ctx->rrc_state == UE_RRC_IDLE &&
+    if (ctx->rrc_state == UE_RRC_IDLE && !engine_sti_gate_closed(ctx) &&
         ue_ran_transport_is_connected(&ctx->ran) &&
         ctx->mm.register_requested &&
         ctx->mm.procedure == UE_MM_PROC_REGISTRATION) {
@@ -3457,7 +3494,7 @@ static int engine_real_tick(struct ue_context *ctx, uint64_t now_ms)
      */
     if (ue_mm_deregistration_running(&ctx->mm) && ctx->mm.dereg_unsent &&
         !ctx->n1_connected && ue_ran_transport_is_connected(&ctx->ran)) {
-        if (ctx->rrc_state == UE_RRC_IDLE) {
+        if (ctx->rrc_state == UE_RRC_IDLE && !engine_sti_gate_closed(ctx)) {
             LOG_INF(RRC, "initiating RRC setup (Deregistration Request)");
             ctx->rrc_pending_cause = UE_RRC_CAUSE_MO_SIGNALLING;
             engine_initiate_rrc_setup(ctx, now_ms);
@@ -3498,7 +3535,7 @@ static int engine_real_tick(struct ue_context *ctx, uint64_t now_ms)
      */
     if (ue_mm_service_request_unsent(&ctx->mm) && !ctx->n1_connected &&
         ue_ran_transport_is_connected(&ctx->ran)) {
-        if (ctx->rrc_state == UE_RRC_IDLE) {
+        if (ctx->rrc_state == UE_RRC_IDLE && !engine_sti_gate_closed(ctx)) {
             LOG_INF(RRC, "initiating RRC setup (Service Request)");
             ctx->rrc_pending_cause = engine_sr_est_cause(ctx);
             engine_initiate_rrc_setup(ctx, now_ms);
@@ -3816,6 +3853,7 @@ void ue_engine_progress_mark(const struct ue_engine *engine,
     out->nas_sec_active = ctx->nas_sec.active;
     out->ul_pending = ue_up_ul_pending(&ctx->up);
     out->nas_held = ctx->nas_hold.len != 0;
+    out->sti_gate_open = !engine_sti_gate_closed(ctx);
     out->ran_serving_epoch = atomic_load(&ctx->ran.serving_epoch);
 }
 
