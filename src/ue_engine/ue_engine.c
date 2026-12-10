@@ -1372,13 +1372,39 @@ static void engine_process_nas_event(struct ue_context *ctx,
     switch (event->type) {
     case UE_NAS_EVENT_REGISTRATION_ACCEPT:
         /*
-         * An Accept that answers no Registration Request out (a duplicate,
-         * the answer to a procedure aborted since, one in
-         * 5GMM-DEREGISTERED-INITIATED) is a message not compatible with the
-         * protocol state: §7.4 has the UE "return a status message (5GMM
-         * STATUS [...]) with cause #98". It is not processed: no 5G-GUTI
-         * stored, no REGISTRATION COMPLETE, no TAI list, no PDU session
-         * status applied, MM untouched.
+         * An Accept that answers no Registration Request out, registered
+         * with no procedure running, carrying the 5G-GUTI the UE stores:
+         * the AMF's retransmission on T3550's expiry (§5.5.1.2.8 c,
+         * §5.5.1.3.8 c) of the Accept the UE took, its REGISTRATION
+         * COMPLETE lost. The Complete that acknowledges the 5G-GUTI
+         * (§5.5.1.2.4, §5.5.1.3.4: "If the REGISTRATION ACCEPT message
+         * contains a 5G-GUTI, the UE shall return a REGISTRATION COMPLETE
+         * message") leaves again, and only it: nothing else of the Accept
+         * is processed, MM is untouched.
+         */
+        if (!answers_request && ctx->mm.state == UE_MM_REGISTERED_HOME &&
+            ctx->mm.procedure == UE_MM_PROC_IDLE && event->has_guti &&
+            event->guti_len > 0 && event->guti_len == ctx->guti_len &&
+            memcmp(event->guti, ctx->guti, ctx->guti_len) == 0) {
+            uint8_t nas_buf[16];
+            int nas_len = ue_nas_encode_registration_complete(nas_buf,
+                                                              sizeof(nas_buf));
+
+            if (nas_len > 0) {
+                LOG_INF(NAS, "Registration Accept retransmitted: "
+                        "Registration Complete sent again");
+                engine_send_nas_uplink(ctx, nas_buf, nas_len, false);
+            }
+            break;
+        }
+        /*
+         * Any other Accept that answers no Registration Request out (the
+         * answer to a procedure aborted since, one in
+         * 5GMM-DEREGISTERED-INITIATED, one with another 5G-GUTI or none) is
+         * a message not compatible with the protocol state: §7.4 has the UE
+         * "return a status message (5GMM STATUS [...]) with cause #98". It
+         * is not processed: no 5G-GUTI stored, no REGISTRATION COMPLETE, no
+         * TAI list, no PDU session status applied, MM untouched.
          */
         if (!answers_request) {
             uint8_t sbuf[8];

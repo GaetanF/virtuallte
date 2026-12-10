@@ -7418,13 +7418,37 @@ static int accept_guti_all_inactive(uint8_t *b, size_t cap, uint8_t tmsi_lsb)
 }
 
 /*
- * The update's Accept is taken (Registration Complete), the host's session
- * comes up, then the same Accept arrives again (an AMF retransmission, new
- * COUNT): it answers nothing. Its stale status would drop the session it
- * does not list; the session stays, its generation does not move, and the
- * only answer is the 5GMM STATUS #98.
+ * A retransmitted Accept (T3550, §5.5.1.3.8 c, 24501.txt:9267-9268: "the
+ * AMF shall retransmit the REGISTRATION ACCEPT message"), with the 5G-GUTI
+ * the UE already stores: the Registration Complete that acknowledges it
+ * (8254: "If the REGISTRATION ACCEPT message contains a 5G-GUTI, the UE
+ * shall return a REGISTRATION COMPLETE message") leaves again, and nothing
+ * else of the Accept is processed. Exactly one uplink: 7e 00 43, protected.
  */
-static void test_duplicate_update_accept_not_processed(void)
+static void assert_complete_only(struct engine_rig *r, struct rig_sec *s,
+                                 int before)
+{
+    uint8_t plain[64];
+    int n;
+
+    assert(rig_wait_ul(r, before, 3000));
+    n = rig_unprotect_ul(r, s, plain, sizeof(plain));
+    printf("  answer to the retransmitted Accept: n=%d %02x %02x %02x\n", n,
+           plain[0], plain[1], plain[2]);
+    assert(n == 3 && ul_is(plain, n, 0x43));
+    (void)rig_pump(r, 300, NULL);
+    assert(r->ul_nas == before + 1);
+}
+
+/*
+ * The update's Accept is taken (Registration Complete), the host's session
+ * comes up, then the same Accept arrives again (the AMF's T3550
+ * retransmission, new COUNT). It answers no request out: its stale status
+ * would drop the session it does not list. The session stays, its
+ * generation does not move, and the only answer is the Registration
+ * Complete again.
+ */
+static void test_duplicate_update_accept_acknowledged_again(void)
 {
     static struct engine_rig r;
     struct rig_sec s;
@@ -7455,15 +7479,84 @@ static void test_duplicate_update_accept_not_processed(void)
            (int)r.e.ctx.up.has_session, (int)r.e.ctx.sm.state,
            (unsigned)host0,
            (unsigned)ue_engine_snapshot(&r.e)->host_session_gen);
-    assert_status98(&r, &s, before);
+    assert_complete_only(&r, &s, before);
     assert(r.e.ctx.up.has_session && r.e.ctx.sm.state == UE_SM_ACTIVE);
     assert(ue_engine_snapshot(&r.e)->host_session_gen == host0);
+    assert(r.e.ctx.mm.state == UE_MM_REGISTERED_HOME);
+    assert(r.e.ctx.mm.procedure == UE_MM_PROC_IDLE);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  a retransmitted update Accept gets the Complete again, nothing "
+           "dropped ok\n");
+}
+
+/*
+ * The same for an initial registration (§5.5.1.2.8 c, 24501.txt:7806-7807;
+ * 7023): the rig's Accept (5G-GUTI ...01) again after its Complete. Only
+ * the Complete leaves; MM, the 5G-GUTI and the TAI list stay as they are.
+ */
+static void test_duplicate_initial_accept_acknowledged_again(void)
+{
+    static const uint8_t accept[] = {
+        0x7e, 0x00, 0x42, 0x01, 0x01, 0x77, 0x00, 0x0b, 0xf2,
+        0x02, 0xf8, 0x10, 0x01, 0x00, 0x40, 0x00, 0x00, 0x00, 0x01
+    };
+    static struct engine_rig r;
+    struct rig_sec s;
+    struct ue_mm_ctx mm_before;
+    int before;
+
+    rig_init(&r, "208010123456789");
+    assert(rig_register(&r, &s));
+    memcpy(&mm_before, &r.e.ctx.mm, sizeof(mm_before));
+    before = r.ul_nas;
+    send_protected_settle(&r, &s, accept, sizeof(accept));
+    assert_complete_only(&r, &s, before);
+    assert(r.e.ctx.mm.state == UE_MM_REGISTERED_HOME);
+    assert(r.e.ctx.mm.procedure == UE_MM_PROC_IDLE);
+    assert(r.e.ctx.mm.attempt_counter == mm_before.attempt_counter);
+    assert(r.e.ctx.mm.timers.t3512_value_ms ==
+           mm_before.timers.t3512_value_ms);
+    assert(!ue_nas_timer_running(&r.e.ctx.mm.timers.t3540) ||
+           r.e.ctx.mm.timers.t3540.expires_ms ==
+           mm_before.timers.t3540.expires_ms);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  a retransmitted initial Accept gets the Complete again ok\n");
+}
+
+/*
+ * Registered, no procedure, an Accept with a 5G-GUTI other than the one
+ * stored: no Accept of the UE's last registration, so not a retransmission.
+ * It is a message not compatible with the protocol state (§7.4,
+ * 24501.txt:14296): 5GMM STATUS #98, the stored 5G-GUTI kept.
+ */
+static void test_stray_accept_other_guti_status98(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint8_t b[64], guti[sizeof(r.e.ctx.guti)];
+    size_t guti_len;
+    int n, before;
+
+    rig_init(&r, "208010123456789");
+    assert(rig_register(&r, &s));
+    memcpy(guti, r.e.ctx.guti, sizeof(guti));
+    guti_len = r.e.ctx.guti_len;
+    n = accept_guti_all_inactive(b, sizeof(b), 0x07);
+    assert(n > 0);
+    before = r.ul_nas;
+    send_protected_settle(&r, &s, b, (size_t)n);
+    assert_status98(&r, &s, before);
+    assert(r.e.ctx.guti_len == guti_len &&
+           memcmp(r.e.ctx.guti, guti, guti_len) == 0);
     assert(r.e.ctx.mm.state == UE_MM_REGISTERED_HOME);
 
     (void)ue_engine_set_radio(&r.e, false);
     rig_deinit(&r);
-    printf("  a duplicate update Accept is answered #98, nothing dropped, "
-           "no second Complete ok\n");
+    printf("  an Accept with another 5G-GUTI is answered #98 ok\n");
 }
 
 /*
@@ -7882,7 +7975,9 @@ int main(void)
     test_ue_dereg_radio_cycle_then_attach();
     test_release_before_initial_answer_counts_attempt();
     test_release_before_update_answer_counts_attempt();
-    test_duplicate_update_accept_not_processed();
+    test_duplicate_update_accept_acknowledged_again();
+    test_duplicate_initial_accept_acknowledged_again();
+    test_stray_accept_other_guti_status98();
     test_accept_during_deregistration_not_processed();
     test_accept_pdu_status_spares_establishing_host();
     test_accept_pdu_status_drops_releasing_host();
