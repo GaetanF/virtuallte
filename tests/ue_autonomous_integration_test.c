@@ -204,6 +204,89 @@ static int reg_type_in(const uint8_t *buf, size_t len)
     return (int)(v & 7);
 }
 
+/* The byte at bit offset at of an UPER RRC buffer, -1 past its end. */
+static int bits_byte(const uint8_t *buf, size_t len, size_t at)
+{
+    size_t byte = at / 8, shift = at % 8;
+    unsigned v;
+
+    if (byte >= len || (shift && byte + 1 >= len))
+        return -1;
+    v = (unsigned)(buf[byte] << shift) & 0xff;
+    if (shift)
+        v |= buf[byte + 1] >> (8 - shift);
+    return (int)v;
+}
+
+/* What the scripted core reads of a Registration Request (24501 §8.2.6). */
+struct reg_request_info {
+    bool seen;
+    int sht;            /* security header type: 0 plain, 1 integrity protected */
+    int reg_type;       /* 5GS registration type */
+    int id_type;        /* 5GS mobile identity type: 1 SUCI, 2 5G-GUTI */
+    int ul_status;      /* Uplink data status (IEI 0x40), -1 absent */
+    int pdu_status;     /* PDU session status (IEI 0x50), -1 absent */
+};
+
+static struct reg_request_info parse_reg_request(const uint8_t *buf, size_t len)
+{
+    static const uint8_t pat[] = { 0x7e, 0x00, NAS_MSG_REGISTRATION_REQUEST };
+    struct reg_request_info ri = { .ul_status = -1, .pdu_status = -1 };
+    long at = find_bits(buf, len, pat, sizeof(pat));
+    size_t p;
+    int b, l;
+
+    if (at < 0)
+        return ri;
+    ri.seen = true;
+    /* Integrity protected: EPD, header type, MAC (4), sequence, then the
+     * message (24501 §9.1.1). */
+    ri.sht = 0;
+    if (at >= 56 && bits_byte(buf, len, (size_t)at - 56) == 0x7e &&
+        (bits_byte(buf, len, (size_t)at - 48) & 0x0f) != 0)
+        ri.sht = bits_byte(buf, len, (size_t)at - 48) & 0x0f;
+    p = (size_t)at + 24;
+    b = bits_byte(buf, len, p);
+    ri.reg_type = b < 0 ? -1 : (b & 7);
+    p += 8;
+    l = bits_byte(buf, len, p) << 8 | bits_byte(buf, len, p + 8);
+    p += 16;
+    b = bits_byte(buf, len, p);
+    ri.id_type = b < 0 ? -1 : (b & 7);
+    p += 8 * (size_t)l;
+    for (;;) {             /* the optional IEs: all TLV with a one-octet length */
+        int iei = bits_byte(buf, len, p), n = bits_byte(buf, len, p + 8);
+
+        if (iei <= 0 || n < 0)
+            break;
+        if (iei == 0x71) {
+            /* NAS message container (TLV-E): the complete Registration
+             * Request (24501 §4.4.6), read on from its own header. */
+            size_t inner = p + 24;
+
+            if (bits_byte(buf, len, inner) != 0x7e ||
+                bits_byte(buf, len, inner + 16) !=
+                    NAS_MSG_REGISTRATION_REQUEST)
+                break;
+            p = inner + 32;
+            l = bits_byte(buf, len, p) << 8 | bits_byte(buf, len, p + 8);
+            p += 16 + 8 * (size_t)l;
+            continue;
+        }
+        p += 16;
+        if ((iei == 0x40 || iei == 0x50) && n >= 2) {
+            int v = bits_byte(buf, len, p) | bits_byte(buf, len, p + 8) << 8;
+
+            if (iei == 0x40)
+                ri.ul_status = v;
+            else
+                ri.pdu_status = v;
+        }
+        p += 8 * (size_t)n;
+    }
+    return ri;
+}
+
 enum loopback_unknown_guti {
     LB_UNKNOWN_GUTI_IDENTITY_REQ,   /* Identity Request (SUCI) */
     LB_UNKNOWN_GUTI_REJECT9         /* Registration / Service Reject #9 */
@@ -254,6 +337,15 @@ struct loopback {
     int last_setup_cause;    /* establishment cause of the last RRCSetupRequest */
     bool answer_sr;          /* a Service Request is answered with an Accept */
     int sr_accepts;          /* Service Accepts sent */
+    /* A core that holds the UE's context answers a registration update
+     * (integrity protected, 5G-GUTI) with a protected Accept that lists PSI
+     * 1 and 2, with no authentication. */
+    bool update_known;
+    int reg_updates;         /* such Accepts sent */
+    struct reg_request_info last_rr;   /* the last Registration Request read */
+    uint64_t ue_sti;         /* the UE's link identity, last heard */
+    int ue_sti_changes;      /* times it changed */
+    int ul_data;             /* user-plane PDUs of the UE received */
 };
 
 static void loopback_auth(struct loopback *lb)
@@ -350,6 +442,19 @@ static void loopback_handle(struct loopback *lb, const uint8_t *wire,
     if (lb->silent ||
         ue_rls_decode(&ue_rls_default_version, wire, (size_t)n, &msg) < 0)
         return;
+    {
+        uint64_t sti = msg.type == UE_RLS_HEARTBEAT ? msg.u.heartbeat.sti :
+                       msg.type == UE_RLS_PDU_TRANSMISSION ? msg.u.pdu_tx.sti : 0;
+
+        if (sti && sti != lb->ue_sti) {
+            if (lb->ue_sti)
+                lb->ue_sti_changes++;
+            lb->ue_sti = sti;
+        }
+    }
+    if (msg.type == UE_RLS_PDU_TRANSMISSION &&
+        msg.u.pdu_tx.pdu_type == UE_RLS_PDU_TYPE_DATA)
+        lb->ul_data++;
     if (msg.type == UE_RLS_HEARTBEAT) {
         uint8_t ack[17] = { UE_RLS_COMPAT_MARKER, UE_RLS_DEFAULT_VERSION_MAJOR,
                             UE_RLS_DEFAULT_VERSION_MINOR,
@@ -436,6 +541,49 @@ static void loopback_handle(struct loopback *lb, const uint8_t *wire,
                 return;
             }
         }
+        {
+            struct reg_request_info rr = parse_reg_request(
+                msg.u.pdu_tx.pdu, msg.u.pdu_tx.pdu_len);
+
+            if (rr.seen)
+                lb->last_rr = rr;
+            if (rr.seen && rr.id_type == 2 && lb->forget_on_next &&
+                lb->unknown_guti == LB_UNKNOWN_GUTI_REJECT9) {
+                /* The core lost the UE: it cannot attribute the 5G-GUTI,
+                 * and answers the registration update with Registration
+                 * Reject #9, plain (no context to protect it with), then
+                 * lets the RRC connection go. */
+                static const uint8_t rrc_release[] = { 0x10, 0x00 };
+                uint8_t dl[8];
+                int dl_len = nb_registration_reject(dl, sizeof(dl), 9, -1, -1);
+
+                assert(dl_len > 0);
+                lb->forget_on_next = false;
+                lb->rejects9++;
+                send_nas(lb->fd, &lb->ue, dl, (size_t)dl_len);
+                send_rrc(lb->fd, &lb->ue, UE_RRC_CHANNEL_DL_DCCH, rrc_release,
+                         sizeof(rrc_release));
+                lb->setup = lb->setup_complete = false;
+                return;
+            }
+            if (rr.seen && rr.id_type == 2 && rr.sht == 1 && rr.reg_type == 2 &&
+                lb->update_known && lb->security) {
+                static const uint8_t guti[] = { 0xf2,0x02,0xf8,0x10,0x01,0x00,
+                                                0x40,0x00,0x00,0x00,0x01 };
+                const struct nb_accept na = { .guti = guti,
+                                              .guti_len = sizeof(guti),
+                                              .has_pdu_status = true,
+                                              .pdu_status = 0x0006 };
+                uint8_t acc[64];
+                int an = nb_registration_accept(acc, sizeof(acc), &na);
+
+                assert(an > 0);
+                send_protected(lb->fd, &lb->ue, 2, lb->seq++, acc, (size_t)an,
+                               &lb->keys);
+                lb->reg_updates++;
+                return;
+            }
+        }
         if (lb->reg_silent) {
             return;
         } else if (lb->sub->identity_request) {
@@ -465,6 +613,17 @@ static void loopback_handle(struct loopback *lb, const uint8_t *wire,
         lb->dereg_requests++;
         if (plen >= 4 && (plain[3] & 0x08))     /* §9.11.3.20, bit 4 */
             lb->dereg_switch_off++;
+    }
+    if (plain[0] == 0x7e && plain[1] == 0 && plain[2] == NAS_MSG_REGISTRATION_REQUEST &&
+        !lb->core_silent) {
+        /* An initial registration on the live connection (after a Reject
+         * #9, say): this core authenticates it, as it does at the
+         * connection setup. */
+        lb->last_rr = parse_reg_request(msg.u.pdu_tx.pdu, msg.u.pdu_tx.pdu_len);
+        lb->last_reg_type = lb->last_rr.reg_type;
+        lb->auth = lb->security = false;
+        loopback_auth(lb);
+        return;
     }
     if (lb->core_silent) {
         if (plen >= 10 && plain[2] == 0x67 && plain[6] == 0x2e &&
@@ -660,53 +819,176 @@ static void radio_off_then_on(struct loopback *lb)
     assert(snap.radio_on);
 }
 
-/*
- * Connectivity loss: the gNB stops answering. Its cell expires, the link is
- * LOST, and the engine (woken by the transport, no backstop) drops the
- * registration and the PDU sessions; once the gNB answers again the UE
- * registers afresh and brings both sessions back. With extra_silent_ms the
- * gNB stays silent that much longer after the drop: searching has no
- * deadline, so the UE still comes back once the gNB answers.
- */
-static void gnb_lost_then_back(struct loopback *lb, uint64_t extra_silent_ms)
+static bool update_accepted(const struct loopback *lb)
 {
-    struct ue_engine_snapshot snap;
+    return lb->reg_updates >= 1;
+}
+
+static bool uplink_data_seen(const struct loopback *lb)
+{
+    return lb->ul_data >= 1;
+}
+
+static bool service_accepted(const struct loopback *lb)
+{
+    return lb->sr_accepts >= 1;
+}
+
+/* One uplink IP packet of the host (any bytes: the user plane does not parse
+ * it). Whether it left is read from the scripted gNB's data count. */
+static void host_sends_ul_packet(void)
+{
+    static const uint8_t pkt[20] = { 0x45, 0x00, 0x00, 0x14 };
+
+    (void)state_bridge_inject_uplink_ip(pkt, sizeof(pkt));
+}
+
+/* The gNB goes silent until the UE's link is LOST (registration and sessions
+ * kept, no cell), then stays silent extra_silent_ms more. The snapshot taken
+ * in the loss goes to snap. */
+static void lose_the_gnb(struct loopback *lb, uint64_t extra_silent_ms,
+                         struct ue_engine_snapshot *snap)
+{
     bool lost = false;
     uint64_t start = ue_timers_now_ms();
 
     lb->silent = true;
     while (!lost && ue_timers_now_ms() - start < 5000) {
         loopback_pump(lb, 100, NULL);
-        assert(state_bridge_get_snapshot(&snap) == 0);
-        lost = snap.mm_state == UE_MM_REGISTERED_HOME &&
-               snap.mm_substate == UE_MM_SUB_NO_CELL_AVAILABLE;
+        assert(state_bridge_get_snapshot(snap) == 0);
+        lost = snap->mm_state == UE_MM_REGISTERED_HOME &&
+               snap->mm_substate == UE_MM_SUB_NO_CELL_AVAILABLE;
     }
     assert(lost);
     /* Heartbeat timeout 2 s, then at most one heartbeat interval. */
     assert(ue_timers_now_ms() - start < 3500);
-    /* The link failure leaves the registration and both PDU sessions. */
-    assert(snap.sm_state == UE_SM_ACTIVE && snap.ims_pdu_active);
     if (extra_silent_ms)
         loopback_pump(lb, extra_silent_ms, NULL);
+    assert(state_bridge_get_snapshot(snap) == 0);
+}
+
+/* Reads the bridge's indications to the end: none says the packet service
+ * was detached or the registration lost. */
+static void assert_no_connectivity_indication(void)
+{
+    enum mbim_bridge_indication ind;
+
+    assert(state_bridge_poll() == 0);
+    while ((ind = state_bridge_next_indication()) != MBIM_BRIDGE_IND_NONE)
+        assert(ind != MBIM_BRIDGE_IND_PACKET_DETACHED &&
+               ind != MBIM_BRIDGE_IND_REGISTER_DEREGISTERED);
+}
+
+/*
+ * Connectivity loss: the gNB stops answering. Its cell expires and the link
+ * is LOST while the UE is 5GMM-CONNECTED with nothing pending. The UE keeps
+ * its registration, the 5GMM context and both PDU sessions, in 5GMM-IDLE
+ * and NO-CELL-AVAILABLE (24501 §5.1.3.2.1.4.7), with update status 5U1. With
+ * extra_silent_ms the gNB stays silent that much longer: searching has no
+ * deadline.
+ *
+ * The cell is back: the connection had failed with no signalling pending, so
+ * the UE runs the mobility registration update of 24501 §5.5.1.3.2 f (24501.txt:7845), once, on a new RRC connection and a
+ * new link identity (renewed once per loss): integrity protected with the
+ * kept context, the 5G-GUTI as identity, the PDU session status listing PSI
+ * 1 and 2 and no Uplink data status (no user data is waiting). The core knows
+ * the UE and accepts it: no authentication, no new security mode control, the
+ * sessions kept, no "connect deactivated" to the host. Without the Uplink
+ * data status the user-plane resources stay released (§5.5.1.3.2 f; 5.6.1.1):
+ * the packet the host sends then is held, and asks for a Service Request,
+ * after whose Accept the user plane carries it.
+ */
+static void gnb_lost_then_back(struct loopback *lb, uint64_t extra_silent_ms)
+{
+    struct ue_engine_snapshot snap, before;
+    int regs, auths, smcs, setups, sti_changes, est_internet;
+
+    assert(state_bridge_get_snapshot(&before) == 0);
+    assert_no_connectivity_indication();
+    regs = lb->registration_requests;
+    auths = lb->auths;
+    smcs = lb->smc_completes;
+    setups = lb->setup_requests;
+    sti_changes = lb->ue_sti_changes;
+    est_internet = lb->internet_est;
+
+    lose_the_gnb(lb, extra_silent_ms, &snap);
+    /* The link failure leaves the registration, the 5GMM context and both
+     * PDU sessions, and the generations of the sessions. */
+    assert(snap.mm_state == UE_MM_REGISTERED_HOME);
+    assert(snap.mm_substate == UE_MM_SUB_NO_CELL_AVAILABLE);
+    assert(snap.mm_update_status == UE_5U1_UPDATED);
+    assert(snap.sm_state == UE_SM_ACTIVE && snap.ims_pdu_active);
+    assert(snap.host_session_gen == before.host_session_gen);
+    assert(snap.ims_session_gen == before.ims_session_gen);
+    /* Nothing was said to the network while no cell was there. */
+    assert(lb->registration_requests == regs && lb->setup_requests == setups);
 
     lb->silent = false;
-    lb->setup = lb->setup_complete = lb->auth = lb->security = false;
-    lb->internet = lb->ims = false;
-    /*
-     * The cell is back and the connection had failed with nothing pending:
-     * the mobility update (TS 24.501 §5.5.1.3.2 f) goes on a new RRC
-     * connection, once the new link identity is acknowledged; the sessions
-     * stay. (This scripted core authenticates every registration it
-     * receives, so what it does after the request is not asserted.)
-     */
-    loopback_pump(lb, 4000, NULL);
+    lb->setup = lb->setup_complete = false;     /* a new RRC connection */
+    assert(loopback_pump(lb, 5000, update_accepted));
+    assert(lb->registration_requests == regs + 1);
+    assert(lb->setup_requests == setups + 1);
+    assert(lb->last_rr.seen && lb->last_rr.reg_type == 2);
+    assert(lb->last_rr.sht == 1);               /* integrity protected */
+    assert(lb->last_rr.id_type == 2);           /* 5G-GUTI, not the SUCI */
+    assert(lb->last_rr.pdu_status == 0x0006);   /* PSI 1 and 2 */
+    assert(lb->last_rr.ul_status == -1);        /* no user data waits */
+    /* The link identity changed once for this loss. */
+    assert(lb->ue_sti_changes == sti_changes + 1);
+    /* The kept context is used: no AKA, no security mode control. */
+    assert(lb->auths == auths && lb->smc_completes == smcs);
+
+    /* Settled: one procedure, the context and the sessions as they were. */
+    loopback_pump(lb, 500, NULL);
     assert(state_bridge_get_snapshot(&snap) == 0);
-    assert(snap.mm_state == UE_MM_REGISTERED_HOME &&
-           snap.sm_state == UE_SM_ACTIVE && snap.ims_pdu_active);
-    assert(lb->setup && lb->setup_complete);
-    printf("  gNB lost (+%llu ms silent) and back: registered, update on a "
-           "new connection, sessions kept\n",
-           (unsigned long long)extra_silent_ms);
+    assert(snap.mm_state == UE_MM_REGISTERED_HOME);
+    assert(snap.mm_substate == UE_MM_SUB_NORMAL_SERVICE);
+    assert(snap.mm_update_status == UE_5U1_UPDATED);
+    assert(snap.sm_state == UE_SM_ACTIVE && snap.ims_pdu_active);
+    assert(snap.host_session_gen == before.host_session_gen);
+    assert(snap.ims_session_gen == before.ims_session_gen);
+    assert(lb->registration_requests == regs + 1 && lb->reg_updates == 1);
+    assert(lb->internet_est == est_internet);
+    assert(lb->ue_sti_changes == sti_changes + 1);
+    /*
+     * The user plane is not back by the update (no Uplink data status), and
+     * the UE initiates no NAS signalling while T3540 runs after the Accept
+     * (§5.3.1.3 b): the network releases the connection (24501.txt:3617).
+     * The packet the host sends then does not leave; it is latched and asks
+     * for the connection with a Service Request (§5.6.1.1 c).
+     */
+    assert(lb->ul_data == 0 && lb->service_requests == 0);
+    {
+        static const uint8_t rrc_release[] = { 0x10, 0x00 };
+
+        send_rrc(lb->fd, &lb->ue, UE_RRC_CHANNEL_DL_DCCH, rrc_release,
+                 sizeof(rrc_release));
+        lb->setup = lb->setup_complete = false;
+    }
+    host_sends_ul_packet();
+    assert(loopback_pump(lb, 5000, service_accepted));
+    assert(lb->service_requests == 1);
+    assert(lb->setup_requests == setups + 2);
+    assert(lb->registration_requests == regs + 1);
+    assert(lb->ul_data == 0);
+    for (int i = 0; i < 100 && !lb->ul_data; ++i) {
+        host_sends_ul_packet();
+        loopback_pump(lb, 50, uplink_data_seen);
+    }
+    assert(uplink_data_seen(lb));           /* the user plane is ACTIVE */
+
+    assert(state_bridge_get_snapshot(&snap) == 0);
+    assert(snap.sm_state == UE_SM_ACTIVE && snap.ims_pdu_active);
+    assert(snap.host_session_gen == before.host_session_gen);
+    assert(snap.ims_session_gen == before.ims_session_gen);
+    assert(lb->auths == auths && lb->smc_completes == smcs);
+    assert_no_connectivity_indication();
+    assert(g_modem_state.connect_activated);
+    printf("  gNB lost (+%llu ms silent) and back: one update (type %d, GUTI, "
+           "PDU status 0x%04x, no AKA), user plane back through a Service "
+           "Request\n", (unsigned long long)extra_silent_ms,
+           lb->last_rr.reg_type, (unsigned)lb->last_rr.pdu_status);
 }
 
 /* The gNB stays silent 5 s past the drop, longer than the old 3 x 1200 ms
@@ -714,6 +996,57 @@ static void gnb_lost_then_back(struct loopback *lb, uint64_t extra_silent_ms)
 static void gnb_lost_long_then_back(struct loopback *lb)
 {
     gnb_lost_then_back(lb, 5000);
+}
+
+static bool initial_registration_done(const struct loopback *lb)
+{
+    return lb->rejects9 >= 1 && lb->smc_completes >= 1 && both_up(lb);
+}
+
+/*
+ * The core forgot the UE while it was away: on its return the registration
+ * update (5G-GUTI) is answered with Registration Reject #9 "UE identity
+ * cannot be derived by the network" (24501 §5.5.1.3.5; 24501.txt:8874).
+ * The UE deletes its 5G-GUTI and security context, sets the update status 5U2
+ * and goes 5GMM-DEREGISTERED; the sessions are released locally (their
+ * generations advance, reason: 5GMM cause), then it registers anew with the
+ * SUCI, authenticates, and both sessions come back.
+ */
+static void gnb_lost_core_forgot(struct loopback *lb)
+{
+    struct ue_engine_snapshot snap, before;
+    int auths, smcs;
+
+    lb->unknown_guti = LB_UNKNOWN_GUTI_REJECT9;
+    assert(state_bridge_get_snapshot(&before) == 0);
+    auths = lb->auths;
+    smcs = lb->smc_completes;
+
+    lose_the_gnb(lb, 0, &snap);
+    assert(snap.mm_state == UE_MM_REGISTERED_HOME &&
+           snap.mm_substate == UE_MM_SUB_NO_CELL_AVAILABLE);
+    assert(snap.host_session_gen == before.host_session_gen &&
+           snap.ims_session_gen == before.ims_session_gen);
+    loopback_core_restart(lb);          /* the core forgets the UE */
+    lb->silent = false;
+    lb->setup = lb->setup_complete = false;
+
+    assert(loopback_pump(lb, 10000, initial_registration_done));
+    assert(lb->rejects9 == 1 && lb->reg_updates == 0);
+    /* The update that was rejected: a type 2 request, 5G-GUTI. */
+    assert(lb->registration_requests >= 2);
+    /* Then the initial registration, with a new authentication. */
+    assert(lb->last_rr.seen && lb->last_rr.id_type == 1 &&
+           lb->last_rr.reg_type == 1);
+    assert(lb->auths == auths + 1 && lb->smc_completes == smcs + 1);
+    assert(snapshot_matches(UE_SM_ACTIVE, &snap));
+    assert(snap.mm_update_status == UE_5U1_UPDATED);
+    assert(snap.host_session_gen == before.host_session_gen + 1);
+    assert(snap.ims_session_gen == before.ims_session_gen + 1);
+    assert(snap.host_release_reason == UE_DROP_MM_CAUSE);
+    assert(snap.ims_release_reason == UE_DROP_MM_CAUSE);
+    printf("  gNB lost, core forgot: Reject #9, sessions released locally "
+           "(gen +1), initial registration with AKA, sessions back\n");
 }
 
 /*
@@ -771,6 +1104,9 @@ static void run_scenario_with(const struct subscriber *sub, bool stop_during_aut
                            .sub = sub, .auth_failure_cause = -1 };
     struct ue_engine_snapshot snap;
 
+    /* The loss scenarios: the core assigns a 5G-GUTI and knows the UE when
+     * it returns. */
+    lb.accept_guti = lb.update_known = lb.answer_sr = cycle >= 3;
     start_ue(&lb, NULL);
 
     {
@@ -815,6 +1151,8 @@ static void run_scenario_with(const struct subscriber *sub, bool stop_during_aut
         gnb_lost_then_back(&lb, 0);
     if (cycle == 4)
         gnb_lost_long_then_back(&lb);
+    if (cycle == 5)
+        gnb_lost_core_forgot(&lb);
     state_bridge_shutdown_default();
     close(lb.fd);
 }
@@ -1640,6 +1978,7 @@ int main(void)
     run_scenario(false, 2);
     run_scenario(false, 3);
     run_scenario(false, 4);
+    run_scenario(false, 5);
     test_down_up_between_polls_seen();
     test_core_restart_plain_identity_request_discarded();
     test_core_restart_plain_reject9_discarded();
