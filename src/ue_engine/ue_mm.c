@@ -1556,11 +1556,18 @@ static bool mm_unprotected_reject_common(struct ue_mm_ctx *mm,
     return true;
 }
 
-bool ue_mm_reject_discarded(uint8_t gmm_cause, bool integrity_protected)
+bool ue_mm_registration_reject_discarded(uint8_t gmm_cause,
+                                         bool integrity_protected)
 {
     return !integrity_protected &&
            (gmm_cause == 76 || gmm_cause == 78 || gmm_cause == 81 ||
             gmm_cause == 82);
+}
+
+bool ue_mm_service_reject_discarded(uint8_t gmm_cause,
+                                    bool integrity_protected)
+{
+    return !integrity_protected && (gmm_cause == 76 || gmm_cause == 78);
 }
 
 unsigned ue_mm_on_registration_reject_ex(struct ue_mm_ctx *mm,
@@ -1576,7 +1583,7 @@ unsigned ue_mm_on_registration_reject_ex(struct ue_mm_ctx *mm,
 
     /* §5.5.1.2.5, §5.5.1.3.5 (and §4.4.4.2 e): received without integrity
      * protection, #76, #78, #81 and #82 are discarded. */
-    if (ue_mm_reject_discarded(gmm_cause, integrity_protected)) {
+    if (ue_mm_registration_reject_discarded(gmm_cause, integrity_protected)) {
         LOG_WRN(MM, "Registration Reject #%u not integrity protected: "
                 "discarded", (unsigned)gmm_cause);
         return UE_MM_ACT_NONE;

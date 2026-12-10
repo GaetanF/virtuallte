@@ -754,7 +754,7 @@ static bool nas_plain_allowed_before_secure_exchange(const struct ue_nas_event *
     case UE_NAS_EVENT_DEREGISTRATION_ACCEPT_UE:
         return true;
     case UE_NAS_EVENT_REGISTRATION_REJECT:
-        return !ue_mm_reject_discarded(ev->mm_cause, false);
+        return !ue_mm_registration_reject_discarded(ev->mm_cause, false);
     default:
         return false;
     }

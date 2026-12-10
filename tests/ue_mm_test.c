@@ -2841,6 +2841,29 @@ static void test_cause13_update_stays_registered(void)
 }
 
 /*
+ * What a reject without integrity protection discards: a Registration
+ * Reject with #76, #78, #81 or #82 (24501.txt:7420, 8792; §4.4.4.2 e,
+ * 1106), a Service Reject with #76 or #78 only (10176; §4.4.4.2 g, 1108).
+ * Integrity protected, nothing is discarded on this account.
+ */
+static void test_reject_discard_rule_per_procedure(void)
+{
+    unsigned c;
+
+    for (c = 0; c < 256; c++) {
+        bool reg = c == 76 || c == 78 || c == 81 || c == 82;
+        bool svc = c == 76 || c == 78;
+
+        assert(ue_mm_registration_reject_discarded((uint8_t)c, false) == reg);
+        assert(ue_mm_service_reject_discarded((uint8_t)c, false) == svc);
+        assert(!ue_mm_registration_reject_discarded((uint8_t)c, true));
+        assert(!ue_mm_service_reject_discarded((uint8_t)c, true));
+    }
+    printf("  a plain reject is discarded per procedure: registration #76 "
+           "#78 #81 #82, service #76 #78 ok\n");
+}
+
+/*
  * 24501.txt:7420: "If the REGISTRATION REJECT message with 5GMM cause #76,
  * #78, #81 or #82 was received without integrity protection, then the UE
  * shall discard the message." (8792 for an update; §4.4.4.2 e, 1106.) The
@@ -4549,6 +4572,7 @@ int main(void)
     test_cause10_update_keeps_identity();
     test_cause13_update_stays_registered();
     test_unprotected_76_78_81_82_discarded();
+    test_reject_discard_rule_per_procedure();
     test_initial_reject22_short_t3346_waits_for_t3540();
     test_requests_during_t3540_hold_keep_it();
     test_initial_cause9_release_waits_for_t3511();

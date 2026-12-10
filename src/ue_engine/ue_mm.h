@@ -258,6 +258,16 @@ void ue_mm_on_idle(struct ue_mm_ctx *mm, uint64_t now_ms);
 unsigned ue_mm_on_registration_reject(struct ue_mm_ctx *mm, uint8_t gmm_cause,
                                       uint64_t now_ms,
                                       const struct ue_mm_env *env);
+/* §5.5.1.2.5, §5.5.1.3.5 (and §4.4.4.2 e): a Registration Reject with
+ * #76, #78, #81 or #82 received without integrity protection is
+ * discarded, as if it had not arrived. */
+bool ue_mm_registration_reject_discarded(uint8_t gmm_cause,
+                                         bool integrity_protected);
+/* §5.6.1.5 (24501.txt:10176, and §4.4.4.2 g): a Service Reject with #76 or
+ * #78 received without integrity protection is discarded; #81 and #82 are
+ * causes of a Registration Reject only. */
+bool ue_mm_service_reject_discarded(uint8_t gmm_cause,
+                                    bool integrity_protected);
 /*
  * The Reject as it arrived: integrity_protected when its MAC was verified
  * with the current 5G NAS security context; the T3346 value IE, if any, in
@@ -273,10 +283,6 @@ unsigned ue_mm_on_registration_reject(struct ue_mm_ctx *mm, uint8_t gmm_cause,
  * registration #9 or #10 asks for after an update waits for N1 to be
  * released.
  */
-/* §5.5.1.2.5, §5.5.1.3.5 (and §4.4.4.2 e): a Registration Reject with
- * #76, #78, #81 or #82 received without integrity protection is
- * discarded, as if it had not arrived. */
-bool ue_mm_reject_discarded(uint8_t gmm_cause, bool integrity_protected);
 unsigned ue_mm_on_registration_reject_ex(struct ue_mm_ctx *mm,
                                          uint8_t gmm_cause,
                                          bool integrity_protected,
