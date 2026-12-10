@@ -4299,13 +4299,16 @@ static void test_t3512_periodic_update_after_release(void)
 }
 
 /*
- * Registered with T3512 540 s and released to idle; then an RRCSetup comes
- * that no initial NAS message answers (a late one). No N1 NAS signalling
- * connection exists, so the UE is still in 5GMM-IDLE (§5.3.1.1,
- * 24501.txt:3526) and T3512 keeps running (24501.txt:4065). At its expiry
- * the periodic update is the initial NAS message that completes that RRC
- * setup: one RRCSetupComplete carrying the protected Registration Request,
- * type 3, and no new RRCSetupRequest.
+ * White-box. Registered with T3512 540 s and released to idle; an RRC setup
+ * is requested (set directly: no trigger in this scenario asks for a
+ * connection and then has nothing to send) and its RRCSetup comes with no
+ * initial NAS message to carry. No N1 NAS signalling connection exists, so
+ * the UE is still in 5GMM-IDLE (§5.3.1.1, 24501.txt:3526) and T3512 keeps
+ * running (24501.txt:4065). At its expiry the periodic update is the
+ * initial NAS message that completes that RRC setup: one RRCSetupComplete
+ * carrying the protected Registration Request, type 3, and no new
+ * RRCSetupRequest. An RRCSetup with no request out is dropped (see
+ * test_rrc_setup_outside_setup_requested_dropped).
  */
 static void test_t3512_survives_late_rrc_setup(void)
 {
@@ -8296,6 +8299,41 @@ static void test_accept_same_guti_after_n1_release_dropped(void)
     printf("  the same Accept after the N1 release is dropped ok\n");
 }
 
+static void sr_start(struct engine_rig *r, enum ue_sr_type t, bool paging,
+                     bool ims, uint16_t psis);
+
+/*
+ * The same Accept on a NEW connection after the release: a service request
+ * brings the connection up (its SERVICE REQUEST is the initial NAS
+ * message), and the Accept, at a fresh COUNT, answers no Registration
+ * Request and repeats none the UE took on this connection: §7.4
+ * (24501.txt:14296), 5GMM STATUS #98, no Complete, nothing applied.
+ */
+static void test_accept_same_guti_on_new_connection_after_release_gets_status98(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    struct accept_effects was;
+    int before;
+
+    rig_init(&r, "208010123456789");
+    assert(rig_register(&r, &s));
+    rig_send_rrc_release(&r);
+    assert(rig_pump(&r, 2000, rrc_idle));
+    sr_start(&r, UE_SR_SIGNALLING, false, false, 0);
+    assert(r.e.ctx.rrc_state == UE_RRC_CONNECTED);
+    accept_effects_take(&r, &was);
+    before = r.ul_nas;
+    send_rig_accept_again(&r, &s);
+    assert_status98(&r, &s, before);
+    accept_effects_unchanged(&r, &was);
+    assert(r.e.ctx.dl_dcch_stale == 0);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  the same Accept on a new connection after a release is answered #98 ok\n");
+}
+
 /*
  * A generic UE configuration update procedure completes after the Accept
  * (Configuration Update Command with ACK, §5.4.4, its Complete returned).
@@ -10702,6 +10740,7 @@ int main(void)
     test_accept_retransmission_resends_complete_once_each();
     test_accept_replayed_bytes_ignored();
     test_accept_same_guti_after_n1_release_dropped();
+    test_accept_same_guti_on_new_connection_after_release_gets_status98();
     test_accept_same_guti_after_other_procedure_gets_status98();
     test_accept_same_guti_different_result_gets_status98();
     test_accept_plain_same_guti_not_acknowledged();

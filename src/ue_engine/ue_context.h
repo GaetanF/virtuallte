@@ -70,8 +70,9 @@ struct ue_context {
     /* RRC connection state */
     enum ue_rrc_state rrc_state;
     uint64_t rrc_setup_request_ms;  /* timestamp of last RRCSetupRequest */
-    /* +1 per local release of N1 and per new RRC establishment: what a
-     * late event of an older connection is told apart by. */
+    /* +1 per local release of N1, +1 per RRCSetupRequest sent and +1 per
+     * RRCSetup accepted (so +2 per RRC establishment): what a late event of
+     * an older connection is told apart by. */
     uint32_t rrc_gen;
     /* Dedicated downlink dropped for arriving outside an RRC connection. */
     uint64_t dl_dcch_stale;
