@@ -4037,17 +4037,130 @@ static void test_nw_dereg_during_ue_dereg(void)
 }
 
 /*
- * The request outside 5GMM-REGISTERED. An initial registration not yet
- * accepted ends locally, its N1 connection released, nothing sent; in
- * DEREGISTERED the attempt T3511 holds is dropped; powered off, only the
- * host's wish changes. No T3521 in any of them.
+ * The request during an initial registration whose Registration Request
+ * has left (5GMM-REGISTERED-INITIATED). §5.5.1.2.7 f (24501.txt:7751-7752):
+ * "The registration procedure for initial registration shall be aborted,
+ * and the UE initiated de-registration procedure shall be performed",
+ * and 9346: "If the de-registration request is not due to switch off and
+ * the UE is in the state 5GMM-REGISTERED or 5GMM-REGISTERED-INITIATED,
+ * timer T3521 shall be started [...]. The UE shall enter the state
+ * 5GMM-DEREGISTERED-INITIATED." T3510 stops, the Deregistration Request
+ * is to leave, T3521 runs; no registration follows.
+ */
+static void test_dereg_request_during_initial_registration_sent(void)
+{
+    struct ue_mm_ctx mm;
+    unsigned act;
+
+    mm_registration_in_flight(&mm, 10000);
+    act = ue_mm_request_deregistration(&mm, 10000);
+    printf("  dereg during the initial registration: act=0x%x state=%d "
+           "procedure=%d t3510=%d t3521=%llu unsent=%d\n", act,
+           (int)mm.state, (int)mm.procedure,
+           (int)ue_nas_timer_running(&mm.timers.t3510),
+           (unsigned long long)mm.timers.t3521.expires_ms,
+           (int)mm.dereg_unsent);
+    assert(act == UE_MM_ACT_SEND_DEREGISTRATION);
+    assert(mm.state == UE_MM_DEREGISTERED);
+    assert(mm.procedure == UE_MM_PROC_DEREGISTRATION);
+    assert(!ue_nas_timer_running(&mm.timers.t3510));
+    assert(mm.timers.t3521.expires_ms == 10000 + UE_MM_T3521_MS);
+    assert(mm.dereg_unsent && !mm.register_requested);
+    assert(!(ue_mm_tick(&mm, 10001, &env_cell) &
+             UE_MM_ACT_START_REGISTRATION));
+    printf("  de-registration during the initial registration sent: "
+           "Deregistration Request, T3521 ok\n");
+}
+
+/*
+ * The request during a mobility or periodic update whose Registration
+ * Request has left, not due to switch off or USIM removal (§5.5.1.3.7 l,
+ * 24501.txt:9151-9156: "Otherwise: the UE initiated de-registration
+ * procedure shall be initiated after successful completion of the
+ * registration procedure for mobility and periodic registration update").
+ * The update goes on (T3510 runs, its Accept is the answer); once it is
+ * accepted the de-registration starts. If it fails and the UE stays
+ * REGISTERED, the de-registration starts then too; if the update ends in
+ * DEREGISTERED there is nothing left to de-register. An attach before
+ * the update ends drops the de-registration.
+ */
+static void test_dereg_request_during_update_waits(void)
+{
+    struct ue_mm_ctx mm;
+    unsigned act;
+
+    /* Accepted: the de-registration follows. */
+    mm_update_sent(&mm, 1000);
+    act = ue_mm_request_deregistration(&mm, 2000);
+    printf("  dereg during the update: act=0x%x update=%d t3510=%d "
+           "t3521=%d\n", act, (int)ue_mm_update_in_progress(&mm),
+           (int)ue_nas_timer_running(&mm.timers.t3510),
+           (int)ue_nas_timer_running(&mm.timers.t3521));
+    assert(act == UE_MM_ACT_NONE);
+    assert(ue_mm_update_in_progress(&mm) && ue_mm_answer_awaited(&mm));
+    assert(mm.timers.t3510.expires_ms == 1000 + UE_MM_T3510_MS);
+    assert(!ue_nas_timer_running(&mm.timers.t3521));
+    assert(ue_mm_tick(&mm, 3000, &env_cell) == UE_MM_ACT_NONE);
+    ue_mm_on_registration_accept_ex(&mm, NULL);
+    assert(mm.state == UE_MM_REGISTERED_HOME);
+    act = ue_mm_tick(&mm, 4000, &env_cell);
+    assert(act == UE_MM_ACT_SEND_DEREGISTRATION);
+    assert(mm.procedure == UE_MM_PROC_DEREGISTRATION);
+    assert(mm.state == UE_MM_DEREGISTERED);
+    assert(mm.timers.t3521.expires_ms == 4000 + UE_MM_T3521_MS);
+    assert(ue_mm_tick(&mm, 4001, &env_cell) == UE_MM_ACT_NONE);
+
+    /* T3510 expires: the update failed, REGISTERED kept; the
+     * de-registration starts in the same tick, no T3511 left. */
+    mm_update_sent(&mm, 1000);
+    assert(ue_mm_request_deregistration(&mm, 2000) == UE_MM_ACT_NONE);
+    act = ue_mm_tick(&mm, 1000 + UE_MM_T3510_MS, &env_cell);
+    printf("  T3510 expiry of the update: act=0x%x procedure=%d t3511=%d\n",
+           act, (int)mm.procedure,
+           (int)ue_nas_timer_running(&mm.timers.t3511));
+    assert(act & UE_MM_ACT_LOCAL_RELEASE_N1);
+    assert(act & UE_MM_ACT_SEND_DEREGISTRATION);
+    assert(mm.procedure == UE_MM_PROC_DEREGISTRATION);
+    assert(!ue_nas_timer_running(&mm.timers.t3511));
+
+    /* Rejected #9: DEREGISTERED, nothing to send, no registration. */
+    mm_update_sent(&mm, 1000);
+    assert(ue_mm_request_deregistration(&mm, 2000) == UE_MM_ACT_NONE);
+    (void)ue_mm_on_registration_reject(&mm, 9, 3000, &env_cell);
+    assert(mm.state == UE_MM_DEREGISTERED);
+    act = ue_mm_tick(&mm, 4000, &env_cell);
+    assert(!(act & (UE_MM_ACT_SEND_DEREGISTRATION |
+                    UE_MM_ACT_START_REGISTRATION)));
+    assert(mm.procedure != UE_MM_PROC_DEREGISTRATION);
+    assert(!ue_nas_timer_running(&mm.timers.t3521));
+
+    /* The host attaches again before the Accept: no de-registration. */
+    mm_update_sent(&mm, 1000);
+    assert(ue_mm_request_deregistration(&mm, 2000) == UE_MM_ACT_NONE);
+    ue_mm_request_attach(&mm);
+    ue_mm_on_registration_accept_ex(&mm, NULL);
+    assert(ue_mm_tick(&mm, 4000, &env_cell) == UE_MM_ACT_NONE);
+    assert(mm.state == UE_MM_REGISTERED_HOME &&
+           mm.procedure == UE_MM_PROC_IDLE);
+    printf("  de-registration during an update sent: after the update "
+           "ok\n");
+}
+
+/*
+ * The request outside 5GMM-REGISTERED with no Registration Request out:
+ * nothing to de-register from the network. A registration searching for a
+ * cell, or set to go with nothing sent yet, ends locally, its N1
+ * connection released; in DEREGISTERED the attempt T3511 holds is dropped;
+ * powered off, only the host's wish changes. No T3521 in any of them.
  */
 static void test_dereg_request_outside_registered(void)
 {
     struct ue_mm_ctx mm;
     unsigned act;
 
-    mm_registration_in_flight(&mm, 10000);
+    ue_mm_init(&mm, true, true);
+    ue_mm_request_register(&mm);
+    ue_mm_transition_to_registering(&mm);   /* nothing sent yet */
     act = ue_mm_request_deregistration(&mm, 10000);
     assert(act == UE_MM_ACT_LOCAL_RELEASE_N1);
     assert(mm.state == UE_MM_DEREGISTERED && mm.procedure == UE_MM_PROC_IDLE);
@@ -4101,6 +4214,8 @@ static void test_accept_without_request_out_changes_nothing(void)
 int main(void)
 {
     printf("ue_mm_test\n");
+    test_dereg_request_during_initial_registration_sent();
+    test_dereg_request_during_update_waits();
     test_accept_without_request_out_changes_nothing();
     test_permanent_reject_keeps_cause();
     test_raw_cause_kept(3, UE_REJECT_PERMANENT);

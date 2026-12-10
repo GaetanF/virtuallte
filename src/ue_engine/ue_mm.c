@@ -515,6 +515,7 @@ static void mm_enter_deregistered(struct ue_mm_ctx *mm,
                                   bool clear_request)
 {
     mm->answer_discarded = false;
+    mm->dereg_after_update = false;   /* nothing left to de-register */
     mm->state = UE_MM_DEREGISTERED;
     mm->substate = UE_MM_SUB_NORMAL_SERVICE;
     mm->update_status = UE_5U2_NOT_UPDATED;
@@ -790,6 +791,7 @@ void ue_mm_init(struct ue_mm_ctx *mm, bool radio_on, bool sim_present)
     mm->host_attach_wanted = true;
     mm->t3521_expiries = 0;
     mm->dereg_unsent = false;
+    mm->dereg_after_update = false;
     memset(&mm->timers, 0, sizeof(mm->timers));
     mm->timers.t3502_value_ms = UE_MM_T3502_DEFAULT_MS;
     mm->timers.t3512_value_ms = UE_MM_T3512_DEFAULT_MS;
@@ -822,6 +824,7 @@ void ue_mm_on_radio(struct ue_mm_ctx *mm, bool on)
         mm->last_reject_cause_code = UE_MM_REG_REJECT_NONE;
         mm->register_requested = false;
         mm->answer_discarded = false;
+        mm->dereg_after_update = false;
         /* Switched off: the USIM is valid again (§5.5.1.2.5 #3). */
         mm->usim_invalid_5gs = false;
         ue_nas_timer_stop(&mm->timers.t3510);
@@ -856,6 +859,7 @@ void ue_mm_on_sim(struct ue_mm_ctx *mm, bool sim_ready)
         mm->last_reject_cause_code = UE_MM_REG_REJECT_NONE;
         mm->register_requested = false;
         mm->answer_discarded = false;
+        mm->dereg_after_update = false;
         mm->usim_invalid_5gs = false;   /* the UICC was removed */
         /* The event counters and the attempt counter lists are reset when
          * the UICC is removed (24501.txt:4337); T3247 stops (TS 24.008
@@ -1876,11 +1880,48 @@ static unsigned mm_on_t3521_expiry(struct ue_mm_ctx *mm, uint64_t now_ms)
     return UE_MM_ACT_SEND_DEREGISTRATION;
 }
 
+/*
+ * The UE-initiated de-registration starts (9346): a registration procedure
+ * running is aborted (T3510 stops), the UE enters DEREGISTERED and the
+ * procedure marks 5GMM-DEREGISTERED-INITIATED; T3521 starts with the
+ * request handed to the lower layers, which from 5GMM-IDLE first set up
+ * the N1 connection that carries it. The request carries the 5G-GUTI, the
+ * identity a Registration Request with one carried too.
+ */
+static unsigned mm_start_deregistration(struct ue_mm_ctx *mm, uint64_t now_ms)
+{
+    mm_enter_deregistered(mm, UE_MM_CAUSE_UE_DEREGISTERED, true);
+    mm->procedure = UE_MM_PROC_DEREGISTRATION;
+    mm->proc_step = UE_MM_STEP_NONE;
+    mm->last_reject_class = UE_REJECT_TEMPORARY;
+    mm->last_reject_cause_code = UE_MM_REG_REJECT_NONE;
+    ue_nas_timer_start(&mm->timers.t3521, now_ms, UE_MM_T3521_MS);
+    mm->dereg_unsent = true;
+    return UE_MM_ACT_SEND_DEREGISTRATION;
+}
+
 unsigned ue_mm_request_deregistration(struct ue_mm_ctx *mm, uint64_t now_ms)
 {
     enum ue_mm_state was = mm->state;
+    bool request_out = mm_request_in_flight(mm);
 
     mm->host_attach_wanted = false;
+    /*
+     * §5.5.1.3.7 l, not for switch off nor USIM removal: "the UE initiated
+     * de-registration procedure shall be initiated after successful
+     * completion of the registration procedure for mobility and periodic
+     * registration update". The update whose request has left goes on,
+     * T3510 and its answer with it; ue_mm_tick starts the de-registration
+     * once it is over.
+     */
+    if (request_out && ue_mm_update_in_progress(mm)) {
+        if (!mm->dereg_after_update)
+            LOG_INF(MM, "de-registration requested during the registration "
+                    "update: it starts once the update is over");
+        mm->dereg_after_update = true;
+        return UE_MM_ACT_NONE;
+    }
+    mm->dereg_after_update = false;
     mm->register_requested = false;
     ue_nas_timer_stop(&mm->timers.t3511);
     ue_nas_timer_stop(&mm->timers.t3502);
@@ -1889,25 +1930,26 @@ unsigned ue_mm_request_deregistration(struct ue_mm_ctx *mm, uint64_t now_ms)
 
     switch (was) {
     case UE_MM_REGISTERED_HOME:
-        /* An update in progress ends with it (T3510 stops). The procedure
-         * marks 5GMM-DEREGISTERED-INITIATED; T3521 starts with the request
-         * handed to the lower layers, which from 5GMM-IDLE first set up the
-         * N1 connection that carries it (9346). */
-        mm_enter_deregistered(mm, UE_MM_CAUSE_UE_DEREGISTERED, true);
-        mm->procedure = UE_MM_PROC_DEREGISTRATION;
-        mm->proc_step = UE_MM_STEP_NONE;
-        mm->last_reject_class = UE_REJECT_TEMPORARY;
-        mm->last_reject_cause_code = UE_MM_REG_REJECT_NONE;
-        ue_nas_timer_start(&mm->timers.t3521, now_ms, UE_MM_T3521_MS);
-        mm->dereg_unsent = true;
+        /* An update whose request has not left yet is dropped with it. */
         LOG_INF(MM, "de-registration requested: Deregistration Request "
                 "(normal de-registration)");
-        return UE_MM_ACT_SEND_DEREGISTRATION;
-    case UE_MM_SEARCHING:
+        return mm_start_deregistration(mm, now_ms);
     case UE_MM_REGISTERING:
-        /* No registration was accepted: there is nothing to de-register
-         * from the network. The attempt ends locally, its connection with
-         * it. */
+        /* 5GMM-REGISTERED-INITIATED, the request out (§5.5.1.2.7 f): "The
+         * registration procedure for initial registration shall be
+         * aborted, and the UE initiated de-registration procedure shall be
+         * performed", on the connection that carried the request. */
+        if (request_out) {
+            LOG_INF(MM, "de-registration requested during the initial "
+                    "registration: registration aborted, Deregistration "
+                    "Request (normal de-registration)");
+            return mm_start_deregistration(mm, now_ms);
+        }
+        /* fall through */
+    case UE_MM_SEARCHING:
+        /* No Registration Request has left: there is nothing to
+         * de-register from the network. The attempt ends locally, its
+         * connection with it. */
         mm_enter_deregistered(mm, UE_MM_CAUSE_UE_DEREGISTERED, true);
         LOG_INF(MM, "de-registration requested during the registration: "
                 "registration aborted locally");
@@ -1950,6 +1992,8 @@ void ue_mm_request_attach(struct ue_mm_ctx *mm)
     if (!mm->host_attach_wanted)
         LOG_INF(MM, "attach requested by the host");
     mm->host_attach_wanted = true;
+    /* A de-registration still waiting for an update to end is dropped. */
+    mm->dereg_after_update = false;
     ue_mm_request_register(mm);
 }
 
@@ -2011,6 +2055,19 @@ unsigned ue_mm_tick(struct ue_mm_ctx *mm, uint64_t now_ms,
              mm->substate == UE_MM_SUB_NORMAL_SERVICE &&
              mm->procedure == UE_MM_PROC_IDLE)
         actions |= mm_start_periodic_update(mm);
+
+    /*
+     * The de-registration the host asked for during an update starts once
+     * no request of that update waits for its answer any more: accepted,
+     * or failed with the UE still REGISTERED (an update that ended in
+     * DEREGISTERED has dropped it, mm_enter_deregistered).
+     */
+    if (mm->dereg_after_update && !mm_request_in_flight(mm)) {
+        LOG_INF(MM, "registration update over: the de-registration asked "
+                "for during it starts");
+        mm->dereg_after_update = false;
+        actions |= ue_mm_request_deregistration(mm, now_ms);
+    }
 
     /*
      * SEARCHING / WAIT_CELL_SELECTION: no suitable cell (R0: transport not

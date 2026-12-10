@@ -198,6 +198,10 @@ struct ue_mm_ctx {
      * the request is still to leave (it waits for an N1 connection). */
     uint8_t t3521_expiries;
     bool dereg_unsent;
+    /* The host asked for a de-registration while a mobility or periodic
+     * update waited for its answer: it starts once that update is over
+     * (§5.5.1.3.7 l). */
+    bool dereg_after_update;
 };
 
 void ue_mm_init(struct ue_mm_ctx *mm, bool radio_on, bool sim_present);
@@ -390,12 +394,16 @@ bool ue_mm_registration_active(const struct ue_mm_ctx *mm);
  * The host de-registers the UE (TS 24.501 §5.5.2.2, "normal
  * de-registration", 3GPP access): no registration until it attaches again
  * (host_attach_wanted cleared, register_requested cleared, T3511 and T3502
- * stopped). From 5GMM-REGISTERED the procedure starts: the UE enters
- * DEREGISTERED at once, the procedure marks 5GMM-DEREGISTERED-INITIATED,
- * T3512 stops, T3521 starts with the request (UE_MM_ACT_SEND_DEREGISTRATION
- * returned). A registration not yet accepted ends locally (its N1
- * connection released, UE_MM_ACT_LOCAL_RELEASE_N1); otherwise there is
- * nothing to send. Returns the ue_mm_action bits.
+ * stopped). From 5GMM-REGISTERED, or from an initial registration whose
+ * request has left (5GMM-REGISTERED-INITIATED, which is aborted), the
+ * procedure starts: the UE enters DEREGISTERED at once, the procedure marks
+ * 5GMM-DEREGISTERED-INITIATED, T3512 stops, T3521 starts with the request
+ * (UE_MM_ACT_SEND_DEREGISTRATION returned). An update whose request has
+ * left goes on: the procedure starts on the tick after it ends, accepted or
+ * failed with the UE still REGISTERED (ue_mm_tick). A registration with no
+ * request out yet ends locally (its N1 connection released,
+ * UE_MM_ACT_LOCAL_RELEASE_N1); otherwise there is nothing to send. Returns
+ * the ue_mm_action bits.
  */
 unsigned ue_mm_request_deregistration(struct ue_mm_ctx *mm, uint64_t now_ms);
 /* The DEREGISTRATION REQUEST has left. */

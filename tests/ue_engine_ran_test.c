@@ -7586,6 +7586,122 @@ static void test_accept_pdu_status_drops_releasing_host(void)
            "ok\n");
 }
 
+/*
+ * The host de-registers while a mobility update waits for its answer
+ * (§5.5.1.3.7 l, 24501.txt:9151-9156: "the UE initiated de-registration
+ * procedure shall be initiated after successful completion of the
+ * registration procedure for mobility and periodic registration update").
+ * Nothing leaves before the Accept; the Accept is the update's answer
+ * (Registration Complete, no 5GMM STATUS), then the Deregistration Request
+ * leaves with the 5G-GUTI and T3521 runs.
+ */
+static void test_ue_dereg_during_update_after_accept(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint8_t b[64], plain[128];
+    uint64_t events_before;
+    int n, before;
+
+    rig_init(&r, "208010123456789");
+    assert(rig_register(&r, &s));
+    before = r.ul_nas;
+    assert(ue_engine_request_mobility_update(&r.e) == 0);
+    (void)rig_settle(&r);
+    assert(rig_wait_ul(&r, before, 3000));
+
+    before = r.ul_nas;
+    assert(ue_engine_request_deregistration(&r.e) == 0);
+    (void)rig_settle(&r);
+    (void)rig_pump(&r, 300, NULL);
+    printf("  dereg during the update: ul_nas %d -> %d update=%d t3510=%d "
+           "t3521=%d\n", before, r.ul_nas,
+           (int)ue_mm_update_in_progress(&r.e.ctx.mm),
+           (int)ue_nas_timer_running(&r.e.ctx.mm.timers.t3510),
+           (int)ue_nas_timer_running(&r.e.ctx.mm.timers.t3521));
+    assert(r.ul_nas == before);
+    assert(ue_mm_update_in_progress(&r.e.ctx.mm));
+    assert(ue_nas_timer_running(&r.e.ctx.mm.timers.t3510));
+
+    /* One tick takes the Accept and sends its Complete; the
+     * de-registration starts on the tick after. The gNB serves, without
+     * a tick, until the Complete is in. */
+    n = accept_guti_all_inactive(b, sizeof(b), 0x01);
+    assert(n > 0);
+    pthread_mutex_lock(&r.ev_lock);
+    events_before = r.events;
+    pthread_mutex_unlock(&r.ev_lock);
+    rig_send_protected_dl(&r, &s, NAS_RIG_SHT_INT_CIPH, b, (size_t)n);
+    rig_wait_dl_wake(&r, events_before);
+    rig_tick(&r);
+    while (r.ul_nas == before && rig_serve(&r, 500))
+        ;
+    assert(r.ul_nas == before + 1);
+    n = rig_unprotect_ul(&r, &s, plain, sizeof(plain));
+    printf("  first uplink after the Accept: %02x %02x %02x\n", plain[0],
+           plain[1], plain[2]);
+    assert(ul_is(plain, n, 0x43));
+    assert(rig_wait_ul(&r, before + 1, 3000));
+    n = rig_unprotect_ul(&r, &s, plain, sizeof(plain));
+    assert_dereg_request_ue(plain, n, r.e.ctx.nas_sec.ngksi & 0x07);
+    assert(ue_mm_deregistration_running(&r.e.ctx.mm));
+    assert(ue_nas_timer_running(&r.e.ctx.mm.timers.t3521));
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  a de-registration during an update leaves after its Accept "
+           "ok\n");
+}
+
+/*
+ * The host de-registers while an initial registration with the 5G-GUTI
+ * waits for its answer (5GMM-REGISTERED-INITIATED, §5.5.1.2.7 f,
+ * 24501.txt:7751-7752): the registration is aborted and the Deregistration
+ * Request leaves on the same connection, with "the same UE identity as used
+ * in the REGISTRATION REQUEST message", the 5G-GUTI; T3521 runs.
+ */
+static void test_ue_dereg_during_initial_registration_sent(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint8_t plain[128];
+    int n, before;
+
+    /* Re-registration required by the network: the initial registration
+     * that follows the release carries the 5G-GUTI kept. */
+    rig_init(&r, "208010123456789");
+    assert(rig_register(&r, &s));
+    dereg_and_accept(&r, &s, true, -1);
+    setups_wanted = r.setup_completes + 1;
+    rig_send_rrc_release(&r);
+    assert(rig_pump(&r, 5000, setups_reached));
+    assert(rig_pump(&r, 1000, answer_awaited));
+    assert(r.e.ctx.guti_len > 0);
+    assert(r.e.ctx.mm.pending_reg_type == UE_MM_REG_INITIAL);
+    assert(r.e.ctx.mm.state == UE_MM_REGISTERING);
+
+    before = r.ul_nas;
+    assert(ue_engine_request_deregistration(&r.e) == 0);
+    (void)rig_settle(&r);
+    printf("  dereg during the initial registration: mm=%d proc=%d "
+           "t3510=%d t3521=%d rrc=%d\n", (int)r.e.ctx.mm.state,
+           (int)r.e.ctx.mm.procedure,
+           (int)ue_nas_timer_running(&r.e.ctx.mm.timers.t3510),
+           (int)ue_nas_timer_running(&r.e.ctx.mm.timers.t3521),
+           (int)r.e.ctx.rrc_state);
+    assert(rig_wait_ul(&r, before, 3000));
+    n = rig_unprotect_ul(&r, &s, plain, sizeof(plain));
+    assert_dereg_request_ue(plain, n, r.e.ctx.nas_sec.ngksi & 0x07);
+    assert(ue_mm_deregistration_running(&r.e.ctx.mm));
+    assert(!ue_nas_timer_running(&r.e.ctx.mm.timers.t3510));
+    assert(ue_nas_timer_running(&r.e.ctx.mm.timers.t3521));
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  a de-registration during the initial registration sent "
+           "leaves on its connection ok\n");
+}
+
 int main(void)
 {
     printf("ue_engine_ran_test\n");
@@ -7722,6 +7838,8 @@ int main(void)
     test_accept_during_deregistration_not_processed();
     test_accept_pdu_status_spares_establishing_host();
     test_accept_pdu_status_drops_releasing_host();
+    test_ue_dereg_during_update_after_accept();
+    test_ue_dereg_during_initial_registration_sent();
     printf("ue_engine_ran_test: all passed\n");
     return 0;
 }
