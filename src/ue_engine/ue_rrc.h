@@ -199,4 +199,38 @@ int ue_rrc_decode_dl_dcch(const uint8_t *data, size_t len,
 int ue_rrc_decode_dl_ccch(const uint8_t *data, size_t len,
                           struct ue_rrc_message *out);
 
+/*
+ * System information block 1 (BCCH-DL-SCH-Message, TS 38.331): what the
+ * UE needs of cellAccessRelatedInfo, the PLMNs the cell broadcasts and
+ * the tracking area code of each group of them (PLMN-IdentityInfo).
+ * Nothing after cellAccessRelatedInfo is read.
+ */
+#define UE_RRC_SIB1_MAX_INFO 12   /* maxPLMN */
+#define UE_RRC_SIB1_MAX_PLMN 12   /* maxPLMN */
+
+struct ue_rrc_sib1_info {
+    uint8_t n_plmn;
+    /* Each PLMN as on the NAS wire (TS 24.501 §9.11.3.4): MCC digit 2 and
+     * 1, MNC digit 3 (F for two digits) and MCC digit 3, MNC digit 2 and 1. */
+    uint8_t plmn[UE_RRC_SIB1_MAX_PLMN][3];
+    /* trackingAreaCode (24 bits), when the cell broadcasts one for these
+     * PLMNs. Absent: the TAC is not known from this group. */
+    bool has_tac;
+    uint32_t tac;
+};
+
+struct ue_rrc_sib1 {
+    uint8_t n_info;
+    struct ue_rrc_sib1_info info[UE_RRC_SIB1_MAX_INFO];
+};
+
+/*
+ * Decode a BCCH-DL-SCH-Message (UPER) that carries SIB1.
+ * Returns 0 on success, 1 for a well-formed message that is not SIB1
+ * (SystemInformation: nothing is stored), -1 for one that is malformed or
+ * truncated before the end of cellAccessRelatedInfo.
+ */
+int ue_rrc_decode_sib1(const uint8_t *data, size_t len,
+                       struct ue_rrc_sib1 *out);
+
 #endif

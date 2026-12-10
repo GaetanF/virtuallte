@@ -614,3 +614,184 @@ int ue_rrc_decode_dl_ccch(const uint8_t *data, size_t len,
         return -1;
     }
 }
+
+/* ================================================================
+ * BCCH-DL-SCH-Message: SIB1 (TS 38.331, UPER)
+ *
+ *   BCCH-DL-SCH-Message ::= SEQUENCE { message BCCH-DL-SCH-MessageType }
+ *   MessageType ::= CHOICE { c1 CHOICE { systemInformation,
+ *                                        systemInformationBlockType1 },
+ *                            messageClassExtension }
+ *   SIB1 ::= SEQUENCE {   -- not extensible, 11 optional components
+ *     cellSelectionInfo, cellAccessRelatedInfo, connEstFailureControl,
+ *     si-SchedulingInfo, servingCellConfigCommon, ims-EmergencySupport,
+ *     eCallOverIMS-Support, ue-TimersAndConstants, uac-BarringInfo,
+ *     useFullResumeID, lateNonCriticalExtension, nonCriticalExtension }
+ *   CellAccessRelatedInfo ::= SEQUENCE { plmn-IdentityInfoList,
+ *     cellReservedForOtherUse OPTIONAL, ... }
+ *   PLMN-IdentityInfo ::= SEQUENCE { plmn-IdentityList (1..12),
+ *     trackingAreaCode OPTIONAL, ranac OPTIONAL, cellIdentity,
+ *     cellReservedForOperatorUse, ... }
+ *   PLMN-Identity ::= SEQUENCE { mcc OPTIONAL, mnc }
+ * Sizes: the lists (1..12) take 4 bits (n - 1), MNC (2..3) one, a digit
+ * (0..9) four, TrackingAreaCode 24, RAN-AreaCode 8, CellIdentity 36.
+ * ================================================================ */
+
+static int sib1_bits(struct ue_rrc_bitreader *br, int n, uint64_t *v)
+{
+    return ue_rrc_br_get_bits(br, n, v);
+}
+
+/* Q-RxLevMin (-70..-22) is 6 bits and Q-QualMin (-43..-12) 5. */
+static int sib1_skip_cell_selection_info(struct ue_rrc_bitreader *br)
+{
+    uint64_t opt, v;
+
+    if (sib1_bits(br, 4, &opt) < 0)          /* offset, SUL, QualMin, QualMinOffset */
+        return -1;
+    if (sib1_bits(br, 6, &v) < 0)            /* q-RxLevMin */
+        return -1;
+    if ((opt & 8) && sib1_bits(br, 3, &v) < 0)
+        return -1;
+    if ((opt & 4) && sib1_bits(br, 6, &v) < 0)
+        return -1;
+    if ((opt & 2) && sib1_bits(br, 5, &v) < 0)
+        return -1;
+    if ((opt & 1) && sib1_bits(br, 3, &v) < 0)
+        return -1;
+    return 0;
+}
+
+/* The additions of an extensible SEQUENCE (X.691 §19.7-§19.9): the number
+ * of them, their presence bits, and each present one as an open type. */
+static int sib1_skip_additions(struct ue_rrc_bitreader *br)
+{
+    uint64_t v, n, bitmap = 0, len;
+    int i;
+
+    if (sib1_bits(br, 1, &v) < 0 || v != 0)  /* normally small length */
+        return -1;
+    if (sib1_bits(br, 6, &n) < 0)
+        return -1;
+    n += 1;
+    for (i = 0; i < (int)n; i++) {
+        if (sib1_bits(br, 1, &v) < 0)
+            return -1;
+        bitmap = (bitmap << 1) | v;
+    }
+    for (i = 0; i < (int)n; i++) {
+        if (!((bitmap >> (n - 1 - (uint64_t)i)) & 1))
+            continue;
+        if (sib1_bits(br, 8, &len) < 0 || (len & 0x80))
+            return -1;                       /* longer than 127 octets: not read */
+        if (ue_rrc_br_remaining_bits(br) < len * 8)
+            return -1;
+        br->bit_pos += (size_t)len * 8;
+    }
+    return 0;
+}
+
+/* A PLMN-Identity: mcc inherited from the one before when absent. */
+static int sib1_plmn(struct ue_rrc_bitreader *br, bool first,
+                     uint8_t mcc[3], uint8_t out[3])
+{
+    uint64_t has_mcc, mnc_len, d;
+    uint8_t mnc[3] = { 0, 0, 0x0F };
+    int i;
+
+    if (sib1_bits(br, 1, &has_mcc) < 0)
+        return -1;
+    if (has_mcc) {
+        for (i = 0; i < 3; i++) {
+            if (sib1_bits(br, 4, &d) < 0 || d > 9)
+                return -1;
+            mcc[i] = (uint8_t)d;
+        }
+    } else if (first) {
+        return -1;                           /* mandatory in the first entry */
+    }
+    if (sib1_bits(br, 1, &mnc_len) < 0)
+        return -1;
+    for (i = 0; i < (int)mnc_len + 2; i++) {
+        if (sib1_bits(br, 4, &d) < 0 || d > 9)
+            return -1;
+        mnc[i] = (uint8_t)d;
+    }
+    out[0] = (uint8_t)((mcc[1] << 4) | mcc[0]);
+    out[1] = (uint8_t)((mnc[2] << 4) | mcc[2]);
+    out[2] = (uint8_t)((mnc[1] << 4) | mnc[0]);
+    return 0;
+}
+
+static int sib1_plmn_identity_info(struct ue_rrc_bitreader *br,
+                                   struct ue_rrc_sib1_info *info)
+{
+    uint64_t ext, opt, n, v;
+    uint8_t mcc[3] = { 0, 0, 0 };
+    uint32_t i;
+
+    if (sib1_bits(br, 1, &ext) < 0 || sib1_bits(br, 2, &opt) < 0 ||
+        sib1_bits(br, 4, &n) < 0)
+        return -1;
+    n += 1;
+    for (i = 0; i < n; i++) {
+        uint8_t plmn[3];
+
+        if (sib1_plmn(br, i == 0, mcc, plmn) < 0)
+            return -1;
+        if (i < UE_RRC_SIB1_MAX_PLMN)
+            memcpy(info->plmn[info->n_plmn++], plmn, 3);
+    }
+    if (opt & 2) {                           /* trackingAreaCode */
+        if (sib1_bits(br, 24, &v) < 0)
+            return -1;
+        info->has_tac = true;
+        info->tac = (uint32_t)v;
+    }
+    if ((opt & 1) && sib1_bits(br, 8, &v) < 0)   /* ranac */
+        return -1;
+    if (sib1_bits(br, 36, &v) < 0 || sib1_bits(br, 1, &v) < 0)
+        return -1;                           /* cellIdentity, reserved-for-operator */
+    return ext ? sib1_skip_additions(br) : 0;
+}
+
+int ue_rrc_decode_sib1(const uint8_t *data, size_t len,
+                       struct ue_rrc_sib1 *out)
+{
+    struct ue_rrc_bitreader br;
+    uint64_t v, opt, n;
+    uint32_t i;
+
+    if (!data || !out)
+        return -1;
+    memset(out, 0, sizeof(*out));
+    ue_rrc_br_init(&br, data, len);
+    if (sib1_bits(&br, 1, &v) < 0 || v != 0)     /* c1 */
+        return -1;
+    if (sib1_bits(&br, 1, &v) < 0)
+        return -1;
+    if (v == 0)                                  /* systemInformation */
+        return 1;
+    if (sib1_bits(&br, 11, &opt) < 0)
+        return -1;
+    if ((opt & 0x400) && sib1_skip_cell_selection_info(&br) < 0)
+        return -1;
+    /* cellAccessRelatedInfo: extension bit, cellReservedForOtherUse bit,
+     * then the list; what follows the list is not read. */
+    if (sib1_bits(&br, 2, &v) < 0 || sib1_bits(&br, 4, &n) < 0)
+        return -1;
+    n += 1;
+    for (i = 0; i < n; i++) {
+        struct ue_rrc_sib1_info info;
+
+        memset(&info, 0, sizeof(info));
+        if (sib1_plmn_identity_info(&br, &info) < 0) {
+            /* What was read before the damage stays usable only whole. */
+            memset(out, 0, sizeof(*out));
+            return -1;
+        }
+        if (out->n_info < UE_RRC_SIB1_MAX_INFO)
+            out->info[out->n_info++] = info;
+    }
+    return 0;
+}

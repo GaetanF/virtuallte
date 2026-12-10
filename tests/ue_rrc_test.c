@@ -117,11 +117,155 @@ static void test_setup_complete_part2(void)
     printf("  RRCSetupComplete: ng-5G-S-TMSI-Part2 after the NAS ok\n");
 }
 
+/*
+ * SIB1 on BCCH-DL-SCH (TS 38.331 §6.2.2, 38331.txt:16901; PLMN-IdentityInfo
+ * 34820, PLMN-Identity 34787, TrackingAreaCode 42673, CellIdentity 23899).
+ *
+ * The first vector is what an unmodified UERANSIM v3.4.0 gNB broadcasts
+ * (src/gnb/rrc/broadcast.cpp ConstructSib1Message: the optional uac-
+ * BarringInfo only, one PLMN-IdentityInfo with its tracking area code, no
+ * ranac, cellReservedForOperatorUse notReserved), worked out by hand from
+ * the UPER rules before the decoder was written, and found identical to the
+ * output of the asn1c codec of that release (src/asn/rrc, uper_encode of a
+ * BCCH-DL-SCH-Message built as ConstructSib1Message builds it: 16 octets,
+ * 40400824100100000100000001 0cf800):
+ *
+ *   0                          BCCH-DL-SCH-MessageType: c1
+ *   1                          c1: systemInformationBlockType1
+ *   00000001000                SIB1 preamble: only uac-BarringInfo (the
+ *                              eighth of 11 optional components) present
+ *   0 0                        CellAccessRelatedInfo: no extension, no
+ *                              cellReservedForOtherUse
+ *   0000                       PLMN-IdentityInfoList: 1 entry (n - 1)
+ *   0 1 0                      PLMN-IdentityInfo: no extension, tac, no ranac
+ *   0000                       plmn-IdentityList: 1 entry
+ *   1 0010 0000 1000           PLMN-Identity: mcc present, 2 0 8
+ *   0 0000 0001                mnc of two digits, 0 1
+ *   00..01 (24 bits)           trackingAreaCode 1
+ *   00..010000 (36 bits)       cellIdentity 0x10
+ *   1                          notReserved
+ * then the rest of the message (the uac-BarringInfo), which the decoder does
+ * not read.
+ */
+static const uint8_t SIB1_UERANSIM[] = {
+    0x40, 0x40, 0x08, 0x24, 0x10, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00,
+    0x01, 0x0c, 0xf8, 0x00
+};
+
+static void test_sib1_ueransim_broadcast(void)
+{
+    struct ue_rrc_sib1 sib;
+
+    assert(ue_rrc_decode_sib1(SIB1_UERANSIM, sizeof(SIB1_UERANSIM), &sib) == 0);
+    printf("  SIB1 of the gNB: %u group, %u PLMN, tac %s%06x\n",
+           (unsigned)sib.n_info, (unsigned)sib.info[0].n_plmn,
+           sib.info[0].has_tac ? "" : "(none) ", (unsigned)sib.info[0].tac);
+    assert(sib.n_info == 1 && sib.info[0].n_plmn == 1);
+    assert(sib.info[0].has_tac && sib.info[0].tac == 1);
+    assert(!memcmp(sib.info[0].plmn[0], "\x02\xf8\x10", 3));   /* 208 01 */
+    printf("  SIB1: the PLMN and the tracking area code are read ok\n");
+}
+
+/*
+ * Two PLMN-IdentityInfo; the first has two PLMNs, the second 208 93 with the
+ * MCC absent (it takes the one before, 38331.txt:34791), a TAC of 0x0A0B0C;
+ * the second info is another PLMN with its TAC 2. Built by hand like the
+ * first (0 1 | 00000001000 | 0 0 | 0001 | info1 | info2).
+ */
+static const uint8_t SIB1_TWO_INFOS[] = {
+    0x40, 0x40, 0x28, 0x64, 0x10, 0x01, 0x24, 0xc2, 0x82, 0xc3, 0x00, 0x00,
+    0x00, 0x00, 0x82, 0x82, 0x00, 0x20, 0x10, 0x00, 0x00, 0x20, 0x00, 0x00,
+    0x00, 0x30, 0x00
+};
+
+static void test_sib1_two_groups_and_inherited_mcc(void)
+{
+    struct ue_rrc_sib1 sib;
+
+    assert(ue_rrc_decode_sib1(SIB1_TWO_INFOS, sizeof(SIB1_TWO_INFOS),
+                              &sib) == 0);
+    assert(sib.n_info == 2);
+    assert(sib.info[0].n_plmn == 2 && sib.info[0].has_tac &&
+           sib.info[0].tac == 0x0a0b0c);
+    assert(!memcmp(sib.info[0].plmn[0], "\x02\xf8\x10", 3));
+    assert(!memcmp(sib.info[0].plmn[1], "\x02\xf8\x39", 3));   /* 208 93 */
+    assert(sib.info[1].n_plmn == 1 && sib.info[1].tac == 2);
+    assert(!memcmp(sib.info[1].plmn[0], "\x00\xf1\x10", 3));   /* 001 01 */
+    printf("  SIB1: two groups, an MCC taken from the entry before ok\n");
+}
+
+/* cellSelectionInfo present (q-RxLevMin, the offset, q-QualMin) and a ranac
+ * are stepped over by their sizes (6, 3 and 5 bits; 8). */
+static const uint8_t SIB1_CELL_SELECTION[] = {
+    0x60, 0x45, 0x28, 0xd2, 0x03, 0x09, 0x04, 0x00, 0x40, 0x02, 0xaf, 0x1f,
+    0xc0, 0x00, 0x00, 0x00, 0x82
+};
+
+static void test_sib1_steps_over_cell_selection_info_and_ranac(void)
+{
+    struct ue_rrc_sib1 sib;
+
+    assert(ue_rrc_decode_sib1(SIB1_CELL_SELECTION,
+                              sizeof(SIB1_CELL_SELECTION), &sib) == 0);
+    assert(sib.n_info == 1 && sib.info[0].has_tac &&
+           sib.info[0].tac == 0xabc);
+    assert(!memcmp(sib.info[0].plmn[0], "\x02\xf8\x10", 3));
+    printf("  SIB1: cellSelectionInfo and ranac are stepped over ok\n");
+}
+
+/* An extension addition of PLMN-IdentityInfo is an open type: skipped by its
+ * length, so that the next group is read. */
+static const uint8_t SIB1_EXTENSION[] = {
+    0x40, 0x40, 0x38, 0x24, 0x10, 0x93, 0x01, 0x02, 0x03, 0x00, 0x00, 0x00,
+    0x04, 0x08, 0x08, 0x0c, 0x02, 0x09, 0x04, 0x00, 0x40, 0x00, 0x01, 0x40,
+    0x00, 0x00, 0x01, 0x40
+};
+
+static void test_sib1_skips_extension_additions(void)
+{
+    struct ue_rrc_sib1 sib;
+
+    assert(ue_rrc_decode_sib1(SIB1_EXTENSION, sizeof(SIB1_EXTENSION),
+                              &sib) == 0);
+    assert(sib.n_info == 2 && sib.info[0].tac == 0x010203 &&
+           sib.info[1].tac == 5);
+    assert(!memcmp(sib.info[0].plmn[0], "\x02\xf8\x39", 3));
+    assert(!memcmp(sib.info[1].plmn[0], "\x02\xf8\x10", 3));
+    printf("  SIB1: extension additions are skipped as open types ok\n");
+}
+
+static void test_sib1_not_sib1_and_damage(void)
+{
+    static const uint8_t system_information[] = { 0x00, 0x00, 0x00 };
+    static const uint8_t extension_class[] = { 0x80, 0x00 };
+    struct ue_rrc_sib1 sib;
+    size_t n;
+
+    assert(ue_rrc_decode_sib1(system_information,
+                              sizeof(system_information), &sib) == 1);
+    assert(sib.n_info == 0);
+    assert(ue_rrc_decode_sib1(extension_class, sizeof(extension_class),
+                              &sib) == -1);
+    /* Every truncation of a good message is refused, none overruns. */
+    for (n = 0; n < 14; n++) {
+        assert(ue_rrc_decode_sib1(SIB1_UERANSIM, n, &sib) == -1);
+        assert(sib.n_info == 0);
+    }
+    assert(ue_rrc_decode_sib1(SIB1_UERANSIM, 14, &sib) == 0);
+    assert(ue_rrc_decode_sib1(NULL, 4, &sib) == -1);
+    printf("  SIB1: not SIB1, and a message cut short, are refused ok\n");
+}
+
 int main(void)
 {
     test_s_tmsi_from_guti();
     test_setup_request_tmsi_part1();
     test_setup_complete_part2();
+    test_sib1_ueransim_broadcast();
+    test_sib1_two_groups_and_inherited_mcc();
+    test_sib1_steps_over_cell_selection_info_and_ranac();
+    test_sib1_skips_extension_additions();
+    test_sib1_not_sib1_and_damage();
     printf("ue_rrc_test: all passed\n");
     return 0;
 }
