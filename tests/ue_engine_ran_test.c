@@ -101,6 +101,7 @@
 #include "loopback_gnb.h"
 #include "nas_dl_builder.h"
 #include "rrc_pcch_builder.h"
+#include "rrc_ul_reader.h"
 
 #include "../src/ue_engine/ue_network_adapter.h"
 #include "../src/ue_engine/ue_types.h"
@@ -8293,6 +8294,219 @@ static void test_ue_dereg_during_update_after_t3510(void)
            "idle ok\n");
 }
 
+/*
+ * The identity and cause of the RRCSetupRequest (TS 38.331 §5.3.3.3,
+ * 38331.txt:3045-3049): ng-5G-S-TMSI-Part1 when the upper layers provide a
+ * 5G-S-TMSI, otherwise a 39-bit random value drawn for that request. The
+ * NAS provides the 5G-S-TMSI when it holds a 5G-GUTI and the current cell's
+ * tracking area is in the registration area (24501.txt:3549-3550): with no
+ * TAI list stored, the area is empty and no 5G-S-TMSI is provided. The
+ * RRCSetupComplete that answers an RRCSetup to a request with Part1 carries
+ * ng-5G-S-TMSI-Part2 (38331.txt:3130-3133). Registration and
+ * de-registration are mo-Signalling (3).
+ */
+static const uint64_t RRC_ID39_MASK = (1ull << 39) - 1;
+
+static void read_last_setup_request(const struct engine_rig *r,
+                                    struct rrc_ul_setup_request *rq)
+{
+    assert(r->last_setup_req_len > 0);
+    assert(rrc_ul_read_setup_request(r->last_setup_req, r->last_setup_req_len,
+                                     rq) == 0);
+}
+
+static bool two_setup_requests(struct engine_rig *r)
+{
+    return r->setup_requests == 2;
+}
+
+static void test_setup_request_random_each_time(void)
+{
+    static struct engine_rig r;
+    struct rrc_ul_setup_request a, b;
+    uint64_t sti39;
+
+    rig_init(&r, "208010123456789");
+    r.answer_hb = true;
+    r.answer_setup = false;
+    assert(ue_engine_set_radio(&r.e, true) == 0);
+    assert(rig_pump(&r, 2000, setup_requested));
+    read_last_setup_request(&r, &a);
+    /* The request is unanswered: the 3 s retry sends a second one. */
+    rig_advance(&r, 3001);
+    assert(rig_pump(&r, 2000, two_setup_requests));
+    read_last_setup_request(&r, &b);
+    sti39 = r.e.ctx.ran.sti & RRC_ID39_MASK;
+    printf("  two requests: %u/%010llx and %u/%010llx, causes %u %u, STI "
+           "low 39 bits %010llx\n", a.identity_choice,
+           (unsigned long long)a.identity, b.identity_choice,
+           (unsigned long long)b.identity, a.cause, b.cause,
+           (unsigned long long)sti39);
+    assert(a.identity_choice == 1 && b.identity_choice == 1);  /* random */
+    assert(a.identity != b.identity);
+    assert(a.identity != sti39 && b.identity != sti39);
+    assert(a.cause == 3 && b.cause == 3);                      /* mo-Sig */
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  a fresh random identity at every RRCSetupRequest ok\n");
+}
+
+/*
+ * The rig's Accept with the 5G-GUTI 208/01, AMF Region 1, octets 41 02
+ * (AMF Set ID 0x104, AMF Pointer 2), 5G-TMSI 12345678, and a TAI list:
+ *   7e 00 42 01 01        Registration Accept, 3GPP access (§8.2.7)
+ *   77 00 0b f2 02 f8 10 01 41 02 12 34 56 78
+ *                         5G-GUTI (§9.11.3.4, figure 9.11.3.4.1)
+ *   54 07 00 02 f8 10 00 00 01
+ *                         TAI list (§9.11.3.9): type 00, one element,
+ *                         PLMN 208/01, TAC 1
+ * 5G-S-TMSI = 41 02 12 34 56 78 (AMF Set ID | AMF Pointer | 5G-TMSI):
+ * Part1, its rightmost 39 bits, 0x02_1234_5678 (0x4102 & 0x7f = 0x02);
+ * Part2, its leftmost 9 bits, 0x4102 >> 7 = 0x082.
+ */
+static const uint8_t accept_guti_tai[] = {
+    0x7e, 0x00, 0x42, 0x01, 0x01,
+    0x77, 0x00, 0x0b, 0xf2, 0x02, 0xf8, 0x10, 0x01, 0x41, 0x02,
+    0x12, 0x34, 0x56, 0x78,
+    0x54, 0x07, 0x00, 0x02, 0xf8, 0x10, 0x00, 0x00, 0x01
+};
+
+static void test_registered_uses_tmsi_part1(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    struct rrc_ul_setup_request rq;
+    struct rrc_ul_setup_complete cpl;
+    uint8_t plain[256];
+    int n;
+
+    rig_init(&r, "208010123456789");
+    assert(rig_register_accept(&r, &s, UE_NIA2, UE_NEA2, accept_guti_tai,
+                               sizeof(accept_guti_tai)));
+    assert(r.e.ctx.tai_list_valid);
+    /* The first request, with no 5G-GUTI: random, and its complete carries
+     * no 5G-S-TMSI. */
+    read_last_setup_request(&r, &rq);
+    assert(rq.identity_choice == 1 && rq.cause == 3);
+    assert(rrc_ul_read_setup_complete(r.last_setup_cpl, r.last_setup_cpl_len,
+                                      &cpl) == 0);
+    assert(!cpl.has_s_tmsi);
+
+    rig_send_rrc_release(&r);
+    assert(rig_pump(&r, 3000, rrc_idle));
+    assert(r.e.ctx.mm.state == UE_MM_REGISTERED_HOME);
+    setups_wanted = r.setup_completes + 1;
+    assert(ue_engine_request_mobility_update(&r.e) == 0);
+    assert(rig_pump(&r, 5000, setups_reached));
+
+    read_last_setup_request(&r, &rq);
+    assert(rrc_ul_read_setup_complete(r.last_setup_cpl, r.last_setup_cpl_len,
+                                      &cpl) == 0);
+    printf("  registered, from idle: identity %u/%010llx cause %u, "
+           "complete s-tmsi %d/%u/%03llx\n", rq.identity_choice,
+           (unsigned long long)rq.identity, rq.cause, (int)cpl.has_s_tmsi,
+           cpl.s_tmsi_choice, (unsigned long long)cpl.s_tmsi);
+    assert(rq.identity_choice == 0);                 /* ng-5G-S-TMSI-Part1 */
+    assert(rq.identity == 0x0212345678ull);
+    assert(rq.cause == 3);                           /* mo-Signalling */
+    assert(cpl.has_s_tmsi && cpl.s_tmsi_choice == 1); /* Part2 */
+    assert(cpl.s_tmsi == 0x082);
+    /* The NAS read by the spec layout is the one the rig extracted: the
+     * mobility update. */
+    assert(cpl.nas_len == (size_t)r.last_setup_nas_len &&
+           memcmp(cpl.nas, r.last_setup_nas, cpl.nas_len) == 0);
+    n = rig_unprotect_ul_pdu(&s, r.last_setup_nas, r.last_setup_nas_len,
+                             plain, sizeof(plain));
+    assert(n > 3 && plain[2] == 0x41 && (plain[3] & 0x07) == 2);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  registered: ng-5G-S-TMSI-Part1, then Part2 in the complete "
+           "ok\n");
+}
+
+/*
+ * Radio off and on: the UE is deregistered, its TAI list deleted (§5.3.4
+ * f), so no 5G-S-TMSI is provided whatever 5G-GUTI it kept: the initial
+ * registration's request is random and its complete carries none.
+ */
+static void test_deregistered_uses_random_identity(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    struct rrc_ul_setup_request rq;
+    struct rrc_ul_setup_complete cpl;
+
+    rig_init(&r, "208010123456789");
+    assert(rig_register_accept(&r, &s, UE_NIA2, UE_NEA2, accept_guti_tai,
+                               sizeof(accept_guti_tai)));
+    (void)ue_engine_set_radio(&r.e, false);
+    (void)rig_settle(&r);
+    assert(!r.e.ctx.tai_list_valid);
+    r.answer_setup = true;
+    setups_wanted = r.setup_completes + 1;
+    assert(ue_engine_set_radio(&r.e, true) == 0);
+    assert(rig_pump(&r, 5000, setups_reached));
+    read_last_setup_request(&r, &rq);
+    assert(rrc_ul_read_setup_complete(r.last_setup_cpl, r.last_setup_cpl_len,
+                                      &cpl) == 0);
+    printf("  after radio off/on: identity %u/%010llx cause %u, complete "
+           "s-tmsi %d, guti_len %zu\n", rq.identity_choice,
+           (unsigned long long)rq.identity, rq.cause, (int)cpl.has_s_tmsi,
+           r.e.ctx.guti_len);
+    assert(rq.identity_choice == 1);
+    assert(rq.identity != (r.e.ctx.ran.sti & RRC_ID39_MASK));
+    assert(rq.cause == 3);
+    assert(!cpl.has_s_tmsi);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  deregistered: random identity, no 5G-S-TMSI ok\n");
+}
+
+/*
+ * No entropy for the random value: nothing is sent, the STI least of all;
+ * the request is retried as an unanswered one is, 3 s later.
+ */
+static int rrc_random_fails(uint64_t *out)
+{
+    (void)out;
+    return -1;
+}
+
+static void test_setup_request_without_entropy(void)
+{
+    static struct engine_rig r;
+    struct rrc_ul_setup_request rq;
+
+    ue_engine_test_set_rrc_random(rrc_random_fails);
+    rig_init(&r, "208010123456789");
+    r.answer_hb = true;
+    r.answer_setup = false;
+    assert(ue_engine_set_radio(&r.e, true) == 0);
+    (void)rig_pump(&r, 1500, NULL);
+    printf("  no entropy: setup_requests=%d rrc=%d next=%llu now=%llu\n",
+           r.setup_requests, (int)r.e.ctx.rrc_state,
+           (unsigned long long)ue_engine_next_deadline(&r.e),
+           (unsigned long long)rig_now(&r));
+    assert(ue_ran_transport_is_connected(&r.e.ctx.ran));
+    assert(r.setup_requests == 0);
+    assert(r.e.ctx.rrc_state == UE_RRC_SETUP_REQUESTED);
+    assert(ue_engine_next_deadline(&r.e) <= rig_now(&r) + 3001);
+
+    ue_engine_test_set_rrc_random(NULL);
+    rig_advance(&r, 3001);
+    assert(rig_pump(&r, 2000, setup_requested));
+    read_last_setup_request(&r, &rq);
+    assert(rq.identity_choice == 1);
+    assert(rq.identity != (r.e.ctx.ran.sti & RRC_ID39_MASK));
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  no entropy: no request, retried 3 s later ok\n");
+}
+
 int main(void)
 {
     printf("ue_engine_ran_test\n");
@@ -8443,6 +8657,10 @@ int main(void)
     test_ue_dereg_during_update_after_accept();
     test_ue_dereg_during_initial_registration_sent();
     test_ue_dereg_during_update_after_t3510();
+    test_setup_request_random_each_time();
+    test_registered_uses_tmsi_part1();
+    test_deregistered_uses_random_identity();
+    test_setup_request_without_entropy();
     printf("ue_engine_ran_test: all passed\n");
     return 0;
 }

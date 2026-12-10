@@ -75,6 +75,12 @@ int ue_engine_request_attach(struct ue_engine *e);
  * here. Nothing else (SQN, last SMC) is touched.
  */
 void ue_engine_test_delete_security_context(struct ue_engine *engine);
+/*
+ * Test builds only: the RRCSetupRequest random value is drawn from fn
+ * instead of the system entropy source (fn returns 0, or -1 for no
+ * entropy); NULL restores it.
+ */
+void ue_engine_test_set_rrc_random(int (*fn)(uint64_t *out));
 #endif
 int ue_engine_request_connect(struct ue_engine *engine, const char *dnn);
 int ue_engine_request_disconnect(struct ue_engine *engine);

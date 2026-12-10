@@ -79,15 +79,7 @@
  * rrc-TransactionIdentifier. We don't need the RadioBearerConfig/masterCellGroup
  * contents — they configure L2 which we don't implement.
  *
- * RRCSetupComplete (UL-DCCH c1 index 4):
- *   UL-DCCH header: 1 bit (c1) + 4 bits (index 4)
- *   RRCSetupComplete:
- *     2 bits: rrc-TransactionIdentifier (0..3)
- *     1 bit: criticalExtensions choice (0=rrcSetupComplete)
- *     RRCSetupComplete-IEs:
- *       3 bits: selectedPLMN-Identity INTEGER(1..12) → constrained (0..11)
- *       Optional field bitmap...
- *       Then: dedicatedNAS-Message (OCTET STRING, mandatory)
+ * RRCSetupComplete (UL-DCCH c1 index 2): see ue_rrc_encode_setup_complete.
  */
 
 #include "ue_rrc.h"
@@ -310,12 +302,14 @@ int ue_rrc_encode_ul_info_transfer(uint8_t *buf, size_t buf_len,
  * ================================================================ */
 
 int ue_rrc_encode_setup_request(uint8_t *buf, size_t buf_len,
-                                uint64_t ue_identity,
-                                uint8_t establishment_cause)
+                                enum ue_rrc_init_id kind,
+                                uint64_t value39,
+                                enum ue_rrc_est_cause cause)
 {
     struct ue_rrc_bitwriter bw;
 
-    if (!buf)
+    if (!buf || (unsigned)cause > 0x0F ||
+        (kind != UE_RRC_ID_RANDOM39 && kind != UE_RRC_ID_S_TMSI_PART1))
         return -1;
 
     ue_rrc_bw_init(&bw, buf, buf_len);
@@ -326,12 +320,13 @@ int ue_rrc_encode_setup_request(uint8_t *buf, size_t buf_len,
     if (ue_rrc_bw_put_bits(&bw, 0, 2) < 0) return -1;
 
     /* RRCSetupRequest-IEs */
-    /* ue-Identity: randomValue (choice index 1) */
-    if (ue_rrc_bw_put_bits(&bw, 1, 1) < 0) return -1;
-    /* randomValue: BIT STRING SIZE(39) */
-    if (ue_rrc_bw_put_bits(&bw, ue_identity & 0x7FFFFFFFFFULL, 39) < 0) return -1;
+    /* ue-Identity: ng-5G-S-TMSI-Part1 (choice index 0) or randomValue (1) */
+    if (ue_rrc_bw_put_bits(&bw, kind == UE_RRC_ID_RANDOM39 ? 1 : 0, 1) < 0)
+        return -1;
+    /* BIT STRING SIZE(39) */
+    if (ue_rrc_bw_put_bits(&bw, value39 & 0x7FFFFFFFFFULL, 39) < 0) return -1;
     /* establishmentCause: 4 bits */
-    if (ue_rrc_bw_put_bits(&bw, establishment_cause & 0x0F, 4) < 0) return -1;
+    if (ue_rrc_bw_put_bits(&bw, (uint64_t)cause, 4) < 0) return -1;
     /* spare: BIT STRING SIZE(1) = 0 */
     if (ue_rrc_bw_put_bits(&bw, 0, 1) < 0) return -1;
 
@@ -347,24 +342,28 @@ int ue_rrc_encode_setup_request(uint8_t *buf, size_t buf_len,
  *   RRCSetupComplete:
  *     2 bits: rrc-TransactionIdentifier (0..3)
  *     1 bit: criticalExtensions (0 = rrcSetupComplete)
- *     RRCSetupComplete-IEs (SEQUENCE with extension marker):
- *       1 bit: 0 (no extension)
- *       3 bits: optional field bitmap (lateNonCriticalExtension,
- *               ng-5G-S-TMSI-Value, nonCriticalExtension) = 000
+ *     RRCSetupComplete-IEs (SEQUENCE, no extension marker):
+ *       6 bits: optional field bitmap (registeredAMF, guami-Type,
+ *               s-NSSAI-List, ng-5G-S-TMSI-Value, lateNonCriticalExtension,
+ *               nonCriticalExtension)
  *       4 bits: selectedPLMN-Identity INTEGER(1..12) → constrained (0..11)
- *       registeredAMF: absent (bit in bitmap = 0, handled above)
  *       dedicatedNAS-Message: OCTET STRING (mandatory)
+ *       ng-5G-S-TMSI-Value, when present: 1 bit CHOICE (0 = ng-5G-S-TMSI,
+ *       48 bits; 1 = ng-5G-S-TMSI-Part2, 9 bits)
  * ================================================================ */
 
 int ue_rrc_encode_setup_complete(uint8_t *buf, size_t buf_len,
                                  uint8_t rrc_transaction_id,
                                  uint32_t selected_plmn_id,
-                                 const uint8_t *nas_pdu, size_t nas_len)
+                                 const uint8_t *nas_pdu, size_t nas_len,
+                                 int s_tmsi_part2)
 {
     struct ue_rrc_bitwriter bw;
     uint32_t plmn_val;
 
     if (!buf || !nas_pdu || nas_len == 0 || nas_len > UE_RRC_MAX_NAS_SIZE)
+        return -1;
+    if (s_tmsi_part2 < -1 || s_tmsi_part2 > 0x1FF)
         return -1;
     if (selected_plmn_id < 1 || selected_plmn_id > 12)
         return -1;
@@ -384,15 +383,16 @@ int ue_rrc_encode_setup_complete(uint8_t *buf, size_t buf_len,
 
     /*
      * RRCSetupComplete-IEs (no extension marker in ASN.1):
-     * Optional bitmap: 6 bits for optional IEs before dedicatedNAS-Message.
+     * Optional bitmap: 6 bits, one per OPTIONAL field in its order.
      *   bit 0: registeredAMF absent
      *   bit 1: guami-Type absent
      *   bit 2: s-NSSAI-List absent
-     *   bit 3: ng-5G-S-TMSI-Value absent
+     *   bit 3: ng-5G-S-TMSI-Value, present with Part2
      *   bit 4: lateNonCriticalExtension absent
      *   bit 5: nonCriticalExtension absent
      */
-    if (ue_rrc_bw_put_bits(&bw, 0, 6) < 0) return -1;
+    if (ue_rrc_bw_put_bits(&bw, s_tmsi_part2 >= 0 ? 0x04 : 0, 6) < 0)
+        return -1;
 
     /* selectedPLMN-Identity: INTEGER(1..12) → encode as (value - 1) in 4 bits */
     plmn_val = selected_plmn_id - 1;
@@ -406,8 +406,17 @@ int ue_rrc_encode_setup_complete(uint8_t *buf, size_t buf_len,
     if (uper_put_length(&bw, nas_len) < 0) return -1;
     if (ue_rrc_bw_put_bytes(&bw, nas_pdu, nas_len) < 0) return -1;
 
-    LOG_DBG(RRC, "RRCSetupComplete encoded %d bytes: tx_id=%u plmn_id=%u nas_len=%zu",
-            (int)ue_rrc_bw_byte_len(&bw), rrc_transaction_id, selected_plmn_id, nas_len);
+    /* ng-5G-S-TMSI-Value: CHOICE ng-5G-S-TMSI-Part2 (1), BIT STRING
+     * SIZE(9), after dedicatedNAS-Message in field order. */
+    if (s_tmsi_part2 >= 0) {
+        if (ue_rrc_bw_put_bits(&bw, 1, 1) < 0) return -1;
+        if (ue_rrc_bw_put_bits(&bw, (uint64_t)s_tmsi_part2, 9) < 0)
+            return -1;
+    }
+
+    LOG_DBG(RRC, "RRCSetupComplete encoded %d bytes: tx_id=%u plmn_id=%u nas_len=%zu part2=%d",
+            (int)ue_rrc_bw_byte_len(&bw), rrc_transaction_id, selected_plmn_id, nas_len,
+            s_tmsi_part2);
 
     return (int)ue_rrc_bw_byte_len(&bw);
 }

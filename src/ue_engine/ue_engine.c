@@ -6,8 +6,11 @@
 #include <strings.h>
 #include <stdlib.h>
 #include <stdio.h>
+#include <sys/random.h>
+#include <unistd.h>
 
 #include "../common/log.h"
+#include "ue_guti.h"
 #include "ue_mm.h"
 #include "ue_nas_decode.h"
 #include "ue_nas_encode.h"
@@ -420,6 +423,7 @@ static void engine_reset_rrc_tracking(struct ue_context *ctx)
     ctx->smc_last_valid = false;
     ctx->auth_challenge_open = false;
     ctx->rrc_setup_unanswered = false;
+    ctx->rrc_s_tmsi_part1_sent = false;
     /* The AMF retransmits an Accept only on the connection it sent it on:
      * a lower layer failure ends its procedure, with no resend
      * (§5.5.1.2.8 a, §5.5.1.3.8 a). */
@@ -532,6 +536,9 @@ static void engine_clear_nas_identity(struct ue_context *ctx)
 {
     memset(ctx->guti, 0, sizeof(ctx->guti));
     ctx->guti_len = 0;
+    /* No 5G-S-TMSI is provided any more: an RRCSetupComplete still to come
+     * carries no ng-5G-S-TMSI-Part2 (TS 38.331 §5.3.3.4). */
+    ctx->rrc_s_tmsi_part1_sent = false;
     memset(ctx->auth_sqn_ms, 0, sizeof(ctx->auth_sqn_ms));
     ctx->auth_sqn_ms_valid = false;
     ctx->reg_ngksi = 7;
@@ -2307,6 +2314,17 @@ static void engine_process_nas_event(struct ue_context *ctx,
 }
 
 /*
+ * ng-5G-S-TMSI-Part2 for the RRCSetupComplete: the leftmost 9 bits of the
+ * 5G-S-TMSI whose Part1 the RRCSetupRequest carried, -1 when it carried a
+ * random value (TS 38.331 §5.3.3.4, 38331.txt:3130-3133). The value the
+ * request was built from: the gNB joins the two parts.
+ */
+static int engine_setup_complete_part2(const struct ue_context *ctx)
+{
+    return ctx->rrc_s_tmsi_part1_sent ? (int)ctx->rrc_s_tmsi_part2 : -1;
+}
+
+/*
  * The RRCSetupComplete of the RRC setup tx_id, carrying the initial NAS
  * message (the Registration Request) when a registration is to be sent.
  * RRC is CONNECTED either way.
@@ -2335,7 +2353,8 @@ static bool engine_setup_complete_with_dereg(struct ue_context *ctx,
         return false;
     }
     cl = ue_rrc_encode_setup_complete(complete, sizeof(complete), tx_id, 1,
-                                      nas, (size_t)n);
+                                      nas, (size_t)n,
+                                      engine_setup_complete_part2(ctx));
     if (cl <= 0) {
         LOG_ERR(RRC, "RRCSetupComplete encode failed ret=%d", cl);
         return false;
@@ -2406,7 +2425,8 @@ static void engine_complete_rrc_setup(struct ue_context *ctx,
                 complete_buf, sizeof(complete_buf),
                 tx_id,
                 1,  /* selectedPLMN-Identity = 1 (first in SIB1 list) */
-                reg_buf, (size_t)reg_len);
+                reg_buf, (size_t)reg_len,
+                engine_setup_complete_part2(ctx));
             if (complete_len > 0) {
                 LOG_DBG(RRC, "RRCSetupComplete encoded %d bytes (nas=%d)", complete_len, reg_len);
                 {
@@ -2542,29 +2562,112 @@ static void engine_handle_broadcast(struct ue_context *ctx,
             (unsigned long long)meta->cell_sti);
 }
 
+#ifdef VLTE_TEST_HOOKS
+static int (*engine_test_rrc_random)(uint64_t *out);
+
+void ue_engine_test_set_rrc_random(int (*fn)(uint64_t *out))
+{
+    engine_test_rrc_random = fn;
+}
+#endif
+
 /*
- * Initiate RRC connection setup by sending RRCSetupRequest.
+ * A 39-bit random value in 0..2^39-1 from the system entropy source, drawn
+ * for each RRCSetupRequest (TS 38.331 §5.3.3.3). -1 when no entropy is
+ * available: there is no weaker source, and the RLS STI is not one (it
+ * identifies the UE to every gNB it talks to).
+ */
+static int engine_draw_rrc_random39(uint64_t *out)
+{
+    uint64_t v;
+
+#ifdef VLTE_TEST_HOOKS
+    if (engine_test_rrc_random) {
+        if (engine_test_rrc_random(&v) != 0)
+            return -1;
+        *out = v & ((1ull << 39) - 1);
+        return 0;
+    }
+#endif
+    if (getentropy(&v, sizeof(v)) != 0)
+        return -1;
+    *out = v & ((1ull << 39) - 1);
+    return 0;
+}
+
+/*
+ * The 5G-S-TMSI the NAS provides to the lower layers for the connection
+ * (TS 24.501 §5.3.1.1, 24501.txt:3534-3554): only when the UE holds a
+ * 5G-GUTI (3551-3554) and the tracking area of the current cell is in the
+ * registration area (rule e.1, 3549). Not for the registration a
+ * Configuration Update Command asked for (rule a, 3535-3539), whatever the
+ * Command carried besides (which is not kept): a random value then, and the
+ * gNB does not route on the 5G-S-TMSI; the 5G-GUTI still rides the
+ * Registration Request. The serving cell's tracking area is not known
+ * (no system information is decoded): it is taken to be in the
+ * registration area while one is stored (a TAI list); with none the area
+ * is empty and no 5G-S-TMSI is provided (rule e.2, 3550).
+ */
+static bool engine_nas_provides_s_tmsi(const struct ue_context *ctx,
+                                       uint64_t *s_tmsi48)
+{
+    if (!ctx->tai_list_valid)
+        return false;
+    if (ctx->mm.procedure == UE_MM_PROC_REGISTRATION &&
+        ctx->mm.register_requested &&
+        ctx->mm.pending_reg_trigger == UE_MM_REG_TRIGGER_CONFIG_UPDATE)
+        return false;
+    return ue_guti_to_s_tmsi(ctx->guti, ctx->guti_len, s_tmsi48);
+}
+
+/*
+ * Initiate RRC connection setup by sending RRCSetupRequest (TS 38.331
+ * §5.3.3.3, 38331.txt:3045-3049): ue-Identity is ng-5G-S-TMSI-Part1 when
+ * the NAS provides a 5G-S-TMSI, otherwise a 39-bit random value drawn for
+ * this request; the establishment cause is the one asked for
+ * (rrc_pending_cause), mo-Signalling when none was. With no random value
+ * to send nothing leaves: the request counts as made and unanswered, and
+ * the setup timeout retries it.
  */
 static void engine_initiate_rrc_setup(struct ue_context *ctx, uint64_t now_ms)
 {
     uint8_t rrc_buf[32];
-    int rrc_len;
+    int rrc_len = -1;
+    enum ue_rrc_est_cause cause = ctx->rrc_pending_cause
+                                      ? ctx->rrc_pending_cause
+                                      : UE_RRC_CAUSE_MO_SIGNALLING;
+    uint64_t s_tmsi = 0, id39 = 0;
+    bool part1 = engine_nas_provides_s_tmsi(ctx, &s_tmsi);
 
-    /*
-     * RRCSetupRequest with random UE identity and cause = mo-Signalling (3).
-     * UERANSIM anchor: src/ue/rrc/connection.cpp → sendRrcSetupRequest()
-     */
-    rrc_len = ue_rrc_encode_setup_request(rrc_buf, sizeof(rrc_buf),
-                                          ctx->ran.sti,  /* use STI as random ID */
-                                          3);            /* mo-Signalling */
-    if (rrc_len > 0) {
-        ue_ran_transport_send_nas_pdu(&ctx->ran,
-                                     rrc_buf, (size_t)rrc_len,
-                                     UE_RRC_CHANNEL_UL_CCCH);
-        LOG_INF(RRC, "sending RRCSetupRequest");
-        ctx->rrc_state = UE_RRC_SETUP_REQUESTED;
-        ctx->rrc_setup_request_ms = now_ms;
+    ctx->rrc_pending_cause = 0;
+    ctx->rrc_s_tmsi_part1_sent = false;
+    ctx->rrc_state = UE_RRC_SETUP_REQUESTED;
+    ctx->rrc_setup_request_ms = now_ms;
+
+    if (part1) {
+        id39 = s_tmsi & ((1ull << 39) - 1);
+    } else if (engine_draw_rrc_random39(&id39) != 0) {
+        LOG_WRN(RRC, "no system entropy for the RRCSetupRequest random "
+                "value: no request sent, retried in %u ms",
+                (unsigned)UE_ENGINE_RRC_SETUP_MS);
+        return;
     }
+    rrc_len = ue_rrc_encode_setup_request(rrc_buf, sizeof(rrc_buf),
+                                          part1 ? UE_RRC_ID_S_TMSI_PART1
+                                                : UE_RRC_ID_RANDOM39,
+                                          id39, cause);
+    if (rrc_len <= 0) {
+        LOG_ERR(RRC, "RRCSetupRequest encode failed ret=%d", rrc_len);
+        return;
+    }
+    if (part1) {
+        ctx->rrc_s_tmsi_part1_sent = true;
+        ctx->rrc_s_tmsi_part2 = (uint16_t)(s_tmsi >> 39);
+    }
+    ue_ran_transport_send_nas_pdu(&ctx->ran, rrc_buf, (size_t)rrc_len,
+                                  UE_RRC_CHANNEL_UL_CCCH);
+    LOG_INF(RRC, "sending RRCSetupRequest (%s, cause %u)",
+            part1 ? "ng-5G-S-TMSI-Part1" : "random value", (unsigned)cause);
 }
 
 /*
@@ -2891,6 +2994,7 @@ static int engine_real_tick(struct ue_context *ctx, uint64_t now_ms)
         ctx->mm.register_requested &&
         ctx->mm.procedure == UE_MM_PROC_REGISTRATION) {
         LOG_INF(RRC, "initiating RRC setup (register_requested, transport connected)");
+        ctx->rrc_pending_cause = UE_RRC_CAUSE_MO_SIGNALLING;
         engine_initiate_rrc_setup(ctx, now_ms);
     }
 
@@ -2904,6 +3008,7 @@ static int engine_real_tick(struct ue_context *ctx, uint64_t now_ms)
         !ctx->n1_connected && ue_ran_transport_is_connected(&ctx->ran)) {
         if (ctx->rrc_state == UE_RRC_IDLE) {
             LOG_INF(RRC, "initiating RRC setup (Deregistration Request)");
+            ctx->rrc_pending_cause = UE_RRC_CAUSE_MO_SIGNALLING;
             engine_initiate_rrc_setup(ctx, now_ms);
         } else if (ctx->rrc_state == UE_RRC_CONNECTED &&
                    ctx->rrc_setup_unanswered) {

@@ -262,10 +262,10 @@ static inline int loopback_gnb_extract_ul_nas(const uint8_t *rrc, size_t len,
  * The NAS PDU of an RRCSetupComplete (UL-DCCH, TS 38.331 UPER): c1 (1 bit
  * 0), rrcSetupComplete (4 bits, 2), transaction id (2 bits),
  * criticalExtensions rrcSetupComplete (1 bit 0), the presence bitmap of
- * RRCSetupComplete-IEs (6 bits; registeredAMF, guami-Type, s-NSSAI-List and
- * ng-5G-S-TMSI-Value must be absent), selectedPLMN-Identity (4 bits), then
- * dedicatedNAS-Message (length octet, below 128, and the octets). Its
- * length, or -1.
+ * RRCSetupComplete-IEs (6 bits; registeredAMF, guami-Type and s-NSSAI-List
+ * must be absent; ng-5G-S-TMSI-Value, encoded after the NAS, may be
+ * present), selectedPLMN-Identity (4 bits), then dedicatedNAS-Message
+ * (length octet, below 128, and the octets). Its length, or -1.
  */
 static inline int loopback_gnb_extract_setup_complete_nas(const uint8_t *rrc,
                                                           size_t len,
@@ -280,7 +280,7 @@ static inline int loopback_gnb_extract_setup_complete_nas(const uint8_t *rrc,
         ue_rrc_br_get_bits(&br, 4, &v) < 0 || v != 2 ||
         ue_rrc_br_get_bits(&br, 2, &v) < 0 ||
         ue_rrc_br_get_bits(&br, 1, &v) < 0 || v != 0 ||
-        ue_rrc_br_get_bits(&br, 6, &v) < 0 || (v & 0x3c) != 0 ||
+        ue_rrc_br_get_bits(&br, 6, &v) < 0 || (v & 0x38) != 0 ||
         ue_rrc_br_get_bits(&br, 4, &v) < 0 ||
         ue_rrc_br_get_bits(&br, 8, &n) < 0 || n >= 128 || n > cap ||
         ue_rrc_br_get_bytes(&br, nas, (size_t)n) < 0)
@@ -299,14 +299,16 @@ static inline int loopback_gnb_extract_setup_complete_nas(const uint8_t *rrc,
  *               acknowledged at -80 dBm when answer_hb (default true).
  *               answer_hb false with drop_ul false is a one-way loss: the
  *               UE loses the cell while the gNB still hears it.
- *   UL-CCCH     an RRCSetupRequest: setup_requests++, and the next UL-DCCH
+ *   UL-CCCH     an RRCSetupRequest (its PDU in last_setup_req):
+ *               setup_requests++, and the next UL-DCCH
  *               is taken as its RRCSetupComplete (awaiting_complete, re-armed
  *               at each one). The gNB answers RRCSetup only when
  *               answer_setup; armed either way, so a setup the UE completes
  *               on its own (an RRCSetup it made up) is counted too.
  *   UL-DCCH     while armed: the RRCSetupComplete, which carries the
  *               Registration Request (setup_completes++, reg_requests++,
- *               its NAS in last_setup_nas); disarms, then on_setup_complete(rig) (may be NULL) scripts
+ *               its NAS in last_setup_nas, its PDU in last_setup_cpl);
+ *               disarms, then on_setup_complete(rig) (may be NULL) scripts
  *               the answer. Otherwise a NAS uplink: ul_nas++, the NAS in
  *               last_ul_nas.
  *               With answer_setup false, on_setup_complete fires on a
@@ -350,6 +352,10 @@ struct engine_rig {
     int last_ul_nas_len;
     uint8_t last_setup_nas[128];    /* NAS of the last RRCSetupComplete */
     int last_setup_nas_len;
+    uint8_t last_setup_req[32];     /* the last RRCSetupRequest PDU */
+    size_t last_setup_req_len;
+    uint8_t last_setup_cpl[512];    /* the last RRCSetupComplete PDU */
+    size_t last_setup_cpl_len;
     int ul_target;                  /* rig_wait_ul: ul_nas to reach */
     void (*on_setup_complete)(struct engine_rig *rig);
 
@@ -613,6 +619,10 @@ static inline bool rig_serve(struct engine_rig *r, int timeout_ms)
         static const uint8_t rrc_setup[] = { 0x20 };
 
         r->setup_requests++;
+        r->last_setup_req_len = msg.u.pdu_tx.pdu_len <=
+                                sizeof(r->last_setup_req)
+                                    ? msg.u.pdu_tx.pdu_len : 0;
+        memcpy(r->last_setup_req, msg.u.pdu_tx.pdu, r->last_setup_req_len);
         /* The context is keyed by the STI of the message's sender. */
         if (r->fb_mode && r->fb_ctx_sti != 0 &&
             r->fb_ctx_sti == msg.u.pdu_tx.sti) {
@@ -633,6 +643,10 @@ static inline bool rig_serve(struct engine_rig *r, int timeout_ms)
             r->awaiting_complete = false;
             r->setup_completes++;
             r->reg_requests++;
+            r->last_setup_cpl_len = msg.u.pdu_tx.pdu_len <=
+                                    sizeof(r->last_setup_cpl)
+                                        ? msg.u.pdu_tx.pdu_len : 0;
+            memcpy(r->last_setup_cpl, msg.u.pdu_tx.pdu, r->last_setup_cpl_len);
             r->last_setup_nas_len = loopback_gnb_extract_setup_complete_nas(
                 msg.u.pdu_tx.pdu, msg.u.pdu_tx.pdu_len, r->last_setup_nas,
                 sizeof(r->last_setup_nas));

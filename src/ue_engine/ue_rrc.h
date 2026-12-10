@@ -140,23 +140,47 @@ int ue_rrc_encode_ul_info_transfer(uint8_t *buf, size_t buf_len,
                                    const uint8_t *nas_pdu, size_t nas_len);
 
 /*
- * Encode RRCSetupRequest.
+ * RRCSetupRequest-IEs ue-Identity (TS 38.331 InitialUE-Identity): the
+ * rightmost 39 bits of the 5G-S-TMSI when the upper layers provide one,
+ * otherwise a 39-bit random value (§5.3.3.3).
+ */
+enum ue_rrc_init_id { UE_RRC_ID_RANDOM39, UE_RRC_ID_S_TMSI_PART1 };
+
+/*
+ * EstablishmentCause (TS 38.331), the values the upper layers give
+ * (TS 24.501 §4.5.6). 0 (emergency) is never originated by this UE.
+ */
+enum ue_rrc_est_cause {
+    UE_RRC_CAUSE_MT_ACCESS = 2,
+    UE_RRC_CAUSE_MO_SIGNALLING = 3,
+    UE_RRC_CAUSE_MO_DATA = 4,
+    UE_RRC_CAUSE_MO_VOICE = 5,
+    UE_RRC_CAUSE_MO_SMS = 7
+};
+
+/*
+ * Encode RRCSetupRequest: ue-Identity of the kind given, its value the low
+ * 39 bits of value39, and the establishment cause.
  * Output: UL-CCCH-Message in UPER.
  * Returns encoded byte count, or -1 on error.
  */
-int ue_rrc_encode_setup_request(uint8_t *buf, size_t buf_len,
-                                uint64_t ue_identity,
-                                uint8_t establishment_cause);
+int ue_rrc_encode_setup_request(uint8_t *buf, size_t len,
+                                enum ue_rrc_init_id kind,
+                                uint64_t value39,
+                                enum ue_rrc_est_cause cause);
 
 /*
- * Encode RRCSetupComplete carrying initial NAS PDU.
+ * Encode RRCSetupComplete carrying the initial NAS PDU, and
+ * ng-5G-S-TMSI-Part2 (the leftmost 9 bits of the 5G-S-TMSI) when
+ * s_tmsi_part2 is not -1 (§5.3.3.4: the RRCSetup answers a request that
+ * carried ng-5G-S-TMSI-Part1).
  * Output: UL-DCCH-Message in UPER.
  * Returns encoded byte count, or -1 on error.
  */
-int ue_rrc_encode_setup_complete(uint8_t *buf, size_t buf_len,
-                                 uint8_t rrc_transaction_id,
-                                 uint32_t selected_plmn_id,
-                                 const uint8_t *nas_pdu, size_t nas_len);
+int ue_rrc_encode_setup_complete(uint8_t *buf, size_t len, uint8_t tx_id,
+                                 uint32_t plmn_id,
+                                 const uint8_t *nas, size_t nas_len,
+                                 int s_tmsi_part2);
 
 /* --- RRC decode --- */
 

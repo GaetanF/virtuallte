@@ -12,6 +12,7 @@
 #include "ue_nas_encode.h"
 #include "ue_nas_security.h"
 #include "ue_ran_transport.h"
+#include "ue_rrc.h"
 #include "ue_sm.h"
 #include "ue_types.h"
 #include "ue_up.h"
@@ -83,6 +84,15 @@ struct ue_context {
      * NAS message completes (its transaction id). */
     bool rrc_setup_unanswered;
     uint8_t rrc_setup_tx_id;
+    /* The establishment cause of the next RRCSetupRequest, set by whoever
+     * wants the connection (TS 24.501 §4.5.6); 0 when none was set, and
+     * mo-Signalling is used. Reset once the request is made. */
+    enum ue_rrc_est_cause rrc_pending_cause;
+    /* The last RRCSetupRequest carried ng-5G-S-TMSI-Part1: the
+     * RRCSetupComplete of its RRC setup carries ng-5G-S-TMSI-Part2, the
+     * leftmost 9 bits of that 5G-S-TMSI (TS 38.331 §5.3.3.4). */
+    bool rrc_s_tmsi_part1_sent;
+    uint16_t rrc_s_tmsi_part2;
     /* Secure exchange of NAS messages is established on this N1 connection
      * (TS 24.501 §4.4.2.5): set by the first downlink on it that passed an
      * integrity check (a Security Mode Command accepted, or a message

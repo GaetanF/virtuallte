@@ -155,8 +155,8 @@ static int set_nonblock_cloexec(int fd)
 
 /*
  * A fresh RLS STI from the system entropy source. UERANSIM's gNB indexes
- * its UEs by STI (and the RRCSetupRequest reuses it as randomValue), so two
- * UEs, or one UE across context resets, must not repeat one. 0 is never
+ * its UEs by STI, so two UEs, or one UE across context resets, must not
+ * repeat one. 0 is never
  * used. No weaker fallback: -1 when no entropy is available.
  */
 static int ran_draw_sti(uint64_t *out)
