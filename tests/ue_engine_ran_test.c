@@ -6634,12 +6634,19 @@ static void test_rls_loss_keeps_registration(void)
     (void)rig_pump(&r, 1500, NULL);
     assert(r.ue_sti_seen != sti0);
 
-    /* The cell comes back: for now nothing follows, and nothing spins. */
+    /* The cell comes back: the connection had failed with nothing pending,
+     * so the mobility update of §5.5.1.3.2 f is owed, and leaves once the
+     * new identity is acknowledged. Nothing spins meanwhile. */
     setups = r.setup_requests;
+    setups_wanted = r.setup_completes + 1;
     r.answer_hb = true;
     assert(rig_pump(&r, 5000, ran_connected));
     (void)rig_run_until(&r, 4000, 100, NULL);
-    assert(r.setup_requests == setups);
+    assert(r.e.ctx.mm.procedure == UE_MM_PROC_REGISTRATION);
+    assert(r.e.ctx.mm.pending_reg_trigger == UE_MM_REG_TRIGGER_LL_FAILURE);
+    assert(!r.e.ctx.ll_failure_while_connected);
+    assert(rig_pump(&r, 5000, setups_reached));
+    assert(r.setup_requests == setups + 1);
     assert(r.e.ctx.mm.state == UE_MM_REGISTERED_HOME);
     assert(r.e.ctx.sm.state == UE_SM_ACTIVE);
     assert(ue_engine_snapshot(&r.e)->host_session_gen == gen0);
@@ -11030,6 +11037,460 @@ static void test_rls_loss_service_request_in_flight(void)
     printf("  a service request in flight at a radio link failure ok\n");
 }
 
+
+/*
+ * The return of coverage after a radio link failure (§5.1.3.2.1.4.7): the
+ * UE leaves NO-CELL-AVAILABLE and does what the lost connection needs, once.
+ */
+
+/* A registered UE with its host session and its connection up, TAI list
+ * stored. Returns the host PSI. */
+static uint8_t back_connected_ue(struct engine_rig *r, struct rig_sec *s)
+{
+    uint8_t psi;
+
+    rig_init(r, "208010123456789");
+    assert(rig_register_accept(r, s, UE_NIA2, UE_NEA2, accept_guti_tai,
+                               sizeof(accept_guti_tai)));
+    psi = rig_host_session_establish(r, s);
+    r->e.ctx.data_wanted = false;
+    assert(r->e.ctx.n1_connected && r->e.ctx.rrc_state == UE_RRC_CONNECTED);
+    return psi;
+}
+
+static int back_req0;
+static uint32_t back_acks;
+
+/* The first RRCSetupRequest after the loss left: the acknowledgements of the
+ * new link identity counted at that moment. */
+static bool back_setup_left(struct engine_rig *r)
+{
+    if (r->setup_requests <= back_req0)
+        return false;
+    back_acks = (uint32_t)(atomic_load(&r->e.ctx.ran.hb_ack_seq) -
+                           r->e.ctx.sti_ack_base);
+    return true;
+}
+
+/* The complete Registration Request of an initial NAS message in the form of
+ * §4.4.6 b: the container, deciphered. Its length. */
+static size_t back_reg_request(struct engine_rig *r, struct rig_sec *s,
+                               uint8_t *val, size_t cap)
+{
+    uint8_t plain[256];
+    size_t p, vlen;
+    int n;
+
+    n = rig_unprotect_ul_pdu(s, r->last_setup_nas, r->last_setup_nas_len,
+                             plain, sizeof(plain));
+    assert(n > 7 && plain[2] == 0x41);
+    p = reg_req_find_ie(plain, (size_t)n, 0x71);
+    assert(p > 0);
+    vlen = ((size_t)plain[p + 1] << 8) | plain[p + 2];
+    assert(p + 3 + vlen == (size_t)n && vlen <= cap);
+    memcpy(val, plain + p + 3, vlen);
+    assert(ue_nas_cipher((enum ue_nas_ciphering_alg)s->nea, s->ul_count_seen,
+                         NAS_RIG_BEARER, NAS_RIG_UPLINK, s->keys.knas_enc,
+                         val, vlen) == 0);
+    assert(val[0] == 0x7e && val[1] == 0x00 && val[2] == 0x41);
+    return vlen;
+}
+
+static int back_ie_u16(const uint8_t *m, size_t n, uint8_t iei)
+{
+    size_t ie = reg_req_find_ie(m, n, iei);
+
+    return ie ? (m[ie + 2] | (m[ie + 3] << 8)) : -1;
+}
+
+/* An Accept of an update carrying a PDU session status. */
+static void back_update_accept(struct engine_rig *r, struct rig_sec *s,
+                               uint16_t status)
+{
+    uint8_t b[32];
+    struct nb_accept a;
+    int n;
+
+    memset(&a, 0, sizeof(a));
+    a.has_pdu_status = true;
+    a.pdu_status = status;
+    n = nb_registration_accept(b, sizeof(b), &a);
+    assert(n > 0);
+    send_protected_settle(r, s, b, (size_t)n);
+}
+
+/*
+ * The connection failed while RRC was CONNECTED and nothing is pending: the
+ * mobility update (§5.5.1.3.2 f), once the new link identity is acknowledged
+ * twice (one RRCSetupRequest, after those acknowledgements), protected, with
+ * the PDU session status of the session and no Uplink data status, no
+ * follow-on request. Its Accept ends it; the session stays active and its
+ * user plane, for which nothing was asked, stays released like after any
+ * release of N1.
+ */
+static void test_back_after_connected_loss_runs_update_f(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint8_t val[256];
+    uint8_t psi;
+    size_t vlen;
+    uint32_t gen0;
+
+    psi = back_connected_ue(&r, &s);
+    gen0 = ue_engine_snapshot(&r.e)->host_session_gen;
+    rls_lose_cell(&r);
+    assert(r.e.ctx.ll_failure_while_connected);
+    assert(r.e.ctx.mm.substate == UE_MM_SUB_NO_CELL_AVAILABLE);
+
+    back_req0 = r.setup_requests;
+    setups_wanted = r.setup_completes + 1;
+    r.answer_hb = true;
+    assert(rig_pump(&r, 8000, back_setup_left));
+    printf("  cell back, connection had failed: acks on the new STI at the "
+           "request: %u, sub=%d\n", (unsigned)back_acks,
+           (int)r.e.ctx.mm.substate);
+    assert(back_acks >= 2);
+    assert(r.setup_requests == back_req0 + 1);
+    assert(!r.e.ctx.ll_failure_while_connected);
+    assert(rig_pump(&r, 3000, setups_reached));
+    assert(r.e.ctx.mm.substate == UE_MM_SUB_NORMAL_SERVICE);
+    assert(r.e.ctx.mm.procedure == UE_MM_PROC_REGISTRATION);
+    vlen = back_reg_request(&r, &s, val, sizeof(val));
+    printf("  update f: type %u FOR %u pdu_status 0x%04x ul_status %d\n",
+           (unsigned)(val[3] & 7), (unsigned)((val[3] >> 3) & 1),
+           (unsigned)back_ie_u16(val, vlen, 0x50),
+           back_ie_u16(val, vlen, 0x40));
+    assert((val[3] & 7) == 2 && !(val[3] & 8));
+    assert(back_ie_u16(val, vlen, 0x50) == (1 << psi));
+    assert(back_ie_u16(val, vlen, 0x40) < 0);
+
+    back_update_accept(&r, &s, (uint16_t)(1u << psi));
+    assert(r.e.ctx.mm.procedure == UE_MM_PROC_IDLE &&
+           r.e.ctx.mm.update_status == UE_5U1_UPDATED);
+    assert(r.e.ctx.sm.state == UE_SM_ACTIVE && r.e.ctx.up.has_session);
+    assert(ue_engine_snapshot(&r.e)->host_session_gen == gen0);
+    assert(r.e.ctx.up.state == UE_UP_SUSPENDED);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  coverage back after a failure in 5GMM-CONNECTED: mobility "
+           "update ok\n");
+}
+
+/* An idle UE that lost its cell has nothing to say on return: no RRC
+ * setup, NORMAL-SERVICE, the periodic timer still running. */
+static void test_back_after_idle_loss_nothing(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    int setups, uls;
+
+    (void)sr_idle_ue(&r, &s);
+    rls_lose_cell(&r);
+    assert(!r.e.ctx.ll_failure_while_connected);
+    setups = r.setup_requests;
+    uls = r.ul_nas;
+    r.answer_hb = true;
+    assert(rig_pump(&r, 8000, ran_connected));
+    (void)rig_run_until(&r, 5000, 100, NULL);
+    printf("  cell back, idle: sub=%d setups %d -> %d\n",
+           (int)r.e.ctx.mm.substate, setups, r.setup_requests);
+    assert(r.e.ctx.mm.substate == UE_MM_SUB_NORMAL_SERVICE);
+    assert(r.setup_requests == setups && r.ul_nas == uls);
+    assert(r.e.ctx.mm.procedure == UE_MM_PROC_IDLE &&
+           !r.e.ctx.mm.register_requested);
+    assert(ue_nas_timer_running(&r.e.ctx.mm.timers.t3512));
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  coverage back for an idle UE: nothing is sent ok\n");
+}
+
+/* User data latched while no cell was there: the service request, type
+ * data, Uplink data status for the session; the Accept sets its user plane
+ * up and the latch is spent. */
+static void test_back_with_pending_ul_runs_sr(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint8_t psi;
+    const uint8_t *nas;
+
+    psi = sr_idle_ue(&r, &s);
+    rls_lose_cell(&r);
+    assert(host_ul_packet(&r) < 0);
+    (void)rig_settle(&r);
+    assert(ue_up_ul_pending_psis(&r.e.ctx.up) == (1u << psi));
+
+    back_req0 = r.setup_requests;
+    setups_wanted = r.setup_completes + 1;
+    r.answer_hb = true;
+    assert(rig_pump(&r, 8000, back_setup_left));
+    assert(back_acks >= 2);
+    assert(rig_pump(&r, 3000, setups_reached));
+    nas = r.last_setup_nas;
+    printf("  cell back with UL pending: service type %u, procedure %d\n",
+           (unsigned)(nas[10] >> 4), (int)r.e.ctx.mm.procedure);
+    assert(nas[9] == 0x4c && (nas[10] >> 4) == UE_SR_DATA);
+    assert(r.e.ctx.mm.procedure == UE_MM_PROC_SERVICE_REQUEST);
+    assert(r.e.ctx.sr_has_ul_data && r.e.ctx.sr_ul_data_psis == (1u << psi));
+    sr_accept(&r, &s, psi);
+    assert(r.e.ctx.mm.procedure == UE_MM_PROC_IDLE);
+    assert(!ue_up_ul_pending(&r.e.ctx.up));
+    assert(r.e.ctx.up.state == UE_UP_ACTIVE);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  coverage back with uplink data pending: service request ok\n");
+}
+
+/* T3512 expires while no cell is there: the periodic update (type 3) goes
+ * out on return, once, with the PDU session status. */
+static void test_back_after_t3512_expired_runs_periodic(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint8_t val[256];
+    uint8_t psi;
+    size_t vlen;
+    uint64_t t3512;
+
+    psi = sr_idle_ue(&r, &s);
+    rls_lose_cell(&r);
+    t3512 = r.e.ctx.mm.timers.t3512.expires_ms;
+    (void)rig_run_until(&r, t3512 + 1000 - rig_now(&r), 1000, NULL);
+    assert(r.e.ctx.mm.t3512_pending && ran_lost(&r));
+    assert(r.e.ctx.mm.procedure == UE_MM_PROC_IDLE);
+
+    back_req0 = r.setup_requests;
+    setups_wanted = r.setup_completes + 1;
+    r.answer_hb = true;
+    assert(rig_pump(&r, 8000, back_setup_left));
+    assert(back_acks >= 2);
+    assert(rig_pump(&r, 3000, setups_reached));
+    assert(!r.e.ctx.mm.t3512_pending);
+    vlen = back_reg_request(&r, &s, val, sizeof(val));
+    printf("  cell back, T3512 expired: type %u pdu_status 0x%04x\n",
+           (unsigned)(val[3] & 7), (unsigned)back_ie_u16(val, vlen, 0x50));
+    assert((val[3] & 7) == 3 && back_ie_u16(val, vlen, 0x50) == (1 << psi));
+    assert(back_ie_u16(val, vlen, 0x40) < 0);
+    back_update_accept(&r, &s, (uint16_t)(1u << psi));
+    assert(r.e.ctx.mm.procedure == UE_MM_PROC_IDLE);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  coverage back after T3512 expired: periodic update ok\n");
+}
+
+/*
+ * §5.3.7: T3512 expired during the loss and user data waits: the service
+ * request goes first (NOTE 2), the periodic update it left owed is not lost
+ * and does not start with the service request: it follows its end, on the
+ * connection the service request brought. At no moment do the two run.
+ */
+static void test_back_sr_first_keeps_the_periodic_update_owed(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint8_t plain[256], psi;
+    uint64_t t3512;
+    int regs, before, n;
+
+    psi = sr_idle_ue(&r, &s);
+    rls_lose_cell(&r);
+    t3512 = r.e.ctx.mm.timers.t3512.expires_ms;
+    (void)rig_run_until(&r, t3512 + 1000 - rig_now(&r), 1000, NULL);
+    assert(r.e.ctx.mm.t3512_pending);
+    assert(host_ul_packet(&r) < 0);
+    (void)rig_settle(&r);
+
+    regs = r.reg_requests;
+    back_req0 = r.setup_requests;
+    setups_wanted = r.setup_completes + 1;
+    r.answer_hb = true;
+    assert(rig_pump(&r, 8000, back_setup_left));
+    assert(rig_pump(&r, 3000, setups_reached));
+    printf("  SR chosen while T3512 is owed: pending=%d procedure=%d "
+           "setup NAS type 0x%02x\n", (int)r.e.ctx.mm.t3512_pending,
+           (int)r.e.ctx.mm.procedure, r.last_setup_nas[9]);
+    assert(r.last_setup_nas[9] == 0x4c);
+    assert(r.e.ctx.mm.procedure == UE_MM_PROC_SERVICE_REQUEST);
+    assert(r.e.ctx.mm.t3512_pending);
+    /* With the service request running no registration is started. */
+    (void)rig_pump(&r, 500, NULL);
+    assert(r.e.ctx.mm.procedure == UE_MM_PROC_SERVICE_REQUEST &&
+           r.e.ctx.mm.t3512_pending);
+
+    before = r.ul_nas;
+    sr_accept(&r, &s, psi);
+    /* The service request is over: the periodic update owed goes out on
+     * the connection. */
+    (void)rig_settle(&r);
+    assert(rig_wait_ul(&r, before, 3000));
+    n = rig_unprotect_ul(&r, &s, plain, sizeof(plain));
+    printf("  after the Accept: UL type 0x%02x registration type %u, "
+           "pending=%d\n", n > 2 ? plain[2] : 0u,
+           n > 3 ? (unsigned)(plain[3] & 7) : 0u,
+           (int)r.e.ctx.mm.t3512_pending);
+    assert(n > 3 && plain[2] == 0x41 && (plain[3] & 7) == 3);
+    assert(!r.e.ctx.mm.t3512_pending);
+    assert(r.e.ctx.mm.procedure == UE_MM_PROC_REGISTRATION);
+    (void)regs;
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  a service request first, the periodic update owed after ok\n");
+}
+
+/*
+ * The failed connection carried a 5GSM release (T3582 running): that is a
+ * NAS procedure pending (§5.6.1.1 i), not "no signalling pending"
+ * (§5.5.1.3.2 f): the service request goes, not the update.
+ */
+static void test_rlf_with_t3582_running_sr(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint8_t plain[256], psi, pti;
+    int before, n;
+
+    (void)back_connected_ue(&r, &s);
+    before = r.ul_nas;
+    assert(ue_engine_request_disconnect(&r.e) == 0);
+    (void)rig_settle(&r);
+    assert(rig_wait_ul(&r, before, 3000));
+    n = rig_unprotect_ul(&r, &s, plain, sizeof(plain));
+    assert(n > 0 && ul_sm_type(plain, n, &psi, &pti) == SM_MT_REL_REQUEST);
+    assert(r.e.ctx.sm.state == UE_SM_RELEASING);
+    rls_lose_cell(&r);
+    assert(r.e.ctx.ll_failure_while_connected);
+
+    back_req0 = r.setup_requests;
+    setups_wanted = r.setup_completes + 1;
+    r.answer_hb = true;
+    assert(rig_pump(&r, 8000, back_setup_left));
+    assert(rig_pump(&r, 3000, setups_reached));
+    printf("  RLF with T3582 running: setup NAS type 0x%02x service type "
+           "%u\n", r.last_setup_nas[9], (unsigned)(r.last_setup_nas[10] >> 4));
+    assert(r.last_setup_nas[9] == 0x4c);
+    assert(r.e.ctx.mm.procedure == UE_MM_PROC_SERVICE_REQUEST);
+    assert(!r.e.ctx.mm.register_requested);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  a pending 5GSM procedure at the failure: service request ok\n");
+}
+
+/*
+ * A radio link failure with the update in flight leaves ATTEMPTING-
+ * REGISTRATION-UPDATE with T3511 running: the cell's return adds nothing,
+ * the one update leaves when T3511 expires.
+ */
+static void test_back_with_t3511_running_one_update_at_expiry(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint64_t at;
+    int before, completes;
+
+    rig_init(&r, "208010123456789");
+    assert(rig_register(&r, &s));
+    r.core_silent = true;
+    before = r.ul_nas;
+    assert(ue_engine_request_mobility_update(&r.e) == 0);
+    (void)rig_settle(&r);
+    assert(rig_wait_ul(&r, before, 3000));
+    rls_lose_cell(&r);
+    assert(r.e.ctx.mm.substate == UE_MM_SUB_ATTEMPTING_REGISTRATION_UPDATE);
+    assert(ue_nas_timer_running(&r.e.ctx.mm.timers.t3511));
+    completes = r.setup_completes;
+    back_req0 = r.setup_requests;
+
+    r.core_silent = false;
+    r.answer_hb = true;
+    assert(rig_pump(&r, 8000, ran_connected));
+    (void)rig_run_until(&r, 3000, 100, NULL);
+    printf("  cell back with T3511 running: sub=%d requested=%d proc=%d "
+           "setups %d -> %d\n", (int)r.e.ctx.mm.substate,
+           (int)r.e.ctx.mm.register_requested, (int)r.e.ctx.mm.procedure,
+           back_req0, r.setup_requests);
+    assert(r.e.ctx.mm.substate == UE_MM_SUB_ATTEMPTING_REGISTRATION_UPDATE);
+    assert(r.setup_requests == back_req0 &&
+           r.e.ctx.mm.procedure == UE_MM_PROC_IDLE);
+    assert(r.e.ctx.mm.attempt_counter == 1);
+
+    at = r.e.ctx.mm.timers.t3511.expires_ms;
+    setups_wanted = completes + 1;
+    (void)rig_run_until(&r, (at > rig_now(&r) ? at - rig_now(&r) : 0) + 500,
+                        100, NULL);
+    assert(rig_pump(&r, 8000, setups_reached));
+    (void)rig_run_until(&r, 6000, 100, NULL);
+    assert(r.setup_completes == completes + 1);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  coverage back with T3511 running: one update, at its expiry "
+           "ok\n");
+}
+
+static bool back_update_running(struct engine_rig *r)
+{
+    return r->e.ctx.mm.procedure == UE_MM_PROC_REGISTRATION;
+}
+
+/*
+ * Both sessions up, the connection fails with nothing pending: the update's
+ * PDU session status is built from one source and names the host session and
+ * the IMS one (NAS existence). User data of the IMS session only, latched
+ * after the update was decided and before it leaves, asks a user plane for
+ * that session alone (Uplink data status, user path): the Accept resumes it
+ * and not the host's.
+ */
+static void test_back_update_status_covers_host_and_ims(void)
+{
+    static struct engine_rig r;
+    static const uint8_t pkt[20] = { 0x45, 0x00, 0x00, 0x14 };
+    struct rig_sec s;
+    uint8_t val[256], host, ims;
+    size_t vlen;
+
+    rig_init(&r, "208010123456789");
+    ims = rig_both_sessions_up(&r, &s);
+    host = r.e.ctx.up.host_psi;
+    r.e.ctx.data_wanted = false;
+    rls_lose_cell(&r);
+    assert(r.e.ctx.ll_failure_while_connected);
+
+    back_req0 = r.setup_requests;
+    setups_wanted = r.setup_completes + 1;
+    r.answer_hb = true;
+    assert(rig_pump(&r, 8000, back_update_running));
+    assert(r.setup_requests == back_req0);
+    assert(ue_engine_inject_ims_ip(&r.e, pkt, sizeof(pkt)) < 0);
+    assert(ue_up_ul_pending_psis(&r.e.ctx.up) == (1u << ims));
+    assert(rig_pump(&r, 8000, setups_reached));
+    vlen = back_reg_request(&r, &s, val, sizeof(val));
+    printf("  update f, both sessions: type %u FOR %u pdu_status 0x%04x "
+           "ul_status 0x%04x\n", (unsigned)(val[3] & 7),
+           (unsigned)((val[3] >> 3) & 1), (unsigned)back_ie_u16(val, vlen, 0x50),
+           (unsigned)back_ie_u16(val, vlen, 0x40));
+    assert((val[3] & 7) == 2 && (val[3] & 8));
+    assert(back_ie_u16(val, vlen, 0x50) == ((1 << host) | (1 << ims)));
+    assert(back_ie_u16(val, vlen, 0x40) == (1 << ims));
+
+    back_update_accept(&r, &s, (uint16_t)((1u << host) | (1u << ims)));
+    assert(!r.e.ctx.up.sessions[ims].released &&
+           r.e.ctx.up.sessions[host].released);
+    assert(!ue_up_ul_pending(&r.e.ctx.up));
+    assert(r.e.ctx.sm.state == UE_SM_ACTIVE && r.e.ctx.ims_pdu_active);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  one status source for host and IMS, user data of one: its "
+           "user plane alone resumes ok\n");
+}
+
 int main(void)
 {
     printf("ue_engine_ran_test\n");
@@ -11157,6 +11618,14 @@ int main(void)
     test_rls_loss_keeps_attempt_counter();
     test_rls_loss_update_in_flight();
     test_rls_loss_service_request_in_flight();
+    test_back_after_connected_loss_runs_update_f();
+    test_back_after_idle_loss_nothing();
+    test_back_with_pending_ul_runs_sr();
+    test_back_after_t3512_expired_runs_periodic();
+    test_back_sr_first_keeps_the_periodic_update_owed();
+    test_rlf_with_t3582_running_sr();
+    test_back_with_t3511_running_one_update_at_expiry();
+    test_back_update_status_covers_host_and_ims();
     test_smc_complete_container_only_when_required();
     test_initial_retry_before_secure_exchange_takes_container_form();
     test_smc_after_aka_reusing_ngksi_takes_new_context();

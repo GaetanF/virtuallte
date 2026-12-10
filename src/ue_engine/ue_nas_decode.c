@@ -236,6 +236,13 @@ static void walk_registration_accept(const uint8_t *pdu, size_t len,
                 event->has_pdu_status = true;
             }
             break;
+        case 0x26:                       /* PDU session reactivation result */
+            if (vlen >= 2) {
+                event->reactivation_result =
+                    (uint16_t)(((uint16_t)v[1] << 8) | (v[0] & 0xFE));
+                event->has_reactivation_result = true;
+            }
+            break;
         case 0x5E:                       /* T3512 value, GPRS timer 3 */
             if (vlen == 1) {
                 event->t3512_gprs3 = v[0];

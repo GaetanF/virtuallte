@@ -262,9 +262,15 @@ bool ue_mm_registration_barred(const struct ue_mm_ctx *mm);
 void ue_mm_request_register(struct ue_mm_ctx *mm);
 void ue_mm_request_mobility_update(struct ue_mm_ctx *mm);
 void ue_mm_request_periodic_update(struct ue_mm_ctx *mm);
+/* The mobility registration update of §5.5.1.3.2 f: "RRC Connection
+ * failure" and no signalling pending (trigger LL_FAILURE). */
+void ue_mm_request_ll_failure_update(struct ue_mm_ctx *mm);
 /* The current TAI changed (§5.5.1.3.7 f): an update not completed yet is
  * aborted and re-initiated at once as a mobility update, with 5U2. */
 void ue_mm_on_tai_changed(struct ue_mm_ctx *mm);
+/* A cell is found: a searching UE goes on with its registration; a
+ * registered UE in NO-CELL-AVAILABLE enters NORMAL-SERVICE (the other
+ * REGISTERED substates stay as they are). Starts nothing else. */
 void ue_mm_on_cell_found(struct ue_mm_ctx *mm);
 void ue_mm_transition_to_registering(struct ue_mm_ctx *mm);
 /* The Registration Request has left: T3510 supervises it. */

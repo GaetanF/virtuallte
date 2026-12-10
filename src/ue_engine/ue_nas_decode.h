@@ -176,8 +176,10 @@ struct ue_nas_event {
      * Service Reject) */
     bool has_pdu_status;
     uint16_t pdu_status;         /* bit n = PSI n (§9.11.3.44), PSI 0 spare */
-    /* Service Accept: PDU session reactivation result (IEI 26, §9.11.3.42),
-     * bit n = PSI n, the user plane of PSI n was established; PSI 0 spare. */
+    /* Service Accept, Registration Accept: PDU session reactivation result
+     * (IEI 26, §9.11.3.42): bit n = PSI n at 1, the user plane of PSI n was
+     * asked for in the Uplink data status IE and not established; PSI 0
+     * spare. */
     bool has_reactivation_result;
     uint16_t reactivation_result;
     bool has_eplmn;              /* equivalent PLMNs present (Reg. Accept) */

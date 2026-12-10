@@ -5303,6 +5303,51 @@ static void test_sr_t3512_follows_the_connection(void)
            "restarts at the release ok\n");
 }
 
+/*
+ * A cell is found by a registered UE (§5.1.3.2.1.4.7, §5.2.3.2.6): only
+ * NO-CELL-AVAILABLE gives way to NORMAL-SERVICE; the substates that hold a
+ * retry stay, and nothing starts.
+ */
+static void test_cell_found_leaves_only_no_cell_available(void)
+{
+    struct ue_mm_ctx mm;
+
+    mm_sr_ready(&mm);
+    mm.substate = UE_MM_SUB_NO_CELL_AVAILABLE;
+    ue_mm_on_cell_found(&mm);
+    assert(mm.state == UE_MM_REGISTERED_HOME &&
+           mm.substate == UE_MM_SUB_NORMAL_SERVICE);
+    assert(mm.procedure == UE_MM_PROC_IDLE && !mm.register_requested);
+
+    mm.substate = UE_MM_SUB_ATTEMPTING_REGISTRATION_UPDATE;
+    ue_mm_on_cell_found(&mm);
+    assert(mm.substate == UE_MM_SUB_ATTEMPTING_REGISTRATION_UPDATE);
+    mm.substate = UE_MM_SUB_LIMITED_SERVICE;
+    ue_mm_on_cell_found(&mm);
+    assert(mm.substate == UE_MM_SUB_LIMITED_SERVICE);
+    printf("  a cell found by a registered UE: NO-CELL-AVAILABLE only "
+           "ends ok\n");
+}
+
+/* The update after an RRC connection failure is a mobility update of its
+ * own trigger (§5.5.1.3.2 f); a periodic update already owed does not
+ * start beside it. */
+static void test_ll_failure_update_is_a_mobility_update(void)
+{
+    struct ue_mm_ctx mm;
+
+    mm_sr_ready(&mm);
+    mm.t3512_pending = true;
+    ue_mm_request_ll_failure_update(&mm);
+    assert(mm.procedure == UE_MM_PROC_REGISTRATION);
+    assert(mm.pending_reg_type == UE_MM_REG_MOBILITY_UPDATE);
+    assert(mm.pending_reg_trigger == UE_MM_REG_TRIGGER_LL_FAILURE);
+    ue_mm_request_periodic_update(&mm);
+    assert(mm.pending_reg_trigger == UE_MM_REG_TRIGGER_LL_FAILURE);
+    printf("  the update after an RRC connection failure: its own "
+           "trigger ok\n");
+}
+
 int main(void)
 {
     printf("ue_mm_test\n");
@@ -5456,6 +5501,8 @@ int main(void)
     test_sr_plain_reject();
     test_sr_accept_t3540_case_f();
     test_sr_t3512_follows_the_connection();
+    test_cell_found_leaves_only_no_cell_available();
+    test_ll_failure_update_is_a_mobility_update();
     printf("ue_mm_test: all passed\n");
     return 0;
 }

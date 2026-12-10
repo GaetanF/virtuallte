@@ -631,18 +631,20 @@ static void gnb_lost_then_back(struct loopback *lb, uint64_t extra_silent_ms)
     lb->setup = lb->setup_complete = lb->auth = lb->security = false;
     lb->internet = lb->ims = false;
     /*
-     * The return of coverage is not acted on yet (no update, no service
-     * request): the UE stays registered with no cell available, and
-     * nothing is sent on a new RRC connection. This is the interim state
-     * until the return of coverage is handled.
+     * The cell is back and the connection had failed with nothing pending:
+     * the mobility update (TS 24.501 §5.5.1.3.2 f) goes on a new RRC
+     * connection, once the new link identity is acknowledged; the sessions
+     * stay. (This scripted core authenticates every registration it
+     * receives, so what it does after the request is not asserted.)
      */
     loopback_pump(lb, 4000, NULL);
     assert(state_bridge_get_snapshot(&snap) == 0);
     assert(snap.mm_state == UE_MM_REGISTERED_HOME &&
            snap.sm_state == UE_SM_ACTIVE && snap.ims_pdu_active);
-    assert(!lb->setup && !lb->auth && !lb->security);
-    printf("  gNB lost (+%llu ms silent) and back: registered, no cell "
-           "available, sessions kept\n", (unsigned long long)extra_silent_ms);
+    assert(lb->setup && lb->setup_complete);
+    printf("  gNB lost (+%llu ms silent) and back: registered, update on a "
+           "new connection, sessions kept\n",
+           (unsigned long long)extra_silent_ms);
 }
 
 /* The gNB stays silent 5 s past the drop, longer than the old 3 x 1200 ms

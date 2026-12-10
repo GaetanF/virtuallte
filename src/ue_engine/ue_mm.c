@@ -624,6 +624,12 @@ static void mm_set_pending_periodic_update(struct ue_mm_ctx *mm)
     mm->pending_reg_trigger = UE_MM_REG_TRIGGER_PERIODIC_UPDATE;
 }
 
+static void mm_set_pending_ll_failure_update(struct ue_mm_ctx *mm)
+{
+    mm->pending_reg_type = UE_MM_REG_MOBILITY_UPDATE;
+    mm->pending_reg_trigger = UE_MM_REG_TRIGGER_LL_FAILURE;
+}
+
 static void mm_set_pending_config_update(struct ue_mm_ctx *mm)
 {
     mm->pending_reg_type = UE_MM_REG_MOBILITY_UPDATE;
@@ -1109,6 +1115,12 @@ void ue_mm_request_mobility_update(struct ue_mm_ctx *mm)
                             "mobility update request");
 }
 
+void ue_mm_request_ll_failure_update(struct ue_mm_ctx *mm)
+{
+    mm_request_registration(mm, mm_set_pending_ll_failure_update,
+                            "update after an RRC connection failure");
+}
+
 void ue_mm_request_periodic_update(struct ue_mm_ctx *mm)
 {
     mm_request_registration(mm, mm_set_pending_periodic_update,
@@ -1144,6 +1156,17 @@ void ue_mm_on_cell_found(struct ue_mm_ctx *mm)
     struct ue_mm_registration_request req;
     struct ue_mm_registration_result res;
 
+    /* A registered UE that had no cell (§5.1.3.2.1.4.7, §5.2.3.2.6) takes
+     * the substate the cell it found allows: the normal service. The
+     * substates that hold a retry (ATTEMPTING-*, LIMITED-SERVICE) are the
+     * ones their own timers and causes leave. */
+    if (mm->state == UE_MM_REGISTERED_HOME) {
+        if (mm->substate == UE_MM_SUB_NO_CELL_AVAILABLE) {
+            mm->substate = UE_MM_SUB_NORMAL_SERVICE;
+            LOG_INF(MM, "cell available: 5GMM-REGISTERED.NORMAL-SERVICE");
+        }
+        return;
+    }
     if (mm->state == UE_MM_SEARCHING &&
         mm->register_requested &&
         mm->proc_step == UE_MM_STEP_WAIT_CELL_SELECTION) {

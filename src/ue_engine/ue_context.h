@@ -85,8 +85,9 @@ struct ue_context {
     /* The transport's LOST state was acted on (an effective radio link
      * failure, once per loss); cleared when the state leaves LOST. */
     bool ran_lost_seen;
-    /* The link failed while RRC was CONNECTED: the registration update that
-     * follows the return of coverage (§5.5.1.3.2) reads it, once. */
+    /* The link failed while RRC was CONNECTED ("RRC Connection failure" of
+     * §5.5.1.3.2 f, §5.6.1.1 i, j): what the return of coverage starts
+     * reads it, once (engine_on_cell_back). */
     bool ll_failure_while_connected;
 
     /* Post-RRCSetupComplete tracking (REAL backend) */
@@ -232,6 +233,10 @@ struct ue_context {
     bool initial_reg_valid;
     uint8_t initial_reg_ngksi;
     struct ue_nas_reg_req_opts initial_reg_opts;
+    /* The PDU sessions the Registration Request that waits for its Accept
+     * gave in its Uplink data status IE (§5.5.1.3.2): the Accept's PDU
+     * session reactivation result is read against them. */
+    uint16_t reg_ul_data_psis;
     /* The ngKSI the last Registration Request carried: 7 when it was sent
      * with no valid 5G NAS security context. */
     uint8_t reg_sent_ngksi;

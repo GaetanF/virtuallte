@@ -422,9 +422,27 @@ static int engine_build_initial_registration(struct ue_context *ctx,
         LOG_ERR(NAS, "no home PLMN (no SIM): no SUCI, Registration Request not sent");
         return -1;
     }
+    ctx->reg_ul_data_psis = 0;
     if (o.reg_type != 1) {
         o.has_pdu_status = true;
         o.pdu_status = engine_pdu_session_status(ctx);
+    }
+    /* The update after an RRC connection failure (§5.5.1.3.2 f) names the
+     * PDU sessions that have user data pending (the IE is allowed in it,
+     * not in the periodic update alone, case b): those whose uplink was
+     * latched while their user plane was released and that still exist.
+     * The existence of a session is the PDU session status; this is its
+     * user path. */
+    if (o.reg_type == 2 &&
+        ctx->mm.pending_reg_trigger == UE_MM_REG_TRIGGER_LL_FAILURE) {
+        uint16_t psis = (uint16_t)(ue_up_ul_pending_psis(&ctx->up) &
+                                   ue_up_session_psis(&ctx->up));
+
+        if (psis) {
+            o.has_ul_data_status = true;
+            o.ul_data_status = psis;
+            ctx->reg_ul_data_psis = psis;
+        }
     }
     /* From 5GMM-IDLE there is no connection to release at the UL COUNT's
      * wrap: the ngKSI is deleted before this uplink (§4.4.3.5), which then
@@ -1787,6 +1805,22 @@ static void engine_process_nas_event(struct ue_context *ctx,
         if (event->has_pdu_status && update_accept)
             engine_reconcile_pdu_status(ctx, event->pdu_status,
                                         UE_DROP_PDU_STATUS);
+        /* The sessions the update's Uplink data status asked a user plane
+         * for are set up, but those the PDU session reactivation result
+         * gives as failed (§5.5.1.3.4, §9.11.3.42): those resume, the
+         * others are not asked again on this connection (§5.6.1.4). */
+        if (update_accept && ctx->reg_ul_data_psis) {
+            uint16_t failed = (uint16_t)(ctx->reg_ul_data_psis &
+                                         (event->has_reactivation_result ?
+                                          event->reactivation_result : 0));
+            uint16_t resumed = (uint16_t)(ctx->reg_ul_data_psis & ~failed);
+
+            if (failed)
+                ue_up_reactivation_failed(&ctx->up, failed);
+            if (resumed)
+                ue_up_resume_psis(&ctx->up, resumed);
+        }
+        ctx->reg_ul_data_psis = 0;
         break;
 
     case UE_NAS_EVENT_REGISTRATION_REJECT: {
@@ -3151,7 +3185,8 @@ static bool engine_sm_wants_n1(const struct ue_context *ctx, uint64_t now_ms)
  * request cannot start.
  */
 static void engine_start_service_request_for_uplink(struct ue_context *ctx,
-                                                    uint64_t now_ms)
+                                                    uint64_t now_ms,
+                                                    bool recover)
 {
     uint16_t psis;
     bool ims;
@@ -3170,7 +3205,8 @@ static void engine_start_service_request_for_uplink(struct ue_context *ctx,
      * no T3540 (the refusal says it). */
     if (connected && !psis)
         return;
-    if (!psis && !ctx->nas_hold.len && !engine_sm_wants_n1(ctx, now_ms))
+    if (!recover && !psis && !ctx->nas_hold.len &&
+        !engine_sm_wants_n1(ctx, now_ms))
         return;
     ims = ctx->ims_psi >= 1 && ctx->ims_psi <= 15 &&
           (psis & (1u << ctx->ims_psi));
@@ -3226,6 +3262,82 @@ static void engine_on_effective_rlf(struct ue_context *ctx, uint64_t now_ms)
 }
 
 /*
+ * Whether the UE has a NAS procedure of its own pending that the lost
+ * connection may have taken with it (§5.6.1.1 i: "a pending NAS procedure
+ * other than a registration, service request, or de-registration
+ * procedure"): a 5GSM message held or waiting for N1, a 5GSM procedure
+ * whose answer is awaited (the session establishment under T3580, the
+ * release under T3582), the IMS establishment. User data is not one
+ * (§5.6.1.1 j treats it apart, and §5.5.1.3.2 f means by "signalling
+ * pending" what i calls a pending NAS procedure).
+ */
+static bool engine_nas_procedure_pending(const struct ue_context *ctx,
+                                         uint64_t now_ms)
+{
+    return ctx->nas_hold.len != 0 || engine_sm_wants_n1(ctx, now_ms) ||
+           ctx->sm.state == UE_SM_ESTABLISHING ||
+           ctx->sm.state == UE_SM_RELEASING || ctx->ims_pdu_establishing;
+}
+
+/*
+ * A cell is serving again after a radio link failure that left the UE
+ * 5GMM-REGISTERED.NO-CELL-AVAILABLE. 5GMM enters NORMAL-SERVICE, then,
+ * once, the first that applies of:
+ *  - a registration update is running or owed (the failed one's retry,
+ *    T3511 or T3502 holding it): it is the one update, nothing is added;
+ *  - the connection failed while RRC was CONNECTED and the UE has nothing
+ *    pending, neither a NAS procedure (§5.6.1.1 i) nor user data of its
+ *    sessions (§5.6.1.1 j): the mobility registration update (§5.5.1.3.2
+ *    f: "does not have signalling pending"), with the PDU session status;
+ *  - the connection failed with either pending, or user data or signalling
+ *    waits in 5GMM-IDLE (§5.6.1.1 c, d): the service request. The
+ *    periodic update T3512 owes goes after it, on the connection or the
+ *    next one (§5.3.7 NOTE 2: the other procedure takes precedence): its
+ *    request waits for the end of the service request (ue_mm_tick);
+ *  - the periodic update T3512 owes (§5.3.7: delayed until the return to
+ *    NORMAL-SERVICE): ue_mm_tick starts it;
+ *  - otherwise nothing: an idle UE with nothing to say stays silent.
+ * The failure flag is read once.
+ */
+static void engine_on_cell_back(struct ue_context *ctx, uint64_t now_ms)
+{
+    bool ll = ctx->ll_failure_while_connected;
+    uint16_t psis;
+
+    ctx->ll_failure_while_connected = false;
+    if (ctx->mm.state != UE_MM_REGISTERED_HOME)
+        return;
+    ue_mm_on_cell_found(&ctx->mm);
+    ctx->changed_flags |= UE_ENGINE_CHANGED_MM;
+    LOG_INF(RAN, "cell back: %s", ll ? "the connection had failed" :
+            "the UE was idle");
+    if (ctx->mm.substate != UE_MM_SUB_NORMAL_SERVICE) {
+        LOG_DBG(MM, "cell back: substate %d stays, its own timers go on",
+                (int)ctx->mm.substate);
+        return;
+    }
+    if (ctx->mm.register_requested || ctx->mm.procedure != UE_MM_PROC_IDLE) {
+        LOG_DBG(MM, "cell back: a procedure is running or a registration "
+                "is owed, nothing added");
+        return;
+    }
+    psis = (uint16_t)(ue_up_ul_pending_psis(&ctx->up) &
+                      ue_up_session_psis(&ctx->up));
+    if (ll && !psis && !engine_nas_procedure_pending(ctx, now_ms)) {
+        LOG_INF(MM, "RRC connection failure with nothing pending: mobility "
+                "registration update");
+        ue_mm_request_ll_failure_update(&ctx->mm);
+        return;
+    }
+    if (ll || psis || ctx->nas_hold.len || engine_sm_wants_n1(ctx, now_ms)) {
+        engine_start_service_request_for_uplink(ctx, now_ms, ll);
+        return;
+    }
+    if (ctx->mm.t3512_pending)
+        LOG_DBG(MM, "cell back: the periodic update owed starts");
+}
+
+/*
  * REAL backend tick: drain NAS PDU queue and process each message.
  */
 static int engine_real_tick(struct ue_context *ctx, uint64_t now_ms)
@@ -3264,6 +3376,10 @@ static int engine_real_tick(struct ue_context *ctx, uint64_t now_ms)
             engine_on_effective_rlf(ctx, now_ms);
         }
     } else {
+        /* The loss ended with a serving cell: coverage is back. */
+        if (ctx->ran_lost_seen &&
+            ctx->ran.state == UE_RAN_TRANSPORT_CONNECTED)
+            engine_on_cell_back(ctx, now_ms);
         ctx->ran_lost_seen = false;
     }
 
@@ -3593,7 +3709,7 @@ static int engine_real_tick(struct ue_context *ctx, uint64_t now_ms)
 
     /* 5b-ul. Uplink data or signalling waits for the connection, 5GMM-IDLE:
      * the service request that brings it back (§5.6.1.1). */
-    engine_start_service_request_for_uplink(ctx, now_ms);
+    engine_start_service_request_for_uplink(ctx, now_ms, false);
     engine_send_connected_service_request(ctx, now_ms);
 
     /* No service request runs: what its Uplink data status IE was to ask
@@ -3683,6 +3799,7 @@ static int engine_real_tick(struct ue_context *ctx, uint64_t now_ms)
             reg_len = engine_encode_registration_request(
                 ctx, reg_buf, sizeof(reg_buf), 0);
             ctx->initial_reg_valid = false;
+            ctx->reg_ul_data_psis = 0;
             ctx->reg_sent_ngksi = engine_reg_ngksi(ctx);
         }
         if (reg_len > 0) {
