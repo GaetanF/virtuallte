@@ -120,6 +120,31 @@ int ue_nas_build_initial_registration(uint8_t *out, size_t cap,
                                       uint8_t ngksi,
                                       const struct ue_nas_reg_req_opts *o);
 
+/* Service type (§9.11.3.50, table 9.11.3.50.1) of a Service Request. */
+enum ue_sr_type { UE_SR_SIGNALLING = 0, UE_SR_DATA = 1, UE_SR_MT_SERVICES = 2 };
+
+/*
+ * The SERVICE REQUEST (§8.2.16, table 8.2.16.1.1): ngKSI and service type
+ * (two half octets, ngKSI in bits 4-1), the 5G-S-TMSI (LV-E, §9.11.3.4,
+ * figure 9.11.3.4.5; s_tmsi48 is AMF Set ID, AMF Pointer, 5G-TMSI as
+ * ue_guti_to_s_tmsi gives it), then Uplink data status (IEI 40, §9.11.3.57)
+ * and PDU session status (IEI 50, §9.11.3.44) when asked, bit n = PSI n,
+ * PSI 0 spare. With a valid 5G NAS security context (sec active, ngksi not
+ * 7) the message is integrity protected (SHT 1) after §4.4.6 b: the
+ * cleartext IEs (ngKSI, service type, 5G-S-TMSI) in the clear and, when
+ * 40 or 50 is present, the entire message in a NAS message container
+ * (0x71), its value ciphered, at the one UL NAS COUNT the message takes.
+ * Without one, the message goes plain, the optional IEs included.
+ * Returns the length written to out, or -1 on error.
+ */
+int ue_nas_build_service_request(uint8_t *out, size_t cap,
+                                 struct ue_nas_security_ctx *sec,
+                                 enum ue_sr_type t, uint64_t s_tmsi48,
+                                 uint8_t ngksi,
+                                 bool has_ul_data_status,
+                                 uint16_t ul_data_status,
+                                 bool has_pdu_status, uint16_t pdu_status);
+
 /*
  * Encode a Registration Complete (TS 24.501 §8.2.39).
  * Sent after a Registration Accept that carried a 5G-GUTI.

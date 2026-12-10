@@ -262,6 +262,82 @@ static void walk_registration_accept(const uint8_t *pdu, size_t len,
 }
 
 /*
+ * Walk the optional IEs of a Service Accept (table 8.2.17.1.1) or a Service
+ * Reject (table 8.2.18.1.1), from pos, the first after the mandatory part.
+ * Each IE is stepped over by the format TS 24.007 §11.2.4 gives its IEI
+ * (type 1 above 0x80, TLV-E 0x70 to 0x7F, else TLV; the Service Reject's
+ * CAG information list 75 and Extended CAG information list 71 are TLV-E
+ * by that rule too). Read: PDU session status (50) in both, PDU session
+ * reactivation result (26) in the Accept, T3346 value (5F, GPRS timer 2)
+ * in the Reject. An IEI unknown in the message and "comprehension
+ * required" (§7.5.1) is flagged as in the Registration Accept. A length
+ * that runs past the message ends the walk and keeps what was decoded.
+ */
+static bool service_iei_known(uint8_t iei, bool accept)
+{
+    switch (iei) {
+    case 0x50: case 0x78: case 0x6B: case 0x1D: case 0x1E:
+        return true;
+    case 0x26: case 0x72: case 0x34:
+        return accept;
+    case 0x5F: case 0x75: case 0x2C: case 0x71: case 0x3A: case 0x63:
+    case 0x3B: case 0x3C:
+        return !accept;
+    default:
+        return false;
+    }
+}
+
+static void walk_service_message(const uint8_t *pdu, size_t len, size_t pos,
+                                 struct ue_nas_event *event, bool accept)
+{
+    while (pos < len) {
+        uint8_t iei = pdu[pos];
+        const uint8_t *v;
+        size_t vlen;
+
+        if (iei >= 0x80) {               /* type 1 */
+            pos++;
+            continue;
+        }
+        if (!service_iei_known(iei, accept) && iei_comprehension_required(iei) &&
+            !event->unknown_comprehension_required) {
+            event->unknown_comprehension_required = true;
+            event->unknown_cr_iei = iei;
+        }
+        if (iei_is_tlve(iei)) {
+            if (pos + 3 > len)
+                return;
+            vlen = ((size_t)pdu[pos + 1] << 8) | pdu[pos + 2];
+            v = pdu + pos + 3;
+            pos += 3;
+        } else {
+            if (pos + 2 > len)
+                return;
+            vlen = pdu[pos + 1];
+            v = pdu + pos + 2;
+            pos += 2;
+        }
+        if (vlen > len - pos)
+            return;
+        pos += vlen;
+
+        if (iei == 0x50 && vlen >= 2) {
+            /* PSI(0) is spare */
+            event->pdu_status = (uint16_t)(((uint16_t)v[1] << 8) | (v[0] & 0xFE));
+            event->has_pdu_status = true;
+        } else if (iei == 0x26 && accept && vlen >= 2) {
+            event->reactivation_result =
+                (uint16_t)(((uint16_t)v[1] << 8) | (v[0] & 0xFE));
+            event->has_reactivation_result = true;
+        } else if (iei == 0x5F && !accept && vlen == 1) {
+            event->t3346_ms = ue_nas_gprs_timer2_ms(v[0]);
+            event->has_t3346 = true;
+        }
+    }
+}
+
+/*
  * Walk the optional IEs of a Registration Reject (TS 24.501 table
  * 8.2.9.1.1), starting after the 5GMM cause. Every IE there is TLV but
  * EAP message (78), CAG information list (75) and Extended CAG information
@@ -633,6 +709,21 @@ static int decode_mm_message(const uint8_t *pdu, size_t len,
         /* Deregistration Accept, UE originating (§8.2.13): the message type
          * alone. */
         event->type = UE_NAS_EVENT_DEREGISTRATION_ACCEPT_UE;
+        return 0;
+
+    case NAS_MSG_SERVICE_ACCEPT:
+        /* §8.2.17: the message type, then optional IEs only. */
+        event->type = UE_NAS_EVENT_SERVICE_ACCEPT;
+        walk_service_message(pdu, len, 3, event, true);
+        return 0;
+
+    case NAS_MSG_SERVICE_REJECT:
+        /* §8.2.18: the 5GMM cause is mandatory (V), then optional IEs. */
+        if (len < 4)
+            return -1;
+        event->type = UE_NAS_EVENT_SERVICE_REJECT;
+        event->mm_cause = pdu[3];
+        walk_service_message(pdu, len, 4, event, false);
         return 0;
 
     case NAS_MSG_AUTHENTICATION_REJECT:

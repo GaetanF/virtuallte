@@ -483,6 +483,103 @@ out:
     return n;
 }
 
+/* The SERVICE REQUEST's cleartext IEs (§4.4.6): header, ngKSI and service
+ * type, 5G-S-TMSI. Returns the length (13). */
+static size_t service_request_head(uint8_t *b, enum ue_sr_type t,
+                                   uint64_t s_tmsi48, uint8_t ngksi)
+{
+    size_t p = 0;
+    int i;
+
+    b[p++] = NAS_EPD_5GMM;
+    b[p++] = NAS_SHT_NOT_PROTECTED;
+    b[p++] = NAS_MSG_SERVICE_REQUEST;
+    /* ngKSI (TSC native) in bits 4-1, service type in bits 8-5 */
+    b[p++] = (uint8_t)(((unsigned)t << 4) | (ngksi & 0x07));
+    b[p++] = 0x00;                      /* 5GS mobile identity, LV-E */
+    b[p++] = 0x07;
+    b[p++] = 0xF4;                      /* '1111', spare, 5G-S-TMSI (100) */
+    for (i = 5; i >= 0; i--)
+        b[p++] = (uint8_t)(s_tmsi48 >> (8 * i));
+    return p;
+}
+
+static size_t service_request_status_ie(uint8_t *b, uint8_t iei, uint16_t v)
+{
+    b[0] = iei;
+    b[1] = 2;
+    b[2] = (uint8_t)(v & 0xFE);         /* PSI 0 is spare */
+    b[3] = (uint8_t)(v >> 8);
+    return 4;
+}
+
+int ue_nas_build_service_request(uint8_t *out, size_t cap,
+                                 struct ue_nas_security_ctx *sec,
+                                 enum ue_sr_type t, uint64_t s_tmsi48,
+                                 uint8_t ngksi,
+                                 bool has_ul_data_status,
+                                 uint16_t ul_data_status,
+                                 bool has_pdu_status, uint16_t pdu_status)
+{
+    uint8_t full[64];
+    uint8_t outer[64 + 3 + 16];
+    size_t head, full_len, outer_len;
+    uint32_t count;
+    int n;
+
+    if (!out || (unsigned)t > UE_SR_MT_SERVICES || ngksi > 7 ||
+        (s_tmsi48 >> 48) != 0)
+        return -1;
+
+    head = service_request_head(full, t, s_tmsi48, ngksi);
+    full_len = head;
+    if (has_ul_data_status)
+        full_len += service_request_status_ie(full + full_len, 0x40,
+                                              ul_data_status);
+    if (has_pdu_status)
+        full_len += service_request_status_ie(full + full_len, 0x50,
+                                              pdu_status);
+
+    if (!sec || !sec->active || ngksi == 7) {
+        if (cap < full_len)
+            return -1;
+        memcpy(out, full, full_len);
+        return (int)full_len;
+    }
+
+    if (full_len == head) {
+        /* No non-cleartext IE: no container (§4.4.6 b 3). */
+        return ue_nas_security_protect_with_sht(out, cap, sec, full, full_len,
+                                                NAS_SHT_INTEGRITY_PROTECTED);
+    }
+
+    memcpy(outer, full, head);
+    outer_len = head;
+    count = ue_nas_count_value(&sec->ul_count);
+    if (ue_nas_cipher(sec->enc_alg, count, sec->bearer, 0 /* uplink */,
+                      sec->keys.knas_enc, full, full_len) != 0) {
+        LOG_ERR(NAS, "Service Request: NAS message container not ciphered (enc_alg=%u)",
+                (unsigned)sec->enc_alg);
+        n = -1;
+        goto out;
+    }
+    outer[outer_len++] = 0x71;
+    outer[outer_len++] = (uint8_t)(full_len >> 8);
+    outer[outer_len++] = (uint8_t)(full_len & 0xFF);
+    memcpy(outer + outer_len, full, full_len);
+    outer_len += full_len;
+
+    n = ue_nas_security_protect_with_sht(out, cap, sec, outer, outer_len,
+                                         NAS_SHT_INTEGRITY_PROTECTED);
+    if (n > 0)
+        LOG_DBG(NAS, "Service Request protected: count=0x%08x container=%zu total=%d",
+                (unsigned)count, full_len, n);
+out:
+    memset(full, 0, sizeof(full));
+    memset(outer, 0, sizeof(outer));
+    return n;
+}
+
 /*
  * Registration Complete (TS 24.501 §8.2.39).
  * Plain message: EPD + SHT + MsgType(0x43). Sent integrity-protected by the

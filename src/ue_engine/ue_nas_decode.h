@@ -53,6 +53,9 @@
 #define NAS_MSG_DEREGISTRATION_ACCEPT_UE      0x46  /* UE originating */
 #define NAS_MSG_DEREGISTRATION_REQUEST_NW     0x47  /* UE terminated */
 #define NAS_MSG_DEREGISTRATION_ACCEPT_NW      0x48  /* UE terminated */
+#define NAS_MSG_SERVICE_REQUEST               0x4C
+#define NAS_MSG_SERVICE_REJECT                0x4D
+#define NAS_MSG_SERVICE_ACCEPT                0x4E
 #define NAS_MSG_AUTHENTICATION_REQUEST        0x56
 #define NAS_MSG_AUTHENTICATION_RESPONSE       0x57
 #define NAS_MSG_AUTHENTICATION_REJECT         0x58
@@ -113,6 +116,11 @@ enum ue_nas_event_type {
     UE_NAS_EVENT_MM_STATUS,
     /* DEREGISTRATION ACCEPT, UE originating de-registration (0x46). */
     UE_NAS_EVENT_DEREGISTRATION_ACCEPT_UE,
+    /* SERVICE ACCEPT (0x4E): has_pdu_status/pdu_status, has_reactivation_result
+     * (0x26). */
+    UE_NAS_EVENT_SERVICE_ACCEPT,
+    /* SERVICE REJECT (0x4D): mm_cause, has_t3346/t3346_ms, has_pdu_status. */
+    UE_NAS_EVENT_SERVICE_REJECT,
 };
 
 /*
@@ -164,8 +172,14 @@ struct ue_nas_event {
     uint8_t tai_list_len;
     bool has_t3502;              /* T3502 value present (Reg. Accept) */
     uint32_t t3502_ms;           /* GPRS timer 2; UINT32_MAX = deactivated */
-    bool has_pdu_status;         /* PDU session status present (Reg. Accept) */
+    /* PDU session status present (Registration Accept, Service Accept,
+     * Service Reject) */
+    bool has_pdu_status;
     uint16_t pdu_status;         /* bit n = PSI n (§9.11.3.44), PSI 0 spare */
+    /* Service Accept: PDU session reactivation result (IEI 26, §9.11.3.42),
+     * bit n = PSI n, the user plane of PSI n was established; PSI 0 spare. */
+    bool has_reactivation_result;
+    uint16_t reactivation_result;
     bool has_eplmn;              /* equivalent PLMNs present (Reg. Accept) */
     uint8_t eplmn_count;
     /* T3346 is not an IE of the Registration Accept (table 8.2.7.1.1): it

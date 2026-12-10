@@ -652,6 +652,245 @@ static void test_initial_nas_protected_with_container(void)
 }
 
 /*
+ * SERVICE REQUEST, table 8.2.16.1.1 (24501.txt:16760-16790). The message
+ * lists, after the message type, ngKSI and then service type, both half
+ * octets: as in the Registration Request, whose 5GS registration type
+ * (listed first) sits in bits 4-1 and ngKSI in bits 8-5, the first one
+ * listed takes bits 4-1. ngKSI 7 and service type data (1): (1 << 4) | 7 =
+ * 0x17. The 5G-S-TMSI is the LV-E of figure 9.11.3.4.5 (24501.txt:25440-
+ * 25485): 00 07, then '1111' + spare 0 + type 100 = f4, the 10-bit AMF Set
+ * ID and 6-bit AMF Pointer in two octets (0x4102: set 0x104, pointer 2), and
+ * the 5G-TMSI 00 00 00 01.
+ */
+static void test_service_request_plain_bytes(void)
+{
+    static const uint8_t want[] = { 0x7e, 0x00, 0x4c, 0x17, 0x00, 0x07, 0xf4,
+                                    0x41, 0x02, 0x00, 0x00, 0x00, 0x01 };
+    uint8_t out[64];
+    int n;
+
+    n = ue_nas_build_service_request(out, sizeof(out), NULL, UE_SR_DATA,
+                                     0x410200000001ULL, 7, false, 0, false, 0);
+    assert(n == (int)sizeof(want));
+    assert(!memcmp(out, want, sizeof(want)));
+
+    /* Signalling, ngKSI 3 (TSC native): 0x03; mobile terminated: 0x23. */
+    n = ue_nas_build_service_request(out, sizeof(out), NULL, UE_SR_SIGNALLING,
+                                     0x410200000001ULL, 3, false, 0, false, 0);
+    assert(n == (int)sizeof(want) && out[3] == 0x03);
+    n = ue_nas_build_service_request(out, sizeof(out), NULL, UE_SR_MT_SERVICES,
+                                     0x410200000001ULL, 3, false, 0, false, 0);
+    assert(n == (int)sizeof(want) && out[3] == 0x23);
+
+    /* No context: the optional IEs follow in table order, 40 then 50, TLV,
+     * the bitmap's octet 3 holding PSI 7..0 (PSI 0 spare). */
+    n = ue_nas_build_service_request(out, sizeof(out), NULL, UE_SR_DATA,
+                                     0x410200000001ULL, 7, true, 0x0104,
+                                     true, 0x0003);
+    assert(n == (int)sizeof(want) + 8);
+    assert(!memcmp(out + sizeof(want), "\x40\x02\x04\x01\x50\x02\x02\x00", 8));
+
+    assert(ue_nas_build_service_request(out, 12, NULL, UE_SR_DATA,
+                                        0x410200000001ULL, 7, false, 0,
+                                        false, 0) == -1);
+    assert(ue_nas_build_service_request(out, sizeof(out), NULL, UE_SR_DATA,
+                                        1ULL << 48, 7, false, 0,
+                                        false, 0) == -1);
+}
+
+static void sr_test_ctx(struct ue_nas_security_ctx *sec)
+{
+    int i;
+
+    memset(sec, 0, sizeof(*sec));
+    sec->active = true;
+    sec->int_alg = UE_NIA2;
+    sec->enc_alg = UE_NEA2;
+    sec->bearer = 1;
+    sec->ngksi = 3;
+    for (i = 0; i < 16; i++) {
+        sec->keys.knas_int[i] = (uint8_t)(0x10 + i);
+        sec->keys.knas_enc[i] = (uint8_t)(0xa0 + i);
+    }
+    sec->ul_count.overflow = 1;
+    sec->ul_count.sqn = 5;
+}
+
+/*
+ * §4.4.6 b: with a valid context the Service Request's cleartext IEs (ngKSI,
+ * service type, 5G-S-TMSI, 24501.txt:1189-1196) go in the clear, SHT 1, and
+ * the entire message, with 0x40 and 0x50, in the NAS message container
+ * (0x71), its value ciphered at the COUNT the MAC uses. Without non-cleartext
+ * IEs: SHT 1, no container.
+ */
+static void test_service_request_protected_container(void)
+{
+    static const uint8_t clear[] = { 0x7e, 0x00, 0x4c, 0x13, 0x00, 0x07, 0xf4,
+                                     0x41, 0x02, 0x00, 0x00, 0x00, 0x01 };
+    struct ue_nas_security_ctx sec;
+    uint8_t out[128], val[128], full[64];
+    uint32_t mac;
+    size_t p, vlen;
+    int n;
+
+    sr_test_ctx(&sec);
+    n = ue_nas_build_service_request(out, sizeof(out), &sec, UE_SR_DATA,
+                                     0x410200000001ULL, 3, false, 0,
+                                     true, 0x0002);
+    assert(n > 7);
+    assert(out[0] == 0x7e && out[1] == 0x01 && out[6] == 0x05);
+    assert(sec.ul_count.overflow == 1 && sec.ul_count.sqn == 6);
+    mac = ue_nas_compute_mac(UE_NIA2, 0x0105, 1, 0, sec.keys.knas_int,
+                             out + 6, (size_t)n - 6);
+    assert(out[2] == (uint8_t)(mac >> 24) && out[3] == (uint8_t)(mac >> 16) &&
+           out[4] == (uint8_t)(mac >> 8) && out[5] == (uint8_t)mac);
+
+    p = 7;
+    assert(!memcmp(out + p, clear, sizeof(clear)));     /* cleartext only */
+    p += sizeof(clear);
+    assert(out[p] == 0x71);
+    vlen = ((size_t)out[p + 1] << 8) | out[p + 2];
+    p += 3;
+    assert(p + vlen == (size_t)n);
+
+    memcpy(full, clear, sizeof(clear));
+    memcpy(full + sizeof(clear), "\x50\x02\x02\x00", 4);
+    assert(vlen == sizeof(clear) + 4);
+    assert(memcmp(out + p, full, vlen) != 0);           /* it was ciphered */
+    memcpy(val, out + p, vlen);
+    assert(ue_nas_cipher(UE_NEA2, 0x0105, 1, 0, sec.keys.knas_enc,
+                         val, vlen) == 0);
+    assert(!memcmp(val, full, vlen));
+    assert(!memcmp(val + vlen - 4, "\x50\x02\x02\x00", 4));
+
+    /* Uplink data status too: 40 before 50 inside the container. */
+    n = ue_nas_build_service_request(out, sizeof(out), &sec, UE_SR_DATA,
+                                     0x410200000001ULL, 3, true, 0x0004,
+                                     true, 0x0002);
+    p = 7 + sizeof(clear);
+    assert(out[1] == 0x01 && out[p] == 0x71);
+    vlen = ((size_t)out[p + 1] << 8) | out[p + 2];
+    assert(vlen == sizeof(clear) + 8);
+    memcpy(val, out + p + 3, vlen);
+    assert(ue_nas_cipher(UE_NEA2, 0x0106, 1, 0, sec.keys.knas_enc,
+                         val, vlen) == 0);
+    assert(!memcmp(val + sizeof(clear), "\x40\x02\x04\x00\x50\x02\x02\x00", 8));
+
+    /* No non-cleartext IE: SHT 1, the message as is, no container. */
+    n = ue_nas_build_service_request(out, sizeof(out), &sec, UE_SR_SIGNALLING,
+                                     0x410200000001ULL, 3, false, 0,
+                                     false, 0);
+    assert(n == 7 + (int)sizeof(clear));
+    assert(out[1] == 0x01 && out[6] == 0x07);
+    assert(!memcmp(out + 7, clear, 3) && out[10] == 0x03);
+    assert(!memcmp(out + 11, clear + 4, sizeof(clear) - 4));
+
+    /* ngKSI 7, "no key is available": no context to protect with. */
+    n = ue_nas_build_service_request(out, sizeof(out), &sec, UE_SR_DATA,
+                                     0x410200000001ULL, 7, false, 0,
+                                     true, 0x0002);
+    assert(n > 0 && out[1] == 0x00 && out[3] == 0x17);
+    assert(sec.ul_count.sqn == 8);                      /* no COUNT taken */
+}
+
+static void test_decode_service_accept_pdu_status(void)
+{
+    static const uint8_t m[] = { 0x7e, 0x00, 0x4e, 0x50, 0x02, 0x02, 0x00 };
+    uint8_t b[64];
+    struct ue_nas_event ev;
+    int n;
+
+    assert(ue_nas_decode_event(m, sizeof(m), &ev) == 0);
+    assert(ev.type == UE_NAS_EVENT_SERVICE_ACCEPT);
+    assert(ev.has_pdu_status && ev.pdu_status == 0x0002);
+    assert(!ev.has_reactivation_result);
+    assert(!ev.unknown_comprehension_required);
+
+    /* The message type alone. */
+    assert(ue_nas_decode_event((const uint8_t *)"\x7e\x00\x4e", 3, &ev) == 0);
+    assert(ev.type == UE_NAS_EVENT_SERVICE_ACCEPT && !ev.has_pdu_status);
+
+    /* 26 (reactivation result), 72 (TLV-E error cause), 78 (TLV-E EAP),
+     * 6B (T3448), a type 1 IE, then 50: every IE stepped over by its
+     * format, the ones read decoded; PSI 0 spare. */
+    n = 0;
+    memcpy(b, "\x7e\x00\x4e", 3); n = 3;
+    memcpy(b + n, "\x26\x02\x06\x00", 4); n += 4;
+    memcpy(b + n, "\x72\x00\x03\x01\x02\x03", 6); n += 6;
+    memcpy(b + n, "\x78\x00\x02\xaa\xbb", 5); n += 5;
+    memcpy(b + n, "\x6b\x01\x21", 3); n += 3;
+    memcpy(b + n, "\xa1", 1); n += 1;
+    memcpy(b + n, "\x50\x02\x09\x01", 4); n += 4;
+    assert(ue_nas_decode_event(b, (size_t)n, &ev) == 0);
+    assert(ev.type == UE_NAS_EVENT_SERVICE_ACCEPT);
+    assert(ev.has_reactivation_result && ev.reactivation_result == 0x0006);
+    assert(ev.has_pdu_status && ev.pdu_status == 0x0108);
+    assert(!ev.unknown_comprehension_required);
+
+    /* An unknown IE that is comprehension required (§7.5.1): flagged; one
+     * that is not, skipped. */
+    assert(ue_nas_decode_event((const uint8_t *)"\x7e\x00\x4e\x09\x01\x00"
+                               "\x50\x02\x02\x00", 10, &ev) == 0);
+    assert(ev.unknown_comprehension_required && ev.unknown_cr_iei == 0x09);
+    assert(ev.has_pdu_status && ev.pdu_status == 0x0002);
+    assert(ue_nas_decode_event((const uint8_t *)"\x7e\x00\x4e\x2b\x01\x00"
+                               "\x50\x02\x02\x00", 10, &ev) == 0);
+    assert(!ev.unknown_comprehension_required);
+    assert(ev.has_pdu_status && ev.pdu_status == 0x0002);
+
+    /* A length past the message ends the walk and keeps what was read. */
+    assert(ue_nas_decode_event((const uint8_t *)"\x7e\x00\x4e\x50\x02\x02\x00"
+                               "\x26\x09\x01", 10, &ev) == 0);
+    assert(ev.has_pdu_status && !ev.has_reactivation_result);
+
+    /* nb_service_accept builds the same message from the spec layout. */
+    n = nb_service_accept(b, sizeof(b), true, 0x8004);
+    assert(ue_nas_decode_event(b, (size_t)n, &ev) == 0);
+    assert(ev.has_pdu_status && ev.pdu_status == 0x8004);
+}
+
+static void test_decode_service_reject_cause9(void)
+{
+    static const uint8_t m[] = { 0x7e, 0x00, 0x4d, 0x09 };
+    uint8_t b[64];
+    struct ue_nas_event ev;
+    int n;
+
+    assert(ue_nas_decode_event(m, sizeof(m), &ev) == 0);
+    assert(ev.type == UE_NAS_EVENT_SERVICE_REJECT);
+    assert(ev.mm_cause == 9);
+    assert(!ev.has_t3346 && !ev.has_pdu_status);
+    assert(ue_nas_decode_event((const uint8_t *)"\x7e\x00\x4d", 3, &ev) == -1);
+
+    /* 5GMM cause 22 with T3346 (5F: unit 2 s, value 5 -> 10 s) and a PDU
+     * session status, a TLV-E EAP message and a T3448 skipped between. */
+    memcpy(b, "\x7e\x00\x4d\x16", 4); n = 4;
+    memcpy(b + n, "\x50\x02\x04\x00", 4); n += 4;
+    memcpy(b + n, "\x78\x00\x02\xaa\xbb", 5); n += 5;
+    memcpy(b + n, "\x6b\x01\x21", 3); n += 3;
+    memcpy(b + n, "\x5f\x01\x05", 3); n += 3;
+    assert(ue_nas_decode_event(b, (size_t)n, &ev) == 0);
+    assert(ev.type == UE_NAS_EVENT_SERVICE_REJECT && ev.mm_cause == 22);
+    assert(ev.has_t3346 && ev.t3346_ms == 10000);
+    assert(ev.has_pdu_status && ev.pdu_status == 0x0004);
+    assert(!ev.unknown_comprehension_required);
+
+    n = nb_service_reject(b, sizeof(b), 22, 0x05);
+    assert(ue_nas_decode_event(b, (size_t)n, &ev) == 0);
+    assert(ev.mm_cause == 22 && ev.has_t3346 && ev.t3346_ms == 10000);
+
+    /* T3346 deactivated (GPRS timer 2 value 111, §9.11.2.4). */
+    assert(ue_nas_decode_event((const uint8_t *)"\x7e\x00\x4d\x16\x5f\x01\xe0",
+                               7, &ev) == 0);
+    assert(ev.has_t3346 && ev.t3346_ms == UINT32_MAX);
+
+    /* Unknown comprehension required IE in the reject. */
+    assert(ue_nas_decode_event((const uint8_t *)"\x7e\x00\x4d\x09\x04\x01\x00",
+                               7, &ev) == 0);
+    assert(ev.unknown_comprehension_required && ev.unknown_cr_iei == 0x04);
+}
+
+/*
  * DEREGISTRATION REQUEST (UE terminated), table 8.2.14.1.1: 7e 00 47, then
  * the De-registration type (§9.11.3.20, 24501.txt:29449-29498) in bits 4-1
  * with the spare half octet above: bit 4 switch off (spare in the network
@@ -1004,6 +1243,10 @@ static void test_config_update_ie_walk(void)
 int main(void)
 {
     test_suci_and_identity_response();
+    test_service_request_plain_bytes();
+    test_service_request_protected_container();
+    test_decode_service_accept_pdu_status();
+    test_decode_service_reject_cause9();
     test_reg_req_for_bit();
     test_simple_uplink_encoders();
     test_pdu_session_establishment_request();
