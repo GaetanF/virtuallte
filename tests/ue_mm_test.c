@@ -5471,6 +5471,82 @@ static void test_trigger_m_sets_pending_update(void)
            "when a request is out ok\n");
 }
 
+/* The update after a local release, owed or deferred (§5.5.1.3.2 m): never
+ * lost, never started beside another procedure, never twice. */
+static void test_trigger_m_deferred_and_owed(void)
+{
+    struct ue_mm_ctx mm;
+    unsigned acts;
+
+    /* T3346 running: recorded, started once at its expiry. */
+    mm_sr_ready(&mm);
+    ue_nas_timer_start(&mm.timers.t3346, 0, 20000);
+    acts = ue_mm_request_update_after_local_release(&mm);
+    assert(!(acts & UE_MM_ACT_START_REGISTRATION));
+    assert(mm.procedure == UE_MM_PROC_IDLE && mm.register_requested);
+    assert(mm.pending_reg_trigger == UE_MM_REG_TRIGGER_AFTER_LOCAL_PDU_RELEASE);
+    assert(!(ue_mm_tick(&mm, 10000, &env_cell) & UE_MM_ACT_START_REGISTRATION));
+    acts = ue_mm_tick(&mm, 20001, &env_cell);
+    assert(acts & UE_MM_ACT_START_REGISTRATION);
+    assert(mm.procedure == UE_MM_PROC_REGISTRATION &&
+           mm.pending_reg_trigger == UE_MM_REG_TRIGGER_AFTER_LOCAL_PDU_RELEASE);
+    assert(!(ue_mm_tick(&mm, 20100, &env_cell) & UE_MM_ACT_START_REGISTRATION));
+
+    /* ATTEMPTING-REGISTRATION-UPDATE with T3511 running: owed, kept, and
+     * the retry at T3511's expiry is the one update. */
+    mm_sr_ready(&mm);
+    mm.substate = UE_MM_SUB_ATTEMPTING_REGISTRATION_UPDATE;
+    mm.update_status = UE_5U2_NOT_UPDATED;
+    mm.register_requested = true;
+    mm.pending_reg_type = UE_MM_REG_MOBILITY_UPDATE;
+    ue_nas_timer_start(&mm.timers.t3511, 0, 10000);
+    acts = ue_mm_request_update_after_local_release(&mm);
+    assert(acts == UE_MM_ACT_NONE && mm.update_after_local_release_owed);
+    assert(!(ue_mm_tick(&mm, 5000, &env_cell) & UE_MM_ACT_START_REGISTRATION));
+    assert(mm.update_after_local_release_owed);
+    acts = ue_mm_tick(&mm, 10001, &env_cell);
+    assert(acts & UE_MM_ACT_START_REGISTRATION);
+    assert(!mm.update_after_local_release_owed);
+    assert(!(ue_mm_tick(&mm, 10100, &env_cell) & UE_MM_ACT_START_REGISTRATION));
+
+    /* Owed by a forbidden area with a periodic update owed too: one
+     * mobility update, once the area is no longer forbidden, and none after
+     * its Accept. */
+    mm_sr_ready(&mm);
+    ue_mm_set_ta_forbidden(&mm, true);
+    acts = ue_mm_request_update_after_local_release(&mm);
+    assert(acts == UE_MM_ACT_NONE && mm.update_after_local_release_owed);
+    mm.t3512_pending = true;
+    assert(!(ue_mm_tick(&mm, 1000, &env_cell) & UE_MM_ACT_START_REGISTRATION));
+    assert(mm.procedure == UE_MM_PROC_IDLE);
+    ue_mm_set_ta_forbidden(&mm, false);
+    acts = ue_mm_tick(&mm, 2000, &env_cell);
+    assert(acts & UE_MM_ACT_START_REGISTRATION);
+    assert(mm.pending_reg_type == UE_MM_REG_MOBILITY_UPDATE &&
+           mm.pending_reg_trigger == UE_MM_REG_TRIGGER_AFTER_LOCAL_PDU_RELEASE);
+    assert(!mm.update_after_local_release_owed && !mm.t3512_pending);
+    ue_mm_transition_to_registering(&mm);
+    ue_mm_on_registration_sent(&mm, 2100);
+    ue_mm_on_registration_accept(&mm);
+    assert(!(ue_mm_tick(&mm, 3000, &env_cell) & UE_MM_ACT_START_REGISTRATION));
+    assert(mm.procedure == UE_MM_PROC_IDLE);
+
+    /* A Service Request that runs is not aborted: the update waits. */
+    mm_sr_ready(&mm);
+    mm_sr_sent(&mm, UE_SR_DATA, false, 1000);
+    assert(mm.procedure == UE_MM_PROC_SERVICE_REQUEST);
+    acts = ue_mm_request_update_after_local_release(&mm);
+    assert(acts == UE_MM_ACT_NONE && mm.update_after_local_release_owed);
+    assert(mm.procedure == UE_MM_PROC_SERVICE_REQUEST);
+    assert(ue_mm_on_service_accept(&mm) == UE_MM_ACT_NONE);
+    assert(mm.procedure == UE_MM_PROC_IDLE);
+    acts = ue_mm_tick(&mm, 1500, &env_cell);
+    assert(acts & UE_MM_ACT_START_REGISTRATION);
+    assert(mm.pending_reg_trigger == UE_MM_REG_TRIGGER_AFTER_LOCAL_PDU_RELEASE);
+    printf("  trigger m: deferred by T3346, kept under T3511, merged with an "
+           "owed periodic update, after a running service request ok\n");
+}
+
 int main(void)
 {
     printf("ue_mm_test\n");
@@ -5628,6 +5704,7 @@ int main(void)
     test_cell_found_leaves_only_no_cell_available();
     test_ll_failure_update_is_a_mobility_update();
     test_trigger_m_sets_pending_update();
+    test_trigger_m_deferred_and_owed();
     printf("ue_mm_test: all passed\n");
     return 0;
 }

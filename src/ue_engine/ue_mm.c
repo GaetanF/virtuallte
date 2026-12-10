@@ -646,6 +646,14 @@ static bool mm_start_registration_procedure(struct ue_mm_ctx *mm)
      * the service request and stops T3517. */
     mm_sr_abort(mm);
     mm->registration_attempt_id++;
+    /* An update started now carries the PDU session status as it is when it
+     * is built, and its Accept restarts T3512: nothing is owed after it. */
+    if (mm->pending_reg_type != UE_MM_REG_INITIAL) {
+        mm->update_after_local_release_owed = false;
+        mm->t3512_pending = false;
+        mm->update_after_local_release_owed = false;
+        mm->t3512_pending = false;
+    }
     /* An update leaves the state, and the sessions under it, alone. */
     if (mm->state != UE_MM_REGISTERED_HOME)
         mm->state = UE_MM_SEARCHING;
@@ -1198,37 +1206,27 @@ bool ue_mm_request_periodic_update(struct ue_mm_ctx *mm)
 }
 
 /*
- * Trigger m: a mobility update through the same gates as every other one
- * (forbidden area, T3346, T3511/T3502, T3540). It carries the PDU session
- * status as it is when the request is built. A Registration Request already
- * out was built before the release and 5GMM runs one procedure at a time:
- * the update stays owed and starts when the procedure has ended.
+ * Trigger m: the mobility update that names the PDU sessions left. It starts
+ * through the same gate as the periodic update owed (mm_owed_update_may_start)
+ * and the same choke point. What cannot start now stays owed: a Registration
+ * Request out was built before the release, a Service Request goes first, the
+ * substate is not NORMAL-SERVICE (no cell, attempting under T3511/T3502) or a
+ * registration is barred. A registration procedure that runs and has not sent
+ * its request yet carries the status as it is when it builds it.
  */
+static unsigned mm_start_owed_update(struct ue_mm_ctx *mm);
+
 unsigned ue_mm_request_update_after_local_release(struct ue_mm_ctx *mm)
 {
-    uint32_t attempt = mm->registration_attempt_id;
-
     if (mm->state != UE_MM_REGISTERED_HOME)
         return UE_MM_ACT_NONE;
-    /* A Registration Request out was built before the release: it does not
-     * name it, and never two 5GMM procedures at once. */
-    if (mm_request_in_flight(mm)) {
-        mm->update_after_local_release_owed = true;
-        LOG_DBG(MM, "update after a local release: waits for the answer to "
-                "the registration request out");
+    if (mm->procedure == UE_MM_PROC_REGISTRATION && !mm_request_in_flight(mm)) {
+        LOG_DBG(MM, "update after a local release: the registration "
+                "procedure that runs carries the status");
         return UE_MM_ACT_NONE;
     }
-    if (!mm_request_registration(mm, mm_set_pending_after_local_release,
-                                 "update after a local release")) {
-        mm->update_after_local_release_owed = true;
-        return UE_MM_ACT_NONE;
-    }
-    mm->update_after_local_release_owed = false;
-    if (mm->registration_attempt_id == attempt)
-        return UE_MM_ACT_NONE;
-    LOG_INF(MM, "registration update to indicate the PDU session status "
-            "started");
-    return UE_MM_ACT_START_REGISTRATION;
+    mm->update_after_local_release_owed = true;
+    return ue_mm_start_owed_periodic_update(mm);
 }
 
 static void mm_network_signalling_stops_t3540(struct ue_mm_ctx *mm);
@@ -1436,31 +1434,47 @@ void ue_mm_on_no_cell(struct ue_mm_ctx *mm, uint64_t now_ms)
     LOG_INF(MM, "no cell available: 5GMM-REGISTERED.NO-CELL-AVAILABLE");
 }
 
-/* The periodic registration update (§5.5.1.3.2 b), when it starts now. */
-static unsigned mm_start_periodic_update(struct ue_mm_ctx *mm)
+/*
+ * The update owed, when it starts now: the one for the PDU session status
+ * after a local release (§5.5.1.3.2 m) and the periodic registration update
+ * (§5.5.1.3.2 b) are one mobility update when both are owed; it carries the
+ * PDU session status and its Accept restarts T3512 (§5.3.7). Owed until a
+ * request is taken: one refused (forbidden area, invalid USIM) stays owed for
+ * the end of the refusal.
+ */
+static unsigned mm_start_owed_update(struct ue_mm_ctx *mm)
 {
     uint32_t attempt = mm->registration_attempt_id;
+    bool m = mm->update_after_local_release_owed;
+    bool taken;
 
-    /* Owed until a request is taken: one refused (forbidden area, invalid
-     * USIM) stays owed for the end of the refusal (§5.3.7). */
-    if (!ue_mm_request_periodic_update(mm)) {
-        mm->t3512_pending = true;
+    if (m)
+        taken = mm_request_registration(mm, mm_set_pending_after_local_release,
+                                        "update after a local release");
+    else
+        taken = ue_mm_request_periodic_update(mm);
+    if (!taken) {
+        mm->t3512_pending = mm->t3512_pending || !m;
         return UE_MM_ACT_NONE;
     }
     mm->t3512_pending = false;
+    mm->update_after_local_release_owed = false;
     if (mm->registration_attempt_id == attempt)
         return UE_MM_ACT_NONE;
-    LOG_INF(MM, "periodic registration update started");
+    LOG_INF(MM, m ? "registration update to indicate the PDU session status "
+            "started" : "periodic registration update started");
     return UE_MM_ACT_START_REGISTRATION;
 }
 
 unsigned ue_mm_start_owed_periodic_update(struct ue_mm_ctx *mm)
 {
-    if (!mm->t3512_pending || mm->state != UE_MM_REGISTERED_HOME ||
+    if ((!mm->t3512_pending && !mm->update_after_local_release_owed) ||
+        mm->state != UE_MM_REGISTERED_HOME ||
         mm->substate != UE_MM_SUB_NORMAL_SERVICE ||
-        mm->procedure != UE_MM_PROC_IDLE || ue_mm_registration_barred(mm))
+        mm->procedure != UE_MM_PROC_IDLE || !mm->host_attach_wanted ||
+        mm->usim_invalid_5gs || ue_mm_registration_barred(mm))
         return UE_MM_ACT_NONE;
-    return mm_start_periodic_update(mm);
+    return mm_start_owed_update(mm);
 }
 
 /*
@@ -1493,7 +1507,7 @@ static unsigned mm_on_t3512_expiry(struct ue_mm_ctx *mm, uint64_t now_ms,
                 "(substate %d)", (int)mm->substate);
         return UE_MM_ACT_NONE;
     }
-    return mm_start_periodic_update(mm);
+    return mm_start_owed_update(mm);
 }
 
 unsigned ue_mm_on_registration_reject(struct ue_mm_ctx *mm, uint8_t gmm_cause,
@@ -2689,17 +2703,7 @@ unsigned ue_mm_tick(struct ue_mm_ctx *mm, uint64_t now_ms,
      */
     if (ue_nas_timer_expired(&mm->timers.t3512, now_ms))
         actions |= mm_on_t3512_expiry(mm, now_ms, env);
-    else
-        actions |= ue_mm_start_owed_periodic_update(mm);
-
-    /* The update owed after a local release starts once no procedure runs
-     * and nothing bars a registration. */
-    if (mm->update_after_local_release_owed &&
-        mm->state == UE_MM_REGISTERED_HOME &&
-        mm->procedure != UE_MM_PROC_REGISTRATION &&
-        mm->host_attach_wanted && !mm->usim_invalid_5gs &&
-        !ue_mm_registration_barred(mm))
-        actions |= ue_mm_request_update_after_local_release(mm);
+    actions |= ue_mm_start_owed_periodic_update(mm);
 
     /* A registration T3540 held starts once T3540 is stopped; its expiry
      * restarts it above, after the release. */
