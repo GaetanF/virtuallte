@@ -143,6 +143,13 @@ struct ue_nas_event {
      */
     bool unknown_comprehension_required;
     uint8_t unknown_cr_iei;
+    /* Registration Accept: the 5GS registration result value octet
+     * (§9.11.3.6, octet 3), and the plain 5GMM message as decoded (pdu,
+     * len of ue_nas_decode_event, valid while the caller keeps them). */
+    bool has_reg_result;
+    uint8_t reg_result;
+    const uint8_t *mm_plain;
+    size_t mm_plain_len;
     bool has_guti;               /* 5G-GUTI present in Registration Accept */
     uint8_t guti[16];            /* raw 5GS mobile identity value (GUTI) */
     size_t guti_len;             /* length of guti[] */

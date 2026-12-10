@@ -137,6 +137,31 @@ struct ue_context {
     uint8_t smc_last_payload[256];
     size_t smc_last_payload_len;
 
+    /* Bumped each time a 5G NAS security context is taken into use or
+     * deleted: names, with the ngKSI, the context a message came under. */
+    uint32_t nas_sec_gen;
+
+    /*
+     * The Registration Accept taken last, acknowledged with a Registration
+     * Complete on this N1 signalling connection: the AMF retransmits it on
+     * T3550's expiry, at most four times (§5.5.1.2.8 c, §5.5.1.3.8 c).
+     * Kept as its length and digest (the plain message), its registration
+     * result, the security context it came under (ngKSI, nas_sec_gen) and
+     * the registration it answered (mm.registration_attempt_id). Forgotten
+     * when the connection ends, when another 5GMM procedure runs, and with
+     * the next Accept taken.
+     */
+    struct ue_reg_accept_taken {
+        bool valid;
+        uint8_t acks_left;
+        uint8_t ngksi;
+        uint8_t result;
+        uint16_t len;
+        uint32_t digest;
+        uint32_t sec_gen;
+        uint32_t reg_attempt_id;
+    } reg_accept_taken;
+
     /* Stored 5G-GUTI (raw 5GS mobile identity value from Registration Accept).
      * When valid, replayed as the mobile identity in later Registration
      * Requests instead of the SUCI. */

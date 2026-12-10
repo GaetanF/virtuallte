@@ -67,6 +67,10 @@ enum {
     UE_ENGINE_NO_DL_WARN_MS     = 5000,   /* nothing after the request    */
 };
 
+/* The AMF's retransmissions of a Registration Accept on T3550's expiry:
+ * "repeated four times" (§5.5.1.2.8 c, §5.5.1.3.8 c). */
+enum { UE_ENGINE_T3550_RETRANSMISSIONS = 4 };
+
 /* When the running T3510 was started: the Registration Request left then. */
 static uint64_t engine_t3510_started_at(const struct ue_context *ctx)
 {
@@ -416,6 +420,10 @@ static void engine_reset_rrc_tracking(struct ue_context *ctx)
     ctx->smc_last_valid = false;
     ctx->auth_challenge_open = false;
     ctx->rrc_setup_unanswered = false;
+    /* The AMF retransmits an Accept only on the connection it sent it on:
+     * a lower layer failure ends its procedure, with no resend
+     * (§5.5.1.2.8 a, §5.5.1.3.8 a). */
+    ctx->reg_accept_taken.valid = false;
 }
 
 /*
@@ -480,6 +488,7 @@ static void engine_delete_current_ngksi(struct ue_context *ctx)
 {
     ctx->nas_sec.ngksi = 7;
     ctx->nas_sec.active = false;
+    ctx->nas_sec_gen++;
     ctx->reg_ngksi = 7;
     ctx->reg_ngksi_valid = false;
 }
@@ -514,6 +523,7 @@ static void engine_delete_security_context(struct ue_context *ctx)
     ctx->nas_sec.ngksi = 7;
     memset(&ctx->nas_sec_non_current, 0, sizeof(ctx->nas_sec_non_current));
     ctx->nas_sec_non_current_valid = false;
+    ctx->nas_sec_gen++;
 }
 
 /* The 5G-GUTI, the TAI list and the ngKSI are deleted: the next
@@ -1041,6 +1051,73 @@ static bool engine_replayed_ue_sec_cap_altered(const struct ue_nas_event *ev)
     return false;
 }
 
+/* FNV-1a over a plain NAS message: tells a retransmitted Accept from
+ * another one, together with its length. */
+static uint32_t engine_nas_digest(const uint8_t *p, size_t len)
+{
+    uint32_t h = 2166136261u;
+
+    for (size_t i = 0; i < len; i++) {
+        h ^= p[i];
+        h *= 16777619u;
+    }
+    return h;
+}
+
+/*
+ * The Accept just taken, its Registration Complete sent, under the current
+ * context: the AMF may retransmit it while T3550 runs, "repeated four
+ * times" (§5.5.1.2.8 c, §5.5.1.3.8 c). An Accept taken with no Complete
+ * (no 5G-GUTI) leaves nothing to retransmit.
+ */
+static void engine_reg_accept_taken(struct ue_context *ctx,
+                                    const struct ue_nas_event *event)
+{
+    ctx->reg_accept_taken.valid = event->mm_plain &&
+                                  event->mm_plain_len <= UINT16_MAX;
+    if (!ctx->reg_accept_taken.valid)
+        return;
+    ctx->reg_accept_taken.acks_left = UE_ENGINE_T3550_RETRANSMISSIONS;
+    ctx->reg_accept_taken.ngksi = ctx->nas_sec.ngksi;
+    ctx->reg_accept_taken.sec_gen = ctx->nas_sec_gen;
+    ctx->reg_accept_taken.result = event->reg_result;
+    ctx->reg_accept_taken.len = (uint16_t)event->mm_plain_len;
+    ctx->reg_accept_taken.digest = engine_nas_digest(event->mm_plain,
+                                                     event->mm_plain_len);
+    ctx->reg_accept_taken.reg_attempt_id = ctx->mm.registration_attempt_id;
+}
+
+/*
+ * Whether an Accept that answers no Registration Request out is the AMF's
+ * retransmission of the one taken (§5.5.1.2.8 c, §5.5.1.3.8 c): received
+ * integrity checked under the security context that one came under (a
+ * replay, at a COUNT already accepted, never gets here: §4.4.3.2), on the
+ * same N1 connection with no other 5GMM procedure since (the record is
+ * forgotten otherwise), registered with no procedure running, and the same
+ * message: "the AMF shall retransmit the REGISTRATION ACCEPT message", so
+ * the same 5G-GUTI, registration result and octets. At most four.
+ */
+static bool engine_reg_accept_retransmitted(const struct ue_context *ctx,
+                                            const struct ue_nas_event *event,
+                                            bool integrity_ok)
+{
+    const struct ue_reg_accept_taken *t = &ctx->reg_accept_taken;
+
+    return t->valid && t->acks_left > 0 && integrity_ok &&
+           ctx->nas_sec.active && ctx->nas_sec.ngksi == t->ngksi &&
+           ctx->nas_sec_gen == t->sec_gen &&
+           ctx->mm.state == UE_MM_REGISTERED_HOME &&
+           ctx->mm.procedure == UE_MM_PROC_IDLE &&
+           ctx->mm.registration_attempt_id == t->reg_attempt_id &&
+           event->has_guti && event->guti_len > 0 &&
+           event->guti_len == ctx->guti_len &&
+           memcmp(event->guti, ctx->guti, ctx->guti_len) == 0 &&
+           event->has_reg_result && event->reg_result == t->result &&
+           event->mm_plain && event->mm_plain_len == t->len &&
+           engine_nas_digest(event->mm_plain, event->mm_plain_len) ==
+           t->digest;
+}
+
 static void engine_process_nas_event(struct ue_context *ctx,
                                      const struct ue_nas_event *event,
                                      uint64_t now_ms, bool integrity_ok);
@@ -1364,6 +1441,16 @@ static void engine_process_nas_event(struct ue_context *ctx,
         ctx->auth_challenge_open = false;
     }
 
+    /* Any other 5GMM procedure of the network (authentication, security
+     * mode control, identification, configuration update, de-registration,
+     * a reject) ends the registration as the connection's last one: an
+     * Accept after it retransmits nothing. A NAS transport, carrying 5GSM,
+     * and a 5GMM STATUS do not. */
+    if (event->type != UE_NAS_EVENT_REGISTRATION_ACCEPT &&
+        event->type != UE_NAS_EVENT_MM_STATUS &&
+        event->type != UE_NAS_EVENT_UNKNOWN && !event->dl_nas_transport)
+        ctx->reg_accept_taken.valid = false;
+
     /* A DL NAS TRANSPORT, whatever it carries, stops T3346 (§5.4.5.3.3). */
     if (event->dl_nas_transport)
         engine_apply_mm_actions(ctx, ue_mm_on_dl_nas_transport(&ctx->mm),
@@ -1372,24 +1459,22 @@ static void engine_process_nas_event(struct ue_context *ctx,
     switch (event->type) {
     case UE_NAS_EVENT_REGISTRATION_ACCEPT:
         /*
-         * An Accept that answers no Registration Request out, registered
-         * with no procedure running, carrying the 5G-GUTI the UE stores:
-         * the AMF's retransmission on T3550's expiry (§5.5.1.2.8 c,
+         * An Accept that answers no Registration Request out and is the
+         * AMF's retransmission on T3550's expiry (§5.5.1.2.8 c,
          * §5.5.1.3.8 c) of the Accept the UE took, its REGISTRATION
-         * COMPLETE lost. The Complete that acknowledges the 5G-GUTI
-         * (§5.5.1.2.4, §5.5.1.3.4: "If the REGISTRATION ACCEPT message
-         * contains a 5G-GUTI, the UE shall return a REGISTRATION COMPLETE
-         * message") leaves again, and only it: nothing else of the Accept
-         * is processed, MM is untouched.
+         * COMPLETE lost (engine_reg_accept_retransmitted). The Complete
+         * that acknowledges the 5G-GUTI (§5.5.1.2.4, §5.5.1.3.4: "If the
+         * REGISTRATION ACCEPT message contains a 5G-GUTI, the UE shall
+         * return a REGISTRATION COMPLETE message") leaves again, and only
+         * it: nothing else of the Accept is processed, MM is untouched.
          */
-        if (!answers_request && ctx->mm.state == UE_MM_REGISTERED_HOME &&
-            ctx->mm.procedure == UE_MM_PROC_IDLE && event->has_guti &&
-            event->guti_len > 0 && event->guti_len == ctx->guti_len &&
-            memcmp(event->guti, ctx->guti, ctx->guti_len) == 0) {
+        if (!answers_request &&
+            engine_reg_accept_retransmitted(ctx, event, integrity_ok)) {
             uint8_t nas_buf[16];
             int nas_len = ue_nas_encode_registration_complete(nas_buf,
                                                               sizeof(nas_buf));
 
+            ctx->reg_accept_taken.acks_left--;
             if (nas_len > 0) {
                 LOG_INF(NAS, "Registration Accept retransmitted: "
                         "Registration Complete sent again");
@@ -1400,7 +1485,9 @@ static void engine_process_nas_event(struct ue_context *ctx,
         /*
          * Any other Accept that answers no Registration Request out (the
          * answer to a procedure aborted since, one in
-         * 5GMM-DEREGISTERED-INITIATED, one with another 5G-GUTI or none) is
+         * 5GMM-DEREGISTERED-INITIATED, one that is not the Accept taken on
+         * this connection under this security context with no procedure
+         * since, or a fifth retransmission) is
          * a message not compatible with the protocol state: §7.4 has the UE
          * "return a status message (5GMM STATUS [...]) with cause #98". It
          * is not processed: no 5G-GUTI stored, no REGISTRATION COMPLETE, no
@@ -1455,6 +1542,9 @@ static void engine_process_nas_event(struct ue_context *ctx,
             };
 
             LOG_INF(MM, "Registration Accept received");
+            /* This Accept replaces the one taken before: only it may come
+             * again, once its Complete has left. */
+            ctx->reg_accept_taken.valid = false;
             ctx->waiting_core_response = false;
             ue_mm_on_registration_accept_ex(&ctx->mm, &v);
 
@@ -1493,7 +1583,9 @@ static void engine_process_nas_event(struct ue_context *ctx,
                 if (nas_len > 0) {
                     LOG_INF(NAS, "Registration Complete sent (ack 5G-GUTI %u bytes)",
                             (unsigned)event->guti_len);
-                    engine_send_nas_uplink(ctx, nas_buf, nas_len, false);
+                    if (engine_send_nas_uplink(ctx, nas_buf, nas_len,
+                                               false) >= 0 && integrity_ok)
+                        engine_reg_accept_taken(ctx, event);
                 }
             }
         }
@@ -1995,6 +2087,7 @@ static void engine_process_nas_event(struct ue_context *ctx,
                 ctx->nas_sec.ul_count.sqn = 0;
             }
             ctx->nas_sec.active = true;
+            ctx->nas_sec_gen++;
         }
         /* The command passed its integrity check: the first verified
          * downlink on this connection, if no other came before. */

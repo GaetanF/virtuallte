@@ -471,8 +471,15 @@ static int decode_mm_message(const uint8_t *pdu, size_t len,
          * REGISTRATION COMPLETE and (b) replay it as the mobile identity in
          * later registrations.
          */
-        if (len >= 5 && (size_t)4 + pdu[3] <= len)
+        if (len >= 5 && (size_t)4 + pdu[3] <= len) {
+            if (pdu[3] >= 1) {
+                event->has_reg_result = true;
+                event->reg_result = pdu[4];
+            }
             walk_registration_accept(pdu, len, (size_t)4 + pdu[3], event);
+        }
+        event->mm_plain = pdu;
+        event->mm_plain_len = len;
         return 0;
 
     case NAS_MSG_REGISTRATION_REJECT:

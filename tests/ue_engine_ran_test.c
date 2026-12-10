@@ -7560,6 +7560,438 @@ static void test_stray_accept_other_guti_status98(void)
 }
 
 /*
+ * The rig's Registration Accept (rig_register_algs, table 8.2.7.1.1):
+ * 5GS registration result 01 01 (§9.11.3.6, LV: 3GPP access), 5G-GUTI
+ * 77 00 0b f2 02 f8 10 01 00 40 00 00 00 01 (§9.11.3.4, TLV-E).
+ */
+static const uint8_t rig_accept_plain[] = {
+    0x7e, 0x00, 0x42, 0x01, 0x01, 0x77, 0x00, 0x0b, 0xf2,
+    0x02, 0xf8, 0x10, 0x01, 0x00, 0x40, 0x00, 0x00, 0x00, 0x01
+};
+
+/* What applying an Accept would move, kept to check it did not move. */
+struct accept_effects {
+    uint8_t guti[sizeof(((struct ue_context *)0)->guti)];
+    size_t guti_len;
+    bool tai_valid;
+    uint8_t tai_len;
+    uint8_t tai[sizeof(((struct ue_context *)0)->tai_list)];
+    uint64_t t3512_value_ms;
+    bool t3540_running;
+    uint64_t t3540_expires_ms;
+    enum ue_mm_state state;
+    enum ue_mm_procedure procedure;
+    uint8_t attempt_counter;
+    uint32_t registration_attempt_id;
+    uint32_t host_gen;
+};
+
+static void accept_effects_take(struct engine_rig *r, struct accept_effects *e)
+{
+    memset(e, 0, sizeof(*e));
+    memcpy(e->guti, r->e.ctx.guti, sizeof(e->guti));
+    e->guti_len = r->e.ctx.guti_len;
+    e->tai_valid = r->e.ctx.tai_list_valid;
+    e->tai_len = (uint8_t)r->e.ctx.tai_list_len;
+    memcpy(e->tai, r->e.ctx.tai_list, sizeof(e->tai));
+    e->t3512_value_ms = r->e.ctx.mm.timers.t3512_value_ms;
+    e->t3540_running = ue_nas_timer_running(&r->e.ctx.mm.timers.t3540);
+    e->t3540_expires_ms = r->e.ctx.mm.timers.t3540.expires_ms;
+    e->state = r->e.ctx.mm.state;
+    e->procedure = r->e.ctx.mm.procedure;
+    e->attempt_counter = r->e.ctx.mm.attempt_counter;
+    e->registration_attempt_id = r->e.ctx.mm.registration_attempt_id;
+    e->host_gen = ue_engine_snapshot(&r->e)->host_session_gen;
+}
+
+static void accept_effects_unchanged(struct engine_rig *r,
+                                     const struct accept_effects *was)
+{
+    struct accept_effects now;
+
+    accept_effects_take(r, &now);
+    assert(now.guti_len == was->guti_len &&
+           memcmp(now.guti, was->guti, sizeof(now.guti)) == 0);
+    assert(now.tai_valid == was->tai_valid && now.tai_len == was->tai_len &&
+           memcmp(now.tai, was->tai, sizeof(now.tai)) == 0);
+    assert(now.t3512_value_ms == was->t3512_value_ms);
+    assert(now.t3540_running == was->t3540_running);
+    assert(!now.t3540_running || now.t3540_expires_ms == was->t3540_expires_ms);
+    assert(now.state == was->state && now.procedure == was->procedure);
+    assert(now.attempt_counter == was->attempt_counter);
+    assert(now.registration_attempt_id == was->registration_attempt_id);
+    assert(now.host_gen == was->host_gen);
+}
+
+/* The rig's Accept again, protected at the next DL COUNT: the AMF's
+ * retransmission (§4.4.3.1, 24501.txt:1042: "After each new or
+ * retransmitted outbound SECURITY PROTECTED 5GS NAS MESSAGE message, the
+ * sender shall increase the NAS COUNT number by one"). */
+static void send_rig_accept_again(struct engine_rig *r, struct rig_sec *s)
+{
+    send_protected_settle(r, s, rig_accept_plain, sizeof(rig_accept_plain));
+}
+
+/*
+ * An update accepted with a 5G-GUTI, a TAI list, T3512 and a PDU session
+ * status reporting every PSI inactive; the host's session comes up after
+ * it. The AMF retransmits that Accept twice (T3550, §5.5.1.3.8 c,
+ * 24501.txt:9268), each at a new DL COUNT: each gets the Registration
+ * Complete again and nothing else (8254). The stale PDU session status
+ * would drop the session: it stays, and nothing the Accept sets moves.
+ */
+static void test_accept_retransmission_resends_complete_once_each(void)
+{
+    static struct engine_rig r;
+    static uint8_t guti[11] = { 0xf2, 0x02, 0xf8, 0x10, 0x01, 0x00, 0x40,
+                                0x00, 0x00, 0x00, 0x02 };
+    /* TAI list (§9.11.3.9): type 00, one element, PLMN 208/01, TAC 3. */
+    static const uint8_t tai[] = { 0x00, 0x02, 0xf8, 0x10, 0x00, 0x00, 0x03 };
+    struct rig_sec s;
+    struct nb_accept a;
+    struct accept_effects was;
+    uint8_t b[96], plain[64];
+    int n, before;
+
+    rig_init(&r, "208010123456789");
+    assert(rig_register(&r, &s));
+    before = r.ul_nas;
+    assert(ue_engine_request_mobility_update(&r.e) == 0);
+    (void)rig_settle(&r);
+    assert(rig_wait_ul(&r, before, 3000));
+    memset(&a, 0, sizeof(a));
+    a.guti = guti;
+    a.guti_len = sizeof(guti);
+    a.has_tai_list = true;
+    memcpy(a.tai_list, tai, sizeof(tai));
+    a.tai_list_len = sizeof(tai);
+    a.has_pdu_status = true;
+    a.pdu_status = 0x0000;
+    a.has_t3512 = true;
+    a.t3512_gprs3 = 0x21;       /* §9.11.2.5: unit 001 (1 hour), value 1 */
+    n = nb_registration_accept(b, sizeof(b), &a);
+    assert(n > 0);
+    before = r.ul_nas;
+    send_protected_settle(&r, &s, b, (size_t)n);
+    assert(rig_wait_ul(&r, before, 3000));
+    assert(ul_is(plain, rig_unprotect_ul(&r, &s, plain, sizeof(plain)), 0x43));
+    assert(r.e.ctx.mm.procedure == UE_MM_PROC_IDLE);
+    assert(r.e.ctx.tai_list_valid && r.e.ctx.tai_list_len == sizeof(tai));
+
+    (void)rig_host_session_establish(&r, &s);
+    accept_effects_take(&r, &was);
+    for (int i = 0; i < 2; i++) {
+        before = r.ul_nas;
+        send_protected_settle(&r, &s, b, (size_t)n);
+        assert_complete_only(&r, &s, before);
+        accept_effects_unchanged(&r, &was);
+        assert(r.e.ctx.up.has_session && r.e.ctx.sm.state == UE_SM_ACTIVE);
+    }
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  two retransmissions of an Accept: one Complete each, nothing "
+           "applied twice ok\n");
+}
+
+/*
+ * The Accept's protected octets again, its DL COUNT unchanged: a replay,
+ * not a retransmission (§4.4.3.2, 24501.txt:1054: "a given NAS COUNT value
+ * shall be accepted at most one time"). It is discarded: nothing answers
+ * it, neither a Complete nor a 5GMM STATUS.
+ */
+static void test_accept_replayed_bytes_ignored(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    struct accept_effects was;
+    uint64_t events_before;
+    int before;
+
+    rig_init(&r, "208010123456789");
+    assert(rig_register(&r, &s));
+    accept_effects_take(&r, &was);
+    before = r.ul_nas;
+    pthread_mutex_lock(&r.ev_lock);
+    events_before = r.events;
+    pthread_mutex_unlock(&r.ev_lock);
+    rig_replay_last_dl(&r, &s);
+    rig_wait_dl_wake(&r, events_before);
+    (void)rig_settle(&r);
+    (void)rig_pump(&r, 500, NULL);
+    printf("  replayed Accept: uplinks %d -> %d\n", before, r.ul_nas);
+    assert(r.ul_nas == before);
+    accept_effects_unchanged(&r, &was);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  a replayed Accept is discarded, unanswered ok\n");
+}
+
+/*
+ * The N1 signalling connection on which the Accept was taken is released
+ * (RRCRelease). The AMF retransmits an Accept only while T3550 runs, and a
+ * lower layer failure ends its procedure without a resend (§5.5.1.2.8 a,
+ * 24501.txt:7799; §5.5.1.3.8 a, 9211). The same Accept after the release,
+ * at a fresh COUNT, retransmits nothing the UE took: §7.4 (14296), 5GMM
+ * STATUS #98, no Complete.
+ */
+static void test_accept_same_guti_after_n1_release_gets_status98(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    struct accept_effects was;
+    int before;
+
+    rig_init(&r, "208010123456789");
+    assert(rig_register(&r, &s));
+    rig_send_rrc_release(&r);
+    assert(rig_pump(&r, 2000, rrc_idle));
+    assert(!r.e.ctx.n1_connected);
+    accept_effects_take(&r, &was);
+    before = r.ul_nas;
+    send_rig_accept_again(&r, &s);
+    assert_status98(&r, &s, before);
+    accept_effects_unchanged(&r, &was);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  the same Accept after the N1 release is answered #98 ok\n");
+}
+
+/*
+ * A generic UE configuration update procedure completes after the Accept
+ * (Configuration Update Command with ACK, §5.4.4, its Complete returned).
+ * The registration is no longer the last 5GMM procedure of the connection:
+ * the Accept again is not compatible with the protocol state (§7.4,
+ * 24501.txt:14296), 5GMM STATUS #98.
+ */
+static void test_accept_same_guti_after_other_procedure_gets_status98(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    struct accept_effects was;
+    int before;
+
+    rig_init(&r, "208010123456789");
+    assert(rig_register(&r, &s));
+    red_command_answered(&r, &s, true, false);
+    accept_effects_take(&r, &was);
+    before = r.ul_nas;
+    send_rig_accept_again(&r, &s);
+    assert_status98(&r, &s, before);
+    accept_effects_unchanged(&r, &was);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  the same Accept after a configuration update is answered #98 "
+           "ok\n");
+}
+
+/*
+ * The AMF retransmits "the REGISTRATION ACCEPT message" (24501.txt:7807):
+ * the one the UE took. An Accept with the same 5G-GUTI but another 5GS
+ * registration result (octet 5 09: SMS allowed, bit 4, over 001 "3GPP
+ * access", figure 9.11.3.6.1, 26479-26480, table 26516-26532) is not that
+ * message: 5GMM STATUS #98.
+ */
+static void test_accept_same_guti_different_result_gets_status98(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    struct accept_effects was;
+    uint8_t other[sizeof(rig_accept_plain)];
+    int before;
+
+    memcpy(other, rig_accept_plain, sizeof(other));
+    other[4] = 0x09;
+    rig_init(&r, "208010123456789");
+    assert(rig_register(&r, &s));
+    accept_effects_take(&r, &was);
+    before = r.ul_nas;
+    send_protected_settle(&r, &s, other, sizeof(other));
+    assert_status98(&r, &s, before);
+    accept_effects_unchanged(&r, &was);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  the same 5G-GUTI with another registration result is "
+           "answered #98 ok\n");
+}
+
+/*
+ * The Accept again, not integrity protected, after secure exchange: the
+ * UE "shall not process any NAS signalling messages unless they have been
+ * successfully integrity checked" (§4.4.4.2, 24501.txt:1111). Discarded:
+ * no Complete, no 5GMM STATUS.
+ */
+static void test_accept_plain_same_guti_not_acknowledged(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    struct accept_effects was;
+    uint64_t events_before;
+    int before;
+
+    rig_init(&r, "208010123456789");
+    assert(rig_register(&r, &s));
+    accept_effects_take(&r, &was);
+    before = r.ul_nas;
+    pthread_mutex_lock(&r.ev_lock);
+    events_before = r.events;
+    pthread_mutex_unlock(&r.ev_lock);
+    rig_send_dl_nas(&r, rig_accept_plain, sizeof(rig_accept_plain));
+    rig_wait_dl_wake(&r, events_before);
+    (void)rig_settle(&r);
+    (void)rig_pump(&r, 500, NULL);
+    printf("  plain Accept: uplinks %d -> %d\n", before, r.ul_nas);
+    assert(r.ul_nas == before);
+    accept_effects_unchanged(&r, &was);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  a plain Accept after secure exchange is discarded ok\n");
+}
+
+/*
+ * T3550 brings at most four retransmissions: "This retransmission is
+ * repeated four times, i.e. on the fifth expiry of timer T3550, the
+ * registration procedure [...] shall be aborted" (§5.5.1.2.8 c,
+ * 24501.txt:7808; §5.5.1.3.8 c, 9268). Four get the Complete again; a
+ * fifth is no retransmission: 5GMM STATUS #98.
+ */
+static void test_accept_retransmissions_beyond_t3550_limit_get_status98(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    struct accept_effects was;
+    int before;
+
+    rig_init(&r, "208010123456789");
+    assert(rig_register(&r, &s));
+    accept_effects_take(&r, &was);
+    for (int i = 0; i < 4; i++) {
+        before = r.ul_nas;
+        send_rig_accept_again(&r, &s);
+        assert_complete_only(&r, &s, before);
+    }
+    before = r.ul_nas;
+    send_rig_accept_again(&r, &s);
+    assert_status98(&r, &s, before);
+    accept_effects_unchanged(&r, &was);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  four retransmissions acknowledged, a fifth answered #98 ok\n");
+}
+
+/*
+ * An update accepted with no 5G-GUTI (nor any IE that asks for a
+ * Complete): no REGISTRATION COMPLETE leaves (8254), the AMF runs no T3550
+ * for it and retransmits nothing. A later Accept carrying the stored
+ * 5G-GUTI retransmits no Accept the UE took: 5GMM STATUS #98.
+ */
+static void test_accept_without_guti_no_complete_then_retx_status98(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    struct accept_effects was;
+    uint8_t b[16];
+    struct nb_accept a;
+    int n, before;
+
+    rig_init(&r, "208010123456789");
+    assert(rig_register(&r, &s));
+    before = r.ul_nas;
+    assert(ue_engine_request_mobility_update(&r.e) == 0);
+    (void)rig_settle(&r);
+    assert(rig_wait_ul(&r, before, 3000));
+    memset(&a, 0, sizeof(a));
+    n = nb_registration_accept(b, sizeof(b), &a);
+    assert(n > 0);
+    before = r.ul_nas;
+    send_protected_settle(&r, &s, b, (size_t)n);
+    (void)rig_pump(&r, 500, NULL);
+    assert(r.ul_nas == before);                 /* no Complete */
+    assert(r.e.ctx.mm.procedure == UE_MM_PROC_IDLE);
+    assert(r.e.ctx.mm.state == UE_MM_REGISTERED_HOME);
+
+    accept_effects_take(&r, &was);
+    send_rig_accept_again(&r, &s);
+    assert_status98(&r, &s, before);
+    accept_effects_unchanged(&r, &was);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  an Accept that needed no Complete is not retransmitted: #98 "
+           "ok\n");
+}
+
+/*
+ * A new 5G NAS security context is taken into use after the Accept: the
+ * network authenticates the UE again (Authentication Request, protected
+ * under the current context, §5.4.1.3) and a Security Mode Command takes
+ * the new one into use (§5.4.2, SHT 3, its DL COUNT 0). The Accept that
+ * was taken was received under the old one; the same Accept under the new
+ * context is no retransmission of it: 5GMM STATUS #98.
+ */
+static void test_accept_same_guti_after_new_security_context_gets_status98(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s, s2;
+    struct accept_effects was;
+    uint8_t nas[128], plain[128];
+    unsigned run;
+    uint8_t ngksi;
+    int n, before;
+
+    rig_init(&r, "208010123456789");
+    assert(rig_register(&r, &s));
+
+    memset(&s2, 0, sizeof(s2));
+    run = r.auth_runs++;
+    ngksi = (uint8_t)(run % 7);
+    n = nas_rig_auth_request(r.e.ctx.cfg.sim.imsi, run, ngksi, &s2.keys, nas,
+                             sizeof(nas));
+    assert(n > 0);
+    before = r.ul_nas;
+    rig_send_protected_dl(&r, &s, NAS_RIG_SHT_INT_CIPH, nas, (size_t)n);
+    /* The Authentication Response (§8.2.2.1) leaves; its protection is
+     * not what this test looks at. */
+    assert(rig_wait_ul(&r, before, 3000));
+    {
+        /* Security Mode Command (table 8.2.25.1.1), as rig_establish_security
+         * builds it: NEA2/NIA2, the new ngKSI, replayed UE security
+         * capabilities 02 a0 a0 (§9.11.3.54). */
+        uint8_t smc[] = { 0x7e, 0x00, 0x5d, (uint8_t)((UE_NEA2 << 4) | UE_NIA2),
+                          ngksi, 0x02, 0xa0, 0xa0 };
+
+        assert(nas_rig_select_algs(&s2.keys, UE_NIA2, UE_NEA2) == 0);
+        s2.nia = UE_NIA2;
+        s2.nea = UE_NEA2;
+        before = r.ul_nas;
+        rig_send_protected_dl(&r, &s2, NAS_RIG_SHT_INT_NEW_CTX, smc,
+                              sizeof(smc));
+    }
+    assert(rig_wait_ul(&r, before, 3000));
+    n = rig_unprotect_ul(&r, &s2, plain, sizeof(plain));
+    assert(n >= 3 && plain[0] == 0x7e && plain[2] == 0x5e);
+    s2.active = true;
+    assert(r.e.ctx.nas_sec.ngksi == ngksi);
+
+    accept_effects_take(&r, &was);
+    before = r.ul_nas;
+    send_rig_accept_again(&r, &s2);
+    assert_status98(&r, &s2, before);
+    accept_effects_unchanged(&r, &was);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  the same Accept under a new security context is answered #98 "
+           "ok\n");
+}
+
+/*
  * The de-registration under way (5GMM-DEREGISTERED-INITIATED): an Accept
  * with a new 5G-GUTI answers nothing. The stored 5G-GUTI stays, no
  * Registration Complete leaves, the de-registration runs on under T3521.
@@ -7978,6 +8410,15 @@ int main(void)
     test_duplicate_update_accept_acknowledged_again();
     test_duplicate_initial_accept_acknowledged_again();
     test_stray_accept_other_guti_status98();
+    test_accept_retransmission_resends_complete_once_each();
+    test_accept_replayed_bytes_ignored();
+    test_accept_same_guti_after_n1_release_gets_status98();
+    test_accept_same_guti_after_other_procedure_gets_status98();
+    test_accept_same_guti_different_result_gets_status98();
+    test_accept_plain_same_guti_not_acknowledged();
+    test_accept_retransmissions_beyond_t3550_limit_get_status98();
+    test_accept_without_guti_no_complete_then_retx_status98();
+    test_accept_same_guti_after_new_security_context_gets_status98();
     test_accept_during_deregistration_not_processed();
     test_accept_pdu_status_spares_establishing_host();
     test_accept_pdu_status_drops_releasing_host();
