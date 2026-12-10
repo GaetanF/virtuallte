@@ -338,7 +338,7 @@ int ue_rrc_encode_setup_request(uint8_t *buf, size_t buf_len,
  *
  * UL-DCCH-Message:
  *   1 bit: 0 (c1)
- *   4 bits: 0100 (index 4 = rrcSetupComplete)
+ *   4 bits: 0010 (index 2 = rrcSetupComplete)
  *   RRCSetupComplete:
  *     2 bits: rrc-TransactionIdentifier (0..3)
  *     1 bit: criticalExtensions (0 = rrcSetupComplete)

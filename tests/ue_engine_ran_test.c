@@ -2355,6 +2355,9 @@ static void run_cause9_on_update(bool release)
         assert(rig_pump(&r, 3000, setups_reached));
         assert(rig_now(&r) < t3540);
     } else {
+        /* Not before the timer: up to a second before it, no setup. */
+        assert(!rig_run_until(&r, t3540 - rig_now(&r) - 1000, 100,
+                              setups_reached));
         /* T3540's expiry on virtual time; the RRC setup that follows is a
          * real-time round trip over the loopback, which rig_run_until
          * does not wait for: rig_pump does. */
@@ -4387,6 +4390,9 @@ static void test_nw_dereg_reregistration_t3540_expiry(void)
     dereg_and_accept(&r, &s, true, -1);
     t3540 = r.e.ctx.mm.timers.t3540.expires_ms;
     setups_wanted = r.setup_completes + 1;
+    /* Not before the timer: up to a second before it, no setup. */
+    assert(!rig_run_until(&r, t3540 - rig_now(&r) - 1000, 100,
+                          setups_reached));
     /* T3540's expiry on virtual time, then the RRC setup's real-time
      * round trip with rig_pump (rig_run_until does not wait for it). */
     (void)rig_run_until(&r, t3540 - rig_now(&r) + 100, 100, NULL);
@@ -6545,6 +6551,11 @@ static void test_red_only_t3540_expiry_releases_and_updates(void)
     assert(r.setup_requests == setups);
 
     setups_wanted = r.setup_completes + 1;
+    /* Not before the timer: up to a second before it, no setup. */
+    assert(!rig_run_until(&r, t3540 - rig_now(&r) - 1000, 100,
+                          setups_reached));
+    /* T3540's expiry on virtual time, then the RRC setup's real-time
+     * round trip with rig_pump (rig_run_until does not wait for it). */
     (void)rig_run_until(&r, t3540 - rig_now(&r) + 100, 100, NULL);
     assert(rig_now(&r) >= t3540);
     assert(rig_pump(&r, 5000, setups_reached));
