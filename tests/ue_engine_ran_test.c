@@ -11528,6 +11528,131 @@ static void sib1_send(struct engine_rig *r, uint32_t tac)
     (void)rig_pump(r, 300, NULL);
 }
 
+/*
+ * Trigger m (§5.5.1.3.2 m, §6.4.3.5 a): the release wait of the host's
+ * session ends with a local release, and the update that follows, protected
+ * on the connection, is a mobility update (type 2) whose PDU session status
+ * is the one source the other updates use: the host's PSI is gone from it,
+ * the internal IMS session's stays.
+ */
+static uint8_t trig_m_release(struct engine_rig *r, struct rig_sec *s,
+                              uint8_t *host, int *before_update)
+{
+    uint8_t plain[256], acc[64], psi, pti, ims;
+    uint64_t left;
+    int before, n;
+
+    /* A TAI list holding TAC 1, and a SIB1 of that area: the serving TAI
+     * is in the list. */
+    rig_init(r, "208010123456789");
+    assert(rig_register_accept(r, s, UE_NIA2, UE_NEA2, accept_guti_tai,
+                               sizeof(accept_guti_tai)));
+    (void)rig_host_session_establish(r, s);
+    before = r->ul_nas;
+    assert(ue_engine_request_ims_pdu(&r->e) == 0);
+    (void)rig_settle(r);
+    assert(rig_wait_ul(r, before, 3000));
+    n = rig_unprotect_ul(r, s, plain, sizeof(plain));
+    assert(n > 0 && ul_sm_type(plain, n, &psi, &pti) == SM_MT_EST_REQUEST);
+    ims = r->e.ctx.ims_psi;
+    n = build_pdu_accept(acc, sizeof(acc), psi, pti);
+    assert(n > 0);
+    send_sm_settle(r, s, psi, acc, (size_t)n);
+    assert(r->e.ctx.ims_pdu_active);
+    sib1_send(r, 1);
+    *host = r->e.ctx.up.host_psi;
+    before = r->ul_nas;
+    assert(ue_engine_request_disconnect(&r->e) == 0);
+    rig_tick(r);
+    assert(rig_wait_ul(r, before, 3000));
+    n = rig_unprotect_ul(r, s, plain, sizeof(plain));
+    assert(n > 0 && ul_sm_type(plain, n, &psi, &pti) == SM_MT_REL_REQUEST);
+    *before_update = r->ul_nas;
+    left = r->e.ctx.sm.next_step_deadline_ms - rig_now(r);
+    (void)rig_run_until(r, left - 1000, 100, sm_inactive);
+    assert(r->e.ctx.sm.state == UE_SM_RELEASING);
+    assert(rig_run_until(r, 1200, 100, sm_inactive));
+    return ims;
+}
+
+static void test_trigger_m_update_carries_pdu_status(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint8_t plain[256], host, ims;
+    int before, n, status;
+    uint32_t gen1;
+
+    ims = trig_m_release(&r, &s, &host, &before);
+    gen1 = ue_engine_snapshot(&r.e)->host_session_gen;
+    assert(ue_engine_snapshot(&r.e)->host_release_reason == UE_DROP_LOCAL_T3582);
+    assert(r.e.ctx.mm.pending_reg_trigger ==
+           UE_MM_REG_TRIGGER_AFTER_LOCAL_PDU_RELEASE);
+    assert(rig_wait_ul(&r, before, 3000));
+    n = rig_unprotect_ul(&r, &s, plain, sizeof(plain));
+    assert(n > 0 && ul_is(plain, n, 0x41));
+    status = reg_request_pdu_status(plain, (size_t)n);
+    printf("  trigger m: type %u pdu_status 0x%04x (host psi %u, ims psi %u)\n",
+           (unsigned)(plain[3] & 7), (unsigned)status, (unsigned)host,
+           (unsigned)ims);
+    assert((plain[3] & 7) == 2);
+    assert(status == (1 << ims));
+    assert(!(status & (1 << host)));
+    /* No second bump: the local release counted once. */
+    assert(ue_engine_snapshot(&r.e)->host_session_gen == gen1);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  trigger m: the update names the sessions left ok\n");
+}
+
+/*
+ * T3510 runs on that update. A silent core: its expiry releases N1 locally
+ * (§5.5.1.3.7 c, 24501.txt:9119) and counts the attempt; the update is not
+ * one of the cases c, g, n, v of §5.5.1.3.2, the TAI is in the list and the
+ * update status is 5U1: it stays 5U1 in NORMAL-SERVICE (24501.txt:9189),
+ * with T3511 holding the next attempt. The local release renews the link
+ * identity.
+ */
+static void test_trigger_m_t3510_releases_n1_and_renews_sti(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint8_t host;
+    uint64_t t3510;
+    uint32_t rrc_gen0;
+    int before;
+
+    (void)trig_m_release(&r, &s, &host, &before);
+    assert(rig_wait_ul(&r, before, 3000));
+    assert(ue_nas_timer_running(&r.e.ctx.mm.timers.t3510));
+    assert(r.e.ctx.mm.pending_reg_trigger ==
+           UE_MM_REG_TRIGGER_AFTER_LOCAL_PDU_RELEASE);
+    assert(r.e.ctx.mm.update_status == UE_5U1_UPDATED);
+    rrc_gen0 = r.e.ctx.rrc_gen;
+    t3510 = r.e.ctx.mm.timers.t3510.expires_ms;
+
+    (void)rig_run_until(&r, t3510 - rig_now(&r) + 1000, 100,
+                        n1_released_attempt1);
+    printf("  trigger m, T3510: rrc_state=%d n1=%d attempt=%u sub=%d "
+           "us=%d rrc_gen %u -> %u\n", (int)r.e.ctx.rrc_state,
+           (int)r.e.ctx.n1_connected, (unsigned)r.e.ctx.mm.attempt_counter,
+           (int)r.e.ctx.mm.substate, (int)r.e.ctx.mm.update_status,
+           (unsigned)rrc_gen0, (unsigned)r.e.ctx.rrc_gen);
+    assert(r.e.ctx.rrc_state == UE_RRC_IDLE && !r.e.ctx.n1_connected);
+    assert(r.e.ctx.mm.attempt_counter == 1);
+    assert(r.e.ctx.rrc_gen != rrc_gen0);
+    assert(r.e.ctx.sti_ack_wait);       /* a new link identity, not yet acknowledged */
+    assert(r.e.ctx.mm.substate == UE_MM_SUB_NORMAL_SERVICE);
+    assert(r.e.ctx.mm.update_status == UE_5U1_UPDATED);
+    assert(ue_nas_timer_running(&r.e.ctx.mm.timers.t3511));
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  trigger m: T3510 releases N1 locally and renews the link "
+           "identity ok\n");
+}
+
 /* The Accept's TAI list holds TAC 1 only. A SIB1 of that area changes
  * nothing; one of another area starts the mobility update (§5.5.1.3.2 a)
  * once, and its repetition (every 10 s) does not abort it. */
@@ -12019,6 +12144,11 @@ static void test_forbidden_ta_refuses_update_and_service_request(void)
            "re-checks the area ok\n");
 }
 
+static bool t3346_stopped(struct engine_rig *r)
+{
+    return !ue_nas_timer_running(&r->e.ctx.mm.timers.t3346);
+}
+
 /*
  * The service request that recovers a lost connection (§5.6.1.1 i) is
  * refused by 5GMM while T3346 runs (§5.6.1.7 c). What justified it (here a
@@ -12041,7 +12171,7 @@ static void test_recover_sr_refused_by_t3346_runs_at_its_expiry(void)
     assert(n > 0 && ul_sm_type(plain, n, &psi, &pti) == SM_MT_REL_REQUEST);
     rls_lose_cell(&r);
     assert(r.e.ctx.ll_failure_while_connected);
-    ue_nas_timer_start(&r.e.ctx.mm.timers.t3346, rig_now(&r), 20000);
+    ue_nas_timer_start(&r.e.ctx.mm.timers.t3346, rig_now(&r), 10000);
 
     r.answer_hb = true;
     assert(rig_pump(&r, 8000, ran_connected));
@@ -12051,8 +12181,12 @@ static void test_recover_sr_refused_by_t3346_runs_at_its_expiry(void)
            r.e.ctx.mm.procedure == UE_MM_PROC_IDLE);
     assert(ue_nas_timer_running(&r.e.ctx.mm.timers.t3346));
 
-    (void)rig_run_until(&r, 20000, 100, NULL);
+    /* T3346 ends before the release wait does (16 s): past that wait the
+     * session is released locally and an update, not this request, is what
+     * the expiry brings. */
+    (void)rig_run_until(&r, 20000, 100, t3346_stopped);
     assert(!ue_nas_timer_running(&r.e.ctx.mm.timers.t3346));
+    assert(r.e.ctx.sm.state == UE_SM_RELEASING);
     setups_wanted = setups + 1;
     assert(rig_pump(&r, 8000, setups_reached));
     assert(r.last_setup_nas[9] == 0x4c);
@@ -12506,6 +12640,8 @@ int main(void)
     test_rlf_with_t3582_running_sr();
     test_back_with_t3511_running_one_update_at_expiry();
     test_back_update_status_covers_host_and_ims();
+    test_trigger_m_update_carries_pdu_status();
+    test_trigger_m_t3510_releases_n1_and_renews_sti();
     test_smc_complete_container_only_when_required();
     test_initial_retry_before_secure_exchange_takes_container_form();
     test_smc_after_aka_reusing_ngksi_takes_new_context();

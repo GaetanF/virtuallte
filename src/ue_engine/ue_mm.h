@@ -202,6 +202,11 @@ struct ue_mm_ctx {
      * the registration update (§5.5.1.3.2 c) starts once the N1 signalling
      * connection is released (§5.4.4.3). */
     bool config_update_registration_pending;
+    /* A registration update to carry the PDU session status after a local
+     * release (§5.5.1.3.2 m) could not start yet: a registration request
+     * already out was built before the release, or something refuses a
+     * registration. It starts once nothing stands in its way. */
+    bool update_after_local_release_owed;
     /* T3540 was started for such a Command (§5.3.1.3 e): the user plane
      * being set up stops it. */
     bool t3540_for_config_update;
@@ -289,6 +294,9 @@ bool ue_mm_request_periodic_update(struct ue_mm_ctx *mm);
 /* The mobility registration update of §5.5.1.3.2 f: "RRC Connection
  * failure" and no signalling pending (trigger LL_FAILURE). */
 bool ue_mm_request_ll_failure_update(struct ue_mm_ctx *mm);
+/* The registration update of §5.5.1.3.2 m, after the local release of
+ * §6.4.3.5 a and §6.4.3.5 d. */
+unsigned ue_mm_request_update_after_local_release(struct ue_mm_ctx *mm);
 /* The current TAI changed (§5.5.1.3.7 f): an update not completed yet is
  * aborted and re-initiated at once as a mobility update, with 5U2. False
  * when 5GMM refused to start it. */

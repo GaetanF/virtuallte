@@ -342,6 +342,8 @@ static uint8_t engine_reg_ngksi(const struct ue_context *ctx)
 
 static bool engine_signalling_pending(const struct ue_context *ctx);
 
+static uint16_t engine_pdu_session_status(const struct ue_context *ctx);
+
 /*
  * The Registration Request every path sends. Its mobile identity is the
  * stored 5G-GUTI when there is one, else the SUCI of the home PLMN: the
@@ -362,6 +364,12 @@ static int engine_encode_registration_request(const struct ue_context *ctx,
             .follow_on = engine_signalling_pending(ctx),
         };
 
+        /* An update names the PDU sessions not inactive (§5.5.1.3.2); after
+         * a local release (m) the IE is what the update is for. */
+        if (o.reg_type != 1) {
+            o.has_pdu_status = true;
+            o.pdu_status = engine_pdu_session_status(ctx);
+        }
         return ue_nas_encode_registration_request_ex(
             buf, cap,
             ctx->cfg.sim.imsi,
@@ -3762,10 +3770,19 @@ static int engine_real_tick(struct ue_context *ctx, uint64_t now_ms)
          * release wait's expiry, a local release. */
         if (ue_sm_tick(&ctx->sm, now_ms, mm_registered,
                        ctx->nas_sec.active,
-                       engine_n1_signalling_held(ctx)) & UE_SM_RES_DROPPED)
+                       engine_n1_signalling_held(ctx)) & UE_SM_RES_DROPPED) {
             engine_drop_session(ctx, UE_SESS_INTERNET,
                                 mm_registered ? UE_DROP_LOCAL_T3582 :
                                 UE_DROP_MM_CAUSE, 0);
+            /* The release wait's end is a local release of the PDU session
+             * (§6.4.3.5 a): the network is told by a registration update
+             * (§5.5.1.3.2 m). Only that wait ends a session of a registered
+             * UE on its own. */
+            if (mm_registered)
+                engine_apply_mm_actions(
+                    ctx, ue_mm_request_update_after_local_release(&ctx->mm),
+                    now_ms);
+        }
         if (ctx->mm_registered_seen && !mm_registered) {
             engine_drop_session(ctx, UE_SESS_IMS, UE_DROP_MM_CAUSE, 0);
             ctx->nas_hold.len = 0;

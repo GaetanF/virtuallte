@@ -5427,6 +5427,50 @@ static void test_ll_failure_update_is_a_mobility_update(void)
            "trigger ok\n");
 }
 
+/* Trigger m: a mobility update of its own trigger (§5.5.1.3.2 m). Out of the
+ * gates of every update it stays owed, and it never starts beside a
+ * Registration Request that is out. */
+static void test_trigger_m_sets_pending_update(void)
+{
+    struct ue_mm_ctx mm;
+    unsigned acts;
+
+    mm_sr_ready(&mm);
+    acts = ue_mm_request_update_after_local_release(&mm);
+    assert(acts & UE_MM_ACT_START_REGISTRATION);
+    assert(mm.procedure == UE_MM_PROC_REGISTRATION);
+    assert(mm.register_requested);
+    assert(mm.pending_reg_type == UE_MM_REG_MOBILITY_UPDATE);
+    assert(mm.pending_reg_trigger == UE_MM_REG_TRIGGER_AFTER_LOCAL_PDU_RELEASE);
+    assert(!mm.update_after_local_release_owed);
+
+    /* A forbidden tracking area refuses it: owed, nothing started. */
+    mm_sr_ready(&mm);
+    ue_mm_set_ta_forbidden(&mm, true);
+    acts = ue_mm_request_update_after_local_release(&mm);
+    assert(!(acts & UE_MM_ACT_START_REGISTRATION));
+    assert(mm.procedure == UE_MM_PROC_IDLE);
+    assert(mm.update_after_local_release_owed);
+
+    /* A Registration Request out was built before the release: no second
+     * procedure; the update starts once that one is answered. */
+    mm_sr_ready(&mm);
+    assert(ue_mm_request_mobility_update(&mm));
+    ue_mm_transition_to_registering(&mm);
+    ue_mm_on_registration_sent(&mm, 1000);
+    acts = ue_mm_request_update_after_local_release(&mm);
+    assert(acts == UE_MM_ACT_NONE && mm.update_after_local_release_owed);
+    assert(mm.pending_reg_trigger == UE_MM_REG_TRIGGER_MOBILITY_CHANGE);
+    ue_mm_on_registration_accept(&mm);
+    assert(mm.procedure == UE_MM_PROC_IDLE);
+    acts = ue_mm_tick(&mm, 2000, &env_cell);
+    assert(acts & UE_MM_ACT_START_REGISTRATION);
+    assert(!mm.update_after_local_release_owed);
+    assert(mm.pending_reg_trigger == UE_MM_REG_TRIGGER_AFTER_LOCAL_PDU_RELEASE);
+    printf("  trigger m: a pending mobility update, owed when refused or "
+           "when a request is out ok\n");
+}
+
 int main(void)
 {
     printf("ue_mm_test\n");
@@ -5583,6 +5627,7 @@ int main(void)
     test_sr_t3512_follows_the_connection();
     test_cell_found_leaves_only_no_cell_available();
     test_ll_failure_update_is_a_mobility_update();
+    test_trigger_m_sets_pending_update();
     printf("ue_mm_test: all passed\n");
     return 0;
 }
