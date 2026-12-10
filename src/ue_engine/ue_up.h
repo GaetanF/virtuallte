@@ -25,6 +25,7 @@
  */
 
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -66,6 +67,11 @@ struct ue_up_session {
     uint8_t dns1[4];
     uint8_t dns2[4];
     uint32_t mtu;
+
+    /* The network released this session's user-plane resources with the N1
+     * connection (5GMM-IDLE): the session stays, its data path is down until
+     * a service request sets it up again (TS 24.501 §5.3.1.3, §5.6.1). */
+    bool released;
 
     /* QoS (future: populated from SM QoS rules) */
     uint32_t ambr_ul_kbps;       /* aggregate max bitrate uplink   */
@@ -139,7 +145,28 @@ struct ue_up_ctx {
     uint64_t ul_bytes;
     uint64_t dl_bytes;
     uint64_t ul_drops;          /* packets dropped (no transport, etc.) */
+    uint64_t ul_dropped_suspended; /* dropped while the user plane is
+                                    * released in 5GMM-IDLE (each asks for
+                                    * the connection, see ul_pending)      */
     uint64_t dl_drops;          /* packets dropped (no callback, etc.)  */
+
+    /*
+     * The uplink latch: user data was sent while the user plane was released
+     * in 5GMM-IDLE, for the PDU sessions whose bit is set in ul_pending_psis
+     * (bit n = PSI n, the layout of the Uplink data status IE, §9.11.3.57).
+     * Written under lock by the data paths, cleared under lock when those
+     * sessions' user plane resumes or they end; read without it by the
+     * engine, which starts the service request. wake is called, once per
+     * rise of the latch and with no lock held, so that it does.
+     */
+    _Atomic bool ul_pending;
+    _Atomic uint16_t ul_pending_psis;
+    void (*wake)(void *);
+    void *wake_arg;
+
+    /* The host session's SUSPENDED state is the 5GMM-IDLE release, not the
+     * loss of the RAN link: ue_up_tick leaves it when the link is up. */
+    bool idle_suspended;
 };
 
 /*
@@ -240,6 +267,35 @@ int ue_up_tick(struct ue_up_ctx *up, uint64_t now_ms);
  */
 void ue_up_suspend(struct ue_up_ctx *up);
 void ue_up_resume(struct ue_up_ctx *up);
+
+/*
+ * 5GMM-IDLE: the user-plane resources of every established session are
+ * released by the network. The sessions stay (5GSM is untouched); the host
+ * path is SUSPENDED and the data paths drop and latch (ul_pending) what is
+ * sent. Not undone by the RAN link coming up: only by ue_up_resume_psis, a
+ * new binding, or the end of the session.
+ */
+void ue_up_suspend_idle(struct ue_up_ctx *up);
+
+/*
+ * The user-plane resources of the sessions whose bit is set in psis (bit n =
+ * PSI n) are set up again: their data path is open, their part of the
+ * uplink latch is cleared. ue_up_resume is every session.
+ */
+void ue_up_resume_psis(struct ue_up_ctx *up, uint16_t psis);
+
+/*
+ * The engine's wake-up for the latch (state_bridge: the engine worker's).
+ * Called from the data paths' threads, only on the latch's rise, with no
+ * lock of the user plane held; it must be safe from any thread.
+ */
+void ue_up_set_wake(struct ue_up_ctx *up, void (*wake)(void *), void *arg);
+
+/* The latch, and the PDU sessions it holds data for (engine tick). */
+bool ue_up_ul_pending(const struct ue_up_ctx *up);
+uint16_t ue_up_ul_pending_psis(const struct ue_up_ctx *up);
+/* Every established session's bit. */
+uint16_t ue_up_session_psis(const struct ue_up_ctx *up);
 
 /*
  * Cleanup.

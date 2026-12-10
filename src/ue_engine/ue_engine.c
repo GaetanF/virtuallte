@@ -180,6 +180,68 @@ static int engine_send_nas_uplink(struct ue_context *ctx,
     return engine_send_ul_info_transfer(ctx, send_pdu, send_len);
 }
 
+/*
+ * NAS signalling cannot be initiated on the N1 connection now: there is none
+ * (5GMM-IDLE, or an RRC connection that has carried no initial NAS message
+ * yet), the service request that brings it back has not been answered
+ * (§5.6.1.4), or T3540 waits for the release of N1 or for the user plane
+ * (§5.3.1.3 b, f). One predicate for every sender: 5GSM through 5GSM's own
+ * gate (ue_sm_tick), the engine's own messages through the hold below.
+ */
+static bool engine_n1_signalling_held(const struct ue_context *ctx)
+{
+    return ctx->rrc_state != UE_RRC_CONNECTED || !ctx->n1_connected ||
+           ctx->mm.procedure == UE_MM_PROC_SERVICE_REQUEST ||
+           ue_mm_n1_signalling_held(&ctx->mm);
+}
+
+/*
+ * A 5GSM message of the engine's: on the N1 connection when it can carry it,
+ * else held, plain, until it can (engine_flush_nas_hold). The service
+ * request or the end of T3540 is what lets it go: the tick asks for the
+ * first (engine_start_service_request_for_uplink). One message is held: a
+ * second finds the place taken (-EBUSY, counted). psi: the PDU session it
+ * belongs to. Returns 0 when sent or held, -1 when it cannot be sent.
+ */
+static int engine_send_or_hold_nas(struct ue_context *ctx, const uint8_t *nas,
+                                   int len, uint8_t psi)
+{
+    if (len <= 0)
+        return -1;
+    if (!engine_n1_signalling_held(ctx))
+        return engine_send_nas_uplink(ctx, nas, len, false);
+    if ((size_t)len > sizeof(ctx->nas_hold.buf))
+        return -1;
+    if (ctx->nas_hold.len) {
+        ctx->nas_hold_busy++;
+        LOG_WRN(NAS, "5GSM message held already: a second one is refused");
+        return -EBUSY;
+    }
+    memcpy(ctx->nas_hold.buf, nas, (size_t)len);
+    ctx->nas_hold.len = (uint16_t)len;
+    ctx->nas_hold.psi = psi;
+    LOG_DBG(NAS, "5GSM message held: no N1 connection to carry it (psi %u)",
+            (unsigned)psi);
+    return 0;
+}
+
+/* The held message leaves once N1 can carry it: connected, the service
+ * request answered, T3540 gone, and no other 5GMM procedure running. */
+static void engine_flush_nas_hold(struct ue_context *ctx)
+{
+    if (!ctx->nas_hold.len || engine_n1_signalling_held(ctx) ||
+        !ctx->nas_sec.active || ctx->mm.state != UE_MM_REGISTERED_HOME ||
+        ctx->mm.procedure != UE_MM_PROC_IDLE)
+        return;
+    /* Refused at the UL COUNT's wrap: it stays, the tick that follows
+     * releases N1 and the request comes back from 5GMM-IDLE. */
+    if (engine_send_nas_uplink(ctx, ctx->nas_hold.buf, ctx->nas_hold.len,
+                               false) < 0)
+        return;
+    LOG_DBG(NAS, "held 5GSM message sent (psi %u)", (unsigned)ctx->nas_hold.psi);
+    ctx->nas_hold.len = 0;
+}
+
 static int hex_nibble(char c)
 {
     if (c >= '0' && c <= '9')
@@ -295,7 +357,11 @@ static uint16_t engine_pdu_session_status(const struct ue_context *ctx)
 
     if (host_psi)
         psis |= (uint16_t)(1u << host_psi);
-    if ((ctx->ims_pdu_active || ctx->ims_pdu_establishing) &&
+    /* An IMS establishment request still held is not at the network: the
+     * session is not yet one that is "not inactive" there. */
+    if ((ctx->ims_pdu_active ||
+         (ctx->ims_pdu_establishing &&
+          !(ctx->nas_hold.len && ctx->nas_hold.psi == ctx->ims_psi))) &&
         ctx->ims_psi >= 1 && ctx->ims_psi <= 15)
         psis |= (uint16_t)(1u << ctx->ims_psi);
     return psis;
@@ -320,8 +386,12 @@ static bool engine_signalling_pending(const struct ue_context *ctx)
     /* The IMS PDU session wanted, not yet established. */
     if (ctx->ims_pdu_requested && !ctx->ims_pdu_active)
         return true;
-    /* The latch of an uplink signalling or data waiting for N1 joins here. */
-    return false;
+    /* A disconnect of the established session, not started. */
+    if (ctx->sm.disconnect_requested && ctx->sm.state == UE_SM_ACTIVE)
+        return true;
+    /* A 5GSM message held, and uplink data dropped for want of the
+     * connection (the latch). */
+    return ctx->nas_hold.len != 0 || ue_up_ul_pending(&ctx->up);
 }
 
 /*
@@ -469,8 +539,14 @@ static void engine_enter_rrc_idle(struct ue_context *ctx, uint64_t now_ms)
     bool was_n1_connected = ctx->n1_connected;
 
     engine_reset_rrc_tracking(ctx);
-    if (was_n1_connected)
+    if (was_n1_connected) {
         ue_mm_on_idle(&ctx->mm, now_ms);
+        /* 5GMM-IDLE: the network released the user-plane resources of the
+         * PDU sessions, which stay (§5.3.1.3, §5.6.1): their data path is
+         * down until a service request sets it up, and the host sees no
+         * disconnect. */
+        ue_up_suspend_idle(&ctx->up);
+    }
 }
 
 /*
@@ -892,6 +968,9 @@ static void engine_drop_ims_session(struct ue_context *ctx,
 {
     bool established = ctx->ims_pdu_active;
 
+    /* Its establishment request, still held, goes with it. */
+    if (ctx->nas_hold.len && ctx->nas_hold.psi == ctx->ims_psi)
+        ctx->nas_hold.len = 0;
     if (!ctx->ims_pdu_requested && !ctx->ims_pdu_establishing &&
         !ctx->ims_pdu_active)
         return;
@@ -995,6 +1074,7 @@ static void engine_forget_network_context(struct ue_context *ctx,
     engine_reset_rrc_tracking(ctx);
     engine_clear_nas_identity_context(ctx);
     engine_clear_sm_runtime(ctx);
+    ctx->nas_hold.len = 0;
     /* On failure (logged) the previous STI, also entropy-drawn, stays. */
     (void)ue_ran_transport_refresh_sti(&ctx->ran);
 
@@ -2345,18 +2425,22 @@ static void engine_process_nas_event(struct ue_context *ctx,
             break;
         }
         /* §5.3.1.3 f facts. The request left from 5GMM-IDLE, where the
-         * user-plane resources are released: none is set up when the Accept
-         * comes (ctx->up stays ACTIVE with the RAN link, whatever N1 does,
-         * so it cannot tell); what the Accept re-establishes is its PDU
-         * session reactivation result's to say, a PSI whose user plane
-         * failed to come up having its bit at 1 (§9.11.3.42). One set up
-         * later stops T3540 (ue_mm_on_user_plane_set_up). */
-        sa.user_plane_set_up = false;
+         * user-plane resources are released (ue_up_suspend_idle): what the
+         * Accept re-establishes is its PDU session reactivation result's to
+         * say, a PSI whose user plane failed to come up having its bit at 1
+         * (§9.11.3.42), among those the Uplink data status IE asked for. A
+         * request with no such IE sets none up. The sessions it sets up
+         * resume below; the rise of the user plane stops T3525 and T3540
+         * (ue_mm_on_user_plane_set_up, from the tick). */
+        uint16_t resumed = 0;
+
+        sa.user_plane_set_up = ctx->up.state == UE_UP_ACTIVE;
         sa.ul_data_asked = ctx->sr_has_ul_data;
-        sa.reactivated = ctx->sr_has_ul_data &&
-            !(event->has_reactivation_result &&
-              (event->reactivation_result & ctx->sr_ul_data_psis) ==
-                  ctx->sr_ul_data_psis);
+        if (ctx->sr_has_ul_data)
+            resumed = (uint16_t)(ctx->sr_ul_data_psis &
+                                 ~(event->has_reactivation_result ?
+                                   event->reactivation_result : 0));
+        sa.reactivated = resumed != 0;
         LOG_INF(MM, "Service Accept received");
         (void)ue_mm_on_service_accept_ex(&ctx->mm, &sa, now_ms);
         ctx->sr_has_ul_data = false;
@@ -2364,7 +2448,8 @@ static void engine_process_nas_event(struct ue_context *ctx,
         if (event->has_pdu_status)
             engine_reconcile_pdu_status(ctx, event->pdu_status,
                                         UE_DROP_PDU_STATUS);
-        ue_up_resume(&ctx->up);
+        if (resumed)
+            ue_up_resume_psis(&ctx->up, resumed);
         break;
     }
 
@@ -2914,6 +2999,69 @@ static bool engine_start_service_request(struct ue_context *ctx,
 }
 
 /*
+ * What 5GSM has to send that waits for the N1 connection: a session to
+ * establish or release, a request held for a security context, an
+ * establishment request whose T3580 is due again (ue_sm_tick holds all of
+ * those while engine_n1_signalling_held).
+ */
+static bool engine_sm_wants_n1(const struct ue_context *ctx, uint64_t now_ms)
+{
+    const struct ue_sm_ctx *sm = &ctx->sm;
+
+    if (sm->connect_requested && sm->state == UE_SM_INACTIVE)
+        return true;
+    if (sm->disconnect_requested && sm->state == UE_SM_ACTIVE)
+        return true;
+    if (sm->request_unsent)
+        return true;
+    return sm->state == UE_SM_ESTABLISHING &&
+           sm->proc_step == UE_SM_STEP_WAIT_ESTABLISH_RESPONSE &&
+           sm->next_step_deadline_ms != 0 &&
+           now_ms >= sm->next_step_deadline_ms;
+}
+
+/*
+ * The UE in 5GMM-IDLE wants the connection (§5.6.1.1): uplink data was
+ * dropped for want of the user plane (the latch: type "data", the Uplink
+ * data status IE naming those sessions), or a 5GSM message waits for N1 (type
+ * "signalling"). 5GMM decides whether it starts. Level-triggered: a request
+ * 5GMM refuses for a timer (T3346, T3525) leaves what asked for it where it
+ * is, and the timer's expiry, a deadline of the engine, brings the next try
+ * with no event of its own. Nothing is touched, or logged, while the
+ * request cannot start.
+ */
+static void engine_start_service_request_for_uplink(struct ue_context *ctx,
+                                                    uint64_t now_ms)
+{
+    uint16_t psis;
+    bool ims;
+    enum ue_mm_sr_refusal why;
+
+    if (ctx->rrc_state != UE_RRC_IDLE || ctx->n1_connected ||
+        ctx->mm.state != UE_MM_REGISTERED_HOME || !ctx->nas_sec.active)
+        return;
+    psis = (uint16_t)(ue_up_ul_pending_psis(&ctx->up) &
+                      ue_up_session_psis(&ctx->up));
+    if (!psis && !ctx->nas_hold.len && !engine_sm_wants_n1(ctx, now_ms))
+        return;
+    ims = ctx->ims_psi >= 1 && ctx->ims_psi <= 15 &&
+          (psis & (1u << ctx->ims_psi));
+    why = ue_mm_service_request_refusal(&ctx->mm, false, now_ms);
+    if (why == UE_MM_SR_REFUSED_T3525 && ims && !ctx->mm.sr_blocked_t3525) {
+        /* IMS registration signalling blocked by T3525: 5GMM records it,
+         * once. */
+        (void)engine_start_service_request(ctx, now_ms, UE_SR_DATA, false,
+                                           true, psis);
+        return;
+    }
+    if (why != UE_MM_SR_ALLOWED)
+        return;
+    (void)engine_start_service_request(ctx, now_ms,
+                                       psis ? UE_SR_DATA : UE_SR_SIGNALLING,
+                                       false, ims, psis);
+}
+
+/*
  * REAL backend tick: drain NAS PDU queue and process each message.
  */
 static int engine_real_tick(struct ue_context *ctx, uint64_t now_ms)
@@ -3033,12 +3181,14 @@ static int engine_real_tick(struct ue_context *ctx, uint64_t now_ms)
          * release wait's expiry, a local release. */
         if (ue_sm_tick(&ctx->sm, now_ms, mm_registered,
                        ctx->nas_sec.active,
-                       ue_mm_n1_signalling_held(&ctx->mm)) & UE_SM_RES_DROPPED)
+                       engine_n1_signalling_held(ctx)) & UE_SM_RES_DROPPED)
             engine_drop_session(ctx, UE_SESS_INTERNET,
                                 mm_registered ? UE_DROP_LOCAL_T3582 :
                                 UE_DROP_MM_CAUSE, 0);
-        if (ctx->mm_registered_seen && !mm_registered)
+        if (ctx->mm_registered_seen && !mm_registered) {
             engine_drop_session(ctx, UE_SESS_IMS, UE_DROP_MM_CAUSE, 0);
+            ctx->nas_hold.len = 0;
+        }
         ctx->mm_registered_seen = mm_registered;
     }
 
@@ -3262,6 +3412,10 @@ static int engine_real_tick(struct ue_context *ctx, uint64_t now_ms)
         }
     }
 
+    /* 5b-ul. Uplink data or signalling waits for the connection, 5GMM-IDLE:
+     * the service request that brings it back (§5.6.1.1). */
+    engine_start_service_request_for_uplink(ctx, now_ms);
+
     /* No service request runs: what its Uplink data status IE was to ask
      * is over, however it ended (expiry, lower layer failure, a
      * registration that started, the Accept or Reject). */
@@ -3370,6 +3524,9 @@ static int engine_real_tick(struct ue_context *ctx, uint64_t now_ms)
         }
     }
 
+    /* 5b-hold. A 5GSM message held goes out once N1 can carry it. */
+    engine_flush_nas_hold(ctx);
+
     /* 5c. RRC setup timeout: retry after 3 seconds */
     if (ctx->rrc_state == UE_RRC_SETUP_REQUESTED &&
         now_ms - ctx->rrc_setup_request_ms > UE_ENGINE_RRC_SETUP_MS) {
@@ -3457,14 +3614,10 @@ int ue_engine_request_ims_pdu(struct ue_engine *engine)
         return -1;
     ctx = &engine->ctx;
     if (!ctx->radio_on || ctx->mm.state != UE_MM_REGISTERED_HOME ||
-        !ctx->nas_sec.active || ctx->rrc_state != UE_RRC_CONNECTED)
+        !ctx->nas_sec.active)
         return -1;
     if (ctx->ims_pdu_active || ctx->ims_pdu_establishing)
         return 0;
-    if (ue_mm_n1_signalling_held(&ctx->mm)) {
-        LOG_DBG(SM, "IMS PDU Session Establishment waits for T3540");
-        return -1;
-    }
 
     /* Pick a free PDU session id for the internal IMS session: skip the host
      * session and any session already in use, rather than hardcoding psi=2. */
@@ -3497,7 +3650,9 @@ int ue_engine_request_ims_pdu(struct ue_engine *engine)
     if (nas_len <= 0)
         return -1;
 
-    if (engine_send_nas_uplink(ctx, nas, nas_len, false) < 0)
+    /* In 5GMM-IDLE, or while T3540 holds the signalling, the request is
+     * held and leaves with the connection: it is taken, and not asked again. */
+    if (engine_send_or_hold_nas(ctx, nas, nas_len, ctx->ims_psi) < 0)
         return -1;
 
     ctx->ims_pdu_requested = true;
@@ -3548,7 +3703,10 @@ uint64_t ue_engine_next_deadline(const struct ue_engine *engine)
     /* SM: T3580 retransmission, release wait (ue_sm_tick). */
     if (ctx->sm.next_step_deadline_ms != 0 &&
         ((ctx->sm.state == UE_SM_ESTABLISHING &&
-          ctx->sm.proc_step == UE_SM_STEP_WAIT_ESTABLISH_RESPONSE) ||
+          ctx->sm.proc_step == UE_SM_STEP_WAIT_ESTABLISH_RESPONSE &&
+          /* Held with the connection: no retransmission is due, the
+           * connection's return is the event that makes it. */
+          !engine_n1_signalling_held(ctx)) ||
          (ctx->sm.state == UE_SM_RELEASING &&
           ctx->sm.proc_step == UE_SM_STEP_WAIT_RELEASE_COMPLETE)))
         next = min_u64(next, ctx->sm.next_step_deadline_ms);
@@ -3590,6 +3748,8 @@ void ue_engine_progress_mark(const struct ue_engine *engine,
     out->has_session = ctx->up.has_session;
     out->nas_count_wrap_pending = ctx->nas_count_wrap_pending;
     out->nas_sec_active = ctx->nas_sec.active;
+    out->ul_pending = ue_up_ul_pending(&ctx->up);
+    out->nas_held = ctx->nas_hold.len != 0;
     out->ran_serving_epoch = atomic_load(&ctx->ran.serving_epoch);
 }
 

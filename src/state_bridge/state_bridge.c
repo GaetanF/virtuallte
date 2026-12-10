@@ -605,6 +605,10 @@ int state_bridge_init_with_config(struct state_bridge **out_bridge,
                                     bridge_drain_downlink, bridge);
     ue_ran_transport_set_event_cb(&bridge->engine.ctx.ran,
                                   bridge_ran_event_cb, bridge);
+    /* Uplink data dropped while 5GMM-IDLE released the user plane: the data
+     * paths' threads wake the engine, once per rise of the latch, holding no
+     * lock (the engine takes engine_lock, then the user plane's). */
+    ue_up_set_wake(&bridge->engine.ctx.up, bridge_ran_event_cb, bridge);
 
     if (ue_engine_start(&bridge->engine) < 0)
         goto fail;

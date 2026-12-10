@@ -445,6 +445,19 @@ bool ue_mm_answer_awaited(const struct ue_mm_ctx *mm);
  * the loss of the lower layers or the release of N1 (l), a network
  * de-registration and the radio's switch-off abort it, counting nothing.
  */
+/* Why a service request cannot start now, with no change and no log: the
+ * ticks of a caller whose request waits for a timer ask this, not the
+ * request. */
+enum ue_mm_sr_refusal {
+    UE_MM_SR_ALLOWED = 0,
+    UE_MM_SR_REFUSED_STATE,      /* not idle and registered, a procedure runs,
+                                  * or a registration is wanted            */
+    UE_MM_SR_REFUSED_T3346,
+    UE_MM_SR_REFUSED_T3525,
+};
+enum ue_mm_sr_refusal ue_mm_service_request_refusal(const struct ue_mm_ctx *mm,
+                                                    bool paging,
+                                                    uint64_t now_ms);
 unsigned ue_mm_request_service(struct ue_mm_ctx *mm, enum ue_sr_type t,
                                bool paging, uint64_t now_ms);
 unsigned ue_mm_request_service_ex(struct ue_mm_ctx *mm, enum ue_sr_type t,

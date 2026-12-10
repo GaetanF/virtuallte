@@ -984,6 +984,11 @@ static void test_replayed_dl_ignored(void)
     printf("  replayed downlink ignored ok\n");
 }
 
+static bool overflow_second_setup(struct engine_rig *r)
+{
+    return r->setup_requests >= 2;
+}
+
 /*
  * A PDU session establishment request at the UL NAS COUNT's wrap (TS
  * 24.501 §4.4.3.5): the session management uplink goes through the network
@@ -1036,47 +1041,38 @@ static void test_overflow_session_request_not_sent(void)
     assert(!r.e.ctx.nas_sec.active && r.e.ctx.nas_sec.ngksi == 7);
     assert(ue_nas_count_value(&r.e.ctx.nas_sec.ul_count) == UE_NAS_COUNT_MAX);
 
-    /* SM's own request after the wrap: no active 5G NAS security context,
-     * so no 5GSM message leaves at all (24501.txt:1113-1120: the AMF
-     * processes none before secure exchange). The procedure waits under
-     * T3580; no uplink leaves while the context is missing, through every
-     * retransmission, and the engine settles. */
+    /* SM's own request after the wrap: the UE is in 5GMM-IDLE with no
+     * active 5G NAS security context. Nothing of 5GSM leaves from idle, and
+     * a service request needs the context (§5.6.1.2: the ngKSI, the integrity
+     * protection): the request is held, whole, with no procedure started, no
+     * timer running and no uplink, and the engine settles. */
     before = r.ul_nas;
     assert(ue_engine_request_connect(&r.e, "internet") == 0);
     (void)rig_pump(&r, 500, NULL);
     assert(rig_settle(&r));
     printf("  SM request after the wrap: uplinks %d -> %d sm state=%d\n",
            before, r.ul_nas, (int)r.e.ctx.sm.state);
-    assert(r.ul_nas == before);
-    assert(r.e.ctx.sm.state == UE_SM_ESTABLISHING);
+    assert(r.ul_nas == before && r.setup_requests == 1);
+    assert(r.e.ctx.sm.state == UE_SM_INACTIVE && r.e.ctx.sm.connect_requested);
     (void)rig_run_until(&r, 70000, 1000, NULL);
     assert(rig_settle(&r));
     printf("  70 s later: uplinks %d -> %d sm state=%d retx=%u\n", before,
            r.ul_nas, (int)r.e.ctx.sm.state, (unsigned)r.e.ctx.sm.est_retx_count);
-    assert(r.ul_nas == before);
+    assert(r.ul_nas == before && r.setup_requests == 1);
     assert(ue_nas_count_value(&r.e.ctx.nas_sec.ul_count) == UE_NAS_COUNT_MAX);
 
     /* A context becomes active again (here set by the test, as a security
-     * mode control would): the waiting request leaves at once, protected,
-     * at the context's next UL COUNT. UL NAS TRANSPORT (§8.2.10): 7e 00
-     * 67, payload container type 1 (N1 SM information, §9.11.3.40). */
+     * mode control would): the held request asks for the connection, a
+     * service request, and leaves with it, not before. */
     r.e.ctx.nas_sec.active = true;
     r.e.ctx.nas_sec.ngksi = 0;
     r.e.ctx.nas_sec.ul_count.overflow = 0;
     r.e.ctx.nas_sec.ul_count.sqn = (uint8_t)(s.ul_count_seen + 1);
     before = r.ul_nas;
     (void)rig_settle(&r);
-    assert(rig_wait_ul(&r, before, 3000));
-    {
-        uint8_t plain[256];
-        int n = rig_unprotect_ul(&r, &s, plain, sizeof(plain));
-
-        printf("  context active: uplink n=%d sht=0x%02x type=0x%02x\n", n,
-               r.last_ul_nas[1], n >= 3 ? plain[2] : 0);
-        assert(r.last_ul_nas[1] != 0x00);
-        assert(n >= 4 && plain[0] == 0x7e && plain[2] == 0x67 &&
-               (plain[3] & 0x0f) == 0x01);
-    }
+    assert(rig_pump(&r, 3000, overflow_second_setup));
+    assert(r.ul_nas == before);
+    assert(r.e.ctx.mm.procedure == UE_MM_PROC_SERVICE_REQUEST);
     assert(rig_settle(&r));
 
     (void)ue_engine_set_radio(&r.e, false);
@@ -8894,9 +8890,22 @@ static void test_5gsm_request_waits_for_t3540(void)
     (void)rig_pump(&r, 300, NULL);
     (void)rig_settle(&r);
     assert(r.ul_nas == before && r.e.ctx.sm.state == UE_SM_INACTIVE);
+    setups_wanted = r.setup_completes + 1;
     (void)rig_run_until(&r, t3540 - rig_now(&r) + 100, 100, NULL);
     assert(rig_now(&r) >= t3540);
     assert(!ue_nas_timer_running(&r.e.ctx.mm.timers.t3540));
+    /* T3540's expiry released N1: the request brings the connection back
+     * with a service request, and leaves once it is answered. */
+    assert(rig_pump(&r, 5000, setups_reached));
+    assert(r.e.ctx.mm.procedure == UE_MM_PROC_SERVICE_REQUEST);
+    assert(r.e.ctx.sm.state == UE_SM_INACTIVE && r.ul_nas == before);
+    {
+        uint8_t acc[16];
+        int an = nb_service_accept(acc, sizeof(acc), false, 0);
+
+        assert(an > 0);
+        send_protected_settle(&r, &s, acc, (size_t)an);
+    }
     assert(rig_pump(&r, 2000, sm_establishing));
     (void)ue_engine_set_radio(&r.e, false);
     rig_deinit(&r);
@@ -9072,18 +9081,24 @@ static void test_tick_follows_t3540_expiry(void)
     assert(memcmp(&a, &b, sizeof(a)) != 0);
     ue_engine_progress_mark(&r.e, &a);
     assert(ue_engine_tick(&r.e, t) == 0);
-    assert(r.e.ctx.sm.state == UE_SM_ESTABLISHING);
-    printf("  after T3540's expiry the held request starts on the engine's "
-           "own next tick: rrc=%d request_unsent=%d ok\n",
-           (int)r.e.ctx.rrc_state, (int)r.e.ctx.sm.request_unsent);
+    /* N1 is released: the request waits for the connection, which the
+     * engine's own next tick asks for with a service request. */
+    assert(r.e.ctx.sm.state == UE_SM_INACTIVE && r.e.ctx.sm.connect_requested);
+    assert(r.e.ctx.mm.procedure == UE_MM_PROC_SERVICE_REQUEST);
+    assert(r.e.ctx.rrc_state == UE_RRC_SETUP_REQUESTED);
+    printf("  after T3540's expiry the held request asks for the connection "
+           "on the engine's own next tick: rrc=%d procedure=%d ok\n",
+           (int)r.e.ctx.rrc_state, (int)r.e.ctx.mm.procedure);
     (void)ue_engine_set_radio(&r.e, false);
     rig_deinit(&r);
 }
 
 /*
- * The service request procedure (TS 24.501 §5.6.1) on the engine. Until the
- * uplink latch exists the trigger is ue_engine_test_request_service, which
- * asks 5GMM as the latch will (ue_mm_request_service_ex).
+ * The service request procedure (TS 24.501 §5.6.1) on the engine. Its
+ * triggers are the held uplink NAS and the uplink-data latch; the cases
+ * those do not reach (paging, a type or a flag chosen by the test) go
+ * through ue_engine_test_request_service, which asks 5GMM as they do
+ * (ue_mm_request_service_ex).
  */
 
 /* A registered UE (its Accept carries a TAI list, so the 5G-S-TMSI is
@@ -9141,8 +9156,8 @@ static void sr_accept(struct engine_rig *r, struct rig_sec *s, uint8_t psi)
  * and the PDU session status in the NAS message container. T3512 stops with
  * the connection, T3517 starts. The protected Service Accept ends the
  * procedure: T3517 stops, no T3540 for a "signalling" request (§5.3.1.3 f),
- * the Release Request of a disconnect asked for then leaves on the
- * connection. The release of N1 starts T3512 again.
+ * the Release Request of a disconnect asked for while idle, held until
+ * then and the trigger of this request, leaves on the connection. The release of N1 starts T3512 again.
  */
 static void test_sr_from_idle_with_pending_signalling(void)
 {
@@ -9155,7 +9170,19 @@ static void test_sr_from_idle_with_pending_signalling(void)
     int before, n;
 
     psi = sr_idle_ue(&r, &s);
-    sr_start(&r, UE_SR_SIGNALLING, false, false, 0);
+    /* The host's disconnect, asked for while idle, is the signalling that
+     * needs the connection: it is held, and the service request is its
+     * trigger. */
+    before = r.ul_nas;
+    setups_wanted = r.setup_completes + 1;
+    assert(ue_engine_request_disconnect(&r.e) == 0);
+    (void)rig_settle(&r);
+    assert(r.e.ctx.rrc_state == UE_RRC_SETUP_REQUESTED && r.ul_nas == before);
+    assert(rig_pump(&r, 5000, setups_reached));
+    assert(r.e.ctx.n1_connected &&
+           r.e.ctx.mm.procedure == UE_MM_PROC_SERVICE_REQUEST);
+    assert(ue_nas_timer_running(&r.e.ctx.mm.timers.t3517));
+    assert(r.ul_nas == before);          /* the request rides the setup */
     read_last_setup_request(&r, &rq);
     assert(rrc_ul_read_setup_complete(r.last_setup_cpl, r.last_setup_cpl_len,
                                       &cpl) == 0);
@@ -9188,11 +9215,10 @@ static void test_sr_from_idle_with_pending_signalling(void)
     assert(!ue_nas_timer_running(&r.e.ctx.mm.timers.t3517) &&
            !ue_nas_timer_running(&r.e.ctx.mm.timers.t3540));
     assert(r.e.ctx.mm.sr_attempt_counter == 0 && r.e.ctx.n1_connected);
-    assert(r.e.ctx.sm.state == UE_SM_ACTIVE);       /* its PSI is listed */
+    /* Its PSI is listed: the session stays, and the disconnect held until
+     * now starts. */
+    assert(r.e.ctx.sm.state == UE_SM_RELEASING);
 
-    before = r.ul_nas;
-    assert(ue_engine_request_disconnect(&r.e) == 0);
-    (void)rig_settle(&r);
     assert(rig_wait_ul(&r, before, 3000));
     n = rig_unprotect_ul(&r, &s, plain, sizeof(plain));
     assert(n > 0 && ul_sm_type(plain, n, &psi, &pti) == SM_MT_REL_REQUEST);
@@ -9205,6 +9231,275 @@ static void test_sr_from_idle_with_pending_signalling(void)
     rig_deinit(&r);
     printf("  a service request from idle: RRC setup, protected SERVICE "
            "REQUEST, Accept, Release Request ok\n");
+}
+
+/* A wake-up hook that counts, and wakes the rig's engine as the bridge's
+ * does. */
+struct wake_count {
+    struct engine_rig *r;
+    atomic_int n;
+};
+
+static void wake_count_cb(void *arg)
+{
+    struct wake_count *w = arg;
+
+    atomic_fetch_add(&w->n, 1);
+    rig_on_transport_event(w->r);
+}
+
+/* One uplink IP packet of the host (any bytes: the user plane does not
+ * parse it). */
+static int host_ul_packet(struct engine_rig *r)
+{
+    static const uint8_t pkt[20] = { 0x45, 0x00, 0x00, 0x14 };
+
+    return ue_engine_inject_uplink_ip(&r->e, pkt, sizeof(pkt));
+}
+
+/*
+ * 5GMM-IDLE releases the user-plane resources, the PDU sessions stay: the
+ * host's session is ACTIVE for 5GSM, its user plane SUSPENDED, nothing of it
+ * is announced as an end. The data the host sends meanwhile is dropped and
+ * counted, and asks for the connection: the latch is set and the engine woken
+ * once, on its edge, whatever the number of packets; the tick starts the
+ * service request (type "data", establishment cause mo-Data, Uplink data
+ * status for the session, §5.6.1.1, §5.6.1.2). The Accept sets the user plane
+ * up again: no T3540 (§5.3.1.3 f), the data flows.
+ */
+static void test_ul_data_in_idle_triggers_one_sr(void)
+{
+    static struct engine_rig r;
+    static struct wake_count w;
+    struct rig_sec s;
+    struct rrc_ul_setup_request rq;
+    uint32_t host_gen;
+    uint64_t sent;
+    uint8_t psi;
+    int req0;
+
+    psi = sr_idle_ue(&r, &s);
+    req0 = r.setup_requests;
+    assert(r.e.ctx.up.state == UE_UP_SUSPENDED);
+    assert(r.e.ctx.sm.state == UE_SM_ACTIVE && r.e.ctx.up.has_session);
+    host_gen = ue_engine_snapshot(&r.e)->host_session_gen;
+    w.r = &r;
+    ue_up_set_wake(&r.e.ctx.up, wake_count_cb, &w);
+    setups_wanted = r.setup_completes + 1;
+    for (int i = 0; i < 100; i++)
+        assert(host_ul_packet(&r) < 0);
+    assert(r.e.ctx.up.ul_dropped_suspended == 100);
+    assert(atomic_load(&w.n) == 1);
+    assert(ue_up_ul_pending(&r.e.ctx.up));
+    /* The wake-up alone brings the engine to the request. */
+    (void)rig_settle(&r);
+    assert(r.e.ctx.rrc_state == UE_RRC_SETUP_REQUESTED);
+    assert(rig_pump(&r, 5000, setups_reached));
+    assert(r.setup_requests == req0 + 1);
+    read_last_setup_request(&r, &rq);
+    assert(rq.cause == 4);                                 /* mo-Data */
+    assert(r.e.ctx.mm.procedure == UE_MM_PROC_SERVICE_REQUEST &&
+           r.e.ctx.mm.sr_type == UE_SR_DATA);
+    assert(r.e.ctx.sr_has_ul_data && r.e.ctx.sr_ul_data_psis == (1u << psi));
+    assert(atomic_load(&w.n) == 1);
+
+    sr_accept(&r, &s, psi);
+    assert(r.e.ctx.mm.procedure == UE_MM_PROC_IDLE);
+    assert(r.e.ctx.up.state == UE_UP_ACTIVE && !ue_up_ul_pending(&r.e.ctx.up));
+    assert(!ue_nas_timer_running(&r.e.ctx.mm.timers.t3540));
+    assert(ue_engine_snapshot(&r.e)->host_session_gen == host_gen);
+    sent = r.e.ctx.up.ul_packets;
+    assert(host_ul_packet(&r) == 0 && r.e.ctx.up.ul_packets == sent + 1);
+    assert(r.setup_requests == req0 + 1 &&
+           r.e.ctx.up.ul_dropped_suspended == 100);
+    ue_up_set_wake(&r.e.ctx.up, NULL, NULL);
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  100 uplink packets in idle: one wake-up, one service request, "
+           "data resumes ok\n");
+}
+
+/*
+ * A 5GSM message wanted while idle does not leave: the connection is not
+ * there (§5.3.1.3 b waits for the release of N1, §4.4.6 has the first
+ * message of a connection be the initial one). It is held, the service
+ * request brings the connection back, and once its Accept is in the held
+ * message is the next uplink, protected at that point.
+ */
+static void test_nas_held_in_idle_then_sent_after_sr(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint8_t plain[256], psi, pti, host;
+    int before, n, req0;
+
+    host = sr_idle_ue(&r, &s);
+    req0 = r.setup_requests;
+    before = r.ul_nas;
+    assert(ue_engine_request_disconnect(&r.e) == 0);
+    (void)rig_settle(&r);
+    assert(r.ul_nas == before);                  /* nothing left in idle */
+    assert(r.e.ctx.rrc_state == UE_RRC_SETUP_REQUESTED);
+    setups_wanted = r.setup_completes + 1;
+    assert(rig_pump(&r, 5000, setups_reached));
+    assert(rig_pump(&r, 300, NULL));
+    assert(r.ul_nas == before);                  /* not before the Accept */
+    assert(r.e.ctx.sm.state == UE_SM_ACTIVE);
+    sr_accept(&r, &s, host);
+    assert(rig_wait_ul(&r, before, 3000));
+    n = rig_unprotect_ul(&r, &s, plain, sizeof(plain));
+    assert(n > 0 && ul_sm_type(plain, n, &psi, &pti) == SM_MT_REL_REQUEST);
+    assert(psi == host && r.setup_requests == req0 + 1);
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  a disconnect asked for in idle is held, then sent after the "
+           "Service Accept ok\n");
+}
+
+/* An IMS PDU session wanted while idle: the request is taken (0), held, and
+ * leaves after the service request's Accept; the caller is not asked again. */
+static void test_ims_pdu_request_in_idle_uses_sr(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint8_t plain[256], psi, pti, host;
+    int before, n, req0;
+
+    host = sr_idle_ue(&r, &s);
+    req0 = r.setup_requests;
+    before = r.ul_nas;
+    setups_wanted = r.setup_completes + 1;
+    assert(ue_engine_request_ims_pdu(&r.e) == 0);
+    assert(r.e.ctx.ims_pdu_requested);
+    assert(ue_engine_request_ims_pdu(&r.e) == 0);   /* asked again: no second */
+    (void)rig_settle(&r);
+    assert(r.ul_nas == before && r.e.ctx.rrc_state == UE_RRC_SETUP_REQUESTED);
+    assert(rig_pump(&r, 5000, setups_reached));
+    assert(r.e.ctx.mm.procedure == UE_MM_PROC_SERVICE_REQUEST);
+    assert(r.ul_nas == before);
+    sr_accept(&r, &s, host);
+    assert(rig_wait_ul(&r, before, 3000));
+    n = rig_unprotect_ul(&r, &s, plain, sizeof(plain));
+    assert(n > 0 && ul_sm_type(plain, n, &psi, &pti) == SM_MT_EST_REQUEST);
+    assert(psi == r.e.ctx.ims_psi && r.setup_requests == req0 + 1);
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  an IMS PDU session wanted in idle: held, service request, "
+           "establishment request ok\n");
+}
+
+/*
+ * A service request T3346 refuses (§5.6.1.7 c) leaves what asked for it where
+ * it is: the held message stays, the ticks it gets meanwhile change nothing
+ * and arm no timer of their own, and the expiry of T3346, which is a
+ * deadline, brings the request out, with no other event.
+ */
+static void test_held_nas_waits_for_t3346_expiry(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    struct ue_engine_progress a, b;
+    uint64_t t3346;
+    int before, req0;
+
+    (void)sr_idle_ue(&r, &s);
+    req0 = r.setup_requests;
+    before = r.ul_nas;
+    ue_nas_timer_start(&r.e.ctx.mm.timers.t3346, rig_now(&r), 5000);
+    t3346 = r.e.ctx.mm.timers.t3346.expires_ms;
+    assert(ue_engine_request_disconnect(&r.e) == 0);
+    assert(rig_settle(&r));
+    assert(r.e.ctx.rrc_state == UE_RRC_IDLE && r.ul_nas == before);
+    assert(r.setup_requests == req0);
+    ue_engine_progress_mark(&r.e, &a);
+    rig_tick(&r);
+    ue_engine_progress_mark(&r.e, &b);
+    assert(memcmp(&a, &b, sizeof(a)) == 0);           /* an idle tick */
+    assert(ue_engine_next_deadline(&r.e) == t3346);
+    setups_wanted = r.setup_completes + 1;
+    r.clock_skew_ms += t3346 - rig_now(&r) + 1;
+    (void)rig_settle(&r);
+    assert(r.e.ctx.rrc_state == UE_RRC_SETUP_REQUESTED);
+    assert(rig_pump(&r, 5000, setups_reached));
+    assert(r.setup_requests == req0 + 1);
+    assert(r.e.ctx.mm.procedure == UE_MM_PROC_SERVICE_REQUEST);
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  a held message waits for T3346 and goes out on its expiry ok\n");
+}
+
+/*
+ * The internal IMS session is released with the connection too, and its data
+ * (the SIP of the IMS worker) asks for the service request as the host's
+ * does, for its own PSI alone: the Accept sets that session's user plane up
+ * and leaves the host's released.
+ */
+static void test_ims_data_in_idle_resumes_its_session_only(void)
+{
+    static struct engine_rig r;
+    static struct wake_count w;
+    static const uint8_t pkt[20] = { 0x45, 0x00, 0x00, 0x14 };
+    struct rig_sec s;
+    struct rrc_ul_setup_request rq;
+    uint8_t acc[16], host, ims;
+    int an;
+
+    rig_init(&r, "208010123456789");
+    ims = rig_both_sessions_up(&r, &s);
+    host = r.e.ctx.up.host_psi;
+    rig_send_rrc_release(&r);
+    assert(rig_pump(&r, 3000, rrc_idle));
+    assert(r.e.ctx.up.sessions[ims].released &&
+           r.e.ctx.up.sessions[host].released);
+    w.r = &r;
+    ue_up_set_wake(&r.e.ctx.up, wake_count_cb, &w);
+    setups_wanted = r.setup_completes + 1;
+    assert(ue_engine_inject_ims_ip(&r.e, pkt, sizeof(pkt)) < 0);
+    assert(ue_engine_inject_ims_ip(&r.e, pkt, sizeof(pkt)) < 0);
+    assert(r.e.ctx.up.ul_dropped_suspended == 2 && atomic_load(&w.n) == 1);
+    assert(ue_up_ul_pending_psis(&r.e.ctx.up) == (1u << ims));
+    (void)rig_settle(&r);
+    assert(rig_pump(&r, 5000, setups_reached));
+    read_last_setup_request(&r, &rq);
+    assert(rq.cause == 4);                                     /* mo-Data */
+    assert(r.e.ctx.sr_has_ul_data && r.e.ctx.sr_ul_data_psis == (1u << ims));
+    an = nb_service_accept(acc, sizeof(acc), true,
+                           (uint16_t)((1u << host) | (1u << ims)));
+    assert(an > 0);
+    send_protected_settle(&r, &s, acc, (size_t)an);
+    assert(!r.e.ctx.up.sessions[ims].released &&
+           r.e.ctx.up.sessions[host].released);
+    assert(r.e.ctx.up.state == UE_UP_SUSPENDED);
+    assert(!ue_up_ul_pending(&r.e.ctx.up));
+    ue_up_set_wake(&r.e.ctx.up, NULL, NULL);
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  IMS data in idle: its session alone is set up again ok\n");
+}
+
+/* One message is held: a second finds the place taken, is refused and
+ * counted, and the first is not touched. */
+static void test_nas_hold_second_message_refused(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint8_t first[8];
+    uint16_t len;
+
+    (void)sr_idle_ue(&r, &s);
+    assert(ue_engine_request_ims_pdu(&r.e) == 0);
+    len = r.e.ctx.nas_hold.len;
+    assert(len > 0);
+    memcpy(first, r.e.ctx.nas_hold.buf, sizeof(first));
+    r.e.ctx.ims_pdu_establishing = false;
+    r.e.ctx.ims_pdu_requested = false;
+    assert(ue_engine_request_ims_pdu(&r.e) < 0);
+    assert(r.e.ctx.nas_hold_busy == 1 && r.e.ctx.nas_hold.len == len);
+    assert(memcmp(first, r.e.ctx.nas_hold.buf, sizeof(first)) == 0);
+    (void)ue_engine_set_radio(&r.e, false);
+    assert(r.e.ctx.nas_hold.len == 0);
+    rig_deinit(&r);
+    printf("  a second held message is refused and counted ok\n");
 }
 
 /*
@@ -9850,6 +10145,12 @@ int main(void)
     test_t3540_after_accept_stopped_by_user_plane();
     test_tick_follows_t3540_expiry();
     test_sr_from_idle_with_pending_signalling();
+    test_ul_data_in_idle_triggers_one_sr();
+    test_nas_held_in_idle_then_sent_after_sr();
+    test_ims_pdu_request_in_idle_uses_sr();
+    test_held_nas_waits_for_t3346_expiry();
+    test_ims_data_in_idle_resumes_its_session_only();
+    test_nas_hold_second_message_refused();
     test_sr_start_invalidates_accept_taken();
     test_sr_reject28_registers_after_release();
     test_sr_reject9_and_10_register_again();

@@ -119,6 +119,7 @@ int ue_up_bind_session_ex(struct ue_up_ctx *up,
         up->session = *s;
         up->has_session = true;
         up->host_psi = psi;
+        up->idle_suspended = false;
     } else {
         up->internal_psi = psi;
     }
@@ -143,11 +144,39 @@ int ue_up_bind_session_ex(struct ue_up_ctx *up,
     return 0;
 }
 
+/* up->lock held: the latch no longer holds data for these sessions. */
+static void latch_clear_locked(struct ue_up_ctx *up, uint16_t psis)
+{
+    uint16_t left = (uint16_t)(atomic_load(&up->ul_pending_psis) & ~psis);
+
+    atomic_store(&up->ul_pending_psis, left);
+    if (!left)
+        atomic_store(&up->ul_pending, false);
+}
+
+/*
+ * up->lock held: data of session psi is dropped while its user plane is
+ * released, and held in the latch. True on the latch's rise: the caller
+ * calls the wake-up, once the lock is released.
+ */
+static bool latch_set_locked(struct ue_up_ctx *up, int psi)
+{
+    bool rise = !atomic_load(&up->ul_pending);
+
+    up->ul_dropped_suspended++;
+    atomic_fetch_or(&up->ul_pending_psis, (uint16_t)(1u << psi));
+    atomic_store(&up->ul_pending, true);
+    return rise;
+}
+
 /* up->lock held. */
 static void unbind_host_locked(struct ue_up_ctx *up)
 {
-    if (up->host_psi >= 1 && up->host_psi <= 15)
+    if (up->host_psi >= 1 && up->host_psi <= 15) {
+        latch_clear_locked(up, (uint16_t)(1u << up->host_psi));
         memset(&up->sessions[up->host_psi], 0, sizeof(up->sessions[up->host_psi]));
+    }
+    up->idle_suspended = false;
     memset(&up->session, 0, sizeof(up->session));
     up->has_session = false;
     up->host_psi = 0;
@@ -174,6 +203,7 @@ void ue_up_unbind_session_psi(struct ue_up_ctx *up, int psi)
 
     LOG_INF(UP, "unbind session psi=%d", psi);
     pthread_mutex_lock(&up->lock);
+    latch_clear_locked(up, (uint16_t)(1u << psi));
     memset(&up->sessions[psi], 0, sizeof(up->sessions[psi]));
     if (up->internal_psi == psi)
         up->internal_psi = 0;
@@ -201,6 +231,8 @@ int ue_up_send_uplink(struct ue_up_ctx *up,
 {
     struct ue_ran_transport_ctx *transport;
     enum ue_up_state state;
+    void (*wake)(void *);
+    void *wake_arg;
     int psi;
 
     if (!up || !ip_packet || len == 0)
@@ -210,6 +242,21 @@ int ue_up_send_uplink(struct ue_up_ctx *up,
     state = up->state;
     transport = up->transport;
     psi = up->has_session ? up->host_psi : 0;
+    /* The user plane the network released with N1: the data is dropped and
+     * asks for the connection (§5.6.1.1). The wake-up is called outside the
+     * lock, which the engine takes under its own. */
+    if (state == UE_UP_SUSPENDED && up->idle_suspended && psi != 0) {
+        bool rise = latch_set_locked(up, psi);
+
+        wake = up->wake;
+        wake_arg = up->wake_arg;
+        pthread_mutex_unlock(&up->lock);
+        LOG_TRC(UP, "UL drop %zu bytes psi=%d: user plane released (idle)",
+                len, psi);
+        if (rise && wake)
+            wake(wake_arg);
+        return -1;
+    }
     if (state != UE_UP_ACTIVE || psi == 0 || !transport) {
         up->ul_drops++;
         pthread_mutex_unlock(&up->lock);
@@ -239,6 +286,8 @@ int ue_up_send_internal_uplink(struct ue_up_ctx *up,
                                const uint8_t *ip_packet, size_t len)
 {
     struct ue_ran_transport_ctx *transport;
+    void (*wake)(void *);
+    void *wake_arg;
 
     if (!up || !ip_packet || len == 0 || psi < 0 || psi > 15)
         return -1;
@@ -252,6 +301,18 @@ int ue_up_send_internal_uplink(struct ue_up_ctx *up,
         up->ul_drops++;
         pthread_mutex_unlock(&up->lock);
         LOG_WRN(UP, "internal UL drop %zu bytes psi=%d", len, psi);
+        return -1;
+    }
+    if (up->sessions[psi].released) {
+        bool rise = latch_set_locked(up, psi);
+
+        wake = up->wake;
+        wake_arg = up->wake_arg;
+        pthread_mutex_unlock(&up->lock);
+        LOG_TRC(UP, "internal UL drop %zu bytes psi=%d: user plane released "
+                "(idle)", len, psi);
+        if (rise && wake)
+            wake(wake_arg);
         return -1;
     }
     pthread_mutex_unlock(&up->lock);
@@ -352,11 +413,12 @@ int ue_up_tick(struct ue_up_ctx *up, uint64_t now_ms)
         bool connected = ue_ran_transport_is_connected(up->transport);
         enum ue_up_state next = up->state;
 
-        if (up->state == UE_UP_BINDING && connected)
+        if (up->state == UE_UP_BINDING && connected && !up->idle_suspended)
             next = UE_UP_ACTIVE;
         else if (up->state == UE_UP_ACTIVE && !connected)
             next = UE_UP_SUSPENDED;
-        else if (up->state == UE_UP_SUSPENDED && connected)
+        else if (up->state == UE_UP_SUSPENDED && connected &&
+                 !up->idle_suspended)
             next = UE_UP_ACTIVE;
         if (next != up->state) {
             pthread_mutex_lock(&up->lock);
@@ -387,11 +449,71 @@ void ue_up_suspend(struct ue_up_ctx *up)
 
 void ue_up_resume(struct ue_up_ctx *up)
 {
+    ue_up_resume_psis(up, 0xFFFF);
+}
+
+void ue_up_set_wake(struct ue_up_ctx *up, void (*wake)(void *), void *arg)
+{
     if (!up)
         return;
     pthread_mutex_lock(&up->lock);
-    if (up->state == UE_UP_SUSPENDED)
-        up->state = UE_UP_ACTIVE;
+    up->wake = wake;
+    up->wake_arg = arg;
+    pthread_mutex_unlock(&up->lock);
+}
+
+bool ue_up_ul_pending(const struct ue_up_ctx *up)
+{
+    return up && atomic_load(&up->ul_pending);
+}
+
+uint16_t ue_up_ul_pending_psis(const struct ue_up_ctx *up)
+{
+    return up ? atomic_load(&up->ul_pending_psis) : 0;
+}
+
+uint16_t ue_up_session_psis(const struct ue_up_ctx *up)
+{
+    uint16_t psis = 0;
+
+    if (!up)
+        return 0;
+    for (int i = 1; i <= 15; i++)
+        if (up->sessions[i].used)
+            psis |= (uint16_t)(1u << i);
+    return psis;
+}
+
+void ue_up_suspend_idle(struct ue_up_ctx *up)
+{
+    if (!up)
+        return;
+    pthread_mutex_lock(&up->lock);
+    for (int i = 1; i <= 15; i++)
+        if (up->sessions[i].used)
+            up->sessions[i].released = true;
+    if (up->has_session) {
+        up->idle_suspended = true;
+        if (up->state == UE_UP_ACTIVE)
+            up->state = UE_UP_SUSPENDED;
+    }
+    pthread_mutex_unlock(&up->lock);
+}
+
+void ue_up_resume_psis(struct ue_up_ctx *up, uint16_t psis)
+{
+    if (!up)
+        return;
+    pthread_mutex_lock(&up->lock);
+    for (int i = 1; i <= 15; i++)
+        if ((psis & (1u << i)) && up->sessions[i].used)
+            up->sessions[i].released = false;
+    if (up->has_session && (psis & (1u << up->host_psi))) {
+        up->idle_suspended = false;
+        if (up->state == UE_UP_SUSPENDED)
+            up->state = UE_UP_ACTIVE;
+    }
+    latch_clear_locked(up, psis);
     pthread_mutex_unlock(&up->lock);
 }
 

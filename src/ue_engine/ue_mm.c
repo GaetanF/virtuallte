@@ -2182,6 +2182,22 @@ unsigned ue_mm_request_service(struct ue_mm_ctx *mm, enum ue_sr_type t,
     return ue_mm_request_service_ex(mm, t, paging, false, now_ms);
 }
 
+enum ue_mm_sr_refusal ue_mm_service_request_refusal(const struct ue_mm_ctx *mm,
+                                                    bool paging,
+                                                    uint64_t now_ms)
+{
+    if (mm->state != UE_MM_REGISTERED_HOME ||
+        mm->substate != UE_MM_SUB_NORMAL_SERVICE || mm->n1_connected ||
+        mm->procedure != UE_MM_PROC_IDLE || mm->register_requested)
+        return UE_MM_SR_REFUSED_STATE;
+    if (!paging && ue_nas_timer_running(&mm->timers.t3346))
+        return UE_MM_SR_REFUSED_T3346;
+    if (!paging && ue_nas_timer_running(&mm->timers.t3525) &&
+        !ue_nas_timer_expired(&mm->timers.t3525, now_ms))
+        return UE_MM_SR_REFUSED_T3525;
+    return UE_MM_SR_ALLOWED;
+}
+
 /*
  * §5.6.1.1: the procedure starts in 5GMM-IDLE, REGISTERED.NORMAL-SERVICE.
  * Refused, nothing changes, while: another procedure runs or a registration
@@ -2193,26 +2209,24 @@ unsigned ue_mm_request_service_ex(struct ue_mm_ctx *mm, enum ue_sr_type t,
 {
     if (!mm)
         return UE_MM_ACT_NONE;
-    if (mm->state != UE_MM_REGISTERED_HOME ||
-        mm->substate != UE_MM_SUB_NORMAL_SERVICE || mm->n1_connected ||
-        mm->procedure != UE_MM_PROC_IDLE || mm->register_requested) {
+    switch (ue_mm_service_request_refusal(mm, paging, now_ms)) {
+    case UE_MM_SR_REFUSED_STATE:
         LOG_DBG(MM, "service request refused: state=%d substate=%d "
                 "n1=%d procedure=%d registration_wanted=%d", (int)mm->state,
                 (int)mm->substate, (int)mm->n1_connected,
                 (int)mm->procedure, (int)mm->register_requested);
         return UE_MM_ACT_NONE;
-    }
-    if (!paging && ue_nas_timer_running(&mm->timers.t3346)) {
+    case UE_MM_SR_REFUSED_T3346:
         LOG_DBG(MM, "service request refused: T3346 runs");
         return UE_MM_ACT_NONE;
-    }
-    if (!paging && ue_nas_timer_running(&mm->timers.t3525) &&
-        !ue_nas_timer_expired(&mm->timers.t3525, now_ms)) {
+    case UE_MM_SR_REFUSED_T3525:
         if (ims)
             mm->sr_blocked_t3525 = true;
         LOG_INF(MM, "service request not made: T3525 runs%s",
                 ims ? " (IMS registration signalling)" : "");
         return UE_MM_ACT_NONE;
+    case UE_MM_SR_ALLOWED:
+        break;
     }
     mm->procedure = UE_MM_PROC_SERVICE_REQUEST;
     mm->proc_step = UE_MM_STEP_WAIT_SERVICE_RESPONSE;

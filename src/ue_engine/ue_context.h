@@ -88,6 +88,18 @@ struct ue_context {
      * none when it carries no such IE. */
     bool sr_has_ul_data;
     uint16_t sr_ul_data_psis;
+    /* One 5GSM message the engine built that cannot leave yet: there is no N1
+     * connection (5GMM-IDLE), or the service request or T3540 holds the
+     * signalling (§5.3.1.3 b, §5.6.1). Plain, as built: it is protected when
+     * it leaves, with the context and the COUNT of that moment. psi: the PDU
+     * session it belongs to, whose end drops it. A second message is refused
+     * (-EBUSY) and counted. */
+    struct {
+        uint8_t buf[1536];
+        uint16_t len;
+        uint8_t psi;
+    } nas_hold;
+    uint32_t nas_hold_busy;
     uint8_t rrc_setup_tx_id;
     /* The establishment cause of the next RRCSetupRequest, set by whoever
      * wants the connection (TS 24.501 §4.5.6); 0 when none was set, and
