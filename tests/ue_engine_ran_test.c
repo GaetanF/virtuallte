@@ -11791,19 +11791,57 @@ static void test_cell_change_same_gnb_renews_once(void)
            (unsigned)r.e.ctx.rrc_gen);
     assert(back_acks >= 2);                        /* the gate was honoured */
     assert(r.setup_requests == back_req0 + 1);
-    assert(r.e.ctx.rrc_gen == rrc_gen0 + 2);   /* one renewal, the request */
     assert(r.ue_sti_seen != sti0);
     assert(rig_pump(&r, 3000, setups_reached));
-    assert(r.e.ctx.rrc_gen == rrc_gen0 + 3);   /* and the RRCSetup */
+    /* One renewal (+1), the request (+1), the RRCSetup (+1). Not read at the
+     * request: the engine may have accepted the RRCSetup by the time the
+     * rig's counter is seen, which is +2 or +3 there. A second renewal or
+     * request would make it more, now or later. */
+    assert(r.e.ctx.rrc_gen == rrc_gen0 + 3);
     n = r.setup_requests;
     (void)rig_run_until(&r, 4000, 100, NULL);
     assert(r.setup_requests == n);                 /* one recovery */
+    assert(r.e.ctx.rrc_gen == rrc_gen0 + 3);
     assert(r.e.ctx.mm.procedure == UE_MM_PROC_REGISTRATION);
     assert(r.e.ctx.mm.pending_reg_trigger == UE_MM_REG_TRIGGER_LL_FAILURE);
 
     (void)ue_engine_set_radio(&r.e, false);
     rig_deinit(&r);
     printf("  the same gNB heard again renews the identity once ok\n");
+}
+
+/*
+ * A change of serving cell while an RRCSetupRequest waits for its RRCSetup
+ * is not a lost connection: none was set up. The request may well have
+ * reached the new cell's gNB, which then holds a context of the link
+ * identity and discards a second request from it, so nothing is aborted
+ * and sent again at once; the setup's own timeout decides.
+ */
+static bool one_setup_request(struct engine_rig *r)
+{
+    return r->setup_requests >= 1;
+}
+
+static void test_cell_change_during_setup_request_waits(void)
+{
+    static struct engine_rig r;
+
+    rig_init(&r, "208010123456789");
+    ue_ran_transport_test_set_hb_timeout(&r.e.ctx.ran, 30000);
+    r.answer_setup = false;
+    assert(ue_engine_set_radio(&r.e, true) == 0);
+    assert(rig_pump(&r, 3000, one_setup_request));
+    assert(r.e.ctx.rrc_state == UE_RRC_SETUP_REQUESTED);
+    cell_change_to_b(&r);
+    assert(rig_pump(&r, 3000, serving_sti2));
+    (void)rig_pump(&r, 500, NULL);
+    printf("  cell change while the setup waits: %d request(s), rrc %d\n",
+           r.setup_requests, (int)r.e.ctx.rrc_state);
+    assert(r.setup_requests == 1);
+    assert(r.e.ctx.rrc_state == UE_RRC_SETUP_REQUESTED);
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  a cell change while the setup waits sends nothing ok\n");
 }
 
 /* The tracking area is the new cell's, never the old one's: the first cell
@@ -12614,6 +12652,7 @@ int main(void)
     test_cell_change_connected_runs_update_f();
     test_cell_change_uses_new_cell_tac();
     test_cell_change_idle_nothing();
+    test_cell_change_during_setup_request_waits();
     test_cell_change_same_gnb_renews_once();
     test_back_after_idle_loss_nothing();
     test_back_with_pending_ul_runs_sr();

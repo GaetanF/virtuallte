@@ -3610,7 +3610,7 @@ static void engine_on_cell_back(struct ue_context *ctx, uint64_t now_ms)
 }
 
 /*
- * The serving cell changed while RRC was not idle (also a gNB that restarted
+ * The serving cell changed while RRC was connected (also a gNB that restarted
  * fast, its new link identity heard as a new cell): the connection is gone
  * with the old cell, a radio link failure whose recovery is NAS's, on the
  * new cell, at once (engine_on_cell_back: update f, service request or
@@ -3688,7 +3688,11 @@ static int engine_real_tick(struct ue_context *ctx, uint64_t now_ms)
     /*
      * 1c. Serving cell change (the transport wakes us on it). cell_id is the
      * transport's local counter, not an NCI. A change to another cell while
-     * RRC is not idle is a radio link failure with a cell at once.
+     * RRC is connected is a radio link failure with a cell at once. While a
+     * setup request waits for its answer there is no connection to lose,
+     * and the request may have reached the new cell's gNB, which would
+     * discard a second one of the same identity: the setup's own timeout
+     * decides.
      */
     if (atomic_load(&ctx->ran.serving_epoch) != ctx->ran_serving_epoch_seen) {
         struct ue_ran_serving_cell sc;
@@ -3697,7 +3701,7 @@ static int engine_real_tick(struct ue_context *ctx, uint64_t now_ms)
                        sc.cell_id != ctx->ran_serving_cell_id_seen;
 
         ctx->ran_serving_epoch_seen = sc.epoch;
-        if (changed && ctx->rrc_state != UE_RRC_IDLE)
+        if (changed && ctx->rrc_state == UE_RRC_CONNECTED)
             LOG_INF(RAN, "cell change in connected (id=%d): handled as "
                     "radio link failure", sc.cell_id);
         else if (changed)
@@ -3705,7 +3709,7 @@ static int engine_real_tick(struct ue_context *ctx, uint64_t now_ms)
         else if (has_cell)   /* first cell: the transport logs it at INFO */
             LOG_DBG(RAN, "serving cell changed id=%d", sc.cell_id);
         ctx->ran_had_serving_cell = has_cell;
-        if (changed && ctx->rrc_state != UE_RRC_IDLE)
+        if (changed && ctx->rrc_state == UE_RRC_CONNECTED)
             engine_on_cell_change_connected(ctx, now_ms,
                                             sc.sti == ctx->ran_serving_sti_seen);
         else if (has_cell && ctx->ran.state == UE_RAN_TRANSPORT_CONNECTED)
