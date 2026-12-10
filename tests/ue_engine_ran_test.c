@@ -11618,6 +11618,69 @@ static void test_cell_change_connected_runs_update_f(void)
     printf("  a cell change while connected runs update f, STI kept ok\n");
 }
 
+/*
+ * The same gNB heard again after an interruption the engine did not see (it
+ * did not tick during the heartbeat timeout): its cell expired and came
+ * back with the same STI and a new cell id, while RRC was CONNECTED. That
+ * gNB may still hold its context of the link identity, so unlike a change
+ * to another gNB the identity is renewed once, the request waits for the
+ * new identity's acknowledgements, and one update recovers the connection.
+ */
+static void test_cell_change_same_gnb_renews_once(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint8_t psi;
+    uint64_t sti0, t0;
+    uint32_t rrc_gen0;
+    int n;
+
+    psi = back_connected_ue(&r, &s);
+    (void)psi;
+    ue_ran_transport_test_set_hb_timeout(&r.e.ctx.ran, 1500);
+    sti0 = r.ue_sti_seen;
+    rrc_gen0 = r.e.ctx.rrc_gen;
+    r.answer_hb = false;
+    /* The engine does not tick: only the transport sees the cell expire. */
+    t0 = mono_now_ms();
+    while (!ran_lost(&r) && mono_now_ms() - t0 < 8000)
+        usleep(10000);
+    assert(ran_lost(&r));
+    loopback_gnb_send_hb_ack(&r.gnb, &r.ue, r.sti, -80);   /* same STI */
+    t0 = mono_now_ms();
+    while (!ran_connected(&r) && mono_now_ms() - t0 < 3000)
+        usleep(10000);
+    assert(ran_connected(&r));
+    assert(!r.e.ctx.ran_lost_seen && r.e.ctx.rrc_state == UE_RRC_CONNECTED);
+    /* The heartbeats of the old identity sent meanwhile are read and not
+     * answered: an ack carries no UE STI, so a late answer of them would
+     * count for the new identity (its gate is the next ones). */
+    while (rig_serve(&r, 30))
+        ;
+    r.answer_hb = true;
+    back_req0 = r.setup_requests;
+    setups_wanted = r.setup_completes + 1;
+    assert(rig_pump(&r, 8000, back_setup_left));
+    printf("  same gNB heard again: acks on the new STI at the request %u, "
+           "rrc_gen %u -> %u\n", (unsigned)back_acks, (unsigned)rrc_gen0,
+           (unsigned)r.e.ctx.rrc_gen);
+    assert(back_acks >= 2);                        /* the gate was honoured */
+    assert(r.setup_requests == back_req0 + 1);
+    assert(r.e.ctx.rrc_gen == rrc_gen0 + 2);   /* one renewal, the request */
+    assert(r.ue_sti_seen != sti0);
+    assert(rig_pump(&r, 3000, setups_reached));
+    assert(r.e.ctx.rrc_gen == rrc_gen0 + 3);   /* and the RRCSetup */
+    n = r.setup_requests;
+    (void)rig_run_until(&r, 4000, 100, NULL);
+    assert(r.setup_requests == n);                 /* one recovery */
+    assert(r.e.ctx.mm.procedure == UE_MM_PROC_REGISTRATION);
+    assert(r.e.ctx.mm.pending_reg_trigger == UE_MM_REG_TRIGGER_LL_FAILURE);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  the same gNB heard again renews the identity once ok\n");
+}
+
 /* The tracking area is the new cell's, never the old one's: the first cell
  * broadcast an area of the list, the second one broadcasts another. */
 static void test_cell_change_uses_new_cell_tac(void)
@@ -12417,6 +12480,7 @@ int main(void)
     test_cell_change_connected_runs_update_f();
     test_cell_change_uses_new_cell_tac();
     test_cell_change_idle_nothing();
+    test_cell_change_same_gnb_renews_once();
     test_back_after_idle_loss_nothing();
     test_back_with_pending_ul_runs_sr();
     test_sib1_registration_area();
