@@ -1569,6 +1569,16 @@ static void paging_rig_idle(struct engine_rig *r, bool with_guti)
     }
 }
 
+/* The pump waits for the counter the test expects, not for a fixed time. */
+static bool paging_ignored_1(struct engine_rig *r)
+{ return r->e.ctx.paging_ignored_other >= 1; }
+static bool paging_ignored_2(struct engine_rig *r)
+{ return r->e.ctx.paging_ignored_other >= 2; }
+static bool paging_matched_1(struct engine_rig *r)
+{ return r->e.ctx.paging_matched >= 1; }
+static bool paging_malformed_1(struct engine_rig *r)
+{ return r->e.ctx.paging_malformed >= 1; }
+
 static void paging_rig_end(struct engine_rig *r)
 {
     (void)ue_engine_set_radio(&r->e, false);
@@ -1611,7 +1621,7 @@ static void test_decode_pcch_truncated_and_other(void)
     int len;
 
     /* every prefix that cuts the identity short is refused, and clears out */
-    for (size_t cut = 0; cut < sizeof(golden) - 1; cut++) {
+    for (size_t cut = 0; cut <= sizeof(golden) - 1; cut++) {
         p.n = 9;
         assert(ue_rrc_decode_pcch(golden, cut, &p) == -1);
         assert(p.n == 0);
@@ -1660,7 +1670,7 @@ static void test_paging_for_other_ue_ignored(void)
 
     paging_rig_idle(&r, true);
     rig_send_paging(&r, &other, 1);
-    assert(rig_pump(&r, 200, NULL) || true);
+    assert(rig_pump(&r, 2000, paging_ignored_1));
     assert(r.e.ctx.paging_ignored_other == 1);
     assert(r.e.ctx.paging_matched == 0 && r.e.ctx.paging_malformed == 0);
     assert(r.setup_requests == 1);
@@ -1677,7 +1687,7 @@ static void test_paging_ignored_counts_messages(void)
     paging_rig_idle(&r, true);
     rig_send_paging(&r, others, 3);
     rig_send_paging(&r, others, 3);
-    assert(rig_pump(&r, 200, NULL) || true);
+    assert(rig_pump(&r, 2000, paging_ignored_2));
     assert(r.e.ctx.paging_ignored_other == 2);
     assert(r.e.ctx.paging_matched == 0);
     paging_rig_end(&r);
@@ -1692,7 +1702,7 @@ static void test_paging_mixed_list_matches(void)
 
     paging_rig_idle(&r, true);
     rig_send_paging(&r, ids, 3);
-    assert(rig_pump(&r, 200, NULL) || true);
+    assert(rig_pump(&r, 2000, paging_matched_1));
     assert(r.e.ctx.paging_matched == 1);
     assert(r.e.ctx.paging_ignored_other == 0);
     assert(r.setup_requests == 1);          /* not acted on */
@@ -1714,7 +1724,7 @@ static void test_paging_full_irnti_skipped(void)
     rrc_pcch_put(&w, 0, 4);
     rrc_pcch_put(&w, PAGING_MY_TMSI, 48);
     rig_send_rrc(&r, UE_RRC_CHANNEL_PCCH, pdu, (w.nbits + 7) / 8);
-    assert(rig_pump(&r, 200, NULL) || true);
+    assert(rig_pump(&r, 2000, paging_matched_1));
     assert(r.e.ctx.paging_matched == 1);
 
     /* an I-RNTI alone is for nobody here */
@@ -1723,7 +1733,7 @@ static void test_paging_full_irnti_skipped(void)
     rrc_pcch_put(&w, 1, 4);
     rrc_pcch_put(&w, 0x0040000001ull, 40);
     rig_send_rrc(&r, UE_RRC_CHANNEL_PCCH, pdu, (w.nbits + 7) / 8);
-    assert(rig_pump(&r, 200, NULL) || true);
+    assert(rig_pump(&r, 2000, paging_ignored_1));
     assert(r.e.ctx.paging_matched == 1);
     assert(r.e.ctx.paging_ignored_other == 1);
     paging_rig_end(&r);
@@ -1738,7 +1748,7 @@ static void test_paging_without_guti_ignored(void)
     paging_rig_idle(&r, false);
     assert(r.e.ctx.guti_len == 0);
     rig_send_paging(&r, ids, 1);
-    assert(rig_pump(&r, 200, NULL) || true);
+    assert(rig_pump(&r, 2000, paging_ignored_1));
     assert(r.e.ctx.paging_matched == 0);
     assert(r.e.ctx.paging_ignored_other == 1);
     paging_rig_end(&r);
@@ -1754,7 +1764,7 @@ static void test_paging_in_forbidden_ta_matches(void)
     paging_rig_idle(&r, true);
     r.e.ctx.mm.ta_forbidden = true;
     rig_send_paging(&r, ids, 1);
-    assert(rig_pump(&r, 200, NULL) || true);
+    assert(rig_pump(&r, 2000, paging_matched_1));
     assert(r.e.ctx.paging_matched == 1);
     paging_rig_end(&r);
     printf("  paging in a forbidden tracking area matches ok\n");
@@ -1767,7 +1777,7 @@ static void test_paging_malformed_dropped(void)
 
     paging_rig_idle(&r, true);
     rig_send_rrc(&r, UE_RRC_CHANNEL_PCCH, cut, sizeof(cut));
-    assert(rig_pump(&r, 200, NULL) || true);
+    assert(rig_pump(&r, 2000, paging_malformed_1));
     assert(r.e.ctx.paging_malformed == 1);
     assert(r.e.ctx.paging_matched == 0 && r.e.ctx.paging_ignored_other == 0);
     paging_rig_end(&r);
