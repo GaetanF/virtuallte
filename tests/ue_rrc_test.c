@@ -256,6 +256,72 @@ static void test_sib1_not_sib1_and_damage(void)
     printf("  SIB1: not SIB1, and a message cut short, are refused ok\n");
 }
 
+/*
+ * Both lists of the SIB1 are SIZE (1..maxPLMN) with maxPLMN 12 (38331-j40,
+ * PLMN-IdentityInfoList 34818, maxPLMN 58979): the 4-bit count of the
+ * constrained length has 12 to 15 as values the ASN.1 does not allow. A
+ * list of 12 is read whole, a count of 13 is refused as malformed, not cut
+ * to 12.
+ */
+static size_t sib1_bits_to_bytes(const char *bits, uint8_t *out)
+{
+    size_t n = (strlen(bits) + 7) / 8, i;
+
+    memset(out, 0, n);
+    for (i = 0; bits[i]; i++)
+        if (bits[i] == '1')
+            out[i / 8] |= (uint8_t)(0x80 >> (i % 8));
+    return n;
+}
+
+/* One PLMN-IdentityInfo of n_plmn PLMNs (count nibble given as is): the
+ * first PLMN with its MCC, the others without. */
+static void sib1_info_bits(char *dst, unsigned count_nibble, unsigned n_plmn)
+{
+    unsigned i, b;
+
+    strcat(dst, "010");
+    for (b = 4; b-- > 0;)
+        strcat(dst, ((count_nibble >> b) & 1) ? "1" : "0");
+    for (i = 0; i < n_plmn; i++)
+        strcat(dst, i == 0 ? "1" "0010" "0000" "1000" "0" "0000" "0001"
+                           : "0" "0" "0000" "0001");
+    strcat(dst, "000000000000000000000001" "000000000000000000000000000000010000" "1");
+}
+
+static void test_sib1_list_counts_beyond_maxplmn_refused(void)
+{
+    static char bits[8192];
+    uint8_t buf[1024];
+    struct ue_rrc_sib1 sib;
+    unsigned i;
+    size_t n;
+
+    /* 12 infos (count 11): read whole. */
+    strcpy(bits, "01" "00000001000" "00" "1011");
+    for (i = 0; i < 12; i++)
+        sib1_info_bits(bits, 0, 1);
+    n = sib1_bits_to_bytes(bits, buf);
+    assert(ue_rrc_decode_sib1(buf, n, &sib) == 0 && sib.n_info == 12);
+    /* 13 infos (count 12), all present: refused. */
+    strcpy(bits, "01" "00000001000" "00" "1100");
+    for (i = 0; i < 13; i++)
+        sib1_info_bits(bits, 0, 1);
+    n = sib1_bits_to_bytes(bits, buf);
+    assert(ue_rrc_decode_sib1(buf, n, &sib) == -1 && sib.n_info == 0);
+    /* 12 PLMNs in one info: read whole; 13: refused. */
+    strcpy(bits, "01" "00000001000" "00" "0000");
+    sib1_info_bits(bits, 11, 12);
+    n = sib1_bits_to_bytes(bits, buf);
+    assert(ue_rrc_decode_sib1(buf, n, &sib) == 0 &&
+           sib.info[0].n_plmn == 12);
+    strcpy(bits, "01" "00000001000" "00" "0000");
+    sib1_info_bits(bits, 12, 13);
+    n = sib1_bits_to_bytes(bits, buf);
+    assert(ue_rrc_decode_sib1(buf, n, &sib) == -1 && sib.n_info == 0);
+    printf("  SIB1: a list count beyond maxPLMN is refused ok\n");
+}
+
 int main(void)
 {
     test_s_tmsi_from_guti();
@@ -266,6 +332,7 @@ int main(void)
     test_sib1_steps_over_cell_selection_info_and_ranac();
     test_sib1_skips_extension_additions();
     test_sib1_not_sib1_and_damage();
+    test_sib1_list_counts_beyond_maxplmn_refused();
     printf("ue_rrc_test: all passed\n");
     return 0;
 }

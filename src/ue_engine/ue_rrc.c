@@ -734,13 +734,14 @@ static int sib1_plmn_identity_info(struct ue_rrc_bitreader *br,
         sib1_bits(br, 4, &n) < 0)
         return -1;
     n += 1;
+    if (n > UE_RRC_SIB1_MAX_PLMN)            /* SIZE (1..maxPLMN) */
+        return -1;
     for (i = 0; i < n; i++) {
         uint8_t plmn[3];
 
         if (sib1_plmn(br, i == 0, mcc, plmn) < 0)
             return -1;
-        if (i < UE_RRC_SIB1_MAX_PLMN)
-            memcpy(info->plmn[info->n_plmn++], plmn, 3);
+        memcpy(info->plmn[info->n_plmn++], plmn, 3);
     }
     if (opt & 2) {                           /* trackingAreaCode */
         if (sib1_bits(br, 24, &v) < 0)
@@ -781,6 +782,8 @@ int ue_rrc_decode_sib1(const uint8_t *data, size_t len,
     if (sib1_bits(&br, 2, &v) < 0 || sib1_bits(&br, 4, &n) < 0)
         return -1;
     n += 1;
+    if (n > UE_RRC_SIB1_MAX_INFO)            /* SIZE (1..maxPLMN) */
+        return -1;
     for (i = 0; i < n; i++) {
         struct ue_rrc_sib1_info info;
 
@@ -790,8 +793,7 @@ int ue_rrc_decode_sib1(const uint8_t *data, size_t len,
             memset(out, 0, sizeof(*out));
             return -1;
         }
-        if (out->n_info < UE_RRC_SIB1_MAX_INFO)
-            out->info[out->n_info++] = info;
+        out->info[out->n_info++] = info;
     }
     return 0;
 }
