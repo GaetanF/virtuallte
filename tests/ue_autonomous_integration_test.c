@@ -154,9 +154,10 @@ static void send_protected(int fd, const struct sockaddr_in *ue, uint8_t sht,
     send_nas(fd, ue, pdu, len + 7);
 }
 
-/* True when the bytes of pat appear in buf at any bit offset (UPER RRC). */
-static bool contains_bits(const uint8_t *buf, size_t len, const uint8_t *pat,
-                          size_t pat_len)
+/* The bit offset of the first appearance of the bytes of pat in buf (UPER
+ * RRC), -1 when there is none. */
+static long find_bits(const uint8_t *buf, size_t len, const uint8_t *pat,
+                      size_t pat_len)
 {
     for (size_t bit = 0; bit + pat_len * 8 <= len * 8; ++bit) {
         size_t i;
@@ -169,9 +170,36 @@ static bool contains_bits(const uint8_t *buf, size_t len, const uint8_t *pat,
                 break;
         }
         if (i == pat_len)
-            return true;
+            return (long)bit;
     }
-    return false;
+    return -1;
+}
+
+/* True when the bytes of pat appear in buf at any bit offset (UPER RRC). */
+static bool contains_bits(const uint8_t *buf, size_t len, const uint8_t *pat,
+                          size_t pat_len)
+{
+    return find_bits(buf, len, pat, pat_len) >= 0;
+}
+
+/* The 5GS registration type of the Registration Request in buf (the byte
+ * after the message type, 24501 §8.2.6), -1 when there is none. */
+static int reg_type_in(const uint8_t *buf, size_t len)
+{
+    static const uint8_t pat[] = { 0x7e, 0x00, NAS_MSG_REGISTRATION_REQUEST };
+    long at = find_bits(buf, len, pat, sizeof(pat));
+    size_t byte, shift;
+    unsigned v;
+
+    if (at < 0 || (size_t)at + 32 > len * 8)
+        return -1;
+    at += 24;
+    byte = (size_t)at / 8;
+    shift = (size_t)at % 8;
+    v = (unsigned)(buf[byte] << shift) & 0xff;
+    if (shift)
+        v |= buf[byte + 1] >> (8 - shift);
+    return (int)(v & 7);
 }
 
 enum loopback_unknown_guti {
@@ -216,6 +244,8 @@ struct loopback {
     int ul_dropped;          /* uplink RRC PDUs dropped for want of a context */
     int setup_requests;      /* RRCSetupRequests received */
     int registration_requests;   /* Registration Requests received */
+    int last_reg_type;       /* 5GS registration type of the last one */
+    int service_requests;    /* Service Requests received */
     bool accept_guti;        /* the Accept assigns a 5G-GUTI */
     int dereg_requests;      /* Deregistration Requests (UE originating) */
     int dereg_switch_off;    /* ... of them with the switch-off bit */
@@ -374,8 +404,14 @@ static void loopback_handle(struct loopback *lb, const uint8_t *wire,
                                                 sizeof(lb->sub->suci));
         if (contains_bits(msg.u.pdu_tx.pdu, msg.u.pdu_tx.pdu_len,
                           (const uint8_t[]){ 0x7e, 0x00, NAS_MSG_REGISTRATION_REQUEST },
-                          3))
+                          3)) {
             lb->registration_requests++;
+            lb->last_reg_type = reg_type_in(msg.u.pdu_tx.pdu,
+                                            msg.u.pdu_tx.pdu_len);
+        }
+        if (contains_bits(msg.u.pdu_tx.pdu, msg.u.pdu_tx.pdu_len,
+                          (const uint8_t[]){ 0x7e, 0x00, 0x4c }, 3))
+            lb->service_requests++;
         if (lb->reg_silent) {
             return;
         } else if (lb->sub->identity_request) {
@@ -398,6 +434,8 @@ static void loopback_handle(struct loopback *lb, const uint8_t *wire,
     }
     if (plain[0] == 0x7e && plain[1] == 0 && plain[2] == NAS_MSG_REGISTRATION_REQUEST)
         lb->registration_requests++;
+    if (plain[0] == 0x7e && plain[1] == 0 && plain[2] == 0x4c)
+        lb->service_requests++;
     if (plain[0] == 0x7e && plain[1] == 0 &&
         plain[2] == NAS_MSG_DEREGISTRATION_REQUEST_UE) {
         lb->dereg_requests++;
@@ -1227,12 +1265,6 @@ static void test_core_restart_plain_reject9_discarded(void)
     assert(snap.mm_state == UE_MM_REGISTERED_HOME);
 }
 
-static bool ue_reacted_to_restart(const struct loopback *lb)
-{
-    return lb->setup_requests > 0 || lb->registration_requests > 0 ||
-           lb->ul_dropped > 0;
-}
-
 static bool release_dropped(const struct loopback *lb)
 {
     return lb->ul_dropped >= 1;
@@ -1363,11 +1395,12 @@ static void test_dropped_registration_request_is_counted(void)
 }
 
 /* Both sessions up, then the gNB restarts (see restart_gnb). */
-static void start_then_restart_gnb(struct loopback *lb)
+static void start_then_restart_gnb(struct loopback *lb, bool accept_guti)
 {
     struct ue_engine_snapshot snap;
 
     memset(lb, 0, sizeof(*lb));
+    lb->accept_guti = accept_guti;
     lb->seq = 1;
     lb->sub = &default_subscriber;
     start_ue(lb, NULL);
@@ -1380,32 +1413,37 @@ static void start_then_restart_gnb(struct loopback *lb)
  * The gNB process restarts faster than the 2 s heartbeat timeout: same port,
  * new STI, no RRC context for the UE. The UE's cell list never empties (the
  * new STI is acknowledged within a heartbeat interval), so the link is not
- * LOST; when the old cell expires (2 s) the UE logs "serving cell changed".
- * That log line is the only trace of the cell change: nothing the loopback
- * or the snapshot sees tells it apart from no change, so only its
- * consequences are asserted. Pins today's behaviour: the UE stays
- * REGISTERED_HOME with its session ACTIVE and sends nothing, uplink
- * included (a Registration Request dropped by the gNB is counted too).
- * Inverted once a cell change in connected mode triggers a mobility
- * registration update.
+ * LOST: the serving cell changes while RRC is connected. That is a radio
+ * link failure recovered through NAS, the link identity kept (the restarted
+ * gNB has no context of it): one Registration Request, of type mobility
+ * update (2), within 3 s; both sessions are kept.
  */
-static void repro_gnb_fast_restart(void)
+static bool reg_requested(const struct loopback *lb)
+{
+    return lb->registration_requests >= 1;
+}
+
+static void test_gnb_fast_restart_recovers(void)
 {
     struct loopback lb;
     struct ue_engine_snapshot snap;
     int est_before;
 
-    start_then_restart_gnb(&lb);
+    start_then_restart_gnb(&lb, false);
     est_before = lb.internet_est;
-    /* Past the heartbeat timeout of the old STI, bounded: stops at once if
-     * the UE reacts. */
-    assert(!loopback_pump(&lb, 3000, ue_reacted_to_restart));
+    assert(loopback_pump(&lb, 3000, reg_requested));
+    assert(lb.registration_requests == 1 && lb.last_reg_type == 2);
+    /* Nothing more follows: one recovery procedure. */
+    loopback_pump(&lb, 1500, NULL);
     assert(state_bridge_get_snapshot(&snap) == 0);
+    printf("  gNB restart: mm %d sm %d ims %d, %d Registration Request(s) of "
+           "type %d, %d setup(s), UL dropped %d\n", (int)snap.mm_state,
+           (int)snap.sm_state, (int)snap.ims_pdu_active,
+           lb.registration_requests, lb.last_reg_type, lb.setup_requests,
+           lb.ul_dropped);
+    assert(lb.registration_requests == 1 && lb.setup_requests == 1);
     assert(snap.mm_state == UE_MM_REGISTERED_HOME);
-    assert(snap.sm_state == UE_SM_ACTIVE);
-    assert(lb.registration_requests == 0);
-    assert(lb.setup_requests == 0);
-    assert(lb.ul_dropped == 0);
+    assert(snap.sm_state == UE_SM_ACTIVE && snap.ims_pdu_active);
     assert(lb.internet_est == est_before);
     state_bridge_shutdown_default();
     close(lb.fd);
@@ -1435,28 +1473,37 @@ static void auth_refuses_separation_bit_0(void)
 /*
  * After the restart the gNB has no context for the UE, so an uplink NAS
  * message reaches nobody. The host's disconnect sends a PDU Session Release
- * Request, which the gNB drops: the UE gets no answer, does not retry within
- * a second (T3582 is 16 s) and does not register. The UE releases the data
- * session locally on the host's disconnect whatever the answer, so the
- * session state is printed, not asserted. Inverted by a UE that notices an
- * unanswered uplink NAS, not by the cell-change handling.
+ * Request, which the gNB drops: the UE gets no answer and does not retry
+ * within a second (T3582 is 16 s). The unanswered uplink is not noticed by
+ * NAS; the change of serving cell is (the old cell's expiry): a radio link
+ * failure, recovered through 5GMM once the new cell serves. The release
+ * request is a NAS procedure pending at the failure (24501 5.6.1.1 i): the
+ * recovery is one Service Request, not an update, and nothing else.
  */
-static void repro_ul_nas_unanswered_after_gnb_restart(void)
+static bool recovery_started(const struct loopback *lb)
+{
+    return lb->service_requests + lb->registration_requests >= 1;
+}
+
+static void test_ul_nas_after_gnb_restart_recovers_by_rlf(void)
 {
     struct loopback lb;
     struct ue_engine_snapshot snap;
 
-    start_then_restart_gnb(&lb);
+    start_then_restart_gnb(&lb, true);
     assert(state_bridge_request_disconnect() == 0);
     assert(loopback_pump(&lb, 3000, release_dropped));
-    loopback_pump(&lb, 1000, NULL);
+    assert(lb.releases == 0 && lb.ul_dropped >= 1);
+    assert(loopback_pump(&lb, 5000, recovery_started));
+    loopback_pump(&lb, 1500, NULL);
     assert(state_bridge_get_snapshot(&snap) == 0);
-    assert(lb.releases == 0 && lb.ul_dropped == 1);
-    assert(snap.mm_state == UE_MM_REGISTERED_HOME);
-    assert(lb.setup_requests == 0 && lb.registration_requests == 0);
+    assert(lb.releases == 0);
     printf("  gNB restart: after release request mm %d sm %d, answered %d, "
-           "UL dropped %d\n", (int)snap.mm_state, (int)snap.sm_state,
-           lb.releases, lb.ul_dropped);
+           "UL dropped %d, %d Service Request(s), %d Registration Request(s)\n",
+           (int)snap.mm_state, (int)snap.sm_state, lb.releases,
+           lb.ul_dropped, lb.service_requests, lb.registration_requests);
+    assert(snap.mm_state == UE_MM_REGISTERED_HOME);
+    assert(lb.service_requests == 1 && lb.registration_requests == 0);
     state_bridge_shutdown_default();
     close(lb.fd);
 }
@@ -1486,7 +1533,7 @@ int main(void)
     test_dropped_registration_request_is_counted();
     test_daemon_stop_sends_switch_off_dereg();
     test_daemon_stop_not_registered_sends_nothing();
-    repro_gnb_fast_restart();
-    repro_ul_nas_unanswered_after_gnb_restart();
+    test_gnb_fast_restart_recovers();
+    test_ul_nas_after_gnb_restart_recovers_by_rlf();
     return 0;
 }

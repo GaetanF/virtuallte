@@ -66,6 +66,8 @@ struct ue_context {
     /* ran.serving_epoch last acted on by the engine tick. */
     uint32_t ran_serving_epoch_seen;
     bool ran_had_serving_cell;   /* at ran_serving_epoch_seen */
+    int ran_serving_cell_id_seen;   /* its cell id and gNB STI, when there */
+    uint64_t ran_serving_sti_seen;  /* was one */
 
     /* RRC connection state */
     enum ue_rrc_state rrc_state;

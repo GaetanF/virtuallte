@@ -11554,6 +11554,116 @@ static void test_sib1_registration_area(void)
     rig_deinit(&r);
 }
 
+/*
+ * The serving cell changes while RRC is CONNECTED: a second cell (another
+ * gNB STI, heard stronger, which is the rig from now on) takes over while
+ * the first one is not left on purpose. The connection was the old cell's:
+ * a radio link failure whose recovery is NAS's, on the new cell, at once.
+ * The link identity is kept (the new gNB holds no context of it), and the
+ * session stays.
+ */
+static void cell_change_to_b(struct engine_rig *r)
+{
+    ue_ran_transport_test_set_hb_timeout(&r->e.ctx.ran, 30000);
+    loopback_gnb_send_hb_ack(&r->gnb, &r->ue, SECCTX_STI2, -60);
+    r->sti = SECCTX_STI2;
+}
+
+static void test_cell_change_connected_runs_update_f(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint8_t val[256];
+    uint8_t psi;
+    size_t vlen;
+    uint64_t sti0;
+    uint32_t gen0, rrc_gen0;
+
+    psi = back_connected_ue(&r, &s);
+    sib1_send(&r, 1);
+    gen0 = ue_engine_snapshot(&r.e)->host_session_gen;
+    rrc_gen0 = r.e.ctx.rrc_gen;
+    sti0 = r.ue_sti_seen;
+    assert(sti0 != 0);
+    back_req0 = r.setup_requests;
+    setups_wanted = r.setup_completes + 1;
+
+    cell_change_to_b(&r);
+    assert(rig_pump(&r, 8000, setups_reached));
+    assert(serving_sti2(&r));
+    printf("  cell change in connected: sub=%d trigger=%d sti %s\n",
+           (int)r.e.ctx.mm.substate, (int)r.e.ctx.mm.pending_reg_trigger,
+           r.ue_sti_seen == sti0 ? "kept" : "changed");
+    assert(r.setup_requests == back_req0 + 1);
+    assert(r.ue_sti_seen == sti0 && !r.e.ctx.sti_ack_wait);
+    assert(r.e.ctx.rrc_gen == rrc_gen0 + 2);   /* one setup, no renewal */
+    assert(!r.e.ctx.ll_failure_while_connected);
+    assert(r.e.ctx.mm.state == UE_MM_REGISTERED_HOME &&
+           r.e.ctx.mm.substate == UE_MM_SUB_NORMAL_SERVICE);
+    assert(r.e.ctx.mm.procedure == UE_MM_PROC_REGISTRATION);
+    assert(r.e.ctx.mm.pending_reg_trigger == UE_MM_REG_TRIGGER_LL_FAILURE);
+    vlen = back_reg_request(&r, &s, val, sizeof(val));
+    assert((val[3] & 7) == 2 && !(val[3] & 8));
+    assert(back_ie_u16(val, vlen, 0x50) == (1 << psi));
+
+    back_update_accept(&r, &s, (uint16_t)(1u << psi));
+    assert(r.e.ctx.mm.procedure == UE_MM_PROC_IDLE &&
+           r.e.ctx.mm.update_status == UE_5U1_UPDATED);
+    assert(r.e.ctx.sm.state == UE_SM_ACTIVE && r.e.ctx.up.has_session);
+    assert(ue_engine_snapshot(&r.e)->host_session_gen == gen0);
+    assert(r.ue_sti_seen == sti0);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  a cell change while connected runs update f, STI kept ok\n");
+}
+
+/* The tracking area is the new cell's, never the old one's: the first cell
+ * broadcast an area of the list, the second one broadcasts another. */
+static void test_cell_change_uses_new_cell_tac(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+
+    (void)back_connected_ue(&r, &s);
+    sib1_send(&r, 1);
+    r.e.ctx.sib1_tac[1].valid = true;
+    r.e.ctx.sib1_tac[1].sti = SECCTX_STI2;
+    r.e.ctx.sib1_tac[1].tac = 7;
+    setups_wanted = r.setup_completes + 1;
+    cell_change_to_b(&r);
+    assert(rig_pump(&r, 8000, setups_reached));
+    assert(r.e.ctx.mm.procedure == UE_MM_PROC_REGISTRATION);
+    assert(r.e.ctx.mm.pending_reg_trigger == UE_MM_REG_TRIGGER_MOBILITY_CHANGE);
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  a cell change in connected reads the new cell's area ok\n");
+}
+
+/* One recovery procedure per change: nothing more follows, and a change
+ * while RRC is idle starts nothing. */
+static void test_cell_change_idle_nothing(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    int setups;
+
+    (void)back_connected_ue(&r, &s);
+    rig_send_rrc_release(&r);
+    assert(rig_pump(&r, 3000, rrc_idle));
+    (void)rig_settle(&r);
+    setups = r.setup_requests;
+    cell_change_to_b(&r);
+    assert(rig_pump(&r, 3000, serving_sti2));
+    (void)rig_run_until(&r, 4000, 100, NULL);
+    assert(r.setup_requests == setups);
+    assert(!r.e.ctx.ll_failure_while_connected);
+    assert(r.e.ctx.mm.procedure == UE_MM_PROC_IDLE);
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  a cell change in idle starts nothing ok\n");
+}
+
 /* A gNB heard before the loss: its tracking area is known when the cell
  * returns, and an area outside the registration area gives the mobility
  * update of a (not the update f of the failed connection). */
@@ -12304,6 +12414,9 @@ int main(void)
     test_rls_loss_update_in_flight();
     test_rls_loss_service_request_in_flight();
     test_back_after_connected_loss_runs_update_f();
+    test_cell_change_connected_runs_update_f();
+    test_cell_change_uses_new_cell_tac();
+    test_cell_change_idle_nothing();
     test_back_after_idle_loss_nothing();
     test_back_with_pending_ul_runs_sr();
     test_sib1_registration_area();

@@ -3471,19 +3471,22 @@ static void engine_start_service_request_for_uplink(struct ue_context *ctx,
  * host sends is dropped and latched, and asks for nothing while no cell is
  * there (§5.6.1.1 needs NORMAL-SERVICE). The gNB keeps its RRC context of
  * the old link identity while heartbeats of it come, so the identity is
- * renewed, for the next RRCSetupRequest to be taken. A UE that is not
- * registered has no context to keep: the lower layer failure of its
- * procedure (§5.5.1.2.7 e) is the tick's step 5d.
+ * renewed, for the next RRCSetupRequest to be taken (renew; not after a
+ * change of serving cell, whose gNB holds no context of the identity at
+ * all). A UE that is not registered has no context to keep: the lower layer
+ * failure of its procedure (§5.5.1.2.7 e) is the tick's step 5d.
  */
-static void engine_on_effective_rlf(struct ue_context *ctx, uint64_t now_ms)
+static void engine_on_effective_rlf(struct ue_context *ctx, uint64_t now_ms,
+                                    bool renew)
 {
     struct ue_mm_env env;
     unsigned actions;
 
     if (ctx->mm.state != UE_MM_REGISTERED_HOME)
         return;
-    LOG_WRN(RAN, "radio link failure: 5GMM-REGISTERED.NO-CELL-AVAILABLE, "
-            "context kept");
+    if (renew)
+        LOG_WRN(RAN, "radio link failure: 5GMM-REGISTERED.NO-CELL-AVAILABLE, "
+                "context kept");
     env = engine_mm_env(ctx);
     actions = ue_mm_on_lower_layer_failure(&ctx->mm, now_ms, &env);
     if (ctx->rrc_state == UE_RRC_CONNECTED)
@@ -3491,7 +3494,8 @@ static void engine_on_effective_rlf(struct ue_context *ctx, uint64_t now_ms)
     engine_enter_rrc_idle(ctx, now_ms);
     ue_mm_on_no_cell(&ctx->mm, now_ms);
     ue_up_suspend_idle(&ctx->up);
-    engine_renew_link_identity(ctx);
+    if (renew)
+        engine_renew_link_identity(ctx);
     ctx->changed_flags |= UE_ENGINE_CHANGED_MM;
     engine_apply_mm_actions(ctx, actions, now_ms);
 }
@@ -3576,6 +3580,35 @@ static void engine_on_cell_back(struct ue_context *ctx, uint64_t now_ms)
 }
 
 /*
+ * The serving cell changed while RRC was not idle (also a gNB that restarted
+ * fast, its new link identity heard as a new cell): the connection is gone
+ * with the old cell, a radio link failure whose recovery is NAS's, on the
+ * new cell, at once (engine_on_cell_back: update f, service request or
+ * trigger a against the new cell's tracking area). The link identity is
+ * kept: the new cell's gNB holds no context of it, so there is nothing to
+ * be discarded and nothing to wait for (a renewal gate, if armed, stays as
+ * it is). The exception is the same gNB heard again after an interruption
+ * the tick did not see as a loss (same_gnb): it may still hold its context
+ * of the identity, so the identity is renewed as for a loss. A UE that is not registered has the lower layer failure of its
+ * procedure (§5.5.1.2.7 e, §5.5.1.3.7 e) and no context to recover.
+ */
+static void engine_on_cell_change_connected(struct ue_context *ctx,
+                                            uint64_t now_ms, bool same_gnb)
+{
+    if (ctx->mm.state == UE_MM_REGISTERED_HOME) {
+        engine_on_effective_rlf(ctx, now_ms, same_gnb);
+        engine_on_cell_back(ctx, now_ms);
+    } else {
+        struct ue_mm_env env = engine_mm_env(ctx);
+        unsigned actions = ue_mm_on_lower_layer_failure(&ctx->mm, now_ms,
+                                                        &env);
+
+        engine_enter_rrc_idle(ctx, now_ms);
+        engine_apply_mm_actions(ctx, actions, now_ms);
+    }
+}
+
+/*
  * REAL backend tick: drain NAS PDU queue and process each message.
  */
 static int engine_real_tick(struct ue_context *ctx, uint64_t now_ms)
@@ -3612,7 +3645,7 @@ static int engine_real_tick(struct ue_context *ctx, uint64_t now_ms)
     if (ctx->ran.state == UE_RAN_TRANSPORT_LOST) {
         if (!ctx->ran_lost_seen) {
             ctx->ran_lost_seen = true;
-            engine_on_effective_rlf(ctx, now_ms);
+            engine_on_effective_rlf(ctx, now_ms, true);
         }
     } else {
         /* The loss ended with a serving cell: coverage is back. */
@@ -3623,22 +3656,34 @@ static int engine_real_tick(struct ue_context *ctx, uint64_t now_ms)
     }
 
     /*
-     * 1c. Serving cell change (the transport wakes us on it). Recorded only:
-     * what a change while RRC CONNECTED means (RLF, reselection) is not
-     * decided here. cell_id is the transport's local counter, not an NCI.
+     * 1c. Serving cell change (the transport wakes us on it). cell_id is the
+     * transport's local counter, not an NCI. A change to another cell while
+     * RRC is not idle is a radio link failure with a cell at once.
      */
     if (atomic_load(&ctx->ran.serving_epoch) != ctx->ran_serving_epoch_seen) {
         struct ue_ran_serving_cell sc;
         bool has_cell = ue_ran_transport_get_serving_cell(&ctx->ran, &sc);
+        bool changed = has_cell && ctx->ran_had_serving_cell &&
+                       sc.cell_id != ctx->ran_serving_cell_id_seen;
 
         ctx->ran_serving_epoch_seen = sc.epoch;
-        if (has_cell && ctx->ran_had_serving_cell)
+        if (changed && ctx->rrc_state != UE_RRC_IDLE)
+            LOG_INF(RAN, "cell change in connected (id=%d): handled as "
+                    "radio link failure", sc.cell_id);
+        else if (changed)
             LOG_INF(RAN, "serving cell changed id=%d", sc.cell_id);
         else if (has_cell)   /* first cell: the transport logs it at INFO */
             LOG_DBG(RAN, "serving cell changed id=%d", sc.cell_id);
         ctx->ran_had_serving_cell = has_cell;
-        if (has_cell && ctx->ran.state == UE_RAN_TRANSPORT_CONNECTED)
+        if (changed && ctx->rrc_state != UE_RRC_IDLE)
+            engine_on_cell_change_connected(ctx, now_ms,
+                                            sc.sti == ctx->ran_serving_sti_seen);
+        else if (has_cell && ctx->ran.state == UE_RAN_TRANSPORT_CONNECTED)
             (void)engine_check_tai(ctx, now_ms);   /* a gNB heard before: its TAC is known */
+        if (has_cell) {
+            ctx->ran_serving_cell_id_seen = sc.cell_id;
+            ctx->ran_serving_sti_seen = sc.sti;
+        }
     }
 
     /*
