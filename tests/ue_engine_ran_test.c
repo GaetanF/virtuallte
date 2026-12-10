@@ -11843,6 +11843,50 @@ static void test_forbidden_ta_refuses_update_and_service_request(void)
            "re-checks the area ok\n");
 }
 
+/*
+ * The service request that recovers a lost connection (§5.6.1.1 i) is
+ * refused by 5GMM while T3346 runs (§5.6.1.7 c). What justified it (here a
+ * release request waiting for its answer, no data latched) is not lost with
+ * the refusal: T3346's expiry brings the request, once.
+ */
+static void test_recover_sr_refused_by_t3346_runs_at_its_expiry(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint8_t plain[256], psi, pti;
+    int before, n, setups;
+
+    (void)back_connected_ue(&r, &s);
+    before = r.ul_nas;
+    assert(ue_engine_request_disconnect(&r.e) == 0);
+    (void)rig_settle(&r);
+    assert(rig_wait_ul(&r, before, 3000));
+    n = rig_unprotect_ul(&r, &s, plain, sizeof(plain));
+    assert(n > 0 && ul_sm_type(plain, n, &psi, &pti) == SM_MT_REL_REQUEST);
+    rls_lose_cell(&r);
+    assert(r.e.ctx.ll_failure_while_connected);
+    ue_nas_timer_start(&r.e.ctx.mm.timers.t3346, rig_now(&r), 20000);
+
+    r.answer_hb = true;
+    assert(rig_pump(&r, 8000, ran_connected));
+    setups = r.setup_completes;
+    (void)rig_run_until(&r, 5000, 100, NULL);
+    assert(r.setup_completes == setups &&
+           r.e.ctx.mm.procedure == UE_MM_PROC_IDLE);
+    assert(ue_nas_timer_running(&r.e.ctx.mm.timers.t3346));
+
+    (void)rig_run_until(&r, 20000, 100, NULL);
+    assert(!ue_nas_timer_running(&r.e.ctx.mm.timers.t3346));
+    setups_wanted = setups + 1;
+    assert(rig_pump(&r, 8000, setups_reached));
+    assert(r.last_setup_nas[9] == 0x4c);
+    assert(r.e.ctx.mm.procedure == UE_MM_PROC_SERVICE_REQUEST);
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  recovery service request refused under T3346: it goes out at "
+           "the expiry ok\n");
+}
+
 int main(void)
 {
     printf("ue_engine_ran_test\n");
@@ -11983,6 +12027,7 @@ int main(void)
     test_forbidden_ta_registered_no_attempt_then_new_area();
     test_forbidden_ta_deregistered_no_attempt_then_new_area();
     test_forbidden_ta_refuses_update_and_service_request();
+    test_recover_sr_refused_by_t3346_runs_at_its_expiry();
     test_back_after_t3512_expired_runs_periodic();
     test_back_sr_first_keeps_the_periodic_update_owed();
     test_rlf_with_t3582_running_sr();

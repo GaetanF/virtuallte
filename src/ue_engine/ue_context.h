@@ -108,6 +108,11 @@ struct ue_context {
      * §5.5.1.3.2 f, §5.6.1.1 i, j): what the return of coverage starts
      * reads it, once (engine_on_cell_back). */
     bool ll_failure_while_connected;
+    /* The service request that recovers the connection a failure took
+     * (§5.6.1.1 i) was refused by a timer (T3346, T3525) or a forbidden
+     * tracking area: it is asked again until it starts or is no longer the
+     * way to recover. */
+    bool sr_recover_pending;
 
     /* Post-RRCSetupComplete tracking (REAL backend) */
     uint64_t rrc_setup_complete_ms;  /* timestamp of RRCSetupComplete sent */

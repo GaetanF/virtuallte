@@ -1251,6 +1251,7 @@ static void engine_forget_network_context(struct ue_context *ctx,
     ctx->ran_had_serving_cell = false;
     ctx->ran_lost_seen = false;
     ctx->ll_failure_while_connected = false;
+    ctx->sr_recover_pending = false;
 
     engine_drop_session(ctx, UE_SESS_INTERNET, why, 0);
     engine_drop_session(ctx, UE_SESS_IMS, why, 0);
@@ -3411,8 +3412,11 @@ static void engine_start_service_request_for_uplink(struct ue_context *ctx,
     enum ue_mm_sr_refusal why;
     bool connected;
 
-    if (ctx->mm.state != UE_MM_REGISTERED_HOME || !ctx->nas_sec.active)
+    if (ctx->mm.state != UE_MM_REGISTERED_HOME || !ctx->nas_sec.active) {
+        ctx->sr_recover_pending = false;
         return;
+    }
+    recover = recover || ctx->sr_recover_pending;
     connected = ctx->rrc_state == UE_RRC_CONNECTED && ctx->n1_connected;
     if (!connected && (ctx->rrc_state != UE_RRC_IDLE || ctx->n1_connected))
         return;
@@ -3431,6 +3435,11 @@ static void engine_start_service_request_for_uplink(struct ue_context *ctx,
     why = ue_mm_service_request_refusal(&ctx->mm,
                                         psis ? UE_SR_DATA : UE_SR_SIGNALLING,
                                         false, now_ms);
+    /* A refusal that time or the area ends keeps the recovery wanted; one
+     * that another procedure or substate causes leaves it to them. */
+    ctx->sr_recover_pending = recover &&
+        (why == UE_MM_SR_REFUSED_T3346 || why == UE_MM_SR_REFUSED_T3525 ||
+         why == UE_MM_SR_REFUSED_FORBIDDEN);
     if (why == UE_MM_SR_REFUSED_T3525 && ims && !ctx->mm.sr_blocked_t3525) {
         /* IMS registration signalling blocked by T3525: 5GMM records it,
          * once. */
@@ -3523,6 +3532,7 @@ static void engine_on_cell_back(struct ue_context *ctx, uint64_t now_ms)
     uint16_t psis;
 
     ctx->ll_failure_while_connected = false;
+    ctx->sr_recover_pending = false;
     if (ctx->mm.state != UE_MM_REGISTERED_HOME)
         return;
     ue_mm_on_cell_found(&ctx->mm);
