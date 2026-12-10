@@ -1967,6 +1967,60 @@ static void rig_sync_hb(struct engine_rig *r)
     assert(rig_pump(r, 1500, hb_newer_than_sync));
 }
 
+/*
+ * The rig's own model, not the engine's: a second RRCSetupRequest under an
+ * STI the gNB model holds a context for is discarded (fb_discarded), with no
+ * RRCSetup; one under another STI creates a context. The assertions
+ * "fb_discarded == 0" of the tests above mean nothing unless this holds.
+ */
+static void rig_send_setup_request_as(struct engine_rig *r, int fd,
+                                      uint64_t sti)
+{
+    struct sockaddr_in to = { .sin_family = AF_INET,
+                              .sin_port = htons(r->gnb.port),
+                              .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
+    static const uint8_t pdu[] = { 0x00 };
+    uint8_t wire[256];
+    int n = ue_rls_encode_pdu_transmission(&ue_rls_default_version, wire,
+                                           sizeof(wire), sti,
+                                           UE_RLS_PDU_TYPE_RRC, 0,
+                                           UE_RRC_CHANNEL_UL_CCCH, pdu,
+                                           sizeof(pdu));
+
+    assert(n > 0);
+    assert(sendto(fd, wire, (size_t)n, 0, (struct sockaddr *)&to,
+                  sizeof(to)) == n);
+}
+
+static void test_rig_fb_discards_same_sti_setup_request(void)
+{
+    static struct engine_rig r;
+    int fd = socket(AF_INET, SOCK_DGRAM, 0);
+    uint64_t dl0;
+
+    assert(fd >= 0);
+    rig_init(&r, "208010123456789");
+    r.fb_mode = true;
+    r.answer_setup = true;
+    rig_send_setup_request_as(&r, fd, 0x1111);
+    assert(rig_serve(&r, 500));
+    assert(r.setup_requests == 1 && r.fb_discarded == 0);
+    assert(r.fb_ctx_sti == 0x1111);
+    dl0 = r.dl_sent;                        /* the RRCSetup */
+    rig_send_setup_request_as(&r, fd, 0x1111);
+    assert(rig_serve(&r, 500));
+    assert(r.setup_requests == 2 && r.fb_discarded == 1);
+    assert(r.dl_sent == dl0);               /* no RRCSetup */
+    rig_send_setup_request_as(&r, fd, 0x2222);
+    assert(rig_serve(&r, 500));
+    assert(r.fb_discarded == 1 && r.fb_ctx_sti == 0x2222);
+    assert(r.dl_sent == dl0 + 1);
+
+    close(fd);
+    rig_deinit(&r);
+    printf("  the rig's gNB model discards a same-STI setup request ok\n");
+}
+
 static bool sti_ack_waiting(struct engine_rig *r)
 {
     return r->e.ctx.sti_ack_wait;
@@ -1977,10 +2031,11 @@ static bool setup_requests_two(struct engine_rig *r)
     return r->setup_requests >= 2;
 }
 
-/* Up to the local release of the first connection (T3510 on a silent
- * core), the UE's STI before it in *sti_first, and the T3511 start of the
- * next attempt passed: the engine wants to set up again, a new STI waits
- * for its acknowledgement. */
+/* A silent core and a gNB that keeps an RRC context per STI: up to the
+ * completion of the first RRC setup, the UE's STI in *sti_first. The tests
+ * then run on to the T3510 release, which renews it. The heartbeat timeout
+ * is raised so that the cell cannot expire in their silent windows: they
+ * bound the windows by assertions, not by the cell's life. */
 static void rig_to_renewal(struct engine_rig *r, uint64_t *sti_first)
 {
     rig_init(r, "208010123456789");
@@ -1990,6 +2045,7 @@ static void rig_to_renewal(struct engine_rig *r, uint64_t *sti_first)
     assert(ue_engine_set_radio(&r->e, true) == 0);
     assert(rig_pump(r, 3000, core_silent_completed));
     *sti_first = r->ue_sti_seen;
+    ue_ran_transport_test_set_hb_timeout(&r->e.ctx.ran, 30000);
 }
 
 /* The new STI is not acknowledged: nothing is sent, however long the RRC
@@ -2008,8 +2064,8 @@ static void test_setup_waits_for_ack_of_new_sti(void)
     assert(r.e.ctx.sti_ack_wait);
     rig_advance(&r, 11000);                  /* T3511 has run out */
     before = r.setup_requests;
-    /* The cell is not lost in that time (2000 ms from its last ack). */
-    (void)rig_pump(&r, 900, NULL);
+    /* Two heartbeat intervals with no ack of the new STI. */
+    (void)rig_pump(&r, 2 * 1000 + 200, NULL);
     printf("  new STI not acknowledged: setup_requests=%d (was %d) wait=%d\n",
            r.setup_requests, before, (int)r.e.ctx.sti_ack_wait);
     assert(r.setup_requests == before);
@@ -2063,6 +2119,7 @@ static void test_other_cell_ack_does_not_open_gate(void)
 
     rig_init(&r, "208010123456789");
     rig_add_cell2(&r, 0x0102030405060708ull, -90);
+    ue_ran_transport_test_set_hb_timeout(&r.e.ctx.ran, 30000);
     r.fb_mode = true;
     r.core_silent = true;
     r.answer_setup = true;
@@ -2078,7 +2135,7 @@ static void test_other_cell_ack_does_not_open_gate(void)
     assert(r.e.ctx.sti_ack_wait);
     rig_advance(&r, 11000);
     before = r.setup_requests;
-    assert(rig_pump(&r, 1300, NULL));
+    assert(rig_pump(&r, 2500, NULL));
     printf("  other cell: B acks %d (+%d), A held %d, setup_requests=%d "
            "(was %d) wait=%d\n", r.cell2_acks, r.cell2_acks - base,
            r.held_count, r.setup_requests, before,
@@ -2201,7 +2258,7 @@ static void test_entropy_failure_keeps_sti(void)
     assert(r.e.ctx.ran.sti == sti_first);
     rig_advance(&r, 11000);
     before = r.setup_requests;
-    (void)rig_pump(&r, 600, NULL);
+    (void)rig_pump(&r, 2 * 1000 + 200, NULL);
     printf("  entropy failure: sti %s setup_requests=%d (was %d) wait=%d\n",
            r.ue_sti_seen == sti_first ? "kept" : "changed",
            r.setup_requests, before, (int)r.e.ctx.sti_ack_wait);
@@ -10444,6 +10501,7 @@ int main(void)
     test_three_silent_core_windows_keep_trying();
     test_unanswered_setup_keeps_registering();
     confirm_5c_5e_retick();
+    test_rig_fb_discards_same_sti_setup_request();
     test_local_release_renews_sti();
     test_setup_waits_for_ack_of_new_sti();
     test_rrc_release_keeps_sti();

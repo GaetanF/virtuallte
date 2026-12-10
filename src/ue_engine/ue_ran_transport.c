@@ -731,8 +731,13 @@ int ue_ran_transport_renew_sti(struct ue_ran_transport_ctx *t,
     t->gate_open_wake = false;
     if (ack_seq_at_renewal)
         *ack_seq_at_renewal = t->renew_base;
-    if (t->state != UE_RAN_TRANSPORT_IDLE)
+    if (t->state != UE_RAN_TRANSPORT_IDLE) {
         send_heartbeats_locked(t);
+        /* This heartbeat reaches every endpoint, a freshly resolved one
+         * too: a kick still pending would only add a heartbeat whose ack
+         * cannot be told from the renewal's. */
+        atomic_store(&t->hb_now, false);
+    }
     pthread_mutex_unlock(&t->link_lock);
     if (rc == 0)
         LOG_DBG(RAN, "RLS STI renewed");
