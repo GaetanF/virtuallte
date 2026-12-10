@@ -434,9 +434,12 @@ static void engine_enter_rrc_idle(struct ue_context *ctx, uint64_t now_ms)
 }
 
 /*
- * RRCRelease: the connection is gone, RRC is idle again. MM keeps its
- * state: a registration still wanted (a retry after a reject) gets a fresh
- * RRC setup at step 5b; a registered UE stays registered, in 5GMM-IDLE.
+ * RRCRelease: the connection is gone, RRC is idle again. A Registration
+ * Request still waiting for its answer is aborted and its attempt counted
+ * (§5.5.1.2.7 e, §5.5.1.3.7 e): T3511 or T3502 holds the next one. With no
+ * request out, MM keeps its state: a registration still wanted (a retry
+ * after a reject) gets a fresh RRC setup at step 5b; a registered UE stays
+ * registered, in 5GMM-IDLE.
  */
 static void engine_apply_mm_actions(struct ue_context *ctx, unsigned actions,
                                     uint64_t now_ms);
@@ -445,12 +448,12 @@ static void engine_handle_rrc_release(struct ue_context *ctx, uint64_t now_ms)
 {
     unsigned actions = UE_MM_ACT_NONE;
 
-    /* A request whose answer was discarded (§5.3.20.2 #62) waits for this
-     * release: "release of the NAS signalling connection received from
-     * lower layers before the REGISTRATION ACCEPT or REGISTRATION REJECT
-     * message is received" (§5.5.1.2.7 e, §5.5.1.3.7 e) counts the
-     * attempt. */
-    if (ctx->mm.answer_discarded) {
+    /* "Release of the NAS signalling connection received from lower
+     * layers before the REGISTRATION ACCEPT or REGISTRATION REJECT message
+     * is received" (§5.5.1.2.7 e, §5.5.1.3.7 e) aborts the procedure and
+     * counts the attempt, whether T3510 still supervises the request or
+     * its answer was discarded (§5.3.20.2 #62) and this release awaited. */
+    if (ue_mm_answer_awaited(&ctx->mm)) {
         struct ue_mm_env mm_env = engine_mm_env(ctx);
 
         actions = ue_mm_on_lower_layer_failure(&ctx->mm, now_ms, &mm_env);

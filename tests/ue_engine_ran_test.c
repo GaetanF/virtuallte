@@ -7217,6 +7217,132 @@ static void test_ue_dereg_radio_cycle_then_attach(void)
            "the attach does ok\n");
 }
 
+/*
+ * The NAS signalling connection released by the lower layers while a
+ * Registration Request waits for its answer (TS 24.501 §5.5.1.2.7 e,
+ * 24501.txt:7749-7750: "Lower layer failure or release of the NAS
+ * signalling connection received from lower layers before the REGISTRATION
+ * ACCEPT or REGISTRATION REJECT message is received. The UE shall abort the
+ * registration procedure for initial registration and proceed as described
+ * below"; for an update §5.5.1.3.7 e, 9133-9134, "The UE shall abort the
+ * registration procedure and proceed as described below"). Below, for cases
+ * c, d, d1 and e: the attempt counter grows; under 5 T3511 holds the next
+ * attempt, at 5 T3502 does. The core never answers here (core_silent).
+ */
+static bool rrc_idle_no_procedure(struct engine_rig *r)
+{
+    return r->e.ctx.rrc_state == UE_RRC_IDLE &&
+           r->e.ctx.mm.procedure == UE_MM_PROC_IDLE;
+}
+
+/*
+ * One unanswered attempt ended by an RRCRelease: the attempt is counted
+ * (counter == attempt), no request leaves while the back-off timer runs
+ * (8 s of virtual time under T3511's 10 s), and the timer it leaves is
+ * T3511 below 5, T3502 at 5. Returns with the back-off still running.
+ */
+static void release_counts_attempt(struct engine_rig *r, unsigned attempt,
+                                   bool update)
+{
+    int setups = r->setup_requests, regs = r->reg_requests, ul = r->ul_nas;
+
+    rig_send_rrc_release(r);
+    assert(rig_pump(r, 3000, rrc_idle_no_procedure));
+    (void)rig_run_until(r, 8000, 100, NULL);
+    printf("  release %u before the answer: mm=%d substate=%d counter=%u "
+           "t3510=%d t3511=%d t3502=%d setup_requests=%d->%d "
+           "reg_requests=%d->%d ul_nas=%d->%d\n", attempt,
+           (int)r->e.ctx.mm.state, (int)r->e.ctx.mm.substate,
+           (unsigned)r->e.ctx.mm.attempt_counter,
+           (int)ue_nas_timer_running(&r->e.ctx.mm.timers.t3510),
+           (int)ue_nas_timer_running(&r->e.ctx.mm.timers.t3511),
+           (int)ue_nas_timer_running(&r->e.ctx.mm.timers.t3502),
+           setups, r->setup_requests, regs, r->reg_requests, ul, r->ul_nas);
+    assert(r->e.ctx.mm.attempt_counter == attempt);
+    assert(!ue_nas_timer_running(&r->e.ctx.mm.timers.t3510));
+    assert(r->e.ctx.mm.procedure == UE_MM_PROC_IDLE);
+    assert(r->e.ctx.mm.register_requested);
+    assert(r->setup_requests == setups);
+    assert(r->reg_requests == regs);
+    assert(r->ul_nas == ul);
+    if (update) {
+        assert(r->e.ctx.mm.state == UE_MM_REGISTERED_HOME);
+    } else {
+        assert(r->e.ctx.mm.state == UE_MM_DEREGISTERED);
+        assert(r->e.ctx.mm.substate == UE_MM_SUB_ATTEMPTING_REGISTRATION);
+    }
+    if (attempt < 5) {
+        assert(ue_nas_timer_running(&r->e.ctx.mm.timers.t3511));
+        assert(!ue_nas_timer_running(&r->e.ctx.mm.timers.t3502));
+    } else {
+        assert(ue_nas_timer_running(&r->e.ctx.mm.timers.t3502));
+        assert(!ue_nas_timer_running(&r->e.ctx.mm.timers.t3511));
+        if (update)
+            assert(r->e.ctx.mm.substate ==
+                   UE_MM_SUB_ATTEMPTING_REGISTRATION_UPDATE);
+    }
+}
+
+/* T3511 expires: the next attempt leaves in a new RRCSetupComplete. */
+static void t3511_next_attempt(struct engine_rig *r)
+{
+    uint64_t at = r->e.ctx.mm.timers.t3511.expires_ms;
+
+    setups_wanted = r->setup_completes + 1;
+    rig_advance(r, at > rig_now(r) ? at - rig_now(r) : 0);
+    assert(rig_pump(r, 5000, setups_reached));
+    assert(rig_pump(r, 500, wait_core_set));
+}
+
+static void test_release_before_initial_answer_counts_attempt(void)
+{
+    static struct engine_rig r;
+
+    rig_init(&r, "208010123456789");
+    r.answer_setup = true;
+    r.core_silent = true;
+    assert(ue_engine_set_radio(&r.e, true) == 0);
+    assert(rig_pump(&r, 3000, core_silent_completed));
+    assert(rig_pump(&r, 500, wait_core_set));
+    for (unsigned i = 1; i <= 5; i++) {
+        release_counts_attempt(&r, i, false);
+        if (i < 5)
+            t3511_next_attempt(&r);
+    }
+    assert(r.reg_requests == 5);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  a release before the initial registration's answer counts "
+           "the attempt, T3511 then T3502 ok\n");
+}
+
+static void test_release_before_update_answer_counts_attempt(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    int before;
+
+    rig_init(&r, "208010123456789");
+    assert(rig_register(&r, &s));
+    r.core_silent = true;
+    before = r.ul_nas;
+    assert(ue_engine_request_mobility_update(&r.e) == 0);
+    (void)rig_settle(&r);
+    assert(rig_wait_ul(&r, before, 3000));
+    assert(ue_nas_timer_running(&r.e.ctx.mm.timers.t3510));
+    for (unsigned i = 1; i <= 5; i++) {
+        release_counts_attempt(&r, i, true);
+        if (i < 5)
+            t3511_next_attempt(&r);
+    }
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  a release before the update's answer counts the attempt, "
+           "T3511 then T3502 ok\n");
+}
+
 int main(void)
 {
     printf("ue_engine_ran_test\n");
@@ -7347,6 +7473,8 @@ int main(void)
     test_ue_dereg_releases_sessions_and_stays_deregistered();
     test_ue_dereg_from_idle_protected_initial_nas();
     test_ue_dereg_radio_cycle_then_attach();
+    test_release_before_initial_answer_counts_attempt();
+    test_release_before_update_answer_counts_attempt();
     printf("ue_engine_ran_test: all passed\n");
     return 0;
 }
