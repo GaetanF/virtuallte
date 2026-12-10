@@ -215,6 +215,9 @@ struct loopback {
     int ul_dropped;          /* uplink RRC PDUs dropped for want of a context */
     int setup_requests;      /* RRCSetupRequests received */
     int registration_requests;   /* Registration Requests received */
+    bool accept_guti;        /* the Accept assigns a 5G-GUTI */
+    int dereg_requests;      /* Deregistration Requests (UE originating) */
+    int dereg_switch_off;    /* ... of them with the switch-off bit */
 };
 
 static void loopback_auth(struct loopback *lb)
@@ -392,6 +395,12 @@ static void loopback_handle(struct loopback *lb, const uint8_t *wire,
     }
     if (plain[0] == 0x7e && plain[1] == 0 && plain[2] == NAS_MSG_REGISTRATION_REQUEST)
         lb->registration_requests++;
+    if (plain[0] == 0x7e && plain[1] == 0 &&
+        plain[2] == NAS_MSG_DEREGISTRATION_REQUEST_UE) {
+        lb->dereg_requests++;
+        if (plen >= 4 && (plain[3] & 0x08))     /* §9.11.3.20, bit 4 */
+            lb->dereg_switch_off++;
+    }
     if (lb->core_silent) {
         if (plen >= 10 && plain[2] == 0x67 && plain[6] == 0x2e &&
             plain[9] == NAS_MSG_PDU_SESSION_EST_REQUEST) {
@@ -451,14 +460,17 @@ static void loopback_handle(struct loopback *lb, const uint8_t *wire,
         lb->auth = true;
         send_protected(lb->fd, &lb->ue, 3, 0, smc, sizeof(smc), &lb->keys);
     } else if (plain[2] == NAS_MSG_SECURITY_MODE_COMPLETE && !lb->security) {
-        const uint8_t accept[] = { 0x7e,0,NAS_MSG_REGISTRATION_ACCEPT,1,1 };
+        const uint8_t accept[] = { 0x7e,0,NAS_MSG_REGISTRATION_ACCEPT,1,1,
+                                   /* 5G-GUTI (§9.11.3.4, IEI 77) */
+                                   0x77,0x00,0x0b,0xf2,0x02,0xf8,0x10,
+                                   0x01,0x00,0x40,0x00,0x00,0x00,0x01 };
         /* NEA0: the Registration Request in the NAS container is clear. */
         lb->suci_smc = contains_bits(plain, (size_t)plen, lb->sub->suci,
                                      sizeof(lb->sub->suci));
         lb->security = true;
         lb->smc_completes++;
-        send_protected(lb->fd, &lb->ue, 2, lb->seq++, accept, sizeof(accept),
-                       &lb->keys);
+        send_protected(lb->fd, &lb->ue, 2, lb->seq++, accept,
+                       lb->accept_guti ? sizeof(accept) : 5, &lb->keys);
     } else if (lb->security && plen >= 10 && plain[2] == 0x67 &&
                plain[6] == 0x2e && plain[9] == NAS_MSG_PDU_SESSION_EST_REQUEST) {
         uint8_t psi = plain[7], pti = plain[8];
@@ -1097,6 +1109,76 @@ static bool release_dropped(const struct loopback *lb)
     return lb->ul_dropped >= 1;
 }
 
+static bool got_dereg(const struct loopback *lb)
+{
+    return lb->dereg_requests >= 1;
+}
+
+/* The daemon stops: the registered UE is switched off. */
+static void test_daemon_stop_sends_switch_off_dereg(void)
+{
+    struct loopback lb = { .seq = 1, .sub = &default_subscriber,
+                           .auth_failure_cause = -1, .accept_guti = true };
+    struct ue_engine_snapshot snap;
+    uint64_t t0, took;
+
+    start_ue(&lb, NULL);
+    assert(loopback_pump(&lb, 10000, both_up));
+    assert(snapshot_matches(UE_SM_ACTIVE, &snap));
+    assert(lb.dereg_requests == 0);
+    t0 = ue_timers_now_ms();
+    state_bridge_shutdown_default();
+    took = ue_timers_now_ms() - t0;
+    assert(loopback_pump(&lb, 2000, got_dereg));
+    (void)loopback_pump(&lb, 300, NULL);          /* nothing more follows */
+    printf("  daemon stop: %d Deregistration Request(s), %d with switch-off, "
+           "shutdown took %llu ms\n", lb.dereg_requests, lb.dereg_switch_off,
+           (unsigned long long)took);
+    assert(lb.dereg_requests == 1 && lb.dereg_switch_off == 1);
+    assert(took < 5000);
+    close(lb.fd);
+}
+
+/*
+ * Nothing is sent by a stopping daemon whose UE is not registered (here:
+ * in the middle of the authentication) or has been switched off already
+ * by the host (one Deregistration Request, the radio-off one, and no
+ * second one at the stop).
+ */
+static void test_daemon_stop_not_registered_sends_nothing(void)
+{
+    struct loopback lb = { .seq = 1, .sub = &default_subscriber,
+                           .auth_failure_cause = -1, .stop_during_auth = true };
+    struct ue_engine_snapshot snap;
+
+    start_ue(&lb, NULL);
+    (void)loopback_pump(&lb, 10000, NULL);
+    assert(lb.setup_complete && !lb.security);
+    state_bridge_shutdown_default();
+    (void)loopback_pump(&lb, 500, NULL);
+    printf("  daemon stop while registering: %d Deregistration Request(s)\n",
+           lb.dereg_requests);
+    assert(lb.dereg_requests == 0);
+    close(lb.fd);
+
+    memset(&lb, 0, sizeof(lb));
+    lb.seq = 1;
+    lb.sub = &default_subscriber;
+    lb.auth_failure_cause = -1;
+    lb.accept_guti = true;
+    start_ue(&lb, NULL);
+    assert(loopback_pump(&lb, 10000, both_up));
+    assert(snapshot_matches(UE_SM_ACTIVE, &snap));
+    assert(state_bridge_set_radio(false) == 0);
+    assert(loopback_pump(&lb, 2000, got_dereg));
+    state_bridge_shutdown_default();
+    (void)loopback_pump(&lb, 500, NULL);
+    printf("  radio off then daemon stop: %d Deregistration Request(s)\n",
+           lb.dereg_requests);
+    assert(lb.dereg_requests == 1 && lb.dereg_switch_off == 1);
+    close(lb.fd);
+}
+
 /*
  * What a restarted gNB drops is counted, a Registration Request included
  * (TS 24.501 §8.2.6, message type 0x41): a well-formed ULInformationTransfer
@@ -1271,6 +1353,8 @@ int main(void)
     test_core_restart_plain_identity_request_discarded();
     test_core_restart_plain_reject9_discarded();
     test_dropped_registration_request_is_counted();
+    test_daemon_stop_sends_switch_off_dereg();
+    test_daemon_stop_not_registered_sends_nothing();
     repro_gnb_fast_restart();
     repro_ul_nas_unanswered_after_gnb_restart();
     return 0;

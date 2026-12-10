@@ -638,6 +638,23 @@ fail:
     return -1;
 }
 
+/*
+ * A stopping daemon is a UE being switched off (§5.5.2.2.1, 24501.txt:9347):
+ * a registered UE sends one Deregistration Request with the switch-off
+ * indication, over the transport still open, and waits for no answer
+ * (§5.5.2.2.2, 9354: the procedure is complete at the AMF's receipt, no
+ * Accept). It is the radio-off path of the
+ * running daemon (ue_engine_set_radio), which sends nothing when the UE is
+ * not registered or has no RAN link. Nothing of the NAS context is kept.
+ * The engine thread is gone: the lock is the one its commands run under.
+ */
+static void bridge_switch_off(struct state_bridge *b)
+{
+    pthread_mutex_lock(&b->engine_lock);
+    (void)ue_engine_set_radio(&b->engine, false);
+    pthread_mutex_unlock(&b->engine_lock);
+}
+
 void state_bridge_destroy(struct state_bridge *bridge)
 {
     if (bridge) {
@@ -655,6 +672,7 @@ void state_bridge_destroy(struct state_bridge *bridge)
         if (bridge->engine_thread_started)
             pthread_join(bridge->engine_thread, NULL);
         ims_service_stop(bridge->ims);
+        bridge_switch_off(bridge);
         ue_engine_stop(&bridge->engine);
         ue_engine_deinit(&bridge->engine);
         ims_service_destroy(bridge->ims);
