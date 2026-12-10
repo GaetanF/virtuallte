@@ -8475,6 +8475,11 @@ static int rrc_random_fails(uint64_t *out)
     return -1;
 }
 
+static bool setup_attempted(struct engine_rig *r)
+{
+    return r->e.ctx.rrc_state == UE_RRC_SETUP_REQUESTED;
+}
+
 static void test_setup_request_without_entropy(void)
 {
     static struct engine_rig r;
@@ -8485,7 +8490,8 @@ static void test_setup_request_without_entropy(void)
     r.answer_hb = true;
     r.answer_setup = false;
     assert(ue_engine_set_radio(&r.e, true) == 0);
-    (void)rig_pump(&r, 1500, NULL);
+    assert(rig_pump(&r, 5000, setup_attempted));
+    (void)rig_pump(&r, 200, NULL);   /* a request sent would be served */
     printf("  no entropy: setup_requests=%d rrc=%d next=%llu now=%llu\n",
            r.setup_requests, (int)r.e.ctx.rrc_state,
            (unsigned long long)ue_engine_next_deadline(&r.e),
@@ -8505,6 +8511,104 @@ static void test_setup_request_without_entropy(void)
     (void)ue_engine_set_radio(&r.e, false);
     rig_deinit(&r);
     printf("  no entropy: no request, retried 3 s later ok\n");
+}
+
+/*
+ * Registered, but with no TAI list (the rig's own Accept carries none):
+ * the registration area is empty, the current cell's tracking area is not
+ * in it, and the NAS provides no 5G-S-TMSI though it holds the 5G-GUTI
+ * (24501.txt:3550): the request is random, the complete carries none.
+ */
+static void test_registered_without_tai_list_uses_random(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    struct rrc_ul_setup_request rq;
+    struct rrc_ul_setup_complete cpl;
+
+    rig_init(&r, "208010123456789");
+    assert(rig_register(&r, &s));
+    assert(!r.e.ctx.tai_list_valid && r.e.ctx.guti_len == 11);
+    rig_send_rrc_release(&r);
+    assert(rig_pump(&r, 3000, rrc_idle));
+    setups_wanted = r.setup_completes + 1;
+    assert(ue_engine_request_mobility_update(&r.e) == 0);
+    assert(rig_pump(&r, 5000, setups_reached));
+    read_last_setup_request(&r, &rq);
+    assert(rrc_ul_read_setup_complete(r.last_setup_cpl, r.last_setup_cpl_len,
+                                      &cpl) == 0);
+    printf("  registered, no TAI list: identity %u/%010llx, complete "
+           "s-tmsi %d, guti_len %zu\n", rq.identity_choice,
+           (unsigned long long)rq.identity, (int)cpl.has_s_tmsi,
+           r.e.ctx.guti_len);
+    assert(r.e.ctx.mm.state == UE_MM_REGISTERED_HOME ||
+           ue_mm_answer_awaited(&r.e.ctx.mm));
+    assert(r.e.ctx.guti_len == 11);
+    assert(rq.identity_choice == 1);
+    assert(rq.identity != (r.e.ctx.ran.sti & RRC_ID39_MASK));
+    assert(rq.cause == 3);
+    assert(!cpl.has_s_tmsi);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  registered with no registration area: random identity ok\n");
+}
+
+/*
+ * The registration a Configuration Update Command asked for ("registration
+ * requested", the Command carrying nothing else): the NAS provides neither
+ * the 5G-S-TMSI nor the GUAMI (24501.txt:3535-3539), so the request is
+ * random. The next update, a plain mobility one, carries Part1 again.
+ */
+static void test_config_update_registration_uses_random(void)
+{
+    static const uint8_t tai1[] = { 0x00, 0x02, 0xf8, 0x10, 0x00, 0x00, 0x01 };
+    static struct engine_rig r;
+    struct rig_sec s;
+    struct rrc_ul_setup_request rq;
+    struct rrc_ul_setup_complete cpl;
+
+    rig_init(&r, "208010123456789");
+    assert(rig_register_accept(&r, &s, UE_NIA2, UE_NEA2, accept_guti_tai,
+                               sizeof(accept_guti_tai)));
+    red_command_answered(&r, &s, true, true);
+    assert(r.e.ctx.mm.config_update_registration_pending);
+    setups_wanted = r.setup_completes + 1;
+    rig_send_rrc_release(&r);
+    assert(rig_pump(&r, 5000, setups_reached));
+    read_last_setup_request(&r, &rq);
+    assert(rrc_ul_read_setup_complete(r.last_setup_cpl, r.last_setup_cpl_len,
+                                      &cpl) == 0);
+    printf("  configuration update registration: identity %u/%010llx, "
+           "complete s-tmsi %d, trigger %d\n", rq.identity_choice,
+           (unsigned long long)rq.identity, (int)cpl.has_s_tmsi,
+           (int)r.e.ctx.mm.pending_reg_trigger);
+    assert(r.e.ctx.mm.pending_reg_trigger == UE_MM_REG_TRIGGER_CONFIG_UPDATE);
+    assert(r.e.ctx.tai_list_valid && r.e.ctx.guti_len == 11);
+    assert(rq.identity_choice == 1 && rq.cause == 3);
+    assert(!cpl.has_s_tmsi);
+
+    accept_with_tai(&r, &s, tai1, sizeof(tai1));
+    assert(r.e.ctx.mm.state == UE_MM_REGISTERED_HOME);
+    rig_send_rrc_release(&r);
+    assert(rig_pump(&r, 3000, rrc_idle));
+    setups_wanted = r.setup_completes + 1;
+    assert(ue_engine_request_mobility_update(&r.e) == 0);
+    assert(rig_pump(&r, 5000, setups_reached));
+    read_last_setup_request(&r, &rq);
+    assert(rrc_ul_read_setup_complete(r.last_setup_cpl, r.last_setup_cpl_len,
+                                      &cpl) == 0);
+    printf("  then a mobility update: identity %u/%010llx, complete s-tmsi "
+           "%d/%03llx\n", rq.identity_choice,
+           (unsigned long long)rq.identity, (int)cpl.has_s_tmsi,
+           (unsigned long long)cpl.s_tmsi);
+    assert(rq.identity_choice == 0 && rq.identity == 0x0212345678ull);
+    assert(cpl.has_s_tmsi && cpl.s_tmsi_choice == 1 && cpl.s_tmsi == 0x082);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  configuration update registration: random identity, then "
+           "Part1 again ok\n");
 }
 
 int main(void)
@@ -8661,6 +8765,8 @@ int main(void)
     test_registered_uses_tmsi_part1();
     test_deregistered_uses_random_identity();
     test_setup_request_without_entropy();
+    test_registered_without_tai_list_uses_random();
+    test_config_update_registration_uses_random();
     printf("ue_engine_ran_test: all passed\n");
     return 0;
 }
