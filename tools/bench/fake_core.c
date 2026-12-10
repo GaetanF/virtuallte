@@ -249,9 +249,13 @@ static void send_auth(struct ue *u)
     send_nas(u, nas, 42);
 }
 
-static void send_protected(struct ue *u, uint8_t sht, uint8_t seq,
+/* Every protected DL message takes the UE's next DL NAS COUNT, the Security
+ * Mode Command included: the UE drops a replayed or non-increasing count
+ * (TS 24.501 §4.4.3). */
+static void send_protected(struct ue *u, uint8_t sht,
                            const uint8_t *plain, size_t len)
 {
+    uint8_t seq = u->seq++;
     uint8_t pdu[256] = { 0x7e, sht, 0,0,0,0, seq };
     uint32_t mac;
 
@@ -284,7 +288,7 @@ static bool send_dl_sm(struct ue *u, uint8_t psi, const uint8_t *sm,
     m[n++] = (uint8_t)(sm_len >> 8); m[n++] = (uint8_t)sm_len;
     memcpy(m + n, sm, sm_len); n += sm_len;
     m[n++] = 0x12; m[n++] = psi;
-    send_protected(u, 2, u->seq++, m, n);
+    send_protected(u, 2, m, n);
     return true;
 }
 
@@ -632,11 +636,11 @@ static void serve(const uint8_t *wire, size_t n, const struct sockaddr_in *from)
             return;
         }
         u->auth = true;
-        send_protected(u, 3, 0, smc, sizeof(smc));
+        send_protected(u, 3, smc, sizeof(smc));
     } else if (plain[2] == NAS_MSG_SECURITY_MODE_COMPLETE && !u->security) {
         const uint8_t accept[] = { 0x7e,0,NAS_MSG_REGISTRATION_ACCEPT,1,1 };
         u->security = true;
-        send_protected(u, 2, u->seq++, accept, sizeof(accept));
+        send_protected(u, 2, accept, sizeof(accept));
         note(u, "registered");
     } else if (u->security && plen >= 10 && plain[2] == 0x67 &&
                plain[6] == 0x2e) {

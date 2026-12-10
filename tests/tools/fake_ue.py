@@ -149,8 +149,24 @@ class Ue:
         while time.monotonic() < end:
             got = self._next_pdu(max(end - time.monotonic(), 0.001))
             if got and got[0] == CH_DL_DCCH:
-                return dl_rrc_nas(got[1])
+                nas = dl_rrc_nas(got[1])
+                self._check_dl_count(nas)
+                return nas
         return None
+
+    def _check_dl_count(self, nas):
+        """The UE's downlink anti-replay rule (TS 24.501 §4.4.3): the DL NAS
+        sequence number of a protected message must exceed the last one. A
+        Security Mode Command (SHT 3) starts a new context."""
+        if nas[1] == 0:
+            return
+        seq = nas[6]
+        if nas[1] == 3:
+            self._dl_seq = None
+        last = getattr(self, "_dl_seq", None)
+        assert last is None or seq > last, \
+            "DL NAS COUNT %d not above %d (the UE would discard it)" % (seq, last)
+        self._dl_seq = seq
 
     def recv_ccch(self, timeout=2.0):
         end = time.monotonic() + timeout
