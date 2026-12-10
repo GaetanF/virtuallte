@@ -11725,6 +11725,124 @@ static void test_accept_tai_list_leaves_forbidden_lists(void)
            "forbidden lists ok\n");
 }
 
+/*
+ * A serving tracking area in a forbidden list: the UE starts no
+ * registration, update or service request there (§5.3.13), whatever asks;
+ * once the broadcast tracking area is another one, it proceeds.
+ */
+static void ta_release_and_run(struct engine_rig *r)
+{
+    rig_send_rrc_release(r);
+    assert(rig_pump(r, 3000, rrc_idle));
+    (void)rig_run_until(r, 20000, 100, NULL);
+}
+
+static void test_forbidden_ta_registered_no_attempt_then_new_area(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    int setups;
+
+    (void)back_connected_ue(&r, &s);
+    sib1_send(&r, 1);
+    ta_reject_update(&r, &s, 13);
+    assert(r.e.ctx.mm.state == UE_MM_REGISTERED_HOME &&
+           r.e.ctx.mm.substate == UE_MM_SUB_PLMN_SEARCH);
+    setups = r.setup_completes;
+    ta_release_and_run(&r);
+    /* Asked for, refused: nothing is sent, nothing is recorded. */
+    assert(ue_engine_request_mobility_update(&r.e) == 0);
+    assert(ue_engine_request_periodic_update(&r.e) == 0);
+    (void)rig_run_until(&r, 20000, 100, NULL);
+    assert(r.setup_completes == setups && r.e.ctx.rrc_state == UE_RRC_IDLE);
+    assert(r.e.ctx.mm.procedure == UE_MM_PROC_IDLE &&
+           !r.e.ctx.mm.register_requested);
+    assert(r.e.ctx.mm.forbidden_refusal_noted);
+    /* A SIB1 of the same area changes nothing. */
+    sib1_send(&r, 1);
+    assert(r.setup_completes == setups &&
+           r.e.ctx.mm.substate == UE_MM_SUB_PLMN_SEARCH);
+    /* Another area: normal service, and the update that area asks for. */
+    setups_wanted = setups + 1;
+    sib1_send(&r, 2);
+    assert(rig_pump(&r, 8000, setups_reached));
+    assert(r.e.ctx.mm.procedure == UE_MM_PROC_REGISTRATION);
+    assert(r.e.ctx.mm.pending_reg_trigger == UE_MM_REG_TRIGGER_MOBILITY_CHANGE);
+    assert(!r.e.ctx.mm.forbidden_refusal_noted);
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  forbidden TA (#13): no attempt there, the update of another "
+           "area goes out ok\n");
+}
+
+/* #12 on an update leaves the UE DEREGISTERED.LIMITED-SERVICE: it does not
+ * register again in that area (T3540 included), it does in another. */
+static void test_forbidden_ta_deregistered_no_attempt_then_new_area(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    int setups;
+
+    (void)back_connected_ue(&r, &s);
+    sib1_send(&r, 1);
+    ta_reject_update(&r, &s, 12);
+    assert(r.e.ctx.mm.state == UE_MM_DEREGISTERED &&
+           r.e.ctx.mm.substate == UE_MM_SUB_LIMITED_SERVICE);
+    setups = r.setup_completes;
+    ta_release_and_run(&r);
+    assert(r.setup_completes == setups);
+    assert(r.e.ctx.mm.state == UE_MM_DEREGISTERED &&
+           r.e.ctx.mm.procedure == UE_MM_PROC_IDLE &&
+           !r.e.ctx.mm.register_requested);
+    setups_wanted = setups + 1;
+    sib1_send(&r, 2);
+    assert(rig_pump(&r, 8000, setups_reached));
+    assert(r.e.ctx.mm.procedure == UE_MM_PROC_REGISTRATION);
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  forbidden TA (#12): no registration there, one in another "
+           "area ok\n");
+}
+
+/* A registered UE in normal service moves into a forbidden area: no update
+ * (the area is not in its list) and no service request; back in its
+ * registration area both are possible. The refused update is not taken as
+ * checked, so the area is looked at again. */
+static void test_forbidden_ta_refuses_update_and_service_request(void)
+{
+    static const uint8_t plmn[3] = {0x02, 0xF8, 0x10};
+    static struct engine_rig r;
+    struct rig_sec s;
+    int setups;
+
+    (void)sr_idle_ue(&r, &s);
+    ue_forbidden_add_ta(&r.e.ctx.forbidden, true, plmn, 5, false, rig_now(&r),
+                        0);
+    setups = r.setup_completes;
+    sib1_send(&r, 5);
+    assert(r.e.ctx.mm.ta_forbidden);
+    assert(!(r.e.ctx.tai_checked_valid && r.e.ctx.tai_checked_tac == 5));
+    assert(r.setup_completes == setups &&
+           r.e.ctx.mm.procedure == UE_MM_PROC_IDLE &&
+           !r.e.ctx.mm.register_requested);
+    assert(!ue_engine_test_request_service(&r.e, rig_now(&r), UE_SR_DATA,
+                                           false, false, 0));
+    assert(r.e.ctx.mm.procedure == UE_MM_PROC_IDLE);
+    /* The periodic erasure ends it: the area is checked again at once and
+     * the update it asks for goes out. */
+    ue_forbidden_clear_tas(&r.e.ctx.forbidden);
+    setups_wanted = setups + 1;
+    (void)ue_engine_tick(&r.e, rig_now(&r));
+    assert(!r.e.ctx.mm.ta_forbidden);
+    assert(rig_pump(&r, 8000, setups_reached));
+    assert(r.e.ctx.mm.procedure == UE_MM_PROC_REGISTRATION);
+    assert(r.e.ctx.mm.pending_reg_trigger == UE_MM_REG_TRIGGER_MOBILITY_CHANGE);
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  forbidden TA: no update, no service request; the erasure "
+           "re-checks the area ok\n");
+}
+
 int main(void)
 {
     printf("ue_engine_ran_test\n");
@@ -11862,6 +11980,9 @@ int main(void)
     test_sr_reject15_stores_current_tai();
     test_dereg_cause13_stores_current_tai();
     test_accept_tai_list_leaves_forbidden_lists();
+    test_forbidden_ta_registered_no_attempt_then_new_area();
+    test_forbidden_ta_deregistered_no_attempt_then_new_area();
+    test_forbidden_ta_refuses_update_and_service_request();
     test_back_after_t3512_expired_runs_periodic();
     test_back_sr_first_keeps_the_periodic_update_owed();
     test_rlf_with_t3582_running_sr();

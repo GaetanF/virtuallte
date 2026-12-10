@@ -3136,6 +3136,53 @@ static void test_forbidden_plmn_refuses_every_registration(void)
 
 
 /*
+ * A forbidden tracking area (§5.3.13) refuses every registration and every
+ * service request in any state, changes nothing, and its end restores what
+ * the area held back: DEREGISTERED.LIMITED-SERVICE asks for the initial
+ * registration, REGISTERED.PLMN-SEARCH and LIMITED-SERVICE go back to
+ * NORMAL-SERVICE.
+ */
+static void test_forbidden_ta_refuses_and_its_end_proceeds(void)
+{
+    struct ue_mm_ctx mm, snap;
+
+    ue_mm_init(&mm, true, true);
+    mm.substate = UE_MM_SUB_LIMITED_SERVICE;
+    assert(ue_mm_set_ta_forbidden(&mm, true) == UE_MM_ACT_NONE);
+    assert(ue_mm_registration_barred(&mm) && !mm.forbidden_refusal_noted);
+    snap = mm;
+    assert(!ue_mm_request_register(&mm));
+    assert(mm.forbidden_refusal_noted);
+    assert(!ue_mm_request_mobility_update(&mm));
+    assert(!ue_mm_request_periodic_update(&mm));
+    assert(!ue_mm_request_ll_failure_update(&mm));
+    assert(!ue_mm_on_tai_changed(&mm));
+    mm_assert_unchanged(&mm, &snap);
+    assert(ue_mm_set_ta_forbidden(&mm, false) & UE_MM_ACT_START_REGISTRATION);
+    assert(!mm.forbidden_refusal_noted && !ue_mm_registration_barred(&mm));
+    assert(mm.state == UE_MM_SEARCHING &&
+           mm.procedure == UE_MM_PROC_REGISTRATION);
+
+    mm_registered_idle_procedure(&mm);
+    mm.procedure = UE_MM_PROC_IDLE;
+    mm.substate = UE_MM_SUB_NORMAL_SERVICE;
+    (void)ue_mm_set_ta_forbidden(&mm, true);
+    snap = mm;
+    assert(ue_mm_service_request_refusal(&mm, UE_SR_DATA, false, 0) ==
+           UE_MM_SR_REFUSED_FORBIDDEN);
+    assert(ue_mm_request_service(&mm, UE_SR_DATA, false, 0) == UE_MM_ACT_NONE);
+    assert(!ue_mm_request_mobility_update(&mm));
+    mm_assert_unchanged(&mm, &snap);
+    mm.substate = UE_MM_SUB_PLMN_SEARCH;
+    assert(ue_mm_set_ta_forbidden(&mm, false) == UE_MM_ACT_NONE);
+    assert(mm.substate == UE_MM_SUB_NORMAL_SERVICE);
+    assert(ue_mm_service_request_refusal(&mm, UE_SR_DATA, false, 0) !=
+           UE_MM_SR_REFUSED_FORBIDDEN);
+    printf("  forbidden tracking area refuses every registration and "
+           "service request; its end proceeds ok\n");
+}
+
+/*
  * Rejects that are not integrity protected, received before the network
  * established secure exchange on the N1 connection (§5.3.20.2). The
  * T3247 draw is pinned: the forbidden-list random source, which T3247
@@ -5442,6 +5489,7 @@ int main(void)
     test_initial_cause9_release_waits_for_t3511();
     test_cause62_no_network_slices();
     test_forbidden_plmn_refuses_every_registration();
+    test_forbidden_ta_refuses_and_its_end_proceeds();
     test_t3540_after_accept_stopped_by_network_signalling();
     test_dereg_waits_for_t3540_after_accept();
     test_update_waits_for_t3540_after_accept();

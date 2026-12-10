@@ -173,6 +173,10 @@ struct ue_mm_ctx {
      * it (ue_mm_set_plmn_forbidden). Outside REGISTERED no registration is
      * recorded or started on it (§5.3.13A, 24501.txt:3231). */
     bool plmn_forbidden;
+    /* The serving cell's tracking area is in one of the lists of 5GS
+     * forbidden tracking areas (ue_mm_set_ta_forbidden): no registration,
+     * update or service request is started in any state (§5.3.13). */
+    bool ta_forbidden;
     /* MCC and MNC of that PLMN, for the logs. */
     char forbidden_plmn[8];
     /* A registration refused on the forbidden PLMN was reported at INFO in
@@ -257,17 +261,34 @@ void ue_mm_set_profile(struct ue_mm_ctx *mm,
 void ue_mm_set_plmn_forbidden(struct ue_mm_ctx *mm, bool forbidden);
 void ue_mm_set_forbidden_plmn_name(struct ue_mm_ctx *mm, const char *mcc,
                                    const char *mnc);
-/* True while a registration would be refused on the forbidden PLMN. */
+/* True while a registration would be refused: on the forbidden PLMN (as
+ * above) or in a forbidden tracking area. */
 bool ue_mm_registration_barred(const struct ue_mm_ctx *mm);
-void ue_mm_request_register(struct ue_mm_ctx *mm);
-void ue_mm_request_mobility_update(struct ue_mm_ctx *mm);
-void ue_mm_request_periodic_update(struct ue_mm_ctx *mm);
+/*
+ * Whether the serving cell's tracking area is in one of the lists of 5GS
+ * forbidden tracking areas (§5.3.13), as the engine keeps them and knows the
+ * cell's TAC. While it is, whatever the state, every registration request
+ * (as for the PLMN above) and every service request is refused before it
+ * changes anything, and a registration held by a timer does not start.
+ * When the area stops being forbidden (the TAC changed, or the lists were
+ * erased) REGISTERED leaves PLMN-SEARCH and LIMITED-SERVICE for
+ * NORMAL-SERVICE and DEREGISTERED.LIMITED-SERVICE asks for the initial
+ * registration; the actions to carry out are returned.
+ */
+unsigned ue_mm_set_ta_forbidden(struct ue_mm_ctx *mm, bool forbidden);
+/* The request is taken (started, recorded for a timer, or answered by the
+ * procedure that runs): true; refused outright (forbidden PLMN or tracking
+ * area, USIM invalid, host de-registered): false, nothing changed. */
+bool ue_mm_request_register(struct ue_mm_ctx *mm);
+bool ue_mm_request_mobility_update(struct ue_mm_ctx *mm);
+bool ue_mm_request_periodic_update(struct ue_mm_ctx *mm);
 /* The mobility registration update of §5.5.1.3.2 f: "RRC Connection
  * failure" and no signalling pending (trigger LL_FAILURE). */
-void ue_mm_request_ll_failure_update(struct ue_mm_ctx *mm);
+bool ue_mm_request_ll_failure_update(struct ue_mm_ctx *mm);
 /* The current TAI changed (§5.5.1.3.7 f): an update not completed yet is
- * aborted and re-initiated at once as a mobility update, with 5U2. */
-void ue_mm_on_tai_changed(struct ue_mm_ctx *mm);
+ * aborted and re-initiated at once as a mobility update, with 5U2. False
+ * when 5GMM refused to start it. */
+bool ue_mm_on_tai_changed(struct ue_mm_ctx *mm);
 /* A cell is found: a searching UE goes on with its registration; a
  * registered UE in NO-CELL-AVAILABLE enters NORMAL-SERVICE (the other
  * REGISTERED substates stay as they are). Starts nothing else. */
@@ -471,6 +492,7 @@ enum ue_mm_sr_refusal {
                                   * or a registration is wanted            */
     UE_MM_SR_REFUSED_T3346,
     UE_MM_SR_REFUSED_T3525,
+    UE_MM_SR_REFUSED_FORBIDDEN,  /* the serving tracking area is forbidden  */
 };
 /* In 5GMM-CONNECTED only a request of type data, for user data pending with
  * no user-plane resources (§5.6.1.1 e), starts, and not while T3540 runs

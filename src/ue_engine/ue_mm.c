@@ -77,10 +77,17 @@ static void mm_sr_reset(struct ue_mm_ctx *mm)
  * nothing changes, the refusal is reported at INFO once per forbidden
  * episode, at DEBUG after. A REGISTERED UE keeps its registration and
  * its updates.
+ *
+ * It is no either, in every state, while the serving cell's tracking area
+ * is in one of the lists of 5GS forbidden tracking areas (§5.3.13; the
+ * normal service of 24501.txt:3374 and the entries of 24501.txt:3397,
+ * 3403, 3476 need a tracking area that is not): the episode ends with the
+ * tracking area (ue_mm_set_ta_forbidden).
  */
 bool ue_mm_registration_barred(const struct ue_mm_ctx *mm)
 {
-    return mm && mm->plmn_forbidden && mm->state != UE_MM_REGISTERED_HOME;
+    return mm && ((mm->plmn_forbidden && mm->state != UE_MM_REGISTERED_HOME) ||
+                  mm->ta_forbidden);
 }
 
 static bool mm_forbidden_plmn_refuses(struct ue_mm_ctx *mm, const char *what)
@@ -92,6 +99,17 @@ static bool mm_forbidden_plmn_refuses(struct ue_mm_ctx *mm, const char *what)
     }
     if (!ue_mm_registration_barred(mm))
         return false;
+    if (mm->ta_forbidden) {
+        if (!mm->forbidden_refusal_noted) {
+            mm->forbidden_refusal_noted = true;
+            LOG_INF(MM, "%s refused: the serving tracking area is "
+                    "forbidden", what);
+        } else {
+            LOG_DBG(MM, "%s refused: the serving tracking area is "
+                    "forbidden", what);
+        }
+        return true;
+    }
     if (!mm->forbidden_refusal_noted) {
         mm->forbidden_refusal_noted = true;
         LOG_INF(MM, "%s refused: PLMN %s is forbidden (radio off/on "
@@ -116,8 +134,43 @@ void ue_mm_set_plmn_forbidden(struct ue_mm_ctx *mm, bool forbidden)
     if (!mm)
         return;
     mm->plmn_forbidden = forbidden;
-    if (!forbidden)
+    if (!forbidden && !mm->ta_forbidden)
         mm->forbidden_refusal_noted = false;   /* the episode is over */
+}
+
+unsigned ue_mm_set_ta_forbidden(struct ue_mm_ctx *mm, bool forbidden)
+{
+    unsigned actions = UE_MM_ACT_NONE;
+
+    if (!mm || mm->ta_forbidden == forbidden)
+        return UE_MM_ACT_NONE;
+    mm->ta_forbidden = forbidden;
+    if (forbidden)
+        return UE_MM_ACT_NONE;
+    if (!mm->plmn_forbidden)
+        mm->forbidden_refusal_noted = false;   /* the episode is over */
+    /* The cell now provides normal service: REGISTERED leaves the
+     * substates a forbidden tracking area put it in (24501.txt:3512), and
+     * the registration update the area asks for follows (§5.5.1.3.2 a);
+     * DEREGISTERED.LIMITED-SERVICE initiates the initial registration
+     * (24501.txt:3380 "when entering a cell which provides normal
+     * service"). */
+    if (mm->state == UE_MM_REGISTERED_HOME &&
+        (mm->substate == UE_MM_SUB_PLMN_SEARCH ||
+         mm->substate == UE_MM_SUB_LIMITED_SERVICE)) {
+        mm->substate = UE_MM_SUB_NORMAL_SERVICE;
+        LOG_INF(MM, "tracking area allowed: 5GMM-REGISTERED.NORMAL-SERVICE");
+    } else if (mm->state == UE_MM_DEREGISTERED &&
+               mm->substate == UE_MM_SUB_LIMITED_SERVICE &&
+               mm->procedure == UE_MM_PROC_IDLE) {
+        uint32_t attempt = mm->registration_attempt_id;
+
+        LOG_INF(MM, "tracking area allowed: initial registration");
+        ue_mm_request_register(mm);
+        if (mm->registration_attempt_id != attempt)
+            actions |= UE_MM_ACT_START_REGISTRATION;
+    }
+    return actions;
 }
 
 /*
@@ -848,6 +901,7 @@ void ue_mm_init(struct ue_mm_ctx *mm, bool radio_on, bool sim_present)
     mm->t3512_pending = false;
     mm->usim_invalid_5gs = false;
     mm->plmn_forbidden = false;
+    mm->ta_forbidden = false;
     mm->forbidden_refusal_noted = false;
     mm->invalid_for_gprs_events = 0;
     mm->n1_mode_attempts = 0;
@@ -1064,33 +1118,35 @@ static bool mm_t3540_holds(const struct ue_mm_ctx *mm)
 
 /*
  * Every registration request goes through here, its kind given by the
- * pending type it sets. A refused one (forbidden PLMN, USIM invalid)
- * changes nothing; one a running procedure answers changes nothing; under
- * T3346, T3540, T3511 or T3502 it is recorded for their end; else it
- * starts.
+ * pending type it sets. A refused one (forbidden PLMN or tracking area,
+ * USIM invalid) changes nothing and returns false; one a running procedure
+ * answers changes nothing; under T3346, T3540, T3511 or T3502 it is
+ * recorded for their end; else it starts. True when the request is taken:
+ * started, recorded or answered by the procedure that runs.
  */
-static void mm_request_registration(struct ue_mm_ctx *mm,
+static bool mm_request_registration(struct ue_mm_ctx *mm,
                                     void (*set_pending)(struct ue_mm_ctx *),
                                     const char *what)
 {
-    if (mm_forbidden_plmn_refuses(mm, what) || mm_usim_invalid(mm) ||
-        mm_procedure_running(mm))
-        return;
+    if (mm_forbidden_plmn_refuses(mm, what) || mm_usim_invalid(mm))
+        return false;
+    if (mm_procedure_running(mm))
+        return true;
     /* The UE-initiated de-registration carries on; an initial registration
      * starts once it has ended (mm_dereg_end). */
     if (mm->procedure == UE_MM_PROC_DEREGISTRATION) {
         mm->register_requested = true;
         mm_set_pending_initial_registration(mm);
         LOG_DBG(MM, "%s: waits for the end of the de-registration", what);
-        return;
+        return true;
     }
     if (ue_nas_timer_running(&mm->timers.t3346)) {
         set_pending(mm);
         (void)mm_t3346_defers(mm);
-        return;
+        return true;
     }
     if (mm_t3540_holds(mm) || mm_request_deferred(mm))
-        return;
+        return true;
     mm->register_requested = true;
     set_pending(mm);
     /* §5.3.1.3 b: no NAS signalling is initiated while T3540 runs after an
@@ -1098,48 +1154,50 @@ static void mm_request_registration(struct ue_mm_ctx *mm,
     if (ue_mm_n1_signalling_held(mm)) {
         mm->registration_held_by_t3540 = true;
         LOG_DBG(MM, "%s: waits for T3540", what);
-        return;
+        return true;
     }
     mm_invoke_pending_registration(mm);
+    return true;
 }
 
-void ue_mm_request_register(struct ue_mm_ctx *mm)
+bool ue_mm_request_register(struct ue_mm_ctx *mm)
 {
-    mm_request_registration(mm, mm_set_pending_initial_registration,
+    return mm_request_registration(mm, mm_set_pending_initial_registration,
                             "registration request");
 }
 
-void ue_mm_request_mobility_update(struct ue_mm_ctx *mm)
+bool ue_mm_request_mobility_update(struct ue_mm_ctx *mm)
 {
-    mm_request_registration(mm, mm_set_pending_mobility_update,
+    return mm_request_registration(mm, mm_set_pending_mobility_update,
                             "mobility update request");
 }
 
-void ue_mm_request_ll_failure_update(struct ue_mm_ctx *mm)
+bool ue_mm_request_ll_failure_update(struct ue_mm_ctx *mm)
 {
-    mm_request_registration(mm, mm_set_pending_ll_failure_update,
+    return mm_request_registration(mm, mm_set_pending_ll_failure_update,
                             "update after an RRC connection failure");
 }
 
-void ue_mm_request_periodic_update(struct ue_mm_ctx *mm)
+bool ue_mm_request_periodic_update(struct ue_mm_ctx *mm)
 {
-    mm_request_registration(mm, mm_set_pending_periodic_update,
+    return mm_request_registration(mm, mm_set_pending_periodic_update,
                             "periodic update request");
 }
 
 static void mm_network_signalling_stops_t3540(struct ue_mm_ctx *mm);
 
-void ue_mm_on_tai_changed(struct ue_mm_ctx *mm)
+bool ue_mm_on_tai_changed(struct ue_mm_ctx *mm)
 {
+    if (ue_mm_update_in_progress(mm) &&
+        mm_forbidden_plmn_refuses(mm, "mobility update"))
+        return false;
     /* §5.3.1.3 b: the registration for mobility initiated on a change of
      * the TAI stops a T3540 started after an Accept (24501.txt:3677, "for
      * cases h), i), j) ... 5.5.1.3.2 for case a)"). Other updates wait for
      * T3540 like the rest of the NAS signalling. */
     mm_network_signalling_stops_t3540(mm);
-    if (!ue_mm_update_in_progress(mm)) {
-        ue_mm_request_mobility_update(mm);
-        return;
-    }
+    if (!ue_mm_update_in_progress(mm))
+        return ue_mm_request_mobility_update(mm);
     /* §5.5.1.3.7 f: the update in progress is aborted (its T3510 with it)
      * and re-initiated at once for mobility; no attempt is counted. */
     LOG_INF(MM, "current TAI changed during the update: aborted, "
@@ -1148,7 +1206,7 @@ void ue_mm_on_tai_changed(struct ue_mm_ctx *mm)
     mm->update_status = UE_5U2_NOT_UPDATED;
     mm->register_requested = true;
     mm_set_pending_mobility_update(mm);
-    (void)mm_start_registration_procedure(mm);
+    return mm_start_registration_procedure(mm);
 }
 
 void ue_mm_on_cell_found(struct ue_mm_ctx *mm)
@@ -2227,6 +2285,8 @@ enum ue_mm_sr_refusal ue_mm_service_request_refusal(const struct ue_mm_ctx *mm,
         mm->substate != UE_MM_SUB_NORMAL_SERVICE ||
         mm->procedure != UE_MM_PROC_IDLE || mm->register_requested)
         return UE_MM_SR_REFUSED_STATE;
+    if (mm->ta_forbidden)
+        return UE_MM_SR_REFUSED_FORBIDDEN;
     if (mm->n1_connected &&
         (t != UE_SR_DATA || paging || ue_nas_timer_running(&mm->timers.t3540)))
         return UE_MM_SR_REFUSED_STATE;
@@ -2255,6 +2315,9 @@ unsigned ue_mm_request_service_ex(struct ue_mm_ctx *mm, enum ue_sr_type t,
                 "n1=%d procedure=%d registration_wanted=%d", (int)mm->state,
                 (int)mm->substate, (int)mm->n1_connected,
                 (int)mm->procedure, (int)mm->register_requested);
+        return UE_MM_ACT_NONE;
+    case UE_MM_SR_REFUSED_FORBIDDEN:
+        (void)mm_forbidden_plmn_refuses(mm, "service request");
         return UE_MM_ACT_NONE;
     case UE_MM_SR_REFUSED_T3346:
         LOG_DBG(MM, "service request refused: T3346 runs");

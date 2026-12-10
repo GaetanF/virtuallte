@@ -883,6 +883,46 @@ static bool engine_current_tai(const struct ue_context *ctx, uint8_t plmn[3],
 }
 
 /*
+ * Tells 5GMM whether the serving cell's tracking area is in one of the
+ * forbidden lists (§5.3.13), after every change of a list and every change of
+ * the TAC the serving gNB broadcast. An unknown TAI (no SIB1 of the serving
+ * gNB yet) is not forbidden: nothing is made up. With no serving cell the
+ * answer stays as it was. The edges are reported once; at the end of one
+ * the registration the area was holding back is looked at again
+ * (ue_mm_set_ta_forbidden).
+ */
+static bool engine_check_tai(struct ue_context *ctx, uint64_t now_ms);
+
+static void engine_sync_forbidden_ta(struct ue_context *ctx, uint64_t now_ms)
+{
+    struct ue_ran_serving_cell sc;
+    uint8_t plmn[3];
+    uint32_t tac = 0;
+    bool known, forbidden;
+    unsigned actions;
+
+    if (!ue_ran_transport_get_serving_cell(&ctx->ran, &sc))
+        return;
+    known = engine_current_tai(ctx, plmn, &tac);
+    forbidden = known && ue_forbidden_ta(&ctx->forbidden, plmn, tac);
+    if (forbidden == ctx->mm.ta_forbidden)
+        return;
+    if (forbidden)
+        LOG_INF(MM, "tracking area %06x of PLMN %s%s is forbidden: no "
+                "registration, update or service request there", (unsigned)tac,
+                ctx->serving_plmn.mcc, ctx->serving_plmn.mnc);
+    else
+        LOG_INF(MM, "the serving tracking area is no longer forbidden");
+    actions = ue_mm_set_ta_forbidden(&ctx->mm, forbidden);
+    if (!forbidden)
+        ctx->tai_checked_valid = false;   /* the area is looked at again */
+    ctx->changed_flags |= UE_ENGINE_CHANGED_MM;
+    engine_apply_mm_actions(ctx, actions, now_ms);
+    if (!forbidden)
+        (void)engine_check_tai(ctx, now_ms);
+}
+
+/*
  * What a Registration Reject, a Service Reject or a De-registration Request
  * stores in the forbidden lists (§5.5.1.2.5, §5.5.1.3.5, §5.6.1.5, §5.5.2.3.2,
  * §5.3.20.2, as ue_mm_cause_lookup says for the message as it arrived). The
@@ -926,12 +966,13 @@ static void engine_store_forbidden(struct ue_context *ctx, uint8_t cause,
             a.forbid_ta_roaming ? "roaming" : "regional provision of service",
             a.ta_nonint ? ", reject not integrity protected" : "",
             (unsigned)cause);
-    if (a.forbid_ta_roaming && ctx->tai_list_valid) {
+    /* The registration area may be left empty: the UE still holds one
+     * (tai_list_valid), none of the areas it is in is in it, so the next
+     * one it hears of asks for a registration update (§5.5.1.3.2 a). */
+    if (a.forbid_ta_roaming && ctx->tai_list_valid)
         ctx->tai_list_len = (uint8_t)ue_nas_tai_list_remove(
             ctx->tai_list, ctx->tai_list_len, plmn, tac);
-        if (ctx->tai_list_len == 0)
-            ctx->tai_list_valid = false;
-    }
+    engine_sync_forbidden_ta(ctx, now_ms);
 }
 
 /*
@@ -1874,6 +1915,7 @@ static void engine_process_nas_event(struct ue_context *ctx,
                 while (n--)
                     ue_forbidden_on_registered(&ctx->forbidden, tai[n].plmn,
                                                tai[n].tac);
+                engine_sync_forbidden_ta(ctx, now_ms);
             }
             /* The network answered for the TAI the UE is in: it is not
              * asked again for it, whatever the list holds (a SIB1 repeats
@@ -3039,29 +3081,42 @@ static void engine_dispatch_dl_dcch(struct ue_context *ctx,
  * fires on a change of TAI, not on each evaluation. True when it started
  * (or restarted) an update.
  */
-static bool engine_check_tai(struct ue_context *ctx)
+static bool engine_check_tai(struct ue_context *ctx, uint64_t now_ms)
 {
     uint8_t plmn[3];
     uint32_t tac;
 
+    engine_sync_forbidden_ta(ctx, now_ms);
     if (ctx->mm.state != UE_MM_REGISTERED_HOME || !ctx->tai_list_valid ||
         ctx->mm.substate != UE_MM_SUB_NORMAL_SERVICE ||
-        !engine_serving_plmn_bytes(ctx, plmn) ||
-        !engine_serving_tac(ctx, &tac))
+        !engine_current_tai(ctx, plmn, &tac))
         return false;
     if (ctx->tai_checked_valid && ctx->tai_checked_tac == tac &&
         !memcmp(ctx->tai_checked_plmn, plmn, 3))
         return false;
+    if (!ue_nas_tai_list_contains(ctx->tai_list, ctx->tai_list_len, plmn,
+                                  tac)) {
+        /* Recorded as checked only once 5GMM took the update: one that
+         * refused it (forbidden tracking area, invalid USIM) is asked
+         * again at the next SIB1 or cell change. */
+        if (!ue_mm_on_tai_changed(&ctx->mm)) {
+            LOG_DBG(MM, "tracking area %06x is not in the registration "
+                    "area: 5GMM does not start the update now",
+                    (unsigned)tac);
+            return false;
+        }
+        LOG_INF(MM, "tracking area %06x is not in the registration area: "
+                "mobility registration update", (unsigned)tac);
+        ctx->changed_flags |= UE_ENGINE_CHANGED_MM;
+        ctx->tai_checked_valid = true;
+        memcpy(ctx->tai_checked_plmn, plmn, 3);
+        ctx->tai_checked_tac = tac;
+        return true;
+    }
     ctx->tai_checked_valid = true;
     memcpy(ctx->tai_checked_plmn, plmn, 3);
     ctx->tai_checked_tac = tac;
-    if (ue_nas_tai_list_contains(ctx->tai_list, ctx->tai_list_len, plmn, tac))
-        return false;
-    LOG_INF(MM, "tracking area %06x is not in the registration area: "
-            "mobility registration update", (unsigned)tac);
-    ue_mm_on_tai_changed(&ctx->mm);
-    ctx->changed_flags |= UE_ENGINE_CHANGED_MM;
-    return true;
+    return false;
 }
 
 /*
@@ -3071,7 +3126,8 @@ static bool engine_check_tai(struct ue_context *ctx)
  */
 static void engine_handle_broadcast(struct ue_context *ctx,
                                     const struct ue_ran_rrc_meta *meta,
-                                    const uint8_t *pdu, size_t len)
+                                    const uint8_t *pdu, size_t len,
+                                    uint64_t now_ms)
 {
     struct ue_rrc_sib1 sib;
     uint8_t plmn[3];
@@ -3104,7 +3160,7 @@ static void engine_handle_broadcast(struct ue_context *ctx,
             }
         }
         if (slot >= 0)
-            (void)engine_check_tai(ctx);
+            (void)engine_check_tai(ctx, now_ms);
         return;
     }
     /* MIB, other system information and PCCH, until the paging decoder
@@ -3167,7 +3223,7 @@ static bool engine_nas_provides_s_tmsi(const struct ue_context *ctx,
     uint8_t plmn[3];
     uint32_t tac;
 
-    if (!ctx->tai_list_valid)
+    if (!ctx->tai_list_valid || ctx->tai_list_len == 0)
         return false;
     /* The tracking area of the serving cell, when a SIB1 gave it: rule
      * e.1 is then evaluated, not assumed. */
@@ -3478,7 +3534,7 @@ static void engine_on_cell_back(struct ue_context *ctx, uint64_t now_ms)
                 (int)ctx->mm.substate);
         return;
     }
-    if (engine_check_tai(ctx))      /* §5.5.1.3.2 a: the cell is in another area */
+    if (engine_check_tai(ctx, now_ms)) /* §5.5.1.3.2 a: the cell is in another area */
         return;
     if (ctx->mm.register_requested || ctx->mm.procedure != UE_MM_PROC_IDLE) {
         LOG_DBG(MM, "cell back: a procedure is running or a registration "
@@ -3519,6 +3575,7 @@ static int engine_real_tick(struct ue_context *ctx, uint64_t now_ms)
     /* The periodic erasure of the forbidden tracking areas. */
     ue_forbidden_tick(&ctx->forbidden, now_ms);
     engine_sync_forbidden_plmn(ctx);
+    engine_sync_forbidden_ta(ctx, now_ms);
 
     LOG_TRC(ENGINE, "engine_real_tick now_ms=%lu", (unsigned long)now_ms);
 
@@ -3563,7 +3620,7 @@ static int engine_real_tick(struct ue_context *ctx, uint64_t now_ms)
             LOG_DBG(RAN, "serving cell changed id=%d", sc.cell_id);
         ctx->ran_had_serving_cell = has_cell;
         if (has_cell && ctx->ran.state == UE_RAN_TRANSPORT_CONNECTED)
-            (void)engine_check_tai(ctx);   /* a gNB heard before: its TAC is known */
+            (void)engine_check_tai(ctx, now_ms);   /* a gNB heard before: its TAC is known */
     }
 
     /*
@@ -3597,6 +3654,7 @@ static int engine_real_tick(struct ue_context *ctx, uint64_t now_ms)
         if (ue_nas_timer_expired(&ctx->mm.timers.t3247, now_ms)) {
             actions |= ue_mm_on_t3247_expiry(&ctx->mm, &ctx->forbidden);
             engine_sync_forbidden_plmn(ctx);
+            engine_sync_forbidden_ta(ctx, now_ms);
         }
         if (!ue_nas_timer_running(&ctx->mm.timers.t3510) &&
             !ctx->mm.answer_discarded)
@@ -3660,7 +3718,7 @@ static int engine_real_tick(struct ue_context *ctx, uint64_t now_ms)
             if (rrc_channel == UE_RRC_CHANNEL_BCCH_BCH ||
                 rrc_channel == UE_RRC_CHANNEL_BCCH_DL_SCH ||
                 rrc_channel == UE_RRC_CHANNEL_PCCH) {
-                engine_handle_broadcast(ctx, &meta, nas_buf, (size_t)nas_len);
+                engine_handle_broadcast(ctx, &meta, nas_buf, (size_t)nas_len, now_ms);
                 continue;
             }
             if (rrc_channel != UE_RRC_CHANNEL_DL_CCCH &&
