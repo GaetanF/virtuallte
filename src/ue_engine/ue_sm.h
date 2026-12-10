@@ -60,8 +60,11 @@ enum ue_sm_result {
 /* nas_secured: a 5G NAS security context is active, so a 5GSM message can
  * leave protected. Without one no 5GSM message is sent: a procedure started
  * waits, and its request leaves on the first tick with one. Returns a mask
- * of enum ue_sm_result. */
+ * of enum ue_sm_result.
+ * n1_held: 5GMM holds NAS signalling while T3540 runs (§5.3.1.3 b): no 5GSM
+ * request starts, leaves or is retransmitted; they wait for the end of
+ * T3540 and then take the normal path. */
 unsigned ue_sm_tick(struct ue_sm_ctx *sm, uint64_t now_ms, bool mm_registered,
-                    bool nas_secured);
+                    bool nas_secured, bool n1_held);
 
 #endif

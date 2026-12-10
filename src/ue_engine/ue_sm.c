@@ -382,7 +382,7 @@ static void sm_send_unsent_request(struct ue_sm_ctx *sm, uint64_t now_ms)
 }
 
 unsigned ue_sm_tick(struct ue_sm_ctx *sm, uint64_t now_ms, bool mm_registered,
-                    bool nas_secured)
+                    bool nas_secured, bool n1_held)
 {
     if (!mm_registered) {
         bool ended = sm->state != UE_SM_INACTIVE;
@@ -394,12 +394,15 @@ unsigned ue_sm_tick(struct ue_sm_ctx *sm, uint64_t now_ms, bool mm_registered,
         return ended ? UE_SM_RES_DROPPED : UE_SM_RES_NONE;
     }
 
+    /* §5.3.1.3 b: the UE waits for the release of N1 or for T3540's stop
+     * before initiating NAS signalling, 5GSM requests included: what would
+     * start or leave stays as it is, timers and local ends go on. */
     /*
      * A disconnect starts the UE-requested release of an active session,
      * which consumes it; a release already running goes on under its wait
      * (TS 24.501 §6.4.3.2); a session still being established is given up.
      */
-    if (sm->disconnect_requested) {
+    if (sm->disconnect_requested && !(n1_held && sm->state == UE_SM_ACTIVE)) {
         if (sm->state == UE_SM_ACTIVE) {
             sm->disconnect_requested = false;
             sm_start_release_procedure(sm);
@@ -410,14 +413,14 @@ unsigned ue_sm_tick(struct ue_sm_ctx *sm, uint64_t now_ms, bool mm_registered,
         }
     }
 
-    if (sm->connect_requested && sm->state == UE_SM_INACTIVE) {
+    if (sm->connect_requested && sm->state == UE_SM_INACTIVE && !n1_held) {
         sm->connect_requested = false;
         sm_start_establish_procedure(sm);
     }
 
     /* A request held for want of a NAS security context leaves on the first
      * tick with one active. */
-    if (sm->request_unsent && nas_secured)
+    if (sm->request_unsent && nas_secured && !n1_held)
         sm_send_unsent_request(sm, now_ms);
 
     /*
@@ -429,7 +432,7 @@ unsigned ue_sm_tick(struct ue_sm_ctx *sm, uint64_t now_ms, bool mm_registered,
         sm->proc_step == UE_SM_STEP_WAIT_ESTABLISH_RESPONSE) {
         if (sm->next_step_deadline_ms == 0) {
             sm->next_step_deadline_ms = now_ms + UE_SM_T3580_MS;
-        } else if (now_ms >= sm->next_step_deadline_ms) {
+        } else if (now_ms >= sm->next_step_deadline_ms && !n1_held) {
             if (sm->est_retx_count < UE_SM_T3580_MAX_RETX) {
                 struct ue_sm_pdu_session_est_request req;
                 sm->est_retx_count++;

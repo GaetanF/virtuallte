@@ -121,7 +121,8 @@ struct ue_mm_registration_result ue_network_mm_submit_registration(
                                                   1 /* initial */,
                                                   NULL, 0,
                                                   7 /* ngKSI: no key */,
-                                                  1 /* initial cleartext */);
+                                                  1 /* initial cleartext */,
+                                                  false /* nothing known pending */);
     if (nas_len > 0) {
         LOG_DBG(NAS, "Registration Request encoded %d bytes, sending via RRC", nas_len);
         send_nas_in_rrc(nas_buf, nas_len);

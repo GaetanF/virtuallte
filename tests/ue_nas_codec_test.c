@@ -468,6 +468,43 @@ static void test_reg_req_pdu_status_ie(void)
     assert(!memcmp(msg + sizeof(reg_req_head), tail, sizeof(tail)));
 }
 
+/*
+ * The Follow-on request bit (§9.11.3.7, octet 1 bit 4) is set only when the
+ * caller says signalling or data is pending: the low nibble of the octet
+ * after the message type is the Registration type (bits 1-3) and FOR (bit
+ * 4); the high nibble is the ngKSI.
+ */
+static void test_reg_req_for_bit(void)
+{
+    static const uint8_t types[] = { 1, 2, 3 };
+    uint8_t msg[128];
+    size_t i;
+
+    for (i = 0; i < sizeof(types); i++) {
+        struct ue_nas_reg_req_opts o = { .reg_type = types[i] };
+        int len;
+
+        o.follow_on = false;
+        len = ue_nas_encode_registration_request_ex(
+            msg, sizeof(msg), "001010000000001", 2, 0, NULL, 0, 7, &o, 0);
+        assert(len > 4 && msg[2] == 0x41);
+        assert((msg[3] & 0x0f) == types[i]);
+        o.follow_on = true;
+        len = ue_nas_encode_registration_request_ex(
+            msg, sizeof(msg), "001010000000001", 2, 0, NULL, 0, 7, &o, 0);
+        assert(len > 4 && (msg[3] & 0x0f) == (0x08 | types[i]));
+        len = ue_nas_encode_registration_request(
+            msg, sizeof(msg), "001010000000001", 2, 0, types[i], NULL, 0, 7,
+            0, false);
+        assert(len > 4 && (msg[3] & 0x0f) == types[i]);
+        len = ue_nas_encode_registration_request(
+            msg, sizeof(msg), "001010000000001", 2, 0, types[i], NULL, 0, 7,
+            0, true);
+        assert(len > 4 && (msg[3] & 0x0f) == (0x08 | types[i]));
+    }
+    printf("  the follow-on request bit follows the caller ok\n");
+}
+
 static void test_reg_req_ul_data_status_ie(void)
 {
     static const uint8_t tail[] = { 0x40, 0x02, 0x02, 0x00,  /* PSI 1 */
@@ -492,7 +529,7 @@ static void test_reg_req_ul_data_status_ie(void)
      * cleartext form has none of the non-cleartext ones (§4.4.6). */
     len = ue_nas_encode_registration_request(msg, sizeof(msg),
                                              "001010000000001", 2, 0, 2,
-                                             NULL, 0, 7, 0);
+                                             NULL, 0, 7, 0, true);
     assert(len == (int)sizeof(reg_req_head) + 3);
     assert(!memcmp(msg, reg_req_head, sizeof(reg_req_head)));
     o.reg_type = 2;
@@ -967,6 +1004,7 @@ static void test_config_update_ie_walk(void)
 int main(void)
 {
     test_suci_and_identity_response();
+    test_reg_req_for_bit();
     test_simple_uplink_encoders();
     test_pdu_session_establishment_request();
     test_decode_downlink_events();

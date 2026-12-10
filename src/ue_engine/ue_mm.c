@@ -516,6 +516,7 @@ static void mm_enter_deregistered(struct ue_mm_ctx *mm,
 {
     mm->answer_discarded = false;
     mm->dereg_after_update = false;   /* nothing left to de-register */
+    mm->dereg_after_t3540 = false;
     mm->state = UE_MM_DEREGISTERED;
     mm->substate = UE_MM_SUB_NORMAL_SERVICE;
     mm->update_status = UE_5U2_NOT_UPDATED;
@@ -739,6 +740,15 @@ unsigned ue_mm_on_lower_layer_failure(struct ue_mm_ctx *mm, uint64_t now_ms,
 void ue_mm_on_registration_sent(struct ue_mm_ctx *mm, uint64_t now_ms)
 {
     mm->answer_discarded = false;
+    /* The registration update starts on a connection T3540 supervises
+     * after an Accept (§5.3.1.3 b): it would be cut by T3540's expiry;
+     * initiating a mobility or periodic update stops T3540 in the cases of
+     * the same clause that name it (h, i, j), and so does it here. */
+    if (mm->t3540_after_accept && ue_nas_timer_running(&mm->timers.t3540)) {
+        ue_nas_timer_stop(&mm->timers.t3540);
+        mm->t3540_after_accept = false;
+        LOG_DBG(MM, "T3540 stopped: a registration request leaves");
+    }
     ue_nas_timer_start(&mm->timers.t3510, now_ms, UE_MM_T3510_MS);
     ue_nas_timer_stop(&mm->timers.t3511);
     ue_nas_timer_stop(&mm->timers.t3502);
@@ -792,6 +802,7 @@ void ue_mm_init(struct ue_mm_ctx *mm, bool radio_on, bool sim_present)
     mm->t3521_expiries = 0;
     mm->dereg_unsent = false;
     mm->dereg_after_update = false;
+    mm->dereg_after_t3540 = false;
     memset(&mm->timers, 0, sizeof(mm->timers));
     mm->timers.t3502_value_ms = UE_MM_T3502_DEFAULT_MS;
     mm->timers.t3512_value_ms = UE_MM_T3512_DEFAULT_MS;
@@ -825,6 +836,7 @@ void ue_mm_on_radio(struct ue_mm_ctx *mm, bool on)
         mm->register_requested = false;
         mm->answer_discarded = false;
         mm->dereg_after_update = false;
+        mm->dereg_after_t3540 = false;
         /* Switched off: the USIM is valid again (§5.5.1.2.5 #3). */
         mm->usim_invalid_5gs = false;
         ue_nas_timer_stop(&mm->timers.t3510);
@@ -860,6 +872,7 @@ void ue_mm_on_sim(struct ue_mm_ctx *mm, bool sim_ready)
         mm->register_requested = false;
         mm->answer_discarded = false;
         mm->dereg_after_update = false;
+        mm->dereg_after_t3540 = false;
         mm->usim_invalid_5gs = false;   /* the UICC was removed */
         /* The event counters and the attempt counter lists are reset when
          * the UICC is removed (24501.txt:4337); T3247 stops (TS 24.008
@@ -1291,6 +1304,11 @@ void ue_mm_start_t3540_after_accept(struct ue_mm_ctx *mm, uint64_t now_ms)
 {
     ue_mm_start_t3540(mm, now_ms);
     mm->t3540_after_accept = true;
+}
+
+bool ue_mm_n1_signalling_held(const struct ue_mm_ctx *mm)
+{
+    return mm->t3540_after_accept && ue_nas_timer_running(&mm->timers.t3540);
 }
 
 /* In case b of §5.3.1.3 (24501.txt:3666-3674) the network signalling on
@@ -1922,11 +1940,27 @@ unsigned ue_mm_request_deregistration(struct ue_mm_ctx *mm, uint64_t now_ms)
         return UE_MM_ACT_NONE;
     }
     mm->dereg_after_update = false;
+    mm->dereg_after_t3540 = false;
     mm->register_requested = false;
     ue_nas_timer_stop(&mm->timers.t3511);
     ue_nas_timer_stop(&mm->timers.t3502);
     if (mm->procedure == UE_MM_PROC_DEREGISTRATION)
         return UE_MM_ACT_NONE;          /* already under way */
+
+    /*
+     * §5.3.1.3 b: with T3540 running after the Accept of a request sent
+     * without a follow-on request, no NAS signalling is initiated: the UE
+     * "shall wait for the local release of the established N1 NAS
+     * signalling connection upon expiry of timer T3540 or wait for timer
+     * T3540 being stopped". ue_mm_tick starts the de-registration then.
+     */
+    if (was == UE_MM_REGISTERED_HOME && ue_mm_n1_signalling_held(mm)) {
+        if (!mm->dereg_after_t3540)
+            LOG_INF(MM, "de-registration requested while T3540 runs: it "
+                    "starts once T3540 ends");
+        mm->dereg_after_t3540 = true;
+        return UE_MM_ACT_NONE;
+    }
 
     switch (was) {
     case UE_MM_REGISTERED_HOME:
@@ -1994,6 +2028,7 @@ void ue_mm_request_attach(struct ue_mm_ctx *mm)
     mm->host_attach_wanted = true;
     /* A de-registration still waiting for an update to end is dropped. */
     mm->dereg_after_update = false;
+    mm->dereg_after_t3540 = false;
     ue_mm_request_register(mm);
 }
 
@@ -2055,6 +2090,16 @@ unsigned ue_mm_tick(struct ue_mm_ctx *mm, uint64_t now_ms,
              mm->substate == UE_MM_SUB_NORMAL_SERVICE &&
              mm->procedure == UE_MM_PROC_IDLE)
         actions |= mm_start_periodic_update(mm);
+
+    /* The de-registration T3540 held starts once T3540 has ended; after
+     * its expiry's release it starts on the next tick, from 5GMM-IDLE. */
+    if (mm->dereg_after_t3540 && !ue_nas_timer_running(&mm->timers.t3540) &&
+        !(actions & UE_MM_ACT_LOCAL_RELEASE_N1)) {
+        LOG_INF(MM, "T3540 ended: the de-registration asked for during it "
+                "starts");
+        mm->dereg_after_t3540 = false;
+        actions |= ue_mm_request_deregistration(mm, now_ms);
+    }
 
     /*
      * The de-registration the host asked for during an update starts once

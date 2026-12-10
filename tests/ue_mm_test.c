@@ -1835,6 +1835,58 @@ static void mm_registered_idle_procedure(struct ue_mm_ctx *mm)
 }
 
 /*
+ * §5.3.1.3 b: a de-registration asked for while T3540 runs after an Accept
+ * waits for T3540's end ("wait for the local release ... upon expiry of
+ * timer T3540 or wait for timer T3540 being stopped, before initiating NAS
+ * signalling", 24501.txt:3681); it starts on the tick that finds T3540
+ * ended, after the release if T3540 expired. A T3540 of another case holds
+ * nothing.
+ */
+static void test_dereg_waits_for_t3540_after_accept(void)
+{
+    struct ue_mm_ctx mm;
+    struct ue_mm_env connected = env_cell;
+
+    mm_registered_idle_procedure(&mm);
+    ue_mm_start_t3540_after_accept(&mm, 1000);
+    assert(ue_mm_n1_signalling_held(&mm));
+    assert(ue_mm_request_deregistration(&mm, 1500) == UE_MM_ACT_NONE);
+    assert(mm.dereg_after_t3540 && mm.state == UE_MM_REGISTERED_HOME);
+    assert(mm.procedure != UE_MM_PROC_DEREGISTRATION);
+    assert(!ue_nas_timer_running(&mm.timers.t3521));
+    assert(ue_mm_tick(&mm, 2000, &env_cell) == UE_MM_ACT_NONE);
+    assert(mm.dereg_after_t3540);
+
+    /* Stopped by the network's signalling: starts at once. */
+    ue_mm_on_network_common_procedure(&mm);
+    assert(!ue_mm_n1_signalling_held(&mm));
+    assert(ue_mm_tick(&mm, 2500, &env_cell) & UE_MM_ACT_SEND_DEREGISTRATION);
+    assert(!mm.dereg_after_t3540 && mm.procedure == UE_MM_PROC_DEREGISTRATION);
+
+    /* Expired: N1 is released first, the de-registration starts on the
+     * next tick. */
+    mm_registered_idle_procedure(&mm);
+    ue_mm_start_t3540_after_accept(&mm, 1000);
+    (void)ue_mm_request_deregistration(&mm, 1500);
+    connected.n1_connected = true;
+    assert(ue_mm_tick(&mm, 1000 + UE_MM_T3540_MS, &connected) &
+           UE_MM_ACT_LOCAL_RELEASE_N1);
+    assert(mm.procedure != UE_MM_PROC_DEREGISTRATION);
+    ue_mm_on_idle(&mm, 1000 + UE_MM_T3540_MS);
+    assert(ue_mm_tick(&mm, 1000 + UE_MM_T3540_MS + 1, &env_cell) &
+           UE_MM_ACT_SEND_DEREGISTRATION);
+
+    /* A T3540 of another case does not hold it. */
+    mm_registered_idle_procedure(&mm);
+    ue_mm_start_t3540(&mm, 1000);
+    assert(!ue_mm_n1_signalling_held(&mm));
+    assert(ue_mm_request_deregistration(&mm, 1500) &
+           UE_MM_ACT_SEND_DEREGISTRATION);
+    printf("  a de-registration waits for a T3540 started after an Accept "
+           "ok\n");
+}
+
+/*
  * A Configuration Update Command with "registration requested" (§5.4.4.3,
  * 24501.txt:5710): the registration update for mobility and periodic
  * registration update (§5.5.1.3.2 c) starts after the release of the N1
@@ -4308,6 +4360,7 @@ int main(void)
     test_cause62_no_network_slices();
     test_forbidden_plmn_refuses_every_registration();
     test_t3540_after_accept_stopped_by_network_signalling();
+    test_dereg_waits_for_t3540_after_accept();
     test_cause3_unprotected_counter_not_invalid();
     test_cause3_unprotected_max_then_invalid();
     test_cause12_unprotected_normal_handling();

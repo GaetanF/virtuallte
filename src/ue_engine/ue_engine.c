@@ -235,6 +235,8 @@ static uint8_t engine_reg_ngksi(const struct ue_context *ctx)
     return 7;
 }
 
+static bool engine_signalling_pending(const struct ue_context *ctx);
+
 /*
  * The Registration Request every path sends. Its mobile identity is the
  * stored 5G-GUTI when there is one, else the SUCI of the home PLMN: the
@@ -249,15 +251,20 @@ static int engine_encode_registration_request(const struct ue_context *ctx,
         LOG_ERR(NAS, "no home PLMN (no SIM): no SUCI, Registration Request not sent");
         return -1;
     }
-    return ue_nas_encode_registration_request(
-        buf, cap,
-        ctx->cfg.sim.imsi,
-        (unsigned)strlen(ctx->home_plmn.mnc),
-        ctx->cfg.network.slice_sst,
-        engine_reg_type(&ctx->mm),
-        ctx->guti_len ? ctx->guti : NULL, ctx->guti_len,
-        engine_reg_ngksi(ctx),
-        initial_cleartext);
+    {
+        struct ue_nas_reg_req_opts o = {
+            .reg_type = engine_reg_type(&ctx->mm),
+            .follow_on = engine_signalling_pending(ctx),
+        };
+
+        return ue_nas_encode_registration_request_ex(
+            buf, cap,
+            ctx->cfg.sim.imsi,
+            (unsigned)strlen(ctx->home_plmn.mnc),
+            ctx->cfg.network.slice_sst,
+            ctx->guti_len ? ctx->guti : NULL, ctx->guti_len,
+            engine_reg_ngksi(ctx), &o, initial_cleartext);
+    }
 }
 
 /*
@@ -297,6 +304,27 @@ static uint16_t engine_pdu_session_status(const struct ue_context *ctx)
 static void engine_delete_current_ngksi(struct ue_context *ctx);
 
 /*
+ * Whether signalling or data is pending that the UE needs the N1 connection
+ * for: the Follow-on request indicator of a Registration Request
+ * (§5.5.1.2.2, §5.5.1.3.2). Without it the network may release an idle
+ * connection once the procedure ends.
+ */
+static bool engine_signalling_pending(const struct ue_context *ctx)
+{
+    /* A 5GSM request not started or held for want of a security context. */
+    if (ctx->sm.connect_requested || ctx->sm.request_unsent)
+        return true;
+    /* Data wanted, with no session established yet. */
+    if (ctx->data_wanted && ctx->sm.state != UE_SM_ACTIVE)
+        return true;
+    /* The IMS PDU session wanted, not yet established. */
+    if (ctx->ims_pdu_requested && !ctx->ims_pdu_active)
+        return true;
+    /* The latch of an uplink signalling or data waiting for N1 joins here. */
+    return false;
+}
+
+/*
  * The Registration Request that opens an N1 signalling connection from
  * 5GMM-IDLE, for the RRCSetupComplete (TS 24.501 §4.4.6): integrity
  * protected with the current 5G NAS security context when there is a valid
@@ -309,7 +337,7 @@ static int engine_build_initial_registration(struct ue_context *ctx,
 {
     struct ue_nas_reg_req_opts o = {
         .reg_type = engine_reg_type(&ctx->mm),
-        .follow_on = true,
+        .follow_on = engine_signalling_pending(ctx),
     };
     uint8_t ngksi = engine_reg_ngksi(ctx);
     int n;
@@ -2789,7 +2817,8 @@ static int engine_real_tick(struct ue_context *ctx, uint64_t now_ms)
         /* A session SM ended on its own: MM not registered, else the
          * release wait's expiry, a local release. */
         if (ue_sm_tick(&ctx->sm, now_ms, mm_registered,
-                       ctx->nas_sec.active) & UE_SM_RES_DROPPED)
+                       ctx->nas_sec.active,
+                       ue_mm_n1_signalling_held(&ctx->mm)) & UE_SM_RES_DROPPED)
             engine_drop_session(ctx, UE_SESS_INTERNET,
                                 mm_registered ? UE_DROP_LOCAL_T3582 :
                                 UE_DROP_MM_CAUSE, 0);
@@ -3168,26 +3197,38 @@ int ue_engine_inject_ims_ip(struct ue_engine *engine,
     return ue_up_send_internal_uplink(&engine->ctx.up, 0, ip_packet, len);
 }
 
+/*
+ * The IMS PDU session is wanted. While T3540 runs after an Accept
+ * (§5.3.1.3 b) no NAS signalling is initiated: nothing leaves and -1 is
+ * returned, as for a UE not yet able to send; the caller asks again, and
+ * does once T3540 has ended.
+ */
 int ue_engine_request_ims_pdu(struct ue_engine *engine)
 {
+    struct ue_context *ctx;
     uint8_t nas[512];
     int nas_len;
     uint8_t pti;
 
     if (!engine)
         return -1;
-    if (!engine->ctx.radio_on || engine->ctx.mm.state != UE_MM_REGISTERED_HOME ||
-        !engine->ctx.nas_sec.active || engine->ctx.rrc_state != UE_RRC_CONNECTED)
+    ctx = &engine->ctx;
+    if (!ctx->radio_on || ctx->mm.state != UE_MM_REGISTERED_HOME ||
+        !ctx->nas_sec.active || ctx->rrc_state != UE_RRC_CONNECTED)
         return -1;
-    if (engine->ctx.ims_pdu_active || engine->ctx.ims_pdu_establishing)
+    if (ctx->ims_pdu_active || ctx->ims_pdu_establishing)
         return 0;
+    if (ue_mm_n1_signalling_held(&ctx->mm)) {
+        LOG_DBG(SM, "IMS PDU Session Establishment waits for T3540");
+        return -1;
+    }
 
     /* Pick a free PDU session id for the internal IMS session: skip the host
      * session and any session already in use, rather than hardcoding psi=2. */
     {
         int free_psi = -1;
         for (int i = 2; i <= 15; i++) {
-            if (i == engine->ctx.up.host_psi || engine->ctx.up.sessions[i].used)
+            if (i == ctx->up.host_psi || ctx->up.sessions[i].used)
                 continue;
             free_psi = i;
             break;
@@ -3196,30 +3237,30 @@ int ue_engine_request_ims_pdu(struct ue_engine *engine)
             LOG_WRN(SM, "no free PSI available for IMS PDU session");
             return -1;
         }
-        engine->ctx.ims_psi = (uint8_t)free_psi;
+        ctx->ims_psi = (uint8_t)free_psi;
     }
-    pti = engine->ctx.ims_pti ? (uint8_t)(engine->ctx.ims_pti + 1) : 2;
+    pti = ctx->ims_pti ? (uint8_t)(ctx->ims_pti + 1) : 2;
     if (pti == 0 || pti == 255)
         pti = 2;
-    engine->ctx.ims_pti = pti;
+    ctx->ims_pti = pti;
 
     nas_len = ue_nas_encode_pdu_session_est_request(nas, sizeof(nas),
-                                                    engine->ctx.ims_psi,
-                                                    engine->ctx.ims_pti,
+                                                    ctx->ims_psi,
+                                                    ctx->ims_pti,
                                                     1 /* IPv4 */,
                                                     1 /* initial */,
                                                     "ims",
-                                                    engine->ctx.cfg.network.slice_sst);
+                                                    ctx->cfg.network.slice_sst);
     if (nas_len <= 0)
         return -1;
 
-    if (engine_send_nas_uplink(&engine->ctx, nas, nas_len, false) < 0)
+    if (engine_send_nas_uplink(ctx, nas, nas_len, false) < 0)
         return -1;
 
-    engine->ctx.ims_pdu_requested = true;
-    engine->ctx.ims_pdu_establishing = true;
+    ctx->ims_pdu_requested = true;
+    ctx->ims_pdu_establishing = true;
     LOG_INF(SM, "IMS PDU Session Establishment requested psi=%u dnn=ims",
-            engine->ctx.ims_psi);
+            ctx->ims_psi);
     return 0;
 }
 

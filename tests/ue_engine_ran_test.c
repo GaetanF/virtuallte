@@ -3133,7 +3133,7 @@ static void test_engine_deadline_includes_mm_timers(void)
  * context. Its Registration Request, the initial NAS message of the
  * RRCSetupComplete, is integrity protected (SHT 1, TS 24.501 §4.4.6 b 1)
  * at the next UL COUNT and carries:
- *   7e 00 41, ngKSI 0 (the context's) | FOR | mobility updating (0x0a),
+ *   7e 00 41, ngKSI 0 (the context's) | no FOR | mobility updating (0x02),
  *   the 5G-GUTI, UE security capability 2e, and the NAS message container
  *   71 (TLV-E, §9.11.3.33) holding the complete message ciphered with
  *   K_NASenc at that same COUNT; in it the PDU session status 50 02 02 00
@@ -3183,7 +3183,7 @@ static void test_idle_update_is_integrity_protected(void)
 
     /* Cleartext IEs, then the container (TS 24.501 §4.4.6). */
     assert(plain[0] == 0x7e && plain[1] == 0x00 && plain[2] == 0x41);
-    assert(plain[3] == 0x0a);
+    assert(plain[3] == 0x02);   /* ngKSI 0, no follow-on request, type 2 */
     assert(plain[4] == 0x00 && plain[5] == 0x0b && plain[6] == 0xf2);
     p = 6 + 11;
     assert(plain[p] == 0x2e && plain[p + 1] == 0x02);
@@ -3197,7 +3197,7 @@ static void test_idle_update_is_integrity_protected(void)
                          NAS_RIG_BEARER, NAS_RIG_UPLINK, s.keys.knas_enc,
                          val, vlen) == 0);
     assert(val[0] == 0x7e && val[1] == 0x00 && val[2] == 0x41 &&
-           val[3] == 0x0a);
+           val[3] == 0x02);
     for (i = 3; i + 3 < vlen; i++)
         if (val[i] == 0x50 && val[i + 1] == 0x02 && val[i + 2] == 0x02 &&
             val[i + 3] == 0x00)
@@ -3300,13 +3300,13 @@ static void test_smc_container_is_the_sent_request(void)
     setups_wanted = r.setup_completes + 1;
     assert(ue_engine_request_mobility_update(&r.e) == 0);
     assert(rig_pump(&r, 5000, setups_reached));
-    /* Plain: 7e 00 41, ngKSI 7 | FOR | mobility (0x7a), the 5G-GUTI
+    /* Plain: 7e 00 41, ngKSI 7 | no FOR | mobility (0x72), the 5G-GUTI
      * (LV-E 00 0b), UE security capability 2e 02 a0 a0, and nothing else. */
     printf("  plain idle update: len=%d sht=0x%02x type=0x%02x\n",
            r.last_setup_nas_len, r.last_setup_nas[1], r.last_setup_nas[3]);
     assert(r.last_setup_nas_len == 6 + 11 + 4);
     assert(r.last_setup_nas[1] == 0x00 && r.last_setup_nas[2] == 0x41);
-    assert(r.last_setup_nas[3] == 0x7a);
+    assert(r.last_setup_nas[3] == 0x72);
     assert(!memcmp(r.last_setup_nas + 17, "\x2e\x02\xa0\xa0", 4));
 
     assert(rig_establish_security(&r, &s, UE_NIA2, UE_NEA2));
@@ -3326,7 +3326,7 @@ static void test_smc_container_is_the_sent_request(void)
         printf(" %02x", plain[6 + i]);
     printf("\n");
     /* The request that was sent: same ngKSI and type octet. */
-    assert(plain[6 + 3] == 0x7a);
+    assert(plain[6 + 3] == 0x72);
     assert(reg_req_has_pdu_status(plain + 6, clen, 0x02, 0x00));
 
     (void)ue_engine_set_radio(&r.e, false);
@@ -3337,7 +3337,7 @@ static void test_smc_container_is_the_sent_request(void)
 /*
  * An initial registration (type 1) asked for in RRC idle while a valid 5G
  * NAS security context is current: protected like the update (§4.4.6 b 1),
- * SHT 1, ngKSI 0 of the context, type 001 with FOR (0x09), the MAC at the
+ * SHT 1, ngKSI 0 of the context, type 001, no follow-on request (0x01), the MAC at the
  * next UL COUNT, and no PDU session status (an initial registration does
  * not carry one, §5.5.1.3.2 applies to updates).
  */
@@ -3365,7 +3365,7 @@ static void test_idle_initial_registration_is_integrity_protected(void)
                              plain, sizeof(plain));
     assert(n > 0);
     assert(s.ul_count_seen == 2);
-    assert(plain[2] == 0x41 && plain[3] == 0x09);
+    assert(plain[2] == 0x41 && plain[3] == 0x01);
     p = 6 + 11 + 4;
     assert(plain[p] == 0x71);
     vlen = ((size_t)plain[p + 1] << 8) | plain[p + 2];
@@ -3374,7 +3374,7 @@ static void test_idle_initial_registration_is_integrity_protected(void)
     assert(ue_nas_cipher((enum ue_nas_ciphering_alg)s.nea, s.ul_count_seen,
                          NAS_RIG_BEARER, NAS_RIG_UPLINK, s.keys.knas_enc,
                          val, vlen) == 0);
-    assert(val[2] == 0x41 && val[3] == 0x09);
+    assert(val[2] == 0x41 && val[3] == 0x01);
     assert(reg_req_find_ie(val, vlen, 0x2e) != 0);  /* the walk works */
     assert(reg_req_find_ie(val, vlen, 0x50) == 0);  /* no PDU session status */
 
@@ -4749,9 +4749,10 @@ static void test_mm_status_changes_nothing(void)
     int sl, before;
 
     rig_init(&r, "208010123456789");
+    r.e.ctx.data_wanted = false;     /* no follow-on request: T3540 runs */
     assert(rig_register(&r, &s));
-    if (!ue_nas_timer_running(&r.e.ctx.mm.timers.t3540))
-        ue_mm_start_t3540_after_accept(&r.e.ctx.mm, rig_now(&r));
+    assert(ue_nas_timer_running(&r.e.ctx.mm.timers.t3540) &&
+           r.e.ctx.mm.t3540_after_accept);
     mm_before = r.e.ctx.mm;
     sl = nb_mm_status(st, sizeof(st), 97);
     before = r.ul_nas;
@@ -4959,9 +4960,10 @@ static void test_plain_identity_request_rules(void)
     rig_deinit(&r);
 
     rig_init(&r, "208010123456789");
+    r.e.ctx.data_wanted = false;     /* no follow-on request: T3540 runs */
     assert(rig_register(&r, &s));
-    if (!ue_nas_timer_running(&r.e.ctx.mm.timers.t3540))
-        ue_mm_start_t3540_after_accept(&r.e.ctx.mm, rig_now(&r));
+    assert(ue_nas_timer_running(&r.e.ctx.mm.timers.t3540) &&
+           r.e.ctx.mm.t3540_after_accept);
     before = r.ul_nas;
     send_plain_settle(&r, suci, (size_t)sl);
     assert(ue_nas_timer_running(&r.e.ctx.mm.timers.t3540));
@@ -5397,9 +5399,10 @@ static void test_smc_mac_failure_keeps_t3540(void)
     int before, n;
 
     rig_init(&r, "208010123456789");
+    r.e.ctx.data_wanted = false;     /* no follow-on request: T3540 runs */
     assert(rig_register(&r, &s));
-    if (!ue_nas_timer_running(&r.e.ctx.mm.timers.t3540))
-        ue_mm_start_t3540_after_accept(&r.e.ctx.mm, rig_now(&r));
+    assert(ue_nas_timer_running(&r.e.ctx.mm.timers.t3540) &&
+           r.e.ctx.mm.t3540_after_accept);
     t3540 = r.e.ctx.mm.timers.t3540.expires_ms;
 
     before = r.ul_nas;
@@ -8622,6 +8625,220 @@ static void test_config_update_registration_uses_random(void)
            "Part1 again ok\n");
 }
 
+static bool sm_establishing(struct engine_rig *r)
+{
+    return r->e.ctx.sm.state == UE_SM_ESTABLISHING;
+}
+
+static bool dereg_running(struct engine_rig *r)
+{
+    return r->e.ctx.mm.procedure == UE_MM_PROC_DEREGISTRATION;
+}
+
+/*
+ * The Follow-on request indicator of the Registration Request that opens
+ * N1 (§5.5.1.2.2): set when the host wants data and has no session yet, and
+ * then no T3540 follows the Accept; clear when nothing is pending, and then
+ * the Accept starts T3540 (§5.3.1.3 b).
+ */
+static void test_initial_with_data_wanted_has_for(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+
+    rig_init(&r, "208010123456789");
+    assert(r.e.ctx.data_wanted);
+    assert(rig_register(&r, &s));
+    assert(r.last_setup_nas_len > 4 && r.last_setup_nas[2] == 0x41);
+    assert((r.last_setup_nas[3] & 0x0f) == 0x09);     /* initial, FOR */
+    assert(!ue_nas_timer_running(&r.e.ctx.mm.timers.t3540));
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  initial registration with data wanted: FOR, no T3540 ok\n");
+}
+
+static void test_t3540_started_after_accept_to_no_for_request(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+
+    rig_init(&r, "208010123456789");
+    r.e.ctx.data_wanted = false;
+    assert(rig_register(&r, &s));
+    assert(r.last_setup_nas_len > 4 && r.last_setup_nas[2] == 0x41);
+    assert((r.last_setup_nas[3] & 0x0f) == 0x01);     /* initial, no FOR */
+    assert(ue_nas_timer_running(&r.e.ctx.mm.timers.t3540));
+    assert(r.e.ctx.mm.t3540_after_accept);
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  Accept to a request without FOR starts T3540 ok\n");
+}
+
+/* Registered with a session up, released to idle, a mobility update with
+ * nothing pending: no follow-on request, in the cleartext IEs and in the
+ * container. */
+static void test_update_without_pending_has_no_for(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint8_t plain[256], val[256];
+    size_t p, vlen;
+    int n;
+
+    rig_init(&r, "208010123456789");
+    (void)rig_host_session_up(&r, &s);
+    rig_send_rrc_release(&r);
+    (void)rig_pump(&r, 300, NULL);
+    assert(r.e.ctx.rrc_state == UE_RRC_IDLE);
+    setups_wanted = r.setup_completes + 1;
+    assert(ue_engine_request_mobility_update(&r.e) == 0);
+    assert(rig_pump(&r, 5000, setups_reached));
+    n = rig_unprotect_ul_pdu(&s, r.last_setup_nas, r.last_setup_nas_len,
+                             plain, sizeof(plain));
+    assert(n > 0 && plain[2] == 0x41);
+    assert((plain[3] & 0x0f) == 0x02);                /* mobility, no FOR */
+    p = reg_req_find_ie(plain, (size_t)n, 0x71);
+    assert(p != 0);
+    vlen = ((size_t)plain[p + 1] << 8) | plain[p + 2];
+    assert(p + 3 + vlen == (size_t)n && vlen <= sizeof(val));
+    memcpy(val, plain + p + 3, vlen);
+    assert(ue_nas_cipher((enum ue_nas_ciphering_alg)s.nea, s.ul_count_seen,
+                         NAS_RIG_BEARER, NAS_RIG_UPLINK, s.keys.knas_enc,
+                         val, vlen) == 0);
+    assert(val[2] == 0x41 && (val[3] & 0x0f) == 0x02);
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  an update with nothing pending has no FOR ok\n");
+}
+
+/* Registered, T3540 running after the Accept (nothing was wanted). */
+static void rig_registered_in_t3540(struct engine_rig *r, struct rig_sec *s)
+{
+    rig_init(r, "208010123456789");
+    r->e.ctx.data_wanted = false;
+    assert(rig_register(r, s));
+    assert(ue_nas_timer_running(&r->e.ctx.mm.timers.t3540) &&
+           r->e.ctx.mm.t3540_after_accept);
+}
+
+static bool t3540_ended(struct engine_rig *r)
+{
+    return !ue_nas_timer_running(&r->e.ctx.mm.timers.t3540);
+}
+
+/*
+ * §5.3.1.3 b: while T3540 runs the UE waits, before initiating NAS
+ * signalling, for the release of N1 or for T3540's stop. A 5GSM request the
+ * host makes then does not leave; it leaves once the network's signalling
+ * stops T3540 (here a Configuration Update Command asking for an
+ * acknowledgement), and, in another run, once T3540's expiry has released
+ * N1.
+ */
+static void test_5gsm_request_waits_for_t3540(void)
+{
+    static const uint8_t cuc_ack_req[] = { 0x7e, 0x00, 0x54, 0xd1 };
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint64_t t3540;
+    int before;
+
+    rig_registered_in_t3540(&r, &s);
+    t3540 = r.e.ctx.mm.timers.t3540.expires_ms;
+    before = r.ul_nas;
+    assert(ue_engine_request_connect(&r.e, "internet") == 0);
+    (void)rig_pump(&r, 300, NULL);
+    (void)rig_settle(&r);
+    assert(r.ul_nas == before);
+    assert(r.e.ctx.sm.state == UE_SM_INACTIVE && r.e.ctx.sm.connect_requested);
+    /* Up to a second before T3540's end: still nothing. */
+    assert(!rig_run_until(&r, t3540 - rig_now(&r) - 1000, 100, t3540_ended));
+    assert(r.ul_nas == before && r.e.ctx.sm.state == UE_SM_INACTIVE);
+    /* The network signals on the connection: T3540 stops, the request
+     * leaves. */
+    send_protected_settle(&r, &s, cuc_ack_req, sizeof(cuc_ack_req));
+    assert(!ue_nas_timer_running(&r.e.ctx.mm.timers.t3540));
+    assert(rig_pump(&r, 2000, sm_establishing));
+    (void)rig_pump(&r, 300, NULL);
+    {
+        uint8_t pl[256], psi, pti;
+        int n = rig_unprotect_ul(&r, &s, pl, sizeof(pl));
+
+        /* The Complete of the Command, then the request. */
+        assert(r.ul_nas >= before + 2);
+        assert(n > 0 && ul_sm_type(pl, n, &psi, &pti) == SM_MT_EST_REQUEST);
+    }
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+
+    rig_registered_in_t3540(&r, &s);
+    t3540 = r.e.ctx.mm.timers.t3540.expires_ms;
+    before = r.ul_nas;
+    assert(ue_engine_request_connect(&r.e, "internet") == 0);
+    (void)rig_pump(&r, 300, NULL);
+    (void)rig_settle(&r);
+    assert(r.ul_nas == before && r.e.ctx.sm.state == UE_SM_INACTIVE);
+    (void)rig_run_until(&r, t3540 - rig_now(&r) + 100, 100, NULL);
+    assert(rig_now(&r) >= t3540);
+    assert(!ue_nas_timer_running(&r.e.ctx.mm.timers.t3540));
+    assert(rig_pump(&r, 2000, sm_establishing));
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  a 5GSM request waits for T3540's stop or expiry ok\n");
+}
+
+/* The same wait for a de-registration the host asks for. */
+static void test_dereg_waits_for_t3540(void)
+{
+    static const uint8_t cuc_ack_req[] = { 0x7e, 0x00, 0x54, 0xd1 };
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint8_t plain[256];
+    uint64_t t3540;
+    int before, n;
+
+    rig_registered_in_t3540(&r, &s);
+    t3540 = r.e.ctx.mm.timers.t3540.expires_ms;
+    before = r.ul_nas;
+    assert(ue_engine_request_deregistration(&r.e) == 0);
+    (void)rig_pump(&r, 300, NULL);
+    (void)rig_settle(&r);
+    assert(r.ul_nas == before);
+    assert(r.e.ctx.mm.dereg_after_t3540);
+    assert(r.e.ctx.mm.procedure != UE_MM_PROC_DEREGISTRATION);
+    assert(!rig_run_until(&r, t3540 - rig_now(&r) - 1000, 100, t3540_ended));
+    assert(r.ul_nas == before);
+    /* T3540 stopped by the network's signalling: the request leaves on
+     * the same connection. */
+    send_protected_settle(&r, &s, cuc_ack_req, sizeof(cuc_ack_req));
+    assert(!ue_nas_timer_running(&r.e.ctx.mm.timers.t3540));
+    assert(rig_pump(&r, 2000, dereg_running));
+    assert(!r.e.ctx.mm.dereg_after_t3540);
+    assert(ue_nas_timer_running(&r.e.ctx.mm.timers.t3521));
+    assert(rig_wait_ul(&r, before + 1, 3000));
+    (void)n; (void)plain;
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+
+    /* T3540's expiry releases N1 first; the request then opens a new
+     * connection (RRC setup) carrying it. */
+    rig_registered_in_t3540(&r, &s);
+    t3540 = r.e.ctx.mm.timers.t3540.expires_ms;
+    assert(ue_engine_request_deregistration(&r.e) == 0);
+    (void)rig_settle(&r);
+    assert(r.e.ctx.mm.dereg_after_t3540);
+    setups_wanted = r.setup_completes + 1;
+    (void)rig_run_until(&r, t3540 - rig_now(&r) + 100, 100, NULL);
+    assert(rig_now(&r) >= t3540);
+    assert(rig_pump(&r, 5000, setups_reached));
+    n = rig_unprotect_ul_pdu(&s, r.last_setup_nas, r.last_setup_nas_len,
+                             plain, sizeof(plain));
+    assert(n > 3 && plain[0] == 0x7e && plain[2] == 0x45);  /* Dereg Req */
+    assert(!r.e.ctx.mm.dereg_after_t3540);
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  a de-registration waits for T3540's stop or expiry ok\n");
+}
+
 int main(void)
 {
     printf("ue_engine_ran_test\n");
@@ -8778,6 +8995,11 @@ int main(void)
     test_setup_request_without_entropy();
     test_registered_without_tai_list_uses_random();
     test_config_update_registration_uses_random();
+    test_initial_with_data_wanted_has_for();
+    test_t3540_started_after_accept_to_no_for_request();
+    test_update_without_pending_has_no_for();
+    test_5gsm_request_waits_for_t3540();
+    test_dereg_waits_for_t3540();
     printf("ue_engine_ran_test: all passed\n");
     return 0;
 }

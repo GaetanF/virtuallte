@@ -73,7 +73,8 @@ int ue_nas_encode_registration_request(uint8_t *buf, size_t buf_len,
                                        const uint8_t *guti,
                                        size_t guti_len,
                                        uint8_t ngksi,
-                                       int initial_cleartext);
+                                       int initial_cleartext,
+                                       bool follow_on);
 
 /* What a Registration Request carries beyond its identity. */
 struct ue_nas_reg_req_opts {

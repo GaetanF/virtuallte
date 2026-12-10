@@ -202,6 +202,9 @@ struct ue_mm_ctx {
      * update waited for its answer: it starts once that update is over
      * (§5.5.1.3.7 l). */
     bool dereg_after_update;
+    /* A de-registration the host asked for while T3540 runs after an
+     * Accept (§5.3.1.3 b): it starts once T3540 has ended. */
+    bool dereg_after_t3540;
 };
 
 void ue_mm_init(struct ue_mm_ctx *mm, bool radio_on, bool sim_present);
@@ -311,6 +314,10 @@ void ue_mm_start_t3540(struct ue_mm_ctx *mm, uint64_t now_ms);
  * TRANSPORT or a network-initiated 5GMM common procedure stops it
  * (24501.txt:3671-3674). */
 void ue_mm_start_t3540_after_accept(struct ue_mm_ctx *mm, uint64_t now_ms);
+/* T3540 runs after an Accept (§5.3.1.3 b): the UE initiates no NAS
+ * signalling, not even a de-registration or a 5GSM request, until T3540
+ * expires or stops (24501.txt:3681). */
+bool ue_mm_n1_signalling_held(const struct ue_mm_ctx *mm);
 /* A message of a network-initiated 5GMM common procedure (§5.4) other
  * than a Configuration Update Command that asks no acknowledgement and a
  * 5GMM STATUS: T3540 started after an Accept stops (24501.txt:3671). */
