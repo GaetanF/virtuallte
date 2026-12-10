@@ -343,9 +343,11 @@ struct loopback {
     bool update_known;
     int reg_updates;         /* such Accepts sent */
     struct reg_request_info last_rr;   /* the last Registration Request read */
+    struct reg_request_info rejected_rr;   /* the one answered with Reject #9 */
     uint64_t ue_sti;         /* the UE's link identity, last heard */
     int ue_sti_changes;      /* times it changed */
     int ul_data;             /* user-plane PDUs of the UE received */
+    int regs_limit;          /* unwanted_after_update: most requests allowed */
 };
 
 static void loopback_auth(struct loopback *lb)
@@ -560,6 +562,7 @@ static void loopback_handle(struct loopback *lb, const uint8_t *wire,
                 assert(dl_len > 0);
                 lb->forget_on_next = false;
                 lb->rejects9++;
+                lb->rejected_rr = rr;
                 send_nas(lb->fd, &lb->ue, dl, (size_t)dl_len);
                 send_rrc(lb->fd, &lb->ue, UE_RRC_CHANNEL_DL_DCCH, rrc_release,
                          sizeof(rrc_release));
@@ -829,6 +832,26 @@ static bool uplink_data_seen(const struct loopback *lb)
     return lb->ul_data >= 1;
 }
 
+/* The settled state after the update: the Accept is out and the UE reads
+ * 5GMM-REGISTERED.NORMAL-SERVICE. */
+static bool update_settled(const struct loopback *lb)
+{
+    struct ue_engine_snapshot snap;
+
+    if (lb->reg_updates < 1 || state_bridge_get_snapshot(&snap) != 0)
+        return false;
+    return snap.mm_state == UE_MM_REGISTERED_HOME &&
+           snap.mm_substate == UE_MM_SUB_NORMAL_SERVICE;
+}
+
+/* Something that must not happen after the update while T3540 runs: user
+ * data out, a Service Request, a second Registration Request. */
+static bool unwanted_after_update(const struct loopback *lb)
+{
+    return lb->ul_data > 0 || lb->service_requests > 0 ||
+           lb->registration_requests > lb->regs_limit;
+}
+
 static bool service_accepted(const struct loopback *lb)
 {
     return lb->sr_accepts >= 1;
@@ -898,7 +921,8 @@ static void assert_no_connectivity_indication(void)
  * the packet the host sends then is held, and asks for a Service Request,
  * after whose Accept the user plane carries it.
  */
-static void gnb_lost_then_back(struct loopback *lb, uint64_t extra_silent_ms)
+static void gnb_lost_then_back(struct loopback *lb, uint64_t extra_silent_ms,
+                               bool t3540_expires)
 {
     struct ue_engine_snapshot snap, before;
     int regs, auths, smcs, setups, sti_changes, est_internet;
@@ -940,7 +964,7 @@ static void gnb_lost_then_back(struct loopback *lb, uint64_t extra_silent_ms)
     assert(lb->auths == auths && lb->smc_completes == smcs);
 
     /* Settled: one procedure, the context and the sessions as they were. */
-    loopback_pump(lb, 500, NULL);
+    assert(loopback_pump(lb, 5000, update_settled));
     assert(state_bridge_get_snapshot(&snap) == 0);
     assert(snap.mm_state == UE_MM_REGISTERED_HOME);
     assert(snap.mm_substate == UE_MM_SUB_NORMAL_SERVICE);
@@ -954,24 +978,35 @@ static void gnb_lost_then_back(struct loopback *lb, uint64_t extra_silent_ms)
     /*
      * The user plane is not back by the update (no Uplink data status), and
      * the UE initiates no NAS signalling while T3540 runs after the Accept
-     * (§5.3.1.3 b): the network releases the connection (24501.txt:3617).
-     * The packet the host sends then does not leave; it is latched and asks
-     * for the connection with a Service Request (§5.6.1.1 c).
+     * (§5.3.1.3 b). The packet the host sends meanwhile does not leave and
+     * asks for no Service Request yet: it is latched. Then T3540 ends, by
+     * the network's release (24501.txt:3617) or by its expiry, which the UE
+     * answers with a local release (§5.3.1.3); only then does the latched
+     * packet ask for the connection with a Service Request (§5.6.1.1 c).
      */
     assert(lb->ul_data == 0 && lb->service_requests == 0);
-    {
+    lb->regs_limit = regs + 1;
+    host_sends_ul_packet();
+    assert(!loopback_pump(lb, 300, unwanted_after_update));
+    assert(lb->ul_data == 0 && lb->service_requests == 0);
+    assert(lb->registration_requests == regs + 1);
+    if (t3540_expires) {
+        /* No release from the network: T3540 (10 s) runs out on the
+         * clock, which is advanced past it. */
+        lb->setup = lb->setup_complete = false;
+        ue_timers_test_advance_ms(10001);
+    } else {
         static const uint8_t rrc_release[] = { 0x10, 0x00 };
 
         send_rrc(lb->fd, &lb->ue, UE_RRC_CHANNEL_DL_DCCH, rrc_release,
                  sizeof(rrc_release));
         lb->setup = lb->setup_complete = false;
     }
-    host_sends_ul_packet();
     assert(loopback_pump(lb, 5000, service_accepted));
     assert(lb->service_requests == 1);
     assert(lb->setup_requests == setups + 2);
     assert(lb->registration_requests == regs + 1);
-    assert(lb->ul_data == 0);
+    /* The latched packet leaves with the user plane, not before. */
     for (int i = 0; i < 100 && !lb->ul_data; ++i) {
         host_sends_ul_packet();
         loopback_pump(lb, 50, uplink_data_seen);
@@ -983,19 +1018,23 @@ static void gnb_lost_then_back(struct loopback *lb, uint64_t extra_silent_ms)
     assert(snap.host_session_gen == before.host_session_gen);
     assert(snap.ims_session_gen == before.ims_session_gen);
     assert(lb->auths == auths && lb->smc_completes == smcs);
+    /* The link identity: renewed for the loss; the network's release leaves
+     * it, the local release at T3540's end renews it once more. */
+    assert(lb->ue_sti_changes == sti_changes + 1 + (t3540_expires ? 1 : 0));
     assert_no_connectivity_indication();
     assert(g_modem_state.connect_activated);
     printf("  gNB lost (+%llu ms silent) and back: one update (type %d, GUTI, "
-           "PDU status 0x%04x, no AKA), user plane back through a Service "
-           "Request\n", (unsigned long long)extra_silent_ms,
-           lb->last_rr.reg_type, (unsigned)lb->last_rr.pdu_status);
+           "PDU status 0x%04x, no AKA), T3540 ended by %s, user plane back "
+           "through a Service Request\n", (unsigned long long)extra_silent_ms,
+           lb->last_rr.reg_type, (unsigned)lb->last_rr.pdu_status,
+           t3540_expires ? "its expiry" : "the network's release");
 }
 
 /* The gNB stays silent 5 s past the drop, longer than the old 3 x 1200 ms
  * cell-selection retries after which MM gave up for good. */
 static void gnb_lost_long_then_back(struct loopback *lb)
 {
-    gnb_lost_then_back(lb, 5000);
+    gnb_lost_then_back(lb, 5000, false);
 }
 
 static bool initial_registration_done(const struct loopback *lb)
@@ -1033,7 +1072,10 @@ static void gnb_lost_core_forgot(struct loopback *lb)
 
     assert(loopback_pump(lb, 10000, initial_registration_done));
     assert(lb->rejects9 == 1 && lb->reg_updates == 0);
-    /* The update that was rejected: a type 2 request, 5G-GUTI. */
+    /* The update that was rejected: a type 2 request, integrity protected,
+     * with the 5G-GUTI. */
+    assert(lb->rejected_rr.seen && lb->rejected_rr.reg_type == 2 &&
+           lb->rejected_rr.sht == 1 && lb->rejected_rr.id_type == 2);
     assert(lb->registration_requests >= 2);
     /* Then the initial registration, with a new authentication. */
     assert(lb->last_rr.seen && lb->last_rr.id_type == 1 &&
@@ -1148,11 +1190,13 @@ static void run_scenario_with(const struct subscriber *sub, bool stop_during_aut
         radio_off_then_on(&lb);         /* and again: nothing left over */
     }
     if (cycle == 3)
-        gnb_lost_then_back(&lb, 0);
+        gnb_lost_then_back(&lb, 0, false);
     if (cycle == 4)
         gnb_lost_long_then_back(&lb);
     if (cycle == 5)
         gnb_lost_core_forgot(&lb);
+    if (cycle == 6)
+        gnb_lost_then_back(&lb, 0, true);
     state_bridge_shutdown_default();
     close(lb.fd);
 }
@@ -1979,6 +2023,7 @@ int main(void)
     run_scenario(false, 3);
     run_scenario(false, 4);
     run_scenario(false, 5);
+    run_scenario(false, 6);
     test_down_up_between_polls_seen();
     test_core_restart_plain_identity_request_discarded();
     test_core_restart_plain_reject9_discarded();
