@@ -61,16 +61,16 @@ uint32_t ue_nas_gprs_timer2_ms(uint8_t v)
     }
 }
 
-bool ue_nas_tai_list_contains(const uint8_t *list, size_t len,
-                              const uint8_t plmn[3], uint32_t tac)
+unsigned ue_nas_tai_list_expand(const uint8_t *list, size_t len,
+                                struct ue_nas_tai out[UE_NAS_TAI_MAX])
 {
     size_t pos = 0;
     unsigned seen = 0;
 
-    if (!list || !plmn)
-        return false;
+    if (!list || !out)
+        return 0;
 
-    while (pos < len && seen < 16) {
+    while (pos < len && seen < UE_NAS_TAI_MAX) {
         uint8_t hdr = list[pos];
         unsigned type = (hdr >> 5) & 0x03;
         unsigned n = (unsigned)(hdr & 0x1F) + 1;     /* unused values mean 16 */
@@ -79,46 +79,93 @@ bool ue_nas_tai_list_contains(const uint8_t *list, size_t len,
 
         if (n > 16)
             n = 16;
-        take = n < 16 - seen ? n : 16 - seen;
+        take = n < UE_NAS_TAI_MAX - seen ? n : UE_NAS_TAI_MAX - seen;
 
         if (type == 0) {                 /* one PLMN, TACs listed one by one */
             need = 1 + 3 + 3 * (size_t)n;
             if (pos + need > len)
-                return false;
-            if (memcmp(list + pos + 1, plmn, 3) == 0) {
-                for (j = 0; j < take; j++) {
-                    const uint8_t *t = list + pos + 4 + 3 * j;
-                    if ((((uint32_t)t[0] << 16) | ((uint32_t)t[1] << 8) | t[2]) == tac)
-                        return true;
-                }
+                break;
+            for (j = 0; j < take; j++) {
+                const uint8_t *t = list + pos + 4 + 3 * j;
+
+                memcpy(out[seen + j].plmn, list + pos + 1, 3);
+                out[seen + j].tac = ((uint32_t)t[0] << 16) |
+                                    ((uint32_t)t[1] << 8) | t[2];
             }
         } else if (type == 1) {          /* one PLMN, n consecutive TACs */
+            uint32_t first;
+
             need = 1 + 3 + 3;
             if (pos + need > len)
-                return false;
-            if (memcmp(list + pos + 1, plmn, 3) == 0) {
-                uint32_t first = ((uint32_t)list[pos + 4] << 16) |
-                                 ((uint32_t)list[pos + 5] << 8) | list[pos + 6];
-                if (tac >= first && tac - first < take)
-                    return true;
+                break;
+            first = ((uint32_t)list[pos + 4] << 16) |
+                    ((uint32_t)list[pos + 5] << 8) | list[pos + 6];
+            for (j = 0; j < take; j++) {
+                memcpy(out[seen + j].plmn, list + pos + 1, 3);
+                out[seen + j].tac = first + j;
             }
         } else if (type == 2) {          /* n full TAIs */
             need = 1 + 6 * (size_t)n;
             if (pos + need > len)
-                return false;
+                break;
             for (j = 0; j < take; j++) {
                 const uint8_t *t = list + pos + 1 + 6 * j;
-                if (memcmp(t, plmn, 3) == 0 &&
-                    ((((uint32_t)t[3] << 16) | ((uint32_t)t[4] << 8) | t[5]) == tac))
-                    return true;
+
+                memcpy(out[seen + j].plmn, t, 3);
+                out[seen + j].tac = ((uint32_t)t[3] << 16) |
+                                    ((uint32_t)t[4] << 8) | t[5];
             }
         } else {
-            return false;                /* reserved type of list */
+            break;                       /* reserved type of list */
         }
         seen += take;
         pos += need;
     }
+    return seen;
+}
+
+bool ue_nas_tai_list_contains(const uint8_t *list, size_t len,
+                              const uint8_t plmn[3], uint32_t tac)
+{
+    struct ue_nas_tai tai[UE_NAS_TAI_MAX];
+    unsigned n, i;
+
+    if (!plmn)
+        return false;
+    n = ue_nas_tai_list_expand(list, len, tai);
+    for (i = 0; i < n; i++)
+        if (tai[i].tac == tac && memcmp(tai[i].plmn, plmn, 3) == 0)
+            return true;
     return false;
+}
+
+size_t ue_nas_tai_list_remove(uint8_t *list, size_t len,
+                              const uint8_t plmn[3], uint32_t tac)
+{
+    struct ue_nas_tai tai[UE_NAS_TAI_MAX];
+    unsigned n, i, kept = 0;
+    size_t pos = 1;
+
+    if (!list || !plmn)
+        return len;
+    n = ue_nas_tai_list_expand(list, len, tai);
+    for (i = 0; i < n; i++)
+        if (tai[i].tac != tac || memcmp(tai[i].plmn, plmn, 3) != 0)
+            tai[kept++] = tai[i];
+    if (kept == n)
+        return len;                      /* not in the list: left as it is */
+    if (kept == 0)
+        return 0;
+    /* One partial list of full TAIs (§9.11.3.9, type of list 10). */
+    list[0] = (uint8_t)((2u << 5) | (kept - 1));
+    for (i = 0; i < kept; i++) {
+        memcpy(list + pos, tai[i].plmn, 3);
+        list[pos + 3] = (uint8_t)(tai[i].tac >> 16);
+        list[pos + 4] = (uint8_t)(tai[i].tac >> 8);
+        list[pos + 5] = (uint8_t)tai[i].tac;
+        pos += 6;
+    }
+    return pos;
 }
 
 /*

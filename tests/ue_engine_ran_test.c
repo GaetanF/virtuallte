@@ -11577,6 +11577,154 @@ static void test_back_in_another_area_runs_update_a(void)
     rig_deinit(&r);
 }
 
+/*
+ * The tracking area a reject names (24501.txt:8895-8914, 10274-10286 and
+ * 4168-4192): the current TAI, known once the serving gNB's SIB1 gave its
+ * TAC, goes into the list the cause says and, for #13 and #15, leaves the
+ * stored TAI list.
+ */
+static bool ta_listed(const void *l, unsigned n, uint32_t tac)
+{
+    const uint8_t (*list)[6] = l;
+    static const uint8_t plmn[3] = {0x02, 0xF8, 0x10};
+    unsigned i;
+
+    for (i = 0; i < n; i++)
+        if (!memcmp(list[i], plmn, 3) && list[i][3] == 0 && list[i][4] == 0 &&
+            list[i][5] == tac)
+            return true;
+    return false;
+}
+
+static void ta_reject_update(struct engine_rig *r, struct rig_sec *s,
+                             uint8_t cause)
+{
+    uint8_t rej[16];
+    int rl;
+
+    assert(ue_engine_request_mobility_update(&r->e) == 0);
+    (void)rig_settle(r);
+    rl = nb_registration_reject(rej, sizeof(rej), cause, -1, -1);
+    assert(rl > 0);
+    send_protected_settle(r, s, rej, (size_t)rl);
+}
+
+static void test_ta_reject_stores_current_tai(void)
+{
+    static const uint8_t causes[3] = {12, 13, 15};
+    unsigned k;
+
+    for (k = 0; k < 3; k++) {
+        static struct engine_rig r;
+        struct rig_sec s;
+        struct ue_forbidden *f;
+
+        (void)back_connected_ue(&r, &s);
+        sib1_send(&r, 1);
+        f = &r.e.ctx.forbidden;
+        assert(ue_nas_tai_list_contains(r.e.ctx.tai_list, r.e.ctx.tai_list_len,
+                                        (const uint8_t[3]){0x02, 0xF8, 0x10},
+                                        1));
+        ta_reject_update(&r, &s, causes[k]);
+        if (causes[k] == 12) {
+            assert(f->n_regional == 1 && ta_listed(f->ta_regional, 1, 1));
+            assert(f->n_roaming == 0);
+        } else {
+            assert(f->n_roaming == 1 && ta_listed(f->ta_roaming, 1, 1));
+            assert(f->n_regional == 0);
+        }
+        /* The current TAI is no longer in the stored TAI list. */
+        assert(!ue_nas_tai_list_contains(r.e.ctx.tai_list,
+                                         r.e.ctx.tai_list_len,
+                                         (const uint8_t[3]){0x02, 0xF8, 0x10},
+                                         1));
+        assert(ue_forbidden_next_deadline(f) != UINT64_MAX);
+        (void)ue_engine_set_radio(&r.e, false);
+        rig_deinit(&r);
+    }
+    printf("  #12 regional, #13 and #15 roaming: the current TAI stored, "
+           "out of the TAI list ok\n");
+}
+
+/* No SIB1, no TAI: nothing is stored (never an invented TAC). */
+static void test_ta_reject_without_sib1_stores_nothing(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+
+    (void)back_connected_ue(&r, &s);
+    ta_reject_update(&r, &s, 13);
+    assert(r.e.ctx.forbidden.n_roaming == 0 &&
+           r.e.ctx.forbidden.n_regional == 0);
+    assert(ue_forbidden_next_deadline(&r.e.ctx.forbidden) == UINT64_MAX);
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  #13 with no SIB1 heard: nothing stored ok\n");
+}
+
+/* A Service Reject #15 (24501.txt:10274-10286): same facts. */
+static void test_sr_reject15_stores_current_tai(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+
+    (void)sr_idle_ue(&r, &s);
+    sib1_send(&r, 1);
+    sr_start(&r, UE_SR_DATA, false, false, 0);
+    sr_reject(&r, &s, 15, -1);
+    assert(r.e.ctx.forbidden.n_roaming == 1 &&
+           ta_listed(r.e.ctx.forbidden.ta_roaming, 1, 1));
+    assert(!ue_nas_tai_list_contains(r.e.ctx.tai_list, r.e.ctx.tai_list_len,
+                                     (const uint8_t[3]){0x02, 0xF8, 0x10}, 1));
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  Service Reject #15: the current TAI stored, out of the TAI "
+           "list ok\n");
+}
+
+/* The network's De-registration Request with #13 (5.5.2.3.2). */
+static void test_dereg_cause13_stores_current_tai(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+
+    (void)back_connected_ue(&r, &s);
+    sib1_send(&r, 1);
+    dereg_and_accept(&r, &s, false, 13);
+    assert(r.e.ctx.forbidden.n_roaming == 1 &&
+           ta_listed(r.e.ctx.forbidden.ta_roaming, 1, 1));
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  De-registration Request #13: the current TAI stored ok\n");
+}
+
+/*
+ * §5.3.13 (24501.txt:4178): a tracking area the UE receives in the TAI list
+ * of a Registration Accept leaves both forbidden lists, whatever the
+ * serving cell: no TAC of the serving cell is needed to walk the list.
+ */
+static void test_accept_tai_list_leaves_forbidden_lists(void)
+{
+    static const uint8_t plmn[3] = {0x02, 0xF8, 0x10};
+    static struct engine_rig r;
+    struct rig_sec s;
+    struct ue_forbidden *f;
+
+    rig_init(&r, "208010123456789");
+    f = &r.e.ctx.forbidden;
+    ue_forbidden_add_ta(f, true, plmn, 1, false, rig_now(&r), 0);
+    ue_forbidden_add_ta(f, false, plmn, 1, false, rig_now(&r), 0);
+    ue_forbidden_add_ta(f, true, plmn, 9, false, rig_now(&r), 0);
+    assert(rig_register_accept(&r, &s, UE_NIA2, UE_NEA2, accept_guti_tai,
+                               sizeof(accept_guti_tai)));
+    assert(f->n_regional == 0 && f->n_roaming == 1 &&
+           ta_listed(f->ta_roaming, 1, 9));
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  TAI list of a Registration Accept: its areas leave both "
+           "forbidden lists ok\n");
+}
+
 int main(void)
 {
     printf("ue_engine_ran_test\n");
@@ -11709,6 +11857,11 @@ int main(void)
     test_back_with_pending_ul_runs_sr();
     test_sib1_registration_area();
     test_back_in_another_area_runs_update_a();
+    test_ta_reject_stores_current_tai();
+    test_ta_reject_without_sib1_stores_nothing();
+    test_sr_reject15_stores_current_tai();
+    test_dereg_cause13_stores_current_tai();
+    test_accept_tai_list_leaves_forbidden_lists();
     test_back_after_t3512_expired_runs_periodic();
     test_back_sr_first_keeps_the_periodic_update_owed();
     test_rlf_with_t3582_running_sr();

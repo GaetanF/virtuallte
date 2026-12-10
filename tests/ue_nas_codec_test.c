@@ -312,6 +312,40 @@ static void test_tai_list_partial_list_types(void)
     assert(ue_nas_tai_list_contains(list, sizeof(list) - 1, plmn_a, 0x100));
 }
 
+/* The TAIs of a list in order, and one taken out: the list is rewritten as
+ * one partial list of full TAIs; a TAI that is not there changes nothing;
+ * the last one gone leaves nothing. */
+static void test_tai_list_expand_and_remove(void)
+{
+    static const uint8_t plmn_a[3] = { 0x00, 0xf1, 0x10 };
+    static const uint8_t plmn_b[3] = { 0x02, 0xf8, 0x10 };
+    uint8_t list[] = {
+        0x22, 0x00, 0xf1, 0x10, 0x00, 0x01, 0x00,
+        0x41, 0x00, 0xf1, 0x10, 0x00, 0x00, 0x07,
+              0x02, 0xf8, 0x10, 0x00, 0x00, 0x09
+    };
+    struct ue_nas_tai tai[UE_NAS_TAI_MAX];
+    size_t len = sizeof(list);
+
+    assert(ue_nas_tai_list_expand(list, len, tai) == 5);
+    assert(tai[0].tac == 0x100 && tai[2].tac == 0x102 && tai[3].tac == 7 &&
+           tai[4].tac == 9 && !memcmp(tai[4].plmn, plmn_b, 3));
+    assert(ue_nas_tai_list_remove(list, len, plmn_b, 7) == len);   /* absent */
+    len = ue_nas_tai_list_remove(list, len, plmn_a, 0x101);
+    assert(len == 1 + 6 * 4);
+    assert(ue_nas_tai_list_expand(list, len, tai) == 4);
+    assert(!ue_nas_tai_list_contains(list, len, plmn_a, 0x101));
+    assert(ue_nas_tai_list_contains(list, len, plmn_a, 0x100) &&
+           ue_nas_tai_list_contains(list, len, plmn_a, 0x102) &&
+           ue_nas_tai_list_contains(list, len, plmn_a, 7) &&
+           ue_nas_tai_list_contains(list, len, plmn_b, 9));
+    len = ue_nas_tai_list_remove(list, len, plmn_a, 0x100);
+    len = ue_nas_tai_list_remove(list, len, plmn_a, 0x102);
+    len = ue_nas_tai_list_remove(list, len, plmn_a, 7);
+    assert(len == 7 && ue_nas_tai_list_contains(list, len, plmn_b, 9));
+    assert(ue_nas_tai_list_remove(list, len, plmn_b, 9) == 0);
+}
+
 /* The IE is at most 114 octets (§9.11.3.9), so 112 of value: sixteen partial
  * lists of type 10 with one TAI each (7 octets), the last TAI still found.
  * One octet more is refused, not cut. */
@@ -1255,6 +1289,7 @@ int main(void)
     test_accept_pdu_status();
     test_accept_tai_list_contains();
     test_tai_list_partial_list_types();
+    test_tai_list_expand_and_remove();
     test_tai_list_maximum_size();
     test_accept_unknown_ie_skipped();
     test_accept_eplmn_count();

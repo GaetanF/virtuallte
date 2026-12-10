@@ -872,20 +872,34 @@ static void engine_sync_forbidden_plmn(struct ue_context *ctx)
     ue_mm_set_plmn_forbidden(&ctx->mm, engine_serving_plmn_forbidden(ctx));
 }
 
+/* The TAI of the serving cell: its PLMN and the TAC its gNB broadcast.
+ * False before any SIB1 of the serving gNB: the UE does not know where it
+ * is, and never makes a TAC up. */
+static bool engine_current_tai(const struct ue_context *ctx, uint8_t plmn[3],
+                               uint32_t *tac)
+{
+    return engine_serving_plmn_bytes(ctx, plmn) &&
+           engine_serving_tac(ctx, tac);
+}
+
 /*
- * What a Registration Reject stores in the forbidden lists (§5.5.1.2.5,
- * §5.5.1.3.5, §5.3.20.2, as ue_mm_cause_lookup says for the reject as it
- * arrived). The forbidden PLMN is the serving one. The current tracking
- * area is not known to the UE (the cell's SIB1 is not decoded, and the RLS
- * cell info carries no TAC), so a cause that forbids it stores nothing for
- * it, flagged for a reject not integrity protected or not.
+ * What a Registration Reject, a Service Reject or a De-registration Request
+ * stores in the forbidden lists (§5.5.1.2.5, §5.5.1.3.5, §5.6.1.5, §5.5.2.3.2,
+ * §5.3.20.2, as ue_mm_cause_lookup says for the message as it arrived). The
+ * forbidden PLMN is the serving one. The current tracking area goes into the
+ * roaming or the regional list as the cause says (24501.txt:4189) and, for a
+ * cause of the roaming list, out of the stored TAI list (24501.txt:8901,
+ * 8914, 10274, 10286), flagged for a message not integrity protected. It is
+ * known only when the serving gNB's SIB1 was received; otherwise nothing is
+ * stored for it.
  */
 static void engine_store_forbidden(struct ue_context *ctx, uint8_t cause,
                                    enum ue_mm_reject_ctx rc,
-                                   bool integrity_protected)
+                                   bool integrity_protected, uint64_t now_ms)
 {
     struct ue_mm_cause_actions a;
     uint8_t plmn[3];
+    uint32_t tac;
 
     if (ue_mm_cause_lookup(cause, rc, integrity_protected, &a) != 0 ||
         a.abnormal)
@@ -896,10 +910,28 @@ static void engine_store_forbidden(struct ue_context *ctx, uint8_t cause,
         LOG_INF(MM, "PLMN %s%s stored in the forbidden PLMN list",
                 ctx->serving_plmn.mcc, ctx->serving_plmn.mnc);
     }
-    if (a.forbid_ta_roaming || a.forbid_ta_regional)
-        LOG_WRN(MM, "cause #%u forbids the current tracking area%s, whose TAC "
-                "is unknown: not stored", (unsigned)cause,
-                a.ta_nonint ? " (non-integrity protected reject)" : "");
+    if (!a.forbid_ta_roaming && !a.forbid_ta_regional)
+        return;
+    if (!engine_current_tai(ctx, plmn, &tac)) {
+        LOG_DBG(MM, "cause #%u forbids the current tracking area, whose "
+                "TAC is unknown (no SIB1 of the serving gNB): not stored",
+                (unsigned)cause);
+        return;
+    }
+    ue_forbidden_add_ta(&ctx->forbidden, a.forbid_ta_roaming, plmn, tac,
+                        a.ta_nonint, now_ms, ue_forbidden_random());
+    LOG_INF(MM, "tracking area %06x of PLMN %s%s stored in the forbidden "
+            "list for %s%s (cause #%u)", (unsigned)tac, ctx->serving_plmn.mcc,
+            ctx->serving_plmn.mnc,
+            a.forbid_ta_roaming ? "roaming" : "regional provision of service",
+            a.ta_nonint ? ", reject not integrity protected" : "",
+            (unsigned)cause);
+    if (a.forbid_ta_roaming && ctx->tai_list_valid) {
+        ctx->tai_list_len = (uint8_t)ue_nas_tai_list_remove(
+            ctx->tai_list, ctx->tai_list_len, plmn, tac);
+        if (ctx->tai_list_len == 0)
+            ctx->tai_list_valid = false;
+    }
 }
 
 /*
@@ -1831,6 +1863,18 @@ static void engine_process_nas_event(struct ue_context *ctx,
             memcpy(ctx->tai_list, event->tai_list, event->tai_list_len);
             ctx->tai_list_len = event->tai_list_len;
             ctx->tai_list_valid = true;
+            /* §5.3.13 (24501.txt:4178): the areas of the list leave both
+             * forbidden lists; the list is walked, so no TAC of the serving
+             * cell is needed. */
+            {
+                struct ue_nas_tai tai[UE_NAS_TAI_MAX];
+                unsigned n = ue_nas_tai_list_expand(ctx->tai_list,
+                                                    ctx->tai_list_len, tai);
+
+                while (n--)
+                    ue_forbidden_on_registered(&ctx->forbidden, tai[n].plmn,
+                                               tai[n].tac);
+            }
             /* The network answered for the TAI the UE is in: it is not
              * asked again for it, whatever the list holds (a SIB1 repeats
              * every 10 s); a TAI that differs later is checked afresh. */
@@ -1888,7 +1932,7 @@ static void engine_process_nas_event(struct ue_context *ctx,
             engine_store_forbidden(ctx, cause,
                                    ctx->mm.pending_reg_type == UE_MM_REG_INITIAL ?
                                    UE_MM_REJ_INITIAL : UE_MM_REJ_UPDATE,
-                                   integrity_ok);
+                                   integrity_ok, now_ms);
             /* §5.3.20.2 item 4 (24501.txt:4382) is for a UE outside its
              * HPLMN; this UE gets item 3 wherever it is. */
             if (!integrity_ok && (cause == 11 || cause == 36 || cause == 73) &&
@@ -2493,7 +2537,7 @@ static void engine_process_nas_event(struct ue_context *ctx,
         }
         if (event->dereg_access != 2 && !d.reregistration_required &&
             d.has_cause)
-            engine_store_forbidden(ctx, d.cause, UE_MM_REJ_DEREG, true);
+            engine_store_forbidden(ctx, d.cause, UE_MM_REJ_DEREG, true, now_ms);
         engine_apply_mm_actions(ctx, actions, now_ms);
         break;
     }
@@ -2621,7 +2665,7 @@ static void engine_process_nas_event(struct ue_context *ctx,
             break;
         }
         engine_store_forbidden(ctx, (uint8_t)event->mm_cause,
-                               UE_MM_REJ_SERVICE, integrity_ok);
+                               UE_MM_REJ_SERVICE, integrity_ok, now_ms);
         actions = ue_mm_on_service_reject(&ctx->mm,
                                           (uint8_t)event->mm_cause,
                                           integrity_ok, event->has_t3346,

@@ -312,6 +312,30 @@ uint32_t ue_nas_gprs_timer3_ms(uint8_t v);
 bool ue_nas_tai_list_contains(const uint8_t *list, size_t len,
                               const uint8_t plmn[3], uint32_t tac);
 
+/* A tracking area identity: PLMN as on the wire, 24-bit TAC. */
+struct ue_nas_tai {
+    uint8_t plmn[3];
+    uint32_t tac;
+};
+#define UE_NAS_TAI_MAX 16
+
+/*
+ * The TAIs of a list of §9.11.3.9, in order, at most UE_NAS_TAI_MAX (the
+ * ones after are not read, nor a partial list that does not fit in len).
+ * Returns their number.
+ */
+unsigned ue_nas_tai_list_expand(const uint8_t *list, size_t len,
+                                struct ue_nas_tai out[UE_NAS_TAI_MAX]);
+
+/*
+ * Takes the TAI out of the list, in place (the list is rewritten as one
+ * partial list of full TAIs; it never grows). Returns the new length, 0 when
+ * no TAI is left; the list is untouched, and its length returned, when the
+ * TAI is not in it.
+ */
+size_t ue_nas_tai_list_remove(uint8_t *list, size_t len,
+                              const uint8_t plmn[3], uint32_t tac);
+
 /*
  * Decode an SM message from DL_NAS_TRANSPORT payload container.
  * Called after ue_nas_decode_event returns UE_NAS_EVENT_DL_NAS_TRANSPORT.
