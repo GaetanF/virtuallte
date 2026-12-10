@@ -297,6 +297,11 @@ bool ue_mm_request_periodic_update(struct ue_mm_ctx *mm);
  * hold; a registration that runs is the one that answers. False when the
  * UE is not in that substate or the update is refused (forbidden PLMN). */
 bool ue_mm_request_update_on_paging(struct ue_mm_ctx *mm);
+/* A registration for mobility and periodic update wanted and held by T3346
+ * in REGISTERED.NORMAL-SERVICE starts on a paging (§5.5.1.3.7 a 2; the UE
+ * "shall respond to paging", §5.2.3.2.1 c). False when none is held that
+ * way (another hold, T3540, a procedure running, a forbidden PLMN). */
+bool ue_mm_request_registration_on_paging(struct ue_mm_ctx *mm);
 /* The mobility registration update of §5.5.1.3.2 f: "RRC Connection
  * failure" and no signalling pending (trigger LL_FAILURE). */
 bool ue_mm_request_ll_failure_update(struct ue_mm_ctx *mm);

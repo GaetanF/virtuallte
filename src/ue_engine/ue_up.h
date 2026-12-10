@@ -134,6 +134,11 @@ struct ue_up_ctx {
      * for the data it has pending (TS 24.501 §5.6.1.4.1). Cleared by the
      * release of N1. */
     uint16_t dl_resume_psis;
+    /* Of those, the ones a downlink PDU already reached before the Accept
+     * of the service request was processed (the RLS thread drains the data
+     * on its own): they are set up when the Accept commits, and only then. */
+    uint16_t dl_seen_psis;
+    bool dl_committed;
 
     /* Link to RAN transport for data PDU send/recv */
     struct ue_ran_transport_ctx *transport;
@@ -304,6 +309,22 @@ void ue_up_resume_psis(struct ue_up_ctx *up, uint16_t psis);
  * rise. Until then, and for the others, a released session stays released.
  */
 void ue_up_expect_dl_resume(struct ue_up_ctx *up, uint16_t psis);
+
+/*
+ * The Service Accept of the request that armed the expectation is
+ * processed (§5.6.1.4.1): the sessions a downlink PDU reached meanwhile
+ * (but for failed) are set up now; the others, on their first PDU from now
+ * on. Returns the sessions set up now.
+ */
+uint16_t ue_up_commit_dl_resume(struct ue_up_ctx *up, uint16_t failed);
+
+/*
+ * The request ended with no Accept (rejected, aborted, replaced), or the
+ * connection it was on went: what was awaited, and every downlink PDU
+ * seen meanwhile, is forgotten, and no session is set up. A no-op once the
+ * Accept committed (the release of N1 ends that one).
+ */
+void ue_up_abandon_dl_resume(struct ue_up_ctx *up);
 
 /*
  * The engine's wake-up for the latch (state_bridge: the engine worker's).

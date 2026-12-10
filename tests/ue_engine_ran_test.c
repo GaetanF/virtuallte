@@ -13348,6 +13348,181 @@ static void test_paging_stale_accept_not_for_newer_sr(void)
            "newer request ok\n");
 }
 
+/* The sessions of the paging rig: host and IMS up, RRC released, paged, the
+ * SERVICE REQUEST out and its Accept not yet sent. */
+static uint8_t paging_sr_pending(struct engine_rig *r, struct rig_sec *s,
+                                 struct paging_dl_count *cnt, uint8_t *host)
+{
+    uint8_t ims;
+    uint8_t plain[256], ack[64], pti, psi;
+    int before, n, m;
+
+    rig_init(r, "208010123456789");
+    assert(rig_register_accept(r, s, UE_NIA2, UE_NEA2, accept_guti_tai,
+                               sizeof(accept_guti_tai)));
+    r->e.ctx.data_wanted = true;
+    (void)rig_host_session_establish(r, s);
+    before = r->ul_nas;
+    assert(ue_engine_request_ims_pdu(&r->e) == 0);
+    (void)rig_settle(r);
+    assert(rig_wait_ul(r, before, 3000));
+    n = rig_unprotect_ul(r, s, plain, sizeof(plain));
+    assert(n > 0 && ul_sm_type(plain, n, &psi, &pti) == SM_MT_EST_REQUEST);
+    m = build_pdu_accept(ack, sizeof(ack), psi, pti);
+    assert(m > 0);
+    send_sm_settle(r, s, psi, ack, (size_t)m);
+    assert(r->e.ctx.ims_pdu_active);
+    ims = r->e.ctx.ims_psi;
+    *host = r->e.ctx.up.host_psi;
+    cnt->n = 0;
+    paging_dl_target = cnt;
+    ue_up_set_internal_downlink_callback(&r->e.ctx.up, paging_dl_cb, cnt);
+    rig_send_rrc_release(r);
+    assert(rig_pump(r, 3000, rrc_idle));
+    setups_wanted = r->setup_completes + 1;
+    {
+        const uint64_t t = PAGING_SR_TMSI;
+
+        rig_send_paging(r, &t, 1);
+    }
+    assert(rig_pump(r, 5000, setups_reached));
+    assert(r->e.ctx.mm.procedure == UE_MM_PROC_SERVICE_REQUEST &&
+           r->e.ctx.mm.sr_paging);
+    return ims;
+}
+
+/*
+ * The downlink data is drained by the RLS thread as soon as it arrives, ahead
+ * of the Accept. It sets nothing up then; the Accept sets that session up
+ * (T3540 does not run), the following uplink of the session is sent.
+ */
+static void test_paging_dl_before_accept_resumes_at_accept(void)
+{
+    static struct engine_rig r;
+    static struct paging_dl_count cnt;
+    static const uint8_t pkt[20] = { 0x45, 0x00, 0x00, 0x14 };
+    struct rig_sec s;
+    uint8_t acc[16], host, ims;
+    int an;
+
+    ims = paging_sr_pending(&r, &s, &cnt, &host);
+    rig_send_dl_data(&r, ims, pkt, sizeof(pkt));
+    assert(rig_pump(&r, 3000, paging_dl_reached));
+    assert(r.e.ctx.up.sessions[ims].released);          /* not accepted yet */
+    assert(r.e.ctx.mm.procedure == UE_MM_PROC_SERVICE_REQUEST);
+    assert(ue_engine_inject_ims_ip(&r.e, pkt, sizeof(pkt)) < 0);
+
+    an = nb_service_accept(acc, sizeof(acc), true,
+                           (uint16_t)((1u << host) | (1u << ims)));
+    assert(an > 0);
+    send_protected_settle(&r, &s, acc, (size_t)an);
+    assert(r.e.ctx.mm.procedure == UE_MM_PROC_IDLE);
+    assert(!r.e.ctx.up.sessions[ims].released &&
+           r.e.ctx.up.sessions[host].released);
+    assert(!ue_nas_timer_running(&r.e.ctx.mm.timers.t3540));
+    assert(ue_engine_inject_ims_ip(&r.e, pkt, sizeof(pkt)) == 0);
+    /* the release of N1 ends what is still awaited (the host's PDU) */
+    assert(r.e.ctx.up.dl_resume_psis == (1u << host));
+    rig_send_rrc_release(&r);
+    assert(rig_pump(&r, 3000, rrc_idle));
+    assert(r.e.ctx.up.dl_resume_psis == 0 && !r.e.ctx.up.dl_committed);
+    assert(r.e.ctx.up.sessions[ims].released);
+    ue_up_set_internal_downlink_callback(&r.e.ctx.up, NULL, NULL);
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  DL before the Accept: set up with it, T3540 off, UL sent ok\n");
+}
+
+/* The same DL, then the request ends without an Accept: nothing is set up,
+ * whether it is rejected, or the connection goes first. */
+static void test_paging_dl_before_reject_or_release_sets_nothing_up(void)
+{
+    static struct engine_rig r;
+    static struct paging_dl_count cnt;
+    static const uint8_t pkt[20] = { 0x45, 0x00, 0x00, 0x14 };
+    struct rig_sec s;
+    uint8_t host, ims;
+
+    ims = paging_sr_pending(&r, &s, &cnt, &host);
+    rig_send_dl_data(&r, ims, pkt, sizeof(pkt));
+    assert(rig_pump(&r, 3000, paging_dl_reached));
+    sr_reject(&r, &s, 22, 0x21);
+    assert(r.e.ctx.mm.procedure == UE_MM_PROC_IDLE);
+    (void)rig_settle(&r);
+    assert(r.e.ctx.up.sessions[ims].released &&
+           r.e.ctx.up.sessions[host].released);
+    assert(r.e.ctx.up.dl_resume_psis == 0 && r.e.ctx.up.dl_seen_psis == 0);
+    cnt.n = 0;
+    rig_send_dl_data(&r, ims, pkt, sizeof(pkt));       /* later PDUs too */
+    assert(rig_pump(&r, 3000, paging_dl_reached));
+    assert(r.e.ctx.up.sessions[ims].released);
+    ue_up_set_internal_downlink_callback(&r.e.ctx.up, NULL, NULL);
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+
+    ims = paging_sr_pending(&r, &s, &cnt, &host);
+    rig_send_dl_data(&r, ims, pkt, sizeof(pkt));
+    assert(rig_pump(&r, 3000, paging_dl_reached));
+    rig_send_rrc_release(&r);
+    assert(rig_pump(&r, 3000, rrc_idle));
+    assert(r.e.ctx.up.sessions[ims].released);
+    assert(r.e.ctx.up.dl_resume_psis == 0 && r.e.ctx.up.dl_seen_psis == 0);
+    ue_up_set_internal_downlink_callback(&r.e.ctx.up, NULL, NULL);
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  DL before a Reject or a release: nothing set up ok\n");
+}
+
+/*
+ * T3346 runs and a registration update is held for it: the paging starts that
+ * update (§5.5.1.3.7 a 2), the answer §5.2.3.2.1 c asks, with cause
+ * mt-Access; T3346 keeps running.
+ */
+static void test_paging_starts_registration_held_by_t3346(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    struct rrc_ul_setup_request rq;
+    uint8_t val[256];
+    uint64_t end;
+    int req0;
+
+    (void)sr_idle_ue(&r, &s);
+    sr_start(&r, UE_SR_DATA, false, false, 0);
+    sr_reject(&r, &s, 22, 0x21);
+    rig_send_rrc_release(&r);
+    assert(rig_pump(&r, 3000, rrc_idle));
+    end = r.e.ctx.mm.timers.t3346.expires_ms;
+    assert(ue_nas_timer_running(&r.e.ctx.mm.timers.t3346));
+    assert(ue_engine_request_mobility_update(&r.e) == 0);
+    (void)rig_settle(&r);
+    assert(r.e.ctx.mm.register_requested &&
+           r.e.ctx.mm.procedure == UE_MM_PROC_IDLE);
+    req0 = r.setup_requests;
+    setups_wanted = r.setup_completes + 1;
+    {
+        const uint64_t t = PAGING_SR_TMSI;
+
+        rig_send_paging(&r, &t, 1);
+    }
+    assert(rig_pump(&r, 5000, setups_reached));
+    assert(r.e.ctx.paging_answered == 1 && r.setup_requests == req0 + 1);
+    read_last_setup_request(&r, &rq);
+    assert(rq.cause == 2);
+    assert(r.e.ctx.mm.procedure == UE_MM_PROC_REGISTRATION);
+    {
+        size_t vlen = back_reg_request(&r, &s, val, sizeof(val));
+
+        assert(vlen > 8 && (val[3] & 7) == 2);
+    }
+    assert(ue_nas_timer_running(&r.e.ctx.mm.timers.t3346) &&
+           r.e.ctx.mm.timers.t3346.expires_ms == end);
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  paging starts the registration update held by T3346 ok\n");
+}
+
+
 int main(void)
 {
     printf("ue_engine_ran_test\n");
@@ -13400,6 +13575,9 @@ int main(void)
     test_paging_from_other_cell_ignored();
     test_paging_while_procedure_runs_not_doubled();
     test_paging_stale_accept_not_for_newer_sr();
+    test_paging_dl_before_accept_resumes_at_accept();
+    test_paging_dl_before_reject_or_release_sets_nothing_up();
+    test_paging_starts_registration_held_by_t3346();
     repro_reject_loop_unbounded();
     test_loss_after_setup_complete_resets_window();
     test_three_silent_core_windows_keep_trying();

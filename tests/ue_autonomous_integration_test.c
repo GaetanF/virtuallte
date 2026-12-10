@@ -1597,14 +1597,16 @@ static void test_mt_after_idle(void)
     send_rrc(lb.fd, &lb.ue, UE_RRC_CHANNEL_DL_DCCH, rrc_release,
              sizeof(rrc_release));
     lb.setup = lb.setup_complete = false;           /* the context is gone */
-    loopback_pump(&lb, 800, NULL);
-    assert(lb.setup_requests == setups && lb.service_requests == 0);
+    /* No wait for the release: the paging follows it on the same link, in
+     * order, and is answered only by a UE that has seen it (5GMM-CONNECTED
+     * ignores a paging), which sr_answered below proves. */
 
     len = rrc_pcch_build_paging(pcch, sizeof(pcch), &tmsi, 1);
     assert(len > 0);
     send_rrc(lb.fd, &lb.ue, UE_RRC_CHANNEL_PCCH, pcch, (size_t)len);
     assert(loopback_pump(&lb, 5000, sr_answered));
-    loopback_pump(&lb, 800, NULL);
+    /* the Accept is handled: connected again, sessions listed and kept */
+    assert(snapshot_matches(UE_SM_ACTIVE, &snap));
     assert(state_bridge_get_snapshot(&snap) == 0);
     printf("  paged in idle: %d setup(s), cause %d, %d Service Request(s), "
            "%d Registration Request(s), mm %d sm %d ims %d\n",

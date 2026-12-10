@@ -1223,6 +1223,19 @@ bool ue_mm_request_update_on_paging(struct ue_mm_ctx *mm)
                                       "update on paging", true);
 }
 
+bool ue_mm_request_registration_on_paging(struct ue_mm_ctx *mm)
+{
+    if (!mm || mm->state != UE_MM_REGISTERED_HOME ||
+        mm->substate != UE_MM_SUB_NORMAL_SERVICE ||
+        mm->procedure != UE_MM_PROC_IDLE || !mm->register_requested ||
+        mm->pending_reg_type == UE_MM_REG_INITIAL ||
+        !ue_nas_timer_running(&mm->timers.t3346) ||
+        ue_mm_n1_signalling_held(mm) || mm_t3540_holds(mm))
+        return false;
+    LOG_INF(MM, "paging: the registration update held by T3346 starts");
+    return mm_start_registration_procedure(mm);
+}
+
 bool ue_mm_request_periodic_update(struct ue_mm_ctx *mm)
 {
     return mm_request_registration(mm, mm_set_pending_periodic_update,

@@ -586,6 +586,57 @@ static void test_update_on_paging_in_attempting(void)
            "ATTEMPTING-REGISTRATION-UPDATE ok\n");
 }
 
+/* Each timer alone holds every other request in ATTEMPTING-REGISTRATION-
+ * UPDATE and none holds the paging's update (§5.2.3.2.3 b and g). */
+static void test_update_on_paging_each_timer_alone(void)
+{
+    const struct ue_mm_env env = { .rrc_connected = true,
+                                   .cell_available = true,
+                                   .tai_in_list = true };
+    struct ue_mm_ctx mm;
+    uint64_t now = 1000;
+
+    for (int which = 0; which < 2; which++) {
+        mm_update_started(&mm);
+        mm.pending_reg_trigger = UE_MM_REG_TRIGGER_CONFIG_UPDATE;
+        (void)mm_attempt_times_out(&mm, &now, &env);
+        assert(mm.substate == UE_MM_SUB_ATTEMPTING_REGISTRATION_UPDATE);
+        ue_nas_timer_stop(&mm.timers.t3346);
+        if (which == 1) {                      /* T3502 alone */
+            ue_nas_timer_stop(&mm.timers.t3511);
+            ue_nas_timer_start(&mm.timers.t3502, now, 720000);
+        }
+        assert(ue_nas_timer_running(which ? &mm.timers.t3502
+                                          : &mm.timers.t3511));
+        assert(ue_mm_request_mobility_update(&mm));
+        assert(mm.procedure == UE_MM_PROC_IDLE && mm.register_requested);
+        mm.register_requested = false;
+        assert(ue_mm_request_update_on_paging(&mm));
+        assert(mm.procedure == UE_MM_PROC_REGISTRATION);
+    }
+    printf("  update on paging: T3511 alone and T3502 alone do not hold it ok\n");
+}
+
+/* A registration update held by T3346 in NORMAL-SERVICE starts on paging. */
+static void test_held_update_starts_on_paging(void)
+{
+    struct ue_mm_ctx mm;
+
+    mm_update_started(&mm);
+    ue_mm_on_registration_accept(&mm);
+    mm.procedure = UE_MM_PROC_IDLE;
+    assert(mm.state == UE_MM_REGISTERED_HOME &&
+           mm.substate == UE_MM_SUB_NORMAL_SERVICE);
+    assert(!ue_mm_request_registration_on_paging(&mm));      /* none held */
+    ue_nas_timer_start(&mm.timers.t3346, 0, 60000);
+    assert(ue_mm_request_mobility_update(&mm));
+    assert(mm.procedure == UE_MM_PROC_IDLE && mm.register_requested);
+    assert(ue_mm_request_registration_on_paging(&mm));
+    assert(mm.procedure == UE_MM_PROC_REGISTRATION);
+    assert(ue_nas_timer_running(&mm.timers.t3346));
+    printf("  held update starts on paging, T3346 keeps running ok\n");
+}
+
 /* The same with the current TAI not in the list (the UE keeps no TAI list
  * yet, so this is what an update failure always gives). */
 static void test_update_fail_tai_not_in_list_attempting(void)
@@ -5590,6 +5641,8 @@ int main(void)
     printf("ue_mm_test\n");
     test_dereg_request_during_initial_registration_sent();
     test_update_on_paging_in_attempting();
+    test_update_on_paging_each_timer_alone();
+    test_held_update_starts_on_paging();
     test_dereg_request_during_update_waits();
     test_accept_without_request_out_changes_nothing();
     test_permanent_reject_keeps_cause();

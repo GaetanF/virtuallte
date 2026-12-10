@@ -2686,16 +2686,18 @@ static void engine_process_nas_event(struct ue_context *ctx,
             ue_up_reactivation_failed(&ctx->up, failed);
         if (resumed)
             ue_up_resume_psis(&ctx->up, resumed);
-        /* A service request that answers paging: the network sets up the
-         * user plane of the sessions it has downlink data for, which no NAS
-         * message says (the Uplink data status IE names the uplink side
-         * only). The first downlink data PDU of a session is the lower
-         * layers' indication (§5.3.1.3 f 5, NOTE 2); until it comes
-         * T3540 runs as for any Accept that sets nothing up. */
-        if (ctx->mm.sr_paging)
-            ue_up_expect_dl_resume(&ctx->up,
-                                   (uint16_t)(ue_up_session_psis(&ctx->up) &
-                                              ~resumed & ~failed));
+        /* A service request that answers paging: the first downlink data
+         * PDU of a session is the lower layers' indication that the network
+         * set its user plane up (§5.3.1.3 f 5, NOTE 2), armed when the
+         * request left. Those that came before this Accept are set up now;
+         * T3540 runs as for any Accept that sets nothing up until one does.
+         * An expectation of another connection is dropped. */
+        if (ctx->mm.sr_paging) {
+            if (ctx->up_expect_gen == ctx->rrc_gen)
+                (void)ue_up_commit_dl_resume(&ctx->up, failed);
+            else
+                ue_up_abandon_dl_resume(&ctx->up);
+        }
         sa.user_plane_set_up = ue_up_user_plane_set_up(&ctx->up);
         sa.ul_data_asked = ctx->sr_has_ul_data;
         sa.reactivated = resumed != 0;
@@ -2894,6 +2896,15 @@ static bool engine_setup_complete_with_service_request(struct ue_context *ctx,
     LOG_INF(NAS, "Service Request sent in the RRCSetupComplete (type %d, "
             "sht=0x%02x)", (int)ctx->mm.sr_type, nas[1]);
     ue_mm_on_service_request_sent(&ctx->mm, now_ms);
+    /* The request that answers paging has the network set up the user plane
+     * of the sessions it has downlink data for. The downlink may be drained
+     * before the Accept is processed, so the expectation is armed with the
+     * request; a downlink PDU seen before the Accept sets nothing up until
+     * the Accept commits (a Reject or an abort forgets it). */
+    if (ctx->mm.sr_paging) {
+        ue_up_expect_dl_resume(&ctx->up, ue_up_session_psis(&ctx->up));
+        ctx->up_expect_gen = ctx->rrc_gen;
+    }
     ctx->n1_connected = true;
     ctx->rrc_setup_unanswered = false;
     ue_mm_on_connected(&ctx->mm);
@@ -3204,9 +3215,16 @@ static void engine_answer_paging(struct ue_context *ctx, uint64_t now_ms)
         uint16_t psis = (uint16_t)(ue_up_ul_pending_psis(&ctx->up) &
                                    ue_up_session_psis(&ctx->up));
 
-        if (!ctx->nas_sec.active)
+        if (!ctx->nas_sec.active) {
             why = "no 5G NAS security context";
-        else
+        } else if (ue_mm_request_registration_on_paging(&ctx->mm)) {
+            /* A registration update held by T3346 (§5.5.1.3.7 a 2): the
+             * paging lets it start (§5.2.3.2.1 c), and it answers. */
+            started = true;
+            ctx->paging_reg_pending = true;
+            ctx->changed_flags |= UE_ENGINE_CHANGED_MM;
+            ue_context_refresh_snapshot(ctx);
+        } else
             started = engine_start_service_request(ctx, now_ms,
                                                    UE_SR_MT_SERVICES, true,
                                                    false, psis);
@@ -3227,7 +3245,7 @@ static void engine_answer_paging(struct ue_context *ctx, uint64_t now_ms)
     if (started) {
         ctx->paging_answered++;
         LOG_INF(NAS, "paging answered: %s",
-                ctx->mm.substate == UE_MM_SUB_NORMAL_SERVICE ?
+                ctx->mm.procedure == UE_MM_PROC_SERVICE_REQUEST ?
                 "service request (mobile terminated services)" :
                 "registration update");
         return;
@@ -4157,14 +4175,14 @@ static int engine_real_tick(struct ue_context *ctx, uint64_t now_ms)
         ctx->mm.procedure == UE_MM_PROC_REGISTRATION) {
         LOG_INF(RRC, "initiating RRC setup (register_requested, transport connected)");
         /* The update that answers a paging is mt-Access (Table 4.5.6.1). */
-        ctx->rrc_pending_cause =
-            ctx->paging_reg_pending &&
-            ctx->mm.pending_reg_trigger ==
-                UE_MM_REG_TRIGGER_PAGED_WHILE_ATTEMPTING ?
+        ctx->rrc_pending_cause = ctx->paging_reg_pending ?
             UE_RRC_CAUSE_MT_ACCESS : UE_RRC_CAUSE_MO_SIGNALLING;
         ctx->paging_reg_pending = false;
         engine_initiate_rrc_setup(ctx, now_ms);
     }
+
+    if (ctx->mm.procedure != UE_MM_PROC_REGISTRATION)
+        ctx->paging_reg_pending = false;   /* abandoned before its setup */
 
     /*
      * 5b-dereg. A Deregistration Request still to leave with no N1
@@ -4202,6 +4220,7 @@ static int engine_real_tick(struct ue_context *ctx, uint64_t now_ms)
      * is over, however it ended (expiry, lower layer failure, a
      * registration that started, the Accept or Reject). */
     if (ctx->mm.procedure != UE_MM_PROC_SERVICE_REQUEST) {
+        ue_up_abandon_dl_resume(&ctx->up);
         ctx->sr_from_connected = false;
         ctx->sr_has_ul_data = false;
         ctx->sr_ul_data_psis = 0;

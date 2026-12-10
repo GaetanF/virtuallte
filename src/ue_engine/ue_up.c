@@ -182,6 +182,10 @@ static void unbind_host_locked(struct ue_up_ctx *up)
         memset(&up->sessions[up->host_psi], 0, sizeof(up->sessions[up->host_psi]));
     }
     up->idle_suspended = false;
+    if (up->host_psi >= 1 && up->host_psi <= 15) {
+        up->dl_resume_psis &= (uint16_t)~(1u << up->host_psi);
+        up->dl_seen_psis &= (uint16_t)~(1u << up->host_psi);
+    }
     memset(&up->session, 0, sizeof(up->session));
     up->has_session = false;
     up->host_psi = 0;
@@ -389,11 +393,16 @@ int ue_up_process_downlink(struct ue_up_ctx *up)
          * says it did (see ue_up_expect_dl_resume). */
         if (psi >= 1 && psi <= 15 && (up->dl_resume_psis & (1u << psi)) &&
             up->sessions[psi].used && up->sessions[psi].released) {
-            resume_psis_locked(up, (uint16_t)(1u << psi));
-            wake = up->wake;
-            wake_arg = up->wake_arg;
-            LOG_INF(UP, "downlink data on psi=%d: its user plane is set up",
-                    psi);
+            if (up->dl_committed) {
+                resume_psis_locked(up, (uint16_t)(1u << psi));
+                wake = up->wake;
+                wake_arg = up->wake_arg;
+                LOG_INF(UP, "downlink data on psi=%d: its user plane is set "
+                        "up", psi);
+            } else {
+                /* Before the Accept is processed: noted, set up with it. */
+                up->dl_seen_psis |= (uint16_t)(1u << psi);
+            }
         }
         if (psi != up->host_psi) {
             if (psi >= 1 && psi <= 15 && up->sessions[psi].used &&
@@ -544,6 +553,8 @@ void ue_up_suspend_idle(struct ue_up_ctx *up)
     pthread_mutex_lock(&up->lock);
     up->ul_failed_psis = 0;
     up->dl_resume_psis = 0;
+    up->dl_seen_psis = 0;
+    up->dl_committed = false;
     for (int i = 1; i <= 15; i++)
         if (up->sessions[i].used)
             up->sessions[i].released = true;
@@ -585,6 +596,37 @@ void ue_up_expect_dl_resume(struct ue_up_ctx *up, uint16_t psis)
         return;
     pthread_mutex_lock(&up->lock);
     up->dl_resume_psis = (uint16_t)(psis & 0xFFFEu);
+    up->dl_seen_psis = 0;
+    up->dl_committed = false;
+    pthread_mutex_unlock(&up->lock);
+}
+
+uint16_t ue_up_commit_dl_resume(struct ue_up_ctx *up, uint16_t failed)
+{
+    uint16_t now;
+
+    if (!up)
+        return 0;
+    pthread_mutex_lock(&up->lock);
+    up->dl_committed = true;
+    up->dl_resume_psis &= (uint16_t)~failed;
+    now = (uint16_t)(up->dl_seen_psis & ~failed);
+    up->dl_seen_psis = 0;
+    if (now)
+        resume_psis_locked(up, now);
+    pthread_mutex_unlock(&up->lock);
+    return now;
+}
+
+void ue_up_abandon_dl_resume(struct ue_up_ctx *up)
+{
+    if (!up)
+        return;
+    pthread_mutex_lock(&up->lock);
+    if (!up->dl_committed) {
+        up->dl_resume_psis = 0;
+        up->dl_seen_psis = 0;
+    }
     pthread_mutex_unlock(&up->lock);
 }
 

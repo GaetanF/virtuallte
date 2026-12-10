@@ -98,6 +98,8 @@ struct ue_context {
     /* The registration update the engine started on a paging, whose RRC
      * setup is still to be made: its establishment cause is mt-Access. */
     bool paging_reg_pending;
+    /* rrc_gen when the service request that answers paging left. */
+    uint32_t up_expect_gen;
     /* The RLS link identity was renewed by a local release of N1: no
      * RRCSetupRequest until the serving cell has acknowledged twice the
      * heartbeats counted from sti_ack_base (ran.hb_ack_seq). Counters only,
