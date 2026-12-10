@@ -2083,6 +2083,91 @@ static void test_setup_waits_for_ack_of_new_sti(void)
     printf("  RRC setup waits for the acknowledgement of the new STI ok\n");
 }
 
+/*
+ * Dedicated downlink outside an RRC connection is stale: after the T3510
+ * local release (RRC idle) a protected Configuration Update Command with
+ * acknowledgement, sent on the old connection's DCCH, is neither processed
+ * nor answered, and is counted.
+ */
+static void test_dcch_in_idle_dropped(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    int before;
+
+    rig_init(&r, "208010123456789");
+    assert(rig_register(&r, &s));
+    before = r.ul_nas;
+    assert(ue_engine_request_mobility_update(&r.e) == 0);
+    (void)rig_settle(&r);
+    assert(rig_wait_ul(&r, before, 3000));
+    assert(rig_run_until(&r, 16000, 500, wait_core_cleared));
+    (void)rig_settle(&r);
+    assert(r.e.ctx.rrc_state == UE_RRC_IDLE);
+    assert(r.e.ctx.dl_dcch_stale == 0);
+
+    before = r.ul_nas;
+    rig_send_protected_dl(&r, &s, 2, cuc_ack, sizeof(cuc_ack));
+    (void)rig_pump(&r, 1000, NULL);
+    printf("  DCCH in IDLE: ul_nas %d -> %d dl_dcch_stale=%llu\n", before,
+           r.ul_nas, (unsigned long long)r.e.ctx.dl_dcch_stale);
+    assert(r.ul_nas == before);
+    assert(r.e.ctx.dl_dcch_stale == 1);
+
+    /* An RRCRelease is dedicated downlink too: stale in IDLE, with no
+     * second move to 5GMM-IDLE and no T3512 restart. */
+    {
+        uint64_t t3512 = r.e.ctx.mm.timers.t3512.expires_ms;
+        uint32_t gen = r.e.ctx.rrc_gen;
+
+        rig_send_rrc_release(&r);
+        (void)rig_pump(&r, 500, NULL);
+        assert(r.e.ctx.dl_dcch_stale == 2);
+        assert(r.e.ctx.mm.timers.t3512.expires_ms == t3512);
+        assert(r.e.ctx.rrc_gen == gen);
+        assert(r.e.ctx.rrc_state == UE_RRC_IDLE);
+    }
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  a dedicated downlink in RRC idle is dropped ok\n");
+}
+
+/* An RRCSetup nobody asked for (RRC idle) is dropped: no RRCSetupComplete,
+ * no connection. */
+static void test_rrc_setup_outside_setup_requested_dropped(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    static const uint8_t rrc_setup[] = { 0x20 };
+    int before, completes;
+    uint32_t gen;
+
+    rig_init(&r, "208010123456789");
+    assert(rig_register(&r, &s));
+    before = r.ul_nas;
+    assert(ue_engine_request_mobility_update(&r.e) == 0);
+    (void)rig_settle(&r);
+    assert(rig_wait_ul(&r, before, 3000));
+    assert(rig_run_until(&r, 16000, 500, wait_core_cleared));
+    (void)rig_settle(&r);
+    assert(r.e.ctx.rrc_state == UE_RRC_IDLE);
+
+    before = r.ul_nas;
+    completes = r.setup_completes;
+    gen = r.e.ctx.rrc_gen;
+    rig_send_rrc(&r, UE_RRC_CHANNEL_DL_CCCH, rrc_setup, sizeof(rrc_setup));
+    (void)rig_pump(&r, 1000, NULL);
+    assert(r.ul_nas == before);
+    assert(r.setup_completes == completes);
+    assert(r.e.ctx.rrc_state == UE_RRC_IDLE);
+    assert(r.e.ctx.rrc_gen == gen);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  an unsolicited RRCSetup in RRC idle is dropped ok\n");
+}
+
 static bool released_idle_registered(struct engine_rig *r)
 {
     return r->setup_completes == 1;
@@ -3196,6 +3281,7 @@ static void test_tai_list_lifetime(void)
     network_releases_for_t3540(&r);
     assert(ue_engine_request_periodic_update(&r.e) == 0);
     (void)rig_settle(&r);
+    assert(rig_pump(&r, 5000, answer_awaited));   /* the connection is up */
     rl = nb_registration_reject(rej, sizeof(rej), 3, -1, -1);
     send_protected_settle(&r, &s, rej, (size_t)rl);
     assert(r.e.ctx.mm.state == UE_MM_DEREGISTERED);
@@ -4243,8 +4329,12 @@ static void test_t3512_survives_late_rrc_setup(void)
     t3512 = r.e.ctx.mm.timers.t3512.expires_ms;
     assert(t3512 != 0);
 
-    /* The gNB answers a setup request: it now waits for the complete. */
+    /* The gNB answers a setup request: it now waits for the complete. The
+     * request the answer is for is one RRC still has out (set directly: no
+     * NAS message asks for a connection here). */
     r.awaiting_complete = true;
+    r.e.ctx.rrc_state = UE_RRC_SETUP_REQUESTED;
+    r.e.ctx.rrc_setup_request_ms = rig_now(&r);
     rig_send_rrc(&r, UE_RRC_CHANNEL_DL_CCCH, rrc_setup, sizeof(rrc_setup));
     assert(rig_pump(&r, 3000, rrc_connected));
     printf("  late RRCSetup in idle: rrc=%d n1=%d t3512=%llu (was %llu) "
@@ -8177,10 +8267,11 @@ static void test_accept_replayed_bytes_ignored(void)
  * (RRCRelease). The AMF retransmits an Accept only while T3550 runs, and a
  * lower layer failure ends its procedure without a resend (§5.5.1.2.8 a,
  * 24501.txt:7799; §5.5.1.3.8 a, 9211). The same Accept after the release,
- * at a fresh COUNT, retransmits nothing the UE took: §7.4 (14296), 5GMM
- * STATUS #98, no Complete.
+ * at a fresh COUNT, is dedicated downlink of a connection that is gone: RRC
+ * idle drops it before NAS sees it, so no 5GMM STATUS #98 (that answer is
+ * for a message on a live connection, tested below) and no Complete.
  */
-static void test_accept_same_guti_after_n1_release_gets_status98(void)
+static void test_accept_same_guti_after_n1_release_dropped(void)
 {
     static struct engine_rig r;
     struct rig_sec s;
@@ -8195,12 +8286,14 @@ static void test_accept_same_guti_after_n1_release_gets_status98(void)
     accept_effects_take(&r, &was);
     before = r.ul_nas;
     send_rig_accept_again(&r, &s);
-    assert_status98(&r, &s, before);
+    (void)rig_pump(&r, 500, NULL);
+    assert(r.ul_nas == before);
+    assert(r.e.ctx.dl_dcch_stale == 1);
     accept_effects_unchanged(&r, &was);
 
     (void)ue_engine_set_radio(&r.e, false);
     rig_deinit(&r);
-    printf("  the same Accept after the N1 release is answered #98 ok\n");
+    printf("  the same Accept after the N1 release is dropped ok\n");
 }
 
 /*
@@ -10505,6 +10598,8 @@ int main(void)
     test_local_release_renews_sti();
     test_setup_waits_for_ack_of_new_sti();
     test_rrc_release_keeps_sti();
+    test_dcch_in_idle_dropped();
+    test_rrc_setup_outside_setup_requested_dropped();
     test_other_cell_ack_does_not_open_gate();
     test_late_old_sti_ack_does_not_open_gate();
     test_entropy_failure_keeps_sti();
@@ -10606,7 +10701,7 @@ int main(void)
     test_stray_accept_other_guti_status98();
     test_accept_retransmission_resends_complete_once_each();
     test_accept_replayed_bytes_ignored();
-    test_accept_same_guti_after_n1_release_gets_status98();
+    test_accept_same_guti_after_n1_release_dropped();
     test_accept_same_guti_after_other_procedure_gets_status98();
     test_accept_same_guti_different_result_gets_status98();
     test_accept_plain_same_guti_not_acknowledged();

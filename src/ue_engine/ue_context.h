@@ -73,6 +73,8 @@ struct ue_context {
     /* +1 per local release of N1 and per new RRC establishment: what a
      * late event of an older connection is told apart by. */
     uint32_t rrc_gen;
+    /* Dedicated downlink dropped for arriving outside an RRC connection. */
+    uint64_t dl_dcch_stale;
     /* The RLS link identity was renewed by a local release of N1: no
      * RRCSetupRequest until the serving cell has acknowledged twice the
      * heartbeats counted from sti_ack_base (ran.hb_ack_seq). Counters only,

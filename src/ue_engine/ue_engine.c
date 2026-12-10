@@ -2839,8 +2839,26 @@ static void engine_handle_rrc_setup(struct ue_context *ctx,
                                     const struct ue_rrc_message *rrc_msg,
                                     uint64_t now_ms)
 {
+    /* RRCSetup answers an RRCSetupRequest (TS 38.331 §5.3.3.4): with none
+     * out it is not for this UE's current connection attempt. */
+    if (ctx->rrc_state != UE_RRC_SETUP_REQUESTED) {
+        LOG_TRC(RRC, "RRCSetup tx_id=%u outside a requested setup dropped",
+                rrc_msg->rrc_transaction_id);
+        return;
+    }
+    ctx->rrc_gen++;
     LOG_INF(RRC, "RRCSetup received tx_id=%u", rrc_msg->rrc_transaction_id);
     engine_complete_rrc_setup(ctx, rrc_msg->rrc_transaction_id, now_ms);
+}
+
+/*
+ * Dedicated downlink (SRB1 and up) belongs to an RRC connection: in RRC
+ * idle, or while the setup is still requested, it is a late message of a
+ * connection that is gone (TS 38.331 §5.3.8, §5.3.3).
+ */
+static bool engine_dcch_accepted(const struct ue_context *ctx)
+{
+    return ctx->rrc_state == UE_RRC_CONNECTED;
 }
 
 /*
@@ -2886,6 +2904,7 @@ static void engine_handle_broadcast(struct ue_context *ctx,
 {
     (void)ctx;
     (void)pdu;
+    /* PCCH too, until the paging decoder takes it from here. */
     LOG_TRC(RRC, "broadcast ch=%u %zu bytes from cell %d (sti %016llx) dropped",
             meta->channel, len, meta->cell_id,
             (unsigned long long)meta->cell_sti);
@@ -3324,6 +3343,22 @@ static int engine_real_tick(struct ue_context *ctx, uint64_t now_ms)
                 LOG_DBG(RRC, "DL PDU on channel %u (%d bytes, cell %d) dropped: "
                         "not a downlink channel", rrc_channel, nas_len,
                         meta.cell_id);
+                continue;
+            }
+
+            if (rrc_channel == UE_RRC_CHANNEL_DL_DCCH &&
+                !engine_dcch_accepted(ctx)) {
+                ctx->dl_dcch_stale++;
+                LOG_TRC(RRC, "DL-DCCH %d bytes outside an RRC connection "
+                        "(rrc_state=%d) dropped", nas_len,
+                        (int)ctx->rrc_state);
+                continue;
+            }
+            if (rrc_channel == UE_RRC_CHANNEL_DL_CCCH &&
+                ctx->rrc_state != UE_RRC_SETUP_REQUESTED) {
+                LOG_TRC(RRC, "DL-CCCH %d bytes with no setup requested "
+                        "(rrc_state=%d) dropped", nas_len,
+                        (int)ctx->rrc_state);
                 continue;
             }
 
