@@ -609,32 +609,40 @@ static void radio_off_then_on(struct loopback *lb)
 static void gnb_lost_then_back(struct loopback *lb, uint64_t extra_silent_ms)
 {
     struct ue_engine_snapshot snap;
-    bool dropped = false;
+    bool lost = false;
     uint64_t start = ue_timers_now_ms();
 
     lb->silent = true;
-    while (!dropped && ue_timers_now_ms() - start < 5000) {
+    while (!lost && ue_timers_now_ms() - start < 5000) {
         loopback_pump(lb, 100, NULL);
         assert(state_bridge_get_snapshot(&snap) == 0);
-        dropped = snap.mm_state != UE_MM_REGISTERED_HOME &&
-                  snap.sm_state != UE_SM_ACTIVE;
+        lost = snap.mm_state == UE_MM_REGISTERED_HOME &&
+               snap.mm_substate == UE_MM_SUB_NO_CELL_AVAILABLE;
     }
-    assert(dropped);
+    assert(lost);
     /* Heartbeat timeout 2 s, then at most one heartbeat interval. */
     assert(ue_timers_now_ms() - start < 3500);
+    /* The link failure leaves the registration and both PDU sessions. */
+    assert(snap.sm_state == UE_SM_ACTIVE && snap.ims_pdu_active);
     if (extra_silent_ms)
         loopback_pump(lb, extra_silent_ms, NULL);
 
     lb->silent = false;
     lb->setup = lb->setup_complete = lb->auth = lb->security = false;
     lb->internet = lb->ims = false;
-    start = ue_timers_now_ms();
-    assert(loopback_pump(lb, 10000, both_up));
-    assert(lb->setup && lb->auth && lb->security);
-    assert(snapshot_matches(UE_SM_ACTIVE, &snap));
-    printf("  gNB lost (+%llu ms silent) and back: re-registered in %llu ms\n",
-           (unsigned long long)extra_silent_ms,
-           (unsigned long long)(ue_timers_now_ms() - start));
+    /*
+     * The return of coverage is not acted on yet (no update, no service
+     * request): the UE stays registered with no cell available, and
+     * nothing is sent on a new RRC connection. This is the interim state
+     * until the return of coverage is handled.
+     */
+    loopback_pump(lb, 4000, NULL);
+    assert(state_bridge_get_snapshot(&snap) == 0);
+    assert(snap.mm_state == UE_MM_REGISTERED_HOME &&
+           snap.sm_state == UE_SM_ACTIVE && snap.ims_pdu_active);
+    assert(!lb->setup && !lb->auth && !lb->security);
+    printf("  gNB lost (+%llu ms silent) and back: registered, no cell "
+           "available, sessions kept\n", (unsigned long long)extra_silent_ms);
 }
 
 /* The gNB stays silent 5 s past the drop, longer than the old 3 x 1200 ms

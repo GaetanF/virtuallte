@@ -82,6 +82,12 @@ struct ue_context {
      * never a time. */
     bool sti_ack_wait;
     uint32_t sti_ack_base;
+    /* The transport's LOST state was acted on (an effective radio link
+     * failure, once per loss); cleared when the state leaves LOST. */
+    bool ran_lost_seen;
+    /* The link failed while RRC was CONNECTED: the registration update that
+     * follows the return of coverage (§5.5.1.3.2) reads it, once. */
+    bool ll_failure_while_connected;
 
     /* Post-RRCSetupComplete tracking (REAL backend) */
     uint64_t rrc_setup_complete_ms;  /* timestamp of RRCSetupComplete sent */

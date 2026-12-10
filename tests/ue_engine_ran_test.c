@@ -13,8 +13,9 @@
  *   - an RRCRelease while registered returns RRC to idle and keeps MM.
  *   - a cold start with a silent gNB searches with no deadline (no engine
  *     wake-up at all), and registers once the gNB answers.
- *   - forgetting the network context (RAN loss while registered, radio
- *     off) drops the host data binding: no stale PSI is resumed.
+ *   - forgetting the network context (radio off) drops the host data
+ *     binding: no stale PSI is resumed. A radio link failure while
+ *     registered forgets nothing: 5GMM-REGISTERED.NO-CELL-AVAILABLE.
  *   - one-way loss: with heartbeat acks lost, the UE goes LOST while the
  *     gNB keeps hearing its heartbeats; with the uplink lost, it hears none.
  *   - the rig's virtual clock: an engine deadline fires on virtual time,
@@ -451,37 +452,21 @@ static void bind_host_session(struct ue_engine *e)
 }
 
 /*
- * A host session is bound (PSI 1), then the network context is forgotten,
- * on the two paths that do it: RAN loss while registered (engine tick,
- * block 1b) and radio off. The gNB stays silent: no link ever comes up, so
- * the session is BINDING; it must come out unbound (IDLE, PSI 0), else the
- * next link-up resumes it as ACTIVE on a PSI the network no longer has.
+ * A host session is bound (PSI 1), then the network context is forgotten by
+ * radio off, the one path that does it in a running engine (a radio link
+ * failure keeps the session: test_rls_loss_keeps_registration). The gNB
+ * stays silent: no link ever comes up, so the session is BINDING; it must
+ * come out unbound (IDLE, PSI 0), else the next link-up resumes it as ACTIVE
+ * on a PSI the network no longer has.
  */
 static void test_forget_drops_host_binding(void)
 {
     static struct engine_rig r;
-    static const uint8_t pkt[20] = { 0x45 };
     int rc;
 
     rig_init(&r, "208010123456789");
     r.answer_hb = false;
     assert(ue_engine_set_radio(&r.e, true) == 0);
-
-    /* RAN loss while registered with an active PDU session. */
-    bind_host_session(&r.e);
-    r.e.ctx.sm.state = UE_SM_ACTIVE;
-    r.e.ctx.mm.state = UE_MM_REGISTERED_HOME;
-    /* No serving cell: the rx thread leaves LOST as it is. */
-    atomic_store(&r.e.ctx.ran.state, UE_RAN_TRANSPORT_LOST);
-    rc = ue_engine_tick(&r.e, ue_timers_now_ms());
-    assert(rc == 0);
-    printf("  RAN loss: has_session=%d host_psi=%d up.state=%d\n",
-           (int)r.e.ctx.up.has_session, r.e.ctx.up.host_psi,
-           (int)r.e.ctx.up.state);
-    assert(!r.e.ctx.up.has_session);
-    assert(r.e.ctx.up.host_psi == 0);
-    assert(r.e.ctx.up.state == UE_UP_IDLE);
-    assert(ue_up_send_uplink(&r.e.ctx.up, pkt, sizeof(pkt)) == -1);
 
     /* Radio off. */
     bind_host_session(&r.e);
@@ -3051,16 +3036,10 @@ static void test_radio_off_twice_second_is_a_no_op(void)
     printf("  radio off twice: the second changes nothing ok\n");
 }
 
-static bool sm_not_active(struct engine_rig *r)
-{
-    return r->e.ctx.sm.state != UE_SM_ACTIVE;
-}
-
 /*
  * The RAN lost for real (the gNB stops acknowledging heartbeats and the
- * cell expires) with a session believed active (forced: SM ACTIVE with MM
- * DEREGISTERED, which the rig cannot reach otherwise), then the cell
- * back: no RRC setup.
+ * cell expires) on a UE in a forbidden PLMN (5GMM-DEREGISTERED, no PDU
+ * session), then the cell back: no RRC setup.
  */
 static void test_forbidden_plmn_ran_loss_then_cell(void)
 {
@@ -3072,13 +3051,13 @@ static void test_forbidden_plmn_ran_loss_then_cell(void)
     assert(rig_pump(&r, 2000, rrc_released));
     regs = r.reg_requests;
     setups = r.setup_requests;
-    r.e.ctx.sm.state = UE_SM_ACTIVE;
+    assert(r.e.ctx.sm.state == UE_SM_INACTIVE);
     /* A real loss: the gNB stops acknowledging heartbeats, the cell expires. */
     ue_ran_transport_test_set_hb_timeout(&r.e.ctx.ran, 1500);
     r.answer_hb = false;
     assert(rig_pump(&r, 1500 + r.e.ctx.ran.heartbeat_interval_ms + 1000,
                     ran_lost));
-    assert(rig_pump(&r, 2000, sm_not_active));   /* the loss was handled */
+    (void)rig_settle(&r);                        /* the loss was handled */
     assert(ran_lost(&r));
     r.answer_hb = true;                          /* the cell comes back */
     assert(r.e.ctx.mm.state == UE_MM_DEREGISTERED &&
@@ -3305,6 +3284,22 @@ static void test_tai_list_lifetime(void)
     assert(r.e.ctx.mm.state == UE_MM_REGISTERED_HOME);
     assert(!r.e.ctx.tai_list_valid);
     (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+
+    /* A radio link failure keeps the registration, and the list with it;
+     * radio off deregisters the UE, and the list goes. */
+    rig_init(&r, "208010123456789");
+    assert(rig_register(&r, &s));
+    accept_with_tai(&r, &s, list1, sizeof(list1));
+    assert(r.e.ctx.tai_list_valid);
+    r.answer_hb = false;
+    assert(rig_pump(&r, 8000, ran_lost));
+    (void)rig_settle(&r);
+    assert(r.e.ctx.mm.state == UE_MM_REGISTERED_HOME);
+    assert(r.e.ctx.mm.substate == UE_MM_SUB_NO_CELL_AVAILABLE);
+    assert(r.e.ctx.tai_list_valid && r.e.ctx.tai_list_len == sizeof(list1));
+    assert(ue_engine_set_radio(&r.e, false) == 0);
+    assert(!r.e.ctx.tai_list_valid && r.e.ctx.tai_list_len == 0);
     rig_deinit(&r);
     printf("  TAI list lifetime ok\n");
 }
@@ -6569,6 +6564,288 @@ static void test_secctx_radio_off_on(void)
 }
 
 /*
+ * Radio link failure while registered: the transport goes LOST (no cell
+ * acknowledged a heartbeat during the heartbeat timeout, 2 s by default, the
+ * heartbeat interval being 1 s) and the UE stays registered, in
+ * 5GMM-REGISTERED.NO-CELL-AVAILABLE, with its context, its PDU sessions and
+ * its generations. The gNB still hears the UE (a one-way loss) so that the
+ * new link identity is seen on its heartbeats.
+ */
+static uint8_t rig_both_sessions_up(struct engine_rig *r, struct rig_sec *s);
+
+static void rls_lose_cell(struct engine_rig *r)
+{
+    /* 1500 ms puts LOST half a heartbeat interval before the next
+     * heartbeat; the default 2000 ms leaves the heartbeat 1 ms of margin. */
+    ue_ran_transport_test_set_hb_timeout(&r->e.ctx.ran, 1500);
+    r->answer_hb = false;
+    assert(rig_pump(r, 8000, ran_lost));
+    (void)rig_settle(r);
+}
+
+static void test_rls_loss_keeps_registration(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint32_t gen0, ims0, rrc_gen0;
+    uint64_t sti0;
+    int setups;
+
+    rig_init(&r, "208010123456789");
+    (void)rig_host_session_up(&r, &s);
+    gen0 = ue_engine_snapshot(&r.e)->host_session_gen;
+    ims0 = ue_engine_snapshot(&r.e)->ims_session_gen;
+    assert(r.e.ctx.n1_connected && !r.e.ctx.ll_failure_while_connected);
+    assert(!ue_nas_timer_running(&r.e.ctx.mm.timers.t3512));
+    rrc_gen0 = r.e.ctx.rrc_gen;
+    sti0 = r.ue_sti_seen;
+    assert(sti0 != 0);
+
+    rls_lose_cell(&r);
+    printf("  RLF: mm=%d sub=%d us=%d guti=%zu sec=%d sm=%d up=%d gen=%u "
+           "ll=%d t3512=%d\n", (int)r.e.ctx.mm.state,
+           (int)r.e.ctx.mm.substate, (int)r.e.ctx.mm.update_status,
+           r.e.ctx.guti_len, (int)r.e.ctx.nas_sec.active,
+           (int)r.e.ctx.sm.state, (int)r.e.ctx.up.state,
+           (unsigned)ue_engine_snapshot(&r.e)->host_session_gen,
+           (int)r.e.ctx.ll_failure_while_connected,
+           (int)ue_nas_timer_running(&r.e.ctx.mm.timers.t3512));
+    assert(r.e.ctx.mm.state == UE_MM_REGISTERED_HOME);
+    assert(r.e.ctx.mm.substate == UE_MM_SUB_NO_CELL_AVAILABLE);
+    assert(r.e.ctx.mm.update_status == UE_5U1_UPDATED);
+    assert(r.e.ctx.guti_len > 0 && r.e.ctx.nas_sec.active);
+    assert(r.e.ctx.sm.state == UE_SM_ACTIVE);
+    assert(r.e.ctx.up.state == UE_UP_SUSPENDED && r.e.ctx.up.has_session);
+    assert(ue_engine_snapshot(&r.e)->host_session_gen == gen0);
+    assert(ue_engine_snapshot(&r.e)->ims_session_gen == ims0);
+    assert(r.e.ctx.ll_failure_while_connected);
+    assert(r.e.ctx.rrc_state == UE_RRC_IDLE && !r.e.ctx.n1_connected);
+    assert(ue_nas_timer_running(&r.e.ctx.mm.timers.t3512));
+    assert(r.e.ctx.mm.attempt_counter == 0);
+    assert(r.e.ctx.rrc_gen == rrc_gen0 + 1);
+
+    /* The UE heartbeats on its new identity (the gNB still hears it). */
+    (void)rig_pump(&r, 1500, NULL);
+    assert(r.ue_sti_seen != sti0);
+
+    /* The cell comes back: for now nothing follows, and nothing spins. */
+    setups = r.setup_requests;
+    r.answer_hb = true;
+    assert(rig_pump(&r, 5000, ran_connected));
+    (void)rig_run_until(&r, 4000, 100, NULL);
+    assert(r.setup_requests == setups);
+    assert(r.e.ctx.mm.state == UE_MM_REGISTERED_HOME);
+    assert(r.e.ctx.sm.state == UE_SM_ACTIVE);
+    assert(ue_engine_snapshot(&r.e)->host_session_gen == gen0);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  a radio link failure keeps the registration ok\n");
+}
+
+static void test_rls_loss_in_idle_no_ll_flag(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+
+    rig_init(&r, "208010123456789");
+    (void)rig_host_session_up(&r, &s);
+    rig_send_rrc_release(&r);
+    assert(rig_pump(&r, 3000, n1_released));
+    assert(ue_nas_timer_running(&r.e.ctx.mm.timers.t3512));
+
+    rls_lose_cell(&r);
+    assert(r.e.ctx.mm.state == UE_MM_REGISTERED_HOME);
+    assert(r.e.ctx.mm.substate == UE_MM_SUB_NO_CELL_AVAILABLE);
+    assert(!r.e.ctx.ll_failure_while_connected);
+    assert(r.e.ctx.sm.state == UE_SM_ACTIVE);
+    assert(r.e.ctx.up.state == UE_UP_SUSPENDED);
+    assert(ue_nas_timer_running(&r.e.ctx.mm.timers.t3512));
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  a radio link failure in 5GMM-IDLE sets no failure flag ok\n");
+}
+
+/* One new link identity per loss, however long it lasts: 3 s are twice the
+ * heartbeat timeout. The STI changes once, as does the identity's
+ * counter (rrc_gen). */
+static void test_rls_loss_renews_once(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint64_t sti0, sti_after, end;
+    uint32_t gen0, gen;
+    int changes = 0;
+
+    rig_init(&r, "208010123456789");
+    (void)rig_host_session_up(&r, &s);
+    sti0 = r.ue_sti_seen;
+    gen0 = r.e.ctx.rrc_gen;
+    rls_lose_cell(&r);
+    gen = r.e.ctx.rrc_gen;
+    (void)rig_pump(&r, 1200, NULL);
+    sti_after = r.ue_sti_seen;
+    assert(sti_after != sti0 && gen == gen0 + 1);   /* the one renewal */
+    end = ue_timers_now_ms() + 3000;
+    while (ue_timers_now_ms() < end) {
+        (void)rig_pump(&r, 500, NULL);
+        if (r.ue_sti_seen != sti_after) {
+            changes++;
+            sti_after = r.ue_sti_seen;
+        }
+    }
+    printf("  STI changes during a long loss: %d, rrc_gen %u -> %u\n",
+           changes, (unsigned)gen, (unsigned)r.e.ctx.rrc_gen);
+    assert(ran_lost(&r));
+    assert(changes == 0 && r.e.ctx.rrc_gen == gen);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  a long radio link failure renews the identity once ok\n");
+}
+
+/*
+ * The data the host sends while no cell is available is dropped and
+ * latched, and asks for no connection (§5.6.1.1: NORMAL-SERVICE only); the
+ * latch stays for the return of coverage. T3512 expiring then sends
+ * nothing: the periodic update is owed (§5.3.7).
+ */
+static void test_rls_loss_latches_ul_and_defers_t3512(void)
+{
+    static struct engine_rig r;
+    static const uint8_t pkt[20] = { 0x45 };
+    struct rig_sec s;
+    int setups, uls;
+    uint64_t t3512;
+
+    rig_init(&r, "208010123456789");
+    (void)rig_host_session_up(&r, &s);
+    rls_lose_cell(&r);
+    setups = r.setup_requests;
+    uls = r.ul_nas;
+
+    assert(ue_up_send_uplink(&r.e.ctx.up, pkt, sizeof(pkt)) == -1);
+    (void)rig_settle(&r);
+    (void)rig_pump(&r, 300, NULL);
+    assert(ue_up_ul_pending(&r.e.ctx.up));
+    assert(r.e.ctx.mm.procedure == UE_MM_PROC_IDLE);
+    assert(r.setup_requests == setups && r.ul_nas == uls);
+
+    t3512 = r.e.ctx.mm.timers.t3512.expires_ms;
+    assert(ue_nas_timer_running(&r.e.ctx.mm.timers.t3512));
+    (void)rig_run_until(&r, t3512 + 1000 - rig_now(&r), 1000, NULL);
+    assert(rig_now(&r) > t3512);
+    assert(r.e.ctx.mm.t3512_pending);
+    assert(!ue_nas_timer_running(&r.e.ctx.mm.timers.t3512));
+    assert(r.e.ctx.mm.procedure == UE_MM_PROC_IDLE);
+    assert(r.e.ctx.mm.substate == UE_MM_SUB_NO_CELL_AVAILABLE);
+    assert(r.setup_requests == setups && r.ul_nas == uls);
+    assert(ue_up_ul_pending(&r.e.ctx.up));
+    assert(r.e.ctx.up.state == UE_UP_SUSPENDED);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  UL latched, periodic update deferred while no cell ok\n");
+}
+
+/*
+ * A UE that is not registered when the link fails (its Registration
+ * Request waits for the core's answer) has no context to keep: the lower
+ * layer failure aborts the procedure and counts the attempt (§5.5.1.2.7
+ * e), RRC is idle, and the link identity of the connection that was up is
+ * renewed, once, for the gNB to take the next setup.
+ */
+static void test_rls_loss_unregistered_renews_once(void)
+{
+    static struct engine_rig r;
+    uint32_t gen0;
+    uint64_t sti0;
+
+    rig_init(&r, "208010123456789");
+    r.answer_setup = true;
+    r.core_silent = true;
+    assert(ue_engine_set_radio(&r.e, true) == 0);
+    assert(rig_pump(&r, 3000, setup_completed));
+    assert(r.e.ctx.mm.state == UE_MM_REGISTERING);
+    assert(r.e.ctx.rrc_state == UE_RRC_CONNECTED);
+    gen0 = r.e.ctx.rrc_gen;
+    sti0 = r.ue_sti_seen;
+
+    r.answer_hb = false;
+    assert(rig_pump(&r, 8000, ran_lost));
+    (void)rig_settle(&r);
+    assert(r.e.ctx.rrc_state == UE_RRC_IDLE && !r.e.ctx.n1_connected);
+    assert(r.e.ctx.mm.state == UE_MM_DEREGISTERED);
+    assert(r.e.ctx.mm.attempt_counter == 1);
+    assert(r.e.ctx.rrc_gen == gen0 + 1);
+    (void)rig_pump(&r, 3000, NULL);
+    assert(r.ue_sti_seen != sti0);
+    assert(r.e.ctx.rrc_gen == gen0 + 1);
+    assert(r.e.ctx.mm.attempt_counter == 1);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  a link failure before the Accept renews the identity once "
+           "ok\n");
+}
+
+/* The IMS session, like the host's, stays 5GSM ACTIVE with its user plane
+ * suspended; its generation does not move, so the IMS worker (which acts on
+ * 5GMM leaving REGISTERED) drops nothing. */
+static void test_rls_loss_keeps_ims_session(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint32_t gen0, ims0;
+    uint8_t ims;
+
+    rig_init(&r, "208010123456789");
+    ims = rig_both_sessions_up(&r, &s);
+    gen0 = ue_engine_snapshot(&r.e)->host_session_gen;
+    ims0 = ue_engine_snapshot(&r.e)->ims_session_gen;
+
+    rls_lose_cell(&r);
+    assert(r.e.ctx.mm.state == UE_MM_REGISTERED_HOME);
+    assert(r.e.ctx.ims_pdu_active);
+    assert(r.e.ctx.sm.state == UE_SM_ACTIVE);
+    assert(ue_engine_snapshot(&r.e)->host_session_gen == gen0);
+    assert(ue_engine_snapshot(&r.e)->ims_session_gen == ims0);
+    assert(r.e.ctx.up.sessions[ims].used && r.e.ctx.up.sessions[ims].released);
+    assert(r.e.ctx.up.state == UE_UP_SUSPENDED);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  a radio link failure keeps the IMS session ok\n");
+}
+
+/* Kept: the radio link failure. Nothing deletes the context: the update
+ * that follows the cell's return is protected with it. */
+static void test_secctx_rls_loss(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint32_t prev;
+
+    rig_init(&r, "208010123456789");
+    assert(rig_register(&r, &s));
+    prev = s.ul_count_seen;
+    rls_lose_cell(&r);
+    assert_secctx_current(&r, 0);
+    r.answer_hb = true;
+    assert(rig_pump(&r, 5000, ran_connected));
+    (void)rig_settle(&r);
+    assert_secctx_current(&r, 0);
+
+    update_from_idle(&r);
+    assert_setup_request_under(&r, &s, prev, 0);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  a radio link failure keeps the security context ok\n");
+}
+
+/*
  * The same Security Mode Command again, octet for octet: on the connection
  * that answered it, a network resending the command it keeps for T3560
  * (§5.4.2.7 b, 24501.txt:5364) has not had the Complete, and is answered
@@ -6998,10 +7275,10 @@ static void test_red_plain_command_discarded(void)
  * network (the gNB stops acknowledging heartbeats). §5.4.4.3 says "the
  * release of the existing N1 NAS signalling connection", whoever releases
  * it; MM acts on the release the same way (ue_mm_on_idle, also reached by
- * a local release). Today the engine answers a lost RAN link while
- * registered with a registration of its own, which leaves REGISTERED: the
- * update owed is then no longer pending, and no second registration
- * follows the first. The registration is made once the cell is back.
+ * a local release). The engine answers a lost RAN link while
+ * registered keeps it registered (5GMM-REGISTERED.NO-CELL-AVAILABLE): the
+ * N1 release started the update owed (§5.4.4.3), which waits for a cell
+ * and is made once, when the cell is back.
  */
 static void test_red_after_ran_loss_registers_once(void)
 {
@@ -10710,6 +10987,13 @@ int main(void)
     test_secctx_auth_reject();
     test_secctx_new_smc();
     test_secctx_radio_off_on();
+    test_secctx_rls_loss();
+    test_rls_loss_keeps_registration();
+    test_rls_loss_in_idle_no_ll_flag();
+    test_rls_loss_renews_once();
+    test_rls_loss_latches_ul_and_defers_t3512();
+    test_rls_loss_keeps_ims_session();
+    test_rls_loss_unregistered_renews_once();
     test_smc_complete_container_only_when_required();
     test_initial_retry_before_secure_exchange_takes_container_form();
     test_smc_after_aka_reusing_ngksi_takes_new_context();

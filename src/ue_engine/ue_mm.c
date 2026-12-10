@@ -1297,6 +1297,21 @@ void ue_mm_on_idle(struct ue_mm_ctx *mm, uint64_t now_ms)
             (unsigned long long)mm->timers.t3512_value_ms);
 }
 
+void ue_mm_on_no_cell(struct ue_mm_ctx *mm, uint64_t now_ms)
+{
+    (void)now_ms;
+    if (mm->substate == UE_MM_SUB_ATTEMPTING_REGISTRATION ||
+        mm->substate == UE_MM_SUB_ATTEMPTING_REGISTRATION_UPDATE)
+        return;
+    if (mm->state == UE_MM_REGISTERED_HOME ||
+        mm->state == UE_MM_DEREGISTERED) {
+        mm->substate = UE_MM_SUB_NO_CELL_AVAILABLE;
+        LOG_INF(MM, "no cell available: 5GMM-%s.NO-CELL-AVAILABLE",
+                mm->state == UE_MM_REGISTERED_HOME ? "REGISTERED" :
+                "DEREGISTERED");
+    }
+}
+
 /* The periodic registration update (§5.5.1.3.2 b), when it starts now. */
 static unsigned mm_start_periodic_update(struct ue_mm_ctx *mm)
 {

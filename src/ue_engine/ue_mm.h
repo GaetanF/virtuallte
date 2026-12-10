@@ -280,6 +280,14 @@ void ue_mm_on_connected(struct ue_mm_ctx *mm);
  * registration it held starts; while REGISTERED, T3512 starts with its
  * value, unless deactivated (§5.3.7). */
 void ue_mm_on_idle(struct ue_mm_ctx *mm, uint64_t now_ms);
+/* No cell is available any more (a radio link failure, §5.1.3.2.1.4.7): a
+ * registered UE enters 5GMM-REGISTERED.NO-CELL-AVAILABLE, a de-registered
+ * one 5GMM-DEREGISTERED.NO-CELL-AVAILABLE. Nothing else changes: the 5GMM
+ * context, the update status, the timers stay. The procedure the lower
+ * layer failure aborts (§5.5.1.2.7 e, §5.5.1.3.7 e, §5.6.1.7 l) is ended
+ * before by ue_mm_on_lower_layer_failure, whose actions the caller runs;
+ * a substate that holds a retry (ATTEMPTING-*) is left as it is. */
+void ue_mm_on_no_cell(struct ue_mm_ctx *mm, uint64_t now_ms);
 /* gmm_cause: the raw 5GMM cause octet (TS 24.501 §9.11.3.2), kept in
  * last_reject_cause_code until the next attempt; the Reject taken as
  * integrity protected, with no T3346. Returns the ue_mm_action bits the

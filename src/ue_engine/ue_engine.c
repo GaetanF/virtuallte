@@ -1100,8 +1100,7 @@ static void ue_bo_on_nw_dereg_rereg(struct ue_context *ctx)
     (void)ctx;
 }
 
-/* The network's context of this UE is forgotten (why: the RAN link lost,
- * radio on, radio off): RRC, NAS identity and SM runtime, the STI, the
+/* The network's context of this UE is forgotten (why: radio on, radio off): RRC, NAS identity and SM runtime, the STI, the
  * serving cell, and both PDU sessions end. */
 static void engine_forget_network_context(struct ue_context *ctx,
                                           enum ue_drop_reason why)
@@ -1122,6 +1121,8 @@ static void engine_forget_network_context(struct ue_context *ctx,
      * not tick while off, so it never sees the cell go by serving_epoch.
      */
     ctx->ran_had_serving_cell = false;
+    ctx->ran_lost_seen = false;
+    ctx->ll_failure_while_connected = false;
 
     engine_drop_session(ctx, UE_SESS_INTERNET, why, 0);
     engine_drop_session(ctx, UE_SESS_IMS, why, 0);
@@ -1130,11 +1131,27 @@ static void engine_forget_network_context(struct ue_context *ctx,
 /*
  * The TAI list is valid only while the UE is registered: it is deleted
  * when the UE is deregistered from the 5GS (TS 24.501 §5.3.4 f), whatever
- * took it there. An RRC release leaves MM registered, and the list with it.
+ * took it there. An RRC release or a radio link failure leaves MM
+ * registered, and the list with it.
  */
+static bool engine_mm_deregistered(const struct ue_context *ctx)
+{
+    switch (ctx->mm.state) {
+    case UE_MM_POWERED_OFF:
+    case UE_MM_SIM_NOT_READY:
+    case UE_MM_DEREGISTERED:
+    case UE_MM_SEARCHING:
+    case UE_MM_REGISTERING:
+        return true;
+    case UE_MM_REGISTERED_HOME:
+        break;
+    }
+    return false;
+}
+
 static void engine_drop_tai_list_unless_registered(struct ue_context *ctx)
 {
-    if (ctx->mm.state != UE_MM_REGISTERED_HOME && ctx->tai_list_valid) {
+    if (engine_mm_deregistered(ctx) && ctx->tai_list_valid) {
         ctx->tai_list_valid = false;
         ctx->tai_list_len = 0;
     }
@@ -3175,6 +3192,40 @@ static void engine_start_service_request_for_uplink(struct ue_context *ctx,
 }
 
 /*
+ * An effective radio link failure. A registered UE keeps its 5GMM context
+ * (5G-GUTI, NAS security context, TAI list, update status), its PDU
+ * sessions and their generations: it leaves 5GMM-CONNECTED for 5GMM-IDLE
+ * (T3512 starts, §5.3.7) and enters 5GMM-REGISTERED.NO-CELL-AVAILABLE
+ * (§5.1.3.2.1.4.7). The user plane of the sessions is suspended: what the
+ * host sends is dropped and latched, and asks for nothing while no cell is
+ * there (§5.6.1.1 needs NORMAL-SERVICE). The gNB keeps its RRC context of
+ * the old link identity while heartbeats of it come, so the identity is
+ * renewed, for the next RRCSetupRequest to be taken. A UE that is not
+ * registered has no context to keep: the lower layer failure of its
+ * procedure (§5.5.1.2.7 e) is the tick's step 5d.
+ */
+static void engine_on_effective_rlf(struct ue_context *ctx, uint64_t now_ms)
+{
+    struct ue_mm_env env;
+    unsigned actions;
+
+    if (ctx->mm.state != UE_MM_REGISTERED_HOME)
+        return;
+    LOG_WRN(RAN, "radio link failure: 5GMM-REGISTERED.NO-CELL-AVAILABLE, "
+            "context kept");
+    env = engine_mm_env(ctx);
+    actions = ue_mm_on_lower_layer_failure(&ctx->mm, now_ms, &env);
+    if (ctx->rrc_state == UE_RRC_CONNECTED)
+        ctx->ll_failure_while_connected = true;
+    engine_enter_rrc_idle(ctx, now_ms);
+    ue_mm_on_no_cell(&ctx->mm, now_ms);
+    ue_up_suspend_idle(&ctx->up);
+    engine_renew_link_identity(ctx);
+    ctx->changed_flags |= UE_ENGINE_CHANGED_MM;
+    engine_apply_mm_actions(ctx, actions, now_ms);
+}
+
+/*
  * REAL backend tick: drain NAS PDU queue and process each message.
  */
 static int engine_real_tick(struct ue_context *ctx, uint64_t now_ms)
@@ -3203,25 +3254,17 @@ static int engine_real_tick(struct ue_context *ctx, uint64_t now_ms)
      */
 
     /*
-     * 1b. RAN-loss recovery. If the RLS serving cell timed out while we still
-     * believe we're registered / have an active PDU session, the gNB has
-     * dropped our radio context (we re-appear as a fresh UE with no PDU
-     * session -> "Uplink data failure, PDU session not found"). Reset RRC/MM/SM
-     * and request a fresh registration so a clean context (and PDU session) is
-     * rebuilt once the cell is re-acquired. The condition self-clears after the
-     * reset (mm leaves REGISTERED_HOME, sm leaves ACTIVE), so it fires once.
-     * Resetting SM also drops connect_activated, which stops the engine from
-     * injecting uplink into the dead session.
+     * 1b. Radio link failure. The transport state LOST (no cell
+     * acknowledged a heartbeat during the heartbeat timeout) is acted on
+     * once per loss, at its edge; one missed heartbeat is not a failure.
      */
-    if (ctx->ran.state == UE_RAN_TRANSPORT_LOST &&
-        (ctx->mm.state == UE_MM_REGISTERED_HOME ||
-         ctx->sm.state == UE_SM_ACTIVE)) {
-        LOG_WRN(MM, "RAN link lost while registered -> re-registering");
-        engine_forget_network_context(ctx, UE_DROP_FORGET);
-        ue_sm_on_radio(&ctx->sm, false);   /* drop PDU session locally */
-        ue_mm_on_radio(&ctx->mm, false);   /* -> POWERED_OFF */
-        ue_mm_on_radio(&ctx->mm, true);    /* -> DEREGISTERED */
-        ue_mm_request_register(&ctx->mm);  /* request fresh registration */
+    if (ctx->ran.state == UE_RAN_TRANSPORT_LOST) {
+        if (!ctx->ran_lost_seen) {
+            ctx->ran_lost_seen = true;
+            engine_on_effective_rlf(ctx, now_ms);
+        }
+    } else {
+        ctx->ran_lost_seen = false;
     }
 
     /*
@@ -3694,8 +3737,12 @@ static int engine_real_tick(struct ue_context *ctx, uint64_t now_ms)
         unsigned actions = ue_mm_on_lower_layer_failure(&ctx->mm, now_ms,
                                                         &mm_env);
 
-        if (ctx->rrc_state != UE_RRC_IDLE || ctx->waiting_core_response)
+        if (ctx->rrc_state != UE_RRC_IDLE || ctx->waiting_core_response) {
             engine_enter_rrc_idle(ctx, now_ms);
+            /* The gNB holds this connection's context while heartbeats of
+             * the identity come: the next setup needs a new one. */
+            engine_renew_link_identity(ctx);
+        }
         engine_apply_mm_actions(ctx, actions, now_ms);
     }
 
