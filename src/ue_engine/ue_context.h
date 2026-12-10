@@ -85,6 +85,19 @@ struct ue_context {
     uint64_t paging_matched;
     uint64_t paging_ignored_other;
     uint64_t paging_malformed;
+    /* PCCH Paging messages received from a gNB that is not the serving one
+     * (or with no serving cell): acted on and counted as nothing else. */
+    uint64_t paging_other_cell;
+    /* Of the matched pagings: one that started a procedure (a service
+     * request, or the registration update of REGISTERED.ATTEMPTING-
+     * REGISTRATION-UPDATE), and one that started none (5GMM-CONNECTED or
+     * a connection being set up, a procedure already running, a substate
+     * that does not answer, a refusal of 5GMM). */
+    uint64_t paging_answered;
+    uint64_t paging_unanswered;
+    /* The registration update the engine started on a paging, whose RRC
+     * setup is still to be made: its establishment cause is mt-Access. */
+    bool paging_reg_pending;
     /* The RLS link identity was renewed by a local release of N1: no
      * RRCSetupRequest until the serving cell has acknowledged twice the
      * heartbeats counted from sti_ack_base (ran.hb_ack_seq). Counters only,

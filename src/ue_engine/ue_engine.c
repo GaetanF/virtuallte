@@ -472,14 +472,17 @@ static int engine_build_initial_registration(struct ue_context *ctx,
         o.has_pdu_status = true;
         o.pdu_status = engine_pdu_session_status(ctx);
     }
-    /* The update after an RRC connection failure (§5.5.1.3.2 f) names the
+    /* The update after an RRC connection failure (§5.5.1.3.2 f), and the one
+     * that answers a paging (§5.5.1.3.2 d), name the
      * PDU sessions that have user data pending (the IE is allowed in it,
      * not in the periodic update alone, case b): those whose uplink was
      * latched while their user plane was released and that still exist.
      * The existence of a session is the PDU session status; this is its
      * user path. */
     if (o.reg_type == 2 &&
-        ctx->mm.pending_reg_trigger == UE_MM_REG_TRIGGER_LL_FAILURE) {
+        (ctx->mm.pending_reg_trigger == UE_MM_REG_TRIGGER_LL_FAILURE ||
+         ctx->mm.pending_reg_trigger ==
+             UE_MM_REG_TRIGGER_PAGED_WHILE_ATTEMPTING)) {
         uint16_t psis = (uint16_t)(ue_up_ul_pending_psis(&ctx->up) &
                                    ue_up_session_psis(&ctx->up));
 
@@ -2683,6 +2686,16 @@ static void engine_process_nas_event(struct ue_context *ctx,
             ue_up_reactivation_failed(&ctx->up, failed);
         if (resumed)
             ue_up_resume_psis(&ctx->up, resumed);
+        /* A service request that answers paging: the network sets up the
+         * user plane of the sessions it has downlink data for, which no NAS
+         * message says (the Uplink data status IE names the uplink side
+         * only). The first downlink data PDU of a session is the lower
+         * layers' indication (§5.3.1.3 f 5, NOTE 2); until it comes
+         * T3540 runs as for any Accept that sets nothing up. */
+        if (ctx->mm.sr_paging)
+            ue_up_expect_dl_resume(&ctx->up,
+                                   (uint16_t)(ue_up_session_psis(&ctx->up) &
+                                              ~resumed & ~failed));
         sa.user_plane_set_up = ue_up_user_plane_set_up(&ctx->up);
         sa.ul_data_asked = ctx->sr_has_ul_data;
         sa.reactivated = resumed != 0;
@@ -3154,13 +3167,94 @@ static bool engine_paged(const struct ue_context *ctx,
     return false;
 }
 
+static bool engine_start_service_request(struct ue_context *ctx,
+                                         uint64_t now_ms,
+                                         enum ue_sr_type t, bool paging,
+                                         bool ims, uint16_t ul_data_psis);
+
+/*
+ * What a paging for this UE starts, by the state it finds the UE in.
+ *  - 5GMM-REGISTERED.NORMAL-SERVICE in 5GMM-IDLE: a service request,
+ *    service type "mobile terminated services" (§5.6.1.1 a, §5.6.1.2.1),
+ *    RRC establishment cause mt-Access (Table 4.5.6.1, access category 0).
+ *    The Uplink data status IE names the sessions with uplink data
+ *    pending, and none otherwise (§5.6.1.2.1, case a, item b). 5GMM decides
+ *    whether it starts: a paging is answered in a forbidden tracking area
+ *    (§5.2.3.2.7 b) and under T3346 (§5.6.1.7 c 1), and while another
+ *    procedure runs it is not.
+ *  - 5GMM-REGISTERED.ATTEMPTING-REGISTRATION-UPDATE: the registration
+ *    procedure for mobility and periodic registration update
+ *    (§5.5.1.3.2 d, §5.2.3.2.3 g), nothing else being allowed there.
+ *  - 5GMM-CONNECTED, or a connection being set up: the network has the UE;
+ *    a paging is not for a UE with a connection.
+ *  - the other substates (NO-CELL-AVAILABLE, PLMN-SEARCH, LIMITED-SERVICE,
+ *    NON-ALLOWED-SERVICE: §5.1.3.2.1.4.5 to .7 start no procedure), and a
+ *    UE that is not registered: ignored.
+ */
+static void engine_answer_paging(struct ue_context *ctx, uint64_t now_ms)
+{
+    const char *why = NULL;
+    bool started = false;
+
+    if (ctx->mm.state != UE_MM_REGISTERED_HOME) {
+        why = "not registered";
+    } else if (ctx->rrc_state != UE_RRC_IDLE || ctx->n1_connected) {
+        why = "5GMM-CONNECTED or a connection being set up";
+    } else if (ctx->mm.substate == UE_MM_SUB_NORMAL_SERVICE) {
+        uint16_t psis = (uint16_t)(ue_up_ul_pending_psis(&ctx->up) &
+                                   ue_up_session_psis(&ctx->up));
+
+        if (!ctx->nas_sec.active)
+            why = "no 5G NAS security context";
+        else
+            started = engine_start_service_request(ctx, now_ms,
+                                                   UE_SR_MT_SERVICES, true,
+                                                   false, psis);
+    } else if (ctx->mm.substate == UE_MM_SUB_ATTEMPTING_REGISTRATION_UPDATE) {
+        if (ctx->mm.procedure != UE_MM_PROC_IDLE) {
+            why = "a 5GMM procedure runs";
+        } else {
+            started = ue_mm_request_update_on_paging(&ctx->mm);
+            if (started) {
+                ctx->paging_reg_pending = true;
+                ctx->changed_flags |= UE_ENGINE_CHANGED_MM;
+                ue_context_refresh_snapshot(ctx);
+            }
+        }
+    } else {
+        why = "5GMM substate answers no paging";
+    }
+    if (started) {
+        ctx->paging_answered++;
+        LOG_INF(NAS, "paging answered: %s",
+                ctx->mm.substate == UE_MM_SUB_NORMAL_SERVICE ?
+                "service request (mobile terminated services)" :
+                "registration update");
+        return;
+    }
+    ctx->paging_unanswered++;
+    LOG_DBG(NAS, "paging not answered: %s", why ? why : "5GMM refused it");
+}
+
 static void engine_handle_paging(struct ue_context *ctx,
                                  const struct ue_ran_rrc_meta *meta,
-                                 const uint8_t *pdu, size_t len)
+                                 const uint8_t *pdu, size_t len,
+                                 uint64_t now_ms)
 {
+    struct ue_ran_serving_cell sc;
     struct ue_rrc_paging p;
-    int rc = ue_rrc_decode_pcch(pdu, len, &p);
+    int rc;
 
+    /* Only the serving cell pages this UE: a paging of another gNB, or one
+     * with no serving cell, is counted and left. */
+    if (!ue_ran_transport_get_serving_cell(&ctx->ran, &sc) ||
+        sc.sti != meta->cell_sti) {
+        ctx->paging_other_cell++;
+        LOG_DBG(RRC, "PCCH from gNB %016llx, not the serving cell: ignored",
+                (unsigned long long)meta->cell_sti);
+        return;
+    }
+    rc = ue_rrc_decode_pcch(pdu, len, &p);
     if (rc < 0) {
         ctx->paging_malformed++;
         LOG_DBG(RRC, "PCCH of %zu bytes from gNB %016llx not decodable: dropped",
@@ -3174,6 +3268,7 @@ static void engine_handle_paging(struct ue_context *ctx,
         LOG_INF(RRC, "paging for this UE from gNB %016llx (%u record%s)",
                 (unsigned long long)meta->cell_sti, (unsigned)p.n,
                 p.n == 1 ? "" : "s");
+        engine_answer_paging(ctx, now_ms);
         return;
     }
     ctx->paging_ignored_other++;
@@ -3186,7 +3281,7 @@ static void engine_handle_paging(struct ue_context *ctx,
  * Broadcast RRC (MIB on BCCH-BCH, SIB1 on BCCH-DL-SCH, paging on PCCH):
  * never a dedicated RRC message nor NAS. A SIB1 gives the tracking area
  * code of the gNB for the serving PLMN; a PCCH is decoded for the paging
- * records meant for this UE (counted, not acted on here); the rest is
+ * records meant for this UE (engine_answer_paging); the rest is
  * dropped.
  */
 static void engine_handle_broadcast(struct ue_context *ctx,
@@ -3229,7 +3324,7 @@ static void engine_handle_broadcast(struct ue_context *ctx,
         return;
     }
     if (meta->channel == UE_RRC_CHANNEL_PCCH) {
-        engine_handle_paging(ctx, meta, pdu, len);
+        engine_handle_paging(ctx, meta, pdu, len, now_ms);
         return;
     }
     /* MIB and other system information. */
@@ -4061,7 +4156,13 @@ static int engine_real_tick(struct ue_context *ctx, uint64_t now_ms)
         ctx->mm.register_requested &&
         ctx->mm.procedure == UE_MM_PROC_REGISTRATION) {
         LOG_INF(RRC, "initiating RRC setup (register_requested, transport connected)");
-        ctx->rrc_pending_cause = UE_RRC_CAUSE_MO_SIGNALLING;
+        /* The update that answers a paging is mt-Access (Table 4.5.6.1). */
+        ctx->rrc_pending_cause =
+            ctx->paging_reg_pending &&
+            ctx->mm.pending_reg_trigger ==
+                UE_MM_REG_TRIGGER_PAGED_WHILE_ATTEMPTING ?
+            UE_RRC_CAUSE_MT_ACCESS : UE_RRC_CAUSE_MO_SIGNALLING;
+        ctx->paging_reg_pending = false;
         engine_initiate_rrc_setup(ctx, now_ms);
     }
 

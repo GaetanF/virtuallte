@@ -9,6 +9,8 @@
 #include "../src/common/mono_wait.h"
 #include "../src/modem_state/modem_state.h"
 #include "nas_dl_builder.h"
+#include "rrc_pcch_builder.h"
+#include "rrc_ul_reader.h"
 
 #include <arpa/inet.h>
 #include <assert.h>
@@ -249,6 +251,9 @@ struct loopback {
     bool accept_guti;        /* the Accept assigns a 5G-GUTI */
     int dereg_requests;      /* Deregistration Requests (UE originating) */
     int dereg_switch_off;    /* ... of them with the switch-off bit */
+    int last_setup_cause;    /* establishment cause of the last RRCSetupRequest */
+    bool answer_sr;          /* a Service Request is answered with an Accept */
+    int sr_accepts;          /* Service Accepts sent */
 };
 
 static void loopback_auth(struct loopback *lb)
@@ -360,8 +365,14 @@ static void loopback_handle(struct loopback *lb, const uint8_t *wire,
     if (msg.type != UE_RLS_PDU_TRANSMISSION ||
         msg.u.pdu_tx.pdu_type != UE_RLS_PDU_TYPE_RRC)
         return;
-    if (msg.u.pdu_tx.payload == UE_RRC_CHANNEL_UL_CCCH)
+    if (msg.u.pdu_tx.payload == UE_RRC_CHANNEL_UL_CCCH) {
+        struct rrc_ul_setup_request rq;
+
         lb->setup_requests++;
+        if (rrc_ul_read_setup_request(msg.u.pdu_tx.pdu, msg.u.pdu_tx.pdu_len,
+                                      &rq) == 0)
+            lb->last_setup_cause = (int)rq.cause;
+    }
     if (lb->rrc_lost) {
         /* A restarted gNB has no context for the UE: only an
          * RRCSetupRequest is taken up; any other uplink PDU is dropped. */
@@ -410,8 +421,21 @@ static void loopback_handle(struct loopback *lb, const uint8_t *wire,
                                             msg.u.pdu_tx.pdu_len);
         }
         if (contains_bits(msg.u.pdu_tx.pdu, msg.u.pdu_tx.pdu_len,
-                          (const uint8_t[]){ 0x7e, 0x00, NAS_MSG_SERVICE_REQUEST }, 3))
+                          (const uint8_t[]){ 0x7e, 0x00, NAS_MSG_SERVICE_REQUEST }, 3)) {
             lb->service_requests++;
+            if (lb->answer_sr && lb->security) {
+                /* The core knows the UE: Service Accept, the sessions it
+                 * keeps listed in the PDU session status (PSI 1 and 2). */
+                uint8_t acc[8];
+                int an = nb_service_accept(acc, sizeof(acc), true, 0x0006);
+
+                assert(an > 0);
+                send_protected(lb->fd, &lb->ue, 2, lb->seq++, acc, (size_t)an,
+                               &lb->keys);
+                lb->sr_accepts++;
+                return;
+            }
+        }
         if (lb->reg_silent) {
             return;
         } else if (lb->sub->identity_request) {
@@ -1535,6 +1559,66 @@ static void test_ul_nas_after_gnb_restart_without_guti_updates(void)
     close(lb.fd);
 }
 
+/*
+ * The core releases the RRC connection of the registered UE (5GMM-IDLE), then
+ * pages it: the UE answers with one RRC setup of cause mt-Access and one
+ * Service Request, no registration, and the Service Accept returns it to
+ * 5GMM-REGISTERED with both sessions kept. Limit of this model: the core has
+ * no P-CSCF, no SIP and no user-plane (N3) side, so the downlink SIP MESSAGE
+ * of an incoming IMS SMS after the idle period is not exercised here (the
+ * user-plane restoration and the delivery of a downlink PDU of the IMS PSI
+ * are tested in ue_engine_ran_test).
+ */
+static bool sr_answered(const struct loopback *lb)
+{
+    return lb->sr_accepts >= 1;
+}
+
+static void test_mt_after_idle(void)
+{
+    struct loopback lb;
+    struct ue_engine_snapshot snap;
+    static const uint8_t rrc_release[] = { 0x10, 0x00 };
+    const uint64_t tmsi = ((uint64_t)1 << 38) | 1;   /* the Accept's 5G-GUTI */
+    uint8_t pcch[16];
+    int len, setups, regs;
+
+    memset(&lb, 0, sizeof(lb));
+    lb.accept_guti = true;
+    lb.answer_sr = true;
+    lb.seq = 1;
+    lb.sub = &default_subscriber;
+    start_ue(&lb, NULL);
+    assert(loopback_pump(&lb, 10000, both_up));
+    assert(snapshot_matches(UE_SM_ACTIVE, &snap));
+    setups = lb.setup_requests;
+    regs = lb.registration_requests;
+
+    send_rrc(lb.fd, &lb.ue, UE_RRC_CHANNEL_DL_DCCH, rrc_release,
+             sizeof(rrc_release));
+    lb.setup = lb.setup_complete = false;           /* the context is gone */
+    loopback_pump(&lb, 800, NULL);
+    assert(lb.setup_requests == setups && lb.service_requests == 0);
+
+    len = rrc_pcch_build_paging(pcch, sizeof(pcch), &tmsi, 1);
+    assert(len > 0);
+    send_rrc(lb.fd, &lb.ue, UE_RRC_CHANNEL_PCCH, pcch, (size_t)len);
+    assert(loopback_pump(&lb, 5000, sr_answered));
+    loopback_pump(&lb, 800, NULL);
+    assert(state_bridge_get_snapshot(&snap) == 0);
+    printf("  paged in idle: %d setup(s), cause %d, %d Service Request(s), "
+           "%d Registration Request(s), mm %d sm %d ims %d\n",
+           lb.setup_requests - setups, lb.last_setup_cause,
+           lb.service_requests, lb.registration_requests - regs,
+           (int)snap.mm_state, (int)snap.sm_state, (int)snap.ims_pdu_active);
+    assert(lb.setup_requests == setups + 1 && lb.last_setup_cause == 2);
+    assert(lb.service_requests == 1 && lb.registration_requests == regs);
+    assert(snap.mm_state == UE_MM_REGISTERED_HOME &&
+           snap.sm_state == UE_SM_ACTIVE && snap.ims_pdu_active);
+    state_bridge_shutdown_default();
+    close(lb.fd);
+}
+
 int main(void)
 {
     /* No engine backstop: every wake-up and deadline must be real. */
@@ -1563,5 +1647,6 @@ int main(void)
     test_gnb_fast_restart_recovers();
     test_ul_nas_after_gnb_restart_recovers_by_rlf();
     test_ul_nas_after_gnb_restart_without_guti_updates();
+    test_mt_after_idle();
     return 0;
 }

@@ -692,6 +692,12 @@ static void mm_set_pending_ll_failure_update(struct ue_mm_ctx *mm)
     mm->pending_reg_trigger = UE_MM_REG_TRIGGER_LL_FAILURE;
 }
 
+static void mm_set_pending_paged_update(struct ue_mm_ctx *mm)
+{
+    mm->pending_reg_type = UE_MM_REG_MOBILITY_UPDATE;
+    mm->pending_reg_trigger = UE_MM_REG_TRIGGER_PAGED_WHILE_ATTEMPTING;
+}
+
 static void mm_set_pending_config_update(struct ue_mm_ctx *mm)
 {
     mm->pending_reg_type = UE_MM_REG_MOBILITY_UPDATE;
@@ -1145,9 +1151,9 @@ static bool mm_t3540_holds(const struct ue_mm_ctx *mm)
  * recorded for their end; else it starts. True when the request is taken:
  * started, recorded or answered by the procedure that runs.
  */
-static bool mm_request_registration(struct ue_mm_ctx *mm,
-                                    void (*set_pending)(struct ue_mm_ctx *),
-                                    const char *what)
+static bool mm_request_registration_ex(struct ue_mm_ctx *mm,
+                                       void (*set_pending)(struct ue_mm_ctx *),
+                                       const char *what, bool paging)
 {
     if (mm_forbidden_plmn_refuses(mm, what) || mm_usim_invalid(mm))
         return false;
@@ -1161,12 +1167,14 @@ static bool mm_request_registration(struct ue_mm_ctx *mm,
         LOG_DBG(MM, "%s: waits for the end of the de-registration", what);
         return true;
     }
-    if (ue_nas_timer_running(&mm->timers.t3346)) {
+    /* A paging is answered whatever T3346 (§5.5.1.3.7 a 2), T3511 or T3502
+     * hold (§5.2.3.2.3 g). */
+    if (!paging && ue_nas_timer_running(&mm->timers.t3346)) {
         set_pending(mm);
         (void)mm_t3346_defers(mm);
         return true;
     }
-    if (mm_t3540_holds(mm) || mm_request_deferred(mm))
+    if (mm_t3540_holds(mm) || (!paging && mm_request_deferred(mm)))
         return true;
     mm->register_requested = true;
     set_pending(mm);
@@ -1179,6 +1187,13 @@ static bool mm_request_registration(struct ue_mm_ctx *mm,
     }
     mm_invoke_pending_registration(mm);
     return true;
+}
+
+static bool mm_request_registration(struct ue_mm_ctx *mm,
+                                    void (*set_pending)(struct ue_mm_ctx *),
+                                    const char *what)
+{
+    return mm_request_registration_ex(mm, set_pending, what, false);
 }
 
 bool ue_mm_request_register(struct ue_mm_ctx *mm)
@@ -1197,6 +1212,15 @@ bool ue_mm_request_ll_failure_update(struct ue_mm_ctx *mm)
 {
     return mm_request_registration(mm, mm_set_pending_ll_failure_update,
                             "update after an RRC connection failure");
+}
+
+bool ue_mm_request_update_on_paging(struct ue_mm_ctx *mm)
+{
+    if (!mm || mm->state != UE_MM_REGISTERED_HOME ||
+        mm->substate != UE_MM_SUB_ATTEMPTING_REGISTRATION_UPDATE)
+        return false;
+    return mm_request_registration_ex(mm, mm_set_pending_paged_update,
+                                      "update on paging", true);
 }
 
 bool ue_mm_request_periodic_update(struct ue_mm_ctx *mm)

@@ -568,6 +568,27 @@ static inline void rig_send_rrc(struct engine_rig *r, uint32_t ch,
     (void)rc;
 }
 
+/* A downlink data PDU of PDU session psi (RLS pduType DATA, the PSI in the
+ * payload field, as UERANSIM's gNB sends it) from the rig's cell. */
+static inline void rig_send_dl_data(struct engine_rig *r, uint8_t psi,
+                                    const uint8_t *pkt, size_t len)
+{
+    uint8_t wire[2048];
+    int n;
+    ssize_t sent;
+
+    assert(r->ue_known);
+    n = ue_rls_encode_pdu_transmission(&ue_rls_default_version, wire,
+                                       sizeof(wire), r->sti,
+                                       UE_RLS_PDU_TYPE_DATA, 0, psi, pkt,
+                                       (uint32_t)len);
+    assert(n > 0);
+    sent = sendto(r->gnb.fd, wire, (size_t)n, 0,
+                  (const struct sockaddr *)&r->ue, sizeof(r->ue));
+    assert(sent == n);
+    (void)sent;
+}
+
 static inline void rig_send_dl_nas(struct engine_rig *r, const uint8_t *nas,
                                    size_t len)
 {

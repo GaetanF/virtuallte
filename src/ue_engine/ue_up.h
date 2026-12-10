@@ -129,6 +129,12 @@ struct ue_up_ctx {
     int host_psi;
     int internal_psi;           /* the bound internal session (IMS), or 0 */
 
+    /* The released sessions a downlink data PDU may set up again: those a
+     * service request that answered paging left with the network to set up
+     * for the data it has pending (TS 24.501 §5.6.1.4.1). Cleared by the
+     * release of N1. */
+    uint16_t dl_resume_psis;
+
     /* Link to RAN transport for data PDU send/recv */
     struct ue_ran_transport_ctx *transport;
 
@@ -288,6 +294,16 @@ void ue_up_suspend_idle(struct ue_up_ctx *up);
  * uplink latch is cleared. ue_up_resume is every session.
  */
 void ue_up_resume_psis(struct ue_up_ctx *up, uint16_t psis);
+
+/*
+ * The network may set up the user plane of these released sessions with no
+ * NAS message to say so (the answer to paging: it does for the sessions it
+ * has downlink data for). The first downlink data PDU of such a session is
+ * the lower layers' indication that it is: the session is set up again,
+ * the engine woken (the wake-up of ue_up_set_wake) to see the user plane
+ * rise. Until then, and for the others, a released session stays released.
+ */
+void ue_up_expect_dl_resume(struct ue_up_ctx *up, uint16_t psis);
 
 /*
  * The engine's wake-up for the latch (state_bridge: the engine worker's).

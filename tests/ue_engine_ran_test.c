@@ -104,6 +104,7 @@
 #include "rrc_pcch_builder.h"
 #include "rrc_ul_reader.h"
 
+#include "../src/ue_engine/ue_guti.h"
 #include "../src/ue_engine/ue_network_adapter.h"
 #include "../src/ue_engine/ue_types.h"
 
@@ -12756,6 +12757,597 @@ static void test_t3512_in_forbidden_ta_goes_out_once_on_leaving(void)
            "when the area is left ok\n");
 }
 
+/* --- paging answered: a service request, or the registration update ------
+ *
+ * A paging for the UE (the ng-5G-S-TMSI of its 5G-GUTI) from the serving
+ * cell starts the procedure its 5GMM state asks for (§5.6.1.1 a, §5.2.3.2.3
+ * g); the UE in 5GMM-CONNECTED, or one with a procedure running, is not
+ * paged into a second.
+ */
+
+/* The 5G-S-TMSI of accept_guti_tai's 5G-GUTI (§2.10.1 of TS 23.003): AMF Set
+ * ID 0x104 (0x41, 0x02 >> 6), AMF Pointer 2, 5G-TMSI 0x12345678. */
+#define PAGING_SR_TMSI (((uint64_t)0x104 << 38) | ((uint64_t)2 << 32) | \
+                        0x12345678ull)
+
+static int paging_decisions_wanted;
+
+static bool paging_decided(struct engine_rig *r)
+{
+    return r->e.ctx.paging_answered + r->e.ctx.paging_unanswered >=
+           (uint64_t)paging_decisions_wanted;
+}
+
+static int paging_setup_requests_wanted;
+
+static bool paging_setup_requested(struct engine_rig *r)
+{
+    return r->setup_requests >= paging_setup_requests_wanted;
+}
+
+static void page_ue_and_wait(struct engine_rig *r, int decisions)
+{
+    const uint64_t tmsi = PAGING_SR_TMSI;
+
+    paging_decisions_wanted = decisions;
+    rig_send_paging(r, &tmsi, 1);
+    assert(rig_pump(r, 3000, paging_decided));
+}
+
+/* The SERVICE REQUEST of the last RRCSetupComplete, deciphered from its NAS
+ * message container (§4.4.6): its service type, and the complete message
+ * (7e 00 4c, ngKSI|type, 5G-S-TMSI LV-E, the IEs). */
+static size_t sr_setup_message(struct engine_rig *r, struct rig_sec *s,
+                               uint8_t *val, size_t cap, uint8_t *type)
+{
+    uint8_t plain[256];
+    size_t vlen;
+    int n = rig_unprotect_ul_pdu(s, r->last_setup_nas, r->last_setup_nas_len,
+                                 plain, sizeof(plain));
+
+    assert(n > 16 && plain[0] == 0x7e && plain[1] == 0x00 &&
+           plain[2] == 0x4c && plain[13] == 0x71);
+    *type = (uint8_t)(plain[3] >> 4);
+    vlen = ((size_t)plain[14] << 8) | plain[15];
+    assert(16 + vlen == (size_t)n && vlen <= cap);
+    memcpy(val, plain + 16, vlen);
+    assert(ue_nas_cipher((enum ue_nas_ciphering_alg)s->nea, s->ul_count_seen,
+                         NAS_RIG_BEARER, NAS_RIG_UPLINK, s->keys.knas_enc,
+                         val, vlen) == 0);
+    assert(val[0] == 0x7e && val[1] == 0x00 && val[2] == 0x4c);
+    return vlen;
+}
+
+/* The TLV IE iei (u16 value) of a SERVICE REQUEST (table 8.2.16.1.1): after
+ * the ngKSI octet and the 5G-S-TMSI LV-E; -1 when it has none. */
+static int sr_ie_u16(const uint8_t *m, size_t n, uint8_t iei)
+{
+    size_t p = 6 + (((size_t)m[4] << 8) | m[5]);
+
+    while (p + 2 <= n) {
+        if (m[p] == iei && m[p + 1] == 2 && p + 4 <= n)
+            return m[p + 2] | (m[p + 3] << 8);
+        p += 2 + m[p + 1];
+    }
+    return -1;
+}
+
+struct paging_dl_count {
+    int psi;
+    int n;
+};
+
+static int paging_dl_cb(int psi, const uint8_t *data, size_t len, void *arg)
+{
+    struct paging_dl_count *c = arg;
+
+    (void)data;
+    (void)len;
+    c->psi = psi;
+    c->n++;
+    return 0;
+}
+
+static struct paging_dl_count *paging_dl_target;
+
+static bool paging_t3540_stopped(struct engine_rig *r)
+{
+    return !ue_nas_timer_running(&r->e.ctx.mm.timers.t3540);
+}
+
+static bool paging_host_up(struct engine_rig *r)
+{
+    return !r->e.ctx.up.sessions[r->e.ctx.up.host_psi].released;
+}
+
+static bool paging_dl_reached(struct engine_rig *r)
+{
+    (void)r;
+    return paging_dl_target->n >= 1;
+}
+
+/*
+ * IDLE, REGISTERED, the host session and the IMS one up: the paging brings
+ * one RRCSetupRequest, mt-Access (Table 4.5.6.1), and a SERVICE REQUEST of
+ * type "mobile terminated services" (§5.6.1.2.1) with no Uplink data status
+ * (no uplink data pending) and the PDU session status of both sessions. Its
+ * Accept sets the user plane up: it is ACTIVE, and a downlink data PDU of the
+ * IMS PSI reaches the internal downlink callback.
+ */
+static void test_paging_triggers_mt_sr(void)
+{
+    static struct engine_rig r;
+    static struct paging_dl_count cnt;
+    static const uint8_t pkt[20] = { 0x45, 0x00, 0x00, 0x14 };
+    struct rig_sec s;
+    struct rrc_ul_setup_request rq;
+    uint8_t val[256], acc[16], type, host, ims;
+    uint64_t tmsi;
+    size_t vlen;
+    int req0, an;
+
+    rig_init(&r, "208010123456789");
+    assert(rig_register_accept(&r, &s, UE_NIA2, UE_NEA2, accept_guti_tai,
+                               sizeof(accept_guti_tai)));
+    assert(ue_guti_to_s_tmsi(r.e.ctx.guti, r.e.ctx.guti_len, &tmsi) &&
+           tmsi == PAGING_SR_TMSI);
+    r.e.ctx.data_wanted = true;
+    (void)rig_host_session_establish(&r, &s);
+    {
+        uint8_t plain[256], pti, psi;
+        uint8_t ack[64];
+        int before = r.ul_nas, n, m;
+
+        assert(ue_engine_request_ims_pdu(&r.e) == 0);
+        (void)rig_settle(&r);
+        assert(rig_wait_ul(&r, before, 3000));
+        n = rig_unprotect_ul(&r, &s, plain, sizeof(plain));
+        assert(n > 0 && ul_sm_type(plain, n, &psi, &pti) == SM_MT_EST_REQUEST);
+        m = build_pdu_accept(ack, sizeof(ack), psi, pti);
+        assert(m > 0);
+        send_sm_settle(&r, &s, psi, ack, (size_t)m);
+        assert(r.e.ctx.ims_pdu_active);
+    }
+    ims = r.e.ctx.ims_psi;
+    host = r.e.ctx.up.host_psi;
+    cnt.n = 0;
+    paging_dl_target = &cnt;
+    ue_up_set_internal_downlink_callback(&r.e.ctx.up, paging_dl_cb, &cnt);
+    rig_send_rrc_release(&r);
+    assert(rig_pump(&r, 3000, rrc_idle));
+    assert(r.e.ctx.up.sessions[ims].released &&
+           r.e.ctx.up.sessions[host].released);
+    assert(r.e.ctx.up.state == UE_UP_SUSPENDED);
+
+    /* a downlink PDU in 5GMM-IDLE sets nothing up */
+    rig_send_dl_data(&r, ims, pkt, sizeof(pkt));
+    assert(rig_pump(&r, 3000, paging_dl_reached));
+    assert(r.e.ctx.up.sessions[ims].released);
+    cnt.n = 0;
+
+    req0 = r.setup_requests;
+    setups_wanted = r.setup_completes + 1;
+    {
+        const uint64_t t = PAGING_SR_TMSI;
+
+        rig_send_paging(&r, &t, 1);
+    }
+    assert(rig_pump(&r, 5000, setups_reached));
+    assert(r.setup_requests == req0 + 1);
+    assert(r.e.ctx.paging_matched == 1 && r.e.ctx.paging_answered == 1 &&
+           r.e.ctx.paging_unanswered == 0);
+    read_last_setup_request(&r, &rq);
+    assert(rq.cause == 2);                                     /* mt-Access */
+    assert(r.e.ctx.mm.procedure == UE_MM_PROC_SERVICE_REQUEST &&
+           r.e.ctx.mm.sr_type == UE_SR_MT_SERVICES && r.e.ctx.mm.sr_paging);
+    vlen = sr_setup_message(&r, &s, val, sizeof(val), &type);
+    assert(type == 2);                       /* mobile terminated services */
+    assert(sr_ie_u16(val, vlen, 0x50) == ((1 << host) | (1 << ims)));
+    assert(sr_ie_u16(val, vlen, 0x40) < 0);        /* no uplink data pending */
+    assert(!r.e.ctx.sr_has_ul_data);
+
+    an = nb_service_accept(acc, sizeof(acc), true,
+                           (uint16_t)((1u << host) | (1u << ims)));
+    assert(an > 0);
+    send_protected_settle(&r, &s, acc, (size_t)an);
+    assert(r.e.ctx.mm.procedure == UE_MM_PROC_IDLE &&
+           r.e.ctx.mm.sr_attempt_counter == 0);
+    /* No NAS message says which sessions the network sets up: nothing is
+     * until a downlink PDU of one comes (the lower layers' indication,
+     * §5.3.1.3 f 5), and T3540 runs meanwhile, as for any Accept that sets
+     * nothing up. */
+    assert(r.e.ctx.up.state == UE_UP_SUSPENDED &&
+           r.e.ctx.up.sessions[ims].released &&
+           r.e.ctx.up.sessions[host].released);
+    assert(ue_nas_timer_running(&r.e.ctx.mm.timers.t3540));
+    rig_send_dl_data(&r, ims, pkt, sizeof(pkt));
+    assert(rig_pump(&r, 3000, paging_dl_reached));
+    assert(cnt.n == 1 && cnt.psi == ims);
+    assert(!r.e.ctx.up.sessions[ims].released &&
+           r.e.ctx.up.sessions[host].released);
+    assert(rig_pump(&r, 3000, paging_t3540_stopped));   /* the user plane rose */
+    /* the host's session comes up with its own first downlink PDU */
+    rig_send_dl_data(&r, host, pkt, sizeof(pkt));
+    assert(rig_pump(&r, 3000, paging_host_up));
+    assert(r.e.ctx.up.state == UE_UP_ACTIVE);
+    ue_up_set_internal_downlink_callback(&r.e.ctx.up, NULL, NULL);
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  paging in idle: mt-Access, SR type 2, user plane restored, "
+           "IMS downlink delivered ok\n");
+}
+
+/*
+ * REGISTERED.ATTEMPTING-REGISTRATION-UPDATE with T3511 running: the paging
+ * starts the registration for mobility and periodic update at once
+ * (§5.5.1.3.2 d), without waiting for T3511, in an RRC connection of cause
+ * mt-Access. Its Accept ends the substate.
+ */
+static void test_paging_in_attempting_runs_update_d(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    struct rrc_ul_setup_request rq;
+    uint8_t val[256];
+    int before, completes;
+
+    rig_init(&r, "208010123456789");
+    assert(rig_register_accept(&r, &s, UE_NIA2, UE_NEA2, accept_guti_tai,
+                               sizeof(accept_guti_tai)));
+    r.core_silent = true;
+    before = r.ul_nas;
+    assert(ue_engine_request_mobility_update(&r.e) == 0);
+    (void)rig_settle(&r);
+    assert(rig_wait_ul(&r, before, 3000));
+    rls_lose_cell(&r);
+    assert(r.e.ctx.mm.substate == UE_MM_SUB_ATTEMPTING_REGISTRATION_UPDATE);
+    assert(ue_nas_timer_running(&r.e.ctx.mm.timers.t3511));
+    r.core_silent = false;
+    r.answer_hb = true;
+    assert(rig_pump(&r, 8000, ran_connected));
+    assert(r.e.ctx.mm.procedure == UE_MM_PROC_IDLE &&
+           ue_nas_timer_running(&r.e.ctx.mm.timers.t3511));
+    completes = r.setup_completes;
+    back_req0 = r.setup_requests;
+    setups_wanted = completes + 1;
+    {
+        const uint64_t t = PAGING_SR_TMSI;
+
+        paging_decisions_wanted = 1;
+        rig_send_paging(&r, &t, 1);
+    }
+    assert(rig_pump(&r, 8000, setups_reached));
+    assert(r.e.ctx.paging_answered == 1 && r.e.ctx.paging_unanswered == 0);
+    assert(r.setup_requests == back_req0 + 1);
+    read_last_setup_request(&r, &rq);
+    assert(rq.cause == 2);                                     /* mt-Access */
+    assert(r.e.ctx.mm.procedure == UE_MM_PROC_REGISTRATION &&
+           r.e.ctx.mm.pending_reg_trigger ==
+               UE_MM_REG_TRIGGER_PAGED_WHILE_ATTEMPTING);
+    {
+        size_t vlen = back_reg_request(&r, &s, val, sizeof(val));
+
+        assert(vlen > 8 && (val[3] & 7) == 2);   /* mobility updating */
+    }
+    back_update_accept(&r, &s, 0);
+    assert(r.e.ctx.mm.substate == UE_MM_SUB_NORMAL_SERVICE &&
+           r.e.ctx.mm.procedure == UE_MM_PROC_IDLE &&
+           r.e.ctx.mm.update_status == UE_5U1_UPDATED);
+    assert(!ue_nas_timer_running(&r.e.ctx.mm.timers.t3511));
+    assert(!r.e.ctx.paging_reg_pending);
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  paging in ATTEMPTING-REGISTRATION-UPDATE: the update, "
+           "mt-Access ok\n");
+}
+
+/* In 5GMM-CONNECTED a paging is counted and changes nothing. */
+static void test_paging_in_connected_ignored(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint32_t gen0;
+    int req0, uls;
+
+    rig_init(&r, "208010123456789");
+    assert(rig_register_accept(&r, &s, UE_NIA2, UE_NEA2, accept_guti_tai,
+                               sizeof(accept_guti_tai)));
+    assert(r.e.ctx.n1_connected && r.e.ctx.rrc_state == UE_RRC_CONNECTED);
+    gen0 = r.e.ctx.rrc_gen;
+    req0 = r.setup_requests;
+    uls = r.ul_nas;
+    page_ue_and_wait(&r, 1);
+    assert(r.e.ctx.paging_matched == 1 && r.e.ctx.paging_unanswered == 1 &&
+           r.e.ctx.paging_answered == 0);
+    (void)rig_settle(&r);
+    assert(r.setup_requests == req0 && r.ul_nas == uls &&
+           r.e.ctx.rrc_gen == gen0);
+    assert(r.e.ctx.rrc_state == UE_RRC_CONNECTED && r.e.ctx.n1_connected &&
+           r.e.ctx.mm.procedure == UE_MM_PROC_IDLE);
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  paging in 5GMM-CONNECTED ignored ok\n");
+}
+
+/*
+ * T3346 runs (Service Reject #22 with the timer IE) and the host's uplink
+ * data waits, for no request of data starts under it. The paging starts the
+ * request anyway (§5.6.1.7 c 1, §5.3.9 e): type "mobile terminated
+ * services", mt-Access, with the Uplink data status IE of the session whose
+ * data waits. Its Accept leaves T3346 running: the UE is registered over one
+ * access (the stop of §5.3.9 is for two). Another service request, of data,
+ * is still refused while it runs.
+ */
+static void test_paging_answered_while_t3346_runs(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    struct rrc_ul_setup_request rq;
+    uint8_t val[256], type, psi;
+    uint64_t t3346_end;
+    size_t vlen;
+    int req0;
+
+    psi = sr_idle_ue(&r, &s);
+    sr_start(&r, UE_SR_DATA, false, false, 0);
+    sr_reject(&r, &s, 22, 0x21);
+    assert(ue_nas_timer_running(&r.e.ctx.mm.timers.t3346));
+    rig_send_rrc_release(&r);
+    assert(rig_pump(&r, 3000, rrc_idle));
+    t3346_end = r.e.ctx.mm.timers.t3346.expires_ms;
+    assert(ue_nas_timer_running(&r.e.ctx.mm.timers.t3346));
+
+    /* the host's data is held, and asks for nothing under T3346 */
+    req0 = r.setup_requests;
+    assert(host_ul_packet(&r) < 0);
+    (void)rig_settle(&r);
+    assert(r.setup_requests == req0 &&
+           r.e.ctx.mm.procedure == UE_MM_PROC_IDLE);
+    assert(ue_up_ul_pending_psis(&r.e.ctx.up) == (1u << psi));
+
+    setups_wanted = r.setup_completes + 1;
+    paging_decisions_wanted = 1;
+    {
+        const uint64_t t = PAGING_SR_TMSI;
+
+        rig_send_paging(&r, &t, 1);
+    }
+    assert(rig_pump(&r, 5000, setups_reached));
+    assert(r.e.ctx.paging_answered == 1 && r.setup_requests == req0 + 1);
+    read_last_setup_request(&r, &rq);
+    assert(rq.cause == 2);
+    vlen = sr_setup_message(&r, &s, val, sizeof(val), &type);
+    assert(type == 2);
+    assert(sr_ie_u16(val, vlen, 0x40) == (1 << psi));  /* its data waits */
+    assert(sr_ie_u16(val, vlen, 0x50) == (1 << psi));
+    assert(ue_nas_timer_running(&r.e.ctx.mm.timers.t3346));
+
+    sr_accept(&r, &s, psi);
+    assert(r.e.ctx.mm.procedure == UE_MM_PROC_IDLE);
+    assert(r.e.ctx.up.state == UE_UP_ACTIVE);
+    assert(ue_nas_timer_running(&r.e.ctx.mm.timers.t3346) &&
+           r.e.ctx.mm.timers.t3346.expires_ms == t3346_end);
+    /* no other request of the kind starts on the connection or after it */
+    rig_send_rrc_release(&r);
+    assert(rig_pump(&r, 3000, rrc_idle));
+    assert(!ue_engine_test_request_service(&r.e, rig_now(&r), UE_SR_DATA,
+                                           false, false, 0));
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  paging answered under T3346, T3346 still running ok\n");
+}
+
+/*
+ * The service request that answers a paging is not counted when T3517
+ * expires (§5.6.1.7 a, fourth exception); the same request for data is.
+ */
+static void test_paging_sr_not_counted(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    int req0;
+
+    (void)sr_idle_ue(&r, &s);
+    req0 = r.setup_requests;
+    setups_wanted = r.setup_completes + 1;
+    paging_decisions_wanted = 1;
+    {
+        const uint64_t t = PAGING_SR_TMSI;
+
+        rig_send_paging(&r, &t, 1);
+    }
+    assert(rig_pump(&r, 5000, setups_reached));
+    assert(r.setup_requests == req0 + 1 && r.e.ctx.mm.sr_paging);
+    assert(ue_nas_timer_running(&r.e.ctx.mm.timers.t3517));
+    rig_advance(&r, UE_MM_T3517_MS + 1);
+    assert(r.e.ctx.mm.procedure == UE_MM_PROC_IDLE &&
+           r.e.ctx.mm.state == UE_MM_REGISTERED_HOME);
+    assert(r.e.ctx.mm.sr_attempt_counter == 0);
+    assert(!ue_nas_timer_running(&r.e.ctx.mm.timers.t3525));
+
+    /* the same expiry of a request that is not an answer counts */
+    rig_send_rrc_release(&r);
+    assert(rig_pump(&r, 3000, rrc_idle));
+    sr_start(&r, UE_SR_DATA, false, false, 0);
+    rig_advance(&r, UE_MM_T3517_MS + 1);
+    assert(r.e.ctx.mm.sr_attempt_counter == 1);
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  T3517 after a paging: the attempt is not counted ok\n");
+}
+
+/*
+ * The choke point for a paging in a forbidden tracking area: answered
+ * (§5.2.3.2.7 b); any other request is refused there.
+ */
+static void test_paging_answered_in_forbidden_ta(void)
+{
+    static const uint8_t plmn[3] = {0x02, 0xF8, 0x10};
+    static struct engine_rig r;
+    struct rig_sec s;
+    struct rrc_ul_setup_request rq;
+    int req0;
+
+    (void)sr_idle_ue(&r, &s);
+    ue_forbidden_add_ta(&r.e.ctx.forbidden, true, plmn, 5, false, rig_now(&r),
+                        0);
+    sib1_send(&r, 5);
+    assert(r.e.ctx.mm.ta_forbidden);
+    assert(!ue_engine_test_request_service(&r.e, rig_now(&r), UE_SR_DATA,
+                                           false, false, 0));
+    assert(!ue_engine_test_request_service(&r.e, rig_now(&r),
+                                           UE_SR_MT_SERVICES, false, false,
+                                           0));
+    req0 = r.setup_requests;
+    setups_wanted = r.setup_completes + 1;
+    paging_decisions_wanted = 1;
+    {
+        const uint64_t t = PAGING_SR_TMSI;
+
+        rig_send_paging(&r, &t, 1);
+    }
+    assert(rig_pump(&r, 5000, setups_reached));
+    assert(r.e.ctx.mm.ta_forbidden && r.e.ctx.paging_answered == 1);
+    assert(r.setup_requests == req0 + 1);
+    read_last_setup_request(&r, &rq);
+    assert(rq.cause == 2);
+    assert(r.e.ctx.mm.procedure == UE_MM_PROC_SERVICE_REQUEST &&
+           r.e.ctx.mm.sr_paging);
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  paging answered in a forbidden tracking area, no other "
+           "request ok\n");
+}
+
+/*
+ * A paging of a gNB that is not the serving one is counted as such and
+ * starts nothing; the next one, of the serving cell, does.
+ */
+static void test_paging_from_other_cell_ignored(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint8_t pdu[16];
+    const uint64_t t = PAGING_SR_TMSI;
+    int len, req0;
+
+    (void)sr_idle_ue(&r, &s);
+    req0 = r.setup_requests;
+    len = rrc_pcch_build_paging(pdu, sizeof(pdu), &t, 1);
+    assert(len > 0);
+    assert(loopback_gnb_send_rrc(&r.gnb, &r.ue, r.sti ^ 0x1000, 
+                                 UE_RRC_CHANNEL_PCCH, pdu, (size_t)len) == 0);
+    {   /* then one for another UE from the serving cell: ordered after it */
+        const uint64_t other = 0x1;
+
+        rig_send_paging(&r, &other, 1);
+    }
+    assert(rig_pump(&r, 3000, paging_ignored_1));
+    assert(r.e.ctx.paging_other_cell == 1 && r.e.ctx.paging_matched == 0);
+    (void)rig_settle(&r);
+    assert(r.setup_requests == req0 &&
+           r.e.ctx.mm.procedure == UE_MM_PROC_IDLE);
+    setups_wanted = r.setup_completes + 1;
+    rig_send_paging(&r, &t, 1);
+    assert(rig_pump(&r, 5000, setups_reached));
+    assert(r.e.ctx.paging_answered == 1 && r.e.ctx.paging_other_cell == 1);
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  paging of another gNB ignored, counted apart ok\n");
+}
+
+/*
+ * A second paging while the request waits for its RRC setup, or after it is
+ * made, starts no second procedure, and changes no RRC generation.
+ */
+static void test_paging_while_procedure_runs_not_doubled(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint32_t gen0;
+    int req0;
+
+    (void)sr_idle_ue(&r, &s);
+    r.answer_setup = false;
+    req0 = r.setup_requests;
+    page_ue_and_wait(&r, 1);
+    paging_setup_requests_wanted = req0 + 1;
+    assert(rig_pump(&r, 3000, paging_setup_requested));
+    assert(r.e.ctx.rrc_state == UE_RRC_SETUP_REQUESTED);
+    assert(r.setup_requests == req0 + 1);
+    gen0 = r.e.ctx.rrc_gen;
+    page_ue_and_wait(&r, 2);
+    (void)rig_settle(&r);
+    assert(r.e.ctx.paging_matched == 2 && r.e.ctx.paging_answered == 1 &&
+           r.e.ctx.paging_unanswered == 1);
+    assert(r.setup_requests == req0 + 1 && r.e.ctx.rrc_gen == gen0);
+    assert(r.e.ctx.mm.procedure == UE_MM_PROC_SERVICE_REQUEST);
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  a second paging starts no second procedure ok\n");
+}
+
+/*
+ * A Service Accept of the connection that was released does not complete
+ * the request of the next one (the RRC generation moved): it arrives while
+ * the new setup is still asked for, outside a connection, and is dropped.
+ */
+static void test_paging_stale_accept_not_for_newer_sr(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint8_t acc[16];
+    uint64_t stale0;
+    uint32_t gen0;
+    int an, req0;
+    uint8_t psi;
+
+    psi = sr_idle_ue(&r, &s);
+    req0 = r.setup_requests;
+    setups_wanted = r.setup_completes + 1;
+    paging_decisions_wanted = 1;
+    {
+        const uint64_t t = PAGING_SR_TMSI;
+
+        rig_send_paging(&r, &t, 1);
+    }
+    assert(rig_pump(&r, 5000, setups_reached));
+    assert(r.e.ctx.mm.procedure == UE_MM_PROC_SERVICE_REQUEST);
+    /* the connection goes before its Accept comes */
+    rig_send_rrc_release(&r);
+    assert(rig_pump(&r, 3000, rrc_idle));
+    assert(r.e.ctx.mm.procedure == UE_MM_PROC_IDLE);
+    /* a second paging, its setup never answered */
+    r.answer_setup = false;
+    paging_decisions_wanted = 2;
+    {
+        const uint64_t t = PAGING_SR_TMSI;
+
+        rig_send_paging(&r, &t, 1);
+    }
+    assert(rig_pump(&r, 3000, paging_decided));
+    paging_setup_requests_wanted = req0 + 2;
+    assert(rig_pump(&r, 3000, paging_setup_requested));
+    assert(r.e.ctx.paging_answered == 2 && r.setup_requests == req0 + 2);
+    assert(r.e.ctx.rrc_state == UE_RRC_SETUP_REQUESTED);
+    gen0 = r.e.ctx.rrc_gen;
+    stale0 = r.e.ctx.dl_dcch_stale;
+    /* the Accept of the first connection, late */
+    an = nb_service_accept(acc, sizeof(acc), true, (uint16_t)(1u << psi));
+    assert(an > 0);
+    send_protected_settle(&r, &s, acc, (size_t)an);
+    assert(r.e.ctx.dl_dcch_stale == stale0 + 1);
+    assert(r.e.ctx.rrc_gen == gen0);
+    assert(r.e.ctx.mm.procedure == UE_MM_PROC_SERVICE_REQUEST &&
+           ue_mm_service_request_unsent(&r.e.ctx.mm));
+    assert(r.e.ctx.up.state == UE_UP_SUSPENDED &&
+           r.e.ctx.up.sessions[psi].released);
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  a Service Accept of an older connection does not complete a "
+           "newer request ok\n");
+}
+
 int main(void)
 {
     printf("ue_engine_ran_test\n");
@@ -12799,6 +13391,15 @@ int main(void)
     test_paging_without_guti_ignored();
     test_paging_in_forbidden_ta_matches();
     test_paging_malformed_dropped();
+    test_paging_triggers_mt_sr();
+    test_paging_in_attempting_runs_update_d();
+    test_paging_in_connected_ignored();
+    test_paging_answered_while_t3346_runs();
+    test_paging_sr_not_counted();
+    test_paging_answered_in_forbidden_ta();
+    test_paging_from_other_cell_ignored();
+    test_paging_while_procedure_runs_not_doubled();
+    test_paging_stale_accept_not_for_newer_sr();
     repro_reject_loop_unbounded();
     test_loss_after_setup_complete_resets_window();
     test_three_silent_core_windows_keep_trying();

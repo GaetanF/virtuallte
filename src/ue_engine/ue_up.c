@@ -172,6 +172,8 @@ static bool latch_set_locked(struct ue_up_ctx *up, int psi)
     return rise;
 }
 
+static void resume_psis_locked(struct ue_up_ctx *up, uint16_t psis);
+
 /* up->lock held. */
 static void unbind_host_locked(struct ue_up_ctx *up)
 {
@@ -379,7 +381,20 @@ int ue_up_process_downlink(struct ue_up_ctx *up)
                                                      &psi,
                                                      pkt_buf,
                                                      sizeof(pkt_buf))) > 0) {
+        void (*wake)(void *) = NULL;
+        void *wake_arg = NULL;
+
         pthread_mutex_lock(&up->lock);
+        /* The first downlink PDU of a session the network was to set up
+         * says it did (see ue_up_expect_dl_resume). */
+        if (psi >= 1 && psi <= 15 && (up->dl_resume_psis & (1u << psi)) &&
+            up->sessions[psi].used && up->sessions[psi].released) {
+            resume_psis_locked(up, (uint16_t)(1u << psi));
+            wake = up->wake;
+            wake_arg = up->wake_arg;
+            LOG_INF(UP, "downlink data on psi=%d: its user plane is set up",
+                    psi);
+        }
         if (psi != up->host_psi) {
             if (psi >= 1 && psi <= 15 && up->sessions[psi].used &&
                 !up->sessions[psi].host_visible && up->internal_dl_callback &&
@@ -399,6 +414,8 @@ int ue_up_process_downlink(struct ue_up_ctx *up)
             up->dl_drops++;
         }
         pthread_mutex_unlock(&up->lock);
+        if (wake)
+            wake(wake_arg);
     }
 
     return delivered;
@@ -526,6 +543,7 @@ void ue_up_suspend_idle(struct ue_up_ctx *up)
         return;
     pthread_mutex_lock(&up->lock);
     up->ul_failed_psis = 0;
+    up->dl_resume_psis = 0;
     for (int i = 1; i <= 15; i++)
         if (up->sessions[i].used)
             up->sessions[i].released = true;
@@ -537,11 +555,9 @@ void ue_up_suspend_idle(struct ue_up_ctx *up)
     pthread_mutex_unlock(&up->lock);
 }
 
-void ue_up_resume_psis(struct ue_up_ctx *up, uint16_t psis)
+/* up->lock held. */
+static void resume_psis_locked(struct ue_up_ctx *up, uint16_t psis)
 {
-    if (!up)
-        return;
-    pthread_mutex_lock(&up->lock);
     for (int i = 1; i <= 15; i++)
         if ((psis & (1u << i)) && up->sessions[i].used)
             up->sessions[i].released = false;
@@ -550,7 +566,25 @@ void ue_up_resume_psis(struct ue_up_ctx *up, uint16_t psis)
         if (up->state == UE_UP_SUSPENDED)
             up->state = UE_UP_ACTIVE;
     }
+    up->dl_resume_psis &= (uint16_t)~psis;
     latch_clear_locked(up, psis);
+}
+
+void ue_up_resume_psis(struct ue_up_ctx *up, uint16_t psis)
+{
+    if (!up)
+        return;
+    pthread_mutex_lock(&up->lock);
+    resume_psis_locked(up, psis);
+    pthread_mutex_unlock(&up->lock);
+}
+
+void ue_up_expect_dl_resume(struct ue_up_ctx *up, uint16_t psis)
+{
+    if (!up)
+        return;
+    pthread_mutex_lock(&up->lock);
+    up->dl_resume_psis = (uint16_t)(psis & 0xFFFEu);
     pthread_mutex_unlock(&up->lock);
 }
 

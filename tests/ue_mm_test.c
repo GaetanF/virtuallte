@@ -548,6 +548,44 @@ static void test_update_fail_trigger_c_attempting(void)
     printf("  update (c) failure: ATTEMPTING-REGISTRATION-UPDATE, 5U2 ok\n");
 }
 
+/* §5.5.1.3.2 d: a paging in ATTEMPTING-REGISTRATION-UPDATE starts the update
+ * under T3511, T3502 and T3346, which hold every other request (§5.2.3.2.3
+ * b and g, §5.5.1.3.7 a 2); in another substate it starts nothing. */
+static void test_update_on_paging_in_attempting(void)
+{
+    const struct ue_mm_env env = { .rrc_connected = true,
+                                   .cell_available = true,
+                                   .tai_in_list = true };
+    struct ue_mm_ctx mm;
+    uint64_t now = 1000;
+
+    mm_update_started(&mm);
+    mm.pending_reg_trigger = UE_MM_REG_TRIGGER_CONFIG_UPDATE;
+    (void)mm_attempt_times_out(&mm, &now, &env);
+    assert(mm.substate == UE_MM_SUB_ATTEMPTING_REGISTRATION_UPDATE);
+    assert(ue_nas_timer_running(&mm.timers.t3511));
+    ue_nas_timer_start(&mm.timers.t3346, now, 60000);
+
+    /* any other request waits for the timers */
+    assert(ue_mm_request_mobility_update(&mm));
+    assert(mm.procedure == UE_MM_PROC_IDLE && mm.register_requested);
+    mm.register_requested = false;
+
+    assert(ue_mm_request_update_on_paging(&mm));
+    assert(mm.procedure == UE_MM_PROC_REGISTRATION &&
+           mm.pending_reg_type == UE_MM_REG_MOBILITY_UPDATE &&
+           mm.pending_reg_trigger == UE_MM_REG_TRIGGER_PAGED_WHILE_ATTEMPTING);
+    /* the one that runs answers a second paging */
+    assert(ue_mm_request_update_on_paging(&mm));
+    assert(mm.procedure == UE_MM_PROC_REGISTRATION);
+
+    mm_update_started(&mm);
+    assert(mm.substate == UE_MM_SUB_NORMAL_SERVICE);
+    assert(!ue_mm_request_update_on_paging(&mm));
+    printf("  update on paging: starts under T3511 and T3346, only in "
+           "ATTEMPTING-REGISTRATION-UPDATE ok\n");
+}
+
 /* The same with the current TAI not in the list (the UE keeps no TAI list
  * yet, so this is what an update failure always gives). */
 static void test_update_fail_tai_not_in_list_attempting(void)
@@ -5551,6 +5589,7 @@ int main(void)
 {
     printf("ue_mm_test\n");
     test_dereg_request_during_initial_registration_sent();
+    test_update_on_paging_in_attempting();
     test_dereg_request_during_update_waits();
     test_accept_without_request_out_changes_nothing();
     test_permanent_reject_keeps_cause();

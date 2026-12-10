@@ -291,6 +291,12 @@ unsigned ue_mm_start_owed_periodic_update(struct ue_mm_ctx *mm);
 bool ue_mm_request_register(struct ue_mm_ctx *mm);
 bool ue_mm_request_mobility_update(struct ue_mm_ctx *mm);
 bool ue_mm_request_periodic_update(struct ue_mm_ctx *mm);
+/* The registration for mobility and periodic update of §5.5.1.3.2 d, a UE
+ * in REGISTERED.ATTEMPTING-REGISTRATION-UPDATE that receives a paging
+ * (§5.2.3.2.3 g). It starts whatever T3346 (§5.5.1.3.7 a 2), T3511 or T3502
+ * hold; a registration that runs is the one that answers. False when the
+ * UE is not in that substate or the update is refused (forbidden PLMN). */
+bool ue_mm_request_update_on_paging(struct ue_mm_ctx *mm);
 /* The mobility registration update of §5.5.1.3.2 f: "RRC Connection
  * failure" and no signalling pending (trigger LL_FAILURE). */
 bool ue_mm_request_ll_failure_update(struct ue_mm_ctx *mm);
