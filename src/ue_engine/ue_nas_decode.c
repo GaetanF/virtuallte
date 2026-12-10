@@ -355,8 +355,9 @@ static void walk_deregistration_request(const uint8_t *pdu, size_t len,
 
 /*
  * CONFIGURATION UPDATE COMMAND IEs (table 8.2.19.1.1) from the first one.
- * Type 1 IEIs (high bit set) are one octet; 0x70 to 0x7F and 0x67 are TLV-E;
- * 0x46 and 0x47 are TV of 2 and 8 octets; every other one is TLV. What is
+ * Type 1 IEIs (high bit set) are one octet; 0x70 to 0x7F are TLV-E; 0x46
+ * and 0x47 are TV of 2 and 8 octets; every other one is TLV, the UE radio
+ * capability ID (0x67, §9.11.3.68) among them. What is
  * read: the Configuration update indication (D-, §9.11.3.18), the
  * Additional configuration indication (C-, §9.11.3.74, bit 1 "release of
  * N1 NAS signalling connection not required"), the Network slicing
@@ -407,7 +408,7 @@ static void walk_configuration_update(const uint8_t *pdu, size_t len,
             pos += total;
             continue;
         }
-        if (iei_is_tlve(iei) || iei == 0x67) {
+        if (iei_is_tlve(iei)) {
             if (pos + 3 > len) {
                 complete = false;
                 break;

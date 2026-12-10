@@ -947,6 +947,16 @@ static void test_config_update_ie_walk(void)
     BUILD(0x54, 0x01, 0x00, 0xD3);
     assert(ev.config_update_red && ev.config_update_ack_requested);
 
+    /* UE radio capability ID (67) is TLV in table 8.2.19.1.1
+     * (24501.txt:17281-17286: "67 / UE radio capability ID / 9.11.3.68 /
+     * O / TLV / 3-n"): one length octet, here 2, then allowed NSSAI. */
+    BUILD(0xD2, 0x67, 0x02, 0xAB, 0xCD, 0x15, 0x02, 0x01, 0x01);
+    printf("  CUC with UE radio capability ID: red=%d allowed_nssai=%d\n",
+           (int)ev.config_update_red,
+           (int)ev.config_update_has_allowed_nssai);
+    assert(ev.config_update_red && ev.config_update_has_allowed_nssai);
+    assert(!ev.config_update_no_other_ie);
+
     /* A length past the end: what came before is kept, no "only IE". */
     BUILD(0xD2, 0x15, 0x05, 0x01);
     assert(ev.config_update_red && !ev.config_update_no_other_ie &&
