@@ -87,6 +87,10 @@ struct ue_context {
      * data status IE asks the user plane of (bit n = PSI n, §9.11.3.57),
      * none when it carries no such IE. */
     bool sr_has_ul_data;
+    /* The request running started in 5GMM-CONNECTED (ue_mm sr_from_connected
+     * at its start): its abort leaves the data it asked for to the next
+     * data (§5.6.1.7 a). */
+    bool sr_from_connected;
     uint16_t sr_ul_data_psis;
     /* One 5GSM message the engine built that cannot leave yet: there is no N1
      * connection (5GMM-IDLE), or the service request or T3540 holds the

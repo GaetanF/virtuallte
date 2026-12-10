@@ -2263,9 +2263,18 @@ void ue_mm_on_service_request_sent(struct ue_mm_ctx *mm, uint64_t now_ms)
 static void mm_on_t3517_expiry(struct ue_mm_ctx *mm, uint64_t now_ms)
 {
     bool paging = mm->sr_paging, ims = mm->sr_ims;
+    bool from_connected = mm->sr_from_connected;   /* mm_sr_abort clears it */
 
     mm_sr_abort(mm);
     mm->last_cause = UE_MM_CAUSE_SERVICE_TIMEOUT;
+    /* §5.6.1.7 a: a request triggered in 5GMM-CONNECTED is aborted, the UE
+     * stays in 5GMM-CONNECTED; the attempt counter and T3525 are for the
+     * ones triggered in 5GMM-IDLE. */
+    if (from_connected) {
+        LOG_WRN(MM, "T3517 expired: service request from 5GMM-CONNECTED "
+                "aborted, nothing counted");
+        return;
+    }
     if (!paging && mm->sr_attempt_counter < UE_MM_SR_ATTEMPTS_MAX)
         mm->sr_attempt_counter++;
     LOG_WRN(MM, "T3517 expired: service request aborted (attempt counter "

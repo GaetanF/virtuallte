@@ -9657,6 +9657,47 @@ static void test_reactivation_failure_does_not_loop(void)
 }
 
 /*
+ * §5.6.1.7 a: T3517 expiring on a request triggered in 5GMM-CONNECTED aborts
+ * it and the UE stays in 5GMM-CONNECTED: the attempt counter is not
+ * incremented and T3525 does not start, whatever the number of expiries. The
+ * data it was for is not asked for again by the abort itself; the next data
+ * asks again.
+ */
+static void test_t3517_expiry_from_connected_counts_nothing(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint8_t psi;
+    int before;
+
+    psi = sr_idle_ue(&r, &s);
+    sr_start(&r, UE_SR_SIGNALLING, false, false, 0);
+    sr_accept(&r, &s, psi);
+    for (int k = 0; k < 6; k++) {
+        before = r.ul_nas;
+        assert(host_ul_packet(&r) < 0);
+        (void)rig_settle(&r);
+        assert(rig_wait_ul(&r, before, 3000));
+        assert(r.e.ctx.mm.procedure == UE_MM_PROC_SERVICE_REQUEST);
+        assert(ue_nas_timer_running(&r.e.ctx.mm.timers.t3517));
+        rig_advance(&r, 15001);                         /* T3517 */
+        (void)rig_settle(&r);
+        assert(r.e.ctx.mm.procedure == UE_MM_PROC_IDLE);
+        assert(r.e.ctx.mm.sr_attempt_counter == 0);
+        assert(!ue_nas_timer_running(&r.e.ctx.mm.timers.t3525));
+        assert(r.e.ctx.n1_connected && r.e.ctx.rrc_state == UE_RRC_CONNECTED);
+        /* Not asked for again by the abort: no request without new data. */
+        before = r.ul_nas;
+        (void)rig_pump(&r, 100, NULL);
+        assert(r.ul_nas == before && !ue_up_ul_pending(&r.e.ctx.up));
+    }
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  T3517 on a request from 5GMM-CONNECTED: abort, nothing "
+           "counted, still connected ok\n");
+}
+
+/*
  * The retransmission the AMF makes of a Registration Accept ends with the
  * registration procedure: a service request that starts forgets it
  * (reg_accept_taken), and only a request that started does.
@@ -10308,6 +10349,7 @@ int main(void)
     test_ul_data_in_connected_mode_sends_sr();
     test_ul_data_after_update_from_idle_sends_sr();
     test_reactivation_failure_does_not_loop();
+    test_t3517_expiry_from_connected_counts_nothing();
     test_sr_start_invalidates_accept_taken();
     test_sr_reject28_registers_after_release();
     test_sr_reject9_and_10_register_again();

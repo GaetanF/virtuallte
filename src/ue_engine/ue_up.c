@@ -501,6 +501,15 @@ bool ue_up_user_plane_set_up(const struct ue_up_ctx *up)
     return false;
 }
 
+void ue_up_ul_forget(struct ue_up_ctx *up, uint16_t psis)
+{
+    if (!up)
+        return;
+    pthread_mutex_lock(&up->lock);
+    latch_clear_locked(up, psis);
+    pthread_mutex_unlock(&up->lock);
+}
+
 void ue_up_reactivation_failed(struct ue_up_ctx *up, uint16_t psis)
 {
     if (!up)

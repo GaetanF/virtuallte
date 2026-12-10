@@ -3007,6 +3007,7 @@ static bool engine_start_service_request(struct ue_context *ctx,
         return false;
     ctx->sr_has_ul_data = ul_data_psis != 0;
     ctx->sr_ul_data_psis = ul_data_psis;
+    ctx->sr_from_connected = ctx->mm.sr_from_connected;
     ctx->reg_accept_taken.valid = false;
     return true;
 }
@@ -3468,6 +3469,13 @@ static int engine_real_tick(struct ue_context *ctx, uint64_t now_ms)
         }
     }
 
+    /* One started in 5GMM-CONNECTED and aborted (T3517): the data it was
+     * for is gone, the next data asks again (§5.6.1.7 a). Without this
+     * the latch would bring it back at once, at every T3517. */
+    if (ctx->mm.procedure != UE_MM_PROC_SERVICE_REQUEST &&
+        ctx->sr_has_ul_data && ctx->sr_from_connected && ctx->n1_connected)
+        ue_up_ul_forget(&ctx->up, ctx->sr_ul_data_psis);
+
     /* 5b-ul. Uplink data or signalling waits for the connection, 5GMM-IDLE:
      * the service request that brings it back (§5.6.1.1). */
     engine_start_service_request_for_uplink(ctx, now_ms);
@@ -3477,6 +3485,7 @@ static int engine_real_tick(struct ue_context *ctx, uint64_t now_ms)
      * is over, however it ended (expiry, lower layer failure, a
      * registration that started, the Accept or Reject). */
     if (ctx->mm.procedure != UE_MM_PROC_SERVICE_REQUEST) {
+        ctx->sr_from_connected = false;
         ctx->sr_has_ul_data = false;
         ctx->sr_ul_data_psis = 0;
     }

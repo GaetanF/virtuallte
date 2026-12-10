@@ -4548,6 +4548,35 @@ static void test_sr_t3517_15000(void)
 }
 
 /*
+ * §5.6.1.7 a: a request triggered in 5GMM-CONNECTED is aborted at the
+ * T3517 expiry and the UE stays in 5GMM-CONNECTED: no attempt counted, no
+ * T3525, however many times; one triggered in 5GMM-IDLE counts.
+ */
+static void test_sr_expiry_from_connected_counts_nothing(void)
+{
+    struct ue_mm_ctx mm;
+    uint64_t now = 1000;
+
+    mm_sr_ready(&mm);
+    ue_mm_on_connected(&mm);
+    for (int k = 0; k < 7; k++) {
+        assert(ue_mm_request_service(&mm, UE_SR_DATA, false, now) ==
+               UE_MM_ACT_START_SERVICE_REQUEST);
+        assert(mm.sr_from_connected);
+        ue_mm_on_service_request_sent(&mm, now);
+        assert(ue_nas_timer_running(&mm.timers.t3517));
+        assert(mm_sr_t3517_expires(&mm) == UE_MM_ACT_NONE);
+        assert(mm.sr_attempt_counter == 0);
+        assert(!ue_nas_timer_running(&mm.timers.t3525));
+        assert(mm.procedure == UE_MM_PROC_IDLE &&
+               mm.state == UE_MM_REGISTERED_HOME);
+        assert(!mm.sr_from_connected);
+        now = mm.timers.t3517.expires_ms + 1;
+    }
+    printf("  T3517 on a request from 5GMM-CONNECTED: nothing counted ok\n");
+}
+
+/*
  * §5.6.1.7 a (24501.txt:10416-10427): the UE enters REGISTERED, the
  * attempt counter is incremented, the procedure aborted and its resources
  * released locally. Nothing else: N1 stays as it is (no local release), no
@@ -5409,6 +5438,7 @@ int main(void)
     test_dereg_request_outside_registered();
     test_sr_t3517_15000();
     test_sr_expiry_counts_and_aborts();
+    test_sr_expiry_from_connected_counts_nothing();
     test_sr_fifth_failure_t3525_60000();
     test_sr_paging_not_counted();
     test_sr_blocked_by_t3525_except_paging();

@@ -301,6 +301,10 @@ void ue_up_set_wake(struct ue_up_ctx *up, void (*wake)(void *), void *arg);
  * their data no longer asks for a service request until 5GMM-IDLE. */
 void ue_up_reactivation_failed(struct ue_up_ctx *up, uint16_t psis);
 
+/* The latch holds no data for these sessions any more (a request for it
+ * was aborted); their next data asks again. */
+void ue_up_ul_forget(struct ue_up_ctx *up, uint16_t psis);
+
 /* Some session's user plane is set up (one not released). */
 bool ue_up_user_plane_set_up(const struct ue_up_ctx *up);
 
