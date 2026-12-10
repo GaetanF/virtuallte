@@ -147,6 +147,7 @@ int ue_up_bind_session_ex(struct ue_up_ctx *up,
 /* up->lock held: the latch no longer holds data for these sessions. */
 static void latch_clear_locked(struct ue_up_ctx *up, uint16_t psis)
 {
+    up->ul_failed_psis &= (uint16_t)~psis;
     uint16_t left = (uint16_t)(atomic_load(&up->ul_pending_psis) & ~psis);
 
     atomic_store(&up->ul_pending_psis, left);
@@ -164,6 +165,8 @@ static bool latch_set_locked(struct ue_up_ctx *up, int psi)
     bool rise = !atomic_load(&up->ul_pending);
 
     up->ul_dropped_suspended++;
+    if (up->ul_failed_psis & (1u << psi))
+        return false;
     atomic_fetch_or(&up->ul_pending_psis, (uint16_t)(1u << psi));
     atomic_store(&up->ul_pending, true);
     return rise;
@@ -472,6 +475,9 @@ uint16_t ue_up_ul_pending_psis(const struct ue_up_ctx *up)
     return up ? atomic_load(&up->ul_pending_psis) : 0;
 }
 
+/* Read without up->lock: bind and unbind run on the engine thread only (the
+ * one that calls this), and the other readers are the data paths, which
+ * read under the lock and never write `used`. */
 uint16_t ue_up_session_psis(const struct ue_up_ctx *up)
 {
     uint16_t psis = 0;
@@ -484,11 +490,33 @@ uint16_t ue_up_session_psis(const struct ue_up_ctx *up)
     return psis;
 }
 
+bool ue_up_user_plane_set_up(const struct ue_up_ctx *up)
+{
+    /* Engine thread, the only writer of the sessions (see above). */
+    if (!up)
+        return false;
+    for (int i = 1; i <= 15; i++)
+        if (up->sessions[i].used && !up->sessions[i].released)
+            return true;
+    return false;
+}
+
+void ue_up_reactivation_failed(struct ue_up_ctx *up, uint16_t psis)
+{
+    if (!up)
+        return;
+    pthread_mutex_lock(&up->lock);
+    latch_clear_locked(up, psis);       /* clears the failed bits first */
+    up->ul_failed_psis |= (uint16_t)(psis & 0xFFFE);
+    pthread_mutex_unlock(&up->lock);
+}
+
 void ue_up_suspend_idle(struct ue_up_ctx *up)
 {
     if (!up)
         return;
     pthread_mutex_lock(&up->lock);
+    up->ul_failed_psis = 0;
     for (int i = 1; i <= 15; i++)
         if (up->sessions[i].used)
             up->sessions[i].released = true;

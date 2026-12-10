@@ -102,7 +102,7 @@ static struct ue_mm_env engine_mm_env(const struct ue_context *ctx)
         .n1_connected = ctx->n1_connected,
         .cell_available = ue_ran_transport_is_connected(&ctx->ran),
         .tai_in_list = false,
-        .up_established = ctx->up.state == UE_UP_ACTIVE,
+        .up_established = ue_up_user_plane_set_up(&ctx->up),
     };
 
     return env;
@@ -201,7 +201,13 @@ static bool engine_n1_signalling_held(const struct ue_context *ctx)
  * request or the end of T3540 is what lets it go: the tick asks for the
  * first (engine_start_service_request_for_uplink). One message is held: a
  * second finds the place taken (-EBUSY, counted). psi: the PDU session it
- * belongs to. Returns 0 when sent or held, -1 when it cannot be sent.
+ * belongs to. Returns 0 when sent or held, -1 when it cannot be sent (-EBUSY
+ * included, which the caller sees as a refusal).
+ *
+ * The hold is for what the engine encodes itself (the IMS establishment
+ * request). 5GSM's own requests wait in 5GSM's state (ue_sm_tick), which
+ * re-encodes them when they leave, under the same predicate: one condition,
+ * not two queues for one message.
  */
 static int engine_send_or_hold_nas(struct ue_context *ctx, const uint8_t *nas,
                                    int len, uint8_t psi)
@@ -1007,7 +1013,7 @@ static void engine_drop_session(struct ue_context *ctx,
         engine_drop_ims_session(ctx, why, sm_cause);
     else
         engine_drop_host_session(ctx, why, sm_cause);
-    if (ctx->up.state != UE_UP_ACTIVE)
+    if (!ue_up_user_plane_set_up(&ctx->up))
         ctx->up_active_seen = false;
 }
 
@@ -1680,7 +1686,7 @@ static void engine_process_nas_event(struct ue_context *ctx,
                 !ctx->initial_reg_opts.has_ul_data_status &&
                 !event->has_pending_nssai &&
                 !event->has_ue_radio_cap_id_deletion &&
-                ctx->up.state != UE_UP_ACTIVE &&
+                !ue_up_user_plane_set_up(&ctx->up) &&
                 ctx->mm.state == UE_MM_REGISTERED_HOME)
                 ue_mm_start_t3540_after_accept(&ctx->mm, now_ms);
         }
@@ -2432,24 +2438,31 @@ static void engine_process_nas_event(struct ue_context *ctx,
          * request with no such IE sets none up. The sessions it sets up
          * resume below; the rise of the user plane stops T3525 and T3540
          * (ue_mm_on_user_plane_set_up, from the tick). */
-        uint16_t resumed = 0;
+        uint16_t resumed = 0, failed = 0;
 
-        sa.user_plane_set_up = ctx->up.state == UE_UP_ACTIVE;
-        sa.ul_data_asked = ctx->sr_has_ul_data;
-        if (ctx->sr_has_ul_data)
-            resumed = (uint16_t)(ctx->sr_ul_data_psis &
-                                 ~(event->has_reactivation_result ?
-                                   event->reactivation_result : 0));
-        sa.reactivated = resumed != 0;
+        if (ctx->sr_has_ul_data) {
+            failed = (uint16_t)(ctx->sr_ul_data_psis &
+                                (event->has_reactivation_result ?
+                                 event->reactivation_result : 0));
+            resumed = (uint16_t)(ctx->sr_ul_data_psis & ~failed);
+        }
         LOG_INF(MM, "Service Accept received");
-        (void)ue_mm_on_service_accept_ex(&ctx->mm, &sa, now_ms);
-        ctx->sr_has_ul_data = false;
-        ctx->sr_ul_data_psis = 0;
         if (event->has_pdu_status)
             engine_reconcile_pdu_status(ctx, event->pdu_status,
                                         UE_DROP_PDU_STATUS);
+        /* A session whose user plane the network could not set up is not
+         * asked again on this connection (§5.6.1.4: when to retry is the
+         * UE's); the others are set up. */
+        if (failed)
+            ue_up_reactivation_failed(&ctx->up, failed);
         if (resumed)
             ue_up_resume_psis(&ctx->up, resumed);
+        sa.user_plane_set_up = ue_up_user_plane_set_up(&ctx->up);
+        sa.ul_data_asked = ctx->sr_has_ul_data;
+        sa.reactivated = resumed != 0;
+        (void)ue_mm_on_service_accept_ex(&ctx->mm, &sa, now_ms);
+        ctx->sr_has_ul_data = false;
+        ctx->sr_ul_data_psis = 0;
         break;
     }
 
@@ -2999,6 +3012,39 @@ static bool engine_start_service_request(struct ue_context *ctx,
 }
 
 /*
+ * The SERVICE REQUEST of a request started in 5GMM-CONNECTED (§5.6.1.1 e):
+ * on the connection there is, in an ULInformationTransfer like any NAS
+ * message of it (integrity protected, ciphered once secure exchange is
+ * established), complete: no NAS message container, which §4.4.6 keeps to
+ * the initial message. T3517 starts (§5.6.1.2). One that cannot be built
+ * ends the procedure, counting nothing.
+ */
+static void engine_send_connected_service_request(struct ue_context *ctx,
+                                                  uint64_t now_ms)
+{
+    uint8_t nas[32];
+    uint64_t s_tmsi;
+    int n;
+
+    if (!ue_mm_service_request_unsent(&ctx->mm) || !ctx->n1_connected ||
+        ctx->rrc_state != UE_RRC_CONNECTED)
+        return;
+    n = ue_guti_to_s_tmsi(ctx->guti, ctx->guti_len, &s_tmsi) ?
+        ue_nas_build_service_request(nas, sizeof(nas), NULL, ctx->mm.sr_type,
+                                     s_tmsi, engine_reg_ngksi(ctx),
+                                     ctx->sr_has_ul_data,
+                                     ctx->sr_ul_data_psis, true,
+                                     engine_pdu_session_status(ctx)) : -1;
+    if (n <= 0 || engine_send_nas_uplink(ctx, nas, n, false) < 0) {
+        ue_mm_service_request_abort(&ctx->mm);
+        return;
+    }
+    LOG_INF(NAS, "Service Request sent on the N1 connection (type %d)",
+            (int)ctx->mm.sr_type);
+    ue_mm_on_service_request_sent(&ctx->mm, now_ms);
+}
+
+/*
  * What 5GSM has to send that waits for the N1 connection: a session to
  * establish or release, a request held for a security context, an
  * establishment request whose T3580 is due again (ue_sm_tick holds all of
@@ -3036,17 +3082,27 @@ static void engine_start_service_request_for_uplink(struct ue_context *ctx,
     uint16_t psis;
     bool ims;
     enum ue_mm_sr_refusal why;
+    bool connected;
 
-    if (ctx->rrc_state != UE_RRC_IDLE || ctx->n1_connected ||
-        ctx->mm.state != UE_MM_REGISTERED_HOME || !ctx->nas_sec.active)
+    if (ctx->mm.state != UE_MM_REGISTERED_HOME || !ctx->nas_sec.active)
+        return;
+    connected = ctx->rrc_state == UE_RRC_CONNECTED && ctx->n1_connected;
+    if (!connected && (ctx->rrc_state != UE_RRC_IDLE || ctx->n1_connected))
         return;
     psis = (uint16_t)(ue_up_ul_pending_psis(&ctx->up) &
                       ue_up_session_psis(&ctx->up));
+    /* On the connection already there (§5.6.1.1 e) only user data with no
+     * user plane asks: type data, with no other 5GMM procedure running and
+     * no T3540 (the refusal says it). */
+    if (connected && !psis)
+        return;
     if (!psis && !ctx->nas_hold.len && !engine_sm_wants_n1(ctx, now_ms))
         return;
     ims = ctx->ims_psi >= 1 && ctx->ims_psi <= 15 &&
           (psis & (1u << ctx->ims_psi));
-    why = ue_mm_service_request_refusal(&ctx->mm, false, now_ms);
+    why = ue_mm_service_request_refusal(&ctx->mm,
+                                        psis ? UE_SR_DATA : UE_SR_SIGNALLING,
+                                        false, now_ms);
     if (why == UE_MM_SR_REFUSED_T3525 && ims && !ctx->mm.sr_blocked_t3525) {
         /* IMS registration signalling blocked by T3525: 5GMM records it,
          * once. */
@@ -3415,6 +3471,7 @@ static int engine_real_tick(struct ue_context *ctx, uint64_t now_ms)
     /* 5b-ul. Uplink data or signalling waits for the connection, 5GMM-IDLE:
      * the service request that brings it back (§5.6.1.1). */
     engine_start_service_request_for_uplink(ctx, now_ms);
+    engine_send_connected_service_request(ctx, now_ms);
 
     /* No service request runs: what its Uplink data status IE was to ask
      * is over, however it ended (expiry, lower layer failure, a
@@ -3564,7 +3621,7 @@ static int engine_real_tick(struct ue_context *ctx, uint64_t now_ms)
     /* 6. Tick user plane: process downlink data, state transitions */
     ue_up_tick(&ctx->up, now_ms);
     {
-        bool up_active = ctx->up.state == UE_UP_ACTIVE;
+        bool up_active = ue_up_user_plane_set_up(&ctx->up);
 
         if (up_active && !ctx->up_active_seen)
             ue_mm_on_user_plane_set_up(&ctx->mm);

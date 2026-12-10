@@ -161,6 +161,11 @@ struct ue_up_ctx {
      */
     _Atomic bool ul_pending;
     _Atomic uint16_t ul_pending_psis;
+    /* Sessions whose user-plane re-establishment the network answered with a
+     * failure (§5.6.1.4): their data is dropped without asking again until
+     * the connection ends (the retry is the UE's to time, NOTE 1, NOTE 2).
+     * Under lock. */
+    uint16_t ul_failed_psis;
     void (*wake)(void *);
     void *wake_arg;
 
@@ -290,6 +295,14 @@ void ue_up_resume_psis(struct ue_up_ctx *up, uint16_t psis);
  * lock of the user plane held; it must be safe from any thread.
  */
 void ue_up_set_wake(struct ue_up_ctx *up, void (*wake)(void *), void *arg);
+
+/* The network could not re-establish these sessions' user plane (the PDU
+ * session reactivation result): their part of the latch is cleared and
+ * their data no longer asks for a service request until 5GMM-IDLE. */
+void ue_up_reactivation_failed(struct ue_up_ctx *up, uint16_t psis);
+
+/* Some session's user plane is set up (one not released). */
+bool ue_up_user_plane_set_up(const struct ue_up_ctx *up);
 
 /* The latch, and the PDU sessions it holds data for (engine tick). */
 bool ue_up_ul_pending(const struct ue_up_ctx *up);

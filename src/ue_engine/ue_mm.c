@@ -46,6 +46,7 @@ static void mm_sr_abort(struct ue_mm_ctx *mm)
     mm->sr_unsent = false;
     mm->sr_paging = false;
     mm->sr_ims = false;
+    mm->sr_from_connected = false;
     mm->answer_discarded = false;
 }
 
@@ -858,6 +859,7 @@ void ue_mm_init(struct ue_mm_ctx *mm, bool radio_on, bool sim_present)
     mm->sr_attempt_counter = 0;
     mm->sr_type = UE_SR_SIGNALLING;
     mm->sr_paging = mm->sr_ims = mm->sr_unsent = false;
+    mm->sr_from_connected = false;
     mm->sr_blocked_t3525 = false;
     memset(&mm->timers, 0, sizeof(mm->timers));
     mm->timers.t3502_value_ms = UE_MM_T3502_DEFAULT_MS;
@@ -2183,12 +2185,16 @@ unsigned ue_mm_request_service(struct ue_mm_ctx *mm, enum ue_sr_type t,
 }
 
 enum ue_mm_sr_refusal ue_mm_service_request_refusal(const struct ue_mm_ctx *mm,
+                                                    enum ue_sr_type t,
                                                     bool paging,
                                                     uint64_t now_ms)
 {
     if (mm->state != UE_MM_REGISTERED_HOME ||
-        mm->substate != UE_MM_SUB_NORMAL_SERVICE || mm->n1_connected ||
+        mm->substate != UE_MM_SUB_NORMAL_SERVICE ||
         mm->procedure != UE_MM_PROC_IDLE || mm->register_requested)
+        return UE_MM_SR_REFUSED_STATE;
+    if (mm->n1_connected &&
+        (t != UE_SR_DATA || paging || ue_nas_timer_running(&mm->timers.t3540)))
         return UE_MM_SR_REFUSED_STATE;
     if (!paging && ue_nas_timer_running(&mm->timers.t3346))
         return UE_MM_SR_REFUSED_T3346;
@@ -2209,7 +2215,7 @@ unsigned ue_mm_request_service_ex(struct ue_mm_ctx *mm, enum ue_sr_type t,
 {
     if (!mm)
         return UE_MM_ACT_NONE;
-    switch (ue_mm_service_request_refusal(mm, paging, now_ms)) {
+    switch (ue_mm_service_request_refusal(mm, t, paging, now_ms)) {
     case UE_MM_SR_REFUSED_STATE:
         LOG_DBG(MM, "service request refused: state=%d substate=%d "
                 "n1=%d procedure=%d registration_wanted=%d", (int)mm->state,
@@ -2234,6 +2240,7 @@ unsigned ue_mm_request_service_ex(struct ue_mm_ctx *mm, enum ue_sr_type t,
     mm->sr_paging = paging;
     mm->sr_ims = ims;
     mm->sr_unsent = true;
+    mm->sr_from_connected = mm->n1_connected;
     LOG_INF(MM, "service request started: type=%d%s%s", (int)t,
             paging ? ", paging" : "", ims ? ", IMS registration" : "");
     return UE_MM_ACT_START_SERVICE_REQUEST;
@@ -2279,6 +2286,7 @@ unsigned ue_mm_on_service_accept_ex(struct ue_mm_ctx *mm,
                                     uint64_t now_ms)
 {
     enum ue_sr_type t = mm->sr_type;
+    bool from_connected = mm->sr_from_connected;
 
     if (!ue_mm_service_request_awaited(mm)) {
         LOG_DBG(MM, "Service Accept with no service request waiting for "
@@ -2293,7 +2301,8 @@ unsigned ue_mm_on_service_accept_ex(struct ue_mm_ctx *mm,
      * was not "signalling", no user plane is to be re-established, the
      * request left from 5GMM-IDLE (always, here) and no user plane is up.
      * Case i needs the UE request type IE, which this UE never sends. */
-    if (a && t != UE_SR_SIGNALLING && !a->user_plane_set_up &&
+    if (a && !from_connected && t != UE_SR_SIGNALLING &&
+        !a->user_plane_set_up &&
         !(a->ul_data_asked && a->reactivated))
         ue_mm_start_t3540_after_accept(mm, now_ms);
     return UE_MM_ACT_NONE;

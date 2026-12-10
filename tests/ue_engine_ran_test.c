@@ -984,6 +984,9 @@ static void test_replayed_dl_ignored(void)
     printf("  replayed downlink ignored ok\n");
 }
 
+static void send_protected_settle(struct engine_rig *r, struct rig_sec *s,
+                                  const uint8_t *plain, size_t len);
+
 static bool overflow_second_setup(struct engine_rig *r)
 {
     return r->setup_requests >= 2;
@@ -1074,6 +1077,20 @@ static void test_overflow_session_request_not_sent(void)
     assert(r.ul_nas == before);
     assert(r.e.ctx.mm.procedure == UE_MM_PROC_SERVICE_REQUEST);
     assert(rig_settle(&r));
+    /* Answered, the held request leaves protected: UL NAS TRANSPORT (§8.2.10:
+     * 7e 00 67, payload container type 1, N1 SM information, §9.11.3.40). */
+    {
+        uint8_t acc[16], plain[256];
+        int an = nb_service_accept(acc, sizeof(acc), false, 0), n;
+
+        assert(an > 0);
+        send_protected_settle(&r, &s, acc, (size_t)an);
+        assert(rig_wait_ul(&r, before, 3000));
+        n = rig_unprotect_ul(&r, &s, plain, sizeof(plain));
+        assert(r.last_ul_nas[1] != 0x00);
+        assert(n >= 4 && plain[0] == 0x7e && plain[2] == 0x67 &&
+               (plain[3] & 0x0f) == 0x01);
+    }
 
     (void)ue_engine_set_radio(&r.e, false);
     rig_deinit(&r);
@@ -9503,6 +9520,143 @@ static void test_nas_hold_second_message_refused(void)
 }
 
 /*
+ * §5.6.1.1 e: the UE in 5GMM-CONNECTED with user data pending for a PDU
+ * session with no user-plane resources sends a SERVICE REQUEST, type data,
+ * on the connection it has: an uplink NAS message (no RRC setup, no NAS
+ * message container), the Uplink data status IE naming the session. Here the
+ * connection was brought by a service request of type signalling, which sets
+ * no user plane up.
+ */
+static void test_ul_data_in_connected_mode_sends_sr(void)
+{
+    static struct engine_rig r;
+    uint8_t plain[256], psi;
+    struct rig_sec s;
+    int before, n, req0;
+
+    psi = sr_idle_ue(&r, &s);
+    sr_start(&r, UE_SR_SIGNALLING, false, false, 0);
+    sr_accept(&r, &s, psi);
+    assert(r.e.ctx.mm.procedure == UE_MM_PROC_IDLE && r.e.ctx.n1_connected);
+    assert(r.e.ctx.up.state == UE_UP_SUSPENDED);     /* no user plane yet */
+    req0 = r.setup_requests;
+    before = r.ul_nas;
+    assert(host_ul_packet(&r) < 0);
+    (void)rig_settle(&r);
+    assert(rig_wait_ul(&r, before, 3000));
+    assert(r.setup_requests == req0);                /* the same connection */
+    n = rig_unprotect_ul(&r, &s, plain, sizeof(plain));
+    /* 7e 00 4c, service type "data" and the ngKSI, 5G-S-TMSI LV-E, IE 40. */
+    assert(n > 16 && plain[0] == 0x7e && plain[1] == 0x00 &&
+           plain[2] == 0x4c && (plain[3] >> 4) == 1);
+    assert(plain[13] == 0x40 && plain[14] == 2 &&
+           plain[15] == (uint8_t)(1u << psi) && plain[16] == 0);
+    assert(r.e.ctx.mm.procedure == UE_MM_PROC_SERVICE_REQUEST);
+    assert(ue_nas_timer_running(&r.e.ctx.mm.timers.t3517));
+    sr_accept(&r, &s, psi);
+    assert(r.e.ctx.up.state == UE_UP_ACTIVE && !ue_up_ul_pending(&r.e.ctx.up));
+    assert(!ue_nas_timer_running(&r.e.ctx.mm.timers.t3540));   /* §5.3.1.3 f 4 */
+    assert(host_ul_packet(&r) == 0);
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  UL data in 5GMM-CONNECTED with no user plane: service request "
+           "on the connection ok\n");
+}
+
+/* The same after a registration update from 5GMM-IDLE, which sets no user
+ * plane up: the data sent while idle was held by the latch, so the update
+ * says "follow-on request pending" (no T3540) and, once accepted, the
+ * service request follows on its connection. */
+static void test_ul_data_after_update_from_idle_sends_sr(void)
+{
+    static struct engine_rig r;
+    uint8_t plain[256], b[64];
+    struct nb_accept a;
+    struct rig_sec s;
+    int before, n, req0;
+    uint8_t psi;
+
+    psi = sr_idle_ue(&r, &s);
+    req0 = r.setup_requests;
+    assert(host_ul_packet(&r) < 0);
+    assert(ue_engine_request_mobility_update(&r.e) == 0);
+    setups_wanted = r.setup_completes + 1;
+    assert(rig_pump(&r, 5000, setups_reached));
+    assert(r.setup_requests == req0 + 1);
+    before = r.ul_nas;
+    memset(&a, 0, sizeof(a));
+    n = nb_registration_accept(b, sizeof(b), &a);
+    assert(n > 0);
+    send_protected_settle(&r, &s, b, (size_t)n);
+    assert(!ue_nas_timer_running(&r.e.ctx.mm.timers.t3540));
+    (void)rig_pump(&r, 3000, NULL);
+    assert(r.setup_requests == req0 + 1);
+    assert(r.ul_nas >= before + 1);
+    n = rig_unprotect_ul(&r, &s, plain, sizeof(plain));
+    assert(n > 16 && plain[2] == 0x4c && (plain[3] >> 4) == 1);
+    assert(plain[13] == 0x40 && plain[15] == (uint8_t)(1u << psi));
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  UL data pending at a registration update from idle: service "
+           "request on its connection ok\n");
+}
+
+/*
+ * §5.6.1.4: a PSI the PDU session reactivation result reports as not set up
+ * stays released; the UE does not ask for it again on this connection, nor
+ * on the next without new data: the latch bit is cleared, the data sent
+ * meanwhile is dropped without a request. New data once idle again asks.
+ */
+static void test_reactivation_failure_does_not_loop(void)
+{
+    static struct engine_rig r;
+    static struct wake_count w;
+    struct rig_sec s;
+    uint8_t acc[16], psi;
+    int an, req0;
+
+    psi = sr_idle_ue(&r, &s);
+    w.r = &r;
+    ue_up_set_wake(&r.e.ctx.up, wake_count_cb, &w);
+    assert(host_ul_packet(&r) < 0);
+    setups_wanted = r.setup_completes + 1;
+    (void)rig_settle(&r);
+    assert(rig_pump(&r, 5000, setups_reached));
+    an = nb_service_accept_ra(acc, sizeof(acc), true, (uint16_t)(1u << psi),
+                              (uint16_t)(1u << psi));
+    assert(an > 0);
+    send_protected_settle(&r, &s, acc, (size_t)an);
+    assert(r.e.ctx.up.state == UE_UP_SUSPENDED);
+    assert(!ue_up_ul_pending(&r.e.ctx.up));
+    assert(r.e.ctx.mm.procedure == UE_MM_PROC_IDLE);
+    /* More data on the connection: dropped, no request, no wake-up. */
+    req0 = r.setup_requests;
+    for (int i = 0; i < 5; i++)
+        assert(host_ul_packet(&r) < 0);
+    assert(atomic_load(&w.n) == 1 && !ue_up_ul_pending(&r.e.ctx.up));
+    (void)rig_pump(&r, 300, NULL);
+    assert(r.e.ctx.mm.procedure == UE_MM_PROC_IDLE &&
+           r.e.ctx.up.state == UE_UP_SUSPENDED);
+    /* The connection ends: nothing asks for the next one. */
+    rig_send_rrc_release(&r);
+    assert(rig_pump(&r, 3000, rrc_idle));
+    (void)rig_pump(&r, 500, NULL);
+    assert(r.setup_requests == req0 && r.e.ctx.rrc_state == UE_RRC_IDLE);
+    /* New data does. */
+    setups_wanted = r.setup_completes + 1;
+    assert(host_ul_packet(&r) < 0);
+    assert(atomic_load(&w.n) == 2);
+    (void)rig_settle(&r);
+    assert(rig_pump(&r, 5000, setups_reached));
+    assert(r.setup_requests == req0 + 1);
+    ue_up_set_wake(&r.e.ctx.up, NULL, NULL);
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  a PSI whose user plane failed is not asked for again without "
+           "new data ok\n");
+}
+
+/*
  * The retransmission the AMF makes of a Registration Accept ends with the
  * registration procedure: a service request that starts forgets it
  * (reg_accept_taken), and only a request that started does.
@@ -10151,6 +10305,9 @@ int main(void)
     test_held_nas_waits_for_t3346_expiry();
     test_ims_data_in_idle_resumes_its_session_only();
     test_nas_hold_second_message_refused();
+    test_ul_data_in_connected_mode_sends_sr();
+    test_ul_data_after_update_from_idle_sends_sr();
+    test_reactivation_failure_does_not_loop();
     test_sr_start_invalidates_accept_taken();
     test_sr_reject28_registers_after_release();
     test_sr_reject9_and_10_register_again();

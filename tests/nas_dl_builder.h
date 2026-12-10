@@ -216,6 +216,27 @@ static inline int nb_service_accept(uint8_t *b, size_t cap, bool has_pdu_status,
     return (int)p;
 }
 
+/* SERVICE ACCEPT with the PDU session reactivation result (IEI 26, TLV,
+ * §9.11.3.42: PSI n is bit n of octets 3-4, 1 = the user-plane resources
+ * requested in the Uplink data status IE could not be established). */
+static inline int nb_service_accept_ra(uint8_t *b, size_t cap,
+                                       bool has_pdu_status,
+                                       uint16_t pdu_status, uint16_t failed)
+{
+    size_t p;
+
+    if (3 + (has_pdu_status ? 4u : 0u) + 4 > cap)
+        return -1;
+    p = nb__mm_header(b, NB_MT_SERVICE_ACCEPT);
+    if (has_pdu_status)
+        p += nb__pdu_status(b + p, pdu_status);
+    b[p++] = 0x26;
+    b[p++] = 2;
+    b[p++] = (uint8_t)(failed & 0xFE);
+    b[p++] = (uint8_t)(failed >> 8);
+    return (int)p;
+}
+
 /* SERVICE REJECT, table 8.2.18.1.1: 5GMM cause V, then T3346 value 5F (TLV,
  * GPRS timer 2). */
 static inline int nb_service_reject(uint8_t *b, size_t cap, uint8_t cause,

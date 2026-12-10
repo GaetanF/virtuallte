@@ -231,6 +231,9 @@ struct ue_mm_ctx {
     uint8_t sr_attempt_counter;
     enum ue_sr_type sr_type;
     bool sr_paging, sr_ims, sr_unsent;
+    /* The request started in 5GMM-CONNECTED (§5.6.1.1 e): not "initiated in
+     * 5GMM-IDLE", so the Accept starts no T3540 (§5.3.1.3 f 4). */
+    bool sr_from_connected;
     /* A service request for IMS registration signalling was not made, or
      * failed into, T3525 (§5.6.1.7 a): the upper layers are told, until
      * T3525 ends. */
@@ -455,7 +458,11 @@ enum ue_mm_sr_refusal {
     UE_MM_SR_REFUSED_T3346,
     UE_MM_SR_REFUSED_T3525,
 };
+/* In 5GMM-CONNECTED only a request of type data, for user data pending with
+ * no user-plane resources (§5.6.1.1 e), starts, and not while T3540 runs
+ * (§5.3.1.3: no NAS signalling before its stop or expiry). */
 enum ue_mm_sr_refusal ue_mm_service_request_refusal(const struct ue_mm_ctx *mm,
+                                                    enum ue_sr_type t,
                                                     bool paging,
                                                     uint64_t now_ms);
 unsigned ue_mm_request_service(struct ue_mm_ctx *mm, enum ue_sr_type t,

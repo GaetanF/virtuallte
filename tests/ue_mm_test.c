@@ -4775,7 +4775,18 @@ static void test_sr_refused_cases(void)
 
     mm_sr_ready(&mm);
     ue_mm_on_connected(&mm);
+    /* In 5GMM-CONNECTED only a request for user data with no user plane
+     * starts (§5.6.1.1 e), and not while T3540 runs (§5.3.1.3). */
+    assert(ue_mm_request_service(&mm, UE_SR_SIGNALLING, false, 1000) == 0);
+    assert(ue_mm_request_service(&mm, UE_SR_MT_SERVICES, true, 1000) == 0);
+    ue_mm_start_t3540_after_accept(&mm, 1000);
     assert(ue_mm_request_service(&mm, UE_SR_DATA, false, 1000) == 0);
+    ue_nas_timer_stop(&mm.timers.t3540);
+    mm.t3540_after_accept = false;
+    assert(ue_mm_request_service(&mm, UE_SR_DATA, false, 1000) ==
+           UE_MM_ACT_START_SERVICE_REQUEST);
+    assert(mm.sr_from_connected);
+    ue_mm_service_request_abort(&mm);
     ue_mm_on_idle(&mm, 1000);
     assert(ue_mm_request_service(&mm, UE_SR_DATA, false, 1000) ==
            UE_MM_ACT_START_SERVICE_REQUEST);
