@@ -11895,17 +11895,48 @@ static void test_recover_sr_refused_by_t3346_runs_at_its_expiry(void)
  * while a service request is in progress aborts it (§5.6.1.7 d) for the
  * one mobility update; the latched data goes with it afterwards.
  */
+/* The uplink NAS of the DCCH from index `from` on, by type, read in order:
+ * Registration Requests (and the type of the last), Service Requests,
+ * others. */
+struct ul_counts {
+    int reg, sr, other;
+    int last_reg_type;
+};
+
+static struct ul_counts ul_window(struct engine_rig *r, struct rig_sec *s,
+                                  int from)
+{
+    struct ul_counts c = { 0, 0, 0, -1 };
+    uint8_t plain[256];
+    int i, n;
+
+    assert(r->ul_nas <= UL_NAS_HIST);
+    for (i = from; i < r->ul_nas; i++) {
+        n = rig_unprotect_ul_pdu(s, r->ul_nas_hist[i], r->ul_nas_hist_len[i],
+                                 plain, sizeof(plain));
+        assert(n > 3);
+        if (plain[2] == 0x41) {
+            c.reg++;
+            c.last_reg_type = plain[3] & 7;
+        } else if (plain[2] == 0x4c) {
+            c.sr++;
+        } else {
+            c.other++;
+        }
+    }
+    return c;
+}
+
 static void test_trigger_a_during_sr_one_procedure(void)
 {
     static struct engine_rig r;
     struct rig_sec s;
-    uint8_t plain[256];
-    int before, n, regs;
+    struct ul_counts c;
+    int before;
 
     (void)sr_idle_ue(&r, &s);
     sib1_send(&r, 1);
     sr_start(&r, UE_SR_DATA, false, false, 0);
-    regs = r.reg_requests;
     before = r.ul_nas;
     sib1_send(&r, 2);
     assert(rig_wait_ul(&r, before, 3000));
@@ -11913,13 +11944,12 @@ static void test_trigger_a_during_sr_one_procedure(void)
     assert(!ue_mm_service_request_awaited(&r.e.ctx.mm) &&
            !ue_nas_timer_running(&r.e.ctx.mm.timers.t3517));
     assert(ue_nas_timer_running(&r.e.ctx.mm.timers.t3510));
-    n = rig_unprotect_ul(&r, &s, plain, sizeof(plain));
-    assert(n > 3 && plain[2] == 0x41 && (plain[3] & 7) == 2);
     assert(r.e.ctx.mm.pending_reg_trigger == UE_MM_REG_TRIGGER_MOBILITY_CHANGE);
-    /* The same SIB1 again changes nothing: one Registration Request. */
+    /* The same SIB1 again and a long wait: still the one message. */
     sib1_send(&r, 2);
-    (void)rig_settle(&r);
-    assert(r.reg_requests <= regs + 1 && r.ul_nas == before + 1);
+    (void)rig_run_until(&r, 8000, 100, NULL);
+    c = ul_window(&r, &s, before);
+    assert(c.reg == 1 && c.last_reg_type == 2 && c.sr == 0 && c.other == 0);
     (void)ue_engine_set_radio(&r.e, false);
     rig_deinit(&r);
     printf("  SIB1 of another area during a service request: it ends, one "
@@ -11933,7 +11963,9 @@ static void test_trigger_a_during_update_f_one_procedure(void)
 {
     static struct engine_rig r;
     struct rig_sec s;
+    struct ul_counts c;
     uint32_t attempt;
+    int before, regs;
 
     (void)back_connected_ue(&r, &s);
     sib1_send(&r, 1);
@@ -11946,6 +11978,8 @@ static void test_trigger_a_during_update_f_one_procedure(void)
     assert(r.e.ctx.mm.procedure == UE_MM_PROC_REGISTRATION);
     assert(r.e.ctx.mm.pending_reg_trigger == UE_MM_REG_TRIGGER_LL_FAILURE);
     attempt = r.e.ctx.mm.registration_attempt_id;
+    before = r.ul_nas;
+    regs = r.reg_requests;
     sib1_send(&r, 2);
     assert(r.e.ctx.mm.procedure == UE_MM_PROC_REGISTRATION);
     assert(r.e.ctx.mm.pending_reg_trigger == UE_MM_REG_TRIGGER_MOBILITY_CHANGE);
@@ -11953,6 +11987,13 @@ static void test_trigger_a_during_update_f_one_procedure(void)
     assert(r.e.ctx.mm.attempt_counter == 0);
     sib1_send(&r, 2);                         /* the repetition: nothing */
     assert(r.e.ctx.mm.registration_attempt_id == attempt + 1);
+    (void)rig_run_until(&r, 8000, 100, NULL);
+    /* The re-initiated update: one Registration Request (mobility) on the
+     * connection, no second one, no service request; the RRCSetupComplete
+     * of update f stays the only one. */
+    c = ul_window(&r, &s, before);
+    assert(r.reg_requests == regs);
+    assert(c.reg == 1 && c.last_reg_type == 2 && c.sr == 0 && c.other == 0);
     (void)ue_engine_set_radio(&r.e, false);
     rig_deinit(&r);
     printf("  SIB1 of another area during update f: one procedure, "
@@ -12016,18 +12057,10 @@ static void test_owed_periodic_after_sr_rejected(void)
     before = r.ul_nas;
     sr_reject(&r, &s, 22, 0);                  /* congestion, no T3346 value */
     (void)rig_settle(&r);
-    printf("  rejected #22: proc=%d t3346=%d pending=%d t3540=%d\n",
-           (int)r.e.ctx.mm.procedure,
-           (int)ue_nas_timer_running(&r.e.ctx.mm.timers.t3346),
-           (int)r.e.ctx.mm.t3512_pending,
-           (int)ue_nas_timer_running(&r.e.ctx.mm.timers.t3540));
     assert(!r.e.ctx.mm.t3512_pending);
     (void)rig_run_until(&r, 20000, 100, NULL);
     assert(rig_wait_ul(&r, before, 3000));
     n = rig_unprotect_ul(&r, &s, plain, sizeof(plain));
-    printf("  after the reject: %d UL NAS, last type 0x%02x reg type %u\n",
-           r.ul_nas - before, n > 2 ? plain[2] : 0u,
-           n > 3 ? (unsigned)(plain[3] & 7) : 0u);
     assert(n > 3 && plain[2] == 0x41 && (plain[3] & 7) == 3);
     assert(r.ul_nas == before + 1);       /* once */
     (void)ue_engine_set_radio(&r.e, false);
@@ -12080,6 +12113,67 @@ static void test_ul_data_after_update_f_sends_sr(void)
     rig_deinit(&r);
     printf("  UL data after update f: waits for T3540, then a service "
            "request on a new connection ok\n");
+}
+
+/* Radio off erases the lists and, with them, the area's refusal: radio on
+ * in the area it was forbidden in registers. */
+static void test_radio_off_on_in_a_forbidden_ta_registers(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+
+    (void)back_connected_ue(&r, &s);
+    sib1_send(&r, 1);
+    ta_reject_update(&r, &s, 12);
+    assert(r.e.ctx.forbidden.n_regional == 1);
+    assert(ue_engine_set_radio(&r.e, false) == 0);
+    assert(!r.e.ctx.mm.ta_forbidden);
+    rig_send_rrc_release(&r);
+    setups_wanted = r.setup_completes + 1;
+    assert(ue_engine_set_radio(&r.e, true) == 0);
+    assert(rig_pump(&r, 8000, setups_reached));
+    assert(r.e.ctx.mm.procedure == UE_MM_PROC_REGISTRATION ||
+           r.e.ctx.mm.state == UE_MM_REGISTERED_HOME);
+    assert(!r.e.ctx.mm.ta_forbidden);
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  radio off then on in a previously forbidden TA: it registers "
+           "ok\n");
+}
+
+/* T3512 runs out inside a forbidden area: the refused periodic update
+ * stays owed and goes out once when the area is left. */
+static void test_t3512_in_forbidden_ta_goes_out_once_on_leaving(void)
+{
+    static const uint8_t plmn[3] = {0x02, 0xF8, 0x10};
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint64_t t3512;
+    int setups, regs;
+
+    (void)sr_idle_ue(&r, &s);
+    ue_forbidden_add_ta(&r.e.ctx.forbidden, true, plmn, 5, false, rig_now(&r),
+                        0);
+    sib1_send(&r, 5);
+    assert(r.e.ctx.mm.ta_forbidden);
+    t3512 = r.e.ctx.mm.timers.t3512.expires_ms;
+    (void)rig_run_until(&r, t3512 + 1000 - rig_now(&r), 1000, NULL);
+    setups = r.setup_completes;
+    regs = r.reg_requests;
+    assert(r.e.ctx.mm.t3512_pending && r.e.ctx.mm.procedure == UE_MM_PROC_IDLE);
+    /* A SIB1 of a TAC in the registration area: the area is left. */
+    setups_wanted = setups + 1;
+    sib1_send(&r, 1);
+    assert(rig_pump(&r, 8000, setups_reached));
+    assert(r.e.ctx.mm.pending_reg_trigger == UE_MM_REG_TRIGGER_PERIODIC_UPDATE ||
+           r.e.ctx.mm.procedure == UE_MM_PROC_REGISTRATION);
+    (void)rig_run_until(&r, 10000, 100, NULL);
+    assert(r.setup_completes == setups + 1 && r.reg_requests == regs + 1);
+    assert(!r.e.ctx.mm.t3512_pending);
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  T3512 in a forbidden TA: the periodic update goes out once "
+           "when the area is left ok\n");
 }
 
 int main(void)
@@ -12228,6 +12322,8 @@ int main(void)
     test_owed_periodic_after_sr_aborted();
     test_owed_periodic_after_sr_rejected();
     test_ul_data_after_update_f_sends_sr();
+    test_radio_off_on_in_a_forbidden_ta_registers();
+    test_t3512_in_forbidden_ta_goes_out_once_on_leaving();
     test_back_after_t3512_expired_runs_periodic();
     test_back_sr_first_keeps_the_periodic_update_owed();
     test_rlf_with_t3582_running_sr();

@@ -279,6 +279,10 @@ unsigned ue_mm_set_ta_forbidden(struct ue_mm_ctx *mm, bool forbidden);
 /* The request is taken (started, recorded for a timer, or answered by the
  * procedure that runs): true; refused outright (forbidden PLMN or tracking
  * area, USIM invalid, host de-registered): false, nothing changed. */
+/* The periodic update T3512 left owed starts when 5GMM is idle in
+ * REGISTERED.NORMAL-SERVICE and nothing bars a registration; called by the
+ * tick and by whoever ends a refusal. */
+unsigned ue_mm_start_owed_periodic_update(struct ue_mm_ctx *mm);
 bool ue_mm_request_register(struct ue_mm_ctx *mm);
 bool ue_mm_request_mobility_update(struct ue_mm_ctx *mm);
 bool ue_mm_request_periodic_update(struct ue_mm_ctx *mm);

@@ -3178,6 +3178,38 @@ static void test_forbidden_ta_refuses_and_its_end_proceeds(void)
     assert(mm.substate == UE_MM_SUB_NORMAL_SERVICE);
     assert(ue_mm_service_request_refusal(&mm, UE_SR_DATA, false, 0) !=
            UE_MM_SR_REFUSED_FORBIDDEN);
+    /* Paging is answered in NORMAL-SERVICE whatever the area (§5.2.3.2.1
+     * c); the refusal is for the requests the UE makes itself. */
+    assert(ue_mm_set_ta_forbidden(&mm, true) == UE_MM_ACT_NONE);
+    assert(ue_mm_service_request_refusal(&mm, UE_SR_SIGNALLING, true, 0) !=
+           UE_MM_SR_REFUSED_FORBIDDEN);
+    assert(ue_mm_service_request_refusal(&mm, UE_SR_SIGNALLING, false, 0) ==
+           UE_MM_SR_REFUSED_FORBIDDEN);
+    assert(ue_mm_request_service(&mm, UE_SR_SIGNALLING, true, 0) ==
+           UE_MM_ACT_START_SERVICE_REQUEST);
+    (void)ue_mm_set_ta_forbidden(&mm, false);
+
+    /* A refused update does not stop the T3540 supervising N1. */
+    mm_registered_with(&mm, NULL);
+    ue_mm_start_t3540_after_accept(&mm, 100);
+    (void)ue_mm_set_ta_forbidden(&mm, true);
+    assert(ue_nas_timer_running(&mm.timers.t3540));
+    assert(!ue_mm_on_tai_changed(&mm));
+    assert(ue_nas_timer_running(&mm.timers.t3540));
+
+    /* A periodic update refused stays owed, and starts when the area is
+     * left (§5.3.7). */
+    mm_registered_idle_procedure(&mm);
+    mm.procedure = UE_MM_PROC_IDLE;
+    mm.substate = UE_MM_SUB_NORMAL_SERVICE;
+    (void)ue_mm_set_ta_forbidden(&mm, true);
+    mm.t3512_pending = true;
+    assert(ue_mm_tick(&mm, 1000, NULL) == UE_MM_ACT_NONE);
+    assert(mm.t3512_pending && mm.procedure == UE_MM_PROC_IDLE);
+    (void)ue_mm_set_ta_forbidden(&mm, false);
+    assert(ue_mm_start_owed_periodic_update(&mm) &
+           UE_MM_ACT_START_REGISTRATION);
+    assert(!mm.t3512_pending && mm.procedure == UE_MM_PROC_REGISTRATION);
     printf("  forbidden tracking area refuses every registration and "
            "service request; its end proceeds ok\n");
 }

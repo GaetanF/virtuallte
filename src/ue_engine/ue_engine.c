@@ -918,8 +918,12 @@ static void engine_sync_forbidden_ta(struct ue_context *ctx, uint64_t now_ms)
         ctx->tai_checked_valid = false;   /* the area is looked at again */
     ctx->changed_flags |= UE_ENGINE_CHANGED_MM;
     engine_apply_mm_actions(ctx, actions, now_ms);
-    if (!forbidden)
+    if (!forbidden) {
         (void)engine_check_tai(ctx, now_ms);
+        /* The periodic update the area refused is still owed. */
+        engine_apply_mm_actions(ctx, ue_mm_start_owed_periodic_update(&ctx->mm),
+                                now_ms);
+    }
 }
 
 /*
@@ -3418,15 +3422,19 @@ static void engine_start_service_request_for_uplink(struct ue_context *ctx,
     }
     recover = recover || ctx->sr_recover_pending;
     connected = ctx->rrc_state == UE_RRC_CONNECTED && ctx->n1_connected;
-    if (!connected && (ctx->rrc_state != UE_RRC_IDLE || ctx->n1_connected))
+    if (!connected && (ctx->rrc_state != UE_RRC_IDLE || ctx->n1_connected)) {
+        ctx->sr_recover_pending = false;   /* a connection is being made */
         return;
+    }
     psis = (uint16_t)(ue_up_ul_pending_psis(&ctx->up) &
                       ue_up_session_psis(&ctx->up));
     /* On the connection already there (§5.6.1.1 e) only user data with no
      * user plane asks: type data, with no other 5GMM procedure running and
      * no T3540 (the refusal says it). */
-    if (connected && !psis)
+    if (connected && !psis) {
+        ctx->sr_recover_pending = false;   /* connected: nothing to recover */
         return;
+    }
     if (!recover && !psis && !ctx->nas_hold.len &&
         !engine_sm_wants_n1(ctx, now_ms))
         return;

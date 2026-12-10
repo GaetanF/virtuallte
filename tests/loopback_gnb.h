@@ -370,6 +370,11 @@ struct engine_rig {
     int setup_requests, setup_completes, reg_requests, ul_nas;
     unsigned auth_runs;             /* 5G-AKA runs the core has made */
     uint8_t last_ul_nas[128];
+    /* Every uplink NAS of the DCCH (not the one in an RRCSetupComplete), in
+     * order, the first UL_NAS_HIST ones: for a count by message type. */
+#define UL_NAS_HIST 32
+    uint8_t ul_nas_hist[UL_NAS_HIST][128];
+    int ul_nas_hist_len[UL_NAS_HIST];
     int last_ul_nas_len;
     uint8_t last_setup_nas[128];    /* NAS of the last RRCSetupComplete */
     int last_setup_nas_len;
@@ -739,10 +744,16 @@ static inline bool rig_serve(struct engine_rig *r, int timeout_ms)
             if (r->on_setup_complete && !r->core_silent)
                 r->on_setup_complete(r);
         } else {
-            r->ul_nas++;
             r->last_ul_nas_len = loopback_gnb_extract_ul_nas(
                 msg.u.pdu_tx.pdu, msg.u.pdu_tx.pdu_len, r->last_ul_nas,
                 sizeof(r->last_ul_nas));
+            if (r->ul_nas < UL_NAS_HIST) {
+                r->ul_nas_hist_len[r->ul_nas] = r->last_ul_nas_len;
+                if (r->last_ul_nas_len > 0)
+                    memcpy(r->ul_nas_hist[r->ul_nas], r->last_ul_nas,
+                           (size_t)r->last_ul_nas_len);
+            }
+            r->ul_nas++;
         }
     }
     return true;

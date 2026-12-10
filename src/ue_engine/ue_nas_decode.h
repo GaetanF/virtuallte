@@ -318,6 +318,8 @@ struct ue_nas_tai {
     uint32_t tac;
 };
 #define UE_NAS_TAI_MAX 16
+_Static_assert(1 + 6 * UE_NAS_TAI_MAX <= NAS_TAI_LIST_MAX,
+               "a rewritten TAI list fits the stored one");
 
 /*
  * The TAIs of a list of §9.11.3.9, in order, at most UE_NAS_TAI_MAX (the
@@ -328,10 +330,12 @@ unsigned ue_nas_tai_list_expand(const uint8_t *list, size_t len,
                                 struct ue_nas_tai out[UE_NAS_TAI_MAX]);
 
 /*
- * Takes the TAI out of the list, in place (the list is rewritten as one
- * partial list of full TAIs; it never grows). Returns the new length, 0 when
- * no TAI is left; the list is untouched, and its length returned, when the
- * TAI is not in it.
+ * Takes the TAI out of the list, in place. The list is rewritten as one
+ * partial list of full TAIs, which can be longer than a compact one it
+ * replaces (16 TACs of one PLMN: 1 + 3 + 48 octets become 1 + 96); it fits
+ * NAS_TAI_LIST_MAX since at most UE_NAS_TAI_MAX TAIs are read. Returns the
+ * new length, 0 when no TAI is left; the list is untouched, and its length
+ * returned, when the TAI is not in it.
  */
 size_t ue_nas_tai_list_remove(uint8_t *list, size_t len,
                               const uint8_t plmn[3], uint32_t tac);

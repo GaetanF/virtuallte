@@ -958,6 +958,11 @@ void ue_mm_on_radio(struct ue_mm_ctx *mm, bool on)
         mm->registration_held_by_t3540 = false;
         /* Switched off: the USIM is valid again (§5.5.1.2.5 #3). */
         mm->usim_invalid_5gs = false;
+        /* The lists went with the switch-off (§5.3.13): the area is no
+         * longer forbidden. */
+        mm->ta_forbidden = false;
+        if (!mm->plmn_forbidden)
+            mm->forbidden_refusal_noted = false;
         ue_nas_timer_stop(&mm->timers.t3510);
         ue_nas_timer_stop(&mm->timers.t3511);
         ue_nas_timer_stop(&mm->timers.t3502);
@@ -1188,8 +1193,8 @@ static void mm_network_signalling_stops_t3540(struct ue_mm_ctx *mm);
 
 bool ue_mm_on_tai_changed(struct ue_mm_ctx *mm)
 {
-    if (ue_mm_update_in_progress(mm) &&
-        mm_forbidden_plmn_refuses(mm, "mobility update"))
+    /* A refused update changes nothing, T3540 included. */
+    if (mm_forbidden_plmn_refuses(mm, "mobility update"))
         return false;
     /* §5.3.1.3 b: the registration for mobility initiated on a change of
      * the TAI stops a T3540 started after an Accept (24501.txt:3677, "for
@@ -1394,12 +1399,26 @@ static unsigned mm_start_periodic_update(struct ue_mm_ctx *mm)
 {
     uint32_t attempt = mm->registration_attempt_id;
 
+    /* Owed until a request is taken: one refused (forbidden area, invalid
+     * USIM) stays owed for the end of the refusal (§5.3.7). */
+    if (!ue_mm_request_periodic_update(mm)) {
+        mm->t3512_pending = true;
+        return UE_MM_ACT_NONE;
+    }
     mm->t3512_pending = false;
-    ue_mm_request_periodic_update(mm);
     if (mm->registration_attempt_id == attempt)
         return UE_MM_ACT_NONE;
     LOG_INF(MM, "periodic registration update started");
     return UE_MM_ACT_START_REGISTRATION;
+}
+
+unsigned ue_mm_start_owed_periodic_update(struct ue_mm_ctx *mm)
+{
+    if (!mm->t3512_pending || mm->state != UE_MM_REGISTERED_HOME ||
+        mm->substate != UE_MM_SUB_NORMAL_SERVICE ||
+        mm->procedure != UE_MM_PROC_IDLE || ue_mm_registration_barred(mm))
+        return UE_MM_ACT_NONE;
+    return mm_start_periodic_update(mm);
 }
 
 /*
@@ -2285,7 +2304,7 @@ enum ue_mm_sr_refusal ue_mm_service_request_refusal(const struct ue_mm_ctx *mm,
         mm->substate != UE_MM_SUB_NORMAL_SERVICE ||
         mm->procedure != UE_MM_PROC_IDLE || mm->register_requested)
         return UE_MM_SR_REFUSED_STATE;
-    if (mm->ta_forbidden)
+    if (mm->ta_forbidden && !paging)       /* paging is answered (24501.txt:3500) */
         return UE_MM_SR_REFUSED_FORBIDDEN;
     if (mm->n1_connected &&
         (t != UE_SR_DATA || paging || ue_nas_timer_running(&mm->timers.t3540)))
@@ -2628,10 +2647,8 @@ unsigned ue_mm_tick(struct ue_mm_ctx *mm, uint64_t now_ms,
      */
     if (ue_nas_timer_expired(&mm->timers.t3512, now_ms))
         actions |= mm_on_t3512_expiry(mm, now_ms, env);
-    else if (mm->t3512_pending && mm->state == UE_MM_REGISTERED_HOME &&
-             mm->substate == UE_MM_SUB_NORMAL_SERVICE &&
-             mm->procedure == UE_MM_PROC_IDLE)
-        actions |= mm_start_periodic_update(mm);
+    else
+        actions |= ue_mm_start_owed_periodic_update(mm);
 
     /* A registration T3540 held starts once T3540 is stopped; its expiry
      * restarts it above, after the release. */
