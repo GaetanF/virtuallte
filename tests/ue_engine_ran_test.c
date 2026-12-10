@@ -2725,16 +2725,19 @@ static void test_forbidden_tas_clear_deadline_and_radio_off(void)
 {
     static const uint8_t plmn[3] = {0x02, 0xF8, 0x10};
     static struct engine_rig r;
-    uint64_t d;
+    uint64_t d, added_at;
 
     rig_init(&r, "208010123456789");
     assert(ue_engine_set_radio(&r.e, true) == 0);
     assert(ue_engine_next_deadline(&r.e) == UINT64_MAX ||
            ue_engine_next_deadline(&r.e) < 12ull * 3600 * 1000 + rig_now(&r));
+    /* One read of the rig's clock: it has a real-time part, so two reads
+     * may differ. */
+    added_at = rig_now(&r);
     ue_forbidden_add_ta(&r.e.ctx.forbidden, true, plmn, 5, false,
-                        rig_now(&r), 0);
+                        added_at, 0);
     d = ue_forbidden_next_deadline(&r.e.ctx.forbidden);
-    assert(d == rig_now(&r) + 43200000u);
+    assert(d == added_at + 43200000u);
     assert(ue_engine_next_deadline(&r.e) <= d);
     assert(ue_engine_tick(&r.e, d - 1) == 0);
     assert(r.e.ctx.forbidden.n_roaming == 1);
@@ -3106,12 +3109,14 @@ static void test_update_request_during_update_sends_no_second_request(void)
 static void test_engine_deadline_includes_mm_timers(void)
 {
     static struct engine_rig r;
+    uint64_t expires;
 
     rig_init(&r, "208010123456789");
     assert(ue_engine_set_radio(&r.e, true) == 0);
     assert(ue_engine_next_deadline(&r.e) == UINT64_MAX);
-    r.e.ctx.mm.timers.t3502.expires_ms = rig_now(&r) + 5000;
-    assert(ue_engine_next_deadline(&r.e) == rig_now(&r) + 5000);
+    expires = rig_now(&r) + 5000;    /* one read: the clock moves */
+    r.e.ctx.mm.timers.t3502.expires_ms = expires;
+    assert(ue_engine_next_deadline(&r.e) == expires);
     printf("  the engine deadline includes the MM timers ok\n");
     (void)ue_engine_set_radio(&r.e, false);
     rig_deinit(&r);
@@ -4136,7 +4141,12 @@ static void test_t3247_expiry_registers_again(void)
     span = t3247 - rig_now(&r) - 1000;
     assert(!rig_run_until(&r, span / 30 * 30, span / 30, setups_reached));
     assert(rig_now(&r) < t3247);
-    assert(rig_run_until(&r, 5000, 500, setups_reached));
+    /* T3247's expiry on virtual time; the RRC setup that follows is a
+     * real-time round trip over the loopback, which rig_run_until does
+     * not wait for: rig_pump does. */
+    (void)rig_run_until(&r, t3247 - rig_now(&r) + 100, 100, NULL);
+    assert(rig_now(&r) >= t3247);
+    assert(rig_pump(&r, 5000, setups_reached));
     printf("  T3247 expired at %llu: setup_completes=%d t3247=%d next=%llu\n",
            (unsigned long long)t3247, r.setup_completes,
            (int)ue_nas_timer_running(&r.e.ctx.mm.timers.t3247),
@@ -4202,7 +4212,11 @@ static void test_t3247_expiry_ends_discarded_62_wait(void)
     assert(r.reg_requests == reg_before);
 
     setups_wanted = 2;
-    assert(rig_run_until(&r, 5000, 500, setups_reached));
+    /* T3247's expiry on virtual time, then the RRC setup's real-time
+     * round trip with rig_pump (rig_run_until does not wait for it). */
+    (void)rig_run_until(&r, t3247 - rig_now(&r) + 100, 100, NULL);
+    assert(rig_now(&r) >= t3247);
+    assert(rig_pump(&r, 5000, setups_reached));
     (void)rig_run_until(&r, 3000, 500, NULL);
     printf("  T3247 expired at %llu: now=%llu setup_requests=%d (was %d) "
            "reg_requests=%d (was %d) counter=%u discarded=%d t3247=%d\n",
@@ -4372,7 +4386,11 @@ static void test_nw_dereg_reregistration_t3540_expiry(void)
     dereg_and_accept(&r, &s, true, -1);
     t3540 = r.e.ctx.mm.timers.t3540.expires_ms;
     setups_wanted = r.setup_completes + 1;
-    assert(rig_run_until(&r, 11000, 100, setups_reached));
+    /* T3540's expiry on virtual time, then the RRC setup's real-time
+     * round trip with rig_pump (rig_run_until does not wait for it). */
+    (void)rig_run_until(&r, t3540 - rig_now(&r) + 100, 100, NULL);
+    assert(rig_now(&r) >= t3540);
+    assert(rig_pump(&r, 5000, setups_reached));
     printf("  no release: initial registration at %llu (T3540 %llu)\n",
            (unsigned long long)rig_now(&r), (unsigned long long)t3540);
     assert(rig_now(&r) >= t3540);
