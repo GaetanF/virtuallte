@@ -1402,6 +1402,46 @@ static void test_t3511_kept_on_connected(void)
 }
 
 /*
+ * §5.5.1.3.7 (24501.txt:9189): after a failed update (TAI in the list, 5U1)
+ * the UE stays REGISTERED.NORMAL-SERVICE and T3511 runs. In NORMAL-SERVICE
+ * the wait of ATTEMPTING-REGISTRATION-UPDATE (3469) does not apply: a new
+ * trigger (a mobility update) starts the procedure at once, and its
+ * Registration Request stops T3511 (7922).
+ */
+static void test_trigger_in_normal_service_under_t3511_starts_at_once(void)
+{
+    const struct ue_mm_env env = { .rrc_connected = true,
+                                   .cell_available = true,
+                                   .tai_in_list = true };
+    struct ue_mm_ctx mm;
+    uint64_t now = 1000;
+    uint32_t attempt_id;
+
+    mm_update_started(&mm);
+    mm.pending_reg_trigger = UE_MM_REG_TRIGGER_LL_FAILURE;
+    (void)mm_attempt_times_out(&mm, &now, &env);
+    assert(mm.substate == UE_MM_SUB_NORMAL_SERVICE);
+    assert(mm.update_status == UE_5U1_UPDATED);
+    assert(mm.procedure == UE_MM_PROC_IDLE);
+    assert(ue_nas_timer_running(&mm.timers.t3511));
+    attempt_id = mm.registration_attempt_id;
+
+    ue_mm_request_mobility_update(&mm);
+    printf("  trigger under T3511 in NORMAL-SERVICE: procedure=%d "
+           "attempt=%u (was %u) t3511=%d\n", (int)mm.procedure,
+           (unsigned)mm.registration_attempt_id, (unsigned)attempt_id,
+           (int)ue_nas_timer_running(&mm.timers.t3511));
+    assert(mm.procedure == UE_MM_PROC_REGISTRATION);
+    assert(mm.registration_attempt_id == attempt_id + 1);
+    assert(mm.pending_reg_type == UE_MM_REG_MOBILITY_UPDATE);
+    ue_mm_transition_to_registering(&mm);
+    ue_mm_on_registration_sent(&mm, now + 100);
+    assert(!ue_nas_timer_running(&mm.timers.t3511));
+    assert(ue_nas_timer_running(&mm.timers.t3510));
+    printf("  a trigger in NORMAL-SERVICE under T3511 starts at once ok\n");
+}
+
+/*
  * §5.3.8 (24501.txt:4086-4093): the Accept's T3502 value is used; with
  * none, the default, except after a periodic update, which keeps the stored
  * value; "deactivated" means the default.
@@ -1482,6 +1522,54 @@ static void test_t3512_expiry_waits_for_other_procedure(void)
     assert(mm.pending_reg_trigger == UE_MM_REG_TRIGGER_PERIODIC_UPDATE);
     assert(!mm.t3512_pending);
     printf("  T3512 expiry waits for another procedure ok\n");
+}
+
+/*
+ * §5.3.7 (24501.txt:4070-4071): T3512 expiring while a registration
+ * procedure runs starts no second procedure: the running one does the
+ * work. Nothing is latched, and the update that ends REGISTERED (#13 here,
+ * 8899) leaves the timer to the next release of N1 (ue_mm_on_idle).
+ */
+static void test_t3512_expiry_during_update_absorbed(void)
+{
+    const struct ue_mm_env idle = { .cell_available = true };
+    const struct ue_mm_env n1 = { .rrc_connected = true,
+                                  .cell_available = true,
+                                  .n1_connected = true };
+    struct ue_mm_ctx mm;
+    uint32_t attempt_id;
+
+    mm_registered_with(&mm, &t3512_540s);
+    ue_mm_on_idle(&mm, 0);
+    assert(mm.timers.t3512.expires_ms == 540000);
+    ue_mm_request_mobility_update(&mm);
+    assert(mm.procedure == UE_MM_PROC_REGISTRATION);
+    assert(mm.proc_step == UE_MM_STEP_WAIT_CELL_SELECTION);
+    attempt_id = mm.registration_attempt_id;
+
+    assert(ue_mm_tick(&mm, 540000, &idle) == UE_MM_ACT_NONE);
+    printf("  T3512 expiry during an update: procedure=%d attempt=%u "
+           "(was %u) pending=%d t3512=%d\n", (int)mm.procedure,
+           (unsigned)mm.registration_attempt_id, (unsigned)attempt_id,
+           (int)mm.t3512_pending, (int)ue_nas_timer_running(&mm.timers.t3512));
+    assert(mm.registration_attempt_id == attempt_id);
+    assert(mm.procedure == UE_MM_PROC_REGISTRATION);
+    assert(mm.proc_step == UE_MM_STEP_WAIT_CELL_SELECTION);
+    assert(mm.pending_reg_type == UE_MM_REG_MOBILITY_UPDATE);
+    assert(!mm.t3512_pending && !ue_nas_timer_running(&mm.timers.t3512));
+
+    /* The update goes out and is rejected with #13: REGISTERED stays. */
+    ue_mm_transition_to_registering(&mm);
+    ue_mm_on_registration_sent(&mm, 541000);
+    (void)ue_mm_on_registration_reject_ex(&mm, 13, true, false, 0, 541500,
+                                          &n1);
+    assert(mm.state == UE_MM_REGISTERED_HOME);
+    assert(mm.procedure == UE_MM_PROC_IDLE && !mm.t3512_pending);
+    assert(!ue_nas_timer_running(&mm.timers.t3512));
+    ue_mm_on_idle(&mm, 542000);
+    assert(mm.timers.t3512.expires_ms == 542000 + 540000);
+    printf("  a T3512 expiry during an update is absorbed, re-armed at the "
+           "next release ok\n");
 }
 
 /*
@@ -4431,9 +4519,11 @@ int main(void)
     test_t3512_expiry_connected_restarts();
     test_t3512_expiry_rrc_without_n1_requests_update();
     test_t3512_expiry_waits_for_other_procedure();
+    test_t3512_expiry_during_update_absorbed();
     test_tai_change_during_update_reinitiates_mobility();
     test_trigger_during_procedure_keeps_it();
     test_t3511_kept_on_connected();
+    test_trigger_in_normal_service_under_t3511_starts_at_once();
     test_accept_t3502_values();
     test_reject22_protected_starts_t3346_from_ie();
     test_reject22_unprotected_default_range();

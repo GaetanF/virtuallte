@@ -4694,6 +4694,55 @@ static void test_auth_reject_plain_discarded(void)
 }
 
 /*
+ * §4.4.4.2 (24501.txt:1111): once secure exchange is established, a plain
+ * message is discarded, a re-authentication included: a registered UE
+ * answers a protected Authentication Request, and a plain Authentication
+ * Reject that follows (item 2 of §5.4.1.3.5, 5112, would have it processed
+ * with T3516 running) is discarded. REGISTERED, context and 5G-GUTI kept,
+ * T3247 not running.
+ */
+static void test_auth_reject_plain_during_reauth_after_secure_exchange_discarded(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s, s2;
+    uint8_t dl[128], rej[8];
+    int before, n, rl = nb_authentication_reject(rej, sizeof(rej));
+
+    rig_init(&r, "208010123456789");
+    assert(rig_register(&r, &s));
+    assert(r.e.ctx.secure_exchange_established);
+
+    memset(&s2, 0, sizeof(s2));
+    n = nas_rig_auth_request(r.e.ctx.cfg.sim.imsi, r.auth_runs++, 1,
+                             &s2.keys, dl, sizeof(dl));
+    assert(n > 0);
+    before = r.ul_nas;
+    rig_send_protected_dl(&r, &s, NAS_RIG_SHT_INT_CIPH, dl, (size_t)n);
+    assert(rig_wait_ul(&r, before, 3000));
+    assert(r.last_ul_nas[1] == NAS_RIG_SHT_INT_CIPH);   /* the answer */
+    assert(r.e.ctx.auth_challenge_open);
+
+    send_plain_settle(&r, rej, (size_t)rl);
+    printf("  plain Authentication Reject in a re-authentication: mm=%d "
+           "active=%d guti_len=%zu us=%d t3247=%d usim_invalid=%d\n",
+           (int)r.e.ctx.mm.state, (int)r.e.ctx.nas_sec.active,
+           r.e.ctx.guti_len, (int)r.e.ctx.mm.update_status,
+           (int)ue_nas_timer_running(&r.e.ctx.mm.timers.t3247),
+           (int)r.e.ctx.mm.usim_invalid_5gs);
+    assert(r.e.ctx.mm.state == UE_MM_REGISTERED_HOME);
+    assert(r.e.ctx.nas_sec.active && r.e.ctx.nas_sec.ngksi == 0);
+    assert(r.e.ctx.guti_len > 0);
+    assert(r.e.ctx.mm.update_status == UE_5U1_UPDATED);
+    assert(!ue_nas_timer_running(&r.e.ctx.mm.timers.t3247));
+    assert(!r.e.ctx.mm.usim_invalid_5gs);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  a plain Authentication Reject during a re-authentication is "
+           "discarded ok\n");
+}
+
+/*
  * A Registration Accept with an IE unknown in it and "comprehension
  * required" (IEI 0a, TLV, bits 8-5 zero: TS 24.007 §11.2.5). §7.5.1
  * (24501.txt:14300-14308): "the UE shall return a status message (5GMM
@@ -5905,6 +5954,59 @@ static void test_secctx_reject3_protected(void)
     (void)ue_engine_set_radio(&r.e, false);
     rig_deinit(&r);
     printf("  protected reject #3 invalidates the security context ok\n");
+}
+
+/*
+ * A protected Registration Reject #12 to an initial registration, after
+ * the secure exchange (24501.txt:7504-7507, §5.5.1.2.5): 5U3, the 5G-GUTI
+ * and ngKSI (the security context with them) deleted,
+ * DEREGISTERED.LIMITED-SERVICE. The tracking area is not known to this
+ * engine (no TAC), so no forbidden list gains an entry; nothing starts a
+ * registration: no RRC setup in 30 s. After radio off and on the next
+ * request is in clear.
+ */
+static void test_cause12_protected_limited_service(void)
+{
+    static const uint8_t cause = 12;
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint8_t rej[8];
+    int rl;
+
+    rig_init(&r, "208010123456789");
+    assert(rig_establish_security(&r, &s, UE_NIA2, UE_NEA2));
+    assert(r.e.ctx.mm.state == UE_MM_REGISTERING);
+    rl = nb_registration_reject(rej, sizeof(rej), cause, -1, -1);
+    assert(rl > 0);
+    send_protected_settle(&r, &s, rej, (size_t)rl);
+    printf("  protected #12: mm=%d sub=%d us=%d guti_len=%zu requested=%d "
+           "forbidden=%u/%u\n", (int)r.e.ctx.mm.state,
+           (int)r.e.ctx.mm.substate, (int)r.e.ctx.mm.update_status,
+           r.e.ctx.guti_len, (int)r.e.ctx.mm.register_requested,
+           (unsigned)r.e.ctx.forbidden.n_roaming,
+           (unsigned)r.e.ctx.forbidden.n_regional);
+    assert(r.e.ctx.mm.state == UE_MM_DEREGISTERED);
+    assert(r.e.ctx.mm.substate == UE_MM_SUB_LIMITED_SERVICE);
+    assert(r.e.ctx.mm.update_status == UE_5U3_ROAMING_NOT_ALLOWED);
+    assert(!r.e.ctx.mm.usim_invalid_5gs && !r.e.ctx.mm.register_requested);
+    assert(r.e.ctx.guti_len == 0);
+    assert_secctx_gone(&r);
+
+    setups_at_start = r.setup_completes;
+    rig_send_rrc_release(&r);
+    assert(!rig_run_until(&r, 30000, 1000, new_setup));
+
+    (void)ue_engine_set_radio(&r.e, false);
+    (void)rig_settle(&r);
+    setups_wanted = r.setup_completes + 1;
+    assert(ue_engine_set_radio(&r.e, true) == 0);
+    assert(rig_pump(&r, 5000, setups_reached));
+    assert_setup_request_in_clear(&r);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  protected reject #12: LIMITED-SERVICE, context deleted, no "
+           "setup, clear request after radio cycle ok\n");
 }
 
 /*
@@ -9057,6 +9159,7 @@ int main(void)
     test_auth_reject_during_aka();
     test_auth_reject_invalidates_usim();
     test_auth_reject_plain_discarded();
+    test_auth_reject_plain_during_reauth_after_secure_exchange_discarded();
     test_accept_comprehension_required_status96();
     test_mm_status_changes_nothing();
     test_plain_reject_on_new_connection_processed();
@@ -9080,6 +9183,7 @@ int main(void)
     test_secctx_cell_change();
     test_secctx_dereg_rereg_required();
     test_secctx_reject3_protected();
+    test_cause12_protected_limited_service();
     test_secctx_reject9_update();
     test_secctx_auth_reject();
     test_secctx_new_smc();
