@@ -22,6 +22,17 @@ static unsigned mm_registration_failed(struct ue_mm_ctx *mm, uint64_t now_ms,
 
 static bool mm_start_registration_procedure(struct ue_mm_ctx *mm);
 
+/* No UE-initiated de-registration runs any more: T3521 stops. The caller
+ * sets the procedure. */
+static void mm_dereg_stop(struct ue_mm_ctx *mm)
+{
+    ue_nas_timer_stop(&mm->timers.t3521);
+    mm->t3521_expiries = 0;
+    mm->dereg_unsent = false;
+}
+
+static unsigned mm_dereg_end(struct ue_mm_ctx *mm);
+
 /*
  * The one place that decides whether a registration may begin on the
  * serving PLMN: every request (ue_mm_request_register, _mobility_update,
@@ -29,6 +40,9 @@ static bool mm_start_registration_procedure(struct ue_mm_ctx *mm);
  * records anything, and every start (mm_start_registration_procedure)
  * asks it again, so a registration held by T3511, T3502, T3346 or T3540
  * does not start on their expiry either.
+ *
+ * Neither does it after the host de-registered the UE, until the host
+ * attaches again (host_attach_wanted): reported at DEBUG.
  *
  * On a forbidden PLMN, outside REGISTERED, the answer is no
  * (§5.3.13A; 24501.txt:3231, the UE in DEREGISTERED.LIMITED-SERVICE):
@@ -43,6 +57,11 @@ bool ue_mm_registration_barred(const struct ue_mm_ctx *mm)
 
 static bool mm_forbidden_plmn_refuses(struct ue_mm_ctx *mm, const char *what)
 {
+    if (!mm->host_attach_wanted) {
+        LOG_DBG(MM, "%s refused: the host de-registered the UE and has not "
+                "attached again", what);
+        return true;
+    }
     if (!ue_mm_registration_barred(mm))
         return false;
     if (!mm->forbidden_refusal_noted) {
@@ -509,6 +528,7 @@ static void mm_enter_deregistered(struct ue_mm_ctx *mm,
     ue_nas_timer_stop(&mm->timers.t3511);
     ue_nas_timer_stop(&mm->timers.t3502);
     mm_stop_t3512(mm);
+    mm_dereg_stop(mm);
 }
 
 static bool mm_start_registration_procedure(struct ue_mm_ctx *mm)
@@ -699,6 +719,12 @@ bool ue_mm_answer_awaited(const struct ue_mm_ctx *mm)
 unsigned ue_mm_on_lower_layer_failure(struct ue_mm_ctx *mm, uint64_t now_ms,
                                       const struct ue_mm_env *env)
 {
+    /* §5.5.2.2.6 a: the de-registration is aborted, DEREGISTERED. */
+    if (mm->procedure == UE_MM_PROC_DEREGISTRATION) {
+        LOG_WRN(MM, "lower layer failure before the Deregistration Accept: "
+                "de-registration aborted");
+        return mm_dereg_end(mm);
+    }
     /* Searching for a cell, or a cell found but nothing sent yet: no
      * attempt was made, none is counted. */
     if (!mm_request_in_flight(mm))
@@ -723,6 +749,7 @@ uint64_t ue_mm_next_deadline(const struct ue_mm_ctx *mm)
         &mm->timers.t3510, &mm->timers.t3511, &mm->timers.t3502,
         &mm->timers.t3512, &mm->timers.t3517, &mm->timers.t3525,
         &mm->timers.t3346, &mm->timers.t3540, &mm->timers.t3247,
+        &mm->timers.t3521,
     };
     uint64_t next = UINT64_MAX;
     size_t i;
@@ -760,6 +787,9 @@ void ue_mm_init(struct ue_mm_ctx *mm, bool radio_on, bool sim_present)
     mm->t3540_after_accept = false;
     mm->t3540_for_config_update = false;
     mm->config_update_registration_pending = false;
+    mm->host_attach_wanted = true;
+    mm->t3521_expiries = 0;
+    mm->dereg_unsent = false;
     memset(&mm->timers, 0, sizeof(mm->timers));
     mm->timers.t3502_value_ms = UE_MM_T3502_DEFAULT_MS;
     mm->timers.t3512_value_ms = UE_MM_T3512_DEFAULT_MS;
@@ -801,6 +831,7 @@ void ue_mm_on_radio(struct ue_mm_ctx *mm, bool on)
         /* No N1 connection is left to supervise. T3346 runs on: the UE
          * stays switched on with the same USIM (§5.3.9). */
         ue_nas_timer_stop(&mm->timers.t3540);
+        mm_dereg_stop(mm);
         return;
     }
 
@@ -836,6 +867,7 @@ void ue_mm_on_sim(struct ue_mm_ctx *mm, bool sim_ready)
         ue_nas_timer_stop(&mm->timers.t3511);
         ue_nas_timer_stop(&mm->timers.t3502);
         mm_stop_t3512(mm);
+        mm_dereg_stop(mm);
         return;
     }
 
@@ -957,6 +989,14 @@ static void mm_request_registration(struct ue_mm_ctx *mm,
     if (mm_forbidden_plmn_refuses(mm, what) || mm_usim_invalid(mm) ||
         mm_procedure_running(mm))
         return;
+    /* The UE-initiated de-registration carries on; an initial registration
+     * starts once it has ended (mm_dereg_end). */
+    if (mm->procedure == UE_MM_PROC_DEREGISTRATION) {
+        mm->register_requested = true;
+        mm_set_pending_initial_registration(mm);
+        LOG_DBG(MM, "%s: waits for the end of the de-registration", what);
+        return;
+    }
     if (ue_nas_timer_running(&mm->timers.t3346)) {
         set_pending(mm);
         (void)mm_t3346_defers(mm);
@@ -1109,6 +1149,13 @@ void ue_mm_on_connected(struct ue_mm_ctx *mm)
 
 void ue_mm_on_idle(struct ue_mm_ctx *mm, uint64_t now_ms)
 {
+    /* §5.5.2.2.6 a: N1 released before the Deregistration Accept, the
+     * de-registration is aborted, DEREGISTERED. */
+    if (mm->procedure == UE_MM_PROC_DEREGISTRATION) {
+        LOG_WRN(MM, "N1 released before the Deregistration Accept: "
+                "de-registration aborted");
+        (void)mm_dereg_end(mm);
+    }
     /* N1 is released: T3540 has nothing left to supervise (§5.3.1.3), and
      * a registration it held starts. */
     if (ue_nas_timer_running(&mm->timers.t3540)) {
@@ -1787,6 +1834,117 @@ unsigned ue_mm_on_authentication_reject(struct ue_mm_ctx *mm,
     return UE_MM_ACT_DELETE_NAS_IDENTITY | UE_MM_ACT_DELETE_SECURITY_CTX;
 }
 
+/*
+ * The UE-initiated de-registration ends, accepted or aborted: T3521 stops,
+ * no procedure runs; the UE is DEREGISTERED already. A registration the
+ * host asked for meanwhile starts now, unless T3540 holds it.
+ */
+static unsigned mm_dereg_end(struct ue_mm_ctx *mm)
+{
+    mm_dereg_stop(mm);
+    mm->procedure = UE_MM_PROC_IDLE;
+    mm->proc_step = UE_MM_STEP_NONE;
+    return mm_restart_if_required(mm);
+}
+
+/*
+ * T3521 expiry (§5.5.2.2.6 c, 24501.txt:9384-9387): on the first four the
+ * request is sent again and T3521 restarted; on the fifth the procedure is
+ * aborted, the UE staying DEREGISTERED.
+ */
+static unsigned mm_on_t3521_expiry(struct ue_mm_ctx *mm, uint64_t now_ms)
+{
+    ue_nas_timer_stop(&mm->timers.t3521);
+    if (mm->procedure != UE_MM_PROC_DEREGISTRATION)
+        return UE_MM_ACT_NONE;
+    if (++mm->t3521_expiries >= 5) {
+        LOG_WRN(MM, "T3521 expired a fifth time: de-registration aborted");
+        return mm_dereg_end(mm);
+    }
+    LOG_WRN(MM, "T3521 expired (%u): Deregistration Request sent again",
+            (unsigned)mm->t3521_expiries);
+    ue_nas_timer_start(&mm->timers.t3521, now_ms, UE_MM_T3521_MS);
+    mm->dereg_unsent = true;
+    return UE_MM_ACT_SEND_DEREGISTRATION;
+}
+
+unsigned ue_mm_request_deregistration(struct ue_mm_ctx *mm, uint64_t now_ms)
+{
+    enum ue_mm_state was = mm->state;
+
+    mm->host_attach_wanted = false;
+    mm->register_requested = false;
+    ue_nas_timer_stop(&mm->timers.t3511);
+    ue_nas_timer_stop(&mm->timers.t3502);
+    if (mm->procedure == UE_MM_PROC_DEREGISTRATION)
+        return UE_MM_ACT_NONE;          /* already under way */
+
+    switch (was) {
+    case UE_MM_REGISTERED_HOME:
+        /* An update in progress ends with it (T3510 stops). The procedure
+         * marks 5GMM-DEREGISTERED-INITIATED; T3521 starts with the request
+         * handed to the lower layers, which from 5GMM-IDLE first set up the
+         * N1 connection that carries it (9346). */
+        mm_enter_deregistered(mm, UE_MM_CAUSE_UE_DEREGISTERED, true);
+        mm->procedure = UE_MM_PROC_DEREGISTRATION;
+        mm->proc_step = UE_MM_STEP_NONE;
+        mm->last_reject_class = UE_REJECT_TEMPORARY;
+        mm->last_reject_cause_code = UE_MM_REG_REJECT_NONE;
+        ue_nas_timer_start(&mm->timers.t3521, now_ms, UE_MM_T3521_MS);
+        mm->dereg_unsent = true;
+        LOG_INF(MM, "de-registration requested: Deregistration Request "
+                "(normal de-registration)");
+        return UE_MM_ACT_SEND_DEREGISTRATION;
+    case UE_MM_SEARCHING:
+    case UE_MM_REGISTERING:
+        /* No registration was accepted: there is nothing to de-register
+         * from the network. The attempt ends locally, its connection with
+         * it. */
+        mm_enter_deregistered(mm, UE_MM_CAUSE_UE_DEREGISTERED, true);
+        LOG_INF(MM, "de-registration requested during the registration: "
+                "registration aborted locally");
+        return UE_MM_ACT_LOCAL_RELEASE_N1;
+    default:
+        LOG_INF(MM, "de-registration requested: not registered, nothing "
+                "to send");
+        return UE_MM_ACT_NONE;
+    }
+}
+
+void ue_mm_on_deregistration_sent(struct ue_mm_ctx *mm)
+{
+    mm->dereg_unsent = false;
+}
+
+unsigned ue_mm_on_deregistration_accept(struct ue_mm_ctx *mm,
+                                        uint64_t now_ms)
+{
+    if (mm->procedure != UE_MM_PROC_DEREGISTRATION) {
+        LOG_DBG(MM, "Deregistration Accept with no de-registration running: "
+                "ignored");
+        return UE_MM_ACT_NONE;
+    }
+    LOG_INF(MM, "Deregistration Accept received: de-registered");
+    /* §5.3.1.3 k (24501.txt:3648): the network is expected to release N1;
+     * T3540 releases it locally on expiry. Started first, it holds a
+     * registration the host asked for meanwhile until then. */
+    ue_mm_start_t3540(mm, now_ms);
+    return mm_dereg_end(mm);
+}
+
+bool ue_mm_deregistration_running(const struct ue_mm_ctx *mm)
+{
+    return mm->procedure == UE_MM_PROC_DEREGISTRATION;
+}
+
+void ue_mm_request_attach(struct ue_mm_ctx *mm)
+{
+    if (!mm->host_attach_wanted)
+        LOG_INF(MM, "attach requested by the host");
+    mm->host_attach_wanted = true;
+    ue_mm_request_register(mm);
+}
+
 unsigned ue_mm_tick(struct ue_mm_ctx *mm, uint64_t now_ms,
                     const struct ue_mm_env *env)
 {
@@ -1799,6 +1957,10 @@ unsigned ue_mm_tick(struct ue_mm_ctx *mm, uint64_t now_ms,
             actions |= mm_on_t3510_expiry(mm, now_ms, env);
         ue_nas_timer_stop(&mm->timers.t3510);   /* nothing left to supervise */
     }
+
+    /* T3521 supervises the Deregistration Request. */
+    if (ue_nas_timer_expired(&mm->timers.t3521, now_ms))
+        actions |= mm_on_t3521_expiry(mm, now_ms);
 
     /* T3511 and T3502 hold the next attempt. */
     if (ue_nas_timer_expired(&mm->timers.t3511, now_ms)) {
@@ -1860,10 +2022,10 @@ unsigned ue_mm_tick(struct ue_mm_ctx *mm, uint64_t now_ms,
         return actions;
 
     if (mm->state != UE_MM_REGISTERING && mm->state != UE_MM_SEARCHING &&
-        !ue_mm_update_in_progress(mm)) {
+        !ue_mm_update_in_progress(mm) &&
+        mm->procedure != UE_MM_PROC_DEREGISTRATION) {
         mm->procedure = UE_MM_PROC_IDLE;
         mm->proc_step = UE_MM_STEP_NONE;
     }
     return actions;
 }
-

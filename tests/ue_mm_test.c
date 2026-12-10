@@ -3806,6 +3806,264 @@ static void test_auth_reject_plain(void)
            "maximum USIM invalid ok\n");
 }
 
+/*
+ * The UE-initiated de-registration (TS 24.501 §5.5.2.2), "normal
+ * de-registration" over 3GPP access, from 5GMM-REGISTERED and 5GMM-IDLE
+ * (T3512 running). 24501.txt:9346: "If the de-registration request is not
+ * due to switch off and the UE is in the state 5GMM-REGISTERED [...],
+ * timer T3521 shall be started in the UE after the DEREGISTRATION REQUEST
+ * message has been sent. The UE shall enter the state
+ * 5GMM-DEREGISTERED-INITIATED." T3521 is 15 s (43779).
+ */
+static void mm_dereg_requested(struct ue_mm_ctx *mm, uint64_t now)
+{
+    unsigned act;
+
+    mm_registered_with(mm, &t3512_540s);
+    ue_mm_on_idle(mm, 0);
+    assert(ue_nas_timer_running(&mm->timers.t3512));
+    act = ue_mm_request_deregistration(mm, now);
+    assert(act == UE_MM_ACT_SEND_DEREGISTRATION);
+    ue_mm_on_deregistration_sent(mm);
+}
+
+/*
+ * 24501.txt:9384-9385 (§5.5.2.2.6 c): "on the first four expiries of the
+ * timer, the UE shall retransmit the DEREGISTRATION REQUEST message and
+ * shall reset and restart timer T3521. On the fifth expiry of timer T3521,
+ * the de-registration procedure shall be aborted" and, for a "normal
+ * de-registration" (9387), "the UE shall enter the 5GMM-DEREGISTERED
+ * state". Sends at 0, 15000, 30000, 45000, 60000; at 75000 the procedure
+ * ends and nothing more leaves. T3512 is stopped from the request on, and
+ * no registration follows.
+ */
+static void test_t3521_15000_retx4_abort5(void)
+{
+    struct ue_mm_ctx mm;
+    uint64_t sends[8];
+    unsigned n = 0, act;
+    uint64_t t;
+
+    mm_dereg_requested(&mm, 0);
+    sends[n++] = 0;
+    printf("  dereg requested at 0: t3521=%llu t3512 running=%d proc=%d\n",
+           (unsigned long long)mm.timers.t3521.expires_ms,
+           (int)ue_nas_timer_running(&mm.timers.t3512), (int)mm.procedure);
+    assert(mm.timers.t3521.expires_ms == UE_MM_T3521_MS);
+    assert(ue_mm_deregistration_running(&mm));
+    assert(mm.procedure == UE_MM_PROC_DEREGISTRATION);
+    assert(!ue_nas_timer_running(&mm.timers.t3512));
+    assert(!mm.register_requested && !mm.host_attach_wanted);
+    for (t = 1000; t <= 120000; t += 1000) {
+        act = ue_mm_tick(&mm, t, NULL);
+        assert(!(act & UE_MM_ACT_START_REGISTRATION));
+        if (act & UE_MM_ACT_SEND_DEREGISTRATION) {
+            assert(n < 8);
+            sends[n++] = t;
+            ue_mm_on_deregistration_sent(&mm);
+        }
+        if (t < 75000)
+            assert(ue_mm_deregistration_running(&mm) &&
+                   ue_mm_next_deadline(&mm) == (t / 15000 + 1) * 15000);
+    }
+    printf("  T3521 sends:");
+    for (unsigned i = 0; i < n; i++)
+        printf(" %llu", (unsigned long long)sends[i]);
+    printf("; at 120000 proc=%d state=%d t3521 running=%d\n",
+           (int)mm.procedure, (int)mm.state,
+           (int)ue_nas_timer_running(&mm.timers.t3521));
+    assert(n == 5);
+    for (unsigned i = 0; i < n; i++)
+        assert(sends[i] == (uint64_t)i * 15000);
+    assert(mm.state == UE_MM_DEREGISTERED);
+    assert(mm.procedure == UE_MM_PROC_IDLE);
+    assert(!ue_nas_timer_running(&mm.timers.t3521));
+    assert(ue_mm_next_deadline(&mm) == UINT64_MAX);
+    printf("  T3521 15000 ms, four retransmissions, abort at the fifth "
+           "expiry ok\n");
+}
+
+/*
+ * 24501.txt:9355 (§5.5.2.2.2): "The UE, when receiving the DEREGISTRATION
+ * ACCEPT message, shall stop timer T3521"; 3648 (§5.3.1.3 k): "shall start
+ * the timer T3540 if the UE receives a DEREGISTRATION ACCEPT message".
+ * Nothing leaves afterwards, no registration either. An Accept with no
+ * procedure running is ignored.
+ */
+static void test_t3521_stopped_on_accept(void)
+{
+    struct ue_mm_ctx mm;
+    unsigned act;
+    uint64_t t;
+
+    mm_dereg_requested(&mm, 0);
+    act = ue_mm_on_deregistration_accept(&mm, 5000);
+    printf("  accept at 5000: act=0x%x proc=%d t3521 running=%d t3540=%llu\n",
+           act, (int)mm.procedure,
+           (int)ue_nas_timer_running(&mm.timers.t3521),
+           (unsigned long long)mm.timers.t3540.expires_ms);
+    assert(act == UE_MM_ACT_NONE);
+    assert(!ue_nas_timer_running(&mm.timers.t3521));
+    assert(mm.procedure == UE_MM_PROC_IDLE && mm.state == UE_MM_DEREGISTERED);
+    assert(mm.timers.t3540.expires_ms == 5000 + UE_MM_T3540_MS);
+    for (t = 6000; t <= 600000; t += 1000) {
+        act = ue_mm_tick(&mm, t, &env_cell);
+        assert(!(act & (UE_MM_ACT_SEND_DEREGISTRATION |
+                        UE_MM_ACT_START_REGISTRATION)));
+    }
+    assert(mm.procedure == UE_MM_PROC_IDLE && !mm.register_requested);
+
+    /* No procedure: ignored, T3540 not started. */
+    mm_registered_with(&mm, NULL);
+    assert(ue_mm_on_deregistration_accept(&mm, 1000) == UE_MM_ACT_NONE);
+    assert(mm.state == UE_MM_REGISTERED_HOME);
+    assert(!ue_nas_timer_running(&mm.timers.t3540));
+    printf("  T3521 stopped on the Deregistration Accept, T3540 started "
+           "ok\n");
+}
+
+/*
+ * 24501.txt:9376-9379 (§5.5.2.2.6 a): "Lower layer failure or release of
+ * the N1 NAS signalling connection before reception of DEREGISTRATION
+ * ACCEPT message. The de-registration procedure shall be aborted and [...]
+ * 2) [...] the UE shall enter the 5GMM-DEREGISTERED state." Both ways: the
+ * cell lost, and N1 released (5GMM-IDLE). No registration follows.
+ */
+static void test_dereg_lower_layer_failure_enters_deregistered(void)
+{
+    struct ue_mm_ctx mm;
+    unsigned act;
+
+    mm_dereg_requested(&mm, 0);
+    act = ue_mm_on_lower_layer_failure(&mm, 1000, NULL);
+    printf("  lower layer failure during dereg: act=0x%x proc=%d state=%d "
+           "t3521 running=%d\n", act, (int)mm.procedure, (int)mm.state,
+           (int)ue_nas_timer_running(&mm.timers.t3521));
+    assert(act == UE_MM_ACT_NONE);
+    assert(mm.procedure == UE_MM_PROC_IDLE && mm.state == UE_MM_DEREGISTERED);
+    assert(!ue_nas_timer_running(&mm.timers.t3521));
+    assert(ue_mm_tick(&mm, 100000, NULL) == UE_MM_ACT_NONE);
+
+    mm_dereg_requested(&mm, 0);
+    ue_mm_on_idle(&mm, 2000);
+    assert(mm.procedure == UE_MM_PROC_IDLE && mm.state == UE_MM_DEREGISTERED);
+    assert(!ue_nas_timer_running(&mm.timers.t3521));
+    assert(!ue_nas_timer_running(&mm.timers.t3512));
+    assert(ue_mm_tick(&mm, 100000, NULL) == UE_MM_ACT_NONE);
+    printf("  lower layer failure or N1 release during the "
+           "de-registration: DEREGISTERED ok\n");
+}
+
+/*
+ * After a de-registration the host asked for, no registration starts until
+ * the host attaches again (27007.txt:8633, NOTE 1: "+CGATT=0" is a
+ * deliberate discontinuation of connectivity): neither a registration
+ * request nor a radio cycle starts one. The attach does.
+ */
+static void test_dereg_no_registration_until_attach(void)
+{
+    struct ue_mm_ctx mm;
+
+    mm_dereg_requested(&mm, 0);
+    (void)ue_mm_on_deregistration_accept(&mm, 1000);
+    ue_mm_on_idle(&mm, 2000);
+    ue_mm_request_register(&mm);
+    assert(mm.procedure == UE_MM_PROC_IDLE && !mm.register_requested);
+    ue_mm_on_radio(&mm, false);
+    ue_mm_on_radio(&mm, true);
+    ue_mm_request_register(&mm);
+    printf("  after dereg and a radio cycle: proc=%d reg_req=%d "
+           "attach wanted=%d\n", (int)mm.procedure,
+           (int)mm.register_requested, (int)mm.host_attach_wanted);
+    assert(mm.procedure == UE_MM_PROC_IDLE && !mm.register_requested);
+    assert(!mm.host_attach_wanted);
+    assert(ue_mm_tick(&mm, 900000, NULL) == UE_MM_ACT_NONE);
+    ue_mm_request_attach(&mm);
+    assert(mm.host_attach_wanted);
+    assert(mm.procedure == UE_MM_PROC_REGISTRATION &&
+           mm.state == UE_MM_SEARCHING && mm.register_requested);
+    assert(mm.pending_reg_type == UE_MM_REG_INITIAL);
+    printf("  no registration after the de-registration until the attach "
+           "ok\n");
+}
+
+/*
+ * An attach while the de-registration runs waits for its end: the
+ * procedure carries on (no second procedure), and once it has ended the
+ * registration starts, after the release of N1 that T3540 waits for.
+ */
+static void test_attach_during_dereg_waits_for_its_end(void)
+{
+    struct ue_mm_ctx mm;
+
+    mm_dereg_requested(&mm, 0);
+    ue_mm_request_attach(&mm);
+    assert(ue_mm_deregistration_running(&mm));
+    assert(mm.register_requested);
+    (void)ue_mm_on_deregistration_accept(&mm, 1000);
+    assert(mm.procedure == UE_MM_PROC_IDLE);
+    ue_mm_on_idle(&mm, 2000);
+    assert(mm.procedure == UE_MM_PROC_REGISTRATION &&
+           mm.state == UE_MM_SEARCHING);
+    printf("  an attach during the de-registration waits for its end ok\n");
+}
+
+/*
+ * §5.5.2.2.6 d (24501.txt:9399-9402): a network DEREGISTRATION REQUEST
+ * during the procedure is treated as in §5.5.2.3.2; with "re-registration
+ * required" the UE "need not initiate the registration procedure for
+ * initial registration" when the access types are the same. T3521 stops,
+ * and no registration starts while the host has not attached.
+ */
+static void test_nw_dereg_during_ue_dereg(void)
+{
+    struct ue_mm_ctx mm;
+    struct ue_mm_nw_dereg d = { .reregistration_required = true };
+
+    mm_dereg_requested(&mm, 0);
+    (void)ue_mm_on_nw_deregistration(&mm, &d, 1000);
+    assert(mm.procedure == UE_MM_PROC_IDLE);
+    assert(!ue_nas_timer_running(&mm.timers.t3521));
+    ue_mm_on_idle(&mm, 2000);
+    assert(mm.procedure == UE_MM_PROC_IDLE);
+    assert(ue_mm_tick(&mm, 900000, NULL) == UE_MM_ACT_NONE);
+    printf("  network de-registration during the UE's: no registration "
+           "ok\n");
+}
+
+/*
+ * The request outside 5GMM-REGISTERED. An initial registration not yet
+ * accepted ends locally, its N1 connection released, nothing sent; in
+ * DEREGISTERED the attempt T3511 holds is dropped; powered off, only the
+ * host's wish changes. No T3521 in any of them.
+ */
+static void test_dereg_request_outside_registered(void)
+{
+    struct ue_mm_ctx mm;
+    unsigned act;
+
+    mm_registration_in_flight(&mm, 10000);
+    act = ue_mm_request_deregistration(&mm, 10000);
+    assert(act == UE_MM_ACT_LOCAL_RELEASE_N1);
+    assert(mm.state == UE_MM_DEREGISTERED && mm.procedure == UE_MM_PROC_IDLE);
+    assert(!ue_nas_timer_running(&mm.timers.t3510));
+    assert(!ue_nas_timer_running(&mm.timers.t3521));
+
+    mm_registration_sent(&mm, 0);
+    (void)ue_mm_tick(&mm, UE_MM_T3510_MS, &env_cell);
+    assert(ue_nas_timer_running(&mm.timers.t3511));
+    act = ue_mm_request_deregistration(&mm, UE_MM_T3510_MS + 1);
+    assert(act == UE_MM_ACT_NONE);
+    assert(!ue_nas_timer_running(&mm.timers.t3511) && !mm.register_requested);
+    assert(ue_mm_tick(&mm, 900000, NULL) == UE_MM_ACT_NONE);
+
+    ue_mm_init(&mm, false, true);
+    assert(ue_mm_request_deregistration(&mm, 0) == UE_MM_ACT_NONE);
+    assert(!mm.host_attach_wanted && mm.state == UE_MM_POWERED_OFF);
+    printf("  de-registration requested outside REGISTERED: local, "
+           "nothing sent ok\n");
+}
+
 int main(void)
 {
     printf("ue_mm_test\n");
@@ -3923,6 +4181,13 @@ int main(void)
     test_red_only_starts_t3540_without_user_plane();
     test_red_release_not_required_starts_at_once();
     test_red_nssai_cases_start_t3540();
+    test_t3521_15000_retx4_abort5();
+    test_t3521_stopped_on_accept();
+    test_dereg_lower_layer_failure_enters_deregistered();
+    test_dereg_no_registration_until_attach();
+    test_attach_during_dereg_waits_for_its_end();
+    test_nw_dereg_during_ue_dereg();
+    test_dereg_request_outside_registered();
     printf("ue_mm_test: all passed\n");
     return 0;
 }

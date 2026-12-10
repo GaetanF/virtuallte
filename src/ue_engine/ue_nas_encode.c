@@ -540,7 +540,7 @@ int ue_nas_encode_deregistration_request(uint8_t *buf, size_t buf_len,
      * De-registration type (low nibble) + ngKSI (high nibble), TS 24.501
      * §9.11.3.20:
      *   bits 1-2 = Access type (01 = 3GPP access)
-     *   bit 3    = Re-registration required (0)
+     *   bit 3    = spare in the UE to network direction (0)
      *   bit 4    = Switch off (1 = switch off / power down)
      *   bits 5-8 = ngKSI (key set id, TSC native)
      */
@@ -554,6 +554,15 @@ int ue_nas_encode_deregistration_request(uint8_t *buf, size_t buf_len,
     pos += guti_len;
 
     return (int)pos;
+}
+
+int ue_nas_encode_deregistration_request_ue(uint8_t *b, size_t n,
+                                            uint8_t ngksi,
+                                            const uint8_t *guti,
+                                            size_t guti_len)
+{
+    return ue_nas_encode_deregistration_request(b, n, 0 /* normal */, guti,
+                                                guti_len, ngksi);
 }
 
 /*

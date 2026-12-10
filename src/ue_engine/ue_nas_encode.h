@@ -135,6 +135,19 @@ int ue_nas_encode_deregistration_accept_nw(uint8_t *buf, size_t buf_len);
 int ue_nas_encode_mm_status(uint8_t *buf, size_t buf_len, uint8_t cause);
 
 /*
+ * DEREGISTRATION REQUEST, UE originating (§8.2.12, table 8.2.12.1.1), for a
+ * "normal de-registration" over 3GPP access: 7e 00 45, then one octet with
+ * the De-registration type (§9.11.3.20) in bits 4-1 (switch off 0, bit 3
+ * spare, access type 01) and the ngKSI in bits 8-5, then the 5GS mobile
+ * identity (LV-E): the 5G-GUTI (guti/guti_len, its identity octets as
+ * stored). Plain: the caller protects it. Returns its length, or -1.
+ */
+int ue_nas_encode_deregistration_request_ue(uint8_t *b, size_t n,
+                                            uint8_t ngksi,
+                                            const uint8_t *guti,
+                                            size_t guti_len);
+
+/*
  * 5GMM Deregistration Request (UE originating). When switch_off is non-zero it
  * is a "switch off" detach: fire-and-forget, no Deregistration Accept expected.
  * The 5GS mobile identity carried is the stored 5G-GUTI (guti/guti_len).

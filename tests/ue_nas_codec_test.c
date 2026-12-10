@@ -5,6 +5,7 @@
 
 #include <assert.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -694,6 +695,60 @@ static void test_encode_dereg_accept(void)
 }
 
 /*
+ * DEREGISTRATION REQUEST, UE originating (§8.2.12, table 8.2.12.1.1,
+ * 24501.txt:16409 sq.): extended protocol discriminator 7e, security header
+ * type 0 under a spare half octet (00), message type 45 (table 9.7.1,
+ * 24501.txt:21043, 0100 0101); then the De-registration type and the ngKSI,
+ * two half octets in one, the De-registration type listed first and so in
+ * bits 4-1: switch off 0 "Normal de-registration" (§9.11.3.20, 29485), bit
+ * 3 "In the UE to network direction bit 3 is spare" (29514), access type
+ * 01 "3GPP access" (29527); ngKSI 2 above: 0x21. Then the 5GS mobile
+ * identity, LV-E (6-n): length 00 0b, the 5G-GUTI f2 00 f1 10 01 41 02 00
+ * 00 00 01 (§9.11.3.4: type 010 under 1111, the PLMN, AMF region, set,
+ * pointer, 5G-TMSI).
+ */
+static void test_encode_dereg_request_ue(void)
+{
+    static const uint8_t guti[] = { 0xf2, 0x00, 0xf1, 0x10, 0x01, 0x41,
+                                    0x02, 0x00, 0x00, 0x00, 0x01 };
+    static const uint8_t want[] = { 0x7e, 0x00, 0x45, 0x21, 0x00, 0x0b,
+                                    0xf2, 0x00, 0xf1, 0x10, 0x01, 0x41,
+                                    0x02, 0x00, 0x00, 0x00, 0x01 };
+    uint8_t out[32];
+    int n;
+
+    n = ue_nas_encode_deregistration_request_ue(out, sizeof(out), 2, guti,
+                                                sizeof(guti));
+    printf("  dereg request (UE originating): n=%d\n", n);
+    assert(n == (int)sizeof(want));
+    assert(!memcmp(out, want, sizeof(want)));
+    /* One octet short, or no identity: nothing. */
+    assert(ue_nas_encode_deregistration_request_ue(out, sizeof(want) - 1, 2,
+                                                   guti, sizeof(guti)) == -1);
+    assert(ue_nas_encode_deregistration_request_ue(out, sizeof(out), 2, NULL,
+                                                   0) == -1);
+}
+
+/*
+ * DEREGISTRATION ACCEPT, UE originating (§8.2.13, table 8.2.13.1.1,
+ * 24501.txt:16485 sq., network to UE): 7e 00 46 (table 9.7.1, 21053,
+ * 0100 0110). Distinct from the UE terminated pair: 47 the network's
+ * request, 48 the UE's accept.
+ */
+static void test_decode_dereg_accept_ue(void)
+{
+    static const uint8_t msg[] = { 0x7e, 0x00, 0x46 };
+    static const uint8_t nw_req[] = { 0x7e, 0x00, 0x47, 0x01 };
+    struct ue_nas_event ev;
+
+    assert(ue_nas_decode_event(msg, sizeof(msg), &ev) == 0);
+    printf("  dereg accept (UE originating): type=%d\n", (int)ev.type);
+    assert(ev.type == UE_NAS_EVENT_DEREGISTRATION_ACCEPT_UE);
+    assert(ue_nas_decode_event(nw_req, sizeof(nw_req), &ev) == 0);
+    assert(ev.type == UE_NAS_EVENT_DEREGISTRATION_REQUEST_NW);
+}
+
+/*
  * IDENTITY REQUEST, table 8.2.21.1.1: 7e 00 5b, then the 5GS identity type
  * (§9.11.3.3) in bits 3-1 under a spare half octet: 011 IMEI.
  */
@@ -922,6 +977,8 @@ int main(void)
     test_decode_dereg_request_no_rereg();
     test_decode_auth_reject_and_mm_status();
     test_encode_dereg_accept();
+    test_encode_dereg_request_ue();
+    test_decode_dereg_accept_ue();
     test_accept_comprehension_required_ie();
     test_decode_identity_type();
     test_smc_replayed_caps_and_smc_reject();

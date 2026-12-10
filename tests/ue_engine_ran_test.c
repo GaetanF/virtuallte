@@ -6990,6 +6990,233 @@ static void test_initial_accept_pdu_status_not_applied(void)
     printf("  an initial registration's Accept does not apply the status ok\n");
 }
 
+/*
+ * The UE-initiated de-registration's DEREGISTRATION REQUEST, read by the
+ * layout of table 8.2.12.1.1 (24501.txt:16409 sq.): 7e 00 45, then the
+ * De-registration type in bits 4-1, "normal de-registration" (switch off
+ * 0, 29485), bit 3 spare (29514), access type 01 "3GPP access" (29527):
+ * 0001; the ngKSI in bits 8-5; then the 5GS mobile identity (LV-E): the
+ * 5G-GUTI the rig's Registration Accept assigned (rig_register_algs:
+ * f2 02 f8 10 01 00 40 00 00 00 01), 9338: "If the UE has a valid 5G-GUTI,
+ * the UE shall populate the 5GS mobile identity IE with the valid
+ * 5G-GUTI". Nothing follows: no IE needs protection beyond the cleartext
+ * ones (§4.4.6, 24501.txt:1179-1186), so no NAS message container.
+ */
+static void assert_dereg_request_ue(const uint8_t *plain, int n,
+                                    uint8_t ngksi)
+{
+    static const uint8_t guti[] = { 0xf2, 0x02, 0xf8, 0x10, 0x01, 0x00,
+                                    0x40, 0x00, 0x00, 0x00, 0x01 };
+
+    printf("  Deregistration Request: len=%d %02x %02x %02x %02x %02x %02x\n",
+           n, plain[0], plain[1], plain[2], plain[3], plain[4], plain[5]);
+    assert(n == 6 + (int)sizeof(guti));
+    assert(plain[0] == 0x7e && plain[1] == 0x00 && plain[2] == 0x45);
+    assert(plain[3] == (uint8_t)((ngksi << 4) | 0x01));
+    assert(plain[4] == 0x00 && plain[5] == sizeof(guti));
+    assert(!memcmp(plain + 6, guti, sizeof(guti)));
+}
+
+/* DEREGISTRATION ACCEPT, UE originating (table 8.2.13.1.1, 24501.txt:
+ * 16485 sq.): 7e 00 46 (table 9.7.1, 21053). */
+static const uint8_t dereg_accept_ue[] = { 0x7e, 0x00, 0x46 };
+
+static bool rig_no_registration(struct engine_rig *r)
+{
+    return r->e.ctx.mm.procedure == UE_MM_PROC_REGISTRATION;
+}
+
+/*
+ * The host de-registers a registered UE that holds both PDU sessions (TS
+ * 24.501 §5.5.2.2). The sessions are released locally first (§5.5.2.2.3,
+ * 24501.txt:9357: "The UE shall perform a local release of the PDU
+ * session(s) established over 3GPP access"): each generation moves by one,
+ * with the UE's release as reason, and the automatic drop on leaving
+ * REGISTERED counts nothing more. The request leaves protected on the N1
+ * connection (ciphered: secure exchange is established), T3521 runs; the
+ * Accept stops it. Then nothing: no Registration Request, no RRC setup, in
+ * 10 virtual minutes (27007.txt:8633, NOTE 1). The 5G-GUTI and the
+ * security context are kept.
+ */
+static void test_ue_dereg_releases_sessions_and_stays_deregistered(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint8_t plain[128];
+    uint32_t ims0, host0;
+    int before, n, setups0, regs0, ul0;
+    uint8_t ims_psi;
+
+    rig_init(&r, "208010123456789");
+    ims_psi = rig_both_sessions_up(&r, &s);
+    ims0 = ue_engine_snapshot(&r.e)->ims_session_gen;
+    host0 = ue_engine_snapshot(&r.e)->host_session_gen;
+
+    before = r.ul_nas;
+    assert(ue_engine_request_deregistration(&r.e) == 0);
+    (void)rig_settle(&r);
+    printf("  dereg requested: mm=%d proc=%d t3521=%d host gen %u -> %u "
+           "reason=%u ims gen %u -> %u reason=%u\n", (int)r.e.ctx.mm.state,
+           (int)r.e.ctx.mm.procedure,
+           (int)ue_nas_timer_running(&r.e.ctx.mm.timers.t3521),
+           (unsigned)host0,
+           (unsigned)ue_engine_snapshot(&r.e)->host_session_gen,
+           (unsigned)ue_engine_snapshot(&r.e)->host_release_reason,
+           (unsigned)ims0,
+           (unsigned)ue_engine_snapshot(&r.e)->ims_session_gen,
+           (unsigned)ue_engine_snapshot(&r.e)->ims_release_reason);
+    assert(ue_engine_snapshot(&r.e)->host_session_gen == host0 + 1);
+    assert(ue_engine_snapshot(&r.e)->host_release_reason == UE_DROP_UE_RELEASE);
+    assert(ue_engine_snapshot(&r.e)->ims_session_gen == ims0 + 1);
+    assert(ue_engine_snapshot(&r.e)->ims_release_reason == UE_DROP_UE_RELEASE);
+    assert(!r.e.ctx.up.has_session && !r.e.ctx.up.sessions[ims_psi].used);
+    assert(r.e.ctx.sm.state == UE_SM_INACTIVE && !r.e.ctx.ims_pdu_active);
+    assert(ue_nas_timer_running(&r.e.ctx.mm.timers.t3521));
+    assert(r.e.ctx.mm.procedure == UE_MM_PROC_DEREGISTRATION);
+
+    assert(rig_wait_ul(&r, before, 3000));
+    assert(r.last_ul_nas[1] == NAS_RIG_SHT_INT_CIPH);
+    n = rig_unprotect_ul(&r, &s, plain, sizeof(plain));
+    assert_dereg_request_ue(plain, n, r.e.ctx.nas_sec.ngksi & 0x07);
+
+    send_protected_settle(&r, &s, dereg_accept_ue, sizeof(dereg_accept_ue));
+    printf("  after the Accept: mm=%d proc=%d t3521=%d t3540=%d\n",
+           (int)r.e.ctx.mm.state, (int)r.e.ctx.mm.procedure,
+           (int)ue_nas_timer_running(&r.e.ctx.mm.timers.t3521),
+           (int)ue_nas_timer_running(&r.e.ctx.mm.timers.t3540));
+    assert(r.e.ctx.mm.state == UE_MM_DEREGISTERED);
+    assert(r.e.ctx.mm.procedure == UE_MM_PROC_IDLE);
+    assert(!ue_nas_timer_running(&r.e.ctx.mm.timers.t3521));
+    assert(ue_engine_snapshot(&r.e)->host_session_gen == host0 + 1);
+    assert(ue_engine_snapshot(&r.e)->host_release_reason == UE_DROP_UE_RELEASE);
+    assert(ue_engine_snapshot(&r.e)->ims_session_gen == ims0 + 1);
+    assert(ue_engine_snapshot(&r.e)->ims_release_reason == UE_DROP_UE_RELEASE);
+
+    setups0 = r.setup_requests;
+    regs0 = r.reg_requests;
+    ul0 = r.ul_nas;
+    assert(!rig_run_until(&r, 600000, 1000, rig_no_registration));
+    printf("  10 virtual minutes later: mm=%d proc=%d setups %d -> %d "
+           "registration requests %d -> %d uplinks %d -> %d\n",
+           (int)r.e.ctx.mm.state, (int)r.e.ctx.mm.procedure, setups0,
+           r.setup_requests, regs0, r.reg_requests, ul0, r.ul_nas);
+    assert(r.e.ctx.mm.state == UE_MM_DEREGISTERED);
+    assert(r.setup_requests == setups0 && r.reg_requests == regs0);
+    assert(r.ul_nas == ul0);
+    assert(r.e.ctx.guti_len > 0 && r.e.ctx.nas_sec.active);
+    assert(ue_engine_snapshot(&r.e)->host_session_gen == host0 + 1);
+    assert(ue_engine_snapshot(&r.e)->ims_session_gen == ims0 + 1);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  a UE de-registration releases both sessions and stays "
+           "deregistered ok\n");
+}
+
+/*
+ * The same from 5GMM-IDLE: the DEREGISTRATION REQUEST is the initial NAS
+ * message of a new N1 connection, in the RRCSetupComplete. With a valid 5G
+ * NAS security context and no non-cleartext IE to send, §4.4.6 b 3)
+ * (24501.txt:1163): "the UE sends the [...] DEREGISTRATION REQUEST [...]
+ * message without including the NAS message container IE", integrity
+ * protected (SHT 1, not ciphered: secure exchange is not established yet
+ * on the new connection), its MAC at the next UL COUNT (2, after the
+ * Security Mode Complete 0 and the Registration Complete 1). T3521 runs;
+ * a Configuration Update Command meanwhile is ignored; the Accept ends the
+ * procedure.
+ */
+static void test_ue_dereg_from_idle_protected_initial_nas(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint8_t plain[128], cuc[8];
+    int n, cn, before;
+
+    rig_init(&r, "208010123456789");
+    assert(rig_register(&r, &s));
+    rig_send_rrc_release(&r);
+    (void)rig_pump(&r, 300, NULL);
+    assert(r.e.ctx.rrc_state == UE_RRC_IDLE);
+
+    setups_wanted = r.setup_completes + 1;
+    assert(ue_engine_request_deregistration(&r.e) == 0);
+    assert(rig_pump(&r, 5000, setups_reached));
+    printf("  idle dereg: setup NAS len=%d sht=0x%02x t3521=%d\n",
+           r.last_setup_nas_len,
+           r.last_setup_nas_len > 1 ? r.last_setup_nas[1] : 0xff,
+           (int)ue_nas_timer_running(&r.e.ctx.mm.timers.t3521));
+    assert(r.last_setup_nas[1] == NAS_RIG_SHT_INT);
+    n = rig_unprotect_ul_pdu(&s, r.last_setup_nas, r.last_setup_nas_len,
+                             plain, sizeof(plain));
+    assert(n > 0 && s.ul_count_seen == 2);
+    assert_dereg_request_ue(plain, n, r.e.ctx.nas_sec.ngksi & 0x07);
+    assert(ue_nas_timer_running(&r.e.ctx.mm.timers.t3521));
+    assert(r.e.ctx.mm.procedure == UE_MM_PROC_DEREGISTRATION);
+
+    /* §5.5.2.2.6 e (24501.txt:9409): a Configuration Update Command asking
+     * for an acknowledgement is ignored meanwhile: no Complete. */
+    cn = nb_configuration_update(cuc, sizeof(cuc), true, false);
+    assert(cn > 0);
+    before = r.ul_nas;
+    send_protected_settle(&r, &s, cuc, (size_t)cn);
+    assert(!rig_wait_ul(&r, before, 300));
+    assert(r.e.ctx.mm.procedure == UE_MM_PROC_DEREGISTRATION);
+
+    send_protected_settle(&r, &s, dereg_accept_ue, sizeof(dereg_accept_ue));
+    assert(r.e.ctx.mm.procedure == UE_MM_PROC_IDLE);
+    assert(!ue_nas_timer_running(&r.e.ctx.mm.timers.t3521));
+    assert(r.e.ctx.mm.state == UE_MM_DEREGISTERED);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  a de-registration from idle is the protected initial NAS "
+           "message ok\n");
+}
+
+/*
+ * After the de-registration, a radio cycle registers nothing: the host's
+ * de-registration holds until it attaches (27007.txt:8633, NOTE 1). The
+ * attach then registers again: an initial registration in the
+ * RRCSetupComplete.
+ */
+static void test_ue_dereg_radio_cycle_then_attach(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    int before;
+
+    rig_init(&r, "208010123456789");
+    assert(rig_register(&r, &s));
+    before = r.ul_nas;
+    assert(ue_engine_request_deregistration(&r.e) == 0);
+    (void)rig_settle(&r);
+    assert(rig_wait_ul(&r, before, 3000));
+    send_protected_settle(&r, &s, dereg_accept_ue, sizeof(dereg_accept_ue));
+    rig_send_rrc_release(&r);
+    (void)rig_pump(&r, 300, NULL);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    (void)ue_engine_set_radio(&r.e, true);
+    assert(!rig_pump(&r, 1500, rig_no_registration));
+    printf("  radio cycled after dereg: mm=%d proc=%d reg_req=%d\n",
+           (int)r.e.ctx.mm.state, (int)r.e.ctx.mm.procedure,
+           (int)r.e.ctx.mm.register_requested);
+    assert(r.e.ctx.mm.state == UE_MM_DEREGISTERED);
+    assert(!r.e.ctx.mm.register_requested);
+
+    setups_wanted = r.setup_completes + 1;
+    assert(ue_engine_request_attach(&r.e) == 0);
+    assert(rig_pump(&r, 5000, setups_reached));
+    printf("  attach: setup NAS msg=0x%02x\n", r.last_setup_nas[2]);
+    assert(r.last_setup_nas[0] == 0x7e && r.last_setup_nas[2] == 0x41);
+    assert((r.last_setup_nas[3] & 0x07) == 1);   /* initial registration */
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  a radio cycle after the de-registration registers nothing, "
+           "the attach does ok\n");
+}
+
 int main(void)
 {
     printf("ue_engine_ran_test\n");
@@ -7117,6 +7344,9 @@ int main(void)
     test_update_request_reports_established_sessions();
     test_update_request_after_host_drop_clears_its_bit();
     test_initial_accept_pdu_status_not_applied();
+    test_ue_dereg_releases_sessions_and_stays_deregistered();
+    test_ue_dereg_from_idle_protected_initial_nas();
+    test_ue_dereg_radio_cycle_then_attach();
     printf("ue_engine_ran_test: all passed\n");
     return 0;
 }

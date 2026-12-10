@@ -16,6 +16,7 @@ enum {
     UE_MM_T3502_DEFAULT_MS = 720000,     /* 12 min */
     UE_MM_T3512_DEFAULT_MS = 3240000,    /* 54 min */
     UE_MM_T3540_MS = 10000,
+    UE_MM_T3521_MS = 15000,
 };
 
 /* T3346 when a Registration Reject that is not integrity protected carries
@@ -42,7 +43,7 @@ enum {
  * two that the network sets. */
 struct ue_mm_timers {
     struct ue_nas_timer t3510, t3511, t3502, t3512, t3517, t3525, t3346,
-                        t3540, t3247;
+                        t3540, t3247, t3521;
     uint64_t t3502_value_ms;   /* UE_MM_T3502_DEFAULT_MS until provided */
     /* UE_MM_T3512_DEFAULT_MS until an Accept gives one; 0 = deactivated.
      * Kept, "deactivated" included, until a new value is received
@@ -69,6 +70,9 @@ enum ue_mm_action {
     UE_MM_ACT_RELEASE_PDU_LOCAL_ALL = 1u << 3,
     UE_MM_ACT_DELETE_NAS_IDENTITY = 1u << 4,
     UE_MM_ACT_DELETE_SECURITY_CTX = 1u << 5,
+    /* The DEREGISTRATION REQUEST is to leave: on the N1 connection when
+     * there is one, else as the initial NAS message of a new one. */
+    UE_MM_ACT_SEND_DEREGISTRATION = 1u << 6,
 };
 
 /* The procedure a 5GMM cause rejected: the initial registration
@@ -184,6 +188,16 @@ struct ue_mm_ctx {
     /* T3540 was started for such a Command (§5.3.1.3 e): the user plane
      * being set up stops it. */
     bool t3540_for_config_update;
+    /* The host wants the UE attached: cleared by a de-registration the host
+     * asked for, set again only by its attach. While clear no registration
+     * is recorded or started, whatever asks for it (radio on, a timer, the
+     * network): radio cycling and SIM events leave it as it is. */
+    bool host_attach_wanted;
+    /* The UE-initiated de-registration (procedure UE_MM_PROC_DEREGISTRATION,
+     * 5GMM-DEREGISTERED-INITIATED): the T3521 expiries so far, and whether
+     * the request is still to leave (it waits for an N1 connection). */
+    uint8_t t3521_expiries;
+    bool dereg_unsent;
 };
 
 void ue_mm_init(struct ue_mm_ctx *mm, bool radio_on, bool sim_present);
@@ -372,6 +386,30 @@ bool ue_mm_update_in_progress(const struct ue_mm_ctx *mm);
 /* A registration request is to be sent or answered: REGISTERING, or an
  * update in progress. */
 bool ue_mm_registration_active(const struct ue_mm_ctx *mm);
+/*
+ * The host de-registers the UE (TS 24.501 §5.5.2.2, "normal
+ * de-registration", 3GPP access): no registration until it attaches again
+ * (host_attach_wanted cleared, register_requested cleared, T3511 and T3502
+ * stopped). From 5GMM-REGISTERED the procedure starts: the UE enters
+ * DEREGISTERED at once, the procedure marks 5GMM-DEREGISTERED-INITIATED,
+ * T3512 stops, T3521 starts with the request (UE_MM_ACT_SEND_DEREGISTRATION
+ * returned). A registration not yet accepted ends locally (its N1
+ * connection released, UE_MM_ACT_LOCAL_RELEASE_N1); otherwise there is
+ * nothing to send. Returns the ue_mm_action bits.
+ */
+unsigned ue_mm_request_deregistration(struct ue_mm_ctx *mm, uint64_t now_ms);
+/* The DEREGISTRATION REQUEST has left. */
+void ue_mm_on_deregistration_sent(struct ue_mm_ctx *mm);
+/* A DEREGISTRATION ACCEPT, UE originating (§5.5.2.2.2): while the procedure
+ * runs, T3521 stops, the procedure ends and T3540 starts (§5.3.1.3 k);
+ * otherwise it is ignored. Returns the ue_mm_action bits. */
+unsigned ue_mm_on_deregistration_accept(struct ue_mm_ctx *mm,
+                                        uint64_t now_ms);
+/* The UE-initiated de-registration runs (5GMM-DEREGISTERED-INITIATED). */
+bool ue_mm_deregistration_running(const struct ue_mm_ctx *mm);
+/* The host attaches: host_attach_wanted is set and a registration
+ * requested (ue_mm_request_register). */
+void ue_mm_request_attach(struct ue_mm_ctx *mm);
 /* The earliest running 5GMM timer; UINT64_MAX when none runs. */
 uint64_t ue_mm_next_deadline(const struct ue_mm_ctx *mm);
 /* The expired 5GMM timers: returns the ue_mm_action bits the engine

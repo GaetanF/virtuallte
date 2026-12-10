@@ -361,6 +361,43 @@ static int engine_encode_smc_container(const struct ue_context *ctx,
         ctx->initial_reg_ngksi, &ctx->initial_reg_opts, 0);
 }
 
+/*
+ * The DEREGISTRATION REQUEST that opens an N1 signalling connection from
+ * 5GMM-IDLE, for the RRCSetupComplete. Every IE it carries is a cleartext
+ * IE (§4.4.6, 24501.txt:1179-1186), so it goes without a NAS message
+ * container (1163, b 3): integrity protected (SHT 1) with the current 5G
+ * NAS security context when there is a valid one, else plain with ngKSI 7.
+ * At the UL COUNT's wrap the ngKSI is deleted first (§4.4.3.5), as for the
+ * initial Registration Request.
+ */
+static int engine_build_initial_deregistration(struct ue_context *ctx,
+                                               uint8_t *buf, size_t cap)
+{
+    uint8_t plain[64];
+    uint8_t ngksi;
+    int n;
+
+    if (ue_nas_security_ul_wrap_refused(&ctx->nas_sec, NULL)) {
+        engine_delete_current_ngksi(ctx);
+        LOG_INF(NAS, "UL NAS COUNT wrap: ngKSI of the current 5G NAS "
+                "security context deleted");
+    }
+    ngksi = engine_reg_ngksi(ctx);
+    n = ue_nas_encode_deregistration_request_ue(plain, sizeof(plain), ngksi,
+                                                ctx->guti, ctx->guti_len);
+    if (n <= 0)
+        return -1;
+    if (ngksi == 7) {
+        if ((size_t)n > cap)
+            return -1;
+        memcpy(buf, plain, (size_t)n);
+        return n;
+    }
+    return ue_nas_security_protect_with_sht(buf, cap, &ctx->nas_sec, plain,
+                                            (size_t)n,
+                                            NAS_SHT_INTEGRITY_PROTECTED);
+}
+
 static void engine_reset_rrc_tracking(struct ue_context *ctx)
 {
     ctx->rrc_state = UE_RRC_IDLE;
@@ -517,6 +554,41 @@ static void engine_clear_nas_identity_context(struct ue_context *ctx)
  */
 static void engine_release_pdu_sessions_local(struct ue_context *ctx);
 
+/*
+ * The DEREGISTRATION REQUEST still to leave, on the N1 connection when
+ * there is one: integrity protected, ciphered once secure exchange is
+ * established (engine_send_nas_uplink). With none, it waits for the RRC
+ * setup engine_real_tick starts and rides the RRCSetupComplete
+ * (engine_complete_rrc_setup). A request that cannot be built (no 5G-GUTI)
+ * cannot leave: the de-registration ends locally, as when the lower layers
+ * fail (§5.5.2.2.6 a).
+ */
+static void engine_send_deregistration(struct ue_context *ctx, uint64_t now_ms)
+{
+    uint8_t nas[64];
+    int n;
+
+    if (!ue_mm_deregistration_running(&ctx->mm) || !ctx->mm.dereg_unsent ||
+        ctx->rrc_state != UE_RRC_CONNECTED || !ctx->n1_connected)
+        return;
+    n = ue_nas_encode_deregistration_request_ue(nas, sizeof(nas),
+                                                engine_reg_ngksi(ctx),
+                                                ctx->guti, ctx->guti_len);
+    if (n <= 0) {
+        LOG_WRN(NAS, "Deregistration Request not built: de-registered "
+                "locally");
+        engine_apply_mm_actions(ctx,
+                                ue_mm_on_lower_layer_failure(&ctx->mm, now_ms,
+                                                             NULL),
+                                now_ms);
+        return;
+    }
+    if (engine_send_nas_uplink(ctx, nas, n, false) < 0)
+        return;
+    ue_mm_on_deregistration_sent(&ctx->mm);
+    LOG_INF(NAS, "Deregistration Request sent (normal de-registration)");
+}
+
 static void engine_apply_mm_actions(struct ue_context *ctx, unsigned actions,
                                     uint64_t now_ms)
 {
@@ -532,6 +604,8 @@ static void engine_apply_mm_actions(struct ue_context *ctx, unsigned actions,
         engine_clear_security_context(ctx);
         LOG_INF(MM, "5G NAS security context deleted");
     }
+    if (actions & UE_MM_ACT_SEND_DEREGISTRATION)
+        engine_send_deregistration(ctx, now_ms);
     if (actions & UE_MM_ACT_START_REGISTRATION)
         LOG_INF(MM, "registration restarted (attempt counter %u)",
                 (unsigned)ctx->mm.attempt_counter);
@@ -616,8 +690,10 @@ static void engine_store_forbidden(struct ue_context *ctx, uint8_t cause,
  * b) AUTHENTICATION REQUEST, c) AUTHENTICATION RESULT, d) AUTHENTICATION
  * REJECT, e) REGISTRATION REJECT unless #76, #78, #81 or #82, f)
  * DEREGISTRATION ACCEPT for non switch off, g) SERVICE REJECT unless #76
- * or #78. The UE decodes none of c), f) and g) yet: they come as no event
- * and are not processed at all.
+ * or #78. The UE decodes neither c) nor g) yet: they come as no event and
+ * are not processed at all. The only DEREGISTRATION ACCEPT the UE expects
+ * answers its normal de-registration (one after a switch off is never
+ * awaited): it is processed plain.
  */
 static bool nas_plain_allowed_before_secure_exchange(const struct ue_nas_event *ev)
 {
@@ -627,6 +703,7 @@ static bool nas_plain_allowed_before_secure_exchange(const struct ue_nas_event *
                ev->identity_type == NAS_5GS_IDENTITY_TYPE_SUCI;
     case UE_NAS_EVENT_AUTHENTICATION_REQUEST:
     case UE_NAS_EVENT_AUTHENTICATION_REJECT:
+    case UE_NAS_EVENT_DEREGISTRATION_ACCEPT_UE:
         return true;
     case UE_NAS_EVENT_REGISTRATION_REJECT:
         return !ue_mm_reject_discarded(ev->mm_cause, false);
@@ -1920,6 +1997,14 @@ static void engine_process_nas_event(struct ue_context *ctx,
     }
 
     case UE_NAS_EVENT_CONFIG_UPDATE_COMMAND: {
+        /* §5.5.2.2.6 e (24501.txt:9409): during a normal de-registration
+         * "the UE shall ignore the CONFIGURATION UPDATE COMMAND message and
+         * proceed with the de-registration procedure". */
+        if (ue_mm_deregistration_running(&ctx->mm)) {
+            LOG_INF(MM, "Configuration Update Command during the "
+                    "de-registration: ignored");
+            break;
+        }
         /*
          * Configuration Update Command. If the network requested
          * acknowledgement, reply with Configuration Update Complete
@@ -2032,6 +2117,15 @@ static void engine_process_nas_event(struct ue_context *ctx,
         break;
     }
 
+    case UE_NAS_EVENT_DEREGISTRATION_ACCEPT_UE:
+        /* §5.5.2.2.2: the UE-initiated de-registration completes. Processed
+         * plain too (§4.4.4.2 f). */
+        engine_apply_mm_actions(ctx,
+                                ue_mm_on_deregistration_accept(&ctx->mm,
+                                                               now_ms),
+                                now_ms);
+        break;
+
     case UE_NAS_EVENT_MM_STATUS:
         /* A 5GMM STATUS reports an error at the network (§8.2.29): logged,
          * nothing changes. It does not stop T3540 (24501.txt:3672). */
@@ -2062,6 +2156,47 @@ static void engine_process_nas_event(struct ue_context *ctx,
  * message (the Registration Request) when a registration is to be sent.
  * RRC is CONNECTED either way.
  */
+/*
+ * The RRCSetupComplete carrying the DEREGISTRATION REQUEST of a
+ * de-registration started in 5GMM-IDLE: the N1 connection exists once it
+ * has left (§5.3.1.1). False when nothing left; a request that cannot be
+ * built ends the de-registration locally (engine_send_deregistration).
+ */
+static bool engine_setup_complete_with_dereg(struct ue_context *ctx,
+                                             uint8_t tx_id, uint64_t now_ms)
+{
+    uint8_t nas[128];
+    uint8_t complete[512];
+    int n, cl;
+
+    n = engine_build_initial_deregistration(ctx, nas, sizeof(nas));
+    if (n <= 0) {
+        LOG_WRN(NAS, "Deregistration Request not built: de-registered "
+                "locally");
+        engine_apply_mm_actions(ctx,
+                                ue_mm_on_lower_layer_failure(&ctx->mm, now_ms,
+                                                             NULL),
+                                now_ms);
+        return false;
+    }
+    cl = ue_rrc_encode_setup_complete(complete, sizeof(complete), tx_id, 1,
+                                      nas, (size_t)n);
+    if (cl <= 0) {
+        LOG_ERR(RRC, "RRCSetupComplete encode failed ret=%d", cl);
+        return false;
+    }
+    ue_ran_transport_send_nas_pdu(&ctx->ran, complete, (size_t)cl,
+                                  UE_RRC_CHANNEL_UL_DCCH);
+    LOG_INF(NAS, "Deregistration Request sent in the RRCSetupComplete "
+            "(sht=0x%02x)", nas[1]);
+    ue_mm_on_deregistration_sent(&ctx->mm);
+    ctx->n1_connected = true;
+    ctx->rrc_setup_unanswered = false;
+    ue_mm_on_connected(&ctx->mm);
+    ctx->rrc_state = UE_RRC_CONNECTED;
+    return true;
+}
+
 static void engine_complete_rrc_setup(struct ue_context *ctx,
                                       uint8_t tx_id, uint64_t now_ms)
 {
@@ -2069,6 +2204,10 @@ static void engine_complete_rrc_setup(struct ue_context *ctx,
     uint8_t complete_buf[8192];
     int reg_len, complete_len;
     bool request_sent = false;
+
+    if (ue_mm_deregistration_running(&ctx->mm) && ctx->mm.dereg_unsent &&
+        engine_setup_complete_with_dereg(ctx, tx_id, now_ms))
+        return;
 
     /*
      * Encode NAS Registration Request to carry inside RRCSetupComplete.
@@ -2349,6 +2488,20 @@ static int engine_real_tick(struct ue_context *ctx, uint64_t now_ms)
      * between ticks), there is no answer left to wait for, unless the
      * answer was discarded (§5.3.20.2 #62) and the release is awaited.
      */
+    /*
+     * The host's de-registration, then its attach, at the engine's time
+     * (T3521 starts on the request).
+     */
+    if (ctx->host_dereg_pending) {
+        ctx->host_dereg_pending = false;
+        engine_apply_mm_actions(ctx,
+                                ue_mm_request_deregistration(&ctx->mm, now_ms),
+                                now_ms);
+    }
+    if (ctx->host_attach_pending) {
+        ctx->host_attach_pending = false;
+        ue_mm_request_attach(&ctx->mm);
+    }
     {
         struct ue_mm_env mm_env = engine_mm_env(ctx);
         unsigned actions = ue_mm_tick(&ctx->mm, now_ms, &mm_env);
@@ -2584,6 +2737,25 @@ static int engine_real_tick(struct ue_context *ctx, uint64_t now_ms)
         ctx->mm.procedure == UE_MM_PROC_REGISTRATION) {
         LOG_INF(RRC, "initiating RRC setup (register_requested, transport connected)");
         engine_initiate_rrc_setup(ctx, now_ms);
+    }
+
+    /*
+     * 5b-dereg. A Deregistration Request still to leave with no N1
+     * connection: it is the initial NAS message of a new one, in the
+     * RRCSetupComplete of an RRC setup started here, or of one already
+     * answered with nothing to carry (as 5b-ter).
+     */
+    if (ue_mm_deregistration_running(&ctx->mm) && ctx->mm.dereg_unsent &&
+        !ctx->n1_connected && ue_ran_transport_is_connected(&ctx->ran)) {
+        if (ctx->rrc_state == UE_RRC_IDLE) {
+            LOG_INF(RRC, "initiating RRC setup (Deregistration Request)");
+            engine_initiate_rrc_setup(ctx, now_ms);
+        } else if (ctx->rrc_state == UE_RRC_CONNECTED &&
+                   ctx->rrc_setup_unanswered) {
+            LOG_INF(RRC, "completing the pending RRC setup with the "
+                    "Deregistration Request (tx_id=%u)", ctx->rrc_setup_tx_id);
+            engine_complete_rrc_setup(ctx, ctx->rrc_setup_tx_id, now_ms);
+        }
     }
 
     /*
@@ -2969,7 +3141,10 @@ int ue_engine_set_radio(struct ue_engine *engine, bool on)
     /* Radio ON starts a fresh initial registration after the forced cleanup. */
     if (on && engine->ctx.mm.state == UE_MM_DEREGISTERED) {
         /* On a forbidden PLMN MM refuses it, and says so. */
-        if (!ue_mm_registration_barred(&engine->ctx.mm))
+        if (!engine->ctx.mm.host_attach_wanted)
+            LOG_INF(MM, "radio ON: no registration, the host de-registered "
+                    "the UE");
+        else if (!ue_mm_registration_barred(&engine->ctx.mm))
             LOG_INF(MM, "%s registration after radio ON",
                     had_register_request ? "re-invoking pending" :
                     "starting fresh");
@@ -3127,4 +3302,52 @@ uint32_t ue_engine_take_changed(struct ue_engine *engine)
     changed = engine->ctx.changed_flags;
     engine->ctx.changed_flags = UE_ENGINE_CHANGED_NONE;
     return changed;
+}
+
+/*
+ * TS 24.501 §5.5.2.2.3 (24501.txt:9357): "The UE shall perform a local
+ * release of the PDU session(s) established over 3GPP access": both end
+ * here, before 5GMM leaves REGISTERED, with the UE's release as reason, so
+ * the drop on leaving REGISTERED finds nothing more to count. A session
+ * still being established is given up. The host's wish for data goes with
+ * the de-registration (27007.txt:8633, NOTE 1: no context is activated
+ * again after +CGATT=0). The procedure itself starts at the next tick.
+ */
+int ue_engine_request_deregistration(struct ue_engine *e)
+{
+    struct ue_context *ctx;
+
+    if (!e)
+        return -1;
+    ctx = &e->ctx;
+    ctx->data_wanted = false;
+    engine_drop_session(ctx, UE_SESS_INTERNET, UE_DROP_UE_RELEASE, 0);
+    if (ctx->sm.state != UE_SM_INACTIVE)
+        ue_sm_on_local_release(&ctx->sm);
+    engine_drop_session(ctx, UE_SESS_IMS, UE_DROP_UE_RELEASE, 0);
+    LOG_INF(SM, "PDU sessions released locally: de-registration requested");
+    if (ctx->radio_on) {
+        ctx->host_dereg_pending = true;
+        ctx->host_attach_pending = false;
+    } else {
+        /* Switched off: nothing to send, no timer; only the host's wish. */
+        (void)ue_mm_request_deregistration(&ctx->mm, 0);
+    }
+    ctx->changed_flags |= UE_ENGINE_CHANGED_MM | UE_ENGINE_CHANGED_SM;
+    ue_context_refresh_snapshot(ctx);
+    return 0;
+}
+
+int ue_engine_request_attach(struct ue_engine *e)
+{
+    if (!e)
+        return -1;
+    /* After a de-registration not yet taken by the tick: in that order. */
+    if (e->ctx.host_dereg_pending)
+        e->ctx.host_attach_pending = true;
+    else
+        ue_mm_request_attach(&e->ctx.mm);
+    e->ctx.changed_flags |= UE_ENGINE_CHANGED_MM;
+    ue_context_refresh_snapshot(&e->ctx);
+    return 0;
 }

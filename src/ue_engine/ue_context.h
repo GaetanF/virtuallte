@@ -101,6 +101,9 @@ struct ue_context {
     /* 5GMM was REGISTERED at the last engine tick: its leaving that state
      * ends the IMS session once. */
     bool mm_registered_seen;
+    /* A de-registration (and then an attach) the host asked for, taken by
+     * the next engine tick at the engine's time: T3521 starts on it. */
+    bool host_dereg_pending, host_attach_pending;
     /*
      * Authentication is under way on this N1 connection: an Authentication
      * Request arrived at auth_challenge_ms and no Security Mode Command,

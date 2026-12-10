@@ -52,6 +52,20 @@ int ue_engine_set_radio(struct ue_engine *engine, bool on);
 int ue_engine_request_register(struct ue_engine *engine);
 int ue_engine_request_periodic_update(struct ue_engine *engine);
 int ue_engine_request_mobility_update(struct ue_engine *engine);
+/*
+ * The host de-registers the UE from the 5GS (+CGATT=0, the MBIM
+ * PACKET_SERVICE Detach set): both PDU sessions released locally, then the
+ * UE-initiated "normal de-registration" (TS 24.501 §5.5.2.2) when
+ * registered. No registration follows until ue_engine_request_attach. The
+ * 5G-GUTI and the security context are kept. Returns 0, -1 without engine.
+ */
+int ue_engine_request_deregistration(struct ue_engine *e);
+/*
+ * The host attaches the UE (+CGATT=1, the MBIM PACKET_SERVICE Attach set):
+ * registration is allowed again and requested. Returns 0, -1 without
+ * engine.
+ */
+int ue_engine_request_attach(struct ue_engine *e);
 #ifdef VLTE_TEST_HOOKS
 /*
  * Test builds only: the UE deletes its 5G NAS security contexts, current

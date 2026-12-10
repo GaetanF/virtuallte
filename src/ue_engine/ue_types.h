@@ -77,6 +77,8 @@ enum ue_mm_last_cause {
     UE_MM_CAUSE_NW_DEREGISTERED,
     /* An Authentication Reject took the UE to DEREGISTERED. */
     UE_MM_CAUSE_AUTH_REJECTED,
+    /* The host de-registered the UE (UE-initiated de-registration). */
+    UE_MM_CAUSE_UE_DEREGISTERED,
 };
 
 enum ue_sm_procedure {

@@ -621,6 +621,12 @@ static int decode_mm_message(const uint8_t *pdu, size_t len,
         walk_deregistration_request(pdu, len, 4, event);
         return 0;
 
+    case NAS_MSG_DEREGISTRATION_ACCEPT_UE:
+        /* Deregistration Accept, UE originating (§8.2.13): the message type
+         * alone. */
+        event->type = UE_NAS_EVENT_DEREGISTRATION_ACCEPT_UE;
+        return 0;
+
     case NAS_MSG_AUTHENTICATION_REJECT:
         /* §8.2.5: the EAP message it may carry is not used (5G AKA). */
         event->type = UE_NAS_EVENT_AUTHENTICATION_REJECT;
