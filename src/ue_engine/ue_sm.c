@@ -396,7 +396,8 @@ unsigned ue_sm_tick(struct ue_sm_ctx *sm, uint64_t now_ms, bool mm_registered,
 
     /* §5.3.1.3 b: the UE waits for the release of N1 or for T3540's stop
      * before initiating NAS signalling, 5GSM requests included: what would
-     * start or leave stays as it is, timers and local ends go on. */
+     * start, leave or be retransmitted stays as it is, and T3580's expiry
+     * is frozen with it; the release wait and local ends go on. */
     /*
      * A disconnect starts the UE-requested release of an active session,
      * which consumes it; a release already running goes on under its wait

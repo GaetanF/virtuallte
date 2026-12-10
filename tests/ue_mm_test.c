@@ -1887,6 +1887,56 @@ static void test_dereg_waits_for_t3540_after_accept(void)
 }
 
 /*
+ * §5.3.1.3 b: a registration update the UE initiates while T3540 runs after
+ * an Accept waits like the rest of the NAS signalling (24501.txt:3681); only
+ * the update started on a change of the TAI stops T3540 (24501.txt:3677). A
+ * held update starts when the network's signalling stops T3540, or after the
+ * release its expiry makes. The user-plane resources set up stop T3540
+ * (24501.txt:3667).
+ */
+static void test_update_waits_for_t3540_after_accept(void)
+{
+    struct ue_mm_ctx mm;
+    struct ue_mm_env connected = env_cell;
+
+    connected.n1_connected = true;
+
+    mm_registered_idle_procedure(&mm);
+    ue_mm_start_t3540_after_accept(&mm, 1000);
+    ue_mm_request_mobility_update(&mm);
+    assert(mm.register_requested && mm.procedure == UE_MM_PROC_IDLE);
+    assert(ue_mm_tick(&mm, 2000, &connected) == UE_MM_ACT_NONE);
+    assert(mm.procedure == UE_MM_PROC_IDLE);
+    ue_mm_on_network_common_procedure(&mm);
+    assert(ue_mm_tick(&mm, 2500, &connected) & UE_MM_ACT_START_REGISTRATION);
+    assert(mm.procedure == UE_MM_PROC_REGISTRATION);
+
+    /* The expiry's release, then the update. */
+    mm_registered_idle_procedure(&mm);
+    ue_mm_start_t3540_after_accept(&mm, 1000);
+    ue_mm_request_periodic_update(&mm);
+    assert(mm.procedure == UE_MM_PROC_IDLE);
+    assert(ue_mm_tick(&mm, 1000 + UE_MM_T3540_MS, &connected) &
+           UE_MM_ACT_LOCAL_RELEASE_N1);
+
+    /* A change of the TAI stops T3540 and the update goes. */
+    mm_registered_idle_procedure(&mm);
+    ue_mm_start_t3540_after_accept(&mm, 1000);
+    ue_mm_on_tai_changed(&mm);
+    assert(!ue_nas_timer_running(&mm.timers.t3540));
+    assert(mm.register_requested);
+
+    /* The user plane set up stops it. */
+    mm_registered_idle_procedure(&mm);
+    ue_mm_start_t3540_after_accept(&mm, 1000);
+    ue_mm_on_user_plane_set_up(&mm);
+    assert(!ue_nas_timer_running(&mm.timers.t3540) &&
+           !ue_mm_n1_signalling_held(&mm));
+    printf("  an update waits for a T3540 started after an Accept, but for "
+           "a TAI change ok\n");
+}
+
+/*
  * A Configuration Update Command with "registration requested" (§5.4.4.3,
  * 24501.txt:5710): the registration update for mobility and periodic
  * registration update (§5.5.1.3.2 c) starts after the release of the N1
@@ -4361,6 +4411,7 @@ int main(void)
     test_forbidden_plmn_refuses_every_registration();
     test_t3540_after_accept_stopped_by_network_signalling();
     test_dereg_waits_for_t3540_after_accept();
+    test_update_waits_for_t3540_after_accept();
     test_cause3_unprotected_counter_not_invalid();
     test_cause3_unprotected_max_then_invalid();
     test_cause12_unprotected_normal_handling();

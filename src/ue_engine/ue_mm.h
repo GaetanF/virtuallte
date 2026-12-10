@@ -205,6 +205,8 @@ struct ue_mm_ctx {
     /* A de-registration the host asked for while T3540 runs after an
      * Accept (§5.3.1.3 b): it starts once T3540 has ended. */
     bool dereg_after_t3540;
+    /* A registration request waits for T3540 (§5.3.1.3 b) to be stopped. */
+    bool registration_held_by_t3540;
 };
 
 void ue_mm_init(struct ue_mm_ctx *mm, bool radio_on, bool sim_present);

@@ -2836,6 +2836,14 @@ static bool answer_awaited(struct engine_rig *r)
     return ue_mm_answer_awaited(&r->e.ctx.mm);
 }
 
+static void network_releases_for_t3540(struct engine_rig *r)
+{
+    if (ue_mm_n1_signalling_held(&r->e.ctx.mm)) {
+        rig_send_rrc_release(r);
+        (void)rig_pump(r, 300, NULL);
+    }
+}
+
 static void accept_with_tai(struct engine_rig *r, struct rig_sec *s,
                             const uint8_t *tai, size_t tai_len)
 {
@@ -2844,6 +2852,10 @@ static void accept_with_tai(struct engine_rig *r, struct rig_sec *s,
     int n;
 
     if (!ue_mm_answer_awaited(&r->e.ctx.mm)) {
+        /* An update accepted from idle without a follow-on request leaves
+         * T3540 running (§5.3.1.3 b): the network releases the connection,
+         * as it is expected to, before the next update is initiated. */
+        network_releases_for_t3540(r);
         assert(ue_engine_request_mobility_update(&r->e) == 0);
         (void)rig_settle(r);
         assert(rig_pump(r, 5000, answer_awaited));
@@ -2892,6 +2904,7 @@ static void test_tai_list_lifetime(void)
            memcmp(r.e.ctx.tai_list, list2, sizeof(list2)) == 0);
 
     /* Registration not accepted: the UE is deregistered, the list goes. */
+    network_releases_for_t3540(&r);
     assert(ue_engine_request_periodic_update(&r.e) == 0);
     (void)rig_settle(&r);
     rl = nb_registration_reject(rej, sizeof(rej), 3, -1, -1);
@@ -8792,9 +8805,8 @@ static void test_dereg_waits_for_t3540(void)
     static const uint8_t cuc_ack_req[] = { 0x7e, 0x00, 0x54, 0xd1 };
     static struct engine_rig r;
     struct rig_sec s;
-    uint8_t plain[256];
     uint64_t t3540;
-    int before, n;
+    int before;
 
     rig_registered_in_t3540(&r, &s);
     t3540 = r.e.ctx.mm.timers.t3540.expires_ms;
@@ -8815,12 +8827,15 @@ static void test_dereg_waits_for_t3540(void)
     assert(!r.e.ctx.mm.dereg_after_t3540);
     assert(ue_nas_timer_running(&r.e.ctx.mm.timers.t3521));
     assert(rig_wait_ul(&r, before + 1, 3000));
-    (void)n; (void)plain;
     (void)ue_engine_set_radio(&r.e, false);
     rig_deinit(&r);
 
     /* T3540's expiry releases N1 first; the request then opens a new
      * connection (RRC setup) carrying it. */
+    {
+    uint8_t plain[256];
+    int n;
+
     rig_registered_in_t3540(&r, &s);
     t3540 = r.e.ctx.mm.timers.t3540.expires_ms;
     assert(ue_engine_request_deregistration(&r.e) == 0);
@@ -8834,9 +8849,131 @@ static void test_dereg_waits_for_t3540(void)
                              plain, sizeof(plain));
     assert(n > 3 && plain[0] == 0x7e && plain[2] == 0x45);  /* Dereg Req */
     assert(!r.e.ctx.mm.dereg_after_t3540);
+    }
     (void)ue_engine_set_radio(&r.e, false);
     rig_deinit(&r);
     printf("  a de-registration waits for T3540's stop or expiry ok\n");
+}
+
+static bool update_running(struct engine_rig *r)
+{
+    return r->e.ctx.mm.procedure == UE_MM_PROC_REGISTRATION;
+}
+
+
+/*
+ * A registration update the host asks for while T3540 runs after an Accept
+ * does not leave before T3540's end (§5.3.1.3 b); the network's signalling
+ * that stops T3540 lets it go on the same connection, and so does the
+ * expiry, on a new one. The user plane set up stops T3540.
+ */
+static void test_update_waits_for_t3540(void)
+{
+    static const uint8_t cuc_ack_req[] = { 0x7e, 0x00, 0x54, 0xd1 };
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint64_t t3540;
+    int before;
+
+    rig_registered_in_t3540(&r, &s);
+    t3540 = r.e.ctx.mm.timers.t3540.expires_ms;
+    before = r.ul_nas;
+    assert(ue_engine_request_mobility_update(&r.e) == 0);
+    (void)rig_pump(&r, 300, NULL);
+    (void)rig_settle(&r);
+    assert(r.ul_nas == before);
+    assert(r.e.ctx.mm.register_requested &&
+           r.e.ctx.mm.procedure == UE_MM_PROC_IDLE);
+    assert(!rig_run_until(&r, t3540 - rig_now(&r) - 1000, 100, t3540_ended));
+    assert(r.ul_nas == before);
+    send_protected_settle(&r, &s, cuc_ack_req, sizeof(cuc_ack_req));
+    assert(!ue_nas_timer_running(&r.e.ctx.mm.timers.t3540));
+    assert(rig_pump(&r, 2000, update_running));
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+
+    rig_registered_in_t3540(&r, &s);
+    t3540 = r.e.ctx.mm.timers.t3540.expires_ms;
+    assert(ue_engine_request_mobility_update(&r.e) == 0);
+    (void)rig_settle(&r);
+    setups_wanted = r.setup_completes + 1;
+    (void)rig_run_until(&r, t3540 - rig_now(&r) + 100, 100, NULL);
+    assert(rig_now(&r) >= t3540);
+    assert(rig_pump(&r, 5000, setups_reached));
+    assert(r.last_setup_nas[2] == 0x41 || r.last_setup_nas[1] == NAS_RIG_SHT_INT);
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  an update waits for T3540's stop or expiry ok\n");
+}
+
+static void test_t3540_after_accept_stopped_by_user_plane(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+
+    rig_registered_in_t3540(&r, &s);
+    bind_host_session(&r.e);
+    rig_tick(&r);
+    assert(r.e.ctx.up.state == UE_UP_ACTIVE);
+    assert(!ue_nas_timer_running(&r.e.ctx.mm.timers.t3540));
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  T3540 after an Accept stopped by the user plane ok\n");
+}
+
+/*
+ * After T3540's expiry and the local release of N1, what was held goes on
+ * from the engine's own state changes: the expiry changes the progress mark
+ * (the timer stops, RRC goes idle), so the worker ticks again at once with
+ * no time passing and no backstop; the next deadline before the expiry is
+ * T3540's.
+ */
+static void test_tick_follows_t3540_expiry(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    struct ue_engine_progress a, b;
+    uint64_t t3540, t;
+
+    rig_registered_in_t3540(&r, &s);
+    t3540 = r.e.ctx.mm.timers.t3540.expires_ms;
+    assert(ue_engine_next_deadline(&r.e) == t3540);
+    assert(ue_engine_request_deregistration(&r.e) == 0);
+    (void)rig_settle(&r);
+    assert(r.e.ctx.mm.dereg_after_t3540);
+    t = t3540 + 1000000;           /* well past: the rig clock is not used */
+    ue_engine_progress_mark(&r.e, &a);
+    assert(ue_engine_tick(&r.e, t) == 0);
+    ue_engine_progress_mark(&r.e, &b);
+    assert(memcmp(&a, &b, sizeof(a)) != 0);     /* the worker ticks again */
+    assert(r.e.ctx.rrc_state == UE_RRC_IDLE);
+    assert(r.e.ctx.mm.dereg_after_t3540);
+    ue_engine_progress_mark(&r.e, &a);
+    assert(ue_engine_tick(&r.e, t) == 0);        /* the same instant */
+    ue_engine_progress_mark(&r.e, &b);
+    assert(memcmp(&a, &b, sizeof(a)) != 0);
+    assert(!r.e.ctx.mm.dereg_after_t3540);
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+
+    rig_registered_in_t3540(&r, &s);
+    t3540 = r.e.ctx.mm.timers.t3540.expires_ms;
+    assert(ue_engine_request_connect(&r.e, "internet") == 0);
+    (void)rig_settle(&r);
+    assert(r.e.ctx.sm.state == UE_SM_INACTIVE);
+    t = t3540 + 1000000;
+    ue_engine_progress_mark(&r.e, &a);
+    assert(ue_engine_tick(&r.e, t) == 0);
+    ue_engine_progress_mark(&r.e, &b);
+    assert(memcmp(&a, &b, sizeof(a)) != 0);
+    ue_engine_progress_mark(&r.e, &a);
+    assert(ue_engine_tick(&r.e, t) == 0);
+    assert(r.e.ctx.sm.state == UE_SM_ESTABLISHING);
+    printf("  after T3540's expiry the held request starts on the engine's "
+           "own next tick: rrc=%d request_unsent=%d ok\n",
+           (int)r.e.ctx.rrc_state, (int)r.e.ctx.sm.request_unsent);
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
 }
 
 int main(void)
@@ -9000,6 +9137,9 @@ int main(void)
     test_update_without_pending_has_no_for();
     test_5gsm_request_waits_for_t3540();
     test_dereg_waits_for_t3540();
+    test_update_waits_for_t3540();
+    test_t3540_after_accept_stopped_by_user_plane();
+    test_tick_follows_t3540_expiry();
     printf("ue_engine_ran_test: all passed\n");
     return 0;
 }
