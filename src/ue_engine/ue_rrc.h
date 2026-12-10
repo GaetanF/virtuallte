@@ -233,4 +233,31 @@ struct ue_rrc_sib1 {
 int ue_rrc_decode_sib1(const uint8_t *data, size_t len,
                        struct ue_rrc_sib1 *out);
 
+/* PagingRecordList (TS 38.331 clause 6.2.2): SIZE (1..maxNrofPageRec). */
+#define UE_RRC_PAGING_MAX_RECORDS 32
+
+/*
+ * The paging records of a PCCH-Message. A record is an NG-5G-S-TMSI
+ * (is_s_tmsi, id48 is its 48 bits: AMF Set ID, AMF Pointer, 5G-TMSI) or a
+ * fullI-RNTI (!is_s_tmsi, id48 is its 40 bits).
+ */
+struct ue_rrc_paging {
+    uint8_t n;
+    struct {
+        bool is_s_tmsi;
+        uint64_t id48;
+    } rec[UE_RRC_PAGING_MAX_RECORDS];
+};
+
+/*
+ * Decode a PCCH-Message (UPER) that carries a Paging. Returns 0 on success
+ * (n is 0 when the pagingRecordList is absent), 1 for a well-formed message
+ * that is not a Paging (spare1, messageClassExtension: nothing is stored),
+ * -1 for one that is malformed or truncated inside the record list, or
+ * whose identity is a choice this decoder does not know. On -1, out is
+ * cleared (n == 0): what was read before the damage is not kept.
+ */
+int ue_rrc_decode_pcch(const uint8_t *buf, size_t len,
+                       struct ue_rrc_paging *out);
+
 #endif

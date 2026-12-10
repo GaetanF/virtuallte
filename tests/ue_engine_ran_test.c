@@ -1549,6 +1549,231 @@ static void test_paging_vector_two_records_golden(void)
     printf("  paging vector, two records, golden ok\n");
 }
 
+/* --- PCCH Paging: decoding and recognition of the records for this UE ----- */
+
+/* 5G-GUTI of MCC 208 MNC 01, AMF Region 1, Set 1, Pointer 0, 5G-TMSI 1:
+ * its 5G-S-TMSI is 0x004000000001. */
+static const uint8_t paging_guti[] = { 0xf2, 0x02, 0xf8, 0x10, 0x01, 0x00,
+                                       0x40, 0x00, 0x00, 0x00, 0x01 };
+#define PAGING_MY_TMSI 0x004000000001ull
+
+static void paging_rig_idle(struct engine_rig *r, bool with_guti)
+{
+    rig_init(r, "208010123456789");
+    assert(ue_engine_set_radio(&r->e, true) == 0);
+    r->answer_setup = false;
+    assert(rig_pump(r, 2000, setup_requested));
+    if (with_guti) {
+        memcpy(r->e.ctx.guti, paging_guti, sizeof(paging_guti));
+        r->e.ctx.guti_len = sizeof(paging_guti);
+    }
+}
+
+static void paging_rig_end(struct engine_rig *r)
+{
+    (void)ue_engine_set_radio(&r->e, false);
+    rig_deinit(r);
+}
+
+/* The NR0-8 golden vector, then a list with a fullI-RNTI first, written bit
+ * by bit: 0 0 100 00001 (two records), 0 0 0 1 and 40 bits of I-RNTI
+ * 0x1122334455, 0 0 0 0 and 48 bits 0x010203040506. */
+static void test_decode_pcch_golden(void)
+{
+    static const uint8_t golden[] = { 0x20, 0x00, 0x04, 0x08, 0x0c, 0x10,
+                                      0x14, 0x18 };
+    struct ue_rrc_paging p;
+    uint8_t mixed[16];
+    struct rrc_pcch_bits w = { .buf = mixed, .cap = sizeof(mixed) };
+
+    assert(ue_rrc_decode_pcch(golden, sizeof(golden), &p) == 0);
+    assert(p.n == 1 && p.rec[0].is_s_tmsi && p.rec[0].id48 == 0x010203040506ull);
+
+    rrc_pcch_put(&w, 0x081, 10);
+    rrc_pcch_put(&w, 1, 4);
+    rrc_pcch_put(&w, 0x1122334455ull, 40);
+    rrc_pcch_put(&w, 0, 4);
+    rrc_pcch_put(&w, 0x010203040506ull, 48);
+    assert(ue_rrc_decode_pcch(mixed, (w.nbits + 7) / 8, &p) == 0);
+    assert(p.n == 2);
+    assert(!p.rec[0].is_s_tmsi && p.rec[0].id48 == 0x1122334455ull);
+    assert(p.rec[1].is_s_tmsi && p.rec[1].id48 == 0x010203040506ull);
+    printf("  decode pcch golden ok\n");
+}
+
+static void test_decode_pcch_truncated_and_other(void)
+{
+    static const uint8_t golden[] = { 0x20, 0x00, 0x04, 0x08, 0x0c, 0x10,
+                                      0x14, 0x18 };
+    uint64_t ids[RRC_PCCH_MAX_RECORDS];
+    uint8_t buf[RRC_PCCH_MAX_RECORDS * 7 + 4];
+    struct ue_rrc_paging p;
+    int len;
+
+    /* every prefix that cuts the identity short is refused, and clears out */
+    for (size_t cut = 0; cut < sizeof(golden) - 1; cut++) {
+        p.n = 9;
+        assert(ue_rrc_decode_pcch(golden, cut, &p) == -1);
+        assert(p.n == 0);
+    }
+    assert(ue_rrc_decode_pcch(NULL, 4, &p) == -1);
+
+    /* 32 records, the most the list takes; cut in the last one */
+    for (int i = 0; i < RRC_PCCH_MAX_RECORDS; i++)
+        ids[i] = 0x100000000000ull + (uint64_t)i;
+    len = rrc_pcch_build_paging(buf, sizeof(buf), ids, RRC_PCCH_MAX_RECORDS);
+    assert(len > 0);
+    assert(ue_rrc_decode_pcch(buf, (size_t)len, &p) == 0);
+    assert(p.n == 32 && p.rec[31].id48 == ids[31]);
+    assert(ue_rrc_decode_pcch(buf, (size_t)len - 1, &p) == -1);
+    assert(p.n == 0);
+    /* 33 is not codable: the 5-bit length stops at 32 */
+    assert(rrc_pcch_build_paging(buf, sizeof(buf), ids, 33) == -1);
+
+    /* spare1 and messageClassExtension are well-formed, not a Paging */
+    {
+        static const uint8_t spare1[] = { 0x40 }, ext[] = { 0x80 };
+
+        assert(ue_rrc_decode_pcch(spare1, 1, &p) == 1 && p.n == 0);
+        assert(ue_rrc_decode_pcch(ext, 1, &p) == 1 && p.n == 0);
+    }
+    /* a Paging without pagingRecordList carries no record */
+    {
+        static const uint8_t none[] = { 0x00 };
+
+        assert(ue_rrc_decode_pcch(none, 1, &p) == 0 && p.n == 0);
+    }
+    /* an identity choice added by a later release cannot be read */
+    {
+        static const uint8_t added[] = { 0x20, 0x08, 0x00, 0x00, 0x00, 0x00,
+                                         0x00, 0x00, 0x00 };
+
+        assert(ue_rrc_decode_pcch(added, sizeof(added), &p) == -1);
+    }
+    printf("  decode pcch truncation and other messages ok\n");
+}
+
+static void test_paging_for_other_ue_ignored(void)
+{
+    static struct engine_rig r;
+    const uint64_t other = 0x004000000002ull;
+
+    paging_rig_idle(&r, true);
+    rig_send_paging(&r, &other, 1);
+    assert(rig_pump(&r, 200, NULL) || true);
+    assert(r.e.ctx.paging_ignored_other == 1);
+    assert(r.e.ctx.paging_matched == 0 && r.e.ctx.paging_malformed == 0);
+    assert(r.setup_requests == 1);
+    paging_rig_end(&r);
+    printf("  paging for another UE ignored ok\n");
+}
+
+/* Counted per message, not per record: three records, none ours, is 1. */
+static void test_paging_ignored_counts_messages(void)
+{
+    static struct engine_rig r;
+    const uint64_t others[3] = { 0x1, 0x2, 0x3 };
+
+    paging_rig_idle(&r, true);
+    rig_send_paging(&r, others, 3);
+    rig_send_paging(&r, others, 3);
+    assert(rig_pump(&r, 200, NULL) || true);
+    assert(r.e.ctx.paging_ignored_other == 2);
+    assert(r.e.ctx.paging_matched == 0);
+    paging_rig_end(&r);
+    printf("  paging ignored counted per message ok\n");
+}
+
+static void test_paging_mixed_list_matches(void)
+{
+    static struct engine_rig r;
+    const uint64_t ids[3] = { 0x004000000002ull, PAGING_MY_TMSI,
+                              0x004000000003ull };
+
+    paging_rig_idle(&r, true);
+    rig_send_paging(&r, ids, 3);
+    assert(rig_pump(&r, 200, NULL) || true);
+    assert(r.e.ctx.paging_matched == 1);
+    assert(r.e.ctx.paging_ignored_other == 0);
+    assert(r.setup_requests == 1);          /* not acted on */
+    paging_rig_end(&r);
+    printf("  paging mixed list matches ok\n");
+}
+
+/* A fullI-RNTI record never matches, and does not hide the record after it. */
+static void test_paging_full_irnti_skipped(void)
+{
+    static struct engine_rig r;
+    uint8_t pdu[16];
+    struct rrc_pcch_bits w = { .buf = pdu, .cap = sizeof(pdu) };
+
+    paging_rig_idle(&r, true);
+    rrc_pcch_put(&w, 0x081, 10);
+    rrc_pcch_put(&w, 1, 4);
+    rrc_pcch_put(&w, 0x0040000001ull, 40);   /* looks like ours, is an I-RNTI */
+    rrc_pcch_put(&w, 0, 4);
+    rrc_pcch_put(&w, PAGING_MY_TMSI, 48);
+    rig_send_rrc(&r, UE_RRC_CHANNEL_PCCH, pdu, (w.nbits + 7) / 8);
+    assert(rig_pump(&r, 200, NULL) || true);
+    assert(r.e.ctx.paging_matched == 1);
+
+    /* an I-RNTI alone is for nobody here */
+    w.nbits = 0;
+    rrc_pcch_put(&w, 0x080, 10);
+    rrc_pcch_put(&w, 1, 4);
+    rrc_pcch_put(&w, 0x0040000001ull, 40);
+    rig_send_rrc(&r, UE_RRC_CHANNEL_PCCH, pdu, (w.nbits + 7) / 8);
+    assert(rig_pump(&r, 200, NULL) || true);
+    assert(r.e.ctx.paging_matched == 1);
+    assert(r.e.ctx.paging_ignored_other == 1);
+    paging_rig_end(&r);
+    printf("  paging fullI-RNTI never matches ok\n");
+}
+
+static void test_paging_without_guti_ignored(void)
+{
+    static struct engine_rig r;
+    const uint64_t ids[1] = { PAGING_MY_TMSI };
+
+    paging_rig_idle(&r, false);
+    assert(r.e.ctx.guti_len == 0);
+    rig_send_paging(&r, ids, 1);
+    assert(rig_pump(&r, 200, NULL) || true);
+    assert(r.e.ctx.paging_matched == 0);
+    assert(r.e.ctx.paging_ignored_other == 1);
+    paging_rig_end(&r);
+    printf("  paging without a 5G-GUTI ignored ok\n");
+}
+
+/* A paging in a tracking area that is forbidden is still recognised. */
+static void test_paging_in_forbidden_ta_matches(void)
+{
+    static struct engine_rig r;
+    const uint64_t ids[1] = { PAGING_MY_TMSI };
+
+    paging_rig_idle(&r, true);
+    r.e.ctx.mm.ta_forbidden = true;
+    rig_send_paging(&r, ids, 1);
+    assert(rig_pump(&r, 200, NULL) || true);
+    assert(r.e.ctx.paging_matched == 1);
+    paging_rig_end(&r);
+    printf("  paging in a forbidden tracking area matches ok\n");
+}
+
+static void test_paging_malformed_dropped(void)
+{
+    static struct engine_rig r;
+    static const uint8_t cut[] = { 0x20, 0x00, 0x04, 0x08 };
+
+    paging_rig_idle(&r, true);
+    rig_send_rrc(&r, UE_RRC_CHANNEL_PCCH, cut, sizeof(cut));
+    assert(rig_pump(&r, 200, NULL) || true);
+    assert(r.e.ctx.paging_malformed == 1);
+    assert(r.e.ctx.paging_matched == 0 && r.e.ctx.paging_ignored_other == 0);
+    paging_rig_end(&r);
+    printf("  paging malformed dropped ok\n");
+}
+
 /* --- reproductions of current recovery behaviour --------------------------
  *
  * Each repro_* test asserts what the engine does today, defect included, so
@@ -12555,6 +12780,15 @@ int main(void)
     test_fb_release_erases_context();
     test_paging_vector_golden();
     test_paging_vector_two_records_golden();
+    test_decode_pcch_golden();
+    test_decode_pcch_truncated_and_other();
+    test_paging_for_other_ue_ignored();
+    test_paging_ignored_counts_messages();
+    test_paging_mixed_list_matches();
+    test_paging_full_irnti_skipped();
+    test_paging_without_guti_ignored();
+    test_paging_in_forbidden_ta_matches();
+    test_paging_malformed_dropped();
     repro_reject_loop_unbounded();
     test_loss_after_setup_complete_resets_window();
     test_three_silent_core_windows_keep_trying();

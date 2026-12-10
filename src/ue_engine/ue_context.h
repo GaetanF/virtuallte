@@ -78,6 +78,13 @@ struct ue_context {
     uint32_t rrc_gen;
     /* Dedicated downlink dropped for arriving outside an RRC connection. */
     uint64_t dl_dcch_stale;
+    /* PCCH Paging messages, each counted once: with a record for this UE's
+     * current 5G-S-TMSI (matched), with records and none for it, which
+     * includes a UE that stores no 5G-GUTI (ignored_other), and not
+     * decodable (malformed). A message is not counted per record. */
+    uint64_t paging_matched;
+    uint64_t paging_ignored_other;
+    uint64_t paging_malformed;
     /* The RLS link identity was renewed by a local release of N1: no
      * RRCSetupRequest until the serving cell has acknowledged twice the
      * heartbeats counted from sti_ack_base (ran.hb_ack_seq). Counters only,

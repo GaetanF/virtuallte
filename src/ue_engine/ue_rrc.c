@@ -797,3 +797,65 @@ int ue_rrc_decode_sib1(const uint8_t *data, size_t len,
     }
     return 0;
 }
+
+/*
+ * PCCH-Message / Paging (TS 38.331 clauses 6.2.2 and 6.3.2, UPER). The
+ * bits read: PCCH-MessageType choice (c1 / messageClassExtension), c1
+ * choice (paging / spare1), the three presence bits of Paging, the
+ * PagingRecordList length (SIZE (1..32), coded as n - 1 on five bits) and
+ * per record its extension marker, the presence bit of accessType, the
+ * identity's extension marker and its choice (ng-5G-S-TMSI 48 bits /
+ * fullI-RNTI 40 bits). accessType is an ENUMERATED with one value: no bit.
+ * What follows the list is not read.
+ */
+int ue_rrc_decode_pcch(const uint8_t *buf, size_t len,
+                       struct ue_rrc_paging *out)
+{
+    struct ue_rrc_bitreader br;
+    uint64_t v, opt, n, rec_ext, rec_opt, id_ext, id_choice, id;
+    uint32_t i;
+
+    if (!buf || !out)
+        return -1;
+    memset(out, 0, sizeof(*out));
+    ue_rrc_br_init(&br, buf, len);
+    if (sib1_bits(&br, 1, &v) < 0)
+        return -1;
+    if (v != 0)                              /* messageClassExtension */
+        return 1;
+    if (sib1_bits(&br, 1, &v) < 0)
+        return -1;
+    if (v != 0)                              /* spare1 */
+        return 1;
+    if (sib1_bits(&br, 3, &opt) < 0)
+        return -1;
+    if (!(opt & 4))                          /* pagingRecordList absent */
+        return 0;
+    if (sib1_bits(&br, 5, &n) < 0)
+        return -1;
+    n += 1;                                  /* <= 32 by the 5-bit coding */
+    for (i = 0; i < n; i++) {
+        if (sib1_bits(&br, 1, &rec_ext) < 0 ||
+            sib1_bits(&br, 1, &rec_opt) < 0 ||
+            sib1_bits(&br, 1, &id_ext) < 0)
+            goto bad;
+        (void)rec_opt;
+        if (id_ext)                          /* identity added later: unknown */
+            goto bad;
+        if (sib1_bits(&br, 1, &id_choice) < 0)
+            goto bad;
+        if (sib1_bits(&br, id_choice ? 40 : 48, &id) < 0)
+            goto bad;
+        out->rec[i].is_s_tmsi = (id_choice == 0);
+        out->rec[i].id48 = id;
+        /* accessType: no bit. The additions of a record that has them are
+         * skipped as open types. */
+        if (rec_ext && sib1_skip_additions(&br) < 0)
+            goto bad;
+    }
+    out->n = (uint8_t)n;
+    return 0;
+bad:
+    memset(out, 0, sizeof(*out));
+    return -1;
+}

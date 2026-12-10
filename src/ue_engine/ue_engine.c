@@ -3133,9 +3133,61 @@ static bool engine_check_tai(struct ue_context *ctx, uint64_t now_ms)
 }
 
 /*
+ * Whether a paging record is for this UE: an NG-5G-S-TMSI equal to the
+ * current 5G-S-TMSI (AMF Set ID, AMF Pointer, 5G-TMSI) of the stored 5G-GUTI
+ * (TS 38.304 clause 7.1, TS 23.003 clause 2.10.1). A fullI-RNTI never
+ * matches: there is no RRC Inactive. Without a 5G-GUTI nothing matches. The
+ * tracking area is not looked at: a paging is answered in a forbidden one
+ * too (TS 24.501 clauses 5.2.3.2.3 g and 5.2.3.2.7 b).
+ */
+static bool engine_paged(const struct ue_context *ctx,
+                         const struct ue_rrc_paging *p)
+{
+    uint64_t mine;
+    unsigned i;
+
+    if (!ue_guti_to_s_tmsi(ctx->guti, ctx->guti_len, &mine))
+        return false;
+    for (i = 0; i < p->n; i++)
+        if (p->rec[i].is_s_tmsi && p->rec[i].id48 == mine)
+            return true;
+    return false;
+}
+
+static void engine_handle_paging(struct ue_context *ctx,
+                                 const struct ue_ran_rrc_meta *meta,
+                                 const uint8_t *pdu, size_t len)
+{
+    struct ue_rrc_paging p;
+    int rc = ue_rrc_decode_pcch(pdu, len, &p);
+
+    if (rc < 0) {
+        ctx->paging_malformed++;
+        LOG_DBG(RRC, "PCCH of %zu bytes from gNB %016llx not decodable: dropped",
+                len, (unsigned long long)meta->cell_sti);
+        return;
+    }
+    if (rc > 0 || p.n == 0)
+        return;                              /* not a Paging, or no record */
+    if (engine_paged(ctx, &p)) {
+        ctx->paging_matched++;
+        LOG_INF(RRC, "paging for this UE from gNB %016llx (%u record%s)",
+                (unsigned long long)meta->cell_sti, (unsigned)p.n,
+                p.n == 1 ? "" : "s");
+        return;
+    }
+    ctx->paging_ignored_other++;
+    LOG_DBG(RRC, "paging of %u record%s from gNB %016llx: none for this UE",
+            (unsigned)p.n, p.n == 1 ? "" : "s",
+            (unsigned long long)meta->cell_sti);
+}
+
+/*
  * Broadcast RRC (MIB on BCCH-BCH, SIB1 on BCCH-DL-SCH, paging on PCCH):
  * never a dedicated RRC message nor NAS. A SIB1 gives the tracking area
- * code of the gNB for the serving PLMN; the rest is dropped.
+ * code of the gNB for the serving PLMN; a PCCH is decoded for the paging
+ * records meant for this UE (counted, not acted on here); the rest is
+ * dropped.
  */
 static void engine_handle_broadcast(struct ue_context *ctx,
                                     const struct ue_ran_rrc_meta *meta,
@@ -3176,8 +3228,11 @@ static void engine_handle_broadcast(struct ue_context *ctx,
             (void)engine_check_tai(ctx, now_ms);
         return;
     }
-    /* MIB, other system information and PCCH, until the paging decoder
-     * takes it from here. */
+    if (meta->channel == UE_RRC_CHANNEL_PCCH) {
+        engine_handle_paging(ctx, meta, pdu, len);
+        return;
+    }
+    /* MIB and other system information. */
     LOG_TRC(RRC, "broadcast ch=%u %zu bytes from cell %d (sti %016llx) dropped",
             meta->channel, len, meta->cell_id,
             (unsigned long long)meta->cell_sti);
