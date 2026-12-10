@@ -167,9 +167,14 @@ static int mm_cause_lookup_protected(uint8_t cause, enum ue_mm_reject_ctx rc,
     switch (cause) {
     case 3: case 6: case 7:
         /* 5U3, all deleted, USIM invalid for 5GS until switched off,
-         * DEREGISTERED.NO-SUPI; the attempt counter is not touched. */
+         * DEREGISTERED.NO-SUPI; the attempt counter is not touched. The
+         * message was integrity checked: the counter of "SIM/USIM
+         * considered invalid for GPRS services" events goes to its maximum
+         * (24501.txt:7478-7481, 7489-7492, 8858-8860, 8868-8870), so that
+         * T3247's expiry does not make the USIM valid again (4398-4399). */
         mm_row_delete_all(a);
         a->usim_invalid_5gs = true;
+        a->invalid_events_to_max = true;
         a->permanent = true;
         a->us = UE_5U3_ROAMING_NOT_ALLOWED;
         a->next_sub = UE_MM_SUB_NO_SUPI;
@@ -1484,6 +1489,8 @@ static unsigned mm_apply_reject_row(struct ue_mm_ctx *mm, uint8_t gmm_cause,
         mm->attempt_counter = 0;
     if (a->usim_invalid_5gs)
         mm->usim_invalid_5gs = true;
+    if (a->invalid_events_to_max)
+        mm->invalid_for_gprs_events = UE_MM_INVALID_EVENTS_MAX;
     if (a->initial_registration)
         mm_set_pending_initial_registration(mm);
     /* Every row that deletes the TAI list deletes the 5G-GUTI and ngKSI

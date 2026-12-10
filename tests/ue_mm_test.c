@@ -3420,13 +3420,13 @@ static void test_t3247_expiry_restores_usim_below_max(void)
     int i;
 
     memset(&f, 0, sizeof(f));
-    ue_mm_init(&mm, true, true);
-    (void)mm_plain_reject(&mm, 3, 10000);           /* counter 1 */
-    ue_mm_request_register(&mm);
-    ue_mm_transition_to_registering(&mm);
-    ue_mm_on_registration_sent(&mm, 20000);
-    (void)ue_mm_on_registration_reject_ex(&mm, 3, true, false, 0, 21000,
-                                          &env_n1);
+    /* Below the maximum: after one counted event (a plain #3 earlier) the
+     * network de-registers with #7 (9526-9530: the USIM invalid, the
+     * counter not mentioned). T3247 re-validates the USIM. */
+    mm_registered_with(&mm, NULL);
+    mm.invalid_for_gprs_events = 1;
+    (void)ue_mm_on_nw_deregistration(
+        &mm, &(struct ue_mm_nw_dereg){ .has_cause = true, .cause = 7 }, 21000);
     assert(mm.invalid_for_gprs_events == 1);
     assert(mm.usim_invalid_5gs);
     act = ue_mm_on_t3247_expiry(&mm, &f);
@@ -3453,6 +3453,61 @@ static void test_t3247_expiry_restores_usim_below_max(void)
     assert(mm.procedure == UE_MM_PROC_REGISTRATION &&
            mm.pending_reg_type == UE_MM_REG_INITIAL);
     printf("  T3247 expiry restores the USIM below the maximum ok\n");
+}
+
+/*
+ * 24501.txt:7478-7481, 7489-7492 (initial) and 8858-8860, 8868-8870
+ * (update): a #3, #6 or #7 that was "successfully integrity checked by the
+ * NAS" sets the counter of "SIM/USIM considered invalid for GPRS services"
+ * events to its maximum. A running T3247 (4398-4399) then does not make the
+ * USIM valid again: it stays invalid until switch-off or UICC removal.
+ */
+static void test_cause7_protected_not_revalidated_by_t3247(void)
+{
+    static const uint8_t causes[] = { 3, 6, 7 };
+    static const enum ue_mm_reject_ctx rcs[] = {
+        UE_MM_REJ_INITIAL, UE_MM_REJ_UPDATE, UE_MM_REJ_SERVICE };
+    struct ue_forbidden f;
+    size_t i, j;
+
+    memset(&f, 0, sizeof(f));
+    for (i = 0; i < sizeof(causes); i++) {
+        struct ue_mm_ctx mm;
+
+        for (j = 0; j < 3; j++) {
+            assert(lookup(causes[i], rcs[j]).invalid_events_to_max);
+            assert(!lookup_plain(causes[i], rcs[j]).invalid_events_to_max);
+        }
+        ue_mm_init(&mm, true, true);
+        (void)mm_plain_reject(&mm, 12, 10000);      /* T3247 starts */
+        assert(ue_nas_timer_running(&mm.timers.t3247));
+        ue_mm_request_register(&mm);
+        ue_mm_transition_to_registering(&mm);
+        ue_mm_on_registration_sent(&mm, 20000);
+        (void)ue_mm_on_registration_reject_ex(&mm, causes[i], true, false, 0,
+                                              21000, &env_n1);
+        assert(mm.invalid_for_gprs_events == UE_MM_INVALID_EVENTS_MAX);
+        assert(mm.usim_invalid_5gs);
+        assert(ue_nas_timer_running(&mm.timers.t3247));
+        (void)ue_mm_on_t3247_expiry(&mm, &f);
+        assert(mm.usim_invalid_5gs);
+        assert(mm.procedure == UE_MM_PROC_IDLE);
+        ue_mm_on_radio(&mm, false);                 /* switch-off */
+        assert(!mm.usim_invalid_5gs);
+    }
+    /* A protected #7 to an update, with the counter below the maximum. */
+    {
+        struct ue_mm_ctx mm;
+
+        mm_update_sent(&mm, 1000);
+        mm.invalid_for_gprs_events = 1;
+        (void)ue_mm_on_registration_reject_ex(&mm, 7, true, false, 0, 2000,
+                                              &env_n1);
+        assert(mm.invalid_for_gprs_events == UE_MM_INVALID_EVENTS_MAX);
+        assert(mm.usim_invalid_5gs);
+    }
+    printf("  protected #3/#6/#7: counter at the maximum, T3247 does not "
+           "re-validate ok\n");
 }
 
 /*
@@ -4423,6 +4478,7 @@ int main(void)
     test_cause9_unprotected_not_in_list_normal_path();
     test_t3247_expiry_removes_nonint_tas_only();
     test_t3247_expiry_restores_usim_below_max();
+    test_cause7_protected_not_revalidated_by_t3247();
     test_t3247_stopped_on_usim_removal_and_switch_off();
     test_protected_62_then_request_starts_at_once();
     test_t3247_expiry_ends_discarded_wait();

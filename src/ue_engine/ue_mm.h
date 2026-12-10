@@ -98,7 +98,8 @@ enum ue_mm_reject_ctx { UE_MM_REJ_INITIAL, UE_MM_REJ_UPDATE, UE_MM_REJ_SERVICE,
  * removes it; count_invalid_events asks for the counter of "SIM/USIM
  * considered invalid for GPRS services" events (#3, #6, #7: the row
  * applies only while the counter is below its maximum, the protected row
- * after); count_n1_mode for the N1 mode attempt counter (#27); discard for
+ * after); invalid_events_to_max for the protected row of those causes
+ * (24501.txt:7489-7492, 8868-8870); count_n1_mode for the N1 mode attempt counter (#27); discard for
  * a message the UE discards (#62).
  */
 struct ue_mm_cause_actions {
@@ -109,6 +110,7 @@ struct ue_mm_cause_actions {
     bool abnormal, counter_to_5;
     bool permanent;              /* shown to the host as permanent */
     bool start_t3247, ta_nonint, count_invalid_events, count_n1_mode;
+    bool invalid_events_to_max;  /* the events counter goes to its maximum */
     bool discard;
     enum ue_mm_state next_state;
     enum ue_mm_substate next_sub;
