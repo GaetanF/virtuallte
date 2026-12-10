@@ -5988,6 +5988,8 @@ static void test_cause12_protected_limited_service(void)
     assert(r.e.ctx.mm.state == UE_MM_DEREGISTERED);
     assert(r.e.ctx.mm.substate == UE_MM_SUB_LIMITED_SERVICE);
     assert(r.e.ctx.mm.update_status == UE_5U3_ROAMING_NOT_ALLOWED);
+    assert(r.e.ctx.forbidden.n_roaming == 0 &&
+           r.e.ctx.forbidden.n_regional == 0);
     assert(!r.e.ctx.mm.usim_invalid_5gs && !r.e.ctx.mm.register_requested);
     assert(r.e.ctx.guti_len == 0);
     assert_secctx_gone(&r);

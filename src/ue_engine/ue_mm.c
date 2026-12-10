@@ -171,7 +171,8 @@ static int mm_cause_lookup_protected(uint8_t cause, enum ue_mm_reject_ctx rc,
          * message was integrity checked: the counter of "SIM/USIM
          * considered invalid for GPRS services" events goes to its maximum
          * (24501.txt:7478-7481, 7489-7492, 8858-8860, 8868-8870), so that
-         * T3247's expiry does not make the USIM valid again (4398-4399). */
+         * T3247's expiry does not make the USIM valid again (4398-4399).
+         * The service request rows say the same: 10231 (#3, #6), 10241 (#7). */
         mm_row_delete_all(a);
         a->usim_invalid_5gs = true;
         a->invalid_events_to_max = true;
