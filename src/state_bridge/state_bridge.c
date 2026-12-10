@@ -720,6 +720,29 @@ void state_bridge_shutdown_default(void)
     g_default_bridge = NULL;
 }
 
+#ifdef VLTE_TEST_HOOKS
+void state_bridge_test_set_t3512(uint64_t ms)
+{
+    if (!g_default_bridge)
+        return;
+    pthread_mutex_lock(&g_default_bridge->engine_lock);
+    g_default_bridge->engine.ctx.mm.timers.t3512_value_ms = ms;
+    pthread_mutex_unlock(&g_default_bridge->engine_lock);
+}
+
+bool state_bridge_test_t3512_pending(void)
+{
+    bool pending;
+
+    if (!g_default_bridge)
+        return false;
+    pthread_mutex_lock(&g_default_bridge->engine_lock);
+    pending = g_default_bridge->engine.ctx.mm.t3512_pending;
+    pthread_mutex_unlock(&g_default_bridge->engine_lock);
+    return pending;
+}
+#endif
+
 int state_bridge_get_snapshot(struct ue_engine_snapshot *out)
 {
     if (!g_default_bridge || !out)

@@ -1093,6 +1093,60 @@ static void test_new_sti_gate_wakes_engine(void)
     close(lb.fd);
 }
 
+/*
+ * 5GMM-REGISTERED.NO-CELL-AVAILABLE with the engine backstop off: the
+ * engine still wakes for T3512 at its deadline. The expiry owes a periodic
+ * update (§5.3.7), which waits for a cell: pending, nothing sent. A short
+ * T3512 (60 s) and the engine clock moved to just before it.
+ */
+static bool no_cell_available(const struct ue_engine_snapshot *snap)
+{
+    return snap->mm_state == UE_MM_REGISTERED_HOME &&
+           snap->mm_substate == UE_MM_SUB_NO_CELL_AVAILABLE;
+}
+
+static void test_no_cell_t3512_wakes_engine(void)
+{
+    struct loopback lb = { .seq = 1, .sub = &default_subscriber,
+                           .auth_failure_cause = -1 };
+    struct state_bridge_wake_stats base, now;
+    struct ue_engine_snapshot snap;
+    uint64_t start;
+
+    state_bridge_set_backstop(0);
+    start_ue(&lb, NULL);
+    assert(loopback_pump(&lb, 10000, both_up));
+    state_bridge_test_set_t3512(60000);
+    lb.silent = true;
+    start = ue_timers_now_ms();
+    do {
+        loopback_pump(&lb, 100, NULL);
+        assert(state_bridge_get_snapshot(&snap) == 0);
+    } while (!no_cell_available(&snap) && ue_timers_now_ms() - start < 5000);
+    assert(no_cell_available(&snap));
+    assert(!state_bridge_test_t3512_pending());
+    lb.setup = lb.setup_complete = lb.auth = lb.security = false;
+
+    state_bridge_wake_stats(&base);
+    ue_timers_test_advance_ms(59000);
+    for (int i = 0; i < 40 && !state_bridge_test_t3512_pending(); ++i)
+        loopback_pump(&lb, 100, NULL);
+    state_bridge_wake_stats(&now);
+    assert(state_bridge_test_t3512_pending());
+    printf("  T3512 expired while no cell: pending (deadline +%llu "
+           "backstop +%llu)\n",
+           (unsigned long long)(now.by_deadline - base.by_deadline),
+           (unsigned long long)(now.by_backstop - base.by_backstop));
+    assert(now.by_deadline > base.by_deadline);
+    assert(now.by_backstop == base.by_backstop);
+    assert(state_bridge_get_snapshot(&snap) == 0);
+    assert(no_cell_available(&snap) && snap.sm_state == UE_SM_ACTIVE);
+    assert(!lb.setup && !lb.auth && !lb.security);
+
+    state_bridge_shutdown_default();
+    close(lb.fd);
+}
+
 static bool got_identity_request(const struct loopback *lb)
 {
     return lb->identity_requests >= 1;
@@ -1415,6 +1469,7 @@ int main(void)
     /* Early: the scenarios below then run with an advanced clock. */
     test_bridge_follows_advanced_clock();
     test_new_sti_gate_wakes_engine();
+    test_no_cell_t3512_wakes_engine();
     run_scenario_with(&visited_2digit, false, 0);
     run_scenario_with(&visited_3digit, false, 0);
     run_scenario(false, 0);

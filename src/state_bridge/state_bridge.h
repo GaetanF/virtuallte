@@ -46,6 +46,13 @@ void state_bridge_set_wake(void (*wake)(void *), void *arg);
  * work is logged as a missed wake-up. */
 void state_bridge_set_backstop(unsigned ms);
 
+#ifdef VLTE_TEST_HOOKS
+/* Tests: the value T3512 takes when it next starts (ms), and whether the
+ * periodic update it owed waits for a cell (t3512_pending). */
+void state_bridge_test_set_t3512(uint64_t ms);
+bool state_bridge_test_t3512_pending(void);
+#endif
+
 /* The engine worker's wake-ups since the process started (every bridge of
  * the process adds to them; never reset). Each pass after a sleep is
  * counted once, under the cause that ended the sleep; the first pass of a

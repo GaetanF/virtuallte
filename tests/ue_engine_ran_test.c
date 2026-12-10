@@ -732,6 +732,12 @@ static bool ran_lost(struct engine_rig *r)
     return atomic_load(&r->e.ctx.ran.state) == UE_RAN_TRANSPORT_LOST;
 }
 
+/* The engine acted on the loss (once per loss, the latch). */
+static bool rlf_handled(struct engine_rig *r)
+{
+    return r->e.ctx.ran_lost_seen;
+}
+
 /*
  * One-way loss: the gNB stops acknowledging (answer_hb false) but still
  * hears the UE. The UE loses the cell, and keeps heartbeating while LOST,
@@ -3057,7 +3063,7 @@ static void test_forbidden_plmn_ran_loss_then_cell(void)
     r.answer_hb = false;
     assert(rig_pump(&r, 1500 + r.e.ctx.ran.heartbeat_interval_ms + 1000,
                     ran_lost));
-    (void)rig_settle(&r);                        /* the loss was handled */
+    assert(rig_pump(&r, 2000, rlf_handled));     /* the loss was handled */
     assert(ran_lost(&r));
     r.answer_hb = true;                          /* the cell comes back */
     assert(r.e.ctx.mm.state == UE_MM_DEREGISTERED &&
@@ -6717,18 +6723,20 @@ static void test_rls_loss_latches_ul_and_defers_t3512(void)
     static const uint8_t pkt[20] = { 0x45 };
     struct rig_sec s;
     int setups, uls;
-    uint64_t t3512;
+    uint64_t t3512, dropped;
 
     rig_init(&r, "208010123456789");
     (void)rig_host_session_up(&r, &s);
     rls_lose_cell(&r);
     setups = r.setup_requests;
     uls = r.ul_nas;
+    dropped = r.e.ctx.up.ul_dropped_suspended;
 
     assert(ue_up_send_uplink(&r.e.ctx.up, pkt, sizeof(pkt)) == -1);
     (void)rig_settle(&r);
     (void)rig_pump(&r, 300, NULL);
     assert(ue_up_ul_pending(&r.e.ctx.up));
+    assert(r.e.ctx.up.ul_dropped_suspended == dropped + 1);
     assert(r.e.ctx.mm.procedure == UE_MM_PROC_IDLE);
     assert(r.setup_requests == setups && r.ul_nas == uls);
 
@@ -10870,6 +10878,158 @@ static void test_sr_reject_pdu_status_only_when_protected(void)
 }
 
 
+
+/* T3511 runs out while no cell is there: the next attempt is owed, and
+ * nothing is sent. */
+static void rls_t3511_expires_unsent(struct engine_rig *r)
+{
+    uint64_t at = r->e.ctx.mm.timers.t3511.expires_ms;
+    int setups = r->setup_requests, ul = r->ul_nas;
+
+    assert(ue_nas_timer_running(&r->e.ctx.mm.timers.t3511));
+    (void)rig_run_until(r, (at > rig_now(r) ? at - rig_now(r) : 0) + 2000,
+                        100, NULL);
+    assert(rig_now(r) > at);
+    assert(ran_lost(r));
+    assert(r->setup_requests == setups && r->ul_nas == ul);
+    assert(r->e.ctx.rrc_state == UE_RRC_IDLE);
+}
+
+/*
+ * The attempt counter is not reset by a radio loss (only the events
+ * §5.5.1.3.7 names do): one update attempt failed before (a release before
+ * its answer, counter 1, T3511 running), then the link fails. The counter
+ * and the retry hold are kept, nothing is sent while LOST, T3511's expiry
+ * included.
+ */
+static void test_rls_loss_keeps_attempt_counter(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    int before;
+
+    rig_init(&r, "208010123456789");
+    assert(rig_register(&r, &s));
+    r.core_silent = true;
+    before = r.ul_nas;
+    assert(ue_engine_request_mobility_update(&r.e) == 0);
+    (void)rig_settle(&r);
+    assert(rig_wait_ul(&r, before, 3000));
+    release_counts_attempt(&r, 1, true);
+
+    rls_lose_cell(&r);
+    printf("  RLF with counter 1: mm=%d sub=%d counter=%u t3511=%d\n",
+           (int)r.e.ctx.mm.state, (int)r.e.ctx.mm.substate,
+           (unsigned)r.e.ctx.mm.attempt_counter,
+           (int)ue_nas_timer_running(&r.e.ctx.mm.timers.t3511));
+    assert(r.e.ctx.mm.state == UE_MM_REGISTERED_HOME);
+    assert(r.e.ctx.mm.attempt_counter == 1);
+    assert(ue_nas_timer_running(&r.e.ctx.mm.timers.t3511));
+    assert(r.e.ctx.mm.register_requested);
+    rls_t3511_expires_unsent(&r);
+    assert(r.e.ctx.mm.attempt_counter == 1);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  a radio link failure keeps the attempt counter ok\n");
+}
+
+/*
+ * An update whose request is out and unanswered when the link fails: the
+ * lower layer failure aborts it and counts the attempt (§5.5.1.3.7 e),
+ * T3511 holds the next one, the substate is ATTEMPTING-REGISTRATION-UPDATE
+ * (the retry hold is kept over NO-CELL-AVAILABLE). Nothing is sent while
+ * LOST, across T3511's expiry; the update owed is made once the cell is
+ * back, once.
+ */
+static void test_rls_loss_update_in_flight(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    int before, setups;
+
+    rig_init(&r, "208010123456789");
+    assert(rig_register(&r, &s));
+    r.core_silent = true;
+    before = r.ul_nas;
+    assert(ue_engine_request_mobility_update(&r.e) == 0);
+    (void)rig_settle(&r);
+    assert(rig_wait_ul(&r, before, 3000));
+    assert(ue_nas_timer_running(&r.e.ctx.mm.timers.t3510));
+    assert(r.e.ctx.mm.attempt_counter == 0);
+
+    rls_lose_cell(&r);
+    printf("  RLF with an update in flight: mm=%d sub=%d proc=%d counter=%u "
+           "t3510=%d t3511=%d\n", (int)r.e.ctx.mm.state,
+           (int)r.e.ctx.mm.substate, (int)r.e.ctx.mm.procedure,
+           (unsigned)r.e.ctx.mm.attempt_counter,
+           (int)ue_nas_timer_running(&r.e.ctx.mm.timers.t3510),
+           (int)ue_nas_timer_running(&r.e.ctx.mm.timers.t3511));
+    assert(r.e.ctx.mm.state == UE_MM_REGISTERED_HOME);
+    assert(r.e.ctx.mm.substate == UE_MM_SUB_ATTEMPTING_REGISTRATION_UPDATE);
+    assert(r.e.ctx.mm.procedure == UE_MM_PROC_IDLE);
+    assert(r.e.ctx.mm.attempt_counter == 1);
+    assert(!ue_nas_timer_running(&r.e.ctx.mm.timers.t3510));
+    assert(r.e.ctx.mm.register_requested);
+    rls_t3511_expires_unsent(&r);
+    assert(r.e.ctx.mm.attempt_counter == 1);
+
+    /* The cell is back: the update owed leaves, once. */
+    setups = r.setup_completes;
+    setups_wanted = setups + 1;
+    r.core_silent = false;
+    r.answer_hb = true;
+    assert(rig_pump(&r, 8000, setups_reached));
+    (void)rig_run_until(&r, 10000, 100, NULL);
+    assert(r.setup_completes == setups + 1);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  an update in flight at a radio link failure ok\n");
+}
+
+/*
+ * A service request waiting for its answer when the link fails: aborted,
+ * nothing counted (§5.6.1.7 l), no T3525, T3517 stopped, nothing sent while
+ * LOST, past T3517's own time.
+ */
+static void test_rls_loss_service_request_in_flight(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    int setups, ul;
+
+    (void)sr_idle_ue(&r, &s);
+    r.core_silent = true;
+    sr_start(&r, UE_SR_DATA, false, false, 0);
+    assert(ue_nas_timer_running(&r.e.ctx.mm.timers.t3517));
+    setups = r.setup_requests;
+    ul = r.ul_nas;
+
+    rls_lose_cell(&r);
+    printf("  RLF with a service request in flight: sub=%d proc=%d "
+           "sr_counter=%u t3517=%d t3525=%d\n", (int)r.e.ctx.mm.substate,
+           (int)r.e.ctx.mm.procedure, (unsigned)r.e.ctx.mm.sr_attempt_counter,
+           (int)ue_nas_timer_running(&r.e.ctx.mm.timers.t3517),
+           (int)ue_nas_timer_running(&r.e.ctx.mm.timers.t3525));
+    assert(r.e.ctx.mm.state == UE_MM_REGISTERED_HOME);
+    assert(r.e.ctx.mm.substate == UE_MM_SUB_NO_CELL_AVAILABLE);
+    assert(r.e.ctx.mm.procedure == UE_MM_PROC_IDLE);
+    assert(r.e.ctx.mm.sr_attempt_counter == 0);
+    assert(!ue_nas_timer_running(&r.e.ctx.mm.timers.t3517));
+    assert(!ue_nas_timer_running(&r.e.ctx.mm.timers.t3525));
+    assert(r.e.ctx.mm.attempt_counter == 0);
+    (void)rig_run_until(&r, 20000, 100, NULL);     /* past T3517's 15 s */
+    assert(r.setup_requests == setups && r.ul_nas == ul);
+    assert(r.e.ctx.mm.sr_attempt_counter == 0);
+    assert(!ue_nas_timer_running(&r.e.ctx.mm.timers.t3525));
+    assert(r.e.ctx.mm.procedure == UE_MM_PROC_IDLE);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  a service request in flight at a radio link failure ok\n");
+}
+
 int main(void)
 {
     printf("ue_engine_ran_test\n");
@@ -10994,6 +11154,9 @@ int main(void)
     test_rls_loss_latches_ul_and_defers_t3512();
     test_rls_loss_keeps_ims_session();
     test_rls_loss_unregistered_renews_once();
+    test_rls_loss_keeps_attempt_counter();
+    test_rls_loss_update_in_flight();
+    test_rls_loss_service_request_in_flight();
     test_smc_complete_container_only_when_required();
     test_initial_retry_before_secure_exchange_takes_container_form();
     test_smc_after_aka_reusing_ngksi_takes_new_context();
