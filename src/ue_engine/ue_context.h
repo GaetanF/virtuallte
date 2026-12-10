@@ -85,6 +85,25 @@ struct ue_context {
     /* The transport's LOST state was acted on (an effective radio link
      * failure, once per loss); cleared when the state leaves LOST. */
     bool ran_lost_seen;
+
+    /*
+     * The tracking area code each gNB broadcast for the serving PLMN in its
+     * SIB1, by gNB STI (the cell id is reallocated after a loss, the STI is
+     * not). Small and replaced round-robin; only what a SIB1 said.
+     */
+#define UE_ENGINE_TAC_CELLS 8
+    struct {
+        uint64_t sti;
+        uint32_t tac;
+        bool valid;
+    } sib1_tac[UE_ENGINE_TAC_CELLS];
+    unsigned sib1_tac_next;
+    /* The TAI (PLMN + TAC) the registration area was last checked for: a
+     * check fires the mobility update only when it changes (a TAI, not a
+     * SIB1 repetition: the update in flight is aborted by every trigger). */
+    bool tai_checked_valid;
+    uint8_t tai_checked_plmn[3];
+    uint32_t tai_checked_tac;
     /* The link failed while RRC was CONNECTED ("RRC Connection failure" of
      * §5.5.1.3.2 f, §5.6.1.1 i, j): what the return of coverage starts
      * reads it, once (engine_on_cell_back). */

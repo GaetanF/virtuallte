@@ -11491,6 +11491,92 @@ static void test_back_update_status_covers_host_and_ims(void)
            "user plane alone resumes ok\n");
 }
 
+/*
+ * SIB1 on BCCH-DL-SCH, built bit by bit as the UERANSIM gNB lays it out
+ * (see ue_rrc_test.c): PLMN 208/01 and the given tracking area code.
+ */
+static size_t sib1_build(uint8_t *out, uint32_t tac)
+{
+    char bits[256] = "";
+    size_t n, i;
+    int b;
+
+#define PUT(str) strcat(bits, str)
+    PUT("01" "00000001000" "00" "0000" "010" "0000" "1" "0010" "0000" "1000"
+        "0" "0000" "0001");
+    for (b = 23; b >= 0; b--)
+        PUT(((tac >> b) & 1) ? "1" : "0");
+    PUT("000000000000000000000000000000010000" "1");
+#undef PUT
+    n = (strlen(bits) + 7) / 8;
+    memset(out, 0, n);
+    for (i = 0; bits[i]; i++)
+        if (bits[i] == '1')
+            out[i / 8] |= (uint8_t)(0x80 >> (i % 8));
+    return n;
+}
+
+static void sib1_send(struct engine_rig *r, uint32_t tac)
+{
+    uint8_t b[32];
+    size_t n = sib1_build(b, tac);
+
+    rig_send_rrc(r, UE_RRC_CHANNEL_BCCH_DL_SCH, b, n);
+    (void)rig_pump(r, 300, NULL);
+}
+
+/* The Accept's TAI list holds TAC 1 only. A SIB1 of that area changes
+ * nothing; one of another area starts the mobility update (§5.5.1.3.2 a)
+ * once, and its repetition (every 10 s) does not abort it. */
+static void test_sib1_registration_area(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint32_t t3510_since;
+
+    (void)back_connected_ue(&r, &s);
+    sib1_send(&r, 1);
+    assert(r.e.ctx.mm.procedure == UE_MM_PROC_IDLE &&
+           !r.e.ctx.mm.register_requested);
+    sib1_send(&r, 2);
+    assert(r.e.ctx.mm.procedure == UE_MM_PROC_REGISTRATION);
+    assert(r.e.ctx.mm.pending_reg_trigger == UE_MM_REG_TRIGGER_MOBILITY_CHANGE);
+    t3510_since = (uint32_t)r.e.ctx.mm.timers.t3510.expires_ms;
+    sib1_send(&r, 2);
+    assert(r.e.ctx.mm.procedure == UE_MM_PROC_REGISTRATION);
+    assert((uint32_t)r.e.ctx.mm.timers.t3510.expires_ms == t3510_since);
+    printf("  SIB1: its own area changes nothing, another area starts one "
+           "update, a repetition does not restart it ok\n");
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+}
+
+/* A gNB heard before the loss: its tracking area is known when the cell
+ * returns, and an area outside the registration area gives the mobility
+ * update of a (not the update f of the failed connection). */
+static void test_back_in_another_area_runs_update_a(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+
+    (void)back_connected_ue(&r, &s);
+    sib1_send(&r, 1);
+    rls_lose_cell(&r);
+    r.e.ctx.sib1_tac[0].valid = true;
+    r.e.ctx.sib1_tac[0].sti = ENGINE_RIG_STI;
+    r.e.ctx.sib1_tac[0].tac = 7;
+    r.e.ctx.tai_checked_valid = false;
+    back_req0 = r.setup_requests;
+    setups_wanted = r.setup_completes + 1;
+    r.answer_hb = true;
+    assert(rig_pump(&r, 8000, back_setup_left));
+    assert(r.e.ctx.mm.procedure == UE_MM_PROC_REGISTRATION);
+    assert(r.e.ctx.mm.pending_reg_trigger == UE_MM_REG_TRIGGER_MOBILITY_CHANGE);
+    printf("  cell back in another area: update a, not update f ok\n");
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+}
+
 int main(void)
 {
     printf("ue_engine_ran_test\n");
@@ -11621,6 +11707,8 @@ int main(void)
     test_back_after_connected_loss_runs_update_f();
     test_back_after_idle_loss_nothing();
     test_back_with_pending_ul_runs_sr();
+    test_sib1_registration_area();
+    test_back_in_another_area_runs_update_a();
     test_back_after_t3512_expired_runs_periodic();
     test_back_sr_first_keeps_the_periodic_update_owed();
     test_rlf_with_t3582_running_sr();

@@ -94,14 +94,51 @@ static uint64_t engine_no_dl_warn_at(const struct ue_context *ctx)
     return engine_t3510_started_at(ctx) + UE_ENGINE_NO_DL_WARN_MS + 1;
 }
 
-/* The facts 5GMM decides on. No TAI list is kept: never "in the list". */
+static bool engine_serving_plmn_bytes(const struct ue_context *ctx,
+                                      uint8_t out[3]);
+
+/*
+ * The TAC the serving cell's gNB broadcast for the serving PLMN (SIB1,
+ * TS 38.331 §5.2.2.4: the PLMN-IdentityInfo containing the selected PLMN).
+ * False when no SIB1 of the serving gNB was received.
+ */
+static bool engine_serving_tac(const struct ue_context *ctx, uint32_t *tac)
+{
+    struct ue_ran_serving_cell sc;
+    unsigned i;
+
+    if (!ue_ran_transport_get_serving_cell(&ctx->ran, &sc))
+        return false;
+    for (i = 0; i < UE_ENGINE_TAC_CELLS; i++) {
+        if (ctx->sib1_tac[i].valid && ctx->sib1_tac[i].sti == sc.sti) {
+            *tac = ctx->sib1_tac[i].tac;
+            return true;
+        }
+    }
+    return false;
+}
+
+/* True when the serving cell's TAI is known and in the stored TAI list. */
+static bool engine_tai_known_in_list(const struct ue_context *ctx)
+{
+    uint8_t plmn[3];
+    uint32_t tac;
+
+    return ctx->tai_list_valid && engine_serving_plmn_bytes(ctx, plmn) &&
+           engine_serving_tac(ctx, &tac) &&
+           ue_nas_tai_list_contains(ctx->tai_list, ctx->tai_list_len, plmn,
+                                    tac);
+}
+
+/* The facts 5GMM decides on. The TAI of the serving cell is "in the list"
+ * only when a SIB1 gave its TAC and the list holds it. */
 static struct ue_mm_env engine_mm_env(const struct ue_context *ctx)
 {
     struct ue_mm_env env = {
         .rrc_connected = ctx->rrc_state == UE_RRC_CONNECTED,
         .n1_connected = ctx->n1_connected,
         .cell_available = ue_ran_transport_is_connected(&ctx->ran),
-        .tai_in_list = false,
+        .tai_in_list = engine_tai_known_in_list(ctx),
         .up_established = ue_up_user_plane_set_up(&ctx->up),
     };
 
@@ -1794,6 +1831,13 @@ static void engine_process_nas_event(struct ue_context *ctx,
             memcpy(ctx->tai_list, event->tai_list, event->tai_list_len);
             ctx->tai_list_len = event->tai_list_len;
             ctx->tai_list_valid = true;
+            /* The network answered for the TAI the UE is in: it is not
+             * asked again for it, whatever the list holds (a SIB1 repeats
+             * every 10 s); a TAI that differs later is checked afresh. */
+            ctx->tai_checked_valid = false;
+            if (engine_serving_plmn_bytes(ctx, ctx->tai_checked_plmn) &&
+                engine_serving_tac(ctx, &ctx->tai_checked_tac))
+                ctx->tai_checked_valid = true;
         } else if (mm_before != UE_MM_REGISTERED_HOME) {
             ctx->tai_list_valid = false;
             ctx->tai_list_len = 0;
@@ -2945,17 +2989,82 @@ static void engine_dispatch_dl_dcch(struct ue_context *ctx,
 }
 
 /*
+ * Registration area check (TS 24.501 §5.5.1.3.2 a): a registered UE whose
+ * serving cell's TAI is not in its TAI list starts a mobility registration
+ * update. Evaluated only once the TAC of the serving cell is known, and it
+ * fires on a change of TAI, not on each evaluation. True when it started
+ * (or restarted) an update.
+ */
+static bool engine_check_tai(struct ue_context *ctx)
+{
+    uint8_t plmn[3];
+    uint32_t tac;
+
+    if (ctx->mm.state != UE_MM_REGISTERED_HOME || !ctx->tai_list_valid ||
+        ctx->mm.substate != UE_MM_SUB_NORMAL_SERVICE ||
+        !engine_serving_plmn_bytes(ctx, plmn) ||
+        !engine_serving_tac(ctx, &tac))
+        return false;
+    if (ctx->tai_checked_valid && ctx->tai_checked_tac == tac &&
+        !memcmp(ctx->tai_checked_plmn, plmn, 3))
+        return false;
+    ctx->tai_checked_valid = true;
+    memcpy(ctx->tai_checked_plmn, plmn, 3);
+    ctx->tai_checked_tac = tac;
+    if (ue_nas_tai_list_contains(ctx->tai_list, ctx->tai_list_len, plmn, tac))
+        return false;
+    LOG_INF(MM, "tracking area %06x is not in the registration area: "
+            "mobility registration update", (unsigned)tac);
+    ue_mm_on_tai_changed(&ctx->mm);
+    ctx->changed_flags |= UE_ENGINE_CHANGED_MM;
+    return true;
+}
+
+/*
  * Broadcast RRC (MIB on BCCH-BCH, SIB1 on BCCH-DL-SCH, paging on PCCH):
- * never a dedicated RRC message nor NAS. Dropped for now; decoding SIB1
- * comes with cell selection.
+ * never a dedicated RRC message nor NAS. A SIB1 gives the tracking area
+ * code of the gNB for the serving PLMN; the rest is dropped.
  */
 static void engine_handle_broadcast(struct ue_context *ctx,
                                     const struct ue_ran_rrc_meta *meta,
                                     const uint8_t *pdu, size_t len)
 {
-    (void)ctx;
-    (void)pdu;
-    /* PCCH too, until the paging decoder takes it from here. */
+    struct ue_rrc_sib1 sib;
+    uint8_t plmn[3];
+    unsigned i, k;
+    int slot = -1;
+
+    if (meta->channel == UE_RRC_CHANNEL_BCCH_DL_SCH &&
+        engine_serving_plmn_bytes(ctx, plmn) &&
+        ue_rrc_decode_sib1(pdu, len, &sib) == 0) {
+        for (i = 0; i < sib.n_info; i++) {
+            for (k = 0; k < sib.info[i].n_plmn; k++) {
+                if (!sib.info[i].has_tac ||
+                    memcmp(sib.info[i].plmn[k], plmn, 3) != 0)
+                    continue;
+                for (unsigned c = 0; c < UE_ENGINE_TAC_CELLS; c++)
+                    if (ctx->sib1_tac[c].valid &&
+                        ctx->sib1_tac[c].sti == meta->cell_sti)
+                        slot = (int)c;
+                if (slot < 0) {
+                    slot = (int)(ctx->sib1_tac_next++ % UE_ENGINE_TAC_CELLS);
+                }
+                ctx->sib1_tac[slot].valid = true;
+                ctx->sib1_tac[slot].sti = meta->cell_sti;
+                ctx->sib1_tac[slot].tac = sib.info[i].tac;
+                LOG_DBG(RRC, "SIB1 of gNB %016llx: tac %06x",
+                        (unsigned long long)meta->cell_sti,
+                        (unsigned)sib.info[i].tac);
+                i = sib.n_info;
+                break;
+            }
+        }
+        if (slot >= 0)
+            (void)engine_check_tai(ctx);
+        return;
+    }
+    /* MIB, other system information and PCCH, until the paging decoder
+     * takes it from here. */
     LOG_TRC(RRC, "broadcast ch=%u %zu bytes from cell %d (sti %016llx) dropped",
             meta->channel, len, meta->cell_id,
             (unsigned long long)meta->cell_sti);
@@ -3002,15 +3111,24 @@ static int engine_draw_rrc_random39(uint64_t *out)
  * Configuration Update Command asked for (rule a, 3535-3539), whatever the
  * Command carried besides (which is not kept): a random value then, and the
  * gNB does not route on the 5G-S-TMSI; the 5G-GUTI still rides the
- * Registration Request. The serving cell's tracking area is not known
- * (no system information is decoded): it is taken to be in the
- * registration area while one is stored (a TAI list); with none the area
- * is empty and no 5G-S-TMSI is provided (rule e.2, 3550).
+ * Registration Request. The serving cell's tracking area is known once
+ * its gNB's SIB1 was received; until then (the gNB repeats it every 10 s)
+ * it is taken to be in the registration area while one is stored (a TAI
+ * list); with none the area is empty and no 5G-S-TMSI is provided (rule
+ * e.2, 3550).
  */
 static bool engine_nas_provides_s_tmsi(const struct ue_context *ctx,
                                        uint64_t *s_tmsi48)
 {
+    uint8_t plmn[3];
+    uint32_t tac;
+
     if (!ctx->tai_list_valid)
+        return false;
+    /* The tracking area of the serving cell, when a SIB1 gave it: rule
+     * e.1 is then evaluated, not assumed. */
+    if (engine_serving_plmn_bytes(ctx, plmn) && engine_serving_tac(ctx, &tac) &&
+        !ue_nas_tai_list_contains(ctx->tai_list, ctx->tai_list_len, plmn, tac))
         return false;
     if (ctx->mm.procedure == UE_MM_PROC_REGISTRATION &&
         ctx->mm.register_requested &&
@@ -3316,6 +3434,8 @@ static void engine_on_cell_back(struct ue_context *ctx, uint64_t now_ms)
                 (int)ctx->mm.substate);
         return;
     }
+    if (engine_check_tai(ctx))      /* §5.5.1.3.2 a: the cell is in another area */
+        return;
     if (ctx->mm.register_requested || ctx->mm.procedure != UE_MM_PROC_IDLE) {
         LOG_DBG(MM, "cell back: a procedure is running or a registration "
                 "is owed, nothing added");
@@ -3398,6 +3518,8 @@ static int engine_real_tick(struct ue_context *ctx, uint64_t now_ms)
         else if (has_cell)   /* first cell: the transport logs it at INFO */
             LOG_DBG(RAN, "serving cell changed id=%d", sc.cell_id);
         ctx->ran_had_serving_cell = has_cell;
+        if (has_cell && ctx->ran.state == UE_RAN_TRANSPORT_CONNECTED)
+            (void)engine_check_tai(ctx);   /* a gNB heard before: its TAC is known */
     }
 
     /*
