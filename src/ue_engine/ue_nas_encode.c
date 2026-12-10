@@ -422,6 +422,46 @@ int ue_nas_encode_registration_request(uint8_t *buf, size_t buf_len,
 }
 
 /*
+ * An initial NAS message under a valid 5G NAS security context (TS 24.501
+ * §4.4.6 b 1): outer holds the cleartext IEs (outer_len of outer_cap
+ * octets); the complete message, full, has its value ciphered in place and
+ * goes after them in a NAS message container (IEI 0x71, TLV-E, §9.11.3.33);
+ * the whole is integrity protected (SHT 1). Ciphering and MAC use the one
+ * UL NAS COUNT the message takes. outer and full are scrubbed by the
+ * caller. Returns the length written to out, or -1.
+ */
+static int protect_initial_with_container(uint8_t *out, size_t cap,
+                                          struct ue_nas_security_ctx *sec,
+                                          uint8_t *outer, size_t outer_len,
+                                          size_t outer_cap, uint8_t *full,
+                                          size_t full_len, const char *what)
+{
+    uint32_t count = ue_nas_count_value(&sec->ul_count);
+    int n;
+
+    if (outer_len + 3 + full_len > outer_cap)
+        return -1;
+    if (ue_nas_cipher(sec->enc_alg, count, sec->bearer, 0 /* uplink */,
+                      sec->keys.knas_enc, full, full_len) != 0) {
+        LOG_ERR(NAS, "%s: NAS message container not ciphered (enc_alg=%u)",
+                what, (unsigned)sec->enc_alg);
+        return -1;
+    }
+    outer[outer_len++] = 0x71;
+    outer[outer_len++] = (uint8_t)(full_len >> 8);
+    outer[outer_len++] = (uint8_t)(full_len & 0xFF);
+    memcpy(outer + outer_len, full, full_len);
+    outer_len += full_len;
+
+    n = ue_nas_security_protect_with_sht(out, cap, sec, outer, outer_len,
+                                         NAS_SHT_INTEGRITY_PROTECTED);
+    if (n > 0)
+        LOG_DBG(NAS, "%s protected: count=0x%08x container=%zu total=%d",
+                what, (unsigned)count, full_len, n);
+    return n;
+}
+
+/*
  * The initial Registration Request (TS 24.501 §4.4.6). With a valid 5G NAS
  * security context (active, and named by an ngKSI other than 7, "no key is
  * available", §9.11.3.32) the complete message goes, value ciphered, in a
@@ -441,7 +481,6 @@ int ue_nas_build_initial_registration(uint8_t *out, size_t cap,
     uint8_t full[256];
     uint8_t outer[sizeof(full) + 128];
     int full_len, outer_len, n = -1;
-    uint32_t count;
 
     if (!sec || !sec->active || ngksi >= 7)
         return encode_reg_req(out, cap, imsi, mnc_length, slice_sst, guti,
@@ -458,30 +497,20 @@ int ue_nas_build_initial_registration(uint8_t *out, size_t cap,
     if (outer_len < 0)
         goto out;
 
-    count = ue_nas_count_value(&sec->ul_count);
-    if (ue_nas_cipher(sec->enc_alg, count, sec->bearer, 0 /* uplink */,
-                      sec->keys.knas_enc, full, (size_t)full_len) != 0) {
-        LOG_ERR(NAS, "initial Registration Request: NAS message container not ciphered (enc_alg=%u)",
-                (unsigned)sec->enc_alg);
-        goto out;
-    }
-    outer[outer_len++] = 0x71;
-    outer[outer_len++] = (uint8_t)(full_len >> 8);
-    outer[outer_len++] = (uint8_t)(full_len & 0xFF);
-    memcpy(outer + outer_len, full, (size_t)full_len);
-    outer_len += full_len;
-
-    n = ue_nas_security_protect_with_sht(out, cap, sec, outer,
-                                         (size_t)outer_len,
-                                         NAS_SHT_INTEGRITY_PROTECTED);
-    if (n > 0)
-        LOG_DBG(NAS, "initial Registration Request protected: count=0x%08x container=%d total=%d",
-                (unsigned)count, full_len, n);
+    n = protect_initial_with_container(out, cap, sec, outer,
+                                       (size_t)outer_len, sizeof(outer),
+                                       full, (size_t)full_len,
+                                       "initial Registration Request");
 out:
     memset(full, 0, sizeof(full));
     memset(outer, 0, sizeof(outer));
     return n;
 }
+
+/* Octets of the SERVICE REQUEST's cleartext part (header 4, LV-E 5G-S-TMSI
+ * 9) and of the complete message (plus 40 and 50, 4 each). */
+#define SR_HEAD_LEN 13
+#define SR_FULL_MAX (SR_HEAD_LEN + 4 + 4)
 
 /* The SERVICE REQUEST's cleartext IEs (§4.4.6): header, ngKSI and service
  * type, 5G-S-TMSI. Returns the length (13). */
@@ -521,10 +550,9 @@ int ue_nas_build_service_request(uint8_t *out, size_t cap,
                                  uint16_t ul_data_status,
                                  bool has_pdu_status, uint16_t pdu_status)
 {
-    uint8_t full[64];
-    uint8_t outer[64 + 3 + 16];
-    size_t head, full_len, outer_len;
-    uint32_t count;
+    uint8_t full[SR_FULL_MAX];
+    uint8_t outer[SR_HEAD_LEN + 3 + SR_FULL_MAX];
+    size_t head, full_len;
     int n;
 
     if (!out || (unsigned)t > UE_SR_MT_SERVICES || ngksi > 7 ||
@@ -554,27 +582,9 @@ int ue_nas_build_service_request(uint8_t *out, size_t cap,
     }
 
     memcpy(outer, full, head);
-    outer_len = head;
-    count = ue_nas_count_value(&sec->ul_count);
-    if (ue_nas_cipher(sec->enc_alg, count, sec->bearer, 0 /* uplink */,
-                      sec->keys.knas_enc, full, full_len) != 0) {
-        LOG_ERR(NAS, "Service Request: NAS message container not ciphered (enc_alg=%u)",
-                (unsigned)sec->enc_alg);
-        n = -1;
-        goto out;
-    }
-    outer[outer_len++] = 0x71;
-    outer[outer_len++] = (uint8_t)(full_len >> 8);
-    outer[outer_len++] = (uint8_t)(full_len & 0xFF);
-    memcpy(outer + outer_len, full, full_len);
-    outer_len += full_len;
-
-    n = ue_nas_security_protect_with_sht(out, cap, sec, outer, outer_len,
-                                         NAS_SHT_INTEGRITY_PROTECTED);
-    if (n > 0)
-        LOG_DBG(NAS, "Service Request protected: count=0x%08x container=%zu total=%d",
-                (unsigned)count, full_len, n);
-out:
+    n = protect_initial_with_container(out, cap, sec, outer, head,
+                                       sizeof(outer), full, full_len,
+                                       "Service Request");
     memset(full, 0, sizeof(full));
     memset(outer, 0, sizeof(outer));
     return n;

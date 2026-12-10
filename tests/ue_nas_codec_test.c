@@ -813,7 +813,6 @@ static void test_decode_service_accept_pdu_status(void)
     /* 26 (reactivation result), 72 (TLV-E error cause), 78 (TLV-E EAP),
      * 6B (T3448), a type 1 IE, then 50: every IE stepped over by its
      * format, the ones read decoded; PSI 0 spare. */
-    n = 0;
     memcpy(b, "\x7e\x00\x4e", 3); n = 3;
     memcpy(b + n, "\x26\x02\x06\x00", 4); n += 4;
     memcpy(b + n, "\x72\x00\x03\x01\x02\x03", 6); n += 6;
