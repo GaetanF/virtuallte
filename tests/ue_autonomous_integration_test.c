@@ -410,7 +410,7 @@ static void loopback_handle(struct loopback *lb, const uint8_t *wire,
                                             msg.u.pdu_tx.pdu_len);
         }
         if (contains_bits(msg.u.pdu_tx.pdu, msg.u.pdu_tx.pdu_len,
-                          (const uint8_t[]){ 0x7e, 0x00, 0x4c }, 3))
+                          (const uint8_t[]){ 0x7e, 0x00, NAS_MSG_SERVICE_REQUEST }, 3))
             lb->service_requests++;
         if (lb->reg_silent) {
             return;
@@ -434,7 +434,7 @@ static void loopback_handle(struct loopback *lb, const uint8_t *wire,
     }
     if (plain[0] == 0x7e && plain[1] == 0 && plain[2] == NAS_MSG_REGISTRATION_REQUEST)
         lb->registration_requests++;
-    if (plain[0] == 0x7e && plain[1] == 0 && plain[2] == 0x4c)
+    if (plain[0] == 0x7e && plain[1] == 0 && plain[2] == NAS_MSG_SERVICE_REQUEST)
         lb->service_requests++;
     if (plain[0] == 0x7e && plain[1] == 0 &&
         plain[2] == NAS_MSG_DEREGISTRATION_REQUEST_UE) {
@@ -1493,7 +1493,7 @@ static void test_ul_nas_after_gnb_restart_recovers_by_rlf(void)
     start_then_restart_gnb(&lb, true);
     assert(state_bridge_request_disconnect() == 0);
     assert(loopback_pump(&lb, 3000, release_dropped));
-    assert(lb.releases == 0 && lb.ul_dropped >= 1);
+    assert(lb.releases == 0 && lb.ul_dropped == 1);
     assert(loopback_pump(&lb, 5000, recovery_started));
     loopback_pump(&lb, 1500, NULL);
     assert(state_bridge_get_snapshot(&snap) == 0);
@@ -1503,7 +1503,34 @@ static void test_ul_nas_after_gnb_restart_recovers_by_rlf(void)
            (int)snap.mm_state, (int)snap.sm_state, lb.releases,
            lb.ul_dropped, lb.service_requests, lb.registration_requests);
     assert(snap.mm_state == UE_MM_REGISTERED_HOME);
+    assert(lb.ul_dropped == 1);
     assert(lb.service_requests == 1 && lb.registration_requests == 0);
+    state_bridge_shutdown_default();
+    close(lb.fd);
+}
+
+/*
+ * The same, for a UE the core gave no 5G-GUTI (a compliant AMF always does,
+ * 24501.txt:3856): a Service Request needs a valid 5G-S-TMSI (24501.txt:9925)
+ * and cannot be built, so no RRC connection is set up for it. The recovery
+ * is the registration update, started with the SUCI (24501.txt:9341): one
+ * Registration Request of type 2, no Service Request.
+ */
+static void test_ul_nas_after_gnb_restart_without_guti_updates(void)
+{
+    struct loopback lb;
+
+    start_then_restart_gnb(&lb, false);
+    assert(state_bridge_request_disconnect() == 0);
+    assert(loopback_pump(&lb, 3000, release_dropped));
+    assert(loopback_pump(&lb, 5000, recovery_started));
+    loopback_pump(&lb, 1500, NULL);
+    printf("  gNB restart, no 5G-GUTI: %d Service Request(s), %d "
+           "Registration Request(s) of type %d, %d setup(s)\n",
+           lb.service_requests, lb.registration_requests, lb.last_reg_type,
+           lb.setup_requests);
+    assert(lb.service_requests == 0 && lb.registration_requests == 1 &&
+           lb.last_reg_type == 2 && lb.setup_requests == 1);
     state_bridge_shutdown_default();
     close(lb.fd);
 }
@@ -1535,5 +1562,6 @@ int main(void)
     test_daemon_stop_not_registered_sends_nothing();
     test_gnb_fast_restart_recovers();
     test_ul_nas_after_gnb_restart_recovers_by_rlf();
+    test_ul_nas_after_gnb_restart_without_guti_updates();
     return 0;
 }

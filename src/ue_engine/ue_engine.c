@@ -3438,6 +3438,28 @@ static void engine_start_service_request_for_uplink(struct ue_context *ctx,
     if (!recover && !psis && !ctx->nas_hold.len &&
         !engine_sm_wants_n1(ctx, now_ms))
         return;
+    /*
+     * The SERVICE REQUEST carries a valid 5G-S-TMSI (24501.txt:9925), taken
+     * from the 5G-GUTI the AMF assigns at registration (24501.txt:3856).
+     * A UE holding none cannot make one: deciding it here, before the
+     * RRCSetupRequest, leaves no RRC connection set up for a message that
+     * cannot be built. The registration procedure for mobility updating,
+     * which a UE without a valid 5G-GUTI starts with its SUCI
+     * (24501.txt:9341), re-establishes the connection and the identity
+     * instead. Defensive: a compliant AMF always assigns a 5G-GUTI.
+     */
+    uint64_t s_tmsi;
+
+    if (!connected && !ue_guti_to_s_tmsi(ctx->guti, ctx->guti_len, &s_tmsi)) {
+        ctx->sr_recover_pending = false;
+        LOG_DBG(NAS, "no 5G-GUTI: a mobility registration update instead of "
+                "a service request");
+        if (recover)
+            (void)ue_mm_request_ll_failure_update(&ctx->mm);
+        else
+            (void)ue_mm_request_mobility_update(&ctx->mm);
+        return;
+    }
     ims = ctx->ims_psi >= 1 && ctx->ims_psi <= 15 &&
           (psis & (1u << ctx->ims_psi));
     why = ue_mm_service_request_refusal(&ctx->mm,
@@ -3549,7 +3571,7 @@ static void engine_on_cell_back(struct ue_context *ctx, uint64_t now_ms)
         return;
     ue_mm_on_cell_found(&ctx->mm);
     ctx->changed_flags |= UE_ENGINE_CHANGED_MM;
-    LOG_INF(RAN, "cell back: %s", ll ? "the connection had failed" :
+    LOG_DBG(RAN, "cell back: %s", ll ? "the connection had failed" :
             "the UE was idle");
     if (ctx->mm.substate != UE_MM_SUB_NORMAL_SERVICE) {
         LOG_DBG(MM, "cell back: substate %d stays, its own timers go on",
@@ -3566,7 +3588,7 @@ static void engine_on_cell_back(struct ue_context *ctx, uint64_t now_ms)
     psis = (uint16_t)(ue_up_ul_pending_psis(&ctx->up) &
                       ue_up_session_psis(&ctx->up));
     if (ll && !psis && !engine_nas_procedure_pending(ctx, now_ms)) {
-        LOG_INF(MM, "RRC connection failure with nothing pending: mobility "
+        LOG_DBG(MM, "RRC connection failure with nothing pending: mobility "
                 "registration update");
         ue_mm_request_ll_failure_update(&ctx->mm);
         return;
@@ -3588,8 +3610,8 @@ static void engine_on_cell_back(struct ue_context *ctx, uint64_t now_ms)
  * kept: the new cell's gNB holds no context of it, so there is nothing to
  * be discarded and nothing to wait for (a renewal gate, if armed, stays as
  * it is). The exception is the same gNB heard again after an interruption
- * the tick did not see as a loss (same_gnb): it may still hold its context
- * of the identity, so the identity is renewed as for a loss. A UE that is not registered has the lower layer failure of its
+ * the tick did not see as a loss (same_gnb): it may still hold its
+ * context of the identity, so the identity is renewed as for a loss. A UE that is not registered has the lower layer failure of its
  * procedure (§5.5.1.2.7 e, §5.5.1.3.7 e) and no context to recover.
  */
 static void engine_on_cell_change_connected(struct ue_context *ctx,
