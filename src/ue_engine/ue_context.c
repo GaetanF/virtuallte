@@ -131,6 +131,7 @@ void ue_context_refresh_snapshot(struct ue_context *ctx)
     s->mm_proc_step = ctx->mm.proc_step;
     s->sm_proc_step = ctx->sm.proc_step;
     s->mm_last_cause = ctx->mm.last_cause;
+    s->sr_blocked_t3525 = ctx->mm.sr_blocked_t3525;
     s->sm_last_cause = ctx->sm.last_cause;
     s->mm_last_reject_class = ctx->mm.last_reject_class;
     s->sm_last_reject_class = ctx->sm.last_reject_class;

@@ -83,6 +83,11 @@ struct ue_context {
      * connection waits for its RRCSetupComplete, which the next initial
      * NAS message completes (its transaction id). */
     bool rrc_setup_unanswered;
+    /* The service request running (§5.6.1): the PDU sessions its Uplink
+     * data status IE asks the user plane of (bit n = PSI n, §9.11.3.57),
+     * none when it carries no such IE. */
+    bool sr_has_ul_data;
+    uint16_t sr_ul_data_psis;
     uint8_t rrc_setup_tx_id;
     /* The establishment cause of the next RRCSetupRequest, set by whoever
      * wants the connection (TS 24.501 §4.5.6); 0 when none was set, and
@@ -158,8 +163,10 @@ struct ue_context {
      * Kept as its length and digest (the plain message), its registration
      * result, the security context it came under (ngKSI, nas_sec_gen) and
      * the registration it answered (mm.registration_attempt_id). Forgotten
-     * when the connection ends, when another 5GMM procedure runs, and with
-     * the next Accept taken.
+     * when the connection ends, when any other 5GMM message of the network
+     * arrives (a common procedure, a Service Accept or Reject, a
+     * de-registration), when a service request starts, and with the next
+     * Accept taken.
      */
     struct ue_reg_accept_taken {
         bool valid;

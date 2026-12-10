@@ -9080,6 +9080,471 @@ static void test_tick_follows_t3540_expiry(void)
     rig_deinit(&r);
 }
 
+/*
+ * The service request procedure (TS 24.501 §5.6.1) on the engine. Until the
+ * uplink latch exists the trigger is ue_engine_test_request_service, which
+ * asks 5GMM as the latch will (ue_mm_request_service_ex).
+ */
+
+/* A registered UE (its Accept carries a TAI list, so the 5G-S-TMSI is
+ * provided), its host session up, RRC released: 5GMM-IDLE, T3512 running.
+ * Returns the session's PSI. */
+static uint8_t sr_idle_ue(struct engine_rig *r, struct rig_sec *s)
+{
+    uint8_t psi;
+
+    rig_init(r, "208010123456789");
+    assert(rig_register_accept(r, s, UE_NIA2, UE_NEA2, accept_guti_tai,
+                               sizeof(accept_guti_tai)));
+    psi = rig_host_session_establish(r, s);
+    rig_send_rrc_release(r);
+    assert(rig_pump(r, 3000, rrc_idle));
+    assert(!r->e.ctx.n1_connected && r->e.ctx.mm.state == UE_MM_REGISTERED_HOME);
+    assert(ue_nas_timer_running(&r->e.ctx.mm.timers.t3512));
+    return psi;
+}
+
+/* The service request asked for and its SERVICE REQUEST sent in the
+ * RRCSetupComplete of one RRC setup. */
+static void sr_start(struct engine_rig *r, enum ue_sr_type t, bool paging,
+                     bool ims, uint16_t psis)
+{
+    int requests = r->setup_requests;
+
+    setups_wanted = r->setup_completes + 1;
+    assert(ue_engine_test_request_service(&r->e, rig_now(r), t, paging, ims,
+                                          psis));
+    assert(rig_pump(r, 5000, setups_reached));
+    assert(r->setup_requests == requests + 1);
+    assert(r->e.ctx.n1_connected &&
+           r->e.ctx.mm.procedure == UE_MM_PROC_SERVICE_REQUEST);
+    assert(ue_nas_timer_running(&r->e.ctx.mm.timers.t3517));
+}
+
+/* A protected Service Accept listing the host session (and no other). */
+static void sr_accept(struct engine_rig *r, struct rig_sec *s, uint8_t psi)
+{
+    uint8_t acc[16];
+    int n = nb_service_accept(acc, sizeof(acc), true,
+                              (uint16_t)(1u << psi));
+
+    assert(n > 0);
+    send_protected_settle(r, s, acc, (size_t)n);
+}
+
+/*
+ * §5.6.1.2, §4.4.6: the UE in 5GMM-IDLE, REGISTERED, with signalling to
+ * send: one RRCSetupRequest, mo-Signalling (Table 4.5.6.1), ng-5G-S-TMSI-
+ * Part1 of the 5G-GUTI the Accept gave (the TAI list is stored); its
+ * RRCSetupComplete carries the SERVICE REQUEST, integrity protected, the
+ * cleartext IEs (ngKSI, service type "signalling", 5G-S-TMSI) in the clear
+ * and the PDU session status in the NAS message container. T3512 stops with
+ * the connection, T3517 starts. The protected Service Accept ends the
+ * procedure: T3517 stops, no T3540 for a "signalling" request (§5.3.1.3 f),
+ * the Release Request of a disconnect asked for then leaves on the
+ * connection. The release of N1 starts T3512 again.
+ */
+static void test_sr_from_idle_with_pending_signalling(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    struct rrc_ul_setup_request rq;
+    struct rrc_ul_setup_complete cpl;
+    uint8_t plain[256], psi, pti;
+    const uint8_t *nas;
+    int before, n;
+
+    psi = sr_idle_ue(&r, &s);
+    sr_start(&r, UE_SR_SIGNALLING, false, false, 0);
+    read_last_setup_request(&r, &rq);
+    assert(rrc_ul_read_setup_complete(r.last_setup_cpl, r.last_setup_cpl_len,
+                                      &cpl) == 0);
+    nas = r.last_setup_nas;
+    printf("  SR from idle: identity %u/%010llx cause %u, complete s-tmsi "
+           "%d/%u/%03llx, nas %d bytes sht=0x%02x type=0x%02x b=0x%02x\n",
+           rq.identity_choice, (unsigned long long)rq.identity, rq.cause,
+           (int)cpl.has_s_tmsi, cpl.s_tmsi_choice,
+           (unsigned long long)cpl.s_tmsi, r.last_setup_nas_len, nas[1],
+           nas[9], nas[10]);
+    assert(rq.identity_choice == 0 && rq.identity == 0x0212345678ull);
+    assert(rq.cause == 3);                                  /* mo-Signalling */
+    assert(cpl.has_s_tmsi && cpl.s_tmsi_choice == 1 && cpl.s_tmsi == 0x082);
+    assert(cpl.nas_len == (size_t)r.last_setup_nas_len &&
+           memcmp(cpl.nas, nas, cpl.nas_len) == 0);
+    /* SERVICE REQUEST (§8.2.16): SHT 1, then 7e 00 4c, service type
+     * "signalling" and the ngKSI, the 5G-S-TMSI LV-E, the container. */
+    assert(r.last_setup_nas_len > 21 && nas[0] == 0x7e && nas[1] == 0x01);
+    assert(nas[7] == 0x7e && nas[8] == 0x00 && nas[9] == 0x4c);
+    assert((nas[10] >> 4) == 0 && (nas[10] & 0x0f) == r.e.ctx.nas_sec.ngksi);
+    assert(memcmp(nas + 11, "\x00\x07\xf4\x41\x02\x12\x34\x56\x78", 9) == 0);
+    assert(nas[20] == 0x71);
+    /* 5GMM-CONNECTED: T3512 stopped; T3517 15 s from the request. */
+    assert(!ue_nas_timer_running(&r.e.ctx.mm.timers.t3512));
+    assert(!r.e.ctx.rrc_setup_unanswered && !r.e.ctx.waiting_core_response);
+
+    sr_accept(&r, &s, psi);
+    assert(r.e.ctx.mm.procedure == UE_MM_PROC_IDLE &&
+           r.e.ctx.mm.state == UE_MM_REGISTERED_HOME);
+    assert(!ue_nas_timer_running(&r.e.ctx.mm.timers.t3517) &&
+           !ue_nas_timer_running(&r.e.ctx.mm.timers.t3540));
+    assert(r.e.ctx.mm.sr_attempt_counter == 0 && r.e.ctx.n1_connected);
+    assert(r.e.ctx.sm.state == UE_SM_ACTIVE);       /* its PSI is listed */
+
+    before = r.ul_nas;
+    assert(ue_engine_request_disconnect(&r.e) == 0);
+    (void)rig_settle(&r);
+    assert(rig_wait_ul(&r, before, 3000));
+    n = rig_unprotect_ul(&r, &s, plain, sizeof(plain));
+    assert(n > 0 && ul_sm_type(plain, n, &psi, &pti) == SM_MT_REL_REQUEST);
+
+    rig_send_rrc_release(&r);
+    assert(rig_pump(&r, 3000, rrc_idle));
+    assert(!r.e.ctx.n1_connected &&
+           ue_nas_timer_running(&r.e.ctx.mm.timers.t3512));
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  a service request from idle: RRC setup, protected SERVICE "
+           "REQUEST, Accept, Release Request ok\n");
+}
+
+/*
+ * The retransmission the AMF makes of a Registration Accept ends with the
+ * registration procedure: a service request that starts forgets it
+ * (reg_accept_taken), and only a request that started does.
+ */
+static void test_sr_start_invalidates_accept_taken(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+
+    (void)sr_idle_ue(&r, &s);
+    r.e.ctx.reg_accept_taken.valid = true;
+    /* Refused (T3346 runs): nothing started, the record stays. */
+    ue_nas_timer_start(&r.e.ctx.mm.timers.t3346, rig_now(&r), 600000);
+    assert(!ue_engine_test_request_service(&r.e, rig_now(&r),
+                                           UE_SR_SIGNALLING, false, false, 0));
+    assert(r.e.ctx.reg_accept_taken.valid);
+    ue_nas_timer_stop(&r.e.ctx.mm.timers.t3346);
+    assert(ue_engine_test_request_service(&r.e, rig_now(&r),
+                                          UE_SR_SIGNALLING, false, false, 0));
+    assert(!r.e.ctx.reg_accept_taken.valid);
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  a service request that starts ends the Accept's "
+           "retransmission ok\n");
+}
+
+/* The wait for the RRC setup of a service request answered with a
+ * Service Reject: protected, cause and optional T3346 value. */
+static void sr_reject(struct engine_rig *r, struct rig_sec *s, uint8_t cause,
+                      int t3346_gprs2)
+{
+    uint8_t rej[16];
+    int n = nb_service_reject(rej, sizeof(rej), cause, t3346_gprs2);
+
+    assert(n > 0);
+    send_protected_settle(r, s, rej, (size_t)n);
+}
+
+/*
+ * §5.6.1.5 #28: REGISTERED.NON-ALLOWED-SERVICE, the procedure over, T3540
+ * runs (§5.3.1.3 d); once the network releases N1 the UE registers, a
+ * registration for mobility and periodic update (§5.5.1.3.2 t), in a fresh
+ * RRC setup.
+ */
+static void test_sr_reject28_registers_after_release(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint8_t plain[256];
+    int n;
+
+    (void)sr_idle_ue(&r, &s);
+    sr_start(&r, UE_SR_DATA, false, false, 0);
+    sr_reject(&r, &s, 28, -1);
+    printf("  #28: substate=%d proc=%d t3540=%d reg_requested=%d "
+           "trigger=%d snapshot substate=%d\n", (int)r.e.ctx.mm.substate,
+           (int)r.e.ctx.mm.procedure,
+           (int)ue_nas_timer_running(&r.e.ctx.mm.timers.t3540),
+           (int)r.e.ctx.mm.register_requested,
+           (int)r.e.ctx.mm.pending_reg_trigger,
+           (int)ue_engine_snapshot(&r.e)->mm_substate);
+    assert(r.e.ctx.mm.state == UE_MM_REGISTERED_HOME &&
+           r.e.ctx.mm.substate == UE_MM_SUB_NON_ALLOWED_SERVICE);
+    assert(r.e.ctx.mm.procedure == UE_MM_PROC_IDLE &&
+           ue_nas_timer_running(&r.e.ctx.mm.timers.t3540));
+    assert(r.e.ctx.mm.register_requested &&
+           r.e.ctx.mm.pending_reg_trigger == UE_MM_REG_TRIGGER_CAUSE28);
+    assert(ue_engine_snapshot(&r.e)->mm_substate ==
+           UE_MM_SUB_NON_ALLOWED_SERVICE);
+
+    setups_wanted = r.setup_completes + 1;
+    rig_send_rrc_release(&r);
+    assert(rig_pump(&r, 5000, setups_reached));
+    n = rig_unprotect_ul_pdu(&s, r.last_setup_nas, r.last_setup_nas_len,
+                             plain, sizeof(plain));
+    assert(n > 3 && plain[2] == 0x41 && (plain[3] & 0x07) == 2);
+    assert(r.e.ctx.mm.pending_reg_trigger == UE_MM_REG_TRIGGER_CAUSE28 &&
+           ue_mm_update_in_progress(&r.e.ctx.mm));
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  Service Reject #28: NON-ALLOWED-SERVICE, then a mobility "
+           "update once N1 is released ok\n");
+}
+
+/*
+ * #9 (§5.6.1.5): 5U2, the 5G-GUTI, TAI list, ngKSI and security context
+ * deleted, DEREGISTERED; T3540 (§5.3.1.3 d); the initial registration once
+ * N1 is released, with the SUCI. #10 keeps the identity.
+ */
+static void test_sr_reject9_and_10_register_again(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    size_t guti_len;
+    int i;
+
+    for (i = 0; i < 2; i++) {
+        uint8_t cause = i == 0 ? 9 : 10;
+
+        (void)sr_idle_ue(&r, &s);
+        guti_len = r.e.ctx.guti_len;
+        assert(guti_len > 0);
+        sr_start(&r, UE_SR_SIGNALLING, false, false, 0);
+        sr_reject(&r, &s, cause, -1);
+        printf("  #%u: state=%d guti_len=%zu sec_active=%d t3540=%d "
+               "reg_requested=%d\n", (unsigned)cause, (int)r.e.ctx.mm.state,
+               r.e.ctx.guti_len, (int)r.e.ctx.nas_sec.active,
+               (int)ue_nas_timer_running(&r.e.ctx.mm.timers.t3540),
+               (int)r.e.ctx.mm.register_requested);
+        assert(r.e.ctx.mm.state == UE_MM_DEREGISTERED &&
+               r.e.ctx.mm.register_requested);
+        assert(ue_nas_timer_running(&r.e.ctx.mm.timers.t3540));
+        if (cause == 9)
+            assert(r.e.ctx.guti_len == 0 && !r.e.ctx.nas_sec.active);
+        else
+            assert(r.e.ctx.guti_len == guti_len && r.e.ctx.nas_sec.active);
+
+        setups_wanted = r.setup_completes + 1;
+        rig_send_rrc_release(&r);
+        assert(rig_pump(&r, 5000, setups_reached));
+        assert(r.e.ctx.mm.pending_reg_type == UE_MM_REG_INITIAL &&
+               r.e.ctx.mm.procedure == UE_MM_PROC_REGISTRATION);
+        if (cause == 9)
+            assert(reg_request_identity_type(r.last_setup_nas,
+                                             r.last_setup_nas_len) == 1);
+        (void)ue_engine_set_radio(&r.e, false);
+        rig_deinit(&r);
+    }
+    printf("  Service Reject #9 and #10: an initial registration after the "
+           "release ok\n");
+}
+
+/*
+ * #22 with T3346 (value 5f 01 21: 1 minute, GPRS timer 2): the UE stays
+ * REGISTERED, T3346 runs, T3540 runs; no service request starts while
+ * T3346 runs but for paging, which sets up RRC with mt-Access.
+ */
+static void test_sr_reject22_t3346_holds_requests(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    struct rrc_ul_setup_request rq;
+    int requests;
+
+    (void)sr_idle_ue(&r, &s);
+    sr_start(&r, UE_SR_DATA, false, false, 0);
+    sr_reject(&r, &s, 22, 0x21);
+    assert(r.e.ctx.mm.state == UE_MM_REGISTERED_HOME &&
+           r.e.ctx.mm.substate == UE_MM_SUB_NORMAL_SERVICE &&
+           r.e.ctx.mm.procedure == UE_MM_PROC_IDLE);
+    assert(ue_nas_timer_running(&r.e.ctx.mm.timers.t3346) &&
+           ue_nas_timer_running(&r.e.ctx.mm.timers.t3540));
+    assert(r.e.ctx.mm.timers.t3346.expires_ms - r.last_tick_ms > 55000 &&
+           r.e.ctx.mm.timers.t3346.expires_ms - r.last_tick_ms <= 60000);
+
+    rig_send_rrc_release(&r);
+    assert(rig_pump(&r, 3000, rrc_idle));
+    requests = r.setup_requests;
+    assert(!ue_engine_test_request_service(&r.e, rig_now(&r), UE_SR_DATA,
+                                           false, false, 0));
+    (void)rig_settle(&r);
+    assert(r.setup_requests == requests);
+    sr_start(&r, UE_SR_MT_SERVICES, true, false, 0);
+    read_last_setup_request(&r, &rq);
+    assert(rq.cause == 2);                                      /* mt-Access */
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  Service Reject #22: T3346 holds the requests but paging "
+           "ok\n");
+}
+
+/* The plain Service Reject, before secure exchange is established on the
+ * connection (§4.4.4.2 g): nothing is protected until the AMF's first
+ * protected message. */
+static void test_sr_plain_reject_before_secure_exchange(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint8_t rej[16];
+    int n;
+
+    (void)sr_idle_ue(&r, &s);
+    sr_start(&r, UE_SR_DATA, false, false, 0);
+    assert(!r.e.ctx.secure_exchange_established);
+
+    /* #76: discarded, the request goes on. */
+    n = nb_service_reject(rej, sizeof(rej), 76, -1);
+    send_plain_settle(&r, rej, (size_t)n);
+    assert(ue_nas_timer_running(&r.e.ctx.mm.timers.t3517) &&
+           r.e.ctx.mm.procedure == UE_MM_PROC_SERVICE_REQUEST &&
+           !ue_nas_timer_running(&r.e.ctx.mm.timers.t3247));
+
+    /* #62: T3517 stops, T3247 starts, the release of N1 awaited; the
+     * release ends it, counting nothing. */
+    n = nb_service_reject(rej, sizeof(rej), 62, -1);
+    send_plain_settle(&r, rej, (size_t)n);
+    assert(!ue_nas_timer_running(&r.e.ctx.mm.timers.t3517) &&
+           ue_nas_timer_running(&r.e.ctx.mm.timers.t3247));
+    assert(r.e.ctx.mm.procedure == UE_MM_PROC_SERVICE_REQUEST &&
+           r.e.ctx.mm.answer_discarded);
+    rig_send_rrc_release(&r);
+    assert(rig_pump(&r, 3000, rrc_idle));
+    assert(r.e.ctx.mm.procedure == UE_MM_PROC_IDLE &&
+           r.e.ctx.mm.sr_attempt_counter == 0 &&
+           r.e.ctx.mm.state == UE_MM_REGISTERED_HOME);
+
+    /* #11: DEREGISTERED.LIMITED-SERVICE, the 5G-GUTI deleted. */
+    sr_start(&r, UE_SR_DATA, false, false, 0);
+    n = nb_service_reject(rej, sizeof(rej), 11, -1);
+    send_plain_settle(&r, rej, (size_t)n);
+    printf("  plain #11: state=%d substate=%d guti_len=%zu t3517=%d\n",
+           (int)r.e.ctx.mm.state, (int)r.e.ctx.mm.substate, r.e.ctx.guti_len,
+           (int)ue_nas_timer_running(&r.e.ctx.mm.timers.t3517));
+    assert(r.e.ctx.mm.state == UE_MM_DEREGISTERED &&
+           r.e.ctx.mm.substate == UE_MM_SUB_LIMITED_SERVICE &&
+           r.e.ctx.guti_len == 0);
+    assert(!ue_nas_timer_running(&r.e.ctx.mm.timers.t3517));
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  a plain Service Reject: #76 discarded, #62 awaits the "
+           "release, #11 acted on, T3247 started ok\n");
+}
+
+/*
+ * §5.6.1.7 a on virtual time: T3517 (15 s) expires with no answer: the
+ * UE stays REGISTERED, the attempt is counted, N1 is not released and no
+ * registration starts, nothing is sent. The fifth failure starts T3525
+ * (60 s): no service request but for paging until it ends; one for IMS
+ * registration signalling is reported in the snapshot meanwhile.
+ */
+static void test_sr_t3517_expiry_and_t3525(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    int i, uls;
+
+    (void)sr_idle_ue(&r, &s);
+    for (i = 1; i <= 5; i++) {
+        bool ims = i == 5;
+
+        sr_start(&r, ims ? UE_SR_SIGNALLING : UE_SR_DATA, false, ims, 0);
+        uls = r.ul_nas;
+        rig_advance(&r, UE_MM_T3517_MS + 1);
+        assert(r.e.ctx.mm.procedure == UE_MM_PROC_IDLE &&
+               r.e.ctx.mm.state == UE_MM_REGISTERED_HOME);
+        assert(r.e.ctx.mm.sr_attempt_counter == i);
+        assert(r.e.ctx.n1_connected && !r.e.ctx.mm.register_requested);
+        assert(!ue_nas_timer_running(&r.e.ctx.mm.timers.t3517));
+        assert(r.ul_nas == uls);
+        assert(ue_nas_timer_running(&r.e.ctx.mm.timers.t3525) == (i == 5));
+        rig_send_rrc_release(&r);
+        assert(rig_pump(&r, 3000, rrc_idle));
+    }
+    printf("  fifth failure: counter=%u t3525=%llu blocked=%d\n",
+           (unsigned)r.e.ctx.mm.sr_attempt_counter,
+           (unsigned long long)r.e.ctx.mm.timers.t3525.expires_ms,
+           (int)ue_engine_snapshot(&r.e)->sr_blocked_t3525);
+    assert(ue_engine_snapshot(&r.e)->sr_blocked_t3525);
+    assert(!ue_engine_test_request_service(&r.e, rig_now(&r),
+                                          UE_SR_DATA, false, false, 0));
+    /* Paging goes through. */
+    sr_start(&r, UE_SR_MT_SERVICES, true, false, 0);
+    sr_accept(&r, &s, 1);
+    rig_send_rrc_release(&r);
+    assert(rig_pump(&r, 3000, rrc_idle));
+    /* T3525 ends on virtual time. */
+    rig_advance(&r, UE_MM_T3525_MS);
+    assert(!ue_nas_timer_running(&r.e.ctx.mm.timers.t3525));
+    assert(!ue_engine_snapshot(&r.e)->sr_blocked_t3525);
+    assert(ue_engine_test_request_service(&r.e, rig_now(&r), UE_SR_DATA,
+                                          false, false, 0));
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  T3517 expiry counts, five stop requests for T3525 ok\n");
+}
+
+/*
+ * An Accept or a Reject with no service request waiting for it is a message
+ * not compatible with the protocol state (§7.4): 5GMM STATUS #98.
+ */
+static void test_sr_answer_without_request_gets_status98(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint8_t acc[16], plain[64];
+    int before, n, an;
+
+    rig_init(&r, "208010123456789");
+    assert(rig_register_accept(&r, &s, UE_NIA2, UE_NEA2, accept_guti_tai,
+                               sizeof(accept_guti_tai)));
+    an = nb_service_accept(acc, sizeof(acc), false, 0);
+    before = r.ul_nas;
+    send_protected_settle(&r, &s, acc, (size_t)an);
+    assert(rig_wait_ul(&r, before, 3000));
+    n = rig_unprotect_ul(&r, &s, plain, sizeof(plain));
+    assert(n == 4 && ul_is(plain, n, 0x64) && plain[3] == 98);
+    an = nb_service_reject(acc, sizeof(acc), 9, -1);
+    before = r.ul_nas;
+    send_protected_settle(&r, &s, acc, (size_t)an);
+    assert(rig_wait_ul(&r, before, 3000));
+    n = rig_unprotect_ul(&r, &s, plain, sizeof(plain));
+    assert(n == 4 && ul_is(plain, n, 0x64) && plain[3] == 98);
+    assert(r.e.ctx.mm.state == UE_MM_REGISTERED_HOME);
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  a service answer with no request: 5GMM STATUS #98 ok\n");
+}
+
+/*
+ * §5.3.1.3 f on the engine: a request answering paging (mt-Access, no
+ * Uplink data status) draws T3540 after its Accept, which holds the UE's
+ * own 5GSM signalling and releases N1 locally on its expiry; a request
+ * for data with an Uplink data status the Accept re-establishes does not.
+ */
+static void test_sr_accept_t3540_case_f(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint8_t psi;
+
+    psi = sr_idle_ue(&r, &s);
+    sr_start(&r, UE_SR_MT_SERVICES, true, false, 0);
+    sr_accept(&r, &s, psi);
+    assert(ue_nas_timer_running(&r.e.ctx.mm.timers.t3540) &&
+           ue_mm_n1_signalling_held(&r.e.ctx.mm));
+    rig_advance(&r, UE_MM_T3540_MS + 1);        /* N1 released locally */
+    assert(!r.e.ctx.n1_connected && r.e.ctx.rrc_state == UE_RRC_IDLE);
+    assert(ue_nas_timer_running(&r.e.ctx.mm.timers.t3512));
+
+    sr_start(&r, UE_SR_DATA, false, false, (uint16_t)(1u << psi));
+    sr_accept(&r, &s, psi);
+    assert(!ue_nas_timer_running(&r.e.ctx.mm.timers.t3540));
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  Service Accept: T3540 of case f ok\n");
+}
+
 int main(void)
 {
     printf("ue_engine_ran_test\n");
@@ -9246,6 +9711,15 @@ int main(void)
     test_update_waits_for_t3540();
     test_t3540_after_accept_stopped_by_user_plane();
     test_tick_follows_t3540_expiry();
+    test_sr_from_idle_with_pending_signalling();
+    test_sr_start_invalidates_accept_taken();
+    test_sr_reject28_registers_after_release();
+    test_sr_reject9_and_10_register_again();
+    test_sr_reject22_t3346_holds_requests();
+    test_sr_plain_reject_before_secure_exchange();
+    test_sr_t3517_expiry_and_t3525();
+    test_sr_answer_without_request_gets_status98();
+    test_sr_accept_t3540_case_f();
     printf("ue_engine_ran_test: all passed\n");
     return 0;
 }

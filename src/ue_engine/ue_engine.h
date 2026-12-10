@@ -81,6 +81,17 @@ void ue_engine_test_delete_security_context(struct ue_engine *engine);
  * entropy); NULL restores it.
  */
 void ue_engine_test_set_rrc_random(int (*fn)(uint64_t *out));
+/*
+ * Test builds only: a service request is requested (§5.6.1.1) as the
+ * uplink latch will request it: ue_mm_request_service_ex at now_ms, and,
+ * when 5GMM starts the procedure, the RRC setup that carries its SERVICE
+ * REQUEST follows on the engine's tick. ul_data_psis: the PDU sessions the
+ * Uplink data status IE names (bit n = PSI n), 0 for no such IE. True when
+ * the procedure started.
+ */
+bool ue_engine_test_request_service(struct ue_engine *engine, uint64_t now_ms,
+                                    enum ue_sr_type t, bool paging, bool ims,
+                                    uint16_t ul_data_psis);
 #endif
 int ue_engine_request_connect(struct ue_engine *engine, const char *dnn);
 int ue_engine_request_disconnect(struct ue_engine *engine);

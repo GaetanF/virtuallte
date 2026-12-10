@@ -493,7 +493,10 @@ static void engine_handle_rrc_release(struct ue_context *ctx, uint64_t now_ms)
      * is received" (§5.5.1.2.7 e, §5.5.1.3.7 e) aborts the procedure and
      * counts the attempt, whether T3510 still supervises the request or
      * its answer was discarded (§5.3.20.2 #62) and this release awaited. */
-    if (ue_mm_answer_awaited(&ctx->mm)) {
+    /* The same release before the SERVICE ACCEPT or SERVICE REJECT aborts
+     * the service request, counting nothing (§5.6.1.7 l). */
+    if (ue_mm_answer_awaited(&ctx->mm) ||
+        ue_mm_service_request_awaited(&ctx->mm)) {
         struct ue_mm_env mm_env = engine_mm_env(ctx);
 
         actions = ue_mm_on_lower_layer_failure(&ctx->mm, now_ms, &mm_env);
@@ -738,8 +741,8 @@ static void engine_store_forbidden(struct ue_context *ctx, uint8_t cause,
  * b) AUTHENTICATION REQUEST, c) AUTHENTICATION RESULT, d) AUTHENTICATION
  * REJECT, e) REGISTRATION REJECT unless #76, #78, #81 or #82, f)
  * DEREGISTRATION ACCEPT for non switch off, g) SERVICE REJECT unless #76
- * or #78. The UE decodes neither c) nor g) yet: they come as no event and
- * are not processed at all. The only DEREGISTRATION ACCEPT the UE expects
+ * or #78. The UE does not decode c) yet: it comes as no event and is not
+ * processed at all. The only DEREGISTRATION ACCEPT the UE expects
  * answers its normal de-registration (one after a switch off is never
  * awaited): it is processed plain.
  */
@@ -755,6 +758,8 @@ static bool nas_plain_allowed_before_secure_exchange(const struct ue_nas_event *
         return true;
     case UE_NAS_EVENT_REGISTRATION_REJECT:
         return !ue_mm_registration_reject_discarded(ev->mm_cause, false);
+    case UE_NAS_EVENT_SERVICE_REJECT:
+        return !ue_mm_service_reject_discarded(ev->mm_cause, false);
     default:
         return false;
     }
@@ -2316,6 +2321,97 @@ static void engine_process_nas_event(struct ue_context *ctx,
                                 now_ms);
         break;
 
+    case UE_NAS_EVENT_SERVICE_ACCEPT: {
+        /*
+         * The answer to the SERVICE REQUEST that has left (§5.6.1.4.1). One
+         * with no request waiting is a message not compatible with the
+         * protocol state (§7.4): 5GMM STATUS #98, nothing processed. The
+         * PDU session status, when present, is applied as an update's
+         * Accept does (24501.txt:10010-10012): a session it does not list
+         * is released locally. The user plane suspended in 5GMM-IDLE
+         * resumes.
+         */
+        struct ue_mm_service_accept sa;
+
+        if (!ue_mm_service_request_awaited(&ctx->mm)) {
+            uint8_t sbuf[8];
+            int slen = ue_nas_encode_mm_status(
+                sbuf, sizeof(sbuf), NAS_5GMM_CAUSE_MSG_TYPE_INCOMPAT_STATE);
+
+            LOG_WRN(MM, "Service Accept with no service request waiting "
+                    "for it: not processed, 5GMM STATUS #98 sent");
+            if (slen > 0)
+                engine_send_nas_uplink(ctx, sbuf, slen, false);
+            break;
+        }
+        /* §5.3.1.3 f facts. The request left from 5GMM-IDLE, where the
+         * user-plane resources are released: none is set up when the Accept
+         * comes (ctx->up stays ACTIVE with the RAN link, whatever N1 does,
+         * so it cannot tell); what the Accept re-establishes is its PDU
+         * session reactivation result's to say, a PSI whose user plane
+         * failed to come up having its bit at 1 (§9.11.3.42). One set up
+         * later stops T3540 (ue_mm_on_user_plane_set_up). */
+        sa.user_plane_set_up = false;
+        sa.ul_data_asked = ctx->sr_has_ul_data;
+        sa.reactivated = ctx->sr_has_ul_data &&
+            !(event->has_reactivation_result &&
+              (event->reactivation_result & ctx->sr_ul_data_psis) ==
+                  ctx->sr_ul_data_psis);
+        LOG_INF(MM, "Service Accept received");
+        (void)ue_mm_on_service_accept_ex(&ctx->mm, &sa, now_ms);
+        ctx->sr_has_ul_data = false;
+        ctx->sr_ul_data_psis = 0;
+        if (event->has_pdu_status)
+            engine_reconcile_pdu_status(ctx, event->pdu_status,
+                                        UE_DROP_PDU_STATUS);
+        ue_up_resume(&ctx->up);
+        break;
+    }
+
+    case UE_NAS_EVENT_SERVICE_REJECT: {
+        /*
+         * §5.6.1.5: MM acts on the raw 5GMM cause as its table says, the
+         * Reject as it arrived. A plain one reaches here only before
+         * secure exchange and not with #76 or #78 (engine_dl_processed).
+         * The PDU session status is applied only when integrity protected
+         * (24501.txt:10177-10179).
+         */
+        unsigned actions;
+
+        LOG_WRN(MM, "Service Reject cause=%u%s", event->mm_cause,
+                integrity_ok ? " (integrity protected)" : "");
+        if (!ue_mm_service_request_awaited(&ctx->mm)) {
+            if (integrity_ok) {
+                uint8_t sbuf[8];
+                int slen = ue_nas_encode_mm_status(
+                    sbuf, sizeof(sbuf),
+                    NAS_5GMM_CAUSE_MSG_TYPE_INCOMPAT_STATE);
+
+                LOG_WRN(MM, "Service Reject with no service request "
+                        "waiting for it: not processed, 5GMM STATUS #98 "
+                        "sent");
+                if (slen > 0)
+                    engine_send_nas_uplink(ctx, sbuf, slen, false);
+            }
+            break;
+        }
+        engine_store_forbidden(ctx, (uint8_t)event->mm_cause,
+                               UE_MM_REJ_SERVICE, integrity_ok);
+        actions = ue_mm_on_service_reject(&ctx->mm,
+                                          (uint8_t)event->mm_cause,
+                                          integrity_ok, event->has_t3346,
+                                          event->t3346_ms, now_ms);
+        if (!ue_mm_service_request_awaited(&ctx->mm)) {
+            ctx->sr_has_ul_data = false;
+            ctx->sr_ul_data_psis = 0;
+        }
+        if (integrity_ok && event->has_pdu_status)
+            engine_reconcile_pdu_status(ctx, event->pdu_status,
+                                        UE_DROP_PDU_STATUS);
+        engine_apply_mm_actions(ctx, actions, now_ms);
+        break;
+    }
+
     case UE_NAS_EVENT_MM_STATUS:
         /* A 5GMM STATUS reports an error at the network (§8.2.29): logged,
          * nothing changes. It does not stop T3540 (24501.txt:3672). */
@@ -2399,6 +2495,78 @@ static bool engine_setup_complete_with_dereg(struct ue_context *ctx,
     return true;
 }
 
+/*
+ * The SERVICE REQUEST of a service request started in 5GMM-IDLE (§5.6.1.2):
+ * the 5G-S-TMSI of the stored 5G-GUTI, the ngKSI of the current 5G NAS
+ * security context, the Uplink data status when the request asks for user
+ * plane, the PDU session status. Integrity protected with the current
+ * context in the form of §4.4.6: the cleartext IEs in the clear, the whole
+ * message in the NAS message container (ue_nas_build_service_request). At
+ * the UL COUNT's wrap the ngKSI is deleted first (§4.4.3.5). -1 when it
+ * cannot be built (no 5G-GUTI).
+ */
+static int engine_build_service_request(struct ue_context *ctx, uint8_t *buf,
+                                        size_t cap)
+{
+    uint64_t s_tmsi;
+
+    if (!ue_guti_to_s_tmsi(ctx->guti, ctx->guti_len, &s_tmsi)) {
+        LOG_WRN(NAS, "no 5G-GUTI: no 5G-S-TMSI, Service Request not sent");
+        return -1;
+    }
+    if (ue_nas_security_ul_wrap_refused(&ctx->nas_sec, NULL)) {
+        engine_delete_current_ngksi(ctx);
+        LOG_INF(NAS, "UL NAS COUNT wrap: ngKSI of the current 5G NAS "
+                "security context deleted");
+    }
+    return ue_nas_build_service_request(
+        buf, cap, &ctx->nas_sec, ctx->mm.sr_type, s_tmsi,
+        engine_reg_ngksi(ctx), ctx->sr_has_ul_data, ctx->sr_ul_data_psis,
+        true, engine_pdu_session_status(ctx));
+}
+
+/*
+ * The RRCSetupComplete carrying the SERVICE REQUEST: the N1 connection
+ * exists once it has left (§5.3.1.1), T3517 starts (§5.6.1.2), T3512 stops
+ * with the connection. A request that cannot be built or encoded ends the
+ * procedure, counting nothing; the RRC connection stays as it was.
+ */
+static bool engine_setup_complete_with_service_request(struct ue_context *ctx,
+                                                       uint8_t tx_id,
+                                                       uint64_t now_ms)
+{
+    uint8_t nas[256];
+    uint8_t complete[512];
+    int n, cl;
+
+    n = engine_build_service_request(ctx, nas, sizeof(nas));
+    if (n <= 0) {
+        ue_mm_service_request_abort(&ctx->mm);
+        return false;
+    }
+    cl = ue_rrc_encode_setup_complete(complete, sizeof(complete), tx_id, 1,
+                                      nas, (size_t)n,
+                                      engine_setup_complete_part2(ctx));
+    if (cl <= 0) {
+        LOG_ERR(RRC, "RRCSetupComplete encode failed ret=%d", cl);
+        ue_mm_service_request_abort(&ctx->mm);
+        return false;
+    }
+    ue_ran_transport_send_nas_pdu(&ctx->ran, complete, (size_t)cl,
+                                  UE_RRC_CHANNEL_UL_DCCH);
+    LOG_INF(NAS, "Service Request sent in the RRCSetupComplete (type %d, "
+            "sht=0x%02x)", (int)ctx->mm.sr_type, nas[1]);
+    ue_mm_on_service_request_sent(&ctx->mm, now_ms);
+    ctx->n1_connected = true;
+    ctx->rrc_setup_unanswered = false;
+    ue_mm_on_connected(&ctx->mm);
+    ctx->rrc_state = UE_RRC_CONNECTED;
+    ctx->rrc_setup_complete_ms = now_ms;
+    ctx->post_setup_pdu_count = 0;
+    ctx->no_dl_warned = false;
+    return true;
+}
+
 static void engine_complete_rrc_setup(struct ue_context *ctx,
                                       uint8_t tx_id, uint64_t now_ms)
 {
@@ -2409,6 +2577,9 @@ static void engine_complete_rrc_setup(struct ue_context *ctx,
 
     if (ue_mm_deregistration_running(&ctx->mm) && ctx->mm.dereg_unsent &&
         engine_setup_complete_with_dereg(ctx, tx_id, now_ms))
+        return;
+    if (ue_mm_service_request_unsent(&ctx->mm) && !ctx->n1_connected &&
+        engine_setup_complete_with_service_request(ctx, tx_id, now_ms))
         return;
 
     /*
@@ -2696,6 +2867,50 @@ static void engine_initiate_rrc_setup(struct ue_context *ctx, uint64_t now_ms)
                                   UE_RRC_CHANNEL_UL_CCCH);
     LOG_INF(RRC, "sending RRCSetupRequest (%s, cause %u)",
             part1 ? "ng-5G-S-TMSI-Part1" : "random value", (unsigned)cause);
+}
+
+/*
+ * The RRC establishment cause of a service request (Table 4.5.6.1 of
+ * TS 24.501, 24501.txt:1748-1790): a response to paging is mt-Access; IMS
+ * registration signalling and user data are mo-Data; the rest of the
+ * signalling is mo-Signalling.
+ */
+static enum ue_rrc_est_cause engine_sr_est_cause(const struct ue_context *ctx)
+{
+    if (ctx->mm.sr_paging)
+        return UE_RRC_CAUSE_MT_ACCESS;
+    if (ctx->mm.sr_ims || ctx->mm.sr_type == UE_SR_DATA)
+        return UE_RRC_CAUSE_MO_DATA;
+    return UE_RRC_CAUSE_MO_SIGNALLING;
+}
+
+/*
+ * A service request is wanted (§5.6.1.1): 5GMM decides whether it starts
+ * (ue_mm_request_service_ex), the engine then sets up RRC for it and
+ * carries its SERVICE REQUEST in the RRCSetupComplete (tick, step 5b-sr).
+ * The Accept the AMF retransmits belongs to a registration procedure that
+ * is over: the service request ends its being acceptable. ul_data_psis: the
+ * PDU sessions whose user plane the request asks for, none for no Uplink
+ * data status IE. False when nothing started.
+ */
+static bool engine_start_service_request(struct ue_context *ctx,
+                                         uint64_t now_ms,
+                                         enum ue_sr_type t, bool paging,
+                                         bool ims, uint16_t ul_data_psis)
+{
+    unsigned act;
+
+    if (!ctx->radio_on || !ue_ran_transport_is_connected(&ctx->ran))
+        return false;
+    act = ue_mm_request_service_ex(&ctx->mm, t, paging, ims, now_ms);
+    ctx->changed_flags |= UE_ENGINE_CHANGED_MM;
+    ue_context_refresh_snapshot(ctx);
+    if (!(act & UE_MM_ACT_START_SERVICE_REQUEST))
+        return false;
+    ctx->sr_has_ul_data = ul_data_psis != 0;
+    ctx->sr_ul_data_psis = ul_data_psis;
+    ctx->reg_accept_taken.valid = false;
+    return true;
 }
 
 /*
@@ -3043,6 +3258,26 @@ static int engine_real_tick(struct ue_context *ctx, uint64_t now_ms)
                    ctx->rrc_setup_unanswered) {
             LOG_INF(RRC, "completing the pending RRC setup with the "
                     "Deregistration Request (tx_id=%u)", ctx->rrc_setup_tx_id);
+            engine_complete_rrc_setup(ctx, ctx->rrc_setup_tx_id, now_ms);
+        }
+    }
+
+    /*
+     * 5b-sr. A SERVICE REQUEST still to leave with no N1 connection: it is
+     * the initial NAS message of a new one, in the RRCSetupComplete of an
+     * RRC setup started here (with the establishment cause the request
+     * has), or of one already answered with nothing to carry (as 5b-ter).
+     */
+    if (ue_mm_service_request_unsent(&ctx->mm) && !ctx->n1_connected &&
+        ue_ran_transport_is_connected(&ctx->ran)) {
+        if (ctx->rrc_state == UE_RRC_IDLE) {
+            LOG_INF(RRC, "initiating RRC setup (Service Request)");
+            ctx->rrc_pending_cause = engine_sr_est_cause(ctx);
+            engine_initiate_rrc_setup(ctx, now_ms);
+        } else if (ctx->rrc_state == UE_RRC_CONNECTED &&
+                   ctx->rrc_setup_unanswered) {
+            LOG_INF(RRC, "completing the pending RRC setup with the "
+                    "Service Request (tx_id=%u)", ctx->rrc_setup_tx_id);
             engine_complete_rrc_setup(ctx, ctx->rrc_setup_tx_id, now_ms);
         }
     }
@@ -3512,6 +3747,14 @@ void ue_engine_test_delete_security_context(struct ue_engine *engine)
 {
     if (engine)
         engine_delete_security_context(&engine->ctx);
+}
+
+bool ue_engine_test_request_service(struct ue_engine *engine, uint64_t now_ms,
+                                    enum ue_sr_type t, bool paging, bool ims,
+                                    uint16_t ul_data_psis)
+{
+    return engine && engine_start_service_request(&engine->ctx, now_ms, t,
+                                                  paging, ims, ul_data_psis);
 }
 #endif
 

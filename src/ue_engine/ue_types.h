@@ -183,6 +183,10 @@ struct ue_engine_snapshot {
     uint32_t mm_pending_reg_type;
     uint32_t mm_pending_reg_trigger;
     char mm_last_assigned_guti[32];
+    /* A service request for IMS registration signalling was not made, or
+     * failed into, T3525 (§5.6.1.7 a): the IMS worker is told, until T3525
+     * ends. */
+    bool sr_blocked_t3525;
 
     uint32_t session_id;
     char active_dnn[64];
