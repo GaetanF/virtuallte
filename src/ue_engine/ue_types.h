@@ -40,6 +40,10 @@ enum ue_mm_substate {
     /* DEREGISTERED.* */
     UE_MM_SUB_ATTEMPTING_REGISTRATION,
     UE_MM_SUB_NO_SUPI,
+    /* REGISTERED.*: a Service Reject #28 (§5.6.1.5) waits for the release of
+     * N1, then the registration update. Appended: the values above are
+     * published. */
+    UE_MM_SUB_NON_ALLOWED_SERVICE,
 };
 
 /* 5GS update status (TS 24.501 §5.1.3.3). */
@@ -60,6 +64,9 @@ enum ue_mm_proc_step {
     UE_MM_STEP_NONE = 0,
     UE_MM_STEP_WAIT_CELL_SELECTION,
     UE_MM_STEP_WAIT_REGISTRATION_RESPONSE,
+    /* 5GMM-SERVICE-REQUEST-INITIATED: the SERVICE REQUEST is to leave or
+     * has left. */
+    UE_MM_STEP_WAIT_SERVICE_RESPONSE,
 };
 
 enum ue_mm_last_cause {
@@ -79,6 +86,11 @@ enum ue_mm_last_cause {
     UE_MM_CAUSE_AUTH_REJECTED,
     /* The host de-registered the UE (UE-initiated de-registration). */
     UE_MM_CAUSE_UE_DEREGISTERED,
+    /* The service request procedure ended: accepted, rejected, or T3517
+     * expired. */
+    UE_MM_CAUSE_SERVICE_ACCEPTED,
+    UE_MM_CAUSE_SERVICE_REJECTED,
+    UE_MM_CAUSE_SERVICE_TIMEOUT,
 };
 
 enum ue_sm_procedure {

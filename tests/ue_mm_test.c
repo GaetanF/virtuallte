@@ -4484,6 +4484,785 @@ static void test_accept_without_request_out_changes_nothing(void)
     printf("  an Accept with no request out changes nothing ok\n");
 }
 
+/*
+ * The service request procedure (TS 24.501 §5.6.1), as MM runs it: the UE
+ * REGISTERED.NORMAL-SERVICE in 5GMM-IDLE asks for a connection, the
+ * SERVICE REQUEST leaves, T3517 supervises it (15 s, table 10.2.1,
+ * 24501.txt:43721-43725).
+ */
+static void mm_sr_ready(struct ue_mm_ctx *mm)
+{
+    mm_registered_idle_procedure(mm);
+    assert(mm->state == UE_MM_REGISTERED_HOME &&
+           mm->substate == UE_MM_SUB_NORMAL_SERVICE);
+}
+
+/* The request accepted and its SERVICE REQUEST sent at now: 5GMM-CONNECTED. */
+static void mm_sr_sent(struct ue_mm_ctx *mm, enum ue_sr_type t, bool paging,
+                       uint64_t now)
+{
+    assert(ue_mm_request_service(mm, t, paging, now) ==
+           UE_MM_ACT_START_SERVICE_REQUEST);
+    ue_mm_on_service_request_sent(mm, now);
+    ue_mm_on_connected(mm);
+}
+
+/* T3517 expires at its deadline, N1 up as the SERVICE REQUEST left it. */
+static unsigned mm_sr_t3517_expires(struct ue_mm_ctx *mm)
+{
+    uint64_t at = mm->timers.t3517.expires_ms;
+
+    assert(at != 0);
+    return ue_mm_tick(mm, at, &env_n1);
+}
+
+static void test_sr_t3517_15000(void)
+{
+    struct ue_mm_ctx mm;
+
+    assert(UE_MM_T3517_MS == 15000 && UE_MM_T3525_MS == 60000);
+    mm_sr_ready(&mm);
+    assert(ue_mm_request_service(&mm, UE_SR_SIGNALLING, false, 1000) ==
+           UE_MM_ACT_START_SERVICE_REQUEST);
+    /* 5GMM-SERVICE-REQUEST-INITIATED, REGISTERED still; T3517 starts with
+     * the transmission (table 10.2.1), not with the request. */
+    assert(mm.procedure == UE_MM_PROC_SERVICE_REQUEST &&
+           mm.state == UE_MM_REGISTERED_HOME);
+    assert(!ue_nas_timer_running(&mm.timers.t3517));
+    assert(ue_mm_service_request_unsent(&mm) &&
+           !ue_mm_service_request_awaited(&mm));
+    ue_mm_on_service_request_sent(&mm, 2000);
+    assert(mm.timers.t3517.expires_ms == 17000);
+    assert(ue_mm_service_request_awaited(&mm));
+    assert(ue_mm_next_deadline(&mm) == 17000);
+
+    /* The Accept: T3517 stops, counter 0, REGISTERED (§5.6.1.4.1). */
+    mm.sr_attempt_counter = 3;
+    assert(ue_mm_on_service_accept(&mm) == UE_MM_ACT_NONE);
+    assert(!ue_nas_timer_running(&mm.timers.t3517));
+    assert(mm.sr_attempt_counter == 0);
+    assert(mm.procedure == UE_MM_PROC_IDLE &&
+           mm.state == UE_MM_REGISTERED_HOME);
+    printf("  T3517 15000 ms from the SERVICE REQUEST, stopped by the "
+           "Accept ok\n");
+}
+
+/*
+ * §5.6.1.7 a (24501.txt:10416-10427): the UE enters REGISTERED, the
+ * attempt counter is incremented, the procedure aborted and its resources
+ * released locally. Nothing else: N1 stays as it is (no local release), no
+ * registration update starts.
+ */
+static void test_sr_expiry_counts_and_aborts(void)
+{
+    struct ue_mm_ctx mm;
+    unsigned act;
+
+    mm_sr_ready(&mm);
+    mm_sr_sent(&mm, UE_SR_SIGNALLING, false, 1000);
+    assert(!ue_nas_timer_running(&mm.timers.t3512));   /* CONNECTED */
+    act = mm_sr_t3517_expires(&mm);
+    printf("  T3517 expiry: act=%#x counter=%u proc=%d state=%d t3525=%d "
+           "reg_requested=%d\n", act, (unsigned)mm.sr_attempt_counter,
+           (int)mm.procedure, (int)mm.state,
+           (int)ue_nas_timer_running(&mm.timers.t3525),
+           (int)mm.register_requested);
+    assert(act == UE_MM_ACT_NONE);       /* no N1 release, no registration */
+    assert(mm.sr_attempt_counter == 1);
+    assert(mm.procedure == UE_MM_PROC_IDLE &&
+           mm.state == UE_MM_REGISTERED_HOME &&
+           mm.substate == UE_MM_SUB_NORMAL_SERVICE);
+    assert(!ue_nas_timer_running(&mm.timers.t3517) &&
+           !ue_nas_timer_running(&mm.timers.t3525));
+    assert(!mm.register_requested && mm.pending_reg_type == UE_MM_REG_INITIAL);
+    assert(ue_mm_next_deadline(&mm) == UINT64_MAX);
+    /* N1 was not released: another request is not one from 5GMM-IDLE. */
+    assert(ue_mm_request_service(&mm, UE_SR_SIGNALLING, false, 20000) == 0);
+    ue_mm_on_idle(&mm, 20000);
+    assert(ue_mm_request_service(&mm, UE_SR_SIGNALLING, false, 20000) ==
+           UE_MM_ACT_START_SERVICE_REQUEST);
+    printf("  T3517 expiry: counted, aborted, REGISTERED, no release, no "
+           "update ok\n");
+}
+
+/* One failed attempt of the counter: request, send, N1 released after. */
+static void mm_sr_fails_once(struct ue_mm_ctx *mm, uint64_t now,
+                             uint64_t *expired_at)
+{
+    mm_sr_sent(mm, UE_SR_SIGNALLING, false, now);
+    *expired_at = mm->timers.t3517.expires_ms;
+    (void)ue_mm_tick(mm, *expired_at, &env_n1);
+    ue_mm_on_idle(mm, *expired_at);
+}
+
+/*
+ * §5.6.1.7 a: at 5 or more, T3525 starts (default 60 s), and no service
+ * request is attempted until it expires, except in response to paging.
+ * The counter is not reset by T3525's expiry (§5.6.1.1: it is reset by an
+ * update, a completed or rejected request, DEREGISTERED).
+ */
+static void test_sr_fifth_failure_t3525_60000(void)
+{
+    struct ue_mm_ctx mm;
+    uint64_t now = 1000, at = 0;
+    int i;
+
+    mm_sr_ready(&mm);
+    for (i = 1; i <= 4; i++) {
+        mm_sr_fails_once(&mm, now, &at);
+        assert(mm.sr_attempt_counter == i);
+        assert(!ue_nas_timer_running(&mm.timers.t3525));
+        now = at + 1000;
+    }
+    mm_sr_fails_once(&mm, now, &at);
+    printf("  fifth failure: counter=%u t3525=%llu (expiry at %llu)\n",
+           (unsigned)mm.sr_attempt_counter,
+           (unsigned long long)mm.timers.t3525.expires_ms,
+           (unsigned long long)at);
+    assert(mm.sr_attempt_counter == 5);
+    assert(mm.timers.t3525.expires_ms == at + 60000);
+    assert(ue_mm_next_deadline(&mm) == at + 60000);
+
+    /* Expiry: allowed again, the counter stays. */
+    (void)ue_mm_tick(&mm, at + 60000, &env_cell);
+    assert(!ue_nas_timer_running(&mm.timers.t3525));
+    assert(mm.sr_attempt_counter == 5);
+    assert(ue_mm_request_service(&mm, UE_SR_SIGNALLING, false, at + 60001) ==
+           UE_MM_ACT_START_SERVICE_REQUEST);
+    printf("  T3525 60000 ms from the fifth failure ok\n");
+}
+
+static void test_sr_paging_not_counted(void)
+{
+    struct ue_mm_ctx mm;
+
+    mm_sr_ready(&mm);
+    mm_sr_sent(&mm, UE_SR_MT_SERVICES, true, 1000);
+    assert(mm.timers.t3517.expires_ms == 16000);
+    assert(mm_sr_t3517_expires(&mm) == UE_MM_ACT_NONE);
+    assert(mm.sr_attempt_counter == 0);
+    assert(mm.procedure == UE_MM_PROC_IDLE &&
+           mm.state == UE_MM_REGISTERED_HOME);
+    printf("  a service request answering paging is not counted ok\n");
+}
+
+static void test_sr_blocked_by_t3525_except_paging(void)
+{
+    struct ue_mm_ctx mm;
+    uint64_t now = 1000, at = 0;
+    int i;
+
+    mm_sr_ready(&mm);
+    for (i = 0; i < 5; i++) {
+        mm_sr_fails_once(&mm, now, &at);
+        now = at + 1000;
+    }
+    assert(ue_nas_timer_running(&mm.timers.t3525));
+    assert(ue_mm_request_service(&mm, UE_SR_SIGNALLING, false, now) == 0);
+    assert(ue_mm_request_service(&mm, UE_SR_DATA, false, now) == 0);
+    assert(mm.procedure == UE_MM_PROC_IDLE);
+    /* Paging goes through, and its failure leaves the counter and T3525. */
+    assert(ue_mm_request_service(&mm, UE_SR_MT_SERVICES, true, now) ==
+           UE_MM_ACT_START_SERVICE_REQUEST);
+    ue_mm_on_service_request_sent(&mm, now);
+    ue_mm_on_connected(&mm);
+    (void)ue_mm_tick(&mm, mm.timers.t3517.expires_ms, &env_n1);
+    assert(mm.sr_attempt_counter == 5 &&
+           ue_nas_timer_running(&mm.timers.t3525));
+    printf("  T3525 running: no service request but for paging ok\n");
+}
+
+/* §5.6.1.7 a: the notification the IMS worker waits for. */
+static void test_sr_ims_signalling_blocked_fact(void)
+{
+    struct ue_mm_ctx mm;
+    uint64_t now = 1000, at = 0;
+    int i;
+
+    mm_sr_ready(&mm);
+    for (i = 0; i < 4; i++) {
+        mm_sr_fails_once(&mm, now, &at);
+        now = at + 1000;
+    }
+    /* The fifth failure of a request for IMS registration signalling: T3525
+     * starts and the fact is recorded. */
+    assert(ue_mm_request_service_ex(&mm, UE_SR_SIGNALLING, false, true, now) ==
+           UE_MM_ACT_START_SERVICE_REQUEST);
+    ue_mm_on_service_request_sent(&mm, now);
+    ue_mm_on_connected(&mm);
+    assert(!mm.sr_blocked_t3525);
+    (void)ue_mm_tick(&mm, mm.timers.t3517.expires_ms, &env_n1);
+    assert(ue_nas_timer_running(&mm.timers.t3525) && mm.sr_blocked_t3525);
+    /* Another one, refused while T3525 runs: still recorded. */
+    ue_mm_on_idle(&mm, now + 20000);
+    assert(ue_mm_request_service_ex(&mm, UE_SR_SIGNALLING, false, true,
+                                    now + 20000) == 0);
+    assert(mm.sr_blocked_t3525);
+    /* The expiry of T3525 ends it. */
+    (void)ue_mm_tick(&mm, mm.timers.t3525.expires_ms, &env_cell);
+    assert(!ue_nas_timer_running(&mm.timers.t3525) && !mm.sr_blocked_t3525);
+
+    /* Not for IMS: the fact is not recorded. */
+    mm_sr_ready(&mm);
+    now = 1000;
+    for (i = 0; i < 5; i++) {
+        mm_sr_fails_once(&mm, now, &at);
+        now = at + 1000;
+    }
+    assert(ue_nas_timer_running(&mm.timers.t3525) && !mm.sr_blocked_t3525);
+    assert(ue_mm_request_service(&mm, UE_SR_SIGNALLING, false, now) == 0);
+    assert(!mm.sr_blocked_t3525);
+    /* The user plane set up stops T3525 (table 10.2.1). */
+    ue_mm_on_user_plane_set_up(&mm);
+    assert(!ue_nas_timer_running(&mm.timers.t3525));
+    printf("  an IMS signalling request stopped by T3525 is recorded ok\n");
+}
+
+/* T3525 also stops on entering a state other than REGISTERED.NORMAL-
+ * SERVICE or NON-ALLOWED-SERVICE (table 10.2.1, 24501.txt:43798-43805). */
+static void test_sr_t3525_stops_outside_normal_service(void)
+{
+    struct ue_mm_ctx mm;
+    uint64_t now = 1000, at = 0;
+    int i;
+
+    mm_sr_ready(&mm);
+    for (i = 0; i < 5; i++) {
+        mm_sr_fails_once(&mm, now, &at);
+        now = at + 1000;
+    }
+    assert(ue_nas_timer_running(&mm.timers.t3525));
+    mm.substate = UE_MM_SUB_ATTEMPTING_REGISTRATION_UPDATE;
+    (void)ue_mm_tick(&mm, now, &env_cell);
+    assert(!ue_nas_timer_running(&mm.timers.t3525));
+
+    /* Deregistered: the counter goes with it (§5.6.1.1). */
+    mm_sr_ready(&mm);
+    now = 1000;
+    for (i = 0; i < 5; i++) {
+        mm_sr_fails_once(&mm, now, &at);
+        now = at + 1000;
+    }
+    (void)ue_mm_on_nw_deregistration(&mm, &(struct ue_mm_nw_dereg){
+                                     .reregistration_required = true }, now);
+    assert(!ue_nas_timer_running(&mm.timers.t3525) &&
+           mm.sr_attempt_counter == 0);
+    printf("  T3525 stops outside NORMAL-SERVICE, the counter in "
+           "DEREGISTERED ok\n");
+}
+
+/*
+ * Which requests are refused (the function returns 0, nothing changes):
+ * T3346 running except for paging (§5.6.1.7 c), not NORMAL-SERVICE, N1
+ * connected (the request is one from 5GMM-IDLE), a registration or a
+ * de-registration under way or wanted (never two 5GMM procedures at once),
+ * a service request already running (§5.6.1.1).
+ */
+static void test_sr_refused_cases(void)
+{
+    struct ue_mm_ctx mm;
+
+    mm_sr_ready(&mm);
+    ue_nas_timer_start(&mm.timers.t3346, 0, 600000);
+    assert(ue_mm_request_service(&mm, UE_SR_SIGNALLING, false, 1000) == 0);
+    assert(mm.procedure == UE_MM_PROC_IDLE);
+    assert(ue_mm_request_service(&mm, UE_SR_MT_SERVICES, true, 1000) ==
+           UE_MM_ACT_START_SERVICE_REQUEST);
+
+    mm_sr_ready(&mm);
+    mm.substate = UE_MM_SUB_ATTEMPTING_REGISTRATION_UPDATE;
+    assert(ue_mm_request_service(&mm, UE_SR_SIGNALLING, false, 1000) == 0);
+
+    mm_sr_ready(&mm);
+    ue_mm_on_connected(&mm);
+    assert(ue_mm_request_service(&mm, UE_SR_DATA, false, 1000) == 0);
+    ue_mm_on_idle(&mm, 1000);
+    assert(ue_mm_request_service(&mm, UE_SR_DATA, false, 1000) ==
+           UE_MM_ACT_START_SERVICE_REQUEST);
+    /* Already running. */
+    assert(ue_mm_request_service(&mm, UE_SR_DATA, false, 1000) == 0);
+
+    /* A registration under way, or wanted, goes first. */
+    mm_sr_ready(&mm);
+    ue_mm_request_mobility_update(&mm);
+    assert(mm.procedure == UE_MM_PROC_REGISTRATION);
+    assert(ue_mm_request_service(&mm, UE_SR_SIGNALLING, false, 1000) == 0);
+    mm_sr_ready(&mm);
+    mm.register_requested = true;
+    assert(ue_mm_request_service(&mm, UE_SR_SIGNALLING, false, 1000) == 0);
+
+    /* A de-registration under way. */
+    mm_sr_ready(&mm);
+    (void)ue_mm_request_deregistration(&mm, 1000);
+    assert(mm.procedure == UE_MM_PROC_DEREGISTRATION);
+    assert(ue_mm_request_service(&mm, UE_SR_SIGNALLING, false, 1000) == 0);
+
+    /* Not REGISTERED. */
+    ue_mm_init(&mm, true, true);
+    assert(ue_mm_request_service(&mm, UE_SR_SIGNALLING, false, 1000) == 0);
+    printf("  service request refused: T3346, substate, N1, registration, "
+           "de-registration, running ok\n");
+}
+
+/*
+ * §5.6.1.7 d: a registration for mobility or periodic update triggered
+ * aborts the service request and stops T3517 (nothing counted); l (10505):
+ * a lower layer failure or the release of N1 before the answer aborts it,
+ * T3517 stopped, REGISTERED, nothing counted; f: a network de-registration;
+ * e: switch off.
+ */
+static void test_sr_aborted_by_other_events(void)
+{
+    struct ue_mm_ctx mm;
+
+    mm_sr_ready(&mm);
+    mm_sr_sent(&mm, UE_SR_DATA, false, 1000);
+    ue_mm_request_mobility_update(&mm);
+    assert(!ue_nas_timer_running(&mm.timers.t3517));
+    assert(mm.procedure == UE_MM_PROC_REGISTRATION &&
+           mm.sr_attempt_counter == 0);
+
+    mm_sr_ready(&mm);
+    mm_sr_sent(&mm, UE_SR_DATA, false, 1000);
+    assert(ue_mm_on_lower_layer_failure(&mm, 2000, &env_n1) ==
+           UE_MM_ACT_NONE);
+    assert(!ue_nas_timer_running(&mm.timers.t3517) &&
+           mm.procedure == UE_MM_PROC_IDLE && mm.sr_attempt_counter == 0 &&
+           mm.state == UE_MM_REGISTERED_HOME);
+
+    /* Before the request has left too. */
+    mm_sr_ready(&mm);
+    assert(ue_mm_request_service(&mm, UE_SR_DATA, false, 1000) != 0);
+    assert(ue_mm_on_lower_layer_failure(&mm, 2000, NULL) == UE_MM_ACT_NONE);
+    assert(mm.procedure == UE_MM_PROC_IDLE && mm.sr_attempt_counter == 0);
+
+    mm_sr_ready(&mm);
+    mm_sr_sent(&mm, UE_SR_DATA, false, 1000);
+    (void)ue_mm_on_nw_deregistration(&mm, &(struct ue_mm_nw_dereg){
+                                     .reregistration_required = true }, 2000);
+    assert(!ue_nas_timer_running(&mm.timers.t3517) &&
+           mm.procedure == UE_MM_PROC_IDLE && mm.state == UE_MM_DEREGISTERED);
+
+    mm_sr_ready(&mm);
+    mm_sr_sent(&mm, UE_SR_DATA, false, 1000);
+    ue_mm_on_radio(&mm, false);
+    assert(!ue_nas_timer_running(&mm.timers.t3517) &&
+           mm.procedure == UE_MM_PROC_IDLE);
+
+    mm_sr_ready(&mm);
+    mm_sr_sent(&mm, UE_SR_DATA, false, 1000);
+    (void)ue_mm_request_deregistration(&mm, 2000);
+    assert(!ue_nas_timer_running(&mm.timers.t3517) &&
+           mm.procedure == UE_MM_PROC_DEREGISTRATION);
+    printf("  a service request is aborted by a registration, a lower layer "
+           "failure, a network de-registration, radio off, a "
+           "de-registration ok\n");
+}
+
+/* An Accept or a Reject with no request waiting for it is not processed. */
+static void test_sr_answer_without_request_ignored(void)
+{
+    struct ue_mm_ctx mm;
+
+    mm_sr_ready(&mm);
+    assert(!ue_mm_service_request_awaited(&mm));
+    assert(ue_mm_on_service_accept(&mm) == UE_MM_ACT_NONE);
+    assert(ue_mm_on_service_reject(&mm, 9, true, false, 0, 1000) ==
+           UE_MM_ACT_NONE);
+    assert(mm.state == UE_MM_REGISTERED_HOME &&
+           mm.procedure == UE_MM_PROC_IDLE && !mm.register_requested);
+    /* Not yet sent: not an answer to it either. */
+    assert(ue_mm_request_service(&mm, UE_SR_SIGNALLING, false, 1000) != 0);
+    assert(ue_mm_on_service_reject(&mm, 9, true, false, 0, 1000) ==
+           UE_MM_ACT_NONE);
+    assert(mm.procedure == UE_MM_PROC_SERVICE_REQUEST);
+    printf("  an answer with no request waiting is ignored ok\n");
+}
+
+/*
+ * §5.5.1.3.7 / §5.3.7 NOTE 2: T3512 expiring while a service request runs
+ * (its request not left yet, N1 not connected): the periodic update waits
+ * and is not lost; it starts once the service request is over. Never two
+ * procedures at once.
+ */
+static void test_sr_keeps_pending_periodic_update(void)
+{
+    struct ue_mm_ctx mm;
+    struct ue_mm_env idle = env_cell;
+
+    mm_sr_ready(&mm);
+    ue_mm_on_idle(&mm, 0);
+    assert(ue_nas_timer_running(&mm.timers.t3512));
+    assert(ue_mm_request_service(&mm, UE_SR_SIGNALLING, false, 100) != 0);
+    assert(ue_mm_tick(&mm, 3240000, &idle) == UE_MM_ACT_NONE);
+    assert(mm.t3512_pending && mm.procedure == UE_MM_PROC_SERVICE_REQUEST);
+    ue_mm_on_service_request_sent(&mm, 3240001);
+    ue_mm_on_connected(&mm);
+    assert(ue_mm_on_service_accept(&mm) == UE_MM_ACT_NONE);
+    assert(mm.t3512_pending);              /* still owed */
+    assert(ue_mm_tick(&mm, 4000000, &env_n1) & UE_MM_ACT_START_REGISTRATION);
+    assert(mm.procedure == UE_MM_PROC_REGISTRATION &&
+           mm.pending_reg_trigger == UE_MM_REG_TRIGGER_PERIODIC_UPDATE);
+    printf("  a periodic update owed while a service request runs starts "
+           "after it ok\n");
+}
+
+/* A registration accepted resets the counter (§5.5.1.3.4, 24501.txt:8247). */
+static void test_sr_counter_reset_by_registration_accept(void)
+{
+    struct ue_mm_ctx mm;
+
+    mm_sr_ready(&mm);
+    mm.sr_attempt_counter = 4;
+    ue_mm_request_mobility_update(&mm);
+    ue_mm_transition_to_registering(&mm);
+    ue_mm_on_registration_sent(&mm, 1000);
+    ue_mm_on_registration_accept(&mm);
+    assert(mm.sr_attempt_counter == 0);
+    printf("  a registration accepted resets the service request counter "
+           "ok\n");
+}
+
+/*
+ * §5.6.1.5 (24501.txt:10208): "On receipt of the SERVICE REJECT message, if
+ * the UE is in state 5GMM-SERVICE-REQUEST-INITIATED, the UE shall reset the
+ * service request attempt counter and stop timer T3517". #28 (10320 sq.):
+ * REGISTERED.NON-ALLOWED-SERVICE, wait for the release of N1, then the
+ * registration for mobility and periodic update, trigger t (§5.5.1.3.2 t).
+ * T3540 starts (§5.3.1.3 d): its expiry releases N1 locally and the update
+ * follows, as does the release by the network.
+ */
+static void test_sr_reject28_requests_update_t(void)
+{
+    struct ue_mm_ctx mm;
+    unsigned act;
+
+    mm_sr_ready(&mm);
+    mm.sr_attempt_counter = 2;
+    mm_sr_sent(&mm, UE_SR_DATA, false, 1000);
+    act = ue_mm_on_service_reject(&mm, 28, true, false, 0, 2000);
+    printf("  #28: act=%#x state=%d sub=%d proc=%d t3517=%d t3540=%d "
+           "reg_requested=%d type=%d trigger=%d counter=%u\n", act,
+           (int)mm.state, (int)mm.substate, (int)mm.procedure,
+           (int)ue_nas_timer_running(&mm.timers.t3517),
+           (int)ue_nas_timer_running(&mm.timers.t3540),
+           (int)mm.register_requested, (int)mm.pending_reg_type,
+           (int)mm.pending_reg_trigger, (unsigned)mm.sr_attempt_counter);
+    assert(act == UE_MM_ACT_NONE);
+    assert(mm.state == UE_MM_REGISTERED_HOME &&
+           mm.substate == UE_MM_SUB_NON_ALLOWED_SERVICE);
+    assert(mm.procedure == UE_MM_PROC_IDLE && !ue_nas_timer_running(&mm.timers.t3517));
+    assert(mm.sr_attempt_counter == 0);
+    assert(ue_nas_timer_running(&mm.timers.t3540) &&
+           mm.timers.t3540.expires_ms == 2000 + UE_MM_T3540_MS);
+    /* Waits for the release of N1. */
+    assert(mm.register_requested && mm.pending_reg_type ==
+           UE_MM_REG_MOBILITY_UPDATE &&
+           mm.pending_reg_trigger == UE_MM_REG_TRIGGER_CAUSE28);
+    assert(mm.procedure != UE_MM_PROC_REGISTRATION);
+    assert(!ue_mm_update_in_progress(&mm));
+
+    /* The network releases N1: the update starts. */
+    ue_mm_on_idle(&mm, 3000);
+    assert(!ue_nas_timer_running(&mm.timers.t3540));
+    assert(mm.procedure == UE_MM_PROC_REGISTRATION &&
+           ue_mm_update_in_progress(&mm) &&
+           mm.pending_reg_trigger == UE_MM_REG_TRIGGER_CAUSE28);
+
+    /* T3540's expiry: N1 released locally, the update starts after. */
+    mm_sr_ready(&mm);
+    mm_sr_sent(&mm, UE_SR_DATA, false, 1000);
+    (void)ue_mm_on_service_reject(&mm, 28, true, false, 0, 2000);
+    act = ue_mm_tick(&mm, 2000 + UE_MM_T3540_MS, &env_n1);
+    assert(act & UE_MM_ACT_LOCAL_RELEASE_N1);
+    ue_mm_on_idle(&mm, 2000 + UE_MM_T3540_MS);
+    assert(mm.procedure == UE_MM_PROC_REGISTRATION &&
+           mm.pending_reg_trigger == UE_MM_REG_TRIGGER_CAUSE28);
+
+    /* An abnormal #28 on the lookup of the other procedures is unchanged. */
+    assert(lookup(28, UE_MM_REJ_INITIAL).abnormal);
+    assert(lookup(28, UE_MM_REJ_UPDATE).abnormal);
+    assert(!lookup(28, UE_MM_REJ_SERVICE).abnormal);
+    printf("  Service Reject #28: NON-ALLOWED-SERVICE, update (trigger t) "
+           "once N1 is released ok\n");
+}
+
+/* #9 and #10 (10254-10255): DEREGISTERED and a new initial registration,
+ * started once N1 is released (§5.3.1.3 d: T3540 holds it). */
+static void test_sr_reject9_10_initial_registration(void)
+{
+    struct ue_mm_ctx mm;
+    unsigned act;
+
+    mm_sr_ready(&mm);
+    mm_sr_sent(&mm, UE_SR_SIGNALLING, false, 1000);
+    act = ue_mm_on_service_reject(&mm, 9, true, false, 0, 2000);
+    assert(act == (UE_MM_ACT_DELETE_NAS_IDENTITY | UE_MM_ACT_DELETE_SECURITY_CTX));
+    assert(mm.state == UE_MM_DEREGISTERED && mm.update_status == UE_5U2_NOT_UPDATED);
+    assert(mm.register_requested && mm.pending_reg_type == UE_MM_REG_INITIAL);
+    assert(ue_nas_timer_running(&mm.timers.t3540) &&
+           mm.procedure == UE_MM_PROC_IDLE);
+    assert(!ue_nas_timer_running(&mm.timers.t3517) && mm.sr_attempt_counter == 0);
+    ue_mm_on_idle(&mm, 3000);
+    assert(mm.procedure == UE_MM_PROC_REGISTRATION &&
+           mm.state == UE_MM_SEARCHING && mm.pending_reg_type == UE_MM_REG_INITIAL);
+
+    mm_sr_ready(&mm);
+    mm_sr_sent(&mm, UE_SR_SIGNALLING, false, 1000);
+    act = ue_mm_on_service_reject(&mm, 10, true, false, 0, 2000);
+    assert(act == UE_MM_ACT_NONE);     /* identity and context kept */
+    assert(mm.state == UE_MM_DEREGISTERED &&
+           mm.substate == UE_MM_SUB_NORMAL_SERVICE);
+    assert(mm.register_requested && ue_nas_timer_running(&mm.timers.t3540));
+    /* T3540 expires: N1 released, the registration starts. */
+    act = ue_mm_tick(&mm, 2000 + UE_MM_T3540_MS, &env_n1);
+    assert(act & UE_MM_ACT_LOCAL_RELEASE_N1);
+    assert(mm.procedure == UE_MM_PROC_REGISTRATION);
+    printf("  Service Reject #9 and #10: initial registration after the "
+           "release ok\n");
+}
+
+/* #22 with a T3346 neither zero nor deactivated (10277-10285): REGISTERED,
+ * T3517 stopped, T3346 restarted (the IE's value when integrity protected,
+ * else the default range), T3540 (§5.3.1.3 j 1). Without one, the abnormal
+ * case i (10490): REGISTERED, aborted, T3540 for a request from idle
+ * (§5.3.1.3 a1). */
+static void test_sr_reject22(void)
+{
+    struct ue_mm_ctx mm;
+
+    mm_sr_ready(&mm);
+    mm_sr_sent(&mm, UE_SR_DATA, false, 1000);
+    assert(ue_mm_on_service_reject(&mm, 22, true, true, 120000, 2000) ==
+           UE_MM_ACT_NONE);
+    assert(mm.state == UE_MM_REGISTERED_HOME &&
+           mm.substate == UE_MM_SUB_NORMAL_SERVICE);
+    assert(mm.procedure == UE_MM_PROC_IDLE &&
+           !ue_nas_timer_running(&mm.timers.t3517));
+    assert(mm.timers.t3346.expires_ms == 122000);     /* restarted */
+    assert(ue_nas_timer_running(&mm.timers.t3540) && !mm.register_requested);
+    ue_mm_on_idle(&mm, 3000);
+    /* T3346 now holds every service request but paging. */
+    assert(ue_mm_request_service(&mm, UE_SR_DATA, false, 4000) == 0);
+    /* Its expiry lets one through again. */
+    (void)ue_mm_tick(&mm, 122000, &env_cell);
+    assert(ue_mm_request_service(&mm, UE_SR_DATA, false, 122001) != 0);
+
+    /* Not integrity protected: a random value in the default range. */
+    mm_sr_ready(&mm);
+    mm_sr_sent(&mm, UE_SR_DATA, false, 1000);
+    assert(ue_mm_on_service_reject(&mm, 22, false, true, 120000, 2000) ==
+           UE_MM_ACT_NONE);
+    assert(mm.timers.t3346.expires_ms >= 2000 + UE_MM_T3346_DEFAULT_MIN_MS &&
+           mm.timers.t3346.expires_ms <= 2000 + UE_MM_T3346_DEFAULT_MAX_MS);
+
+    /* No T3346, or zero, or deactivated: abnormal. */
+    for (int i = 0; i < 3; i++) {
+        mm_sr_ready(&mm);
+        mm.sr_attempt_counter = 3;
+        mm_sr_sent(&mm, UE_SR_DATA, false, 1000);
+        assert(ue_mm_on_service_reject(&mm, 22, true, i != 0,
+                                       i == 1 ? 0 : UINT32_MAX, 2000) ==
+               UE_MM_ACT_NONE);
+        assert(mm.state == UE_MM_REGISTERED_HOME &&
+               mm.procedure == UE_MM_PROC_IDLE);
+        assert(!ue_nas_timer_running(&mm.timers.t3346));
+        assert(ue_nas_timer_running(&mm.timers.t3540));
+        assert(mm.sr_attempt_counter == 0);
+    }
+    printf("  Service Reject #22: T3346 and T3540, or the abnormal case "
+           "ok\n");
+}
+
+/* Any other cause the table gives a row for: that row, REGISTERED stays or
+ * not as it says; an unknown one is §5.6.1.7 i. */
+static void test_sr_reject_rows(void)
+{
+    struct ue_mm_ctx mm;
+    unsigned act;
+
+    /* #3: DEREGISTERED.NO-SUPI, USIM invalid, all deleted, no T3540. */
+    mm_sr_ready(&mm);
+    mm_sr_sent(&mm, UE_SR_DATA, false, 1000);
+    act = ue_mm_on_service_reject(&mm, 3, true, false, 0, 2000);
+    assert(act == (UE_MM_ACT_DELETE_NAS_IDENTITY | UE_MM_ACT_DELETE_SECURITY_CTX));
+    assert(mm.state == UE_MM_DEREGISTERED && mm.usim_invalid_5gs &&
+           mm.substate == UE_MM_SUB_NO_SUPI);
+    assert(!ue_nas_timer_running(&mm.timers.t3540) && !mm.register_requested);
+
+    /* #15: REGISTERED.LIMITED-SERVICE, T3540. */
+    mm_sr_ready(&mm);
+    mm_sr_sent(&mm, UE_SR_DATA, false, 1000);
+    assert(ue_mm_on_service_reject(&mm, 15, true, false, 0, 2000) ==
+           UE_MM_ACT_NONE);
+    assert(mm.state == UE_MM_REGISTERED_HOME &&
+           mm.substate == UE_MM_SUB_LIMITED_SERVICE &&
+           mm.procedure == UE_MM_PROC_IDLE);
+    assert(ue_nas_timer_running(&mm.timers.t3540) && !mm.register_requested);
+
+    /* An unknown cause: REGISTERED, aborted, T3540 (a1). */
+    mm_sr_ready(&mm);
+    mm_sr_sent(&mm, UE_SR_DATA, false, 1000);
+    assert(ue_mm_on_service_reject(&mm, 111, true, false, 0, 2000) ==
+           UE_MM_ACT_NONE);
+    assert(mm.state == UE_MM_REGISTERED_HOME &&
+           mm.substate == UE_MM_SUB_NORMAL_SERVICE &&
+           mm.procedure == UE_MM_PROC_IDLE);
+    assert(ue_nas_timer_running(&mm.timers.t3540));
+    assert(mm.last_reject_cause_code == 111);
+    printf("  Service Reject rows: #3, #15, an abnormal cause ok\n");
+}
+
+/*
+ * A plain reject, before secure exchange (§5.3.20.2, 24501.txt:4343): T3517
+ * stops, T3247 starts, and the cause's counters. #76 and #78 plain are
+ * discarded and the request goes on. #62 plain is discarded after T3517
+ * stopped: the request waits for the release of N1, which ends it (l), or
+ * T3247's expiry, which releases N1 itself.
+ */
+static void test_sr_plain_reject(void)
+{
+    struct ue_mm_ctx mm;
+    struct ue_forbidden f;
+    unsigned act;
+
+    memset(&f, 0, sizeof(f));
+    mm_sr_ready(&mm);
+    mm_sr_sent(&mm, UE_SR_DATA, false, 1000);
+    assert(ue_mm_on_service_reject(&mm, 76, false, false, 0, 2000) ==
+           UE_MM_ACT_NONE);
+    assert(ue_nas_timer_running(&mm.timers.t3517) &&
+           mm.procedure == UE_MM_PROC_SERVICE_REQUEST);
+    assert(ue_mm_on_service_reject(&mm, 78, false, false, 0, 2000) ==
+           UE_MM_ACT_NONE);
+    assert(ue_nas_timer_running(&mm.timers.t3517));
+
+    /* #11 plain: T3247, the TA forbidden (the PLMN is not). */
+    mm_sr_ready(&mm);
+    mm_sr_sent(&mm, UE_SR_DATA, false, 1000);
+    act = ue_mm_on_service_reject(&mm, 11, false, false, 0, 2000);
+    assert(!ue_nas_timer_running(&mm.timers.t3517) &&
+           ue_nas_timer_running(&mm.timers.t3247));
+    assert(mm.state == UE_MM_DEREGISTERED &&
+           mm.substate == UE_MM_SUB_LIMITED_SERVICE);
+    assert(act & UE_MM_ACT_DELETE_NAS_IDENTITY);
+
+    /* #3 plain: counted, the USIM not invalid below the maximum. */
+    mm_sr_ready(&mm);
+    mm_sr_sent(&mm, UE_SR_DATA, false, 1000);
+    (void)ue_mm_on_service_reject(&mm, 3, false, false, 0, 2000);
+    assert(mm.invalid_for_gprs_events == 1 && !mm.usim_invalid_5gs &&
+           ue_nas_timer_running(&mm.timers.t3247));
+
+    /* #62 plain: discarded, T3517 stopped, waits for the release. */
+    mm_sr_ready(&mm);
+    mm_sr_sent(&mm, UE_SR_DATA, false, 1000);
+    assert(ue_mm_on_service_reject(&mm, 62, false, false, 0, 2000) ==
+           UE_MM_ACT_NONE);
+    assert(!ue_nas_timer_running(&mm.timers.t3517) &&
+           ue_nas_timer_running(&mm.timers.t3247));
+    assert(mm.procedure == UE_MM_PROC_SERVICE_REQUEST && mm.answer_discarded);
+    assert(ue_mm_on_lower_layer_failure(&mm, 3000, &env_n1) == UE_MM_ACT_NONE);
+    assert(mm.procedure == UE_MM_PROC_IDLE && !mm.answer_discarded &&
+           mm.sr_attempt_counter == 0);
+
+    /* Or T3247's expiry releases N1 itself. */
+    mm_sr_ready(&mm);
+    mm_sr_sent(&mm, UE_SR_DATA, false, 1000);
+    (void)ue_mm_on_service_reject(&mm, 62, false, false, 0, 2000);
+    act = ue_mm_on_t3247_expiry(&mm, &f);
+    assert(act & UE_MM_ACT_LOCAL_RELEASE_N1);
+    assert(mm.procedure == UE_MM_PROC_IDLE && !mm.answer_discarded);
+    printf("  a plain Service Reject: #76 #78 discarded, T3247 for the "
+           "listed causes, #62 waits for the release ok\n");
+}
+
+/*
+ * §5.3.1.3 f (24501.txt:3622-3636): T3540 starts after a SERVICE ACCEPT
+ * when the request left from idle, its service type is not "signalling",
+ * it asked for no user plane the Accept re-establishes, and no user plane
+ * is set up; it is a T3540 "after an Accept": network signalling and the
+ * user plane stop it, and it holds the UE's own signalling. The PDU session
+ * reactivation result has a 1 for a user plane that failed (§9.11.3.42).
+ */
+static void test_sr_accept_t3540_case_f(void)
+{
+    struct ue_mm_ctx mm;
+    struct ue_mm_service_accept a = { 0 };
+
+    /* Mobile terminated services, no uplink data: T3540. */
+    mm_sr_ready(&mm);
+    mm_sr_sent(&mm, UE_SR_MT_SERVICES, true, 1000);
+    (void)ue_mm_on_service_accept_ex(&mm, &a, 2000);
+    assert(ue_nas_timer_running(&mm.timers.t3540) &&
+           ue_mm_n1_signalling_held(&mm));
+    ue_mm_on_user_plane_set_up(&mm);
+    assert(!ue_nas_timer_running(&mm.timers.t3540));
+
+    /* Data with a user plane re-established: none. */
+    mm_sr_ready(&mm);
+    mm_sr_sent(&mm, UE_SR_DATA, false, 1000);
+    a.ul_data_asked = true;
+    a.reactivated = true;
+    (void)ue_mm_on_service_accept_ex(&mm, &a, 2000);
+    assert(!ue_nas_timer_running(&mm.timers.t3540));
+
+    /* Data asked, the Accept re-establishes nothing: T3540. */
+    mm_sr_ready(&mm);
+    mm_sr_sent(&mm, UE_SR_DATA, false, 1000);
+    a.reactivated = false;
+    (void)ue_mm_on_service_accept_ex(&mm, &a, 2000);
+    assert(ue_mm_n1_signalling_held(&mm));
+    ue_mm_on_network_common_procedure(&mm);
+    assert(!ue_mm_n1_signalling_held(&mm));
+
+    /* Signalling: the UE has signalling to send: none. */
+    mm_sr_ready(&mm);
+    mm_sr_sent(&mm, UE_SR_SIGNALLING, false, 1000);
+    a = (struct ue_mm_service_accept){ 0 };
+    (void)ue_mm_on_service_accept_ex(&mm, &a, 2000);
+    assert(!ue_nas_timer_running(&mm.timers.t3540));
+
+    /* A user plane already set up: none. */
+    mm_sr_ready(&mm);
+    mm_sr_sent(&mm, UE_SR_MT_SERVICES, true, 1000);
+    a.user_plane_set_up = true;
+    (void)ue_mm_on_service_accept_ex(&mm, &a, 2000);
+    assert(!ue_nas_timer_running(&mm.timers.t3540));
+
+    /* The expiry releases N1 locally. */
+    mm_sr_ready(&mm);
+    mm_sr_sent(&mm, UE_SR_MT_SERVICES, true, 1000);
+    a = (struct ue_mm_service_accept){ 0 };
+    (void)ue_mm_on_service_accept_ex(&mm, &a, 2000);
+    assert(ue_mm_tick(&mm, 2000 + UE_MM_T3540_MS, &env_n1) &
+           UE_MM_ACT_LOCAL_RELEASE_N1);
+    printf("  Service Accept: T3540 of case f, held and stopped as after "
+           "an Accept ok\n");
+}
+
+/* §5.3.7: T3512 stops when the service request's connection is made
+ * (5GMM-CONNECTED) and restarts when it is released. */
+static void test_sr_t3512_follows_the_connection(void)
+{
+    struct ue_mm_ctx mm;
+
+    mm_sr_ready(&mm);
+    ue_mm_on_idle(&mm, 0);
+    assert(ue_nas_timer_running(&mm.timers.t3512));
+    assert(ue_mm_request_service(&mm, UE_SR_SIGNALLING, false, 1000) != 0);
+    assert(ue_nas_timer_running(&mm.timers.t3512));   /* still idle */
+    ue_mm_on_service_request_sent(&mm, 1000);
+    ue_mm_on_connected(&mm);
+    assert(!ue_nas_timer_running(&mm.timers.t3512));
+    (void)ue_mm_on_service_accept(&mm);
+    assert(!ue_nas_timer_running(&mm.timers.t3512));
+    ue_mm_on_idle(&mm, 5000);
+    assert(mm.timers.t3512.expires_ms == 5000 + UE_MM_T3512_DEFAULT_MS);
+    printf("  T3512 stops with the connection of a service request, "
+           "restarts at the release ok\n");
+}
+
 int main(void)
 {
     printf("ue_mm_test\n");
@@ -4617,6 +5396,25 @@ int main(void)
     test_attach_during_dereg_waits_for_its_end();
     test_nw_dereg_during_ue_dereg();
     test_dereg_request_outside_registered();
+    test_sr_t3517_15000();
+    test_sr_expiry_counts_and_aborts();
+    test_sr_fifth_failure_t3525_60000();
+    test_sr_paging_not_counted();
+    test_sr_blocked_by_t3525_except_paging();
+    test_sr_ims_signalling_blocked_fact();
+    test_sr_t3525_stops_outside_normal_service();
+    test_sr_refused_cases();
+    test_sr_aborted_by_other_events();
+    test_sr_answer_without_request_ignored();
+    test_sr_keeps_pending_periodic_update();
+    test_sr_counter_reset_by_registration_accept();
+    test_sr_reject28_requests_update_t();
+    test_sr_reject9_10_initial_registration();
+    test_sr_reject22();
+    test_sr_reject_rows();
+    test_sr_plain_reject();
+    test_sr_accept_t3540_case_f();
+    test_sr_t3512_follows_the_connection();
     printf("ue_mm_test: all passed\n");
     return 0;
 }

@@ -33,6 +33,33 @@ static void mm_dereg_stop(struct ue_mm_ctx *mm)
 
 static unsigned mm_dereg_end(struct ue_mm_ctx *mm);
 
+/* The service request ends with nothing counted: T3517 stops and the
+ * procedure is over (§5.6.1.7 d, f, l; a registration that starts; the
+ * radio off). Whatever else it left (N1, T3525, the counter) stays. */
+static void mm_sr_abort(struct ue_mm_ctx *mm)
+{
+    ue_nas_timer_stop(&mm->timers.t3517);
+    if (mm->procedure != UE_MM_PROC_SERVICE_REQUEST)
+        return;
+    mm->procedure = UE_MM_PROC_IDLE;
+    mm->proc_step = UE_MM_STEP_NONE;
+    mm->sr_unsent = false;
+    mm->sr_paging = false;
+    mm->sr_ims = false;
+    mm->answer_discarded = false;
+}
+
+/* The UE is DEREGISTERED, or off: the service request and everything the
+ * counter held are gone (§5.6.1.1: the counter resets on entering
+ * DEREGISTERED; T3525 stops, table 10.2.1). */
+static void mm_sr_reset(struct ue_mm_ctx *mm)
+{
+    mm_sr_abort(mm);
+    ue_nas_timer_stop(&mm->timers.t3525);
+    mm->sr_attempt_counter = 0;
+    mm->sr_blocked_t3525 = false;
+}
+
 /*
  * The one place that decides whether a registration may begin on the
  * serving PLMN: every request (ue_mm_request_register, _mobility_update,
@@ -245,6 +272,19 @@ static int mm_cause_lookup_protected(uint8_t cause, enum ue_mm_reject_ctx rc,
             a->next_state = UE_MM_REGISTERED_HOME;
         else
             mm_row_delete_all(a);
+        return 0;
+    case 28:
+        /* Service Reject only (10320-10321): REGISTERED.NON-ALLOWED-
+         * SERVICE, wait for the release of N1, then the registration for
+         * mobility and periodic update (§5.5.1.3.2 t). Nothing is deleted,
+         * the update status stays. Elsewhere an abnormal case. */
+        if (rc != UE_MM_REJ_SERVICE) {
+            mm_row_abnormal(a, cause, rc);
+            return 0;
+        }
+        a->update_after_release = true;
+        a->next_state = UE_MM_REGISTERED_HOME;
+        a->next_sub = UE_MM_SUB_NON_ALLOWED_SERVICE;
         return 0;
     case 62:
         /* No network slices available: 5U2 and the counter reset; an
@@ -538,6 +578,7 @@ static void mm_enter_deregistered(struct ue_mm_ctx *mm,
     ue_nas_timer_stop(&mm->timers.t3502);
     mm_stop_t3512(mm);
     mm_dereg_stop(mm);
+    mm_sr_reset(mm);
 }
 
 static bool mm_start_registration_procedure(struct ue_mm_ctx *mm)
@@ -546,6 +587,9 @@ static bool mm_start_registration_procedure(struct ue_mm_ctx *mm)
         return false;
     ue_nas_timer_stop(&mm->timers.t3510);
     mm->answer_discarded = false;
+    /* §5.6.1.7 d: a registration for mobility or periodic update aborts
+     * the service request and stops T3517. */
+    mm_sr_abort(mm);
     mm->registration_attempt_id++;
     /* An update leaves the state, and the sessions under it, alone. */
     if (mm->state != UE_MM_REGISTERED_HOME)
@@ -734,6 +778,14 @@ unsigned ue_mm_on_lower_layer_failure(struct ue_mm_ctx *mm, uint64_t now_ms,
                 "de-registration aborted");
         return mm_dereg_end(mm);
     }
+    /* §5.6.1.7 l: a service request the lower layers lose is aborted, T3517
+     * stopped, the UE REGISTERED, nothing counted. */
+    if (mm->procedure == UE_MM_PROC_SERVICE_REQUEST) {
+        LOG_WRN(MM, "lower layer failure during the service request: "
+                "aborted");
+        mm_sr_abort(mm);
+        return UE_MM_ACT_NONE;
+    }
     /* Searching for a cell, or a cell found but nothing sent yet: no
      * attempt was made, none is counted. */
     if (!mm_request_in_flight(mm))
@@ -802,6 +854,11 @@ void ue_mm_init(struct ue_mm_ctx *mm, bool radio_on, bool sim_present)
     mm->dereg_after_update = false;
     mm->dereg_after_t3540 = false;
     mm->registration_held_by_t3540 = false;
+    mm->n1_connected = false;
+    mm->sr_attempt_counter = 0;
+    mm->sr_type = UE_SR_SIGNALLING;
+    mm->sr_paging = mm->sr_ims = mm->sr_unsent = false;
+    mm->sr_blocked_t3525 = false;
     memset(&mm->timers, 0, sizeof(mm->timers));
     mm->timers.t3502_value_ms = UE_MM_T3502_DEFAULT_MS;
     mm->timers.t3512_value_ms = UE_MM_T3512_DEFAULT_MS;
@@ -847,6 +904,8 @@ void ue_mm_on_radio(struct ue_mm_ctx *mm, bool on)
          * stays switched on with the same USIM (§5.3.9). */
         ue_nas_timer_stop(&mm->timers.t3540);
         mm_dereg_stop(mm);
+        mm_sr_reset(mm);
+        mm->n1_connected = false;
         return;
     }
 
@@ -886,6 +945,8 @@ void ue_mm_on_sim(struct ue_mm_ctx *mm, bool sim_ready)
         ue_nas_timer_stop(&mm->timers.t3502);
         mm_stop_t3512(mm);
         mm_dereg_stop(mm);
+        mm_sr_reset(mm);
+        mm->n1_connected = false;
         return;
     }
 
@@ -1177,10 +1238,14 @@ void ue_mm_on_registration_accept_ex(struct ue_mm_ctx *mm,
     mm->last_reject_cause_code = UE_MM_REG_REJECT_NONE;
     mm->register_requested = false;
     mm->attempt_counter = 0;
+    /* §5.6.1.1 (24501.txt:9867-9873): an accepted registration update
+     * resets the service request attempt counter. */
+    mm->sr_attempt_counter = 0;
 }
 
 void ue_mm_on_connected(struct ue_mm_ctx *mm)
 {
+    mm->n1_connected = true;
     /* T3511 keeps running: §5.5.1.3.7 (table 10.2.1 NOTE 5) says it "may"
      * be stopped on 5GMM-CONNECTED after some updates. Kept, the retry
      * it holds is never lost to a connection that carries no update. */
@@ -1189,6 +1254,15 @@ void ue_mm_on_connected(struct ue_mm_ctx *mm)
 
 void ue_mm_on_idle(struct ue_mm_ctx *mm, uint64_t now_ms)
 {
+    mm->n1_connected = false;
+    /* §5.6.1.7 l: N1 released while the SERVICE REQUEST waits for its
+     * answer: the procedure is aborted, nothing counted. One that has not
+     * left yet goes on: it connects. */
+    if (mm->procedure == UE_MM_PROC_SERVICE_REQUEST && !mm->sr_unsent) {
+        LOG_WRN(MM, "N1 released before the service request was answered: "
+                "aborted");
+        mm_sr_abort(mm);
+    }
     /* §5.5.2.2.6 a: N1 released before the Deregistration Accept, the
      * de-registration is aborted, DEREGISTERED. */
     if (mm->procedure == UE_MM_PROC_DEREGISTRATION) {
@@ -1388,6 +1462,14 @@ unsigned ue_mm_on_t3247_expiry(struct ue_mm_ctx *mm, struct ue_forbidden *f)
                 "locally");
         actions |= UE_MM_ACT_LOCAL_RELEASE_N1;
     }
+    /* The same for a service request whose Reject was discarded (#62). */
+    if (mm->procedure == UE_MM_PROC_SERVICE_REQUEST && !mm->sr_unsent &&
+        mm->answer_discarded) {
+        mm_sr_abort(mm);
+        LOG_WRN(MM, "T3247 expired with the answer discarded: the service "
+                "request ends, N1 released locally");
+        actions |= UE_MM_ACT_LOCAL_RELEASE_N1;
+    }
     if (mm->register_requested)
         return actions | mm_restart_if_required(mm);
     if (mm->state == UE_MM_DEREGISTERED &&
@@ -1521,6 +1603,7 @@ static unsigned mm_apply_reject_row(struct ue_mm_ctx *mm, uint8_t gmm_cause,
 static bool mm_unprotected_reject_common(struct ue_mm_ctx *mm,
                                          const char *what, uint8_t cause,
                                          struct ue_mm_cause_actions *a,
+                                         enum ue_mm_reject_ctx rc,
                                          uint64_t now_ms)
 {
     if (!ue_nas_timer_running(&mm->timers.t3247)) {
@@ -1545,10 +1628,7 @@ static bool mm_unprotected_reject_common(struct ue_mm_ctx *mm,
         } else {
             /* 24501.txt:4359: the counter at its maximum, the protected
              * handling. */
-            (void)ue_mm_cause_lookup(cause,
-                                     mm->pending_reg_type == UE_MM_REG_INITIAL ?
-                                     UE_MM_REJ_INITIAL : UE_MM_REJ_UPDATE,
-                                     true, a);
+            (void)ue_mm_cause_lookup(cause, rc, true, a);
         }
     }
     if (a->count_n1_mode && mm->n1_mode_attempts < UE_MM_N1_MODE_ATTEMPTS_MAX)
@@ -1603,7 +1683,10 @@ unsigned ue_mm_on_registration_reject_ex(struct ue_mm_ctx *mm,
 
         snprintf(what, sizeof(what), "Registration Reject #%u",
                  (unsigned)gmm_cause);
-        if (!mm_unprotected_reject_common(mm, what, gmm_cause, &a, now_ms))
+        if (!mm_unprotected_reject_common(
+                mm, what, gmm_cause, &a,
+                mm->pending_reg_type == UE_MM_REG_INITIAL ?
+                UE_MM_REJ_INITIAL : UE_MM_REJ_UPDATE, now_ms))
             return UE_MM_ACT_NONE;
     }
 
@@ -1698,6 +1781,13 @@ unsigned ue_mm_on_configuration_update_command(
 
 void ue_mm_on_user_plane_set_up(struct ue_mm_ctx *mm)
 {
+    /* Table 10.2.1 (24501.txt:43789-43808): T3525 stops when user-plane
+     * resources are established. */
+    if (ue_nas_timer_running(&mm->timers.t3525)) {
+        ue_nas_timer_stop(&mm->timers.t3525);
+        mm->sr_blocked_t3525 = false;
+        LOG_DBG(MM, "T3525 stopped: the user-plane resources are set up");
+    }
     /* §5.3.1.3 e, and b and f (24501.txt:3667-3668): the user-plane
      * resources set up stop T3540. */
     if ((!mm->t3540_for_config_update && !mm->t3540_after_accept) ||
@@ -1873,8 +1963,10 @@ unsigned ue_mm_on_authentication_reject(struct ue_mm_ctx *mm,
                          UE_MM_INVALID_EVENTS_MAX;
 
         (void)ue_mm_cause_lookup(3, UE_MM_REJ_INITIAL, false, &a);
-        (void)mm_unprotected_reject_common(mm, "Authentication Reject", 3,
-                                           &a, now_ms);
+        (void)mm_unprotected_reject_common(
+            mm, "Authentication Reject", 3, &a,
+            mm->pending_reg_type == UE_MM_REG_INITIAL ?
+            UE_MM_REJ_INITIAL : UE_MM_REJ_UPDATE, now_ms);
         if (below_max) {
             /* Item 2 a: §5.3.20.2 1)-a)-ii) for #3. The TAI it would store
              * as forbidden is not known to the UE. */
@@ -2061,6 +2153,278 @@ void ue_mm_request_attach(struct ue_mm_ctx *mm)
     ue_mm_request_register(mm);
 }
 
+/*
+ * The service request procedure (TS 24.501 §5.6.1).
+ */
+bool ue_mm_service_request_unsent(const struct ue_mm_ctx *mm)
+{
+    return mm && mm->procedure == UE_MM_PROC_SERVICE_REQUEST &&
+           mm->sr_unsent;
+}
+
+bool ue_mm_service_request_awaited(const struct ue_mm_ctx *mm)
+{
+    return mm && mm->procedure == UE_MM_PROC_SERVICE_REQUEST &&
+           !mm->sr_unsent;
+}
+
+void ue_mm_service_request_abort(struct ue_mm_ctx *mm)
+{
+    if (mm && mm->procedure == UE_MM_PROC_SERVICE_REQUEST) {
+        LOG_DBG(MM, "service request aborted: nothing counted");
+        mm_sr_abort(mm);
+    }
+}
+
+unsigned ue_mm_request_service(struct ue_mm_ctx *mm, enum ue_sr_type t,
+                               bool paging, uint64_t now_ms)
+{
+    return ue_mm_request_service_ex(mm, t, paging, false, now_ms);
+}
+
+/*
+ * §5.6.1.1: the procedure starts in 5GMM-IDLE, REGISTERED.NORMAL-SERVICE.
+ * Refused, nothing changes, while: another procedure runs or a registration
+ * is wanted (the periodic update T3512 owes starts after, §5.3.7 NOTE 2);
+ * T3346 runs (§5.6.1.7 c) or T3525 runs (§5.6.1.7 a), but for paging.
+ */
+unsigned ue_mm_request_service_ex(struct ue_mm_ctx *mm, enum ue_sr_type t,
+                                  bool paging, bool ims, uint64_t now_ms)
+{
+    if (!mm)
+        return UE_MM_ACT_NONE;
+    if (mm->state != UE_MM_REGISTERED_HOME ||
+        mm->substate != UE_MM_SUB_NORMAL_SERVICE || mm->n1_connected ||
+        mm->procedure != UE_MM_PROC_IDLE || mm->register_requested) {
+        LOG_DBG(MM, "service request refused: state=%d substate=%d "
+                "n1=%d procedure=%d registration_wanted=%d", (int)mm->state,
+                (int)mm->substate, (int)mm->n1_connected,
+                (int)mm->procedure, (int)mm->register_requested);
+        return UE_MM_ACT_NONE;
+    }
+    if (!paging && ue_nas_timer_running(&mm->timers.t3346)) {
+        LOG_DBG(MM, "service request refused: T3346 runs");
+        return UE_MM_ACT_NONE;
+    }
+    if (!paging && ue_nas_timer_running(&mm->timers.t3525) &&
+        !ue_nas_timer_expired(&mm->timers.t3525, now_ms)) {
+        if (ims)
+            mm->sr_blocked_t3525 = true;
+        LOG_INF(MM, "service request not made: T3525 runs%s",
+                ims ? " (IMS registration signalling)" : "");
+        return UE_MM_ACT_NONE;
+    }
+    mm->procedure = UE_MM_PROC_SERVICE_REQUEST;
+    mm->proc_step = UE_MM_STEP_WAIT_SERVICE_RESPONSE;
+    mm->sr_type = t;
+    mm->sr_paging = paging;
+    mm->sr_ims = ims;
+    mm->sr_unsent = true;
+    LOG_INF(MM, "service request started: type=%d%s%s", (int)t,
+            paging ? ", paging" : "", ims ? ", IMS registration" : "");
+    return UE_MM_ACT_START_SERVICE_REQUEST;
+}
+
+void ue_mm_on_service_request_sent(struct ue_mm_ctx *mm, uint64_t now_ms)
+{
+    if (mm->procedure != UE_MM_PROC_SERVICE_REQUEST || !mm->sr_unsent)
+        return;
+    mm->sr_unsent = false;
+    ue_nas_timer_start(&mm->timers.t3517, now_ms, UE_MM_T3517_MS);
+}
+
+/*
+ * T3517 expired (§5.6.1.7 a): REGISTERED, the attempt counted unless it
+ * answered paging, the procedure aborted locally; at five or more T3525
+ * starts, and a request for IMS registration signalling is notified. N1 is
+ * not released and nothing is registered.
+ */
+static void mm_on_t3517_expiry(struct ue_mm_ctx *mm, uint64_t now_ms)
+{
+    bool paging = mm->sr_paging, ims = mm->sr_ims;
+
+    mm_sr_abort(mm);
+    mm->last_cause = UE_MM_CAUSE_SERVICE_TIMEOUT;
+    if (!paging && mm->sr_attempt_counter < UE_MM_SR_ATTEMPTS_MAX)
+        mm->sr_attempt_counter++;
+    LOG_WRN(MM, "T3517 expired: service request aborted (attempt counter "
+            "%u)", (unsigned)mm->sr_attempt_counter);
+    if (mm->sr_attempt_counter < UE_MM_SR_ATTEMPTS_MAX)
+        return;
+    if (!ue_nas_timer_running(&mm->timers.t3525)) {
+        ue_nas_timer_start(&mm->timers.t3525, now_ms, UE_MM_T3525_MS);
+        LOG_WRN(MM, "T3525 started: no service request for %u ms but for "
+                "paging", (unsigned)UE_MM_T3525_MS);
+    }
+    if (ims)
+        mm->sr_blocked_t3525 = true;
+}
+
+unsigned ue_mm_on_service_accept_ex(struct ue_mm_ctx *mm,
+                                    const struct ue_mm_service_accept *a,
+                                    uint64_t now_ms)
+{
+    enum ue_sr_type t = mm->sr_type;
+
+    if (!ue_mm_service_request_awaited(mm)) {
+        LOG_DBG(MM, "Service Accept with no service request waiting for "
+                "it: not processed");
+        return UE_MM_ACT_NONE;
+    }
+    mm_sr_abort(mm);
+    mm->sr_attempt_counter = 0;
+    mm->last_cause = UE_MM_CAUSE_SERVICE_ACCEPTED;
+    LOG_INF(MM, "Service Accept received");
+    /* §5.3.1.3 f (24501.txt:3622-3636): T3540 starts when the service type
+     * was not "signalling", no user plane is to be re-established, the
+     * request left from 5GMM-IDLE (always, here) and no user plane is up.
+     * Case i needs the UE request type IE, which this UE never sends. */
+    if (a && t != UE_SR_SIGNALLING && !a->user_plane_set_up &&
+        !(a->ul_data_asked && a->reactivated))
+        ue_mm_start_t3540_after_accept(mm, now_ms);
+    return UE_MM_ACT_NONE;
+}
+
+unsigned ue_mm_on_service_accept(struct ue_mm_ctx *mm)
+{
+    return ue_mm_on_service_accept_ex(mm, NULL, 0);
+}
+
+/*
+ * A row of §5.6.1.5 that is not an abnormal case: the procedure ends, the
+ * state, substate and update status the row names; the deletions are the
+ * engine's, on the actions returned. After #9 and #10 the registration is
+ * wanted, an initial one; after #28 the update for mobility and periodic
+ * registration (trigger t): both wait for the release of N1, which T3540
+ * (§5.3.1.3 d) is there to bring (mm_restart_if_required).
+ */
+static unsigned mm_apply_service_reject_row(struct ue_mm_ctx *mm,
+                                            uint8_t cause,
+                                            const struct ue_mm_cause_actions *a)
+{
+    enum ue_5gs_update_status us = mm->update_status;
+    unsigned actions = UE_MM_ACT_NONE;
+
+    mm_sr_abort(mm);
+    if (a->next_state == UE_MM_DEREGISTERED) {
+        mm_enter_deregistered(mm, UE_MM_CAUSE_SERVICE_REJECTED,
+                              !a->initial_registration);
+        mm->update_status = us;
+    } else {
+        mm->last_cause = UE_MM_CAUSE_SERVICE_REJECTED;
+    }
+    mm->substate = a->next_sub;
+    if (a->us)
+        mm->update_status = a->us;
+    mm->last_reject_class = a->permanent ? UE_REJECT_PERMANENT
+                                         : UE_REJECT_TEMPORARY;
+    mm->last_reject_cause_code = cause;
+    if (a->usim_invalid_5gs)
+        mm->usim_invalid_5gs = true;
+    if (a->invalid_events_to_max)
+        mm->invalid_for_gprs_events = UE_MM_INVALID_EVENTS_MAX;
+    if (a->initial_registration) {
+        mm->register_requested = true;
+        mm_set_pending_initial_registration(mm);
+    }
+    if (a->update_after_release) {
+        mm->register_requested = true;
+        mm_set_pending_mobility_update(mm);
+        mm->pending_reg_trigger = UE_MM_REG_TRIGGER_CAUSE28;
+    }
+    if (a->del_guti || a->del_ngksi || a->del_tai_list) {
+        mm->last_assigned_guti[0] = '\0';
+        actions |= UE_MM_ACT_DELETE_NAS_IDENTITY;
+    }
+    if (a->del_sec_ctx)
+        actions |= UE_MM_ACT_DELETE_SECURITY_CTX;
+    LOG_WRN(MM, "service request rejected #%u: state=%d substate=%d us=%d%s%s",
+            (unsigned)cause, (int)mm->state, (int)mm->substate,
+            (int)mm->update_status,
+            a->usim_invalid_5gs ? ", USIM invalid for 5GS" : "",
+            a->initial_registration ? ", initial registration next" :
+            a->update_after_release ? ", registration update next" : "");
+    return actions;
+}
+
+unsigned ue_mm_on_service_reject(struct ue_mm_ctx *mm, uint8_t cause,
+                                 bool integrity_protected, bool has_t3346,
+                                 uint64_t t3346_ms, uint64_t now_ms)
+{
+    bool t3346_usable = has_t3346 && t3346_ms != 0 && t3346_ms != UINT32_MAX;
+    struct ue_mm_cause_actions a;
+    unsigned actions;
+    bool t3540;
+
+    if (ue_mm_service_reject_discarded(cause, integrity_protected)) {
+        LOG_WRN(MM, "Service Reject #%u not integrity protected: discarded",
+                (unsigned)cause);
+        return UE_MM_ACT_NONE;
+    }
+    if (!ue_mm_service_request_awaited(mm)) {
+        LOG_DBG(MM, "Service Reject with no service request waiting for "
+                "it: not processed");
+        return UE_MM_ACT_NONE;
+    }
+    /* §5.6.1.5 (24501.txt:10208): T3517 stops and the counter resets. */
+    ue_nas_timer_stop(&mm->timers.t3517);
+    mm->answer_discarded = false;
+    mm->sr_attempt_counter = 0;
+
+    (void)ue_mm_cause_lookup(cause, UE_MM_REJ_SERVICE, integrity_protected,
+                             &a);
+    if (a.start_t3247) {
+        char what[32];
+
+        snprintf(what, sizeof(what), "Service Reject #%u", (unsigned)cause);
+        if (!mm_unprotected_reject_common(mm, what, cause, &a,
+                                          UE_MM_REJ_SERVICE, now_ms))
+            return UE_MM_ACT_NONE;
+    }
+
+    if (cause == UE_MM_REG_REJECT_CONGESTION && t3346_usable) {
+        /* §5.6.1.5 #22 (10277-10285): the procedure is aborted, REGISTERED
+         * stays, T3346 restarts with the IE's value when the Reject was
+         * integrity protected, else with a value of the default range; the
+         * service request starts again when it expires (§5.3.9). T3540:
+         * §5.3.1.3 j 1. */
+        uint64_t value = integrity_protected ? t3346_ms :
+                         mm_t3346_default_ms();
+
+        mm_sr_abort(mm);
+        mm->last_cause = UE_MM_CAUSE_SERVICE_REJECTED;
+        mm->last_reject_class = UE_REJECT_TEMPORARY;
+        mm->last_reject_cause_code = cause;
+        ue_nas_timer_stop(&mm->timers.t3346);
+        ue_nas_timer_start(&mm->timers.t3346, now_ms, value);
+        ue_mm_start_t3540(mm, now_ms);
+        LOG_WRN(MM, "service request rejected for congestion: next one in "
+                "%llu ms (T3346, %s)", (unsigned long long)value,
+                integrity_protected ? "network value" : "default range");
+        return UE_MM_ACT_NONE;
+    }
+
+    if (a.abnormal) {
+        /* §5.6.1.7 i: REGISTERED, the procedure aborted. T3540 follows
+         * (§5.3.1.3 a1: the request left from 5GMM-IDLE). */
+        mm_sr_abort(mm);
+        mm->last_cause = UE_MM_CAUSE_SERVICE_REJECTED;
+        mm->last_reject_class = UE_REJECT_TEMPORARY;
+        mm->last_reject_cause_code = cause;
+        LOG_WRN(MM, "service request rejected #%u: abnormal case, "
+                "REGISTERED", (unsigned)cause);
+        actions = UE_MM_ACT_NONE;
+        t3540 = true;
+    } else {
+        actions = mm_apply_service_reject_row(mm, cause, &a);
+        /* a, c and d, j 1 apart (handled above). */
+        t3540 = mm_reject_starts_t3540(cause, false) || cause == 28;
+    }
+    if (t3540)
+        ue_mm_start_t3540(mm, now_ms);
+    return actions;
+}
+
 unsigned ue_mm_tick(struct ue_mm_ctx *mm, uint64_t now_ms,
                     const struct ue_mm_env *env)
 {
@@ -2072,6 +2436,26 @@ unsigned ue_mm_tick(struct ue_mm_ctx *mm, uint64_t now_ms,
             mm->proc_step == UE_MM_STEP_WAIT_REGISTRATION_RESPONSE)
             actions |= mm_on_t3510_expiry(mm, now_ms, env);
         ue_nas_timer_stop(&mm->timers.t3510);   /* nothing left to supervise */
+    }
+
+    /* T3517 supervises a SERVICE REQUEST that has left. */
+    if (ue_nas_timer_expired(&mm->timers.t3517, now_ms)) {
+        if (mm->procedure == UE_MM_PROC_SERVICE_REQUEST && !mm->sr_unsent)
+            mm_on_t3517_expiry(mm, now_ms);
+        ue_nas_timer_stop(&mm->timers.t3517);   /* nothing left to supervise */
+    }
+
+    /* T3525 ends: service requests are allowed again. It also stops on a
+     * state other than REGISTERED.NORMAL-SERVICE or -NON-ALLOWED-SERVICE
+     * (table 10.2.1). */
+    if (ue_nas_timer_running(&mm->timers.t3525) &&
+        (ue_nas_timer_expired(&mm->timers.t3525, now_ms) ||
+         mm->state != UE_MM_REGISTERED_HOME ||
+         (mm->substate != UE_MM_SUB_NORMAL_SERVICE &&
+          mm->substate != UE_MM_SUB_NON_ALLOWED_SERVICE))) {
+        ue_nas_timer_stop(&mm->timers.t3525);
+        mm->sr_blocked_t3525 = false;
+        LOG_INF(MM, "T3525 ended: service requests allowed again");
     }
 
     /* T3521 supervises the Deregistration Request. */
@@ -2175,7 +2559,8 @@ unsigned ue_mm_tick(struct ue_mm_ctx *mm, uint64_t now_ms,
 
     if (mm->state != UE_MM_REGISTERING && mm->state != UE_MM_SEARCHING &&
         !ue_mm_update_in_progress(mm) &&
-        mm->procedure != UE_MM_PROC_DEREGISTRATION) {
+        mm->procedure != UE_MM_PROC_DEREGISTRATION &&
+        mm->procedure != UE_MM_PROC_SERVICE_REQUEST) {
         mm->procedure = UE_MM_PROC_IDLE;
         mm->proc_step = UE_MM_STEP_NONE;
     }

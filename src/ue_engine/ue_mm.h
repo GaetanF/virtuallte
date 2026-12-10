@@ -6,6 +6,7 @@
 
 #include "ue_types.h"
 #include "ue_mm_messages.h"
+#include "ue_nas_encode.h"
 #include "ue_nas_timer.h"
 
 /* 5GMM timer values (TS 24.501 §10.2, Table 10.2.1). T3502 and T3512 are
@@ -17,7 +18,14 @@ enum {
     UE_MM_T3512_DEFAULT_MS = 3240000,    /* 54 min */
     UE_MM_T3540_MS = 10000,
     UE_MM_T3521_MS = 15000,
+    /* §10.2, table 10.2.1: T3517 supervises the SERVICE REQUEST (15 s);
+     * T3525 holds the service requests after five failures (60 s). */
+    UE_MM_T3517_MS = 15000,
+    UE_MM_T3525_MS = 60000,
 };
+
+/* The service request attempt counter at which T3525 starts (§5.6.1.7 a). */
+#define UE_MM_SR_ATTEMPTS_MAX 5u
 
 /* T3346 when a Registration Reject that is not integrity protected carries
  * one: "chosen randomly from a default value range of 15 - 30 minutes"
@@ -112,6 +120,9 @@ struct ue_mm_cause_actions {
     bool start_t3247, ta_nonint, count_invalid_events, count_n1_mode;
     bool invalid_events_to_max;  /* the events counter goes to its maximum */
     bool discard;
+    /* #28 of a Service Reject (§5.6.1.5): REGISTERED.NON-ALLOWED-SERVICE,
+     * then the registration update, trigger t, once N1 is released. */
+    bool update_after_release;
     enum ue_mm_state next_state;
     enum ue_mm_substate next_sub;
     enum ue_5gs_update_status us;   /* 0: left as it is */
@@ -209,6 +220,21 @@ struct ue_mm_ctx {
     bool dereg_after_t3540;
     /* A registration request waits for T3540 (§5.3.1.3 b) to be stopped. */
     bool registration_held_by_t3540;
+    /* 5GMM-CONNECTED, as the engine reports it (ue_mm_on_connected, _idle):
+     * a service request starts from 5GMM-IDLE only (§5.6.1.1). */
+    bool n1_connected;
+    /* The service request procedure (§5.6.1): the attempt counter (§5.6.1.7
+     * a: counted on T3517's expiry, reset by an accepted or rejected
+     * request, a registration update accepted, DEREGISTERED), the request
+     * running (its type, whether it answers paging, whether it is for IMS
+     * registration signalling, whether it has not left yet). */
+    uint8_t sr_attempt_counter;
+    enum ue_sr_type sr_type;
+    bool sr_paging, sr_ims, sr_unsent;
+    /* A service request for IMS registration signalling was not made, or
+     * failed into, T3525 (§5.6.1.7 a): the upper layers are told, until
+     * T3525 ends. */
+    bool sr_blocked_t3525;
 };
 
 void ue_mm_init(struct ue_mm_ctx *mm, bool radio_on, bool sim_present);
@@ -396,6 +422,76 @@ void ue_mm_on_switched_off(struct ue_mm_ctx *mm);
 /* The Registration Request is still unanswered: it left under T3510, or
  * its answer was discarded and the release of N1 is awaited. */
 bool ue_mm_answer_awaited(const struct ue_mm_ctx *mm);
+
+/*
+ * The service request procedure (TS 24.501 §5.6.1), the UE in
+ * 5GMM-REGISTERED.NORMAL-SERVICE and 5GMM-IDLE. ue_mm_request_service
+ * enters 5GMM-SERVICE-REQUEST-INITIATED (UE_MM_ACT_START_SERVICE_REQUEST
+ * returned: the engine connects and sends the SERVICE REQUEST), or returns
+ * 0 and changes nothing, when:
+ *  - T3346 runs, unless the request answers paging (§5.6.1.7 c);
+ *  - T3525 runs, unless it answers paging (§5.6.1.7 a); a request for IMS
+ *    registration signalling (ue_mm_request_service_ex, ims) records
+ *    sr_blocked_t3525;
+ *  - the UE is not REGISTERED.NORMAL-SERVICE, or N1 is connected;
+ *  - a procedure runs or a registration is wanted: no two 5GMM procedures
+ *    at once, and a periodic update the T3512 expiry owes is not lost, it
+ *    starts once the service request is over (§5.3.7).
+ * ue_mm_on_service_request_sent: the SERVICE REQUEST has left, T3517 starts
+ * (15 s). T3517's expiry (§5.6.1.7 a) aborts the procedure, locally, the
+ * UE REGISTERED, the attempt counted unless it answered paging; at 5 or
+ * more T3525 starts (60 s). N1 is not released and no registration update
+ * follows. A registration for mobility or periodic update triggered (d),
+ * the loss of the lower layers or the release of N1 (l), a network
+ * de-registration and the radio's switch-off abort it, counting nothing.
+ */
+unsigned ue_mm_request_service(struct ue_mm_ctx *mm, enum ue_sr_type t,
+                               bool paging, uint64_t now_ms);
+unsigned ue_mm_request_service_ex(struct ue_mm_ctx *mm, enum ue_sr_type t,
+                                  bool paging, bool ims, uint64_t now_ms);
+void ue_mm_on_service_request_sent(struct ue_mm_ctx *mm, uint64_t now_ms);
+/* The SERVICE REQUEST is to leave (it has not left yet). */
+bool ue_mm_service_request_unsent(const struct ue_mm_ctx *mm);
+/* It has left and is not answered: T3517 runs, or a plain #62 was
+ * discarded and the release of N1 is awaited. */
+bool ue_mm_service_request_awaited(const struct ue_mm_ctx *mm);
+/* The request ends with no count (the engine could not build it). */
+void ue_mm_service_request_abort(struct ue_mm_ctx *mm);
+/*
+ * What a Service Accept tells (§5.6.1.4.1) for the T3540 of §5.3.1.3 f:
+ * user-plane resources already set up; the request carried an Uplink data
+ * status IE; the Accept re-establishes at least one of those. T3540 starts
+ * (after an Accept: held, stopped as case b is) when the service type was
+ * not "signalling", no user plane is to come and none is up.
+ */
+struct ue_mm_service_accept {
+    bool user_plane_set_up, ul_data_asked, reactivated;
+};
+/* The Accept: T3517 stops, the counter resets, 5GMM-REGISTERED. Without
+ * the facts (ue_mm_on_service_accept) T3540 is not considered. A message
+ * with no request waiting for it is not processed. */
+unsigned ue_mm_on_service_accept_ex(struct ue_mm_ctx *mm,
+                                    const struct ue_mm_service_accept *a,
+                                    uint64_t now_ms);
+unsigned ue_mm_on_service_accept(struct ue_mm_ctx *mm);
+/*
+ * The Service Reject (§5.6.1.5): integrity_protected as the engine
+ * verified it; the T3346 value IE when present (ms, UINT32_MAX for
+ * "deactivated"). T3517 stops and the counter resets. A plain #76 or #78
+ * is discarded (ue_mm_service_reject_discarded); another plain one before
+ * secure exchange follows §5.3.20.2 (T3247, ...), a plain #62 waits for
+ * the release of N1. #22 with a usable T3346 restarts T3346 (the IE when
+ * protected, else the default range) and the UE stays REGISTERED; #28 is
+ * REGISTERED.NON-ALLOWED-SERVICE and the registration update (trigger t,
+ * §5.5.1.3.2) once N1 is released; #9 and #10 an initial registration then;
+ * the other rows as ue_mm_cause_lookup (UE_MM_REJ_SERVICE) says; any other
+ * cause is §5.6.1.7 i, REGISTERED. T3540 starts as §5.3.1.3 a, a1, d and
+ * j1 say. Returns the ue_mm_action bits.
+ */
+unsigned ue_mm_on_service_reject(struct ue_mm_ctx *mm, uint8_t cause,
+                                 bool integrity_protected, bool has_t3346,
+                                 uint64_t t3346_ms, uint64_t now_ms);
+
 /* The lower layers failed (the cell is lost) before the Accept or Reject
  * (§5.5.1.2.7 e, §5.5.1.3.7 e): counted only once the Registration Request
  * has left. Returns the ue_mm_action bits; env may be NULL. */
