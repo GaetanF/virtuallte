@@ -18161,6 +18161,647 @@ static void test_two_contexts_get_different_rng(void)
     printf("  two contexts: different back-off RNG state ok\n");
 }
 
+/* ---- PDU SESSION MODIFICATION COMMAND and the QoS model -------------- */
+
+#define SM_MT_MOD_COMPLETE 0xCC    /* PDU SESSION MODIFICATION COMPLETE */
+#define SM_MT_MOD_REJECT   0xCD    /* PDU SESSION MODIFICATION COMMAND REJECT */
+
+/*
+ * QoS rules (§9.11.4.13, hand built, the value part of the IE):
+ *  - rule 2 create: QRI 2, length 7, op 001 DQR 0 one filter (0x21); filter:
+ *    direction 11 id 1 (0x31), contents length 2, protocol 17 (30 11);
+ *    precedence 20, QFI 2
+ *  - rule 3 create at precedence 20 (the same one), QFI 3
+ *  - delete QRI 1 (the default rule): op 010 (0x40), length 1
+ *  - modify QRI 5 without filters (op 110, 0xC0), a rule the model has not
+ *  - reserved rule operation code 0 on QRI 5
+ *  - modify the default rule (QRI 1) without filters (op 110, DQR 1: 0xD0),
+ *    precedence 10, QFI 3
+ * QoS flow descriptions (§9.11.4.12): QFI 2, create (0x20), E = 1 and one
+ * parameter (0x41): parameter 01H (5QI), one octet, 8.
+ */
+static const uint8_t qv_create2[] = { 0x02, 0x00, 0x07, 0x21, 0x31, 0x02, 0x30,
+                                      0x11, 0x14, 0x02 };
+static const uint8_t qv_create3_p20[] = { 0x03, 0x00, 0x07, 0x21, 0x31, 0x02,
+                                          0x30, 0x11, 0x14, 0x03 };
+static const uint8_t qv_delete_default[] = { 0x01, 0x00, 0x01, 0x40 };
+static const uint8_t qv_mod_absent[] = { 0x05, 0x00, 0x01, 0xC0 };
+static const uint8_t qv_reserved_op[] = { 0x05, 0x00, 0x01, 0x00 };
+static const uint8_t qv_default_qfi3[] = { 0x01, 0x00, 0x03, 0xD0, 0x0A, 0x03 };
+static const uint8_t qf_create2_5qi8[] = { 0x02, 0x20, 0x41, 0x01, 0x01, 0x08 };
+static const uint8_t ambr_ie[] = { 0x2A, 0x06, 0x06, 0x03, 0xE8, 0x06, 0x03, 0xE8 };
+
+/* A Command with the given QoS IEs (nb_sm_mod_command), the Session-AMBR IE
+ * 0x2A (table 8.3.9.1.1) placed first when `ambr`. */
+static void send_mod_command(struct engine_rig *r, struct rig_sec *s,
+                             uint8_t psi, uint8_t pti, const uint8_t *rules,
+                             size_t rl, const uint8_t *flows, size_t fl,
+                             bool ambr)
+{
+    uint8_t cmd[160];
+    int n = nb_sm_mod_command(cmd, sizeof(cmd) - sizeof(ambr_ie), psi, pti,
+                              rules, rl, flows, fl, NULL, 0);
+
+    assert(n > 4);
+    if (ambr) {
+        memmove(cmd + 4 + sizeof(ambr_ie), cmd + 4, (size_t)n - 4);
+        memcpy(cmd + 4, ambr_ie, sizeof(ambr_ie));
+        n += (int)sizeof(ambr_ie);
+    }
+    send_sm_settle(r, s, psi, cmd, (size_t)n);
+}
+
+/* The one uplink after `before`: its 5GSM message type; psi, pti and the
+ * octet after the message type (the 5GSM cause of a COMMAND REJECT, the IEI
+ * of a RELEASE REQUEST's cause) and the one after it. */
+struct mod_ul { uint8_t type, psi, pti, o10, o11; };
+
+static struct mod_ul next_sm_ul(struct engine_rig *r, struct rig_sec *s,
+                                int before)
+{
+    uint8_t plain[256];
+    struct mod_ul u;
+    int n;
+
+    assert(rig_wait_ul(r, before, 3000));
+    n = rig_unprotect_ul(r, s, plain, sizeof(plain));
+    u.type = n > 0 ? ul_sm_type(plain, n, &u.psi, &u.pti) : 0;
+    assert(u.type);
+    u.o10 = n > 10 ? plain[10] : 0;
+    u.o11 = n > 11 ? plain[11] : 0;
+    return u;
+}
+
+/* The two uplinks that followed `before` (they came in one burst, so the
+ * rig kept them in its history), read in order. */
+static void next_two_sm_ul(struct engine_rig *r, struct rig_sec *s, int before,
+                           struct mod_ul out[2])
+{
+    for (int i = 0; i < 2; i++) {
+        uint8_t plain[256];
+        int n;
+
+        (void)rig_run_until(r, 3000, 50, rig_ul_target_reached);
+        assert(r->ul_nas >= before + 2);
+        n = rig_unprotect_ul_pdu(s, r->ul_nas_hist[before + i],
+                                 r->ul_nas_hist_len[before + i], plain,
+                                 sizeof(plain));
+        out[i].type = n > 0 ? ul_sm_type(plain, n, &out[i].psi, &out[i].pti) : 0;
+        assert(out[i].type);
+        out[i].o10 = n > 10 ? plain[10] : 0;
+        out[i].o11 = n > 11 ? plain[11] : 0;
+    }
+}
+
+static bool model_empty(const struct ue_qos_model *m)
+{
+    static const struct ue_qos_model zero;
+
+    return memcmp(m, &zero, sizeof(zero)) == 0;
+}
+
+/*
+ * The Accept's QoS items feed the session's model (§6.4.1.3: the UE stores
+ * the authorized QoS rules and flow descriptions): the rig's accept carries
+ * the default QoS rule (QRI 1, DQR, match-all, precedence 255, QFI 1) and no
+ * flow description IE. The IMS session has its own model.
+ */
+static void test_establishment_accept_builds_model(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint32_t gen0;
+
+    rig_init(&r, "208010123456789");
+    assert(model_empty(&r.e.ctx.qos[0]) && r.e.ctx.qos_gen == 0);
+    (void)rig_host_session_up(&r, &s);
+    printf("  accept: host model %u rules %u flows, qos_gen %u\n",
+           (unsigned)r.e.ctx.qos[0].n_rules, (unsigned)r.e.ctx.qos[0].n_flows,
+           (unsigned)r.e.ctx.qos_gen);
+    assert(r.e.ctx.qos[0].n_rules == 1 && r.e.ctx.qos[0].n_flows == 0);
+    assert(r.e.ctx.qos[0].rules[0].qri == 1 && r.e.ctx.qos[0].rules[0].dqr &&
+           r.e.ctx.qos[0].rules[0].precedence == 255 &&
+           r.e.ctx.qos[0].rules[0].qfi == 1 &&
+           r.e.ctx.qos[0].rules[0].n_pf == 1);
+    assert(r.e.ctx.qos_gen == 1);
+    assert(model_empty(&r.e.ctx.qos[1]));
+    gen0 = r.e.ctx.qos_gen;
+
+    /* the IMS session's accept feeds the IMS model alone */
+    {
+        struct ue_qos_model host = r.e.ctx.qos[0];
+        uint8_t plain[256], acc[64], psi, pti;
+        int before = r.ul_nas, n, an;
+
+        assert(ue_engine_request_ims_pdu(&r.e) == 0);
+        (void)rig_settle(&r);
+        assert(rig_wait_ul(&r, before, 3000));
+        n = rig_unprotect_ul(&r, &s, plain, sizeof(plain));
+        assert(n > 0 && ul_sm_type(plain, n, &psi, &pti) == SM_MT_EST_REQUEST);
+        an = build_pdu_accept(acc, sizeof(acc), psi, pti);
+        send_sm_settle(&r, &s, psi, acc, (size_t)an);
+        assert(r.e.ctx.sm_ims.state == UE_SM_ACTIVE);
+        assert(r.e.ctx.qos[1].n_rules == 1 && r.e.ctx.qos[1].rules[0].dqr);
+        assert(memcmp(&host, &r.e.ctx.qos[0], sizeof(host)) == 0);
+        assert(r.e.ctx.qos_gen == gen0 + 1);
+    }
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  the Accept builds the session's QoS model ok\n");
+}
+
+/* An Accept that carries an Authorized QoS flow descriptions IE (0x79, after
+ * the PDU address): the flow description is in the model, with its 5QI. */
+static void test_establishment_accept_with_flow_descriptions(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint8_t plain[256], acc[96], psi, pti;
+    int before, n, an;
+
+    rig_init(&r, "208010123456789");
+    assert(rig_register(&r, &s));
+    before = r.ul_nas;
+    r.e.ctx.data_wanted = true;
+    (void)rig_settle(&r);
+    assert(rig_wait_ul(&r, before, 3000));
+    n = rig_unprotect_ul(&r, &s, plain, sizeof(plain));
+    assert(n > 0 && ul_sm_type(plain, n, &psi, &pti) == SM_MT_EST_REQUEST);
+    an = build_pdu_accept(acc, sizeof(acc), psi, pti);
+    acc[an++] = 0x79;                       /* Authorized QoS flow descriptions */
+    acc[an++] = 0x00;
+    acc[an++] = (uint8_t)sizeof(qf_create2_5qi8);
+    memcpy(acc + an, qf_create2_5qi8, sizeof(qf_create2_5qi8));
+    an += (int)sizeof(qf_create2_5qi8);
+    send_sm_settle(&r, &s, psi, acc, (size_t)an);
+    assert(rig_pump(&r, 2000, sm_active));
+    assert(r.e.ctx.qos[0].n_rules == 1 && r.e.ctx.qos[0].n_flows == 1);
+    assert(r.e.ctx.qos[0].flows[0].qfi == 2 &&
+           r.e.ctx.qos[0].flows[0].five_qi == 8);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  the Accept's flow descriptions are in the model ok\n");
+}
+
+/* A rules IE of length 0 (a core with no rule to give, as tools/bench's
+ * fake core) is read as no rules: the session is up, its model empty. */
+static void test_establishment_accept_empty_rules_ie_keeps_empty_model(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint8_t plain[256], acc[32], psi, pti;
+    int before, n, an = 0;
+
+    rig_init(&r, "208010123456789");
+    assert(rig_register(&r, &s));
+    before = r.ul_nas;
+    r.e.ctx.data_wanted = true;
+    (void)rig_settle(&r);
+    assert(rig_wait_ul(&r, before, 3000));
+    n = rig_unprotect_ul(&r, &s, plain, sizeof(plain));
+    assert(n > 0 && ul_sm_type(plain, n, &psi, &pti) == SM_MT_EST_REQUEST);
+    acc[an++] = 0x2e; acc[an++] = psi; acc[an++] = pti; acc[an++] = 0xc2;
+    acc[an++] = 0x01;                       /* IPv4, SSC mode 1 */
+    acc[an++] = 0; acc[an++] = 0;           /* authorized QoS rules: length 0 */
+    acc[an++] = 0;                          /* Session-AMBR: empty */
+    acc[an++] = 0x29; acc[an++] = 5; acc[an++] = 1;
+    acc[an++] = 10; acc[an++] = 0; acc[an++] = 0; acc[an++] = 2;
+    send_sm_settle(&r, &s, psi, acc, (size_t)an);
+    assert(rig_pump(&r, 2000, sm_active));
+    assert(r.e.ctx.up.has_session && model_empty(&r.e.ctx.qos[0]));
+    assert(r.e.ctx.sm.state == UE_SM_ACTIVE && !r.e.ctx.sm.disconnect_requested);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  an empty QoS rules IE leaves the model empty, session up ok\n");
+}
+
+/*
+ * §6.4.1.3 a) 2 (24501.txt, "Create new QoS rule ... there is no rule with
+ * the DQR bit set to 'the QoS rule is the default QoS rule'"): "Otherwise for
+ * all the cases above, the UE shall initiate a PDU session release procedure
+ * by sending a PDU SESSION RELEASE REQUEST message with 5GSM cause #83". The
+ * session is established, then released by the UE; nothing is stored.
+ */
+static void test_establishment_accept_without_default_rule_releases(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint8_t plain[256], acc[96], psi, pti;
+    struct mod_ul u;
+    int before, n, an;
+
+    rig_init(&r, "208010123456789");
+    assert(rig_register(&r, &s));
+    before = r.ul_nas;
+    r.e.ctx.data_wanted = true;
+    (void)rig_settle(&r);
+    assert(rig_wait_ul(&r, before, 3000));
+    n = rig_unprotect_ul(&r, &s, plain, sizeof(plain));
+    assert(n > 0 && ul_sm_type(plain, n, &psi, &pti) == SM_MT_EST_REQUEST);
+    /* the rig's accept with the rules IE (LV-E) replaced by rule 2 alone,
+     * which is not the default QoS rule: type and SSC octet, the rules, the
+     * Session-AMBR (LV), the PDU address (TLV) */
+    {
+        static const uint8_t tail[] = {
+            0x06, 0x06, 0x03, 0xe8, 0x06, 0x03, 0xe8,
+            0x29, 0x05, 0x01, 0x0a, 0x00, 0x00, 0x02,
+        };
+
+        an = 0;
+        acc[an++] = 0x2e; acc[an++] = psi; acc[an++] = pti; acc[an++] = 0xc2;
+        acc[an++] = 0x11;
+        acc[an++] = 0x00; acc[an++] = (uint8_t)sizeof(qv_create2);
+        memcpy(acc + an, qv_create2, sizeof(qv_create2));
+        an += (int)sizeof(qv_create2);
+        memcpy(acc + an, tail, sizeof(tail));
+        an += (int)sizeof(tail);
+    }
+    before = r.ul_nas;
+    send_sm_settle(&r, &s, psi, acc, (size_t)an);
+    u = next_sm_ul(&r, &s, before);
+    printf("  accept without a default rule: UL type 0x%02x cause IEI 0x%02x "
+           "value %u\n", (unsigned)u.type, (unsigned)u.o10, (unsigned)u.o11);
+    assert(u.type == SM_MT_REL_REQUEST && u.psi == psi);
+    assert(u.o10 == 0x59 && u.o11 == 83);
+    assert(model_empty(&r.e.ctx.qos[0]));
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  an Accept with no default QoS rule releases with #83 ok\n");
+}
+
+/*
+ * The Command creates QRI 2 (QFI 2) and the flow description of QFI 2
+ * (§6.3.2.3: the UE stores the authorized QoS rules and flow descriptions;
+ * §6.3.2.4 finds no error): the COMPLETE goes with the command's PSI and
+ * PTI, the host's model holds both rules and the flow, qos_gen moves once,
+ * and the IMS session's model is not touched. The same Command for the IMS
+ * PSI changes the IMS model alone.
+ */
+static void test_mod_command_add_rule_complete_and_applied(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    struct ue_qos_model ims_before, host_before;
+    struct mod_ul u;
+    uint32_t gen0;
+    uint8_t ims, host;
+    int before;
+
+    rig_init(&r, "208010123456789");
+    ims = rig_both_sessions_up(&r, &s);
+    host = (uint8_t)r.e.ctx.up.host_psi;
+    assert(host != ims && r.e.ctx.qos[0].n_rules == 1 &&
+           r.e.ctx.qos[1].n_rules == 1);
+    gen0 = r.e.ctx.qos_gen;
+    ims_before = r.e.ctx.qos[1];
+
+    before = r.ul_nas;
+    send_mod_command(&r, &s, host, 0, qv_create2, sizeof(qv_create2),
+                     qf_create2_5qi8, sizeof(qf_create2_5qi8), false);
+    u = next_sm_ul(&r, &s, before);
+    printf("  Modification Command: UL 0x%02x psi=%u pti=%u, host %u rules "
+           "%u flows, qos_gen %u -> %u\n", (unsigned)u.type, (unsigned)u.psi,
+           (unsigned)u.pti, (unsigned)r.e.ctx.qos[0].n_rules,
+           (unsigned)r.e.ctx.qos[0].n_flows, (unsigned)gen0,
+           (unsigned)r.e.ctx.qos_gen);
+    assert(u.type == SM_MT_MOD_COMPLETE && u.psi == host && u.pti == 0);
+    assert(r.e.ctx.qos[0].n_rules == 2 && r.e.ctx.qos[0].n_flows == 1);
+    assert(r.e.ctx.qos[0].rules[1].qri == 2 && !r.e.ctx.qos[0].rules[1].dqr &&
+           r.e.ctx.qos[0].rules[1].qfi == 2 &&
+           r.e.ctx.qos[0].rules[1].precedence == 20);
+    assert(r.e.ctx.qos[0].flows[0].qfi == 2 &&
+           r.e.ctx.qos[0].flows[0].five_qi == 8);
+    assert(r.e.ctx.qos_gen == gen0 + 1);
+    assert(memcmp(&ims_before, &r.e.ctx.qos[1], sizeof(ims_before)) == 0);
+    (void)rig_settle(&r);
+    assert(r.ul_nas == before + 1);          /* nothing else was sent */
+    assert(!r.e.ctx.qos_repair[0].pending);
+
+    /* the IMS session's command: the IMS model alone */
+    host_before = r.e.ctx.qos[0];
+    before = r.ul_nas;
+    send_mod_command(&r, &s, ims, 0, qv_create2, sizeof(qv_create2), NULL, 0,
+                     false);
+    u = next_sm_ul(&r, &s, before);
+    assert(u.type == SM_MT_MOD_COMPLETE && u.psi == ims);
+    assert(r.e.ctx.qos[1].n_rules == 2 && r.e.ctx.qos[1].n_flows == 0);
+    assert(memcmp(&host_before, &r.e.ctx.qos[0], sizeof(host_before)) == 0);
+    assert(r.e.ctx.qos_gen == gen0 + 2);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  a Modification Command is applied to its session's model and "
+           "completed ok\n");
+}
+
+/*
+ * §6.3.2.4 a) 8: a modification of a QoS rule the model does not hold is a
+ * semantic error in the QoS operation: the command is rejected with #83, the
+ * copy is dropped and every other IE is discarded (NOTE 4). The model and
+ * its generation are what they were; the Session-AMBR of the same message
+ * (the model holds none) is not read. A syntax error (a reserved rule
+ * operation code, b) 3 / 24501.txt "other syntactical errors") is #84.
+ */
+static void test_mod_command_reject_keeps_model(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    struct ue_qos_model before_m;
+    struct mod_ul u;
+    uint32_t gen0;
+    uint8_t psi;
+    int before;
+
+    rig_init(&r, "208010123456789");
+    psi = rig_host_session_up(&r, &s);
+    before_m = r.e.ctx.qos[0];
+    gen0 = r.e.ctx.qos_gen;
+
+    before = r.ul_nas;
+    send_mod_command(&r, &s, psi, 0, qv_mod_absent, sizeof(qv_mod_absent),
+                     qf_create2_5qi8, sizeof(qf_create2_5qi8), true);
+    u = next_sm_ul(&r, &s, before);
+    printf("  rejected Command: UL 0x%02x cause %u, qos_gen %u -> %u\n",
+           (unsigned)u.type, (unsigned)u.o10, (unsigned)gen0,
+           (unsigned)r.e.ctx.qos_gen);
+    assert(u.type == SM_MT_MOD_REJECT && u.psi == psi && u.o10 == 83);
+    assert(memcmp(&before_m, &r.e.ctx.qos[0], sizeof(before_m)) == 0);
+    assert(r.e.ctx.qos_gen == gen0);
+    assert(r.e.ctx.qos[0].n_flows == 0);     /* the flow IE is discarded too */
+    (void)rig_settle(&r);
+    assert(r.ul_nas == before + 1);
+
+    before = r.ul_nas;
+    send_mod_command(&r, &s, psi, 0, qv_reserved_op, sizeof(qv_reserved_op),
+                     NULL, 0, false);
+    u = next_sm_ul(&r, &s, before);
+    assert(u.type == SM_MT_MOD_REJECT && u.o10 == 84);
+    assert(memcmp(&before_m, &r.e.ctx.qos[0], sizeof(before_m)) == 0);
+    assert(r.e.ctx.sm.state == UE_SM_ACTIVE && r.e.ctx.up.has_session);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  a rejected Modification Command keeps the model ok\n");
+}
+
+/*
+ * §6.3.2.4: "While the PTI value is not released, the UE regards any received
+ * PDU SESSION MODIFICATION COMMAND message with the same PTI value as a
+ * network retransmission", and §7.3.1 a: of one already rejected it answers
+ * with the COMMAND REJECT, of one already accepted with the COMPLETE, and an
+ * assigned PTI that is neither is a PTI mismatch (#47). With PTI 0 there is
+ * no PTI to tell a retransmission by: the command is judged again, and the
+ * same Reject follows with no state change.
+ */
+static void test_mod_command_retransmitted_same_pti(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    struct ue_qos_model m0;
+    struct mod_ul u;
+    uint32_t gen0;
+    uint8_t psi;
+    int before;
+
+    rig_init(&r, "208010123456789");
+    psi = rig_host_session_up(&r, &s);
+    m0 = r.e.ctx.qos[0];
+    gen0 = r.e.ctx.qos_gen;
+
+    /* PTI 0, twice */
+    for (int i = 0; i < 2; i++) {
+        before = r.ul_nas;
+        send_mod_command(&r, &s, psi, 0, qv_mod_absent, sizeof(qv_mod_absent),
+                         NULL, 0, false);
+        u = next_sm_ul(&r, &s, before);
+        assert(u.type == SM_MT_MOD_REJECT && u.o10 == 83 && u.pti == 0);
+        assert(memcmp(&m0, &r.e.ctx.qos[0], sizeof(m0)) == 0);
+        assert(r.e.ctx.qos_gen == gen0);
+    }
+
+    /* an assigned PTI the UE holds for a procedure of its own (the context
+     * keeps it while ACTIVE): processed, rejected, and remembered */
+    r.e.ctx.sm.pti = 9;
+    before = r.ul_nas;
+    send_mod_command(&r, &s, psi, 9, qv_mod_absent, sizeof(qv_mod_absent),
+                     NULL, 0, false);
+    u = next_sm_ul(&r, &s, before);
+    assert(u.type == SM_MT_MOD_REJECT && u.pti == 9 && u.o10 == 83);
+    r.e.ctx.sm.pti = 0;                       /* the PTI is released */
+    before = r.ul_nas;
+    send_mod_command(&r, &s, psi, 9, qv_create2, sizeof(qv_create2), NULL, 0,
+                     false);               /* the network repeats it: same answer */
+    u = next_sm_ul(&r, &s, before);
+    assert(u.type == SM_MT_MOD_REJECT && u.pti == 9 && u.o10 == 83);
+    assert(memcmp(&m0, &r.e.ctx.qos[0], sizeof(m0)) == 0);
+    assert(r.e.ctx.qos_gen == gen0);
+
+    /* another assigned PTI, in no use and not a retransmission: #47 */
+    before = r.ul_nas;
+    send_mod_command(&r, &s, psi, 10, qv_create2, sizeof(qv_create2), NULL, 0,
+                     false);
+    assert(assert_uplink_status(&r, &s, before, psi, 47) == 10);
+    assert(memcmp(&m0, &r.e.ctx.qos[0], sizeof(m0)) == 0);
+
+    /* one accepted, repeated: the COMPLETE again, applied once */
+    r.e.ctx.sm.pti = 11;
+    before = r.ul_nas;
+    send_mod_command(&r, &s, psi, 11, qv_create2, sizeof(qv_create2), NULL, 0,
+                     false);
+    u = next_sm_ul(&r, &s, before);
+    assert(u.type == SM_MT_MOD_COMPLETE && u.pti == 11);
+    assert(r.e.ctx.qos[0].n_rules == 2 && r.e.ctx.qos_gen == gen0 + 1);
+    r.e.ctx.sm.pti = 0;
+    before = r.ul_nas;
+    send_mod_command(&r, &s, psi, 11, qv_create2, sizeof(qv_create2), NULL, 0,
+                     false);
+    u = next_sm_ul(&r, &s, before);
+    assert(u.type == SM_MT_MOD_COMPLETE && u.pti == 11);
+    assert(r.e.ctx.qos[0].n_rules == 2 && r.e.ctx.qos_gen == gen0 + 1);
+
+    /* a PSI with no session: #43 (§6.3.2.6 a), no PTI check */
+    before = r.ul_nas;
+    send_mod_command(&r, &s, 9, 0, qv_create2, sizeof(qv_create2), NULL, 0,
+                     false);
+    assert(assert_uplink_status(&r, &s, before, 9, 43) == 0);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  a retransmitted Modification Command is answered the same "
+           "way ok\n");
+}
+
+/*
+ * §6.3.2.4 a) 4: a delete of the default QoS rule. "In case 4, the UE shall
+ * initiate a PDU session release procedure by sending a PDU SESSION RELEASE
+ * REQUEST message with 5GSM cause #83": the Command is answered by that
+ * request alone (no COMPLETE, no COMMAND REJECT: the SMF that receives the
+ * release request for the PDU session of the modification aborts it and
+ * proceeds with the release, §6.3.2.5 c). Nothing of the Command is applied.
+ * The release request is the UE-requested release (T3582, retransmitted
+ * with the same cause); the network's Release Command ends the session and
+ * its model goes with it.
+ */
+static void test_mod_command_release_without_complete(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    struct ue_qos_model m0;
+    struct mod_ul u;
+    uint32_t gen0;
+    uint8_t psi;
+    int before;
+
+    rig_init(&r, "208010123456789");
+    psi = rig_host_session_up(&r, &s);
+    r.e.ctx.data_wanted = false;
+    m0 = r.e.ctx.qos[0];
+    gen0 = r.e.ctx.qos_gen;
+
+    before = r.ul_nas;
+    send_mod_command(&r, &s, psi, 0, qv_delete_default,
+                     sizeof(qv_delete_default), NULL, 0, false);
+    u = next_sm_ul(&r, &s, before);
+    printf("  default rule deleted: UL 0x%02x cause IEI 0x%02x value %u\n",
+           (unsigned)u.type, (unsigned)u.o10, (unsigned)u.o11);
+    assert(u.type == SM_MT_REL_REQUEST && u.psi == psi);
+    assert(u.o10 == 0x59 && u.o11 == 83);
+    assert(r.e.ctx.sm.state == UE_SM_RELEASING);
+    assert(memcmp(&m0, &r.e.ctx.qos[0], sizeof(m0)) == 0);
+    assert(r.e.ctx.qos_gen == gen0);
+    (void)rig_settle(&r);
+    assert(r.ul_nas == before + 1);
+
+    /* T3582: the retransmission carries the same cause */
+    {
+        uint64_t left = r.e.ctx.sm.next_step_deadline_ms - rig_now(&r);
+
+        rel_retx_target = 1;
+        (void)rig_run_until(&r, left - 1000, 100, sm_inactive);
+        before = r.ul_nas;
+        assert(rig_run_until(&r, 1200, 100, rel_retx_reached));
+        u = next_sm_ul(&r, &s, before);
+        assert(u.type == SM_MT_REL_REQUEST && u.o10 == 0x59 && u.o11 == 83);
+    }
+
+    /* the network releases it: the model goes with the session */
+    send_release_command(&r, &s, psi, u.pti, 36);
+    assert(r.e.ctx.sm.state == UE_SM_INACTIVE);
+    assert(model_empty(&r.e.ctx.qos[0]));
+    assert(r.e.ctx.qos_gen == gen0 + 1);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  an error that releases the session answers with the release "
+           "request alone ok\n");
+}
+
+/*
+ * §6.3.2.4 b) 7: the default QoS rule is made the rule of a GBR QoS flow (its
+ * QFI read as the 5QI, 3 here: the class table is the test's own) that has
+ * no QoS flow description: "After completion of the PDU session modification
+ * procedure, if the resulting QoS rule for a GBR QoS flow which has no QoS
+ * flow description is the default QoS rule, the UE shall initiate a PDU
+ * session release procedure by sending a PDU SESSION RELEASE REQUEST message
+ * with 5GSM cause #84": the COMPLETE first, then the release request.
+ */
+static void test_mod_command_complete_then_release(void)
+{
+    static struct engine_rig r;
+    static uint8_t cls[256];
+    uint8_t two[sizeof(qv_default_qfi3) + sizeof(qv_create2)];
+    struct rig_sec s;
+    struct mod_ul two_ul[2];
+    uint32_t gen0;
+    uint8_t psi;
+    int before;
+
+    cls[3] = UE_QOS_5QI_GBR;
+    ue_qos_test_set_5qi_table(cls);
+    rig_init(&r, "208010123456789");
+    psi = rig_host_session_up(&r, &s);
+    r.e.ctx.data_wanted = false;
+    /* b) 7 releases only "if the Authorized QoS rules IE contains at least
+     * one other valid QoS rule": the same IE creates rule 2 (and without it
+     * the command is rejected with #84) */
+    memcpy(two, qv_default_qfi3, sizeof(qv_default_qfi3));
+    memcpy(two + sizeof(qv_default_qfi3), qv_create2, sizeof(qv_create2));
+    gen0 = r.e.ctx.qos_gen;
+
+    before = r.ul_nas;
+    send_mod_command(&r, &s, psi, 0, two,
+                     sizeof(qv_default_qfi3) + sizeof(qv_create2), NULL, 0,
+                     false);
+    r.ul_target = before + 2;
+    next_two_sm_ul(&r, &s, before, two_ul);
+    assert(two_ul[0].type == SM_MT_MOD_COMPLETE && two_ul[0].psi == psi);
+    assert(r.e.ctx.qos[0].rules[0].qfi == 3 && r.e.ctx.qos_gen == gen0 + 1);
+    assert(two_ul[1].type == SM_MT_REL_REQUEST && two_ul[1].o10 == 0x59 &&
+           two_ul[1].o11 == 84);
+    assert(r.e.ctx.sm.state == UE_SM_RELEASING);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    ue_qos_test_set_5qi_table(NULL);
+    printf("  b) 7 on the default rule completes, then releases with #84 "
+           "ok\n");
+}
+
+/*
+ * §6.3.2.4 a) 5, an old rule that is not the default one holds the
+ * precedence of a created rule: no error, the new request is processed, the
+ * old rule is deleted, and "after sending the PDU SESSION MODIFICATION
+ * COMPLETE ... the UE shall send a PDU SESSION MODIFICATION REQUEST message
+ * with 5GSM cause #83 to delete the QoS rule". The COMPLETE goes and the
+ * copy is committed; the request is left in the context's repair record
+ * (with the session's generation), not sent here, and it goes with the
+ * session when it ends.
+ */
+static void test_mod_command_repair_is_recorded_not_sent(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    struct mod_ul u;
+    uint8_t psi;
+    int before;
+
+    rig_init(&r, "208010123456789");
+    psi = rig_host_session_up(&r, &s);
+    r.e.ctx.data_wanted = false;
+    before = r.ul_nas;
+    send_mod_command(&r, &s, psi, 0, qv_create2, sizeof(qv_create2), NULL, 0,
+                     false);
+    assert(next_sm_ul(&r, &s, before).type == SM_MT_MOD_COMPLETE);
+    assert(!r.e.ctx.qos_repair[0].pending);
+
+    before = r.ul_nas;
+    send_mod_command(&r, &s, psi, 0, qv_create3_p20, sizeof(qv_create3_p20),
+                     NULL, 0, false);
+    u = next_sm_ul(&r, &s, before);
+    assert(u.type == SM_MT_MOD_COMPLETE);
+    assert(r.e.ctx.qos[0].n_rules == 2 && r.e.ctx.qos[0].rules[1].qri == 3);
+    assert(r.e.ctx.qos_repair[0].pending &&
+           r.e.ctx.qos_repair[0].res.cause == 83 &&
+           r.e.ctx.qos_repair[0].res.n_repair_qri == 1 &&
+           r.e.ctx.qos_repair[0].res.repair_qri[0] == 2 &&
+           r.e.ctx.qos_repair[0].session_gen ==
+               ue_engine_snapshot(&r.e)->host_session_gen);
+    assert(!r.e.ctx.qos_repair[1].pending);
+    (void)rig_settle(&r);
+    assert(r.ul_nas == before + 1);          /* no modification request yet */
+
+    send_release_command_36(&r, &s, psi);
+    assert(!r.e.ctx.qos_repair[0].pending && model_empty(&r.e.ctx.qos[0]));
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  the repair after a COMPLETE is recorded for the request ok\n");
+}
+
 int main(void)
 {
     printf("ue_engine_ran_test\n");
@@ -18508,6 +19149,16 @@ int main(void)
     test_sr_accept_t3540_case_f();
     test_sr_accept_pdu_status_reconciles();
     test_sr_reject_pdu_status_only_when_protected();
+    test_mod_command_add_rule_complete_and_applied();
+    test_mod_command_reject_keeps_model();
+    test_mod_command_retransmitted_same_pti();
+    test_mod_command_release_without_complete();
+    test_mod_command_complete_then_release();
+    test_mod_command_repair_is_recorded_not_sent();
+    test_establishment_accept_builds_model();
+    test_establishment_accept_with_flow_descriptions();
+    test_establishment_accept_without_default_rule_releases();
+    test_establishment_accept_empty_rules_ie_keeps_empty_model();
     printf("ue_engine_ran_test: all passed\n");
     return 0;
 }

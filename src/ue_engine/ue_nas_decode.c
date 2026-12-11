@@ -980,6 +980,89 @@ static void decode_sm_backoff_ie(const uint8_t *pdu, size_t len,
 }
 
 /*
+ * The next optional IE of a 5GSM message, from *pos: 1 with its IEI, the
+ * start and the length of its value; 0 at the end; -1 for one cut short
+ * (read as not present, §7.7.1, and the walk ends). A type 1 IE (IEI 8- to
+ * F-) is one octet with no value here; 0x59 (5GSM cause) and 0x56 (RQ timer
+ * value) are TV of one octet of value; an IEI 7x is TLV-E (tables 8.3.2.1.1
+ * and 8.3.9.1.1), the rest TLV.
+ */
+static int sm_next_ie(const uint8_t *pdu, size_t len, size_t *pos,
+                      uint8_t *iei, const uint8_t **v, size_t *vlen)
+{
+    size_t p = *pos, hdr, l;
+
+    if (p >= len)
+        return 0;
+    *iei = pdu[p];
+    if (*iei >= 0x80) {
+        *v = NULL;
+        *vlen = 0;
+        *pos = p + 1;
+        return 1;
+    }
+    if (*iei == 0x59 || *iei == 0x56) {
+        if (p + 2 > len)
+            return -1;
+        *v = pdu + p + 1;
+        *vlen = 1;
+        *pos = p + 2;
+        return 1;
+    }
+    if ((*iei & 0xF0) == 0x70) {
+        if (p + 3 > len)
+            return -1;
+        hdr = 3;
+        l = ((size_t)pdu[p + 1] << 8) | pdu[p + 2];
+    } else {
+        if (p + 2 > len)
+            return -1;
+        hdr = 2;
+        l = pdu[p + 1];
+    }
+    if (l > len - p - hdr)
+        return -1;
+    *v = pdu + p + hdr;
+    *vlen = l;
+    *pos = p + hdr + l;
+    return 1;
+}
+
+/*
+ * The QoS items among the optional IEs from `pos` of a PDU SESSION
+ * MODIFICATION COMMAND (`command`) or ESTABLISHMENT ACCEPT: 0x7A (rules,
+ * Command only: the Accept carries them in its mandatory part), 0x79 (flow
+ * descriptions), 0x2A (Session-AMBR, Command only) and 0x59 (5GSM cause,
+ * Command only).
+ */
+static void walk_sm_qos_ies(const uint8_t *pdu, size_t len, size_t pos,
+                            bool command, struct ue_nas_event *event)
+{
+    uint8_t iei;
+    const uint8_t *v;
+    size_t vl;
+
+    while (sm_next_ie(pdu, len, &pos, &iei, &v, &vl) > 0) {
+        if (iei == 0x7A && command && !event->has_qos_rules) {
+            event->has_qos_rules = true;
+            event->qos_rules = v;
+            event->qos_rules_len = vl;
+        } else if (iei == 0x79 && !event->has_qos_flows) {
+            event->has_qos_flows = true;
+            event->qos_flows = v;
+            event->qos_flows_len = vl;
+        } else if (iei == 0x2A && command && !event->has_session_ambr &&
+                   vl == sizeof(event->session_ambr)) {
+            event->has_session_ambr = true;
+            memcpy(event->session_ambr, v, vl);
+        } else if (iei == 0x59 && command && !event->has_sm_cause) {
+            event->has_sm_cause = true;
+            event->sm_cause = v[0];
+        }
+    }
+}
+
+/*
  * Decode a 5GSM message (EPD=0x2E).
  * Format: EPD(1) + PSI(1) + PTI(1) + MsgType(1) + IEs
  */
@@ -1002,6 +1085,33 @@ static int decode_sm_message(const uint8_t *pdu, size_t len,
     switch (msg_type) {
     case NAS_MSG_PDU_SESSION_EST_ACCEPT:
         event->type = UE_NAS_EVENT_PDU_SESSION_EST_ACCEPT;
+        /*
+         * The QoS items (table 8.3.2.1.1): octet 4 the selected PDU session
+         * type (bits 3-1) and the SSC mode, then the Authorized QoS rules
+         * (LV-E), the Session-AMBR (LV), then the optional IEs.
+         */
+        if (len >= 7) {
+            size_t qp = 5;
+            size_t ql = ((size_t)pdu[qp] << 8) | pdu[qp + 1];
+
+            event->pdu_session_type = pdu[4] & 0x07;
+            if (ql <= len - qp - 2) {
+                /* A rules IE of length 0 carries no rule (a core that has
+                 * none to give): read as no rules, not as a syntax error. */
+                event->has_qos_rules = ql > 0;
+                event->qos_rules = pdu + qp + 2;
+                event->qos_rules_len = ql;
+                qp += 2 + ql;
+                if (qp + 1 <= len && pdu[qp] <= len - qp - 1) {
+                    if (pdu[qp] == sizeof(event->session_ambr)) {
+                        event->has_session_ambr = true;
+                        memcpy(event->session_ambr, pdu + qp + 1,
+                               sizeof(event->session_ambr));
+                    }
+                    walk_sm_qos_ies(pdu, len, qp + 1 + pdu[qp], false, event);
+                }
+            }
+        }
         /*
          * PDU Session Establishment Accept (TS 24.501 §8.3.2.1):
          *   Byte 4: Selected PDU session type + SSC mode (combined byte)
@@ -1079,6 +1189,18 @@ static int decode_sm_message(const uint8_t *pdu, size_t len,
                     event->pcscf_ipv4[0], event->pcscf_ipv4[1],
                     event->pcscf_ipv4[2], event->pcscf_ipv4[3]);
         }
+        return 0;
+
+    case NAS_MSG_PDU_SESSION_MOD_COMMAND:
+        /* PDU SESSION MODIFICATION COMMAND (§8.3.9): every IE is optional,
+         * from octet 5. Its Extended protocol configuration options carry
+         * DNS and P-CSCF addresses as the Accept's do. */
+        event->type = UE_NAS_EVENT_PDU_SESSION_MOD_COMMAND;
+        walk_sm_qos_ies(pdu, len, 4, true, event);
+        if (parse_epco_dns(pdu, len, event->dns_ipv4))
+            event->has_dns = true;
+        if (parse_epco_pcscf(pdu, len, event->pcscf_ipv4))
+            event->has_pcscf = true;
         return 0;
 
     case NAS_MSG_PDU_SESSION_EST_REJECT:

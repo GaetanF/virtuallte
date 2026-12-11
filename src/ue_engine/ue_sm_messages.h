@@ -43,6 +43,8 @@ struct ue_sm_pdu_session_rel_request {
     uint32_t attempt_id;
     uint32_t pdu_session_id;
     uint8_t pti;
+    uint8_t cause;               /* 5GSM cause of the request; 0: regular
+                                  * deactivation (#36) */
 };
 
 struct ue_sm_pdu_session_rel_result {

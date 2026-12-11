@@ -308,10 +308,23 @@ int ue_nas_encode_pdu_session_release_complete(uint8_t *buf, size_t buf_len,
 
 /*
  * Encode a UL NAS Transport carrying a PDU Session Release Request
- * (UE-initiated release). Returns encoded length, or -1 on error.
+ * (UE-initiated release) with the 5GSM cause IE `cause` (0: regular
+ * deactivation, #36). Returns encoded length, or -1 on error.
  */
 int ue_nas_encode_pdu_session_release_request(uint8_t *buf, size_t buf_len,
-                                              uint8_t psi, uint8_t pti);
+                                              uint8_t psi, uint8_t pti,
+                                              uint8_t cause);
+
+/*
+ * Encode a UL NAS Transport carrying a PDU SESSION MODIFICATION COMPLETE
+ * (§8.3.10) or a PDU SESSION MODIFICATION COMMAND REJECT (§8.3.11) for the
+ * command of that PSI and PTI. Return the encoded length, or -1 on error.
+ */
+int ue_nas_encode_pdu_session_mod_complete(uint8_t *b, size_t n, uint8_t psi,
+                                           uint8_t pti);
+int ue_nas_encode_pdu_session_mod_command_reject(uint8_t *b, size_t n,
+                                                 uint8_t psi, uint8_t pti,
+                                                 uint8_t cause);
 
 /*
  * Encode the SUCI (null scheme) of the IMSI into buf. The home network

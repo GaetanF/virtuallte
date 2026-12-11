@@ -1093,7 +1093,8 @@ int ue_nas_encode_pdu_session_release_complete(uint8_t *buf, size_t buf_len,
  * Optional 5GSM cause / EPCO are omitted (network accepts the bare request).
  */
 int ue_nas_encode_pdu_session_release_request(uint8_t *buf, size_t buf_len,
-                                              uint8_t psi, uint8_t pti)
+                                              uint8_t psi, uint8_t pti,
+                                              uint8_t cause)
 {
     size_t pos = 0;
     uint8_t sm_buf[8];
@@ -1108,9 +1109,10 @@ int ue_nas_encode_pdu_session_release_request(uint8_t *buf, size_t buf_len,
     sm_buf[sm_pos++] = psi;
     sm_buf[sm_pos++] = pti ? pti : 1;       /* PTI: UE-allocated for this procedure */
     sm_buf[sm_pos++] = NAS_MSG_PDU_SESSION_RELEASE_REQUEST;
-    /* 5GSM cause (type 3 TV, IEI 0x59) = REGULAR_DEACTIVATION (0x24), as UERANSIM. */
+    /* 5GSM cause (type 3 TV, IEI 0x59): the one the caller names, else
+     * REGULAR_DEACTIVATION (0x24), as UERANSIM. */
     sm_buf[sm_pos++] = 0x59;
-    sm_buf[sm_pos++] = 0x24;
+    sm_buf[sm_pos++] = cause ? cause : 0x24;
     sm_len = (int)sm_pos;
 
     /* UL NAS Transport wrapper */
@@ -1134,4 +1136,55 @@ int ue_nas_encode_pdu_session_release_request(uint8_t *buf, size_t buf_len,
     buf[pos++] = psi;
 
     return (int)pos;
+}
+
+/*
+ * UL NAS Transport carrying a 5GSM message of the PDU session `psi` (§5.4.5.2):
+ * the message in the payload container (type N1 SM), the PDU session ID IE.
+ */
+static int ul_nas_transport_sm(uint8_t *buf, size_t buf_len, uint8_t psi,
+                               const uint8_t *sm, size_t sm_len)
+{
+    size_t pos = 0;
+
+    if (!buf || buf_len < 16 || sm_len > 8)
+        return -1;
+    buf[pos++] = NAS_EPD_5GMM;
+    buf[pos++] = NAS_SHT_NOT_PROTECTED;
+    buf[pos++] = 0x67;  /* UL NAS Transport */
+    buf[pos++] = 0x01;  /* payload container type: N1 SM */
+    buf[pos++] = (uint8_t)((sm_len >> 8) & 0xFF);
+    buf[pos++] = (uint8_t)(sm_len & 0xFF);
+    memcpy(buf + pos, sm, sm_len);
+    pos += sm_len;
+    buf[pos++] = 0x12;  /* PDU Session ID */
+    buf[pos++] = psi;
+    return (int)pos;
+}
+
+/*
+ * PDU SESSION MODIFICATION COMPLETE (§8.3.10): the header only, the PTI of
+ * the command it answers; no optional IE is sent.
+ */
+int ue_nas_encode_pdu_session_mod_complete(uint8_t *b, size_t n, uint8_t psi,
+                                           uint8_t pti)
+{
+    const uint8_t sm[4] = { NAS_EPD_5GSM, psi, pti,
+                            NAS_MSG_PDU_SESSION_MOD_COMPLETE };
+
+    return ul_nas_transport_sm(b, n, psi, sm, sizeof(sm));
+}
+
+/*
+ * PDU SESSION MODIFICATION COMMAND REJECT (§8.3.11): the 5GSM cause is its
+ * mandatory IE, after the message type.
+ */
+int ue_nas_encode_pdu_session_mod_command_reject(uint8_t *b, size_t n,
+                                                 uint8_t psi, uint8_t pti,
+                                                 uint8_t cause)
+{
+    const uint8_t sm[5] = { NAS_EPD_5GSM, psi, pti,
+                            NAS_MSG_PDU_SESSION_MOD_COMMAND_REJECT, cause };
+
+    return ul_nas_transport_sm(b, n, psi, sm, sizeof(sm));
 }

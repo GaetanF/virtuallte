@@ -1104,6 +1104,7 @@ static void engine_clear_sm_runtime(struct ue_context *ctx)
     engine_clear_sm_ctx_runtime(&ctx->sm);
     engine_clear_sm_ctx_runtime(&ctx->sm_ims);
     memset(ctx->last_release, 0, sizeof(ctx->last_release));
+    memset(ctx->last_mod, 0, sizeof(ctx->last_mod));
 }
 
 /*
@@ -1586,6 +1587,23 @@ static void engine_drop_ims_session(struct ue_context *ctx,
 }
 
 /*
+ * The QoS of a session that ended goes with it: its model is empty, which
+ * is a change of it when it held something, and what was left to send for
+ * it is not sent.
+ */
+static void engine_qos_end(struct ue_context *ctx, enum ue_session_kind k)
+{
+    int i = k == UE_SESS_IMS ? UE_QOS_CTX_IMS : UE_QOS_CTX_HOST;
+    struct ue_qos_model *m = &ctx->qos[i];
+
+    if (m->n_rules || m->n_flows || m->pf_used || m->unstructured || m->nb_n1) {
+        memset(m, 0, sizeof(*m));
+        ctx->qos_gen++;
+    }
+    ctx->qos_repair[i].pending = false;
+}
+
+/*
  * The one way a PDU session ends, whatever ended it: its user plane
  * unbound, its state INACTIVE, the end counted with why and the 5GSM cause
  * (0 = none) in the snapshot. Idempotent: an INACTIVE session is not
@@ -1601,6 +1619,7 @@ static void engine_drop_session(struct ue_context *ctx,
         engine_drop_ims_session(ctx, why, sm_cause);
     else
         engine_drop_host_session(ctx, why, sm_cause);
+    engine_qos_end(ctx, k);
     if (!ue_up_user_plane_set_up(&ctx->up))
         ctx->up_active_seen = false;
 }
@@ -1856,6 +1875,330 @@ static void engine_on_release_not_forwarded(struct ue_context *ctx,
     engine_apply_sm_end(ctx, engine_sm_kind(ctx, sm), res,
                         UE_DROP_NOT_FORWARDED, now_ms,
                         ctx->mm.state == UE_MM_REGISTERED_HOME);
+}
+
+/*
+ * The QoS operations of one message (a PDU SESSION MODIFICATION COMMAND, or
+ * the QoS items of an ESTABLISHMENT ACCEPT) parsed into the context's
+ * scratch and applied on a working copy of the model of `k` (§6.3.2.4).
+ * Returns the outcome in *res; the model is never written here. -1: the
+ * message has a syntax error, *res is then the reject it asks for.
+ */
+static void engine_qos_judge(struct ue_context *ctx, int k,
+                             const struct ue_nas_event *ev,
+                             struct ue_qos_result *res)
+{
+    struct ue_qos_syntax_err err;
+    size_t nr = 0, nf = 0;
+
+    if (ev->has_qos_rules &&
+        ue_qos_parse_rules(ev->qos_rules, ev->qos_rules_len,
+                           ctx->qos_scratch.rops, UE_QOS_MAX_RULES, &nr,
+                           &err) < 0) {
+        ue_qos_result_from_syntax(&err, res);
+        return;
+    }
+    if (ev->has_qos_flows &&
+        ue_qos_parse_flows(ev->qos_flows, ev->qos_flows_len,
+                           ctx->qos_scratch.fops, UE_QOS_MAX_FLOWS, &nf,
+                           &err) < 0) {
+        ue_qos_result_from_syntax(&err, res);
+        return;
+    }
+    if (ev->type == UE_NAS_EVENT_PDU_SESSION_EST_ACCEPT) {
+        /*
+         * §6.4.1.3 a) 4 and 8: an operation other than "create" in an
+         * Establishment Accept is a semantic error in the QoS operations.
+         * For a rule that is not the default QoS rule, and for a flow
+         * description, the UE asks the network to delete it (the repair,
+         * the operation is dropped); for the default QoS rule the UE
+         * releases the session with #83.
+         */
+        struct ue_qos_rule_op *ro = ctx->qos_scratch.rops;
+        struct ue_qos_flow_op *fo = ctx->qos_scratch.fops;
+        uint8_t rq[UE_QOS_MAX_RULES], fq[UE_QOS_MAX_FLOWS];
+        size_t nrq = 0, nfq = 0, w;
+
+        for (size_t i = w = 0; i < nr; i++) {
+            if (ro[i].op == QR_CREATE) {
+                if (w != i)
+                    memcpy(&ro[w], &ro[i], sizeof(ro[w]));
+                w++;
+            } else if (ro[i].dqr) {
+                memset(res, 0, sizeof(*res));
+                res->outcome = UE_QOS_RELEASE_REQ;
+                res->cause = NAS_5GSM_CAUSE_SEMANTIC_ERROR_QOS;
+                res->item = UE_QOS_ERR_A(4);
+                return;
+            } else {
+                rq[nrq++] = ro[i].qri;
+            }
+        }
+        nr = w;
+        for (size_t i = w = 0; i < nf; i++) {
+            if (fo[i].op == QF_CREATE) {
+                if (w != i)
+                    memcpy(&fo[w], &fo[i], sizeof(fo[w]));
+                w++;
+            } else {
+                fq[nfq++] = fo[i].qfi;
+            }
+        }
+        nf = w;
+        ue_qos_apply(&ctx->qos[k], &ctx->qos_scratch.work, ro, nr, fo, nf, res);
+        if ((res->outcome == UE_QOS_OK || res->outcome == UE_QOS_MODIFY_REQ) &&
+            nr > 0) {
+            /* §6.4.1.3 a) 2: rules were created and none is the default
+             * QoS rule: "otherwise for all the cases above" (a release,
+             * #83). */
+            bool dflt = false;
+
+            for (size_t i = 0; i < ctx->qos_scratch.work.n_rules; i++)
+                dflt = dflt || ctx->qos_scratch.work.rules[i].dqr;
+            if (!dflt) {
+                memset(res, 0, sizeof(*res));
+                res->outcome = UE_QOS_RELEASE_REQ;
+                res->cause = NAS_5GSM_CAUSE_SEMANTIC_ERROR_QOS;
+                res->item = UE_QOS_ERR_A(2);
+                return;
+            }
+        }
+        if (res->outcome == UE_QOS_OK && (nrq || nfq)) {
+            res->outcome = UE_QOS_MODIFY_REQ;
+            res->cause = NAS_5GSM_CAUSE_SEMANTIC_ERROR_QOS;
+            res->item = UE_QOS_ERR_A(4);
+        }
+        if (res->outcome == UE_QOS_MODIFY_REQ || res->outcome == UE_QOS_OK) {
+            for (size_t i = 0; i < nrq && res->n_repair_qri < UE_QOS_MAX_RULES; i++)
+                res->repair_qri[res->n_repair_qri++] = rq[i];
+            for (size_t i = 0; i < nfq && res->n_repair_qfi < UE_QOS_MAX_FLOWS; i++)
+                res->repair_qfi[res->n_repair_qfi++] = fq[i];
+        }
+        return;
+    }
+    ue_qos_apply(&ctx->qos[k], &ctx->qos_scratch.work, ctx->qos_scratch.rops,
+                 nr, ctx->qos_scratch.fops, nf, res);
+}
+
+/* The committed model of `k` is the working copy; its repair, if any, is
+ * left for the UE-requested modification (the session's generation goes with
+ * it). */
+static void engine_qos_commit(struct ue_context *ctx, int k,
+                              const struct ue_qos_result *res)
+{
+    if (ue_qos_commit(&ctx->qos[k], &ctx->qos_scratch.work, &ctx->qos_gen))
+        LOG_DBG(SM, "QoS model of %s session committed: %u rules, %u flows, "
+                "generation %u", k ? "IMS" : "host",
+                (unsigned)ctx->qos[k].n_rules, (unsigned)ctx->qos[k].n_flows,
+                (unsigned)ctx->qos_gen);
+    ctx->qos_repair[k].pending = res->outcome == UE_QOS_MODIFY_REQ;
+    if (ctx->qos_repair[k].pending) {
+        ctx->qos_repair[k].session_gen =
+            k ? ctx->ims_session_gen : ctx->host_session_gen;
+        ctx->qos_repair[k].res = *res;
+        LOG_INF(SM, "QoS: %u rule(s), %u flow(s), %u filter list(s) to be "
+                "deleted by a modification request with 5GSM cause #%u",
+                (unsigned)res->n_repair_qri, (unsigned)res->n_repair_qfi,
+                (unsigned)res->n_repair_pf_qri, (unsigned)res->cause);
+    }
+}
+
+/*
+ * The UE asks for the release of the session with the 5GSM cause of the QoS
+ * error (§6.3.2.4 a) 4, 5, 6, b) 7, 8; §6.4.1.3): the UE-requested release
+ * of §6.4.3.2, which the SM tick starts and retransmits under T3582.
+ */
+static void engine_qos_release(struct ue_sm_ctx *sm,
+                               const struct ue_qos_result *res)
+{
+    LOG_WRN(SM, "QoS error (item 0x%02x): releasing psi=%u with 5GSM cause "
+            "#%u", (unsigned)res->item, (unsigned)sm->psi,
+            (unsigned)res->cause);
+    ue_sm_request_release_cause(sm, res->cause);
+}
+
+/*
+ * The QoS items of a PDU SESSION ESTABLISHMENT ACCEPT of the session `sm`
+ * run on the same parse and operations as a command, against an empty model
+ * (§6.4.1.3: the UE stores the authorized QoS rules and flow descriptions).
+ * An error the text answers with a release (the default QoS rule, or
+ * "otherwise") releases the session; the module reports an error it cannot
+ * attribute to a non-default rule (for which §6.4.1.3 asks the network to
+ * delete that rule only) as a reject, which is a release here. The
+ * Session-AMBR and the other IEs are not held by the model.
+ */
+static void engine_qos_on_accept(struct ue_context *ctx, struct ue_sm_ctx *sm,
+                                 const struct ue_nas_event *ev)
+{
+    int k = sm == &ctx->sm_ims ? UE_QOS_CTX_IMS : UE_QOS_CTX_HOST;
+    struct ue_qos_result res;
+
+    if (ctx->qos[k].n_rules || ctx->qos[k].n_flows || ctx->qos[k].pf_used)
+        ctx->qos_gen++;
+    memset(&ctx->qos[k], 0, sizeof(ctx->qos[k]));
+    ctx->qos[k].unstructured = ev->pdu_session_type == 4;
+    ctx->qos_repair[k].pending = false;
+    if (!ev->has_qos_rules && !ev->has_qos_flows)
+        return;
+    engine_qos_judge(ctx, k, ev, &res);
+    switch (res.outcome) {
+    case UE_QOS_OK:
+    case UE_QOS_MODIFY_REQ:
+        engine_qos_commit(ctx, k, &res);
+        break;
+    case UE_QOS_RELEASE_REQ:
+        if (res.complete)
+            engine_qos_commit(ctx, k, &res);
+        engine_qos_release(sm, &res);
+        break;
+    case UE_QOS_REJECT:
+    default:
+        engine_qos_release(sm, &res);
+        break;
+    }
+}
+
+/* The answer to a PDU SESSION MODIFICATION COMMAND (§6.3.2.3, §6.3.2.4),
+ * remembered by PSI and PTI for the network's retransmission (§7.3.1 a). */
+static void engine_mod_answer(struct ue_context *ctx, int k, uint8_t psi,
+                              uint8_t pti, uint8_t kind, uint8_t cause)
+{
+    uint8_t buf[24];
+    int n = kind == 2 ?
+        ue_nas_encode_pdu_session_mod_command_reject(buf, sizeof(buf), psi,
+                                                     pti, cause) :
+        ue_nas_encode_pdu_session_mod_complete(buf, sizeof(buf), psi, pti);
+
+    if (n > 0)
+        engine_send_nas_uplink(ctx, buf, n, false);
+    if (pti != 0) {
+        ctx->last_mod[k].psi = psi;
+        ctx->last_mod[k].pti = pti;
+        ctx->last_mod[k].kind = kind;
+        ctx->last_mod[k].cause = cause;
+    }
+}
+
+/*
+ * A PDU SESSION MODIFICATION COMMAND (§6.3.2.2): the PSI picks the session,
+ * so a command for the IMS session never reads or writes the host's QoS
+ * model and the reverse. The QoS rules and flow descriptions are parsed and
+ * applied, sequentially, on a copy of that session's model (§6.3.2.4); what
+ * answers the command is the outcome:
+ *  - a syntax error, or an error that requires rejecting the command: a
+ *    COMMAND REJECT with its 5GSM cause; the copy is dropped and every IE of
+ *    the message is discarded, the Session-AMBR with the rest (NOTE 4);
+ *  - no error, or an error the UE repairs after the COMPLETE: the copy is
+ *    committed and the COMPLETE sent; the repair is kept in qos_repair for
+ *    the UE-requested modification of the session;
+ *  - an error for which the UE releases the session (a) 4, 5, 6 with the
+ *    default QoS rule, b) 8 on it): the UE initiates the release of the PDU
+ *    session with the 5GSM cause of the item, and the command is answered by
+ *    that PDU SESSION RELEASE REQUEST alone: no COMPLETE and no REJECT (the
+ *    SMF that receives a release request for the PDU session of the
+ *    modification it requested aborts the modification and carries on with
+ *    the release, §6.3.2.5 c). b) 7 on the default QoS rule completes the
+ *    modification first (the text has the UE release after the
+ *    modification), then releases.
+ * Only the 5GSM messages that a PSI, a PTI and the session's state allow are
+ * processed (§7.3, §6.3.2.6 a).
+ */
+static void engine_on_mod_command(struct ue_context *ctx,
+                                  const struct ue_nas_event *ev)
+{
+    struct ue_sm_ctx *sm;
+    struct ue_qos_result res;
+    int k;
+
+    LOG_INF(SM, "PDU Session Modification Command received psi=%u pti=%u",
+            (unsigned)ev->psi, (unsigned)ev->pti);
+    if (ev->psi < 1 || ev->psi > 15 || ev->pti == 255) {    /* §7.3.2 a, §7.3.1 f */
+        LOG_DBG(SM, "Modification Command with PSI %u PTI %u ignored",
+                (unsigned)ev->psi, (unsigned)ev->pti);
+        return;
+    }
+    sm = engine_sm_by_psi(ctx, ev->psi);
+    if (!sm) {                                    /* §6.3.2.6 a, §7.3.2 b */
+        uint8_t sbuf[16];
+        int slen = ue_nas_encode_sm_status(
+            sbuf, sizeof(sbuf), ev->psi, ev->pti,
+            NAS_5GSM_CAUSE_INVALID_PDU_SESSION_IDENTITY);
+
+        LOG_WRN(SM, "Modification Command for psi=%u, no such session: 5GSM "
+                "STATUS #43", (unsigned)ev->psi);
+        if (slen > 0)
+            engine_send_nas_uplink(ctx, sbuf, slen, false);
+        return;
+    }
+    k = sm == &ctx->sm_ims ? UE_QOS_CTX_IMS : UE_QOS_CTX_HOST;
+    if (sm->state != UE_SM_ACTIVE) {
+        /* Being established or released: no modification is defined in
+         * those states (§7.4, last paragraph). */
+        uint8_t sbuf[16];
+        int slen = ue_nas_encode_sm_status(sbuf, sizeof(sbuf), ev->psi,
+                                           ev->pti,
+                                           NAS_5GSM_CAUSE_MSG_INCOMPAT_STATE);
+
+        LOG_WRN(SM, "Modification Command for psi=%u in a state that has no "
+                "modification: 5GSM STATUS #98", (unsigned)ev->psi);
+        if (slen > 0)
+            engine_send_nas_uplink(ctx, sbuf, slen, false);
+        return;
+    }
+    /*
+     * An assigned PTI is the one of a UE-requested modification in progress
+     * (held in the context's pti while ACTIVE: the seam of that procedure,
+     * which also stops T3581 here, §6.3.2.4). Any other assigned PTI is a
+     * network retransmission of a command already answered (§7.3.1 a 1, 2),
+     * answered the same way, or a PTI mismatch (§7.3.1 a 3).
+     */
+    if (ev->pti != 0 && !(sm->pti != 0 && sm->pti == ev->pti)) {
+        if (ctx->last_mod[k].kind && ctx->last_mod[k].psi == ev->psi &&
+            ctx->last_mod[k].pti == ev->pti) {
+            LOG_WRN(SM, "Modification Command psi=%u pti=%u: retransmission "
+                    "of one answered: answered again", (unsigned)ev->psi,
+                    (unsigned)ev->pti);
+            engine_mod_answer(ctx, k, ev->psi, ev->pti,
+                              ctx->last_mod[k].kind, ctx->last_mod[k].cause);
+        } else {
+            uint8_t sbuf[16];
+            int slen = ue_nas_encode_sm_status(
+                sbuf, sizeof(sbuf), ev->psi, ev->pti,
+                NAS_5GSM_CAUSE_PTI_MISMATCH);
+
+            LOG_WRN(SM, "Modification Command psi=%u pti=%u: PTI in no use, "
+                    "5GSM STATUS #47", (unsigned)ev->psi, (unsigned)ev->pti);
+            if (slen > 0)
+                engine_send_nas_uplink(ctx, sbuf, slen, false);
+        }
+        return;
+    }
+
+    engine_qos_judge(ctx, k, ev, &res);
+    switch (res.outcome) {
+    case UE_QOS_REJECT:
+        LOG_WRN(SM, "Modification Command psi=%u rejected: QoS item 0x%02x, "
+                "5GSM cause #%u; its IEs are discarded", (unsigned)ev->psi,
+                (unsigned)res.item, (unsigned)res.cause);
+        engine_mod_answer(ctx, k, ev->psi, ev->pti, 2, res.cause);
+        break;
+    case UE_QOS_RELEASE_REQ:
+        if (res.complete) {
+            engine_qos_commit(ctx, k, &res);
+            engine_mod_answer(ctx, k, ev->psi, ev->pti, 1, 0);
+        }
+        engine_qos_release(sm, &res);
+        break;
+    case UE_QOS_OK:
+    case UE_QOS_MODIFY_REQ:
+    default:
+        engine_qos_commit(ctx, k, &res);
+        engine_mod_answer(ctx, k, ev->psi, ev->pti, 1, 0);
+        LOG_INF(SM, "Modification Command psi=%u applied: %u rules, %u flows",
+                (unsigned)ev->psi, (unsigned)ctx->qos[k].n_rules,
+                (unsigned)ctx->qos[k].n_flows);
+        break;
+    }
 }
 
 /*
@@ -2732,6 +3075,9 @@ static void engine_process_nas_event(struct ue_context *ctx,
             memset(&ctx->last_release[1], 0, sizeof(ctx->last_release[1]));
             ue_up_bind_session_ex(&ctx->up, event->psi, "ims", "ipv4",
                                   &ctx->ims_ip, false);
+            memset(&ctx->last_mod[UE_QOS_CTX_IMS], 0,
+                   sizeof(ctx->last_mod[UE_QOS_CTX_IMS]));
+            engine_qos_on_accept(ctx, &ctx->sm_ims, event);
             LOG_INF(SM, "IMS PDU Session active psi=%u", event->psi);
             break;
         }
@@ -2759,6 +3105,9 @@ static void engine_process_nas_event(struct ue_context *ctx,
                                ctx->sm.pdu_type,
                                &ctx->sm.ip);
         }
+        memset(&ctx->last_mod[UE_QOS_CTX_HOST], 0,
+               sizeof(ctx->last_mod[UE_QOS_CTX_HOST]));
+        engine_qos_on_accept(ctx, &ctx->sm, event);
         break;
 
     case UE_NAS_EVENT_PDU_SESSION_EST_REJECT: {
@@ -2794,6 +3143,10 @@ static void engine_process_nas_event(struct ue_context *ctx,
                                     engine_est_blocked(ctx, &ctx->sm, now_ms));
         break;
     }
+
+    case UE_NAS_EVENT_PDU_SESSION_MOD_COMMAND:
+        engine_on_mod_command(ctx, event);
+        break;
 
     case UE_NAS_EVENT_PDU_SESSION_RELEASE_CMD: {
         /*

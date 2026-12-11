@@ -74,6 +74,38 @@ struct ue_context {
      * published. */
     struct ue_qos_model qos[UE_QOS_CTX_COUNT];
     uint32_t qos_gen;
+    /*
+     * What the QoS operations of one message are parsed into and applied on:
+     * a working copy of a model and the parsed operations (16 rules of
+     * 4.4 KB: about 75 KB, never on the stack). One message is handled at a
+     * time, on the engine thread; nothing in it outlives that handling.
+     */
+    struct {
+        struct ue_qos_model work;
+        struct ue_qos_rule_op rops[UE_QOS_MAX_RULES];
+        struct ue_qos_flow_op fops[UE_QOS_MAX_FLOWS];
+    } qos_scratch;
+    /*
+     * The modification request a QoS command or an Establishment Accept
+     * leaves to send after its COMPLETE (§6.3.2.4: delete the faulty QoS
+     * rules, flow descriptions, filters), per context: the repair lists of
+     * the committed message and the session generation they were found in,
+     * so that one for a session that has ended is never sent. Nothing sends
+     * it here: the UE-requested modification procedure takes it from here.
+     * [0] host, [1] IMS; pending is false when there is none.
+     */
+    struct {
+        bool pending;
+        uint32_t session_gen;
+        struct ue_qos_result res;
+    } qos_repair[UE_QOS_CTX_COUNT];
+    /* The last PDU SESSION MODIFICATION COMMAND each context answered with an
+     * assigned PTI (§7.3.1 a): a command with the same PSI and PTI again is
+     * a network retransmission and is answered the same way. kind 0 = none,
+     * 1 = COMPLETE, 2 = COMMAND REJECT with `cause`. */
+    struct {
+        uint8_t psi, pti, kind, cause;
+    } last_mod[UE_QOS_CTX_COUNT];
     /* Forbidden tracking areas and PLMNs; in memory only. */
     struct ue_forbidden forbidden;
     /* The forbidden serving PLMN was reported (once, on the edge). */

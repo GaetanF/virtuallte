@@ -104,6 +104,7 @@ static int sm_build_release_request(const struct ue_sm_ctx *sm,
     req->attempt_id = sm->establishment_attempt_id;
     req->pdu_session_id = sm->psi;
     req->pti = sm->pti;
+    req->cause = sm->rel_req_cause;
     return 0;
 }
 
@@ -368,8 +369,15 @@ void ue_sm_request_connect(struct ue_sm_ctx *sm, const char *dnn)
     sm->retry_count = 0;
 }
 
+void ue_sm_request_release_cause(struct ue_sm_ctx *sm, uint8_t cause)
+{
+    ue_sm_request_disconnect(sm);
+    sm->rel_req_cause = cause;
+}
+
 void ue_sm_request_disconnect(struct ue_sm_ctx *sm)
 {
+    sm->rel_req_cause = 0;
     sm->disconnect_requested = true;
     sm->connect_requested = false;
     sm->last_cause = UE_SM_CAUSE_DISCONNECT_REQUESTED;

@@ -200,7 +200,7 @@ struct ue_sm_pdu_session_rel_result ue_network_sm_submit_release(
     psi = (uint8_t)req->pdu_session_id;
 
     nas_len = ue_nas_encode_pdu_session_release_request(
-        nas_buf, sizeof(nas_buf), psi, req->pti ? req->pti : 1);
+        nas_buf, sizeof(nas_buf), psi, req->pti ? req->pti : 1, req->cause);
 
     result.submitted = !sm_signalling_held() &&
                        !(nas_len > 0 && send_nas_in_rrc(nas_buf, nas_len) == -2);

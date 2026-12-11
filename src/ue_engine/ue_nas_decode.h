@@ -84,6 +84,9 @@
 #define NAS_MSG_PDU_SESSION_EST_REQUEST       0xC1
 #define NAS_MSG_PDU_SESSION_EST_ACCEPT        0xC2
 #define NAS_MSG_PDU_SESSION_EST_REJECT        0xC3
+#define NAS_MSG_PDU_SESSION_MOD_COMMAND       0xCB
+#define NAS_MSG_PDU_SESSION_MOD_COMPLETE      0xCC
+#define NAS_MSG_PDU_SESSION_MOD_COMMAND_REJECT 0xCD
 #define NAS_MSG_PDU_SESSION_RELEASE_REQUEST   0xD1
 #define NAS_MSG_PDU_SESSION_RELEASE_COMMAND   0xD3
 #define NAS_MSG_PDU_SESSION_RELEASE_COMPLETE  0xD4
@@ -93,6 +96,8 @@
 #define NAS_5GSM_CAUSE_INVALID_PDU_SESSION_IDENTITY 0x2b  /* 43 */
 #define NAS_5GSM_CAUSE_PTI_MISMATCH           0x2f  /* 47 */
 #define NAS_5GSM_CAUSE_INVALID_PTI            0x51  /* 81 */
+#define NAS_5GSM_CAUSE_SEMANTIC_ERROR_QOS     0x53  /* 83 */
+#define NAS_5GSM_CAUSE_SYNTAX_ERROR_QOS       0x54  /* 84 */
 #define NAS_5GSM_CAUSE_MSG_TYPE_NOT_IMPL      0x61  /* 97 */
 #define NAS_5GSM_CAUSE_MSG_INCOMPAT_STATE     0x62  /* 98 */
 
@@ -110,6 +115,10 @@ enum ue_nas_event_type {
     UE_NAS_EVENT_PDU_SESSION_EST_ACCEPT,
     UE_NAS_EVENT_PDU_SESSION_EST_REJECT,
     UE_NAS_EVENT_PDU_SESSION_RELEASE_CMD,
+    /* PDU SESSION MODIFICATION COMMAND (0xCB, §8.3.9): the QoS items below,
+     * raw, and has_sm_cause / sm_cause, has_session_ambr, has_dns,
+     * has_pcscf. */
+    UE_NAS_EVENT_PDU_SESSION_MOD_COMMAND,
     UE_NAS_EVENT_AUTHENTICATION_REQUEST,
     UE_NAS_EVENT_SECURITY_MODE_COMMAND,
     UE_NAS_EVENT_IDENTITY_REQUEST,
@@ -229,6 +238,32 @@ struct ue_nas_event {
      * 8.3.14.1.1) it comes with the 5GSM cause. */
     bool has_sm_backoff;
     uint64_t sm_backoff_ms;
+
+    /*
+     * The QoS items of a PDU SESSION ESTABLISHMENT ACCEPT (table 8.3.2.1.1)
+     * and of a PDU SESSION MODIFICATION COMMAND (table 8.3.9.1.1): the value
+     * of the Authorized QoS rules IE (0x7A in the Command, mandatory LV-E in
+     * the Accept; of length 0 it is read as absent) and of the Authorized QoS
+     * flow descriptions IE (0x79),
+     * raw: they point into the plain message the event was decoded from and
+     * are valid while the caller keeps it. An IE that is cut short is read
+     * as absent (§7.7.1); a repeated one is read once, the first (§7.6.3).
+     */
+    bool has_qos_rules;
+    const uint8_t *qos_rules;
+    size_t qos_rules_len;
+    bool has_qos_flows;
+    const uint8_t *qos_flows;
+    size_t qos_flows_len;
+    /* Session-AMBR (§9.11.4.14, six octets of value): 0x2A of the Command,
+     * the mandatory LV of the Accept. */
+    bool has_session_ambr;
+    uint8_t session_ambr[6];
+    /* Command: the optional 5GSM cause IE (0x59) in sm_cause. */
+    bool has_sm_cause;
+    /* Accept: the selected PDU session type (§9.11.4.11, bits 3-1 of octet
+     * 4: 1 IPv4, 2 IPv6, 3 IPv4v6, 4 Unstructured, 5 Ethernet). */
+    uint8_t pdu_session_type;
 
     /* Inner SM message from DL_NAS_TRANSPORT */
     bool has_inner_sm;

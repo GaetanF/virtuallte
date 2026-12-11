@@ -48,6 +48,10 @@ struct ue_sm_ctx {
      * It leaves once one is active (ue_sm_tick's nas_secured); the
      * procedure's timer (T3580, T3582) starts at that send, not before. */
     bool request_unsent;
+    /* The 5GSM cause of the release this context's UE asked for (0: the
+     * host's, regular deactivation); every retransmission of the request
+     * carries it. */
+    uint8_t rel_req_cause;
 };
 
 void ue_sm_init(struct ue_sm_ctx *sm, const char *default_dnn);
@@ -61,6 +65,10 @@ void ue_sm_set_profile(struct ue_sm_ctx *sm,
 void ue_sm_on_radio(struct ue_sm_ctx *sm, bool on);
 void ue_sm_request_connect(struct ue_sm_ctx *sm, const char *dnn);
 void ue_sm_request_disconnect(struct ue_sm_ctx *sm);
+/* The release of the session is requested by the UE itself for a reason of
+ * its own: the same release as a disconnect, with this 5GSM cause in the
+ * request (TS 24.501 §6.4.3.2). */
+void ue_sm_request_release_cause(struct ue_sm_ctx *sm, uint8_t cause);
 void ue_sm_on_pdu_session_established(struct ue_sm_ctx *sm);
 /* A reject of the running establishment. est_blocked: a back-off timer of
  * the network now blocks a new establishment for this context's DNN and
