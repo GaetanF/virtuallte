@@ -4450,6 +4450,196 @@ static void test_attach_during_dereg_waits_for_its_end(void)
 }
 
 /*
+ * §5.5.1.2.7 g (24501.txt:7753-7754): a DEREGISTRATION REQUEST received in
+ * 5GMM-REGISTERED-INITIATED aborts the de-registration and the initial
+ * registration progresses; nothing of the request is acted on, so no
+ * DEREGISTRATION ACCEPT is asked for (the network aborts its own procedure
+ * on receiving the REGISTRATION REQUEST, §5.5.2.3.5 d, 9690-9692). Whatever
+ * the cause, T3346 or re-registration bit it carries.
+ */
+static void test_network_dereg_during_initial_registration_is_ignored(void)
+{
+    static const struct ue_mm_nw_dereg reqs[] = {
+        { .reregistration_required = false },
+        { .reregistration_required = false, .has_cause = true, .cause = 3 },
+        { .reregistration_required = true },
+        { .reregistration_required = false, .has_cause = true, .cause = 22,
+          .has_t3346 = true, .t3346_ms = 60000 },
+    };
+    size_t i;
+
+    for (i = 0; i < sizeof(reqs) / sizeof(reqs[0]); i++) {
+        struct ue_mm_ctx mm, before;
+        unsigned act;
+
+        mm_registration_in_flight(&mm, 5000);
+        before = mm;
+        act = ue_mm_on_nw_deregistration(&mm, &reqs[i], 5000);
+        printf("  initial registration, dereg %zu: act=%#x state=%d "
+               "t3510=%d\n", i, act, (int)mm.state,
+               (int)ue_nas_timer_running(&mm.timers.t3510));
+        assert(act == UE_MM_ACT_NW_DEREG_IGNORED);
+        assert(mm.state == UE_MM_REGISTERING &&
+               mm.procedure == UE_MM_PROC_REGISTRATION);
+        assert(ue_nas_timer_running(&mm.timers.t3510));
+        assert(mm.timers.t3510.expires_ms == before.timers.t3510.expires_ms);
+        assert(mm.attempt_counter == before.attempt_counter);
+        assert(!ue_nas_timer_running(&mm.timers.t3346) &&
+               !ue_nas_timer_running(&mm.timers.t3540));
+        assert(mm.register_requested == before.register_requested);
+
+        ue_mm_on_registration_accept(&mm);
+        assert(mm.state == UE_MM_REGISTERED_HOME &&
+               mm.procedure == UE_MM_PROC_IDLE);
+        assert(!ue_nas_timer_running(&mm.timers.t3510));
+    }
+    printf("  a network de-registration during the initial registration is "
+           "ignored ok\n");
+}
+
+/*
+ * §5.5.1.3.7 g (24501.txt:9139): without one of the listed causes the
+ * update is aborted (T3510 stopped, no attempt counted: a collision is not
+ * one of the cases c, d, d1 or e) and the de-registration progresses as
+ * usual.
+ */
+static void test_network_dereg_without_cause_aborts_mobility_update(void)
+{
+    static const struct ue_mm_nw_dereg reqs[] = {
+        { .reregistration_required = false },
+        { .reregistration_required = false, .has_cause = true, .cause = 3 },
+        { .reregistration_required = false, .has_cause = true, .cause = 9 },
+        { .reregistration_required = true },
+    };
+    size_t i;
+
+    for (i = 0; i < sizeof(reqs) / sizeof(reqs[0]); i++) {
+        struct ue_mm_ctx mm;
+        unsigned act;
+
+        mm_update_sent(&mm, 5000);
+        assert(ue_nas_timer_running(&mm.timers.t3510));
+        act = ue_mm_on_nw_deregistration(&mm, &reqs[i], 6000);
+        printf("  update, dereg %zu: act=%#x state=%d proc=%d\n", i, act,
+               (int)mm.state, (int)mm.procedure);
+        assert(act & UE_MM_ACT_RELEASE_PDU_LOCAL_ALL);
+        assert(!(act & UE_MM_ACT_NW_DEREG_IGNORED));
+        assert(mm.state == UE_MM_DEREGISTERED);
+        assert(mm.procedure == UE_MM_PROC_IDLE);
+        assert(!ue_nas_timer_running(&mm.timers.t3510));
+        assert(mm.attempt_counter == 0);
+        /* A late Accept answers nothing. */
+        ue_mm_on_registration_accept(&mm);
+        assert(mm.state == UE_MM_DEREGISTERED);
+    }
+    printf("  a network de-registration without the listed causes aborts the "
+           "update ok\n");
+}
+
+/* The same for a periodic update, whose owed state is not kept: the UE is no
+ * longer registered. */
+static void test_network_dereg_aborts_periodic_update(void)
+{
+    struct ue_mm_ctx mm;
+    struct ue_mm_nw_dereg d = { .reregistration_required = false };
+
+    mm_registered_with(&mm, &t3512_540s);
+    ue_mm_on_idle(&mm, 0);
+    assert(ue_mm_request_periodic_update(&mm));
+    ue_mm_transition_to_registering(&mm);
+    ue_mm_on_registration_sent(&mm, 1000);
+    assert(ue_nas_timer_running(&mm.timers.t3510));
+    (void)ue_mm_on_nw_deregistration(&mm, &d, 2000);
+    assert(mm.state == UE_MM_DEREGISTERED && !mm.t3512_pending &&
+           !ue_nas_timer_running(&mm.timers.t3512) &&
+           !ue_nas_timer_running(&mm.timers.t3510));
+    printf("  a network de-registration aborts a periodic update ok\n");
+}
+
+/*
+ * §5.5.1.3.7 g (24501.txt:9140): with #11, #12, #13, #15, #36, #62, #74,
+ * #75 or #78 the update progresses and the de-registration is aborted.
+ */
+static void test_network_dereg_with_cause_11_keeps_mobility_update(void)
+{
+    static const uint8_t causes[] = { 11, 12, 13, 15, 36, 62, 74, 75, 78 };
+    size_t i;
+
+    for (i = 0; i < sizeof(causes); i++) {
+        struct ue_mm_ctx mm;
+        struct ue_mm_nw_dereg d = { .has_cause = true, .cause = causes[i] };
+        unsigned act;
+
+        mm_update_sent(&mm, 5000);
+        act = ue_mm_on_nw_deregistration(&mm, &d, 6000);
+        printf("  update, dereg #%u: act=%#x state=%d proc=%d\n",
+               (unsigned)causes[i], act, (int)mm.state, (int)mm.procedure);
+        assert(act == UE_MM_ACT_NW_DEREG_IGNORED);
+        assert(mm.state == UE_MM_REGISTERED_HOME &&
+               mm.procedure == UE_MM_PROC_REGISTRATION);
+        assert(ue_nas_timer_running(&mm.timers.t3510));
+        assert(mm.attempt_counter == 0);
+        assert(mm.last_cause != UE_MM_CAUSE_NW_DEREGISTERED);
+
+        ue_mm_on_registration_accept(&mm);
+        assert(mm.state == UE_MM_REGISTERED_HOME &&
+               mm.procedure == UE_MM_PROC_IDLE);
+        assert(!ue_nas_timer_running(&mm.timers.t3510));
+    }
+    /* The cause IE of a "re-registration required" request decides the
+     * collision too: the rule names the cause the message carries. */
+    {
+        struct ue_mm_ctx mm;
+        struct ue_mm_nw_dereg d = { .reregistration_required = true,
+                                    .has_cause = true, .cause = 11 };
+
+        mm_update_sent(&mm, 5000);
+        assert(ue_mm_on_nw_deregistration(&mm, &d, 6000) ==
+               UE_MM_ACT_NW_DEREG_IGNORED);
+        assert(mm.state == UE_MM_REGISTERED_HOME);
+    }
+    /* Outside the list, a neighbour value does not keep the update. */
+    {
+        static const uint8_t others[] = { 10, 14, 35, 61, 63, 73, 76, 77, 79 };
+
+        for (i = 0; i < sizeof(others); i++) {
+            struct ue_mm_ctx mm;
+            struct ue_mm_nw_dereg d = { .has_cause = true,
+                                        .cause = others[i] };
+
+            mm_update_sent(&mm, 5000);
+            assert(ue_mm_on_nw_deregistration(&mm, &d, 6000) !=
+                   UE_MM_ACT_NW_DEREG_IGNORED);
+            assert(mm.state == UE_MM_DEREGISTERED);
+        }
+    }
+    printf("  a network de-registration with a listed cause keeps the "
+           "update ok\n");
+}
+
+/*
+ * An ignored request leaves a pending de-registration for the host, a held
+ * T3540 and the owed flags as they were.
+ */
+static void test_network_dereg_ignored_leaves_pending_state(void)
+{
+    struct ue_mm_ctx mm, before;
+    struct ue_mm_nw_dereg d = { .has_cause = true, .cause = 11 };
+
+    mm_update_sent(&mm, 5000);
+    mm.dereg_after_update = true;
+    before = mm;
+    assert(ue_mm_on_nw_deregistration(&mm, &d, 6000) ==
+           UE_MM_ACT_NW_DEREG_IGNORED);
+    assert(mm.dereg_after_update == before.dereg_after_update);
+    assert(mm.t3512_pending == before.t3512_pending);
+    assert(mm.update_after_local_release_owed ==
+           before.update_after_local_release_owed);
+    assert(mm.registration_attempt_id == before.registration_attempt_id);
+    printf("  an ignored network de-registration changes nothing ok\n");
+}
+
+/*
  * §5.5.2.2.6 d (24501.txt:9399-9402): a network DEREGISTRATION REQUEST
  * during the procedure is treated as in §5.5.2.3.2; with "re-registration
  * required" the UE "need not initiate the registration procedure for
@@ -5772,6 +5962,11 @@ int main(void)
     test_dereg_no_registration_until_attach();
     test_attach_during_dereg_waits_for_its_end();
     test_nw_dereg_during_ue_dereg();
+    test_network_dereg_during_initial_registration_is_ignored();
+    test_network_dereg_without_cause_aborts_mobility_update();
+    test_network_dereg_aborts_periodic_update();
+    test_network_dereg_with_cause_11_keeps_mobility_update();
+    test_network_dereg_ignored_leaves_pending_state();
     test_dereg_request_outside_registered();
     test_sr_t3517_15000();
     test_sr_expiry_counts_and_aborts();

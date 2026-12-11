@@ -2018,6 +2018,39 @@ static void mm_nw_dereg_enter(struct ue_mm_ctx *mm, bool keep_request)
     mm->last_reject_cause_code = UE_MM_REG_REJECT_NONE;
 }
 
+/*
+ * A network Deregistration Request for 3GPP access that finds a
+ * registration running (the caller has left out one for non-3GPP access
+ * only, where both procedures progress: NOTE 2 of §5.5.1.2.7 g and
+ * §5.5.1.3.7 g):
+ * - 5GMM-REGISTERED-INITIATED, initial registration (§5.5.1.2.7 g,
+ *   24501.txt:7753): the de-registration is aborted, the registration
+ *   progresses;
+ * - mobility or periodic update (§5.5.1.3.7 g, 9139-9140): with 5GMM cause
+ *   #11, #12, #13, #15, #36, #62, #74, #75 or #78 the update progresses and
+ *   the de-registration is aborted; otherwise the update is aborted (it is
+ *   not one of the failure cases that count an attempt) and the
+ *   de-registration progresses as usual.
+ * The cause IE decides whatever the re-registration bit says.
+ */
+static bool mm_nw_dereg_aborted_by_registration(const struct ue_mm_ctx *mm,
+                                                const struct ue_mm_nw_dereg *d)
+{
+    if (!ue_mm_registration_active(mm))
+        return false;
+    if (mm->state == UE_MM_REGISTERING)
+        return true;
+    if (!d->has_cause)
+        return false;
+    switch (d->cause) {
+    case 11: case 12: case 13: case 15: case 36:
+    case 62: case 74: case 75: case 78:
+        return true;
+    default:
+        return false;
+    }
+}
+
 unsigned ue_mm_on_nw_deregistration(struct ue_mm_ctx *mm,
                                     const struct ue_mm_nw_dereg *d,
                                     uint64_t now_ms)
@@ -2028,6 +2061,14 @@ unsigned ue_mm_on_nw_deregistration(struct ue_mm_ctx *mm,
 
     if (!mm || !d)
         return UE_MM_ACT_NONE;
+
+    if (mm_nw_dereg_aborted_by_registration(mm, d)) {
+        LOG_INF(MM, "network Deregistration Request%s crossing a "
+                "registration: the registration progresses, the "
+                "request is not acted on",
+                d->has_cause ? " with a 5GMM cause" : "");
+        return UE_MM_ACT_NW_DEREG_IGNORED;
+    }
 
     if (d->reregistration_required) {
         /* 24501.txt:9486: T3346 stops, DEREGISTERED, and after the release

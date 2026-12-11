@@ -81,6 +81,10 @@ enum ue_mm_action {
     /* The DEREGISTRATION REQUEST is to leave: on the N1 connection when
      * there is one, else as the initial NAS message of a new one. */
     UE_MM_ACT_SEND_DEREGISTRATION = 1u << 6,
+    /* A network Deregistration Request crossed a registration that
+     * progresses (§5.5.1.2.7 g, §5.5.1.3.7 g): the request is not acted on,
+     * and nothing is answered. Returned alone by ue_mm_on_nw_deregistration. */
+    UE_MM_ACT_NW_DEREG_IGNORED = 1u << 7,
 };
 
 /* The procedure a 5GMM cause rejected: the initial registration

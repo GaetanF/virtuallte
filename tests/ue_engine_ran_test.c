@@ -5049,6 +5049,82 @@ static void test_nw_dereg_reregistration_t3540_expiry(void)
            "initial registration ok\n");
 }
 
+/*
+ * A network Deregistration Request (table 8.2.14.1.1; De-registration type
+ * §9.11.3.20, access type bits 2-1: 01 3GPP, 10 non-3GPP, 11 both) on a UE
+ * whose initial registration waits for its Accept, security established.
+ * §5.5.1.2.7 g (24501.txt:7753-7754): the de-registration is aborted and the
+ * registration progresses, so no DEREGISTRATION ACCEPT leaves, the state
+ * stays REGISTERED-INITIATED, T3510 keeps running and the Accept completes
+ * the registration (Registration Complete, 7e 00 43). With access type 10 the
+ * UE is not registered there: both procedures progress (NOTE 2), the
+ * request being answered by an Accept as before (§5.5.2.3.2).
+ */
+static void dereg_crossing_initial_registration(uint8_t access, bool accept_sent)
+{
+    static const uint8_t accept[] = {
+        0x7e, 0x00, 0x42, 0x01, 0x01, 0x77, 0x00, 0x0b, 0xf2,
+        0x02, 0xf8, 0x10, 0x01, 0x00, 0x40, 0x00, 0x00, 0x00, 0x01
+    };
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint8_t dl[16], plain[64];
+    uint64_t t3510;
+    int before, n, dn;
+
+    rig_init(&r, "208010123456789");
+    assert(rig_establish_security(&r, &s, UE_NIA2, UE_NEA2));
+    assert(r.e.ctx.mm.state == UE_MM_REGISTERING);
+    assert(ue_nas_timer_running(&r.e.ctx.mm.timers.t3510));
+    t3510 = r.e.ctx.mm.timers.t3510.expires_ms;
+
+    dn = nb_deregistration_request_nw(dl, sizeof(dl), false, -1);
+    assert(dn > 0);
+    dl[3] = (uint8_t)((dl[3] & ~0x03) | access);
+    before = r.ul_nas;
+    send_protected_settle(&r, &s, dl, (size_t)dn);
+    if (accept_sent) {
+        assert(rig_wait_ul(&r, before, 3000));
+        n = rig_unprotect_ul(&r, &s, plain, sizeof(plain));
+        assert(n == 3 && ul_is(plain, n, 0x48));
+    } else {
+        assert(r.ul_nas == before);
+    }
+    printf("  access %u: accept=%d state=%d t3510=%d\n", (unsigned)access,
+           (int)accept_sent, (int)r.e.ctx.mm.state,
+           (int)ue_nas_timer_running(&r.e.ctx.mm.timers.t3510));
+    assert(r.e.ctx.mm.state == UE_MM_REGISTERING);
+    assert(ue_nas_timer_running(&r.e.ctx.mm.timers.t3510));
+    assert(r.e.ctx.mm.timers.t3510.expires_ms == t3510);
+
+    r.e.ctx.data_wanted = false;
+    before = r.ul_nas;
+    rig_send_protected_dl(&r, &s, NAS_RIG_SHT_INT_CIPH, accept,
+                          sizeof(accept));
+    assert(rig_wait_ul(&r, before, 3000));
+    n = rig_unprotect_ul(&r, &s, plain, sizeof(plain));
+    assert(n == 3 && ul_is(plain, n, 0x43));
+    assert(rig_pump(&r, 1000, rig_registered));
+    assert(r.e.ctx.mm.state == UE_MM_REGISTERED_HOME);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+}
+
+static void test_network_dereg_during_initial_registration_is_ignored(void)
+{
+    dereg_crossing_initial_registration(1, false);
+    printf("  network de-registration during the initial registration: no "
+           "Accept, the registration completes ok\n");
+}
+
+static void test_network_dereg_non3gpp_only_during_registration(void)
+{
+    dereg_crossing_initial_registration(2, true);
+    printf("  network de-registration for non-3GPP access during the "
+           "registration: both progress ok\n");
+}
+
 static int setups_at_start;
 
 static bool new_setup(struct engine_rig *r)
@@ -14264,6 +14340,8 @@ int main(void)
     test_nw_dereg_cause22_t3540_releases_n1();
     test_nw_dereg_not_required_cause3();
     test_nw_dereg_plain_discarded();
+    test_network_dereg_during_initial_registration_is_ignored();
+    test_network_dereg_non3gpp_only_during_registration();
     test_auth_reject_during_aka();
     test_auth_reject_invalidates_usim();
     test_auth_reject_plain_discarded();

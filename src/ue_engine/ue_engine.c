@@ -2582,6 +2582,12 @@ static void engine_process_nas_event(struct ue_context *ctx,
          * 3GPP access only; it answers and keeps its state. */
         if (event->dereg_access != 2) {
             actions = ue_mm_on_nw_deregistration(&ctx->mm, &d, now_ms);
+            if (actions & UE_MM_ACT_NW_DEREG_IGNORED) {
+                /* A registration that progresses aborts the
+                 * de-registration (§5.5.1.2.7 g, §5.5.1.3.7 g): no
+                 * Accept, nothing of the request is applied. */
+                break;
+            }
             ctx->waiting_core_response = false;
             if (d.reregistration_required)
                 ue_bo_on_nw_dereg_rereg(ctx);
