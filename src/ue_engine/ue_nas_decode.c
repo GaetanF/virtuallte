@@ -39,13 +39,19 @@ static uint32_t gprs_timer3_seconds(uint8_t v)
     }
 }
 
+uint64_t ue_nas_gprs_timer3_ms64(uint8_t v)
+{
+    if (((v >> 5) & 0x07) == 7)
+        return UINT64_MAX;
+    return (uint64_t)gprs_timer3_seconds(v) * 1000u;
+}
+
 uint32_t ue_nas_gprs_timer3_ms(uint8_t v)
 {
-    uint64_t ms;
+    uint64_t ms = ue_nas_gprs_timer3_ms64(v);
 
-    if (((v >> 5) & 0x07) == 7)
+    if (ms == UINT64_MAX)
         return UINT32_MAX;
-    ms = (uint64_t)gprs_timer3_seconds(v) * 1000u;
     return ms >= UINT32_MAX ? UINT32_MAX - 1 : (uint32_t)ms;
 }
 
@@ -853,7 +859,7 @@ static int decode_mm_message(const uint8_t *pdu, size_t len,
                         if (iei == 0x37 && pdu[pos + 1] == 1) {
                             event->has_sm_backoff = true;
                             event->sm_backoff_ms =
-                                ue_nas_gprs_timer3_ms(pdu[pos + 2]);
+                                ue_nas_gprs_timer3_ms64(pdu[pos + 2]);
                         }
                         pos += 2u + pdu[pos + 1];
                     } else {
@@ -967,7 +973,7 @@ static void decode_sm_backoff_ie(const uint8_t *pdu, size_t len,
             return;
         if (iei == 0x37 && ie_len == 1) {
             event->has_sm_backoff = true;
-            event->sm_backoff_ms = ue_nas_gprs_timer3_ms(pdu[pos + hdr]);
+            event->sm_backoff_ms = ue_nas_gprs_timer3_ms64(pdu[pos + hdr]);
         }
         pos += hdr + ie_len;
     }

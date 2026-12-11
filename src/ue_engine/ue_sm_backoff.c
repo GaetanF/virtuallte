@@ -64,9 +64,38 @@ static int bo_find(const struct ue_sm_backoffs *b, enum ue_bo_scope s,
     return -1;
 }
 
+/* Drops the entries expired at now_ms, whatever their origin. */
+static bool bo_purge_expired(struct ue_sm_backoffs *b, uint64_t now_ms)
+{
+    bool dropped = false;
+
+    for (unsigned i = 0; i < UE_BO_ENTRIES && b->e[i].used;) {
+        if (b->e[i].until_ms != UE_BO_FOREVER && b->e[i].until_ms <= now_ms) {
+            bo_remove(b, i);
+            dropped = true;
+        } else {
+            i++;
+        }
+    }
+    return dropped;
+}
+
+/* The network entry a full table gives up for a new network timer: the one
+ * that ends soonest (it has the least left to honour); one that never ends
+ * only when all of them never end, the oldest of those. */
+static unsigned bo_network_victim(const struct ue_sm_backoffs *b)
+{
+    unsigned victim = 0;
+
+    for (unsigned i = 1; i < UE_BO_ENTRIES; i++)
+        if (b->e[i].until_ms < b->e[victim].until_ms)
+            victim = i;
+    return victim;
+}
+
 void ue_bo_add(struct ue_sm_backoffs *b, enum ue_bo_scope s,
                const struct ue_bo_key *k, uint8_t cause, uint64_t until_ms,
-               bool network)
+               bool network, uint64_t now_ms)
 {
     struct ue_bo_entry *e;
     int at;
@@ -77,6 +106,10 @@ void ue_bo_add(struct ue_sm_backoffs *b, enum ue_bo_scope s,
     at = bo_find(b, s, k, network);
     if (at >= 0)
         bo_remove(b, (unsigned)at);
+    /* An entry that ran out holds no slot (the tick that drops it may not
+     * have come yet). */
+    if (bo_purge_expired(b, now_ms))
+        b->gen++;
     n = bo_count(b);
     if (n == UE_BO_ENTRIES) {
         unsigned victim = 0;
@@ -84,14 +117,27 @@ void ue_bo_add(struct ue_sm_backoffs *b, enum ue_bo_scope s,
         while (victim < UE_BO_ENTRIES && b->e[victim].network)
             victim++;
         if (victim == UE_BO_ENTRIES) {
+            /* Only the network's timers fill the table. The text has no
+             * limit on their number; the UE's own back-off gives way, and a
+             * new network timer takes the place of the one that ends
+             * soonest. */
+            if (!network) {
+                if (!b->full_warned) {
+                    b->full_warned = true;
+                    LOG_WRN(SM, "back-off table full of network entries: a "
+                            "UE back-off (cause #%u) is not kept",
+                            (unsigned)cause);
+                }
+                return;
+            }
+            victim = bo_network_victim(b);
             if (!b->full_warned) {
                 b->full_warned = true;
-                LOG_WRN(SM, "back-off table full of network entries: a new "
-                        "one (cause #%u) is not kept", (unsigned)cause);
+                LOG_WRN(SM, "back-off table full of network entries: the "
+                        "one ending first (cause #%u) is dropped for the "
+                        "new one", (unsigned)b->e[victim].cause);
             }
-            return;
-        }
-        if (!b->full_warned) {
+        } else if (!b->full_warned) {
             b->full_warned = true;
             LOG_WRN(SM, "back-off table full: the oldest entry of the UE's "
                     "own is dropped");
@@ -112,7 +158,7 @@ void ue_bo_add(struct ue_sm_backoffs *b, enum ue_bo_scope s,
 
 void ue_bo_apply_nw_timer(struct ue_sm_backoffs *b, enum ue_bo_scope s,
                           const struct ue_bo_key *k, uint8_t cause,
-                          uint32_t value_ms, uint64_t now_ms)
+                          uint64_t value_ms, uint64_t now_ms)
 {
     int at;
 
@@ -127,8 +173,8 @@ void ue_bo_apply_nw_timer(struct ue_sm_backoffs *b, enum ue_bo_scope s,
         return;
     }
     ue_bo_add(b, s, k, cause,
-              value_ms == UINT32_MAX ? UE_BO_FOREVER : now_ms + value_ms,
-              true);
+              value_ms == UINT64_MAX ? UE_BO_FOREVER : now_ms + value_ms,
+              true, now_ms);
 }
 
 bool ue_bo_blocks(const struct ue_sm_backoffs *b, const struct ue_bo_key *k,

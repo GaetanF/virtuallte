@@ -27,6 +27,15 @@
 static const uint8_t PLMN_A[3] = { 0x02, 0xF8, 0x10 };   /* 208/01 */
 static const uint8_t PLMN_B[3] = { 0x13, 0x00, 0x62 };
 
+static unsigned bo_count_used(const struct ue_sm_backoffs *b)
+{
+    unsigned n = 0;
+
+    for (unsigned i = 0; i < UE_BO_ENTRIES; i++)
+        n += b->e[i].used;
+    return n;
+}
+
 static struct ue_bo_key key(const char *dnn, uint8_t sst, const uint8_t *plmn)
 {
     struct ue_bo_key k;
@@ -123,13 +132,29 @@ static void test_ie_zero_no_block(void)
     printf("  a back-off value of zero blocks nothing, and stops the running timer ok\n");
 }
 
+/* A value past 32 bits of milliseconds (4 x 320 h = 4608000000 ms) is kept
+ * whole: the block lasts to its end, not to about 49.7 days. */
+static void test_long_value_is_not_cut(void)
+{
+    struct ue_sm_backoffs b;
+    struct ue_bo_key k = key("internet", 1, PLMN_A);
+
+    memset(&b, 0, sizeof(b));
+    ue_bo_apply_nw_timer(&b, UE_BO_DNN, &k, 26, 4608000000ull, 1000);
+    assert(b.e[0].until_ms == 4608001000ull);
+    assert(ue_bo_blocks(&b, &k, 4294967295ull + 1000, NULL));
+    assert(!ue_bo_blocks(&b, &k, 4608001000ull, NULL));
+    assert(ue_bo_next_deadline(&b) == 4608001000ull);
+    printf("  a back-off value past 32 bits of milliseconds is kept whole ok\n");
+}
+
 static void test_ie_deactivated_until_switch_off(void)
 {
     struct ue_sm_backoffs b;
     struct ue_bo_key k = key("internet", 1, PLMN_A);
 
     memset(&b, 0, sizeof(b));
-    ue_bo_apply_nw_timer(&b, UE_BO_DNN, &k, 26, UINT32_MAX, 1000);
+    ue_bo_apply_nw_timer(&b, UE_BO_DNN, &k, 26, UINT64_MAX, 1000);
     assert(b.e[0].until_ms == UINT64_MAX);
     assert(ue_bo_blocks(&b, &k, 1000, NULL));
     assert(ue_bo_blocks(&b, &k, UINT64_MAX - 1, NULL));
@@ -154,7 +179,7 @@ static void test_t3396_stopped_by_nw_message(void)
     ue_bo_apply_nw_timer(&b, UE_BO_SNSSAI_DNN, &k, 67, 60000, 0);
     ue_bo_apply_nw_timer(&b, UE_BO_SNSSAI, &k, 69, 60000, 0);
     /* The UE's own back-off for the DNN is no timer of the network. */
-    ue_bo_add(&b, UE_BO_DNN, &k, 26, 90000, false);
+    ue_bo_add(&b, UE_BO_DNN, &k, 26, 90000, false, 0);
     ue_bo_on_nw_5gsm_message(&b, &k);
     /* T3396 of that DNN, T3584 of that [S-NSSAI, DNN] and T3585 of that
      * S-NSSAI stop (24501.txt:6551-6554); the other DNN's T3396 runs. */
@@ -207,12 +232,12 @@ static void test_nw_dereg_rereg_stops_backoffs(void)
     ue_bo_apply_nw_timer(&b, UE_BO_DNN, &k, 26, 600000, 0);
     ue_bo_apply_nw_timer(&b, UE_BO_SNSSAI_DNN, &k, 67, 600000, 0);
     ue_bo_apply_nw_timer(&b, UE_BO_SNSSAI, &k, 69, 600000, 0);
-    ue_bo_add(&b, UE_BO_PLMN_DNN, &d27, 27, 600000, true);
-    ue_bo_add(&b, UE_BO_PLMN_DNN_SNSSAI, &oth, 31, 600000, true);
+    ue_bo_add(&b, UE_BO_PLMN_DNN, &d27, 27, 600000, true, 0);
+    ue_bo_add(&b, UE_BO_PLMN_DNN_SNSSAI, &oth, 31, 600000, true, 0);
     /* #28 blocks a PDU session type: no timer, it stays; so does the UE's
      * own back-off. */
-    ue_bo_add(&b, UE_BO_PDU_TYPE, &pdut, 28, UINT64_MAX, true);
-    ue_bo_add(&b, UE_BO_DNN, &k, 26, 600000, false);
+    ue_bo_add(&b, UE_BO_PDU_TYPE, &pdut, 28, UINT64_MAX, true, 0);
+    ue_bo_add(&b, UE_BO_DNN, &k, 26, 600000, false, 0);
     gen = b.gen;
     ue_bo_on_nw_dereg_rereg(&b);
     assert(b.gen == gen + 1);
@@ -236,8 +261,8 @@ static void test_radio_cycle_keeps_network_timers(void)
 
     memset(&b, 0, sizeof(b));
     ue_bo_apply_nw_timer(&b, UE_BO_DNN, &k, 26, 60000, 0);
-    ue_bo_apply_nw_timer(&b, UE_BO_SNSSAI, &ims, 69, UINT32_MAX, 0);
-    ue_bo_add(&b, UE_BO_DNN, &ims, 26, 90000, false);
+    ue_bo_apply_nw_timer(&b, UE_BO_SNSSAI, &ims, 69, UINT64_MAX, 0);
+    ue_bo_add(&b, UE_BO_DNN, &ims, 26, 90000, false, 0);
     gen = b.gen;
     /* The radio off and on: the network's timers run on, by the clock; the
      * UE's own is dropped (24501.txt:12309: kept running when the UE
@@ -290,15 +315,15 @@ static void test_replace_and_full_table(void)
     ue_bo_apply_nw_timer(&b, UE_BO_DNN, &k, 26, 10000, 0);
     assert(b.e[0].used && !b.e[1].used && b.e[0].until_ms == 10000);
 
-    /* Eight entries: the oldest of the UE's own goes, never a network one. */
+    /* A full table: the oldest of the UE's own goes, never a network one. */
     memset(&b, 0, sizeof(b));
-    for (int i = 0; i < 8; i++) {
+    for (int i = 0; i < UE_BO_ENTRIES; i++) {
         struct ue_bo_key ki;
 
         snprintf(name, sizeof(name), "d%d", i);
         ki = key(name, 1, PLMN_A);
         ue_bo_add(&b, UE_BO_DNN, &ki, 26, 100000 + (uint64_t)i,
-                  i == 0 || i == 3);       /* d0 and d3 are the network's */
+                  i == 0 || i == 3, 0);       /* d0 and d3 are the network's */
     }
     assert(!b.full_warned);
     {
@@ -307,7 +332,7 @@ static void test_replace_and_full_table(void)
         struct ue_bo_key d0 = key("d0", 1, PLMN_A);
         struct ue_bo_key d3 = key("d3", 1, PLMN_A);
 
-        ue_bo_add(&b, UE_BO_DNN, &extra, 26, 200000, false);
+        ue_bo_add(&b, UE_BO_DNN, &extra, 26, 200000, false, 0);
         assert(b.full_warned);
         assert(!ue_bo_blocks(&b, &d1, 0, NULL));       /* the oldest of its own */
         assert(ue_bo_blocks(&b, &d0, 0, NULL));        /* the network's stay */
@@ -315,27 +340,58 @@ static void test_replace_and_full_table(void)
         assert(ue_bo_blocks(&b, &extra, 0, NULL));
     }
 
-    /* A table of network entries only keeps them all. */
+    /* A table of network entries only: a UE back-off is not kept, a new
+     * network timer takes the place of the one that ends soonest. */
     memset(&b, 0, sizeof(b));
-    for (int i = 0; i < 8; i++) {
+    for (int i = 0; i < UE_BO_ENTRIES; i++) {
         struct ue_bo_key ki;
 
         snprintf(name, sizeof(name), "n%d", i);
         ki = key(name, 1, PLMN_A);
-        ue_bo_add(&b, UE_BO_DNN, &ki, 26, 100000, true);
+        /* n5 ends first */
+        ue_bo_add(&b, UE_BO_DNN, &ki, 26, i == 5 ? 50000 : 100000 + (uint64_t)i,
+                  true, 0);
     }
     {
         struct ue_bo_key more = key("more", 1, PLMN_A);
         struct ue_bo_key n0 = key("n0", 1, PLMN_A);
+        struct ue_bo_key n5 = key("n5", 1, PLMN_A);
         uint32_t gen = b.gen;
 
-        ue_bo_add(&b, UE_BO_DNN, &more, 26, 100000, false);
-        ue_bo_add(&b, UE_BO_DNN, &more, 26, 100000, true);
+        ue_bo_add(&b, UE_BO_DNN, &more, 26, 100000, false, 0);
         assert(b.gen == gen);
         assert(!ue_bo_blocks(&b, &more, 0, NULL));
+        ue_bo_add(&b, UE_BO_DNN, &more, 26, 100000, true, 0);
+        assert(b.gen == gen + 1);
+        assert(ue_bo_blocks(&b, &more, 0, NULL));
+        assert(!ue_bo_blocks(&b, &n5, 0, NULL));       /* the one ending first */
         assert(ue_bo_blocks(&b, &n0, 0, NULL));
     }
-    printf("  a full table drops the oldest of the UE's own, never the network's ok\n");
+
+    /* Expired entries hold no slot: a full table whose entries ran out
+     * takes the new one without dropping anything still running. */
+    memset(&b, 0, sizeof(b));
+    for (int i = 0; i < UE_BO_ENTRIES; i++) {
+        struct ue_bo_key ki;
+
+        snprintf(name, sizeof(name), "x%d", i);
+        ki = key(name, 1, PLMN_A);
+        ue_bo_add(&b, UE_BO_DNN, &ki, 26, i < 3 ? 1000 : 900000, true, 0);
+    }
+    {
+        struct ue_bo_key more = key("more", 1, PLMN_A);
+        struct ue_bo_key x3 = key("x3", 1, PLMN_A);
+        struct ue_bo_key x0 = key("x0", 1, PLMN_A);
+
+        ue_bo_add(&b, UE_BO_DNN, &more, 26, 500000, true, 2000);
+        assert(!b.full_warned);
+        assert(ue_bo_blocks(&b, &more, 2000, NULL));
+        assert(ue_bo_blocks(&b, &x3, 2000, NULL));
+        assert(!ue_bo_blocks(&b, &x0, 2000, NULL));
+        assert(bo_count_used(&b) == UE_BO_ENTRIES - 2);
+    }
+    printf("  a full table: the UE's own gives way, the expired hold no slot, the "
+           "network's soonest ending is the last resort ok\n");
 }
 
 int main(void)
@@ -345,6 +401,7 @@ int main(void)
     test_67_t3584_snssai_dnn_scope();
     test_69_t3585_snssai_scope();
     test_ie_zero_no_block();
+    test_long_value_is_not_cut();
     test_ie_deactivated_until_switch_off();
     test_t3396_stopped_by_nw_message();
     test_t3396_not_stopped_by_plmn_change();

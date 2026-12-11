@@ -49,7 +49,7 @@ struct ue_bo_key {
 
 /* The network's back-off timers are the ones the UE may not lift (the host's
  * actions never do); an implementation entry is the UE's own. */
-#define UE_BO_ENTRIES 8
+#define UE_BO_ENTRIES 12
 /* Until the UE is switched off or the USIM changes: a deactivated timer. */
 #define UE_BO_FOREVER UINT64_MAX
 
@@ -74,24 +74,27 @@ struct ue_sm_backoffs {
 
 /*
  * Adds an entry; one of the same origin (network or not), scope and key is
- * replaced. A full table drops its oldest implementation entry for the new
- * one; it never drops a network entry (the new entry is then not kept), and
- * says so once.
+ * replaced, and the entries expired at now_ms are dropped first (they hold
+ * no slot). A full table drops its oldest implementation entry for the new
+ * one. When only network entries fill it (the text sets no limit to their
+ * number: two contexts, six scopes and their profile changes can pass
+ * UE_BO_ENTRIES), a new network entry takes the place of the one that ends
+ * soonest and an implementation entry is not kept; either says so once.
  */
 void ue_bo_add(struct ue_sm_backoffs *b, enum ue_bo_scope s,
                const struct ue_bo_key *k, uint8_t cause, uint64_t until_ms,
-               bool network);
+               bool network, uint64_t now_ms);
 
 /*
  * A network Back-off timer value (GPRS timer 3, in ms, as decoded) for the
  * timer of this scope (§6.4.1.4.2, §6.4.1.4.3): zero stops the timer for the
- * key and starts none; UINT32_MAX (deactivated) blocks until switch-off; any
+ * key and starts none; UINT64_MAX (deactivated) blocks until switch-off; any
  * other value blocks for that long from now_ms. The timer for the key is
  * stopped first, as the text has it, and the new one replaces it.
  */
 void ue_bo_apply_nw_timer(struct ue_sm_backoffs *b, enum ue_bo_scope s,
                           const struct ue_bo_key *k, uint8_t cause,
-                          uint32_t value_ms, uint64_t now_ms);
+                          uint64_t value_ms, uint64_t now_ms);
 
 /* Whether an establishment for this key is blocked at now_ms; the cause of
  * the first entry that blocks it goes to cause_out when asked for. */

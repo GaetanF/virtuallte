@@ -222,13 +222,13 @@ struct ue_nas_event {
     uint8_t pcscf_ipv4[4];
 
     /* The Back-off timer value IE (IEI 37, GPRS timer 3, §9.11.2.5), in ms;
-     * UINT32_MAX = deactivated (see ue_nas_gprs_timer3_ms). Of a DL NAS
+     * UINT64_MAX = deactivated (see ue_nas_gprs_timer3_ms64). Of a DL NAS
      * TRANSPORT (table 8.2.11.1.1) it goes with a 5GMM cause (has_mm_cause)
      * for a 5GSM message not forwarded; of a PDU SESSION ESTABLISHMENT
      * REJECT (table 8.3.3.1.1) or a PDU SESSION RELEASE COMMAND (table
      * 8.3.14.1.1) it comes with the 5GSM cause. */
     bool has_sm_backoff;
-    uint32_t sm_backoff_ms;
+    uint64_t sm_backoff_ms;
 
     /* Inner SM message from DL_NAS_TRANSPORT */
     bool has_inner_sm;
@@ -318,6 +318,13 @@ uint32_t ue_nas_gprs_timer2_ms(uint8_t v);
  * deactivated; a duration beyond 32 bits saturates at UINT32_MAX - 1.
  */
 uint32_t ue_nas_gprs_timer3_ms(uint8_t v);
+
+/*
+ * The same value with no cap: a back-off of 320 hours times up to 31 does
+ * not fit 32 bits of milliseconds, and the UE shall not end it early.
+ * UINT64_MAX when deactivated.
+ */
+uint64_t ue_nas_gprs_timer3_ms64(uint8_t v);
 
 /*
  * True when the TAI (plmn[3] in the octet order of §9.11.3.9, 24-bit tac) is

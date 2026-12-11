@@ -214,6 +214,20 @@ static void test_accept_tlv_t3512_540s(void)
     assert(ue_nas_gprs_timer3_ms(0x7F) == 62000);        /* 011: 2 s */
     assert(ue_nas_gprs_timer3_ms(0x83) == 90000);        /* 100: 30 s */
     assert(ue_nas_gprs_timer3_ms(0xC1) == 1152000000u);  /* 110: 320 h */
+
+    /* Unit 110 is 320 hours = 1152000 s (table 10.5.163a). 3 x 320 h still
+     * fits 32 bits of milliseconds (3456000000 < 4294967295); 4 x 320 h =
+     * 4608000 s does not: the 64-bit reading keeps it whole, the 32-bit one
+     * (the periodic timers) saturates just under UINT32_MAX. */
+    assert(ue_nas_gprs_timer3_ms64(0xC3) == 3456000000ull);
+    assert(ue_nas_gprs_timer3_ms(0xC3) == 3456000000u);
+    assert(ue_nas_gprs_timer3_ms64(0xC4) == 4608000000ull);
+    assert(ue_nas_gprs_timer3_ms(0xC4) == UINT32_MAX - 1);
+    assert(ue_nas_gprs_timer3_ms64(0xDF) == 35712000000ull);   /* 31 x 320 h */
+    assert(ue_nas_gprs_timer3_ms(0xDF) == UINT32_MAX - 1);
+    assert(ue_nas_gprs_timer3_ms64(0xE0) == UINT64_MAX);       /* 111 */
+    assert(ue_nas_gprs_timer3_ms(0xE0) == UINT32_MAX);
+    assert(ue_nas_gprs_timer3_ms64(0xC0) == 0);                /* value 0 */
 }
 
 /* T3502 value 16, TLV, GPRS timer 2 (§9.11.2.4, TS 24.008 10.5.7.4 and
@@ -1308,7 +1322,7 @@ static void test_decode_sm_backoff_ie(void)
     assert(ue_nas_decode_event(rel, sizeof(rel), &ev) == 0);
     assert(ev.type == UE_NAS_EVENT_PDU_SESSION_RELEASE_CMD);
     assert(ev.sm_cause == 26 && ev.has_sm_backoff &&
-           ev.sm_backoff_ms == UINT32_MAX);
+           ev.sm_backoff_ms == UINT64_MAX);
 
     assert(ue_nas_decode_event(none, sizeof(none), &ev) == 0);
     assert(ev.sm_cause == 26 && !ev.has_sm_backoff);
@@ -1319,6 +1333,14 @@ static void test_decode_sm_backoff_ie(void)
     /* 0x5f: unit 010 (10 hours) is 31 x 10 h; the walk reached it. */
     assert(ue_nas_decode_event(after_eap, sizeof(after_eap), &ev) == 0);
     assert(ev.has_sm_backoff && ev.sm_backoff_ms == 31u * 36000u * 1000u);
+    /* 0xc4: unit 110 (320 hours) x 4 = 4608000 s, past 32 bits of ms. */
+    {
+        static const uint8_t long_rej[] = { 0x2e, 0x05, 0x09, 0xc3, 0x1a,
+                                            0x37, 0x01, 0xc4 };
+
+        assert(ue_nas_decode_event(long_rej, sizeof(long_rej), &ev) == 0);
+        assert(ev.has_sm_backoff && ev.sm_backoff_ms == 4608000000ull);
+    }
     printf("  the Back-off timer value IE of a reject and of a release command ok\n");
 }
 

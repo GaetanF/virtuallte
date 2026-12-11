@@ -431,8 +431,10 @@ static bool engine_signalling_pending(const struct ue_context *ctx)
          !engine_est_blocked(ctx, &ctx->sm_ims, ctx->last_tick_ms)) ||
         ctx->sm_ims.request_unsent)
         return true;
-    /* Data wanted, with no session established yet. */
-    if (ctx->data_wanted && ctx->sm.state != UE_SM_ACTIVE)
+    /* Data wanted, with no session established yet: a request a back-off
+     * holds asks for nothing. */
+    if (ctx->data_wanted && ctx->sm.state != UE_SM_ACTIVE &&
+        !engine_est_blocked(ctx, &ctx->sm, ctx->last_tick_ms))
         return true;
     /* The IMS PDU session wanted, its answer not in yet. */
     if (ctx->sm_ims.state == UE_SM_ESTABLISHING)
@@ -1238,7 +1240,7 @@ static bool engine_est_blocked(const struct ue_context *ctx,
  */
 static void engine_bo_start_nw_timer(struct ue_context *ctx,
                                      const struct ue_sm_ctx *sm,
-                                     unsigned cause, uint32_t value_ms,
+                                     unsigned cause, uint64_t value_ms,
                                      uint64_t now_ms)
 {
     enum ue_bo_scope scope;
@@ -1264,7 +1266,7 @@ static void engine_bo_start_nw_timer(struct ue_context *ctx,
                          now_ms);
     LOG_INF(SM, "network back-off for cause #%u, dnn %s: %s", cause, k.dnn,
             value_ms == 0 ? "stopped" :
-            value_ms == UINT32_MAX ? "until switch-off" : "started");
+            value_ms == UINT64_MAX ? "until switch-off" : "started");
 }
 
 /* A PDU Session Accept or Reject answers the establishment request in

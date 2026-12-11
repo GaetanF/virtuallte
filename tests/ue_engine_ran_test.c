@@ -12527,13 +12527,13 @@ static void test_nw_dereg_rereg_clears_backoffs(void)
         ue_bo_apply_nw_timer(&r.e.ctx.backoffs, UE_BO_SNSSAI, &k, 69, 600000,
                              rig_now(&r));
         ue_bo_add(&r.e.ctx.backoffs, UE_BO_PLMN_DNN, &k27, 27,
-                  rig_now(&r) + 600000, true);
+                  rig_now(&r) + 600000, true, 0);
         ue_bo_add(&r.e.ctx.backoffs, UE_BO_PLMN_DNN_SNSSAI, &k, 31,
-                  rig_now(&r) + 600000, true);
+                  rig_now(&r) + 600000, true, 0);
         k27.pdu_type = 2;       /* IPv6: not the host's (IPv4) */
         strcpy(k27.dnn, "internet");
         ue_bo_add(&r.e.ctx.backoffs, UE_BO_PDU_TYPE, &k27, 28, UINT64_MAX,
-                  true);
+                  true, 0);
         gen = r.e.ctx.backoffs.gen;
         (void)rig_settle(&r);
         r.e.ctx.sm.connect_requested = true;
@@ -12578,10 +12578,10 @@ static void test_radio_off_on_keeps_network_backoff(void)
     until = r.e.ctx.backoffs.e[0].until_ms;
     bo_key_of(&r, &r.e.ctx.sm, &k);
     strcpy(k.dnn, "other");
-    ue_bo_add(&r.e.ctx.backoffs, UE_BO_DNN, &k, 26, until + 1000, false);
+    ue_bo_add(&r.e.ctx.backoffs, UE_BO_DNN, &k, 26, until + 1000, false, 0);
     k.sst = 2;
     ue_bo_apply_nw_timer(&r.e.ctx.backoffs, UE_BO_SNSSAI, &k, 69,
-                         UINT32_MAX, rig_now(&r));
+                         UINT64_MAX, rig_now(&r));
 
     (void)ue_engine_set_radio(&r.e, false);
     assert(r.e.ctx.backoffs.e[0].used && r.e.ctx.backoffs.e[0].network &&
@@ -17274,6 +17274,97 @@ static void test_up_state_reads_do_not_race_the_resume(void)
 }
 
 
+/*
+ * The Follow-on request indicator is for signalling or data the UE still
+ * needs the N1 connection for (§5.5.1.3.2): a session request a back-off
+ * holds is not one, it will not leave before the timer ends. A mobility
+ * registration update is the carrier here.
+ */
+static void test_follow_on_ignores_a_blocked_request(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint8_t plain[256], psi, pti;
+    int before, n;
+
+    est_started(&r, &s, &psi, &pti);
+    send_est_reject(&r, &s, psi, pti, 26, GPRS3_60S);
+    assert(bo_blocked(&r, &r.e.ctx.sm));
+    r.e.ctx.data_wanted = true;
+    r.e.ctx.sm.connect_requested = false;
+    before = r.ul_nas;
+    assert(ue_engine_request_mobility_update(&r.e) == 0);
+    assert(rig_wait_ul(&r, before, 3000));
+    n = rig_unprotect_ul(&r, &s, plain, sizeof(plain));
+    assert(n > 3 && ul_is(plain, n, 0x41) && (plain[3] & 7) == 2);
+    assert((plain[3] & 8) == 0);          /* FOR clear: nothing will leave */
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+
+    printf("  a request held by a back-off sets no Follow-on request ok\n");
+}
+
+/*
+ * The 5GMM action of cause #28 in a DL NAS TRANSPORT (§5.4.5.3.3 g 2) with
+ * what else could hold the update: T3540 after an Accept and a running
+ * T3346 both stop on the network's message (§5.3.1.3 b, §5.4.5.3.3) and the
+ * update leaves; with the UE not 5GMM-REGISTERED nothing is done.
+ */
+static void test_cause28_with_t3540_t3346_and_not_registered(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint8_t plain[256];
+    int before, n;
+
+    /* T3540 running. */
+    rig_registered_in_t3540(&r, &s);
+    before = r.ul_nas;
+    send_status_returned(&r, &s, 5, 9, 43, 28);
+    assert(r.e.ctx.mm.substate == UE_MM_SUB_NON_ALLOWED_SERVICE);
+    assert(!ue_nas_timer_running(&r.e.ctx.mm.timers.t3540));
+    assert(rig_wait_ul(&r, before, 3000));
+    n = rig_unprotect_ul(&r, &s, plain, sizeof(plain));
+    assert(n > 3 && ul_is(plain, n, 0x41) && (plain[3] & 7) == 2);
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+
+    /* T3346 running: the DL NAS TRANSPORT stops it (§5.4.5.3.3), so it
+     * does not hold the update, which leaves once. */
+    rig_init(&r, "208010123456789");
+    assert(rig_register(&r, &s));
+    (void)rig_run_until(&r, 11000, 500, NULL);
+    (void)rig_settle(&r);
+    ue_nas_timer_start(&r.e.ctx.mm.timers.t3346, rig_now(&r), 20000);
+    before = r.ul_nas;
+    send_status_returned(&r, &s, 5, 9, 43, 28);
+    assert(!ue_nas_timer_running(&r.e.ctx.mm.timers.t3346));
+    assert(r.e.ctx.mm.substate == UE_MM_SUB_NON_ALLOWED_SERVICE);
+    assert(rig_wait_ul(&r, before, 3000));
+    n = rig_unprotect_ul(&r, &s, plain, sizeof(plain));
+    assert(n > 3 && ul_is(plain, n, 0x41) && (plain[3] & 7) == 2);
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+
+    /* Not 5GMM-REGISTERED: nothing is changed or sent. */
+    rig_init(&r, "208010123456789");
+    assert(rig_register(&r, &s));
+    (void)rig_run_until(&r, 11000, 500, NULL);
+    (void)rig_settle(&r);
+    r.e.ctx.mm.state = UE_MM_DEREGISTERED;
+    r.e.ctx.mm.substate = UE_MM_SUB_NORMAL_SERVICE;
+    before = r.ul_nas;
+    send_status_returned(&r, &s, 5, 9, 43, 28);
+    assert(r.e.ctx.mm.substate != UE_MM_SUB_NON_ALLOWED_SERVICE);
+    assert(r.e.ctx.mm.pending_reg_trigger != UE_MM_REG_TRIGGER_CAUSE28);
+    (void)rig_settle(&r);
+    assert(r.ul_nas == before);
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  #28 in a DL NAS TRANSPORT with T3540, with T3346, and not "
+           "registered ok\n");
+}
+
 int main(void)
 {
     printf("ue_engine_ran_test\n");
@@ -17575,6 +17666,8 @@ int main(void)
     test_returned_status_is_not_a_network_status();
     test_dlnas_cause28_any_returned_payload();
     test_status_does_not_answer_an_unsent_request();
+    test_follow_on_ignores_a_blocked_request();
+    test_cause28_with_t3540_t3346_and_not_registered();
     test_reject26_backoff_blocks_until_expiry();
     test_reject_backoff_scopes_and_values();
     test_dlnas_backoff_starts_timer();
