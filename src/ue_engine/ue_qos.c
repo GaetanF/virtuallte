@@ -1389,3 +1389,292 @@ bool ue_qos_repair_merge(struct ue_qos_result *dst,
     *dst = t;
     return true;
 }
+
+/* ---- UL user data packet matching (TS 24.501 §6.2.5.1.3) ---------------- */
+
+/* What the filters look at in one UL packet. The source is the "local" side
+ * and the destination the "remote" one (24501.txt:40158: local is the UE,
+ * remote an external network entity). */
+struct ul_pkt {
+    int ver;                      /* 4 or 6 */
+    const uint8_t *src, *dst;     /* 4 or 16 octets inside the packet */
+    bool proto_known;
+    uint8_t proto;                /* IPv4 protocol / IPv6 upper-layer next header */
+    bool ports_known;
+    uint16_t sport, dport;
+    uint8_t tos;                  /* IPv4 type of service / IPv6 traffic class */
+    uint32_t flow;                /* IPv6 flow label (20 bits) */
+};
+
+enum { IPPROTO_TCP_ = 6, IPPROTO_UDP_ = 17, IPPROTO_DCCP_ = 33,
+       IPPROTO_SCTP_ = 132, IPPROTO_UDPLITE_ = 136 };
+enum { IP6_HOPOPTS = 0, IP6_ROUTING = 43, IP6_FRAGMENT = 44, IP6_DSTOPTS = 60 };
+#define UL_V6_CHAIN_MAX 32        /* extension headers followed at most */
+
+/* Transport protocols whose first four octets are the two ports. */
+static bool proto_has_ports(uint8_t p)
+{
+    return p == IPPROTO_TCP_ || p == IPPROTO_UDP_ || p == IPPROTO_SCTP_ ||
+           p == IPPROTO_UDPLITE_ || p == IPPROTO_DCCP_;
+}
+
+static void ul_ports(struct ul_pkt *k, const uint8_t *pkt, size_t len, size_t off)
+{
+    if (proto_has_ports(k->proto) && off <= len && len - off >= 4) {
+        k->sport = rd16(pkt + off);
+        k->dport = rd16(pkt + off + 2);
+        k->ports_known = true;
+    }
+}
+
+/* False when the bytes are not an IP packet this function can read. */
+static bool ul_parse(struct ul_pkt *k, const uint8_t *pkt, size_t len)
+{
+    memset(k, 0, sizeof(*k));
+    if (!pkt || len < 1)
+        return false;
+    switch (pkt[0] >> 4) {
+    case 4: {
+        size_t ihl = (size_t)(pkt[0] & 0x0F) * 4;
+
+        if (ihl < 20 || ihl > len)
+            return false;
+        k->ver = 4;
+        k->tos = pkt[1];
+        k->proto = pkt[9];
+        k->proto_known = true;
+        k->src = pkt + 12;
+        k->dst = pkt + 16;
+        /* a non-first fragment carries no transport header */
+        if ((rd16(pkt + 6) & 0x1FFF) == 0)
+            ul_ports(k, pkt, len, ihl);
+        return true;
+    }
+    case 6: {
+        size_t off = 40;
+        uint8_t nh;
+        int guard;
+
+        if (len < 40)
+            return false;
+        k->ver = 6;
+        k->tos = (uint8_t)(((pkt[0] & 0x0F) << 4) | (pkt[1] >> 4));
+        k->flow = ((uint32_t)(pkt[1] & 0x0F) << 16) | ((uint32_t)pkt[2] << 8) | pkt[3];
+        k->src = pkt + 8;
+        k->dst = pkt + 24;
+        nh = pkt[6];
+        for (guard = 0; guard < UL_V6_CHAIN_MAX; guard++) {
+            if (nh == IP6_FRAGMENT) {
+                if (len - off < 8)
+                    return true;      /* chain cut: protocol and ports unknown */
+                nh = pkt[off];
+                if ((rd16(pkt + off + 2) >> 3) != 0) {
+                    k->proto = nh;    /* non-first fragment: no transport header */
+                    k->proto_known = true;
+                    return true;
+                }
+                off += 8;
+            } else if (nh == IP6_HOPOPTS || nh == IP6_ROUTING || nh == IP6_DSTOPTS) {
+                size_t hl;
+
+                if (len - off < 8)
+                    return true;
+                hl = ((size_t)pkt[off + 1] + 1) * 8;
+                if (len - off < hl)
+                    return true;
+                nh = pkt[off];
+                off += hl;
+            } else {
+                k->proto = nh;        /* the chain ends here */
+                k->proto_known = true;
+                ul_ports(k, pkt, len, off);
+                return true;
+            }
+        }
+        return true;                  /* a chain this long: unknown */
+    }
+    default:
+        return false;
+    }
+}
+
+/* Component types this function evaluates. */
+static bool ulc_supported(uint8_t t)
+{
+    switch (t) {
+    case UE_QOS_PFC_MATCH_ALL:
+    case UE_QOS_PFC_IPV4_REMOTE: case UE_QOS_PFC_IPV4_LOCAL:
+    case UE_QOS_PFC_IPV6_REMOTE: case UE_QOS_PFC_IPV6_LOCAL:
+    case UE_QOS_PFC_PROTO:
+    case UE_QOS_PFC_LOCAL_PORT: case UE_QOS_PFC_LOCAL_PORT_RANGE:
+    case UE_QOS_PFC_REMOTE_PORT: case UE_QOS_PFC_REMOTE_PORT_RANGE:
+    case UE_QOS_PFC_TOS: case UE_QOS_PFC_FLOW_LABEL:
+        return true;
+    default:
+        return false;
+    }
+}
+
+/* One component against the packet; v is its value (value length already
+ * checked against pfc_value_len()). */
+static bool ulc_match(uint8_t t, const uint8_t *v, const struct ul_pkt *k)
+{
+    const uint8_t *a;
+    unsigned i;
+
+    switch (t) {
+    case UE_QOS_PFC_MATCH_ALL:
+        return true;
+    case UE_QOS_PFC_IPV4_REMOTE:
+    case UE_QOS_PFC_IPV4_LOCAL:
+        if (k->ver != 4)
+            return false;
+        a = t == UE_QOS_PFC_IPV4_REMOTE ? k->dst : k->src;
+        for (i = 0; i < 4; i++)       /* v: address (4), mask (4) */
+            if ((uint8_t)((a[i] ^ v[i]) & v[4 + i]))
+                return false;
+        return true;
+    case UE_QOS_PFC_IPV6_REMOTE:
+    case UE_QOS_PFC_IPV6_LOCAL: {
+        unsigned bits = v[16];        /* v: address (16), prefix length (1) */
+
+        if (k->ver != 6 || bits > 128)
+            return false;
+        a = t == UE_QOS_PFC_IPV6_REMOTE ? k->dst : k->src;
+        if (memcmp(a, v, bits / 8) != 0)
+            return false;
+        if (bits % 8) {
+            uint8_t mask = (uint8_t)(0xFF << (8 - bits % 8));
+
+            if ((uint8_t)((a[bits / 8] ^ v[bits / 8]) & mask))
+                return false;
+        }
+        return true;
+    }
+    case UE_QOS_PFC_PROTO:
+        return k->proto_known && k->proto == v[0];
+    case UE_QOS_PFC_LOCAL_PORT:
+        return k->ports_known && k->sport == rd16(v);
+    case UE_QOS_PFC_REMOTE_PORT:
+        return k->ports_known && k->dport == rd16(v);
+    case UE_QOS_PFC_LOCAL_PORT_RANGE:
+        return k->ports_known && k->sport >= rd16(v) && k->sport <= rd16(v + 2);
+    case UE_QOS_PFC_REMOTE_PORT_RANGE:
+        return k->ports_known && k->dport >= rd16(v) && k->dport <= rd16(v + 2);
+    case UE_QOS_PFC_TOS:              /* v: type of service (1), mask (1) */
+        return (uint8_t)((k->tos ^ v[0]) & v[1]) == 0;
+    case UE_QOS_PFC_FLOW_LABEL:       /* v: 3 octets, bits 8-5 of the first spare */
+        return k->ver == 6 &&
+               k->flow == (((uint32_t)(v[0] & 0x0F) << 16) | ((uint32_t)v[1] << 8) | v[2]);
+    default:
+        return false;
+    }
+}
+
+/* Whether the filter matches. A filter that holds a component this function
+ * does not evaluate, or whose contents are not well-formed, never does;
+ * *unsupported is raised for the former. */
+static bool ulf_match(const struct ue_qos_pf *pf, const struct ul_pkt *k,
+                      unsigned *unsupported)
+{
+    const uint8_t *p = pf->raw;
+    size_t left = pf->len;
+    bool ok = true;
+
+    if (left == 0)
+        return false;
+    /* first the whole contents: an unsupported component decides alone */
+    while (left) {
+        int vl = pfc_value_len(p[0]);
+        size_t used;
+
+        if (vl < 0 || !ulc_supported(p[0])) {
+            if (unsupported)
+                (*unsupported)++;
+            return false;
+        }
+        used = 1 + (size_t)vl;
+        if (left < used)
+            return false;             /* a component cut short */
+        p += used;
+        left -= used;
+    }
+    p = pf->raw;
+    left = pf->len;
+    while (left && ok) {
+        size_t used = 1 + (size_t)pfc_value_len(p[0]);
+
+        ok = ulc_match(p[0], p + 1, k);
+        p += used;
+        left -= used;
+    }
+    return ok;
+}
+
+static bool ulr_match(const struct ue_qos_model *m, const struct ue_qos_rule *r,
+                      const struct ul_pkt *k, unsigned *unsupported)
+{
+    unsigned i, n = r->n_pf < 16 ? r->n_pf : 16;
+
+    for (i = 0; i < n; i++) {
+        uint8_t ix = r->pf_idx[i];
+        const struct ue_qos_pf *pf;
+
+        if (ix >= UE_QOS_PF_POOL || !(m->pf_used & (1u << ix)))
+            continue;
+        pf = &m->pf[ix];
+        if (pf->dir != UE_QOS_PF_UL && pf->dir != UE_QOS_PF_BIDIR)
+            continue;                 /* a downlink-only filter never matches UL */
+        if (ulf_match(pf, k, unsupported))
+            return true;
+    }
+    return false;
+}
+
+enum ue_qos_ul_result ue_qos_classify_ul_ex(const struct ue_qos_model *m,
+                                            const uint8_t *pkt, size_t len,
+                                            uint8_t *qfi_out, unsigned *n_unsupported)
+{
+    unsigned n = m->n_rules < UE_QOS_MAX_RULES ? m->n_rules : UE_QOS_MAX_RULES;
+    unsigned i;
+    int best = -1;
+    struct ul_pkt k;
+
+    if (n_unsupported)
+        *n_unsupported = 0;
+    if (m->unstructured) {
+        /* §6.2.5.1.3: the QFI of the default QoS rule, packet not inspected */
+        for (i = 0; i < n; i++) {
+            if (m->rules[i].dqr) {
+                if (qfi_out)
+                    *qfi_out = m->rules[i].qfi;
+                return UE_QOS_UL_MATCH;
+            }
+        }
+        return UE_QOS_UL_NO_MATCH;
+    }
+    if (!ul_parse(&k, pkt, len))
+        return UE_QOS_UL_NO_MATCH;
+    /* The first match in increasing order of precedence value is the matching
+     * rule of the lowest value; of two equal values, the first of the model. */
+    for (i = 0; i < n; i++) {
+        const struct ue_qos_rule *r = &m->rules[i];
+
+        if (best >= 0 && r->precedence >= m->rules[best].precedence)
+            continue;
+        if (ulr_match(m, r, &k, n_unsupported))
+            best = (int)i;
+    }
+    if (best < 0)
+        return UE_QOS_UL_NO_MATCH;
+    if (qfi_out)
+        *qfi_out = m->rules[best].qfi;
+    return UE_QOS_UL_MATCH;
+}
+
+enum ue_qos_ul_result ue_qos_classify_ul(const struct ue_qos_model *m,
+                                         const uint8_t *pkt, size_t len,
+                                         uint8_t *qfi_out)
+{
+    return ue_qos_classify_ul_ex(m, pkt, len, qfi_out, NULL);
+}

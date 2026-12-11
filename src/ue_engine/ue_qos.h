@@ -391,4 +391,70 @@ void ue_qos_test_set_5qi_table(const uint8_t *table256);
 bool ue_qos_commit(struct ue_qos_model *stored, const struct ue_qos_model *work,
                    uint32_t *gen);
 
+/*
+ * UL user data packet matching (TS 24.501 §6.2.5.1.3, 24501.txt:11273-11284).
+ *
+ * Associate an UL IP packet (`pkt`, `len` octets, starting at the IP header)
+ * with the QFI of one of the model's QoS rules: the rules are evaluated in
+ * increasing order of their precedence values, a rule matches when one of its
+ * packet filters of direction UL or bidirectional matches (a DL-only filter
+ * never does), and the first rule that matches gives its QFI. On
+ * UE_QOS_UL_MATCH *qfi_out is that QFI (the rule's QFI, never a 5QI); on
+ * UE_QOS_UL_NO_MATCH *qfi_out is left alone: the text has the UE discard the
+ * packet, and nothing here invents a default QFI. Two rules of the same
+ * precedence value, which the network does not send, are taken in the order
+ * of the model.
+ *
+ * For a model whose PDU session type is Unstructured the answer is the QFI of
+ * the default QoS rule for any bytes (the packet is not inspected); with no
+ * default rule there is no match.
+ *
+ * Filter components are read from the filter's `raw` contents, according to
+ * table 9.11.4.13.1; all components of a filter must match. In an UL packet
+ * "remote" (an external network entity, 24501.txt:40158) is the destination
+ * and "local" (the UE) the source. Supported: match-all, IPv4 and IPv6 remote
+ * and local address (mask / prefix length), protocol identifier / next header,
+ * single and range local and remote port, type of service / traffic class and
+ * IPv6 flow label. Any other component ((S)RTP multiplexed media
+ * identification, SPI, the Ethernet ones, a reserved type) makes its filter
+ * never match: the rules of this file hold no knowledge of what carries which
+ * media, and no port is assumed. Derived QoS rules (b) of the clause, i.e.
+ * reflective QoS) are not modelled: the UE does not support reflective QoS
+ * (§6.2.5.1.4.1, "may"). A PDU session of Ethernet type is not distinguished
+ * from an IP one by the model; its packets are not IP packets, so nothing
+ * matches.
+ *
+ * The packet is read within `len`. It must be an IPv4 packet (IHL of at least
+ * 5 and within `len`) or an IPv6 packet (fixed header within `len`): any other
+ * bytes match nothing, match-all included. The transport header is located
+ * for TCP, UDP, SCTP, UDP-Lite and DCCP (ports are the first four octets of
+ * each); for IPv4 it is absent in a non-first fragment, and for IPv6 the
+ * extension header chain is walked through hop-by-hop, routing, destination
+ * options and fragment headers: the chain ends at the first other header,
+ * whose number is the protocol (so 50, ESP, is the protocol of an ESP
+ * packet), or is unknown when the chain is cut by `len`. A port component
+ * matches only a packet whose ports are known; a protocol component only one
+ * whose protocol is. A non-first IPv6 fragment has the protocol of its
+ * fragment header and no ports.
+ *
+ * Pure: the model is const, nothing is allocated, kept or logged, and the
+ * function is not called per packet by the data plane (which carries no QFI);
+ * it serves the tests and a later per-packet marking.
+ */
+enum ue_qos_ul_result {
+    UE_QOS_UL_MATCH,
+    UE_QOS_UL_NO_MATCH,
+};
+
+enum ue_qos_ul_result ue_qos_classify_ul(const struct ue_qos_model *m,
+                                         const uint8_t *pkt, size_t len,
+                                         uint8_t *qfi_out);
+
+/* The same; *n_unsupported (when not NULL) is set to the number of filters
+ * met during the evaluation that hold a component this function does not
+ * support (such a filter never matches), for a caller that logs at DEBUG. */
+enum ue_qos_ul_result ue_qos_classify_ul_ex(const struct ue_qos_model *m,
+                                            const uint8_t *pkt, size_t len,
+                                            uint8_t *qfi_out, unsigned *n_unsupported);
+
 #endif

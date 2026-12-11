@@ -2455,6 +2455,660 @@ static void test_63224_a5_rule_moved_onto_a_new_rules_precedence(void)
 }
 
 /* `ue_qos_test <name>` runs the one test of that name */
+/* ---- UL classification (TS 24.501 §6.2.5.1.3) ------------------------ */
+/*
+ * Every packet and filter below is built by hand, octet by octet, from
+ * RFC 791 / RFC 8200 (packets) and table 9.11.4.13.1 (filters). In a filter
+ * "remote" is the external entity and "local" the UE (24501.txt:40158), so
+ * for an UL packet the remote side is the destination and the local one the
+ * source. No expectation comes from the product's parser.
+ */
+#include <stdlib.h>
+
+/* IPv4 10.0.0.2:40000 -> 192.0.2.10:8080, UDP, no options */
+static const uint8_t p4_udp[] = {
+    0x45, 0x00, 0x00, 0x1C, /* version 4, IHL 5, TOS 0, total length 28 */
+    0x00, 0x01, 0x00, 0x00, /* identification, flags 0, fragment offset 0 */
+    0x40, 0x11, 0x00, 0x00, /* TTL 64, protocol 17 (UDP), checksum */
+    0x0A, 0x00, 0x00, 0x02, /* source 10.0.0.2 */
+    0xC0, 0x00, 0x02, 0x0A, /* destination 192.0.2.10 */
+    0x9C, 0x40,             /* UDP source port 40000 */
+    0x1F, 0x90,             /* UDP destination port 8080 */
+    0x00, 0x08, 0x00, 0x00, /* UDP length, checksum */
+};
+
+/* The same with IHL 6 (4 octets of options), TOS 0xB8, protocol 6 (TCP) */
+static const uint8_t p4_opt[] = {
+    0x46, 0xB8, 0x00, 0x20, /* version 4, IHL 6, TOS 0xB8, total length 32 */
+    0x00, 0x01, 0x00, 0x00,
+    0x40, 0x06, 0x00, 0x00, /* protocol 6 (TCP) */
+    0x0A, 0x00, 0x00, 0x02,
+    0xC0, 0x00, 0x02, 0x0A,
+    0x01, 0x01, 0x01, 0x00, /* options: NOP NOP NOP EOL */
+    0x9C, 0x40, 0x1F, 0x90, /* TCP ports 40000 -> 8080 (first 4 octets) */
+};
+
+/* IPv4 non-first fragment of a UDP datagram: fragment offset 1 (8 octets) */
+static const uint8_t p4_frag[] = {
+    0x45, 0x00, 0x00, 0x1C,
+    0x00, 0x01, 0x00, 0x01, /* flags 0, fragment offset 1 */
+    0x40, 0x11, 0x00, 0x00,
+    0x0A, 0x00, 0x00, 0x02,
+    0xC0, 0x00, 0x02, 0x0A,
+    0x9C, 0x40, 0x1F, 0x90, /* payload that only looks like ports */
+    0x00, 0x08, 0x00, 0x00,
+};
+
+/* IPv4 ICMP echo: protocol 1, no ports */
+static const uint8_t p4_icmp[] = {
+    0x45, 0x00, 0x00, 0x1C, 0x00, 0x01, 0x00, 0x00,
+    0x40, 0x01, 0x00, 0x00, /* protocol 1 */
+    0x0A, 0x00, 0x00, 0x02, 0xC0, 0x00, 0x02, 0x0A,
+    0x08, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x01,
+};
+
+/* IPv6 2001:db8::2 port 40000 -> 2001:db8:1::10 port 8080, UDP */
+static const uint8_t p6_udp[] = {
+    0x60, 0x00, 0x00, 0x00, /* version 6, traffic class 0, flow label 0 */
+    0x00, 0x08, 0x11, 0x40, /* payload length 8, next header 17, hop limit 64 */
+    0x20, 0x01, 0x0D, 0xB8, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, /* source 2001:db8::2 */
+    0x20, 0x01, 0x0D, 0xB8, 0x00, 0x01, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, /* destination 2001:db8:1::10 */
+    0x9C, 0x40, 0x1F, 0x90, 0x00, 0x08, 0x00, 0x00,
+};
+
+/* The same behind a hop-by-hop header (next header 0), traffic class 0xB8,
+ * flow label 0x12345: first octets 0x6B 0x81 0x23 0x45 */
+static const uint8_t p6_hbh[] = {
+    0x6B, 0x81, 0x23, 0x45, /* TC = 0xB<<4 | 0x8 = 0xB8, label = 0x1 0x23 0x45 */
+    0x00, 0x10, 0x00, 0x40, /* payload length 16, next header 0 (hop-by-hop) */
+    0x20, 0x01, 0x0D, 0xB8, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02,
+    0x20, 0x01, 0x0D, 0xB8, 0x00, 0x01, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10,
+    0x11, 0x00, 0x01, 0x04, /* hop-by-hop: next header 17, length 0 (8 octets), PadN 4 */
+    0x00, 0x00, 0x00, 0x00,
+    0x9C, 0x40, 0x1F, 0x90, 0x00, 0x08, 0x00, 0x00,
+};
+
+/* IPv6 non-first fragment (next header 44): fragment offset 1, M 0, UDP */
+static const uint8_t p6_frag[] = {
+    0x60, 0x00, 0x00, 0x00, 0x00, 0x10, 0x2C, 0x40, /* next header 44 */
+    0x20, 0x01, 0x0D, 0xB8, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02,
+    0x20, 0x01, 0x0D, 0xB8, 0x00, 0x01, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10,
+    0x11, 0x00, 0x00, 0x08, /* next header 17, reserved, offset field 0x0008 = 1, M 0 */
+    0x00, 0x00, 0x00, 0x01, /* identification */
+    0x9C, 0x40, 0x1F, 0x90, 0x00, 0x08, 0x00, 0x00,
+};
+
+/* IPv6 with next header 50 (ESP): the upper-layer protocol is hidden */
+static const uint8_t p6_esp[] = {
+    0x60, 0x00, 0x00, 0x00, 0x00, 0x08, 0x32, 0x40, /* next header 50 */
+    0x20, 0x01, 0x0D, 0xB8, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02,
+    0x20, 0x01, 0x0D, 0xB8, 0x00, 0x01, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10,
+    0x9C, 0x40, 0x1F, 0x90, 0x00, 0x00, 0x00, 0x01,
+};
+
+/* Packet filter contents, by hand (table 9.11.4.13.1) */
+static const uint8_t f_all[]    = { 0x01 };
+static const uint8_t f_v4r[]    = { 0x10, 192, 0, 2, 0, 255, 255, 255, 0 };   /* remote 192.0.2.0/24 */
+static const uint8_t f_v4r_no[] = { 0x10, 10, 0, 0, 0, 255, 0, 0, 0 };        /* remote 10.0.0.0/8 */
+static const uint8_t f_v4l[]    = { 0x11, 10, 0, 0, 0, 255, 0, 0, 0 };        /* local 10.0.0.0/8 */
+static const uint8_t f_v6r[]    = { 0x21, 0x20, 0x01, 0x0D, 0xB8, 0x00, 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                                    48 };                                     /* remote 2001:db8:1::/48 */
+static const uint8_t f_v6l[]    = { 0x23, 0x20, 0x01, 0x0D, 0xB8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                                    32 };                                     /* local 2001:db8::/32 */
+_Static_assert(sizeof(f_v6r) == 18 && sizeof(f_v6l) == 18, "IPv6 component: type, 16, prefix");
+static const uint8_t f_udp[]    = { 0x30, 17 };
+static const uint8_t f_tcp[]    = { 0x30, 6 };
+static const uint8_t f_rport[]  = { 0x50, 0x1F, 0x90 };                       /* remote port 8080 */
+static const uint8_t f_rport_no[] = { 0x50, 0x1F, 0x91 };                     /* remote port 8081 */
+static const uint8_t f_rrange[] = { 0x51, 0x1F, 0x40, 0x1F, 0x9F };           /* remote 8000-8095 */
+static const uint8_t f_rrange_no[] = { 0x51, 0x23, 0x28, 0x23, 0x29 };        /* remote 9000-9001 */
+static const uint8_t f_lport[]  = { 0x40, 0x9C, 0x40 };                       /* local port 40000 */
+static const uint8_t f_lrange[] = { 0x41, 0x9C, 0x00, 0x9C, 0xFF };           /* local 39936-40191 */
+static const uint8_t f_tos[]    = { 0x70, 0xB8, 0xFC };                       /* TOS 0xB8, mask 0xFC */
+static const uint8_t f_tos_no[] = { 0x70, 0x28, 0xFC };
+static const uint8_t f_flow[]   = { 0x80, 0x01, 0x23, 0x45 };                 /* flow label 0x12345 */
+static const uint8_t f_srtp[]   = { 0x91, 0x01, 0x02, 0x02, 0x00 };           /* an (S)RTP entry */
+static const uint8_t f_spi[]    = { 0x60, 0x00, 0x00, 0x00, 0x01 };           /* SPI 1 */
+static const uint8_t f_mac[]    = { 0x81, 1, 2, 3, 4, 5, 6 };                 /* destination MAC */
+
+/* A filter of the pool and a rule of the model, filled by hand. */
+static int xm_pf(struct ue_qos_model *m, uint8_t dir, const uint8_t *raw, size_t len)
+{
+    int s = 0;
+
+    while (m->pf_used & (1u << s))
+        s++;
+    m->pf_used |= 1u << s;
+    m->pf[s].id = (uint8_t)(s & 0x0F);
+    m->pf[s].dir = dir;
+    m->pf[s].len = (uint8_t)len;
+    memcpy(m->pf[s].raw, raw, len);
+    return s;
+}
+
+#define XPF(m, dir, arr) xm_pf((m), (dir), (arr), sizeof(arr))
+
+static struct ue_qos_rule *xm_rule(struct ue_qos_model *m, uint8_t prec, uint8_t qfi,
+                                   bool dqr)
+{
+    struct ue_qos_rule *r = &m->rules[m->n_rules];
+
+    memset(r, 0, sizeof(*r));
+    r->qri = (uint8_t)(m->n_rules + 1);
+    r->precedence = prec;
+    r->qfi = qfi;
+    r->dqr = dqr;
+    m->n_rules++;
+    return r;
+}
+
+static void xm_rule_pf(struct ue_qos_rule *r, int slot)
+{
+    r->pf_idx[r->n_pf++] = (uint8_t)slot;
+}
+
+/* A model with one rule of one filter. */
+static void xm_one(struct ue_qos_model *m, uint8_t dir, const uint8_t *raw, size_t len,
+                   uint8_t qfi)
+{
+    memset(m, 0, sizeof(*m));
+    xm_rule_pf(xm_rule(m, 10, qfi, false), xm_pf(m, dir, raw, len));
+}
+
+#define X1(m, dir, arr, qfi) xm_one((m), (dir), (arr), sizeof(arr), (qfi))
+
+/* classify and return the qfi, or -1 for no match; qfi_out is pre-set to 0xEE */
+static int xcl(const struct ue_qos_model *m, const uint8_t *pkt, size_t len)
+{
+    uint8_t q = 0xEE;
+    enum ue_qos_ul_result r = ue_qos_classify_ul(m, pkt, len, &q);
+
+    if (r == UE_QOS_UL_NO_MATCH) {
+        assert(q == 0xEE);       /* never invents a QFI */
+        return -1;
+    }
+    assert(r == UE_QOS_UL_MATCH);
+    return q;
+}
+
+#define XC(m, pkt) xcl((m), (pkt), sizeof(pkt))
+
+static struct ue_qos_model xm;
+
+static void test_ul_precedence_order(void)
+{
+    static const uint8_t other[] = { 0x30, 17 };
+    struct ue_qos_rule *a, *b;
+
+    /* both rules match the UDP packet; the array order is the reverse of the
+     * precedence order, so the order of the array decides nothing */
+    memset(&xm, 0, sizeof(xm));
+    a = xm_rule(&xm, 20, 9, false);          /* rank 2: QFI 9 */
+    xm_rule_pf(a, XPF(&xm, UE_QOS_PF_UL, f_udp));
+    b = xm_rule(&xm, 10, 5, false);          /* rank 1: QFI 5 */
+    xm_rule_pf(b, XPF(&xm, UE_QOS_PF_UL, other));
+    assert(XC(&xm, p4_udp) == 5);
+    /* reversed precedence values: the other rule wins */
+    a->precedence = 10;
+    b->precedence = 20;
+    assert(XC(&xm, p4_udp) == 9);
+    /* equal values (the network never sends them; deterministic anyway):
+     * the first rule of the model */
+    b->precedence = 10;
+    assert(XC(&xm, p4_udp) == 9);
+    /* a lower-precedence-value rule that does not match does not shadow */
+    memset(&xm, 0, sizeof(xm));
+    xm_rule_pf(xm_rule(&xm, 5, 7, false), XPF(&xm, UE_QOS_PF_UL, f_tcp));
+    xm_rule_pf(xm_rule(&xm, 6, 8, false), XPF(&xm, UE_QOS_PF_UL, f_udp));
+    assert(XC(&xm, p4_udp) == 8);
+    printf("  ul classify: the lowest precedence value among the matching rules wins ok\n");
+}
+
+static void test_ul_rule_matches_on_any_filter(void)
+{
+    struct ue_qos_rule *r;
+
+    memset(&xm, 0, sizeof(xm));
+    r = xm_rule(&xm, 10, 4, false);
+    xm_rule_pf(r, XPF(&xm, UE_QOS_PF_UL, f_tcp));        /* no */
+    xm_rule_pf(r, XPF(&xm, UE_QOS_PF_UL, f_rport));      /* yes: 8080 */
+    assert(XC(&xm, p4_udp) == 4);
+    printf("  ul classify: a rule matches when one of its filters does ok\n");
+}
+
+static void test_ul_direction(void)
+{
+    /* a downlink-only filter never matches an UL packet, even match-all-like
+     * filters it holds; an uplink-only and a bidirectional one do */
+    X1(&xm, UE_QOS_PF_DL, f_udp, 3);
+    assert(XC(&xm, p4_udp) == -1);
+    X1(&xm, UE_QOS_PF_UL, f_udp, 3);
+    assert(XC(&xm, p4_udp) == 3);
+    X1(&xm, UE_QOS_PF_BIDIR, f_udp, 3);
+    assert(XC(&xm, p4_udp) == 3);
+    /* the DL filter of a better rule does not shadow the UL one below it */
+    memset(&xm, 0, sizeof(xm));
+    xm_rule_pf(xm_rule(&xm, 1, 6, false), XPF(&xm, UE_QOS_PF_DL, f_udp));
+    xm_rule_pf(xm_rule(&xm, 2, 7, false), XPF(&xm, UE_QOS_PF_BIDIR, f_udp));
+    assert(XC(&xm, p4_udp) == 7);
+    printf("  ul classify: downlink-only never matches, uplink and bidirectional do ok\n");
+}
+
+static void test_ul_no_match(void)
+{
+    uint8_t q = 0xEE;
+
+    memset(&xm, 0, sizeof(xm));
+    assert(XC(&xm, p4_udp) == -1);                        /* no rule */
+    xm_rule(&xm, 10, 4, false);                           /* a rule without filter */
+    assert(XC(&xm, p4_udp) == -1);
+    X1(&xm, UE_QOS_PF_UL, f_tcp, 4);
+    assert(XC(&xm, p4_udp) == -1);                        /* nothing matches */
+    /* the default rule is not special on an IP session: it matches by its filters */
+    memset(&xm, 0, sizeof(xm));
+    xm_rule_pf(xm_rule(&xm, 255, 1, true), XPF(&xm, UE_QOS_PF_BIDIR, f_tcp));
+    assert(XC(&xm, p4_udp) == -1);
+    /* NULL qfi_out is tolerated */
+    X1(&xm, UE_QOS_PF_UL, f_udp, 4);
+    assert(ue_qos_classify_ul(&xm, p4_udp, sizeof(p4_udp), NULL) == UE_QOS_UL_MATCH);
+    assert(ue_qos_classify_ul(&xm, p4_udp, sizeof(p4_udp), &q) == UE_QOS_UL_MATCH && q == 4);
+    printf("  ul classify: no match gives no QFI, never a default ok\n");
+}
+
+static void test_ul_unstructured_default_rule(void)
+{
+    static const uint8_t junk[] = { 0xDE, 0xAD };
+
+    memset(&xm, 0, sizeof(xm));
+    xm.unstructured = true;
+    xm_rule_pf(xm_rule(&xm, 1, 9, false), XPF(&xm, UE_QOS_PF_UL, f_all));
+    xm_rule_pf(xm_rule(&xm, 200, 3, true), XPF(&xm, UE_QOS_PF_BIDIR, f_all));
+    /* the default rule's QFI whatever the bytes: no inspection */
+    assert(XC(&xm, junk) == 3);
+    assert(XC(&xm, p4_udp) == 3);
+    assert(xcl(&xm, NULL, 0) == 3);
+    /* no default rule: nothing to associate with */
+    memset(&xm, 0, sizeof(xm));
+    xm.unstructured = true;
+    xm_rule_pf(xm_rule(&xm, 1, 9, false), XPF(&xm, UE_QOS_PF_UL, f_all));
+    assert(XC(&xm, p4_udp) == -1);
+    printf("  ul classify: an Unstructured session takes the default rule's QFI ok\n");
+}
+
+static void test_ul_ipv4_address_protocol_ports(void)
+{
+    /* remote = destination 192.0.2.10 */
+    X1(&xm, UE_QOS_PF_UL, f_v4r, 2);       assert(XC(&xm, p4_udp) == 2);
+    /* 10.0.0.0/8 as a REMOTE address: the destination is not in it */
+    X1(&xm, UE_QOS_PF_UL, f_v4r_no, 2);    assert(XC(&xm, p4_udp) == -1);
+    X1(&xm, UE_QOS_PF_UL, f_udp, 2);       assert(XC(&xm, p4_udp) == 2);
+    X1(&xm, UE_QOS_PF_UL, f_tcp, 2);       assert(XC(&xm, p4_udp) == -1);
+    X1(&xm, UE_QOS_PF_UL, f_rport, 2);     assert(XC(&xm, p4_udp) == 2);
+    X1(&xm, UE_QOS_PF_UL, f_rport_no, 2);  assert(XC(&xm, p4_udp) == -1);
+    /* the REMOTE port is the destination port: 40000 is the local one */
+    {
+        static const uint8_t f_r40000[] = { 0x50, 0x9C, 0x40 };
+        X1(&xm, UE_QOS_PF_UL, f_r40000, 2); assert(XC(&xm, p4_udp) == -1);
+    }
+    X1(&xm, UE_QOS_PF_UL, f_rrange, 2);    assert(XC(&xm, p4_udp) == 2);
+    X1(&xm, UE_QOS_PF_UL, f_rrange_no, 2); assert(XC(&xm, p4_udp) == -1);
+    /* IHL 6: the L4 header starts after the options */
+    X1(&xm, UE_QOS_PF_UL, f_rport, 2);     assert(XC(&xm, p4_opt) == 2);
+    X1(&xm, UE_QOS_PF_UL, f_tcp, 2);       assert(XC(&xm, p4_opt) == 2);
+    /* a non-port protocol: the protocol matches, a port never */
+    X1(&xm, UE_QOS_PF_UL, f_rport, 2);     assert(XC(&xm, p4_icmp) == -1);
+    X1(&xm, UE_QOS_PF_UL, f_all, 2);       assert(XC(&xm, p4_icmp) == 2);
+    printf("  ul classify: IPv4 remote address/mask, protocol, remote port and range ok\n");
+}
+
+static void test_ul_local_is_source(void)
+{
+    X1(&xm, UE_QOS_PF_UL, f_v4l, 2);       assert(XC(&xm, p4_udp) == 2);   /* src 10.0.0.2 */
+    X1(&xm, UE_QOS_PF_UL, f_v4r_no, 2);    assert(XC(&xm, p4_udp) == -1);  /* as remote: no */
+    X1(&xm, UE_QOS_PF_UL, f_lport, 2);     assert(XC(&xm, p4_udp) == 2);   /* src port 40000 */
+    X1(&xm, UE_QOS_PF_UL, f_lrange, 2);    assert(XC(&xm, p4_udp) == 2);
+    X1(&xm, UE_QOS_PF_UL, f_rport, 2);     assert(XC(&xm, p6_udp) == 2);
+    X1(&xm, UE_QOS_PF_UL, f_v6l, 2);       assert(XC(&xm, p6_udp) == 2);   /* src 2001:db8::2 */
+    X1(&xm, UE_QOS_PF_UL, f_lport, 2);     assert(XC(&xm, p6_udp) == 2);
+    X1(&xm, UE_QOS_PF_UL, f_lrange, 2);    assert(XC(&xm, p6_udp) == 2);
+    /* a local port that is the packet's destination port does not match */
+    {
+        static const uint8_t f_l8080[] = { 0x40, 0x1F, 0x90 };
+        X1(&xm, UE_QOS_PF_UL, f_l8080, 2); assert(XC(&xm, p4_udp) == -1);
+    }
+    printf("  ul classify: local address and port are the packet's source ok\n");
+}
+
+static void test_ul_ipv6_prefix_and_next_header(void)
+{
+    static const uint8_t f_v6r_len0[] = { 0x21, 0x3F, 0xFE, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+    static const uint8_t f_v6r_128[]  = { 0x21, 0x20, 0x01, 0x0D, 0xB8, 0x00, 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x10,
+                                          128 };
+    static const uint8_t f_v6r_129[]  = { 0x21, 0x20, 0x01, 0x0D, 0xB8, 0x00, 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x10,
+                                          129 };
+    static const uint8_t f_v6r_47[]   = { 0x21, 0x20, 0x01, 0x0D, 0xB8, 0x00, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                                          47 };
+    static const uint8_t f_v6r_other[] = { 0x21, 0x20, 0x01, 0x0D, 0xB8, 0x00, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                                           48 };
+    static const uint8_t f_v6r_49[]   = { 0x21, 0x20, 0x01, 0x0D, 0xB8, 0x00, 0x01, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                                          49 };
+    static const uint8_t f_nh_udp[] = { 0x30, 17 };
+
+    X1(&xm, UE_QOS_PF_UL, f_v6r, 2);        assert(XC(&xm, p6_udp) == 2);   /* dst in 2001:db8:1::/48 */
+    X1(&xm, UE_QOS_PF_UL, f_v6r_other, 2);  assert(XC(&xm, p6_udp) == -1);
+    /* 2001:db8:0::/47 covers 2001:db8:1:: (bit 48, the low bit of the third
+     * group, is outside a /47), and 2001:db8:1:8000::/49 does not cover it
+     * (bit 49 is 1 there, 0 in the destination): prefixes off a byte edge */
+    X1(&xm, UE_QOS_PF_UL, f_v6r_47, 2);     assert(XC(&xm, p6_udp) == 2);
+    X1(&xm, UE_QOS_PF_UL, f_v6r_49, 2);     assert(XC(&xm, p6_udp) == -1);
+    X1(&xm, UE_QOS_PF_UL, f_v6r_128, 2);    assert(XC(&xm, p6_udp) == 2);   /* exact host */
+    X1(&xm, UE_QOS_PF_UL, f_v6r_129, 2);    assert(XC(&xm, p6_udp) == -1);  /* length above 128: never */
+    X1(&xm, UE_QOS_PF_UL, f_v6r_len0, 2);   assert(XC(&xm, p6_udp) == 2);   /* /0 matches every address */
+    X1(&xm, UE_QOS_PF_UL, f_nh_udp, 2);     assert(XC(&xm, p6_udp) == 2);
+    X1(&xm, UE_QOS_PF_UL, f_tcp, 2);        assert(XC(&xm, p6_udp) == -1);
+    /* an IPv4 address component never matches an IPv6 packet, nor the reverse */
+    X1(&xm, UE_QOS_PF_UL, f_v4r, 2);        assert(XC(&xm, p6_udp) == -1);
+    X1(&xm, UE_QOS_PF_UL, f_v6r, 2);        assert(XC(&xm, p4_udp) == -1);
+    printf("  ul classify: IPv6 remote address/prefix and next header ok\n");
+}
+
+static void test_ul_ipv6_extension_headers(void)
+{
+    /* behind a hop-by-hop header the upper-layer protocol and the ports are
+     * where the chain ends */
+    X1(&xm, UE_QOS_PF_UL, f_udp, 2);        assert(XC(&xm, p6_hbh) == 2);
+    X1(&xm, UE_QOS_PF_UL, f_rport, 2);      assert(XC(&xm, p6_hbh) == 2);
+    X1(&xm, UE_QOS_PF_UL, f_lport, 2);      assert(XC(&xm, p6_hbh) == 2);
+    /* a non-first fragment: the protocol is known (the fragment header's next
+     * header), the ports are not */
+    X1(&xm, UE_QOS_PF_UL, f_udp, 2);        assert(XC(&xm, p6_frag) == 2);
+    X1(&xm, UE_QOS_PF_UL, f_rport, 2);      assert(XC(&xm, p6_frag) == -1);
+    X1(&xm, UE_QOS_PF_UL, f_v6r, 2);        assert(XC(&xm, p6_frag) == 2);
+    /* ESP: the chain ends at a header this function does not open */
+    X1(&xm, UE_QOS_PF_UL, f_rport, 2);      assert(XC(&xm, p6_esp) == -1);
+    X1(&xm, UE_QOS_PF_UL, f_lport, 2);      assert(XC(&xm, p6_esp) == -1);
+    X1(&xm, UE_QOS_PF_UL, f_v6r, 2);        assert(XC(&xm, p6_esp) == 2);
+    printf("  ul classify: IPv6 extension headers, fragments and ESP ok\n");
+}
+
+static void test_ul_filter_components_are_anded(void)
+{
+    static const uint8_t f_all_match[] = { 0x10, 192, 0, 2, 0, 255, 255, 255, 0,
+                                           0x30, 17, 0x50, 0x1F, 0x90, 0x40, 0x9C, 0x40 };
+    static const uint8_t f_one_off[]   = { 0x10, 192, 0, 2, 0, 255, 255, 255, 0,
+                                           0x30, 17, 0x50, 0x1F, 0x91, 0x40, 0x9C, 0x40 };
+
+    X1(&xm, UE_QOS_PF_UL, f_all_match, 2);  assert(XC(&xm, p4_udp) == 2);
+    X1(&xm, UE_QOS_PF_UL, f_one_off, 2);    assert(XC(&xm, p4_udp) == -1);
+    printf("  ul classify: every component of a filter must match ok\n");
+}
+
+static void test_ul_tos_and_flow_label(void)
+{
+    X1(&xm, UE_QOS_PF_UL, f_tos, 2);        assert(XC(&xm, p4_opt) == 2);   /* TOS 0xB8 */
+    X1(&xm, UE_QOS_PF_UL, f_tos_no, 2);     assert(XC(&xm, p4_opt) == -1);
+    X1(&xm, UE_QOS_PF_UL, f_tos, 2);        assert(XC(&xm, p4_udp) == -1);  /* TOS 0 */
+    X1(&xm, UE_QOS_PF_UL, f_tos, 2);        assert(XC(&xm, p6_hbh) == 2);   /* TC 0xB8 */
+    X1(&xm, UE_QOS_PF_UL, f_tos_no, 2);     assert(XC(&xm, p6_hbh) == -1);
+    X1(&xm, UE_QOS_PF_UL, f_flow, 2);       assert(XC(&xm, p6_hbh) == 2);   /* label 0x12345 */
+    X1(&xm, UE_QOS_PF_UL, f_flow, 2);       assert(XC(&xm, p6_udp) == -1);  /* label 0 */
+    X1(&xm, UE_QOS_PF_UL, f_flow, 2);       assert(XC(&xm, p4_udp) == -1);  /* IPv4 has none */
+    printf("  ul classify: type of service / traffic class and flow label ok\n");
+}
+
+static void test_ul_unsupported_components_never_match(void)
+{
+    struct ue_qos_rule *r;
+    uint8_t q = 0xEE;
+    unsigned n = 99;
+
+    /* (S)RTP identification, SPI, a MAC address: this function does not parse
+     * them, so a filter holding one never matches, however the rest fares */
+    X1(&xm, UE_QOS_PF_UL, f_srtp, 2);       assert(XC(&xm, p4_udp) == -1);
+    {
+        static const uint8_t f_udp_srtp[] = { 0x30, 17, 0x91, 0x01, 0x02, 0x02, 0x00 };
+        X1(&xm, UE_QOS_PF_UL, f_udp_srtp, 2); assert(XC(&xm, p4_udp) == -1);
+    }
+    X1(&xm, UE_QOS_PF_UL, f_spi, 2);        assert(XC(&xm, p4_udp) == -1);
+    X1(&xm, UE_QOS_PF_UL, f_mac, 2);        assert(XC(&xm, p4_udp) == -1);
+    {
+        static const uint8_t f_reserved[] = { 0x02, 0x01 };   /* a reserved type */
+        X1(&xm, UE_QOS_PF_UL, f_reserved, 2); assert(XC(&xm, p4_udp) == -1);
+    }
+    /* another filter of the same rule still can; the counter sees the first */
+    memset(&xm, 0, sizeof(xm));
+    r = xm_rule(&xm, 10, 4, false);
+    xm_rule_pf(r, XPF(&xm, UE_QOS_PF_UL, f_srtp));
+    xm_rule_pf(r, XPF(&xm, UE_QOS_PF_UL, f_udp));
+    assert(XC(&xm, p4_udp) == 4);
+    assert(ue_qos_classify_ul_ex(&xm, p4_udp, sizeof(p4_udp), &q, &n) == UE_QOS_UL_MATCH &&
+           q == 4 && n == 1);
+    /* the (S)RTP rule of a better precedence is skipped, the plain IP rule
+     * below it carries the packet */
+    memset(&xm, 0, sizeof(xm));
+    xm_rule_pf(xm_rule(&xm, 5, 7, false), XPF(&xm, UE_QOS_PF_UL, f_srtp));
+    xm_rule_pf(xm_rule(&xm, 6, 8, false), XPF(&xm, UE_QOS_PF_UL, f_udp));
+    assert(XC(&xm, p4_udp) == 8);
+    /* a model of supported filters only counts none */
+    X1(&xm, UE_QOS_PF_UL, f_udp, 4);
+    assert(ue_qos_classify_ul_ex(&xm, p4_udp, sizeof(p4_udp), &q, &n) == UE_QOS_UL_MATCH &&
+           n == 0);
+    printf("  ul classify: an unsupported component makes its filter never match ok\n");
+}
+
+static void test_ul_malformed_packets(void)
+{
+    static const uint8_t v4_ihl4[] = { 0x44, 0, 0, 20, 0, 1, 0, 0, 64, 17, 0, 0,
+                                       10, 0, 0, 2, 192, 0, 2, 10 };    /* IHL 4 < 5 */
+    static const uint8_t v4_ihl6_short[] = { 0x46, 0, 0, 24, 0, 1, 0, 0, 64, 17, 0, 0,
+                                             10, 0, 0, 2, 192, 0, 2, 10 };  /* IHL 6 = 24 > 20 */
+    static const uint8_t ver5[] = { 0x55, 0, 0, 20, 0, 1, 0, 0, 64, 17, 0, 0,
+                                    10, 0, 0, 2, 192, 0, 2, 10 };
+    struct ue_qos_model all;
+    size_t n;
+    int s_all, s_tcp, s_udp, s_rport, s_lport, s_v4r, s_v6r, s_tos, s_flow;
+    const uint8_t *pk[] = { p4_udp, p4_opt, p4_frag, p4_icmp, p6_udp, p6_hbh, p6_frag, p6_esp };
+    const size_t pl[] = { sizeof(p4_udp), sizeof(p4_opt), sizeof(p4_frag), sizeof(p4_icmp),
+                          sizeof(p6_udp), sizeof(p6_hbh), sizeof(p6_frag), sizeof(p6_esp) };
+
+    /* a packet that is not a parseable IP packet matches nothing, match-all
+     * included */
+    X1(&xm, UE_QOS_PF_UL, f_all, 2);
+    assert(xcl(&xm, NULL, 0) == -1);
+    assert(XC(&xm, v4_ihl4) == -1);
+    assert(XC(&xm, v4_ihl6_short) == -1);
+    assert(XC(&xm, ver5) == -1);
+    assert(XC(&xm, p4_udp) == 2);
+    /* a non-first IPv4 fragment: the protocol matches, a port never does */
+    X1(&xm, UE_QOS_PF_UL, f_rport, 2);      assert(XC(&xm, p4_frag) == -1);
+    X1(&xm, UE_QOS_PF_UL, f_lport, 2);      assert(XC(&xm, p4_frag) == -1);
+    X1(&xm, UE_QOS_PF_UL, f_rrange, 2);     assert(XC(&xm, p4_frag) == -1);
+    X1(&xm, UE_QOS_PF_UL, f_udp, 2);        assert(XC(&xm, p4_frag) == 2);
+
+    /* every truncation of every golden packet, on an exact-size heap copy
+     * (ASan sees any read past `len`), against a model with one rule per
+     * component kind: the verdict is only checked where the answer is
+     * certain, the rest is the over-read check */
+    memset(&all, 0, sizeof(all));
+    s_all = XPF(&all, UE_QOS_PF_UL, f_all);
+    s_tcp = XPF(&all, UE_QOS_PF_UL, f_tcp);
+    s_udp = XPF(&all, UE_QOS_PF_UL, f_udp);
+    s_rport = XPF(&all, UE_QOS_PF_UL, f_rport);
+    s_lport = XPF(&all, UE_QOS_PF_UL, f_lport);
+    s_v4r = XPF(&all, UE_QOS_PF_UL, f_v4r);
+    s_v6r = XPF(&all, UE_QOS_PF_UL, f_v6r);
+    s_tos = XPF(&all, UE_QOS_PF_UL, f_tos);
+    s_flow = XPF(&all, UE_QOS_PF_UL, f_flow);
+    xm_rule_pf(xm_rule(&all, 1, 1, false), s_rport);
+    xm_rule_pf(xm_rule(&all, 2, 2, false), s_lport);
+    xm_rule_pf(xm_rule(&all, 3, 3, false), s_v4r);
+    xm_rule_pf(xm_rule(&all, 4, 4, false), s_v6r);
+    xm_rule_pf(xm_rule(&all, 5, 5, false), s_tos);
+    xm_rule_pf(xm_rule(&all, 6, 6, false), s_flow);
+    xm_rule_pf(xm_rule(&all, 7, 7, false), s_tcp);
+    xm_rule_pf(xm_rule(&all, 8, 8, false), s_udp);
+    xm_rule_pf(xm_rule(&all, 9, 9, false), s_all);
+    for (size_t k = 0; k < sizeof(pk) / sizeof(pk[0]); k++) {
+        for (n = 0; n <= pl[k]; n++) {
+            uint8_t *h = malloc(n ? n : 1);
+            uint8_t q = 0xEE;
+            enum ue_qos_ul_result r;
+
+            assert(h);
+            memcpy(h, pk[k], n);
+            r = ue_qos_classify_ul(&all, h, n, &q);
+            if (n < (k < 4 ? 20u : 40u))                    /* below the IP header */
+                assert(r == UE_QOS_UL_NO_MATCH && q == 0xEE);
+            free(h);
+        }
+    }
+    /* IPv4 with the L4 header cut: the ports are not there, the protocol is */
+    {
+        uint8_t *h = malloc(23);
+
+        assert(h);
+        memcpy(h, p4_udp, 23);                       /* 20 + 3 of 4 octets of ports */
+        X1(&xm, UE_QOS_PF_UL, f_rport, 2);  assert(xcl(&xm, h, 23) == -1);
+        X1(&xm, UE_QOS_PF_UL, f_lport, 2);  assert(xcl(&xm, h, 23) == -1);
+        X1(&xm, UE_QOS_PF_UL, f_udp, 2);    assert(xcl(&xm, h, 23) == 2);
+        free(h);
+        h = malloc(24);
+        assert(h);
+        memcpy(h, p4_udp, 24);
+        X1(&xm, UE_QOS_PF_UL, f_rport, 2);  assert(xcl(&xm, h, 24) == 2);
+        free(h);
+    }
+    /* IPv6: below the fixed header, a chain cut in its extension header */
+    {
+        uint8_t *h = malloc(39);
+
+        assert(h);
+        memcpy(h, p6_udp, 39);
+        X1(&xm, UE_QOS_PF_UL, f_all, 2);    assert(xcl(&xm, h, 39) == -1);
+        free(h);
+        h = malloc(42);                              /* hop-by-hop header cut at 2 of 8 */
+        assert(h);
+        memcpy(h, p6_hbh, 42);
+        X1(&xm, UE_QOS_PF_UL, f_rport, 2);  assert(xcl(&xm, h, 42) == -1);
+        X1(&xm, UE_QOS_PF_UL, f_udp, 2);    assert(xcl(&xm, h, 42) == -1);   /* protocol unknown */
+        X1(&xm, UE_QOS_PF_UL, f_v6r, 2);    assert(xcl(&xm, h, 42) == 2);    /* addresses are there */
+        free(h);
+    }
+    printf("  ul classify: truncated and malformed packets, no over-read, no port match ok\n");
+}
+
+static void test_ul_model_robustness(void)
+{
+    struct ue_qos_rule *r;
+
+    /* a rule that names a pool slot that is not in use, or more filters than
+     * a rule holds, or a slot beyond the pool, is not followed */
+    memset(&xm, 0, sizeof(xm));
+    r = xm_rule(&xm, 10, 4, false);
+    r->n_pf = 2;
+    r->pf_idx[0] = 5;                                /* never allocated */
+    r->pf_idx[1] = 200;                              /* beyond the pool */
+    assert(XC(&xm, p4_udp) == -1);
+    r->n_pf = 200;                                   /* more than the array */
+    assert(XC(&xm, p4_udp) == -1);
+    /* a filter whose length field exceeds its contents' components is cut,
+     * not read through */
+    {
+        static const uint8_t f_cut[] = { 0x10, 192, 0, 2 };   /* address component cut short */
+        X1(&xm, UE_QOS_PF_UL, f_cut, 2);    assert(XC(&xm, p4_udp) == -1);
+    }
+    printf("  ul classify: a damaged model is read within its bounds ok\n");
+}
+
+static void test_ul_qfi_is_not_the_5qi(void)
+{
+    /* the flow of QFI 5 has the 5QI 9 and the flow of QFI 9 the 5QI 5: the
+     * answer is the rule's QFI, whatever the flow descriptions say */
+    memset(&xm, 0, sizeof(xm));
+    xm_rule_pf(xm_rule(&xm, 10, 9, false), XPF(&xm, UE_QOS_PF_UL, f_udp));
+    xm.flows[0].qfi = 5;  xm.flows[0].five_qi = 9;  xm.flows[0].present = UE_QOS_FP_5QI;
+    xm.flows[1].qfi = 9;  xm.flows[1].five_qi = 5;  xm.flows[1].present = UE_QOS_FP_5QI;
+    xm.n_flows = 2;
+    assert(XC(&xm, p4_udp) == 9);
+    xm.flows[1].five_qi = 1;
+    assert(XC(&xm, p4_udp) == 9);
+    printf("  ul classify: the result is the rule's QFI, never a 5QI ok\n");
+}
+
+static void test_ul_follows_the_committed_model(void)
+{
+    static struct ue_qos_model committed, snap;
+    static struct ue_qos_rule_op ops[2];
+    uint32_t gen = 0;
+
+    /* model A: rule 1 (default, precedence 200, QFI 1, match-all) and rule 2
+     * (precedence 20, QFI 9, protocol 17); the UDP packet goes to QFI 9 */
+    memset(&cur_m, 0, sizeof(cur_m));
+    rop_create(&ops[0], 1, true, 200, 1, 1, 1);
+    rop_create(&ops[1], 2, false, 20, 9, 1, 1);
+    ue_qos_apply(&cur_m, &work_m, ops, 2, NULL, 0, &res);
+    assert(res.outcome == UE_QOS_OK);
+    assert(ue_qos_commit(&committed, &work_m, &gen) && gen == 1);
+    assert(XC(&committed, p4_udp) == 9);
+
+    /* a Modification moves rule 2 below the default rule: the working copy
+     * classifies differently, but the stored model does not move until the
+     * commit */
+    memset(&ops[0], 0, sizeof(ops[0]));
+    ops[0].op = QR_MOD_NO_PF;
+    ops[0].qri = 2;
+    ops[0].has_prec = true;
+    ops[0].prec = 250;
+    ue_qos_apply(&committed, &work_m, ops, 1, NULL, 0, &res);
+    assert(res.outcome == UE_QOS_OK);
+    assert(XC(&work_m, p4_udp) == 1);                /* what the copy would do */
+    assert(XC(&committed, p4_udp) == 9);             /* the committed model: unchanged */
+    assert(ue_qos_commit(&committed, &work_m, &gen) && gen == 2);
+    assert(XC(&committed, p4_udp) == 1);
+
+    /* a Modification that fails (a rule that does not exist) is rejected:
+     * nothing of it reaches the committed model */
+    memcpy(&snap, &committed, sizeof(snap));
+    memset(&ops[0], 0, sizeof(ops[0]));
+    ops[0].op = QR_MOD_NO_PF;
+    ops[0].qri = 2;
+    ops[0].has_prec = true;
+    ops[0].prec = 1;                                 /* would put rule 2 first again... */
+    rop_add_pf(&ops[1], 9, 1);                       /* ...then modify rule 9: a) 8 */
+    ue_qos_apply(&committed, &work_m, ops, 2, NULL, 0, &res);
+    assert(res.outcome == UE_QOS_REJECT);
+    assert(XC(&committed, p4_udp) == 1);
+    assert(memcmp(&committed, &snap, sizeof(snap)) == 0 && gen == 2);
+
+    /* a Modification that replaces the filter of rule 2 by TCP: committed,
+     * the UDP packet no longer reaches rule 2 even with its precedence back */
+    memset(&ops[0], 0, sizeof(ops[0]));
+    ops[0].op = QR_MOD_REPLACE_PF;
+    ops[0].qri = 2;
+    ops[0].n_pf = 1;
+    ops[0].pf[0].id = 1;
+    ops[0].pf[0].dir = UE_QOS_PF_UL;
+    ops[0].pf[0].len = 2;
+    ops[0].pf[0].raw[0] = 0x30;
+    ops[0].pf[0].raw[1] = 6;
+    ops[0].has_prec = true;
+    ops[0].prec = 20;
+    ue_qos_apply(&committed, &work_m, ops, 1, NULL, 0, &res);
+    assert(res.outcome == UE_QOS_OK);
+    assert(ue_qos_commit(&committed, &work_m, &gen) && gen == 3);
+    assert(XC(&committed, p4_udp) == 1);             /* the default rule, not rule 2 */
+    assert(XC(&committed, p4_opt) == 9);             /* TCP: rule 2 (precedence 20) */
+    printf("  ul classify: follows the committed model, never a working copy ok\n");
+}
+
 static const char *want;
 static int ran;
 /*
@@ -2613,6 +3267,22 @@ int main(int argc, char **argv)
     RUN(test_63224_a5_two_new_rules_one_precedence);
     RUN(test_63224_a5_rule_moved_onto_a_new_rules_precedence);
     RUN(test_repair_merge);
+    RUN(test_ul_precedence_order);
+    RUN(test_ul_rule_matches_on_any_filter);
+    RUN(test_ul_direction);
+    RUN(test_ul_no_match);
+    RUN(test_ul_unstructured_default_rule);
+    RUN(test_ul_ipv4_address_protocol_ports);
+    RUN(test_ul_local_is_source);
+    RUN(test_ul_ipv6_prefix_and_next_header);
+    RUN(test_ul_ipv6_extension_headers);
+    RUN(test_ul_filter_components_are_anded);
+    RUN(test_ul_tos_and_flow_label);
+    RUN(test_ul_unsupported_components_never_match);
+    RUN(test_ul_malformed_packets);
+    RUN(test_ul_model_robustness);
+    RUN(test_ul_qfi_is_not_the_5qi);
+    RUN(test_ul_follows_the_committed_model);
     if (want && !ran) {
         printf("ue_qos_test: no test named %s\n", want);
         return 2;
