@@ -2237,6 +2237,9 @@ static void engine_process_nas_event(struct ue_context *ctx,
             }
             ctx->ims_ip.mtu = ctx->ims_ip.mtu ? ctx->ims_ip.mtu : 1500;
             ue_sm_on_pdu_session_established(&ctx->sm_ims);
+            /* A new session: a release command naming an older PTI is no
+             * retransmission of this one's. */
+            memset(&ctx->last_release[1], 0, sizeof(ctx->last_release[1]));
             ue_up_bind_session_ex(&ctx->up, event->psi, "ims", "ipv4",
                                   &ctx->ims_ip, false);
             LOG_INF(SM, "IMS PDU Session active psi=%u", event->psi);
@@ -2255,6 +2258,7 @@ static void engine_process_nas_event(struct ue_context *ctx,
             memcpy(ctx->sm.ip.dns1, event->dns_ipv4, 4);
         }
         ue_sm_on_pdu_session_established(&ctx->sm);
+        memset(&ctx->last_release[0], 0, sizeof(ctx->last_release[0]));
 
         /* Bind user plane data path */
         if (ctx->sm.state == UE_SM_ACTIVE) {
@@ -2313,13 +2317,21 @@ static void engine_process_nas_event(struct ue_context *ctx,
             break;
         }
         /*
-         * An assigned PTI (not 0) that matches no PTI in use (§7.3.1 b):
-         * a network retransmission of a release already accepted (same PSI
-         * and PTI) is answered with a Release Complete and changes
-         * nothing; any other is answered with a 5GSM STATUS #47. PTI 0
-         * ("no PTI assigned", a network-requested release) is routed by its
-         * PSI alone.
+         * Three checks in this order, each for what it alone can decide:
+         * 1. A network retransmission of a release already completed (same
+         *    PSI and PTI, a PTI in no use) is answered with a Release
+         *    Complete and changes nothing (§7.3.1 b 1). It comes first
+         *    because the session it names is already INACTIVE, which the
+         *    next check would answer with #43.
+         * 2. A PSI of a session INACTIVE in the UE is answered with a 5GSM
+         *    STATUS #43, whatever its PTI (§7.3.2 b): there is no session,
+         *    so no PTI of its own to mismatch.
+         * 3. For a session that exists, an assigned PTI (not 0) matching no
+         *    PTI in use is answered with a 5GSM STATUS #47 (§7.3.1 b 2).
+         * PTI 0 ("no PTI assigned", a network-requested release) is routed
+         * by its PSI alone.
          */
+        sm = engine_sm_by_psi(ctx, event->psi);
         if (event->pti != 0 && event->pti != ctx->sm.pti &&
             event->pti != ctx->sm_ims.pti) {
             bool retx = false;
@@ -2330,22 +2342,28 @@ static void engine_process_nas_event(struct ue_context *ctx,
                 if (ctx->last_release[k].psi == event->psi &&
                     ctx->last_release[k].pti == event->pti)
                     retx = true;
-            if (retx)
+            if (retx) {
                 rlen = ue_nas_encode_pdu_session_release_complete(
                     rbuf, sizeof(rbuf), event->psi, event->pti);
-            else
+                LOG_WRN(SM, "Release Command psi=%u pti=%u: retransmission "
+                        "of an accepted release: Complete",
+                        (unsigned)event->psi, (unsigned)event->pti);
+                if (rlen > 0)
+                    engine_send_nas_uplink(ctx, rbuf, rlen, false);
+                break;
+            }
+            if (sm) {
                 rlen = ue_nas_encode_sm_status(rbuf, sizeof(rbuf), event->psi,
                                                event->pti,
                                                NAS_5GSM_CAUSE_PTI_MISMATCH);
-            LOG_WRN(SM, "Release Command psi=%u pti=%u: PTI in no use, %s",
-                    (unsigned)event->psi, (unsigned)event->pti,
-                    retx ? "retransmission of an accepted release: Complete"
-                         : "5GSM STATUS #47");
-            if (rlen > 0)
-                engine_send_nas_uplink(ctx, rbuf, rlen, false);
-            break;
+                LOG_WRN(SM, "Release Command psi=%u pti=%u: PTI in no use, "
+                        "5GSM STATUS #47", (unsigned)event->psi,
+                        (unsigned)event->pti);
+                if (rlen > 0)
+                    engine_send_nas_uplink(ctx, rbuf, rlen, false);
+                break;
+            }
         }
-        sm = engine_sm_by_psi(ctx, event->psi);
         /* A PSI of a session INACTIVE in the UE: 5GSM STATUS #43, no
          * Complete, nothing ended, no generation moved (§7.3.2 b). */
         if (!sm) {

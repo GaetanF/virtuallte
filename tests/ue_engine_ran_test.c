@@ -10835,6 +10835,167 @@ static void test_release_unknown_pti_sends_status47(void)
     printf("  a Release Command with an unknown PTI draws STATUS #47 ok\n");
 }
 
+/*
+ * The order of the checks on a Release Command's PSI and PTI. An unknown PSI
+ * (a session INACTIVE in the UE, §7.3.2 b) draws STATUS #43 even when its PTI
+ * is one in no use (§7.3.1 b would give #47 for a session that exists): with
+ * no session there is no PTI of its own to mismatch. A retransmission of a
+ * release already completed (§7.3.1 b 1) is told from it by its PSI and PTI
+ * and gets a Complete although its session is INACTIVE.
+ */
+static void test_release_check_order(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint8_t plain[256], psi, pti, np, nt;
+    uint32_t host0;
+    int before, n;
+
+    rig_init(&r, "208010123456789");
+    psi = rig_host_session_up(&r, &s);
+    r.e.ctx.data_wanted = false;
+    host0 = ue_engine_snapshot(&r.e)->host_session_gen;
+    assert(psi != 5);
+
+    /* Unknown PSI, a PTI in no use and in no earlier release: #43 (not #47),
+     * echoing the PTI. */
+    before = r.ul_nas;
+    send_release_command(&r, &s, 5, 77, 36);
+    assert(assert_uplink_status(&r, &s, before, 5, 43) == 77);
+    assert(r.e.ctx.sm.state == UE_SM_ACTIVE && r.e.ctx.up.has_session);
+
+    /* The UE's own release, completed by the command: PSI now INACTIVE. */
+    before = r.ul_nas;
+    assert(ue_engine_request_disconnect(&r.e) == 0);
+    (void)rig_settle(&r);
+    assert(rig_wait_ul(&r, before, 3000));
+    n = rig_unprotect_ul(&r, &s, plain, sizeof(plain));
+    assert(n > 0 && ul_sm_type(plain, n, &psi, &pti) == SM_MT_REL_REQUEST);
+    before = r.ul_nas;
+    send_release_command(&r, &s, psi, pti, 36);
+    assert(rig_wait_ul(&r, before, 3000));
+    n = rig_unprotect_ul(&r, &s, plain, sizeof(plain));
+    assert(n > 0 && ul_sm_type(plain, n, &np, &nt) == SM_MT_REL_COMPLETE);
+    assert(r.e.ctx.sm.state == UE_SM_INACTIVE);
+    assert(ue_engine_snapshot(&r.e)->host_session_gen == host0 + 1);
+
+    /* The same command again, the session still INACTIVE: a Complete. */
+    before = r.ul_nas;
+    send_release_command(&r, &s, psi, pti, 36);
+    assert(rig_wait_ul(&r, before, 3000));
+    n = rig_unprotect_ul(&r, &s, plain, sizeof(plain));
+    assert(n > 0 && ul_sm_type(plain, n, &np, &nt) == SM_MT_REL_COMPLETE);
+    assert(np == psi && nt == pti);
+
+    /* The same PSI with another PTI: #43. */
+    before = r.ul_nas;
+    send_release_command(&r, &s, psi, (uint8_t)(pti + 1), 36);
+    assert(assert_uplink_status(&r, &s, before, psi, 43) == pti + 1);
+    assert(ue_engine_snapshot(&r.e)->host_session_gen == host0 + 1);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  the Release Command checks run retransmission, PSI, PTI ok\n");
+}
+
+/*
+ * The retransmission window closes when a session is established again on
+ * the context: a release command naming the old release's PSI and PTI is
+ * then no retransmission of anything, and is not answered by a bare Complete
+ * (the new session is not told it was released). Its PTI matches none in
+ * use: STATUS #47, the session stays.
+ */
+static void test_release_last_release_cleared_on_establishment(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint8_t plain[256], psi, pti, p2, t2, acc[64];
+    uint32_t host0;
+    int before, n, an;
+
+    rig_init(&r, "208010123456789");
+    (void)rig_host_session_up(&r, &s);
+    before = r.ul_nas;
+    assert(ue_engine_request_disconnect(&r.e) == 0);
+    (void)rig_settle(&r);
+    assert(rig_wait_ul(&r, before, 3000));
+    n = rig_unprotect_ul(&r, &s, plain, sizeof(plain));
+    assert(n > 0 && ul_sm_type(plain, n, &psi, &pti) == SM_MT_REL_REQUEST);
+    before = r.ul_nas;
+    send_release_command(&r, &s, psi, pti, 36);
+    assert(rig_wait_ul(&r, before, 3000));
+    n = rig_unprotect_ul(&r, &s, plain, sizeof(plain));
+    assert(n > 0 && ul_sm_type(plain, n, &p2, &t2) == SM_MT_REL_COMPLETE);
+    assert(r.e.ctx.sm.state == UE_SM_INACTIVE);
+    assert(r.e.ctx.last_release[0].pti == pti);
+
+    /* Established again, accepted. */
+    before = r.ul_nas;
+    r.e.ctx.data_wanted = true;
+    (void)rig_settle(&r);
+    assert(rig_wait_ul(&r, before, 3000));
+    n = rig_unprotect_ul(&r, &s, plain, sizeof(plain));
+    assert(n > 0 && ul_sm_type(plain, n, &p2, &t2) == SM_MT_EST_REQUEST);
+    an = build_pdu_accept(acc, sizeof(acc), p2, t2);
+    assert(an > 0);
+    send_sm_settle(&r, &s, p2, acc, (size_t)an);
+    assert(rig_pump(&r, 2000, sm_active));
+    assert(r.e.ctx.last_release[0].psi == 0 && r.e.ctx.last_release[0].pti == 0);
+    r.e.ctx.data_wanted = false;
+    host0 = ue_engine_snapshot(&r.e)->host_session_gen;
+
+    before = r.ul_nas;
+    send_release_command(&r, &s, p2, pti, 36);
+    assert_uplink_status(&r, &s, before, p2, 47);
+    assert(r.e.ctx.sm.state == UE_SM_ACTIVE && r.e.ctx.up.has_session);
+    assert(ue_engine_snapshot(&r.e)->host_session_gen == host0);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  a new session closes the release retransmission window ok\n");
+}
+
+/*
+ * A Release Command naming the host's PSI while its establishment is out
+ * (ESTABLISHING) ends that procedure: no session existed, so the host's
+ * generation does not move; the network's release and its cause are
+ * recorded and the PTI is freed. The IMS side is the same
+ * (test_release_ims_psi_while_establishing_keeps_host).
+ */
+static void test_release_host_while_establishing(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint8_t plain[256], psi, pti;
+    uint32_t host0, ims0;
+    int before, n;
+
+    rig_init(&r, "208010123456789");
+    assert(rig_register(&r, &s));
+    host0 = ue_engine_snapshot(&r.e)->host_session_gen;
+    ims0 = ue_engine_snapshot(&r.e)->ims_session_gen;
+    before = r.ul_nas;
+    r.e.ctx.data_wanted = true;
+    (void)rig_settle(&r);
+    assert(rig_wait_ul(&r, before, 3000));
+    n = rig_unprotect_ul(&r, &s, plain, sizeof(plain));
+    assert(n > 0 && ul_sm_type(plain, n, &psi, &pti) == SM_MT_EST_REQUEST);
+    assert(r.e.ctx.sm.state == UE_SM_ESTABLISHING);
+    r.e.ctx.data_wanted = false;
+
+    send_release_command(&r, &s, psi, 0, 36);
+    assert(r.e.ctx.sm.state == UE_SM_INACTIVE && r.e.ctx.sm.pti == 0);
+    assert(!r.e.ctx.up.has_session);
+    assert(ue_engine_snapshot(&r.e)->host_session_gen == host0);
+    assert(ue_engine_snapshot(&r.e)->ims_session_gen == ims0);
+    assert(ue_engine_snapshot(&r.e)->host_release_reason == UE_DROP_NW_RELEASE);
+    assert(ue_engine_snapshot(&r.e)->host_release_cause == 36);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  a Release Command while the host establishes counts no session ok\n");
+}
+
 /* A PSI of 0 is no PDU session identity (§7.3.2 a): ignored, nothing sent,
  * nothing ended. */
 static void test_release_psi0_ignored(void)
@@ -15952,6 +16113,9 @@ int main(void)
     test_release_psi0_ignored();
     test_release_retransmission_completes_only();
     test_release_unknown_pti_sends_status47();
+    test_release_check_order();
+    test_release_last_release_cleared_on_establishment();
+    test_release_host_while_establishing();
     test_release_cause39_reestablishes();
     test_release_cause39_not_wanted_stays_released();
     test_ims_release_clears_pcscf();
