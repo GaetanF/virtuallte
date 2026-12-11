@@ -109,6 +109,10 @@
 #include "../src/ue_engine/ue_types.h"
 
 #include <assert.h>
+#include <unistd.h>
+#if defined(__APPLE__)
+#include <mach/mach.h>
+#endif
 #include <errno.h>
 #include <stdlib.h>
 #include <stdatomic.h>
@@ -11282,6 +11286,28 @@ static void test_rls_loss_service_request_in_flight(void)
  * UE leaves NO-CELL-AVAILABLE and does what the lost connection needs, once.
  */
 
+/* The tests below wait for a count to be reached, not for a time to pass. */
+static int sti_changes_want;
+static uint64_t sti_stale_want;
+
+static bool sti_changes_reached(struct engine_rig *r)
+{
+    return r->ue_sti_changes >= sti_changes_want;
+}
+
+static bool sti_changed_and_acked(struct engine_rig *r)
+{
+    /* two acks counted after the renewal: the gate of the new identity */
+    return r->ue_sti_changes >= sti_changes_want &&
+           (uint32_t)(atomic_load(&r->e.ctx.ran.hb_ack_seq) -
+                      r->e.ctx.sti_ack_base) >= 2;
+}
+
+static bool sti_stale_reached(struct engine_rig *r)
+{
+    return r->e.ctx.dl_dcch_stale >= sti_stale_want;
+}
+
 /* A registered UE with its host session and its connection up, TAI list
  * stored. Returns the host PSI. */
 static uint8_t back_connected_ue(struct engine_rig *r, struct rig_sec *s)
@@ -12126,6 +12152,14 @@ static void test_cell_change_idle_nothing(void)
     printf("  a cell change in idle starts nothing ok\n");
 }
 
+/*
+ * The life of the RLS link identity (STI) across what ends a connection.
+ * The gNB model here (fb_mode) keeps one RRC context per STI, as
+ * UERANSIM's does, and discards an RRCSetupRequest from an STI whose context
+ * lives. Heartbeats of an STI keep its context; more than 2000 ms without
+ * one erases it (checked once per second).
+ */
+
 /* A registered UE with its host session and its connection up, nothing
  * pending, on a gNB model that keeps a context per STI. hb_ms is the
  * heartbeat interval (0: the default 1000 ms), set before the transport
@@ -12145,6 +12179,43 @@ static uint8_t sti_connected_ue(struct engine_rig *r, struct rig_sec *s,
     r->e.ctx.data_wanted = false;
     assert(r->e.ctx.n1_connected && r->e.ctx.rrc_state == UE_RRC_CONNECTED);
     return psi;
+}
+
+/*
+ * The cell is back after a loss in 5GMM-CONNECTED with nothing pending: the
+ * RRCSetupRequest follows the acknowledgements of the new link identity and
+ * is the only one (not discarded, not repeated), the update f carries the
+ * PDU session status and no Uplink data status, and its Accept ends it.
+ * settle_ms: virtual time to run afterwards looking for a second request.
+ */
+static void sti_recover_update_f(struct engine_rig *r, struct rig_sec *s,
+                                 uint8_t psi, uint64_t settle_ms)
+{
+    uint8_t val[256];
+    size_t vlen;
+    int n, discarded = r->fb_discarded;
+
+    back_req0 = r->setup_requests;
+    setups_wanted = r->setup_completes + 1;
+    r->drop_ul = false;
+    r->answer_hb = true;
+    assert(rig_pump(r, 8000, back_setup_left));
+    assert(back_acks >= 2);                 /* the gate was honoured */
+    assert(rig_pump(r, 3000, setups_reached));
+    assert(r->setup_requests == back_req0 + 1);
+    assert(r->fb_discarded == discarded);
+    vlen = back_reg_request(r, s, val, sizeof(val));
+    assert((val[3] & 7) == 2 && !(val[3] & 8));
+    assert(back_ie_u16(val, vlen, 0x50) == (1 << psi));
+    assert(back_ie_u16(val, vlen, 0x40) < 0);
+    back_update_accept(r, s, (uint16_t)(1u << psi));
+    assert(r->e.ctx.mm.procedure == UE_MM_PROC_IDLE &&
+           r->e.ctx.mm.update_status == UE_5U1_UPDATED);
+    assert(r->e.ctx.mm.substate == UE_MM_SUB_NORMAL_SERVICE);
+    n = r->setup_requests;
+    if (settle_ms)
+        (void)rig_run_until(r, settle_ms, 100, NULL);
+    assert(r->setup_requests == n);         /* one recovery, one request */
 }
 
 /* The RLS thread declares the cell lost right after the tick read the link
@@ -12200,6 +12271,421 @@ static void test_loss_during_tick_is_one_rlf_while_connected(void)
     printf("  a loss between two steps of a tick is one radio link failure ok\n");
 }
 
+/*
+ * A silence shorter than the heartbeat timeout is no loss: one heartbeat
+ * goes unanswered (the gNB hears it), the next one is, the cell never
+ * expires, the identity stays and nothing is sent. The timeout is the
+ * default 2000 ms (asserted) raised to 2500 for the silence: with one
+ * heartbeat lost the next ack lands 1 ms before a 2000 ms expiry
+ * (rls_lose_cell), a margin no test can assert on.
+ */
+static void test_rlf_outage_1500ms_no_loss_no_renewal(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint32_t rrc_gen0;
+    int setups;
+
+    (void)sti_connected_ue(&r, &s, true, 0);
+    assert(r.e.ctx.ran.heartbeat_timeout_ms == 2000);
+    ue_ran_transport_test_set_hb_timeout(&r.e.ctx.ran, 2500);
+    rig_sync_hb(&r);
+    rrc_gen0 = r.e.ctx.rrc_gen;
+    setups = r.setup_requests;
+
+    r.answer_hb = false;
+    assert(!rig_pump(&r, 1500, ran_lost));
+    r.answer_hb = true;
+    assert(!rig_pump(&r, 2500, ran_lost));
+    (void)rig_settle(&r);
+    assert(ran_connected(&r));
+    assert(!r.e.ctx.ran_lost_seen && !r.e.ctx.ll_failure_while_connected);
+    assert(r.ue_sti_changes == 0);
+    assert(r.e.ctx.rrc_gen == rrc_gen0 && r.setup_requests == setups);
+    assert(r.fb_discarded == 0 && r.fb_live_n == 1);
+    assert(r.e.ctx.mm.substate == UE_MM_SUB_NORMAL_SERVICE);
+    assert(r.e.ctx.rrc_state == UE_RRC_CONNECTED);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  a 1500 ms silence is no loss and keeps the identity ok\n");
+}
+
+/*
+ * The link is lost for 2500 ms in both directions while the UE is 5GMM-
+ * CONNECTED with nothing pending, on the default heartbeat timeout: a radio
+ * link failure (LOST at about 2000 ms), one new identity, one
+ * RRCSetupRequest after the acknowledgements of the new identity, not
+ * discarded, and the update f (§5.5.1.3.2 f) accepted.
+ */
+static void test_rlf_outage_2500ms_renews_once(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint8_t psi;
+    uint64_t sti0, t0;
+    uint32_t rrc_gen0;
+
+    psi = sti_connected_ue(&r, &s, true, 0);
+    assert(r.e.ctx.ran.heartbeat_timeout_ms == 2000);
+    sti0 = r.ue_sti_seen;
+    rrc_gen0 = r.e.ctx.rrc_gen;
+    assert(r.fb_ctx_sti == sti0);
+
+    r.drop_ul = true;
+    r.answer_hb = false;
+    t0 = mono_now_ms();
+    assert(rig_pump(&r, 2400, ran_lost));
+    (void)rig_pump(&r, t0 + 2500 - mono_now_ms(), NULL);
+    assert(ran_lost(&r));
+    (void)rig_settle(&r);
+    assert(r.e.ctx.ll_failure_while_connected);   /* lost while CONNECTED */
+    assert(r.e.ctx.rrc_gen == rrc_gen0 + 1);      /* the renewal */
+
+    sti_recover_update_f(&r, &s, psi, 4000);
+    printf("  2500 ms outage: STI changes %d, discarded %d, setups %d\n",
+           r.ue_sti_changes, r.fb_discarded, r.setup_requests);
+    assert(r.ue_sti_changes == 1 && r.ue_sti_seen != sti0);
+    assert(r.fb_discarded == 0);
+    assert(r.e.ctx.rrc_gen == rrc_gen0 + 3);      /* renewal, request, setup */
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  a 2500 ms outage renews the identity once, update f ok\n");
+}
+
+/*
+ * A long loss renews once, not once per heartbeat or per timer: 30 s of
+ * virtual time and a few real heartbeats later the identity is the one of
+ * the renewal, no request was sent into the silence, the engine did not
+ * spin, and the cell's return still recovers with one request.
+ */
+static void test_rlf_outage_30s_renews_once(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint8_t psi;
+    uint32_t rrc_gen;
+    int setups;
+
+    psi = sti_connected_ue(&r, &s, true, 0);
+    rls_lose_cell(&r);
+    ue_ran_transport_test_set_hb_timeout(&r.e.ctx.ran, 30000);
+    sti_changes_want = 1;
+    assert(rig_pump(&r, 3000, sti_changes_reached));
+    assert(r.ue_sti_changes == 1);               /* the one renewal */
+    rrc_gen = r.e.ctx.rrc_gen;
+    setups = r.setup_requests;
+
+    (void)rig_run_until(&r, 30000, 500, NULL);
+    (void)rig_pump(&r, 3000, NULL);
+    assert(ran_lost(&r));
+    assert(r.ue_sti_changes == 1 && r.e.ctx.rrc_gen == rrc_gen);
+    assert(r.setup_requests == setups);
+    assert(r.e.ctx.mm.substate == UE_MM_SUB_NO_CELL_AVAILABLE);
+    assert(r.settle_capped == 0);
+    rig_assert_no_spin(&r);
+
+    sti_recover_update_f(&r, &s, psi, 0);
+    assert(r.ue_sti_changes == 1);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  a 30 s outage renews the identity once ok\n");
+}
+
+/* The context of the old identity is gone (the gNB model's own expiry). */
+static bool one_discarded(struct engine_rig *r)
+{
+    return r->fb_discarded >= 1;
+}
+
+static bool sti_changed_once(struct engine_rig *r)
+{
+    return r->ue_sti_changes >= 1;
+}
+
+static bool sti_old_ctx_gone(struct engine_rig *r)
+{
+    return r->fb_live_n == 0;
+}
+
+/*
+ * One-way loss: the gNB hears the UE and its acks are lost. The UE's cell
+ * expires (LOST), a new identity is taken; the gNB's context of the old one,
+ * kept alive by the old heartbeats until the renewal, then expires within
+ * 3200 ms of the last of them (no orphan). The cell's return is answered
+ * with the new identity: one request, not discarded, update f accepted.
+ */
+static void test_one_way_loss_renews_and_old_context_expires(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint8_t psi;
+    uint64_t sti0, last_old_hb, t_ren;
+
+    psi = sti_connected_ue(&r, &s, true, 0);
+    sti0 = r.ue_sti_seen;
+    assert(r.fb_live_n == 1 && r.fb_live[0].sti == sti0);
+
+    r.answer_hb = false;                         /* drop_ul stays false */
+    assert(rig_pump(&r, 5000, ran_lost));
+    (void)rig_settle(&r);
+    assert(r.e.ctx.ll_failure_while_connected);
+    /* The new identity's heartbeats are heard; the old ones have ended. */
+    assert(rig_pump(&r, 3000, sti_changed_once));
+    t_ren = mono_now_ms();
+    assert(r.fb_live_n == 1 && r.fb_live[0].sti == sti0);   /* kept alive */
+    last_old_hb = r.fb_live[0].last_hb_ms;
+
+    assert(rig_pump(&r, 3600, sti_old_ctx_gone));
+    printf("  one-way loss: the old context erased %llu ms after its last "
+           "heartbeat (%llu ms after the renewal was heard)\n",
+           (unsigned long long)(mono_now_ms() - last_old_hb),
+           (unsigned long long)(mono_now_ms() - t_ren));
+    assert(mono_now_ms() - last_old_hb > 2000);
+    assert(mono_now_ms() - last_old_hb < 3200 + 400);
+    assert(mono_now_ms() - t_ren < 3200);      /* no orphan after the renewal */
+    assert(r.fb_live_n == 0);
+
+    sti_recover_update_f(&r, &s, psi, 4000);
+    assert(r.ue_sti_changes == 1 && r.fb_discarded == 0);
+    assert(r.fb_live_n == 1 && r.fb_live[0].sti == r.ue_sti_seen);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  a one-way loss renews the identity, no orphan context ok\n");
+}
+
+/*
+ * T3540 runs after the update f's Accept (§5.3.1.3 b) with nobody to
+ * release N1: its expiry is a local release, which takes a new identity.
+ * The user data the host then sends asks for the connection, and its
+ * RRCSetupRequest is not discarded by the gNB that still holds the old
+ * identity's context.
+ */
+static void test_t3540_local_release_renews_sti(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint8_t psi;
+    uint64_t t3540;
+    uint32_t rrc_gen0;
+    int changes0;
+
+    psi = sti_connected_ue(&r, &s, true, 0);
+    rls_lose_cell(&r);
+    ue_ran_transport_test_set_hb_timeout(&r.e.ctx.ran, 30000);
+    sti_recover_update_f(&r, &s, psi, 0);
+    assert(ue_nas_timer_running(&r.e.ctx.mm.timers.t3540));
+    t3540 = r.e.ctx.mm.timers.t3540.expires_ms;
+    changes0 = r.ue_sti_changes;
+    rrc_gen0 = r.e.ctx.rrc_gen;
+    assert(r.fb_live_n >= 1);
+
+    assert(rig_run_until(&r, t3540 - rig_now(&r) + 1000, 100, n1_released));
+    assert(rig_now(&r) >= t3540);
+    assert(r.e.ctx.rrc_gen != rrc_gen0);
+    assert(r.e.ctx.sti_ack_wait);                /* a new, unacknowledged id */
+    sti_changes_want = changes0 + 1;
+    assert(rig_pump(&r, 3000, sti_changed_and_acked));
+    printf("  T3540 expiry: STI changes %d -> %d, discarded %d\n", changes0,
+           r.ue_sti_changes, r.fb_discarded);
+    assert(r.ue_sti_changes == changes0 + 1);
+
+    setups_wanted = r.setup_completes + 1;
+    assert(host_ul_packet(&r) < 0);
+    assert(rig_pump(&r, 5000, setups_reached));
+    assert(r.fb_discarded == 0);
+    assert(!r.e.ctx.sti_ack_wait && r.fb_live_n >= 1);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  a T3540 local release renews the identity ok\n");
+}
+
+/*
+ * A dedicated downlink of the old connection arriving after the renewal (a
+ * protected NAS message, an RRCRelease) belongs to no connection: dropped
+ * and counted, nothing answered, no second renewal.
+ */
+static void test_stale_dcch_after_renewal_dropped(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint64_t stale0;
+    uint32_t rrc_gen;
+    int uls, setups;
+
+    (void)sti_connected_ue(&r, &s, true, 0);
+    rls_lose_cell(&r);
+    ue_ran_transport_test_set_hb_timeout(&r.e.ctx.ran, 30000);
+    r.answer_hb = true;
+    assert(rig_pump(&r, 5000, ran_connected));
+    r.hold_acks = true;     /* the gate of the new identity stays shut */
+    assert(r.e.ctx.rrc_state == UE_RRC_IDLE && r.e.ctx.sti_ack_wait);
+    stale0 = r.e.ctx.dl_dcch_stale;
+    rrc_gen = r.e.ctx.rrc_gen;
+    uls = r.ul_nas;
+    setups = r.setup_requests;
+
+    rig_send_protected_dl(&r, &s, 2, cuc_ack, sizeof(cuc_ack));
+    sti_stale_want = stale0 + 1;
+    assert(rig_pump(&r, 3000, sti_stale_reached));
+    assert(r.e.ctx.dl_dcch_stale == stale0 + 1);
+    rig_send_rrc_release(&r);
+    sti_stale_want = stale0 + 2;
+    assert(rig_pump(&r, 3000, sti_stale_reached));
+    assert(r.e.ctx.dl_dcch_stale == stale0 + 2);
+    assert(r.ul_nas == uls && r.e.ctx.rrc_gen == rrc_gen);
+    assert(r.setup_requests == setups && r.e.ctx.sti_ack_wait);
+    assert(r.ue_sti_changes <= 1);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  a stale dedicated downlink after the renewal is dropped ok\n");
+}
+
+/*
+ * A cell change in CONNECTED keeps the identity (the new gNB holds no
+ * context of it); the update f on the new cell is answered. The return to
+ * the old cell, which the heartbeats of the same identity keep alive, is
+ * the external limitation of the gNB (it discards the request of an
+ * identity it holds): the request is discarded and repeated on the 3 s
+ * setup retry, the UE stays registered, no crash, no loop.
+ */
+static void test_cell_change_keeps_sti_return_to_live_cell_discarded(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint8_t psi;
+    uint64_t sti0, sti_a;
+    int setups, n;
+
+    psi = sti_connected_ue(&r, &s, true, 0);
+    sib1_send(&r, 1);
+    sti0 = r.ue_sti_seen;
+    sti_a = r.sti;
+    ue_ran_transport_test_set_hb_timeout(&r.e.ctx.ran, 30000);
+
+    /* The new cell's gNB holds no context of this identity. */
+    r.fb_ctx_sti = 0;
+    r.fb_live_n = 0;
+    cell_change_to_b(&r);
+    sti_recover_update_f(&r, &s, psi, 0);
+    assert(serving_sti2(&r));
+    assert(r.ue_sti_seen == sti0 && r.ue_sti_changes == 0);   /* kept */
+    assert(r.fb_discarded == 0);
+
+    /* Back to the old cell, whose gNB still holds the context. */
+    setups = r.setup_requests;
+    loopback_gnb_send_hb_ack(&r.gnb, &r.ue, sti_a, -40);
+    r.sti = sti_a;
+    assert(rig_pump(&r, 5000, one_discarded));
+    printf("  return to the live cell: discarded %d, setups %d -> %d, "
+           "sub=%d\n", r.fb_discarded, setups, r.setup_requests,
+           (int)r.e.ctx.mm.substate);
+    assert(r.ue_sti_seen == sti0 && r.ue_sti_changes == 0);
+    (void)rig_run_until(&r, 9000, 100, NULL);
+    n = r.setup_requests - setups;
+    printf("  ... %d request(s) in 9 virtual s\n", n);
+    assert(n >= 1 && n <= 6);                  /* retried on the 3 s timer */
+    assert(r.e.ctx.mm.state == UE_MM_REGISTERED_HOME);
+    assert(r.e.ctx.mm.substate == UE_MM_SUB_NORMAL_SERVICE ||
+           r.e.ctx.mm.substate == UE_MM_SUB_ATTEMPTING_REGISTRATION_UPDATE);
+    assert(r.e.ctx.sm.state == UE_SM_ACTIVE);
+    assert(r.settle_capped == 0);
+    rig_assert_no_spin(&r);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  a cell change keeps the identity; the return to a live cell "
+           "is the recorded limitation ok\n");
+}
+
+/* The resident set of the process now, in KiB (0: not measurable). The
+ * peak (getrusage ru_maxrss) never falls and may come from the set-up, so
+ * it cannot show the growth of a loop. */
+static long sti_rss_kib(void)
+{
+#if defined(__APPLE__)
+    struct mach_task_basic_info info;
+    mach_msg_type_number_t n = MACH_TASK_BASIC_INFO_COUNT;
+
+    if (task_info(mach_task_self(), MACH_TASK_BASIC_INFO,
+                  (task_info_t)&info, &n) != KERN_SUCCESS)
+        return 0;
+    return (long)(info.resident_size / 1024);
+#else
+    long pages = 0, total = 0;
+    FILE *f = fopen("/proc/self/statm", "r");
+
+    if (!f)
+        return 0;
+    if (fscanf(f, "%ld %ld", &total, &pages) != 2)
+        pages = 0;
+    fclose(f);
+    return pages * (sysconf(_SC_PAGESIZE) / 1024);
+#endif
+}
+
+#define STI_CYCLES 50
+
+/*
+ * Fifty radio link failures, each recovered by its update f: fifty
+ * renewals, never more than two contexts held by the gNB model (the old
+ * identity's, until it expires, and the new one's), one request per
+ * recovery, none discarded. The RLS clock is scaled (200 ms heartbeats, 500
+ * ms timeout, the gNB model's expiry 500 ms checked every 200 ms) so that
+ * the cycles take about a second each; losses alternate one-way and both
+ * ways. The memory the process holds does not grow: the resident set
+ * between the 10th and the 50th cycle (the first ones are warm-up) grows
+ * by less than 64 KiB. The current resident set is read (mach task_info,
+ * /proc/self/statm), not the peak; the macOS value is stable at the page
+ * granularity and asserted, the Linux one is printed.
+ */
+static void test_rlf_50_cycles_renew_50_times_no_growth(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint8_t psi;
+    long rss10 = 0, rss50;
+
+    psi = sti_connected_ue(&r, &s, true, 200);
+    r.fb_expire_ms = 500;
+    r.fb_check_ms = 200;
+    for (int c = 1; c <= STI_CYCLES; c++) {
+        r.answer_hb = false;
+        r.drop_ul = (c % 2 == 0);
+        ue_ran_transport_test_set_hb_timeout(&r.e.ctx.ran, 500);
+        assert(rig_pump(&r, 5000, ran_lost));
+        ue_ran_transport_test_set_hb_timeout(&r.e.ctx.ran, 30000);
+        (void)rig_settle(&r);
+        assert(r.e.ctx.ll_failure_while_connected);
+        sti_recover_update_f(&r, &s, psi, 0);
+        assert(r.ue_sti_changes == c);
+        assert(r.fb_live_max <= 2);
+        if (c == 10)
+            rss10 = sti_rss_kib();
+    }
+    rss50 = sti_rss_kib();
+    printf("  %d cycles: %d renewals, max live contexts %d, discarded %d, "
+           "RSS %ld KiB at cycle 10, %ld KiB at cycle 50 (+%ld KiB)\n",
+           STI_CYCLES, r.ue_sti_changes, r.fb_live_max, r.fb_discarded,
+           rss10, rss50, rss50 - rss10);
+    assert(r.ue_sti_changes == STI_CYCLES);
+    assert(r.fb_live_max <= 2 && r.fb_discarded == 0);
+#if defined(__APPLE__)
+    assert(rss50 - rss10 < 64);
+#else
+    fprintf(stderr, "  [INFO] RSS growth cycle 10 -> 50: %ld KiB (not "
+            "asserted on this platform)\n", rss50 - rss10);
+#endif
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  fifty radio link failures: fifty renewals, no growth ok\n");
+}
 
 /* A gNB heard before the loss: its tracking area is known when the cell
  * returns, and an area outside the registration area gives the mobility
@@ -13751,6 +14237,14 @@ int main(void)
     test_cell_change_uses_new_cell_tac();
     test_cell_change_idle_nothing();
     test_loss_during_tick_is_one_rlf_while_connected();
+    test_rlf_outage_1500ms_no_loss_no_renewal();
+    test_rlf_outage_2500ms_renews_once();
+    test_rlf_outage_30s_renews_once();
+    test_one_way_loss_renews_and_old_context_expires();
+    test_t3540_local_release_renews_sti();
+    test_stale_dcch_after_renewal_dropped();
+    test_cell_change_keeps_sti_return_to_live_cell_discarded();
+    test_rlf_50_cycles_renew_50_times_no_growth();
     test_cell_change_during_setup_request_waits();
     test_cell_change_same_gnb_renews_once();
     test_back_after_idle_loss_nothing();

@@ -346,12 +346,21 @@ struct engine_rig {
     bool drop_ul;                   /* the uplink is lost: nothing is heard */
     uint64_t gnb_last_hb_rx_ms;     /* real ms of the last UE heartbeat */
     uint64_t ue_sti_seen;           /* STI of the last UE heartbeat */
+    int ue_sti_changes;             /* times a heartbeat's STI differed from it */
     bool core_silent;               /* RRCSetupComplete accepted, no NAS ever */
     bool fb_mode;                   /* keep an RRC context per STI */
     uint64_t fb_ctx_sti;            /* STI holding the context, 0 = none */
     uint64_t fb_ctx_last_hb_ms;     /* real ms of its last heartbeat */
     uint64_t fb_next_check_ms;      /* real ms of the next expiry check */
     int fb_discarded;               /* RRCSetupRequests discarded */
+    /* Every context the gNB model holds, one per STI (fb_ctx_sti above is
+     * the one the discard rule reads): their number and its high-water
+     * mark are what a test bounds. fb_expire_ms and fb_check_ms (0: 2000
+     * and 1000) scale the expiry for the tests that run on a scaled RLS
+     * clock. */
+    struct { uint64_t sti, last_hb_ms; } fb_live[8];
+    int fb_live_n, fb_live_max;
+    uint64_t fb_expire_ms, fb_check_ms;
     /* Acknowledgements held back (hold_acks): the UE STI of each heartbeat
      * and who it came from, released one by one (rig_release_held) or
      * dropped. Only the serving cell's (this rig's sti) are held. */
@@ -606,6 +615,26 @@ static inline void rig_send_rrc_release(struct engine_rig *r)
     r->dl_sent++;
     r->last_dl_ms = rig_now(r);
     r->fb_ctx_sti = 0;            /* the context goes with the release */
+    r->fb_live_n = 0;
+}
+
+/* The context table: the context of sti is created or kept fresh. */
+static inline void rig_fb_live_touch(struct engine_rig *r, uint64_t sti,
+                                     bool create, uint64_t now)
+{
+    for (int i = 0; i < r->fb_live_n; i++)
+        if (r->fb_live[i].sti == sti) {
+            r->fb_live[i].last_hb_ms = now;
+            return;
+        }
+    if (!create)
+        return;
+    assert(r->fb_live_n < 8);
+    r->fb_live[r->fb_live_n].sti = sti;
+    r->fb_live[r->fb_live_n].last_hb_ms = now;
+    r->fb_live_n++;
+    if (r->fb_live_n > r->fb_live_max)
+        r->fb_live_max = r->fb_live_n;
 }
 
 /* PCCH-Message Paging, one ng-5G-S-TMSI record per s_tmsi48 entry (n of
@@ -625,12 +654,20 @@ static inline void rig_send_paging(struct engine_rig *r,
 static inline void rig_fb_check(struct engine_rig *r)
 {
     uint64_t now = mono_now_ms();
+    uint64_t expire = r->fb_expire_ms ? r->fb_expire_ms : 2000;
+    uint64_t check = r->fb_check_ms ? r->fb_check_ms : 1000;
 
-    if (!r->fb_mode || r->fb_ctx_sti == 0 || now < r->fb_next_check_ms)
+    if (!r->fb_mode || (r->fb_ctx_sti == 0 && r->fb_live_n == 0) ||
+        now < r->fb_next_check_ms)
         return;
-    r->fb_next_check_ms = now + 1000;
-    if (now - r->fb_ctx_last_hb_ms > 2000)
+    r->fb_next_check_ms = now + check;
+    if (r->fb_ctx_sti != 0 && now - r->fb_ctx_last_hb_ms > expire)
         r->fb_ctx_sti = 0;
+    for (int i = 0; i < r->fb_live_n;)
+        if (now - r->fb_live[i].last_hb_ms > expire)
+            r->fb_live[i] = r->fb_live[--r->fb_live_n];
+        else
+            i++;
 }
 
 /* A second cell (must be called before the radio is on): the UE gets a
@@ -708,9 +745,14 @@ static inline bool rig_serve(struct engine_rig *r, int timeout_ms)
     r->ue_known = true;
     if (type == UE_RLS_HEARTBEAT) {
         r->gnb_last_hb_rx_ms = mono_now_ms();
+        if (r->ue_sti_seen != 0 && r->ue_sti_seen != msg.u.heartbeat.sti)
+            r->ue_sti_changes++;
         r->ue_sti_seen = msg.u.heartbeat.sti;
         if (r->fb_mode && r->fb_ctx_sti == msg.u.heartbeat.sti)
             r->fb_ctx_last_hb_ms = r->gnb_last_hb_rx_ms;
+        if (r->fb_mode)
+            rig_fb_live_touch(r, msg.u.heartbeat.sti, false,
+                              r->gnb_last_hb_rx_ms);
         if (r->answer_hb) {
             if (r->hold_acks) {
                 assert(r->held_count < 16);
@@ -744,7 +786,10 @@ static inline bool rig_serve(struct engine_rig *r, int timeout_ms)
         if (r->fb_mode) {
             r->fb_ctx_sti = msg.u.pdu_tx.sti;
             r->fb_ctx_last_hb_ms = mono_now_ms();
-            r->fb_next_check_ms = r->fb_ctx_last_hb_ms + 1000;
+            r->fb_next_check_ms = r->fb_ctx_last_hb_ms +
+                                  (r->fb_check_ms ? r->fb_check_ms : 1000);
+            rig_fb_live_touch(r, msg.u.pdu_tx.sti, true,
+                              r->fb_ctx_last_hb_ms);
         }
         r->awaiting_complete = true;
         if (r->answer_setup)

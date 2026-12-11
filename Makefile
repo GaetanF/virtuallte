@@ -270,19 +270,24 @@ check-daemon: $(TARGET)
 	@$(RUN_IN) --name ctl_daemon_test -- tests/ctl_daemon_test.sh ./$(TARGET)
 endif
 
-# Several real daemons driven by the vlte CLI (about 2 s).
+# Several real daemons driven by the vlte CLI (about 2 s), then four of them
+# against one scripted gNB, each with its own RLS link identity (about 10 s).
 ifeq ($(UNAME_S),Darwin)
 check-instances:
 	@$(RUN_IN) --name vlte_multi_instance_test -- echo "SKIP tests/vlte_multi_instance_test.sh: the daemon does not build on $(UNAME_S) (needs <linux/usb/raw_gadget.h>)"
+	@$(RUN_IN) --name vlte_sti_instances_test -- echo "SKIP tests/vlte_sti_instances_test.sh: the daemon does not build on $(UNAME_S) (needs <linux/usb/raw_gadget.h>)"
 else ifeq ($(HAVE_PJSIP),0)
 check-instances:
 	@$(RUN_IN) --name vlte_multi_instance_test -- echo "SKIP tests/vlte_multi_instance_test.sh: the daemon needs PJSIP (pkg-config libpjproject not found)"
+	@$(RUN_IN) --name vlte_sti_instances_test -- echo "SKIP tests/vlte_sti_instances_test.sh: the daemon needs PJSIP (pkg-config libpjproject not found)"
 else ifeq ($(HAVE_LIBCRYPTO),0)
 check-instances:
 	@$(RUN_IN) --name vlte_multi_instance_test -- echo "SKIP tests/vlte_multi_instance_test.sh: the daemon needs OpenSSL (pkg-config 'libcrypto >= 3.0' not found)"
+	@$(RUN_IN) --name vlte_sti_instances_test -- echo "SKIP tests/vlte_sti_instances_test.sh: the daemon needs OpenSSL (pkg-config 'libcrypto >= 3.0' not found)"
 else
-check-instances: $(TARGET)
+check-instances: $(TARGET) tools/bench/fake_core
 	@$(RUN_IN) --name vlte_multi_instance_test -- tests/vlte_multi_instance_test.sh ./$(TARGET)
+	@$(RUN_IN) --name vlte_sti_instances_test -- tests/vlte_sti_instances_test.sh ./$(TARGET) tools/bench/fake_core
 endif
 
 # The daemon carries no test seam (VLTE_TEST_HOOKS): checked on its symbols
