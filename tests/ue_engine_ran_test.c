@@ -11321,6 +11321,8 @@ static void t3580_retx_while_idle(bool ims)
     before = r.ul_nas;
     due = sm->next_step_deadline_ms;
     assert(due > rig_now(&r));
+    /* The expiry wakes the engine by itself (no reliance on a backstop). */
+    assert(ue_engine_next_deadline(&r.e) == due);
 
     /* Idle up to the expiry: nothing leaves. The expiry asks for the
      * connection, once. */
@@ -11596,6 +11598,154 @@ static void test_not_forwarded_other_no_update_engine(void)
     }
     printf("  a release request not forwarded for another cause: local "
            "release only ok\n");
+}
+
+static bool ims_sm_inactive(struct engine_rig *r)
+{
+    return r->e.ctx.sm_ims.state == UE_SM_INACTIVE;
+}
+
+static bool ims_rel_retx_reached(struct engine_rig *r)
+{
+    return r->e.ctx.sm_ims.rel_retx_count >= rel_retx_target;
+}
+
+/*
+ * The IMS session's release goes the host's way to its end (§6.4.3.5 a):
+ * four retransmissions with the same PSI and PTI, and the fifth expiry
+ * releases it locally, counts the IMS generation alone, and asks the
+ * registration update, whose PDU session status keeps the host's PSI and
+ * drops the IMS one. The host's session is untouched.
+ */
+static void test_t3582_ims_end_requests_update(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint8_t plain[256], psi, pti, p2, t2, ims_psi, host_psi;
+    uint32_t host0, ims0;
+    uint64_t left;
+    int before, n, status;
+
+    rig_init(&r, "208010123456789");
+    ims_psi = rig_both_sessions_up(&r, &s);
+    host_psi = (uint8_t)r.e.ctx.sm.psi;
+    host0 = ue_engine_snapshot(&r.e)->host_session_gen;
+    ims0 = ue_engine_snapshot(&r.e)->ims_session_gen;
+
+    before = r.ul_nas;
+    ue_sm_request_disconnect(&r.e.ctx.sm_ims);
+    (void)rig_settle(&r);
+    assert(rig_wait_ul(&r, before, 3000));
+    n = rig_unprotect_ul(&r, &s, plain, sizeof(plain));
+    assert(n > 0 && ul_sm_type(plain, n, &psi, &pti) == SM_MT_REL_REQUEST);
+    assert(psi == ims_psi && r.e.ctx.sm_ims.pti == pti);
+
+    for (rel_retx_target = 1; rel_retx_target <= 4; rel_retx_target++) {
+        left = r.e.ctx.sm_ims.next_step_deadline_ms - rig_now(&r);
+        (void)rig_run_until(&r, left - 1000, 100, ims_sm_inactive);
+        assert(r.e.ctx.sm_ims.state == UE_SM_RELEASING);
+        before = r.ul_nas;
+        assert(rig_run_until(&r, 1200, 100, ims_rel_retx_reached));
+        assert(rig_wait_ul(&r, before, 3000));
+        n = rig_unprotect_ul(&r, &s, plain, sizeof(plain));
+        assert(n > 0 && ul_sm_type(plain, n, &p2, &t2) == SM_MT_REL_REQUEST);
+        assert(p2 == psi && t2 == pti);
+    }
+    assert(ue_engine_snapshot(&r.e)->ims_session_gen == ims0);
+    left = r.e.ctx.sm_ims.next_step_deadline_ms - rig_now(&r);
+    (void)rig_run_until(&r, left - 1000, 100, ims_sm_inactive);
+    assert(r.e.ctx.sm_ims.state == UE_SM_RELEASING);
+    before = r.ul_nas;
+    assert(rig_run_until(&r, 1200, 100, ims_sm_inactive));
+    assert(ue_engine_snapshot(&r.e)->ims_session_gen == ims0 + 1);
+    assert(ue_engine_snapshot(&r.e)->ims_release_reason == UE_DROP_LOCAL_T3582);
+    assert(ue_engine_snapshot(&r.e)->host_session_gen == host0);
+    assert(r.e.ctx.sm.state == UE_SM_ACTIVE && r.e.ctx.up.has_session);
+
+    assert(rig_wait_ul(&r, before, 3000));
+    n = rig_unprotect_ul(&r, &s, plain, sizeof(plain));
+    assert(n > 0 && ul_is(plain, n, 0x41));
+    assert((plain[3] & 7) == 2);
+    status = reg_request_pdu_status(plain, (size_t)n);
+    assert(status >= 0 && !(status & (1 << ims_psi)) &&
+           (status & (1 << host_psi)));
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  an IMS T3582 end: local release, its generation alone, "
+           "update ok\n");
+}
+
+/*
+ * A release that cannot be built (the session has no PSI to name) is no
+ * procedure: the session ends locally at once. It is no T3582 end: its
+ * recorded reason says so, and no registration update follows.
+ */
+static void test_release_cannot_be_built_ends_locally(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint32_t gen0;
+    int before;
+
+    rig_init(&r, "208010123456789");
+    (void)rig_host_session_up(&r, &s);
+    r.e.ctx.data_wanted = false;
+    gen0 = ue_engine_snapshot(&r.e)->host_session_gen;
+    before = r.ul_nas;
+    r.e.ctx.sm.psi = 0;                  /* no PSI of a session to name */
+    assert(ue_engine_request_disconnect(&r.e) == 0);
+    (void)rig_settle(&r);
+    assert(r.e.ctx.sm.state == UE_SM_INACTIVE && !r.e.ctx.up.has_session);
+    assert(ue_engine_snapshot(&r.e)->host_session_gen == gen0 + 1);
+    assert(ue_engine_snapshot(&r.e)->host_release_reason == UE_DROP_LOCAL_END);
+    (void)rig_pump(&r, 500, NULL);
+    (void)rig_settle(&r);
+    assert(r.ul_nas == before);          /* no request, no update */
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  a release that cannot be built ends locally, not as T3582 ok\n");
+}
+
+/*
+ * A release request held for want of an active NAS security context is not
+ * at the network: nothing leaves, no T3582 runs, and the engine has no 5GSM
+ * deadline for it. When a context is active again the request leaves with
+ * a fresh T3582, and the release goes on to its end.
+ */
+static void test_held_release_leaves_with_the_security_context(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint8_t plain[256], psi, pti;
+    int before, n;
+
+    rig_init(&r, "208010123456789");
+    (void)rig_host_session_up(&r, &s);
+    r.e.ctx.data_wanted = false;
+    before = r.ul_nas;
+    r.e.ctx.nas_sec.active = false;
+    assert(ue_engine_request_disconnect(&r.e) == 0);
+    (void)rig_settle(&r);
+    (void)rig_run_until(&r, 120000, 1000, NULL);
+    assert(r.e.ctx.sm.state == UE_SM_RELEASING && r.e.ctx.sm.request_unsent);
+    assert(r.e.ctx.sm.next_step_deadline_ms == 0 &&
+           r.e.ctx.sm.rel_retx_count == 0 && r.ul_nas == before);
+    assert(r.e.ctx.up.has_session);
+
+    r.e.ctx.nas_sec.active = true;
+    (void)rig_settle(&r);
+    assert(rig_wait_ul(&r, before, 3000));
+    n = rig_unprotect_ul(&r, &s, plain, sizeof(plain));
+    assert(n > 0 && ul_sm_type(plain, n, &psi, &pti) == SM_MT_REL_REQUEST);
+    assert(!r.e.ctx.sm.request_unsent && r.e.ctx.sm.next_step_deadline_ms != 0 &&
+           r.e.ctx.sm.rel_retx_count == 0);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  a held release leaves with the security context, T3582 from "
+           "the send ok\n");
 }
 
 /*
@@ -16413,6 +16563,9 @@ int main(void)
     test_t3540_holds_t3582_retransmission();
     test_not_forwarded_routing_updates();
     test_not_forwarded_other_no_update_engine();
+    test_t3582_ims_end_requests_update();
+    test_release_cannot_be_built_ends_locally();
+    test_held_release_leaves_with_the_security_context();
     test_ims_t3580_across_rlf_keeps_psi_pti();
     test_t3540_holds_both_contexts_requests();
     test_update_status_follows_ims_context();

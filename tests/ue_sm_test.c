@@ -323,6 +323,49 @@ static void test_t3582_waits_for_the_send(void)
     printf("  T3582 runs from the send, not while the request is held ok\n");
 }
 
+/*
+ * A release request that never left (no security context) has exits that do
+ * not depend on one: the network's release ends it with no timer to stop,
+ * and 5GMM leaving REGISTERED ends the session with it (§6.1.1). Neither
+ * counts a T3582 expiry, nor asks the registration update.
+ */
+static void test_held_release_exits(void)
+{
+    struct ue_sm_ctx sm;
+
+    reset();
+    ue_sm_init(&sm, "internet");
+    ue_sm_request_connect(&sm, "internet");
+    assert(tick(&sm, 0) == UE_SM_RES_NONE);
+    ue_sm_on_pdu_session_established(&sm);
+    g_security = false;
+    ue_sm_request_disconnect(&sm);
+    assert(tick(&sm, 0) == UE_SM_RES_NONE);
+    assert(sm.state == UE_SM_RELEASING && sm.request_unsent);
+
+    /* The network's release command ends it; nothing is owed after. */
+    ue_sm_on_pdu_session_released(&sm);
+    assert(sm.state == UE_SM_INACTIVE && !sm.request_unsent &&
+           sm.next_step_deadline_ms == 0 && sm.pti == 0);
+    g_security = true;
+    assert(tick(&sm, 100000) == UE_SM_RES_NONE && g_rel_n == 0);
+
+    /* 5GMM leaving REGISTERED ends it, with no update asked. */
+    reset();
+    ue_sm_init(&sm, "internet");
+    ue_sm_request_connect(&sm, "internet");
+    assert(tick(&sm, 0) == UE_SM_RES_NONE);
+    ue_sm_on_pdu_session_established(&sm);
+    g_security = false;
+    ue_sm_request_disconnect(&sm);
+    assert(tick(&sm, 0) == UE_SM_RES_NONE);
+    assert(sm.state == UE_SM_RELEASING && sm.request_unsent);
+    assert(ue_sm_tick(&sm, 50000, false, false, false) == UE_SM_RES_DROPPED);
+    assert(sm.state == UE_SM_INACTIVE && !sm.request_unsent &&
+           sm.next_step_deadline_ms == 0 && g_rel_n == 0);
+    printf("  a held release ends with the network's command or with 5GMM ok\n");
+}
+
 /* A retransmission whose expiry falls while N1 cannot carry NAS signalling
  * waits for it and counts once; the fifth expiry, a local end, does not. */
 static void test_t3582_expiry_waits_for_n1(void)
@@ -356,7 +399,7 @@ static void test_not_forwarded_routing_requests_m(void)
 
     reset();
     host_releasing(&sm);
-    assert(ue_sm_on_not_forwarded(&sm, 90, true) ==
+    assert(ue_sm_on_not_forwarded(&sm, 90) ==
            (UE_SM_RES_DROPPED | UE_SM_RES_LOCAL_RELEASE |
             UE_SM_RES_REQUEST_UPDATE_M));
     assert(sm.state == UE_SM_INACTIVE && sm.pti == 0 &&
@@ -376,7 +419,7 @@ static void test_not_forwarded_other_no_update(void)
 
         reset();
         host_releasing(&sm);
-        assert(ue_sm_on_not_forwarded(&sm, causes[i], false) ==
+        assert(ue_sm_on_not_forwarded(&sm, causes[i]) ==
                (UE_SM_RES_DROPPED | UE_SM_RES_LOCAL_RELEASE));
         assert(sm.state == UE_SM_INACTIVE && sm.pti == 0);
         assert(tick(&sm, 16000) == UE_SM_RES_NONE && g_rel_n == 1);
@@ -387,7 +430,7 @@ static void test_not_forwarded_other_no_update(void)
         reset();
         ims_init(&sm, 2);
         assert(tick(&sm, 0) == UE_SM_RES_NONE);
-        assert(ue_sm_on_not_forwarded(&sm, 90, true) == UE_SM_RES_NONE);
+        assert(ue_sm_on_not_forwarded(&sm, 90) == UE_SM_RES_NONE);
         assert(sm.state == UE_SM_ESTABLISHING);
     }
     printf("  not forwarded, other causes: local release only ok\n");
@@ -418,6 +461,7 @@ int main(void)
     test_pti_ranges_do_not_meet();
     test_t3582_four_retx_then_local_release_and_m();
     test_t3582_waits_for_the_send();
+    test_held_release_exits();
     test_t3582_expiry_waits_for_n1();
     test_not_forwarded_routing_requests_m();
     test_not_forwarded_other_no_update();

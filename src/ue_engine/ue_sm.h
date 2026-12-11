@@ -104,11 +104,10 @@ unsigned ue_sm_tick(struct ue_sm_ctx *sm, uint64_t now_ms, bool mm_registered,
  * T3582 stops and the procedure is aborted with the PTI released; the PDU
  * session is released locally (UE_SM_RES_LOCAL_RELEASE | _DROPPED). On a
  * routing failure (5GMM cause #90, §6.4.3.5 d) the update of 5GMM follows
- * (UE_SM_RES_REQUEST_UPDATE_M); for any other cause (§6.4.3.5 g, h) it does
- * not. Only a UE-requested release is concerned: in any other state nothing
+ * (UE_SM_RES_REQUEST_UPDATE_M); for any other cause (§6.4.3.5 e, g, h) it
+ * does not. Only a UE-requested release is concerned: in any other state nothing
  * changes and UE_SM_RES_NONE is returned.
  */
-unsigned ue_sm_on_not_forwarded(struct ue_sm_ctx *sm, uint8_t mm_cause,
-                                bool routing_failure);
+unsigned ue_sm_on_not_forwarded(struct ue_sm_ctx *sm, uint8_t mm_cause);
 
 #endif

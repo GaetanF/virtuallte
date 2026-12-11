@@ -1,6 +1,7 @@
 #include "ue_sm.h"
 #include "ue_sm_messages.h"
 #include "ue_network_adapter.h"
+#include "ue_nas_decode.h"
 
 #include <string.h>
 
@@ -420,7 +421,8 @@ unsigned ue_sm_tick(struct ue_sm_ctx *sm, uint64_t now_ms, bool mm_registered,
     /* §5.3.1.3 b: the UE waits for the release of N1 or for T3540's stop
      * before initiating NAS signalling, 5GSM requests included: what would
      * start, leave or be retransmitted stays as it is, and T3580's expiry
-     * is frozen with it, and so is a T3582 retransmission; the local ends go on. */
+     * is frozen with it, and so is a T3582 retransmission; the local ends
+     * go on. */
     /*
      * A disconnect starts the UE-requested release of an active session,
      * which consumes it; a release already running goes on under its wait
@@ -579,10 +581,10 @@ void ue_sm_on_local_release(struct ue_sm_ctx *sm)
     sm->retry_count = 0;
 }
 
-unsigned ue_sm_on_not_forwarded(struct ue_sm_ctx *sm, uint8_t mm_cause,
-                                bool routing_failure)
+unsigned ue_sm_on_not_forwarded(struct ue_sm_ctx *sm, uint8_t mm_cause)
 {
-    (void)mm_cause;
+    bool routing_failure = mm_cause == NAS_5GMM_CAUSE_PAYLOAD_NOT_FORWARDED;
+
     if (!sm || sm->state != UE_SM_RELEASING ||
         sm->proc_step != UE_SM_STEP_WAIT_RELEASE_COMPLETE)
         return UE_SM_RES_NONE;
@@ -590,8 +592,8 @@ unsigned ue_sm_on_not_forwarded(struct ue_sm_ctx *sm, uint8_t mm_cause,
     sm->rel_retx_count = 0;
     sm->retry_count = 0;
     /* §6.4.3.5 d (routing failure): local release, then the registration
-     * update; g, h (PLMN not allowed, unexpected cause): local release
-     * only. */
+     * update; e (service area restrictions, #28), g (PLMN not allowed) and
+     * h (unexpected cause): local release only. */
     return UE_SM_RES_DROPPED | UE_SM_RES_LOCAL_RELEASE |
            (routing_failure ? UE_SM_RES_REQUEST_UPDATE_M : 0u);
 }
