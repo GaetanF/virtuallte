@@ -19257,6 +19257,15 @@ static void qos_release_is_involuntary(bool ims)
     u = next_sm_ul(&r, &s, before);
     assert(u.type == SM_MT_REL_REQUEST && u.psi == psi);
     assert(u.o10 == 0x59 && u.o11 == 83);
+    /* An Accept the UE answers with a release binds nothing, meanwhile. */
+    if (ims) {
+        assert(r.e.ctx.sm_ims.state == UE_SM_RELEASING);
+        assert(!r.e.ctx.up.sessions[psi].used &&
+               !ue_engine_snapshot(&r.e)->ims_pdu_active);
+    } else {
+        assert(r.e.ctx.sm.state == UE_SM_RELEASING);
+        assert(!r.e.ctx.up.has_session && !r.e.ctx.up.sessions[psi].used);
+    }
     rpti = u.pti;
     rpsi = u.psi;
     send_release_command(&r, &s, rpsi, rpti, 36);
@@ -23553,6 +23562,57 @@ static void run_qos_tests(void)
     test_qos_error_loop_is_bounded_by_the_back_off();
 }
 
+/*
+ * An Accept that the UE answers with a release request, because the user's
+ * wish fell while it was awaited (the host's deactivation, the IMS wish
+ * withdrawn), binds no user plane: the session is ACTIVE at NAS level for
+ * the time of the release and nothing else (§6.4.1.3 then §6.4.3.2). Host
+ * and IMS.
+ */
+static void accept_with_a_release_asked_binds_nothing(bool ims)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint8_t acc[64], psi, pti;
+    struct mod_ul u;
+    int before, an;
+
+    rig_init(&r, "208010123456789");
+    assert(rig_register(&r, &s));
+    before = r.ul_nas;
+    if (ims) {
+        ims_wish_on(&r);
+        ims_request_out(&r, &s, before, &psi, &pti);
+        assert(ue_engine_set_ims_enabled(&r.e, false) == 0);
+        assert(r.e.ctx.sm_ims.disconnect_requested);
+    } else {
+        host_est_request(&r, &s, &psi, &pti);
+        assert(ue_engine_set_desired(&r.e, UE_SESS_INTERNET, false, NULL) != 0);
+        assert(r.e.ctx.sm.disconnect_requested);
+    }
+    an = build_pdu_accept(acc, sizeof(acc), psi, pti);
+    assert(an > 0);
+    before = r.ul_nas;
+    send_sm_settle(&r, &s, psi, acc, (size_t)an);
+    u = next_sm_ul(&r, &s, before);
+    assert(u.type == SM_MT_REL_REQUEST && u.psi == psi);
+    assert(!r.e.ctx.up.sessions[psi].used && !r.e.ctx.up.has_session);
+    assert(!ue_up_user_plane_set_up(&r.e.ctx.up));
+    assert(!ue_engine_snapshot(&r.e)->ims_pdu_active);
+    assert((ims ? r.e.ctx.sm_ims.state : r.e.ctx.sm.state) == UE_SM_RELEASING);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+}
+
+static void test_accept_with_a_release_asked_binds_nothing(void)
+{
+    accept_with_a_release_asked_binds_nothing(false);
+    accept_with_a_release_asked_binds_nothing(true);
+    printf("  an Accept answered by a release request binds no user plane: "
+           "host and IMS ok\n");
+}
+
 static void run_desired_tests(void)
 {
     test_nw_release_reconnects_when_desired();
@@ -23589,6 +23649,7 @@ static void run_desired_tests(void)
     test_host_deactivate_deadline_nas_runs_to_its_end();
     test_late_result_of_a_stale_intent();
     test_host_activate_other_dnn_is_refused();
+    test_accept_with_a_release_asked_binds_nothing();
 }
 
 int main(void)

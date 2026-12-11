@@ -3765,14 +3765,18 @@ static void engine_process_nas_event(struct ue_context *ctx,
             /* A new session: a release command naming an older PTI is no
              * retransmission of this one's. */
             memset(&ctx->last_release[1], 0, sizeof(ctx->last_release[1]));
-            ue_up_bind_session_ex(&ctx->up, event->psi, "ims", "ipv4",
-                                  &ctx->ims_ip, false);
             memset(&ctx->last_mod[UE_QOS_CTX_IMS], 0,
                    sizeof(ctx->last_mod[UE_QOS_CTX_IMS]));
             /* An Accept that ends in a release for its QoS did not set a
-             * session up that stays: the back-off it drew is kept. */
-            if (!engine_qos_on_accept(ctx, &ctx->sm_ims, event, now_ms))
+             * session up that stays: the back-off it drew is kept, and no
+             * user plane is bound for it. Nor is one for a session whose
+             * release was asked for meanwhile (the next tick sends it). */
+            if (!engine_qos_on_accept(ctx, &ctx->sm_ims, event, now_ms)) {
                 ue_bo_impl_reset(&ctx->prof[1].impl);
+                if (!ctx->sm_ims.disconnect_requested)
+                    ue_up_bind_session_ex(&ctx->up, event->psi, "ims", "ipv4",
+                                          &ctx->ims_ip, false);
+            }
             LOG_INF(SM, "IMS PDU Session active psi=%u", event->psi);
             break;
         }
@@ -3802,18 +3806,19 @@ static void engine_process_nas_event(struct ue_context *ctx,
                     (unsigned)ctx->prof[0].attempt_seq,
                     (unsigned)ctx->prof[0].intent_seq,
                     ctx->prof[0].desired_active ? "active" : "inactive");
-        /* Bind user plane data path */
-        if (ctx->sm.state == UE_SM_ACTIVE && !ctx->sm.disconnect_requested) {
-            ue_up_bind_session(&ctx->up,
-                               event->psi,
-                               ctx->sm.active_dnn,
-                               ctx->sm.pdu_type,
-                               &ctx->sm.ip);
-        }
         memset(&ctx->last_mod[UE_QOS_CTX_HOST], 0,
                sizeof(ctx->last_mod[UE_QOS_CTX_HOST]));
-        if (!engine_qos_on_accept(ctx, &ctx->sm, event, now_ms))
+        /* Bind the user plane data path, unless the Accept is answered by a
+         * release (the QoS of it, or the host's wish fallen meanwhile). */
+        if (!engine_qos_on_accept(ctx, &ctx->sm, event, now_ms)) {
             ue_bo_impl_reset(&ctx->prof[0].impl);
+            if (ctx->sm.state == UE_SM_ACTIVE && !ctx->sm.disconnect_requested)
+                ue_up_bind_session(&ctx->up,
+                                   event->psi,
+                                   ctx->sm.active_dnn,
+                                   ctx->sm.pdu_type,
+                                   &ctx->sm.ip);
+        }
         break;
 
     case UE_NAS_EVENT_PDU_SESSION_EST_REJECT: {
