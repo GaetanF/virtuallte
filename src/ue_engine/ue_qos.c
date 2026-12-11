@@ -1437,8 +1437,17 @@ static bool ul_parse(struct ul_pkt *k, const uint8_t *pkt, size_t len)
     case 4: {
         size_t ihl = (size_t)(pkt[0] & 0x0F) * 4;
 
+        size_t tl;
+
         if (ihl < 20 || ihl > len)
             return false;
+        /* the datagram ends at its total length: what the link adds after it
+         * (padding) is not L4 */
+        tl = rd16(pkt + 2);
+        if (tl < ihl)
+            return false;
+        if (len > tl)
+            len = tl;
         k->ver = 4;
         k->tos = pkt[1];
         k->proto = pkt[9];
@@ -1457,6 +1466,15 @@ static bool ul_parse(struct ul_pkt *k, const uint8_t *pkt, size_t len)
 
         if (len < 40)
             return false;
+        /* the datagram ends at 40 + payload length (a zero length with a
+         * hop-by-hop header may be a jumbogram, RFC 2675: then the buffer
+         * is all there is) */
+        {
+            size_t pl = rd16(pkt + 4);
+
+            if ((pl != 0 || pkt[6] != IP6_HOPOPTS) && len > 40 + pl)
+                len = 40 + pl;
+        }
         k->ver = 6;
         k->tos = (uint8_t)(((pkt[0] & 0x0F) << 4) | (pkt[1] >> 4));
         k->flow = ((uint32_t)(pkt[1] & 0x0F) << 16) | ((uint32_t)pkt[2] << 8) | pkt[3];

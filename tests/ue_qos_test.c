@@ -12,6 +12,7 @@
 #include <assert.h>
 #include <stddef.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "ue_engine/ue_qos.h"
@@ -2454,7 +2455,6 @@ static void test_63224_a5_rule_moved_onto_a_new_rules_precedence(void)
     printf("  apply: a rule moved onto a new rule's precedence is rejected ok\n");
 }
 
-/* `ue_qos_test <name>` runs the one test of that name */
 /* ---- UL classification (TS 24.501 §6.2.5.1.3) ------------------------ */
 /*
  * Every packet and filter below is built by hand, octet by octet, from
@@ -2463,7 +2463,6 @@ static void test_63224_a5_rule_moved_onto_a_new_rules_precedence(void)
  * for an UL packet the remote side is the destination and the local one the
  * source. No expectation comes from the product's parser.
  */
-#include <stdlib.h>
 
 /* IPv4 10.0.0.2:40000 -> 192.0.2.10:8080, UDP, no options */
 static const uint8_t p4_udp[] = {
@@ -3005,6 +3004,64 @@ static void test_ul_malformed_packets(void)
     printf("  ul classify: truncated and malformed packets, no over-read, no port match ok\n");
 }
 
+/* A datagram ends at its own length: link padding after it is not L4. */
+static void test_ul_padding_after_the_datagram_is_not_l4(void)
+{
+    /* a 20-octet IPv4 header with protocol 17 and no payload at all, then
+     * 8 octets of padding that look like UDP ports 40000 -> 8080 */
+    static const uint8_t p4_pad[] = {
+        0x45, 0x00, 0x00, 0x14,                      /* total length 20 */
+        0x00, 0x01, 0x00, 0x00,
+        0x40, 0x11, 0x00, 0x00,
+        0x0A, 0x00, 0x00, 0x02,
+        0xC0, 0x00, 0x02, 0x0A,
+        0x9C, 0x40, 0x1F, 0x90, 0x00, 0x08, 0x00, 0x00,   /* padding */
+    };
+    /* IPv6 with payload length 0 (next header 17), then the same padding */
+    static const uint8_t p6_pad[] = {
+        0x60, 0x00, 0x00, 0x00, 0x00, 0x00, 0x11, 0x40,
+        0x20, 0x01, 0x0D, 0xB8, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02,
+        0x20, 0x01, 0x0D, 0xB8, 0x00, 0x01, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10,
+        0x9C, 0x40, 0x1F, 0x90, 0x00, 0x08, 0x00, 0x00,
+    };
+    /* the full UDP datagrams, with padding after them: still matched */
+    uint8_t p4_long[sizeof(p4_udp) + 6], p6_long[sizeof(p6_udp) + 6];
+
+    X1(&xm, UE_QOS_PF_UL, f_rport, 2);
+    assert(XC(&xm, p4_pad) == -1);                   /* the ports are padding */
+    assert(XC(&xm, p6_pad) == -1);
+    X1(&xm, UE_QOS_PF_UL, f_lport, 2);
+    assert(XC(&xm, p4_pad) == -1);
+    X1(&xm, UE_QOS_PF_UL, f_rrange, 2);
+    assert(XC(&xm, p4_pad) == -1);
+    X1(&xm, UE_QOS_PF_UL, f_udp, 2);                 /* the protocol is in the header */
+    assert(XC(&xm, p4_pad) == 2);
+    assert(XC(&xm, p6_pad) == 2);
+
+    memset(p4_long, 0, sizeof(p4_long));
+    memcpy(p4_long, p4_udp, sizeof(p4_udp));
+    memset(p6_long, 0, sizeof(p6_long));
+    memcpy(p6_long, p6_udp, sizeof(p6_udp));
+    X1(&xm, UE_QOS_PF_UL, f_rport, 2);
+    assert(XC(&xm, p4_long) == 2);                   /* its own ports are read */
+    assert(XC(&xm, p6_long) == 2);
+    X1(&xm, UE_QOS_PF_UL, f_rport_no, 2);
+    assert(XC(&xm, p4_long) == -1);
+
+    /* a total length shorter than the header is no datagram */
+    {
+        uint8_t bad[sizeof(p4_udp)];
+
+        memcpy(bad, p4_udp, sizeof(bad));
+        bad[3] = 12;
+        X1(&xm, UE_QOS_PF_UL, f_all, 2);
+        assert(XC(&xm, bad) == -1);
+    }
+    printf("  ul classify: padding after the datagram is never read as L4 ok\n");
+}
+
 static void test_ul_model_robustness(void)
 {
     struct ue_qos_rule *r;
@@ -3048,6 +3105,7 @@ static void test_ul_follows_the_committed_model(void)
     static struct ue_qos_model committed, snap;
     static struct ue_qos_rule_op ops[2];
     uint32_t gen = 0;
+    int before, after;
 
     /* model A: rule 1 (default, precedence 200, QFI 1, match-all) and rule 2
      * (precedence 20, QFI 9, protocol 17); the UDP packet goes to QFI 9 */
@@ -3057,7 +3115,8 @@ static void test_ul_follows_the_committed_model(void)
     ue_qos_apply(&cur_m, &work_m, ops, 2, NULL, 0, &res);
     assert(res.outcome == UE_QOS_OK);
     assert(ue_qos_commit(&committed, &work_m, &gen) && gen == 1);
-    assert(XC(&committed, p4_udp) == 9);
+    before = XC(&committed, p4_udp);
+    assert(before == 9);
 
     /* a Modification moves rule 2 below the default rule: the working copy
      * classifies differently, but the stored model does not move until the
@@ -3072,7 +3131,9 @@ static void test_ul_follows_the_committed_model(void)
     assert(XC(&work_m, p4_udp) == 1);                /* what the copy would do */
     assert(XC(&committed, p4_udp) == 9);             /* the committed model: unchanged */
     assert(ue_qos_commit(&committed, &work_m, &gen) && gen == 2);
-    assert(XC(&committed, p4_udp) == 1);
+    after = XC(&committed, p4_udp);
+    assert(after == 1);
+    assert(after != before);                         /* the accepted change moved the answer */
 
     /* a Modification that fails (a rule that does not exist) is rejected:
      * nothing of it reaches the committed model */
@@ -3106,9 +3167,11 @@ static void test_ul_follows_the_committed_model(void)
     assert(ue_qos_commit(&committed, &work_m, &gen) && gen == 3);
     assert(XC(&committed, p4_udp) == 1);             /* the default rule, not rule 2 */
     assert(XC(&committed, p4_opt) == 9);             /* TCP: rule 2 (precedence 20) */
+    assert(XC(&committed, p4_udp) != 9);             /* and not what the first model said */
     printf("  ul classify: follows the committed model, never a working copy ok\n");
 }
 
+/* `ue_qos_test <name>` runs the one test of that name */
 static const char *want;
 static int ran;
 /*
@@ -3282,6 +3345,7 @@ int main(int argc, char **argv)
     RUN(test_ul_malformed_packets);
     RUN(test_ul_model_robustness);
     RUN(test_ul_qfi_is_not_the_5qi);
+    RUN(test_ul_padding_after_the_datagram_is_not_l4);
     RUN(test_ul_follows_the_committed_model);
     if (want && !ran) {
         printf("ue_qos_test: no test named %s\n", want);
