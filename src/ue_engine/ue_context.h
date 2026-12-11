@@ -156,6 +156,10 @@ struct ue_context {
      * way to recover. */
     bool sr_recover_pending;
 
+    /* The engine time of the last tick: a deadline already passed at it is
+     * not asked of the caller again (ue_engine_next_deadline). */
+    uint64_t last_tick_ms;
+
     /* Post-RRCSetupComplete tracking (REAL backend) */
     uint64_t rrc_setup_complete_ms;  /* timestamp of RRCSetupComplete sent */
     uint32_t post_setup_pdu_count;   /* PDUs received after RRCSetupComplete */

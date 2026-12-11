@@ -7,8 +7,10 @@
 /* T3580: PDU session establishment retransmission timer (TS 24.501). */
 #define UE_SM_T3580_MS        16000u
 #define UE_SM_T3580_MAX_RETX  4
-/* Bound for waiting on a network RELEASE COMMAND after a RELEASE REQUEST. */
-#define UE_SM_RELEASE_WAIT_MS 16000u
+/* T3582: PDU session release retransmission timer (TS 24.501 §6.4.3.2,
+ * §10.3): the request is retransmitted on each of the first four expiries,
+ * and the fifth ends the procedure (§6.4.3.5 a). */
+#define UE_SM_T3582_MS        16000u
 
 /* PTI values (0 and 255 are reserved): the host's context takes 1..127 and
  * the IMS one 128..254, so the two never run a procedure under the same
@@ -120,8 +122,8 @@ static void sm_handle_release_submit_result(struct ue_sm_ctx *sm,
         return;
     }
     /* Not sent, and nothing answered it (no active 5G NAS security
-     * context, or its UL COUNT at the wrap): the release waits for one,
-     * under the release wait. */
+     * context, or its UL COUNT at the wrap): the release waits for one;
+     * T3582 starts at its send. */
     if (result->reject_cause == UE_SM_PDU_REJECT_NONE) {
         sm->request_unsent = true;
         return;
@@ -272,7 +274,8 @@ static void sm_start_release_procedure(struct ue_sm_ctx *sm)
     sm->state = UE_SM_RELEASING;
     sm->procedure = UE_SM_PROC_RELEASE_PDU;
     sm->proc_step = UE_SM_STEP_WAIT_RELEASE_COMPLETE;
-    sm->next_step_deadline_ms = 0;   /* armed by ue_sm_tick (release wait) */
+    sm->next_step_deadline_ms = 0;   /* armed by ue_sm_tick (T3582) */
+    sm->rel_retx_count = 0;
 
     if (sm_build_release_request(sm, &req) < 0) {
         res.submitted = false;
@@ -393,7 +396,7 @@ static void sm_send_unsent_request(struct ue_sm_ctx *sm, uint64_t now_ms)
         res = sm_submit_release_request(&req);
         sm->request_unsent = !res.submitted;
         if (res.submitted)
-            sm->next_step_deadline_ms = now_ms + UE_SM_RELEASE_WAIT_MS;
+            sm->next_step_deadline_ms = now_ms + UE_SM_T3582_MS;
     } else {
         sm->request_unsent = false;
     }
@@ -417,7 +420,7 @@ unsigned ue_sm_tick(struct ue_sm_ctx *sm, uint64_t now_ms, bool mm_registered,
     /* §5.3.1.3 b: the UE waits for the release of N1 or for T3540's stop
      * before initiating NAS signalling, 5GSM requests included: what would
      * start, leave or be retransmitted stays as it is, and T3580's expiry
-     * is frozen with it; the release wait and local ends go on. */
+     * is frozen with it, and so is a T3582 retransmission; the local ends go on. */
     /*
      * A disconnect starts the UE-requested release of an active session,
      * which consumes it; a release already running goes on under its wait
@@ -427,6 +430,10 @@ unsigned ue_sm_tick(struct ue_sm_ctx *sm, uint64_t now_ms, bool mm_registered,
         if (sm->state == UE_SM_ACTIVE) {
             sm->disconnect_requested = false;
             sm_start_release_procedure(sm);
+            /* A release that cannot be built (no PSI of a session) is no
+             * procedure: the session ends locally. */
+            if (sm->state == UE_SM_INACTIVE)
+                return UE_SM_RES_DROPPED | UE_SM_RES_LOCAL_RELEASE;
         } else if (sm->state == UE_SM_RELEASING) {
             sm->disconnect_requested = false;
         } else {
@@ -475,24 +482,51 @@ unsigned ue_sm_tick(struct ue_sm_ctx *sm, uint64_t now_ms, bool mm_registered,
             } else {
                 sm_enter_inactive(sm, UE_SM_CAUSE_ESTABLISH_REJECTED, true, true);
                 sm->est_retx_count = 0;
-                result |= UE_SM_RES_EST_FAILED;
+                result |= UE_SM_RES_EST_ABORTED;
             }
         }
     }
 
     /*
-     * Bound the wait for a network RELEASE COMMAND after our RELEASE
-     * REQUEST, sent or held for want of a NAS security context: at its end
-     * the session is released locally (TS 24.501 §6.4.3.5 a, on T3582's
-     * last expiry; the request is not retransmitted).
+     * T3582 (§6.4.3.5 a): on each of the first four expiries the release
+     * request is retransmitted, with the PSI and PTI of the first
+     * transmission, and T3582 restarts; the fifth expiry aborts the
+     * procedure, releases the PTI, releases the PDU session locally and
+     * asks for the registration update (§5.5.1.3.2 m). This is the only
+     * 5GSM failure that escalates to 5GMM, with the routing failure of
+     * §6.4.3.5 d (ue_sm_on_not_forwarded); T3580 and T3581 never do. The
+     * timer runs from the send (§6.4.3.2): a request held for want of a NAS
+     * security context has not left, so no timer runs for it, and it starts
+     * when the request is sent. A retransmission whose expiry falls while
+     * the N1 connection cannot carry NAS signalling waits for it (one
+     * expiry, counted once); the local end of the fifth expiry sends
+     * nothing and goes on.
      */
     if (sm->state == UE_SM_RELEASING &&
         sm->proc_step == UE_SM_STEP_WAIT_RELEASE_COMPLETE) {
         if (sm->next_step_deadline_ms == 0) {
-            sm->next_step_deadline_ms = now_ms + UE_SM_RELEASE_WAIT_MS;
+            if (!sm->request_unsent)
+                sm->next_step_deadline_ms = now_ms + UE_SM_T3582_MS;
         } else if (now_ms >= sm->next_step_deadline_ms) {
-            sm_enter_inactive(sm, UE_SM_CAUSE_RELEASE_COMPLETE, true, true);
-            return UE_SM_RES_DROPPED;
+            if (sm->rel_retx_count >= UE_SM_T3582_MAX_RETX) {
+                sm_enter_inactive(sm, UE_SM_CAUSE_RELEASE_COMPLETE, true, true);
+                sm->rel_retx_count = 0;
+                return UE_SM_RES_DROPPED | UE_SM_RES_LOCAL_RELEASE |
+                       UE_SM_RES_REQUEST_UPDATE_M;
+            }
+            if (!n1_held) {
+                struct ue_sm_pdu_session_rel_request req;
+
+                sm->rel_retx_count++;
+                sm->request_unsent = true;
+                sm->next_step_deadline_ms = 0;
+                if (sm_build_release_request(sm, &req) == 0) {
+                    sm->request_unsent =
+                        !sm_submit_release_request(&req).submitted;
+                    if (!sm->request_unsent)
+                        sm->next_step_deadline_ms = now_ms + UE_SM_T3582_MS;
+                }
+            }
         }
     }
     return result;
@@ -543,4 +577,21 @@ void ue_sm_on_local_release(struct ue_sm_ctx *sm)
         return;
     sm_enter_inactive(sm, UE_SM_CAUSE_MM_NOT_REGISTERED, true, true);
     sm->retry_count = 0;
+}
+
+unsigned ue_sm_on_not_forwarded(struct ue_sm_ctx *sm, uint8_t mm_cause,
+                                bool routing_failure)
+{
+    (void)mm_cause;
+    if (!sm || sm->state != UE_SM_RELEASING ||
+        sm->proc_step != UE_SM_STEP_WAIT_RELEASE_COMPLETE)
+        return UE_SM_RES_NONE;
+    sm_enter_inactive(sm, UE_SM_CAUSE_RELEASE_COMPLETE, true, true);
+    sm->rel_retx_count = 0;
+    sm->retry_count = 0;
+    /* §6.4.3.5 d (routing failure): local release, then the registration
+     * update; g, h (PLMN not allowed, unexpected cause): local release
+     * only. */
+    return UE_SM_RES_DROPPED | UE_SM_RES_LOCAL_RELEASE |
+           (routing_failure ? UE_SM_RES_REQUEST_UPDATE_M : 0u);
 }

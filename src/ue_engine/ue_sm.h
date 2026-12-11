@@ -7,6 +7,10 @@
 #include "ue_types.h"
 #include "ue_sm_messages.h"
 
+/* T3582's retransmissions of the release request (TS 24.501 §6.4.3.5 a): the
+ * fifth expiry ends the procedure. */
+#define UE_SM_T3582_MAX_RETX 4
+
 struct ue_sm_ctx {
     /* The PDU session this context runs: the host's (UE_SESS_INTERNET) or
      * the internal IMS one. The two run the same 5GSM procedures, each on
@@ -38,10 +42,11 @@ struct ue_sm_ctx {
     uint8_t s_nssai_sst;
     uint64_t next_step_deadline_ms;
     uint8_t est_retx_count;  /* T3580 establishment retransmission counter */
+    uint8_t rel_retx_count;  /* T3582 release retransmission counter */
     /* The running procedure's request has not left: there was no active 5G
      * NAS security context to protect it (or its UL COUNT was at the wrap).
-     * It leaves once one is active (ue_sm_tick's nas_secured), under the
-     * procedure's own timer (T3580, or the release wait). */
+     * It leaves once one is active (ue_sm_tick's nas_secured); the
+     * procedure's timer (T3580, T3582) starts at that send, not before. */
     bool request_unsent;
 };
 
@@ -62,16 +67,25 @@ void ue_sm_on_pdu_session_released(struct ue_sm_ctx *sm);
 /* The PDU session is released locally, with no 5GSM signalling (the UE is
  * de-registered): SM is INACTIVE, whatever procedure ran. */
 void ue_sm_on_local_release(struct ue_sm_ctx *sm);
-/* What a tick asks of the engine (a mask). */
+/* What a tick, or a 5GSM indication, asks of the engine (a mask). */
 enum ue_sm_result {
     UE_SM_RES_NONE = 0,
-    /* The tick ended the PDU session (the release wait expired, or MM is
-     * not registered): SM is already INACTIVE, and the engine ends the
-     * rest of it (its user plane binding, the count of ended sessions). */
+    /* The tick ended the PDU session (MM is not registered, or a local
+     * release below): SM is already INACTIVE, and the engine ends the rest
+     * of it (its user plane binding, the count of ended sessions). */
     UE_SM_RES_DROPPED = 1u << 0,
+    /* The PDU session is released locally, with no 5GSM signalling, at the
+     * end of a UE-requested release that the network did not answer (the
+     * fifth expiry of T3582, TS 24.501 §6.4.3.5 a) or that it did not
+     * forward (§6.4.3.5 d, g, h). Implies UE_SM_RES_DROPPED. */
+    UE_SM_RES_LOCAL_RELEASE = 1u << 1,
+    /* The network is told by a registration update (trigger m, §5.5.1.3.2):
+     * only for the fifth expiry of T3582 and a routing failure, the cases
+     * §6.4.3.5 a and d name; no other 5GSM procedure escalates to 5GMM. */
+    UE_SM_RES_REQUEST_UPDATE_M = 1u << 2,
     /* The establishment was abandoned (the fifth expiry of T3580, TS 24.501
      * §6.4.1.6 a): SM is already INACTIVE with the PTI released. */
-    UE_SM_RES_EST_FAILED = 1u << 1,
+    UE_SM_RES_EST_ABORTED = 1u << 3,
 };
 
 /* nas_secured: a 5G NAS security context is active, so a 5GSM message can
@@ -83,5 +97,18 @@ enum ue_sm_result {
  * T3540 and then take the normal path. */
 unsigned ue_sm_tick(struct ue_sm_ctx *sm, uint64_t now_ms, bool mm_registered,
                     bool nas_secured, bool n1_held);
+
+/*
+ * A DL NAS TRANSPORT returned the PDU SESSION RELEASE REQUEST this context
+ * sent, with a 5GMM cause: the message was not forwarded (§5.4.5.3.3 g, g1).
+ * T3582 stops and the procedure is aborted with the PTI released; the PDU
+ * session is released locally (UE_SM_RES_LOCAL_RELEASE | _DROPPED). On a
+ * routing failure (5GMM cause #90, §6.4.3.5 d) the update of 5GMM follows
+ * (UE_SM_RES_REQUEST_UPDATE_M); for any other cause (§6.4.3.5 g, h) it does
+ * not. Only a UE-requested release is concerned: in any other state nothing
+ * changes and UE_SM_RES_NONE is returned.
+ */
+unsigned ue_sm_on_not_forwarded(struct ue_sm_ctx *sm, uint8_t mm_cause,
+                                bool routing_failure);
 
 #endif

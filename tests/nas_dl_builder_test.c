@@ -421,6 +421,18 @@ static void test_dl_nas_transport_mm_cause(void)
     CHECK(ue_nas_decode_event(b, (size_t)n, &ev) == 0);
     CHECK(ev.type == UE_NAS_EVENT_PDU_SESSION_RELEASE_CMD && ev.sm_cause == 36);
 
+    /* The release request this UE sent, returned with the cause (§5.4.5.3.3
+     * g): not an answer, the message's identity is kept. */
+    {
+        const uint8_t rq[4] = { 0x2e, 0x03, 0x07, 0xd1 };
+
+        n = nb_dl_nas_transport_sm(b, sizeof(b), 3, rq, sizeof(rq), 90);
+        CHECK(ue_nas_decode_event(b, (size_t)n, &ev) == 0);
+        CHECK(ev.type == UE_NAS_EVENT_DL_NAS_TRANSPORT && ev.has_mm_cause &&
+              ev.mm_cause == 90 && ev.psi == 3 && ev.pti == 7 &&
+              ev.raw_msg_type == 0xd1);
+    }
+
     /* The payload container holds at least one octet (§9.11.3.39). */
     CHECK(nb_dl_nas_transport_sm(b, sizeof(b), 1, sm, 0, -1) == -1);
 }

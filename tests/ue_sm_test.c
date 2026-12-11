@@ -16,6 +16,12 @@
  *     Accept does not reset it.
  *   - the PTI is kept for the procedure and released at its end; the two
  *     contexts never run a procedure under the same PTI.
+ *   - T3582 (§6.4.3.2, §6.4.3.5 a): 16 s from the send of the PDU SESSION
+ *     RELEASE REQUEST; four retransmissions with the same PSI and PTI, and
+ *     the fifth expiry releases the session locally and asks for the
+ *     registration update. A routing failure (§6.4.3.5 d) does the same at
+ *     once; the other not-forwarded causes (g, h) release locally only.
+ *     The fifth expiry of T3580 never asks for an update.
  */
 #include "../src/ue_engine/ue_sm.h"
 #include "../src/ue_engine/ue_network_adapter.h"
@@ -115,7 +121,7 @@ static void test_t3580_four_retx_then_abort(void)
     assert(tick(&sm, 79999) == UE_SM_RES_NONE && g_est_n == 5);
     assert(sm.state == UE_SM_ESTABLISHING);
     res = tick(&sm, 80000);
-    assert(res == UE_SM_RES_EST_FAILED);
+    assert(res == UE_SM_RES_EST_ABORTED);
     assert(g_est_n == 5);                       /* no sixth request */
     assert(sm.state == UE_SM_INACTIVE && sm.est_retx_count == 0);
     assert(sm.pti == 0 && !sm.connect_requested);
@@ -139,7 +145,7 @@ static void test_t3580_host_context(void)
         assert(tick(&sm, 1000 + 16000u * k) == UE_SM_RES_NONE);
         assert(g_est_n == k + 1 && g_est[k].pti == g_est[0].pti);
     }
-    assert(tick(&sm, 1000 + 80000u) == UE_SM_RES_EST_FAILED);
+    assert(tick(&sm, 1000 + 80000u) == UE_SM_RES_EST_ABORTED);
     assert(sm.state == UE_SM_INACTIVE && g_est_n == 5);
     printf("  T3580: the host's context runs the same timer ok\n");
 }
@@ -245,6 +251,163 @@ static void test_pti_ranges_do_not_meet(void)
     printf("  the two contexts use distinct PTIs ok\n");
 }
 
+/* A host context with an ACTIVE session on PSI 1, its release started at
+ * t = 0 (the request leaves at once). */
+static void host_releasing(struct ue_sm_ctx *sm)
+{
+    ue_sm_init(sm, "internet");
+    ue_sm_request_connect(sm, "internet");
+    assert(tick(sm, 0) == UE_SM_RES_NONE);
+    ue_sm_on_pdu_session_established(sm);
+    ue_sm_request_disconnect(sm);
+    assert(tick(sm, 0) == UE_SM_RES_NONE);
+    assert(sm->state == UE_SM_RELEASING && g_rel_n == 1);
+    assert(sm->next_step_deadline_ms == 16000);
+}
+
+/*
+ * Sent at 0, 16000, 32000, 48000 and 64000 ms with one PSI and PTI; the fifth
+ * expiry, at 80000 ms, ends the procedure: INACTIVE, the PTI released, the
+ * session released locally, and the update asked for. No sixth request.
+ */
+static void test_t3582_four_retx_then_local_release_and_m(void)
+{
+    struct ue_sm_ctx sm;
+
+    reset();
+    host_releasing(&sm);
+    assert(g_rel[0].pdu_session_id == 1 && g_rel[0].pti >= 1 &&
+           g_rel[0].pti <= 127);
+    for (unsigned k = 1; k <= 4; k++) {
+        assert(tick(&sm, 16000u * k - 1) == UE_SM_RES_NONE);
+        assert(g_rel_n == k);
+        assert(tick(&sm, 16000u * k) == UE_SM_RES_NONE);
+        assert(g_rel_n == k + 1);
+        assert(g_rel[k].pdu_session_id == 1 && g_rel[k].pti == g_rel[0].pti);
+        assert(sm.state == UE_SM_RELEASING && sm.rel_retx_count == k);
+        assert(sm.next_step_deadline_ms == 16000u * (k + 1));
+    }
+    assert(tick(&sm, 79999) == UE_SM_RES_NONE && g_rel_n == 5);
+    assert(tick(&sm, 80000) == (UE_SM_RES_DROPPED | UE_SM_RES_LOCAL_RELEASE |
+                                UE_SM_RES_REQUEST_UPDATE_M));
+    assert(g_rel_n == 5);
+    assert(sm.state == UE_SM_INACTIVE && sm.pti == 0 &&
+           sm.rel_retx_count == 0 && sm.next_step_deadline_ms == 0);
+    assert(tick(&sm, 200000) == UE_SM_RES_NONE && g_rel_n == 5);
+    printf("  T3582: four retransmissions, then local release and update ok\n");
+}
+
+/* A release request held for want of a security context runs no T3582 and
+ * counts no expiry; the timer starts at the send (§6.4.3.2). */
+static void test_t3582_waits_for_the_send(void)
+{
+    struct ue_sm_ctx sm;
+
+    reset();
+    ue_sm_init(&sm, "internet");
+    ue_sm_request_connect(&sm, "internet");
+    assert(tick(&sm, 0) == UE_SM_RES_NONE);
+    ue_sm_on_pdu_session_established(&sm);
+    g_security = false;
+    ue_sm_request_disconnect(&sm);
+    assert(tick(&sm, 0) == UE_SM_RES_NONE);
+    assert(sm.state == UE_SM_RELEASING && sm.request_unsent && g_rel_n == 0);
+    for (uint64_t t = 1000; t <= 200000; t += 7000)
+        assert(tick(&sm, t) == UE_SM_RES_NONE);
+    assert(sm.rel_retx_count == 0 && sm.next_step_deadline_ms == 0);
+    g_security = true;
+    assert(tick(&sm, 300000) == UE_SM_RES_NONE);
+    assert(g_rel_n == 1 && sm.next_step_deadline_ms == 316000);
+    assert(tick(&sm, 316000) == UE_SM_RES_NONE && g_rel_n == 2);
+    assert(g_rel[1].pti == g_rel[0].pti);
+    printf("  T3582 runs from the send, not while the request is held ok\n");
+}
+
+/* A retransmission whose expiry falls while N1 cannot carry NAS signalling
+ * waits for it and counts once; the fifth expiry, a local end, does not. */
+static void test_t3582_expiry_waits_for_n1(void)
+{
+    struct ue_sm_ctx sm;
+
+    reset();
+    host_releasing(&sm);
+    for (uint64_t t = 16000; t <= 70000; t += 9000)
+        assert(ue_sm_tick(&sm, t, true, true, true) == UE_SM_RES_NONE);
+    assert(g_rel_n == 1 && sm.rel_retx_count == 0);
+    assert(ue_sm_tick(&sm, 71000, true, true, false) == UE_SM_RES_NONE);
+    assert(g_rel_n == 2 && sm.rel_retx_count == 1);
+    assert(sm.next_step_deadline_ms == 71000 + 16000);
+
+    /* Four more, then the end falls with N1 held: it comes on time. */
+    for (unsigned k = 2; k <= 4; k++)
+        assert(ue_sm_tick(&sm, 71000 + 16000u * (k - 1), true, true, false) ==
+               UE_SM_RES_NONE);
+    assert(sm.rel_retx_count == 4 && g_rel_n == 5);
+    assert(ue_sm_tick(&sm, 71000 + 16000u * 4, true, true, true) ==
+           (UE_SM_RES_DROPPED | UE_SM_RES_LOCAL_RELEASE |
+            UE_SM_RES_REQUEST_UPDATE_M));
+    printf("  a T3582 retransmission waits for N1, the end does not ok\n");
+}
+
+/* Routing failure (§6.4.3.5 d): T3582 stops, local release, update. */
+static void test_not_forwarded_routing_requests_m(void)
+{
+    struct ue_sm_ctx sm;
+
+    reset();
+    host_releasing(&sm);
+    assert(ue_sm_on_not_forwarded(&sm, 90, true) ==
+           (UE_SM_RES_DROPPED | UE_SM_RES_LOCAL_RELEASE |
+            UE_SM_RES_REQUEST_UPDATE_M));
+    assert(sm.state == UE_SM_INACTIVE && sm.pti == 0 &&
+           sm.next_step_deadline_ms == 0);
+    assert(tick(&sm, 16000) == UE_SM_RES_NONE && g_rel_n == 1);
+    printf("  not forwarded, routing failure: local release and update ok\n");
+}
+
+/* PLMN not allowed (#78, §6.4.3.5 g), an unexpected cause (h): local release
+ * and nothing else. In any other state nothing happens. */
+static void test_not_forwarded_other_no_update(void)
+{
+    static const uint8_t causes[] = { 78, 22, 91, 28 };
+
+    for (unsigned i = 0; i < sizeof(causes); i++) {
+        struct ue_sm_ctx sm;
+
+        reset();
+        host_releasing(&sm);
+        assert(ue_sm_on_not_forwarded(&sm, causes[i], false) ==
+               (UE_SM_RES_DROPPED | UE_SM_RES_LOCAL_RELEASE));
+        assert(sm.state == UE_SM_INACTIVE && sm.pti == 0);
+        assert(tick(&sm, 16000) == UE_SM_RES_NONE && g_rel_n == 1);
+    }
+    {
+        struct ue_sm_ctx sm;
+
+        reset();
+        ims_init(&sm, 2);
+        assert(tick(&sm, 0) == UE_SM_RES_NONE);
+        assert(ue_sm_on_not_forwarded(&sm, 90, true) == UE_SM_RES_NONE);
+        assert(sm.state == UE_SM_ESTABLISHING);
+    }
+    printf("  not forwarded, other causes: local release only ok\n");
+}
+
+/* The fifth expiry of T3580 gives EST_ABORTED alone: an establishment that
+ * fails never escalates to 5GMM. */
+static void test_t3580_expiry_never_requests_update(void)
+{
+    struct ue_sm_ctx sm;
+
+    reset();
+    ims_init(&sm, 2);
+    assert(tick(&sm, 0) == UE_SM_RES_NONE);
+    for (unsigned k = 1; k <= 4; k++)
+        assert(tick(&sm, 16000u * k) == UE_SM_RES_NONE);
+    assert(tick(&sm, 80000) == UE_SM_RES_EST_ABORTED);
+    printf("  the fifth T3580 expiry asks for no update ok\n");
+}
+
 int main(void)
 {
     test_t3580_four_retx_then_abort();
@@ -253,6 +416,12 @@ int main(void)
     test_t3580_waits_for_the_send();
     test_t3580_expiry_waits_for_n1();
     test_pti_ranges_do_not_meet();
+    test_t3582_four_retx_then_local_release_and_m();
+    test_t3582_waits_for_the_send();
+    test_t3582_expiry_waits_for_n1();
+    test_not_forwarded_routing_requests_m();
+    test_not_forwarded_other_no_update();
+    test_t3580_expiry_never_requests_update();
     printf("ue_sm_test: all passed\n");
     return 0;
 }

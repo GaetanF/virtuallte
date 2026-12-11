@@ -189,8 +189,15 @@ struct ue_sm_pdu_session_rel_result ue_network_sm_submit_release(
 
     memset(&result, 0, sizeof(result));
 
-    psi = (req->pdu_session_id > 0 && req->pdu_session_id <= 15)
-          ? (uint8_t)req->pdu_session_id : 1;
+    /* The PSI is the session's own, as the engine holds it (the host's
+     * engine_host_psi, the IMS one's): none is made up. A request without
+     * a PSI of a session is refused, never sent for another one. */
+    if (req->pdu_session_id < 1 || req->pdu_session_id > 15) {
+        result.reject_class = UE_REJECT_PERMANENT;
+        result.reject_cause = UE_SM_PDU_REJECT_SEMANTIC_ERROR;
+        return result;
+    }
+    psi = (uint8_t)req->pdu_session_id;
 
     nas_len = ue_nas_encode_pdu_session_release_request(
         nas_buf, sizeof(nas_buf), psi, req->pti ? req->pti : 1);

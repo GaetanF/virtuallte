@@ -829,20 +829,31 @@ static int decode_mm_message(const uint8_t *pdu, size_t len,
             }
 
             /*
-             * Scan for optional PDU Session ID IE (IEI = 0x12).
-             * It's a TV IE: 1 byte IEI + 1 byte value.
+             * The optional IEs after the payload container (table
+             * 8.2.11.1.1): PDU session ID (IEI 0x12, TV), additional
+             * information (0x24, TLV), 5GMM cause (0x58, TV), back-off
+             * timer value (0x37, TLV). An IE not listed ends the walk.
              */
             {
                 size_t pos = 6;
                 if (event->has_inner_sm)
                     pos += event->inner_sm_len;
                 while (pos + 1 < len) {
-                    if (pdu[pos] == 0x12) {
+                    uint8_t iei = pdu[pos];
+
+                    if (iei == 0x12) {
                         event->psi = pdu[pos + 1];
+                        pos += 2;
+                    } else if (iei == 0x58) {
+                        event->has_mm_cause = true;
+                        event->mm_cause = pdu[pos + 1];
+                        pos += 2;
+                    } else if ((iei == 0x24 || iei == 0x37) &&
+                               pos + 2 + pdu[pos + 1] <= len) {
+                        pos += 2u + pdu[pos + 1];
+                    } else {
                         break;
                     }
-                    /* Skip unknown IEs - simplified, may not be perfect */
-                    break;
                 }
             }
         }
@@ -1056,6 +1067,25 @@ int ue_nas_decode_event(const uint8_t *pdu, size_t len,
             return -1;
 
         /* If DL_NAS_TRANSPORT, recursively decode inner SM */
+        if (event->type == UE_NAS_EVENT_DL_NAS_TRANSPORT &&
+            event->has_inner_sm && event->has_mm_cause &&
+            event->inner_sm_len >= 4 &&
+            event->inner_sm_data[0] == NAS_EPD_5GSM &&
+            event->inner_sm_data[3] == NAS_MSG_PDU_SESSION_RELEASE_REQUEST) {
+            /* The release request this UE sent came back with a 5GMM cause:
+             * it was not forwarded (§5.4.5.3.3 g). It is the sender's own
+             * message, not an answer: its identity is kept for the 5GSM
+             * sublayer. Any other 5GSM message with a cause is decoded as
+             * itself. */
+            {
+                if (event->psi == 0)
+                    event->psi = event->inner_sm_data[1];
+                event->pti = event->inner_sm_data[2];
+                event->raw_msg_type = event->inner_sm_data[3];
+                event->raw_epd = NAS_EPD_5GSM;
+            }
+            return 0;
+        }
         if (event->type == UE_NAS_EVENT_DL_NAS_TRANSPORT &&
             event->has_inner_sm) {
             return ue_nas_decode_inner_sm(event->inner_sm_data,

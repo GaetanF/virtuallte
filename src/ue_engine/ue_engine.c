@@ -1081,6 +1081,7 @@ static void engine_clear_sm_ctx_runtime(struct ue_sm_ctx *sm)
     sm->pti = 0;
     sm->next_pti = 0;
     sm->est_retx_count = 0;
+    sm->rel_retx_count = 0;
     sm->establishment_attempt_id = 0;
     sm->next_step_deadline_ms = 0;
     sm->connect_requested = false;
@@ -1366,12 +1367,36 @@ static int engine_ims_pick_psi(const struct ue_context *ctx)
 }
 
 /*
+ * What an end of one 5GSM context asks of the engine (a mask of enum
+ * ue_sm_result, from ue_sm_tick or ue_sm_on_not_forwarded): the session
+ * ends through engine_drop_session, and the registration update follows when
+ * the context asks for it. A local release of a registered UE is the end of
+ * T3582 (the fifth expiry, §6.4.3.5 a) or the release request not forwarded
+ * (§6.4.3.5 d, g, h); with 5GMM not registered the session ends with it.
+ * The update (§5.5.1.3.2 m) is asked for by those two cases only (§6.4.3.5
+ * a and d): no other 5GSM failure escalates to 5GMM.
+ */
+static void engine_apply_sm_end(struct ue_context *ctx,
+                                enum ue_session_kind kind, unsigned res,
+                                enum ue_drop_reason local_why,
+                                uint64_t now_ms, bool mm_registered)
+{
+    if (!(res & UE_SM_RES_DROPPED))
+        return;
+    engine_drop_session(ctx, kind, mm_registered ? local_why : UE_DROP_MM_CAUSE,
+                        0);
+    if (mm_registered && (res & UE_SM_RES_REQUEST_UPDATE_M))
+        engine_apply_mm_actions(
+            ctx, ue_mm_request_update_after_local_release(&ctx->mm), now_ms);
+}
+
+/*
  * The IMS session's 5GSM context ticks as the host's does (ue_sm_tick):
  * under the same gates (a NAS security context, the N1 connection and
  * T3540), with its own timers. The request starts here, so from 5GMM-IDLE it
  * waits for the service request that engine_sm_wants_n1 asks for. What
  * ends it ends the session through the engine's own end (DROPPED, a local
- * release or 5GMM leaving REGISTERED; EST_FAILED, the fifth expiry of
+ * release or 5GMM leaving REGISTERED; EST_ABORTED, the fifth expiry of
  * T3580), counted on the IMS generation alone.
  */
 static void engine_tick_ims_sm(struct ue_context *ctx, uint64_t now_ms,
@@ -1394,11 +1419,9 @@ static void engine_tick_ims_sm(struct ue_context *ctx, uint64_t now_ms,
     }
     res = ue_sm_tick(sm, now_ms, mm_registered, ctx->nas_sec.active,
                      engine_n1_signalling_held(ctx));
-    if (res & UE_SM_RES_DROPPED)
-        engine_drop_session(ctx, UE_SESS_IMS,
-                            mm_registered ? UE_DROP_LOCAL_T3582 :
-                            UE_DROP_MM_CAUSE, 0);
-    if (res & UE_SM_RES_EST_FAILED) {
+    engine_apply_sm_end(ctx, UE_SESS_IMS, res, UE_DROP_LOCAL_T3582, now_ms,
+                        mm_registered);
+    if (res & UE_SM_RES_EST_ABORTED) {
         LOG_INF(SM, "IMS PDU Session establishment abandoned (T3580)");
         engine_drop_session(ctx, UE_SESS_IMS, UE_DROP_EST_FAILED, 0);
     }
@@ -3040,8 +3063,44 @@ static void engine_process_nas_event(struct ue_context *ctx,
                 integrity_ok ? "" : " (not integrity protected)");
         break;
 
-    case UE_NAS_EVENT_UNKNOWN:
     case UE_NAS_EVENT_DL_NAS_TRANSPORT:
+        /*
+         * A 5GSM message came back with a 5GMM cause: it was not forwarded
+         * (§5.4.5.3.3 g, g1). Only the PDU SESSION RELEASE REQUEST this UE
+         * sent is acted on here, under its PSI and PTI: T3582 stops and the
+         * PDU session is released locally; a routing failure (cause #90)
+         * asks the registration update as well (§6.4.3.5 d), any other
+         * cause does not (g, h). The causes that carry a back-off or a
+         * congestion indication for an establishment have no meaning for a
+         * release and are taken as the unexpected cause of h.
+         */
+        if (event->has_mm_cause && event->has_inner_sm &&
+            event->raw_msg_type == NAS_MSG_PDU_SESSION_RELEASE_REQUEST) {
+            struct ue_sm_ctx *sm = engine_sm_by_psi(ctx, event->psi);
+            unsigned res;
+
+            if (!sm || sm->state != UE_SM_RELEASING || sm->pti != event->pti) {
+                LOG_DBG(SM, "release request psi=%u pti=%u returned, no such "
+                        "release in progress: ignored", (unsigned)event->psi,
+                        (unsigned)event->pti);
+                break;
+            }
+            LOG_INF(SM, "PDU Session Release Request psi=%u not forwarded "
+                    "(5GMM cause #%u)", (unsigned)event->psi,
+                    (unsigned)event->mm_cause);
+            res = ue_sm_on_not_forwarded(sm, event->mm_cause,
+                                         event->mm_cause == 90);
+            engine_apply_sm_end(ctx,
+                                sm == &ctx->sm_ims ? UE_SESS_IMS :
+                                UE_SESS_INTERNET, res,
+                                (res & UE_SM_RES_REQUEST_UPDATE_M) ?
+                                UE_DROP_LOCAL_T3582 : UE_DROP_NOT_FORWARDED,
+                                now_ms,
+                                ctx->mm.state == UE_MM_REGISTERED_HOME);
+        }
+        break;
+
+    case UE_NAS_EVENT_UNKNOWN:
     default:
         break;
     }
@@ -3858,6 +3917,13 @@ static bool engine_one_sm_wants_n1(const struct ue_sm_ctx *sm, uint64_t now_ms)
         return true;
     if (sm->request_unsent)
         return true;
+    /* T3582 due again: its next retransmission (the fifth expiry sends
+     * nothing and needs no connection). */
+    if (sm->state == UE_SM_RELEASING &&
+        sm->proc_step == UE_SM_STEP_WAIT_RELEASE_COMPLETE &&
+        sm->rel_retx_count < UE_SM_T3582_MAX_RETX && sm->next_step_deadline_ms != 0 &&
+        now_ms >= sm->next_step_deadline_ms)
+        return true;
     return sm->state == UE_SM_ESTABLISHING &&
            sm->proc_step == UE_SM_STEP_WAIT_ESTABLISH_RESPONSE &&
            sm->next_step_deadline_ms != 0 &&
@@ -4142,6 +4208,7 @@ static int engine_real_tick(struct ue_context *ctx, uint64_t now_ms)
     int nas_len;
     enum ue_ran_transport_state link;
 
+    ctx->last_tick_ms = now_ms;
     /* Radio off: no RAN transport, no MM/SM, no NAS, no user plane */
     if (!ctx->radio_on) {
         engine_reset_rrc_tracking(ctx);
@@ -4276,30 +4343,19 @@ static int engine_real_tick(struct ue_context *ctx, uint64_t now_ms)
         bool mm_registered = ctx->mm.state == UE_MM_REGISTERED_HOME;
 
         /* A session SM ended on its own: MM not registered, else the
-         * release wait's expiry, a local release. */
+         * T3582's fifth expiry, a local release. */
         unsigned host_res = ue_sm_tick(&ctx->sm, now_ms, mm_registered,
                                        ctx->nas_sec.active,
                                        engine_n1_signalling_held(ctx));
 
         /* The host's establishment given up (T3580): recorded as the IMS
          * one is, nothing counted (no session was established). */
-        if (host_res & UE_SM_RES_EST_FAILED) {
+        if (host_res & UE_SM_RES_EST_ABORTED) {
             ctx->host_release_reason = (uint8_t)UE_DROP_EST_FAILED;
             ctx->sm.release_cause = 0;
         }
-        if (host_res & UE_SM_RES_DROPPED) {
-            engine_drop_session(ctx, UE_SESS_INTERNET,
-                                mm_registered ? UE_DROP_LOCAL_T3582 :
-                                UE_DROP_MM_CAUSE, 0);
-            /* The release wait's end is a local release of the PDU session
-             * (§6.4.3.5 a): the network is told by a registration update
-             * (§5.5.1.3.2 m). Only that wait ends a session of a registered
-             * UE on its own. */
-            if (mm_registered)
-                engine_apply_mm_actions(
-                    ctx, ue_mm_request_update_after_local_release(&ctx->mm),
-                    now_ms);
-        }
+        engine_apply_sm_end(ctx, UE_SESS_INTERNET, host_res, UE_DROP_LOCAL_T3582,
+                            now_ms, mm_registered);
         /* The IMS session's own context, the same tick: it ends with 5GMM's
          * REGISTERED (no 5GSM procedure runs without a 5GMM context), its
          * generation counted once, apart from the host's. */
@@ -4811,8 +4867,16 @@ static uint64_t engine_sm_deadline(const struct ue_context *ctx,
           /* Held with the connection: no retransmission is due, the
            * connection's return is the event that makes it. */
           !engine_n1_signalling_held(ctx)) ||
+         /* T3582: a retransmission waits for the connection like T3580's;
+          * the fifth expiry is a local end and comes on time. */
          (sm->state == UE_SM_RELEASING &&
-          sm->proc_step == UE_SM_STEP_WAIT_RELEASE_COMPLETE)))
+          sm->proc_step == UE_SM_STEP_WAIT_RELEASE_COMPLETE &&
+          (sm->rel_retx_count >= UE_SM_T3582_MAX_RETX ||
+           !engine_n1_signalling_held(ctx) ||
+           /* No connection (5GMM-IDLE): the expiry wakes the engine once,
+            * for the service request it asks for (engine_sm_wants_n1);
+            * once passed, the connection's return is the event. */
+           sm->next_step_deadline_ms > ctx->last_tick_ms))))
         return sm->next_step_deadline_ms;
     return UINT64_MAX;
 }
@@ -4833,7 +4897,7 @@ uint64_t ue_engine_next_deadline(const struct ue_engine *engine)
         return UINT64_MAX;
     ctx = &engine->ctx;
 
-    /* SM: T3580 retransmission, release wait (ue_sm_tick), of each of
+    /* SM: T3580 and T3582 retransmissions (ue_sm_tick), of each of
      * the two contexts. */
     next = min_u64(next, engine_sm_deadline(ctx, &ctx->sm));
     next = min_u64(next, engine_sm_deadline(ctx, &ctx->sm_ims));

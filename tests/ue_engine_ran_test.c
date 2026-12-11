@@ -35,9 +35,10 @@
  *     same STI. confirm_* pins behaviour
  *     that is right (the RRC setup retry every 3000 ms).
  *   - a UE-requested PDU session release waits for the network's command
- *     under the 16 s release wait. Every end of a PDU session (release
- *     command, the release wait's expiry) unbinds its user plane and is
- *     counted once in the snapshot's generation.
+ *     under T3582 (16 s, the request retransmitted on four expiries, the
+ *     fifth releasing locally and updating the registration). Every end of
+ *     a PDU session (release command, T3582's last expiry) unbinds its user
+ *     plane and is counted once in the snapshot's generation.
  *   - a mobility update rejected #9 (§5.5.1.3.5) deletes the 5G-GUTI, TAI
  *     list, ngKSI and security context; once N1 is released (RRCRelease,
  *     or T3540's expiry) the initial registration leaves with the SUCI.
@@ -2643,11 +2644,10 @@ static bool sm_active(struct engine_rig *r)
 
 /*
  * A UE-requested release waits for the network: with a PDU session up, the
- * host disconnects. The UE sends PDU SESSION RELEASE REQUEST and starts the
- * release wait (16 s, the value of T3582, TS 24.501 §6.4.3.2, 24501.txt:
- * 14127: "the UE shall start timer T3582"); with no PDU SESSION RELEASE
- * COMMAND yet, the session stays RELEASING under that wait, and its deadline
- * is the engine's next one. The disconnect request is consumed by the
+ * host disconnects. The UE sends PDU SESSION RELEASE REQUEST and starts T3582
+ * (16 s, TS 24.501 §6.4.3.2, 24501.txt:14127: "the UE shall start timer
+ * T3582"); with no PDU SESSION RELEASE COMMAND yet, the session stays
+ * RELEASING under it, and its deadline is the engine's next one. The disconnect request is consumed by the
  * procedure: nothing cancels it on the next tick.
  */
 static void test_release_waits_for_command(void)
@@ -2792,26 +2792,37 @@ static bool sm_inactive(struct engine_rig *r)
     return r->e.ctx.sm.state == UE_SM_INACTIVE;
 }
 
+static bool ul_is(const uint8_t *plain, int n, uint8_t type);
+static int reg_request_pdu_status(const uint8_t *nas, size_t len);
+
+static unsigned rel_retx_target;   /* the T3582 retransmissions to reach */
+
+static bool rel_retx_reached(struct engine_rig *r)
+{
+    return r->e.ctx.sm.rel_retx_count >= rel_retx_target;
+}
+
 /*
- * The release wait's expiry: the host disconnects, the core stays silent.
- * Up to the wait's end (16 s, T3582's value) the session is RELEASING and
- * its user plane bound; past it the session is released locally: INACTIVE,
- * the user plane unbound, one more host session ended, for that expiry and
- * with no 5GSM cause. The wait runs once: TS 24.501 §6.4.3.5 a
- * (24501.txt:14148) retransmits the request on the first four expiries and
- * releases locally on the fifth, which the UE does not do yet.
+ * T3582 against a core silent on 5GSM (TS 24.501 §6.4.3.2, §6.4.3.5 a):
+ * the host disconnects; the Release Request leaves, and again on each of the
+ * first four expiries, 16 s apart, with the same PSI and PTI (five requests
+ * in all). Until the fifth expiry the session is RELEASING and its user
+ * plane bound; at it the session is released locally (INACTIVE, unbound,
+ * one more host session ended, no 5GSM cause), and a Registration Request
+ * for mobility and periodic registration update follows, protected, whose
+ * PDU session status names no PSI of the host.
  */
-static void test_release_wait_expiry_unbinds(void)
+static void test_t3582_chain_reaches_update(void)
 {
     static struct engine_rig r;
     struct rig_sec s;
-    uint8_t plain[256], psi, pti;
+    uint8_t plain[256], psi, pti, p2, t2, host_psi;
     uint32_t gen0;
     uint64_t sent_at, left;
-    int before, n;
+    int before, n, status;
 
     rig_init(&r, "208010123456789");
-    (void)rig_host_session_up(&r, &s);
+    host_psi = rig_host_session_up(&r, &s);
     gen0 = ue_engine_snapshot(&r.e)->host_session_gen;
 
     before = r.ul_nas;
@@ -2821,41 +2832,61 @@ static void test_release_wait_expiry_unbinds(void)
     assert(rig_wait_ul(&r, before, 3000));
     n = rig_unprotect_ul(&r, &s, plain, sizeof(plain));
     assert(n > 0 && ul_sm_type(plain, n, &psi, &pti) == SM_MT_REL_REQUEST);
-
-    /* Short of the wait's end: still waiting, still bound, the wait ending
-     * 16 s after the request. Stopped 1 s short: the rig's clock is real
-     * time plus the virtual skew, and real time runs on meanwhile. */
+    assert(psi == host_psi);         /* the session's own PSI */
     assert(r.e.ctx.sm.next_step_deadline_ms == sent_at + 16000);
-    left = sent_at + 16000 - rig_now(&r);
-    (void)rig_run_until(&r, left - 1000, 100, sm_inactive);
-    printf("  release wait, %llu ms after the request: sm.state=%d "
-           "has_session=%d gen=%u\n",
-           (unsigned long long)(rig_now(&r) - sent_at), (int)r.e.ctx.sm.state,
-           (int)r.e.ctx.up.has_session,
-           (unsigned)ue_engine_snapshot(&r.e)->host_session_gen);
-    assert(r.e.ctx.sm.state == UE_SM_RELEASING);
-    assert(r.e.ctx.up.has_session);
-    assert(ue_engine_snapshot(&r.e)->host_session_gen == gen0);
 
-    /* Past it (16001 ms): released locally. */
+    for (rel_retx_target = 1; rel_retx_target <= 4; rel_retx_target++) {
+        /* Stopped 1 s short of the expiry: the rig's clock is real time
+         * plus the virtual skew, and real time runs on meanwhile. */
+        left = r.e.ctx.sm.next_step_deadline_ms - rig_now(&r);
+        (void)rig_run_until(&r, left - 1000, 100, sm_inactive);
+        assert(r.e.ctx.sm.state == UE_SM_RELEASING);
+        assert(r.e.ctx.up.has_session);
+        assert(r.e.ctx.sm.rel_retx_count == rel_retx_target - 1);
+        before = r.ul_nas;
+        assert(rig_run_until(&r, 1200, 100, rel_retx_reached));
+        assert(rig_wait_ul(&r, before, 3000));
+        n = rig_unprotect_ul(&r, &s, plain, sizeof(plain));
+        assert(n > 0 && ul_sm_type(plain, n, &p2, &t2) == SM_MT_REL_REQUEST);
+        assert(p2 == psi && t2 == pti);   /* the same request again */
+        printf("  T3582 retransmission %u of the release request, "
+               "sm.state=%d has_session=%d\n", rel_retx_target,
+               (int)r.e.ctx.sm.state, (int)r.e.ctx.up.has_session);
+    }
+
+    /* The fifth expiry: released locally, no sixth request. */
+    left = r.e.ctx.sm.next_step_deadline_ms - rig_now(&r);
+    (void)rig_run_until(&r, left - 1000, 100, sm_inactive);
+    assert(r.e.ctx.sm.state == UE_SM_RELEASING && r.e.ctx.up.has_session);
+    assert(ue_engine_snapshot(&r.e)->host_session_gen == gen0);
+    before = r.ul_nas;
     assert(rig_run_until(&r, 1200, 100, sm_inactive));
-    printf("  release wait, %llu ms after the request: sm.state=%d "
-           "has_session=%d gen=%u reason=%u cause=%u\n",
-           (unsigned long long)(rig_now(&r) - sent_at), (int)r.e.ctx.sm.state,
+    printf("  T3582 fifth expiry: sm.state=%d has_session=%d gen=%u "
+           "reason=%u cause=%u\n", (int)r.e.ctx.sm.state,
            (int)r.e.ctx.up.has_session,
            (unsigned)ue_engine_snapshot(&r.e)->host_session_gen,
            (unsigned)ue_engine_snapshot(&r.e)->host_release_reason,
            (unsigned)ue_engine_snapshot(&r.e)->host_release_cause);
-    assert(rig_now(&r) - sent_at >= 16000);
     assert(!r.e.ctx.up.has_session);
     assert(ue_engine_snapshot(&r.e)->host_session_gen == gen0 + 1);
     assert(ue_engine_snapshot(&r.e)->host_release_reason == UE_DROP_LOCAL_T3582);
     assert(ue_engine_snapshot(&r.e)->host_release_cause == 0);
+
+    /* The one uplink after it is the update, not a sixth request. */
+    assert(rig_wait_ul(&r, before, 3000));
+    n = rig_unprotect_ul(&r, &s, plain, sizeof(plain));
+    assert(n > 0 && ul_is(plain, n, 0x41));
+    status = reg_request_pdu_status(plain, (size_t)n);
+    printf("  T3582 chain: Registration Request type %u pdu_status 0x%04x\n",
+           (unsigned)(plain[3] & 7), (unsigned)status);
+    assert((plain[3] & 7) == 2);
+    assert(status >= 0 && !(status & (1 << host_psi)));
+    assert(ue_engine_snapshot(&r.e)->host_session_gen == gen0 + 1);
     assert(rig_settle(&r));
 
     (void)ue_engine_set_radio(&r.e, false);
     rig_deinit(&r);
-    printf("  the release wait's expiry releases locally and unbinds ok\n");
+    printf("  T3582: five release requests, then local release and update ok\n");
 }
 
 /*
@@ -11324,6 +11355,250 @@ static void test_t3580_retx_while_idle_goes_through_sr(void)
 }
 
 /*
+ * T3582 expiring while the UE is in 5GMM-IDLE (the release of N1 came after
+ * the Release Request left): the retransmission needs the connection, so one
+ * service request brings it (§5.6.1.1), and the request then leaves with the
+ * PSI and PTI it had.
+ */
+static void test_t3582_retx_while_idle_goes_through_sr(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint8_t plain[256], acc[16], psi, pti, psi1, pti1, host;
+    uint64_t due;
+    int before, n, req0, an;
+
+    rig_init(&r, "208010123456789");
+    assert(rig_register_accept(&r, &s, UE_NIA2, UE_NEA2, accept_guti_tai,
+                               sizeof(accept_guti_tai)));
+    host = rig_host_session_establish(&r, &s);
+    r.e.ctx.data_wanted = false;
+    before = r.ul_nas;
+    assert(ue_engine_request_disconnect(&r.e) == 0);
+    (void)rig_settle(&r);
+    assert(rig_wait_ul(&r, before, 3000));
+    n = rig_unprotect_ul(&r, &s, plain, sizeof(plain));
+    assert(n > 0 && ul_sm_type(plain, n, &psi1, &pti1) == SM_MT_REL_REQUEST);
+    assert(psi1 == host && r.e.ctx.sm.pti == pti1);
+
+    rig_send_rrc_release(&r);
+    assert(rig_pump(&r, 3000, rrc_idle));
+    assert(!r.e.ctx.n1_connected && r.e.ctx.sm.state == UE_SM_RELEASING);
+    req0 = r.setup_requests;
+    before = r.ul_nas;
+    due = r.e.ctx.sm.next_step_deadline_ms;
+    assert(due > rig_now(&r));
+    printf("  idle: next deadline %llu, T3582 due %llu\n",
+           (unsigned long long)ue_engine_next_deadline(&r.e),
+           (unsigned long long)due);
+    assert(ue_engine_next_deadline(&r.e) <= due);   /* the expiry wakes the engine */
+
+    /* Idle up to the expiry: nothing leaves. The expiry asks for the
+     * connection, once. */
+    setups_wanted = r.setup_completes + 1;
+    (void)rig_run_until(&r, due - rig_now(&r) + 200, 100, NULL);
+    assert(rig_pump(&r, 5000, setups_reached));
+    assert(r.setup_requests == req0 + 1);
+    assert(r.e.ctx.mm.procedure == UE_MM_PROC_SERVICE_REQUEST);
+    assert(r.ul_nas == before && r.e.ctx.sm.rel_retx_count == 0);
+
+    an = nb_service_accept(acc, sizeof(acc), true, (uint16_t)(1u << host));
+    assert(an > 0);
+    send_protected_settle(&r, &s, acc, (size_t)an);
+    assert(rig_wait_ul(&r, before, 3000));
+    n = rig_unprotect_ul(&r, &s, plain, sizeof(plain));
+    assert(n > 0 && ul_sm_type(plain, n, &psi, &pti) == SM_MT_REL_REQUEST);
+    assert(psi == psi1 && pti == pti1);
+    assert(r.e.ctx.sm.rel_retx_count == 1 && r.setup_requests == req0 + 1);
+    assert(r.e.ctx.sm.state == UE_SM_RELEASING);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  a host T3582 expiry in idle: one service request, then the "
+           "same release request ok\n");
+}
+
+/*
+ * No NAS signalling is initiated while T3540 holds after an Accept
+ * (§5.3.1.3 b): a T3582 retransmission that falls due waits; the network's
+ * signalling on the connection stops T3540 and the request goes, with the
+ * PSI and PTI it had.
+ */
+static void test_t3540_holds_t3582_retransmission(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint8_t plain[256], psi, pti, p2, t2;
+    uint64_t due;
+    int before, n;
+
+    rig_init(&r, "208010123456789");
+    (void)rig_host_session_up(&r, &s);
+    r.e.ctx.data_wanted = false;
+    before = r.ul_nas;
+    assert(ue_engine_request_disconnect(&r.e) == 0);
+    (void)rig_settle(&r);
+    assert(rig_wait_ul(&r, before, 3000));
+    n = rig_unprotect_ul(&r, &s, plain, sizeof(plain));
+    assert(n > 0 && ul_sm_type(plain, n, &psi, &pti) == SM_MT_REL_REQUEST);
+
+    due = r.e.ctx.sm.next_step_deadline_ms;
+    (void)rig_run_until(&r, due - rig_now(&r) - 5000, 100, NULL);
+    (void)rig_settle(&r);
+    ue_mm_start_t3540_after_accept(&r.e.ctx.mm, rig_now(&r));
+    before = r.ul_nas;
+    (void)rig_run_until(&r, due - rig_now(&r) + 1000, 100, NULL);
+    (void)rig_settle(&r);
+    assert(rig_now(&r) > due);
+    assert(ue_nas_timer_running(&r.e.ctx.mm.timers.t3540));
+    assert(r.ul_nas == before && r.e.ctx.sm.rel_retx_count == 0);
+    assert(r.e.ctx.sm.state == UE_SM_RELEASING);
+
+    send_protected_settle(&r, &s, (const uint8_t[]){ 0x7e, 0x00, 0x54, 0xd1 },
+                          4);
+    assert(!ue_nas_timer_running(&r.e.ctx.mm.timers.t3540));
+    (void)rig_settle(&r);
+    (void)rig_pump(&r, 300, NULL);
+    assert(r.ul_nas == before + 2);        /* the Complete, then the request */
+    assert(r.e.ctx.sm.rel_retx_count == 1 && r.e.ctx.sm.pti == pti);
+    /* The request again, with its PSI and PTI (the 5GMM answer to the
+     * network's message is not one the rig reads back). */
+    n = rig_unprotect_ul(&r, &s, plain, sizeof(plain));
+    assert(n > 0 && ul_sm_type(plain, n, &p2, &t2) == SM_MT_REL_REQUEST);
+    assert(p2 == psi && t2 == pti);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  T3540 holds the T3582 retransmission ok\n");
+}
+
+/* The release request takes the PSI of its session and makes none up: with
+ * no PSI of a session (0, or past 15) nothing is sent and the request is
+ * refused, never sent for PSI 1. */
+static void test_release_request_has_no_default_psi(void)
+{
+    struct ue_sm_pdu_session_rel_request req;
+    struct ue_sm_pdu_session_rel_result res;
+    uint32_t bad[] = { 0, 16, 255 };
+
+    for (unsigned i = 0; i < 3; i++) {
+        memset(&req, 0, sizeof(req));
+        req.pdu_session_id = bad[i];
+        req.pti = 5;
+        res = ue_network_sm_submit_release(&req);
+        assert(!res.submitted);
+        assert(res.reject_cause == UE_SM_PDU_REJECT_SEMANTIC_ERROR);
+    }
+    printf("  a release request without a session PSI is refused ok\n");
+}
+
+/* A host release in progress (the request left), the session bound. */
+static uint8_t rel_started(struct engine_rig *r, struct rig_sec *s,
+                           uint8_t *pti)
+{
+    uint8_t plain[256], psi;
+    int before, n;
+
+    rig_init(r, "208010123456789");
+    (void)rig_host_session_up(r, s);
+    r->e.ctx.data_wanted = false;
+    before = r->ul_nas;
+    assert(ue_engine_request_disconnect(&r->e) == 0);
+    (void)rig_settle(r);
+    assert(rig_wait_ul(r, before, 3000));
+    n = rig_unprotect_ul(r, s, plain, sizeof(plain));
+    assert(n > 0 && ul_sm_type(plain, n, &psi, pti) == SM_MT_REL_REQUEST);
+    return psi;
+}
+
+/* The Release Request echoed in a DL NAS TRANSPORT with a 5GMM cause (table
+ * 8.2.11.1.1: the message not forwarded, §5.4.5.3.3 g). */
+static void send_release_not_forwarded(struct engine_rig *r,
+                                       struct rig_sec *s, uint8_t psi,
+                                       uint8_t pti, int mm_cause)
+{
+    uint8_t req[4] = { 0x2e, psi, pti, 0xd1 };
+    uint8_t nas[64];
+    int n = nb_dl_nas_transport_sm(nas, sizeof(nas), psi, req, sizeof(req),
+                                   mm_cause);
+
+    assert(n > 0);
+    send_protected_settle(r, s, nas, (size_t)n);
+}
+
+/*
+ * The Release Request returned with 5GMM cause #90 (routing failure,
+ * §6.4.3.5 d): T3582 stops, the session is released locally and the
+ * registration update follows, its PDU session status without the host's
+ * PSI. A return with another PTI is no answer to this release: ignored.
+ */
+static void test_not_forwarded_routing_updates(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint8_t plain[256], pti, psi;
+    uint32_t gen0;
+    int before, n, status;
+
+    psi = rel_started(&r, &s, &pti);
+    gen0 = ue_engine_snapshot(&r.e)->host_session_gen;
+    before = r.ul_nas;
+    send_release_not_forwarded(&r, &s, psi, (uint8_t)(pti + 1), 90);
+    assert(r.e.ctx.sm.state == UE_SM_RELEASING && r.ul_nas == before);
+
+    send_release_not_forwarded(&r, &s, psi, pti, 90);
+    assert(r.e.ctx.sm.state == UE_SM_INACTIVE && r.e.ctx.sm.pti == 0);
+    assert(!r.e.ctx.up.has_session);
+    assert(ue_engine_snapshot(&r.e)->host_session_gen == gen0 + 1);
+    assert(ue_engine_snapshot(&r.e)->host_release_reason == UE_DROP_LOCAL_T3582);
+    assert(rig_wait_ul(&r, before, 3000));
+    n = rig_unprotect_ul(&r, &s, plain, sizeof(plain));
+    assert(n > 0 && ul_is(plain, n, 0x41));
+    status = reg_request_pdu_status(plain, (size_t)n);
+    assert((plain[3] & 7) == 2);
+    assert(status >= 0 && !(status & (1 << psi)));
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  a release request not forwarded for a routing failure: local "
+           "release and update ok\n");
+}
+
+/* PLMN not allowed (#78), an unexpected cause: local release, and no
+ * registration update (§6.4.3.5 g, h). */
+static void test_not_forwarded_other_no_update_engine(void)
+{
+    static const int causes[] = { 78, 22 };
+
+    for (unsigned i = 0; i < sizeof(causes) / sizeof(causes[0]); i++) {
+        static struct engine_rig r;
+        struct rig_sec s;
+        uint8_t pti, psi;
+        uint32_t gen0;
+        int before;
+
+        psi = rel_started(&r, &s, &pti);
+        gen0 = ue_engine_snapshot(&r.e)->host_session_gen;
+        before = r.ul_nas;
+        send_release_not_forwarded(&r, &s, psi, pti, causes[i]);
+        assert(r.e.ctx.sm.state == UE_SM_INACTIVE && !r.e.ctx.up.has_session);
+        assert(ue_engine_snapshot(&r.e)->host_session_gen == gen0 + 1);
+        assert(ue_engine_snapshot(&r.e)->host_release_reason ==
+               UE_DROP_NOT_FORWARDED);
+        (void)rig_pump(&r, 500, NULL);
+        (void)rig_settle(&r);
+        assert(r.ul_nas == before);          /* no registration update */
+        assert(r.e.ctx.mm.pending_reg_trigger !=
+               UE_MM_REG_TRIGGER_AFTER_LOCAL_PDU_RELEASE);
+
+        (void)ue_engine_set_radio(&r.e, false);
+        rig_deinit(&r);
+    }
+    printf("  a release request not forwarded for another cause: local "
+           "release only ok\n");
+}
+
+/*
  * T3580 running for the IMS request when the radio link fails: nothing is
  * sent while there is no cell, however far T3580's expiry is passed; once
  * the cell is back the connection is made again (one service request) and
@@ -12920,13 +13195,13 @@ static void sib1_send(struct engine_rig *r, uint32_t tac)
 }
 
 /*
- * Trigger m (§5.5.1.3.2 m, §6.4.3.5 a): the release wait of the host's
- * session ends with a local release, and the update that follows, protected
+ * Trigger m (§5.5.1.3.2 m, §6.4.3.5 a): T3582 of the host's release, at its
+ * fifth expiry, ends the session with a local release, and the update that follows, protected
  * on the connection, is a mobility update (type 2) whose PDU session status
  * is the one source the other updates use: the host's PSI is gone from it,
  * the internal IMS session's stays.
  */
-static bool trig_m_t3346;   /* T3346 runs when the release wait ends */
+static bool trig_m_t3346;   /* T3346 runs when T3582's last expiry falls */
 
 static uint8_t trig_m_release(struct engine_rig *r, struct rig_sec *s,
                               uint8_t *host, int *before_update)
@@ -12960,6 +13235,18 @@ static uint8_t trig_m_release(struct engine_rig *r, struct rig_sec *s,
     assert(rig_wait_ul(r, before, 3000));
     n = rig_unprotect_ul(r, s, plain, sizeof(plain));
     assert(n > 0 && ul_sm_type(plain, n, &psi, &pti) == SM_MT_REL_REQUEST);
+    /* T3582 retransmits four times (the core is silent), 16 s apart; the
+     * fifth expiry is the local release. */
+    for (rel_retx_target = 1; rel_retx_target <= 4; rel_retx_target++) {
+        left = r->e.ctx.sm.next_step_deadline_ms - rig_now(r);
+        (void)rig_run_until(r, left - 1000, 100, sm_inactive);
+        assert(r->e.ctx.sm.state == UE_SM_RELEASING);
+        before = r->ul_nas;
+        assert(rig_run_until(r, 1200, 100, rel_retx_reached));
+        assert(rig_wait_ul(r, before, 3000));
+        n = rig_unprotect_ul(r, s, plain, sizeof(plain));
+        assert(n > 0 && ul_sm_type(plain, n, &psi, &pti) == SM_MT_REL_REQUEST);
+    }
     *before_update = r->ul_nas;
     left = r->e.ctx.sm.next_step_deadline_ms - rig_now(r);
     (void)rig_run_until(r, left - 1000, 100, sm_inactive);
@@ -14216,7 +14503,7 @@ static void test_recover_sr_refused_by_t3346_runs_at_its_expiry(void)
            r.e.ctx.mm.procedure == UE_MM_PROC_IDLE);
     assert(ue_nas_timer_running(&r.e.ctx.mm.timers.t3346));
 
-    /* T3346 ends before the release wait does (16 s): past that wait the
+    /* T3346 ends before T3582's last expiry does: past it the
      * session is released locally and an update, not this request, is what
      * the expiry brings. */
     (void)rig_run_until(&r, 20000, 100, t3346_stopped);
@@ -15920,7 +16207,7 @@ int main(void)
     test_entropy_failure_keeps_sti();
     test_release_waits_for_command();
     test_release_command_bumps_gen_and_unbinds();
-    test_release_wait_expiry_unbinds();
+    test_t3582_chain_reaches_update();
     test_drop_idempotent();
     test_reject9_on_update_ends_ims_session();
     test_reject22_on_update_keeps_sessions();
@@ -16121,6 +16408,11 @@ int main(void)
     test_ims_release_clears_pcscf();
     test_late_ims_accept_while_host_establishing();
     test_t3580_retx_while_idle_goes_through_sr();
+    test_release_request_has_no_default_psi();
+    test_t3582_retx_while_idle_goes_through_sr();
+    test_t3540_holds_t3582_retransmission();
+    test_not_forwarded_routing_updates();
+    test_not_forwarded_other_no_update_engine();
     test_ims_t3580_across_rlf_keeps_psi_pti();
     test_t3540_holds_both_contexts_requests();
     test_update_status_follows_ims_context();
