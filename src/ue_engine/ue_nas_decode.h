@@ -243,8 +243,7 @@ struct ue_nas_event {
      * The QoS items of a PDU SESSION ESTABLISHMENT ACCEPT (table 8.3.2.1.1)
      * and of a PDU SESSION MODIFICATION COMMAND (table 8.3.9.1.1): the value
      * of the Authorized QoS rules IE (0x7A in the Command, mandatory LV-E in
-     * the Accept) and of the Authorized QoS
-     * flow descriptions IE (0x79),
+     * the Accept) and of the Authorized QoS flow descriptions IE (0x79),
      * raw: they point into the plain message the event was decoded from and
      * are valid while the caller keeps it. An IE that is cut short is read
      * as absent (§7.7.1); a repeated one is read once, the first (§7.6.3).

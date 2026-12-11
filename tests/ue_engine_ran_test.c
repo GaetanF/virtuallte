@@ -18386,8 +18386,9 @@ static void host_est_request(struct engine_rig *r, struct rig_sec *s,
 /*
  * §7.5.3 a) (24501.txt:14318-14319): an error in a mandatory IE of the
  * Accept makes the UE release with #96. The Authorized QoS rules IE has a
- * minimum length of 7 octets, so a length of 0 is such an error (§9.11.4.13),
- * and so is a length that overruns the message. The release is the UE's own
+ * minimum length of 7 octets (§9.11.4.13: the IEI and the 2-octet length
+ * count, so its value has 4 at least, the check of the decoder), and an IE
+ * of length 0 is such an error, as is a length that overruns the message. The release is the UE's own
  * (an involuntary loss with the UE's cause, the user's wish untouched) and
  * the model stays empty.
  */
@@ -18486,6 +18487,149 @@ static void test_establishment_accept_bad_nondefault_rule_is_repaired(void)
     }
     printf("  a bad non-default rule in the Accept is repaired, not released "
            "ok\n");
+}
+
+/*
+ * §6.4.1.3 b) 5 (24501.txt, "QoS flow description of a GBR QoS flow which
+ * lacks at least one of the mandatory parameters"): when the default QoS
+ * rule is not associated with it, the UE deletes the flow description and
+ * the associated QoS rule(s). Rule 2 is on QFI 2, and so is the flow
+ * description (5QI 3, GBR, with no bit rates): both are left out, both are
+ * in the repair, the session stays up with the default rule.
+ */
+static void test_establishment_accept_b5_repair_deletes_flow_and_its_rules(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    static const uint8_t gbr_no_rates[] = { 0x02, 0x20, 0x41, 0x01, 0x01, 0x03 };
+    uint8_t acc[128], rules[32], psi, pti;
+    static uint8_t classes[256];
+    int before, an;
+
+    /* the module's 5QI table is a placeholder: 5QI 3 is made GBR here */
+    classes[3] = UE_QOS_5QI_GBR;
+    ue_qos_test_set_5qi_table(classes);
+    rig_init(&r, "208010123456789");
+    assert(rig_register(&r, &s));
+    host_est_request(&r, &s, &psi, &pti);
+    memcpy(rules, qv_dflt1, sizeof(qv_dflt1));
+    memcpy(rules + sizeof(qv_dflt1), qv_create2, sizeof(qv_create2));
+    an = accept_with_rules(acc, psi, pti, rules,
+                           sizeof(qv_dflt1) + sizeof(qv_create2), -1);
+    acc[an++] = 0x79;
+    acc[an++] = 0x00;
+    acc[an++] = (uint8_t)sizeof(gbr_no_rates);
+    memcpy(acc + an, gbr_no_rates, sizeof(gbr_no_rates));
+    an += (int)sizeof(gbr_no_rates);
+    before = r.ul_nas;
+    send_sm_settle(&r, &s, psi, acc, (size_t)an);
+    assert(rig_pump(&r, 2000, sm_active));
+    (void)rig_settle(&r);
+    assert(r.ul_nas == before);
+    printf("  b) 5 repair: %u rule(s) %u flow(s) to delete, model %u rules "
+           "%u flows\n", (unsigned)r.e.ctx.qos_repair[0].res.n_repair_qri,
+           (unsigned)r.e.ctx.qos_repair[0].res.n_repair_qfi,
+           (unsigned)r.e.ctx.qos[0].n_rules,
+           (unsigned)r.e.ctx.qos[0].n_flows);
+    assert(r.e.ctx.qos[0].n_rules == 1 && r.e.ctx.qos[0].rules[0].dqr &&
+           r.e.ctx.qos[0].n_flows == 0);
+    assert(r.e.ctx.qos_repair[0].pending &&
+           r.e.ctx.qos_repair[0].res.cause == 84 &&
+           r.e.ctx.qos_repair[0].res.n_repair_qfi == 1 &&
+           r.e.ctx.qos_repair[0].res.repair_qfi[0] == 2 &&
+           r.e.ctx.qos_repair[0].res.n_repair_qri == 1 &&
+           r.e.ctx.qos_repair[0].res.repair_qri[0] == 2);
+
+    ue_qos_test_set_5qi_table(NULL);
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  a b) 5 flow error deletes the flow and its rules ok\n");
+}
+
+/*
+ * A rule on a flow whose QFI is a GBR 5QI is valid when the same Accept
+ * carries the flow description with its four bit rates (§6.4.1.3 b) 4 asks
+ * for a description only when there is none): nothing is repaired, the
+ * model holds both rules and the flow.
+ */
+static void test_establishment_accept_gbr_rule_with_its_description_is_kept(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    static const uint8_t gbr_flow[] = {
+        0x02, 0x20, 0x44,
+        0x02, 0x03, 0x06, 0x03, 0xe8, 0x03, 0x03, 0x06, 0x03, 0xe8,
+        0x04, 0x03, 0x06, 0x03, 0xe8, 0x05, 0x03, 0x06, 0x03, 0xe8,
+    };
+    uint8_t acc[128], rules[32], psi, pti;
+    static uint8_t classes[256];
+    int before, an;
+
+    classes[2] = UE_QOS_5QI_GBR;            /* the flow's QFI, used as 5QI */
+    ue_qos_test_set_5qi_table(classes);
+    rig_init(&r, "208010123456789");
+    assert(rig_register(&r, &s));
+    host_est_request(&r, &s, &psi, &pti);
+    memcpy(rules, qv_dflt1, sizeof(qv_dflt1));
+    memcpy(rules + sizeof(qv_dflt1), qv_create2, sizeof(qv_create2));
+    an = accept_with_rules(acc, psi, pti, rules,
+                           sizeof(qv_dflt1) + sizeof(qv_create2), -1);
+    acc[an++] = 0x79;
+    acc[an++] = 0x00;
+    acc[an++] = (uint8_t)sizeof(gbr_flow);
+    memcpy(acc + an, gbr_flow, sizeof(gbr_flow));
+    an += (int)sizeof(gbr_flow);
+    before = r.ul_nas;
+    send_sm_settle(&r, &s, psi, acc, (size_t)an);
+    assert(rig_pump(&r, 2000, sm_active));
+    (void)rig_settle(&r);
+    assert(r.ul_nas == before);
+    assert(!r.e.ctx.qos_repair[0].pending);
+    assert(r.e.ctx.qos[0].n_rules == 2 && r.e.ctx.qos[0].n_flows == 1);
+
+    ue_qos_test_set_5qi_table(NULL);
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  a GBR rule with its flow description in the Accept is kept ok\n");
+}
+
+/* The UE's address comes from the Accept's PDU address IE (0x29, table
+ * 8.3.2.1.1): 10.0.0.2 in the rig's accept, for the host and the IMS
+ * session. */
+static void test_establishment_accept_gives_the_ue_address(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint8_t plain[256], acc[64], psi, pti, ims;
+    int before, n, an;
+
+    rig_init(&r, "208010123456789");
+    assert(rig_register(&r, &s));
+    host_est_request(&r, &s, &psi, &pti);
+    an = build_pdu_accept(acc, sizeof(acc), psi, pti);
+    send_sm_settle(&r, &s, psi, acc, (size_t)an);
+    assert(rig_pump(&r, 2000, sm_active));
+    printf("  host address %u.%u.%u.%u\n", r.e.ctx.sm.ip.ipv4_addr[0],
+           r.e.ctx.sm.ip.ipv4_addr[1], r.e.ctx.sm.ip.ipv4_addr[2],
+           r.e.ctx.sm.ip.ipv4_addr[3]);
+    assert(r.e.ctx.sm.ip.ipv4_addr[0] == 10 && r.e.ctx.sm.ip.ipv4_addr[1] == 0 &&
+           r.e.ctx.sm.ip.ipv4_addr[2] == 0 && r.e.ctx.sm.ip.ipv4_addr[3] == 2);
+
+    before = r.ul_nas;
+    assert(ue_engine_request_ims_pdu(&r.e) == 0);
+    (void)rig_settle(&r);
+    assert(rig_wait_ul(&r, before, 3000));
+    n = rig_unprotect_ul(&r, &s, plain, sizeof(plain));
+    assert(n > 0 && ul_sm_type(plain, n, &ims, &pti) == SM_MT_EST_REQUEST);
+    an = build_pdu_accept(acc, sizeof(acc), ims, pti);
+    acc[an - 1] = 3;                        /* 10.0.0.3 */
+    send_sm_settle(&r, &s, ims, acc, (size_t)an);
+    assert(r.e.ctx.sm_ims.state == UE_SM_ACTIVE);
+    assert(r.e.ctx.ims_ip.ipv4_addr[0] == 10 && r.e.ctx.ims_ip.ipv4_addr[3] == 3);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  the UE address is taken from the Accept: host and IMS ok\n");
 }
 
 /*
@@ -19426,6 +19570,9 @@ int main(void)
     test_establishment_accept_empty_rules_ie_releases_96();
     test_establishment_accept_overrunning_rules_ie_releases_96();
     test_establishment_accept_bad_nondefault_rule_is_repaired();
+    test_establishment_accept_b5_repair_deletes_flow_and_its_rules();
+    test_establishment_accept_gbr_rule_with_its_description_is_kept();
+    test_establishment_accept_gives_the_ue_address();
     test_qos_release_is_an_involuntary_loss();
     test_qos_error_loop_is_bounded_by_the_back_off();
     printf("ue_engine_ran_test: all passed\n");

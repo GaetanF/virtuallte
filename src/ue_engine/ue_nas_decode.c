@@ -1032,8 +1032,8 @@ static int sm_next_ie(const uint8_t *pdu, size_t len, size_t *pos,
  * The QoS items among the optional IEs from `pos` of a PDU SESSION
  * MODIFICATION COMMAND (`command`) or ESTABLISHMENT ACCEPT: 0x7A (rules,
  * Command only: the Accept carries them in its mandatory part), 0x79 (flow
- * descriptions), 0x2A (Session-AMBR, Command only) and 0x59 (5GSM cause,
- * Command only).
+ * descriptions), 0x2A (Session-AMBR, Command only), 0x59 (5GSM cause,
+ * Command only) and 0x29 (PDU address, Accept only).
  */
 static void walk_sm_qos_ies(const uint8_t *pdu, size_t len, size_t pos,
                             bool command, struct ue_nas_event *event)
@@ -1051,6 +1051,13 @@ static void walk_sm_qos_ies(const uint8_t *pdu, size_t len, size_t pos,
             event->has_qos_flows = true;
             event->qos_flows = v;
             event->qos_flows_len = vl;
+        } else if (iei == 0x29 && !command && !event->has_pdu_address &&
+                   vl >= 5) {
+            /* PDU address (table 8.3.2.1.1): the type, then the address */
+            event->has_pdu_address = true;
+            event->pdu_addr_type = v[0];
+            if (v[0] == 1)
+                memcpy(event->ipv4_addr, v + 1, 4);
         } else if (iei == 0x2A && command && !event->has_session_ambr &&
                    vl == sizeof(event->session_ambr)) {
             event->has_session_ambr = true;

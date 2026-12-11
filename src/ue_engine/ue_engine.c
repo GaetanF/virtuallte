@@ -1946,7 +1946,8 @@ static void accept_rep_rule(struct accept_repairs *a, uint8_t qri,
 }
 
 static void accept_rep_flow(struct accept_repairs *a, uint8_t qfi,
-                            uint8_t cause, uint8_t item)
+                            uint8_t cause, uint8_t item,
+                            struct ue_qos_rule_op *ro, size_t *nr)
 {
     if (a->nfq < UE_QOS_MAX_FLOWS)
         a->fq[a->nfq++] = qfi;
@@ -1954,8 +1955,22 @@ static void accept_rep_flow(struct accept_repairs *a, uint8_t qfi,
         a->cause = cause;
         a->item = item;
     }
+    /* the module's b) 8 (§6.3.2.4) is §6.4.1.3 b) 5 */
+    if (item != UE_QOS_ERR_B(8))
+        return;
+    /* §6.4.1.3 b) 5: the QoS rule(s) associated with the flow description
+     * go with it (a default rule of that QFI released the session before) */
+    for (size_t i = 0; i < *nr;) {
+        if (ro[i].has_qfi && ro[i].qfi == qfi) {
+            if (a->nrq < UE_QOS_MAX_RULES)
+                a->rq[a->nrq++] = ro[i].qri;
+            memmove(&ro[i], &ro[i + 1], (*nr - i - 1) * sizeof(ro[0]));
+            (*nr)--;
+        } else {
+            i++;
+        }
+    }
 }
-
 /*
  * The QoS items of a PDU SESSION ESTABLISHMENT ACCEPT (§6.4.1.3, a) to d)):
  * the model of `k` is empty here. An error that belongs to a QoS rule, or to
@@ -2025,8 +2040,12 @@ static void engine_qos_judge_accept(struct ue_context *ctx, int k,
         } else {
             /* every other error of the rule alone */
             ue_qos_apply(&ctx->qos[k], work, &ro[nr], 1, NULL, 0, &one);
-            if (one.outcome == UE_QOS_REJECT ||
-                one.outcome == UE_QOS_RELEASE_REQ) {
+            /* b) 7 (a rule on a GBR flow with no description) needs the
+             * whole message, flow descriptions included: the final
+             * application judges it */
+            if ((one.outcome == UE_QOS_REJECT ||
+                 one.outcome == UE_QOS_RELEASE_REQ) &&
+                one.item != UE_QOS_ERR_B(7)) {
                 if (ro[nr].dqr || ro[nr].qri == 0) {
                     qos_release_result(res, one.cause, one.item);
                     return;
@@ -2074,11 +2093,11 @@ static void engine_qos_judge_accept(struct ue_context *ctx, int k,
                     qos_release_result(res, one.cause, err.item);
                     return;
                 }
-                accept_rep_flow(&rp, qfi, one.cause, err.item);
+                accept_rep_flow(&rp, qfi, one.cause, err.item, ro, &nr);
             } else if (fo[nf].op != QF_CREATE) {
                 /* a) 8: an operation other than create */
                 accept_rep_flow(&rp, qfi, NAS_5GSM_CAUSE_SEMANTIC_ERROR_QOS,
-                                UE_QOS_ERR_A(8));
+                                UE_QOS_ERR_A(8), ro, &nr);
             } else {
                 ue_qos_apply(&ctx->qos[k], work, NULL, 0, &fo[nf], 1, &one);
                 if (one.outcome == UE_QOS_REJECT ||
@@ -2087,7 +2106,7 @@ static void engine_qos_judge_accept(struct ue_context *ctx, int k,
                         qos_release_result(res, one.cause, one.item);
                         return;
                     }
-                    accept_rep_flow(&rp, qfi, one.cause, one.item);
+                    accept_rep_flow(&rp, qfi, one.cause, one.item, ro, &nr);
                 } else {
                     nf++;
                 }
@@ -2095,7 +2114,7 @@ static void engine_qos_judge_accept(struct ue_context *ctx, int k,
             p = q;
         }
     }
-        ue_qos_apply(&ctx->qos[k], work, ro, nr, fo, nf, res);
+    ue_qos_apply(&ctx->qos[k], work, ro, nr, fo, nf, res);
     if ((res->outcome == UE_QOS_OK || res->outcome == UE_QOS_MODIFY_REQ) &&
         nr > 0) {
         /* §6.4.1.3 a) 2: rules were created and none is the default QoS
