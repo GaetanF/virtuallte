@@ -163,7 +163,9 @@ class CommandTest(unittest.TestCase):
                      "modify", "modify * 1", "modify * 1 zz",
                      "modify * 1 2e0100", "modify * 1 2e0100cb0",
                      "modify * 1 2e0100d3", "modify * 1 2e0200cb",
-                     "modify * 0 2e0000cb", "modify 5 1 2e0100cb"]:
+                     "modify * 0 2e0000cb", "modify 5 1 2e0100cb",
+                     "mute", "mute x", "mute 9", "mute * x", "unmute",
+                     "unmute 9"]:
             self.err(line)
 
     def test_every_command_acknowledged(self):
@@ -174,6 +176,8 @@ class CommandTest(unittest.TestCase):
                          ("reject-est 26 100 ims", "ok reject-est"),
                          ("new-ip", "ok new-ip"),
                          ("modify * 1 2e0100cb", "ok modify 0 ue"),
+                         ("mute *", "ok mute 0 ue"),
+                         ("unmute *", "ok unmute 0 ue"),
                          ("release * 1 36 60", "ok release 0 ue")]:
             self.assertEqual(self.core.cmd(line), ok)
 
@@ -386,6 +390,30 @@ class NetworkTest(unittest.TestCase):
         self.ue.rrc_setup(fake_ue.Ue.REG_REQUEST_SUCI)
         self.ue.authenticate()
         self.assertEqual(fake_ue.plain_nas(self.ue.recv_nas())[2], 0x42)
+
+    def heartbeat_acked(self, timeout):
+        """Send a heartbeat; whether an RLS heartbeat ack (type 5) comes."""
+        self.ue.heartbeat()
+        end = time.monotonic() + timeout
+        while True:
+            left = end - time.monotonic()
+            if left <= 0:
+                return False
+            self.ue.sock.settimeout(left)
+            try:
+                data, _ = self.ue.sock.recvfrom(16384)
+            except socket.timeout:
+                return False
+            if len(data) >= 5 and data[4] == 5:
+                return True
+
+    def test_mute_stops_heartbeat_acks_only(self):
+        self.registered()
+        self.assertTrue(self.heartbeat_acked(1.0))
+        self.assertEqual(self.core.cmd("mute *"), "ok mute 1 ue")
+        self.assertFalse(self.heartbeat_acked(0.4))     # one-way loss
+        self.assertEqual(self.core.cmd("unmute 0"), "ok unmute 1 ue")
+        self.assertTrue(self.heartbeat_acked(1.0))
 
     def test_two_replies_in_one_read(self):
         self.registered()

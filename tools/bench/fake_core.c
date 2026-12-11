@@ -27,6 +27,12 @@
  *                       setup and the heartbeats are still answered)
  *   modify <ue> <psi> <hex>   send the given 5GSM PDU Session Modification
  *                       Command (the whole message, EPD 0x2e first)
+ *   mute <ue|*>         stop acknowledging that UE's heartbeats (it still
+ *                       hears the UE: a one-way loss of the RLS link);
+ *   unmute <ue|*>       acknowledge them again
+ * The UE's link identity (STI), read from its heartbeats, is a milestone
+ * line of its own: "link identity 0x..." when first heard, "link identity
+ * renewed 0x..." each time it changes.
  * <ue> is the UE number in the milestone lines, or * for every UE.
  *
  * The UE's [sim] must use the key/OPc below and mcc 208 / mnc 01 (the
@@ -94,6 +100,8 @@ struct ue {
     /* Kept across an RRC setup: */
     bool forgotten;     /* its keys and GUTI were dropped (`forget`) */
     unsigned ip_gen;    /* addresses handed out after `new-ip` */
+    uint64_t sti;       /* the UE's link identity, last heard */
+    bool muted;         /* its heartbeats are not acknowledged (`mute`) */
 };
 
 /* 5GMM/5GSM message types the bench needs besides ue_nas_decode.h's. */
@@ -543,7 +551,18 @@ static void serve(const uint8_t *wire, size_t n, const struct sockaddr_in *from)
         return;
     if (!(u = ue_for(from)))
         return;
+    if (msg.type == UE_RLS_HEARTBEAT && msg.u.heartbeat.sti != u->sti) {
+        char what[64];
+
+        snprintf(what, sizeof(what), "link identity%s 0x%016llx",
+                 u->sti ? " renewed" : "",
+                 (unsigned long long)msg.u.heartbeat.sti);
+        u->sti = msg.u.heartbeat.sti;
+        note(u, what);
+    }
     if (msg.type == UE_RLS_HEARTBEAT) {
+        if (u->muted)
+            return;
         uint8_t ack[17] = { UE_RLS_COMPAT_MARKER, UE_RLS_DEFAULT_VERSION_MAJOR,
                             UE_RLS_DEFAULT_VERSION_MINOR,
                             UE_RLS_DEFAULT_VERSION_PATCH, 5,
@@ -570,7 +589,8 @@ static void serve(const uint8_t *wire, size_t n, const struct sockaddr_in *from)
         const uint8_t rrc_setup[] = { 0x20 };
         struct sockaddr_in a = u->addr;
         unsigned idx = u->idx, ip_gen = u->ip_gen;
-        bool forgotten = u->forgotten;
+        bool forgotten = u->forgotten, muted = u->muted;
+        uint64_t sti = u->sti;
 
         memset(u, 0, sizeof(*u));
         u->used = true;
@@ -578,6 +598,8 @@ static void serve(const uint8_t *wire, size_t n, const struct sockaddr_in *from)
         u->idx = idx;
         u->ip_gen = ip_gen;
         u->forgotten = forgotten;
+        u->muted = muted;
+        u->sti = sti;
         u->setup = true;
         send_pdu(u, UE_RLS_PDU_TYPE_RRC, UE_RRC_CHANNEL_DL_CCCH, rrc_setup,
                  sizeof(rrc_setup));
@@ -848,6 +870,23 @@ static void cmd_modify(char **arg, int na, const char *line)
     reply("ok modify %zu ue", sent);
 }
 
+static void cmd_mute(char **arg, int na, const char *line, bool mute)
+{
+    unsigned n = 0;
+
+    if (na != 2)
+        return reply("err usage: %s <ue|*>", mute ? "mute" : "unmute");
+    if (!ue_selector_ok(arg[1]))
+        return reply("err no such ue");
+    log_write(LOG_DOM_NAS, LOG_LVL_INFO, "command: %s", line);
+    for (int i = 0; i < MAX_UES; i++)
+        if (ue_selected(arg[1], &g_ues[i])) {
+            g_ues[i].muted = mute;
+            n++;
+        }
+    reply("ok %s %u ue", mute ? "mute" : "unmute", n);
+}
+
 /* One command line. */
 static void command(char *line)
 {
@@ -884,6 +923,8 @@ static void command(char *line)
         reply("ok silence %s", arg[1]);
     } else if (!strcmp(arg[0], "modify")) {
         cmd_modify(arg, na, orig);
+    } else if (!strcmp(arg[0], "mute") || !strcmp(arg[0], "unmute")) {
+        cmd_mute(arg, na, orig, arg[0][0] == 'm');
     } else {
         reply("err unknown");
     }
