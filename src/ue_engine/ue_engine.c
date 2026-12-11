@@ -1927,18 +1927,37 @@ static void qos_release_result(struct ue_qos_result *res, uint8_t cause,
 }
 
 /* What an Accept asks the UE to delete afterwards (§6.4.1.3), and the cause
- * of the first such error. */
+ * of the first such error. The lists are as long as the model: the Accept
+ * is judged for room first (engine_qos_judge_accept counts every rule and
+ * flow description it offers, repaired or kept, against what the model
+ * holds, 24501.txt:12863), so a repair never has more entries than that and
+ * none is ever left out; `full` is the defensive answer should it happen
+ * (the Accept is then released for want of room, as it is for any
+ * overflow). */
 struct accept_repairs {
     uint8_t rq[UE_QOS_MAX_RULES], fq[UE_QOS_MAX_FLOWS];
     size_t nrq, nfq;
     uint8_t cause, item;
+    bool full;
 };
+
+static bool list_has(const uint8_t *l, size_t n, uint8_t v)
+{
+    for (size_t i = 0; i < n; i++)
+        if (l[i] == v)
+            return true;
+    return false;
+}
 
 static void accept_rep_rule(struct accept_repairs *a, uint8_t qri,
                             uint8_t cause, uint8_t item)
 {
-    if (a->nrq < UE_QOS_MAX_RULES)
-        a->rq[a->nrq++] = qri;
+    if (!list_has(a->rq, a->nrq, qri)) {
+        if (a->nrq < UE_QOS_MAX_RULES)
+            a->rq[a->nrq++] = qri;
+        else
+            a->full = true;
+    }
     if (!a->cause) {
         a->cause = cause;
         a->item = item;
@@ -1949,8 +1968,12 @@ static void accept_rep_flow(struct accept_repairs *a, uint8_t qfi,
                             uint8_t cause, uint8_t item,
                             struct ue_qos_rule_op *ro, size_t *nr)
 {
-    if (a->nfq < UE_QOS_MAX_FLOWS)
-        a->fq[a->nfq++] = qfi;
+    if (!list_has(a->fq, a->nfq, qfi)) {
+        if (a->nfq < UE_QOS_MAX_FLOWS)
+            a->fq[a->nfq++] = qfi;
+        else
+            a->full = true;
+    }
     if (!a->cause) {
         a->cause = cause;
         a->item = item;
@@ -1962,8 +1985,7 @@ static void accept_rep_flow(struct accept_repairs *a, uint8_t qfi,
      * go with it (a default rule of that QFI released the session before) */
     for (size_t i = 0; i < *nr;) {
         if (ro[i].has_qfi && ro[i].qfi == qfi) {
-            if (a->nrq < UE_QOS_MAX_RULES)
-                a->rq[a->nrq++] = ro[i].qri;
+            accept_rep_rule(a, ro[i].qri, cause, item);
             memmove(&ro[i], &ro[i + 1], (*nr - i - 1) * sizeof(ro[0]));
             (*nr)--;
         } else {
@@ -1971,6 +1993,7 @@ static void accept_rep_flow(struct accept_repairs *a, uint8_t qfi,
         }
     }
 }
+
 /*
  * The QoS items of a PDU SESSION ESTABLISHMENT ACCEPT (§6.4.1.3, a) to d)):
  * the model of `k` is empty here. An error that belongs to a QoS rule, or to
@@ -1995,7 +2018,7 @@ static void engine_qos_judge_accept(struct ue_context *ctx, int k,
     struct accept_repairs rp;
     struct ue_qos_syntax_err err;
     struct ue_qos_result one;
-    size_t nr = 0, nf = 0, n;
+    size_t nr = 0, nf = 0, n, offered_rules = 0, offered_flows = 0;
     const uint8_t *p, *end;
     int dflt_qfi = -1;
 
@@ -2016,7 +2039,9 @@ static void engine_qos_judge_accept(struct ue_context *ctx, int k,
             return;
         }
         dqr = (p[3] & 0x10) != 0;
-        if (nr >= UE_QOS_MAX_RULES) {
+        /* the room: every rule offered counts, the faulty ones too (the
+         * network holds them as authorized until they are deleted) */
+        if (++offered_rules > UE_QOS_MAX_RULES) {
             qos_release_result(res, 26, UE_QOS_ERR_CAPACITY);
             return;
         }
@@ -2081,7 +2106,7 @@ static void engine_qos_judge_accept(struct ue_context *ctx, int k,
                 }
                 q += 2 + q[1];
             }
-            if (nf >= UE_QOS_MAX_FLOWS) {
+            if (++offered_flows > UE_QOS_MAX_FLOWS) {
                 qos_release_result(res, 26, UE_QOS_ERR_CAPACITY);
                 return;
             }
@@ -2114,6 +2139,10 @@ static void engine_qos_judge_accept(struct ue_context *ctx, int k,
             p = q;
         }
     }
+    if (rp.full) {
+        qos_release_result(res, 26, UE_QOS_ERR_CAPACITY);
+        return;
+    }
     ue_qos_apply(&ctx->qos[k], work, ro, nr, fo, nf, res);
     if ((res->outcome == UE_QOS_OK || res->outcome == UE_QOS_MODIFY_REQ) &&
         nr > 0) {
@@ -2136,11 +2165,26 @@ static void engine_qos_judge_accept(struct ue_context *ctx, int k,
             res->cause = rp.cause;
             res->item = rp.item;
         }
-        for (size_t i = 0; i < rp.nrq && res->n_repair_qri < UE_QOS_MAX_RULES; i++)
+        for (size_t i = 0; i < rp.nrq; i++) {
+            if (list_has(res->repair_qri, res->n_repair_qri, rp.rq[i]))
+                continue;
+            if (res->n_repair_qri >= sizeof(res->repair_qri))
+                goto no_room;
             res->repair_qri[res->n_repair_qri++] = rp.rq[i];
-        for (size_t i = 0; i < rp.nfq && res->n_repair_qfi < UE_QOS_MAX_FLOWS; i++)
+        }
+        for (size_t i = 0; i < rp.nfq; i++) {
+            if (list_has(res->repair_qfi, res->n_repair_qfi, rp.fq[i]))
+                continue;
+            if (res->n_repair_qfi >= sizeof(res->repair_qfi))
+                goto no_room;
             res->repair_qfi[res->n_repair_qfi++] = rp.fq[i];
+        }
     }
+    return;
+no_room:
+    /* not reachable: every rule and flow description offered was counted
+     * against the room above, and each makes one entry at most */
+    qos_release_result(res, 26, UE_QOS_ERR_CAPACITY);
 }
 
 /* The committed model of `k` is the working copy; its repair, if any, is

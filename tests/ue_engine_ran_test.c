@@ -18388,9 +18388,9 @@ static void host_est_request(struct engine_rig *r, struct rig_sec *s,
  * Accept makes the UE release with #96. The Authorized QoS rules IE has a
  * minimum length of 7 octets (§9.11.4.13: the IEI and the 2-octet length
  * count, so its value has 4 at least, the check of the decoder), and an IE
- * of length 0 is such an error, as is a length that overruns the message. The release is the UE's own
- * (an involuntary loss with the UE's cause, the user's wish untouched) and
- * the model stays empty.
+ * of length 0 is such an error, as is a length that overruns the message.
+ * The release is the UE's own (an involuntary loss with the UE's cause, the
+ * user's wish untouched) and the model stays empty.
  */
 static void accept_bad_rules_ie_releases_96(bool overrun)
 {
@@ -18591,6 +18591,140 @@ static void test_establishment_accept_gbr_rule_with_its_description_is_kept(void
     (void)ue_engine_set_radio(&r.e, false);
     rig_deinit(&r);
     printf("  a GBR rule with its flow description in the Accept is kept ok\n");
+}
+
+/*
+ * The room (24501.txt:12863): an Accept that offers more QoS rules, or QoS
+ * flow descriptions, than the model holds is released with #26, whether the
+ * ones past the limit are faulty or not. The faulty ones are left out of the
+ * model and asked to be deleted by the repair; none of that is left out of
+ * the repair silently when its list is full. Here 17 faulty non-default
+ * rules (or 9 deletes of flow descriptions the Accept never created) come
+ * with the default rule.
+ */
+static void accept_beyond_room_releases_26(bool flows)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint8_t acc[160], rules[96], psi, pti;
+    size_t rl = 0;
+    struct mod_ul u;
+    int before, an;
+
+    rig_init(&r, "208010123456789");
+    assert(rig_register(&r, &s));
+    host_est_request(&r, &s, &psi, &pti);
+    memcpy(rules, qv_dflt1, sizeof(qv_dflt1));
+    rl = sizeof(qv_dflt1);
+    if (!flows) {
+        for (uint8_t q = 2; q < 19; q++) {   /* 17 modifications of no rule */
+            rules[rl++] = q;
+            rules[rl++] = 0x00;
+            rules[rl++] = 0x01;
+            rules[rl++] = 0xC0;
+        }
+    }
+    an = accept_with_rules(acc, psi, pti, rules, rl, -1);
+    if (flows) {
+        acc[an++] = 0x79;
+        acc[an++] = 0x00;
+        acc[an++] = 27;
+        for (uint8_t q = 2; q < 11; q++) {   /* 9 deletes: a) 8 each */
+            acc[an++] = q;
+            acc[an++] = 0x40;
+            acc[an++] = 0x00;
+        }
+    }
+    before = r.ul_nas;
+    send_sm_settle(&r, &s, psi, acc, (size_t)an);
+    u = next_sm_ul(&r, &s, before);
+    printf("  %s past the room: UL type 0x%02x cause IEI 0x%02x value %u\n",
+           flows ? "flow descriptions" : "rules", (unsigned)u.type,
+           (unsigned)u.o10, (unsigned)u.o11);
+    assert(u.type == SM_MT_REL_REQUEST && u.psi == psi);
+    assert(u.o10 == 0x59 && u.o11 == 26);
+    assert(!r.e.ctx.qos_repair[0].pending);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+}
+
+static void test_establishment_accept_past_the_room_releases_26(void)
+{
+    accept_beyond_room_releases_26(false);
+    accept_beyond_room_releases_26(true);
+    printf("  an Accept past the room releases with #26, no repair dropped "
+           "ok\n");
+}
+
+/*
+ * §6.4.1.3 b) 4 (24501.txt:12889, 12898): a rule on a GBR QoS flow (its QFI
+ * read as the 5QI) with no QoS flow description in the Accept is a syntactical
+ * error. The final judgement of the Accept sees it with the flow descriptions
+ * applied (a description in the same Accept clears it, see the test above):
+ * with the description really absent, a non-default rule is left out and a
+ * modification request deletes it with #84; the default rule releases the
+ * session with #84.
+ */
+static void accept_gbr_rule_without_description(bool dflt)
+{
+    static struct engine_rig r;
+    static uint8_t classes[256];
+    static const uint8_t dflt_qfi3[] = { 0x01, 0x00, 0x06, 0x31, 0x31, 0x01,
+                                         0x01, 0xff, 0x03 };
+    uint8_t acc[128], rules[32], psi, pti;
+    struct rig_sec s;
+    struct mod_ul u;
+    int before, an;
+
+    classes[dflt ? 3 : 2] = UE_QOS_5QI_GBR;
+    ue_qos_test_set_5qi_table(classes);
+    rig_init(&r, "208010123456789");
+    assert(rig_register(&r, &s));
+    host_est_request(&r, &s, &psi, &pti);
+    if (dflt) {
+        memcpy(rules, dflt_qfi3, sizeof(dflt_qfi3));
+        an = accept_with_rules(acc, psi, pti, rules, sizeof(dflt_qfi3), -1);
+    } else {
+        memcpy(rules, qv_dflt1, sizeof(qv_dflt1));
+        memcpy(rules + sizeof(qv_dflt1), qv_create2, sizeof(qv_create2));
+        an = accept_with_rules(acc, psi, pti, rules,
+                               sizeof(qv_dflt1) + sizeof(qv_create2), -1);
+    }
+    before = r.ul_nas;
+    send_sm_settle(&r, &s, psi, acc, (size_t)an);
+    if (dflt) {
+        u = next_sm_ul(&r, &s, before);
+        assert(u.type == SM_MT_REL_REQUEST && u.psi == psi);
+        assert(u.o10 == 0x59 && u.o11 == 84);
+        assert(r.e.ctx.sm.state == UE_SM_RELEASING);
+        assert(!r.e.ctx.qos_repair[0].pending);
+    } else {
+        assert(rig_pump(&r, 2000, sm_active));
+        (void)rig_settle(&r);
+        assert(r.e.ctx.sm.state == UE_SM_ACTIVE);
+        assert(r.e.ctx.qos[0].n_rules == 1 && r.e.ctx.qos[0].rules[0].dqr &&
+               r.e.ctx.qos[0].n_flows == 0);
+        assert(r.e.ctx.qos_repair[0].pending &&
+               r.e.ctx.qos_repair[0].res.cause == 84 &&
+               r.e.ctx.qos_repair[0].res.item == UE_QOS_ERR_B(7) &&
+               r.e.ctx.qos_repair[0].res.n_repair_qri == 1 &&
+               r.e.ctx.qos_repair[0].res.repair_qri[0] == 2 &&
+               r.e.ctx.qos_repair[0].res.n_repair_qfi == 0);
+    }
+    ue_qos_test_set_5qi_table(NULL);
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+}
+
+static void test_establishment_accept_gbr_rule_without_description(void)
+{
+    accept_gbr_rule_without_description(false);
+    printf("  a non-default GBR rule with no description in the Accept is "
+           "repaired with #84 ok\n");
+    accept_gbr_rule_without_description(true);
+    printf("  the default GBR rule with no description releases with #84 "
+           "ok\n");
 }
 
 /* The UE's address comes from the Accept's PDU address IE (0x29, table
@@ -19213,7 +19347,13 @@ static void test_mod_command_repair_is_recorded_not_sent(void)
 
 int main(void)
 {
+    const char *from = getenv("RAN_TEST_FROM");
+
     printf("ue_engine_ran_test\n");
+    /* RAN_TEST_FROM=qos runs the QoS and modification tests alone (the end
+     * of the list), for a quick turn; a full run has no variable set. */
+    if (from && strcmp(from, "qos") == 0)
+        goto qos_tests;
     test_broadcast_not_dedicated();
     run_reject(7);   /* 5GS services not allowed: no name in MM */
     run_reject(3);   /* illegal UE: permanent */
@@ -19558,6 +19698,7 @@ int main(void)
     test_sr_accept_t3540_case_f();
     test_sr_accept_pdu_status_reconciles();
     test_sr_reject_pdu_status_only_when_protected();
+qos_tests:
     test_mod_command_add_rule_complete_and_applied();
     test_mod_command_reject_keeps_model();
     test_mod_command_retransmitted_same_pti();
@@ -19572,6 +19713,8 @@ int main(void)
     test_establishment_accept_bad_nondefault_rule_is_repaired();
     test_establishment_accept_b5_repair_deletes_flow_and_its_rules();
     test_establishment_accept_gbr_rule_with_its_description_is_kept();
+    test_establishment_accept_gbr_rule_without_description();
+    test_establishment_accept_past_the_room_releases_26();
     test_establishment_accept_gives_the_ue_address();
     test_qos_release_is_an_involuntary_loss();
     test_qos_error_loop_is_bounded_by_the_back_off();
