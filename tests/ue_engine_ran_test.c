@@ -17606,7 +17606,7 @@ static void test_other_cause_with_ie_plmn_dnn_snssai(void)
     uint8_t psi, pti, cmd[16];
     const struct ue_bo_entry *e;
     static const uint8_t others[] = { 29, 31, 38, 95 };
-    static const uint8_t excluded[] = { 39, 46, 50, 54, 68, 86 };
+    static const uint8_t excluded[] = { 39, 46, 54, 86 };
     int cn, before;
 
     for (unsigned i = 0; i < sizeof(others); i++) {
@@ -17784,7 +17784,7 @@ static void test_reject_loop_bounded(void)
 {
     static const uint8_t local[] = { 29, 31, 38 };       /* §6.2.12 */
     static const uint8_t no_ie[] = { 26, 67, 69 };       /* congestion, no IE */
-    static const uint8_t unlisted[] = { 50, 95, 111 };
+    static const uint8_t unlisted[] = { 95, 100, 111 };
 
     for (int ims = 0; ims < 2; ims++) {
         for (unsigned i = 0; i < sizeof(local); i++)
@@ -17967,6 +17967,160 @@ static void test_impl_backoff_event_driven_and_reset(void)
     rig_deinit(&r);
     printf("  deadline fixed once, mark idle-stable, radio cycle and success "
            "ok\n");
+}
+
+/*
+ * #50, #51, #57, #58, #61 and #68 ignore the Back-off timer value IE and
+ * forbid another request for the rejected PDU session type or SSC mode until
+ * a new PLMN, switch-off or USIM removal (24501.txt:13405-13430): a network
+ * entry of the table, never lifted by a host action or the radio going off,
+ * and no implementation back-off beside it. The profile is IPv4, so #50 (IPv4
+ * allowed) names the type the request carried: nothing is forbidden and the
+ * UE's own back-off bounds the retry.
+ */
+static void test_own_row_rejects_block_by_scope(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint8_t psi, pti;
+    const struct ue_bo_entry *e;
+    static const struct { uint8_t cause; enum ue_bo_scope scope; } rows[] = {
+        { 51, UE_BO_PDU_TYPE_ALLOWED }, { 57, UE_BO_PDU_TYPE_ALLOWED },
+        { 58, UE_BO_PDU_TYPE_ALLOWED }, { 61, UE_BO_PDU_TYPE_ALLOWED },
+        { 68, UE_BO_SSC_MODE },
+    };
+    int before;
+
+    for (unsigned i = 0; i < sizeof(rows) / sizeof(rows[0]); i++) {
+        est_started(&r, &s, &psi, &pti);
+        send_est_reject(&r, &s, psi, pti, rows[i].cause, GPRS3_60S);
+        e = bo_entry(&r, rows[i].scope);
+        assert(e && bo_used(&r) == 1 && e->network &&
+               e->cause == rows[i].cause && e->until_ms == UE_BO_FOREVER);
+        assert(bo_blocked(&r, &r.e.ctx.sm));
+        assert(r.e.ctx.bo_impl_host.until_ms == 0 &&
+               r.e.ctx.bo_impl_host.step == 0);
+        /* A host action lifts nothing of the network's and sends nothing. */
+        before = r.ul_nas;
+        assert(ue_engine_request_connect(&r.e, NULL) == 0);
+        (void)rig_run_until(&r, 3000, 100, NULL);
+        (void)rig_settle(&r);
+        assert(r.ul_nas == before && bo_blocked(&r, &r.e.ctx.sm));
+        /* Nor does the radio going off. */
+        (void)ue_engine_set_radio(&r.e, false);
+        assert(bo_used(&r) == 1 && r.e.ctx.backoffs.e[0].network);
+        rig_deinit(&r);
+    }
+
+    est_started(&r, &s, &psi, &pti);
+    send_est_reject(&r, &s, psi, pti, 50, -1);
+    assert(bo_used(&r) == 1 && !bo_blocked(&r, &r.e.ctx.sm));
+    assert(r.e.ctx.bo_impl_host.until_ms > rig_now(&r));
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  #50, #51, #57, #58, #61 and #68: a network block, not lifted by "
+           "a host action or the radio ok\n");
+}
+
+/*
+ * A request abandoned at T3580's fifth expiry (§6.4.1.6 a) is no reason to
+ * ask again at once: a silent network would see one request every 80 s for
+ * ever. The UE's own back-off holds the next one (a pseudo-cause of its own
+ * for the three-at-the-cap rule), for each context.
+ */
+static void t3580_abort_backoff(bool ims)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint8_t plain[256], psi, pti;
+    struct ue_sm_ctx *sm;
+    struct ue_bo_impl *impl;
+    uint64_t due, until, t_abort;
+    int before, n;
+
+    rig_init(&r, "208010123456789");
+    assert(rig_register(&r, &s));
+    r.e.ctx.bo_rng = 0x5eed;
+    sm = ims ? &r.e.ctx.sm_ims : &r.e.ctx.sm;
+    impl = ims ? &r.e.ctx.bo_impl_ims : &r.e.ctx.bo_impl_host;
+    before = r.ul_nas;
+    r.e.ctx.data_wanted = !ims;
+    if (ims)
+        assert(ue_engine_request_ims_pdu(&r.e) == 0);
+    (void)rig_settle(&r);
+    assert(rig_wait_ul(&r, before, 3000));
+    n = rig_unprotect_ul(&r, &s, plain, sizeof(plain));
+    assert(n > 0 && ul_sm_type(plain, n, &psi, &pti) == SM_MT_EST_REQUEST);
+    for (unsigned k = 1; k <= 4; k++) {
+        before = r.ul_nas;
+        due = sm->next_step_deadline_ms;
+        (void)rig_run_until(&r, due - rig_now(&r) + 100, 100, NULL);
+        assert(rig_wait_ul(&r, before, 3000));
+        (void)rig_unprotect_ul(&r, &s, plain, sizeof(plain));
+    }
+    due = sm->next_step_deadline_ms;
+    (void)rig_run_until(&r, due - rig_now(&r) + 100, 100, NULL);
+    (void)rig_settle(&r);
+    assert(sm->state == UE_SM_INACTIVE);
+    t_abort = rig_now(&r);
+    until = impl->until_ms;
+    assert(impl->step == 1 && impl->last_cause == 0xFF);
+    assert(until >= due + 2000 && until <= t_abort + 2400);
+    assert(bo_used(&r) == 0);
+    assert(!(ims ? r.e.ctx.bo_impl_host : r.e.ctx.bo_impl_ims).until_ms);
+    /* The re-request waits for the back-off, then leaves. */
+    before = r.ul_nas;
+    if (ims)
+        assert(ue_engine_request_ims_pdu(&r.e) == 0);
+    (void)rig_run_until(&r, until - rig_now(&r) - 500, 100, NULL);
+    (void)rig_settle(&r);
+    assert(r.ul_nas == before);
+    (void)rig_run_until(&r, 1500, 100, NULL);
+    (void)rig_pump(&r, 1500, NULL);
+    (void)rig_settle(&r);
+    assert(rig_wait_ul(&r, before, 3000));
+    n = rig_unprotect_ul(&r, &s, plain, sizeof(plain));
+    assert(n > 0 && ul_sm_type(plain, n, &psi, &pti) == SM_MT_EST_REQUEST);
+
+    /* Silent for good: eight more abandoned procedures reach the cap three
+     * times and the context holds until an event. */
+    for (int i = 0; i < 4000 && !impl->blocked_until_event; i++) {
+        (void)rig_run_until(&r, 500, 500, NULL);
+        while (rig_serve(&r, 2))
+            ;
+        if (ims)
+            (void)ue_engine_request_ims_pdu(&r.e);
+    }
+    assert(impl->blocked_until_event);
+    (void)rig_settle(&r);
+    (void)rig_unprotect_ul(&r, &s, plain, sizeof(plain));
+    before = r.ul_nas;
+    (void)rig_run_until(&r, 600000, 1000, NULL);
+    (void)rig_settle(&r);
+    assert(r.ul_nas == before);
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+}
+
+static void test_t3580_abort_backs_off(void)
+{
+    t3580_abort_backoff(false);
+    t3580_abort_backoff(true);
+    printf("  a T3580 abort holds the re-request: host and IMS ok\n");
+}
+
+/* Two contexts initialised apart do not share the back-off draw. */
+static void test_two_contexts_get_different_rng(void)
+{
+    static struct engine_rig a, b;
+
+    rig_init(&a, "208010123456789");
+    rig_init(&b, "208010123456789");
+    assert(a.e.ctx.bo_rng != 0 && b.e.ctx.bo_rng != 0);
+    assert(a.e.ctx.bo_rng != b.e.ctx.bo_rng);
+    rig_deinit(&b);
+    rig_deinit(&a);
+    printf("  two contexts: different back-off RNG state ok\n");
 }
 
 int main(void)
@@ -18284,6 +18438,9 @@ int main(void)
     test_host_action_keeps_network_backoff();
     test_reject_27_retry_after_12_minutes();
     test_impl_backoff_event_driven_and_reset();
+    test_own_row_rejects_block_by_scope();
+    test_t3580_abort_backs_off();
+    test_two_contexts_get_different_rng();
     test_reject26_backoff_blocks_until_expiry();
     test_reject_backoff_scopes_and_values();
     test_dlnas_backoff_starts_timer();

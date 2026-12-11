@@ -427,8 +427,10 @@ static void test_pdu_type_block_ends_on_type_change(void)
 static void test_impl_sequence_2_4_8_to_120(void)
 {
     struct ue_bo_impl s = {0};
-    static const uint64_t want[] = { 2000, 4000, 8000, 16000, 32000, 64000,
-                                     120000, 120000 };
+    /* The middle of [max(2 s, 0.8 b), min(120 s, 1.2 b)]: 2200 for the
+     * first, the base from the second to the sixth, 108000 at the cap. */
+    static const uint64_t want[] = { 2200, 4000, 8000, 16000, 32000, 64000,
+                                     108000, 108000 };
 
     for (unsigned i = 0; i < sizeof(want) / sizeof(want[0]); i++)
         assert(ue_bo_impl_next_ms(&s, 31, UE_BO_IMPL_RND_MID) == want[i]);
@@ -452,8 +454,8 @@ static void test_impl_jitter_bounds(void)
             s.step = (uint8_t)step;
             ms = ue_bo_impl_next_ms(&s, 29, ue_bo_rng_next(&seed));
             assert(ms >= 2000 && ms <= 120000);
-            assert(ms >= plain * 8 / 10 || ms == 2000);
-            assert(ms <= plain * 12 / 10 || ms == 120000);
+            assert(ms >= plain * 8 / 10 || plain * 8 / 10 < 2000);
+            assert(ms <= plain * 12 / 10);
             if (step == 3) {
                 if (ms < lo)
                     lo = ms;
@@ -474,6 +476,31 @@ static void test_impl_jitter_bounds(void)
     printf("  the jitter stays within +-20 %% and never below 2 s ok\n");
 }
 
+/* No point mass at a bound: at step 0 and at the cap, 1000 draws. */
+static void test_impl_distribution_no_point_mass(void)
+{
+    uint64_t seed = 77;
+
+    for (int at_cap = 0; at_cap < 2; at_cap++) {
+        unsigned on_bound = 0;
+
+        for (int i = 0; i < 1000; i++) {
+            struct ue_bo_impl s = {0};
+            uint64_t ms;
+
+            s.step = at_cap ? 7 : 0;
+            ms = ue_bo_impl_next_ms(&s, 31, ue_bo_rng_next(&seed));
+            assert(ms >= (at_cap ? 96000u : 2000u));
+            assert(ms <= (at_cap ? 120000u : 2400u));
+            if (ms == (at_cap ? 96000u : 2000u) ||
+                ms == (at_cap ? 120000u : 2400u))
+                on_bound++;
+        }
+        assert(on_bound <= 10);
+    }
+    printf("  the draws are spread inside the bounds, none piled on them ok\n");
+}
+
 static void test_impl_blocked_after_three_at_cap(void)
 {
     struct ue_bo_impl s = {0};
@@ -484,7 +511,7 @@ static void test_impl_blocked_after_three_at_cap(void)
         (void)ue_bo_impl_next_ms(&s, 38, UE_BO_IMPL_RND_MID);
         assert(!s.blocked_until_event);
     }
-    assert(ue_bo_impl_next_ms(&s, 38, UE_BO_IMPL_RND_MID) == 120000);
+    assert(ue_bo_impl_next_ms(&s, 38, UE_BO_IMPL_RND_MID) == 108000);
     assert(s.blocked_until_event);
     assert(ue_bo_impl_blocks(&s, UINT64_MAX - 1));
 
@@ -527,7 +554,7 @@ static void test_success_resets(void)
     for (int i = 0; i < 4; i++)
         (void)ue_bo_impl_next_ms(&s, 31, UE_BO_IMPL_RND_MID);
     ue_bo_impl_reset(&s);
-    assert(ue_bo_impl_next_ms(&s, 31, UE_BO_IMPL_RND_MID) == 2000);
+    assert(ue_bo_impl_next_ms(&s, 31, UE_BO_IMPL_RND_MID) == 2200);
     printf("  a success starts the back-off again at 2 s ok\n");
 }
 
@@ -552,6 +579,68 @@ static void test_100_instances_spread(void)
            (unsigned long long)(hi - lo));
 }
 
+/*
+ * #50, #51, #57, #58, #61 (24501.txt:13405-13416): the type the network
+ * allows may be sent, any other may not, for the PLMN, DNN and S-NSSAI, until
+ * another PLMN; not a timer, so nothing of a radio cycle, a host action or a
+ * network de-registration lifts it.
+ */
+static void test_allowed_type_block(void)
+{
+    struct ue_sm_backoffs b = {0};
+    struct ue_bo_impl s = {0};
+    struct ue_bo_key k = { .plmn = { 0x02, 0xF8, 0x10 }, .dnn = "internet",
+                           .sst = 1, .pdu_type = 3 };   /* IPv4v6 allowed */
+    struct ue_bo_key v4 = k, v46 = k, other_dnn = k, other_plmn = k;
+    uint8_t cause = 0;
+
+    v4.pdu_type = 1;
+    v46.pdu_type = 3;
+    strcpy(other_dnn.dnn, "ims");
+    other_dnn.pdu_type = 1;
+    memcpy(other_plmn.plmn, PLMN_B, 3);
+    other_plmn.pdu_type = 1;
+    ue_bo_add(&b, UE_BO_PDU_TYPE_ALLOWED, &k, 57, UE_BO_FOREVER, true, 0);
+    assert(ue_bo_blocks(&b, &v4, 1000, &cause) && cause == 57);
+    assert(!ue_bo_blocks(&b, &v46, 1000, NULL));
+    assert(!ue_bo_blocks(&b, &other_dnn, 1000, NULL));
+    assert(!ue_bo_blocks(&b, &other_plmn, 1000, NULL));
+    /* A second reject for the same scope replaces it. */
+    k.pdu_type = 2;
+    ue_bo_add(&b, UE_BO_PDU_TYPE_ALLOWED, &k, 51, UE_BO_FOREVER, true, 0);
+    assert(bo_count_used(&b) == 1 && ue_bo_blocks(&b, &v46, 1000, NULL));
+
+    ue_bo_on_radio_cycle(&b);
+    ue_bo_on_nw_dereg_rereg(&b);
+    ue_bo_on_retry_event(&b, &s, UE_RETRY_HOST_ACTION);
+    ue_bo_on_retry_event(&b, &s, UE_RETRY_RADIO_CYCLE);
+    ue_bo_on_tick(&b, 1000000000);
+    assert(ue_bo_blocks(&b, &v46, 1000, NULL));
+    ue_bo_on_plmn_changed(&b, k.plmn);              /* the same PLMN */
+    assert(ue_bo_blocks(&b, &v46, 1000, NULL));
+    ue_bo_on_plmn_changed(&b, PLMN_B);
+    assert(!ue_bo_blocks(&b, &v46, 1000, NULL) && bo_count_used(&b) == 0);
+    printf("  a block on the other PDU session types ends only with the PLMN ok\n");
+}
+
+static void test_ssc_mode_block(void)
+{
+    struct ue_sm_backoffs b = {0};
+    struct ue_bo_key k = { .plmn = { 0x02, 0xF8, 0x10 }, .dnn = "internet",
+                           .sst = 1, .pdu_type = 1 };
+    struct ue_bo_key other = k;
+
+    other.sst = 2;
+    ue_bo_add(&b, UE_BO_SSC_MODE, &k, 68, UE_BO_FOREVER, true, 0);
+    assert(ue_bo_blocks(&b, &k, 1000, NULL) && !ue_bo_blocks(&b, &other, 1, NULL));
+    ue_bo_on_radio_cycle(&b);
+    ue_bo_on_nw_dereg_rereg(&b);
+    assert(ue_bo_blocks(&b, &k, 1000, NULL));
+    ue_bo_on_plmn_changed(&b, PLMN_B);
+    assert(!ue_bo_blocks(&b, &k, 1000, NULL));
+    printf("  a block on the SSC mode ends only with the PLMN ok\n");
+}
+
 int main(void)
 {
     printf("ue_sm_backoff_test\n");
@@ -570,7 +659,10 @@ int main(void)
     test_replace_and_full_table();
     test_impl_sequence_2_4_8_to_120();
     test_impl_jitter_bounds();
+    test_impl_distribution_no_point_mass();
     test_impl_blocked_after_three_at_cap();
+    test_allowed_type_block();
+    test_ssc_mode_block();
     test_host_action_lifts_impl_not_network();
     test_success_resets();
     test_100_instances_spread();

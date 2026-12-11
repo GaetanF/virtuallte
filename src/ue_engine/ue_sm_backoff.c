@@ -26,6 +26,11 @@ static bool bo_match(const struct ue_bo_entry *e, const struct ue_bo_key *k)
         return plmn && dnn;
     case UE_BO_PDU_TYPE:
         return dnn && e->key.pdu_type == k->pdu_type;
+    case UE_BO_PDU_TYPE_ALLOWED:
+        /* Blocks every type but the one the network allows. */
+        return plmn && dnn && sst && e->key.pdu_type != k->pdu_type;
+    case UE_BO_SSC_MODE:
+        return plmn && dnn && sst;
     }
     return false;
 }
@@ -57,10 +62,20 @@ static bool bo_is_congestion_scope(enum ue_bo_scope s)
 static int bo_find(const struct ue_sm_backoffs *b, enum ue_bo_scope s,
                    const struct ue_bo_key *k, bool network)
 {
-    for (unsigned i = 0; i < UE_BO_ENTRIES && b->e[i].used; i++)
-        if (b->e[i].network == network && b->e[i].scope == s &&
-            bo_match(&b->e[i], k))
+    for (unsigned i = 0; i < UE_BO_ENTRIES && b->e[i].used; i++) {
+        const struct ue_bo_entry *e = &b->e[i];
+
+        if (e->network != network || e->scope != s)
+            continue;
+        /* One entry per [PLMN, DNN, S-NSSAI] of the allowed-type scope,
+         * whatever type it holds. */
+        if (s == UE_BO_PDU_TYPE_ALLOWED
+                ? (memcmp(e->key.plmn, k->plmn, sizeof(k->plmn)) == 0 &&
+                   strncasecmp(e->key.dnn, k->dnn, sizeof(k->dnn)) == 0 &&
+                   e->key.sst == k->sst)
+                : bo_match(e, k))
             return (int)i;
+    }
     return -1;
 }
 
@@ -284,7 +299,9 @@ void ue_bo_on_nw_dereg_rereg(struct ue_sm_backoffs *b)
     if (!b)
         return;
     for (unsigned i = 0; i < UE_BO_ENTRIES && b->e[i].used;) {
-        if (b->e[i].network && b->e[i].scope != UE_BO_PDU_TYPE) {
+        if (b->e[i].network && b->e[i].scope != UE_BO_PDU_TYPE &&
+            b->e[i].scope != UE_BO_PDU_TYPE_ALLOWED &&
+            b->e[i].scope != UE_BO_SSC_MODE) {
             bo_remove(b, i);
             stopped = true;
         } else {
@@ -318,6 +335,26 @@ void ue_bo_on_pdu_type_set(struct ue_sm_backoffs *b, const struct ue_bo_key *k)
         b->gen++;
 }
 
+void ue_bo_on_plmn_changed(struct ue_sm_backoffs *b, const uint8_t plmn[3])
+{
+    bool dropped = false;
+
+    if (!b || !plmn)
+        return;
+    for (unsigned i = 0; i < UE_BO_ENTRIES && b->e[i].used;) {
+        if ((b->e[i].scope == UE_BO_PDU_TYPE_ALLOWED ||
+             b->e[i].scope == UE_BO_SSC_MODE) &&
+            memcmp(b->e[i].key.plmn, plmn, 3) != 0) {
+            bo_remove(b, i);
+            dropped = true;
+        } else {
+            i++;
+        }
+    }
+    if (dropped)
+        b->gen++;
+}
+
 /* --- the implementation back-off ------------------------------------- */
 
 #define BO_IMPL_MAX_STEP 8u    /* 2000 << 8 is past the cap already */
@@ -325,7 +362,7 @@ void ue_bo_on_pdu_type_set(struct ue_sm_backoffs *b, const struct ue_bo_key *k)
 
 uint64_t ue_bo_impl_next_ms(struct ue_bo_impl *s, uint8_t cause, unsigned rnd)
 {
-    uint64_t raw, ms, permille;
+    uint64_t raw, ms, lo, hi;
     bool at_cap;
 
     raw = (uint64_t)UE_BO_IMPL_MIN_MS << s->step;
@@ -343,13 +380,15 @@ uint64_t ue_bo_impl_next_ms(struct ue_bo_impl *s, uint8_t cause, unsigned rnd)
     if (s->same_cause_at_cap >= BO_IMPL_AT_CAP_BLOCK)
         s->blocked_until_event = true;
 
-    /* 800..1200 permille, 1000 for the middle of the draw's range. */
-    permille = 800 + ((uint64_t)rnd * 400 + UINT32_MAX / 2) / UINT32_MAX;
-    ms = raw * permille / 1000;
-    if (ms < UE_BO_IMPL_MIN_MS)
-        ms = UE_BO_IMPL_MIN_MS;
-    if (ms > UE_BO_IMPL_MAX_MS)
-        ms = UE_BO_IMPL_MAX_MS;
+    /* Uniform in [max(MIN, 0.8 raw), min(MAX, 1.2 raw)]: no point mass at
+     * a bound. */
+    lo = raw * 8 / 10;
+    hi = raw * 12 / 10;
+    if (lo < UE_BO_IMPL_MIN_MS)
+        lo = UE_BO_IMPL_MIN_MS;
+    if (hi > UE_BO_IMPL_MAX_MS)
+        hi = UE_BO_IMPL_MAX_MS;
+    ms = lo + (uint64_t)rnd * (hi - lo) / UINT32_MAX;
     return ms;
 }
 

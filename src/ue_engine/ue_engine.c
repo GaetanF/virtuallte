@@ -1241,6 +1241,8 @@ static void engine_bo_plmn_changed(struct ue_context *ctx)
         memcmp(ctx->bo_plmn, plmn, sizeof(plmn)) != 0) {
         ue_bo_on_retry_event(NULL, &ctx->bo_impl_host, UE_RETRY_PLMN_CHANGED);
         ue_bo_on_retry_event(NULL, &ctx->bo_impl_ims, UE_RETRY_PLMN_CHANGED);
+        /* A new PLMN also ends what a #50..#61 or #68 reject blocked. */
+        ue_bo_on_plmn_changed(&ctx->backoffs, plmn);
     }
     memcpy(ctx->bo_plmn, plmn, sizeof(plmn));
 }
@@ -1328,6 +1330,11 @@ static void engine_bo_start_nw_timer(struct ue_context *ctx,
     }
     engine_bo_apply(ctx, sm, scope, cause, value_ms, now_ms);
 }
+
+/* The pseudo-cause of an establishment abandoned at T3580's fifth expiry
+ * (§6.4.1.6 a): no 5GSM cause came, and the back-off counts these as one
+ * cause (a 5GSM cause is 8 bits, 0xFF is none). */
+#define ENGINE_BO_T3580_ABORT 0xFFu
 
 /* The back-off the UE takes for itself when the network gives none, for a
  * rejected procedure of the respective DNN (§6.2.12: #29, #31, #38 "may use
@@ -1420,6 +1427,27 @@ static void engine_on_est_reject(struct ue_context *ctx,
     case 27:
         engine_bo_apply(ctx, sm, UE_BO_PLMN_DNN, 27,
                         has_bo ? bo_ms : ENGINE_BO_DEFAULT_MS, now_ms);
+        break;
+    case 50: case 51: case 57: case 58: case 61:
+        /* The IE is ignored (24501.txt:13405-13416): no other PDU session
+         * type than the allowed one for the PLMN, DNN and S-NSSAI until a
+         * new PLMN, switch-off or USIM removal. */
+        engine_bo_key(ctx, sm, &k);
+        k.pdu_type = cause == 50 ? 1 : cause == 51 ? 2 : cause == 57 ? 3 :
+                     cause == 58 ? 4 : 5;
+        ue_bo_add(&ctx->backoffs, UE_BO_PDU_TYPE_ALLOWED, &k, (uint8_t)cause,
+                  UE_BO_FOREVER, true, now_ms);
+        LOG_INF(SM, "only PDU session type %u allowed for dnn %s (cause #%u)",
+                (unsigned)k.pdu_type, k.dnn, cause);
+        break;
+    case 68:
+        /* The IE is ignored (24501.txt:13423-13430): the SSC mode sent is
+         * not sent again for the PLMN, DNN and S-NSSAI until a new PLMN,
+         * switch-off or USIM removal. */
+        engine_bo_key(ctx, sm, &k);
+        ue_bo_add(&ctx->backoffs, UE_BO_SSC_MODE, &k, 68, UE_BO_FOREVER, true,
+                  now_ms);
+        LOG_INF(SM, "SSC mode not sent again for dnn %s (cause #68)", k.dnn);
         break;
     default:
         if (engine_est_cause_has_own_row(cause))
@@ -1865,6 +1893,7 @@ static void engine_tick_ims_sm(struct ue_context *ctx, uint64_t now_ms,
     if (res & UE_SM_RES_EST_ABORTED) {
         LOG_INF(SM, "IMS PDU Session establishment abandoned (T3580)");
         engine_note_est_aborted(ctx, UE_SESS_IMS);
+        engine_local_backoff(ctx, sm, ENGINE_BO_T3580_ABORT, now_ms);
     }
 }
 
@@ -4836,8 +4865,10 @@ static int engine_real_tick(struct ue_context *ctx, uint64_t now_ms)
 
         /* The host's establishment given up (T3580): recorded as the IMS
          * one is, nothing counted (no session was established). */
-        if (host_res & UE_SM_RES_EST_ABORTED)
+        if (host_res & UE_SM_RES_EST_ABORTED) {
             engine_note_est_aborted(ctx, UE_SESS_INTERNET);
+            engine_local_backoff(ctx, &ctx->sm, ENGINE_BO_T3580_ABORT, now_ms);
+        }
         engine_apply_sm_end(ctx, UE_SESS_INTERNET, host_res, UE_DROP_LOCAL_END,
                             now_ms, mm_registered);
         /* The IMS session's own context, the same tick: it ends with 5GMM's

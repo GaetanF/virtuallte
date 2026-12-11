@@ -28,6 +28,18 @@
  *                          DNN.
  *   UE_BO_PDU_TYPE         a block on a PDU session type (not a timer): the
  *                          DNN and the PDU session type.
+ *   UE_BO_PDU_TYPE_ALLOWED  #50, #51, #57, #58, #61 (§6.4.1.4.3, 24501.txt:
+ *                          13405-13416): no request for a PDU session type
+ *                          other than the one the network allows (the key's
+ *                          pdu_type), for the PLMN, DNN and S-NSSAI, until
+ *                          the UE registers to a new PLMN, is switched off
+ *                          or the USIM goes. Equivalent PLMNs are not
+ *                          modelled: any other PLMN ends it.
+ *   UE_BO_SSC_MODE         #68 (24501.txt:13423-13430): no request for the
+ *                          PLMN, DNN and S-NSSAI with the SSC mode sent
+ *                          (the UE always sends SSC mode 1 and no Allowed
+ *                          SSC mode IE is read), until a new PLMN, switch-off
+ *                          or USIM removal; the UE never changes its SSC mode.
  * An empty DNN is "no DNN", and an S-NSSAI SST of 0 is "no S-NSSAI": both
  * are values of their own, as the text has it.
  */
@@ -38,6 +50,8 @@ enum ue_bo_scope {
     UE_BO_PLMN_DNN_SNSSAI,
     UE_BO_PLMN_DNN,
     UE_BO_PDU_TYPE,
+    UE_BO_PDU_TYPE_ALLOWED,
+    UE_BO_SSC_MODE,
 };
 
 struct ue_bo_key {
@@ -161,7 +175,7 @@ void ue_bo_on_pdu_type_set(struct ue_sm_backoffs *b, const struct ue_bo_key *k);
  */
 #define UE_BO_IMPL_MIN_MS 2000u
 #define UE_BO_IMPL_MAX_MS 120000u
-/* A draw that gives the jitter factor 1.0 (rnd spans 0..UINT32_MAX). */
+/* The middle of the draw's range (rnd spans 0..UINT32_MAX). */
 #define UE_BO_IMPL_RND_MID 0x80000000u
 
 struct ue_bo_impl {
@@ -174,8 +188,8 @@ struct ue_bo_impl {
 
 /*
  * The delay before the next try after a reject of this cause:
- * UE_BO_IMPL_MIN_MS * 2^step, at most UE_BO_IMPL_MAX_MS, times a factor
- * uniform in [0.8, 1.2] from rnd, clamped to [MIN, MAX]. Three consecutive
+ * a draw uniform in [max(MIN, 0.8 base), min(MAX, 1.2 base)] from rnd, base
+ * being UE_BO_IMPL_MIN_MS * 2^step, at most UE_BO_IMPL_MAX_MS. Three consecutive
  * rejects with the same cause at the cap block the context until an event.
  */
 uint64_t ue_bo_impl_next_ms(struct ue_bo_impl *s, uint8_t cause, unsigned rnd);
@@ -205,5 +219,12 @@ enum ue_retry_event {
  */
 void ue_bo_on_retry_event(struct ue_sm_backoffs *b, struct ue_bo_impl *s,
                           enum ue_retry_event ev);
+
+/*
+ * The UE registers to a PLMN: the blocks of a PDU session type and of an SSC
+ * mode (24501.txt:13405-13430) kept for another PLMN end. gen moves when one
+ * went. Nothing else is touched.
+ */
+void ue_bo_on_plmn_changed(struct ue_sm_backoffs *b, const uint8_t plmn[3]);
 
 #endif
