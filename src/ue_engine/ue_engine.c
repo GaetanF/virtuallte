@@ -342,6 +342,17 @@ static uint8_t engine_reg_ngksi(const struct ue_context *ctx)
 
 static bool engine_signalling_pending(const struct ue_context *ctx);
 
+/* The Follow-on request indicator of a Registration Request: not set in
+ * REGISTERED.NON-ALLOWED-SERVICE for the update of mobility and periodic
+ * registration (§5.3.5.2 b 1 ii: no "follow-on request pending" in
+ * 5GMM-IDLE, but for services this UE does not send). */
+static bool engine_follow_on(const struct ue_context *ctx)
+{
+    return engine_signalling_pending(ctx) &&
+           !(ctx->mm.state == UE_MM_REGISTERED_HOME &&
+             ctx->mm.substate == UE_MM_SUB_NON_ALLOWED_SERVICE);
+}
+
 static uint16_t engine_pdu_session_status(const struct ue_context *ctx);
 
 /*
@@ -361,7 +372,7 @@ static int engine_encode_registration_request(const struct ue_context *ctx,
     {
         struct ue_nas_reg_req_opts o = {
             .reg_type = engine_reg_type(&ctx->mm),
-            .follow_on = engine_signalling_pending(ctx),
+            .follow_on = engine_follow_on(ctx),
         };
 
         /* An update names the PDU sessions not inactive (§5.5.1.3.2); after
@@ -472,7 +483,7 @@ static int engine_build_initial_registration(struct ue_context *ctx,
 {
     struct ue_nas_reg_req_opts o = {
         .reg_type = engine_reg_type(&ctx->mm),
-        .follow_on = engine_signalling_pending(ctx),
+        .follow_on = engine_follow_on(ctx),
     };
     uint8_t ngksi = engine_reg_ngksi(ctx);
     int n;
@@ -493,7 +504,9 @@ static int engine_build_initial_registration(struct ue_context *ctx,
      * latched while their user plane was released and that still exist.
      * The existence of a session is the PDU session status; this is its
      * user path. */
+    /* None in NON-ALLOWED-SERVICE (§5.3.5.2 b 1 i). */
     if (o.reg_type == 2 &&
+        ctx->mm.substate != UE_MM_SUB_NON_ALLOWED_SERVICE &&
         (ctx->mm.pending_reg_trigger == UE_MM_REG_TRIGGER_LL_FAILURE ||
          ctx->mm.pending_reg_trigger ==
              UE_MM_REG_TRIGGER_PAGED_WHILE_ATTEMPTING)) {
@@ -1281,6 +1294,11 @@ static void engine_forget_network_context(struct ue_context *ctx,
     ctx->ran_lost_seen = false;
     ctx->ll_failure_while_connected = false;
     ctx->sr_recover_pending = false;
+    /* A paging update in flight goes with the context: the registration
+     * that follows radio on is no answer to it. */
+    ctx->paging_reg_pending = false;
+    ctx->reg_answers_paging = false;
+    ue_up_abandon_dl_resume(&ctx->up);
 
     engine_drop_session(ctx, UE_SESS_INTERNET, why, 0);
     engine_drop_session(ctx, UE_SESS_IMS, why, 0);
@@ -3816,6 +3834,17 @@ static void engine_on_cell_back(struct ue_context *ctx, uint64_t now_ms)
          ctx->mm.substate == UE_MM_SUB_NON_ALLOWED_SERVICE) &&
         engine_check_tai(ctx, now_ms))
         return;
+    /* NON-ALLOWED-SERVICE allows the update for mobility (§5.3.5.2 b 1 i,
+     * ii: without Uplink data status and follow-on), not a service request:
+     * the update after a connection failure (§5.5.1.3.2 f) still runs.
+     * LIMITED-SERVICE allows none (§5.2.3.2.4). */
+    if (ll && ctx->mm.substate == UE_MM_SUB_NON_ALLOWED_SERVICE &&
+        !ctx->mm.register_requested && ctx->mm.procedure == UE_MM_PROC_IDLE) {
+        LOG_DBG(MM, "RRC connection failure in NON-ALLOWED-SERVICE: "
+                "mobility registration update");
+        ue_mm_request_ll_failure_update(&ctx->mm);
+        return;
+    }
     if (ctx->mm.substate != UE_MM_SUB_NORMAL_SERVICE) {
         LOG_DBG(MM, "cell back: substate %d stays, its own timers go on",
                 (int)ctx->mm.substate);

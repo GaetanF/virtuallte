@@ -14394,6 +14394,7 @@ static void test_non_allowed_service_cell_back_in_another_area_updates(void)
 
         assert(vlen > 8 && (val[3] & 7) == 2);           /* mobility updating */
         assert(back_ie_u16(val, vlen, 0x40) < 0);        /* no Uplink data status */
+        assert(!(val[3] & 0x08));        /* no follow-on request pending */
     }
     (void)ue_engine_set_radio(&r.e, false);
     rig_deinit(&r);
@@ -14641,6 +14642,114 @@ static void test_guti_less_ul_data_follows_the_service_request_refusal(void)
 }
 
 
+/*
+ * NON-ALLOWED-SERVICE, the periodic update with uplink data latched: no
+ * Uplink data status and no "follow-on request pending" (§5.3.5.2 b 1 i, ii).
+ */
+static void test_non_allowed_service_periodic_update_has_no_follow_on(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint8_t val[256];
+    uint8_t psi;
+    size_t vlen;
+
+    psi = sr_idle_ue(&r, &s);
+    r.e.ctx.mm.substate = UE_MM_SUB_NON_ALLOWED_SERVICE;
+    r.e.ctx.data_wanted = true;
+    assert(host_ul_packet(&r) < 0);
+    (void)rig_settle(&r);
+    assert(ue_up_ul_pending_psis(&r.e.ctx.up) == (1u << psi));
+    setups_wanted = r.setup_completes + 1;
+    (void)ue_mm_request_periodic_update(&r.e.ctx.mm);
+    (void)rig_settle(&r);
+    assert(rig_pump(&r, 8000, setups_reached));
+    vlen = back_reg_request(&r, &s, val, sizeof(val));
+    assert(vlen > 8 && (val[3] & 7) == 3);                 /* periodic */
+    assert(!(val[3] & 0x08) && back_ie_u16(val, vlen, 0x40) < 0);
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  NON-ALLOWED-SERVICE: the periodic update has no follow-on ok\n");
+}
+
+/*
+ * An RLF in 5GMM-CONNECTED, the substate restored at cell back:
+ * NON-ALLOWED-SERVICE still runs the update after the connection failure,
+ * without Uplink data status or follow-on and with no service request
+ * (§5.5.1.3.2 f, §5.3.5.2 b 1); LIMITED-SERVICE starts nothing (§5.2.3.2.4).
+ */
+static void test_restored_substate_after_connected_loss(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint8_t val[256];
+    uint8_t psi;
+    size_t vlen;
+    int i;
+
+    for (i = 0; i < 2; i++) {
+        psi = back_connected_ue(&r, &s);
+        r.e.ctx.mm.substate = i == 0 ? UE_MM_SUB_NON_ALLOWED_SERVICE :
+                                       UE_MM_SUB_LIMITED_SERVICE;
+        rls_lose_cell(&r);
+        r.e.ctx.data_wanted = true;
+        (void)host_ul_packet(&r);                    /* latched, no cell */
+        back_req0 = r.setup_requests;
+        setups_wanted = r.setup_completes + 1;
+        r.answer_hb = true;
+        assert(rig_pump(&r, 8000, ran_connected));
+        if (i == 0) {
+            assert(rig_pump(&r, 8000, back_setup_left));
+            assert(rig_pump(&r, 3000, setups_reached));
+            assert(r.e.ctx.mm.substate == UE_MM_SUB_NON_ALLOWED_SERVICE);
+            assert(r.e.ctx.mm.procedure == UE_MM_PROC_REGISTRATION);
+            vlen = back_reg_request(&r, &s, val, sizeof(val));
+            assert((val[3] & 7) == 2 && !(val[3] & 8));
+            assert(back_ie_u16(val, vlen, 0x50) == (1 << psi));
+            assert(back_ie_u16(val, vlen, 0x40) < 0);
+        } else {
+            (void)rig_settle(&r);
+            (void)rig_run_until(&r, 2000, 100, NULL);
+            assert(r.setup_requests == back_req0);
+            assert(r.e.ctx.mm.substate == UE_MM_SUB_LIMITED_SERVICE &&
+                   r.e.ctx.mm.procedure == UE_MM_PROC_IDLE &&
+                   !r.e.ctx.mm.register_requested);
+        }
+        (void)ue_engine_set_radio(&r.e, false);
+        rig_deinit(&r);
+    }
+    printf("  restored NON-ALLOWED/LIMITED-SERVICE after a connected loss ok\n");
+}
+
+/*
+ * Radio off while the update that answers a paging runs, radio on: the
+ * initial registration that follows is no answer to the paging: its cause
+ * is mo-Signalling and nothing is expected on the downlink.
+ */
+static void test_radio_off_forgets_the_paging_update(void)
+{
+    static struct engine_rig r;
+    static struct paging_dl_count cnt;
+    struct rig_sec s;
+    struct rrc_ul_setup_request rq;
+    uint8_t host;
+
+    (void)paging_update_pending(&r, &s, &cnt, &host, false, false);
+    assert(r.e.ctx.reg_answers_paging);
+    ue_up_set_internal_downlink_callback(&r.e.ctx.up, NULL, NULL);
+    assert(ue_engine_set_radio(&r.e, false) == 0);
+    assert(!r.e.ctx.reg_answers_paging && !r.e.ctx.paging_reg_pending);
+    paging_setup_requests_wanted = r.setup_requests + 1;
+    assert(ue_engine_set_radio(&r.e, true) == 0);
+    assert(rig_pump(&r, 8000, paging_setup_requested));
+    read_last_setup_request(&r, &rq);
+    assert(rq.cause != 2);                              /* not mt-Access */
+    assert(r.e.ctx.up.dl_resume_psis == 0);
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  radio off forgets the paging update ok\n");
+}
+
 struct up_race {
     struct ue_up_ctx *up;
     atomic_bool stop;
@@ -14753,6 +14862,9 @@ int main(void)
     test_paging_starts_registration_held_by_t3346();
     test_rlf_in_non_allowed_service_sends_no_service_request();
     test_non_allowed_service_cell_back_in_another_area_updates();
+    test_non_allowed_service_periodic_update_has_no_follow_on();
+    test_restored_substate_after_connected_loss();
+    test_radio_off_forgets_the_paging_update();
     test_guti_less_ul_data_follows_the_service_request_refusal();
     test_paging_held_update_resumes_on_dl();
     test_paging_update_d_resumes_on_dl();
