@@ -1283,11 +1283,25 @@ static void test_apply_filter_identifiers(void)
     rop_create(&rop[0], 1, true, 1, 1, 1, 1);
     apply(rop, 1, NULL, 0);
     cur_m = work_m;
-    /* adding a filter with an identifier the rule already has: d) 1, #45 */
+    /* a filter whose identifier the stored rule has replaces it (the text
+     * after d) 1, 24501.txt:12148): not an error, same count, new contents */
     rop_add_pf(&rop[0], 1, 1);
+    apply(rop, 1, NULL, 0);
+    assert(res.outcome == UE_QOS_OK && work_m.rules[0].n_pf == 1 &&
+           model_filters(&work_m) == 1);
+    {
+        const struct ue_qos_pf *a = &work_m.pf[work_m.rules[0].pf_idx[0]];
+
+        assert(a->id == 1 && a->dir == UE_QOS_PF_UL && a->raw[0] == UE_QOS_PFC_PROTO);
+    }
+    /* the same identifier twice in the operation is d) 1, #45 */
+    rop_add_pf(&rop[0], 1, 3);
+    rop[0].n_pf = 2;
+    rop[0].pf[1] = rop[0].pf[0];
     apply(rop, 1, NULL, 0);
     assert(res.outcome == UE_QOS_REJECT && res.cause == 45 &&
            res.item == UE_QOS_ERR_D(1));
+    assert(memcmp(&work_m, &cur_m, sizeof(work_m)) == 0);
     /* deleting an identifier the rule has not is not an error (b) 3) */
     memset(&rop[0], 0, sizeof(rop[0]));
     rop[0].op = QR_MOD_DELETE_PF; rop[0].qri = 1; rop[0].n_pf = 2;
@@ -1324,6 +1338,80 @@ static void test_commit_bumps_generation_on_change_only(void)
     assert(res.outcome == UE_QOS_REJECT);
     assert(!ue_qos_commit(&stored, &work_m, &gen) && gen == 8);
     printf("  commit: the generation moves only on a change ok\n");
+}
+
+static void test_replace_rule_with_table_and_pool_full(void)
+{
+    static struct ue_qos_rule_op r[16];
+    static struct ue_qos_model full;
+
+    memset(&cur_m, 0, sizeof(cur_m));
+    rop_create(&r[0], 1, true, 1, 1, 15, 1);
+    rop_create(&r[1], 2, false, 2, 2, 15, 1);
+    rop_create(&r[2], 3, false, 3, 3, 2, 1);
+    for (unsigned i = 3; i < 16; i++)
+        rop_create(&r[i], (uint8_t)(i + 1), false, (uint8_t)(i + 1), 4, 0, 0);
+    apply(r, 16, NULL, 0);
+    assert(res.outcome == UE_QOS_OK && work_m.n_rules == 16 &&
+           model_filters(&work_m) == 32);
+    cur_m = work_m;
+    full = cur_m;
+    /* a create over a rule that holds 2 filters, with 2: the old room is
+     * counted back */
+    rop_create(&rop[0], 3, false, 3, 3, 2, 1);
+    apply(rop, 1, NULL, 0);
+    assert(res.outcome == UE_QOS_OK && work_m.n_rules == 16 &&
+           model_filters(&work_m) == 32);
+    /* with 3 it does not fit */
+    rop_create(&rop[0], 3, false, 3, 3, 3, 1);
+    apply(rop, 1, NULL, 0);
+    assert(res.outcome == UE_QOS_REJECT && res.cause == 26 &&
+           memcmp(&work_m, &full, sizeof(work_m)) == 0);
+    /* a replacement with 15 over a rule of 15 */
+    rop_create(&rop[0], 2, false, 2, 2, 15, 1);
+    apply(rop, 1, NULL, 0);
+    assert(res.outcome == UE_QOS_OK && work_m.n_rules == 16 &&
+           model_filters(&work_m) == 32);
+    printf("  apply: replacing a rule with the table and the pool full ok\n");
+}
+
+static void test_freed_slots_are_canonical(void)
+{
+    static struct ue_qos_model orig, stored;
+    uint32_t gen = 0;
+
+    memset(&stored, 0, sizeof(stored));
+    rop_create(&rop[0], 1, true, 1, 1, 1, 1);
+    ue_qos_apply(&stored, &work_m, rop, 1, NULL, 0, &res);
+    assert(ue_qos_commit(&stored, &work_m, &gen) && gen == 1);
+    memcpy(&orig, &stored, sizeof(orig));
+    /* add a filter, then delete it, in two applies */
+    rop_add_pf(&rop[0], 1, 2);
+    ue_qos_apply(&stored, &work_m, rop, 1, NULL, 0, &res);
+    assert(res.outcome == UE_QOS_OK && ue_qos_commit(&stored, &work_m, &gen) &&
+           gen == 2);
+    memset(&rop[0], 0, sizeof(rop[0]));
+    rop[0].op = QR_MOD_DELETE_PF; rop[0].qri = 1; rop[0].n_pf = 1;
+    rop[0].del_ids[0] = 2;
+    ue_qos_apply(&stored, &work_m, rop, 1, NULL, 0, &res);
+    assert(res.outcome == UE_QOS_OK && memcmp(&work_m, &orig, sizeof(orig)) == 0);
+    assert(ue_qos_commit(&stored, &work_m, &gen) && gen == 3);
+    /* a rule created and deleted in one message, a filter added and deleted
+     * in one message, a flow created and deleted: no change at all */
+    rop_create(&rop[0], 5, false, 9, 2, 3, 1);
+    rop_delete(&rop[1], 5);
+    {
+        struct ue_qos_flow_op f[2];
+
+        memset(f, 0, sizeof(f));
+        f[0].op = QF_CREATE; f[0].e_bit = true; f[0].qfi = f[0].params.qfi = 6;
+        f[0].params.five_qi = 9; f[0].present = UE_QOS_FP_5QI;
+        f[1].op = QF_DELETE; f[1].qfi = 6;
+        ue_qos_apply(&stored, &work_m, rop, 2, f, 2, &res);
+    }
+    assert(res.outcome == UE_QOS_OK && memcmp(&work_m, &orig, sizeof(orig)) == 0);
+    assert(!ue_qos_commit(&stored, &work_m, &gen) && gen == 3);
+    printf("  commit: freed slots are zeroed, so an unchanged model is not a change ok\n");
 }
 
 int main(void)
@@ -1368,6 +1456,8 @@ int main(void)
     test_apply_flow_operations();
     test_apply_filter_identifiers();
     test_commit_bumps_generation_on_change_only();
+    test_replace_rule_with_table_and_pool_full();
+    test_freed_slots_are_canonical();
     printf("ue_qos_test: all passed\n");
     return 0;
 }

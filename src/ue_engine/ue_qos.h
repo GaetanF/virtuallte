@@ -150,7 +150,8 @@ struct ue_qos_rule_op {
  * syntax error: more rules than the caller made room for (#26,
  * insufficient resources). A rule is judged for its syntax before the room
  * is, and so is every rule after the first one that does not fit: a syntax
- * error anywhere in the IE wins over capacity. Every packet filter the length field can carry fits.
+ * error anywhere in the IE wins over capacity.
+ * Every packet filter the length field can carry fits.
  *
  * The parser knows neither the PDU session type nor the model. It reports
  * item b) 1 itself where the operation alone decides it (a modification that
@@ -255,7 +256,10 @@ int ue_qos_parse_flows(const uint8_t *ie, size_t len, struct ue_qos_flow_op *ops
  * shared by the rules of a session, 8 flow descriptions, all
  * implementation limits; cause #26) and the existence of what an
  * operation names (items a) 7, 8, 11, 12, 13, 14, handled as the text
- * handles them) plus item d) 1 across the stored filters. Every other
+ * handles them; the UE is never in NB-N1 mode, this being NR only, which
+ * those items assume) and, for a filter whose identifier the rule already
+ * has, its replacement (the text after item d) 1; the same identifier twice
+ * in one operation is #45). Every other
  * semantic item of §6.3.2.4 (a, c, and what b) 3, 6, 8 need beyond the
  * stored model) is a check that goes in apply_rule_op() / apply_flow_op()
  * where marked; none is made here.

@@ -593,10 +593,18 @@ static int pf_alloc(struct ue_qos_model *m)
     return -1;
 }
 
+/* A freed slot is zeroed, so that a model reached by different operations
+ * has the same bytes (ue_qos_commit compares them). */
+static void pf_release(struct ue_qos_model *m, unsigned slot)
+{
+    m->pf_used &= ~(1u << slot);
+    memset(&m->pf[slot], 0, sizeof(m->pf[slot]));
+}
+
 static void rule_free_filters(struct ue_qos_model *m, struct ue_qos_rule *r)
 {
     for (unsigned k = 0; k < r->n_pf; k++)
-        m->pf_used &= ~(1u << r->pf_idx[k]);
+        pf_release(m, r->pf_idx[k]);
     r->n_pf = 0;
     memset(r->pf_idx, 0, sizeof(r->pf_idx));
 }
@@ -611,7 +619,9 @@ static void rule_remove(struct ue_qos_model *m, int idx)
 }
 
 /* Add a filter to rule r: 0, or -1 with the result set. A filter whose
- * identifier the rule has is item d) 1; no free slot is capacity. */
+ * identifier the rule already has replaces the old one in place (the text
+ * after item d) 1, 24501.txt:12148); the same identifier twice in one
+ * operation is judged by the caller. No free slot is capacity. */
 static int rule_add_pf(struct ue_qos_model *m, struct ue_qos_rule *r,
                        const struct ue_qos_pf *pf, struct ue_qos_result *res)
 {
@@ -619,8 +629,8 @@ static int rule_add_pf(struct ue_qos_model *m, struct ue_qos_rule *r,
 
     for (unsigned k = 0; k < r->n_pf; k++) {
         if (m->pf[r->pf_idx[k]].id == pf->id) {
-            set_result(res, UE_QOS_REJECT, 45, UE_QOS_ERR_D(1));
-            return -1;
+            memcpy(&m->pf[r->pf_idx[k]], pf, sizeof(*pf));
+            return 0;
         }
     }
     slot = pf_alloc(m);
@@ -641,6 +651,16 @@ static int apply_rule_op(struct ue_qos_model *m, const struct ue_qos_rule_op *o,
     int idx = find_rule(m, o->qri);
     struct ue_qos_rule *r;
 
+    /* d) 1: two filters of one operation with the same identifier (a
+     * delete lists identifiers, which may repeat harmlessly) */
+    if (o->op != QR_DELETE && o->op != QR_MOD_NO_PF && o->op != QR_MOD_DELETE_PF) {
+        for (unsigned k = 1; k < o->n_pf; k++)
+            for (unsigned j = 0; j < k; j++)
+                if (o->pf[j].id == o->pf[k].id) {
+                    set_result(res, UE_QOS_REJECT, 45, UE_QOS_ERR_D(1));
+                    return -1;
+                }
+    }
     /* Semantic checks of §6.3.2.4 a) and c) beyond the existence of the
      * rule (the default rule, precedence, empty filter lists, match-all
      * filters) go here, before the operation is applied. */
@@ -695,7 +715,7 @@ static int apply_rule_op(struct ue_qos_model *m, const struct ue_qos_rule_op *o,
             for (unsigned k = 0; k < r->n_pf; k++) {
                 if (m->pf[r->pf_idx[k]].id != o->del_ids[j])
                     continue;
-                m->pf_used &= ~(1u << r->pf_idx[k]);
+                pf_release(m, r->pf_idx[k]);
                 memmove(&r->pf_idx[k], &r->pf_idx[k + 1], r->n_pf - k - 1u);
                 r->n_pf--;
                 r->pf_idx[r->n_pf] = 0;
