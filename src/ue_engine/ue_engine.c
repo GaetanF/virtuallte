@@ -1122,6 +1122,7 @@ static void engine_drop_host_session(struct ue_context *ctx,
                                      uint8_t sm_cause)
 {
     bool established = engine_host_established(ctx);
+    bool was_setting_up = ctx->sm.state == UE_SM_ESTABLISHING;
 
     if (ctx->up.has_session)
         ue_up_unbind_session(&ctx->up);
@@ -1139,8 +1140,13 @@ static void engine_drop_host_session(struct ue_context *ctx,
             ue_sm_on_local_release(&ctx->sm);
             break;
         }
+        /* A release acts on a session established, not one being set up. */
+        if (ctx->sm.state != UE_SM_INACTIVE)
+            ue_sm_on_local_release(&ctx->sm);
     }
-    if (!established)
+    /* A session the network releases while the UE asks for it ends too, and
+     * is seen to (§6.3.3.3: the UE considers it released). */
+    if (!established && !(was_setting_up && why == UE_DROP_NW_RELEASE))
         return;
     ctx->host_session_gen++;
     ctx->host_release_reason = (uint8_t)why;
@@ -1176,15 +1182,56 @@ static enum ue_sm_pdu_reject_cause engine_reject_cause(uint32_t sm_cause)
     }
 }
 
-/* A PDU Session Accept or Reject answers the IMS establishment request in
- * flight: that context's request, under the PSI and PTI it was sent with. */
-static bool engine_ims_answers(const struct ue_context *ctx,
-                               const struct ue_nas_event *event)
+/* A PDU Session Accept or Reject answers the establishment request in
+ * flight of this context: under the PSI and PTI it was sent with. A held
+ * request (not yet at the network) is answered by nothing. */
+static bool engine_sm_answers(const struct ue_sm_ctx *sm,
+                              const struct ue_nas_event *event)
 {
-    return ctx->sm_ims.state == UE_SM_ESTABLISHING &&
-           ctx->sm_ims.proc_step == UE_SM_STEP_WAIT_ESTABLISH_RESPONSE &&
-           event->psi == ctx->sm_ims.psi && event->pti == ctx->sm_ims.pti &&
-           ctx->sm_ims.pti != 0;
+    return sm->state == UE_SM_ESTABLISHING &&
+           sm->proc_step == UE_SM_STEP_WAIT_ESTABLISH_RESPONSE &&
+           !sm->request_unsent && sm->pti != 0 &&
+           event->psi == sm->psi && event->pti == sm->pti;
+}
+
+/*
+ * A PDU Session Establishment Accept or Reject that answers no running
+ * procedure changes no state of either context. What the UE does with it
+ * follows the text: a PSI outside 1..15 is ignored (§7.3.2 a); the PSI of
+ * a session INACTIVE in the UE is answered by a 5GSM STATUS #43 (§7.3.2 b);
+ * an unassigned PTI (0) is ignored (§7.3.1 e); an assigned PTI that matches
+ * no PTI in use is answered by a 5GSM STATUS #47 (§7.3.1 c). A PTI in use
+ * by the other context's procedure, or a held request's, is not a mismatch
+ * of "any PTI in use": nothing is answered and nothing changes.
+ */
+static void engine_unmatched_sm_answer(struct ue_context *ctx,
+                                       const struct ue_nas_event *event,
+                                       const char *what)
+{
+    uint8_t sbuf[16];
+    int slen;
+    uint8_t cause;
+
+    if (event->psi < 1 || event->psi > 15) {
+        LOG_DBG(SM, "%s with PSI %u ignored", what, (unsigned)event->psi);
+        return;
+    }
+    if (!engine_sm_by_psi(ctx, event->psi)) {
+        cause = NAS_5GSM_CAUSE_INVALID_PDU_SESSION_IDENTITY;
+    } else if (event->pti == 0 ||
+               (event->pti == ctx->sm.pti) || (event->pti == ctx->sm_ims.pti)) {
+        LOG_DBG(SM, "%s psi=%u pti=%u matches no running procedure, ignored",
+                what, (unsigned)event->psi, (unsigned)event->pti);
+        return;
+    } else {
+        cause = NAS_5GSM_CAUSE_PTI_MISMATCH;
+    }
+    LOG_WRN(SM, "%s psi=%u pti=%u not expected, 5GSM STATUS #%u", what,
+            (unsigned)event->psi, (unsigned)event->pti, (unsigned)cause);
+    slen = ue_nas_encode_sm_status(sbuf, sizeof(sbuf), event->psi,
+                                   event->pti, cause);
+    if (slen > 0)
+        engine_send_nas_uplink(ctx, sbuf, slen, false);
 }
 
 /*
@@ -1204,6 +1251,7 @@ static void engine_drop_ims_session(struct ue_context *ctx,
 {
     struct ue_sm_ctx *sm = &ctx->sm_ims;
     bool established = engine_ims_established(ctx);
+    bool was_setting_up = sm->state == UE_SM_ESTABLISHING;
 
     if (why == UE_DROP_EST_FAILED) {
         ctx->ims_release_reason = (uint8_t)why;
@@ -1236,7 +1284,7 @@ static void engine_drop_ims_session(struct ue_context *ctx,
     ctx->ims_has_pcscf = false;
     memset(ctx->ims_pcscf_ipv4, 0, sizeof(ctx->ims_pcscf_ipv4));
     memset(&ctx->ims_ip, 0, sizeof(ctx->ims_ip));
-    if (!established)
+    if (!established && !(was_setting_up && why == UE_DROP_NW_RELEASE))
         return;
     ctx->ims_session_gen++;
     ctx->ims_release_reason = (uint8_t)why;
@@ -2173,7 +2221,7 @@ static void engine_process_nas_event(struct ue_context *ctx,
          * the host SM state machine, by its own 5GSM context: the Accept
          * answers the request under the PSI and PTI that context sent.
          */
-        if (engine_ims_answers(ctx, event)) {
+        if (engine_sm_answers(&ctx->sm_ims, event)) {
             if (event->has_pdu_address && event->pdu_addr_type == 1)
                 memcpy(ctx->ims_ip.ipv4_addr, event->ipv4_addr, 4);
             if (event->has_dns)
@@ -2189,16 +2237,10 @@ static void engine_process_nas_event(struct ue_context *ctx,
             LOG_INF(SM, "IMS PDU Session active psi=%u", event->psi);
             break;
         }
-        /* checkPtiAndPsi: an Accept is only valid while we are establishing. */
-        if (ctx->sm.state != UE_SM_ESTABLISHING) {
-            uint8_t sbuf[16];
-            int slen = ue_nas_encode_sm_status(sbuf, sizeof(sbuf),
-                                               event->psi, event->pti,
-                                               NAS_5GSM_CAUSE_MSG_INCOMPAT_STATE);
-            LOG_WRN(SM, "PDU Session Accept not expected (sm_state=%d), sending 5GSM STATUS #98",
-                    ctx->sm.state);
-            if (slen > 0)
-                engine_send_nas_uplink(ctx, sbuf, slen, false);
+        /* An Accept is only valid for the request in flight, under its
+         * PSI and PTI (checkPtiAndPsi). */
+        if (!engine_sm_answers(&ctx->sm, event)) {
+            engine_unmatched_sm_answer(ctx, event, "PDU Session Accept");
             break;
         }
         if (event->has_pdu_address && event->pdu_addr_type == 1) {
@@ -2207,14 +2249,12 @@ static void engine_process_nas_event(struct ue_context *ctx,
         if (event->has_dns) {
             memcpy(ctx->sm.ip.dns1, event->dns_ipv4, 4);
         }
-        if (event->psi >= 1 && event->psi <= 15)
-            ctx->sm.psi = event->psi;
         ue_sm_on_pdu_session_established(&ctx->sm);
 
         /* Bind user plane data path */
         if (ctx->sm.state == UE_SM_ACTIVE) {
             ue_up_bind_session(&ctx->up,
-                               event->psi ? event->psi : 1,
+                               event->psi,
                                ctx->sm.active_dnn,
                                ctx->sm.pdu_type,
                                &ctx->sm.ip);
@@ -2224,7 +2264,7 @@ static void engine_process_nas_event(struct ue_context *ctx,
     case UE_NAS_EVENT_PDU_SESSION_EST_REJECT: {
         enum ue_sm_pdu_reject_cause cause;
         LOG_WRN(SM, "PDU Session Reject cause=%u pti=%u", event->sm_cause, event->pti);
-        if (engine_ims_answers(ctx, event)) {
+        if (engine_sm_answers(&ctx->sm_ims, event)) {
             ue_sm_on_pdu_session_reject(&ctx->sm_ims,
                                         engine_reject_cause(event->sm_cause));
             engine_drop_session(ctx, UE_SESS_IMS, UE_DROP_EST_FAILED,
@@ -2232,15 +2272,8 @@ static void engine_process_nas_event(struct ue_context *ctx,
             LOG_WRN(SM, "IMS PDU Session Reject cause=%u", event->sm_cause);
             break;
         }
-        if (ctx->sm.state != UE_SM_ESTABLISHING) {
-            uint8_t sbuf[16];
-            int slen = ue_nas_encode_sm_status(sbuf, sizeof(sbuf),
-                                               event->psi, event->pti,
-                                               NAS_5GSM_CAUSE_MSG_INCOMPAT_STATE);
-            LOG_WRN(SM, "PDU Session Reject not expected (sm_state=%d), sending 5GSM STATUS #98",
-                    ctx->sm.state);
-            if (slen > 0)
-                engine_send_nas_uplink(ctx, sbuf, slen, false);
+        if (!engine_sm_answers(&ctx->sm, event)) {
+            engine_unmatched_sm_answer(ctx, event, "PDU Session Reject");
             break;
         }
         cause = engine_reject_cause(event->sm_cause);
@@ -2250,15 +2283,41 @@ static void engine_process_nas_event(struct ue_context *ctx,
 
     case UE_NAS_EVENT_PDU_SESSION_RELEASE_CMD: {
         /*
-         * Network sent PDU SESSION RELEASE COMMAND. Acknowledge with a
-         * RELEASE COMPLETE (echoing PSI/PTI), then tear down the session.
+         * Network sent PDU SESSION RELEASE COMMAND. Dispatched by its PSI to
+         * the context that runs that session: acknowledge with a RELEASE
+         * COMPLETE (echoing PSI/PTI), then end that session alone.
          * UERANSIM anchor: release.cpp receiveReleaseCommand -> sendReleaseComplete.
          */
         uint8_t nas_buf[16];
         int nas_len;
+        struct ue_sm_ctx *sm;
+        bool ims;
 
         LOG_INF(SM, "PDU Session Release Command received psi=%u pti=%u",
                 event->psi, event->pti);
+
+        /* An unassigned or reserved PSI: ignored (§7.3.2 a). */
+        if (event->psi < 1 || event->psi > 15) {
+            LOG_DBG(SM, "Release Command with PSI %u ignored",
+                    (unsigned)event->psi);
+            break;
+        }
+        sm = engine_sm_by_psi(ctx, event->psi);
+        /* A PSI of a session INACTIVE in the UE: 5GSM STATUS #43, no
+         * Complete, nothing ended, no generation moved (§7.3.2 b). */
+        if (!sm) {
+            uint8_t sbuf[16];
+            int slen = ue_nas_encode_sm_status(
+                sbuf, sizeof(sbuf), event->psi, event->pti,
+                NAS_5GSM_CAUSE_INVALID_PDU_SESSION_IDENTITY);
+
+            LOG_WRN(SM, "Release Command for psi=%u, no such session: "
+                    "5GSM STATUS #43", (unsigned)event->psi);
+            if (slen > 0)
+                engine_send_nas_uplink(ctx, sbuf, slen, false);
+            break;
+        }
+        ims = sm == &ctx->sm_ims;
 
         nas_len = ue_nas_encode_pdu_session_release_complete(
             nas_buf, sizeof(nas_buf), event->psi, event->pti);
@@ -2268,19 +2327,20 @@ static void engine_process_nas_event(struct ue_context *ctx,
         }
 
         /* §6.3.3.3: the UE considers the PDU session as released; after
-         * its own Release Request (RELEASING), it is the answer to it. */
-        if (engine_sm_by_psi(ctx, event->psi) == &ctx->sm_ims &&
-            engine_ims_established(ctx)) {
-            engine_drop_session(ctx, UE_SESS_IMS, UE_DROP_NW_RELEASE,
-                                event->sm_cause);
-            LOG_INF(SM, "IMS PDU Session released psi=%u", event->psi);
-            break;
-        }
-
-        engine_drop_session(ctx, UE_SESS_INTERNET,
-                            ctx->sm.state == UE_SM_RELEASING ?
+         * its own Release Request (RELEASING), it is the answer to it. The
+         * command's PTI is the network's own for a network-requested
+         * release, so only the PSI picks the session. */
+        engine_drop_session(ctx, ims ? UE_SESS_IMS : UE_SESS_INTERNET,
+                            sm->state == UE_SM_RELEASING ?
                             UE_DROP_UE_RELEASE : UE_DROP_NW_RELEASE,
                             event->sm_cause);
+        if (ims)
+            LOG_INF(SM, "IMS PDU Session released psi=%u", event->psi);
+        /* #39 "reactivation requested" (§6.3.3.3): the host's session is
+         * established again after the Complete, if the host still wants
+         * data. */
+        else if (event->sm_cause == 39 && ctx->data_wanted)
+            ctx->sm.connect_requested = true;
         break;
     }
 

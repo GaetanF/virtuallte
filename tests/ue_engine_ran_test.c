@@ -10631,6 +10631,321 @@ static void test_held_ims_request_ends_with_mm(void)
     printf("  a held IMS request ends with 5GMM, nothing counted ok\n");
 }
 
+#define SM_MT_STATUS 0xD6          /* 5GSM STATUS, table 9.7.2 */
+#define SM_MT_REL_COMPLETE 0xD4    /* PDU SESSION RELEASE COMPLETE */
+
+/* A network PDU SESSION RELEASE COMMAND (PTI 0, §9.6) for psi with the
+ * given 5GSM cause. */
+static void send_release_command(struct engine_rig *r, struct rig_sec *s,
+                                 uint8_t psi, uint8_t pti, uint8_t cause)
+{
+    uint8_t cmd[16];
+    int cn = nb_sm_release_command(cmd, sizeof(cmd), psi, pti, cause, -1);
+
+    assert(cn > 0);
+    send_sm_settle(r, s, psi, cmd, (size_t)cn);
+}
+
+/* The one uplink after before is a 5GSM STATUS for psi with this cause
+ * (table 8.3.16.1.1: 2e psi pti d6 cause). */
+static void assert_uplink_status(struct engine_rig *r, struct rig_sec *s,
+                                 int before, uint8_t psi, uint8_t cause)
+{
+    uint8_t plain[256], p, t;
+    int n;
+
+    assert(rig_wait_ul(r, before, 3000));
+    n = rig_unprotect_ul(r, s, plain, sizeof(plain));
+    assert(n > 0 && ul_sm_type(plain, n, &p, &t) == SM_MT_STATUS);
+    assert(p == psi && plain[10] == cause);
+}
+
+/*
+ * A Release Command naming the IMS PSI while the IMS request is out (ACTIVE
+ * PENDING) ends the IMS procedure and nothing else: the host's session
+ * stays ACTIVE and bound, its generation does not move, the IMS one counts
+ * the network's end (§6.3.3.3: the UE considers the PDU session released;
+ * the command names its PSI, not the host's).
+ */
+static void test_release_ims_psi_while_establishing_keeps_host(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint8_t plain[256], psi, pti;
+    uint32_t host0, ims0;
+    int before, n;
+
+    rig_init(&r, "208010123456789");
+    (void)rig_host_session_up(&r, &s);
+    r.e.ctx.data_wanted = false;
+    host0 = ue_engine_snapshot(&r.e)->host_session_gen;
+    ims0 = ue_engine_snapshot(&r.e)->ims_session_gen;
+    before = r.ul_nas;
+    assert(ue_engine_request_ims_pdu(&r.e) == 0);
+    (void)rig_settle(&r);
+    assert(rig_wait_ul(&r, before, 3000));
+    n = rig_unprotect_ul(&r, &s, plain, sizeof(plain));
+    assert(n > 0 && ul_sm_type(plain, n, &psi, &pti) == SM_MT_EST_REQUEST);
+    assert(r.e.ctx.sm_ims.state == UE_SM_ESTABLISHING &&
+           psi != r.e.ctx.up.host_psi);
+
+    send_release_command(&r, &s, psi, 0, 36);
+    printf("  IMS Release Command while establishing: sm_ims=%d host=%d "
+           "bound=%d ims gen %u -> %u host gen %u -> %u\n",
+           (int)r.e.ctx.sm_ims.state, (int)r.e.ctx.sm.state,
+           (int)r.e.ctx.up.has_session, (unsigned)ims0,
+           (unsigned)ue_engine_snapshot(&r.e)->ims_session_gen,
+           (unsigned)host0,
+           (unsigned)ue_engine_snapshot(&r.e)->host_session_gen);
+    assert(r.e.ctx.sm_ims.state == UE_SM_INACTIVE);
+    assert(r.e.ctx.sm.state == UE_SM_ACTIVE && r.e.ctx.up.has_session);
+    assert(ue_engine_snapshot(&r.e)->host_session_gen == host0);
+    assert(ue_engine_snapshot(&r.e)->ims_session_gen == ims0 + 1);
+    assert(ue_engine_snapshot(&r.e)->ims_release_reason == UE_DROP_NW_RELEASE);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  a Release Command for the IMS PSI leaves the host up ok\n");
+}
+
+/*
+ * A Release Command for a PSI in 1..15 with no session in the UE is
+ * answered by a 5GSM STATUS #43 "invalid PDU session identity" (§7.3.2 b),
+ * with no Release Complete; neither session is touched and no generation
+ * moves.
+ */
+static void test_release_unknown_psi_sends_status43(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint32_t host0, ims0;
+    int before;
+    uint8_t host_psi;
+
+    rig_init(&r, "208010123456789");
+    host_psi = rig_host_session_up(&r, &s);
+    r.e.ctx.data_wanted = false;
+    host0 = ue_engine_snapshot(&r.e)->host_session_gen;
+    ims0 = ue_engine_snapshot(&r.e)->ims_session_gen;
+    assert(host_psi != 5);
+
+    before = r.ul_nas;
+    send_release_command(&r, &s, 5, 0, 36);
+    assert_uplink_status(&r, &s, before, 5, 43);
+    assert(r.e.ctx.sm.state == UE_SM_ACTIVE && r.e.ctx.up.has_session);
+    assert(ue_engine_snapshot(&r.e)->host_session_gen == host0);
+    assert(ue_engine_snapshot(&r.e)->ims_session_gen == ims0);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  a Release Command for an unknown PSI draws STATUS #43 ok\n");
+}
+
+/* A PSI of 0 is no PDU session identity (§7.3.2 a): ignored, nothing sent,
+ * nothing ended. */
+static void test_release_psi0_ignored(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint32_t host0;
+    int before;
+
+    rig_init(&r, "208010123456789");
+    (void)rig_host_session_up(&r, &s);
+    r.e.ctx.data_wanted = false;
+    host0 = ue_engine_snapshot(&r.e)->host_session_gen;
+    before = r.ul_nas;
+    send_release_command(&r, &s, 0, 0, 36);
+    (void)rig_settle(&r);
+    assert(r.ul_nas == before);
+    assert(r.e.ctx.sm.state == UE_SM_ACTIVE && r.e.ctx.up.has_session);
+    assert(ue_engine_snapshot(&r.e)->host_session_gen == host0);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  a Release Command with PSI 0 is ignored ok\n");
+}
+
+/*
+ * A Release Command with 5GSM cause #39 "reactivation requested" (§6.3.3.3):
+ * the host's session is released with the Complete, then established again
+ * (one new establishment request after it) as the host still wants data.
+ */
+static void test_release_cause39_reestablishes(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint8_t plain[256], psi, pti, hpsi;
+    uint32_t host0;
+    int before, n;
+
+    rig_init(&r, "208010123456789");
+    hpsi = rig_host_session_up(&r, &s);
+    host0 = ue_engine_snapshot(&r.e)->host_session_gen;
+    assert(r.e.ctx.data_wanted);
+
+    before = r.ul_nas;
+    send_release_command(&r, &s, hpsi, 0, 39);
+    r.ul_target = before + 2;                /* the Complete, then a request */
+    (void)rig_pump(&r, 3000, rig_ul_target_reached);
+    assert(r.ul_nas == before + 2);
+    n = rig_unprotect_ul(&r, &s, plain, sizeof(plain));
+    assert(n > 0 && ul_sm_type(plain, n, &psi, &pti) == SM_MT_EST_REQUEST);
+    assert(ue_engine_snapshot(&r.e)->host_session_gen == host0 + 1);
+    assert(ue_engine_snapshot(&r.e)->host_release_cause == 39);
+    assert(r.e.ctx.sm.state == UE_SM_ESTABLISHING);
+    (void)rig_settle(&r);
+    assert(r.ul_nas == before + 2);          /* one request, no second */
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  a Release Command #39 has the session established again ok\n");
+}
+
+/* The same release #39 of a host that no longer wants data: released, not
+ * established again. */
+static void test_release_cause39_not_wanted_stays_released(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint8_t hpsi;
+    int before;
+
+    rig_init(&r, "208010123456789");
+    hpsi = rig_host_session_up(&r, &s);
+    r.e.ctx.data_wanted = false;
+    before = r.ul_nas;
+    send_release_command(&r, &s, hpsi, 0, 39);
+    assert(rig_wait_ul(&r, before, 3000));   /* the Complete only */
+    (void)rig_settle(&r);
+    assert(r.ul_nas == before + 1);
+    assert(r.e.ctx.sm.state == UE_SM_INACTIVE);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  a Release Command #39 with no data wanted stays released ok\n");
+}
+
+/* The IMS session's release by the network clears its P-CSCF address. */
+static void test_ims_release_clears_pcscf(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint8_t ims_psi;
+
+    rig_init(&r, "208010123456789");
+    ims_psi = rig_both_sessions_up(&r, &s);
+    r.e.ctx.ims_has_pcscf = true;
+    r.e.ctx.ims_pcscf_ipv4[0] = 10;
+    r.e.ctx.ims_pcscf_ipv4[3] = 9;
+
+    send_release_command(&r, &s, ims_psi, 0, 36);
+    assert(r.e.ctx.sm_ims.state == UE_SM_INACTIVE);
+    assert(!r.e.ctx.ims_has_pcscf);
+    assert(r.e.ctx.ims_pcscf_ipv4[0] == 0 && r.e.ctx.ims_pcscf_ipv4[3] == 0);
+    assert(r.e.ctx.sm.state == UE_SM_ACTIVE);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  an IMS release clears the P-CSCF ok\n");
+}
+
+/*
+ * An Establishment Accept answers the request of the context whose PSI and
+ * PTI it carries, and no other. After an IMS establishment abandoned (T3580)
+ * a late IMS Accept (its PSI, its PTI) arrives while the host's own request
+ * is out: it is not the host's answer (the host stays ESTABLISHING, nothing
+ * bound), its PSI is that of no session in the UE so it draws a 5GSM STATUS
+ * #43 (§7.3.2 b); the host's own Accept then establishes it. An Accept
+ * with the host's PSI and an assigned PTI the host does not use is
+ * answered #47 (§7.3.1 c) and changes nothing; with PTI 0 it is ignored
+ * (§7.3.1 e).
+ */
+static void test_late_ims_accept_while_host_establishing(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint8_t plain[256], acc[64], hpsi, hpti, ipsi, ipti;
+    uint32_t ims0;
+    uint64_t due;
+    int before, n, an;
+
+    rig_init(&r, "208010123456789");
+    assert(rig_register(&r, &s));
+    ims0 = ue_engine_snapshot(&r.e)->ims_session_gen;
+
+    /* The IMS request goes out, unanswered, to its T3580 end. */
+    before = r.ul_nas;
+    assert(ue_engine_request_ims_pdu(&r.e) == 0);
+    (void)rig_settle(&r);
+    assert(rig_wait_ul(&r, before, 3000));
+    n = rig_unprotect_ul(&r, &s, plain, sizeof(plain));
+    assert(n > 0 && ul_sm_type(plain, n, &ipsi, &ipti) == SM_MT_EST_REQUEST);
+    for (unsigned k = 0; k < 5; k++) {
+        due = r.e.ctx.sm_ims.next_step_deadline_ms;
+        if (k < 4)
+            before = r.ul_nas;
+        (void)rig_run_until(&r, due - rig_now(&r) + 100, 100, NULL);
+        if (k < 4) {
+            assert(rig_wait_ul(&r, before, 3000));
+            (void)rig_unprotect_ul(&r, &s, plain, sizeof(plain));
+        }
+    }
+    (void)rig_settle(&r);
+    assert(r.e.ctx.sm_ims.state == UE_SM_INACTIVE);
+
+    /* The host asks for its session; the request is out. */
+    before = r.ul_nas;
+    r.e.ctx.data_wanted = true;
+    (void)rig_settle(&r);
+    assert(rig_wait_ul(&r, before, 3000));
+    n = rig_unprotect_ul(&r, &s, plain, sizeof(plain));
+    assert(n > 0 && ul_sm_type(plain, n, &hpsi, &hpti) == SM_MT_EST_REQUEST);
+    assert(r.e.ctx.sm.state == UE_SM_ESTABLISHING && hpsi != ipsi &&
+           hpti != ipti);
+
+    /* The IMS Accept, late. */
+    before = r.ul_nas;
+    an = build_pdu_accept(acc, sizeof(acc), ipsi, ipti);
+    assert(an > 0);
+    send_sm_settle(&r, &s, ipsi, acc, (size_t)an);
+    printf("  late IMS Accept while the host establishes: host=%d "
+           "has_session=%d host psi=%u ims=%d\n", (int)r.e.ctx.sm.state,
+           (int)r.e.ctx.up.has_session, (unsigned)r.e.ctx.sm.psi,
+           (int)r.e.ctx.sm_ims.state);
+    assert(r.e.ctx.sm.state == UE_SM_ESTABLISHING && !r.e.ctx.up.has_session);
+    assert(r.e.ctx.sm.psi == hpsi && r.e.ctx.sm.pti == hpti);
+    assert(r.e.ctx.sm_ims.state == UE_SM_INACTIVE);
+    assert(!r.e.ctx.up.sessions[ipsi].used);
+    assert_uplink_status(&r, &s, before, ipsi, 43);
+
+    /* The host's PSI under a PTI nobody uses: #47, nothing changes. */
+    before = r.ul_nas;
+    an = build_pdu_accept(acc, sizeof(acc), hpsi, (uint8_t)(hpti + 1));
+    send_sm_settle(&r, &s, hpsi, acc, (size_t)an);
+    assert_uplink_status(&r, &s, before, hpsi, 47);
+    assert(r.e.ctx.sm.state == UE_SM_ESTABLISHING && !r.e.ctx.up.has_session);
+
+    /* The host's PSI under PTI 0: ignored. */
+    before = r.ul_nas;
+    an = build_pdu_accept(acc, sizeof(acc), hpsi, 0);
+    send_sm_settle(&r, &s, hpsi, acc, (size_t)an);
+    (void)rig_settle(&r);
+    assert(r.ul_nas == before);
+    assert(r.e.ctx.sm.state == UE_SM_ESTABLISHING && !r.e.ctx.up.has_session);
+
+    /* Its own Accept establishes it. */
+    an = build_pdu_accept(acc, sizeof(acc), hpsi, hpti);
+    send_sm_settle(&r, &s, hpsi, acc, (size_t)an);
+    assert(rig_pump(&r, 2000, sm_active));
+    assert(r.e.ctx.up.has_session && r.e.ctx.up.host_psi == hpsi);
+    assert(ue_engine_snapshot(&r.e)->ims_session_gen == ims0);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  a late IMS Accept is not the host's answer ok\n");
+}
+
 /*
  * An IMS Reject ends the establishment as the host's does: the PTI and PSI
  * it answers are the request's, the failure is recorded with the network's
@@ -15538,6 +15853,13 @@ int main(void)
     test_ims_reject_records_failure_only();
     test_host_t3580_abort_records_failure();
     test_held_ims_request_ends_with_mm();
+    test_release_ims_psi_while_establishing_keeps_host();
+    test_release_unknown_psi_sends_status43();
+    test_release_psi0_ignored();
+    test_release_cause39_reestablishes();
+    test_release_cause39_not_wanted_stays_released();
+    test_ims_release_clears_pcscf();
+    test_late_ims_accept_while_host_establishing();
     test_t3580_retx_while_idle_goes_through_sr();
     test_ims_t3580_across_rlf_keeps_psi_pti();
     test_t3540_holds_both_contexts_requests();

@@ -88,6 +88,8 @@
 #define NAS_MSG_FIVEG_SM_STATUS               0xD6
 
 /* 5GSM cause values (TS 24.501 §9.11.4.2) */
+#define NAS_5GSM_CAUSE_INVALID_PDU_SESSION_IDENTITY 0x2b  /* 43 */
+#define NAS_5GSM_CAUSE_PTI_MISMATCH           0x2f  /* 47 */
 #define NAS_5GSM_CAUSE_INVALID_PTI            0x51  /* 81 */
 #define NAS_5GSM_CAUSE_MSG_TYPE_NOT_IMPL      0x61  /* 97 */
 #define NAS_5GSM_CAUSE_MSG_INCOMPAT_STATE     0x62  /* 98 */
