@@ -293,28 +293,26 @@ static void mbim_mark_notification_needed(const char *reason);
  * transaction only: it is not a command, so it writes no wish and stops no
  * 5GSM procedure (T3580 and T3582 run on to their own end, far past it); a
  * session that comes up late is reported through the session state, not on
- * the closed transaction. A reject still withdraws the host's intent. */
+ * the closed transaction. A reject or a T3580 abort of the attempt is a
+ * network result, not a command either: it is answered with its failure and
+ * its cause, and the wish, the UE's own back-off and the recorded cause stay
+ * the engine's; retries follow its own rules. */
 static void core_complete_deferred_connect(void)
 {
     uint32_t status, act_state, nw_error;
     uint8_t resp[48 + MBIM_CONNECT_INFO_LEN];
-    bool expired, rejected;
+    bool expired;
     uint32_t len;
 
     if (!g_core_ctx.connect_pending)
         return;
     expired = core_now_ms() >= g_core_ctx.connect_deadline_ms;
-    rejected = g_modem_state.data_rejected &&
-               g_modem_state.data_attempt != g_core_ctx.connect_start_attempt;
     if (!mbim_connect_poll(&g_modem_state, g_core_ctx.connect_activate,
                            g_core_ctx.connect_start_attempt, expired,
                            &status, &act_state, &nw_error))
         return;
-    if (status != MBIM_STATUS_SUCCESS && g_core_ctx.connect_activate) {
-        if (rejected)
-            (void)state_bridge_request_disconnect();
+    if (status != MBIM_STATUS_SUCCESS && g_core_ctx.connect_activate)
         g_modem_state.connect_session_bound = false;
-    }
     len = mbim_connect_build_done(resp, sizeof(resp), g_core_ctx.connect_header,
                                   status, g_core_ctx.connect_session_id,
                                   act_state, nw_error);

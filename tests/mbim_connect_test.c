@@ -123,7 +123,9 @@ static void test_decide(void)
     r.session_id = 0;
 
     /* The same while the session is being established or released: the
-     * second context is refused, not relabelled (mbim10-errata1.txt:6043). */
+     * second context is refused, not relabelled: MAX_ACTIVATED_CONTEXTS is the
+     * text's answer when the maximum of IP data streams is active
+     * (mbim10-errata1.txt:6043); one stream, another DNN is our reading. */
     r.access_string[0] = '\0';
     strcpy(r.access_string, "other");
     base_state(&st, MODEM_DATA_ACTIVATING);

@@ -952,7 +952,7 @@ int state_bridge_request_connect(const char *apn)
 int state_bridge_request_disconnect(void)
 {
     struct bridge_command cmd = { .type = BRIDGE_DISCONNECT };
-    LOG_INF(SBRG, "request_disconnect -> full UE context reset");
+    LOG_INF(SBRG, "request_disconnect: the host's data session is no longer wanted");
     return bridge_submit(g_default_bridge, &cmd);
 }
 

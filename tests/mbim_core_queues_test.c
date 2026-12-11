@@ -10,6 +10,8 @@ atomic_int g_shutdown_requested;
 #include "../src/ims_service/ims_ip.h"
 #include "../src/mbim_frontend/mbim_wire.h"
 #include "../src/usb/usb_raw_gadget.h"
+#include "../src/at/at_engine.h"
+#include "../src/acm/at_port.h"
 
 #include <assert.h>
 
@@ -753,7 +755,13 @@ static void assert_connect_done(uint32_t tid, uint32_t status,
     drain_responses();
 }
 
-struct host_wish_mark { bool desired; uint32_t intent_seq; };
+struct host_wish_mark {
+    bool desired;
+    uint32_t intent_seq;
+    int impl_step;                  /* the UE's own back-off of the profile */
+    uint32_t reject_cause;          /* what the session context kept of the */
+    int reject_class, last_cause;   /* last reject, as the snapshot reads it */
+};
 
 /* The host's wish, written as a host command writes it (engine thread's
  * lock held, as the bridge's command executor does). */
@@ -770,6 +778,10 @@ static void host_wish_snapshot(struct host_wish_mark *m)
     pthread_mutex_lock(&g_default_bridge->engine_lock);
     m->desired = g_default_bridge->engine.ctx.prof[0].desired_active;
     m->intent_seq = g_default_bridge->engine.ctx.prof[0].intent_seq;
+    m->impl_step = (int)g_default_bridge->engine.ctx.prof[0].impl.step;
+    m->reject_cause = g_default_bridge->engine.ctx.sm.last_reject_cause_code;
+    m->reject_class = (int)g_default_bridge->engine.ctx.sm.last_reject_class;
+    m->last_cause = (int)g_default_bridge->engine.ctx.sm.last_cause;
     pthread_mutex_unlock(&g_default_bridge->engine_lock);
 }
 
@@ -782,6 +794,21 @@ static void host_wish_assert_unchanged(const struct host_wish_mark *m,
     host_wish_snapshot(&now);
     assert(now.desired == desired && m->desired == desired);
     assert(now.intent_seq == m->intent_seq);
+    assert(now.impl_step == m->impl_step);
+    assert(now.reject_cause == m->reject_cause &&
+           now.reject_class == m->reject_class &&
+           now.last_cause == m->last_cause);
+}
+
+/* A reject (or T3580 abort) the network answered the host's attempt with,
+ * as the modem state shows it, for the engine state the test staged. */
+static void stage_reject_state(uint32_t cause)
+{
+    pthread_mutex_lock(&g_default_bridge->engine_lock);
+    g_default_bridge->engine.ctx.prof[0].impl.step = 3;
+    g_default_bridge->engine.ctx.sm.last_reject_cause_code = cause;
+    g_default_bridge->engine.ctx.sm.last_reject_class = UE_REJECT_PERMANENT;
+    pthread_mutex_unlock(&g_default_bridge->engine_lock);
 }
 
 /* Deferred CONNECT: answered on the real data PDU outcome, not on request.
@@ -833,6 +860,29 @@ static void test_deferred_connect(void)
     assert(!g_core_ctx.connect_pending && mbim_resp_queue_empty());
     host_wish_assert_unchanged(&wish, true);
 
+    /* A network reject, and a T3580 abort (no cause), answer the Activate
+     * with the failure and its NwError; neither is a command: the wish, the
+     * command count, the UE's own back-off and the cause the host was given
+     * stay as the engine has them. */
+    for (int k = 0; k < 2; k++) {
+        host_wish(true);
+        stage_reject_state(k == 0 ? 26 : 0);
+        host_wish_snapshot(&wish);
+        g_modem_state.data_state = MODEM_DATA_INACTIVE;
+        g_modem_state.data_rejected = false;
+        g_modem_state.connect_session_bound = true;
+        arm_deferred_connect(66 + k, 2, true, test_now_ms() + 60000);
+        g_modem_state.data_rejected = true;
+        g_modem_state.data_attempt = g_core_ctx.connect_start_attempt + 1;
+        g_modem_state.data_nw_error = k == 0 ? 26 : 0;
+        core_complete_deferred_connect();
+        assert(!g_core_ctx.connect_pending && !g_modem_state.connect_session_bound);
+        assert_connect_done(66 + k, MBIM_STATUS_FAILURE, 2,
+                            MBIM_ACTIVATION_STATE_DEACTIVATED);
+        host_wish_assert_unchanged(&wish, true);
+        g_modem_state.data_rejected = false;
+    }
+
     /* The same for a Deactivate that times out: the wish stays inactive,
      * no Activate is written, and the late release answers nothing. */
     host_wish(false);
@@ -868,6 +918,90 @@ static void test_deferred_connect(void)
     /* The next host session may use any SessionId. */
     assert(!g_modem_state.connect_session_bound);
 
+    g_modem_state = saved;
+}
+
+/* The AT frontend over the real ops (the modem view of g_modem_state, the
+ * bridge's Deactivate), the Activate writing the wish as the bridge's
+ * command does, without turning a radio on. */
+static int at_test_connect(void *u, const char *apn)
+{
+    (void)u;
+    pthread_mutex_lock(&g_default_bridge->engine_lock);
+    assert(ue_engine_set_desired(&g_default_bridge->engine, UE_SESS_INTERNET,
+                                 true, apn) != 0);
+    pthread_mutex_unlock(&g_default_bridge->engine_lock);
+    return 0;
+}
+
+static const char *at_line(struct at_engine *at, const char *line, uint64_t now)
+{
+    static char got[512];
+    size_t k = 0;
+    int n;
+
+    if (line) {
+        at_engine_input(at, line, strlen(line));
+        at_engine_input(at, "\r", 1);
+    }
+    at_engine_tick(at, now);
+    while ((n = at_engine_output(at, got + k, sizeof(got) - 1 - k, 0)) > 0)
+        k += (size_t)n;
+    got[k] = '\0';
+    return got;
+}
+
+/*
+ * +CGACT=1 answered by the host's own deadline, by a network reject, or by a
+ * T3580 abort: its +CME ERROR 148 is all that happens. The wish the Activate
+ * wrote, the command count, the UE's own back-off and the cause the session
+ * kept stay as the engine has them; a session that comes up later answers
+ * nothing on the closed command.
+ */
+static void test_at_activate_failures_write_nothing(void)
+{
+    struct modem_state saved = g_modem_state;
+    struct at_ops ops = *at_port_ops();
+    struct at_config ac = { .default_apn = "internet", .pdp_type = "IP" };
+    struct at_engine *at;
+    struct host_wish_mark wish;
+    uint64_t now = 100000;
+
+    ops.request_connect = at_test_connect;
+    g_modem_state.sim_ready = true;
+    g_modem_state.data_state = MODEM_DATA_INACTIVE;
+    g_modem_state.data_rejected = false;
+    strcpy(g_modem_state.apn, "internet");
+    at = at_engine_create(&ops, NULL, &ac);
+    assert(at);
+    (void)at_line(at, NULL, now);
+    (void)at_line(at, "ATE0", now);
+    (void)at_line(at, "AT+CMEE=1", now);
+
+    for (int k = 0; k < 3; k++) {       /* reject, T3580 abort, deadline */
+        g_modem_state.data_state = MODEM_DATA_INACTIVE;
+        stage_reject_state(k == 0 ? 26 : 0);
+        assert(!strcmp(at_line(at, "AT+CGACT=1,1", now), ""));
+        host_wish_snapshot(&wish);
+        assert(wish.desired);
+        if (k < 2) {
+            g_modem_state.data_attempt++;
+            g_modem_state.data_rejected = true;
+            g_modem_state.data_nw_error = k == 0 ? 26 : 0;
+            now += 1000;
+        } else {
+            g_modem_state.data_state = MODEM_DATA_ACTIVATING;
+            now += 61000;
+        }
+        assert(strstr(at_line(at, NULL, now), "+CME ERROR: 148"));
+        host_wish_assert_unchanged(&wish, true);
+        g_modem_state.data_rejected = false;
+    }
+    g_modem_state.data_state = MODEM_DATA_ACTIVE;       /* the late Accept */
+    assert(!strcmp(at_line(at, NULL, now + 20), ""));
+    host_wish_assert_unchanged(&wish, true);
+
+    at_engine_destroy(at);
     g_modem_state = saved;
 }
 
@@ -1388,6 +1522,7 @@ int main(void)
     test_deferred_sms_send_lifecycle();
     test_learned_impu_is_not_sim_data();
     test_deferred_connect();
+    test_at_activate_failures_write_nothing();
     test_voice_indications();
     test_srs_indications();
     test_radio_state_indications();
