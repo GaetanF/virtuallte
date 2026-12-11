@@ -12222,12 +12222,29 @@ static void sti_recover_update_f(struct engine_rig *r, struct rig_sec *s,
  * state: the interleaving that put the loss in two steps of one tick. */
 static bool link_lost_after_sample_fired;
 
-static void link_lost_after_sample(struct ue_ran_transport_ctx *t)
+static void link_lost_after_sample(struct ue_ran_transport_ctx *t,
+                                   enum ue_ran_transport_state *sample)
 {
+    (void)sample;
     if (link_lost_after_sample_fired)
         return;
     link_lost_after_sample_fired = true;
     atomic_store(&t->state, UE_RAN_TRANSPORT_LOST);
+    /* The cell expires at once: the RLS thread cannot bring the state back. */
+    ue_ran_transport_test_set_hb_timeout(t, 0);
+}
+
+/* The tick read CONNECTED (the cell is back) and the RLS thread then says
+ * LOST, for good. */
+static void link_back_then_lost(struct ue_ran_transport_ctx *t,
+                                enum ue_ran_transport_state *sample)
+{
+    if (link_lost_after_sample_fired)
+        return;
+    link_lost_after_sample_fired = true;
+    *sample = UE_RAN_TRANSPORT_CONNECTED;
+    atomic_store(&t->state, UE_RAN_TRANSPORT_LOST);
+    ue_ran_transport_test_set_hb_timeout(t, 0);
 }
 
 /*
@@ -12269,6 +12286,39 @@ static void test_loss_during_tick_is_one_rlf_while_connected(void)
     (void)ue_engine_set_radio(&r.e, false);
     rig_deinit(&r);
     printf("  a loss between two steps of a tick is one radio link failure ok\n");
+}
+
+/*
+ * The cell is back for a tick that has user data waiting, and the RLS thread
+ * declares it lost again after the tick read the link: the tick still starts
+ * the service request the data asked for (it decides on what it read), the
+ * loss is the next tick's edge.
+ */
+static void test_cell_back_tick_starts_sr_on_its_sample(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint8_t psi;
+
+    psi = sr_idle_ue(&r, &s);
+    rls_lose_cell(&r);
+    assert(host_ul_packet(&r) < 0);
+    (void)rig_settle(&r);
+    assert(ue_up_ul_pending_psis(&r.e.ctx.up) == (1u << psi));
+    assert(r.e.ctx.ran_lost_seen && ran_lost(&r));
+    assert(r.e.ctx.mm.procedure == UE_MM_PROC_IDLE);
+
+    link_lost_after_sample_fired = false;
+    ue_engine_test_set_link_sampled(link_back_then_lost);
+    rig_tick(&r);
+    ue_engine_test_set_link_sampled(NULL);
+    assert(link_lost_after_sample_fired);
+    assert(r.e.ctx.mm.procedure == UE_MM_PROC_SERVICE_REQUEST);
+    assert(!r.e.ctx.ll_failure_while_connected);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  a cell-back tick starts its service request on its own sample ok\n");
 }
 
 /*
@@ -14237,6 +14287,7 @@ int main(void)
     test_cell_change_uses_new_cell_tac();
     test_cell_change_idle_nothing();
     test_loss_during_tick_is_one_rlf_while_connected();
+    test_cell_back_tick_starts_sr_on_its_sample();
     test_rlf_outage_1500ms_no_loss_no_renewal();
     test_rlf_outage_2500ms_renews_once();
     test_rlf_outage_30s_renews_once();

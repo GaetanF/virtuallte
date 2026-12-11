@@ -87,10 +87,12 @@ void ue_engine_test_set_rrc_random(int (*fn)(uint64_t *out));
 /*
  * Test builds only: fn is called once per REAL tick, right after the tick
  * read the transport state, and may change that state (as the RLS thread
- * can at any time) to test what the rest of the tick does with its sample;
+ * can at any time) or the sample itself, to test what the rest of the tick
+ * does with its sample;
  * NULL removes it.
  */
-void ue_engine_test_set_link_sampled(void (*fn)(struct ue_ran_transport_ctx *t));
+void ue_engine_test_set_link_sampled(void (*fn)(struct ue_ran_transport_ctx *t,
+                                                enum ue_ran_transport_state *sample));
 /*
  * Test builds only: a service request is requested (§5.6.1.1) as the
  * uplink latch will request it: ue_mm_request_service_ex at now_ms, and,

@@ -137,7 +137,7 @@ static struct ue_mm_env engine_mm_env(const struct ue_context *ctx)
     struct ue_mm_env env = {
         .rrc_connected = ctx->rrc_state == UE_RRC_CONNECTED,
         .n1_connected = ctx->n1_connected,
-        .cell_available = ue_ran_transport_is_connected(&ctx->ran),
+        .cell_available = ctx->tick_link == UE_RAN_TRANSPORT_CONNECTED,
         .tai_in_list = engine_tai_known_in_list(ctx),
         .up_established = ue_up_user_plane_set_up(&ctx->up),
     };
@@ -3353,9 +3353,11 @@ static void engine_handle_broadcast(struct ue_context *ctx,
 
 #ifdef VLTE_TEST_HOOKS
 static int (*engine_test_rrc_random)(uint64_t *out);
-static void (*engine_test_link_sampled)(struct ue_ran_transport_ctx *t);
+static void (*engine_test_link_sampled)(struct ue_ran_transport_ctx *t,
+                                        enum ue_ran_transport_state *sample);
 
-void ue_engine_test_set_link_sampled(void (*fn)(struct ue_ran_transport_ctx *t))
+void ue_engine_test_set_link_sampled(void (*fn)(struct ue_ran_transport_ctx *t,
+                                                enum ue_ran_transport_state *sample))
 {
     engine_test_link_sampled = fn;
 }
@@ -3510,7 +3512,7 @@ static bool engine_start_service_request(struct ue_context *ctx,
 {
     unsigned act;
 
-    if (!ctx->radio_on || !ue_ran_transport_is_connected(&ctx->ran))
+    if (!ctx->radio_on || ctx->tick_link != UE_RAN_TRANSPORT_CONNECTED)
         return false;
     act = ue_mm_request_service_ex(&ctx->mm, t, paging, ims, now_ms);
     ctx->changed_flags |= UE_ENGINE_CHANGED_MM;
@@ -3834,8 +3836,9 @@ static int engine_real_tick(struct ue_context *ctx, uint64_t now_ms)
     link = atomic_load(&ctx->ran.state);
 #ifdef VLTE_TEST_HOOKS
     if (engine_test_link_sampled)
-        engine_test_link_sampled(&ctx->ran);
+        engine_test_link_sampled(&ctx->ran, &link);
 #endif
+    ctx->tick_link = link;
 
     /* The periodic erasure of the forbidden tracking areas. */
     ue_forbidden_tick(&ctx->forbidden, now_ms);
@@ -4744,6 +4747,8 @@ bool ue_engine_test_request_service(struct ue_engine *engine, uint64_t now_ms,
                                     enum ue_sr_type t, bool paging, bool ims,
                                     uint16_t ul_data_psis)
 {
+    if (engine)
+        engine->ctx.tick_link = atomic_load(&engine->ctx.ran.state);
     return engine && engine_start_service_request(&engine->ctx, now_ms, t,
                                                   paging, ims, ul_data_psis);
 }
