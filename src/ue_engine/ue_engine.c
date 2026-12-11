@@ -20,6 +20,9 @@
 #include "ue_sm.h"
 #include "ue_up.h"
 
+_Static_assert(sizeof(struct ue_engine_progress) < 1024,
+               "the progress mark is compared on every tick: keep it small");
+
 int ue_engine_init(struct ue_engine *engine,
                    const struct ue_instance_config *cfg,
                    uint32_t ue_id)
@@ -4147,9 +4150,17 @@ static int engine_real_tick(struct ue_context *ctx, uint64_t now_ms)
 
         /* A session SM ended on its own: MM not registered, else the
          * release wait's expiry, a local release. */
-        if (ue_sm_tick(&ctx->sm, now_ms, mm_registered,
-                       ctx->nas_sec.active,
-                       engine_n1_signalling_held(ctx)) & UE_SM_RES_DROPPED) {
+        unsigned host_res = ue_sm_tick(&ctx->sm, now_ms, mm_registered,
+                                       ctx->nas_sec.active,
+                                       engine_n1_signalling_held(ctx));
+
+        /* The host's establishment given up (T3580): recorded as the IMS
+         * one is, nothing counted (no session was established). */
+        if (host_res & UE_SM_RES_EST_FAILED) {
+            ctx->host_release_reason = (uint8_t)UE_DROP_EST_FAILED;
+            ctx->sm.release_cause = 0;
+        }
+        if (host_res & UE_SM_RES_DROPPED) {
             engine_drop_session(ctx, UE_SESS_INTERNET,
                                 mm_registered ? UE_DROP_LOCAL_T3582 :
                                 UE_DROP_MM_CAUSE, 0);

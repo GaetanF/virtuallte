@@ -10536,6 +10536,102 @@ static void test_ims_t3580_retransmits(void)
 }
 
 /*
+ * A host establishment request sent and never answered runs T3580 as the
+ * IMS one does (§6.4.1.6 a): four retransmissions, the fifth expiry ends
+ * the procedure. The session never existed: no generation moves, and the
+ * failure is the snapshot's last end for the host too, as for IMS (reason
+ * EST_FAILED, no 5GSM cause).
+ */
+static void test_host_t3580_abort_records_failure(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint8_t plain[256], psi, pti;
+    uint32_t host0, ims0;
+    uint64_t due;
+    int before, n;
+
+    rig_init(&r, "208010123456789");
+    assert(rig_register(&r, &s));
+    host0 = ue_engine_snapshot(&r.e)->host_session_gen;
+    ims0 = ue_engine_snapshot(&r.e)->ims_session_gen;
+    before = r.ul_nas;
+    r.e.ctx.data_wanted = true;
+    (void)rig_settle(&r);
+    assert(rig_wait_ul(&r, before, 3000));
+    n = rig_unprotect_ul(&r, &s, plain, sizeof(plain));
+    assert(n > 0 && ul_sm_type(plain, n, &psi, &pti) == SM_MT_EST_REQUEST);
+    for (unsigned k = 1; k <= 4; k++) {
+        before = r.ul_nas;
+        due = r.e.ctx.sm.next_step_deadline_ms;
+        (void)rig_run_until(&r, due - rig_now(&r) + 100, 100, NULL);
+        assert(rig_wait_ul(&r, before, 3000));
+        (void)rig_unprotect_ul(&r, &s, plain, sizeof(plain));
+    }
+    r.e.ctx.data_wanted = false;     /* not asked for again after the abort */
+    due = r.e.ctx.sm.next_step_deadline_ms;
+    (void)rig_run_until(&r, due - rig_now(&r) + 100, 100, NULL);
+    (void)rig_settle(&r);
+    assert(r.e.ctx.sm.state == UE_SM_INACTIVE);
+    assert(ue_engine_snapshot(&r.e)->host_release_reason == UE_DROP_EST_FAILED);
+    assert(ue_engine_snapshot(&r.e)->host_release_cause == 0);
+    assert(ue_engine_snapshot(&r.e)->host_session_gen == host0);
+    assert(ue_engine_snapshot(&r.e)->ims_session_gen == ims0);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  a host T3580 abort records the failure, no generation ok\n");
+}
+
+/*
+ * An IMS request held for want of a 5G NAS security context is not at the
+ * network. When 5GMM leaves REGISTERED (no 5GSM procedure runs without a
+ * 5GMM context, §6.1.1) the IMS context goes back to INACTIVE with the
+ * request dropped; nothing was established, so no generation moves, and
+ * the host's context is not involved.
+ */
+static void test_held_ims_request_ends_with_mm(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint32_t host0, ims0;
+    int before;
+
+    rig_init(&r, "208010123456789");
+    assert(rig_register(&r, &s));
+    host0 = ue_engine_snapshot(&r.e)->host_session_gen;
+    ims0 = ue_engine_snapshot(&r.e)->ims_session_gen;
+    before = r.ul_nas;
+
+    r.e.ctx.nas_sec.active = false;
+    assert(ue_engine_request_ims_pdu(&r.e) == 0);
+    (void)rig_settle(&r);
+    assert(r.e.ctx.sm_ims.state == UE_SM_ESTABLISHING &&
+           r.e.ctx.sm_ims.request_unsent);
+    assert(r.ul_nas == before);
+
+    r.e.ctx.mm.state = UE_MM_DEREGISTERED;
+    (void)rig_settle(&r);
+    rig_tick(&r);
+    printf("  held IMS request, MM leaves REGISTERED: sm_ims=%d "
+           "unsent=%d connect=%d gen %u -> %u\n",
+           (int)r.e.ctx.sm_ims.state, (int)r.e.ctx.sm_ims.request_unsent,
+           (int)r.e.ctx.sm_ims.connect_requested, (unsigned)ims0,
+           (unsigned)ue_engine_snapshot(&r.e)->ims_session_gen);
+    assert(r.e.ctx.sm_ims.state == UE_SM_INACTIVE);
+    assert(!r.e.ctx.sm_ims.request_unsent && !r.e.ctx.sm_ims.connect_requested);
+    assert(ue_engine_snapshot(&r.e)->ims_sm_state == UE_SM_INACTIVE);
+    assert(ue_engine_snapshot(&r.e)->ims_session_gen == ims0);
+    assert(ue_engine_snapshot(&r.e)->host_session_gen == host0);
+    assert(r.e.ctx.sm.state == UE_SM_INACTIVE);
+    assert(r.ul_nas == before);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  a held IMS request ends with 5GMM, nothing counted ok\n");
+}
+
+/*
  * An IMS Reject ends the establishment as the host's does: the PTI and PSI
  * it answers are the request's, the failure is recorded with the network's
  * 5GSM cause, and no generation moves. A Reject with another PTI is not
@@ -15440,6 +15536,8 @@ int main(void)
     test_ims_pdu_request_in_idle_uses_sr();
     test_ims_t3580_retransmits();
     test_ims_reject_records_failure_only();
+    test_host_t3580_abort_records_failure();
+    test_held_ims_request_ends_with_mm();
     test_t3580_retx_while_idle_goes_through_sr();
     test_ims_t3580_across_rlf_keeps_psi_pti();
     test_t3540_holds_both_contexts_requests();
