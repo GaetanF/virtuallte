@@ -3852,6 +3852,10 @@ static void engine_process_nas_event(struct ue_context *ctx,
         cause = engine_reject_cause(event->sm_cause);
         ue_sm_on_pdu_session_reject(&ctx->sm, cause,
                                     engine_est_blocked(ctx, &ctx->sm, now_ms));
+        /* The end of the attempt, as the IMS context's is recorded: its
+         * reason and the network's cause, nothing counted. */
+        ctx->host_release_reason = (uint8_t)UE_DROP_EST_FAILED;
+        ctx->sm.release_cause = (uint8_t)event->sm_cause;
         break;
     }
 

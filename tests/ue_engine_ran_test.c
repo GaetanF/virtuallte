@@ -23613,6 +23613,57 @@ static void test_accept_with_a_release_asked_binds_nothing(void)
            "host and IMS ok\n");
 }
 
+/*
+ * An establishment the network rejects is recorded as the end of the
+ * attempt, with the network's 5GSM cause, for the host's context as for the
+ * IMS one: nothing is counted (no session existed), the generation stays.
+ */
+static void host_est_reject_records_reason_and_cause(bool ims)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint8_t psi, pti;
+    const struct ue_engine_snapshot *sn;
+    uint32_t gen0;
+    int before;
+
+    rig_init(&r, "208010123456789");
+    assert(rig_register(&r, &s));
+    before = r.ul_nas;
+    if (ims) {
+        ims_wish_on(&r);
+        ims_request_out(&r, &s, before, &psi, &pti);
+    } else {
+        host_est_request(&r, &s, &psi, &pti);
+    }
+    sn = ue_engine_snapshot(&r.e);
+    gen0 = ims ? sn->ims_session_gen : sn->host_session_gen;
+    assert((ims ? sn->ims_release_reason : sn->host_release_reason) == 0);
+    send_est_reject(&r, &s, psi, pti, 27, -1);
+    sn = ue_engine_snapshot(&r.e);
+    printf("  est reject #27 (%s): reason %u cause %u gen %u -> %u\n",
+           ims ? "IMS" : "host",
+           (unsigned)(ims ? sn->ims_release_reason : sn->host_release_reason),
+           (unsigned)(ims ? sn->ims_release_cause : sn->host_release_cause),
+           (unsigned)gen0,
+           (unsigned)(ims ? sn->ims_session_gen : sn->host_session_gen));
+    assert((ims ? sn->ims_release_reason : sn->host_release_reason) ==
+           UE_DROP_EST_FAILED);
+    assert((ims ? sn->ims_release_cause : sn->host_release_cause) == 27);
+    assert((ims ? sn->ims_session_gen : sn->host_session_gen) == gen0);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+}
+
+static void test_est_reject_records_reason_and_cause(void)
+{
+    host_est_reject_records_reason_and_cause(false);
+    host_est_reject_records_reason_and_cause(true);
+    printf("  a rejected establishment records its reason and cause: host "
+           "and IMS ok\n");
+}
+
 static void run_desired_tests(void)
 {
     test_nw_release_reconnects_when_desired();
@@ -23650,6 +23701,7 @@ static void run_desired_tests(void)
     test_late_result_of_a_stale_intent();
     test_host_activate_other_dnn_is_refused();
     test_accept_with_a_release_asked_binds_nothing();
+    test_est_reject_records_reason_and_cause();
 }
 
 int main(void)
