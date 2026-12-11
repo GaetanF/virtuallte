@@ -567,6 +567,370 @@ static void test_qfi_and_5qi_are_two_fields(void)
     printf("  QFI and 5QI are separate fields ok\n");
 }
 
+
+/*
+ * QoS flow descriptions (TS 24.501 §9.11.4.12, figures 9.11.4.12.2 to
+ * 9.11.4.12.4, table 9.11.4.12.1). Octets of a flow description:
+ *   octet 4: spare (bits 8-7), QFI (bits 6-1)
+ *   octet 5: operation code (bits 8-6): 1 create, 2 delete, 3 modify
+ *   octet 6: spare (bit 8), E bit (bit 7), number of parameters (bits 6-1)
+ *   octet 7 on: parameters, each: identifier, length, contents.
+ * Parameter identifiers: 01 5QI, 02/03 GFBR UL/DL, 04/05 MFBR UL/DL,
+ * 06 averaging window, 07 EPS bearer identity.
+ * A bit rate is: one octet of unit, then two octets of value (big endian).
+ * Every expectation below is written by hand, never with the codec.
+ */
+
+static struct ue_qos_flow_op fops[8];
+
+static int fparse(const uint8_t *b, size_t n, size_t *cnt,
+                  struct ue_qos_syntax_err *e)
+{
+    memset(fops, 0xA5, sizeof(fops));
+    return ue_qos_parse_flows(b, n, fops, ARRAY_LEN(fops), cnt, e);
+}
+
+static void test_parse_flow_create_5qi9(void)
+{
+    static const uint8_t v[] = {
+        0x01,                   /* octet 4: QFI 1 */
+        0x20,                   /* octet 5: 001 create new QoS flow description */
+        0x41,                   /* octet 6: E = 1 (parameters list included), 1 parameter */
+        0x01, 0x01, 0x09,       /* parameter 01H (5QI), 1 octet, 5QI 9 */
+    };
+    struct ue_qos_syntax_err e = { 0xEE };
+    size_t n = 99;
+
+    assert(fparse(v, sizeof(v), &n, &e) == 0 && n == 1);
+    assert(fops[0].op == QF_CREATE && fops[0].qfi == 1 && fops[0].e_bit);
+    assert(fops[0].params.qfi == 1 && fops[0].params.five_qi == 9);
+    assert(fops[0].present == UE_QOS_FP_5QI);
+    assert(fops[0].params.gfbr_ul == 0 && fops[0].params.mfbr_dl == 0 &&
+           !fops[0].params.has_ebi);
+    printf("  flow create, QFI 1, 5QI 9 ok\n");
+}
+
+static void test_parse_flow_gbr(void)
+{
+    static const uint8_t v[] = {
+        0x02,                   /* QFI 2: not the 5QI */
+        0x20,                   /* create */
+        0x45,                   /* E = 1, 5 parameters */
+        0x01, 0x01, 0x01,       /* 5QI 1 */
+        0x02, 0x03, 0x01, 0x00, 0x40,   /* GFBR UL: unit 01H = 1 kbps, value 0x0040 = 64 -> 64 kbps */
+        0x03, 0x03, 0x04, 0x00, 0x02,   /* GFBR DL: unit 04H = 64 kbps, value 2 -> 128 kbps */
+        0x04, 0x03, 0x01, 0x00, 0x80,   /* MFBR UL: 1 kbps unit, 128 -> 128 kbps */
+        0x05, 0x03, 0x06, 0x00, 0x03,   /* MFBR DL: unit 06H = 1 Mbps, 3 -> 3000 kbps */
+    };
+    size_t n;
+
+    assert(fparse(v, sizeof(v), &n, NULL) == 0 && n == 1);
+    assert(fops[0].qfi == 2 && fops[0].params.qfi == 2);
+    assert(fops[0].params.five_qi == 1);      /* QFI 2, 5QI 1: two things */
+    assert(fops[0].params.gfbr_ul == 64 && fops[0].params.gfbr_dl == 128);
+    assert(fops[0].params.mfbr_ul == 128 && fops[0].params.mfbr_dl == 3000);
+    assert(fops[0].present == (UE_QOS_FP_5QI | UE_QOS_FP_GFBR_UL |
+           UE_QOS_FP_GFBR_DL | UE_QOS_FP_MFBR_UL | UE_QOS_FP_MFBR_DL));
+    printf("  flow GBR parameters in kbps ok\n");
+}
+
+static void test_parse_flow_delete(void)
+{
+    static const uint8_t v[] = {
+        0x03,                   /* QFI 3 */
+        0x40,                   /* octet 5: 010 delete existing QoS flow description */
+        0x00,                   /* octet 6: E = 0 (no parameters list), 0 parameters */
+    };
+    size_t n;
+
+    assert(fparse(v, sizeof(v), &n, NULL) == 0 && n == 1);
+    assert(fops[0].op == QF_DELETE && fops[0].qfi == 3 && !fops[0].e_bit &&
+           fops[0].present == 0);
+    printf("  flow delete ok\n");
+}
+
+static void test_parse_flow_bad_param_length_syntax_error(void)
+{
+    /* 5QI contents are one octet (24501.txt, "contents field contains the
+     * binary representation of ... one octet in length"): two octets here */
+    static const uint8_t five_qi_2[] = { 0x01, 0x20, 0x41, 0x01, 0x02, 0x09, 0x09 };
+    /* GFBR is three octets: two here */
+    static const uint8_t gfbr_2[] = { 0x01, 0x20, 0x41, 0x02, 0x02, 0x01, 0x40 };
+    /* averaging window is two octets: one here */
+    static const uint8_t win_1[] = { 0x01, 0x20, 0x41, 0x06, 0x01, 0x05 };
+    /* EPS bearer identity is one octet: two here */
+    static const uint8_t ebi_2[] = { 0x01, 0x20, 0x41, 0x07, 0x02, 0x50, 0x00 };
+    /* the parameter's length runs past the IE */
+    static const uint8_t overrun[] = { 0x01, 0x20, 0x41, 0x01, 0x05, 0x09 };
+    /* the parameter's header is cut after its identifier */
+    static const uint8_t cut_hdr[] = { 0x01, 0x20, 0x41, 0x01 };
+    /* fewer parameters than the field says */
+    static const uint8_t short_n[] = { 0x01, 0x20, 0x42, 0x01, 0x01, 0x09 };
+    static const struct { const uint8_t *b; size_t n; } bad[] = {
+        { five_qi_2, sizeof(five_qi_2) }, { gfbr_2, sizeof(gfbr_2) },
+        { win_1, sizeof(win_1) }, { ebi_2, sizeof(ebi_2) },
+        { overrun, sizeof(overrun) }, { cut_hdr, sizeof(cut_hdr) },
+        { short_n, sizeof(short_n) },
+    };
+    struct ue_qos_syntax_err e;
+    size_t n;
+
+    for (size_t i = 0; i < ARRAY_LEN(bad); i++) {
+        e.item = 0xEE;
+        n = 99;
+        assert(fparse(bad[i].b, bad[i].n, &n, &e) == -1);
+        assert(e.item == UE_QOS_ERR_B(5) && n == 0);
+        assert(fops[0].op == 0 && fops[0].present == 0);   /* cleared */
+    }
+    printf("  flow bad parameter length is b)5, ops cleared ok\n");
+}
+
+static void test_flow_bit_rate_units(void)
+{
+    /* the table of unit codes, octet 1 of a bit rate (24501.txt:39638-39668),
+     * with value 1; the result in kbps, written out by hand */
+    static const struct { uint8_t unit; uint64_t kbps; } u[] = {
+        { 0x00, 1 },                    /* "value is not used": 1 kbps (NOTE 2) */
+        { 0x01, 1 }, { 0x02, 4 }, { 0x03, 16 }, { 0x04, 64 }, { 0x05, 256 },
+        { 0x06, 1000 },                 /* 1 Mbps */
+        { 0x07, 4000 }, { 0x08, 16000 }, { 0x09, 64000 }, { 0x0A, 256000 },
+        { 0x0B, 1000000 },              /* 1 Gbps */
+        { 0x0C, 4000000 }, { 0x0D, 16000000 }, { 0x0E, 64000000 },
+        { 0x0F, 256000000ULL },
+        { 0x10, 1000000000ULL },        /* 1 Tbps */
+        { 0x11, 4000000000ULL }, { 0x12, 16000000000ULL },
+        { 0x13, 64000000000ULL }, { 0x14, 256000000000ULL },
+        { 0x15, 1000000000000ULL },     /* 1 Pbps */
+        { 0x16, 4000000000000ULL }, { 0x17, 16000000000000ULL },
+        { 0x18, 64000000000000ULL },
+        { 0x19, 256000000000000ULL },   /* 256 Pbps */
+        { 0x1A, 256000000000000ULL },   /* other values: multiples of 256 Pbps */
+        { 0xFF, 256000000000000ULL },
+    };
+    uint8_t v[] = { 0x01, 0x20, 0x41, 0x02, 0x03, 0x00, 0x00, 0x01 };
+    size_t n;
+
+    for (size_t i = 0; i < ARRAY_LEN(u); i++) {
+        v[5] = u[i].unit;
+        assert(fparse(v, sizeof(v), &n, NULL) == 0 && n == 1);
+        assert(fops[0].params.gfbr_ul == u[i].kbps);
+    }
+    /* the largest value, 0xFFFF, in the largest unit: no overflow of 64 bits:
+     * 65535 * 256 000 000 000 000 = 16 776 960 000 000 000 000 */
+    v[5] = 0x19; v[6] = 0xFF; v[7] = 0xFF;
+    assert(fparse(v, sizeof(v), &n, NULL) == 0);
+    assert(fops[0].params.gfbr_ul == 16776960000000000000ULL);
+    v[5] = 0xFF;
+    assert(fparse(v, sizeof(v), &n, NULL) == 0);
+    assert(fops[0].params.gfbr_ul == 16776960000000000000ULL);
+    /* value 0 kbps is a value */
+    v[5] = 0x01; v[6] = 0; v[7] = 0;
+    assert(fparse(v, sizeof(v), &n, NULL) == 0 && fops[0].params.gfbr_ul == 0 &&
+           (fops[0].present & UE_QOS_FP_GFBR_UL));
+    printf("  flow bit-rate units, 64-bit range ok\n");
+}
+
+static void test_flow_window_and_ebi(void)
+{
+    static const uint8_t v[] = {
+        0x05, 0x20, 0x42,       /* QFI 5, create, E = 1, 2 parameters */
+        0x06, 0x02, 0x07, 0xD0, /* averaging window, 2 octets: 0x07D0 = 2000 ms */
+        0x07, 0x01, 0x50,       /* EPS bearer identity: bits 8-5 = 5, spare bits 4-1 = 0 */
+    };
+    /* spare bits set in the EBI octet are ignored (shall be coded as zero:
+     * a sender rule, no receiver error is specified) */
+    static const uint8_t sp[] = { 0x05, 0x20, 0x41, 0x07, 0x01, 0xF3 };
+    size_t n;
+
+    assert(fparse(v, sizeof(v), &n, NULL) == 0 && n == 1);
+    assert(fops[0].params.avg_window == 2000 && fops[0].params.has_ebi &&
+           fops[0].params.ebi == 5);
+    assert(fops[0].present == (UE_QOS_FP_WINDOW | UE_QOS_FP_EBI));
+    assert(fops[0].params.five_qi == 0 && fops[0].qfi == 5);
+    assert(fparse(sp, sizeof(sp), &n, NULL) == 0 && fops[0].params.ebi == 15);
+    printf("  flow averaging window and EPS bearer identity ok\n");
+}
+
+static void test_flow_modify_e_bit(void)
+{
+    static const uint8_t ext[] = {
+        0x04, 0x60, 0x01,       /* QFI 4, 011 modify, E = 0 (extension), 1 parameter */
+        0x01, 0x01, 0x05,       /* 5QI 5 */
+    };
+    static const uint8_t repl[] = {
+        0x04, 0x60, 0x41,       /* E = 1 (replacement of all), 1 parameter */
+        0x01, 0x01, 0x08,
+    };
+    size_t n;
+
+    assert(fparse(ext, sizeof(ext), &n, NULL) == 0 && n == 1);
+    assert(fops[0].op == QF_MODIFY && !fops[0].e_bit && fops[0].params.five_qi == 5);
+    assert(fparse(repl, sizeof(repl), &n, NULL) == 0 && fops[0].op == QF_MODIFY &&
+           fops[0].e_bit && fops[0].params.five_qi == 8);
+    printf("  flow modify, both E bit values ok\n");
+}
+
+static void test_flow_e_bit_and_count_rules(void)
+{
+    /* create with E = 0 ("reserved"), zero parameters */
+    static const uint8_t c_e0[] = { 0x01, 0x20, 0x00 };
+    /* create with E = 1 and zero parameters ("non-zero value" required) */
+    static const uint8_t c_n0[] = { 0x01, 0x20, 0x40 };
+    /* create with E = 0 but one parameter */
+    static const uint8_t c_e0n1[] = { 0x01, 0x20, 0x01, 0x01, 0x01, 0x09 };
+    /* delete with E = 1 ("reserved") */
+    static const uint8_t d_e1[] = { 0x03, 0x40, 0x41, 0x01, 0x01, 0x09 };
+    /* delete with E = 0 and a parameter count */
+    static const uint8_t d_n1[] = { 0x03, 0x40, 0x01, 0x01, 0x01, 0x09 };
+    /* modify with zero parameters, either E */
+    static const uint8_t m_n0a[] = { 0x03, 0x60, 0x00 };
+    static const uint8_t m_n0b[] = { 0x03, 0x60, 0x40 };
+    /* the spare bit 8 of octet 6 is not an error */
+    static const uint8_t spare[] = { 0x01, 0x20, 0xC1, 0x01, 0x01, 0x09 };
+    static const struct { const uint8_t *b; size_t n; } bad[] = {
+        { c_e0, sizeof(c_e0) }, { c_n0, sizeof(c_n0) }, { c_e0n1, sizeof(c_e0n1) },
+        { d_e1, sizeof(d_e1) }, { d_n1, sizeof(d_n1) },
+        { m_n0a, sizeof(m_n0a) }, { m_n0b, sizeof(m_n0b) },
+    };
+    struct ue_qos_syntax_err e;
+    size_t n;
+
+    for (size_t i = 0; i < ARRAY_LEN(bad); i++) {
+        e.item = 0;
+        assert(fparse(bad[i].b, bad[i].n, &n, &e) == -1 && n == 0 &&
+               e.item == UE_QOS_ERR_B(5));
+    }
+    assert(fparse(spare, sizeof(spare), &n, NULL) == 0 && n == 1);
+    printf("  flow E bit / number of parameters rules ok\n");
+}
+
+static void test_flow_reserved_opcode_and_qfi_zero(void)
+{
+    /* operation codes 0 and 4..7 are reserved (24501.txt:39501-39506) */
+    uint8_t v[] = { 0x01, 0x20, 0x41, 0x01, 0x01, 0x09 };
+    struct ue_qos_syntax_err e;
+    size_t n;
+
+    for (unsigned op = 0; op < 8; op++) {
+        v[1] = (uint8_t)(op << 5);
+        e.item = 0;
+        if (op >= 1 && op <= 3) {
+            assert(fparse(v, sizeof(v), &n, &e) == (op == 2 ? -1 : 0));
+        } else {
+            assert(fparse(v, sizeof(v), &n, &e) == -1 && e.item == UE_QOS_ERR_B(5));
+        }
+    }
+    /* QFI 0 ("no QoS flow identifier assigned") with an operation other than
+     * delete: item b) 5 (24501.txt:12129) */
+    {
+        static const uint8_t c0[] = { 0x00, 0x20, 0x41, 0x01, 0x01, 0x09 };
+        static const uint8_t m0[] = { 0x00, 0x60, 0x41, 0x01, 0x01, 0x09 };
+        /* delete with QFI 0 is not named by the item: parsed, the consumer
+         * finds no such flow (item a) 14) */
+        static const uint8_t d0[] = { 0x00, 0x40, 0x00 };
+
+        assert(fparse(c0, sizeof(c0), &n, &e) == -1 && e.item == UE_QOS_ERR_B(5));
+        assert(fparse(m0, sizeof(m0), &n, &e) == -1 && e.item == UE_QOS_ERR_B(5));
+        assert(fparse(d0, sizeof(d0), &n, &e) == 0 && fops[0].qfi == 0);
+    }
+    /* the spare bits 8-7 of octet 4 are not part of the QFI */
+    {
+        static const uint8_t sp[] = { 0xC1, 0x20, 0x41, 0x01, 0x01, 0x09 };
+
+        assert(fparse(sp, sizeof(sp), &n, &e) == 0 && fops[0].qfi == 1);
+    }
+    printf("  flow reserved operation codes and QFI 0 ok\n");
+}
+
+static void test_flow_unknown_parameter_kept_raw(void)
+{
+    static const uint8_t v[] = {
+        0x01, 0x20, 0x43,       /* QFI 1, create, E = 1, 3 parameters */
+        0x01, 0x01, 0x09,       /* 5QI 9 */
+        0x7E, 0x03, 0xAA, 0xBB, 0xCC,   /* an identifier this version does not
+                                 * specify: discarded as a parameter
+                                 * ("shall be discarded"), kept as received */
+        0x06, 0x02, 0x00, 0x64, /* averaging window 100 ms, after it */
+    };
+    size_t n;
+
+    assert(fparse(v, sizeof(v), &n, NULL) == 0 && n == 1);
+    assert(fops[0].params.five_qi == 9 && fops[0].params.avg_window == 100);
+    assert(fops[0].present == (UE_QOS_FP_5QI | UE_QOS_FP_WINDOW));
+    assert(fops[0].params.raw_len == 5 &&
+           memcmp(fops[0].params.raw, v + 6, 5) == 0);
+    printf("  flow unknown parameter: not an error, raw bytes kept ok\n");
+}
+
+static void test_flow_mfbr_both_zero_is_syntax_error(void)
+{
+    /* "shall not request 0 kbps for both the maximum flow bit rate for
+     * downlink and ... uplink at the same time ... a syntactical error" */
+    static const uint8_t both0[] = {
+        0x01, 0x20, 0x42,
+        0x04, 0x03, 0x01, 0x00, 0x00,   /* MFBR UL 0 */
+        0x05, 0x03, 0x06, 0x00, 0x00,   /* MFBR DL 0, other unit */
+    };
+    static const uint8_t one0[] = {
+        0x01, 0x20, 0x42,
+        0x04, 0x03, 0x01, 0x00, 0x00,   /* MFBR UL 0 */
+        0x05, 0x03, 0x01, 0x00, 0x01,   /* MFBR DL 1 kbps */
+    };
+    static const uint8_t only_ul0[] = { 0x01, 0x20, 0x41, 0x04, 0x03, 0x01, 0x00, 0x00 };
+    struct ue_qos_syntax_err e = { 0 };
+    size_t n;
+
+    assert(fparse(both0, sizeof(both0), &n, &e) == -1 && e.item == UE_QOS_ERR_B(5));
+    assert(fparse(one0, sizeof(one0), &n, &e) == 0);
+    assert(fparse(only_ul0, sizeof(only_ul0), &n, &e) == 0);
+    printf("  flow MFBR 0 and 0 is b)5 ok\n");
+}
+
+static void test_flow_several_and_capacity(void)
+{
+    static const uint8_t v[] = {
+        0x01, 0x20, 0x41, 0x01, 0x01, 0x09,     /* create QFI 1, 5QI 9 */
+        0x02, 0x40, 0x00,                       /* delete QFI 2 */
+        0x03, 0x60, 0x41, 0x01, 0x01, 0x01,     /* modify QFI 3, 5QI 1 */
+    };
+    /* a good first, a bad third: nothing is left in ops */
+    static const uint8_t bad3[] = {
+        0x01, 0x20, 0x41, 0x01, 0x01, 0x09, 0x02, 0x40, 0x00,
+        0x03, 0x60, 0x41, 0x01, 0x03, 0x01,
+    };
+    struct ue_qos_flow_op two[2];
+    struct ue_qos_syntax_err e = { 0 };
+    size_t n = 99;
+
+    assert(fparse(v, sizeof(v), &n, &e) == 0 && n == 3);
+    assert(fops[0].op == QF_CREATE && fops[1].op == QF_DELETE &&
+           fops[1].qfi == 2 && fops[2].op == QF_MODIFY && fops[2].qfi == 3);
+    /* more flow descriptions than room, each right: capacity, no syntax error */
+    memset(two, 0xA5, sizeof(two));
+    assert(ue_qos_parse_flows(v, sizeof(v), two, 2, &n, &e) == -1 &&
+           e.item == UE_QOS_ERR_CAPACITY && n == 0 && two[0].op == 0);
+    /* but a syntax error beyond the room is a syntax error */
+    memset(two, 0xA5, sizeof(two));
+    assert(ue_qos_parse_flows(bad3, sizeof(bad3), two, 2, &n, &e) == -1 &&
+           e.item == UE_QOS_ERR_B(5) && n == 0 && two[1].op == 0);
+    assert(fparse(bad3, sizeof(bad3), &n, &e) == -1 && n == 0 && fops[0].op == 0);
+    /* an IE with no flow description at all */
+    assert(fparse(v, 0, &n, &e) == -1 && e.item == UE_QOS_ERR_B(5) && n == 0);
+    /* a flow description cut at its fixed header */
+    assert(fparse(v, 2, &n, &e) == -1 && e.item == UE_QOS_ERR_B(5));
+    printf("  flow several descriptions, capacity after syntax ok\n");
+}
+
+static void test_flow_qfi_and_5qi_are_distinct(void)
+{
+    static const uint8_t v[] = { 0x09, 0x20, 0x41, 0x01, 0x01, 0x01 };
+    size_t n;
+
+    assert(fparse(v, sizeof(v), &n, NULL) == 0);
+    assert(fops[0].qfi == 9 && fops[0].params.qfi == 9 && fops[0].params.five_qi == 1);
+    printf("  flow QFI 9 with 5QI 1 stay two values ok\n");
+}
+
 int main(void)
 {
     test_parse_create_rule_one_filter();
@@ -584,6 +948,19 @@ int main(void)
     test_qfi_zero_and_empty_lists();
     test_srtp_component_and_full_lists();
     test_qfi_and_5qi_are_two_fields();
+    test_parse_flow_create_5qi9();
+    test_parse_flow_gbr();
+    test_parse_flow_delete();
+    test_parse_flow_bad_param_length_syntax_error();
+    test_flow_bit_rate_units();
+    test_flow_window_and_ebi();
+    test_flow_modify_e_bit();
+    test_flow_e_bit_and_count_rules();
+    test_flow_reserved_opcode_and_qfi_zero();
+    test_flow_unknown_parameter_kept_raw();
+    test_flow_mfbr_both_zero_is_syntax_error();
+    test_flow_several_and_capacity();
+    test_flow_qfi_and_5qi_are_distinct();
     printf("ue_qos_test: all passed\n");
     return 0;
 }

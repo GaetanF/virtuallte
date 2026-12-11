@@ -181,4 +181,63 @@ int ue_qos_parse_rules(const uint8_t *ie, size_t len, struct ue_qos_rule_op *ops
 int ue_qos_encode_rules(const struct ue_qos_rule_op *ops, size_t n,
                         uint8_t *out, size_t cap);
 
+/*
+ * QoS flow descriptions IE (TS 24.501 §9.11.4.12). The flow's identifier is
+ * `qfi`; the 5QI is a parameter (identifier 01H) and lives in
+ * params.five_qi: they are never derived from one another here.
+ */
+enum ue_qos_flow_opc {
+    QF_CREATE = 1,               /* create new QoS flow description */
+    QF_DELETE = 2,               /* delete existing QoS flow description */
+    QF_MODIFY = 3,               /* modify existing QoS flow description */
+};
+
+/* Bits of ue_qos_flow_op.present: the parameters the description carried
+ * (a parameter of value 0 is present; an absent one is not 0). */
+#define UE_QOS_FP_5QI      0x01u
+#define UE_QOS_FP_GFBR_UL  0x02u
+#define UE_QOS_FP_GFBR_DL  0x04u
+#define UE_QOS_FP_MFBR_UL  0x08u
+#define UE_QOS_FP_MFBR_DL  0x10u
+#define UE_QOS_FP_WINDOW   0x20u
+#define UE_QOS_FP_EBI      0x40u
+
+/*
+ * One QoS flow description, as it came. The E bit keeps its per-operation
+ * meaning (create: parameters list included; delete: not included; modify:
+ * 0 extension of the stored parameters, 1 replacement of all of them); the
+ * parser does not apply it. params carries `qfi`, the decoded parameters
+ * (bit rates in kbps) and, in raw / raw_len, the parameters whose identifier
+ * this version does not specify, octet for octet (identifier, length,
+ * contents), as many as fit: TS 24.501 says they are discarded, nothing
+ * reads them. A parameter given twice takes its last value.
+ */
+struct ue_qos_flow_op {
+    enum ue_qos_flow_opc op;
+    uint8_t qfi;
+    bool e_bit;
+    struct ue_qos_flow params;
+    uint32_t present;            /* UE_QOS_FP_* */
+};
+
+/*
+ * Parse the value part of a QoS flow descriptions IE (the octets after its
+ * IEI and two-octet length: octet 4 on) into at most `max` descriptions; *n
+ * is their count. 0 on success; -1 and *err on an error, *n is then 0 and
+ * the descriptions parsed before it are cleared. Every syntax error is item
+ * b) 5 of §6.3.2.4 (24501.txt:12129): a reserved operation code, the QFI 0
+ * of an operation other than delete, an E bit or a number of parameters
+ * against the rules of table 9.11.4.12.1, a parameter whose length is not
+ * that of its identifier, a parameter list that is cut or too short, and a
+ * request for 0 kbps in both MFBR. More descriptions than `max` is
+ * UE_QOS_ERR_CAPACITY, judged after the syntax of the description.
+ *
+ * What the parser does not decide, the consumer does: the semantic items
+ * a) 12 to 16, the mandatory parameters of a GBR flow (item b) 8, which
+ * needs the 5QI characteristics of TS 23.501), and a modification that
+ * leaves a flow without its parameters.
+ */
+int ue_qos_parse_flows(const uint8_t *ie, size_t len, struct ue_qos_flow_op *ops,
+                       size_t max, size_t *n, struct ue_qos_syntax_err *err);
+
 #endif

@@ -378,3 +378,163 @@ int ue_qos_encode_rules(const struct ue_qos_rule_op *ops, size_t n,
     }
     return (int)off;
 }
+
+/*
+ * QoS flow descriptions IE, value part (24501.txt:39490-39560, figures
+ * 9.11.4.12.2 to 9.11.4.12.4):
+ *
+ *   per description: QFI (octet 4, bits 6-1) | operation code (octet 5,
+ *   bits 8-6) | E bit (octet 6 bit 7) and number of parameters (bits 6-1) |
+ *   the parameters: identifier (1) | length (1) | contents.
+ *
+ * A description has no length field of its own: the parameters end it.
+ */
+
+#define FD_HDR 3
+
+/* kbps of a bit rate, from its unit octet and 16-bit value. Unit codes 1 to
+ * 25 are 1, 4, 16, 64, 256 of the decimal prefix kbps, Mbps, Gbps, ...
+ * (24501.txt:39638-39668): code u is {1,4,16,64,256}[(u-1)%5] kbps times
+ * 1000^((u-1)/5). Code 0 is read as 1 kbps (NOTE 2) and any code above 25
+ * as 25 (256 Pbps). 256e12 * 65535 fits in 64 bits. */
+static uint64_t rate_kbps(uint8_t unit, uint16_t value)
+{
+    static const uint64_t mant[5] = { 1, 4, 16, 64, 256 };
+    uint64_t scale = 1;
+    unsigned u = unit == 0 ? 1 : unit > 25 ? 25 : unit;
+
+    for (unsigned k = (u - 1) / 5; k; k--)
+        scale *= 1000;
+    return mant[(u - 1) % 5] * scale * value;
+}
+
+/* The parameters of one description at p (left octets, n of them): the
+ * octets they took, or 0 on a syntax error. */
+static size_t parse_flow_params(const uint8_t *p, size_t left, unsigned n,
+                                struct ue_qos_flow_op *o)
+{
+    size_t used = 0;
+    bool mfbr_ul_zero = false, mfbr_dl_zero = false;
+    struct ue_qos_flow *f = &o->params;
+
+    for (unsigned k = 0; k < n; k++) {
+        uint8_t id, pl;
+        const uint8_t *c;
+
+        if (left - used < 2)
+            return 0;
+        id = p[used];
+        pl = p[used + 1];
+        if (left - used - 2 < pl)
+            return 0;
+        c = p + used + 2;
+        switch (id) {
+        case 0x01:                   /* 5QI */
+            if (pl != 1)
+                return 0;
+            f->five_qi = c[0];
+            o->present |= UE_QOS_FP_5QI;
+            break;
+        case 0x02: case 0x03: case 0x04: case 0x05: {
+            uint64_t v;
+
+            if (pl != 3)
+                return 0;
+            v = rate_kbps(c[0], rd16(c + 1));
+            if (id == 0x02) { f->gfbr_ul = v; o->present |= UE_QOS_FP_GFBR_UL; }
+            if (id == 0x03) { f->gfbr_dl = v; o->present |= UE_QOS_FP_GFBR_DL; }
+            if (id == 0x04) { f->mfbr_ul = v; o->present |= UE_QOS_FP_MFBR_UL;
+                              mfbr_ul_zero = v == 0; }
+            if (id == 0x05) { f->mfbr_dl = v; o->present |= UE_QOS_FP_MFBR_DL;
+                              mfbr_dl_zero = v == 0; }
+            break;
+        }
+        case 0x06:                   /* averaging window, ms */
+            if (pl != 2)
+                return 0;
+            f->avg_window = rd16(c);
+            o->present |= UE_QOS_FP_WINDOW;
+            break;
+        case 0x07:                   /* EPS bearer identity, bits 8-5 */
+            if (pl != 1)
+                return 0;
+            f->has_ebi = true;
+            f->ebi = c[0] >> 4;
+            o->present |= UE_QOS_FP_EBI;
+            break;
+        default:                     /* not specified: discarded, kept raw */
+            if (f->raw_len + 2u + pl <= sizeof(f->raw)) {
+                memcpy(f->raw + f->raw_len, p + used, 2u + pl);
+                f->raw_len = (uint8_t)(f->raw_len + 2u + pl);
+            }
+            break;
+        }
+        used += 2u + pl;
+    }
+    /* 0 kbps for both maximum flow bit rates at once: a syntax error */
+    if (mfbr_ul_zero && mfbr_dl_zero)
+        return 0;
+    return used;
+}
+
+static int parse_flows(const uint8_t *ie, size_t len, struct ue_qos_flow_op *ops,
+                       size_t max, size_t *n, struct ue_qos_syntax_err *err)
+{
+    size_t off = 0, cnt = 0;
+
+    if (n)
+        *n = 0;
+    if (!ie || !ops || !n || len == 0)
+        return fail(err, UE_QOS_ERR_B(5));
+
+    while (off < len) {
+        struct ue_qos_flow_op tmp, *o = &tmp;
+        uint8_t opc, np;
+        bool e;
+        size_t used;
+
+        if (len - off < FD_HDR)
+            return fail(err, UE_QOS_ERR_B(5));
+        memset(o, 0, sizeof(*o));
+        o->qfi = ie[off] & 0x3F;
+        opc = (uint8_t)(ie[off + 1] >> 5);
+        e = (ie[off + 2] >> 6) & 1;
+        np = ie[off + 2] & 0x3F;
+        if (opc < QF_CREATE || opc > QF_MODIFY)
+            return fail(err, UE_QOS_ERR_B(5));   /* reserved */
+        o->op = (enum ue_qos_flow_opc)opc;
+        o->e_bit = e;
+        /* "no QoS flow identifier assigned" unless deleting (12129) */
+        if (o->qfi == 0 && o->op != QF_DELETE)
+            return fail(err, UE_QOS_ERR_B(5));
+        /* create: E 0 is reserved; delete: E 1 is reserved and the list is
+         * not included; modify: either E. A list that is included has a
+         * non-zero count, one that is not has none (24501.txt:39527-39535) */
+        if ((o->op == QF_CREATE && !e) || (o->op == QF_DELETE && e) ||
+            (o->op == QF_DELETE ? np != 0 : np == 0))
+            return fail(err, UE_QOS_ERR_B(5));
+        o->params.qfi = o->qfi;
+        used = parse_flow_params(ie + off + FD_HDR, len - off - FD_HDR, np, o);
+        if (np && !used)
+            return fail(err, UE_QOS_ERR_B(5));
+        if (cnt == max)
+            return fail(err, UE_QOS_ERR_CAPACITY);
+        ops[cnt++] = tmp;
+        off += FD_HDR + used;
+    }
+    *n = cnt;
+    return 0;
+}
+
+int ue_qos_parse_flows(const uint8_t *ie, size_t len, struct ue_qos_flow_op *ops,
+                       size_t max, size_t *n, struct ue_qos_syntax_err *err)
+{
+    int rc = parse_flows(ie, len, ops, max, n, err);
+
+    if (rc != 0 && ops) {
+        memset(ops, 0, max * sizeof(*ops));
+        if (n)
+            *n = 0;
+    }
+    return rc;
+}
