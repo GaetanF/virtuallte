@@ -419,6 +419,139 @@ static void test_pdu_type_block_ends_on_type_change(void)
     printf("  a block on a PDU session type ends when the profile's type changes ok\n");
 }
 
+
+/*
+ * The UE's own back-off (24501.txt:11579-11581): 2 s doubling to 120 s, a
+ * draw in the middle of the range gives the plain values.
+ */
+static void test_impl_sequence_2_4_8_to_120(void)
+{
+    struct ue_bo_impl s = {0};
+    static const uint64_t want[] = { 2000, 4000, 8000, 16000, 32000, 64000,
+                                     120000, 120000 };
+
+    for (unsigned i = 0; i < sizeof(want) / sizeof(want[0]); i++)
+        assert(ue_bo_impl_next_ms(&s, 31, UE_BO_IMPL_RND_MID) == want[i]);
+    assert(!s.blocked_until_event);   /* two at the cap */
+    printf("  the implementation back-off runs 2, 4, 8 ... 120 s ok\n");
+}
+
+static void test_impl_jitter_bounds(void)
+{
+    uint64_t seed = 0x1234, lo = UINT64_MAX, hi = 0;
+
+    for (unsigned step = 0; step < 7; step++) {
+        uint64_t plain = (uint64_t)2000 << step;
+
+        if (plain > 120000)
+            plain = 120000;
+        for (int i = 0; i < 1000; i++) {
+            struct ue_bo_impl s = {0};
+            uint64_t ms;
+
+            s.step = (uint8_t)step;
+            ms = ue_bo_impl_next_ms(&s, 29, ue_bo_rng_next(&seed));
+            assert(ms >= 2000 && ms <= 120000);
+            assert(ms >= plain * 8 / 10 || ms == 2000);
+            assert(ms <= plain * 12 / 10 || ms == 120000);
+            if (step == 3) {
+                if (ms < lo)
+                    lo = ms;
+                if (ms > hi)
+                    hi = ms;
+            }
+        }
+    }
+    /* 16 s +-20 %: the draws do use the range. */
+    assert(lo < 16000 * 85 / 100 && hi > 16000 * 115 / 100);
+    {   /* the ends of the draw's range */
+        struct ue_bo_impl a = {0}, b = {0};
+
+        a.step = b.step = 3;
+        assert(ue_bo_impl_next_ms(&a, 1, 0) == 12800);
+        assert(ue_bo_impl_next_ms(&b, 1, UINT32_MAX) == 19200);
+    }
+    printf("  the jitter stays within +-20 %% and never below 2 s ok\n");
+}
+
+static void test_impl_blocked_after_three_at_cap(void)
+{
+    struct ue_bo_impl s = {0};
+
+    for (int i = 0; i < 6; i++)
+        (void)ue_bo_impl_next_ms(&s, 38, UE_BO_IMPL_RND_MID);
+    for (int i = 0; i < 2; i++) {
+        (void)ue_bo_impl_next_ms(&s, 38, UE_BO_IMPL_RND_MID);
+        assert(!s.blocked_until_event);
+    }
+    assert(ue_bo_impl_next_ms(&s, 38, UE_BO_IMPL_RND_MID) == 120000);
+    assert(s.blocked_until_event);
+    assert(ue_bo_impl_blocks(&s, UINT64_MAX - 1));
+
+    /* A cause that changes at the cap starts the count again. */
+    ue_bo_impl_reset(&s);
+    for (int i = 0; i < 8; i++)
+        (void)ue_bo_impl_next_ms(&s, 38, UE_BO_IMPL_RND_MID);
+    (void)ue_bo_impl_next_ms(&s, 31, UE_BO_IMPL_RND_MID);
+    assert(!s.blocked_until_event && s.same_cause_at_cap == 1);
+    printf("  three rejects of one cause at the cap block until an event ok\n");
+}
+
+static void test_host_action_lifts_impl_not_network(void)
+{
+    struct ue_sm_backoffs b = {0};
+    struct ue_bo_impl s = {0};
+    struct ue_bo_key k = { .plmn = { 0x02, 0xF8, 0x10 }, .dnn = "internet",
+                           .sst = 1 };
+    static const enum ue_retry_event evs[] = { UE_RETRY_HOST_ACTION,
+        UE_RETRY_PROFILE_CHANGED, UE_RETRY_PLMN_CHANGED, UE_RETRY_RADIO_CYCLE };
+
+    for (unsigned i = 0; i < 4; i++) {
+        ue_bo_add(&b, UE_BO_PLMN_DNN, &k, 27, 720000, true, 0);
+        s.blocked_until_event = true;
+        s.until_ms = 5000;
+        s.step = 5;
+        ue_bo_on_retry_event(&b, &s, evs[i]);
+        assert(!ue_bo_impl_blocks(&s, 1000) && s.step == 0);
+        assert(ue_bo_blocks(&b, &k, 1000, NULL));   /* the network's stays */
+        memset(&b, 0, sizeof(b));
+    }
+    printf("  an event lifts the implementation back-off, never the "
+           "network's ok\n");
+}
+
+static void test_success_resets(void)
+{
+    struct ue_bo_impl s = {0};
+
+    for (int i = 0; i < 4; i++)
+        (void)ue_bo_impl_next_ms(&s, 31, UE_BO_IMPL_RND_MID);
+    ue_bo_impl_reset(&s);
+    assert(ue_bo_impl_next_ms(&s, 31, UE_BO_IMPL_RND_MID) == 2000);
+    printf("  a success starts the back-off again at 2 s ok\n");
+}
+
+/* Instances drawing from their own seeds do not retry together. */
+static void test_100_instances_spread(void)
+{
+    uint64_t lo = UINT64_MAX, hi = 0;
+
+    for (uint64_t seed = 1; seed <= 100; seed++) {
+        struct ue_bo_impl s = {0};
+        uint64_t st = seed * 0x9e3779b97f4a7c15ull, ms;
+
+        (void)ue_bo_impl_next_ms(&s, 31, ue_bo_rng_next(&st));
+        ms = ue_bo_impl_next_ms(&s, 31, ue_bo_rng_next(&st));
+        if (ms < lo)
+            lo = ms;
+        if (ms > hi)
+            hi = ms;
+    }
+    assert(hi - lo >= 1500);
+    printf("  100 instances: the second retry spans %llu ms ok\n",
+           (unsigned long long)(hi - lo));
+}
+
 int main(void)
 {
     printf("ue_sm_backoff_test\n");
@@ -435,6 +568,12 @@ int main(void)
     test_radio_cycle_keeps_network_timers();
     test_tick_at_deadline_drops_entry_and_gen_increments();
     test_replace_and_full_table();
+    test_impl_sequence_2_4_8_to_120();
+    test_impl_jitter_bounds();
+    test_impl_blocked_after_three_at_cap();
+    test_host_action_lifts_impl_not_network();
+    test_success_resets();
+    test_100_instances_spread();
     printf("ue_sm_backoff_test: all passed\n");
     return 0;
 }

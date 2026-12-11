@@ -148,4 +148,62 @@ void ue_bo_on_nw_dereg_rereg(struct ue_sm_backoffs *b);
  */
 void ue_bo_on_pdu_type_set(struct ue_sm_backoffs *b, const struct ue_bo_key *k);
 
+/*
+ * The UE's own back-off after a PDU session establishment reject the
+ * network gave no timer for (§6.2.12, 24501.txt:11579-11581: "a local
+ * back-off timer that has exponential value or a default value, which is
+ * provisioned using implementation specific means"): 2 s, doubled at each
+ * further reject, to 120 s, with a jitter of +-20 % so that UEs rejected
+ * together do not retry together. It is the UE's own: no network entry, and
+ * the host's action, a change of profile or of PLMN, or a radio cycle lifts
+ * it. One state per 5GSM context: the host's and the IMS one's never delay
+ * each other.
+ */
+#define UE_BO_IMPL_MIN_MS 2000u
+#define UE_BO_IMPL_MAX_MS 120000u
+/* A draw that gives the jitter factor 1.0 (rnd spans 0..UINT32_MAX). */
+#define UE_BO_IMPL_RND_MID 0x80000000u
+
+struct ue_bo_impl {
+    uint8_t step;               /* rejects since the last success or lift */
+    uint8_t same_cause_at_cap;  /* consecutive rejects at the cap, same cause */
+    uint8_t last_cause;
+    bool blocked_until_event;   /* no retry until ue_bo_on_retry_event */
+    uint64_t until_ms;          /* the retry is held until then, 0: none */
+};
+
+/*
+ * The delay before the next try after a reject of this cause:
+ * UE_BO_IMPL_MIN_MS * 2^step, at most UE_BO_IMPL_MAX_MS, times a factor
+ * uniform in [0.8, 1.2] from rnd, clamped to [MIN, MAX]. Three consecutive
+ * rejects with the same cause at the cap block the context until an event.
+ */
+uint64_t ue_bo_impl_next_ms(struct ue_bo_impl *s, uint8_t cause, unsigned rnd);
+
+/* A success: the next reject starts again at the minimum. */
+void ue_bo_impl_reset(struct ue_bo_impl *s);
+
+/* Whether the implementation back-off holds a new try at now_ms. */
+bool ue_bo_impl_blocks(const struct ue_bo_impl *s, uint64_t now_ms);
+
+/* The instance's draw: splitmix64 over a state seeded per instance. */
+unsigned ue_bo_rng_next(uint64_t *state);
+
+enum ue_retry_event {
+    UE_RETRY_HOST_ACTION,
+    UE_RETRY_PROFILE_CHANGED,
+    UE_RETRY_PLMN_CHANGED,
+    UE_RETRY_RADIO_CYCLE,
+};
+
+/*
+ * An event that lifts the implementation back-off of one context. The
+ * network's entries are never lifted here: they end by their own timer, a
+ * network message that stops them, or the switch-off (24501.txt:12309-12311:
+ * they run on while the radio is off). A radio cycle also drops the UE's own
+ * entries of b (b may be NULL when the caller does that itself).
+ */
+void ue_bo_on_retry_event(struct ue_sm_backoffs *b, struct ue_bo_impl *s,
+                          enum ue_retry_event ev);
+
 #endif

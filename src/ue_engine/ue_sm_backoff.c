@@ -317,3 +317,66 @@ void ue_bo_on_pdu_type_set(struct ue_sm_backoffs *b, const struct ue_bo_key *k)
     if (dropped)
         b->gen++;
 }
+
+/* --- the implementation back-off ------------------------------------- */
+
+#define BO_IMPL_MAX_STEP 8u    /* 2000 << 8 is past the cap already */
+#define BO_IMPL_AT_CAP_BLOCK 3u
+
+uint64_t ue_bo_impl_next_ms(struct ue_bo_impl *s, uint8_t cause, unsigned rnd)
+{
+    uint64_t raw, ms, permille;
+    bool at_cap;
+
+    raw = (uint64_t)UE_BO_IMPL_MIN_MS << s->step;
+    at_cap = raw >= UE_BO_IMPL_MAX_MS;
+    if (at_cap)
+        raw = UE_BO_IMPL_MAX_MS;
+    if (s->step < BO_IMPL_MAX_STEP)
+        s->step++;
+
+    if (!at_cap || cause != s->last_cause)
+        s->same_cause_at_cap = 0;
+    if (at_cap && s->same_cause_at_cap < UINT8_MAX)
+        s->same_cause_at_cap++;
+    s->last_cause = cause;
+    if (s->same_cause_at_cap >= BO_IMPL_AT_CAP_BLOCK)
+        s->blocked_until_event = true;
+
+    /* 800..1200 permille, 1000 for the middle of the draw's range. */
+    permille = 800 + ((uint64_t)rnd * 400 + UINT32_MAX / 2) / UINT32_MAX;
+    ms = raw * permille / 1000;
+    if (ms < UE_BO_IMPL_MIN_MS)
+        ms = UE_BO_IMPL_MIN_MS;
+    if (ms > UE_BO_IMPL_MAX_MS)
+        ms = UE_BO_IMPL_MAX_MS;
+    return ms;
+}
+
+void ue_bo_impl_reset(struct ue_bo_impl *s)
+{
+    memset(s, 0, sizeof(*s));
+}
+
+bool ue_bo_impl_blocks(const struct ue_bo_impl *s, uint64_t now_ms)
+{
+    return s->blocked_until_event || now_ms < s->until_ms;
+}
+
+unsigned ue_bo_rng_next(uint64_t *state)
+{
+    uint64_t z = (*state += 0x9e3779b97f4a7c15ull);
+
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ull;
+    z = (z ^ (z >> 27)) * 0x94d049bb133111ebull;
+    return (unsigned)((z ^ (z >> 31)) >> 32);
+}
+
+void ue_bo_on_retry_event(struct ue_sm_backoffs *b, struct ue_bo_impl *s,
+                          enum ue_retry_event ev)
+{
+    if (s)
+        ue_bo_impl_reset(s);
+    if (ev == UE_RETRY_RADIO_CYCLE && b)
+        ue_bo_on_radio_cycle(b);
+}

@@ -56,6 +56,16 @@ struct ue_context {
      * the network, and the UE's own). Only its generation is in the engine's
      * progress mark. */
     struct ue_sm_backoffs backoffs;
+    /* The UE's own back-off after a reject the network gave no timer for,
+     * one state per 5GSM context (the host's and the IMS one's never delay
+     * each other), and the instance's draw for its jitter (seeded from
+     * entropy at init; no state shared between instances). Kept here, with
+     * the table, until the session profile has a structure of its own. */
+    struct ue_bo_impl bo_impl_host;
+    struct ue_bo_impl bo_impl_ims;
+    uint64_t bo_rng;
+    uint8_t bo_plmn[3];      /* the serving PLMN the implementation back-off
+                              * was last judged under, 0 when none */
     /* Forbidden tracking areas and PLMNs; in memory only. */
     struct ue_forbidden forbidden;
     /* The forbidden serving PLMN was reported (once, on the edge). */

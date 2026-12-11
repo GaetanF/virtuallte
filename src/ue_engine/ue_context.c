@@ -3,6 +3,8 @@
 
 #include <stdio.h>
 #include <string.h>
+#include <unistd.h>
+#include <sys/random.h>
 
 #include "../common/log.h"
 
@@ -29,6 +31,12 @@ int ue_context_init_from_config(struct ue_context *ctx,
     /* The RAN transport is started only by RADIO_STATE ON. */
     ctx->radio_on = false;
     ctx->data_wanted = true;
+    /* The back-off jitter draws from the instance's own state, seeded from
+     * entropy: no weaker fallback. */
+    if (getentropy(&ctx->bo_rng, sizeof(ctx->bo_rng)) != 0) {
+        LOG_ERR(ENGINE, "no entropy for the back-off jitter");
+        return -1;
+    }
     ctx->sim_ready = cfg->sim.sim_present;
 
     /* No SIM, no home PLMN: the UE then builds no SUCI and never guesses

@@ -17668,8 +17668,8 @@ static void test_other_cause_with_ie_plmn_dnn_snssai(void)
 /*
  * #29, #31 and #38 without the IE call for the UE's own back-off
  * (24501.txt:11579-11581): its value is the implementation back-off of the
- * retry policy, which does not exist yet, so none is started and the
- * network's table gets nothing (no fixed value is invented).
+ * retry policy (test_29_local_backoff_2s), so the network's table gets
+ * nothing.
  */
 static void test_29_without_ie_starts_no_network_backoff(void)
 {
@@ -17705,8 +17705,268 @@ static void test_29_without_ie_starts_no_network_backoff(void)
     assert(bo_used(&r) == 0);
     (void)ue_engine_set_radio(&r.e, false);
     rig_deinit(&r);
-    printf("  #29, #31 and #38 without the IE: the local back-off hook, "
-           "no value yet ok\n");
+    printf("  #29, #31 and #38 without the IE: no entry of the network ok\n");
+}
+
+
+/*
+ * A context whose requests are all rejected with one cause, over virtual
+ * time. The host's session is wanted (data_wanted) and the IMS one is asked
+ * for again at each step, as its requester does. The instance's draw has a
+ * fixed seed. Returns the number of establishment requests of that context
+ * and their times (at most max).
+ */
+static int reject_loop(struct engine_rig *r, struct rig_sec *s, bool ims,
+                       uint8_t cause, int backoff_gprs3, uint64_t span_ms,
+                       uint64_t *times, int max)
+{
+    uint8_t plain[256], rej[16], psi, pti;
+    int seen, reqs = 0, n, rl;
+    uint64_t t0;
+
+    r->e.ctx.bo_rng = 0x5eed;
+    seen = r->ul_nas;
+    r->e.ctx.data_wanted = !ims;
+    if (ims)
+        assert(ue_engine_request_ims_pdu(&r->e) == 0);
+    (void)rig_settle(r);
+    t0 = rig_now(r);
+    while (rig_now(r) - t0 < span_ms) {
+        (void)rig_run_until(r, 200, 100, NULL);
+        while (rig_serve(r, 2))
+            ;
+        if (ims)
+            (void)ue_engine_request_ims_pdu(&r->e);
+        if (r->ul_nas == seen)
+            continue;
+        seen = r->ul_nas;
+        n = rig_unprotect_ul(r, s, plain, sizeof(plain));
+        if (n < 0 || ul_sm_type(plain, n, &psi, &pti) != SM_MT_EST_REQUEST)
+            continue;
+        assert(psi == (ims ? r->e.ctx.sm_ims.psi : r->e.ctx.sm.psi));
+        if (reqs < max)
+            times[reqs] = rig_now(r);
+        reqs++;
+        rl = nb_sm_est_reject(rej, sizeof(rej), psi, pti, cause,
+                              backoff_gprs3);
+        assert(rl > 0);
+        send_sm_settle(r, s, psi, rej, (size_t)rl);
+    }
+    return reqs;
+}
+
+/* The causes no network back-off entry bounds, for each context: a reject
+ * of one is no reason to ask again at once (24501.txt:11579-11581). */
+static void reject_loop_class(const char *what, uint8_t cause, bool ims)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint64_t t[8];
+    int reqs;
+
+    rig_init(&r, "208010123456789");
+    assert(rig_register(&r, &s));
+    reqs = reject_loop(&r, &s, ims, cause, -1, 10000, t, 8);
+    printf("  %s #%u, %s: %d requests over 10 virtual s\n", what,
+           (unsigned)cause, ims ? "IMS" : "host", reqs);
+    /* 2 s, then 4 s, then 8 s (each +-20 %%, never below 2 s): at most
+     * three in ten seconds, where it used to ask again at each wake-up. */
+    assert(reqs >= 2 && reqs <= 3);
+    assert(t[1] - t[0] >= 2000);
+    if (reqs == 3)
+        assert(t[2] - t[1] >= 3200);
+    assert(bo_used(&r) == 0);    /* the UE's own: no entry of the network */
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+}
+
+static void test_reject_loop_bounded(void)
+{
+    static const uint8_t local[] = { 29, 31, 38 };       /* §6.2.12 */
+    static const uint8_t no_ie[] = { 26, 67, 69 };       /* congestion, no IE */
+    static const uint8_t unlisted[] = { 50, 95, 111 };
+
+    for (int ims = 0; ims < 2; ims++) {
+        for (unsigned i = 0; i < sizeof(local); i++)
+            reject_loop_class("local back-off", local[i], ims);
+        for (unsigned i = 0; i < sizeof(no_ie); i++)
+            reject_loop_class("congestion cause without the IE", no_ie[i],
+                              ims);
+        for (unsigned i = 0; i < sizeof(unlisted); i++)
+            reject_loop_class("unlisted cause", unlisted[i], ims);
+    }
+    printf("  no endless retry after a reject without a network timer ok\n");
+}
+
+/*
+ * The back-off ends: nine rejects of one cause (2 s doubling to 120 s, three
+ * at the cap) and nothing more is sent, whatever the time; a host action
+ * asks again at once, for the host's session only.
+ */
+static void test_reject_loop_blocked_until_event(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint64_t t[16];
+    int reqs, before;
+
+    for (int ims = 0; ims < 2; ims++) {
+        rig_init(&r, "208010123456789");
+        assert(rig_register(&r, &s));
+        reqs = reject_loop(&r, &s, ims, 31, -1, 1200000, t, 16);
+        printf("  #31, %s: %d requests over 20 virtual min\n",
+               ims ? "IMS" : "host", reqs);
+        assert(reqs == 9);
+        for (int i = 1; i < 9; i++)
+            assert(t[i] - t[i - 1] >= 2000);
+        assert(t[8] - t[7] >= 96000);
+        assert((ims ? r.e.ctx.bo_impl_ims : r.e.ctx.bo_impl_host)
+                   .blocked_until_event);
+        /* The other context is not held. */
+        assert(!(ims ? r.e.ctx.bo_impl_host : r.e.ctx.bo_impl_ims)
+                    .blocked_until_event);
+        if (!ims) {
+            before = r.ul_nas;
+            assert(ue_engine_request_connect(&r.e, NULL) == 0);
+            (void)rig_settle(&r);
+            assert(rig_wait_ul(&r, before, 3000));
+            assert(!r.e.ctx.bo_impl_host.blocked_until_event);
+        }
+        (void)ue_engine_set_radio(&r.e, false);
+        rig_deinit(&r);
+    }
+    printf("  three rejects at the cap hold the context until an event ok\n");
+}
+
+/* A host action does not lift a back-off of the network. */
+static void test_host_action_keeps_network_backoff(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint64_t t[4];
+    int reqs, before;
+
+    rig_init(&r, "208010123456789");
+    assert(rig_register(&r, &s));
+    reqs = reject_loop(&r, &s, false, 27, -1, 3000, t, 4);
+    assert(reqs == 1 && bo_used(&r) == 1);
+    before = r.ul_nas;
+    assert(ue_engine_request_connect(&r.e, NULL) == 0);
+    (void)rig_run_until(&r, 3000, 100, NULL);
+    (void)rig_settle(&r);
+    assert(r.ul_nas == before && bo_used(&r) == 1);
+    assert(r.e.ctx.backoffs.e[0].network);
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  a host action lifts the UE's own back-off, not the network's ok\n");
+}
+
+/*
+ * #29, #31 and #38 without the IE: the UE's own back-off of 2 s
+ * (24501.txt:11579-11581), the network's table gets nothing. The request is
+ * held for it, and leaves when it ends.
+ */
+static void test_29_local_backoff_2s(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint8_t psi, pti;
+    static const uint8_t causes[] = { 29, 31, 38 };
+    uint64_t at, until;
+
+    for (unsigned i = 0; i < sizeof(causes); i++) {
+        est_started(&r, &s, &psi, &pti);
+        at = rig_now(&r);
+        send_est_reject(&r, &s, psi, pti, causes[i], -1);
+        assert(bo_used(&r) == 0);
+        until = r.e.ctx.bo_impl_host.until_ms;
+        assert(until >= at + 2000 && until <= rig_now(&r) + 2400);
+        assert(r.e.ctx.sm.connect_requested);
+        assert(ue_engine_next_deadline(&r.e) <= until);
+        assert_held_until_then_sent(&r, &s, until, psi);
+        (void)ue_engine_set_radio(&r.e, false);
+        rig_deinit(&r);
+    }
+    printf("  #29, #31 and #38 without the IE: a 2 s local back-off ok\n");
+}
+
+/* #27 without the IE: one request in 10 virtual s, none before the 12
+ * minutes of the entry are over, and one right after (24501.txt:13351-13355). */
+static void test_reject_27_retry_after_12_minutes(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint64_t t[4], until;
+    int reqs;
+
+    rig_init(&r, "208010123456789");
+    assert(rig_register(&r, &s));
+    reqs = reject_loop(&r, &s, false, 27, -1, 10000, t, 4);
+    assert(reqs == 1 && bo_used(&r) == 1);
+    until = r.e.ctx.backoffs.e[0].until_ms;
+    assert(until - t[0] >= 720000 && until - t[0] <= 720000 + 1000);
+    assert_held_until_then_sent(&r, &s, until, r.e.ctx.sm.psi);
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  #27: one request, none before 720000 ms, one after ok\n");
+}
+
+/*
+ * The deadline is fixed once at the reject: idle ticks neither move it nor
+ * the progress mark. A radio cycle lifts the UE's own back-off and keeps the
+ * network's entry; a success makes the next reject start at 2 s again.
+ */
+static void test_impl_backoff_event_driven_and_reset(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint8_t psi, pti, acc[64], plain[256], p2, t2;
+    struct ue_engine_progress m1, m2;
+    uint64_t until;
+    int before, n, an;
+
+    est_started(&r, &s, &psi, &pti);
+    send_est_reject(&r, &s, psi, pti, 31, -1);
+    until = r.e.ctx.bo_impl_host.until_ms;
+    assert(until > rig_now(&r) && r.e.ctx.bo_impl_host.step == 1);
+    ue_engine_progress_mark(&r.e, &m1);
+    for (int i = 0; i < 3; i++)
+        assert(ue_engine_tick(&r.e, rig_now(&r) + 10 * (uint64_t)i) == 0);
+    ue_engine_progress_mark(&r.e, &m2);
+    assert(memcmp(&m1, &m2, sizeof(m1)) == 0);
+    assert(r.e.ctx.bo_impl_host.until_ms == until);
+
+    /* The retry goes out at the deadline; its Accept resets the back-off. */
+    (void)rig_run_until(&r, until - rig_now(&r) + 500, 500, NULL);
+    (void)rig_pump(&r, 1500, NULL);
+    (void)rig_settle(&r);
+    n = rig_unprotect_ul(&r, &s, plain, sizeof(plain));
+    assert(n > 0 && ul_sm_type(plain, n, &p2, &t2) == SM_MT_EST_REQUEST);
+    an = build_pdu_accept(acc, sizeof(acc), p2, t2);
+    send_sm_settle(&r, &s, p2, acc, (size_t)an);
+    assert(rig_pump(&r, 2000, sm_active));
+    assert(r.e.ctx.bo_impl_host.step == 0 &&
+           r.e.ctx.bo_impl_host.until_ms == 0);
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+
+    /* Radio cycle: own back-off lifted, network's kept. */
+    est_started(&r, &s, &psi, &pti);
+    send_est_reject(&r, &s, psi, pti, 31, -1);
+    r.e.ctx.bo_impl_host.blocked_until_event = true;
+    ue_bo_apply_nw_timer(&r.e.ctx.backoffs, UE_BO_DNN,
+                         &(struct ue_bo_key){ .dnn = "internet" }, 26,
+                         600000, rig_now(&r));
+    before = bo_used(&r);
+    assert(before == 1);
+    (void)ue_engine_set_radio(&r.e, false);
+    assert(r.e.ctx.bo_impl_host.step == 0 &&
+           !r.e.ctx.bo_impl_host.blocked_until_event &&
+           r.e.ctx.bo_impl_host.until_ms == 0);
+    assert(bo_used(&r) == 1 && r.e.ctx.backoffs.e[0].network);
+    rig_deinit(&r);
+    printf("  deadline fixed once, mark idle-stable, radio cycle and success "
+           "ok\n");
 }
 
 int main(void)
@@ -18018,6 +18278,12 @@ int main(void)
     test_33_no_ie_12_minutes();
     test_other_cause_with_ie_plmn_dnn_snssai();
     test_29_without_ie_starts_no_network_backoff();
+    test_29_local_backoff_2s();
+    test_reject_loop_bounded();
+    test_reject_loop_blocked_until_event();
+    test_host_action_keeps_network_backoff();
+    test_reject_27_retry_after_12_minutes();
+    test_impl_backoff_event_driven_and_reset();
     test_reject26_backoff_blocks_until_expiry();
     test_reject_backoff_scopes_and_values();
     test_dlnas_backoff_starts_timer();

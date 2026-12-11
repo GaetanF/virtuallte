@@ -1228,18 +1228,54 @@ static void engine_bo_profile_type_changed(struct ue_context *ctx,
 }
 
 /*
- * A new establishment of this context waits while a network timer blocks
- * its DNN and S-NSSAI (T3396, T3584, T3585; §6.2.7, §6.2.8). Read from the
- * table at the moment of each decision, never kept: a timer that ran out is
- * gone at the tick that drops it.
+ * The serving PLMN is another one than the UE's own back-off was judged
+ * under: that back-off ends (the reject concerned the other PLMN).
  */
-static bool engine_est_blocked(const struct ue_context *ctx,
-                               const struct ue_sm_ctx *sm, uint64_t now_ms)
+static void engine_bo_plmn_changed(struct ue_context *ctx)
+{
+    uint8_t plmn[3];
+
+    if (!engine_serving_plmn_bytes(ctx, plmn))
+        return;
+    if ((ctx->bo_plmn[0] | ctx->bo_plmn[1] | ctx->bo_plmn[2]) &&
+        memcmp(ctx->bo_plmn, plmn, sizeof(plmn)) != 0) {
+        ue_bo_on_retry_event(NULL, &ctx->bo_impl_host, UE_RETRY_PLMN_CHANGED);
+        ue_bo_on_retry_event(NULL, &ctx->bo_impl_ims, UE_RETRY_PLMN_CHANGED);
+    }
+    memcpy(ctx->bo_plmn, plmn, sizeof(plmn));
+}
+
+/* The implementation back-off state of a context. */
+static struct ue_bo_impl *engine_bo_impl(struct ue_context *ctx,
+                                         const struct ue_sm_ctx *sm)
+{
+    return sm == &ctx->sm_ims ? &ctx->bo_impl_ims : &ctx->bo_impl_host;
+}
+
+/* Whether a back-off timer of the network blocks an establishment (T3396,
+ * T3584, T3585 and the timers of §6.2.12; §6.2.7, §6.2.8). */
+static bool engine_nw_blocked(const struct ue_context *ctx,
+                              const struct ue_sm_ctx *sm, uint64_t now_ms)
 {
     struct ue_bo_key k;
 
     engine_bo_key(ctx, sm, &k);
     return ue_bo_blocks(&ctx->backoffs, &k, now_ms, NULL);
+}
+
+/*
+ * A new establishment of this context waits while a network timer blocks
+ * its DNN and S-NSSAI, or while the UE's own back-off holds it
+ * (§6.2.12, 24501.txt:11579-11581). Read at the moment of each decision,
+ * never kept: a timer that ran out is gone at the tick that drops it.
+ */
+static bool engine_est_blocked(const struct ue_context *ctx,
+                               const struct ue_sm_ctx *sm, uint64_t now_ms)
+{
+    const struct ue_bo_impl *s = sm == &ctx->sm_ims ? &ctx->bo_impl_ims
+                                                    : &ctx->bo_impl_host;
+
+    return engine_nw_blocked(ctx, sm, now_ms) || ue_bo_impl_blocks(s, now_ms);
 }
 
 /*
@@ -1297,31 +1333,33 @@ static void engine_bo_start_nw_timer(struct ue_context *ctx,
  * rejected procedure of the respective DNN (§6.2.12: #29, #31, #38 "may use
  * a local back-off timer that has exponential value or a default value",
  * 24501.txt:11579-11581). The value is the implementation back-off of the
- * retry policy, which is not there yet: no value, no entry. */
-static bool engine_local_backoff_ms(const struct ue_context *ctx,
+ * context (ue_bo_impl_next_ms): 2 s doubling to 120 s with the instance's
+ * jitter. Drawing it counts the reject. */
+static bool engine_local_backoff_ms(struct ue_context *ctx,
                                     const struct ue_sm_ctx *sm,
                                     unsigned cause, uint64_t *ms)
 {
-    (void)ctx;
-    (void)sm;
-    (void)cause;
-    (void)ms;
-    return false;
+    *ms = ue_bo_impl_next_ms(engine_bo_impl(ctx, sm), (uint8_t)cause,
+                             ue_bo_rng_next(&ctx->bo_rng));
+    return true;
 }
 
+/* The retry is held until a deadline fixed here, once; the engine's next
+ * deadline returns it and nothing re-arms it. */
 static void engine_local_backoff(struct ue_context *ctx,
                                  const struct ue_sm_ctx *sm, unsigned cause,
                                  uint64_t now_ms)
 {
-    struct ue_bo_key k;
+    struct ue_bo_impl *s = engine_bo_impl(ctx, sm);
     uint64_t ms;
 
     if (!engine_local_backoff_ms(ctx, sm, cause, &ms))
         return;
-    engine_bo_key(ctx, sm, &k);
-    ue_bo_add(&ctx->backoffs, UE_BO_DNN, &k, (uint8_t)cause, now_ms + ms,
-              false, now_ms);
-    LOG_INF(SM, "local back-off for cause #%u, dnn %s", cause, k.dnn);
+    s->until_ms = now_ms + ms;
+    LOG_INF(SM, "%s: local back-off for cause #%u: %llu ms%s",
+            sm == &ctx->sm_ims ? "IMS" : "host", cause,
+            (unsigned long long)ms,
+            s->blocked_until_event ? ", no retry until an event" : "");
 }
 
 /* The default back-off value of §6.2.12 when the network gives none and no
@@ -1355,7 +1393,7 @@ static bool engine_est_cause_has_own_row(unsigned cause)
  *                  #54, #57, #58, #61, #68 and #86 start none); #8, #32,
  *                  #33 and #70 with no IE: 12 minutes; #29, #31 and #38
  *                  with no IE: the local back-off.
- * Any other cause without the IE starts nothing.
+ * What no timer of the network holds after that gets the UE's own back-off.
  */
 static void engine_on_est_reject(struct ue_context *ctx,
                                  const struct ue_sm_ctx *sm, unsigned cause,
@@ -1369,7 +1407,7 @@ static void engine_on_est_reject(struct ue_context *ctx,
     case 69:
         if (has_bo)
             engine_bo_start_nw_timer(ctx, sm, cause, bo_ms, now_ms);
-        return;
+        break;
     case 28:
         /* The request always carries a PDU session type IE (an unknown
          * profile string goes out as IPv4), so the text applies. */
@@ -1378,22 +1416,30 @@ static void engine_on_est_reject(struct ue_context *ctx,
                   true, now_ms);
         LOG_INF(SM, "PDU session type %u not sent again for dnn %s "
                 "(cause #28)", (unsigned)k.pdu_type, k.dnn);
-        return;
+        break;
     case 27:
         engine_bo_apply(ctx, sm, UE_BO_PLMN_DNN, 27,
                         has_bo ? bo_ms : ENGINE_BO_DEFAULT_MS, now_ms);
-        return;
+        break;
     default:
+        if (engine_est_cause_has_own_row(cause))
+            break;
+        if (has_bo)
+            engine_bo_apply(ctx, sm, UE_BO_PLMN_DNN_SNSSAI, cause, bo_ms,
+                            now_ms);
+        else if (cause == 8 || cause == 32 || cause == 33 || cause == 70)
+            engine_bo_apply(ctx, sm, UE_BO_PLMN_DNN_SNSSAI, cause,
+                            ENGINE_BO_DEFAULT_MS, now_ms);
         break;
     }
-    if (engine_est_cause_has_own_row(cause))
-        return;
-    if (has_bo)
-        engine_bo_apply(ctx, sm, UE_BO_PLMN_DNN_SNSSAI, cause, bo_ms, now_ms);
-    else if (cause == 8 || cause == 32 || cause == 33 || cause == 70)
-        engine_bo_apply(ctx, sm, UE_BO_PLMN_DNN_SNSSAI, cause,
-                        ENGINE_BO_DEFAULT_MS, now_ms);
-    else if (cause == 29 || cause == 31 || cause == 38)
+    /*
+     * A reject the network gave no timer for (#29, #31, #38, #26, #67 and
+     * #69 without the IE or with a zero one, any cause of no row of its
+     * own) is no reason to ask again at once, and none to ask for ever: the
+     * UE's own back-off holds the next request (§6.2.12, 24501.txt:11579-
+     * 11581). A cause a network timer holds is bounded by that timer.
+     */
+    if (!engine_nw_blocked(ctx, sm, now_ms))
         engine_local_backoff(ctx, sm, cause, now_ms);
 }
 
@@ -1866,7 +1912,9 @@ static void engine_forget_network_context(struct ue_context *ctx,
     /* The network's back-off timers run on while the radio is off (24501.txt:
      * 12309, 13145: kept running while the UE remains switched on); what the
      * UE kept for itself goes with the context. */
-    ue_bo_on_radio_cycle(&ctx->backoffs);
+    ue_bo_on_retry_event(&ctx->backoffs, &ctx->bo_impl_host,
+                         UE_RETRY_RADIO_CYCLE);
+    ue_bo_on_retry_event(NULL, &ctx->bo_impl_ims, UE_RETRY_RADIO_CYCLE);
 
     engine_drop_session(ctx, UE_SESS_INTERNET, why, 0);
     engine_drop_session(ctx, UE_SESS_IMS, why, 0);
@@ -2649,6 +2697,7 @@ static void engine_process_nas_event(struct ue_context *ctx,
             }
             ctx->ims_ip.mtu = ctx->ims_ip.mtu ? ctx->ims_ip.mtu : 1500;
             ue_sm_on_pdu_session_established(&ctx->sm_ims);
+            ue_bo_impl_reset(&ctx->bo_impl_ims);
             /* A new session: a release command naming an older PTI is no
              * retransmission of this one's. */
             memset(&ctx->last_release[1], 0, sizeof(ctx->last_release[1]));
@@ -2670,6 +2719,7 @@ static void engine_process_nas_event(struct ue_context *ctx,
             memcpy(ctx->sm.ip.dns1, event->dns_ipv4, 4);
         }
         ue_sm_on_pdu_session_established(&ctx->sm);
+        ue_bo_impl_reset(&ctx->bo_impl_host);
         memset(&ctx->last_release[0], 0, sizeof(ctx->last_release[0]));
 
         /* Bind user plane data path */
@@ -4735,6 +4785,7 @@ static int engine_real_tick(struct ue_context *ctx, uint64_t now_ms)
      * #28 reject named (24501.txt:13399). */
     engine_bo_profile_type_changed(ctx, &ctx->sm);
     engine_bo_profile_type_changed(ctx, &ctx->sm_ims);
+    engine_bo_plmn_changed(ctx);
     /*
      * The host's de-registration, then its attach, at the engine's time
      * (T3521 starts on the request).
@@ -4948,7 +4999,8 @@ static int engine_real_tick(struct ue_context *ctx, uint64_t now_ms)
         ctx->mm.state == UE_MM_REGISTERED_HOME &&
         ctx->sm.state == UE_SM_INACTIVE &&
         !ctx->sm.connect_requested &&
-        !ctx->sm.disconnect_requested) {
+        !ctx->sm.disconnect_requested &&
+        !ue_bo_impl_blocks(&ctx->bo_impl_host, now_ms)) {
         ctx->sm.connect_requested = true;
     }
 
@@ -5356,6 +5408,17 @@ uint64_t ue_engine_next_deadline(const struct ue_engine *engine)
             next = min_u64(next, bo);
     }
 
+    /* The UE's own back-off ends once, at the deadline fixed at the
+     * reject; one that waits for an event has none. */
+    {
+        const struct ue_bo_impl *s[2] = { &ctx->bo_impl_host,
+                                          &ctx->bo_impl_ims };
+
+        for (int i = 0; i < 2; i++)
+            if (!s[i]->blocked_until_event && s[i]->until_ms > ctx->last_tick_ms)
+                next = min_u64(next, s[i]->until_ms);
+    }
+
     /* The periodic erasure of the forbidden tracking areas, while any. */
     next = min_u64(next, ue_forbidden_next_deadline(&ctx->forbidden));
 
@@ -5601,6 +5664,10 @@ int ue_engine_request_connect(struct ue_engine *engine, const char *dnn)
         return -EBUSY;
 
     engine->ctx.data_wanted = true;
+    /* A host action lifts the UE's own back-off of the host's session, never
+     * a network one. */
+    ue_bo_on_retry_event(&engine->ctx.backoffs, &engine->ctx.bo_impl_host,
+                         UE_RETRY_HOST_ACTION);
     before = engine->ctx.sm.state;
     proc_before = engine->ctx.sm.procedure;
     step_before = engine->ctx.sm.proc_step;
@@ -5624,6 +5691,8 @@ int ue_engine_request_disconnect(struct ue_engine *engine)
         return -1;
 
     engine->ctx.data_wanted = false;
+    ue_bo_on_retry_event(&engine->ctx.backoffs, &engine->ctx.bo_impl_host,
+                         UE_RETRY_HOST_ACTION);
     before = engine->ctx.sm.state;
     proc_before = engine->ctx.sm.procedure;
     step_before = engine->ctx.sm.proc_step;
