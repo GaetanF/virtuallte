@@ -18023,6 +18023,44 @@ static void test_own_row_rejects_block_by_scope(void)
 }
 
 /*
+ * A reject #50..#61 or #68 blocks until the serving PLMN changes
+ * (24501.txt:13405-13416, 13423-13430): a host action and a radio cycle
+ * lift nothing, the PLMN change seen by the engine's tick lifts it and
+ * counts one back-off generation.
+ */
+static void test_plmn_change_lifts_pdu_type_block(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint8_t psi, pti;
+    uint32_t gen;
+
+    est_started(&r, &s, &psi, &pti);
+    send_est_reject(&r, &s, psi, pti, 51, GPRS3_60S);
+    (void)rig_settle(&r);        /* a tick judges the table under the PLMN */
+    assert(bo_entry(&r, UE_BO_PDU_TYPE_ALLOWED) && bo_used(&r) == 1);
+    gen = r.e.ctx.backoffs.gen;
+
+    assert(ue_engine_request_connect(&r.e, NULL) == 0);
+    (void)rig_run_until(&r, 1000, 100, NULL);
+    (void)ue_engine_set_radio(&r.e, false);
+    (void)ue_engine_set_radio(&r.e, true);
+    (void)rig_run_until(&r, 1000, 100, NULL);
+    assert(bo_entry(&r, UE_BO_PDU_TYPE_ALLOWED) && bo_used(&r) == 1);
+    assert(r.e.ctx.backoffs.gen == gen);
+
+    /* Another serving PLMN (other MNC digits than the registered one). */
+    r.e.ctx.serving_plmn.mnc[1] = r.e.ctx.serving_plmn.mnc[1] == '9' ? '8' : '9';
+    (void)rig_settle(&r);
+    assert(bo_entry(&r, UE_BO_PDU_TYPE_ALLOWED) == NULL && bo_used(&r) == 0);
+    assert(r.e.ctx.backoffs.gen == gen + 1);
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  a PLMN change lifts a #51 block, a host action and the radio do "
+           "not ok\n");
+}
+
+/*
  * A request abandoned at T3580's fifth expiry (§6.4.1.6 a) is no reason to
  * ask again at once: a silent network would see one request every 80 s for
  * ever. The UE's own back-off holds the next one (a pseudo-cause of its own
@@ -18439,6 +18477,7 @@ int main(void)
     test_reject_27_retry_after_12_minutes();
     test_impl_backoff_event_driven_and_reset();
     test_own_row_rejects_block_by_scope();
+    test_plmn_change_lifts_pdu_type_block();
     test_t3580_abort_backs_off();
     test_two_contexts_get_different_rng();
     test_reject26_backoff_blocks_until_expiry();
