@@ -1414,6 +1414,67 @@ static void test_freed_slots_are_canonical(void)
     printf("  commit: freed slots are zeroed, so an unchanged model is not a change ok\n");
 }
 
+/* An operation whose unused bytes are arbitrary (`fill`) but whose fields
+ * are all set: what a caller that did not zero its operation hands over. */
+static void rop_create_filled(struct ue_qos_rule_op *o, uint8_t fill)
+{
+    memset(o, fill, sizeof(*o));
+    o->op = QR_CREATE;
+    o->qri = 2;
+    o->dqr = false;
+    o->n_pf = 1;
+    o->has_prec = o->has_qfi = true;
+    o->segregation = false;
+    o->prec = 10;
+    o->qfi = 1;
+    o->pf[0].id = 1;
+    o->pf[0].dir = UE_QOS_PF_UL;
+    o->pf[0].len = 2;
+    o->pf[0].raw[0] = UE_QOS_PFC_PROTO;
+    o->pf[0].raw[1] = 17;
+    o->pf[0].has_v4 = o->pf[0].has_port = false;
+    o->pf[0].has_proto = true;
+    o->pf[0].proto = 17;
+}
+
+static void test_identical_application_is_no_change(void)
+{
+    static struct ue_qos_model stored;
+    static struct ue_qos_rule_op r;
+    static struct ue_qos_flow_op f;
+    uint32_t gen = 0;
+
+    memset(&stored, 0, sizeof(stored));
+    rop_create_filled(&r, 0xA5);
+    memset(&f, 0xA5, sizeof(f));
+    f.op = QF_CREATE; f.qfi = f.params.qfi = 1; f.e_bit = true;
+    f.params.five_qi = 9; f.params.has_ebi = false;
+    f.params.raw_len = 0;
+    f.present = UE_QOS_FP_5QI;
+    ue_qos_apply(&stored, &work_m, &r, 1, &f, 1, &res);
+    assert(res.outcome == UE_QOS_OK);
+    assert(ue_qos_commit(&stored, &work_m, &gen) && gen == 1);
+    /* the same rule and flow again, the unused bytes of the operations
+     * different: a create over the rule, a filter replaced in place, a
+     * flow replaced */
+    rop_create_filled(&r, 0x5A);
+    memset(&f, 0x5A, sizeof(f));
+    f.op = QF_CREATE; f.qfi = f.params.qfi = 1; f.e_bit = true;
+    f.params.five_qi = 9; f.params.has_ebi = false;
+    f.params.raw_len = 0;
+    f.present = UE_QOS_FP_5QI;
+    ue_qos_apply(&stored, &work_m, &r, 1, &f, 1, &res);
+    assert(res.outcome == UE_QOS_OK);
+    assert(!ue_qos_commit(&stored, &work_m, &gen) && gen == 1);
+    r.op = QR_MOD_ADD_PF;
+    r.has_qfi = false;
+    r.has_prec = false;
+    ue_qos_apply(&stored, &work_m, &r, 1, NULL, 0, &res);
+    assert(res.outcome == UE_QOS_OK);
+    assert(!ue_qos_commit(&stored, &work_m, &gen) && gen == 1);
+    printf("  commit: an identical rule, filter and flow is no change ok\n");
+}
+
 int main(void)
 {
     test_parse_create_rule_one_filter();
@@ -1458,6 +1519,7 @@ int main(void)
     test_commit_bumps_generation_on_change_only();
     test_replace_rule_with_table_and_pool_full();
     test_freed_slots_are_canonical();
+    test_identical_application_is_no_change();
     printf("ue_qos_test: all passed\n");
     return 0;
 }

@@ -303,7 +303,7 @@ static int parse_rules(const uint8_t *ie, size_t len, struct ue_qos_rule_op *ops
         if (cnt == max)
             no_room = true;
         else
-            ops[cnt++] = tmpop;
+            memcpy(&ops[cnt++], &tmpop, sizeof(tmpop));
         off += QR_HDR + rl;
     }
     if (no_room)
@@ -528,7 +528,7 @@ static int parse_flows(const uint8_t *ie, size_t len, struct ue_qos_flow_op *ops
         if (cnt == max)
             no_room = true;
         else
-            ops[cnt++] = tmp;
+            memcpy(&ops[cnt++], &tmp, sizeof(tmp));
         off += FD_HDR + used;
     }
     if (no_room)
@@ -601,6 +601,61 @@ static void pf_release(struct ue_qos_model *m, unsigned slot)
     memset(&m->pf[slot], 0, sizeof(m->pf[slot]));
 }
 
+/* The model keeps no byte an operation happened to hold by chance: a stored
+ * filter or flow is built field by field into a zeroed slot (the filter
+ * contents up to `len` only, a parsed field only when its flag is set, a flow
+ * parameter only when the description carried it), so
+ * that the same content is always the same bytes and ue_qos_commit, which
+ * compares bytes, sees no change in a repeated one. */
+static void pf_store(struct ue_qos_pf *dst, const struct ue_qos_pf *src)
+{
+    memset(dst, 0, sizeof(*dst));
+    dst->id = src->id;
+    dst->dir = src->dir;
+    dst->len = src->len;
+    memcpy(dst->raw, src->raw, src->len);
+    if (src->has_v4) {
+        dst->has_v4 = true;
+        memcpy(dst->v4, src->v4, sizeof(dst->v4));
+        memcpy(dst->v4mask, src->v4mask, sizeof(dst->v4mask));
+    }
+    if (src->has_proto) {
+        dst->has_proto = true;
+        dst->proto = src->proto;
+    }
+    if (src->has_port) {
+        dst->has_port = true;
+        dst->port_lo = src->port_lo;
+        dst->port_hi = src->port_hi;
+    }
+}
+
+static void flow_store(struct ue_qos_flow *dst, const struct ue_qos_flow *src,
+                       uint32_t present)
+{
+    memset(dst, 0, sizeof(*dst));
+    dst->qfi = src->qfi;
+    if (present & UE_QOS_FP_5QI)
+        dst->five_qi = src->five_qi;
+    if (present & UE_QOS_FP_GFBR_UL)
+        dst->gfbr_ul = src->gfbr_ul;
+    if (present & UE_QOS_FP_GFBR_DL)
+        dst->gfbr_dl = src->gfbr_dl;
+    if (present & UE_QOS_FP_MFBR_UL)
+        dst->mfbr_ul = src->mfbr_ul;
+    if (present & UE_QOS_FP_MFBR_DL)
+        dst->mfbr_dl = src->mfbr_dl;
+    if (present & UE_QOS_FP_WINDOW)
+        dst->avg_window = src->avg_window;
+    if ((present & UE_QOS_FP_EBI) && src->has_ebi) {
+        dst->has_ebi = true;
+        dst->ebi = src->ebi;
+    }
+    dst->raw_len = src->raw_len > sizeof(dst->raw) ? (uint8_t)sizeof(dst->raw)
+                                                  : src->raw_len;
+    memcpy(dst->raw, src->raw, dst->raw_len);
+}
+
 static void rule_free_filters(struct ue_qos_model *m, struct ue_qos_rule *r)
 {
     for (unsigned k = 0; k < r->n_pf; k++)
@@ -629,7 +684,7 @@ static int rule_add_pf(struct ue_qos_model *m, struct ue_qos_rule *r,
 
     for (unsigned k = 0; k < r->n_pf; k++) {
         if (m->pf[r->pf_idx[k]].id == pf->id) {
-            memcpy(&m->pf[r->pf_idx[k]], pf, sizeof(*pf));
+            pf_store(&m->pf[r->pf_idx[k]], pf);
             return 0;
         }
     }
@@ -640,7 +695,7 @@ static int rule_add_pf(struct ue_qos_model *m, struct ue_qos_rule *r,
         set_result(res, UE_QOS_REJECT, 26, UE_QOS_ERR_CAPACITY);
         return -1;
     }
-    memcpy(&m->pf[slot], pf, sizeof(*pf));
+    pf_store(&m->pf[slot], pf);
     r->pf_idx[r->n_pf++] = (uint8_t)slot;
     return 0;
 }
@@ -760,7 +815,7 @@ static int apply_flow_op(struct ue_qos_model *m, const struct ue_qos_flow_op *o,
             }
             idx = m->n_flows++;
         }                           /* a) 12: an existing one is replaced */
-        memcpy(&m->flows[idx], &o->params, sizeof(m->flows[idx]));
+        flow_store(&m->flows[idx], &o->params, o->present);
         m->flows[idx].qfi = o->qfi;
         return 0;
     }
@@ -770,7 +825,7 @@ static int apply_flow_op(struct ue_qos_model *m, const struct ue_qos_flow_op *o,
     }
     f = &m->flows[idx];
     if (o->e_bit) {                 /* replacement of all the parameters */
-        memcpy(f, &o->params, sizeof(*f));
+        flow_store(f, &o->params, o->present);
         f->qfi = o->qfi;
         return 0;
     }
