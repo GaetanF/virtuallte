@@ -446,6 +446,20 @@ static bool engine_signalling_pending(const struct ue_context *ctx)
 }
 
 /*
+ * The request that answers a paging (a service request, or a registration
+ * update) has the network set up the user plane of the sessions it has
+ * downlink data for. The downlink may be drained before the Accept is
+ * processed, so the expectation is armed before the request leaves: a
+ * downlink PDU seen before the Accept sets nothing up until the Accept
+ * commits it (a Reject, an abort or a release forgets it).
+ */
+static void engine_expect_dl_resume(struct ue_context *ctx)
+{
+    ue_up_expect_dl_resume(&ctx->up, ue_up_session_psis(&ctx->up));
+    ctx->up_expect_gen = ctx->rrc_gen;
+}
+
+/*
  * The Registration Request that opens an N1 signalling connection from
  * 5GMM-IDLE, for the RRCSetupComplete (TS 24.501 §4.4.6): integrity
  * protected with the current 5G NAS security context when there is a valid
@@ -1955,17 +1969,34 @@ static void engine_process_nas_event(struct ue_context *ctx,
          * for are set up, but those the PDU session reactivation result
          * gives as failed (§5.5.1.3.4, §9.11.3.42): those resume, the
          * others are not asked again on this connection (§5.6.1.4). */
-        if (update_accept && ctx->reg_ul_data_psis) {
-            uint16_t failed = (uint16_t)(ctx->reg_ul_data_psis &
-                                         (event->has_reactivation_result ?
-                                          event->reactivation_result : 0));
-            uint16_t resumed = (uint16_t)(ctx->reg_ul_data_psis & ~failed);
+        {
+            uint16_t failed = 0;
 
-            if (failed)
-                ue_up_reactivation_failed(&ctx->up, failed);
-            if (resumed)
-                ue_up_resume_psis(&ctx->up, resumed);
+            if (update_accept && ctx->reg_ul_data_psis) {
+                uint16_t resumed;
+
+                failed = (uint16_t)(ctx->reg_ul_data_psis &
+                                    (event->has_reactivation_result ?
+                                     event->reactivation_result : 0));
+                resumed = (uint16_t)(ctx->reg_ul_data_psis & ~failed);
+                if (failed)
+                    ue_up_reactivation_failed(&ctx->up, failed);
+                if (resumed)
+                    ue_up_resume_psis(&ctx->up, resumed);
+            }
+            /* An update that answers a paging: the first downlink data PDU
+             * of a session is the lower layers' indication that the network
+             * set its user plane up (§5.3.1.3 f 5, NOTE 2), armed when the
+             * request left. Those that came before this Accept are set up
+             * now. An expectation of another connection is dropped. */
+            if (ctx->reg_answers_paging) {
+                if (update_accept && ctx->up_expect_gen == ctx->rrc_gen)
+                    (void)ue_up_commit_dl_resume(&ctx->up, failed);
+                else
+                    ue_up_abandon_dl_resume(&ctx->up);
+            }
         }
+        ctx->reg_answers_paging = false;
         ctx->reg_ul_data_psis = 0;
         break;
 
@@ -2884,8 +2915,11 @@ static bool engine_setup_complete_with_service_request(struct ue_context *ctx,
     uint8_t complete[512];
     int n, cl;
 
+    if (ctx->mm.sr_paging)
+        engine_expect_dl_resume(ctx);
     n = engine_build_service_request(ctx, nas, sizeof(nas));
     if (n <= 0) {
+        ue_up_abandon_dl_resume(&ctx->up);
         ue_mm_service_request_abort(&ctx->mm);
         return false;
     }
@@ -2894,23 +2928,16 @@ static bool engine_setup_complete_with_service_request(struct ue_context *ctx,
                                       engine_setup_complete_part2(ctx));
     if (cl <= 0) {
         LOG_ERR(RRC, "RRCSetupComplete encode failed ret=%d", cl);
+        ue_up_abandon_dl_resume(&ctx->up);
         ue_mm_service_request_abort(&ctx->mm);
         return false;
     }
-    ue_ran_transport_send_nas_pdu(&ctx->ran, complete, (size_t)cl,
-                                  UE_RRC_CHANNEL_UL_DCCH);
+    if (ue_ran_transport_send_nas_pdu(&ctx->ran, complete, (size_t)cl,
+                                      UE_RRC_CHANNEL_UL_DCCH) < 0)
+        ue_up_abandon_dl_resume(&ctx->up);
     LOG_INF(NAS, "Service Request sent in the RRCSetupComplete (type %d, "
             "sht=0x%02x)", (int)ctx->mm.sr_type, nas[1]);
     ue_mm_on_service_request_sent(&ctx->mm, now_ms);
-    /* The request that answers paging has the network set up the user plane
-     * of the sessions it has downlink data for. The downlink may be drained
-     * before the Accept is processed, so the expectation is armed with the
-     * request; a downlink PDU seen before the Accept sets nothing up until
-     * the Accept commits (a Reject or an abort forgets it). */
-    if (ctx->mm.sr_paging) {
-        ue_up_expect_dl_resume(&ctx->up, ue_up_session_psis(&ctx->up));
-        ctx->up_expect_gen = ctx->rrc_gen;
-    }
     ctx->n1_connected = true;
     ctx->rrc_setup_unanswered = false;
     ue_mm_on_connected(&ctx->mm);
@@ -2942,6 +2969,8 @@ static void engine_complete_rrc_setup(struct ue_context *ctx,
      * in RRCSetupComplete, not sent before RRCSetupRequest.
      */
     if (ue_mm_registration_active(&ctx->mm) && ctx->mm.register_requested) {
+        if (ctx->reg_answers_paging)
+            engine_expect_dl_resume(ctx);
         reg_len = engine_build_initial_registration(ctx, reg_buf,
                                                     sizeof(reg_buf));
 
@@ -3004,10 +3033,11 @@ static void engine_complete_rrc_setup(struct ue_context *ctx,
                 LOG_DBG(NAS, "Registration Request requestedNSSAI=%s",
                         ctx->cfg.network.slice_sst ? "encoded" : "omitted");
 
-                ue_ran_transport_send_nas_pdu(&ctx->ran,
-                                             complete_buf,
-                                             (size_t)complete_len,
-                                             UE_RRC_CHANNEL_UL_DCCH);
+                if (ue_ran_transport_send_nas_pdu(&ctx->ran,
+                                                  complete_buf,
+                                                  (size_t)complete_len,
+                                                  UE_RRC_CHANNEL_UL_DCCH) < 0)
+                    ue_up_abandon_dl_resume(&ctx->up);
                 if (ue_mm_update_in_progress(&ctx->mm))
                     ue_mm_transition_to_registering(&ctx->mm);
                 ue_mm_on_registration_sent(&ctx->mm, now_ms);
@@ -3019,9 +3049,11 @@ static void engine_complete_rrc_setup(struct ue_context *ctx,
                 ue_mm_on_connected(&ctx->mm);
             } else {
                 LOG_ERR(RRC, "RRCSetupComplete encode failed ret=%d", complete_len);
+                ue_up_abandon_dl_resume(&ctx->up);
             }
         } else {
             LOG_ERR(NAS, "Registration Request encode failed ret=%d", reg_len);
+            ue_up_abandon_dl_resume(&ctx->up);
         }
     } else {
         /* A late RRCSetup (the answer to a repeated request) or one with
@@ -4201,12 +4233,15 @@ static int engine_real_tick(struct ue_context *ctx, uint64_t now_ms)
         /* The update that answers a paging is mt-Access (Table 4.5.6.1). */
         ctx->rrc_pending_cause = ctx->paging_reg_pending ?
             UE_RRC_CAUSE_MT_ACCESS : UE_RRC_CAUSE_MO_SIGNALLING;
+        ctx->reg_answers_paging = ctx->paging_reg_pending;
         ctx->paging_reg_pending = false;
         engine_initiate_rrc_setup(ctx, now_ms);
     }
 
-    if (ctx->mm.procedure != UE_MM_PROC_REGISTRATION)
+    if (ctx->mm.procedure != UE_MM_PROC_REGISTRATION) {
         ctx->paging_reg_pending = false;   /* abandoned before its setup */
+        ctx->reg_answers_paging = false;
+    }
 
     /*
      * 5b-dereg. A Deregistration Request still to leave with no N1
@@ -4244,7 +4279,8 @@ static int engine_real_tick(struct ue_context *ctx, uint64_t now_ms)
      * is over, however it ended (expiry, lower layer failure, a
      * registration that started, the Accept or Reject). */
     if (ctx->mm.procedure != UE_MM_PROC_SERVICE_REQUEST) {
-        ue_up_abandon_dl_resume(&ctx->up);
+        if (!ctx->reg_answers_paging)    /* its update's Accept commits it */
+            ue_up_abandon_dl_resume(&ctx->up);
         ctx->sr_from_connected = false;
         ctx->sr_has_ul_data = false;
         ctx->sr_ul_data_psis = 0;
@@ -4337,10 +4373,12 @@ static int engine_real_tick(struct ue_context *ctx, uint64_t now_ms)
                     ctx->mm.pending_reg_trigger == UE_MM_REG_TRIGGER_PERIODIC_UPDATE
                         ? "periodic" : "mobility",
                     engine_reg_type(&ctx->mm));
-            if (built_protected)
-                engine_send_ul_info_transfer(ctx, reg_buf, reg_len);
-            else
-                engine_send_nas_uplink(ctx, reg_buf, reg_len, false);
+            if (ctx->reg_answers_paging)
+                engine_expect_dl_resume(ctx);
+            if ((built_protected ?
+                 engine_send_ul_info_transfer(ctx, reg_buf, reg_len) :
+                 engine_send_nas_uplink(ctx, reg_buf, reg_len, false)) < 0)
+                ue_up_abandon_dl_resume(&ctx->up);
             if (ue_mm_update_in_progress(&ctx->mm))
                 ue_mm_transition_to_registering(&ctx->mm);
             ue_mm_on_registration_sent(&ctx->mm, now_ms);

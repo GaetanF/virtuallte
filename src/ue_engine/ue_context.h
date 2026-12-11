@@ -98,7 +98,13 @@ struct ue_context {
     /* The registration update the engine started on a paging, whose RRC
      * setup is still to be made: its establishment cause is mt-Access. */
     bool paging_reg_pending;
-    /* rrc_gen when the service request that answers paging left. */
+    /* The registration update running answers a paging: its RRC setup was
+     * made for it. Cleared with the procedure. */
+    bool reg_answers_paging;
+    /* rrc_gen when the request that answers paging (a service request, or
+     * a registration update) is sent: the user plane of a session the
+     * network sets up is expected from its downlink data, on this
+     * connection only. */
     uint32_t up_expect_gen;
     /* The RLS link identity was renewed by a local release of N1: no
      * RRCSetupRequest until the serving cell has acknowledged twice the

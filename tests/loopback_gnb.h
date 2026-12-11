@@ -377,6 +377,9 @@ struct engine_rig {
     int cell2_hbs, cell2_acks;
     bool awaiting_complete;
     int setup_requests, setup_completes, reg_requests, ul_nas;
+/* Uplink user data PDUs (RLS pduType DATA) the gNB received, and the PDU
+ * session of the last one (its payload field). */
+int ul_data_pdus, last_ul_data_psi;
     unsigned auth_runs;             /* 5G-AKA runs the core has made */
     uint8_t last_ul_nas[128];
     /* Every uplink NAS of the DCCH (not the one in an RRCSetupComplete), in
@@ -764,6 +767,12 @@ static inline bool rig_serve(struct engine_rig *r, int timeout_ms)
                 loopback_gnb_send_hb_ack(&r->gnb, &from, r->sti, -80);
             }
         }
+        return true;
+    }
+    if (type == UE_RLS_PDU_TRANSMISSION &&
+        msg.u.pdu_tx.pdu_type == UE_RLS_PDU_TYPE_DATA) {
+        r->ul_data_pdus++;
+        r->last_ul_data_psi = (int)msg.u.pdu_tx.payload;
         return true;
     }
     if (type != UE_RLS_PDU_TRANSMISSION ||
