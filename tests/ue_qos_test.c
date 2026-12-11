@@ -442,6 +442,16 @@ static void test_rule_capacity_and_error_order(void)
     memcpy(bad + 4, "\x01\x00\x01\xE0", 4);
     assert(ue_qos_parse_rules(bad, 8, small, 1, &n, &e) == -1 &&
            e.item == UE_QOS_ERR_B(5) && n == 0);
+    /* ...also when it comes after the first rule that does not fit */
+    {
+        uint8_t three[12];
+
+        memcpy(three, v_delete, 4);
+        memcpy(three + 4, v_delete, 4);
+        memcpy(three + 8, "\x01\x00\x01\xE0", 4);
+        assert(ue_qos_parse_rules(three, 12, small, 1, &n, &e) == -1 &&
+               e.item == UE_QOS_ERR_B(5) && n == 0);
+    }
     printf("  a rule past the room is judged for syntax before capacity ok\n");
 }
 
@@ -806,7 +816,7 @@ static void test_flow_e_bit_and_count_rules(void)
 
 static void test_flow_reserved_opcode_and_qfi_zero(void)
 {
-    /* operation codes 0 and 4..7 are reserved (24501.txt:39501-39506) */
+    /* operation codes 0 and 4..7 are reserved (24501.txt:39529-39536) */
     uint8_t v[] = { 0x01, 0x20, 0x41, 0x01, 0x01, 0x09 };
     struct ue_qos_syntax_err e;
     size_t n;
@@ -921,6 +931,64 @@ static void test_flow_several_and_capacity(void)
     printf("  flow several descriptions, capacity after syntax ok\n");
 }
 
+static void test_flow_duplicate_parameter_last_wins(void)
+{
+    /* the clause is silent on one id given twice in a list: the last value
+     * is taken, and the parameter is present once */
+    static const uint8_t v[] = {
+        0x01, 0x20, 0x43,       /* QFI 1, create, E = 1, 3 parameters */
+        0x01, 0x01, 0x09,       /* 5QI 9 */
+        0x06, 0x02, 0x00, 0x64, /* averaging window 100 */
+        0x01, 0x01, 0x01,       /* 5QI 1 again */
+    };
+    size_t n;
+
+    assert(fparse(v, sizeof(v), &n, NULL) == 0 && n == 1);
+    assert(fops[0].params.five_qi == 1 && fops[0].params.avg_window == 100);
+    assert(fops[0].present == (UE_QOS_FP_5QI | UE_QOS_FP_WINDOW));
+    printf("  flow duplicate parameter: the last value wins ok\n");
+}
+
+static void test_flow_unknown_raw_stops_at_64_octets(void)
+{
+    /* two unknown parameters of 40 octets: only the first fits the 64 octets
+     * of raw (whole parameters only); a later small one still fits; the
+     * parameters after them are decoded all the same */
+    uint8_t v[3 + 40 + 40 + 4 + 3];
+    size_t o = 0, n;
+
+    v[o++] = 0x01; v[o++] = 0x20; v[o++] = 0x40 | 4;
+    v[o++] = 0x7E; v[o++] = 38; memset(v + o, 0x11, 38); o += 38;
+    v[o++] = 0x7F; v[o++] = 38; memset(v + o, 0x22, 38); o += 38;
+    v[o++] = 0x7D; v[o++] = 2; v[o++] = 0x33; v[o++] = 0x44;
+    v[o++] = 0x01; v[o++] = 0x01; v[o++] = 0x05;
+    assert(o == sizeof(v));
+    assert(fparse(v, sizeof(v), &n, NULL) == 0 && n == 1);
+    assert(fops[0].params.raw_len == 40 + 4);
+    assert(fops[0].params.raw[0] == 0x7E && fops[0].params.raw[39] == 0x11 &&
+           fops[0].params.raw[40] == 0x7D && fops[0].params.raw[43] == 0x44);
+    assert(fops[0].params.five_qi == 5 && fops[0].present == UE_QOS_FP_5QI);
+    printf("  flow unknown parameters: raw holds whole parameters up to 64 ok\n");
+}
+
+static void test_flow_syntax_after_the_room_is_syntax(void)
+{
+    /* the (max+1)-th description is right, the one after it is not */
+    static const uint8_t v[] = {
+        0x01, 0x20, 0x41, 0x01, 0x01, 0x09,     /* create QFI 1 */
+        0x02, 0x40, 0x00,                       /* delete QFI 2 (the 2nd) */
+        0x03, 0x60, 0x41, 0x01, 0x03, 0x01,     /* modify QFI 3, 5QI of 3 octets */
+    };
+    struct ue_qos_flow_op one[1];
+    struct ue_qos_syntax_err e = { 0 };
+    size_t n = 99;
+
+    memset(one, 0xA5, sizeof(one));
+    assert(ue_qos_parse_flows(v, sizeof(v), one, 1, &n, &e) == -1 &&
+           e.item == UE_QOS_ERR_B(5) && n == 0 && one[0].op == 0);
+    printf("  flow syntax error after the room: syntax, not capacity ok\n");
+}
+
 static void test_flow_qfi_and_5qi_are_distinct(void)
 {
     static const uint8_t v[] = { 0x09, 0x20, 0x41, 0x01, 0x01, 0x01 };
@@ -960,6 +1028,9 @@ int main(void)
     test_flow_unknown_parameter_kept_raw();
     test_flow_mfbr_both_zero_is_syntax_error();
     test_flow_several_and_capacity();
+    test_flow_duplicate_parameter_last_wins();
+    test_flow_unknown_raw_stops_at_64_octets();
+    test_flow_syntax_after_the_room_is_syntax();
     test_flow_qfi_and_5qi_are_distinct();
     printf("ue_qos_test: all passed\n");
     return 0;

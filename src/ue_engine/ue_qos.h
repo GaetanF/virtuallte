@@ -149,7 +149,8 @@ struct ue_qos_rule_op {
  * syntactical error in packet filters (#45). UE_QOS_ERR_CAPACITY is no
  * syntax error: more rules than the caller made room for (#26,
  * insufficient resources). A rule is judged for its syntax before the room
- * is. Every packet filter the length field can carry fits.
+ * is, and so is every rule after the first one that does not fit: a syntax
+ * error anywhere in the IE wins over capacity. Every packet filter the length field can carry fits.
  *
  * The parser knows neither the PDU session type nor the model. It reports
  * item b) 1 itself where the operation alone decides it (a modification that
@@ -230,7 +231,7 @@ struct ue_qos_flow_op {
  * against the rules of table 9.11.4.12.1, a parameter whose length is not
  * that of its identifier, a parameter list that is cut or too short, and a
  * request for 0 kbps in both MFBR. More descriptions than `max` is
- * UE_QOS_ERR_CAPACITY, judged after the syntax of the description.
+ * UE_QOS_ERR_CAPACITY, judged after the syntax of the whole IE.
  *
  * What the parser does not decide, the consumer does: the semantic items
  * a) 12 to 16, the mandatory parameters of a GBR flow (item b) 8, which

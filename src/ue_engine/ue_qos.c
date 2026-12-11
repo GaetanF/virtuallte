@@ -209,6 +209,7 @@ static int parse_rules(const uint8_t *ie, size_t len, struct ue_qos_rule_op *ops
                        size_t max, size_t *n, struct ue_qos_syntax_err *err)
 {
     size_t off = 0, cnt = 0;
+    bool no_room = false;
 
     if (n)
         *n = 0;
@@ -297,11 +298,16 @@ static int parse_rules(const uint8_t *ie, size_t len, struct ue_qos_rule_op *ops
             if (o->op == QR_CREATE && rest != 2)
                 return fail(err, UE_QOS_ERR_B(5));
         }
-        if (cnt == max)                  /* its syntax is right: no room */
-            return fail(err, UE_QOS_ERR_CAPACITY);
-        ops[cnt++] = tmpop;
+        /* its syntax is right: with no room left it is remembered, and the
+         * rest is still judged, so that a syntax error after it wins */
+        if (cnt == max)
+            no_room = true;
+        else
+            ops[cnt++] = tmpop;
         off += QR_HDR + rl;
     }
+    if (no_room)
+        return fail(err, UE_QOS_ERR_CAPACITY);
     *n = cnt;
     return 0;
 }
@@ -380,7 +386,7 @@ int ue_qos_encode_rules(const struct ue_qos_rule_op *ops, size_t n,
 }
 
 /*
- * QoS flow descriptions IE, value part (24501.txt:39490-39560, figures
+ * QoS flow descriptions IE, value part (24501.txt:39389-39560, figures
  * 9.11.4.12.2 to 9.11.4.12.4):
  *
  *   per description: QFI (octet 4, bits 6-1) | operation code (octet 5,
@@ -481,6 +487,7 @@ static int parse_flows(const uint8_t *ie, size_t len, struct ue_qos_flow_op *ops
                        size_t max, size_t *n, struct ue_qos_syntax_err *err)
 {
     size_t off = 0, cnt = 0;
+    bool no_room = false;
 
     if (n)
         *n = 0;
@@ -509,7 +516,7 @@ static int parse_flows(const uint8_t *ie, size_t len, struct ue_qos_flow_op *ops
             return fail(err, UE_QOS_ERR_B(5));
         /* create: E 0 is reserved; delete: E 1 is reserved and the list is
          * not included; modify: either E. A list that is included has a
-         * non-zero count, one that is not has none (24501.txt:39527-39535) */
+         * non-zero count, one that is not has none (24501.txt:39537-39553; the count rule is l.39553) */
         if ((o->op == QF_CREATE && !e) || (o->op == QF_DELETE && e) ||
             (o->op == QF_DELETE ? np != 0 : np == 0))
             return fail(err, UE_QOS_ERR_B(5));
@@ -517,11 +524,15 @@ static int parse_flows(const uint8_t *ie, size_t len, struct ue_qos_flow_op *ops
         used = parse_flow_params(ie + off + FD_HDR, len - off - FD_HDR, np, o);
         if (np && !used)
             return fail(err, UE_QOS_ERR_B(5));
+        /* right, but no room: remembered, the rest is still judged */
         if (cnt == max)
-            return fail(err, UE_QOS_ERR_CAPACITY);
-        ops[cnt++] = tmp;
+            no_room = true;
+        else
+            ops[cnt++] = tmp;
         off += FD_HDR + used;
     }
+    if (no_room)
+        return fail(err, UE_QOS_ERR_CAPACITY);
     *n = cnt;
     return 0;
 }
