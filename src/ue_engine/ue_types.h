@@ -241,6 +241,9 @@ struct ue_engine_snapshot {
      */
     uint32_t host_session_gen;
     uint32_t ims_session_gen;
+    /* Counts the changes of the IMS session's P-CSCF (set, replaced or
+     * withdrawn with the session): the same address again is no change. */
+    uint32_t ims_pcscf_gen;
     uint8_t host_release_cause;
     uint8_t ims_release_cause;
     uint8_t host_release_reason;

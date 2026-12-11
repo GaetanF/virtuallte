@@ -1596,6 +1596,8 @@ static void engine_drop_ims_session(struct ue_context *ctx,
     }
     /* What was asked of it goes with it: it is asked for again. */
     sm->connect_requested = false;
+    if (ctx->ims_has_pcscf)
+        ctx->ims_pcscf_gen++;
     ctx->ims_has_pcscf = false;
     memset(ctx->ims_pcscf_ipv4, 0, sizeof(ctx->ims_pcscf_ipv4));
     memset(&ctx->ims_ip, 0, sizeof(ctx->ims_ip));
@@ -2594,6 +2596,24 @@ static void engine_mod_answer(struct ue_context *ctx, int k, uint8_t psi,
 }
 
 /*
+ * The P-CSCF the network gave the IMS session (an Accept's, or a
+ * Modification Command's for P-CSCF restoration, 24501.txt:11891). The
+ * published generation moves only when the address the IMS service is given
+ * changes: the same one again is no change and asks nothing of it.
+ */
+static void engine_ims_set_pcscf(struct ue_context *ctx, const uint8_t ip[4])
+{
+    if (ctx->ims_has_pcscf && !memcmp(ctx->ims_pcscf_ipv4, ip, 4))
+        return;
+    memcpy(ctx->ims_pcscf_ipv4, ip, 4);
+    ctx->ims_has_pcscf = true;
+    ctx->ims_pcscf_gen++;
+    LOG_INF(SM, "IMS P-CSCF %u.%u.%u.%u, generation %u", (unsigned)ip[0],
+            (unsigned)ip[1], (unsigned)ip[2], (unsigned)ip[3],
+            (unsigned)ctx->ims_pcscf_gen);
+}
+
+/*
  * A PDU SESSION MODIFICATION COMMAND (§6.3.2.2): the PSI picks the session,
  * so a command for the IMS session never reads or writes the host's QoS
  * model and the reverse. The QoS rules and flow descriptions are parsed and
@@ -2738,6 +2758,14 @@ static void engine_on_mod_command(struct ue_context *ctx,
     default:
         engine_qos_commit(ctx, k, &res);
         engine_mod_answer(ctx, k, ev->psi, ev->pti, 1, 0);
+        /* Only the IMS session's own command, and only when it is accepted:
+         * a P-CSCF in a command for the Internet session is not the IMS
+         * session's, and a Command Reject discards every IE (NOTE 4). An
+         * ePCO with no P-CSCF container is no removal (24008.txt:34491: the
+         * container carries an address "to be used"; nothing in 24501 or
+         * 24008 makes an absent one withdraw it). */
+        if (sm == &ctx->sm_ims && ev->has_pcscf)
+            engine_ims_set_pcscf(ctx, ev->pcscf_ipv4);
         LOG_INF(SM, "Modification Command psi=%u applied: %u rules, %u flows",
                 (unsigned)ev->psi, (unsigned)ctx->qos[k].n_rules,
                 (unsigned)ctx->qos[k].n_flows);
@@ -3611,10 +3639,8 @@ static void engine_process_nas_event(struct ue_context *ctx,
                 memcpy(ctx->ims_ip.ipv4_addr, event->ipv4_addr, 4);
             if (event->has_dns)
                 memcpy(ctx->ims_ip.dns1, event->dns_ipv4, 4);
-            if (event->has_pcscf) {
-                memcpy(ctx->ims_pcscf_ipv4, event->pcscf_ipv4, 4);
-                ctx->ims_has_pcscf = true;
-            }
+            if (event->has_pcscf)
+                engine_ims_set_pcscf(ctx, event->pcscf_ipv4);
             ctx->ims_ip.mtu = ctx->ims_ip.mtu ? ctx->ims_ip.mtu : 1500;
             ue_sm_on_pdu_session_established(&ctx->sm_ims);
             /* A new session: a release command naming an older PTI is no

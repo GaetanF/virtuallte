@@ -368,6 +368,8 @@ struct ue_context {
      * its 5GSM context). */
     bool ims_has_pcscf;
     uint8_t ims_pcscf_ipv4[4];
+    /* Counts the changes of the P-CSCF the IMS service is given. */
+    uint32_t ims_pcscf_gen;
     struct ue_engine_runtime_ip ims_ip;
 
     /* Ends of the PDU sessions (engine_drop_session), published in the

@@ -19375,6 +19375,234 @@ static void test_mod_command_complete_then_release(void)
 }
 
 /*
+ * P-CSCF restoration (24501.txt:11891): the Modification Command of the IMS
+ * session may carry the P-CSCF in its Extended protocol configuration
+ * options (container 000CH, 24008.txt:34406, 34491). The helper sends a
+ * Command with the given QoS rules and an ePCO that holds the given P-CSCF
+ * addresses and, when `dns`, a DNS container (000DH) too.
+ */
+static void send_mod_command_epco(struct engine_rig *r, struct rig_sec *s,
+                                  uint8_t psi, uint8_t pti,
+                                  const uint8_t *rules, size_t rl,
+                                  const uint8_t (*pcscf)[4], int n_pcscf,
+                                  bool dns)
+{
+    uint8_t epco[48], cmd[160];
+    size_t p = 0;
+    int n, i;
+
+    epco[p++] = 0x80;                        /* configuration protocol octet */
+    for (i = 0; i < n_pcscf; i++) {
+        epco[p++] = 0x00; epco[p++] = 0x0C; epco[p++] = 4;
+        memcpy(epco + p, pcscf[i], 4);
+        p += 4;
+    }
+    if (dns) {
+        static const uint8_t d[4] = { 10, 46, 0, 53 };
+
+        epco[p++] = 0x00; epco[p++] = 0x0D; epco[p++] = 4;
+        memcpy(epco + p, d, 4);
+        p += 4;
+    }
+    n = nb_sm_mod_command(cmd, sizeof(cmd), psi, pti, rules, rl, NULL, 0,
+                          epco, p);
+    assert(n > 4);
+    send_sm_settle(r, s, psi, cmd, (size_t)n);
+}
+
+static const uint8_t pc_a[1][4] = { { 10, 46, 0, 9 } };
+static const uint8_t pc_b[1][4] = { { 10, 46, 0, 10 } };
+
+/*
+ * A Command with a new P-CSCF for the IMS session: it is completed, the
+ * address and the generation of the snapshot follow, and a later Command with
+ * another address moves them again; the same list again moves nothing.
+ */
+static void test_mod_command_pcscf_change_published(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    struct mod_ul u;
+    uint32_t gen0, sgen0, host_gen0;
+    uint8_t ims, host;
+    int before;
+
+    rig_init(&r, "208010123456789");
+    ims = rig_both_sessions_up(&r, &s);
+    host = (uint8_t)r.e.ctx.up.host_psi;
+    assert(host != ims && !r.e.ctx.ims_has_pcscf);
+    gen0 = r.e.ctx.ims_pcscf_gen;
+    sgen0 = ue_engine_snapshot(&r.e)->ims_pcscf_gen;
+    host_gen0 = ue_engine_snapshot(&r.e)->host_session_gen;
+    assert(sgen0 == gen0);
+
+    before = r.ul_nas;
+    send_mod_command_epco(&r, &s, ims, 0, NULL, 0, pc_a, 1, false);
+    u = next_sm_ul(&r, &s, before);
+    assert(u.type == SM_MT_MOD_COMPLETE && u.psi == ims);
+    assert(r.e.ctx.ims_has_pcscf);
+    assert(r.e.ctx.ims_pcscf_ipv4[0] == 10 && r.e.ctx.ims_pcscf_ipv4[1] == 46 &&
+           r.e.ctx.ims_pcscf_ipv4[2] == 0 && r.e.ctx.ims_pcscf_ipv4[3] == 9);
+    assert(r.e.ctx.ims_pcscf_gen == gen0 + 1);
+    assert(ue_engine_snapshot(&r.e)->ims_pcscf_gen == gen0 + 1);
+    assert(r.e.ctx.sm_ims.state == UE_SM_ACTIVE);
+
+    /* another address: replaced, one more generation */
+    before = r.ul_nas;
+    send_mod_command_epco(&r, &s, ims, 0, NULL, 0, pc_b, 1, true);
+    u = next_sm_ul(&r, &s, before);
+    assert(u.type == SM_MT_MOD_COMPLETE && u.psi == ims);
+    assert(r.e.ctx.ims_pcscf_ipv4[3] == 10);
+    assert(r.e.ctx.ims_pcscf_gen == gen0 + 2);
+
+    /* the same list again: completed, nothing moves (no re-registration
+     * is asked of the IMS service) */
+    before = r.ul_nas;
+    send_mod_command_epco(&r, &s, ims, 0, NULL, 0, pc_b, 1, false);
+    u = next_sm_ul(&r, &s, before);
+    assert(u.type == SM_MT_MOD_COMPLETE && u.psi == ims);
+    assert(r.e.ctx.ims_pcscf_ipv4[3] == 10);
+    assert(r.e.ctx.ims_pcscf_gen == gen0 + 2);
+    assert(ue_engine_snapshot(&r.e)->ims_pcscf_gen == gen0 + 2);
+    assert(ue_engine_snapshot(&r.e)->host_session_gen == host_gen0);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  a Modification Command's P-CSCF follows to the IMS session, "
+           "the same list moves nothing ok\n");
+}
+
+/*
+ * An ePCO with no P-CSCF container (a DNS one only) does not withdraw the
+ * P-CSCF; a Command with no ePCO either.
+ */
+static void test_mod_command_without_pcscf_keeps_it(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    struct mod_ul u;
+    uint32_t gen0;
+    uint8_t ims;
+    int before;
+
+    rig_init(&r, "208010123456789");
+    ims = rig_both_sessions_up(&r, &s);
+    before = r.ul_nas;
+    send_mod_command_epco(&r, &s, ims, 0, NULL, 0, pc_a, 1, false);
+    (void)next_sm_ul(&r, &s, before);        /* its COMPLETE */
+    gen0 = r.e.ctx.ims_pcscf_gen;
+    assert(r.e.ctx.ims_has_pcscf);
+
+    before = r.ul_nas;
+    send_mod_command_epco(&r, &s, ims, 0, NULL, 0, NULL, 0, true);
+    u = next_sm_ul(&r, &s, before);
+    assert(u.type == SM_MT_MOD_COMPLETE);
+    assert(r.e.ctx.ims_has_pcscf && r.e.ctx.ims_pcscf_ipv4[3] == 9);
+    assert(r.e.ctx.ims_pcscf_gen == gen0);
+
+    before = r.ul_nas;
+    send_mod_command(&r, &s, ims, 0, qv_create2, sizeof(qv_create2), NULL, 0,
+                     false);
+    u = next_sm_ul(&r, &s, before);
+    assert(u.type == SM_MT_MOD_COMPLETE);
+    assert(r.e.ctx.ims_has_pcscf && r.e.ctx.ims_pcscf_ipv4[3] == 9);
+    assert(r.e.ctx.ims_pcscf_gen == gen0);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  an ePCO with no P-CSCF container leaves the P-CSCF ok\n");
+}
+
+/*
+ * A Command that is not accepted changes nothing of the P-CSCF: a rejected
+ * one (every IE discarded, NOTE 4) and one that releases the session with no
+ * COMPLETE.
+ */
+static void test_mod_command_not_accepted_keeps_pcscf(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    struct mod_ul u;
+    uint32_t gen0;
+    uint8_t ims;
+    int before;
+
+    rig_init(&r, "208010123456789");
+    ims = rig_both_sessions_up(&r, &s);
+    before = r.ul_nas;
+    send_mod_command_epco(&r, &s, ims, 0, NULL, 0, pc_a, 1, false);
+    (void)next_sm_ul(&r, &s, before);        /* its COMPLETE */
+    gen0 = r.e.ctx.ims_pcscf_gen;
+
+    /* rejected (a modification of a rule the model does not hold) */
+    before = r.ul_nas;
+    send_mod_command_epco(&r, &s, ims, 0, qv_mod_absent, sizeof(qv_mod_absent),
+                          pc_b, 1, false);
+    u = next_sm_ul(&r, &s, before);
+    assert(u.type == SM_MT_MOD_REJECT && u.psi == ims && u.o10 == 83);
+    assert(r.e.ctx.ims_has_pcscf && r.e.ctx.ims_pcscf_ipv4[3] == 9);
+    assert(r.e.ctx.ims_pcscf_gen == gen0);
+    assert(r.e.ctx.sm_ims.state == UE_SM_ACTIVE);
+
+    /* the default rule deleted: a release request, no COMPLETE */
+    before = r.ul_nas;
+    send_mod_command_epco(&r, &s, ims, 0, qv_delete_default,
+                          sizeof(qv_delete_default), pc_b, 1, false);
+    u = next_sm_ul(&r, &s, before);
+    assert(u.type == SM_MT_REL_REQUEST && u.psi == ims);
+    assert(r.e.ctx.sm_ims.state == UE_SM_RELEASING);
+    assert(r.e.ctx.ims_has_pcscf && r.e.ctx.ims_pcscf_ipv4[3] == 9);
+    assert(r.e.ctx.ims_pcscf_gen == gen0);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  a rejected Command, or one that releases, leaves the P-CSCF ok\n");
+}
+
+/*
+ * A P-CSCF in the Command of the Internet session is not the IMS session's:
+ * the IMS address and generation stay, whether the IMS session has an
+ * address or none, and the host session is completed as ever.
+ */
+static void test_mod_command_pcscf_on_host_session_ignored(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    struct mod_ul u;
+    uint32_t gen0;
+    uint8_t ims, host;
+    int before;
+
+    rig_init(&r, "208010123456789");
+    ims = rig_both_sessions_up(&r, &s);
+    host = (uint8_t)r.e.ctx.up.host_psi;
+    assert(host != ims && !r.e.ctx.ims_has_pcscf);
+    gen0 = r.e.ctx.ims_pcscf_gen;
+
+    before = r.ul_nas;
+    send_mod_command_epco(&r, &s, host, 0, NULL, 0, pc_a, 1, false);
+    u = next_sm_ul(&r, &s, before);
+    assert(u.type == SM_MT_MOD_COMPLETE && u.psi == host);
+    assert(!r.e.ctx.ims_has_pcscf && r.e.ctx.ims_pcscf_ipv4[3] == 0);
+    assert(r.e.ctx.ims_pcscf_gen == gen0);
+
+    before = r.ul_nas;
+    send_mod_command_epco(&r, &s, ims, 0, NULL, 0, pc_b, 1, false);
+    (void)next_sm_ul(&r, &s, before);
+    assert(r.e.ctx.ims_has_pcscf && r.e.ctx.ims_pcscf_ipv4[3] == 10);
+    gen0 = r.e.ctx.ims_pcscf_gen;
+    before = r.ul_nas;
+    send_mod_command_epco(&r, &s, host, 0, NULL, 0, pc_a, 1, false);
+    u = next_sm_ul(&r, &s, before);
+    assert(u.type == SM_MT_MOD_COMPLETE && u.psi == host);
+    assert(r.e.ctx.ims_pcscf_ipv4[3] == 10 && r.e.ctx.ims_pcscf_gen == gen0);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  a P-CSCF in the Internet session's Command is ignored ok\n");
+}
+
+/*
  * §6.3.2.4 a) 5, an old rule that is not the default one holds the
  * precedence of a created rule: no error, the new request is processed, the
  * old rule is deleted, and "after sending the PDU SESSION MODIFICATION
@@ -20743,6 +20971,10 @@ static void run_qos_tests(void)
     test_mod_command_retransmitted_same_pti();
     test_mod_command_release_without_complete();
     test_mod_command_complete_then_release();
+    test_mod_command_pcscf_change_published();
+    test_mod_command_without_pcscf_keeps_it();
+    test_mod_command_not_accepted_keeps_pcscf();
+    test_mod_command_pcscf_on_host_session_ignored();
     test_mod_command_repair_is_sent_after_the_complete();
     test_establishment_accept_builds_model();
     test_establishment_accept_with_flow_descriptions();

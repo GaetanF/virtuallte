@@ -190,6 +190,7 @@ void ue_context_refresh_snapshot(struct ue_context *ctx)
 
     s->host_session_gen = ctx->host_session_gen;
     s->ims_session_gen = ctx->ims_session_gen;
+    s->ims_pcscf_gen = ctx->ims_pcscf_gen;
     s->host_release_cause = ctx->sm.release_cause;
     s->ims_release_cause = ctx->sm_ims.release_cause;
     s->host_release_reason = ctx->host_release_reason;
