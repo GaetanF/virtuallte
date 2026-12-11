@@ -22077,6 +22077,295 @@ static void test_late_accept_keeps_the_session_wanted(void)
 }
 
 
+/*
+ * The host transactions end well before the 5GSM procedures they started
+ * (MBIM CONNECT 55 s, AT +CGACT 60 s; T3580 and T3582 run five times 16 s).
+ * Nothing the host's deadline does reaches the engine: these tests let the
+ * deadline pass by running to it on virtual time, then the procedure to its
+ * normative end.
+ */
+#define HOST_DEADLINE_MS 60500      /* past the longest host deadline (AT 60 s) */
+
+/* The next T3580/T3582 expiry: the same message again, same PSI and PTI. */
+static void expect_retransmission(struct engine_rig *r, struct rig_sec *s,
+                                  uint8_t type, uint8_t psi, uint8_t pti)
+{
+    int before = r->ul_nas;
+    uint64_t due = r->e.ctx.sm.next_step_deadline_ms;
+    uint8_t p2, t2;
+
+    assert(due > rig_now(r));
+    (void)rig_run_until(r, due - rig_now(r) + 100, 100, NULL);
+    assert(next_ul_is_sm(r, s, before, type, &p2, &t2));
+    assert(p2 == psi && t2 == pti);
+}
+
+/* Three retransmissions are out (48 s), then the host's deadline passes. */
+static void run_past_host_deadline(struct engine_rig *r, struct rig_sec *s,
+                                   uint8_t type, uint8_t psi, uint8_t pti,
+                                   uint64_t t0)
+{
+    for (int k = 0; k < 3; k++)
+        expect_retransmission(r, s, type, psi, pti);
+    assert(rig_now(r) - t0 < HOST_DEADLINE_MS);
+    (void)rig_run_until(r, t0 + HOST_DEADLINE_MS - rig_now(r), 100, NULL);
+}
+
+/*
+ * Behaviour 1 and 2, engine side. A host Activate to a silent network: past
+ * the host's deadlines T3580 still retransmits (the fourth request, then the
+ * fifth), nothing but the same Establishment Request leaves, no timer is
+ * shorter, and the abort at the fifth expiry (80 s) records the failure with
+ * the wish still the host's Activate.
+ */
+static void test_host_activate_deadline_nas_runs_to_its_end(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint8_t psi, pti;
+    uint32_t host0, ims0;
+    uint64_t t0;
+    int before, ims_state;
+
+    rig_init(&r, "208010123456789");
+    assert(rig_register(&r, &s));
+    host0 = ue_engine_snapshot(&r.e)->host_session_gen;
+    ims0 = ue_engine_snapshot(&r.e)->ims_session_gen;
+    ims_state = (int)r.e.ctx.sm_ims.state;
+    r.e.ctx.cfg.data.auto_reconnect = false;
+    before = r.ul_nas;
+    t0 = rig_now(&r);
+    assert(host_activate(&r, &s, &psi, &pti) == 1);
+
+    run_past_host_deadline(&r, &s, SM_MT_EST_REQUEST, psi, pti, t0);
+    assert(r.ul_nas == before + 4);                 /* the 4th send is the 3rd retx */
+    assert(r.e.ctx.sm.state == UE_SM_ESTABLISHING && r.e.ctx.sm.pti == pti);
+    assert(r.e.ctx.prof[0].desired_active && r.e.ctx.prof[0].intent_seq == 1);
+    assert(ue_engine_snapshot(&r.e)->host_session_gen == host0);
+
+    expect_retransmission(&r, &s, SM_MT_EST_REQUEST, psi, pti);    /* 5th send */
+    assert(r.ul_nas == before + 5);
+    assert(r.e.ctx.sm.state == UE_SM_ESTABLISHING);
+    {
+        uint64_t due = r.e.ctx.sm.next_step_deadline_ms;
+
+        (void)rig_run_until(&r, due - rig_now(&r) + 100, 100, NULL);
+    }
+    (void)rig_settle(&r);
+    assert(r.e.ctx.sm.state == UE_SM_INACTIVE);
+    assert(r.ul_nas == before + 5);                 /* no sixth request, no release */
+    assert(ue_engine_snapshot(&r.e)->host_release_reason == UE_DROP_EST_FAILED);
+    assert(ue_engine_snapshot(&r.e)->host_session_gen == host0);
+    assert(ue_engine_snapshot(&r.e)->ims_session_gen == ims0);
+    assert((int)r.e.ctx.sm_ims.state == ims_state);
+    assert(r.e.ctx.prof[0].desired_active && r.e.ctx.prof[0].intent_seq == 1);
+    assert(ue_engine_snapshot(&r.e)->host_desired);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+
+    /* The Accept comes after the host's deadline (and the retransmissions
+     * it saw): the session is up, the generation moved once, the wish is
+     * the Activate's, nothing is sent on it, no release. */
+    rig_init(&r, "208010123456789");
+    assert(rig_register(&r, &s));
+    host0 = ue_engine_snapshot(&r.e)->host_session_gen;
+    ims0 = ue_engine_snapshot(&r.e)->ims_session_gen;
+    t0 = rig_now(&r);
+    assert(host_activate(&r, &s, &psi, &pti) == 1);
+    run_past_host_deadline(&r, &s, SM_MT_EST_REQUEST, psi, pti, t0);
+    before = r.ul_nas;
+    accept_request(&r, &s, psi, pti);
+    (void)rig_settle(&r);
+    assert(r.e.ctx.up.has_session && r.e.ctx.sm.state == UE_SM_ACTIVE);
+    assert(ue_engine_snapshot(&r.e)->host_session_gen == host0);   /* it counts ends */
+    assert(ue_engine_snapshot(&r.e)->ims_session_gen == ims0);
+    assert(r.e.ctx.prof[0].desired_active && r.e.ctx.prof[0].intent_seq == 1);
+    assert(ue_engine_snapshot(&r.e)->host_desired);
+    (void)rig_run_until(&r, 60000, 1000, NULL);
+    assert(r.ul_nas == before && r.e.ctx.sm.state == UE_SM_ACTIVE);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  a host Activate past its deadline: T3580 runs to its end, a late "
+           "Accept keeps the session ok\n");
+}
+
+/*
+ * Behaviour 3, engine side. A host Deactivate to a silent network: past the
+ * host's deadlines T3582 still retransmits the same Release Request; the
+ * wish stays inactive. A late Release Command ends the session; or, with
+ * none, the fifth expiry releases it locally and the update (trigger m)
+ * follows; in neither case is the session established again.
+ */
+static void test_host_deactivate_deadline_nas_runs_to_its_end(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint8_t plain[256], psi, pti;
+    uint32_t gen0, att0;
+    uint64_t t0;
+    int before, n;
+
+    /* A late Release Command. */
+    psi = desired_session_up(&r, &s);
+    gen0 = ue_engine_snapshot(&r.e)->host_session_gen;
+    att0 = r.e.ctx.sm.establishment_attempt_id;
+    before = r.ul_nas;
+    t0 = rig_now(&r);
+    assert(ue_engine_set_desired(&r.e, UE_SESS_INTERNET, false, NULL) == 2);
+    (void)rig_settle(&r);
+    assert(next_ul_is_sm(&r, &s, before, SM_MT_REL_REQUEST, &psi, &pti));
+    run_past_host_deadline(&r, &s, SM_MT_REL_REQUEST, psi, pti, t0);
+    assert(r.ul_nas == before + 4);
+    assert(r.e.ctx.sm.state == UE_SM_RELEASING && r.e.ctx.up.has_session);
+    assert(!r.e.ctx.prof[0].desired_active && r.e.ctx.prof[0].intent_seq == 2);
+    assert(ue_engine_snapshot(&r.e)->host_session_gen == gen0);
+
+    answer_release(&r, &s, psi, pti);
+    assert(!r.e.ctx.up.has_session);
+    assert(ue_engine_snapshot(&r.e)->host_session_gen == gen0 + 1);
+    assert(ue_engine_snapshot(&r.e)->host_release_reason == UE_DROP_UE_RELEASE);
+    assert(!ue_engine_snapshot(&r.e)->host_desired);
+    assert_no_establishment(&r, 10 * 60 * 1000);
+    assert(r.e.ctx.sm.establishment_attempt_id == att0);
+    assert(!r.e.ctx.prof[0].desired_active && r.e.ctx.prof[0].intent_seq == 2);
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+
+    /* No Release Command: T3582 runs out. */
+    psi = desired_session_up(&r, &s);
+    gen0 = ue_engine_snapshot(&r.e)->host_session_gen;
+    att0 = r.e.ctx.sm.establishment_attempt_id;
+    before = r.ul_nas;
+    t0 = rig_now(&r);
+    assert(ue_engine_set_desired(&r.e, UE_SESS_INTERNET, false, NULL) == 2);
+    (void)rig_settle(&r);
+    assert(next_ul_is_sm(&r, &s, before, SM_MT_REL_REQUEST, &psi, &pti));
+    run_past_host_deadline(&r, &s, SM_MT_REL_REQUEST, psi, pti, t0);
+    expect_retransmission(&r, &s, SM_MT_REL_REQUEST, psi, pti);   /* 5th send */
+    assert(r.ul_nas == before + 5);
+    assert(r.e.ctx.sm.state == UE_SM_RELEASING && r.e.ctx.up.has_session);
+    before = r.ul_nas;
+    {
+        uint64_t due = r.e.ctx.sm.next_step_deadline_ms;
+
+        (void)rig_run_until(&r, due - rig_now(&r) + 100, 100, sm_inactive);
+    }
+    assert(r.e.ctx.sm.state == UE_SM_INACTIVE && !r.e.ctx.up.has_session);
+    assert(ue_engine_snapshot(&r.e)->host_session_gen == gen0 + 1);
+    assert(ue_engine_snapshot(&r.e)->host_release_reason == UE_DROP_LOCAL_T3582);
+    /* The update is what follows, never a request. */
+    assert(rig_wait_ul(&r, before, 3000));
+    n = rig_unprotect_ul(&r, &s, plain, sizeof(plain));
+    assert(n > 0 && ul_is(plain, n, 0x41));
+    assert(!r.e.ctx.prof[0].desired_active && r.e.ctx.prof[0].intent_seq == 2);
+    assert(!ue_engine_snapshot(&r.e)->host_desired);
+    (void)rig_run_until(&r, 10 * 60 * 1000, 1000, NULL);
+    assert(r.e.ctx.sm.establishment_attempt_id == att0);
+    assert(r.e.ctx.sm.state == UE_SM_INACTIVE && !r.e.ctx.sm.connect_requested);
+    assert(!r.e.ctx.prof[0].desired_active && r.e.ctx.prof[0].intent_seq == 2);
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  a host Deactivate past its deadline: T3582 runs to its end, "
+           "never re-established ok\n");
+}
+
+/*
+ * Behaviour 4. The host gave up on its Activate, then changed its mind: the
+ * Deactivate is the command that writes the wish, and the Accept that comes
+ * late for the first attempt meets it: the UE asks for the release. The
+ * Accept never writes the wish.
+ */
+static void test_late_result_of_a_stale_intent(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint8_t psi, pti, rp, rt;
+    uint64_t t0;
+    int before;
+
+    rig_init(&r, "208010123456789");
+    assert(rig_register(&r, &s));
+    t0 = rig_now(&r);
+    assert(host_activate(&r, &s, &psi, &pti) == 1);
+    run_past_host_deadline(&r, &s, SM_MT_EST_REQUEST, psi, pti, t0);
+    assert(ue_engine_set_desired(&r.e, UE_SESS_INTERNET, false, NULL) == 2);
+    assert(!r.e.ctx.prof[0].desired_active);
+    before = r.ul_nas;
+    {
+        uint8_t acc[64];
+        int an = build_pdu_accept(acc, sizeof(acc), psi, pti);
+
+        assert(an > 0);
+        send_sm_settle(&r, &s, psi, acc, (size_t)an);
+    }
+    assert(next_ul_is_sm(&r, &s, before, SM_MT_REL_REQUEST, &rp, &rt));
+    assert(rp == psi);
+    assert(!r.e.ctx.prof[0].desired_active && r.e.ctx.prof[0].intent_seq == 2);
+    assert(!ue_engine_snapshot(&r.e)->host_desired);
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  a late Accept of a stale intent never writes the wish, the "
+           "release follows ok\n");
+}
+
+/*
+ * Behaviour 5. A host Activate carrying another DNN while the session is up,
+ * being established or being released is refused as the host interface
+ * refuses a second context (MBIM_STATUS_MAX_ACTIVATED_CONTEXTS,
+ * mbim10-errata1.txt:6043; AT: +CME ERROR 3): the wish, the command count,
+ * the profile and the session stay as they were, nothing leaves. The same
+ * DNN (any case) is no refusal.
+ */
+static void test_host_activate_other_dnn_is_refused(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint8_t psi, pti;
+    uint32_t gen0;
+    int before;
+
+    /* In flight. */
+    rig_init(&r, "208010123456789");
+    assert(rig_register(&r, &s));
+    assert(host_activate(&r, &s, &psi, &pti) == 1);
+    before = r.ul_nas;
+    assert(ue_engine_set_desired(&r.e, UE_SESS_INTERNET, true, "other") == 0);
+    assert(strcmp(r.e.ctx.prof[0].dnn, "internet") == 0);
+    assert(strcmp(r.e.ctx.sm.active_dnn, "internet") == 0 || r.e.ctx.sm.active_dnn[0] == 0);
+    assert(r.e.ctx.prof[0].desired_active && r.e.ctx.prof[0].intent_seq == 1);
+    assert(r.e.ctx.sm.state == UE_SM_ESTABLISHING);
+    (void)rig_settle(&r);
+    assert(r.ul_nas == before);
+    assert(ue_engine_set_desired(&r.e, UE_SESS_INTERNET, true, "INTERNET") == 2);
+    accept_request(&r, &s, psi, pti);
+
+    /* Up. */
+    gen0 = ue_engine_snapshot(&r.e)->host_session_gen;
+    before = r.ul_nas;
+    assert(ue_engine_set_desired(&r.e, UE_SESS_INTERNET, true, "other") == 0);
+    assert(strcmp(r.e.ctx.prof[0].dnn, "internet") == 0);
+    assert(r.e.ctx.prof[0].desired_active && r.e.ctx.prof[0].intent_seq == 2);
+    assert(r.e.ctx.sm.state == UE_SM_ACTIVE && r.e.ctx.up.has_session);
+    (void)rig_settle(&r);
+    assert(r.ul_nas == before);
+    assert(ue_engine_snapshot(&r.e)->host_session_gen == gen0);
+
+    /* Being released. */
+    assert(ue_engine_set_desired(&r.e, UE_SESS_INTERNET, false, NULL) == 3);
+    (void)rig_settle(&r);
+    assert(next_ul_is_sm(&r, &s, before, SM_MT_REL_REQUEST, &psi, &pti));
+    assert(r.e.ctx.sm.state == UE_SM_RELEASING);
+    assert(ue_engine_set_desired(&r.e, UE_SESS_INTERNET, true, "other") == 0);
+    assert(strcmp(r.e.ctx.prof[0].dnn, "internet") == 0);
+    assert(!r.e.ctx.prof[0].desired_active && r.e.ctx.prof[0].intent_seq == 3);
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  a host Activate with another DNN on a live or in-flight session "
+           "is refused, nothing changes ok\n");
+}
+
 static void run_early_tests(void)
 {
     test_broadcast_not_dedicated();
@@ -22498,6 +22787,10 @@ static void run_desired_tests(void)
     test_host_wish_and_ims_wish_are_apart();
     test_profile_change_lifts_only_the_implementation_backoff();
     test_late_accept_keeps_the_session_wanted();
+    test_host_activate_deadline_nas_runs_to_its_end();
+    test_host_deactivate_deadline_nas_runs_to_its_end();
+    test_late_result_of_a_stale_intent();
+    test_host_activate_other_dnn_is_refused();
 }
 
 int main(void)

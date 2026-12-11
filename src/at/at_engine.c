@@ -1605,7 +1605,8 @@ static void complete_deferred(struct at_engine *at)
         } else if (v.data_attempt != at->attempt && v.data_state == AT_DATA_INACTIVE) {
             r = cme(at, 148);       /* the attempt ended without a session */
         } else if (at->now >= at->deadline) {
-            at->ops->request_disconnect(at->user);
+            /* The deadline ends this command, nothing more: it is no
+             * +CGACT=0, and the establishment runs to its own end. */
             r = cme(at, 148);
         }
         break;

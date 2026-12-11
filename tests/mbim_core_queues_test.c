@@ -753,12 +753,44 @@ static void assert_connect_done(uint32_t tid, uint32_t status,
     drain_responses();
 }
 
+struct host_wish_mark { bool desired; uint32_t intent_seq; };
+
+/* The host's wish, written as a host command writes it (engine thread's
+ * lock held, as the bridge's command executor does). */
+static void host_wish(bool active)
+{
+    pthread_mutex_lock(&g_default_bridge->engine_lock);
+    assert(ue_engine_set_desired(&g_default_bridge->engine, UE_SESS_INTERNET,
+                                 active, active ? "internet" : NULL) != 0);
+    pthread_mutex_unlock(&g_default_bridge->engine_lock);
+}
+
+static void host_wish_snapshot(struct host_wish_mark *m)
+{
+    pthread_mutex_lock(&g_default_bridge->engine_lock);
+    m->desired = g_default_bridge->engine.ctx.prof[0].desired_active;
+    m->intent_seq = g_default_bridge->engine.ctx.prof[0].intent_seq;
+    pthread_mutex_unlock(&g_default_bridge->engine_lock);
+}
+
+/* Neither the wish nor the command count moved since the snapshot. */
+static void host_wish_assert_unchanged(const struct host_wish_mark *m,
+                                       bool desired)
+{
+    struct host_wish_mark now;
+
+    host_wish_snapshot(&now);
+    assert(now.desired == desired && m->desired == desired);
+    assert(now.intent_seq == m->intent_seq);
+}
+
 /* Deferred CONNECT: answered on the real data PDU outcome, not on request.
  * g_modem_state is driven directly (core_complete_deferred_connect reads it
  * after state_bridge_poll in the real tick). */
 static void test_deferred_connect(void)
 {
     struct modem_state saved = g_modem_state;
+    struct host_wish_mark wish;
 
     drain_responses();
 
@@ -781,6 +813,41 @@ static void test_deferred_connect(void)
     assert(!g_core_ctx.connect_pending && !g_modem_state.connect_session_bound);
     assert_connect_done(61, MBIM_STATUS_FAILURE, 2,
                         MBIM_ACTIVATION_STATE_ACTIVATING);
+
+    /* The host's deadline is not a command: the Activate that timed out
+     * keeps the wish active (no Deactivate is written), the NAS procedure
+     * is not asked to stop, and the transaction, once answered, stays
+     * closed when the session comes up late. */
+    host_wish(true);
+    host_wish_snapshot(&wish);
+    g_modem_state.data_state = MODEM_DATA_ACTIVATING;
+    g_modem_state.connect_session_bound = true;
+    arm_deferred_connect(64, 2, true, test_now_ms() - 1);
+    core_complete_deferred_connect();
+    assert(!g_core_ctx.connect_pending);
+    assert_connect_done(64, MBIM_STATUS_FAILURE, 2,
+                        MBIM_ACTIVATION_STATE_ACTIVATING);
+    host_wish_assert_unchanged(&wish, true);
+    g_modem_state.data_state = MODEM_DATA_ACTIVE;       /* the late Accept */
+    core_complete_deferred_connect();
+    assert(!g_core_ctx.connect_pending && mbim_resp_queue_empty());
+    host_wish_assert_unchanged(&wish, true);
+
+    /* The same for a Deactivate that times out: the wish stays inactive,
+     * no Activate is written, and the late release answers nothing. */
+    host_wish(false);
+    host_wish_snapshot(&wish);
+    g_modem_state.data_state = MODEM_DATA_DEACTIVATING;
+    arm_deferred_connect(65, 2, false, test_now_ms() - 1);
+    core_complete_deferred_connect();
+    assert(!g_core_ctx.connect_pending);
+    assert_connect_done(65, MBIM_STATUS_FAILURE, 2,
+                        MBIM_ACTIVATION_STATE_DEACTIVATING);
+    host_wish_assert_unchanged(&wish, false);
+    g_modem_state.data_state = MODEM_DATA_INACTIVE;     /* the late release */
+    core_complete_deferred_connect();
+    assert(!g_core_ctx.connect_pending && mbim_resp_queue_empty());
+    host_wish_assert_unchanged(&wish, false);
 
     /* Deactivation completes once INACTIVE. */
     g_modem_state.data_state = MODEM_DATA_DEACTIVATING;

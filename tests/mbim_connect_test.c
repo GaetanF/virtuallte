@@ -122,6 +122,20 @@ static void test_decide(void)
     assert(d.status == MBIM_STATUS_MAX_ACTIVATED_CONTEXTS);
     r.session_id = 0;
 
+    /* The same while the session is being established or released: the
+     * second context is refused, not relabelled (mbim10-errata1.txt:6043). */
+    r.access_string[0] = '\0';
+    strcpy(r.access_string, "other");
+    base_state(&st, MODEM_DATA_ACTIVATING);
+    mbim_connect_decide(&st, &r, true, false, &d);
+    assert(d.action == MBIM_CONNECT_ACT_REPLY &&
+           d.status == MBIM_STATUS_MAX_ACTIVATED_CONTEXTS);
+    base_state(&st, MODEM_DATA_DEACTIVATING);
+    mbim_connect_decide(&st, &r, true, false, &d);
+    assert(d.action == MBIM_CONNECT_ACT_REPLY &&
+           d.status == MBIM_STATUS_MAX_ACTIVATED_CONTEXTS);
+    r.access_string[0] = '\0';
+
     /* The IMS DNN is internal. */
     base_state(&st, MODEM_DATA_INACTIVE);
     strcpy(r.access_string, "ims");

@@ -289,24 +289,30 @@ static void mbim_resp_enqueue(const uint8_t *data, uint32_t len, const char *sou
 static void mbim_mark_notification_needed(const char *reason);
 
 /* Answer a deferred CONNECT once the data PDU reached the requested state,
- * was rejected, or the deadline passed (the intent is then withdrawn so the
- * session does not come up after a reported failure). */
+ * was rejected, or the deadline passed. The deadline ends the host's
+ * transaction only: it is not a command, so it writes no wish and stops no
+ * 5GSM procedure (T3580 and T3582 run on to their own end, far past it); a
+ * session that comes up late is reported through the session state, not on
+ * the closed transaction. A reject still withdraws the host's intent. */
 static void core_complete_deferred_connect(void)
 {
     uint32_t status, act_state, nw_error;
     uint8_t resp[48 + MBIM_CONNECT_INFO_LEN];
-    bool expired;
+    bool expired, rejected;
     uint32_t len;
 
     if (!g_core_ctx.connect_pending)
         return;
     expired = core_now_ms() >= g_core_ctx.connect_deadline_ms;
+    rejected = g_modem_state.data_rejected &&
+               g_modem_state.data_attempt != g_core_ctx.connect_start_attempt;
     if (!mbim_connect_poll(&g_modem_state, g_core_ctx.connect_activate,
                            g_core_ctx.connect_start_attempt, expired,
                            &status, &act_state, &nw_error))
         return;
     if (status != MBIM_STATUS_SUCCESS && g_core_ctx.connect_activate) {
-        (void)state_bridge_request_disconnect();
+        if (rejected)
+            (void)state_bridge_request_disconnect();
         g_modem_state.connect_session_bound = false;
     }
     len = mbim_connect_build_done(resp, sizeof(resp), g_core_ctx.connect_header,

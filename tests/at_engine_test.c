@@ -334,6 +334,7 @@ static void test_network(void)
 
 static void test_pdp(void)
 {
+    int cc;
     new_session();
     expect("AT+CMEE=1", "\r\nOK\r\n");
     expect("AT+CGDCONT?", "\r\n+CGDCONT: 1,\"IPV4V6\",\"internet\",\"\",0,0\r\n\r\nOK\r\n");
@@ -358,6 +359,19 @@ static void test_pdp(void)
     expect("AT+CGACT=1,1", "\r\n+CME ERROR: 3\r\n");
     m.connect_rc = 0;
 
+    /* Another context (another APN) while the session is up: refused as a
+     * second PDN, and the live one is neither asked for again nor stopped. */
+    {
+        int c0 = m.connect_calls, d0 = m.disconnect_calls;
+
+        m.connect_rc = -EBUSY;
+        expect("AT+CGACT=1,1", "\r\n+CME ERROR: 3\r\n");
+        assert(!strcmp(m.connect_apn, "internet") && m.connect_calls == c0 + 1);
+        assert(m.disconnect_calls == d0);
+        m.connect_rc = 0;
+        expect("AT+CGACT?", "\r\n+CGACT: 1,0\r\n+CGACT: 2,1\r\n\r\nOK\r\n");
+    }
+
     /* Deactivation; commands typed meanwhile wait. */
     expect("AT+CGACT=0,2;+CGMI", "");
     at_engine_input(at, "AT\r", 3);
@@ -381,7 +395,27 @@ static void test_pdp(void)
     tick(6100);
     assert(at_engine_tick(at, clock_ms) == UINT64_MAX);
     assert(!strcmp(drain(), "\r\n+CME ERROR: 148\r\n"));
+    /* The host's deadline is not a command: no Deactivate follows it, and
+     * the activation is not asked again. The session that comes up late
+     * answers nothing on the closed command. */
+    cc = m.connect_calls;
+    assert(m.disconnect_calls == 1);
+    m.v.data_state = AT_DATA_ACTIVE;
+    strcpy(m.v.data_apn, "internet");
+    tick(5);
+    assert(!strcmp(drain(), "") && at_engine_tick(at, clock_ms) == UINT64_MAX);
+    assert(m.disconnect_calls == 1 && m.connect_calls == cc);
+    /* A Deactivate that times out: its error, and nothing more is written
+     * (no Activate); the release that ends later answers nothing. */
+    expect("AT+CGACT=0,1", "");
     assert(m.disconnect_calls == 2);
+    tick(6100);
+    assert(!strcmp(drain(), "\r\n+CME ERROR: 148\r\n"));
+    assert(m.disconnect_calls == 2 && m.connect_calls == cc);
+    m.v.data_state = AT_DATA_INACTIVE;
+    tick(5);
+    assert(!strcmp(drain(), "") && at_engine_tick(at, clock_ms) == UINT64_MAX);
+    assert(m.disconnect_calls == 2 && m.connect_calls == cc);
     /* No PPP / circuit data on this port. */
     expect("ATD*99#", "\r\nNO CARRIER\r\n");
 }
