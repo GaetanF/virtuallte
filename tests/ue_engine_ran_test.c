@@ -8571,6 +8571,197 @@ static void test_release_before_update_answer_counts_attempt(void)
 }
 
 /*
+ * The chain of TS 24.501 §6.4.3.5 a, §5.5.1.3.7 c and §5.5.1.3.7 in the
+ * abnormal cases, end to end against a core that answers nothing. The host
+ * deactivates: the PDU SESSION RELEASE REQUEST leaves at 0 s and again on
+ * each of the four expiries of T3582 (16 s), five in all. At the fifth
+ * expiry (80 s) the session is released locally and a Registration Request
+ * for mobility and periodic registration update (trigger m, §5.5.1.3.2)
+ * leaves, its PDU session status IE (IEI 0x50) naming no PSI. Its T3510
+ * (15 s) expires: the N1 NAS signalling connection is released locally and
+ * the attempt is counted. The update was not triggered by case c, g, n or v
+ * of §5.5.1.3.2 and the TAI is in the list, so the 5GS update status stays
+ * 5U1 and the state 5GMM-REGISTERED.NORMAL-SERVICE (24501.txt:9189), which
+ * the host does not see as a search; T3511 (10 s) holds the next attempt.
+ * Attempts 2, 3 and 4 fail the same way, at 120, 145 and 170 s. The fifth
+ * failure, at 80 + 4 x (15 + 10) + 15 = 195 s, makes the counter 5: T3502
+ * (720 s, §5.3.8) starts, the status becomes 5U2 NOT UPDATED and the state
+ * 5GMM-REGISTERED.ATTEMPTING-REGISTRATION-UPDATE (24501.txt:9197-9199).
+ * Nothing leaves while T3502 runs. The engine is woken at deadlines only:
+ * the whole run costs at most 15 deadline ticks.
+ */
+static void chain_assert_silent_for(struct engine_rig *r, uint64_t ms)
+{
+    int setups = r->setup_requests, regs = r->reg_requests, ul = r->ul_nas;
+
+    (void)rig_run_until(r, ms, 100, NULL);
+    assert(r->setup_requests == setups);
+    assert(r->reg_requests == regs);
+    assert(r->ul_nas == ul);
+}
+
+static void sib1_send(struct engine_rig *r, uint32_t tac);
+
+static void test_chain_t3582_to_t3502(void)
+{
+    /* Registration Accept with the 5G-GUTI of the rig and a TAI list
+     * (§9.11.3.9: type 00, one element, PLMN 208/01, TAC 3), the cell's
+     * SIB1 carrying that TAC: the serving TAI is in the list. */
+    static const uint8_t accept[] = {
+        0x7e, 0x00, 0x42, 0x01, 0x01, 0x77, 0x00, 0x0b, 0xf2, 0x02, 0xf8,
+        0x10, 0x01, 0x00, 0x40, 0x00, 0x00, 0x00, 0x01,
+        0x54, 0x07, 0x00, 0x02, 0xf8, 0x10, 0x00, 0x00, 0x03
+    };
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint8_t plain[256], psi, pti, p2, t2, host_psi;
+    uint32_t gen0;
+    uint64_t sent_at, left, d5, e5, sti;
+    int before, n, status, regs, setups;
+
+    rig_init(&r, "208010123456789");
+    r.answer_setup = true;
+    assert(rig_register_accept(&r, &s, UE_NIA2, UE_NEA2, accept,
+                               sizeof(accept)));
+    sib1_send(&r, 3);
+    assert(r.e.ctx.tai_list_valid);
+    host_psi = rig_host_session_establish(&r, &s);
+    gen0 = ue_engine_snapshot(&r.e)->host_session_gen;
+    r.core_silent = true;            /* from here the core answers nothing */
+    r.e.ctx.cfg.data.auto_reconnect = false;
+    assert(r.e.ctx.mm.update_status == UE_5U1_UPDATED);
+    r.deadline_ticks = 0;
+
+    /* 0 s: the Release Request. */
+    before = r.ul_nas;
+    assert(ue_engine_set_desired(&r.e, UE_SESS_INTERNET, false, NULL) != 0);
+    rig_tick(&r);
+    sent_at = r.last_tick_ms;
+    assert(rig_wait_ul(&r, before, 3000));
+    n = rig_unprotect_ul(&r, &s, plain, sizeof(plain));
+    assert(n > 0 && ul_sm_type(plain, n, &psi, &pti) == SM_MT_REL_REQUEST);
+    assert(psi == host_psi);
+    assert(r.e.ctx.sm.next_step_deadline_ms == sent_at + 16000);
+
+    /* 16, 32, 48 and 64 s: the same request again, one per expiry. */
+    for (rel_retx_target = 1; rel_retx_target <= 4; rel_retx_target++) {
+        left = r.e.ctx.sm.next_step_deadline_ms - rig_now(&r);
+        (void)rig_run_until(&r, left - 1000, 100, sm_inactive);
+        assert(r.e.ctx.sm.state == UE_SM_RELEASING && r.e.ctx.up.has_session);
+        assert(r.e.ctx.sm.rel_retx_count == rel_retx_target - 1);
+        before = r.ul_nas;
+        assert(rig_run_until(&r, 1200, 100, rel_retx_reached));
+        assert(rig_wait_ul(&r, before, 3000));
+        n = rig_unprotect_ul(&r, &s, plain, sizeof(plain));
+        assert(n > 0 && ul_sm_type(plain, n, &p2, &t2) == SM_MT_REL_REQUEST);
+        assert(p2 == psi && t2 == pti);
+        assert(r.e.ctx.mm.update_status == UE_5U1_UPDATED);
+    }
+
+    /* 80 s: local release, unbound, one generation on, and the update. */
+    d5 = r.e.ctx.sm.next_step_deadline_ms;
+    /* 5 x 16 s, each expiry seen by a tick of at most 100 ms late. */
+    assert(d5 >= sent_at + 80000 && d5 <= sent_at + 80000 + 500);
+    left = d5 - rig_now(&r);
+    (void)rig_run_until(&r, left - 1000, 100, sm_inactive);
+    assert(r.e.ctx.sm.state == UE_SM_RELEASING && r.e.ctx.up.has_session);
+    assert(ue_engine_snapshot(&r.e)->host_session_gen == gen0);
+    before = r.ul_nas;
+    assert(rig_run_until(&r, 1200, 100, sm_inactive));
+    assert(!r.e.ctx.up.has_session);
+    assert(ue_engine_snapshot(&r.e)->host_session_gen == gen0 + 1);
+    assert(ue_engine_snapshot(&r.e)->host_release_reason == UE_DROP_LOCAL_T3582);
+    assert(rig_wait_ul(&r, before, 3000));
+    n = rig_unprotect_ul(&r, &s, plain, sizeof(plain));
+    assert(n > 0 && ul_is(plain, n, 0x41));
+    assert((plain[3] & 7) == 2);                 /* mobility update */
+    status = reg_request_pdu_status(plain, (size_t)n);
+    assert(status == 0);                         /* IE 0x50, no PSI active */
+    assert(r.ul_nas == before + 1);              /* no sixth release request */
+    assert(r.e.ctx.mm.attempt_counter == 0);
+    assert(ue_nas_timer_running(&r.e.ctx.mm.timers.t3510));
+    e5 = r.e.ctx.mm.timers.t3510.expires_ms;
+    assert(e5 >= d5 + 15000 && e5 <= d5 + 15000 + 200);   /* 95 s */
+    sti = r.e.ctx.ran.sti;
+
+    /* Attempts 1 to 4 fail, T3511 holds each next one for 10 s. */
+    for (unsigned k = 1; k <= 4; k++) {
+        uint64_t t3511_at;
+
+        left = r.e.ctx.mm.timers.t3510.expires_ms - rig_now(&r);
+        (void)rig_run_until(&r, left + 100, 100, NULL);
+        printf("  attempt %u failed: mm=%d substate=%d us=%d counter=%u "
+               "rrc=%d t3511=%d t3502=%d\n", k, (int)r.e.ctx.mm.state,
+               (int)r.e.ctx.mm.substate, (int)r.e.ctx.mm.update_status,
+               (unsigned)r.e.ctx.mm.attempt_counter,
+               (int)r.e.ctx.rrc_state,
+               (int)ue_nas_timer_running(&r.e.ctx.mm.timers.t3511),
+               (int)ue_nas_timer_running(&r.e.ctx.mm.timers.t3502));
+        assert(r.e.ctx.mm.attempt_counter == k);
+        assert(!ue_nas_timer_running(&r.e.ctx.mm.timers.t3510));
+        assert(r.e.ctx.rrc_state == UE_RRC_IDLE);
+        assert(r.e.ctx.mm.procedure == UE_MM_PROC_IDLE);
+        assert(r.e.ctx.mm.state == UE_MM_REGISTERED_HOME);
+        assert(r.e.ctx.mm.substate == UE_MM_SUB_NORMAL_SERVICE);
+        assert(r.e.ctx.mm.update_status == UE_5U1_UPDATED);
+        assert(ue_nas_timer_running(&r.e.ctx.mm.timers.t3511));
+        assert(!ue_nas_timer_running(&r.e.ctx.mm.timers.t3502));
+        t3511_at = r.e.ctx.mm.timers.t3511.expires_ms;
+        assert(t3511_at >= e5 + 10000 && t3511_at <= e5 + 10000 + 300);
+        chain_assert_silent_for(&r, 9000);
+        assert(ue_engine_next_deadline(&r.e) <= t3511_at);
+
+        regs = r.reg_requests;
+        setups = r.setup_requests;
+        t3511_next_attempt(&r);          /* T3511 expires: a new connection */
+        assert(r.reg_requests == regs + 1 && r.setup_requests == setups + 1);
+        assert(ue_nas_timer_running(&r.e.ctx.mm.timers.t3510));
+        assert(r.e.ctx.mm.substate == UE_MM_SUB_NORMAL_SERVICE);
+        assert(r.e.ctx.mm.attempt_counter == k);
+        assert(r.e.ctx.ran.sti != sti);  /* a new link identity */
+        sti = r.e.ctx.ran.sti;
+        e5 = r.e.ctx.mm.timers.t3510.expires_ms;
+    }
+
+    /* The fifth failure (195 s): T3502, 5U2, attempting update. */
+    left = r.e.ctx.mm.timers.t3510.expires_ms - rig_now(&r);
+    (void)rig_run_until(&r, left + 100, 100, NULL);
+    printf("  attempt 5 failed: mm=%d substate=%d us=%d counter=%u rrc=%d "
+           "t3511=%d t3502=%d deadline_ticks=%llu\n", (int)r.e.ctx.mm.state,
+           (int)r.e.ctx.mm.substate, (int)r.e.ctx.mm.update_status,
+           (unsigned)r.e.ctx.mm.attempt_counter, (int)r.e.ctx.rrc_state,
+           (int)ue_nas_timer_running(&r.e.ctx.mm.timers.t3511),
+           (int)ue_nas_timer_running(&r.e.ctx.mm.timers.t3502),
+           (unsigned long long)r.deadline_ticks);
+    assert(r.e.ctx.mm.attempt_counter == 5);
+    assert(r.e.ctx.mm.state == UE_MM_REGISTERED_HOME);
+    assert(r.e.ctx.mm.substate == UE_MM_SUB_ATTEMPTING_REGISTRATION_UPDATE);
+    assert(r.e.ctx.mm.update_status == UE_5U2_NOT_UPDATED);
+    assert(r.e.ctx.rrc_state == UE_RRC_IDLE);
+    assert(!ue_nas_timer_running(&r.e.ctx.mm.timers.t3510));
+    assert(!ue_nas_timer_running(&r.e.ctx.mm.timers.t3511));
+    assert(ue_nas_timer_running(&r.e.ctx.mm.timers.t3502));
+    {
+        uint64_t t3502_at = r.e.ctx.mm.timers.t3502.expires_ms;
+
+        assert(t3502_at >= e5 + 720000 && t3502_at <= e5 + 720000 + 300);
+        /* Nothing leaves until T3502 expires. */
+        left = t3502_at - rig_now(&r);
+        chain_assert_silent_for(&r, left - 2000);
+        assert(ue_nas_timer_running(&r.e.ctx.mm.timers.t3502));
+        assert(ue_engine_next_deadline(&r.e) <= t3502_at);
+    }
+    assert(r.reg_requests == 5);     /* the four retries and none more */
+    printf("  chain: deadline_ticks=%llu\n",
+           (unsigned long long)r.deadline_ticks);
+    assert(r.deadline_ticks <= 15);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  T3582 to T3502 chain ok\n");
+}
+
+/*
  * A REGISTRATION ACCEPT that answers no Registration Request out is "a
  * message not compatible with the protocol state" (TS 24.501 §7.4,
  * 24501.txt:14296): "the UE shall return a status message (5GMM STATUS
@@ -23015,6 +23206,7 @@ static void run_early_tests(void)
     test_ue_dereg_radio_cycle_then_attach();
     test_release_before_initial_answer_counts_attempt();
     test_release_before_update_answer_counts_attempt();
+    test_chain_t3582_to_t3502();
     test_duplicate_update_accept_acknowledged_again();
     test_duplicate_initial_accept_acknowledged_again();
     test_stray_accept_other_guti_status98();
@@ -23226,6 +23418,11 @@ int main(void)
     const char *from = getenv("RAN_TEST_FROM");
 
     printf("ue_engine_ran_test\n");
+    if (getenv("RAN_TEST_ONLY_CHAIN")) {      /* the chain test alone */
+        test_chain_t3582_to_t3502();
+        printf("ue_engine_ran_test: chain passed\n");
+        return 0;
+    }
     if (!from || (strcmp(from, "qos") != 0 && strcmp(from, "desired") != 0))
         run_early_tests();
     if (!from || strcmp(from, "desired") != 0)
