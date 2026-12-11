@@ -10,17 +10,29 @@
 /* Bound for waiting on a network RELEASE COMMAND after a RELEASE REQUEST. */
 #define UE_SM_RELEASE_WAIT_MS 16000u
 
+/* PTI values (0 and 255 are reserved): the host's context takes 1..127 and
+ * the IMS one 128..254, so the two never run a procedure under the same
+ * value. */
+#define UE_SM_PTI_HOST_LO 1
+#define UE_SM_PTI_HOST_HI 127
+#define UE_SM_PTI_IMS_LO  128
+#define UE_SM_PTI_IMS_HI  254
+
 /*
- * Allocate a Procedure Transaction Identity (1..254; 0 and 255 are reserved).
- * Single-session modem: a monotonically advancing cursor is sufficient to
- * give each procedure a distinct PTI.
+ * Allocate a Procedure Transaction Identity. A monotonically advancing
+ * cursor gives each procedure a value that is not reused at once. The PTI
+ * is kept for the whole procedure, retransmissions included, and released
+ * when it ends (accept, reject, abort).
  */
 static uint8_t sm_alloc_pti(struct ue_sm_ctx *sm)
 {
-    if (sm->next_pti < 1 || sm->next_pti > 254)
-        sm->next_pti = 1;
+    unsigned lo = sm->kind == UE_SESS_IMS ? UE_SM_PTI_IMS_LO : UE_SM_PTI_HOST_LO;
+    unsigned hi = sm->kind == UE_SESS_IMS ? UE_SM_PTI_IMS_HI : UE_SM_PTI_HOST_HI;
+
+    if (sm->next_pti < lo || sm->next_pti > hi)
+        sm->next_pti = (uint8_t)lo;
     sm->pti = sm->next_pti;
-    sm->next_pti = (uint8_t)((sm->next_pti % 254) + 1);
+    sm->next_pti = (uint8_t)(sm->next_pti >= hi ? lo : sm->next_pti + 1);
     return sm->pti;
 }
 
@@ -51,9 +63,6 @@ static void sm_handle_establish_reject_by_procedure(struct ue_sm_ctx *sm,
 {
     sm->last_reject_class = sm_reject_class_from_cause(reject_cause);
     sm->last_reject_cause_code = reject_cause;
-
-    /* Free PTI on reject (UERANSIM: freeProcedureTransactionId) */
-    sm->pti = 0;
 
     if (sm->procedure != UE_SM_PROC_ESTABLISH_PDU ||
         sm->proc_step != UE_SM_STEP_WAIT_ESTABLISH_RESPONSE) {
@@ -89,7 +98,7 @@ static int sm_build_release_request(const struct ue_sm_ctx *sm,
     if (!sm || !req)
         return -1;
     req->attempt_id = sm->establishment_attempt_id;
-    req->pdu_session_id = sm->session_id;
+    req->pdu_session_id = sm->psi;
     req->pti = sm->pti;
     return 0;
 }
@@ -130,8 +139,8 @@ static int sm_build_establish_request(const struct ue_sm_ctx *sm,
     if (!sm || !req)
         return -1;
     req->attempt_id = sm->establishment_attempt_id;
-    req->pdu_session_id = sm->session_id ? sm->session_id : 1;
-    req->pti = sm->pti ? sm->pti : 1;
+    req->pdu_session_id = sm->psi;
+    req->pti = sm->pti;
     /*
      * Establishment always uses INITIAL_REQUEST (UERANSIM sendEstablishmentRequest).
      * EXISTING_PDU_SESSION is for handover/existing-session transport, which is
@@ -143,7 +152,7 @@ static int sm_build_establish_request(const struct ue_sm_ctx *sm,
     strncpy(req->pdu_type, sm->pdu_type, sizeof(req->pdu_type) - 1);
     req->pdu_type[sizeof(req->pdu_type) - 1] = '\0';
     req->s_nssai_sst = sm->s_nssai_sst;
-    req->has_existing_session = sm->session_id != 0;
+    req->has_existing_session = false;
     return 0;
 }
 
@@ -166,15 +175,13 @@ static void sm_handle_establish_submit_result(struct ue_sm_ctx *sm,
     sm->request_unsent = !result->submitted &&
                          result->reject_cause == UE_SM_PDU_REJECT_NONE;
     if (result->submitted || sm->request_unsent) {
-        sm->session_id = result->selected_psi;
+        sm->psi = (uint8_t)result->selected_psi;
         sm->ip.ipv4_addr[0] = result->assigned_ipv4[0];
         sm->ip.ipv4_addr[1] = result->assigned_ipv4[1];
         sm->ip.ipv4_addr[2] = result->assigned_ipv4[2];
         sm->ip.ipv4_addr[3] = result->assigned_ipv4[3];
         sm->ip.mtu = result->assigned_mtu ? result->assigned_mtu : sm->ip.mtu;
         sm->last_reject_cause_code = UE_SM_PDU_REJECT_NONE;
-        /* Free PTI on accept (UERANSIM: freeProcedureTransactionId) */
-        sm->pti = 0;
         return;
     }
 
@@ -213,7 +220,8 @@ static void sm_enter_inactive(struct ue_sm_ctx *sm,
         sm->disconnect_requested = false;
     sm->next_step_deadline_ms = 0;
     sm->request_unsent = false;
-    /* Free PTI on session teardown (UERANSIM: freeProcedureTransactionId) */
+    /* The PTI goes with the procedure (§6.4.1.6 a: "release the allocated
+     * PTI"). */
     sm->pti = 0;
 }
 
@@ -222,8 +230,9 @@ static void sm_start_establish_procedure(struct ue_sm_ctx *sm)
     struct ue_sm_pdu_session_est_request req;
     struct ue_sm_pdu_session_est_result res;
 
-    /* Allocate PTI (UERANSIM: allocateProcedureTransactionId) */
     sm_alloc_pti(sm);
+    if (sm->psi == 0)
+        sm->psi = sm->kind == UE_SESS_IMS ? 2 : 1;
 
     sm->establishment_attempt_id++;
     sm->state = UE_SM_ESTABLISHING;
@@ -279,7 +288,14 @@ static void sm_start_release_procedure(struct ue_sm_ctx *sm)
 
 void ue_sm_init(struct ue_sm_ctx *sm, const char *default_dnn)
 {
+    ue_sm_init_kind(sm, UE_SESS_INTERNET, default_dnn);
+}
+
+void ue_sm_init_kind(struct ue_sm_ctx *sm, enum ue_session_kind kind,
+                     const char *default_dnn)
+{
     memset(sm, 0, sizeof(*sm));
+    sm->kind = kind;
     sm->state = UE_SM_INACTIVE;
     sm->procedure = UE_SM_PROC_IDLE;
     sm->proc_step = UE_SM_STEP_NONE;
@@ -287,8 +303,10 @@ void ue_sm_init(struct ue_sm_ctx *sm, const char *default_dnn)
     sm->last_reject_class = UE_REJECT_TEMPORARY;
     sm->last_reject_cause_code = UE_SM_PDU_REJECT_NONE;
     sm->retry_count = 0;
-    sm->max_retries = 1;
-    sm->session_id = 0;
+    /* The host's session is attempted once more after a temporary reject;
+     * the IMS one is asked for again by its requester. */
+    sm->max_retries = kind == UE_SESS_IMS ? 0 : 1;
+    sm->psi = 0;
     sm->pti = 0;
     sm->s_nssai_sst = 1;  /* Default eMBB */
     if (default_dnn) {
@@ -384,6 +402,8 @@ static void sm_send_unsent_request(struct ue_sm_ctx *sm, uint64_t now_ms)
 unsigned ue_sm_tick(struct ue_sm_ctx *sm, uint64_t now_ms, bool mm_registered,
                     bool nas_secured, bool n1_held)
 {
+    unsigned result = UE_SM_RES_NONE;
+
     if (!mm_registered) {
         bool ended = sm->state != UE_SM_INACTIVE;
 
@@ -425,25 +445,37 @@ unsigned ue_sm_tick(struct ue_sm_ctx *sm, uint64_t now_ms, bool mm_registered,
         sm_send_unsent_request(sm, now_ms);
 
     /*
-     * T3580: retransmit the PDU Session Establishment Request on timeout,
-     * reusing the same PSI/PTI (UERANSIM newTransactionTimer(3580)). After
-     * UE_SM_T3580_MAX_RETX attempts with no Accept/Reject, abandon.
+     * T3580 (§6.4.1.6 a): on each expiry the establishment request is
+     * retransmitted, with the PSI and PTI of the first transmission, and
+     * T3580 restarts; on the fifth expiry the procedure is aborted and the
+     * PTI released. The timer runs from the send (§6.4.1.2): a request held
+     * for want of a NAS security context has not left, so it runs no timer
+     * and no expiry is counted for it; the timer starts when the request is
+     * sent. An expiry that falls while the N1 connection cannot carry NAS
+     * signalling waits for it (one expiry, counted once).
      */
     if (sm->state == UE_SM_ESTABLISHING &&
         sm->proc_step == UE_SM_STEP_WAIT_ESTABLISH_RESPONSE) {
         if (sm->next_step_deadline_ms == 0) {
-            sm->next_step_deadline_ms = now_ms + UE_SM_T3580_MS;
+            if (!sm->request_unsent)
+                sm->next_step_deadline_ms = now_ms + UE_SM_T3580_MS;
         } else if (now_ms >= sm->next_step_deadline_ms && !n1_held) {
             if (sm->est_retx_count < UE_SM_T3580_MAX_RETX) {
                 struct ue_sm_pdu_session_est_request req;
+
                 sm->est_retx_count++;
-                sm->next_step_deadline_ms = now_ms + UE_SM_T3580_MS;
-                if (sm_build_establish_request(sm, &req) == 0)
+                sm->request_unsent = true;
+                sm->next_step_deadline_ms = 0;
+                if (sm_build_establish_request(sm, &req) == 0) {
                     sm->request_unsent =
                         !sm_submit_establish_request(&req).submitted;
+                    if (!sm->request_unsent)
+                        sm->next_step_deadline_ms = now_ms + UE_SM_T3580_MS;
+                }
             } else {
                 sm_enter_inactive(sm, UE_SM_CAUSE_ESTABLISH_REJECTED, true, true);
                 sm->est_retx_count = 0;
+                result |= UE_SM_RES_EST_FAILED;
             }
         }
     }
@@ -463,7 +495,7 @@ unsigned ue_sm_tick(struct ue_sm_ctx *sm, uint64_t now_ms, bool mm_registered,
             return UE_SM_RES_DROPPED;
         }
     }
-    return UE_SM_RES_NONE;
+    return result;
 }
 
 void ue_sm_on_pdu_session_established(struct ue_sm_ctx *sm)
@@ -475,7 +507,7 @@ void ue_sm_on_pdu_session_established(struct ue_sm_ctx *sm)
         sm->last_cause = UE_SM_CAUSE_ESTABLISH_ACCEPTED;
         sm->last_reject_class = UE_REJECT_TEMPORARY;
         sm->last_reject_cause_code = UE_SM_PDU_REJECT_NONE;
-        sm->session_id = 0;
+        sm->pti = 0;     /* released with the Accept (§6.4.1.3) */
         sm->connect_requested = false;
         sm->retry_count = 0;
         sm->next_step_deadline_ms = 0;

@@ -48,6 +48,9 @@ int ue_context_init_from_config(struct ue_context *ctx,
                       ue_plmn_is_set(&ctx->home_plmn)
                           ? (uint8_t)strlen(ctx->home_plmn.mnc) : 0);
     ue_sm_set_profile(&ctx->sm, cfg->network.dnn, cfg->network.pdu_type);
+    /* The IMS session: DNN "ims", IPv4, the configured slice. */
+    ue_sm_init_kind(&ctx->sm_ims, UE_SESS_IMS, "ims");
+    ctx->sm_ims.s_nssai_sst = cfg->network.slice_sst;
 
     /* Initialize user plane and RAN transport (target modules) */
     ue_up_init(&ctx->up);
@@ -120,7 +123,8 @@ void ue_context_refresh_snapshot(struct ue_context *ctx)
 
     s->running = ctx->running;
     s->radio_on = ctx->radio_on;
-    s->ims_pdu_active = ctx->ims_pdu_active;
+    s->ims_pdu_active = ctx->sm_ims.state == UE_SM_ACTIVE;
+    s->ims_sm_state = ctx->sm_ims.state;
     s->sim_ready = ctx->sim_ready;
     s->mm_state = ctx->mm.state;
     s->sm_state = ctx->sm.state;
@@ -143,7 +147,7 @@ void ue_context_refresh_snapshot(struct ue_context *ctx)
     s->mm_pending_reg_trigger = (uint32_t)ctx->mm.pending_reg_trigger;
     snprintf(s->mm_last_assigned_guti, sizeof(s->mm_last_assigned_guti), "%s",
              ctx->mm.last_assigned_guti);
-    s->session_id = ctx->sm.session_id;
+    s->session_id = ctx->sm.psi;
 
     snprintf(s->active_dnn, sizeof(s->active_dnn), "%s", ctx->sm.active_dnn);
     snprintf(s->imei, sizeof(s->imei), "%s", ctx->cfg.device.imei);
@@ -178,8 +182,8 @@ void ue_context_refresh_snapshot(struct ue_context *ctx)
 
     s->host_session_gen = ctx->host_session_gen;
     s->ims_session_gen = ctx->ims_session_gen;
-    s->host_release_cause = ctx->host_release_cause;
-    s->ims_release_cause = ctx->ims_release_cause;
+    s->host_release_cause = ctx->sm.release_cause;
+    s->ims_release_cause = ctx->sm_ims.release_cause;
     s->host_release_reason = ctx->host_release_reason;
     s->ims_release_reason = ctx->ims_release_reason;
 }

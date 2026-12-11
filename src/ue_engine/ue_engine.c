@@ -222,67 +222,15 @@ static int engine_send_nas_uplink(struct ue_context *ctx,
  * (5GMM-IDLE, or an RRC connection that has carried no initial NAS message
  * yet), the service request that brings it back has not been answered
  * (§5.6.1.4), or T3540 waits for the release of N1 or for the user plane
- * (§5.3.1.3 b, f). One predicate for every sender: 5GSM through 5GSM's own
- * gate (ue_sm_tick), the engine's own messages through the hold below.
+ * (§5.3.1.3 b, f). One predicate for every sender: 5GSM's requests of both
+ * contexts wait in their own state under it (ue_sm_tick), and what asks for
+ * the connection reads it (engine_sm_wants_n1).
  */
 static bool engine_n1_signalling_held(const struct ue_context *ctx)
 {
     return ctx->rrc_state != UE_RRC_CONNECTED || !ctx->n1_connected ||
            ctx->mm.procedure == UE_MM_PROC_SERVICE_REQUEST ||
            ue_mm_n1_signalling_held(&ctx->mm);
-}
-
-/*
- * A 5GSM message of the engine's: on the N1 connection when it can carry it,
- * else held, plain, until it can (engine_flush_nas_hold). The service
- * request or the end of T3540 is what lets it go: the tick asks for the
- * first (engine_start_service_request_for_uplink). One message is held: a
- * second finds the place taken (-EBUSY, counted). psi: the PDU session it
- * belongs to. Returns 0 when sent or held, -1 when it cannot be sent (-EBUSY
- * included, which the caller sees as a refusal).
- *
- * The hold is for what the engine encodes itself (the IMS establishment
- * request). 5GSM's own requests wait in 5GSM's state (ue_sm_tick), which
- * re-encodes them when they leave, under the same predicate: one condition,
- * not two queues for one message.
- */
-static int engine_send_or_hold_nas(struct ue_context *ctx, const uint8_t *nas,
-                                   int len, uint8_t psi)
-{
-    if (len <= 0)
-        return -1;
-    if (!engine_n1_signalling_held(ctx))
-        return engine_send_nas_uplink(ctx, nas, len, false);
-    if ((size_t)len > sizeof(ctx->nas_hold.buf))
-        return -1;
-    if (ctx->nas_hold.len) {
-        ctx->nas_hold_busy++;
-        LOG_WRN(NAS, "5GSM message held already: a second one is refused");
-        return -EBUSY;
-    }
-    memcpy(ctx->nas_hold.buf, nas, (size_t)len);
-    ctx->nas_hold.len = (uint16_t)len;
-    ctx->nas_hold.psi = psi;
-    LOG_DBG(NAS, "5GSM message held: no N1 connection to carry it (psi %u)",
-            (unsigned)psi);
-    return 0;
-}
-
-/* The held message leaves once N1 can carry it: connected, the service
- * request answered, T3540 gone, and no other 5GMM procedure running. */
-static void engine_flush_nas_hold(struct ue_context *ctx)
-{
-    if (!ctx->nas_hold.len || engine_n1_signalling_held(ctx) ||
-        !ctx->nas_sec.active || ctx->mm.state != UE_MM_REGISTERED_HOME ||
-        ctx->mm.procedure != UE_MM_PROC_IDLE)
-        return;
-    /* Refused at the UL COUNT's wrap: it stays, the tick that follows
-     * releases N1 and the request comes back from 5GMM-IDLE. */
-    if (engine_send_nas_uplink(ctx, ctx->nas_hold.buf, ctx->nas_hold.len,
-                               false) < 0)
-        return;
-    LOG_DBG(NAS, "held 5GSM message sent (psi %u)", (unsigned)ctx->nas_hold.psi);
-    ctx->nas_hold.len = 0;
 }
 
 static int hex_nibble(char c)
@@ -394,8 +342,7 @@ static int engine_encode_registration_request(const struct ue_context *ctx,
 /*
  * The PSI of the host's PDU session, 0 when it has none: the PSI its user
  * plane is bound on once established, the one of the request in flight
- * while it is being established (the SM context keeps no PSI of an
- * established session).
+ * while it is being established (the SM context keeps its PSI to its end).
  */
 static int engine_host_psi(const struct ue_context *ctx)
 {
@@ -404,28 +351,58 @@ static int engine_host_psi(const struct ue_context *ctx)
     if (ctx->up.has_session)
         psi = ctx->up.host_psi;
     else if (ctx->sm.state != UE_SM_INACTIVE)
-        psi = (int)ctx->sm.session_id;
+        psi = (int)ctx->sm.psi;
+    return psi >= 1 && psi <= 15 ? psi : 0;
+}
+
+/* The PSI of the IMS PDU session, 0 while its context is INACTIVE. */
+static int engine_ims_psi(const struct ue_context *ctx)
+{
+    int psi = ctx->sm_ims.state != UE_SM_INACTIVE ? (int)ctx->sm_ims.psi : 0;
+
     return psi >= 1 && psi <= 15 ? psi : 0;
 }
 
 /*
+ * The 5GSM context that runs the PDU session with this PSI, NULL if none:
+ * the host's, or the IMS one. A context with no session (INACTIVE) runs no
+ * PSI.
+ */
+static struct ue_sm_ctx *engine_sm_by_psi(struct ue_context *ctx, uint8_t psi)
+{
+    if (psi < 1 || psi > 15)
+        return NULL;
+    if (engine_host_psi(ctx) == (int)psi)
+        return &ctx->sm;
+    if (engine_ims_psi(ctx) == (int)psi)
+        return &ctx->sm_ims;
+    return NULL;
+}
+
+/* The session's establishment request is held, not yet at the network. */
+static bool engine_sm_request_not_sent(const struct ue_sm_ctx *sm)
+{
+    return sm->state == UE_SM_ESTABLISHING && sm->request_unsent;
+}
+
+/*
  * PDU session status of a Registration Request (TS 24.501 §9.11.3.44): the
- * PDU sessions not inactive in the UE, the host's and the internal IMS one.
+ * PDU sessions not inactive in the UE, the host's and the internal IMS one,
+ * each from its own 5GSM context. An establishment request still held (for
+ * want of a security context) is not at the network: the session is not
+ * yet one that is "not inactive" there. One waiting for the N1 connection
+ * is not started (INACTIVE) and is not named either.
  */
 static uint16_t engine_pdu_session_status(const struct ue_context *ctx)
 {
     uint16_t psis = 0;
     int host_psi = engine_host_psi(ctx);
+    int ims_psi = engine_ims_psi(ctx);
 
-    if (host_psi)
+    if (host_psi && !engine_sm_request_not_sent(&ctx->sm))
         psis |= (uint16_t)(1u << host_psi);
-    /* An IMS establishment request still held is not at the network: the
-     * session is not yet one that is "not inactive" there. */
-    if ((ctx->ims_pdu_active ||
-         (ctx->ims_pdu_establishing &&
-          !(ctx->nas_hold.len && ctx->nas_hold.psi == ctx->ims_psi))) &&
-        ctx->ims_psi >= 1 && ctx->ims_psi <= 15)
-        psis |= (uint16_t)(1u << ctx->ims_psi);
+    if (ims_psi && !engine_sm_request_not_sent(&ctx->sm_ims))
+        psis |= (uint16_t)(1u << ims_psi);
     return psis;
 }
 
@@ -439,21 +416,22 @@ static void engine_delete_current_ngksi(struct ue_context *ctx);
  */
 static bool engine_signalling_pending(const struct ue_context *ctx)
 {
-    /* A 5GSM request not started or held for want of a security context. */
-    if (ctx->sm.connect_requested || ctx->sm.request_unsent)
+    /* A 5GSM request not started or held for want of a security context,
+     * of either context. */
+    if (ctx->sm.connect_requested || ctx->sm.request_unsent ||
+        ctx->sm_ims.connect_requested || ctx->sm_ims.request_unsent)
         return true;
     /* Data wanted, with no session established yet. */
     if (ctx->data_wanted && ctx->sm.state != UE_SM_ACTIVE)
         return true;
-    /* The IMS PDU session wanted, not yet established. */
-    if (ctx->ims_pdu_requested && !ctx->ims_pdu_active)
+    /* The IMS PDU session wanted, its answer not in yet. */
+    if (ctx->sm_ims.state == UE_SM_ESTABLISHING)
         return true;
     /* A disconnect of the established session, not started. */
     if (ctx->sm.disconnect_requested && ctx->sm.state == UE_SM_ACTIVE)
         return true;
-    /* A 5GSM message held, and uplink data dropped for want of the
-     * connection (the latch). */
-    return ctx->nas_hold.len != 0 || ue_up_ul_pending(&ctx->up);
+    /* Uplink data dropped for want of the connection (the latch). */
+    return ue_up_ul_pending(&ctx->up);
 }
 
 /*
@@ -1093,17 +1071,24 @@ static void engine_secure_exchange_on_verified_dl(struct ue_context *ctx)
         ctx->secure_exchange_established = true;
 }
 
+static void engine_clear_sm_ctx_runtime(struct ue_sm_ctx *sm)
+{
+    sm->psi = 0;
+    memset(&sm->ip, 0, sizeof(sm->ip));
+    sm->pti = 0;
+    sm->next_pti = 0;
+    sm->est_retx_count = 0;
+    sm->establishment_attempt_id = 0;
+    sm->next_step_deadline_ms = 0;
+    sm->connect_requested = false;
+    sm->disconnect_requested = false;
+}
+
+/* The runtime of both 5GSM contexts (the host's and the IMS one's). */
 static void engine_clear_sm_runtime(struct ue_context *ctx)
 {
-    ctx->sm.session_id = 0;
-    memset(&ctx->sm.ip, 0, sizeof(ctx->sm.ip));
-    ctx->sm.pti = 0;
-    ctx->sm.next_pti = 0;
-    ctx->sm.est_retx_count = 0;
-    ctx->sm.establishment_attempt_id = 0;
-    ctx->sm.next_step_deadline_ms = 0;
-    ctx->sm.connect_requested = false;
-    ctx->sm.disconnect_requested = false;
+    engine_clear_sm_ctx_runtime(&ctx->sm);
+    engine_clear_sm_ctx_runtime(&ctx->sm_ims);
 }
 
 /*
@@ -1156,35 +1141,95 @@ static void engine_drop_host_session(struct ue_context *ctx,
         return;
     ctx->host_session_gen++;
     ctx->host_release_reason = (uint8_t)why;
-    ctx->host_release_cause = sm_cause;
+    ctx->sm.release_cause = sm_cause;
     LOG_DBG(SM, "host PDU session ended (reason %d, 5GSM cause %u), "
             "generation %u", (int)why, (unsigned)sm_cause,
             (unsigned)ctx->host_session_gen);
 }
 
 /*
- * The internal IMS PDU session ends (requested, establishing or active):
- * its binding on ims_psi and its P-CSCF and addresses are dropped. The next
- * state_bridge_poll then propagates ims_pdu_active=false to ims_service
- * (set_pdu_active), which tears down SIP registration. Only an active
- * session's end is counted.
+ * The IMS PDU session is established: ACTIVE, RELEASING, or its user plane
+ * bound on its PSI (a session SM already ended on its own is still counted
+ * by the engine's end of it, as the host's is).
+ */
+static bool engine_ims_established(const struct ue_context *ctx)
+{
+    int psi = ctx->sm_ims.psi;
+
+    return ctx->sm_ims.state == UE_SM_ACTIVE ||
+           ctx->sm_ims.state == UE_SM_RELEASING ||
+           (psi >= 1 && psi <= 15 && psi != ctx->up.host_psi &&
+            ctx->up.sessions[psi].used);
+}
+
+/* The reject cause 5GSM acts on, from the network's 5GSM cause. */
+static enum ue_sm_pdu_reject_cause engine_reject_cause(uint32_t sm_cause)
+{
+    switch (sm_cause) {
+    case 27: return UE_SM_PDU_REJECT_MISSING_DNN;
+    case 28: return UE_SM_PDU_REJECT_UNKNOWN_PDU_SESSION_TYPE;
+    case 26:
+    default: return UE_SM_PDU_REJECT_INSUFFICIENT_RESOURCES;
+    }
+}
+
+/* A PDU Session Accept or Reject answers the IMS establishment request in
+ * flight: that context's request, under the PSI and PTI it was sent with. */
+static bool engine_ims_answers(const struct ue_context *ctx,
+                               const struct ue_nas_event *event)
+{
+    return ctx->sm_ims.state == UE_SM_ESTABLISHING &&
+           ctx->sm_ims.proc_step == UE_SM_STEP_WAIT_ESTABLISH_RESPONSE &&
+           event->psi == ctx->sm_ims.psi && event->pti == ctx->sm_ims.pti &&
+           ctx->sm_ims.pti != 0;
+}
+
+/*
+ * The internal IMS PDU session ends (requested, establishing or active),
+ * through its own 5GSM context: its binding on its PSI and its P-CSCF and
+ * addresses are dropped. The next state_bridge_poll then propagates
+ * ims_pdu_active=false to ims_service (set_pdu_active), which tears down
+ * SIP registration. Only an established session's end is counted, on the
+ * IMS generation alone; one abandoned while being established
+ * (UE_DROP_EST_FAILED) records its reason and cause and counts nothing, and
+ * a context already INACTIVE with nothing asked is left as it is. The
+ * host's session and its generation are never touched here.
  */
 static void engine_drop_ims_session(struct ue_context *ctx,
                                     enum ue_drop_reason why,
                                     uint8_t sm_cause)
 {
-    bool established = ctx->ims_pdu_active;
+    struct ue_sm_ctx *sm = &ctx->sm_ims;
+    bool established = engine_ims_established(ctx);
 
-    /* Its establishment request, still held, goes with it. */
-    if (ctx->nas_hold.len && ctx->nas_hold.psi == ctx->ims_psi)
-        ctx->nas_hold.len = 0;
-    if (!ctx->ims_pdu_requested && !ctx->ims_pdu_establishing &&
-        !ctx->ims_pdu_active)
+    if (why == UE_DROP_EST_FAILED) {
+        ctx->ims_release_reason = (uint8_t)why;
+        sm->release_cause = sm_cause;
+    }
+    if (sm->state == UE_SM_INACTIVE && !sm->connect_requested && !established)
         return;
-    ue_up_unbind_session_psi(&ctx->up, ctx->ims_psi);
-    ctx->ims_pdu_requested = false;
-    ctx->ims_pdu_establishing = false;
-    ctx->ims_pdu_active = false;
+    if (sm->psi >= 1 && sm->psi <= 15)
+        ue_up_unbind_session_psi(&ctx->up, sm->psi);
+    if (sm->state != UE_SM_INACTIVE) {
+        switch (why) {
+        case UE_DROP_NW_RELEASE:
+        case UE_DROP_UE_RELEASE:
+            ue_sm_on_pdu_session_released(sm);
+            break;
+        case UE_DROP_FORGET:
+        case UE_DROP_RADIO_OFF:
+            ue_sm_on_radio(sm, false);
+            break;
+        default:
+            ue_sm_on_local_release(sm);
+            break;
+        }
+        /* A release acts on a session established, not one being set up. */
+        if (sm->state != UE_SM_INACTIVE)
+            ue_sm_on_local_release(sm);
+    }
+    /* What was asked of it goes with it: it is asked for again. */
+    sm->connect_requested = false;
     ctx->ims_has_pcscf = false;
     memset(ctx->ims_pcscf_ipv4, 0, sizeof(ctx->ims_pcscf_ipv4));
     memset(&ctx->ims_ip, 0, sizeof(ctx->ims_ip));
@@ -1192,7 +1237,7 @@ static void engine_drop_ims_session(struct ue_context *ctx,
         return;
     ctx->ims_session_gen++;
     ctx->ims_release_reason = (uint8_t)why;
-    ctx->ims_release_cause = sm_cause;
+    sm->release_cause = sm_cause;
     LOG_DBG(SM, "IMS PDU session ended (reason %d, 5GSM cause %u), "
             "generation %u", (int)why, (unsigned)sm_cause,
             (unsigned)ctx->ims_session_gen);
@@ -1222,9 +1267,10 @@ static void engine_drop_session(struct ue_context *ctx,
  * The PDU session status of a Registration Accept that ends a registration
  * update (§5.5.1.3.4, 24501.txt:8541-8542): a session the UE holds, neither
  * INACTIVE nor ACTIVE PENDING, whose bit is 0 in nw_status (bit n = PSI n,
- * §9.11.3.44) is released locally, with no 5GSM signalling. A session whose
- * establishment request is out (ACTIVE PENDING) is left to its own
- * procedure. The host's PSI is the one its user plane is bound on.
+ * §9.11.3.44) is released locally, with no 5GSM signalling, whichever
+ * context runs it: each ends its own session and counts its own generation.
+ * A session whose establishment request is out (ACTIVE PENDING) is left to
+ * its own procedure. The host's PSI is the one its user plane is bound on.
  */
 static void engine_reconcile_pdu_status(struct ue_context *ctx,
                                         uint16_t nw_status,
@@ -1232,6 +1278,7 @@ static void engine_reconcile_pdu_status(struct ue_context *ctx,
 {
     bool host_held = engine_host_established(ctx);
     int host_psi = engine_host_psi(ctx);
+    int ims_psi = engine_ims_psi(ctx);
 
     if (host_held && host_psi &&
         !(nw_status & (1u << host_psi))) {
@@ -1239,11 +1286,65 @@ static void engine_reconcile_pdu_status(struct ue_context *ctx,
                 "released locally", host_psi);
         engine_drop_session(ctx, UE_SESS_INTERNET, why, 0);
     }
-    if (ctx->ims_pdu_active && ctx->ims_psi >= 1 && ctx->ims_psi <= 15 &&
-        !(nw_status & (1u << ctx->ims_psi))) {
-        LOG_INF(SM, "PDU session %u reported inactive by the network: "
-                "released locally", (unsigned)ctx->ims_psi);
+    if (engine_ims_established(ctx) && ims_psi &&
+        !(nw_status & (1u << ims_psi))) {
+        LOG_INF(SM, "PDU session %d reported inactive by the network: "
+                "released locally", ims_psi);
         engine_drop_session(ctx, UE_SESS_IMS, why, 0);
+    }
+}
+
+/*
+ * The first free PSI from 2 that is not the host's (one given to no
+ * session): the IMS session's, 0 when there is none.
+ */
+static int engine_ims_pick_psi(const struct ue_context *ctx)
+{
+    for (int i = 2; i <= 15; i++) {
+        if (i == ctx->up.host_psi || i == engine_host_psi(ctx) ||
+            ctx->up.sessions[i].used)
+            continue;
+        return i;
+    }
+    return 0;
+}
+
+/*
+ * The IMS session's 5GSM context ticks as the host's does (ue_sm_tick):
+ * under the same gates (a NAS security context, the N1 connection and
+ * T3540), with its own timers. The request starts here, so from 5GMM-IDLE it
+ * waits for the service request that engine_sm_wants_n1 asks for. What
+ * ends it ends the session through the engine's own end (DROPPED, a local
+ * release or 5GMM leaving REGISTERED; EST_FAILED, the fifth expiry of
+ * T3580), counted on the IMS generation alone.
+ */
+static void engine_tick_ims_sm(struct ue_context *ctx, uint64_t now_ms,
+                               bool mm_registered)
+{
+    struct ue_sm_ctx *sm = &ctx->sm_ims;
+    unsigned res;
+
+    /* The PSI is taken when the request is to start, from what is free
+     * then, and kept to the session's end. */
+    if (sm->connect_requested && sm->state == UE_SM_INACTIVE) {
+        int psi = engine_ims_pick_psi(ctx);
+
+        if (psi) {
+            sm->psi = (uint8_t)psi;
+        } else {
+            LOG_WRN(SM, "no free PSI available for IMS PDU session");
+            sm->connect_requested = false;
+        }
+    }
+    res = ue_sm_tick(sm, now_ms, mm_registered, ctx->nas_sec.active,
+                     engine_n1_signalling_held(ctx));
+    if (res & UE_SM_RES_DROPPED)
+        engine_drop_session(ctx, UE_SESS_IMS,
+                            mm_registered ? UE_DROP_LOCAL_T3582 :
+                            UE_DROP_MM_CAUSE, 0);
+    if (res & UE_SM_RES_EST_FAILED) {
+        LOG_INF(SM, "IMS PDU Session establishment abandoned (T3580)");
+        engine_drop_session(ctx, UE_SESS_IMS, UE_DROP_EST_FAILED, 0);
     }
 }
 
@@ -1280,7 +1381,6 @@ static void engine_forget_network_context(struct ue_context *ctx,
     engine_reset_rrc_tracking(ctx);
     engine_clear_nas_identity_context(ctx);
     engine_clear_sm_runtime(ctx);
-    ctx->nas_hold.len = 0;
     /* On failure (logged) the previous STI, also entropy-drawn, stays. */
     (void)ue_ran_transport_refresh_sti(&ctx->ran);
     ctx->sti_ack_wait = false;   /* the gNB has no context of the old one */
@@ -2067,10 +2167,10 @@ static void engine_process_nas_event(struct ue_context *ctx,
         /*
          * Internal IMS PDU session (SMS over IMS): not host-visible, bound on
          * its own PSI and handed to ims_service. It is tracked independently of
-         * the host SM state machine.
+         * the host SM state machine, by its own 5GSM context: the Accept
+         * answers the request under the PSI and PTI that context sent.
          */
-        if (ctx->ims_pdu_establishing && event->psi == ctx->ims_psi &&
-            event->pti == ctx->ims_pti) {
+        if (engine_ims_answers(ctx, event)) {
             if (event->has_pdu_address && event->pdu_addr_type == 1)
                 memcpy(ctx->ims_ip.ipv4_addr, event->ipv4_addr, 4);
             if (event->has_dns)
@@ -2080,8 +2180,7 @@ static void engine_process_nas_event(struct ue_context *ctx,
                 ctx->ims_has_pcscf = true;
             }
             ctx->ims_ip.mtu = ctx->ims_ip.mtu ? ctx->ims_ip.mtu : 1500;
-            ctx->ims_pdu_establishing = false;
-            ctx->ims_pdu_active = true;
+            ue_sm_on_pdu_session_established(&ctx->sm_ims);
             ue_up_bind_session_ex(&ctx->up, event->psi, "ims", "ipv4",
                                   &ctx->ims_ip, false);
             LOG_INF(SM, "IMS PDU Session active psi=%u", event->psi);
@@ -2105,7 +2204,8 @@ static void engine_process_nas_event(struct ue_context *ctx,
         if (event->has_dns) {
             memcpy(ctx->sm.ip.dns1, event->dns_ipv4, 4);
         }
-        ctx->sm.session_id = event->psi;
+        if (event->psi >= 1 && event->psi <= 15)
+            ctx->sm.psi = event->psi;
         ue_sm_on_pdu_session_established(&ctx->sm);
 
         /* Bind user plane data path */
@@ -2119,13 +2219,13 @@ static void engine_process_nas_event(struct ue_context *ctx,
         break;
 
     case UE_NAS_EVENT_PDU_SESSION_EST_REJECT: {
-        enum ue_sm_pdu_reject_cause cause = UE_SM_PDU_REJECT_INSUFFICIENT_RESOURCES;
+        enum ue_sm_pdu_reject_cause cause;
         LOG_WRN(SM, "PDU Session Reject cause=%u pti=%u", event->sm_cause, event->pti);
-        if (ctx->ims_pdu_establishing && event->psi == ctx->ims_psi &&
-            event->pti == ctx->ims_pti) {
-            ctx->ims_pdu_establishing = false;
-            ctx->ims_pdu_requested = false;
-            ctx->ims_pdu_active = false;
+        if (engine_ims_answers(ctx, event)) {
+            ue_sm_on_pdu_session_reject(&ctx->sm_ims,
+                                        engine_reject_cause(event->sm_cause));
+            engine_drop_session(ctx, UE_SESS_IMS, UE_DROP_EST_FAILED,
+                                (uint8_t)event->sm_cause);
             LOG_WRN(SM, "IMS PDU Session Reject cause=%u", event->sm_cause);
             break;
         }
@@ -2140,12 +2240,7 @@ static void engine_process_nas_event(struct ue_context *ctx,
                 engine_send_nas_uplink(ctx, sbuf, slen, false);
             break;
         }
-        switch (event->sm_cause) {
-        case 26: cause = UE_SM_PDU_REJECT_INSUFFICIENT_RESOURCES; break;
-        case 27: cause = UE_SM_PDU_REJECT_MISSING_DNN; break;
-        case 28: cause = UE_SM_PDU_REJECT_UNKNOWN_PDU_SESSION_TYPE; break;
-        default: cause = UE_SM_PDU_REJECT_INSUFFICIENT_RESOURCES; break;
-        }
+        cause = engine_reject_cause(event->sm_cause);
         ue_sm_on_pdu_session_reject(&ctx->sm, cause);
         break;
     }
@@ -2171,7 +2266,8 @@ static void engine_process_nas_event(struct ue_context *ctx,
 
         /* §6.3.3.3: the UE considers the PDU session as released; after
          * its own Release Request (RELEASING), it is the answer to it. */
-        if (ctx->ims_pdu_active && event->psi == ctx->ims_psi) {
+        if (engine_sm_by_psi(ctx, event->psi) == &ctx->sm_ims &&
+            engine_ims_established(ctx)) {
             engine_drop_session(ctx, UE_SESS_IMS, UE_DROP_NW_RELEASE,
                                 event->sm_cause);
             LOG_INF(SM, "IMS PDU Session released psi=%u", event->psi);
@@ -3619,15 +3715,13 @@ static void engine_send_connected_service_request(struct ue_context *ctx,
 }
 
 /*
- * What 5GSM has to send that waits for the N1 connection: a session to
- * establish or release, a request held for a security context, an
- * establishment request whose T3580 is due again (ue_sm_tick holds all of
- * those while engine_n1_signalling_held).
+ * What one 5GSM context has to send that waits for the N1 connection: a
+ * session to establish or release, a request held for a security context,
+ * an establishment request whose T3580 is due again (ue_sm_tick holds all
+ * of those while engine_n1_signalling_held).
  */
-static bool engine_sm_wants_n1(const struct ue_context *ctx, uint64_t now_ms)
+static bool engine_one_sm_wants_n1(const struct ue_sm_ctx *sm, uint64_t now_ms)
 {
-    const struct ue_sm_ctx *sm = &ctx->sm;
-
     if (sm->connect_requested && sm->state == UE_SM_INACTIVE)
         return true;
     if (sm->disconnect_requested && sm->state == UE_SM_ACTIVE)
@@ -3638,6 +3732,13 @@ static bool engine_sm_wants_n1(const struct ue_context *ctx, uint64_t now_ms)
            sm->proc_step == UE_SM_STEP_WAIT_ESTABLISH_RESPONSE &&
            sm->next_step_deadline_ms != 0 &&
            now_ms >= sm->next_step_deadline_ms;
+}
+
+/* What either context (the host's, the IMS one's) has to send. */
+static bool engine_sm_wants_n1(const struct ue_context *ctx, uint64_t now_ms)
+{
+    return engine_one_sm_wants_n1(&ctx->sm, now_ms) ||
+           engine_one_sm_wants_n1(&ctx->sm_ims, now_ms);
 }
 
 /*
@@ -3680,11 +3781,9 @@ static void engine_start_service_request_for_uplink(struct ue_context *ctx,
         ctx->sr_recover_pending = false;   /* connected: nothing to recover */
         return;
     }
-    if (!recover && !psis && !ctx->nas_hold.len &&
-        !engine_sm_wants_n1(ctx, now_ms))
+    if (!recover && !psis && !engine_sm_wants_n1(ctx, now_ms))
         return;
-    ims = ctx->ims_psi >= 1 && ctx->ims_psi <= 15 &&
-          (psis & (1u << ctx->ims_psi));
+    ims = engine_ims_psi(ctx) && (psis & (1u << engine_ims_psi(ctx)));
     why = ue_mm_service_request_refusal(&ctx->mm,
                                         psis ? UE_SR_DATA : UE_SR_SIGNALLING,
                                         false, now_ms);
@@ -3778,18 +3877,20 @@ static void engine_on_effective_rlf(struct ue_context *ctx, uint64_t now_ms,
  * Whether the UE has a NAS procedure of its own pending that the lost
  * connection may have taken with it (§5.6.1.1 i: "a pending NAS procedure
  * other than a registration, service request, or de-registration
- * procedure"): a 5GSM message held or waiting for N1, a 5GSM procedure
+ * procedure"): a 5GSM message waiting for N1, a 5GSM procedure
  * whose answer is awaited (the session establishment under T3580, the
- * release under T3582), the IMS establishment. User data is not one
+ * release under T3582), of the host's context or the IMS one's. User data is not one
  * (§5.6.1.1 j treats it apart, and §5.5.1.3.2 f means by "signalling
  * pending" what i calls a pending NAS procedure).
  */
 static bool engine_nas_procedure_pending(const struct ue_context *ctx,
                                          uint64_t now_ms)
 {
-    return ctx->nas_hold.len != 0 || engine_sm_wants_n1(ctx, now_ms) ||
+    return engine_sm_wants_n1(ctx, now_ms) ||
            ctx->sm.state == UE_SM_ESTABLISHING ||
-           ctx->sm.state == UE_SM_RELEASING || ctx->ims_pdu_establishing;
+           ctx->sm.state == UE_SM_RELEASING ||
+           ctx->sm_ims.state == UE_SM_ESTABLISHING ||
+           ctx->sm_ims.state == UE_SM_RELEASING;
 }
 
 /*
@@ -3865,7 +3966,7 @@ static void engine_on_cell_back(struct ue_context *ctx, uint64_t now_ms)
         ue_mm_request_ll_failure_update(&ctx->mm);
         return;
     }
-    if (ll || psis || ctx->nas_hold.len || engine_sm_wants_n1(ctx, now_ms)) {
+    if (ll || psis || engine_sm_wants_n1(ctx, now_ms)) {
         engine_start_service_request_for_uplink(ctx, now_ms, ll);
         return;
     }
@@ -4039,7 +4140,7 @@ static int engine_real_tick(struct ue_context *ctx, uint64_t now_ms)
      * keep mm.state REGISTERED_HOME and the sessions with it. No 5GSM
      * procedure runs without a 5GMM context (§6.1.1, 24501.txt:10741):
      * the host's session ends through SM's tick (DROPPED, MM_CAUSE), and
-     * the IMS session on the transition, whatever the host's state.
+     * the IMS session through its own context's, whatever the host's state.
      */
     {
         bool mm_registered = ctx->mm.state == UE_MM_REGISTERED_HOME;
@@ -4061,11 +4162,10 @@ static int engine_real_tick(struct ue_context *ctx, uint64_t now_ms)
                     ctx, ue_mm_request_update_after_local_release(&ctx->mm),
                     now_ms);
         }
-        if (ctx->mm_registered_seen && !mm_registered) {
-            engine_drop_session(ctx, UE_SESS_IMS, UE_DROP_MM_CAUSE, 0);
-            ctx->nas_hold.len = 0;
-        }
-        ctx->mm_registered_seen = mm_registered;
+        /* The IMS session's own context, the same tick: it ends with 5GMM's
+         * REGISTERED (no 5GSM procedure runs without a 5GMM context), its
+         * generation counted once, apart from the host's. */
+        engine_tick_ims_sm(ctx, now_ms, mm_registered);
     }
 
     /*
@@ -4440,8 +4540,6 @@ static int engine_real_tick(struct ue_context *ctx, uint64_t now_ms)
         }
     }
 
-    /* 5b-hold. A 5GSM message held goes out once N1 can carry it. */
-    engine_flush_nas_hold(ctx);
 
     /* 5c. RRC setup timeout: retry after 3 seconds */
     if (ctx->rrc_state == UE_RRC_SETUP_REQUESTED &&
@@ -4518,67 +4616,28 @@ int ue_engine_inject_ims_ip(struct ue_engine *engine,
 }
 
 /*
- * The IMS PDU session is wanted. While T3540 runs after an Accept
- * (§5.3.1.3 b) no NAS signalling is initiated: nothing leaves and -1 is
- * returned, as for a UE not yet able to send; the caller asks again, and
- * does once T3540 has ended.
+ * The IMS PDU session is wanted: its 5GSM context is asked to connect, as
+ * the host's is (ue_engine_request_connect). Nothing leaves here: the tick
+ * starts the procedure under the same conditions as the host's (a NAS
+ * security context, the N1 connection, no T3540 after an Accept
+ * (§5.3.1.3 b)), and from 5GMM-IDLE the service request is what brings the
+ * connection. The caller is not asked to ask again; it does not ask while
+ * the session is wanted, established or being established. -1 when the UE
+ * cannot hold the session (radio off, not registered).
  */
 int ue_engine_request_ims_pdu(struct ue_engine *engine)
 {
     struct ue_context *ctx;
-    uint8_t nas[512];
-    int nas_len;
-    uint8_t pti;
 
     if (!engine)
         return -1;
     ctx = &engine->ctx;
-    if (!ctx->radio_on || ctx->mm.state != UE_MM_REGISTERED_HOME ||
-        !ctx->nas_sec.active)
+    if (!ctx->radio_on || ctx->mm.state != UE_MM_REGISTERED_HOME)
         return -1;
-    if (ctx->ims_pdu_active || ctx->ims_pdu_establishing)
+    if (ctx->sm_ims.state != UE_SM_INACTIVE || ctx->sm_ims.connect_requested)
         return 0;
-
-    /* Pick a free PDU session id for the internal IMS session: skip the host
-     * session and any session already in use, rather than hardcoding psi=2. */
-    {
-        int free_psi = -1;
-        for (int i = 2; i <= 15; i++) {
-            if (i == ctx->up.host_psi || ctx->up.sessions[i].used)
-                continue;
-            free_psi = i;
-            break;
-        }
-        if (free_psi < 0) {
-            LOG_WRN(SM, "no free PSI available for IMS PDU session");
-            return -1;
-        }
-        ctx->ims_psi = (uint8_t)free_psi;
-    }
-    pti = ctx->ims_pti ? (uint8_t)(ctx->ims_pti + 1) : 2;
-    if (pti == 0 || pti == 255)
-        pti = 2;
-    ctx->ims_pti = pti;
-
-    nas_len = ue_nas_encode_pdu_session_est_request(nas, sizeof(nas),
-                                                    ctx->ims_psi,
-                                                    ctx->ims_pti,
-                                                    1 /* IPv4 */,
-                                                    1 /* initial */,
-                                                    "ims",
-                                                    ctx->cfg.network.slice_sst);
-    if (nas_len <= 0)
-        return -1;
-
-    /* In 5GMM-IDLE, or while T3540 holds the signalling, the request is
-     * held and leaves with the connection: it is taken, and not asked again. */
-    if (engine_send_or_hold_nas(ctx, nas, nas_len, ctx->ims_psi) < 0)
-        return -1;
-
-    ctx->ims_pdu_requested = true;
-    ctx->ims_pdu_establishing = true;
-    LOG_INF(SM, "IMS PDU Session Establishment requested psi=%u dnn=ims",
-            ctx->ims_psi);
+    ue_sm_request_connect(&ctx->sm_ims, "ims");
+    LOG_INF(SM, "IMS PDU Session wanted dnn=ims");
     return 0;
 }
 
@@ -4604,6 +4663,22 @@ static uint64_t min_u64(uint64_t a, uint64_t b)
     return a < b ? a : b;
 }
 
+/* The deadline of one 5GSM context's running timer, UINT64_MAX if none. */
+static uint64_t engine_sm_deadline(const struct ue_context *ctx,
+                                   const struct ue_sm_ctx *sm)
+{
+    if (sm->next_step_deadline_ms != 0 &&
+        ((sm->state == UE_SM_ESTABLISHING &&
+          sm->proc_step == UE_SM_STEP_WAIT_ESTABLISH_RESPONSE &&
+          /* Held with the connection: no retransmission is due, the
+           * connection's return is the event that makes it. */
+          !engine_n1_signalling_held(ctx)) ||
+         (sm->state == UE_SM_RELEASING &&
+          sm->proc_step == UE_SM_STEP_WAIT_RELEASE_COMPLETE)))
+        return sm->next_step_deadline_ms;
+    return UINT64_MAX;
+}
+
 /*
  * The time-driven conditions of engine_real_tick, with the same tests: the
  * first moment one of them becomes true without any event. Everything else
@@ -4620,16 +4695,10 @@ uint64_t ue_engine_next_deadline(const struct ue_engine *engine)
         return UINT64_MAX;
     ctx = &engine->ctx;
 
-    /* SM: T3580 retransmission, release wait (ue_sm_tick). */
-    if (ctx->sm.next_step_deadline_ms != 0 &&
-        ((ctx->sm.state == UE_SM_ESTABLISHING &&
-          ctx->sm.proc_step == UE_SM_STEP_WAIT_ESTABLISH_RESPONSE &&
-          /* Held with the connection: no retransmission is due, the
-           * connection's return is the event that makes it. */
-          !engine_n1_signalling_held(ctx)) ||
-         (ctx->sm.state == UE_SM_RELEASING &&
-          ctx->sm.proc_step == UE_SM_STEP_WAIT_RELEASE_COMPLETE)))
-        next = min_u64(next, ctx->sm.next_step_deadline_ms);
+    /* SM: T3580 retransmission, release wait (ue_sm_tick), of each of
+     * the two contexts. */
+    next = min_u64(next, engine_sm_deadline(ctx, &ctx->sm));
+    next = min_u64(next, engine_sm_deadline(ctx, &ctx->sm_ims));
 
     /* 5c: RRCSetupRequest unanswered ("> 3000"). */
     if (ctx->rrc_state == UE_RRC_SETUP_REQUESTED)
@@ -4662,14 +4731,11 @@ void ue_engine_progress_mark(const struct ue_engine *engine,
     out->radio_on = ctx->radio_on;
     out->data_wanted = ctx->data_wanted;
     out->waiting_core_response = ctx->waiting_core_response;
-    out->ims_pdu_requested = ctx->ims_pdu_requested;
-    out->ims_pdu_establishing = ctx->ims_pdu_establishing;
-    out->ims_pdu_active = ctx->ims_pdu_active;
+    memcpy(&out->sm_ims, &ctx->sm_ims, sizeof(out->sm_ims));
     out->has_session = ctx->up.has_session;
     out->nas_count_wrap_pending = ctx->nas_count_wrap_pending;
     out->nas_sec_active = ctx->nas_sec.active;
     out->ul_pending = ue_up_ul_pending(&ctx->up);
-    out->nas_held = ctx->nas_hold.len != 0;
     out->sti_gate_open = !engine_sti_gate_closed(ctx);
     out->ran_serving_epoch = atomic_load(&ctx->ran.serving_epoch);
 }
@@ -4762,6 +4828,7 @@ int ue_engine_set_radio(struct ue_engine *engine, bool on)
 
     ue_mm_on_radio(&engine->ctx.mm, on);
     ue_sm_on_radio(&engine->ctx.sm, on);
+    ue_sm_on_radio(&engine->ctx.sm_ims, on);
 
     /* Radio ON starts a fresh initial registration after the forced cleanup. */
     if (on && engine->ctx.mm.state == UE_MM_DEREGISTERED) {

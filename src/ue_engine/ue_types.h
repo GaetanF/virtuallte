@@ -165,6 +165,8 @@ struct ue_engine_snapshot {
 
     enum ue_mm_state mm_state;
     enum ue_sm_state sm_state;
+    /* The IMS PDU session's 5GSM state; ims_pdu_active is its ACTIVE. */
+    enum ue_sm_state ims_sm_state;
     bool ims_pdu_active;
     enum ue_mm_procedure mm_procedure;
     enum ue_mm_substate mm_substate;

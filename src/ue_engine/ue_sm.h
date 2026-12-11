@@ -8,13 +8,23 @@
 #include "ue_sm_messages.h"
 
 struct ue_sm_ctx {
+    /* The PDU session this context runs: the host's (UE_SESS_INTERNET) or
+     * the internal IMS one. The two run the same 5GSM procedures, each on
+     * its own PSI, PTI and timers. */
+    enum ue_session_kind kind;
     enum ue_sm_state state;
     enum ue_sm_procedure procedure;
     enum ue_sm_proc_step proc_step;
     enum ue_sm_last_cause last_cause;
     enum ue_reject_class last_reject_class;
     uint32_t last_reject_cause_code;
-    uint32_t session_id;
+    /* The PDU session ID: chosen when the procedure starts and kept, with
+     * the session, until the context is cleared (no reset when the session
+     * is accepted); 0 until then. */
+    uint8_t psi;
+    /* The 5GSM cause of the last network message that ended this
+     * session (0 = none). */
+    uint8_t release_cause;
     char active_dnn[64];
     struct ue_engine_runtime_ip ip;
     bool connect_requested;
@@ -36,6 +46,10 @@ struct ue_sm_ctx {
 };
 
 void ue_sm_init(struct ue_sm_ctx *sm, const char *default_dnn);
+/* ue_sm_init for a session of the given kind; the IMS one retries nothing
+ * on its own (its requester asks again). */
+void ue_sm_init_kind(struct ue_sm_ctx *sm, enum ue_session_kind kind,
+                     const char *default_dnn);
 void ue_sm_set_profile(struct ue_sm_ctx *sm,
                        const char *default_dnn,
                        const char *pdu_type);
@@ -55,6 +69,9 @@ enum ue_sm_result {
      * not registered): SM is already INACTIVE, and the engine ends the
      * rest of it (its user plane binding, the count of ended sessions). */
     UE_SM_RES_DROPPED = 1u << 0,
+    /* The establishment was abandoned (the fifth expiry of T3580, TS 24.501
+     * §6.4.1.6 a): SM is already INACTIVE with the PTI released. */
+    UE_SM_RES_EST_FAILED = 1u << 1,
 };
 
 /* nas_secured: a 5G NAS security context is active, so a 5GSM message can

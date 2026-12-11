@@ -245,7 +245,8 @@ static bool bridge_engine_step(struct state_bridge *b, uint64_t *tick_ms)
         (void)ue_engine_tick(&b->engine, *tick_ms);
         if (b->engine.ctx.mm.state == UE_MM_REGISTERED_HOME &&
             apn_context_get_ims(&b->apn_contexts) &&
-            !b->engine.ctx.ims_pdu_requested)
+            b->engine.ctx.sm_ims.state == UE_SM_INACTIVE &&
+            !b->engine.ctx.sm_ims.connect_requested)
             (void)ue_engine_request_ims_pdu(&b->engine);
         ue_engine_progress_mark(&b->engine, &after);
         if (memcmp(&before, &after, sizeof(before)) == 0)
@@ -304,7 +305,7 @@ static void *bridge_engine_worker(void *arg)
 
         /* ims_service takes its own lock: called after engine_lock is
          * released, and only on a change. */
-        ims_active = b->engine.ctx.ims_pdu_active;
+        ims_active = b->engine.ctx.sm_ims.state == UE_SM_ACTIVE;
         ims_has_pcscf = b->engine.ctx.ims_has_pcscf;
         memcpy(ims_ip, b->engine.ctx.ims_ip.ipv4_addr, 4);
         memcpy(ims_pcscf, b->engine.ctx.ims_pcscf_ipv4, 4);

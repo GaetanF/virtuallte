@@ -341,7 +341,7 @@ static uint64_t test_now_ms(void)
 }
 
 /* Mirror the state the bridge engine thread propagates every 10 ms, so the
- * scenario does not race it: engine.ctx.ims_pdu_active and the ims_service
+ * scenario does not race it: engine.ctx.sm_ims.state and the ims_service
  * view are set together. */
 static void set_ims_pdu_state(bool active)
 {
@@ -350,7 +350,7 @@ static void set_ims_pdu_state(bool active)
     struct state_bridge *b = g_default_bridge;
 
     pthread_mutex_lock(&b->engine_lock);
-    b->engine.ctx.ims_pdu_active = active;
+    b->engine.ctx.sm_ims.state = active ? UE_SM_ACTIVE : UE_SM_INACTIVE;
     b->engine.ctx.ims_has_pcscf = active;
     if (active) {
         memcpy(b->engine.ctx.ims_ip.ipv4_addr, ue_ip, 4);

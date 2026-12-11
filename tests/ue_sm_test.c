@@ -1,0 +1,258 @@
+/*
+ * ue_sm_test: the 5GSM state machine on its own (no RAN, no engine), for
+ * the host's session and for the internal IMS one, which run the same
+ * machine on their own PSI, PTI and timers.
+ *
+ *   - T3580 (TS 24.501 §6.4.1.2, §6.4.1.6 a, §10.3): 16 s from the send of
+ *     the PDU SESSION ESTABLISHMENT REQUEST; each expiry retransmits it,
+ *     with the PSI and PTI of the first transmission, and restarts the
+ *     timer; the fifth expiry aborts the procedure and releases the PTI.
+ *   - a request held for want of a NAS security context has not left: no
+ *     T3580 runs for it, no expiry is counted, and the timer starts when
+ *     it is sent.
+ *   - an expiry that falls while the N1 connection cannot carry NAS
+ *     signalling waits for it, and counts once.
+ *   - the PSI the procedure starts with is kept until the session ends: the
+ *     Accept does not reset it.
+ *   - the PTI is kept for the procedure and released at its end; the two
+ *     contexts never run a procedure under the same PTI.
+ */
+#include "../src/ue_engine/ue_sm.h"
+#include "../src/ue_engine/ue_network_adapter.h"
+
+#include <assert.h>
+#include <stdio.h>
+#include <string.h>
+
+/* What the machine sent: the adapter's two entry points, here. */
+#define MAX_SENT 16
+static struct ue_sm_pdu_session_est_request g_est[MAX_SENT];
+static unsigned g_est_n;
+static struct ue_sm_pdu_session_rel_request g_rel[MAX_SENT];
+static unsigned g_rel_n;
+static bool g_security;     /* a 5G NAS security context is active */
+
+struct ue_sm_pdu_session_est_result ue_network_sm_submit_establish(
+    const struct ue_sm_pdu_session_est_request *req)
+{
+    struct ue_sm_pdu_session_est_result res;
+
+    memset(&res, 0, sizeof(res));
+    res.selected_psi = req->pdu_session_id;
+    res.submitted = g_security;
+    if (g_security && g_est_n < MAX_SENT)
+        g_est[g_est_n++] = *req;
+    return res;
+}
+
+struct ue_sm_pdu_session_rel_result ue_network_sm_submit_release(
+    const struct ue_sm_pdu_session_rel_request *req)
+{
+    struct ue_sm_pdu_session_rel_result res;
+
+    memset(&res, 0, sizeof(res));
+    res.submitted = g_security;
+    if (g_security && g_rel_n < MAX_SENT)
+        g_rel[g_rel_n++] = *req;
+    return res;
+}
+
+static void reset(void)
+{
+    memset(g_est, 0, sizeof(g_est));
+    memset(g_rel, 0, sizeof(g_rel));
+    g_est_n = g_rel_n = 0;
+    g_security = true;
+}
+
+static unsigned tick(struct ue_sm_ctx *sm, uint64_t now)
+{
+    return ue_sm_tick(sm, now, true, g_security, false);
+}
+
+/* An IMS context asked to connect, its PSI taken as the engine takes it. */
+static void ims_init(struct ue_sm_ctx *sm, uint8_t psi)
+{
+    ue_sm_init_kind(sm, UE_SESS_IMS, "ims");
+    sm->psi = psi;
+    ue_sm_request_connect(sm, "ims");
+}
+
+/*
+ * Started at 0, the request leaves at once; it is retransmitted at 16000,
+ * 32000, 48000 and 64000 ms, each with the first one's PSI, PTI and DNN, and
+ * the fifth expiry, at 80000 ms, ends the procedure: INACTIVE, the PTI
+ * released, the retransmission counter reset.
+ */
+static void test_t3580_four_retx_then_abort(void)
+{
+    struct ue_sm_ctx sm;
+    unsigned res;
+    uint64_t t;
+
+    reset();
+    ims_init(&sm, 2);
+    assert(tick(&sm, 0) == UE_SM_RES_NONE);
+    assert(sm.state == UE_SM_ESTABLISHING && g_est_n == 1);
+    assert(strcmp(g_est[0].dnn, "ims") == 0 && g_est[0].pdu_session_id == 2);
+    assert(g_est[0].pti >= 128 && g_est[0].pti <= 254);   /* the IMS range */
+
+    /* Not before each expiry. */
+    for (t = 1; t < 16000; t += 1999)
+        assert(tick(&sm, t) == UE_SM_RES_NONE && g_est_n == 1);
+    assert(tick(&sm, 15999) == UE_SM_RES_NONE && g_est_n == 1);
+    for (unsigned k = 1; k <= 4; k++) {
+        assert(tick(&sm, 16000u * k - 1) == UE_SM_RES_NONE);
+        assert(g_est_n == k);
+        assert(tick(&sm, 16000u * k) == UE_SM_RES_NONE);
+        assert(g_est_n == k + 1);
+        assert(g_est[k].pdu_session_id == g_est[0].pdu_session_id);
+        assert(g_est[k].pti == g_est[0].pti);
+        assert(strcmp(g_est[k].dnn, "ims") == 0);
+        assert(sm.state == UE_SM_ESTABLISHING && sm.est_retx_count == k);
+        assert(sm.next_step_deadline_ms == 16000u * (k + 1));
+    }
+    assert(tick(&sm, 79999) == UE_SM_RES_NONE && g_est_n == 5);
+    assert(sm.state == UE_SM_ESTABLISHING);
+    res = tick(&sm, 80000);
+    assert(res == UE_SM_RES_EST_FAILED);
+    assert(g_est_n == 5);                       /* no sixth request */
+    assert(sm.state == UE_SM_INACTIVE && sm.est_retx_count == 0);
+    assert(sm.pti == 0 && !sm.connect_requested);
+    assert(sm.next_step_deadline_ms == 0);
+    assert(tick(&sm, 200000) == UE_SM_RES_NONE && g_est_n == 5);
+    printf("  T3580: four retransmissions, the fifth expiry aborts ok\n");
+}
+
+/* The same for the host's context, with its own PTI range. */
+static void test_t3580_host_context(void)
+{
+    struct ue_sm_ctx sm;
+
+    reset();
+    ue_sm_init(&sm, "internet");
+    ue_sm_request_connect(&sm, "internet");
+    assert(tick(&sm, 1000) == UE_SM_RES_NONE && g_est_n == 1);
+    assert(g_est[0].pdu_session_id == 1);
+    assert(g_est[0].pti >= 1 && g_est[0].pti <= 127);
+    for (unsigned k = 1; k <= 4; k++) {
+        assert(tick(&sm, 1000 + 16000u * k) == UE_SM_RES_NONE);
+        assert(g_est_n == k + 1 && g_est[k].pti == g_est[0].pti);
+    }
+    assert(tick(&sm, 1000 + 80000u) == UE_SM_RES_EST_FAILED);
+    assert(sm.state == UE_SM_INACTIVE && g_est_n == 5);
+    printf("  T3580: the host's context runs the same timer ok\n");
+}
+
+/* The PSI the procedure started with is still there once the session is
+ * accepted, and through its release. */
+static void test_psi_kept_after_accept(void)
+{
+    struct ue_sm_ctx sm;
+
+    reset();
+    ims_init(&sm, 5);
+    assert(tick(&sm, 0) == UE_SM_RES_NONE);
+    assert(sm.psi == 5 && sm.pti != 0);
+    ue_sm_on_pdu_session_established(&sm);
+    assert(sm.state == UE_SM_ACTIVE);
+    assert(sm.psi == 5);
+    assert(sm.pti == 0);                        /* the PTI is released */
+
+    /* The host's own, whose PSI is the default one. */
+    ue_sm_init(&sm, "internet");
+    ue_sm_request_connect(&sm, "internet");
+    assert(tick(&sm, 0) == UE_SM_RES_NONE && sm.psi == 1);
+    ue_sm_on_pdu_session_established(&sm);
+    assert(sm.state == UE_SM_ACTIVE && sm.psi == 1);
+    ue_sm_request_disconnect(&sm);
+    assert(tick(&sm, 10) == UE_SM_RES_NONE);
+    assert(sm.state == UE_SM_RELEASING && g_rel_n == 1);
+    assert(g_rel[0].pdu_session_id == 1);       /* released under its PSI */
+    printf("  the PSI is kept from the request to the release ok\n");
+}
+
+/*
+ * A request that could not leave (no NAS security context) runs no T3580:
+ * however long it waits, no expiry is counted and nothing is
+ * retransmitted; once a context is active the request is sent and the
+ * timer starts from that send.
+ */
+static void test_t3580_waits_for_the_send(void)
+{
+    struct ue_sm_ctx sm;
+
+    reset();
+    g_security = false;
+    ims_init(&sm, 2);
+    assert(tick(&sm, 0) == UE_SM_RES_NONE);
+    assert(sm.state == UE_SM_ESTABLISHING && sm.request_unsent);
+    assert(sm.next_step_deadline_ms == 0 && g_est_n == 0);
+    for (uint64_t t = 1000; t <= 200000; t += 7000)
+        assert(tick(&sm, t) == UE_SM_RES_NONE);
+    assert(sm.est_retx_count == 0 && sm.next_step_deadline_ms == 0);
+    assert(g_est_n == 0 && sm.state == UE_SM_ESTABLISHING);
+
+    g_security = true;
+    assert(tick(&sm, 300000) == UE_SM_RES_NONE);
+    assert(g_est_n == 1 && !sm.request_unsent);
+    assert(sm.next_step_deadline_ms == 300000 + 16000);
+    assert(sm.est_retx_count == 0);
+    assert(tick(&sm, 315999) == UE_SM_RES_NONE && g_est_n == 1);
+    assert(tick(&sm, 316000) == UE_SM_RES_NONE && g_est_n == 2);
+    assert(g_est[1].pti == g_est[0].pti);
+    printf("  T3580 runs from the send, not while the request is held ok\n");
+}
+
+/*
+ * An expiry while the connection cannot carry NAS signalling (n1_held)
+ * counts once and waits: the retransmission leaves with the connection,
+ * with the same PSI and PTI, and the timer restarts from it.
+ */
+static void test_t3580_expiry_waits_for_n1(void)
+{
+    struct ue_sm_ctx sm;
+
+    reset();
+    ims_init(&sm, 2);
+    assert(tick(&sm, 0) == UE_SM_RES_NONE && g_est_n == 1);
+    for (uint64_t t = 16000; t <= 70000; t += 9000)
+        assert(ue_sm_tick(&sm, t, true, true, true) == UE_SM_RES_NONE);
+    assert(g_est_n == 1 && sm.est_retx_count == 0);
+    assert(ue_sm_tick(&sm, 71000, true, true, false) == UE_SM_RES_NONE);
+    assert(g_est_n == 2 && sm.est_retx_count == 1);
+    assert(g_est[1].pti == g_est[0].pti &&
+           g_est[1].pdu_session_id == g_est[0].pdu_session_id);
+    assert(sm.next_step_deadline_ms == 71000 + 16000);
+    printf("  a T3580 expiry waits for N1 and counts once ok\n");
+}
+
+/* Both contexts at once never share a PTI, and an answer releases it. */
+static void test_pti_ranges_do_not_meet(void)
+{
+    struct ue_sm_ctx host, ims;
+
+    reset();
+    ue_sm_init(&host, "internet");
+    ue_sm_request_connect(&host, "internet");
+    ims_init(&ims, 2);
+    assert(tick(&host, 0) == UE_SM_RES_NONE);
+    assert(tick(&ims, 0) == UE_SM_RES_NONE);
+    assert(host.pti != 0 && ims.pti != 0 && host.pti != ims.pti);
+    ue_sm_on_pdu_session_reject(&ims, UE_SM_PDU_REJECT_MISSING_DNN);
+    assert(ims.state == UE_SM_INACTIVE && ims.pti == 0);
+    assert(host.state == UE_SM_ESTABLISHING && host.pti != 0);
+    printf("  the two contexts use distinct PTIs ok\n");
+}
+
+int main(void)
+{
+    test_t3580_four_retx_then_abort();
+    test_t3580_host_context();
+    test_psi_kept_after_accept();
+    test_t3580_waits_for_the_send();
+    test_t3580_expiry_waits_for_n1();
+    test_pti_ranges_do_not_meet();
+    printf("ue_sm_test: all passed\n");
+    return 0;
+}

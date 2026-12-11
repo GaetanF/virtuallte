@@ -1117,9 +1117,10 @@ static void test_overflow_session_request_not_sent(void)
 /*
  * SM's own establishment refused at the UL COUNT's wrap (the host asks to
  * connect, UL COUNT 0xffffff): nothing leaves, N1 is released locally and
- * the ngKSI deleted at the end of that tick, and the request waits under
- * T3580 with no context: one establishment attempt, no uplink, and the
- * engine settles rather than starting the procedure again on every tick.
+ * the ngKSI deleted at the end of that tick, and the request waits for a
+ * context (T3580 runs from the send, not before): one establishment
+ * attempt, no uplink, and the engine settles rather than starting the
+ * procedure again on every tick.
  */
 static void test_overflow_own_request_waits(void)
 {
@@ -3801,7 +3802,7 @@ static void test_idle_update_is_integrity_protected(void)
     assert(rig_register(&r, &s));
     bind_host_session(&r.e);
     r.e.ctx.sm.state = UE_SM_ACTIVE;
-    r.e.ctx.sm.session_id = 1;
+    r.e.ctx.sm.psi = 1;
     ue_context_refresh_snapshot(&r.e.ctx);
     rig_send_rrc_release(&r);
     (void)rig_pump(&r, 300, NULL);
@@ -3926,7 +3927,7 @@ static void test_smc_container_is_the_sent_request(void)
     assert(rig_register(&r, &s));
     bind_host_session(&r.e);
     r.e.ctx.sm.state = UE_SM_ACTIVE;
-    r.e.ctx.sm.session_id = 1;
+    r.e.ctx.sm.psi = 1;
     ue_context_refresh_snapshot(&r.e.ctx);
     rig_send_rrc_release(&r);
     (void)rig_pump(&r, 300, NULL);
@@ -4912,7 +4913,7 @@ static void registered_with_session(struct engine_rig *r, struct rig_sec *s)
     assert(rig_register(r, s));
     bind_host_session(&r->e);
     r->e.ctx.sm.state = UE_SM_ACTIVE;
-    r->e.ctx.sm.session_id = 1;
+    r->e.ctx.sm.psi = 1;
     ue_context_refresh_snapshot(&r->e.ctx);
     assert(r->e.ctx.up.has_session);
 }
@@ -7150,7 +7151,7 @@ static void test_rls_loss_keeps_ims_session(void)
 
     rls_lose_cell(&r);
     assert(r.e.ctx.mm.state == UE_MM_REGISTERED_HOME);
-    assert(r.e.ctx.ims_pdu_active);
+    assert((r.e.ctx.sm_ims.state == UE_SM_ACTIVE));
     assert(r.e.ctx.sm.state == UE_SM_ACTIVE);
     assert(ue_engine_snapshot(&r.e)->host_session_gen == gen0);
     assert(ue_engine_snapshot(&r.e)->ims_session_gen == ims0);
@@ -7787,11 +7788,11 @@ static uint8_t rig_both_sessions_up(struct engine_rig *r, struct rig_sec *s)
     assert(rig_wait_ul(r, before, 3000));
     n = rig_unprotect_ul(r, s, plain, sizeof(plain));
     assert(n > 0 && ul_sm_type(plain, n, &psi, &pti) == SM_MT_EST_REQUEST);
-    assert(psi == r->e.ctx.ims_psi);
+    assert(psi == r->e.ctx.sm_ims.psi);
     an = build_pdu_accept(acc, sizeof(acc), psi, pti);
     assert(an > 0);
     send_sm_settle(r, s, psi, acc, (size_t)an);
-    assert(r->e.ctx.ims_pdu_active);
+    assert((r->e.ctx.sm_ims.state == UE_SM_ACTIVE));
     return psi;
 }
 
@@ -7843,16 +7844,16 @@ static void test_reject9_on_update_ends_ims_session(void)
     printf("  update reject #9 with IMS up: mm=%d ims active=%d requested=%d "
            "establishing=%d pcscf=%d psi bound=%d ims gen %u -> %u reason=%u "
            "host gen %u -> %u\n", (int)r.e.ctx.mm.state,
-           (int)r.e.ctx.ims_pdu_active, (int)r.e.ctx.ims_pdu_requested,
-           (int)r.e.ctx.ims_pdu_establishing, (int)r.e.ctx.ims_has_pcscf,
+           (int)(r.e.ctx.sm_ims.state == UE_SM_ACTIVE), (int)r.e.ctx.sm_ims.connect_requested,
+           (int)(r.e.ctx.sm_ims.state == UE_SM_ESTABLISHING), (int)r.e.ctx.ims_has_pcscf,
            (int)r.e.ctx.up.sessions[ims_psi].used, (unsigned)ims0,
            (unsigned)ue_engine_snapshot(&r.e)->ims_session_gen,
            (unsigned)ue_engine_snapshot(&r.e)->ims_release_reason,
            (unsigned)host0,
            (unsigned)ue_engine_snapshot(&r.e)->host_session_gen);
     assert(r.e.ctx.mm.state == UE_MM_DEREGISTERED);
-    assert(!r.e.ctx.ims_pdu_active && !r.e.ctx.ims_pdu_requested &&
-           !r.e.ctx.ims_pdu_establishing && !r.e.ctx.ims_has_pcscf);
+    assert(r.e.ctx.sm_ims.state == UE_SM_INACTIVE &&
+           !r.e.ctx.sm_ims.connect_requested && !r.e.ctx.ims_has_pcscf);
     assert(!r.e.ctx.up.sessions[ims_psi].used);
     assert(!ue_engine_snapshot(&r.e)->ims_pdu_active);
     assert(ue_engine_snapshot(&r.e)->ims_session_gen == ims0 + 1);
@@ -7904,14 +7905,14 @@ static void test_reject22_on_update_keeps_sessions(void)
            "active=%d gens host %u -> %u ims %u -> %u\n",
            (int)r.e.ctx.mm.state, (int)r.e.ctx.mm.substate,
            (int)r.e.ctx.sm.state, (int)r.e.ctx.up.has_session,
-           (int)r.e.ctx.ims_pdu_active, (unsigned)host0,
+           (int)(r.e.ctx.sm_ims.state == UE_SM_ACTIVE), (unsigned)host0,
            (unsigned)ue_engine_snapshot(&r.e)->host_session_gen,
            (unsigned)ims0,
            (unsigned)ue_engine_snapshot(&r.e)->ims_session_gen);
     assert(r.e.ctx.mm.state == UE_MM_REGISTERED_HOME);
     assert(r.e.ctx.mm.substate == UE_MM_SUB_ATTEMPTING_REGISTRATION_UPDATE);
     assert(r.e.ctx.sm.state == UE_SM_ACTIVE && r.e.ctx.up.has_session);
-    assert(r.e.ctx.ims_pdu_active && r.e.ctx.up.sessions[ims_psi].used);
+    assert((r.e.ctx.sm_ims.state == UE_SM_ACTIVE) && r.e.ctx.up.sessions[ims_psi].used);
     assert(ue_engine_snapshot(&r.e)->host_session_gen == host0);
     assert(ue_engine_snapshot(&r.e)->ims_session_gen == ims0);
 
@@ -7967,12 +7968,12 @@ static void test_accept_pdu_status_releases_inactive(void)
            "%u; ims active=%d gen %u -> %u\n", (int)r.e.ctx.up.has_session,
            (unsigned)ue_engine_snapshot(&r.e)->host_release_reason,
            (unsigned)host0, (unsigned)ue_engine_snapshot(&r.e)->host_session_gen,
-           (int)r.e.ctx.ims_pdu_active, (unsigned)ims0,
+           (int)(r.e.ctx.sm_ims.state == UE_SM_ACTIVE), (unsigned)ims0,
            (unsigned)ue_engine_snapshot(&r.e)->ims_session_gen);
     assert(!r.e.ctx.up.has_session);
     assert(ue_engine_snapshot(&r.e)->host_release_reason == UE_DROP_PDU_STATUS);
     assert(ue_engine_snapshot(&r.e)->host_session_gen == host0 + 1);
-    assert(r.e.ctx.ims_pdu_active && r.e.ctx.up.sessions[ims_psi].used);
+    assert((r.e.ctx.sm_ims.state == UE_SM_ACTIVE) && r.e.ctx.up.sessions[ims_psi].used);
     assert(ue_engine_snapshot(&r.e)->ims_session_gen == ims0);
 
     (void)ue_engine_set_radio(&r.e, false);
@@ -7992,7 +7993,7 @@ static void test_accept_without_pdu_status_keeps_all(void)
     host0 = ue_engine_snapshot(&r.e)->host_session_gen;
 
     update_accept_with_status(&r, &s, false, 0);
-    assert(r.e.ctx.up.has_session && r.e.ctx.ims_pdu_active);
+    assert(r.e.ctx.up.has_session && (r.e.ctx.sm_ims.state == UE_SM_ACTIVE));
     assert(ue_engine_snapshot(&r.e)->host_session_gen == host0);
     assert(ue_engine_snapshot(&r.e)->ims_session_gen == ims0);
 
@@ -8014,7 +8015,7 @@ static void test_accept_all_inactive_drops_both(void)
     host0 = ue_engine_snapshot(&r.e)->host_session_gen;
 
     update_accept_with_status(&r, &s, true, 0x0000);
-    assert(!r.e.ctx.up.has_session && !r.e.ctx.ims_pdu_active);
+    assert(!r.e.ctx.up.has_session && !(r.e.ctx.sm_ims.state == UE_SM_ACTIVE));
     assert(ue_engine_snapshot(&r.e)->host_session_gen == host0 + 1);
     assert(ue_engine_snapshot(&r.e)->ims_session_gen == ims0 + 1);
     assert(ue_engine_snapshot(&r.e)->host_release_reason == UE_DROP_PDU_STATUS);
@@ -8044,12 +8045,12 @@ static void test_accept_pdu_status_spares_establishing_ims(void)
     assert(rig_wait_ul(&r, before, 3000));
     n = rig_unprotect_ul(&r, &s, plain, sizeof(plain));
     assert(n > 0 && ul_sm_type(plain, n, &psi, &pti) == SM_MT_EST_REQUEST);
-    assert(r.e.ctx.ims_pdu_establishing && !r.e.ctx.ims_pdu_active);
+    assert((r.e.ctx.sm_ims.state == UE_SM_ESTABLISHING) && !(r.e.ctx.sm_ims.state == UE_SM_ACTIVE));
     ims0 = ue_engine_snapshot(&r.e)->ims_session_gen;
 
     update_accept_with_status(&r, &s, true, 0x0002);   /* PSI 1 only */
     assert(r.e.ctx.up.has_session);
-    assert(r.e.ctx.ims_pdu_establishing);
+    assert((r.e.ctx.sm_ims.state == UE_SM_ESTABLISHING));
     assert(ue_engine_snapshot(&r.e)->ims_session_gen == ims0);
 
     (void)ue_engine_set_radio(&r.e, false);
@@ -8064,17 +8065,12 @@ static void test_accept_pdu_status_spares_establishing_ims(void)
  * its NAS message container (§4.4.6 b 1). -1 when the request carries no
  * such IE.
  */
-static int idle_update_status(struct engine_rig *r, struct rig_sec *s)
+static int setup_request_pdu_status(struct engine_rig *r, struct rig_sec *s)
 {
     uint8_t plain[256], val[256];
     size_t p, vlen, ie;
     int n;
 
-    rig_send_rrc_release(r);
-    (void)rig_pump(r, 300, NULL);
-    setups_wanted = r->setup_completes + 1;
-    assert(ue_engine_request_mobility_update(&r->e) == 0);
-    assert(rig_pump(r, 5000, setups_reached));
     n = rig_unprotect_ul_pdu(s, r->last_setup_nas, r->last_setup_nas_len,
                              plain, sizeof(plain));
     assert(n > 0 && plain[2] == 0x41);
@@ -8090,6 +8086,16 @@ static int idle_update_status(struct engine_rig *r, struct rig_sec *s)
     return ie ? (val[ie + 2] | (val[ie + 3] << 8)) : -1;
 }
 
+static int idle_update_status(struct engine_rig *r, struct rig_sec *s)
+{
+    rig_send_rrc_release(r);
+    (void)rig_pump(r, 300, NULL);
+    setups_wanted = r->setup_completes + 1;
+    assert(ue_engine_request_mobility_update(&r->e) == 0);
+    assert(rig_pump(r, 5000, setups_reached));
+    return setup_request_pdu_status(r, s);
+}
+
 /* The update's PDU session status names the established host session and
  * the IMS one (their PSIs, 1 and 2); a session ended leaves its bit clear. */
 static void test_update_request_reports_established_sessions(void)
@@ -8100,7 +8106,7 @@ static void test_update_request_reports_established_sessions(void)
 
     rig_init(&r, "208010123456789");
     (void)rig_both_sessions_up(&r, &s);
-    assert(r.e.ctx.up.host_psi == 1 && r.e.ctx.ims_psi == 2);
+    assert(r.e.ctx.up.host_psi == 1 && r.e.ctx.sm_ims.psi == 2);
     r.e.ctx.data_wanted = false;
     status = idle_update_status(&r, &s);
     printf("  update from idle, both up: PDU session status 0x%04x\n", status);
@@ -8164,10 +8170,10 @@ static void test_initial_accept_pdu_status_not_applied(void)
     (void)rig_settle(&r);
     printf("  initial Accept status 0: host has_session=%d ims active=%d "
            "gens host %u -> %u ims %u -> %u\n", (int)r.e.ctx.up.has_session,
-           (int)r.e.ctx.ims_pdu_active, (unsigned)host0,
+           (int)(r.e.ctx.sm_ims.state == UE_SM_ACTIVE), (unsigned)host0,
            (unsigned)ue_engine_snapshot(&r.e)->host_session_gen,
            (unsigned)ims0, (unsigned)ue_engine_snapshot(&r.e)->ims_session_gen);
-    assert(r.e.ctx.up.has_session && r.e.ctx.ims_pdu_active);
+    assert(r.e.ctx.up.has_session && (r.e.ctx.sm_ims.state == UE_SM_ACTIVE));
     assert(ue_engine_snapshot(&r.e)->host_session_gen == host0);
     assert(ue_engine_snapshot(&r.e)->ims_session_gen == ims0);
 
@@ -8256,7 +8262,7 @@ static void test_ue_dereg_releases_sessions_and_stays_deregistered(void)
     assert(ue_engine_snapshot(&r.e)->ims_session_gen == ims0 + 1);
     assert(ue_engine_snapshot(&r.e)->ims_release_reason == UE_DROP_UE_RELEASE);
     assert(!r.e.ctx.up.has_session && !r.e.ctx.up.sessions[ims_psi].used);
-    assert(r.e.ctx.sm.state == UE_SM_INACTIVE && !r.e.ctx.ims_pdu_active);
+    assert(r.e.ctx.sm.state == UE_SM_INACTIVE && !(r.e.ctx.sm_ims.state == UE_SM_ACTIVE));
     assert(ue_nas_timer_running(&r.e.ctx.mm.timers.t3521));
     assert(r.e.ctx.mm.procedure == UE_MM_PROC_DEREGISTRATION);
 
@@ -10427,7 +10433,7 @@ static void test_ims_pdu_request_in_idle_uses_sr(void)
     before = r.ul_nas;
     setups_wanted = r.setup_completes + 1;
     assert(ue_engine_request_ims_pdu(&r.e) == 0);
-    assert(r.e.ctx.ims_pdu_requested);
+    assert(r.e.ctx.sm_ims.connect_requested);
     assert(ue_engine_request_ims_pdu(&r.e) == 0);   /* asked again: no second */
     (void)rig_settle(&r);
     assert(r.ul_nas == before && r.e.ctx.rrc_state == UE_RRC_SETUP_REQUESTED);
@@ -10438,11 +10444,398 @@ static void test_ims_pdu_request_in_idle_uses_sr(void)
     assert(rig_wait_ul(&r, before, 3000));
     n = rig_unprotect_ul(&r, &s, plain, sizeof(plain));
     assert(n > 0 && ul_sm_type(plain, n, &psi, &pti) == SM_MT_EST_REQUEST);
-    assert(psi == r.e.ctx.ims_psi && r.setup_requests == req0 + 1);
+    assert(psi == r.e.ctx.sm_ims.psi && r.setup_requests == req0 + 1);
     (void)ue_engine_set_radio(&r.e, false);
     rig_deinit(&r);
     printf("  an IMS PDU session wanted in idle: held, service request, "
            "establishment request ok\n");
+}
+
+/*
+ * The IMS PDU session's establishment request, sent and never answered,
+ * runs T3580 (TS 24.501 §6.4.1.6 a, §10.3: 16 s) as the host's does: the
+ * request is retransmitted on each of the first four expiries with its PSI
+ * and PTI, the fifth ends the procedure. The session never existed: its
+ * generation does not move, the failure is the snapshot's last end (reason,
+ * no 5GSM cause), the host's session is untouched, and an idle tick arms
+ * nothing (the progress mark stays).
+ */
+static void test_ims_t3580_retransmits(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    struct ue_engine_progress a, b;
+    uint8_t plain[256], psi, pti, psi1, pti1;
+    uint32_t ims0, host0;
+    uint64_t due, prev_due;
+    int before, n;
+
+    rig_init(&r, "208010123456789");
+    (void)rig_host_session_up(&r, &s);
+    host0 = ue_engine_snapshot(&r.e)->host_session_gen;
+    ims0 = ue_engine_snapshot(&r.e)->ims_session_gen;
+
+    before = r.ul_nas;
+    assert(ue_engine_request_ims_pdu(&r.e) == 0);
+    (void)rig_settle(&r);
+    assert(rig_wait_ul(&r, before, 3000));
+    n = rig_unprotect_ul(&r, &s, plain, sizeof(plain));
+    assert(n > 0 && ul_sm_type(plain, n, &psi1, &pti1) == SM_MT_EST_REQUEST);
+    assert(psi1 == r.e.ctx.sm_ims.psi && pti1 == r.e.ctx.sm_ims.pti);
+    assert(psi1 != r.e.ctx.up.host_psi && pti1 != 0);
+    assert(ue_engine_snapshot(&r.e)->ims_sm_state == UE_SM_ESTABLISHING);
+    prev_due = r.e.ctx.sm_ims.next_step_deadline_ms;
+    assert(prev_due != 0 && ue_engine_next_deadline(&r.e) <= prev_due);
+
+    /* An idle tick re-arms nothing: the mark is the same. */
+    (void)rig_settle(&r);
+    ue_engine_progress_mark(&r.e, &a);
+    rig_tick(&r);
+    ue_engine_progress_mark(&r.e, &b);
+    assert(memcmp(&a, &b, sizeof(a)) == 0);
+    assert(r.e.ctx.sm_ims.next_step_deadline_ms == prev_due);
+
+    for (unsigned k = 1; k <= 4; k++) {
+        before = r.ul_nas;
+        due = r.e.ctx.sm_ims.next_step_deadline_ms;
+        assert(due > rig_now(&r));
+        (void)rig_run_until(&r, due - rig_now(&r) + 100, 100, NULL);
+        assert(rig_wait_ul(&r, before, 3000));
+        n = rig_unprotect_ul(&r, &s, plain, sizeof(plain));
+        assert(n > 0 && ul_sm_type(plain, n, &psi, &pti) == SM_MT_EST_REQUEST);
+        assert(psi == psi1 && pti == pti1);
+        assert(r.e.ctx.sm_ims.est_retx_count == k);
+        /* 16 s from the expiry that sent it (a step of 100 ms of slack). */
+        assert(r.e.ctx.sm_ims.next_step_deadline_ms >= due + 16000 &&
+               r.e.ctx.sm_ims.next_step_deadline_ms < due + 16000 + 1000);
+        assert(r.e.ctx.sm_ims.state == UE_SM_ESTABLISHING);
+        prev_due = r.e.ctx.sm_ims.next_step_deadline_ms;
+    }
+    /* The fifth expiry: no sixth request, the procedure is over. */
+    before = r.ul_nas;
+    (void)rig_run_until(&r, prev_due - rig_now(&r) + 100, 100, NULL);
+    (void)rig_settle(&r);
+    assert(r.e.ctx.sm_ims.state == UE_SM_INACTIVE);
+    assert(r.e.ctx.sm_ims.pti == 0 && r.e.ctx.sm_ims.est_retx_count == 0);
+    assert(!r.e.ctx.sm_ims.connect_requested);
+    assert(ue_engine_snapshot(&r.e)->ims_sm_state == UE_SM_INACTIVE);
+    assert(ue_engine_snapshot(&r.e)->ims_release_reason == UE_DROP_EST_FAILED);
+    assert(ue_engine_snapshot(&r.e)->ims_session_gen == ims0);
+    assert(ue_engine_snapshot(&r.e)->host_session_gen == host0);
+    assert(r.e.ctx.sm.state == UE_SM_ACTIVE && r.e.ctx.up.has_session);
+    (void)rig_run_until(&r, 20000, 500, NULL);
+    (void)rig_settle(&r);
+    assert(r.ul_nas == before);
+    assert(ue_engine_next_deadline(&r.e) == UINT64_MAX ||
+           ue_engine_next_deadline(&r.e) > rig_now(&r));
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  IMS T3580: four retransmissions with the same PSI and PTI, "
+           "the fifth expiry ends it ok\n");
+}
+
+/*
+ * An IMS Reject ends the establishment as the host's does: the PTI and PSI
+ * it answers are the request's, the failure is recorded with the network's
+ * 5GSM cause, and no generation moves. A Reject with another PTI is not
+ * its answer.
+ */
+static void test_ims_reject_records_failure_only(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint8_t plain[256], rej[16], psi, pti;
+    uint32_t ims0;
+    int before, n, rn;
+
+    rig_init(&r, "208010123456789");
+    (void)rig_host_session_up(&r, &s);
+    ims0 = ue_engine_snapshot(&r.e)->ims_session_gen;
+    before = r.ul_nas;
+    assert(ue_engine_request_ims_pdu(&r.e) == 0);
+    (void)rig_settle(&r);
+    assert(rig_wait_ul(&r, before, 3000));
+    n = rig_unprotect_ul(&r, &s, plain, sizeof(plain));
+    assert(n > 0 && ul_sm_type(plain, n, &psi, &pti) == SM_MT_EST_REQUEST);
+
+    rn = nb_sm_est_reject(rej, sizeof(rej), psi, (uint8_t)(pti + 1), 26, -1);
+    assert(rn > 0);
+    send_sm_settle(&r, &s, psi, rej, (size_t)rn);
+    assert(r.e.ctx.sm_ims.state == UE_SM_ESTABLISHING);   /* not its answer */
+
+    rn = nb_sm_est_reject(rej, sizeof(rej), psi, pti, 26, -1);
+    assert(rn > 0);
+    send_sm_settle(&r, &s, psi, rej, (size_t)rn);
+    assert(r.e.ctx.sm_ims.state == UE_SM_INACTIVE &&
+           !r.e.ctx.sm_ims.connect_requested && r.e.ctx.sm_ims.pti == 0);
+    assert(ue_engine_snapshot(&r.e)->ims_release_reason == UE_DROP_EST_FAILED);
+    assert(ue_engine_snapshot(&r.e)->ims_release_cause == 26);
+    assert(ue_engine_snapshot(&r.e)->ims_session_gen == ims0);
+    assert(r.e.ctx.sm.state == UE_SM_ACTIVE);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  an IMS Reject records the failure, no generation ok\n");
+}
+
+/*
+ * T3580 expiring while the UE is in 5GMM-IDLE (the release of N1 came
+ * after the request left): the retransmission needs the connection, so
+ * one service request brings it (§5.6.1.1), and the request then leaves
+ * with the PSI and PTI it had. For the host's context and the IMS one.
+ */
+static void t3580_retx_while_idle(bool ims)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint8_t plain[256], acc[16], psi, pti, psi1, pti1;
+    uint8_t host = 0;
+    uint64_t due;
+    int before, n, req0, an;
+    struct ue_sm_ctx *sm;
+
+    rig_init(&r, "208010123456789");
+    assert(rig_register_accept(&r, &s, UE_NIA2, UE_NEA2, accept_guti_tai,
+                               sizeof(accept_guti_tai)));
+    if (ims) {
+        host = rig_host_session_establish(&r, &s);
+        sm = &r.e.ctx.sm_ims;
+    } else {
+        sm = &r.e.ctx.sm;
+    }
+    before = r.ul_nas;
+    if (ims)
+        assert(ue_engine_request_ims_pdu(&r.e) == 0);
+    else
+        r.e.ctx.data_wanted = true;
+    (void)rig_settle(&r);
+    assert(rig_wait_ul(&r, before, 3000));
+    n = rig_unprotect_ul(&r, &s, plain, sizeof(plain));
+    assert(n > 0 && ul_sm_type(plain, n, &psi1, &pti1) == SM_MT_EST_REQUEST);
+    assert(sm->state == UE_SM_ESTABLISHING && sm->pti == pti1);
+    if (!ims)
+        host = psi1;
+
+    rig_send_rrc_release(&r);
+    assert(rig_pump(&r, 3000, rrc_idle));
+    assert(!r.e.ctx.n1_connected && sm->state == UE_SM_ESTABLISHING);
+    req0 = r.setup_requests;
+    before = r.ul_nas;
+    due = sm->next_step_deadline_ms;
+    assert(due > rig_now(&r));
+
+    /* Idle up to the expiry: nothing leaves. The expiry asks for the
+     * connection, once. */
+    setups_wanted = r.setup_completes + 1;
+    (void)rig_run_until(&r, due - rig_now(&r) + 200, 100, NULL);
+    assert(rig_pump(&r, 5000, setups_reached));
+    assert(r.setup_requests == req0 + 1);
+    assert(r.e.ctx.mm.procedure == UE_MM_PROC_SERVICE_REQUEST);
+    assert(r.ul_nas == before && sm->est_retx_count == 0);
+
+    an = nb_service_accept(acc, sizeof(acc), true, (uint16_t)(1u << host));
+    assert(an > 0);
+    send_protected_settle(&r, &s, acc, (size_t)an);
+    assert(rig_wait_ul(&r, before, 3000));
+    n = rig_unprotect_ul(&r, &s, plain, sizeof(plain));
+    assert(n > 0 && ul_sm_type(plain, n, &psi, &pti) == SM_MT_EST_REQUEST);
+    assert(psi == psi1 && pti == pti1);
+    assert(sm->est_retx_count == 1 && r.setup_requests == req0 + 1);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+}
+
+static void test_t3580_retx_while_idle_goes_through_sr(void)
+{
+    t3580_retx_while_idle(false);
+    printf("  a host T3580 expiry in idle: one service request, then the "
+           "same request ok\n");
+    t3580_retx_while_idle(true);
+    printf("  an IMS T3580 expiry in idle: one service request, then the "
+           "same request ok\n");
+}
+
+/*
+ * T3580 running for the IMS request when the radio link fails: nothing is
+ * sent while there is no cell, however far T3580's expiry is passed; once
+ * the cell is back the connection is made again (one service request) and
+ * the retransmission keeps the PSI and the PTI. The session survives the
+ * interruption, with its generation.
+ */
+static void test_ims_t3580_across_rlf_keeps_psi_pti(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint8_t plain[256], acc[16], psi, pti, psi1, pti1, host;
+    uint32_t ims0;
+    uint64_t due;
+    int before, n, req0, an;
+
+    rig_init(&r, "208010123456789");
+    assert(rig_register_accept(&r, &s, UE_NIA2, UE_NEA2, accept_guti_tai,
+                               sizeof(accept_guti_tai)));
+    host = rig_host_session_establish(&r, &s);
+    ims0 = ue_engine_snapshot(&r.e)->ims_session_gen;
+    before = r.ul_nas;
+    assert(ue_engine_request_ims_pdu(&r.e) == 0);
+    (void)rig_settle(&r);
+    assert(rig_wait_ul(&r, before, 3000));
+    n = rig_unprotect_ul(&r, &s, plain, sizeof(plain));
+    assert(n > 0 && ul_sm_type(plain, n, &psi1, &pti1) == SM_MT_EST_REQUEST);
+
+    rls_lose_cell(&r);
+    assert(r.e.ctx.mm.state == UE_MM_REGISTERED_HOME);
+    assert(r.e.ctx.sm_ims.state == UE_SM_ESTABLISHING);
+    req0 = r.setup_requests;
+    before = r.ul_nas;
+    due = r.e.ctx.sm_ims.next_step_deadline_ms;
+    assert(due > rig_now(&r));
+    /* Past the expiry with no cell: nothing sent, the expiry waits. */
+    (void)rig_run_until(&r, due - rig_now(&r) + 3000, 100, NULL);
+    (void)rig_settle(&r);
+    assert(rig_now(&r) > due);
+    assert(r.ul_nas == before && r.setup_requests == req0);
+    assert(r.e.ctx.sm_ims.pti == pti1 && r.e.ctx.sm_ims.psi == psi1);
+    assert(r.e.ctx.sm_ims.state == UE_SM_ESTABLISHING);
+
+    /* The cell is back: the connection, then the same request. */
+    r.answer_hb = true;
+    setups_wanted = r.setup_completes + 1;
+    assert(rig_pump(&r, 8000, setups_reached));
+    assert(r.e.ctx.mm.procedure == UE_MM_PROC_SERVICE_REQUEST);
+    assert(r.ul_nas == before);
+    an = nb_service_accept(acc, sizeof(acc), true, (uint16_t)(1u << host));
+    assert(an > 0);
+    send_protected_settle(&r, &s, acc, (size_t)an);
+    assert(rig_wait_ul(&r, before, 3000));
+    n = rig_unprotect_ul(&r, &s, plain, sizeof(plain));
+    assert(n > 0 && ul_sm_type(plain, n, &psi, &pti) == SM_MT_EST_REQUEST);
+    assert(psi == psi1 && pti == pti1);
+    assert(r.e.ctx.sm_ims.est_retx_count == 1);
+    assert(ue_engine_snapshot(&r.e)->ims_session_gen == ims0);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  an IMS T3580 across a radio link failure keeps its PSI and "
+           "PTI ok\n");
+}
+
+/*
+ * No NAS signalling is initiated while T3540 holds after an Accept
+ * (§5.3.1.3 b): neither of the two contexts' establishment requests leaves,
+ * nor does a T3580 retransmission that falls due; the network's signalling
+ * on the connection stops T3540 and they go, with the PSI and PTI they had.
+ */
+static void test_t3540_holds_both_contexts_requests(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint8_t pti_h, pti_i;
+    uint64_t due;
+    int before;
+
+    rig_registered_in_t3540(&r, &s);
+    before = r.ul_nas;
+    assert(ue_engine_request_connect(&r.e, "internet") == 0);
+    assert(ue_engine_request_ims_pdu(&r.e) == 0);
+    (void)rig_pump(&r, 300, NULL);
+    (void)rig_settle(&r);
+    assert(r.ul_nas == before);
+    assert(r.e.ctx.sm.state == UE_SM_INACTIVE &&
+           r.e.ctx.sm_ims.state == UE_SM_INACTIVE);
+
+    /* The network signals: T3540 stops, both requests leave. */
+    send_protected_settle(&r, &s, (const uint8_t[]){ 0x7e, 0x00, 0x54, 0xd1 },
+                          4);
+    assert(!ue_nas_timer_running(&r.e.ctx.mm.timers.t3540));
+    assert(rig_pump(&r, 2000, sm_establishing));
+    (void)rig_settle(&r);
+    (void)rig_pump(&r, 300, NULL);
+    assert(r.ul_nas == before + 3);        /* the Complete, then both requests */
+    assert(r.e.ctx.sm.state == UE_SM_ESTABLISHING &&
+           r.e.ctx.sm_ims.state == UE_SM_ESTABLISHING);
+    pti_h = r.e.ctx.sm.pti;
+    pti_i = r.e.ctx.sm_ims.pti;
+    assert(pti_h != 0 && pti_i != 0 && pti_h != pti_i);
+
+    /* T3540 running again over the expiries: no retransmission. */
+    due = r.e.ctx.sm.next_step_deadline_ms;
+    if (r.e.ctx.sm_ims.next_step_deadline_ms > due)
+        due = r.e.ctx.sm_ims.next_step_deadline_ms;
+    (void)rig_run_until(&r, due - rig_now(&r) - 5000, 100, NULL);
+    (void)rig_settle(&r);
+    ue_mm_start_t3540_after_accept(&r.e.ctx.mm, rig_now(&r));
+    before = r.ul_nas;
+    (void)rig_run_until(&r, due - rig_now(&r) + 1000, 100, NULL);
+    (void)rig_settle(&r);
+    assert(rig_now(&r) > due);
+    assert(ue_nas_timer_running(&r.e.ctx.mm.timers.t3540));
+    assert(r.ul_nas == before);
+    assert(r.e.ctx.sm.est_retx_count == 0 &&
+           r.e.ctx.sm_ims.est_retx_count == 0);
+    send_protected_settle(&r, &s, (const uint8_t[]){ 0x7e, 0x00, 0x54, 0xd1 },
+                          4);
+    assert(!ue_nas_timer_running(&r.e.ctx.mm.timers.t3540));
+    (void)rig_settle(&r);
+    (void)rig_pump(&r, 300, NULL);
+    assert(r.ul_nas == before + 3);        /* the Complete, then both again */
+    assert(r.e.ctx.sm.est_retx_count == 1 &&
+           r.e.ctx.sm_ims.est_retx_count == 1);
+    assert(r.e.ctx.sm.pti == pti_h && r.e.ctx.sm_ims.pti == pti_i);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  T3540 holds both contexts' requests and their T3580 "
+           "retransmissions ok\n");
+}
+
+/*
+ * An update from 5GMM-IDLE names, in its PDU session status, the sessions
+ * not inactive in the UE, each from its own 5GSM context (§9.11.3.44): the
+ * IMS request that has not started (waiting for the connection) is not one,
+ * the one sent and waiting for its answer is.
+ */
+static void test_update_status_follows_ims_context(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint8_t host;
+    int status;
+
+    host = sr_idle_ue(&r, &s);
+    setups_wanted = r.setup_completes + 1;
+    assert(ue_engine_request_mobility_update(&r.e) == 0);
+    assert(ue_engine_request_ims_pdu(&r.e) == 0);
+    assert(r.e.ctx.sm_ims.state == UE_SM_INACTIVE);
+    assert(rig_pump(&r, 5000, setups_reached));
+    status = setup_request_pdu_status(&r, &s);
+    printf("  update from idle, IMS not started: PDU session status 0x%04x\n",
+           status);
+    assert(status == (1 << host));
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+
+    /* Sent, unanswered, then idle: the session is not inactive. */
+    rig_init(&r, "208010123456789");
+    (void)rig_host_session_up(&r, &s);
+    {
+        int before = r.ul_nas;
+
+        assert(ue_engine_request_ims_pdu(&r.e) == 0);
+        (void)rig_settle(&r);
+        assert(rig_wait_ul(&r, before, 3000));
+    }
+    assert(r.e.ctx.sm_ims.state == UE_SM_ESTABLISHING);
+    r.e.ctx.data_wanted = false;
+    status = idle_update_status(&r, &s);
+    printf("  update from idle, IMS request out: PDU session status 0x%04x\n",
+           status);
+    assert(status == 0x0006);
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  the update's PDU session status follows the IMS context ok\n");
 }
 
 /*
@@ -10532,31 +10925,6 @@ static void test_ims_data_in_idle_resumes_its_session_only(void)
     (void)ue_engine_set_radio(&r.e, false);
     rig_deinit(&r);
     printf("  IMS data in idle: its session alone is set up again ok\n");
-}
-
-/* One message is held: a second finds the place taken, is refused and
- * counted, and the first is not touched. */
-static void test_nas_hold_second_message_refused(void)
-{
-    static struct engine_rig r;
-    struct rig_sec s;
-    uint8_t first[8];
-    uint16_t len;
-
-    (void)sr_idle_ue(&r, &s);
-    assert(ue_engine_request_ims_pdu(&r.e) == 0);
-    len = r.e.ctx.nas_hold.len;
-    assert(len > 0);
-    memcpy(first, r.e.ctx.nas_hold.buf, sizeof(first));
-    r.e.ctx.ims_pdu_establishing = false;
-    r.e.ctx.ims_pdu_requested = false;
-    assert(ue_engine_request_ims_pdu(&r.e) < 0);
-    assert(r.e.ctx.nas_hold_busy == 1 && r.e.ctx.nas_hold.len == len);
-    assert(memcmp(first, r.e.ctx.nas_hold.buf, sizeof(first)) == 0);
-    (void)ue_engine_set_radio(&r.e, false);
-    assert(r.e.ctx.nas_hold.len == 0);
-    rig_deinit(&r);
-    printf("  a second held message is refused and counted ok\n");
 }
 
 /*
@@ -11147,11 +11515,11 @@ static void test_sr_accept_pdu_status_reconciles(void)
                "ims active=%d gen %u -> %u\n", i,
                (int)r.e.ctx.up.has_session, (unsigned)host0,
                (unsigned)ue_engine_snapshot(&r.e)->host_session_gen,
-               (int)r.e.ctx.ims_pdu_active, (unsigned)ims0,
+               (int)(r.e.ctx.sm_ims.state == UE_SM_ACTIVE), (unsigned)ims0,
                (unsigned)ue_engine_snapshot(&r.e)->ims_session_gen);
         assert(r.e.ctx.mm.procedure == UE_MM_PROC_IDLE);
         assert(r.e.ctx.up.has_session == (i != 0));
-        assert(r.e.ctx.ims_pdu_active == (i != 1));
+        assert((r.e.ctx.sm_ims.state == UE_SM_ACTIVE) == (i != 1));
         assert(ue_engine_snapshot(&r.e)->host_session_gen ==
                host0 + (i == 0 ? 1u : 0u));
         assert(ue_engine_snapshot(&r.e)->ims_session_gen ==
@@ -11191,13 +11559,13 @@ static void test_sr_reject_pdu_status_only_when_protected(void)
                plain ? "plain" : "protected", (int)r.e.ctx.up.has_session,
                (unsigned)host0,
                (unsigned)ue_engine_snapshot(&r.e)->host_session_gen,
-               (int)r.e.ctx.ims_pdu_active, (unsigned)ims0,
+               (int)(r.e.ctx.sm_ims.state == UE_SM_ACTIVE), (unsigned)ims0,
                (unsigned)ue_engine_snapshot(&r.e)->ims_session_gen,
                (int)r.e.ctx.mm.state);
         assert(r.e.ctx.mm.state == UE_MM_REGISTERED_HOME &&
                r.e.ctx.mm.procedure == UE_MM_PROC_IDLE);
         assert(r.e.ctx.up.has_session == (plain != 0));
-        assert(r.e.ctx.ims_pdu_active == (plain != 0));
+        assert((r.e.ctx.sm_ims.state == UE_SM_ACTIVE) == (plain != 0));
         assert(ue_engine_snapshot(&r.e)->host_session_gen ==
                host0 + (plain ? 0u : 1u));
         assert(ue_engine_snapshot(&r.e)->ims_session_gen ==
@@ -11843,7 +12211,7 @@ static void test_back_update_status_covers_host_and_ims(void)
     assert(!up_released(&r.e.ctx.up, ims) &&
            up_released(&r.e.ctx.up, host));
     assert(!ue_up_ul_pending(&r.e.ctx.up));
-    assert(r.e.ctx.sm.state == UE_SM_ACTIVE && r.e.ctx.ims_pdu_active);
+    assert(r.e.ctx.sm.state == UE_SM_ACTIVE && (r.e.ctx.sm_ims.state == UE_SM_ACTIVE));
 
     (void)ue_engine_set_radio(&r.e, false);
     rig_deinit(&r);
@@ -11913,11 +12281,11 @@ static uint8_t trig_m_release(struct engine_rig *r, struct rig_sec *s,
     assert(rig_wait_ul(r, before, 3000));
     n = rig_unprotect_ul(r, s, plain, sizeof(plain));
     assert(n > 0 && ul_sm_type(plain, n, &psi, &pti) == SM_MT_EST_REQUEST);
-    ims = r->e.ctx.ims_psi;
+    ims = r->e.ctx.sm_ims.psi;
     n = build_pdu_accept(acc, sizeof(acc), psi, pti);
     assert(n > 0);
     send_sm_settle(r, s, psi, acc, (size_t)n);
-    assert(r->e.ctx.ims_pdu_active);
+    assert((r->e.ctx.sm_ims.state == UE_SM_ACTIVE));
     sib1_send(r, 1);
     *host = r->e.ctx.up.host_psi;
     before = r->ul_nas;
@@ -13633,9 +14001,9 @@ static void test_paging_triggers_mt_sr(void)
         m = build_pdu_accept(ack, sizeof(ack), psi, pti);
         assert(m > 0);
         send_sm_settle(&r, &s, psi, ack, (size_t)m);
-        assert(r.e.ctx.ims_pdu_active);
+        assert((r.e.ctx.sm_ims.state == UE_SM_ACTIVE));
     }
-    ims = r.e.ctx.ims_psi;
+    ims = r.e.ctx.sm_ims.psi;
     host = r.e.ctx.up.host_psi;
     cnt.n = 0;
     paging_dl_target = &cnt;
@@ -14098,8 +14466,8 @@ static uint8_t paging_two_sessions(struct engine_rig *r, struct rig_sec *s,
     m = build_pdu_accept(ack, sizeof(ack), psi, pti);
     assert(m > 0);
     send_sm_settle(r, s, psi, ack, (size_t)m);
-    assert(r->e.ctx.ims_pdu_active);
-    ims = r->e.ctx.ims_psi;
+    assert((r->e.ctx.sm_ims.state == UE_SM_ACTIVE));
+    ims = r->e.ctx.sm_ims.psi;
     *host = r->e.ctx.up.host_psi;
     cnt->n = 0;
     paging_dl_target = cnt;
@@ -15070,9 +15438,14 @@ int main(void)
     test_ul_data_in_idle_triggers_one_sr();
     test_nas_held_in_idle_then_sent_after_sr();
     test_ims_pdu_request_in_idle_uses_sr();
+    test_ims_t3580_retransmits();
+    test_ims_reject_records_failure_only();
+    test_t3580_retx_while_idle_goes_through_sr();
+    test_ims_t3580_across_rlf_keeps_psi_pti();
+    test_t3540_holds_both_contexts_requests();
+    test_update_status_follows_ims_context();
     test_held_nas_waits_for_t3346_expiry();
     test_ims_data_in_idle_resumes_its_session_only();
-    test_nas_hold_second_message_refused();
     test_ul_data_in_connected_mode_sends_sr();
     test_ul_data_after_update_from_idle_sends_sr();
     test_reactivation_failure_does_not_loop();

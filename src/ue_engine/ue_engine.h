@@ -37,14 +37,13 @@ uint64_t ue_engine_next_deadline(const struct ue_engine *engine);
 struct ue_engine_progress {
     struct ue_mm_ctx mm;
     struct ue_sm_ctx sm;
+    struct ue_sm_ctx sm_ims;
     int rrc_state, ran_state, up_state;
     bool radio_on, data_wanted, waiting_core_response;
-    bool ims_pdu_requested, ims_pdu_establishing, ims_pdu_active;
     bool has_session;
     bool nas_count_wrap_pending;
     bool nas_sec_active;     /* a held 5GSM request leaves once it is set */
     bool ul_pending;         /* uplink data waits for the connection (latch) */
-    bool nas_held;           /* an engine-built 5GSM message waits for N1   */
     bool sti_gate_open;      /* no RRCSetupRequest held for a new STI's ack */
     uint32_t ran_serving_epoch;
 };

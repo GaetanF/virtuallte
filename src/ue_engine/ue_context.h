@@ -45,6 +45,12 @@ struct ue_context {
     struct ue_plmn serving_plmn;
     struct ue_mm_ctx mm;
     struct ue_sm_ctx sm;
+    /* The internal IMS PDU session (SMS over IMS, voice): not exposed to the
+     * host, run by the same 5GSM state machine as the host's own, on its
+     * own PSI, PTI, timers and generation. IP packets are produced and
+     * consumed in userspace by ims_service and routed over the RLS DATA
+     * path on sm_ims.psi. */
+    struct ue_sm_ctx sm_ims;
     /* Forbidden tracking areas and PLMNs; in memory only. */
     struct ue_forbidden forbidden;
     /* The forbidden serving PLMN was reported (once, on the edge). */
@@ -171,18 +177,6 @@ struct ue_context {
      * data (§5.6.1.7 a). */
     bool sr_from_connected;
     uint16_t sr_ul_data_psis;
-    /* One 5GSM message the engine built that cannot leave yet: there is no N1
-     * connection (5GMM-IDLE), or the service request or T3540 holds the
-     * signalling (§5.3.1.3 b, §5.6.1). Plain, as built: it is protected when
-     * it leaves, with the context and the COUNT of that moment. psi: the PDU
-     * session it belongs to, whose end drops it. A second message is refused
-     * (-EBUSY) and counted. */
-    struct {
-        uint8_t buf[1536];
-        uint16_t len;
-        uint8_t psi;
-    } nas_hold;
-    uint32_t nas_hold_busy;
     uint8_t rrc_setup_tx_id;
     /* The establishment cause of the next RRCSetupRequest, set by whoever
      * wants the connection (TS 24.501 §4.5.6); 0 when none was set, and
@@ -208,9 +202,6 @@ struct ue_context {
     /* The user plane was active at the last engine tick: its becoming
      * active is told to 5GMM once. */
     bool up_active_seen;
-    /* 5GMM was REGISTERED at the last engine tick: its leaving that state
-     * ends the IMS session once. */
-    bool mm_registered_seen;
     /* A de-registration (and then an attach) the host asked for, taken by
      * the next engine tick at the engine's time: T3521 starts on it. */
     bool host_dereg_pending, host_attach_pending;
@@ -307,27 +298,18 @@ struct ue_context {
     uint8_t tai_list[NAS_TAI_LIST_MAX];
     uint8_t tai_list_len;
 
-    /*
-     * Internal IMS PDU session (SMS over IMS). Not exposed to the MBIM host;
-     * IP packets are produced/consumed in userspace by ims_service and routed
-     * over the RLS DATA path on ims_psi.
-     */
-    bool ims_pdu_requested;
-    bool ims_pdu_establishing;
-    bool ims_pdu_active;
+    /* The P-CSCF and addresses the IMS session's accept gave (sm_ims is
+     * its 5GSM context). */
     bool ims_has_pcscf;
-    uint8_t ims_psi;
-    uint8_t ims_pti;
     uint8_t ims_pcscf_ipv4[4];
     struct ue_engine_runtime_ip ims_ip;
 
     /* Ends of the PDU sessions (engine_drop_session), published in the
-     * snapshot: per kind, a count, and the last end's 5GSM cause (0 =
-     * none) and reason (enum ue_drop_reason). */
+     * snapshot: per kind, a count, and the last end's reason (enum
+     * ue_drop_reason); its 5GSM cause (0 = none) is the context's
+     * release_cause. Each context counts its own sessions only. */
     uint32_t host_session_gen;
     uint32_t ims_session_gen;
-    uint8_t host_release_cause;
-    uint8_t ims_release_cause;
     uint8_t host_release_reason;
     uint8_t ims_release_reason;
 
