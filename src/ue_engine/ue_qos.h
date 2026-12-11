@@ -241,4 +241,62 @@ struct ue_qos_flow_op {
 int ue_qos_parse_flows(const uint8_t *ie, size_t len, struct ue_qos_flow_op *ops,
                        size_t max, size_t *n, struct ue_qos_syntax_err *err);
 
+/*
+ * Applying QoS operations (TS 24.501 §6.3.2.4: the UE processes the QoS
+ * rules, then the QoS flow descriptions, sequentially, each operation on
+ * the result of the one before).
+ *
+ * The operations act on a working copy and the caller commits the copy only
+ * when it answers with a COMPLETE: ue_qos_apply() never writes the stored
+ * model. A rejected set leaves *work equal to *cur, byte for byte.
+ *
+ * What is decided here is what the operations cannot be applied without:
+ * the room (§6.3.2.4, 24501.txt:12087-12090: 16 rules, 32 packet filters
+ * shared by the rules of a session, 8 flow descriptions, all
+ * implementation limits; cause #26) and the existence of what an
+ * operation names (items a) 7, 8, 11, 12, 13, 14, handled as the text
+ * handles them) plus item d) 1 across the stored filters. Every other
+ * semantic item of §6.3.2.4 (a, c, and what b) 3, 6, 8 need beyond the
+ * stored model) is a check that goes in apply_rule_op() / apply_flow_op()
+ * where marked; none is made here.
+ */
+enum ue_qos_outcome {
+    UE_QOS_OK = 0,
+    UE_QOS_REJECT,               /* reject the command with `cause` */
+    UE_QOS_RELEASE_REQ,          /* complete, then request the release */
+    UE_QOS_MODIFY_REQ,           /* complete, then request a modification */
+};
+
+/* §6.3.2.4 items for ue_qos_result.item beside UE_QOS_ERR_B / _D / _CAPACITY */
+#define UE_QOS_ERR_A(x)      ((uint8_t)(0x40 + (x)))
+#define UE_QOS_ERR_C(x)      ((uint8_t)(0x30 + (x)))
+
+struct ue_qos_result {
+    enum ue_qos_outcome outcome;
+    uint8_t cause;               /* 5GSM cause: 26, 83, 84, 44, 45; 0 when OK */
+    uint8_t item;                /* §6.3.2.4 item (UE_QOS_ERR_*), for logs/tests */
+    uint8_t repair_qri[16];      /* rules a follow-up request must delete */
+    uint8_t n_repair_qri;
+    uint8_t repair_qfi[8];       /* flows a follow-up request must delete */
+    uint8_t n_repair_qfi;
+};
+
+/*
+ * Apply the rule operations, then the flow operations, in order, on *work,
+ * which must be a distinct object from *cur (it is overwritten with *cur
+ * first). On OK, *work is the new model; on anything else it is *cur again.
+ * No allocation and no copy of the model on the stack.
+ */
+void ue_qos_apply(const struct ue_qos_model *cur, struct ue_qos_model *work,
+                  const struct ue_qos_rule_op *rops, size_t nr,
+                  const struct ue_qos_flow_op *fops, size_t nf,
+                  struct ue_qos_result *res);
+
+/*
+ * Commit a working copy: *stored takes *work and *gen is incremented, only
+ * if they differ. Returns whether the model changed.
+ */
+bool ue_qos_commit(struct ue_qos_model *stored, const struct ue_qos_model *work,
+                   uint32_t *gen);
+
 #endif

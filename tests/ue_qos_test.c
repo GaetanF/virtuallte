@@ -999,6 +999,333 @@ static void test_flow_qfi_and_5qi_are_distinct(void)
     printf("  flow QFI 9 with 5QI 1 stay two values ok\n");
 }
 
+/* ---- applying operations -------------------------------------------- */
+
+static struct ue_qos_model cur_m, work_m;
+static struct ue_qos_rule_op rop[2];
+static struct ue_qos_result res;
+
+static void rop_create(struct ue_qos_rule_op *o, uint8_t qri, bool dqr,
+                       uint8_t prec, uint8_t qfi, unsigned n_pf, uint8_t first_id)
+{
+    memset(o, 0, sizeof(*o));
+    o->op = QR_CREATE;
+    o->qri = qri;
+    o->dqr = dqr;
+    o->n_pf = (uint8_t)n_pf;
+    for (unsigned k = 0; k < n_pf; k++) {
+        o->pf[k].id = (uint8_t)(first_id + k);
+        o->pf[k].dir = UE_QOS_PF_BIDIR;
+        o->pf[k].len = 1;
+        o->pf[k].raw[0] = UE_QOS_PFC_MATCH_ALL;
+    }
+    o->has_prec = o->has_qfi = true;
+    o->prec = prec;
+    o->qfi = qfi;
+}
+
+static void rop_add_pf(struct ue_qos_rule_op *o, uint8_t qri, uint8_t id)
+{
+    memset(o, 0, sizeof(*o));
+    o->op = QR_MOD_ADD_PF;
+    o->qri = qri;
+    o->n_pf = 1;
+    o->pf[0].id = id;
+    o->pf[0].dir = UE_QOS_PF_UL;
+    o->pf[0].len = 2;
+    o->pf[0].raw[0] = UE_QOS_PFC_PROTO;
+    o->pf[0].raw[1] = 17;
+}
+
+static void rop_delete(struct ue_qos_rule_op *o, uint8_t qri)
+{
+    memset(o, 0, sizeof(*o));
+    o->op = QR_DELETE;
+    o->qri = qri;
+}
+
+static unsigned model_filters(const struct ue_qos_model *m)
+{
+    return (unsigned)__builtin_popcount(m->pf_used);
+}
+
+static void apply(const struct ue_qos_rule_op *r, size_t nr,
+                  const struct ue_qos_flow_op *f, size_t nf)
+{
+    memset(&res, 0xA5, sizeof(res));
+    memset(&work_m, 0x5A, sizeof(work_m));
+    ue_qos_apply(&cur_m, &work_m, r, nr, f, nf, &res);
+}
+
+static void test_apply_create_then_modify(void)
+{
+    memset(&cur_m, 0, sizeof(cur_m));
+    rop_create(&rop[0], 1, true, 10, 1, 1, 1);
+    rop_add_pf(&rop[1], 1, 2);
+    apply(rop, 2, NULL, 0);
+    assert(res.outcome == UE_QOS_OK && res.cause == 0 && res.n_repair_qri == 0);
+    assert(work_m.n_rules == 1 && work_m.rules[0].qri == 1 &&
+           work_m.rules[0].dqr && work_m.rules[0].qfi == 1 &&
+           work_m.rules[0].precedence == 10 && work_m.rules[0].n_pf == 2);
+    assert(model_filters(&work_m) == 2);
+    {
+        const struct ue_qos_pf *a = &work_m.pf[work_m.rules[0].pf_idx[0]];
+        const struct ue_qos_pf *b = &work_m.pf[work_m.rules[0].pf_idx[1]];
+
+        assert(a->id == 1 && a->raw[0] == UE_QOS_PFC_MATCH_ALL);
+        assert(b->id == 2 && b->dir == UE_QOS_PF_UL && b->has_proto == false &&
+               b->raw[0] == UE_QOS_PFC_PROTO && b->raw[1] == 17);
+    }
+    /* the stored model is untouched by an apply */
+    assert(cur_m.n_rules == 0 && cur_m.pf_used == 0);
+    printf("  apply: create a rule, then add a filter to it ok\n");
+}
+
+static void test_apply_on_copy_cur_untouched_on_reject(void)
+{
+    static struct ue_qos_model before;
+
+    memset(&cur_m, 0, sizeof(cur_m));
+    rop_create(&rop[0], 1, true, 10, 1, 1, 1);
+    apply(rop, 1, NULL, 0);
+    assert(res.outcome == UE_QOS_OK);
+    cur_m = work_m;
+    memcpy(&before, &cur_m, sizeof(before));
+    /* a good operation, then one that cannot be applied (modify of a rule
+     * that does not exist, item a) 8): reject, nothing of the first stays */
+    rop_create(&rop[0], 2, false, 20, 2, 1, 1);
+    rop_add_pf(&rop[1], 9, 1);
+    apply(rop, 2, NULL, 0);
+    assert(res.outcome == UE_QOS_REJECT && res.cause == 83 &&
+           res.item == UE_QOS_ERR_A(8));
+    assert(memcmp(&cur_m, &before, sizeof(cur_m)) == 0);
+    assert(memcmp(&work_m, &before, sizeof(work_m)) == 0);
+    printf("  apply: a reject leaves the stored model and the copy as they were ok\n");
+}
+
+static void test_capacity_rules_26(void)
+{
+    static struct ue_qos_rule_op many[17];
+    static struct ue_qos_model before;
+
+    memset(&cur_m, 0, sizeof(cur_m));
+    for (unsigned i = 0; i < 17; i++)
+        rop_create(&many[i], (uint8_t)(i + 1), i == 0, (uint8_t)(i + 1),
+                   (uint8_t)(i + 1), 0, 0);
+    apply(many, 16, NULL, 0);
+    assert(res.outcome == UE_QOS_OK && work_m.n_rules == 16);
+    apply(many, 17, NULL, 0);
+    assert(res.outcome == UE_QOS_REJECT && res.cause == 26 &&
+           res.item == UE_QOS_ERR_CAPACITY);
+    /* 17th over a model that holds 16 */
+    apply(many, 16, NULL, 0);
+    cur_m = work_m;
+    memcpy(&before, &cur_m, sizeof(before));
+    rop_create(&rop[0], 40, false, 99, 3, 0, 0);
+    apply(rop, 1, NULL, 0);
+    assert(res.outcome == UE_QOS_REJECT && res.cause == 26);
+    assert(memcmp(&work_m, &before, sizeof(work_m)) == 0);
+    /* deleting one in the same message makes the room */
+    rop_delete(&rop[0], 5);
+    rop_create(&rop[1], 40, false, 99, 3, 0, 0);
+    apply(rop, 2, NULL, 0);
+    assert(res.outcome == UE_QOS_OK && work_m.n_rules == 16);
+    printf("  apply: the 17th rule is #26 insufficient resources ok\n");
+}
+
+static void test_capacity_filters_26(void)
+{
+    static struct ue_qos_rule_op r[3];
+
+    /* 16 x 15 filters could be signalled; the pool holds 32 */
+    memset(&cur_m, 0, sizeof(cur_m));
+    rop_create(&r[0], 1, true, 1, 1, 15, 1);
+    rop_create(&r[1], 2, false, 2, 2, 15, 1);
+    apply(r, 2, NULL, 0);
+    assert(res.outcome == UE_QOS_OK && model_filters(&work_m) == 30);
+    rop_create(&r[2], 3, false, 3, 3, 2, 1);          /* 32nd filter: fits */
+    apply(r, 3, NULL, 0);
+    assert(res.outcome == UE_QOS_OK && model_filters(&work_m) == 32);
+    cur_m = work_m;
+    rop_add_pf(&rop[0], 3, 3);                        /* the 33rd */
+    apply(rop, 1, NULL, 0);
+    assert(res.outcome == UE_QOS_REJECT && res.cause == 26 &&
+           res.item == UE_QOS_ERR_CAPACITY);
+    assert(model_filters(&work_m) == 32 && work_m.rules[2].n_pf == 2);
+    /* a create of 3 filters over 30 in use */
+    memset(&cur_m, 0, sizeof(cur_m));
+    apply(r, 2, NULL, 0);
+    cur_m = work_m;
+    rop_create(&rop[0], 3, false, 3, 3, 3, 1);
+    apply(rop, 1, NULL, 0);
+    assert(res.outcome == UE_QOS_REJECT && res.cause == 26);
+    /* a replace of all the filters frees the old ones first */
+    memset(&rop[0], 0, sizeof(rop[0]));
+    rop[0].op = QR_MOD_REPLACE_PF;
+    rop[0].qri = 2;
+    rop[0].n_pf = 15;
+    for (unsigned k = 0; k < 15; k++) {
+        rop[0].pf[k] = cur_m.pf[0];
+        rop[0].pf[k].id = (uint8_t)(k + 1);
+    }
+    apply(rop, 1, NULL, 0);
+    assert(res.outcome == UE_QOS_OK && model_filters(&work_m) == 30);
+    /* the filters of a deleted rule go back to the pool */
+    rop_delete(&rop[0], 2);
+    apply(rop, 1, NULL, 0);
+    assert(res.outcome == UE_QOS_OK && model_filters(&work_m) == 15 &&
+           work_m.n_rules == 1);
+    printf("  apply: the 33rd filter is #26, not a syntax error ok\n");
+}
+
+static void test_capacity_flows_26(void)
+{
+    static struct ue_qos_flow_op f[9];
+    static const uint8_t qfis[9] = { 1, 2, 3, 4, 5, 6, 7, 8, 9 };
+
+    memset(&cur_m, 0, sizeof(cur_m));
+    for (unsigned i = 0; i < 9; i++) {
+        memset(&f[i], 0, sizeof(f[i]));
+        f[i].op = QF_CREATE;
+        f[i].e_bit = true;
+        f[i].qfi = f[i].params.qfi = qfis[i];
+        f[i].params.five_qi = 9;
+        f[i].present = UE_QOS_FP_5QI;
+    }
+    apply(NULL, 0, f, 8);
+    assert(res.outcome == UE_QOS_OK && work_m.n_flows == 8 &&
+           work_m.flows[7].qfi == 8 && work_m.flows[7].five_qi == 9);
+    apply(NULL, 0, f, 9);
+    assert(res.outcome == UE_QOS_REJECT && res.cause == 26 &&
+           res.item == UE_QOS_ERR_CAPACITY);
+    printf("  apply: the 9th flow description is #26 ok\n");
+}
+
+static void test_sequential_order(void)
+{
+    memset(&cur_m, 0, sizeof(cur_m));
+    rop_create(&rop[0], 1, true, 1, 1, 1, 1);
+    apply(rop, 1, NULL, 0);
+    cur_m = work_m;
+    /* delete QRI 1, then create QRI 1 */
+    rop_delete(&rop[0], 1);
+    rop_create(&rop[1], 1, true, 7, 4, 0, 0);
+    apply(rop, 2, NULL, 0);
+    assert(res.outcome == UE_QOS_OK && work_m.n_rules == 1 &&
+           work_m.rules[0].qfi == 4 && work_m.rules[0].precedence == 7 &&
+           work_m.rules[0].n_pf == 0 && model_filters(&work_m) == 0);
+    /* the reverse order: the create meets the rule (the default one, with
+     * the DQR bit): item a) 7 rejects; the delete is not reached */
+    rop_create(&rop[0], 1, true, 7, 4, 0, 0);
+    rop_delete(&rop[1], 1);
+    apply(rop, 2, NULL, 0);
+    assert(res.outcome == UE_QOS_REJECT && res.cause == 83 &&
+           res.item == UE_QOS_ERR_A(7));
+    printf("  apply: the order of the operations matters ok\n");
+}
+
+static void test_apply_flow_operations(void)
+{
+    static struct ue_qos_flow_op f[2];
+
+    memset(&cur_m, 0, sizeof(cur_m));
+    memset(f, 0, sizeof(f));
+    f[0].op = QF_CREATE; f[0].e_bit = true; f[0].qfi = f[0].params.qfi = 3;
+    f[0].params.five_qi = 9; f[0].params.gfbr_ul = 100; f[0].params.has_ebi = true;
+    f[0].params.ebi = 5;
+    f[0].present = UE_QOS_FP_5QI | UE_QOS_FP_GFBR_UL | UE_QOS_FP_EBI;
+    apply(NULL, 0, f, 1);
+    assert(res.outcome == UE_QOS_OK && work_m.flows[0].qfi == 3 &&
+           work_m.flows[0].five_qi == 9 && work_m.flows[0].gfbr_ul == 100);
+    cur_m = work_m;
+    /* modify, E = 0: only the parameters given change */
+    memset(f, 0, sizeof(f));
+    f[0].op = QF_MODIFY; f[0].qfi = f[0].params.qfi = 3;
+    f[0].params.mfbr_dl = 500; f[0].present = UE_QOS_FP_MFBR_DL;
+    apply(NULL, 0, f, 1);
+    assert(res.outcome == UE_QOS_OK && work_m.flows[0].five_qi == 9 &&
+           work_m.flows[0].gfbr_ul == 100 && work_m.flows[0].mfbr_dl == 500 &&
+           work_m.flows[0].has_ebi && work_m.flows[0].ebi == 5 &&
+           work_m.flows[0].qfi == 3);
+    /* modify, E = 1: all the stored parameters are replaced */
+    f[0].e_bit = true;
+    apply(NULL, 0, f, 1);
+    assert(res.outcome == UE_QOS_OK && work_m.flows[0].five_qi == 0 &&
+           work_m.flows[0].gfbr_ul == 0 && work_m.flows[0].mfbr_dl == 500 &&
+           !work_m.flows[0].has_ebi && work_m.flows[0].qfi == 3);
+    /* modify of a flow that does not exist: a) 13, #83 */
+    f[0].qfi = f[0].params.qfi = 7;
+    apply(NULL, 0, f, 1);
+    assert(res.outcome == UE_QOS_REJECT && res.cause == 83 &&
+           res.item == UE_QOS_ERR_A(13));
+    /* delete of one that does not exist is not an error (a) 14); delete
+     * of the one that does removes it */
+    memset(f, 0, sizeof(f));
+    f[0].op = QF_DELETE; f[0].qfi = 9;
+    f[1].op = QF_DELETE; f[1].qfi = 3;
+    apply(NULL, 0, f, 2);
+    assert(res.outcome == UE_QOS_OK && work_m.n_flows == 0);
+    /* create over an existing flow replaces it (a) 12) */
+    memset(f, 0, sizeof(f));
+    f[0].op = QF_CREATE; f[0].e_bit = true; f[0].qfi = f[0].params.qfi = 3;
+    f[0].params.five_qi = 1; f[0].present = UE_QOS_FP_5QI;
+    apply(NULL, 0, f, 1);
+    assert(res.outcome == UE_QOS_OK && work_m.n_flows == 1 &&
+           work_m.flows[0].five_qi == 1 && work_m.flows[0].gfbr_ul == 0);
+    /* the QFI of a flow and its 5QI are two fields */
+    assert(work_m.flows[0].qfi == 3 && work_m.flows[0].five_qi != work_m.flows[0].qfi);
+    printf("  apply: flow create / modify (E bit) / delete ok\n");
+}
+
+static void test_apply_filter_identifiers(void)
+{
+    memset(&cur_m, 0, sizeof(cur_m));
+    rop_create(&rop[0], 1, true, 1, 1, 1, 1);
+    apply(rop, 1, NULL, 0);
+    cur_m = work_m;
+    /* adding a filter with an identifier the rule already has: d) 1, #45 */
+    rop_add_pf(&rop[0], 1, 1);
+    apply(rop, 1, NULL, 0);
+    assert(res.outcome == UE_QOS_REJECT && res.cause == 45 &&
+           res.item == UE_QOS_ERR_D(1));
+    /* deleting an identifier the rule has not is not an error (b) 3) */
+    memset(&rop[0], 0, sizeof(rop[0]));
+    rop[0].op = QR_MOD_DELETE_PF; rop[0].qri = 1; rop[0].n_pf = 2;
+    rop[0].del_ids[0] = 1; rop[0].del_ids[1] = 7;
+    apply(rop, 1, NULL, 0);
+    assert(res.outcome == UE_QOS_OK && work_m.rules[0].n_pf == 0 &&
+           model_filters(&work_m) == 0);
+    /* a modification without filters keeps them and changes the rest */
+    memset(&rop[0], 0, sizeof(rop[0]));
+    rop[0].op = QR_MOD_NO_PF; rop[0].qri = 1; rop[0].has_prec = true;
+    rop[0].prec = 200;
+    apply(rop, 1, NULL, 0);
+    assert(res.outcome == UE_QOS_OK && work_m.rules[0].precedence == 200 &&
+           work_m.rules[0].qfi == 1 && work_m.rules[0].n_pf == 1);
+    printf("  apply: filter identifiers, delete and no-filter modification ok\n");
+}
+
+static void test_commit_bumps_generation_on_change_only(void)
+{
+    static struct ue_qos_model stored;
+    uint32_t gen = 7;
+
+    memset(&stored, 0, sizeof(stored));
+    rop_create(&rop[0], 1, true, 1, 1, 1, 1);
+    ue_qos_apply(&stored, &work_m, rop, 1, NULL, 0, &res);
+    assert(res.outcome == UE_QOS_OK);
+    assert(ue_qos_commit(&stored, &work_m, &gen) && gen == 8 &&
+           stored.n_rules == 1);
+    /* the same model again, and a rejected application: no change */
+    ue_qos_apply(&stored, &work_m, NULL, 0, NULL, 0, &res);
+    assert(!ue_qos_commit(&stored, &work_m, &gen) && gen == 8);
+    rop_add_pf(&rop[0], 9, 1);
+    ue_qos_apply(&stored, &work_m, rop, 1, NULL, 0, &res);
+    assert(res.outcome == UE_QOS_REJECT);
+    assert(!ue_qos_commit(&stored, &work_m, &gen) && gen == 8);
+    printf("  commit: the generation moves only on a change ok\n");
+}
+
 int main(void)
 {
     test_parse_create_rule_one_filter();
@@ -1032,6 +1359,15 @@ int main(void)
     test_flow_unknown_raw_stops_at_64_octets();
     test_flow_syntax_after_the_room_is_syntax();
     test_flow_qfi_and_5qi_are_distinct();
+    test_apply_create_then_modify();
+    test_apply_on_copy_cur_untouched_on_reject();
+    test_capacity_rules_26();
+    test_capacity_filters_26();
+    test_capacity_flows_26();
+    test_sequential_order();
+    test_apply_flow_operations();
+    test_apply_filter_identifiers();
+    test_commit_bumps_generation_on_change_only();
     printf("ue_qos_test: all passed\n");
     return 0;
 }

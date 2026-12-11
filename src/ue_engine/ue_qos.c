@@ -549,3 +549,256 @@ int ue_qos_parse_flows(const uint8_t *ie, size_t len, struct ue_qos_flow_op *ops
     }
     return rc;
 }
+
+/*
+ * Applying operations (header: ue_qos_apply). The model is edited in place:
+ * *work is the copy the caller will commit or drop, and any failure
+ * restores it from *cur, so no copy of the model is made on the stack.
+ */
+
+static void set_result(struct ue_qos_result *res, enum ue_qos_outcome out,
+                       uint8_t cause, uint8_t item)
+{
+    res->outcome = out;
+    res->cause = cause;
+    res->item = item;
+}
+
+static int find_rule(const struct ue_qos_model *m, uint8_t qri)
+{
+    for (unsigned i = 0; i < m->n_rules; i++)
+        if (m->rules[i].qri == qri)
+            return (int)i;
+    return -1;
+}
+
+static int find_flow(const struct ue_qos_model *m, uint8_t qfi)
+{
+    for (unsigned i = 0; i < m->n_flows; i++)
+        if (m->flows[i].qfi == qfi)
+            return (int)i;
+    return -1;
+}
+
+/* A free slot of the filter pool, or -1 (the pool is shared by the rules of
+ * the session). */
+static int pf_alloc(struct ue_qos_model *m)
+{
+    for (unsigned i = 0; i < UE_QOS_PF_POOL; i++) {
+        if (!(m->pf_used & (1u << i))) {
+            m->pf_used |= 1u << i;
+            return (int)i;
+        }
+    }
+    return -1;
+}
+
+static void rule_free_filters(struct ue_qos_model *m, struct ue_qos_rule *r)
+{
+    for (unsigned k = 0; k < r->n_pf; k++)
+        m->pf_used &= ~(1u << r->pf_idx[k]);
+    r->n_pf = 0;
+    memset(r->pf_idx, 0, sizeof(r->pf_idx));
+}
+
+static void rule_remove(struct ue_qos_model *m, int idx)
+{
+    rule_free_filters(m, &m->rules[idx]);
+    memmove(&m->rules[idx], &m->rules[idx + 1],
+            (size_t)(m->n_rules - idx - 1) * sizeof(m->rules[0]));
+    m->n_rules--;
+    memset(&m->rules[m->n_rules], 0, sizeof(m->rules[0]));
+}
+
+/* Add a filter to rule r: 0, or -1 with the result set. A filter whose
+ * identifier the rule has is item d) 1; no free slot is capacity. */
+static int rule_add_pf(struct ue_qos_model *m, struct ue_qos_rule *r,
+                       const struct ue_qos_pf *pf, struct ue_qos_result *res)
+{
+    int slot;
+
+    for (unsigned k = 0; k < r->n_pf; k++) {
+        if (m->pf[r->pf_idx[k]].id == pf->id) {
+            set_result(res, UE_QOS_REJECT, 45, UE_QOS_ERR_D(1));
+            return -1;
+        }
+    }
+    slot = pf_alloc(m);
+    if (slot < 0 || r->n_pf >= sizeof(r->pf_idx)) {
+        if (slot >= 0)
+            m->pf_used &= ~(1u << slot);
+        set_result(res, UE_QOS_REJECT, 26, UE_QOS_ERR_CAPACITY);
+        return -1;
+    }
+    memcpy(&m->pf[slot], pf, sizeof(*pf));
+    r->pf_idx[r->n_pf++] = (uint8_t)slot;
+    return 0;
+}
+
+static int apply_rule_op(struct ue_qos_model *m, const struct ue_qos_rule_op *o,
+                         struct ue_qos_result *res)
+{
+    int idx = find_rule(m, o->qri);
+    struct ue_qos_rule *r;
+
+    /* Semantic checks of §6.3.2.4 a) and c) beyond the existence of the
+     * rule (the default rule, precedence, empty filter lists, match-all
+     * filters) go here, before the operation is applied. */
+    if (o->op == QR_DELETE) {
+        if (idx >= 0)               /* a) 11: no such rule is not an error */
+            rule_remove(m, idx);
+        return 0;
+    }
+    if (o->op == QR_CREATE) {
+        if (idx >= 0) {
+            /* a) 7: an existing rule is replaced, unless it or the new
+             * one is the default rule */
+            if (m->rules[idx].dqr || o->dqr) {
+                set_result(res, UE_QOS_REJECT, 83, UE_QOS_ERR_A(7));
+                return -1;
+            }
+            rule_remove(m, idx);
+        }
+        if (m->n_rules >= UE_QOS_MAX_RULES) {
+            set_result(res, UE_QOS_REJECT, 26, UE_QOS_ERR_CAPACITY);
+            return -1;
+        }
+        r = &m->rules[m->n_rules++];
+        memset(r, 0, sizeof(*r));
+        r->qri = o->qri;
+        r->dqr = o->dqr;
+        r->precedence = o->prec;
+        r->qfi = o->qfi;
+        r->segregation = o->segregation;
+        for (unsigned k = 0; k < o->n_pf; k++)
+            if (rule_add_pf(m, r, &o->pf[k], res))
+                return -1;
+        return 0;
+    }
+    if (idx < 0) {                  /* a) 8: a modification of no rule */
+        set_result(res, UE_QOS_REJECT, 83, UE_QOS_ERR_A(8));
+        return -1;
+    }
+    r = &m->rules[idx];
+    switch (o->op) {
+    case QR_MOD_REPLACE_PF:
+        rule_free_filters(m, r);
+        /* fall through */
+    case QR_MOD_ADD_PF:
+        for (unsigned k = 0; k < o->n_pf; k++)
+            if (rule_add_pf(m, r, &o->pf[k], res))
+                return -1;
+        break;
+    case QR_MOD_DELETE_PF:
+        /* b) 3: an identifier the rule does not have is not an error */
+        for (unsigned j = 0; j < o->n_pf; j++) {
+            for (unsigned k = 0; k < r->n_pf; k++) {
+                if (m->pf[r->pf_idx[k]].id != o->del_ids[j])
+                    continue;
+                m->pf_used &= ~(1u << r->pf_idx[k]);
+                memmove(&r->pf_idx[k], &r->pf_idx[k + 1], r->n_pf - k - 1u);
+                r->n_pf--;
+                r->pf_idx[r->n_pf] = 0;
+                break;
+            }
+        }
+        break;
+    default:                        /* QR_MOD_NO_PF */
+        break;
+    }
+    if (o->has_prec)
+        r->precedence = o->prec;
+    if (o->has_qfi) {
+        r->qfi = o->qfi;
+        r->segregation = o->segregation;
+    }
+    return 0;
+}
+
+static int apply_flow_op(struct ue_qos_model *m, const struct ue_qos_flow_op *o,
+                         struct ue_qos_result *res)
+{
+    int idx = find_flow(m, o->qfi);
+    struct ue_qos_flow *f;
+
+    /* Semantic checks of §6.3.2.4 a) 15, 16 and the mandatory parameters of
+     * a GBR flow (b) 8) go here, before the operation is applied. */
+    if (o->op == QF_DELETE) {
+        if (idx >= 0) {             /* a) 14: no such flow is not an error */
+            memmove(&m->flows[idx], &m->flows[idx + 1],
+                    (size_t)(m->n_flows - idx - 1) * sizeof(m->flows[0]));
+            m->n_flows--;
+            memset(&m->flows[m->n_flows], 0, sizeof(m->flows[0]));
+        }
+        return 0;
+    }
+    if (o->op == QF_CREATE) {
+        if (idx < 0) {
+            if (m->n_flows >= UE_QOS_MAX_FLOWS) {
+                set_result(res, UE_QOS_REJECT, 26, UE_QOS_ERR_CAPACITY);
+                return -1;
+            }
+            idx = m->n_flows++;
+        }                           /* a) 12: an existing one is replaced */
+        memcpy(&m->flows[idx], &o->params, sizeof(m->flows[idx]));
+        m->flows[idx].qfi = o->qfi;
+        return 0;
+    }
+    if (idx < 0) {                  /* a) 13: a modification of no flow */
+        set_result(res, UE_QOS_REJECT, 83, UE_QOS_ERR_A(13));
+        return -1;
+    }
+    f = &m->flows[idx];
+    if (o->e_bit) {                 /* replacement of all the parameters */
+        memcpy(f, &o->params, sizeof(*f));
+        f->qfi = o->qfi;
+        return 0;
+    }
+    /* extension: the parameters given take their new value */
+    if (o->present & UE_QOS_FP_5QI)
+        f->five_qi = o->params.five_qi;
+    if (o->present & UE_QOS_FP_GFBR_UL)
+        f->gfbr_ul = o->params.gfbr_ul;
+    if (o->present & UE_QOS_FP_GFBR_DL)
+        f->gfbr_dl = o->params.gfbr_dl;
+    if (o->present & UE_QOS_FP_MFBR_UL)
+        f->mfbr_ul = o->params.mfbr_ul;
+    if (o->present & UE_QOS_FP_MFBR_DL)
+        f->mfbr_dl = o->params.mfbr_dl;
+    if (o->present & UE_QOS_FP_WINDOW)
+        f->avg_window = o->params.avg_window;
+    if (o->present & UE_QOS_FP_EBI) {
+        f->has_ebi = o->params.has_ebi;
+        f->ebi = o->params.ebi;
+    }
+    return 0;
+}
+
+void ue_qos_apply(const struct ue_qos_model *cur, struct ue_qos_model *work,
+                  const struct ue_qos_rule_op *rops, size_t nr,
+                  const struct ue_qos_flow_op *fops, size_t nf,
+                  struct ue_qos_result *res)
+{
+    memset(res, 0, sizeof(*res));
+    memcpy(work, cur, sizeof(*work));
+    for (size_t i = 0; i < nr; i++)
+        if (apply_rule_op(work, &rops[i], res))
+            goto failed;
+    for (size_t i = 0; i < nf; i++)
+        if (apply_flow_op(work, &fops[i], res))
+            goto failed;
+    set_result(res, UE_QOS_OK, 0, 0);
+    return;
+failed:
+    memcpy(work, cur, sizeof(*work));
+}
+
+bool ue_qos_commit(struct ue_qos_model *stored, const struct ue_qos_model *work,
+                   uint32_t *gen)
+{
+    if (memcmp(stored, work, sizeof(*stored)) == 0)
+        return false;
+    memcpy(stored, work, sizeof(*stored));
+    (*gen)++;
+    return true;
+}
