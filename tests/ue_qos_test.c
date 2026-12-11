@@ -2393,6 +2393,67 @@ static void test_63224_b7_other_valid_must_survive(void)
     ue_qos_test_set_5qi_table(NULL);
 }
 
+/* The text ranks no error against another across operations (24501.txt:12098,
+ * a) 5 and 6 are about what the message "would have" left): a terminal
+ * error of a later operation decides, and the stored model is untouched,
+ * after an earlier operation that on its own would have released the
+ * session. */
+static void test_63224_later_terminal_error_wins_over_a_release(void)
+{
+    /* a) 6 on the default rule (release), then a) 8 (a modification of QRI 9, which is absent) */
+    base_model();
+    rop_mod(&q[0], QR_MOD_DELETE_PF, 1, true);
+    rop_mod(&q[1], QR_MOD_NO_PF, 9, false);
+    apply(q, 2, NULL, 0);
+    expect(UE_QOS_REJECT, 83, res.item);
+    assert(res.item == UE_QOS_ERR_A(8));
+    assert(!res.complete && !res.n_repair_qri);
+    expect_unchanged();
+    /* a) 5 with the old default rule (release), then the same terminal error */
+    rop_create(&q[0], 3, false, 10, 3, 1, 1);
+    rop_mod(&q[1], QR_MOD_NO_PF, 9, false);
+    apply(q, 2, NULL, 0);
+    expect(UE_QOS_REJECT, 83, UE_QOS_ERR_A(8));
+    expect_unchanged();
+    /* the same release without that later error is still a release */
+    apply(q, 1, NULL, 0);
+    expect(UE_QOS_RELEASE_REQ, 83, UE_QOS_ERR_A(5));
+    assert(!res.complete);
+    expect_unchanged();
+    printf("  apply: a later terminal error wins over an earlier release ok\n");
+}
+
+/* a) 5, "Otherwise" (24501.txt:12123): two rules of one message that share a
+ * precedence have no old rule among them, so the message is rejected. */
+static void test_63224_a5_two_new_rules_one_precedence(void)
+{
+    base_model();
+    rop_create(&q[0], 3, false, 40, 3, 1, 1);
+    rop_create(&q[1], 4, false, 40, 4, 1, 1);
+    apply(q, 2, NULL, 0);
+    expect(UE_QOS_REJECT, 83, UE_QOS_ERR_A(5));
+    assert(!res.complete && !res.n_repair_qri);
+    expect_unchanged();
+    printf("  apply: two new rules with one precedence are rejected ok\n");
+}
+
+/* A rule moved by the message is not an old rule any more: moved onto the
+ * precedence of a rule the message creates, nothing old can be deleted, so
+ * the message is rejected. */
+static void test_63224_a5_rule_moved_onto_a_new_rules_precedence(void)
+{
+    base_model();
+    rop_create(&q[0], 3, false, 40, 3, 1, 1);
+    rop_mod(&q[1], QR_MOD_NO_PF, 2, false);
+    q[1].has_prec = true;
+    q[1].prec = 40;
+    apply(q, 2, NULL, 0);
+    expect(UE_QOS_REJECT, 83, UE_QOS_ERR_A(5));
+    assert(!res.complete && !res.n_repair_qri);
+    expect_unchanged();
+    printf("  apply: a rule moved onto a new rule's precedence is rejected ok\n");
+}
+
 /* `ue_qos_test <name>` runs the one test of that name */
 static const char *want;
 static int ran;
@@ -2479,6 +2540,9 @@ int main(int argc, char **argv)
     RUN(test_syntax_result_causes);
     RUN(test_63224_a5_a6_on_the_resultant_set);
     RUN(test_63224_b7_other_valid_must_survive);
+    RUN(test_63224_later_terminal_error_wins_over_a_release);
+    RUN(test_63224_a5_two_new_rules_one_precedence);
+    RUN(test_63224_a5_rule_moved_onto_a_new_rules_precedence);
     if (want && !ran) {
         printf("ue_qos_test: no test named %s\n", want);
         return 2;
