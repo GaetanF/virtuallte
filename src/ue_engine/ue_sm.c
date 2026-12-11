@@ -263,6 +263,9 @@ static void sm_start_establish_procedure(struct ue_sm_ctx *sm)
     struct ue_sm_pdu_session_est_result res;
 
     sm_alloc_pti(sm);
+    /* A context started with no PSI chosen (the engine picks the IMS one
+     * before it asks, so this is the unit tests' and the host's default)
+     * takes the default of its kind: 1 for the host, 2 for IMS. */
     if (sm->psi == 0)
         sm->psi = sm->kind == UE_SESS_IMS ? 2 : 1;
 

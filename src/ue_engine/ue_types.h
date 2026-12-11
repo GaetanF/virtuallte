@@ -130,13 +130,15 @@ enum ue_session_kind {
 /* Why a PDU session ended (the snapshot's *_release_reason). */
 enum ue_drop_reason {
     UE_DROP_NW_RELEASE,     /* PDU SESSION RELEASE COMMAND, network-requested */
-    UE_DROP_UE_RELEASE,     /* PDU SESSION RELEASE COMMAND after the UE's request */
+    UE_DROP_UE_RELEASE,     /* PDU SESSION RELEASE COMMAND after the UE's
+                             * request */
     UE_DROP_LOCAL_T3582,    /* T3582's fifth expiry, or a release request not
                              * forwarded for a routing failure: released
                              * locally, the registration update follows */
     UE_DROP_PDU_STATUS,     /* the network reports the session inactive */
     UE_DROP_MM_CAUSE,       /* 5GMM released the sessions locally */
-    UE_DROP_FORGET,         /* the network context forgotten (RAN lost, radio on) */
+    UE_DROP_FORGET,         /* the network context forgotten (RAN lost,
+                             * radio on) */
     UE_DROP_RADIO_OFF,      /* radio switched off */
     UE_DROP_EST_FAILED,     /* the establishment failed */
     UE_DROP_NOT_FORWARDED,  /* the release request was not forwarded (service

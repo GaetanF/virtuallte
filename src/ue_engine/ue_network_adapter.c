@@ -16,6 +16,7 @@
 #include "ue_rrc.h"
 
 #include <string.h>
+#include <strings.h>
 
 #include "../common/log.h"
 
@@ -92,14 +93,12 @@ uint8_t ue_network_pdu_type_from_string(const char *pdu_type)
 {
     if (!pdu_type || pdu_type[0] == '\0')
         return 1;  /* default IPv4 */
-    if (pdu_type[0] == 'i' || pdu_type[0] == 'I') {
-        if (pdu_type[3] == '4' && pdu_type[4] == 'v')
-            return 3;  /* IPv4v6 */
-        if (pdu_type[3] == '6')
-            return 2;  /* IPv6 */
-        return 1;      /* IPv4 */
-    }
-    return 1;
+    /* Whole-word compares: nothing is read past the string's own end. */
+    if (strncasecmp(pdu_type, "ipv4v6", 7) == 0)
+        return 3;      /* IPv4v6 */
+    if (strncasecmp(pdu_type, "ipv6", 5) == 0)
+        return 2;      /* IPv6 */
+    return 1;          /* IPv4, and any other string */
 }
 
 struct ue_mm_registration_result ue_network_mm_submit_registration(

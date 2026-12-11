@@ -515,7 +515,8 @@ static void test_short_capacity(void)
     CHECK_CAP_SHORT(nb_mm_status(b, cap, 98));
     /* DL NAS TRANSPORT */
     CHECK_CAP_SHORT(nb_dl_nas_transport_sm(b, cap, 1, sm, sizeof(sm), 90));
-    CHECK_CAP_SHORT(nb_dl_nas_transport_sm_backoff(b, cap, 1, sm, sizeof(sm), 22, 0x21));
+    CHECK_CAP_SHORT(nb_dl_nas_transport_sm_backoff(b, cap, 1, sm,
+                                                   sizeof(sm), 22, 0x21));
     /* 5GSM */
     CHECK_CAP_SHORT(nb_sm_release_command(b, cap, 1, 0, 36, 0xA2));
     CHECK_CAP_SHORT(nb_sm_est_reject(b, cap, 1, 1, 26, 0x81));

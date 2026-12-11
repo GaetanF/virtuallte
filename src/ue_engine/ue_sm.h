@@ -29,8 +29,9 @@ struct ue_sm_ctx {
      * the session, until the context is cleared (no reset when the session
      * is accepted); 0 until then. */
     uint8_t psi;
-    /* The 5GSM cause of the last network message that ended this
-     * session (0 = none). */
+    /* The 5GSM cause of the last end of this context's session: the
+     * network's, the UE's own for a QoS release, or that of a rejected
+     * establishment (0 = none). */
     uint8_t release_cause;
     char active_dnn[64];
     struct ue_engine_runtime_ip ip;
@@ -40,7 +41,8 @@ struct ue_sm_ctx {
     uint8_t max_retries;
     uint32_t establishment_attempt_id;
     uint8_t pti;
-    uint8_t next_pti;        /* simple PTI allocator cursor (1..254) */
+    uint8_t next_pti;        /* PTI allocator cursor, in the context's own
+                              * range (host 1..127, IMS 128..254) */
     char pdu_type[16];
     uint8_t s_nssai_sst;
     uint64_t next_step_deadline_ms;
@@ -152,15 +154,15 @@ unsigned ue_sm_tick(struct ue_sm_ctx *sm, uint64_t now_ms, bool mm_registered,
  * session is released locally (UE_SM_RES_LOCAL_RELEASE | _DROPPED). On a
  * routing failure (5GMM cause #90, §6.4.3.5 d) the update of 5GMM follows
  * (UE_SM_RES_REQUEST_UPDATE_M); for any other cause (§6.4.3.5 e, g, h) it
- * does not. Only a UE-requested release is concerned: in any other state nothing
- * changes and UE_SM_RES_NONE is returned.
+ * does not. Only a UE-requested release is concerned: in any other state
+ * nothing changes and UE_SM_RES_NONE is returned.
  */
 unsigned ue_sm_on_not_forwarded(struct ue_sm_ctx *sm, uint8_t mm_cause);
 
 /*
  * The procedure that runs on this context is aborted, its timer (T3580,
- * T3581 or T3582) stopped and its PTI released: an establishment ends INACTIVE, with
- * no retry left in the context (UE_SM_RES_EST_ABORTED, as the fifth T3580
+ * T3581 or T3582) stopped and its PTI released: an establishment ends
+ * INACTIVE, with no retry left in the context (UE_SM_RES_EST_ABORTED, as the fifth T3580
  * expiry does); a release goes back to ACTIVE. Nothing is sent and no
  * session is released here; a modification ends with the session as it is;
  * with no procedure running nothing changes (UE_SM_RES_NONE).

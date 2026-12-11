@@ -431,7 +431,8 @@ static void test_not_forwarded_routing_requests_m(void)
 }
 
 /* PLMN not allowed (#78, §6.4.3.5 g), a service area restriction (#28, e),
- * an unexpected cause (h): local release and nothing else. In any other state nothing happens. */
+ * an unexpected cause (h): local release and nothing else. In any other
+ * state nothing happens. */
 static void test_not_forwarded_other_no_update(void)
 {
     static const uint8_t causes[] = { 78, 22, 91, 28 };
