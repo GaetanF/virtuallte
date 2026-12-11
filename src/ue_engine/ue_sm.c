@@ -43,7 +43,7 @@ static void sm_enter_inactive(struct ue_sm_ctx *sm,
                               enum ue_sm_last_cause cause,
                               bool clear_connect,
                               bool clear_disconnect);
-static void sm_retry_establish_procedure(struct ue_sm_ctx *sm);
+static void sm_retry_establish_procedure(struct ue_sm_ctx *sm, bool blocked);
 static void sm_start_release_procedure(struct ue_sm_ctx *sm);
 
 static enum ue_reject_class sm_reject_class_from_cause(enum ue_sm_pdu_reject_cause cause)
@@ -62,7 +62,8 @@ static enum ue_reject_class sm_reject_class_from_cause(enum ue_sm_pdu_reject_cau
 }
 
 static void sm_handle_establish_reject_by_procedure(struct ue_sm_ctx *sm,
-                                                    enum ue_sm_pdu_reject_cause reject_cause)
+                                                    enum ue_sm_pdu_reject_cause reject_cause,
+                                                    bool blocked)
 {
     sm->last_reject_class = sm_reject_class_from_cause(reject_cause);
     sm->last_reject_cause_code = reject_cause;
@@ -88,7 +89,7 @@ static void sm_handle_establish_reject_by_procedure(struct ue_sm_ctx *sm,
     }
 
     if (sm->last_reject_class == UE_REJECT_TEMPORARY && sm->retry_count < sm->max_retries) {
-        sm_retry_establish_procedure(sm);
+        sm_retry_establish_procedure(sm, blocked);
     } else {
         sm->connect_requested = false;
         sm->retry_count = 0;
@@ -188,7 +189,7 @@ static void sm_handle_establish_submit_result(struct ue_sm_ctx *sm,
         return;
     }
 
-    sm_handle_establish_reject_by_procedure(sm, result->reject_cause);
+    sm_handle_establish_reject_by_procedure(sm, result->reject_cause, false);
 }
 
 void ue_sm_set_profile(struct ue_sm_ctx *sm,
@@ -256,11 +257,15 @@ static void sm_start_establish_procedure(struct ue_sm_ctx *sm)
     sm_handle_establish_submit_result(sm, &res);
 }
 
-static void sm_retry_establish_procedure(struct ue_sm_ctx *sm)
+static void sm_retry_establish_procedure(struct ue_sm_ctx *sm, bool blocked)
 {
     sm->retry_count++;
     sm->connect_requested = true;
     sm->disconnect_requested = false;
+    /* A back-off timer of the network holds the new request: it starts
+     * (ue_sm_tick) when the block is gone. */
+    if (blocked)
+        return;
     sm_start_establish_procedure(sm);
 }
 
@@ -404,7 +409,7 @@ static void sm_send_unsent_request(struct ue_sm_ctx *sm, uint64_t now_ms)
 }
 
 unsigned ue_sm_tick(struct ue_sm_ctx *sm, uint64_t now_ms, bool mm_registered,
-                    bool nas_secured, bool n1_held)
+                    bool nas_secured, bool n1_held, bool est_blocked)
 {
     unsigned result = UE_SM_RES_NONE;
 
@@ -443,7 +448,8 @@ unsigned ue_sm_tick(struct ue_sm_ctx *sm, uint64_t now_ms, bool mm_registered,
         }
     }
 
-    if (sm->connect_requested && sm->state == UE_SM_INACTIVE && !n1_held) {
+    if (sm->connect_requested && sm->state == UE_SM_INACTIVE && !n1_held &&
+        !est_blocked) {
         sm->connect_requested = false;
         sm_start_establish_procedure(sm);
     }
@@ -550,11 +556,13 @@ void ue_sm_on_pdu_session_established(struct ue_sm_ctx *sm)
     }
 }
 
-void ue_sm_on_pdu_session_reject(struct ue_sm_ctx *sm, enum ue_sm_pdu_reject_cause reject_cause)
+void ue_sm_on_pdu_session_reject(struct ue_sm_ctx *sm,
+                                 enum ue_sm_pdu_reject_cause reject_cause,
+                                 bool est_blocked)
 {
     if (sm->state == UE_SM_ESTABLISHING &&
         sm->proc_step == UE_SM_STEP_WAIT_ESTABLISH_RESPONSE) {
-        sm_handle_establish_reject_by_procedure(sm, reject_cause);
+        sm_handle_establish_reject_by_procedure(sm, reject_cause, est_blocked);
     }
 }
 

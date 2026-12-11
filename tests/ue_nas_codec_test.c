@@ -1273,6 +1273,55 @@ static void test_config_update_ie_walk(void)
 #undef BUILD
 }
 
+/*
+ * The Back-off timer value IE (IEI 37, TLV, GPRS timer 3, §9.11.2.5, 3 octets
+ * in tables 8.3.3.1.1 and 8.3.14.1.1) follows the 5GSM cause (octet 5) of a
+ * PDU SESSION ESTABLISHMENT REJECT (message type C3) and a PDU SESSION
+ * RELEASE COMMAND (D3). GPRS timer 3 (TS 24.008 10.5.7.4a): unit in bits
+ * 8-6, value in bits 5-1; unit 101 is 1 minute, 111 deactivated.
+ */
+static void test_decode_sm_backoff_ie(void)
+{
+    /* Reject #26, Back-off 37 01 A1 = 1 minute, then Allowed SSC mode (F-,
+     * type 1) and the 5GSM congestion re-attempt indicator (61, TLV). */
+    static const uint8_t rej[] = { 0x2e, 0x05, 0x09, 0xc3, 0x1a,
+                                   0x37, 0x01, 0xa1, 0xf1, 0x61, 0x01, 0x00 };
+    /* Release command #26 with the IE deactivated (unit 111). */
+    static const uint8_t rel[] = { 0x2e, 0x05, 0x00, 0xd3, 0x1a,
+                                   0x37, 0x01, 0xe0 };
+    /* No IE; an IE of the wrong length; one cut short; an IEI 78 (TLV-E)
+     * stepped over before it. */
+    static const uint8_t none[] = { 0x2e, 0x05, 0x09, 0xc3, 0x1a };
+    static const uint8_t wrong[] = { 0x2e, 0x05, 0x09, 0xc3, 0x1a,
+                                     0x37, 0x02, 0xa1, 0x00 };
+    static const uint8_t cut[] = { 0x2e, 0x05, 0x09, 0xc3, 0x1a, 0x37, 0x01 };
+    static const uint8_t after_eap[] = { 0x2e, 0x05, 0x09, 0xc3, 0x1a,
+                                         0x78, 0x00, 0x02, 0xaa, 0xbb,
+                                         0x37, 0x01, 0x5f };
+    struct ue_nas_event ev;
+
+    assert(ue_nas_decode_event(rej, sizeof(rej), &ev) == 0);
+    assert(ev.type == UE_NAS_EVENT_PDU_SESSION_EST_REJECT);
+    assert(ev.sm_cause == 26 && ev.psi == 5 && ev.pti == 9);
+    assert(ev.has_sm_backoff && ev.sm_backoff_ms == 60000u);
+
+    assert(ue_nas_decode_event(rel, sizeof(rel), &ev) == 0);
+    assert(ev.type == UE_NAS_EVENT_PDU_SESSION_RELEASE_CMD);
+    assert(ev.sm_cause == 26 && ev.has_sm_backoff &&
+           ev.sm_backoff_ms == UINT32_MAX);
+
+    assert(ue_nas_decode_event(none, sizeof(none), &ev) == 0);
+    assert(ev.sm_cause == 26 && !ev.has_sm_backoff);
+    assert(ue_nas_decode_event(wrong, sizeof(wrong), &ev) == 0);
+    assert(!ev.has_sm_backoff);
+    assert(ue_nas_decode_event(cut, sizeof(cut), &ev) == 0);
+    assert(!ev.has_sm_backoff);
+    /* 0x5f: unit 010 (10 hours) is 31 x 10 h; the walk reached it. */
+    assert(ue_nas_decode_event(after_eap, sizeof(after_eap), &ev) == 0);
+    assert(ev.has_sm_backoff && ev.sm_backoff_ms == 31u * 36000u * 1000u);
+    printf("  the Back-off timer value IE of a reject and of a release command ok\n");
+}
+
 int main(void)
 {
     test_suci_and_identity_response();
@@ -1284,6 +1333,7 @@ int main(void)
     test_simple_uplink_encoders();
     test_pdu_session_establishment_request();
     test_decode_downlink_events();
+    test_decode_sm_backoff_ie();
     test_accept_tlv_t3512_540s();
     test_accept_t3502_one_minute();
     test_accept_pdu_status();

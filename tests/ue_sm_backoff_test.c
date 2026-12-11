@@ -1,0 +1,357 @@
+/*
+ * The 5GSM back-off timers by normative scope (TS 24.501).
+ *
+ * 24501.txt:11411-11427 (§6.2.7): T3396 is started and stopped per DNN; a
+ * running or deactivated T3396 blocks an establishment for that DNN, and no
+ * other.
+ * 24501.txt:11432-11439 (§6.2.8): T3584 per S-NSSAI and DNN, T3585 per
+ * S-NSSAI.
+ * 24501.txt:12289, 13125: "The UE shall not stop timer T3396 upon a PLMN
+ * change, SNPN change, or inter-system change".
+ * 24501.txt:12259-12281 (§6.3.3.3), 6550-6556 (§5.4.5.3.3 k): a network
+ * 5GSM message for the PDU session (a release command without the Back-off
+ * timer value or with #39; CIoT user data) stops T3396 for its DNN, T3584
+ * for its [S-NSSAI, DNN] and T3585 for its S-NSSAI.
+ * 24501.txt:12309, 13145: T3396 is kept running while the UE remains
+ * switched on.
+ * 24501.txt:9486 (§5.5.2.3.2): a network de-registration with
+ * re-registration required stops T3346, T3396, T3584, T3585 and the 5GSM
+ * back-off timers not related to congestion control (§6.2.12).
+ */
+#include <assert.h>
+#include <stdio.h>
+#include <string.h>
+
+#include "ue_engine/ue_sm_backoff.h"
+
+static const uint8_t PLMN_A[3] = { 0x02, 0xF8, 0x10 };   /* 208/01 */
+static const uint8_t PLMN_B[3] = { 0x13, 0x00, 0x62 };
+
+static struct ue_bo_key key(const char *dnn, uint8_t sst, const uint8_t *plmn)
+{
+    struct ue_bo_key k;
+
+    memset(&k, 0, sizeof(k));
+    strncpy(k.dnn, dnn, sizeof(k.dnn) - 1);
+    k.sst = sst;
+    memcpy(k.plmn, plmn, 3);
+    return k;
+}
+
+static void test_26_t3396_dnn_scope(void)
+{
+    struct ue_sm_backoffs b;
+    struct ue_bo_key net = key("internet", 1, PLMN_A);
+    struct ue_bo_key ims = key("ims", 1, PLMN_A);
+    uint8_t cause = 0;
+
+    memset(&b, 0, sizeof(b));
+    ue_bo_apply_nw_timer(&b, UE_BO_DNN, &net, 26, 60000, 1000);
+    assert(b.gen == 1);
+    assert(ue_bo_blocks(&b, &net, 1000, &cause) && cause == 26);
+    assert(ue_bo_blocks(&b, &net, 60999, NULL));
+    assert(!ue_bo_blocks(&b, &net, 61000, NULL));
+    /* Another DNN, and the same DNN under another S-NSSAI or PLMN, are not
+     * what T3396 is kept for. */
+    assert(!ue_bo_blocks(&b, &ims, 1000, NULL));
+    net.sst = 2;
+    assert(ue_bo_blocks(&b, &net, 1000, NULL));
+    net.sst = 1;
+    /* A DNN is a name, its case tells nothing. */
+    strcpy(net.dnn, "INTERNET");
+    assert(ue_bo_blocks(&b, &net, 1000, NULL));
+    assert(ue_bo_next_deadline(&b) == 61000);
+    printf("  #26 starts T3396 for its DNN alone ok\n");
+}
+
+static void test_67_t3584_snssai_dnn_scope(void)
+{
+    struct ue_sm_backoffs b;
+    struct ue_bo_key k = key("internet", 1, PLMN_A);
+    struct ue_bo_key other_slice = key("internet", 2, PLMN_A);
+    struct ue_bo_key other_dnn = key("ims", 1, PLMN_A);
+    uint8_t cause = 0;
+
+    memset(&b, 0, sizeof(b));
+    ue_bo_apply_nw_timer(&b, UE_BO_SNSSAI_DNN, &k, 67, 30000, 0);
+    assert(ue_bo_blocks(&b, &k, 29999, &cause) && cause == 67);
+    assert(!ue_bo_blocks(&b, &other_slice, 0, NULL));
+    assert(!ue_bo_blocks(&b, &other_dnn, 0, NULL));
+    /* Kept for the registered PLMN (24501.txt:11432). */
+    other_slice = key("internet", 1, PLMN_B);
+    assert(!ue_bo_blocks(&b, &other_slice, 0, NULL));
+    assert(!ue_bo_blocks(&b, &k, 30000, NULL));
+    printf("  #67 starts T3584 for its [S-NSSAI, DNN] alone ok\n");
+}
+
+static void test_69_t3585_snssai_scope(void)
+{
+    struct ue_sm_backoffs b;
+    struct ue_bo_key k = key("internet", 1, PLMN_A);
+    struct ue_bo_key same_slice_other_dnn = key("ims", 1, PLMN_A);
+    struct ue_bo_key other_slice = key("internet", 2, PLMN_A);
+    uint8_t cause = 0;
+
+    memset(&b, 0, sizeof(b));
+    ue_bo_apply_nw_timer(&b, UE_BO_SNSSAI, &k, 69, 120000, 5000);
+    /* T3585 is per S-NSSAI: every DNN of that slice is blocked. */
+    assert(ue_bo_blocks(&b, &k, 5000, &cause) && cause == 69);
+    assert(ue_bo_blocks(&b, &same_slice_other_dnn, 5000, NULL));
+    assert(!ue_bo_blocks(&b, &other_slice, 5000, NULL));
+    /* Kept for the registered PLMN (24501.txt:11433). */
+    other_slice = key("internet", 1, PLMN_B);
+    assert(!ue_bo_blocks(&b, &other_slice, 5000, NULL));
+    assert(!ue_bo_blocks(&b, &k, 125000, NULL));
+    printf("  #69 starts T3585 for its S-NSSAI ok\n");
+}
+
+static void test_ie_zero_no_block(void)
+{
+    struct ue_sm_backoffs b;
+    struct ue_bo_key k = key("internet", 1, PLMN_A);
+
+    memset(&b, 0, sizeof(b));
+    /* Zero starts nothing... */
+    ue_bo_apply_nw_timer(&b, UE_BO_DNN, &k, 26, 0, 1000);
+    assert(!ue_bo_blocks(&b, &k, 1000, NULL) && b.gen == 0);
+    assert(ue_bo_next_deadline(&b) == UINT64_MAX);
+    /* ... and stops the timer of that DNN when one runs (§6.4.1.4.2 c). */
+    ue_bo_apply_nw_timer(&b, UE_BO_DNN, &k, 26, 60000, 1000);
+    assert(ue_bo_blocks(&b, &k, 1000, NULL));
+    ue_bo_apply_nw_timer(&b, UE_BO_DNN, &k, 26, 0, 2000);
+    assert(!ue_bo_blocks(&b, &k, 2000, NULL));
+    printf("  a back-off value of zero blocks nothing, and stops the running timer ok\n");
+}
+
+static void test_ie_deactivated_until_switch_off(void)
+{
+    struct ue_sm_backoffs b;
+    struct ue_bo_key k = key("internet", 1, PLMN_A);
+
+    memset(&b, 0, sizeof(b));
+    ue_bo_apply_nw_timer(&b, UE_BO_DNN, &k, 26, UINT32_MAX, 1000);
+    assert(b.e[0].until_ms == UINT64_MAX);
+    assert(ue_bo_blocks(&b, &k, 1000, NULL));
+    assert(ue_bo_blocks(&b, &k, UINT64_MAX - 1, NULL));
+    assert(ue_bo_next_deadline(&b) == UINT64_MAX);
+    ue_bo_on_tick(&b, UINT64_MAX - 1);
+    assert(ue_bo_blocks(&b, &k, UINT64_MAX - 1, NULL));
+    /* Only a switch-off ends it (here, the context forgotten). */
+    ue_bo_clear_all(&b);
+    assert(!ue_bo_blocks(&b, &k, 1000, NULL));
+    printf("  a deactivated back-off lasts until switch-off, with no deadline ok\n");
+}
+
+static void test_t3396_stopped_by_nw_message(void)
+{
+    struct ue_sm_backoffs b;
+    struct ue_bo_key k = key("internet", 1, PLMN_A);
+    struct ue_bo_key ims = key("ims", 1, PLMN_A);
+
+    memset(&b, 0, sizeof(b));
+    ue_bo_apply_nw_timer(&b, UE_BO_DNN, &k, 26, 60000, 0);
+    ue_bo_apply_nw_timer(&b, UE_BO_DNN, &ims, 26, 60000, 0);
+    ue_bo_apply_nw_timer(&b, UE_BO_SNSSAI_DNN, &k, 67, 60000, 0);
+    ue_bo_apply_nw_timer(&b, UE_BO_SNSSAI, &k, 69, 60000, 0);
+    /* The UE's own back-off for the DNN is no timer of the network. */
+    ue_bo_add(&b, UE_BO_DNN, &k, 26, 90000, false);
+    ue_bo_on_nw_5gsm_message(&b, &k);
+    /* T3396 of that DNN, T3584 of that [S-NSSAI, DNN] and T3585 of that
+     * S-NSSAI stop (24501.txt:6551-6554); the other DNN's T3396 runs. */
+    assert(ue_bo_blocks(&b, &ims, 1000, NULL));
+    {
+        uint8_t cause = 0;
+
+        assert(ue_bo_blocks(&b, &k, 1000, &cause) && cause == 26);
+        assert(b.e[0].network == true && b.e[1].network == false);
+    }
+    printf("  a network 5GSM message stops T3396, T3584 and T3585 of its session ok\n");
+}
+
+static void test_t3396_not_stopped_by_plmn_change(void)
+{
+    struct ue_sm_backoffs b;
+    struct ue_bo_key k = key("internet", 1, PLMN_A);
+    struct ue_bo_key moved = key("internet", 1, PLMN_B);
+    uint32_t gen;
+
+    memset(&b, 0, sizeof(b));
+    ue_bo_apply_nw_timer(&b, UE_BO_DNN, &k, 26, 60000, 0);
+    gen = b.gen;
+    /* 24501.txt:12289: not stopped upon a PLMN change; T3396 is per DNN. */
+    assert(ue_bo_blocks(&b, &moved, 1000, NULL));
+    assert(b.gen == gen && b.e[0].used);
+    /* T3584 and T3585 are per registered PLMN: another PLMN is not held. */
+    memset(&b, 0, sizeof(b));
+    ue_bo_apply_nw_timer(&b, UE_BO_SNSSAI_DNN, &k, 67, 60000, 0);
+    assert(ue_bo_blocks(&b, &k, 1000, NULL));
+    assert(!ue_bo_blocks(&b, &moved, 1000, NULL));
+    memset(&b, 0, sizeof(b));
+    ue_bo_apply_nw_timer(&b, UE_BO_SNSSAI, &k, 69, 60000, 0);
+    assert(ue_bo_blocks(&b, &k, 1000, NULL));
+    assert(!ue_bo_blocks(&b, &moved, 1000, NULL));
+    printf("  T3396 survives a PLMN change ok\n");
+}
+
+static void test_nw_dereg_rereg_stops_backoffs(void)
+{
+    struct ue_sm_backoffs b;
+    struct ue_bo_key k = key("internet", 1, PLMN_A);
+    struct ue_bo_key d27 = key("mms", 0, PLMN_A);
+    struct ue_bo_key oth = key("internet", 1, PLMN_A);
+    struct ue_bo_key pdut = key("internet", 0, PLMN_A);
+    uint32_t gen;
+
+    memset(&b, 0, sizeof(b));
+    pdut.pdu_type = 1;
+    ue_bo_apply_nw_timer(&b, UE_BO_DNN, &k, 26, 600000, 0);
+    ue_bo_apply_nw_timer(&b, UE_BO_SNSSAI_DNN, &k, 67, 600000, 0);
+    ue_bo_apply_nw_timer(&b, UE_BO_SNSSAI, &k, 69, 600000, 0);
+    ue_bo_add(&b, UE_BO_PLMN_DNN, &d27, 27, 600000, true);
+    ue_bo_add(&b, UE_BO_PLMN_DNN_SNSSAI, &oth, 31, 600000, true);
+    /* #28 blocks a PDU session type: no timer, it stays; so does the UE's
+     * own back-off. */
+    ue_bo_add(&b, UE_BO_PDU_TYPE, &pdut, 28, UINT64_MAX, true);
+    ue_bo_add(&b, UE_BO_DNN, &k, 26, 600000, false);
+    gen = b.gen;
+    ue_bo_on_nw_dereg_rereg(&b);
+    assert(b.gen == gen + 1);
+    assert(b.e[0].used && b.e[1].used && !b.e[2].used);
+    assert(b.e[0].scope == UE_BO_PDU_TYPE && b.e[0].network);
+    assert(b.e[1].scope == UE_BO_DNN && !b.e[1].network);
+    assert(ue_bo_blocks(&b, &k, 1000, NULL));            /* the UE's own */
+    assert(!ue_bo_blocks(&b, &d27, 1000, NULL));
+    gen = b.gen;
+    ue_bo_on_nw_dereg_rereg(&b);                         /* nothing to stop */
+    assert(b.gen == gen);
+    printf("  a re-registration de-registration stops the network's back-offs ok\n");
+}
+
+static void test_radio_cycle_keeps_network_timers(void)
+{
+    struct ue_sm_backoffs b;
+    struct ue_bo_key k = key("internet", 1, PLMN_A);
+    struct ue_bo_key ims = key("ims", 2, PLMN_A);
+    uint32_t gen;
+
+    memset(&b, 0, sizeof(b));
+    ue_bo_apply_nw_timer(&b, UE_BO_DNN, &k, 26, 60000, 0);
+    ue_bo_apply_nw_timer(&b, UE_BO_SNSSAI, &ims, 69, UINT32_MAX, 0);
+    ue_bo_add(&b, UE_BO_DNN, &ims, 26, 90000, false);
+    gen = b.gen;
+    /* The radio off and on: the network's timers run on, by the clock; the
+     * UE's own is dropped (24501.txt:12309: kept running when the UE
+     * "remains switched on"). */
+    ue_bo_on_radio_cycle(&b);
+    assert(b.gen == gen + 1);
+    assert(b.e[0].used && b.e[1].used && !b.e[2].used);
+    assert(b.e[0].network && b.e[1].network);
+    assert(ue_bo_blocks(&b, &k, 59999, NULL));
+    assert(!ue_bo_blocks(&b, &k, 60000, NULL));
+    assert(ue_bo_blocks(&b, &ims, 1000000, NULL));
+    ue_bo_on_radio_cycle(&b);
+    assert(b.gen == gen + 1);
+    printf("  the radio off and on keeps the network's timers ok\n");
+}
+
+static void test_tick_at_deadline_drops_entry_and_gen_increments(void)
+{
+    struct ue_sm_backoffs b;
+    struct ue_bo_key k = key("internet", 1, PLMN_A);
+    struct ue_bo_key ims = key("ims", 1, PLMN_A);
+    uint32_t gen;
+
+    memset(&b, 0, sizeof(b));
+    ue_bo_apply_nw_timer(&b, UE_BO_DNN, &k, 26, 60000, 0);
+    ue_bo_apply_nw_timer(&b, UE_BO_DNN, &ims, 26, 90000, 0);
+    gen = b.gen;
+    assert(ue_bo_next_deadline(&b) == 60000);
+    ue_bo_on_tick(&b, 59999);
+    assert(b.gen == gen && ue_bo_blocks(&b, &k, 59999, NULL));
+    ue_bo_on_tick(&b, 60000);
+    assert(b.gen == gen + 1);
+    assert(!ue_bo_blocks(&b, &k, 60000, NULL));
+    assert(ue_bo_blocks(&b, &ims, 60000, NULL));
+    assert(ue_bo_next_deadline(&b) == 90000);
+    ue_bo_on_tick(&b, 60001);                 /* idle tick: nothing moves */
+    assert(b.gen == gen + 1);
+    printf("  the tick at the deadline drops the entry, gen moves once ok\n");
+}
+
+static void test_replace_and_full_table(void)
+{
+    struct ue_sm_backoffs b;
+    struct ue_bo_key k = key("internet", 1, PLMN_A);
+    char name[16];
+
+    memset(&b, 0, sizeof(b));
+    /* A new value for the same timer replaces it, the table stays packed. */
+    ue_bo_apply_nw_timer(&b, UE_BO_DNN, &k, 26, 60000, 0);
+    ue_bo_apply_nw_timer(&b, UE_BO_DNN, &k, 26, 10000, 0);
+    assert(b.e[0].used && !b.e[1].used && b.e[0].until_ms == 10000);
+
+    /* Eight entries: the oldest of the UE's own goes, never a network one. */
+    memset(&b, 0, sizeof(b));
+    for (int i = 0; i < 8; i++) {
+        struct ue_bo_key ki;
+
+        snprintf(name, sizeof(name), "d%d", i);
+        ki = key(name, 1, PLMN_A);
+        ue_bo_add(&b, UE_BO_DNN, &ki, 26, 100000 + (uint64_t)i,
+                  i == 0 || i == 3);       /* d0 and d3 are the network's */
+    }
+    assert(!b.full_warned);
+    {
+        struct ue_bo_key extra = key("extra", 1, PLMN_A);
+        struct ue_bo_key d1 = key("d1", 1, PLMN_A);
+        struct ue_bo_key d0 = key("d0", 1, PLMN_A);
+        struct ue_bo_key d3 = key("d3", 1, PLMN_A);
+
+        ue_bo_add(&b, UE_BO_DNN, &extra, 26, 200000, false);
+        assert(b.full_warned);
+        assert(!ue_bo_blocks(&b, &d1, 0, NULL));       /* the oldest of its own */
+        assert(ue_bo_blocks(&b, &d0, 0, NULL));        /* the network's stay */
+        assert(ue_bo_blocks(&b, &d3, 0, NULL));
+        assert(ue_bo_blocks(&b, &extra, 0, NULL));
+    }
+
+    /* A table of network entries only keeps them all. */
+    memset(&b, 0, sizeof(b));
+    for (int i = 0; i < 8; i++) {
+        struct ue_bo_key ki;
+
+        snprintf(name, sizeof(name), "n%d", i);
+        ki = key(name, 1, PLMN_A);
+        ue_bo_add(&b, UE_BO_DNN, &ki, 26, 100000, true);
+    }
+    {
+        struct ue_bo_key more = key("more", 1, PLMN_A);
+        struct ue_bo_key n0 = key("n0", 1, PLMN_A);
+        uint32_t gen = b.gen;
+
+        ue_bo_add(&b, UE_BO_DNN, &more, 26, 100000, false);
+        ue_bo_add(&b, UE_BO_DNN, &more, 26, 100000, true);
+        assert(b.gen == gen);
+        assert(!ue_bo_blocks(&b, &more, 0, NULL));
+        assert(ue_bo_blocks(&b, &n0, 0, NULL));
+    }
+    printf("  a full table drops the oldest of the UE's own, never the network's ok\n");
+}
+
+int main(void)
+{
+    printf("ue_sm_backoff_test\n");
+    test_26_t3396_dnn_scope();
+    test_67_t3584_snssai_dnn_scope();
+    test_69_t3585_snssai_scope();
+    test_ie_zero_no_block();
+    test_ie_deactivated_until_switch_off();
+    test_t3396_stopped_by_nw_message();
+    test_t3396_not_stopped_by_plmn_change();
+    test_nw_dereg_rereg_stops_backoffs();
+    test_radio_cycle_keeps_network_timers();
+    test_tick_at_deadline_drops_entry_and_gen_increments();
+    test_replace_and_full_table();
+    printf("ue_sm_backoff_test: all passed\n");
+    return 0;
+}

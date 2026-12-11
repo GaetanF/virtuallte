@@ -74,7 +74,7 @@ static void reset(void)
 
 static unsigned tick(struct ue_sm_ctx *sm, uint64_t now)
 {
-    return ue_sm_tick(sm, now, true, g_security, false);
+    return ue_sm_tick(sm, now, true, g_security, false, false);
 }
 
 /* An IMS context asked to connect, its PSI taken as the engine takes it. */
@@ -224,9 +224,9 @@ static void test_t3580_expiry_waits_for_n1(void)
     ims_init(&sm, 2);
     assert(tick(&sm, 0) == UE_SM_RES_NONE && g_est_n == 1);
     for (uint64_t t = 16000; t <= 70000; t += 9000)
-        assert(ue_sm_tick(&sm, t, true, true, true) == UE_SM_RES_NONE);
+        assert(ue_sm_tick(&sm, t, true, true, true, false) == UE_SM_RES_NONE);
     assert(g_est_n == 1 && sm.est_retx_count == 0);
-    assert(ue_sm_tick(&sm, 71000, true, true, false) == UE_SM_RES_NONE);
+    assert(ue_sm_tick(&sm, 71000, true, true, false, false) == UE_SM_RES_NONE);
     assert(g_est_n == 2 && sm.est_retx_count == 1);
     assert(g_est[1].pti == g_est[0].pti &&
            g_est[1].pdu_session_id == g_est[0].pdu_session_id);
@@ -246,7 +246,7 @@ static void test_pti_ranges_do_not_meet(void)
     assert(tick(&host, 0) == UE_SM_RES_NONE);
     assert(tick(&ims, 0) == UE_SM_RES_NONE);
     assert(host.pti != 0 && ims.pti != 0 && host.pti != ims.pti);
-    ue_sm_on_pdu_session_reject(&ims, UE_SM_PDU_REJECT_MISSING_DNN);
+    ue_sm_on_pdu_session_reject(&ims, UE_SM_PDU_REJECT_MISSING_DNN, false);
     assert(ims.state == UE_SM_INACTIVE && ims.pti == 0);
     assert(host.state == UE_SM_ESTABLISHING && host.pti != 0);
     printf("  the two contexts use distinct PTIs ok\n");
@@ -361,7 +361,7 @@ static void test_held_release_exits(void)
     ue_sm_request_disconnect(&sm);
     assert(tick(&sm, 0) == UE_SM_RES_NONE);
     assert(sm.state == UE_SM_RELEASING && sm.request_unsent);
-    assert(ue_sm_tick(&sm, 50000, false, false, false) == UE_SM_RES_DROPPED);
+    assert(ue_sm_tick(&sm, 50000, false, false, false, false) == UE_SM_RES_DROPPED);
     assert(sm.state == UE_SM_INACTIVE && !sm.request_unsent &&
            sm.next_step_deadline_ms == 0 && g_rel_n == 0);
     printf("  a held release ends with the network's command or with 5GMM ok\n");
@@ -376,18 +376,18 @@ static void test_t3582_expiry_waits_for_n1(void)
     reset();
     host_releasing(&sm);
     for (uint64_t t = 16000; t <= 70000; t += 9000)
-        assert(ue_sm_tick(&sm, t, true, true, true) == UE_SM_RES_NONE);
+        assert(ue_sm_tick(&sm, t, true, true, true, false) == UE_SM_RES_NONE);
     assert(g_rel_n == 1 && sm.rel_retx_count == 0);
-    assert(ue_sm_tick(&sm, 71000, true, true, false) == UE_SM_RES_NONE);
+    assert(ue_sm_tick(&sm, 71000, true, true, false, false) == UE_SM_RES_NONE);
     assert(g_rel_n == 2 && sm.rel_retx_count == 1);
     assert(sm.next_step_deadline_ms == 71000 + 16000);
 
     /* Four more, then the end falls with N1 held: it comes on time. */
     for (unsigned k = 2; k <= 4; k++)
-        assert(ue_sm_tick(&sm, 71000 + 16000u * (k - 1), true, true, false) ==
+        assert(ue_sm_tick(&sm, 71000 + 16000u * (k - 1), true, true, false, false) ==
                UE_SM_RES_NONE);
     assert(sm.rel_retx_count == 4 && g_rel_n == 5);
-    assert(ue_sm_tick(&sm, 71000 + 16000u * 4, true, true, true) ==
+    assert(ue_sm_tick(&sm, 71000 + 16000u * 4, true, true, true, false) ==
            (UE_SM_RES_DROPPED | UE_SM_RES_LOCAL_RELEASE |
             UE_SM_RES_REQUEST_UPDATE_M));
     printf("  a T3582 retransmission waits for N1, the end does not ok\n");
@@ -487,6 +487,43 @@ static void test_t3580_expiry_never_requests_update(void)
     printf("  the fifth T3580 expiry asks for no update ok\n");
 }
 
+/*
+ * A back-off timer of the network blocks a new establishment (§6.2.7,
+ * §6.2.8): the wish to connect is kept, no request leaves while the block
+ * stands, one leaves on the first tick without it. A temporary reject that
+ * arrives under the block keeps the one retry the host's context makes as
+ * that wish, and sends nothing at once.
+ */
+static void test_blocked_establishment_waits(void)
+{
+    struct ue_sm_ctx sm;
+
+    reset();
+    ue_sm_init(&sm, "internet");
+    ue_sm_request_connect(&sm, "internet");
+    assert(ue_sm_tick(&sm, 0, true, true, false, true) == UE_SM_RES_NONE);
+    assert(sm.state == UE_SM_INACTIVE && sm.connect_requested && g_est_n == 0);
+    assert(ue_sm_tick(&sm, 90000, true, true, false, true) == UE_SM_RES_NONE);
+    assert(g_est_n == 0);
+    assert(ue_sm_tick(&sm, 91000, true, true, false, false) == UE_SM_RES_NONE);
+    assert(sm.state == UE_SM_ESTABLISHING && g_est_n == 1);
+
+    /* Rejected under a block: the retry waits, and goes when it is lifted. */
+    ue_sm_on_pdu_session_reject(&sm, UE_SM_PDU_REJECT_INSUFFICIENT_RESOURCES,
+                                true);
+    assert(sm.state == UE_SM_INACTIVE && sm.connect_requested &&
+           sm.retry_count == 1 && sm.pti == 0 && g_est_n == 1);
+    assert(ue_sm_tick(&sm, 92000, true, true, false, true) == UE_SM_RES_NONE);
+    assert(g_est_n == 1);
+    assert(ue_sm_tick(&sm, 93000, true, true, false, false) == UE_SM_RES_NONE);
+    assert(sm.state == UE_SM_ESTABLISHING && g_est_n == 2);
+    /* The retry is spent: a second reject gives up. */
+    ue_sm_on_pdu_session_reject(&sm, UE_SM_PDU_REJECT_INSUFFICIENT_RESOURCES,
+                                true);
+    assert(sm.state == UE_SM_INACTIVE && !sm.connect_requested);
+    printf("  a blocked establishment waits for the block to end ok\n");
+}
+
 int main(void)
 {
     test_t3580_four_retx_then_abort();
@@ -503,6 +540,7 @@ int main(void)
     test_not_forwarded_routing_requests_m();
     test_not_forwarded_other_no_update();
     test_t3580_expiry_never_requests_update();
+    test_blocked_establishment_waits();
     printf("ue_sm_test: all passed\n");
     return 0;
 }

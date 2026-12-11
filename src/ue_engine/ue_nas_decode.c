@@ -931,6 +931,49 @@ static bool parse_epco_pcscf(const uint8_t *pdu, size_t len, uint8_t out[4])
 }
 
 /*
+ * The Back-off timer value IE (IEI 37, TLV, GPRS timer 3, §9.11.2.5) of a
+ * PDU SESSION ESTABLISHMENT REJECT (table 8.3.3.1.1) or a PDU SESSION
+ * RELEASE COMMAND (table 8.3.14.1.1): the optional IEs follow the 5GSM
+ * cause, from octet 5. The walk steps over the others by their format: a
+ * type 1 IE (F-, D-) is one octet, an IEI 7x is TLV-E (EAP message 78,
+ * extended protocol configuration options 7B, Service-level-AA container
+ * 72, ATSSS container 77), the rest TLV. A malformed IE ends the walk.
+ */
+static void decode_sm_backoff_ie(const uint8_t *pdu, size_t len,
+                                 struct ue_nas_event *event)
+{
+    size_t pos = 5;
+
+    while (pos < len) {
+        uint8_t iei = pdu[pos];
+        size_t ie_len, hdr;
+
+        if (iei >= 0x80) {              /* type 1: the IEI octet holds it */
+            pos++;
+            continue;
+        }
+        if ((iei & 0xF0) == 0x70) {     /* TLV-E */
+            if (pos + 3 > len)
+                return;
+            hdr = 3;
+            ie_len = ((size_t)pdu[pos + 1] << 8) | pdu[pos + 2];
+        } else {                        /* TLV */
+            if (pos + 2 > len)
+                return;
+            hdr = 2;
+            ie_len = pdu[pos + 1];
+        }
+        if (pos + hdr + ie_len > len)
+            return;
+        if (iei == 0x37 && ie_len == 1) {
+            event->has_sm_backoff = true;
+            event->sm_backoff_ms = ue_nas_gprs_timer3_ms(pdu[pos + hdr]);
+        }
+        pos += hdr + ie_len;
+    }
+}
+
+/*
  * Decode a 5GSM message (EPD=0x2E).
  * Format: EPD(1) + PSI(1) + PTI(1) + MsgType(1) + IEs
  */
@@ -1038,14 +1081,18 @@ static int decode_sm_message(const uint8_t *pdu, size_t len,
          * PDU Session Establishment Reject:
          *   Byte 4: 5GSM cause (mandatory, V, 1 byte)
          */
-        if (len >= 5)
+        if (len >= 5) {
             event->sm_cause = pdu[4];
+            decode_sm_backoff_ie(pdu, len, event);
+        }
         return 0;
 
     case NAS_MSG_PDU_SESSION_RELEASE_COMMAND:
         event->type = UE_NAS_EVENT_PDU_SESSION_RELEASE_CMD;
-        if (len >= 5)
+        if (len >= 5) {
             event->sm_cause = pdu[4];
+            decode_sm_backoff_ie(pdu, len, event);
+        }
         return 0;
 
     case NAS_MSG_FIVEG_SM_STATUS:

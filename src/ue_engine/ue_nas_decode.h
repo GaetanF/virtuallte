@@ -221,10 +221,12 @@ struct ue_nas_event {
     bool has_pcscf;
     uint8_t pcscf_ipv4[4];
 
-    /* DL NAS TRANSPORT: the Back-off timer value IE (IEI 37, GPRS timer 3,
-     * §9.11.2.5 as table 8.2.11.1.1 has it), in ms; UINT32_MAX = deactivated
-     * (see ue_nas_gprs_timer3_ms). It goes with a 5GMM cause (has_mm_cause)
-     * for a 5GSM message not forwarded. */
+    /* The Back-off timer value IE (IEI 37, GPRS timer 3, §9.11.2.5), in ms;
+     * UINT32_MAX = deactivated (see ue_nas_gprs_timer3_ms). Of a DL NAS
+     * TRANSPORT (table 8.2.11.1.1) it goes with a 5GMM cause (has_mm_cause)
+     * for a 5GSM message not forwarded; of a PDU SESSION ESTABLISHMENT
+     * REJECT (table 8.3.3.1.1) or a PDU SESSION RELEASE COMMAND (table
+     * 8.3.14.1.1) it comes with the 5GSM cause. */
     bool has_sm_backoff;
     uint32_t sm_backoff_ms;
 

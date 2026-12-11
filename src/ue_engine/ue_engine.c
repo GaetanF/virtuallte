@@ -417,12 +417,19 @@ static void engine_delete_current_ngksi(struct ue_context *ctx);
  * (§5.5.1.2.2, §5.5.1.3.2). Without it the network may release an idle
  * connection once the procedure ends.
  */
+static bool engine_est_blocked(const struct ue_context *ctx,
+                               const struct ue_sm_ctx *sm, uint64_t now_ms);
+
 static bool engine_signalling_pending(const struct ue_context *ctx)
 {
     /* A 5GSM request not started or held for want of a security context,
      * of either context. */
-    if (ctx->sm.connect_requested || ctx->sm.request_unsent ||
-        ctx->sm_ims.connect_requested || ctx->sm_ims.request_unsent)
+    if ((ctx->sm.connect_requested &&
+         !engine_est_blocked(ctx, &ctx->sm, ctx->last_tick_ms)) ||
+        ctx->sm.request_unsent ||
+        (ctx->sm_ims.connect_requested &&
+         !engine_est_blocked(ctx, &ctx->sm_ims, ctx->last_tick_ms)) ||
+        ctx->sm_ims.request_unsent)
         return true;
     /* Data wanted, with no session established yet. */
     if (ctx->data_wanted && ctx->sm.state != UE_SM_ACTIVE)
@@ -1186,6 +1193,80 @@ static enum ue_sm_pdu_reject_cause engine_reject_cause(uint32_t sm_cause)
     }
 }
 
+/*
+ * The key a 5GSM context's back-off timers are looked up by: the DNN and
+ * the S-NSSAI it provides (or provided) at the establishment, the serving
+ * PLMN and the PDU session type (§6.2.7, §6.2.8: "the DNN provided by the
+ * UE during the PDU session establishment").
+ */
+static void engine_bo_key(const struct ue_context *ctx,
+                          const struct ue_sm_ctx *sm, struct ue_bo_key *k)
+{
+    memset(k, 0, sizeof(*k));
+    (void)engine_serving_plmn_bytes(ctx, k->plmn);
+    memcpy(k->dnn, sm->active_dnn, sizeof(k->dnn) - 1);
+    k->sst = sm->s_nssai_sst;
+    if (strcmp(sm->pdu_type, "ipv4") == 0)
+        k->pdu_type = 1;
+    else if (strcmp(sm->pdu_type, "ipv6") == 0)
+        k->pdu_type = 2;
+    else if (strcmp(sm->pdu_type, "ipv4v6") == 0)
+        k->pdu_type = 3;
+}
+
+/*
+ * A new establishment of this context waits while a network timer blocks
+ * its DNN and S-NSSAI (T3396, T3584, T3585; §6.2.7, §6.2.8). Read from the
+ * table at the moment of each decision, never kept: a timer that ran out is
+ * gone at the tick that drops it.
+ */
+static bool engine_est_blocked(const struct ue_context *ctx,
+                               const struct ue_sm_ctx *sm, uint64_t now_ms)
+{
+    struct ue_bo_key k;
+
+    engine_bo_key(ctx, sm, &k);
+    return ue_bo_blocks(&ctx->backoffs, &k, now_ms, NULL);
+}
+
+/*
+ * The Back-off timer value of a network message, for the timer the cause
+ * names (§6.4.1.4.2: #26, or the 5GMM cause #22, T3396 per DNN; #67, T3584 per
+ * [S-NSSAI, DNN]; #69, T3585 per S-NSSAI), kept
+ * under the key of the context's session. Any other cause starts no timer
+ * here. The cause kept is the 5GSM one.
+ */
+static void engine_bo_start_nw_timer(struct ue_context *ctx,
+                                     const struct ue_sm_ctx *sm,
+                                     unsigned cause, uint32_t value_ms,
+                                     uint64_t now_ms)
+{
+    enum ue_bo_scope scope;
+    struct ue_bo_key k;
+
+    switch (cause) {
+    case 22:
+    case 26:
+        scope = UE_BO_DNN;
+        cause = 26;
+        break;
+    case 67:
+        scope = UE_BO_SNSSAI_DNN;
+        break;
+    case 69:
+        scope = UE_BO_SNSSAI;
+        break;
+    default:
+        return;
+    }
+    engine_bo_key(ctx, sm, &k);
+    ue_bo_apply_nw_timer(&ctx->backoffs, scope, &k, (uint8_t)cause, value_ms,
+                         now_ms);
+    LOG_INF(SM, "network back-off for cause #%u, dnn %s: %s", cause, k.dnn,
+            value_ms == 0 ? "stopped" :
+            value_ms == UINT32_MAX ? "until switch-off" : "started");
+}
+
 /* A PDU Session Accept or Reject answers the establishment request in
  * flight of this context: under the PSI and PTI it was sent with. A held
  * request (not yet at the network) is answered by nothing. */
@@ -1495,15 +1576,18 @@ static void engine_on_sm_status(struct ue_context *ctx,
  * (§5.4.5.3.3 g, g1). It is the request of the running establishment of
  * that PSI and PTI, or nothing. T3580 stops and the procedure is aborted
  * with the PTI released (§6.4.1.6 b, b1, b2, b3, b4, b5); the session never
- * existed, so no generation moves. The congestion causes (#22, #67, #69, #91)
- * carry a Back-off timer value that is logged here and not applied (#90
- * ignores it, g 6). No retry is started and 5GMM is not asked anything here
- * (the one 5GMM action of the text, for #28, is the caller's: it does not
- * depend on the 5GSM message). #78 and #79 are taken as the unexpected cause
- * (g 5a, g 9: this UE is on no satellite PLMN and supports no UAS service).
+ * existed, so no generation moves. The congestion causes (#22, #67, #69)
+ * carry a Back-off timer value that starts the timer of its scope (T3396,
+ * T3584, T3585: the table blocks the next establishment for it); #90 ignores
+ * it (g 6) and #91's is the back-off of §6.2.12. No retry is started and
+ * 5GMM is not asked anything here (the one 5GMM action of the text, for #28,
+ * is the caller's: it does not depend on the 5GSM message). #78 and #79 are
+ * taken as the unexpected cause (g 5a, g 9: this UE is on no satellite PLMN
+ * and supports no UAS service).
  */
 static void engine_on_est_not_forwarded(struct ue_context *ctx,
-                                        const struct ue_nas_event *event)
+                                        const struct ue_nas_event *event,
+                                        uint64_t now_ms)
 {
     struct ue_sm_ctx *sm = NULL;
 
@@ -1520,9 +1604,13 @@ static void engine_on_est_not_forwarded(struct ue_context *ctx,
     LOG_INF(SM, "PDU Session Establishment Request psi=%u not forwarded "
             "(5GMM cause #%u)", (unsigned)event->psi,
             (unsigned)event->mm_cause);
-    if (event->has_sm_backoff && event->mm_cause != 90)
-        LOG_INF(SM, "Back-off timer value %u ms received, not applied",
-                (unsigned)event->sm_backoff_ms);
+    /* The time value of the congestion causes starts the timer of its
+     * scope: #22 T3396 (g 1), #67 T3584 (g 4), #69 T3585 (g 5). #90 ignores
+     * the IE (g 6); for #91 (g 7) the time value belongs to the back-off of
+     * §6.2.12, which this table does not start. */
+    if (event->has_sm_backoff)
+        engine_bo_start_nw_timer(ctx, sm, event->mm_cause,
+                                 event->sm_backoff_ms, now_ms);
     if (ue_sm_abort_procedure(sm) & UE_SM_RES_EST_ABORTED)
         engine_note_est_aborted(ctx, engine_sm_kind(ctx, sm));
 }
@@ -1588,7 +1676,8 @@ static void engine_tick_ims_sm(struct ue_context *ctx, uint64_t now_ms,
         }
     }
     res = ue_sm_tick(sm, now_ms, mm_registered, ctx->nas_sec.active,
-                     engine_n1_signalling_held(ctx));
+                     engine_n1_signalling_held(ctx),
+                     engine_est_blocked(ctx, sm, now_ms));
     engine_apply_sm_end(ctx, UE_SESS_IMS, res, UE_DROP_LOCAL_END, now_ms,
                         mm_registered);
     if (res & UE_SM_RES_EST_ABORTED) {
@@ -1608,16 +1697,6 @@ static void engine_release_pdu_sessions_local(struct ue_context *ctx)
     engine_drop_session(ctx, UE_SESS_INTERNET, UE_DROP_MM_CAUSE, 0);
     engine_drop_session(ctx, UE_SESS_IMS, UE_DROP_MM_CAUSE, 0);
     LOG_INF(SM, "PDU sessions released locally");
-}
-
-/*
- * The 5GSM back-off timers not related to congestion control stop on a
- * network de-registration with re-registration required (24501.txt:9486,
- * §6.2.12). The UE runs none of them yet: nothing to stop.
- */
-static void ue_bo_on_nw_dereg_rereg(struct ue_context *ctx)
-{
-    (void)ctx;
 }
 
 /* The network's context of this UE is forgotten (why: radio on, radio off): RRC, NAS identity and SM runtime, the STI, the
@@ -1648,6 +1727,10 @@ static void engine_forget_network_context(struct ue_context *ctx,
     ctx->paging_reg_pending = false;
     ctx->reg_answers_paging = false;
     ue_up_abandon_dl_resume(&ctx->up);
+    /* The network's back-off timers run on while the radio is off (24501.txt:
+     * 12309, 13145: kept running while the UE remains switched on); what the
+     * UE kept for itself goes with the context. */
+    ue_bo_on_radio_cycle(&ctx->backoffs);
 
     engine_drop_session(ctx, UE_SESS_INTERNET, why, 0);
     engine_drop_session(ctx, UE_SESS_IMS, why, 0);
@@ -2466,9 +2549,22 @@ static void engine_process_nas_event(struct ue_context *ctx,
     case UE_NAS_EVENT_PDU_SESSION_EST_REJECT: {
         enum ue_sm_pdu_reject_cause cause;
         LOG_WRN(SM, "PDU Session Reject cause=%u pti=%u", event->sm_cause, event->pti);
+        /* The network's back-off timer of the reject (§6.4.1.4.2,
+         * §6.4.1.4.3) is in force before 5GSM acts on the reject, so a retry
+         * it would make waits for it. */
+        if (event->has_sm_backoff) {
+            if (engine_sm_answers(&ctx->sm_ims, event))
+                engine_bo_start_nw_timer(ctx, &ctx->sm_ims, event->sm_cause,
+                                         event->sm_backoff_ms, now_ms);
+            else if (engine_sm_answers(&ctx->sm, event))
+                engine_bo_start_nw_timer(ctx, &ctx->sm, event->sm_cause,
+                                         event->sm_backoff_ms, now_ms);
+        }
         if (engine_sm_answers(&ctx->sm_ims, event)) {
             ue_sm_on_pdu_session_reject(&ctx->sm_ims,
-                                        engine_reject_cause(event->sm_cause));
+                                        engine_reject_cause(event->sm_cause),
+                                        engine_est_blocked(ctx, &ctx->sm_ims,
+                                                           now_ms));
             engine_drop_session(ctx, UE_SESS_IMS, UE_DROP_EST_FAILED,
                                 (uint8_t)event->sm_cause);
             LOG_WRN(SM, "IMS PDU Session Reject cause=%u", event->sm_cause);
@@ -2479,7 +2575,8 @@ static void engine_process_nas_event(struct ue_context *ctx,
             break;
         }
         cause = engine_reject_cause(event->sm_cause);
-        ue_sm_on_pdu_session_reject(&ctx->sm, cause);
+        ue_sm_on_pdu_session_reject(&ctx->sm, cause,
+                                    engine_est_blocked(ctx, &ctx->sm, now_ms));
         break;
     }
 
@@ -2576,6 +2673,25 @@ static void engine_process_nas_event(struct ue_context *ctx,
         if (event->pti != 0) {
             ctx->last_release[ims ? 1 : 0].psi = event->psi;
             ctx->last_release[ims ? 1 : 0].pti = event->pti;
+        }
+
+        /*
+         * The back-off timers of the session's DNN and S-NSSAI (§6.3.3.3):
+         * a Release Command with the Back-off timer value of #26, #67 or
+         * #69 starts T3396, T3584 or T3585 for the key the session was
+         * established with; one without the IE, or with #39, stops the
+         * network's timers for that key.
+         */
+        if (event->has_sm_backoff &&
+            (event->sm_cause == 26 || event->sm_cause == 67 ||
+             event->sm_cause == 69)) {
+            engine_bo_start_nw_timer(ctx, sm, event->sm_cause,
+                                     event->sm_backoff_ms, now_ms);
+        } else if (!event->has_sm_backoff || event->sm_cause == 39) {
+            struct ue_bo_key bk;
+
+            engine_bo_key(ctx, sm, &bk);
+            ue_bo_on_nw_5gsm_message(&ctx->backoffs, &bk);
         }
 
         nas_len = ue_nas_encode_pdu_session_release_complete(
@@ -3057,8 +3173,10 @@ static void engine_process_nas_event(struct ue_context *ctx,
                 break;
             }
             ctx->waiting_core_response = false;
+            /* T3396, T3584, T3585 and the 5GSM back-off timers not related
+             * to congestion control stop (§5.5.2.3.2, §6.2.12). */
             if (d.reregistration_required)
-                ue_bo_on_nw_dereg_rereg(ctx);
+                ue_bo_on_nw_dereg_rereg(&ctx->backoffs);
         }
         /* The Accept leaves under the security context before any row
          * deletes it. */
@@ -3250,7 +3368,7 @@ static void engine_process_nas_event(struct ue_context *ctx,
             if (event->raw_msg_type == NAS_MSG_PDU_SESSION_RELEASE_REQUEST)
                 engine_on_release_not_forwarded(ctx, event, now_ms);
             else if (event->raw_msg_type == NAS_MSG_PDU_SESSION_EST_REQUEST)
-                engine_on_est_not_forwarded(ctx, event);
+                engine_on_est_not_forwarded(ctx, event, now_ms);
             else
                 LOG_DBG(SM, "5GSM message type 0x%02x returned with 5GMM "
                         "cause #%u: not a procedure of ours",
@@ -4072,9 +4190,12 @@ static void engine_send_connected_service_request(struct ue_context *ctx,
  * an establishment request whose T3580 is due again (ue_sm_tick holds all
  * of those while engine_n1_signalling_held).
  */
-static bool engine_one_sm_wants_n1(const struct ue_sm_ctx *sm, uint64_t now_ms)
+static bool engine_one_sm_wants_n1(const struct ue_context *ctx,
+                                   const struct ue_sm_ctx *sm, uint64_t now_ms)
 {
-    if (sm->connect_requested && sm->state == UE_SM_INACTIVE)
+    /* A request a back-off blocks asks for nothing until it is lifted. */
+    if (sm->connect_requested && sm->state == UE_SM_INACTIVE &&
+        !engine_est_blocked(ctx, sm, now_ms))
         return true;
     if (sm->disconnect_requested && sm->state == UE_SM_ACTIVE)
         return true;
@@ -4097,8 +4218,8 @@ static bool engine_one_sm_wants_n1(const struct ue_sm_ctx *sm, uint64_t now_ms)
 /* What either context (the host's, the IMS one's) has to send. */
 static bool engine_sm_wants_n1(const struct ue_context *ctx, uint64_t now_ms)
 {
-    return engine_one_sm_wants_n1(&ctx->sm, now_ms) ||
-           engine_one_sm_wants_n1(&ctx->sm_ims, now_ms);
+    return engine_one_sm_wants_n1(ctx, &ctx->sm, now_ms) ||
+           engine_one_sm_wants_n1(ctx, &ctx->sm_ims, now_ms);
 }
 
 /*
@@ -4465,6 +4586,8 @@ static int engine_real_tick(struct ue_context *ctx, uint64_t now_ms)
      * between ticks), there is no answer left to wait for, unless the
      * answer was discarded (§5.3.20.2 #62) and the release is awaited.
      */
+    /* The back-off timers that ran out (§6.2.7, §6.2.8). */
+    ue_bo_on_tick(&ctx->backoffs, now_ms);
     /*
      * The host's de-registration, then its attach, at the engine's time
      * (T3521 starts on the request).
@@ -4510,7 +4633,8 @@ static int engine_real_tick(struct ue_context *ctx, uint64_t now_ms)
          * T3582's fifth expiry, a local release. */
         unsigned host_res = ue_sm_tick(&ctx->sm, now_ms, mm_registered,
                                        ctx->nas_sec.active,
-                                       engine_n1_signalling_held(ctx));
+                                       engine_n1_signalling_held(ctx),
+                                       engine_est_blocked(ctx, &ctx->sm, now_ms));
 
         /* The host's establishment given up (T3580): recorded as the IMS
          * one is, nothing counted (no session was established). */
@@ -5076,6 +5200,15 @@ uint64_t ue_engine_next_deadline(const struct ue_engine *engine)
      * cell has no deadline: the transport's state change wakes the engine. */
     next = min_u64(next, ue_mm_next_deadline(&ctx->mm));
 
+    /* A network back-off timer's expiry, once: the tick drops it and the
+     * establishment it held starts. One passed is not asked again. */
+    {
+        uint64_t bo = ue_bo_next_deadline(&ctx->backoffs);
+
+        if (bo > ctx->last_tick_ms)
+            next = min_u64(next, bo);
+    }
+
     /* The periodic erasure of the forbidden tracking areas, while any. */
     next = min_u64(next, ue_forbidden_next_deadline(&ctx->forbidden));
 
@@ -5106,6 +5239,7 @@ void ue_engine_progress_mark(const struct ue_engine *engine,
     out->ul_pending = ue_up_ul_pending(&ctx->up);
     out->sti_gate_open = !engine_sti_gate_closed(ctx);
     out->ran_serving_epoch = atomic_load(&ctx->ran.serving_epoch);
+    out->backoff_gen = ctx->backoffs.gen;
 }
 
 int ue_engine_set_radio(struct ue_engine *engine, bool on)

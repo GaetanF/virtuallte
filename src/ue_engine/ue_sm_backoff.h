@@ -1,0 +1,141 @@
+#ifndef UE_ENGINE_SM_BACKOFF_H
+#define UE_ENGINE_SM_BACKOFF_H
+
+#include <stdbool.h>
+#include <stdint.h>
+
+/*
+ * The 5GSM back-off timers, kept per normative scope (TS 24.501 §6.2.7,
+ * §6.2.8, §6.2.12). A table of (scope, key, deadline) answers one question:
+ * is a PDU session establishment for this key blocked now. It decides
+ * nothing about retrying and starts no timer of its own: the engine's next
+ * deadline asks for ue_bo_next_deadline, and the tick drops what expired.
+ *
+ * What a scope matches, in the key:
+ *   UE_BO_DNN              T3396 (§6.2.7): the DNN, whatever the PLMN
+ *                          ("not stopped upon a PLMN change", 24501.txt:
+ *                          12289).
+ *   UE_BO_SNSSAI_DNN       T3584 (§6.2.8): the registered PLMN, the S-NSSAI
+ *                          and the DNN.
+ *   UE_BO_SNSSAI           T3585 (§6.2.8): the registered PLMN and the
+ *                          S-NSSAI.
+ * T3584 and T3585 are kept for the registered PLMN (24501.txt:11432-11433);
+ * the "all PLMNs" application the 5GSM congestion re-attempt indicator can
+ * ask for is not made.
+ *   UE_BO_PLMN_DNN_SNSSAI  a back-off of §6.2.12 (any cause but #27): the
+ *                          PLMN, the DNN and the S-NSSAI.
+ *   UE_BO_PLMN_DNN         a back-off of §6.2.12 for #27: the PLMN and the
+ *                          DNN.
+ *   UE_BO_PDU_TYPE         a block on a PDU session type (not a timer): the
+ *                          DNN and the PDU session type.
+ * An empty DNN is "no DNN", and an S-NSSAI SST of 0 is "no S-NSSAI": both
+ * are values of their own, as the text has it.
+ */
+enum ue_bo_scope {
+    UE_BO_DNN,
+    UE_BO_SNSSAI_DNN,
+    UE_BO_SNSSAI,
+    UE_BO_PLMN_DNN_SNSSAI,
+    UE_BO_PLMN_DNN,
+    UE_BO_PDU_TYPE,
+};
+
+struct ue_bo_key {
+    uint8_t plmn[3];     /* the PLMN as in a TAI (§9.11.3.8), 0 when unknown */
+    char dnn[64];
+    uint8_t sst;         /* the S-NSSAI's slice/service type, 0: none */
+    uint8_t pdu_type;    /* PDU session type (§9.11.4.11), 0: none */
+};
+
+/* The network's back-off timers are the ones the UE may not lift (the host's
+ * actions never do); an implementation entry is the UE's own. */
+#define UE_BO_ENTRIES 8
+/* Until the UE is switched off or the USIM changes: a deactivated timer. */
+#define UE_BO_FOREVER UINT64_MAX
+
+struct ue_bo_entry {
+    bool used, network;
+    enum ue_bo_scope scope;
+    struct ue_bo_key key;
+    uint8_t cause;       /* the 5GSM cause that started it (#26, #67, #69, ...) */
+    uint64_t until_ms;   /* UE_BO_FOREVER: until switch-off or USIM change */
+};
+
+/*
+ * The entries are kept in the order they were added, packed from the start.
+ * gen moves on every change (an entry added, replaced, stopped or dropped):
+ * what the engine's progress mark compares.
+ */
+struct ue_sm_backoffs {
+    struct ue_bo_entry e[UE_BO_ENTRIES];
+    uint32_t gen;
+    bool full_warned;    /* the "table full" warning was given */
+};
+
+/*
+ * Adds an entry; one of the same origin (network or not), scope and key is
+ * replaced. A full table drops its oldest implementation entry for the new
+ * one; it never drops a network entry (the new entry is then not kept), and
+ * says so once.
+ */
+void ue_bo_add(struct ue_sm_backoffs *b, enum ue_bo_scope s,
+               const struct ue_bo_key *k, uint8_t cause, uint64_t until_ms,
+               bool network);
+
+/*
+ * A network Back-off timer value (GPRS timer 3, in ms, as decoded) for the
+ * timer of this scope (§6.4.1.4.2, §6.4.1.4.3): zero stops the timer for the
+ * key and starts none; UINT32_MAX (deactivated) blocks until switch-off; any
+ * other value blocks for that long from now_ms. The timer for the key is
+ * stopped first, as the text has it, and the new one replaces it.
+ */
+void ue_bo_apply_nw_timer(struct ue_sm_backoffs *b, enum ue_bo_scope s,
+                          const struct ue_bo_key *k, uint8_t cause,
+                          uint32_t value_ms, uint64_t now_ms);
+
+/* Whether an establishment for this key is blocked at now_ms; the cause of
+ * the first entry that blocks it goes to cause_out when asked for. */
+bool ue_bo_blocks(const struct ue_sm_backoffs *b, const struct ue_bo_key *k,
+                  uint64_t now_ms, uint8_t *cause_out);
+
+/* Drops the entries expired at now_ms; gen moves once if any went. */
+void ue_bo_on_tick(struct ue_sm_backoffs *b, uint64_t now_ms);
+
+/* The first expiry after which a tick has work, UINT64_MAX when none; an
+ * entry that never expires does not count. */
+uint64_t ue_bo_next_deadline(const struct ue_sm_backoffs *b);
+
+/*
+ * A 5GSM message of the network for the PDU session this key names stops the
+ * timers T3396 for its DNN, T3584 for its [S-NSSAI, DNN] and T3585 for its
+ * S-NSSAI: a release command without a Back-off timer value, or with #39
+ * (§6.3.3.3, 24501.txt:12259-12281); the same three for the PDU session
+ * being established in the CIoT user data case (§5.4.5.3.3 k, 24501.txt:
+ * 6550-6556). The UE's own entries stay.
+ */
+void ue_bo_on_nw_5gsm_message(struct ue_sm_backoffs *b,
+                             const struct ue_bo_key *k);
+
+/* Every entry goes: the UE is switched off or its USIM changes (§6.2.7,
+ * §6.4.1.4.3: the timers run "until the UE is switched off, or the USIM is
+ * removed"). */
+void ue_bo_clear_all(struct ue_sm_backoffs *b);
+
+/*
+ * The radio goes off, or comes on: the network's timers run on (T3396 is
+ * kept running when the UE enters 5GMM-DEREGISTERED and stays switched on,
+ * 24501.txt:12309), by the engine's monotonic time, a deactivated one with
+ * no end. What the UE kept for itself is dropped with the context it
+ * concerned.
+ */
+void ue_bo_on_radio_cycle(struct ue_sm_backoffs *b);
+
+/*
+ * A network de-registration that requires re-registration (§5.5.2.3.2):
+ * T3396, T3584, T3585 and the network's back-off timers not related to
+ * congestion control (§6.2.12) stop. A block on a PDU session type is no
+ * timer and stays, and so does an entry of the UE's own.
+ */
+void ue_bo_on_nw_dereg_rereg(struct ue_sm_backoffs *b);
+
+#endif

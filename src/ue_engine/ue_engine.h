@@ -46,6 +46,7 @@ struct ue_engine_progress {
     bool ul_pending;         /* uplink data waits for the connection (latch) */
     bool sti_gate_open;      /* no RRCSetupRequest held for a new STI's ack */
     uint32_t ran_serving_epoch;
+    uint32_t backoff_gen;    /* the 5GSM back-off table changed */
 };
 void ue_engine_progress_mark(const struct ue_engine *engine,
                              struct ue_engine_progress *out);

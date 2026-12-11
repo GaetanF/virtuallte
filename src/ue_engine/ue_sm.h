@@ -62,7 +62,13 @@ void ue_sm_on_radio(struct ue_sm_ctx *sm, bool on);
 void ue_sm_request_connect(struct ue_sm_ctx *sm, const char *dnn);
 void ue_sm_request_disconnect(struct ue_sm_ctx *sm);
 void ue_sm_on_pdu_session_established(struct ue_sm_ctx *sm);
-void ue_sm_on_pdu_session_reject(struct ue_sm_ctx *sm, enum ue_sm_pdu_reject_cause reject_cause);
+/* A reject of the running establishment. est_blocked: a back-off timer of
+ * the network now blocks a new establishment for this context's DNN and
+ * S-NSSAI (§6.2.7, §6.2.8): the retry a temporary reject allows is kept as
+ * a wish, and starts in ue_sm_tick once the block is gone. */
+void ue_sm_on_pdu_session_reject(struct ue_sm_ctx *sm,
+                                 enum ue_sm_pdu_reject_cause reject_cause,
+                                 bool est_blocked);
 void ue_sm_on_pdu_session_released(struct ue_sm_ctx *sm);
 /* The PDU session is released locally, with no 5GSM signalling (the UE is
  * de-registered): SM is INACTIVE, whatever procedure ran. */
@@ -94,9 +100,13 @@ enum ue_sm_result {
  * of enum ue_sm_result.
  * n1_held: 5GMM holds NAS signalling while T3540 runs (§5.3.1.3 b): no 5GSM
  * request starts, leaves or is retransmitted; they wait for the end of
- * T3540 and then take the normal path. */
+ * T3540 and then take the normal path.
+ * est_blocked: a back-off timer of the network blocks a new establishment
+ * for this context's DNN and S-NSSAI (§6.2.7, §6.2.8): the wish to connect
+ * is kept and the request starts on the first tick without the block. It
+ * holds no running procedure's retransmission. */
 unsigned ue_sm_tick(struct ue_sm_ctx *sm, uint64_t now_ms, bool mm_registered,
-                    bool nas_secured, bool n1_held);
+                    bool nas_secured, bool n1_held, bool est_blocked);
 
 /*
  * A DL NAS TRANSPORT returned the PDU SESSION RELEASE REQUEST this context

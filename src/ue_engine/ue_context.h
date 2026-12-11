@@ -14,6 +14,7 @@
 #include "ue_ran_transport.h"
 #include "ue_rrc.h"
 #include "ue_sm.h"
+#include "ue_sm_backoff.h"
 #include "ue_types.h"
 #include "ue_up.h"
 
@@ -51,6 +52,10 @@ struct ue_context {
      * consumed in userspace by ims_service and routed over the RLS DATA
      * path on sm_ims.psi. */
     struct ue_sm_ctx sm_ims;
+    /* The 5GSM back-off timers by normative scope (T3396, T3584, T3585 of
+     * the network, and the UE's own). Only its generation is in the engine's
+     * progress mark. */
+    struct ue_sm_backoffs backoffs;
     /* Forbidden tracking areas and PLMNs; in memory only. */
     struct ue_forbidden forbidden;
     /* The forbidden serving PLMN was reported (once, on the edge). */

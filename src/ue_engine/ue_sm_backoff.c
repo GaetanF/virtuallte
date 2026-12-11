@@ -1,0 +1,253 @@
+#include "ue_sm_backoff.h"
+
+#include "../common/log.h"
+
+#include <string.h>
+#include <strings.h>
+
+/* Whether the entry's scope names this key. The DNN is a name: its case
+ * does not tell two apart. */
+static bool bo_match(const struct ue_bo_entry *e, const struct ue_bo_key *k)
+{
+    bool dnn = strncasecmp(e->key.dnn, k->dnn, sizeof(k->dnn)) == 0;
+    bool plmn = memcmp(e->key.plmn, k->plmn, sizeof(k->plmn)) == 0;
+    bool sst = e->key.sst == k->sst;
+
+    switch (e->scope) {
+    case UE_BO_DNN:
+        return dnn;
+    case UE_BO_SNSSAI_DNN:
+        return plmn && sst && dnn;
+    case UE_BO_SNSSAI:
+        return plmn && sst;
+    case UE_BO_PLMN_DNN_SNSSAI:
+        return plmn && dnn && sst;
+    case UE_BO_PLMN_DNN:
+        return plmn && dnn;
+    case UE_BO_PDU_TYPE:
+        return dnn && e->key.pdu_type == k->pdu_type;
+    }
+    return false;
+}
+
+static void bo_remove(struct ue_sm_backoffs *b, unsigned i)
+{
+    for (; i + 1 < UE_BO_ENTRIES; i++)
+        b->e[i] = b->e[i + 1];
+    memset(&b->e[UE_BO_ENTRIES - 1], 0, sizeof(b->e[0]));
+}
+
+static unsigned bo_count(const struct ue_sm_backoffs *b)
+{
+    unsigned n = 0;
+
+    while (n < UE_BO_ENTRIES && b->e[n].used)
+        n++;
+    return n;
+}
+
+/* The timers of congestion control: T3396, T3584, T3585. */
+static bool bo_is_congestion_scope(enum ue_bo_scope s)
+{
+    return s == UE_BO_DNN || s == UE_BO_SNSSAI_DNN || s == UE_BO_SNSSAI;
+}
+
+/* The entry of this origin, scope and key, as a new one would replace it:
+ * the same scope and the same key in what the scope looks at. */
+static int bo_find(const struct ue_sm_backoffs *b, enum ue_bo_scope s,
+                   const struct ue_bo_key *k, bool network)
+{
+    for (unsigned i = 0; i < UE_BO_ENTRIES && b->e[i].used; i++)
+        if (b->e[i].network == network && b->e[i].scope == s &&
+            bo_match(&b->e[i], k))
+            return (int)i;
+    return -1;
+}
+
+void ue_bo_add(struct ue_sm_backoffs *b, enum ue_bo_scope s,
+               const struct ue_bo_key *k, uint8_t cause, uint64_t until_ms,
+               bool network)
+{
+    struct ue_bo_entry *e;
+    int at;
+    unsigned n;
+
+    if (!b || !k)
+        return;
+    at = bo_find(b, s, k, network);
+    if (at >= 0)
+        bo_remove(b, (unsigned)at);
+    n = bo_count(b);
+    if (n == UE_BO_ENTRIES) {
+        unsigned victim = 0;
+
+        while (victim < UE_BO_ENTRIES && b->e[victim].network)
+            victim++;
+        if (victim == UE_BO_ENTRIES) {
+            if (!b->full_warned) {
+                b->full_warned = true;
+                LOG_WRN(SM, "back-off table full of network entries: a new "
+                        "one (cause #%u) is not kept", (unsigned)cause);
+            }
+            return;
+        }
+        if (!b->full_warned) {
+            b->full_warned = true;
+            LOG_WRN(SM, "back-off table full: the oldest entry of the UE's "
+                    "own is dropped");
+        }
+        bo_remove(b, victim);
+        n--;
+    }
+    e = &b->e[n];
+    memset(e, 0, sizeof(*e));
+    e->used = true;
+    e->network = network;
+    e->scope = s;
+    e->key = *k;
+    e->cause = cause;
+    e->until_ms = until_ms;
+    b->gen++;
+}
+
+void ue_bo_apply_nw_timer(struct ue_sm_backoffs *b, enum ue_bo_scope s,
+                          const struct ue_bo_key *k, uint8_t cause,
+                          uint32_t value_ms, uint64_t now_ms)
+{
+    int at;
+
+    if (!b || !k)
+        return;
+    at = bo_find(b, s, k, true);
+    if (value_ms == 0) {
+        if (at >= 0) {
+            bo_remove(b, (unsigned)at);
+            b->gen++;
+        }
+        return;
+    }
+    ue_bo_add(b, s, k, cause,
+              value_ms == UINT32_MAX ? UE_BO_FOREVER : now_ms + value_ms,
+              true);
+}
+
+bool ue_bo_blocks(const struct ue_sm_backoffs *b, const struct ue_bo_key *k,
+                  uint64_t now_ms, uint8_t *cause_out)
+{
+    if (!b || !k)
+        return false;
+    for (unsigned i = 0; i < UE_BO_ENTRIES && b->e[i].used; i++) {
+        if (b->e[i].until_ms != UE_BO_FOREVER && b->e[i].until_ms <= now_ms)
+            continue;
+        if (!bo_match(&b->e[i], k))
+            continue;
+        if (cause_out)
+            *cause_out = b->e[i].cause;
+        return true;
+    }
+    return false;
+}
+
+void ue_bo_on_tick(struct ue_sm_backoffs *b, uint64_t now_ms)
+{
+    bool dropped = false;
+
+    if (!b)
+        return;
+    for (unsigned i = 0; i < UE_BO_ENTRIES && b->e[i].used;) {
+        if (b->e[i].until_ms != UE_BO_FOREVER && b->e[i].until_ms <= now_ms) {
+            LOG_DBG(SM, "back-off (cause #%u, scope %d) expired",
+                    (unsigned)b->e[i].cause, (int)b->e[i].scope);
+            bo_remove(b, i);
+            dropped = true;
+        } else {
+            i++;
+        }
+    }
+    if (dropped)
+        b->gen++;
+}
+
+uint64_t ue_bo_next_deadline(const struct ue_sm_backoffs *b)
+{
+    uint64_t next = UINT64_MAX;
+
+    if (!b)
+        return next;
+    for (unsigned i = 0; i < UE_BO_ENTRIES && b->e[i].used; i++)
+        if (b->e[i].until_ms != UE_BO_FOREVER && b->e[i].until_ms < next)
+            next = b->e[i].until_ms;
+    return next;
+}
+
+void ue_bo_on_nw_5gsm_message(struct ue_sm_backoffs *b,
+                             const struct ue_bo_key *k)
+{
+    bool stopped = false;
+
+    if (!b || !k)
+        return;
+    for (unsigned i = 0; i < UE_BO_ENTRIES && b->e[i].used;) {
+        if (b->e[i].network && bo_is_congestion_scope(b->e[i].scope) &&
+            bo_match(&b->e[i], k)) {
+            bo_remove(b, i);
+            stopped = true;
+        } else {
+            i++;
+        }
+    }
+    if (stopped)
+        b->gen++;
+}
+
+void ue_bo_clear_all(struct ue_sm_backoffs *b)
+{
+    bool any;
+
+    if (!b)
+        return;
+    any = b->e[0].used;
+    memset(b->e, 0, sizeof(b->e));
+    b->full_warned = false;
+    if (any)
+        b->gen++;
+}
+
+void ue_bo_on_radio_cycle(struct ue_sm_backoffs *b)
+{
+    bool dropped = false;
+
+    if (!b)
+        return;
+    for (unsigned i = 0; i < UE_BO_ENTRIES && b->e[i].used;) {
+        if (!b->e[i].network) {
+            bo_remove(b, i);
+            dropped = true;
+        } else {
+            i++;
+        }
+    }
+    if (dropped)
+        b->gen++;
+}
+
+void ue_bo_on_nw_dereg_rereg(struct ue_sm_backoffs *b)
+{
+    bool stopped = false;
+
+    if (!b)
+        return;
+    for (unsigned i = 0; i < UE_BO_ENTRIES && b->e[i].used;) {
+        if (b->e[i].network && b->e[i].scope != UE_BO_PDU_TYPE) {
+            bo_remove(b, i);
+            stopped = true;
+        } else {
+            i++;
+        }
+    }
+    if (stopped) {
+        b->gen++;
+        LOG_DBG(SM, "back-off timers stopped (network de-registration, "
+                "re-registration required)");
+    }
+}
