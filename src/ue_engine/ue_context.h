@@ -99,7 +99,9 @@ struct ue_context {
      * setup is still to be made: its establishment cause is mt-Access. */
     bool paging_reg_pending;
     /* The registration update running answers a paging: its RRC setup was
-     * made for it. Cleared with the procedure. */
+     * made for it, and so is each retry of that setup (mt-Access). Set at
+     * the first setup, cleared when the procedure is no longer a
+     * registration. */
     bool reg_answers_paging;
     /* rrc_gen when the request that answers paging (a service request, or
      * a registration update) is sent: the user plane of a session the

@@ -14369,7 +14369,8 @@ static bool ul_data_reached(struct engine_rig *r)
  */
 static uint8_t paging_update_pending(struct engine_rig *r, struct rig_sec *s,
                                      struct paging_dl_count *cnt,
-                                     uint8_t *host, bool held)
+                                     uint8_t *host, bool held,
+                                     bool setup_retry)
 {
     uint8_t ims = paging_two_sessions(r, s, cnt, host);
     int before, req0;
@@ -14405,13 +14406,31 @@ static uint8_t paging_update_pending(struct engine_rig *r, struct rig_sec *s,
     req0 = r->setup_requests;
     setups_wanted = r->setup_completes + 1;
     paging_decisions_wanted = 1;
+    /* A setup the gNB does not answer: the request is repeated after the
+     * RRC setup timeout, and the repeat answers the paging as well. */
+    r->answer_setup = !setup_retry;
     {
         const uint64_t t = PAGING_SR_TMSI;
 
         rig_send_paging(r, &t, 1);
     }
-    assert(rig_pump(r, 8000, setups_reached));
-    assert(r->e.ctx.paging_answered == 1 && r->setup_requests == req0 + 1);
+    if (setup_retry) {
+        struct rrc_ul_setup_request rq;
+
+        assert(rig_pump(r, 3000, paging_decided));
+        paging_setup_requests_wanted = req0 + 1;
+        assert(rig_pump(r, 3000, paging_setup_requested));
+        r->answer_setup = true;
+        (void)rig_run_until(r, 3500, 100, NULL);   /* RRC setup timeout, 3 s */
+        assert(rig_pump(r, 8000, setups_reached));
+        assert(r->setup_requests == req0 + 2);     /* the request, its repeat */
+        read_last_setup_request(r, &rq);
+        assert(rq.cause == 2);                            /* still mt-Access */
+        assert(r->e.ctx.paging_answered == 1);
+    } else {
+        assert(rig_pump(r, 8000, setups_reached));
+        assert(r->e.ctx.paging_answered == 1 && r->setup_requests == req0 + 1);
+    }
     assert(r->e.ctx.mm.procedure == UE_MM_PROC_REGISTRATION);
     return ims;
 }
@@ -14424,7 +14443,8 @@ static uint8_t paging_update_pending(struct engine_rig *r, struct rig_sec *s,
  * session reaches the network. Only that session: the other waits for its
  * own first downlink PDU.
  */
-static void paging_update_resumes_on_dl(bool held, bool dl_before_accept)
+static void paging_update_resumes_on_dl(bool held, bool dl_before_accept,
+                                        bool setup_retry)
 {
     static struct engine_rig r;
     static struct paging_dl_count cnt;
@@ -14433,7 +14453,7 @@ static void paging_update_resumes_on_dl(bool held, bool dl_before_accept)
     uint8_t val[256], host, ims;
     size_t vlen;
 
-    ims = paging_update_pending(&r, &s, &cnt, &host, held);
+    ims = paging_update_pending(&r, &s, &cnt, &host, held, setup_retry);
     vlen = back_reg_request(&r, &s, val, sizeof(val));
     assert(vlen > 8 && (val[3] & 7) == 2);               /* mobility updating */
     assert(up_released(&r.e.ctx.up, ims));
@@ -14455,10 +14475,19 @@ static void paging_update_resumes_on_dl(bool held, bool dl_before_accept)
     }
     assert(cnt.n == 1 && cnt.psi == ims);
     assert(!up_released(&r.e.ctx.up, ims) && up_released(&r.e.ctx.up, host));
+    /* T3540 of the Accept (§5.3.1.3) ends with the user plane that rose:
+     * its expiry would release N1 locally and suspend the session again. */
+    assert(rig_pump(&r, 3000, paging_t3540_stopped));
     ul_data_target = r.ul_data_pdus + 1;
     assert(ue_engine_inject_ims_ip(&r.e, pkt, sizeof(pkt)) == 0);
     assert(rig_pump(&r, 3000, ul_data_reached));
     assert(r.last_ul_data_psi == ims);
+    /* and well past T3540's 10 s the session still carries the uplink */
+    (void)rig_run_until(&r, 11000, 100, NULL);
+    assert(!up_released(&r.e.ctx.up, ims));
+    ul_data_target = r.ul_data_pdus + 1;
+    assert(ue_engine_inject_ims_ip(&r.e, pkt, sizeof(pkt)) == 0);
+    assert(rig_pump(&r, 3000, ul_data_reached));
     ue_up_set_internal_downlink_callback(&r.e.ctx.up, NULL, NULL);
     (void)ue_engine_set_radio(&r.e, false);
     rig_deinit(&r);
@@ -14466,15 +14495,17 @@ static void paging_update_resumes_on_dl(bool held, bool dl_before_accept)
 
 static void test_paging_held_update_resumes_on_dl(void)
 {
-    paging_update_resumes_on_dl(true, false);
-    paging_update_resumes_on_dl(true, true);
+    paging_update_resumes_on_dl(true, false, false);
+    paging_update_resumes_on_dl(true, true, false);
+    paging_update_resumes_on_dl(true, false, true);   /* RRC setup repeated */
     printf("  paging, held update, Accept, DL: the UL reply is sent ok\n");
 }
 
 static void test_paging_update_d_resumes_on_dl(void)
 {
-    paging_update_resumes_on_dl(false, false);
-    paging_update_resumes_on_dl(false, true);
+    paging_update_resumes_on_dl(false, false, false);
+    paging_update_resumes_on_dl(false, true, false);
+    paging_update_resumes_on_dl(false, false, true);  /* RRC setup repeated */
     printf("  paging, update d, Accept, DL: the UL reply is sent ok\n");
 }
 
@@ -14490,7 +14521,7 @@ static void paging_update_without_accept(bool held, bool reject)
     struct rig_sec s;
     uint8_t host, ims;
 
-    ims = paging_update_pending(&r, &s, &cnt, &host, held);
+    ims = paging_update_pending(&r, &s, &cnt, &host, held, false);
     rig_send_dl_data(&r, ims, pkt, sizeof(pkt));       /* before the end */
     assert(rig_pump(&r, 3000, paging_dl_reached));
     assert(up_released(&r.e.ctx.up, ims));

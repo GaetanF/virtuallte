@@ -4252,9 +4252,10 @@ static int engine_real_tick(struct ue_context *ctx, uint64_t now_ms)
         ctx->mm.procedure == UE_MM_PROC_REGISTRATION) {
         LOG_INF(RRC, "initiating RRC setup (register_requested, transport connected)");
         /* The update that answers a paging is mt-Access (Table 4.5.6.1). */
-        ctx->rrc_pending_cause = ctx->paging_reg_pending ?
+        if (ctx->paging_reg_pending)
+            ctx->reg_answers_paging = true;   /* until the procedure ends */
+        ctx->rrc_pending_cause = ctx->reg_answers_paging ?
             UE_RRC_CAUSE_MT_ACCESS : UE_RRC_CAUSE_MO_SIGNALLING;
-        ctx->reg_answers_paging = ctx->paging_reg_pending;
         ctx->paging_reg_pending = false;
         engine_initiate_rrc_setup(ctx, now_ms);
     }
