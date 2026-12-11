@@ -151,10 +151,12 @@ struct ue_qos_rule_op {
  * insufficient resources). A rule is judged for its syntax before the room
  * is. Every packet filter the length field can carry fits.
  *
- * The parser is purely structural. It does not know the PDU session type or
- * the model, so item b) 1 (an empty packet filter list where the session
- * type needs a filter), b) 3 and every semantic item (a, c) are left to the
- * consumer.
+ * The parser knows neither the PDU session type nor the model. It reports
+ * item b) 1 itself where the operation alone decides it (a modification that
+ * adds or deletes packet filters with a zero filter count); what stays with
+ * the consumer is the part that depends on the PDU session type (an empty
+ * packet filter list for create / replace on an IP or Ethernet session),
+ * b) 3 and every semantic item (a, c).
  */
 #define UE_QOS_ERR_B(x)      ((uint8_t)(x))
 #define UE_QOS_ERR_D(x)      ((uint8_t)(0x10 + (x)))
