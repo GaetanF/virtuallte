@@ -1,0 +1,180 @@
+#ifndef UE_QOS_H
+#define UE_QOS_H
+
+/*
+ * The per-PDU-session QoS model and the QoS rules codec (TS 24.501
+ * §9.11.4.13, table 9.11.4.13.1; semantics of §6.2.5.1.1).
+ *
+ * A QFI (QoS flow identifier, 6 bits) names a QoS flow; a 5QI is a QoS
+ * characteristic of a flow. They are two fields everywhere: a rule and a
+ * flow carry `qfi`, only a flow description carries `five_qi`, and neither
+ * is ever derived from the other here.
+ *
+ * The packet filter contents are kept as received (`raw`, `len`), and that
+ * is the authoritative copy: a consumer (the UL classifier) parses the
+ * components of §9.11.4.13 from it. The parsed fields beside it are a
+ * convenience for the commonest components only, and a component this
+ * module does not turn into a field is neither dropped nor altered.
+ *
+ * No port, address or protocol is assumed by this module; it holds what
+ * the network signalled.
+ */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#define UE_QOS_MAX_RULES 16
+#define UE_QOS_MAX_FLOWS 8
+#define UE_QOS_PF_POOL   32      /* filters per session */
+#define UE_QOS_PF_RAW    40      /* bytes of packet filter contents kept raw */
+
+/* Packet filter direction (§9.11.4.13, bits 6 5 of the filter's first octet) */
+enum ue_qos_pf_dir {
+    UE_QOS_PF_DL = 1,            /* downlink only */
+    UE_QOS_PF_UL = 2,            /* uplink only */
+    UE_QOS_PF_BIDIR = 3,         /* both */
+};
+
+/* Packet filter component type identifiers (table 9.11.4.13.1). */
+enum ue_qos_pfc {
+    UE_QOS_PFC_MATCH_ALL = 0x01,
+    UE_QOS_PFC_IPV4_REMOTE = 0x10,
+    UE_QOS_PFC_IPV4_LOCAL = 0x11,
+    UE_QOS_PFC_IPV6_REMOTE = 0x21,
+    UE_QOS_PFC_IPV6_LOCAL = 0x23,
+    UE_QOS_PFC_PROTO = 0x30,
+    UE_QOS_PFC_LOCAL_PORT = 0x40,
+    UE_QOS_PFC_LOCAL_PORT_RANGE = 0x41,
+    UE_QOS_PFC_REMOTE_PORT = 0x50,
+    UE_QOS_PFC_REMOTE_PORT_RANGE = 0x51,
+    UE_QOS_PFC_SPI = 0x60,
+    UE_QOS_PFC_TOS = 0x70,
+    UE_QOS_PFC_FLOW_LABEL = 0x80,
+    UE_QOS_PFC_DST_MAC = 0x81,
+    UE_QOS_PFC_SRC_MAC = 0x82,
+    UE_QOS_PFC_CTAG_VID = 0x83,
+    UE_QOS_PFC_STAG_VID = 0x84,
+    UE_QOS_PFC_CTAG_PCP = 0x85,
+    UE_QOS_PFC_STAG_PCP = 0x86,
+    UE_QOS_PFC_ETHERTYPE = 0x87,
+    UE_QOS_PFC_DST_MAC_RANGE = 0x88,
+    UE_QOS_PFC_SRC_MAC_RANGE = 0x89,
+    UE_QOS_PFC_CTAG_PCP_EXT = 0x8A,
+    UE_QOS_PFC_STAG_PCP_EXT = 0x8B,
+    UE_QOS_PFC_SRTP_MID = 0x91,
+};
+
+/* The two models of a UE context: the host's PDU session and the internal IMS one. */
+enum { UE_QOS_CTX_HOST = 0, UE_QOS_CTX_IMS = 1, UE_QOS_CTX_COUNT = 2 };
+
+struct ue_qos_pf {
+    uint8_t id;                  /* 4 bits */
+    uint8_t dir;                 /* enum ue_qos_pf_dir */
+    uint8_t len;                 /* bytes of raw */
+    uint8_t raw[UE_QOS_PF_RAW];  /* the filter contents as signalled */
+    /* Parsed subset, from raw, for the REMOTE-side components only (the
+     * local ones, the IPv6 ones and every other one stay in raw): */
+    bool has_v4;                 /* IPv4 remote address and mask (0x10) */
+    uint8_t v4[4], v4mask[4];
+    bool has_proto;              /* protocol identifier / next header (0x30) */
+    uint8_t proto;
+    bool has_port;               /* single or range remote port (0x50/0x51) */
+    uint16_t port_lo, port_hi;
+};
+
+struct ue_qos_rule {
+    uint8_t qri;
+    uint8_t precedence;          /* the lower the value, the higher the rank */
+    bool dqr;                    /* the default QoS rule */
+    bool segregation;
+    uint8_t qfi;                 /* QoS flow identifier, 6 bits */
+    uint8_t n_pf;
+    uint8_t pf_idx[16];          /* indices into the model's pf[] pool */
+};
+
+struct ue_qos_flow {             /* a QoS flow description (§6.2.5.1.1.4) */
+    uint8_t qfi;                 /* QoS flow identifier, 6 bits */
+    uint8_t five_qi;             /* 5QI: a characteristic of the flow, not a
+                                  * flow identifier */
+    uint64_t gfbr_ul, gfbr_dl, mfbr_ul, mfbr_dl;
+    uint16_t avg_window;
+    bool has_ebi;
+    uint8_t ebi;
+    uint8_t raw[64];
+    uint8_t raw_len;
+};
+
+struct ue_qos_model {
+    struct ue_qos_rule rules[UE_QOS_MAX_RULES];
+    uint8_t n_rules;
+    struct ue_qos_flow flows[UE_QOS_MAX_FLOWS];
+    uint8_t n_flows;
+    struct ue_qos_pf pf[UE_QOS_PF_POOL];
+    uint32_t pf_used;            /* bitmap of the pf[] entries in use */
+};
+
+/* Rule operation code (bits 8 to 6 of octet 7, 24501.txt:40100-40106);
+ * 0 and 7 are reserved. */
+enum ue_qos_rule_opc {
+    QR_CREATE = 1,               /* create new QoS rule */
+    QR_DELETE = 2,               /* delete existing QoS rule */
+    QR_MOD_ADD_PF = 3,           /* modify, add packet filters */
+    QR_MOD_REPLACE_PF = 4,       /* modify, replace all packet filters */
+    QR_MOD_DELETE_PF = 5,        /* modify, delete packet filters */
+    QR_MOD_NO_PF = 6,            /* modify, without modifying packet filters */
+};
+
+/* One rule of an Authorized QoS rules / QoS rules IE, as it came. */
+struct ue_qos_rule_op {
+    enum ue_qos_rule_opc op;
+    uint8_t qri;
+    bool dqr;
+    uint8_t n_pf;                /* filters in pf[], or ids in del_ids[] */
+    struct ue_qos_pf pf[16];
+    uint8_t del_ids[16];
+    bool has_prec;
+    uint8_t prec;
+    bool has_qfi;                /* octet m+2 present (never without m+1) */
+    uint8_t qfi;
+    bool segregation;
+};
+
+/*
+ * What the parser found wrong: the item of TS 24.501 §6.3.2.4 it falls
+ * under, which fixes the 5GSM cause a consumer answers with
+ * (24501.txt:12118-12147): UE_QOS_ERR_B(x) is item b) x, a syntactical
+ * error in QoS operations (#84); UE_QOS_ERR_D(x) is item d) x, a
+ * syntactical error in packet filters (#45). UE_QOS_ERR_CAPACITY is no
+ * syntax error: a packet filter longer than UE_QOS_PF_RAW, or more rules
+ * than the caller made room for (#26, insufficient resources).
+ *
+ * The parser is purely structural. It does not know the PDU session type or
+ * the model, so item b) 1 (an empty packet filter list where the session
+ * type needs a filter), b) 3 and every semantic item (a, c) are left to the
+ * consumer.
+ */
+#define UE_QOS_ERR_B(x)      ((uint8_t)(x))
+#define UE_QOS_ERR_D(x)      ((uint8_t)(0x10 + (x)))
+#define UE_QOS_ERR_CAPACITY  ((uint8_t)0x20)
+struct ue_qos_syntax_err { uint8_t item; };
+
+/*
+ * Parse the value part of a QoS rules information element (the octets after
+ * its IEI and two-octet length: octet 4 on, 24501.txt:39713-39769) into at
+ * most `max` operations; *n is their count. 0 on success; -1 and *err on a
+ * syntax error (nothing of `ops` is then to be used).
+ */
+int ue_qos_parse_rules(const uint8_t *ie, size_t len, struct ue_qos_rule_op *ops,
+                       size_t max, size_t *n, struct ue_qos_syntax_err *err);
+
+/*
+ * Encode operations into the value part of a QoS rules IE: the bytes the
+ * parser read come back, as the packet filter contents are kept raw.
+ * Returns the length written, or -1 when an operation is not encodable or
+ * `cap` is too small.
+ */
+int ue_qos_encode_rules(const struct ue_qos_rule_op *ops, size_t n,
+                        uint8_t *out, size_t cap);
+
+#endif

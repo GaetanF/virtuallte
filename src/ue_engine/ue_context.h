@@ -11,6 +11,7 @@
 #include "ue_nas_decode.h"
 #include "ue_nas_encode.h"
 #include "ue_nas_security.h"
+#include "ue_qos.h"
 #include "ue_ran_transport.h"
 #include "ue_rrc.h"
 #include "ue_sm.h"
@@ -66,6 +67,13 @@ struct ue_context {
     uint64_t bo_rng;
     uint8_t bo_plmn[3];      /* the serving PLMN the implementation back-off
                               * was last judged under, 0 when none */
+    /* The QoS of each PDU session as the network signalled it (QoS rules,
+     * their packet filters, QoS flow descriptions), indexed by
+     * UE_QOS_CTX_HOST / UE_QOS_CTX_IMS. Not in the engine's progress mark:
+     * qos_gen counts the committed changes of either model, and only it is
+     * published. */
+    struct ue_qos_model qos[UE_QOS_CTX_COUNT];
+    uint32_t qos_gen;
     /* Forbidden tracking areas and PLMNs; in memory only. */
     struct ue_forbidden forbidden;
     /* The forbidden serving PLMN was reported (once, on the edge). */
