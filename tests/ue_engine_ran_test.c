@@ -22315,9 +22315,9 @@ static void test_late_result_of_a_stale_intent(void)
  * being established or being released is refused as the host interface
  * refuses a second context (MBIM_STATUS_MAX_ACTIVATED_CONTEXTS is the text's
  * answer when the maximum of IP data streams is active, mbim10-errata1.txt:
- * 6043; one stream and another DNN is our reading; AT: +CME ERROR 3): the wish, the command count,
- * the profile and the session stay as they were, nothing leaves. The same
- * DNN (any case) is no refusal.
+ * 6043; one stream and another DNN is our reading; AT: +CME ERROR 3): the
+ * wish, the command count, the profile and the session stay as they were,
+ * nothing leaves. The same DNN (any case) is no refusal.
  */
 static void test_host_activate_other_dnn_is_refused(void)
 {
