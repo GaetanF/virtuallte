@@ -877,63 +877,42 @@ static int decode_mm_message(const uint8_t *pdu, size_t len,
 }
 
 /*
- * Extract the DNS server IPv4 address from an Extended PCO IE (IEI=0x7B) in a
- * PDU Session Establishment Accept.
- *
- * The full per-IEI NAS walk needed to reach 0x7B reliably is not implemented
- * here; instead we locate the ePCO by its signature (IEI 0x7B, a valid 2-byte
- * length, then the configuration-protocol octet 0x80) and then walk its
- * container items looking for id 0x000D (DNS server IPv4 address) with a
- * 4-byte value. All accesses are bounds-checked, so a false match is harmless.
- *
- * Returns true and fills out[4] on success.
+ * The containers of the Extended protocol configuration options IE that
+ * walk_sm_qos_ies found (IEI 0x7B, TLV-E, bounded by its own length): the
+ * configuration protocol octet 0x80, then items of id(2) + length(1) +
+ * contents (TS 24.008 §10.5.6.3A). The first DNS server IPv4 address (000DH)
+ * and up to NAS_PCSCF_MAX P-CSCF IPv4 addresses (000CH, one per item,
+ * 24008.txt:34491) are taken, each of 4 octets. The ePCO is read from the
+ * decoded IE alone, never from a scan of the message: the QoS rules and
+ * flow descriptions of a Command are network-controlled bytes too.
  */
-static bool parse_epco_container_ipv4(const uint8_t *pdu, size_t len,
-                                      uint16_t wanted_id, uint8_t out[4])
+static void decode_epco(struct ue_nas_event *event)
 {
-    size_t i;
+    const uint8_t *v = event->epco;
+    size_t end = event->epco_len, p = 1;
 
-    for (i = 4; i + 4 < len; i++) {
-        size_t epco_len, content_start, p, end;
+    if (!event->has_epco || end < 1 || v[0] != 0x80)
+        return;
+    while (p + 3 <= end) {
+        uint16_t id = ((uint16_t)v[p] << 8) | v[p + 1];
+        size_t clen = v[p + 2];
 
-        if (pdu[i] != 0x7B)
-            continue;
-        epco_len = ((size_t)pdu[i + 1] << 8) | pdu[i + 2];
-        if (epco_len < 1 || i + 3 + epco_len > len)
-            continue;
-        if (pdu[i + 3] != 0x80)         /* ePCO config-protocol octet */
-            continue;
-
-        content_start = i + 4;          /* skip IEI(1) + len(2) + 0x80(1) */
-        end = i + 3 + epco_len;
-        p = content_start;
-
-        /* Walk container items: id(2) + len(1) + content. */
-        while (p + 3 <= end) {
-            uint16_t id = ((uint16_t)pdu[p] << 8) | pdu[p + 1];
-            uint8_t clen = pdu[p + 2];
-            const uint8_t *cval = pdu + p + 3;
-
-            if (p + 3 + clen > end)
-                break;
-            if (id == wanted_id && clen == 4) {
-                memcpy(out, cval, 4);
-                return true;
-            }
-            p += 3 + clen;
+        if (clen > end - p - 3)
+            break;
+        if (id == 0x000D && clen == 4 && !event->has_dns) {
+            memcpy(event->dns_ipv4, v + p + 3, 4);
+            event->has_dns = true;
+        } else if (id == 0x000C && clen == 4 &&
+                   event->n_pcscf < NAS_PCSCF_MAX) {
+            memcpy(event->pcscf_list[event->n_pcscf], v + p + 3, 4);
+            event->n_pcscf++;
         }
+        p += 3 + clen;
     }
-    return false;
-}
-
-static bool parse_epco_dns(const uint8_t *pdu, size_t len, uint8_t out[4])
-{
-    return parse_epco_container_ipv4(pdu, len, 0x000D, out);  /* DNS server IPv4 */
-}
-
-static bool parse_epco_pcscf(const uint8_t *pdu, size_t len, uint8_t out[4])
-{
-    return parse_epco_container_ipv4(pdu, len, 0x000C, out);  /* P-CSCF IPv4 */
+    if (event->n_pcscf) {
+        event->has_pcscf = true;
+        memcpy(event->pcscf_ipv4, event->pcscf_list[0], 4);
+    }
 }
 
 /*
@@ -1033,7 +1012,8 @@ static int sm_next_ie(const uint8_t *pdu, size_t len, size_t *pos,
  * MODIFICATION COMMAND (`command`) or ESTABLISHMENT ACCEPT: 0x7A (rules,
  * Command only: the Accept carries them in its mandatory part), 0x79 (flow
  * descriptions), 0x2A (Session-AMBR, Command only), 0x59 (5GSM cause,
- * Command only) and 0x29 (PDU address, Accept only).
+ * Command only), 0x29 (PDU address, Accept only) and 0x7B (Extended
+ * protocol configuration options).
  */
 static void walk_sm_qos_ies(const uint8_t *pdu, size_t len, size_t pos,
                             bool command, struct ue_nas_event *event)
@@ -1047,6 +1027,10 @@ static void walk_sm_qos_ies(const uint8_t *pdu, size_t len, size_t pos,
             event->has_qos_rules = true;
             event->qos_rules = v;
             event->qos_rules_len = vl;
+        } else if (iei == 0x7B && !event->has_epco) {
+            event->has_epco = true;
+            event->epco = v;
+            event->epco_len = vl;
         } else if (iei == 0x79 && !event->has_qos_flows) {
             event->has_qos_flows = true;
             event->qos_flows = v;
@@ -1123,21 +1107,17 @@ static int decode_sm_message(const uint8_t *pdu, size_t len,
             }
         }
 
-        /* Extract DNS server IPv4 from the Extended PCO, if present. */
-        if (parse_epco_dns(pdu, len, event->dns_ipv4)) {
-            event->has_dns = true;
+        /* DNS and P-CSCF from the Extended PCO IE the walk found, if any. */
+        decode_epco(event);
+        if (event->has_dns)
             LOG_DBG(NAS, "PDU Session Accept: DNS IPv4 %u.%u.%u.%u",
                     event->dns_ipv4[0], event->dns_ipv4[1],
                     event->dns_ipv4[2], event->dns_ipv4[3]);
-        }
-
-        /* Extract P-CSCF IPv4 from the Extended PCO (SMS over IMS), if present. */
-        if (parse_epco_pcscf(pdu, len, event->pcscf_ipv4)) {
-            event->has_pcscf = true;
-            LOG_DBG(NAS, "PDU Session Accept: P-CSCF IPv4 %u.%u.%u.%u",
+        if (event->has_pcscf)
+            LOG_DBG(NAS, "PDU Session Accept: %u P-CSCF IPv4, first "
+                    "%u.%u.%u.%u", (unsigned)event->n_pcscf,
                     event->pcscf_ipv4[0], event->pcscf_ipv4[1],
                     event->pcscf_ipv4[2], event->pcscf_ipv4[3]);
-        }
         return 0;
 
     case NAS_MSG_PDU_SESSION_MOD_COMMAND:
@@ -1146,10 +1126,7 @@ static int decode_sm_message(const uint8_t *pdu, size_t len,
          * DNS and P-CSCF addresses as the Accept's do. */
         event->type = UE_NAS_EVENT_PDU_SESSION_MOD_COMMAND;
         walk_sm_qos_ies(pdu, len, 4, true, event);
-        if (parse_epco_dns(pdu, len, event->dns_ipv4))
-            event->has_dns = true;
-        if (parse_epco_pcscf(pdu, len, event->pcscf_ipv4))
-            event->has_pcscf = true;
+        decode_epco(event);
         return 0;
 
     case NAS_MSG_PDU_SESSION_EST_REJECT:

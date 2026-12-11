@@ -367,7 +367,9 @@ struct ue_context {
     /* The P-CSCF and addresses the IMS session's accept gave (sm_ims is
      * its 5GSM context). */
     bool ims_has_pcscf;
-    uint8_t ims_pcscf_ipv4[4];
+    uint8_t ims_pcscf_ipv4[4];          /* the first of the list */
+    uint8_t ims_pcscf_n;                /* IPv4 P-CSCF addresses held */
+    uint8_t ims_pcscf_list[NAS_PCSCF_MAX][4];
     /* Counts the changes of the P-CSCF the IMS service is given. */
     uint32_t ims_pcscf_gen;
     struct ue_engine_runtime_ip ims_ip;

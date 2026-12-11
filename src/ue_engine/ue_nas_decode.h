@@ -107,6 +107,10 @@
  * 114 octets, less the IEI and the length octet). */
 #define NAS_TAI_LIST_MAX 112
 
+/* P-CSCF IPv4 addresses kept of an Extended PCO (24008.txt:34491: a UE may
+ * ignore all but the first 3). */
+#define NAS_PCSCF_MAX 3
+
 /*
  * Recognized NAS event type (what the engine needs to know).
  */
@@ -231,9 +235,19 @@ struct ue_nas_event {
     bool has_dns;
     uint8_t dns_ipv4[4];
 
-    /* PDU Session Accept: P-CSCF IPv4 from Extended PCO (container 0x000C) */
+    /* The Extended PCO IE (0x7B) of an Accept or a Command, raw, as the IE
+     * walk found it (it points into the PDU) */
+    bool has_epco;
+    const uint8_t *epco;
+    size_t epco_len;
+
+    /* P-CSCF IPv4 addresses from the Extended PCO (container 0x000C), in
+     * order, up to NAS_PCSCF_MAX (24008.txt:34491); pcscf_ipv4 is the first.
+     * IPv6 P-CSCF (0001H) is not read. */
     bool has_pcscf;
     uint8_t pcscf_ipv4[4];
+    uint8_t n_pcscf;
+    uint8_t pcscf_list[NAS_PCSCF_MAX][4];
 
     /* The Back-off timer value IE (IEI 37, GPRS timer 3, §9.11.2.5), in ms;
      * UINT64_MAX = deactivated (see ue_nas_gprs_timer3_ms64). Of a DL NAS

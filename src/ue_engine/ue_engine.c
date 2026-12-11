@@ -1599,6 +1599,8 @@ static void engine_drop_ims_session(struct ue_context *ctx,
     if (ctx->ims_has_pcscf)
         ctx->ims_pcscf_gen++;
     ctx->ims_has_pcscf = false;
+    ctx->ims_pcscf_n = 0;
+    memset(ctx->ims_pcscf_list, 0, sizeof(ctx->ims_pcscf_list));
     memset(ctx->ims_pcscf_ipv4, 0, sizeof(ctx->ims_pcscf_ipv4));
     memset(&ctx->ims_ip, 0, sizeof(ctx->ims_ip));
     if (!established)
@@ -2598,18 +2600,27 @@ static void engine_mod_answer(struct ue_context *ctx, int k, uint8_t psi,
 /*
  * The P-CSCF the network gave the IMS session (an Accept's, or a
  * Modification Command's for P-CSCF restoration, 24501.txt:11891). The
- * published generation moves only when the address the IMS service is given
- * changes: the same one again is no change and asks nothing of it.
+ * published generation moves when the list changes (any entry); ims_pcscf_ipv4,
+ * the first entry, is what the IMS service is given: the same list again is no
+ * change. Only IPv4 addresses are kept.
  */
-static void engine_ims_set_pcscf(struct ue_context *ctx, const uint8_t ip[4])
+static void engine_ims_set_pcscf(struct ue_context *ctx,
+                                 const struct ue_nas_event *ev)
 {
-    if (ctx->ims_has_pcscf && !memcmp(ctx->ims_pcscf_ipv4, ip, 4))
+    if (ctx->ims_has_pcscf && ctx->ims_pcscf_n == ev->n_pcscf &&
+        !memcmp(ctx->ims_pcscf_list, ev->pcscf_list,
+                (size_t)ev->n_pcscf * 4))
         return;
-    memcpy(ctx->ims_pcscf_ipv4, ip, 4);
+    memset(ctx->ims_pcscf_list, 0, sizeof(ctx->ims_pcscf_list));
+    memcpy(ctx->ims_pcscf_list, ev->pcscf_list, (size_t)ev->n_pcscf * 4);
+    ctx->ims_pcscf_n = ev->n_pcscf;
+    memcpy(ctx->ims_pcscf_ipv4, ev->pcscf_list[0], 4);
     ctx->ims_has_pcscf = true;
     ctx->ims_pcscf_gen++;
-    LOG_INF(SM, "IMS P-CSCF %u.%u.%u.%u, generation %u", (unsigned)ip[0],
-            (unsigned)ip[1], (unsigned)ip[2], (unsigned)ip[3],
+    LOG_INF(SM, "IMS P-CSCF list changed: %u address(es), first "
+            "%u.%u.%u.%u, generation %u", (unsigned)ev->n_pcscf,
+            (unsigned)ev->pcscf_list[0][0], (unsigned)ev->pcscf_list[0][1],
+            (unsigned)ev->pcscf_list[0][2], (unsigned)ev->pcscf_list[0][3],
             (unsigned)ctx->ims_pcscf_gen);
 }
 
@@ -2765,7 +2776,7 @@ static void engine_on_mod_command(struct ue_context *ctx,
          * container carries an address "to be used"; nothing in 24501 or
          * 24008 makes an absent one withdraw it). */
         if (sm == &ctx->sm_ims && ev->has_pcscf)
-            engine_ims_set_pcscf(ctx, ev->pcscf_ipv4);
+            engine_ims_set_pcscf(ctx, ev);
         LOG_INF(SM, "Modification Command psi=%u applied: %u rules, %u flows",
                 (unsigned)ev->psi, (unsigned)ctx->qos[k].n_rules,
                 (unsigned)ctx->qos[k].n_flows);
@@ -3640,7 +3651,7 @@ static void engine_process_nas_event(struct ue_context *ctx,
             if (event->has_dns)
                 memcpy(ctx->ims_ip.dns1, event->dns_ipv4, 4);
             if (event->has_pcscf)
-                engine_ims_set_pcscf(ctx, event->pcscf_ipv4);
+                engine_ims_set_pcscf(ctx, event);
             ctx->ims_ip.mtu = ctx->ims_ip.mtu ? ctx->ims_ip.mtu : 1500;
             ue_sm_on_pdu_session_established(&ctx->sm_ims);
             /* A new session: a release command naming an older PTI is no

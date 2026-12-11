@@ -19603,6 +19603,235 @@ static void test_mod_command_pcscf_on_host_session_ignored(void)
 }
 
 /*
+ * The ePCO is read from the decoded IE alone. A QoS rule whose IPv6 remote
+ * address component holds, as its 16 octets, the bytes of an ePCO with a
+ * P-CSCF (7B, length 8, 80, 000CH, 4, 10.46.0.99): valid for the rule, and a
+ * signature scan over the whole message would have taken it.
+ */
+#define FAKE_EPCO 0x7B, 0x00, 0x08, 0x80, 0x00, 0x0C, 0x04, 10, 46, 0, 99
+static const uint8_t qv_fake_epco_create[] = {
+    0x02, 0x00, 0x17, 0x21,                  /* QRI 2, length 23, create, 1 filter */
+    0x31, 0x12, 0x21,                        /* filter id 1 bidirectional, 18 octets, IPv6 remote */
+    FAKE_EPCO, 0, 0, 0, 0, 0,                /* the 16 octets of the address */
+    0x80,                                    /* prefix 128 */
+    0x14, 0x02,                              /* precedence 20, QFI 2 */
+};
+static const uint8_t qv_fake_epco_default[] = {
+    0x01, 0x00, 0x17, 0x31,                  /* QRI 1, length 23, create, DQR, 1 filter */
+    0x31, 0x12, 0x21,
+    FAKE_EPCO, 0, 0, 0, 0, 0,
+    0x80,
+    0xFF, 0x01,
+};
+
+/* An IMS session whose Accept carries the given default rules and, when
+ * given, an ePCO (TLV-E 7B); returns its PSI. */
+static uint8_t rig_ims_up_with_accept(struct engine_rig *r, struct rig_sec *s,
+                                      const uint8_t *rules, size_t rl,
+                                      const uint8_t *epco, size_t el)
+{
+    static const uint8_t tail[] = {
+        0x06, 0x06, 0x03, 0xe8, 0x06, 0x03, 0xe8,        /* Session-AMBR */
+        0x29, 0x05, 0x01, 0x0a, 0x00, 0x00, 0x02,        /* PDU address */
+    };
+    uint8_t plain[256], acc[160], psi, pti;
+    size_t p = 0;
+    int before, n;
+
+    (void)rig_host_session_up(r, s);
+    before = r->ul_nas;
+    assert(ue_engine_request_ims_pdu(&r->e) == 0);
+    (void)rig_settle(r);
+    assert(rig_wait_ul(r, before, 3000));
+    n = rig_unprotect_ul(r, s, plain, sizeof(plain));
+    assert(n > 0 && ul_sm_type(plain, n, &psi, &pti) == SM_MT_EST_REQUEST);
+    acc[p++] = 0x2e; acc[p++] = psi; acc[p++] = pti; acc[p++] = 0xc2;
+    acc[p++] = 0x11;
+    acc[p++] = (uint8_t)(rl >> 8); acc[p++] = (uint8_t)rl;
+    memcpy(acc + p, rules, rl);
+    p += rl;
+    memcpy(acc + p, tail, sizeof(tail));
+    p += sizeof(tail);
+    if (epco) {
+        acc[p++] = 0x7B; acc[p++] = (uint8_t)(el >> 8); acc[p++] = (uint8_t)el;
+        memcpy(acc + p, epco, el);
+        p += el;
+    }
+    assert(p <= sizeof(acc));
+    send_sm_settle(r, s, psi, acc, p);
+    assert(r->e.ctx.sm_ims.state == UE_SM_ACTIVE);
+    return psi;
+}
+
+/* A Command whose QoS rules hold the signature of an ePCO and that has no
+ * ePCO: the P-CSCF is not touched, the Command is completed. */
+static void test_mod_command_pcscf_signature_in_rules_ignored(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    struct mod_ul u;
+    uint32_t gen0;
+    uint8_t ims;
+    int before;
+
+    rig_init(&r, "208010123456789");
+    ims = rig_both_sessions_up(&r, &s);
+    gen0 = r.e.ctx.ims_pcscf_gen;
+    before = r.ul_nas;
+    send_mod_command(&r, &s, ims, 0, qv_fake_epco_create,
+                     sizeof(qv_fake_epco_create), NULL, 0, false);
+    u = next_sm_ul(&r, &s, before);
+    assert(u.type == SM_MT_MOD_COMPLETE && u.psi == ims);
+    assert(r.e.ctx.qos[1].n_rules == 2);     /* the rule was taken */
+    assert(!r.e.ctx.ims_has_pcscf && r.e.ctx.ims_pcscf_ipv4[3] == 0);
+    assert(r.e.ctx.ims_pcscf_gen == gen0);
+
+    /* with a real ePCO after it: the real one is read */
+    before = r.ul_nas;
+    send_mod_command_epco(&r, &s, ims, 0, qv_fake_epco_create,
+                          sizeof(qv_fake_epco_create), pc_b, 1, false);
+    u = next_sm_ul(&r, &s, before);
+    assert(u.type == SM_MT_MOD_COMPLETE);
+    assert(r.e.ctx.ims_has_pcscf && r.e.ctx.ims_pcscf_ipv4[3] == 10);
+    assert(r.e.ctx.ims_pcscf_gen == gen0 + 1);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  the ePCO of a Command is read from its IE, not from its "
+           "other bytes ok\n");
+}
+
+/* The same for an Establishment Accept: the signature sits in its QoS rules
+ * and there is no ePCO: no P-CSCF, no DNS. */
+static void test_accept_pcscf_signature_in_rules_ignored(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+
+    rig_init(&r, "208010123456789");
+    (void)rig_ims_up_with_accept(&r, &s, qv_fake_epco_default,
+                                 sizeof(qv_fake_epco_default), NULL, 0);
+    assert(!r.e.ctx.ims_has_pcscf && r.e.ctx.ims_pcscf_ipv4[3] == 0);
+    assert(r.e.ctx.ims_pcscf_gen == 0);
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  the ePCO of an Accept is read from its IE, not from its QoS "
+           "rules ok\n");
+}
+
+/*
+ * An Accept's real ePCO gives the DNS and the P-CSCF list; the generation
+ * counts the set; a later release of the IMS session withdraws the list
+ * (one more generation); a Command that changes the second address only
+ * moves the generation, the first address stays the IMS service's.
+ */
+static void test_accept_epco_gives_dns_and_pcscf_list(void)
+{
+    static struct engine_rig r;
+    static const uint8_t epco[] = {
+        0x80,
+        0x00, 0x0C, 0x04, 10, 46, 0, 9,
+        0x00, 0x0D, 0x04, 10, 46, 0, 53,
+        0x00, 0x0C, 0x04, 10, 46, 0, 10,
+    };
+    static const uint8_t two_b[2][4] = { { 10, 46, 0, 9 }, { 10, 46, 0, 11 } };
+    struct rig_sec s;
+    struct mod_ul u;
+    uint8_t ims;
+    int before;
+
+    rig_init(&r, "208010123456789");
+    ims = rig_ims_up_with_accept(&r, &s, qv_fake_epco_default,
+                                 sizeof(qv_fake_epco_default), epco,
+                                 sizeof(epco));
+    assert(r.e.ctx.ims_has_pcscf && r.e.ctx.ims_pcscf_ipv4[3] == 9);
+    assert(r.e.ctx.ims_ip.dns1[3] == 53);
+    assert(r.e.ctx.ims_pcscf_gen == 1 &&
+           ue_engine_snapshot(&r.e)->ims_pcscf_gen == 1);
+#ifndef RED_PARENT
+    assert(r.e.ctx.ims_pcscf_n == 2 && r.e.ctx.ims_pcscf_list[1][3] == 10);
+#endif
+
+    /* the second address alone changes */
+    before = r.ul_nas;
+    send_mod_command_epco(&r, &s, ims, 0, NULL, 0, two_b, 2, false);
+    u = next_sm_ul(&r, &s, before);
+    assert(u.type == SM_MT_MOD_COMPLETE);
+    assert(r.e.ctx.ims_pcscf_ipv4[3] == 9);          /* the first, unchanged */
+    assert(r.e.ctx.ims_pcscf_gen == 2);
+#ifndef RED_PARENT
+    assert(r.e.ctx.ims_pcscf_n == 2 && r.e.ctx.ims_pcscf_list[1][3] == 11);
+#endif
+    /* the list shortened to its first entry: a change too */
+    before = r.ul_nas;
+    send_mod_command_epco(&r, &s, ims, 0, NULL, 0, pc_a, 1, false);
+    u = next_sm_ul(&r, &s, before);
+    assert(r.e.ctx.ims_pcscf_gen == 3);
+    /* the same list again: nothing */
+    before = r.ul_nas;
+    send_mod_command_epco(&r, &s, ims, 0, NULL, 0, pc_a, 1, false);
+    u = next_sm_ul(&r, &s, before);
+    assert(r.e.ctx.ims_pcscf_gen == 3);
+
+    /* the release of the IMS session withdraws it */
+    send_release_command(&r, &s, ims, 0, 36);
+    assert(r.e.ctx.sm_ims.state == UE_SM_INACTIVE);
+    assert(!r.e.ctx.ims_has_pcscf && r.e.ctx.ims_pcscf_ipv4[3] == 0);
+    assert(r.e.ctx.ims_pcscf_gen == 4 &&
+           ue_engine_snapshot(&r.e)->ims_pcscf_gen == 4);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  an Accept's ePCO gives DNS and the P-CSCF list; any change of "
+           "the list moves the generation ok\n");
+}
+
+/* A Command that completes and then releases (b) 7) and one for a PSI with
+ * no session leave the P-CSCF alone. */
+static void test_mod_command_pcscf_release_with_complete_and_unknown_psi(void)
+{
+    static struct engine_rig r;
+    static uint8_t cls[256];
+    uint8_t two[sizeof(qv_default_qfi3) + sizeof(qv_create2)];
+    struct rig_sec s;
+    struct mod_ul two_ul[2];
+    uint32_t gen0;
+    uint8_t ims;
+    int before;
+
+    cls[3] = UE_QOS_5QI_GBR;
+    ue_qos_test_set_5qi_table(cls);
+    rig_init(&r, "208010123456789");
+    ims = rig_both_sessions_up(&r, &s);
+    before = r.ul_nas;
+    send_mod_command_epco(&r, &s, ims, 0, NULL, 0, pc_a, 1, false);
+    (void)next_sm_ul(&r, &s, before);
+    gen0 = r.e.ctx.ims_pcscf_gen;
+
+    before = r.ul_nas;
+    send_mod_command_epco(&r, &s, 9, 0, NULL, 0, pc_b, 1, false);
+    assert(assert_uplink_status(&r, &s, before, 9, 43) == 0);
+    assert(r.e.ctx.ims_pcscf_ipv4[3] == 9 && r.e.ctx.ims_pcscf_gen == gen0);
+
+    memcpy(two, qv_default_qfi3, sizeof(qv_default_qfi3));
+    memcpy(two + sizeof(qv_default_qfi3), qv_create2, sizeof(qv_create2));
+    before = r.ul_nas;
+    send_mod_command_epco(&r, &s, ims, 0, two, sizeof(two), pc_b, 1, false);
+    r.ul_target = before + 2;
+    next_two_sm_ul(&r, &s, before, two_ul);
+    assert(two_ul[0].type == SM_MT_MOD_COMPLETE && two_ul[0].psi == ims);
+    assert(two_ul[1].type == SM_MT_REL_REQUEST);
+    assert(r.e.ctx.ims_has_pcscf && r.e.ctx.ims_pcscf_ipv4[3] == 9);
+    assert(r.e.ctx.ims_pcscf_gen == gen0);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    ue_qos_test_set_5qi_table(NULL);
+    printf("  a Command that releases after its COMPLETE, or for no session, "
+           "leaves the P-CSCF ok\n");
+}
+
+/*
  * §6.3.2.4 a) 5, an old rule that is not the default one holds the
  * precedence of a created rule: no error, the new request is processed, the
  * old rule is deleted, and "after sending the PDU SESSION MODIFICATION
@@ -20975,6 +21204,10 @@ static void run_qos_tests(void)
     test_mod_command_without_pcscf_keeps_it();
     test_mod_command_not_accepted_keeps_pcscf();
     test_mod_command_pcscf_on_host_session_ignored();
+    test_mod_command_pcscf_signature_in_rules_ignored();
+    test_accept_pcscf_signature_in_rules_ignored();
+    test_accept_epco_gives_dns_and_pcscf_list();
+    test_mod_command_pcscf_release_with_complete_and_unknown_psi();
     test_mod_command_repair_is_sent_after_the_complete();
     test_establishment_accept_builds_model();
     test_establishment_accept_with_flow_descriptions();
