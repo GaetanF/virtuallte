@@ -1237,6 +1237,12 @@ static int end_checks(struct ue_qos_model *m, const struct ue_qos_rule_op *rops,
         if (idx < 0)
             continue;
         f = &m->flows[idx];
+        /* No 5QI parameter: the QFI value is used as the 5QI, as the text
+         * prescribes by default (24501.txt:10904, 10976, 11265: "If the QoS flow
+         * description does not include a 5QI, the UE determines this by
+         * using the QFI as the 5QI"). It is the norm's default for an
+         * absent parameter, not an equation of the two fields, which stay
+         * separate in the model. */
         q5 = (f->present & UE_QOS_FP_5QI) ? f->five_qi : f->qfi;
         if (ue_qos_5qi_class(q5) == UE_QOS_5QI_GBR &&
             (f->present & FP_GBR_MANDATORY) != FP_GBR_MANDATORY &&

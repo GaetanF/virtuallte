@@ -31,13 +31,15 @@ enum ue_rrc_state {
 
 /*
  * One PDU session the UE keeps a profile of. `desired_active` is written
- * only by a command of the host (ue_engine_set_desired; +CGATT=0), never by
+ * only by a command of the host (ue_engine_set_desired), never by
  * the network, by a back-off or by the recovery: a session released by the
  * network keeps it, one the host deactivated clears it, and only what
  * desired_active holds is ever established again by the UE. intent_seq counts
  * the host's commands; attempt_seq is the intent_seq an establishment
  * attempt started under, so that the result of an attempt the host has since
  * overruled is told apart and never writes desired_active.
+ * (+CGATT=0 writes the attach wish, mm.host_attach_wanted, and no
+ * desired_active.)
  */
 struct ue_session_profile {
     char dnn[64];
