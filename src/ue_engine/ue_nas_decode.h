@@ -70,6 +70,7 @@
 #define NAS_MSG_5GMM_STATUS                   0x64
 
 /* 5GMM cause values (TS 24.501 §9.11.3.2) */
+#define NAS_5GMM_CAUSE_RESTRICTED_SERVICE_AREA 0x1c /* 28 */
 #define NAS_5GMM_CAUSE_UE_SEC_CAP_MISMATCH    0x17  /* 23 */
 #define NAS_5GMM_CAUSE_SECURITY_MODE_REJECTED 0x18  /* 24 */
 #define NAS_5GMM_CAUSE_PAYLOAD_NOT_FORWARDED  0x5a  /* 90 */
@@ -124,6 +125,8 @@ enum ue_nas_event_type {
     UE_NAS_EVENT_SERVICE_ACCEPT,
     /* SERVICE REJECT (0x4D): mm_cause, has_t3346/t3346_ms, has_pdu_status. */
     UE_NAS_EVENT_SERVICE_REJECT,
+    /* 5GSM STATUS (0xD6, §8.3.16): psi, pti and sm_cause of the message. */
+    UE_NAS_EVENT_SM_STATUS,
 };
 
 /*
@@ -217,6 +220,13 @@ struct ue_nas_event {
     /* PDU Session Accept: P-CSCF IPv4 from Extended PCO (container 0x000C) */
     bool has_pcscf;
     uint8_t pcscf_ipv4[4];
+
+    /* DL NAS TRANSPORT: the Back-off timer value IE (IEI 37, GPRS timer 3,
+     * §9.11.2.5 as table 8.2.11.1.1 has it), in ms; UINT32_MAX = deactivated
+     * (see ue_nas_gprs_timer3_ms). It goes with a 5GMM cause (has_mm_cause)
+     * for a 5GSM message not forwarded. */
+    bool has_sm_backoff;
+    uint32_t sm_backoff_ms;
 
     /* Inner SM message from DL_NAS_TRANSPORT */
     bool has_inner_sm;

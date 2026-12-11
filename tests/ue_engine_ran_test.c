@@ -11567,7 +11567,7 @@ static void test_not_forwarded_routing_updates(void)
 }
 
 /* PLMN not allowed (#78), an unexpected cause: local release, and no
- * registration update (§6.4.3.5 g, h). */
+ * registration update (§6.4.3.5 g, h); #28 is e, tested apart. */
 static void test_not_forwarded_other_no_update_engine(void)
 {
     static const int causes[] = { 78, 22 };
@@ -11598,6 +11598,434 @@ static void test_not_forwarded_other_no_update_engine(void)
     }
     printf("  a release request not forwarded for another cause: local "
            "release only ok\n");
+}
+
+/* A host establishment request out and unanswered, nothing asked again
+ * after an end; returns its PSI and PTI. */
+static void est_started(struct engine_rig *r, struct rig_sec *s,
+                        uint8_t *psi, uint8_t *pti)
+{
+    uint8_t plain[256];
+    int before, n;
+
+    rig_init(r, "208010123456789");
+    assert(rig_register(r, s));
+    before = r->ul_nas;
+    r->e.ctx.data_wanted = true;
+    (void)rig_settle(r);
+    assert(rig_wait_ul(r, before, 3000));
+    n = rig_unprotect_ul(r, s, plain, sizeof(plain));
+    assert(n > 0 && ul_sm_type(plain, n, psi, pti) == SM_MT_EST_REQUEST);
+    assert(r->e.ctx.sm.state == UE_SM_ESTABLISHING && r->e.ctx.sm.pti == *pti);
+    r->e.ctx.data_wanted = false;     /* not asked for again after an end */
+}
+
+static void send_status(struct engine_rig *r, struct rig_sec *s, uint8_t psi,
+                        uint8_t pti, uint8_t cause)
+{
+    uint8_t st[8];
+    int n = nb_sm_status(st, sizeof(st), psi, pti, cause);
+
+    assert(n > 0);
+    send_sm_settle(r, s, psi, st, (size_t)n);
+}
+
+/* The establishment request echoed in a DL NAS TRANSPORT with a 5GMM cause
+ * (table 8.2.11.1.1: the message not forwarded, §5.4.5.3.3 g), and the
+ * Back-off timer value when asked for (-1: none). */
+static void send_est_not_forwarded(struct engine_rig *r, struct rig_sec *s,
+                                   uint8_t psi, uint8_t pti, int mm_cause,
+                                   int backoff_gprs3)
+{
+    uint8_t req[4] = { 0x2e, psi, pti, 0xc1 };
+    uint8_t nas[64];
+    int n = nb_dl_nas_transport_sm_backoff(nas, sizeof(nas), psi, req,
+                                           sizeof(req), mm_cause,
+                                           backoff_gprs3);
+
+    assert(n > 0);
+    send_protected_settle(r, s, nas, (size_t)n);
+}
+
+/* Nothing leaves in the 17 s that follow (T3580 and T3582 are 16 s). */
+static void assert_no_retransmission(struct engine_rig *r)
+{
+    int before = r->ul_nas;
+
+    (void)rig_run_until(r, 17000, 100, NULL);
+    (void)rig_settle(r);
+    assert(r->ul_nas == before);
+}
+
+/*
+ * 5GSM STATUS #43 (§6.5.2): the PDU session identity is invalid at the
+ * network. The session is released locally, INACTIVE, its user plane
+ * unbound and counted as the network ending it with cause 43; nothing is
+ * answered. The IMS session, another PSI, is untouched. A STATUS naming a
+ * PSI of no session changes nothing.
+ */
+static void test_sm_status43_releases_locally(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint8_t ims_psi, host_psi;
+    uint32_t host0, ims0;
+    int before;
+
+    rig_init(&r, "208010123456789");
+    ims_psi = rig_both_sessions_up(&r, &s);
+    host_psi = (uint8_t)r.e.ctx.sm.psi;
+    r.e.ctx.data_wanted = false;
+    host0 = ue_engine_snapshot(&r.e)->host_session_gen;
+    ims0 = ue_engine_snapshot(&r.e)->ims_session_gen;
+    before = r.ul_nas;
+
+    send_status(&r, &s, 9, 0, 43);               /* no session of that PSI */
+    assert(r.e.ctx.sm.state == UE_SM_ACTIVE && r.e.ctx.up.has_session);
+    assert(ue_engine_snapshot(&r.e)->host_session_gen == host0);
+
+    send_status(&r, &s, host_psi, 0, 43);
+    assert(r.e.ctx.sm.state == UE_SM_INACTIVE && !r.e.ctx.up.has_session);
+    assert(r.e.ctx.sm.pti == 0 && r.e.ctx.sm.next_step_deadline_ms == 0);
+    assert(ue_engine_snapshot(&r.e)->host_session_gen == host0 + 1);
+    assert(ue_engine_snapshot(&r.e)->host_release_reason == UE_DROP_NW_RELEASE);
+    assert(ue_engine_snapshot(&r.e)->host_release_cause == 43);
+    assert(r.e.ctx.sm_ims.state == UE_SM_ACTIVE &&
+           ue_engine_snapshot(&r.e)->ims_session_gen == ims0);
+    assert(ims_psi != host_psi);
+    assert(r.ul_nas == before);                  /* no answer, no update */
+    assert_no_retransmission(&r);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  a 5GSM STATUS #43 releases that session locally ok\n");
+}
+
+/*
+ * 5GSM STATUS #81 (invalid PTI value, §6.5.2): the establishment of that PTI
+ * is aborted and its timer stopped. The context is INACTIVE with its PTI
+ * released, the failure is the snapshot's last end and nothing is counted;
+ * T3580 does not retransmit 16 s on. A STATUS with another PTI is no
+ * answer to this procedure.
+ */
+static void test_sm_status81_aborts_pti(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint8_t psi, pti;
+    uint32_t host0;
+    int before;
+
+    est_started(&r, &s, &psi, &pti);
+    host0 = ue_engine_snapshot(&r.e)->host_session_gen;
+    before = r.ul_nas;
+
+    send_status(&r, &s, psi, (uint8_t)(pti + 1), 81);
+    assert(r.e.ctx.sm.state == UE_SM_ESTABLISHING);
+
+    send_status(&r, &s, psi, pti, 81);
+    assert(r.e.ctx.sm.state == UE_SM_INACTIVE && r.e.ctx.sm.pti == 0);
+    assert(r.e.ctx.sm.next_step_deadline_ms == 0 &&
+           !r.e.ctx.sm.connect_requested);
+    assert(ue_engine_snapshot(&r.e)->host_release_reason == UE_DROP_EST_FAILED);
+    assert(ue_engine_snapshot(&r.e)->host_session_gen == host0);
+    assert(r.ul_nas == before);
+    assert_no_retransmission(&r);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  a 5GSM STATUS #81 aborts the establishment of that PTI, no "
+           "retransmission ok\n");
+}
+
+/*
+ * #47 (PTI mismatch) and #97 (message type not implemented) abort the
+ * procedure of that PTI as #81 does; #97 also names a procedure by its PSI.
+ * Another cause (#98) changes nothing. A STATUS naming no PTI of the UE's is
+ * ignored.
+ */
+static void test_sm_status47_97_abort_procedure(void)
+{
+    static const uint8_t causes[] = { 47, 97 };
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint8_t psi, pti;
+
+    for (unsigned i = 0; i < 2; i++) {
+        est_started(&r, &s, &psi, &pti);
+        send_status(&r, &s, psi, pti, 98);       /* no transition */
+        assert(r.e.ctx.sm.state == UE_SM_ESTABLISHING &&
+               r.e.ctx.sm.pti == pti);
+        /* No PTI of ours; for #97 no PSI of ours either (it names a
+         * procedure by either). */
+        send_status(&r, &s, causes[i] == 97 ? 9 : psi, 200, causes[i]);
+        assert(r.e.ctx.sm.state == UE_SM_ESTABLISHING);
+        send_status(&r, &s, psi, pti, causes[i]);
+        assert(r.e.ctx.sm.state == UE_SM_INACTIVE && r.e.ctx.sm.pti == 0);
+        assert_no_retransmission(&r);
+        (void)ue_engine_set_radio(&r.e, false);
+        rig_deinit(&r);
+    }
+
+    est_started(&r, &s, &psi, &pti);
+    send_status(&r, &s, psi, 0, 97);             /* the PDU session ID */
+    assert(r.e.ctx.sm.state == UE_SM_INACTIVE);
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  5GSM STATUS #47 and #97 abort the procedure, #98 does "
+           "nothing ok\n");
+}
+
+/*
+ * A release in progress aborted by a STATUS naming its PTI: T3582 stops, the
+ * PTI is released, the session stays ACTIVE and bound (no local release is
+ * in the text for #47), and no retransmission follows.
+ */
+static void test_sm_status47_aborts_release(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint8_t pti, psi;
+    uint32_t gen0;
+
+    psi = rel_started(&r, &s, &pti);
+    gen0 = ue_engine_snapshot(&r.e)->host_session_gen;
+    send_status(&r, &s, psi, pti, 47);
+    assert(r.e.ctx.sm.state == UE_SM_ACTIVE && r.e.ctx.up.has_session);
+    assert(r.e.ctx.sm.pti == 0 && r.e.ctx.sm.next_step_deadline_ms == 0 &&
+           r.e.ctx.sm.rel_retx_count == 0);
+    assert(ue_engine_snapshot(&r.e)->host_session_gen == gen0);
+    assert_no_retransmission(&r);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  a 5GSM STATUS #47 aborts the release in progress ok\n");
+}
+
+/*
+ * #43 also aborts the procedure that runs on that PDU session and stops its
+ * timer (§6.5.2): an establishment ends INACTIVE (nothing counted, the
+ * network's end and its cause recorded), a release ends the session
+ * locally; neither retransmits.
+ */
+static void test_sm_status43_during_procedures(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint8_t psi, pti;
+    uint32_t gen0;
+
+    est_started(&r, &s, &psi, &pti);
+    gen0 = ue_engine_snapshot(&r.e)->host_session_gen;
+    send_status(&r, &s, psi, pti, 43);
+    assert(r.e.ctx.sm.state == UE_SM_INACTIVE && r.e.ctx.sm.pti == 0);
+    assert(r.e.ctx.sm.next_step_deadline_ms == 0);
+    assert(ue_engine_snapshot(&r.e)->host_session_gen == gen0);
+    assert(ue_engine_snapshot(&r.e)->host_release_reason == UE_DROP_NW_RELEASE);
+    assert(ue_engine_snapshot(&r.e)->host_release_cause == 43);
+    assert_no_retransmission(&r);
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+
+    psi = rel_started(&r, &s, &pti);
+    gen0 = ue_engine_snapshot(&r.e)->host_session_gen;
+    send_status(&r, &s, psi, pti, 43);
+    assert(r.e.ctx.sm.state == UE_SM_INACTIVE && !r.e.ctx.up.has_session);
+    assert(r.e.ctx.sm.pti == 0 && r.e.ctx.sm.next_step_deadline_ms == 0);
+    assert(ue_engine_snapshot(&r.e)->host_session_gen == gen0 + 1);
+    assert(ue_engine_snapshot(&r.e)->host_release_cause == 43);
+    assert_no_retransmission(&r);
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  a 5GSM STATUS #43 during an establishment or a release ends "
+           "it, no retransmission ok\n");
+}
+
+/*
+ * #28 in a DL NAS TRANSPORT (§5.4.5.3.3 g 2) is a 5GMM matter whatever 5GSM
+ * message came back: for a release request, the session is released locally
+ * (§6.4.3.5 e) and the registration update (§5.5.1.3.2 t) follows with the
+ * PDU session status that no longer names it; for an establishment request
+ * of no running procedure, the update follows all the same.
+ */
+static void test_dlnas_cause28_release_and_unmatched(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint8_t plain[256], pti, psi;
+    uint32_t gen0;
+    int before, n, status;
+
+    psi = rel_started(&r, &s, &pti);
+    gen0 = ue_engine_snapshot(&r.e)->host_session_gen;
+    before = r.ul_nas;
+    send_release_not_forwarded(&r, &s, psi, pti, 28);
+    assert(r.e.ctx.sm.state == UE_SM_INACTIVE && !r.e.ctx.up.has_session);
+    assert(ue_engine_snapshot(&r.e)->host_session_gen == gen0 + 1);
+    assert(ue_engine_snapshot(&r.e)->host_release_reason ==
+           UE_DROP_NOT_FORWARDED);
+    assert(r.e.ctx.mm.substate == UE_MM_SUB_NON_ALLOWED_SERVICE);
+    assert(rig_wait_ul(&r, before, 3000));
+    n = rig_unprotect_ul(&r, &s, plain, sizeof(plain));
+    assert(n > 3 && ul_is(plain, n, 0x41) && (plain[3] & 7) == 2);
+    assert(r.e.ctx.mm.pending_reg_trigger == UE_MM_REG_TRIGGER_CAUSE28);
+    status = reg_request_pdu_status(plain, (size_t)n);
+    assert(status >= 0 && !(status & (1 << psi)));
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+
+    rig_init(&r, "208010123456789");
+    assert(rig_register(&r, &s));
+    before = r.ul_nas;
+    send_est_not_forwarded(&r, &s, 5, 9, 28, -1);   /* nothing runs */
+    assert(r.e.ctx.sm.state == UE_SM_INACTIVE);
+    assert(r.e.ctx.mm.substate == UE_MM_SUB_NON_ALLOWED_SERVICE);
+    assert(rig_wait_ul(&r, before, 3000));
+    n = rig_unprotect_ul(&r, &s, plain, sizeof(plain));
+    assert(n > 3 && ul_is(plain, n, 0x41) && (plain[3] & 7) == 2);
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  #28 in a DL NAS TRANSPORT: the 5GMM update for a release "
+           "request and for an unmatched one ok\n");
+}
+
+/* The IMS context's establishment ends on a STATUS of its PTI alone. */
+static void test_sm_status_aborts_ims_establishment(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint8_t plain[256], psi, pti;
+    uint32_t host0, ims0;
+    int before, n;
+
+    rig_init(&r, "208010123456789");
+    (void)rig_host_session_up(&r, &s);
+    host0 = ue_engine_snapshot(&r.e)->host_session_gen;
+    ims0 = ue_engine_snapshot(&r.e)->ims_session_gen;
+    before = r.ul_nas;
+    assert(ue_engine_request_ims_pdu(&r.e) == 0);
+    (void)rig_settle(&r);
+    assert(rig_wait_ul(&r, before, 3000));
+    n = rig_unprotect_ul(&r, &s, plain, sizeof(plain));
+    assert(n > 0 && ul_sm_type(plain, n, &psi, &pti) == SM_MT_EST_REQUEST);
+    assert(r.e.ctx.sm_ims.state == UE_SM_ESTABLISHING && pti >= 128);
+
+    send_status(&r, &s, psi, pti, 81);
+    assert(r.e.ctx.sm_ims.state == UE_SM_INACTIVE && r.e.ctx.sm_ims.pti == 0);
+    assert(ue_engine_snapshot(&r.e)->ims_release_reason == UE_DROP_EST_FAILED);
+    assert(ue_engine_snapshot(&r.e)->ims_session_gen == ims0);
+    assert(ue_engine_snapshot(&r.e)->host_session_gen == host0);
+    assert(r.e.ctx.sm.state == UE_SM_ACTIVE && r.e.ctx.up.has_session);
+    assert_no_retransmission(&r);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  a 5GSM STATUS #81 aborts the IMS establishment alone ok\n");
+}
+
+/*
+ * The establishment request returned with #90 (§5.4.5.3.3 g 6, §6.4.1.6 b):
+ * T3580 stops and the procedure is aborted, the Back-off timer value is
+ * ignored. The session never existed (no generation), 5GMM is left alone (no
+ * update, substate unchanged), and nothing is sent again. A return with
+ * another PTI is no answer to this establishment.
+ */
+static void test_dlnas_cause90_aborts_establishment(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint8_t psi, pti;
+    uint32_t host0;
+    int before;
+
+    est_started(&r, &s, &psi, &pti);
+    host0 = ue_engine_snapshot(&r.e)->host_session_gen;
+    before = r.ul_nas;
+
+    send_est_not_forwarded(&r, &s, psi, (uint8_t)(pti + 1), 90, -1);
+    assert(r.e.ctx.sm.state == UE_SM_ESTABLISHING);
+
+    send_est_not_forwarded(&r, &s, psi, pti, 90, 0x21);
+    assert(r.e.ctx.sm.state == UE_SM_INACTIVE && r.e.ctx.sm.pti == 0);
+    assert(r.e.ctx.sm.next_step_deadline_ms == 0);
+    assert(ue_engine_snapshot(&r.e)->host_release_reason == UE_DROP_EST_FAILED);
+    assert(ue_engine_snapshot(&r.e)->host_session_gen == host0);
+    assert(r.e.ctx.mm.substate == UE_MM_SUB_NORMAL_SERVICE &&
+           r.e.ctx.mm.procedure == UE_MM_PROC_IDLE);
+    assert(r.ul_nas == before);
+    assert_no_retransmission(&r);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  an establishment request not forwarded (#90): T3580 stops, "
+           "aborted ok\n");
+}
+
+/*
+ * #22 (§5.4.5.3.3 g 1) and the other causes that end an establishment
+ * without a 5GMM action (#65, #67, #69, #78, #91, #92, an unlisted one): the
+ * procedure is aborted, whatever the Back-off timer value, which is logged and
+ * not applied; 5GMM is left alone.
+ */
+static void test_dlnas_other_causes_abort_establishment(void)
+{
+    static const int causes[] = { 22, 65, 67, 69, 78, 91, 92, 111 };
+    static struct engine_rig r;
+    struct rig_sec s;
+
+    for (unsigned i = 0; i < sizeof(causes) / sizeof(causes[0]); i++) {
+        uint8_t psi, pti;
+        int before;
+
+        est_started(&r, &s, &psi, &pti);
+        before = r.ul_nas;
+        send_est_not_forwarded(&r, &s, psi, pti, causes[i],
+                               i % 2 ? -1 : 0x21);
+        assert(r.e.ctx.sm.state == UE_SM_INACTIVE && r.e.ctx.sm.pti == 0);
+        assert(ue_engine_snapshot(&r.e)->host_release_reason ==
+               UE_DROP_EST_FAILED);
+        assert(r.e.ctx.mm.substate == UE_MM_SUB_NORMAL_SERVICE &&
+               r.e.ctx.mm.procedure == UE_MM_PROC_IDLE);
+        assert(r.ul_nas == before);
+        assert_no_retransmission(&r);
+        (void)ue_engine_set_radio(&r.e, false);
+        rig_deinit(&r);
+    }
+    printf("  an establishment request not forwarded (#22 and the others): "
+           "aborted, 5GMM untouched ok\n");
+}
+
+/*
+ * #28 (§5.4.5.3.3 g 2, §6.4.1.6 b1): the establishment is aborted; 5GMM
+ * enters REGISTERED.NON-ALLOWED-SERVICE and registers for mobility and
+ * periodic update (§5.5.1.3.2 t) at once, on the connection that carried the
+ * message, a Registration Request of type 2.
+ */
+static void test_dlnas_cause28_triggers_update_t(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint8_t plain[256], psi, pti;
+    int before, n;
+
+    est_started(&r, &s, &psi, &pti);
+    before = r.ul_nas;
+    send_est_not_forwarded(&r, &s, psi, pti, 28, -1);
+    assert(r.e.ctx.sm.state == UE_SM_INACTIVE && r.e.ctx.sm.pti == 0);
+    assert(ue_engine_snapshot(&r.e)->host_release_reason == UE_DROP_EST_FAILED);
+    assert(r.e.ctx.mm.substate == UE_MM_SUB_NON_ALLOWED_SERVICE);
+    assert(r.e.ctx.mm.pending_reg_trigger == UE_MM_REG_TRIGGER_CAUSE28);
+    assert(rig_wait_ul(&r, before, 3000));
+    n = rig_unprotect_ul(&r, &s, plain, sizeof(plain));
+    assert(n > 3 && ul_is(plain, n, 0x41) && (plain[3] & 7) == 2);
+    assert(ue_mm_update_in_progress(&r.e.ctx.mm));
+    assert(ue_engine_snapshot(&r.e)->mm_substate ==
+           UE_MM_SUB_NON_ALLOWED_SERVICE);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  an establishment request not forwarded (#28): aborted, "
+           "NON-ALLOWED-SERVICE and a mobility update ok\n");
 }
 
 static bool ims_sm_inactive(struct engine_rig *r)
@@ -16564,6 +16992,16 @@ int main(void)
     test_not_forwarded_routing_updates();
     test_not_forwarded_other_no_update_engine();
     test_t3582_ims_end_requests_update();
+    test_sm_status43_releases_locally();
+    test_sm_status81_aborts_pti();
+    test_sm_status47_97_abort_procedure();
+    test_sm_status47_aborts_release();
+    test_sm_status43_during_procedures();
+    test_dlnas_cause28_release_and_unmatched();
+    test_sm_status_aborts_ims_establishment();
+    test_dlnas_cause90_aborts_establishment();
+    test_dlnas_other_causes_abort_establishment();
+    test_dlnas_cause28_triggers_update_t();
     test_release_cannot_be_built_ends_locally();
     test_held_release_leaves_with_the_security_context();
     test_ims_t3580_across_rlf_keeps_psi_pti();

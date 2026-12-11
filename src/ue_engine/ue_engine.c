@@ -1372,7 +1372,7 @@ static int engine_ims_pick_psi(const struct ue_context *ctx)
  * ends through engine_drop_session, and the registration update follows when
  * the context asks for it. A local release of a registered UE is the end of
  * T3582 (the fifth expiry, §6.4.3.5 a) or the release request not forwarded
- * (§6.4.3.5 d, g, h); with 5GMM not registered the session ends with it.
+ * (§6.4.3.5 d, e, g, h); with 5GMM not registered the session ends with it.
  * The update (§5.5.1.3.2 m) is asked for by those two cases only (§6.4.3.5
  * a and d): no other 5GSM failure escalates to 5GMM.
  */
@@ -1390,6 +1390,171 @@ static void engine_apply_sm_end(struct ue_context *ctx,
     if (mm_registered && (res & UE_SM_RES_REQUEST_UPDATE_M))
         engine_apply_mm_actions(
             ctx, ue_mm_request_update_after_local_release(&ctx->mm), now_ms);
+}
+
+/*
+ * The establishment of one context was given up before any session existed
+ * (T3580's fifth expiry, a 5GSM STATUS naming its PTI, its request not
+ * forwarded): the failure is the snapshot's last end, with no 5GSM cause and
+ * nothing counted. The IMS session's end is recorded by the one way a
+ * session ends (idempotent for a session that never existed).
+ */
+static void engine_note_est_aborted(struct ue_context *ctx,
+                                    enum ue_session_kind kind)
+{
+    if (kind == UE_SESS_IMS) {
+        engine_drop_session(ctx, UE_SESS_IMS, UE_DROP_EST_FAILED, 0);
+    } else {
+        ctx->host_release_reason = (uint8_t)UE_DROP_EST_FAILED;
+        ctx->sm.release_cause = 0;
+    }
+}
+
+static enum ue_session_kind engine_sm_kind(const struct ue_context *ctx,
+                                           const struct ue_sm_ctx *sm)
+{
+    return sm == &ctx->sm_ims ? UE_SESS_IMS : UE_SESS_INTERNET;
+}
+
+/* The context whose procedure runs under this PTI, NULL if none. The two
+ * contexts' PTIs are drawn from disjoint ranges, and 0 names no procedure. */
+static struct ue_sm_ctx *engine_sm_by_pti(struct ue_context *ctx, uint8_t pti)
+{
+    struct ue_sm_ctx *ctxs[2] = { &ctx->sm, &ctx->sm_ims };
+
+    if (pti == 0)
+        return NULL;
+    for (int i = 0; i < 2; i++)
+        if (ctxs[i]->pti == pti &&
+            (ctxs[i]->state == UE_SM_ESTABLISHING ||
+             ctxs[i]->state == UE_SM_RELEASING))
+            return ctxs[i];
+    return NULL;
+}
+
+/*
+ * A 5GSM STATUS received (§6.5.2). #43 (invalid PDU session identity): any
+ * procedure of that PDU session is aborted, its timers stopped, and the
+ * session released locally, INACTIVE, as the network ending it is counted.
+ * #47 (PTI mismatch), #81 (invalid PTI value), #97 (message type
+ * non-existent or not implemented): the procedure of that PTI is aborted and
+ * its timer stopped (for #97 the PTI or the PDU session ID names it); the
+ * session itself is as it was. Any other cause: no transition (§6.5.2, last
+ * paragraph). No 5GSM message is sent in answer to a STATUS (§7.3.3), and no
+ * 5GMM procedure follows: nothing here escalates to 5GMM.
+ */
+static void engine_on_sm_status(struct ue_context *ctx,
+                                const struct ue_nas_event *event)
+{
+    struct ue_sm_ctx *sm;
+
+    LOG_WRN(SM, "5GSM STATUS received: cause #%u psi=%u pti=%u",
+            (unsigned)event->sm_cause, (unsigned)event->psi,
+            (unsigned)event->pti);
+    switch (event->sm_cause) {
+    case NAS_5GSM_CAUSE_INVALID_PDU_SESSION_IDENTITY:
+        sm = engine_sm_by_psi(ctx, event->psi);
+        if (!sm) {
+            LOG_DBG(SM, "5GSM STATUS #43 names psi=%u, no session here: "
+                    "ignored", (unsigned)event->psi);
+            return;
+        }
+        LOG_INF(SM, "PDU session psi=%u unknown to the network (5GSM "
+                "STATUS #43): released locally", (unsigned)event->psi);
+        engine_drop_session(ctx, engine_sm_kind(ctx, sm), UE_DROP_NW_RELEASE,
+                            NAS_5GSM_CAUSE_INVALID_PDU_SESSION_IDENTITY);
+        return;
+    case NAS_5GSM_CAUSE_PTI_MISMATCH:
+    case NAS_5GSM_CAUSE_INVALID_PTI:
+    case NAS_5GSM_CAUSE_MSG_TYPE_NOT_IMPL:
+        sm = engine_sm_by_pti(ctx, event->pti);
+        if (!sm && event->sm_cause == NAS_5GSM_CAUSE_MSG_TYPE_NOT_IMPL)
+            sm = engine_sm_by_psi(ctx, event->psi);
+        if (!sm) {
+            LOG_DBG(SM, "5GSM STATUS #%u names no procedure of ours "
+                    "(psi=%u pti=%u): ignored", (unsigned)event->sm_cause,
+                    (unsigned)event->psi, (unsigned)event->pti);
+            return;
+        }
+        LOG_INF(SM, "5GSM STATUS #%u: procedure of psi=%u aborted",
+                (unsigned)event->sm_cause, (unsigned)sm->psi);
+        if (ue_sm_abort_procedure(sm) & UE_SM_RES_EST_ABORTED)
+            engine_note_est_aborted(ctx, engine_sm_kind(ctx, sm));
+        return;
+    default:
+        return;
+    }
+}
+
+/*
+ * A PDU SESSION ESTABLISHMENT REQUEST this UE sent came back in a DL NAS
+ * TRANSPORT with a 5GMM cause: the network did not forward it
+ * (§5.4.5.3.3 g, g1). It is the request of the running establishment of
+ * that PSI and PTI, or nothing. T3580 stops and the procedure is aborted
+ * with the PTI released (§6.4.1.6 b, b1, b2, b3, b4, b5); the session never
+ * existed, so no generation moves. The congestion causes (#22, #67, #69, #91)
+ * carry a Back-off timer value that is logged here and not applied (#90
+ * ignores it, g 6). No retry is started and 5GMM is not asked anything here
+ * (the one 5GMM action of the text, for #28, is the caller's: it does not
+ * depend on the 5GSM message). #78 and #79 are taken as the unexpected cause
+ * (g 5a, g 9: this UE is on no satellite PLMN and supports no UAS service).
+ */
+static void engine_on_est_not_forwarded(struct ue_context *ctx,
+                                        const struct ue_nas_event *event)
+{
+    struct ue_sm_ctx *sm = NULL;
+
+    if (engine_sm_answers(&ctx->sm_ims, event))
+        sm = &ctx->sm_ims;
+    else if (engine_sm_answers(&ctx->sm, event))
+        sm = &ctx->sm;
+    if (!sm) {
+        LOG_DBG(SM, "establishment request psi=%u pti=%u returned, no such "
+                "establishment in progress: ignored", (unsigned)event->psi,
+                (unsigned)event->pti);
+        return;
+    }
+    LOG_INF(SM, "PDU Session Establishment Request psi=%u not forwarded "
+            "(5GMM cause #%u)", (unsigned)event->psi,
+            (unsigned)event->mm_cause);
+    if (event->has_sm_backoff && event->mm_cause != 90)
+        LOG_INF(SM, "Back-off timer value %u ms received, not applied",
+                (unsigned)event->sm_backoff_ms);
+    if (ue_sm_abort_procedure(sm) & UE_SM_RES_EST_ABORTED)
+        engine_note_est_aborted(ctx, engine_sm_kind(ctx, sm));
+}
+
+/*
+ * A PDU SESSION RELEASE REQUEST this UE sent came back in a DL NAS TRANSPORT
+ * with a 5GMM cause (§5.4.5.3.3 g, g1): the release request of the RELEASING
+ * context of that PSI and PTI, or nothing. T3582 stops and the PDU session is
+ * released locally; a routing failure (#90) asks the registration update as
+ * well (§6.4.3.5 d), any other cause does not: #28 is §6.4.3.5 e (service area
+ * restrictions: the release may be delayed, or the PDU session released
+ * locally, the local release being the one taken), #78 is g, the others (the
+ * back-off and congestion causes of an establishment, which have no meaning
+ * for a release) are the unexpected cause of h.
+ */
+static void engine_on_release_not_forwarded(struct ue_context *ctx,
+                                            const struct ue_nas_event *event,
+                                            uint64_t now_ms)
+{
+    struct ue_sm_ctx *sm = engine_sm_by_psi(ctx, event->psi);
+    unsigned res;
+
+    if (!sm || sm->state != UE_SM_RELEASING || sm->pti != event->pti) {
+        LOG_DBG(SM, "release request psi=%u pti=%u returned, no such "
+                "release in progress: ignored", (unsigned)event->psi,
+                (unsigned)event->pti);
+        return;
+    }
+    LOG_INF(SM, "PDU Session Release Request psi=%u not forwarded "
+            "(5GMM cause #%u)", (unsigned)event->psi,
+            (unsigned)event->mm_cause);
+    res = ue_sm_on_not_forwarded(sm, event->mm_cause);
+    engine_apply_sm_end(ctx, engine_sm_kind(ctx, sm), res,
+                        UE_DROP_NOT_FORWARDED, now_ms,
+                        ctx->mm.state == UE_MM_REGISTERED_HOME);
 }
 
 /*
@@ -1425,7 +1590,7 @@ static void engine_tick_ims_sm(struct ue_context *ctx, uint64_t now_ms,
                         mm_registered);
     if (res & UE_SM_RES_EST_ABORTED) {
         LOG_INF(SM, "IMS PDU Session establishment abandoned (T3580)");
-        engine_drop_session(ctx, UE_SESS_IMS, UE_DROP_EST_FAILED, 0);
+        engine_note_est_aborted(ctx, UE_SESS_IMS);
     }
 }
 
@@ -3065,39 +3230,29 @@ static void engine_process_nas_event(struct ue_context *ctx,
                 integrity_ok ? "" : " (not integrity protected)");
         break;
 
+    case UE_NAS_EVENT_SM_STATUS:
+        engine_on_sm_status(ctx, event);
+        break;
+
     case UE_NAS_EVENT_DL_NAS_TRANSPORT:
         /*
          * A 5GSM message came back with a 5GMM cause: it was not forwarded
-         * (§5.4.5.3.3 g, g1). Only the PDU SESSION RELEASE REQUEST this UE
-         * sent is acted on here, under its PSI and PTI: T3582 stops and the
-         * PDU session is released locally; a routing failure (cause #90)
-         * asks the registration update as well (§6.4.3.5 d), any other
-         * cause does not. #28 is §6.4.3.5 e (service area restrictions: the
-         * release may be delayed, or the PDU session released locally; the
-         * local release is the one taken), #78 is g, the others (the
-         * back-off and congestion causes of an establishment, which have
-         * no meaning for a release) are the unexpected cause of h.
+         * (§5.4.5.3.3 g, g1). Only the PDU SESSION ESTABLISHMENT REQUEST or
+         * RELEASE REQUEST this UE sent are read here, under their PSI and
+         * PTI. The 5GMM part of #28 (restricted service area, g 2) goes with
+         * the cause, whether or not a procedure of that PSI and PTI runs.
          */
         if (event->has_mm_cause && event->has_inner_sm &&
-            event->raw_msg_type == NAS_MSG_PDU_SESSION_RELEASE_REQUEST) {
-            struct ue_sm_ctx *sm = engine_sm_by_psi(ctx, event->psi);
-            unsigned res;
-
-            if (!sm || sm->state != UE_SM_RELEASING || sm->pti != event->pti) {
-                LOG_DBG(SM, "release request psi=%u pti=%u returned, no such "
-                        "release in progress: ignored", (unsigned)event->psi,
-                        (unsigned)event->pti);
-                break;
-            }
-            LOG_INF(SM, "PDU Session Release Request psi=%u not forwarded "
-                    "(5GMM cause #%u)", (unsigned)event->psi,
-                    (unsigned)event->mm_cause);
-            res = ue_sm_on_not_forwarded(sm, event->mm_cause);
-            engine_apply_sm_end(ctx,
-                                sm == &ctx->sm_ims ? UE_SESS_IMS :
-                                UE_SESS_INTERNET, res,
-                                UE_DROP_NOT_FORWARDED, now_ms,
-                                ctx->mm.state == UE_MM_REGISTERED_HOME);
+            (event->raw_msg_type == NAS_MSG_PDU_SESSION_RELEASE_REQUEST ||
+             event->raw_msg_type == NAS_MSG_PDU_SESSION_EST_REQUEST)) {
+            if (event->raw_msg_type == NAS_MSG_PDU_SESSION_RELEASE_REQUEST)
+                engine_on_release_not_forwarded(ctx, event, now_ms);
+            else
+                engine_on_est_not_forwarded(ctx, event);
+            if (event->mm_cause == NAS_5GMM_CAUSE_RESTRICTED_SERVICE_AREA)
+                engine_apply_mm_actions(
+                    ctx, ue_mm_on_transport_service_area_restricted(&ctx->mm),
+                    now_ms);
         }
         break;
 
@@ -4352,10 +4507,8 @@ static int engine_real_tick(struct ue_context *ctx, uint64_t now_ms)
 
         /* The host's establishment given up (T3580): recorded as the IMS
          * one is, nothing counted (no session was established). */
-        if (host_res & UE_SM_RES_EST_ABORTED) {
-            ctx->host_release_reason = (uint8_t)UE_DROP_EST_FAILED;
-            ctx->sm.release_cause = 0;
-        }
+        if (host_res & UE_SM_RES_EST_ABORTED)
+            engine_note_est_aborted(ctx, UE_SESS_INTERNET);
         engine_apply_sm_end(ctx, UE_SESS_INTERNET, host_res, UE_DROP_LOCAL_END,
                             now_ms, mm_registered);
         /* The IMS session's own context, the same tick: it ends with 5GMM's

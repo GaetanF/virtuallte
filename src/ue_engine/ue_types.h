@@ -135,9 +135,9 @@ enum ue_drop_reason {
     UE_DROP_FORGET,         /* the network context forgotten (RAN lost, radio on) */
     UE_DROP_RADIO_OFF,      /* radio switched off */
     UE_DROP_EST_FAILED,     /* the establishment failed */
-    UE_DROP_NOT_FORWARDED,  /* the release request was not forwarded (PLMN
-                             * not allowed, unexpected cause): released
-                             * locally */
+    UE_DROP_NOT_FORWARDED,  /* the release request was not forwarded (service
+                             * area restriction, PLMN not allowed, unexpected
+                             * cause): released locally */
     UE_DROP_LOCAL_END,      /* a release with nothing to send (no PSI to name):
                              * released locally, no timer ran */
 };

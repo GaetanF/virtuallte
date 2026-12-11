@@ -337,6 +337,30 @@ static inline int nb_mm_status(uint8_t *b, size_t cap, uint8_t cause)
  */
 static inline int nb_dl_nas_transport_sm(uint8_t *b, size_t cap, uint8_t psi,
                                          const uint8_t *sm, size_t sm_len,
+                                         int mm_cause);
+
+/* The same with the Back-off timer value 37 (TLV, GPRS timer 3, §9.11.2.5)
+ * after the 5GMM cause, as table 8.2.11.1.1 orders them; -1 for none. */
+static inline int nb_dl_nas_transport_sm_backoff(uint8_t *b, size_t cap,
+                                                 uint8_t psi,
+                                                 const uint8_t *sm,
+                                                 size_t sm_len, int mm_cause,
+                                                 int backoff_gprs3)
+{
+    int n;
+
+    if (backoff_gprs3 > 0xFF)
+        return -1;
+    n = nb_dl_nas_transport_sm(b, backoff_gprs3 >= 0 && cap >= 3 ? cap - 3 : cap,
+                               psi, sm, sm_len, mm_cause);
+    if (n < 0 || backoff_gprs3 < 0)
+        return n;
+    n += (int)nb__tlv1(b + n, NB_IEI_BACKOFF_TIMER, (uint8_t)backoff_gprs3);
+    return n;
+}
+
+static inline int nb_dl_nas_transport_sm(uint8_t *b, size_t cap, uint8_t psi,
+                                         const uint8_t *sm, size_t sm_len,
                                          int mm_cause)
 {
     size_t need = 3 + 1 + 2 + sm_len + 2 + (mm_cause >= 0 ? 2u : 0u);

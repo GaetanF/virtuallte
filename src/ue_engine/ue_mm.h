@@ -316,6 +316,16 @@ bool ue_mm_request_ll_failure_update(struct ue_mm_ctx *mm);
 /* The registration update of §5.5.1.3.2 m, after the local release of
  * §6.4.3.5 a and §6.4.3.5 d. */
 unsigned ue_mm_request_update_after_local_release(struct ue_mm_ctx *mm);
+
+/*
+ * A DL NAS TRANSPORT carried a 5GSM message back with 5GMM cause #28
+ * "restricted service area", received over 3GPP access (§5.4.5.3.3 g 2):
+ * 5GMM-REGISTERED.NON-ALLOWED-SERVICE, and the registration for mobility
+ * and periodic update (§5.5.1.3.2 t, pending_reg_trigger CAUSE28) starts
+ * without waiting for the release of the N1 NAS signalling connection.
+ * Only a registered UE acts. Returns the ue_mm_action bits.
+ */
+unsigned ue_mm_on_transport_service_area_restricted(struct ue_mm_ctx *mm);
 /* The current TAI changed (§5.5.1.3.7 f): an update not completed yet is
  * aborted and re-initiated at once as a mobility update, with 5U2. False
  * when 5GMM refused to start it. */

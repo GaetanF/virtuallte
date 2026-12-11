@@ -1265,6 +1265,28 @@ unsigned ue_mm_request_update_after_local_release(struct ue_mm_ctx *mm)
     return ue_mm_start_owed_periodic_update(mm);
 }
 
+static void mm_set_pending_cause28_update(struct ue_mm_ctx *mm)
+{
+    mm->pending_reg_type = UE_MM_REG_MOBILITY_UPDATE;
+    mm->pending_reg_trigger = UE_MM_REG_TRIGGER_CAUSE28;
+}
+
+unsigned ue_mm_on_transport_service_area_restricted(struct ue_mm_ctx *mm)
+{
+    if (!mm || mm->state != UE_MM_REGISTERED_HOME)
+        return UE_MM_ACT_NONE;
+    /* §5.4.5.3.3 g 2: REGISTERED.NON-ALLOWED-SERVICE, and the update
+     * (§5.5.1.3.2 t) now, without waiting for the release of N1 (the Service
+     * Reject of the same cause waits for it, §5.6.1.5). */
+    mm->substate = UE_MM_SUB_NON_ALLOWED_SERVICE;
+    LOG_INF(MM, "5GSM message not forwarded, restricted service area: "
+            "NON-ALLOWED-SERVICE, registration update");
+    (void)mm_request_registration(mm, mm_set_pending_cause28_update,
+                                  "update after a restricted service area "
+                                  "in a DL NAS TRANSPORT");
+    return UE_MM_ACT_NONE;
+}
+
 static void mm_network_signalling_stops_t3540(struct ue_mm_ctx *mm);
 
 bool ue_mm_on_tai_changed(struct ue_mm_ctx *mm)

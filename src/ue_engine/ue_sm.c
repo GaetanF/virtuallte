@@ -597,3 +597,29 @@ unsigned ue_sm_on_not_forwarded(struct ue_sm_ctx *sm, uint8_t mm_cause)
     return UE_SM_RES_DROPPED | UE_SM_RES_LOCAL_RELEASE |
            (routing_failure ? UE_SM_RES_REQUEST_UPDATE_M : 0u);
 }
+
+unsigned ue_sm_abort_procedure(struct ue_sm_ctx *sm)
+{
+    if (!sm)
+        return UE_SM_RES_NONE;
+    if (sm->state == UE_SM_ESTABLISHING) {
+        /* The establishment is given up: T3580 stops, the PTI is released
+         * (§6.4.1.6 b) and the host's wish to connect is spent. */
+        sm_enter_inactive(sm, UE_SM_CAUSE_ESTABLISH_REJECTED, true, true);
+        sm->est_retx_count = 0;
+        sm->retry_count = 0;
+        return UE_SM_RES_EST_ABORTED;
+    }
+    if (sm->state == UE_SM_RELEASING) {
+        /* The release is given up: T3582 stops and the PTI is released; the
+         * session itself is as it was, ACTIVE. */
+        sm->state = UE_SM_ACTIVE;
+        sm->procedure = UE_SM_PROC_IDLE;
+        sm->proc_step = UE_SM_STEP_NONE;
+        sm->next_step_deadline_ms = 0;
+        sm->request_unsent = false;
+        sm->rel_retx_count = 0;
+        sm->pti = 0;
+    }
+    return UE_SM_RES_NONE;
+}

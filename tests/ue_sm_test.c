@@ -20,7 +20,8 @@
  *     RELEASE REQUEST; four retransmissions with the same PSI and PTI, and
  *     the fifth expiry releases the session locally and asks for the
  *     registration update. A routing failure (§6.4.3.5 d) does the same at
- *     once; the other not-forwarded causes (g, h) release locally only.
+ *     once; the other not-forwarded causes (e for #28, g, h) release locally
+ *     only.
  *     The fifth expiry of T3580 never asks for an update.
  */
 #include "../src/ue_engine/ue_sm.h"
@@ -408,8 +409,8 @@ static void test_not_forwarded_routing_requests_m(void)
     printf("  not forwarded, routing failure: local release and update ok\n");
 }
 
-/* PLMN not allowed (#78, §6.4.3.5 g), an unexpected cause (h): local release
- * and nothing else. In any other state nothing happens. */
+/* PLMN not allowed (#78, §6.4.3.5 g), a service area restriction (#28, e),
+ * an unexpected cause (h): local release and nothing else. In any other state nothing happens. */
 static void test_not_forwarded_other_no_update(void)
 {
     static const uint8_t causes[] = { 78, 22, 91, 28 };
@@ -434,6 +435,41 @@ static void test_not_forwarded_other_no_update(void)
         assert(sm.state == UE_SM_ESTABLISHING);
     }
     printf("  not forwarded, other causes: local release only ok\n");
+}
+
+/* A procedure aborted (a 5GSM STATUS, a request not forwarded): an
+ * establishment ends INACTIVE with no timer, no PTI and no retry left, and
+ * says so as the fifth T3580 expiry does; a release goes back to ACTIVE with
+ * no timer; with no procedure nothing changes. No request leaves again. */
+static void test_abort_procedure(void)
+{
+    struct ue_sm_ctx sm;
+
+    reset();
+    ue_sm_init(&sm, "internet");
+    assert(ue_sm_abort_procedure(&sm) == UE_SM_RES_NONE);
+    ue_sm_request_connect(&sm, "internet");
+    assert(tick(&sm, 0) == UE_SM_RES_NONE && g_est_n == 1);
+    assert(ue_sm_abort_procedure(&sm) == UE_SM_RES_EST_ABORTED);
+    assert(sm.state == UE_SM_INACTIVE && sm.pti == 0 &&
+           sm.next_step_deadline_ms == 0 && !sm.connect_requested &&
+           sm.est_retx_count == 0);
+    assert(tick(&sm, 16000) == UE_SM_RES_NONE && g_est_n == 1);
+
+    reset();
+    ue_sm_init(&sm, "internet");
+    ue_sm_request_connect(&sm, "internet");
+    assert(tick(&sm, 0) == UE_SM_RES_NONE);
+    ue_sm_on_pdu_session_established(&sm);
+    assert(ue_sm_abort_procedure(&sm) == UE_SM_RES_NONE &&
+           sm.state == UE_SM_ACTIVE);
+    ue_sm_request_disconnect(&sm);
+    assert(tick(&sm, 1000) == UE_SM_RES_NONE && g_rel_n == 1);
+    assert(ue_sm_abort_procedure(&sm) == UE_SM_RES_NONE);
+    assert(sm.state == UE_SM_ACTIVE && sm.pti == 0 &&
+           sm.next_step_deadline_ms == 0 && sm.rel_retx_count == 0);
+    assert(tick(&sm, 17000) == UE_SM_RES_NONE && g_rel_n == 1);
+    printf("  an aborted procedure stops its timer and releases its PTI ok\n");
 }
 
 /* The fifth expiry of T3580 gives EST_ABORTED alone: an establishment that
@@ -462,6 +498,7 @@ int main(void)
     test_t3582_four_retx_then_local_release_and_m();
     test_t3582_waits_for_the_send();
     test_held_release_exits();
+    test_abort_procedure();
     test_t3582_expiry_waits_for_n1();
     test_not_forwarded_routing_requests_m();
     test_not_forwarded_other_no_update();

@@ -77,7 +77,7 @@ enum ue_sm_result {
     /* The PDU session is released locally, with no 5GSM signalling, at the
      * end of a UE-requested release that the network did not answer (the
      * fifth expiry of T3582, TS 24.501 §6.4.3.5 a) or that it did not
-     * forward (§6.4.3.5 d, g, h). Implies UE_SM_RES_DROPPED. */
+     * forward (§6.4.3.5 d, e, g, h). Implies UE_SM_RES_DROPPED. */
     UE_SM_RES_LOCAL_RELEASE = 1u << 1,
     /* The network is told by a registration update (trigger m, §5.5.1.3.2):
      * only for the fifth expiry of T3582 and a routing failure, the cases
@@ -109,5 +109,15 @@ unsigned ue_sm_tick(struct ue_sm_ctx *sm, uint64_t now_ms, bool mm_registered,
  * changes and UE_SM_RES_NONE is returned.
  */
 unsigned ue_sm_on_not_forwarded(struct ue_sm_ctx *sm, uint8_t mm_cause);
+
+/*
+ * The procedure that runs on this context is aborted, its timer (T3580 or
+ * T3582) stopped and its PTI released: an establishment ends INACTIVE, with
+ * no retry left in the context (UE_SM_RES_EST_ABORTED, as the fifth T3580
+ * expiry does); a release goes back to ACTIVE. Nothing is sent and no
+ * session is released here; with no procedure running nothing changes
+ * (UE_SM_RES_NONE).
+ */
+unsigned ue_sm_abort_procedure(struct ue_sm_ctx *sm);
 
 #endif

@@ -850,6 +850,11 @@ static int decode_mm_message(const uint8_t *pdu, size_t len,
                         pos += 2;
                     } else if ((iei == 0x24 || iei == 0x37) &&
                                pos + 2 + pdu[pos + 1] <= len) {
+                        if (iei == 0x37 && pdu[pos + 1] == 1) {
+                            event->has_sm_backoff = true;
+                            event->sm_backoff_ms =
+                                ue_nas_gprs_timer3_ms(pdu[pos + 2]);
+                        }
                         pos += 2u + pdu[pos + 1];
                     } else {
                         break;
@@ -1043,6 +1048,16 @@ static int decode_sm_message(const uint8_t *pdu, size_t len,
             event->sm_cause = pdu[4];
         return 0;
 
+    case NAS_MSG_FIVEG_SM_STATUS:
+        /* 5GSM STATUS (§8.3.16): the 5GSM cause is its one mandatory IE. */
+        if (len < 5) {
+            event->type = UE_NAS_EVENT_UNKNOWN;
+            return -1;
+        }
+        event->type = UE_NAS_EVENT_SM_STATUS;
+        event->sm_cause = pdu[4];
+        return 0;
+
     default:
         event->type = UE_NAS_EVENT_UNKNOWN;
         return -1;
@@ -1071,12 +1086,13 @@ int ue_nas_decode_event(const uint8_t *pdu, size_t len,
             event->has_inner_sm && event->has_mm_cause &&
             event->inner_sm_len >= 4 &&
             event->inner_sm_data[0] == NAS_EPD_5GSM &&
-            event->inner_sm_data[3] == NAS_MSG_PDU_SESSION_RELEASE_REQUEST) {
-            /* The release request this UE sent came back with a 5GMM cause:
-             * it was not forwarded (§5.4.5.3.3 g). It is the sender's own
-             * message, not an answer: its identity is kept for the 5GSM
-             * sublayer. Any other 5GSM message with a cause is decoded as
-             * itself. */
+            (event->inner_sm_data[3] == NAS_MSG_PDU_SESSION_RELEASE_REQUEST ||
+             event->inner_sm_data[3] == NAS_MSG_PDU_SESSION_EST_REQUEST)) {
+            /* The establishment or release request this UE sent came back
+             * with a 5GMM cause: it was not forwarded (§5.4.5.3.3 g, g1). It
+             * is the sender's own message, not an answer: its identity is
+             * kept for the 5GSM sublayer. Any other 5GSM message with a cause
+             * is decoded as itself. */
             {
                 if (event->psi == 0)
                     event->psi = event->inner_sm_data[1];

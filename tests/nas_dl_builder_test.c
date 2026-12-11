@@ -433,8 +433,48 @@ static void test_dl_nas_transport_mm_cause(void)
               ev.raw_msg_type == 0xd1);
     }
 
+    /* The establishment request this UE sent, returned with #22 and the
+     * Back-off timer value 37 that follows the cause (table 8.2.11.1.1,
+     * GPRS timer 3: 0x21 is 1 hour). */
+    {
+        const uint8_t eq[4] = { 0x2e, 0x03, 0x07, 0xc1 };
+
+        n = nb_dl_nas_transport_sm_backoff(b, sizeof(b), 3, eq, sizeof(eq),
+                                           22, 0x21);
+        CHECK_BYTES(b, n, 0x7e, 0x00, 0x68, 0x01, 0x00, 0x04,
+                    0x2e, 0x03, 0x07, 0xc1, 0x12, 0x03, 0x58, 0x16,
+                    0x37, 0x01, 0x21);
+        CHECK(ue_nas_decode_event(b, (size_t)n, &ev) == 0);
+        CHECK(ev.type == UE_NAS_EVENT_DL_NAS_TRANSPORT && ev.has_mm_cause &&
+              ev.mm_cause == 22 && ev.psi == 3 && ev.pti == 7 &&
+              ev.raw_msg_type == 0xc1 && ev.has_sm_backoff &&
+              ev.sm_backoff_ms == 3600000u);
+
+        n = nb_dl_nas_transport_sm_backoff(b, sizeof(b), 3, eq, sizeof(eq),
+                                           90, -1);
+        CHECK(ue_nas_decode_event(b, (size_t)n, &ev) == 0);
+        CHECK(ev.type == UE_NAS_EVENT_DL_NAS_TRANSPORT && ev.mm_cause == 90 &&
+              ev.raw_msg_type == 0xc1 && !ev.has_sm_backoff);
+    }
+
     /* The payload container holds at least one octet (§9.11.3.39). */
     CHECK(nb_dl_nas_transport_sm(b, sizeof(b), 1, sm, 0, -1) == -1);
+}
+
+/* 5GSM STATUS (§8.3.16): PSI, PTI and the 5GSM cause; a message with no
+ * cause octet is no STATUS. */
+static void test_sm_status_decode(void)
+{
+    uint8_t b[16];
+    struct ue_nas_event ev;
+    int n = nb_sm_status(b, sizeof(b), 2, 9, 47);
+
+    CHECK(n == 5);
+    CHECK(ue_nas_decode_event(b, (size_t)n, &ev) == 0);
+    CHECK(ev.type == UE_NAS_EVENT_SM_STATUS && ev.psi == 2 && ev.pti == 9 &&
+          ev.sm_cause == 47);
+    CHECK(ue_nas_decode_event(b, 4, &ev) == -1);
+    CHECK(ev.type == UE_NAS_EVENT_UNKNOWN);
 }
 
 /* One byte short of the encoded length: -1, nothing written. Every builder,
@@ -471,6 +511,7 @@ static void test_short_capacity(void)
     CHECK_CAP_SHORT(nb_mm_status(b, cap, 98));
     /* DL NAS TRANSPORT */
     CHECK_CAP_SHORT(nb_dl_nas_transport_sm(b, cap, 1, sm, sizeof(sm), 90));
+    CHECK_CAP_SHORT(nb_dl_nas_transport_sm_backoff(b, cap, 1, sm, sizeof(sm), 22, 0x21));
     /* 5GSM */
     CHECK_CAP_SHORT(nb_sm_release_command(b, cap, 1, 0, 36, 0xA2));
     CHECK_CAP_SHORT(nb_sm_est_reject(b, cap, 1, 1, 26, 0x81));
@@ -492,6 +533,7 @@ int main(void)
     test_sm_reject_status_bytes();
     test_mod_command_bytes();
     test_dl_nas_transport_mm_cause();
+    test_sm_status_decode();
     test_short_capacity();
 
     if (failures) {
