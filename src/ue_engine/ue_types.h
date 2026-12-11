@@ -217,9 +217,12 @@ struct ue_engine_snapshot {
      * session of that kind (ACTIVE, RELEASING, or with its user plane
      * bound) ends, whatever ended it: a session that went down and came back
      * between two reads shows as a new generation while sm_state (or
-     * ims_pdu_active) reads the same. The cause (5GSM cause, 0 = none) and
-     * the reason (enum ue_drop_reason) are those of the last end, valid
-     * once its generation is not 0.
+     * ims_pdu_active) reads the same. An establishment that did not
+     * complete (rejected, T3580 exhausted, released by the network before
+     * its Accept) counts nothing. The cause (5GSM cause, 0 = none) and the
+     * reason (enum ue_drop_reason) are those of the last end of either
+     * kind: an establishment that failed records them with its generation
+     * unchanged.
      */
     uint32_t host_session_gen;
     uint32_t ims_session_gen;

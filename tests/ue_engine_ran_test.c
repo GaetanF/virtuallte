@@ -10648,8 +10648,8 @@ static void send_release_command(struct engine_rig *r, struct rig_sec *s,
 
 /* The one uplink after before is a 5GSM STATUS for psi with this cause
  * (table 8.3.16.1.1: 2e psi pti d6 cause). */
-static void assert_uplink_status(struct engine_rig *r, struct rig_sec *s,
-                                 int before, uint8_t psi, uint8_t cause)
+static uint8_t assert_uplink_status(struct engine_rig *r, struct rig_sec *s,
+                                    int before, uint8_t psi, uint8_t cause)
 {
     uint8_t plain[256], p, t;
     int n;
@@ -10658,6 +10658,7 @@ static void assert_uplink_status(struct engine_rig *r, struct rig_sec *s,
     n = rig_unprotect_ul(r, s, plain, sizeof(plain));
     assert(n > 0 && ul_sm_type(plain, n, &p, &t) == SM_MT_STATUS);
     assert(p == psi && plain[10] == cause);
+    return t;
 }
 
 /*
@@ -10665,7 +10666,8 @@ static void assert_uplink_status(struct engine_rig *r, struct rig_sec *s,
  * PENDING) ends the IMS procedure and nothing else: the host's session
  * stays ACTIVE and bound, its generation does not move, the IMS one counts
  * the network's end (§6.3.3.3: the UE considers the PDU session released;
- * the command names its PSI, not the host's).
+ * the command names its PSI, not the host's). No session was established,
+ * so no generation moves; the reason and cause are recorded.
  */
 static void test_release_ims_psi_while_establishing_keeps_host(void)
 {
@@ -10700,8 +10702,10 @@ static void test_release_ims_psi_while_establishing_keeps_host(void)
     assert(r.e.ctx.sm_ims.state == UE_SM_INACTIVE);
     assert(r.e.ctx.sm.state == UE_SM_ACTIVE && r.e.ctx.up.has_session);
     assert(ue_engine_snapshot(&r.e)->host_session_gen == host0);
-    assert(ue_engine_snapshot(&r.e)->ims_session_gen == ims0 + 1);
+    assert(ue_engine_snapshot(&r.e)->ims_session_gen == ims0);   /* none existed */
     assert(ue_engine_snapshot(&r.e)->ims_release_reason == UE_DROP_NW_RELEASE);
+    assert(ue_engine_snapshot(&r.e)->ims_release_cause == 36);
+    assert(r.e.ctx.sm_ims.pti == 0);
 
     (void)ue_engine_set_radio(&r.e, false);
     rig_deinit(&r);
@@ -10739,6 +10743,96 @@ static void test_release_unknown_psi_sends_status43(void)
     (void)ue_engine_set_radio(&r.e, false);
     rig_deinit(&r);
     printf("  a Release Command for an unknown PSI draws STATUS #43 ok\n");
+}
+
+/*
+ * A Release Command with an assigned PTI that matches no PTI in use is, if
+ * the same PSI and PTI as a release the UE already completed, a network
+ * retransmission: it is answered with a Release Complete (§7.3.1 b 1) and
+ * changes nothing, even when the session has been established again since
+ * (its request is not aborted, no generation moves).
+ */
+static void test_release_retransmission_completes_only(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint8_t plain[256], psi, pti, p2, t2, np, nt;
+    uint32_t host0;
+    int before, n;
+
+    rig_init(&r, "208010123456789");
+    (void)rig_host_session_up(&r, &s);
+    host0 = ue_engine_snapshot(&r.e)->host_session_gen;
+
+    /* The UE's own release: the command answers its request's PTI. */
+    before = r.ul_nas;
+    assert(ue_engine_request_disconnect(&r.e) == 0);
+    (void)rig_settle(&r);
+    assert(rig_wait_ul(&r, before, 3000));
+    n = rig_unprotect_ul(&r, &s, plain, sizeof(plain));
+    assert(n > 0 && ul_sm_type(plain, n, &psi, &pti) == SM_MT_REL_REQUEST);
+    assert(pti != 0);
+    before = r.ul_nas;
+    send_release_command(&r, &s, psi, pti, 36);
+    assert(rig_wait_ul(&r, before, 3000));
+    n = rig_unprotect_ul(&r, &s, plain, sizeof(plain));
+    assert(n > 0 && ul_sm_type(plain, n, &np, &nt) == SM_MT_REL_COMPLETE);
+    assert(r.e.ctx.sm.state == UE_SM_INACTIVE);
+    assert(ue_engine_snapshot(&r.e)->host_session_gen == host0 + 1);
+
+    /* The session is asked for again: its request is out. */
+    before = r.ul_nas;
+    r.e.ctx.data_wanted = true;
+    (void)rig_settle(&r);
+    assert(rig_wait_ul(&r, before, 3000));
+    n = rig_unprotect_ul(&r, &s, plain, sizeof(plain));
+    assert(n > 0 && ul_sm_type(plain, n, &p2, &t2) == SM_MT_EST_REQUEST);
+    assert(t2 != pti && r.e.ctx.sm.state == UE_SM_ESTABLISHING);
+
+    /* The command again (T3592 on the network side): one Complete. */
+    before = r.ul_nas;
+    send_release_command(&r, &s, psi, pti, 36);
+    assert(rig_wait_ul(&r, before, 3000));
+    n = rig_unprotect_ul(&r, &s, plain, sizeof(plain));
+    assert(n > 0 && ul_sm_type(plain, n, &np, &nt) == SM_MT_REL_COMPLETE);
+    assert(np == psi && nt == pti);
+    printf("  retransmitted Release Command: sm=%d pti=%u gen %u -> %u\n",
+           (int)r.e.ctx.sm.state, (unsigned)r.e.ctx.sm.pti, (unsigned)host0,
+           (unsigned)ue_engine_snapshot(&r.e)->host_session_gen);
+    assert(r.e.ctx.sm.state == UE_SM_ESTABLISHING && r.e.ctx.sm.pti == t2);
+    assert(ue_engine_snapshot(&r.e)->host_session_gen == host0 + 1);
+    (void)rig_settle(&r);
+    assert(r.ul_nas == before + 1);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  a retransmitted Release Command is only completed ok\n");
+}
+
+/* A Release Command with an assigned PTI in no use, not a retransmission:
+ * 5GSM STATUS #47 with its PSI and PTI, nothing dropped, no generation. */
+static void test_release_unknown_pti_sends_status47(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint8_t psi, t;
+    uint32_t host0;
+    int before;
+
+    rig_init(&r, "208010123456789");
+    psi = rig_host_session_up(&r, &s);
+    r.e.ctx.data_wanted = false;
+    host0 = ue_engine_snapshot(&r.e)->host_session_gen;
+    before = r.ul_nas;
+    send_release_command(&r, &s, psi, 77, 36);
+    t = assert_uplink_status(&r, &s, before, psi, 47);
+    assert(t == 77);
+    assert(r.e.ctx.sm.state == UE_SM_ACTIVE && r.e.ctx.up.has_session);
+    assert(ue_engine_snapshot(&r.e)->host_session_gen == host0);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  a Release Command with an unknown PTI draws STATUS #47 ok\n");
 }
 
 /* A PSI of 0 is no PDU session identity (§7.3.2 a): ignored, nothing sent,
@@ -15856,6 +15950,8 @@ int main(void)
     test_release_ims_psi_while_establishing_keeps_host();
     test_release_unknown_psi_sends_status43();
     test_release_psi0_ignored();
+    test_release_retransmission_completes_only();
+    test_release_unknown_pti_sends_status47();
     test_release_cause39_reestablishes();
     test_release_cause39_not_wanted_stays_released();
     test_ims_release_clears_pcscf();

@@ -313,6 +313,14 @@ struct ue_context {
     uint8_t host_release_reason;
     uint8_t ims_release_reason;
 
+    /* The PSI and PTI of the last Release Command each context completed
+     * with an assigned PTI (0 = none): a command with the same pair again is
+     * a network retransmission (TS 24.501 §7.3.1 b). [0] host, [1] IMS. */
+    struct {
+        uint8_t psi;
+        uint8_t pti;
+    } last_release[2];
+
     struct ue_engine_snapshot snapshot;
     uint32_t changed_flags;
 };

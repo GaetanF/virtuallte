@@ -1092,6 +1092,7 @@ static void engine_clear_sm_runtime(struct ue_context *ctx)
 {
     engine_clear_sm_ctx_runtime(&ctx->sm);
     engine_clear_sm_ctx_runtime(&ctx->sm_ims);
+    memset(ctx->last_release, 0, sizeof(ctx->last_release));
 }
 
 /*
@@ -1112,8 +1113,8 @@ static bool engine_host_established(const struct ue_context *ctx)
  * the end is counted. Only a session that was established (ACTIVE,
  * RELEASING, or bound) is counted: one given up while being established
  * leaves SM INACTIVE uncounted, and a session already INACTIVE is left as
- * it is. A release command leaves an establishment in progress as it is
- * (ue_sm_on_pdu_session_released acts on ACTIVE and RELEASING only).
+ * it is. A network release of a request still being answered ends it, with
+ * its reason and cause recorded and nothing counted (no session existed).
  * has_session is written on this (engine) thread only; up->lock is a leaf
  * lock.
  */
@@ -1124,6 +1125,10 @@ static void engine_drop_host_session(struct ue_context *ctx,
     bool established = engine_host_established(ctx);
     bool was_setting_up = ctx->sm.state == UE_SM_ESTABLISHING;
 
+    if (was_setting_up && why == UE_DROP_NW_RELEASE) {
+        ctx->host_release_reason = (uint8_t)why;
+        ctx->sm.release_cause = sm_cause;
+    }
     if (ctx->up.has_session)
         ue_up_unbind_session(&ctx->up);
     if (ctx->sm.state != UE_SM_INACTIVE) {
@@ -1144,9 +1149,7 @@ static void engine_drop_host_session(struct ue_context *ctx,
         if (ctx->sm.state != UE_SM_INACTIVE)
             ue_sm_on_local_release(&ctx->sm);
     }
-    /* A session the network releases while the UE asks for it ends too, and
-     * is seen to (§6.3.3.3: the UE considers it released). */
-    if (!established && !(was_setting_up && why == UE_DROP_NW_RELEASE))
+    if (!established)
         return;
     ctx->host_session_gen++;
     ctx->host_release_reason = (uint8_t)why;
@@ -1241,7 +1244,8 @@ static void engine_unmatched_sm_answer(struct ue_context *ctx,
  * ims_pdu_active=false to ims_service (set_pdu_active), which tears down
  * SIP registration. Only an established session's end is counted, on the
  * IMS generation alone; one abandoned while being established
- * (UE_DROP_EST_FAILED) records its reason and cause and counts nothing, and
+ * (UE_DROP_EST_FAILED) or released by the network while being established
+ * records its reason and cause and counts nothing, and
  * a context already INACTIVE with nothing asked is left as it is. The
  * host's session and its generation are never touched here.
  */
@@ -1253,7 +1257,8 @@ static void engine_drop_ims_session(struct ue_context *ctx,
     bool established = engine_ims_established(ctx);
     bool was_setting_up = sm->state == UE_SM_ESTABLISHING;
 
-    if (why == UE_DROP_EST_FAILED) {
+    if (why == UE_DROP_EST_FAILED ||
+        (was_setting_up && why == UE_DROP_NW_RELEASE)) {
         ctx->ims_release_reason = (uint8_t)why;
         sm->release_cause = sm_cause;
     }
@@ -1284,7 +1289,7 @@ static void engine_drop_ims_session(struct ue_context *ctx,
     ctx->ims_has_pcscf = false;
     memset(ctx->ims_pcscf_ipv4, 0, sizeof(ctx->ims_pcscf_ipv4));
     memset(&ctx->ims_ip, 0, sizeof(ctx->ims_ip));
-    if (!established && !(was_setting_up && why == UE_DROP_NW_RELEASE))
+    if (!established)
         return;
     ctx->ims_session_gen++;
     ctx->ims_release_reason = (uint8_t)why;
@@ -2302,6 +2307,44 @@ static void engine_process_nas_event(struct ue_context *ctx,
                     (unsigned)event->psi);
             break;
         }
+        /* A reserved PTI: ignored (§7.3.1 f). */
+        if (event->pti == 255) {
+            LOG_DBG(SM, "Release Command with a reserved PTI ignored");
+            break;
+        }
+        /*
+         * An assigned PTI (not 0) that matches no PTI in use (§7.3.1 b):
+         * a network retransmission of a release already accepted (same PSI
+         * and PTI) is answered with a Release Complete and changes
+         * nothing; any other is answered with a 5GSM STATUS #47. PTI 0
+         * ("no PTI assigned", a network-requested release) is routed by its
+         * PSI alone.
+         */
+        if (event->pti != 0 && event->pti != ctx->sm.pti &&
+            event->pti != ctx->sm_ims.pti) {
+            bool retx = false;
+            uint8_t rbuf[16];
+            int rlen;
+
+            for (int k = 0; k < 2; k++)
+                if (ctx->last_release[k].psi == event->psi &&
+                    ctx->last_release[k].pti == event->pti)
+                    retx = true;
+            if (retx)
+                rlen = ue_nas_encode_pdu_session_release_complete(
+                    rbuf, sizeof(rbuf), event->psi, event->pti);
+            else
+                rlen = ue_nas_encode_sm_status(rbuf, sizeof(rbuf), event->psi,
+                                               event->pti,
+                                               NAS_5GSM_CAUSE_PTI_MISMATCH);
+            LOG_WRN(SM, "Release Command psi=%u pti=%u: PTI in no use, %s",
+                    (unsigned)event->psi, (unsigned)event->pti,
+                    retx ? "retransmission of an accepted release: Complete"
+                         : "5GSM STATUS #47");
+            if (rlen > 0)
+                engine_send_nas_uplink(ctx, rbuf, rlen, false);
+            break;
+        }
         sm = engine_sm_by_psi(ctx, event->psi);
         /* A PSI of a session INACTIVE in the UE: 5GSM STATUS #43, no
          * Complete, nothing ended, no generation moved (§7.3.2 b). */
@@ -2318,6 +2361,11 @@ static void engine_process_nas_event(struct ue_context *ctx,
             break;
         }
         ims = sm == &ctx->sm_ims;
+        /* What a retransmission of this command is told from (§7.3.1 b). */
+        if (event->pti != 0) {
+            ctx->last_release[ims ? 1 : 0].psi = event->psi;
+            ctx->last_release[ims ? 1 : 0].pti = event->pti;
+        }
 
         nas_len = ue_nas_encode_pdu_session_release_complete(
             nas_buf, sizeof(nas_buf), event->psi, event->pti);
@@ -2334,13 +2382,14 @@ static void engine_process_nas_event(struct ue_context *ctx,
                             sm->state == UE_SM_RELEASING ?
                             UE_DROP_UE_RELEASE : UE_DROP_NW_RELEASE,
                             event->sm_cause);
-        if (ims)
+        if (ims) {
             LOG_INF(SM, "IMS PDU Session released psi=%u", event->psi);
         /* #39 "reactivation requested" (§6.3.3.3): the host's session is
          * established again after the Complete, if the host still wants
          * data. */
-        else if (event->sm_cause == 39 && ctx->data_wanted)
+        } else if (event->sm_cause == 39 && ctx->data_wanted) {
             ctx->sm.connect_requested = true;
+        }
         break;
     }
 
