@@ -10,6 +10,9 @@
 /* T3582's retransmissions of the release request (TS 24.501 §6.4.3.5 a): the
  * fifth expiry ends the procedure. */
 #define UE_SM_T3582_MAX_RETX 4
+/* T3581's retransmissions of the modification request (§6.4.2.5 a): the
+ * fifth expiry ends the procedure. */
+#define UE_SM_T3581_MAX_RETX 4
 
 struct ue_sm_ctx {
     /* The PDU session this context runs: the host's (UE_SESS_INTERNET) or
@@ -52,6 +55,17 @@ struct ue_sm_ctx {
      * host's, regular deactivation); every retransmission of the request
      * carries it. */
     uint8_t rel_req_cause;
+    /*
+     * The UE-requested modification of the QoS model's repair (§6.4.2): the
+     * request is asked for (mod_requested), starts on a tick that may
+     * signal, and runs under T3581 on the context's own PTI and deadline
+     * (procedure UE_SM_PROC_MODIFY_PDU, the session staying ACTIVE). The
+     * message is the engine's (mod_content), kept as it is for every
+     * retransmission; mod_retx_count is T3581's.
+     */
+    bool mod_requested;
+    uint8_t mod_retx_count;
+    const struct ue_sm_mod_content *mod_content;
 };
 
 void ue_sm_init(struct ue_sm_ctx *sm, const char *default_dnn);
@@ -69,6 +83,17 @@ void ue_sm_request_disconnect(struct ue_sm_ctx *sm);
  * its own: the same release as a disconnect, with this 5GSM cause in the
  * request (TS 24.501 §6.4.3.2). */
 void ue_sm_request_release_cause(struct ue_sm_ctx *sm, uint8_t cause);
+/* The UE asks for a modification request carrying `content` (which must
+ * outlive the procedure) for the ACTIVE session. False, and nothing
+ * changes, when the session is not ACTIVE or a modification or another
+ * procedure is already requested or running. */
+bool ue_sm_request_modify(struct ue_sm_ctx *sm,
+                          const struct ue_sm_mod_content *content);
+/* The running modification ends, with no 5GSM message and no effect on the
+ * session: T3581 stops and the PTI is released (the network answered, or
+ * the request was returned undelivered, §6.4.2.4.1, §6.4.2.5 f, g). Also
+ * drops a modification asked for and not started. True if one was. */
+bool ue_sm_stop_modify(struct ue_sm_ctx *sm);
 void ue_sm_on_pdu_session_established(struct ue_sm_ctx *sm);
 /* A reject of the running establishment. est_blocked: a back-off timer of
  * the network now blocks a new establishment for this context's DNN and
@@ -100,6 +125,10 @@ enum ue_sm_result {
     /* The establishment was abandoned (the fifth expiry of T3580, TS 24.501
      * §6.4.1.6 a): SM is already INACTIVE with the PTI released. */
     UE_SM_RES_EST_ABORTED = 1u << 3,
+    /* The modification was abandoned (the fifth expiry of T3581, TS 24.501
+     * §6.4.2.5 a): the PTI is released and the session stays as it was. It
+     * asks nothing of 5GMM. */
+    UE_SM_RES_MOD_ABORTED = 1u << 4,
 };
 
 /* nas_secured: a 5G NAS security context is active, so a 5GSM message can
@@ -129,12 +158,12 @@ unsigned ue_sm_tick(struct ue_sm_ctx *sm, uint64_t now_ms, bool mm_registered,
 unsigned ue_sm_on_not_forwarded(struct ue_sm_ctx *sm, uint8_t mm_cause);
 
 /*
- * The procedure that runs on this context is aborted, its timer (T3580 or
- * T3582) stopped and its PTI released: an establishment ends INACTIVE, with
+ * The procedure that runs on this context is aborted, its timer (T3580,
+ * T3581 or T3582) stopped and its PTI released: an establishment ends INACTIVE, with
  * no retry left in the context (UE_SM_RES_EST_ABORTED, as the fifth T3580
  * expiry does); a release goes back to ACTIVE. Nothing is sent and no
- * session is released here; with no procedure running nothing changes
- * (UE_SM_RES_NONE).
+ * session is released here; a modification ends with the session as it is;
+ * with no procedure running nothing changes (UE_SM_RES_NONE).
  */
 unsigned ue_sm_abort_procedure(struct ue_sm_ctx *sm);
 

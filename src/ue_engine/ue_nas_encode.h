@@ -327,6 +327,23 @@ int ue_nas_encode_pdu_session_mod_command_reject(uint8_t *b, size_t n,
                                                  uint8_t cause);
 
 /*
+ * Encode a UL NAS Transport carrying a PDU SESSION MODIFICATION REQUEST
+ * (§8.3.7, UE-requested modification, §6.4.2.2) that deletes QoS rules and
+ * QoS flow descriptions: the 5GSM cause (IEI 59H), the Requested QoS rules
+ * IE (7AH) and the Requested QoS flow descriptions IE (79H) from their
+ * value parts (either may be empty, not both), in the payload container,
+ * with the PDU session ID IE and the Request type IE "modification request"
+ * (§9.11.3.47). Returns the encoded length, or -1 on error.
+ */
+int ue_nas_encode_pdu_session_mod_request(uint8_t *buf, size_t buf_len,
+                                          uint8_t psi, uint8_t pti,
+                                          uint8_t cause,
+                                          const uint8_t *rules,
+                                          size_t rules_len,
+                                          const uint8_t *flows,
+                                          size_t flows_len);
+
+/*
  * Encode the SUCI (null scheme) of the IMSI into buf. The home network
  * identifier is the IMSI's MCC and its first mnc_length (2 or 3) MNC digits,
  * the MSIN the remaining digits (TS 23.003 2.2B, TS 24.501 9.11.3.4). The

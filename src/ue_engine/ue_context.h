@@ -90,15 +90,26 @@ struct ue_context {
      * leaves to send after its COMPLETE (§6.3.2.4: delete the faulty QoS
      * rules, flow descriptions, filters), per context: the repair lists of
      * the committed message and the session generation they were found in,
-     * so that one for a session that has ended is never sent. Nothing sends
-     * it here: the UE-requested modification procedure takes it from here.
-     * [0] host, [1] IMS; pending is false when there is none.
+     * so that one for a session that has ended is never sent. `pending` is
+     * a repair not handed over yet: the engine's tick hands it to the
+     * context's UE-requested modification procedure (ue_sm_request_modify)
+     * when that is idle, and builds the request's content (what T3581
+     * retransmits unchanged) into `content`, which outlives the procedure;
+     * once handed over it is the procedure's and `pending` is false, so a
+     * repair is never asked for twice and none is retried after the
+     * procedure ends (an answer, an abort or the fifth T3581 expiry).
+     * [0] host, [1] IMS.
      */
     struct {
         bool pending;
         uint32_t session_gen;
         struct ue_qos_result res;
+        struct ue_sm_mod_content content;
     } qos_repair[UE_QOS_CTX_COUNT];
+    /* A modification back-off of the network for the context's DNN and
+     * S-NSSAI (§6.4.2.4.3): no modification request leaves before it
+     * (0 = none, UINT64_MAX = deactivated). */
+    uint64_t mod_hold_until[UE_QOS_CTX_COUNT];
     /* The last PDU SESSION MODIFICATION COMMAND each context answered with an
      * assigned PTI (§7.3.1 a): a command with the same PSI and PTI again is
      * a network retransmission and is answered the same way. kind 0 = none,

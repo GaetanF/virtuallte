@@ -84,6 +84,8 @@
 #define NAS_MSG_PDU_SESSION_EST_REQUEST       0xC1
 #define NAS_MSG_PDU_SESSION_EST_ACCEPT        0xC2
 #define NAS_MSG_PDU_SESSION_EST_REJECT        0xC3
+#define NAS_MSG_PDU_SESSION_MOD_REQUEST       0xC9
+#define NAS_MSG_PDU_SESSION_MOD_REJECT        0xCA
 #define NAS_MSG_PDU_SESSION_MOD_COMMAND       0xCB
 #define NAS_MSG_PDU_SESSION_MOD_COMPLETE      0xCC
 #define NAS_MSG_PDU_SESSION_MOD_COMMAND_REJECT 0xCD
@@ -115,6 +117,9 @@ enum ue_nas_event_type {
     UE_NAS_EVENT_PDU_SESSION_EST_ACCEPT,
     UE_NAS_EVENT_PDU_SESSION_EST_REJECT,
     UE_NAS_EVENT_PDU_SESSION_RELEASE_CMD,
+    /* PDU SESSION MODIFICATION REJECT (0xCA, §8.3.8): psi, pti, sm_cause,
+     * has_sm_backoff / sm_backoff_ms. */
+    UE_NAS_EVENT_PDU_SESSION_MOD_REJECT,
     /* PDU SESSION MODIFICATION COMMAND (0xCB, §8.3.9): the QoS items below,
      * raw, and has_sm_cause / sm_cause, has_session_ambr, has_dns,
      * has_pcscf. */

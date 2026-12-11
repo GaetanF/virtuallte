@@ -12,6 +12,10 @@
  * §10.3): the request is retransmitted on each of the first four expiries,
  * and the fifth ends the procedure (§6.4.3.5 a). */
 #define UE_SM_T3582_MS        16000u
+/* T3581: PDU session modification retransmission timer (TS 24.501 §6.4.2.2,
+ * §10.3): the request is retransmitted on each of the first four expiries
+ * and the fifth aborts the procedure (§6.4.2.5 a, 24501.txt:14068). */
+#define UE_SM_T3581_MS        16000u
 
 /* PTI values (0 and 255 are reserved): the host's context takes 1..127 and
  * the IMS one 128..254, so the two never run a procedure under the same
@@ -45,6 +49,22 @@ static void sm_enter_inactive(struct ue_sm_ctx *sm,
                               bool clear_disconnect);
 static void sm_retry_establish_procedure(struct ue_sm_ctx *sm, bool blocked);
 static void sm_start_release_procedure(struct ue_sm_ctx *sm);
+
+/* The modification, requested or running, is gone: its timer, its counter
+ * and its message are, and so is the PTI it held. */
+static void sm_mod_clear(struct ue_sm_ctx *sm)
+{
+    if (sm->procedure == UE_SM_PROC_MODIFY_PDU) {
+        sm->procedure = UE_SM_PROC_IDLE;
+        sm->proc_step = UE_SM_STEP_NONE;
+        sm->next_step_deadline_ms = 0;
+        sm->request_unsent = false;
+        sm->pti = 0;
+    }
+    sm->mod_requested = false;
+    sm->mod_retx_count = 0;
+    sm->mod_content = NULL;
+}
 
 static enum ue_reject_class sm_reject_class_from_cause(enum ue_sm_pdu_reject_cause cause)
 {
@@ -228,6 +248,9 @@ static void sm_enter_inactive(struct ue_sm_ctx *sm,
     /* The PTI goes with the procedure (§6.4.1.6 a: "release the allocated
      * PTI"). */
     sm->pti = 0;
+    sm->mod_requested = false;
+    sm->mod_retx_count = 0;
+    sm->mod_content = NULL;
 }
 
 static void sm_start_establish_procedure(struct ue_sm_ctx *sm)
@@ -275,6 +298,10 @@ static void sm_start_release_procedure(struct ue_sm_ctx *sm)
     struct ue_sm_pdu_session_rel_request req;
     struct ue_sm_pdu_session_rel_result res;
 
+    /* A modification of the session, asked for or running, is given up for
+     * the release (§6.4.2.5 c is the network's side of the same collision):
+     * its T3581 stops and its PTI goes before the release takes its own. */
+    sm_mod_clear(sm);
     /* Allocate a fresh PTI for the UE-initiated release procedure. */
     sm_alloc_pti(sm);
 
@@ -294,6 +321,60 @@ static void sm_start_release_procedure(struct ue_sm_ctx *sm)
 
     res = sm_submit_release_request(&req);
     sm_handle_release_submit_result(sm, &res);
+}
+
+/* The modification request is submitted; one that cannot be built ends
+ * the procedure (nothing could be retransmitted either), one that is held
+ * for want of a NAS security context waits for one, T3581 starting at its
+ * send. */
+static void sm_submit_modify_request(struct ue_sm_ctx *sm)
+{
+    struct ue_sm_pdu_session_mod_request req;
+    struct ue_sm_pdu_session_mod_result res;
+
+    req.pdu_session_id = sm->psi;
+    req.pti = sm->pti;
+    req.content = sm->mod_content;
+    res = ue_network_sm_submit_modify(&req);
+    if (res.refused) {
+        sm_mod_clear(sm);
+        return;
+    }
+    sm->request_unsent = !res.submitted;
+}
+
+static void sm_start_modify_procedure(struct ue_sm_ctx *sm)
+{
+    sm->mod_requested = false;
+    sm_alloc_pti(sm);
+    sm->procedure = UE_SM_PROC_MODIFY_PDU;
+    sm->proc_step = UE_SM_STEP_WAIT_MODIFY_RESPONSE;
+    sm->next_step_deadline_ms = 0;   /* armed by ue_sm_tick (T3581) */
+    sm->mod_retx_count = 0;
+    sm_submit_modify_request(sm);
+}
+
+bool ue_sm_request_modify(struct ue_sm_ctx *sm,
+                          const struct ue_sm_mod_content *content)
+{
+    if (!sm || !content || sm->state != UE_SM_ACTIVE ||
+        sm->procedure != UE_SM_PROC_IDLE || sm->mod_requested ||
+        sm->disconnect_requested)
+        return false;
+    sm->mod_content = content;
+    sm->mod_requested = true;
+    return true;
+}
+
+bool ue_sm_stop_modify(struct ue_sm_ctx *sm)
+{
+    bool was;
+
+    if (!sm)
+        return false;
+    was = sm->mod_requested || sm->procedure == UE_SM_PROC_MODIFY_PDU;
+    sm_mod_clear(sm);
+    return was;
 }
 
 void ue_sm_init(struct ue_sm_ctx *sm, const char *default_dnn)
@@ -411,6 +492,11 @@ static void sm_send_unsent_request(struct ue_sm_ctx *sm, uint64_t now_ms)
         sm->request_unsent = !res.submitted;
         if (res.submitted)
             sm->next_step_deadline_ms = now_ms + UE_SM_T3582_MS;
+    } else if (sm->state == UE_SM_ACTIVE &&
+               sm->proc_step == UE_SM_STEP_WAIT_MODIFY_RESPONSE) {
+        sm_submit_modify_request(sm);
+        if (sm->procedure == UE_SM_PROC_MODIFY_PDU && !sm->request_unsent)
+            sm->next_step_deadline_ms = now_ms + UE_SM_T3581_MS;
     } else {
         sm->request_unsent = false;
     }
@@ -462,6 +548,13 @@ unsigned ue_sm_tick(struct ue_sm_ctx *sm, uint64_t now_ms, bool mm_registered,
         sm_start_establish_procedure(sm);
     }
 
+    /* The UE-requested modification asked for starts once the N1
+     * connection can carry NAS signalling (§5.3.1.3 b, as for every 5GSM
+     * request); a disconnect, handled above, has given it up. */
+    if (sm->mod_requested && sm->state == UE_SM_ACTIVE &&
+        sm->procedure == UE_SM_PROC_IDLE && !n1_held)
+        sm_start_modify_procedure(sm);
+
     /* A request held for want of a NAS security context leaves on the first
      * tick with one active. */
     if (sm->request_unsent && nas_secured && !n1_held)
@@ -499,6 +592,40 @@ unsigned ue_sm_tick(struct ue_sm_ctx *sm, uint64_t now_ms, bool mm_registered,
                 sm_enter_inactive(sm, UE_SM_CAUSE_ESTABLISH_REJECTED, true, true);
                 sm->est_retx_count = 0;
                 result |= UE_SM_RES_EST_ABORTED;
+            }
+        }
+    }
+
+    /*
+     * T3581 (§6.4.2.5 a, 24501.txt:14068): on each of the first four
+     * expiries the PDU SESSION MODIFICATION REQUEST is retransmitted, the
+     * same message with the same PTI, and T3581 restarts; on the fifth the
+     * UE aborts the procedure and releases the PTI. The session is left as
+     * it is and 5GMM is told nothing: only the fifth expiry of T3582 and the
+     * routing failure of a release escalate (UE_SM_RES_MOD_ABORTED asks
+     * nothing of the engine but its log). Like T3580 and T3582 the timer
+     * runs from the send, a request held for want of a NAS security context
+     * runs none, and a retransmission whose expiry falls while the N1
+     * connection cannot carry NAS signalling waits for it (one expiry,
+     * counted once); the fifth expiry sends nothing and goes on time.
+     */
+    if (sm->state == UE_SM_ACTIVE && sm->procedure == UE_SM_PROC_MODIFY_PDU &&
+        sm->proc_step == UE_SM_STEP_WAIT_MODIFY_RESPONSE) {
+        if (sm->next_step_deadline_ms == 0) {
+            if (!sm->request_unsent)
+                sm->next_step_deadline_ms = now_ms + UE_SM_T3581_MS;
+        } else if (now_ms >= sm->next_step_deadline_ms) {
+            if (sm->mod_retx_count >= UE_SM_T3581_MAX_RETX) {
+                sm_mod_clear(sm);
+                result |= UE_SM_RES_MOD_ABORTED;
+            } else if (!n1_held) {
+                sm->mod_retx_count++;
+                sm->request_unsent = true;
+                sm->next_step_deadline_ms = 0;
+                sm_submit_modify_request(sm);
+                if (sm->procedure == UE_SM_PROC_MODIFY_PDU &&
+                    !sm->request_unsent)
+                    sm->next_step_deadline_ms = now_ms + UE_SM_T3581_MS;
             }
         }
     }
@@ -625,6 +752,13 @@ unsigned ue_sm_abort_procedure(struct ue_sm_ctx *sm)
         sm->est_retx_count = 0;
         sm->retry_count = 0;
         return UE_SM_RES_EST_ABORTED;
+    }
+    if (sm->state == UE_SM_ACTIVE && (sm->procedure == UE_SM_PROC_MODIFY_PDU ||
+                                      sm->mod_requested)) {
+        /* The modification is given up: T3581 stops and the PTI is
+         * released; the session is as it was. */
+        sm_mod_clear(sm);
+        return UE_SM_RES_NONE;
     }
     if (sm->state == UE_SM_RELEASING) {
         /* The release is given up: T3582 stops and the PTI is released; the

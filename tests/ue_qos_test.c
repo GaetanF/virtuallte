@@ -2457,6 +2457,75 @@ static void test_63224_a5_rule_moved_onto_a_new_rules_precedence(void)
 /* `ue_qos_test <name>` runs the one test of that name */
 static const char *want;
 static int ran;
+/*
+ * A repair that waits is added to by the next one (ue_qos_repair_merge): the
+ * union of each list, the first cause kept; one that does not fit changes
+ * nothing, so that the caller can answer the command that brought it with
+ * #26 instead of dropping entries.
+ */
+static void test_repair_merge(void)
+{
+    struct ue_qos_result a, b, before;
+
+    memset(&a, 0, sizeof(a));
+    memset(&b, 0, sizeof(b));
+    a.cause = 83;
+    a.item = UE_QOS_ERR_A(5);
+    a.repair_qri[0] = 2;
+    a.repair_qri[1] = 3;
+    a.n_repair_qri = 2;
+    a.repair_qfi[0] = 5;
+    a.n_repair_qfi = 1;
+    b.cause = 84;
+    b.item = UE_QOS_ERR_B(7);
+    b.repair_qri[0] = 3;               /* twice: kept once */
+    b.repair_qri[1] = 4;
+    b.n_repair_qri = 2;
+    b.repair_qfi[0] = 6;
+    b.n_repair_qfi = 1;
+    b.repair_pf_qri[0] = 1;
+    b.n_repair_pf_qri = 1;
+    assert(ue_qos_repair_merge(&a, &b));
+    assert(a.cause == 83 && a.item == UE_QOS_ERR_A(5));
+    assert(a.n_repair_qri == 3 && a.repair_qri[2] == 4);
+    assert(a.n_repair_qfi == 2 && a.repair_qfi[1] == 6);
+    assert(a.n_repair_pf_qri == 1 && a.repair_pf_qri[0] == 1);
+
+    /* 16 rules held, one more asked: it does not fit, nothing changes */
+    memset(&a, 0, sizeof(a));
+    a.cause = 83;
+    for (unsigned i = 0; i < 16; i++)
+        a.repair_qri[i] = (uint8_t)(10 + i);
+    a.n_repair_qri = 16;
+    before = a;
+    memset(&b, 0, sizeof(b));
+    b.repair_qri[0] = 99;
+    b.n_repair_qri = 1;
+    assert(!ue_qos_repair_merge(&a, &b));
+    assert(memcmp(&a, &before, sizeof(a)) == 0);
+    /* the same rule again fits */
+    b.repair_qri[0] = 12;
+    assert(ue_qos_repair_merge(&a, &b) && a.n_repair_qri == 16);
+    /* 8 flows held, a ninth does not fit */
+    memset(&a, 0, sizeof(a));
+    for (unsigned i = 0; i < 8; i++)
+        a.repair_qfi[i] = (uint8_t)(1 + i);
+    a.n_repair_qfi = 8;
+    memset(&b, 0, sizeof(b));
+    b.repair_qfi[0] = 20;
+    b.n_repair_qfi = 1;
+    assert(!ue_qos_repair_merge(&a, &b) && a.n_repair_qfi == 8);
+    /* an empty one has no cause: the one merged in gives it */
+    memset(&a, 0, sizeof(a));
+    memset(&b, 0, sizeof(b));
+    b.cause = 84;
+    b.item = UE_QOS_ERR_B(1);
+    b.repair_qri[0] = 7;
+    b.n_repair_qri = 1;
+    assert(ue_qos_repair_merge(&a, &b) && a.cause == 84 &&
+           a.item == UE_QOS_ERR_B(1) && a.n_repair_qri == 1);
+}
+
 #define RUN(t) do { if (!want || !strcmp(want, #t)) { ran = 1; t(); \
                     if (want) printf("  %s ok\n", #t); } } while (0)
 
@@ -2543,6 +2612,7 @@ int main(int argc, char **argv)
     RUN(test_63224_later_terminal_error_wins_over_a_release);
     RUN(test_63224_a5_two_new_rules_one_precedence);
     RUN(test_63224_a5_rule_moved_onto_a_new_rules_precedence);
+    RUN(test_repair_merge);
     if (want && !ran) {
         printf("ue_qos_test: no test named %s\n", want);
         return 2;

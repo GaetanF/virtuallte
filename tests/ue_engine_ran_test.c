@@ -18260,6 +18260,93 @@ static bool model_empty(const struct ue_qos_model *m)
     return memcmp(m, &zero, sizeof(zero)) == 0;
 }
 
+/* ---- the repairs after the COMPLETE: release or modification request ---- */
+
+#define SM_MT_MOD_REQUEST 0xC9     /* PDU SESSION MODIFICATION REQUEST (UE) */
+
+struct ul_msg { uint8_t type, psi, pti; int len; uint8_t plain[160]; };
+
+/* The uplink NAS messages after `before`, in order (the rig's history), read
+ * plain. */
+static int ul_msgs_after(struct engine_rig *r, struct rig_sec *s, int before,
+                         struct ul_msg *m, int max)
+{
+    int n = 0;
+
+    for (int i = before; i < r->ul_nas && i < UL_NAS_HIST && n < max; i++) {
+        m[n].len = rig_unprotect_ul_pdu(s, r->ul_nas_hist[i],
+                                        r->ul_nas_hist_len[i], m[n].plain,
+                                        sizeof(m[n].plain));
+        m[n].type = m[n].len > 0 ?
+            ul_sm_type(m[n].plain, m[n].len, &m[n].psi, &m[n].pti) : 0;
+        n++;
+    }
+    return n;
+}
+
+/* Wait (virtual time, bounded) for `n` more uplink messages after `before`,
+ * and read them. */
+static int ul_wait_read(struct engine_rig *r, struct rig_sec *s, int before,
+                        int n, struct ul_msg *m)
+{
+    r->ul_target = before + n;
+    assert(rig_run_until(r, 3000, 50, rig_ul_target_reached));
+    assert(r->ul_nas == before + n);
+    return ul_msgs_after(r, s, before, m, n);
+}
+
+/*
+ * A PDU SESSION MODIFICATION REQUEST (table 8.3.7.1.1) in the uplink, its
+ * IEs in table order: the 5GSM cause (59H), the Requested QoS rules (7AH)
+ * and Requested QoS flow descriptions (79H) as given, then the UL NAS
+ * TRANSPORT's PDU session ID (12H) and Request type "modification request"
+ * (85H, §9.11.3.47), and the payload container length that matches.
+ */
+static void assert_mod_request(const struct ul_msg *m, uint8_t psi,
+                               uint8_t cause, const uint8_t *rules, size_t rl,
+                               const uint8_t *flows, size_t fl)
+{
+    size_t p = 12;
+
+    assert(m->type == SM_MT_MOD_REQUEST && m->psi == psi && m->pti != 0);
+    assert(m->plain[10] == 0x59 && m->plain[11] == cause);
+    if (rl) {
+        assert(m->plain[p] == 0x7A && m->plain[p + 1] == (rl >> 8) &&
+               m->plain[p + 2] == (uint8_t)rl &&
+               memcmp(m->plain + p + 3, rules, rl) == 0);
+        p += 3 + rl;
+    }
+    if (fl) {
+        assert(m->plain[p] == 0x79 && m->plain[p + 1] == (fl >> 8) &&
+               m->plain[p + 2] == (uint8_t)fl &&
+               memcmp(m->plain + p + 3, flows, fl) == 0);
+        p += 3 + fl;
+    }
+    assert(m->plain[p] == 0x12 && m->plain[p + 1] == psi &&
+           m->plain[p + 2] == 0x85 && (size_t)m->len == p + 3);
+    assert(m->plain[4] == 0 && m->plain[5] == p - 6);
+}
+
+/* A rule create (one filter, protocol 17), and a rule's filter 1 deleted. */
+static void mk_create_rule(uint8_t *o, uint8_t qri, uint8_t prec, uint8_t qfi)
+{
+    static const uint8_t t[] = { 0x00, 0x07, 0x21, 0x31, 0x02, 0x30, 0x11 };
+
+    o[0] = qri;
+    memcpy(o + 1, t, sizeof(t));
+    o[8] = prec;
+    o[9] = qfi;
+}
+
+static void mk_delpf_rule(uint8_t *o, uint8_t qri)
+{
+    static const uint8_t t[] = { 0x00, 0x02, 0xA1, 0x01 };
+
+    o[0] = qri;
+    memcpy(o + 1, t, sizeof(t));
+}
+
+
 /*
  * The Accept's QoS items feed the session's model (§6.4.1.3: the UE stores
  * the authorized QoS rules and flow descriptions): the rig's accept carries
@@ -18438,8 +18525,9 @@ static void test_establishment_accept_overrunning_rules_ie_releases_96(void)
  * §6.4.1.3 a) 4 (24501.txt:12868-12882): "the rule operation is an operation
  * other than create" for a rule that is not the default QoS rule is answered
  * by a modification request deleting that rule, not by a release. The
- * session stays up with the default rule alone, the repair is stored for
- * the request, and the back-off is reset like for any kept session.
+ * session stays up with the default rule alone, the request leaves under
+ * T3581 once the session is up, and the back-off is reset like for any kept
+ * session.
  */
 static void accept_bad_nondefault_rule_is_repaired(const uint8_t *bad,
                                                    size_t bl, uint8_t qri,
@@ -18448,6 +18536,8 @@ static void accept_bad_nondefault_rule_is_repaired(const uint8_t *bad,
     static struct engine_rig r;
     struct rig_sec s;
     uint8_t acc[96], rules[32], psi, pti;
+    uint8_t del[4] = { qri, 0x00, 0x01, 0x40 };
+    struct ul_msg m[1];
     int before, an;
 
     rig_init(&r, "208010123456789");
@@ -18459,15 +18549,13 @@ static void accept_bad_nondefault_rule_is_repaired(const uint8_t *bad,
     r.e.ctx.bo_impl_host.step = 3;
     before = r.ul_nas;
     send_sm_settle(&r, &s, psi, acc, (size_t)an);
-    assert(rig_pump(&r, 2000, sm_active));
-    (void)rig_settle(&r);
-    assert(r.ul_nas == before);
+    assert(ul_wait_read(&r, &s, before, 1, m) == 1);
     assert(r.e.ctx.sm.state == UE_SM_ACTIVE && r.e.ctx.sm.rel_req_cause == 0);
     assert(r.e.ctx.qos[0].n_rules == 1 && r.e.ctx.qos[0].rules[0].dqr);
-    assert(r.e.ctx.qos_repair[0].pending &&
-           r.e.ctx.qos_repair[0].res.n_repair_qri == 1 &&
-           r.e.ctx.qos_repair[0].res.repair_qri[0] == qri &&
-           r.e.ctx.qos_repair[0].res.cause == cause);
+    /* the request deletes the rule, with the repair's cause, and is on T3581 */
+    assert_mod_request(&m[0], psi, cause, del, sizeof(del), NULL, 0);
+    assert(r.e.ctx.sm.pti == m[0].pti && r.e.ctx.sm.procedure ==
+           UE_SM_PROC_MODIFY_PDU && !r.e.ctx.qos_repair[0].pending);
     assert(r.e.ctx.bo_impl_host.step == 0);
 
     (void)ue_engine_set_radio(&r.e, false);
@@ -18504,6 +18592,9 @@ static void test_establishment_accept_b5_repair_deletes_flow_and_its_rules(void)
     static const uint8_t gbr_no_rates[] = { 0x02, 0x20, 0x41, 0x01, 0x01, 0x03 };
     uint8_t acc[128], rules[32], psi, pti;
     static uint8_t classes[256];
+    static const uint8_t del_rule[] = { 0x02, 0x00, 0x01, 0x40 };
+    static const uint8_t del_flow[] = { 0x02, 0x40, 0x00 };
+    struct ul_msg m[1];
     int before, an;
 
     /* the module's 5QI table is a placeholder: 5QI 3 is made GBR here */
@@ -18523,22 +18614,13 @@ static void test_establishment_accept_b5_repair_deletes_flow_and_its_rules(void)
     an += (int)sizeof(gbr_no_rates);
     before = r.ul_nas;
     send_sm_settle(&r, &s, psi, acc, (size_t)an);
-    assert(rig_pump(&r, 2000, sm_active));
-    (void)rig_settle(&r);
-    assert(r.ul_nas == before);
-    printf("  b) 5 repair: %u rule(s) %u flow(s) to delete, model %u rules "
-           "%u flows\n", (unsigned)r.e.ctx.qos_repair[0].res.n_repair_qri,
-           (unsigned)r.e.ctx.qos_repair[0].res.n_repair_qfi,
-           (unsigned)r.e.ctx.qos[0].n_rules,
-           (unsigned)r.e.ctx.qos[0].n_flows);
+    assert(ul_wait_read(&r, &s, before, 1, m) == 1);
     assert(r.e.ctx.qos[0].n_rules == 1 && r.e.ctx.qos[0].rules[0].dqr &&
            r.e.ctx.qos[0].n_flows == 0);
-    assert(r.e.ctx.qos_repair[0].pending &&
-           r.e.ctx.qos_repair[0].res.cause == 84 &&
-           r.e.ctx.qos_repair[0].res.n_repair_qfi == 1 &&
-           r.e.ctx.qos_repair[0].res.repair_qfi[0] == 2 &&
-           r.e.ctx.qos_repair[0].res.n_repair_qri == 1 &&
-           r.e.ctx.qos_repair[0].res.repair_qri[0] == 2);
+    /* one request, #84: rule 2 deleted, flow description QFI 2 deleted */
+    assert_mod_request(&m[0], psi, 84, del_rule, sizeof(del_rule), del_flow,
+                       sizeof(del_flow));
+    assert(!r.e.ctx.qos_repair[0].pending && r.e.ctx.sm.pti == m[0].pti);
 
     ue_qos_test_set_5qi_table(NULL);
     (void)ue_engine_set_radio(&r.e, false);
@@ -18700,17 +18782,15 @@ static void accept_gbr_rule_without_description(bool dflt)
         assert(r.e.ctx.sm.state == UE_SM_RELEASING);
         assert(!r.e.ctx.qos_repair[0].pending);
     } else {
-        assert(rig_pump(&r, 2000, sm_active));
-        (void)rig_settle(&r);
+        static const uint8_t del2[] = { 0x02, 0x00, 0x01, 0x40 };
+        struct ul_msg m[1];
+
+        assert(ul_wait_read(&r, &s, before, 1, m) == 1);
         assert(r.e.ctx.sm.state == UE_SM_ACTIVE);
         assert(r.e.ctx.qos[0].n_rules == 1 && r.e.ctx.qos[0].rules[0].dqr &&
                r.e.ctx.qos[0].n_flows == 0);
-        assert(r.e.ctx.qos_repair[0].pending &&
-               r.e.ctx.qos_repair[0].res.cause == 84 &&
-               r.e.ctx.qos_repair[0].res.item == UE_QOS_ERR_B(7) &&
-               r.e.ctx.qos_repair[0].res.n_repair_qri == 1 &&
-               r.e.ctx.qos_repair[0].res.repair_qri[0] == 2 &&
-               r.e.ctx.qos_repair[0].res.n_repair_qfi == 0);
+        /* the rule is deleted with #84; the flow was never in the model */
+        assert_mod_request(&m[0], psi, 84, del2, sizeof(del2), NULL, 0);
     }
     ue_qos_test_set_5qi_table(NULL);
     (void)ue_engine_set_radio(&r.e, false);
@@ -19300,16 +19380,15 @@ static void test_mod_command_complete_then_release(void)
  * old rule is deleted, and "after sending the PDU SESSION MODIFICATION
  * COMPLETE ... the UE shall send a PDU SESSION MODIFICATION REQUEST message
  * with 5GSM cause #83 to delete the QoS rule". The COMPLETE goes and the
- * copy is committed; the request is left in the context's repair record
- * (with the session's generation), not sent here, and it goes with the
- * session when it ends.
+ * copy is committed, then the request leaves under T3581.
  */
-static void test_mod_command_repair_is_recorded_not_sent(void)
+static void test_mod_command_repair_is_sent_after_the_complete(void)
 {
     static struct engine_rig r;
     struct rig_sec s;
-    struct mod_ul u;
+    struct ul_msg m[2];
     uint8_t psi;
+    static const uint8_t del2[] = { 0x02, 0x00, 0x01, 0x40 };
     int before;
 
     rig_init(&r, "208010123456789");
@@ -19324,26 +19403,683 @@ static void test_mod_command_repair_is_recorded_not_sent(void)
     before = r.ul_nas;
     send_mod_command(&r, &s, psi, 0, qv_create3_p20, sizeof(qv_create3_p20),
                      NULL, 0, false);
-    u = next_sm_ul(&r, &s, before);
-    assert(u.type == SM_MT_MOD_COMPLETE);
+    assert(ul_wait_read(&r, &s, before, 2, m) == 2);
+    assert(m[0].type == SM_MT_MOD_COMPLETE);
     assert(r.e.ctx.qos[0].n_rules == 2 && r.e.ctx.qos[0].rules[1].qri == 3);
-    assert(r.e.ctx.qos_repair[0].pending &&
-           r.e.ctx.qos_repair[0].res.cause == 83 &&
-           r.e.ctx.qos_repair[0].res.n_repair_qri == 1 &&
-           r.e.ctx.qos_repair[0].res.repair_qri[0] == 2 &&
-           r.e.ctx.qos_repair[0].session_gen ==
-               ue_engine_snapshot(&r.e)->host_session_gen);
-    assert(!r.e.ctx.qos_repair[1].pending);
-    (void)rig_settle(&r);
-    assert(r.ul_nas == before + 1);          /* no modification request yet */
+    /* the request follows the COMPLETE: rule 2 deleted, #83, under T3581 */
+    assert_mod_request(&m[1], psi, 83, del2, sizeof(del2), NULL, 0);
+    assert(!r.e.ctx.qos_repair[0].pending && !r.e.ctx.qos_repair[1].pending);
+    assert(r.e.ctx.sm.pti == m[1].pti &&
+           r.e.ctx.sm.procedure == UE_SM_PROC_MODIFY_PDU);
 
+    /* the session ending takes the modification with it */
     send_release_command_36(&r, &s, psi);
     assert(!r.e.ctx.qos_repair[0].pending && model_empty(&r.e.ctx.qos[0]));
+    assert(r.e.ctx.sm.pti == 0 && !r.e.ctx.sm.mod_requested);
 
     (void)ue_engine_set_radio(&r.e, false);
     rig_deinit(&r);
-    printf("  the repair after a COMPLETE is recorded for the request ok\n");
+    printf("  the repair after a COMPLETE leaves as a modification request "
+           "ok\n");
 }
+/* The session's rule 2 then made faulty by a Command that deletes its only
+ * filter (§6.3.2.4 a) 6: for a rule that is not the default one the UE
+ * completes the modification and asks for the rule's deletion with #83).
+ * The two Commands' answers and the request are read. */
+static struct ul_msg repair_by_command(struct engine_rig *r, struct rig_sec *s,
+                                       uint8_t psi, uint8_t qri)
+{
+    uint8_t rule[10], del[5];
+    struct ul_msg m[3];
+    int before = r->ul_nas;
+
+    mk_create_rule(rule, qri, (uint8_t)(10 + qri), qri);
+    send_mod_command(r, s, psi, 0, rule, sizeof(rule), NULL, 0, false);
+    assert(ul_wait_read(r, s, before, 1, m) == 1);
+    assert(m[0].type == SM_MT_MOD_COMPLETE);
+    before = r->ul_nas;
+    mk_delpf_rule(del, qri);
+    send_mod_command(r, s, psi, 0, del, sizeof(del), NULL, 0, false);
+    assert(ul_wait_read(r, s, before, 2, m) == 2);
+    assert(m[0].type == SM_MT_MOD_COMPLETE && m[0].psi == psi);
+    {
+        uint8_t dr[4] = { qri, 0x00, 0x01, 0x40 };
+
+        assert_mod_request(&m[1], psi, 83, dr, sizeof(dr), NULL, 0);
+    }
+    return m[1];
+}
+
+/*
+ * T3581 (§6.4.2.5 a, 24501.txt:14068) from the first send: the request
+ * again at each of the first four expiries, 16 s apart, the same message
+ * with the same PTI (§6.4.2.5 a: the retransmission is of the PDU SESSION
+ * MODIFICATION REQUEST as first sent), and at the fifth the UE aborts: the PTI is
+ * released, nothing is sent, the session is ACTIVE as it was, 5GMM is
+ * asked nothing (no registration or service request, no update) and the
+ * repair is not sent again however long the UE waits.
+ */
+static void check_t3581_chain(struct engine_rig *r, struct rig_sec *s,
+                              struct ue_sm_ctx *sm, const struct ul_msg *first)
+{
+    struct ul_msg m[2];
+    uint64_t left;
+    int before;
+
+    for (unsigned k = 1; k <= 4; k++) {
+        assert(sm->pti == first->pti && sm->next_step_deadline_ms != 0);
+        left = sm->next_step_deadline_ms - rig_now(r);
+        (void)rig_run_until(r, left - 1000, 100, NULL);
+        (void)rig_settle(r);
+        before = r->ul_nas;
+        assert(sm->pti == first->pti);
+        assert(ul_wait_read(r, s, before, 1, m) == 1);
+        assert(m[0].type == SM_MT_MOD_REQUEST && m[0].pti == first->pti &&
+               m[0].len == first->len &&
+               memcmp(m[0].plain, first->plain, (size_t)first->len) == 0);
+        printf("  T3581 retransmission %u of the modification request\n", k);
+    }
+    /* the fifth expiry: aborted, nothing sent */
+    assert(sm->pti == first->pti);
+    left = sm->next_step_deadline_ms - rig_now(r);
+    (void)rig_run_until(r, left - 1000, 100, NULL);
+    (void)rig_settle(r);
+    before = r->ul_nas;
+    (void)rig_run_until(r, 1500, 100, NULL);
+    (void)rig_settle(r);
+    assert(r->ul_nas == before);
+    assert(sm->pti == 0 && sm->state == UE_SM_ACTIVE);
+    assert(r->e.ctx.mm.state == UE_MM_REGISTERED_HOME);
+    assert(r->e.ctx.mm.procedure == UE_MM_PROC_IDLE);
+    (void)rig_run_until(r, 120000, 500, NULL);
+    (void)rig_settle(r);
+    assert(r->ul_nas == before && sm->pti == 0 && sm->state == UE_SM_ACTIVE);
+}
+
+/*
+ * The repair of a non-default rule that a Command made faulty is asked for
+ * with a PDU SESSION MODIFICATION REQUEST after the COMPLETE, with the
+ * cause of the outcome (#83), under T3581: the request is retransmitted at
+ * each expiry and abandoned at the fifth, the UE asking nothing of 5GMM and
+ * keeping the session; the repair is not sent again.
+ */
+static void test_repair_modify_request_with_t3581(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    struct ul_msg first;
+    uint32_t gen0;
+    uint8_t psi;
+
+    rig_init(&r, "208010123456789");
+    psi = rig_host_session_up(&r, &s);
+    r.e.ctx.data_wanted = false;
+    gen0 = ue_engine_snapshot(&r.e)->host_session_gen;
+    first = repair_by_command(&r, &s, psi, 2);
+    assert(first.pti >= 1 && first.pti <= 127);          /* the host's range */
+    assert(r.e.ctx.sm.pti == first.pti &&
+           r.e.ctx.sm.next_step_deadline_ms != 0);
+    assert(!r.e.ctx.qos_repair[0].pending);               /* the request's now */
+    check_t3581_chain(&r, &s, &r.e.ctx.sm, &first);
+    assert(ue_engine_snapshot(&r.e)->host_session_gen == gen0);
+    assert(r.e.ctx.up.has_session);
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  a repair is a modification request under T3581: five sends, "
+           "then abort, 5GMM untouched ok\n");
+}
+
+/*
+ * The release the text asks for when the error is the default rule's is the
+ * UE-requested release with the cause of the outcome, for the host session
+ * and for the IMS one on its own PSI: deleting the default QoS rule is
+ * §6.3.2.4 a) 4, #83, no COMPLETE.
+ */
+static void repair_release_on_default_rule_error(bool ims)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    struct ul_msg m[2];
+    uint8_t psi, host, pti, plain[256];
+    int before, n, an;
+
+    rig_init(&r, "208010123456789");
+    host = rig_host_session_up(&r, &s);
+    r.e.ctx.data_wanted = false;
+    psi = host;
+    if (ims) {
+        uint8_t acc[64];
+
+        before = r.ul_nas;
+        assert(ue_engine_request_ims_pdu(&r.e) == 0);
+        (void)rig_settle(&r);
+        assert(rig_wait_ul(&r, before, 3000));
+        n = rig_unprotect_ul(&r, &s, plain, sizeof(plain));
+        assert(n > 0 && ul_sm_type(plain, n, &psi, &pti) == SM_MT_EST_REQUEST);
+        an = build_pdu_accept(acc, sizeof(acc), psi, pti);
+        send_sm_settle(&r, &s, psi, acc, (size_t)an);
+        assert(r.e.ctx.sm_ims.state == UE_SM_ACTIVE && psi != host);
+    }
+    before = r.ul_nas;
+    send_mod_command(&r, &s, psi, 0, qv_delete_default,
+                     sizeof(qv_delete_default), NULL, 0, false);
+    assert(ul_wait_read(&r, &s, before, 1, m) == 1);
+    assert(m[0].type == SM_MT_REL_REQUEST && m[0].psi == psi);
+    assert(m[0].plain[10] == 0x59 && m[0].plain[11] == 83);
+    assert((ims ? r.e.ctx.sm_ims : r.e.ctx.sm).state == UE_SM_RELEASING);
+    /* the other session is not touched */
+    assert((ims ? r.e.ctx.sm : r.e.ctx.sm_ims).state ==
+           (ims ? UE_SM_ACTIVE : UE_SM_INACTIVE));
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+}
+
+static void test_repair_release_on_default_rule_error(void)
+{
+    repair_release_on_default_rule_error(false);
+    repair_release_on_default_rule_error(true);
+    printf("  an error on the default rule is the release request with the "
+           "outcome's cause, host and IMS ok\n");
+}
+
+/*
+ * An Establishment Accept whose bad non-default rule is repaired: the
+ * session is up, and the modification request that deletes the rule leaves
+ * with the cause of the repair, for the host's session (a rule that is not a
+ * create: #83) and for the IMS one (a rule with no packet filter: #84), each
+ * on its own PSI and from its own PTI range, T3581 running on its own: the
+ * answer to one does not stop the other, and the IMS one is abandoned at its
+ * fifth expiry while the host's session is as it was.
+ */
+static void test_accept_repair_request_host_and_ims_independent(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    struct ul_msg h, hs[2], i;
+    static const uint8_t nopf[] = { 0x02, 0x00, 0x03, 0x20, 0x02, 0x02 };
+    uint8_t acc[96], rules[32], psi, pti, hpsi, plain[256], rej[16];
+    uint8_t dr5[4] = { 0x05, 0x00, 0x01, 0x40 }, dr2[4] = { 0x02, 0x00, 0x01, 0x40 };
+    int before, n, an, rn;
+
+    rig_init(&r, "208010123456789");
+    assert(rig_register(&r, &s));
+    /* host: the bad rule is QRI 5, an operation other than create (a) 4) */
+    host_est_request(&r, &s, &hpsi, &pti);
+    memcpy(rules, qv_dflt1, sizeof(qv_dflt1));
+    memcpy(rules + sizeof(qv_dflt1), qv_mod_absent, sizeof(qv_mod_absent));
+    an = accept_with_rules(acc, hpsi, pti, rules,
+                           sizeof(qv_dflt1) + sizeof(qv_mod_absent), -1);
+    before = r.ul_nas;
+    send_sm_settle(&r, &s, hpsi, acc, (size_t)an);
+    assert(ul_wait_read(&r, &s, before, 1, hs) == 1);
+    h = hs[0];
+    assert_mod_request(&h, hpsi, 83, dr5, sizeof(dr5), NULL, 0);
+    assert(h.pti >= 1 && h.pti <= 127 && r.e.ctx.sm.pti == h.pti);
+    assert(r.e.ctx.sm.state == UE_SM_ACTIVE);
+
+    /* IMS: the bad rule is QRI 2 with no packet filter (b) 1) */
+    before = r.ul_nas;
+    assert(ue_engine_request_ims_pdu(&r.e) == 0);
+    (void)rig_settle(&r);
+    assert(rig_wait_ul(&r, before, 3000));
+    n = rig_unprotect_ul(&r, &s, plain, sizeof(plain));
+    assert(n > 0 && ul_sm_type(plain, n, &psi, &pti) == SM_MT_EST_REQUEST);
+    assert(psi != hpsi);
+    memcpy(rules + sizeof(qv_dflt1), nopf, sizeof(nopf));
+    an = accept_with_rules(acc, psi, pti, rules,
+                           sizeof(qv_dflt1) + sizeof(nopf), -1);
+    before = r.ul_nas;
+    send_sm_settle(&r, &s, psi, acc, (size_t)an);
+    assert(ul_wait_read(&r, &s, before, 1, hs) == 1);
+    i = hs[0];
+    assert_mod_request(&i, psi, 84, dr2, sizeof(dr2), NULL, 0);
+    assert(i.pti >= 128 && i.pti <= 254 && r.e.ctx.sm_ims.pti == i.pti);
+    assert(r.e.ctx.sm_ims.state == UE_SM_ACTIVE && r.e.ctx.sm.pti == h.pti);
+
+    /* the network rejects the host's request: only its T3581 stops */
+    rn = nb_sm_mod_reject(rej, sizeof(rej), hpsi, h.pti, 83, -1);
+    assert(rn > 0);
+    send_sm_settle(&r, &s, hpsi, rej, (size_t)rn);
+    assert(r.e.ctx.sm.pti == 0 && r.e.ctx.sm.state == UE_SM_ACTIVE);
+    assert(r.e.ctx.sm_ims.pti == i.pti &&
+           r.e.ctx.sm_ims.next_step_deadline_ms != 0);
+    /* the IMS one runs its five sends and is abandoned; the host's session
+     * is untouched, nothing more of its own is sent */
+    check_t3581_chain(&r, &s, &r.e.ctx.sm_ims, &i);
+    assert(r.e.ctx.sm.state == UE_SM_ACTIVE && r.e.ctx.sm.pti == 0);
+    assert(r.e.ctx.up.has_session);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  host and IMS repair requests: own PSI, own PTI range, own "
+           "T3581 ok\n");
+}
+
+/*
+ * PDU SESSION MODIFICATION REJECT with #43 (§6.4.2.5 b, 24501.txt:14070):
+ * the session is released locally and T3581 stops; no 5GSM message and no
+ * 5GMM message follows. It is the network's end of the session, an
+ * involuntary loss with cause #43, never the user's release, and the host's
+ * wish for data is as it was.
+ */
+static void test_mod_reject43_local_release(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    struct ul_msg first;
+    uint8_t psi, rej[16];
+    uint32_t gen0;
+    int before, rn;
+
+    rig_init(&r, "208010123456789");
+    psi = rig_host_session_up(&r, &s);
+    r.e.ctx.data_wanted = false;
+    gen0 = ue_engine_snapshot(&r.e)->host_session_gen;
+    first = repair_by_command(&r, &s, psi, 2);
+    before = r.ul_nas;
+    rn = nb_sm_mod_reject(rej, sizeof(rej), psi, first.pti, 43, -1);
+    assert(rn > 0);
+    send_sm_settle(&r, &s, psi, rej, (size_t)rn);
+    assert(r.e.ctx.sm.state == UE_SM_INACTIVE && r.e.ctx.sm.pti == 0);
+    assert(!r.e.ctx.up.has_session);
+    assert(ue_engine_snapshot(&r.e)->host_session_gen == gen0 + 1);
+    assert(ue_engine_snapshot(&r.e)->host_release_reason == UE_DROP_NW_RELEASE);
+    assert(ue_engine_snapshot(&r.e)->host_release_cause == 43);
+    assert(ue_engine_snapshot(&r.e)->host_release_reason != UE_DROP_UE_RELEASE);
+    assert(!r.e.ctx.data_wanted);              /* the host's wish untouched */
+    assert(model_empty(&r.e.ctx.qos[0]) && !r.e.ctx.qos_repair[0].pending);
+    (void)rig_run_until(&r, 120000, 500, NULL);
+    (void)rig_settle(&r);
+    assert(r.ul_nas == before);                /* nothing sent, no retry */
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  a Modification Reject #43 releases the session locally, as an "
+           "involuntary loss ok\n");
+}
+
+/* A rule made faulty again on the session after a reject: a new repair. */
+static int second_repair_sent(struct engine_rig *r, struct rig_sec *s,
+                              uint8_t psi)
+{
+    uint8_t rule[10], del[5];
+    struct ul_msg m[3];
+    int before = r->ul_nas, n;
+
+    mk_create_rule(rule, 6, 40, 6);
+    send_mod_command(r, s, psi, 0, rule, sizeof(rule), NULL, 0, false);
+    (void)ul_wait_read(r, s, before, 1, m);
+    before = r->ul_nas;
+    mk_delpf_rule(del, 6);
+    send_mod_command(r, s, psi, 0, del, sizeof(del), NULL, 0, false);
+    (void)rig_run_until(r, 1500, 100, NULL);
+    (void)rig_settle(r);
+    n = ul_msgs_after(r, s, before, m, 3);
+    assert(n >= 1 && m[0].type == SM_MT_MOD_COMPLETE);
+    return n - 1;                 /* the modification requests that followed */
+}
+
+/*
+ * A Modification Reject with another cause (§6.4.2.4.1): T3581 stops, the PTI
+ * is released and the repair is over, never sent again; the session is kept.
+ * #83 (and #44, #45, #84, ...) ignore a Back-off timer value
+ * (§6.4.2.4.3, 24501.txt:14057-14060): a later repair is sent. #32 with a
+ * Back-off timer value starts the back-off of the modification procedure for
+ * the session's DNN and S-NSSAI: a later repair inside it is not sent (and
+ * not kept), and it never blocks the establishment of a session.
+ */
+static void mod_reject_case(uint8_t cause, int backoff, bool later_sent)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    struct ul_msg first;
+    uint8_t psi, rej[16];
+    int before, rn;
+
+    rig_init(&r, "208010123456789");
+    psi = rig_host_session_up(&r, &s);
+    r.e.ctx.data_wanted = false;
+    first = repair_by_command(&r, &s, psi, 2);
+    rn = nb_sm_mod_reject(rej, sizeof(rej), psi, first.pti, cause, backoff);
+    assert(rn > 0);
+    send_sm_settle(&r, &s, psi, rej, (size_t)rn);
+    assert(r.e.ctx.sm.pti == 0 && r.e.ctx.sm.state == UE_SM_ACTIVE);
+    assert(r.e.ctx.up.has_session);
+    /* not sent again, however long the UE waits */
+    before = r.ul_nas;
+    (void)rig_run_until(&r, later_sent ? 100000 : 10000, 500, NULL);
+    (void)rig_settle(&r);
+    assert(r.ul_nas == before);
+    assert(!r.e.ctx.qos_repair[0].pending);
+    /* a later error asks for its own repair, or is held by the back-off */
+    {
+        int got = second_repair_sent(&r, &s, psi);
+
+        if (got != (later_sent ? 1 : 0))
+            printf("cause %u backoff %d: later requests %d\n", cause, backoff, got);
+        assert(got == (later_sent ? 1 : 0));
+    }
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+}
+
+static void test_mod_reject_other_causes(void)
+{
+    mod_reject_case(83, 0x81, true);       /* #83, back-off 30 s ignored */
+    mod_reject_case(44, 0x81, true);
+    mod_reject_case(31, -1, true);         /* #31: option i not used */
+    mod_reject_case(32, 0x81, false);      /* #32 with back-off 30 s */
+    printf("  a Modification Reject stops T3581, drops the repair, keeps the "
+           "session; the back-off applies where the text says ok\n");
+}
+
+/*
+ * The Command that carries the PTI of the UE-requested modification is the
+ * network's answer to it (§6.4.2.3, §6.3.2.4): T3581 stops and the PTI is
+ * released; the Command is answered as any (COMPLETE, same PTI) and the
+ * request is not sent again.
+ */
+static void test_mod_command_with_our_pti_stops_t3581(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    struct ul_msg first, m[2];
+    uint8_t psi, rule[10];
+    int before;
+
+    rig_init(&r, "208010123456789");
+    psi = rig_host_session_up(&r, &s);
+    r.e.ctx.data_wanted = false;
+    first = repair_by_command(&r, &s, psi, 2);
+    before = r.ul_nas;
+    mk_create_rule(rule, 7, 50, 7);
+    send_mod_command(&r, &s, psi, first.pti, rule, sizeof(rule), NULL, 0, false);
+    assert(ul_wait_read(&r, &s, before, 1, m) == 1);
+    assert(m[0].type == SM_MT_MOD_COMPLETE && m[0].pti == first.pti);
+    assert(r.e.ctx.sm.pti == 0 && r.e.ctx.sm.state == UE_SM_ACTIVE);
+    before = r.ul_nas;
+    (void)rig_run_until(&r, 100000, 500, NULL);
+    (void)rig_settle(&r);
+    assert(r.ul_nas == before);
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  a Command with our PTI stops T3581 and is completed ok\n");
+}
+
+/*
+ * The request returned undelivered (§6.4.2.5 f, g, g2: service area
+ * restrictions, routing failure, unexpected cause): T3581 stops and the
+ * procedure is aborted, whatever the cause, with nothing sent after and the
+ * session kept. A return for another PTI is no answer to it.
+ */
+static void test_mod_request_not_forwarded_aborts(void)
+{
+    static const int causes[] = { 90, 28, 22 };
+
+    for (unsigned c = 0; c < 3; c++) {
+        static struct engine_rig r;
+        struct rig_sec s;
+        struct ul_msg first;
+        uint8_t psi, req[4], nas[64];
+        int before, n;
+
+        rig_init(&r, "208010123456789");
+        psi = rig_host_session_up(&r, &s);
+        r.e.ctx.data_wanted = false;
+        first = repair_by_command(&r, &s, psi, 2);
+        req[0] = 0x2e; req[1] = psi; req[3] = SM_MT_MOD_REQUEST;
+        req[2] = (uint8_t)(first.pti + 1);
+        n = nb_dl_nas_transport_sm(nas, sizeof(nas), psi, req, sizeof(req),
+                                   causes[c]);
+        assert(n > 0);
+        send_protected_settle(&r, &s, nas, (size_t)n);
+        assert(r.e.ctx.sm.pti == first.pti);             /* not its request */
+        req[2] = first.pti;
+        n = nb_dl_nas_transport_sm(nas, sizeof(nas), psi, req, sizeof(req),
+                                   causes[c]);
+        before = r.ul_nas;
+        send_protected_settle(&r, &s, nas, (size_t)n);
+        assert(r.e.ctx.sm.pti == 0 && r.e.ctx.sm.state == UE_SM_ACTIVE);
+        (void)rig_run_until(&r, 100000, 500, NULL);
+        (void)rig_settle(&r);
+        assert(r.ul_nas == before || causes[c] == 28);   /* #28 may update */
+        assert(r.e.ctx.up.has_session);
+        (void)ue_engine_set_radio(&r.e, false);
+        rig_deinit(&r);
+    }
+    printf("  a returned modification request is aborted, T3581 stopped ok\n");
+}
+
+/*
+ * A repair that waits (the session's procedure busy with the one before) is
+ * kept: a later Command with no repair takes nothing away, and when the
+ * answer to the first request comes the second repair leaves, on its own PTI.
+ */
+static void test_pending_repair_survives_a_clean_command(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    struct ul_msg first, m[3];
+    uint8_t psi, c4[10], c5[10], rej[16];
+    uint8_t dr3[4] = { 0x03, 0x00, 0x01, 0x40 };
+    int before, rn;
+
+    rig_init(&r, "208010123456789");
+    psi = rig_host_session_up(&r, &s);
+    r.e.ctx.data_wanted = false;
+    /* rule 2, then rule 3 on rule 2's precedence: rule 2 is repaired (a) 5) */
+    before = r.ul_nas;
+    send_mod_command(&r, &s, psi, 0, qv_create2, sizeof(qv_create2), NULL, 0,
+                     false);
+    assert(ul_wait_read(&r, &s, before, 1, m) == 1);
+    before = r.ul_nas;
+    send_mod_command(&r, &s, psi, 0, qv_create3_p20, sizeof(qv_create3_p20),
+                     NULL, 0, false);
+    assert(ul_wait_read(&r, &s, before, 2, m) == 2);
+    assert(m[0].type == SM_MT_MOD_COMPLETE && m[1].type == SM_MT_MOD_REQUEST);
+    first = m[1];
+    /* rule 4 on rule 3's precedence: rule 3 is repaired, the procedure is
+     * busy: it waits */
+    mk_create_rule(c4, 4, 20, 4);
+    before = r.ul_nas;
+    send_mod_command(&r, &s, psi, 0, c4, sizeof(c4), NULL, 0, false);
+    assert(ul_wait_read(&r, &s, before, 1, m) == 1);
+    assert(m[0].type == SM_MT_MOD_COMPLETE);
+    assert(r.e.ctx.qos_repair[0].pending &&
+           r.e.ctx.qos_repair[0].res.n_repair_qri == 1 &&
+           r.e.ctx.qos_repair[0].res.repair_qri[0] == 3);
+    /* a Command with no repair at all */
+    mk_create_rule(c5, 5, 30, 5);
+    before = r.ul_nas;
+    send_mod_command(&r, &s, psi, 0, c5, sizeof(c5), NULL, 0, false);
+    assert(ul_wait_read(&r, &s, before, 1, m) == 1);
+    assert(m[0].type == SM_MT_MOD_COMPLETE);
+    assert(r.e.ctx.qos_repair[0].pending &&
+           r.e.ctx.qos_repair[0].res.repair_qri[0] == 3);
+    /* the answer to the first request: the waiting one leaves */
+    rn = nb_sm_mod_reject(rej, sizeof(rej), psi, first.pti, 83, -1);
+    before = r.ul_nas;
+    send_sm_settle(&r, &s, psi, rej, (size_t)rn);
+    assert(ul_wait_read(&r, &s, before, 1, m) == 1);
+    assert_mod_request(&m[0], psi, 83, dr3, sizeof(dr3), NULL, 0);
+    assert(m[0].pti != first.pti && r.e.ctx.sm.pti == m[0].pti);
+    assert(!r.e.ctx.qos_repair[0].pending);
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  a repair that waits survives a Command with none and leaves "
+           "after the answer ok\n");
+}
+
+/*
+ * No NAS signalling is initiated while T3540 holds after an Accept
+ * (§5.3.1.3 b, 24501.txt:3681): a T3581 retransmission that falls due
+ * waits; the network's signalling on the connection stops T3540 and the
+ * request goes, the same message with the same PTI.
+ */
+static void test_t3540_holds_t3581_retransmission(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    struct ul_msg first, m[2];
+    uint8_t psi;
+    uint64_t due;
+    int before;
+
+    rig_init(&r, "208010123456789");
+    psi = rig_host_session_up(&r, &s);
+    r.e.ctx.data_wanted = false;
+    first = repair_by_command(&r, &s, psi, 2);
+    due = r.e.ctx.sm.next_step_deadline_ms;
+    (void)rig_run_until(&r, due - rig_now(&r) - 5000, 100, NULL);
+    (void)rig_settle(&r);
+    ue_mm_start_t3540_after_accept(&r.e.ctx.mm, rig_now(&r));
+    before = r.ul_nas;
+    (void)rig_run_until(&r, due - rig_now(&r) + 1000, 100, NULL);
+    (void)rig_settle(&r);
+    assert(rig_now(&r) > due);
+    assert(ue_nas_timer_running(&r.e.ctx.mm.timers.t3540));
+    assert(r.ul_nas == before && r.e.ctx.sm.pti == first.pti);
+
+    send_protected_settle(&r, &s, (const uint8_t[]){ 0x7e, 0x00, 0x54, 0xd1 },
+                          4);
+    assert(!ue_nas_timer_running(&r.e.ctx.mm.timers.t3540));
+    (void)rig_settle(&r);
+    (void)rig_pump(&r, 300, NULL);
+    assert(r.ul_nas == before + 2);        /* the Complete, then the request */
+    assert(ul_msgs_after(&r, &s, before, m, 2) == 2);
+    assert(m[1].type == SM_MT_MOD_REQUEST && m[1].pti == first.pti &&
+           m[1].len == first.len &&
+           memcmp(m[1].plain, first.plain, (size_t)first.len) == 0);
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  T3540 holds the T3581 retransmission ok\n");
+}
+
+/*
+ * T3581 expiring while the UE is in 5GMM-IDLE: the retransmission needs the
+ * connection, so one service request brings it (§5.6.1.1) and the request
+ * then leaves again, the same message with the same PTI.
+ */
+static void test_t3581_retx_while_idle_goes_through_sr(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    struct ul_msg first, m[2];
+    uint8_t acc[16], host;
+    uint64_t due;
+    int before, req0, an;
+
+    rig_init(&r, "208010123456789");
+    assert(rig_register_accept(&r, &s, UE_NIA2, UE_NEA2, accept_guti_tai,
+                               sizeof(accept_guti_tai)));
+    host = rig_host_session_establish(&r, &s);
+    r.e.ctx.data_wanted = false;
+    first = repair_by_command(&r, &s, host, 2);
+
+    rig_send_rrc_release(&r);
+    assert(rig_pump(&r, 3000, rrc_idle));
+    assert(!r.e.ctx.n1_connected && r.e.ctx.sm.pti == first.pti);
+    req0 = r.setup_requests;
+    before = r.ul_nas;
+    due = r.e.ctx.sm.next_step_deadline_ms;
+    assert(due > rig_now(&r));
+    assert(ue_engine_next_deadline(&r.e) <= due);   /* the expiry wakes it */
+
+    setups_wanted = r.setup_completes + 1;
+    (void)rig_run_until(&r, due - rig_now(&r) + 200, 100, NULL);
+    assert(rig_pump(&r, 5000, setups_reached));
+    assert(r.setup_requests == req0 + 1);
+    assert(r.e.ctx.mm.procedure == UE_MM_PROC_SERVICE_REQUEST);
+    assert(r.ul_nas == before);
+
+    an = nb_service_accept(acc, sizeof(acc), true, (uint16_t)(1u << host));
+    assert(an > 0);
+    send_protected_settle(&r, &s, acc, (size_t)an);
+    assert(rig_wait_ul(&r, before, 3000));
+    assert(ul_msgs_after(&r, &s, before, m, 2) >= 1);
+    assert(m[0].type == SM_MT_MOD_REQUEST && m[0].pti == first.pti &&
+           m[0].len == first.len &&
+           memcmp(m[0].plain, first.plain, (size_t)first.len) == 0);
+    assert(r.setup_requests == req0 + 1);
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  a host T3581 expiry in idle: one service request, then the "
+           "same request ok\n");
+}
+
+/*
+ * The cross-rule errors of an Establishment Accept, which only the final
+ * application of the whole IE sees (§6.4.1.3 a), 24501.txt:12866-12882): the
+ * text gives them no repair. Identical precedence values (a) 3), a second
+ * default rule (a) 1) and a QRI created twice with the default rule on
+ * either side (a) 6) are "otherwise for all the cases above": the release
+ * with #83. A QRI created twice by two non-default rules is no error
+ * (a) 6): the later rule replaces the earlier and nothing is repaired. A
+ * match-all filter on a rule that is not the default one (a) 11) is the
+ * "otherwise" too, not a repair.
+ */
+static void accept_cross_rule(const uint8_t *extra, size_t el, bool release)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint8_t acc[128], rules[48], psi, pti;
+    struct ul_msg m[1];
+    int before, an;
+
+    rig_init(&r, "208010123456789");
+    assert(rig_register(&r, &s));
+    host_est_request(&r, &s, &psi, &pti);
+    memcpy(rules, qv_dflt1, sizeof(qv_dflt1));
+    memcpy(rules + sizeof(qv_dflt1), extra, el);
+    an = accept_with_rules(acc, psi, pti, rules, sizeof(qv_dflt1) + el, -1);
+    before = r.ul_nas;
+    send_sm_settle(&r, &s, psi, acc, (size_t)an);
+    if (release) {
+        assert(ul_wait_read(&r, &s, before, 1, m) == 1);
+        assert(m[0].type == SM_MT_REL_REQUEST && m[0].psi == psi);
+        assert(m[0].plain[10] == 0x59 && m[0].plain[11] == 83);
+        assert(!r.e.ctx.qos_repair[0].pending);
+    } else {
+        assert(rig_pump(&r, 2000, sm_active));
+        (void)rig_settle(&r);
+        assert(r.ul_nas == before && r.e.ctx.sm.state == UE_SM_ACTIVE);
+        assert(!r.e.ctx.qos_repair[0].pending);
+        assert(r.e.ctx.qos[0].n_rules == 2);
+        assert(r.e.ctx.qos[0].rules[1].qri == 2 &&
+               r.e.ctx.qos[0].rules[1].precedence == 30 &&
+               r.e.ctx.qos[0].rules[1].qfi == 3);
+    }
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+}
+
+static void test_accept_cross_rule_errors_follow_the_text(void)
+{
+    uint8_t two[20], dflt2[10], matchall[9];
+    static const uint8_t nd_match_all[] = { 0x02, 0x00, 0x06, 0x21, 0x31, 0x01,
+                                            0x01, 0x14, 0x02 };
+
+    /* precedence 20 twice (a) 3) */
+    mk_create_rule(two, 2, 20, 2);
+    mk_create_rule(two + 10, 3, 20, 3);
+    accept_cross_rule(two, 20, true);
+    /* a QRI twice, both non-default: the later replaces the earlier */
+    mk_create_rule(two, 2, 20, 2);
+    mk_create_rule(two + 10, 2, 30, 3);
+    accept_cross_rule(two, 20, false);
+    /* the QRI of the default rule again, as a rule that is not the default
+     * one (a) 6): the default rule is on one side */
+    mk_create_rule(dflt2, 1, 40, 4);
+    accept_cross_rule(dflt2, 10, true);
+    /* a second default rule (a) 1) */
+    memcpy(matchall, qv_dflt1, sizeof(matchall));
+    matchall[0] = 2;
+    accept_cross_rule(matchall, sizeof(matchall), true);
+    /* a match-all filter on a rule that is not the default one (a) 11) */
+    accept_cross_rule(nd_match_all, sizeof(nd_match_all), true);
+    printf("  the Accept's cross-rule errors: release, or no error, as the "
+           "text says ok\n");
+}
+
 
 int main(void)
 {
@@ -19704,7 +20440,7 @@ qos_tests:
     test_mod_command_retransmitted_same_pti();
     test_mod_command_release_without_complete();
     test_mod_command_complete_then_release();
-    test_mod_command_repair_is_recorded_not_sent();
+    test_mod_command_repair_is_sent_after_the_complete();
     test_establishment_accept_builds_model();
     test_establishment_accept_with_flow_descriptions();
     test_establishment_accept_without_default_rule_releases();
@@ -19714,6 +20450,17 @@ qos_tests:
     test_establishment_accept_b5_repair_deletes_flow_and_its_rules();
     test_establishment_accept_gbr_rule_with_its_description_is_kept();
     test_establishment_accept_gbr_rule_without_description();
+    test_repair_modify_request_with_t3581();
+    test_repair_release_on_default_rule_error();
+    test_accept_repair_request_host_and_ims_independent();
+    test_mod_reject43_local_release();
+    test_mod_reject_other_causes();
+    test_mod_command_with_our_pti_stops_t3581();
+    test_mod_request_not_forwarded_aborts();
+    test_pending_repair_survives_a_clean_command();
+    test_t3540_holds_t3581_retransmission();
+    test_t3581_retx_while_idle_goes_through_sr();
+    test_accept_cross_rule_errors_follow_the_text();
     test_establishment_accept_past_the_room_releases_26();
     test_establishment_accept_gives_the_ue_address();
     test_qos_release_is_an_involuntary_loss();

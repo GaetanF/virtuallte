@@ -430,7 +430,9 @@ static bool engine_signalling_pending(const struct ue_context *ctx)
         ctx->sm.request_unsent ||
         (ctx->sm_ims.connect_requested &&
          !engine_est_blocked(ctx, &ctx->sm_ims, ctx->last_tick_ms)) ||
-        ctx->sm_ims.request_unsent)
+        ctx->sm_ims.request_unsent ||
+        (ctx->sm.mod_requested && ctx->sm.state == UE_SM_ACTIVE) ||
+        (ctx->sm_ims.mod_requested && ctx->sm_ims.state == UE_SM_ACTIVE))
         return true;
     /* Data wanted, with no session established yet: a request a back-off
      * holds asks for nothing. */
@@ -1096,6 +1098,9 @@ static void engine_clear_sm_ctx_runtime(struct ue_sm_ctx *sm)
     sm->next_step_deadline_ms = 0;
     sm->connect_requested = false;
     sm->disconnect_requested = false;
+    sm->mod_requested = false;
+    sm->mod_retx_count = 0;
+    sm->mod_content = NULL;
 }
 
 /* The runtime of both 5GSM contexts (the host's and the IMS one's). */
@@ -1739,7 +1744,10 @@ static struct ue_sm_ctx *engine_sm_by_pti(struct ue_context *ctx, uint8_t pti)
         if (ctxs[i]->pti == pti &&
             ((ctxs[i]->state == UE_SM_ESTABLISHING &&
               !ctxs[i]->request_unsent) ||
-             ctxs[i]->state == UE_SM_RELEASING))
+             ctxs[i]->state == UE_SM_RELEASING ||
+             (ctxs[i]->state == UE_SM_ACTIVE &&
+              ctxs[i]->procedure == UE_SM_PROC_MODIFY_PDU &&
+              !ctxs[i]->request_unsent)))
             return ctxs[i];
     return NULL;
 }
@@ -1883,6 +1891,120 @@ static void engine_on_release_not_forwarded(struct ue_context *ctx,
 }
 
 /*
+ * A PDU SESSION MODIFICATION REJECT (§6.4.2.4): the answer of the network
+ * to the UE-requested modification of that PSI and PTI. T3581 stops, the
+ * PTI is released and the procedure is over (§6.4.2.4.1, 24501.txt:13714);
+ * the repair it carried is not sent again: nothing of it is kept (the
+ * entries the UE asked to delete stay at the network, and a later error
+ * makes its own request). By its 5GSM cause:
+ *  - #43 invalid PDU session identity (§6.4.2.5 b): the PDU session is
+ *    released locally. It is the network's end of it, an involuntary loss
+ *    like the one of a 5GSM STATUS #43, never the user's release, and
+ *    nothing is sent. The implementation option of §6.4.2.5 i (#31 after a
+ *    deletion of non-default rules: local release with a registration
+ *    update, or a UE-requested release) is not used: #31 is like any
+ *    other cause here.
+ *  - #26, #67, #69 with a Back-off timer value: the congestion timer of its
+ *    scope (T3396, T3584, T3585) starts for the DNN and S-NSSAI of the
+ *    session (§6.4.2.4.2), which forbids a request to modify it as well as
+ *    to establish one.
+ *  - #37, #44, #45, #46, #59, #83, #84, #87: the Back-off timer value and
+ *    the re-attempt indicator are ignored (§6.4.2.4.3, 24501.txt:14057-14060
+ *    and the #46 and #87 paragraphs).
+ *  - any other cause with a Back-off timer value: a back-off of the
+ *    modification procedure (§6.4.2.4.3 a, b, c), for this context's DNN and
+ *    S-NSSAI: no modification request leaves before it ends. It holds
+ *    modification requests only, never an establishment.
+ */
+static void engine_on_mod_reject(struct ue_context *ctx,
+                                 const struct ue_nas_event *event,
+                                 uint64_t now_ms)
+{
+    struct ue_sm_ctx *sm = engine_sm_by_psi(ctx, event->psi);
+    enum ue_session_kind kind;
+    int k;
+    uint8_t cause = (uint8_t)event->sm_cause;
+
+    if (!sm || sm->procedure != UE_SM_PROC_MODIFY_PDU ||
+        sm->pti != event->pti || event->pti == 0) {
+        engine_unmatched_sm_answer(ctx, event, "PDU Session Modification Reject");
+        return;
+    }
+    kind = engine_sm_kind(ctx, sm);
+    k = kind == UE_SESS_IMS ? UE_QOS_CTX_IMS : UE_QOS_CTX_HOST;
+    LOG_INF(SM, "PDU Session Modification Reject psi=%u pti=%u cause=#%u",
+            (unsigned)event->psi, (unsigned)event->pti, (unsigned)cause);
+    (void)ue_sm_stop_modify(sm);
+    if (cause == NAS_5GSM_CAUSE_INVALID_PDU_SESSION_IDENTITY) {
+        engine_drop_session(ctx, kind, UE_DROP_NW_RELEASE, cause);
+        return;
+    }
+    if (!event->has_sm_backoff)
+        return;
+    switch (cause) {
+    case 26:
+    case 67:
+    case 69:
+        engine_bo_start_nw_timer(ctx, sm, cause, event->sm_backoff_ms, now_ms);
+        break;
+    case 37:
+    case 44:
+    case 45:
+    case 46:
+    case 59:
+    case 83:
+    case 84:
+    case 87:
+        break;
+    default:
+        ctx->mod_hold_until[k] = event->sm_backoff_ms == 0 ? 0 :
+            event->sm_backoff_ms == UINT64_MAX ? UINT64_MAX :
+            now_ms + event->sm_backoff_ms;
+        LOG_INF(SM, "modification back-off for cause #%u, psi=%u: %s",
+                (unsigned)cause, (unsigned)sm->psi,
+                event->sm_backoff_ms == 0 ? "stopped" :
+                event->sm_backoff_ms == UINT64_MAX ? "until switch-off" :
+                "started");
+        break;
+    }
+}
+
+/*
+ * A PDU SESSION MODIFICATION REQUEST this UE sent came back in a DL NAS
+ * TRANSPORT with a 5GMM cause: the network did not forward it. It is the
+ * request of the running modification of that PSI and PTI, or nothing.
+ * T3581 stops and the procedure is aborted, whatever the cause (§6.4.2.5 f
+ * service area restrictions, g routing failure, g1 PLMN not allowed on a
+ * satellite, g2 unexpected cause): the session is left as it is, nothing is
+ * sent again and 5GMM is asked nothing here (the 5GMM part of #28 is the
+ * caller's). A Back-off timer value with the DNN-based congestion cause is
+ * the T3396 of its scope (§6.4.2.4.2 b).
+ */
+static void engine_on_mod_not_forwarded(struct ue_context *ctx,
+                                        const struct ue_nas_event *event,
+                                        uint64_t now_ms)
+{
+    struct ue_sm_ctx *sm = engine_sm_by_psi(ctx, event->psi);
+
+    if (!sm || sm->procedure != UE_SM_PROC_MODIFY_PDU || event->pti == 0 ||
+        sm->pti != event->pti) {
+        LOG_DBG(SM, "modification request psi=%u pti=%u returned, no such "
+                "modification in progress: ignored", (unsigned)event->psi,
+                (unsigned)event->pti);
+        return;
+    }
+    LOG_INF(SM, "PDU Session Modification Request psi=%u not forwarded "
+            "(5GMM cause #%u): aborted", (unsigned)event->psi,
+            (unsigned)event->mm_cause);
+    if (event->has_sm_backoff &&
+        (event->mm_cause == 22 || event->mm_cause == 67 ||
+         event->mm_cause == 69))
+        engine_bo_start_nw_timer(ctx, sm, event->mm_cause,
+                                 event->sm_backoff_ms, now_ms);
+    (void)ue_sm_stop_modify(sm);
+}
+
+/*
  * The QoS operations of a PDU SESSION MODIFICATION COMMAND parsed into the
  * context's scratch and applied on a working copy of the model of `k`
  * (§6.3.2.4). The outcome is in *res; the model is never written here. A
@@ -2007,6 +2129,17 @@ static void accept_rep_flow(struct accept_repairs *a, uint8_t qfi,
  * mandatory IE that is missing, empty or overruns the message releases with
  * #96 (§7.5.3 a; the Authorized QoS rules IE has a value of 4 octets at
  * least, §9.11.4.13).
+ *
+ * The errors that need more than one rule are caught by the final
+ * application of the whole Accept, and the text gives them no repair
+ * (24501.txt:12866-12882): a second default rule (a) 1), identical
+ * precedence values (a) 3) and a rule created twice with the default rule
+ * on either side (a) 6) fall under "otherwise for all the cases above": the
+ * release with #83. A rule created twice with non-default rules on both is
+ * no error (a) 6): the later one replaces the earlier. So a non-default
+ * rule is repaired only for the cases the text names (a) 4, 5, 7, b) 1, 3,
+ * 4, c), d)), never for a clash with another rule or for a match-all filter
+ * (a) 11).
  */
 static void engine_qos_judge_accept(struct ue_context *ctx, int k,
                                     const struct ue_nas_event *ev,
@@ -2071,7 +2204,12 @@ static void engine_qos_judge_accept(struct ue_context *ctx, int k,
             if ((one.outcome == UE_QOS_REJECT ||
                  one.outcome == UE_QOS_RELEASE_REQ) &&
                 one.item != UE_QOS_ERR_B(7)) {
-                if (ro[nr].dqr || ro[nr].qri == 0) {
+                /* a) 11 (a match-all filter on a rule that is not the
+                 * default one, the module's a) 18) has no repair in the
+                 * text: "otherwise for all the cases above", a release
+                 * (24501.txt:12882) */
+                if (ro[nr].dqr || ro[nr].qri == 0 ||
+                    one.item == UE_QOS_ERR_A(18)) {
                     qos_release_result(res, one.cause, one.item);
                     return;
                 }
@@ -2187,26 +2325,157 @@ no_room:
     qos_release_result(res, 26, UE_QOS_ERR_CAPACITY);
 }
 
+static void engine_qos_hand_repair(struct ue_context *ctx, int k,
+                                   uint64_t now_ms);
+
 /* The committed model of `k` is the working copy; its repair, if any, is
- * left for the UE-requested modification (the session's generation goes with
- * it). */
+ * kept for the UE-requested modification (the session's generation goes
+ * with it). A repair still waiting when another one is found is added to
+ * (the judgement of the command saw to the room); a message with no repair
+ * takes none away. */
 static void engine_qos_commit(struct ue_context *ctx, int k,
                               const struct ue_qos_result *res)
 {
+    uint32_t gen = k ? ctx->ims_session_gen : ctx->host_session_gen;
+
     if (ue_qos_commit(&ctx->qos[k], &ctx->qos_scratch.work, &ctx->qos_gen))
         LOG_DBG(SM, "QoS model of %s session committed: %u rules, %u flows, "
                 "generation %u", k ? "IMS" : "host",
                 (unsigned)ctx->qos[k].n_rules, (unsigned)ctx->qos[k].n_flows,
                 (unsigned)ctx->qos_gen);
-    ctx->qos_repair[k].pending = res->outcome == UE_QOS_MODIFY_REQ;
-    if (ctx->qos_repair[k].pending) {
-        ctx->qos_repair[k].session_gen =
-            k ? ctx->ims_session_gen : ctx->host_session_gen;
+    if (res->outcome != UE_QOS_MODIFY_REQ)
+        return;
+    if (ctx->qos_repair[k].pending && ctx->qos_repair[k].session_gen == gen &&
+        ue_qos_repair_merge(&ctx->qos_repair[k].res, res)) {
+        LOG_DBG(SM, "QoS: repair added to the one waiting");
+    } else {
         ctx->qos_repair[k].res = *res;
-        LOG_INF(SM, "QoS: %u rule(s), %u flow(s), %u filter list(s) to be "
-                "deleted by a modification request with 5GSM cause #%u",
-                (unsigned)res->n_repair_qri, (unsigned)res->n_repair_qfi,
-                (unsigned)res->n_repair_pf_qri, (unsigned)res->cause);
+    }
+    ctx->qos_repair[k].pending = true;
+    ctx->qos_repair[k].session_gen = gen;
+    LOG_INF(SM, "QoS: %u rule(s), %u flow(s), %u filter list(s) to be "
+            "deleted by a modification request with 5GSM cause #%u",
+            (unsigned)ctx->qos_repair[k].res.n_repair_qri,
+            (unsigned)ctx->qos_repair[k].res.n_repair_qfi,
+            (unsigned)ctx->qos_repair[k].res.n_repair_pf_qri,
+            (unsigned)ctx->qos_repair[k].res.cause);
+    engine_qos_hand_repair(ctx, k, ctx->last_tick_ms);
+}
+
+static bool list_has8(const uint8_t *l, size_t n, uint8_t v)
+{
+    for (size_t i = 0; i < n; i++)
+        if (l[i] == v)
+            return true;
+    return false;
+}
+
+/*
+ * The modification request of a repair (§6.4.2.2): a Requested QoS rules IE
+ * that deletes each faulty rule (operation "delete existing QoS rule", no
+ * packet filter) and, for a rule whose packet filters all go (the default
+ * rule of an Unstructured session that came with some, §6.4.1.3 b) 2,
+ * §6.3.2.4 b) 6), "modify existing QoS rule and delete packet filters" with
+ * the identifiers of the filters the committed model holds for it; a
+ * Requested QoS flow descriptions IE that deletes each faulty description;
+ * the cause of the repair. False when there is nothing left to ask.
+ */
+static bool engine_qos_build_repair(const struct ue_context *ctx, int k,
+                                    const struct ue_qos_result *res,
+                                    struct ue_sm_mod_content *c)
+{
+    const struct ue_qos_model *m = &ctx->qos[k];
+    size_t n = 0, f = 0;
+
+    memset(c, 0, sizeof(*c));
+    c->cause = res->cause;
+    for (unsigned i = 0; i < res->n_repair_qri; i++) {
+        if (n + 4 > sizeof(c->rules))
+            return false;
+        c->rules[n++] = res->repair_qri[i];
+        c->rules[n++] = 0x00;
+        c->rules[n++] = 0x01;
+        c->rules[n++] = (uint8_t)(QR_DELETE << 5);
+    }
+    for (unsigned i = 0; i < res->n_repair_pf_qri; i++) {
+        uint8_t qri = res->repair_pf_qri[i];
+        const struct ue_qos_rule *r = NULL;
+
+        if (list_has8(res->repair_qri, res->n_repair_qri, qri))
+            continue;            /* the whole rule goes */
+        for (unsigned j = 0; j < m->n_rules; j++)
+            if (m->rules[j].qri == qri)
+                r = &m->rules[j];
+        if (!r || r->n_pf == 0)
+            continue;            /* no filter left to delete */
+        if (n + 4 + r->n_pf > sizeof(c->rules))
+            return false;
+        c->rules[n++] = qri;
+        c->rules[n++] = 0x00;
+        c->rules[n++] = (uint8_t)(1 + r->n_pf);
+        c->rules[n++] = (uint8_t)((QR_MOD_DELETE_PF << 5) |
+                                  (r->dqr ? 0x10 : 0) | r->n_pf);
+        for (unsigned j = 0; j < r->n_pf; j++)
+            c->rules[n++] = (uint8_t)(m->pf[r->pf_idx[j]].id & 0x0F);
+    }
+    for (unsigned i = 0; i < res->n_repair_qfi; i++) {
+        if (f + 3 > sizeof(c->flows))
+            return false;
+        c->flows[f++] = (uint8_t)(res->repair_qfi[i] & 0x3F);
+        c->flows[f++] = (uint8_t)(QF_DELETE << 5);
+        c->flows[f++] = 0x00;
+    }
+    c->rules_len = (uint16_t)n;
+    c->flows_len = (uint16_t)f;
+    return n || f;
+}
+
+/*
+ * A repair waiting (qos_repair[k].pending) is handed to the context's
+ * UE-requested modification once the session is ACTIVE and no other
+ * procedure of it is asked for or running (the repair waits for that, and
+ * goes with the session if it ends first). A back-off of the network that
+ * blocks the DNN and S-NSSAI, or a modification back-off (§6.4.2.4.2,
+ * §6.4.2.4.3), forbids the request: the repair is dropped, never kept for
+ * later (the faulty entries stay at the network, as after any other
+ * failure of the procedure, and the UE keeps its model without them). The
+ * request starts, leaves and is retransmitted under the context's own gates
+ * (ue_sm_tick).
+ */
+static void engine_qos_hand_repair(struct ue_context *ctx, int k,
+                                   uint64_t now_ms)
+{
+    struct ue_sm_ctx *sm = k == UE_QOS_CTX_IMS ? &ctx->sm_ims : &ctx->sm;
+    uint32_t gen = k ? ctx->ims_session_gen : ctx->host_session_gen;
+
+    if (!ctx->qos_repair[k].pending)
+        return;
+    if (ctx->qos_repair[k].session_gen != gen) {
+        ctx->qos_repair[k].pending = false;      /* its session has ended */
+        return;
+    }
+    if (sm->state != UE_SM_ACTIVE || sm->procedure != UE_SM_PROC_IDLE ||
+        sm->mod_requested || sm->disconnect_requested)
+        return;
+    if (engine_nw_blocked(ctx, sm, now_ms) ||
+        ctx->mod_hold_until[k] > now_ms) {
+        LOG_WRN(SM, "QoS repair of psi=%u not requested: a back-off of the "
+                "network forbids a modification request; dropped",
+                (unsigned)sm->psi);
+        ctx->qos_repair[k].pending = false;
+        return;
+    }
+    if (!engine_qos_build_repair(ctx, k, &ctx->qos_repair[k].res,
+                                 &ctx->qos_repair[k].content)) {
+        LOG_DBG(SM, "QoS repair of psi=%u asks for nothing: dropped",
+                (unsigned)sm->psi);
+        ctx->qos_repair[k].pending = false;
+        return;
+    }
+    if (ue_sm_request_modify(sm, &ctx->qos_repair[k].content)) {
+        LOG_DBG(SM, "QoS repair of psi=%u: modification request asked for",
+                (unsigned)sm->psi);
+        ctx->qos_repair[k].pending = false;
     }
 }
 
@@ -2387,7 +2656,36 @@ static void engine_on_mod_command(struct ue_context *ctx,
         return;
     }
 
+    /*
+     * The command with the PTI of the UE-requested modification in progress
+     * is the network's answer to it (§6.4.2.3): T3581 stops and the PTI is
+     * released (§6.3.2.4: "contains the PTI value allocated in the
+     * UE-requested PDU session modification procedure, the UE shall stop
+     * the timer T3581"); the PTI stays known as the answered command's for
+     * the network's retransmission (engine_mod_answer).
+     */
+    if (ev->pti != 0 && sm->procedure == UE_SM_PROC_MODIFY_PDU &&
+        sm->pti == ev->pti) {
+        LOG_INF(SM, "Modification Command psi=%u pti=%u answers the "
+                "UE-requested modification: T3581 stopped",
+                (unsigned)ev->psi, (unsigned)ev->pti);
+        (void)ue_sm_stop_modify(sm);
+    }
+
     engine_qos_judge(ctx, k, ev, &res);
+    /* A repair already waiting and this one together must fit the lists:
+     * else the UE has no room for the command (§6.3.2.4: #26 when the UE
+     * "decides to reject ... due to e.g. the supported number"). */
+    if (res.outcome == UE_QOS_MODIFY_REQ && ctx->qos_repair[k].pending) {
+        struct ue_qos_result both = ctx->qos_repair[k].res;
+
+        if (!ue_qos_repair_merge(&both, &res)) {
+            memset(&res, 0, sizeof(res));
+            res.outcome = UE_QOS_REJECT;
+            res.cause = 26;
+            res.item = UE_QOS_ERR_CAPACITY;
+        }
+    }
     switch (res.outcome) {
     case UE_QOS_REJECT:
         LOG_WRN(SM, "Modification Command psi=%u rejected: QoS item 0x%02x, "
@@ -2441,11 +2739,15 @@ static void engine_tick_ims_sm(struct ue_context *ctx, uint64_t now_ms,
             sm->connect_requested = false;
         }
     }
+    engine_qos_hand_repair(ctx, UE_QOS_CTX_IMS, now_ms);
     res = ue_sm_tick(sm, now_ms, mm_registered, ctx->nas_sec.active,
                      engine_n1_signalling_held(ctx),
                      engine_est_blocked(ctx, sm, now_ms));
     engine_apply_sm_end(ctx, UE_SESS_IMS, res, UE_DROP_LOCAL_END, now_ms,
                         mm_registered);
+    if (res & UE_SM_RES_MOD_ABORTED)
+        LOG_WRN(SM, "IMS PDU Session Modification abandoned (T3581), "
+                "psi=%u, the repair is not sent again", (unsigned)sm->psi);
     if (res & UE_SM_RES_EST_ABORTED) {
         LOG_INF(SM, "IMS PDU Session establishment abandoned (T3580)");
         engine_note_est_aborted(ctx, UE_SESS_IMS);
@@ -3363,6 +3665,10 @@ static void engine_process_nas_event(struct ue_context *ctx,
         engine_on_mod_command(ctx, event, now_ms);
         break;
 
+    case UE_NAS_EVENT_PDU_SESSION_MOD_REJECT:
+        engine_on_mod_reject(ctx, event, now_ms);
+        break;
+
     case UE_NAS_EVENT_PDU_SESSION_RELEASE_CMD: {
         /*
          * Network sent PDU SESSION RELEASE COMMAND. Dispatched by its PSI to
@@ -4154,9 +4460,9 @@ static void engine_process_nas_event(struct ue_context *ctx,
     case UE_NAS_EVENT_DL_NAS_TRANSPORT:
         /*
          * A 5GSM message came back with a 5GMM cause: it was not forwarded
-         * (§5.4.5.3.3 g, g1). Only the PDU SESSION ESTABLISHMENT REQUEST or
-         * RELEASE REQUEST this UE sent are read as a procedure, under their
-         * PSI and PTI. The 5GMM part of #28 (restricted service area, g 2)
+         * (§5.4.5.3.3 g, g1). Only the PDU SESSION ESTABLISHMENT REQUEST,
+         * MODIFICATION REQUEST or RELEASE REQUEST this UE sent are read as a
+         * procedure, under their PSI and PTI. The 5GMM part of #28 (restricted service area, g 2)
          * goes with the cause and the N1 SM information, whatever the 5GSM
          * message and whether or not a procedure of that PSI and PTI runs.
          */
@@ -4165,6 +4471,8 @@ static void engine_process_nas_event(struct ue_context *ctx,
                 engine_on_release_not_forwarded(ctx, event, now_ms);
             else if (event->raw_msg_type == NAS_MSG_PDU_SESSION_EST_REQUEST)
                 engine_on_est_not_forwarded(ctx, event, now_ms);
+            else if (event->raw_msg_type == NAS_MSG_PDU_SESSION_MOD_REQUEST)
+                engine_on_mod_not_forwarded(ctx, event, now_ms);
             else
                 LOG_DBG(SM, "5GSM message type 0x%02x returned with 5GMM "
                         "cause #%u: not a procedure of ours",
@@ -4995,7 +5303,18 @@ static bool engine_one_sm_wants_n1(const struct ue_context *ctx,
         return true;
     if (sm->disconnect_requested && sm->state == UE_SM_ACTIVE)
         return true;
+    /* The UE-requested modification asked for, not started. */
+    if (sm->mod_requested && sm->state == UE_SM_ACTIVE)
+        return true;
     if (sm->request_unsent)
+        return true;
+    /* T3581 due again: its next retransmission (the fifth expiry sends
+     * nothing and needs no connection). */
+    if (sm->state == UE_SM_ACTIVE && sm->procedure == UE_SM_PROC_MODIFY_PDU &&
+        sm->proc_step == UE_SM_STEP_WAIT_MODIFY_RESPONSE &&
+        sm->mod_retx_count < UE_SM_T3581_MAX_RETX &&
+        sm->next_step_deadline_ms != 0 &&
+        now_ms >= sm->next_step_deadline_ms)
         return true;
     /* T3582 due again: its next retransmission (the fifth expiry sends
      * nothing and needs no connection). */
@@ -5430,12 +5749,21 @@ static int engine_real_tick(struct ue_context *ctx, uint64_t now_ms)
     {
         bool mm_registered = ctx->mm.state == UE_MM_REGISTERED_HOME;
 
+        /* A QoS repair of an ACTIVE session waits for its modification
+         * procedure to be idle (the Accept's, whose session became ACTIVE
+         * since the last tick, or one that had to wait). */
+        engine_qos_hand_repair(ctx, UE_QOS_CTX_HOST, now_ms);
+
         /* A session SM ended on its own: MM not registered, else the
          * T3582's fifth expiry, a local release. */
         unsigned host_res = ue_sm_tick(&ctx->sm, now_ms, mm_registered,
                                        ctx->nas_sec.active,
                                        engine_n1_signalling_held(ctx),
                                        engine_est_blocked(ctx, &ctx->sm, now_ms));
+
+        if (host_res & UE_SM_RES_MOD_ABORTED)
+            LOG_WRN(SM, "PDU Session Modification abandoned (T3581), psi=%u, "
+                    "the repair is not sent again", (unsigned)ctx->sm.psi);
 
         /* The host's establishment given up (T3580): recorded as the IMS
          * one is, nothing counted (no session was established). */
@@ -5970,6 +6298,13 @@ static uint64_t engine_sm_deadline(const struct ue_context *ctx,
            /* No connection (5GMM-IDLE): the expiry wakes the engine once,
             * for the service request it asks for (engine_sm_wants_n1);
             * once passed, the connection's return is the event. */
+           sm->next_step_deadline_ms > ctx->last_tick_ms)) ||
+         /* T3581: the same, for the modification request. */
+         (sm->state == UE_SM_ACTIVE &&
+          sm->procedure == UE_SM_PROC_MODIFY_PDU &&
+          sm->proc_step == UE_SM_STEP_WAIT_MODIFY_RESPONSE &&
+          (sm->mod_retx_count >= UE_SM_T3581_MAX_RETX ||
+           !engine_n1_signalling_held(ctx) ||
            sm->next_step_deadline_ms > ctx->last_tick_ms))))
         return sm->next_step_deadline_ms;
     return UINT64_MAX;

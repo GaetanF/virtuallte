@@ -97,12 +97,16 @@ enum ue_sm_procedure {
     UE_SM_PROC_IDLE = 0,
     UE_SM_PROC_ESTABLISH_PDU,
     UE_SM_PROC_RELEASE_PDU,
+    /* UE-requested PDU session modification of an ACTIVE session
+     * (TS 24.501 §6.4.2, T3581). */
+    UE_SM_PROC_MODIFY_PDU,
 };
 
 enum ue_sm_proc_step {
     UE_SM_STEP_NONE = 0,
     UE_SM_STEP_WAIT_ESTABLISH_RESPONSE,
     UE_SM_STEP_WAIT_RELEASE_COMPLETE,
+    UE_SM_STEP_WAIT_MODIFY_RESPONSE,
 };
 
 enum ue_sm_last_cause {

@@ -23,6 +23,11 @@
  *     once; the other not-forwarded causes (e for #28, g, h) release locally
  *     only.
  *     The fifth expiry of T3580 never asks for an update.
+ *   - T3581 (§6.4.2.2, §6.4.2.5 a, 24501.txt:14068): 16 s from the send of
+ *     the PDU SESSION MODIFICATION REQUEST of the QoS repair; four
+ *     retransmissions of the same message with the same PSI and PTI, and
+ *     the fifth expiry aborts the procedure with the PTI released, the
+ *     session ACTIVE as it was, and nothing asked of 5GMM.
  */
 #include "../src/ue_engine/ue_sm.h"
 #include "../src/ue_engine/ue_network_adapter.h"
@@ -37,6 +42,8 @@ static struct ue_sm_pdu_session_est_request g_est[MAX_SENT];
 static unsigned g_est_n;
 static struct ue_sm_pdu_session_rel_request g_rel[MAX_SENT];
 static unsigned g_rel_n;
+static struct ue_sm_pdu_session_mod_request g_mod[MAX_SENT];
+static unsigned g_mod_n;
 static bool g_security;     /* a 5G NAS security context is active */
 
 struct ue_sm_pdu_session_est_result ue_network_sm_submit_establish(
@@ -64,8 +71,22 @@ struct ue_sm_pdu_session_rel_result ue_network_sm_submit_release(
     return res;
 }
 
+struct ue_sm_pdu_session_mod_result ue_network_sm_submit_modify(
+    const struct ue_sm_pdu_session_mod_request *req)
+{
+    struct ue_sm_pdu_session_mod_result res;
+
+    memset(&res, 0, sizeof(res));
+    res.submitted = g_security;
+    if (g_security && g_mod_n < MAX_SENT)
+        g_mod[g_mod_n++] = *req;
+    return res;
+}
+
 static void reset(void)
 {
+    memset(g_mod, 0, sizeof(g_mod));
+    g_mod_n = 0;
     memset(g_est, 0, sizeof(g_est));
     memset(g_rel, 0, sizeof(g_rel));
     g_est_n = g_rel_n = 0;
@@ -524,6 +545,166 @@ static void test_blocked_establishment_waits(void)
     printf("  a blocked establishment waits for the block to end ok\n");
 }
 
+/* An ACTIVE session of the given context, its modification asked for. */
+static struct ue_sm_mod_content g_content = { .cause = 83, .rules_len = 4,
+    .rules = { 2, 0, 1, 0x40 } };
+
+static void active(struct ue_sm_ctx *sm, bool ims)
+{
+    if (ims) {
+        ims_init(sm, 2);
+    } else {
+        ue_sm_init(sm, "internet");
+        ue_sm_request_connect(sm, "internet");
+    }
+    assert(tick(sm, 0) == UE_SM_RES_NONE);
+    ue_sm_on_pdu_session_established(sm);
+    assert(sm->state == UE_SM_ACTIVE && sm->pti == 0);
+}
+
+/*
+ * Asked for at 0, the request leaves at once with the session's PSI and its
+ * own PTI (the context's range), and is retransmitted at 16000, 32000, 48000
+ * and 64000 ms, the same message each time; the fifth expiry, at 80000 ms,
+ * ends the procedure: the PTI released, the session ACTIVE, nothing asked of
+ * 5GMM (no drop, no local release, no update), and no sixth request.
+ */
+static void t3581_chain(bool ims)
+{
+    struct ue_sm_ctx sm;
+
+    reset();
+    active(&sm, ims);
+    assert(ue_sm_request_modify(&sm, &g_content));
+    assert(sm.mod_requested && g_mod_n == 0);
+    assert(tick(&sm, 1000) == UE_SM_RES_NONE);
+    assert(g_mod_n == 1 && sm.procedure == UE_SM_PROC_MODIFY_PDU &&
+           sm.state == UE_SM_ACTIVE && !sm.mod_requested);
+    assert(g_mod[0].pdu_session_id == (ims ? 2u : 1u));
+    assert(g_mod[0].content == &g_content);
+    assert(ims ? (g_mod[0].pti >= 128 && g_mod[0].pti <= 254)
+               : (g_mod[0].pti >= 1 && g_mod[0].pti <= 127));
+    assert(sm.pti == g_mod[0].pti && sm.next_step_deadline_ms == 17000);
+    for (unsigned k = 1; k <= 4; k++) {
+        assert(tick(&sm, 1000 + 16000u * k - 1) == UE_SM_RES_NONE);
+        assert(g_mod_n == k);
+        assert(tick(&sm, 1000 + 16000u * k) == UE_SM_RES_NONE);
+        assert(g_mod_n == k + 1);
+        assert(g_mod[k].pdu_session_id == g_mod[0].pdu_session_id);
+        assert(g_mod[k].pti == g_mod[0].pti);
+        assert(g_mod[k].content == g_mod[0].content);
+        assert(sm.mod_retx_count == k);
+        assert(sm.next_step_deadline_ms == 1000 + 16000u * (k + 1));
+    }
+    assert(tick(&sm, 1000 + 79999) == UE_SM_RES_NONE && g_mod_n == 5);
+    assert(tick(&sm, 1000 + 80000) == UE_SM_RES_MOD_ABORTED);
+    assert(g_mod_n == 5);
+    assert(sm.state == UE_SM_ACTIVE && sm.procedure == UE_SM_PROC_IDLE &&
+           sm.pti == 0 && sm.mod_retx_count == 0 && !sm.mod_requested &&
+           sm.next_step_deadline_ms == 0 && sm.mod_content == NULL);
+    assert(tick(&sm, 500000) == UE_SM_RES_NONE && g_mod_n == 5);
+}
+
+static void test_t3581_four_retx_then_abort_no_escalation(void)
+{
+    t3581_chain(false);
+    t3581_chain(true);
+    printf("  T3581: four retransmissions, the fifth expiry aborts, nothing "
+           "asked of 5GMM: host and IMS ok\n");
+}
+
+/* Held for want of a security context, the request runs no T3581 and counts
+ * no expiry; the timer starts at the send. Held by N1 (T3540, idle) it does
+ * not even start; an expiry that falls while N1 is held waits and counts
+ * once, and the fifth goes on time. */
+static void test_t3581_gates(void)
+{
+    struct ue_sm_ctx sm;
+
+    reset();
+    active(&sm, false);
+    assert(ue_sm_request_modify(&sm, &g_content));
+    assert(ue_sm_tick(&sm, 0, true, g_security, true, false) == UE_SM_RES_NONE);
+    assert(g_mod_n == 0 && sm.mod_requested && sm.procedure == UE_SM_PROC_IDLE);
+    g_security = false;
+    assert(tick(&sm, 100) == UE_SM_RES_NONE);
+    assert(sm.procedure == UE_SM_PROC_MODIFY_PDU && sm.request_unsent &&
+           g_mod_n == 0);
+    for (uint64_t t = 1000; t <= 200000; t += 7000)
+        assert(tick(&sm, t) == UE_SM_RES_NONE);
+    assert(sm.mod_retx_count == 0 && sm.next_step_deadline_ms == 0);
+    g_security = true;
+    assert(tick(&sm, 300000) == UE_SM_RES_NONE);
+    assert(g_mod_n == 1 && sm.next_step_deadline_ms == 316000);
+
+    /* the expiry falls while N1 is held: nothing leaves, one expiry */
+    assert(ue_sm_tick(&sm, 316000, true, true, true, false) == UE_SM_RES_NONE);
+    assert(g_mod_n == 1 && sm.mod_retx_count == 0);
+    assert(ue_sm_tick(&sm, 330000, true, true, true, false) == UE_SM_RES_NONE);
+    assert(g_mod_n == 1);
+    assert(ue_sm_tick(&sm, 331000, true, true, false, false) == UE_SM_RES_NONE);
+    assert(g_mod_n == 2 && sm.mod_retx_count == 1 &&
+           g_mod[1].pti == g_mod[0].pti);
+    /* the fifth expiry sends nothing and is not held */
+    sm.mod_retx_count = UE_SM_T3581_MAX_RETX;
+    sm.next_step_deadline_ms = 400000;
+    assert(ue_sm_tick(&sm, 400000, true, true, true, false) ==
+           UE_SM_RES_MOD_ABORTED);
+    assert(sm.procedure == UE_SM_PROC_IDLE && g_mod_n == 2);
+    printf("  T3581 runs from the send; N1 held holds the start and a "
+           "retransmission, not the end ok\n");
+}
+
+/* The modification ends with the network's answer, and with an abort of its
+ * PTI; a release asked for gives it up and takes its own PTI; the request
+ * is refused for a session not ACTIVE or one that is busy; the session
+ * ending takes it along. */
+static void test_t3581_stops_and_collisions(void)
+{
+    struct ue_sm_ctx sm;
+    uint8_t pti;
+
+    reset();
+    active(&sm, false);
+    assert(ue_sm_request_modify(&sm, &g_content));
+    assert(!ue_sm_request_modify(&sm, &g_content));     /* asked already */
+    assert(tick(&sm, 0) == UE_SM_RES_NONE && g_mod_n == 1);
+    assert(!ue_sm_request_modify(&sm, &g_content));     /* running */
+    assert(ue_sm_stop_modify(&sm) && sm.pti == 0 &&
+           sm.procedure == UE_SM_PROC_IDLE && sm.next_step_deadline_ms == 0);
+    assert(!ue_sm_stop_modify(&sm));
+    assert(tick(&sm, 100000) == UE_SM_RES_NONE && g_mod_n == 1);
+
+    /* the abort of a procedure by its PTI (a 5GSM STATUS) */
+    assert(ue_sm_request_modify(&sm, &g_content));
+    assert(tick(&sm, 200000) == UE_SM_RES_NONE && g_mod_n == 2);
+    assert(ue_sm_abort_procedure(&sm) == UE_SM_RES_NONE);
+    assert(sm.state == UE_SM_ACTIVE && sm.pti == 0 &&
+           sm.procedure == UE_SM_PROC_IDLE);
+
+    /* a release asked for gives the modification up */
+    assert(ue_sm_request_modify(&sm, &g_content));
+    assert(tick(&sm, 300000) == UE_SM_RES_NONE && g_mod_n == 3);
+    pti = sm.pti;
+    ue_sm_request_release_cause(&sm, 83);
+    assert(tick(&sm, 301000) == UE_SM_RES_NONE);
+    assert(sm.state == UE_SM_RELEASING && g_rel_n == 1 && g_rel[0].pti != 0 &&
+           g_rel[0].cause == 83 && sm.mod_retx_count == 0 &&
+           sm.mod_content == NULL);
+    assert(!ue_sm_request_modify(&sm, &g_content));     /* not ACTIVE */
+    (void)pti;
+
+    /* asked for, then the session goes: nothing is left to send */
+    reset();
+    active(&sm, true);
+    assert(ue_sm_request_modify(&sm, &g_content));
+    ue_sm_on_pdu_session_released(&sm);
+    assert(!sm.mod_requested && sm.state == UE_SM_INACTIVE);
+    assert(tick(&sm, 0) == UE_SM_RES_NONE && g_mod_n == 0);
+    printf("  T3581 stops with the answer, an abort or a release, and goes "
+           "with the session ok\n");
+}
+
 int main(void)
 {
     test_t3580_four_retx_then_abort();
@@ -541,6 +722,9 @@ int main(void)
     test_not_forwarded_other_no_update();
     test_t3580_expiry_never_requests_update();
     test_blocked_establishment_waits();
+    test_t3581_four_retx_then_abort_no_escalation();
+    test_t3581_gates();
+    test_t3581_stops_and_collisions();
     printf("ue_sm_test: all passed\n");
     return 0;
 }

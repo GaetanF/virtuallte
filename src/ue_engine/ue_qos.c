@@ -1351,3 +1351,41 @@ bool ue_qos_commit(struct ue_qos_model *stored, const struct ue_qos_model *work,
     (*gen)++;
     return true;
 }
+
+static bool union_list(uint8_t *dst, uint8_t *n, size_t cap, const uint8_t *src,
+                       uint8_t ns)
+{
+    for (unsigned i = 0; i < ns; i++) {
+        bool have = false;
+
+        for (unsigned j = 0; j < *n && !have; j++)
+            have = dst[j] == src[i];
+        if (have)
+            continue;
+        if (*n >= cap)
+            return false;
+        dst[(*n)++] = src[i];
+    }
+    return true;
+}
+
+bool ue_qos_repair_merge(struct ue_qos_result *dst,
+                         const struct ue_qos_result *src)
+{
+    struct ue_qos_result t = *dst;
+
+    if (!union_list(t.repair_qri, &t.n_repair_qri, sizeof(t.repair_qri),
+                    src->repair_qri, src->n_repair_qri) ||
+        !union_list(t.repair_qfi, &t.n_repair_qfi, sizeof(t.repair_qfi),
+                    src->repair_qfi, src->n_repair_qfi) ||
+        !union_list(t.repair_pf_qri, &t.n_repair_pf_qri,
+                    sizeof(t.repair_pf_qri), src->repair_pf_qri,
+                    src->n_repair_pf_qri))
+        return false;
+    if (t.cause == 0) {
+        t.cause = src->cause;
+        t.item = src->item;
+    }
+    *dst = t;
+    return true;
+}

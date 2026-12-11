@@ -40,6 +40,10 @@ struct ue_sm_pdu_session_est_result ue_network_sm_submit_establish(
 struct ue_sm_pdu_session_rel_result ue_network_sm_submit_release(
     const struct ue_sm_pdu_session_rel_request *req);
 
+/* Submit PDU SESSION MODIFICATION REQUEST via RAN transport. */
+struct ue_sm_pdu_session_mod_result ue_network_sm_submit_modify(
+    const struct ue_sm_pdu_session_mod_request *req);
+
 /*
  * Wire the adapter to the real RAN transport. Must be called before any
  * submit. Passing NULL disables uplink (submits return not-submitted).

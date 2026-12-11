@@ -335,6 +335,16 @@ struct ue_qos_result {
 };
 
 /*
+ * Add the repair of `src` to the one in `dst` that was not sent yet: the
+ * union of each list (a rule, flow or filter list already asked for is
+ * not asked twice), the cause of `dst` (the first repair found) kept. False,
+ * with *dst unchanged, when a union does not fit the lists (16 rules, 8
+ * flows, 16 rules whose filters go). Only the lists are read of `src`.
+ */
+bool ue_qos_repair_merge(struct ue_qos_result *dst,
+                         const struct ue_qos_result *src);
+
+/*
  * Apply the rule operations, then the flow operations, in order, on *work,
  * which must be a distinct object from *cur (it is overwritten with *cur
  * first). No allocation and no copy of the model on the stack.

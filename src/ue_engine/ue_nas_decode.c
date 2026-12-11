@@ -1164,6 +1164,18 @@ static int decode_sm_message(const uint8_t *pdu, size_t len,
         }
         return 0;
 
+    case NAS_MSG_PDU_SESSION_MOD_REJECT:
+        /* PDU SESSION MODIFICATION REJECT (§8.3.8): the 5GSM cause is its
+         * one mandatory IE, the Back-off timer value (37H) optional. */
+        if (len < 5) {
+            event->type = UE_NAS_EVENT_UNKNOWN;
+            return -1;
+        }
+        event->type = UE_NAS_EVENT_PDU_SESSION_MOD_REJECT;
+        event->sm_cause = pdu[4];
+        decode_sm_backoff_ie(pdu, len, event);
+        return 0;
+
     case NAS_MSG_PDU_SESSION_RELEASE_COMMAND:
         event->type = UE_NAS_EVENT_PDU_SESSION_RELEASE_CMD;
         if (len >= 5) {

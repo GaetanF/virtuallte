@@ -206,3 +206,29 @@ struct ue_sm_pdu_session_rel_result ue_network_sm_submit_release(
                        !(nas_len > 0 && send_nas_in_rrc(nas_buf, nas_len) == -2);
     return result;
 }
+
+struct ue_sm_pdu_session_mod_result ue_network_sm_submit_modify(
+    const struct ue_sm_pdu_session_mod_request *req)
+{
+    struct ue_sm_pdu_session_mod_result result;
+    uint8_t nas_buf[UE_SM_MOD_RULES_MAX + UE_SM_MOD_FLOWS_MAX + 48];
+    int nas_len;
+
+    memset(&result, 0, sizeof(result));
+    if (!req || !req->content || req->pdu_session_id < 1 ||
+        req->pdu_session_id > 15 || req->pti == 0 || req->pti == 255) {
+        result.refused = true;
+        return result;
+    }
+    nas_len = ue_nas_encode_pdu_session_mod_request(
+        nas_buf, sizeof(nas_buf), (uint8_t)req->pdu_session_id, req->pti,
+        req->content->cause, req->content->rules, req->content->rules_len,
+        req->content->flows, req->content->flows_len);
+    if (nas_len <= 0) {
+        result.refused = true;
+        return result;
+    }
+    result.submitted = !sm_signalling_held() &&
+                       send_nas_in_rrc(nas_buf, nas_len) != -2;
+    return result;
+}

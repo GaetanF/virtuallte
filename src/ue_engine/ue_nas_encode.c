@@ -1188,3 +1188,64 @@ int ue_nas_encode_pdu_session_mod_command_reject(uint8_t *b, size_t n,
 
     return ul_nas_transport_sm(b, n, psi, sm, sizeof(sm));
 }
+
+/*
+ * PDU SESSION MODIFICATION REQUEST (§8.3.7.1, table 8.3.7.1.1) as the QoS
+ * repair sends it: the header, the 5GSM cause (TV, 59H), the Requested QoS
+ * rules (TLV-E, 7AH) and the Requested QoS flow descriptions (TLV-E, 79H),
+ * in that order. The UL NAS TRANSPORT adds the PDU session ID (12H) and the
+ * Request type, a type 1 IE (octet 8-: IEI 8, spare 0, value 101
+ * "modification request", §9.11.3.47).
+ */
+int ue_nas_encode_pdu_session_mod_request(uint8_t *buf, size_t buf_len,
+                                          uint8_t psi, uint8_t pti,
+                                          uint8_t cause,
+                                          const uint8_t *rules,
+                                          size_t rules_len,
+                                          const uint8_t *flows,
+                                          size_t flows_len)
+{
+    size_t sm_len, pos = 0, sm_pos = 0;
+
+    if (!buf || (rules_len && !rules) || (flows_len && !flows) ||
+        (!rules_len && !flows_len) || rules_len > 0xFFFF - 3 ||
+        flows_len > 0xFFFF - 3 || psi < 1 || psi > 15 || pti == 0 ||
+        pti == 255)
+        return -1;
+    /* header 4, cause 2, each IE 3 + value; then the transport's 6 + 2 + 1 */
+    sm_len = 4 + 2 + (rules_len ? 3 + rules_len : 0) +
+             (flows_len ? 3 + flows_len : 0);
+    if (buf_len < 6 + sm_len + 3)
+        return -1;
+    buf[pos++] = NAS_EPD_5GMM;
+    buf[pos++] = NAS_SHT_NOT_PROTECTED;
+    buf[pos++] = 0x67;                     /* UL NAS Transport */
+    buf[pos++] = 0x01;                     /* payload container type: N1 SM */
+    buf[pos++] = (uint8_t)(sm_len >> 8);
+    buf[pos++] = (uint8_t)sm_len;
+    buf[pos + sm_pos++] = NAS_EPD_5GSM;
+    buf[pos + sm_pos++] = psi;
+    buf[pos + sm_pos++] = pti;
+    buf[pos + sm_pos++] = NAS_MSG_PDU_SESSION_MOD_REQUEST;
+    buf[pos + sm_pos++] = 0x59;            /* 5GSM cause */
+    buf[pos + sm_pos++] = cause;
+    if (rules_len) {
+        buf[pos + sm_pos++] = 0x7A;        /* Requested QoS rules */
+        buf[pos + sm_pos++] = (uint8_t)(rules_len >> 8);
+        buf[pos + sm_pos++] = (uint8_t)rules_len;
+        memcpy(buf + pos + sm_pos, rules, rules_len);
+        sm_pos += rules_len;
+    }
+    if (flows_len) {
+        buf[pos + sm_pos++] = 0x79;        /* Requested QoS flow descriptions */
+        buf[pos + sm_pos++] = (uint8_t)(flows_len >> 8);
+        buf[pos + sm_pos++] = (uint8_t)flows_len;
+        memcpy(buf + pos + sm_pos, flows, flows_len);
+        sm_pos += flows_len;
+    }
+    pos += sm_pos;
+    buf[pos++] = 0x12;                     /* PDU Session ID */
+    buf[pos++] = psi;
+    buf[pos++] = 0x85;                     /* Request type: modification */
+    return (int)pos;
+}

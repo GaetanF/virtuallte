@@ -420,6 +420,14 @@ static inline int nb_sm_est_reject(uint8_t *b, size_t cap, uint8_t psi,
                                 pti, cause, backoff_gprs3);
 }
 
+/* PDU SESSION MODIFICATION REJECT, table 8.3.8.1.1: 5GSM cause V, then the
+ * Back-off timer value 37 (GPRS timer 3), -1 for none. */
+static inline int nb_sm_mod_reject(uint8_t *b, size_t cap, uint8_t psi,
+                                   uint8_t pti, uint8_t cause, int backoff_gprs3)
+{
+    return nb__sm_cause_backoff(b, cap, 0xCA, psi, pti, cause, backoff_gprs3);
+}
+
 /* 5GSM STATUS, table 8.3.16.1.1: 5GSM cause V. */
 static inline int nb_sm_status(uint8_t *b, size_t cap, uint8_t psi,
                                uint8_t pti, uint8_t cause)
