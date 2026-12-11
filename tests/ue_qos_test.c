@@ -337,41 +337,219 @@ static void test_other_syntax_errors(void)
     printf("  b) 2, b) 5, d) 1 and d) 2 are told apart ok\n");
 }
 
-static void test_capacity_is_not_a_syntax_error(void)
+/* A create rule (QRI 9, op 001, DQR 0, 1 filter: direction UL, id 1) around
+ * the given packet filter contents, precedence 5, QFI 1. Returns the IE
+ * length. */
+static size_t one_filter_rule(uint8_t *v, const uint8_t *c, size_t cl)
 {
-    /* A filter longer than the raw copy (41 octets of contents): protocol
-     * 0x30 repeated is no valid filter, so build 0x81 + 0x82 + 0x88 +
-     * 0x89 (6+6+12+12 + 4 type octets = 40) and one more 0x85 (2) = 42. */
-    uint8_t v[3 + 1 + 2 + 42 + 2];
-    size_t n, o = 0;
+    size_t rl = 1 + 2 + cl + 2, o = 0;
+
+    v[o++] = 0x09;                      /* QRI 9 */
+    v[o++] = (uint8_t)(rl >> 8);        /* length of the rule */
+    v[o++] = (uint8_t)rl;
+    v[o++] = 0x21;                      /* op create, DQR 0, 1 filter */
+    v[o++] = 0x21;                      /* direction 10 (UL), id 1 */
+    v[o++] = (uint8_t)cl;               /* length of the contents (1 octet) */
+    memcpy(v + o, c, cl);
+    o += cl;
+    v[o++] = 0x05;                      /* precedence 5 */
+    v[o++] = 0x01;                      /* QFI 1 */
+    return o;
+}
+
+/* Contents of n octets made of whole components: IPv6 remote (18) and IPv6
+ * local (18) address/prefix, then, by n: 38 = 0x85 (2); 40 = 0x85, 0x86
+ * (2 + 2); 41 = 0x85 (2) and type of service 0x70 (3); 43 = protocol 0x30
+ * (2) and remote port range 0x51 (5). */
+static size_t contents_of(uint8_t *c, size_t n)
+{
+    size_t o = 0;
+
+    c[o++] = 0x21; memset(c + o, 0x11, 16); o += 16; c[o++] = 0x40;
+    c[o++] = 0x23; memset(c + o, 0x22, 16); o += 16; c[o++] = 0x40;
+    if (n == 38 || n == 40 || n == 41) { c[o++] = 0x85; c[o++] = 0x04; }
+    if (n == 40) { c[o++] = 0x86; c[o++] = 0x05; }
+    if (n == 41) { c[o++] = 0x70; c[o++] = 0x10; c[o++] = 0xF0; }
+    if (n == 43) {
+        c[o++] = 0x30; c[o++] = 0x11;
+        c[o++] = 0x51; c[o++] = 0x04; c[o++] = 0x00; c[o++] = 0x04; c[o++] = 0xFF;
+    }
+    assert(o == n);
+    return o;
+}
+
+static void test_filter_contents_up_to_the_legal_maximum(void)
+{
+    uint8_t c[255], v[300], out[300];
+    static const size_t sizes[] = { 38, 40, 41, 43 };
+    size_t n, vl;
+    struct ue_qos_syntax_err e;
+
+    /* The contents length is one octet (up to 255): 40 and 41 octets, the
+     * owner's local+remote IPv6 + protocol + port example (43), all kept raw
+     * and encoded back. */
+    for (size_t i = 0; i < ARRAY_LEN(sizes); i++) {
+        size_t cl = contents_of(c, sizes[i]);
+
+        vl = one_filter_rule(v, c, cl);
+        assert(parse(v, vl, &n, &e) == 0 && n == 1);
+        assert(ops[0].pf[0].len == cl && memcmp(ops[0].pf[0].raw, c, cl) == 0);
+        assert(ue_qos_encode_rules(ops, n, out, sizeof(out)) == (int)vl &&
+               memcmp(out, v, vl) == 0);
+    }
+    /* The maximum, 255 octets: protocol 17 (2) and one (S)RTP component:
+     * type, 1 entry, its length 250 and 250 octets (presence octet 0x01 and
+     * zeros). */
+    {
+        size_t o = 0;
+
+        c[o++] = 0x30; c[o++] = 0x11;
+        c[o++] = 0x91; c[o++] = 1; c[o++] = 250;
+        c[o++] = 0x01;
+        memset(c + o, 0, 249); o += 249;
+        assert(o == 255);
+        vl = one_filter_rule(v, c, 255);
+        assert(parse(v, vl, &n, &e) == 0 && n == 1 && ops[0].pf[0].len == 255);
+        assert(ue_qos_encode_rules(ops, n, out, sizeof(out)) == (int)vl &&
+               memcmp(out, v, vl) == 0);
+    }
+    /* A malformed long filter is told by its own item, never as capacity. */
+    {
+        size_t cl = contents_of(c, 43);
+
+        c[cl - 5] = 0x02;                   /* the 0x51 type becomes reserved */
+        vl = one_filter_rule(v, c, cl);
+        assert(parse(v, vl, &n, &e) == -1 && e.item == UE_QOS_ERR_D(2));
+    }
+    printf("  filter contents of 40, 41, 43 and 255 octets are kept raw ok\n");
+}
+
+static void test_rule_capacity_and_error_order(void)
+{
+    uint8_t two[8], bad[8];
+    size_t n;
     struct ue_qos_syntax_err e;
     struct ue_qos_rule_op small[1];
 
-    memset(v, 0, sizeof(v));
-    v[o++] = 0x01; v[o++] = 0x00; v[o++] = (uint8_t)(sizeof(v) - 3);
-    v[o++] = 0x21;
-    v[o++] = 0x21; v[o++] = 42;
-    v[o++] = 0x81; o += 6;
-    v[o++] = 0x82; o += 6;
-    v[o++] = 0x88; o += 12;
-    v[o++] = 0x89; o += 12;
-    v[o++] = 0x85; o += 1;
-    v[o++] = 0x05; v[o++] = 0x01;
-    assert(o == sizeof(v));
-    assert(parse(v, sizeof(v), &n, &e) == -1 && e.item == UE_QOS_ERR_CAPACITY);
+    /* More rules than the caller made room for is capacity... */
+    memcpy(two, v_delete, 4);
+    memcpy(two + 4, v_delete, 4);
+    assert(ue_qos_parse_rules(two, 8, small, 1, &n, &e) == -1 &&
+           e.item == UE_QOS_ERR_CAPACITY && n == 0);
+    /* ...but a rule that is past the room and malformed is a syntax error:
+     * its own syntax is judged first (reserved operation code 7). */
+    memcpy(bad, v_delete, 4);
+    memcpy(bad + 4, "\x01\x00\x01\xE0", 4);
+    assert(ue_qos_parse_rules(bad, 8, small, 1, &n, &e) == -1 &&
+           e.item == UE_QOS_ERR_B(5) && n == 0);
+    printf("  a rule past the room is judged for syntax before capacity ok\n");
+}
 
-    /* More rules than the caller made room for. */
-    assert(ue_qos_parse_rules(vectors[1].b, vectors[1].n, small, 1, &n, &e) == 0);
-    {
-        uint8_t two[8];
+static void test_failure_leaves_no_partial_ops(void)
+{
+    uint8_t ie[sizeof(v_create) + 4];
+    size_t n;
+    struct ue_qos_syntax_err e;
+    uint8_t zero[sizeof(ops[0])];
 
-        memcpy(two, v_delete, 4);
-        memcpy(two + 4, v_delete, 4);
-        assert(ue_qos_parse_rules(two, 8, small, 1, &n, &e) == -1 &&
-               e.item == UE_QOS_ERR_CAPACITY);
-    }
-    printf("  too long a filter and too many rules are capacity, not syntax "
+    memcpy(ie, v_create, sizeof(v_create));
+    memcpy(ie + sizeof(v_create), "\x01\x00\x01\xE0", 4);  /* reserved op */
+    memset(zero, 0, sizeof(zero));
+    assert(parse(ie, sizeof(ie), &n, &e) == -1 && n == 0);
+    /* the rule parsed before the error is not left behind */
+    assert(memcmp(&ops[0], zero, sizeof(zero)) == 0);
+    printf("  a failed parse hands back no operation ok\n");
+}
+
+static void test_qfi_zero_and_empty_lists(void)
+{
+    size_t n;
+    struct ue_qos_syntax_err e;
+    /* modify, no filter change, precedence 3, QFI octet 0 (24501.txt:40102:
+     * "The network shall not set the QFI value to 0") */
+    static const uint8_t qfi0_mod[] = { 0x01, 0x00, 0x03, 0xC0, 0x03, 0x00 };
+    /* modify, add packet filters, 0 filters: "greater than 0" for all
+     * operations but create and replace (24501.txt:40120) */
+    static const uint8_t add0[] = { 0x01, 0x00, 0x03, 0x60, 0x03, 0x01 };
+    /* modify, delete packet filters, 0 identifiers (same sentence) */
+    static const uint8_t del0[] = { 0x01, 0x00, 0x03, 0xA0, 0x03, 0x01 };
+    /* create and replace may have 0 filters */
+    static const uint8_t cre0[] = { 0x01, 0x00, 0x03, 0x20, 0x03, 0x01 };
+    static const uint8_t rep0[] = { 0x01, 0x00, 0x03, 0x80, 0x03, 0x01 };
+
+    assert(parse(qfi0_mod, sizeof(qfi0_mod), &n, &e) == -1 &&
+           e.item == UE_QOS_ERR_B(5));
+    assert(parse(add0, sizeof(add0), &n, &e) == -1 && e.item == UE_QOS_ERR_B(1));
+    assert(parse(del0, sizeof(del0), &n, &e) == -1 && e.item == UE_QOS_ERR_B(1));
+    assert(parse(cre0, sizeof(cre0), &n, &e) == 0 && n == 1 &&
+           ops[0].n_pf == 0);
+    assert(parse(rep0, sizeof(rep0), &n, &e) == 0 && n == 1 &&
+           ops[0].n_pf == 0);
+    printf("  QFI 0 on a modify and empty add/delete lists are syntax errors "
            "ok\n");
+}
+
+static void test_srtp_component_and_full_lists(void)
+{
+    /* Create rule QRI 8, one UL filter (id 1): protocol 17 and the (S)RTP
+     * multiplexed media identification component 0x91 (figures 9.11.4.13.5
+     * and .6): 2 entries, the first of 2 octets (presence octet 0x02 =
+     * PTPI, payload type 0x60), the second of 5 (0x01 = SSRCPI, SSRC). */
+    static const uint8_t srtp[] = {
+        0x08, 0x00, 0x12, 0x21,         /* QRI 8, length 18, create, 1 filter */
+        0x21, 0x0D,                     /* UL, id 1, contents 13 octets */
+        0x30, 0x11,                     /* protocol 17 */
+        0x91, 0x02,                     /* (S)RTP component, 2 entries */
+        0x02, 0x02, 0x60,               /*   entry 1: length 2, PTPI, PT 0x60 */
+        0x05, 0x01, 0x11, 0x22, 0x33, 0x44,   /* entry 2: length 5, SSRCPI, SSRC */
+        0x14, 0x03,                     /* precedence 20, QFI 3 */
+    };
+    /* the same with 3 entries announced, 2 present; and an entry of length 0 */
+    static uint8_t cnt[sizeof(srtp)], z[sizeof(srtp)];
+    uint8_t out[400], big[200];
+    size_t n, o = 0;
+    struct ue_qos_syntax_err e;
+
+    assert(parse(srtp, sizeof(srtp), &n, &e) == 0 && n == 1);
+    assert(ops[0].pf[0].len == 13 && memcmp(ops[0].pf[0].raw, srtp + 6, 13) == 0);
+    assert(ops[0].pf[0].has_proto && ops[0].pf[0].proto == 17);
+    assert(ue_qos_encode_rules(ops, n, out, sizeof(out)) == (int)sizeof(srtp) &&
+           memcmp(out, srtp, sizeof(srtp)) == 0);
+    memcpy(cnt, srtp, sizeof(srtp));
+    cnt[9] = 0x03;
+    assert(parse(cnt, sizeof(cnt), &n, &e) == -1 && e.item == UE_QOS_ERR_D(2));
+    memcpy(z, srtp, sizeof(srtp));
+    z[10] = 0x00;
+    assert(parse(z, sizeof(z), &n, &e) == -1 && e.item == UE_QOS_ERR_D(2));
+
+    /* 15 filters in one rule (match-all, UL, ids 1..15): n_pf is the field's
+     * maximum. Rule length 1 + 15*3 + 2 = 48. */
+    big[o++] = 0x0A; big[o++] = 0x00; big[o++] = 48; big[o++] = 0x2F;
+    for (unsigned i = 1; i <= 15; i++) {
+        big[o++] = (uint8_t)(0x20 | i); big[o++] = 0x01; big[o++] = 0x01;
+    }
+    big[o++] = 0x07; big[o++] = 0x02;
+    assert(parse(big, o, &n, &e) == 0 && n == 1 && ops[0].n_pf == 15 &&
+           ops[0].pf[14].id == 15 && ops[0].pf[14].dir == UE_QOS_PF_UL);
+    assert(ue_qos_encode_rules(ops, n, out, sizeof(out)) == (int)o &&
+           memcmp(out, big, o) == 0);
+    /* 15 identifiers to delete */
+    o = 0;
+    big[o++] = 0x0B; big[o++] = 0x00; big[o++] = 16; big[o++] = 0xAF;
+    for (unsigned i = 1; i <= 15; i++)
+        big[o++] = (uint8_t)i;
+    assert(parse(big, o, &n, &e) == 0 && n == 1 && ops[0].n_pf == 15 &&
+           ops[0].del_ids[14] == 15);
+    assert(ue_qos_encode_rules(ops, n, out, sizeof(out)) == (int)o &&
+           memcmp(out, big, o) == 0);
+    /* the spare bit of the QFI octet is dropped, the segregation bit kept */
+    {
+        static const uint8_t sp[] = { 0x01, 0x00, 0x03, 0xC0, 0x03, 0xC2 };
+
+        assert(parse(sp, sizeof(sp), &n, &e) == 0 && ops[0].segregation &&
+               ops[0].qfi == 2);
+    }
+    printf("  (S)RTP component, 15 filters and 15 identifiers ok\n");
 }
 
 static void test_qfi_and_5qi_are_two_fields(void)
@@ -400,7 +578,11 @@ int main(void)
     test_parse_truncated_is_syntax_error();
     test_parse_reserved_opcode_is_syntax_error();
     test_other_syntax_errors();
-    test_capacity_is_not_a_syntax_error();
+    test_filter_contents_up_to_the_legal_maximum();
+    test_rule_capacity_and_error_order();
+    test_failure_leaves_no_partial_ops();
+    test_qfi_zero_and_empty_lists();
+    test_srtp_component_and_full_lists();
     test_qfi_and_5qi_are_two_fields();
     printf("ue_qos_test: all passed\n");
     return 0;

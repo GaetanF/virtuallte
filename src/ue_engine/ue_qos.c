@@ -194,10 +194,8 @@ static size_t parse_pf(const uint8_t *p, size_t left, struct ue_qos_pf *pf,
         *item = UE_QOS_ERR_D(2);
         return 0;
     }
-    if (l > UE_QOS_PF_RAW) {
-        *item = UE_QOS_ERR_CAPACITY;
-        return 0;
-    }
+    /* l <= 255 = UE_QOS_PF_RAW: the structure walk below judges the
+     * contents, no limit of ours decides before it */
     pf->len = (uint8_t)l;
     memcpy(pf->raw, p + 2, l);
     if (!pf_walk(pf)) {
@@ -207,7 +205,7 @@ static size_t parse_pf(const uint8_t *p, size_t left, struct ue_qos_pf *pf,
     return 2 + l;
 }
 
-int ue_qos_parse_rules(const uint8_t *ie, size_t len, struct ue_qos_rule_op *ops,
+static int parse_rules(const uint8_t *ie, size_t len, struct ue_qos_rule_op *ops,
                        size_t max, size_t *n, struct ue_qos_syntax_err *err)
 {
     size_t off = 0, cnt = 0;
@@ -220,7 +218,7 @@ int ue_qos_parse_rules(const uint8_t *ie, size_t len, struct ue_qos_rule_op *ops
         return fail(err, UE_QOS_ERR_B(5));       /* no rule at all */
 
     while (off < len) {
-        struct ue_qos_rule_op *o;
+        struct ue_qos_rule_op tmpop, *o = &tmpop;
         const uint8_t *r;
         size_t rl, p, k, rest;
         uint8_t opc, npf, item = 0;
@@ -230,9 +228,6 @@ int ue_qos_parse_rules(const uint8_t *ie, size_t len, struct ue_qos_rule_op *ops
         rl = rd16(ie + off + 1);
         if (rl < 1 || rl > len - off - QR_HDR)
             return fail(err, UE_QOS_ERR_B(5));
-        if (cnt == max)
-            return fail(err, UE_QOS_ERR_CAPACITY);
-        o = &ops[cnt];
         memset(o, 0, sizeof(*o));
         r = ie + off + QR_HDR;
         o->qri = ie[off];
@@ -243,6 +238,10 @@ int ue_qos_parse_rules(const uint8_t *ie, size_t len, struct ue_qos_rule_op *ops
         o->dqr = (r[0] >> 4) & 1;
         npf = r[0] & 0x0F;
         o->n_pf = npf;
+        /* "greater than 0" for every operation but create and replace
+         * (24501.txt:40120): item b) 1 */
+        if (npf == 0 && (o->op == QR_MOD_ADD_PF || o->op == QR_MOD_DELETE_PF))
+            return fail(err, UE_QOS_ERR_B(1));
         if (o->qri == 0 && o->op != QR_DELETE)
             return fail(err, UE_QOS_ERR_B(5));   /* "no QRI assigned" */
         p = 1;
@@ -289,16 +288,36 @@ int ue_qos_parse_rules(const uint8_t *ie, size_t len, struct ue_qos_rule_op *ops
                 o->segregation = (r[p + 1] >> 6) & 1;
                 o->qfi = r[p + 1] & 0x3F;
             }
-            /* a new rule has its precedence and its QFI (24501.txt:40087,
-             * 40100), and the network never assigns QFI 0 */
-            if (o->op == QR_CREATE && (rest != 2 || o->qfi == 0))
+            /* "The network shall not set the QFI value to 0"
+             * (24501.txt:40102), whatever the operation */
+            if (o->has_qfi && o->qfi == 0)
+                return fail(err, UE_QOS_ERR_B(5));
+            /* a new rule has its precedence and its QFI (24501.txt:40084,
+             * 40103) */
+            if (o->op == QR_CREATE && rest != 2)
                 return fail(err, UE_QOS_ERR_B(5));
         }
+        if (cnt == max)                  /* its syntax is right: no room */
+            return fail(err, UE_QOS_ERR_CAPACITY);
+        ops[cnt++] = tmpop;
         off += QR_HDR + rl;
-        cnt++;
     }
     *n = cnt;
     return 0;
+}
+
+int ue_qos_parse_rules(const uint8_t *ie, size_t len, struct ue_qos_rule_op *ops,
+                       size_t max, size_t *n, struct ue_qos_syntax_err *err)
+{
+    int rc = parse_rules(ie, len, ops, max, n, err);
+
+    if (rc != 0 && ops) {
+        /* nothing of a failed IE is left to be taken for a rule */
+        memset(ops, 0, max * sizeof(*ops));
+        if (n)
+            *n = 0;
+    }
+    return rc;
 }
 
 int ue_qos_encode_rules(const struct ue_qos_rule_op *ops, size_t n,

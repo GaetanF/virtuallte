@@ -27,7 +27,8 @@
 #define UE_QOS_MAX_RULES 16
 #define UE_QOS_MAX_FLOWS 8
 #define UE_QOS_PF_POOL   32      /* filters per session */
-#define UE_QOS_PF_RAW    40      /* bytes of packet filter contents kept raw */
+#define UE_QOS_PF_RAW    255     /* bytes of packet filter contents kept raw:
+                                  * the length field is one octet (§9.11.4.13) */
 
 /* Packet filter direction (§9.11.4.13, bits 6 5 of the filter's first octet) */
 enum ue_qos_pf_dir {
@@ -146,8 +147,9 @@ struct ue_qos_rule_op {
  * (24501.txt:12118-12147): UE_QOS_ERR_B(x) is item b) x, a syntactical
  * error in QoS operations (#84); UE_QOS_ERR_D(x) is item d) x, a
  * syntactical error in packet filters (#45). UE_QOS_ERR_CAPACITY is no
- * syntax error: a packet filter longer than UE_QOS_PF_RAW, or more rules
- * than the caller made room for (#26, insufficient resources).
+ * syntax error: more rules than the caller made room for (#26,
+ * insufficient resources). A rule is judged for its syntax before the room
+ * is. Every packet filter the length field can carry fits.
  *
  * The parser is purely structural. It does not know the PDU session type or
  * the model, so item b) 1 (an empty packet filter list where the session
@@ -162,8 +164,8 @@ struct ue_qos_syntax_err { uint8_t item; };
 /*
  * Parse the value part of a QoS rules information element (the octets after
  * its IEI and two-octet length: octet 4 on, 24501.txt:39713-39769) into at
- * most `max` operations; *n is their count. 0 on success; -1 and *err on a
- * syntax error (nothing of `ops` is then to be used).
+ * most `max` operations; *n is their count. 0 on success; -1 and *err on an
+ * error: *n is then 0 and the operations parsed before it are cleared.
  */
 int ue_qos_parse_rules(const uint8_t *ie, size_t len, struct ue_qos_rule_op *ops,
                        size_t max, size_t *n, struct ue_qos_syntax_err *err);
