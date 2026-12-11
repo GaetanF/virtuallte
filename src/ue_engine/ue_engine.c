@@ -1232,6 +1232,25 @@ static bool engine_est_blocked(const struct ue_context *ctx,
 }
 
 /*
+ * A network Back-off timer value for the key of this context's session, in
+ * the scope given (§6.4.1.4.2, §6.4.1.4.3, §6.2.12): zero stops the timer for
+ * the key, deactivated blocks until switch-off.
+ */
+static void engine_bo_apply(struct ue_context *ctx, const struct ue_sm_ctx *sm,
+                            enum ue_bo_scope scope, unsigned cause,
+                            uint64_t value_ms, uint64_t now_ms)
+{
+    struct ue_bo_key k;
+
+    engine_bo_key(ctx, sm, &k);
+    ue_bo_apply_nw_timer(&ctx->backoffs, scope, &k, (uint8_t)cause, value_ms,
+                         now_ms);
+    LOG_INF(SM, "network back-off for cause #%u, dnn %s: %s", cause, k.dnn,
+            value_ms == 0 ? "stopped" :
+            value_ms == UINT64_MAX ? "until switch-off" : "started");
+}
+
+/*
  * The Back-off timer value of a network message, for the timer the cause
  * names (§6.4.1.4.2: #26, or the 5GMM cause #22, T3396 per DNN; #67, T3584 per
  * [S-NSSAI, DNN]; #69, T3585 per S-NSSAI), kept
@@ -1244,7 +1263,6 @@ static void engine_bo_start_nw_timer(struct ue_context *ctx,
                                      uint64_t now_ms)
 {
     enum ue_bo_scope scope;
-    struct ue_bo_key k;
 
     switch (cause) {
     case 22:
@@ -1261,12 +1279,111 @@ static void engine_bo_start_nw_timer(struct ue_context *ctx,
     default:
         return;
     }
+    engine_bo_apply(ctx, sm, scope, cause, value_ms, now_ms);
+}
+
+/* The back-off the UE takes for itself when the network gives none, for a
+ * rejected procedure of the respective DNN (§6.2.12: #29, #31, #38 "may use
+ * a local back-off timer that has exponential value or a default value",
+ * 24501.txt:11579-11581). The value is the implementation back-off of the
+ * retry policy, which is not there yet: no value, no entry. */
+static bool engine_local_backoff_ms(const struct ue_context *ctx,
+                                    const struct ue_sm_ctx *sm,
+                                    unsigned cause, uint64_t *ms)
+{
+    (void)ctx;
+    (void)sm;
+    (void)cause;
+    (void)ms;
+    return false;
+}
+
+static void engine_local_backoff(struct ue_context *ctx,
+                                 const struct ue_sm_ctx *sm, unsigned cause,
+                                 uint64_t now_ms)
+{
+    struct ue_bo_key k;
+    uint64_t ms;
+
+    if (!engine_local_backoff_ms(ctx, sm, cause, &ms))
+        return;
     engine_bo_key(ctx, sm, &k);
-    ue_bo_apply_nw_timer(&ctx->backoffs, scope, &k, (uint8_t)cause, value_ms,
-                         now_ms);
-    LOG_INF(SM, "network back-off for cause #%u, dnn %s: %s", cause, k.dnn,
-            value_ms == 0 ? "stopped" :
-            value_ms == UINT64_MAX ? "until switch-off" : "started");
+    ue_bo_add(&ctx->backoffs, UE_BO_DNN, &k, (uint8_t)cause, now_ms + ms,
+              false, now_ms);
+    LOG_INF(SM, "local back-off for cause #%u, dnn %s", cause, k.dnn);
+}
+
+/* The default back-off value of §6.2.12 when the network gives none and no
+ * SM Retry Timer value is configured: 12 minutes (24501.txt:13339-13343). */
+#define ENGINE_BO_DEFAULT_MS 720000u
+
+/* The causes §6.4.1.4.3 leaves out of the back-off of an establishment
+ * reject for "other causes" (24501.txt:13308-13312): the congestion causes
+ * (T3396, T3584, T3585) and the ones that ignore the IE or ask for another
+ * request. #27 has a row of its own, and #33 is left out only for an MA PDU
+ * session, which this UE does not establish. */
+static bool engine_est_cause_has_own_row(unsigned cause)
+{
+    switch (cause) {
+    case 26: case 28: case 39: case 46: case 50: case 51: case 54:
+    case 57: case 58: case 61: case 67: case 68: case 69: case 86:
+        return true;
+    default:
+        return false;
+    }
+}
+
+/*
+ * The back-off a PDU SESSION ESTABLISHMENT REJECT gives (§6.4.1.4.2,
+ * §6.4.1.4.3, §6.2.12), cause by cause:
+ *   #26, #67, #69  the congestion timers of the IE (T3396, T3584, T3585);
+ *   #28            the IE is ignored (24501.txt:13399); the PDU session type
+ *                  sent is not sent again for the DNN;
+ *   #27            the IE for [PLMN, DNN]; none: 12 minutes for it;
+ *   other causes   the IE for [PLMN, DNN, S-NSSAI] (#39, #46, #50, #51,
+ *                  #54, #57, #58, #61, #68 and #86 start none); #8, #32,
+ *                  #33 and #70 with no IE: 12 minutes; #29, #31 and #38
+ *                  with no IE: the local back-off.
+ * Any other cause without the IE starts nothing.
+ */
+static void engine_on_est_reject(struct ue_context *ctx,
+                                 const struct ue_sm_ctx *sm, unsigned cause,
+                                 bool has_bo, uint64_t bo_ms, uint64_t now_ms)
+{
+    struct ue_bo_key k;
+
+    switch (cause) {
+    case 26:
+    case 67:
+    case 69:
+        if (has_bo)
+            engine_bo_start_nw_timer(ctx, sm, cause, bo_ms, now_ms);
+        return;
+    case 28:
+        engine_bo_key(ctx, sm, &k);
+        if (k.pdu_type == 0)
+            return;
+        ue_bo_add(&ctx->backoffs, UE_BO_PDU_TYPE, &k, 28, UE_BO_FOREVER,
+                  true, now_ms);
+        LOG_INF(SM, "PDU session type %u not sent again for dnn %s "
+                "(cause #28)", (unsigned)k.pdu_type, k.dnn);
+        return;
+    case 27:
+        engine_bo_apply(ctx, sm, UE_BO_PLMN_DNN, 27,
+                        has_bo ? bo_ms : ENGINE_BO_DEFAULT_MS, now_ms);
+        return;
+    default:
+        break;
+    }
+    if (engine_est_cause_has_own_row(cause))
+        return;
+    if (has_bo)
+        engine_bo_apply(ctx, sm, UE_BO_PLMN_DNN_SNSSAI, cause, bo_ms, now_ms);
+    else if (cause == 8 || cause == 32 || cause == 33 || cause == 70)
+        engine_bo_apply(ctx, sm, UE_BO_PLMN_DNN_SNSSAI, cause,
+                        ENGINE_BO_DEFAULT_MS, now_ms);
+    else if (cause == 29 || cause == 31 || cause == 38)
+        engine_local_backoff(ctx, sm, cause, now_ms);
 }
 
 /* A PDU Session Accept or Reject answers the establishment request in
@@ -1581,7 +1698,8 @@ static void engine_on_sm_status(struct ue_context *ctx,
  * existed, so no generation moves. The congestion causes (#22, #67, #69)
  * carry a Back-off timer value that starts the timer of its scope (T3396,
  * T3584, T3585: the table blocks the next establishment for it); #90 ignores
- * it (g 6) and #91's is the back-off of §6.2.12. No retry is started and
+ * it (g 6) and #91's is the back-off of [PLMN, DNN, S-NSSAI] (g 7,
+ * §6.4.1.4.3, 24501.txt:13437). No retry is started and
  * 5GMM is not asked anything here (the one 5GMM action of the text, for #28,
  * is the caller's: it does not depend on the 5GSM message). #78 and #79 are
  * taken as the unexpected cause (g 5a, g 9: this UE is on no satellite PLMN
@@ -1608,11 +1726,16 @@ static void engine_on_est_not_forwarded(struct ue_context *ctx,
             (unsigned)event->mm_cause);
     /* The time value of the congestion causes starts the timer of its
      * scope: #22 T3396 (g 1), #67 T3584 (g 4), #69 T3585 (g 5). #90 ignores
-     * the IE (g 6); for #91 (g 7) the time value belongs to the back-off of
-     * §6.2.12, which this table does not start. */
-    if (event->has_sm_backoff)
-        engine_bo_start_nw_timer(ctx, sm, event->mm_cause,
-                                 event->sm_backoff_ms, now_ms);
+     * the IE (g 6); for #91 (g 7) the time value starts the back-off of
+     * [PLMN, DNN, S-NSSAI]. */
+    if (event->has_sm_backoff) {
+        if (event->mm_cause == 91)
+            engine_bo_apply(ctx, sm, UE_BO_PLMN_DNN_SNSSAI, 91,
+                            event->sm_backoff_ms, now_ms);
+        else
+            engine_bo_start_nw_timer(ctx, sm, event->mm_cause,
+                                     event->sm_backoff_ms, now_ms);
+    }
     if (ue_sm_abort_procedure(sm) & UE_SM_RES_EST_ABORTED)
         engine_note_est_aborted(ctx, engine_sm_kind(ctx, sm));
 }
@@ -2554,14 +2677,14 @@ static void engine_process_nas_event(struct ue_context *ctx,
         /* The network's back-off timer of the reject (§6.4.1.4.2,
          * §6.4.1.4.3) is in force before 5GSM acts on the reject, so a retry
          * it would make waits for it. */
-        if (event->has_sm_backoff) {
-            if (engine_sm_answers(&ctx->sm_ims, event))
-                engine_bo_start_nw_timer(ctx, &ctx->sm_ims, event->sm_cause,
-                                         event->sm_backoff_ms, now_ms);
-            else if (engine_sm_answers(&ctx->sm, event))
-                engine_bo_start_nw_timer(ctx, &ctx->sm, event->sm_cause,
-                                         event->sm_backoff_ms, now_ms);
-        }
+        if (engine_sm_answers(&ctx->sm_ims, event))
+            engine_on_est_reject(ctx, &ctx->sm_ims, event->sm_cause,
+                                 event->has_sm_backoff,
+                                 event->sm_backoff_ms, now_ms);
+        else if (engine_sm_answers(&ctx->sm, event))
+            engine_on_est_reject(ctx, &ctx->sm, event->sm_cause,
+                                 event->has_sm_backoff,
+                                 event->sm_backoff_ms, now_ms);
         if (engine_sm_answers(&ctx->sm_ims, event)) {
             ue_sm_on_pdu_session_reject(&ctx->sm_ims,
                                         engine_reject_cause(event->sm_cause),
@@ -2689,11 +2812,18 @@ static void engine_process_nas_event(struct ue_context *ctx,
              event->sm_cause == 69)) {
             engine_bo_start_nw_timer(ctx, sm, event->sm_cause,
                                      event->sm_backoff_ms, now_ms);
+        } else if (event->has_sm_backoff && event->sm_cause == 29) {
+            /* #29 with the IE (24501.txt:12467): [PLMN, DNN, S-NSSAI]. */
+            engine_bo_apply(ctx, sm, UE_BO_PLMN_DNN_SNSSAI, 29,
+                            event->sm_backoff_ms, now_ms);
         } else if (!event->has_sm_backoff || event->sm_cause == 39) {
             struct ue_bo_key bk;
 
             engine_bo_key(ctx, sm, &bk);
             ue_bo_on_nw_5gsm_message(&ctx->backoffs, &bk);
+            /* The network gave #29 no back-off: the local one (§6.2.12). */
+            if (event->sm_cause == 29 && !event->has_sm_backoff)
+                engine_local_backoff(ctx, sm, 29, now_ms);
         }
 
         nas_len = ue_nas_encode_pdu_session_release_complete(

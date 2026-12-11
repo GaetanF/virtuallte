@@ -1861,16 +1861,14 @@ static uint8_t ul_sm_type(const uint8_t *plain, int n, uint8_t *psi,
 #define SM_MT_REL_REQUEST 0xD1     /* §8.3.12.1, table 9.7.2 */
 
 /*
- * Repro (reject loop): once registered, every PDU session establishment is
- * answered with a protected PDU SESSION ESTABLISHMENT REJECT #27 (missing or
- * unknown DNN) that carries no back-off timer. The UE asks again at once,
- * again and again: nothing bounds the attempts. The count over 10 virtual
- * seconds is printed. The rig answers once per 100 ms step, so the count is
- * bounded by the rig's cadence, not by the UE, which asks again within the
- * wake-up that handled the reject. The change that bounds the retries
- * inverts this to at most one request.
+ * The reject loop is bounded: once registered, every PDU session
+ * establishment is answered with a protected PDU SESSION ESTABLISHMENT
+ * REJECT #27 (missing or unknown DNN) that carries no back-off timer. The
+ * UE keeps the default back-off of 12 minutes for [PLMN, DNN]
+ * (24501.txt:13351-13355) and asks once over 10 virtual seconds; before, it
+ * asked again within the wake-up that handled each reject.
  */
-static void repro_reject_loop_unbounded(void)
+static void test_reject_27_loop_is_bounded(void)
 {
     static struct engine_rig r;
     struct rig_sec s;
@@ -1905,11 +1903,13 @@ static void repro_reject_loop_unbounded(void)
     printf("  reject loop: establishment requests over 10 virtual s = %d "
            "(other uplinks %d, skipped %d) sm.state=%d\n", reqs, others,
            lost, (int)r.e.ctx.sm.state);
-    assert(reqs >= 5);
+    assert(reqs == 1);
+    assert(r.e.ctx.backoffs.e[0].used &&
+           r.e.ctx.backoffs.e[0].scope == UE_BO_PLMN_DNN);
 
     (void)ue_engine_set_radio(&r.e, false);
     rig_deinit(&r);
-    printf("  reject loop unbounded (current behaviour) ok\n");
+    printf("  reject loop bounded by the #27 back-off ok\n");
 }
 
 /*
@@ -12157,7 +12157,10 @@ static void bo_key_of(struct engine_rig *r, const struct ue_sm_ctx *sm,
     k.plmn[2] = (uint8_t)(((mnc[1] - '0') << 4) | (mnc[0] - '0'));
     strcpy(k.dnn, sm->active_dnn);
     k.sst = sm->s_nssai_sst;
-    k.pdu_type = strcmp(sm->pdu_type, "ipv4") == 0 ? 1 : 0;   /* §9.11.4.11 */
+    /* §9.11.4.11: IPv4 1, IPv6 2, IPv4v6 3 */
+    k.pdu_type = strcmp(sm->pdu_type, "ipv4") == 0 ? 1 :
+                 strcmp(sm->pdu_type, "ipv6") == 0 ? 2 :
+                 strcmp(sm->pdu_type, "ipv4v6") == 0 ? 3 : 0;
     *kp = k;
 }
 
@@ -12313,9 +12316,8 @@ static void test_reject_backoff_scopes_and_values(void)
  * The Back-off timer value of a DL NAS TRANSPORT that returns the request
  * (§5.4.5.3.3 g): #22 starts T3396 for the DNN (g 1), #67 T3584 (g 4), #69
  * T3585 (g 5). #90 ignores the IE (g 6); #91's time value is the back-off
- * of §6.4.1.4.3 for [PLMN, DNN, S-NSSAI] (24501.txt:13437), which this table
- * does not start for now: nothing is kept. The host's next establishment
- * waits for the timer.
+ * of §6.4.1.4.3 for [PLMN, DNN, S-NSSAI] (24501.txt:13437). The host's next
+ * establishment waits for the timer.
  */
 static void test_dlnas_backoff_starts_timer(void)
 {
@@ -12352,16 +12354,24 @@ static void test_dlnas_backoff_starts_timer(void)
         (void)ue_engine_set_radio(&r.e, false);
         rig_deinit(&r);
     }
-    for (unsigned i = 0; i < 2; i++) {
-        est_started(&r, &s, &psi, &pti);
-        send_est_not_forwarded(&r, &s, psi, pti, i ? 91 : 90, GPRS3_60S);
-        assert(r.e.ctx.sm.state == UE_SM_INACTIVE);
-        assert(!r.e.ctx.backoffs.e[0].used && r.e.ctx.backoffs.gen == 0);
-        (void)ue_engine_set_radio(&r.e, false);
-        rig_deinit(&r);
-    }
+    est_started(&r, &s, &psi, &pti);
+    send_est_not_forwarded(&r, &s, psi, pti, 90, GPRS3_60S);
+    assert(r.e.ctx.sm.state == UE_SM_INACTIVE);
+    assert(!r.e.ctx.backoffs.e[0].used && r.e.ctx.backoffs.gen == 0);
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+
+    est_started(&r, &s, &psi, &pti);
+    send_est_not_forwarded(&r, &s, psi, pti, 91, GPRS3_60S);
+    assert(r.e.ctx.sm.state == UE_SM_INACTIVE);
+    assert(r.e.ctx.backoffs.e[0].used && r.e.ctx.backoffs.e[0].network &&
+           r.e.ctx.backoffs.e[0].scope == UE_BO_PLMN_DNN_SNSSAI &&
+           r.e.ctx.backoffs.e[0].cause == 91);
+    assert(bo_blocked(&r, &r.e.ctx.sm));
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
     printf("  the Back-off timer value of a DL NAS TRANSPORT starts T3396, "
-           "T3584, T3585 by cause ok\n");
+           "T3584, T3585 or the #91 back-off by cause ok\n");
 }
 
 /*
@@ -17365,6 +17375,320 @@ static void test_cause28_with_t3540_t3346_and_not_registered(void)
            "registered ok\n");
 }
 
+/*
+ * The back-off rows of a PDU SESSION ESTABLISHMENT REJECT other than the
+ * congestion causes (§6.4.1.4.3, §6.2.12). The entry of a scope in the
+ * table, or NULL.
+ */
+static const struct ue_bo_entry *bo_entry(struct engine_rig *r,
+                                          enum ue_bo_scope sc)
+{
+    for (unsigned i = 0; i < UE_BO_ENTRIES && r->e.ctx.backoffs.e[i].used; i++)
+        if (r->e.ctx.backoffs.e[i].scope == sc)
+            return &r->e.ctx.backoffs.e[i];
+    return NULL;
+}
+
+static unsigned bo_used(struct engine_rig *r)
+{
+    unsigned n = 0;
+
+    for (unsigned i = 0; i < UE_BO_ENTRIES; i++)
+        n += r->e.ctx.backoffs.e[i].used;
+    return n;
+}
+
+/* A back-off of 720000 ms from now, to the millisecond of the engine's
+ * clock at the reject (the rig's time moves a little before it is read). */
+static bool bo_ends_in(struct engine_rig *r, const struct ue_bo_entry *e,
+                       uint64_t ms)
+{
+    uint64_t now = rig_now(r);
+
+    return e->until_ms <= now + ms && e->until_ms + 5000 > now + ms;
+}
+
+#define GPRS3_ZERO         0x00
+#define GPRS3_320H_X4      0xC4     /* unit 110 (320 h) x 4: 4608000 s */
+
+/* #27 without the IE: 12 minutes for [PLMN, DNN] (24501.txt:13351-13355). */
+static void test_27_without_ie_12_minutes(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint8_t psi, pti;
+    const struct ue_bo_entry *e;
+    uint64_t until;
+    int before;
+
+    est_started(&r, &s, &psi, &pti);
+    send_est_reject(&r, &s, psi, pti, 27, -1);
+    e = bo_entry(&r, UE_BO_PLMN_DNN);
+    assert(e && bo_used(&r) == 1 && e->network && e->cause == 27);
+    assert(strcmp(e->key.dnn, "internet") == 0);
+    assert(bo_ends_in(&r, e, 720000));
+    until = e->until_ms;
+    assert(bo_blocked(&r, &r.e.ctx.sm));
+    assert(ue_engine_next_deadline(&r.e) == until);
+    assert(r.e.ctx.sm.state == UE_SM_INACTIVE);
+
+    /* The radio off and on does not lift it. */
+    (void)ue_engine_set_radio(&r.e, false);
+    (void)ue_engine_set_radio(&r.e, true);
+    e = bo_entry(&r, UE_BO_PLMN_DNN);
+    assert(e && e->until_ms == until);
+
+    /* The host asks again: held to the end of the timer, then sent. */
+    before = r.ul_nas;
+    assert(ue_engine_request_connect(&r.e, "internet") == 0);
+    assert(r.ul_nas == before);
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  #27 without a Back-off timer value: 12 minutes for the DNN ok\n");
+}
+
+/* #27 with the IE: its value for [PLMN, DNN]; zero starts none;
+ * deactivated has no end; 4 x 320 h is not cut. */
+static void test_27_with_ie_plmn_dnn(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint8_t psi, pti;
+    const struct ue_bo_entry *e;
+    static const struct { int ie; uint64_t ms; } rows[] = {
+        { GPRS3_60S, 60000 },
+        { GPRS3_320H_X4, 4608000000ull },
+        { GPRS3_DEACTIVATED, UINT64_MAX },
+        { GPRS3_ZERO, 0 },
+    };
+
+    for (unsigned i = 0; i < sizeof(rows) / sizeof(rows[0]); i++) {
+        est_started(&r, &s, &psi, &pti);
+        send_est_reject(&r, &s, psi, pti, 27, rows[i].ie);
+        e = bo_entry(&r, UE_BO_PLMN_DNN);
+        if (rows[i].ms == 0) {
+            assert(!e && bo_used(&r) == 0);
+            assert(!bo_blocked(&r, &r.e.ctx.sm));
+        } else {
+            assert(e && bo_used(&r) == 1 && e->network && e->cause == 27);
+            if (rows[i].ms == UINT64_MAX)
+                assert(e->until_ms == UINT64_MAX);
+            else
+                assert(bo_ends_in(&r, e, rows[i].ms));
+            assert(bo_blocked(&r, &r.e.ctx.sm));
+        }
+        (void)ue_engine_set_radio(&r.e, false);
+        rig_deinit(&r);
+    }
+    printf("  #27 with a Back-off timer value: [PLMN, DNN], zero, "
+           "deactivated and 4 x 320 h ok\n");
+}
+
+/*
+ * #28 ignores the Back-off timer value (24501.txt:13399) and blocks the PDU
+ * session type that was sent for the DNN; another type is allowed.
+ */
+static void test_28_blocks_same_pdu_type_only(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint8_t plain[256], psi, pti, p2, t2;
+    const struct ue_bo_entry *e;
+    int before, n;
+
+    est_started(&r, &s, &psi, &pti);
+    assert(strcmp(r.e.ctx.sm.pdu_type, "ipv4") == 0);
+    send_est_reject(&r, &s, psi, pti, 28, GPRS3_60S);   /* the IE is ignored */
+    e = bo_entry(&r, UE_BO_PDU_TYPE);
+    assert(e && bo_used(&r) == 1 && e->network && e->cause == 28);
+    assert(e->until_ms == UINT64_MAX && e->key.pdu_type == 1);
+    assert(ue_bo_next_deadline(&r.e.ctx.backoffs) == UINT64_MAX);
+    assert(bo_blocked(&r, &r.e.ctx.sm));
+
+    /* IPv4 is not sent again. */
+    before = r.ul_nas;
+    assert(ue_engine_request_connect(&r.e, "internet") == 0);
+    (void)rig_pump(&r, 300, NULL);
+    (void)rig_settle(&r);
+    assert(r.ul_nas == before && r.e.ctx.sm.state == UE_SM_INACTIVE);
+
+    /* The profile's type changes to IPv6: allowed, and it leaves. */
+    strcpy(r.e.ctx.sm.pdu_type, "ipv6");
+    assert(!bo_blocked(&r, &r.e.ctx.sm));
+    assert(ue_engine_request_connect(&r.e, "internet") == 0);
+    assert(rig_wait_ul(&r, before, 3000));
+    n = rig_unprotect_ul(&r, &s, plain, sizeof(plain));
+    assert(n > 0 && ul_sm_type(plain, n, &p2, &t2) == SM_MT_EST_REQUEST);
+
+    /* The block is the network's: the radio cycle does not lift it. */
+    strcpy(r.e.ctx.sm.pdu_type, "ipv4");
+    (void)ue_engine_set_radio(&r.e, false);
+    (void)ue_engine_set_radio(&r.e, true);
+    assert(bo_entry(&r, UE_BO_PDU_TYPE) && bo_blocked(&r, &r.e.ctx.sm));
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  #28 blocks the same PDU session type only ok\n");
+}
+
+/*
+ * #8, #32, #33 and #70 without the IE: 12 minutes with the scope of the
+ * other causes (24501.txt:13339-13343); with the IE, its value.
+ */
+static void test_33_no_ie_12_minutes(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint8_t psi, pti;
+    const struct ue_bo_entry *e;
+    static const uint8_t causes[] = { 8, 32, 33, 70 };
+    uint64_t until;
+
+    for (unsigned i = 0; i < sizeof(causes); i++) {
+        est_started(&r, &s, &psi, &pti);
+        send_est_reject(&r, &s, psi, pti, causes[i], -1);
+        e = bo_entry(&r, UE_BO_PLMN_DNN_SNSSAI);
+        assert(e && bo_used(&r) == 1 && e->network && e->cause == causes[i]);
+        assert(e->key.sst == 1 && strcmp(e->key.dnn, "internet") == 0);
+        assert(bo_ends_in(&r, e, 720000));
+        assert(bo_blocked(&r, &r.e.ctx.sm));
+        if (causes[i] == 33) {
+            /* The host's wish stays: the request leaves when it ends. */
+            until = e->until_ms;
+            assert(r.e.ctx.sm.connect_requested);
+            assert_held_until_then_sent(&r, &s, until, psi);
+            assert(!bo_entry(&r, UE_BO_PLMN_DNN_SNSSAI));
+        }
+        (void)ue_engine_set_radio(&r.e, false);
+        rig_deinit(&r);
+    }
+
+    /* With the IE, its value and not 12 minutes. */
+    est_started(&r, &s, &psi, &pti);
+    send_est_reject(&r, &s, psi, pti, 33, GPRS3_60S);
+    e = bo_entry(&r, UE_BO_PLMN_DNN_SNSSAI);
+    assert(e && bo_ends_in(&r, e, 60000));
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  #8, #32, #33 and #70 without the IE: 12 minutes ok\n");
+}
+
+/*
+ * Another cause with the IE: [PLMN, DNN, S-NSSAI] with its value
+ * (24501.txt:13307-13312), except the causes of the exclusion list, which
+ * start no such timer. #91 of a DL NAS TRANSPORT (§6.4.1.4.3 for it,
+ * 24501.txt:13437) and #29 of a Release Command (24501.txt:12467) are the
+ * same row.
+ */
+static void test_other_cause_with_ie_plmn_dnn_snssai(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint8_t psi, pti, cmd[16];
+    const struct ue_bo_entry *e;
+    static const uint8_t others[] = { 29, 31, 38, 95 };
+    static const uint8_t excluded[] = { 39, 46, 50, 54, 68, 86 };
+    int cn, before;
+
+    for (unsigned i = 0; i < sizeof(others); i++) {
+        est_started(&r, &s, &psi, &pti);
+        send_est_reject(&r, &s, psi, pti, others[i], GPRS3_60S);
+        e = bo_entry(&r, UE_BO_PLMN_DNN_SNSSAI);
+        assert(e && bo_used(&r) == 1 && e->network && e->cause == others[i]);
+        assert(e->key.sst == 1 && bo_ends_in(&r, e, 60000));
+        assert(bo_blocked(&r, &r.e.ctx.sm));
+        (void)ue_engine_set_radio(&r.e, false);
+        rig_deinit(&r);
+    }
+    for (unsigned i = 0; i < sizeof(excluded); i++) {
+        est_started(&r, &s, &psi, &pti);
+        send_est_reject(&r, &s, psi, pti, excluded[i], GPRS3_60S);
+        assert(bo_used(&r) == 0 && !bo_blocked(&r, &r.e.ctx.sm));
+        (void)ue_engine_set_radio(&r.e, false);
+        rig_deinit(&r);
+    }
+
+    /* The IE says zero: none is started. Deactivated: no end. */
+    est_started(&r, &s, &psi, &pti);
+    send_est_reject(&r, &s, psi, pti, 31, GPRS3_ZERO);
+    assert(bo_used(&r) == 0);
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    est_started(&r, &s, &psi, &pti);
+    send_est_reject(&r, &s, psi, pti, 31, GPRS3_DEACTIVATED);
+    e = bo_entry(&r, UE_BO_PLMN_DNN_SNSSAI);
+    assert(e && e->until_ms == UINT64_MAX);
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+
+    /* #91 in a DL NAS TRANSPORT: its time value, the same scope. */
+    est_started(&r, &s, &psi, &pti);
+    send_est_not_forwarded(&r, &s, psi, pti, 91, GPRS3_60S);
+    e = bo_entry(&r, UE_BO_PLMN_DNN_SNSSAI);
+    assert(e && bo_used(&r) == 1 && e->cause == 91 && bo_ends_in(&r, e, 60000));
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+
+    /* #29 in a Release Command with the IE. */
+    rig_init(&r, "208010123456789");
+    psi = rig_host_session_up(&r, &s);
+    cn = nb_sm_release_command(cmd, sizeof(cmd), psi, 0, 29, GPRS3_60S);
+    assert(cn > 0);
+    before = r.ul_nas;
+    send_sm_settle(&r, &s, psi, cmd, (size_t)cn);
+    assert(rig_wait_ul(&r, before, 3000));
+    e = bo_entry(&r, UE_BO_PLMN_DNN_SNSSAI);
+    assert(e && bo_used(&r) == 1 && e->network && e->cause == 29);
+    assert(bo_ends_in(&r, e, 60000));
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  another cause with a Back-off timer value: [PLMN, DNN, "
+           "S-NSSAI] ok\n");
+}
+
+/*
+ * #29, #31 and #38 without the IE call for the UE's own back-off
+ * (24501.txt:11579-11581): its value is the implementation back-off of the
+ * retry policy, which does not exist yet, so none is started and the
+ * network's table gets nothing (no fixed value is invented).
+ */
+static void test_29_without_ie_starts_no_network_backoff(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint8_t psi, pti, cmd[16];
+    static const uint8_t causes[] = { 29, 31, 38 };
+    struct ue_bo_key k;
+    uint32_t gen;
+    int cn, before;
+
+    for (unsigned i = 0; i < sizeof(causes); i++) {
+        est_started(&r, &s, &psi, &pti);
+        gen = r.e.ctx.backoffs.gen;
+        send_est_reject(&r, &s, psi, pti, causes[i], -1);
+        assert(bo_used(&r) == 0 && r.e.ctx.backoffs.gen == gen);
+        (void)ue_engine_set_radio(&r.e, false);
+        rig_deinit(&r);
+    }
+
+    /* #29 of a Release Command without the IE: the network's timers of the
+     * session's key stop as for any command without it, and none starts. */
+    rig_init(&r, "208010123456789");
+    psi = rig_host_session_up(&r, &s);
+    r.e.ctx.data_wanted = false;          /* no new request after the release */
+    bo_key_of(&r, &r.e.ctx.sm, &k);
+    ue_bo_apply_nw_timer(&r.e.ctx.backoffs, UE_BO_DNN, &k, 26, 600000,
+                         rig_now(&r));
+    cn = nb_sm_release_command(cmd, sizeof(cmd), psi, 0, 29, -1);
+    before = r.ul_nas;
+    send_sm_settle(&r, &s, psi, cmd, (size_t)cn);
+    assert(rig_wait_ul(&r, before, 3000));
+    assert(bo_used(&r) == 0);
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  #29, #31 and #38 without the IE: the local back-off hook, "
+           "no value yet ok\n");
+}
+
 int main(void)
 {
     printf("ue_engine_ran_test\n");
@@ -17430,7 +17754,7 @@ int main(void)
     test_paging_update_d_resumes_on_dl();
     test_paging_update_without_accept_sets_nothing_up();
     test_up_state_reads_do_not_race_the_resume();
-    repro_reject_loop_unbounded();
+    test_reject_27_loop_is_bounded();
     test_loss_after_setup_complete_resets_window();
     test_three_silent_core_windows_keep_trying();
     test_unanswered_setup_keeps_registering();
@@ -17668,6 +17992,12 @@ int main(void)
     test_status_does_not_answer_an_unsent_request();
     test_follow_on_ignores_a_blocked_request();
     test_cause28_with_t3540_t3346_and_not_registered();
+    test_27_without_ie_12_minutes();
+    test_27_with_ie_plmn_dnn();
+    test_28_blocks_same_pdu_type_only();
+    test_33_no_ie_12_minutes();
+    test_other_cause_with_ie_plmn_dnn_snssai();
+    test_29_without_ie_starts_no_network_backoff();
     test_reject26_backoff_blocks_until_expiry();
     test_reject_backoff_scopes_and_values();
     test_dlnas_backoff_starts_timer();
