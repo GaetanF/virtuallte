@@ -14354,6 +14354,54 @@ static void test_trigger_m_held_by_t3346_starts_on_paging(void)
     printf("  trigger m held by T3346 starts on a paging ok\n");
 }
 
+/*
+ * REGISTERED.NON-ALLOWED-SERVICE kept over a cell loss, and the cell found
+ * is in a tracking area outside the registration area: the area goes through
+ * the tracking area logic (§5.5.1.3.2 a), the mobility update starts (it is
+ * allowed in NON-ALLOWED-SERVICE, §5.3.5.2 b 1 i and ii: it carries no Uplink
+ * data status), and no service request is made. The substate is the Accept's
+ * to change.
+ */
+static void test_non_allowed_service_cell_back_in_another_area_updates(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint8_t val[256];
+    uint8_t psi;
+
+    psi = sr_idle_ue(&r, &s);
+    sib1_send(&r, 1);                   /* in the registration area */
+    (void)rig_settle(&r);
+    assert(r.e.ctx.mm.procedure == UE_MM_PROC_IDLE &&
+           !r.e.ctx.mm.register_requested);
+    r.e.ctx.mm.substate = UE_MM_SUB_NON_ALLOWED_SERVICE;
+    r.e.ctx.data_wanted = true;
+    assert(host_ul_packet(&r) < 0);
+    (void)rig_settle(&r);
+    assert(ue_up_ul_pending_psis(&r.e.ctx.up) == (1u << psi));
+    rls_lose_cell(&r);
+    assert(r.e.ctx.mm.substate == UE_MM_SUB_NO_CELL_AVAILABLE);
+    r.answer_hb = true;
+    assert(rig_pump(&r, 8000, ran_connected));
+    sib1_send(&r, 7);                   /* the cell found: another area */
+    setups_wanted = r.setup_completes + 1;
+    assert(rig_pump(&r, 8000, setups_reached));
+    assert(r.e.ctx.mm.substate == UE_MM_SUB_NON_ALLOWED_SERVICE);
+    assert(r.e.ctx.mm.procedure == UE_MM_PROC_REGISTRATION &&
+           r.e.ctx.mm.pending_reg_trigger == UE_MM_REG_TRIGGER_MOBILITY_CHANGE);
+    {
+        size_t vlen = back_reg_request(&r, &s, val, sizeof(val));
+
+        assert(vlen > 8 && (val[3] & 7) == 2);           /* mobility updating */
+        assert(back_ie_u16(val, vlen, 0x40) < 0);        /* no Uplink data status */
+    }
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  NON-ALLOWED-SERVICE, cell back in another area: the mobility "
+           "update, no service request ok\n");
+}
+
+
 static int ul_data_target;
 
 static bool ul_data_reached(struct engine_rig *r)
@@ -14704,6 +14752,7 @@ int main(void)
     test_paging_dl_before_reject_or_release_sets_nothing_up();
     test_paging_starts_registration_held_by_t3346();
     test_rlf_in_non_allowed_service_sends_no_service_request();
+    test_non_allowed_service_cell_back_in_another_area_updates();
     test_guti_less_ul_data_follows_the_service_request_refusal();
     test_paging_held_update_resumes_on_dl();
     test_paging_update_d_resumes_on_dl();
