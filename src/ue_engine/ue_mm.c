@@ -651,8 +651,6 @@ static bool mm_start_registration_procedure(struct ue_mm_ctx *mm)
     if (mm->pending_reg_type != UE_MM_REG_INITIAL) {
         mm->update_after_local_release_owed = false;
         mm->t3512_pending = false;
-        mm->update_after_local_release_owed = false;
-        mm->t3512_pending = false;
     }
     /* An update leaves the state, and the sessions under it, alone. */
     if (mm->state != UE_MM_REGISTERED_HOME)
