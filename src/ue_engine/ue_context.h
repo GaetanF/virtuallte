@@ -112,12 +112,12 @@ struct ue_context {
      * never a time. */
     bool sti_ack_wait;
     uint32_t sti_ack_base;
-    /* The transport's LOST state was acted on (an effective radio link
-     * failure, once per loss); cleared when the state leaves LOST. */
     /* The transport state the current tick read once (engine_real_tick):
      * every decision of the tick reads this, never the live state, so one
      * tick sees one link. Outside a tick it is the last sample. */
     enum ue_ran_transport_state tick_link;
+    /* The transport's LOST state was acted on (an effective radio link
+     * failure, once per loss); cleared when the state leaves LOST. */
     bool ran_lost_seen;
 
     /*
