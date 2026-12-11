@@ -3353,6 +3353,12 @@ static void engine_handle_broadcast(struct ue_context *ctx,
 
 #ifdef VLTE_TEST_HOOKS
 static int (*engine_test_rrc_random)(uint64_t *out);
+static void (*engine_test_link_sampled)(struct ue_ran_transport_ctx *t);
+
+void ue_engine_test_set_link_sampled(void (*fn)(struct ue_ran_transport_ctx *t))
+{
+    engine_test_link_sampled = fn;
+}
 
 void ue_engine_test_set_rrc_random(int (*fn)(uint64_t *out))
 {
@@ -3813,6 +3819,7 @@ static int engine_real_tick(struct ue_context *ctx, uint64_t now_ms)
 {
     uint8_t nas_buf[8192];
     int nas_len;
+    enum ue_ran_transport_state link;
 
     /* Radio off: no RAN transport, no MM/SM, no NAS, no user plane */
     if (!ctx->radio_on) {
@@ -3820,6 +3827,15 @@ static int engine_real_tick(struct ue_context *ctx, uint64_t now_ms)
         ue_up_tick(&ctx->up, now_ms);
         return 0;
     }
+
+    /* The state of the link is read once for the tick: the RLS thread may
+     * change it at any time, and a loss seen by the radio link failure step
+     * (1b) must be the loss the lower layer failure step (5d) acts on. */
+    link = atomic_load(&ctx->ran.state);
+#ifdef VLTE_TEST_HOOKS
+    if (engine_test_link_sampled)
+        engine_test_link_sampled(&ctx->ran);
+#endif
 
     /* The periodic erasure of the forbidden tracking areas. */
     ue_forbidden_tick(&ctx->forbidden, now_ms);
@@ -3840,15 +3856,14 @@ static int engine_real_tick(struct ue_context *ctx, uint64_t now_ms)
      * acknowledged a heartbeat during the heartbeat timeout) is acted on
      * once per loss, at its edge; one missed heartbeat is not a failure.
      */
-    if (ctx->ran.state == UE_RAN_TRANSPORT_LOST) {
+    if (link == UE_RAN_TRANSPORT_LOST) {
         if (!ctx->ran_lost_seen) {
             ctx->ran_lost_seen = true;
             engine_on_effective_rlf(ctx, now_ms, true);
         }
     } else {
         /* The loss ended with a serving cell: coverage is back. */
-        if (ctx->ran_lost_seen &&
-            ctx->ran.state == UE_RAN_TRANSPORT_CONNECTED)
+        if (ctx->ran_lost_seen && link == UE_RAN_TRANSPORT_CONNECTED)
             engine_on_cell_back(ctx, now_ms);
         ctx->ran_lost_seen = false;
     }
@@ -3880,7 +3895,7 @@ static int engine_real_tick(struct ue_context *ctx, uint64_t now_ms)
         if (changed && ctx->rrc_state == UE_RRC_CONNECTED)
             engine_on_cell_change_connected(ctx, now_ms,
                                             sc.sti == ctx->ran_serving_sti_seen);
-        else if (has_cell && ctx->ran.state == UE_RAN_TRANSPORT_CONNECTED)
+        else if (has_cell && link == UE_RAN_TRANSPORT_CONNECTED)
             (void)engine_check_tai(ctx, now_ms);   /* a gNB heard before: its TAC is known */
         if (has_cell) {
             ctx->ran_serving_cell_id_seen = sc.cell_id;
@@ -4121,7 +4136,7 @@ static int engine_real_tick(struct ue_context *ctx, uint64_t now_ms)
 
     /* 5. If MM searching and RAN transport found a cell */
     if (ctx->mm.state == UE_MM_SEARCHING &&
-        ue_ran_transport_is_connected(&ctx->ran) &&
+        link == UE_RAN_TRANSPORT_CONNECTED &&
         !ctx->waiting_core_response) {
         /*
          * Do NOT submit NAS via the adapter here. Just transition MM to
@@ -4145,7 +4160,7 @@ static int engine_real_tick(struct ue_context *ctx, uint64_t now_ms)
      * Radio off erases the list and is the way out. Reported once, on the
      * edge.
      */
-    if (ue_ran_transport_is_connected(&ctx->ran) &&
+    if (link == UE_RAN_TRANSPORT_CONNECTED &&
         ctx->mm.state != UE_MM_REGISTERED_HOME &&
         engine_serving_plmn_forbidden(ctx)) {
         if (ctx->mm.substate == UE_MM_SUB_PLMN_SEARCH ||
@@ -4170,7 +4185,7 @@ static int engine_real_tick(struct ue_context *ctx, uint64_t now_ms)
      * up, though the registration is still requested.
      */
     if (ctx->rrc_state == UE_RRC_IDLE && !engine_sti_gate_closed(ctx) &&
-        ue_ran_transport_is_connected(&ctx->ran) &&
+        link == UE_RAN_TRANSPORT_CONNECTED &&
         ctx->mm.register_requested &&
         ctx->mm.procedure == UE_MM_PROC_REGISTRATION) {
         LOG_INF(RRC, "initiating RRC setup (register_requested, transport connected)");
@@ -4191,7 +4206,7 @@ static int engine_real_tick(struct ue_context *ctx, uint64_t now_ms)
      * answered with nothing to carry (as 5b-ter).
      */
     if (ue_mm_deregistration_running(&ctx->mm) && ctx->mm.dereg_unsent &&
-        !ctx->n1_connected && ue_ran_transport_is_connected(&ctx->ran)) {
+        !ctx->n1_connected && link == UE_RAN_TRANSPORT_CONNECTED) {
         if (ctx->rrc_state == UE_RRC_IDLE && !engine_sti_gate_closed(ctx)) {
             LOG_INF(RRC, "initiating RRC setup (Deregistration Request)");
             ctx->rrc_pending_cause = UE_RRC_CAUSE_MO_SIGNALLING;
@@ -4233,7 +4248,7 @@ static int engine_real_tick(struct ue_context *ctx, uint64_t now_ms)
      * has), or of one already answered with nothing to carry (as 5b-ter).
      */
     if (ue_mm_service_request_unsent(&ctx->mm) && !ctx->n1_connected &&
-        ue_ran_transport_is_connected(&ctx->ran)) {
+        link == UE_RAN_TRANSPORT_CONNECTED) {
         if (ctx->rrc_state == UE_RRC_IDLE && !engine_sti_gate_closed(ctx)) {
             LOG_INF(RRC, "initiating RRC setup (Service Request)");
             ctx->rrc_pending_cause = engine_sr_est_cause(ctx);
@@ -4354,7 +4369,7 @@ static int engine_real_tick(struct ue_context *ctx, uint64_t now_ms)
      * §5.5.1.3.7 e): its wait ends and the attempt counts. With no request
      * out (searching, or a setup not answered yet) nothing is counted.
      */
-    if (!ue_ran_transport_is_connected(&ctx->ran)) {
+    if (link != UE_RAN_TRANSPORT_CONNECTED) {
         struct ue_mm_env mm_env = engine_mm_env(ctx);
         unsigned actions = ue_mm_on_lower_layer_failure(&ctx->mm, now_ms,
                                                         &mm_env);

@@ -12126,6 +12126,81 @@ static void test_cell_change_idle_nothing(void)
     printf("  a cell change in idle starts nothing ok\n");
 }
 
+/* A registered UE with its host session and its connection up, nothing
+ * pending, on a gNB model that keeps a context per STI. hb_ms is the
+ * heartbeat interval (0: the default 1000 ms), set before the transport
+ * runs, for the tests that scale the RLS clock. Returns the host PSI. */
+static uint8_t sti_connected_ue(struct engine_rig *r, struct rig_sec *s,
+                                bool fb, uint32_t hb_ms)
+{
+    uint8_t psi;
+
+    rig_init(r, "208010123456789");
+    r->fb_mode = fb;
+    if (hb_ms)
+        r->e.ctx.ran.heartbeat_interval_ms = hb_ms;
+    assert(rig_register_accept(r, s, UE_NIA2, UE_NEA2, accept_guti_tai,
+                               sizeof(accept_guti_tai)));
+    psi = rig_host_session_establish(r, s);
+    r->e.ctx.data_wanted = false;
+    assert(r->e.ctx.n1_connected && r->e.ctx.rrc_state == UE_RRC_CONNECTED);
+    return psi;
+}
+
+/* The RLS thread declares the cell lost right after the tick read the link
+ * state: the interleaving that put the loss in two steps of one tick. */
+static bool link_lost_after_sample_fired;
+
+static void link_lost_after_sample(struct ue_ran_transport_ctx *t)
+{
+    if (link_lost_after_sample_fired)
+        return;
+    link_lost_after_sample_fired = true;
+    atomic_store(&t->state, UE_RAN_TRANSPORT_LOST);
+}
+
+/*
+ * A loss that appears between the tick's reading of the link (radio link
+ * failure step) and its lower layer failure step is one loss: the tick acts
+ * on what it read, the next tick handles the loss, as a radio link failure
+ * of a connected UE (the flag of the update f is set) and with one renewal
+ * of the identity, not two.
+ */
+static void test_loss_during_tick_is_one_rlf_while_connected(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint32_t rrc_gen0;
+
+    (void)sti_connected_ue(&r, &s, true, 0);
+    ue_ran_transport_test_set_hb_timeout(&r.e.ctx.ran, 30000);
+    rig_sync_hb(&r);
+    r.answer_hb = false;
+    rrc_gen0 = r.e.ctx.rrc_gen;
+    assert(r.e.ctx.rrc_state == UE_RRC_CONNECTED);
+
+    link_lost_after_sample_fired = false;
+    ue_engine_test_set_link_sampled(link_lost_after_sample);
+    rig_tick(&r);
+    ue_engine_test_set_link_sampled(NULL);
+    assert(link_lost_after_sample_fired && ran_lost(&r));
+    assert(r.e.ctx.rrc_state == UE_RRC_CONNECTED);   /* not acted on yet */
+    assert(!r.e.ctx.ran_lost_seen);
+
+    rig_tick(&r);
+    assert(r.e.ctx.ran_lost_seen);
+    assert(r.e.ctx.ll_failure_while_connected);
+    assert(r.e.ctx.rrc_state == UE_RRC_IDLE);
+    assert(r.e.ctx.rrc_gen == rrc_gen0 + 1);          /* one renewal */
+    rig_tick(&r);
+    assert(r.e.ctx.rrc_gen == rrc_gen0 + 1);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  a loss between two steps of a tick is one radio link failure ok\n");
+}
+
+
 /* A gNB heard before the loss: its tracking area is known when the cell
  * returns, and an area outside the registration area gives the mobility
  * update of a (not the update f of the failed connection). */
@@ -13675,6 +13750,7 @@ int main(void)
     test_cell_change_connected_runs_update_f();
     test_cell_change_uses_new_cell_tac();
     test_cell_change_idle_nothing();
+    test_loss_during_tick_is_one_rlf_while_connected();
     test_cell_change_during_setup_request_waits();
     test_cell_change_same_gnb_renews_once();
     test_back_after_idle_loss_nothing();
