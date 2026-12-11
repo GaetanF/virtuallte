@@ -1144,7 +1144,9 @@ static inline bool rig_establish_security(struct engine_rig *r,
         r->last_ul_nas[3] != 0x2d || r->last_ul_nas[4] != 16 ||
         memcmp(r->last_ul_nas + 5, s->keys.res_star, 16) != 0) {
         fprintf(stderr, "engine rig: Authentication Response not the "
-                "expected one (len %d)\n", r->last_ul_nas_len);
+                "expected one (len %d, bytes %02x %02x %02x)\n",
+                r->last_ul_nas_len, r->last_ul_nas[0], r->last_ul_nas[1],
+                r->last_ul_nas[2]);
         return false;
     }
 

@@ -21233,6 +21233,44 @@ static void test_stale_attempt_never_writes_desired(void)
     assert(!r.e.ctx.prof[0].desired_active && r.e.ctx.prof[0].intent_seq == 1);
     (void)ue_engine_set_radio(&r.e, false);
     rig_deinit(&r);
+    /* Activate, Deactivate, Activate while the first attempt is still out:
+     * the last Activate takes the attempt over; its Reject (a permanent
+     * cause) ends the attempt and leaves the wish the last command wrote,
+     * active. */
+    rig_init(&r, "208010123456789");
+    assert(rig_register(&r, &s));
+    assert(host_activate(&r, &s, &psi, &pti) == 1);
+    seq_att = r.e.ctx.prof[0].attempt_seq;
+    assert(ue_engine_set_desired(&r.e, UE_SESS_INTERNET, false, NULL) == 2);
+    assert(ue_engine_set_desired(&r.e, UE_SESS_INTERNET, true, NULL) == 3);
+    assert(r.e.ctx.prof[0].desired_active);
+    /* The last Activate takes over the attempt in flight. */
+    assert(r.e.ctx.prof[0].attempt_seq == r.e.ctx.prof[0].intent_seq);
+    assert(seq_att == 1);
+    send_est_reject(&r, &s, psi, pti, 29, -1);       /* user authentication */
+    assert(r.e.ctx.prof[0].desired_active && r.e.ctx.prof[0].intent_seq == 3);
+    assert(ue_engine_snapshot(&r.e)->host_desired);
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+
+    /* The same sequence, the attempt answered by an Accept: the session
+     * stays, the wish is the last command's, no release is asked. */
+    rig_init(&r, "208010123456789");
+    assert(rig_register(&r, &s));
+    assert(host_activate(&r, &s, &psi, &pti) == 1);
+    assert(ue_engine_set_desired(&r.e, UE_SESS_INTERNET, false, NULL) == 2);
+    assert(ue_engine_set_desired(&r.e, UE_SESS_INTERNET, true, NULL) == 3);
+    {
+        int before = r.ul_nas;
+
+        accept_request(&r, &s, psi, pti);
+        (void)rig_settle(&r);
+        assert(r.ul_nas == before && r.e.ctx.sm.state == UE_SM_ACTIVE);
+    }
+    assert(r.e.ctx.prof[0].desired_active && r.e.ctx.prof[0].intent_seq == 3);
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    (void)seq_att;
     printf("  the result of an overruled attempt never writes the wish ok\n");
 }
 
@@ -21571,7 +21609,6 @@ static void test_desired_survives_radio_cycle(void)
     assert(ue_engine_snapshot(&r.e)->host_desired);
 
     assert(rig_reregister(&r, &s));
-    before = r.ul_nas;
     (void)rig_pump(&r, 500, NULL);          /* the Registration Complete */
     before = r.ul_nas;
     assert_no_establishment(&r, 2 * 60 * 1000);   /* the T3396 entry holds */
@@ -21709,46 +21746,180 @@ static void test_host_deactivate_during_no_cell_sends_release_on_return_not_esta
            "never an establishment ok\n");
 }
 
+/* The detach has been taken: de-registered, the RRC connection released. */
+static void host_detach(struct engine_rig *r, struct rig_sec *s)
+{
+    int before = r->ul_nas;
+
+    assert(ue_engine_request_deregistration(&r->e) == 0);
+    (void)rig_settle(r);
+    assert(rig_wait_ul(r, before, 3000));
+    send_protected_settle(r, s, dereg_accept_ue, sizeof(dereg_accept_ue));
+    rig_send_rrc_release(r);
+    (void)rig_pump(r, 300, NULL);
+    assert(!r->e.ctx.mm.host_attach_wanted);
+    assert(r->e.ctx.mm.state == UE_MM_DEREGISTERED);
+}
+
+/* The host attaches: registration, then (the session wanted) the
+ * establishment request. Returns its PSI and PTI. */
+static void host_attach_and_expect_establishment(struct engine_rig *r,
+                                                 struct rig_sec *s,
+                                                 bool new_security,
+                                                 uint8_t *psi, uint8_t *pti)
+{
+    static const uint8_t accept[] = {
+        0x7e, 0x00, 0x42, 0x01, 0x01, 0x77, 0x00, 0x0b, 0xf2,
+        0x02, 0xf8, 0x10, 0x01, 0x00, 0x40, 0x00, 0x00, 0x00, 0x01
+    };
+    int before;
+
+    setups_wanted = r->setup_completes + 1;
+    assert(ue_engine_request_attach(&r->e) == 0);
+    assert(rig_pump(r, 5000, setups_reached));
+    /* A radio cycle drops the NAS security context: the network
+     * authenticates again. Otherwise the UE kept it through the
+     * de-registration: the request is protected with it, and the network's
+     * Accept under the same context. */
+    if (new_security)
+        assert(rig_establish_security(r, s, UE_NIA2, UE_NEA2));
+    before = r->ul_nas;
+    r->ul_target = before + 2;               /* the Complete, then a request */
+    rig_send_protected_dl(r, s, NAS_RIG_SHT_INT_CIPH, accept, sizeof(accept));
+    (void)rig_pump(r, 3000, rig_ul_target_reached);
+    assert(r->ul_nas == before + 2);
+    assert(last_ul_is_sm(r, s, SM_MT_EST_REQUEST, psi, pti));
+}
+
 /*
- * The host's attach wish (+CGATT=0) survives a radio cycle: no registration
- * is started when the radio comes on, so no establishment either, and
- * +CGATT=0 is the host's command that clears the wish for the session.
- * The attach registers again, and the session is not asked for.
+ * The host's detach (+CGATT=0) is the attach wish going false and nothing
+ * else: while detached, over a radio cycle too, nothing registers and no
+ * session is established. The session's own wish is the host's Activate and
+ * Deactivate alone, so the attach brings back a session that was wanted and
+ * not one the host had deactivated.
  */
 static void test_attach_not_wanted_blocks_registration_after_radio_cycle(void)
 {
     static struct engine_rig r;
     struct rig_sec s;
-    int before;
+    uint8_t psi, pti;
 
     (void)desired_session_up(&r, &s);
-    before = r.ul_nas;
-    assert(ue_engine_request_deregistration(&r.e) == 0);
-    (void)rig_settle(&r);
-    assert(rig_wait_ul(&r, before, 3000));
-    send_protected_settle(&r, &s, dereg_accept_ue, sizeof(dereg_accept_ue));
-    rig_send_rrc_release(&r);
-    (void)rig_pump(&r, 300, NULL);
-    assert(!r.e.ctx.mm.host_attach_wanted);
-    assert(!r.e.ctx.prof[0].desired_active && r.e.ctx.prof[0].intent_seq == 2);
+    host_detach(&r, &s);
+    assert(r.e.ctx.prof[0].desired_active && r.e.ctx.prof[0].intent_seq == 1);
+    assert(ue_engine_snapshot(&r.e)->host_desired);
 
     (void)ue_engine_set_radio(&r.e, false);
     (void)ue_engine_set_radio(&r.e, true);
     assert(!rig_pump(&r, 1500, rig_no_registration));
     assert(!r.e.ctx.mm.host_attach_wanted);
     assert(r.e.ctx.mm.state == UE_MM_DEREGISTERED && !r.e.ctx.mm.register_requested);
-    assert(r.e.ctx.sm.state == UE_SM_INACTIVE && !r.e.ctx.prof[0].desired_active);
+    assert(r.e.ctx.sm.state == UE_SM_INACTIVE && !r.e.ctx.sm.connect_requested);
+    assert(r.e.ctx.prof[0].desired_active && r.e.ctx.prof[0].intent_seq == 1);
     assert_no_establishment(&r, 10 * 60 * 1000);
 
-    setups_wanted = r.setup_completes + 1;
-    assert(ue_engine_request_attach(&r.e) == 0);
-    assert(rig_pump(&r, 5000, setups_reached));
-    assert(r.e.ctx.mm.host_attach_wanted && !r.e.ctx.prof[0].desired_active);
+    host_attach_and_expect_establishment(&r, &s, true, &psi, &pti);
+    assert(r.e.ctx.mm.host_attach_wanted && r.e.ctx.prof[0].desired_active);
+    accept_request(&r, &s, psi, pti);
+    assert(r.e.ctx.up.has_session);
 
     (void)ue_engine_set_radio(&r.e, false);
     rig_deinit(&r);
-    printf("  an attach not wanted holds registration and establishment "
-           "after a radio cycle ok\n");
+    printf("  a detach holds registration and establishment, the attach "
+           "brings the wanted session back ok\n");
+}
+
+/* A detach and an attach, no radio cycle: the wanted session returns. */
+static void test_detach_attach_reconnects_if_desired(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint8_t psi, pti;
+
+    (void)desired_session_up(&r, &s);
+    host_detach(&r, &s);
+    assert(r.e.ctx.sm.state == UE_SM_INACTIVE && r.e.ctx.prof[0].desired_active);
+    assert_no_establishment(&r, 5 * 60 * 1000);
+    host_attach_and_expect_establishment(&r, &s, false, &psi, &pti);
+    accept_request(&r, &s, psi, pti);
+    assert(r.e.ctx.up.has_session && r.e.ctx.prof[0].desired_active);
+    assert(r.e.ctx.prof[0].intent_seq == 1);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  a detach then an attach brings the wanted session back ok\n");
+}
+
+/*
+ * A session the host deactivated stays down across a detach and an attach:
+ * the attach registers (the host wants to be attached) and asks for no
+ * session.
+ */
+static void test_deactivated_session_stays_down_across_detach_attach(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint8_t psi, pti;
+    int before;
+
+    psi = desired_session_up(&r, &s);
+    before = r.ul_nas;
+    assert(ue_engine_set_desired(&r.e, UE_SESS_INTERNET, false, NULL) == 2);
+    (void)rig_settle(&r);
+    assert(next_ul_is_sm(&r, &s, before, SM_MT_REL_REQUEST, &psi, &pti));
+    answer_release(&r, &s, psi, pti);
+
+    host_detach(&r, &s);
+    assert(!r.e.ctx.prof[0].desired_active && r.e.ctx.prof[0].intent_seq == 2);
+    {
+        static const uint8_t accept[] = {
+            0x7e, 0x00, 0x42, 0x01, 0x01, 0x77, 0x00, 0x0b, 0xf2,
+            0x02, 0xf8, 0x10, 0x01, 0x00, 0x40, 0x00, 0x00, 0x00, 0x01
+        };
+
+        setups_wanted = r.setup_completes + 1;
+        assert(ue_engine_request_attach(&r.e) == 0);
+        assert(rig_pump(&r, 5000, setups_reached));
+        rig_send_protected_dl(&r, &s, NAS_RIG_SHT_INT_CIPH, accept,
+                              sizeof(accept));
+        assert(rig_pump(&r, 1000, rig_registered));
+    }
+    (void)rig_pump(&r, 500, NULL);           /* the Registration Complete */
+    assert(r.e.ctx.mm.host_attach_wanted);
+    assert(!r.e.ctx.prof[0].desired_active && r.e.ctx.prof[0].intent_seq == 2);
+    assert_no_establishment(&r, 10 * 60 * 1000);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  a session the host deactivated stays down across a detach "
+           "and an attach ok\n");
+}
+
+/*
+ * A 5GMM event with no radio cycle (a registration update rejected #22)
+ * does not lift the UE's own back-off: only the radio cycle, the host's
+ * action, a profile change or the network's timers do.
+ */
+static void test_5gmm_event_keeps_the_implementation_backoff(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint64_t now;
+
+    (void)desired_session_up(&r, &s);
+    now = rig_now(&r);
+    r.e.ctx.prof[0].impl.step = 2;
+    r.e.ctx.prof[0].impl.until_ms = now + 3600000;
+    r.e.ctx.prof[1].impl.step = 1;
+    update_rejected_22(&r, &s);
+    assert(r.e.ctx.prof[0].impl.step == 2 &&
+           r.e.ctx.prof[0].impl.until_ms == now + 3600000);
+    assert(r.e.ctx.prof[1].impl.step == 1);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  a 5GMM event without a radio cycle keeps the UE's own "
+           "back-off ok\n");
 }
 
 /*
@@ -22320,6 +22491,9 @@ static void run_desired_tests(void)
     test_cfun4_then_cfun1_reconnects_if_desired();
     test_host_deactivate_during_no_cell_sends_release_on_return_not_establish();
     test_attach_not_wanted_blocks_registration_after_radio_cycle();
+    test_detach_attach_reconnects_if_desired();
+    test_deactivated_session_stays_down_across_detach_attach();
+    test_5gmm_event_keeps_the_implementation_backoff();
     test_release_aborted_by_status_is_asked_again_when_not_wanted();
     test_host_wish_and_ims_wish_are_apart();
     test_profile_change_lifts_only_the_implementation_backoff();

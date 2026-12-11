@@ -6807,7 +6807,7 @@ int ue_engine_set_session_profile(struct ue_engine *engine,
     if (!engine)
         return -1;
     p = engine_prof(&engine->ctx, kind);
-    if (dnn && dnn[0] && strcmp(dnn, p->dnn) != 0) {
+    if (dnn && dnn[0] && strcasecmp(dnn, p->dnn) != 0) {
         snprintf(p->dnn, sizeof(p->dnn), "%s", dnn);
         changed = true;
     }
@@ -6951,9 +6951,12 @@ uint32_t ue_engine_take_changed(struct ue_engine *engine)
  * release of the PDU session(s) established over 3GPP access": both end
  * here, before 5GMM leaves REGISTERED, with the UE's release as reason, so
  * the drop on leaving REGISTERED finds nothing more to count. A session
- * still being established is given up. The host's wish for data goes with
- * the de-registration (27007.txt:8633, NOTE 1: no context is activated
- * again after +CGATT=0). The procedure itself starts at the next tick.
+ * still being established is given up. The detach is the host's attach
+ * wish going false (27007.txt:8633, NOTE 1: no context is activated again
+ * while detached): nothing registers and nothing establishes until the host
+ * attaches. The session's own wish (desired) is the host's Activate and
+ * Deactivate alone and is left as it is, so an attach brings back what was
+ * wanted. The procedure itself starts at the next tick.
  */
 int ue_engine_request_deregistration(struct ue_engine *e)
 {
@@ -6962,9 +6965,8 @@ int ue_engine_request_deregistration(struct ue_engine *e)
     if (!e)
         return -1;
     ctx = &e->ctx;
-    /* The host's own command: the wish for the session goes with it. */
-    ctx->prof[0].desired_active = false;
-    ctx->prof[0].intent_seq++;
+    /* The attach wish only; the session's wish is not this command's. */
+    ctx->mm.host_attach_wanted = false;
     engine_drop_session(ctx, UE_SESS_INTERNET, UE_DROP_UE_RELEASE, 0);
     if (ctx->sm.state != UE_SM_INACTIVE)
         ue_sm_on_local_release(&ctx->sm);
