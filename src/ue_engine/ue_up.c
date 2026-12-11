@@ -15,6 +15,7 @@
 #include "ue_up.h"
 #include "ue_ran_transport.h"
 
+#include <stdint.h>
 #include <string.h>
 
 #include "../common/log.h"
@@ -437,23 +438,22 @@ int ue_up_tick(struct ue_up_ctx *up, uint64_t now_ms)
     if (!up)
         return -1;
 
-    /* State transitions based on transport availability */
+    /* State transitions based on transport availability. The state and
+     * idle_suspended are also written by the RLS thread (the first downlink
+     * PDU of a released session, under the lock), so the decision is read
+     * and written in one critical section. */
     if (up->has_session && up->transport) {
         bool connected = ue_ran_transport_is_connected(up->transport);
-        enum ue_up_state next = up->state;
 
+        pthread_mutex_lock(&up->lock);
         if (up->state == UE_UP_BINDING && connected && !up->idle_suspended)
-            next = UE_UP_ACTIVE;
+            up->state = UE_UP_ACTIVE;
         else if (up->state == UE_UP_ACTIVE && !connected)
-            next = UE_UP_SUSPENDED;
+            up->state = UE_UP_SUSPENDED;
         else if (up->state == UE_UP_SUSPENDED && connected &&
                  !up->idle_suspended)
-            next = UE_UP_ACTIVE;
-        if (next != up->state) {
-            pthread_mutex_lock(&up->lock);
-            up->state = next;
-            pthread_mutex_unlock(&up->lock);
-        }
+            up->state = UE_UP_ACTIVE;
+        pthread_mutex_unlock(&up->lock);
     }
 
     /*
@@ -501,9 +501,8 @@ uint16_t ue_up_ul_pending_psis(const struct ue_up_ctx *up)
     return up ? atomic_load(&up->ul_pending_psis) : 0;
 }
 
-/* Read without up->lock: bind and unbind run on the engine thread only (the
- * one that calls this), and the other readers are the data paths, which
- * read under the lock and never write `used`. */
+/* Read without up->lock: `used` is written by bind and unbind on the engine
+ * thread only (the one that calls this); the data paths never write it. */
 uint16_t ue_up_session_psis(const struct ue_up_ctx *up)
 {
     uint16_t psis = 0;
@@ -516,15 +515,41 @@ uint16_t ue_up_session_psis(const struct ue_up_ctx *up)
     return psis;
 }
 
+/* The lock of a user plane read through a const pointer: taking it changes
+ * no state of the context. */
+static pthread_mutex_t *up_lock_of(const struct ue_up_ctx *up)
+{
+    return (pthread_mutex_t *)(uintptr_t)&up->lock;
+}
+
 bool ue_up_user_plane_set_up(const struct ue_up_ctx *up)
 {
-    /* Engine thread, the only writer of the sessions (see above). */
+    bool set_up = false;
+
+    /* `released` is also written by the RLS thread (the first downlink PDU
+     * of a session the network set up), under the lock. */
     if (!up)
         return false;
+    pthread_mutex_lock(up_lock_of(up));
     for (int i = 1; i <= 15; i++)
-        if (up->sessions[i].used && !up->sessions[i].released)
-            return true;
-    return false;
+        if (up->sessions[i].used && !up->sessions[i].released) {
+            set_up = true;
+            break;
+        }
+    pthread_mutex_unlock(up_lock_of(up));
+    return set_up;
+}
+
+enum ue_up_state ue_up_get_state(const struct ue_up_ctx *up)
+{
+    enum ue_up_state state;
+
+    if (!up)
+        return UE_UP_IDLE;
+    pthread_mutex_lock(up_lock_of(up));
+    state = up->state;
+    pthread_mutex_unlock(up_lock_of(up));
+    return state;
 }
 
 void ue_up_ul_forget(struct ue_up_ctx *up, uint16_t psis)
@@ -639,10 +664,9 @@ void ue_up_deinit(struct ue_up_ctx *up)
     memset(up, 0, sizeof(*up));
 }
 
-/* Engine thread (the only writer): no lock needed to read. */
 bool ue_up_is_active(const struct ue_up_ctx *up)
 {
-    return up && up->state == UE_UP_ACTIVE && up->has_session;
+    return up && up->has_session && ue_up_get_state(up) == UE_UP_ACTIVE;
 }
 
 const struct ue_up_session *ue_up_get_session(const struct ue_up_ctx *up)

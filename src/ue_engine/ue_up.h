@@ -107,13 +107,18 @@ typedef int (*ue_up_internal_downlink_cb)(int psi,
  */
 struct ue_up_ctx {
     /*
-     * Guards every field below. The engine thread is the only writer of the
-     * sessions, the state and the transport link (always under lock), so it
-     * reads them without it. The data paths take it: uplink senders (MBIM
-     * uplink worker, IMS) to pick the session, the RLS thread to route the
-     * downlink and call the callbacks, which are non-blocking (MBIM DL FIFO,
-     * IMS queue). Network I/O (sendto) runs outside it, and the engine's
-     * own lock is not involved: data never waits for an engine tick.
+     * Guards every field below, except the ones only the engine thread
+     * writes (session binding, `used`, `has_session`, the transport link).
+     * The sessions' `released` flag, `idle_suspended` and `state` are also
+     * written by the RLS thread (the first downlink PDU of a session the
+     * network set up), so every reader takes the lock: the engine too
+     * (ue_up_get_state, ue_up_user_plane_set_up, ue_up_is_active). The
+     * data paths take it: uplink senders (MBIM uplink worker, IMS) to pick
+     * the session, the RLS thread to route the downlink and call the
+     * callbacks, which are non-blocking (MBIM DL FIFO, IMS queue). It is a
+     * leaf lock: nothing else is taken under it but those callbacks.
+     * Network I/O (sendto) runs outside it, and the engine's own lock is
+     * not involved: data never waits for an engine tick.
      */
     pthread_mutex_t lock;
 
@@ -344,6 +349,9 @@ void ue_up_ul_forget(struct ue_up_ctx *up, uint16_t psis);
 
 /* Some session's user plane is set up (one not released). */
 bool ue_up_user_plane_set_up(const struct ue_up_ctx *up);
+
+/* The state, read under the lock (the RLS thread resumes sessions). */
+enum ue_up_state ue_up_get_state(const struct ue_up_ctx *up);
 
 /* The latch, and the PDU sessions it holds data for (engine tick). */
 bool ue_up_ul_pending(const struct ue_up_ctx *up);

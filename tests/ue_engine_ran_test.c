@@ -124,6 +124,18 @@ static bool setup_requested(struct engine_rig *r)
     return r->setup_requests == 1;
 }
 
+/* The user plane's released flag, read under its lock: the RLS thread resumes
+ * a session on its first downlink PDU, the test thread reads it. */
+static bool up_released(struct ue_up_ctx *up, int psi)
+{
+    bool v;
+
+    pthread_mutex_lock(&up->lock);
+    v = up->sessions[psi].released;
+    pthread_mutex_unlock(&up->lock);
+    return v;
+}
+
 /*
  * The UE has sent its RRCSetupRequest and waits for RRCSetup: a BCCH-DL-SCH
  * {0x20} (what a DL-CCCH RRCSetup looks like) and a PCCH 7e 00 44 03 (a
@@ -480,10 +492,10 @@ static void test_forget_drops_host_binding(void)
     (void)rc;
     printf("  radio off: has_session=%d host_psi=%d up.state=%d\n",
            (int)r.e.ctx.up.has_session, r.e.ctx.up.host_psi,
-           (int)r.e.ctx.up.state);
+           (int)ue_up_get_state(&r.e.ctx.up));
     assert(!r.e.ctx.up.has_session);
     assert(r.e.ctx.up.host_psi == 0);
-    assert(r.e.ctx.up.state == UE_UP_IDLE);
+    assert(ue_up_get_state(&r.e.ctx.up) == UE_UP_IDLE);
 
     rig_deinit(&r);
     printf("  forgetting the network context drops the host binding ok\n");
@@ -6928,7 +6940,7 @@ static void test_rls_loss_keeps_registration(void)
            "ll=%d t3512=%d\n", (int)r.e.ctx.mm.state,
            (int)r.e.ctx.mm.substate, (int)r.e.ctx.mm.update_status,
            r.e.ctx.guti_len, (int)r.e.ctx.nas_sec.active,
-           (int)r.e.ctx.sm.state, (int)r.e.ctx.up.state,
+           (int)r.e.ctx.sm.state, (int)ue_up_get_state(&r.e.ctx.up),
            (unsigned)ue_engine_snapshot(&r.e)->host_session_gen,
            (int)r.e.ctx.ll_failure_while_connected,
            (int)ue_nas_timer_running(&r.e.ctx.mm.timers.t3512));
@@ -6937,7 +6949,7 @@ static void test_rls_loss_keeps_registration(void)
     assert(r.e.ctx.mm.update_status == UE_5U1_UPDATED);
     assert(r.e.ctx.guti_len > 0 && r.e.ctx.nas_sec.active);
     assert(r.e.ctx.sm.state == UE_SM_ACTIVE);
-    assert(r.e.ctx.up.state == UE_UP_SUSPENDED && r.e.ctx.up.has_session);
+    assert(ue_up_get_state(&r.e.ctx.up) == UE_UP_SUSPENDED && r.e.ctx.up.has_session);
     assert(ue_engine_snapshot(&r.e)->host_session_gen == gen0);
     assert(ue_engine_snapshot(&r.e)->ims_session_gen == ims0);
     assert(r.e.ctx.ll_failure_while_connected);
@@ -6988,7 +7000,7 @@ static void test_rls_loss_in_idle_no_ll_flag(void)
     assert(r.e.ctx.mm.substate == UE_MM_SUB_NO_CELL_AVAILABLE);
     assert(!r.e.ctx.ll_failure_while_connected);
     assert(r.e.ctx.sm.state == UE_SM_ACTIVE);
-    assert(r.e.ctx.up.state == UE_UP_SUSPENDED);
+    assert(ue_up_get_state(&r.e.ctx.up) == UE_UP_SUSPENDED);
     assert(ue_nas_timer_running(&r.e.ctx.mm.timers.t3512));
 
     (void)ue_engine_set_radio(&r.e, false);
@@ -7073,7 +7085,7 @@ static void test_rls_loss_latches_ul_and_defers_t3512(void)
     assert(r.e.ctx.mm.substate == UE_MM_SUB_NO_CELL_AVAILABLE);
     assert(r.setup_requests == setups && r.ul_nas == uls);
     assert(ue_up_ul_pending(&r.e.ctx.up));
-    assert(r.e.ctx.up.state == UE_UP_SUSPENDED);
+    assert(ue_up_get_state(&r.e.ctx.up) == UE_UP_SUSPENDED);
 
     (void)ue_engine_set_radio(&r.e, false);
     rig_deinit(&r);
@@ -7142,8 +7154,8 @@ static void test_rls_loss_keeps_ims_session(void)
     assert(r.e.ctx.sm.state == UE_SM_ACTIVE);
     assert(ue_engine_snapshot(&r.e)->host_session_gen == gen0);
     assert(ue_engine_snapshot(&r.e)->ims_session_gen == ims0);
-    assert(r.e.ctx.up.sessions[ims].used && r.e.ctx.up.sessions[ims].released);
-    assert(r.e.ctx.up.state == UE_UP_SUSPENDED);
+    assert(r.e.ctx.up.sessions[ims].used && up_released(&r.e.ctx.up, ims));
+    assert(ue_up_get_state(&r.e.ctx.up) == UE_UP_SUSPENDED);
 
     (void)ue_engine_set_radio(&r.e, false);
     rig_deinit(&r);
@@ -7656,7 +7668,7 @@ static void test_red_only_t3540_expiry_releases_and_updates(void)
 
     rig_init(&r, "208010123456789");
     assert(rig_register(&r, &s));
-    assert(r.e.ctx.up.state != UE_UP_ACTIVE);
+    assert(ue_up_get_state(&r.e.ctx.up) != UE_UP_ACTIVE);
     setups = r.setup_requests;
 
     red_command_answered(&r, &s, true, true);    /* D3, no other IE */
@@ -7733,7 +7745,7 @@ static void test_red_t3540_stopped_by_user_plane(void)
     assert(ue_nas_timer_running(&r.e.ctx.mm.timers.t3540));
     bind_host_session(&r.e);
     rig_tick(&r);                     /* the engine's next tick */
-    assert(r.e.ctx.up.state == UE_UP_ACTIVE);
+    assert(ue_up_get_state(&r.e.ctx.up) == UE_UP_ACTIVE);
     assert(!ue_nas_timer_running(&r.e.ctx.mm.timers.t3540));
     assert(r.e.ctx.mm.config_update_registration_pending);
 
@@ -10064,7 +10076,7 @@ static void test_t3540_after_accept_stopped_by_user_plane(void)
     rig_registered_in_t3540(&r, &s);
     bind_host_session(&r.e);
     rig_tick(&r);
-    assert(r.e.ctx.up.state == UE_UP_ACTIVE);
+    assert(ue_up_get_state(&r.e.ctx.up) == UE_UP_ACTIVE);
     assert(!ue_nas_timer_running(&r.e.ctx.mm.timers.t3540));
     (void)ue_engine_set_radio(&r.e, false);
     rig_deinit(&r);
@@ -10325,7 +10337,7 @@ static void test_ul_data_in_idle_triggers_one_sr(void)
 
     psi = sr_idle_ue(&r, &s);
     req0 = r.setup_requests;
-    assert(r.e.ctx.up.state == UE_UP_SUSPENDED);
+    assert(ue_up_get_state(&r.e.ctx.up) == UE_UP_SUSPENDED);
     assert(r.e.ctx.sm.state == UE_SM_ACTIVE && r.e.ctx.up.has_session);
     host_gen = ue_engine_snapshot(&r.e)->host_session_gen;
     w.r = &r;
@@ -10350,7 +10362,7 @@ static void test_ul_data_in_idle_triggers_one_sr(void)
 
     sr_accept(&r, &s, psi);
     assert(r.e.ctx.mm.procedure == UE_MM_PROC_IDLE);
-    assert(r.e.ctx.up.state == UE_UP_ACTIVE && !ue_up_ul_pending(&r.e.ctx.up));
+    assert(ue_up_get_state(&r.e.ctx.up) == UE_UP_ACTIVE && !ue_up_ul_pending(&r.e.ctx.up));
     assert(!ue_nas_timer_running(&r.e.ctx.mm.timers.t3540));
     assert(ue_engine_snapshot(&r.e)->host_session_gen == host_gen);
     sent = r.e.ctx.up.ul_packets;
@@ -10494,8 +10506,8 @@ static void test_ims_data_in_idle_resumes_its_session_only(void)
     host = r.e.ctx.up.host_psi;
     rig_send_rrc_release(&r);
     assert(rig_pump(&r, 3000, rrc_idle));
-    assert(r.e.ctx.up.sessions[ims].released &&
-           r.e.ctx.up.sessions[host].released);
+    assert(up_released(&r.e.ctx.up, ims) &&
+           up_released(&r.e.ctx.up, host));
     w.r = &r;
     ue_up_set_wake(&r.e.ctx.up, wake_count_cb, &w);
     setups_wanted = r.setup_completes + 1;
@@ -10512,9 +10524,9 @@ static void test_ims_data_in_idle_resumes_its_session_only(void)
                            (uint16_t)((1u << host) | (1u << ims)));
     assert(an > 0);
     send_protected_settle(&r, &s, acc, (size_t)an);
-    assert(!r.e.ctx.up.sessions[ims].released &&
-           r.e.ctx.up.sessions[host].released);
-    assert(r.e.ctx.up.state == UE_UP_SUSPENDED);
+    assert(!up_released(&r.e.ctx.up, ims) &&
+           up_released(&r.e.ctx.up, host));
+    assert(ue_up_get_state(&r.e.ctx.up) == UE_UP_SUSPENDED);
     assert(!ue_up_ul_pending(&r.e.ctx.up));
     ue_up_set_wake(&r.e.ctx.up, NULL, NULL);
     (void)ue_engine_set_radio(&r.e, false);
@@ -10566,7 +10578,7 @@ static void test_ul_data_in_connected_mode_sends_sr(void)
     sr_start(&r, UE_SR_SIGNALLING, false, false, 0);
     sr_accept(&r, &s, psi);
     assert(r.e.ctx.mm.procedure == UE_MM_PROC_IDLE && r.e.ctx.n1_connected);
-    assert(r.e.ctx.up.state == UE_UP_SUSPENDED);     /* no user plane yet */
+    assert(ue_up_get_state(&r.e.ctx.up) == UE_UP_SUSPENDED);     /* no user plane yet */
     req0 = r.setup_requests;
     before = r.ul_nas;
     assert(host_ul_packet(&r) < 0);
@@ -10582,7 +10594,7 @@ static void test_ul_data_in_connected_mode_sends_sr(void)
     assert(r.e.ctx.mm.procedure == UE_MM_PROC_SERVICE_REQUEST);
     assert(ue_nas_timer_running(&r.e.ctx.mm.timers.t3517));
     sr_accept(&r, &s, psi);
-    assert(r.e.ctx.up.state == UE_UP_ACTIVE && !ue_up_ul_pending(&r.e.ctx.up));
+    assert(ue_up_get_state(&r.e.ctx.up) == UE_UP_ACTIVE && !ue_up_ul_pending(&r.e.ctx.up));
     assert(!ue_nas_timer_running(&r.e.ctx.mm.timers.t3540));   /* §5.3.1.3 f 4 */
     assert(host_ul_packet(&r) == 0);
     (void)ue_engine_set_radio(&r.e, false);
@@ -10654,7 +10666,7 @@ static void test_reactivation_failure_does_not_loop(void)
                               (uint16_t)(1u << psi));
     assert(an > 0);
     send_protected_settle(&r, &s, acc, (size_t)an);
-    assert(r.e.ctx.up.state == UE_UP_SUSPENDED);
+    assert(ue_up_get_state(&r.e.ctx.up) == UE_UP_SUSPENDED);
     assert(!ue_up_ul_pending(&r.e.ctx.up));
     assert(r.e.ctx.mm.procedure == UE_MM_PROC_IDLE);
     /* More data on the connection: dropped, no request, no wake-up. */
@@ -10664,7 +10676,7 @@ static void test_reactivation_failure_does_not_loop(void)
     assert(atomic_load(&w.n) == 1 && !ue_up_ul_pending(&r.e.ctx.up));
     (void)rig_pump(&r, 300, NULL);
     assert(r.e.ctx.mm.procedure == UE_MM_PROC_IDLE &&
-           r.e.ctx.up.state == UE_UP_SUSPENDED);
+           ue_up_get_state(&r.e.ctx.up) == UE_UP_SUSPENDED);
     /* The connection ends: nothing asks for the next one. */
     rig_send_rrc_release(&r);
     assert(rig_pump(&r, 3000, rrc_idle));
@@ -11518,7 +11530,7 @@ static void test_back_after_connected_loss_runs_update_f(void)
            r.e.ctx.mm.update_status == UE_5U1_UPDATED);
     assert(r.e.ctx.sm.state == UE_SM_ACTIVE && r.e.ctx.up.has_session);
     assert(ue_engine_snapshot(&r.e)->host_session_gen == gen0);
-    assert(r.e.ctx.up.state == UE_UP_SUSPENDED);
+    assert(ue_up_get_state(&r.e.ctx.up) == UE_UP_SUSPENDED);
 
     (void)ue_engine_set_radio(&r.e, false);
     rig_deinit(&r);
@@ -11586,7 +11598,7 @@ static void test_back_with_pending_ul_runs_sr(void)
     sr_accept(&r, &s, psi);
     assert(r.e.ctx.mm.procedure == UE_MM_PROC_IDLE);
     assert(!ue_up_ul_pending(&r.e.ctx.up));
-    assert(r.e.ctx.up.state == UE_UP_ACTIVE);
+    assert(ue_up_get_state(&r.e.ctx.up) == UE_UP_ACTIVE);
 
     (void)ue_engine_set_radio(&r.e, false);
     rig_deinit(&r);
@@ -11828,8 +11840,8 @@ static void test_back_update_status_covers_host_and_ims(void)
     assert(back_ie_u16(val, vlen, 0x40) == (1 << ims));
 
     back_update_accept(&r, &s, (uint16_t)((1u << host) | (1u << ims)));
-    assert(!r.e.ctx.up.sessions[ims].released &&
-           r.e.ctx.up.sessions[host].released);
+    assert(!up_released(&r.e.ctx.up, ims) &&
+           up_released(&r.e.ctx.up, host));
     assert(!ue_up_ul_pending(&r.e.ctx.up));
     assert(r.e.ctx.sm.state == UE_SM_ACTIVE && r.e.ctx.ims_pdu_active);
 
@@ -13383,7 +13395,7 @@ static void test_ul_data_after_update_f_sends_sr(void)
     assert(rig_pump(&r, 8000, back_setup_left));
     assert(rig_pump(&r, 3000, setups_reached));
     back_update_accept(&r, &s, (uint16_t)(1u << psi));
-    assert(r.e.ctx.up.state == UE_UP_SUSPENDED);
+    assert(ue_up_get_state(&r.e.ctx.up) == UE_UP_SUSPENDED);
     assert(ue_nas_timer_running(&r.e.ctx.mm.timers.t3540));
 
     before = r.ul_nas;
@@ -13544,8 +13556,8 @@ static int sr_ie_u16(const uint8_t *m, size_t n, uint8_t iei)
 }
 
 struct paging_dl_count {
-    int psi;
-    int n;
+    atomic_int psi;
+    atomic_int n;
 };
 
 static int paging_dl_cb(int psi, const uint8_t *data, size_t len, void *arg)
@@ -13568,7 +13580,7 @@ static bool paging_t3540_stopped(struct engine_rig *r)
 
 static bool paging_host_up(struct engine_rig *r)
 {
-    return !r->e.ctx.up.sessions[r->e.ctx.up.host_psi].released;
+    return !up_released(&r->e.ctx.up, r->e.ctx.up.host_psi);
 }
 
 static bool paging_dl_reached(struct engine_rig *r)
@@ -13626,14 +13638,14 @@ static void test_paging_triggers_mt_sr(void)
     ue_up_set_internal_downlink_callback(&r.e.ctx.up, paging_dl_cb, &cnt);
     rig_send_rrc_release(&r);
     assert(rig_pump(&r, 3000, rrc_idle));
-    assert(r.e.ctx.up.sessions[ims].released &&
-           r.e.ctx.up.sessions[host].released);
-    assert(r.e.ctx.up.state == UE_UP_SUSPENDED);
+    assert(up_released(&r.e.ctx.up, ims) &&
+           up_released(&r.e.ctx.up, host));
+    assert(ue_up_get_state(&r.e.ctx.up) == UE_UP_SUSPENDED);
 
     /* a downlink PDU in 5GMM-IDLE sets nothing up */
     rig_send_dl_data(&r, ims, pkt, sizeof(pkt));
     assert(rig_pump(&r, 3000, paging_dl_reached));
-    assert(r.e.ctx.up.sessions[ims].released);
+    assert(up_released(&r.e.ctx.up, ims));
     cnt.n = 0;
 
     req0 = r.setup_requests;
@@ -13667,20 +13679,20 @@ static void test_paging_triggers_mt_sr(void)
      * until a downlink PDU of one comes (the lower layers' indication,
      * §5.3.1.3 f 5), and T3540 runs meanwhile, as for any Accept that sets
      * nothing up. */
-    assert(r.e.ctx.up.state == UE_UP_SUSPENDED &&
-           r.e.ctx.up.sessions[ims].released &&
-           r.e.ctx.up.sessions[host].released);
+    assert(ue_up_get_state(&r.e.ctx.up) == UE_UP_SUSPENDED &&
+           up_released(&r.e.ctx.up, ims) &&
+           up_released(&r.e.ctx.up, host));
     assert(ue_nas_timer_running(&r.e.ctx.mm.timers.t3540));
     rig_send_dl_data(&r, ims, pkt, sizeof(pkt));
     assert(rig_pump(&r, 3000, paging_dl_reached));
     assert(cnt.n == 1 && cnt.psi == ims);
-    assert(!r.e.ctx.up.sessions[ims].released &&
-           r.e.ctx.up.sessions[host].released);
+    assert(!up_released(&r.e.ctx.up, ims) &&
+           up_released(&r.e.ctx.up, host));
     assert(rig_pump(&r, 3000, paging_t3540_stopped));   /* the user plane rose */
     /* the host's session comes up with its own first downlink PDU */
     rig_send_dl_data(&r, host, pkt, sizeof(pkt));
     assert(rig_pump(&r, 3000, paging_host_up));
-    assert(r.e.ctx.up.state == UE_UP_ACTIVE);
+    assert(ue_up_get_state(&r.e.ctx.up) == UE_UP_ACTIVE);
     ue_up_set_internal_downlink_callback(&r.e.ctx.up, NULL, NULL);
     (void)ue_engine_set_radio(&r.e, false);
     rig_deinit(&r);
@@ -13835,7 +13847,7 @@ static void test_paging_answered_while_t3346_runs(void)
 
     sr_accept(&r, &s, psi);
     assert(r.e.ctx.mm.procedure == UE_MM_PROC_IDLE);
-    assert(r.e.ctx.up.state == UE_UP_ACTIVE);
+    assert(ue_up_get_state(&r.e.ctx.up) == UE_UP_ACTIVE);
     assert(ue_nas_timer_running(&r.e.ctx.mm.timers.t3346) &&
            r.e.ctx.mm.timers.t3346.expires_ms == t3346_end);
     /* no other request of the kind starts on the connection or after it */
@@ -14051,8 +14063,8 @@ static void test_paging_stale_accept_not_for_newer_sr(void)
     assert(r.e.ctx.rrc_gen == gen0);
     assert(r.e.ctx.mm.procedure == UE_MM_PROC_SERVICE_REQUEST &&
            ue_mm_service_request_unsent(&r.e.ctx.mm));
-    assert(r.e.ctx.up.state == UE_UP_SUSPENDED &&
-           r.e.ctx.up.sessions[psi].released);
+    assert(ue_up_get_state(&r.e.ctx.up) == UE_UP_SUSPENDED &&
+           up_released(&r.e.ctx.up, psi));
     (void)ue_engine_set_radio(&r.e, false);
     rig_deinit(&r);
     printf("  a Service Accept of an older connection does not complete a "
@@ -14119,7 +14131,7 @@ static void test_paging_dl_before_accept_resumes_at_accept(void)
     ims = paging_sr_pending(&r, &s, &cnt, &host);
     rig_send_dl_data(&r, ims, pkt, sizeof(pkt));
     assert(rig_pump(&r, 3000, paging_dl_reached));
-    assert(r.e.ctx.up.sessions[ims].released);          /* not accepted yet */
+    assert(up_released(&r.e.ctx.up, ims));          /* not accepted yet */
     assert(r.e.ctx.mm.procedure == UE_MM_PROC_SERVICE_REQUEST);
     assert(ue_engine_inject_ims_ip(&r.e, pkt, sizeof(pkt)) < 0);
 
@@ -14128,8 +14140,8 @@ static void test_paging_dl_before_accept_resumes_at_accept(void)
     assert(an > 0);
     send_protected_settle(&r, &s, acc, (size_t)an);
     assert(r.e.ctx.mm.procedure == UE_MM_PROC_IDLE);
-    assert(!r.e.ctx.up.sessions[ims].released &&
-           r.e.ctx.up.sessions[host].released);
+    assert(!up_released(&r.e.ctx.up, ims) &&
+           up_released(&r.e.ctx.up, host));
     assert(!ue_nas_timer_running(&r.e.ctx.mm.timers.t3540));
     assert(ue_engine_inject_ims_ip(&r.e, pkt, sizeof(pkt)) == 0);
     /* the release of N1 ends what is still awaited (the host's PDU) */
@@ -14137,7 +14149,7 @@ static void test_paging_dl_before_accept_resumes_at_accept(void)
     rig_send_rrc_release(&r);
     assert(rig_pump(&r, 3000, rrc_idle));
     assert(r.e.ctx.up.dl_resume_psis == 0 && !r.e.ctx.up.dl_committed);
-    assert(r.e.ctx.up.sessions[ims].released);
+    assert(up_released(&r.e.ctx.up, ims));
     ue_up_set_internal_downlink_callback(&r.e.ctx.up, NULL, NULL);
     (void)ue_engine_set_radio(&r.e, false);
     rig_deinit(&r);
@@ -14160,13 +14172,13 @@ static void test_paging_dl_before_reject_or_release_sets_nothing_up(void)
     sr_reject(&r, &s, 22, 0x21);
     assert(r.e.ctx.mm.procedure == UE_MM_PROC_IDLE);
     (void)rig_settle(&r);
-    assert(r.e.ctx.up.sessions[ims].released &&
-           r.e.ctx.up.sessions[host].released);
+    assert(up_released(&r.e.ctx.up, ims) &&
+           up_released(&r.e.ctx.up, host));
     assert(r.e.ctx.up.dl_resume_psis == 0 && r.e.ctx.up.dl_seen_psis == 0);
     cnt.n = 0;
     rig_send_dl_data(&r, ims, pkt, sizeof(pkt));       /* later PDUs too */
     assert(rig_pump(&r, 3000, paging_dl_reached));
-    assert(r.e.ctx.up.sessions[ims].released);
+    assert(up_released(&r.e.ctx.up, ims));
     ue_up_set_internal_downlink_callback(&r.e.ctx.up, NULL, NULL);
     (void)ue_engine_set_radio(&r.e, false);
     rig_deinit(&r);
@@ -14176,7 +14188,7 @@ static void test_paging_dl_before_reject_or_release_sets_nothing_up(void)
     assert(rig_pump(&r, 3000, paging_dl_reached));
     rig_send_rrc_release(&r);
     assert(rig_pump(&r, 3000, rrc_idle));
-    assert(r.e.ctx.up.sessions[ims].released);
+    assert(up_released(&r.e.ctx.up, ims));
     assert(r.e.ctx.up.dl_resume_psis == 0 && r.e.ctx.up.dl_seen_psis == 0);
     ue_up_set_internal_downlink_callback(&r.e.ctx.up, NULL, NULL);
     (void)ue_engine_set_radio(&r.e, false);
@@ -14231,6 +14243,61 @@ static void test_paging_starts_registration_held_by_t3346(void)
     (void)ue_engine_set_radio(&r.e, false);
     rig_deinit(&r);
     printf("  paging starts the registration update held by T3346 ok\n");
+}
+
+
+struct up_race {
+    struct ue_up_ctx *up;
+    atomic_bool stop;
+};
+
+/* The RLS thread's writes of the user plane: a released session set up by
+ * its first downlink PDU, and the release the engine makes. */
+static void *up_race_writer(void *arg)
+{
+    struct up_race *w = arg;
+
+    while (!atomic_load(&w->stop)) {
+        ue_up_suspend_idle(w->up);
+        ue_up_resume_psis(w->up, 0xFFFE);
+    }
+    return NULL;
+}
+
+/*
+ * The engine reads the user plane state (the tick, the progress mark, the
+ * "user plane is set up" answers) while the RLS thread resumes a session
+ * under the lock: every read takes the lock too. Meaningful under
+ * ThreadSanitizer, where an unlocked read is a reported race.
+ */
+static void test_up_state_reads_do_not_race_the_resume(void)
+{
+    static struct engine_rig r;
+    static struct up_race w;
+    struct rig_sec s;
+    struct ue_engine_progress mark;
+    pthread_t th;
+    int i;
+
+    rig_init(&r, "208010123456789");
+    assert(rig_register_accept(&r, &s, UE_NIA2, UE_NEA2, accept_guti_tai,
+                               sizeof(accept_guti_tai)));
+    r.e.ctx.data_wanted = true;
+    (void)rig_host_session_establish(&r, &s);
+    w.up = &r.e.ctx.up;
+    atomic_store(&w.stop, false);
+    assert(pthread_create(&th, NULL, up_race_writer, &w) == 0);
+    for (i = 0; i < 20000; i++) {
+        (void)ue_up_user_plane_set_up(&r.e.ctx.up);
+        (void)ue_up_is_active(&r.e.ctx.up);
+        (void)ue_up_tick(&r.e.ctx.up, 0);
+        ue_engine_progress_mark(&r.e, &mark);
+    }
+    atomic_store(&w.stop, true);
+    pthread_join(th, NULL);
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  user plane state reads against the RLS resume ok\n");
 }
 
 
@@ -14289,6 +14356,7 @@ int main(void)
     test_paging_dl_before_accept_resumes_at_accept();
     test_paging_dl_before_reject_or_release_sets_nothing_up();
     test_paging_starts_registration_held_by_t3346();
+    test_up_state_reads_do_not_race_the_resume();
     repro_reject_loop_unbounded();
     test_loss_after_setup_complete_resets_window();
     test_three_silent_core_windows_keep_trying();

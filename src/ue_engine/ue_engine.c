@@ -2542,7 +2542,7 @@ static void engine_process_nas_event(struct ue_context *ctx,
 
             engine_apply_mm_actions(
                 ctx, ue_mm_on_configuration_update_command(
-                         &ctx->mm, &cu, ctx->up.state == UE_UP_ACTIVE, now_ms),
+                         &ctx->mm, &cu, ue_up_get_state(&ctx->up) == UE_UP_ACTIVE, now_ms),
                 now_ms);
         }
         if (event->config_update_ack_requested) {
@@ -4569,7 +4569,7 @@ void ue_engine_progress_mark(const struct ue_engine *engine,
     memcpy(&out->sm, &ctx->sm, sizeof(out->sm));
     out->rrc_state = (int)ctx->rrc_state;
     out->ran_state = (int)ctx->ran.state;
-    out->up_state = (int)ctx->up.state;
+    out->up_state = (int)ue_up_get_state(&ctx->up);
     out->radio_on = ctx->radio_on;
     out->data_wanted = ctx->data_wanted;
     out->waiting_core_response = ctx->waiting_core_response;
