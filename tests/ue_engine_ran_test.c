@@ -8587,9 +8587,37 @@ static void test_release_before_update_answer_counts_attempt(void)
  * failure, at 80 + 4 x (15 + 10) + 15 = 195 s, makes the counter 5: T3502
  * (720 s, §5.3.8) starts, the status becomes 5U2 NOT UPDATED and the state
  * 5GMM-REGISTERED.ATTEMPTING-REGISTRATION-UPDATE (24501.txt:9197-9199).
- * Nothing leaves while T3502 runs. The engine is woken at deadlines only:
- * the whole run costs at most 15 deadline ticks.
+ * Nothing leaves while T3502 runs.
+ *
+ * Each instant is pinned to the one before it. The rig ticks the engine
+ * every 100 ms of virtual time (CHAIN_TICK_MS), so an event is seen by the
+ * first tick at or after its normative instant: every duration is asserted
+ * as the normative value plus 0..CHAIN_TICK_MS (T3582 16 s from restart to
+ * restart, T3510 exactly 15 s from its start, T3511 10 s from the tick of
+ * T3510's expiry), never a wider window. A timer started at a tick carries
+ * that tick's lateness on, so the absolute instants (80, 105, 130, 155,
+ * 180 s for the requests, 95, 120, 145, 170, 195 s for T3510's end) are
+ * asserted as the normative value plus one tick per step taken so far. The
+ * one wait that is not a tick is the retry's RRCSetupRequest: the new link
+ * identity must be acknowledged first, two heartbeats of the transport's
+ * real clock (CHAIN_STI_RENEW_MS); it widens the absolute window of each
+ * retry by that, and the request itself by nothing else. Every retry's
+ * Registration Request is checked to be a mobility update (type 2) whose
+ * PDU session status IE (0x50, §9.11.3.44) names no PSI.
+ *
+ * The engine is woken at deadlines only: rig_run_until counts each step
+ * that reached a deadline in deadline_ticks. Over the chain that is five
+ * for T3582 (four retransmissions and the end) and two for each of the five
+ * T3510 expiries (measured: the expiry, then one more wake that it leaves
+ * behind), = 15. T3511's expiries are crossed by rig_advance, which does
+ * not count, and T3502 is not reached. 15 is a bound, not a target: a count
+ * above it is a timer waking the engine more often than the chain needs,
+ * which is a defect, not a reason to raise the bound.
  */
+#define CHAIN_TICK_MS 100
+#define CHAIN_STI_RENEW_MS 2000   /* ENGINE_STI_ACKS (2) x the 1 s heartbeat */
+#define CHAIN_MAX_DEADLINE_TICKS 15
+
 static void chain_assert_silent_for(struct engine_rig *r, uint64_t ms)
 {
     int setups = r->setup_requests, regs = r->reg_requests, ul = r->ul_nas;
@@ -8616,7 +8644,7 @@ static void test_chain_t3582_to_t3502(void)
     struct rig_sec s;
     uint8_t plain[256], psi, pti, p2, t2, host_psi;
     uint32_t gen0;
-    uint64_t sent_at, left, d5, e5, sti;
+    uint64_t sent_at, left, d5, e5, sti, dl_prev, start;
     int before, n, status, regs, setups;
 
     rig_init(&r, "208010123456789");
@@ -8645,7 +8673,8 @@ static void test_chain_t3582_to_t3502(void)
 
     /* 16, 32, 48 and 64 s: the same request again, one per expiry. */
     for (rel_retx_target = 1; rel_retx_target <= 4; rel_retx_target++) {
-        left = r.e.ctx.sm.next_step_deadline_ms - rig_now(&r);
+        dl_prev = r.e.ctx.sm.next_step_deadline_ms;
+        left = dl_prev - rig_now(&r);
         (void)rig_run_until(&r, left - 1000, 100, sm_inactive);
         assert(r.e.ctx.sm.state == UE_SM_RELEASING && r.e.ctx.up.has_session);
         assert(r.e.ctx.sm.rel_retx_count == rel_retx_target - 1);
@@ -8656,12 +8685,17 @@ static void test_chain_t3582_to_t3502(void)
         assert(n > 0 && ul_sm_type(plain, n, &p2, &t2) == SM_MT_REL_REQUEST);
         assert(p2 == psi && t2 == pti);
         assert(r.e.ctx.mm.update_status == UE_5U1_UPDATED);
+        /* T3582 restarts for 16 s at the tick of the expiry. */
+        assert(r.e.ctx.sm.next_step_deadline_ms >= dl_prev + 16000 &&
+               r.e.ctx.sm.next_step_deadline_ms <=
+                   dl_prev + 16000 + CHAIN_TICK_MS);
     }
 
     /* 80 s: local release, unbound, one generation on, and the update. */
     d5 = r.e.ctx.sm.next_step_deadline_ms;
     /* 5 x 16 s, each expiry seen by a tick of at most 100 ms late. */
-    assert(d5 >= sent_at + 80000 && d5 <= sent_at + 80000 + 500);
+    assert(d5 >= sent_at + 80000 &&
+           d5 <= sent_at + 80000 + 4 * CHAIN_TICK_MS);
     left = d5 - rig_now(&r);
     (void)rig_run_until(&r, left - 1000, 100, sm_inactive);
     assert(r.e.ctx.sm.state == UE_SM_RELEASING && r.e.ctx.up.has_session);
@@ -8681,7 +8715,12 @@ static void test_chain_t3582_to_t3502(void)
     assert(r.e.ctx.mm.attempt_counter == 0);
     assert(ue_nas_timer_running(&r.e.ctx.mm.timers.t3510));
     e5 = r.e.ctx.mm.timers.t3510.expires_ms;
-    assert(e5 >= d5 + 15000 && e5 <= d5 + 15000 + 200);   /* 95 s */
+    /* The request leaves at the tick of T3582's fifth expiry (80 s), T3510
+     * starts with it and ends 15 s after (95 s). */
+    start = e5 - 15000;
+    assert(start >= d5 && start <= d5 + CHAIN_TICK_MS);
+    assert(start - sent_at >= 80000 &&
+           start - sent_at <= 80000 + 5 * CHAIN_TICK_MS);
     sti = r.e.ctx.ran.sti;
 
     /* Attempts 1 to 4 fail, T3511 holds each next one for 10 s. */
@@ -8707,7 +8746,9 @@ static void test_chain_t3582_to_t3502(void)
         assert(ue_nas_timer_running(&r.e.ctx.mm.timers.t3511));
         assert(!ue_nas_timer_running(&r.e.ctx.mm.timers.t3502));
         t3511_at = r.e.ctx.mm.timers.t3511.expires_ms;
-        assert(t3511_at >= e5 + 10000 && t3511_at <= e5 + 10000 + 300);
+        /* T3511 (10 s) starts at the tick of T3510's expiry. */
+        assert(t3511_at >= e5 + 10000 &&
+               t3511_at <= e5 + 10000 + CHAIN_TICK_MS);
         chain_assert_silent_for(&r, 9000);
         assert(ue_engine_next_deadline(&r.e) <= t3511_at);
 
@@ -8720,7 +8761,54 @@ static void test_chain_t3582_to_t3502(void)
         assert(r.e.ctx.mm.attempt_counter == k);
         assert(r.e.ctx.ran.sti != sti);  /* a new link identity */
         sti = r.e.ctx.ran.sti;
+        /* The retry starts with T3511's expiry: the RRCSetupRequest leaves
+         * once the new link identity is acknowledged (two heartbeats of
+         * the transport's real clock, ENGINE_STI_ACKS at a 1 s interval:
+         * the one wait that is not a tick), and the request is again a
+         * mobility update with IE 0x50 = 0, carried by the
+         * RRCSetupComplete, which the rig answers within one tick. T3510
+         * ends 15 s after that RRCSetupComplete. */
+        start = r.e.ctx.rrc_setup_complete_ms;
+        assert(r.e.ctx.rrc_setup_request_ms >= t3511_at &&
+               r.e.ctx.rrc_setup_request_ms <=
+                   t3511_at + CHAIN_TICK_MS + CHAIN_STI_RENEW_MS);
+        assert(start >= r.e.ctx.rrc_setup_request_ms &&
+               start <= r.e.ctx.rrc_setup_request_ms + CHAIN_TICK_MS);
         e5 = r.e.ctx.mm.timers.t3510.expires_ms;
+        assert(e5 == start + 15000);
+        /* Attempt k + 1 at 80 + 25 k s: five ticks of T3582 steps, two
+         * (T3510's expiry, T3511's expiry), the setup's one and the link
+         * identity's renewal per cycle since. */
+        assert(start - sent_at >= 80000 + 25000 * k &&
+               start - sent_at <=
+                   80000 + 25000 * k + (5 + 3 * k) * CHAIN_TICK_MS +
+                       (uint64_t)k * CHAIN_STI_RENEW_MS);
+        n = rig_unprotect_ul_pdu(&s, r.last_setup_nas, r.last_setup_nas_len,
+                                 plain, sizeof(plain));
+        assert(n > 0 && ul_is(plain, n, 0x41));
+        assert((plain[3] & 7) == 2);             /* mobility update */
+        /* From idle it is integrity protected, the complete message
+         * ciphered in the NAS message container 71 (§4.4.6); the PDU
+         * session status IE (0x50, §9.11.3.44) is in it, naming no PSI. */
+        {
+            uint8_t val[256];
+            size_t p = reg_req_find_ie(plain, (size_t)n, 0x71), vlen;
+
+            assert(p != 0);
+            vlen = ((size_t)plain[p + 1] << 8) | plain[p + 2];
+            assert(p + 3 + vlen == (size_t)n && vlen <= sizeof(val));
+            memcpy(val, plain + p + 3, vlen);
+            assert(ue_nas_cipher((enum ue_nas_ciphering_alg)s.nea,
+                                 s.ul_count_seen, NAS_RIG_BEARER,
+                                 NAS_RIG_UPLINK, s.keys.knas_enc, val,
+                                 vlen) == 0);
+            assert(val[2] == 0x41 && (val[3] & 7) == 2);
+            assert(reg_request_pdu_status(val, vlen) == 0);
+        }
+        printf("  attempt %u at %llu ms after the release request, T3510 "
+               "ends at %llu\n", k + 1,
+               (unsigned long long)(start - sent_at),
+               (unsigned long long)(e5 - sent_at));
     }
 
     /* The fifth failure (195 s): T3502, 5U2, attempting update. */
@@ -8744,7 +8832,8 @@ static void test_chain_t3582_to_t3502(void)
     {
         uint64_t t3502_at = r.e.ctx.mm.timers.t3502.expires_ms;
 
-        assert(t3502_at >= e5 + 720000 && t3502_at <= e5 + 720000 + 300);
+        assert(t3502_at >= e5 + 720000 &&
+               t3502_at <= e5 + 720000 + CHAIN_TICK_MS);
         /* Nothing leaves until T3502 expires. */
         left = t3502_at - rig_now(&r);
         chain_assert_silent_for(&r, left - 2000);
@@ -8754,7 +8843,7 @@ static void test_chain_t3582_to_t3502(void)
     assert(r.reg_requests == 5);     /* the four retries and none more */
     printf("  chain: deadline_ticks=%llu\n",
            (unsigned long long)r.deadline_ticks);
-    assert(r.deadline_ticks <= 15);
+    assert(r.deadline_ticks <= CHAIN_MAX_DEADLINE_TICKS);
 
     (void)ue_engine_set_radio(&r.e, false);
     rig_deinit(&r);
@@ -23418,6 +23507,10 @@ int main(void)
     const char *from = getenv("RAN_TEST_FROM");
 
     printf("ue_engine_ran_test\n");
+    /* RAN_TEST_ONLY_CHAIN=1 in the environment runs test_chain_t3582_to_t3502
+     * alone (about a minute) and exits; unset, which is the default, it does
+     * nothing and the full run below still runs every test, the chain one
+     * included. */
     if (getenv("RAN_TEST_ONLY_CHAIN")) {      /* the chain test alone */
         test_chain_t3582_to_t3502();
         printf("ue_engine_ran_test: chain passed\n");
