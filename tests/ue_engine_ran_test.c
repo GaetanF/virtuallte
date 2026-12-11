@@ -14292,6 +14292,7 @@ static void test_rlf_in_non_allowed_service_sends_no_service_request(void)
            "back ok\n");
 }
 
+
 static int ul_data_target;
 
 static bool ul_data_reached(struct engine_rig *r)
@@ -14464,6 +14465,42 @@ static void test_paging_update_without_accept_sets_nothing_up(void)
 }
 
 
+/*
+ * A registered UE with no 5G-GUTI cannot build a service request: when one
+ * would start it asks for a mobility registration update instead. When 5GMM
+ * would refuse the request (T3346 runs) the guard does not look at the
+ * identity: no registration is recorded behind the refusal, and the data
+ * stays latched for the end of the timer.
+ */
+static void test_guti_less_ul_data_follows_the_service_request_refusal(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint8_t psi;
+    int req0;
+
+    psi = sr_idle_ue(&r, &s);
+    r.e.ctx.guti_len = 0;
+    ue_nas_timer_start(&r.e.ctx.mm.timers.t3346, rig_now(&r), 60000);
+    req0 = r.setup_requests;
+    r.e.ctx.data_wanted = true;
+    assert(host_ul_packet(&r) < 0);
+    (void)rig_settle(&r);
+    assert(ue_up_ul_pending_psis(&r.e.ctx.up) == (1u << psi));
+    assert(!r.e.ctx.mm.register_requested &&
+           r.e.ctx.mm.procedure == UE_MM_PROC_IDLE);
+    assert(r.setup_requests == req0);
+
+    ue_nas_timer_stop(&r.e.ctx.mm.timers.t3346);
+    (void)rig_settle(&r);
+    assert(r.e.ctx.mm.procedure == UE_MM_PROC_REGISTRATION &&
+           r.e.ctx.mm.pending_reg_type == UE_MM_REG_MOBILITY_UPDATE);
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  no 5G-GUTI: the guard follows the service request refusal ok\n");
+}
+
+
 struct up_race {
     struct ue_up_ctx *up;
     atomic_bool stop;
@@ -14575,6 +14612,7 @@ int main(void)
     test_paging_dl_before_reject_or_release_sets_nothing_up();
     test_paging_starts_registration_held_by_t3346();
     test_rlf_in_non_allowed_service_sends_no_service_request();
+    test_guti_less_ul_data_follows_the_service_request_refusal();
     test_paging_held_update_resumes_on_dl();
     test_paging_update_d_resumes_on_dl();
     test_paging_update_without_accept_sets_nothing_up();

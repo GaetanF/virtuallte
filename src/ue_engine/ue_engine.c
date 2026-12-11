@@ -3629,8 +3629,10 @@ static bool engine_sm_wants_n1(const struct ue_context *ctx, uint64_t now_ms)
  * "signalling"). 5GMM decides whether it starts. Level-triggered: a request
  * 5GMM refuses for a timer (T3346, T3525) leaves what asked for it where it
  * is, and the timer's expiry, a deadline of the engine, brings the next try
- * with no event of its own. Nothing is touched, or logged, while the
- * request cannot start.
+ * with no event of its own. Nothing is touched while the request cannot
+ * start, and nothing is logged but the one defensive case of a UE with no
+ * 5G-GUTI, which turns the request into a registration (that request
+ * leaves the registration wanted: the case is not evaluated again).
  */
 static void engine_start_service_request_for_uplink(struct ue_context *ctx,
                                                     uint64_t now_ms,
@@ -3663,28 +3665,6 @@ static void engine_start_service_request_for_uplink(struct ue_context *ctx,
     if (!recover && !psis && !ctx->nas_hold.len &&
         !engine_sm_wants_n1(ctx, now_ms))
         return;
-    /*
-     * The SERVICE REQUEST carries a valid 5G-S-TMSI (24501.txt:9925), taken
-     * from the 5G-GUTI the AMF assigns at registration (24501.txt:3856).
-     * A UE holding none cannot make one: deciding it here, before the
-     * RRCSetupRequest, leaves no RRC connection set up for a message that
-     * cannot be built. The registration procedure for mobility updating,
-     * which a UE without a valid 5G-GUTI starts with its SUCI
-     * (24501.txt:9341), re-establishes the connection and the identity
-     * instead. Defensive: a compliant AMF always assigns a 5G-GUTI.
-     */
-    uint64_t s_tmsi;
-
-    if (!connected && !ue_guti_to_s_tmsi(ctx->guti, ctx->guti_len, &s_tmsi)) {
-        ctx->sr_recover_pending = false;
-        LOG_DBG(NAS, "no 5G-GUTI: a mobility registration update instead of "
-                "a service request");
-        if (recover)
-            (void)ue_mm_request_ll_failure_update(&ctx->mm);
-        else
-            (void)ue_mm_request_mobility_update(&ctx->mm);
-        return;
-    }
     ims = ctx->ims_psi >= 1 && ctx->ims_psi <= 15 &&
           (psis & (1u << ctx->ims_psi));
     why = ue_mm_service_request_refusal(&ctx->mm,
@@ -3704,6 +3684,35 @@ static void engine_start_service_request_for_uplink(struct ue_context *ctx,
     }
     if (why != UE_MM_SR_ALLOWED)
         return;
+    /*
+     * The SERVICE REQUEST carries a valid 5G-S-TMSI (24501.txt:9925), taken
+     * from the 5G-GUTI the AMF assigns at registration (24501.txt:3856).
+     * A UE holding none cannot make one: deciding it here, before the
+     * RRCSetupRequest, leaves no RRC connection set up for a message that
+     * cannot be built. The registration procedure for mobility updating,
+     * which a UE without a valid 5G-GUTI starts with its SUCI
+     * (§5.5.1.3.2, 24501.txt:7924-7931 for the identity), re-establishes
+     * the connection and the identity instead. Looked at only once 5GMM
+     * would start the request (a refusal for another procedure, a substate,
+     * a forbidden area or a timer is not turned into a registration), and
+     * the registration it asks for is itself 5GMM's to refuse or hold.
+     * Defensive: a compliant AMF always assigns a 5G-GUTI.
+     */
+    {
+        uint64_t s_tmsi;
+
+        if (!connected &&
+            !ue_guti_to_s_tmsi(ctx->guti, ctx->guti_len, &s_tmsi)) {
+            ctx->sr_recover_pending = false;
+            LOG_DBG(NAS, "no 5G-GUTI: a mobility registration update "
+                    "instead of a service request");
+            if (recover)
+                (void)ue_mm_request_ll_failure_update(&ctx->mm);
+            else
+                (void)ue_mm_request_mobility_update(&ctx->mm);
+            return;
+        }
+    }
     (void)engine_start_service_request(ctx, now_ms,
                                        psis ? UE_SR_DATA : UE_SR_SIGNALLING,
                                        false, ims, psis);
