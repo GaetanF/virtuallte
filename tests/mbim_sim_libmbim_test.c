@@ -56,9 +56,9 @@ static MbimMessage *load(MbimMessageType type, uint32_t cid)
 
     assert(mbim_message_validate(m, &error));
     assert(mbim_message_get_message_type(m) == type);
-    assert(mbim_message_command_done_get_service(m) == MBIM_SERVICE_BASIC_CONNECT ||
-           type == MBIM_MESSAGE_TYPE_INDICATE_STATUS);
     if (type == MBIM_MESSAGE_TYPE_COMMAND_DONE) {
+        assert(mbim_message_command_done_get_service(m) ==
+               MBIM_SERVICE_BASIC_CONNECT);
         assert(mbim_message_command_done_get_cid(m) == cid);
         assert(mbim_message_response_get_result(m, type, &error));
     } else {
