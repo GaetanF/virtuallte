@@ -89,6 +89,14 @@ int state_bridge_set_radio(bool on);
 int state_bridge_request_register(void);
 int state_bridge_request_connect(const char *apn);
 int state_bridge_request_disconnect(void);
+/*
+ * IMS asks for its PDU session to be made again: posted as a bridge command
+ * and executed on the engine thread (ue_engine_request_ims_pdu_recycle).
+ * 0 accepted; -EBUSY an IMS 5GSM procedure runs or a back-off blocks (retry
+ * later); -ENOTCONN nothing to recycle; -ENODEV no bridge. Waits for the
+ * engine: never call it with the IMS service lock held.
+ */
+int state_bridge_request_ims_pdu_recycle(void);
 enum mbim_bridge_indication state_bridge_next_indication(void);
 bool state_bridge_has_pending_indication(void);
 

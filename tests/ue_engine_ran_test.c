@@ -21954,6 +21954,422 @@ static void test_release_aborted_by_status_is_asked_again_when_not_wanted(void)
 }
 
 /*
+ * The IMS side's view of the host: its session, wish, counters and back-off
+ * entries as they were taken. An IMS path never touches any of them.
+ */
+struct host_view {
+    enum ue_sm_state state;
+    uint8_t psi;
+    bool desired;
+    uint32_t intent, attempt, gen;
+    uint8_t nw_entries;
+};
+
+static int bo_entries_not_ims(const struct engine_rig *r)
+{
+    int n = 0;
+
+    for (unsigned i = 0; i < sizeof(r->e.ctx.backoffs.e) /
+                             sizeof(r->e.ctx.backoffs.e[0]); i++)
+        if (r->e.ctx.backoffs.e[i].used &&
+            strcasecmp(r->e.ctx.backoffs.e[i].key.dnn, "ims") != 0)
+            n++;
+    return n;
+}
+
+static struct host_view host_view_take(const struct engine_rig *r)
+{
+    struct host_view v = { .state = r->e.ctx.sm.state, .psi = r->e.ctx.sm.psi,
+                           .desired = r->e.ctx.prof[0].desired_active,
+                           .intent = r->e.ctx.prof[0].intent_seq,
+                           .attempt = r->e.ctx.prof[0].attempt_seq,
+                           .gen = r->e.ctx.host_session_gen };
+
+    v.nw_entries = (uint8_t)bo_entries_not_ims(r);
+    return v;
+}
+
+static void host_view_assert(const struct engine_rig *r,
+                             const struct host_view *v)
+{
+    struct host_view n = host_view_take(r);
+
+    assert(n.state == v->state && n.psi == v->psi && n.desired == v->desired);
+    assert(n.intent == v->intent && n.attempt == v->attempt && n.gen == v->gen);
+    assert(n.nw_entries == v->nw_entries);
+    assert(!r->e.ctx.prof[0].impl.blocked_until_event &&
+           r->e.ctx.prof[0].impl.until_ms == 0);
+}
+
+/* IMS enabled with its APN context: the wish, set by the two writers. */
+static void ims_wish_on(struct engine_rig *r)
+{
+    assert(ue_engine_set_ims_enabled(&r->e, true) == 0);
+    assert(ue_engine_set_ims_context(&r->e, true, "ims", 0, "ipv4") == 0);
+}
+
+/* The IMS request out, as the tick sends it; returns its PSI and PTI. */
+static void ims_request_out(struct engine_rig *r, struct rig_sec *s, int before,
+                            uint8_t *psi, uint8_t *pti)
+{
+    (void)rig_settle(r);
+    assert(next_ul_is_sm(r, s, before, SM_MT_EST_REQUEST, psi, pti));
+    assert(*psi == r->e.ctx.sm_ims.psi);
+}
+
+/*
+ * The IMS wish is IMS enabled AND an IMS APN context, written by those two
+ * alone: neither input alone asks for the session, both do, and no network
+ * result (a reject, a release, a lost session) ever writes it. The host's
+ * session, wish and back-off are as they were all along.
+ */
+static void test_ims_wish_writers(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    struct host_view hv;
+    uint8_t psi, pti, ipsi, ipti;
+    int before;
+
+    rig_init(&r, "208010123456789");
+    (void)rig_host_session_up(&r, &s);
+    hv = host_view_take(&r);
+    assert(!r.e.ctx.prof[1].desired_active &&
+           !ue_engine_snapshot(&r.e)->ims_desired);
+
+    /* Enabled without a context, a context without being enabled: nothing. */
+    before = r.ul_nas;
+    assert(ue_engine_set_ims_enabled(&r.e, true) == 0);
+    (void)rig_settle(&r);
+    assert(!r.e.ctx.prof[1].desired_active && r.ul_nas == before);
+    assert(ue_engine_set_ims_enabled(&r.e, false) == 0);
+    assert(ue_engine_set_ims_context(&r.e, true, "ims", 0, "ipv4") == 0);
+    (void)rig_settle(&r);
+    assert(!r.e.ctx.prof[1].desired_active && r.ul_nas == before);
+    assert(r.e.ctx.sm_ims.state == UE_SM_INACTIVE &&
+           !r.e.ctx.sm_ims.connect_requested);
+
+    /* Both: wanted, and the tick asks. */
+    assert(ue_engine_set_ims_enabled(&r.e, true) == 0);
+    assert(r.e.ctx.prof[1].desired_active);
+    ims_request_out(&r, &s, before, &psi, &pti);
+    assert(r.e.ctx.sm_ims.state == UE_SM_ESTABLISHING);
+
+    /* A Reject writes nothing: the wish is as it was. */
+    send_est_reject(&r, &s, psi, pti, 26, GPRS3_60S);
+    assert(r.e.ctx.prof[1].desired_active && r.e.ctx.sm_ims.state ==
+           UE_SM_INACTIVE);
+    assert(ue_engine_snapshot(&r.e)->ims_desired);
+
+    /* The context removed: no longer wanted, nothing requested after. */
+    assert(ue_engine_set_ims_context(&r.e, false, NULL, 0, NULL) == 0);
+    assert(!r.e.ctx.prof[1].desired_active &&
+           !ue_engine_snapshot(&r.e)->ims_desired);
+    assert(!r.e.ctx.sm_ims.connect_requested);
+    host_view_assert(&r, &hv);
+
+    /* An established session and the wish withdrawn: it is released, and
+     * the host's session stays. */
+    r.e.ctx.backoffs.e[0].used = false;       /* the reject's timer is no part of this */
+    assert(ue_engine_set_ims_context(&r.e, true, NULL, 0, NULL) == 0);
+    before = r.ul_nas;
+    ims_request_out(&r, &s, before, &ipsi, &ipti);
+    {
+        uint8_t acc[64];
+        int an = build_pdu_accept(acc, sizeof(acc), ipsi, ipti);
+
+        send_sm_settle(&r, &s, ipsi, acc, (size_t)an);
+    }
+    assert(r.e.ctx.sm_ims.state == UE_SM_ACTIVE);
+    before = r.ul_nas;
+    assert(ue_engine_set_ims_enabled(&r.e, false) == 0);
+    (void)rig_settle(&r);
+    assert(!r.e.ctx.prof[1].desired_active);
+    assert(next_ul_is_sm(&r, &s, before, SM_MT_REL_REQUEST, &psi, &pti) &&
+           psi == ipsi);
+    host_view_assert(&r, &hv);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  the IMS wish is written by IMS enabled and the APN context "
+           "alone ok\n");
+}
+
+/*
+ * The IMS establishment always rejected #26 with a Back-off timer of 30 s:
+ * one request per 30 virtual seconds, none in between (the context holds no
+ * request meanwhile: the tick asks again when the timer has run), the host's
+ * session untouched.
+ */
+static void test_ims_reject_backoff_bounded(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    struct host_view hv;
+    uint8_t psi, pti, ipsi;
+    uint64_t until;
+    int before;
+
+    rig_init(&r, "208010123456789");
+    (void)rig_host_session_up(&r, &s);
+    hv = host_view_take(&r);
+    before = r.ul_nas;
+    ims_wish_on(&r);
+    ims_request_out(&r, &s, before, &psi, &pti);
+    ipsi = psi;
+    for (int k = 0; k < 3; k++) {
+        send_est_reject(&r, &s, psi, pti, 26, 0x81 /* 30 s */);
+        assert(r.e.ctx.sm_ims.state == UE_SM_INACTIVE &&
+               !r.e.ctx.sm_ims.connect_requested);
+        assert(bo_blocked(&r, &r.e.ctx.sm_ims));
+        until = r.e.ctx.backoffs.e[0].until_ms;
+        assert(until > rig_now(&r) + 25000 && until <= rig_now(&r) + 30000);
+        assert(ue_engine_next_deadline(&r.e) <= until);
+        before = r.ul_nas;
+        assert_held_until_then_sent(&r, &s, until, ipsi);
+        assert(r.ul_nas == before + 1);
+        psi = r.e.ctx.sm_ims.psi;
+        pti = r.e.ctx.sm_ims.pti;
+        host_view_assert(&r, &hv);
+    }
+    assert(ue_engine_snapshot(&r.e)->ims_desired);
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  an IMS Reject #26 with 30 s: one request per 30 s, host "
+           "untouched ok\n");
+}
+
+/*
+ * A change of the IMS APN context (DNN, S-NSSAI or PDU session type) or IMS
+ * switched off then on lifts the UE's own block of the IMS session that
+ * waited for an event, and only that: the network's entries stay, and the
+ * recycle request lifts nothing.
+ */
+static void test_ims_retry_events(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    struct host_view hv;
+    uint8_t psi, pti;
+    int before;
+
+    for (int ev = 0; ev < 3; ev++) {
+        rig_init(&r, "208010123456789");
+        (void)rig_host_session_up(&r, &s);
+        hv = host_view_take(&r);
+        /* IMS wanted, the UE's own back-off waiting for an event. */
+        assert(ue_engine_set_ims_enabled(&r.e, true) == 0);
+        r.e.ctx.prof[1].impl.blocked_until_event = true;
+        before = r.ul_nas;
+        assert(ue_engine_set_ims_context(&r.e, true, "ims", 0, "ipv4") == 0);
+        (void)rig_settle(&r);
+        assert(r.ul_nas == before && !r.e.ctx.sm_ims.connect_requested);
+
+        /* The recycle lifts nothing, and does not bypass the block. */
+        assert(ue_engine_request_ims_pdu_recycle(&r.e) == -EBUSY);
+        (void)rig_settle(&r);
+        assert(r.ul_nas == before);
+    assert(r.e.ctx.prof[1].impl.blocked_until_event);
+
+        if (ev == 0) {          /* the APN context's PDU type changed */
+            assert(ue_engine_set_ims_context(&r.e, true, NULL, 0, "ipv4v6") == 0);
+        } else if (ev == 1) {   /* its slice changed */
+            assert(ue_engine_set_ims_context(&r.e, true, NULL, 2, NULL) == 0);
+        } else {                /* IMS off, then on */
+            assert(ue_engine_set_ims_enabled(&r.e, false) == 0);
+            (void)rig_settle(&r);
+            assert(r.e.ctx.prof[1].impl.blocked_until_event);   /* off lifts nothing */
+            assert(ue_engine_set_ims_enabled(&r.e, true) == 0);
+        }
+        assert(!r.e.ctx.prof[1].impl.blocked_until_event);
+        ims_request_out(&r, &s, before, &psi, &pti);
+        assert(r.e.ctx.sm_ims.state == UE_SM_ESTABLISHING);
+        host_view_assert(&r, &hv);
+        (void)ue_engine_set_radio(&r.e, false);
+        rig_deinit(&r);
+    }
+
+    /* A network entry stays through the same events: the request waits for
+     * its timer. */
+    rig_init(&r, "208010123456789");
+    (void)rig_host_session_up(&r, &s);
+    hv = host_view_take(&r);
+    before = r.ul_nas;
+    ims_wish_on(&r);
+    ims_request_out(&r, &s, before, &psi, &pti);
+    send_est_reject(&r, &s, psi, pti, 26, GPRS3_60S);
+    assert(r.e.ctx.backoffs.e[0].used && r.e.ctx.backoffs.e[0].network);
+    assert(ue_engine_set_ims_enabled(&r.e, false) == 0);
+    assert(ue_engine_set_ims_enabled(&r.e, true) == 0);
+    assert(ue_engine_set_ims_context(&r.e, true, NULL, 0, "ipv4") == 0);
+    (void)rig_settle(&r);
+    assert(r.e.ctx.backoffs.e[0].used && r.e.ctx.backoffs.e[0].network);
+    assert(r.e.ctx.sm_ims.state == UE_SM_INACTIVE);
+    assert(ue_engine_request_ims_pdu_recycle(&r.e) == -EBUSY);
+    host_view_assert(&r, &hv);
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  IMS enable toggle and APN context change lift the UE's own "
+           "block only, the recycle nothing ok\n");
+}
+
+/*
+ * [data] auto_reconnect is the host data session's option: with it off the
+ * wanted IMS session is still asked for, and the host's is not.
+ */
+static void test_ims_ignores_host_auto_reconnect(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    struct host_view hv;
+    uint8_t psi, pti;
+    int before;
+
+    rig_init(&r, "208010123456789");
+    assert(rig_register(&r, &s));
+    r.e.ctx.cfg.data.auto_reconnect = false;
+    r.e.ctx.prof[0].desired_active = false;
+    hv = host_view_take(&r);
+    before = r.ul_nas;
+    ims_wish_on(&r);
+    ims_request_out(&r, &s, before, &psi, &pti);
+    assert(r.e.ctx.sm_ims.state == UE_SM_ESTABLISHING);
+    host_view_assert(&r, &hv);
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  the IMS session does not follow the host's auto_reconnect ok\n");
+}
+
+/*
+ * A recycle asked while an IMS 5GSM procedure runs (the establishment
+ * unanswered, a release going on) or while a back-off blocks is ignored:
+ * -EBUSY, nothing leaves, nothing is written.
+ */
+static void test_recycle_ignored_during_procedure(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    struct host_view hv;
+    uint8_t psi, pti;
+    int before;
+
+    rig_init(&r, "208010123456789");
+    (void)rig_host_session_up(&r, &s);
+    hv = host_view_take(&r);
+    before = r.ul_nas;
+    ims_wish_on(&r);
+    ims_request_out(&r, &s, before, &psi, &pti);
+    before = r.ul_nas;
+    assert(ue_engine_request_ims_pdu_recycle(&r.e) == -EBUSY);
+    (void)rig_settle(&r);
+    assert(r.ul_nas == before && r.e.ctx.sm_ims.state == UE_SM_ESTABLISHING);
+
+    /* Up, then the recycle runs; a second one meanwhile is ignored. */
+    {
+        uint8_t acc[64];
+        int an = build_pdu_accept(acc, sizeof(acc), psi, pti);
+
+        send_sm_settle(&r, &s, psi, acc, (size_t)an);
+    }
+    assert(r.e.ctx.sm_ims.state == UE_SM_ACTIVE);
+    before = r.ul_nas;
+    assert(ue_engine_request_ims_pdu_recycle(&r.e) == 0);
+    (void)rig_settle(&r);
+    assert(next_ul_is_sm(&r, &s, before, SM_MT_REL_REQUEST, &psi, &pti));
+    assert(r.e.ctx.sm_ims.state == UE_SM_RELEASING);
+    before = r.ul_nas;
+    assert(ue_engine_request_ims_pdu_recycle(&r.e) == -EBUSY);
+    (void)rig_settle(&r);
+    assert(r.ul_nas == before && r.e.ctx.sm_ims.state == UE_SM_RELEASING);
+    host_view_assert(&r, &hv);
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+
+    /* A back-off on the IMS scope: ignored, and not lifted. */
+    rig_init(&r, "208010123456789");
+    (void)rig_host_session_up(&r, &s);
+    hv = host_view_take(&r);
+    before = r.ul_nas;
+    ims_wish_on(&r);
+    ims_request_out(&r, &s, before, &psi, &pti);
+    send_est_reject(&r, &s, psi, pti, 26, GPRS3_60S);
+    before = r.ul_nas;
+    assert(ue_engine_request_ims_pdu_recycle(&r.e) == -EBUSY);
+    (void)rig_settle(&r);
+    assert(r.ul_nas == before && r.e.ctx.backoffs.e[0].used);
+    /* No wish, no registration: nothing to recycle. */
+    assert(ue_engine_set_ims_enabled(&r.e, false) == 0);
+    assert(ue_engine_request_ims_pdu_recycle(&r.e) == -ENOTCONN);
+    host_view_assert(&r, &hv);
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  a recycle during a procedure or a back-off is ignored ok\n");
+}
+
+/*
+ * A recycle of an established IMS session: the UE's Release Request (T3582
+ * running), the network's Command, the UE's Complete, then a new
+ * establishment, with the wish and its intent never written. The host's
+ * session is up throughout.
+ */
+static void test_recycle_releases_then_establishes(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    struct host_view hv;
+    uint8_t psi, rp, rt, p2, t2, cmd[16], acc[64];
+    uint32_t ims0, seq;
+    int before, cn, an;
+
+    rig_init(&r, "208010123456789");
+    psi = rig_both_sessions_up(&r, &s);
+    ims_wish_on(&r);
+    hv = host_view_take(&r);
+    ims0 = ue_engine_snapshot(&r.e)->ims_session_gen;
+    seq = r.e.ctx.prof[1].intent_seq;
+
+    before = r.ul_nas;
+    assert(ue_engine_request_ims_pdu_recycle(&r.e) == 0);
+    (void)rig_settle(&r);
+    assert(next_ul_is_sm(&r, &s, before, SM_MT_REL_REQUEST, &rp, &rt));
+    assert(rp == psi && r.e.ctx.sm_ims.state == UE_SM_RELEASING);
+    assert(r.e.ctx.sm_ims.next_step_deadline_ms != 0);   /* T3582 */
+    assert(r.e.ctx.prof[1].desired_active &&
+           ue_engine_snapshot(&r.e)->ims_desired);
+
+    /* The Command ends the session; the Complete leaves, then the new
+     * establishment. */
+    cn = nb_sm_release_command(cmd, sizeof(cmd), psi, rt, 36, -1);
+    assert(cn > 0);
+    before = r.ul_nas;
+    send_sm_settle(&r, &s, psi, cmd, (size_t)cn);
+    (void)rig_pump(&r, 1500, NULL);
+    (void)rig_settle(&r);
+    assert(ue_engine_snapshot(&r.e)->ims_session_gen == ims0 + 1);
+    assert(r.ul_nas == before + 2);          /* the Complete, the request */
+    assert(r.e.ctx.sm_ims.state == UE_SM_ESTABLISHING);
+    assert(last_ul_is_sm(&r, &s, SM_MT_EST_REQUEST, &p2, &t2));
+    assert(p2 == r.e.ctx.sm_ims.psi && t2 == r.e.ctx.sm_ims.pti);
+
+    an = build_pdu_accept(acc, sizeof(acc), p2, t2);
+    send_sm_settle(&r, &s, p2, acc, (size_t)an);
+    assert(r.e.ctx.sm_ims.state == UE_SM_ACTIVE);
+    /* A recycle is no deactivation: the wish and its intent never moved. */
+    assert(r.e.ctx.prof[1].desired_active && r.e.ctx.prof[1].intent_seq == seq);
+    host_view_assert(&r, &hv);
+
+    /* The next end of the session counts too: two ended sessions. */
+    before = r.ul_nas;
+    send_release_command_36(&r, &s, p2);
+    (void)rig_settle(&r);
+    assert(ue_engine_snapshot(&r.e)->ims_session_gen == ims0 + 2);
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  a recycle: Release Request, Complete, a new establishment ok\n");
+}
+
+
+/*
  * The host's commands never touch the IMS profile nor the IMS session, and
  * the IMS session's loss neither writes the host's wish nor releases the
  * host's session.
@@ -21968,14 +22384,19 @@ static void test_host_wish_and_ims_wish_are_apart(void)
 
     rig_init(&r, "208010123456789");
     ims_psi = rig_both_sessions_up(&r, &s);
+    ims_wish_on(&r);
     assert(ue_engine_snapshot(&r.e)->ims_desired);
     seq = r.e.ctx.prof[1].intent_seq;
     psi = r.e.ctx.sm.psi;
 
+    /* The network's release: the Complete leaves, and the wanted session is
+     * asked for again (the host's session is not). */
     before = r.ul_nas;
     send_release_command_36(&r, &s, ims_psi);
-    assert(rig_wait_ul(&r, before, 3000));          /* the Complete */
-    assert(r.e.ctx.sm_ims.state == UE_SM_INACTIVE);
+    (void)rig_pump(&r, 1500, NULL);
+    (void)rig_settle(&r);
+    assert(r.ul_nas == before + 2);        /* the Complete, the request */
+    assert(r.e.ctx.sm_ims.state == UE_SM_ESTABLISHING);
     assert(r.e.ctx.sm.state == UE_SM_ACTIVE && r.e.ctx.prof[0].desired_active);
     assert(ue_engine_snapshot(&r.e)->ims_desired && r.e.ctx.prof[1].intent_seq == seq);
 
@@ -22786,6 +23207,12 @@ static void run_desired_tests(void)
     test_5gmm_event_keeps_the_implementation_backoff();
     test_release_aborted_by_status_is_asked_again_when_not_wanted();
     test_host_wish_and_ims_wish_are_apart();
+    test_ims_wish_writers();
+    test_ims_reject_backoff_bounded();
+    test_ims_retry_events();
+    test_ims_ignores_host_auto_reconnect();
+    test_recycle_ignored_during_procedure();
+    test_recycle_releases_then_establishes();
     test_profile_change_lifts_only_the_implementation_backoff();
     test_late_accept_keeps_the_session_wanted();
     test_host_activate_deadline_nas_runs_to_its_end();

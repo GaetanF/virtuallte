@@ -235,6 +235,7 @@ enum ue_retry_event {
     UE_RETRY_PROFILE_CHANGED,
     UE_RETRY_PLMN_CHANGED,
     UE_RETRY_RADIO_CYCLE,
+    UE_RETRY_IMS_ENABLED,   /* IMS switched off, then on again */
 };
 
 /*

@@ -348,6 +348,10 @@ struct loopback {
     int ue_sti_changes;      /* times it changed */
     int ul_data;             /* user-plane PDUs of the UE received */
     int regs_limit;          /* unwanted_after_update: most requests allowed */
+    /* A core that refuses the IMS PDU session: the 5GSM cause (0: it
+     * accepts) with a Back-off timer value (GPRS timer 3 byte, -1 none). */
+    int ims_reject_cause, ims_reject_ie;
+    int ims_requests;        /* IMS Establishment Requests seen */
 };
 
 static void loopback_auth(struct loopback *lb)
@@ -701,6 +705,24 @@ static void loopback_handle(struct loopback *lb, const uint8_t *wire,
     } else if (lb->security && plen >= 10 && plain[2] == 0x67 &&
                plain[6] == 0x2e && plain[9] == NAS_MSG_PDU_SESSION_EST_REQUEST) {
         uint8_t psi = plain[7], pti = plain[8];
+        if (psi != 1 && lb->ims_reject_cause) {
+            uint8_t rej[16], nas[48];
+            int rn = nb_sm_est_reject(rej, sizeof(rej), psi, pti,
+                                      (uint8_t)lb->ims_reject_cause,
+                                      lb->ims_reject_ie);
+            int n;
+
+            assert(rn > 0);
+            n = nb_dl_nas_transport_sm(nas, sizeof(nas), psi, rej, (size_t)rn,
+                                       -1);
+            assert(n > 0);
+            lb->ims_requests++;
+            send_protected(lb->fd, &lb->ue, 2, lb->seq++, nas, (size_t)n,
+                           &lb->keys);
+            return;
+        }
+        if (psi != 1)
+            lb->ims_requests++;
         /* Authorized QoS rules (§9.11.4.13): the default rule, QRI 1, create,
          * DQR, one bidirectional match-all filter, precedence 255, QFI 1;
          * Session-AMBR (§9.11.4.14): 1000 Mbps each way. */
@@ -1203,6 +1225,89 @@ static void run_scenario_with(const struct subscriber *sub, bool stop_during_aut
         gnb_lost_core_forgot(&lb);
     if (cycle == 6)
         gnb_lost_then_back(&lb, 0, true);
+    state_bridge_shutdown_default();
+    close(lb.fd);
+}
+
+/*
+ * The core refuses the IMS PDU session with #26 and a Back-off timer of 4 s
+ * (GPRS timer 3, unit 2 s, value 2): the UE asks again when the timer ends
+ * and not before, on the engine's tick and not on every one. The host's
+ * session is up throughout and is not touched.
+ */
+static bool host_up_ims_asked(const struct loopback *lb)
+{
+    return lb->internet && lb->ims_requests >= 1;
+}
+
+static void test_ims_reject_backoff_bounded(void)
+{
+    struct loopback lb = { .seq = 1, .sub = &default_subscriber,
+                           .auth_failure_cause = -1, .ims_reject_cause = 26,
+                           .ims_reject_ie = 0x62 };
+    struct ue_engine_snapshot snap;
+    uint64_t t0;
+    int requests;
+
+    start_ue(&lb, NULL);
+    assert(loopback_pump(&lb, 10000, host_up_ims_asked));
+    t0 = ue_timers_now_ms();
+    (void)loopback_pump(&lb, 9000, NULL);
+    requests = lb.ims_requests;
+    printf("  IMS rejected #26 with a 4 s timer: %d requests in %llu ms\n",
+           requests, (unsigned long long)(ue_timers_now_ms() - t0));
+    /* One at the start, then at most one per 4 s of the ~9 s: not a storm. */
+    assert(requests >= 2 && requests <= 4);
+    assert(lb.internet && lb.internet_est == 1 && lb.releases == 0);
+    assert(state_bridge_get_snapshot(&snap) == 0);
+    assert(snap.sm_state == UE_SM_ACTIVE && !snap.ims_pdu_active);
+    state_bridge_shutdown_default();
+    close(lb.fd);
+}
+
+static bool ims_asked_twice(const struct loopback *lb)
+{
+    return lb->releases >= 1 && lb->ims_requests >= 2;
+}
+
+/*
+ * IMS asks, through the bridge, for its PDU session to be made again: the
+ * UE releases it and establishes it again; the host's session is not
+ * touched. The command is posted to the engine thread.
+ */
+static void test_ims_recycle_through_bridge(void)
+{
+    struct loopback lb = { .seq = 1, .sub = &default_subscriber,
+                           .auth_failure_cause = -1 };
+    struct ue_engine_snapshot before, after;
+    int rc;
+
+    start_ue(&lb, NULL);
+    assert(loopback_pump(&lb, 10000, both_up));
+    assert(lb.ims_requests == 1 && lb.internet_est == 1);
+    assert(snapshot_matches(UE_SM_ACTIVE, &before));
+    for (int i = 0; i < 100 && !before.ims_pdu_active; i++) {
+        (void)loopback_pump(&lb, 20, NULL);
+        assert(state_bridge_get_snapshot(&before) == 0);
+    }
+    assert(before.ims_pdu_active);
+    rc = state_bridge_request_ims_pdu_recycle();
+    assert(rc == 0);
+    assert(loopback_pump(&lb, 10000, ims_asked_twice));
+    for (int i = 0; i < 100; i++) {
+        assert(state_bridge_get_snapshot(&after) == 0);
+        if (after.ims_pdu_active && after.ims_session_gen ==
+            before.ims_session_gen + 1)
+            break;
+        (void)loopback_pump(&lb, 20, NULL);
+    }
+    assert(after.ims_pdu_active && after.ims_session_gen ==
+           before.ims_session_gen + 1);
+    assert(lb.internet && lb.internet_est == 1);
+    assert(after.sm_state == UE_SM_ACTIVE &&
+           after.host_session_gen == before.host_session_gen);
+    printf("  IMS recycle through the bridge: released, established again, "
+           "host untouched ok\n");
     state_bridge_shutdown_default();
     close(lb.fd);
 }
@@ -2030,6 +2135,8 @@ int main(void)
     run_scenario(false, 4);
     run_scenario(false, 5);
     run_scenario(false, 6);
+    test_ims_reject_backoff_bounded();
+    test_ims_recycle_through_bridge();
     test_down_up_between_polls_seen();
     test_core_restart_plain_identity_request_discarded();
     test_core_restart_plain_reject9_discarded();

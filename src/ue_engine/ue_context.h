@@ -147,6 +147,10 @@ struct ue_context {
      * session), false for the IMS one until IMS asks for it.
      */
     struct ue_session_profile prof[2];
+    /* The two things the IMS profile's wish is made of (both set by the
+     * configuration side, never by a network result): IMS is enabled, and an
+     * APN context of type IMS is configured. */
+    bool ims_enabled, ims_context;
     /* Data switched off by the operator (the ctl command), not by the host:
      * the host's session is released and none is established until it is
      * switched on again; the registration stays. */

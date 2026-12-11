@@ -1339,8 +1339,9 @@ static bool engine_auto_wanted(const struct ue_context *ctx,
     const struct ue_session_profile *p = &ctx->prof[k == UE_SESS_IMS ? 1 : 0];
     struct ue_bo_key key;
 
-    /* 1 */
-    if (!p->desired_active || !ctx->cfg.data.auto_reconnect)
+    /* 1: [data] auto_reconnect is the host data session's option. */
+    if (!p->desired_active ||
+        (k == UE_SESS_INTERNET && !ctx->cfg.data.auto_reconnect))
         return false;
     /* 2: the operator's data switch is the host session's alone. */
     if (!ctx->radio_on || !ctx->mm.host_attach_wanted ||
@@ -6130,6 +6131,19 @@ static int engine_real_tick(struct ue_context *ctx, uint64_t now_ms)
         ue_sm_request_disconnect(&ctx->sm);
     }
 
+    /*
+     * 4a. The IMS session, the same way: the wish (IMS enabled with its APN
+     *     context) and the five conditions; held back by the network's
+     *     back-off or the UE's own, whose end is a deadline of
+     *     ue_engine_next_deadline and not a poll. The host's session and
+     *     profile are never read here.
+     */
+    if (engine_may_auto_establish(ctx, UE_SESS_IMS, now_ms) &&
+        !ctx->sm_ims.connect_requested) {
+        engine_request_establish(ctx, UE_SESS_IMS, true);
+        LOG_INF(SM, "IMS PDU Session wanted dnn=%s", ctx->prof[1].dnn);
+    }
+
     /* 5. If MM searching and RAN transport found a cell */
     if (ctx->mm.state == UE_MM_SEARCHING &&
         link == UE_RAN_TRANSPORT_CONNECTED &&
@@ -6439,12 +6453,107 @@ int ue_engine_request_ims_pdu(struct ue_engine *engine)
     ctx = &engine->ctx;
     if (!ctx->radio_on || ctx->mm.state != UE_MM_REGISTERED_HOME)
         return -1;
-    /* The IMS profile's wish is IMS's own (never a host command's). */
-    ctx->prof[1].desired_active = true;
+    /* The wish (IMS enabled with its APN context) is written by the two
+     * setters alone: this one-shot request leaves it as it is. */
     if (ctx->sm_ims.state != UE_SM_INACTIVE || ctx->sm_ims.connect_requested)
         return 0;
     ue_sm_request_connect(&ctx->sm_ims, "ims");
     LOG_INF(SM, "IMS PDU Session wanted dnn=ims");
+    return 0;
+}
+
+/*
+ * The IMS profile's wish after one of its two inputs changed: IMS enabled
+ * and an IMS APN context configured, nothing else. Falling to false releases
+ * what the session is (the request dropped, an established session released
+ * by the UE-requested release); the host's context is not read.
+ */
+static void engine_ims_wish_update(struct ue_context *ctx)
+{
+    struct ue_session_profile *p = &ctx->prof[1];
+    bool wish = ctx->ims_enabled && ctx->ims_context;
+
+    if (wish == p->desired_active)
+        return;
+    p->desired_active = wish;
+    LOG_INF(SM, "IMS session %s (IMS %s, APN context %s)",
+            wish ? "wanted" : "no longer wanted",
+            ctx->ims_enabled ? "enabled" : "disabled",
+            ctx->ims_context ? "configured" : "absent");
+    if (!wish && (ctx->sm_ims.state != UE_SM_INACTIVE ||
+                  ctx->sm_ims.connect_requested)) {
+        ue_sm_request_disconnect(&ctx->sm_ims);
+        ctx->changed_flags |= UE_ENGINE_CHANGED_SM;
+    }
+}
+
+int ue_engine_set_ims_enabled(struct ue_engine *engine, bool enabled)
+{
+    struct ue_context *ctx;
+
+    if (!engine)
+        return -1;
+    ctx = &engine->ctx;
+    if (ctx->ims_enabled == enabled)
+        return 0;
+    ctx->ims_enabled = enabled;
+    /* Off then on again is a new start for the UE's own back-off. */
+    if (enabled)
+        ue_bo_on_retry_event(NULL, &ctx->prof[1].impl, UE_RETRY_IMS_ENABLED);
+    engine_ims_wish_update(ctx);
+    ue_context_refresh_snapshot(ctx);
+    return 0;
+}
+
+int ue_engine_set_ims_context(struct ue_engine *engine, bool present,
+                              const char *dnn, uint8_t sst,
+                              const char *pdu_type)
+{
+    struct ue_context *ctx;
+
+    if (!engine)
+        return -1;
+    ctx = &engine->ctx;
+    ctx->ims_context = present;
+    /* A change of DNN, S-NSSAI or PDU session type lifts the UE's own
+     * back-off (engine_profile_changed), never the network's entries. */
+    if (present)
+        (void)ue_engine_set_session_profile(engine, UE_SESS_IMS, dnn, sst,
+                                            pdu_type);
+    engine_ims_wish_update(ctx);
+    ue_context_refresh_snapshot(ctx);
+    return 0;
+}
+
+int ue_engine_request_ims_pdu_recycle(struct ue_engine *engine)
+{
+    struct ue_context *ctx;
+    struct ue_sm_ctx *sm;
+
+    if (!engine)
+        return -1;
+    ctx = &engine->ctx;
+    sm = &ctx->sm_ims;
+    if (!ctx->prof[1].desired_active || !ctx->radio_on ||
+        ctx->mm.state != UE_MM_REGISTERED_HOME)
+        return -ENOTCONN;
+    /* A procedure runs, or one is asked for and not yet started. */
+    if (sm->procedure != UE_SM_PROC_IDLE ||
+        sm->state == UE_SM_ESTABLISHING || sm->state == UE_SM_RELEASING ||
+        sm->connect_requested || sm->disconnect_requested ||
+        sm->request_unsent)
+        return -EBUSY;
+    /* A back-off is no reason to bypass; the recycle lifts nothing. */
+    if (engine_est_blocked(ctx, sm, ctx->last_tick_ms))
+        return -EBUSY;
+    if (sm->state == UE_SM_ACTIVE) {
+        LOG_INF(SM, "IMS PDU session recycled: released by the UE, then "
+                "established again");
+        ue_sm_request_disconnect(sm);
+        ctx->changed_flags |= UE_ENGINE_CHANGED_SM;
+        ue_context_refresh_snapshot(ctx);
+    }
+    /* With no session the next tick establishes it when it may. */
     return 0;
 }
 
@@ -6576,6 +6685,7 @@ void ue_engine_progress_mark(const struct ue_engine *engine,
     out->up_state = (int)ue_up_get_state(&ctx->up);
     out->radio_on = ctx->radio_on;
     out->host_desired = ctx->prof[0].desired_active;
+    out->ims_wanted = ctx->prof[1].desired_active;
     out->admin_data_off = ctx->admin_data_off;
     out->waiting_core_response = ctx->waiting_core_response;
     memcpy(&out->sm_ims, &ctx->sm_ims, sizeof(out->sm_ims));

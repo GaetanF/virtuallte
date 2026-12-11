@@ -39,7 +39,7 @@ struct ue_engine_progress {
     struct ue_sm_ctx sm;
     struct ue_sm_ctx sm_ims;
     int rrc_state, ran_state, up_state;
-    bool radio_on, host_desired, admin_data_off, waiting_core_response;
+    bool radio_on, host_desired, ims_wanted, admin_data_off, waiting_core_response;
     bool has_session;
     bool nas_count_wrap_pending;
     bool nas_sec_active;     /* a held 5GSM request leaves once it is set */
@@ -144,6 +144,46 @@ int ue_engine_set_session_profile(struct ue_engine *engine,
  * IMS session is not touched. Returns 0, -1 without engine.
  */
 int ue_engine_set_admin_data(struct ue_engine *engine, bool enabled);
+/*
+ * The IMS profile's wish (desired_active) is IMS enabled AND an APN context
+ * of type IMS configured; these two calls are its only writers, both
+ * configuration decisions and never a network result. The engine's tick
+ * establishes the session when the wish holds and nothing blocks it (the five
+ * conditions of the automatic establishment, back-offs included); nobody
+ * polls for it.
+ *  - ue_engine_set_ims_enabled: IMS enabled or not. Off then on again lifts
+ *    the UE's own back-off of the IMS session (never the network's). Turning
+ *    the wish off releases an established IMS session through the
+ *    UE-requested release and drops a request not yet answered.
+ *  - ue_engine_set_ims_context: whether an IMS APN context is configured and,
+ *    with it, the DNN (NULL/empty: unchanged), SST (0: unchanged) and PDU
+ *    session type (NULL/empty: unchanged) it names. A change of any of the
+ *    three is a profile change of the IMS session (the UE's own back-off is
+ *    lifted, never the network's).
+ * Neither touches the host's profile, session or back-off. Return 0, -1
+ * without engine.
+ */
+int ue_engine_set_ims_enabled(struct ue_engine *engine, bool enabled);
+int ue_engine_set_ims_context(struct ue_engine *engine, bool present,
+                              const char *dnn, uint8_t sst,
+                              const char *pdu_type);
+/*
+ * IMS asks for its PDU session to be made again (a lost IMS data path with a
+ * live registration): the UE-requested release of the established session,
+ * the normative timers unchanged, then the establishment as for any other
+ * (the tick, when nothing blocks it). Not a deactivation: the wish stays.
+ * It lifts no back-off. -EBUSY when an IMS 5GSM procedure runs (or one is
+ * asked for) or a back-off blocks the IMS session; -ENOTCONN when there is
+ * nothing to recycle (the wish does not hold, radio off, not registered).
+ * Returns 0 when accepted.
+ */
+int ue_engine_request_ims_pdu_recycle(struct ue_engine *engine);
+/*
+ * One IMS establishment request, now, outside the tick's conditions: the 5GSM
+ * context is asked to connect once, and the wish (IMS enabled with its
+ * context) is neither read nor written, so nothing asks again after an end.
+ * For the engine tests; the bridge goes through the two setters above.
+ */
 int ue_engine_request_ims_pdu(struct ue_engine *engine);
 int ue_engine_inject_uplink_ip(struct ue_engine *engine,
                                const uint8_t *ip_packet,

@@ -22,7 +22,8 @@
 #include "../common/thread_name.h"
 
 enum bridge_command_type {
-    BRIDGE_RADIO, BRIDGE_REGISTER, BRIDGE_CONNECT, BRIDGE_DISCONNECT
+    BRIDGE_RADIO, BRIDGE_REGISTER, BRIDGE_CONNECT, BRIDGE_DISCONNECT,
+    BRIDGE_IMS_RECYCLE
 };
 
 struct bridge_command {
@@ -193,6 +194,9 @@ static void bridge_execute_commands(struct state_bridge *b)
             cmd->result = ue_engine_set_desired(&b->engine, UE_SESS_INTERNET,
                                                 true, cmd->apn) ? 0 : -EBUSY;
             break;
+        case BRIDGE_IMS_RECYCLE:
+            cmd->result = ue_engine_request_ims_pdu_recycle(&b->engine);
+            break;
         case BRIDGE_DISCONNECT:
             /* Data only: the radio, the registration and the IMS PDU stay. */
             cmd->result = ue_engine_set_desired(&b->engine, UE_SESS_INTERNET,
@@ -202,6 +206,22 @@ static void bridge_execute_commands(struct state_bridge *b)
         cmd->done = true;
         pthread_cond_signal(&cmd->done_cond);
     }
+}
+
+/*
+ * The IMS profile's two inputs, read where they are decided: IMS enabled (the
+ * configuration) and an IMS APN context configured (apn_context.c; the IMS
+ * session is IPv4, the IMS service takes no other type). The
+ * engine derives the wish from them and its tick establishes the session;
+ * nothing here requests it. engine_lock held, or the bridge not yet running.
+ */
+static void bridge_sync_ims_wish(struct state_bridge *b)
+{
+    const struct apn_context *c = apn_context_get_ims(&b->apn_contexts);
+
+    (void)ue_engine_set_ims_enabled(&b->engine, b->apn_contexts.ims_enabled);
+    (void)ue_engine_set_ims_context(&b->engine, c != NULL, c ? c->apn : NULL,
+                                    0, c ? "ipv4" : NULL);
 }
 
 static int bridge_submit(struct state_bridge *b, struct bridge_command *cmd)
@@ -246,11 +266,6 @@ static bool bridge_engine_step(struct state_bridge *b, uint64_t *tick_ms)
         ue_engine_progress_mark(&b->engine, &before);
         *tick_ms = ue_timers_now_ms();
         (void)ue_engine_tick(&b->engine, *tick_ms);
-        if (b->engine.ctx.mm.state == UE_MM_REGISTERED_HOME &&
-            apn_context_get_ims(&b->apn_contexts) &&
-            b->engine.ctx.sm_ims.state == UE_SM_INACTIVE &&
-            !b->engine.ctx.sm_ims.connect_requested)
-            (void)ue_engine_request_ims_pdu(&b->engine);
         ue_engine_progress_mark(&b->engine, &after);
         if (memcmp(&before, &after, sizeof(before)) == 0)
             return changed;
@@ -585,6 +600,8 @@ int state_bridge_init_with_config(struct state_bridge **out_bridge,
                            APN_CONTEXT_IP_TYPE_IPV4,
                            APN_CONTEXT_SOURCE_INTERNAL,
                            NULL);
+
+    bridge_sync_ims_wish(bridge);
 
     if (ims_service_init(&bridge->ims, cfg) < 0)
         goto fail;
@@ -949,6 +966,13 @@ int state_bridge_request_connect(const char *apn)
     return bridge_submit(g_default_bridge, &cmd);
 }
 
+int state_bridge_request_ims_pdu_recycle(void)
+{
+    struct bridge_command cmd = { .type = BRIDGE_IMS_RECYCLE };
+    LOG_INF(SBRG, "request_ims_pdu_recycle: IMS asks for its PDU session to be made again");
+    return bridge_submit(g_default_bridge, &cmd);
+}
+
 int state_bridge_request_disconnect(void)
 {
     struct bridge_command cmd = { .type = BRIDGE_DISCONNECT };
@@ -1027,6 +1051,7 @@ int state_bridge_upsert_apn_context(const char *apn,
     pthread_mutex_lock(&g_default_bridge->engine_lock);
     rc = apn_context_upsert(&g_default_bridge->apn_contexts, apn, ip_type,
                             source, out_id);
+    bridge_sync_ims_wish(g_default_bridge);
     /* An IMS context may make the engine request the IMS PDU. */
     engine_wake_locked(g_default_bridge);
     pthread_mutex_unlock(&g_default_bridge->engine_lock);
