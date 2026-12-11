@@ -244,6 +244,7 @@ static void test_bool_keys(void)
         { "voice", "enabled", "" },
         { "pcap", "enabled", "" },
         { "diag", "crypto", "" },
+        { "data", "auto_reconnect", "" },
         { "usbip", "auto_attach", "" },
     };
     static const char *const yes[] = { "1", "true", "YES", "On" };
@@ -600,6 +601,35 @@ static void test_diag(void)
     assert(!strstr(g_err, "[diag]"));
 }
 
+static void test_auto_reconnect_default_on(void)
+{
+    struct ue_instance_config cfg;
+
+    assert(ue_instance_config_set_defaults(&cfg) == 0);
+    assert(cfg.data.auto_reconnect);
+    /* A file that does not name the key keeps the default. */
+    assert(load_snippet(&cfg, "[data]\n") == 0);
+    assert(cfg.data.auto_reconnect);
+    assert(load_snippet(&cfg, "[ims]\nenabled=true\n") == 0);
+    assert(cfg.data.auto_reconnect);
+}
+
+static void test_auto_reconnect_off_parsed(void)
+{
+    struct ue_instance_config cfg;
+
+    assert(load_snippet(&cfg, "[data]\nauto_reconnect=off\n") == 0);
+    assert(!cfg.data.auto_reconnect);
+    assert(load_snippet(&cfg, "[data]\nauto_reconnect=false\n") == 0);
+    assert(!cfg.data.auto_reconnect);
+    assert(load_snippet(&cfg, "[data]\nauto_reconnect=on\n") == 0);
+    assert(cfg.data.auto_reconnect);
+    assert(load_snippet(&cfg, "[data]\nauto_reconnect=maybe\n") != 0);
+    assert(strstr(g_err, "[data] auto_reconnect=maybe"));
+    assert(load_snippet(&cfg, "[data]\nother=1\n") != 0);
+    assert(strstr(g_err, "[data] other: unknown key"));
+}
+
 static void test_backstop(void)
 {
     struct ue_instance_config cfg;
@@ -823,6 +853,8 @@ int main(void)
     test_logging();
     test_diag();
     test_backstop();
+    test_auto_reconnect_default_on();
+    test_auto_reconnect_off_parsed();
     test_example();
     test_op_converted_to_opc();
     test_op_before_key();

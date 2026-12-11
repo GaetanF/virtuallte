@@ -705,6 +705,147 @@ static void test_t3581_stops_and_collisions(void)
            "with the session ok\n");
 }
 
+/*
+ * A disconnect asked for while the establishment request is at the network
+ * (ACTIVE PENDING): the procedure goes on (the network may accept it) and the
+ * release is asked for at once when the Accept comes; a Reject or the fifth
+ * T3580 expiry ends it and asks for nothing again, whatever the reject
+ * class; a request that never left is given up at once.
+ */
+static void test_disconnect_while_establishing(void)
+{
+    struct ue_sm_ctx sm;
+
+    /* Accept: the release follows at the next tick, on a new PTI. */
+    reset();
+    ue_sm_init(&sm, "internet");
+    ue_sm_request_connect(&sm, "internet");
+    assert(tick(&sm, 0) == UE_SM_RES_NONE && sm.state == UE_SM_ESTABLISHING);
+    ue_sm_request_disconnect(&sm);
+    assert(tick(&sm, 10) == UE_SM_RES_NONE);
+    assert(sm.state == UE_SM_ESTABLISHING && sm.disconnect_requested);
+    assert(g_est_n == 1 && g_rel_n == 0);          /* the request stands */
+    ue_sm_on_pdu_session_established(&sm);
+    assert(sm.state == UE_SM_ACTIVE && sm.disconnect_requested);
+    assert(tick(&sm, 20) == UE_SM_RES_NONE);
+    assert(sm.state == UE_SM_RELEASING && g_rel_n == 1 && g_rel[0].pti != 0);
+    assert(!sm.disconnect_requested);
+
+    /* A temporary Reject is not retried: the wish to disconnect wins. */
+    reset();
+    ue_sm_init(&sm, "internet");
+    ue_sm_request_connect(&sm, "internet");
+    assert(tick(&sm, 0) == UE_SM_RES_NONE);
+    ue_sm_request_disconnect(&sm);
+    assert(tick(&sm, 10) == UE_SM_RES_NONE);
+    ue_sm_on_pdu_session_reject(&sm, UE_SM_PDU_REJECT_INSUFFICIENT_RESOURCES,
+                                false);
+    assert(sm.state == UE_SM_INACTIVE && !sm.connect_requested &&
+           !sm.disconnect_requested && sm.retry_count == 0);
+    assert(tick(&sm, 20) == UE_SM_RES_NONE && g_est_n == 1 && g_rel_n == 0);
+
+    /* The same Reject with no disconnect asked is retried once (as it was). */
+    reset();
+    ue_sm_init(&sm, "internet");
+    ue_sm_request_connect(&sm, "internet");
+    assert(tick(&sm, 0) == UE_SM_RES_NONE);
+    ue_sm_on_pdu_session_reject(&sm, UE_SM_PDU_REJECT_INSUFFICIENT_RESOURCES,
+                                false);
+    assert(sm.state == UE_SM_ESTABLISHING && g_est_n == 2);
+
+    /* T3580's fifth expiry ends it, nothing left to ask. */
+    reset();
+    ue_sm_init(&sm, "internet");
+    ue_sm_request_connect(&sm, "internet");
+    assert(tick(&sm, 0) == UE_SM_RES_NONE);
+    assert(tick(&sm, 1) == UE_SM_RES_NONE);        /* T3580 armed */
+    ue_sm_request_disconnect(&sm);
+    for (unsigned k = 1; k <= 4; k++)
+        assert(tick(&sm, 1 + 16000u * k) == UE_SM_RES_NONE &&
+               sm.state == UE_SM_ESTABLISHING);
+    assert(tick(&sm, 1 + 16000u * 5) == UE_SM_RES_EST_ABORTED);
+    assert(sm.state == UE_SM_INACTIVE && !sm.connect_requested &&
+           !sm.disconnect_requested);
+    assert(g_est_n == 5 && g_rel_n == 0);
+
+    /* A request that never left (no security context) is given up at once. */
+    reset();
+    g_security = false;
+    ue_sm_init(&sm, "internet");
+    ue_sm_request_connect(&sm, "internet");
+    assert(tick(&sm, 0) == UE_SM_RES_NONE && sm.request_unsent);
+    ue_sm_request_disconnect(&sm);
+    assert(tick(&sm, 10) == UE_SM_RES_NONE);
+    assert(sm.state == UE_SM_INACTIVE && !sm.disconnect_requested);
+    printf("  a disconnect while establishing waits for the answer ok\n");
+}
+
+/*
+ * A connect asked for while the release runs follows the release's end: the
+ * Release Command that answers it, the fifth T3582 expiry and a release
+ * request that came back not forwarded all leave it standing. A connect
+ * asked for before the release is the release's own to cancel (disconnect).
+ */
+static void test_connect_while_releasing(void)
+{
+    struct ue_sm_ctx sm;
+
+    reset();
+    ue_sm_init(&sm, "internet");
+    ue_sm_request_connect(&sm, "internet");
+    assert(tick(&sm, 0) == UE_SM_RES_NONE);
+    ue_sm_on_pdu_session_established(&sm);
+    ue_sm_request_disconnect(&sm);
+    assert(tick(&sm, 10) == UE_SM_RES_NONE && sm.state == UE_SM_RELEASING);
+    ue_sm_request_connect(&sm, "internet");
+    assert(sm.connect_requested && sm.state == UE_SM_RELEASING);
+    ue_sm_on_pdu_session_released(&sm);
+    assert(sm.state == UE_SM_INACTIVE && sm.connect_requested);
+    assert(tick(&sm, 20) == UE_SM_RES_NONE && sm.state == UE_SM_ESTABLISHING);
+    assert(g_est_n == 2);
+
+    /* Fifth T3582 expiry. */
+    reset();
+    ue_sm_init(&sm, "internet");
+    ue_sm_request_connect(&sm, "internet");
+    assert(tick(&sm, 0) == UE_SM_RES_NONE);
+    ue_sm_on_pdu_session_established(&sm);
+    ue_sm_request_disconnect(&sm);
+    assert(tick(&sm, 10) == UE_SM_RES_NONE && sm.state == UE_SM_RELEASING);
+    assert(tick(&sm, 11) == UE_SM_RES_NONE);       /* T3582 armed */
+    ue_sm_request_connect(&sm, "internet");
+    for (unsigned k = 1; k <= 4; k++)
+        assert(tick(&sm, 11 + 16000u * k) == UE_SM_RES_NONE);
+    assert(tick(&sm, 11 + 16000u * 5) & UE_SM_RES_LOCAL_RELEASE);
+    assert(sm.state == UE_SM_INACTIVE && sm.connect_requested);
+
+    /* Not forwarded. */
+    reset();
+    ue_sm_init(&sm, "internet");
+    ue_sm_request_connect(&sm, "internet");
+    assert(tick(&sm, 0) == UE_SM_RES_NONE);
+    ue_sm_on_pdu_session_established(&sm);
+    ue_sm_request_disconnect(&sm);
+    assert(tick(&sm, 10) == UE_SM_RES_NONE);
+    ue_sm_request_connect(&sm, "internet");
+    assert(ue_sm_on_not_forwarded(&sm, 28) & UE_SM_RES_LOCAL_RELEASE);
+    assert(sm.state == UE_SM_INACTIVE && sm.connect_requested);
+
+    /* A disconnect after the connect cancels it. */
+    reset();
+    ue_sm_init(&sm, "internet");
+    ue_sm_request_connect(&sm, "internet");
+    assert(tick(&sm, 0) == UE_SM_RES_NONE);
+    ue_sm_on_pdu_session_established(&sm);
+    ue_sm_request_disconnect(&sm);
+    assert(tick(&sm, 10) == UE_SM_RES_NONE);
+    ue_sm_request_connect(&sm, "internet");
+    ue_sm_request_disconnect(&sm);
+    ue_sm_on_pdu_session_released(&sm);
+    assert(sm.state == UE_SM_INACTIVE && !sm.connect_requested);
+    printf("  a connect while releasing follows the release ok\n");
+}
+
 int main(void)
 {
     test_t3580_four_retx_then_abort();
@@ -725,6 +866,8 @@ int main(void)
     test_t3581_four_retx_then_abort_no_escalation();
     test_t3581_gates();
     test_t3581_stops_and_collisions();
+    test_disconnect_while_establishing();
+    test_connect_while_releasing();
     printf("ue_sm_test: all passed\n");
     return 0;
 }

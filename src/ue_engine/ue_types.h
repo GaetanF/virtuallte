@@ -241,6 +241,11 @@ struct ue_engine_snapshot {
      */
     uint32_t host_session_gen;
     uint32_t ims_session_gen;
+    /* What the host wants of each session (set by its commands alone, never
+     * by a loss) and the count of its commands for the host's. */
+    bool host_desired;
+    bool ims_desired;
+    uint32_t host_intent_seq;
     /* Counts the changes of the IMS session's P-CSCF (set, replaced or
      * withdrawn with the session): the same address again is no change. */
     uint32_t ims_pcscf_gen;

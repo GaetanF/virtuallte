@@ -47,6 +47,12 @@ operator_short=VirtualLTE
 pdu_type=ipv4
 slice_sst=1
 
+[data]
+# Set to false to keep the wanted state of the data session but never
+# establish it again by itself after the network or the UE released it: the
+# host then asks again (MBIM CONNECT, AT+CGACT). Default: true.
+# auto_reconnect=true
+
 [ran]
 # UERANSIM-compatible gNB (RLS) endpoint: address or host name.
 gnb_address=127.0.0.1

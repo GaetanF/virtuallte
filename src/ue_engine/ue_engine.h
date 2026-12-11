@@ -39,7 +39,7 @@ struct ue_engine_progress {
     struct ue_sm_ctx sm;
     struct ue_sm_ctx sm_ims;
     int rrc_state, ran_state, up_state;
-    bool radio_on, data_wanted, waiting_core_response;
+    bool radio_on, host_desired, admin_data_off, waiting_core_response;
     bool has_session;
     bool nas_count_wrap_pending;
     bool nas_sec_active;     /* a held 5GSM request leaves once it is set */
@@ -105,8 +105,45 @@ bool ue_engine_test_request_service(struct ue_engine *engine, uint64_t now_ms,
                                     enum ue_sr_type t, bool paging, bool ims,
                                     uint16_t ul_data_psis);
 #endif
-int ue_engine_request_connect(struct ue_engine *engine, const char *dnn);
-int ue_engine_request_disconnect(struct ue_engine *engine);
+/*
+ * The host's command for a session: Activate (active) or Deactivate. The only
+ * thing that writes the wish for the session (the profile's desired_active),
+ * and each command counts one more intent_seq, which is returned (never 0;
+ * 0 means refused: no engine, or a DNN other than the live session's, which
+ * is never relabelled). The command acts on the actual state per what the
+ * session is now:
+ *  - Activate: INACTIVE, the request is made (a back-off of the network
+ *    still holds it); ACTIVE PENDING or ACTIVE, an earlier Deactivate that
+ *    has not acted is withdrawn; INACTIVE PENDING, the release goes on and
+ *    the request follows it.
+ *  - Deactivate: INACTIVE, the request waiting is dropped; ACTIVE PENDING,
+ *    the answer is awaited and the session is released at once on its Accept
+ *    (nothing is asked again after a Reject or T3580); ACTIVE, released.
+ * `dnn` (NULL or empty: unchanged) is the profile's DNN. The IMS session's
+ * profile is kept the same way (UE_SESS_IMS: the IMS enable); the host's
+ * commands never name it.
+ */
+uint32_t ue_engine_set_desired(struct ue_engine *engine,
+                               enum ue_session_kind kind, bool active,
+                               const char *dnn);
+/*
+ * The host changes what its session is asked for: DNN (NULL or empty:
+ * unchanged), SST (0: unchanged), PDU session type (NULL or empty: unchanged).
+ * A change lifts the UE's own back-off of that session (never one of the
+ * network); the session in place is not touched, the new profile is the one
+ * of the next request. Returns 0, -1 without engine.
+ */
+int ue_engine_set_session_profile(struct ue_engine *engine,
+                                  enum ue_session_kind kind, const char *dnn,
+                                  uint8_t sst, const char *pdu_type);
+/*
+ * The operator switches the host's data off (enabled = false) or on again:
+ * off releases the host's session through the UE-requested release and keeps
+ * the registration; no request is made while off, and the wish for the
+ * session (desired) is untouched. On again lets the usual algorithm run. The
+ * IMS session is not touched. Returns 0, -1 without engine.
+ */
+int ue_engine_set_admin_data(struct ue_engine *engine, bool enabled);
 int ue_engine_request_ims_pdu(struct ue_engine *engine);
 int ue_engine_inject_uplink_ip(struct ue_engine *engine,
                                const uint8_t *ip_packet,

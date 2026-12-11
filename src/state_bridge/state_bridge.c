@@ -189,11 +189,14 @@ static void bridge_execute_commands(struct state_bridge *b)
                 ue_engine_set_radio(&b->engine, true);
                 ue_engine_request_register(&b->engine);
             }
-            cmd->result = ue_engine_request_connect(&b->engine, cmd->apn);
+            /* 0 is a refusal (a DNN other than the live session's). */
+            cmd->result = ue_engine_set_desired(&b->engine, UE_SESS_INTERNET,
+                                                true, cmd->apn) ? 0 : -EBUSY;
             break;
         case BRIDGE_DISCONNECT:
             /* Data only: the radio, the registration and the IMS PDU stay. */
-            cmd->result = ue_engine_request_disconnect(&b->engine);
+            cmd->result = ue_engine_set_desired(&b->engine, UE_SESS_INTERNET,
+                                                false, NULL) ? 0 : -1;
             break;
         }
         cmd->done = true;

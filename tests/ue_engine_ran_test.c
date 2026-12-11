@@ -379,12 +379,12 @@ static void test_rrc_release_while_registered_keeps_mm(void)
     r.e.ctx.rrc_state = UE_RRC_CONNECTED;
     r.e.ctx.waiting_core_response = false;
     /*
-     * data_wanted is cleared because, with data wanted, SM sends its PDU
-     * Session Establishment as UL NAS while RRC is IDLE: there is no
-     * service request path yet. Once there is one, this test should run
-     * with data_wanted = true.
+     * The wish for the host's session is cleared because, with it wanted, SM
+     * sends its PDU Session Establishment as UL NAS while RRC is IDLE: there
+     * is no service request path yet. Once there is one, this test should
+     * run with the session wanted.
      */
-    r.e.ctx.data_wanted = false;
+    r.e.ctx.cfg.data.auto_reconnect = false;
     setups = r.setup_requests;
     regs = r.reg_requests;
     ul = r.ul_nas;
@@ -467,6 +467,9 @@ static void bind_host_session(struct ue_engine *e)
     assert(rc == 0);
     (void)rc;
     assert(e->ctx.up.has_session && e->ctx.up.host_psi == 1);
+    /* A session in place is a wanted one: the host's wish is not for it to
+     * be released. */
+    e->ctx.prof[0].desired_active = true;
 }
 
 /*
@@ -1068,7 +1071,7 @@ static void test_overflow_session_request_not_sent(void)
      * protection): the request is held, whole, with no procedure started, no
      * timer running and no uplink, and the engine settles. */
     before = r.ul_nas;
-    assert(ue_engine_request_connect(&r.e, "internet") == 0);
+    assert(ue_engine_set_desired(&r.e, UE_SESS_INTERNET, true, "internet") != 0);
     (void)rig_pump(&r, 500, NULL);
     assert(rig_settle(&r));
     printf("  SM request after the wrap: uplinks %d -> %d sm state=%d\n",
@@ -1136,7 +1139,7 @@ static void test_overflow_own_request_waits(void)
     r.e.ctx.nas_sec.ul_count.sqn = 0xff;
     attempts = r.e.ctx.sm.establishment_attempt_id;
     before = r.ul_nas;
-    assert(ue_engine_request_connect(&r.e, "internet") == 0);
+    assert(ue_engine_set_desired(&r.e, UE_SESS_INTERNET, true, "internet") != 0);
     (void)rig_pump(&r, 500, NULL);
     assert(rig_settle(&r));
     printf("  own request at the wrap: uplinks %d -> %d attempts %u -> %u "
@@ -1879,7 +1882,7 @@ static void test_reject_27_loop_is_bounded(void)
     assert(rig_register(&r, &s));
     seen = r.ul_nas;
 
-    r.e.ctx.data_wanted = true;
+    r.e.ctx.prof[0].desired_active = true;
     (void)rig_settle(&r);            /* step 4: connect_requested */
     for (int step = 0; step < 100; step++) {          /* 10 virtual s */
         (void)rig_run_until(&r, 100, 100, NULL);
@@ -2662,7 +2665,7 @@ static void test_release_waits_for_command(void)
     assert(rig_register(&r, &s));
 
     before = r.ul_nas;
-    r.e.ctx.data_wanted = true;
+    r.e.ctx.prof[0].desired_active = true;
     (void)rig_settle(&r);
     assert(rig_wait_ul(&r, before, 3000));
     n = rig_unprotect_ul(&r, &s, plain, sizeof(plain));
@@ -2674,7 +2677,7 @@ static void test_release_waits_for_command(void)
 
     before = r.ul_nas;
     dl_nas_before = r.dl_nas_sent;
-    assert(ue_engine_request_disconnect(&r.e) == 0);
+    assert(ue_engine_set_desired(&r.e, UE_SESS_INTERNET, false, NULL) != 0);
     rig_tick(&r);                    /* the release request leaves */
     sent_at = r.last_tick_ms;
     assert(rig_wait_ul(&r, before, 3000));
@@ -2722,7 +2725,7 @@ static uint8_t rig_host_session_establish(struct engine_rig *r,
     int before, n, an;
 
     before = r->ul_nas;
-    r->e.ctx.data_wanted = true;
+    r->e.ctx.prof[0].desired_active = true;
     (void)rig_settle(r);
     assert(rig_wait_ul(r, before, 3000));
     n = rig_unprotect_ul(r, s, plain, sizeof(plain));
@@ -2764,7 +2767,7 @@ static void test_release_command_bumps_gen_and_unbinds(void)
 
     rig_init(&r, "208010123456789");
     psi = rig_host_session_up(&r, &s);
-    r.e.ctx.data_wanted = false;     /* nothing establishes it again */
+    r.e.ctx.cfg.data.auto_reconnect = false;     /* nothing establishes it again */
     gen0 = ue_engine_snapshot(&r.e)->host_session_gen;
     ims0 = ue_engine_snapshot(&r.e)->ims_session_gen;
 
@@ -2826,7 +2829,7 @@ static void test_t3582_chain_reaches_update(void)
     gen0 = ue_engine_snapshot(&r.e)->host_session_gen;
 
     before = r.ul_nas;
-    assert(ue_engine_request_disconnect(&r.e) == 0);
+    assert(ue_engine_set_desired(&r.e, UE_SESS_INTERNET, false, NULL) != 0);
     rig_tick(&r);                    /* the release request leaves */
     sent_at = r.last_tick_ms;
     assert(rig_wait_ul(&r, before, 3000));
@@ -2903,7 +2906,7 @@ static void test_drop_idempotent(void)
 
     rig_init(&r, "208010123456789");
     psi = rig_host_session_up(&r, &s);
-    r.e.ctx.data_wanted = false;     /* nothing establishes it again */
+    r.e.ctx.cfg.data.auto_reconnect = false;     /* nothing establishes it again */
     gen0 = ue_engine_snapshot(&r.e)->host_session_gen;
 
     send_release_command_36(&r, &s, psi);
@@ -3242,6 +3245,7 @@ static void test_radio_on_again_while_registered_changes_nothing(void)
     assert(rig_register(&r, &s));
     bind_host_session(&r.e);
     r.e.ctx.sm.state = UE_SM_ACTIVE;
+    r.e.ctx.prof[0].desired_active = true;      /* the session is wanted */
     ue_context_refresh_snapshot(&r.e.ctx);
     ul = r.ul_nas;
     regs = r.reg_requests;
@@ -5141,7 +5145,7 @@ static void dereg_crossing_initial_registration(uint8_t access, bool accept_sent
     assert(ue_nas_timer_running(&r.e.ctx.mm.timers.t3510));
     assert(r.e.ctx.mm.timers.t3510.expires_ms == t3510);
 
-    r.e.ctx.data_wanted = false;
+    r.e.ctx.cfg.data.auto_reconnect = false;
     before = r.ul_nas;
     rig_send_protected_dl(&r, &s, NAS_RIG_SHT_INT_CIPH, accept,
                           sizeof(accept));
@@ -5517,7 +5521,7 @@ static void test_accept_comprehension_required_status96(void)
 
     rig_init(&r, "208010123456789");
     assert(rig_establish_security(&r, &s, UE_NIA2, UE_NEA2));
-    r.e.ctx.data_wanted = false;
+    r.e.ctx.cfg.data.auto_reconnect = false;
     before = r.ul_nas;
     send_protected_settle(&r, &s, bad, sizeof(bad));
     assert(rig_wait_ul(&r, before, 3000));
@@ -5558,7 +5562,7 @@ static void test_mm_status_changes_nothing(void)
     int sl, before;
 
     rig_init(&r, "208010123456789");
-    r.e.ctx.data_wanted = false;     /* no follow-on request: T3540 runs */
+    r.e.ctx.cfg.data.auto_reconnect = false;     /* no follow-on request: T3540 runs */
     assert(rig_register(&r, &s));
     assert(ue_nas_timer_running(&r.e.ctx.mm.timers.t3540) &&
            r.e.ctx.mm.t3540_after_accept);
@@ -5769,7 +5773,7 @@ static void test_plain_identity_request_rules(void)
     rig_deinit(&r);
 
     rig_init(&r, "208010123456789");
-    r.e.ctx.data_wanted = false;     /* no follow-on request: T3540 runs */
+    r.e.ctx.cfg.data.auto_reconnect = false;     /* no follow-on request: T3540 runs */
     assert(rig_register(&r, &s));
     assert(ue_nas_timer_running(&r.e.ctx.mm.timers.t3540) &&
            r.e.ctx.mm.t3540_after_accept);
@@ -5809,7 +5813,7 @@ static void test_plain_accept_cr_ie_after_secure_exchange_unanswered(void)
 
     rig_init(&r, "208010123456789");
     assert(rig_establish_security(&r, &s, UE_NIA2, UE_NEA2));
-    r.e.ctx.data_wanted = false;
+    r.e.ctx.cfg.data.auto_reconnect = false;
     assert(r.e.ctx.secure_exchange_established);
     t3510 = r.e.ctx.mm.timers.t3510.expires_ms;
     before = r.ul_nas;
@@ -5841,7 +5845,7 @@ static void test_t3510_after_cr_ignored_accept(void)
 
     rig_init(&r, "208010123456789");
     assert(rig_establish_security(&r, &s, UE_NIA2, UE_NEA2));
-    r.e.ctx.data_wanted = false;
+    r.e.ctx.cfg.data.auto_reconnect = false;
     before = r.ul_nas;
     send_protected_settle(&r, &s, accept_cr_ie, sizeof(accept_cr_ie));
     assert(rig_wait_ul(&r, before, 3000));
@@ -6208,7 +6212,7 @@ static void test_smc_mac_failure_keeps_t3540(void)
     int before, n;
 
     rig_init(&r, "208010123456789");
-    r.e.ctx.data_wanted = false;     /* no follow-on request: T3540 runs */
+    r.e.ctx.cfg.data.auto_reconnect = false;     /* no follow-on request: T3540 runs */
     assert(rig_register(&r, &s));
     assert(ue_nas_timer_running(&r.e.ctx.mm.timers.t3540) &&
            r.e.ctx.mm.t3540_after_accept);
@@ -7860,7 +7864,7 @@ static void test_reject9_on_update_ends_ims_session(void)
 
     rig_init(&r, "208010123456789");
     ims_psi = rig_both_sessions_up(&r, &s);
-    r.e.ctx.data_wanted = false;     /* the host's session is not asked again */
+    r.e.ctx.cfg.data.auto_reconnect = false;     /* the host's session is not asked again */
     ims0 = ue_engine_snapshot(&r.e)->ims_session_gen;
     host0 = ue_engine_snapshot(&r.e)->host_session_gen;
 
@@ -7992,7 +7996,7 @@ static void test_accept_pdu_status_releases_inactive(void)
     assert(r.e.ctx.up.host_psi == 1 && ims_psi == 2);
     ims0 = ue_engine_snapshot(&r.e)->ims_session_gen;
     host0 = ue_engine_snapshot(&r.e)->host_session_gen;
-    r.e.ctx.data_wanted = false;    /* the host's session is not asked again */
+    r.e.ctx.cfg.data.auto_reconnect = false;    /* the host's session is not asked again */
 
     update_accept_with_status(&r, &s, true, 0x0004);   /* PSI 2 only */
     printf("  accept status 0x0004: host has_session=%d reason=%u gen %u -> "
@@ -8041,7 +8045,7 @@ static void test_accept_all_inactive_drops_both(void)
 
     rig_init(&r, "208010123456789");
     (void)rig_both_sessions_up(&r, &s);
-    r.e.ctx.data_wanted = false;
+    r.e.ctx.cfg.data.auto_reconnect = false;
     ims0 = ue_engine_snapshot(&r.e)->ims_session_gen;
     host0 = ue_engine_snapshot(&r.e)->host_session_gen;
 
@@ -8138,7 +8142,7 @@ static void test_update_request_reports_established_sessions(void)
     rig_init(&r, "208010123456789");
     (void)rig_both_sessions_up(&r, &s);
     assert(r.e.ctx.up.host_psi == 1 && r.e.ctx.sm_ims.psi == 2);
-    r.e.ctx.data_wanted = false;
+    r.e.ctx.cfg.data.auto_reconnect = false;
     status = idle_update_status(&r, &s);
     printf("  update from idle, both up: PDU session status 0x%04x\n", status);
     assert(status == 0x0006);
@@ -8156,7 +8160,7 @@ static void test_update_request_after_host_drop_clears_its_bit(void)
 
     rig_init(&r, "208010123456789");
     (void)rig_both_sessions_up(&r, &s);
-    r.e.ctx.data_wanted = false;
+    r.e.ctx.cfg.data.auto_reconnect = false;
     send_release_command_36(&r, &s, 1);
     assert(!r.e.ctx.up.has_session);
     status = idle_update_status(&r, &s);
@@ -8182,7 +8186,7 @@ static void test_initial_accept_pdu_status_not_applied(void)
 
     rig_init(&r, "208010123456789");
     (void)rig_both_sessions_up(&r, &s);
-    r.e.ctx.data_wanted = false;
+    r.e.ctx.cfg.data.auto_reconnect = false;
     ims0 = ue_engine_snapshot(&r.e)->ims_session_gen;
     host0 = ue_engine_snapshot(&r.e)->host_session_gen;
     rig_send_rrc_release(&r);
@@ -9286,7 +9290,7 @@ static void test_accept_pdu_status_spares_establishing_host(void)
     rig_init(&r, "208010123456789");
     assert(rig_register(&r, &s));
     before = r.ul_nas;
-    r.e.ctx.data_wanted = true;
+    r.e.ctx.prof[0].desired_active = true;
     (void)rig_settle(&r);
     assert(rig_wait_ul(&r, before, 3000));
     n = rig_unprotect_ul(&r, &s, plain, sizeof(plain));
@@ -9318,7 +9322,7 @@ static void test_accept_pdu_status_drops_releasing_host(void)
     rig_init(&r, "208010123456789");
     (void)rig_host_session_up(&r, &s);
     before = r.ul_nas;
-    assert(ue_engine_request_disconnect(&r.e) == 0);
+    assert(ue_engine_set_desired(&r.e, UE_SESS_INTERNET, false, NULL) != 0);
     (void)rig_settle(&r);
     assert(rig_wait_ul(&r, before, 3000));
     n = rig_unprotect_ul(&r, &s, plain, sizeof(plain));
@@ -9840,13 +9844,13 @@ static bool dereg_running(struct engine_rig *r)
  * then no T3540 follows the Accept; clear when nothing is pending, and then
  * the Accept starts T3540 (§5.3.1.3 b).
  */
-static void test_initial_with_data_wanted_has_for(void)
+static void test_initial_with_session_wanted_has_for(void)
 {
     static struct engine_rig r;
     struct rig_sec s;
 
     rig_init(&r, "208010123456789");
-    assert(r.e.ctx.data_wanted);
+    assert(r.e.ctx.prof[0].desired_active);
     assert(rig_register(&r, &s));
     assert(r.last_setup_nas_len > 4 && r.last_setup_nas[2] == 0x41);
     assert((r.last_setup_nas[3] & 0x0f) == 0x09);     /* initial, FOR */
@@ -9862,7 +9866,7 @@ static void test_t3540_started_after_accept_to_no_for_request(void)
     struct rig_sec s;
 
     rig_init(&r, "208010123456789");
-    r.e.ctx.data_wanted = false;
+    r.e.ctx.cfg.data.auto_reconnect = false;
     assert(rig_register(&r, &s));
     assert(r.last_setup_nas_len > 4 && r.last_setup_nas[2] == 0x41);
     assert((r.last_setup_nas[3] & 0x0f) == 0x01);     /* initial, no FOR */
@@ -9914,7 +9918,7 @@ static void test_update_without_pending_has_no_for(void)
 static void rig_registered_in_t3540(struct engine_rig *r, struct rig_sec *s)
 {
     rig_init(r, "208010123456789");
-    r->e.ctx.data_wanted = false;
+    r->e.ctx.cfg.data.auto_reconnect = false;
     assert(rig_register(r, s));
     assert(ue_nas_timer_running(&r->e.ctx.mm.timers.t3540) &&
            r->e.ctx.mm.t3540_after_accept);
@@ -9944,7 +9948,7 @@ static void test_5gsm_request_waits_for_t3540(void)
     rig_registered_in_t3540(&r, &s);
     t3540 = r.e.ctx.mm.timers.t3540.expires_ms;
     before = r.ul_nas;
-    assert(ue_engine_request_connect(&r.e, "internet") == 0);
+    assert(ue_engine_set_desired(&r.e, UE_SESS_INTERNET, true, "internet") != 0);
     (void)rig_pump(&r, 300, NULL);
     (void)rig_settle(&r);
     assert(r.ul_nas == before);
@@ -9972,7 +9976,7 @@ static void test_5gsm_request_waits_for_t3540(void)
     rig_registered_in_t3540(&r, &s);
     t3540 = r.e.ctx.mm.timers.t3540.expires_ms;
     before = r.ul_nas;
-    assert(ue_engine_request_connect(&r.e, "internet") == 0);
+    assert(ue_engine_set_desired(&r.e, UE_SESS_INTERNET, true, "internet") != 0);
     (void)rig_pump(&r, 300, NULL);
     (void)rig_settle(&r);
     assert(r.ul_nas == before && r.e.ctx.sm.state == UE_SM_INACTIVE);
@@ -10157,7 +10161,7 @@ static void test_tick_follows_t3540_expiry(void)
 
     rig_registered_in_t3540(&r, &s);
     t3540 = r.e.ctx.mm.timers.t3540.expires_ms;
-    assert(ue_engine_request_connect(&r.e, "internet") == 0);
+    assert(ue_engine_set_desired(&r.e, UE_SESS_INTERNET, true, "internet") != 0);
     (void)rig_settle(&r);
     assert(r.e.ctx.sm.state == UE_SM_INACTIVE);
     t = t3540 + 1000000;
@@ -10269,7 +10273,7 @@ static void test_sr_from_idle_with_pending_signalling(void)
      * trigger. */
     before = r.ul_nas;
     setups_wanted = r.setup_completes + 1;
-    assert(ue_engine_request_disconnect(&r.e) == 0);
+    assert(ue_engine_set_desired(&r.e, UE_SESS_INTERNET, false, NULL) != 0);
     (void)rig_settle(&r);
     assert(r.e.ctx.rrc_state == UE_RRC_SETUP_REQUESTED && r.ul_nas == before);
     assert(rig_pump(&r, 5000, setups_reached));
@@ -10430,7 +10434,7 @@ static void test_nas_held_in_idle_then_sent_after_sr(void)
     host = sr_idle_ue(&r, &s);
     req0 = r.setup_requests;
     before = r.ul_nas;
-    assert(ue_engine_request_disconnect(&r.e) == 0);
+    assert(ue_engine_set_desired(&r.e, UE_SESS_INTERNET, false, NULL) != 0);
     (void)rig_settle(&r);
     assert(r.ul_nas == before);                  /* nothing left in idle */
     assert(r.e.ctx.rrc_state == UE_RRC_SETUP_REQUESTED);
@@ -10587,7 +10591,7 @@ static void test_host_t3580_abort_records_failure(void)
     host0 = ue_engine_snapshot(&r.e)->host_session_gen;
     ims0 = ue_engine_snapshot(&r.e)->ims_session_gen;
     before = r.ul_nas;
-    r.e.ctx.data_wanted = true;
+    r.e.ctx.prof[0].desired_active = true;
     (void)rig_settle(&r);
     assert(rig_wait_ul(&r, before, 3000));
     n = rig_unprotect_ul(&r, &s, plain, sizeof(plain));
@@ -10599,7 +10603,7 @@ static void test_host_t3580_abort_records_failure(void)
         assert(rig_wait_ul(&r, before, 3000));
         (void)rig_unprotect_ul(&r, &s, plain, sizeof(plain));
     }
-    r.e.ctx.data_wanted = false;     /* not asked for again after the abort */
+    r.e.ctx.cfg.data.auto_reconnect = false;     /* not asked for again after the abort */
     due = r.e.ctx.sm.next_step_deadline_ms;
     (void)rig_run_until(&r, due - rig_now(&r) + 100, 100, NULL);
     (void)rig_settle(&r);
@@ -10710,7 +10714,7 @@ static void test_release_ims_psi_while_establishing_keeps_host(void)
 
     rig_init(&r, "208010123456789");
     (void)rig_host_session_up(&r, &s);
-    r.e.ctx.data_wanted = false;
+    r.e.ctx.cfg.data.auto_reconnect = false;
     host0 = ue_engine_snapshot(&r.e)->host_session_gen;
     ims0 = ue_engine_snapshot(&r.e)->ims_session_gen;
     before = r.ul_nas;
@@ -10759,7 +10763,7 @@ static void test_release_unknown_psi_sends_status43(void)
 
     rig_init(&r, "208010123456789");
     host_psi = rig_host_session_up(&r, &s);
-    r.e.ctx.data_wanted = false;
+    r.e.ctx.cfg.data.auto_reconnect = false;
     host0 = ue_engine_snapshot(&r.e)->host_session_gen;
     ims0 = ue_engine_snapshot(&r.e)->ims_session_gen;
     assert(host_psi != 5);
@@ -10797,7 +10801,7 @@ static void test_release_retransmission_completes_only(void)
 
     /* The UE's own release: the command answers its request's PTI. */
     before = r.ul_nas;
-    assert(ue_engine_request_disconnect(&r.e) == 0);
+    assert(ue_engine_set_desired(&r.e, UE_SESS_INTERNET, false, NULL) != 0);
     (void)rig_settle(&r);
     assert(rig_wait_ul(&r, before, 3000));
     n = rig_unprotect_ul(&r, &s, plain, sizeof(plain));
@@ -10813,7 +10817,7 @@ static void test_release_retransmission_completes_only(void)
 
     /* The session is asked for again: its request is out. */
     before = r.ul_nas;
-    r.e.ctx.data_wanted = true;
+    r.e.ctx.prof[0].desired_active = true;
     (void)rig_settle(&r);
     assert(rig_wait_ul(&r, before, 3000));
     n = rig_unprotect_ul(&r, &s, plain, sizeof(plain));
@@ -10852,7 +10856,7 @@ static void test_release_unknown_pti_sends_status47(void)
 
     rig_init(&r, "208010123456789");
     psi = rig_host_session_up(&r, &s);
-    r.e.ctx.data_wanted = false;
+    r.e.ctx.cfg.data.auto_reconnect = false;
     host0 = ue_engine_snapshot(&r.e)->host_session_gen;
     before = r.ul_nas;
     send_release_command(&r, &s, psi, 77, 36);
@@ -10884,7 +10888,7 @@ static void test_release_check_order(void)
 
     rig_init(&r, "208010123456789");
     psi = rig_host_session_up(&r, &s);
-    r.e.ctx.data_wanted = false;
+    r.e.ctx.cfg.data.auto_reconnect = false;
     host0 = ue_engine_snapshot(&r.e)->host_session_gen;
     assert(psi != 5);
 
@@ -10897,7 +10901,7 @@ static void test_release_check_order(void)
 
     /* The UE's own release, completed by the command: PSI now INACTIVE. */
     before = r.ul_nas;
-    assert(ue_engine_request_disconnect(&r.e) == 0);
+    assert(ue_engine_set_desired(&r.e, UE_SESS_INTERNET, false, NULL) != 0);
     (void)rig_settle(&r);
     assert(rig_wait_ul(&r, before, 3000));
     n = rig_unprotect_ul(&r, &s, plain, sizeof(plain));
@@ -10947,7 +10951,7 @@ static void test_release_last_release_cleared_on_establishment(void)
     rig_init(&r, "208010123456789");
     (void)rig_host_session_up(&r, &s);
     before = r.ul_nas;
-    assert(ue_engine_request_disconnect(&r.e) == 0);
+    assert(ue_engine_set_desired(&r.e, UE_SESS_INTERNET, false, NULL) != 0);
     (void)rig_settle(&r);
     assert(rig_wait_ul(&r, before, 3000));
     n = rig_unprotect_ul(&r, &s, plain, sizeof(plain));
@@ -10962,7 +10966,7 @@ static void test_release_last_release_cleared_on_establishment(void)
 
     /* Established again, accepted. */
     before = r.ul_nas;
-    r.e.ctx.data_wanted = true;
+    r.e.ctx.prof[0].desired_active = true;
     (void)rig_settle(&r);
     assert(rig_wait_ul(&r, before, 3000));
     n = rig_unprotect_ul(&r, &s, plain, sizeof(plain));
@@ -10972,7 +10976,7 @@ static void test_release_last_release_cleared_on_establishment(void)
     send_sm_settle(&r, &s, p2, acc, (size_t)an);
     assert(rig_pump(&r, 2000, sm_active));
     assert(r.e.ctx.last_release[0].psi == 0 && r.e.ctx.last_release[0].pti == 0);
-    r.e.ctx.data_wanted = false;
+    r.e.ctx.cfg.data.auto_reconnect = false;
     host0 = ue_engine_snapshot(&r.e)->host_session_gen;
 
     before = r.ul_nas;
@@ -11006,13 +11010,13 @@ static void test_release_host_while_establishing(void)
     host0 = ue_engine_snapshot(&r.e)->host_session_gen;
     ims0 = ue_engine_snapshot(&r.e)->ims_session_gen;
     before = r.ul_nas;
-    r.e.ctx.data_wanted = true;
+    r.e.ctx.prof[0].desired_active = true;
     (void)rig_settle(&r);
     assert(rig_wait_ul(&r, before, 3000));
     n = rig_unprotect_ul(&r, &s, plain, sizeof(plain));
     assert(n > 0 && ul_sm_type(plain, n, &psi, &pti) == SM_MT_EST_REQUEST);
     assert(r.e.ctx.sm.state == UE_SM_ESTABLISHING);
-    r.e.ctx.data_wanted = false;
+    r.e.ctx.cfg.data.auto_reconnect = false;
 
     send_release_command(&r, &s, psi, 0, 36);
     assert(r.e.ctx.sm.state == UE_SM_INACTIVE && r.e.ctx.sm.pti == 0);
@@ -11038,7 +11042,7 @@ static void test_release_psi0_ignored(void)
 
     rig_init(&r, "208010123456789");
     (void)rig_host_session_up(&r, &s);
-    r.e.ctx.data_wanted = false;
+    r.e.ctx.cfg.data.auto_reconnect = false;
     host0 = ue_engine_snapshot(&r.e)->host_session_gen;
     before = r.ul_nas;
     send_release_command(&r, &s, 0, 0, 36);
@@ -11068,7 +11072,7 @@ static void test_release_cause39_reestablishes(void)
     rig_init(&r, "208010123456789");
     hpsi = rig_host_session_up(&r, &s);
     host0 = ue_engine_snapshot(&r.e)->host_session_gen;
-    assert(r.e.ctx.data_wanted);
+    assert(r.e.ctx.prof[0].desired_active);
 
     before = r.ul_nas;
     send_release_command(&r, &s, hpsi, 0, 39);
@@ -11099,7 +11103,7 @@ static void test_release_cause39_not_wanted_stays_released(void)
 
     rig_init(&r, "208010123456789");
     hpsi = rig_host_session_up(&r, &s);
-    r.e.ctx.data_wanted = false;
+    r.e.ctx.prof[0].desired_active = false;  /* the host stopped wanting it */
     before = r.ul_nas;
     send_release_command(&r, &s, hpsi, 0, 39);
     assert(rig_wait_ul(&r, before, 3000));   /* the Complete only */
@@ -11182,7 +11186,7 @@ static void test_late_ims_accept_while_host_establishing(void)
 
     /* The host asks for its session; the request is out. */
     before = r.ul_nas;
-    r.e.ctx.data_wanted = true;
+    r.e.ctx.prof[0].desired_active = true;
     (void)rig_settle(&r);
     assert(rig_wait_ul(&r, before, 3000));
     n = rig_unprotect_ul(&r, &s, plain, sizeof(plain));
@@ -11305,7 +11309,7 @@ static void t3580_retx_while_idle(bool ims)
     if (ims)
         assert(ue_engine_request_ims_pdu(&r.e) == 0);
     else
-        r.e.ctx.data_wanted = true;
+        r.e.ctx.prof[0].desired_active = true;
     (void)rig_settle(&r);
     assert(rig_wait_ul(&r, before, 3000));
     n = rig_unprotect_ul(&r, &s, plain, sizeof(plain));
@@ -11374,9 +11378,9 @@ static void test_t3582_retx_while_idle_goes_through_sr(void)
     assert(rig_register_accept(&r, &s, UE_NIA2, UE_NEA2, accept_guti_tai,
                                sizeof(accept_guti_tai)));
     host = rig_host_session_establish(&r, &s);
-    r.e.ctx.data_wanted = false;
+    r.e.ctx.cfg.data.auto_reconnect = false;
     before = r.ul_nas;
-    assert(ue_engine_request_disconnect(&r.e) == 0);
+    assert(ue_engine_set_desired(&r.e, UE_SESS_INTERNET, false, NULL) != 0);
     (void)rig_settle(&r);
     assert(rig_wait_ul(&r, before, 3000));
     n = rig_unprotect_ul(&r, &s, plain, sizeof(plain));
@@ -11436,9 +11440,9 @@ static void test_t3540_holds_t3582_retransmission(void)
 
     rig_init(&r, "208010123456789");
     (void)rig_host_session_up(&r, &s);
-    r.e.ctx.data_wanted = false;
+    r.e.ctx.cfg.data.auto_reconnect = false;
     before = r.ul_nas;
-    assert(ue_engine_request_disconnect(&r.e) == 0);
+    assert(ue_engine_set_desired(&r.e, UE_SESS_INTERNET, false, NULL) != 0);
     (void)rig_settle(&r);
     assert(rig_wait_ul(&r, before, 3000));
     n = rig_unprotect_ul(&r, &s, plain, sizeof(plain));
@@ -11503,9 +11507,9 @@ static uint8_t rel_started(struct engine_rig *r, struct rig_sec *s,
 
     rig_init(r, "208010123456789");
     (void)rig_host_session_up(r, s);
-    r->e.ctx.data_wanted = false;
+    r->e.ctx.cfg.data.auto_reconnect = false;
     before = r->ul_nas;
-    assert(ue_engine_request_disconnect(&r->e) == 0);
+    assert(ue_engine_set_desired(&r->e, UE_SESS_INTERNET, false, NULL) != 0);
     (void)rig_settle(r);
     assert(rig_wait_ul(r, before, 3000));
     n = rig_unprotect_ul(r, s, plain, sizeof(plain));
@@ -11611,13 +11615,13 @@ static void est_started(struct engine_rig *r, struct rig_sec *s,
     rig_init(r, "208010123456789");
     assert(rig_register(r, s));
     before = r->ul_nas;
-    r->e.ctx.data_wanted = true;
+    r->e.ctx.prof[0].desired_active = true;
     (void)rig_settle(r);
     assert(rig_wait_ul(r, before, 3000));
     n = rig_unprotect_ul(r, s, plain, sizeof(plain));
     assert(n > 0 && ul_sm_type(plain, n, psi, pti) == SM_MT_EST_REQUEST);
     assert(r->e.ctx.sm.state == UE_SM_ESTABLISHING && r->e.ctx.sm.pti == *pti);
-    r->e.ctx.data_wanted = false;     /* not asked for again after an end */
+    r->e.ctx.cfg.data.auto_reconnect = false;     /* not asked for again after an end */
 }
 
 static void send_status(struct engine_rig *r, struct rig_sec *s, uint8_t psi,
@@ -11675,7 +11679,7 @@ static void test_sm_status43_releases_locally(void)
     rig_init(&r, "208010123456789");
     ims_psi = rig_both_sessions_up(&r, &s);
     host_psi = (uint8_t)r.e.ctx.sm.psi;
-    r.e.ctx.data_wanted = false;
+    r.e.ctx.cfg.data.auto_reconnect = false;
     host0 = ue_engine_snapshot(&r.e)->host_session_gen;
     ims0 = ue_engine_snapshot(&r.e)->ims_session_gen;
     before = r.ul_nas;
@@ -11790,6 +11794,9 @@ static void test_sm_status47_aborts_release(void)
 
     psi = rel_started(&r, &s, &pti);
     gen0 = ue_engine_snapshot(&r.e)->host_session_gen;
+    /* The text ends the release and leaves the session up; that the UE asks
+     * again is the host's wish, which here is for the session to stay. */
+    r.e.ctx.prof[0].desired_active = true;
     send_status(&r, &s, psi, pti, 47);
     assert(r.e.ctx.sm.state == UE_SM_ACTIVE && r.e.ctx.up.has_session);
     assert(r.e.ctx.sm.pti == 0 && r.e.ctx.sm.next_step_deadline_ms == 0 &&
@@ -12242,10 +12249,10 @@ static void test_reject26_backoff_blocks_until_expiry(void)
     assert(ue_engine_next_deadline(&r.e) == until);
 
     /* The host's own commands do not lift the network's timer. */
-    assert(ue_engine_request_connect(&r.e, "internet") == 0);
-    assert(ue_engine_request_disconnect(&r.e) == 0);
+    assert(ue_engine_set_desired(&r.e, UE_SESS_INTERNET, true, "internet") != 0);
+    assert(ue_engine_set_desired(&r.e, UE_SESS_INTERNET, false, NULL) != 0);
     assert(r.e.ctx.backoffs.e[0].used && bo_blocked(&r, &r.e.ctx.sm));
-    assert(ue_engine_request_connect(&r.e, "internet") == 0);
+    assert(ue_engine_set_desired(&r.e, UE_SESS_INTERNET, true, "internet") != 0);
 
     assert_held_until_then_sent(&r, &s, until, psi);
     assert(!r.e.ctx.backoffs.e[0].used && !bo_blocked(&r, &r.e.ctx.sm));
@@ -12344,8 +12351,8 @@ static void test_dlnas_backoff_starts_timer(void)
                r.e.ctx.backoffs.e[0].cause == rows[i].cause);
         until = r.e.ctx.backoffs.e[0].until_ms;
         assert(bo_blocked(&r, &r.e.ctx.sm));
-        /* The host wants data again (the abort spent the wish). */
-        r.e.ctx.data_wanted = true;
+        /* The host asks for the session again. */
+        assert(ue_engine_set_desired(&r.e, UE_SESS_INTERNET, true, NULL) != 0);
         (void)rig_settle(&r);
         assert(r.e.ctx.sm.connect_requested && bo_blocked(&r, &r.e.ctx.sm));
         if (i == 0)
@@ -12389,7 +12396,7 @@ static void test_backoff_dnn_scopes_independent(void)
     /* IMS rejected #26: the IMS request waits, the host's session goes. */
     rig_init(&r, "208010123456789");
     assert(rig_register(&r, &s));
-    r.e.ctx.data_wanted = false;
+    r.e.ctx.cfg.data.auto_reconnect = false;
     before = r.ul_nas;
     assert(ue_engine_request_ims_pdu(&r.e) == 0);
     (void)rig_settle(&r);
@@ -12405,7 +12412,7 @@ static void test_backoff_dnn_scopes_independent(void)
     assert(bo_blocked(&r, &r.e.ctx.sm_ims) && !bo_blocked(&r, &r.e.ctx.sm));
 
     before = r.ul_nas;
-    assert(ue_engine_request_connect(&r.e, "internet") == 0);
+    assert(ue_engine_set_desired(&r.e, UE_SESS_INTERNET, true, "internet") != 0);
     (void)rig_settle(&r);
     assert(rig_wait_ul(&r, before, 3000));
     n = rig_unprotect_ul(&r, &s, plain, sizeof(plain));
@@ -12466,7 +12473,7 @@ static void test_release_command_backoff(void)
     assert(r.e.ctx.backoffs.e[0].used && r.e.ctx.backoffs.e[0].network &&
            r.e.ctx.backoffs.e[0].scope == UE_BO_DNN);
     until = r.e.ctx.backoffs.e[0].until_ms;
-    assert(r.e.ctx.data_wanted && bo_blocked(&r, &r.e.ctx.sm));
+    assert(r.e.ctx.prof[0].desired_active && bo_blocked(&r, &r.e.ctx.sm));
     (void)rig_settle(&r);
     assert_held_until_then_sent(&r, &s, until, psi);
     (void)ue_engine_set_radio(&r.e, false);
@@ -12475,7 +12482,7 @@ static void test_release_command_backoff(void)
     for (unsigned i = 0; i < 2; i++) {
         rig_init(&r, "208010123456789");
         psi = rig_host_session_up(&r, &s);
-        r.e.ctx.data_wanted = false;
+        r.e.ctx.cfg.data.auto_reconnect = false;
         bo_key_of(&r, &r.e.ctx.sm, &k);
         ue_bo_apply_nw_timer(&r.e.ctx.backoffs, UE_BO_DNN, &k, 26, 600000,
                              rig_now(&r));
@@ -12525,7 +12532,7 @@ static void test_nw_dereg_rereg_clears_backoffs(void)
 
         rig_init(&r, "208010123456789");
         assert(rig_register(&r, &s));
-        r.e.ctx.data_wanted = false;
+        r.e.ctx.cfg.data.auto_reconnect = false;
         bo_key_of(&r, &r.e.ctx.sm, &k);
         k27 = k;
         strcpy(k27.dnn, "mms");
@@ -12698,11 +12705,11 @@ static void test_release_cannot_be_built_ends_locally(void)
 
     rig_init(&r, "208010123456789");
     (void)rig_host_session_up(&r, &s);
-    r.e.ctx.data_wanted = false;
+    r.e.ctx.cfg.data.auto_reconnect = false;
     gen0 = ue_engine_snapshot(&r.e)->host_session_gen;
     before = r.ul_nas;
     r.e.ctx.sm.psi = 0;                  /* no PSI of a session to name */
-    assert(ue_engine_request_disconnect(&r.e) == 0);
+    assert(ue_engine_set_desired(&r.e, UE_SESS_INTERNET, false, NULL) != 0);
     (void)rig_settle(&r);
     assert(r.e.ctx.sm.state == UE_SM_INACTIVE && !r.e.ctx.up.has_session);
     assert(ue_engine_snapshot(&r.e)->host_session_gen == gen0 + 1);
@@ -12731,10 +12738,10 @@ static void test_held_release_leaves_with_the_security_context(void)
 
     rig_init(&r, "208010123456789");
     (void)rig_host_session_up(&r, &s);
-    r.e.ctx.data_wanted = false;
+    r.e.ctx.cfg.data.auto_reconnect = false;
     before = r.ul_nas;
     r.e.ctx.nas_sec.active = false;
-    assert(ue_engine_request_disconnect(&r.e) == 0);
+    assert(ue_engine_set_desired(&r.e, UE_SESS_INTERNET, false, NULL) != 0);
     (void)rig_settle(&r);
     (void)rig_run_until(&r, 120000, 1000, NULL);
     assert(r.e.ctx.sm.state == UE_SM_RELEASING && r.e.ctx.sm.request_unsent);
@@ -12837,7 +12844,7 @@ static void test_t3540_holds_both_contexts_requests(void)
 
     rig_registered_in_t3540(&r, &s);
     before = r.ul_nas;
-    assert(ue_engine_request_connect(&r.e, "internet") == 0);
+    assert(ue_engine_set_desired(&r.e, UE_SESS_INTERNET, true, "internet") != 0);
     assert(ue_engine_request_ims_pdu(&r.e) == 0);
     (void)rig_pump(&r, 300, NULL);
     (void)rig_settle(&r);
@@ -12927,7 +12934,7 @@ static void test_update_status_follows_ims_context(void)
         assert(rig_wait_ul(&r, before, 3000));
     }
     assert(r.e.ctx.sm_ims.state == UE_SM_ESTABLISHING);
-    r.e.ctx.data_wanted = false;
+    r.e.ctx.cfg.data.auto_reconnect = false;
     status = idle_update_status(&r, &s);
     printf("  update from idle, IMS request out: PDU session status 0x%04x\n",
            status);
@@ -12956,7 +12963,7 @@ static void test_held_nas_waits_for_t3346_expiry(void)
     before = r.ul_nas;
     ue_nas_timer_start(&r.e.ctx.mm.timers.t3346, rig_now(&r), 5000);
     t3346 = r.e.ctx.mm.timers.t3346.expires_ms;
-    assert(ue_engine_request_disconnect(&r.e) == 0);
+    assert(ue_engine_set_desired(&r.e, UE_SESS_INTERNET, false, NULL) != 0);
     assert(rig_settle(&r));
     assert(r.e.ctx.rrc_state == UE_RRC_IDLE && r.ul_nas == before);
     assert(r.setup_requests == req0);
@@ -13562,7 +13569,7 @@ static void sr_idle_both(struct engine_rig *r, struct rig_sec *s)
 {
     rig_init(r, "208010123456789");
     (void)rig_both_sessions_up(r, s);
-    r->e.ctx.data_wanted = false;       /* the host's session not asked again */
+    r->e.ctx.cfg.data.auto_reconnect = false;       /* the host's session not asked again */
     rig_send_rrc_release(r);
     assert(rig_pump(r, 3000, rrc_idle));
     assert(!r->e.ctx.n1_connected);
@@ -13880,7 +13887,7 @@ static uint8_t back_connected_ue(struct engine_rig *r, struct rig_sec *s)
     assert(rig_register_accept(r, s, UE_NIA2, UE_NEA2, accept_guti_tai,
                                sizeof(accept_guti_tai)));
     psi = rig_host_session_establish(r, s);
-    r->e.ctx.data_wanted = false;
+    r->e.ctx.cfg.data.auto_reconnect = false;
     assert(r->e.ctx.n1_connected && r->e.ctx.rrc_state == UE_RRC_CONNECTED);
     return psi;
 }
@@ -14184,7 +14191,7 @@ static void test_rlf_with_t3582_running_sr(void)
 
     (void)back_connected_ue(&r, &s);
     before = r.ul_nas;
-    assert(ue_engine_request_disconnect(&r.e) == 0);
+    assert(ue_engine_set_desired(&r.e, UE_SESS_INTERNET, false, NULL) != 0);
     (void)rig_settle(&r);
     assert(rig_wait_ul(&r, before, 3000));
     n = rig_unprotect_ul(&r, &s, plain, sizeof(plain));
@@ -14285,7 +14292,7 @@ static void test_back_update_status_covers_host_and_ims(void)
     rig_init(&r, "208010123456789");
     ims = rig_both_sessions_up(&r, &s);
     host = r.e.ctx.up.host_psi;
-    r.e.ctx.data_wanted = false;
+    r.e.ctx.cfg.data.auto_reconnect = false;
     rls_lose_cell(&r);
     assert(r.e.ctx.ll_failure_while_connected);
 
@@ -14388,7 +14395,7 @@ static uint8_t trig_m_release(struct engine_rig *r, struct rig_sec *s,
     sib1_send(r, 1);
     *host = r->e.ctx.up.host_psi;
     before = r->ul_nas;
-    assert(ue_engine_request_disconnect(&r->e) == 0);
+    assert(ue_engine_set_desired(&r->e, UE_SESS_INTERNET, false, NULL) != 0);
     rig_tick(r);
     assert(rig_wait_ul(r, before, 3000));
     n = rig_unprotect_ul(r, s, plain, sizeof(plain));
@@ -14754,7 +14761,7 @@ static uint8_t sti_connected_ue(struct engine_rig *r, struct rig_sec *s,
     assert(rig_register_accept(r, s, UE_NIA2, UE_NEA2, accept_guti_tai,
                                sizeof(accept_guti_tai)));
     psi = rig_host_session_establish(r, s);
-    r->e.ctx.data_wanted = false;
+    r->e.ctx.cfg.data.auto_reconnect = false;
     assert(r->e.ctx.n1_connected && r->e.ctx.rrc_state == UE_RRC_CONNECTED);
     return psi;
 }
@@ -15644,7 +15651,7 @@ static void test_recover_sr_refused_by_t3346_runs_at_its_expiry(void)
 
     (void)back_connected_ue(&r, &s);
     before = r.ul_nas;
-    assert(ue_engine_request_disconnect(&r.e) == 0);
+    assert(ue_engine_set_desired(&r.e, UE_SESS_INTERNET, false, NULL) != 0);
     (void)rig_settle(&r);
     assert(rig_wait_ul(&r, before, 3000));
     n = rig_unprotect_ul(&r, &s, plain, sizeof(plain));
@@ -16097,7 +16104,7 @@ static void test_paging_triggers_mt_sr(void)
                                sizeof(accept_guti_tai)));
     assert(ue_guti_to_s_tmsi(r.e.ctx.guti, r.e.ctx.guti_len, &tmsi) &&
            tmsi == PAGING_SR_TMSI);
-    r.e.ctx.data_wanted = true;
+    r.e.ctx.prof[0].desired_active = true;
     (void)rig_host_session_establish(&r, &s);
     {
         uint8_t plain[256], pti, psi;
@@ -16566,7 +16573,7 @@ static uint8_t paging_two_sessions(struct engine_rig *r, struct rig_sec *s,
     rig_init(r, "208010123456789");
     assert(rig_register_accept(r, s, UE_NIA2, UE_NEA2, accept_guti_tai,
                                sizeof(accept_guti_tai)));
-    r->e.ctx.data_wanted = true;
+    r->e.ctx.prof[0].desired_active = true;
     (void)rig_host_session_establish(r, s);
     before = r->ul_nas;
     assert(ue_engine_request_ims_pdu(&r->e) == 0);
@@ -16755,7 +16762,7 @@ static void test_rlf_in_non_allowed_service_sends_no_service_request(void)
 
     psi = sr_idle_ue(&r, &s);
     r.e.ctx.mm.substate = UE_MM_SUB_NON_ALLOWED_SERVICE;
-    r.e.ctx.data_wanted = true;
+    r.e.ctx.prof[0].desired_active = true;
     assert(host_ul_packet(&r) < 0);
     (void)rig_settle(&r);
     assert(ue_up_ul_pending_psis(&r.e.ctx.up) == (1u << psi));
@@ -16854,7 +16861,7 @@ static void test_non_allowed_service_cell_back_in_another_area_updates(void)
     assert(r.e.ctx.mm.procedure == UE_MM_PROC_IDLE &&
            !r.e.ctx.mm.register_requested);
     r.e.ctx.mm.substate = UE_MM_SUB_NON_ALLOWED_SERVICE;
-    r.e.ctx.data_wanted = true;
+    r.e.ctx.prof[0].desired_active = true;
     assert(host_ul_packet(&r) < 0);
     (void)rig_settle(&r);
     assert(ue_up_ul_pending_psis(&r.e.ctx.up) == (1u << psi));
@@ -17103,7 +17110,7 @@ static void test_guti_less_ul_data_follows_the_service_request_refusal(void)
     r.e.ctx.guti_len = 0;
     ue_nas_timer_start(&r.e.ctx.mm.timers.t3346, rig_now(&r), 60000);
     req0 = r.setup_requests;
-    r.e.ctx.data_wanted = true;
+    r.e.ctx.prof[0].desired_active = true;
     assert(host_ul_packet(&r) < 0);
     (void)rig_settle(&r);
     assert(ue_up_ul_pending_psis(&r.e.ctx.up) == (1u << psi));
@@ -17135,7 +17142,7 @@ static void test_non_allowed_service_periodic_update_has_no_follow_on(void)
 
     psi = sr_idle_ue(&r, &s);
     r.e.ctx.mm.substate = UE_MM_SUB_NON_ALLOWED_SERVICE;
-    r.e.ctx.data_wanted = true;
+    r.e.ctx.prof[0].desired_active = true;
     assert(host_ul_packet(&r) < 0);
     (void)rig_settle(&r);
     assert(ue_up_ul_pending_psis(&r.e.ctx.up) == (1u << psi));
@@ -17171,7 +17178,7 @@ static void test_restored_substate_after_connected_loss(void)
         r.e.ctx.mm.substate = i == 0 ? UE_MM_SUB_NON_ALLOWED_SERVICE :
                                        UE_MM_SUB_LIMITED_SERVICE;
         rls_lose_cell(&r);
-        r.e.ctx.data_wanted = true;
+        r.e.ctx.prof[0].desired_active = true;
         (void)host_ul_packet(&r);                    /* latched, no cell */
         back_req0 = r.setup_requests;
         setups_wanted = r.setup_completes + 1;
@@ -17265,7 +17272,7 @@ static void test_up_state_reads_do_not_race_the_resume(void)
     rig_init(&r, "208010123456789");
     assert(rig_register_accept(&r, &s, UE_NIA2, UE_NEA2, accept_guti_tai,
                                sizeof(accept_guti_tai)));
-    r.e.ctx.data_wanted = true;
+    r.e.ctx.prof[0].desired_active = true;
     (void)rig_host_session_establish(&r, &s);
     w.up = &r.e.ctx.up;
     atomic_store(&w.stop, false);
@@ -17300,7 +17307,7 @@ static void test_follow_on_ignores_a_blocked_request(void)
     est_started(&r, &s, &psi, &pti);
     send_est_reject(&r, &s, psi, pti, 26, GPRS3_60S);
     assert(bo_blocked(&r, &r.e.ctx.sm));
-    r.e.ctx.data_wanted = true;
+    r.e.ctx.prof[0].desired_active = true;
     r.e.ctx.sm.connect_requested = false;
     before = r.ul_nas;
     assert(ue_engine_request_mobility_update(&r.e) == 0);
@@ -17440,7 +17447,7 @@ static void test_27_without_ie_12_minutes(void)
 
     /* The host asks again: held to the end of the timer, then sent. */
     before = r.ul_nas;
-    assert(ue_engine_request_connect(&r.e, "internet") == 0);
+    assert(ue_engine_set_desired(&r.e, UE_SESS_INTERNET, true, "internet") != 0);
     assert(r.ul_nas == before);
     (void)ue_engine_set_radio(&r.e, false);
     rig_deinit(&r);
@@ -17508,16 +17515,17 @@ static void test_28_blocks_same_pdu_type_only(void)
 
     /* IPv4 is not sent again. */
     before = r.ul_nas;
-    assert(ue_engine_request_connect(&r.e, "internet") == 0);
+    assert(ue_engine_set_desired(&r.e, UE_SESS_INTERNET, true, "internet") != 0);
     (void)rig_pump(&r, 300, NULL);
     (void)rig_settle(&r);
     assert(r.ul_nas == before && r.e.ctx.sm.state == UE_SM_INACTIVE);
 
     /* The profile's type changes to IPv6: allowed, and it leaves. */
     gen0 = r.e.ctx.backoffs.gen;
-    strcpy(r.e.ctx.sm.pdu_type, "ipv6");
+    assert(ue_engine_set_session_profile(&r.e, UE_SESS_INTERNET, NULL, 0,
+                                         "ipv6") == 0);
     assert(!bo_blocked(&r, &r.e.ctx.sm));
-    assert(ue_engine_request_connect(&r.e, "internet") == 0);
+    assert(ue_engine_set_desired(&r.e, UE_SESS_INTERNET, true, "internet") != 0);
     assert(rig_wait_ul(&r, before, 3000));
     n = rig_unprotect_ul(&r, &s, plain, sizeof(plain));
     assert(n > 0 && ul_sm_type(plain, n, &p2, &t2) == SM_MT_EST_REQUEST);
@@ -17525,7 +17533,8 @@ static void test_28_blocks_same_pdu_type_only(void)
     /* The profile's type back to IPv4: the old #28 block is gone, the type
      * is free again (24501.txt:13399: the block is for the type sent). */
     assert(!bo_entry(&r, UE_BO_PDU_TYPE) && r.e.ctx.backoffs.gen == gen0 + 1);
-    strcpy(r.e.ctx.sm.pdu_type, "ipv4");
+    assert(ue_engine_set_session_profile(&r.e, UE_SESS_INTERNET, NULL, 0,
+                                         "ipv4") == 0);
     rig_tick(&r);
     assert(!bo_entry(&r, UE_BO_PDU_TYPE) && !bo_blocked(&r, &r.e.ctx.sm));
     assert(r.e.ctx.backoffs.gen == gen0 + 1);
@@ -17543,7 +17552,7 @@ static void test_28_blocks_same_pdu_type_only(void)
     (void)ue_engine_set_radio(&r.e, false);
     (void)ue_engine_set_radio(&r.e, true);
     assert(bo_entry(&r, UE_BO_PDU_TYPE) && bo_blocked(&r, &r.e.ctx.sm));
-    assert(ue_engine_request_connect(&r.e, "internet") == 0);
+    assert(ue_engine_set_desired(&r.e, UE_SESS_INTERNET, true, "internet") != 0);
     assert(bo_entry(&r, UE_BO_PDU_TYPE));
     (void)ue_engine_set_radio(&r.e, false);
     rig_deinit(&r);
@@ -17694,7 +17703,7 @@ static void test_29_without_ie_starts_no_network_backoff(void)
      * session's key stop as for any command without it, and none starts. */
     rig_init(&r, "208010123456789");
     psi = rig_host_session_up(&r, &s);
-    r.e.ctx.data_wanted = false;          /* no new request after the release */
+    r.e.ctx.cfg.data.auto_reconnect = false;          /* no new request after the release */
     bo_key_of(&r, &r.e.ctx.sm, &k);
     ue_bo_apply_nw_timer(&r.e.ctx.backoffs, UE_BO_DNN, &k, 26, 600000,
                          rig_now(&r));
@@ -17711,7 +17720,7 @@ static void test_29_without_ie_starts_no_network_backoff(void)
 
 /*
  * A context whose requests are all rejected with one cause, over virtual
- * time. The host's session is wanted (data_wanted) and the IMS one is asked
+ * time. The host's session is wanted (desired_active) and the IMS one is asked
  * for again at each step, as its requester does. The instance's draw has a
  * fixed seed. Returns the number of establishment requests of that context
  * and their times (at most max).
@@ -17726,7 +17735,7 @@ static int reject_loop(struct engine_rig *r, struct rig_sec *s, bool ims,
 
     r->e.ctx.bo_rng = 0x5eed;
     seen = r->ul_nas;
-    r->e.ctx.data_wanted = !ims;
+    r->e.ctx.prof[0].desired_active = !ims;
     if (ims)
         assert(ue_engine_request_ims_pdu(&r->e) == 0);
     (void)rig_settle(r);
@@ -17820,17 +17829,17 @@ static void test_reject_loop_blocked_until_event(void)
         for (int i = 1; i < 9; i++)
             assert(t[i] - t[i - 1] >= 2000);
         assert(t[8] - t[7] >= 96000);
-        assert((ims ? r.e.ctx.bo_impl_ims : r.e.ctx.bo_impl_host)
+        assert((ims ? r.e.ctx.prof[1].impl : r.e.ctx.prof[0].impl)
                    .blocked_until_event);
         /* The other context is not held. */
-        assert(!(ims ? r.e.ctx.bo_impl_host : r.e.ctx.bo_impl_ims)
+        assert(!(ims ? r.e.ctx.prof[0].impl : r.e.ctx.prof[1].impl)
                     .blocked_until_event);
         if (!ims) {
             before = r.ul_nas;
-            assert(ue_engine_request_connect(&r.e, NULL) == 0);
+            assert(ue_engine_set_desired(&r.e, UE_SESS_INTERNET, true, NULL) != 0);
             (void)rig_settle(&r);
             assert(rig_wait_ul(&r, before, 3000));
-            assert(!r.e.ctx.bo_impl_host.blocked_until_event);
+            assert(!r.e.ctx.prof[0].impl.blocked_until_event);
         }
         (void)ue_engine_set_radio(&r.e, false);
         rig_deinit(&r);
@@ -17851,7 +17860,7 @@ static void test_host_action_keeps_network_backoff(void)
     reqs = reject_loop(&r, &s, false, 27, -1, 3000, t, 4);
     assert(reqs == 1 && bo_used(&r) == 1);
     before = r.ul_nas;
-    assert(ue_engine_request_connect(&r.e, NULL) == 0);
+    assert(ue_engine_set_desired(&r.e, UE_SESS_INTERNET, true, NULL) != 0);
     (void)rig_run_until(&r, 3000, 100, NULL);
     (void)rig_settle(&r);
     assert(r.ul_nas == before && bo_used(&r) == 1);
@@ -17879,7 +17888,7 @@ static void test_29_local_backoff_2s(void)
         at = rig_now(&r);
         send_est_reject(&r, &s, psi, pti, causes[i], -1);
         assert(bo_used(&r) == 0);
-        until = r.e.ctx.bo_impl_host.until_ms;
+        until = r.e.ctx.prof[0].impl.until_ms;
         assert(until >= at + 2000 && until <= rig_now(&r) + 2400);
         assert(r.e.ctx.sm.connect_requested);
         assert(ue_engine_next_deadline(&r.e) <= until);
@@ -17927,14 +17936,14 @@ static void test_impl_backoff_event_driven_and_reset(void)
 
     est_started(&r, &s, &psi, &pti);
     send_est_reject(&r, &s, psi, pti, 31, -1);
-    until = r.e.ctx.bo_impl_host.until_ms;
-    assert(until > rig_now(&r) && r.e.ctx.bo_impl_host.step == 1);
+    until = r.e.ctx.prof[0].impl.until_ms;
+    assert(until > rig_now(&r) && r.e.ctx.prof[0].impl.step == 1);
     ue_engine_progress_mark(&r.e, &m1);
     for (int i = 0; i < 3; i++)
         assert(ue_engine_tick(&r.e, rig_now(&r) + 10 * (uint64_t)i) == 0);
     ue_engine_progress_mark(&r.e, &m2);
     assert(memcmp(&m1, &m2, sizeof(m1)) == 0);
-    assert(r.e.ctx.bo_impl_host.until_ms == until);
+    assert(r.e.ctx.prof[0].impl.until_ms == until);
 
     /* The retry goes out at the deadline; its Accept resets the back-off. */
     (void)rig_run_until(&r, until - rig_now(&r) + 500, 500, NULL);
@@ -17945,24 +17954,24 @@ static void test_impl_backoff_event_driven_and_reset(void)
     an = build_pdu_accept(acc, sizeof(acc), p2, t2);
     send_sm_settle(&r, &s, p2, acc, (size_t)an);
     assert(rig_pump(&r, 2000, sm_active));
-    assert(r.e.ctx.bo_impl_host.step == 0 &&
-           r.e.ctx.bo_impl_host.until_ms == 0);
+    assert(r.e.ctx.prof[0].impl.step == 0 &&
+           r.e.ctx.prof[0].impl.until_ms == 0);
     (void)ue_engine_set_radio(&r.e, false);
     rig_deinit(&r);
 
     /* Radio cycle: own back-off lifted, network's kept. */
     est_started(&r, &s, &psi, &pti);
     send_est_reject(&r, &s, psi, pti, 31, -1);
-    r.e.ctx.bo_impl_host.blocked_until_event = true;
+    r.e.ctx.prof[0].impl.blocked_until_event = true;
     ue_bo_apply_nw_timer(&r.e.ctx.backoffs, UE_BO_DNN,
                          &(struct ue_bo_key){ .dnn = "internet" }, 26,
                          600000, rig_now(&r));
     before = bo_used(&r);
     assert(before == 1);
     (void)ue_engine_set_radio(&r.e, false);
-    assert(r.e.ctx.bo_impl_host.step == 0 &&
-           !r.e.ctx.bo_impl_host.blocked_until_event &&
-           r.e.ctx.bo_impl_host.until_ms == 0);
+    assert(r.e.ctx.prof[0].impl.step == 0 &&
+           !r.e.ctx.prof[0].impl.blocked_until_event &&
+           r.e.ctx.prof[0].impl.until_ms == 0);
     assert(bo_used(&r) == 1 && r.e.ctx.backoffs.e[0].network);
     rig_deinit(&r);
     printf("  deadline fixed once, mark idle-stable, radio cycle and success "
@@ -17998,11 +18007,11 @@ static void test_own_row_rejects_block_by_scope(void)
         assert(e && bo_used(&r) == 1 && e->network &&
                e->cause == rows[i].cause && e->until_ms == UE_BO_FOREVER);
         assert(bo_blocked(&r, &r.e.ctx.sm));
-        assert(r.e.ctx.bo_impl_host.until_ms == 0 &&
-               r.e.ctx.bo_impl_host.step == 0);
+        assert(r.e.ctx.prof[0].impl.until_ms == 0 &&
+               r.e.ctx.prof[0].impl.step == 0);
         /* A host action lifts nothing of the network's and sends nothing. */
         before = r.ul_nas;
-        assert(ue_engine_request_connect(&r.e, NULL) == 0);
+        assert(ue_engine_set_desired(&r.e, UE_SESS_INTERNET, true, NULL) != 0);
         (void)rig_run_until(&r, 3000, 100, NULL);
         (void)rig_settle(&r);
         assert(r.ul_nas == before && bo_blocked(&r, &r.e.ctx.sm));
@@ -18015,7 +18024,7 @@ static void test_own_row_rejects_block_by_scope(void)
     est_started(&r, &s, &psi, &pti);
     send_est_reject(&r, &s, psi, pti, 50, -1);
     assert(bo_used(&r) == 1 && !bo_blocked(&r, &r.e.ctx.sm));
-    assert(r.e.ctx.bo_impl_host.until_ms > rig_now(&r));
+    assert(r.e.ctx.prof[0].impl.until_ms > rig_now(&r));
     (void)ue_engine_set_radio(&r.e, false);
     rig_deinit(&r);
     printf("  #50, #51, #57, #58, #61 and #68: a network block, not lifted by "
@@ -18041,7 +18050,7 @@ static void test_plmn_change_lifts_pdu_type_block(void)
     assert(bo_entry(&r, UE_BO_PDU_TYPE_ALLOWED) && bo_used(&r) == 1);
     gen = r.e.ctx.backoffs.gen;
 
-    assert(ue_engine_request_connect(&r.e, NULL) == 0);
+    assert(ue_engine_set_desired(&r.e, UE_SESS_INTERNET, true, NULL) != 0);
     (void)rig_run_until(&r, 1000, 100, NULL);
     (void)ue_engine_set_radio(&r.e, false);
     (void)ue_engine_set_radio(&r.e, true);
@@ -18080,9 +18089,9 @@ static void t3580_abort_backoff(bool ims)
     assert(rig_register(&r, &s));
     r.e.ctx.bo_rng = 0x5eed;
     sm = ims ? &r.e.ctx.sm_ims : &r.e.ctx.sm;
-    impl = ims ? &r.e.ctx.bo_impl_ims : &r.e.ctx.bo_impl_host;
+    impl = ims ? &r.e.ctx.prof[1].impl : &r.e.ctx.prof[0].impl;
     before = r.ul_nas;
-    r.e.ctx.data_wanted = !ims;
+    r.e.ctx.prof[0].desired_active = !ims;
     if (ims)
         assert(ue_engine_request_ims_pdu(&r.e) == 0);
     (void)rig_settle(&r);
@@ -18105,7 +18114,7 @@ static void t3580_abort_backoff(bool ims)
     assert(impl->step == 1 && impl->last_cause == 0xFF);
     assert(until >= due + 2000 && until <= t_abort + 2400);
     assert(bo_used(&r) == 0);
-    assert(!(ims ? r.e.ctx.bo_impl_host : r.e.ctx.bo_impl_ims).until_ms);
+    assert(!(ims ? r.e.ctx.prof[0].impl : r.e.ctx.prof[1].impl).until_ms);
     /* The re-request waits for the back-off, then leaves. */
     before = r.ul_nas;
     if (ims)
@@ -18410,7 +18419,7 @@ static void test_establishment_accept_with_flow_descriptions(void)
     rig_init(&r, "208010123456789");
     assert(rig_register(&r, &s));
     before = r.ul_nas;
-    r.e.ctx.data_wanted = true;
+    r.e.ctx.prof[0].desired_active = true;
     (void)rig_settle(&r);
     assert(rig_wait_ul(&r, before, 3000));
     n = rig_unprotect_ul(&r, &s, plain, sizeof(plain));
@@ -18463,7 +18472,7 @@ static void host_est_request(struct engine_rig *r, struct rig_sec *s,
     uint8_t plain[256];
     int before = r->ul_nas, n;
 
-    r->e.ctx.data_wanted = true;
+    r->e.ctx.prof[0].desired_active = true;
     (void)rig_settle(r);
     assert(rig_wait_ul(r, before, 3000));
     n = rig_unprotect_ul(r, s, plain, sizeof(plain));
@@ -18546,7 +18555,7 @@ static void accept_bad_nondefault_rule_is_repaired(const uint8_t *bad,
     memcpy(rules, qv_dflt1, sizeof(qv_dflt1));
     memcpy(rules + sizeof(qv_dflt1), bad, bl);
     an = accept_with_rules(acc, psi, pti, rules, sizeof(qv_dflt1) + bl, -1);
-    r.e.ctx.bo_impl_host.step = 3;
+    r.e.ctx.prof[0].impl.step = 3;
     before = r.ul_nas;
     send_sm_settle(&r, &s, psi, acc, (size_t)an);
     assert(ul_wait_read(&r, &s, before, 1, m) == 1);
@@ -18556,7 +18565,7 @@ static void accept_bad_nondefault_rule_is_repaired(const uint8_t *bad,
     assert_mod_request(&m[0], psi, cause, del, sizeof(del), NULL, 0);
     assert(r.e.ctx.sm.pti == m[0].pti && r.e.ctx.sm.procedure ==
            UE_SM_PROC_MODIFY_PDU && !r.e.ctx.qos_repair[0].pending);
-    assert(r.e.ctx.bo_impl_host.step == 0);
+    assert(r.e.ctx.prof[0].impl.step == 0);
 
     (void)ue_engine_set_radio(&r.e, false);
     rig_deinit(&r);
@@ -18885,11 +18894,11 @@ static void qos_release_is_involuntary(bool ims)
     send_release_command(&r, &s, rpsi, rpti, 36);
     (void)rig_settle(&r);
     sn = ue_engine_snapshot(&r.e);
-    printf("  QoS release (%s): reason %u cause %u, data_wanted %d\n",
+    printf("  QoS release (%s): reason %u cause %u, desired %d\n",
            ims ? "IMS" : "host",
            (unsigned)(ims ? sn->ims_release_reason : sn->host_release_reason),
            (unsigned)(ims ? sn->ims_release_cause : sn->host_release_cause),
-           (int)r.e.ctx.data_wanted);
+           (int)r.e.ctx.prof[0].desired_active);
     if (ims) {
         assert(sn->ims_release_reason == UE_DROP_QOS_ERROR &&
                sn->ims_release_cause == 83);
@@ -18898,7 +18907,7 @@ static void qos_release_is_involuntary(bool ims)
         assert(sn->host_release_reason == UE_DROP_QOS_ERROR &&
                sn->host_release_cause == 83);
         assert(r.e.ctx.sm.state == UE_SM_INACTIVE);
-        assert(r.e.ctx.data_wanted);
+        assert(r.e.ctx.prof[0].desired_active);
     }
 
     (void)ue_engine_set_radio(&r.e, false);
@@ -18933,10 +18942,10 @@ static void qos_error_loop_is_bounded(bool ims)
 
     rig_init(&r, "208010123456789");
     assert(rig_register(&r, &s));
-    impl = ims ? &r.e.ctx.bo_impl_ims : &r.e.ctx.bo_impl_host;
+    impl = ims ? &r.e.ctx.prof[1].impl : &r.e.ctx.prof[0].impl;
     sm = ims ? &r.e.ctx.sm_ims : &r.e.ctx.sm;
     if (!ims)
-        r.e.ctx.data_wanted = true;
+        r.e.ctx.prof[0].desired_active = true;
     else
         assert(ue_engine_request_ims_pdu(&r.e) == 0);
     ul0 = last_ul = r.ul_nas;
@@ -19019,7 +19028,7 @@ static void test_establishment_accept_without_default_rule_releases(void)
     rig_init(&r, "208010123456789");
     assert(rig_register(&r, &s));
     before = r.ul_nas;
-    r.e.ctx.data_wanted = true;
+    r.e.ctx.prof[0].desired_active = true;
     (void)rig_settle(&r);
     assert(rig_wait_ul(&r, before, 3000));
     n = rig_unprotect_ul(&r, &s, plain, sizeof(plain));
@@ -19281,7 +19290,7 @@ static void test_mod_command_release_without_complete(void)
 
     rig_init(&r, "208010123456789");
     psi = rig_host_session_up(&r, &s);
-    r.e.ctx.data_wanted = false;
+    r.e.ctx.cfg.data.auto_reconnect = false;
     m0 = r.e.ctx.qos[0];
     gen0 = r.e.ctx.qos_gen;
 
@@ -19347,7 +19356,7 @@ static void test_mod_command_complete_then_release(void)
     ue_qos_test_set_5qi_table(cls);
     rig_init(&r, "208010123456789");
     psi = rig_host_session_up(&r, &s);
-    r.e.ctx.data_wanted = false;
+    r.e.ctx.cfg.data.auto_reconnect = false;
     /* b) 7 releases only "if the Authorized QoS rules IE contains at least
      * one other valid QoS rule": the same IE creates rule 2 (and without it
      * the command is rejected with #84) */
@@ -19850,7 +19859,7 @@ static void test_mod_command_repair_is_sent_after_the_complete(void)
 
     rig_init(&r, "208010123456789");
     psi = rig_host_session_up(&r, &s);
-    r.e.ctx.data_wanted = false;
+    r.e.ctx.cfg.data.auto_reconnect = false;
     before = r.ul_nas;
     send_mod_command(&r, &s, psi, 0, qv_create2, sizeof(qv_create2), NULL, 0,
                      false);
@@ -19970,7 +19979,7 @@ static void test_repair_modify_request_with_t3581(void)
 
     rig_init(&r, "208010123456789");
     psi = rig_host_session_up(&r, &s);
-    r.e.ctx.data_wanted = false;
+    r.e.ctx.cfg.data.auto_reconnect = false;
     gen0 = ue_engine_snapshot(&r.e)->host_session_gen;
     first = repair_by_command(&r, &s, psi, 2);
     assert(first.pti >= 1 && first.pti <= 127);          /* the host's range */
@@ -20002,7 +20011,7 @@ static void repair_release_on_default_rule_error(bool ims)
 
     rig_init(&r, "208010123456789");
     host = rig_host_session_up(&r, &s);
-    r.e.ctx.data_wanted = false;
+    r.e.ctx.cfg.data.auto_reconnect = false;
     psi = host;
     if (ims) {
         uint8_t acc[64];
@@ -20130,7 +20139,7 @@ static void test_mod_reject43_local_release(void)
 
     rig_init(&r, "208010123456789");
     psi = rig_host_session_up(&r, &s);
-    r.e.ctx.data_wanted = false;
+    r.e.ctx.cfg.data.auto_reconnect = false;
     gen0 = ue_engine_snapshot(&r.e)->host_session_gen;
     first = repair_by_command(&r, &s, psi, 2);
     before = r.ul_nas;
@@ -20143,7 +20152,7 @@ static void test_mod_reject43_local_release(void)
     assert(ue_engine_snapshot(&r.e)->host_release_reason == UE_DROP_NW_RELEASE);
     assert(ue_engine_snapshot(&r.e)->host_release_cause == 43);
     assert(ue_engine_snapshot(&r.e)->host_release_reason != UE_DROP_UE_RELEASE);
-    assert(!r.e.ctx.data_wanted);              /* the host's wish untouched */
+    assert(r.e.ctx.prof[0].desired_active);               /* the host's wish untouched */
     assert(model_empty(&r.e.ctx.qos[0]) && !r.e.ctx.qos_repair[0].pending);
     (void)rig_run_until(&r, 120000, 500, NULL);
     (void)rig_settle(&r);
@@ -20194,7 +20203,7 @@ static void mod_reject_case(uint8_t cause, int backoff, bool later_sent)
 
     rig_init(&r, "208010123456789");
     psi = rig_host_session_up(&r, &s);
-    r.e.ctx.data_wanted = false;
+    r.e.ctx.cfg.data.auto_reconnect = false;
     first = repair_by_command(&r, &s, psi, 2);
     rn = nb_sm_mod_reject(rej, sizeof(rej), psi, first.pti, cause, backoff);
     assert(rn > 0);
@@ -20266,7 +20275,7 @@ static void mod_backoff_case(enum hold_lift how, int backoff)
 
     rig_init(&r, "208010123456789");
     psi = rig_host_session_up(&r, &s);
-    r.e.ctx.data_wanted = false;
+    r.e.ctx.cfg.data.auto_reconnect = false;
     first = repair_by_command(&r, &s, psi, 2);
     gen = r.e.ctx.backoffs.gen;
     rn = nb_sm_mod_reject(rej, sizeof(rej), psi, first.pti, 32, backoff);
@@ -20381,7 +20390,7 @@ static void test_mod_reject_congestion_causes_start_the_timers(void)
 
         rig_init(&r, "208010123456789");
         psi = rig_host_session_up(&r, &s);
-        r.e.ctx.data_wanted = false;
+        r.e.ctx.cfg.data.auto_reconnect = false;
         first = repair_by_command(&r, &s, psi, 2);
         rn = nb_sm_mod_reject(rej, sizeof(rej), psi, first.pti, c[i].cause,
                               0x81);
@@ -20425,7 +20434,7 @@ static void test_repair_not_held_by_establishment_only_backoffs(void)
 
         rig_init(&r, "208010123456789");
         psi = rig_host_session_up(&r, &s);
-        r.e.ctx.data_wanted = false;
+        r.e.ctx.cfg.data.auto_reconnect = false;
         first = repair_by_command(&r, &s, psi, 2);
         /* the Reject's T3396 gives the session's key; it is then cleared
          * and the establishment-only entry put in its place */
@@ -20461,7 +20470,7 @@ static void test_mod_backoff_of_host_does_not_hold_ims(void)
 
     rig_init(&r, "208010123456789");
     hpsi = rig_host_session_up(&r, &s);
-    r.e.ctx.data_wanted = false;
+    r.e.ctx.cfg.data.auto_reconnect = false;
     first = repair_by_command(&r, &s, hpsi, 2);
     rn = nb_sm_mod_reject(rej, sizeof(rej), hpsi, first.pti, 32, 0xE0);
     send_sm_settle(&r, &s, hpsi, rej, (size_t)rn);
@@ -20549,7 +20558,7 @@ static void test_mod_command_with_our_pti_stops_t3581(void)
 
     rig_init(&r, "208010123456789");
     psi = rig_host_session_up(&r, &s);
-    r.e.ctx.data_wanted = false;
+    r.e.ctx.cfg.data.auto_reconnect = false;
     first = repair_by_command(&r, &s, psi, 2);
     before = r.ul_nas;
     mk_create_rule(rule, 7, 50, 7);
@@ -20585,7 +20594,7 @@ static void test_mod_request_not_forwarded_aborts(void)
 
         rig_init(&r, "208010123456789");
         psi = rig_host_session_up(&r, &s);
-        r.e.ctx.data_wanted = false;
+        r.e.ctx.cfg.data.auto_reconnect = false;
         first = repair_by_command(&r, &s, psi, 2);
         req[0] = 0x2e; req[1] = psi; req[3] = SM_MT_MOD_REQUEST;
         req[2] = (uint8_t)(first.pti + 1);
@@ -20626,7 +20635,7 @@ static void test_pending_repair_survives_a_clean_command(void)
 
     rig_init(&r, "208010123456789");
     psi = rig_host_session_up(&r, &s);
-    r.e.ctx.data_wanted = false;
+    r.e.ctx.cfg.data.auto_reconnect = false;
     /* rule 2, then rule 3 on rule 2's precedence: rule 2 is repaired (a) 5) */
     before = r.ul_nas;
     send_mod_command(&r, &s, psi, 0, qv_create2, sizeof(qv_create2), NULL, 0,
@@ -20687,7 +20696,7 @@ static void test_t3540_holds_t3581_retransmission(void)
 
     rig_init(&r, "208010123456789");
     psi = rig_host_session_up(&r, &s);
-    r.e.ctx.data_wanted = false;
+    r.e.ctx.cfg.data.auto_reconnect = false;
     first = repair_by_command(&r, &s, psi, 2);
     due = r.e.ctx.sm.next_step_deadline_ms;
     (void)rig_run_until(&r, due - rig_now(&r) - 5000, 100, NULL);
@@ -20733,7 +20742,7 @@ static void test_t3581_retx_while_idle_goes_through_sr(void)
     assert(rig_register_accept(&r, &s, UE_NIA2, UE_NEA2, accept_guti_tai,
                                sizeof(accept_guti_tai)));
     host = rig_host_session_establish(&r, &s);
-    r.e.ctx.data_wanted = false;
+    r.e.ctx.cfg.data.auto_reconnect = false;
     first = repair_by_command(&r, &s, host, 2);
 
     rig_send_rrc_release(&r);
@@ -20845,6 +20854,1058 @@ static void test_accept_cross_rule_errors_follow_the_text(void)
 /* The suite is two parts: the whole of it, and the tail that holds the QoS
  * and modification tests. RAN_TEST_FROM=qos runs the tail alone, for a quick
  * turn; a full run has no variable set. */
+/*
+ * What the host wants of its session apart from what the session is (the
+ * profile's desired_active, written by the host's commands alone), when the
+ * UE may establish it by itself, and the races between a host command and
+ * a 5GSM procedure still running.
+ */
+
+/* The one uplink after before is this 5GSM message type: its PSI and PTI. */
+static bool next_ul_is_sm(struct engine_rig *r, struct rig_sec *s, int before,
+                          uint8_t type, uint8_t *psi, uint8_t *pti)
+{
+    uint8_t plain[256];
+    int n;
+
+    if (!rig_wait_ul(r, before, 3000))
+        return false;
+    n = rig_unprotect_ul(r, s, plain, sizeof(plain));
+    return n > 0 && ul_sm_type(plain, n, psi, pti) == type;
+}
+
+/* The last uplink is this 5GSM message type. */
+static bool last_ul_is_sm(struct engine_rig *r, struct rig_sec *s, uint8_t type,
+                          uint8_t *psi, uint8_t *pti)
+{
+    uint8_t plain[256];
+    int n = rig_unprotect_ul(r, s, plain, sizeof(plain));
+
+    return n > 0 && ul_sm_type(plain, n, psi, pti) == type;
+}
+
+/* The host's Activate on a registered UE: the request leaves. */
+static uint32_t host_activate(struct engine_rig *r, struct rig_sec *s,
+                              uint8_t *psi, uint8_t *pti)
+{
+    int before = r->ul_nas;
+    uint32_t seq = ue_engine_set_desired(&r->e, UE_SESS_INTERNET, true, NULL);
+
+    assert(seq != 0);
+    (void)rig_settle(r);
+    assert(next_ul_is_sm(r, s, before, SM_MT_EST_REQUEST, psi, pti));
+    return seq;
+}
+
+/* The network accepts the request in flight; the session is up. */
+static void accept_request(struct engine_rig *r, struct rig_sec *s,
+                           uint8_t psi, uint8_t pti)
+{
+    uint8_t acc[64];
+    int an = build_pdu_accept(acc, sizeof(acc), psi, pti);
+
+    assert(an > 0);
+    send_sm_settle(r, s, psi, acc, (size_t)an);
+    assert(rig_pump(r, 2000, sm_active));
+}
+
+/* A registered UE, the host's session asked for by a command and up. */
+static uint8_t desired_session_up(struct engine_rig *r, struct rig_sec *s)
+{
+    uint8_t psi, pti;
+
+    rig_init(r, "208010123456789");
+    assert(rig_register(r, s));
+    (void)host_activate(r, s, &psi, &pti);
+    accept_request(r, s, psi, pti);
+    assert(r->e.ctx.up.has_session);
+    return psi;
+}
+
+/* The Release Request the UE sent for its session is answered by the
+ * network's Release Command under its PTI; the UE completes it. */
+static void answer_release(struct engine_rig *r, struct rig_sec *s,
+                           uint8_t psi, uint8_t pti)
+{
+    int before = r->ul_nas;
+
+    send_release_command(r, s, psi, pti, 36);
+    assert(rig_wait_ul(r, before, 3000));       /* the Complete */
+    assert(r->e.ctx.sm.state == UE_SM_INACTIVE);
+}
+
+/* Nothing leaves and no establishment starts in the given virtual time. */
+static void assert_no_establishment(struct engine_rig *r, uint64_t ms)
+{
+    int before = r->ul_nas;
+    uint32_t attempts = r->e.ctx.sm.establishment_attempt_id;
+
+    (void)rig_run_until(r, ms, 1000, NULL);
+    (void)rig_settle(r);
+    assert(r->e.ctx.sm.establishment_attempt_id == attempts);
+    assert(r->e.ctx.sm.state == UE_SM_INACTIVE && !r->e.ctx.sm.connect_requested);
+    assert(r->ul_nas == before);
+}
+
+/*
+ * The network releases the session (Release Command #36, an involuntary
+ * loss) and the host still wants it: after the Complete the UE sends one new
+ * establishment request. The wish is untouched.
+ */
+static void test_nw_release_reconnects_when_desired(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint8_t psi, pti;
+    uint32_t gen0;
+    int before;
+
+    psi = desired_session_up(&r, &s);
+    gen0 = ue_engine_snapshot(&r.e)->host_session_gen;
+    assert(r.e.ctx.prof[0].desired_active && r.e.ctx.prof[0].intent_seq == 1);
+
+    before = r.ul_nas;
+    send_release_command_36(&r, &s, psi);
+    r.ul_target = before + 2;                /* the Complete, then a request */
+    (void)rig_pump(&r, 3000, rig_ul_target_reached);
+    assert(r.ul_nas == before + 2);
+    assert(last_ul_is_sm(&r, &s, SM_MT_EST_REQUEST, &psi, &pti));
+    assert(ue_engine_snapshot(&r.e)->host_session_gen == gen0 + 1);
+    assert(ue_engine_snapshot(&r.e)->host_release_reason == UE_DROP_NW_RELEASE);
+    assert(r.e.ctx.sm.state == UE_SM_ESTABLISHING);
+    /* The wish is the host's alone: a loss neither writes it nor counts. */
+    assert(r.e.ctx.prof[0].desired_active && r.e.ctx.prof[0].intent_seq == 1);
+    assert(ue_engine_snapshot(&r.e)->host_desired);
+    assert(ue_engine_snapshot(&r.e)->host_intent_seq == 1);
+    (void)rig_settle(&r);
+    assert(r.ul_nas == before + 2);          /* one request, no second */
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  a network release is followed by one new establishment "
+           "when the session is wanted ok\n");
+}
+
+/*
+ * The host deactivates its session: the UE asks for the release, the
+ * network answers it, and nothing establishes the session again in ten
+ * virtual minutes. The wish is the host's Deactivate, the release a
+ * UE-requested one (not a loss). The same when the network's own release
+ * overtakes the request.
+ */
+static void test_host_deactivated_never_recreated(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint8_t psi, pti;
+    uint32_t gen0;
+    int before;
+
+    psi = desired_session_up(&r, &s);
+    gen0 = ue_engine_snapshot(&r.e)->host_session_gen;
+    before = r.ul_nas;
+    assert(ue_engine_set_desired(&r.e, UE_SESS_INTERNET, false, NULL) == 2);
+    (void)rig_settle(&r);
+    assert(next_ul_is_sm(&r, &s, before, SM_MT_REL_REQUEST, &psi, &pti));
+    assert(!r.e.ctx.prof[0].desired_active && r.e.ctx.prof[0].intent_seq == 2);
+    answer_release(&r, &s, psi, pti);
+    assert(ue_engine_snapshot(&r.e)->host_session_gen == gen0 + 1);
+    assert(ue_engine_snapshot(&r.e)->host_release_reason == UE_DROP_UE_RELEASE);
+    assert(!ue_engine_snapshot(&r.e)->host_desired);
+    assert_no_establishment(&r, 10 * 60 * 1000);
+    assert(!r.e.ctx.prof[0].desired_active && r.e.ctx.prof[0].intent_seq == 2);
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+
+    /* The network's own release (PTI 0) meets the UE's request: the
+     * request left first (the tick starts it before it reads the downlink),
+     * the Complete follows. */
+    psi = desired_session_up(&r, &s);
+    assert(ue_engine_set_desired(&r.e, UE_SESS_INTERNET, false, NULL) == 2);
+    before = r.ul_nas;
+    send_release_command_36(&r, &s, psi);
+    r.ul_target = before + 2;
+    (void)rig_pump(&r, 3000, rig_ul_target_reached);
+    assert(r.ul_nas == before + 2);
+    assert(r.e.ctx.sm.state == UE_SM_INACTIVE);
+    assert_no_establishment(&r, 10 * 60 * 1000);
+    assert(!r.e.ctx.prof[0].desired_active);
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  a session the host deactivated is not established again in "
+           "ten minutes ok\n");
+}
+
+/*
+ * Deactivate while the establishment request is out (ACTIVE PENDING): the
+ * answer is awaited; the Accept is answered by a Release Request at once,
+ * with no user plane bound meanwhile (on the parent the pending request was
+ * abandoned locally and the Accept answered with a STATUS, the network's
+ * session left up). Nothing establishes it again after.
+ */
+static void test_deactivate_during_active_pending(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint8_t psi, pti, rpsi, rpti, acc[64];
+    uint32_t gen0;
+    int before, an;
+
+    rig_init(&r, "208010123456789");
+    assert(rig_register(&r, &s));
+    assert(host_activate(&r, &s, &psi, &pti) == 1);
+    assert(r.e.ctx.prof[0].attempt_seq == 1);
+    gen0 = ue_engine_snapshot(&r.e)->host_session_gen;
+
+    before = r.ul_nas;
+    assert(ue_engine_set_desired(&r.e, UE_SESS_INTERNET, false, NULL) == 2);
+    (void)rig_settle(&r);
+    assert(r.e.ctx.sm.state == UE_SM_ESTABLISHING && r.e.ctx.sm.pti == pti);
+    assert(r.ul_nas == before);              /* the answer is awaited */
+    assert(r.e.ctx.prof[0].attempt_seq != r.e.ctx.prof[0].intent_seq);
+
+    an = build_pdu_accept(acc, sizeof(acc), psi, pti);
+    assert(an > 0);
+    send_sm_settle(&r, &s, psi, acc, (size_t)an);
+    assert(next_ul_is_sm(&r, &s, before, SM_MT_REL_REQUEST, &rpsi, &rpti));
+    assert(rpsi == psi && rpti != pti);
+    assert(r.e.ctx.sm.state == UE_SM_RELEASING);
+    assert(!r.e.ctx.up.has_session);         /* never bound */
+    answer_release(&r, &s, psi, rpti);
+    assert(ue_engine_snapshot(&r.e)->host_session_gen == gen0 + 1);
+    assert(!r.e.ctx.prof[0].desired_active && r.e.ctx.prof[0].intent_seq == 2);
+    assert_no_establishment(&r, 5 * 60 * 1000);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  a Deactivate while the request is out releases the session "
+           "on its Accept ok\n");
+}
+
+/*
+ * The same Deactivate, the request answered by a Reject (every class) or by
+ * nothing (T3580's fifth expiry): nothing is asked again. A Deactivate that
+ * is withdrawn by an Activate while the request is out lets the Accept stand.
+ */
+static void test_deactivate_during_active_pending_asks_nothing_again(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint8_t psi, pti;
+    int before;
+
+    /* A temporary reject. */
+    rig_init(&r, "208010123456789");
+    assert(rig_register(&r, &s));
+    (void)host_activate(&r, &s, &psi, &pti);
+    assert(ue_engine_set_desired(&r.e, UE_SESS_INTERNET, false, NULL) == 2);
+    send_est_reject(&r, &s, psi, pti, 26, -1);
+    assert(r.e.ctx.sm.state == UE_SM_INACTIVE);
+    assert_no_establishment(&r, 10 * 60 * 1000);
+    assert(!r.e.ctx.prof[0].desired_active);
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+
+    /* T3580 runs out: four retransmissions, the fifth expiry ends it. */
+    rig_init(&r, "208010123456789");
+    assert(rig_register(&r, &s));
+    (void)host_activate(&r, &s, &psi, &pti);
+    assert(ue_engine_set_desired(&r.e, UE_SESS_INTERNET, false, NULL) == 2);
+    (void)rig_run_until(&r, 90000, 500, sm_inactive);
+    (void)rig_settle(&r);
+    assert(r.e.ctx.sm.state == UE_SM_INACTIVE);
+    assert(ue_engine_snapshot(&r.e)->host_release_reason == UE_DROP_EST_FAILED);
+    assert_no_establishment(&r, 5 * 60 * 1000);
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+
+    /* Withdrawn by an Activate: the Accept stands. */
+    rig_init(&r, "208010123456789");
+    assert(rig_register(&r, &s));
+    (void)host_activate(&r, &s, &psi, &pti);
+    assert(ue_engine_set_desired(&r.e, UE_SESS_INTERNET, false, NULL) == 2);
+    assert(ue_engine_set_desired(&r.e, UE_SESS_INTERNET, true, NULL) == 3);
+    (void)rig_settle(&r);
+    assert(r.e.ctx.sm.state == UE_SM_ESTABLISHING && r.e.ctx.sm.pti == pti);
+    before = r.ul_nas;
+    accept_request(&r, &s, psi, pti);
+    assert(r.e.ctx.up.has_session && r.e.ctx.sm.state == UE_SM_ACTIVE);
+    (void)rig_settle(&r);
+    assert(r.ul_nas == before);              /* no release asked */
+    assert(r.e.ctx.sm.state == UE_SM_ACTIVE && r.e.ctx.prof[0].desired_active);
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  a Deactivate while the request is out asks nothing again "
+           "after a reject or T3580 ok\n");
+}
+
+/*
+ * Activate while the release runs (INACTIVE PENDING): the release goes on
+ * under T3582; when the network ends it the establishment follows, on the
+ * wish the Activate wrote.
+ */
+static void test_activate_during_inactive_pending(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint8_t psi, pti, ep, et;
+    int before;
+
+    psi = desired_session_up(&r, &s);
+    before = r.ul_nas;
+    assert(ue_engine_set_desired(&r.e, UE_SESS_INTERNET, false, NULL) == 2);
+    (void)rig_settle(&r);
+    assert(next_ul_is_sm(&r, &s, before, SM_MT_REL_REQUEST, &psi, &pti));
+    assert(r.e.ctx.sm.state == UE_SM_RELEASING);
+
+    assert(ue_engine_set_desired(&r.e, UE_SESS_INTERNET, true, NULL) == 3);
+    (void)rig_settle(&r);
+    assert(r.e.ctx.sm.state == UE_SM_RELEASING);    /* the release goes on */
+    assert(r.e.ctx.prof[0].desired_active);
+
+    before = r.ul_nas;
+    send_release_command(&r, &s, psi, pti, 36);
+    r.ul_target = before + 2;                /* the Complete, then a request */
+    (void)rig_pump(&r, 3000, rig_ul_target_reached);
+    assert(r.ul_nas == before + 2);
+    assert(last_ul_is_sm(&r, &s, SM_MT_EST_REQUEST, &ep, &et));
+    assert(r.e.ctx.sm.state == UE_SM_ESTABLISHING);
+    (void)rig_settle(&r);
+    assert(r.ul_nas == before + 2);          /* one request */
+    accept_request(&r, &s, ep, et);
+    assert(r.e.ctx.up.has_session && r.e.ctx.prof[0].desired_active);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  an Activate while the release runs is followed by the "
+           "establishment ok\n");
+}
+
+/*
+ * A result of an attempt the host has overruled never writes the wish
+ * (attempt_seq != intent_seq): an attempt that started under one command and
+ * ended by a Reject after the next command leaves the wish as that command
+ * made it, and the Accept of such an attempt as well.
+ */
+static void test_stale_attempt_never_writes_desired(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint8_t psi, pti;
+    uint64_t seq_att;
+
+    /* Activate, Deactivate, then the Reject of the Activate's attempt. */
+    rig_init(&r, "208010123456789");
+    assert(rig_register(&r, &s));
+    assert(host_activate(&r, &s, &psi, &pti) == 1);
+    seq_att = r.e.ctx.prof[0].attempt_seq;
+    assert(ue_engine_set_desired(&r.e, UE_SESS_INTERNET, false, NULL) == 2);
+    assert(r.e.ctx.prof[0].attempt_seq == seq_att &&
+           r.e.ctx.prof[0].attempt_seq != r.e.ctx.prof[0].intent_seq);
+    send_est_reject(&r, &s, psi, pti, 26, -1);
+    assert(!r.e.ctx.prof[0].desired_active && r.e.ctx.prof[0].intent_seq == 2);
+    assert(r.e.ctx.prof[0].attempt_seq == seq_att);
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+
+    /* An automatic attempt (the boot wish, no command yet), a Deactivate,
+     * then its Accept: the release follows, the wish stays the host's. */
+    rig_init(&r, "208010123456789");
+    assert(rig_register(&r, &s));
+    r.e.ctx.prof[0].desired_active = true;
+    {
+        int before = r.ul_nas;
+
+        (void)rig_settle(&r);
+        assert(next_ul_is_sm(&r, &s, before, SM_MT_EST_REQUEST, &psi, &pti));
+    }
+    assert(r.e.ctx.prof[0].intent_seq == 0 && r.e.ctx.prof[0].attempt_seq == 0);
+    assert(ue_engine_set_desired(&r.e, UE_SESS_INTERNET, false, NULL) == 1);
+    assert(r.e.ctx.prof[0].attempt_seq != r.e.ctx.prof[0].intent_seq);
+    {
+        uint8_t acc[64], rp, rt;
+        int before = r.ul_nas, an = build_pdu_accept(acc, sizeof(acc), psi, pti);
+
+        assert(an > 0);
+        send_sm_settle(&r, &s, psi, acc, (size_t)an);
+        assert(next_ul_is_sm(&r, &s, before, SM_MT_REL_REQUEST, &rp, &rt));
+    }
+    assert(!r.e.ctx.prof[0].desired_active && r.e.ctx.prof[0].intent_seq == 1);
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  the result of an overruled attempt never writes the wish ok\n");
+}
+
+/*
+ * The operator switches the host's data off: the session is released, the
+ * registration stays, the wish is kept and no establishment is started in
+ * ten virtual minutes, a network release or the host's Activate included
+ * (the wish is recorded, the request is not made). Switched on again, the
+ * usual algorithm runs and the session returns.
+ */
+static void test_admin_data_off_blocks_retry(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint8_t psi, pti;
+    int before;
+
+    psi = desired_session_up(&r, &s);
+    before = r.ul_nas;
+    assert(ue_engine_set_admin_data(&r.e, false) == 0);
+    (void)rig_settle(&r);
+    assert(next_ul_is_sm(&r, &s, before, SM_MT_REL_REQUEST, &psi, &pti));
+    answer_release(&r, &s, psi, pti);
+    assert(r.e.ctx.mm.state == UE_MM_REGISTERED_HOME);   /* still registered */
+    assert(r.e.ctx.prof[0].desired_active);              /* wish kept */
+    assert_no_establishment(&r, 10 * 60 * 1000);
+
+    /* The host's Activate while data is off: recorded, not requested. */
+    assert(ue_engine_set_desired(&r.e, UE_SESS_INTERNET, true, NULL) == 2);
+    assert(r.e.ctx.prof[0].desired_active);
+    assert_no_establishment(&r, 60 * 1000);
+
+    before = r.ul_nas;
+    assert(ue_engine_set_admin_data(&r.e, true) == 0);
+    (void)rig_settle(&r);
+    assert(next_ul_is_sm(&r, &s, before, SM_MT_EST_REQUEST, &psi, &pti));
+    accept_request(&r, &s, psi, pti);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  data switched off blocks the retry, switched on lets it "
+           "run ok\n");
+}
+
+/*
+ * 5GMM not REGISTERED.NORMAL-SERVICE holds the automatic establishment: a
+ * session lost while the UE is in NON-ALLOWED-SERVICE (a restricted service
+ * area) comes back when 5GMM is in NORMAL-SERVICE again, not before.
+ */
+static void test_not_normal_service_blocks_retry(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint8_t psi, pti;
+    int before;
+
+    psi = desired_session_up(&r, &s);
+    r.e.ctx.mm.substate = UE_MM_SUB_NON_ALLOWED_SERVICE;
+    before = r.ul_nas;
+    send_release_command_36(&r, &s, psi);
+    assert(rig_wait_ul(&r, before, 3000));   /* the Complete */
+    assert(r.e.ctx.sm.state == UE_SM_INACTIVE);
+    assert_no_establishment(&r, 10 * 60 * 1000);
+    assert(r.e.ctx.prof[0].desired_active);
+
+    r.e.ctx.mm.substate = UE_MM_SUB_NORMAL_SERVICE;
+    before = r.ul_nas;
+    (void)rig_settle(&r);
+    assert(next_ul_is_sm(&r, &s, before, SM_MT_EST_REQUEST, &psi, &pti));
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  a substate other than NORMAL-SERVICE blocks the retry ok\n");
+}
+
+/*
+ * #28 on the control plane (a restricted service area) puts 5GMM in
+ * NON-ALLOWED-SERVICE and starts the update; a session the network releases
+ * meanwhile is not established again until the update's Accept has put 5GMM
+ * back in NORMAL-SERVICE, then it is, once.
+ */
+static void test_cause28_blocks_establishment_until_normal_service(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint8_t psi, pti, b[64];
+    struct nb_accept a;
+    int before, n;
+    uint32_t attempts;
+
+    psi = desired_session_up(&r, &s);
+    before = r.ul_nas;
+    send_est_not_forwarded(&r, &s, 5, 9, 28, -1);   /* no procedure of it */
+    assert(r.e.ctx.mm.substate == UE_MM_SUB_NON_ALLOWED_SERVICE);
+    assert(rig_wait_ul(&r, before, 3000));          /* the update */
+    attempts = r.e.ctx.sm.establishment_attempt_id;
+
+    before = r.ul_nas;
+    send_release_command_36(&r, &s, psi);
+    assert(rig_wait_ul(&r, before, 3000));          /* the Complete */
+    assert(r.e.ctx.sm.state == UE_SM_INACTIVE && r.e.ctx.prof[0].desired_active);
+    (void)rig_run_until(&r, 5000, 500, NULL);
+    (void)rig_settle(&r);
+    assert(r.e.ctx.sm.establishment_attempt_id == attempts);
+    assert(r.e.ctx.mm.substate == UE_MM_SUB_NON_ALLOWED_SERVICE);
+
+    memset(&a, 0, sizeof(a));
+    n = nb_registration_accept(b, sizeof(b), &a);
+    assert(n > 0);
+    before = r.ul_nas;
+    r.ul_target = before + 1;     /* no new 5G-GUTI: no Complete, a request */
+    send_protected_settle(&r, &s, b, (size_t)n);
+    (void)rig_pump(&r, 3000, rig_ul_target_reached);
+    assert(r.e.ctx.mm.substate == UE_MM_SUB_NORMAL_SERVICE);
+    assert(r.ul_nas == before + 1);
+    assert(last_ul_is_sm(&r, &s, SM_MT_EST_REQUEST, &psi, &pti));
+    assert(r.e.ctx.sm.establishment_attempt_id == attempts + 1);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  after #28 the session is established again only in "
+           "NORMAL-SERVICE ok\n");
+}
+
+/*
+ * A registration update rejected #22 with T3346 leaves 5GMM in
+ * ATTEMPTING-REGISTRATION-UPDATE; a session lost meanwhile is not
+ * established again before the update has succeeded after T3346.
+ */
+static void test_cause22_blocks_establishment_until_normal_service(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint8_t psi, pti, b[64];
+    struct nb_accept a;
+    int before, n;
+    uint32_t attempts;
+
+    psi = desired_session_up(&r, &s);
+    update_rejected_22(&r, &s);
+    assert(r.e.ctx.mm.substate == UE_MM_SUB_ATTEMPTING_REGISTRATION_UPDATE);
+    attempts = r.e.ctx.sm.establishment_attempt_id;
+
+    before = r.ul_nas;
+    send_release_command_36(&r, &s, psi);
+    assert(rig_wait_ul(&r, before, 3000));          /* the Complete */
+    assert(r.e.ctx.sm.state == UE_SM_INACTIVE && r.e.ctx.prof[0].desired_active);
+    before = r.ul_nas;
+    (void)rig_run_until(&r, 50000, 500, NULL);      /* T3346 runs (60 s) */
+    (void)rig_settle(&r);
+    assert(r.e.ctx.sm.establishment_attempt_id == attempts);
+    assert(r.ul_nas == before);
+
+    /* T3346 ends: the UE updates, the network accepts, the session returns. */
+    (void)rig_run_until(&r, 12000, 500, NULL);
+    (void)rig_pump(&r, 3000, NULL);
+    (void)rig_settle(&r);
+    assert(r.e.ctx.sm.establishment_attempt_id == attempts);
+    memset(&a, 0, sizeof(a));
+    n = nb_registration_accept(b, sizeof(b), &a);
+    assert(n > 0);
+    before = r.ul_nas;
+    send_protected_settle(&r, &s, b, (size_t)n);
+    (void)rig_pump(&r, 3000, NULL);
+    assert(r.e.ctx.mm.substate == UE_MM_SUB_NORMAL_SERVICE);
+    assert(r.e.ctx.sm.establishment_attempt_id == attempts + 1);
+    (void)psi;
+    (void)pti;
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  after #22 the session is established again only in "
+           "NORMAL-SERVICE ok\n");
+}
+
+/*
+ * [data] auto_reconnect = off keeps the wish but the UE never establishes by
+ * itself: a lost session stays lost for ten virtual minutes, and the host's
+ * Activate brings it back.
+ */
+static void test_auto_reconnect_off_blocks(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint8_t psi, pti;
+    int before;
+
+    rig_init(&r, "208010123456789");
+    assert(rig_register(&r, &s));
+    (void)host_activate(&r, &s, &psi, &pti);
+    accept_request(&r, &s, psi, pti);
+    r.e.ctx.cfg.data.auto_reconnect = false;
+
+    before = r.ul_nas;
+    send_release_command_36(&r, &s, psi);
+    assert(rig_wait_ul(&r, before, 3000));          /* the Complete */
+    assert(r.e.ctx.prof[0].desired_active);
+    assert_no_establishment(&r, 10 * 60 * 1000);
+    assert(r.e.ctx.prof[0].desired_active && ue_engine_snapshot(&r.e)->host_desired);
+
+    (void)host_activate(&r, &s, &psi, &pti);
+    accept_request(&r, &s, psi, pti);
+    assert(r.e.ctx.up.has_session);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  auto_reconnect off keeps the wish and blocks the automatic "
+           "establishment ok\n");
+}
+
+/* The DNN and S-NSSAI an establishment request carries (§9.11.2.8, §9.11.2.1B). */
+static bool ul_has_dnn_sst(const uint8_t *p, int n, const char *dnn, uint8_t sst)
+{
+    size_t dl = strlen(dnn);
+    bool d = false, ss = false;
+
+    for (int i = 0; i + 3 < n; i++) {
+        if (p[i] == 0x25 && p[i + 1] == dl + 1 && i + 3 + (int)dl <= n &&
+            p[i + 2] == dl && memcmp(p + i + 3, dnn, dl) == 0)
+            d = true;
+        if (p[i] == 0x22 && p[i + 1] == 1 && p[i + 2] == sst)
+            ss = true;
+    }
+    return d && ss;
+}
+
+/*
+ * The profile (DNN, S-NSSAI, PDU session type) is kept across the loss: the
+ * establishment the UE makes by itself after a network release carries the
+ * DNN and SST the host's profile has, not the defaults.
+ */
+static void test_profile_kept_across_loss(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint8_t plain[256], psi, pti;
+    int before, n;
+
+    rig_init(&r, "208010123456789");
+    assert(rig_register(&r, &s));
+    assert(ue_engine_set_session_profile(&r.e, UE_SESS_INTERNET, "corp", 2,
+                                         NULL) == 0);
+    assert(strcmp(r.e.ctx.prof[0].dnn, "corp") == 0 && r.e.ctx.prof[0].sst == 2);
+    before = r.ul_nas;
+    assert(ue_engine_set_desired(&r.e, UE_SESS_INTERNET, true, "corp") == 1);
+    (void)rig_settle(&r);
+    assert(rig_wait_ul(&r, before, 3000));
+    n = rig_unprotect_ul(&r, &s, plain, sizeof(plain));
+    assert(n > 0 && ul_sm_type(plain, n, &psi, &pti) == SM_MT_EST_REQUEST);
+    assert(ul_has_dnn_sst(plain, n, "corp", 2));
+    accept_request(&r, &s, psi, pti);
+
+    before = r.ul_nas;
+    send_release_command_36(&r, &s, psi);
+    r.ul_target = before + 2;                /* the Complete, then a request */
+    (void)rig_pump(&r, 3000, rig_ul_target_reached);
+    assert(r.ul_nas == before + 2);
+    n = rig_unprotect_ul(&r, &s, plain, sizeof(plain));
+    assert(n > 0 && ul_sm_type(plain, n, &psi, &pti) == SM_MT_EST_REQUEST);
+    assert(ul_has_dnn_sst(plain, n, "corp", 2));
+    assert(strcmp(r.e.ctx.prof[0].dnn, "corp") == 0 && r.e.ctx.prof[0].sst == 2);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  the DNN and SST are the same in the re-establishment request ok\n");
+}
+
+/* A registration after a radio cycle of the registered UE (the rig's
+ * re-registration), the host's wish left as it is: the Accept, and the
+ * Registration Complete. */
+static bool rig_reregister(struct engine_rig *r, struct rig_sec *s)
+{
+    static const uint8_t accept[] = {
+        0x7e, 0x00, 0x42, 0x01, 0x01, 0x77, 0x00, 0x0b, 0xf2,
+        0x02, 0xf8, 0x10, 0x01, 0x00, 0x40, 0x00, 0x00, 0x00, 0x01
+    };
+
+    setups_wanted = r->setup_completes + 1;
+    if (!rig_pump(r, 5000, setups_reached))
+        return false;
+    if (!rig_establish_security(r, s, UE_NIA2, UE_NEA2))
+        return false;
+    rig_send_protected_dl(r, s, NAS_RIG_SHT_INT_CIPH, accept, sizeof(accept));
+    return rig_pump(r, 1000, rig_registered);
+}
+
+static bool bo_has(const struct engine_rig *r, bool network, enum ue_bo_scope sc)
+{
+    for (unsigned i = 0; i < UE_BO_ENTRIES && r->e.ctx.backoffs.e[i].used; i++)
+        if (r->e.ctx.backoffs.e[i].network == network &&
+            r->e.ctx.backoffs.e[i].scope == sc)
+            return true;
+    return false;
+}
+
+/*
+ * A radio off/on cycle keeps the host's wish, the profile and the host's
+ * attach wish, and the network's back-off timers (they run on while the UE
+ * stays switched on); it drops the UE's own back-off (the implementation
+ * state of both contexts and the table's own entries). Radio on, the
+ * network's timer on the DNN still holds the establishment.
+ */
+static void test_desired_survives_radio_cycle(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    struct ue_bo_key k;
+    uint64_t now;
+    uint32_t seq;
+    int before;
+
+    (void)desired_session_up(&r, &s);
+    seq = r.e.ctx.prof[0].intent_seq;
+    now = rig_now(&r);
+    memset(&k, 0, sizeof(k));
+    snprintf(k.dnn, sizeof(k.dnn), "internet");
+    ue_bo_add(&r.e.ctx.backoffs, UE_BO_DNN, &k, 26, now + 3600000, true, now);
+    ue_bo_add(&r.e.ctx.backoffs, UE_BO_PLMN_DNN, &k, 29, now + 60000, false, now);
+    r.e.ctx.prof[0].impl.step = 2;
+    r.e.ctx.prof[0].impl.until_ms = now + 60000;
+    r.e.ctx.prof[1].impl.blocked_until_event = true;
+    assert(bo_has(&r, true, UE_BO_DNN) && bo_has(&r, false, UE_BO_PLMN_DNN));
+
+    assert(ue_engine_set_radio(&r.e, false) == 0);
+    assert(ue_engine_set_radio(&r.e, true) == 0);
+
+    /* The network's entry stays, the UE's own are gone. */
+    assert(bo_has(&r, true, UE_BO_DNN));
+    assert(!bo_has(&r, false, UE_BO_PLMN_DNN));
+    assert(r.e.ctx.prof[0].impl.step == 0 && r.e.ctx.prof[0].impl.until_ms == 0);
+    assert(!r.e.ctx.prof[1].impl.blocked_until_event);
+    /* The wish, the profile and the attach wish stay. */
+    assert(r.e.ctx.prof[0].desired_active && r.e.ctx.prof[0].intent_seq == seq);
+    assert(strcmp(r.e.ctx.prof[0].dnn, "internet") == 0 && r.e.ctx.prof[0].sst == 1);
+    assert(r.e.ctx.mm.host_attach_wanted);
+    assert(ue_engine_snapshot(&r.e)->host_desired);
+
+    assert(rig_reregister(&r, &s));
+    before = r.ul_nas;
+    (void)rig_pump(&r, 500, NULL);          /* the Registration Complete */
+    before = r.ul_nas;
+    assert_no_establishment(&r, 2 * 60 * 1000);   /* the T3396 entry holds */
+    assert(r.ul_nas == before);
+    assert(bo_has(&r, true, UE_BO_DNN));
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  the wish, the profile and the attach wish survive a radio "
+           "cycle, the network's back-off too, the UE's own does not ok\n");
+}
+
+/*
+ * The radio goes off while the re-establishment is out: the attempt ends
+ * with the radio and no request is made while it is off, nothing is
+ * scheduled, the wish stays.
+ */
+static void test_radio_off_during_reestablish_no_new_attempt(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint8_t psi;
+    int before, setups;
+
+    psi = desired_session_up(&r, &s);
+    before = r.ul_nas;
+    send_release_command_36(&r, &s, psi);
+    r.ul_target = before + 2;                /* the Complete, then a request */
+    (void)rig_pump(&r, 3000, rig_ul_target_reached);
+    assert(r.e.ctx.sm.state == UE_SM_ESTABLISHING);
+
+    assert(ue_engine_set_radio(&r.e, false) == 0);
+    (void)rig_settle(&r);
+    assert(r.e.ctx.sm.state == UE_SM_INACTIVE && !r.e.ctx.sm.connect_requested);
+    assert(r.e.ctx.prof[0].desired_active);
+    (void)rig_pump(&r, 500, NULL);           /* the switch-off de-registration */
+    before = r.ul_nas;
+    setups = r.setup_requests;
+    (void)rig_run_until(&r, 5 * 60 * 1000, 1000, NULL);
+    assert(r.ul_nas == before && r.setup_requests == setups);
+    assert(r.e.ctx.sm.state == UE_SM_INACTIVE && !r.e.ctx.sm.connect_requested);
+    assert(r.e.ctx.prof[0].desired_active);
+
+    rig_deinit(&r);
+    printf("  radio off while the re-establishment is out: no new attempt "
+           "while off ok\n");
+}
+
+/*
+ * +CFUN=4 then +CFUN=1 (the radio off and on): the session the host wanted
+ * is established again once the UE has registered, with no command.
+ */
+static void test_cfun4_then_cfun1_reconnects_if_desired(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint8_t psi, pti;
+    int before;
+
+    (void)desired_session_up(&r, &s);
+    assert(ue_engine_set_radio(&r.e, false) == 0);
+    (void)rig_settle(&r);
+    assert(r.e.ctx.sm.state == UE_SM_INACTIVE && r.e.ctx.prof[0].desired_active);
+    assert(ue_engine_set_radio(&r.e, true) == 0);
+    setups_wanted = r.setup_completes + 1;
+    assert(rig_pump(&r, 5000, setups_reached));
+    assert(rig_establish_security(&r, &s, UE_NIA2, UE_NEA2));
+    {
+        static const uint8_t accept[] = {
+            0x7e, 0x00, 0x42, 0x01, 0x01, 0x77, 0x00, 0x0b, 0xf2,
+            0x02, 0xf8, 0x10, 0x01, 0x00, 0x40, 0x00, 0x00, 0x00, 0x01
+        };
+
+        before = r.ul_nas;
+        r.ul_target = before + 2;            /* the Complete, then a request */
+        rig_send_protected_dl(&r, &s, NAS_RIG_SHT_INT_CIPH, accept,
+                              sizeof(accept));
+        (void)rig_pump(&r, 3000, rig_ul_target_reached);
+    }
+    assert(r.ul_nas == before + 2);
+    assert(last_ul_is_sm(&r, &s, SM_MT_EST_REQUEST, &psi, &pti));
+    accept_request(&r, &s, psi, pti);
+    assert(r.e.ctx.up.has_session && r.e.ctx.prof[0].desired_active);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  CFUN 4 then 1 establishes the wanted session again ok\n");
+}
+
+/*
+ * A Deactivate during NO-CELL: nothing leaves while there is no cell; when
+ * the cell is back the connection is made and a Release Request leaves
+ * (through the held request), never an establishment.
+ */
+static void test_host_deactivate_during_no_cell_sends_release_on_return_not_establish(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint8_t acc[16], psi, pti, host;
+    uint32_t attempts;
+    int before, an;
+
+    rig_init(&r, "208010123456789");
+    assert(rig_register_accept(&r, &s, UE_NIA2, UE_NEA2, accept_guti_tai,
+                               sizeof(accept_guti_tai)));
+    host = rig_host_session_establish(&r, &s);
+    attempts = r.e.ctx.sm.establishment_attempt_id;
+
+    rls_lose_cell(&r);
+    assert(r.e.ctx.mm.substate == UE_MM_SUB_NO_CELL_AVAILABLE);
+    before = r.ul_nas;
+    assert(ue_engine_set_desired(&r.e, UE_SESS_INTERNET, false, NULL) != 0);
+    (void)rig_run_until(&r, 20000, 500, NULL);
+    (void)rig_settle(&r);
+    assert(r.ul_nas == before);              /* nothing leaves without a cell */
+    assert(r.e.ctx.sm.state == UE_SM_ACTIVE);
+
+    r.answer_hb = true;
+    setups_wanted = r.setup_completes + 1;
+    assert(rig_pump(&r, 8000, setups_reached));
+    assert(r.e.ctx.mm.procedure == UE_MM_PROC_SERVICE_REQUEST);
+    an = nb_service_accept(acc, sizeof(acc), true, (uint16_t)(1u << host));
+    assert(an > 0);
+    send_protected_settle(&r, &s, acc, (size_t)an);
+    assert(next_ul_is_sm(&r, &s, before, SM_MT_REL_REQUEST, &psi, &pti));
+    assert(psi == host);
+    answer_release(&r, &s, psi, pti);
+    assert(r.e.ctx.sm.establishment_attempt_id == attempts);
+    assert_no_establishment(&r, 5 * 60 * 1000);
+    assert(!r.e.ctx.prof[0].desired_active);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  a Deactivate during NO-CELL sends the release on the return, "
+           "never an establishment ok\n");
+}
+
+/*
+ * The host's attach wish (+CGATT=0) survives a radio cycle: no registration
+ * is started when the radio comes on, so no establishment either, and
+ * +CGATT=0 is the host's command that clears the wish for the session.
+ * The attach registers again, and the session is not asked for.
+ */
+static void test_attach_not_wanted_blocks_registration_after_radio_cycle(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    int before;
+
+    (void)desired_session_up(&r, &s);
+    before = r.ul_nas;
+    assert(ue_engine_request_deregistration(&r.e) == 0);
+    (void)rig_settle(&r);
+    assert(rig_wait_ul(&r, before, 3000));
+    send_protected_settle(&r, &s, dereg_accept_ue, sizeof(dereg_accept_ue));
+    rig_send_rrc_release(&r);
+    (void)rig_pump(&r, 300, NULL);
+    assert(!r.e.ctx.mm.host_attach_wanted);
+    assert(!r.e.ctx.prof[0].desired_active && r.e.ctx.prof[0].intent_seq == 2);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    (void)ue_engine_set_radio(&r.e, true);
+    assert(!rig_pump(&r, 1500, rig_no_registration));
+    assert(!r.e.ctx.mm.host_attach_wanted);
+    assert(r.e.ctx.mm.state == UE_MM_DEREGISTERED && !r.e.ctx.mm.register_requested);
+    assert(r.e.ctx.sm.state == UE_SM_INACTIVE && !r.e.ctx.prof[0].desired_active);
+    assert_no_establishment(&r, 10 * 60 * 1000);
+
+    setups_wanted = r.setup_completes + 1;
+    assert(ue_engine_request_attach(&r.e) == 0);
+    assert(rig_pump(&r, 5000, setups_reached));
+    assert(r.e.ctx.mm.host_attach_wanted && !r.e.ctx.prof[0].desired_active);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  an attach not wanted holds registration and establishment "
+           "after a radio cycle ok\n");
+}
+
+/*
+ * A session the host does not want but that is established with no
+ * procedure running (here a release a STATUS #47 aborted, §6.5.2) is
+ * released again by a new UE-requested release, on a new PTI.
+ */
+static void test_release_aborted_by_status_is_asked_again_when_not_wanted(void)
+{
+    static const uint8_t causes[] = { 47, 81, 97 };
+    static struct engine_rig r;
+    struct rig_sec s;
+
+    for (unsigned i = 0; i < sizeof(causes); i++) {
+        uint8_t pti, psi, p2, t2;
+        int before;
+
+        psi = rel_started(&r, &s, &pti);
+        assert(!r.e.ctx.prof[0].desired_active);
+        before = r.ul_nas;
+        /* #97 names the PDU session identity alone (PTI 0); the others the
+         * PTI of the procedure. */
+        send_status(&r, &s, psi, causes[i] == 97 ? 0 : pti, causes[i]);
+        assert(next_ul_is_sm(&r, &s, before, SM_MT_REL_REQUEST, &p2, &t2));
+        assert(p2 == psi && t2 != pti);
+        assert(r.e.ctx.sm.state == UE_SM_RELEASING);
+        (void)ue_engine_set_radio(&r.e, false);
+        rig_deinit(&r);
+    }
+    printf("  a release a STATUS aborted is asked again while the session is "
+           "not wanted ok\n");
+}
+
+/*
+ * The host's commands never touch the IMS profile nor the IMS session, and
+ * the IMS session's loss neither writes the host's wish nor releases the
+ * host's session.
+ */
+static void test_host_wish_and_ims_wish_are_apart(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint8_t psi, ims_psi;
+    uint32_t seq;
+    int before;
+
+    rig_init(&r, "208010123456789");
+    ims_psi = rig_both_sessions_up(&r, &s);
+    assert(ue_engine_snapshot(&r.e)->ims_desired);
+    seq = r.e.ctx.prof[1].intent_seq;
+    psi = r.e.ctx.sm.psi;
+
+    before = r.ul_nas;
+    send_release_command_36(&r, &s, ims_psi);
+    assert(rig_wait_ul(&r, before, 3000));          /* the Complete */
+    assert(r.e.ctx.sm_ims.state == UE_SM_INACTIVE);
+    assert(r.e.ctx.sm.state == UE_SM_ACTIVE && r.e.ctx.prof[0].desired_active);
+    assert(ue_engine_snapshot(&r.e)->ims_desired && r.e.ctx.prof[1].intent_seq == seq);
+
+    assert(ue_engine_set_desired(&r.e, UE_SESS_INTERNET, false, NULL) != 0);
+    (void)rig_settle(&r);
+    assert(ue_engine_snapshot(&r.e)->ims_desired && r.e.ctx.prof[1].intent_seq == seq);
+    assert(!ue_engine_snapshot(&r.e)->host_desired);
+    (void)psi;
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  the host's wish and the IMS wish are apart ok\n");
+}
+
+/*
+ * A change of the host's profile (DNN, SST, PDU session type) lifts the UE's
+ * own back-off of that session and nothing else: the network's entries stay,
+ * and the IMS context's own back-off is not touched. An unchanged profile
+ * lifts nothing; a DNN other than the live session's is refused.
+ */
+static void test_profile_change_lifts_only_the_implementation_backoff(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    struct ue_bo_key k;
+    uint64_t now;
+    uint32_t gen0;
+
+    rig_init(&r, "208010123456789");
+    assert(rig_register(&r, &s));
+    now = rig_now(&r);
+    memset(&k, 0, sizeof(k));
+    snprintf(k.dnn, sizeof(k.dnn), "internet");
+    ue_bo_add(&r.e.ctx.backoffs, UE_BO_DNN, &k, 26, now + 3600000, true, now);
+    gen0 = r.e.ctx.backoffs.gen;
+    r.e.ctx.prof[0].impl.step = 3;
+    r.e.ctx.prof[0].impl.until_ms = now + 60000;
+    r.e.ctx.prof[1].impl.step = 2;
+
+    /* Nothing changes: nothing is lifted. */
+    assert(ue_engine_set_session_profile(&r.e, UE_SESS_INTERNET, "internet", 1,
+                                         "ipv4") == 0);
+    assert(r.e.ctx.prof[0].impl.step == 3);
+
+    assert(ue_engine_set_session_profile(&r.e, UE_SESS_INTERNET, NULL, 0,
+                                         "ipv4v6") == 0);
+    assert(r.e.ctx.prof[0].impl.step == 0 && r.e.ctx.prof[0].impl.until_ms == 0);
+    assert(r.e.ctx.prof[1].impl.step == 2);
+    assert(bo_has(&r, true, UE_BO_DNN) && r.e.ctx.backoffs.gen == gen0);
+    assert(strcmp(r.e.ctx.prof[0].pdu_type, "ipv4v6") == 0);
+
+    r.e.ctx.prof[0].impl.step = 3;
+    assert(ue_engine_set_session_profile(&r.e, UE_SESS_INTERNET, NULL, 2, NULL) == 0);
+    assert(r.e.ctx.prof[0].impl.step == 0 && r.e.ctx.prof[0].sst == 2);
+    r.e.ctx.prof[0].impl.blocked_until_event = true;
+    assert(ue_engine_set_session_profile(&r.e, UE_SESS_INTERNET, "corp", 0, NULL) == 0);
+    assert(!r.e.ctx.prof[0].impl.blocked_until_event);
+    assert(bo_has(&r, true, UE_BO_DNN));
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  a profile change lifts the UE's own back-off, never the "
+           "network's ok\n");
+}
+
+/*
+ * A host transaction that gives up (MBIM 55 s, AT 60 s) is not a command and
+ * writes no wish: the Activate that was timed out keeps the wish active, so a
+ * late Accept keeps the session (no release), and the host's later Deactivate
+ * is what writes it.
+ */
+static void test_late_accept_keeps_the_session_wanted(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint8_t psi, pti;
+    int before;
+
+    rig_init(&r, "208010123456789");
+    assert(rig_register(&r, &s));
+    (void)host_activate(&r, &s, &psi, &pti);
+    /* The host's deadline passes with the request unanswered: the engine
+     * has no part in it, nothing is written. 50 s of T3580 retransmissions
+     * go by (the network is slow, not silent for good). */
+    (void)rig_run_until(&r, 50000, 500, NULL);
+    assert(r.e.ctx.prof[0].desired_active && r.e.ctx.prof[0].intent_seq == 1);
+    assert(r.e.ctx.sm.state == UE_SM_ESTABLISHING);
+
+    before = r.ul_nas;
+    accept_request(&r, &s, psi, pti);
+    (void)rig_settle(&r);
+    assert(r.e.ctx.up.has_session && r.e.ctx.sm.state == UE_SM_ACTIVE);
+    assert(r.ul_nas == before);              /* no release */
+    assert(r.e.ctx.prof[0].desired_active && r.e.ctx.prof[0].intent_seq == 1);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  a late Accept after the host gave up keeps the session ok\n");
+}
+
+
 static void run_early_tests(void)
 {
     test_broadcast_not_dedicated();
@@ -21097,7 +22158,7 @@ static void run_early_tests(void)
     test_setup_request_without_entropy();
     test_registered_without_tai_list_uses_random();
     test_config_update_registration_uses_random();
-    test_initial_with_data_wanted_has_for();
+    test_initial_with_session_wanted_has_for();
     test_t3540_started_after_accept_to_no_for_request();
     test_update_without_pending_has_no_for();
     test_5gsm_request_waits_for_t3540();
@@ -21240,14 +22301,41 @@ static void run_qos_tests(void)
     test_qos_error_loop_is_bounded_by_the_back_off();
 }
 
+static void run_desired_tests(void)
+{
+    test_nw_release_reconnects_when_desired();
+    test_host_deactivated_never_recreated();
+    test_deactivate_during_active_pending();
+    test_deactivate_during_active_pending_asks_nothing_again();
+    test_activate_during_inactive_pending();
+    test_stale_attempt_never_writes_desired();
+    test_admin_data_off_blocks_retry();
+    test_not_normal_service_blocks_retry();
+    test_cause28_blocks_establishment_until_normal_service();
+    test_cause22_blocks_establishment_until_normal_service();
+    test_auto_reconnect_off_blocks();
+    test_profile_kept_across_loss();
+    test_desired_survives_radio_cycle();
+    test_radio_off_during_reestablish_no_new_attempt();
+    test_cfun4_then_cfun1_reconnects_if_desired();
+    test_host_deactivate_during_no_cell_sends_release_on_return_not_establish();
+    test_attach_not_wanted_blocks_registration_after_radio_cycle();
+    test_release_aborted_by_status_is_asked_again_when_not_wanted();
+    test_host_wish_and_ims_wish_are_apart();
+    test_profile_change_lifts_only_the_implementation_backoff();
+    test_late_accept_keeps_the_session_wanted();
+}
+
 int main(void)
 {
     const char *from = getenv("RAN_TEST_FROM");
 
     printf("ue_engine_ran_test\n");
-    if (!from || strcmp(from, "qos") != 0)
+    if (!from || (strcmp(from, "qos") != 0 && strcmp(from, "desired") != 0))
         run_early_tests();
-    run_qos_tests();
+    if (!from || strcmp(from, "desired") != 0)
+        run_qos_tests();
+    run_desired_tests();
     printf("ue_engine_ran_test: all passed\n");
     return 0;
 }

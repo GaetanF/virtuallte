@@ -30,7 +30,6 @@ int ue_context_init_from_config(struct ue_context *ctx,
     ctx->cfg = *cfg;
     /* The RAN transport is started only by RADIO_STATE ON. */
     ctx->radio_on = false;
-    ctx->data_wanted = true;
     /* The back-off jitter draws from the instance's own state, seeded from
      * entropy: no weaker fallback. */
     if (getentropy(&ctx->bo_rng, sizeof(ctx->bo_rng)) != 0) {
@@ -59,6 +58,17 @@ int ue_context_init_from_config(struct ue_context *ctx,
     /* The IMS session: DNN "ims", IPv4, the configured slice. */
     ue_sm_init_kind(&ctx->sm_ims, UE_SESS_IMS, "ims");
     ctx->sm_ims.s_nssai_sst = cfg->network.slice_sst;
+    /* The profiles start as the contexts do: the host's wants its session
+     * (autonomous data), the IMS one is asked for by IMS. */
+    snprintf(ctx->prof[0].dnn, sizeof(ctx->prof[0].dnn), "%s", ctx->sm.active_dnn);
+    snprintf(ctx->prof[0].pdu_type, sizeof(ctx->prof[0].pdu_type), "%s",
+             ctx->sm.pdu_type);
+    ctx->prof[0].sst = ctx->sm.s_nssai_sst;
+    ctx->prof[0].desired_active = true;
+    snprintf(ctx->prof[1].dnn, sizeof(ctx->prof[1].dnn), "%s", ctx->sm_ims.active_dnn);
+    snprintf(ctx->prof[1].pdu_type, sizeof(ctx->prof[1].pdu_type), "%s",
+             ctx->sm_ims.pdu_type);
+    ctx->prof[1].sst = ctx->sm_ims.s_nssai_sst;
 
     /* Initialize user plane and RAN transport (target modules) */
     ue_up_init(&ctx->up);
@@ -188,6 +198,9 @@ void ue_context_refresh_snapshot(struct ue_context *ctx)
     if (ctx->sm.state == UE_SM_ACTIVE)
         s->ip = ctx->sm.ip;
 
+    s->host_desired = ctx->prof[0].desired_active;
+    s->ims_desired = ctx->prof[1].desired_active;
+    s->host_intent_seq = ctx->prof[0].intent_seq;
     s->host_session_gen = ctx->host_session_gen;
     s->ims_session_gen = ctx->ims_session_gen;
     s->ims_pcscf_gen = ctx->ims_pcscf_gen;

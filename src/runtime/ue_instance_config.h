@@ -95,6 +95,15 @@ struct ue_ims_config {
     char impu[180];
 };
 
+/* The host's data session. */
+struct ue_data_config {
+    /* A session the network or the UE released against the host's wish is
+     * established again by the UE (the host's own Deactivate is never
+     * undone). Off: the UE keeps the wish but leaves the new request to the
+     * host. */
+    bool auto_reconnect;
+};
+
 struct ue_sms_config {
     bool enabled;     /* SMS goes over IMS only: [sms] transport=ims */
     /* Service-centre address ("+33612000000") used when the host submits a
@@ -172,6 +181,7 @@ struct ue_instance_config {
     struct ue_device_identity device;
     struct ue_sim_profile sim;
     struct ue_network_profile network;
+    struct ue_data_config data;
     struct ue_ran_config ran;
     struct ue_ims_config ims;
     struct ue_sms_config sms;

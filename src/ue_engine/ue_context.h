@@ -29,6 +29,28 @@ enum ue_rrc_state {
     UE_RRC_CONNECTED,         /* RRC connection established */
 };
 
+/*
+ * One PDU session the UE keeps a profile of. `desired_active` is written
+ * only by a command of the host (ue_engine_set_desired; +CGATT=0), never by
+ * the network, by a back-off or by the recovery: a session released by the
+ * network keeps it, one the host deactivated clears it, and only what
+ * desired_active holds is ever established again by the UE. intent_seq counts
+ * the host's commands; attempt_seq is the intent_seq an establishment
+ * attempt started under, so that the result of an attempt the host has since
+ * overruled is told apart and never writes desired_active.
+ */
+struct ue_session_profile {
+    char dnn[64];
+    uint8_t sst;
+    char pdu_type[16];
+    bool desired_active;
+    uint32_t intent_seq;
+    uint32_t attempt_seq;
+    /* The UE's own back-off after a reject the network gave no timer for
+     * (the host's and the IMS one's never delay each other). */
+    struct ue_bo_impl impl;
+};
+
 struct ue_context {
     uint32_t ue_id;
     bool running;
@@ -57,13 +79,9 @@ struct ue_context {
      * the network, and the UE's own). Only its generation is in the engine's
      * progress mark. */
     struct ue_sm_backoffs backoffs;
-    /* The UE's own back-off after a reject the network gave no timer for,
-     * one state per 5GSM context (the host's and the IMS one's never delay
-     * each other), and the instance's draw for its jitter (seeded from
-     * entropy at init; no state shared between instances). Kept here, with
-     * the table, until the session profile has a structure of its own. */
-    struct ue_bo_impl bo_impl_host;
-    struct ue_bo_impl bo_impl_ims;
+    /* The instance's draw for the jitter of the UE's own back-off (seeded
+     * from entropy at init; no state shared between instances). The back-off
+     * itself is per session profile (prof[].impl). */
     uint64_t bo_rng;
     uint8_t bo_plmn[3];      /* the serving PLMN the implementation back-off
                               * was last judged under, 0 when none */
@@ -118,13 +136,21 @@ struct ue_context {
     /* The forbidden serving PLMN was reported (once, on the edge). */
     bool forbidden_plmn_noted;
     /*
-     * Host intent for the data PDU session. SM's connect/disconnect flags are
-     * one-shot (cleared when MM is not registered or once a procedure ends),
-     * so auto-connect after registration is gated on this durable flag: a host
-     * DISCONNECT stays disconnected, a CONNECT issued before registration is
-     * honoured once registered. True at boot (autonomous data session).
+     * The session profiles: [0] the host's data session, [1] the internal
+     * IMS one (same index as the 5GSM contexts, UE_SESS_INTERNET /
+     * UE_SESS_IMS). A profile is what the UE keeps across the loss of its
+     * session (DNN, S-NSSAI, PDU session type), what was wished for it and
+     * the UE's own back-off. SM's connect/disconnect flags are one-shot
+     * (cleared when MM is not registered or once a procedure ends), so
+     * nothing is established again from them: the wish is desired_active
+     * of the profile. True at boot for the host (an autonomous data
+     * session), false for the IMS one until IMS asks for it.
      */
-    bool data_wanted;
+    struct ue_session_profile prof[2];
+    /* Data switched off by the operator (the ctl command), not by the host:
+     * the host's session is released and none is established until it is
+     * switched on again; the registration stays. */
+    bool admin_data_off;
 
     /* User plane data path (target: real IP traffic) */
     struct ue_up_ctx up;

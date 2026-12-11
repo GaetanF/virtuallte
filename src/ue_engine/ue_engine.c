@@ -420,6 +420,8 @@ static void engine_delete_current_ngksi(struct ue_context *ctx);
  */
 static bool engine_est_blocked(const struct ue_context *ctx,
                                const struct ue_sm_ctx *sm, uint64_t now_ms);
+static bool engine_auto_wanted(const struct ue_context *ctx,
+                               enum ue_session_kind k, uint64_t now_ms);
 
 static bool engine_signalling_pending(const struct ue_context *ctx)
 {
@@ -436,8 +438,8 @@ static bool engine_signalling_pending(const struct ue_context *ctx)
         return true;
     /* Data wanted, with no session established yet: a request a back-off
      * holds asks for nothing. */
-    if (ctx->data_wanted && ctx->sm.state != UE_SM_ACTIVE &&
-        !engine_est_blocked(ctx, &ctx->sm, ctx->last_tick_ms))
+    if (ctx->sm.state != UE_SM_ACTIVE &&
+        engine_auto_wanted(ctx, UE_SESS_INTERNET, ctx->last_tick_ms))
         return true;
     /* The IMS PDU session wanted, its answer not in yet. */
     if (ctx->sm_ims.state == UE_SM_ESTABLISHING)
@@ -1209,15 +1211,22 @@ static enum ue_sm_pdu_reject_cause engine_reject_cause(uint32_t sm_cause)
  * PLMN and the PDU session type (§6.2.7, §6.2.8: "the DNN provided by the
  * UE during the PDU session establishment").
  */
-static void engine_bo_key(const struct ue_context *ctx,
-                          const struct ue_sm_ctx *sm, struct ue_bo_key *k)
+static void engine_bo_key_of(const struct ue_context *ctx, const char *dnn,
+                             uint8_t sst, const char *pdu_type,
+                             struct ue_bo_key *k)
 {
     memset(k, 0, sizeof(*k));
     (void)engine_serving_plmn_bytes(ctx, k->plmn);
-    memcpy(k->dnn, sm->active_dnn, sizeof(k->dnn) - 1);
-    k->sst = sm->s_nssai_sst;
+    memcpy(k->dnn, dnn, sizeof(k->dnn) - 1);
+    k->sst = sst;
     /* The type the request carries, as it is encoded there. */
-    k->pdu_type = ue_network_pdu_type_from_string(sm->pdu_type);
+    k->pdu_type = ue_network_pdu_type_from_string(pdu_type);
+}
+
+static void engine_bo_key(const struct ue_context *ctx,
+                          const struct ue_sm_ctx *sm, struct ue_bo_key *k)
+{
+    engine_bo_key_of(ctx, sm->active_dnn, sm->s_nssai_sst, sm->pdu_type, k);
 }
 
 /*
@@ -1246,8 +1255,8 @@ static void engine_bo_plmn_changed(struct ue_context *ctx)
         return;
     if ((ctx->bo_plmn[0] | ctx->bo_plmn[1] | ctx->bo_plmn[2]) &&
         memcmp(ctx->bo_plmn, plmn, sizeof(plmn)) != 0) {
-        ue_bo_on_retry_event(NULL, &ctx->bo_impl_host, UE_RETRY_PLMN_CHANGED);
-        ue_bo_on_retry_event(NULL, &ctx->bo_impl_ims, UE_RETRY_PLMN_CHANGED);
+        ue_bo_on_retry_event(NULL, &ctx->prof[0].impl, UE_RETRY_PLMN_CHANGED);
+        ue_bo_on_retry_event(NULL, &ctx->prof[1].impl, UE_RETRY_PLMN_CHANGED);
         /* A new PLMN also ends what a #50..#61 or #68 reject blocked. */
         ue_bo_on_plmn_changed(&ctx->backoffs, plmn);
     }
@@ -1258,7 +1267,7 @@ static void engine_bo_plmn_changed(struct ue_context *ctx)
 static struct ue_bo_impl *engine_bo_impl(struct ue_context *ctx,
                                          const struct ue_sm_ctx *sm)
 {
-    return sm == &ctx->sm_ims ? &ctx->bo_impl_ims : &ctx->bo_impl_host;
+    return sm == &ctx->sm_ims ? &ctx->prof[1].impl : &ctx->prof[0].impl;
 }
 
 /* Whether a back-off timer of the network blocks an establishment (T3396,
@@ -1294,10 +1303,104 @@ static bool engine_mod_blocked(const struct ue_context *ctx,
 static bool engine_est_blocked(const struct ue_context *ctx,
                                const struct ue_sm_ctx *sm, uint64_t now_ms)
 {
-    const struct ue_bo_impl *s = sm == &ctx->sm_ims ? &ctx->bo_impl_ims
-                                                    : &ctx->bo_impl_host;
+    const struct ue_bo_impl *s = sm == &ctx->sm_ims ? &ctx->prof[1].impl
+                                                    : &ctx->prof[0].impl;
 
     return engine_nw_blocked(ctx, sm, now_ms) || ue_bo_impl_blocks(s, now_ms);
+}
+
+/* The 5GSM context and the profile of a session kind. */
+static struct ue_sm_ctx *engine_sm_of(struct ue_context *ctx,
+                                      enum ue_session_kind k)
+{
+    return k == UE_SESS_IMS ? &ctx->sm_ims : &ctx->sm;
+}
+
+static struct ue_session_profile *engine_prof(struct ue_context *ctx,
+                                              enum ue_session_kind k)
+{
+    return &ctx->prof[k == UE_SESS_IMS ? 1 : 0];
+}
+
+/*
+ * What the UE would send automatically for this session, whatever the state
+ * of 5GMM: the wish and the leave to reconnect (1), the radio, the data and
+ * the attach the host wants (2), and no back-off of the network or of the
+ * UE on the profile as it is now (4), the network's first: a profile changed
+ * since the session ended is judged by what the next request would carry.
+ * Not a decision to send: engine_may_auto_establish adds the 5GMM and 5GSM
+ * conditions of the moment. It is also what the Follow-on request indicator of
+ * a Registration Request reads (the session will be asked for once
+ * registered).
+ */
+static bool engine_auto_wanted(const struct ue_context *ctx,
+                               enum ue_session_kind k, uint64_t now_ms)
+{
+    const struct ue_session_profile *p = &ctx->prof[k == UE_SESS_IMS ? 1 : 0];
+    struct ue_bo_key key;
+
+    /* 1 */
+    if (!p->desired_active || !ctx->cfg.data.auto_reconnect)
+        return false;
+    /* 2: the operator's data switch is the host session's alone. */
+    if (!ctx->radio_on || !ctx->mm.host_attach_wanted ||
+        (k == UE_SESS_INTERNET && ctx->admin_data_off))
+        return false;
+    /* 4 */
+    engine_bo_key_of(ctx, p->dnn, p->sst, p->pdu_type, &key);
+    return !ue_bo_blocks(&ctx->backoffs, &key, now_ms, NULL) &&
+           !ue_bo_impl_blocks(&p->impl, now_ms);
+}
+
+/*
+ * Whether the UE may establish this session by itself now: the five
+ * conditions all hold. 1 the session is wanted and auto_reconnect is on;
+ * 2 the radio is on, the host's data is not switched off and the host wants
+ * the UE attached; 3 5GMM is REGISTERED.NORMAL-SERVICE; 4 no back-off
+ * applies to the profile (the network's table first, then the UE's own);
+ * 5 no 5GSM procedure runs for the session. Read at each event and deadline
+ * the engine is woken for, never polled: the deadlines that lift a block are
+ * in ue_engine_next_deadline.
+ */
+static bool engine_may_auto_establish(const struct ue_context *ctx,
+                                      enum ue_session_kind k, uint64_t now_ms)
+{
+    const struct ue_sm_ctx *sm = k == UE_SESS_IMS ? &ctx->sm_ims : &ctx->sm;
+
+    if (!engine_auto_wanted(ctx, k, now_ms))
+        return false;
+    if (ctx->mm.state != UE_MM_REGISTERED_HOME ||
+        ctx->mm.substate != UE_MM_SUB_NORMAL_SERVICE)
+        return false;
+    return sm->state == UE_SM_INACTIVE && sm->procedure == UE_SM_PROC_IDLE &&
+           !sm->request_unsent && !sm->disconnect_requested;
+}
+
+/*
+ * An establishment of the session starts on the next tick, with the profile
+ * as it is: the 5GSM context takes its DNN, type and S-NSSAI from it, and
+ * the attempt is marked with the host's last command (attempt_seq). The
+ * wish of the host (desired_active) is read, never written. A request by the
+ * host is made the same way (ue_sm_request_connect is what also resets what
+ * the last attempt left); an automatic one leaves that as it is.
+ */
+static void engine_request_establish(struct ue_context *ctx,
+                                     enum ue_session_kind k, bool automatic)
+{
+    struct ue_session_profile *p = engine_prof(ctx, k);
+    struct ue_sm_ctx *sm = engine_sm_of(ctx, k);
+
+    ue_sm_set_profile(sm, p->dnn, p->pdu_type);
+    sm->s_nssai_sst = p->sst;
+    p->attempt_seq = p->intent_seq;
+    if (automatic) {
+        sm->connect_requested = true;
+        LOG_DBG(SM, "%s session wanted: establishment started by the UE, "
+                "intent %u", k == UE_SESS_IMS ? "IMS" : "host",
+                (unsigned)p->intent_seq);
+    } else {
+        ue_sm_request_connect(sm, NULL);
+    }
 }
 
 /*
@@ -2829,8 +2932,8 @@ static void engine_tick_ims_sm(struct ue_context *ctx, uint64_t now_ms,
 
 /*
  * The PDU sessions are released locally, with no 5GSM signalling
- * (§5.5.2.3.2): both sessions end. The host's wish for data (data_wanted)
- * stays, so its session is established again once the UE is registered;
+ * (§5.5.2.3.2): both sessions end. The host's wish for data (its profile's
+ * desired_active) stays, so its session is established again once the UE is registered;
  * the IMS session is asked for again by IMS.
  */
 static void engine_release_pdu_sessions_local(struct ue_context *ctx)
@@ -2871,9 +2974,9 @@ static void engine_forget_network_context(struct ue_context *ctx,
     /* The network's back-off timers run on while the radio is off (24501.txt:
      * 12309, 13145: kept running while the UE remains switched on); what the
      * UE kept for itself goes with the context. */
-    ue_bo_on_retry_event(&ctx->backoffs, &ctx->bo_impl_host,
+    ue_bo_on_retry_event(&ctx->backoffs, &ctx->prof[0].impl,
                          UE_RETRY_RADIO_CYCLE);
-    ue_bo_on_retry_event(NULL, &ctx->bo_impl_ims, UE_RETRY_RADIO_CYCLE);
+    ue_bo_on_retry_event(NULL, &ctx->prof[1].impl, UE_RETRY_RADIO_CYCLE);
 
     engine_drop_session(ctx, UE_SESS_INTERNET, why, 0);
     engine_drop_session(ctx, UE_SESS_IMS, why, 0);
@@ -3664,7 +3767,7 @@ static void engine_process_nas_event(struct ue_context *ctx,
             /* An Accept that ends in a release for its QoS did not set a
              * session up that stays: the back-off it drew is kept. */
             if (!engine_qos_on_accept(ctx, &ctx->sm_ims, event, now_ms))
-                ue_bo_impl_reset(&ctx->bo_impl_ims);
+                ue_bo_impl_reset(&ctx->prof[1].impl);
             LOG_INF(SM, "IMS PDU Session active psi=%u", event->psi);
             break;
         }
@@ -3683,8 +3786,19 @@ static void engine_process_nas_event(struct ue_context *ctx,
         ue_sm_on_pdu_session_established(&ctx->sm);
         memset(&ctx->last_release[0], 0, sizeof(ctx->last_release[0]));
 
+        /* The host deactivated the session while it was asked for: it is
+         * established at NAS level (the network accepted it) and released at
+         * once by the next tick, with no user plane bound meanwhile. The
+         * Accept answers an attempt the host has overruled since
+         * (attempt_seq != intent_seq): it never writes the wish. */
+        if (ctx->prof[0].attempt_seq != ctx->prof[0].intent_seq)
+            LOG_DBG(SM, "Accept of an attempt of intent %u, now %u: the wish "
+                    "(%s) is the host's",
+                    (unsigned)ctx->prof[0].attempt_seq,
+                    (unsigned)ctx->prof[0].intent_seq,
+                    ctx->prof[0].desired_active ? "active" : "inactive");
         /* Bind user plane data path */
-        if (ctx->sm.state == UE_SM_ACTIVE) {
+        if (ctx->sm.state == UE_SM_ACTIVE && !ctx->sm.disconnect_requested) {
             ue_up_bind_session(&ctx->up,
                                event->psi,
                                ctx->sm.active_dnn,
@@ -3694,7 +3808,7 @@ static void engine_process_nas_event(struct ue_context *ctx,
         memset(&ctx->last_mod[UE_QOS_CTX_HOST], 0,
                sizeof(ctx->last_mod[UE_QOS_CTX_HOST]));
         if (!engine_qos_on_accept(ctx, &ctx->sm, event, now_ms))
-            ue_bo_impl_reset(&ctx->bo_impl_host);
+            ue_bo_impl_reset(&ctx->prof[0].impl);
         break;
 
     case UE_NAS_EVENT_PDU_SESSION_EST_REJECT: {
@@ -3886,8 +4000,9 @@ static void engine_process_nas_event(struct ue_context *ctx,
         /* #39 "reactivation requested" (§6.3.3.3): the host's session is
          * established again after the Complete, if the host still wants
          * data. */
-        } else if (event->sm_cause == 39 && ctx->data_wanted) {
-            ctx->sm.connect_requested = true;
+        } else if (event->sm_cause == 39 &&
+                   engine_may_auto_establish(ctx, UE_SESS_INTERNET, now_ms)) {
+            engine_request_establish(ctx, UE_SESS_INTERNET, true);
         }
         break;
     }
@@ -5996,15 +6111,23 @@ static int engine_real_tick(struct ue_context *ctx, uint64_t now_ms)
         }
     }
 
-    /* 4. If MM registered and no SM session, auto-connect while the host
-     *    wants data (ue_engine_request_disconnect clears the intent). */
-    if (ctx->data_wanted &&
-        ctx->mm.state == UE_MM_REGISTERED_HOME &&
-        ctx->sm.state == UE_SM_INACTIVE &&
-        !ctx->sm.connect_requested &&
-        !ctx->sm.disconnect_requested &&
-        !ue_bo_impl_blocks(&ctx->bo_impl_host, now_ms)) {
-        ctx->sm.connect_requested = true;
+    /*
+     * 4. The host's session. Wanted and nothing holds it (the five
+     *    conditions of engine_may_auto_establish): established again. Not
+     *    wanted yet established, with no procedure running (a release the
+     *    network's STATUS aborted, a session the host deactivated whose
+     *    release never started): released by a new UE-requested release.
+     */
+    if (engine_may_auto_establish(ctx, UE_SESS_INTERNET, now_ms)) {
+        if (!ctx->sm.connect_requested)
+            engine_request_establish(ctx, UE_SESS_INTERNET, true);
+    } else if (!ctx->prof[0].desired_active &&
+               ctx->mm.state == UE_MM_REGISTERED_HOME &&
+               ctx->sm.state == UE_SM_ACTIVE &&
+               ctx->sm.procedure == UE_SM_PROC_IDLE &&
+               !ctx->sm.disconnect_requested) {
+        LOG_INF(SM, "host session not wanted but established: released");
+        ue_sm_request_disconnect(&ctx->sm);
     }
 
     /* 5. If MM searching and RAN transport found a cell */
@@ -6299,7 +6422,7 @@ int ue_engine_inject_ims_ip(struct ue_engine *engine,
 
 /*
  * The IMS PDU session is wanted: its 5GSM context is asked to connect, as
- * the host's is (ue_engine_request_connect). Nothing leaves here: the tick
+ * the host's is (ue_engine_set_desired). Nothing leaves here: the tick
  * starts the procedure under the same conditions as the host's (a NAS
  * security context, the N1 connection, no T3540 after an Accept
  * (§5.3.1.3 b)), and from 5GMM-IDLE the service request is what brings the
@@ -6316,6 +6439,8 @@ int ue_engine_request_ims_pdu(struct ue_engine *engine)
     ctx = &engine->ctx;
     if (!ctx->radio_on || ctx->mm.state != UE_MM_REGISTERED_HOME)
         return -1;
+    /* The IMS profile's wish is IMS's own (never a host command's). */
+    ctx->prof[1].desired_active = true;
     if (ctx->sm_ims.state != UE_SM_INACTIVE || ctx->sm_ims.connect_requested)
         return 0;
     ue_sm_request_connect(&ctx->sm_ims, "ims");
@@ -6421,8 +6546,8 @@ uint64_t ue_engine_next_deadline(const struct ue_engine *engine)
     /* The UE's own back-off ends once, at the deadline fixed at the
      * reject; one that waits for an event has none. */
     {
-        const struct ue_bo_impl *s[2] = { &ctx->bo_impl_host,
-                                          &ctx->bo_impl_ims };
+        const struct ue_bo_impl *s[2] = { &ctx->prof[0].impl,
+                                          &ctx->prof[1].impl };
 
         for (int i = 0; i < 2; i++)
             if (!s[i]->blocked_until_event && s[i]->until_ms > ctx->last_tick_ms)
@@ -6450,7 +6575,8 @@ void ue_engine_progress_mark(const struct ue_engine *engine,
     out->ran_state = (int)ctx->ran.state;
     out->up_state = (int)ue_up_get_state(&ctx->up);
     out->radio_on = ctx->radio_on;
-    out->data_wanted = ctx->data_wanted;
+    out->host_desired = ctx->prof[0].desired_active;
+    out->admin_data_off = ctx->admin_data_off;
     out->waiting_core_response = ctx->waiting_core_response;
     memcpy(&out->sm_ims, &ctx->sm_ims, sizeof(out->sm_ims));
     out->has_session = ctx->up.has_session;
@@ -6659,59 +6785,145 @@ int ue_engine_request_mobility_update(struct ue_engine *engine)
     return 0;
 }
 
-int ue_engine_request_connect(struct ue_engine *engine, const char *dnn)
+/* A session profile changed (DNN, S-NSSAI, PDU session type): the UE's own
+ * back-off of that session concerned the other one and is lifted. The
+ * network's entries are keyed by the profile and stay. */
+static void engine_profile_changed(struct ue_context *ctx,
+                                   enum ue_session_kind k)
 {
-    enum ue_sm_state before;
-    enum ue_sm_procedure proc_before;
-    enum ue_sm_proc_step step_before;
+    ue_bo_on_retry_event(&ctx->backoffs, &engine_prof(ctx, k)->impl,
+                         UE_RETRY_PROFILE_CHANGED);
+    LOG_INF(SM, "%s session profile changed: the UE's own back-off is lifted",
+            k == UE_SESS_IMS ? "IMS" : "host");
+}
+
+int ue_engine_set_session_profile(struct ue_engine *engine,
+                                  enum ue_session_kind kind, const char *dnn,
+                                  uint8_t sst, const char *pdu_type)
+{
+    struct ue_session_profile *p;
+    bool changed = false;
 
     if (!engine)
         return -1;
+    p = engine_prof(&engine->ctx, kind);
+    if (dnn && dnn[0] && strcmp(dnn, p->dnn) != 0) {
+        snprintf(p->dnn, sizeof(p->dnn), "%s", dnn);
+        changed = true;
+    }
+    if (sst && sst != p->sst) {
+        p->sst = sst;
+        changed = true;
+    }
+    if (pdu_type && pdu_type[0] && strcmp(pdu_type, p->pdu_type) != 0) {
+        snprintf(p->pdu_type, sizeof(p->pdu_type), "%s", pdu_type);
+        changed = true;
+    }
+    if (!changed)
+        return 0;
+    engine_profile_changed(&engine->ctx, kind);
+    /* A session in place keeps what it was made with; with none, the
+     * context carries the new profile at once. */
+    if (engine_sm_of(&engine->ctx, kind)->state == UE_SM_INACTIVE) {
+        struct ue_sm_ctx *sm = engine_sm_of(&engine->ctx, kind);
 
-    /* One data session: never relabel a live/pending one with another DNN. */
-    if (dnn && dnn[0] && engine->ctx.sm.state != UE_SM_INACTIVE &&
-        strcasecmp(dnn, engine->ctx.sm.active_dnn) != 0)
-        return -EBUSY;
-
-    engine->ctx.data_wanted = true;
-    /* A host action lifts the UE's own back-off of the host's session, never
-     * a network one. */
-    ue_bo_on_retry_event(&engine->ctx.backoffs, &engine->ctx.bo_impl_host,
-                         UE_RETRY_HOST_ACTION);
-    before = engine->ctx.sm.state;
-    proc_before = engine->ctx.sm.procedure;
-    step_before = engine->ctx.sm.proc_step;
-    ue_sm_request_connect(&engine->ctx.sm, dnn);
-    if (before != engine->ctx.sm.state ||
-        proc_before != engine->ctx.sm.procedure ||
-        step_before != engine->ctx.sm.proc_step)
-        engine->ctx.changed_flags |= UE_ENGINE_CHANGED_SM;
+        ue_sm_set_profile(sm, p->dnn, p->pdu_type);
+        sm->s_nssai_sst = p->sst;
+    }
     engine->ctx.changed_flags |= UE_ENGINE_CHANGED_DNN;
     ue_context_refresh_snapshot(&engine->ctx);
     return 0;
 }
 
-int ue_engine_request_disconnect(struct ue_engine *engine)
+uint32_t ue_engine_set_desired(struct ue_engine *engine,
+                               enum ue_session_kind kind, bool active,
+                               const char *dnn)
 {
+    struct ue_context *ctx;
+    struct ue_session_profile *p;
+    struct ue_sm_ctx *sm;
     enum ue_sm_state before;
     enum ue_sm_procedure proc_before;
     enum ue_sm_proc_step step_before;
 
     if (!engine)
-        return -1;
+        return 0;
+    ctx = &engine->ctx;
+    p = engine_prof(ctx, kind);
+    sm = engine_sm_of(ctx, kind);
 
-    engine->ctx.data_wanted = false;
-    ue_bo_on_retry_event(&engine->ctx.backoffs, &engine->ctx.bo_impl_host,
-                         UE_RETRY_HOST_ACTION);
-    before = engine->ctx.sm.state;
-    proc_before = engine->ctx.sm.procedure;
-    step_before = engine->ctx.sm.proc_step;
-    ue_sm_request_disconnect(&engine->ctx.sm);
-    if (before != engine->ctx.sm.state ||
-        proc_before != engine->ctx.sm.procedure ||
-        step_before != engine->ctx.sm.proc_step)
-        engine->ctx.changed_flags |= UE_ENGINE_CHANGED_SM;
-    ue_context_refresh_snapshot(&engine->ctx);
+    /* One data session: never relabel a live/pending one with another DNN. */
+    if (active && dnn && dnn[0] && sm->state != UE_SM_INACTIVE &&
+        strcasecmp(dnn, sm->active_dnn) != 0)
+        return 0;
+
+    /* The command is the only writer of the wish. */
+    p->desired_active = active;
+    p->intent_seq++;
+    LOG_INF(SM, "%s session %s by the host (intent %u)",
+            kind == UE_SESS_IMS ? "IMS" : "host",
+            active ? "activation wanted" : "deactivation wanted",
+            (unsigned)p->intent_seq);
+    if (active)
+        (void)ue_engine_set_session_profile(engine, kind, dnn, 0, NULL);
+    /* A host action lifts the UE's own back-off of the session, never a
+     * network one. */
+    ue_bo_on_retry_event(&ctx->backoffs, &p->impl, UE_RETRY_HOST_ACTION);
+
+    before = sm->state;
+    proc_before = sm->procedure;
+    step_before = sm->proc_step;
+    if (!active) {
+        /* Whatever it is now (a request waiting, being answered, up, or
+         * being released): the request is dropped and an established
+         * session is released; one being answered is released on its
+         * Accept. */
+        ue_sm_request_disconnect(sm);
+    } else if (kind == UE_SESS_INTERNET && ctx->admin_data_off) {
+        /* The operator's switch holds the host's data off: the wish is
+         * kept and nothing is requested. */
+        LOG_INF(SM, "host data is switched off by the operator: "
+                "activation kept, not requested");
+    } else if (sm->state == UE_SM_INACTIVE) {
+        engine_request_establish(ctx, kind, false);
+    } else if (sm->state == UE_SM_RELEASING) {
+        /* The release goes on; the request follows it. */
+        p->attempt_seq = p->intent_seq;
+        ue_sm_request_connect(sm, NULL);
+    } else {
+        /* ACTIVE PENDING or ACTIVE: a deactivation that has not acted yet is
+         * withdrawn. */
+        p->attempt_seq = p->intent_seq;
+        sm->disconnect_requested = false;
+    }
+    if (before != sm->state || proc_before != sm->procedure ||
+        step_before != sm->proc_step)
+        ctx->changed_flags |= UE_ENGINE_CHANGED_SM;
+    ctx->changed_flags |= UE_ENGINE_CHANGED_DNN;
+    ue_context_refresh_snapshot(ctx);
+    return p->intent_seq;
+}
+
+int ue_engine_set_admin_data(struct ue_engine *engine, bool enabled)
+{
+    struct ue_context *ctx;
+
+    if (!engine)
+        return -1;
+    ctx = &engine->ctx;
+    if (ctx->admin_data_off == !enabled)
+        return 0;
+    ctx->admin_data_off = !enabled;
+    LOG_INF(SM, "host data switched %s by the operator", enabled ? "on" : "off");
+    if (!enabled) {
+        /* The session is released and its request given up; the wish for it
+         * (desired_active) and the registration are not touched. */
+        ue_sm_request_disconnect(&ctx->sm);
+        ue_bo_on_retry_event(&ctx->backoffs, &ctx->prof[0].impl,
+                             UE_RETRY_HOST_ACTION);
+    }
+    ctx->changed_flags |= UE_ENGINE_CHANGED_SM;
+    ue_context_refresh_snapshot(ctx);
     return 0;
 }
 
@@ -6750,7 +6962,9 @@ int ue_engine_request_deregistration(struct ue_engine *e)
     if (!e)
         return -1;
     ctx = &e->ctx;
-    ctx->data_wanted = false;
+    /* The host's own command: the wish for the session goes with it. */
+    ctx->prof[0].desired_active = false;
+    ctx->prof[0].intent_seq++;
     engine_drop_session(ctx, UE_SESS_INTERNET, UE_DROP_UE_RELEASE, 0);
     if (ctx->sm.state != UE_SM_INACTIVE)
         ue_sm_on_local_release(&ctx->sm);

@@ -85,6 +85,8 @@ static void sm_handle_establish_reject_by_procedure(struct ue_sm_ctx *sm,
                                                     enum ue_sm_pdu_reject_cause reject_cause,
                                                     bool blocked)
 {
+    bool release_asked = sm->disconnect_requested;
+
     sm->last_reject_class = sm_reject_class_from_cause(reject_cause);
     sm->last_reject_cause_code = reject_cause;
 
@@ -102,7 +104,9 @@ static void sm_handle_establish_reject_by_procedure(struct ue_sm_ctx *sm,
      * procedure/session context. For this scope, EXISTING request semantic
      * failures are terminal while resource pressure remains retryable.
      */
-    if (reject_cause == UE_SM_PDU_REJECT_SEMANTIC_ERROR) {
+    if (reject_cause == UE_SM_PDU_REJECT_SEMANTIC_ERROR || release_asked) {
+        /* The host deactivated the session while it was asked for: nothing is
+         * asked again after the reject. */
         sm->connect_requested = false;
         sm->retry_count = 0;
         return;
@@ -537,6 +541,11 @@ unsigned ue_sm_tick(struct ue_sm_ctx *sm, uint64_t now_ms, bool mm_registered,
                 return UE_SM_RES_DROPPED | UE_SM_RES_LOCAL_RELEASE;
         } else if (sm->state == UE_SM_RELEASING) {
             sm->disconnect_requested = false;
+        } else if (sm->state == UE_SM_ESTABLISHING && !sm->request_unsent) {
+            /* The request is at the network, which may accept it: the
+             * procedure goes on (T3580 and its end, a Reject) and the
+             * release is asked for at once when the Accept comes (the flag
+             * stays). */
         } else {
             sm_enter_inactive(sm, UE_SM_CAUSE_DISCONNECT_REQUESTED, false, true);
         }
@@ -652,7 +661,8 @@ unsigned ue_sm_tick(struct ue_sm_ctx *sm, uint64_t now_ms, bool mm_registered,
                 sm->next_step_deadline_ms = now_ms + UE_SM_T3582_MS;
         } else if (now_ms >= sm->next_step_deadline_ms) {
             if (sm->rel_retx_count >= UE_SM_T3582_MAX_RETX) {
-                sm_enter_inactive(sm, UE_SM_CAUSE_RELEASE_COMPLETE, true, true);
+                sm_enter_inactive(sm, UE_SM_CAUSE_RELEASE_COMPLETE,
+                                  !sm->connect_requested, true);
                 sm->rel_retx_count = 0;
                 return UE_SM_RES_DROPPED | UE_SM_RES_LOCAL_RELEASE |
                        UE_SM_RES_REQUEST_UPDATE_M;
@@ -709,7 +719,10 @@ void ue_sm_on_pdu_session_released(struct ue_sm_ctx *sm)
      * REQUEST) and the network-initiated case (session was ACTIVE).
      */
     if (sm->state == UE_SM_RELEASING || sm->state == UE_SM_ACTIVE) {
-        sm_enter_inactive(sm, UE_SM_CAUSE_RELEASE_COMPLETE, true, true);
+        /* A connect asked for while the release ran follows it. */
+        sm_enter_inactive(sm, UE_SM_CAUSE_RELEASE_COMPLETE,
+                          !(sm->state == UE_SM_RELEASING &&
+                            sm->connect_requested), true);
         sm->last_reject_class = UE_REJECT_TEMPORARY;
         sm->last_reject_cause_code = UE_SM_PDU_REJECT_NONE;
         sm->retry_count = 0;
@@ -731,7 +744,8 @@ unsigned ue_sm_on_not_forwarded(struct ue_sm_ctx *sm, uint8_t mm_cause)
     if (!sm || sm->state != UE_SM_RELEASING ||
         sm->proc_step != UE_SM_STEP_WAIT_RELEASE_COMPLETE)
         return UE_SM_RES_NONE;
-    sm_enter_inactive(sm, UE_SM_CAUSE_RELEASE_COMPLETE, true, true);
+    sm_enter_inactive(sm, UE_SM_CAUSE_RELEASE_COMPLETE,
+                      !sm->connect_requested, true);
     sm->rel_retx_count = 0;
     sm->retry_count = 0;
     /* §6.4.3.5 d (routing failure): local release, then the registration

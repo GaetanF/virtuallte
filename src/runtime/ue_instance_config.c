@@ -669,6 +669,16 @@ static int load_file(struct ue_instance_config *cfg, const char *path,
                 set_err(err, err_cap, "[ims] %s: unknown key", key);
                 goto fail;
             }
+        } else if (!strcasecmp(section, "data")) {
+            if (!strcasecmp(key, "auto_reconnect")) {
+                bool b;
+                if (parse_bool(value, &b) < 0)
+                    goto bad_bool;
+                cfg->data.auto_reconnect = b;
+            } else {
+                set_err(err, err_cap, "[data] %s: unknown key", key);
+                goto fail;
+            }
         } else if (!strcasecmp(section, "sms")) {
             if (!strcasecmp(key, "enabled")) {
                 bool b;
@@ -849,6 +859,9 @@ int ue_instance_config_set_defaults(struct ue_instance_config *cfg)
 
     snprintf(cfg->ran.gnb_address, sizeof(cfg->ran.gnb_address), "%s", "127.0.0.1");
     cfg->ran.gnb_port = 4997;
+
+    /* A session lost against the host's wish is established again. */
+    cfg->data.auto_reconnect = true;
 
     /* SMS over IMS only: enable IMS + SMS. */
     cfg->ims.enabled = true;

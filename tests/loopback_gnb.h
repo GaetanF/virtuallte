@@ -1211,7 +1211,7 @@ static inline bool rig_register_accept(struct engine_rig *r, struct rig_sec *s,
         return false;
     /* No data session: the Registration Complete is then the only uplink
      * that answers the Accept. */
-    r->e.ctx.data_wanted = false;
+    r->e.ctx.prof[0].desired_active = false;
     before = r->ul_nas;
     rig_send_protected_dl(r, s, NAS_RIG_SHT_INT_CIPH, accept, accept_len);
     if (!rig_wait_ul(r, before, 3000)) {
