@@ -94,6 +94,17 @@ struct ue_qos_rule {
     uint8_t pf_idx[16];          /* indices into the model's pf[] pool */
 };
 
+/* Bits of ue_qos_flow.present and ue_qos_flow_op.present: the parameters the
+ * description carried (a parameter of value 0 is present; an absent one is
+ * not 0). */
+#define UE_QOS_FP_5QI      0x01u
+#define UE_QOS_FP_GFBR_UL  0x02u
+#define UE_QOS_FP_GFBR_DL  0x04u
+#define UE_QOS_FP_MFBR_UL  0x08u
+#define UE_QOS_FP_MFBR_DL  0x10u
+#define UE_QOS_FP_WINDOW   0x20u
+#define UE_QOS_FP_EBI      0x40u
+
 struct ue_qos_flow {             /* a QoS flow description (§6.2.5.1.1.4) */
     uint8_t qfi;                 /* QoS flow identifier, 6 bits */
     uint8_t five_qi;             /* 5QI: a characteristic of the flow, not a
@@ -104,6 +115,9 @@ struct ue_qos_flow {             /* a QoS flow description (§6.2.5.1.1.4) */
     uint8_t ebi;
     uint8_t raw[64];
     uint8_t raw_len;
+    uint32_t present;            /* UE_QOS_FP_*: the parameters the description
+                                  * carries, as a parameter of value 0 is not
+                                  * an absent one */
 };
 
 struct ue_qos_model {
@@ -113,6 +127,15 @@ struct ue_qos_model {
     uint8_t n_flows;
     struct ue_qos_pf pf[UE_QOS_PF_POOL];
     uint32_t pf_used;            /* bitmap of the pf[] entries in use */
+    /* What the QoS operations are judged against besides the QoS model
+     * (§6.3.2.4). Both are facts of the session, set once by the owner of the
+     * model; zero is the commonest case. The UE is NR only: it is never in
+     * NB-N1 mode and production never sets `nb_n1`; the field exists so that
+     * items a) 9 and a) 15, which the text defines for that mode only, are
+     * implemented and tested. */
+    bool unstructured;           /* the PDU session type is "Unstructured"; else
+                                  * IPv4, IPv6, IPv4v6 or Ethernet */
+    bool nb_n1;                  /* the UE is in NB-N1 mode */
 };
 
 /* Rule operation code (bits 8 to 6 of octet 7, 24501.txt:40100-40106);
@@ -194,16 +217,6 @@ enum ue_qos_flow_opc {
     QF_MODIFY = 3,               /* modify existing QoS flow description */
 };
 
-/* Bits of ue_qos_flow_op.present: the parameters the description carried
- * (a parameter of value 0 is present; an absent one is not 0). */
-#define UE_QOS_FP_5QI      0x01u
-#define UE_QOS_FP_GFBR_UL  0x02u
-#define UE_QOS_FP_GFBR_DL  0x04u
-#define UE_QOS_FP_MFBR_UL  0x08u
-#define UE_QOS_FP_MFBR_DL  0x10u
-#define UE_QOS_FP_WINDOW   0x20u
-#define UE_QOS_FP_EBI      0x40u
-
 /*
  * One QoS flow description, as it came. The E bit keeps its per-operation
  * meaning (create: parameters list included; delete: not included; modify:
@@ -245,30 +258,63 @@ int ue_qos_parse_flows(const uint8_t *ie, size_t len, struct ue_qos_flow_op *ops
 /*
  * Applying QoS operations (TS 24.501 §6.3.2.4: the UE processes the QoS
  * rules, then the QoS flow descriptions, sequentially, each operation on
- * the result of the one before).
+ * the result of the one before; every item below is of that clause).
  *
  * The operations act on a working copy and the caller commits the copy only
  * when it answers with a COMPLETE: ue_qos_apply() never writes the stored
- * model. A rejected set leaves *work equal to *cur, byte for byte.
+ * model. A set that is rejected leaves *work equal to *cur, byte for byte.
  *
- * What is decided here is what the operations cannot be applied without:
- * the room (§6.3.2.4, 24501.txt:12087-12090: 16 rules, 32 packet filters
- * shared by the rules of a session, 8 flow descriptions, all
- * implementation limits; cause #26) and the existence of what an
- * operation names (items a) 7, 8, 11, 12, 13, 14, handled as the text
- * handles them; the UE is never in NB-N1 mode, this being NR only, which
- * those items assume) and, for a filter whose identifier the rule already
- * has, its replacement (the text after item d) 1; the same identifier twice
- * in one operation is #45). Every other
- * semantic item of §6.3.2.4 (a, c, and what b) 3, 6, 8 need beyond the
- * stored model) is a check that goes in apply_rule_op() / apply_flow_op()
- * where marked; none is made here.
+ * The outcome is a value and nothing here sends or stores anything:
+ *
+ *   UE_QOS_OK          no error (or only what the text says not to diagnose:
+ *                      a) 5 with an old non-default rule apart, a) 7 with
+ *                      both rules non-default, a) 11, 12, 14, b) 3, d) 1
+ *                      outside the message): answer COMPLETE, commit *work.
+ *   UE_QOS_REJECT      answer a COMMAND REJECT with `cause`; *work == *cur.
+ *   UE_QOS_RELEASE_REQ initiate the release of the PDU session with
+ *                      `cause`. When `complete` is false the text has the UE
+ *                      release without completing the modification
+ *                      (a) 4, 5, 6, b) 8 on the default rule) and
+ *                      *work == *cur; when it is true the text has the UE
+ *                      complete first (b) 7 on the default rule) and *work
+ *                      is the result of the command.
+ *   UE_QOS_MODIFY_REQ  answer COMPLETE, commit *work, then send one
+ *                      modification request with `cause` that deletes the
+ *                      QoS rules of repair_qri[], the QoS flow descriptions
+ *                      of repair_qfi[] and all the packet filters of the
+ *                      rules of repair_pf_qri[] (§6.3.2.4, the text before
+ *                      NOTE 6: one request for all of them, and the choice of
+ *                      cause among #83 and #84 is the UE's; the cause of the
+ *                      first repair found is used).
+ *
+ * Where several errors are found the first in processing order decides
+ * between REJECT and RELEASE_REQ, and what needs the whole message (b) 7 and
+ * 8: the QoS flow descriptions that complete a rule) is judged after the
+ * last operation. A rejected or released outcome carries no repair list.
+ *
+ * What is decided here: the room (24501.txt:12087-12090: 16 rules, 32 packet
+ * filters shared by the rules of a session, 8 flow descriptions, all
+ * implementation limits; cause #26), items a) 1 to 18, b) 1 to 3 and 5 to 8
+ * and d) 1, 2, and c) for the two conflicts of components that no packet can
+ * satisfy (an address of each IP version in one filter, a port range whose
+ * lower limit is above its upper one); the text leaves c) to the
+ * implementation, so everything else passes. Where the text says "the UE is
+ * not in NB-N1 mode" (a) 5, 7, 8, 12, 13) only a) 5 reads `nb_n1`: the others
+ * are treated alike in both modes, the text defining nothing for NB-N1.
+ * a) 15 and 16 are judged against the QFI of the default QoS rule, and
+ * not at all while the model has none.
+ *
+ * Items b) 7 and 8 need to know whether a QoS flow is a GBR flow (TS 23.501
+ * table 5.7.4-1, which this module does not carry): see ue_qos_5qi_class.
+ * No QFI is ever read as a 5QI except through that function, where the text
+ * says "by using the QoS rule's QFI as the 5QI" (b) 7) and for a flow
+ * description with no 5QI (b) 8).
  */
 enum ue_qos_outcome {
     UE_QOS_OK = 0,
-    UE_QOS_REJECT,               /* reject the command with `cause` */
-    UE_QOS_RELEASE_REQ,          /* complete, then request the release */
-    UE_QOS_MODIFY_REQ,           /* complete, then request a modification */
+    UE_QOS_REJECT,
+    UE_QOS_RELEASE_REQ,
+    UE_QOS_MODIFY_REQ,
 };
 
 /* §6.3.2.4 items for ue_qos_result.item beside UE_QOS_ERR_B / _D / _CAPACITY */
@@ -277,24 +323,56 @@ enum ue_qos_outcome {
 
 struct ue_qos_result {
     enum ue_qos_outcome outcome;
-    uint8_t cause;               /* 5GSM cause: 26, 83, 84, 44, 45; 0 when OK */
+    uint8_t cause;               /* 5GSM cause: 26, 44, 45, 83, 84; 0 when OK */
     uint8_t item;                /* §6.3.2.4 item (UE_QOS_ERR_*), for logs/tests */
+    bool complete;               /* a COMPLETE goes first (see above) */
     uint8_t repair_qri[16];      /* rules a follow-up request must delete */
     uint8_t n_repair_qri;
     uint8_t repair_qfi[8];       /* flows a follow-up request must delete */
     uint8_t n_repair_qfi;
+    uint8_t repair_pf_qri[16];   /* rules whose packet filters it must all delete */
+    uint8_t n_repair_pf_qri;
 };
 
 /*
  * Apply the rule operations, then the flow operations, in order, on *work,
  * which must be a distinct object from *cur (it is overwritten with *cur
- * first). On OK, *work is the new model; on anything else it is *cur again.
- * No allocation and no copy of the model on the stack.
+ * first). No allocation and no copy of the model on the stack.
  */
 void ue_qos_apply(const struct ue_qos_model *cur, struct ue_qos_model *work,
                   const struct ue_qos_rule_op *rops, size_t nr,
                   const struct ue_qos_flow_op *fops, size_t nf,
                   struct ue_qos_result *res);
+
+/*
+ * The outcome of a parse error: a reject with the cause of the item
+ * (UE_QOS_ERR_B #84, UE_QOS_ERR_D #45, UE_QOS_ERR_CAPACITY #26).
+ */
+void ue_qos_result_from_syntax(const struct ue_qos_syntax_err *err,
+                               struct ue_qos_result *res);
+
+/*
+ * Whether a 5QI is that of a GBR QoS flow (TS 23.501 table 5.7.4-1).
+ * UNKNOWN is the answer for every 5QI while the table this is backed by is
+ * empty, which it ships: that table is not part of the specifications this
+ * project holds and is never written from memory. UNKNOWN is never taken for
+ * a GBR flow, so items b) 7 and 8 diagnose nothing on it: a valid message
+ * is not rejected for a table that is missing, at the price of not
+ * diagnosing a GBR flow that lacks its parameters or its description.
+ */
+enum ue_qos_5qi_class {
+    UE_QOS_5QI_UNKNOWN = 0,
+    UE_QOS_5QI_GBR,
+    UE_QOS_5QI_NON_GBR,
+};
+enum ue_qos_5qi_class ue_qos_5qi_class(uint8_t five_qi);
+
+#ifdef VLTE_TEST_HOOKS
+/* Test hook: back ue_qos_5qi_class with a table of 256 enum ue_qos_5qi_class
+ * values (indexed by the 5QI) the caller keeps alive; NULL restores the empty
+ * table. Process-wide, for tests only. */
+void ue_qos_test_set_5qi_table(const uint8_t *table256);
+#endif
 
 /*
  * Commit a working copy: *stored takes *work and *gen is incremented, only

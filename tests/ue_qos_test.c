@@ -1016,8 +1016,14 @@ static void rop_create(struct ue_qos_rule_op *o, uint8_t qri, bool dqr,
     for (unsigned k = 0; k < n_pf; k++) {
         o->pf[k].id = (uint8_t)(first_id + k);
         o->pf[k].dir = UE_QOS_PF_BIDIR;
-        o->pf[k].len = 1;
-        o->pf[k].raw[0] = UE_QOS_PFC_MATCH_ALL;
+        if (dqr) {               /* only the default rule may hold a match-all */
+            o->pf[k].len = 1;
+            o->pf[k].raw[0] = UE_QOS_PFC_MATCH_ALL;
+        } else {
+            o->pf[k].len = 2;
+            o->pf[k].raw[0] = UE_QOS_PFC_PROTO;
+            o->pf[k].raw[1] = 17;
+        }
     }
     o->has_prec = o->has_qfi = true;
     o->prec = prec;
@@ -1029,6 +1035,7 @@ static void rop_add_pf(struct ue_qos_rule_op *o, uint8_t qri, uint8_t id)
     memset(o, 0, sizeof(*o));
     o->op = QR_MOD_ADD_PF;
     o->qri = qri;
+    o->dqr = qri == 1;           /* QRI 1 is the default rule in these models */
     o->n_pf = 1;
     o->pf[0].id = id;
     o->pf[0].dir = UE_QOS_PF_UL;
@@ -1073,7 +1080,7 @@ static void test_apply_create_then_modify(void)
         const struct ue_qos_pf *b = &work_m.pf[work_m.rules[0].pf_idx[1]];
 
         assert(a->id == 1 && a->raw[0] == UE_QOS_PFC_MATCH_ALL);
-        assert(b->id == 2 && b->dir == UE_QOS_PF_UL && b->has_proto == false &&
+        assert(b->id == 2 && b->dir == UE_QOS_PF_UL && b->has_proto && b->proto == 17 &&
                b->raw[0] == UE_QOS_PFC_PROTO && b->raw[1] == 17);
     }
     /* the stored model is untouched by an apply */
@@ -1111,7 +1118,7 @@ static void test_capacity_rules_26(void)
     memset(&cur_m, 0, sizeof(cur_m));
     for (unsigned i = 0; i < 17; i++)
         rop_create(&many[i], (uint8_t)(i + 1), i == 0, (uint8_t)(i + 1),
-                   (uint8_t)(i + 1), 0, 0);
+                   (uint8_t)(i + 1), 1, 1);
     apply(many, 16, NULL, 0);
     assert(res.outcome == UE_QOS_OK && work_m.n_rules == 16);
     apply(many, 17, NULL, 0);
@@ -1121,13 +1128,13 @@ static void test_capacity_rules_26(void)
     apply(many, 16, NULL, 0);
     cur_m = work_m;
     memcpy(&before, &cur_m, sizeof(before));
-    rop_create(&rop[0], 40, false, 99, 3, 0, 0);
+    rop_create(&rop[0], 40, false, 99, 3, 1, 1);
     apply(rop, 1, NULL, 0);
     assert(res.outcome == UE_QOS_REJECT && res.cause == 26);
     assert(memcmp(&work_m, &before, sizeof(work_m)) == 0);
     /* deleting one in the same message makes the room */
     rop_delete(&rop[0], 5);
-    rop_create(&rop[1], 40, false, 99, 3, 0, 0);
+    rop_create(&rop[1], 40, false, 99, 3, 1, 1);
     apply(rop, 2, NULL, 0);
     assert(res.outcome == UE_QOS_OK && work_m.n_rules == 16);
     printf("  apply: the 17th rule is #26 insufficient resources ok\n");
@@ -1165,7 +1172,7 @@ static void test_capacity_filters_26(void)
     rop[0].qri = 2;
     rop[0].n_pf = 15;
     for (unsigned k = 0; k < 15; k++) {
-        rop[0].pf[k] = cur_m.pf[0];
+        rop[0].pf[k] = cur_m.pf[cur_m.rules[1].pf_idx[0]];
         rop[0].pf[k].id = (uint8_t)(k + 1);
     }
     apply(rop, 1, NULL, 0);
@@ -1205,18 +1212,26 @@ static void test_sequential_order(void)
 {
     memset(&cur_m, 0, sizeof(cur_m));
     rop_create(&rop[0], 1, true, 1, 1, 1, 1);
-    apply(rop, 1, NULL, 0);
+    rop_create(&rop[1], 2, false, 2, 2, 1, 1);
+    apply(rop, 2, NULL, 0);
     cur_m = work_m;
-    /* delete QRI 1, then create QRI 1 */
-    rop_delete(&rop[0], 1);
-    rop_create(&rop[1], 1, true, 7, 4, 0, 0);
+    /* delete QRI 2, then create QRI 2 */
+    rop_delete(&rop[0], 2);
+    rop_create(&rop[1], 2, false, 7, 4, 1, 1);
+    apply(rop, 2, NULL, 0);
+    assert(res.outcome == UE_QOS_OK && work_m.n_rules == 2 &&
+           work_m.rules[1].qfi == 4 && work_m.rules[1].precedence == 7 &&
+           work_m.rules[1].n_pf == 1 && model_filters(&work_m) == 2);
+    /* the reverse order: the create meets the rule, which is not the default
+     * one: a) 7 replaces it, and the delete then removes the new one */
+    rop_create(&rop[0], 2, false, 7, 4, 1, 1);
+    rop_delete(&rop[1], 2);
     apply(rop, 2, NULL, 0);
     assert(res.outcome == UE_QOS_OK && work_m.n_rules == 1 &&
-           work_m.rules[0].qfi == 4 && work_m.rules[0].precedence == 7 &&
-           work_m.rules[0].n_pf == 0 && model_filters(&work_m) == 0);
-    /* the reverse order: the create meets the rule (the default one, with
-     * the DQR bit): item a) 7 rejects; the delete is not reached */
-    rop_create(&rop[0], 1, true, 7, 4, 0, 0);
+           model_filters(&work_m) == 1);
+    /* with the default rule the create meets, a) 7 rejects and the delete is
+     * not reached */
+    rop_create(&rop[0], 1, true, 7, 4, 1, 1);
     rop_delete(&rop[1], 1);
     apply(rop, 2, NULL, 0);
     assert(res.outcome == UE_QOS_REJECT && res.cause == 83 &&
@@ -1304,14 +1319,17 @@ static void test_apply_filter_identifiers(void)
     assert(memcmp(&work_m, &cur_m, sizeof(work_m)) == 0);
     /* deleting an identifier the rule has not is not an error (b) 3) */
     memset(&rop[0], 0, sizeof(rop[0]));
-    rop[0].op = QR_MOD_DELETE_PF; rop[0].qri = 1; rop[0].n_pf = 2;
-    rop[0].del_ids[0] = 1; rop[0].del_ids[1] = 7;
+    rop[0].op = QR_MOD_DELETE_PF; rop[0].qri = 1; rop[0].dqr = true;
+    rop[0].n_pf = 2; rop[0].del_ids[0] = 1; rop[0].del_ids[1] = 7;
+    cur_m.unstructured = true;     /* an empty list is item a) 6 on an IP session */
     apply(rop, 1, NULL, 0);
+    cur_m.unstructured = false;
     assert(res.outcome == UE_QOS_OK && work_m.rules[0].n_pf == 0 &&
            model_filters(&work_m) == 0);
     /* a modification without filters keeps them and changes the rest */
     memset(&rop[0], 0, sizeof(rop[0]));
-    rop[0].op = QR_MOD_NO_PF; rop[0].qri = 1; rop[0].has_prec = true;
+    rop[0].op = QR_MOD_NO_PF; rop[0].qri = 1; rop[0].dqr = true;
+    rop[0].has_prec = true;
     rop[0].prec = 200;
     apply(rop, 1, NULL, 0);
     assert(res.outcome == UE_QOS_OK && work_m.rules[0].precedence == 200 &&
@@ -1345,30 +1363,31 @@ static void test_replace_rule_with_table_and_pool_full(void)
     static struct ue_qos_rule_op r[16];
     static struct ue_qos_model full;
 
+    /* 16 rules, 32 filters: two rules of 9 filters and fourteen of one */
     memset(&cur_m, 0, sizeof(cur_m));
-    rop_create(&r[0], 1, true, 1, 1, 15, 1);
-    rop_create(&r[1], 2, false, 2, 2, 15, 1);
-    rop_create(&r[2], 3, false, 3, 3, 2, 1);
+    rop_create(&r[0], 1, true, 1, 1, 9, 1);
+    rop_create(&r[1], 2, false, 2, 2, 9, 1);
+    rop_create(&r[2], 3, false, 3, 3, 1, 1);
     for (unsigned i = 3; i < 16; i++)
-        rop_create(&r[i], (uint8_t)(i + 1), false, (uint8_t)(i + 1), 4, 0, 0);
+        rop_create(&r[i], (uint8_t)(i + 1), false, (uint8_t)(i + 1), 4, 1, 1);
     apply(r, 16, NULL, 0);
     assert(res.outcome == UE_QOS_OK && work_m.n_rules == 16 &&
            model_filters(&work_m) == 32);
     cur_m = work_m;
     full = cur_m;
-    /* a create over a rule that holds 2 filters, with 2: the old room is
+    /* a create over a rule that holds one filter, with one: the old room is
      * counted back */
-    rop_create(&rop[0], 3, false, 3, 3, 2, 1);
+    rop_create(&rop[0], 3, false, 3, 3, 1, 1);
     apply(rop, 1, NULL, 0);
     assert(res.outcome == UE_QOS_OK && work_m.n_rules == 16 &&
            model_filters(&work_m) == 32);
-    /* with 3 it does not fit */
-    rop_create(&rop[0], 3, false, 3, 3, 3, 1);
+    /* with two it does not fit */
+    rop_create(&rop[0], 3, false, 3, 3, 2, 1);
     apply(rop, 1, NULL, 0);
     assert(res.outcome == UE_QOS_REJECT && res.cause == 26 &&
            memcmp(&work_m, &full, sizeof(work_m)) == 0);
-    /* a replacement with 15 over a rule of 15 */
-    rop_create(&rop[0], 2, false, 2, 2, 15, 1);
+    /* a replacement with 9 over a rule of 9 */
+    rop_create(&rop[0], 2, false, 2, 2, 9, 1);
     apply(rop, 1, NULL, 0);
     assert(res.outcome == UE_QOS_OK && work_m.n_rules == 16 &&
            model_filters(&work_m) == 32);
@@ -1391,8 +1410,8 @@ static void test_freed_slots_are_canonical(void)
     assert(res.outcome == UE_QOS_OK && ue_qos_commit(&stored, &work_m, &gen) &&
            gen == 2);
     memset(&rop[0], 0, sizeof(rop[0]));
-    rop[0].op = QR_MOD_DELETE_PF; rop[0].qri = 1; rop[0].n_pf = 1;
-    rop[0].del_ids[0] = 2;
+    rop[0].op = QR_MOD_DELETE_PF; rop[0].qri = 1; rop[0].dqr = true;
+    rop[0].n_pf = 1; rop[0].del_ids[0] = 2;
     ue_qos_apply(&stored, &work_m, rop, 1, NULL, 0, &res);
     assert(res.outcome == UE_QOS_OK && memcmp(&work_m, &orig, sizeof(orig)) == 0);
     assert(ue_qos_commit(&stored, &work_m, &gen) && gen == 3);
@@ -1475,51 +1494,921 @@ static void test_identical_application_is_no_change(void)
     printf("  commit: an identical rule, filter and flow is no change ok\n");
 }
 
-int main(void)
+/* ---- §6.3.2.4: error handling of QoS operations, one test per item ------
+ *
+ * The text of the items, verbatim (24501.txt, one line per item; "a) n" is
+ * the item of "a) Semantic errors in QoS operations", and so on). The lines
+ * after the items that say what the UE does are quoted with them.
+ *
+ * [12094] 1) When the rule operation is "Modify existing QoS rule and add packet filters", "Modify existing QoS rule and replace all packet filters", "Modify existing QoS rule and delete packet filters" or "Modify existing QoS rule without modifying packet filters" on the default QoS rule and the DQR bit is set to "the QoS rule is not the default QoS rule".
+ * [12095] 2) When the rule operation is "Modify existing QoS rule and add packet filters", "Modify existing QoS rule and replace all packet filters", "Modify existing QoS rule and delete packet filters" or "Modify existing QoS rule without modifying packet filters" on a QoS rule which is not the default QoS rule and the DQR bit is set to "the QoS rule is the default QoS rule".
+ * [12096] 3) When the rule operation is "Create new QoS rule" and the DQR bit is set to "the QoS rule is the default QoS rule" when there's already a default QoS rule with different QoS rule identifier.
+ * [12097] 4) When the rule operation is "Delete existing QoS rule" on the default QoS rule.
+ * [12098] 5) When the rule operation is "Create new QoS rule", "Modify existing QoS rule and add packet filters", "Modify existing QoS rule and replace all packet filters", "Modify existing QoS rule and delete packet filters ", or "Modify existing QoS rule without modifying packet filters" and two or more QoS rules associated with this PDU session would have identical precedence values, and the UE is not in NB-N1 mode.
+ * [12099] 6) When the rule operation is "Modify existing QoS rule and delete packet filters", the QoS rule is a QoS rule of a PDU session of IPv4, IPv6, IPv4v6 or Ethernet PDU session type, and the packet filter list in the resultant QoS rule is empty.
+ * [12100] 7) When the rule operation is "Create new QoS rule", there is already an existing QoS rule with the same QoS rule identifier and the UE is not in NB-N1 mode.
+ * [12101] 8) When the rule operation is "Modify existing QoS rule and add packet filters", "Modify existing QoS rule and replace all packet filters", "Modify existing QoS rule and delete packet filters" or "Modify existing QoS rule without modifying packet filters", the associated QoS rule does not exist and the UE is not in NB-N1 mode.
+ * [12102] 9) When the rule operation is different than "Delete existing QoS rule", the DQR bit of the QoS rule is set to "the QoS rule is not the default QoS rule" and the UE is in NB-N1 mode.
+ * [12103] 10) When the rule operation is "Create new QoS rule", the DQR bit is set to "the QoS rule is not the default QoS rule", and the PDU session type of the PDU session is "Unstructured".
+ * [12104] 11) When the rule operation is "Delete existing QoS rule" and there is no existing QoS rule with the same QoS rule identifier.
+ * [12105] 12) When the flow description operation is "Create new QoS flow description", there is already an existing QoS flow description with the same QoS flow identifier and the UE is not in NB-N1 mode.
+ * [12106] 13) When the flow description operation is "Modify existing QoS flow description", the associated QoS flow description does not exist and the UE is not in NB-N1 mode.
+ * [12107] 14) When the flow description operation is "Delete existing QoS flow description" and there is no existing QoS flow description with the same QoS flow identifier.
+ * [12108] 15) When the flow description operation is different than "Delete existing QoS flow description", the QFI is not the same as the QFI of the default QoS rule and the UE is in NB-N1 mode.
+ * [12109] 16) When the flow description operation is "Create new QoS flow description" or "Modify existing QoS flow description", the QFI associated with the QoS flow description is not the same as the QFI of the default QoS rule, and the PDU session type of the PDU session is "Unstructured".
+ * [12110] 17) When the rule operation is "Modify existing QoS rule and add packet filters", the "packet filter list" field contains a match-all packet filter, the resultant QoS rule is the default QoS rule and there is already an existing match-all packet filter associated with the default QoS rule.
+ * [12111] 18) When the rule operation is "Create new QoS rule" and the DQR bit is set to "the QoS rule is not the default QoS rule", or the rule operation is "Modify existing QoS rule and add packet filters" on a QoS rule which is not the default QoS rule or "Modify existing QoS rule and replace all packet filters" on a QoS rule which is not the default QoS rule, and one match-all packet filter is to be associated with the resultant QoS rule.
+ * [12112] In case 4, the UE shall initiate a PDU session release procedure by sending a PDU SESSION RELEASE REQUEST message with 5GSM cause #83 "semantic error in the QoS operation".
+ * [12113] In case 5, if the old QoS rule (i.e. the QoS rule that existed before the PDU SESSION MODIFICATION COMMAND message was received) is not the default QoS rule, the UE shall not diagnose an error, shall further process the new request and, if it was processed successfully, shall delete the old QoS rule which has identical precedence value. Furthermore, after sending the PDU SESSION MODIFICATION COMPLETE for the ongoing PDU session modification procedure, the UE shall send a PDU SESSION MODIFICATION REQUEST message with 5GSM cause #83 "semantic error in the QoS operation" to delete the QoS rule.
+ * [12114] In case 5, if the old QoS rule (i.e. the QoS rule that existed before the PDU SESSION MODIFICATION COMMAND message was received) is the default QoS rule, the UE shall initiate a PDU session release procedure by sending a PDU SESSION RELEASE REQUEST message with 5GSM cause #83 "semantic error in the QoS operation".
+ * [12115] In case 6, if the QoS rule is not the default QoS rule, after sending the PDU SESSION MODIFICATION COMPLETE for the ongoing PDU session modification procedure, the UE shall send a PDU SESSION MODIFICATION REQUEST message with 5GSM cause #83 "semantic error in the QoS operation" to delete the QoS rule.
+ * [12116] In case 6, if the QoS rule is the default QoS rule, the UE shall initiate a PDU session release procedure by sending a PDU SESSION RELEASE REQUEST message with 5GSM cause #83 "semantic error in the QoS operation".
+ * [12117] In case 7, if the existing QoS rule is not the default QoS rule and the DQR bit of the new QoS rule is set to "the QoS rule is not the default QoS rule", the UE shall not diagnose an error, further process the create request and, if it was processed successfully, delete the old QoS rule (i.e. the QoS rule that existed when case 7 was detected). If the existing QoS rule is the default QoS rule or the DQR bit of the new QoS rule is set to "the QoS rule is the default QoS rule", the UE shall reject the PDU SESSION MODIFICATION COMMAND message with 5GSM cause #83 "semantic error in the QoS operation".
+ * [12118] In case 9 or case 10, after sending the PDU SESSION MODIFICATION COMPLETE for the ongoing PDU session modification procedure, the UE shall send a PDU SESSION MODIFICATION REQUEST message with 5GSM cause #83 "semantic error in the QoS operation" to delete the QoS rule.
+ * [12119] In case 11, the UE shall not diagnose an error, further process the delete request and, if it was processed successfully, consider the respective QoS rule as successfully deleted.
+ * [12120] In case 12, the UE shall not diagnose an error, further process the create request and, if it was processed successfully, delete the old QoS flow description (i.e. the QoS flow description that existed when case 12 was detected).
+ * [12121] In case 14, the UE shall not diagnose an error, further process the delete request and, if it was processed successfully, consider the respective QoS flow description as successfully deleted.
+ * [12122] In case 15 or case 16, after sending the PDU SESSION MODIFICATION COMPLETE for the ongoing PDU session modification procedure, the UE shall send a PDU SESSION MODIFICATION REQUEST message with 5GSM cause #83 "semantic error in the QoS operation" to delete the QoS flow description.
+ * [12123] Otherwise, the UE shall reject the PDU SESSION MODIFICATION COMMAND message with 5GSM cause #83 "semantic error in the QoS operation".
+ * [12125] 1) When the rule operation is "Create new QoS rule", "Modify existing QoS rule and add packet filters", "Modify existing QoS rule and replace all packet filters" or "Modify existing QoS rule and delete packet filters", the PDU session type of the PDU session is IPv4, IPv6, IPv4v6 or Ethernet PDU session type, and the packet filter list in the QoS rule is empty.
+ * [12126] 2) When the rule operation is "Delete existing QoS rule" or "Modify existing QoS rule without modifying packet filters" with a non-empty packet filter list in the QoS rule.
+ * [12127] 3) When the rule operation is "Modify existing QoS rule and delete packet filters" and the packet filter to be deleted does not exist in the original QoS rule.
+ * [12128] 4) Void.
+ * [12129] 5) When there are other types of syntactical errors in the coding of the Authorized QoS rules IE or the Authorized QoS flow descriptions IE, such as: a mismatch between the number of packet filters subfield and the number of packet filters in the packet filter list when the rule operation is "delete existing QoS rule" or "create new QoS rule", or the number of packet filters subfield is larger than the maximum possible number of packet filters in the packet filter list (i.e. there is no QoS rule precedence subfield included in the QoS rule IE), the QoS Rule Identifier is set to "no QoS rule identifier assigned" when the rule operation is not "delete existing QoS rule", or the QoS flow identifier is set to "no QoS flow identifier assigned" when the flow description operation is not "Delete existing QoS flow description".
+ * [12130] 6) When the rule operation is "Modify existing QoS rule and add packet filters" or "Modify existing QoS rule and replace all packet filters", the DQR bit is set to "the QoS rule is the default QoS rule", the PDU session type of the PDU session is "Unstructured", and the packet filter list in the QoS rule is not empty.
+ * [12131] 7) When, the
+ * [12132] A) rule operation is "Create new QoS rule", "Modify existing QoS rule and add packet filters", "Modify existing QoS rule and replace all packet filters", "Modify existing QoS rule and delete packet filters" or "Modify existing QoS rule without modifying packet filters", there is no QoS flow description with a QFI corresponding to the QFI of the resulting QoS rule and the UE determines, by using the QoS rule’s QFI as the 5QI, that there is a resulting QoS rule for a GBR QoS flow (as described in 3GPP TS 23.501 [8] table 5.7.4-1).
+ * [12133] B) flow description operation is "Delete existing QoS flow description", and the UE determines, by using the QoS rule’s QFI as the 5QI, that there is a resulting QoS rule for a GBR QoS flow (as described in 3GPP TS 23.501 [8] table 5.7.4-1) with a QFI corresponding to the QFI of the QoS flow description that is deleted (i.e. there is no associated QoS flow description with the same QFI).
+ * [12134] 8) When the flow description operation is "Create new QoS flow description" or "Modify existing QoS flow description", and the UE determines that there is a QoS flow description of a GBR QoS flow (as described in 3GPP TS 23.501 [8] table 5.7.4-1) which lacks at least one of the mandatory parameters (i.e. GFBR uplink, GFBR downlink, MFBR uplink and MFBR downlink). If the QoS flow description does not include a 5QI, the UE determines this by using the QFI as the 5QI,
+ * [12135] In case 3 the UE shall not diagnose an error, further process the deletion request and, if no error according to items c and d was detected, consider the respective packet filter as successfully deleted.
+ * [12136] In case 6, after completion of the PDU session modification procedure, the UE shall send a PDU SESSION MODIFICATION REQUEST message with 5GSM cause #84 "syntactical error in the QoS operations" to delete all the packet filters for the default QoS rule.
+ * [12137] In case 7, if the Authorized QoS rules IE contains at least one other valid QoS rule, the UE shall not diagnose an error and shall further process the request, if no error according to items c and d was detected. After completion of the PDU session modification procedure, if the resulting QoS rule for a GBR QoS flow which has no QoS flow description is the default QoS rule, the UE shall initiate a PDU session release procedure by sending a PDU SESSION RELEASE REQUEST message with 5GSM cause #84 "syntactical error in the QoS operation". Otherwise, the UE shall delete the QoS rule for which no corresponding QoS flow description is available and initiate UE-requested PDU session modification procedure with 5GSM cause #84 "syntactical error in the QoS operation" to delete the QoS rule for which it has deleted.
+ * [12138] In case 8, if the default QoS rule is associated with the QoS flow description which lacks at least one of the mandatory parameters, the UE shall initiate a PDU session release procedure by sending a PDU SESSION RELEASE REQUEST message with 5GSM cause #84 "syntactical error in the QoS operation". Otherwise, if the Authorized QoS rules IE contains at least one other valid QoS rule or the QoS flow description IE contains at least one other valid QoS flow description, the UE shall not diagnose an error and shall further process the request, if no error according to items c and d was detected. After completion of the PDU session modification procedure, the UE shall delete the QoS flow description which lacks at least one of the mandatory parameters and the associated QoS rule(s), if any, and initiate UE-requested PDU session modification procedure with 5GSM cause #84 "syntactical error in the QoS operation" to delete the QoS flow description and the associated QoS rule(s), if any, which it has deleted.
+ * [12139] Otherwise the UE shall reject the PDU SESSION MODIFICATION COMMAND message with 5GSM cause #84 "syntactical error in the QoS operation".
+ * [12143] 1) When a packet filter consists of conflicting packet filter components which would render the packet filter ineffective, i.e. no IP packet will ever fit this packet filter. How the UE determines a semantic error in a packet filter is outside the scope of the present document.
+ * [12144] The UE shall reject the PDU SESSION MODIFICATION COMMAND message with 5GSM cause #44 "semantic error in packet filter(s)".
+ * [12146] 1) When the rule operation is "Create new QoS rule", "Modify existing QoS rule and add packet filters" or "Modify existing QoS rule and replace all packet filters", and two or more packet filters in the resultant QoS rule would have identical packet filter identifiers.
+ * [12147] 2) When there are other types of syntactical errors in the coding of packet filters, such as the use of a reserved value for a packet filter component type identifier.
+ * [12148] In case 1, if two or more packet filters with identical packet filter identifiers are contained in the PDU SESSION MODIFICATION COMMAND message, the UE shall reject the PDU SESSION MODIFICATION COMMAND with 5GSM cause #45 "syntactical errors in packet filter(s)". Otherwise, the UE shall not diagnose an error, further process the PDU SESSION MODIFICATION COMMAND message and, if it was processed successfully, replace the old packet filter with the new packet filter which have the identical packet filter identifiers.
+ * [12149] Otherwise the UE shall reject the PDU SESSION MODIFICATION COMMAND message with 5GSM cause #45 "syntactical errors in packet filter(s)".
+ *
+ * Every test builds its model and operations by hand and asserts the
+ * outcome, the 5GSM cause and the item; a rejected or released command must
+ * also leave *work equal to *cur.
+ */
+
+
+static int find_qri(const struct ue_qos_model *m, uint8_t qri)
 {
-    test_parse_create_rule_one_filter();
-    test_parse_delete_rule();
-    test_parse_mod_delete_filters();
-    test_parse_other_ops_and_parsed_subset();
-    test_roundtrip_encode();
-    test_components_kept_raw();
-    test_parse_truncated_is_syntax_error();
-    test_parse_reserved_opcode_is_syntax_error();
-    test_other_syntax_errors();
-    test_filter_contents_up_to_the_legal_maximum();
-    test_rule_capacity_and_error_order();
-    test_failure_leaves_no_partial_ops();
-    test_qfi_zero_and_empty_lists();
-    test_srtp_component_and_full_lists();
-    test_qfi_and_5qi_are_two_fields();
-    test_parse_flow_create_5qi9();
-    test_parse_flow_gbr();
-    test_parse_flow_delete();
-    test_parse_flow_bad_param_length_syntax_error();
-    test_flow_bit_rate_units();
-    test_flow_window_and_ebi();
-    test_flow_modify_e_bit();
-    test_flow_e_bit_and_count_rules();
-    test_flow_reserved_opcode_and_qfi_zero();
-    test_flow_unknown_parameter_kept_raw();
-    test_flow_mfbr_both_zero_is_syntax_error();
-    test_flow_several_and_capacity();
-    test_flow_duplicate_parameter_last_wins();
-    test_flow_unknown_raw_stops_at_64_octets();
-    test_flow_syntax_after_the_room_is_syntax();
-    test_flow_qfi_and_5qi_are_distinct();
-    test_apply_create_then_modify();
-    test_apply_on_copy_cur_untouched_on_reject();
-    test_capacity_rules_26();
-    test_capacity_filters_26();
-    test_capacity_flows_26();
-    test_sequential_order();
-    test_apply_flow_operations();
-    test_apply_filter_identifiers();
-    test_commit_bumps_generation_on_change_only();
-    test_replace_rule_with_table_and_pool_full();
-    test_freed_slots_are_canonical();
-    test_identical_application_is_no_change();
+    for (unsigned i = 0; i < m->n_rules; i++)
+        if (m->rules[i].qri == qri)
+            return (int)i;
+    return -1;
+}
+
+static int find_flow_qfi(const struct ue_qos_model *m, uint8_t qfi)
+{
+    for (unsigned i = 0; i < m->n_flows; i++)
+        if (m->flows[i].qfi == qfi)
+            return (int)i;
+    return -1;
+}
+
+static struct ue_qos_rule_op q[4];
+static struct ue_qos_flow_op fq[4];
+static uint8_t cls_table[256];
+
+static void expect(enum ue_qos_outcome out, uint8_t cause, uint8_t item)
+{
+    assert(res.outcome == out);
+    assert(res.cause == cause);
+    assert(res.item == item);
+}
+
+static void expect_unchanged(void)
+{
+    assert(memcmp(&work_m, &cur_m, sizeof(work_m)) == 0);
+}
+
+static void expect_one_repair_rule(uint8_t qri)
+{
+    assert(res.n_repair_qri == 1 && res.repair_qri[0] == qri);
+    assert(res.n_repair_qfi == 0 && res.n_repair_pf_qri == 0);
+}
+
+/* A modification of rule `qri` (the DQR bit as the operation carries it):
+ * add / replace carry one filter (id 5, UL, protocol 17), delete carries the
+ * identifier 1, the others no filter. */
+static void rop_mod(struct ue_qos_rule_op *o, enum ue_qos_rule_opc op,
+                    uint8_t qri, bool dqr)
+{
+    memset(o, 0, sizeof(*o));
+    o->op = op;
+    o->qri = qri;
+    o->dqr = dqr;
+    if (op == QR_MOD_ADD_PF || op == QR_MOD_REPLACE_PF) {
+        o->n_pf = 1;
+        o->pf[0].id = 5;
+        o->pf[0].dir = UE_QOS_PF_UL;
+        o->pf[0].len = 2;
+        o->pf[0].raw[0] = UE_QOS_PFC_PROTO;
+        o->pf[0].raw[1] = 17;
+    } else if (op == QR_MOD_DELETE_PF) {
+        o->n_pf = 1;
+        o->del_ids[0] = 1;
+    }
+}
+
+static void fop_create(struct ue_qos_flow_op *f, uint8_t qfi, uint8_t five_qi)
+{
+    memset(f, 0, sizeof(*f));
+    f->op = QF_CREATE;
+    f->e_bit = true;
+    f->qfi = f->params.qfi = qfi;
+    f->params.five_qi = five_qi;
+    f->present = UE_QOS_FP_5QI;
+}
+
+/* give the flow operation the bit rates of `mask` (UE_QOS_FP_GFBR_UL...) */
+static void fop_rates(struct ue_qos_flow_op *f, uint32_t mask)
+{
+    if (mask & UE_QOS_FP_GFBR_UL) f->params.gfbr_ul = 100;
+    if (mask & UE_QOS_FP_GFBR_DL) f->params.gfbr_dl = 200;
+    if (mask & UE_QOS_FP_MFBR_UL) f->params.mfbr_ul = 300;
+    if (mask & UE_QOS_FP_MFBR_DL) f->params.mfbr_dl = 400;
+    f->present |= mask;
+}
+
+/* The model of the tests below: rule 1 the default one (precedence 10, QFI 1,
+ * a match-all filter, id 1), rule 2 (precedence 20, QFI 2, a protocol 17
+ * filter, id 1), the flow descriptions of QFI 1 and 2 (5QI 9 and 8). An IP
+ * session, not in NB-N1 mode. */
+static void base_model(void)
+{
+    memset(&cur_m, 0, sizeof(cur_m));
+    rop_create(&q[0], 1, true, 10, 1, 1, 1);
+    rop_create(&q[1], 2, false, 20, 2, 1, 1);
+    fop_create(&fq[0], 1, 9);
+    fop_create(&fq[1], 2, 8);
+    apply(q, 2, fq, 2);
+    assert(res.outcome == UE_QOS_OK && !res.n_repair_qri);
+    cur_m = work_m;
+}
+
+static void set_classes(unsigned gbr_a, unsigned gbr_b, unsigned non_gbr)
+{
+    memset(cls_table, 0, sizeof(cls_table));
+    cls_table[gbr_a] = UE_QOS_5QI_GBR;
+    cls_table[gbr_b] = UE_QOS_5QI_GBR;
+    cls_table[non_gbr] = UE_QOS_5QI_NON_GBR;
+    ue_qos_test_set_5qi_table(cls_table);
+}
+
+static void test_63224_a1(void)
+{
+    base_model();
+    rop_mod(&q[0], QR_MOD_NO_PF, 1, false);     /* default rule, DQR 0 */
+    apply(q, 1, NULL, 0);
+    expect(UE_QOS_REJECT, 83, UE_QOS_ERR_A(1));
+    expect_unchanged();
+    rop_mod(&q[0], QR_MOD_ADD_PF, 1, false);
+    apply(q, 1, NULL, 0);
+    expect(UE_QOS_REJECT, 83, UE_QOS_ERR_A(1));
+}
+
+static void test_63224_a2(void)
+{
+    base_model();
+    rop_mod(&q[0], QR_MOD_NO_PF, 2, true);      /* not the default, DQR 1 */
+    apply(q, 1, NULL, 0);
+    expect(UE_QOS_REJECT, 83, UE_QOS_ERR_A(2));
+    expect_unchanged();
+}
+
+static void test_63224_a3(void)
+{
+    base_model();
+    rop_create(&q[0], 3, true, 30, 3, 1, 1);    /* a second default rule */
+    apply(q, 1, NULL, 0);
+    expect(UE_QOS_REJECT, 83, UE_QOS_ERR_A(3));
+    expect_unchanged();
+}
+
+static void test_63224_a4(void)
+{
+    base_model();
+    rop_delete(&q[0], 1);                       /* the default rule */
+    apply(q, 1, NULL, 0);
+    expect(UE_QOS_RELEASE_REQ, 83, UE_QOS_ERR_A(4));
+    assert(!res.complete);
+    expect_unchanged();
+    rop_delete(&q[0], 2);                       /* any other one goes */
+    apply(q, 1, NULL, 0);
+    expect(UE_QOS_OK, 0, 0);
+    assert(work_m.n_rules == 1 && work_m.rules[0].qri == 1);
+}
+
+static void test_63224_a5(void)
+{
+    /* the old rule is not the default one: no error, the new request is
+     * processed, the old rule (precedence 20) is deleted, and a modification
+     * request asks the network to delete it too */
+    base_model();
+    rop_create(&q[0], 3, false, 20, 3, 1, 1);
+    apply(q, 1, NULL, 0);
+    expect(UE_QOS_MODIFY_REQ, 83, UE_QOS_ERR_A(5));
+    assert(res.complete);
+    expect_one_repair_rule(2);
+    assert(work_m.n_rules == 2 && find_qri(&work_m, 3) >= 0 &&
+           find_qri(&work_m, 2) < 0 && model_filters(&work_m) == 2);
+    /* the old rule is the default one: release */
+    rop_create(&q[0], 3, false, 10, 3, 1, 1);
+    apply(q, 1, NULL, 0);
+    expect(UE_QOS_RELEASE_REQ, 83, UE_QOS_ERR_A(5));
+    assert(!res.complete);
+    expect_unchanged();
+    /* a modification that moves a rule onto the precedence of another */
+    rop_mod(&q[0], QR_MOD_NO_PF, 2, false);
+    q[0].has_prec = true;
+    q[0].prec = 10;
+    apply(q, 1, NULL, 0);
+    expect(UE_QOS_RELEASE_REQ, 83, UE_QOS_ERR_A(5));
+    /* two rules of the message with one precedence: neither is an old one */
+    rop_create(&q[0], 3, false, 30, 3, 1, 1);
+    rop_create(&q[1], 4, false, 30, 3, 1, 1);
+    apply(q, 2, NULL, 0);
+    expect(UE_QOS_REJECT, 83, UE_QOS_ERR_A(5));
+    expect_unchanged();
+    /* in NB-N1 mode two rules may share a precedence: nothing is diagnosed
+     * for it (the rule that is not the default one is item a) 9's) */
+    cur_m.nb_n1 = true;
+    rop_create(&q[0], 3, true, 10, 3, 1, 1);
+    q[0].dqr = false;
+    q[0].pf[0].len = 2; q[0].pf[0].raw[0] = UE_QOS_PFC_PROTO; q[0].pf[0].raw[1] = 6;
+    apply(q, 1, NULL, 0);
+    assert(res.item != UE_QOS_ERR_A(5) && work_m.n_rules == 3);
+}
+
+static void test_63224_a6(void)
+{
+    base_model();
+    rop_mod(&q[0], QR_MOD_DELETE_PF, 2, false);  /* its only filter */
+    apply(q, 1, NULL, 0);
+    expect(UE_QOS_MODIFY_REQ, 83, UE_QOS_ERR_A(6));
+    assert(res.complete);
+    expect_one_repair_rule(2);
+    assert(work_m.rules[1].n_pf == 0);
+    /* the default rule: release, without completing */
+    rop_mod(&q[0], QR_MOD_DELETE_PF, 1, true);
+    apply(q, 1, NULL, 0);
+    expect(UE_QOS_RELEASE_REQ, 83, UE_QOS_ERR_A(6));
+    assert(!res.complete);
+    expect_unchanged();
+    /* an Unstructured session has no such rule */
+    cur_m.unstructured = true;
+    apply(q, 1, NULL, 0);
+    expect(UE_QOS_OK, 0, 0);
+}
+
+static void test_63224_a7(void)
+{
+    base_model();
+    /* the existing rule is not the default one, the new one is not either:
+     * the old one is replaced, no error */
+    rop_create(&q[0], 2, false, 25, 5, 1, 1);
+    apply(q, 1, NULL, 0);
+    expect(UE_QOS_OK, 0, 0);
+    assert(work_m.n_rules == 2 && work_m.rules[find_qri(&work_m, 2)].qfi == 5 &&
+           work_m.rules[find_qri(&work_m, 2)].precedence == 25);
+    /* the existing rule is the default one */
+    rop_create(&q[0], 1, false, 11, 1, 1, 1);
+    apply(q, 1, NULL, 0);
+    expect(UE_QOS_REJECT, 83, UE_QOS_ERR_A(7));
+    expect_unchanged();
+    rop_create(&q[0], 1, true, 11, 1, 1, 1);
+    apply(q, 1, NULL, 0);
+    expect(UE_QOS_REJECT, 83, UE_QOS_ERR_A(7));
+    /* the new rule is the default one and the model has none else */
+    memset(&cur_m, 0, sizeof(cur_m));
+    rop_create(&q[0], 2, false, 20, 2, 1, 1);
+    apply(q, 1, NULL, 0);
+    cur_m = work_m;
+    rop_create(&q[0], 2, true, 20, 2, 1, 1);
+    apply(q, 1, NULL, 0);
+    expect(UE_QOS_REJECT, 83, UE_QOS_ERR_A(7));
+}
+
+static void test_63224_a8(void)
+{
+    base_model();
+    rop_mod(&q[0], QR_MOD_NO_PF, 9, false);
+    apply(q, 1, NULL, 0);
+    expect(UE_QOS_REJECT, 83, UE_QOS_ERR_A(8));
+    expect_unchanged();
+    rop_mod(&q[0], QR_MOD_DELETE_PF, 9, false);
+    apply(q, 1, NULL, 0);
+    expect(UE_QOS_REJECT, 83, UE_QOS_ERR_A(8));
+}
+
+static void test_63224_a9(void)
+{
+    base_model();
+    cur_m.nb_n1 = true;
+    rop_mod(&q[0], QR_MOD_NO_PF, 2, false);      /* DQR 0, in NB-N1 mode */
+    q[0].has_prec = true;
+    q[0].prec = 21;
+    apply(q, 1, NULL, 0);
+    expect(UE_QOS_MODIFY_REQ, 83, UE_QOS_ERR_A(9));
+    assert(res.complete);
+    expect_one_repair_rule(2);
+    assert(work_m.rules[1].precedence == 21);
+    /* the default rule is not concerned, a delete neither */
+    rop_mod(&q[0], QR_MOD_NO_PF, 1, true);
+    apply(q, 1, NULL, 0);
+    expect(UE_QOS_OK, 0, 0);
+    rop_delete(&q[0], 2);
+    apply(q, 1, NULL, 0);
+    expect(UE_QOS_OK, 0, 0);
+}
+
+static void test_63224_a10(void)
+{
+    base_model();
+    cur_m.unstructured = true;
+    rop_create(&q[0], 3, false, 30, 3, 0, 0);    /* DQR 0, Unstructured */
+    apply(q, 1, NULL, 0);
+    expect(UE_QOS_MODIFY_REQ, 83, UE_QOS_ERR_A(10));
+    assert(res.complete);
+    expect_one_repair_rule(3);
+    assert(find_qri(&work_m, 3) >= 0);
+    /* on an IP session the same create is fine (with a filter) */
+    cur_m.unstructured = false;
+    rop_create(&q[0], 3, false, 30, 3, 1, 1);
+    apply(q, 1, NULL, 0);
+    expect(UE_QOS_OK, 0, 0);
+}
+
+static void test_63224_a11(void)
+{
+    base_model();
+    rop_delete(&q[0], 9);                        /* no such rule */
+    apply(q, 1, NULL, 0);
+    expect(UE_QOS_OK, 0, 0);
+    expect_unchanged();
+    assert(res.n_repair_qri == 0);
+}
+
+static void test_63224_a12(void)
+{
+    base_model();
+    fop_create(&fq[0], 1, 7);                    /* QFI 1 exists */
+    apply(NULL, 0, fq, 1);
+    expect(UE_QOS_OK, 0, 0);
+    assert(work_m.n_flows == 2 && work_m.flows[0].qfi == 1 &&
+           work_m.flows[0].five_qi == 7);
+}
+
+static void test_63224_a13(void)
+{
+    base_model();
+    memset(&fq[0], 0, sizeof(fq[0]));
+    fq[0].op = QF_MODIFY;
+    fq[0].qfi = fq[0].params.qfi = 9;            /* no such flow */
+    fq[0].present = UE_QOS_FP_WINDOW;
+    apply(NULL, 0, fq, 1);
+    expect(UE_QOS_REJECT, 83, UE_QOS_ERR_A(13));
+    expect_unchanged();
+}
+
+static void test_63224_a14(void)
+{
+    base_model();
+    memset(&fq[0], 0, sizeof(fq[0]));
+    fq[0].op = QF_DELETE;
+    fq[0].qfi = 9;
+    apply(NULL, 0, fq, 1);
+    expect(UE_QOS_OK, 0, 0);
+    expect_unchanged();
+}
+
+static void test_63224_a15(void)
+{
+    base_model();
+    cur_m.nb_n1 = true;
+    fop_create(&fq[0], 3, 9);          /* not the QFI of the default rule */
+    apply(NULL, 0, fq, 1);
+    expect(UE_QOS_MODIFY_REQ, 83, UE_QOS_ERR_A(15));
+    assert(res.complete);
+    assert(res.n_repair_qfi == 1 && res.repair_qfi[0] == 3 &&
+           res.n_repair_qri == 0);
+    assert(find_flow_qfi(&work_m, 3) >= 0);
+    fop_create(&fq[0], 1, 7);          /* the default rule's QFI */
+    apply(NULL, 0, fq, 1);
+    expect(UE_QOS_OK, 0, 0);
+}
+
+static void test_63224_a16(void)
+{
+    base_model();
+    cur_m.unstructured = true;
+    fop_create(&fq[0], 3, 9);
+    apply(NULL, 0, fq, 1);
+    expect(UE_QOS_MODIFY_REQ, 83, UE_QOS_ERR_A(16));
+    assert(res.complete);
+    assert(res.n_repair_qfi == 1 && res.repair_qfi[0] == 3);
+    memset(&fq[0], 0, sizeof(fq[0]));
+    fq[0].op = QF_MODIFY;
+    fq[0].qfi = fq[0].params.qfi = 2;
+    fq[0].present = UE_QOS_FP_WINDOW;
+    apply(NULL, 0, fq, 1);
+    expect(UE_QOS_MODIFY_REQ, 83, UE_QOS_ERR_A(16));
+    fop_create(&fq[0], 1, 7);          /* the default rule's QFI */
+    apply(NULL, 0, fq, 1);
+    expect(UE_QOS_OK, 0, 0);
+}
+
+static void test_63224_a17(void)
+{
+    base_model();
+    rop_mod(&q[0], QR_MOD_ADD_PF, 1, true);      /* a second match-all */
+    q[0].pf[0].id = 7;
+    q[0].pf[0].dir = UE_QOS_PF_BIDIR;
+    q[0].pf[0].len = 1;
+    q[0].pf[0].raw[0] = UE_QOS_PFC_MATCH_ALL;
+    apply(q, 1, NULL, 0);
+    expect(UE_QOS_REJECT, 83, UE_QOS_ERR_A(17));
+    expect_unchanged();
+    q[0].pf[0].id = 1;                           /* it replaces the old one */
+    apply(q, 1, NULL, 0);
+    expect(UE_QOS_OK, 0, 0);
+    assert(work_m.rules[0].n_pf == 1);
+}
+
+static void test_63224_a18(void)
+{
+    base_model();
+    rop_create(&q[0], 3, false, 30, 3, 1, 1);    /* create, not default */
+    q[0].pf[0].len = 1;
+    q[0].pf[0].raw[0] = UE_QOS_PFC_MATCH_ALL;
+    apply(q, 1, NULL, 0);
+    expect(UE_QOS_REJECT, 83, UE_QOS_ERR_A(18));
+    expect_unchanged();
+    rop_mod(&q[0], QR_MOD_ADD_PF, 2, false);     /* add on a non-default one */
+    q[0].pf[0].id = 6;
+    q[0].pf[0].len = 1;
+    q[0].pf[0].raw[0] = UE_QOS_PFC_MATCH_ALL;
+    apply(q, 1, NULL, 0);
+    expect(UE_QOS_REJECT, 83, UE_QOS_ERR_A(18));
+    q[0].op = QR_MOD_REPLACE_PF;                 /* replace on a non-default one */
+    apply(q, 1, NULL, 0);
+    expect(UE_QOS_REJECT, 83, UE_QOS_ERR_A(18));
+    memset(&cur_m, 0, sizeof(cur_m));            /* the default rule may */
+    rop_create(&q[0], 1, true, 10, 1, 1, 1);
+    apply(q, 1, NULL, 0);
+    expect(UE_QOS_OK, 0, 0);
+}
+
+static void test_63224_b1(void)
+{
+    base_model();
+    rop_create(&q[0], 3, false, 30, 3, 0, 0);    /* create, no filter */
+    apply(q, 1, NULL, 0);
+    expect(UE_QOS_REJECT, 84, UE_QOS_ERR_B(1));
+    expect_unchanged();
+    rop_mod(&q[0], QR_MOD_ADD_PF, 2, false);
+    q[0].n_pf = 0;
+    apply(q, 1, NULL, 0);
+    expect(UE_QOS_REJECT, 84, UE_QOS_ERR_B(1));
+    q[0].op = QR_MOD_REPLACE_PF;
+    apply(q, 1, NULL, 0);
+    expect(UE_QOS_REJECT, 84, UE_QOS_ERR_B(1));
+    rop_mod(&q[0], QR_MOD_DELETE_PF, 2, false);
+    q[0].n_pf = 0;
+    apply(q, 1, NULL, 0);
+    expect(UE_QOS_REJECT, 84, UE_QOS_ERR_B(1));
+    /* an Unstructured session may have an empty list */
+    cur_m.unstructured = true;
+    rop_mod(&q[0], QR_MOD_REPLACE_PF, 2, false);
+    q[0].n_pf = 0;
+    apply(q, 1, NULL, 0);
+    expect(UE_QOS_OK, 0, 0);
+}
+
+static void test_63224_b2(void)
+{
+    base_model();
+    rop_delete(&q[0], 2);                        /* a delete with a filter */
+    q[0].n_pf = 1;
+    q[0].pf[0].id = 1; q[0].pf[0].dir = UE_QOS_PF_UL; q[0].pf[0].len = 2;
+    q[0].pf[0].raw[0] = UE_QOS_PFC_PROTO; q[0].pf[0].raw[1] = 17;
+    apply(q, 1, NULL, 0);
+    expect(UE_QOS_REJECT, 84, UE_QOS_ERR_B(2));
+    expect_unchanged();
+    rop_mod(&q[0], QR_MOD_NO_PF, 2, false);      /* a modification with one */
+    q[0].n_pf = 1;
+    q[0].pf[0].id = 1; q[0].pf[0].dir = UE_QOS_PF_UL; q[0].pf[0].len = 2;
+    q[0].pf[0].raw[0] = UE_QOS_PFC_PROTO; q[0].pf[0].raw[1] = 17;
+    apply(q, 1, NULL, 0);
+    expect(UE_QOS_REJECT, 84, UE_QOS_ERR_B(2));
+}
+
+static void test_63224_b3(void)
+{
+    base_model();
+    rop_mod(&q[0], QR_MOD_DELETE_PF, 2, false);
+    q[0].del_ids[0] = 9;                         /* the rule has no filter 9 */
+    apply(q, 1, NULL, 0);
+    expect(UE_QOS_OK, 0, 0);
+    expect_unchanged();
+    assert(res.n_repair_qri == 0 && res.n_repair_pf_qri == 0);
+}
+
+static void test_63224_b5(void)
+{
+    /* the syntax of the IEs: the parser reports, the result follows */
+    static const uint8_t no_qri[] = {
+        0x00, 0x00, 0x06, 0x31, 0x31, 0x01, 0x01, 0xFF, 0x01,   /* QRI 0, create */
+    };
+    struct ue_qos_syntax_err e;
+    size_t n;
+
+    assert(ue_qos_parse_rules(no_qri, sizeof(no_qri), ops, 8, &n, &e) == -1);
+    ue_qos_result_from_syntax(&e, &res);
+    expect(UE_QOS_REJECT, 84, UE_QOS_ERR_B(5));
+    /* and the operations themselves, hand-made */
+    base_model();
+    rop_create(&q[0], 0, false, 30, 3, 1, 1);
+    apply(q, 1, NULL, 0);
+    expect(UE_QOS_REJECT, 84, UE_QOS_ERR_B(5));
+    expect_unchanged();
+    memset(&fq[0], 0, sizeof(fq[0]));
+    fq[0].op = QF_MODIFY;
+    apply(NULL, 0, fq, 1);                       /* QFI 0, not a delete */
+    expect(UE_QOS_REJECT, 84, UE_QOS_ERR_B(5));
+}
+
+static void test_63224_b6(void)
+{
+    base_model();
+    cur_m.unstructured = true;
+    rop_mod(&q[0], QR_MOD_ADD_PF, 1, true);      /* default, with a filter */
+    q[0].pf[0].id = 6;
+    apply(q, 1, NULL, 0);
+    expect(UE_QOS_MODIFY_REQ, 84, UE_QOS_ERR_B(6));
+    assert(res.complete);
+    assert(res.n_repair_pf_qri == 1 && res.repair_pf_qri[0] == 1 &&
+           res.n_repair_qri == 0 && res.n_repair_qfi == 0);
+    q[0].op = QR_MOD_REPLACE_PF;
+    apply(q, 1, NULL, 0);
+    expect(UE_QOS_MODIFY_REQ, 84, UE_QOS_ERR_B(6));
+    /* on an IP session the same operation is fine */
+    cur_m.unstructured = false;
+    apply(q, 1, NULL, 0);
+    expect(UE_QOS_OK, 0, 0);
+}
+
+static void test_63224_b7(void)
+{
+    set_classes(7, 6, 9);
+    /* A): a rule for a GBR flow (its QFI used as the 5QI) with no flow
+     * description, and another valid rule: the rule is deleted, and asked to
+     * be deleted of the network */
+    base_model();
+    rop_create(&q[0], 3, false, 30, 7, 1, 1);
+    rop_mod(&q[1], QR_MOD_NO_PF, 2, false);
+    q[1].has_prec = true;
+    q[1].prec = 21;
+    apply(q, 2, NULL, 0);
+    expect(UE_QOS_MODIFY_REQ, 84, UE_QOS_ERR_B(7));
+    assert(res.complete);
+    expect_one_repair_rule(3);
+    assert(find_qri(&work_m, 3) < 0 && work_m.rules[1].precedence == 21);
+    /* no other valid rule: the command is rejected */
+    apply(q, 1, NULL, 0);
+    expect(UE_QOS_REJECT, 84, UE_QOS_ERR_B(7));
+    expect_unchanged();
+    /* the faulty rule is the default one: complete, then release */
+    rop_mod(&q[0], QR_MOD_NO_PF, 1, true);
+    q[0].has_qfi = true;
+    q[0].qfi = 7;
+    rop_mod(&q[1], QR_MOD_NO_PF, 2, false);
+    apply(q, 2, NULL, 0);
+    expect(UE_QOS_RELEASE_REQ, 84, UE_QOS_ERR_B(7));
+    assert(res.complete && work_m.rules[0].qfi == 7);
+    assert(res.n_repair_qri == 0);
+    /* B): the description of a GBR flow a rule still uses is deleted; a
+     * description in the message for it counts */
+    base_model();
+    rop_create(&q[0], 3, false, 30, 7, 1, 1);
+    fop_create(&fq[0], 7, 9);
+    apply(q, 1, fq, 1);
+    expect(UE_QOS_OK, 0, 0);
+    cur_m = work_m;
+    memset(&fq[0], 0, sizeof(fq[0]));
+    fq[0].op = QF_DELETE;
+    fq[0].qfi = 7;
+    rop_mod(&q[0], QR_MOD_NO_PF, 2, false);
+    apply(q, 1, fq, 1);
+    expect(UE_QOS_MODIFY_REQ, 84, UE_QOS_ERR_B(7));
+    expect_one_repair_rule(3);
+    assert(find_qri(&work_m, 3) < 0 && find_flow_qfi(&work_m, 7) < 0);
+    /* a QFI whose class is not GBR is no case */
+    rop_create(&q[0], 4, false, 31, 9, 1, 1);
+    apply(q, 1, NULL, 0);
+    expect(UE_QOS_OK, 0, 0);
+    ue_qos_test_set_5qi_table(NULL);
+}
+
+static void test_63224_b8(void)
+{
+    set_classes(5, 6, 9);
+    /* a GBR flow (5QI 5) with no MFBR downlink, a rule bound to it and another
+     * valid flow: both are deleted and asked to be deleted */
+    base_model();
+    fop_create(&fq[0], 4, 5);
+    fop_rates(&fq[0], UE_QOS_FP_GFBR_UL | UE_QOS_FP_GFBR_DL | UE_QOS_FP_MFBR_UL);
+    fop_create(&fq[1], 3, 9);
+    rop_create(&q[0], 3, false, 30, 4, 1, 1);
+    apply(q, 1, fq, 2);
+    expect(UE_QOS_MODIFY_REQ, 84, UE_QOS_ERR_B(8));
+    assert(res.complete);
+    assert(res.n_repair_qfi == 1 && res.repair_qfi[0] == 4 &&
+           res.n_repair_qri == 1 && res.repair_qri[0] == 3);
+    assert(find_flow_qfi(&work_m, 4) < 0 && find_flow_qfi(&work_m, 3) >= 0 &&
+           find_qri(&work_m, 3) < 0);
+    /* nothing else valid in the message: reject */
+    apply(NULL, 0, fq, 1);
+    expect(UE_QOS_REJECT, 84, UE_QOS_ERR_B(8));
+    expect_unchanged();
+    /* the default rule is bound to it: release, without completing */
+    fop_create(&fq[0], 1, 5);
+    fop_rates(&fq[0], UE_QOS_FP_GFBR_UL);
+    apply(NULL, 0, fq, 2);
+    expect(UE_QOS_RELEASE_REQ, 84, UE_QOS_ERR_B(8));
+    assert(!res.complete);
+    expect_unchanged();
+    /* all four parameters: no case */
+    fop_create(&fq[0], 4, 5);
+    fop_rates(&fq[0], UE_QOS_FP_GFBR_UL | UE_QOS_FP_GFBR_DL |
+                      UE_QOS_FP_MFBR_UL | UE_QOS_FP_MFBR_DL);
+    apply(NULL, 0, fq, 1);
+    expect(UE_QOS_OK, 0, 0);
+    /* with no 5QI the QFI is the 5QI (QFI 6 is GBR here) ... */
+    memset(&fq[0], 0, sizeof(fq[0]));
+    fq[0].op = QF_CREATE; fq[0].e_bit = true;
+    fq[0].qfi = fq[0].params.qfi = 6;
+    fq[0].present = UE_QOS_FP_WINDOW;
+    fop_create(&fq[1], 3, 9);
+    apply(NULL, 0, fq, 2);
+    expect(UE_QOS_MODIFY_REQ, 84, UE_QOS_ERR_B(8));
+    assert(res.repair_qfi[0] == 6);
+    /* ... but a flow that has its own 5QI is judged by it, not by its QFI */
+    fop_create(&fq[0], 6, 9);
+    apply(NULL, 0, fq, 1);
+    expect(UE_QOS_OK, 0, 0);
+    ue_qos_test_set_5qi_table(NULL);
+}
+
+static void test_63224_b7_b8_unknown_class_never_diagnoses(void)
+{
+    /* the table ships empty: every 5QI is UNKNOWN, and a valid network
+     * message is not rejected for the table that is missing */
+    ue_qos_test_set_5qi_table(NULL);
+    for (unsigned i = 0; i < 256; i++)
+        assert(ue_qos_5qi_class((uint8_t)i) == UE_QOS_5QI_UNKNOWN);
+    base_model();
+    rop_create(&q[0], 3, false, 30, 7, 1, 1);    /* no flow for QFI 7 */
+    fop_create(&fq[0], 4, 5);                    /* 5QI 5 with no rates */
+    apply(q, 1, fq, 1);
+    expect(UE_QOS_OK, 0, 0);
+    assert(find_qri(&work_m, 3) >= 0 && find_flow_qfi(&work_m, 4) >= 0);
+    /* the hook backs the function, and NULL puts the empty table back */
+    set_classes(5, 6, 9);
+    assert(ue_qos_5qi_class(5) == UE_QOS_5QI_GBR &&
+           ue_qos_5qi_class(9) == UE_QOS_5QI_NON_GBR &&
+           ue_qos_5qi_class(7) == UE_QOS_5QI_UNKNOWN);
+    ue_qos_test_set_5qi_table(NULL);
+    assert(ue_qos_5qi_class(5) == UE_QOS_5QI_UNKNOWN);
+}
+
+static void test_63224_c(void)
+{
+    base_model();
+    rop_mod(&q[0], QR_MOD_ADD_PF, 2, false);     /* port range 200..100 */
+    q[0].pf[0].len = 5;
+    q[0].pf[0].raw[0] = UE_QOS_PFC_REMOTE_PORT_RANGE;
+    q[0].pf[0].raw[1] = 0x00; q[0].pf[0].raw[2] = 200;
+    q[0].pf[0].raw[3] = 0x00; q[0].pf[0].raw[4] = 100;
+    apply(q, 1, NULL, 0);
+    expect(UE_QOS_REJECT, 44, UE_QOS_ERR_C(1));
+    expect_unchanged();
+    q[0].pf[0].raw[2] = 50;                      /* 50..100 is a range */
+    apply(q, 1, NULL, 0);
+    expect(UE_QOS_OK, 0, 0);
+    /* an IPv4 remote address and an IPv6 local one: no packet is both */
+    rop_mod(&q[0], QR_MOD_ADD_PF, 2, false);
+    q[0].pf[0].len = 9 + 18;
+    q[0].pf[0].raw[0] = UE_QOS_PFC_IPV4_REMOTE;
+    q[0].pf[0].raw[9] = UE_QOS_PFC_IPV6_LOCAL;
+    apply(q, 1, NULL, 0);
+    expect(UE_QOS_REJECT, 44, UE_QOS_ERR_C(1));
+}
+
+static void test_63224_d1_in_message(void)
+{
+    base_model();
+    rop_create(&q[0], 3, false, 30, 3, 2, 1);
+    q[0].pf[1].id = q[0].pf[0].id;               /* two filters with id 1 */
+    apply(q, 1, NULL, 0);
+    expect(UE_QOS_REJECT, 45, UE_QOS_ERR_D(1));
+    expect_unchanged();
+    rop_mod(&q[0], QR_MOD_ADD_PF, 2, false);
+    q[0].n_pf = 2;
+    q[0].pf[1] = q[0].pf[0];
+    apply(q, 1, NULL, 0);
+    expect(UE_QOS_REJECT, 45, UE_QOS_ERR_D(1));
+    q[0].op = QR_MOD_REPLACE_PF;
+    apply(q, 1, NULL, 0);
+    expect(UE_QOS_REJECT, 45, UE_QOS_ERR_D(1));
+}
+
+static void test_63224_d1_outside_message(void)
+{
+    base_model();
+    rop_mod(&q[0], QR_MOD_ADD_PF, 2, false);     /* the rule has filter id 1 */
+    q[0].pf[0].id = 1;
+    q[0].pf[0].raw[1] = 6;                       /* protocol 6 now */
+    apply(q, 1, NULL, 0);
+    expect(UE_QOS_OK, 0, 0);
+    assert(res.n_repair_qri == 0 && work_m.rules[1].n_pf == 1 &&
+           work_m.pf[work_m.rules[1].pf_idx[0]].raw[1] == 6 &&
+           work_m.pf[work_m.rules[1].pf_idx[0]].proto == 6);
+}
+
+static void test_63224_d2(void)
+{
+    /* a reserved component type, in the IE: the parser reports d) 2 */
+    uint8_t ie[sizeof(v_add)];
+    struct ue_qos_syntax_err e;
+    size_t n;
+
+    memcpy(ie, v_add, sizeof(ie));
+    ie[6] = 0xFF;                                /* was 0x30 */
+    assert(ue_qos_parse_rules(ie, sizeof(ie), ops, 8, &n, &e) == -1);
+    ue_qos_result_from_syntax(&e, &res);
+    expect(UE_QOS_REJECT, 45, UE_QOS_ERR_D(2));
+    /* and in a hand-made operation */
+    base_model();
+    rop_mod(&q[0], QR_MOD_ADD_PF, 2, false);
+    q[0].pf[0].len = 1;
+    q[0].pf[0].raw[0] = 0xFF;
+    apply(q, 1, NULL, 0);
+    expect(UE_QOS_REJECT, 45, UE_QOS_ERR_D(2));
+    expect_unchanged();
+    q[0].pf[0].raw[0] = UE_QOS_PFC_PROTO;        /* a reserved direction */
+    q[0].pf[0].len = 2;
+    q[0].pf[0].dir = 0;
+    apply(q, 1, NULL, 0);
+    expect(UE_QOS_REJECT, 45, UE_QOS_ERR_D(2));
+}
+
+static void test_mfbr_zero_on_the_merged_flow(void)
+{
+    base_model();
+    /* a flow with MFBR uplink 0 (present) and MFBR downlink 500 */
+    memset(&fq[0], 0, sizeof(fq[0]));
+    fq[0].op = QF_CREATE; fq[0].e_bit = true;
+    fq[0].qfi = fq[0].params.qfi = 3;
+    fq[0].params.five_qi = 9; fq[0].params.mfbr_ul = 0; fq[0].params.mfbr_dl = 500;
+    fq[0].present = UE_QOS_FP_5QI | UE_QOS_FP_MFBR_UL | UE_QOS_FP_MFBR_DL;
+    apply(NULL, 0, fq, 1);
+    expect(UE_QOS_OK, 0, 0);
+    cur_m = work_m;
+    /* an extension that sets the downlink to 0 is 0 / 0 once merged, though
+     * the operation alone asks for one rate only */
+    memset(&fq[0], 0, sizeof(fq[0]));
+    fq[0].op = QF_MODIFY;
+    fq[0].qfi = fq[0].params.qfi = 3;
+    fq[0].params.mfbr_dl = 0;
+    fq[0].present = UE_QOS_FP_MFBR_DL;
+    apply(NULL, 0, fq, 1);
+    expect(UE_QOS_REJECT, 84, UE_QOS_ERR_B(5));
+    expect_unchanged();
+    /* a flow that has no uplink rate at all is not asked for 0 / 0 */
+    memset(&fq[0], 0, sizeof(fq[0]));
+    fq[0].op = QF_MODIFY;
+    fq[0].qfi = fq[0].params.qfi = 1;
+    fq[0].params.mfbr_dl = 0;
+    fq[0].present = UE_QOS_FP_MFBR_DL;
+    apply(NULL, 0, fq, 1);
+    expect(UE_QOS_OK, 0, 0);
+    printf("  apply: 0 kbps in both maximum bit rates, on the merged flow ok\n");
+}
+
+static void test_syntax_result_causes(void)
+{
+    struct ue_qos_syntax_err e;
+
+    e.item = UE_QOS_ERR_B(1);
+    ue_qos_result_from_syntax(&e, &res);
+    expect(UE_QOS_REJECT, 84, UE_QOS_ERR_B(1));
+    e.item = UE_QOS_ERR_D(1);
+    ue_qos_result_from_syntax(&e, &res);
+    expect(UE_QOS_REJECT, 45, UE_QOS_ERR_D(1));
+    e.item = UE_QOS_ERR_CAPACITY;
+    ue_qos_result_from_syntax(&e, &res);
+    expect(UE_QOS_REJECT, 26, UE_QOS_ERR_CAPACITY);
+    printf("  result: a parse error is a reject with the cause of its item ok\n");
+}
+
+/* `ue_qos_test <name>` runs the one test of that name */
+static const char *want;
+static int ran;
+#define RUN(t) do { if (!want || !strcmp(want, #t)) { ran = 1; t(); \
+                    if (want) printf("  %s ok\n", #t); } } while (0)
+
+int main(int argc, char **argv)
+{
+    want = argc > 1 ? argv[1] : NULL;
+    RUN(test_parse_create_rule_one_filter);
+    RUN(test_parse_delete_rule);
+    RUN(test_parse_mod_delete_filters);
+    RUN(test_parse_other_ops_and_parsed_subset);
+    RUN(test_roundtrip_encode);
+    RUN(test_components_kept_raw);
+    RUN(test_parse_truncated_is_syntax_error);
+    RUN(test_parse_reserved_opcode_is_syntax_error);
+    RUN(test_other_syntax_errors);
+    RUN(test_filter_contents_up_to_the_legal_maximum);
+    RUN(test_rule_capacity_and_error_order);
+    RUN(test_failure_leaves_no_partial_ops);
+    RUN(test_qfi_zero_and_empty_lists);
+    RUN(test_srtp_component_and_full_lists);
+    RUN(test_qfi_and_5qi_are_two_fields);
+    RUN(test_parse_flow_create_5qi9);
+    RUN(test_parse_flow_gbr);
+    RUN(test_parse_flow_delete);
+    RUN(test_parse_flow_bad_param_length_syntax_error);
+    RUN(test_flow_bit_rate_units);
+    RUN(test_flow_window_and_ebi);
+    RUN(test_flow_modify_e_bit);
+    RUN(test_flow_e_bit_and_count_rules);
+    RUN(test_flow_reserved_opcode_and_qfi_zero);
+    RUN(test_flow_unknown_parameter_kept_raw);
+    RUN(test_flow_mfbr_both_zero_is_syntax_error);
+    RUN(test_flow_several_and_capacity);
+    RUN(test_flow_duplicate_parameter_last_wins);
+    RUN(test_flow_unknown_raw_stops_at_64_octets);
+    RUN(test_flow_syntax_after_the_room_is_syntax);
+    RUN(test_flow_qfi_and_5qi_are_distinct);
+    RUN(test_apply_create_then_modify);
+    RUN(test_apply_on_copy_cur_untouched_on_reject);
+    RUN(test_capacity_rules_26);
+    RUN(test_capacity_filters_26);
+    RUN(test_capacity_flows_26);
+    RUN(test_sequential_order);
+    RUN(test_apply_flow_operations);
+    RUN(test_apply_filter_identifiers);
+    RUN(test_commit_bumps_generation_on_change_only);
+    RUN(test_replace_rule_with_table_and_pool_full);
+    RUN(test_freed_slots_are_canonical);
+    RUN(test_identical_application_is_no_change);
+    RUN(test_63224_a1);
+    RUN(test_63224_a2);
+    RUN(test_63224_a3);
+    RUN(test_63224_a4);
+    RUN(test_63224_a5);
+    RUN(test_63224_a6);
+    RUN(test_63224_a7);
+    RUN(test_63224_a8);
+    RUN(test_63224_a9);
+    RUN(test_63224_a10);
+    RUN(test_63224_a11);
+    RUN(test_63224_a12);
+    RUN(test_63224_a13);
+    RUN(test_63224_a14);
+    RUN(test_63224_a15);
+    RUN(test_63224_a16);
+    RUN(test_63224_a17);
+    RUN(test_63224_a18);
+    RUN(test_63224_b1);
+    RUN(test_63224_b2);
+    RUN(test_63224_b3);
+    RUN(test_63224_b5);
+    RUN(test_63224_b6);
+    RUN(test_63224_b7);
+    RUN(test_63224_b8);
+    RUN(test_63224_b7_b8_unknown_class_never_diagnoses);
+    RUN(test_63224_c);
+    RUN(test_63224_d1_in_message);
+    RUN(test_63224_d1_outside_message);
+    RUN(test_63224_d2);
+    RUN(test_mfbr_zero_on_the_merged_flow);
+    RUN(test_syntax_result_causes);
+    if (want && !ran) {
+        printf("ue_qos_test: no test named %s\n", want);
+        return 2;
+    }
     printf("ue_qos_test: all passed\n");
     return 0;
 }
