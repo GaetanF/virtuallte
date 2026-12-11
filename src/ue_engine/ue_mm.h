@@ -149,6 +149,10 @@ struct ue_mm_env {
 struct ue_mm_ctx {
     enum ue_mm_state state;
     enum ue_mm_substate substate;
+    /* The substate the loss of the cell interrupted (NON-ALLOWED-SERVICE or
+     * LIMITED-SERVICE, those of the cell the UE was on), read when a cell is
+     * found while the substate is NO-CELL-AVAILABLE. */
+    enum ue_mm_substate substate_before_no_cell;
     enum ue_5gs_update_status update_status;
     enum ue_mm_procedure procedure;
     enum ue_mm_proc_step proc_step;

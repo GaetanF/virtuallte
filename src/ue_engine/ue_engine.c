@@ -3162,8 +3162,11 @@ static bool engine_check_tai(struct ue_context *ctx, uint64_t now_ms)
     uint32_t tac;
 
     engine_sync_forbidden_ta(ctx, now_ms);
+    /* NON-ALLOWED-SERVICE too: the update for mobility is allowed there
+     * (§5.3.5.2 b 1 i, ii: without Uplink data status or follow-on). */
     if (ctx->mm.state != UE_MM_REGISTERED_HOME || !ctx->tai_list_valid ||
-        ctx->mm.substate != UE_MM_SUB_NORMAL_SERVICE ||
+        (ctx->mm.substate != UE_MM_SUB_NORMAL_SERVICE &&
+         ctx->mm.substate != UE_MM_SUB_NON_ALLOWED_SERVICE) ||
         !engine_current_tai(ctx, plmn, &tac))
         return false;
     if (ctx->tai_checked_valid && ctx->tai_checked_tac == tac &&
@@ -3795,6 +3798,15 @@ static void engine_on_cell_back(struct ue_context *ctx, uint64_t now_ms)
     ctx->changed_flags |= UE_ENGINE_CHANGED_MM;
     LOG_DBG(RAN, "cell back: %s", ll ? "the connection had failed" :
             "the UE was idle");
+    /* The substate the loss interrupted came back with the cell (NON-ALLOWED
+     * or LIMITED-SERVICE): the area of the cell found goes through the
+     * tracking area logic first, which ends LIMITED-SERVICE when the area is
+     * not forbidden and asks for the update when it is outside the
+     * registration area. */
+    if ((ctx->mm.substate == UE_MM_SUB_LIMITED_SERVICE ||
+         ctx->mm.substate == UE_MM_SUB_NON_ALLOWED_SERVICE) &&
+        engine_check_tai(ctx, now_ms))
+        return;
     if (ctx->mm.substate != UE_MM_SUB_NORMAL_SERVICE) {
         LOG_DBG(MM, "cell back: substate %d stays, its own timers go on",
                 (int)ctx->mm.substate);

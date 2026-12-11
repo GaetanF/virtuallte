@@ -14256,6 +14256,42 @@ static void test_paging_starts_registration_held_by_t3346(void)
 }
 
 
+/*
+ * An idle UE in REGISTERED.NON-ALLOWED-SERVICE with uplink data waiting loses
+ * its cell and finds one again: the service area it was in is still the one
+ * the UE knows, and §5.3.5.2 b 1 iii allows no service request for user data
+ * there (only emergency, paging and the like). No request leaves, the data
+ * stays latched, and the substate is still NON-ALLOWED-SERVICE.
+ */
+static void test_rlf_in_non_allowed_service_sends_no_service_request(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint8_t psi;
+    int req0;
+
+    psi = sr_idle_ue(&r, &s);
+    r.e.ctx.mm.substate = UE_MM_SUB_NON_ALLOWED_SERVICE;
+    r.e.ctx.data_wanted = true;
+    assert(host_ul_packet(&r) < 0);
+    (void)rig_settle(&r);
+    assert(ue_up_ul_pending_psis(&r.e.ctx.up) == (1u << psi));
+    assert(r.e.ctx.mm.procedure == UE_MM_PROC_IDLE);
+    rls_lose_cell(&r);
+    assert(r.e.ctx.mm.substate == UE_MM_SUB_NO_CELL_AVAILABLE);
+    req0 = r.setup_requests;
+    r.answer_hb = true;
+    assert(rig_pump(&r, 8000, ran_connected));
+    (void)rig_settle(&r);
+    assert(r.e.ctx.mm.substate == UE_MM_SUB_NON_ALLOWED_SERVICE);
+    assert(r.setup_requests == req0 && r.e.ctx.mm.procedure == UE_MM_PROC_IDLE);
+    assert(ue_up_ul_pending_psis(&r.e.ctx.up) == (1u << psi));
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  an RLF in NON-ALLOWED-SERVICE: no service request at cell "
+           "back ok\n");
+}
+
 static int ul_data_target;
 
 static bool ul_data_reached(struct engine_rig *r)
@@ -14538,6 +14574,7 @@ int main(void)
     test_paging_dl_before_accept_resumes_at_accept();
     test_paging_dl_before_reject_or_release_sets_nothing_up();
     test_paging_starts_registration_held_by_t3346();
+    test_rlf_in_non_allowed_service_sends_no_service_request();
     test_paging_held_update_resumes_on_dl();
     test_paging_update_d_resumes_on_dl();
     test_paging_update_without_accept_sets_nothing_up();

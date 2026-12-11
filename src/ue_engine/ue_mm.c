@@ -1297,13 +1297,25 @@ void ue_mm_on_cell_found(struct ue_mm_ctx *mm)
     struct ue_mm_registration_result res;
 
     /* A registered UE that had no cell (§5.1.3.2.1.4.7, §5.2.3.2.6) takes
-     * the substate the cell it found allows: the normal service. The
-     * substates that hold a retry (ATTEMPTING-*, LIMITED-SERVICE) are the
+     * the substate it had when the cell went: NON-ALLOWED-SERVICE (§5.3.5.2)
+     * and LIMITED-SERVICE (§5.1.3.2.1.4.5) say what the cell the UE was on
+     * allowed, and nothing says the cell found allows more; the caller
+     * reads the tracking area it is in, which ends them when it is another
+     * one. Any other substate gives the normal service. The substates that
+     * hold a retry (ATTEMPTING-*) are not left by the loss, and are the
      * ones their own timers and causes leave. */
     if (mm->state == UE_MM_REGISTERED_HOME) {
         if (mm->substate == UE_MM_SUB_NO_CELL_AVAILABLE) {
-            mm->substate = UE_MM_SUB_NORMAL_SERVICE;
-            LOG_INF(MM, "cell available: 5GMM-REGISTERED.NORMAL-SERVICE");
+            mm->substate = mm->substate_before_no_cell;
+            if (mm->substate != UE_MM_SUB_NON_ALLOWED_SERVICE &&
+                mm->substate != UE_MM_SUB_LIMITED_SERVICE)
+                mm->substate = UE_MM_SUB_NORMAL_SERVICE;
+            mm->substate_before_no_cell = UE_MM_SUB_NONE;
+            LOG_INF(MM, "cell available: 5GMM-REGISTERED.%s",
+                    mm->substate == UE_MM_SUB_NORMAL_SERVICE ?
+                    "NORMAL-SERVICE" :
+                    mm->substate == UE_MM_SUB_LIMITED_SERVICE ?
+                    "LIMITED-SERVICE" : "NON-ALLOWED-SERVICE");
         }
         return;
     }
@@ -1467,6 +1479,8 @@ void ue_mm_on_no_cell(struct ue_mm_ctx *mm, uint64_t now_ms)
         mm->substate == UE_MM_SUB_ATTEMPTING_REGISTRATION ||
         mm->substate == UE_MM_SUB_ATTEMPTING_REGISTRATION_UPDATE)
         return;
+    if (mm->substate != UE_MM_SUB_NO_CELL_AVAILABLE)
+        mm->substate_before_no_cell = mm->substate;
     mm->substate = UE_MM_SUB_NO_CELL_AVAILABLE;
     LOG_INF(MM, "no cell available: 5GMM-REGISTERED.NO-CELL-AVAILABLE");
 }

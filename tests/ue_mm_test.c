@@ -5687,6 +5687,45 @@ static void test_cell_found_leaves_only_no_cell_available(void)
            "ends ok\n");
 }
 
+/*
+ * A cell lost and found again by a registered UE: the substate it had goes
+ * with it. NON-ALLOWED-SERVICE (§5.3.5.2) and LIMITED-SERVICE (§5.1.3.2.1.4.5)
+ * are those of the cell the UE was on, and the cell found is not known to be
+ * another, so they return; a UE in NORMAL-SERVICE or one that had no cell
+ * returns to NORMAL-SERVICE. The substates that hold a retry are not
+ * touched by the loss.
+ */
+static void test_no_cell_remembers_the_substate_before(void)
+{
+    static const enum ue_mm_substate keep[] = {
+        UE_MM_SUB_NON_ALLOWED_SERVICE, UE_MM_SUB_LIMITED_SERVICE };
+    struct ue_mm_ctx mm;
+    size_t i;
+
+    for (i = 0; i < sizeof(keep) / sizeof(keep[0]); i++) {
+        mm_sr_ready(&mm);
+        mm.substate = keep[i];
+        ue_mm_on_no_cell(&mm, 0);
+        assert(mm.substate == UE_MM_SUB_NO_CELL_AVAILABLE);
+        ue_mm_on_cell_found(&mm);
+        assert(mm.substate == keep[i]);
+        assert(mm.procedure == UE_MM_PROC_IDLE && !mm.register_requested);
+        /* a second loss and return, with the substate of the first gone */
+        mm.substate = UE_MM_SUB_NORMAL_SERVICE;
+        ue_mm_on_no_cell(&mm, 0);
+        ue_mm_on_cell_found(&mm);
+        assert(mm.substate == UE_MM_SUB_NORMAL_SERVICE);
+    }
+    mm_sr_ready(&mm);
+    ue_mm_on_no_cell(&mm, 0);
+    ue_mm_on_cell_found(&mm);
+    assert(mm.substate == UE_MM_SUB_NORMAL_SERVICE);
+    mm.substate = UE_MM_SUB_ATTEMPTING_REGISTRATION_UPDATE;
+    ue_mm_on_no_cell(&mm, 0);
+    assert(mm.substate == UE_MM_SUB_ATTEMPTING_REGISTRATION_UPDATE);
+    printf("  NO-CELL-AVAILABLE gives back NON-ALLOWED/LIMITED-SERVICE ok\n");
+}
+
 /* The update after an RRC connection failure is a mobility update of its
  * own trigger (§5.5.1.3.2 f); a periodic update already owed does not
  * start beside it. */
@@ -5989,6 +6028,7 @@ int main(void)
     test_sr_accept_t3540_case_f();
     test_sr_t3512_follows_the_connection();
     test_cell_found_leaves_only_no_cell_available();
+    test_no_cell_remembers_the_substate_before();
     test_ll_failure_update_is_a_mobility_update();
     test_trigger_m_sets_pending_update();
     test_trigger_m_deferred_and_owed();
