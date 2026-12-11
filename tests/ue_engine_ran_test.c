@@ -7844,6 +7844,94 @@ static int reg_request_pdu_status(const uint8_t *nas, size_t len)
 }
 
 /*
+ * Radio off and on with both sessions up: the network's context is gone and
+ * both PDU sessions end (§6.1.1, 24501.txt:10741: no 5GSM procedure without
+ * a 5GMM context). Neither user plane binding survives, the host's or the
+ * IMS one (its PSI is what the IMS context holds until the drop has
+ * unbound it): no used session slot, no PSI left for the Uplink data status,
+ * no user plane set up, each generation moves by one with the radio as
+ * reason. After radio on and a registration, T3540 supervises the N1
+ * connection as after any Accept that sets nothing up, and the IMS session
+ * established again takes the PSI it had before.
+ */
+static void test_radio_off_on_drops_both_user_planes(void)
+{
+    static const uint8_t cuc_ack_req[] = { 0x7e, 0x00, 0x54, 0xd1 };
+    static struct engine_rig r;
+    struct rig_sec s, s2;
+    uint32_t ims0, host0;
+    uint8_t ims_psi;
+    int before, n, an;
+    uint8_t plain[256], acc[64], psi, pti;
+
+    rig_init(&r, "208010123456789");
+    ims_psi = rig_both_sessions_up(&r, &s);
+    assert(ims_psi == 2 && r.e.ctx.up.host_psi == 1);
+    assert(ue_up_user_plane_set_up(&r.e.ctx.up));
+    ims0 = ue_engine_snapshot(&r.e)->ims_session_gen;
+    host0 = ue_engine_snapshot(&r.e)->host_session_gen;
+    r.e.ctx.cfg.data.auto_reconnect = false;
+
+    assert(ue_engine_set_radio(&r.e, false) == 0);
+    (void)rig_settle(&r);
+    printf("  radio off: ims used=%d host bound=%d psis=0x%x set_up=%d "
+           "seen=%d ims gen %u -> %u (%u) host gen %u -> %u (%u)\n",
+           (int)r.e.ctx.up.sessions[ims_psi].used,
+           (int)r.e.ctx.up.has_session,
+           (unsigned)ue_up_session_psis(&r.e.ctx.up),
+           (int)ue_up_user_plane_set_up(&r.e.ctx.up),
+           (int)r.e.ctx.up_active_seen, (unsigned)ims0,
+           (unsigned)ue_engine_snapshot(&r.e)->ims_session_gen,
+           (unsigned)ue_engine_snapshot(&r.e)->ims_release_reason,
+           (unsigned)host0,
+           (unsigned)ue_engine_snapshot(&r.e)->host_session_gen,
+           (unsigned)ue_engine_snapshot(&r.e)->host_release_reason);
+    for (int i = 0; i < 16; i++)
+        assert(!r.e.ctx.up.sessions[i].used);
+    assert(!r.e.ctx.up.has_session);
+    assert(ue_up_session_psis(&r.e.ctx.up) == 0);
+    assert(!ue_up_user_plane_set_up(&r.e.ctx.up));
+    assert(!r.e.ctx.up_active_seen);
+    assert(ue_engine_snapshot(&r.e)->ims_session_gen == ims0 + 1);
+    assert(ue_engine_snapshot(&r.e)->ims_release_reason == UE_DROP_RADIO_OFF);
+    assert(ue_engine_snapshot(&r.e)->host_session_gen == host0 + 1);
+    assert(ue_engine_snapshot(&r.e)->host_release_reason == UE_DROP_RADIO_OFF);
+
+    /* Radio on: the registration runs again; nothing set up, T3540 runs. */
+    setups_wanted = r.setup_completes + 1;
+    assert(ue_engine_set_radio(&r.e, true) == 0);
+    assert(rig_pump(&r, 5000, setups_reached));
+    assert(rig_register(&r, &s2));
+    assert(ue_nas_timer_running(&r.e.ctx.mm.timers.t3540) &&
+           r.e.ctx.mm.t3540_after_accept);
+    assert(!ue_up_user_plane_set_up(&r.e.ctx.up));
+
+    /* The request waits for T3540 (§5.3.1.3 b) until the network signals. */
+    before = r.ul_nas;
+    assert(ue_engine_request_ims_pdu(&r.e) == 0);
+    (void)rig_pump(&r, 300, NULL);
+    (void)rig_settle(&r);
+    assert(r.ul_nas == before);
+    send_protected_settle(&r, &s2, cuc_ack_req, sizeof(cuc_ack_req));
+    assert(!ue_nas_timer_running(&r.e.ctx.mm.timers.t3540));
+    (void)rig_pump(&r, 2000, NULL);
+    (void)rig_settle(&r);
+    assert(r.ul_nas >= before + 2);
+    n = rig_unprotect_ul(&r, &s2, plain, sizeof(plain));
+    assert(n > 0 && ul_sm_type(plain, n, &psi, &pti) == SM_MT_EST_REQUEST);
+    assert(psi == ims_psi);
+    an = build_pdu_accept(acc, sizeof(acc), psi, pti);
+    assert(an > 0);
+    send_sm_settle(&r, &s2, psi, acc, (size_t)an);
+    assert(r.e.ctx.sm_ims.state == UE_SM_ACTIVE &&
+           r.e.ctx.up.sessions[ims_psi].used);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  radio off and on drops both user planes ok\n");
+}
+
+/*
  * A registration update rejected #9 (TS 24.501 §5.5.1.3.5, 24501.txt:
  * 8875: "The UE shall enter the state 5GMM-DEREGISTERED"; NOTE 5, 8878:
  * the PDU sessions are to be re-established) while the host and IMS
@@ -23150,6 +23238,7 @@ static void run_early_tests(void)
     test_release_command_bumps_gen_and_unbinds();
     test_t3582_chain_reaches_update();
     test_drop_idempotent();
+    test_radio_off_on_drops_both_user_planes();
     test_reject9_on_update_ends_ims_session();
     test_reject22_on_update_keeps_sessions();
     test_cause9_on_update_reregisters_with_suci();

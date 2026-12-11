@@ -2953,6 +2953,13 @@ static void engine_forget_network_context(struct ue_context *ctx,
         return;
     engine_reset_rrc_tracking(ctx);
     engine_clear_nas_identity_context(ctx);
+    /*
+     * Both sessions end first: the IMS drop unbinds the user plane on the
+     * PSI its context holds, which clearing the runtime would zero, and the
+     * SM contexts' asks and procedure state are what the drops read.
+     */
+    engine_drop_session(ctx, UE_SESS_INTERNET, why, 0);
+    engine_drop_session(ctx, UE_SESS_IMS, why, 0);
     engine_clear_sm_runtime(ctx);
     /* On failure (logged) the previous STI, also entropy-drawn, stays. */
     (void)ue_ran_transport_refresh_sti(&ctx->ran);
@@ -2978,9 +2985,6 @@ static void engine_forget_network_context(struct ue_context *ctx,
     ue_bo_on_retry_event(&ctx->backoffs, &ctx->prof[0].impl,
                          UE_RETRY_RADIO_CYCLE);
     ue_bo_on_retry_event(NULL, &ctx->prof[1].impl, UE_RETRY_RADIO_CYCLE);
-
-    engine_drop_session(ctx, UE_SESS_INTERNET, why, 0);
-    engine_drop_session(ctx, UE_SESS_IMS, why, 0);
 }
 
 /*
