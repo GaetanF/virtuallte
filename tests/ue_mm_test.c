@@ -2092,9 +2092,14 @@ static void test_update_waits_for_t3540_after_accept(void)
     mm_registered_idle_procedure(&mm);
     ue_mm_start_t3540_after_accept(&mm, 1000);
     ue_mm_request_periodic_update(&mm);
-    assert(mm.procedure == UE_MM_PROC_IDLE);
+    assert(mm.procedure == UE_MM_PROC_IDLE && mm.register_requested &&
+           ue_nas_timer_running(&mm.timers.t3540));
+    assert(ue_mm_tick(&mm, 1000 + UE_MM_T3540_MS - 1, &connected) ==
+           UE_MM_ACT_NONE);                       /* not before the expiry */
+    assert(mm.procedure == UE_MM_PROC_IDLE && mm.register_requested);
     assert(ue_mm_tick(&mm, 1000 + UE_MM_T3540_MS, &connected) &
            UE_MM_ACT_LOCAL_RELEASE_N1);
+    assert(!ue_nas_timer_running(&mm.timers.t3540) && mm.register_requested);
 
     /* A change of the TAI stops T3540 and the update goes. */
     mm_registered_idle_procedure(&mm);

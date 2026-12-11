@@ -906,6 +906,7 @@ uint64_t ue_mm_next_deadline(const struct ue_mm_ctx *mm)
 void ue_mm_init(struct ue_mm_ctx *mm, bool radio_on, bool sim_present)
 {
     mm->substate = UE_MM_SUB_NONE;
+    mm->substate_before_no_cell = UE_MM_SUB_NONE;
     mm->update_status = UE_5U2_NOT_UPDATED;
     mm->procedure = UE_MM_PROC_IDLE;
     mm->proc_step = UE_MM_STEP_NONE;
