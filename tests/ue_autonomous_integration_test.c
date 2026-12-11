@@ -701,9 +701,15 @@ static void loopback_handle(struct loopback *lb, const uint8_t *wire,
     } else if (lb->security && plen >= 10 && plain[2] == 0x67 &&
                plain[6] == 0x2e && plain[9] == NAS_MSG_PDU_SESSION_EST_REQUEST) {
         uint8_t psi = plain[7], pti = plain[8];
-        uint8_t accept[] = { 0x7e,0,NAS_MSG_DL_NAS_TRANSPORT,1,0,14,
+        /* Authorized QoS rules (§9.11.4.13): the default rule, QRI 1, create,
+         * DQR, one bidirectional match-all filter, precedence 255, QFI 1;
+         * Session-AMBR (§9.11.4.14): 1000 Mbps each way. */
+        uint8_t accept[] = { 0x7e,0,NAS_MSG_DL_NAS_TRANSPORT,1,0,30,
                              0x2e,psi,pti,NAS_MSG_PDU_SESSION_EST_ACCEPT,
-                             1,0,0,0,0x29,5,1,10,0,0,1 };
+                             1,
+                             0,9, 1,0,6,0x31,0x31,1,1,0xff,1,
+                             6, 6,3,0xe8,6,3,0xe8,
+                             0x29,5,1,10,0,0,1 };
         send_protected(lb->fd, &lb->ue, 2, lb->seq++, accept, sizeof(accept),
                        &lb->keys);
         if (psi == 1) {

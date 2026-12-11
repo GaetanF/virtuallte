@@ -18345,37 +18345,302 @@ static void test_establishment_accept_with_flow_descriptions(void)
     printf("  the Accept's flow descriptions are in the model ok\n");
 }
 
-/* A rules IE of length 0 (a core with no rule to give, as tools/bench's
- * fake core) is read as no rules: the session is up, its model empty. */
-static void test_establishment_accept_empty_rules_ie_keeps_empty_model(void)
+static const uint8_t qv_dflt1[] = { 0x01, 0x00, 0x06, 0x31, 0x31, 0x01, 0x01,
+                                    0xff, 0x01 };
+
+/* An Accept (table 8.3.2.1.1) whose Authorized QoS rules IE is `rules`, with
+ * the LV-E length `declared` (the rules' own length when negative). */
+static int accept_with_rules(uint8_t *b, uint8_t psi, uint8_t pti,
+                             const uint8_t *rules, size_t rl, int declared)
+{
+    static const uint8_t tail[] = {
+        0x06, 0x06, 0x03, 0xe8, 0x06, 0x03, 0xe8,
+        0x29, 0x05, 0x01, 0x0a, 0x00, 0x00, 0x02,
+    };
+    size_t l = declared < 0 ? rl : (size_t)declared;
+    int n = 0;
+
+    b[n++] = 0x2e; b[n++] = psi; b[n++] = pti; b[n++] = 0xc2;
+    b[n++] = 0x11;
+    b[n++] = (uint8_t)(l >> 8); b[n++] = (uint8_t)l;
+    memcpy(b + n, rules, rl);
+    n += (int)rl;
+    memcpy(b + n, tail, sizeof(tail));
+    return n + (int)sizeof(tail);
+}
+
+/* The host's establishment request of an engine that wants data, read. */
+static void host_est_request(struct engine_rig *r, struct rig_sec *s,
+                             uint8_t *psi, uint8_t *pti)
+{
+    uint8_t plain[256];
+    int before = r->ul_nas, n;
+
+    r->e.ctx.data_wanted = true;
+    (void)rig_settle(r);
+    assert(rig_wait_ul(r, before, 3000));
+    n = rig_unprotect_ul(r, s, plain, sizeof(plain));
+    assert(n > 0 && ul_sm_type(plain, n, psi, pti) == SM_MT_EST_REQUEST);
+}
+
+/*
+ * §7.5.3 a) (24501.txt:14318-14319): an error in a mandatory IE of the
+ * Accept makes the UE release with #96. The Authorized QoS rules IE has a
+ * minimum length of 7 octets, so a length of 0 is such an error (§9.11.4.13),
+ * and so is a length that overruns the message. The release is the UE's own
+ * (an involuntary loss with the UE's cause, the user's wish untouched) and
+ * the model stays empty.
+ */
+static void accept_bad_rules_ie_releases_96(bool overrun)
 {
     static struct engine_rig r;
     struct rig_sec s;
-    uint8_t plain[256], acc[32], psi, pti;
-    int before, n, an = 0;
+    uint8_t acc[64], psi, pti;
+    struct mod_ul u;
+    int before, an;
+
+    rig_init(&r, "208010123456789");
+    assert(rig_register(&r, &s));
+    host_est_request(&r, &s, &psi, &pti);
+    if (overrun)
+        an = accept_with_rules(acc, psi, pti, qv_dflt1, sizeof(qv_dflt1),
+                               0x0100);
+    else
+        an = accept_with_rules(acc, psi, pti, qv_dflt1, 0, 0);
+    before = r.ul_nas;
+    send_sm_settle(&r, &s, psi, acc, (size_t)an);
+    u = next_sm_ul(&r, &s, before);
+    printf("  %s rules IE: UL type 0x%02x cause IEI 0x%02x value %u\n",
+           overrun ? "overrunning" : "empty", (unsigned)u.type,
+           (unsigned)u.o10, (unsigned)u.o11);
+    assert(u.type == SM_MT_REL_REQUEST && u.psi == psi);
+    assert(u.o10 == 0x59 && u.o11 == 96);
+    assert(model_empty(&r.e.ctx.qos[0]));
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+}
+
+static void test_establishment_accept_empty_rules_ie_releases_96(void)
+{
+    accept_bad_rules_ie_releases_96(false);
+    printf("  an empty QoS rules IE releases with #96 ok\n");
+}
+
+static void test_establishment_accept_overrunning_rules_ie_releases_96(void)
+{
+    accept_bad_rules_ie_releases_96(true);
+    printf("  a QoS rules IE overrunning the message releases with #96 ok\n");
+}
+
+/*
+ * §6.4.1.3 a) 4 (24501.txt:12868-12882): "the rule operation is an operation
+ * other than create" for a rule that is not the default QoS rule is answered
+ * by a modification request deleting that rule, not by a release. The
+ * session stays up with the default rule alone, the repair is stored for
+ * the request, and the back-off is reset like for any kept session.
+ */
+static void accept_bad_nondefault_rule_is_repaired(const uint8_t *bad,
+                                                   size_t bl, uint8_t qri,
+                                                   uint8_t cause)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint8_t acc[96], rules[32], psi, pti;
+    int before, an;
+
+    rig_init(&r, "208010123456789");
+    assert(rig_register(&r, &s));
+    host_est_request(&r, &s, &psi, &pti);
+    memcpy(rules, qv_dflt1, sizeof(qv_dflt1));
+    memcpy(rules + sizeof(qv_dflt1), bad, bl);
+    an = accept_with_rules(acc, psi, pti, rules, sizeof(qv_dflt1) + bl, -1);
+    r.e.ctx.bo_impl_host.step = 3;
+    before = r.ul_nas;
+    send_sm_settle(&r, &s, psi, acc, (size_t)an);
+    assert(rig_pump(&r, 2000, sm_active));
+    (void)rig_settle(&r);
+    assert(r.ul_nas == before);
+    assert(r.e.ctx.sm.state == UE_SM_ACTIVE && r.e.ctx.sm.rel_req_cause == 0);
+    assert(r.e.ctx.qos[0].n_rules == 1 && r.e.ctx.qos[0].rules[0].dqr);
+    assert(r.e.ctx.qos_repair[0].pending &&
+           r.e.ctx.qos_repair[0].res.n_repair_qri == 1 &&
+           r.e.ctx.qos_repair[0].res.repair_qri[0] == qri &&
+           r.e.ctx.qos_repair[0].res.cause == cause);
+    assert(r.e.ctx.bo_impl_host.step == 0);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+}
+
+static void test_establishment_accept_bad_nondefault_rule_is_repaired(void)
+{
+    /* a) 4: an operation other than create, #83 */
+    accept_bad_nondefault_rule_is_repaired(qv_mod_absent, sizeof(qv_mod_absent),
+                                           5, 83);
+    /* b) 1: create with an empty packet filter list, #84 */
+    {
+        static const uint8_t nopf[] = { 0x02, 0x00, 0x03, 0x20, 0x02, 0x02 };
+
+        accept_bad_nondefault_rule_is_repaired(nopf, sizeof(nopf), 2, 84);
+    }
+    printf("  a bad non-default rule in the Accept is repaired, not released "
+           "ok\n");
+}
+
+/*
+ * The release for a QoS error is the UE's own and not the user's: the
+ * network's Release Command that answers it ends the session as an
+ * involuntary loss (UE_DROP_QOS_ERROR) with the UE's cause (#83 here: the
+ * Accept has no default rule), whatever cause the command carries, and the
+ * user's wish stays. Host and IMS.
+ */
+static void qos_release_is_involuntary(bool ims)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint8_t acc[96], plain[256], psi, pti, rpti, rpsi;
+    struct mod_ul u;
+    int before, an, n;
+    const struct ue_engine_snapshot *sn;
 
     rig_init(&r, "208010123456789");
     assert(rig_register(&r, &s));
     before = r.ul_nas;
-    r.e.ctx.data_wanted = true;
-    (void)rig_settle(&r);
-    assert(rig_wait_ul(&r, before, 3000));
-    n = rig_unprotect_ul(&r, &s, plain, sizeof(plain));
-    assert(n > 0 && ul_sm_type(plain, n, &psi, &pti) == SM_MT_EST_REQUEST);
-    acc[an++] = 0x2e; acc[an++] = psi; acc[an++] = pti; acc[an++] = 0xc2;
-    acc[an++] = 0x01;                       /* IPv4, SSC mode 1 */
-    acc[an++] = 0; acc[an++] = 0;           /* authorized QoS rules: length 0 */
-    acc[an++] = 0;                          /* Session-AMBR: empty */
-    acc[an++] = 0x29; acc[an++] = 5; acc[an++] = 1;
-    acc[an++] = 10; acc[an++] = 0; acc[an++] = 0; acc[an++] = 2;
+    if (ims) {
+        assert(ue_engine_request_ims_pdu(&r.e) == 0);
+        (void)rig_settle(&r);
+        assert(rig_wait_ul(&r, before, 3000));
+        n = rig_unprotect_ul(&r, &s, plain, sizeof(plain));
+        assert(n > 0 && ul_sm_type(plain, n, &psi, &pti) == SM_MT_EST_REQUEST);
+    } else {
+        host_est_request(&r, &s, &psi, &pti);
+    }
+    an = accept_with_rules(acc, psi, pti, qv_create2, sizeof(qv_create2), -1);
+    before = r.ul_nas;
     send_sm_settle(&r, &s, psi, acc, (size_t)an);
-    assert(rig_pump(&r, 2000, sm_active));
-    assert(r.e.ctx.up.has_session && model_empty(&r.e.ctx.qos[0]));
-    assert(r.e.ctx.sm.state == UE_SM_ACTIVE && !r.e.ctx.sm.disconnect_requested);
+    u = next_sm_ul(&r, &s, before);
+    assert(u.type == SM_MT_REL_REQUEST && u.psi == psi);
+    assert(u.o10 == 0x59 && u.o11 == 83);
+    rpti = u.pti;
+    rpsi = u.psi;
+    send_release_command(&r, &s, rpsi, rpti, 36);
+    (void)rig_settle(&r);
+    sn = ue_engine_snapshot(&r.e);
+    printf("  QoS release (%s): reason %u cause %u, data_wanted %d\n",
+           ims ? "IMS" : "host",
+           (unsigned)(ims ? sn->ims_release_reason : sn->host_release_reason),
+           (unsigned)(ims ? sn->ims_release_cause : sn->host_release_cause),
+           (int)r.e.ctx.data_wanted);
+    if (ims) {
+        assert(sn->ims_release_reason == UE_DROP_QOS_ERROR &&
+               sn->ims_release_cause == 83);
+        assert(r.e.ctx.sm_ims.state == UE_SM_INACTIVE);
+    } else {
+        assert(sn->host_release_reason == UE_DROP_QOS_ERROR &&
+               sn->host_release_cause == 83);
+        assert(r.e.ctx.sm.state == UE_SM_INACTIVE);
+        assert(r.e.ctx.data_wanted);
+    }
 
     (void)ue_engine_set_radio(&r.e, false);
     rig_deinit(&r);
-    printf("  an empty QoS rules IE leaves the model empty, session up ok\n");
+}
+
+static void test_qos_release_is_an_involuntary_loss(void)
+{
+    qos_release_is_involuntary(false);
+    qos_release_is_involuntary(true);
+    printf("  a QoS-error release is an involuntary loss with the UE's "
+           "cause: host and IMS ok\n");
+}
+
+/*
+ * A core that answers every request with the same bad Accept (an empty rules
+ * IE, #96): the session is released each time, and the next request is held
+ * by the implementation back-off, which the Accept does not reset: 2 s
+ * doubling, then blocked until an event after the cap rule, never a tight
+ * loop. Host and IMS.
+ */
+static void qos_error_loop_is_bounded(bool ims)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    struct ue_bo_impl *impl;
+    struct ue_sm_ctx *sm;
+    uint8_t acc[64], plain[256], psi, pti;
+    uint64_t last_req = 0, t;
+    int n_req = 0, ul0, n, i, an;
+    int last_ul;
+
+    rig_init(&r, "208010123456789");
+    assert(rig_register(&r, &s));
+    impl = ims ? &r.e.ctx.bo_impl_ims : &r.e.ctx.bo_impl_host;
+    sm = ims ? &r.e.ctx.sm_ims : &r.e.ctx.sm;
+    if (!ims)
+        r.e.ctx.data_wanted = true;
+    else
+        assert(ue_engine_request_ims_pdu(&r.e) == 0);
+    ul0 = last_ul = r.ul_nas;
+    (void)ul0;
+    for (i = 0; i < 4000 && !(impl->blocked_until_event &&
+                              sm->state == UE_SM_INACTIVE); i++) {
+        (void)rig_run_until(&r, 500, 500, NULL);
+        (void)rig_settle(&r);
+        if (r.ul_nas == last_ul) {
+            if (ims && r.e.ctx.sm_ims.state == UE_SM_INACTIVE &&
+                !impl->blocked_until_event)
+                (void)ue_engine_request_ims_pdu(&r.e);
+            continue;
+        }
+        last_ul = r.ul_nas;
+        n = rig_unprotect_ul(&r, &s, plain, sizeof(plain));
+        assert(n > 0);
+        switch (ul_sm_type(plain, n, &psi, &pti)) {
+        case SM_MT_EST_REQUEST:
+            t = rig_now(&r);
+            if (n_req) {
+                printf("    request %d after %llu ms\n", n_req + 1,
+                       (unsigned long long)(t - last_req));
+                assert(t - last_req >= 1900);   /* never a tight loop */
+            }
+            last_req = t;
+            n_req++;
+            an = accept_with_rules(acc, psi, pti, qv_dflt1, 0, 0);
+            send_sm_settle(&r, &s, psi, acc, (size_t)an);
+            break;
+        case SM_MT_REL_REQUEST:
+            assert(plain[10] == 0x59 && plain[11] == 96);
+            send_release_command(&r, &s, psi, pti, 36);
+            break;
+        default:
+            break;
+        }
+    }
+    assert(impl->blocked_until_event);
+    assert(impl->last_cause == 0xFE);
+    assert(n_req >= 4 && n_req <= 12);
+    /* the Release Complete of the last release goes first */
+    (void)rig_run_until(&r, 1000, 100, NULL);
+    (void)rig_settle(&r);
+    /* blocked for good: ten minutes bring nothing */
+    last_ul = r.ul_nas;
+    (void)rig_run_until(&r, 600000, 1000, NULL);
+    (void)rig_settle(&r);
+    assert(r.ul_nas == last_ul);
+    printf("  %s: %d requests, then blocked until an event\n",
+           ims ? "IMS" : "host", n_req);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+}
+
+static void test_qos_error_loop_is_bounded_by_the_back_off(void)
+{
+    qos_error_loop_is_bounded(false);
+    qos_error_loop_is_bounded(true);
+    printf("  a core that always sends the same bad Accept: back-off, then "
+           "blocked: host and IMS ok\n");
 }
 
 /*
@@ -19158,7 +19423,11 @@ int main(void)
     test_establishment_accept_builds_model();
     test_establishment_accept_with_flow_descriptions();
     test_establishment_accept_without_default_rule_releases();
-    test_establishment_accept_empty_rules_ie_keeps_empty_model();
+    test_establishment_accept_empty_rules_ie_releases_96();
+    test_establishment_accept_overrunning_rules_ie_releases_96();
+    test_establishment_accept_bad_nondefault_rule_is_repaired();
+    test_qos_release_is_an_involuntary_loss();
+    test_qos_error_loop_is_bounded_by_the_back_off();
     printf("ue_engine_ran_test: all passed\n");
     return 0;
 }

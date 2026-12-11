@@ -140,6 +140,10 @@ enum ue_drop_reason {
                              * cause): released locally */
     UE_DROP_LOCAL_END,      /* a release with nothing to send (no PSI to name):
                              * released locally, no timer ran */
+    UE_DROP_QOS_ERROR,      /* the release the UE asked for itself because of
+                             * a QoS error (#83, #84, #44, #45, #26, #96):
+                             * an involuntary loss, not the user's; the
+                             * recorded cause is the UE's own */
 };
 
 enum ue_reject_class {

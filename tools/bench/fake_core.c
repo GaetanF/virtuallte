@@ -323,8 +323,18 @@ static void accept_pdu_session(struct ue *u, uint8_t psi, uint8_t pti)
     m[n++] = 0x2e; m[n++] = psi; m[n++] = pti;
     m[n++] = NAS_MSG_PDU_SESSION_EST_ACCEPT;
     m[n++] = 1;                     /* IPv4, SSC mode 1 */
-    m[n++] = 0; m[n++] = 0;         /* authorized QoS rules: none */
-    m[n++] = 0;                     /* session AMBR: empty */
+    {
+        /* authorized QoS rules (TS 24.501 §9.11.4.13): the default rule, QRI
+         * 1, create, DQR, one bidirectional match-all filter, precedence
+         * 255, QFI 1; session AMBR (§9.11.4.14): 1000 Mbps each way */
+        static const uint8_t qos[] = {
+            0, 9, 1, 0, 6, 0x31, 0x31, 1, 1, 0xff, 1,
+            6, 6, 3, 0xe8, 6, 3, 0xe8,
+        };
+
+        memcpy(m + n, qos, sizeof(qos));
+        n += sizeof(qos);
+    }
     m[n++] = 0x29; m[n++] = 5; m[n++] = 1;
     memcpy(m + n, ip, 4); n += 4;
     if (ims) {

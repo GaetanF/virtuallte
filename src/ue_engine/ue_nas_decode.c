@@ -1090,15 +1090,18 @@ static int decode_sm_message(const uint8_t *pdu, size_t len,
          * type (bits 3-1) and the SSC mode, then the Authorized QoS rules
          * (LV-E), the Session-AMBR (LV), then the optional IEs.
          */
-        if (len >= 7) {
+        if (len >= 5)
+            event->pdu_session_type = pdu[4] & 0x07;
+        if (len < 7) {
+            event->qos_rules_malformed = true;
+        } else {
             size_t qp = 5;
             size_t ql = ((size_t)pdu[qp] << 8) | pdu[qp + 1];
 
-            event->pdu_session_type = pdu[4] & 0x07;
-            if (ql <= len - qp - 2) {
-                /* A rules IE of length 0 carries no rule (a core that has
-                 * none to give): read as no rules, not as a syntax error. */
-                event->has_qos_rules = ql > 0;
+            if (ql > len - qp - 2) {
+                event->qos_rules_malformed = true;
+            } else {
+                event->has_qos_rules = true;
                 event->qos_rules = pdu + qp + 2;
                 event->qos_rules_len = ql;
                 qp += 2 + ql;
@@ -1109,67 +1112,6 @@ static int decode_sm_message(const uint8_t *pdu, size_t len,
                                sizeof(event->session_ambr));
                     }
                     walk_sm_qos_ies(pdu, len, qp + 1 + pdu[qp], false, event);
-                }
-            }
-        }
-        /*
-         * PDU Session Establishment Accept (TS 24.501 §8.3.2.1):
-         *   Byte 4: Selected PDU session type + SSC mode (combined byte)
-         *   Byte 5: Authorized QoS rules length (LV-E, 2 bytes length)
-         *   ... then various optional IEs
-         *
-         * We need to find the PDU Address IE (IEI = 0x29, TLV):
-         *   IEI(1) + Length(1) + Type(1) + Address(4 for IPv4)
-         *
-         * Simplified scan for PDU Address IE.
-         */
-        if (len >= 5) {
-            /* Skip mandatory IEs to find PDU Address */
-            size_t pos = 4;
-
-            /* Byte 4: selected session type + SSC (1 byte) */
-            pos++;
-
-            /* Authorized QoS rules: LV-E (2 byte length prefix) */
-            if (pos + 2 <= len) {
-                uint16_t qos_len = ((uint16_t)pdu[pos] << 8) | pdu[pos + 1];
-                pos += 2 + qos_len;
-            }
-
-            /* Session AMBR: LV (1 byte length prefix) */
-            if (pos + 1 <= len) {
-                uint8_t ambr_len = pdu[pos];
-                pos += 1 + ambr_len;
-            }
-
-            /* Now scan optional IEs for PDU Address (IEI=0x29) */
-            while (pos + 2 < len) {
-                uint8_t iei = pdu[pos];
-                if (iei == 0x29) {
-                    /* PDU Address: TLV */
-                    uint8_t addr_ie_len = pdu[pos + 1];
-                    if (pos + 2 + addr_ie_len <= len && addr_ie_len >= 5) {
-                        event->has_pdu_address = true;
-                        event->pdu_addr_type = pdu[pos + 2];
-                        if (event->pdu_addr_type == 1 && addr_ie_len >= 5) {
-                            /* IPv4: type(1) + addr(4) */
-                            memcpy(event->ipv4_addr, pdu + pos + 3, 4);
-                        }
-                    }
-                    break;
-                }
-
-                /*
-                 * Skip unknown TLV IE. IEI top nibble determines format:
-                 *   If bit 7 set (>=0x80): TV format, 1 byte total for type 1
-                 *   Otherwise: TLV format
-                 */
-                if (iei >= 0x80) {
-                    pos += 1;  /* Type 1 TV: just the IEI byte */
-                } else {
-                    if (pos + 1 >= len) break;
-                    uint8_t ie_len = pdu[pos + 1];
-                    pos += 2 + ie_len;
                 }
             }
         }
