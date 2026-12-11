@@ -15,6 +15,7 @@
 #include "ue_nas_decode.h"
 #include "ue_nas_encode.h"
 #include "ue_nas_security.h"
+#include "ue_network_adapter.h"
 #include "ue_ran_transport.h"
 #include "ue_rrc.h"
 #include "ue_sm.h"
@@ -1208,12 +1209,22 @@ static void engine_bo_key(const struct ue_context *ctx,
     (void)engine_serving_plmn_bytes(ctx, k->plmn);
     memcpy(k->dnn, sm->active_dnn, sizeof(k->dnn) - 1);
     k->sst = sm->s_nssai_sst;
-    if (strcmp(sm->pdu_type, "ipv4") == 0)
-        k->pdu_type = 1;
-    else if (strcmp(sm->pdu_type, "ipv6") == 0)
-        k->pdu_type = 2;
-    else if (strcmp(sm->pdu_type, "ipv4v6") == 0)
-        k->pdu_type = 3;
+    /* The type the request carries, as it is encoded there. */
+    k->pdu_type = ue_network_pdu_type_from_string(sm->pdu_type);
+}
+
+/*
+ * The block a #28 reject puts on a PDU session type ends when the profile's
+ * PDU session type for that DNN is another one (24501.txt:13399: another
+ * PDU session type may be sent): the type back again is then free.
+ */
+static void engine_bo_profile_type_changed(struct ue_context *ctx,
+                                           const struct ue_sm_ctx *sm)
+{
+    struct ue_bo_key k;
+
+    engine_bo_key(ctx, sm, &k);
+    ue_bo_on_pdu_type_set(&ctx->backoffs, &k);
 }
 
 /*
@@ -1360,9 +1371,9 @@ static void engine_on_est_reject(struct ue_context *ctx,
             engine_bo_start_nw_timer(ctx, sm, cause, bo_ms, now_ms);
         return;
     case 28:
+        /* The request always carries a PDU session type IE (an unknown
+         * profile string goes out as IPv4), so the text applies. */
         engine_bo_key(ctx, sm, &k);
-        if (k.pdu_type == 0)
-            return;
         ue_bo_add(&ctx->backoffs, UE_BO_PDU_TYPE, &k, 28, UE_BO_FOREVER,
                   true, now_ms);
         LOG_INF(SM, "PDU session type %u not sent again for dnn %s "
@@ -4720,6 +4731,10 @@ static int engine_real_tick(struct ue_context *ctx, uint64_t now_ms)
      */
     /* The back-off timers that ran out (§6.2.7, §6.2.8). */
     ue_bo_on_tick(&ctx->backoffs, now_ms);
+    /* A profile whose PDU session type changed is no longer the one a
+     * #28 reject named (24501.txt:13399). */
+    engine_bo_profile_type_changed(ctx, &ctx->sm);
+    engine_bo_profile_type_changed(ctx, &ctx->sm_ims);
     /*
      * The host's de-registration, then its attach, at the engine's time
      * (T3521 starts on the request).

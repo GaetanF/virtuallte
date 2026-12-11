@@ -22,6 +22,13 @@ struct ue_ran_transport_ctx;
 struct ue_nas_security_ctx;
 
 /* Submit MM REGISTRATION REQUEST via RAN transport. */
+/*
+ * The PDU session type code (§9.11.4.11) the establishment request carries
+ * for a profile's type string: 1 IPv4, 2 IPv6, 3 IPv4v6; anything else,
+ * empty included, goes out as IPv4.
+ */
+uint8_t ue_network_pdu_type_from_string(const char *pdu_type);
+
 struct ue_mm_registration_result ue_network_mm_submit_registration(
     const struct ue_mm_registration_request *req);
 

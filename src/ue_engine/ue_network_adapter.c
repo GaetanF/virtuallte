@@ -88,7 +88,7 @@ static int send_nas_in_rrc(const uint8_t *nas_pdu, int nas_len)
 /*
  * Map pdu_type string ("ipv4", "ipv6", "ipv4v6") to NAS PDU session type byte.
  */
-static uint8_t pdu_type_from_string(const char *pdu_type)
+uint8_t ue_network_pdu_type_from_string(const char *pdu_type)
 {
     if (!pdu_type || pdu_type[0] == '\0')
         return 1;  /* default IPv4 */
@@ -164,7 +164,7 @@ struct ue_sm_pdu_session_est_result ue_network_sm_submit_establish(
     psi = (req->pdu_session_id > 0 && req->pdu_session_id <= 15)
           ? (uint8_t)req->pdu_session_id : 1;
     pti = req->pti ? req->pti : 1;
-    pdu_type = pdu_type_from_string(req->pdu_type);
+    pdu_type = ue_network_pdu_type_from_string(req->pdu_type);
     request_type = (req->request_type == UE_SM_PDU_REQUEST_EXISTING) ? 2 : 1;
 
     nas_len = ue_nas_encode_pdu_session_est_request(

@@ -297,3 +297,23 @@ void ue_bo_on_nw_dereg_rereg(struct ue_sm_backoffs *b)
                 "re-registration required)");
     }
 }
+
+void ue_bo_on_pdu_type_set(struct ue_sm_backoffs *b, const struct ue_bo_key *k)
+{
+    bool dropped = false;
+
+    if (!b || !k)
+        return;
+    for (unsigned i = 0; i < UE_BO_ENTRIES && b->e[i].used;) {
+        if (b->e[i].scope == UE_BO_PDU_TYPE &&
+            strncasecmp(b->e[i].key.dnn, k->dnn, sizeof(k->dnn)) == 0 &&
+            b->e[i].key.pdu_type != k->pdu_type) {
+            bo_remove(b, i);
+            dropped = true;
+        } else {
+            i++;
+        }
+    }
+    if (dropped)
+        b->gen++;
+}

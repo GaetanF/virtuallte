@@ -12158,9 +12158,8 @@ static void bo_key_of(struct engine_rig *r, const struct ue_sm_ctx *sm,
     strcpy(k.dnn, sm->active_dnn);
     k.sst = sm->s_nssai_sst;
     /* §9.11.4.11: IPv4 1, IPv6 2, IPv4v6 3 */
-    k.pdu_type = strcmp(sm->pdu_type, "ipv4") == 0 ? 1 :
-                 strcmp(sm->pdu_type, "ipv6") == 0 ? 2 :
-                 strcmp(sm->pdu_type, "ipv4v6") == 0 ? 3 : 0;
+    k.pdu_type = strcmp(sm->pdu_type, "ipv6") == 0 ? 2 :
+                 strcmp(sm->pdu_type, "ipv4v6") == 0 ? 3 : 1;   /* else IPv4 */
     *kp = k;
 }
 
@@ -12540,7 +12539,7 @@ static void test_nw_dereg_rereg_clears_backoffs(void)
                   rig_now(&r) + 600000, true, 0);
         ue_bo_add(&r.e.ctx.backoffs, UE_BO_PLMN_DNN_SNSSAI, &k, 31,
                   rig_now(&r) + 600000, true, 0);
-        k27.pdu_type = 2;       /* IPv6: not the host's (IPv4) */
+        k27.pdu_type = 1;       /* the host's own type (IPv4) */
         strcpy(k27.dnn, "internet");
         ue_bo_add(&r.e.ctx.backoffs, UE_BO_PDU_TYPE, &k27, 28, UINT64_MAX,
                   true, 0);
@@ -12556,7 +12555,8 @@ static void test_nw_dereg_rereg_clears_backoffs(void)
             assert(r.e.ctx.backoffs.e[0].used &&
                    r.e.ctx.backoffs.e[0].scope == UE_BO_PDU_TYPE &&
                    !r.e.ctx.backoffs.e[1].used);
-            assert(!bo_blocked(&r, &r.e.ctx.sm));
+            /* The block on the type is no timer: it stays and holds. */
+            assert(bo_blocked(&r, &r.e.ctx.sm));
         } else {
             assert(r.e.ctx.backoffs.gen == gen);
             assert(r.e.ctx.backoffs.e[5].used);
@@ -17494,6 +17494,7 @@ static void test_28_blocks_same_pdu_type_only(void)
     struct rig_sec s;
     uint8_t plain[256], psi, pti, p2, t2;
     const struct ue_bo_entry *e;
+    uint32_t gen0;
     int before, n;
 
     est_started(&r, &s, &psi, &pti);
@@ -17513,6 +17514,7 @@ static void test_28_blocks_same_pdu_type_only(void)
     assert(r.ul_nas == before && r.e.ctx.sm.state == UE_SM_INACTIVE);
 
     /* The profile's type changes to IPv6: allowed, and it leaves. */
+    gen0 = r.e.ctx.backoffs.gen;
     strcpy(r.e.ctx.sm.pdu_type, "ipv6");
     assert(!bo_blocked(&r, &r.e.ctx.sm));
     assert(ue_engine_request_connect(&r.e, "internet") == 0);
@@ -17520,11 +17522,29 @@ static void test_28_blocks_same_pdu_type_only(void)
     n = rig_unprotect_ul(&r, &s, plain, sizeof(plain));
     assert(n > 0 && ul_sm_type(plain, n, &p2, &t2) == SM_MT_EST_REQUEST);
 
-    /* The block is the network's: the radio cycle does not lift it. */
+    /* The profile's type back to IPv4: the old #28 block is gone, the type
+     * is free again (24501.txt:13399: the block is for the type sent). */
+    assert(!bo_entry(&r, UE_BO_PDU_TYPE) && r.e.ctx.backoffs.gen == gen0 + 1);
     strcpy(r.e.ctx.sm.pdu_type, "ipv4");
+    rig_tick(&r);
+    assert(!bo_entry(&r, UE_BO_PDU_TYPE) && !bo_blocked(&r, &r.e.ctx.sm));
+    assert(r.e.ctx.backoffs.gen == gen0 + 1);
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+
+    /* The block is the network's: the radio cycle does not lift it, nor does
+     * a host connect. An empty profile type goes out as IPv4 and is the
+     * type blocked. */
+    est_started(&r, &s, &psi, &pti);
+    r.e.ctx.sm.pdu_type[0] = '\0';
+    send_est_reject(&r, &s, psi, pti, 28, -1);
+    e = bo_entry(&r, UE_BO_PDU_TYPE);
+    assert(e && e->key.pdu_type == 1 && bo_blocked(&r, &r.e.ctx.sm));
     (void)ue_engine_set_radio(&r.e, false);
     (void)ue_engine_set_radio(&r.e, true);
     assert(bo_entry(&r, UE_BO_PDU_TYPE) && bo_blocked(&r, &r.e.ctx.sm));
+    assert(ue_engine_request_connect(&r.e, "internet") == 0);
+    assert(bo_entry(&r, UE_BO_PDU_TYPE));
     (void)ue_engine_set_radio(&r.e, false);
     rig_deinit(&r);
     printf("  #28 blocks the same PDU session type only ok\n");

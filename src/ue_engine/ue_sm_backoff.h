@@ -141,4 +141,11 @@ void ue_bo_on_radio_cycle(struct ue_sm_backoffs *b);
  */
 void ue_bo_on_nw_dereg_rereg(struct ue_sm_backoffs *b);
 
+/*
+ * The profile's PDU session type for a DNN is the key's: a block on any
+ * other type for that DNN ends (24501.txt:13399, "another PDU session
+ * type"). gen moves when one went.
+ */
+void ue_bo_on_pdu_type_set(struct ue_sm_backoffs *b, const struct ue_bo_key *k);
+
 #endif

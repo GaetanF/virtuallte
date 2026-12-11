@@ -394,6 +394,31 @@ static void test_replace_and_full_table(void)
            "network's soonest ending is the last resort ok\n");
 }
 
+/* A block on a PDU session type ends when the profile's type for the DNN is
+ * another one (24501.txt:13399); other DNNs and the type itself keep it. */
+static void test_pdu_type_block_ends_on_type_change(void)
+{
+    struct ue_sm_backoffs b;
+    struct ue_bo_key v4 = key("internet", 1, PLMN_A);
+    struct ue_bo_key v6 = key("internet", 1, PLMN_A);
+    struct ue_bo_key other = key("ims", 1, PLMN_A);
+    uint32_t gen;
+
+    v4.pdu_type = 1;
+    v6.pdu_type = 2;
+    other.pdu_type = 2;
+    memset(&b, 0, sizeof(b));
+    ue_bo_add(&b, UE_BO_PDU_TYPE, &v4, 28, UE_BO_FOREVER, true, 0);
+    gen = b.gen;
+    ue_bo_on_pdu_type_set(&b, &v4);              /* the same type */
+    ue_bo_on_pdu_type_set(&b, &other);           /* another DNN */
+    assert(b.gen == gen && ue_bo_blocks(&b, &v4, 0, NULL));
+    ue_bo_on_pdu_type_set(&b, &v6);
+    assert(b.gen == gen + 1 && !b.e[0].used);
+    assert(!ue_bo_blocks(&b, &v4, 0, NULL));
+    printf("  a block on a PDU session type ends when the profile's type changes ok\n");
+}
+
 int main(void)
 {
     printf("ue_sm_backoff_test\n");
@@ -402,6 +427,7 @@ int main(void)
     test_69_t3585_snssai_scope();
     test_ie_zero_no_block();
     test_long_value_is_not_cut();
+    test_pdu_type_block_ends_on_type_change();
     test_ie_deactivated_until_switch_off();
     test_t3396_stopped_by_nw_message();
     test_t3396_not_stopped_by_plmn_change();
