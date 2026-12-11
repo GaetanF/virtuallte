@@ -11290,6 +11290,13 @@ static void test_rls_loss_service_request_in_flight(void)
 static int sti_changes_want;
 static uint64_t sti_stale_want;
 
+static uint64_t sti_hb_seen_from;
+
+static bool sti_hb_heard(struct engine_rig *r)
+{
+    return r->gnb_last_hb_rx_ms != sti_hb_seen_from;
+}
+
 static bool sti_changes_reached(struct engine_rig *r)
 {
     return r->ue_sti_changes >= sti_changes_want;
@@ -12229,22 +12236,24 @@ static void link_lost_after_sample(struct ue_ran_transport_ctx *t,
     if (link_lost_after_sample_fired)
         return;
     link_lost_after_sample_fired = true;
-    atomic_store(&t->state, UE_RAN_TRANSPORT_LOST);
-    /* The cell expires at once: the RLS thread cannot bring the state back. */
+    /* The cell expires at once and the RLS thread itself declares the loss:
+     * nothing can bring the state back to CONNECTED. */
     ue_ran_transport_test_set_hb_timeout(t, 0);
+    for (int i = 0; i < 2000 &&
+         atomic_load(&t->state) != UE_RAN_TRANSPORT_LOST; i++)
+        usleep(1000);
 }
 
-/* The tick read CONNECTED (the cell is back) and the RLS thread then says
- * LOST, for good. */
+/* The tick read CONNECTED (the cell is back) while the state the thread
+ * holds is LOST (the cell has been lost for good since: no ack comes). */
 static void link_back_then_lost(struct ue_ran_transport_ctx *t,
                                 enum ue_ran_transport_state *sample)
 {
+    (void)t;
     if (link_lost_after_sample_fired)
         return;
     link_lost_after_sample_fired = true;
     *sample = UE_RAN_TRANSPORT_CONNECTED;
-    atomic_store(&t->state, UE_RAN_TRANSPORT_LOST);
-    ue_ran_transport_test_set_hb_timeout(t, 0);
 }
 
 /*
@@ -12333,7 +12342,8 @@ static void test_rlf_outage_1500ms_no_loss_no_renewal(void)
 {
     static struct engine_rig r;
     struct rig_sec s;
-    uint32_t rrc_gen0;
+    uint32_t rrc_gen0, ack0;
+    uint64_t hb0, t0;
     int setups;
 
     (void)sti_connected_ue(&r, &s, true, 0);
@@ -12343,8 +12353,18 @@ static void test_rlf_outage_1500ms_no_loss_no_renewal(void)
     rrc_gen0 = r.e.ctx.rrc_gen;
     setups = r.setup_requests;
 
+    hb0 = r.gnb_last_hb_rx_ms;
+    sti_hb_seen_from = hb0;
+    t0 = mono_now_ms();
     r.answer_hb = false;
-    assert(!rig_pump(&r, 1500, ran_lost));
+    /* A heartbeat reaches the gNB and goes unacknowledged in the window:
+     * no acknowledgement is counted from the moment it is heard. */
+    assert(rig_pump(&r, 1500, sti_hb_heard));
+    ack0 = atomic_load(&r.e.ctx.ran.hb_ack_seq);
+    if (mono_now_ms() < t0 + 1500)
+        assert(!rig_pump(&r, t0 + 1500 - mono_now_ms(), ran_lost));
+    assert(atomic_load(&r.e.ctx.ran.hb_ack_seq) == ack0);
+    assert(!ran_lost(&r));
     r.answer_hb = true;
     assert(!rig_pump(&r, 2500, ran_lost));
     (void)rig_settle(&r);
@@ -12386,7 +12406,8 @@ static void test_rlf_outage_2500ms_renews_once(void)
     r.answer_hb = false;
     t0 = mono_now_ms();
     assert(rig_pump(&r, 2400, ran_lost));
-    (void)rig_pump(&r, t0 + 2500 - mono_now_ms(), NULL);
+    if (mono_now_ms() < t0 + 2500)
+        (void)rig_pump(&r, t0 + 2500 - mono_now_ms(), NULL);
     assert(ran_lost(&r));
     (void)rig_settle(&r);
     assert(r.e.ctx.ll_failure_while_connected);   /* lost while CONNECTED */
@@ -12521,7 +12542,7 @@ static void test_t3540_local_release_renews_sti(void)
     uint8_t psi;
     uint64_t t3540;
     uint32_t rrc_gen0;
-    int changes0;
+    int changes0, before;
 
     psi = sti_connected_ue(&r, &s, true, 0);
     rls_lose_cell(&r);
@@ -12544,8 +12565,10 @@ static void test_t3540_local_release_renews_sti(void)
     assert(r.ue_sti_changes == changes0 + 1);
 
     setups_wanted = r.setup_completes + 1;
+    before = r.setup_requests;
     assert(host_ul_packet(&r) < 0);
     assert(rig_pump(&r, 5000, setups_reached));
+    assert(r.setup_requests == before + 1);          /* one request */
     assert(r.fb_discarded == 0);
     assert(!r.e.ctx.sti_ack_wait && r.fb_live_n >= 1);
 
@@ -12719,6 +12742,7 @@ static void test_rlf_50_cycles_renew_50_times_no_growth(void)
             rss10 = sti_rss_kib();
     }
     rss50 = sti_rss_kib();
+    assert(rss10 > 0 && rss50 > 0);   /* both were measured */
     printf("  %d cycles: %d renewals, max live contexts %d, discarded %d, "
            "RSS %ld KiB at cycle 10, %ld KiB at cycle 50 (+%ld KiB)\n",
            STI_CYCLES, r.ue_sti_changes, r.fb_live_max, r.fb_discarded,
