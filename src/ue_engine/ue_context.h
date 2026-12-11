@@ -106,10 +106,6 @@ struct ue_context {
         struct ue_qos_result res;
         struct ue_sm_mod_content content;
     } qos_repair[UE_QOS_CTX_COUNT];
-    /* A modification back-off of the network for the context's DNN and
-     * S-NSSAI (§6.4.2.4.3): no modification request leaves before it
-     * (0 = none, UINT64_MAX = deactivated). */
-    uint64_t mod_hold_until[UE_QOS_CTX_COUNT];
     /* The last PDU SESSION MODIFICATION COMMAND each context answered with an
      * assigned PTI (§7.3.1 a): a command with the same PSI and PTI again is
      * a network retransmission and is answered the same way. kind 0 = none,

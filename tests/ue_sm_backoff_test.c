@@ -641,6 +641,109 @@ static void test_ssc_mode_block(void)
     printf("  a block on the SSC mode ends only with the PLMN ok\n");
 }
 
+/*
+ * The back-off a PDU SESSION MODIFICATION REJECT starts (§6.4.2.4.3 a, b,
+ * 24501.txt:13999-14012): per [PLMN, DNN, S-NSSAI]; it holds a modification
+ * request and never an establishment; a value of zero stops it, deactivated
+ * holds until switch-off; a PLMN change does not lift it (24501.txt:14034-
+ * 14036: it "remains deactivated"), it only has a key the other PLMN does
+ * not match; a de-registration that requires re-registration stops it
+ * (24501.txt:9486, a 5GSM back-off timer not related to congestion control);
+ * a radio cycle does not; switch-off or USIM removal does.
+ */
+static void test_modify_backoff_scope_and_lifts(void)
+{
+    struct ue_sm_backoffs b = {0};
+    struct ue_bo_key k = { .plmn = { 0x02, 0xF8, 0x10 }, .dnn = "internet",
+                           .sst = 1, .pdu_type = 1 };
+    struct ue_bo_key other_plmn = k, other_dnn = k, other_sst = k;
+    uint8_t cause = 0;
+    uint32_t gen;
+
+    memcpy(other_plmn.plmn, PLMN_B, 3);
+    strcpy(other_dnn.dnn, "ims");
+    other_sst.sst = 2;
+
+    /* 30 s from 1000: the same key only, a modification request only */
+    ue_bo_apply_nw_timer(&b, UE_BO_MODIFY, &k, 32, 30000, 1000);
+    assert(bo_count_used(&b) == 1 && b.e[0].network && b.e[0].cause == 32);
+    assert(ue_bo_blocks_modify(&b, &k, 1000, &cause) && cause == 32);
+    assert(ue_bo_blocks_modify(&b, &k, 30999, NULL));
+    assert(!ue_bo_blocks_modify(&b, &k, 31000, NULL));
+    assert(!ue_bo_blocks(&b, &k, 1000, NULL));              /* no establishment */
+    assert(!ue_bo_blocks_modify(&b, &other_plmn, 1000, NULL));
+    assert(!ue_bo_blocks_modify(&b, &other_dnn, 1000, NULL));
+    assert(!ue_bo_blocks_modify(&b, &other_sst, 1000, NULL));
+    assert(ue_bo_next_deadline(&b) == 31000);
+    gen = b.gen;
+    ue_bo_on_tick(&b, 31000);
+    assert(bo_count_used(&b) == 0 && b.gen == gen + 1);
+
+    /* a second reject replaces the entry; zero stops it */
+    ue_bo_apply_nw_timer(&b, UE_BO_MODIFY, &k, 32, 30000, 0);
+    ue_bo_apply_nw_timer(&b, UE_BO_MODIFY, &k, 33, 60000, 5000);
+    assert(bo_count_used(&b) == 1 && b.e[0].cause == 33 &&
+           b.e[0].until_ms == 65000);
+    gen = b.gen;
+    ue_bo_apply_nw_timer(&b, UE_BO_MODIFY, &k, 33, 0, 6000);
+    assert(bo_count_used(&b) == 0 && b.gen == gen + 1);
+
+    /* a PLMN change leaves it alone, a radio cycle too; the key still
+     * tells the PLMNs apart */
+    ue_bo_apply_nw_timer(&b, UE_BO_MODIFY, &k, 32, UINT64_MAX, 0);
+    gen = b.gen;
+    ue_bo_on_plmn_changed(&b, PLMN_B);
+    ue_bo_on_radio_cycle(&b);
+    assert(b.gen == gen && bo_count_used(&b) == 1);
+    assert(ue_bo_blocks_modify(&b, &k, 1000000000ull, NULL));
+    assert(!ue_bo_blocks_modify(&b, &other_plmn, 1, NULL));
+    /* a de-registration that requires re-registration stops it, deactivated
+     * or not, and moves gen */
+    ue_bo_on_nw_dereg_rereg(&b);
+    assert(bo_count_used(&b) == 0 && b.gen == gen + 1);
+    assert(!ue_bo_blocks_modify(&b, &k, 1, NULL));
+    ue_bo_apply_nw_timer(&b, UE_BO_MODIFY, &k, 32, 30000, 0);
+    ue_bo_on_nw_dereg_rereg(&b);
+    assert(bo_count_used(&b) == 0);
+
+    /* switch-off, USIM removal */
+    ue_bo_apply_nw_timer(&b, UE_BO_MODIFY, &k, 32, UINT64_MAX, 0);
+    gen = b.gen;
+    ue_bo_clear_all(&b);
+    assert(bo_count_used(&b) == 0 && b.gen == gen + 1);
+    assert(!ue_bo_blocks_modify(&b, &k, 1, NULL));
+    printf("  the modification back-off: its key, its lifts, no establishment ok\n");
+}
+
+/* A modification request is held by T3396, T3584, T3585 and the back-off of
+ * the modification procedure, not by what only concerns an establishment
+ * (§6.2.12, a block on a PDU session type or an SSC mode, 24501.txt:13563-
+ * 13565 for the ones that hold). */
+static void test_modify_blocked_by_congestion_not_establishment_only(void)
+{
+    struct ue_bo_key k = { .plmn = { 0x02, 0xF8, 0x10 }, .dnn = "internet",
+                           .sst = 1, .pdu_type = 1 };
+    enum ue_bo_scope hold[] = { UE_BO_DNN, UE_BO_SNSSAI_DNN, UE_BO_SNSSAI,
+                                UE_BO_MODIFY };
+    enum ue_bo_scope pass[] = { UE_BO_PLMN_DNN_SNSSAI, UE_BO_PLMN_DNN,
+                                UE_BO_PDU_TYPE, UE_BO_SSC_MODE };
+
+    for (unsigned i = 0; i < sizeof(hold) / sizeof(hold[0]); i++) {
+        struct ue_sm_backoffs b = {0};
+
+        ue_bo_add(&b, hold[i], &k, 26, UE_BO_FOREVER, true, 0);
+        assert(ue_bo_blocks_modify(&b, &k, 1, NULL));
+    }
+    for (unsigned i = 0; i < sizeof(pass) / sizeof(pass[0]); i++) {
+        struct ue_sm_backoffs b = {0};
+
+        ue_bo_add(&b, pass[i], &k, 26, UE_BO_FOREVER, true, 0);
+        assert(ue_bo_blocks(&b, &k, 1, NULL));       /* an establishment is */
+        assert(!ue_bo_blocks_modify(&b, &k, 1, NULL));
+    }
+    printf("  a modification request is held by congestion and its own back-off only ok\n");
+}
+
 int main(void)
 {
     printf("ue_sm_backoff_test\n");
@@ -663,6 +766,8 @@ int main(void)
     test_impl_blocked_after_three_at_cap();
     test_allowed_type_block();
     test_ssc_mode_block();
+    test_modify_backoff_scope_and_lifts();
+    test_modify_blocked_by_congestion_not_establishment_only();
     test_host_action_lifts_impl_not_network();
     test_success_resets();
     test_100_instances_spread();

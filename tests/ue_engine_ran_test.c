@@ -19699,17 +19699,17 @@ static void test_mod_reject43_local_release(void)
 
 /* A rule made faulty again on the session after a reject: a new repair. */
 static int second_repair_sent(struct engine_rig *r, struct rig_sec *s,
-                              uint8_t psi)
+                              uint8_t psi, uint8_t qri)
 {
     uint8_t rule[10], del[5];
     struct ul_msg m[3];
     int before = r->ul_nas, n;
 
-    mk_create_rule(rule, 6, 40, 6);
+    mk_create_rule(rule, qri, (uint8_t)(40 + qri), qri);
     send_mod_command(r, s, psi, 0, rule, sizeof(rule), NULL, 0, false);
     (void)ul_wait_read(r, s, before, 1, m);
     before = r->ul_nas;
-    mk_delpf_rule(del, 6);
+    mk_delpf_rule(del, qri);
     send_mod_command(r, s, psi, 0, del, sizeof(del), NULL, 0, false);
     (void)rig_run_until(r, 1500, 100, NULL);
     (void)rig_settle(r);
@@ -19752,7 +19752,7 @@ static void mod_reject_case(uint8_t cause, int backoff, bool later_sent)
     assert(!r.e.ctx.qos_repair[0].pending);
     /* a later error asks for its own repair, or is held by the back-off */
     {
-        int got = second_repair_sent(&r, &s, psi);
+        int got = second_repair_sent(&r, &s, psi, 6);
 
         if (got != (later_sent ? 1 : 0))
             printf("cause %u backoff %d: later requests %d\n", cause, backoff, got);
@@ -19770,6 +19770,310 @@ static void test_mod_reject_other_causes(void)
     mod_reject_case(32, 0x81, false);      /* #32 with back-off 30 s */
     printf("  a Modification Reject stops T3581, drops the repair, keeps the "
            "session; the back-off applies where the text says ok\n");
+}
+
+/* The modification back-off is an entry of the back-off table, the host's
+ * session's key. */
+static const struct ue_bo_entry *mod_backoff_entry(struct engine_rig *r,
+                                                   enum ue_bo_scope scope)
+{
+    for (unsigned i = 0; i < UE_BO_ENTRIES && r->e.ctx.backoffs.e[i].used; i++)
+        if (r->e.ctx.backoffs.e[i].scope == scope)
+            return &r->e.ctx.backoffs.e[i];
+    return NULL;
+}
+
+enum hold_lift { HOLD_NONE, HOLD_EXPIRES, HOLD_OTHER_PLMN, HOLD_OTHER_DNN,
+                 HOLD_ESTABLISH_ONLY, HOLD_DEREG, HOLD_CLEAR, HOLD_RADIO };
+
+/*
+ * The back-off a Modification Reject with another cause starts for the
+ * modification procedure (§6.4.2.4.3, 24501.txt:13999-14012) is an entry of
+ * the table, keyed [PLMN, DNN, S-NSSAI] of the session. 30 s (or deactivated
+ * for the *_forever cases): a repair of the same key inside it is not sent;
+ * one past its end is. A key of another PLMN or DNN is not held, and neither
+ * is a repair by what only concerns an establishment (§6.2.12). A radio
+ * cycle and a PLMN change do not lift it (24501.txt:14034-14036); a
+ * de-registration that requires re-registration does (24501.txt:9486), and
+ * so does switch-off (the table cleared).
+ */
+static void mod_backoff_case(enum hold_lift how, int backoff)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    struct ul_msg first;
+    struct ue_bo_entry *e;
+    uint8_t psi, rej[16];
+    uint32_t gen;
+    int rn, got;
+
+    rig_init(&r, "208010123456789");
+    psi = rig_host_session_up(&r, &s);
+    r.e.ctx.data_wanted = false;
+    first = repair_by_command(&r, &s, psi, 2);
+    gen = r.e.ctx.backoffs.gen;
+    rn = nb_sm_mod_reject(rej, sizeof(rej), psi, first.pti, 32, backoff);
+    send_sm_settle(&r, &s, psi, rej, (size_t)rn);
+    e = (struct ue_bo_entry *)mod_backoff_entry(&r, UE_BO_MODIFY);
+    assert(e && e->network && e->cause == 32 && r.e.ctx.backoffs.gen != gen);
+    assert(strcmp(e->key.dnn, r.e.ctx.sm.active_dnn) == 0);
+    assert(backoff == 0xE0 ? e->until_ms == UE_BO_FOREVER
+                           : e->until_ms > rig_now(&r));
+    /* it never holds an establishment */
+    assert(!ue_bo_blocks(&r.e.ctx.backoffs, &e->key, rig_now(&r), NULL));
+    assert(ue_bo_blocks_modify(&r.e.ctx.backoffs, &e->key, rig_now(&r), NULL));
+
+    switch (how) {
+    case HOLD_NONE:
+        /* inside it: held; a radio cycle does not lift it either */
+        (void)rig_run_until(&r, 5000, 500, NULL);
+        assert(second_repair_sent(&r, &s, psi, 6) == 0);
+        break;
+    case HOLD_EXPIRES:
+        (void)rig_run_until(&r, 20000, 500, NULL);
+        assert(second_repair_sent(&r, &s, psi, 6) == 0);
+        (void)rig_run_until(&r, 12000, 500, NULL);
+        assert(!mod_backoff_entry(&r, UE_BO_MODIFY));
+        assert(second_repair_sent(&r, &s, psi, 7) == 1);
+        break;
+    case HOLD_OTHER_PLMN:
+        e->key.plmn[0] ^= 0x01;
+        assert(second_repair_sent(&r, &s, psi, 6) == 1);
+        break;
+    case HOLD_OTHER_DNN:
+        strcpy(e->key.dnn, "other");
+        assert(second_repair_sent(&r, &s, psi, 6) == 1);
+        break;
+    case HOLD_ESTABLISH_ONLY:
+        /* the same key held for an establishment only (§6.2.12) */
+        e->scope = UE_BO_PLMN_DNN_SNSSAI;
+        assert(second_repair_sent(&r, &s, psi, 6) == 1);
+        break;
+    case HOLD_DEREG:
+        (void)rig_run_until(&r, 3000, 500, NULL);
+        assert(second_repair_sent(&r, &s, psi, 6) == 0);
+        gen = r.e.ctx.backoffs.gen;
+        ue_bo_on_nw_dereg_rereg(&r.e.ctx.backoffs);
+        assert(r.e.ctx.backoffs.gen != gen && !mod_backoff_entry(&r, UE_BO_MODIFY));
+        assert(second_repair_sent(&r, &s, psi, 7) == 1);
+        break;
+    case HOLD_CLEAR:
+        (void)rig_run_until(&r, 3000, 500, NULL);
+        assert(second_repair_sent(&r, &s, psi, 6) == 0);
+        ue_bo_clear_all(&r.e.ctx.backoffs);
+        assert(second_repair_sent(&r, &s, psi, 7) == 1);
+        break;
+    case HOLD_RADIO:
+        ue_bo_on_radio_cycle(&r.e.ctx.backoffs);
+        assert(mod_backoff_entry(&r, UE_BO_MODIFY));
+        assert(second_repair_sent(&r, &s, psi, 6) == 0);
+        break;
+    }
+    if (backoff == 0xE0 && how == HOLD_NONE) {
+        /* deactivated: it holds however long the UE waits */
+        (void)rig_run_until(&r, 3600000, 60000, NULL);
+        assert(mod_backoff_entry(&r, UE_BO_MODIFY));
+        got = second_repair_sent(&r, &s, psi, 8);
+        assert(got == 0);
+    }
+    (void)got;
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+}
+
+static void test_mod_reject_backoff_is_a_table_entry(void)
+{
+    mod_backoff_case(HOLD_NONE, 0x81);              /* 30 s */
+    mod_backoff_case(HOLD_EXPIRES, 0x81);
+    mod_backoff_case(HOLD_OTHER_PLMN, 0x81);
+    mod_backoff_case(HOLD_OTHER_DNN, 0x81);
+    mod_backoff_case(HOLD_ESTABLISH_ONLY, 0x81);
+    mod_backoff_case(HOLD_RADIO, 0x81);
+    mod_backoff_case(HOLD_DEREG, 0x81);
+    mod_backoff_case(HOLD_CLEAR, 0x81);
+    mod_backoff_case(HOLD_NONE, 0xE0);              /* deactivated */
+    mod_backoff_case(HOLD_RADIO, 0xE0);
+    mod_backoff_case(HOLD_DEREG, 0xE0);             /* lifted by the events */
+    mod_backoff_case(HOLD_CLEAR, 0xE0);
+    mod_backoff_case(HOLD_OTHER_PLMN, 0xE0);
+    printf("  the modification back-off is a table entry: key, expiry, "
+           "lifts, deactivated ok\n");
+}
+
+/*
+ * The causes that start a back-off timer of the congestion control for a
+ * Modification Reject too (§6.4.2.4.2): #26 T3396 for the DNN, #67 T3584 for
+ * the [S-NSSAI, DNN], #69 T3585 for the S-NSSAI, each kept in the table with
+ * its cause; they hold a later repair (§6.4.2.1 e, 24501.txt:13563-13565) and
+ * let it go when they have run out. No modification back-off is started
+ * for them.
+ */
+static void test_mod_reject_congestion_causes_start_the_timers(void)
+{
+    static const struct { uint8_t cause; enum ue_bo_scope scope; } c[] = {
+        { 26, UE_BO_DNN }, { 67, UE_BO_SNSSAI_DNN }, { 69, UE_BO_SNSSAI },
+    };
+
+    for (unsigned i = 0; i < 3; i++) {
+        static struct engine_rig r;
+        struct rig_sec s;
+        struct ul_msg first;
+        const struct ue_bo_entry *e;
+        uint8_t psi, rej[16];
+        int rn;
+
+        rig_init(&r, "208010123456789");
+        psi = rig_host_session_up(&r, &s);
+        r.e.ctx.data_wanted = false;
+        first = repair_by_command(&r, &s, psi, 2);
+        rn = nb_sm_mod_reject(rej, sizeof(rej), psi, first.pti, c[i].cause,
+                              0x81);
+        send_sm_settle(&r, &s, psi, rej, (size_t)rn);
+        e = mod_backoff_entry(&r, c[i].scope);
+        assert(e && e->network && e->cause == c[i].cause &&
+               e->until_ms > rig_now(&r) &&
+               e->until_ms <= rig_now(&r) + 30000);
+        assert(!mod_backoff_entry(&r, UE_BO_MODIFY));
+        assert(r.e.ctx.sm.pti == 0 && r.e.ctx.sm.state == UE_SM_ACTIVE);
+        (void)rig_run_until(&r, 5000, 500, NULL);
+        assert(second_repair_sent(&r, &s, psi, 6) == 0);
+        (void)rig_run_until(&r, 30000, 500, NULL);
+        assert(!mod_backoff_entry(&r, c[i].scope));
+        assert(second_repair_sent(&r, &s, psi, 7) == 1);
+        (void)ue_engine_set_radio(&r.e, false);
+        rig_deinit(&r);
+    }
+    printf("  a Reject #26, #67, #69 with a back-off timer starts T3396, "
+           "T3584, T3585: held, then released ok\n");
+}
+
+/*
+ * What only concerns an establishment holds no modification request: a
+ * back-off of §6.2.12 for the PLMN, DNN and S-NSSAI (or the PLMN and DNN), a
+ * block on the session's PDU session type, a block on its SSC mode
+ * (§6.4.1.4.3). A repair of an ACTIVE session whose key they carry goes.
+ */
+static void test_repair_not_held_by_establishment_only_backoffs(void)
+{
+    static const enum ue_bo_scope sc[] = { UE_BO_PLMN_DNN_SNSSAI, UE_BO_PLMN_DNN,
+                                           UE_BO_PDU_TYPE, UE_BO_SSC_MODE };
+
+    for (unsigned i = 0; i < 4; i++) {
+        static struct engine_rig r;
+        struct rig_sec s;
+        struct ul_msg first;
+        struct ue_bo_key key;
+        uint8_t psi, rej[16];
+        int rn;
+
+        rig_init(&r, "208010123456789");
+        psi = rig_host_session_up(&r, &s);
+        r.e.ctx.data_wanted = false;
+        first = repair_by_command(&r, &s, psi, 2);
+        /* the Reject's T3396 gives the session's key; it is then cleared
+         * and the establishment-only entry put in its place */
+        rn = nb_sm_mod_reject(rej, sizeof(rej), psi, first.pti, 26, 0x81);
+        send_sm_settle(&r, &s, psi, rej, (size_t)rn);
+        assert(mod_backoff_entry(&r, UE_BO_DNN));
+        key = mod_backoff_entry(&r, UE_BO_DNN)->key;
+        ue_bo_clear_all(&r.e.ctx.backoffs);
+        ue_bo_add(&r.e.ctx.backoffs, sc[i], &key, 26, UE_BO_FOREVER, true,
+                  rig_now(&r));
+        assert(ue_bo_blocks(&r.e.ctx.backoffs, &key, rig_now(&r), NULL));
+        assert(second_repair_sent(&r, &s, psi, 6) == 1);
+        (void)ue_engine_set_radio(&r.e, false);
+        rig_deinit(&r);
+    }
+    printf("  a back-off that only concerns an establishment holds no "
+           "repair ok\n");
+}
+
+/*
+ * The back-off of the host's session does not hold the IMS session's
+ * repair: another DNN is another key (§6.4.2.4.3 a 1).
+ */
+static void test_mod_backoff_of_host_does_not_hold_ims(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    struct ul_msg first, m[1];
+    static const uint8_t nopf[] = { 0x02, 0x00, 0x03, 0x20, 0x02, 0x02 };
+    uint8_t acc[96], rules[32], psi, pti, hpsi, plain[256], rej[16];
+    uint8_t dr2[4] = { 0x02, 0x00, 0x01, 0x40 };
+    int before, n, an, rn;
+
+    rig_init(&r, "208010123456789");
+    hpsi = rig_host_session_up(&r, &s);
+    r.e.ctx.data_wanted = false;
+    first = repair_by_command(&r, &s, hpsi, 2);
+    rn = nb_sm_mod_reject(rej, sizeof(rej), hpsi, first.pti, 32, 0xE0);
+    send_sm_settle(&r, &s, hpsi, rej, (size_t)rn);
+    assert(mod_backoff_entry(&r, UE_BO_MODIFY));
+
+    before = r.ul_nas;
+    assert(ue_engine_request_ims_pdu(&r.e) == 0);
+    (void)rig_settle(&r);
+    assert(rig_wait_ul(&r, before, 3000));
+    n = rig_unprotect_ul(&r, &s, plain, sizeof(plain));
+    assert(n > 0 && ul_sm_type(plain, n, &psi, &pti) == SM_MT_EST_REQUEST);
+    memcpy(rules, qv_dflt1, sizeof(qv_dflt1));
+    memcpy(rules + sizeof(qv_dflt1), nopf, sizeof(nopf));
+    an = accept_with_rules(acc, psi, pti, rules,
+                           sizeof(qv_dflt1) + sizeof(nopf), -1);
+    before = r.ul_nas;
+    send_sm_settle(&r, &s, psi, acc, (size_t)an);
+    assert(ul_wait_read(&r, &s, before, 1, m) == 1);
+    assert_mod_request(&m[0], psi, 84, dr2, sizeof(dr2), NULL, 0);
+    assert(r.e.ctx.sm_ims.pti == m[0].pti);
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  the host's modification back-off does not hold the IMS "
+           "session's repair ok\n");
+}
+
+/*
+ * §6.4.1.3 b) 2 (24501.txt:12885, 12893): an Accept that creates the default
+ * QoS rule on an Unstructured session with a packet filter list that is not
+ * empty is no reason to release: the UE keeps the session, then sends a
+ * modification request that deletes all the packet filters of the default
+ * rule, with #84. The same Accept for an IP session is no error.
+ */
+static void test_accept_unstructured_default_rule_with_filters(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    struct ul_msg m[1];
+    static const uint8_t del_pf[] = { 0x01, 0x00, 0x02, 0xB1, 0x01 };
+    uint8_t acc[96], psi, pti;
+    int before, an;
+
+    rig_init(&r, "208010123456789");
+    assert(rig_register(&r, &s));
+    host_est_request(&r, &s, &psi, &pti);
+    an = accept_with_rules(acc, psi, pti, qv_dflt1, sizeof(qv_dflt1), -1);
+    acc[4] = 0x14;                         /* PDU session type 4, SSC mode 1 */
+    before = r.ul_nas;
+    send_sm_settle(&r, &s, psi, acc, (size_t)an);
+    assert(ul_wait_read(&r, &s, before, 1, m) == 1);
+    assert(r.e.ctx.sm.state == UE_SM_ACTIVE && r.e.ctx.qos[0].unstructured);
+    assert_mod_request(&m[0], psi, 84, del_pf, sizeof(del_pf), NULL, 0);
+    assert(r.e.ctx.sm.pti == m[0].pti && !r.e.ctx.qos_repair[0].pending);
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+
+    rig_init(&r, "208010123456789");
+    assert(rig_register(&r, &s));
+    host_est_request(&r, &s, &psi, &pti);
+    an = accept_with_rules(acc, psi, pti, qv_dflt1, sizeof(qv_dflt1), -1);
+    before = r.ul_nas;
+    send_sm_settle(&r, &s, psi, acc, (size_t)an);
+    assert(rig_pump(&r, 2000, sm_active));
+    (void)rig_settle(&r);
+    assert(r.ul_nas == before && !r.e.ctx.qos_repair[0].pending);
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  an Unstructured default rule with filters: kept, then a "
+           "modification request deletes them with #84 ok\n");
 }
 
 /*
@@ -20081,15 +20385,11 @@ static void test_accept_cross_rule_errors_follow_the_text(void)
 }
 
 
-int main(void)
+/* The suite is two parts: the whole of it, and the tail that holds the QoS
+ * and modification tests. RAN_TEST_FROM=qos runs the tail alone, for a quick
+ * turn; a full run has no variable set. */
+static void run_early_tests(void)
 {
-    const char *from = getenv("RAN_TEST_FROM");
-
-    printf("ue_engine_ran_test\n");
-    /* RAN_TEST_FROM=qos runs the QoS and modification tests alone (the end
-     * of the list), for a quick turn; a full run has no variable set. */
-    if (from && strcmp(from, "qos") == 0)
-        goto qos_tests;
     test_broadcast_not_dedicated();
     run_reject(7);   /* 5GS services not allowed: no name in MM */
     run_reject(3);   /* illegal UE: permanent */
@@ -20434,7 +20734,10 @@ int main(void)
     test_sr_accept_t3540_case_f();
     test_sr_accept_pdu_status_reconciles();
     test_sr_reject_pdu_status_only_when_protected();
-qos_tests:
+}
+
+static void run_qos_tests(void)
+{
     test_mod_command_add_rule_complete_and_applied();
     test_mod_command_reject_keeps_model();
     test_mod_command_retransmitted_same_pti();
@@ -20455,6 +20758,11 @@ qos_tests:
     test_accept_repair_request_host_and_ims_independent();
     test_mod_reject43_local_release();
     test_mod_reject_other_causes();
+    test_mod_reject_backoff_is_a_table_entry();
+    test_mod_reject_congestion_causes_start_the_timers();
+    test_repair_not_held_by_establishment_only_backoffs();
+    test_mod_backoff_of_host_does_not_hold_ims();
+    test_accept_unstructured_default_rule_with_filters();
     test_mod_command_with_our_pti_stops_t3581();
     test_mod_request_not_forwarded_aborts();
     test_pending_repair_survives_a_clean_command();
@@ -20465,6 +20773,16 @@ qos_tests:
     test_establishment_accept_gives_the_ue_address();
     test_qos_release_is_an_involuntary_loss();
     test_qos_error_loop_is_bounded_by_the_back_off();
+}
+
+int main(void)
+{
+    const char *from = getenv("RAN_TEST_FROM");
+
+    printf("ue_engine_ran_test\n");
+    if (!from || strcmp(from, "qos") != 0)
+        run_early_tests();
+    run_qos_tests();
     printf("ue_engine_ran_test: all passed\n");
     return 0;
 }

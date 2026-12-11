@@ -26,6 +26,20 @@
  *                          PLMN, the DNN and the S-NSSAI.
  *   UE_BO_PLMN_DNN         a back-off of §6.2.12 for #27: the PLMN and the
  *                          DNN.
+ *   UE_BO_MODIFY           the back-off a PDU SESSION MODIFICATION REJECT
+ *                          starts for the PDU session modification
+ *                          procedure (§6.4.2.4.3 a, b, 24501.txt:13999-
+ *                          14008): the PLMN, the DNN and the S-NSSAI of the
+ *                          session. It blocks a PDU SESSION MODIFICATION
+ *                          REQUEST and nothing else (ue_bo_blocks_modify:
+ *                          an establishment never asks). It is not stopped
+ *                          by a change of PLMN, which only leaves it with a
+ *                          key the new PLMN does not match (24501.txt:
+ *                          14034-14036: a deactivated one "remains
+ *                          deactivated"); it is by a de-registration that
+ *                          requires re-registration (24501.txt:9486, a
+ *                          5GSM back-off timer not related to congestion
+ *                          control), and by switch-off or USIM removal.
  *   UE_BO_PDU_TYPE         a block on a PDU session type (not a timer): the
  *                          DNN and the PDU session type.
  *   UE_BO_PDU_TYPE_ALLOWED  #50, #51, #57, #58, #61 (§6.4.1.4.3, 24501.txt:
@@ -52,6 +66,7 @@ enum ue_bo_scope {
     UE_BO_PDU_TYPE,
     UE_BO_PDU_TYPE_ALLOWED,
     UE_BO_SSC_MODE,
+    UE_BO_MODIFY,
 };
 
 struct ue_bo_key {
@@ -111,9 +126,21 @@ void ue_bo_apply_nw_timer(struct ue_sm_backoffs *b, enum ue_bo_scope s,
                           uint64_t value_ms, uint64_t now_ms);
 
 /* Whether an establishment for this key is blocked at now_ms; the cause of
- * the first entry that blocks it goes to cause_out when asked for. */
+ * the first entry that blocks it goes to cause_out when asked for. The
+ * back-off of the modification procedure (UE_BO_MODIFY) does not count. */
 bool ue_bo_blocks(const struct ue_sm_backoffs *b, const struct ue_bo_key *k,
                   uint64_t now_ms, uint8_t *cause_out);
+
+/*
+ * Whether a PDU SESSION MODIFICATION REQUEST for this key is blocked at
+ * now_ms (§6.4.2.4.2, §6.4.2.1 e, 24501.txt:13563-13565): T3396, T3584 and
+ * T3585 for it, and the back-off of the modification procedure. The
+ * back-offs that only concern an establishment (§6.2.12, the blocks on a
+ * PDU session type and on an SSC mode) do not.
+ */
+bool ue_bo_blocks_modify(const struct ue_sm_backoffs *b,
+                         const struct ue_bo_key *k, uint64_t now_ms,
+                         uint8_t *cause_out);
 
 /* Drops the entries expired at now_ms; gen moves once if any went. */
 void ue_bo_on_tick(struct ue_sm_backoffs *b, uint64_t now_ms);

@@ -30,6 +30,7 @@ static bool bo_match(const struct ue_bo_entry *e, const struct ue_bo_key *k)
         /* Blocks every type but the one the network allows. */
         return plmn && dnn && sst && e->key.pdu_type != k->pdu_type;
     case UE_BO_SSC_MODE:
+    case UE_BO_MODIFY:
         return plmn && dnn && sst;
     }
     return false;
@@ -192,21 +193,40 @@ void ue_bo_apply_nw_timer(struct ue_sm_backoffs *b, enum ue_bo_scope s,
               true, now_ms);
 }
 
-bool ue_bo_blocks(const struct ue_sm_backoffs *b, const struct ue_bo_key *k,
-                  uint64_t now_ms, uint8_t *cause_out)
+static bool bo_blocks(const struct ue_sm_backoffs *b, const struct ue_bo_key *k,
+                      uint64_t now_ms, uint8_t *cause_out, bool modify)
 {
     if (!b || !k)
         return false;
     for (unsigned i = 0; i < UE_BO_ENTRIES && b->e[i].used; i++) {
-        if (b->e[i].until_ms != UE_BO_FOREVER && b->e[i].until_ms <= now_ms)
+        const struct ue_bo_entry *e = &b->e[i];
+
+        if (e->until_ms != UE_BO_FOREVER && e->until_ms <= now_ms)
             continue;
-        if (!bo_match(&b->e[i], k))
+        if (modify ? !(bo_is_congestion_scope(e->scope) ||
+                       e->scope == UE_BO_MODIFY)
+                   : e->scope == UE_BO_MODIFY)
+            continue;
+        if (!bo_match(e, k))
             continue;
         if (cause_out)
-            *cause_out = b->e[i].cause;
+            *cause_out = e->cause;
         return true;
     }
     return false;
+}
+
+bool ue_bo_blocks(const struct ue_sm_backoffs *b, const struct ue_bo_key *k,
+                  uint64_t now_ms, uint8_t *cause_out)
+{
+    return bo_blocks(b, k, now_ms, cause_out, false);
+}
+
+bool ue_bo_blocks_modify(const struct ue_sm_backoffs *b,
+                         const struct ue_bo_key *k, uint64_t now_ms,
+                         uint8_t *cause_out)
+{
+    return bo_blocks(b, k, now_ms, cause_out, true);
 }
 
 void ue_bo_on_tick(struct ue_sm_backoffs *b, uint64_t now_ms)

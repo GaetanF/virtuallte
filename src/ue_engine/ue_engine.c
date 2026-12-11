@@ -1272,6 +1272,19 @@ static bool engine_nw_blocked(const struct ue_context *ctx,
     return ue_bo_blocks(&ctx->backoffs, &k, now_ms, NULL);
 }
 
+/* Whether a back-off of the network blocks a PDU SESSION MODIFICATION REQUEST
+ * of this session (T3396, T3584, T3585, and the back-off of the modification
+ * procedure; §6.4.2.1 e, §6.4.2.4.3). What only concerns an establishment
+ * does not. */
+static bool engine_mod_blocked(const struct ue_context *ctx,
+                               const struct ue_sm_ctx *sm, uint64_t now_ms)
+{
+    struct ue_bo_key k;
+
+    engine_bo_key(ctx, sm, &k);
+    return ue_bo_blocks_modify(&ctx->backoffs, &k, now_ms, NULL);
+}
+
 /*
  * A new establishment of this context waits while a network timer blocks
  * its DNN and S-NSSAI, or while the UE's own back-off holds it
@@ -1922,7 +1935,6 @@ static void engine_on_mod_reject(struct ue_context *ctx,
 {
     struct ue_sm_ctx *sm = engine_sm_by_psi(ctx, event->psi);
     enum ue_session_kind kind;
-    int k;
     uint8_t cause = (uint8_t)event->sm_cause;
 
     if (!sm || sm->procedure != UE_SM_PROC_MODIFY_PDU ||
@@ -1931,7 +1943,6 @@ static void engine_on_mod_reject(struct ue_context *ctx,
         return;
     }
     kind = engine_sm_kind(ctx, sm);
-    k = kind == UE_SESS_IMS ? UE_QOS_CTX_IMS : UE_QOS_CTX_HOST;
     LOG_INF(SM, "PDU Session Modification Reject psi=%u pti=%u cause=#%u",
             (unsigned)event->psi, (unsigned)event->pti, (unsigned)cause);
     (void)ue_sm_stop_modify(sm);
@@ -1957,14 +1968,21 @@ static void engine_on_mod_reject(struct ue_context *ctx,
     case 87:
         break;
     default:
-        ctx->mod_hold_until[k] = event->sm_backoff_ms == 0 ? 0 :
-            event->sm_backoff_ms == UINT64_MAX ? UINT64_MAX :
-            now_ms + event->sm_backoff_ms;
-        LOG_INF(SM, "modification back-off for cause #%u, psi=%u: %s",
-                (unsigned)cause, (unsigned)sm->psi,
-                event->sm_backoff_ms == 0 ? "stopped" :
-                event->sm_backoff_ms == UINT64_MAX ? "until switch-off" :
-                "started");
+        /* §6.4.2.4.3 a, b, c (24501.txt:13999-14012): the back-off of the
+         * modification procedure for the [PLMN, DNN, S-NSSAI] of the
+         * session; zero stops it, deactivated holds until switch-off */
+        {
+            struct ue_bo_key bk;
+
+            engine_bo_key(ctx, sm, &bk);
+            ue_bo_apply_nw_timer(&ctx->backoffs, UE_BO_MODIFY, &bk, cause,
+                                 event->sm_backoff_ms, now_ms);
+            LOG_INF(SM, "modification back-off for cause #%u, dnn %s: %s",
+                    (unsigned)cause, bk.dnn,
+                    event->sm_backoff_ms == 0 ? "stopped" :
+                    event->sm_backoff_ms == UINT64_MAX ? "until switch-off" :
+                    "started");
+        }
         break;
     }
 }
@@ -2297,6 +2315,30 @@ static void engine_qos_judge_accept(struct ue_context *ctx, int k,
         }
     }
     if ((res->outcome == UE_QOS_OK || res->outcome == UE_QOS_MODIFY_REQ) &&
+        work->unstructured) {
+        /* §6.4.1.3 b) 2 (24501.txt:12885, 12893): the default QoS rule
+         * created on an Unstructured session with a packet filter list that
+         * is not empty: the UE keeps the session and sends a modification
+         * request that deletes all the packet filters of the default rule,
+         * with #84 */
+        for (size_t i = 0; i < work->n_rules; i++) {
+            uint8_t qri = work->rules[i].qri;
+
+            if (!work->rules[i].dqr || work->rules[i].n_pf == 0 ||
+                list_has(res->repair_qri, res->n_repair_qri, qri) ||
+                list_has(res->repair_pf_qri, res->n_repair_pf_qri, qri))
+                continue;
+            if (res->n_repair_pf_qri >= sizeof(res->repair_pf_qri))
+                goto no_room;
+            res->repair_pf_qri[res->n_repair_pf_qri++] = qri;
+            if (res->outcome == UE_QOS_OK) {
+                res->outcome = UE_QOS_MODIFY_REQ;
+                res->cause = 84;
+                res->item = UE_QOS_ERR_B(2);
+            }
+        }
+    }
+    if ((res->outcome == UE_QOS_OK || res->outcome == UE_QOS_MODIFY_REQ) &&
         (rp.nrq || rp.nfq)) {
         if (res->outcome == UE_QOS_OK) {
             res->outcome = UE_QOS_MODIFY_REQ;
@@ -2362,14 +2404,6 @@ static void engine_qos_commit(struct ue_context *ctx, int k,
     engine_qos_hand_repair(ctx, k, ctx->last_tick_ms);
 }
 
-static bool list_has8(const uint8_t *l, size_t n, uint8_t v)
-{
-    for (size_t i = 0; i < n; i++)
-        if (l[i] == v)
-            return true;
-    return false;
-}
-
 /*
  * The modification request of a repair (§6.4.2.2): a Requested QoS rules IE
  * that deletes each faulty rule (operation "delete existing QoS rule", no
@@ -2401,7 +2435,7 @@ static bool engine_qos_build_repair(const struct ue_context *ctx, int k,
         uint8_t qri = res->repair_pf_qri[i];
         const struct ue_qos_rule *r = NULL;
 
-        if (list_has8(res->repair_qri, res->n_repair_qri, qri))
+        if (list_has(res->repair_qri, res->n_repair_qri, qri))
             continue;            /* the whole rule goes */
         for (unsigned j = 0; j < m->n_rules; j++)
             if (m->rules[j].qri == qri)
@@ -2457,8 +2491,7 @@ static void engine_qos_hand_repair(struct ue_context *ctx, int k,
     if (sm->state != UE_SM_ACTIVE || sm->procedure != UE_SM_PROC_IDLE ||
         sm->mod_requested || sm->disconnect_requested)
         return;
-    if (engine_nw_blocked(ctx, sm, now_ms) ||
-        ctx->mod_hold_until[k] > now_ms) {
+    if (engine_mod_blocked(ctx, sm, now_ms)) {
         LOG_WRN(SM, "QoS repair of psi=%u not requested: a back-off of the "
                 "network forbids a modification request; dropped",
                 (unsigned)sm->psi);
