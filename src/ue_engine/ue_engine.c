@@ -1417,7 +1417,9 @@ static enum ue_session_kind engine_sm_kind(const struct ue_context *ctx,
 }
 
 /* The context whose procedure runs under this PTI, NULL if none. The two
- * contexts' PTIs are drawn from disjoint ranges, and 0 names no procedure. */
+ * contexts' PTIs are drawn from disjoint ranges, and 0 names no procedure.
+ * An establishment whose request never left has nothing at the network to
+ * answer. */
 static struct ue_sm_ctx *engine_sm_by_pti(struct ue_context *ctx, uint8_t pti)
 {
     struct ue_sm_ctx *ctxs[2] = { &ctx->sm, &ctx->sm_ims };
@@ -1426,7 +1428,8 @@ static struct ue_sm_ctx *engine_sm_by_pti(struct ue_context *ctx, uint8_t pti)
         return NULL;
     for (int i = 0; i < 2; i++)
         if (ctxs[i]->pti == pti &&
-            (ctxs[i]->state == UE_SM_ESTABLISHING ||
+            ((ctxs[i]->state == UE_SM_ESTABLISHING &&
+              !ctxs[i]->request_unsent) ||
              ctxs[i]->state == UE_SM_RELEASING))
             return ctxs[i];
     return NULL;
@@ -3238,17 +3241,21 @@ static void engine_process_nas_event(struct ue_context *ctx,
         /*
          * A 5GSM message came back with a 5GMM cause: it was not forwarded
          * (§5.4.5.3.3 g, g1). Only the PDU SESSION ESTABLISHMENT REQUEST or
-         * RELEASE REQUEST this UE sent are read here, under their PSI and
-         * PTI. The 5GMM part of #28 (restricted service area, g 2) goes with
-         * the cause, whether or not a procedure of that PSI and PTI runs.
+         * RELEASE REQUEST this UE sent are read as a procedure, under their
+         * PSI and PTI. The 5GMM part of #28 (restricted service area, g 2)
+         * goes with the cause and the N1 SM information, whatever the 5GSM
+         * message and whether or not a procedure of that PSI and PTI runs.
          */
-        if (event->has_mm_cause && event->has_inner_sm &&
-            (event->raw_msg_type == NAS_MSG_PDU_SESSION_RELEASE_REQUEST ||
-             event->raw_msg_type == NAS_MSG_PDU_SESSION_EST_REQUEST)) {
+        if (event->has_mm_cause && event->has_inner_sm) {
             if (event->raw_msg_type == NAS_MSG_PDU_SESSION_RELEASE_REQUEST)
                 engine_on_release_not_forwarded(ctx, event, now_ms);
-            else
+            else if (event->raw_msg_type == NAS_MSG_PDU_SESSION_EST_REQUEST)
                 engine_on_est_not_forwarded(ctx, event);
+            else
+                LOG_DBG(SM, "5GSM message type 0x%02x returned with 5GMM "
+                        "cause #%u: not a procedure of ours",
+                        (unsigned)event->raw_msg_type,
+                        (unsigned)event->mm_cause);
             if (event->mm_cause == NAS_5GMM_CAUSE_RESTRICTED_SERVICE_AREA)
                 engine_apply_mm_actions(
                     ctx, ue_mm_on_transport_service_area_restricted(&ctx->mm),

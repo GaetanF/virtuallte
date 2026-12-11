@@ -1081,19 +1081,19 @@ int ue_nas_decode_event(const uint8_t *pdu, size_t len,
         if (decode_mm_message(pdu, len, event) < 0)
             return -1;
 
-        /* If DL_NAS_TRANSPORT, recursively decode inner SM */
+        /*
+         * A DL NAS TRANSPORT with a 5GMM cause returns a 5GSM message this
+         * UE sent: it was not forwarded (§5.4.5.3.3 g, g1). It is the
+         * sender's own message, never an answer of the network, so it is
+         * not decoded as itself whatever its type (a returned 5GSM STATUS
+         * must not read as a STATUS of the network): the event stays the DL
+         * NAS TRANSPORT and the identity of the message is kept for the 5GSM
+         * sublayer.
+         */
         if (event->type == UE_NAS_EVENT_DL_NAS_TRANSPORT &&
-            event->has_inner_sm && event->has_mm_cause &&
-            event->inner_sm_len >= 4 &&
-            event->inner_sm_data[0] == NAS_EPD_5GSM &&
-            (event->inner_sm_data[3] == NAS_MSG_PDU_SESSION_RELEASE_REQUEST ||
-             event->inner_sm_data[3] == NAS_MSG_PDU_SESSION_EST_REQUEST)) {
-            /* The establishment or release request this UE sent came back
-             * with a 5GMM cause: it was not forwarded (§5.4.5.3.3 g, g1). It
-             * is the sender's own message, not an answer: its identity is
-             * kept for the 5GSM sublayer. Any other 5GSM message with a cause
-             * is decoded as itself. */
-            {
+            event->has_inner_sm && event->has_mm_cause) {
+            if (event->inner_sm_len >= 4 &&
+                event->inner_sm_data[0] == NAS_EPD_5GSM) {
                 if (event->psi == 0)
                     event->psi = event->inner_sm_data[1];
                 event->pti = event->inner_sm_data[2];

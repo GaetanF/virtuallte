@@ -418,8 +418,12 @@ static void test_dl_nas_transport_mm_cause(void)
                 0x2e, 0x01, 0x00, 0xd3, 0x24,
                 0x12, 0x01,
                 0x58, 0x5a);
+    /* With a 5GMM cause the payload is a message this UE sent, returned
+     * (§5.4.5.3.3 g): whatever its type, it is not read as an answer of the
+     * network, so a release command there is no release command. */
     CHECK(ue_nas_decode_event(b, (size_t)n, &ev) == 0);
-    CHECK(ev.type == UE_NAS_EVENT_PDU_SESSION_RELEASE_CMD && ev.sm_cause == 36);
+    CHECK(ev.type == UE_NAS_EVENT_DL_NAS_TRANSPORT && ev.has_mm_cause &&
+          ev.mm_cause == 90 && ev.has_inner_sm && ev.sm_cause == 0);
 
     /* The release request this UE sent, returned with the cause (§5.4.5.3.3
      * g): not an answer, the message's identity is kept. */

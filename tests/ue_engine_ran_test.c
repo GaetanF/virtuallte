@@ -12028,6 +12028,114 @@ static void test_dlnas_cause28_triggers_update_t(void)
            "NON-ALLOWED-SERVICE and a mobility update ok\n");
 }
 
+/* A 5GSM STATUS (table 8.3.16.1.1) in a DL NAS TRANSPORT with a 5GMM cause
+ * (table 8.2.11.1.1), the shape of a message this UE sent that came back. */
+static void send_status_returned(struct engine_rig *r, struct rig_sec *s,
+                                 uint8_t psi, uint8_t pti, uint8_t sm_cause,
+                                 int mm_cause)
+{
+    uint8_t st[8], nas[64];
+    int n = nb_sm_status(st, sizeof(st), psi, pti, sm_cause);
+
+    assert(n > 0);
+    n = nb_dl_nas_transport_sm(nas, sizeof(nas), psi, st, (size_t)n, mm_cause);
+    assert(n > 0);
+    send_protected_settle(r, s, nas, (size_t)n);
+}
+
+/*
+ * A 5GSM STATUS this UE sent, echoed back in a DL NAS TRANSPORT with a 5GMM
+ * cause (§5.4.5.3.3 g), is a message not forwarded, never a STATUS of the
+ * network: it names a PTI or a PSI of this UE's own, and must neither abort
+ * the procedure of that PTI (#81, #47, #97) nor release the session of that
+ * PSI (#43).
+ */
+static void test_returned_status_is_not_a_network_status(void)
+{
+    static const uint8_t causes[] = { 81, 47, 97, 43 };
+    static struct engine_rig r;
+    struct rig_sec s;
+
+    for (unsigned i = 0; i < sizeof(causes); i++) {
+        uint8_t psi, pti;
+        int before;
+
+        est_started(&r, &s, &psi, &pti);
+        before = r.ul_nas;
+        send_status_returned(&r, &s, psi, pti, causes[i], 90);
+        assert(r.e.ctx.sm.state == UE_SM_ESTABLISHING);
+        assert(r.e.ctx.sm.pti == pti && r.e.ctx.sm.next_step_deadline_ms != 0);
+        assert(r.ul_nas == before);
+        assert(r.e.ctx.mm.substate == UE_MM_SUB_NORMAL_SERVICE &&
+               r.e.ctx.mm.procedure == UE_MM_PROC_IDLE);
+        (void)ue_engine_set_radio(&r.e, false);
+        rig_deinit(&r);
+    }
+    printf("  a returned 5GSM STATUS is not a STATUS of the network ok\n");
+}
+
+/*
+ * #28 (§5.4.5.3.3 g 2) is keyed to "N1 SM information" with the cause, not
+ * to the 5GSM message inside: a returned 5GSM STATUS gives the same 5GMM
+ * action, REGISTERED.NON-ALLOWED-SERVICE and a mobility and periodic
+ * registration update, with a procedure running or not.
+ */
+static void test_dlnas_cause28_any_returned_payload(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint8_t plain[256], psi, pti;
+    int before, n;
+
+    est_started(&r, &s, &psi, &pti);
+    before = r.ul_nas;
+    send_status_returned(&r, &s, psi, pti, 97, 28);
+    assert(r.e.ctx.mm.substate == UE_MM_SUB_NON_ALLOWED_SERVICE);
+    assert(r.e.ctx.mm.pending_reg_trigger == UE_MM_REG_TRIGGER_CAUSE28);
+    assert(rig_wait_ul(&r, before, 3000));
+    n = rig_unprotect_ul(&r, &s, plain, sizeof(plain));
+    assert(n > 3 && ul_is(plain, n, 0x41) && (plain[3] & 7) == 2);
+    assert(r.e.ctx.sm.state == UE_SM_ESTABLISHING && r.e.ctx.sm.pti == pti);
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+
+    rig_init(&r, "208010123456789");
+    assert(rig_register(&r, &s));
+    before = r.ul_nas;
+    send_status_returned(&r, &s, 5, 9, 43, 28);      /* no procedure runs */
+    assert(r.e.ctx.mm.substate == UE_MM_SUB_NON_ALLOWED_SERVICE);
+    assert(rig_wait_ul(&r, before, 3000));
+    n = rig_unprotect_ul(&r, &s, plain, sizeof(plain));
+    assert(n > 3 && ul_is(plain, n, 0x41) && (plain[3] & 7) == 2);
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  #28 with any returned 5GSM payload: the 5GMM update ok\n");
+}
+
+/*
+ * A 5GSM STATUS naming the PTI of an establishment whose request never left
+ * (held for want of a NAS security context) answers nothing: the
+ * procedure stays as it is.
+ */
+static void test_status_does_not_answer_an_unsent_request(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint8_t psi, pti;
+
+    est_started(&r, &s, &psi, &pti);
+    /* The request is held, T3540 running keeps it from leaving, and the
+     * network signals: the DL NAS TRANSPORT stops T3540 (§5.3.1.3 b) but the
+     * request leaves at the next tick, after the message is handled. */
+    r.e.ctx.sm.request_unsent = true;
+    ue_mm_start_t3540_after_accept(&r.e.ctx.mm, rig_now(&r));
+    send_status(&r, &s, psi, pti, 81);
+    assert(r.e.ctx.sm.state == UE_SM_ESTABLISHING && r.e.ctx.sm.pti == pti);
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  a 5GSM STATUS does not answer a request that never left ok\n");
+}
+
 static bool ims_sm_inactive(struct engine_rig *r)
 {
     return r->e.ctx.sm_ims.state == UE_SM_INACTIVE;
@@ -17002,6 +17110,9 @@ int main(void)
     test_dlnas_cause90_aborts_establishment();
     test_dlnas_other_causes_abort_establishment();
     test_dlnas_cause28_triggers_update_t();
+    test_returned_status_is_not_a_network_status();
+    test_dlnas_cause28_any_returned_payload();
+    test_status_does_not_answer_an_unsent_request();
     test_release_cannot_be_built_ends_locally();
     test_held_release_leaves_with_the_security_context();
     test_ims_t3580_across_rlf_keeps_psi_pti();
