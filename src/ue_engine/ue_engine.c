@@ -1354,6 +1354,19 @@ static bool engine_auto_wanted(const struct ue_context *ctx,
 }
 
 /*
+ * 5GMM REGISTERED.NORMAL-SERVICE: the substate an establishment may start in.
+ * The one retry 5GSM makes after a temporary reject is held by it, as the
+ * engine's own establishment is (engine_may_auto_establish): the retry stays
+ * the host command's own and keeps its wish, so the other conditions of an
+ * automatic one (auto_reconnect, the data switch) are not asked of it.
+ */
+static bool engine_mm_normal_service(const struct ue_context *ctx)
+{
+    return ctx->mm.state == UE_MM_REGISTERED_HOME &&
+           ctx->mm.substate == UE_MM_SUB_NORMAL_SERVICE;
+}
+
+/*
  * Whether the UE may establish this session by itself now: the five
  * conditions all hold. 1 the session is wanted and auto_reconnect is on;
  * 2 the radio is on, the host's data is not switched off and the host wants
@@ -1368,10 +1381,7 @@ static bool engine_may_auto_establish(const struct ue_context *ctx,
 {
     const struct ue_sm_ctx *sm = k == UE_SESS_IMS ? &ctx->sm_ims : &ctx->sm;
 
-    if (!engine_auto_wanted(ctx, k, now_ms))
-        return false;
-    if (ctx->mm.state != UE_MM_REGISTERED_HOME ||
-        ctx->mm.substate != UE_MM_SUB_NORMAL_SERVICE)
+    if (!engine_auto_wanted(ctx, k, now_ms) || !engine_mm_normal_service(ctx))
         return false;
     return sm->state == UE_SM_INACTIVE && sm->procedure == UE_SM_PROC_IDLE &&
            !sm->request_unsent && !sm->disconnect_requested;
@@ -3851,7 +3861,8 @@ static void engine_process_nas_event(struct ue_context *ctx,
         }
         cause = engine_reject_cause(event->sm_cause);
         ue_sm_on_pdu_session_reject(&ctx->sm, cause,
-                                    engine_est_blocked(ctx, &ctx->sm, now_ms));
+                                    engine_est_blocked(ctx, &ctx->sm, now_ms) ||
+                                    !engine_mm_normal_service(ctx));
         /* The end of the attempt, as the IMS context's is recorded: its
          * reason and the network's cause, nothing counted. */
         ctx->host_release_reason = (uint8_t)UE_DROP_EST_FAILED;
@@ -5958,7 +5969,9 @@ static int engine_real_tick(struct ue_context *ctx, uint64_t now_ms)
         unsigned host_res = ue_sm_tick(&ctx->sm, now_ms, mm_registered,
                                        ctx->nas_sec.active,
                                        engine_n1_signalling_held(ctx),
-                                       engine_est_blocked(ctx, &ctx->sm, now_ms));
+                                       engine_est_blocked(ctx, &ctx->sm, now_ms) ||
+                                       (ctx->sm.retry_count > 0 &&
+                                        !engine_mm_normal_service(ctx)));
 
         if (host_res & UE_SM_RES_MOD_ABORTED)
             LOG_WRN(SM, "PDU Session Modification abandoned (T3581), psi=%u, "

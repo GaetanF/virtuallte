@@ -23664,6 +23664,45 @@ static void test_est_reject_records_reason_and_cause(void)
            "and IMS ok\n");
 }
 
+/*
+ * The one retry 5GSM makes after a temporary reject leaves in 5GMM
+ * REGISTERED.NORMAL-SERVICE only, as an automatic establishment does. With
+ * 5GMM in NON-ALLOWED-SERVICE it waits, and leaves when NORMAL-SERVICE is
+ * back. (auto_reconnect is not asked of it: the host's command is its own.)
+ */
+static void test_sm_retry_waits_for_normal_service(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint8_t psi, pti;
+    int before;
+
+    rig_init(&r, "208010123456789");
+    assert(rig_register(&r, &s));
+    host_est_request(&r, &s, &psi, &pti);
+    r.e.ctx.mm.substate = UE_MM_SUB_NON_ALLOWED_SERVICE;
+    before = r.ul_nas;
+    send_est_reject(&r, &s, psi, pti, 26, -1);
+    assert(r.e.ctx.sm.state == UE_SM_INACTIVE && r.e.ctx.sm.connect_requested);
+    (void)rig_run_until(&r, 8000, 100, NULL);
+    (void)rig_settle(&r);
+    printf("  retry in NON-ALLOWED-SERVICE: ul %d -> %d sm=%d\n", before,
+           r.ul_nas, (int)r.e.ctx.sm.state);
+    assert(r.ul_nas == before && r.e.ctx.sm.state == UE_SM_INACTIVE);
+    assert(r.e.ctx.sm.connect_requested);
+
+    r.e.ctx.mm.substate = UE_MM_SUB_NORMAL_SERVICE;
+    assert(rig_pump(&r, 3000, sm_establishing));
+    (void)rig_settle(&r);
+    assert(rig_wait_ul(&r, before, 3000));
+    assert(r.ul_nas == before + 1);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  the SM retry waits for NORMAL-SERVICE ok\n");
+}
+
+
 static void run_desired_tests(void)
 {
     test_nw_release_reconnects_when_desired();
@@ -23702,6 +23741,7 @@ static void run_desired_tests(void)
     test_host_activate_other_dnn_is_refused();
     test_accept_with_a_release_asked_binds_nothing();
     test_est_reject_records_reason_and_cause();
+    test_sm_retry_waits_for_normal_service();
 }
 
 int main(void)
