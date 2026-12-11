@@ -11892,6 +11892,8 @@ static void sib1_send(struct engine_rig *r, uint32_t tac)
  * is the one source the other updates use: the host's PSI is gone from it,
  * the internal IMS session's stays.
  */
+static bool trig_m_t3346;   /* T3346 runs when the release wait ends */
+
 static uint8_t trig_m_release(struct engine_rig *r, struct rig_sec *s,
                               uint8_t *host, int *before_update)
 {
@@ -11928,6 +11930,8 @@ static uint8_t trig_m_release(struct engine_rig *r, struct rig_sec *s,
     left = r->e.ctx.sm.next_step_deadline_ms - rig_now(r);
     (void)rig_run_until(r, left - 1000, 100, sm_inactive);
     assert(r->e.ctx.sm.state == UE_SM_RELEASING);
+    if (trig_m_t3346)
+        ue_nas_timer_start(&r->e.ctx.mm.timers.t3346, rig_now(r), 600000);
     assert(rig_run_until(r, 1200, 100, sm_inactive));
     return ims;
 }
@@ -14292,6 +14296,63 @@ static void test_rlf_in_non_allowed_service_sends_no_service_request(void)
            "back ok\n");
 }
 
+/*
+ * Trigger m while T3346 runs, in the engine: the update the local release owes
+ * is held (§5.5.1.3.7 a: none starts in 5GMM-CONNECTED either, where it is
+ * only permitted), the connection is released, and a paging starts it
+ * (§5.5.1.3.7 a 2, §5.2.3.2.1 c) with cause mt-Access, as the update of
+ * trigger m: type 2, naming the sessions left. T3346 runs on.
+ */
+static void test_trigger_m_held_by_t3346_starts_on_paging(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    struct rrc_ul_setup_request rq;
+    uint8_t val[256], host, ims;
+    uint64_t end;
+    int before, req0;
+
+    trig_m_t3346 = true;
+    ims = trig_m_release(&r, &s, &host, &before);
+    trig_m_t3346 = false;
+    (void)rig_settle(&r);
+    end = r.e.ctx.mm.timers.t3346.expires_ms;
+    assert(ue_nas_timer_running(&r.e.ctx.mm.timers.t3346));
+    assert(r.ul_nas == before);                 /* the update waits */
+    assert(r.e.ctx.mm.register_requested &&
+           r.e.ctx.mm.procedure == UE_MM_PROC_IDLE &&
+           r.e.ctx.mm.pending_reg_trigger ==
+               UE_MM_REG_TRIGGER_AFTER_LOCAL_PDU_RELEASE);
+    rig_send_rrc_release(&r);
+    assert(rig_pump(&r, 3000, rrc_idle));
+    assert(r.e.ctx.mm.register_requested && r.e.ctx.mm.procedure ==
+           UE_MM_PROC_IDLE);
+    req0 = r.setup_requests;
+    setups_wanted = r.setup_completes + 1;
+    paging_decisions_wanted = 1;
+    {
+        const uint64_t t = PAGING_SR_TMSI;
+
+        rig_send_paging(&r, &t, 1);
+    }
+    assert(rig_pump(&r, 8000, setups_reached));
+    assert(r.e.ctx.paging_answered == 1 && r.setup_requests == req0 + 1);
+    read_last_setup_request(&r, &rq);
+    assert(rq.cause == 2);                                     /* mt-Access */
+    assert(r.e.ctx.mm.procedure == UE_MM_PROC_REGISTRATION);
+    {
+        size_t vlen = back_reg_request(&r, &s, val, sizeof(val));
+        int status = reg_request_pdu_status(val, vlen);
+
+        assert(vlen > 8 && (val[3] & 7) == 2);
+        assert(status == (1 << ims) && !(status & (1 << host)));
+    }
+    assert(ue_nas_timer_running(&r.e.ctx.mm.timers.t3346) &&
+           r.e.ctx.mm.timers.t3346.expires_ms == end);
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  trigger m held by T3346 starts on a paging ok\n");
+}
 
 static int ul_data_target;
 
@@ -14754,6 +14815,7 @@ int main(void)
     test_back_with_t3511_running_one_update_at_expiry();
     test_back_update_status_covers_host_and_ims();
     test_trigger_m_update_carries_pdu_status();
+    test_trigger_m_held_by_t3346_starts_on_paging();
     test_trigger_m_t3510_releases_n1_and_renews_sti();
     test_smc_complete_container_only_when_required();
     test_initial_retry_before_secure_exchange_takes_container_form();
