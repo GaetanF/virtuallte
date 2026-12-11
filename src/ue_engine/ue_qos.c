@@ -868,44 +868,92 @@ static bool op_has_match_all(const struct ue_qos_rule_op *o)
     return false;
 }
 
-/* Item a) 5: after the operation set the precedence of rule `qri`, does
- * another rule hold it? An "old" rule (one the command found, with the
- * precedence it had) is deleted, or is the default rule and the session goes;
- * a rule the command itself made or moved is a plain semantic error. */
-static int precedence_clash(struct ue_qos_model *m, const struct ue_qos_model *cur,
-                            uint8_t qri, struct ue_qos_result *res)
+/* Was this rule, as it now is, already in the model the command found (same
+ * QRI, same precedence)? Such a rule is an "old" one in item a) 5. */
+static bool rule_is_old(const struct ue_qos_model *cur, const struct ue_qos_rule *r)
 {
-    for (;;) {
-        int self = find_rule(m, qri), other = -1, was;
+    int was = find_rule(cur, r->qri);
 
-        if (self < 0)
+    return was >= 0 && cur->rules[was].precedence == r->precedence;
+}
+
+/* Item a) 5, judged on the resultant set of the rules once every rule
+ * operation of the message is applied ("would have identical precedence
+ * values", 24501.txt:12098): an "old" rule (one the command found, with the
+ * precedence it had) that shares its precedence with a new one is deleted
+ * (and asked to be deleted of the network), or is the default rule and the
+ * session goes; two rules the command itself made or moved are a plain
+ * semantic error. Not in NB-N1 mode. */
+static int precedence_clash(struct ue_qos_model *m, const struct ue_qos_model *cur,
+                            struct ue_qos_result *res)
+{
+    if (m->nb_n1)
+        return 0;
+    for (unsigned i = 0; i < m->n_rules; i++)
+        for (unsigned j = i + 1; j < m->n_rules; j++)
+            if (m->rules[i].precedence == m->rules[j].precedence &&
+                !rule_is_old(cur, &m->rules[i]) && !rule_is_old(cur, &m->rules[j]))
+                return reject(res, 83, UE_QOS_ERR_A(5));
+    for (;;) {
+        int victim = -1;
+
+        for (unsigned i = 0; i < m->n_rules && victim < 0; i++) {
+            if (rule_is_old(cur, &m->rules[i]))
+                continue;
+            for (unsigned j = 0; j < m->n_rules; j++)
+                if (j != i && m->rules[j].precedence == m->rules[i].precedence &&
+                    rule_is_old(cur, &m->rules[j])) {
+                    victim = (int)j;
+                    break;
+                }
+        }
+        if (victim < 0)
             return 0;
-        for (unsigned j = 0; j < m->n_rules; j++)
-            if ((int)j != self && m->rules[j].precedence == m->rules[self].precedence) {
-                other = (int)j;
-                break;
-            }
-        if (other < 0)
-            return 0;
-        was = find_rule(cur, m->rules[other].qri);
-        if (was < 0 || cur->rules[was].precedence != m->rules[other].precedence)
-            return reject(res, 83, UE_QOS_ERR_A(5));
-        if (m->rules[other].dqr)
+        if (m->rules[victim].dqr)
             return terminal(res, UE_QOS_RELEASE_REQ, 83, UE_QOS_ERR_A(5), false);
-        if (repair_rule(res, m->rules[other].qri, 83, UE_QOS_ERR_A(5)))
+        if (repair_rule(res, m->rules[victim].qri, 83, UE_QOS_ERR_A(5)))
             return -1;
-        rule_remove(m, other);
+        rule_remove(m, victim);
     }
 }
 
-static int apply_rule_op(struct ue_qos_model *m, const struct ue_qos_model *cur,
-                         const struct ue_qos_rule_op *o, struct ue_qos_result *res)
+/* Item a) 6, on the resultant rule: a delete-filters operation of the message
+ * left an IP or Ethernet rule with no filter (a later add in the message
+ * clears it, a later delete of the rule makes it moot). */
+static int empty_filter_lists(struct ue_qos_model *m,
+                              const struct ue_qos_rule_op *rops, size_t nr,
+                              struct ue_qos_result *res)
+{
+    if (m->unstructured)
+        return 0;
+    for (size_t i = 0; i < nr; i++) {
+        int idx;
+
+        if (rops[i].op != QR_MOD_DELETE_PF)
+            continue;
+        idx = find_rule(m, rops[i].qri);
+        if (idx < 0 || m->rules[idx].n_pf != 0)
+            continue;
+        if (m->rules[idx].dqr)
+            return terminal(res, UE_QOS_RELEASE_REQ, 83, UE_QOS_ERR_A(6), false);
+        if (repair_rule(res, rops[i].qri, 83, UE_QOS_ERR_A(6)))
+            return -1;
+    }
+    return 0;
+}
+
+static int apply_rule_op(struct ue_qos_model *m, const struct ue_qos_rule_op *o,
+                         struct ue_qos_result *res)
 {
     int idx;
     struct ue_qos_rule *r;
     bool has_pfl = o->op == QR_CREATE || o->op == QR_MOD_ADD_PF ||
                    o->op == QR_MOD_REPLACE_PF;
 
+    /* Within one operation the checks run in the order b) 5, b) 1, b) 2, d) 1,
+     * d) 2, c) 1, then a): the text lists a) first but gives each family its own
+     * cause (#83, #84, #45, #44) and does not say which wins when one operation
+     * has errors of several; this order is an implementation choice. */
     /* b) 5 for what a hand-made operation can get wrong; the parser reports
      * the same for what it reads */
     if (o->op < QR_CREATE || o->op > QR_MOD_NO_PF || o->n_pf > 15 ||
@@ -1025,14 +1073,6 @@ static int apply_rule_op(struct ue_qos_model *m, const struct ue_qos_model *cur,
                     break;
                 }
             }
-            /* a) 6: no filter left on an IP or Ethernet session */
-            if (r->n_pf == 0 && !m->unstructured) {
-                if (r->dqr)
-                    return terminal(res, UE_QOS_RELEASE_REQ, 83, UE_QOS_ERR_A(6),
-                                    false);
-                if (repair_rule(res, r->qri, 83, UE_QOS_ERR_A(6)))
-                    return -1;
-            }
             break;
         default:                    /* QR_MOD_NO_PF */
             break;
@@ -1052,9 +1092,6 @@ static int apply_rule_op(struct ue_qos_model *m, const struct ue_qos_model *cur,
     /* a) 9: a rule that is not the default one in NB-N1 mode */
     if (m->nb_n1 && !o->dqr && repair_rule(res, o->qri, 83, UE_QOS_ERR_A(9)))
         return -1;
-    /* a) 5: two rules with one precedence (not in NB-N1 mode) */
-    if (!m->nb_n1 && (o->op == QR_CREATE || o->has_prec))
-        return precedence_clash(m, cur, o->qri, res);
     return 0;
 }
 
@@ -1212,16 +1249,21 @@ static int end_checks(struct ue_qos_model *m, const struct ue_qos_rule_op *rops,
     /* b) 8, the default rule is bound to the faulty description: release */
     if (def && in_list(f8, n8, def->qfi))
         return terminal(res, UE_QOS_RELEASE_REQ, 84, UE_QOS_ERR_B(8), false);
+    /* "other valid" ones are those that survive in the resultant set and are
+     * not themselves faulty, repaired or deleted */
     for (size_t i = 0; i < nr; i++) {
         int idx = find_rule(m, rops[i].qri);
 
-        if (idx >= 0 && (in_list(f7, n7, m->rules[idx].qri) ||
-                         in_list(f8, n8, m->rules[idx].qfi)))
+        if (idx < 0 || in_list(f7, n7, m->rules[idx].qri) ||
+            in_list(f8, n8, m->rules[idx].qfi) ||
+            in_list(res->repair_qri, res->n_repair_qri, m->rules[idx].qri))
             continue;
         valid_rules++;
     }
     for (size_t i = 0; i < nf; i++)
-        if (!in_list(f8, n8, fops[i].qfi))
+        if (fops[i].op != QF_DELETE && find_flow(m, fops[i].qfi) >= 0 &&
+            !in_list(f8, n8, fops[i].qfi) &&
+            !in_list(res->repair_qfi, res->n_repair_qfi, fops[i].qfi))
             valid_flows++;
     /* b) 7: with no other valid rule the command is rejected, else a
      * faulty default rule is released after the completion */
@@ -1277,8 +1319,11 @@ void ue_qos_apply(const struct ue_qos_model *cur, struct ue_qos_model *work,
     memset(res, 0, sizeof(*res));
     memcpy(work, cur, sizeof(*work));
     for (size_t i = 0; i < nr; i++)
-        if (apply_rule_op(work, cur, &rops[i], res))
+        if (apply_rule_op(work, &rops[i], res))
             goto failed;
+    /* a) 5 and a) 6 are judged on the resultant rules */
+    if (precedence_clash(work, cur, res) || empty_filter_lists(work, rops, nr, res))
+        goto failed;
     for (size_t i = 0; i < nf; i++)
         if (apply_flow_op(work, &fops[i], res))
             goto failed;

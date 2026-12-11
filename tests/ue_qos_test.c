@@ -2321,6 +2321,78 @@ static void test_syntax_result_causes(void)
     printf("  result: a parse error is a reject with the cause of its item ok\n");
 }
 
+/* a) 5 and a) 6 are judged on the resultant rules, not operation by operation */
+static void test_63224_a5_a6_on_the_resultant_set(void)
+{
+    base_model();
+    rop_create(&q[0], 3, false, 30, 3, 1, 1);
+    apply(q, 1, NULL, 0);
+    assert(res.outcome == UE_QOS_OK);
+    cur_m = work_m;
+    /* a swap of two precedences: valid at the end of the message */
+    rop_mod(&q[0], QR_MOD_NO_PF, 3, false);
+    q[0].has_prec = true; q[0].prec = 20;
+    rop_mod(&q[1], QR_MOD_NO_PF, 2, false);
+    q[1].has_prec = true; q[1].prec = 30;
+    apply(q, 2, NULL, 0);
+    expect(UE_QOS_OK, 0, 0);
+    assert(res.n_repair_qri == 0 && work_m.n_rules == 3 &&
+           work_m.rules[find_qri(&work_m, 3)].precedence == 20 &&
+           work_m.rules[find_qri(&work_m, 2)].precedence == 30);
+    /* a rule created at the precedence of a rule the same message deletes */
+    rop_create(&q[0], 4, false, 20, 4, 1, 1);
+    rop_delete(&q[1], 2);
+    apply(q, 2, NULL, 0);
+    expect(UE_QOS_OK, 0, 0);
+    assert(res.n_repair_qri == 0 && find_qri(&work_m, 2) < 0 &&
+           find_qri(&work_m, 4) >= 0);
+    /* a genuine clash with an old non-default rule: that rule is repaired */
+    rop_mod(&q[0], QR_MOD_NO_PF, 3, false);
+    q[0].has_prec = true; q[0].prec = 20;
+    apply(q, 1, NULL, 0);
+    expect(UE_QOS_MODIFY_REQ, 83, UE_QOS_ERR_A(5));
+    expect_one_repair_rule(2);
+    assert(find_qri(&work_m, 2) < 0 && find_qri(&work_m, 3) >= 0);
+    /* with the old default rule: release without completing */
+    rop_mod(&q[0], QR_MOD_NO_PF, 3, false);
+    q[0].has_prec = true; q[0].prec = 10;
+    apply(q, 1, NULL, 0);
+    expect(UE_QOS_RELEASE_REQ, 83, UE_QOS_ERR_A(5));
+    assert(!res.complete);
+    expect_unchanged();
+    /* a) 6: a later add-filters in the message gives the rule a filter back */
+    base_model();
+    rop_mod(&q[0], QR_MOD_DELETE_PF, 2, false);
+    rop_mod(&q[1], QR_MOD_ADD_PF, 2, false);
+    apply(q, 2, NULL, 0);
+    expect(UE_QOS_OK, 0, 0);
+    assert(res.n_repair_qri == 0 && work_m.rules[1].n_pf == 1);
+    /* ... and a later delete of the rule makes the repair moot */
+    rop_mod(&q[0], QR_MOD_DELETE_PF, 2, false);
+    rop_delete(&q[1], 2);
+    apply(q, 2, NULL, 0);
+    expect(UE_QOS_OK, 0, 0);
+    assert(res.n_repair_qri == 0);
+}
+
+/* "other valid rule": one that survives in the resultant set, unrepaired */
+static void test_63224_b7_other_valid_must_survive(void)
+{
+    set_classes(7, 6, 9);
+    base_model();
+    rop_mod(&q[0], QR_MOD_NO_PF, 2, false);      /* rule 2 ... */
+    rop_create(&q[1], 3, false, 20, 7, 1, 1);    /* ... which the faulty rule 3 displaces */
+    apply(q, 2, NULL, 0);
+    expect(UE_QOS_REJECT, 84, UE_QOS_ERR_B(7));
+    expect_unchanged();
+    /* a delete is not a valid rule either */
+    rop_delete(&q[0], 2);
+    rop_create(&q[1], 3, false, 30, 7, 1, 1);
+    apply(q, 2, NULL, 0);
+    expect(UE_QOS_REJECT, 84, UE_QOS_ERR_B(7));
+    ue_qos_test_set_5qi_table(NULL);
+}
+
 /* `ue_qos_test <name>` runs the one test of that name */
 static const char *want;
 static int ran;
@@ -2405,6 +2477,8 @@ int main(int argc, char **argv)
     RUN(test_63224_d2);
     RUN(test_mfbr_zero_on_the_merged_flow);
     RUN(test_syntax_result_causes);
+    RUN(test_63224_a5_a6_on_the_resultant_set);
+    RUN(test_63224_b7_other_valid_must_survive);
     if (want && !ran) {
         printf("ue_qos_test: no test named %s\n", want);
         return 2;
