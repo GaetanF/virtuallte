@@ -909,6 +909,9 @@ static void drain_responses(void)
 
     while (mbim_resp_dequeue(output) > 0)
         ;
+    /* What a test left of the radio is not an announcement for the next. */
+    g_core_ctx.radio_ref_hw = g_modem_state.radio_hw_on;
+    g_core_ctx.radio_ref_sw = g_modem_state.radio_sw_on;
 }
 
 /* SUCCESS: the whole COMMAND_DONE, MessageReference = TP-MR. */
@@ -1076,6 +1079,14 @@ static void test_deferred_sms_send_lifecycle(void)
     assert(state_bridge_poll_sms_result(ref, &done, &result) == -1);
 }
 
+/* The radio is on, and the host was told so: a test that needs the radio
+ * for an Activate has no RADIO_STATE indication to read besides its own. */
+static void radio_on_quietly(void)
+{
+    g_modem_state.radio_sw_on = true;
+    g_core_ctx.radio_ref_sw = true;
+}
+
 static void arm_deferred_connect(uint32_t tid, uint32_t session_id,
                                  bool activate, uint64_t deadline_ms)
 {
@@ -1084,6 +1095,7 @@ static void arm_deferred_connect(uint32_t tid, uint32_t session_id,
     put_le32(&g_core_ctx.connect_header[8], tid);
     memcpy(&g_core_ctx.connect_header[20], UUID_BASIC_CONNECT, 16);
     put_le32(&g_core_ctx.connect_header[36], MBIM_CID_CONNECT);
+    radio_on_quietly();                      /* an Activate waits only with the radio on */
     g_core_ctx.connect_pending = true;
     g_core_ctx.connect_activate = activate;
     g_core_ctx.connect_session_id = session_id;
@@ -1469,6 +1481,7 @@ static void test_at_activate_failures_write_nothing(void)
 
     ops.request_connect = at_test_connect;
     g_modem_state.sim_ready = true;
+    g_modem_state.radio_sw_on = true;
     g_modem_state.data_state = MODEM_DATA_INACTIVE;
     g_modem_state.data_rejected = false;
     strcpy(g_modem_state.apn, "internet");
@@ -2165,6 +2178,45 @@ static void test_open_with_a_live_session_tells_only_its_end(void)
     printf("  OPEN, CLOSE and a lost session with a live data session: only its end is told ok\n");
 }
 
+/*
+ * The radio off ends the session, not the host's wish: the engine's wish
+ * stands over the cycle, and so does the wish the MBIM Activate recorded
+ * (the session comes back, announced to its SessionId, once the radio is
+ * back); another writer taking the engine's wish away ends the MBIM one.
+ */
+static void test_radio_off_keeps_the_connect_wish(void)
+{
+    struct state_bridge *b = g_default_bridge;
+    struct modem_state saved = g_modem_state;
+    struct ue_engine_snapshot snap_saved, s = synth_reg(false, 0);
+
+    pthread_mutex_lock(&b->engine_lock);
+    snap_saved = b->engine.ctx.snapshot;
+    pthread_mutex_unlock(&b->engine_lock);
+    drain_responses();
+    g_modem_state.connect_wish = true;
+    g_modem_state.connect_wish_id = 3;
+    s.radio_on = false;
+    s.host_desired = true;                      /* the engine's wish stands */
+    poke_snapshot(&s);
+    assert(state_bridge_poll() == 0);
+    assert(!g_modem_state.radio_sw_on && g_modem_state.connect_wish &&
+           g_modem_state.connect_wish_id == 3);
+    s.radio_on = true;
+    poke_snapshot(&s);
+    assert(state_bridge_poll() == 0);
+    assert(g_modem_state.radio_sw_on && g_modem_state.connect_wish);
+    s.host_desired = false;                     /* taken away by another writer */
+    poke_snapshot(&s);
+    assert(state_bridge_poll() == 0);
+    assert(!g_modem_state.connect_wish);
+    poke_snapshot(&snap_saved);
+    g_modem_state = saved;
+    drain_responses();
+    g_core_ctx.pending_lte_attach_status_ind = false;
+    printf("  radio off keeps the MBIM wish, another writer ends it ok\n");
+}
+
 /* The next CONNECT indication's MBIM_CONNECT_INFO into info[36]. */
 static void next_connect_info(uint8_t info[MBIM_CONNECT_INFO_LEN])
 {
@@ -2214,6 +2266,59 @@ static void test_connect_indication_fields(void)
     assert(mbim_resp_queue_empty());
     g_modem_state = saved;
     printf("  CONNECT indications: Deactivated with the 5GSM cause, Activated ok\n");
+}
+
+/*
+ * The radio cycle, as the MBIM host is told it: the radio state first (the
+ * cause), then the registration, the packet service (Detached) and the end
+ * of the session (Deactivated, no 5GSM cause: the UE's), one indication per
+ * change; on radio on the radio state, and the registration and the session
+ * only when they are there.
+ */
+static void test_radio_cycle_indication_order(void)
+{
+    struct modem_state saved = g_modem_state;
+    struct ue_engine_snapshot base = synth_conn(true, true, 2, 0);
+    struct ue_engine_snapshot s = synth_reg(false, 0);
+    uint32_t w0, w1;
+
+    drain_responses();
+    g_core_ctx.pending_lte_attach_status_ind = false;
+    g_modem_state.radio_hw_on = true;
+    g_modem_state.radio_sw_on = true;
+    host_msg(MBIM_OPEN_MSG);
+    drain_pending_indications(-1);
+    drain_responses();
+    g_modem_state.connect_session_bound = true;
+    g_modem_state.connect_session_id = 3;
+    state_bridge_test_reset_indications(&base);
+    state_bridge_test_queue_indications(&base);     /* told Activated */
+    drain_pending_indications(-1);
+    drain_responses();
+
+    g_modem_state.radio_sw_on = false;
+    s.host_session_gen = 3;
+    state_bridge_test_queue_indications(&s);
+    drain_pending_indications(-1);
+    assert(next_ind_words(&w0, &w1) == MBIM_CID_RADIO_STATE && w1 == 0);
+    assert(next_ind_words(&w0, &w1) == MBIM_CID_REGISTER_STATE && w1 == 1);
+    assert(next_ind_words(&w0, &w1) == MBIM_CID_PACKET_SERVICE &&
+           w1 == MBIM_PACKET_SERVICE_STATE_DETACHED);
+    assert(next_ind_words(&w0, &w1) == MBIM_CID_CONNECT);
+    assert(mbim_resp_queue_empty());
+    g_core_ctx.pending_lte_attach_status_ind = false;
+    drain_pending_indications(-1);
+    assert(mbim_resp_queue_empty());                /* one per change */
+
+    g_modem_state.radio_sw_on = true;
+    drain_pending_indications(-1);
+    assert(next_ind_words(&w0, &w1) == MBIM_CID_RADIO_STATE && w1 == 1);
+    assert(mbim_resp_queue_empty());
+    g_modem_state = saved;
+    state_bridge_test_reset_indications(&base);
+    drain_responses();
+    g_core_ctx.pending_lte_attach_status_ind = false;
+    printf("  radio cycle: RADIO_STATE first, then registration, packet service, session ok\n");
 }
 
 /* A session no host claimed (the automatic option on its own) is not
@@ -2481,6 +2586,8 @@ static uint32_t host_connect_set(uint32_t tid, uint32_t session_id, bool activat
     struct mbim_vendor_event ev = {0};
     uint8_t cmd[48 + MBIM_CONNECT_SET_FIXED_LEN] = {0};
     uint8_t resp[4096];
+
+    radio_on_quietly();                         /* an Activate needs the radio */
     uint32_t resp_len = 0;
 
     put_le32(cmd, MBIM_COMMAND_MSG);
@@ -2876,6 +2983,7 @@ static void test_connect_set_through_the_handler_and_the_slot(void)
 
     drain_responses();
     g_connect_requests = 0;
+    radio_on_quietly();
     g_modem_state.data_state = MODEM_DATA_INACTIVE;
     g_modem_state.data_up = false;
     g_modem_state.data_desired = true;
@@ -3188,6 +3296,8 @@ int main(void)
     test_open_with_a_live_session_tells_only_its_end();
     test_connect_indication_fields();
     test_connect_indications_need_a_host_binding();
+    test_radio_cycle_indication_order();
+    test_radio_off_keeps_the_connect_wish();
     test_connect_activated_once_per_generation();
     test_ip_configuration_indication();
     test_ip_configuration_held_while_the_path_is_down();

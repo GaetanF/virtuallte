@@ -460,6 +460,84 @@ static void test_cgev_session_up_at_the_first_tick_is_not_reported(void)
     assert(!strcmp(drain(), ""));
 }
 
+/* +CFUN=0 and +CFUN=4 both switch the radio off and read back as set;
+ * +CFUN=1 switches it on (27.007 8.2). */
+static void test_cfun_reads_back_the_level_set(void)
+{
+    reset_modem();
+    new_session();
+    expect("AT+CFUN=0", "\r\nOK\r\n");
+    assert(!m.v.radio_on);
+    expect("AT+CFUN?", "\r\n+CFUN: 0\r\n\r\nOK\r\n");
+    expect("AT+CFUN=4", "\r\nOK\r\n");
+    expect("AT+CFUN?", "\r\n+CFUN: 4\r\n\r\nOK\r\n");
+    expect("AT+CFUN=0", "\r\nOK\r\n");
+    expect("AT+CFUN=1", "\r\nOK\r\n");
+    expect("AT+CFUN?", "\r\n+CFUN: 1\r\n\r\nOK\r\n");
+    /* Off by another frontend: the airplane level. */
+    m.v.radio_on = false;
+    expect("AT+CFUN?", "\r\n+CFUN: 4\r\n\r\nOK\r\n");
+}
+
+/* Airplane mode: +CGACT=1 asks nothing of the modem while the radio is off
+ * (+CME ERROR 30, as +CGATT=1) and takes no wish. */
+static void test_cgact_with_the_radio_off(void)
+{
+    reset_modem();
+    new_session();
+    expect("AT+CMEE=1", "\r\nOK\r\n");
+    expect("AT+CFUN=4", "\r\nOK\r\n");
+    expect("AT+CGACT=1,1", "\r\n+CME ERROR: 30\r\n");
+    assert(m.connect_calls == 0 && m.attach_calls == 0);
+}
+
+/* A +CGACT=1 that waits when the radio goes off ends with the same error. */
+static void test_cgact_waiting_when_the_radio_goes_off(void)
+{
+    reset_modem();
+    new_session();
+    expect("AT+CMEE=1", "\r\nOK\r\n");
+    expect("AT+CGACT=1,1", "");
+    assert(m.connect_calls == 1);
+    tick(2);
+    assert(!strcmp(drain(), ""));
+    m.v.radio_on = false;                       /* off by another frontend */
+    m.v.data_state = AT_DATA_INACTIVE;
+    tick(2);
+    assert(!strcmp(drain(), "\r\n+CME ERROR: 30\r\n"));
+}
+
+/* The radio cycle as +CGEV tells it: the session the cycle ends is the UE's
+ * (ME PDN DEACT), a session that is up again after radio on is reported once
+ * (ME PDN ACT), and one that does not come back is not. */
+static void test_cgev_radio_cycle(void)
+{
+    reset_modem();
+    session_up();
+    new_session();
+    expect("AT+CGEREP=1", "\r\nOK\r\n");
+    expect("AT+CFUN=4", "\r\nOK\r\n");
+    session_ends(false);
+    m.v.attached = false;
+    m.v.reg = AT_REG_NOT_SEARCHING;
+    tick(3);
+    assert(!strcmp(drain(), "\r\n+CGEV: ME PDN DEACT 1\r\n"));
+    expect("AT+CFUN=1", "\r\nOK\r\n");
+    tick(3);
+    assert(!strcmp(drain(), ""));
+    session_up();                               /* the wish brought it back */
+    tick(3);
+    assert(!strcmp(drain(), "\r\n+CGEV: ME PDN ACT 1\r\n"));
+    /* Again, and this time nothing comes back. */
+    expect("AT+CFUN=4", "\r\nOK\r\n");
+    session_ends(false);
+    tick(2);
+    assert(!strcmp(drain(), "\r\n+CGEV: ME PDN DEACT 1\r\n"));
+    expect("AT+CFUN=1", "\r\nOK\r\n");
+    tick(5);
+    assert(!strcmp(drain(), ""));
+}
+
 /* The host deactivates the context: the UE ended the session. */
 static void test_cgev_me_on_host_deactivate(void)
 {
@@ -1596,6 +1674,10 @@ int main(void)
     test_cgerep_mode0_silent();
     test_cgerep_mode0_keeps_the_last_eight();
     test_cgev_session_up_at_the_first_tick_is_not_reported();
+    test_cfun_reads_back_the_level_set();
+    test_cgact_with_the_radio_off();
+    test_cgact_waiting_when_the_radio_goes_off();
+    test_cgev_radio_cycle();
     test_cgev_me_on_host_deactivate();
     test_cgev_me_act_waits_for_the_user_path();
     test_cgpaddr_current_ip();

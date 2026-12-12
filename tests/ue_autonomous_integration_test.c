@@ -2821,6 +2821,121 @@ static void test_network_deregistration_end_is_the_networks(void)
     printf("  network de-registration end: published as the network's ok\n");
 }
 
+/* Waits for the radio to be off and nothing of the UE left running. */
+static void wait_radio_off(struct ue_engine_snapshot *snap)
+{
+    bool down = false;
+
+    for (int i = 0; i < 300 && !down; ++i) {
+        const struct timespec delay = { 0, 10000000 };
+
+        assert(state_bridge_get_snapshot(snap) == 0);
+        down = !snap->radio_on && snap->mm_state != UE_MM_REGISTERED_HOME &&
+               snap->sm_state == UE_SM_INACTIVE && !snap->ims_pdu_active;
+        if (!down)
+            nanosleep(&delay, NULL);
+    }
+    assert(down);
+}
+
+static int index_of(const enum mbim_bridge_indication *seq, int n,
+                    enum mbim_bridge_indication what)
+{
+    for (int i = 0; i < n; i++)
+        if (seq[i] == what)
+            return i;
+    return -1;
+}
+
+/*
+ * Airplane mode, as the host sees the radio cycle: the radio off ends the
+ * registration, the packet service and the session, each once and in that
+ * order, and the end is the UE's; nothing comes back while the radio is off;
+ * the radio on brings the registration, the packet service and, because the
+ * host still wants it, the session; a session the host gave up before the
+ * cycle does not come back, and the IMS session follows its own wish.
+ */
+static void test_radio_cycle_host_view(void)
+{
+    struct loopback lb = { .seq = 1, .sub = &default_subscriber,
+                           .auth_failure_cause = -1 };
+    enum mbim_bridge_indication seq[16];
+    uint32_t args[16];
+    struct ue_engine_snapshot snap;
+    int n;
+
+    start_registered(&lb);
+    for (int wanted = 1; wanted >= 0; wanted--) {
+        if (!wanted) {
+            assert(state_bridge_get_snapshot(&snap) == 0);
+            release_gen0 = snap.host_session_gen;
+            assert(state_bridge_request_disconnect() == 0);
+            assert(loopback_pump(&lb, 3000, host_session_ended));
+            (void)drain_with_args(seq, args, 16);
+        }
+        assert(state_bridge_poll() == 0);
+        assert(g_modem_state.data_up == (bool)wanted);
+        assert(state_bridge_set_radio(false) == 0);
+        wait_radio_off(&snap);
+        assert(!snap.ims_pdu_active && snap.host_desired == (bool)wanted);
+        n = drain_with_args(seq, args, 16);
+        assert(!g_modem_state.radio_sw_on && !g_modem_state.data_up);
+        assert(!g_modem_state.data_end_by_network);
+        assert(count_ind(seq, n, MBIM_BRIDGE_IND_REGISTER_DEREGISTERED) == 1);
+        assert(count_ind(seq, n, MBIM_BRIDGE_IND_PACKET_DETACHED) == 1);
+        assert(count_ind(seq, n, MBIM_BRIDGE_IND_CONNECT_DEACTIVATED) == wanted);
+        assert(index_of(seq, n, MBIM_BRIDGE_IND_REGISTER_DEREGISTERED) <
+               index_of(seq, n, MBIM_BRIDGE_IND_PACKET_DETACHED));
+        if (wanted) {
+            int d = index_of(seq, n, MBIM_BRIDGE_IND_CONNECT_DEACTIVATED);
+
+            assert(args[d] == 0);           /* the UE's end: no 5GSM cause */
+        }
+        /* Nothing comes back, and nothing more is told. */
+        lb.setup = lb.setup_complete = lb.auth = lb.security = false;
+        lb.internet = lb.ims = false;
+        (void)loopback_pump(&lb, 1500, NULL);
+        assert(!lb.setup && !lb.internet && !lb.ims);
+        assert(drain_with_args(seq, args, 16) == 0);
+
+        assert(state_bridge_set_radio(true) == 0);
+        if (wanted) {
+            assert(loopback_pump(&lb, 10000, both_up));
+        } else {
+            for (int i = 0; i < 300; i++) {
+                (void)loopback_pump(&lb, 20, NULL);
+                assert(state_bridge_get_snapshot(&snap) == 0);
+                if (snap.mm_state == UE_MM_REGISTERED_HOME)
+                    break;
+            }
+            (void)loopback_pump(&lb, 1500, NULL);
+        }
+        (void)loopback_pump(&lb, 300, NULL);
+        assert(state_bridge_get_snapshot(&snap) == 0);
+        assert(snap.radio_on && snap.mm_state == UE_MM_REGISTERED_HOME);
+        /* IMS follows its own wish: back with the host's session. */
+        if (wanted)
+            assert(snap.ims_pdu_active);
+        n = drain_with_args(seq, args, 16);
+        assert(count_ind(seq, n, MBIM_BRIDGE_IND_REGISTERED) == 1);
+        assert(count_ind(seq, n, MBIM_BRIDGE_IND_PACKET_ATTACHED) == 1);
+        assert(count_ind(seq, n, MBIM_BRIDGE_IND_CONNECT_ACTIVATED) == wanted);
+        assert(index_of(seq, n, MBIM_BRIDGE_IND_REGISTERED) <
+               index_of(seq, n, MBIM_BRIDGE_IND_PACKET_ATTACHED));
+        if (wanted) {
+            assert(index_of(seq, n, MBIM_BRIDGE_IND_PACKET_ATTACHED) <
+                   index_of(seq, n, MBIM_BRIDGE_IND_CONNECT_ACTIVATED));
+            assert(snap.sm_state == UE_SM_ACTIVE && g_modem_state.data_up);
+        } else {
+            assert(snap.sm_state == UE_SM_INACTIVE && !lb.internet);
+        }
+    }
+    state_bridge_shutdown_default();
+    close(lb.fd);
+    printf("  radio cycle: one Deregistered, Detached, Deactivated in order, "
+           "then Registered, Attached and Activated only if wanted ok\n");
+}
+
 /* The session ends and is established again (the same one asked for): its
  * address configuration is read with the Activated; the generation of the
  * address does not move for a session that was not there. */
@@ -4044,6 +4159,7 @@ int main(void)
     test_session_end_origin_published();
     test_pdu_status_end_is_the_networks();
     test_network_deregistration_end_is_the_networks();
+    test_radio_cycle_host_view();
     test_reestablished_session_is_no_ip_change();
     test_packet_service_set_and_cgatt_agree();
     test_cgatt0_keeps_the_data_wish_unlike_mbim_detach();

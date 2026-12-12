@@ -1544,6 +1544,23 @@ static void drain_pending_indications(int fd)
                 mbim_resp_queue_count(), mbim_resp_head, mbim_resp_tail);
     }
 
+    /* RADIO_STATE, before the registration's and the session's changes it
+     * causes: one indication per change of (hw, sw) against the last
+     * announced state, whoever made it (CLI, AT, or the host's own SET once
+     * state_bridge_poll publishes it). */
+    if (radio_state_changed() && !mbim_resp_queue_full()) {
+        bool hw = g_modem_state.radio_hw_on;
+        bool sw = g_modem_state.radio_sw_on;
+
+        if (!mbim_subscriptions_allows(&g_core_ctx.subs, UUID_BASIC_CONNECT,
+                                       MBIM_CID_RADIO_STATE) ||
+            mbim_indications_emit_radio_state(mbim_enqueue_indication_blob,
+                                              &fd, hw, sw)) {
+            g_core_ctx.radio_ref_hw = hw;
+            g_core_ctx.radio_ref_sw = sw;
+        }
+    }
+
     while (!mbim_resp_queue_full() && state_bridge_has_pending_indication()) {
         uint32_t ind_arg;
         enum mbim_bridge_indication next_ind =
@@ -1647,22 +1664,6 @@ static void drain_pending_indications(int fd)
                 mbim_indications_emit_subscriber_ready_status(
                     mbim_enqueue_indication_blob, &fd, &g_modem_state))
                 g_core_ctx.srs_ref = cur;
-        }
-    }
-
-    /* RADIO_STATE: same rule, one indication per change of (hw, sw)
-     * against the last announced state, whoever made it (CLI, AT, or the
-     * host's own SET once state_bridge_poll publishes it). */
-    if (radio_state_changed() && !mbim_resp_queue_full()) {
-        bool hw = g_modem_state.radio_hw_on;
-        bool sw = g_modem_state.radio_sw_on;
-
-        if (!mbim_subscriptions_allows(&g_core_ctx.subs, UUID_BASIC_CONNECT,
-                                       MBIM_CID_RADIO_STATE) ||
-            mbim_indications_emit_radio_state(mbim_enqueue_indication_blob,
-                                              &fd, hw, sw)) {
-            g_core_ctx.radio_ref_hw = hw;
-            g_core_ctx.radio_ref_sw = sw;
         }
     }
 }

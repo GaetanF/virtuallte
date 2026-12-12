@@ -108,6 +108,15 @@ void mbim_connect_decide(const struct modem_state *st,
         return;
     }
 
+    /* The radio is off: nothing is taken (no wish, no binding, no request)
+     * and the answer is a failure with the session Deactivated (errata
+     * 10.5.12.8). */
+    if (!st->radio_sw_on) {
+        reply(out, MBIM_STATUS_RADIO_POWER_OFF,
+              MBIM_ACTIVATION_STATE_DEACTIVATED);
+        return;
+    }
+
     /* One data session: a second id, or another DNN while one is up. */
     if (st->data_state != MODEM_DATA_INACTIVE &&
         (session_owned_by_other(st, req->session_id) || !same_dnn)) {
@@ -183,6 +192,13 @@ bool mbim_connect_poll(const struct modem_state *st, bool activate,
         if (st->data_state == MODEM_DATA_ACTIVE && st->data_up) {
             *status = MBIM_STATUS_SUCCESS;
             *activation_state = MBIM_ACTIVATION_STATE_ACTIVATED;
+            return true;
+        }
+        /* The radio went off while the Set waited: the session ended with
+         * it and nothing can come up. */
+        if (!st->radio_sw_on) {
+            *status = MBIM_STATUS_RADIO_POWER_OFF;
+            *activation_state = MBIM_ACTIVATION_STATE_DEACTIVATED;
             return true;
         }
         /* A new attempt ended in a reject (or T3580 exhaustion). */

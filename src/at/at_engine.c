@@ -127,6 +127,7 @@ struct at_engine {
 
     uint64_t now;
     bool synced;
+    bool cfun_zero;             /* the radio was last switched off with +CFUN=0 (else 4) */
     enum at_reg last_reg;
     uint32_t voice_gen;
     struct seen_call calls[CALLS_MAX];
@@ -717,7 +718,11 @@ static enum res cmd_cfun(struct at_engine *at, enum variant var, const struct ar
     case V_TEST: info(at, "+CFUN: (0,1,4),(0)"); return R_OK;
     case V_READ:
         view(at, &v);
-        info(at, "+CFUN: %d", v.radio_on ? 1 : 4);
+        /* Off reads as the level it was switched off with here, else 4 (off
+         * by another frontend: no transmit, no receive). */
+        if (v.radio_on)
+            at->cfun_zero = false;
+        info(at, "+CFUN: %d", v.radio_on ? 1 : at->cfun_zero ? 0 : 4);
         return R_OK;
     case V_SET:
         if (!arg_int(a, 0, 0, 127, &fun) || a->n > 2 ||
@@ -727,6 +732,7 @@ static enum res cmd_cfun(struct at_engine *at, enum variant var, const struct ar
             return cme(at, 4);
         if (at->ops->set_radio(at->user, fun == 1) < 0)
             return cme(at, 100);
+        at->cfun_zero = fun == 0;
         return R_OK;
     default:
         return R_ERROR;
@@ -965,6 +971,9 @@ static enum res cmd_cgact(struct at_engine *at, enum variant var, const struct a
             return R_OK;
         if (!v.sim_ready)
             return cme(at, 10);
+        /* Nothing can be activated with the radio off, and no wish is taken. */
+        if (!v.radio_on)
+            return cme(at, 30);
         /* A MT that is not attached first attaches (27007.txt:9247); the
          * registration is the attach wish, the session follows its own. */
         if (!v.attach_wanted && at->ops->request_attach &&
@@ -1961,6 +1970,10 @@ static void complete_deferred(struct at_engine *at)
              * cause came (a T3580 abort). */
             r = cme(at, v.data_rejected && v.data_nw_error
                             ? CME_OF_5GSM(v.data_nw_error) : 148);
+        } else if (!v.radio_on) {
+            /* The radio went off while the command waited: nothing can be
+             * established; the wish is the host's to withdraw. */
+            r = cme(at, 30);
         } else if (!v.attached && v.reg == AT_REG_DENIED && v.reject_cause) {
             /* The attach the command made first failed: the failure-to-
              * attach error (27007.txt:9247, table 9.2.2.1.3), at once. */

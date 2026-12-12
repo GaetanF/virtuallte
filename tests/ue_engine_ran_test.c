@@ -12990,6 +12990,8 @@ static void test_radio_off_on_keeps_network_backoff(void)
     assert(r.e.ctx.backoffs.e[0].used && r.e.ctx.backoffs.e[1].used &&
            !r.e.ctx.backoffs.e[2].used);
     assert(bo_blocked(&r, &r.e.ctx.sm));
+    /* What the host's request is answered with, after the cycle as before. */
+    assert(ue_engine_host_network_backoff(&r.e) == 26);
     (void)ue_engine_set_radio(&r.e, false);
     rig_deinit(&r);
     printf("  the radio off and on keeps the network's back-off timers ok\n");

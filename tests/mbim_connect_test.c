@@ -56,6 +56,7 @@ static uint32_t build_set_ib(uint8_t *ib, uint32_t session, uint32_t command,
 static void base_state(struct modem_state *st, enum modem_data_state data)
 {
     modem_state_init_defaults(st);
+    st->radio_sw_on = true;
     st->data_state = data;
     st->connect_activated = (data == MODEM_DATA_ACTIVE);
     st->data_up = (data == MODEM_DATA_ACTIVE);
@@ -604,6 +605,64 @@ static void test_set_ends_when_the_wish_is_taken_over(void)
     assert(status == MBIM_STATUS_SUCCESS && act == MBIM_ACTIVATION_STATE_DEACTIVATED);
 }
 
+/*
+ * The radio is off (errata 10.5.12.8): a Set to activate fails with
+ * RADIO_POWER_OFF and takes nothing (no wish, no binding, no request); a
+ * query is a success that reads Deactivated; a Set to deactivate is
+ * answered and ends the wish; an Activate that waits when the radio goes off
+ * is answered RADIO_POWER_OFF.
+ */
+static void test_connect_with_the_radio_off(void)
+{
+    struct modem_state st;
+    struct mbim_handler_actions actions = {
+        .request_connect = fake_connect,
+        .request_disconnect = fake_disconnect,
+        .ims_enabled = true,
+    };
+    struct mbim_deferred_command deferred;
+    struct mbim_vendor_event ev;
+    uint8_t ib[256], cmd[512], resp[4096];
+    uint32_t n, len, resp_len, status, act, nw;
+
+    base_state(&st, MODEM_DATA_INACTIVE);
+    st.radio_sw_on = false;
+    st.data_desired = false;
+    memset(&fake, 0, sizeof(fake));
+    n = build_set_ib(ib, 0, 1, NULL, 1);
+    len = build_cmd(cmd, 20, 1, ib, n);
+    assert(mbim_handlers_handle_command(cmd, len, &st, &actions, resp, &resp_len,
+                                        &ev, &deferred));
+    assert(!deferred.pending && resp_len == 48);
+    assert(le32(&resp[40]) == MBIM_STATUS_RADIO_POWER_OFF);
+    assert(fake.connects == 0 && !st.connect_session_bound && !st.connect_wish);
+
+    put32(ib, 0);
+    len = build_cmd(cmd, 21, 0, ib, 4);
+    assert(mbim_handlers_handle_command(cmd, len, &st, &actions, resp, &resp_len,
+                                        &ev, &deferred));
+    assert(le32(&resp[40]) == MBIM_STATUS_SUCCESS &&
+           le32(&resp[52]) == MBIM_ACTIVATION_STATE_DEACTIVATED);
+
+    n = build_set_ib(ib, 0, 0, NULL, 1);
+    len = build_cmd(cmd, 22, 1, ib, n);
+    assert(mbim_handlers_handle_command(cmd, len, &st, &actions, resp, &resp_len,
+                                        &ev, &deferred));
+    assert(!deferred.pending && le32(&resp[40]) == MBIM_STATUS_SUCCESS &&
+           le32(&resp[52]) == MBIM_ACTIVATION_STATE_DEACTIVATED);
+    assert(fake.disconnects == 1);              /* the wish is withdrawn */
+
+    /* An Activate that waits when the radio goes off. */
+    base_state(&st, MODEM_DATA_ACTIVATING);
+    st.data_up = false;
+    assert(!mbim_connect_poll(&st, true, 0, false, &status, &act, &nw));
+    st.radio_sw_on = false;
+    assert(mbim_connect_poll(&st, true, 0, false, &status, &act, &nw));
+    assert(status == MBIM_STATUS_RADIO_POWER_OFF &&
+           act == MBIM_ACTIVATION_STATE_DEACTIVATED && nw == 0);
+    printf("  CONNECT with the radio off: RADIO_POWER_OFF, nothing taken, Deactivate answered ok\n");
+}
+
 int main(void)
 {
     test_parse();
@@ -616,6 +675,7 @@ int main(void)
     test_set_answers_no_transient_state();
     test_set_joining_an_attempt_sees_its_reject();
     test_set_ends_when_the_wish_is_taken_over();
+    test_connect_with_the_radio_off();
     printf("mbim_connect_test: OK\n");
     return 0;
 }
