@@ -1451,6 +1451,7 @@ static void core_announce_connect_activated(int fd, uint32_t gen)
         /* The host's Set was answered a failure (its deadline, a reject, a
          * back-off) but it still wants the session, and the session comes up
          * now: it is the host's, announced to the SessionId it asked with. */
+        /* data_desired is implied by connect_wish; kept as defence in depth. */
         if (g_modem_state.connect_wish && g_modem_state.data_desired) {
             g_modem_state.connect_session_id = g_modem_state.connect_wish_id;
             g_modem_state.connect_session_bound = true;
