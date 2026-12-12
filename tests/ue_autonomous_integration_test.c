@@ -2119,6 +2119,162 @@ static void test_mt_after_idle(void)
     close(lb.fd);
 }
 
+/* Polls the bridge and reads its indications to the end, in order. */
+static int drain_indications(enum mbim_bridge_indication *seq, int max)
+{
+    enum mbim_bridge_indication ind;
+    int n = 0;
+
+    assert(state_bridge_poll() == 0);
+    while ((ind = state_bridge_next_indication()) != MBIM_BRIDGE_IND_NONE) {
+        if (seq && n < max)
+            seq[n] = ind;
+        n++;
+    }
+    return n;
+}
+
+static int count_ind(const enum mbim_bridge_indication *seq, int n,
+                     enum mbim_bridge_indication what)
+{
+    int c = 0;
+
+    for (int i = 0; i < n; i++)
+        c += seq[i] == what;
+    return c;
+}
+
+static void start_registered(struct loopback *lb)
+{
+    start_ue(lb, NULL);
+    assert(loopback_pump(lb, 10000, both_up));
+    assert(loopback_pump(lb, 100, NULL));
+    (void)drain_indications(NULL, 0);
+}
+
+/*
+ * A session that ends, by the host or by the network, does not detach the
+ * packet service: the UE is still registered (5GMM), only the PDU session is
+ * gone. The registration is what the packet service state follows.
+ */
+static void test_session_release_keeps_packet_attached(void)
+{
+    struct loopback lb = { .seq = 1, .sub = &default_subscriber,
+                           .auth_failure_cause = -1 };
+    enum mbim_bridge_indication seq[16];
+    struct ue_engine_snapshot snap;
+    int n;
+
+    start_registered(&lb);
+    assert(g_modem_state.packet_attached);
+    assert(state_bridge_request_disconnect() == 0);
+    assert(loopback_pump(&lb, 3000, NULL));
+    assert(snapshot_matches(UE_SM_INACTIVE, &snap));
+    n = drain_indications(seq, 16);
+    assert(g_modem_state.registered && g_modem_state.packet_attached);
+    assert(!g_modem_state.connect_activated);
+    assert(count_ind(seq, n, MBIM_BRIDGE_IND_PACKET_DETACHED) == 0);
+    assert(count_ind(seq, n, MBIM_BRIDGE_IND_PACKET_ATTACHING) == 0);
+    assert(count_ind(seq, n, MBIM_BRIDGE_IND_PACKET_ATTACHED) == 0);
+    assert(count_ind(seq, n, MBIM_BRIDGE_IND_REGISTER_DEREGISTERED) == 0);
+
+    /* And the session coming back does not announce it either. */
+    assert(state_bridge_request_connect("internet") == 0);
+    assert(loopback_pump(&lb, 5000, both_up));
+    assert(snapshot_matches(UE_SM_ACTIVE, &snap));
+    n = drain_indications(seq, 16);
+    assert(g_modem_state.packet_attached);
+    assert(count_ind(seq, n, MBIM_BRIDGE_IND_PACKET_DETACHED) == 0);
+    assert(count_ind(seq, n, MBIM_BRIDGE_IND_PACKET_ATTACHED) == 0);
+    printf("  session released and back: packet service stays attached, "
+           "no PACKET_SERVICE indication ok\n");
+    state_bridge_shutdown_default();
+    close(lb.fd);
+}
+
+/*
+ * The registration ends (radio off): one Detached after the registration
+ * indication, never twice; the registration back brings one Attached.
+ */
+static void test_deregistration_sends_detached(void)
+{
+    struct loopback lb = { .seq = 1, .sub = &default_subscriber,
+                           .auth_failure_cause = -1 };
+    enum mbim_bridge_indication seq[16];
+    struct ue_engine_snapshot snap;
+    bool down = false;
+    int n;
+
+    start_registered(&lb);
+    assert(state_bridge_set_radio(false) == 0);
+    for (int i = 0; i < 200 && !down; ++i) {
+        const struct timespec delay = { 0, 10000000 };
+
+        assert(state_bridge_get_snapshot(&snap) == 0);
+        down = !snap.radio_on && snap.mm_state != UE_MM_REGISTERED_HOME &&
+               snap.sm_state == UE_SM_INACTIVE;
+        if (!down)
+            nanosleep(&delay, NULL);
+    }
+    assert(down);
+    n = drain_indications(seq, 16);
+    assert(!g_modem_state.registered && !g_modem_state.packet_attached);
+    assert(count_ind(seq, n, MBIM_BRIDGE_IND_PACKET_DETACHED) == 1);
+    assert(count_ind(seq, n, MBIM_BRIDGE_IND_REGISTER_DEREGISTERED) == 1);
+    /* 5GMM first, then the packet service. */
+    for (int i = 0; i < n; i++) {
+        if (seq[i] == MBIM_BRIDGE_IND_PACKET_DETACHED)
+            assert(i > 0 && seq[i - 1] == MBIM_BRIDGE_IND_REGISTER_DEREGISTERED);
+    }
+    n = drain_indications(seq, 16);
+    assert(n == 0);
+
+    lb.setup = lb.setup_complete = lb.auth = lb.security = false;
+    lb.internet = lb.ims = false;
+    assert(state_bridge_set_radio(true) == 0);
+    assert(loopback_pump(&lb, 10000, both_up));
+    assert(loopback_pump(&lb, 100, NULL));
+    n = drain_indications(seq, 16);
+    assert(g_modem_state.registered && g_modem_state.packet_attached);
+    assert(count_ind(seq, n, MBIM_BRIDGE_IND_REGISTERED) == 1);
+    assert(count_ind(seq, n, MBIM_BRIDGE_IND_PACKET_ATTACHED) == 1);
+    assert(count_ind(seq, n, MBIM_BRIDGE_IND_PACKET_DETACHED) == 0);
+    for (int i = 0; i < n; i++) {
+        if (seq[i] == MBIM_BRIDGE_IND_PACKET_ATTACHED)
+            assert(i > 0 && count_ind(seq, i, MBIM_BRIDGE_IND_REGISTERED) == 1);
+    }
+    printf("  radio off then on: one Detached after the registration "
+           "indication, one Attached after the new one ok\n");
+    state_bridge_shutdown_default();
+    close(lb.fd);
+}
+
+/*
+ * The cell goes away while registered (5GMM-REGISTERED.NO-CELL-AVAILABLE):
+ * the registration is kept, so the packet service stays attached.
+ */
+static void test_no_cell_keeps_attached(void)
+{
+    struct loopback lb = { .seq = 1, .sub = &default_subscriber,
+                           .auth_failure_cause = -1 };
+    struct ue_engine_snapshot snap;
+    enum mbim_bridge_indication seq[16];
+    int n;
+
+    lb.accept_guti = lb.update_known = lb.answer_sr = true;
+    start_registered(&lb);
+    lose_the_gnb(&lb, 0, &snap);
+    assert(snap.mm_state == UE_MM_REGISTERED_HOME &&
+           snap.mm_substate == UE_MM_SUB_NO_CELL_AVAILABLE);
+    n = drain_indications(seq, 16);
+    assert(g_modem_state.packet_attached);
+    assert(count_ind(seq, n, MBIM_BRIDGE_IND_PACKET_DETACHED) == 0);
+    assert(count_ind(seq, n, MBIM_BRIDGE_IND_PACKET_ATTACHED) == 0);
+    printf("  no cell while registered: packet service stays attached ok\n");
+    state_bridge_shutdown_default();
+    close(lb.fd);
+}
+
 int main(void)
 {
     /* No engine backstop: every wake-up and deadline must be real. */
@@ -2152,5 +2308,8 @@ int main(void)
     test_ul_nas_after_gnb_restart_recovers_by_rlf();
     test_ul_nas_after_gnb_restart_without_guti_updates();
     test_mt_after_idle();
+    test_session_release_keeps_packet_attached();
+    test_deregistration_sends_detached();
+    test_no_cell_keeps_attached();
     return 0;
 }

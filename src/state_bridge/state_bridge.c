@@ -454,41 +454,6 @@ static enum mbim_bridge_indication ind_dequeue(struct state_bridge *b)
     return ind;
 }
 
-static void ind_drop_first(struct state_bridge *b, enum mbim_bridge_indication target)
-{
-    int idx;
-    int cur;
-
-    if (!b || ind_queue_empty(b))
-        return;
-
-    idx = b->ind_head;
-    while (idx != b->ind_tail) {
-        if (b->ind_queue[idx] == target)
-            break;
-        idx = (idx + 1) % 16;
-    }
-
-    if (idx == b->ind_tail) {
-        LOG_DBG(SBRG, "ind_drop_first not_found type=%d count=%d head=%d tail=%d",
-                target, ind_queue_count(b), b->ind_head, b->ind_tail);
-        return;
-    }
-
-    cur = idx;
-    while (cur != b->ind_tail) {
-        int next = (cur + 1) % 16;
-        if (next == b->ind_tail)
-            break;
-        b->ind_queue[cur] = b->ind_queue[next];
-        cur = next;
-    }
-
-    b->ind_tail = (b->ind_tail - 1 + 16) % 16;
-    LOG_WRN(SBRG, "ind_drop_first removed type=%d count=%d head=%d tail=%d",
-            target, ind_queue_count(b), b->ind_head, b->ind_tail);
-}
-
 /* ---- SMS over IMS bridging ---- */
 
 static bool sms_queue_empty(struct state_bridge *b)
@@ -816,7 +781,10 @@ int state_bridge_poll(void)
     g_modem_state.sim_ready = snap->sim_ready;
     g_modem_state.registered = (snap->mm_state == UE_MM_REGISTERED_HOME);
     g_modem_state.roaming = g_modem_state.registered && snap->roaming;
-    g_modem_state.packet_attached = (snap->sm_state == UE_SM_ACTIVE);
+    /* The packet service follows the 5GS registration (MBIM 1.0 errata-1
+     * 10.5.10): a PDU session that comes and goes does not change it, and
+     * REGISTERED.NO-CELL-AVAILABLE keeps it, the registration being kept. */
+    g_modem_state.packet_attached = g_modem_state.registered;
     g_modem_state.serving_connected = g_modem_state.registered;
     g_modem_state.connect_activated = (snap->sm_state == UE_SM_ACTIVE);
     switch (snap->sm_state) {
@@ -903,39 +871,22 @@ int state_bridge_poll(void)
                 g_default_bridge->prev.sm_state, snap->sm_state);
     }
 
+    /* One indication per change, in the order 5GMM then packet service. */
     if (g_default_bridge->prev.mm_state != UE_MM_REGISTERED_HOME &&
         snap->mm_state == UE_MM_REGISTERED_HOME) {
         ind_enqueue(g_default_bridge, MBIM_BRIDGE_IND_REGISTERED);
-        LOG_DBG(SBRG, "indication enqueued type=%d", MBIM_BRIDGE_IND_REGISTERED);
+        ind_enqueue(g_default_bridge, MBIM_BRIDGE_IND_PACKET_ATTACHED);
+        LOG_DBG(SBRG, "indications enqueued types=%d,%d",
+                MBIM_BRIDGE_IND_REGISTERED, MBIM_BRIDGE_IND_PACKET_ATTACHED);
     }
 
     if (g_default_bridge->prev.mm_state == UE_MM_REGISTERED_HOME &&
         snap->mm_state != UE_MM_REGISTERED_HOME) {
         ind_enqueue(g_default_bridge, MBIM_BRIDGE_IND_REGISTER_DEREGISTERED);
-        LOG_DBG(SBRG, "indication enqueued type=%d", MBIM_BRIDGE_IND_REGISTER_DEREGISTERED);
-    }
-
-    if (g_default_bridge->prev.sm_state != UE_SM_ESTABLISHING &&
-        snap->sm_state == UE_SM_ESTABLISHING) {
-        ind_enqueue(g_default_bridge, MBIM_BRIDGE_IND_PACKET_ATTACHING);
-        LOG_DBG(SBRG, "indication enqueued type=%d (SM %d->%d)",
-                MBIM_BRIDGE_IND_PACKET_ATTACHING,
-                g_default_bridge->prev.sm_state, snap->sm_state);
-    }
-
-    if (g_default_bridge->prev.sm_state != UE_SM_ACTIVE && snap->sm_state == UE_SM_ACTIVE) {
-        ind_drop_first(g_default_bridge, MBIM_BRIDGE_IND_PACKET_ATTACHING);
-        ind_enqueue(g_default_bridge, MBIM_BRIDGE_IND_PACKET_ATTACHED);
-        LOG_DBG(SBRG, "packet attached bridge indication queued type=%d", MBIM_BRIDGE_IND_PACKET_ATTACHED);
-        LOG_DBG(SBRG, "indication enqueued type=%d (SM %d->%d)",
-                MBIM_BRIDGE_IND_PACKET_ATTACHED,
-                g_default_bridge->prev.sm_state, snap->sm_state);
-    }
-
-    if (g_default_bridge->prev.sm_state == UE_SM_ACTIVE && snap->sm_state != UE_SM_ACTIVE) {
-        ind_drop_first(g_default_bridge, MBIM_BRIDGE_IND_PACKET_ATTACHING);
         ind_enqueue(g_default_bridge, MBIM_BRIDGE_IND_PACKET_DETACHED);
-        LOG_DBG(SBRG, "packet detached bridge indication queued type=%d", MBIM_BRIDGE_IND_PACKET_DETACHED);
+        LOG_DBG(SBRG, "indications enqueued types=%d,%d",
+                MBIM_BRIDGE_IND_REGISTER_DEREGISTERED,
+                MBIM_BRIDGE_IND_PACKET_DETACHED);
     }
 
     g_default_bridge->prev = *snap;
