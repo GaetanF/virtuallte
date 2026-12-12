@@ -106,12 +106,21 @@ void mbim_connect_decide(const struct modem_state *st,
         return;
     }
 
-    if (st->data_state == MODEM_DATA_ACTIVE) {
+    /* Activated is told once the user path is there, not when the NAS
+     * session is ACTIVE: with no path yet the Set joins the session and
+     * waits for it. */
+    if (st->data_state == MODEM_DATA_ACTIVE && st->data_up) {
         reply(out, MBIM_STATUS_SUCCESS, MBIM_ACTIVATION_STATE_ACTIVATED);
         return;
     }
     out->action = MBIM_CONNECT_ACT_START;
     out->dnn = dnn;
+}
+
+/* The host was told Activated for the session generation that stands. */
+static bool mbim_connect_told_now(const struct modem_state *st)
+{
+    return st->connect_told && st->connect_told_gen == st->data_session_gen;
 }
 
 uint32_t mbim_connect_query_state(const struct modem_state *st,
@@ -121,7 +130,13 @@ uint32_t mbim_connect_query_state(const struct modem_state *st,
         return MBIM_ACTIVATION_STATE_DEACTIVATED;
     switch (st->data_state) {
     case MODEM_DATA_ACTIVE:
-        return MBIM_ACTIVATION_STATE_ACTIVATED;
+        /* What the host was told: Activated with the user path, and for a
+         * session it was told Activated, over a short loss of the path. A
+         * session that is ACTIVE with no path, never told, is still being
+         * set up as the host sees it. */
+        return st->data_up || mbim_connect_told_now(st)
+                   ? MBIM_ACTIVATION_STATE_ACTIVATED
+                   : MBIM_ACTIVATION_STATE_ACTIVATING;
     case MODEM_DATA_ACTIVATING:
         return MBIM_ACTIVATION_STATE_ACTIVATING;
     case MODEM_DATA_DEACTIVATING:
@@ -139,7 +154,9 @@ bool mbim_connect_poll(const struct modem_state *st, bool activate,
 {
     *nw_error = 0;
     if (activate) {
-        if (st->data_state == MODEM_DATA_ACTIVE) {
+        /* Success is the user path being there (R-UP: never newly
+         * Activated without it); the NAS session alone waits. */
+        if (st->data_state == MODEM_DATA_ACTIVE && st->data_up) {
             *status = MBIM_STATUS_SUCCESS;
             *activation_state = MBIM_ACTIVATION_STATE_ACTIVATED;
             return true;

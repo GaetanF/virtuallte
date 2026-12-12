@@ -607,6 +607,9 @@ static void test_pdp(void)
     m.v.data_state = AT_DATA_ACTIVE;
     strcpy(m.v.data_apn, "other");
     tick(1);
+    assert(!strcmp(drain(), ""));                   /* ACTIVE, no user path yet */
+    m.v.session_up = true;
+    tick(1);
     assert(!strcmp(drain(), "\r\nOK\r\n"));
     expect("AT+CGACT?", "\r\n+CGACT: 1,0\r\n+CGACT: 2,1\r\n\r\nOK\r\n");
     expect("AT+CGACT=1,2", "\r\nOK\r\n");            /* already active */
@@ -675,6 +678,47 @@ static void test_pdp(void)
     assert(m.disconnect_calls == 2 && m.connect_calls == cc);
     /* No PPP / circuit data on this port. */
     expect("ATD*99#", "\r\nNO CARRIER\r\n");
+}
+
+/*
+ * +CGACT=1 answers OK when the session is up with its user path, not when
+ * the NAS session is ACTIVE: until then it waits (within its deadline), then
+ * +CME ERROR; the query reads what was announced (up, or reported up and
+ * kept over a short loss), never a session newly active without its path.
+ */
+static void test_cgact_waits_for_the_user_path(void)
+{
+    reset_modem();
+    new_session();
+    expect("AT+CMEE=1", "\r\nOK\r\n");
+    expect("AT+CGEREP=1", "\r\nOK\r\n");
+    expect("AT+CGACT=1,1", "");
+    assert(m.connect_calls == 1);
+    m.v.data_state = AT_DATA_ACTIVE;
+    strcpy(m.v.data_apn, "internet");
+    m.v.session_gen = 1;
+    tick(3);
+    assert(!strcmp(drain(), ""));                   /* not up: no OK, no URC */
+    expect("AT+CGACT?", "");                        /* the line waits */
+    m.v.session_up = true;
+    tick(2);
+    assert(!strcmp(drain(),
+                   "\r\nOK\r\n\r\n+CGACT: 1,1\r\n\r\nOK\r\n\r\n+CGEV: ME PDN ACT 1\r\n"));
+    /* Kept over a short loss of the path. */
+    m.v.session_up = false;
+    tick(2);
+    expect("AT+CGACT?", "\r\n+CGACT: 1,1\r\n\r\nOK\r\n");
+    expect("AT+CGACT=1,1", "\r\nOK\r\n");             /* already in that state */
+
+    /* A new generation established without its path was told nothing: the
+     * query is not Active, the command waits, and the deadline answers. */
+    m.v.session_gen = 2;
+    tick(2);
+    drain();
+    expect("AT+CGACT?", "\r\n+CGACT: 1,0\r\n\r\nOK\r\n");
+    expect("AT+CGACT=1,1", "");
+    tick(6100);
+    assert(!strcmp(drain(), "\r\n+CME ERROR: 148\r\n"));
 }
 
 /* +CGATT (27.007 10.1.9, 27007.txt:9208-9231). <state> 1 is registered(5GS),
@@ -892,6 +936,7 @@ static void test_cgact1_attaches_first(void)
     m.v.attached = m.v.attach_wanted = false;
     expect("AT+CGACT=1,1", "");
     assert(m.attach_calls == 1 && m.attach_last && m.connect_calls == c0 + 1);
+    m.v.session_up = true;
     m.v.data_state = AT_DATA_ACTIVE;
     strcpy(m.v.data_apn, "internet");
     tick(1);
@@ -1291,6 +1336,7 @@ int main(void)
     test_cme_error_126_under_t3396();
     test_cgact1_during_network_backoff_errors_without_nas();
     test_cgact1_attaches_first();
+    test_cgact_waits_for_the_user_path();
     test_sms();
     reset_modem();
     test_voice();

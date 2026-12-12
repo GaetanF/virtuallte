@@ -890,6 +890,14 @@ static bool ctx_active(const struct at_engine *at, const struct at_modem_view *v
                                                          : at->cfg.default_apn);
 }
 
+/* The context's session as the host was told it: up with its user path, or
+ * reported up and kept over a short loss of the path. A session that is
+ * ACTIVE with no path, never reported, is not yet one the host has. */
+static bool ctx_up(const struct at_engine *at, const struct at_modem_view *v, int cid)
+{
+    return ctx_active(at, v, cid) && (v->session_up || at->sess_up);
+}
+
 static enum res cmd_cgact(struct at_engine *at, enum variant var, const struct args *a)
 {
     struct at_modem_view v;
@@ -901,7 +909,7 @@ static enum res cmd_cgact(struct at_engine *at, enum variant var, const struct a
     case V_READ:
         for (int i = 1; i <= CID_MAX; i++)
             if (at->ctx[i].defined)
-                info(at, "+CGACT: %d,%d", i, ctx_active(at, &v, i));
+                info(at, "+CGACT: %d,%d", i, ctx_up(at, &v, i));
         return R_OK;
     case V_SET:
         break;
@@ -923,7 +931,7 @@ static enum res cmd_cgact(struct at_engine *at, enum variant var, const struct a
         const char *apn = at->ctx[cid].apn[0] ? at->ctx[cid].apn : at->cfg.default_apn;
         int rc;
 
-        if (ctx_active(at, &v, cid))
+        if (ctx_up(at, &v, cid))
             return R_OK;
         if (!v.sim_ready)
             return cme(at, 10);
@@ -1085,7 +1093,7 @@ static void cgpaddr_line(struct at_engine *at, const struct at_modem_view *v, in
 {
     const uint8_t *ip = v->ipv4_addr;
 
-    if (ctx_active(at, v, cid) && (v->session_up || at->sess_up) &&
+    if (ctx_up(at, v, cid) &&
         (ip[0] | ip[1] | ip[2] | ip[3]))
         info(at, "+CGPADDR: %d,\"%u.%u.%u.%u\"", cid, ip[0], ip[1], ip[2], ip[3]);
     else
@@ -1899,7 +1907,7 @@ static void complete_deferred(struct at_engine *at)
     view(at, &v);
     switch (at->deferred) {
     case D_CGACT_ON:
-        if (ctx_active(at, &v, at->cgact_cid)) {
+        if (ctx_up(at, &v, at->cgact_cid)) {
             r = R_OK;
         } else if (v.data_attempt != at->attempt && v.data_state == AT_DATA_INACTIVE) {
             r = cme(at, 148);       /* the attempt ended without a session */

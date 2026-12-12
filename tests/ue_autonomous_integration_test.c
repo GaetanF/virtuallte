@@ -2858,6 +2858,56 @@ static void test_register_request_while_denied(void)
 }
 
 /*
+ * A host REGISTER_STATE set while the registration is denied for good
+ * (5GMM #7 here): the answer to the set and what the engine then does are
+ * one fixed outcome, not either of two. The denial stands, the UE sends no
+ * Registration Request, and the host is told no Searching and no second
+ * Denied; the set itself reads the denial.
+ */
+static void test_register_set_during_a_denial_changes_nothing(void)
+{
+    struct loopback lb = { .seq = 1, .sub = &default_subscriber,
+                           .auth_failure_cause = -1 };
+    enum mbim_bridge_indication seq[16];
+    struct ue_engine_snapshot snap;
+    uint8_t dl[8];
+    bool down = false;
+    int n, dn, regs;
+
+    start_registered(&lb);
+    dn = nb_deregistration_request_nw(dl, sizeof(dl), false, 7);
+    assert(dn > 0);
+    send_protected(lb.fd, &lb.ue, 2, lb.seq++, dl, (size_t)dn, &lb.keys);
+    for (int i = 0; i < 300 && !down; ++i) {
+        const struct timespec delay = { 0, 10000000 };
+
+        (void)loopback_pump(&lb, 10, NULL);
+        assert(state_bridge_get_snapshot(&snap) == 0);
+        down = snap.mm_state != UE_MM_REGISTERED_HOME;
+        if (!down)
+            nanosleep(&delay, NULL);
+    }
+    assert(down);
+    n = drain_indications(seq, 16);
+    assert(g_modem_state.reg_denied && count_ind(seq, n, MBIM_BRIDGE_IND_REGISTER_DENIED) == 1);
+    regs = lb.registration_requests;
+    assert(state_bridge_request_register() == 0);
+    (void)loopback_pump(&lb, 1500, NULL);
+    n = drain_indications(seq, 16);
+    assert(state_bridge_get_snapshot(&snap) == 0);
+    assert(snap.mm_state != UE_MM_REGISTERED_HOME);
+    assert(g_modem_state.reg_denied && g_modem_state.reg_reject_cause == 7);
+    assert(!g_modem_state.reg_searching);
+    assert(count_ind(seq, n, MBIM_BRIDGE_IND_REGISTER_SEARCHING) == 0);
+    assert(count_ind(seq, n, MBIM_BRIDGE_IND_REGISTER_DENIED) == 0);
+    assert(lb.registration_requests == regs);
+    printf("  a REGISTER_STATE set during a #7 denial: the denial stands, "
+           "no request, no Searching, no second Denied ok\n");
+    state_bridge_shutdown_default();
+    close(lb.fd);
+}
+
+/*
  * The cell goes away while registered (5GMM-REGISTERED.NO-CELL-AVAILABLE):
  * the registration is kept, so the packet service stays attached.
  */
@@ -3651,6 +3701,7 @@ int main(void)
     test_no_cell_keeps_attached();
     test_permanent_reject_publishes_denied();
     test_register_request_while_denied();
+    test_register_set_during_a_denial_changes_nothing();
     test_unprotected_reject_is_not_a_denial();
     test_release_command_queues_connect_deactivated();
     test_release_then_refusal_between_polls();

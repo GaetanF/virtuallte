@@ -58,6 +58,7 @@ static void base_state(struct modem_state *st, enum modem_data_state data)
     modem_state_init_defaults(st);
     st->data_state = data;
     st->connect_activated = (data == MODEM_DATA_ACTIVE);
+    st->data_up = (data == MODEM_DATA_ACTIVE);
     strcpy(st->apn, "internet");
 }
 
@@ -183,6 +184,7 @@ static void test_query_and_poll(void)
     st.data_state = MODEM_DATA_DEACTIVATING;
     assert(mbim_connect_query_state(&st, 0) == MBIM_ACTIVATION_STATE_DEACTIVATING);
     st.data_state = MODEM_DATA_ACTIVE;
+    st.data_up = true;
     st.connect_session_bound = true;
     st.connect_session_id = 2;
     assert(mbim_connect_query_state(&st, 2) == MBIM_ACTIVATION_STATE_ACTIVATED);
@@ -193,6 +195,7 @@ static void test_query_and_poll(void)
     st.data_attempt = 5;
     assert(!mbim_connect_poll(&st, true, 4, false, &status, &act, &nw));
     st.data_state = MODEM_DATA_ACTIVE;
+    st.data_up = true;
     assert(mbim_connect_poll(&st, true, 4, false, &status, &act, &nw));
     assert(status == MBIM_STATUS_SUCCESS && act == MBIM_ACTIVATION_STATE_ACTIVATED);
 
@@ -384,6 +387,80 @@ static void test_handler(void)
     assert(fake.connects == 4);       /* not even requested */
 }
 
+/*
+ * A session is told Activated when its user path is there, not when the NAS
+ * session is ACTIVE: the Set waits for the path (within the host's deadline),
+ * and the query reads what the host was told. A session announced stays
+ * Activated over a short loss of the path; never newly Activated without it.
+ */
+static void test_connect_waits_for_the_user_path(void)
+{
+    struct modem_state st;
+    struct mbim_connect_request r = { .session_id = 0, .activate = true };
+    struct mbim_connect_decision d;
+    struct mbim_handler_actions actions = {
+        .request_connect = fake_connect, .request_disconnect = fake_disconnect,
+        .ims_enabled = true,
+    };
+    struct mbim_deferred_command deferred;
+    struct mbim_vendor_event ev;
+    uint8_t ib[256], cmd[512], resp[4096];
+    uint32_t status, act, nw, n, len, resp_len;
+
+    /* NAS ACTIVE, user path not there: the Activate joins the session and
+     * waits; nothing is answered Activated. */
+    base_state(&st, MODEM_DATA_ACTIVE);
+    st.data_up = false;
+    st.data_session_gen = 4;
+    mbim_connect_decide(&st, &r, true, false, &d);
+    assert(d.action == MBIM_CONNECT_ACT_START);
+    assert(mbim_connect_query_state(&st, 0) != MBIM_ACTIVATION_STATE_ACTIVATED);
+    assert(!mbim_connect_poll(&st, true, 0, false, &status, &act, &nw));
+    /* The deadline answers a failure that does not say Activated, and the
+     * generation is not marked told by it. */
+    assert(mbim_connect_poll(&st, true, 0, true, &status, &act, &nw));
+    assert(status == MBIM_STATUS_FAILURE && act != MBIM_ACTIVATION_STATE_ACTIVATED);
+    assert(!st.connect_told);
+    /* The path binds: answered Activated at once, the Set and the query. */
+    st.data_up = true;
+    mbim_connect_decide(&st, &r, true, false, &d);
+    assert(d.action == MBIM_CONNECT_ACT_REPLY && d.status == MBIM_STATUS_SUCCESS &&
+           d.activation_state == MBIM_ACTIVATION_STATE_ACTIVATED);
+    assert(mbim_connect_poll(&st, true, 0, false, &status, &act, &nw));
+    assert(status == MBIM_STATUS_SUCCESS && act == MBIM_ACTIVATION_STATE_ACTIVATED);
+    assert(mbim_connect_query_state(&st, 0) == MBIM_ACTIVATION_STATE_ACTIVATED);
+
+    /* A session the host was told Activated stays Activated over a short
+     * loss of the path (no Deactivated, no grace timer)... */
+    mbim_connect_told_activated(&st);
+    st.data_up = false;
+    assert(mbim_connect_query_state(&st, 0) == MBIM_ACTIVATION_STATE_ACTIVATED);
+    /* ... but not into the next generation, which was told nothing. */
+    st.data_session_gen = 5;
+    assert(mbim_connect_query_state(&st, 0) != MBIM_ACTIVATION_STATE_ACTIVATED);
+
+    /* The handler: a Set on a live session without its path is deferred,
+     * the wish is written (the engine's Activate on an ACTIVE session
+     * withdraws a pending release), and nothing is told. */
+    base_state(&st, MODEM_DATA_ACTIVE);
+    st.data_up = false;
+    memset(&fake, 0, sizeof(fake));
+    n = build_set_ib(ib, 0, 1, NULL, 1);
+    len = build_cmd(cmd, 21, 1, ib, n);
+    assert(mbim_handlers_handle_command(cmd, len, &st, &actions, resp, &resp_len,
+                                        &ev, &deferred));
+    assert(deferred.pending && deferred.kind == MBIM_DEFERRED_CONNECT &&
+           deferred.activate && resp_len == 0);
+    assert(fake.connects == 1 && st.connect_session_bound && !st.connect_told);
+    /* With the path there it is the immediate answer, and it tells. */
+    base_state(&st, MODEM_DATA_ACTIVE);
+    st.data_up = true;
+    assert(mbim_handlers_handle_command(cmd, len, &st, &actions, resp, &resp_len,
+                                        &ev, &deferred));
+    assert(!deferred.pending && le32(&resp[52]) == MBIM_ACTIVATION_STATE_ACTIVATED);
+    assert(st.connect_told);
+}
+
 int main(void)
 {
     test_parse();
@@ -391,6 +468,7 @@ int main(void)
     test_query_and_poll();
     test_build_done();
     test_handler();
+    test_connect_waits_for_the_user_path();
     printf("mbim_connect_test: OK\n");
     return 0;
 }

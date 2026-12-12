@@ -1323,6 +1323,7 @@ static void test_deferred_connect(void)
     core_complete_deferred_connect();
     assert(g_core_ctx.connect_pending && mbim_resp_queue_empty());
     g_modem_state.data_state = MODEM_DATA_ACTIVE;
+    g_modem_state.data_up = true;
     core_complete_deferred_connect();
     assert(!g_core_ctx.connect_pending);
     assert_connect_done(60, MBIM_STATUS_SUCCESS, 2,
@@ -1351,7 +1352,8 @@ static void test_deferred_connect(void)
     assert_connect_done(64, MBIM_STATUS_FAILURE, 2,
                         MBIM_ACTIVATION_STATE_ACTIVATING);
     host_wish_assert_unchanged(&wish, true);
-    g_modem_state.data_state = MODEM_DATA_ACTIVE;       /* the late Accept */
+    g_modem_state.data_state = MODEM_DATA_ACTIVE;
+    g_modem_state.data_up = true;       /* the late Accept */
     core_complete_deferred_connect();
     assert(!g_core_ctx.connect_pending && mbim_resp_queue_empty());
     host_wish_assert_unchanged(&wish, true);
@@ -2268,6 +2270,7 @@ static void test_connect_activated_once_per_generation(void)
 
     /* The host's CONNECT is answered Activated... */
     g_modem_state.data_state = MODEM_DATA_ACTIVE;
+    g_modem_state.data_up = true;
     arm_deferred_connect(80, 2, true, test_now_ms() + 60000);
     core_complete_deferred_connect();
     assert_connect_done(80, MBIM_STATUS_SUCCESS, 2, MBIM_ACTIVATION_STATE_ACTIVATED);
@@ -2317,6 +2320,7 @@ static void test_ip_configuration_indication(void)
     g_modem_state.connect_session_bound = true;
     g_modem_state.connect_session_id = 3;
     g_modem_state.connect_told = true;
+    g_modem_state.data_session_gen = 2;
     g_modem_state.data_state = MODEM_DATA_ACTIVE;
     memcpy(g_modem_state.ip.ipv4_addr, (uint8_t[]){ 10, 45, 0, 7 }, 4);
     memcpy(g_modem_state.ip.ipv4_gw, (uint8_t[]){ 10, 45, 0, 1 }, 4);
@@ -2383,6 +2387,7 @@ static void test_ip_configuration_held_while_the_path_is_down(void)
     g_modem_state.connect_session_bound = true;
     g_modem_state.connect_session_id = 3;
     g_modem_state.connect_told = true;
+    g_modem_state.data_session_gen = 2;
     g_modem_state.data_state = MODEM_DATA_ACTIVE;
     state_bridge_test_reset_indications(&base);
     state_bridge_test_queue_indications(&base);
@@ -2423,6 +2428,7 @@ static void test_ip_configuration_needs_an_active_data_state(void)
     g_modem_state.connect_session_bound = true;
     g_modem_state.connect_session_id = 3;
     g_modem_state.connect_told = true;
+    g_modem_state.data_session_gen = 2;
     for (size_t i = 0; i < sizeof(states) / sizeof(states[0]); i++) {
         g_modem_state.data_state = MODEM_DATA_ACTIVE;
         state_bridge_test_reset_indications(&base);
@@ -2437,6 +2443,224 @@ static void test_ip_configuration_needs_an_active_data_state(void)
     }
     g_modem_state = saved;
     printf("  IP_CONFIGURATION: nothing while the data state is not active ok\n");
+}
+
+/* A host CONNECT Set through the real handler; the engine's request is the
+ * fake of the test, which counts it. */
+static int g_connect_requests, g_disconnect_requests;
+
+static int test_request_connect(void *u, const char *apn)
+{
+    (void)u; (void)apn;
+    g_connect_requests++;
+    return 0;
+}
+
+static int test_request_disconnect(void *u)
+{
+    (void)u;
+    g_disconnect_requests++;
+    return 0;
+}
+
+static uint32_t host_connect_set(uint32_t tid, uint32_t session_id, bool activate,
+                                 bool connect_pending, struct mbim_deferred_command *deferred)
+{
+    struct mbim_handler_actions actions = {
+        .request_connect = test_request_connect,
+        .request_disconnect = test_request_disconnect,
+        .ims_enabled = true,
+        .connect_pending = connect_pending,
+    };
+    struct mbim_vendor_event ev = {0};
+    uint8_t cmd[48 + MBIM_CONNECT_SET_FIXED_LEN] = {0};
+    uint8_t resp[4096];
+    uint32_t resp_len = 0;
+
+    put_le32(cmd, MBIM_COMMAND_MSG);
+    put_le32(cmd + 4, sizeof(cmd));
+    put_le32(cmd + 8, tid);
+    put_le32(cmd + 12, 1);
+    memcpy(cmd + 20, UUID_BASIC_CONNECT, 16);
+    put_le32(cmd + 36, MBIM_CID_CONNECT);
+    put_le32(cmd + 40, 1);
+    put_le32(cmd + 44, MBIM_CONNECT_SET_FIXED_LEN);
+    put_le32(cmd + 48, session_id);
+    put_le32(cmd + 52, activate ? 1 : 0);
+    assert(mbim_handlers_handle_command(cmd, sizeof(cmd), &g_modem_state,
+                                        &actions, resp, &resp_len, &ev, deferred));
+    if (!resp_len)
+        return 0;
+    /* A direct answer goes to the queue as the core queues it. */
+    mbim_resp_enqueue(resp, resp_len, "test");
+    return resp_len;
+}
+
+/* The deferred CONNECT, as the core stores it after the handler. */
+static void test_store_deferred(const struct mbim_deferred_command *d, uint64_t deadline_ms)
+{
+    assert(d->pending && d->kind == MBIM_DEFERRED_CONNECT);
+    g_core_ctx.connect_pending = true;
+    g_core_ctx.connect_activate = d->activate;
+    g_core_ctx.connect_session_id = d->session_id;
+    g_core_ctx.connect_start_attempt = d->start_attempt;
+    memcpy(g_core_ctx.connect_header, d->header, sizeof(g_core_ctx.connect_header));
+    g_core_ctx.connect_deadline_ms = deadline_ms;
+}
+
+/*
+ * The CONNECT Set is answered Activated when the user path is there. With the
+ * NAS session ACTIVE and no path it stays pending within its deadline; the
+ * deadline answers a failure that does not say Activated and tells nothing
+ * (the generation stays untold, so the later announcement is not lost).
+ */
+static void test_connect_set_waits_for_the_user_path(void)
+{
+    struct modem_state saved = g_modem_state;
+
+    drain_responses();
+    g_core_ctx.pending_lte_attach_status_ind = false;
+    g_modem_state.data_state = MODEM_DATA_ACTIVE;
+    g_modem_state.data_up = false;
+    g_modem_state.data_session_gen = 3;
+    g_modem_state.connect_session_bound = true;
+    g_modem_state.connect_told = false;
+    arm_deferred_connect(90, 2, true, test_now_ms() + 60000);
+    core_complete_deferred_connect();
+    assert(g_core_ctx.connect_pending && mbim_resp_queue_empty());
+    assert(!g_modem_state.connect_told);
+    g_modem_state.data_up = true;
+    core_complete_deferred_connect();
+    assert(!g_core_ctx.connect_pending);
+    assert_connect_done(90, MBIM_STATUS_SUCCESS, 2, MBIM_ACTIVATION_STATE_ACTIVATED);
+    assert(g_modem_state.connect_told && g_modem_state.connect_told_gen == 3);
+
+    g_modem_state.data_up = false;
+    g_modem_state.connect_told = false;
+    arm_deferred_connect(91, 2, true, test_now_ms() - 1);
+    core_complete_deferred_connect();
+    assert(!g_core_ctx.connect_pending && !g_modem_state.connect_told);
+    {
+        uint8_t out[4096];
+
+        assert(mbim_resp_dequeue(out) == 48 + MBIM_CONNECT_INFO_LEN);
+        assert(get_le32(out + 40) == MBIM_STATUS_FAILURE);
+        assert(get_le32(out + 52) != MBIM_ACTIVATION_STATE_ACTIVATED);
+        drain_responses();
+    }
+    g_modem_state = saved;
+    printf("  CONNECT Set: Activated only with the user path, the deadline tells nothing ok\n");
+}
+
+/*
+ * An unbound session reaches ACTIVE with its path and the bridge queues its
+ * Activated; the host's CONNECT arrives before the queue is drained and is
+ * answered Activated at once. That answer is the announcement: the drain
+ * sends no second one for the generation.
+ */
+static void test_immediate_reply_is_the_one_announcement(void)
+{
+    struct modem_state saved = g_modem_state;
+    struct ue_engine_snapshot base = synth_conn(false, false, 3, 0);
+    struct ue_engine_snapshot up = synth_conn(true, true, 3, 0);
+    struct mbim_deferred_command deferred = {0};
+
+    drain_responses();
+    g_core_ctx.pending_lte_attach_status_ind = false;
+    g_modem_state.connect_session_bound = false;
+    g_modem_state.connect_told = false;
+    g_modem_state.data_state = MODEM_DATA_ACTIVE;
+    g_modem_state.data_up = true;
+    g_modem_state.data_session_gen = 3;
+    g_modem_state.apn[0] = '\0';
+    strcpy(g_modem_state.apn, "internet");
+    state_bridge_test_reset_indications(&base);
+    state_bridge_test_queue_indications(&up);       /* Activated(3) queued */
+    assert(state_bridge_has_pending_indication());
+    assert(host_connect_set(95, 2, true, false, &deferred) == 84);
+    assert(!deferred.pending && g_modem_state.connect_session_bound);
+    assert(g_modem_state.connect_told && g_modem_state.connect_told_gen == 3);
+    assert_connect_done(95, MBIM_STATUS_SUCCESS, 2, MBIM_ACTIVATION_STATE_ACTIVATED);
+    drain_pending_indications(-1);
+    assert(mbim_resp_queue_empty());
+    g_modem_state = saved;
+    printf("  an Activated still queued when the host CONNECTs: told once ok\n");
+}
+
+/*
+ * Only the generation compare keeps a stale "told" from suppressing the next
+ * session's announcement: the host's own Deactivate unbinds without clearing
+ * it (its COMMAND_DONE said it), then the host binds again and the next
+ * generation comes up.
+ */
+static void test_told_generation_alone_decides(void)
+{
+    struct modem_state saved = g_modem_state;
+    struct ue_engine_snapshot base = synth_conn(false, false, 6, 0);
+    struct ue_engine_snapshot up = synth_conn(true, true, 7, 0);
+    uint8_t info[MBIM_CONNECT_INFO_LEN];
+
+    drain_responses();
+    g_core_ctx.pending_lte_attach_status_ind = false;
+    g_modem_state.connect_session_id = 2;
+    g_modem_state.connect_session_bound = true;
+    g_modem_state.connect_told = true;              /* generation 5, never cleared */
+    g_modem_state.connect_told_gen = 5;
+    g_modem_state.data_session_gen = 7;
+    state_bridge_test_reset_indications(&base);
+    state_bridge_test_queue_indications(&up);
+    drain_pending_indications(-1);
+    next_connect_info(info);
+    assert(get_le32(info + 4) == MBIM_ACTIVATION_STATE_ACTIVATED);
+    assert(g_modem_state.connect_told_gen == 7);
+    assert(mbim_resp_queue_empty());
+    g_modem_state = saved;
+    printf("  a stale told flag of an older generation does not suppress the next ok\n");
+}
+
+/*
+ * IP_CONFIGURATION is the host's to hear only after it was told the session
+ * is Activated: while its CONNECT Set is still deferred there is none (it
+ * reads the address with the Activated), and none for a stale generation.
+ */
+static void test_ip_configuration_needs_the_host_told(void)
+{
+    struct modem_state saved = g_modem_state;
+    struct ue_engine_snapshot base = synth_conn(true, true, 2, 0);
+    struct ue_engine_snapshot s = base;
+    uint32_t w0, w1;
+
+    drain_responses();
+    g_core_ctx.pending_lte_attach_status_ind = false;
+    g_modem_state.connect_session_bound = true;
+    g_modem_state.connect_session_id = 3;
+    g_modem_state.data_state = MODEM_DATA_ACTIVE;
+    g_modem_state.data_session_gen = 2;
+    g_modem_state.connect_told = false;
+    state_bridge_test_reset_indications(&base);
+    state_bridge_test_queue_indications(&base);
+    drain_pending_indications(-1);      /* Activated: the COMMAND_DONE is not out */
+    g_modem_state.connect_told = false; /* ... so the host is told nothing yet */
+    drain_responses();
+    s.host_ip_gen = base.host_ip_gen + 1;
+    state_bridge_test_queue_indications(&s);
+    drain_pending_indications(-1);
+    assert(mbim_resp_queue_empty());
+    /* Told for this generation: the next change is announced. */
+    g_modem_state.connect_told = true;
+    g_modem_state.connect_told_gen = 2;
+    s.host_ip_gen++;
+    state_bridge_test_queue_indications(&s);
+    drain_pending_indications(-1);
+    assert(next_ind_words(&w0, &w1) == MBIM_CID_IP_CONFIGURATION);
+    /* Told for an older generation only: none. */
+    g_modem_state.connect_told_gen = 1;
+    s.host_ip_gen++;
+    state_bridge_test_queue_indications(&s);
+    drain_pending_indications(-1);
+    assert(mbim_resp_queue_empty());
+    g_modem_state = saved;
+    printf("  IP_CONFIGURATION needs the host told Activated ok\n");
 }
 
 /* A DNS server of 0.0.0.0 is no DNS server: the configuration says none
@@ -2534,6 +2758,10 @@ int main(void)
     test_ip_configuration_held_while_the_path_is_down();
     test_ip_configuration_needs_an_active_data_state();
     test_zero_dns_is_not_announced();
+    test_connect_set_waits_for_the_user_path();
+    test_immediate_reply_is_the_one_announcement();
+    test_told_generation_alone_decides();
+    test_ip_configuration_needs_the_host_told();
     test_init_failure();
     state_bridge_shutdown_default();
     return 0;

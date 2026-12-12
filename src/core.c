@@ -1484,6 +1484,14 @@ static void core_announce_ip_configuration(int fd)
         LOG_DBG(CORE, "IP_CONFIGURATION: no host session");
         return;
     }
+    /* The host reads the address with the Activated it is told: none for a
+     * session it was not told is up (its CONNECT still deferred) or one it
+     * was told of in an earlier generation. */
+    if (!g_modem_state.connect_told ||
+        g_modem_state.connect_told_gen != g_modem_state.data_session_gen) {
+        LOG_DBG(CORE, "IP_CONFIGURATION: the host was not told Activated");
+        return;
+    }
     if (mbim_indications_emit_ip_configuration(
             mbim_enqueue_indication_blob, &fd, g_modem_state.connect_session_id,
             &g_modem_state))
