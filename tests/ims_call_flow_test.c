@@ -1188,6 +1188,31 @@ static void test_pdu_down_mid_cycle(struct sip_peer *peer,
 }
 
 /*
+ * The registration generation moves on every change of the published
+ * registration, the withdrawal with the PDU session included, so that a
+ * de-registration and a new registration between two looks are still seen.
+ */
+static void test_registration_generation(struct sip_peer *peer,
+                                         struct ims_service *svc)
+{
+    uint32_t g0, g1, g2;
+
+    assert(ims_service_registered(svc));
+    g0 = ims_service_registration_generation(svc);
+    assert(ims_service_registration_generation(svc) == g0);
+    ims_service_set_pdu_active(svc, false, NULL, false, NULL);
+    assert(!ims_service_registered(svc));
+    g1 = ims_service_registration_generation(svc);
+    assert(g1 != g0);
+    reregister(peer, svc);
+    assert(ims_service_registered(svc));
+    g2 = ims_service_registration_generation(svc);
+    assert(g2 != g1);
+    wait_idle(svc);
+    assert(ims_service_registration_generation(svc) == g2);
+}
+
+/*
  * The identity of MO INVITEs comes from P-Associated-URI only. Without a
  * usable entry (no header, or only the temporary IMPU) MO calls are
  * refused at once while MT calls are delivered; a display name, a
@@ -1351,6 +1376,7 @@ int main(void)
     test_mt_remote_cancel(&peer, svc);
     test_no_pool_growth(&peer, svc);
     test_pdu_down_mid_cycle(&peer, svc);
+    test_registration_generation(&peer, svc);
     test_identity_from_network(&peer, svc);
     test_stop_with_call(&peer, svc);
     ims_service_destroy(svc);

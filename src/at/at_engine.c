@@ -74,6 +74,7 @@ struct at_engine {
     bool echo, verbose, quiet;
     int cmee, x, amp_c, amp_d;
     int reg_n[4];               /* CREG, CGREG, CEREG, C5GREG */
+    int cireg_n;                /* +CIREG: 0 off, 1 reg_info, 2 and ext_info */
     bool text_mode;
     enum sms_charset cs;
     int cnmi_mode, cnmi_mt, cnmi_bfr;
@@ -129,6 +130,7 @@ struct at_engine {
     bool synced;
     bool cfun_zero;             /* the radio was last switched off with +CFUN=0 (else 4) */
     enum at_reg last_reg;
+    uint32_t ims_gen;           /* the IMS registration's changes last looked at */
     uint32_t voice_gen;
     struct seen_call calls[CALLS_MAX];
     uint64_t next_ring;
@@ -875,6 +877,43 @@ static enum res cmd_reg(struct at_engine *at, int which, enum variant var, const
     default:
         at->reg_n[which] = 0;
         return R_OK;
+    }
+}
+
+/* ---- IMS registration (+CIREG, 27.007 8.71) ---------------------------- */
+
+/* <reg_info>[,<ext_info>]: the capabilities (hexadecimal) are only given
+ * while registered, with <n>=2, and when some are known. */
+static void cireg_fields(int n, const struct at_modem_view *v, char *out, size_t cap)
+{
+    if (n >= 2 && v->ims_registered && v->ims_ext_info)
+        snprintf(out, cap, "1,%X", (unsigned)v->ims_ext_info);
+    else
+        snprintf(out, cap, "%d", v->ims_registered ? 1 : 0);
+}
+
+static enum res cmd_cireg(struct at_engine *at, enum variant var, const struct args *a)
+{
+    struct at_modem_view v;
+    char f[32];
+    int n;
+
+    switch (var) {
+    case V_TEST:
+        info(at, "+CIREG: (0-2)");
+        return R_OK;
+    case V_READ:
+        view(at, &v);
+        cireg_fields(at->cireg_n, &v, f, sizeof(f));
+        info(at, "+CIREG: %d,%s", at->cireg_n, f);
+        return R_OK;
+    case V_SET:
+        if (!arg_int(a, 0, 0, 2, &n) || a->n > 1)
+            return cme(at, 4);
+        at->cireg_n = n;
+        return R_OK;
+    default:
+        return R_ERROR;
     }
 }
 
@@ -1662,6 +1701,7 @@ static void set_defaults(struct at_engine *at)
     at->amp_c = 1;
     at->amp_d = 2;
     memset(at->reg_n, 0, sizeof(at->reg_n));
+    at->cireg_n = 0;
     at->text_mode = false;
     at->cs = SMS_CS_IRA;
     at->cnmi_mode = 0;
@@ -1718,6 +1758,7 @@ static const struct {
     { "COPS", cmd_cops, false },
     { "CREG", cmd_creg, false }, { "CGREG", cmd_cgreg, false },
     { "CEREG", cmd_cereg, false }, { "C5GREG", cmd_c5greg, false },
+    { "CIREG", cmd_cireg, false },
     { "CGDCONT", cmd_cgdcont, false },
     { "CGACT", cmd_cgact, false },
     { "CGATT", cmd_cgatt, false },
@@ -2167,6 +2208,25 @@ static void poll_registration(struct at_engine *at, const struct at_modem_view *
 }
 
 /*
+ * The IMS registration, as +CIREGU tells it: one code per observed change of
+ * the registration generation, with the state read now. A de-registration
+ * and a new registration between two looks move the generation without
+ * moving the state and are still one code.
+ */
+static void poll_ims(struct at_engine *at, const struct at_modem_view *v)
+{
+    char f[32];
+
+    if (v->ims_reg_gen == at->ims_gen)
+        return;
+    at->ims_gen = v->ims_reg_gen;
+    if (at->cireg_n >= 1) {
+        cireg_fields(at->cireg_n, v, f, sizeof(f));
+        urc(at, "+CIREGU: %s", f);
+    }
+}
+
+/*
  * The host's session, as +CGEV tells it (27.007 10.1.19): one
  * code per change, after the registration's and in the order the MBIM
  * indications have. A session is up when it is ACTIVE with its user path
@@ -2275,6 +2335,7 @@ static void resync(struct at_engine *at)
 
     view(at, &v);
     at->last_reg = v.reg;
+    at->ims_gen = v.ims_reg_gen;
     at->sess_gen = v.session_gen;
     at->sess_up = v.session_up && session_cid(at, &v);
     at->sess_cid = session_cid(at, &v);
@@ -2302,6 +2363,7 @@ uint64_t at_engine_tick(struct at_engine *at, uint64_t now_ms)
     if (v.radio_on)
         at->cfun_zero = false;
     poll_registration(at, &v);
+    poll_ims(at, &v);
     poll_session(at, &v);
     for (int i = 0; i < CALLS_MAX; i++)
         ringing |= at->calls[i].used && at->calls[i].state == 4;

@@ -490,6 +490,8 @@ static void publish_registered(struct ims_service *svc)
     if (svc->pdu_gen != svc->seen_pdu_gen || !svc->pdu.active)
         reg = mo = false;
     if (svc->registered != reg || svc->mo_identity != mo) {
+        if (svc->registered != reg)
+            svc->registered_gen++;
         svc->registered = reg;
         svc->mo_identity = mo;
         ims_service_notify_locked(svc);
@@ -823,6 +825,33 @@ bool ims_service_registered(struct ims_service *svc)
     return r;
 }
 
+uint32_t ims_service_registration_generation(struct ims_service *svc)
+{
+    uint32_t g;
+
+    if (!svc)
+        return 0;
+    pthread_mutex_lock(&svc->lock);
+    g = svc->registered_gen;
+    pthread_mutex_unlock(&svc->lock);
+    return g;
+}
+
+bool ims_service_registration(struct ims_service *svc, uint32_t *gen)
+{
+    bool r;
+
+    if (!svc) {
+        *gen = 0;
+        return false;
+    }
+    pthread_mutex_lock(&svc->lock);
+    r = svc->registered;
+    *gen = svc->registered_gen;
+    pthread_mutex_unlock(&svc->lock);
+    return r;
+}
+
 unsigned ims_service_aka_keys_anomalies(struct ims_service *svc)
 {
     unsigned n;
@@ -865,6 +894,8 @@ void ims_service_set_pdu_active(struct ims_service *svc,
             svc->sms_head = svc->sms_tail = 0;
             svc->ip_head = svc->ip_tail = 0;
             ims_voice_flush_locked(svc);
+            if (svc->registered)
+                svc->registered_gen++;
             svc->registered = false;
             svc->mo_identity = false;
             ims_sms_tracker_clear(&svc->sms_tracker, now_ms());

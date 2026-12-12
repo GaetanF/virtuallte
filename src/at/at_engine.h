@@ -68,6 +68,13 @@ struct at_modem_view {
     bool attached;
     bool attach_wanted;
     bool dereg_pending;
+    /* The IMS registration (+CIREG): registered with at least one public
+     * identity, the count of its changes (a flap between two looks still
+     * moves it), and the capabilities as the +CIREG <ext_info> sum (1 MMTel
+     * voice, 4 SMS over IMS; 0 none known). */
+    bool ims_registered;
+    uint32_t ims_reg_gen;
+    uint32_t ims_ext_info;
 };
 
 struct ue_engine_snapshot;

@@ -2908,6 +2908,50 @@ static void test_at_view_carries_the_session(void)
     printf("  AT view: session_up, session_end_by_network, generation and address come from the bridge ok\n");
 }
 
+/*
+ * The AT view of the IMS registration is the service's, with its change
+ * count read together; the count moves the bridge's state generation even
+ * when the registration is back to the value the last poll saw.
+ */
+static void test_at_view_carries_the_ims_registration(void)
+{
+    struct at_modem_view v;
+    uint32_t gen_down, gen_up, sg;
+
+    ims_service_set_tx_callback(g_default_bridge->ims, fake_tx_cb, NULL);
+    set_ims_pdu_state(false);
+    ims_wait_registered(false);
+    assert(state_bridge_poll() == 0);
+    at_port_ops()->view(NULL, &v);
+    assert(!v.ims_registered);
+    gen_down = v.ims_reg_gen;
+    assert(state_bridge_ims_registration(&gen_up) == false && gen_up == gen_down);
+
+    set_ims_pdu_state(true);
+    ims_accept_register();
+    at_port_ops()->view(NULL, &v);
+    assert(v.ims_registered && v.ims_reg_gen != gen_down);
+    /* The capabilities follow the configuration: the instance has IMS SMS
+     * and voice as configured, 4 only with SMS, 1 only with voice. */
+    assert(v.ims_ext_info == ((state_bridge_voice_enabled() ? 1u : 0u) |
+                              (state_bridge_sms_enabled() ? 4u : 0u)));
+
+    /* A de-registration and a new registration between two polls: the
+     * value read by both polls is the same, the count is not. */
+    assert(state_bridge_poll() == 0);
+    sg = state_bridge_generation();
+    gen_up = v.ims_reg_gen;
+    set_ims_pdu_state(false);
+    ims_wait_registered(false);
+    set_ims_pdu_state(true);
+    ims_accept_register();
+    at_port_ops()->view(NULL, &v);
+    assert(v.ims_registered && v.ims_reg_gen != gen_up);
+    assert(state_bridge_poll() == 0);
+    assert(state_bridge_generation() != sg);
+    printf("  AT view: IMS registration, its count and the state generation follow the service ok\n");
+}
+
 /* The CONNECT Set is looked at on every tick for the rest of the test: the
  * answers it queued, which must be exactly `want`, then nothing more. */
 static int connect_answers_after(int ticks)
@@ -3342,6 +3386,7 @@ int main(void)
     test_sms_store_full();
     test_sms_saturation();
     test_deferred_sms_send_lifecycle();
+    test_at_view_carries_the_ims_registration();
     test_learned_impu_is_not_sim_data();
     test_deferred_connect();
     test_deferred_packet_service_attach();

@@ -29,6 +29,13 @@ void ims_service_destroy(struct ims_service *svc);
 
 bool ims_service_enabled(const struct ims_service *svc);
 bool ims_service_registered(struct ims_service *svc);
+/* Bumped on every change of what ims_service_registered() reads, the
+ * withdrawal with the PDU session included. Two changes between two looks
+ * (de-registered, then registered again) still move it. */
+uint32_t ims_service_registration_generation(struct ims_service *svc);
+/* The registration and its generation read together, so that a change
+ * between two reads cannot pair a state with the other one's count. */
+bool ims_service_registration(struct ims_service *svc, uint32_t *gen);
 /* Challenges received with CK/IK left in by the P-CSCF (a network
  * non-conformance, TS 33.203 §7.1; the keys are never used). */
 unsigned ims_service_aka_keys_anomalies(struct ims_service *svc);

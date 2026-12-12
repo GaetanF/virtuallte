@@ -739,6 +739,122 @@ static void test_c5greg_denied_n3(void)
     expect("AT+C5GREG=2", "\r\nOK\r\n");
 }
 
+/*
+ * +CIREG (27.007 8.71): <n> 0/1/2, the read form +CIREG: <n>,<reg_info>[,<ext_info>]
+ * (<ext_info> only while registered and <n>=2, hexadecimal), the unsolicited
+ * code +CIREGU: <reg_info>[,<ext_info>] on a change of the IMS registration.
+ */
+static void test_cireg_query_registered(void)
+{
+    new_session();
+    m.v.ims_registered = false;
+    m.v.ims_ext_info = 0x5;         /* MMTel voice and SMS over IMS */
+    expect("AT+CIREG=?", "\r\n+CIREG: (0-2)\r\n\r\nOK\r\n");
+    expect("AT+CIREG?", "\r\n+CIREG: 0,0\r\n\r\nOK\r\n");
+    m.v.ims_registered = true;
+    m.v.ims_reg_gen++;
+    expect("AT+CIREG?", "\r\n+CIREG: 0,1\r\n\r\nOK\r\n");
+    expect("AT+CIREG=1", "\r\nOK\r\n");
+    expect("AT+CIREG?", "\r\n+CIREG: 1,1\r\n\r\nOK\r\n");
+    expect("AT+CIREG=2", "\r\nOK\r\n");
+    expect("AT+CIREG?", "\r\n+CIREG: 2,1,5\r\n\r\nOK\r\n");
+    /* ext_info is a capability sum in hexadecimal; SMS alone is 4, none
+     * known leaves it out. */
+    m.v.ims_ext_info = 0xC;
+    expect("AT+CIREG?", "\r\n+CIREG: 2,1,C\r\n\r\nOK\r\n");
+    m.v.ims_ext_info = 0;
+    expect("AT+CIREG?", "\r\n+CIREG: 2,1\r\n\r\nOK\r\n");
+    /* not registered: no ext_info */
+    m.v.ims_ext_info = 0x5;
+    m.v.ims_registered = false;
+    m.v.ims_reg_gen++;
+    tick(1);
+    assert(!strcmp(drain(), "\r\n+CIREGU: 0\r\n"));
+    expect("AT+CIREG?", "\r\n+CIREG: 2,0\r\n\r\nOK\r\n");
+    expect("AT+CMEE=1", "\r\nOK\r\n");
+    expect("AT+CIREG=3", "\r\n+CME ERROR: 4\r\n");
+    expect("AT+CIREG=1,1", "\r\n+CME ERROR: 4\r\n");
+    expect("AT+CIREG?", "\r\n+CIREG: 2,0\r\n\r\nOK\r\n");
+    expect("AT+CIREG=0", "\r\nOK\r\n");
+    expect("AT+CIREG?", "\r\n+CIREG: 0,0\r\n\r\nOK\r\n");
+}
+
+static void test_cireg_urc_on_change(void)
+{
+    new_session();
+    m.v.ims_registered = false;
+    m.v.ims_ext_info = 0x5;
+    expect("AT+CIREG=1", "\r\nOK\r\n");
+    tick(5);
+    assert(!strcmp(drain(), ""));       /* enabling reports nothing */
+    m.v.ims_registered = true;
+    m.v.ims_reg_gen++;
+    tick(1);
+    assert(!strcmp(drain(), "\r\n+CIREGU: 1\r\n"));
+    tick(20);
+    assert(!strcmp(drain(), ""));       /* once per change */
+    m.v.ims_registered = false;
+    m.v.ims_reg_gen++;
+    tick(1);
+    assert(!strcmp(drain(), "\r\n+CIREGU: 0\r\n"));
+    /* <n>=2 adds the capabilities while registered */
+    expect("AT+CIREG=2", "\r\nOK\r\n");
+    m.v.ims_registered = true;
+    m.v.ims_reg_gen++;
+    tick(1);
+    assert(!strcmp(drain(), "\r\n+CIREGU: 1,5\r\n"));
+    m.v.ims_registered = false;
+    m.v.ims_reg_gen++;
+    tick(1);
+    assert(!strcmp(drain(), "\r\n+CIREGU: 0\r\n"));
+    /* A flap between two looks (de-registered and registered again) moves
+     * the generation by two with the same value: one code, the current
+     * state. */
+    m.v.ims_registered = true;
+    m.v.ims_reg_gen += 2;
+    tick(1);
+    assert(!strcmp(drain(), "\r\n+CIREGU: 1,5\r\n"));
+    tick(20);
+    assert(!strcmp(drain(), ""));
+    /* A change of the capabilities alone, with no generation move, reports
+     * nothing: the generation is the source. */
+    m.v.ims_ext_info = 0x1;
+    tick(20);
+    assert(!strcmp(drain(), ""));
+    /* No code without DTR; the change is not replayed when DTR returns. */
+    at_engine_set_dtr(at, false);
+    m.v.ims_registered = false;
+    m.v.ims_reg_gen++;
+    tick(20);
+    assert(!strcmp(drain(), ""));
+    at_engine_set_dtr(at, true);
+    tick(20);
+    assert(!strcmp(drain(), ""));
+}
+
+static void test_cireg_n0_no_urc(void)
+{
+    new_session();
+    m.v.ims_registered = false;
+    tick(1);
+    m.v.ims_registered = true;
+    m.v.ims_reg_gen++;
+    tick(20);
+    assert(!strcmp(drain(), ""));
+    /* switching it on later does not replay the change already seen */
+    expect("AT+CIREG=1", "\r\nOK\r\n");
+    tick(20);
+    assert(!strcmp(drain(), ""));
+    /* AT&F ends the reporting */
+    (void)cmd("AT&F");
+    (void)cmd("ATE0");
+    expect("AT+CIREG?", "\r\n+CIREG: 0,1\r\n\r\nOK\r\n");
+    m.v.ims_registered = false;
+    m.v.ims_reg_gen++;
+    tick(20);
+    assert(!strcmp(drain(), ""));
+}
+
 static void test_c5greg_test_form_0_3(void)
 {
     new_session();
@@ -1751,6 +1867,9 @@ int main(void)
     test_c5greg_denied_n3();
     reset_modem();
     test_c5greg_test_form_0_3();
+    test_cireg_query_registered();
+    test_cireg_urc_on_change();
+    test_cireg_n0_no_urc();
     test_creg_still_0_2();
     reset_modem();
     test_pdp();

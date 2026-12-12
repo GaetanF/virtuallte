@@ -180,6 +180,9 @@ size_t state_bridge_voice_list(struct ims_call_info *out, size_t max,
                                uint32_t *gen);
 uint32_t state_bridge_voice_generation(void);
 bool state_bridge_ims_registered(void);
+/* The IMS registration with its change count, read together: a flap between
+ * two polls still moves the count. (false, 0) without a bridge. */
+bool state_bridge_ims_registration(uint32_t *gen);
 
 int state_bridge_inject_uplink_ip(const uint8_t *packet, size_t len);
 

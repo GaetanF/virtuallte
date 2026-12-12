@@ -63,6 +63,7 @@ struct state_bridge {
     /* Engine thread: the snapshot the frontends were last woken for. */
     struct ue_engine_snapshot woken;
     bool prev_ims_registered;
+    uint32_t prev_ims_reg_gen;      /* a flap between two polls moves it, the value not */
     bool prev_host_bound;           /* g_modem_state.connect_session_bound */
     /* state_bridge_generation(): bumped by state_bridge_poll() (EP0 thread)
      * when a field of the control socket's "state" event changes. Written
@@ -1180,6 +1181,7 @@ int state_bridge_poll(void)
 {
     const struct ue_engine_snapshot *snap;
     bool ims_registered;
+    uint32_t ims_reg_gen;
     /* EP0-owned (set by MBIM CONNECT, cleared by core): read on this thread. */
     bool host_bound = g_modem_state.connect_session_bound;
 
@@ -1188,7 +1190,8 @@ int state_bridge_poll(void)
 
     /* Read before engine_lock: ims_service_registered() takes the IMS
      * service lock, which is never nested inside engine_lock. */
-    ims_registered = ims_service_registered(g_default_bridge->ims);
+    ims_registered = ims_service_registration(g_default_bridge->ims,
+                                              &ims_reg_gen);
 
     pthread_mutex_lock(&g_default_bridge->engine_lock);
     snap = ue_engine_snapshot(&g_default_bridge->engine);
@@ -1283,6 +1286,7 @@ int state_bridge_poll(void)
         g_default_bridge->prev.sm_state != snap->sm_state ||
         g_default_bridge->prev.ims_pdu_active != snap->ims_pdu_active ||
         g_default_bridge->prev_ims_registered != ims_registered ||
+        g_default_bridge->prev_ims_reg_gen != ims_reg_gen ||
         g_default_bridge->prev_host_bound != host_bound ||
         strcmp(g_default_bridge->prev.mm_last_assigned_guti, snap->mm_last_assigned_guti) ||
         strcmp(g_default_bridge->prev.active_dnn, snap->active_dnn) ||
@@ -1308,6 +1312,7 @@ int state_bridge_poll(void)
 
     g_default_bridge->prev = *snap;
     g_default_bridge->prev_ims_registered = ims_registered;
+    g_default_bridge->prev_ims_reg_gen = ims_reg_gen;
     g_default_bridge->prev_host_bound = host_bound;
     pthread_mutex_unlock(&g_default_bridge->engine_lock);
     return 0;
@@ -1515,6 +1520,12 @@ bool state_bridge_sms_enabled(void)
 bool state_bridge_ims_registered(void)
 {
     return g_default_bridge && ims_service_registered(g_default_bridge->ims);
+}
+
+bool state_bridge_ims_registration(uint32_t *gen)
+{
+    return ims_service_registration(g_default_bridge ? g_default_bridge->ims
+                                                     : NULL, gen);
 }
 
 /* ---- voice (IMS MMTel), see ims_service.h ---- */

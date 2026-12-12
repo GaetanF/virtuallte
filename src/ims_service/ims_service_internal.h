@@ -126,6 +126,7 @@ struct ims_service {
     /* --- shared, protected by lock --- */
     bool running;
     bool registered;
+    uint32_t registered_gen;    /* bumped on every change of `registered` */
     bool mo_identity;       /* registered with an identity for MO requests */
     unsigned aka_keys_anomalies;  /* 401s that carried CK/IK */
     int init_rc;

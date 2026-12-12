@@ -52,6 +52,11 @@ static void op_view(void *user, struct at_modem_view *v)
     case MODEM_DATA_DEACTIVATING: v->data_state = AT_DATA_DEACTIVATING; break;
     default: v->data_state = AT_DATA_INACTIVE; break;
     }
+    /* Read apart from modem_state: the IMS service holds it, and the
+     * generation moves on a flap the registered flag never shows. */
+    v->ims_registered = state_bridge_ims_registration(&v->ims_reg_gen);
+    v->ims_ext_info = (state_bridge_voice_enabled() ? 0x1u : 0u) |
+                      (state_bridge_sms_enabled() ? 0x4u : 0u);
     v->attached = st->packet_attached;
     v->attach_wanted = st->attach_wanted;
     v->dereg_pending = st->dereg_pending;
