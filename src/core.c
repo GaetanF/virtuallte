@@ -1077,11 +1077,6 @@ __attribute__((unused)) static void mbim_emit_sms_configuration_indication(int f
     mbim_indications_emit_sms_configuration(&g_core_ctx.mbim_ind_state, mbim_enqueue_indication_blob, &fd);
 }
 
-__attribute__((unused)) static void mbim_emit_packet_service_indication(int fd)
-{
-    mbim_indications_emit_packet_service(&g_core_ctx.mbim_ind_state, mbim_enqueue_indication_blob, &fd);
-}
-
 static void mbim_emit_packet_service_attaching_indication(int fd)
 {
     mbim_indications_emit_packet_service_attaching(mbim_enqueue_indication_blob, &fd);
@@ -1196,11 +1191,6 @@ static void mbim_emit_register_state_searching_indication(int fd)
 static void mbim_emit_register_state_registered_indication(int fd)
 {
     mbim_indications_emit_register_state_registered(mbim_enqueue_indication_blob, &fd, &g_modem_state);
-}
-
-__attribute__((unused)) static void mbim_emit_register_state_indication(int fd)
-{
-    mbim_indications_emit_register_state(&g_core_ctx.mbim_ind_state, mbim_enqueue_indication_blob, &fd);
 }
 
 __attribute__((unused)) static void mbim_emit_connect_indication(int fd)

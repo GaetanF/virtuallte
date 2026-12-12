@@ -8,8 +8,6 @@ struct modem_state;
 
 struct mbim_indications_state {
     bool sms_cfg_sent;
-    bool packet_service_sent;
-    bool register_state_sent;
 };
 
 typedef bool (*mbim_indications_enqueue_fn)(void *user,
@@ -34,11 +32,6 @@ bool mbim_indications_emit_voice_call_list(mbim_indications_enqueue_fn enqueue,
 bool mbim_indications_emit_sms_read(mbim_indications_enqueue_fn enqueue,
                                     void *user,
                                     const uint8_t *info, uint32_t info_len);
-
-bool mbim_indications_emit_packet_service(
-    struct mbim_indications_state *st,
-    mbim_indications_enqueue_fn enqueue,
-    void *user);
 
 bool mbim_indications_emit_packet_service_attaching(
     mbim_indications_enqueue_fn enqueue,
@@ -65,10 +58,6 @@ bool mbim_indications_emit_register_state_registered(
     void *user,
     const struct modem_state *state);
 
-bool mbim_indications_emit_register_state(
-    struct mbim_indications_state *st,
-    mbim_indications_enqueue_fn enqueue,
-    void *user);
 
 /* RADIO_STATE (Basic Connect CID 3), MBIM_RADIO_STATE_INFO {HwRadioState,
  * SwRadioState}. Every call emits: one indication per change is the

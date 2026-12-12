@@ -125,29 +125,6 @@ bool mbim_indications_emit_sms_message_store_status(
     return true;
 }
 
-bool mbim_indications_emit_packet_service(struct mbim_indications_state *st,
-                                          mbim_indications_enqueue_fn enqueue,
-                                          void *user)
-{
-    uint8_t payload[16];
-    if (st->packet_service_sent)
-        return false;
-
-    memset(payload, 0, sizeof(payload));
-    put_le32(&payload[0], 0);
-    put_le32(&payload[4], 20);
-    put_le32(&payload[8], 0);
-    put_le32(&payload[12], 0);
-
-    if (!queue_indication_uuid_cid(enqueue, user, UUID_BASIC_CONNECT, 10, payload, sizeof(payload)))
-        return false;
-
-    st->packet_service_sent = true;
-    LOG_DBG(MBIM, "emitted MBIM_PACKET_SERVICE indication");
-    LOG_DBG(MBIM, "emit indication type=%d", 10);
-    return true;
-}
-
 bool mbim_indications_emit_packet_service_attaching(mbim_indications_enqueue_fn enqueue,
                                                       void *user)
 {
@@ -283,30 +260,6 @@ bool mbim_indications_emit_register_state_registered(mbim_indications_enqueue_fn
     LOG_DBG(MBIM, "emitted MBIM_REGISTER_STATE %s indication",
             state->roaming ? "roaming" : "home");
     LOG_DBG(MBIM, "emit indication type=%d", MBIM_CID_REGISTER_STATE);
-    LOG_DBG(MBIM, "REGISTER_STATE indication registered=%s", "yes");
-    return true;
-}
-
-bool mbim_indications_emit_register_state(struct mbim_indications_state *st,
-                                          mbim_indications_enqueue_fn enqueue,
-                                          void *user)
-{
-    uint8_t payload[24];
-    if (st->register_state_sent)
-        return false;
-    memset(payload, 0, sizeof(payload));
-    put_le32(&payload[0], 1);
-    put_le32(&payload[4], 1);
-    put_le32(&payload[8], 20);
-    put_le32(&payload[12], 1);
-    put_le32(&payload[16], 0);
-    put_le32(&payload[20], 0);
-
-    if (!queue_indication_uuid_cid(enqueue, user, UUID_BASIC_CONNECT, 9, payload, sizeof(payload)))
-        return false;
-    st->register_state_sent = true;
-    LOG_DBG(MBIM, "emitted MBIM_REGISTER_STATE indication");
-    LOG_DBG(MBIM, "emit indication type=%d", 9);
     LOG_DBG(MBIM, "REGISTER_STATE indication registered=%s", "yes");
     return true;
 }
