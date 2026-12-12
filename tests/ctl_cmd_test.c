@@ -574,6 +574,30 @@ static void test_status_reject_causes(void)
     EXPECT_LACKS(exec(0, "2", "status"), "reject_cause");
 }
 
+/* A registration denied for good: state "denied" and the 5GMM cause, also
+ * when it came with a network De-registration Request rather than a
+ * Registration Reject; none came with an Authentication Reject. */
+static void test_status_denied_cause(void)
+{
+    const char *r;
+
+    reset();
+    m.v.reg = AT_REG_DENIED;
+    m.v.reject_cause = 7;
+    m.snap.mm_state = UE_MM_DEREGISTERED;
+    m.snap.mm_last_cause = UE_MM_CAUSE_NW_DEREGISTERED;
+    r = exec(0, "1", "status");
+    EXPECT_HAS(r, "\"registration\":{\"state\":\"denied\",\"mm_state\":\"deregistered\"");
+    EXPECT_HAS(r, "\"guti\":\"GUTI0001\",\"reject_cause\":7}");
+
+    m.v.reject_cause = 0;
+    m.snap.mm_last_cause = UE_MM_CAUSE_AUTH_REJECTED;
+    r = exec(0, "2", "status");
+    EXPECT_HAS(r, "\"registration\":{\"state\":\"denied\",");
+    EXPECT_LACKS(r, "\"reject_cause\":7");
+    EXPECT_LACKS(r, "\"registration\":{\"state\":\"denied\",\"mm_state\":\"deregistered\",\"guti\":\"GUTI0001\",\"reject_cause\"");
+}
+
 static void test_unknown_command(void)
 {
     reset();
@@ -1487,6 +1511,7 @@ int main(void)
     test_status_omits_empty();
     test_status_registered_plmn();
     test_status_reject_causes();
+    test_status_denied_cause();
     test_unknown_command();
     test_stats_verb_reports_wake_counters();
     test_stats_verb_without_op_errors();

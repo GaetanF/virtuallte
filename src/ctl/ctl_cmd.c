@@ -366,7 +366,9 @@ static const char *reg_name(enum at_reg r)
     case AT_REG_HOME: return "registered";
     case AT_REG_ROAMING: return "roaming";
     case AT_REG_SEARCHING: return "searching";
-    /* +CREG 3 (denied) is not produced by the view: the engine retries. */
+    /* Denied for good (the radio cycle lifts it); the engine does not
+     * retry a registration the network took away. */
+    case AT_REG_DENIED: return "denied";
     default: return "not_searching";
     }
 }
@@ -479,6 +481,8 @@ static void write_status(struct jw *w, unsigned mask)
             jw_kfield_opt(w, "guti", s->mm_last_assigned_guti);
             if (s->mm_last_cause == UE_MM_CAUSE_REGISTRATION_REJECTED)
                 jw_kuint(w, "reject_cause", s->mm_last_reject_cause_code);
+            else if (v->reg == AT_REG_DENIED && v->reject_cause)
+                jw_kuint(w, "reject_cause", v->reject_cause);
         }
         jw_obj_end(w);
     }
