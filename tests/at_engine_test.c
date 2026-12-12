@@ -844,6 +844,96 @@ static void test_cgatt_cme_of_every_5gmm_cause(void)
  * table a command refused under a back-off uses; a T3580 abort has no cause
  * and stays 148.
  */
+/*
+ * One data session, one host command at a time in effect: a +CGACT=1 whose
+ * deadline passed leaves the establishment running (it is no +CGACT=0), and a
+ * new +CGACT=1 then joins it: no second request reaches the engine, and the
+ * answer is that attempt's own end. A late Accept after the deadline is the
+ * one "+CGEV: ME PDN ACT" the host gets, once its path is there.
+ */
+static void test_cgact1_after_its_deadline_joins_the_running_attempt(void)
+{
+    reset_modem();
+    new_session();
+    expect("AT+CMEE=1", "\r\nOK\r\n");
+    expect("AT+CGEREP=1", "\r\nOK\r\n");
+    m.v.data_state = AT_DATA_INACTIVE;
+    m.v.data_attempt = 4;
+    expect("AT+CGACT=1,1", "");
+    assert(m.connect_calls == 1);
+    m.v.data_state = AT_DATA_ACTIVATING;            /* the engine is on it */
+    m.v.data_attempt = 5;                           /* ... as attempt 5 */
+    m.v.data_desired = true;
+    tick(6100);
+    assert(!strcmp(drain(), "\r\n+CME ERROR: 148\r\n"));
+
+    /* Joins: no second establishment, the running attempt's own reject. */
+    expect("AT+CGACT=1,1", "");
+    assert(m.connect_calls == 1);
+    m.v.data_state = AT_DATA_INACTIVE;              /* attempt 5 itself ended */
+    m.v.data_rejected = true;
+    m.v.data_nw_error = 26;
+    tick(2);
+    assert(!strcmp(drain(), "\r\n+CME ERROR: 126\r\n"));
+
+    /* The late Accept, after a deadline, while the session is wanted. */
+    m.v.data_rejected = false;
+    m.v.data_nw_error = 0;
+    m.v.data_state = AT_DATA_ACTIVATING;
+    expect("AT+CGACT=1,1", "");
+    tick(6100);
+    assert(!strcmp(drain(), "\r\n+CME ERROR: 148\r\n"));
+    m.v.data_state = AT_DATA_ACTIVE;
+    strcpy(m.v.data_apn, "internet");
+    m.v.session_gen = 1;
+    tick(3);
+    assert(!strcmp(drain(), ""));                   /* no path: not announced */
+    m.v.session_up = true;
+    tick(3);
+    assert(!strcmp(drain(), "\r\n+CGEV: ME PDN ACT 1\r\n"));
+    tick(5);
+    assert(!strcmp(drain(), ""));                   /* once */
+}
+
+/*
+ * The wish a command acted on is taken by another host (the control socket,
+ * an MBIM Detach set, +CGATT=0 from the other port) while it waits: the
+ * command ends at once, it does not wait for its deadline. A +CGACT=0 whose
+ * session is wanted again ends the same way.
+ */
+static void test_cgact_ends_when_the_wish_is_taken_over(void)
+{
+    reset_modem();
+    new_session();
+    expect("AT+CMEE=1", "\r\nOK\r\n");
+    m.v.data_state = AT_DATA_INACTIVE;
+    expect("AT+CGACT=1,1", "");
+    m.v.data_state = AT_DATA_ACTIVATING;
+    m.v.data_desired = true;
+    tick(3);
+    assert(!strcmp(drain(), ""));
+    m.v.data_desired = false;                       /* another writer */
+    tick(2);
+    assert(!strcmp(drain(), "\r\n+CME ERROR: 148\r\n"));
+
+    /* +CGACT=0 of an up session, then wanted again. */
+    m.v.data_state = AT_DATA_ACTIVE;
+    m.v.session_up = true;
+    m.v.session_gen = 1;
+    strcpy(m.v.data_apn, "internet");
+    m.v.data_desired = true;
+    tick(3);
+    drain();
+    expect("AT+CGACT=0,1", "");
+    m.v.data_state = AT_DATA_DEACTIVATING;
+    m.v.data_desired = false;
+    tick(3);
+    assert(!strcmp(drain(), ""));
+    m.v.data_desired = true;                        /* another writer again */
+    tick(2);
+    assert(!strcmp(drain(), "\r\n+CME ERROR: 148\r\n"));
+}
+
 static void test_cgact1_rejected_attempt_answers_the_cause(void)
 {
     static const struct { uint8_t cause; int cme; } rows[] = {
@@ -1488,6 +1578,8 @@ int main(void)
     test_cgact1_attaches_first();
     test_cgact_waits_for_the_user_path();
     test_cgact1_rejected_attempt_answers_the_cause();
+    test_cgact1_after_its_deadline_joins_the_running_attempt();
+    test_cgact_ends_when_the_wish_is_taken_over();
     test_cgact1_attach_failure_answers_the_cause();
     test_cgatt1_under_a_standing_denial();
     test_cgatt_ends_when_another_host_changes_the_wish();

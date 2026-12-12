@@ -102,6 +102,7 @@ struct at_engine {
     /* A deferred +CGATT: the view has shown the command's own attach wish
      * (the view is the last poll's, so it can lag the command). */
     bool cgatt_wish_seen;
+    bool cgact_wish_seen;     /* the view showed the data wish this command made */
 
     /* +CGEREP (27.007 10.1.19): the mode and the buffered events of mode 0,
      * and the host's session as the events last saw it (the count of its
@@ -969,6 +970,17 @@ static enum res cmd_cgact(struct at_engine *at, enum variant var, const struct a
         if (!v.attach_wanted && at->ops->request_attach &&
             at->ops->request_attach(at->user, true) < 0)
             return cme(at, 148);
+        /* An establishment already under way (a +CGACT=1 whose deadline
+         * passed, still wanted): this command joins it, no second request,
+         * and the attempt that counts is the running one. */
+        if (v.data_state == AT_DATA_ACTIVATING && v.data_desired) {
+            at->deferred = D_CGACT_ON;
+            at->attempt = v.data_attempt ? v.data_attempt - 1 : 0;
+            at->cgact_cid = cid;
+            at->cgact_wish_seen = true;
+            at->deadline = at->now + CGACT_TIMEOUT_MS;
+            return R_DEFER;
+        }
         rc = at->ops->request_connect(at->user, apn);
         if (rc == -EBUSY)
             return cme(at, 3);      /* another PDN is up: one data PDU */
@@ -981,6 +993,7 @@ static enum res cmd_cgact(struct at_engine *at, enum variant var, const struct a
         at->deferred = D_CGACT_ON;
         at->attempt = v.data_attempt;
         at->cgact_cid = cid;
+        at->cgact_wish_seen = false;
         at->deadline = at->now + CGACT_TIMEOUT_MS;
         return R_DEFER;
     }
@@ -991,6 +1004,7 @@ static enum res cmd_cgact(struct at_engine *at, enum variant var, const struct a
     if (at->ops->request_disconnect(at->user) < 0)
         return cme(at, 148);
     at->deferred = D_CGACT_OFF;
+    at->cgact_wish_seen = false;
     at->deadline = at->now + CGACT_TIMEOUT_MS;
     return R_DEFER;
 }
@@ -1937,6 +1951,8 @@ static void complete_deferred(struct at_engine *at)
     view(at, &v);
     switch (at->deferred) {
     case D_CGACT_ON:
+        if (v.data_desired)
+            at->cgact_wish_seen = true;
         if (ctx_up(at, &v, at->cgact_cid)) {
             r = R_OK;
         } else if (v.data_attempt != at->attempt && v.data_state == AT_DATA_INACTIVE) {
@@ -1949,6 +1965,9 @@ static void complete_deferred(struct at_engine *at)
             /* The attach the command made first failed: the failure-to-
              * attach error (27007.txt:9247, table 9.2.2.1.3), at once. */
             r = cme(at, CME_OF_5GMM(v.reject_cause));
+        } else if (at->cgact_wish_seen && !v.data_desired) {
+            /* Another host took the wish away: last writer wins. */
+            r = cme(at, 148);
         } else if (at->now >= at->deadline) {
             /* The deadline ends this command, nothing more: it is no
              * +CGACT=0, and the establishment runs to its own end. */
@@ -1956,8 +1975,12 @@ static void complete_deferred(struct at_engine *at)
         }
         break;
     case D_CGACT_OFF:
+        if (!v.data_desired)
+            at->cgact_wish_seen = true;
         if (v.data_state == AT_DATA_INACTIVE)
             r = R_OK;
+        else if (at->cgact_wish_seen && v.data_desired)
+            r = cme(at, 148);       /* wanted again by another host */
         else if (at->now >= at->deadline)
             r = cme(at, 148);
         break;

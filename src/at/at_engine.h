@@ -44,6 +44,7 @@ struct at_modem_view {
     uint32_t data_attempt;
     /* The last attempt ended in a reject, and the 5GSM cause it came with
      * (0: none, a T3580 abort). */
+    bool data_desired;         /* the engine's wish for the data session */
     bool data_rejected;
     uint8_t data_nw_error;
     char data_apn[64];
