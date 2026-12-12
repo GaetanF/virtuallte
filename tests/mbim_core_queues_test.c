@@ -2663,6 +2663,51 @@ static void test_ip_configuration_needs_the_host_told(void)
     printf("  IP_CONFIGURATION needs the host told Activated ok\n");
 }
 
+/* The wish of the host for its data session, as the engine holds it. */
+static bool engine_data_wish(void)
+{
+    bool w;
+
+    pthread_mutex_lock(&g_default_bridge->engine_lock);
+    w = g_default_bridge->engine.ctx.prof[0].desired_active;
+    pthread_mutex_unlock(&g_default_bridge->engine_lock);
+    return w;
+}
+
+/*
+ * +CGATT=0 and the control socket's `attach off` reach the engine through the
+ * real op table of the AT port, and keep the host's wish for its data session
+ * (an attach then brings the session back); the MBIM PACKET_SERVICE Detach set
+ * withdraws it. The difference is made where each frontend calls the bridge,
+ * so it is read here through those calls, not through a fake. The data
+ * switch of the control socket goes through the same table.
+ */
+static void test_attach_ops_keep_the_data_wish_and_mbim_detach_does_not(void)
+{
+    const struct at_ops *ops = at_port_ops();
+
+    host_wish(true);
+    assert(engine_data_wish());
+    assert(ops->request_attach(NULL, false) == 0);
+    assert(engine_data_wish());                     /* +CGATT=0, `attach off` */
+    assert(ops->request_attach(NULL, true) >= 0);
+    assert(engine_data_wish());
+    assert(bridge_packet_service_set_cb(NULL, false) == 0);
+    assert(!engine_data_wish());                    /* the MBIM Detach set */
+    assert(bridge_packet_service_set_cb(NULL, true) >= 0);
+    host_wish(true);
+    assert(ops->request_attach(NULL, false) == 0);
+    assert(engine_data_wish());
+    /* `data off` / `data on`: the wish is not touched either. */
+    assert(ops->set_admin_data(NULL, false) == 0);
+    assert(engine_data_wish());
+    assert(ops->set_admin_data(NULL, true) == 0);
+    assert(engine_data_wish());
+    assert(ops->request_attach(NULL, true) >= 0);
+    host_wish(false);
+    printf("  +CGATT, ctl attach and data switch keep the data wish, the MBIM Detach set ends it ok\n");
+}
+
 /* A DNS server of 0.0.0.0 is no DNS server: the configuration says none
  * (availability bit and count), the query and the indication alike. */
 static void test_zero_dns_is_not_announced(void)
@@ -2758,6 +2803,7 @@ int main(void)
     test_ip_configuration_held_while_the_path_is_down();
     test_ip_configuration_needs_an_active_data_state();
     test_zero_dns_is_not_announced();
+    test_attach_ops_keep_the_data_wish_and_mbim_detach_does_not();
     test_connect_set_waits_for_the_user_path();
     test_immediate_reply_is_the_one_announcement();
     test_told_generation_alone_decides();

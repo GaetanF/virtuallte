@@ -721,6 +721,123 @@ static void test_cgact_waits_for_the_user_path(void)
     assert(!strcmp(drain(), "\r\n+CME ERROR: 148\r\n"));
 }
 
+/*
+ * +CGACT=1 on an MT that is not attached attaches first, and if the attach
+ * fails the command answers the failure-to-attach error (27007.txt:9247,
+ * table 9.2.2.1.3), at once, not at its own deadline with a context error.
+ */
+static void test_cgact1_attach_failure_answers_the_cause(void)
+{
+    reset_modem();
+    new_session();
+    expect("AT+CMEE=1", "\r\nOK\r\n");
+    m.v.attached = m.v.attach_wanted = false;
+    expect("AT+CGACT=1,1", "");
+    assert(m.attach_calls == 1 && m.connect_calls == 1);
+    tick(20);
+    assert(!strcmp(drain(), ""));
+    m.v.reg = AT_REG_DENIED;                        /* #11, the network refuses */
+    m.v.reject_cause = 11;
+    m.v.attach_wanted = true;
+    tick(1);
+    assert(!strcmp(drain(), "\r\n+CME ERROR: 111\r\n"));
+    /* The command is closed: a later registration answers nothing. */
+    m.v.reg = AT_REG_HOME;
+    m.v.attached = true;
+    tick(5);
+    assert(!strcmp(drain(), "") && at_engine_tick(at, clock_ms) == UINT64_MAX);
+}
+
+/*
+ * +CGATT=1 under a denial that stands (permanent until the radio is cycled):
+ * the attach cannot reach the registered state, so the answer read from the
+ * standing denial is the state the command reaches; it is answered with its
+ * cause the first time the command is looked at.
+ */
+static void test_cgatt1_under_a_standing_denial(void)
+{
+    reset_modem();
+    new_session();
+    expect("AT+CMEE=1", "\r\nOK\r\n");
+    m.v.attached = m.v.attach_wanted = false;
+    m.v.reg = AT_REG_DENIED;
+    m.v.reject_cause = 7;
+    expect("AT+CGATT=1", "");
+    tick(1);
+    assert(!strcmp(drain(), "\r\n+CME ERROR: 107\r\n"));
+    assert(m.attach_calls == 1 && m.attach_last);
+    m.v.reg = AT_REG_HOME;
+}
+
+/*
+ * Another host writes the attach wish while the command waits (an MBIM
+ * Attach or Detach set, the control socket): the last writer wins and the
+ * command ends at once with its failure, as the MBIM deferred set does, not
+ * at its deadline. The view is the last poll's, so a wish is judged only
+ * once the view has shown the command's own.
+ */
+static void test_cgatt_ends_when_another_host_changes_the_wish(void)
+{
+    reset_modem();
+    new_session();
+    expect("AT+CMEE=1", "\r\nOK\r\n");
+    m.v.attached = m.v.attach_wanted = false;
+    expect("AT+CGATT=1", "");
+    tick(5);
+    assert(!strcmp(drain(), ""));                   /* the view lags: not judged */
+    m.v.attach_wanted = true;                       /* the view shows our wish */
+    tick(5);
+    assert(!strcmp(drain(), ""));
+    m.v.attach_wanted = false;                      /* a Detach from elsewhere */
+    tick(1);
+    assert(!strcmp(drain(), "\r\n+CME ERROR: 148\r\n"));
+    assert(at_engine_tick(at, clock_ms) == UINT64_MAX);
+
+    m.v.attached = true;
+    m.v.attach_wanted = true;
+    expect("AT+CGATT=0", "");
+    tick(5);
+    m.v.attach_wanted = false;
+    tick(5);
+    assert(!strcmp(drain(), ""));
+    m.v.attach_wanted = true;                       /* an Attach from elsewhere */
+    tick(1);
+    assert(!strcmp(drain(), "\r\n+CME ERROR: 148\r\n"));
+}
+
+/* Every 5GMM cause of table 9.2.2.1.3 (27007.txt:8566-8568) has its code; a
+ * cause the table does not list is 100 (27007.txt:8551). */
+static void test_cgatt_cme_of_every_5gmm_cause(void)
+{
+    static const struct { unsigned cause; int cme; } rows[] = {
+        { 3, 103 }, { 5, 105 }, { 6, 106 }, { 7, 107 }, { 9, 109 }, { 10, 110 },
+        { 11, 111 }, { 12, 112 }, { 13, 113 }, { 15, 115 }, { 22, 122 },
+        { 27, 210 }, { 28, 211 }, { 31, 227 }, { 43, 212 }, { 62, 232 },
+        { 65, 178 }, { 67, 205 }, { 69, 207 }, { 71, 214 }, { 72, 216 },
+        { 73, 217 }, { 74, 228 }, { 75, 229 }, { 76, 231 }, { 77, 233 },
+        { 90, 215 }, { 91, 218 }, { 92, 219 }, { 95, 172 }, { 96, 173 },
+        { 97, 174 }, { 98, 208 }, { 99, 209 }, { 100, 175 }, { 101, 186 },
+        { 111, 176 }, { 20, 100 }, { 1, 100 },
+    };
+    char line[64];
+
+    reset_modem();
+    new_session();
+    expect("AT+CMEE=1", "\r\nOK\r\n");
+    for (size_t i = 0; i < sizeof(rows) / sizeof(rows[0]); i++) {
+        char want[64];
+
+        m.v.attached = m.v.attach_wanted = false;
+        m.v.reg = AT_REG_DENIED;
+        m.v.reject_cause = (uint8_t)rows[i].cause;
+        snprintf(want, sizeof(want), "\r\n+CME ERROR: %d\r\n", rows[i].cme);
+        snprintf(line, sizeof(line), "AT+CGATT=1");
+        expect(line, "");
+        tick(1);
+        assert(!strcmp(drain(), want));
+    }
+}
+
 /* +CGATT (27.007 10.1.9, 27007.txt:9208-9231). <state> 1 is registered(5GS),
  * 0 deregistered(5GS); the set command is ignored with OK when the MT is in
  * the requested state (9220), and ends when the registration state does. */
@@ -1337,6 +1454,10 @@ int main(void)
     test_cgact1_during_network_backoff_errors_without_nas();
     test_cgact1_attaches_first();
     test_cgact_waits_for_the_user_path();
+    test_cgact1_attach_failure_answers_the_cause();
+    test_cgatt1_under_a_standing_denial();
+    test_cgatt_ends_when_another_host_changes_the_wish();
+    test_cgatt_cme_of_every_5gmm_cause();
     test_sms();
     reset_modem();
     test_voice();

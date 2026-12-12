@@ -1378,7 +1378,10 @@ static bool engine_auto_wanted(const struct ue_context *ctx,
  * the next request would carry it, 0 when none does. The UE's own back-off
  * is not one: a host command lifts it. It reads the table at the last tick
  * and changes nothing; the host's command answers with it (the engine sends
- * no NAS meanwhile) and its wish is not touched by it.
+ * no NAS meanwhile) and its wish is not touched by it. The engine's own
+ * decisions (engine_auto_wanted, the establishment) judge the same timers at
+ * the last tick's time, and so does this answer: a timer that ran out after
+ * that tick can refuse once more, until the tick the command itself wakes.
  */
 uint8_t ue_engine_host_network_backoff(const struct ue_engine *engine)
 {

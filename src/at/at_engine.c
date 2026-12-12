@@ -99,6 +99,9 @@ struct at_engine {
     bool sms_ref_live;
     uint8_t sms_mr;
     int cgact_cid;
+    /* A deferred +CGATT: the view has shown the command's own attach wish
+     * (the view is the last poll's, so it can lag the command). */
+    bool cgatt_wish_seen;
 
     /* +CGEREP (27.007 10.1.19): the mode and the buffered events of mode 0,
      * and the host's session as the events last saw it (the count of its
@@ -283,7 +286,9 @@ static const struct cme_row cme_5gsm[] = {
 };
 
 /* Table 9.2.2.1.3, "Errors related to a failure to perform an attach"
- * (27007.txt:8566-8568), for the 5GMM causes a registration is denied with. */
+ * (27007.txt:8566-8568): every row of the table that carries a 24.501 cause
+ * (the first rows are the registration reject causes, the later ones the
+ * other 5GMM causes and the protocol errors); any other cause is 100. */
 static const struct cme_row cme_5gmm[] = {
     { 3, 103, "Illegal UE" },
     { 5, 105, "PEI not accepted" },
@@ -298,6 +303,30 @@ static const struct cme_row cme_5gmm[] = {
     { 22, 122, "Congestion" },
     { 27, 210, "N1 mode not allowed" },
     { 28, 211, "Restricted service area" },
+    { 31, 227, "Redirection to EPC required" },
+    { 43, 212, "LADN not available" },
+    { 62, 232, "No network slices available" },
+    { 65, 178, "Maximum number of PDU sessions reached" },
+    { 67, 205, "Insufficient resources for specific slice and DNN" },
+    { 69, 207, "Insufficient resources for specific slice" },
+    { 71, 214, "ngKSI already in use" },
+    { 72, 216, "Non-3GPP access to 5GCN not allowed" },
+    { 73, 217, "Serving network not authorized" },
+    { 74, 228, "Temporarily not authorized for this SNPN" },
+    { 75, 229, "Permanently not authorized for this SNPN" },
+    { 76, 231, "Not authorized for this CAG or authorized for CAG cells only" },
+    { 77, 233, "Wireline access area not allowed" },
+    { 90, 215, "Payload was not forwarded" },
+    { 91, 218, "DNN not supported or not subscribed in the slice" },
+    { 92, 219, "Insufficient user-plane resources for the PDU session" },
+    { 95, 172, "Semantically incorrect message" },
+    { 96, 173, "Invalid mandatory information" },
+    { 97, 174, "Message type non-existent or not implemented" },
+    { 98, 208, "Message type not compatible with protocol state" },
+    { 99, 209, "Information element non-existent or not implemented" },
+    { 100, 175, "Conditional IE error" },
+    { 101, 186, "Message not compatible with protocol state" },
+    { 111, 176, "Protocol error, unspecified" },
 };
 
 static int cme_of_cause(const struct cme_row *t, size_t n, unsigned cause)
@@ -1003,6 +1032,7 @@ static enum res cmd_cgatt(struct at_engine *at, enum variant var, const struct a
     if (rc < 0)
         return cme(at, 148);
     at->deferred = state ? D_CGATT_ON : D_CGATT_OFF;
+    at->cgatt_wish_seen = false;
     at->deadline = at->now + CGACT_TIMEOUT_MS;
     return R_DEFER;
 }
@@ -1911,6 +1941,10 @@ static void complete_deferred(struct at_engine *at)
             r = R_OK;
         } else if (v.data_attempt != at->attempt && v.data_state == AT_DATA_INACTIVE) {
             r = cme(at, 148);       /* the attempt ended without a session */
+        } else if (!v.attached && v.reg == AT_REG_DENIED && v.reject_cause) {
+            /* The attach the command made first failed: the failure-to-
+             * attach error (27007.txt:9247, table 9.2.2.1.3), at once. */
+            r = cme(at, CME_OF_5GMM(v.reject_cause));
         } else if (at->now >= at->deadline) {
             /* The deadline ends this command, nothing more: it is no
              * +CGACT=0, and the establishment runs to its own end. */
@@ -1924,8 +1958,12 @@ static void complete_deferred(struct at_engine *at)
             r = cme(at, 148);
         break;
     case D_CGATT_ON:
+        if (v.attach_wanted)
+            at->cgatt_wish_seen = true;
         if (v.attached && v.attach_wanted && !v.dereg_pending)
             r = R_OK;
+        else if (at->cgatt_wish_seen && !v.attach_wanted)
+            r = cme(at, 148);       /* another host withdrew it: last writer wins */
         else if (!v.radio_on)
             r = cme(at, 30);
         else if (v.reg == AT_REG_DENIED && v.reject_cause)
@@ -1934,8 +1972,12 @@ static void complete_deferred(struct at_engine *at)
             r = cme(at, 31);        /* ends the command; the wish stays */
         break;
     case D_CGATT_OFF:
+        if (!v.attach_wanted)
+            at->cgatt_wish_seen = true;
         if (!v.attached)
             r = R_OK;
+        else if (at->cgatt_wish_seen && v.attach_wanted)
+            r = cme(at, 148);       /* another host attached again */
         else if (at->now >= at->deadline)
             r = cme(at, 31);        /* ends the command; T3521 runs on */
         break;
