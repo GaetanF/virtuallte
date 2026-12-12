@@ -306,9 +306,9 @@ int ue_qos_parse_flows(const uint8_t *ie, size_t len, struct ue_qos_flow_op *ops
  *
  * Items b) 7 and 8 need to know whether a QoS flow is a GBR flow (TS 23.501
  * v20 table 5.7.4-1, which this module carries): see ue_qos_5qi_class.
- * No QFI is ever read as a 5QI except through that function, where the text
- * says "by using the QoS rule's QFI as the 5QI" (b) 7) and for a flow
- * description with no 5QI (b) 8).
+ * No QFI is ever read as a 5QI except through ue_qos_flow_5qi and
+ * ue_qos_qfi_as_5qi, where the text says "by using the QoS rule's QFI as the
+ * 5QI" (b) 7) and for a flow description with no 5QI (b) 8).
  */
 enum ue_qos_outcome {
     UE_QOS_OK = 0,
@@ -316,6 +316,51 @@ enum ue_qos_outcome {
     UE_QOS_RELEASE_REQ,
     UE_QOS_MODIFY_REQ,
 };
+
+/*
+ * Whether a 5QI is that of a GBR QoS flow, by TS 23.501 v20 (k30) table
+ * 5.7.4-1: GBR is the GBR and the Delay-critical GBR resource types, NON_GBR
+ * the Non-GBR one, and UNKNOWN every 5QI the table does not list. UNKNOWN is
+ * never taken for a GBR flow, so items b) 7 and 8 diagnose nothing on it: the
+ * text names GBR flows "as described in table 5.7.4-1" and says nothing of
+ * a value the table does not hold.
+ */
+enum ue_qos_5qi_class {
+    UE_QOS_5QI_UNKNOWN = 0,
+    UE_QOS_5QI_GBR,
+    UE_QOS_5QI_NON_GBR,
+};
+enum ue_qos_5qi_class ue_qos_5qi_class(uint8_t five_qi);
+
+/*
+ * Where the 5QI a check is made on comes from. The 5QI and the QFI are two
+ * fields of a flow description and stay two. The description's own 5QI
+ * (parameter 01H) is used when it carries one; the QFI is used as the 5QI only
+ * where the text says so: "if the QoS flow description does not include a
+ * 5QI, the UE determines this by using the QFI as the 5QI" (TS 24.501
+ * §6.3.2.4 b) 8, §6.4.1.3 b) 5, §6.1.4.1) and "by using the QoS rule's QFI as
+ * the 5QI" for a rule whose flow has no description (§6.3.2.4 b) 7,
+ * §6.4.1.3 b) 4). Nothing else derives one from the other: in particular the
+ * uplink classifier never reads a 5QI.
+ */
+enum ue_qos_5qi_origin {
+    UE_QOS_5QI_ORIGIN_NONE = 0,  /* no 5QI was used */
+    UE_QOS_5QI_EXPLICIT,         /* the flow description carries it */
+    UE_QOS_5QI_FROM_QFI,         /* taken from the QFI, as the text prescribes */
+};
+
+struct ue_qos_5qi_use {
+    uint8_t value;
+    enum ue_qos_5qi_origin origin;
+    enum ue_qos_5qi_class cls;
+};
+
+/* The 5QI a stored flow description is judged by. */
+struct ue_qos_5qi_use ue_qos_flow_5qi(const struct ue_qos_flow *f);
+/* The QFI of a rule whose flow has no description, used as its 5QI. */
+struct ue_qos_5qi_use ue_qos_qfi_as_5qi(uint8_t qfi);
+/* "explicit" / "from-qfi" / "none", for logs. */
+const char *ue_qos_5qi_origin_name(enum ue_qos_5qi_origin origin);
 
 /* §6.3.2.4 items for ue_qos_result.item beside UE_QOS_ERR_B / _D / _CAPACITY */
 #define UE_QOS_ERR_A(x)      ((uint8_t)(0x40 + (x)))
@@ -332,6 +377,8 @@ struct ue_qos_result {
     uint8_t n_repair_qfi;
     uint8_t repair_pf_qri[16];   /* rules whose packet filters it must all delete */
     uint8_t n_repair_pf_qri;
+    struct ue_qos_5qi_use gbr_use; /* the 5QI the first b) 7 or 8 diagnosis was
+                                    * made on (ORIGIN_NONE when there is none) */
 };
 
 /*
@@ -361,20 +408,6 @@ void ue_qos_apply(const struct ue_qos_model *cur, struct ue_qos_model *work,
 void ue_qos_result_from_syntax(const struct ue_qos_syntax_err *err,
                                struct ue_qos_result *res);
 
-/*
- * Whether a 5QI is that of a GBR QoS flow, by TS 23.501 v20 (k30) table
- * 5.7.4-1: GBR is the GBR and the Delay-critical GBR resource types, NON_GBR
- * the Non-GBR one, and UNKNOWN every 5QI the table does not list. UNKNOWN is
- * never taken for a GBR flow, so items b) 7 and 8 diagnose nothing on it: the
- * text names GBR flows "as described in table 5.7.4-1" and says nothing of
- * a value the table does not hold.
- */
-enum ue_qos_5qi_class {
-    UE_QOS_5QI_UNKNOWN = 0,
-    UE_QOS_5QI_GBR,
-    UE_QOS_5QI_NON_GBR,
-};
-enum ue_qos_5qi_class ue_qos_5qi_class(uint8_t five_qi);
 
 #ifdef VLTE_TEST_HOOKS
 /* Test hook: back ue_qos_5qi_class with a table of 256 enum ue_qos_5qi_class

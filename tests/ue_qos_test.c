@@ -3393,6 +3393,127 @@ static void test_repair_merge(void)
            a.item == UE_QOS_ERR_B(1) && a.n_repair_qri == 1);
 }
 
+
+/* ---- the origin of the 5QI a check is made on --------------------------- */
+
+static void test_5qi_origin_of_a_stored_flow(void)
+{
+    struct ue_qos_5qi_use u;
+    const struct ue_qos_flow *f;
+
+    ue_qos_test_set_5qi_table(NULL);
+    /* explicit: the description carries the 5QI parameter (01H) */
+    memset(&cur_m, 0, sizeof(cur_m));
+    fop_create(&fq[0], 4, 9);
+    apply(NULL, 0, fq, 1);
+    expect(UE_QOS_OK, 0, 0);
+    f = &work_m.flows[find_flow_qfi(&work_m, 4)];
+    u = ue_qos_flow_5qi(f);
+    assert(u.origin == UE_QOS_5QI_EXPLICIT && u.value == 9);
+    assert(u.cls == UE_QOS_5QI_NON_GBR);
+    /* an explicit 5QI that equals the QFI is still explicit */
+    fop_create(&fq[0], 5, 5);
+    apply(NULL, 0, fq, 1);
+    u = ue_qos_flow_5qi(&work_m.flows[find_flow_qfi(&work_m, 5)]);
+    assert(u.origin == UE_QOS_5QI_EXPLICIT && u.value == 5);
+    /* none given: the QFI is used as the 5QI (24501.txt:10905), and the two
+     * fields stay two: the QFI is not copied into the 5QI field */
+    memset(&fq[0], 0, sizeof(fq[0]));
+    fq[0].op = QF_CREATE;
+    fq[0].e_bit = true;
+    fq[0].qfi = fq[0].params.qfi = 4;
+    fop_rates(&fq[0], UE_QOS_FP_GFBR_UL | UE_QOS_FP_GFBR_DL |
+                      UE_QOS_FP_MFBR_UL | UE_QOS_FP_MFBR_DL);
+    apply(NULL, 0, fq, 1);
+    expect(UE_QOS_OK, 0, 0);
+    f = &work_m.flows[find_flow_qfi(&work_m, 4)];
+    assert(f->qfi == 4 && f->five_qi == 0 && !(f->present & UE_QOS_FP_5QI));
+    u = ue_qos_flow_5qi(f);
+    assert(u.origin == UE_QOS_5QI_FROM_QFI && u.value == 4);
+    assert(u.cls == UE_QOS_5QI_GBR);
+    /* a modification that gives the 5QI makes it explicit, and one that
+     * replaces the description without it takes it back */
+    cur_m = work_m;
+    memset(&fq[0], 0, sizeof(fq[0]));
+    fq[0].op = QF_MODIFY;
+    fq[0].qfi = fq[0].params.qfi = 4;
+    fq[0].params.five_qi = 8;
+    fq[0].present = UE_QOS_FP_5QI;
+    apply(NULL, 0, fq, 1);
+    expect(UE_QOS_OK, 0, 0);
+    u = ue_qos_flow_5qi(&work_m.flows[find_flow_qfi(&work_m, 4)]);
+    assert(u.origin == UE_QOS_5QI_EXPLICIT && u.value == 8);
+    assert(u.cls == UE_QOS_5QI_NON_GBR);
+    cur_m = work_m;
+    fq[0].e_bit = true;                  /* replace: no 5QI parameter */
+    fq[0].present = UE_QOS_FP_GFBR_UL | UE_QOS_FP_GFBR_DL |
+                    UE_QOS_FP_MFBR_UL | UE_QOS_FP_MFBR_DL;
+    fop_rates(&fq[0], fq[0].present);
+    apply(NULL, 0, fq, 1);
+    expect(UE_QOS_OK, 0, 0);
+    u = ue_qos_flow_5qi(&work_m.flows[find_flow_qfi(&work_m, 4)]);
+    assert(u.origin == UE_QOS_5QI_FROM_QFI && u.value == 4);
+    /* a rule whose flow has no description: the rule's QFI */
+    u = ue_qos_qfi_as_5qi(3);
+    assert(u.origin == UE_QOS_5QI_FROM_QFI && u.value == 3 &&
+           u.cls == UE_QOS_5QI_GBR);
+    assert(strcmp(ue_qos_5qi_origin_name(UE_QOS_5QI_EXPLICIT), "explicit") == 0);
+    assert(strcmp(ue_qos_5qi_origin_name(UE_QOS_5QI_FROM_QFI), "from-qfi") == 0);
+}
+
+static void test_5qi_origin_of_a_diagnosis(void)
+{
+    const uint32_t some = UE_QOS_FP_GFBR_UL;
+
+    ue_qos_test_set_5qi_table(NULL);
+    /* b) 8 on an explicit 5QI (GBR 1, on QFI 9) */
+    flow_judged(9, 1, some);
+    expect(UE_QOS_MODIFY_REQ, 84, UE_QOS_ERR_B(8));
+    assert(res.gbr_use.origin == UE_QOS_5QI_EXPLICIT && res.gbr_use.value == 1);
+    /* b) 8 on the QFI used as the 5QI (QFI 3) */
+    flow_judged(3, -1, some);
+    expect(UE_QOS_MODIFY_REQ, 84, UE_QOS_ERR_B(8));
+    assert(res.gbr_use.origin == UE_QOS_5QI_FROM_QFI && res.gbr_use.value == 3);
+    /* b) 7 A) on a rule's QFI (QFI 4 has no description) */
+    base_model();
+    rop_create(&q[0], 3, false, 30, 4, 1, 1);
+    rop_mod(&q[1], QR_MOD_NO_PF, 2, false);
+    q[1].has_prec = true;
+    q[1].prec = 21;
+    apply(q, 2, NULL, 0);
+    expect(UE_QOS_MODIFY_REQ, 84, UE_QOS_ERR_B(7));
+    assert(res.gbr_use.origin == UE_QOS_5QI_FROM_QFI && res.gbr_use.value == 4);
+    /* nothing diagnosed: no 5QI recorded */
+    flow_judged(9, 1, UE_QOS_FP_GFBR_UL | UE_QOS_FP_GFBR_DL |
+                      UE_QOS_FP_MFBR_UL | UE_QOS_FP_MFBR_DL);
+    expect(UE_QOS_OK, 0, 0);
+    assert(res.gbr_use.origin == UE_QOS_5QI_ORIGIN_NONE);
+}
+
+/* The uplink classifier (§6.2.5.1.3) decides on packet filters and
+ * precedence: two models that differ in the 5QI of their flow descriptions,
+ * and in whether those carry one, classify every packet alike. */
+static void test_ul_classifier_reads_no_5qi(void)
+{
+    static struct ue_qos_model a, b;
+    const uint8_t *pkts[] = { p4_udp, p4_opt, p4_frag, p4_icmp, p6_udp };
+    const size_t lens[] = { sizeof(p4_udp), sizeof(p4_opt), sizeof(p4_frag),
+                            sizeof(p4_icmp), sizeof(p6_udp) };
+
+    base_model();
+    a = cur_m;
+    b = cur_m;
+    assert(a.n_flows == 2);
+    b.flows[0].five_qi = 1;                      /* GBR instead of 9 */
+    b.flows[1].five_qi = 82;                     /* Delay-critical GBR, was 8 */
+    for (unsigned i = 0; i < ARRAY_LEN(pkts); i++)
+        assert(xcl(&a, pkts[i], lens[i]) == xcl(&b, pkts[i], lens[i]));
+    b.flows[0].present &= ~UE_QOS_FP_5QI;        /* none: the QFI would be it */
+    b.flows[0].five_qi = 0;
+    for (unsigned i = 0; i < ARRAY_LEN(pkts); i++)
+        assert(xcl(&a, pkts[i], lens[i]) == xcl(&b, pkts[i], lens[i]));
+}
+
 /* The tests that are not about the 5QI use rules on QFI 1 to 4 and flows that
  * carry no description, which the table of TS 23.501 makes faulty (b) 7).
  * Each test starts on a table where no 5QI is classified; the ones about the
@@ -3481,6 +3602,9 @@ int main(int argc, char **argv)
     RUN(test_qfi_is_the_5qi_only_when_none_is_given);
     RUN(test_rule_qfi_as_5qi_for_a_flow_without_description);
     RUN(test_unlisted_5qi_is_not_diagnosed);
+    RUN(test_5qi_origin_of_a_stored_flow);
+    RUN(test_5qi_origin_of_a_diagnosis);
+    RUN(test_ul_classifier_reads_no_5qi);
     RUN(test_63224_c);
     RUN(test_63224_d1_in_message);
     RUN(test_63224_d1_outside_message);

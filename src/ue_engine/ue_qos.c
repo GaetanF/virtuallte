@@ -601,6 +601,42 @@ enum ue_qos_5qi_class ue_qos_5qi_class(uint8_t five_qi)
     return (enum ue_qos_5qi_class)k_5qi_class[five_qi];
 }
 
+struct ue_qos_5qi_use ue_qos_flow_5qi(const struct ue_qos_flow *f)
+{
+    struct ue_qos_5qi_use u;
+
+    /* the flow's own 5QI wins; the QFI stands for it only when it has none */
+    if (f->present & UE_QOS_FP_5QI) {
+        u.value = f->five_qi;
+        u.origin = UE_QOS_5QI_EXPLICIT;
+    } else {
+        u.value = f->qfi;
+        u.origin = UE_QOS_5QI_FROM_QFI;
+    }
+    u.cls = ue_qos_5qi_class(u.value);
+    return u;
+}
+
+struct ue_qos_5qi_use ue_qos_qfi_as_5qi(uint8_t qfi)
+{
+    struct ue_qos_5qi_use u = { qfi, UE_QOS_5QI_FROM_QFI,
+                                ue_qos_5qi_class(qfi) };
+
+    return u;
+}
+
+const char *ue_qos_5qi_origin_name(enum ue_qos_5qi_origin origin)
+{
+    switch (origin) {
+    case UE_QOS_5QI_EXPLICIT:
+        return "explicit";
+    case UE_QOS_5QI_FROM_QFI:
+        return "from-qfi";
+    default:
+        return "none";
+    }
+}
+
 #ifdef VLTE_TEST_HOOKS
 void ue_qos_test_set_5qi_table(const uint8_t *table256)
 {
@@ -1203,9 +1239,16 @@ static int apply_flow_op(struct ue_qos_model *m, const struct ue_qos_flow_op *o,
 }
 
 /* Is there a GBR flow for this QFI used as its 5QI, with no description? */
-static bool gbr_without_description(const struct ue_qos_model *m, uint8_t qfi)
+static bool gbr_without_description(const struct ue_qos_model *m, uint8_t qfi,
+                                    struct ue_qos_5qi_use *use)
 {
-    return ue_qos_5qi_class(qfi) == UE_QOS_5QI_GBR && find_flow(m, qfi) < 0;
+    struct ue_qos_5qi_use u = ue_qos_qfi_as_5qi(qfi);
+
+    if (u.cls != UE_QOS_5QI_GBR || find_flow(m, qfi) >= 0)
+        return false;
+    if (use->origin == UE_QOS_5QI_ORIGIN_NONE)
+        *use = u;
+    return true;
 }
 
 static bool in_list(const uint8_t *l, unsigned n, uint8_t v)
@@ -1225,9 +1268,11 @@ static bool in_list(const uint8_t *l, unsigned n, uint8_t v)
  * terminal outcome set and, for the release the text has follow a
  * completion, +1.
  */
-static int end_checks(struct ue_qos_model *m, const struct ue_qos_rule_op *rops,
-                      size_t nr, const struct ue_qos_flow_op *fops, size_t nf,
-                      struct ue_qos_result *res)
+static int end_checks_judge(struct ue_qos_model *m,
+                            const struct ue_qos_rule_op *rops, size_t nr,
+                            const struct ue_qos_flow_op *fops, size_t nf,
+                            struct ue_qos_result *res,
+                            struct ue_qos_5qi_use *use)
 {
     uint8_t f7[UE_QOS_MAX_RULES], f8[UE_QOS_MAX_FLOWS];
     unsigned n7 = 0, n8 = 0, valid_rules = 0, valid_flows = 0;
@@ -1240,13 +1285,14 @@ static int end_checks(struct ue_qos_model *m, const struct ue_qos_rule_op *rops,
         if (rops[i].op == QR_DELETE)
             continue;
         idx = find_rule(m, rops[i].qri);
-        if (idx >= 0 && gbr_without_description(m, m->rules[idx].qfi) &&
+        if (idx >= 0 && gbr_without_description(m, m->rules[idx].qfi, use) &&
             !in_list(f7, n7, m->rules[idx].qri))
             f7[n7++] = m->rules[idx].qri;
     }
     /* b) 7 B): the description of a flow a rule still uses is deleted */
     for (size_t i = 0; i < nf; i++) {
-        if (fops[i].op != QF_DELETE || !gbr_without_description(m, fops[i].qfi))
+        if (fops[i].op != QF_DELETE ||
+            !gbr_without_description(m, fops[i].qfi, use))
             continue;
         for (unsigned j = 0; j < m->n_rules; j++)
             if (m->rules[j].qfi == fops[i].qfi &&
@@ -1258,7 +1304,7 @@ static int end_checks(struct ue_qos_model *m, const struct ue_qos_rule_op *rops,
     for (size_t i = 0; i < nf; i++) {
         int idx;
         const struct ue_qos_flow *f;
-        uint8_t q5;
+        struct ue_qos_5qi_use u;
 
         if (fops[i].op == QF_DELETE)
             continue;
@@ -1267,16 +1313,19 @@ static int end_checks(struct ue_qos_model *m, const struct ue_qos_rule_op *rops,
             continue;
         f = &m->flows[idx];
         /* No 5QI parameter: the QFI value is used as the 5QI, as the text
-         * prescribes by default (24501.txt:10904, 10976, 11265: "If the QoS flow
+         * prescribes (24501.txt:10905, 10977, 12134, 12888: "If the QoS flow
          * description does not include a 5QI, the UE determines this by
          * using the QFI as the 5QI"). It is the norm's default for an
          * absent parameter, not an equation of the two fields, which stay
-         * separate in the model. */
-        q5 = (f->present & UE_QOS_FP_5QI) ? f->five_qi : f->qfi;
-        if (ue_qos_5qi_class(q5) == UE_QOS_5QI_GBR &&
+         * separate in the model; an explicit 5QI always wins. */
+        u = ue_qos_flow_5qi(f);
+        if (u.cls == UE_QOS_5QI_GBR &&
             (f->present & FP_GBR_MANDATORY) != FP_GBR_MANDATORY &&
-            !in_list(f8, n8, f->qfi))
+            !in_list(f8, n8, f->qfi)) {
+            if (use->origin == UE_QOS_5QI_ORIGIN_NONE)
+                *use = u;
             f8[n8++] = f->qfi;
+        }
     }
     if (!n7 && !n8)
         return 0;
@@ -1342,6 +1391,20 @@ static int end_checks(struct ue_qos_model *m, const struct ue_qos_rule_op *rops,
             flow_remove(m, idx);
     }
     return 0;
+}
+
+static int end_checks(struct ue_qos_model *m, const struct ue_qos_rule_op *rops,
+                      size_t nr, const struct ue_qos_flow_op *fops, size_t nf,
+                      struct ue_qos_result *res)
+{
+    struct ue_qos_5qi_use use = { 0, UE_QOS_5QI_ORIGIN_NONE,
+                                  UE_QOS_5QI_UNKNOWN };
+    int rc = end_checks_judge(m, rops, nr, fops, nf, res, &use);
+
+    /* the outcome is set by now (and cleared by whatever sets it): the 5QI
+     * of the diagnosis goes with it */
+    res->gbr_use = use;
+    return rc;
 }
 
 void ue_qos_apply(const struct ue_qos_model *cur, struct ue_qos_model *work,

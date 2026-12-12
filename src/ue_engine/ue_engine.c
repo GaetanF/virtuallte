@@ -2494,6 +2494,17 @@ no_room:
 static void engine_qos_hand_repair(struct ue_context *ctx, int k,
                                    uint64_t now_ms);
 
+/* The 5QI a GBR check was made on, and whether the flow description gave it
+ * or the QFI stood for it (TS 24.501 §6.3.2.4 b) 7 and 8). */
+static void engine_qos_log_5qi(const struct ue_qos_result *res)
+{
+    if (res->gbr_use.origin == UE_QOS_5QI_ORIGIN_NONE)
+        return;
+    LOG_DBG(SM, "QoS item 0x%02x judged on 5QI %u (%s)", (unsigned)res->item,
+            (unsigned)res->gbr_use.value,
+            ue_qos_5qi_origin_name(res->gbr_use.origin));
+}
+
 /* The committed model of `k` is the working copy; its repair, if any, is
  * kept for the UE-requested modification (the session's generation goes
  * with it). A repair still waiting when another one is found is added to
@@ -2511,6 +2522,7 @@ static void engine_qos_commit(struct ue_context *ctx, int k,
                 (unsigned)ctx->qos_gen);
     if (res->outcome != UE_QOS_MODIFY_REQ)
         return;
+    engine_qos_log_5qi(res);
     if (ctx->qos_repair[k].pending && ctx->qos_repair[k].session_gen == gen &&
         ue_qos_repair_merge(&ctx->qos_repair[k].res, res)) {
         LOG_DBG(SM, "QoS: repair added to the one waiting");
@@ -2653,6 +2665,7 @@ static void engine_qos_release(struct ue_context *ctx, struct ue_sm_ctx *sm,
     LOG_WRN(SM, "QoS error (item 0x%02x): releasing psi=%u with 5GSM cause "
             "#%u", (unsigned)res->item, (unsigned)sm->psi,
             (unsigned)res->cause);
+    engine_qos_log_5qi(res);
     ue_sm_request_release_cause(sm, res->cause);
     engine_local_backoff(ctx, sm, ENGINE_BO_QOS_ERROR, now_ms);
 }
@@ -2875,6 +2888,7 @@ static void engine_on_mod_command(struct ue_context *ctx,
         LOG_WRN(SM, "Modification Command psi=%u rejected: QoS item 0x%02x, "
                 "5GSM cause #%u; its IEs are discarded", (unsigned)ev->psi,
                 (unsigned)res.item, (unsigned)res.cause);
+        engine_qos_log_5qi(&res);
         engine_mod_answer(ctx, k, ev->psi, ev->pti, 2, res.cause);
         break;
     case UE_QOS_RELEASE_REQ:
