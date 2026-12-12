@@ -18,6 +18,8 @@ void modem_state_init_defaults(struct modem_state *st)
     st->dereg_pending = false;
     st->reg_denied = false;
     st->reg_reject_cause = 0;
+    st->reg_searching = false;
+    st->reg_last_cause = 0;
     st->serving_connected = false;
     st->connect_activated = false;
     st->connect_session_id = 0;

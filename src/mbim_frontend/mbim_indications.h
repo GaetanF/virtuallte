@@ -45,9 +45,13 @@ bool mbim_indications_emit_packet_service_detached(
     mbim_indications_enqueue_fn enqueue,
     void *user);
 
+/* Searching (2): the fields the query reads for the same state, the cause
+ * the indication was queued with as NwError. */
 bool mbim_indications_emit_register_state_searching(
     mbim_indications_enqueue_fn enqueue,
-    void *user);
+    void *user,
+    const struct modem_state *state,
+    uint32_t nw_error);
 
 bool mbim_indications_emit_register_state_deregistered(
     mbim_indications_enqueue_fn enqueue,

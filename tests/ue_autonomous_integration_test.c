@@ -2712,6 +2712,55 @@ static void test_permanent_reject_publishes_denied(void)
 }
 
 /*
+ * A host's registration request while the registration is denied queues no
+ * Searching of its own: the host reads Denied (6) until the engine really
+ * searches, and then it is told once.
+ */
+static void test_register_request_while_denied(void)
+{
+    struct loopback lb = { .seq = 1, .sub = &default_subscriber,
+                           .auth_failure_cause = -1 };
+    enum mbim_bridge_indication seq[16];
+    struct ue_engine_snapshot snap;
+    uint8_t dl[8];
+    bool down = false;
+    int n, dn;
+
+    start_registered(&lb);
+    dn = nb_deregistration_request_nw(dl, sizeof(dl), false, 7);
+    assert(dn > 0);
+    send_protected(lb.fd, &lb.ue, 2, lb.seq++, dl, (size_t)dn, &lb.keys);
+    for (int i = 0; i < 300 && !down; ++i) {
+        const struct timespec delay = { 0, 10000000 };
+
+        (void)loopback_pump(&lb, 10, NULL);
+        assert(state_bridge_get_snapshot(&snap) == 0);
+        down = snap.mm_state != UE_MM_REGISTERED_HOME;
+        if (!down)
+            nanosleep(&delay, NULL);
+    }
+    assert(down);
+    n = drain_indications(seq, 16);
+    assert(g_modem_state.reg_denied && count_ind(seq, n, MBIM_BRIDGE_IND_REGISTER_DENIED) == 1);
+
+    /* The command itself queues nothing: nothing was told but the denial. */
+    assert(state_bridge_request_register() == 0);
+    assert(!state_bridge_has_pending_indication());
+
+    /* Whatever the engine does with it, the host is told what it reads:
+     * Searching once if the denial lifted into a search, never twice. */
+    (void)loopback_pump(&lb, 300, NULL);
+    n = drain_indications(seq, 16);
+    assert(count_ind(seq, n, MBIM_BRIDGE_IND_REGISTER_SEARCHING) <= 1);
+    assert(count_ind(seq, n, MBIM_BRIDGE_IND_REGISTER_DENIED) == 0);
+    if (g_modem_state.reg_denied)
+        assert(count_ind(seq, n, MBIM_BRIDGE_IND_REGISTER_SEARCHING) == 0);
+    printf("  registration request while denied: no Searching of its own ok\n");
+    state_bridge_shutdown_default();
+    close(lb.fd);
+}
+
+/*
  * The cell goes away while registered (5GMM-REGISTERED.NO-CELL-AVAILABLE):
  * the registration is kept, so the packet service stays attached.
  */
@@ -2732,7 +2781,10 @@ static void test_no_cell_keeps_attached(void)
     assert(g_modem_state.packet_attached);
     assert(count_ind(seq, n, MBIM_BRIDGE_IND_PACKET_DETACHED) == 0);
     assert(count_ind(seq, n, MBIM_BRIDGE_IND_PACKET_ATTACHED) == 0);
-    printf("  no cell while registered: packet service stays attached ok\n");
+    /* The registration is kept, the UE searches: Searching, not Deregistered. */
+    assert(count_ind(seq, n, MBIM_BRIDGE_IND_REGISTER_SEARCHING) == 1);
+    assert(count_ind(seq, n, MBIM_BRIDGE_IND_REGISTER_DEREGISTERED) == 0);
+    printf("  no cell while registered: Searching, packet service stays attached ok\n");
     state_bridge_shutdown_default();
     close(lb.fd);
 }
@@ -2832,6 +2884,7 @@ static void test_packet_service_set_and_cgatt_agree(void)
 
 #define I_REG   MBIM_BRIDGE_IND_REGISTERED
 #define I_DEREG MBIM_BRIDGE_IND_REGISTER_DEREGISTERED
+#define I_SRCH  MBIM_BRIDGE_IND_REGISTER_SEARCHING
 #define I_DENY  MBIM_BRIDGE_IND_REGISTER_DENIED
 #define I_ATT   MBIM_BRIDGE_IND_PACKET_ATTACHED
 #define I_DET   MBIM_BRIDGE_IND_PACKET_DETACHED
@@ -3204,12 +3257,12 @@ static void test_indication_order_on_core_forgot(void)
     lb.unknown_guti = LB_UNKNOWN_GUTI_REJECT9;
     assert(state_bridge_get_snapshot(&before) == 0);
 
-    /* 1. The loss: registered, session kept, no cell. Nothing is queued
-     * for the packet service or the session. */
+    /* 1. The loss: registered, session kept, no cell: the UE is searching,
+     * so the host reads Searching (host table); nothing is queued for the
+     * packet service or the session. */
     lose_the_gnb(&lb, 0, &snap);
     n = drain_indications(seq, 16);
-    assert(count_ind(seq, n, I_DET) == 0 && count_ind(seq, n, I_DEACT) == 0);
-    assert(count_ind(seq, n, I_ACT) == 0 && count_ind(seq, n, I_ATT) == 0);
+    EXPECT_IND(seq, n, MBIM_BRIDGE_IND_REGISTER_SEARCHING);
     assert(g_modem_state.packet_attached && g_modem_state.connect_activated);
 
     /* 2. The core forgot the UE: Reject #9, the sessions are released
@@ -3225,7 +3278,9 @@ static void test_indication_order_on_core_forgot(void)
            snap.host_session_gen == before.host_session_gen + 1 &&
            snap.host_release_reason == UE_DROP_MM_CAUSE);
     n = drain_indications(seq, 16);
-    EXPECT_IND(seq, n, I_DEREG, I_DET, I_DEACT);
+    /* Still searching, now de-registered: the registration state the host
+     * reads does not change, the packet service and the session do. */
+    EXPECT_IND(seq, n, I_DET, I_DEACT);
     assert(!g_modem_state.packet_attached && !g_modem_state.connect_activated);
     n = drain_indications(seq, 16);
     assert(n == 0);
@@ -3248,8 +3303,8 @@ static void test_indication_order_on_core_forgot(void)
     EXPECT_IND(all, total, I_REG, I_ATT, I_ACT);
     n = drain_indications(seq, 16);
     assert(n == 0);
-    printf("  gNB lost, core forgot: loss silent; Deregistered, Detached, "
-           "Deactivated; then Registered, Attached, Activated ok\n");
+    printf("  gNB lost, core forgot: Searching; Detached, Deactivated; then "
+           "Registered, Attached, Activated ok\n");
     state_bridge_shutdown_default();
     close(lb.fd);
 }
@@ -3356,6 +3411,7 @@ int main(void)
     test_deregistration_sends_detached();
     test_no_cell_keeps_attached();
     test_permanent_reject_publishes_denied();
+    test_register_request_while_denied();
     test_unprotected_reject_is_not_a_denial();
     test_release_command_queues_connect_deactivated();
     test_release_then_refusal_between_polls();

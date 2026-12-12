@@ -195,20 +195,31 @@ bool mbim_indications_emit_packet_service_detached(mbim_indications_enqueue_fn e
 }
 
 bool mbim_indications_emit_register_state_searching(mbim_indications_enqueue_fn enqueue,
-                                                      void *user)
+                                                      void *user,
+                                                      const struct modem_state *state,
+                                                      uint32_t nw_error)
 {
-    uint8_t payload[48];
-    memset(payload, 0, sizeof(payload));
-    put_le32(&payload[0], 0);
-    put_le32(&payload[4], 2);
-    put_le32(&payload[8], 1);
-    put_le32(&payload[12], 0);
-    put_le32(&payload[16], 1);
-    put_le32(&payload[44], 2);
+    /* The fields of the query for the same state (provider and data class
+     * of a registration that is kept), forced to Searching with the cause
+     * the indication was queued with. */
+    struct mbim_register_state_fields f;
+    uint8_t payload[MBIM_REGISTER_STATE_MAX_LEN];
+    uint32_t payload_len;
 
-    if (!queue_indication_uuid_cid(enqueue, user, UUID_BASIC_CONNECT, MBIM_CID_REGISTER_STATE, payload, sizeof(payload)))
+    if (state) {
+        mbim_wire_register_state_fields(state, &f);
+    } else {
+        memset(&f, 0, sizeof(f));
+        f.registrationflag = 2;
+    }
+    f.registerstate = 2;
+    f.nwerror = nw_error;
+    if (!mbim_wire_build_register_state(payload, sizeof(payload), &f, &payload_len))
         return false;
-    LOG_DBG(MBIM, "emitted MBIM_REGISTER_STATE searching indication");
+    if (!queue_indication_uuid_cid(enqueue, user, UUID_BASIC_CONNECT, MBIM_CID_REGISTER_STATE, payload, payload_len))
+        return false;
+    LOG_DBG(MBIM, "emitted MBIM_REGISTER_STATE searching indication nw_error=%u",
+            nw_error);
     LOG_DBG(MBIM, "emit indication type=%d", MBIM_CID_REGISTER_STATE);
     return true;
 }
@@ -238,6 +249,7 @@ bool mbim_indications_emit_register_state_denied(mbim_indications_enqueue_fn enq
     struct mbim_register_state_fields f = {
         .registerstate = 6,
         .nwerror = nw_error,
+        .registrationflag = 2,
     };
     uint8_t payload[MBIM_REGISTER_STATE_MAX_LEN];
     uint32_t payload_len;

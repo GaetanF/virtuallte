@@ -402,6 +402,22 @@ int main(void)
     assert(rd32(resp + 48 + 20) == 0 && rd32(resp + 48 + 24) == 0);
     st.reg_denied = false;
     st.reg_reject_cause = 0;
+    /* Searching (2) with the last cause as NwError, the same flag. */
+    st.reg_searching = true;
+    st.reg_last_cause = 22;
+    assert(run(&st, MBIM_CID_REGISTER_STATE, 0, NULL, 0) == MBIM_STATUS_SUCCESS);
+    assert(rlen == 48 + 48);
+    assert(rd32(resp + 48) == 22 && rd32(resp + 48 + 4) == 2);
+    assert(rd32(resp + 48 + 44) == 2);
+    /* Denied wins over a search that is only the denial lifting. */
+    st.reg_denied = true;
+    st.reg_reject_cause = 7;
+    assert(run(&st, MBIM_CID_REGISTER_STATE, 0, NULL, 0) == MBIM_STATUS_SUCCESS);
+    assert(rd32(resp + 48) == 7 && rd32(resp + 48 + 4) == 6);
+    st.reg_denied = false;
+    st.reg_reject_cause = 0;
+    st.reg_searching = false;
+    st.reg_last_cause = 0;
     /* Registered: the same fixed part, plus the registered PLMN and its
      * operator as ProviderId/ProviderName, as in the indication. */
     st.registered = true;
@@ -413,7 +429,7 @@ int main(void)
     assert(rd32(resp + 48 + 8) == 1 && rd32(resp + 48 + 12) == 0x20);
     assert(rd32(resp + 48 + 16) == 1);
     assert(rd32(resp + 48 + 36) == 0 && rd32(resp + 48 + 40) == 0); /* roaming text */
-    assert(rd32(resp + 48 + 44) == 0);                               /* registrationflag */
+    assert(rd32(resp + 48 + 44) == 2);                               /* registrationflag, as the indication's */
     ib_str(20, s, sizeof(s));
     assert(strcmp(s, "20892") == 0);
     ib_str(28, s, sizeof(s));

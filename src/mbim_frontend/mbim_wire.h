@@ -524,6 +524,20 @@ struct mbim_register_state_fields {
     const char *provider_name;       /* its operator name */
 };
 
+struct modem_state;
+
+/*
+ * The values of the MBIM_REGISTRATION_STATE_INFO the host reads of the
+ * registration the modem state describes: the query and every indication
+ * build their buffer from them, so the two agree. Home (3) or Roaming (4)
+ * when registered, Searching (2) when the UE is searching (registered or
+ * not), Denied (6) when the registration is denied for good, Deregistered
+ * (1) otherwise; NwError the 5GMM cause of the denial (Denied) or of the
+ * last reject (Searching); the provider when registered; the flag 2 always.
+ */
+void mbim_wire_register_state_fields(const struct modem_state *st,
+                                     struct mbim_register_state_fields *f);
+
 /* Largest MBIM_REGISTRATION_STATE_INFO the builder produces: the 48-byte
  * fixed part, the 12-byte ProviderId slot and a ProviderName of at most 20
  * UTF-16 code units, 40 bytes (Windows WWAN abbreviates network names longer

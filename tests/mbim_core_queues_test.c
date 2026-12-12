@@ -118,6 +118,241 @@ static void test_denied_before_detached(void)
     printf("  Denied comes before the packet service Detached ok\n");
 }
 
+
+/* ---- REGISTER_STATE per the host table ---- */
+
+/* A snapshot in the given 5GMM state, as the engine publishes it. */
+static struct ue_engine_snapshot synth_mm(enum ue_mm_state st,
+                                          enum ue_mm_substate sub)
+{
+    struct ue_engine_snapshot s;
+
+    memset(&s, 0, sizeof(s));
+    s.mm_state = st;
+    s.mm_substate = sub;
+    s.host_attach_wanted = true;
+    s.radio_on = true;
+    return s;
+}
+
+/* The REGISTER_STATE query or set answer: its InformationBuffer. */
+static uint32_t register_state_cmd(uint32_t type, uint8_t *info)
+{
+    uint8_t cmd[48] = {0}, resp[512];
+    uint32_t resp_len = 0;
+    struct mbim_handler_actions a = {0};
+
+    put_le32(cmd, MBIM_COMMAND_MSG);
+    put_le32(cmd + 4, 48);
+    put_le32(cmd + 8, 7);
+    put_le32(cmd + 12, 1);
+    memcpy(cmd + 20, UUID_BASIC_CONNECT, 16);
+    put_le32(cmd + 36, MBIM_CID_REGISTER_STATE);
+    put_le32(cmd + 40, type);
+    assert(mbim_handlers_handle_command(cmd, 48, &g_modem_state, &a, resp,
+                                        &resp_len, NULL, NULL));
+    assert(get_le32(resp + 40) == MBIM_STATUS_SUCCESS);
+    memcpy(info, resp + 48, resp_len - 48);
+    return resp_len - 48;
+}
+
+static uint32_t packet_service_query_state(void)
+{
+    uint8_t cmd[48] = {0}, resp[512];
+    uint32_t resp_len = 0;
+    struct mbim_handler_actions a = {0};
+
+    put_le32(cmd, MBIM_COMMAND_MSG);
+    put_le32(cmd + 4, 48);
+    put_le32(cmd + 8, 8);
+    put_le32(cmd + 12, 1);
+    memcpy(cmd + 20, UUID_BASIC_CONNECT, 16);
+    put_le32(cmd + 36, MBIM_CID_PACKET_SERVICE);
+    assert(mbim_handlers_handle_command(cmd, 48, &g_modem_state, &a, resp,
+                                        &resp_len, NULL, NULL));
+    return get_le32(resp + 48 + 4);
+}
+
+/*
+ * One row of the host table: the engine state moves from another class to
+ * this one; the REGISTER_STATE indication and the query then say the same
+ * (same bytes: state, NwError, flag), and the packet service says Attached
+ * when registered, Detached when not.
+ */
+static void check_register_row(const char *row, struct ue_engine_snapshot s,
+                               uint32_t want_state, uint32_t want_nwerror)
+{
+    struct ue_engine_snapshot base =
+        want_state == 1 ? synth_mm(UE_MM_REGISTERED_HOME, UE_MM_SUB_NORMAL_SERVICE)
+                        : synth_mm(UE_MM_DEREGISTERED, UE_MM_SUB_NORMAL_SERVICE);
+    uint8_t out[4096], ind[128], qry[128];
+    uint32_t ind_len = 0, qry_len, state_ind = 0;
+    bool packet_ind = false;
+
+    drain_responses();
+    g_core_ctx.pending_lte_attach_status_ind = false;
+    state_bridge_test_reset_indications(&base);
+    state_bridge_test_queue_indications(&s);
+    state_bridge_test_publish_registration(&s);
+    drain_pending_indications(-1);
+    while (mbim_resp_dequeue(out) > 0) {
+        assert(get_le32(out) == MBIM_INDICATE_STATUS_MSG);
+        if (get_le32(out + 36) == MBIM_CID_REGISTER_STATE) {
+            ind_len = get_le32(out + 40);
+            assert(ind_len <= sizeof(ind));
+            memcpy(ind, out + 44, ind_len);
+            state_ind = get_le32(ind + 4);
+        } else if (get_le32(out + 36) == MBIM_CID_PACKET_SERVICE) {
+            packet_ind = true;
+        }
+    }
+    g_core_ctx.pending_lte_attach_status_ind = false;
+    (void)packet_ind;
+    if (ind_len == 0) {
+        fprintf(stderr, "row %s: no REGISTER_STATE indication\n", row);
+        abort();
+    }
+    qry_len = register_state_cmd(0, qry);
+    if (state_ind != want_state || get_le32(ind) != want_nwerror ||
+        get_le32(qry + 4) != want_state || get_le32(qry) != want_nwerror ||
+        qry_len != ind_len || memcmp(qry, ind, ind_len) ||
+        get_le32(qry + 44) != 2 || get_le32(ind + 44) != 2) {
+        fprintf(stderr,
+                "row %s: indication state %u nwerror %u flag %u, query state "
+                "%u nwerror %u flag %u (len %u/%u), want %u/%u flag 2\n", row,
+                state_ind, get_le32(ind), get_le32(ind + 44), get_le32(qry + 4),
+                get_le32(qry), get_le32(qry + 44), ind_len, qry_len,
+                want_state, want_nwerror);
+        abort();
+    }
+    assert(packet_service_query_state() ==
+           (s.mm_state == UE_MM_REGISTERED_HOME
+                ? (uint32_t)MBIM_PACKET_SERVICE_STATE_ATTACHED
+                : (uint32_t)MBIM_PACKET_SERVICE_STATE_DETACHED));
+    printf("  register state row %s: %u, query and indication agree ok\n",
+           row, want_state);
+}
+
+static void test_register_state_normal_service(void)
+{
+    struct ue_engine_snapshot s =
+        synth_mm(UE_MM_REGISTERED_HOME, UE_MM_SUB_NORMAL_SERVICE);
+
+    check_register_row("normal-service", s, 3, 0);
+    s.roaming = true;
+    check_register_row("normal-service-roaming", s, 4, 0);
+}
+
+static void test_register_state_no_cell_available(void)
+{
+    struct ue_engine_snapshot s =
+        synth_mm(UE_MM_REGISTERED_HOME, UE_MM_SUB_NO_CELL_AVAILABLE);
+
+    check_register_row("registered-no-cell", s, 2, 0);
+}
+
+static void test_register_state_plmn_search(void)
+{
+    struct ue_engine_snapshot s =
+        synth_mm(UE_MM_REGISTERED_HOME, UE_MM_SUB_PLMN_SEARCH);
+
+    check_register_row("registered-plmn-search", s, 2, 0);
+}
+
+static void test_register_state_attempting_registration_update(void)
+{
+    struct ue_engine_snapshot s = synth_mm(
+        UE_MM_REGISTERED_HOME, UE_MM_SUB_ATTEMPTING_REGISTRATION_UPDATE);
+
+    check_register_row("attempting-registration-update", s, 2, 0);
+}
+
+/* De-registered and the UE is searching: the last cause is the NwError. */
+static void test_register_state_deregistered_searching(void)
+{
+    struct ue_engine_snapshot s =
+        synth_mm(UE_MM_DEREGISTERED, UE_MM_SUB_ATTEMPTING_REGISTRATION);
+
+    check_register_row("deregistered-attempting", s, 2, 0);
+    s.mm_last_cause = UE_MM_CAUSE_REGISTRATION_REJECTED;
+    s.mm_last_reject_class = UE_REJECT_TEMPORARY;
+    s.mm_last_reject_cause_code = 22;
+    check_register_row("deregistered-attempting-last-cause", s, 2, 22);
+    s = synth_mm(UE_MM_SEARCHING, UE_MM_SUB_NONE);
+    check_register_row("searching", s, 2, 0);
+    s = synth_mm(UE_MM_REGISTERING, UE_MM_SUB_NONE);
+    check_register_row("registering", s, 2, 0);
+}
+
+static void test_register_state_deregistered_no_cell_or_plmn_search(void)
+{
+    struct ue_engine_snapshot s =
+        synth_mm(UE_MM_DEREGISTERED, UE_MM_SUB_NO_CELL_AVAILABLE);
+
+    check_register_row("deregistered-no-cell", s, 2, 0);
+    s = synth_mm(UE_MM_DEREGISTERED, UE_MM_SUB_PLMN_SEARCH);
+    check_register_row("deregistered-plmn-search", s, 2, 0);
+}
+
+/* Nothing to do: radio off, de-registered by the host, no cell search. */
+static void test_register_state_deregistered_nothing_to_do(void)
+{
+    struct ue_engine_snapshot s =
+        synth_mm(UE_MM_DEREGISTERED, UE_MM_SUB_NORMAL_SERVICE);
+
+    check_register_row("deregistered-idle", s, 1, 0);
+    s = synth_mm(UE_MM_POWERED_OFF, UE_MM_SUB_NONE);
+    s.radio_on = false;
+    check_register_row("powered-off", s, 1, 0);
+    s = synth_mm(UE_MM_DEREGISTERED, UE_MM_SUB_PLMN_SEARCH);
+    s.host_attach_wanted = false;
+    check_register_row("deregistered-by-the-host", s, 1, 0);
+}
+
+static void test_register_state_permanent_reject(void)
+{
+    struct ue_engine_snapshot s =
+        synth_mm(UE_MM_DEREGISTERED, UE_MM_SUB_ATTEMPTING_REGISTRATION);
+
+    s.mm_last_reject_class = UE_REJECT_PERMANENT;
+    s.mm_last_reject_cause_code = 7;
+    check_register_row("permanent-reject", s, 6, 7);
+}
+
+/* A query and an indication of the same state agree to the byte, the
+ * RegistrationFlag included (the query used to answer 0). */
+static void test_query_matches_indication_flag(void)
+{
+    struct ue_engine_snapshot s =
+        synth_mm(UE_MM_DEREGISTERED, UE_MM_SUB_NO_CELL_AVAILABLE);
+    uint8_t qry[128];
+
+    state_bridge_test_publish_registration(&s);
+    (void)register_state_cmd(0, qry);
+    assert(get_le32(qry + 4) == 2 && get_le32(qry + 44) == 2);
+    printf("  query RegistrationFlag equals the indication's ok\n");
+}
+
+/*
+ * While the registration is denied the REGISTER_STATE set answers what the
+ * query does (Denied and the cause), not Deregistered.
+ */
+static void test_register_set_while_denied_answers_denied(void)
+{
+    struct ue_engine_snapshot s =
+        synth_mm(UE_MM_DEREGISTERED, UE_MM_SUB_NORMAL_SERVICE);
+    uint8_t set[128], qry[128];
+
+    s.mm_last_reject_class = UE_REJECT_PERMANENT;
+    s.mm_last_reject_cause_code = 7;
+    state_bridge_test_publish_registration(&s);
+    (void)register_state_cmd(1, set);
+    (void)register_state_cmd(0, qry);
+    assert(get_le32(set + 4) == 6 && get_le32(set) == 7);
+    assert(get_le32(qry + 4) == 6 && get_le32(qry) == 7);
+    printf("  REGISTER_STATE set while denied answers Denied ok\n");
+}
+
 static void test_order_and_saturation(void)
 {
     uint8_t output[4096], held[48] = {0};
@@ -2116,6 +2351,16 @@ int main(void)
     assert(state_bridge_init_default() == 0);
     test_denied_carries_its_cause();
     test_denied_before_detached();
+    test_register_state_normal_service();
+    test_register_state_no_cell_available();
+    test_register_state_plmn_search();
+    test_register_state_attempting_registration_update();
+    test_register_state_deregistered_searching();
+    test_register_state_deregistered_no_cell_or_plmn_search();
+    test_register_state_deregistered_nothing_to_do();
+    test_register_state_permanent_reject();
+    test_query_matches_indication_flag();
+    test_register_set_while_denied_answers_denied();
     test_state_generation();
     test_order_and_saturation();
     test_sms_when_queue_fills();

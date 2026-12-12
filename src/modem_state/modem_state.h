@@ -59,6 +59,12 @@ struct modem_state {
      * came with it, 0 when none came. */
     bool reg_denied;
     uint8_t reg_reject_cause;
+    /* The UE is searching for service (host table: a registration that is
+     * kept with no cell or in a search, a registration attempt under way or
+     * waiting to be retried) and the 5GMM cause of the last registration
+     * reject, 0 when none: the NwError of Searching. */
+    bool reg_searching;
+    uint8_t reg_last_cause;
     bool serving_connected;
     bool connect_activated;          /* data PDU ACTIVE (data-plane gate) */
     /* MBIM SessionId the host activated the data session with. Owned by the

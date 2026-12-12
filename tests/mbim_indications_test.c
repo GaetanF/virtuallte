@@ -211,6 +211,7 @@ static void test_register_state_denied_is_6_with_nwerror(void)
     assert(le32(p + 12) == 0);                  /* no data class */
     assert(le32(p + 20) == 0 && le32(p + 24) == 0);   /* no ProviderId */
     assert(le32(p + 28) == 0 && le32(p + 32) == 0);   /* no ProviderName */
+    assert(le32(p + 44) == 2);                  /* the flag the query reads */
 
     /* No cause came with it (an Authentication Reject): NwError 0. */
     memset(&c, 0, sizeof(c));
@@ -220,6 +221,38 @@ static void test_register_state_denied_is_6_with_nwerror(void)
 
     /* A full queue is a failure the caller retries. */
     assert(!mbim_indications_emit_register_state_denied(reject_enqueue, &c, 7));
+}
+
+/* RegisterState Searching (2): the cause given as NwError, the same bytes the
+ * query builds from the same state (flag 2, 48 bytes when not registered,
+ * the provider when registered). */
+static void test_register_state_searching_carries_the_last_cause(void)
+{
+    struct capture c = {0};
+    struct modem_state st;
+    const uint8_t *p;
+
+    memset(&st, 0, sizeof(st));
+    assert(mbim_indications_emit_register_state_searching(capture_enqueue, &c, &st, 22));
+    p = assert_indication(&c, UUID_BASIC_CONNECT, MBIM_CID_REGISTER_STATE, 48);
+    assert(le32(p + 0) == 22 && le32(p + 4) == 2);
+    assert(le32(p + 12) == 0 && le32(p + 44) == 2);
+    assert(le32(p + 20) == 0 && le32(p + 28) == 0);
+
+    /* Registered and searching (no cell): the registration is kept, so the
+     * provider and the data class stay. */
+    memset(&c, 0, sizeof(c));
+    st.registered = true;
+    st.packet_attached = true;
+    strcpy(st.oper.plmn, "20892");
+    strcpy(st.oper.name, "Visited");
+    assert(mbim_indications_emit_register_state_searching(capture_enqueue, &c, &st, 0));
+    p = assert_indication(&c, UUID_BASIC_CONNECT, MBIM_CID_REGISTER_STATE, 76);
+    assert(le32(p + 4) == 2 && le32(p + 12) == 0x20 && le32(p + 44) == 2);
+    assert(le32(p + 24) == 10);
+
+    /* A full queue is a failure the caller retries. */
+    assert(!mbim_indications_emit_register_state_searching(reject_enqueue, &c, &st, 0));
 }
 
 /* CONNECT: ActivationState 3 (Deactivated), the 5GSM cause as NwError, the
@@ -358,6 +391,7 @@ int main(void)
     test_register_home_operator_name();
     test_register_roaming();
     test_register_state_denied_is_6_with_nwerror();
+    test_register_state_searching_carries_the_last_cause();
     test_connect_deactivated_indication_fields();
     test_ip_configuration_indication_fields();
     test_radio_state();

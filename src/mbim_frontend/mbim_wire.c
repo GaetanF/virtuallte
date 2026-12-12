@@ -4,6 +4,7 @@
 #include <string.h>
 
 #include "../common/utils.h"
+#include "../modem_state/modem_state.h"
 
 /* Compile-time guarantees that our packed structs match the umbim layout. */
 _Static_assert(sizeof(struct mbim_string) == 8, "mbim_string must be 8 bytes");
@@ -296,6 +297,28 @@ bool mbim_wire_build_ip_configuration(uint8_t *buf, uint32_t cap,
     memcpy(buf + dns_off, dns, 4);
     *len = MBIM_IP_CONFIGURATION_LEN;
     return true;
+}
+
+void mbim_wire_register_state_fields(const struct modem_state *st,
+                                     struct mbim_register_state_fields *f)
+{
+    memset(f, 0, sizeof(*f));
+    f->registrationflag = 2;
+    if (st->registered && !st->reg_searching) {
+        f->registerstate = st->roaming ? 4 : 3;
+    } else if (st->registered || (!st->reg_denied && st->reg_searching)) {
+        f->registerstate = 2;
+        f->nwerror = st->reg_last_cause;
+    } else if (st->reg_denied) {
+        f->registerstate = 6;
+        f->nwerror = st->reg_reject_cause;
+    } else {
+        f->registerstate = 1;
+    }
+    f->availabledataclasses = st->packet_attached ? 0x20 : 0;
+    f->with_provider = st->registered;
+    f->provider_id = st->oper.plmn;
+    f->provider_name = st->oper.name;
 }
 
 bool mbim_wire_build_register_state(uint8_t *buf, uint32_t cap,

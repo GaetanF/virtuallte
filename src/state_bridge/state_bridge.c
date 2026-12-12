@@ -200,7 +200,8 @@ static void bridge_execute_commands(struct state_bridge *b)
             cmd->result = ue_engine_set_radio(&b->engine, cmd->on);
             break;
         case BRIDGE_REGISTER:
-            ind_enqueue(b, MBIM_BRIDGE_IND_REGISTER_SEARCHING);
+            /* No Searching of its own: the poll tells the host when the UE
+             * searches, and not while the registration is denied. */
             cmd->result = ue_engine_request_register(&b->engine);
             break;
         case BRIDGE_CONNECT:
@@ -891,6 +892,14 @@ void state_bridge_test_queue_indications(const struct ue_engine_snapshot *snap)
     pthread_mutex_unlock(&b->engine_lock);
 }
 
+static void bridge_publish_registration(const struct ue_engine_snapshot *snap);
+
+void state_bridge_test_publish_registration(const struct ue_engine_snapshot *snap)
+{
+    if (snap)
+        bridge_publish_registration(snap);
+}
+
 void state_bridge_test_set_t3512(uint64_t ms)
 {
     if (!g_default_bridge)
@@ -956,15 +965,62 @@ static int64_t data_reject_emitted(const struct ue_engine_snapshot *s)
                ? (int64_t)s->sm_last_reject_cause_code : -1;
 }
 
-/* What the host reads of the registration: Home, Deregistered (-1), or
- * Denied with the 5GMM cause (0..255). */
+/* What the host reads of the registration: Home, Searching, Deregistered
+ * (-1), or Denied with the 5GMM cause (0..255). */
 #define BRIDGE_REG_HOME 1000
+#define BRIDGE_REG_SEARCHING 1001
 #define BRIDGE_REG_DEREGISTERED (-1)
+
+/*
+ * Whether the UE is searching for service, as the host table has it. A
+ * registration that is kept with no cell, in a PLMN search or in the update
+ * the network no longer knows the location for (REGISTERED.NO-CELL-AVAILABLE,
+ * .PLMN-SEARCH, .ATTEMPTING-REGISTRATION-UPDATE); a UE that is not
+ * registered and is looking for a cell, attempting a registration or waiting
+ * for its retry (DEREGISTERED.ATTEMPTING-REGISTRATION, .NO-CELL-AVAILABLE,
+ * .PLMN-SEARCH, a cell selection or registration under way). Not while the
+ * host has the UE de-registered (nothing to do) or the radio is off.
+ * REGISTERED.NORMAL-SERVICE is never searching, whatever update is running.
+ */
+static bool bridge_searching(const struct ue_engine_snapshot *s)
+{
+    if (s->mm_state == UE_MM_REGISTERED_HOME)
+        return s->mm_substate == UE_MM_SUB_NO_CELL_AVAILABLE ||
+               s->mm_substate == UE_MM_SUB_PLMN_SEARCH ||
+               s->mm_substate == UE_MM_SUB_ATTEMPTING_REGISTRATION_UPDATE;
+    if (!s->radio_on || !s->host_attach_wanted)
+        return false;
+    switch (s->mm_state) {
+    case UE_MM_SEARCHING:
+    case UE_MM_REGISTERING:
+        return true;
+    case UE_MM_DEREGISTERED:
+        return s->mm_substate == UE_MM_SUB_ATTEMPTING_REGISTRATION ||
+               s->mm_substate == UE_MM_SUB_NO_CELL_AVAILABLE ||
+               s->mm_substate == UE_MM_SUB_PLMN_SEARCH;
+    default:
+        return false;
+    }
+}
 
 static int bridge_reg_state(const struct ue_engine_snapshot *s)
 {
-    return s->mm_state == UE_MM_REGISTERED_HOME ? BRIDGE_REG_HOME
-                                                : reg_denied_key(s);
+    int denied = reg_denied_key(s);
+
+    if (s->mm_state == UE_MM_REGISTERED_HOME)
+        return bridge_searching(s) ? BRIDGE_REG_SEARCHING : BRIDGE_REG_HOME;
+    if (denied >= 0)
+        return denied;
+    return bridge_searching(s) ? BRIDGE_REG_SEARCHING : BRIDGE_REG_DEREGISTERED;
+}
+
+/* The 5GMM cause of the last registration reject (the NwError of
+ * Searching), 0 when the last thing the UE saw was not a reject. */
+static uint8_t bridge_last_reg_cause(const struct ue_engine_snapshot *s)
+{
+    int64_t c = reg_reject_emitted(s);
+
+    return c >= 0 && c <= 0xff ? (uint8_t)c : 0;
 }
 
 /* The state the host was told at start: what the engine starts in. */
@@ -1010,13 +1066,18 @@ static void bridge_queue_indications(struct state_bridge *b,
     if (reg != b->pub.reg) {
         enum mbim_bridge_indication ind =
             reg == BRIDGE_REG_HOME ? MBIM_BRIDGE_IND_REGISTERED
+            : reg == BRIDGE_REG_SEARCHING ? MBIM_BRIDGE_IND_REGISTER_SEARCHING
             : reg >= 0 ? MBIM_BRIDGE_IND_REGISTER_DENIED
                        : MBIM_BRIDGE_IND_REGISTER_DEREGISTERED;
+        uint32_t arg = 0;
 
-        if (reg >= 0 && reg != BRIDGE_REG_HOME)
+        if (reg == BRIDGE_REG_SEARCHING)
+            arg = bridge_last_reg_cause(s);
+        else if (reg >= 0 && reg != BRIDGE_REG_HOME)
+            arg = (uint32_t)reg;
+        if (ind == MBIM_BRIDGE_IND_REGISTER_DENIED)
             LOG_INF(SBRG, "registration denied, cause %d", reg);
-        ind_enqueue_arg(b, ind, reg >= 0 && reg != BRIDGE_REG_HOME
-                                    ? (uint32_t)reg : 0);
+        ind_enqueue_arg(b, ind, arg);
         b->pub.reg = reg;
     }
     if (attached != b->pub.attached) {
@@ -1054,6 +1115,26 @@ static void bridge_queue_indications(struct state_bridge *b,
     }
 }
 
+/*
+ * What the host reads of the registration, published for the query and the
+ * indications to read: registered or not, roaming, the packet service (it
+ * follows the 5GS registration, MBIM 1.0 errata-1 10.5.10: a PDU session
+ * that comes and goes does not change it, and REGISTERED.NO-CELL-AVAILABLE
+ * keeps it, the registration being kept) and a denial with its cause.
+ */
+static void bridge_publish_registration(const struct ue_engine_snapshot *snap)
+{
+    g_modem_state.registered = (snap->mm_state == UE_MM_REGISTERED_HOME);
+    g_modem_state.roaming = g_modem_state.registered && snap->roaming;
+    g_modem_state.packet_attached = g_modem_state.registered;
+    g_modem_state.reg_denied = reg_denied_key(snap) >= 0;
+    g_modem_state.reg_reject_cause = g_modem_state.reg_denied
+                                         ? (uint8_t)reg_denied_key(snap) : 0;
+    g_modem_state.reg_searching =
+        bridge_reg_state(snap) == BRIDGE_REG_SEARCHING;
+    g_modem_state.reg_last_cause = bridge_last_reg_cause(snap);
+}
+
 int state_bridge_poll(void)
 {
     const struct ue_engine_snapshot *snap;
@@ -1078,18 +1159,10 @@ int state_bridge_poll(void)
     g_modem_state.radio_hw_on = true;
     g_modem_state.radio_sw_on = snap->radio_on;
     g_modem_state.sim_ready = snap->sim_ready;
-    g_modem_state.registered = (snap->mm_state == UE_MM_REGISTERED_HOME);
-    g_modem_state.roaming = g_modem_state.registered && snap->roaming;
-    /* The packet service follows the 5GS registration (MBIM 1.0 errata-1
-     * 10.5.10): a PDU session that comes and goes does not change it, and
-     * REGISTERED.NO-CELL-AVAILABLE keeps it, the registration being kept. */
-    g_modem_state.packet_attached = g_modem_state.registered;
+    bridge_publish_registration(snap);
     g_modem_state.data_session_gen = snap->host_session_gen;
     g_modem_state.attach_wanted = snap->host_attach_wanted;
     g_modem_state.dereg_pending = snap->host_dereg_pending;
-    g_modem_state.reg_denied = reg_denied_key(snap) >= 0;
-    g_modem_state.reg_reject_cause = g_modem_state.reg_denied
-                                         ? (uint8_t)reg_denied_key(snap) : 0;
     g_modem_state.serving_connected = g_modem_state.registered;
     g_modem_state.connect_activated = (snap->sm_state == UE_SM_ACTIVE);
     switch (snap->sm_state) {

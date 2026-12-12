@@ -1196,9 +1196,10 @@ static void mbim_emit_voice_call_list_indication(int fd)
         LOG_INF(CORE, "voice CALL_LIST indication calls=%zu", n);
 }
 
-static void mbim_emit_register_state_searching_indication(int fd)
+static void mbim_emit_register_state_searching_indication(int fd, uint32_t nw_error)
 {
-    mbim_indications_emit_register_state_searching(mbim_enqueue_indication_blob, &fd);
+    mbim_indications_emit_register_state_searching(mbim_enqueue_indication_blob, &fd,
+                                                   &g_modem_state, nw_error);
 }
 
 static void mbim_emit_register_state_registered_indication(int fd)
@@ -1531,7 +1532,7 @@ static void drain_pending_indications(int fd)
         LOG_DBG(CORE, "draining bridge indication next_ind=%d", next_ind);
 
         if (next_ind == MBIM_BRIDGE_IND_REGISTER_SEARCHING) {
-            mbim_emit_register_state_searching_indication(fd);
+            mbim_emit_register_state_searching_indication(fd, ind_arg);
         } else if (next_ind == MBIM_BRIDGE_IND_REGISTER_DEREGISTERED) {
             mbim_indications_emit_register_state_deregistered(mbim_enqueue_indication_blob, &fd);
         } else if (next_ind == MBIM_BRIDGE_IND_REGISTER_DENIED) {

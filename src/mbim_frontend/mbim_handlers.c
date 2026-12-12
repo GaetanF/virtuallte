@@ -1487,9 +1487,15 @@ bool mbim_handlers_handle_command(const uint8_t *cmd,
         if (cmd_type != 0) {
             if (actions && actions->request_register)
                 actions->request_register(actions->user);
-            /* SET response: full 48-byte struct, registrationflag = 2. */
-            put_le32(&r->nwerror, 0);
-            put_le32(&r->registerstate, 1);
+            /* SET response: full 48-byte struct, registrationflag = 2. A
+             * registration that is denied is answered as the query reads it
+             * (Denied and the cause): the request does not turn it into
+             * Deregistered, whatever the engine does with it next. */
+            put_le32(&r->nwerror,
+                     !state->registered && state->reg_denied
+                         ? state->reg_reject_cause : 0);
+            put_le32(&r->registerstate,
+                     !state->registered && state->reg_denied ? 6 : 1);
             put_le32(&r->registermode, 1);
             put_le32(&r->availabledataclasses, 0);
             put_le32(&r->currentcellularclass, 1);
@@ -1502,22 +1508,16 @@ bool mbim_handlers_handle_command(const uint8_t *cmd,
 
         {
             /* QUERY: the same MBIM_REGISTRATION_STATE_INFO as the
-             * indication. DEREGISTERED (1) with no provider; HOME (3), or
-             * ROAMING (4) when the registered PLMN is not the home PLMN,
-             * with the registered PLMN and its operator as provider, so a
-             * host that opens the session while registered learns them. */
-            struct mbim_register_state_fields f = {
-                .nwerror = !state->registered && state->reg_denied
-                               ? state->reg_reject_cause : 0,
-                .registerstate = state->registered ? (state->roaming ? 4 : 3)
-                                 : state->reg_denied ? 6 : 1,
-                .availabledataclasses = state->packet_attached ? 0x20 : 0,
-                .registrationflag = 0,
-                .with_provider = state->registered,
-                .provider_id = state->oper.plmn,
-                .provider_name = state->oper.name,
-            };
+             * indication, from the same function. DEREGISTERED (1) with no
+             * provider; SEARCHING (2) while the UE searches; DENIED (6);
+             * HOME (3), or ROAMING (4) when the registered PLMN is not the
+             * home PLMN, with the registered PLMN and its operator as
+             * provider, so a host that opens the session while registered
+             * learns them. */
+            struct mbim_register_state_fields f;
             uint32_t info_len;
+
+            mbim_wire_register_state_fields(state, &f);
 
             if (!mbim_wire_build_register_state(&resp[48], MBIM_INFOBUF_CAP, &f, &info_len))
                 return false;

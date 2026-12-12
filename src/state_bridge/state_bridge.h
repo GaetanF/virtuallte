@@ -65,6 +65,9 @@ bool state_bridge_test_t3512_pending(void);
  * was told; queue: the snapshot compared with it, as a poll would. */
 void state_bridge_test_reset_indications(const struct ue_engine_snapshot *basis);
 void state_bridge_test_queue_indications(const struct ue_engine_snapshot *snap);
+/* Publishes the registration fields of a synthetic snapshot to g_modem_state,
+ * as the poll does. */
+void state_bridge_test_publish_registration(const struct ue_engine_snapshot *snap);
 #endif
 
 /* The engine worker's wake-ups since the process started (every bridge of
