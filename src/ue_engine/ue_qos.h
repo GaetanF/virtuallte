@@ -305,7 +305,7 @@ int ue_qos_parse_flows(const uint8_t *ie, size_t len, struct ue_qos_flow_op *ops
  * not at all while the model has none.
  *
  * Items b) 7 and 8 need to know whether a QoS flow is a GBR flow (TS 23.501
- * table 5.7.4-1, which this module does not carry): see ue_qos_5qi_class.
+ * v20 table 5.7.4-1, which this module carries): see ue_qos_5qi_class.
  * No QFI is ever read as a 5QI except through that function, where the text
  * says "by using the QoS rule's QFI as the 5QI" (b) 7) and for a flow
  * description with no 5QI (b) 8).
@@ -362,13 +362,12 @@ void ue_qos_result_from_syntax(const struct ue_qos_syntax_err *err,
                                struct ue_qos_result *res);
 
 /*
- * Whether a 5QI is that of a GBR QoS flow (TS 23.501 table 5.7.4-1).
- * UNKNOWN is the answer for every 5QI while the table this is backed by is
- * empty, which it ships: that table is not part of the specifications this
- * project holds and is never written from memory. UNKNOWN is never taken for
- * a GBR flow, so items b) 7 and 8 diagnose nothing on it: a valid message
- * is not rejected for a table that is missing, at the price of not
- * diagnosing a GBR flow that lacks its parameters or its description.
+ * Whether a 5QI is that of a GBR QoS flow, by TS 23.501 v20 (k30) table
+ * 5.7.4-1: GBR is the GBR and the Delay-critical GBR resource types, NON_GBR
+ * the Non-GBR one, and UNKNOWN every 5QI the table does not list. UNKNOWN is
+ * never taken for a GBR flow, so items b) 7 and 8 diagnose nothing on it: the
+ * text names GBR flows "as described in table 5.7.4-1" and says nothing of
+ * a value the table does not hold.
  */
 enum ue_qos_5qi_class {
     UE_QOS_5QI_UNKNOWN = 0,
@@ -379,8 +378,8 @@ enum ue_qos_5qi_class ue_qos_5qi_class(uint8_t five_qi);
 
 #ifdef VLTE_TEST_HOOKS
 /* Test hook: back ue_qos_5qi_class with a table of 256 enum ue_qos_5qi_class
- * values (indexed by the 5QI) the caller keeps alive; NULL restores the empty
- * table. Process-wide, for tests only. */
+ * values (indexed by the 5QI) the caller keeps alive; NULL restores the
+ * table of TS 23.501. Process-wide, for tests only. */
 void ue_qos_test_set_5qi_table(const uint8_t *table256);
 #endif
 

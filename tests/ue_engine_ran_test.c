@@ -18812,6 +18812,20 @@ static void test_establishment_accept_with_flow_descriptions(void)
 static const uint8_t qv_dflt1[] = { 0x01, 0x00, 0x06, 0x31, 0x31, 0x01, 0x01,
                                     0xff, 0x01 };
 
+/*
+ * The rig's network sends a default QoS rule on QFI 1 and no flow
+ * description, which TS 23.501's table makes a GBR flow with no description
+ * when the QFI is used as the 5QI (§6.4.1.3 b) 4). A test that is not about
+ * the 5QI runs on a table where no 5QI is classified; the tests of the
+ * table's own checks install theirs, or NULL for the table of TS 23.501.
+ */
+static void rig_5qi_classes_neutral(void)
+{
+    static const uint8_t none[256];
+
+    ue_qos_test_set_5qi_table(none);
+}
+
 /* An Accept (table 8.3.2.1.1) whose Authorized QoS rules IE is `rules`, with
  * the LV-E length `declared` (the rules' own length when negative). */
 static int accept_with_rules(uint8_t *b, uint8_t psi, uint8_t pti,
@@ -18974,7 +18988,7 @@ static void test_establishment_accept_b5_repair_deletes_flow_and_its_rules(void)
     struct ul_msg m[1];
     int before, an;
 
-    /* the module's 5QI table is a placeholder: 5QI 3 is made GBR here */
+    /* 5QI 3 is a GBR one (TS 23.501 table 5.7.4-1), the rest unclassified */
     classes[3] = UE_QOS_5QI_GBR;
     ue_qos_test_set_5qi_table(classes);
     rig_init(&r, "208010123456789");
@@ -18999,7 +19013,7 @@ static void test_establishment_accept_b5_repair_deletes_flow_and_its_rules(void)
                        sizeof(del_flow));
     assert(!r.e.ctx.qos_repair[0].pending && r.e.ctx.sm.pti == m[0].pti);
 
-    ue_qos_test_set_5qi_table(NULL);
+    rig_5qi_classes_neutral();
     (void)ue_engine_set_radio(&r.e, false);
     rig_deinit(&r);
     printf("  a b) 5 flow error deletes the flow and its rules ok\n");
@@ -19046,7 +19060,7 @@ static void test_establishment_accept_gbr_rule_with_its_description_is_kept(void
     assert(!r.e.ctx.qos_repair[0].pending);
     assert(r.e.ctx.qos[0].n_rules == 2 && r.e.ctx.qos[0].n_flows == 1);
 
-    ue_qos_test_set_5qi_table(NULL);
+    rig_5qi_classes_neutral();
     (void)ue_engine_set_radio(&r.e, false);
     rig_deinit(&r);
     printf("  a GBR rule with its flow description in the Accept is kept ok\n");
@@ -19169,7 +19183,7 @@ static void accept_gbr_rule_without_description(bool dflt)
         /* the rule is deleted with #84; the flow was never in the model */
         assert_mod_request(&m[0], psi, 84, del2, sizeof(del2), NULL, 0);
     }
-    ue_qos_test_set_5qi_table(NULL);
+    rig_5qi_classes_neutral();
     (void)ue_engine_set_radio(&r.e, false);
     rig_deinit(&r);
 }
@@ -19181,6 +19195,102 @@ static void test_establishment_accept_gbr_rule_without_description(void)
            "repaired with #84 ok\n");
     accept_gbr_rule_without_description(true);
     printf("  the default GBR rule with no description releases with #84 "
+           "ok\n");
+}
+
+/*
+ * The table of TS 23.501 (table 5.7.4-1) itself, not a stand-in: an Accept is
+ * judged by the 5QI the flow description gives, and by its QFI used as the
+ * 5QI only when it gives none (§6.4.1.3 b) 4 and 5). Default QFI 9 is a
+ * Non-GBR 5QI, 3 and 2 GBR ones.
+ */
+static void accept_on_the_standard_table(unsigned scenario)
+{
+    static struct engine_rig r;
+    static const uint8_t dflt_qfi9[] = { 0x01, 0x00, 0x06, 0x31, 0x31, 0x01,
+                                         0x01, 0xff, 0x09 };
+    static const uint8_t dflt_qfi3[] = { 0x01, 0x00, 0x06, 0x31, 0x31, 0x01,
+                                         0x01, 0xff, 0x03 };
+    /* QFI 3, create, E, one parameter: 5QI 9 (Non-GBR) */
+    static const uint8_t flow3_5qi9[] = { 0x03, 0x20, 0x41, 0x01, 0x01, 0x09 };
+    /* QFI 9, create, E, one parameter: 5QI 1 (GBR), no bit rate */
+    static const uint8_t flow9_5qi1[] = { 0x09, 0x20, 0x41, 0x01, 0x01, 0x01 };
+    static const uint8_t del2[] = { 0x02, 0x00, 0x01, 0x40 };
+    const uint8_t *flow = NULL, *dflt = dflt_qfi9;
+    size_t flow_len = 0, rules_len;
+    uint8_t acc[128], rules[32], psi, pti;
+    bool second_rule = scenario == 1, releases = scenario == 2 || scenario == 4;
+    struct rig_sec s;
+    int before, an;
+
+    if (scenario == 2 || scenario == 3)
+        dflt = dflt_qfi3;
+    if (scenario == 3) {
+        flow = flow3_5qi9;
+        flow_len = sizeof(flow3_5qi9);
+    } else if (scenario == 4) {
+        flow = flow9_5qi1;
+        flow_len = sizeof(flow9_5qi1);
+    }
+    ue_qos_test_set_5qi_table(NULL);
+    rig_init(&r, "208010123456789");
+    assert(rig_register(&r, &s));
+    host_est_request(&r, &s, &psi, &pti);
+    memcpy(rules, dflt, sizeof(dflt_qfi9));
+    rules_len = sizeof(dflt_qfi9);
+    if (second_rule) {                       /* QFI 2: GBR, no description */
+        memcpy(rules + rules_len, qv_create2, sizeof(qv_create2));
+        rules_len += sizeof(qv_create2);
+    }
+    an = accept_with_rules(acc, psi, pti, rules, rules_len, -1);
+    if (flow) {
+        acc[an++] = 0x79;
+        acc[an++] = 0x00;
+        acc[an++] = (uint8_t)flow_len;
+        memcpy(acc + an, flow, flow_len);
+        an += (int)flow_len;
+    }
+    before = r.ul_nas;
+    send_sm_settle(&r, &s, psi, acc, (size_t)an);
+    if (releases) {
+        struct mod_ul u = next_sm_ul(&r, &s, before);
+
+        assert(u.type == SM_MT_REL_REQUEST && u.psi == psi);
+        assert(u.o10 == 0x59 && u.o11 == 84);
+        assert(r.e.ctx.sm.state == UE_SM_RELEASING);
+    } else if (second_rule) {
+        struct ul_msg m[1];
+
+        assert(ul_wait_read(&r, &s, before, 1, m) == 1);
+        assert(r.e.ctx.sm.state == UE_SM_ACTIVE);
+        assert(r.e.ctx.qos[0].n_rules == 1 && r.e.ctx.qos[0].rules[0].dqr);
+        assert_mod_request(&m[0], psi, 84, del2, sizeof(del2), NULL, 0);
+    } else {
+        assert(rig_pump(&r, 2000, sm_active));
+        (void)rig_settle(&r);
+        assert(r.ul_nas == before);          /* nothing asked of the network */
+        assert(r.e.ctx.qos[0].n_rules == 1);
+        assert(!r.e.ctx.qos_repair[0].pending);
+    }
+    rig_5qi_classes_neutral();
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+}
+
+static void test_establishment_accept_on_the_standard_5qi_table(void)
+{
+    accept_on_the_standard_table(0);
+    printf("  Accept, default rule on a Non-GBR QFI, no description: kept ok\n");
+    accept_on_the_standard_table(1);
+    printf("  Accept, a rule on QFI 2 (GBR 5QI) with no description: repaired "
+           "ok\n");
+    accept_on_the_standard_table(2);
+    printf("  Accept, default rule on QFI 3 (GBR 5QI), no description: "
+           "released ok\n");
+    accept_on_the_standard_table(3);
+    printf("  Accept, QFI 3 with an explicit Non-GBR 5QI: the 5QI wins ok\n");
+    accept_on_the_standard_table(4);
+    printf("  Accept, QFI 9 with an explicit GBR 5QI lacking rates: released "
            "ok\n");
 }
 
@@ -19755,7 +19865,7 @@ static void test_mod_command_complete_then_release(void)
 
     (void)ue_engine_set_radio(&r.e, false);
     rig_deinit(&r);
-    ue_qos_test_set_5qi_table(NULL);
+    rig_5qi_classes_neutral();
     printf("  b) 7 on the default rule completes, then releases with #84 "
            "ok\n");
 }
@@ -20212,7 +20322,7 @@ static void test_mod_command_pcscf_release_with_complete_and_unknown_psi(void)
 
     (void)ue_engine_set_radio(&r.e, false);
     rig_deinit(&r);
-    ue_qos_test_set_5qi_table(NULL);
+    rig_5qi_classes_neutral();
     printf("  a Command that releases after its COMPLETE, or for no session, "
            "leaves the P-CSCF ok\n");
 }
@@ -23843,6 +23953,7 @@ static void run_qos_tests(void)
     test_establishment_accept_b5_repair_deletes_flow_and_its_rules();
     test_establishment_accept_gbr_rule_with_its_description_is_kept();
     test_establishment_accept_gbr_rule_without_description();
+    test_establishment_accept_on_the_standard_5qi_table();
     test_repair_modify_request_with_t3581();
     test_repair_release_on_default_rule_error();
     test_accept_repair_request_host_and_ims_independent();
@@ -24058,6 +24169,7 @@ int main(void)
     const char *from = getenv("RAN_TEST_FROM");
 
     printf("ue_engine_ran_test\n");
+    rig_5qi_classes_neutral();
     /* RAN_TEST_ONLY_CHAIN=1 in the environment runs test_chain_t3582_to_t3502
      * alone (about a minute) and exits; unset, which is the default, it does
      * nothing and the full run below still runs every test, the chain one

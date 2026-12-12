@@ -557,11 +557,40 @@ int ue_qos_parse_flows(const uint8_t *ie, size_t len, struct ue_qos_flow_op *ops
  */
 
 #ifdef VLTE_TEST_HOOKS
-static const uint8_t *g_5qi_table;      /* NULL: the table that ships */
+static const uint8_t *g_5qi_table;      /* NULL: the table of TS 23.501 */
 #endif
-/* TS 23.501 table 5.7.4-1 is not in the specifications this project holds:
- * the table ships empty (every 5QI UNKNOWN) and is never written from memory. */
-static const uint8_t k_5qi_class[256];
+/*
+ * TS 23.501 v20 (k30) table 5.7.4-1, clause 5.7.4: the standardized 5QIs and
+ * the Resource Type of the group their row sits in. The Resource Type
+ * determines whether the QoS flow is a GBR one (clause 5.7.3.2: "A GBR QoS
+ * Flow uses either the GBR resource type or the Delay-critical GBR resource
+ * type"), so both are GBR for the checks of TS 24.501 §6.3.2.4 b) 7 and 8
+ * and §6.4.1.3 b) 4 and 5 that name "a GBR QoS flow (as described in table
+ * 5.7.4-1)".
+ *
+ *   GBR                 1, 2, 3, 4, 65, 66, 67, 71, 72, 73, 74, 75, 76
+ *   Non-GBR             5, 6, 7, 8, 9, 10, 69, 70, 79, 80
+ *   Delay-critical GBR  82 to 90
+ *
+ * Any other 5QI is not in the table (a non-standardized value, or one a
+ * later release defines): its class is UNKNOWN, which is never taken for GBR,
+ * so those checks diagnose nothing on it.
+ */
+#define GBR_5QI(n)  [n] = UE_QOS_5QI_GBR
+#define NGBR_5QI(n) [n] = UE_QOS_5QI_NON_GBR
+static const uint8_t k_5qi_class[256] = {
+    GBR_5QI(1), GBR_5QI(2), GBR_5QI(3), GBR_5QI(4),
+    GBR_5QI(65), GBR_5QI(66), GBR_5QI(67),
+    GBR_5QI(71), GBR_5QI(72), GBR_5QI(73), GBR_5QI(74), GBR_5QI(75),
+    GBR_5QI(76),
+    NGBR_5QI(5), NGBR_5QI(6), NGBR_5QI(7), NGBR_5QI(8), NGBR_5QI(9),
+    NGBR_5QI(10), NGBR_5QI(69), NGBR_5QI(70), NGBR_5QI(79), NGBR_5QI(80),
+    /* Delay-critical GBR */
+    GBR_5QI(82), GBR_5QI(83), GBR_5QI(84), GBR_5QI(85), GBR_5QI(86),
+    GBR_5QI(87), GBR_5QI(88), GBR_5QI(89), GBR_5QI(90),
+};
+#undef GBR_5QI
+#undef NGBR_5QI
 
 enum ue_qos_5qi_class ue_qos_5qi_class(uint8_t five_qi)
 {

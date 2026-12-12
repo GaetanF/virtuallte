@@ -2170,26 +2170,176 @@ static void test_63224_b8(void)
     ue_qos_test_set_5qi_table(NULL);
 }
 
-static void test_63224_b7_b8_unknown_class_never_diagnoses(void)
+/* TS 23.501 k30 table 5.7.4-1 (23501.txt:4694-5000), the 5QIs by the
+ * Resource Type group their rows sit in: GBR rows 4694-4817, Non-GBR rows
+ * 4818-4921, Delay-critical GBR rows 4922-5000. */
+static const uint8_t t_gbr[] = { 1, 2, 3, 4, 65, 66, 67, 71, 72, 73, 74, 75, 76 };
+static const uint8_t t_non_gbr[] = { 5, 6, 7, 8, 9, 10, 69, 70, 79, 80 };
+static const uint8_t t_delay_critical[] = { 82, 83, 84, 85, 86, 87, 88, 89, 90 };
+
+static bool in_table(const uint8_t *t, size_t n, unsigned v)
 {
-    /* the table ships empty: every 5QI is UNKNOWN, and a valid network
-     * message is not rejected for the table that is missing */
+    for (size_t i = 0; i < n; i++)
+        if (t[i] == v)
+            return true;
+    return false;
+}
+
+static void test_5qi_table_follows_23501(void)
+{
     ue_qos_test_set_5qi_table(NULL);
-    for (unsigned i = 0; i < 256; i++)
-        assert(ue_qos_5qi_class((uint8_t)i) == UE_QOS_5QI_UNKNOWN);
+    for (unsigned i = 0; i < 256; i++) {
+        enum ue_qos_5qi_class want_cls = UE_QOS_5QI_UNKNOWN;
+
+        /* 23501.txt:4639: a GBR QoS flow uses the GBR or the Delay-critical
+         * GBR resource type, so both are GBR for 24501's checks */
+        if (in_table(t_gbr, ARRAY_LEN(t_gbr), i) ||
+            in_table(t_delay_critical, ARRAY_LEN(t_delay_critical), i))
+            want_cls = UE_QOS_5QI_GBR;
+        else if (in_table(t_non_gbr, ARRAY_LEN(t_non_gbr), i))
+            want_cls = UE_QOS_5QI_NON_GBR;
+        assert(ue_qos_5qi_class((uint8_t)i) == want_cls);
+    }
+}
+
+/* a flow description of `qfi` with the 5QI `five_qi` (< 0: none) and the
+ * rates of `mask`, applied with a second valid flow beside it */
+static void flow_judged(uint8_t qfi, int five_qi, uint32_t mask)
+{
     base_model();
-    rop_create(&q[0], 3, false, 30, 7, 1, 1);    /* no flow for QFI 7 */
-    fop_create(&fq[0], 4, 5);                    /* 5QI 5 with no rates */
-    apply(q, 1, fq, 1);
+    if (five_qi >= 0) {
+        fop_create(&fq[0], qfi, (uint8_t)five_qi);
+    } else {
+        memset(&fq[0], 0, sizeof(fq[0]));
+        fq[0].op = QF_CREATE;
+        fq[0].e_bit = true;
+        fq[0].qfi = fq[0].params.qfi = qfi;
+    }
+    fop_rates(&fq[0], mask);
+    fop_create(&fq[1], 62, 9);
+    apply(NULL, 0, fq, 2);
+}
+
+static void test_5qi_class_decides_b8_per_row(void)
+{
+    const uint32_t some = UE_QOS_FP_GFBR_UL | UE_QOS_FP_GFBR_DL | UE_QOS_FP_MFBR_UL;
+    const uint32_t all = some | UE_QOS_FP_MFBR_DL;
+
+    ue_qos_test_set_5qi_table(NULL);
+    for (unsigned i = 0; i < 256; i++) {
+        bool gbr = in_table(t_gbr, ARRAY_LEN(t_gbr), i) ||
+                   in_table(t_delay_critical, ARRAY_LEN(t_delay_critical), i);
+
+        /* an explicit 5QI is the flow's own, whatever its QFI (QFI 4 here,
+         * which is a GBR 5QI when it is used as one) */
+        flow_judged(4, (int)i, some);
+        if (gbr) {
+            expect(UE_QOS_MODIFY_REQ, 84, UE_QOS_ERR_B(8));
+            assert(res.n_repair_qfi == 1 && res.repair_qfi[0] == 4);
+        } else {
+            expect(UE_QOS_OK, 0, 0);
+        }
+        flow_judged(4, (int)i, all);
+        expect(UE_QOS_OK, 0, 0);
+    }
+}
+
+static void test_5qi_class_delay_critical_b8(void)
+{
+    ue_qos_test_set_5qi_table(NULL);
+    /* the only flow of the message lacks a parameter: rejected */
+    base_model();
+    fop_create(&fq[0], 20, 82);
+    fop_rates(&fq[0], UE_QOS_FP_GFBR_UL);
+    apply(NULL, 0, fq, 1);
+    expect(UE_QOS_REJECT, 84, UE_QOS_ERR_B(8));
+    expect_unchanged();
+    /* a Non-GBR 5QI (9) with no rate at all is no case */
+    fop_create(&fq[0], 20, 9);
+    apply(NULL, 0, fq, 1);
     expect(UE_QOS_OK, 0, 0);
-    assert(find_qri(&work_m, 3) >= 0 && find_flow_qfi(&work_m, 4) >= 0);
-    /* the hook backs the function, and NULL puts the empty table back */
+}
+
+static void test_5qi_explicit_wins_over_qfi(void)
+{
+    const uint32_t some = UE_QOS_FP_GFBR_UL;
+
+    ue_qos_test_set_5qi_table(NULL);
+    /* QFI 1 is a GBR 5QI, but the flow says 5QI 9 (Non-GBR) */
+    flow_judged(1, 9, some);
+    expect(UE_QOS_OK, 0, 0);
+    /* QFI 9 is Non-GBR, but the flow says 5QI 1 (GBR) and lacks rates */
+    flow_judged(9, 1, some);
+    expect(UE_QOS_MODIFY_REQ, 84, UE_QOS_ERR_B(8));
+    assert(res.n_repair_qfi == 1 && res.repair_qfi[0] == 9);
+}
+
+static void test_qfi_is_the_5qi_only_when_none_is_given(void)
+{
+    const uint32_t some = UE_QOS_FP_GFBR_UL;
+
+    ue_qos_test_set_5qi_table(NULL);
+    /* "If the QoS flow description does not include a 5QI, the UE determines
+     * this by using the QFI as the 5QI" (24501.txt:10905, 10977, 12134,
+     * 12888): QFI 1 to 4 are GBR 5QIs, 5 to 10 Non-GBR ones */
+    for (unsigned qfi = 1; qfi <= 63; qfi++) {
+        flow_judged((uint8_t)qfi, -1, some);
+        if (qfi == 1) {
+            /* the default rule of the model is bound to this description */
+            expect(UE_QOS_RELEASE_REQ, 84, UE_QOS_ERR_B(8));
+        } else if (qfi <= 4) {
+            expect(UE_QOS_MODIFY_REQ, 84, UE_QOS_ERR_B(8));
+            assert(res.repair_qfi[0] == qfi);
+        } else {
+            expect(UE_QOS_OK, 0, 0);
+        }
+    }
+}
+
+static void test_rule_qfi_as_5qi_for_a_flow_without_description(void)
+{
+    ue_qos_test_set_5qi_table(NULL);
+    /* b) 7 A): "by using the QoS rule's QFI as the 5QI" (24501.txt:10903,
+     * 10976, 12132, 12887): a rule on QFI 1 to 4 with no description is
+     * faulty, and on QFI 5 to 10 (Non-GBR) or any other it is not */
+    for (unsigned qfi = 1; qfi <= 20; qfi++) {
+        base_model();
+        rop_create(&q[0], 3, false, 30, (uint8_t)qfi, 1, 1);
+        rop_mod(&q[1], QR_MOD_NO_PF, 2, false);
+        q[1].has_prec = true;
+        q[1].prec = 21;
+        apply(q, 2, NULL, 0);
+        if (qfi == 1 || qfi == 2) {
+            /* the model has descriptions for QFI 1 and 2 */
+            expect(UE_QOS_OK, 0, 0);
+        } else if (qfi <= 4) {
+            expect(UE_QOS_MODIFY_REQ, 84, UE_QOS_ERR_B(7));
+            expect_one_repair_rule(3);
+        } else {
+            expect(UE_QOS_OK, 0, 0);
+        }
+    }
+}
+
+static void test_unlisted_5qi_is_not_diagnosed(void)
+{
+    ue_qos_test_set_5qi_table(NULL);
+    /* a 5QI the table does not list (non-standardized) gives no class: no
+     * error for want of parameters */
+    flow_judged(30, 128, UE_QOS_FP_GFBR_UL);
+    expect(UE_QOS_OK, 0, 0);
+    for (unsigned i = 0; i < 256; i++)
+        if (!in_table(t_gbr, ARRAY_LEN(t_gbr), i) &&
+            !in_table(t_non_gbr, ARRAY_LEN(t_non_gbr), i) &&
+            !in_table(t_delay_critical, ARRAY_LEN(t_delay_critical), i))
+            assert(ue_qos_5qi_class((uint8_t)i) == UE_QOS_5QI_UNKNOWN);
+    /* the hook still backs the function, and NULL puts the table back */
     set_classes(5, 6, 9);
     assert(ue_qos_5qi_class(5) == UE_QOS_5QI_GBR &&
            ue_qos_5qi_class(9) == UE_QOS_5QI_NON_GBR &&
            ue_qos_5qi_class(7) == UE_QOS_5QI_UNKNOWN);
     ue_qos_test_set_5qi_table(NULL);
-    assert(ue_qos_5qi_class(5) == UE_QOS_5QI_UNKNOWN);
+    assert(ue_qos_5qi_class(5) == UE_QOS_5QI_NON_GBR);
 }
 
 static void test_63224_c(void)
@@ -3243,7 +3393,14 @@ static void test_repair_merge(void)
            a.item == UE_QOS_ERR_B(1) && a.n_repair_qri == 1);
 }
 
-#define RUN(t) do { if (!want || !strcmp(want, #t)) { ran = 1; t(); \
+/* The tests that are not about the 5QI use rules on QFI 1 to 4 and flows that
+ * carry no description, which the table of TS 23.501 makes faulty (b) 7).
+ * Each test starts on a table where no 5QI is classified; the ones about the
+ * 5QI install their own, or NULL for the real table. */
+static const uint8_t no_classes[256];
+
+#define RUN(t) do { if (!want || !strcmp(want, #t)) { ran = 1; \
+                    ue_qos_test_set_5qi_table(no_classes); t(); \
                     if (want) printf("  %s ok\n", #t); } } while (0)
 
 int main(int argc, char **argv)
@@ -3317,7 +3474,13 @@ int main(int argc, char **argv)
     RUN(test_63224_b6);
     RUN(test_63224_b7);
     RUN(test_63224_b8);
-    RUN(test_63224_b7_b8_unknown_class_never_diagnoses);
+    RUN(test_5qi_table_follows_23501);
+    RUN(test_5qi_class_decides_b8_per_row);
+    RUN(test_5qi_class_delay_critical_b8);
+    RUN(test_5qi_explicit_wins_over_qfi);
+    RUN(test_qfi_is_the_5qi_only_when_none_is_given);
+    RUN(test_rule_qfi_as_5qi_for_a_flow_without_description);
+    RUN(test_unlisted_5qi_is_not_diagnosed);
     RUN(test_63224_c);
     RUN(test_63224_d1_in_message);
     RUN(test_63224_d1_outside_message);

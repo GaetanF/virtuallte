@@ -725,13 +725,18 @@ static void loopback_handle(struct loopback *lb, const uint8_t *wire,
             lb->ims_requests++;
         /* Authorized QoS rules (§9.11.4.13): the default rule, QRI 1, create,
          * DQR, one bidirectional match-all filter, precedence 255, QFI 1;
-         * Session-AMBR (§9.11.4.14): 1000 Mbps each way. */
-        uint8_t accept[] = { 0x7e,0,NAS_MSG_DL_NAS_TRANSPORT,1,0,30,
+         * Session-AMBR (§9.11.4.14): 1000 Mbps each way; Authorized QoS flow
+         * descriptions (IEI 79H, §9.11.4.12): QFI 1, create, E bit, one
+         * parameter, the 5QI (01H, one octet) 9. A default rule on QFI 1
+         * with no description would be a GBR flow without one, QFI 1 read
+         * as a 5QI (§6.4.1.3 b) 4). */
+        uint8_t accept[] = { 0x7e,0,NAS_MSG_DL_NAS_TRANSPORT,1,0,39,
                              0x2e,psi,pti,NAS_MSG_PDU_SESSION_EST_ACCEPT,
                              1,
                              0,9, 1,0,6,0x31,0x31,1,1,0xff,1,
                              6, 6,3,0xe8,6,3,0xe8,
-                             0x29,5,1,10,0,0,1 };
+                             0x29,5,1,10,0,0,1,
+                             0x79,0,6, 1,0x20,0x41,1,1,9 };
         send_protected(lb->fd, &lb->ue, 2, lb->seq++, accept, sizeof(accept),
                        &lb->keys);
         if (psi == 1) {
