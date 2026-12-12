@@ -77,6 +77,12 @@ struct core_runtime_context {
     uint32_t connect_start_attempt;
     uint64_t connect_deadline_ms;
     uint8_t connect_header[48];
+    /* Deferred packet service set: answered once registered (Attach) or
+     * once the registration has ended (Detach). */
+    bool packet_service_pending;
+    bool packet_service_attach;     /* the direction of the set */
+    uint64_t packet_service_deadline_ms;
+    uint8_t packet_service_header[48];
     bool notif_pending;
     bool notif_armed;
     bool ep0_get_in_progress;
@@ -210,6 +216,16 @@ static int bridge_request_connect_cb(void *user, const char *apn)
     return state_bridge_request_connect(apn);
 }
 
+/* The packet service set. Detach is the UE-initiated de-registration and
+ * also ends the host's wish for its data session: the host sends a CONNECT
+ * after an Attach (MBIM 1.0 errata-1 10.5.10.1), so an Attach never brings
+ * the session back by itself. */
+static int bridge_packet_service_set_cb(void *user, bool attach)
+{
+    (void)user;
+    return state_bridge_set_attach(attach, true);
+}
+
 static int bridge_request_disconnect_cb(void *user)
 {
     (void)user;
@@ -263,10 +279,20 @@ static void core_abandon_deferred_connect(const char *reason)
     g_core_ctx.connect_pending = false;
 }
 
+static void core_abandon_deferred_packet_service(const char *reason)
+{
+    if (!g_core_ctx.packet_service_pending)
+        return;
+    LOG_INF(CORE, "PACKET_SERVICE set tid=%u abandoned (%s)",
+            get_le32(&g_core_ctx.packet_service_header[8]), reason);
+    g_core_ctx.packet_service_pending = false;
+}
+
 void core_abandon_deferred_commands(const char *reason)
 {
     core_abandon_deferred_sms_send(reason);
     core_abandon_deferred_connect(reason);
+    core_abandon_deferred_packet_service(reason);
     /* The SessionId belonged to the dead host session; the next host binds
      * its own (the data PDU itself is left as it is). */
     g_modem_state.connect_session_bound = false;
@@ -323,6 +349,42 @@ static void core_complete_deferred_connect(void)
             get_le32(&g_core_ctx.connect_header[8]),
             g_core_ctx.connect_session_id, act_state, status, nw_error,
             expired ? " (deadline)" : "");
+}
+
+/* Answer a deferred packet service set: Attached once the UE is registered
+ * (Attach), Detached once its registration has ended (Detach), a failure
+ * carrying the state as it is when the attach wish was withdrawn meanwhile
+ * (a Detach set) or the deadline passed. The deadline ends the host's
+ * transaction only; the wish and the registration attempts go on, and the
+ * result reaches the host as a PACKET_SERVICE indication. */
+static void core_complete_deferred_packet_service(void)
+{
+    uint8_t resp[48 + 28];
+    uint32_t len, status = MBIM_STATUS_SUCCESS;
+    bool attach, attached;
+
+    if (!g_core_ctx.packet_service_pending)
+        return;
+    attach = g_core_ctx.packet_service_attach;
+    attached = g_modem_state.packet_attached;
+    if (attach ? attached : !attached) {
+        /* Done. */
+    } else if ((attach && !g_modem_state.attach_wanted) ||
+               core_now_ms() >= g_core_ctx.packet_service_deadline_ms) {
+        status = MBIM_STATUS_FAILURE;
+    } else {
+        return;
+    }
+    len = mbim_handlers_build_packet_service_done(
+        g_core_ctx.packet_service_header, status, attached, resp,
+        sizeof(resp));
+    mbim_resp_enqueue(resp, len, "packet_service_done");
+    g_core_ctx.packet_service_pending = false;
+    mbim_mark_notification_needed("packet_service_done");
+    LOG_INF(CORE, "PACKET_SERVICE %s set completed tid=%u %s",
+            attach ? "attach" : "detach",
+            get_le32(&g_core_ctx.packet_service_header[8]),
+            status == MBIM_STATUS_SUCCESS ? "done" : "failed");
 }
 
 /* MBIM OPEN: a new host session starts with no subscribe list (everything
@@ -1711,6 +1773,10 @@ static uint64_t core_ep0_tick(unsigned why)
     core_complete_deferred_connect();
     if (g_core_ctx.connect_pending)
         deadline = min_deadline(deadline, g_core_ctx.connect_deadline_ms);
+    core_complete_deferred_packet_service();
+    if (g_core_ctx.packet_service_pending)
+        deadline = min_deadline(deadline,
+                                g_core_ctx.packet_service_deadline_ms);
     /* After state_bridge_poll() and the deferred CONNECT: state events
      * then describe this tick's state, not the previous one's. */
     deadline = min_deadline(deadline, ctl_cmd_tick());
@@ -2122,6 +2188,8 @@ static void prepare_mbim_response(void)
             .request_connect = bridge_request_connect_cb,
             .request_disconnect = bridge_request_disconnect_cb,
             .set_radio = bridge_set_radio_cb,
+            .packet_service_set = bridge_packet_service_set_cb,
+            .packet_service_pending = g_core_ctx.packet_service_pending,
             .send_sms_ims = bridge_send_sms_ims_cb,
             .sms_enabled = state_bridge_sms_enabled(),
             .ims_enabled = state_bridge_ims_enabled(),
@@ -2176,6 +2244,19 @@ static void prepare_mbim_response(void)
             LOG_INF(CORE, "CONNECT deferred tid=%u session_id=%u %s",
                     deferred.tid, deferred.session_id,
                     deferred.activate ? "activate" : "deactivate");
+            return;
+        }
+
+        if (deferred.pending && deferred.kind == MBIM_DEFERRED_PACKET_SERVICE) {
+            g_core_ctx.packet_service_pending = true;
+            g_core_ctx.packet_service_attach = deferred.activate;
+            memcpy(g_core_ctx.packet_service_header, deferred.header,
+                   sizeof(g_core_ctx.packet_service_header));
+            g_core_ctx.packet_service_deadline_ms =
+                core_now_ms() + MBIM_PACKET_SERVICE_DEADLINE_MS;
+            last_mbim_resp_len = 0;
+            LOG_INF(CORE, "PACKET_SERVICE %s set deferred tid=%u",
+                    deferred.activate ? "attach" : "detach", deferred.tid);
             return;
         }
 

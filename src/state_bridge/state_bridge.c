@@ -23,12 +23,13 @@
 
 enum bridge_command_type {
     BRIDGE_RADIO, BRIDGE_REGISTER, BRIDGE_CONNECT, BRIDGE_DISCONNECT,
-    BRIDGE_IMS_RECYCLE
+    BRIDGE_IMS_RECYCLE, BRIDGE_ATTACH
 };
 
 struct bridge_command {
     enum bridge_command_type type;
     bool on;
+    bool end_data_wish;
     const char *apn;
     int result;
     bool done;
@@ -196,6 +197,16 @@ static void bridge_execute_commands(struct state_bridge *b)
             break;
         case BRIDGE_IMS_RECYCLE:
             cmd->result = ue_engine_request_ims_pdu_recycle(&b->engine);
+            break;
+        case BRIDGE_ATTACH:
+            /* The host's attach wish: the same entry as +CGATT. */
+            cmd->result = cmd->on ? ue_engine_request_attach(&b->engine)
+                                  : ue_engine_request_deregistration(&b->engine);
+            /* After the de-registration, whose local release has taken the
+             * sessions already: no Release Request leaves for the wish. */
+            if (cmd->result == 0 && !cmd->on && cmd->end_data_wish)
+                (void)ue_engine_set_desired(&b->engine, UE_SESS_INTERNET,
+                                            false, NULL);
             break;
         case BRIDGE_DISCONNECT:
             /* Data only: the radio, the registration and the IMS PDU stay. */
@@ -785,6 +796,7 @@ int state_bridge_poll(void)
      * 10.5.10): a PDU session that comes and goes does not change it, and
      * REGISTERED.NO-CELL-AVAILABLE keeps it, the registration being kept. */
     g_modem_state.packet_attached = g_modem_state.registered;
+    g_modem_state.attach_wanted = snap->host_attach_wanted;
     g_modem_state.serving_connected = g_modem_state.registered;
     g_modem_state.connect_activated = (snap->sm_state == UE_SM_ACTIVE);
     switch (snap->sm_state) {
@@ -921,6 +933,15 @@ int state_bridge_request_ims_pdu_recycle(void)
 {
     struct bridge_command cmd = { .type = BRIDGE_IMS_RECYCLE };
     LOG_INF(SBRG, "request_ims_pdu_recycle: IMS asks for its PDU session to be made again");
+    return bridge_submit(g_default_bridge, &cmd);
+}
+
+int state_bridge_set_attach(bool attach, bool end_data_wish)
+{
+    struct bridge_command cmd = { .type = BRIDGE_ATTACH, .on = attach,
+                                  .end_data_wish = end_data_wish };
+    LOG_INF(SBRG, "set_attach %s%s", attach ? "attach" : "detach",
+            end_data_wish && !attach ? ", data session no longer wanted" : "");
     return bridge_submit(g_default_bridge, &cmd);
 }
 

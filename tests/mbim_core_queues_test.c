@@ -811,6 +811,121 @@ static void stage_reject_state(uint32_t cause)
     pthread_mutex_unlock(&g_default_bridge->engine_lock);
 }
 
+/* Deferred packet service set: answered with the final state, once
+ * (errata 10.5.10.1: no Attaching or Detaching in a set response).
+ * g_modem_state is driven directly, as for the CONNECT. */
+static void arm_deferred_ps(uint32_t tid, bool attach, uint64_t deadline_ms)
+{
+    memset(g_core_ctx.packet_service_header, 0,
+           sizeof(g_core_ctx.packet_service_header));
+    put_le32(&g_core_ctx.packet_service_header[0], MBIM_COMMAND_MSG);
+    put_le32(&g_core_ctx.packet_service_header[8], tid);
+    memcpy(&g_core_ctx.packet_service_header[20], UUID_BASIC_CONNECT, 16);
+    put_le32(&g_core_ctx.packet_service_header[36], MBIM_CID_PACKET_SERVICE);
+    g_core_ctx.packet_service_pending = true;
+    g_core_ctx.packet_service_attach = attach;
+    g_core_ctx.packet_service_deadline_ms = deadline_ms;
+}
+
+/* The answer: status, and the PacketServiceState of the information buffer
+ * (carried on success and on a failure, whose NwError reads 0). */
+static void assert_packet_service_done(uint32_t tid, uint32_t status,
+                                       uint32_t state)
+{
+    uint8_t output[4096];
+    int n = mbim_resp_dequeue(output);
+
+    assert(n == 48 + 28 && get_le32(output) == MBIM_COMMAND_DONE);
+    assert(get_le32(output + 8) == tid);
+    assert(get_le32(output + 36) == MBIM_CID_PACKET_SERVICE);
+    assert(get_le32(output + 40) == status && get_le32(output + 44) == 28);
+    assert(get_le32(output + 48) == 0);         /* NwError */
+    assert(get_le32(output + 52) == state);
+    drain_responses();
+}
+
+static void test_deferred_packet_service_attach(void)
+{
+    struct modem_state saved = g_modem_state;
+
+    drain_responses();
+
+    /* Not registered yet: nothing is answered. */
+    g_modem_state.packet_attached = false;
+    g_modem_state.attach_wanted = true;
+    arm_deferred_ps(70, true, test_now_ms() + 60000);
+    core_complete_deferred_packet_service();
+    assert(g_core_ctx.packet_service_pending && mbim_resp_queue_empty());
+    /* Registered: one answer, Attached; nothing more on the next tick. */
+    g_modem_state.packet_attached = true;
+    core_complete_deferred_packet_service();
+    assert(!g_core_ctx.packet_service_pending);
+    assert_packet_service_done(70, MBIM_STATUS_SUCCESS, 2);
+    core_complete_deferred_packet_service();
+    assert(mbim_resp_queue_empty());
+
+    /* The attach wish withdrawn meanwhile: a failure, still Detached. */
+    g_modem_state.packet_attached = false;
+    arm_deferred_ps(71, true, test_now_ms() + 60000);
+    g_modem_state.attach_wanted = false;
+    core_complete_deferred_packet_service();
+    assert(!g_core_ctx.packet_service_pending);
+    assert_packet_service_done(71, MBIM_STATUS_FAILURE, 4);
+
+    /* The host's deadline: a failure, and the late registration answers
+     * nothing (the transaction is finished). */
+    g_modem_state.attach_wanted = true;
+    arm_deferred_ps(72, true, test_now_ms() - 1);
+    core_complete_deferred_packet_service();
+    assert(!g_core_ctx.packet_service_pending);
+    assert_packet_service_done(72, MBIM_STATUS_FAILURE, 4);
+    g_modem_state.packet_attached = true;
+    core_complete_deferred_packet_service();
+    assert(mbim_resp_queue_empty());
+
+    /* A host session reset drops the answer, never delivers it. */
+    g_modem_state.packet_attached = false;
+    arm_deferred_ps(73, true, test_now_ms() + 60000);
+    core_abandon_deferred_commands("test");
+    assert(!g_core_ctx.packet_service_pending);
+    g_modem_state.packet_attached = true;
+    core_complete_deferred_packet_service();
+    assert(mbim_resp_queue_empty());
+
+    g_modem_state = saved;
+}
+
+/* The Detach set waits for the registration to end, and answers Detached. */
+static void test_deferred_packet_service_detach(void)
+{
+    struct modem_state saved = g_modem_state;
+
+    drain_responses();
+
+    g_modem_state.packet_attached = true;
+    g_modem_state.attach_wanted = false;
+    arm_deferred_ps(80, false, test_now_ms() + 60000);
+    /* Still registered (a registration update delays the de-registration):
+     * nothing answered, and the withdrawn wish is no failure here. */
+    core_complete_deferred_packet_service();
+    assert(g_core_ctx.packet_service_pending && mbim_resp_queue_empty());
+    g_modem_state.packet_attached = false;
+    core_complete_deferred_packet_service();
+    assert(!g_core_ctx.packet_service_pending);
+    assert_packet_service_done(80, MBIM_STATUS_SUCCESS, 4);
+    core_complete_deferred_packet_service();
+    assert(mbim_resp_queue_empty());
+
+    /* The deadline: a failure that tells the state still attached. */
+    g_modem_state.packet_attached = true;
+    arm_deferred_ps(81, false, test_now_ms() - 1);
+    core_complete_deferred_packet_service();
+    assert(!g_core_ctx.packet_service_pending);
+    assert_packet_service_done(81, MBIM_STATUS_FAILURE, 2);
+
+    g_modem_state = saved;
+}
+
 /* Deferred CONNECT: answered on the real data PDU outcome, not on request.
  * g_modem_state is driven directly (core_complete_deferred_connect reads it
  * after state_bridge_poll in the real tick). */
@@ -1522,6 +1637,8 @@ int main(void)
     test_deferred_sms_send_lifecycle();
     test_learned_impu_is_not_sim_data();
     test_deferred_connect();
+    test_deferred_packet_service_attach();
+    test_deferred_packet_service_detach();
     test_at_activate_failures_write_nothing();
     test_voice_indications();
     test_srs_indications();

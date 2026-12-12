@@ -246,6 +246,9 @@ struct ue_engine_snapshot {
     /* What the host wants of each session (set by its commands alone, never
      * by a loss) and the count of its commands for the host's. */
     bool host_desired;
+    /* The host's attach wish (+CGATT, the MBIM packet service set): false
+     * after a detach until the host attaches again. */
+    bool host_attach_wanted;
     bool ims_desired;
     /* The IMS session's recovery, two states that are never one: the UE's
      * own bounded cycle is over (it tries no more until a retry event or a

@@ -50,6 +50,7 @@ struct modem_state {
     bool registered;                 /* 5GMM-REGISTERED */
     bool roaming;                    /* registered on a PLMN != home PLMN */
     bool packet_attached;
+    bool attach_wanted;              /* the host's attach wish (not a state) */
     bool serving_connected;
     bool connect_activated;          /* data PDU ACTIVE (data-plane gate) */
     /* MBIM SessionId the host activated the data session with. Owned by the

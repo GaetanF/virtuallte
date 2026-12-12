@@ -14,6 +14,7 @@ void modem_state_init_defaults(struct modem_state *st)
     st->registered = false;
     st->roaming = false;
     st->packet_attached = false;
+    st->attach_wanted = true;
     st->serving_connected = false;
     st->connect_activated = false;
     st->connect_session_id = 0;

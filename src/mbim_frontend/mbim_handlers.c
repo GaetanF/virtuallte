@@ -1040,6 +1040,58 @@ static void connect_reply(uint8_t *resp, uint32_t *resp_len, uint32_t status,
     *resp_len = 48 + MBIM_CONNECT_INFO_LEN;
 }
 
+/* MBIM_PACKET_SERVICE_INFO (errata Table 10-55) for an attached or
+ * detached packet service. uplinkspeed / downlinkspeed are 64-bit, written as
+ * low/high halves. */
+static void fill_packet_service_info(uint8_t *info, bool attached)
+{
+    struct mbim_basic_connect_packet_service *ps =
+        (struct mbim_basic_connect_packet_service *)info;
+    uint8_t *ul = (uint8_t *)&ps->uplinkspeed;
+    uint8_t *dl = (uint8_t *)&ps->downlinkspeed;
+
+    put_le32(&ps->nwerror, 0);
+    put_le32(&ps->packetservicestate,
+             attached ? MBIM_PACKET_SERVICE_STATE_ATTACHED
+                      : MBIM_PACKET_SERVICE_STATE_DETACHED);
+    put_le32(&ps->highestavailabledataclass, attached ? 0x20 : 0);
+    put_le32(&ul[0], attached ? 50000000u : 0u);
+    put_le32(&ul[4], 0);
+    put_le32(&dl[0], attached ? 100000000u : 0u);
+    put_le32(&dl[4], 0);
+}
+
+uint32_t mbim_handlers_build_packet_service_done(const uint8_t header[48],
+                                                 uint32_t status, bool attached,
+                                                 uint8_t *out, uint32_t cap)
+{
+    /* A failure carries the information buffer too, NwError 0 (errata
+     * 10.5.10.8). */
+    uint32_t info_len = (uint32_t)sizeof(struct mbim_basic_connect_packet_service);
+
+    if (cap < 48 + info_len)
+        return 0;
+    memcpy(out, header, 48);
+    put_le32(&out[0], MBIM_COMMAND_DONE);
+    put_le32(&out[4], 48 + info_len);
+    put_le32(&out[12], 1);
+    put_le32(&out[40], status);
+    put_le32(&out[44], info_len);
+    if (info_len)
+        fill_packet_service_info(&out[48], attached);
+    return 48 + info_len;
+}
+
+/* COMMAND_DONE with a status and no InformationBuffer. */
+static bool mbim_status_only(uint8_t *resp, uint32_t *resp_len, uint32_t status)
+{
+    put_le32(&resp[40], status);
+    put_le32(&resp[4], 48);
+    put_le32(&resp[44], 0);
+    *resp_len = 48;
+    return true;
+}
+
 static bool connect_defer(const uint8_t *cmd, const struct modem_state *state,
                           const struct mbim_connect_request *req,
                           struct mbim_deferred_command *deferred,
@@ -1475,26 +1527,64 @@ bool mbim_handlers_handle_command(const uint8_t *cmd,
             return true;
         }
     } else if (cid == MBIM_CID_PACKET_SERVICE) {
-        /* struct mbim_basic_connect_packet_service (28B fixed). uplinkspeed /
-         * downlinkspeed are 64-bit; written as low/high halves. */
-        struct mbim_basic_connect_packet_service *ps =
-            (struct mbim_basic_connect_packet_service *)&resp[48];
-        uint8_t *ul = (uint8_t *)&ps->uplinkspeed;
-        uint8_t *dl = (uint8_t *)&ps->downlinkspeed;
+        /* MBIM_PACKET_SERVICE_INFO, 28 bytes fixed. */
+        const uint32_t info_len =
+            (uint32_t)sizeof(struct mbim_basic_connect_packet_service);
+        bool attached = state->packet_attached;
 
-        LOG_DBG(MBIM, "PACKET_SERVICE query");
-        put_le32(&ps->nwerror, 0);
-        put_le32(&ps->packetservicestate,
-                 state->packet_attached ? MBIM_PACKET_SERVICE_STATE_ATTACHED
-                                        : MBIM_PACKET_SERVICE_STATE_DETACHED);
-        put_le32(&ps->highestavailabledataclass, state->packet_attached ? 0x20 : 0);
-        put_le32(&ul[0], state->packet_attached ? 50000000u : 0u);  /* uplink lo */
-        put_le32(&ul[4], 0);                                        /* uplink hi */
-        put_le32(&dl[0], state->packet_attached ? 100000000u : 0u); /* downlink lo */
-        put_le32(&dl[4], 0);                                        /* downlink hi */
-        put_le32(&resp[4], 48 + (uint32_t)sizeof(*ps));
-        put_le32(&resp[44], (uint32_t)sizeof(*ps));
-        *resp_len = 48 + (uint32_t)sizeof(*ps);
+        if (cmd_type != 0) {
+            /* MBIM_SET_PACKET_SERVICE (errata Table 10-54). The answer is
+             * the final state: a set is not answered with Attaching or
+             * Detaching (errata 10.5.10.1). */
+            uint32_t action;
+            bool attach;
+
+            if (ib_len < 4 || cmd_len < 52)
+                return mbim_status_only(resp, resp_len,
+                                        MBIM_STATUS_INVALID_PARAMETERS);
+            action = get_le32(&cmd[48]);
+            if (action > 1u)
+                return mbim_status_only(resp, resp_len,
+                                        MBIM_STATUS_INVALID_PARAMETERS);
+            attach = action == 0u;
+            LOG_DBG(MBIM, "PACKET_SERVICE set %s", attach ? "attach" : "detach");
+            if (!actions || !actions->packet_service_set)
+                return mbim_status_only(resp, resp_len,
+                                        MBIM_STATUS_NO_DEVICE_SUPPORT);
+            /* One transaction at a time: a set while one waits is busy. */
+            if (actions->packet_service_pending)
+                return mbim_status_only(resp, resp_len, MBIM_STATUS_BUSY);
+            /* Nothing can attach with the radio off, and nothing is
+             * recorded as the host's wish (errata 10.5.10.8). */
+            if (attach && !state->radio_sw_on)
+                return mbim_status_only(resp, resp_len,
+                                        MBIM_STATUS_RADIO_POWER_OFF);
+            if (actions->packet_service_set(actions->user, attach) != 0)
+                return mbim_status_only(resp, resp_len, MBIM_STATUS_FAILURE);
+            if (attach == state->registered) {
+                /* Already in the requested state. */
+                attached = attach;
+            } else {
+                /* The answer is the final state: it waits for the
+                 * registration (attach) or its end (detach). */
+                if (!deferred)
+                    return mbim_status_only(resp, resp_len, MBIM_STATUS_FAILURE);
+                deferred->pending = true;
+                deferred->kind = MBIM_DEFERRED_PACKET_SERVICE;
+                deferred->tid = get_le32(&cmd[8]);
+                deferred->cid = MBIM_CID_PACKET_SERVICE;
+                deferred->activate = attach;
+                memcpy(deferred->header, cmd, sizeof(deferred->header));
+                *resp_len = 0;
+                return true;
+            }
+        } else {
+            LOG_DBG(MBIM, "PACKET_SERVICE query");
+        }
+        fill_packet_service_info(&resp[48], attached);
+        put_le32(&resp[4], 48 + info_len);
+        put_le32(&resp[44], info_len);
+        *resp_len = 48 + info_len;
         return true;
     } else if (cid == MBIM_CID_SIGNAL_STATE) {
         put_le32(&resp[4], 48);

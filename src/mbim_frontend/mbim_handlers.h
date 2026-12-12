@@ -16,6 +16,9 @@ struct mbim_handler_actions {
     int (*request_connect)(void *user, const char *apn);
     int (*request_disconnect)(void *user);
     void (*set_radio)(void *user, bool on);
+    /* The packet service set (Attach or Detach): the host's attach wish,
+     * shared with +CGATT. 0 on success. */
+    int (*packet_service_set)(void *user, bool attach);
     /* SMS over IMS (IMS-only). Returns 0 on success and fills *reference. */
     int (*send_sms_ims)(void *user, const uint8_t *pdu, uint32_t pdu_len,
                         uint32_t *reference);
@@ -23,6 +26,7 @@ struct mbim_handler_actions {
     bool ims_enabled;
     bool ims_registered;
     bool connect_pending;     /* a deferred CONNECT awaits completion */
+    bool packet_service_pending; /* a deferred Attach set awaits completion */
     /* VirtualLTE voice service (mbim_voice.h); NULL or !enabled: not
      * announced in DEVICE_SERVICES, commands answer NO_DEVICE_SUPPORT. */
     const struct mbim_voice_ops *voice;
@@ -57,7 +61,14 @@ enum mbim_deferred_kind {
     MBIM_DEFERRED_NONE = 0,
     MBIM_DEFERRED_SMS_SEND,
     MBIM_DEFERRED_CONNECT,
+    MBIM_DEFERRED_PACKET_SERVICE,
 };
+
+/* Bound on a deferred packet service Attach set: the host's own timeout for
+ * a command is shorter than a registration that retries under T3502, so the
+ * transaction ends here with a failure; the attach wish stands and the state
+ * follows by indication. */
+#define MBIM_PACKET_SERVICE_DEADLINE_MS 55000u
 
 struct mbim_deferred_command {
     bool pending;
@@ -88,6 +99,14 @@ bool mbim_handlers_handle_command(const uint8_t *cmd,
 uint32_t mbim_handlers_build_sms_send_done(const uint8_t header[48],
                                            uint32_t status, uint8_t tp_mr,
                                            uint8_t *out, uint32_t cap);
+
+/* COMMAND_DONE for a deferred packet service set, from the command header:
+ * MBIM_PACKET_SERVICE_INFO (NwError 0, the attached or detached state) with
+ * the status given, a failure included. Returns the length, 0 if cap is too
+ * small. */
+uint32_t mbim_handlers_build_packet_service_done(const uint8_t header[48],
+                                                 uint32_t status, bool attached,
+                                                 uint8_t *out, uint32_t cap);
 
 /* Internal SMS store: incoming SMS PDUs delivered to the host via SMS_READ. */
 bool mbim_handlers_sms_store_append(const uint8_t *pdu, uint32_t pdu_len,

@@ -336,6 +336,7 @@ struct loopback {
     int dereg_switch_off;    /* ... of them with the switch-off bit */
     int last_setup_cause;    /* establishment cause of the last RRCSetupRequest */
     bool answer_sr;          /* a Service Request is answered with an Accept */
+    bool accept_dereg;           /* answers a UE de-registration (§5.5.2.2.2) */
     int sr_accepts;          /* Service Accepts sent */
     /* A core that holds the UE's context answers a registration update
      * (integrity protected, 5G-GUTI) with a protected Accept that lists PSI
@@ -620,6 +621,18 @@ static void loopback_handle(struct loopback *lb, const uint8_t *wire,
         lb->dereg_requests++;
         if (plen >= 4 && (plain[3] & 0x08))     /* §9.11.3.20, bit 4 */
             lb->dereg_switch_off++;
+        if (lb->accept_dereg && lb->security) {
+            static const uint8_t accept[] = { 0x7e, 0x00,
+                                              NAS_MSG_DEREGISTRATION_ACCEPT_UE };
+            static const uint8_t rrc_release[] = { 0x10, 0x00 };
+
+            send_protected(lb->fd, &lb->ue, 2, lb->seq++, accept,
+                           sizeof(accept), &lb->keys);
+            /* The network then releases the signalling connection. */
+            send_rrc(lb->fd, &lb->ue, UE_RRC_CHANNEL_DL_DCCH, rrc_release,
+                     sizeof(rrc_release));
+            lb->setup = lb->setup_complete = false;
+        }
     }
     if (plain[0] == 0x7e && plain[1] == 0 && plain[2] == NAS_MSG_REGISTRATION_REQUEST &&
         !lb->core_silent) {
@@ -2275,6 +2288,96 @@ static void test_no_cell_keeps_attached(void)
     close(lb.fd);
 }
 
+static bool ims_up(const struct loopback *lb)
+{
+    return lb->ims;
+}
+
+static bool registered_now(const struct loopback *lb)
+{
+    struct ue_engine_snapshot snap;
+
+    (void)lb;
+    return state_bridge_get_snapshot(&snap) == 0 &&
+           snap.mm_state == UE_MM_REGISTERED_HOME;
+}
+
+/*
+ * The MBIM packet service set shares the host's attach wish with +CGATT:
+ * Detach releases the sessions and de-registers, nothing registers again
+ * until the host attaches; Attach registers. The snapshot's attach wish is
+ * what +CGATT? reads, so it agrees with the set at every step.
+ */
+static void test_packet_service_set_and_cgatt_agree(void)
+{
+    struct loopback lb = { .seq = 1, .sub = &default_subscriber,
+                           .auth_failure_cause = -1 };
+    enum mbim_bridge_indication seq[16];
+    struct ue_engine_snapshot snap;
+    bool down = false;
+    int n, regs, est;
+
+    /* The core knows the UE's 5G-GUTI and security context, kept through
+     * the detach, when it registers again. */
+    lb.accept_guti = lb.update_known = lb.answer_sr = lb.accept_dereg = true;
+    start_registered(&lb);
+    assert(state_bridge_get_snapshot(&snap) == 0 && snap.host_attach_wanted);
+    regs = lb.registration_requests;
+
+    assert(state_bridge_set_attach(false, true) == 0);
+    for (int i = 0; i < 300 && !down; ++i) {
+        const struct timespec delay = { 0, 10000000 };
+
+        (void)loopback_pump(&lb, 10, NULL);
+        assert(state_bridge_get_snapshot(&snap) == 0);
+        down = snap.mm_state != UE_MM_REGISTERED_HOME;
+        if (!down)
+            nanosleep(&delay, NULL);
+    }
+    assert(down);
+    assert(!snap.host_attach_wanted);
+    assert(snap.sm_state == UE_SM_INACTIVE && !snap.ims_pdu_active);
+    n = drain_indications(seq, 16);
+    assert(!g_modem_state.attach_wanted && !g_modem_state.packet_attached);
+    assert(count_ind(seq, n, MBIM_BRIDGE_IND_PACKET_DETACHED) == 1);
+    /* No automatic registration while detached. */
+    (void)loopback_pump(&lb, 3000, NULL);
+    assert(lb.registration_requests == regs);
+    assert(state_bridge_get_snapshot(&snap) == 0);
+    assert(snap.mm_state != UE_MM_REGISTERED_HOME && !snap.host_attach_wanted);
+    assert(drain_indications(seq, 16) == 0);
+
+    lb.setup = lb.setup_complete = lb.auth = lb.security = false;
+    lb.internet = lb.ims = false;
+    est = lb.internet_est;
+    assert(state_bridge_set_attach(true, true) == 0);
+    assert(loopback_pump(&lb, 10000, registered_now));
+    assert(lb.registration_requests > regs);
+    /* The attach registers and the IMS session follows its own wish; the
+     * host's data session is not activated again without a CONNECT. */
+    /* The core releases nothing after the Accept: the sessions wait for
+     * T3540 (24501 5.3.1.3), 10 s, then a Service Request on a new RRC
+     * connection. */
+    lb.setup = lb.setup_complete = false;
+    assert(loopback_pump(&lb, 20000, ims_up));
+    assert(lb.ims && !lb.internet && lb.internet_est == est);
+    assert(state_bridge_get_snapshot(&snap) == 0);
+    assert(snap.host_attach_wanted && !snap.host_desired &&
+           snap.sm_state == UE_SM_INACTIVE);
+    n = drain_indications(seq, 16);
+    assert(g_modem_state.attach_wanted && g_modem_state.packet_attached);
+    assert(count_ind(seq, n, MBIM_BRIDGE_IND_PACKET_ATTACHED) == 1);
+    assert(!g_modem_state.connect_activated);
+    /* The CONNECT brings it back. */
+    assert(state_bridge_request_connect("internet") == 0);
+    assert(loopback_pump(&lb, 20000, both_up));
+    assert(lb.internet_est == est + 1);
+    printf("  packet service detach then attach: no registration while "
+           "detached, one Detached, one Attached ok\n");
+    state_bridge_shutdown_default();
+    close(lb.fd);
+}
+
 int main(void)
 {
     /* No engine backstop: every wake-up and deadline must be real. */
@@ -2311,5 +2414,6 @@ int main(void)
     test_session_release_keeps_packet_attached();
     test_deregistration_sends_detached();
     test_no_cell_keeps_attached();
+    test_packet_service_set_and_cgatt_agree();
     return 0;
 }

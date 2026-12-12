@@ -90,6 +90,18 @@ int state_bridge_request_register(void);
 int state_bridge_request_connect(const char *apn);
 int state_bridge_request_disconnect(void);
 /*
+ * The host attaches (true) or detaches (false) the UE: the MBIM packet
+ * service set and +CGATT share this entry. Detach releases the PDU sessions
+ * locally and de-registers (ue_engine_request_deregistration), with no
+ * automatic registration afterwards; attach allows and requests the
+ * registration (ue_engine_request_attach) and never activates the host
+ * session by itself. With end_data_wish a detach also ends the host's wish
+ * for its data session, so that it returns only through a CONNECT (the MBIM
+ * Detach; +CGATT keeps the wish). Posted as a bridge command, executed on
+ * the engine thread.
+ */
+int state_bridge_set_attach(bool attach, bool end_data_wish);
+/*
  * IMS asks for its PDU session to be made again: posted as a bridge command
  * and executed on the engine thread (ue_engine_request_ims_pdu_recycle).
  * 0 accepted; -EBUSY an IMS 5GSM procedure runs or a back-off blocks (retry

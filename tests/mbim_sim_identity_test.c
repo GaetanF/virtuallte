@@ -89,6 +89,156 @@ static void test_packet_service_query_attached_is_2(void)
     assert(rd32(resp + 48 + 4) == 2);
 }
 
+/* The PACKET_SERVICE set (MBIM_SET_PACKET_SERVICE, errata Table 10-54:
+ * PacketServiceAction, Attach 0 / Detach 1, Table 10-52). The response is
+ * MBIM_PACKET_SERVICE_INFO, and a set is answered only once the attach or
+ * detach is done, never with Attaching or Detaching (errata 10.5.10.1). */
+struct ps_calls {
+    int calls;
+    bool attach;
+    int result;
+};
+
+static int ps_set_cb(void *user, bool attach)
+{
+    struct ps_calls *c = user;
+
+    c->calls++;
+    c->attach = attach;
+    return c->result;
+}
+
+static uint32_t run_ps_set(struct modem_state *st, uint32_t action,
+                           struct ps_calls *calls, bool pending,
+                           struct mbim_deferred_command *deferred)
+{
+    uint8_t cmd[64] = {0};
+    struct mbim_handler_actions a = {
+        .packet_service_set = ps_set_cb,
+        .packet_service_pending = pending,
+        .user = calls,
+    };
+
+    wr32(cmd, MBIM_COMMAND_MSG);
+    wr32(cmd + 4, 52);
+    wr32(cmd + 8, 11);
+    wr32(cmd + 12, 1);
+    memcpy(cmd + 20, UUID_BASIC_CONNECT, 16);
+    wr32(cmd + 36, MBIM_CID_PACKET_SERVICE);
+    wr32(cmd + 40, 1);
+    wr32(cmd + 44, 4);
+    wr32(cmd + 48, action);
+    rlen = 0xdeadbeef;
+    assert(mbim_handlers_handle_command(cmd, 52, st, &a, resp, &rlen, NULL,
+                                        deferred));
+    return deferred && deferred->pending ? 0xffffffffu : rd32(resp + 40);
+}
+
+static void test_packet_service_set_attach_when_deregistered_registers(void)
+{
+    struct modem_state st;
+    struct ps_calls calls = {0};
+    struct mbim_deferred_command d = {0};
+
+    modem_state_init_defaults(&st);
+    st.radio_sw_on = true;
+    st.registered = false;
+    st.packet_attached = false;
+    /* The attach wish is taken at once; the answer waits for the
+     * registration (no Attaching in a set response). */
+    assert(run_ps_set(&st, 0, &calls, false, &d) == 0xffffffffu);
+    assert(calls.calls == 1 && calls.attach);
+    assert(d.pending && d.kind == MBIM_DEFERRED_PACKET_SERVICE);
+    assert(d.activate && d.tid == 11 && d.cid == MBIM_CID_PACKET_SERVICE);
+    assert(rd32(d.header + 8) == 11 && rd32(d.header + 36) == MBIM_CID_PACKET_SERVICE);
+    assert(rlen == 0);
+}
+
+static void test_packet_service_set_attach_when_registered_answers_attached(void)
+{
+    struct modem_state st;
+    struct ps_calls calls = {0};
+    struct mbim_deferred_command d = {0};
+
+    modem_state_init_defaults(&st);
+    st.radio_sw_on = true;
+    st.registered = true;
+    st.packet_attached = true;
+    assert(run_ps_set(&st, 0, &calls, false, &d) == MBIM_STATUS_SUCCESS);
+    assert(calls.calls == 1 && calls.attach && !d.pending);
+    assert(rlen == 48 + 28 && rd32(resp + 44) == 28);
+    assert(rd32(resp + 48) == 0);       /* NwError */
+    assert(rd32(resp + 48 + 4) == 2);   /* Attached */
+    assert(rd32(resp + 48 + 8) == 0x20);
+}
+
+/* A set is answered once the detach is done, never with Detaching (3)
+ * (errata 10.5.10.1): while the registration stands, the answer waits. */
+static void test_packet_service_set_detach_deregisters(void)
+{
+    struct modem_state st;
+    struct ps_calls calls = {0};
+    struct mbim_deferred_command d = {0};
+
+    modem_state_init_defaults(&st);
+    st.radio_sw_on = true;
+    st.registered = true;
+    st.packet_attached = true;
+    assert(run_ps_set(&st, 1, &calls, false, &d) == 0xffffffffu);
+    assert(calls.calls == 1 && !calls.attach);
+    assert(d.pending && d.kind == MBIM_DEFERRED_PACKET_SERVICE && !d.activate);
+    assert(d.tid == 11 && rlen == 0);
+    /* Already detached: Detached (4) at once, no data class. */
+    memset(&d, 0, sizeof(d));
+    st.registered = false;
+    st.packet_attached = false;
+    assert(run_ps_set(&st, 1, &calls, false, &d) == MBIM_STATUS_SUCCESS);
+    assert(calls.calls == 2 && !calls.attach && !d.pending);
+    assert(rd32(resp + 48 + 4) == 4);
+    assert(rd32(resp + 48 + 8) == 0);
+}
+
+static void test_packet_service_set_refusals(void)
+{
+    struct modem_state st;
+    struct ps_calls calls = {0};
+    struct mbim_deferred_command d = {0};
+
+    modem_state_init_defaults(&st);
+    st.radio_sw_on = true;
+    /* An action outside Table 10-52 changes nothing. */
+    assert(run_ps_set(&st, 2, &calls, false, &d) == MBIM_STATUS_INVALID_PARAMETERS);
+    assert(calls.calls == 0 && rlen == 48);
+    /* A second set while one waits is busy: one final response per
+     * transaction, the first one's. */
+    assert(run_ps_set(&st, 0, &calls, true, &d) == MBIM_STATUS_BUSY);
+    assert(run_ps_set(&st, 1, &calls, true, &d) == MBIM_STATUS_BUSY);
+    assert(calls.calls == 0 && !d.pending);
+    /* The engine refusing (no bridge) is a failure, not a state. */
+    calls.result = -1;
+    assert(run_ps_set(&st, 1, &calls, false, &d) == MBIM_STATUS_FAILURE);
+    assert(rlen == 48);
+}
+
+/* The radio is off: the attach cannot be done, and the answer says so at
+ * once (errata 10.5.10.8, MBIM_STATUS_RADIO_POWER_OFF = 20, Table 9-15
+ * mbim10-errata1.txt:3014). Nothing is recorded as the host's wish. */
+static void test_packet_service_set_attach_radio_off(void)
+{
+    struct modem_state st;
+    struct ps_calls calls = {0};
+    struct mbim_deferred_command d = {0};
+
+    modem_state_init_defaults(&st);
+    st.radio_sw_on = false;
+    assert(run_ps_set(&st, 0, &calls, false, &d) == 20u);
+    assert(calls.calls == 0 && !d.pending && rlen == 48);
+    /* A detach with the radio off is still taken (nothing to wait for). */
+    assert(run_ps_set(&st, 1, &calls, false, &d) == MBIM_STATUS_SUCCESS);
+    assert(calls.calls == 1 && !calls.attach);
+    assert(rd32(resp + 48 + 4) == 4);
+}
+
 int main(void)
 {
     struct modem_state st;
@@ -97,6 +247,11 @@ int main(void)
 
     test_packet_service_query_detached_is_4();
     test_packet_service_query_attached_is_2();
+    test_packet_service_set_attach_when_deregistered_registers();
+    test_packet_service_set_attach_when_registered_answers_attached();
+    test_packet_service_set_detach_deregisters();
+    test_packet_service_set_refusals();
+    test_packet_service_set_attach_radio_off();
 
     modem_state_init_defaults(&st);
     st.sim_ready = true;
