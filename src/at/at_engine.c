@@ -967,7 +967,9 @@ static enum res cmd_cgact(struct at_engine *at, enum variant var, const struct a
         const char *apn = at->ctx[cid].apn[0] ? at->ctx[cid].apn : at->cfg.default_apn;
         int rc;
 
-        if (ctx_up(at, &v, cid))
+        /* Up and wanted is the state asked for; up with the wish withdrawn
+         * (its release waits for the connection) is a request to make. */
+        if (ctx_up(at, &v, cid) && v.data_desired)
             return R_OK;
         if (!v.sim_ready)
             return cme(at, 10);

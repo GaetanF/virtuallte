@@ -128,7 +128,7 @@ void mbim_connect_decide(const struct modem_state *st,
     /* Activated is told once the user path is there, not when the NAS
      * session is ACTIVE: with no path yet the Set joins the session and
      * waits for it. */
-    if (st->data_state == MODEM_DATA_ACTIVE && st->data_up) {
+    if (st->data_state == MODEM_DATA_ACTIVE && st->data_up && st->data_desired) {
         reply(out, MBIM_STATUS_SUCCESS, MBIM_ACTIVATION_STATE_ACTIVATED);
         return;
     }

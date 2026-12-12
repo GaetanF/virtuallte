@@ -663,6 +663,24 @@ static void test_connect_with_the_radio_off(void)
     printf("  CONNECT with the radio off: RADIO_POWER_OFF, nothing taken, Deactivate answered ok\n");
 }
 
+/* An Activate for a session that is up while the wish is withdrawn (its
+ * release waits for the connection) is a request, not "already activated":
+ * it writes the wish. */
+static void test_activate_with_a_withdrawn_wish_starts(void)
+{
+    struct modem_state st;
+    struct mbim_connect_request req = { .session_id = 0, .activate = true };
+    struct mbim_connect_decision d;
+
+    base_state(&st, MODEM_DATA_ACTIVE);
+    mbim_connect_decide(&st, &req, false, false, 0, &d);
+    assert(d.action == MBIM_CONNECT_ACT_REPLY);
+    st.data_desired = false;
+    mbim_connect_decide(&st, &req, false, false, 0, &d);
+    assert(d.action == MBIM_CONNECT_ACT_START);
+    printf("  Activate with the wish withdrawn starts the request ok\n");
+}
+
 int main(void)
 {
     test_parse();
@@ -676,6 +694,7 @@ int main(void)
     test_set_joining_an_attempt_sees_its_reject();
     test_set_ends_when_the_wish_is_taken_over();
     test_connect_with_the_radio_off();
+    test_activate_with_a_withdrawn_wish_starts();
     printf("mbim_connect_test: OK\n");
     return 0;
 }

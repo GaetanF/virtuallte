@@ -538,6 +538,52 @@ static void test_cgev_radio_cycle(void)
     assert(!strcmp(drain(), ""));
 }
 
+/* The wish withdrawn (the release waits for the connection) and a +CGACT=1
+ * again: not an "already in that state" OK that leaves the session to be
+ * released, but a request that writes the wish. */
+static void test_cgact1_after_a_withdrawn_wish_asks_again(void)
+{
+    reset_modem();
+    session_up();
+    m.v.data_desired = false;
+    new_session();
+    expect("AT+CGACT=1,1", "");
+    assert(m.connect_calls == 1);
+    m.v.data_desired = true;
+    tick(2);
+    assert(!strcmp(drain(), "\r\nOK\r\n"));
+    /* With the wish standing it is the shortcut. */
+    expect("AT+CGACT=1,1", "\r\nOK\r\n");
+    assert(m.connect_calls == 1);
+}
+
+/* One AT host, a link loss: +CGACT=0 cannot be carried out (the release waits
+ * for the connection) and ends at its deadline; the session is still up and
+ * announced. +CGACT=1 then is a request, not an OK that leaves the release to
+ * run. */
+static void test_cgact0_deadline_then_cgact1_keeps_the_session(void)
+{
+    int cc;
+
+    reset_modem();
+    session_up();
+    m.v.data_desired = true;
+    new_session();
+    expect("AT+CMEE=1", "\r\nOK\r\n");
+    expect("AT+CGACT=0,1", "");
+    assert(m.disconnect_calls == 1);
+    m.v.data_desired = false;                   /* the wish written, no release yet */
+    tick(6100);
+    assert(!strcmp(drain(), "\r\n+CME ERROR: 148\r\n"));
+    cc = m.connect_calls;
+    expect("AT+CGACT=1,1", "");
+    assert(m.connect_calls == cc + 1);          /* the wish is written again */
+    m.v.data_desired = true;
+    tick(2);
+    assert(!strcmp(drain(), "\r\nOK\r\n"));
+    assert(m.v.session_up && m.v.data_state == AT_DATA_ACTIVE);
+}
+
 /* The host deactivates the context: the UE ended the session. */
 static void test_cgev_me_on_host_deactivate(void)
 {
@@ -727,6 +773,7 @@ static void test_pdp(void)
     tick(1);
     assert(!strcmp(drain(), "\r\nOK\r\n"));
     expect("AT+CGACT?", "\r\n+CGACT: 1,0\r\n+CGACT: 2,1\r\n\r\nOK\r\n");
+    m.v.data_desired = true;                        /* the wish stands */
     expect("AT+CGACT=1,2", "\r\nOK\r\n");            /* already active */
 
     /* The other frontend (or another APN) holds the data PDU. */
@@ -823,6 +870,7 @@ static void test_cgact_waits_for_the_user_path(void)
     m.v.session_up = false;
     tick(2);
     expect("AT+CGACT?", "\r\n+CGACT: 1,1\r\n\r\nOK\r\n");
+    m.v.data_desired = true;                        /* the wish stands */
     expect("AT+CGACT=1,1", "\r\nOK\r\n");             /* already in that state */
 
     /* A new generation established without its path was told nothing: the
@@ -1678,6 +1726,8 @@ int main(void)
     test_cgact_with_the_radio_off();
     test_cgact_waiting_when_the_radio_goes_off();
     test_cgev_radio_cycle();
+    test_cgact1_after_a_withdrawn_wish_asks_again();
+    test_cgact0_deadline_then_cgact1_keeps_the_session();
     test_cgev_me_on_host_deactivate();
     test_cgev_me_act_waits_for_the_user_path();
     test_cgpaddr_current_ip();

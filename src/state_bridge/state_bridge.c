@@ -1066,13 +1066,29 @@ static void bridge_publish_baseline(struct state_bridge *b,
  * host was told was Activated, and only that: a radio link lost with the
  * session kept announces nothing, nor does its recovery.
  */
+/*
+ * The host's session as the host may be told it: ACTIVE with its user path,
+ * and wanted. A session whose wish was withdrawn (its release waits for the
+ * N1 connection, the path may come back meanwhile) is not newly announced nor
+ * read as up; one the host was already told, in the same generation, keeps
+ * its state until it ends.
+ */
+static bool bridge_host_session_up(const struct state_bridge *b,
+                                   const struct ue_engine_snapshot *s)
+{
+    if (s->sm_state != UE_SM_ACTIVE || !s->host_up_available)
+        return false;
+    return s->host_desired ||
+           (b->pub.connect_active && s->host_session_gen == b->pub.session_gen);
+}
+
 static void bridge_queue_indications(struct state_bridge *b,
                                      const struct ue_engine_snapshot *s)
 {
     int reg = bridge_reg_state(s);
     bool attached = s->mm_state == UE_MM_REGISTERED_HOME;
-    bool up = s->sm_state == UE_SM_ACTIVE && s->host_up_available;
     bool ended = s->host_session_gen != b->pub.session_gen;
+    bool up;
     bool activated = false;
 
     if (s->mm_gen != b->pub.mm_gen)
@@ -1116,6 +1132,9 @@ static void bridge_queue_indications(struct state_bridge *b,
                         s->host_end_cause);
         b->pub.connect_active = false;
     }
+    /* After the end above: a session of a new generation is announced only
+     * while the host wants it. */
+    up = bridge_host_session_up(b, s);
     if (!b->pub.connect_active && up) {
         ind_enqueue_arg(b, MBIM_BRIDGE_IND_CONNECT_ACTIVATED,
                         s->host_session_gen);
@@ -1188,8 +1207,7 @@ int state_bridge_poll(void)
      * writer taking it away ends it. */
     if (!snap->host_desired)
         g_modem_state.connect_wish = false;
-    g_modem_state.data_up =
-        snap->sm_state == UE_SM_ACTIVE && snap->host_up_available;
+    g_modem_state.data_up = bridge_host_session_up(g_default_bridge, snap);
     /* A session that never ended has no end to attribute (reason 0 is a
      * network release). */
     g_modem_state.data_end_by_network =

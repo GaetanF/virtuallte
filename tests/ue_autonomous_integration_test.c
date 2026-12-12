@@ -3658,6 +3658,7 @@ static struct ue_engine_snapshot synth(bool registered, bool sm_active,
     s.mm_state = registered ? UE_MM_REGISTERED_HOME : UE_MM_DEREGISTERED;
     s.sm_state = sm_active ? UE_SM_ACTIVE : UE_SM_INACTIVE;
     s.host_up_available = up;
+    s.host_desired = true;                      /* the host wants it */
     s.host_session_gen = session_gen;
     s.host_ip_gen = ip_gen;
     return s;
