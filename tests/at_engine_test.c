@@ -15,6 +15,7 @@
 
 #include "at/at_engine.h"
 #include "at/sms_codec.h"
+#include "common/host_connect.h"
 #include "common/log.h"
 
 /* ---- fake modem -------------------------------------------------------- */
@@ -23,6 +24,8 @@ static struct {
     struct at_modem_view v;
     int radio_calls, register_calls, connect_calls, disconnect_calls;
     int connect_rc, dial_rc;
+    int attach_calls, attach_rc;
+    bool attach_last;
     char connect_apn[64];
     uint8_t sent[256];
     size_t sent_len;
@@ -46,6 +49,13 @@ static int f_connect(void *u, const char *apn)
     m.connect_calls++;
     snprintf(m.connect_apn, sizeof(m.connect_apn), "%s", apn);
     return m.connect_rc;
+}
+static int f_attach(void *u, bool attach)
+{
+    (void)u;
+    m.attach_calls++;
+    m.attach_last = attach;
+    return m.attach_rc;
 }
 static int f_disconnect(void *u) { (void)u; m.disconnect_calls++; return 0; }
 static int f_set_sca(void *u, const char *s) { (void)u; snprintf(m.v.sca, sizeof(m.v.sca), "%s", s); return 0; }
@@ -127,6 +137,7 @@ static size_t f_vlist(void *u, struct at_call *out, size_t max, uint32_t *gen)
 static const struct at_ops ops = {
     .view = f_view, .set_radio = f_radio, .request_register = f_register,
     .request_connect = f_connect, .request_disconnect = f_disconnect,
+    .request_attach = f_attach,
     .set_sca = f_set_sca, .sms_send = f_send, .sms_poll = f_poll,
     .sms_cancel = f_cancel, .sms_list = f_list, .sms_get = f_get,
     .sms_mark_read = f_mark_read, .sms_delete = f_delete, .sms_usage = f_usage,
@@ -146,6 +157,7 @@ static void reset_modem(void)
     m.v.sim_ready = true;
     m.v.radio_on = true;
     m.v.reg = AT_REG_HOME;
+    m.v.attached = m.v.attach_wanted = true;
     strcpy(m.v.plmn, "20801");
     strcpy(m.v.oper_long, "VirtualLTE");
     strcpy(m.v.manufacturer, "Quectel");
@@ -665,6 +677,236 @@ static void test_pdp(void)
     expect("ATD*99#", "\r\nNO CARRIER\r\n");
 }
 
+/* +CGATT (27.007 10.1.9, 27007.txt:9208-9231). <state> 1 is registered(5GS),
+ * 0 deregistered(5GS); the set command is ignored with OK when the MT is in
+ * the requested state (9220), and ends when the registration state does. */
+static void test_cgatt_syntax_and_query(void)
+{
+    reset_modem();
+    new_session();
+    expect("AT+CMEE=1", "\r\nOK\r\n");
+    expect("AT+CGATT=?", "\r\n+CGATT: (0,1)\r\n\r\nOK\r\n");
+    expect("AT+CGATT?", "\r\n+CGATT: 1\r\n\r\nOK\r\n");
+    m.v.attached = false;
+    expect("AT+CGATT?", "\r\n+CGATT: 0\r\n\r\nOK\r\n");
+    m.v.attached = true;
+    expect("AT+CGATT=2", "\r\n+CME ERROR: 50\r\n");
+    expect("AT+CGATT=", "\r\n+CME ERROR: 50\r\n");
+    expect("AT+CGATT=1,2", "\r\n+CME ERROR: 50\r\n");
+    expect("AT+CGATT", "\r\nERROR\r\n");
+    assert(m.attach_calls == 0);
+}
+
+static void test_cgatt_same_state_ok_noop(void)
+{
+    reset_modem();
+    new_session();
+    /* Registered and wanted: =1 is the state it is in. */
+    expect("AT+CGATT=1", "\r\nOK\r\n");
+    /* Not registered and not wanted: =0 is. */
+    m.v.attached = m.v.attach_wanted = false;
+    expect("AT+CGATT=0", "\r\nOK\r\n");
+    assert(m.attach_calls == 0 && m.connect_calls == 0 &&
+           m.disconnect_calls == 0);
+}
+
+static void test_cgatt0_detaches_and_waits_for_the_deregistration(void)
+{
+    int dc;
+
+    reset_modem();
+    new_session();
+    dc = m.disconnect_calls;
+    expect("AT+CGATT=0", "");
+    assert(m.attach_calls == 1 && !m.attach_last);
+    /* The host's data session is not this command's: no Deactivate. */
+    assert(m.disconnect_calls == dc);
+    tick(50);
+    assert(!strcmp(drain(), ""));
+    /* Still registered while the de-registration runs, the wish withdrawn. */
+    m.v.attach_wanted = false;
+    tick(50);
+    assert(!strcmp(drain(), ""));
+    m.v.attached = false;
+    tick(1);
+    assert(!strcmp(drain(), "\r\nOK\r\n"));
+    expect("AT+CGATT?", "\r\n+CGATT: 0\r\n\r\nOK\r\n");
+    /* Unregistered yet still wanted (a registration under way): =0 stops it. */
+    m.attach_calls = 0;
+    m.v.attach_wanted = true;
+    expect("AT+CGATT=0", "");
+    assert(m.attach_calls == 1 && !m.attach_last);
+    m.v.attach_wanted = false;
+    tick(1);
+    assert(!strcmp(drain(), "\r\nOK\r\n"));
+}
+
+static void test_cgatt1_attaches_and_waits_for_the_registration(void)
+{
+    reset_modem();
+    new_session();
+    m.v.attached = m.v.attach_wanted = false;
+    expect("AT+CGATT=1", "");
+    assert(m.attach_calls == 1 && m.attach_last);
+    tick(50);
+    assert(!strcmp(drain(), ""));
+    m.v.attach_wanted = true;
+    tick(50);
+    assert(!strcmp(drain(), ""));
+    m.v.attached = true;
+    tick(1);
+    assert(!strcmp(drain(), "\r\nOK\r\n"));
+    /* The host's context is not activated by an attach (+CGACT does that). */
+    assert(m.connect_calls == 0);
+
+    /* Registered, a de-registration taken and not run yet: the read says
+     * registered, and an attach is not "already attached". */
+    m.attach_calls = 0;
+    m.v.attached = true;
+    m.v.attach_wanted = false;
+    m.v.dereg_pending = true;
+    expect("AT+CGATT=1", "");
+    assert(m.attach_calls == 1 && m.attach_last);
+    tick(20);
+    assert(!strcmp(drain(), ""));
+    m.v.dereg_pending = false;
+    m.v.attached = false;
+    m.v.attach_wanted = true;
+    tick(5);
+    assert(!strcmp(drain(), ""));
+    m.v.attached = true;
+    tick(1);
+    assert(!strcmp(drain(), "\r\nOK\r\n"));
+}
+
+static void test_cgatt_refusals_and_deadline_write_nothing(void)
+{
+    reset_modem();
+    new_session();
+    expect("AT+CMEE=1", "\r\nOK\r\n");
+    /* The radio is off: nothing can attach, and no wish is recorded. */
+    m.v.attached = m.v.attach_wanted = false;
+    m.v.radio_on = false;
+    expect("AT+CGATT=1", "\r\n+CME ERROR: 30\r\n");
+    assert(m.attach_calls == 0);
+    m.v.radio_on = true;
+
+    /* A registration the network refuses ends the command with its cause
+     * (27007.txt:8566-8568, table 9.2.2.1.3: #11 PLMN not allowed is 111). */
+    expect("AT+CGATT=1", "");
+    m.v.reg = AT_REG_DENIED;
+    m.v.reject_cause = 11;
+    m.v.attach_wanted = true;
+    tick(1);
+    assert(!strcmp(drain(), "\r\n+CME ERROR: 111\r\n"));
+    assert(m.attach_calls == 1);
+
+    /* The deadline ends the command, nothing more: the wish stays and no
+     * detach follows it. */
+    m.v.reg = AT_REG_SEARCHING;
+    m.v.reject_cause = 0;
+    m.attach_calls = 0;
+    expect("AT+CGATT=1", "");
+    assert(at_engine_tick(at, clock_ms) == clock_ms + 60000);
+    tick(6100);
+    assert(at_engine_tick(at, clock_ms) == UINT64_MAX);
+    assert(!strcmp(drain(), "\r\n+CME ERROR: 31\r\n"));
+    assert(m.attach_calls == 1 && m.attach_last && m.disconnect_calls == 0);
+    /* The registration that comes late answers nothing. */
+    m.v.attached = true;
+    tick(5);
+    assert(!strcmp(drain(), "") && at_engine_tick(at, clock_ms) == UINT64_MAX);
+
+    /* The same for a detach whose de-registration outlasts the deadline. */
+    m.attach_calls = 0;
+    expect("AT+CGATT=0", "");
+    tick(6100);
+    assert(!strcmp(drain(), "\r\n+CME ERROR: 31\r\n"));
+    assert(m.attach_calls == 1 && !m.attach_last);
+    m.v.attached = false;
+    m.v.attach_wanted = false;
+    tick(5);
+    assert(!strcmp(drain(), ""));
+
+    /* The engine refuses: its error is a failure of the command. */
+    m.attach_rc = -1;
+    expect("AT+CGATT=1", "\r\n+CME ERROR: 148\r\n");
+    m.attach_rc = 0;
+}
+
+/* A host command refused under a back-off timer of the network answers the
+ * error of table 9.2.2.2.3 for the stored 5GSM cause (27007.txt:8585): #26
+ * is 126, #27 is 127, #28 is 128; the other causes the table lists have the
+ * value it gives (#67 is 205, not 167), and one it does not list answers
+ * 100, "unknown" (8551). */
+static void test_cme_error_126_under_t3396(void)
+{
+    static const struct { int cause, cme; } want[] = {
+        { 26, 126 }, { 27, 127 }, { 28, 128 }, { 29, 129 }, { 67, 205 },
+        { 68, 206 }, { 69, 207 }, { 50, 192 }, { 51, 193 }, { 57, 196 },
+        { 58, 197 }, { 61, 230 }, { 8, 177 }, { 46, 220 }, { 30, 100 },
+        { 255, 100 },
+    };
+    char line[48];
+
+    reset_modem();
+    new_session();
+    expect("AT+CMEE=1", "\r\nOK\r\n");
+    for (size_t i = 0; i < sizeof(want) / sizeof(want[0]); i++) {
+        int c0 = m.connect_calls, d0 = m.disconnect_calls;
+
+        m.connect_rc = HOST_CONNECT_NW_BACKOFF(want[i].cause);
+        snprintf(line, sizeof(line), "\r\n+CME ERROR: %d\r\n", want[i].cme);
+        expect("AT+CGACT=1,1", line);
+        assert(m.connect_calls == c0 + 1 && m.disconnect_calls == d0);
+    }
+    m.connect_rc = 0;
+}
+
+static void test_cgact1_during_network_backoff_errors_without_nas(void)
+{
+    int c0;
+
+    reset_modem();
+    new_session();
+    c0 = m.connect_calls;
+    expect("AT+CMEE=2", "\r\nOK\r\n");
+    m.connect_rc = HOST_CONNECT_NW_BACKOFF(26);
+    expect("AT+CGACT=1,1", "\r\n+CME ERROR: insufficient resources\r\n");
+    assert(m.connect_calls == c0 + 1 && m.disconnect_calls == 0);
+    /* Nothing is left waiting: the line is answered, the engine idle. */
+    assert(at_engine_tick(at, clock_ms) == UINT64_MAX);
+    m.connect_rc = 0;
+    expect("AT+CMEE=1", "\r\nOK\r\n");
+}
+
+/* +CGACT=1 on a MT that is not attached first attaches it (27007.txt:9247);
+ * the attach is the +CGATT wish, nothing more. */
+static void test_cgact1_attaches_first(void)
+{
+    int c0;
+
+    reset_modem();
+    new_session();
+    c0 = m.connect_calls;
+    m.v.attached = m.v.attach_wanted = false;
+    expect("AT+CGACT=1,1", "");
+    assert(m.attach_calls == 1 && m.attach_last && m.connect_calls == c0 + 1);
+    m.v.data_state = AT_DATA_ACTIVE;
+    strcpy(m.v.data_apn, "internet");
+    tick(1);
+    assert(!strcmp(drain(), "\r\nOK\r\n"));
+    /* Attached: no attach call. */
+    m.attach_calls = 0;
+    m.v.data_state = AT_DATA_INACTIVE;
+    m.v.attached = m.v.attach_wanted = true;
+    expect("AT+CGACT=1,1", "");
+    assert(m.attach_calls == 0);
+    m.v.data_state = AT_DATA_ACTIVE;
+    tick(1);
+    drain();
+}
+
 static void store_put(int slot, uint32_t index, bool unread, const char *hex)
 {
     m.store[slot].used = true;
@@ -1040,6 +1282,15 @@ int main(void)
     test_creg_still_0_2();
     reset_modem();
     test_pdp();
+    reset_modem();
+    test_cgatt_syntax_and_query();
+    test_cgatt_same_state_ok_noop();
+    test_cgatt0_detaches_and_waits_for_the_deregistration();
+    test_cgatt1_attaches_and_waits_for_the_registration();
+    test_cgatt_refusals_and_deadline_write_nothing();
+    test_cme_error_126_under_t3396();
+    test_cgact1_during_network_backoff_errors_without_nas();
+    test_cgact1_attaches_first();
     test_sms();
     reset_modem();
     test_voice();

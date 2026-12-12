@@ -52,6 +52,9 @@ static void op_view(void *user, struct at_modem_view *v)
     case MODEM_DATA_DEACTIVATING: v->data_state = AT_DATA_DEACTIVATING; break;
     default: v->data_state = AT_DATA_INACTIVE; break;
     }
+    v->attached = st->packet_attached;
+    v->attach_wanted = st->attach_wanted;
+    v->dereg_pending = st->dereg_pending;
     v->data_attempt = st->data_attempt;
     v->session_gen = st->data_session_gen;
     v->session_up = st->data_up;
@@ -73,6 +76,9 @@ static int op_set_radio(void *u, bool on) { (void)u; return state_bridge_set_rad
 static int op_register(void *u) { (void)u; return state_bridge_request_register(); }
 static int op_connect(void *u, const char *apn) { (void)u; return state_bridge_request_connect(apn); }
 static int op_disconnect(void *u) { (void)u; return state_bridge_request_disconnect(); }
+/* +CGATT keeps the host's wish for its data session (the MBIM Detach set
+ * does not), hence end_data_wish false. */
+static int op_attach(void *u, bool attach) { (void)u; return state_bridge_set_attach(attach, false); }
 
 /* Same field MBIM SMS_CONFIGURATION sets. */
 static int op_set_sca(void *u, const char *sca)
@@ -213,6 +219,7 @@ static const struct at_ops g_ops = {
     .request_register = op_register,
     .request_connect = op_connect,
     .request_disconnect = op_disconnect,
+    .request_attach = op_attach,
     .set_sca = op_set_sca,
     .sms_send = op_sms_send,
     .sms_poll = op_sms_poll,

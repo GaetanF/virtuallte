@@ -13,6 +13,7 @@
 
 #include "at_redact.h"
 #include "sms_codec.h"
+#include "../common/host_connect.h"
 #include "../common/log.h"
 #include "../common/sms_address.h"
 
@@ -38,7 +39,7 @@ enum variant { V_EXEC, V_READ, V_TEST, V_SET };
 
 enum mode { M_IDLE, M_SMS_INPUT, M_DEFERRED };
 
-enum deferred { D_NONE, D_CGACT_ON, D_CGACT_OFF, D_CMGS };
+enum deferred { D_NONE, D_CGACT_ON, D_CGACT_OFF, D_CGATT_ON, D_CGATT_OFF, D_CMGS };
 
 struct context {
     bool defined;
@@ -226,6 +227,90 @@ static void info(struct at_engine *at, const char *fmt, ...)
     at->resp[at->resp_len++] = '\n';
 }
 
+/*
+ * The numeric <err> of +CME ERROR for a 5GSM cause (27.007 table 9.2.2.2.3,
+ * 27007.txt:8585: "Errors related to a failure to activate a context", 5GS)
+ * and for a 5GMM cause that fails an attach (table 9.2.2.1.3). The value is
+ * not always 100 + the cause (#67 is 205, #8 is 177): this is the table.
+ */
+struct cme_row { uint8_t cause; uint16_t cme; const char *text; };
+
+static const struct cme_row cme_5gsm[] = {
+    { 26, 126, "insufficient resources" },
+    { 27, 127, "missing or unknown DNN" },
+    { 28, 128, "unknown PDU session type" },
+    { 29, 129, "user authentication or authorization failed" },
+    { 31, 131, "request rejected, unspecified" },
+    { 32, 132, "service option not supported" },
+    { 33, 133, "requested service option not subscribed" },
+    { 35, 135, "PTI already in use" },
+    { 36, 136, "regular deactivation" },
+    { 37, 137, "5GS QoS not accepted" },
+    { 41, 141, "semantic error in the TFT operation" },
+    { 42, 142, "syntactical error in the TFT operation" },
+    { 43, 143, "invalid PDU session identity" },
+    { 44, 144, "semantic errors in packet filter(s)" },
+    { 45, 145, "syntactical errors in packet filter(s)" },
+    { 95, 172, "semantically incorrect message" },
+    { 96, 173, "invalid mandatory information" },
+    { 97, 174, "message type non-existent or not implemented" },
+    { 100, 175, "conditional IE error" },
+    { 111, 176, "protocol error, unspecified" },
+    { 8, 177, "operator determined barring" },
+    { 59, 181, "unsupported 5QI value" },
+    { 81, 184, "invalid PTI value" },
+    { 101, 186, "message not compatible with protocol state" },
+    { 38, 190, "network failure" },
+    { 39, 191, "reactivation requested" },
+    { 50, 192, "PDU session type IPv4 only allowed" },
+    { 51, 193, "PDU session type IPv6 only allowed" },
+    { 57, 196, "PDU session type IPv4v6 only allowed" },
+    { 58, 197, "PDU session type unstructured only allowed" },
+    { 54, 202, "PDU session does not exist" },
+    { 67, 205, "insufficient resources for specific slice and DNN" },
+    { 68, 206, "not supported SSC mode" },
+    { 69, 207, "insufficient resources for specific slice" },
+    { 98, 208, "message type not compatible with protocol state" },
+    { 99, 209, "information element non-existent or not implemented" },
+    { 70, 213, "missing or unknown DNN in a slice" },
+    { 46, 220, "out of LADN service area" },
+    { 47, 221, "PTI mismatch" },
+    { 82, 222, "maximum data rate per UE for user-plane integrity protection is too low" },
+    { 83, 223, "semantic error in the QoS operation" },
+    { 84, 224, "syntactical error in the QoS operation" },
+    { 85, 225, "invalid mapped EPS bearer identity" },
+    { 61, 230, "PDU session type Ethernet only allowed" },
+};
+
+/* Table 9.2.2.1.3, "Errors related to a failure to perform an attach"
+ * (27007.txt:8566-8568), for the 5GMM causes a registration is denied with. */
+static const struct cme_row cme_5gmm[] = {
+    { 3, 103, "Illegal UE" },
+    { 5, 105, "PEI not accepted" },
+    { 6, 106, "Illegal ME" },
+    { 7, 107, "5GS services not allowed" },
+    { 9, 109, "UE identity cannot be derived by the network" },
+    { 10, 110, "Implicitly deregistered" },
+    { 11, 111, "PLMN not allowed" },
+    { 12, 112, "Tracking area not allowed" },
+    { 13, 113, "Roaming not allowed in this tracking area" },
+    { 15, 115, "No suitable cells in tracking area" },
+    { 22, 122, "Congestion" },
+    { 27, 210, "N1 mode not allowed" },
+    { 28, 211, "Restricted service area" },
+};
+
+static int cme_of_cause(const struct cme_row *t, size_t n, unsigned cause)
+{
+    for (size_t i = 0; i < n; i++)
+        if (t[i].cause == cause)
+            return t[i].cme;
+    return 100;                    /* unknown (27007.txt:8551) */
+}
+
+#define CME_OF_5GSM(c) cme_of_cause(cme_5gsm, sizeof(cme_5gsm) / sizeof(cme_5gsm[0]), (c))
+#define CME_OF_5GMM(c) cme_of_cause(cme_5gmm, sizeof(cme_5gmm) / sizeof(cme_5gmm[0]), (c))
+
 static const char *cme_text(int e)
 {
     switch (e) {
@@ -234,11 +319,19 @@ static const char *cme_text(int e)
     case 10: return "SIM not inserted";
     case 21: return "invalid index";
     case 30: return "no network service";
+    case 31: return "network timeout";
     case 50: return "incorrect parameters";
     case 100: return "unknown";
     case 148: return "unspecified GPRS error";
-    default: return "unknown";
+    default: break;
     }
+    for (size_t i = 0; i < sizeof(cme_5gsm) / sizeof(cme_5gsm[0]); i++)
+        if (cme_5gsm[i].cme == e)
+            return cme_5gsm[i].text;
+    for (size_t i = 0; i < sizeof(cme_5gmm) / sizeof(cme_5gmm[0]); i++)
+        if (cme_5gmm[i].cme == e)
+            return cme_5gmm[i].text;
+    return "unknown";
 }
 
 /* The information text of the line, on one log line. The port's byte dump is
@@ -834,9 +927,18 @@ static enum res cmd_cgact(struct at_engine *at, enum variant var, const struct a
             return R_OK;
         if (!v.sim_ready)
             return cme(at, 10);
+        /* A MT that is not attached first attaches (27007.txt:9247); the
+         * registration is the attach wish, the session follows its own. */
+        if (!v.attach_wanted && at->ops->request_attach &&
+            at->ops->request_attach(at->user, true) < 0)
+            return cme(at, 148);
         rc = at->ops->request_connect(at->user, apn);
         if (rc == -EBUSY)
             return cme(at, 3);      /* another PDN is up: one data PDU */
+        if (host_connect_nw_backoff_cause(rc))
+            /* A back-off timer of the network holds the request; the engine
+             * sends nothing, and the error is the one of its cause. */
+            return cme(at, CME_OF_5GSM(host_connect_nw_backoff_cause(rc)));
         if (rc < 0)
             return cme(at, 148);
         at->deferred = D_CGACT_ON;
@@ -852,6 +954,47 @@ static enum res cmd_cgact(struct at_engine *at, enum variant var, const struct a
     if (at->ops->request_disconnect(at->user) < 0)
         return cme(at, 148);
     at->deferred = D_CGACT_OFF;
+    at->deadline = at->now + CGACT_TIMEOUT_MS;
+    return R_DEFER;
+}
+
+/*
+ * +CGATT=[<state>] (27.007 10.1.9, 27007.txt:9208-9231): 1 registered(5GS),
+ * 0 deregistered(5GS). A request for the state the MT is in is ignored with
+ * OK (9220): the state and the host's wish, since a registration under way
+ * (the wish held, not registered yet) is still to be ended by =0, and a
+ * de-registration taken but not run (still registered, wish withdrawn) is
+ * still to be reversed by =1. Else the command waits for the registration
+ * (1) or its end (0); its deadline ends the command only, the wish and the
+ * procedures go on. The host's wish for its data session is kept
+ * (request_attach), so =1 brings back a session that was wanted: that is
+ * the AT side of the difference with the MBIM Detach set, which withdraws it.
+ */
+static enum res cmd_cgatt(struct at_engine *at, enum variant var, const struct args *a)
+{
+    struct at_modem_view v;
+    int state, rc;
+
+    view(at, &v);
+    switch (var) {
+    case V_TEST: info(at, "+CGATT: (0,1)"); return R_OK;
+    case V_READ: info(at, "+CGATT: %d", v.attached); return R_OK;
+    case V_SET: break;
+    default: return R_ERROR;
+    }
+    if (a->n != 1 || !arg_int(a, 0, 0, 1, &state))
+        return cme(at, 50);
+    if (state ? (v.attached && v.attach_wanted && !v.dereg_pending)
+              : (!v.attached && !v.attach_wanted))
+        return R_OK;
+    if (state && !v.radio_on)
+        return cme(at, 30);         /* nothing can attach with the radio off */
+    if (!at->ops->request_attach)
+        return cme(at, 4);
+    rc = at->ops->request_attach(at->user, state);
+    if (rc < 0)
+        return cme(at, 148);
+    at->deferred = state ? D_CGATT_ON : D_CGATT_OFF;
     at->deadline = at->now + CGACT_TIMEOUT_MS;
     return R_DEFER;
 }
@@ -1511,6 +1654,7 @@ static const struct {
     { "CEREG", cmd_cereg, false }, { "C5GREG", cmd_c5greg, false },
     { "CGDCONT", cmd_cgdcont, false },
     { "CGACT", cmd_cgact, false },
+    { "CGATT", cmd_cgatt, false },
     { "CGEREP", cmd_cgerep, false },
     { "CGPADDR", cmd_cgpaddr, false },
     { "CMGF", cmd_cmgf, true },
@@ -1767,6 +1911,22 @@ static void complete_deferred(struct at_engine *at)
             r = R_OK;
         else if (at->now >= at->deadline)
             r = cme(at, 148);
+        break;
+    case D_CGATT_ON:
+        if (v.attached && v.attach_wanted && !v.dereg_pending)
+            r = R_OK;
+        else if (!v.radio_on)
+            r = cme(at, 30);
+        else if (v.reg == AT_REG_DENIED && v.reject_cause)
+            r = cme(at, CME_OF_5GMM(v.reject_cause));
+        else if (at->now >= at->deadline)
+            r = cme(at, 31);        /* ends the command; the wish stays */
+        break;
+    case D_CGATT_OFF:
+        if (!v.attached)
+            r = R_OK;
+        else if (at->now >= at->deadline)
+            r = cme(at, 31);        /* ends the command; T3521 runs on */
         break;
     case D_CMGS: {
         enum at_sms_result s = at->ops->sms_poll(at->user, at->sms_ref);

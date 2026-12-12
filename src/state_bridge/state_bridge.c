@@ -20,6 +20,7 @@
 #include "../runtime/ue_instance_config.h"
 #include "../runtime/ue_timers.h"
 #include "../common/thread_name.h"
+#include "../common/host_connect.h"
 
 enum bridge_command_type {
     BRIDGE_RADIO, BRIDGE_REGISTER, BRIDGE_CONNECT, BRIDGE_DISCONNECT,
@@ -212,6 +213,18 @@ static void bridge_execute_commands(struct state_bridge *b)
             /* 0 is a refusal (a DNN other than the live session's). */
             cmd->result = ue_engine_set_desired(&b->engine, UE_SESS_INTERNET,
                                                 true, cmd->apn) ? 0 : -EBUSY;
+            /* Taken (the wish is written), but a back-off timer of the
+             * network holds the request: the host is told why, and the
+             * engine sends nothing until it ends. */
+            if (cmd->result == 0) {
+                uint8_t cause = ue_engine_host_network_backoff(&b->engine);
+
+                if (cause) {
+                    LOG_INF(SBRG, "host data request held by a network "
+                            "back-off (5GSM cause #%u)", (unsigned)cause);
+                    cmd->result = HOST_CONNECT_NW_BACKOFF(cause);
+                }
+            }
             break;
         case BRIDGE_IMS_RECYCLE:
             cmd->result = ue_engine_request_ims_pdu_recycle(&b->engine);

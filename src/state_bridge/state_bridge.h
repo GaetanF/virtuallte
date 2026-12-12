@@ -104,6 +104,12 @@ uint32_t state_bridge_generation(void);
 int state_bridge_get_snapshot(struct ue_engine_snapshot *out);
 int state_bridge_set_radio(bool on);
 int state_bridge_request_register(void);
+/*
+ * The host asks for its data session (CONNECT Activate, +CGACT=1): the wish
+ * is written. 0 taken; -EBUSY another DNN holds the one data session;
+ * HOST_CONNECT_NW_BACKOFF(cause) taken, but a back-off timer of the network
+ * holds the request (src/common/host_connect.h); another negative errno.
+ */
 int state_bridge_request_connect(const char *apn);
 int state_bridge_request_disconnect(void);
 /*
@@ -111,8 +117,9 @@ int state_bridge_request_disconnect(void);
  * service set and +CGATT share this entry. Detach releases the PDU sessions
  * locally and de-registers (ue_engine_request_deregistration), with no
  * automatic registration afterwards; attach allows and requests the
- * registration (ue_engine_request_attach) and never activates the host
- * session by itself. With end_data_wish a detach also ends the host's wish
+ * registration (ue_engine_request_attach) and does not request the host
+ * session itself (the session returns only if its wish was kept, below).
+ * With end_data_wish a detach also ends the host's wish
  * for its data session, so that it returns only through a CONNECT (the MBIM
  * Detach; +CGATT keeps the wish). Posted as a bridge command, executed on
  * the engine thread.

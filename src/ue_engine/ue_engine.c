@@ -1372,6 +1372,32 @@ static bool engine_auto_wanted(const struct ue_context *ctx,
 }
 
 /*
+ * The 5GSM cause of the back-off timer of the network that holds the host
+ * session's establishment now (T3396, T3584, T3585, the timers of §6.2.12,
+ * the blocks on a PDU session type or an SSC mode), judged on the profile as
+ * the next request would carry it, 0 when none does. The UE's own back-off
+ * is not one: a host command lifts it. It reads the table at the last tick
+ * and changes nothing; the host's command answers with it (the engine sends
+ * no NAS meanwhile) and its wish is not touched by it.
+ */
+uint8_t ue_engine_host_network_backoff(const struct ue_engine *engine)
+{
+    const struct ue_context *ctx;
+    const struct ue_session_profile *p;
+    struct ue_bo_key key;
+    uint8_t cause = 0;
+
+    if (!engine)
+        return 0;
+    ctx = &engine->ctx;
+    p = &ctx->prof[0];
+    engine_bo_key_of(ctx, p->dnn, p->sst, p->pdu_type, &key);
+    if (!ue_bo_blocks(&ctx->backoffs, &key, ctx->last_tick_ms, &cause))
+        return 0;
+    return cause ? cause : 255;
+}
+
+/*
  * 5GMM REGISTERED.NORMAL-SERVICE: the substate an establishment may start in.
  * The one retry 5GSM makes after a temporary reject is held by it, as the
  * engine's own establishment is (engine_may_auto_establish): the retry stays

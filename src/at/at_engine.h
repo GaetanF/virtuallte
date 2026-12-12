@@ -56,6 +56,13 @@ struct at_modem_view {
     char manufacturer[64], model[64], firmware[64];
     char imei[32], imsi[32], iccid[40];
     char sca[24];
+    /* The packet service as MBIM reads it: registered with the 5GS (+CGATT
+     * <state> 1), the host's attach wish (false after a detach until it
+     * attaches again), and a de-registration taken that has not run yet
+     * (the registration still reads as it was). */
+    bool attached;
+    bool attach_wanted;
+    bool dereg_pending;
 };
 
 struct ue_engine_snapshot;
@@ -85,8 +92,18 @@ struct at_ops {
     void (*view)(void *user, struct at_modem_view *v);
     int (*set_radio)(void *user, bool on);
     int (*request_register)(void *user);
+    /* 0 taken; -EBUSY another DNN holds the data session; a value of
+     * HOST_CONNECT_NW_BACKOFF(cause) (src/common/host_connect.h): taken, but
+     * a back-off timer of the network holds the request; another negative
+     * errno. */
     int (*request_connect)(void *user, const char *apn);
     int (*request_disconnect)(void *user);
+    /* The host's attach wish (+CGATT, ctl attach): true registers, false
+     * de-registers and releases the sessions locally. The host's wish for its
+     * data session is kept (the MBIM Detach set withdraws it, this does
+     * not). 0 done; 1 taken, the registration not settled yet; negative
+     * errno. */
+    int (*request_attach)(void *user, bool attach);
     int (*set_sca)(void *user, const char *sca);
 
     int (*sms_send)(void *user, const uint8_t *pdu, size_t len, uint32_t *ref);

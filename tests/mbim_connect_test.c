@@ -7,6 +7,7 @@
 #include "../src/mbim_frontend/mbim_handlers.h"
 #include "../src/mbim_frontend/mbim_protocol.h"
 #include "../src/modem_state/modem_state.h"
+#include "../src/common/host_connect.h"
 
 #include <assert.h>
 #include <errno.h>
@@ -351,13 +352,36 @@ static void test_handler(void)
     assert(!st.connect_session_bound);
     fake.connect_rc = 0;
 
+    /* A back-off timer of the network holds the establishment (#26): the
+     * answer is immediate, a failure whose InformationBuffer carries the
+     * 5GSM cause in NwError (errata-1 10.5.11: the status is not SUCCESS and
+     * NwError is the one field set), nothing is deferred and the session is
+     * not bound. */
+    base_state(&st, MODEM_DATA_INACTIVE);
+    fake.connect_rc = HOST_CONNECT_NW_BACKOFF(26);
+    assert(mbim_handlers_handle_command(cmd, len, &st, &actions, resp, &resp_len,
+                                        &ev, &deferred));
+    assert(!deferred.pending && resp_len == 84 &&
+           le32(&resp[40]) == MBIM_STATUS_FAILURE &&
+           le32(&resp[44]) == MBIM_CONNECT_INFO_LEN);
+    assert(le32(&resp[48]) == 5 &&
+           le32(&resp[52]) == MBIM_ACTIVATION_STATE_DEACTIVATED &&
+           le32(&resp[48 + 32]) == 26);
+    assert(!st.connect_session_bound);
+    /* Another failure of the engine stays without a cause. */
+    fake.connect_rc = -1;
+    assert(mbim_handlers_handle_command(cmd, len, &st, &actions, resp, &resp_len,
+                                        &ev, &deferred));
+    assert(le32(&resp[40]) == MBIM_STATUS_FAILURE && resp_len == 48);
+    fake.connect_rc = 0;
+
     /* The internal IMS APN is refused. */
     n = build_set_ib(ib, 0, 1, "ims", 1);
     len = build_cmd(cmd, 11, 1, ib, n);
     assert(mbim_handlers_handle_command(cmd, len, &st, &actions, resp, &resp_len,
                                         &ev, &deferred));
     assert(le32(&resp[40]) == MBIM_STATUS_INVALID_ACCESS_STRING);
-    assert(fake.connects == 2);       /* not even requested */
+    assert(fake.connects == 4);       /* not even requested */
 }
 
 int main(void)

@@ -18251,6 +18251,64 @@ static void test_host_action_keeps_network_backoff(void)
 }
 
 /*
+ * What the host's command answers while a back-off timer of the network holds
+ * the profile's establishment: the 5GSM cause of the timer, as the profile's
+ * own key matches it (the one the next request would carry), 0 once nothing
+ * blocks. The command writes the wish and nothing leaves; the answer reads
+ * the table, it changes nothing in it. A reject without a timer value for
+ * #26 starts none, and the UE's own back-off is no network one.
+ */
+static void test_host_network_backoff_cause(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint8_t psi, pti;
+    uint64_t until;
+    int before;
+
+    est_started(&r, &s, &psi, &pti);
+    assert(ue_engine_host_network_backoff(&r.e) == 0);
+    send_est_reject(&r, &s, psi, pti, 26, GPRS3_60S);
+    assert(ue_engine_host_network_backoff(&r.e) == 26);
+    until = r.e.ctx.backoffs.e[0].until_ms;
+    before = r.ul_nas;
+    /* The command is taken, the wish written, and the answer is the cause. */
+    assert(ue_engine_set_desired(&r.e, UE_SESS_INTERNET, true, "internet") != 0);
+    assert(r.e.ctx.prof[0].desired_active);
+    assert(ue_engine_host_network_backoff(&r.e) == 26);
+    (void)rig_run_until(&r, 3000, 100, NULL);
+    (void)rig_settle(&r);
+    assert(r.ul_nas == before && r.e.ctx.backoffs.e[0].used);
+    /* The timer ends: nothing blocks, and the held request goes out. */
+    assert_held_until_then_sent(&r, &s, until, psi);
+    assert(ue_engine_host_network_backoff(&r.e) == 0);
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+
+    /* #67 (T3584, the [S-NSSAI, DNN] scope) and #27 (the [PLMN, DNN] one),
+     * whose keys are not the DNN alone. */
+    est_started(&r, &s, &psi, &pti);
+    send_est_reject(&r, &s, psi, pti, 67, GPRS3_60S);
+    assert(ue_engine_host_network_backoff(&r.e) == 67);
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    est_started(&r, &s, &psi, &pti);
+    send_est_reject(&r, &s, psi, pti, 27, GPRS3_60S);
+    assert(ue_engine_host_network_backoff(&r.e) == 27);
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+
+    /* A reject without a timer: no network back-off at all. */
+    est_started(&r, &s, &psi, &pti);
+    send_est_reject(&r, &s, psi, pti, 26, -1);
+    assert(ue_engine_host_network_backoff(&r.e) == 0);
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  the host's command reads the cause of a network back-off "
+           "on its profile ok\n");
+}
+
+/*
  * #29, #31 and #38 without the IE: the UE's own back-off of 2 s
  * (24501.txt:11579-11581), the network's table gets nothing. The request is
  * held for it, and leaves when it ends.
@@ -24029,6 +24087,7 @@ static void run_early_tests(void)
     test_reject_loop_bounded();
     test_reject_loop_cycle_exhausted();
     test_host_action_keeps_network_backoff();
+    test_host_network_backoff_cause();
     test_reject_27_retry_after_12_minutes();
     test_impl_backoff_event_driven_and_reset();
     test_own_row_rejects_block_by_scope();

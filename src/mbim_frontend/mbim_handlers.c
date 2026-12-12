@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "../common/host_connect.h"
 #include "../common/log.h"
 #include "../common/sms_address.h"
 #include "../common/utils.h"
@@ -1176,6 +1177,23 @@ static bool handle_connect(const uint8_t *cmd, uint32_t cmd_len,
     case MBIM_CONNECT_ACT_START:
         rc = (actions && actions->request_connect)
                  ? actions->request_connect(actions->user, d.dnn) : -1;
+        if (host_connect_nw_backoff_cause(rc)) {
+            /* A back-off timer of the network holds the request: a failure
+             * whose InformationBuffer carries the 5GSM cause in NwError (the
+             * CONNECT exception of errata-1 10.3, the other fields zero or
+             * as for a deactivated session). Nothing waits, nothing is
+             * bound. */
+            put_le32(&resp[40], MBIM_STATUS_FAILURE);
+            mbim_connect_build_info(&resp[48], req.session_id,
+                                    MBIM_ACTIVATION_STATE_DEACTIVATED,
+                                    (uint32_t)host_connect_nw_backoff_cause(rc));
+            put_le32(&resp[4], 48 + MBIM_CONNECT_INFO_LEN);
+            put_le32(&resp[44], MBIM_CONNECT_INFO_LEN);
+            *resp_len = 48 + MBIM_CONNECT_INFO_LEN;
+            LOG_WRN(MBIM, "CONNECT set held by a network back-off, NwError=%d",
+                    host_connect_nw_backoff_cause(rc));
+            return true;
+        }
         if (rc != 0) {
             connect_reply(resp, resp_len,
                           rc == -EBUSY ? MBIM_STATUS_MAX_ACTIVATED_CONTEXTS

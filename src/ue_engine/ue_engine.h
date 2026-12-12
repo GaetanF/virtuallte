@@ -127,6 +127,12 @@ uint32_t ue_engine_set_desired(struct ue_engine *engine,
                                enum ue_session_kind kind, bool active,
                                const char *dnn);
 /*
+ * The 5GSM cause of the network's back-off timer that holds the host
+ * session's establishment now, judged on its profile; 0 when none does (the
+ * UE's own back-off does not count). Reads, changes nothing.
+ */
+uint8_t ue_engine_host_network_backoff(const struct ue_engine *engine);
+/*
  * The host changes what its session is asked for: DNN (NULL or empty:
  * unchanged), SST (0: unchanged), PDU session type (NULL or empty: unchanged).
  * A change lifts the UE's own back-off of that session (never one of the

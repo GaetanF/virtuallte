@@ -7,6 +7,7 @@
 #include "../src/ue_engine/ue_rrc.h"
 #include "../src/runtime/ue_timers.h"
 #include "../src/common/mono_wait.h"
+#include "../src/common/host_connect.h"
 #include "../src/modem_state/modem_state.h"
 #include "nas_dl_builder.h"
 #include "rrc_pcch_builder.h"
@@ -361,7 +362,8 @@ struct loopback {
     uint8_t ims_psi;         /* the PSI the UE gave its IMS session */
     /* A core that refuses the host's data session: the 5GSM cause (0: it
      * accepts). */
-    int internet_reject_cause;
+    int internet_reject_cause, internet_reject_ie;
+    int internet_requests;   /* Establishment Requests for PSI 1 seen */
     /* A core that answers a Registration Request with a plain Registration
      * Reject of this 5GMM cause (0: it does not). */
     int reg_reject_cause, reg_rejects;
@@ -748,10 +750,14 @@ static void loopback_handle(struct loopback *lb, const uint8_t *wire,
     } else if (lb->security && plen >= 10 && plain[2] == 0x67 &&
                plain[6] == 0x2e && plain[9] == NAS_MSG_PDU_SESSION_EST_REQUEST) {
         uint8_t psi = plain[7], pti = plain[8];
+        if (psi == 1)
+            lb->internet_requests++;
         if (psi == 1 && lb->internet_reject_cause) {
             uint8_t rej[16], nas[48];
             int rn = nb_sm_est_reject(rej, sizeof(rej), psi, pti,
-                                      (uint8_t)lb->internet_reject_cause, -1);
+                                      (uint8_t)lb->internet_reject_cause,
+                                      lb->internet_reject_ie
+                                          ? lb->internet_reject_ie : -1);
             int n;
 
             assert(rn > 0);
@@ -2971,6 +2977,104 @@ static void test_packet_service_set_and_cgatt_agree(void)
     close(lb.fd);
 }
 
+static bool internet_asked(const struct loopback *lb)
+{
+    return lb->internet_requests >= 1;
+}
+
+static bool internet_up(const struct loopback *lb)
+{
+    return lb->internet;
+}
+
+/*
+ * A host command under a back-off timer of the network: the bridge answers
+ * with the 5GSM cause of the timer at once (the frontends turn it into
+ * +CME ERROR 126 and an MBIM NwError of 26), the wish is written, nothing is
+ * sent while the timer runs and the request goes out when it ends.
+ */
+static void test_connect_under_network_backoff_answers_the_cause(void)
+{
+    struct loopback lb = { .seq = 1, .sub = &default_subscriber,
+                           .auth_failure_cause = -1, .internet_reject_cause = 26,
+                           .internet_reject_ie = 0x62 };
+    struct ue_engine_snapshot snap;
+    int asked;
+
+    start_ue(&lb, NULL);
+    assert(loopback_pump(&lb, 10000, internet_asked));
+    (void)loopback_pump(&lb, 100, NULL);
+    asked = lb.internet_requests;
+    assert(state_bridge_request_disconnect() == 0);
+    assert(state_bridge_get_snapshot(&snap) == 0 && !snap.host_desired);
+    assert(state_bridge_request_connect("internet") ==
+           HOST_CONNECT_NW_BACKOFF(26));
+    assert(state_bridge_get_snapshot(&snap) == 0 && snap.host_desired);
+    /* Nothing leaves while the 4 s timer runs. */
+    (void)loopback_pump(&lb, 2000, NULL);
+    assert(lb.internet_requests == asked);
+    assert(state_bridge_request_connect("internet") ==
+           HOST_CONNECT_NW_BACKOFF(26));
+    /* It ends, the core accepts, the wish brings the session up. */
+    lb.internet_reject_cause = 0;
+    assert(loopback_pump(&lb, 9000, internet_up));
+    assert(lb.internet_requests == asked + 1);
+    assert(state_bridge_request_connect("internet") == 0);
+    printf("  a host command under a #26 back-off answers its cause, "
+           "sends nothing until the timer ends ok\n");
+    state_bridge_shutdown_default();
+    close(lb.fd);
+}
+
+/*
+ * +CGATT=0 is state_bridge_set_attach(false, false): the UE de-registers and
+ * releases both sessions, and the host's wish for its data session stays, so
+ * that +CGATT=1 brings the session back. The MBIM Detach set (end_data_wish)
+ * withdraws the wish, and its Attach brings nothing back until a CONNECT.
+ */
+static void test_cgatt0_keeps_the_data_wish_unlike_mbim_detach(void)
+{
+    struct loopback lb = { .seq = 1, .sub = &default_subscriber,
+                           .auth_failure_cause = -1 };
+    struct ue_engine_snapshot snap;
+    bool down = false;
+    int regs, est;
+
+    lb.accept_guti = lb.update_known = lb.answer_sr = lb.accept_dereg = true;
+    start_registered(&lb);
+    regs = lb.registration_requests;
+    est = lb.internet_est;
+    assert(state_bridge_set_attach(false, false) == 0);
+    for (int i = 0; i < 300 && !down; ++i) {
+        const struct timespec delay = { 0, 10000000 };
+
+        (void)loopback_pump(&lb, 10, NULL);
+        assert(state_bridge_get_snapshot(&snap) == 0);
+        down = snap.mm_state != UE_MM_REGISTERED_HOME;
+        if (!down)
+            nanosleep(&delay, NULL);
+    }
+    assert(down);
+    assert(!snap.host_attach_wanted && snap.host_desired);
+    assert(snap.sm_state == UE_SM_INACTIVE && !snap.ims_pdu_active);
+    (void)loopback_pump(&lb, 3000, NULL);
+    assert(lb.registration_requests == regs);
+    assert(state_bridge_get_snapshot(&snap) == 0 && snap.host_desired &&
+           snap.mm_state != UE_MM_REGISTERED_HOME);
+
+    lb.setup = lb.setup_complete = lb.auth = lb.security = false;
+    lb.internet = lb.ims = false;
+    assert(state_bridge_set_attach(true, false) == 1);
+    assert(loopback_pump(&lb, 25000, both_up));
+    assert(lb.registration_requests > regs && lb.internet_est == est + 1);
+    assert(state_bridge_get_snapshot(&snap) == 0 && snap.host_desired &&
+           snap.host_attach_wanted);
+    printf("  +CGATT=0 keeps the data wish, +CGATT=1 brings the session "
+           "back ok\n");
+    state_bridge_shutdown_default();
+    close(lb.fd);
+}
+
 /* ---- Host indications on generation changes ---- */
 
 #define I_REG   MBIM_BRIDGE_IND_REGISTERED
@@ -3521,6 +3625,8 @@ int main(void)
     test_session_end_origin_published();
     test_reestablished_session_is_no_ip_change();
     test_packet_service_set_and_cgatt_agree();
+    test_cgatt0_keeps_the_data_wish_unlike_mbim_detach();
+    test_connect_under_network_backoff_answers_the_cause();
     test_indication_order_synthetic();
     test_connect_waits_for_the_user_path();
     test_down_up_between_polls_one_pair_synthetic();
