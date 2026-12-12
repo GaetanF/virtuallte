@@ -65,6 +65,14 @@ struct modem_state {
      * MBIM frontend; never the 5GS PDU session id. */
     uint32_t connect_session_id;
     bool connect_session_bound;      /* host has claimed connect_session_id */
+    /* The generation of the host's data session as the engine counts them
+     * (one per session established and ended), and the generation the host
+     * was told Activated for: by the COMMAND_DONE of its own CONNECT or by
+     * an indication. The one announcement per generation is made by
+     * whichever comes first. */
+    uint32_t data_session_gen;
+    bool connect_told;
+    uint32_t connect_told_gen;
     enum modem_data_state data_state;
     uint32_t data_attempt;           /* establishment attempt counter */
     bool data_rejected;              /* last attempt rejected/abandoned */

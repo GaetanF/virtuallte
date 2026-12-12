@@ -222,6 +222,30 @@ static void test_register_state_denied_is_6_with_nwerror(void)
     assert(!mbim_indications_emit_register_state_denied(reject_enqueue, &c, 7));
 }
 
+/* CONNECT: ActivationState 3 (Deactivated), the 5GSM cause as NwError, the
+ * host's SessionId and the Internet context type; Activated has no cause. */
+static void test_connect_deactivated_indication_fields(void)
+{
+    static const uint8_t internet[16] = MBIM_CONTEXT_TYPE_INTERNET_UUID;
+    struct capture c = {0};
+    const uint8_t *p;
+
+    assert(mbim_indications_emit_connect_deactivated(capture_enqueue, &c, 5, 36));
+    p = assert_indication(&c, UUID_BASIC_CONNECT, MBIM_CID_CONNECT, 36);
+    assert(le32(p + 0) == 5);                   /* SessionId */
+    assert(le32(p + 4) == 3);                   /* Deactivated */
+    assert(le32(p + 8) == 0);                   /* no voice call */
+    assert(le32(p + 12) == 1);                  /* IPv4 */
+    assert(!memcmp(p + 16, internet, 16));
+    assert(le32(p + 32) == 36);                 /* NwError */
+
+    memset(&c, 0, sizeof(c));
+    assert(mbim_indications_emit_connect_activated(capture_enqueue, &c, 5));
+    p = assert_indication(&c, UUID_BASIC_CONNECT, MBIM_CID_CONNECT, 36);
+    assert(le32(p + 0) == 5 && le32(p + 4) == 1 && le32(p + 32) == 0);
+    assert(!mbim_indications_emit_connect_activated(reject_enqueue, &c, 5));
+}
+
 static void test_radio_state(void)
 {
     struct capture c = {0};
@@ -303,6 +327,7 @@ int main(void)
     test_register_home_operator_name();
     test_register_roaming();
     test_register_state_denied_is_6_with_nwerror();
+    test_connect_deactivated_indication_fields();
     test_radio_state();
     test_subscriber_ready_status();
     test_enqueue_failure_allows_retry();

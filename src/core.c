@@ -339,6 +339,9 @@ static void core_complete_deferred_connect(void)
         return;
     if (status != MBIM_STATUS_SUCCESS && g_core_ctx.connect_activate)
         g_modem_state.connect_session_bound = false;
+    else if (status == MBIM_STATUS_SUCCESS && g_core_ctx.connect_activate &&
+             act_state == MBIM_ACTIVATION_STATE_ACTIVATED)
+        mbim_connect_told_activated(&g_modem_state);
     len = mbim_connect_build_done(resp, sizeof(resp), g_core_ctx.connect_header,
                                   status, g_core_ctx.connect_session_id,
                                   act_state, nw_error);
@@ -1202,11 +1205,6 @@ static void mbim_emit_register_state_registered_indication(int fd)
     mbim_indications_emit_register_state_registered(mbim_enqueue_indication_blob, &fd, &g_modem_state);
 }
 
-__attribute__((unused)) static void mbim_emit_connect_indication(int fd)
-{
-    mbim_indications_emit_connect(mbim_enqueue_indication_blob, &fd);
-}
-
 static void mbim_emit_lte_attach_status_indication(int fd)
 {
     mbim_indications_emit_lte_attach_status(mbim_enqueue_indication_blob, &fd, &g_modem_state);
@@ -1429,6 +1427,51 @@ static void core_store_incoming_sms(void)
     }
 }
 
+/*
+ * The host's data session, told on the wire. Only a session the host bound
+ * (its CONNECT, or the re-establishment of that session after the network or
+ * the UE lost it) is announced; a session of the auto-reconnect option that
+ * no host claimed is not. Activated is made once per session generation: the
+ * COMMAND_DONE of the host's own CONNECT counts as the announcement.
+ * Deactivated carries the 5GSM cause. The host's own Deactivate cleared the
+ * binding before its end was seen: its COMMAND_DONE said it.
+ */
+static void core_announce_connect_activated(int fd, uint32_t gen)
+{
+    if (!g_modem_state.connect_session_bound) {
+        LOG_DBG(CORE, "CONNECT Activated (generation %u): no host session",
+                (unsigned)gen);
+        return;
+    }
+    if (g_modem_state.connect_told && g_modem_state.connect_told_gen == gen) {
+        LOG_DBG(CORE, "CONNECT Activated (generation %u): already told",
+                (unsigned)gen);
+        return;
+    }
+    if (mbim_indications_emit_connect_activated(
+            mbim_enqueue_indication_blob, &fd, g_modem_state.connect_session_id)) {
+        g_modem_state.connect_told = true;
+        g_modem_state.connect_told_gen = gen;
+        LOG_INF(CORE, "CONNECT Activated indicated session_id=%u",
+                g_modem_state.connect_session_id);
+    }
+}
+
+static void core_announce_connect_deactivated(int fd, uint32_t cause)
+{
+    if (!g_modem_state.connect_session_bound) {
+        LOG_DBG(CORE, "CONNECT Deactivated (cause %u): no host session",
+                (unsigned)cause);
+        return;
+    }
+    g_modem_state.connect_told = false;
+    if (mbim_indications_emit_connect_deactivated(
+            mbim_enqueue_indication_blob, &fd, g_modem_state.connect_session_id,
+            cause))
+        LOG_INF(CORE, "CONNECT Deactivated indicated session_id=%u 5GSM cause %u",
+                g_modem_state.connect_session_id, (unsigned)cause);
+}
+
 static void drain_pending_indications(int fd)
 {
     if (!mbim_held_queue_empty())
@@ -1504,11 +1547,13 @@ static void drain_pending_indications(int fd)
                     ok ? "ok" : "fail", mbim_resp_queue_count());
             if (ok)
                 g_core_ctx.pending_lte_attach_status_ind = true;
-        } else if (next_ind == MBIM_BRIDGE_IND_CONNECT_ACTIVATED ||
-                   next_ind == MBIM_BRIDGE_IND_CONNECT_DEACTIVATED ||
-                   next_ind == MBIM_BRIDGE_IND_IP_CONFIGURATION) {
-            /* The host's data session and its address: no wire form is
-             * sent for these yet; the host reads them with a query. */
+        } else if (next_ind == MBIM_BRIDGE_IND_CONNECT_ACTIVATED) {
+            core_announce_connect_activated(fd, ind_arg);
+        } else if (next_ind == MBIM_BRIDGE_IND_CONNECT_DEACTIVATED) {
+            core_announce_connect_deactivated(fd, ind_arg);
+        } else if (next_ind == MBIM_BRIDGE_IND_IP_CONFIGURATION) {
+            /* The address configuration has no wire form yet: the host
+             * reads it with a query. */
             LOG_DBG(CORE, "bridge indication %d: no MBIM indication yet",
                     next_ind);
         } else {

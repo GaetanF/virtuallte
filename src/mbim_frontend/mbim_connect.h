@@ -81,6 +81,10 @@ bool mbim_connect_poll(const struct modem_state *st, bool activate,
                        uint32_t *status, uint32_t *activation_state,
                        uint32_t *nw_error);
 
+/* The host was told Activated for the current session generation (by the
+ * COMMAND_DONE of its own CONNECT): no indication repeats it. */
+void mbim_connect_told_activated(struct modem_state *st);
+
 /* MBIM_CONNECT_INFO (36 bytes) into out. */
 void mbim_connect_build_info(uint8_t out[MBIM_CONNECT_INFO_LEN],
                              uint32_t session_id, uint32_t activation_state,

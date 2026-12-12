@@ -6,6 +6,7 @@
 #include "../common/log.h"
 #include "../common/utils.h"
 #include "../modem_state/modem_state.h"
+#include "mbim_connect.h"
 #include "mbim_protocol.h"
 #include "mbim_wire.h"
 
@@ -300,32 +301,44 @@ bool mbim_indications_emit_radio_state(mbim_indications_enqueue_fn enqueue,
     return true;
 }
 
-bool mbim_indications_emit_connect(mbim_indications_enqueue_fn enqueue,
-                                   void *user)
+/* CONNECT (Basic Connect CID 12), MBIM_CONNECT_INFO (errata Table 10-62):
+ * the host's session, its state, the Internet context type and the 5GSM
+ * cause that ended it (NwError, 0 when none). */
+static bool emit_connect(mbim_indications_enqueue_fn enqueue, void *user,
+                         uint32_t session_id, uint32_t activation_state,
+                         uint32_t nw_error)
 {
-    (void)enqueue;
-    (void)user;
-    LOG_DBG(MBIM, "MBIM_CONNECT spontaneous indication disabled");
-    return true;
-    /*uint8_t payload[36];
-    static const uint8_t uuid_context_type_internet[16] = {
-        0x7e,0x5e,0x2a,0x7e,0x4e,0x6f,0x72,0x72,
-        0x73,0x6b,0x65,0x6e,0x7e,0x5e,0x2a,0x7e
-    };
+    static const uint8_t context_type_internet[16] = MBIM_CONTEXT_TYPE_INTERNET_UUID;
+    uint8_t payload[MBIM_CONNECT_INFO_LEN];
 
     memset(payload, 0, sizeof(payload));
-    put_le32(&payload[0], 0);
-    put_le32(&payload[4], 3);
-    put_le32(&payload[8], 0);
-    put_le32(&payload[12], 1);
-    memcpy(&payload[16], uuid_context_type_internet, 16);
-    put_le32(&payload[32], 0);
-
-    if (!queue_indication_uuid_cid(enqueue, user, UUID_BASIC_CONNECT, MBIM_CID_CONNECT, payload, sizeof(payload)))
+    put_le32(&payload[0], session_id);
+    put_le32(&payload[4], activation_state);
+    put_le32(&payload[8], 0);                          /* VoiceCallState: none */
+    put_le32(&payload[12], MBIM_CONTEXT_IP_TYPE_IPV4);
+    memcpy(&payload[16], context_type_internet, 16);
+    put_le32(&payload[32], nw_error);
+    if (!queue_indication_uuid_cid(enqueue, user, UUID_BASIC_CONNECT,
+                                   MBIM_CID_CONNECT, payload, sizeof(payload)))
         return false;
-    LOG_DBG(MBIM, "emitted MBIM_CONNECT indication");
-    LOG_DBG(MBIM, "emit indication type=%d", MBIM_CID_CONNECT);
-    return true;*/
+    LOG_DBG(MBIM, "emitted MBIM_CONNECT indication session=%u state=%u nw_error=%u",
+            session_id, activation_state, nw_error);
+    return true;
+}
+
+bool mbim_indications_emit_connect_activated(mbim_indications_enqueue_fn enqueue,
+                                             void *user, uint32_t session_id)
+{
+    return emit_connect(enqueue, user, session_id,
+                        MBIM_ACTIVATION_STATE_ACTIVATED, 0);
+}
+
+bool mbim_indications_emit_connect_deactivated(mbim_indications_enqueue_fn enqueue,
+                                               void *user, uint32_t session_id,
+                                               uint32_t nw_error)
+{
+    return emit_connect(enqueue, user, session_id,
+                        MBIM_ACTIVATION_STATE_DEACTIVATED, nw_error);
 }
 
 bool mbim_indications_emit_lte_attach_status(mbim_indications_enqueue_fn enqueue,

@@ -1154,6 +1154,9 @@ static bool handle_connect(const uint8_t *cmd, uint32_t cmd_len,
         }
         if (d.status != MBIM_STATUS_SUCCESS)
             LOG_WRN(MBIM, "CONNECT set refused status=0x%08x", d.status);
+        else if (req.activate &&
+                 d.activation_state == MBIM_ACTIVATION_STATE_ACTIVATED)
+            mbim_connect_told_activated(state);
         connect_reply(resp, resp_len, d.status, req.session_id,
                       d.activation_state);
         return true;

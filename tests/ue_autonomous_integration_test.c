@@ -358,6 +358,9 @@ struct loopback {
      * accepts) with a Back-off timer value (GPRS timer 3 byte, -1 none). */
     int ims_reject_cause, ims_reject_ie;
     int ims_requests;        /* IMS Establishment Requests seen */
+    /* A core that refuses the host's data session: the 5GSM cause (0: it
+     * accepts). */
+    int internet_reject_cause;
     /* A core that answers a Registration Request with a plain Registration
      * Reject of this 5GMM cause (0: it does not). */
     int reg_reject_cause, reg_rejects;
@@ -744,6 +747,20 @@ static void loopback_handle(struct loopback *lb, const uint8_t *wire,
     } else if (lb->security && plen >= 10 && plain[2] == 0x67 &&
                plain[6] == 0x2e && plain[9] == NAS_MSG_PDU_SESSION_EST_REQUEST) {
         uint8_t psi = plain[7], pti = plain[8];
+        if (psi == 1 && lb->internet_reject_cause) {
+            uint8_t rej[16], nas[48];
+            int rn = nb_sm_est_reject(rej, sizeof(rej), psi, pti,
+                                      (uint8_t)lb->internet_reject_cause, -1);
+            int n;
+
+            assert(rn > 0);
+            n = nb_dl_nas_transport_sm(nas, sizeof(nas), psi, rej, (size_t)rn,
+                                       -1);
+            assert(n > 0);
+            send_protected(lb->fd, &lb->ue, 2, lb->seq++, nas, (size_t)n,
+                           &lb->keys);
+            return;
+        }
         if (psi != 1 && lb->ims_reject_cause) {
             uint8_t rej[16], nas[48];
             int rn = nb_sm_est_reject(rej, sizeof(rej), psi, pti,
@@ -2311,6 +2328,113 @@ static void test_deregistration_sends_detached(void)
     close(lb.fd);
 }
 
+/* A PDU SESSION RELEASE COMMAND the network sends on its own (table
+ * 8.3.14.1.1), PTI 0, with the given 5GSM cause. */
+static void send_network_release(struct loopback *lb, uint8_t psi, uint8_t cause)
+{
+    uint8_t sm[16], nas[48];
+    int sn = nb_sm_release_command(sm, sizeof(sm), psi, 0, cause, -1);
+    int n;
+
+    assert(sn > 0);
+    n = nb_dl_nas_transport_sm(nas, sizeof(nas), psi, sm, (size_t)sn, -1);
+    assert(n > 0);
+    send_protected(lb->fd, &lb->ue, 2, lb->seq++, nas, (size_t)n, &lb->keys);
+}
+
+/* The queue to the end, with what each indication carries. */
+static int drain_with_args(enum mbim_bridge_indication *seq, uint32_t *args,
+                           int max)
+{
+    enum mbim_bridge_indication ind;
+    uint32_t arg;
+    int n = 0;
+
+    assert(state_bridge_poll() == 0);
+    while ((ind = state_bridge_next_indication_arg(&arg)) != MBIM_BRIDGE_IND_NONE) {
+        if (n < max) {
+            seq[n] = ind;
+            args[n] = arg;
+        }
+        n++;
+    }
+    return n;
+}
+
+static uint32_t release_gen0;
+
+/* The host's session has ended (its generation moved) and the UE has not yet
+ * been answered on anything it asks next. */
+static bool host_session_ended(const struct loopback *lb)
+{
+    struct ue_engine_snapshot snap;
+
+    (void)lb;
+    return state_bridge_get_snapshot(&snap) == 0 &&
+           snap.host_session_gen != release_gen0;
+}
+
+/*
+ * The network releases the host's session (Release Command #36, with no
+ * request of the UE's): one Deactivated that carries the 5GSM cause. When
+ * the core refuses the session the UE asks for again, nothing follows and
+ * the session reads Deactivated; when it accepts it, the session comes back
+ * and the host is told Activated again, after the Deactivated.
+ */
+static void test_release_command_queues_connect_deactivated(void)
+{
+    for (int reconnect = 0; reconnect < 2; reconnect++) {
+        struct loopback lb = { .seq = 1, .sub = &default_subscriber,
+                               .auth_failure_cause = -1 };
+        enum mbim_bridge_indication seq[16];
+        uint32_t args[16];
+        struct ue_engine_snapshot snap;
+        int n;
+
+        start_ue(&lb, NULL);
+        assert(loopback_pump(&lb, 10000, both_up));
+        assert(loopback_pump(&lb, 100, NULL));
+        (void)drain_with_args(seq, args, 16);
+        /* Without the reconnect the core refuses what the UE asks again
+         * (#27, an establishment it will not repeat). */
+        lb.internet_reject_cause = reconnect ? 0 : 27;
+        assert(g_modem_state.data_state == MODEM_DATA_ACTIVE);
+        assert(state_bridge_get_snapshot(&snap) == 0);
+        release_gen0 = snap.host_session_gen;
+        send_network_release(&lb, 1, 36);
+        lb.internet = false;
+        assert(loopback_pump(&lb, 3000, host_session_ended));
+        /* Read before the UE hears of anything it asks next: the cause is
+         * the release's, not a later refusal's. */
+        n = drain_with_args(seq, args, 16);
+        assert(n == 1 && seq[0] == MBIM_BRIDGE_IND_CONNECT_DEACTIVATED);
+        assert(args[0] == 36);
+        if (reconnect) {
+            assert(loopback_pump(&lb, 5000, both_up));
+            assert(loopback_pump(&lb, 300, NULL));
+            n = drain_with_args(seq, args, 16);
+            assert(n == 1 && seq[0] == MBIM_BRIDGE_IND_CONNECT_ACTIVATED);
+        } else {
+            assert(loopback_pump(&lb, 1500, NULL));
+            n = drain_with_args(seq, args, 16);
+            assert(n == 0);
+        }
+        assert(state_bridge_get_snapshot(&snap) == 0);
+        if (!reconnect) {
+            assert(snap.sm_state == UE_SM_INACTIVE);
+            assert(g_modem_state.data_state == MODEM_DATA_INACTIVE);
+        } else {
+            assert(args[0] == snap.host_session_gen);
+            assert(snap.sm_state == UE_SM_ACTIVE);
+            assert(g_modem_state.data_state == MODEM_DATA_ACTIVE);
+        }
+        state_bridge_shutdown_default();
+        close(lb.fd);
+    }
+    printf("  Release Command #36: one Deactivated with the cause, the "
+           "automatic re-establishment brings Activated after it ok\n");
+}
+
 static bool reg_rejected(const struct loopback *lb)
 {
     return lb->reg_rejects >= 1;
@@ -2798,6 +2922,64 @@ static void test_queue_overflow_keeps_the_latest_state(void)
     stop_synthetic(&lb);
 }
 
+/*
+ * The session went down and came back (an involuntary loss and the UE's own
+ * re-establishment) while the queue is full: the host still sees both, the
+ * Deactivated with its cause and the Activated after it.
+ */
+static void test_queue_overflow_keeps_the_restart_pair(void)
+{
+    struct loopback lb;
+    enum mbim_bridge_indication seq[16];
+    uint32_t args[16];
+    struct ue_engine_snapshot base = synth(true, true, true, 0, 0);
+    struct ue_engine_snapshot s;
+    bool reg = true;
+    int n, d = -1, a = -1;
+
+    start_synthetic(&lb);
+    state_bridge_test_reset_indications(&base);
+    state_bridge_test_queue_indications(&base);
+    (void)read_indications(seq, 16);
+    /* Down, with the 5GSM cause. */
+    s = synth(true, false, false, 1, 0);
+    s.host_release_cause = 36;
+    state_bridge_test_queue_indications(&s);
+    /* Seven flips of the registration fill the queue (15). */
+    for (int i = 0; i < 7; i++) {
+        reg = !reg;
+        s = synth(reg, false, false, 1, 0);
+        state_bridge_test_queue_indications(&s);
+    }
+    /* Up again, the queue full. */
+    s = synth(reg, true, true, 1, 0);
+    state_bridge_test_queue_indications(&s);
+    n = 0;
+    {
+        enum mbim_bridge_indication ind;
+        uint32_t arg;
+
+        while ((ind = state_bridge_next_indication_arg(&arg)) != MBIM_BRIDGE_IND_NONE) {
+            if (n < 16) {
+                seq[n] = ind;
+                args[n] = arg;
+            }
+            n++;
+        }
+    }
+    assert(n > 0 && n <= 15);
+    assert(count_ind(seq, n, I_DEACT) == 1 && count_ind(seq, n, I_ACT) == 1);
+    for (int i = 0; i < n; i++) {
+        if (seq[i] == I_DEACT)
+            d = i;
+        if (seq[i] == I_ACT)
+            a = i;
+    }
+    assert(d >= 0 && a > d && args[d] == 36 && args[a] == 1);
+    printf("  queue full: the session's Deactivated and Activated both stay ok\n");
+    stop_synthetic(&lb);
+}
+
 /* The registration of the host's UE, whatever it saw of it: the packet
  * service and the data session follow. */
 static bool reg_held(const struct loopback *lb)
@@ -2984,11 +3166,13 @@ int main(void)
     test_no_cell_keeps_attached();
     test_permanent_reject_publishes_denied();
     test_unprotected_reject_is_not_a_denial();
+    test_release_command_queues_connect_deactivated();
     test_packet_service_set_and_cgatt_agree();
     test_indication_order_synthetic();
     test_connect_waits_for_the_user_path();
     test_down_up_between_polls_one_pair_synthetic();
     test_queue_overflow_keeps_the_latest_state();
+    test_queue_overflow_keeps_the_restart_pair();
     test_indication_order_on_core_forgot();
     test_down_up_between_polls_one_pair();
     test_no_duplicate_on_unchanged_gen();

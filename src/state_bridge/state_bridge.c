@@ -488,17 +488,20 @@ static int ind_type(enum mbim_bridge_indication ind)
 /*
  * The queue is full and `incoming` must still reach the host: nothing is
  * dropped into a stale host state. The pending indications of the incoming
- * type are replaced by the incoming one (the latest state of that type);
- * when there are none, the type with most of them keeps only its latest.
- * The order of what stays is kept.
+ * type are replaced by the incoming one (the latest state of that type); an
+ * Activated keeps the latest Deactivated before it, the pair that tells the
+ * host its session went down and came back. When no slot is freed that way
+ * (none of the type pending), the type with most of them keeps only its
+ * latest. The order of what stays is kept.
  */
 static void ind_coalesce(struct state_bridge *b,
                          enum mbim_bridge_indication incoming)
 {
     enum mbim_bridge_indication pend[16];
     uint32_t pend_arg[16];
-    int n = 0, counts[5] = { 0 }, dropped = 0, last = -1;
-    int itype = ind_type(incoming), type = itype;
+    bool drop[16] = { false };
+    int n = 0, counts[5] = { 0 }, dropped = 0, keep = -1, type;
+    int itype = ind_type(incoming);
 
     for (int i = b->ind_head; i != b->ind_tail; i = (i + 1) % 16) {
         pend_arg[n] = b->ind_arg[i];
@@ -506,25 +509,39 @@ static void ind_coalesce(struct state_bridge *b,
     }
     for (int i = 0; i < n; i++)
         counts[ind_type(pend[i])]++;
-    if (!counts[itype]) {
+
+    type = itype;
+    if (incoming == MBIM_BRIDGE_IND_CONNECT_ACTIVATED)
+        for (int i = 0; i < n; i++)
+            if (pend[i] == MBIM_BRIDGE_IND_CONNECT_DEACTIVATED)
+                keep = i;
+    for (int i = 0; i < n; i++)
+        if (ind_type(pend[i]) == itype && i != keep) {
+            drop[i] = true;
+            dropped++;
+        }
+    if (!dropped) {
         /* 15 pending over four types: one has at least four. */
+        int last = -1;
+
         type = 1;
         for (int t = 2; t <= 4; t++)
             if (counts[t] > counts[type])
                 type = t;
+        for (int i = 0; i < n; i++)
+            if (ind_type(pend[i]) == type)
+                last = i;
+        for (int i = 0; i < n; i++)
+            if (ind_type(pend[i]) == type && i != last) {
+                drop[i] = true;
+                dropped++;
+            }
     }
-    for (int i = 0; i < n; i++)
-        if (ind_type(pend[i]) == type)
-            last = i;
     b->ind_head = 0;
     b->ind_tail = 0;
     for (int i = 0; i < n; i++) {
-        /* The incoming indication replaces its type's; any other type
-         * keeps its latest. */
-        if (ind_type(pend[i]) == type && (type == itype || i != last)) {
-            dropped++;
+        if (drop[i])
             continue;
-        }
         b->ind_arg[b->ind_tail] = pend_arg[i];
         b->ind_queue[b->ind_tail++] = pend[i];
     }
@@ -988,11 +1005,13 @@ static void bridge_queue_indications(struct state_bridge *b,
      * or it is plainly inactive). */
     if (b->pub.connect_active &&
         (ended || s->sm_state == UE_SM_INACTIVE)) {
-        ind_enqueue(b, MBIM_BRIDGE_IND_CONNECT_DEACTIVATED);
+        ind_enqueue_arg(b, MBIM_BRIDGE_IND_CONNECT_DEACTIVATED,
+                        s->host_release_cause);
         b->pub.connect_active = false;
     }
     if (!b->pub.connect_active && up) {
-        ind_enqueue(b, MBIM_BRIDGE_IND_CONNECT_ACTIVATED);
+        ind_enqueue_arg(b, MBIM_BRIDGE_IND_CONNECT_ACTIVATED,
+                        s->host_session_gen);
         b->pub.connect_active = true;
         activated = true;
     }
@@ -1041,6 +1060,7 @@ int state_bridge_poll(void)
      * 10.5.10): a PDU session that comes and goes does not change it, and
      * REGISTERED.NO-CELL-AVAILABLE keeps it, the registration being kept. */
     g_modem_state.packet_attached = g_modem_state.registered;
+    g_modem_state.data_session_gen = snap->host_session_gen;
     g_modem_state.attach_wanted = snap->host_attach_wanted;
     g_modem_state.dereg_pending = snap->host_dereg_pending;
     g_modem_state.reg_denied = reg_denied_key(snap) >= 0;

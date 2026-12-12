@@ -164,6 +164,12 @@ bool mbim_connect_poll(const struct modem_state *st, bool activate,
     return false;
 }
 
+void mbim_connect_told_activated(struct modem_state *st)
+{
+    st->connect_told = true;
+    st->connect_told_gen = st->data_session_gen;
+}
+
 void mbim_connect_build_info(uint8_t out[MBIM_CONNECT_INFO_LEN],
                              uint32_t session_id, uint32_t activation_state,
                              uint32_t nw_error)

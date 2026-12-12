@@ -1775,6 +1775,161 @@ static void test_learned_impu_is_not_sim_data(void)
     drain_responses();
 }
 
+/* A registered UE whose host session is as given. */
+static struct ue_engine_snapshot synth_conn(bool sm_active, bool up,
+                                            uint32_t gen, uint8_t cause)
+{
+    struct ue_engine_snapshot s = synth_reg(true, 0);
+
+    s.sm_state = sm_active ? UE_SM_ACTIVE : UE_SM_INACTIVE;
+    s.host_up_available = up;
+    s.host_session_gen = gen;
+    s.host_release_cause = cause;
+    return s;
+}
+
+/* The next CONNECT indication's MBIM_CONNECT_INFO into info[36]. */
+static void next_connect_info(uint8_t info[MBIM_CONNECT_INFO_LEN])
+{
+    uint8_t out[4096];
+
+    assert(mbim_resp_dequeue(out) == 44 + MBIM_CONNECT_INFO_LEN);
+    assert(get_le32(out) == MBIM_INDICATE_STATUS_MSG);
+    assert(!memcmp(out + 20, UUID_BASIC_CONNECT, 16));
+    assert(get_le32(out + 36) == MBIM_CID_CONNECT);
+    assert(get_le32(out + 40) == MBIM_CONNECT_INFO_LEN);
+    memcpy(info, out + 44, MBIM_CONNECT_INFO_LEN);
+}
+
+/* ActivationState 3 and the 5GSM cause as NwError, the host's SessionId, the
+ * Internet context type; Activated carries no cause. */
+static void test_connect_indication_fields(void)
+{
+    static const uint8_t internet[16] = MBIM_CONTEXT_TYPE_INTERNET_UUID;
+    struct modem_state saved = g_modem_state;
+    struct ue_engine_snapshot base = synth_conn(false, false, 0, 0);
+    struct ue_engine_snapshot s;
+    uint8_t info[MBIM_CONNECT_INFO_LEN];
+
+    drain_responses();
+    g_core_ctx.pending_lte_attach_status_ind = false;
+    g_modem_state.connect_session_bound = true;
+    g_modem_state.connect_session_id = 3;
+    g_modem_state.connect_told = false;
+    state_bridge_test_reset_indications(&base);
+
+    s = synth_conn(true, true, 0, 0);
+    state_bridge_test_queue_indications(&s);
+    drain_pending_indications(-1);
+    next_connect_info(info);
+    assert(get_le32(info) == 3 && get_le32(info + 4) == MBIM_ACTIVATION_STATE_ACTIVATED);
+    assert(get_le32(info + 12) == MBIM_CONTEXT_IP_TYPE_IPV4);
+    assert(!memcmp(info + 16, internet, 16) && get_le32(info + 32) == 0);
+
+    s = synth_conn(false, false, 1, 36);
+    state_bridge_test_queue_indications(&s);
+    drain_pending_indications(-1);
+    next_connect_info(info);
+    assert(get_le32(info) == 3 && get_le32(info + 4) == MBIM_ACTIVATION_STATE_DEACTIVATED);
+    assert(get_le32(info + 12) == MBIM_CONTEXT_IP_TYPE_IPV4);
+    assert(!memcmp(info + 16, internet, 16));
+    assert(get_le32(info + 32) == 36);
+    assert(mbim_resp_queue_empty());
+    g_modem_state = saved;
+    printf("  CONNECT indications: Deactivated with the 5GSM cause, Activated ok\n");
+}
+
+/* A session no host claimed (the automatic option on its own) is not
+ * announced, whichever way it goes; the host's session is, and its
+ * re-establishment after an involuntary loss gives the pair. */
+static void test_connect_indications_need_a_host_binding(void)
+{
+    struct modem_state saved = g_modem_state;
+    struct ue_engine_snapshot base = synth_conn(true, true, 4, 0);
+    struct ue_engine_snapshot s;
+    uint8_t info[MBIM_CONNECT_INFO_LEN];
+
+    drain_responses();
+    g_core_ctx.pending_lte_attach_status_ind = false;
+    g_modem_state.connect_session_id = 3;
+    for (int bound = 0; bound < 2; bound++) {
+        g_modem_state.connect_session_bound = bound;
+        g_modem_state.connect_told = false;
+        state_bridge_test_reset_indications(&base);
+        state_bridge_test_queue_indications(&base);     /* told Activated */
+        drain_pending_indications(-1);
+        drain_responses();
+        g_modem_state.connect_told = false;
+        /* Down by the network (#36) and up again before the next poll. */
+        s = synth_conn(true, true, 5, 36);
+        state_bridge_test_queue_indications(&s);
+        drain_pending_indications(-1);
+        if (!bound) {
+            assert(mbim_resp_queue_empty());
+            continue;
+        }
+        next_connect_info(info);
+        assert(get_le32(info + 4) == MBIM_ACTIVATION_STATE_DEACTIVATED &&
+               get_le32(info + 32) == 36);
+        next_connect_info(info);
+        assert(get_le32(info + 4) == MBIM_ACTIVATION_STATE_ACTIVATED);
+        assert(mbim_resp_queue_empty());
+    }
+    g_modem_state = saved;
+    printf("  CONNECT indications only for the host's session ok\n");
+}
+
+/* One Activated per session generation: the COMMAND_DONE of the host's own
+ * CONNECT is that announcement. */
+static void test_connect_activated_once_per_generation(void)
+{
+    struct modem_state saved = g_modem_state;
+    struct ue_engine_snapshot base = synth_conn(false, false, 5, 0);
+    struct ue_engine_snapshot s;
+    uint8_t info[MBIM_CONNECT_INFO_LEN];
+
+    drain_responses();
+    g_core_ctx.pending_lte_attach_status_ind = false;
+    g_modem_state.connect_session_bound = true;
+    g_modem_state.connect_session_id = 2;
+    g_modem_state.connect_told = false;
+    g_modem_state.data_session_gen = 5;
+    state_bridge_test_reset_indications(&base);
+
+    /* The host's CONNECT is answered Activated... */
+    g_modem_state.data_state = MODEM_DATA_ACTIVE;
+    arm_deferred_connect(80, 2, true, test_now_ms() + 60000);
+    core_complete_deferred_connect();
+    assert_connect_done(80, MBIM_STATUS_SUCCESS, 2, MBIM_ACTIVATION_STATE_ACTIVATED);
+    assert(g_modem_state.connect_told && g_modem_state.connect_told_gen == 5);
+    /* ... so the bridge's Activated of the same generation says nothing. */
+    s = synth_conn(true, true, 5, 0);
+    state_bridge_test_queue_indications(&s);
+    drain_pending_indications(-1);
+    assert(mbim_resp_queue_empty());
+
+    /* It ends and a new one comes: both are told. */
+    s = synth_conn(true, true, 6, 36);
+    state_bridge_test_queue_indications(&s);
+    g_modem_state.data_session_gen = 6;
+    drain_pending_indications(-1);
+    next_connect_info(info);
+    assert(get_le32(info + 4) == MBIM_ACTIVATION_STATE_DEACTIVATED);
+    next_connect_info(info);
+    assert(get_le32(info + 4) == MBIM_ACTIVATION_STATE_ACTIVATED);
+    assert(mbim_resp_queue_empty());
+
+    /* The host's own Deactivate cleared the binding: its end is not
+     * announced a second time. */
+    g_modem_state.connect_session_bound = false;
+    s = synth_conn(false, false, 7, 36);
+    state_bridge_test_queue_indications(&s);
+    drain_pending_indications(-1);
+    assert(mbim_resp_queue_empty());
+    g_modem_state = saved;
+    printf("  CONNECT Activated: once per session generation ok\n");
+}
+
 int main(void)
 {
     modem_state_init_defaults(&g_modem_state);
@@ -1800,6 +1955,9 @@ int main(void)
     test_voice_indications();
     test_srs_indications();
     test_radio_state_indications();
+    test_connect_indication_fields();
+    test_connect_indications_need_a_host_binding();
+    test_connect_activated_once_per_generation();
     test_init_failure();
     state_bridge_shutdown_default();
     return 0;
