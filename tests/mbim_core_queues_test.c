@@ -1853,6 +1853,47 @@ static struct ue_engine_snapshot synth_conn(bool sm_active, bool up,
     return s;
 }
 
+/* A host session up when the host opens: the open forgets what the old host
+ * missed, and tells nothing new for a session that stays up; its end later
+ * is one Deactivated. */
+static void test_open_with_a_live_session_tells_only_its_end(void)
+{
+    struct state_bridge *b = g_default_bridge;
+    struct ue_engine_snapshot saved, up = synth_conn(true, true, 2, 0);
+    struct ue_engine_snapshot ended = synth_conn(false, false, 3, 36);
+    uint32_t arg = 0;
+
+    pthread_mutex_lock(&b->engine_lock);
+    saved = b->engine.ctx.snapshot;
+    pthread_mutex_unlock(&b->engine_lock);
+    for (int how = 0; how < 3; how++) {
+        drain_responses();
+        g_core_ctx.pending_lte_attach_status_ind = false;
+        state_bridge_test_reset_indications(&ended);
+        poke_snapshot(&up);
+        assert(state_bridge_poll() == 0);   /* Activated, nobody reads it */
+        if (how == 0)
+            host_msg(MBIM_OPEN_MSG);
+        else if (how == 1)
+            host_msg(MBIM_CLOSE_MSG);
+        else
+            core_mbim_session_lost();
+        assert(!state_bridge_has_pending_indication());
+        assert(state_bridge_poll() == 0);   /* unchanged: nothing */
+        assert(!state_bridge_has_pending_indication());
+        poke_snapshot(&ended);
+        assert(state_bridge_poll() == 0);
+        assert(state_bridge_next_indication_arg(&arg) ==
+               MBIM_BRIDGE_IND_CONNECT_DEACTIVATED && arg == 36);
+        assert(state_bridge_next_indication_arg(&arg) == MBIM_BRIDGE_IND_NONE);
+    }
+    poke_snapshot(&saved);
+    state_bridge_test_reset_indications(&saved);
+    drain_responses();
+    g_core_ctx.pending_lte_attach_status_ind = false;
+    printf("  OPEN, CLOSE and a lost session with a live data session: only its end is told ok\n");
+}
+
 /* The next CONNECT indication's MBIM_CONNECT_INFO into info[36]. */
 static void next_connect_info(uint8_t info[MBIM_CONNECT_INFO_LEN])
 {
@@ -2090,6 +2131,7 @@ int main(void)
     test_srs_indications();
     test_radio_state_indications();
     test_open_forgets_what_the_old_host_missed();
+    test_open_with_a_live_session_tells_only_its_end();
     test_connect_indication_fields();
     test_connect_indications_need_a_host_binding();
     test_connect_activated_once_per_generation();
