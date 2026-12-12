@@ -1849,6 +1849,7 @@ static struct ue_engine_snapshot synth_conn(bool sm_active, bool up,
     s.host_up_available = up;
     s.host_session_gen = gen;
     s.host_release_cause = cause;
+    s.host_end_cause = cause;
     return s;
 }
 

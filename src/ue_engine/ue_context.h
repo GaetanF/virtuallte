@@ -425,6 +425,10 @@ struct ue_context {
     uint32_t host_ip_gen;
     uint8_t host_release_reason;
     uint8_t ims_release_reason;
+    /* The 5GSM cause (0 = none) the host's last counted session ended with:
+     * written with host_session_gen, so a later refused establishment
+     * (which overwrites sm.release_cause) does not change it. */
+    uint8_t host_end_cause;
 
     /* The PSI and PTI of the last Release Command each context completed
      * with an assigned PTI (0 = none): a command with the same pair again is

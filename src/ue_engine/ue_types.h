@@ -277,6 +277,9 @@ struct ue_engine_snapshot {
      * withdrawn with the session): the same address again is no change. */
     uint32_t ims_pcscf_gen;
     uint8_t host_release_cause;
+    /* The 5GSM cause of the session host_session_gen last counted, fixed
+     * with that count (host_release_cause follows later attempts too). */
+    uint8_t host_end_cause;
     uint8_t ims_release_cause;
     uint8_t host_release_reason;
     uint8_t ims_release_reason;

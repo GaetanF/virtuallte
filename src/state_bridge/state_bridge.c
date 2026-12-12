@@ -1030,7 +1030,7 @@ static void bridge_queue_indications(struct state_bridge *b,
     if (b->pub.connect_active &&
         (ended || s->sm_state == UE_SM_INACTIVE)) {
         ind_enqueue_arg(b, MBIM_BRIDGE_IND_CONNECT_DEACTIVATED,
-                        s->host_release_cause);
+                        s->host_end_cause);
         b->pub.connect_active = false;
     }
     if (!b->pub.connect_active && up) {

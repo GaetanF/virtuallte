@@ -1177,6 +1177,7 @@ static void engine_drop_host_session(struct ue_context *ctx,
     ctx->host_session_gen++;
     ctx->host_release_reason = (uint8_t)why;
     ctx->sm.release_cause = sm_cause;
+    ctx->host_end_cause = sm_cause;
     LOG_DBG(SM, "host PDU session ended (reason %d, 5GSM cause %u), "
             "generation %u", (int)why, (unsigned)sm_cause,
             (unsigned)ctx->host_session_gen);

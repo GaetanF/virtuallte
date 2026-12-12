@@ -2439,6 +2439,52 @@ static void test_release_command_queues_connect_deactivated(void)
            "automatic re-establishment brings Activated after it ok\n");
 }
 
+/* The UE's next establishment was refused (the cause of the refusal is the
+ * one the context holds now) and nobody has polled since. */
+static bool refusal_after_release(const struct loopback *lb)
+{
+    struct ue_engine_snapshot snap;
+
+    (void)lb;
+    return state_bridge_get_snapshot(&snap) == 0 &&
+           snap.host_session_gen != release_gen0 &&
+           snap.host_release_cause == 27;
+}
+
+/*
+ * The network releases the host's session (#36) and refuses the UE's next
+ * request (#27) before the host side polls once: the Deactivated announces
+ * the session that ended, with the cause it ended with, not the refusal's.
+ */
+static void test_release_then_refusal_between_polls(void)
+{
+    struct loopback lb = { .seq = 1, .sub = &default_subscriber,
+                           .auth_failure_cause = -1 };
+    enum mbim_bridge_indication seq[16];
+    uint32_t args[16];
+    struct ue_engine_snapshot snap;
+    int n;
+
+    start_ue(&lb, NULL);
+    assert(loopback_pump(&lb, 10000, both_up));
+    assert(loopback_pump(&lb, 100, NULL));
+    (void)drain_with_args(seq, args, 16);
+    lb.internet_reject_cause = 27;
+    assert(state_bridge_get_snapshot(&snap) == 0);
+    release_gen0 = snap.host_session_gen;
+    send_network_release(&lb, 1, 36);
+    lb.internet = false;
+    assert(loopback_pump(&lb, 5000, refusal_after_release));
+    /* The first poll since the release. */
+    n = drain_with_args(seq, args, 16);
+    assert(n == 1 && seq[0] == MBIM_BRIDGE_IND_CONNECT_DEACTIVATED);
+    assert(args[0] == 36);
+    state_bridge_shutdown_default();
+    close(lb.fd);
+    printf("  release #36 then a refusal #27 before the first poll: "
+           "Deactivated carries 36 ok\n");
+}
+
 static bool reg_rejected(const struct loopback *lb)
 {
     return lb->reg_rejects >= 1;
@@ -2971,6 +3017,7 @@ static void test_queue_overflow_keeps_the_restart_pair(void)
     /* Down, with the 5GSM cause. */
     s = synth(true, false, false, 1, 0);
     s.host_release_cause = 36;
+    s.host_end_cause = 36;
     state_bridge_test_queue_indications(&s);
     /* Seven flips of the registration fill the queue (15). */
     for (int i = 0; i < 7; i++) {
@@ -3194,6 +3241,7 @@ int main(void)
     test_permanent_reject_publishes_denied();
     test_unprotected_reject_is_not_a_denial();
     test_release_command_queues_connect_deactivated();
+    test_release_then_refusal_between_polls();
     test_packet_service_set_and_cgatt_agree();
     test_indication_order_synthetic();
     test_connect_waits_for_the_user_path();
