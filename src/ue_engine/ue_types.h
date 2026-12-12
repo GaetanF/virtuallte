@@ -243,6 +243,19 @@ struct ue_engine_snapshot {
      */
     uint32_t host_session_gen;
     uint32_t ims_session_gen;
+    /* Counts the changes of the 5GMM state, substate or update status, as
+     * the snapshot is refreshed: a reader that sees it moved by more than
+     * one learns the 5GMM state changed more than once, and reads the
+     * current one. */
+    uint32_t mm_gen;
+    /* Counts the changes of the address configuration the host's session
+     * was given while it stays established. */
+    uint32_t host_ip_gen;
+    /* The host's session has a user path now: bound and carrying (or
+     * released by the network in 5GMM-IDLE with the link up, where a service
+     * request resumes it); false while it is being bound, and while the RAN
+     * link is lost. The NAS session being ACTIVE is a different fact. */
+    bool host_up_available;
     /* What the host wants of each session (set by its commands alone, never
      * by a loss) and the count of its commands for the host's. */
     bool host_desired;

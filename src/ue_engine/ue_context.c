@@ -136,6 +136,17 @@ void ue_context_refresh_snapshot(struct ue_context *ctx)
     if (!ctx)
         return;
 
+    if (!ctx->mm_seen.seen) {
+        ctx->mm_seen.seen = true;
+    } else if (ctx->mm_seen.state != ctx->mm.state ||
+               ctx->mm_seen.substate != ctx->mm.substate ||
+               ctx->mm_seen.update_status != ctx->mm.update_status) {
+        ctx->mm_gen++;
+    }
+    ctx->mm_seen.state = ctx->mm.state;
+    ctx->mm_seen.substate = ctx->mm.substate;
+    ctx->mm_seen.update_status = ctx->mm.update_status;
+
     s = &ctx->snapshot;
     memset(s, 0, sizeof(*s));
 
@@ -205,6 +216,9 @@ void ue_context_refresh_snapshot(struct ue_context *ctx)
     s->ims_recovery_exhausted = ctx->prof[1].impl.cycle_exhausted;
     s->host_intent_seq = ctx->prof[0].intent_seq;
     s->host_session_gen = ctx->host_session_gen;
+    s->mm_gen = ctx->mm_gen;
+    s->host_ip_gen = ctx->host_ip_gen;
+    s->host_up_available = ue_up_host_path_available(&ctx->up);
     s->ims_session_gen = ctx->ims_session_gen;
     s->ims_pcscf_gen = ctx->ims_pcscf_gen;
     s->host_release_cause = ctx->sm.release_cause;

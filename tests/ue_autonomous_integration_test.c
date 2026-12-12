@@ -304,6 +304,11 @@ struct loopback {
     bool silent;             /* gNB unreachable: every datagram dropped */
     bool core_silent;        /* gNB up (heartbeats acked), core mute */
     bool reg_silent;         /* the core never answers the Registration Request */
+    /* The core holds the next RRCSetupComplete (it carries the Registration
+     * Request) until the test lets it go: the UE waits for its answer. */
+    bool reg_hold;
+    uint8_t held[2048];
+    ssize_t held_len;
     int unanswered_est;      /* Establishment Requests the mute core saw */
     uint64_t last_est_ms;    /* ue_timers_now_ms() when it saw the last */
     const struct subscriber *sub;
@@ -516,6 +521,14 @@ static void loopback_handle(struct loopback *lb, const uint8_t *wire,
         lb->setup = true;
         send_rrc(lb->fd, &lb->ue, UE_RRC_CHANNEL_DL_CCCH, rrc_setup,
                  sizeof(rrc_setup));
+        return;
+    }
+    if (lb->reg_hold && !lb->setup_complete && lb->setup &&
+        msg.u.pdu_tx.payload == UE_RRC_CHANNEL_UL_DCCH) {
+        assert(n <= (ssize_t)sizeof(lb->held));
+        memcpy(lb->held, wire, (size_t)n);
+        lb->held_len = n;
+        lb->reg_hold = false;
         return;
     }
     if (!lb->setup_complete && lb->setup &&
@@ -937,7 +950,8 @@ static void lose_the_gnb(struct loopback *lb, uint64_t extra_silent_ms,
 }
 
 /* Reads the bridge's indications to the end: none says the packet service
- * was detached or the registration lost. */
+ * was detached, the registration lost, or the data session ended or came
+ * (the session is kept, with the radio link lost or back). */
 static void assert_no_connectivity_indication(void)
 {
     enum mbim_bridge_indication ind;
@@ -945,7 +959,27 @@ static void assert_no_connectivity_indication(void)
     assert(state_bridge_poll() == 0);
     while ((ind = state_bridge_next_indication()) != MBIM_BRIDGE_IND_NONE)
         assert(ind != MBIM_BRIDGE_IND_PACKET_DETACHED &&
-               ind != MBIM_BRIDGE_IND_REGISTER_DEREGISTERED);
+               ind != MBIM_BRIDGE_IND_REGISTER_DEREGISTERED &&
+               ind != MBIM_BRIDGE_IND_CONNECT_ACTIVATED &&
+               ind != MBIM_BRIDGE_IND_CONNECT_DEACTIVATED &&
+               ind != MBIM_BRIDGE_IND_IP_CONFIGURATION);
+}
+
+/* Reads and drops the indications up to the data session's Activated, the
+ * last of those a registration with its session brings. */
+static void settle_indications(struct loopback *lb)
+{
+    enum mbim_bridge_indication ind;
+    bool activated = false;
+
+    for (int i = 0; i < 200 && !activated; i++) {
+        assert(state_bridge_poll() == 0);
+        while ((ind = state_bridge_next_indication()) != MBIM_BRIDGE_IND_NONE)
+            activated |= ind == MBIM_BRIDGE_IND_CONNECT_ACTIVATED;
+        if (!activated)
+            loopback_pump(lb, 20, NULL);
+    }
+    assert(activated);
 }
 
 /*
@@ -1235,6 +1269,8 @@ static void run_scenario_with(const struct subscriber *sub, bool stop_during_aut
         radio_off_then_on(&lb);
         radio_off_then_on(&lb);         /* and again: nothing left over */
     }
+    if (cycle >= 3 && cycle != 5)
+        settle_indications(&lb);
     if (cycle == 3)
         gnb_lost_then_back(&lb, 0, false);
     if (cycle == 4)
@@ -2438,6 +2474,415 @@ static void test_packet_service_set_and_cgatt_agree(void)
     close(lb.fd);
 }
 
+/* ---- Host indications on generation changes ---- */
+
+#define I_REG   MBIM_BRIDGE_IND_REGISTERED
+#define I_DEREG MBIM_BRIDGE_IND_REGISTER_DEREGISTERED
+#define I_DENY  MBIM_BRIDGE_IND_REGISTER_DENIED
+#define I_ATT   MBIM_BRIDGE_IND_PACKET_ATTACHED
+#define I_DET   MBIM_BRIDGE_IND_PACKET_DETACHED
+#define I_ACT   MBIM_BRIDGE_IND_CONNECT_ACTIVATED
+#define I_DEACT MBIM_BRIDGE_IND_CONNECT_DEACTIVATED
+#define I_IP    MBIM_BRIDGE_IND_IP_CONFIGURATION
+
+#define EXPECT_IND(seq, n, ...)                                              \
+    do {                                                                     \
+        const enum mbim_bridge_indication want_[] = { __VA_ARGS__, 0 };      \
+        int k_ = (int)(sizeof(want_) / sizeof(want_[0])) - 1;                \
+        if ((n) != k_ || memcmp((seq), want_, (size_t)k_ * sizeof(want_[0]))) { \
+            fprintf(stderr, "%s:%d: %d indication(s), want %d:", __FILE__,   \
+                    __LINE__, (int)(n), k_);                                 \
+            for (int i_ = 0; i_ < (n) && i_ < 16; i_++)                      \
+                fprintf(stderr, " %d", (int)(seq)[i_]);                      \
+            fprintf(stderr, "\n");                                           \
+            abort();                                                         \
+        }                                                                    \
+    } while (0)
+
+/* Reads the queue to the end, without polling. */
+static int read_indications(enum mbim_bridge_indication *seq, int max)
+{
+    enum mbim_bridge_indication ind;
+    int n = 0;
+
+    while ((ind = state_bridge_next_indication()) != MBIM_BRIDGE_IND_NONE) {
+        if (n < max)
+            seq[n] = ind;
+        n++;
+    }
+    return n;
+}
+
+static struct ue_engine_snapshot synth(bool registered, bool sm_active,
+                                       bool up, uint32_t session_gen,
+                                       uint32_t ip_gen)
+{
+    struct ue_engine_snapshot s;
+
+    memset(&s, 0, sizeof(s));
+    s.mm_state = registered ? UE_MM_REGISTERED_HOME : UE_MM_DEREGISTERED;
+    s.sm_state = sm_active ? UE_SM_ACTIVE : UE_SM_INACTIVE;
+    s.host_up_available = up;
+    s.host_session_gen = session_gen;
+    s.host_ip_gen = ip_gen;
+    return s;
+}
+
+/* A bridge that only the test feeds snapshots to. */
+static void start_synthetic(struct loopback *lb)
+{
+    memset(lb, 0, sizeof(*lb));
+    lb->seq = 1;
+    lb->sub = &default_subscriber;
+    lb->auth_failure_cause = -1;
+    start_ue(lb, NULL);
+}
+
+static void stop_synthetic(struct loopback *lb)
+{
+    state_bridge_shutdown_default();
+    close(lb->fd);
+}
+
+static void queue_synth(const struct ue_engine_snapshot *s,
+                        enum mbim_bridge_indication *seq, int *n)
+{
+    state_bridge_test_queue_indications(s);
+    *n = read_indications(seq, 16);
+}
+
+/*
+ * The registration, the packet service and the data session of the host,
+ * as the host is told them: a fixed order within a poll, one indication per
+ * change, whatever the number of engine steps in between.
+ */
+static void test_indication_order_synthetic(void)
+{
+    struct loopback lb;
+    enum mbim_bridge_indication seq[16];
+    struct ue_engine_snapshot base = synth(false, false, false, 0, 0);
+    struct ue_engine_snapshot s;
+    int n;
+
+    start_synthetic(&lb);
+    state_bridge_test_reset_indications(&base);
+    s = synth(true, true, true, 0, 0);
+    queue_synth(&s, seq, &n);
+    EXPECT_IND(seq, n, I_REG, I_ATT, I_ACT);
+
+    /* Everything ends at once, the session included. */
+    s = synth(false, false, false, 1, 0);
+    queue_synth(&s, seq, &n);
+    EXPECT_IND(seq, n, I_DEREG, I_DET, I_DEACT);
+
+    /* Denied, then another cause, then lifted: one each, and the packet
+     * service stays Detached throughout. */
+    s.mm_last_reject_class = UE_REJECT_PERMANENT;
+    s.mm_last_reject_cause_code = 7;
+    queue_synth(&s, seq, &n);
+    EXPECT_IND(seq, n, I_DENY);
+    s.mm_last_reject_cause_code = 11;
+    queue_synth(&s, seq, &n);
+    EXPECT_IND(seq, n, I_DENY);
+    s.mm_last_reject_class = 0;
+    queue_synth(&s, seq, &n);
+    EXPECT_IND(seq, n, I_DEREG);
+    printf("  indications: fixed order, one per change ok\n");
+    stop_synthetic(&lb);
+}
+
+/* The user path decides when a session is announced, not the NAS state. */
+static void test_connect_waits_for_the_user_path(void)
+{
+    struct loopback lb;
+    enum mbim_bridge_indication seq[16];
+    struct ue_engine_snapshot base = synth(true, false, false, 0, 0);
+    struct ue_engine_snapshot s;
+    int n;
+
+    start_synthetic(&lb);
+    state_bridge_test_reset_indications(&base);
+
+    /* Established, user path not bound yet: nothing. Bound: one. */
+    s = synth(true, true, false, 0, 0);
+    queue_synth(&s, seq, &n);
+    assert(n == 0);
+    s.host_up_available = true;
+    queue_synth(&s, seq, &n);
+    EXPECT_IND(seq, n, I_ACT);
+    /* The radio link lost, the session kept: no Deactivated, and no
+     * Activated when the link is back. */
+    s.host_up_available = false;
+    queue_synth(&s, seq, &n);
+    assert(n == 0);
+    s.host_up_available = true;
+    queue_synth(&s, seq, &n);
+    assert(n == 0);
+
+    /* The session ends and the next one is established while the path is
+     * unavailable: Deactivated now, Activated when the path is there. */
+    s = synth(true, true, false, 1, 0);
+    queue_synth(&s, seq, &n);
+    EXPECT_IND(seq, n, I_DEACT);
+    s.host_up_available = true;
+    queue_synth(&s, seq, &n);
+    EXPECT_IND(seq, n, I_ACT);
+
+    /* Established and ended without ever having a user path: the host was
+     * told nothing, and is told nothing of its end. */
+    s = synth(true, false, false, 2, 0);
+    queue_synth(&s, seq, &n);
+    EXPECT_IND(seq, n, I_DEACT);
+    s = synth(true, true, false, 2, 0);
+    queue_synth(&s, seq, &n);
+    assert(n == 0);
+    s = synth(true, false, false, 3, 0);
+    queue_synth(&s, seq, &n);
+    assert(n == 0);
+    printf("  CONNECT follows the user path, a link loss announces nothing ok\n");
+    stop_synthetic(&lb);
+}
+
+static void test_down_up_between_polls_one_pair_synthetic(void)
+{
+    struct loopback lb;
+    enum mbim_bridge_indication seq[16];
+    struct ue_engine_snapshot base = synth(true, true, true, 4, 0);
+    struct ue_engine_snapshot s;
+    int n;
+
+    start_synthetic(&lb);
+    state_bridge_test_reset_indications(&base);
+    queue_synth(&base, seq, &n);
+    EXPECT_IND(seq, n, I_ACT);
+    /* Three ends and re-establishments between two polls: one pair. */
+    s = synth(true, true, true, 7, 0);
+    queue_synth(&s, seq, &n);
+    EXPECT_IND(seq, n, I_DEACT, I_ACT);
+    /* A new address under the session: one IP configuration; with the
+     * session itself new, the Activated carries it. */
+    s = synth(true, true, true, 7, 1);
+    queue_synth(&s, seq, &n);
+    EXPECT_IND(seq, n, I_IP);
+    s = synth(true, true, true, 8, 3);
+    queue_synth(&s, seq, &n);
+    EXPECT_IND(seq, n, I_DEACT, I_ACT);
+    /* A change while the user path is unavailable waits for it. */
+    s = synth(true, true, false, 8, 4);
+    queue_synth(&s, seq, &n);
+    assert(n == 0);
+    s.host_up_available = true;
+    queue_synth(&s, seq, &n);
+    EXPECT_IND(seq, n, I_IP);
+    printf("  down and up between polls: one Deactivated, one Activated ok\n");
+    stop_synthetic(&lb);
+}
+
+/*
+ * The queue holds 15: when it is full the host still ends in the current
+ * state. The pending indications of the incoming type are replaced by it.
+ */
+static void test_queue_overflow_keeps_the_latest_state(void)
+{
+    struct loopback lb;
+    enum mbim_bridge_indication seq[16];
+    struct ue_engine_snapshot base = synth(true, false, false, 0, 0);
+    struct ue_engine_snapshot s;
+    bool reg = true;
+    int n;
+
+    start_synthetic(&lb);
+    state_bridge_test_reset_indications(&base);
+    /* 41 changes of registration (82 indications) with nobody reading. */
+    for (int i = 0; i < 41; i++) {
+        reg = !reg;
+        s = synth(reg, false, false, 0, 0);
+        state_bridge_test_queue_indications(&s);
+    }
+    assert(!reg);
+    n = read_indications(seq, 16);
+    assert(n > 0 && n <= 15);
+    {
+        enum mbim_bridge_indication last_reg = 0, last_pkt = 0;
+
+        for (int i = 0; i < n; i++) {
+            if (seq[i] == I_REG || seq[i] == I_DEREG)
+                last_reg = seq[i];
+            if (seq[i] == I_ATT || seq[i] == I_DET)
+                last_pkt = seq[i];
+        }
+        /* The host reads the state the UE is in. */
+        assert(last_reg == I_DEREG && last_pkt == I_DET);
+        assert(seq[n - 1] == I_DET);
+    }
+
+    /* Full of one type (14 changes of the denial cause and the Detached of
+     * the first), then a type with nothing pending arrives: the type with
+     * most keeps its latest and the new one is queued. */
+    state_bridge_test_reset_indications(&base);
+    s = synth(false, false, false, 0, 0);
+    s.mm_last_reject_class = UE_REJECT_PERMANENT;
+    for (unsigned cause = 1; cause <= 14; cause++) {
+        s.mm_last_reject_cause_code = cause;
+        state_bridge_test_queue_indications(&s);
+    }
+    s = synth(false, true, true, 0, 0);
+    s.mm_last_reject_class = UE_REJECT_PERMANENT;
+    s.mm_last_reject_cause_code = 14;
+    queue_synth(&s, seq, &n);
+    EXPECT_IND(seq, n, I_DET, I_DENY, I_ACT);
+    printf("  queue full: the latest state of each type is kept ok\n");
+    stop_synthetic(&lb);
+}
+
+/* The registration of the host's UE, whatever it saw of it: the packet
+ * service and the data session follow. */
+static bool reg_held(const struct loopback *lb)
+{
+    return lb->held_len > 0;
+}
+
+static bool rejected_once(const struct loopback *lb)
+{
+    return lb->rejects9 >= 1;
+}
+
+/*
+ * The scenario of a gNB lost while the core forgot the UE, read by the host
+ * after each stage: the loss alone tells it nothing (the registration, the
+ * packet service and the session are kept); Reject #9 ends them, 5GMM
+ * first, then the packet service, then the session; the registration anew
+ * brings them back in the same order. The core holds the new Registration
+ * Request while the host reads the middle stage.
+ */
+static void test_indication_order_on_core_forgot(void)
+{
+    struct loopback lb = { .seq = 1, .sub = &default_subscriber,
+                           .auth_failure_cause = -1 };
+    enum mbim_bridge_indication seq[16], all[16];
+    struct ue_engine_snapshot snap, before;
+    int n, total = 0;
+
+    lb.accept_guti = lb.update_known = lb.answer_sr = true;
+    start_registered(&lb);
+    lb.unknown_guti = LB_UNKNOWN_GUTI_REJECT9;
+    assert(state_bridge_get_snapshot(&before) == 0);
+
+    /* 1. The loss: registered, session kept, no cell. Nothing is queued
+     * for the packet service or the session. */
+    lose_the_gnb(&lb, 0, &snap);
+    n = drain_indications(seq, 16);
+    assert(count_ind(seq, n, I_DET) == 0 && count_ind(seq, n, I_DEACT) == 0);
+    assert(count_ind(seq, n, I_ACT) == 0 && count_ind(seq, n, I_ATT) == 0);
+    assert(g_modem_state.packet_attached && g_modem_state.connect_activated);
+
+    /* 2. The core forgot the UE: Reject #9, the sessions are released
+     * locally, the registration anew is held at the core. */
+    loopback_core_restart(&lb);
+    lb.silent = false;
+    lb.setup = lb.setup_complete = false;
+    assert(loopback_pump(&lb, 10000, rejected_once));
+    lb.reg_hold = true;
+    assert(loopback_pump(&lb, 10000, reg_held));
+    assert(state_bridge_get_snapshot(&snap) == 0);
+    assert(snap.mm_state != UE_MM_REGISTERED_HOME &&
+           snap.host_session_gen == before.host_session_gen + 1 &&
+           snap.host_release_reason == UE_DROP_MM_CAUSE);
+    n = drain_indications(seq, 16);
+    EXPECT_IND(seq, n, I_DEREG, I_DET, I_DEACT);
+    assert(!g_modem_state.packet_attached && !g_modem_state.connect_activated);
+    n = drain_indications(seq, 16);
+    assert(n == 0);
+
+    /* 3. The registration anew, sessions back. */
+    {
+        ssize_t len = lb.held_len;
+
+        lb.held_len = 0;
+        loopback_handle(&lb, lb.held, len);
+    }
+    assert(loopback_pump(&lb, 10000, initial_registration_done));
+    for (int i = 0; i < 100 && !(total && all[total - 1] == I_ACT); i++) {
+        n = drain_indications(seq, 16);
+        for (int k = 0; k < n && total < 16; k++)
+            all[total++] = seq[k];
+        if (!(total && all[total - 1] == I_ACT))
+            loopback_pump(&lb, 20, NULL);
+    }
+    EXPECT_IND(all, total, I_REG, I_ATT, I_ACT);
+    n = drain_indications(seq, 16);
+    assert(n == 0);
+    printf("  gNB lost, core forgot: loss silent; Deregistered, Detached, "
+           "Deactivated; then Registered, Attached, Activated ok\n");
+    state_bridge_shutdown_default();
+    close(lb.fd);
+}
+
+/* A session down and up between two polls: one pair, in that order. */
+static void test_down_up_between_polls_one_pair(void)
+{
+    struct loopback lb = { .seq = 1, .sub = &default_subscriber,
+                           .auth_failure_cause = -1 };
+    enum mbim_bridge_indication seq[16];
+    struct ue_engine_snapshot snap;
+    int n;
+
+    start_registered(&lb);
+    assert(state_bridge_request_disconnect() == 0);
+    assert(loopback_pump(&lb, 3000, released_once));
+    assert(snapshot_matches(UE_SM_INACTIVE, &snap));
+    assert(state_bridge_request_connect("internet") == 0);
+    assert(loopback_pump(&lb, 5000, both_up));
+    assert(snapshot_matches(UE_SM_ACTIVE, &snap));
+    n = 0;
+    for (int i = 0; i < 100 && !n; i++) {
+        n = drain_indications(seq, 16);
+        if (!n)
+            loopback_pump(&lb, 20, NULL);
+    }
+    EXPECT_IND(seq, n, I_DEACT, I_ACT);
+    n = drain_indications(seq, 16);
+    assert(n == 0);
+    printf("  engine: down and up between polls gives one pair ok\n");
+    state_bridge_shutdown_default();
+    close(lb.fd);
+}
+
+/* Nothing changed: no indication, no generation moves. */
+static void test_no_duplicate_on_unchanged_gen(void)
+{
+    struct loopback lb = { .seq = 1, .sub = &default_subscriber,
+                           .auth_failure_cause = -1 };
+    struct ue_engine_snapshot a, b;
+    int total = 0;
+
+    start_registered(&lb);
+    assert(loopback_pump(&lb, 300, NULL));
+    assert(state_bridge_get_snapshot(&a) == 0);
+    for (int i = 0; i < 100; i++)
+        total += drain_indications(NULL, 0);
+    assert(total == 0);
+    assert(state_bridge_get_snapshot(&b) == 0);
+    assert(a.mm_gen == b.mm_gen && a.host_session_gen == b.host_session_gen &&
+           a.host_ip_gen == b.host_ip_gen);
+    /* A change of the 5GMM state moves mm_gen, and only that. */
+    assert(state_bridge_set_radio(false) == 0);
+    for (int i = 0; i < 200; i++) {
+        const struct timespec delay = { 0, 10000000 };
+
+        assert(state_bridge_get_snapshot(&b) == 0);
+        if (!b.radio_on && b.mm_state != UE_MM_REGISTERED_HOME)
+            break;
+        nanosleep(&delay, NULL);
+    }
+    assert(b.mm_gen > a.mm_gen);
+    printf("  100 polls, nothing changed: 0 indications, mm_gen %u -> %u "
+           "after a radio off ok\n", (unsigned)a.mm_gen, (unsigned)b.mm_gen);
+    state_bridge_shutdown_default();
+    close(lb.fd);
+}
+
+
 int main(void)
 {
     /* No engine backstop: every wake-up and deadline must be real. */
@@ -2476,5 +2921,12 @@ int main(void)
     test_no_cell_keeps_attached();
     test_permanent_reject_publishes_denied();
     test_packet_service_set_and_cgatt_agree();
+    test_indication_order_synthetic();
+    test_connect_waits_for_the_user_path();
+    test_down_up_between_polls_one_pair_synthetic();
+    test_queue_overflow_keeps_the_latest_state();
+    test_indication_order_on_core_forgot();
+    test_down_up_between_polls_one_pair();
+    test_no_duplicate_on_unchanged_gen();
     return 0;
 }

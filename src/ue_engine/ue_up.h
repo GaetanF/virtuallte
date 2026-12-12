@@ -350,6 +350,11 @@ void ue_up_ul_forget(struct ue_up_ctx *up, uint16_t psis);
 /* Some session's user plane is set up (one not released). */
 bool ue_up_user_plane_set_up(const struct ue_up_ctx *up);
 
+/* The host's session has a user path now: bound and ACTIVE, or released by
+ * the network in 5GMM-IDLE while the RAN link is up (a service request
+ * resumes it). Not while it is being bound, nor while the link is lost. */
+bool ue_up_host_path_available(const struct ue_up_ctx *up);
+
 /* The state, read under the lock (the RLS thread resumes sessions). */
 enum ue_up_state ue_up_get_state(const struct ue_up_ctx *up);
 

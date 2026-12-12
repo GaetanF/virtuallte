@@ -412,6 +412,17 @@ struct ue_context {
      * release_cause. Each context counts its own sessions only. */
     uint32_t host_session_gen;
     uint32_t ims_session_gen;
+    /* The 5GMM triple the snapshot last saw, and the count of its changes
+     * (snapshot mm_gen). host_ip_gen counts the changes of the host
+     * session's address configuration (snapshot host_ip_gen). */
+    struct {
+        bool seen;
+        enum ue_mm_state state;
+        enum ue_mm_substate substate;
+        enum ue_5gs_update_status update_status;
+    } mm_seen;
+    uint32_t mm_gen;
+    uint32_t host_ip_gen;
     uint8_t host_release_reason;
     uint8_t ims_release_reason;
 

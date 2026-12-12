@@ -24,6 +24,14 @@ enum mbim_bridge_indication {
     MBIM_BRIDGE_IND_PACKET_ATTACHED,
     MBIM_BRIDGE_IND_PACKET_DETACHED,
     MBIM_BRIDGE_IND_REGISTER_DENIED,
+    /* The host's data session, as announced to the host: Activated when the
+     * NAS session is ACTIVE and its user path is available, Deactivated
+     * when an established session ended. */
+    MBIM_BRIDGE_IND_CONNECT_ACTIVATED,
+    MBIM_BRIDGE_IND_CONNECT_DEACTIVATED,
+    /* A new address configuration under the session the host was told is
+     * Activated. */
+    MBIM_BRIDGE_IND_IP_CONFIGURATION,
 };
 
 int state_bridge_init(struct state_bridge **out_bridge);
@@ -52,6 +60,11 @@ void state_bridge_set_backstop(unsigned ms);
  * periodic update it owed waits for a cell (t3512_pending). */
 void state_bridge_test_set_t3512(uint64_t ms);
 bool state_bridge_test_t3512_pending(void);
+/* Tests: the indication decisions of state_bridge_poll() on a snapshot the
+ * test writes. reset: the queue emptied and `basis` taken as what the host
+ * was told; queue: the snapshot compared with it, as a poll would. */
+void state_bridge_test_reset_indications(const struct ue_engine_snapshot *basis);
+void state_bridge_test_queue_indications(const struct ue_engine_snapshot *snap);
 #endif
 
 /* The engine worker's wake-ups since the process started (every bridge of

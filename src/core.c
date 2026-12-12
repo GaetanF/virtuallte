@@ -1503,6 +1503,13 @@ static void drain_pending_indications(int fd)
                     ok ? "ok" : "fail", mbim_resp_queue_count());
             if (ok)
                 g_core_ctx.pending_lte_attach_status_ind = true;
+        } else if (next_ind == MBIM_BRIDGE_IND_CONNECT_ACTIVATED ||
+                   next_ind == MBIM_BRIDGE_IND_CONNECT_DEACTIVATED ||
+                   next_ind == MBIM_BRIDGE_IND_IP_CONFIGURATION) {
+            /* The host's data session and its address: no wire form is
+             * sent for these yet; the host reads them with a query. */
+            LOG_DBG(CORE, "bridge indication %d: no MBIM indication yet",
+                    next_ind);
         } else {
             break;
         }

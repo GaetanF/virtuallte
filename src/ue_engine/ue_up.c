@@ -540,6 +540,26 @@ bool ue_up_user_plane_set_up(const struct ue_up_ctx *up)
     return set_up;
 }
 
+bool ue_up_host_path_available(const struct ue_up_ctx *up)
+{
+    bool bound, active, idle;
+    struct ue_ran_transport_ctx *transport;
+
+    if (!up)
+        return false;
+    pthread_mutex_lock(up_lock_of(up));
+    bound = up->has_session;
+    active = up->state == UE_UP_ACTIVE;
+    idle = up->state == UE_UP_SUSPENDED && up->idle_suspended;
+    transport = up->transport;
+    pthread_mutex_unlock(up_lock_of(up));
+    if (!bound)
+        return false;
+    if (active)
+        return true;
+    return idle && transport && ue_ran_transport_is_connected(transport);
+}
+
 enum ue_up_state ue_up_get_state(const struct ue_up_ctx *up)
 {
     enum ue_up_state state;

@@ -71,6 +71,15 @@ struct state_bridge {
     enum mbim_bridge_indication ind_queue[16];
     int ind_head;
     int ind_tail;
+    /* What the host was last told, and the generations of the snapshot that
+     * told it (state_bridge_poll, under engine_lock). The next poll queues
+     * one indication per difference. */
+    struct {
+        int reg;                /* bridge_reg_state() */
+        bool attached;
+        bool connect_active;    /* Activated announced, not Deactivated since */
+        uint32_t mm_gen, session_gen, ip_gen;
+    } pub;
 
     /* Incoming SMS (from IMS worker thread) queued for the MBIM frontend. */
     struct {
@@ -170,6 +179,10 @@ static void bridge_ims_notify_cb(void *user_data)
 }
 
 static void ind_enqueue(struct state_bridge *b, enum mbim_bridge_indication ind);
+static void bridge_publish_baseline(struct state_bridge *b,
+                                    const struct ue_engine_snapshot *s);
+static void bridge_queue_indications(struct state_bridge *b,
+                                     const struct ue_engine_snapshot *s);
 
 static void bridge_execute_commands(struct state_bridge *b)
 {
@@ -444,16 +457,80 @@ static int ind_queue_count(struct state_bridge *b)
     return (b->ind_tail - b->ind_head + 16) % 16;
 }
 
+/* The state an indication reports: a newer indication of the same type
+ * supersedes an older one that was not read. */
+static int ind_type(enum mbim_bridge_indication ind)
+{
+    switch (ind) {
+    case MBIM_BRIDGE_IND_REGISTER_SEARCHING:
+    case MBIM_BRIDGE_IND_REGISTER_DEREGISTERED:
+    case MBIM_BRIDGE_IND_REGISTERED:
+    case MBIM_BRIDGE_IND_REGISTER_DENIED:
+        return 1;
+    case MBIM_BRIDGE_IND_PACKET_ATTACHING:
+    case MBIM_BRIDGE_IND_PACKET_ATTACHED:
+    case MBIM_BRIDGE_IND_PACKET_DETACHED:
+        return 2;
+    case MBIM_BRIDGE_IND_CONNECT_ACTIVATED:
+    case MBIM_BRIDGE_IND_CONNECT_DEACTIVATED:
+        return 3;
+    case MBIM_BRIDGE_IND_IP_CONFIGURATION:
+        return 4;
+    default:
+        return 0;
+    }
+}
+
+/*
+ * The queue is full and `incoming` must still reach the host: nothing is
+ * dropped into a stale host state. The pending indications of the incoming
+ * type are replaced by the incoming one (the latest state of that type);
+ * when there are none, the type with most of them keeps only its latest.
+ * The order of what stays is kept.
+ */
+static void ind_coalesce(struct state_bridge *b,
+                         enum mbim_bridge_indication incoming)
+{
+    enum mbim_bridge_indication pend[16];
+    int n = 0, counts[5] = { 0 }, dropped = 0, last = -1;
+    int itype = ind_type(incoming), type = itype;
+
+    for (int i = b->ind_head; i != b->ind_tail; i = (i + 1) % 16)
+        pend[n++] = b->ind_queue[i];
+    for (int i = 0; i < n; i++)
+        counts[ind_type(pend[i])]++;
+    if (!counts[itype]) {
+        /* 15 pending over four types: one has at least four. */
+        type = 1;
+        for (int t = 2; t <= 4; t++)
+            if (counts[t] > counts[type])
+                type = t;
+    }
+    for (int i = 0; i < n; i++)
+        if (ind_type(pend[i]) == type)
+            last = i;
+    b->ind_head = 0;
+    b->ind_tail = 0;
+    for (int i = 0; i < n; i++) {
+        /* The incoming indication replaces its type's; any other type
+         * keeps its latest. */
+        if (ind_type(pend[i]) == type && (type == itype || i != last)) {
+            dropped++;
+            continue;
+        }
+        b->ind_queue[b->ind_tail++] = pend[i];
+    }
+    LOG_WRN(SBRG, "indication queue full: %d older indication(s) of type %d "
+            "replaced by the latest state", dropped, type);
+}
+
 static void ind_enqueue(struct state_bridge *b, enum mbim_bridge_indication ind)
 {
     if (!b || ind == MBIM_BRIDGE_IND_NONE)
         return;
 
-    if (ind_queue_full(b)) {
-        LOG_WRN(SBRG, "indication queue full, dropping type=%d count=%d head=%d tail=%d",
-                ind, ind_queue_count(b), b->ind_head, b->ind_tail);
-        return;
-    }
+    if (ind_queue_full(b))
+        ind_coalesce(b, ind);
 
     b->ind_queue[b->ind_tail] = ind;
     b->ind_tail = (b->ind_tail + 1) % 16;
@@ -621,6 +698,7 @@ int state_bridge_init_with_config(struct state_bridge **out_bridge,
     if (ue_engine_start(&bridge->engine) < 0)
         goto fail;
     bridge->prev = *ue_engine_snapshot(&bridge->engine);
+    bridge_publish_baseline(bridge, &bridge->prev);
     atomic_store(&bridge->engine_running, true);
 #ifdef VLTE_TEST_HOOKS
     ue_timers_test_on_advance(bridge_ran_event_cb, bridge);
@@ -729,6 +807,29 @@ void state_bridge_shutdown_default(void)
 }
 
 #ifdef VLTE_TEST_HOOKS
+void state_bridge_test_reset_indications(const struct ue_engine_snapshot *basis)
+{
+    struct state_bridge *b = g_default_bridge;
+
+    if (!b || !basis)
+        return;
+    pthread_mutex_lock(&b->engine_lock);
+    b->ind_head = b->ind_tail = 0;
+    bridge_publish_baseline(b, basis);
+    pthread_mutex_unlock(&b->engine_lock);
+}
+
+void state_bridge_test_queue_indications(const struct ue_engine_snapshot *snap)
+{
+    struct state_bridge *b = g_default_bridge;
+
+    if (!b || !snap)
+        return;
+    pthread_mutex_lock(&b->engine_lock);
+    bridge_queue_indications(b, snap);
+    pthread_mutex_unlock(&b->engine_lock);
+}
+
 void state_bridge_test_set_t3512(uint64_t ms)
 {
     if (!g_default_bridge)
@@ -792,6 +893,101 @@ static int64_t data_reject_emitted(const struct ue_engine_snapshot *s)
     return s->sm_state == UE_SM_INACTIVE &&
                    s->sm_last_cause == UE_SM_CAUSE_ESTABLISH_REJECTED
                ? (int64_t)s->sm_last_reject_cause_code : -1;
+}
+
+/* What the host reads of the registration: Home, Deregistered (-1), or
+ * Denied with the 5GMM cause (0..255). */
+#define BRIDGE_REG_HOME 1000
+#define BRIDGE_REG_DEREGISTERED (-1)
+
+static int bridge_reg_state(const struct ue_engine_snapshot *s)
+{
+    return s->mm_state == UE_MM_REGISTERED_HOME ? BRIDGE_REG_HOME
+                                                : reg_denied_key(s);
+}
+
+/* The state the host was told at start: what the engine starts in. */
+static void bridge_publish_baseline(struct state_bridge *b,
+                                    const struct ue_engine_snapshot *s)
+{
+    b->pub.reg = bridge_reg_state(s);
+    b->pub.attached = s->mm_state == UE_MM_REGISTERED_HOME;
+    b->pub.connect_active = false;
+    b->pub.mm_gen = s->mm_gen;
+    b->pub.session_gen = s->host_session_gen;
+    b->pub.ip_gen = s->host_ip_gen;
+}
+
+/*
+ * Compares the snapshot with what the host was last told and queues one
+ * indication per difference, in a fixed order: the registration, the packet
+ * service, the data session, its address configuration. A state that moved
+ * more than once between two polls gives one indication, with the state it
+ * has now; one that is back where it was gives none. engine_lock held.
+ *
+ * The data session is announced Activated when the NAS session is ACTIVE
+ * and its user path is available, not before: a session established while
+ * the user path is not (RAN link lost, being bound) is announced once when
+ * the path is. Deactivated follows the end of an established session the
+ * host was told was Activated, and only that: a radio link lost with the
+ * session kept announces nothing, nor does its recovery.
+ */
+static void bridge_queue_indications(struct state_bridge *b,
+                                     const struct ue_engine_snapshot *s)
+{
+    int reg = bridge_reg_state(s);
+    bool attached = s->mm_state == UE_MM_REGISTERED_HOME;
+    bool up = s->sm_state == UE_SM_ACTIVE && s->host_up_available;
+    bool ended = s->host_session_gen != b->pub.session_gen;
+    bool activated = false;
+
+    if (s->mm_gen != b->pub.mm_gen)
+        LOG_DBG(SBRG, "5GMM generation %u -> %u", (unsigned)b->pub.mm_gen,
+                (unsigned)s->mm_gen);
+    b->pub.mm_gen = s->mm_gen;
+
+    if (reg != b->pub.reg) {
+        enum mbim_bridge_indication ind =
+            reg == BRIDGE_REG_HOME ? MBIM_BRIDGE_IND_REGISTERED
+            : reg >= 0 ? MBIM_BRIDGE_IND_REGISTER_DENIED
+                       : MBIM_BRIDGE_IND_REGISTER_DEREGISTERED;
+
+        if (reg >= 0 && reg != BRIDGE_REG_HOME)
+            LOG_INF(SBRG, "registration denied, cause %d", reg);
+        ind_enqueue(b, ind);
+        b->pub.reg = reg;
+    }
+    if (attached != b->pub.attached) {
+        ind_enqueue(b, attached ? MBIM_BRIDGE_IND_PACKET_ATTACHED
+                                : MBIM_BRIDGE_IND_PACKET_DETACHED);
+        b->pub.attached = attached;
+    }
+
+    /* A session the host was told was up has ended (its generation moved,
+     * or it is plainly inactive). */
+    if (b->pub.connect_active &&
+        (ended || s->sm_state == UE_SM_INACTIVE)) {
+        ind_enqueue(b, MBIM_BRIDGE_IND_CONNECT_DEACTIVATED);
+        b->pub.connect_active = false;
+    }
+    if (!b->pub.connect_active && up) {
+        ind_enqueue(b, MBIM_BRIDGE_IND_CONNECT_ACTIVATED);
+        b->pub.connect_active = true;
+        activated = true;
+    }
+    b->pub.session_gen = s->host_session_gen;
+
+    if (s->host_ip_gen != b->pub.ip_gen) {
+        if (activated || !b->pub.connect_active) {
+            /* The host was told no session, or is told one now: it reads
+             * the address with it. */
+            b->pub.ip_gen = s->host_ip_gen;
+        } else if (up) {
+            ind_enqueue(b, MBIM_BRIDGE_IND_IP_CONFIGURATION);
+            b->pub.ip_gen = s->host_ip_gen;
+        }
+        /* else the user path is unavailable: it waits for it. */
+    }
 }
 
 int state_bridge_poll(void)
@@ -915,40 +1111,7 @@ int state_bridge_poll(void)
                 g_default_bridge->prev.sm_state, snap->sm_state);
     }
 
-    /* One indication per change, in the order 5GMM then packet service. */
-    if (g_default_bridge->prev.mm_state != UE_MM_REGISTERED_HOME &&
-        snap->mm_state == UE_MM_REGISTERED_HOME) {
-        ind_enqueue(g_default_bridge, MBIM_BRIDGE_IND_REGISTERED);
-        ind_enqueue(g_default_bridge, MBIM_BRIDGE_IND_PACKET_ATTACHED);
-        LOG_DBG(SBRG, "indications enqueued types=%d,%d",
-                MBIM_BRIDGE_IND_REGISTERED, MBIM_BRIDGE_IND_PACKET_ATTACHED);
-    }
-
-    if (g_default_bridge->prev.mm_state == UE_MM_REGISTERED_HOME &&
-        snap->mm_state != UE_MM_REGISTERED_HOME) {
-        /* Denied (6) when the network took the registration away for good,
-         * else Deregistered; the packet service follows either. */
-        enum mbim_bridge_indication reg =
-            reg_denied_key(snap) >= 0 ? MBIM_BRIDGE_IND_REGISTER_DENIED
-                                      : MBIM_BRIDGE_IND_REGISTER_DEREGISTERED;
-
-        ind_enqueue(g_default_bridge, reg);
-        ind_enqueue(g_default_bridge, MBIM_BRIDGE_IND_PACKET_DETACHED);
-        LOG_DBG(SBRG, "indications enqueued types=%d,%d", reg,
-                MBIM_BRIDGE_IND_PACKET_DETACHED);
-    } else if (reg_denied_key(&g_default_bridge->prev) !=
-               reg_denied_key(snap)) {
-        /* Denied without having been registered, or a new cause; or the
-         * denial lifted (a new attempt, the radio cycle) while the UE is
-         * not registered: the host reads Deregistered again. */
-        if (reg_denied_key(snap) >= 0) {
-            ind_enqueue(g_default_bridge, MBIM_BRIDGE_IND_REGISTER_DENIED);
-            LOG_INF(SBRG, "registration denied, cause %d",
-                    reg_denied_key(snap));
-        } else if (snap->mm_state != UE_MM_REGISTERED_HOME) {
-            ind_enqueue(g_default_bridge, MBIM_BRIDGE_IND_REGISTER_DEREGISTERED);
-        }
-    }
+    bridge_queue_indications(g_default_bridge, snap);
 
     g_default_bridge->prev = *snap;
     g_default_bridge->prev_ims_registered = ims_registered;
