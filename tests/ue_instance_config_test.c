@@ -837,10 +837,24 @@ static void test_op_needs_key(void)
     assert(!strstr(g_err, "nothex") && !strstr(g_err, SET1_OP));
 }
 
+/* The PDU type of a profile is kept as written, whitespace around it
+ * aside: the mapping to the session type is case-insensitive and refuses
+ * what it does not know, so the line's own spelling must reach it intact. */
+static void test_pdu_type_line(void)
+{
+    struct ue_instance_config cfg;
+
+    assert(load_snippet(&cfg, "[network]\npdu_type =  IPv4V6 \t\n") == 0);
+    assert(!strcmp(cfg.network.pdu_type, "IPv4V6"));
+    assert(load_snippet(&cfg, "[network]\npdu_type=IPV6\n") == 0);
+    assert(!strcmp(cfg.network.pdu_type, "IPV6"));
+}
+
 int main(void)
 {
     test_defaults_and_finalize();
     test_load_file();
+    test_pdu_type_line();
     test_voice();
     test_ims_ipsec_keys();
     test_bool_keys();

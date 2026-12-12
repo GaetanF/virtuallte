@@ -340,6 +340,13 @@ static void test_pdp(void)
     expect("AT+CGDCONT?", "\r\n+CGDCONT: 1,\"IPV4V6\",\"internet\",\"\",0,0\r\n\r\nOK\r\n");
     expect("AT+CGDCONT=2,\"IP\",\"other\"", "\r\n+CME ERROR: 4\r\n");     /* type */
     expect("AT+CGDCONT=2,\"IPV4V6\",\"other\"", "\r\nOK\r\n");
+    /* <PDP_type> "IPV4V6" is the instance's, in any case (27.007 +CGDCONT);
+     * nothing longer, shorter or other is it */
+    expect("AT+CGDCONT=2,\"ipv4v6\",\"other\"", "\r\nOK\r\n");
+    expect("AT+CGDCONT=2,\"Ipv4V6\",\"other\"", "\r\nOK\r\n");
+    expect("AT+CGDCONT=2,\"IPV4V6X\",\"other\"", "\r\n+CME ERROR: 4\r\n");
+    expect("AT+CGDCONT=2,\"IPV4\",\"other\"", "\r\n+CME ERROR: 4\r\n");
+    expect("AT+CGDCONT=2,\"IPV6\",\"other\"", "\r\n+CME ERROR: 4\r\n");
     expect("AT+CGACT?", "\r\n+CGACT: 1,0\r\n+CGACT: 2,0\r\n\r\nOK\r\n");
 
     /* Activation completes when the session is up. */

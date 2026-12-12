@@ -19618,6 +19618,38 @@ static void test_mod_command_add_rule_complete_and_applied(void)
 }
 
 /*
+ * The PDU session type a profile's string gives the establishment request
+ * (§9.11.4.11: 1 IPv4, 2 IPv6, 3 IPv4v6): the names are compared without
+ * regard to case, whole, so "IPV4V6" is IPv4v6 as "ipv4v6" is, and a name
+ * with anything after it, or one that is not known, or an empty one, is the
+ * default, IPv4. The host's +CGDCONT type (27.007: IP, IPV6, IPV4V6) never
+ * reaches this function: the AT frontend compares it with the instance's
+ * type and keeps the instance's; MBIM gives the type as a number.
+ */
+static void test_pdu_type_names_are_case_insensitive(void)
+{
+    static const struct { const char *name; uint8_t type; } cases[] = {
+        { "IPV4V6", 3 }, { "ipv4v6", 3 }, { "IPv4v6", 3 }, { "Ipv4V6", 3 },
+        { "IPV4", 1 }, { "ipv4", 1 }, { "IPv4", 1 },
+        { "IPV6", 2 }, { "ipv6", 2 }, { "IPv6", 2 },
+        /* refused: the default, IPv4 */
+        { "IPV4V6X", 1 }, { "IPV4V6 ", 1 }, { "IPV6X", 1 }, { "IPV6 ", 1 },
+        { "IPV4 ", 1 }, { "IPV46", 1 }, { "IPV4V", 1 }, { "IP", 1 },
+        { "", 1 }, { "ethernet", 1 }, { " ipv6", 1 },
+    };
+
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        if (ue_network_pdu_type_from_string(cases[i].name) != cases[i].type)
+            printf("  pdu type \"%s\": got %u, want %u\n", cases[i].name,
+                   (unsigned)ue_network_pdu_type_from_string(cases[i].name),
+                   (unsigned)cases[i].type);
+        assert(ue_network_pdu_type_from_string(cases[i].name) == cases[i].type);
+    }
+    assert(ue_network_pdu_type_from_string(NULL) == 1);
+    printf("  PDU session type names: case-insensitive, whole-word ok\n");
+}
+
+/*
  * A Modification Command whose flow description of a GBR 5QI lacks a
  * mandatory parameter (§6.3.2.4 b) 8, 24501.txt:12134), on the standard 5QI
  * table: with no other valid rule or description the command is rejected
@@ -24025,6 +24057,7 @@ static void run_qos_tests(void)
 {
     test_mod_command_add_rule_complete_and_applied();
     test_mod_command_reject_keeps_model();
+    test_pdu_type_names_are_case_insensitive();
     test_mod_command_gbr_without_mfbr_on_the_standard_table();
     test_mod_command_retransmitted_same_pti();
     test_mod_command_release_without_complete();
