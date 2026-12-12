@@ -2275,6 +2275,66 @@ static void test_wish_withdrawn_session_is_not_announced(void)
     printf("  a session whose wish was withdrawn is neither announced nor read as up ok\n");
 }
 
+/*
+ * A host opens while the session is up with the host's wish withdrawn (the
+ * release waits for the connection): what it reads is not "up", as for a
+ * session that comes up in that state. One the host was told in the same
+ * generation stays up for it.
+ */
+static void test_open_with_a_withdrawn_wish_reads_the_session_as_down(void)
+{
+    struct state_bridge *b = g_default_bridge;
+    struct modem_state saved = g_modem_state;
+    struct ue_engine_snapshot snap_saved, s;
+    uint32_t arg;
+
+    pthread_mutex_lock(&b->engine_lock);
+    snap_saved = b->engine.ctx.snapshot;
+    pthread_mutex_unlock(&b->engine_lock);
+    drain_responses();
+    g_core_ctx.pending_lte_attach_status_ind = false;
+    state_bridge_test_reset_indications(&(struct ue_engine_snapshot){0});
+    state_bridge_test_reset_indications(&(struct ue_engine_snapshot){ .mm_state = UE_MM_REGISTERED_HOME });
+
+    /* Withdrawn, never told: the open does not make it up. */
+    s = synth_conn(true, true, 1, 0);
+    s.host_desired = false;
+    poke_snapshot(&s);
+    state_bridge_reset_indications();
+    assert(state_bridge_poll() == 0);
+    assert(!g_modem_state.data_up);
+    assert(state_bridge_next_indication_arg(&arg) == MBIM_BRIDGE_IND_NONE);
+
+    /* The wish comes back: it is announced then. */
+    s.host_desired = true;
+    poke_snapshot(&s);
+    assert(state_bridge_poll() == 0);
+    assert(g_modem_state.data_up);
+    assert(state_bridge_next_indication_arg(&arg) ==
+           MBIM_BRIDGE_IND_CONNECT_ACTIVATED);
+
+    /* Wanted at the open: up, nothing more to announce. */
+    state_bridge_reset_indications();
+    assert(state_bridge_poll() == 0);
+    assert(g_modem_state.data_up);
+    assert(state_bridge_next_indication_arg(&arg) == MBIM_BRIDGE_IND_NONE);
+
+    /* Told in this generation, then withdrawn: it keeps its state. */
+    s.host_desired = false;
+    poke_snapshot(&s);
+    assert(state_bridge_poll() == 0);
+    state_bridge_reset_indications();
+    assert(state_bridge_poll() == 0);
+    assert(g_modem_state.data_up);
+
+    poke_snapshot(&snap_saved);
+    state_bridge_test_reset_indications(&snap_saved);
+    g_modem_state = saved;
+    drain_responses();
+    g_core_ctx.pending_lte_attach_status_ind = false;
+    printf("  an open with a withdrawn wish reads the session as down ok\n");
+}
+
 /* The next CONNECT indication's MBIM_CONNECT_INFO into info[36]. */
 static void next_connect_info(uint8_t info[MBIM_CONNECT_INFO_LEN])
 {
@@ -3402,6 +3462,7 @@ int main(void)
     test_radio_cycle_indication_order();
     test_radio_off_keeps_the_connect_wish();
     test_wish_withdrawn_session_is_not_announced();
+    test_open_with_a_withdrawn_wish_reads_the_session_as_down();
     test_connect_activated_once_per_generation();
     test_ip_configuration_indication();
     test_ip_configuration_held_while_the_path_is_down();

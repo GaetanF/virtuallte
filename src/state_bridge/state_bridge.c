@@ -872,6 +872,9 @@ void state_bridge_shutdown_default(void)
     g_default_bridge = NULL;
 }
 
+static bool bridge_host_session_up(const struct state_bridge *b,
+                                   const struct ue_engine_snapshot *s);
+
 /*
  * A new host session (MBIM OPEN), or the end of one: what was queued for the
  * host before is not for the next one, and what the next host is told
@@ -889,9 +892,13 @@ void state_bridge_reset_indications(void)
     snap = ue_engine_snapshot(&b->engine);
     b->ind_head = b->ind_tail = 0;
     if (snap) {
+        /* The same rule as for a change: judged on what was told before the
+         * baseline replaces it, so a session whose wish was withdrawn is not
+         * read as up by the host that opens. */
+        bool up = bridge_host_session_up(b, snap);
+
         bridge_publish_baseline(b, snap);
-        b->pub.connect_active =
-            snap->sm_state == UE_SM_ACTIVE && snap->host_up_available;
+        b->pub.connect_active = up;
     }
     pthread_mutex_unlock(&b->engine_lock);
 }
