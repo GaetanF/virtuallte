@@ -39,6 +39,7 @@ struct at_modem_view {
     bool sim_ready;
     bool radio_on;
     enum at_reg reg;
+    uint8_t reject_cause;     /* 5GMM cause of a denied registration, 0 none */
     enum at_data_state data_state;
     uint32_t data_attempt;
     char data_apn[64];

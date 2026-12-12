@@ -38,11 +38,14 @@ static void op_view(void *user, struct at_modem_view *v)
      * engine tells whether a registration is under way. */
     if (st->registered)
         v->reg = st->roaming ? AT_REG_ROAMING : AT_REG_HOME;
+    else if (st->reg_denied)
+        v->reg = AT_REG_DENIED;
     else if (state_bridge_get_snapshot(&snap) == 0 &&
              (snap.mm_state == UE_MM_SEARCHING || snap.mm_state == UE_MM_REGISTERING))
         v->reg = AT_REG_SEARCHING;
     else
         v->reg = AT_REG_NOT_SEARCHING;
+    v->reject_cause = v->reg == AT_REG_DENIED ? st->reg_reject_cause : 0;
     switch (st->data_state) {
     case MODEM_DATA_ACTIVATING: v->data_state = AT_DATA_ACTIVATING; break;
     case MODEM_DATA_ACTIVE: v->data_state = AT_DATA_ACTIVE; break;

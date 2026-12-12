@@ -699,8 +699,13 @@ static void reg_fields(int which, int n, const struct at_modem_view *v, char *ou
 {
     int stat = reg_stat(which, v);
 
-    if (which == REG_5GS && n == 2 && at_reg_registered((enum at_reg)stat))
+    if (which == REG_5GS && n >= 2 && at_reg_registered((enum at_reg)stat))
         snprintf(out, cap, "%d,,,%d", stat, COPS_ACT);
+    else if (which == REG_5GS && n >= 3 && stat == AT_REG_DENIED &&
+             v->reject_cause)
+        /* <cause_type> 0 (a 5GMM cause) and <reject_cause> follow the five
+         * location fields, which are only given while registered. */
+        snprintf(out, cap, "%d,,,,,,0,%u", stat, (unsigned)v->reject_cause);
     else
         snprintf(out, cap, "%d", stat);
 }
@@ -711,7 +716,9 @@ static enum res cmd_reg(struct at_engine *at, int which, enum variant var, const
     int n;
 
     switch (var) {
-    case V_TEST: info(at, "%s: (0-2)", reg_names[which]); return R_OK;
+    case V_TEST:
+        info(at, "%s: (0-%d)", reg_names[which], which == REG_5GS ? 3 : 2);
+        return R_OK;
     case V_READ: {
         char f[32];
 
@@ -721,7 +728,7 @@ static enum res cmd_reg(struct at_engine *at, int which, enum variant var, const
         return R_OK;
     }
     case V_SET:
-        if (!arg_int(a, 0, 0, 2, &n) || a->n > 1)
+        if (!arg_int(a, 0, 0, which == REG_5GS ? 3 : 2, &n) || a->n > 1)
             return cme(at, 4);
         at->reg_n[which] = n;
         return R_OK;

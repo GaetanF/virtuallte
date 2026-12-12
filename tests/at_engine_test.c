@@ -332,6 +332,60 @@ static void test_network(void)
     expect("AT+COPS=3,0;+COPS?", "\r\n+COPS: 0,0,\"Visited\",11\r\n\r\nOK\r\n");
 }
 
+/* +C5GREG <stat> 3, registration denied, and with <n>=3 the 5GMM cause
+ * (27007 10.1.47: <cause_type> 0 is a 5GMM cause, TS 24.501 Annex A). The
+ * location fields are only given while registered, so they stay empty
+ * between <stat> and <cause_type>. */
+static void test_c5greg_denied_n3(void)
+{
+    new_session();
+    expect("AT+CMEE=1", "\r\nOK\r\n");
+    m.v.reg = AT_REG_DENIED;
+    m.v.reject_cause = 7;
+    expect("AT+C5GREG?", "\r\n+C5GREG: 0,3\r\n\r\nOK\r\n");
+    expect("AT+C5GREG=2;+C5GREG?", "\r\n+C5GREG: 2,3\r\n\r\nOK\r\n");
+    expect("AT+C5GREG=3;+C5GREG?",
+           "\r\n+C5GREG: 3,3,,,,,,0,7\r\n\r\nOK\r\n");
+    /* The unsolicited code when <stat> moves to 3 carries the cause too. */
+    m.v.reg = AT_REG_SEARCHING;
+    m.v.reject_cause = 0;
+    tick(1);
+    assert(!strcmp(drain(), "\r\n+C5GREG: 2\r\n"));
+    m.v.reg = AT_REG_DENIED;
+    m.v.reject_cause = 7;
+    tick(1);
+    assert(!strcmp(drain(), "\r\n+C5GREG: 3,,,,,,0,7\r\n"));
+    /* No cause came with it (an Authentication Reject): none is given. */
+    m.v.reject_cause = 0;
+    expect("AT+C5GREG?", "\r\n+C5GREG: 3,3\r\n\r\nOK\r\n");
+    /* A cause is only a reason for a denial: registered, or <n>=2, none. */
+    m.v.reg = AT_REG_HOME;
+    m.v.reject_cause = 7;
+    tick(1);
+    assert(!strcmp(drain(), "\r\n+C5GREG: 1,,,11\r\n"));
+    expect("AT+C5GREG?", "\r\n+C5GREG: 3,1,,,11\r\n\r\nOK\r\n");
+    expect("AT+C5GREG=2", "\r\nOK\r\n");
+}
+
+static void test_c5greg_test_form_0_3(void)
+{
+    new_session();
+    expect("AT+C5GREG=?", "\r\n+C5GREG: (0-3)\r\n\r\nOK\r\n");
+    expect("AT+CMEE=1", "\r\nOK\r\n");
+    expect("AT+C5GREG=4", "\r\n+CME ERROR: 4\r\n");
+}
+
+static void test_creg_still_0_2(void)
+{
+    new_session();
+    expect("AT+CMEE=1", "\r\nOK\r\n");
+    expect("AT+CREG=?;+CGREG=?;+CEREG=?",
+           "\r\n+CREG: (0-2)\r\n+CGREG: (0-2)\r\n+CEREG: (0-2)\r\n\r\nOK\r\n");
+    expect("AT+CREG=3", "\r\n+CME ERROR: 4\r\n");
+    expect("AT+CGREG=3", "\r\n+CME ERROR: 4\r\n");
+    expect("AT+CEREG=3", "\r\n+CME ERROR: 4\r\n");
+}
+
 static void test_pdp(void)
 {
     int cc;
@@ -788,6 +842,11 @@ int main(void)
     test_codec();
     test_basics();
     test_network();
+    test_c5greg_denied_n3();
+    reset_modem();
+    test_c5greg_test_form_0_3();
+    test_creg_still_0_2();
+    reset_modem();
     test_pdp();
     test_sms();
     reset_modem();
