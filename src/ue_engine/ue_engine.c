@@ -100,6 +100,7 @@ static uint64_t engine_no_dl_warn_at(const struct ue_context *ctx)
 
 static bool engine_serving_plmn_bytes(const struct ue_context *ctx,
                                       uint8_t out[3]);
+static int engine_ims_rearm(struct ue_context *ctx);
 
 /*
  * The TAC the serving cell's gNB broadcast for the serving PLMN (SIB1,
@@ -1279,6 +1280,11 @@ static bool engine_nw_blocked(const struct ue_context *ctx,
 
     engine_bo_key(ctx, sm, &k);
     return ue_bo_blocks(&ctx->backoffs, &k, now_ms, NULL);
+}
+
+bool ue_engine_ims_network_blocked(const struct ue_context *ctx)
+{
+    return engine_nw_blocked(ctx, &ctx->sm_ims, ctx->last_tick_ms);
 }
 
 /* Whether a back-off of the network blocks a PDU SESSION MODIFICATION REQUEST
@@ -6157,6 +6163,13 @@ static int engine_real_tick(struct ue_context *ctx, uint64_t now_ms)
         ue_sm_request_disconnect(&ctx->sm);
     }
 
+    /* 4-pre. A re-arm deadline of the IMS recovery that is reached. */
+    if (ctx->prof[1].impl.rearm_at_ms &&
+        now_ms >= ctx->prof[1].impl.rearm_at_ms) {
+        ctx->prof[1].impl.rearm_at_ms = 0;
+        (void)engine_ims_rearm(ctx);
+    }
+
     /*
      * 4a. The IMS session, the same way: the wish (IMS enabled with its APN
      *     context) and the five conditions; held back by the network's
@@ -6513,6 +6526,51 @@ static void engine_ims_wish_update(struct ue_context *ctx)
     }
 }
 
+/*
+ * A new bounded recovery cycle of the IMS session, when its last one is
+ * exhausted and IMS is still wanted. The UE's own state restarts; the
+ * network's entries stay and the host's context is not read. 0 when a cycle
+ * was started, -ECANCELED when IMS is not wanted (an explicit disable does
+ * not resume), -EALREADY when no cycle is exhausted (a cycle in progress is
+ * not restarted: its tries are what bound it).
+ */
+static int engine_ims_rearm(struct ue_context *ctx)
+{
+    struct ue_bo_impl *s = &ctx->prof[1].impl;
+
+    if (!ctx->prof[1].desired_active) {
+        LOG_DBG(SM, "IMS recovery re-arm ignored: IMS not wanted");
+        return -ECANCELED;
+    }
+    if (!s->cycle_exhausted) {
+        LOG_DBG(SM, "IMS recovery re-arm ignored: no cycle exhausted");
+        return -EALREADY;
+    }
+    ue_bo_on_retry_event(NULL, s, UE_RETRY_RECOVERY_REARM);
+    LOG_INF(SM, "IMS recovery: a new cycle starts");
+    return 0;
+}
+
+int ue_engine_ims_recovery_rearm(struct ue_engine *engine)
+{
+    int rc;
+
+    if (!engine)
+        return -1;
+    rc = engine_ims_rearm(&engine->ctx);
+    if (rc == 0)
+        ue_context_refresh_snapshot(&engine->ctx);
+    return rc;
+}
+
+int ue_engine_set_ims_rearm_at(struct ue_engine *engine, uint64_t at_ms)
+{
+    if (!engine)
+        return -1;
+    engine->ctx.prof[1].impl.rearm_at_ms = at_ms;
+    return 0;
+}
+
 int ue_engine_set_ims_enabled(struct ue_engine *engine, bool enabled)
 {
     struct ue_context *ctx;
@@ -6688,6 +6746,11 @@ uint64_t ue_engine_next_deadline(const struct ue_engine *engine)
             if (!s[i]->cycle_exhausted && s[i]->until_ms > ctx->last_tick_ms)
                 next = min_u64(next, s[i]->until_ms);
     }
+
+    /* The re-arm of the IMS recovery, once, when one was set; none, no
+     * deadline. */
+    if (ctx->prof[1].impl.rearm_at_ms > ctx->last_tick_ms)
+        next = min_u64(next, ctx->prof[1].impl.rearm_at_ms);
 
     /* The periodic erasure of the forbidden tracking areas, while any. */
     next = min_u64(next, ue_forbidden_next_deadline(&ctx->forbidden));

@@ -547,6 +547,41 @@ static void test_host_action_lifts_impl_not_network(void)
            "network's ok\n");
 }
 
+/*
+ * A re-arm starts a new bounded cycle: the step, the count at the cap and the
+ * exhausted mark go, and so does a pending re-arm deadline. The delay the last
+ * reject set is the UE's own and stays, so a re-arm is never a try at once;
+ * the network's entries are not touched.
+ */
+static void test_rearm_starts_a_new_cycle_only(void)
+{
+    struct ue_sm_backoffs b = {0};
+    struct ue_bo_impl s = {0};
+    struct ue_bo_key k = { .plmn = { 0x02, 0xF8, 0x10 }, .dnn = "ims",
+                           .sst = 1 };
+    uint32_t gen;
+
+    ue_bo_add(&b, UE_BO_PLMN_DNN, &k, 27, 720000, true, 0);
+    gen = b.gen;
+    s.cycle_exhausted = true;
+    s.step = 8;
+    s.same_cause_at_cap = 3;
+    s.last_cause = 31;
+    s.until_ms = 90000;
+    s.rearm_at_ms = 70000;
+    ue_bo_on_retry_event(&b, &s, UE_RETRY_RECOVERY_REARM);
+    assert(!s.cycle_exhausted && s.step == 0 && s.same_cause_at_cap == 0);
+    assert(s.last_cause == 0 && s.rearm_at_ms == 0);
+    assert(s.until_ms == 90000 && ue_bo_impl_blocks(&s, 80000) &&
+           !ue_bo_impl_blocks(&s, 90000));
+    assert(ue_bo_blocks(&b, &k, 1000, NULL) && b.gen == gen);
+    /* The new cycle counts from the start: three at the cap are needed. */
+    for (int i = 0; i < 6; i++)
+        (void)ue_bo_impl_next_ms(&s, 31, UE_BO_IMPL_RND_MID);
+    assert(!s.cycle_exhausted);
+    printf("  a re-arm starts a new cycle and lifts no entry of the network ok\n");
+}
+
 static void test_success_resets(void)
 {
     struct ue_bo_impl s = {0};
@@ -769,6 +804,7 @@ int main(void)
     test_modify_backoff_scope_and_lifts();
     test_modify_blocked_by_congestion_not_establishment_only();
     test_host_action_lifts_impl_not_network();
+    test_rearm_starts_a_new_cycle_only();
     test_success_resets();
     test_100_instances_spread();
     printf("ue_sm_backoff_test: all passed\n");

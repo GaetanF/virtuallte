@@ -214,6 +214,10 @@ struct ue_bo_impl {
      * entries of ue_sm_backoffs). */
     bool cycle_exhausted;
     uint64_t until_ms;          /* the retry is held until then, 0: none */
+    /* When set, the engine starts a new recovery cycle at this time
+     * (UE_RETRY_RECOVERY_REARM), as a deadline of its own. 0: none, and
+     * nothing wakes the engine for it. */
+    uint64_t rearm_at_ms;
 };
 
 /*
@@ -241,10 +245,15 @@ enum ue_retry_event {
     UE_RETRY_PLMN_CHANGED,
     UE_RETRY_RADIO_CYCLE,
     UE_RETRY_IMS_ENABLED,   /* IMS switched off, then on again */
+    /* A new bounded recovery cycle after an exhausted one: the UE's own
+     * state restarts, but the delay the last reject set still runs (a re-arm
+     * is no try at once). */
+    UE_RETRY_RECOVERY_REARM,
 };
 
 /*
- * An event that lifts the implementation back-off of one context. The
+ * An event that lifts the implementation back-off of one context (or, for
+ * UE_RETRY_RECOVERY_REARM, starts a new cycle of it). The
  * network's entries are never lifted here: they end by their own timer, a
  * network message that stops them, or the switch-off (24501.txt:12309-12311:
  * they run on while the radio is off). A radio cycle also drops the UE's own

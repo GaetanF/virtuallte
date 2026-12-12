@@ -247,6 +247,12 @@ struct ue_engine_snapshot {
      * by a loss) and the count of its commands for the host's. */
     bool host_desired;
     bool ims_desired;
+    /* The IMS session's recovery, two states that are never one: the UE's
+     * own bounded cycle is over (it tries no more until a retry event or a
+     * re-arm), and a back-off timer of the network blocks an establishment
+     * of the IMS context now. The first is no prohibition by the network. */
+    bool ims_recovery_exhausted;
+    bool ims_network_backoff;
     uint32_t host_intent_seq;
     /* Counts the changes of the IMS session's P-CSCF (set, replaced or
      * withdrawn with the session): the same address again is no change. */

@@ -431,5 +431,8 @@ int ue_context_init_from_config(struct ue_context *ctx,
                                 uint32_t ue_id,
                                 const struct ue_instance_config *cfg);
 void ue_context_refresh_snapshot(struct ue_context *ctx);
+/* Whether a back-off timer of the network blocks an IMS establishment at
+ * the last tick (ue_engine.c). */
+bool ue_engine_ims_network_blocked(const struct ue_context *ctx);
 
 #endif

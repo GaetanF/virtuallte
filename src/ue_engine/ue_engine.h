@@ -168,6 +168,28 @@ int ue_engine_set_ims_context(struct ue_engine *engine, bool present,
                               const char *dnn, uint8_t sst,
                               const char *pdu_type);
 /*
+ * The IMS session's recovery is a bounded cycle of the UE's own tries (the
+ * back-off sequence, three rejects of one cause at the cap): when it is over
+ * the UE tries no more, and that is the end of a cycle, never a prohibition
+ * by the network (the snapshot tells them apart: ims_recovery_exhausted,
+ * ims_network_backoff).
+ *  - ue_engine_ims_recovery_rearm: starts a new bounded cycle for the IMS
+ *    session alone. 0 when one was started, -ECANCELED when IMS is not wanted
+ *    (an explicit disable does not resume), -EALREADY when no cycle is
+ *    exhausted, -1 without engine. It lifts no entry of the network (the
+ *    next try waits for them, and for the delay the last reject set), and
+ *    neither the host's session nor its back-off. The tick that follows the
+ *    call makes the try.
+ *  - ue_engine_set_ims_rearm_at: a re-arm at an engine time (ue_timers_now_ms)
+ *    as a deadline of ue_engine_next_deadline, taken once: the same as the
+ *    call above at that time, and nothing when IMS is then not wanted. 0:
+ *    none, and no wake-up is asked for. The policy that sets it is not the
+ *    engine's.
+ * A Registration Accept and any other 5GMM event lift nothing.
+ */
+int ue_engine_ims_recovery_rearm(struct ue_engine *engine);
+int ue_engine_set_ims_rearm_at(struct ue_engine *engine, uint64_t at_ms);
+/*
  * IMS asks for its PDU session to be made again (a lost IMS data path with a
  * live registration): the UE-requested release of the established session,
  * the normative timers unchanged, then the establishment as for any other

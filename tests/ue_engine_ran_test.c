@@ -22590,6 +22590,309 @@ static void test_ims_retry_events(void)
            "block only, the recycle nothing ok\n");
 }
 
+
+/*
+ * The end of the UE's own recovery cycle for IMS and its re-arm. Three
+ * rejects of one cause at the cap end a cycle: that is the UE's own stop and
+ * no prohibition by the network, and it is published apart from a network
+ * back-off. A re-arm (the entry point, or its deadline) starts a new bounded
+ * cycle for the IMS session alone: it lifts no entry of the network, does
+ * nothing when IMS is not wanted or no cycle is exhausted, and the host's
+ * session and back-off are never read.
+ */
+
+/* IMS wanted (the wish as the two writers leave it), its requests rejected
+ * with #31 until the cycle is exhausted; returns the requests counted. */
+static int ims_cycle_run(struct engine_rig *r, struct rig_sec *s)
+{
+    uint64_t t[16];
+
+    r->e.ctx.ims_enabled = r->e.ctx.ims_context = true;
+    r->e.ctx.prof[1].desired_active = true;
+    return reject_loop(r, s, true, 31, -1, 1200000, t, 16);
+}
+
+static int ims_requests_over(struct engine_rig *r, struct rig_sec *s,
+                             uint64_t ms)
+{
+    uint64_t t[16];
+
+    return reject_loop(r, s, true, 31, -1, ms, t, 16);
+}
+
+static void test_ims_exhausted_is_not_a_network_block(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    const struct ue_engine_snapshot *sn;
+    uint8_t psi, pti;
+    int before;
+
+    /* An exhausted cycle: no entry of the network, published as such. */
+    rig_init(&r, "208010123456789");
+    assert(rig_register(&r, &s));
+    sn = ue_engine_snapshot(&r.e);
+    assert(!sn->ims_recovery_exhausted && !sn->ims_network_backoff);
+    assert(ims_cycle_run(&r, &s) == 9);
+    (void)rig_settle(&r);
+    assert(r.e.ctx.prof[1].impl.cycle_exhausted);
+    assert(bo_used(&r) == 0);
+    sn = ue_engine_snapshot(&r.e);
+    assert(sn->ims_recovery_exhausted && !sn->ims_network_backoff);
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+
+    /* A network back-off: the other way round. */
+    rig_init(&r, "208010123456789");
+    (void)rig_host_session_up(&r, &s);
+    before = r.ul_nas;
+    ims_wish_on(&r);
+    ims_request_out(&r, &s, before, &psi, &pti);
+    send_est_reject(&r, &s, psi, pti, 26, GPRS3_60S);
+    (void)rig_settle(&r);
+    sn = ue_engine_snapshot(&r.e);
+    assert(sn->ims_network_backoff && !sn->ims_recovery_exhausted);
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  an exhausted IMS cycle and an IMS network back-off are told apart ok\n");
+}
+
+static void test_ims_rearm_starts_a_new_bounded_cycle(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    struct ue_session_profile host_before;
+    struct ue_sm_backoffs nw_before;
+    uint64_t now;
+
+    rig_init(&r, "208010123456789");
+    assert(rig_register(&r, &s));
+    assert(ims_cycle_run(&r, &s) == 9);
+    (void)rig_settle(&r);
+    assert(r.e.ctx.prof[1].impl.cycle_exhausted);
+
+    /* Nothing more is sent after the cycle, whatever the time. */
+    assert(ims_requests_over(&r, &s, 600000) == 0);
+
+    /* The host's context holds its own state: it must come out untouched. */
+    now = rig_now(&r);
+    r.e.ctx.prof[0].impl.step = 4;
+    r.e.ctx.prof[0].impl.cycle_exhausted = true;
+    r.e.ctx.prof[0].impl.until_ms = now + 3600000;
+    host_before = r.e.ctx.prof[0];
+    nw_before = r.e.ctx.backoffs;
+
+    assert(ue_engine_ims_recovery_rearm(&r.e) == 0);
+    assert(!r.e.ctx.prof[1].impl.cycle_exhausted &&
+           r.e.ctx.prof[1].impl.step == 0);
+    assert(!ue_engine_snapshot(&r.e)->ims_recovery_exhausted);
+    assert(memcmp(&r.e.ctx.prof[0], &host_before, sizeof(host_before)) == 0);
+
+    /* A new cycle: the back-off sequence again, three at the cap, then the
+     * end again; no loop. */
+    assert(ims_requests_over(&r, &s, 1200000) == 9);
+    (void)rig_settle(&r);
+    assert(r.e.ctx.prof[1].impl.cycle_exhausted);
+    assert(ue_engine_snapshot(&r.e)->ims_recovery_exhausted);
+    assert(ims_requests_over(&r, &s, 600000) == 0);
+    assert(memcmp(&r.e.ctx.prof[0], &host_before, sizeof(host_before)) == 0);
+    assert(memcmp(&r.e.ctx.backoffs, &nw_before, sizeof(nw_before)) == 0);
+
+    /* A second re-arm starts a second cycle, no more than that. */
+    assert(ue_engine_ims_recovery_rearm(&r.e) == 0);
+    assert(ims_requests_over(&r, &s, 1200000) == 9);
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  a re-arm after an exhausted cycle starts one new bounded cycle ok\n");
+}
+
+static void test_ims_rearm_waits_for_a_network_backoff(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    struct ue_bo_key k;
+    uint8_t psi, pti;
+    uint64_t now;
+    int before;
+
+    rig_init(&r, "208010123456789");
+    assert(rig_register(&r, &s));
+    assert(ims_cycle_run(&r, &s) == 9);
+    (void)rig_settle(&r);
+    assert(r.e.ctx.prof[1].impl.cycle_exhausted);
+
+    /* A network entry for the IMS context runs for 60 s. */
+    now = rig_now(&r);
+    bo_key_of(&r, &r.e.ctx.sm_ims, &k);
+    ue_bo_add(&r.e.ctx.backoffs, UE_BO_DNN, &k, 26, now + 60000, true, now);
+    assert(ue_engine_ims_recovery_rearm(&r.e) == 0);
+    (void)rig_settle(&r);
+    before = r.ul_nas;
+    assert(bo_has(&r, true, UE_BO_DNN));          /* never lifted */
+    {
+        const struct ue_engine_snapshot *sn = ue_engine_snapshot(&r.e);
+
+        assert(!sn->ims_recovery_exhausted && sn->ims_network_backoff);
+    }
+    /* Nothing is sent until the entry ends. */
+    (void)rig_run_until(&r, 55000, 500, NULL);
+    (void)rig_settle(&r);
+    assert(r.ul_nas == before && r.e.ctx.sm_ims.state == UE_SM_INACTIVE);
+    assert(bo_has(&r, true, UE_BO_DNN));
+    (void)rig_run_until(&r, 10000, 500, NULL);
+    (void)rig_settle(&r);
+    assert(next_ul_is_sm(&r, &s, before, SM_MT_EST_REQUEST, &psi, &pti));
+    assert(psi == r.e.ctx.sm_ims.psi);
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  a re-arm under an IMS network back-off sends nothing until it ends ok\n");
+}
+
+static void test_ims_rearm_ignored_when_not_wanted_or_not_exhausted(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint8_t before_step;
+    int before;
+
+    rig_init(&r, "208010123456789");
+    assert(rig_register(&r, &s));
+
+    /* No cycle exhausted: nothing to re-arm, nothing touched. */
+    ims_wish_on(&r);
+    (void)rig_settle(&r);
+    r.e.ctx.prof[1].impl.step = 3;
+    assert(ue_engine_ims_recovery_rearm(&r.e) == -EALREADY);
+    assert(r.e.ctx.prof[1].impl.step == 3);
+    r.e.ctx.prof[1].impl.step = 0;
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+
+    /* IMS disabled after the exhaustion: an explicit disable does not
+     * resume. */
+    rig_init(&r, "208010123456789");
+    assert(rig_register(&r, &s));
+    assert(ims_cycle_run(&r, &s) == 9);
+    (void)rig_settle(&r);
+    assert(ue_engine_set_ims_enabled(&r.e, false) == 0);
+    (void)rig_settle(&r);
+    assert(!r.e.ctx.prof[1].desired_active);
+    before = r.ul_nas;
+    before_step = r.e.ctx.prof[1].impl.step;
+    assert(ue_engine_ims_recovery_rearm(&r.e) == -ECANCELED);
+    assert(r.e.ctx.prof[1].impl.cycle_exhausted &&
+           r.e.ctx.prof[1].impl.step == before_step);
+    assert(ue_engine_snapshot(&r.e)->ims_recovery_exhausted);
+    (void)rig_run_until(&r, 1200000, 1000, NULL);
+    (void)rig_settle(&r);
+    assert(r.ul_nas == before && r.e.ctx.sm_ims.state == UE_SM_INACTIVE);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  a re-arm with IMS disabled or no exhausted cycle does nothing ok\n");
+}
+
+static void test_registration_accept_keeps_the_exhausted_cycle(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    int before;
+
+    rig_init(&r, "208010123456789");
+    assert(rig_register(&r, &s));
+    assert(ims_cycle_run(&r, &s) == 9);
+    (void)rig_settle(&r);
+    assert(r.e.ctx.prof[1].impl.cycle_exhausted);
+
+    update_accept_with_status(&r, &s, false, 0);
+    (void)rig_pump(&r, 300, NULL);                 /* the Registration Complete */
+    before = r.ul_nas;
+    assert(r.e.ctx.prof[1].impl.cycle_exhausted);
+    assert(ue_engine_snapshot(&r.e)->ims_recovery_exhausted);
+    (void)rig_run_until(&r, 600000, 1000, NULL);
+    (void)rig_settle(&r);
+    assert(r.ul_nas == before && r.e.ctx.sm_ims.state == UE_SM_INACTIVE);
+    assert(r.e.ctx.prof[1].impl.cycle_exhausted);
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  a Registration Accept does not lift an exhausted IMS cycle ok\n");
+}
+
+/*
+ * The re-arm deadline is a deadline of the engine, not a poll: with none set
+ * the engine asks for no wake-up for it; set, the engine wakes at it and not
+ * before, and the try follows. One that finds IMS not wanted does nothing.
+ */
+static void test_ims_rearm_deadline_wakes_once_at_it(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    struct ue_engine_progress m0, m1;
+    uint64_t base, at, due0;
+    uint8_t psi, pti;
+    int before;
+
+    rig_init(&r, "208010123456789");
+    assert(rig_register(&r, &s));
+    assert(ims_cycle_run(&r, &s) == 9);
+    (void)rig_settle(&r);
+    assert(r.e.ctx.prof[1].impl.cycle_exhausted);
+
+    /* No deadline set: none asked for, and idle time changes nothing. */
+    assert(r.e.ctx.prof[1].impl.rearm_at_ms == 0);
+    due0 = ue_engine_next_deadline(&r.e);
+    ue_engine_progress_mark(&r.e, &m0);
+    base = r.deadline_ticks;
+    (void)rig_run_until(&r, 30000, 500, NULL);
+    (void)rig_settle(&r);
+    ue_engine_progress_mark(&r.e, &m1);
+    assert(r.deadline_ticks == base);
+    assert(memcmp(&m0, &m1, sizeof(m0)) == 0);
+    assert(r.e.ctx.prof[1].impl.cycle_exhausted);
+
+    /* Set: the deadline is the engine's, and nothing earlier wakes it. */
+    at = rig_now(&r) + 120000;
+    assert(ue_engine_set_ims_rearm_at(&r.e, at) == 0);
+    assert(ue_engine_next_deadline(&r.e) == (at < due0 ? at : due0));
+    before = r.ul_nas;
+    base = r.deadline_ticks;
+    (void)rig_run_until(&r, 110000, 500, NULL);
+    (void)rig_settle(&r);
+    assert(r.deadline_ticks == base && r.ul_nas == before);
+    assert(r.e.ctx.prof[1].impl.cycle_exhausted);
+
+    (void)rig_run_until(&r, 15000, 500, NULL);
+    (void)rig_settle(&r);
+    assert(r.deadline_ticks > base);
+    assert(!r.e.ctx.prof[1].impl.cycle_exhausted &&
+           r.e.ctx.prof[1].impl.rearm_at_ms == 0);
+    assert(next_ul_is_sm(&r, &s, before, SM_MT_EST_REQUEST, &psi, &pti));
+    assert(psi == r.e.ctx.sm_ims.psi);
+    /* It does not stand for another one. */
+    assert(ue_engine_next_deadline(&r.e) != at);
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+
+    /* The deadline of an IMS no longer wanted is spent and starts nothing. */
+    rig_init(&r, "208010123456789");
+    assert(rig_register(&r, &s));
+    assert(ims_cycle_run(&r, &s) == 9);
+    (void)rig_settle(&r);
+    assert(ue_engine_set_ims_enabled(&r.e, false) == 0);
+    (void)rig_settle(&r);
+    at = rig_now(&r) + 60000;
+    assert(ue_engine_set_ims_rearm_at(&r.e, at) == 0);
+    before = r.ul_nas;
+    (void)rig_run_until(&r, 90000, 500, NULL);
+    (void)rig_settle(&r);
+    assert(r.ul_nas == before && r.e.ctx.sm_ims.state == UE_SM_INACTIVE);
+    assert(r.e.ctx.prof[1].impl.cycle_exhausted &&
+           r.e.ctx.prof[1].impl.rearm_at_ms == 0);
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  the re-arm deadline wakes the engine once, at it, and only then ok\n");
+}
+
 /*
  * [data] auto_reconnect is the host data session's option: with it off the
  * wanted IMS session is still asked for, and the host's is not.
@@ -23730,6 +24033,12 @@ static void run_desired_tests(void)
     test_ims_wish_writers();
     test_ims_reject_backoff_bounded();
     test_ims_retry_events();
+    test_ims_exhausted_is_not_a_network_block();
+    test_ims_rearm_starts_a_new_bounded_cycle();
+    test_ims_rearm_waits_for_a_network_backoff();
+    test_ims_rearm_ignored_when_not_wanted_or_not_exhausted();
+    test_registration_accept_keeps_the_exhausted_cycle();
+    test_ims_rearm_deadline_wakes_once_at_it();
     test_ims_ignores_host_auto_reconnect();
     test_recycle_ignored_during_procedure();
     test_recycle_releases_then_establishes();

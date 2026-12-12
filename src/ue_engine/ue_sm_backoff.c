@@ -434,8 +434,13 @@ unsigned ue_bo_rng_next(uint64_t *state)
 void ue_bo_on_retry_event(struct ue_sm_backoffs *b, struct ue_bo_impl *s,
                           enum ue_retry_event ev)
 {
-    if (s)
+    if (s) {
+        uint64_t until_ms = s->until_ms;
+
         ue_bo_impl_reset(s);
+        if (ev == UE_RETRY_RECOVERY_REARM)
+            s->until_ms = until_ms;
+    }
     if (ev == UE_RETRY_RADIO_CYCLE && b)
         ue_bo_on_radio_cycle(b);
 }

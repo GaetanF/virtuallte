@@ -200,6 +200,8 @@ void ue_context_refresh_snapshot(struct ue_context *ctx)
 
     s->host_desired = ctx->prof[0].desired_active;
     s->ims_desired = ctx->prof[1].desired_active;
+    s->ims_recovery_exhausted = ctx->prof[1].impl.cycle_exhausted;
+    s->ims_network_backoff = ue_engine_ims_network_blocked(ctx);
     s->host_intent_seq = ctx->prof[0].intent_seq;
     s->host_session_gen = ctx->host_session_gen;
     s->ims_session_gen = ctx->ims_session_gen;
