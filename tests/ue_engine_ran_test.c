@@ -24252,8 +24252,7 @@ static void test_sm_retry_waits_for_normal_service(void)
  * What ends it is 5GMM's: the registration that brings a context (here the
  * periodic update, T3512, §5.3.7), which sends it once, or the end of the
  * request (its wish falls, the radio goes off, the UE de-registers, a
- * registration is rejected, the network's PDU session status), which drops
- * it and sends nothing later.
+ * registration is rejected), which drops it and sends nothing later.
  */
 static const uint8_t held_accept[] = {
     0x7e, 0x00, 0x42, 0x01, 0x01, 0x77, 0x00, 0x0b, 0xf2,

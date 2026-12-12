@@ -187,6 +187,15 @@ static void test_psi_kept_after_accept(void)
     assert(sm.psi == 5);
     assert(sm.pti == 0);                        /* the PTI is released */
 
+    /* A request held again for want of a context is no longer unsent once
+     * the Accept has come. */
+    ue_sm_init(&sm, "internet");
+    ue_sm_request_connect(&sm, "internet");
+    assert(tick(&sm, 0) == UE_SM_RES_NONE);
+    sm.request_unsent = true;
+    ue_sm_on_pdu_session_established(&sm);
+    assert(sm.state == UE_SM_ACTIVE && !sm.request_unsent);
+
     /* The host's own, whose PSI is the default one. */
     ue_sm_init(&sm, "internet");
     ue_sm_request_connect(&sm, "internet");

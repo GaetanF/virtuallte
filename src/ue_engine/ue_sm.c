@@ -699,6 +699,7 @@ void ue_sm_on_pdu_session_established(struct ue_sm_ctx *sm)
         sm->last_reject_cause_code = UE_SM_PDU_REJECT_NONE;
         sm->pti = 0;     /* released with the Accept (§6.4.1.3) */
         sm->connect_requested = false;
+        sm->request_unsent = false;
         sm->retry_count = 0;
         sm->next_step_deadline_ms = 0;
     }
