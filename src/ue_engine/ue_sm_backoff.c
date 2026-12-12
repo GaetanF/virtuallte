@@ -398,7 +398,7 @@ uint64_t ue_bo_impl_next_ms(struct ue_bo_impl *s, uint8_t cause, unsigned rnd)
         s->same_cause_at_cap++;
     s->last_cause = cause;
     if (s->same_cause_at_cap >= BO_IMPL_AT_CAP_BLOCK)
-        s->blocked_until_event = true;
+        s->cycle_exhausted = true;
 
     /* Uniform in [max(MIN, 0.8 raw), min(MAX, 1.2 raw)]: no point mass at
      * a bound. */
@@ -419,7 +419,7 @@ void ue_bo_impl_reset(struct ue_bo_impl *s)
 
 bool ue_bo_impl_blocks(const struct ue_bo_impl *s, uint64_t now_ms)
 {
-    return s->blocked_until_event || now_ms < s->until_ms;
+    return s->cycle_exhausted || now_ms < s->until_ms;
 }
 
 unsigned ue_bo_rng_next(uint64_t *state)

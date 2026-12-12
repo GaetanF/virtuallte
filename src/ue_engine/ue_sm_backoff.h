@@ -209,7 +209,10 @@ struct ue_bo_impl {
     uint8_t step;               /* rejects since the last success or lift */
     uint8_t same_cause_at_cap;  /* consecutive rejects at the cap, same cause */
     uint8_t last_cause;
-    bool blocked_until_event;   /* no retry until ue_bo_on_retry_event */
+    /* The bounded recovery cycle is over: no retry until a retry event.
+     * This is the UE's own stop, never a network prohibition (those are
+     * entries of ue_sm_backoffs). */
+    bool cycle_exhausted;
     uint64_t until_ms;          /* the retry is held until then, 0: none */
 };
 
@@ -217,7 +220,9 @@ struct ue_bo_impl {
  * The delay before the next try after a reject of this cause:
  * a draw uniform in [max(MIN, 0.8 base), min(MAX, 1.2 base)] from rnd, base
  * being UE_BO_IMPL_MIN_MS * 2^step, at most UE_BO_IMPL_MAX_MS. Three consecutive
- * rejects with the same cause at the cap block the context until an event.
+ * rejects with the same cause at the cap end the recovery cycle
+ * (cycle_exhausted): the UE stops trying until a retry event starts a new one.
+ * That is the end of one bounded cycle, not a prohibition by the network.
  */
 uint64_t ue_bo_impl_next_ms(struct ue_bo_impl *s, uint8_t cause, unsigned rnd);
 

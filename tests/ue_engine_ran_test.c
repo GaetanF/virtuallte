@@ -18180,7 +18180,7 @@ static void test_reject_loop_bounded(void)
  * at the cap) and nothing more is sent, whatever the time; a host action
  * asks again at once, for the host's session only.
  */
-static void test_reject_loop_blocked_until_event(void)
+static void test_reject_loop_cycle_exhausted(void)
 {
     static struct engine_rig r;
     struct rig_sec s;
@@ -18198,21 +18198,21 @@ static void test_reject_loop_blocked_until_event(void)
             assert(t[i] - t[i - 1] >= 2000);
         assert(t[8] - t[7] >= 96000);
         assert((ims ? r.e.ctx.prof[1].impl : r.e.ctx.prof[0].impl)
-                   .blocked_until_event);
+                   .cycle_exhausted);
         /* The other context is not held. */
         assert(!(ims ? r.e.ctx.prof[0].impl : r.e.ctx.prof[1].impl)
-                    .blocked_until_event);
+                    .cycle_exhausted);
         if (!ims) {
             before = r.ul_nas;
             assert(ue_engine_set_desired(&r.e, UE_SESS_INTERNET, true, NULL) != 0);
             (void)rig_settle(&r);
             assert(rig_wait_ul(&r, before, 3000));
-            assert(!r.e.ctx.prof[0].impl.blocked_until_event);
+            assert(!r.e.ctx.prof[0].impl.cycle_exhausted);
         }
         (void)ue_engine_set_radio(&r.e, false);
         rig_deinit(&r);
     }
-    printf("  three rejects at the cap hold the context until an event ok\n");
+    printf("  three rejects at the cap end the recovery cycle ok\n");
 }
 
 /* A host action does not lift a back-off of the network. */
@@ -18330,7 +18330,7 @@ static void test_impl_backoff_event_driven_and_reset(void)
     /* Radio cycle: own back-off lifted, network's kept. */
     est_started(&r, &s, &psi, &pti);
     send_est_reject(&r, &s, psi, pti, 31, -1);
-    r.e.ctx.prof[0].impl.blocked_until_event = true;
+    r.e.ctx.prof[0].impl.cycle_exhausted = true;
     ue_bo_apply_nw_timer(&r.e.ctx.backoffs, UE_BO_DNN,
                          &(struct ue_bo_key){ .dnn = "internet" }, 26,
                          600000, rig_now(&r));
@@ -18338,7 +18338,7 @@ static void test_impl_backoff_event_driven_and_reset(void)
     assert(before == 1);
     (void)ue_engine_set_radio(&r.e, false);
     assert(r.e.ctx.prof[0].impl.step == 0 &&
-           !r.e.ctx.prof[0].impl.blocked_until_event &&
+           !r.e.ctx.prof[0].impl.cycle_exhausted &&
            r.e.ctx.prof[0].impl.until_ms == 0);
     assert(bo_used(&r) == 1 && r.e.ctx.backoffs.e[0].network);
     rig_deinit(&r);
@@ -18499,14 +18499,14 @@ static void t3580_abort_backoff(bool ims)
 
     /* Silent for good: eight more abandoned procedures reach the cap three
      * times and the context holds until an event. */
-    for (int i = 0; i < 4000 && !impl->blocked_until_event; i++) {
+    for (int i = 0; i < 4000 && !impl->cycle_exhausted; i++) {
         (void)rig_run_until(&r, 500, 500, NULL);
         while (rig_serve(&r, 2))
             ;
         if (ims)
             (void)ue_engine_request_ims_pdu(&r.e);
     }
-    assert(impl->blocked_until_event);
+    assert(impl->cycle_exhausted);
     (void)rig_settle(&r);
     (void)rig_unprotect_ul(&r, &s, plain, sizeof(plain));
     before = r.ul_nas;
@@ -19327,13 +19327,13 @@ static void qos_error_loop_is_bounded(bool ims)
         assert(ue_engine_request_ims_pdu(&r.e) == 0);
     ul0 = last_ul = r.ul_nas;
     (void)ul0;
-    for (i = 0; i < 4000 && !(impl->blocked_until_event &&
+    for (i = 0; i < 4000 && !(impl->cycle_exhausted &&
                               sm->state == UE_SM_INACTIVE); i++) {
         (void)rig_run_until(&r, 500, 500, NULL);
         (void)rig_settle(&r);
         if (r.ul_nas == last_ul) {
             if (ims && r.e.ctx.sm_ims.state == UE_SM_INACTIVE &&
-                !impl->blocked_until_event)
+                !impl->cycle_exhausted)
                 (void)ue_engine_request_ims_pdu(&r.e);
             continue;
         }
@@ -19361,7 +19361,7 @@ static void qos_error_loop_is_bounded(bool ims)
             break;
         }
     }
-    assert(impl->blocked_until_event);
+    assert(impl->cycle_exhausted);
     assert(impl->last_cause == 0xFE);
     assert(n_req >= 4 && n_req <= 12);
     /* the Release Complete of the last release goes first */
@@ -19372,7 +19372,7 @@ static void qos_error_loop_is_bounded(bool ims)
     (void)rig_run_until(&r, 600000, 1000, NULL);
     (void)rig_settle(&r);
     assert(r.ul_nas == last_ul);
-    printf("  %s: %d requests, then blocked until an event\n",
+    printf("  %s: %d requests, then the recovery cycle is exhausted\n",
            ims ? "IMS" : "host", n_req);
 
     (void)ue_engine_set_radio(&r.e, false);
@@ -21968,7 +21968,7 @@ static void test_desired_survives_radio_cycle(void)
     ue_bo_add(&r.e.ctx.backoffs, UE_BO_PLMN_DNN, &k, 29, now + 60000, false, now);
     r.e.ctx.prof[0].impl.step = 2;
     r.e.ctx.prof[0].impl.until_ms = now + 60000;
-    r.e.ctx.prof[1].impl.blocked_until_event = true;
+    r.e.ctx.prof[1].impl.cycle_exhausted = true;
     assert(bo_has(&r, true, UE_BO_DNN) && bo_has(&r, false, UE_BO_PLMN_DNN));
 
     assert(ue_engine_set_radio(&r.e, false) == 0);
@@ -21978,7 +21978,7 @@ static void test_desired_survives_radio_cycle(void)
     assert(bo_has(&r, true, UE_BO_DNN));
     assert(!bo_has(&r, false, UE_BO_PLMN_DNN));
     assert(r.e.ctx.prof[0].impl.step == 0 && r.e.ctx.prof[0].impl.until_ms == 0);
-    assert(!r.e.ctx.prof[1].impl.blocked_until_event);
+    assert(!r.e.ctx.prof[1].impl.cycle_exhausted);
     /* The wish, the profile and the attach wish stay. */
     assert(r.e.ctx.prof[0].desired_active && r.e.ctx.prof[0].intent_seq == seq);
     assert(strcmp(r.e.ctx.prof[0].dnn, "internet") == 0 && r.e.ctx.prof[0].sst == 1);
@@ -22374,7 +22374,7 @@ static void host_view_assert(const struct engine_rig *r,
     assert(n.state == v->state && n.psi == v->psi && n.desired == v->desired);
     assert(n.intent == v->intent && n.attempt == v->attempt && n.gen == v->gen);
     assert(n.nw_entries == v->nw_entries);
-    assert(!r->e.ctx.prof[0].impl.blocked_until_event &&
+    assert(!r->e.ctx.prof[0].impl.cycle_exhausted &&
            r->e.ctx.prof[0].impl.until_ms == 0);
 }
 
@@ -22536,7 +22536,7 @@ static void test_ims_retry_events(void)
         hv = host_view_take(&r);
         /* IMS wanted, the UE's own back-off waiting for an event. */
         assert(ue_engine_set_ims_enabled(&r.e, true) == 0);
-        r.e.ctx.prof[1].impl.blocked_until_event = true;
+        r.e.ctx.prof[1].impl.cycle_exhausted = true;
         before = r.ul_nas;
         assert(ue_engine_set_ims_context(&r.e, true, "ims", 0, "ipv4") == 0);
         (void)rig_settle(&r);
@@ -22546,7 +22546,7 @@ static void test_ims_retry_events(void)
         assert(ue_engine_request_ims_pdu_recycle(&r.e) == -EBUSY);
         (void)rig_settle(&r);
         assert(r.ul_nas == before);
-    assert(r.e.ctx.prof[1].impl.blocked_until_event);
+    assert(r.e.ctx.prof[1].impl.cycle_exhausted);
 
         if (ev == 0) {          /* the APN context's PDU type changed */
             assert(ue_engine_set_ims_context(&r.e, true, NULL, 0, "ipv4v6") == 0);
@@ -22555,10 +22555,10 @@ static void test_ims_retry_events(void)
         } else {                /* IMS off, then on */
             assert(ue_engine_set_ims_enabled(&r.e, false) == 0);
             (void)rig_settle(&r);
-            assert(r.e.ctx.prof[1].impl.blocked_until_event);   /* off lifts nothing */
+            assert(r.e.ctx.prof[1].impl.cycle_exhausted);   /* off lifts nothing */
             assert(ue_engine_set_ims_enabled(&r.e, true) == 0);
         }
-        assert(!r.e.ctx.prof[1].impl.blocked_until_event);
+        assert(!r.e.ctx.prof[1].impl.cycle_exhausted);
         ims_request_out(&r, &s, before, &psi, &pti);
         assert(r.e.ctx.sm_ims.state == UE_SM_ESTABLISHING);
         host_view_assert(&r, &hv);
@@ -22828,9 +22828,9 @@ static void test_profile_change_lifts_only_the_implementation_backoff(void)
     r.e.ctx.prof[0].impl.step = 3;
     assert(ue_engine_set_session_profile(&r.e, UE_SESS_INTERNET, NULL, 2, NULL) == 0);
     assert(r.e.ctx.prof[0].impl.step == 0 && r.e.ctx.prof[0].sst == 2);
-    r.e.ctx.prof[0].impl.blocked_until_event = true;
+    r.e.ctx.prof[0].impl.cycle_exhausted = true;
     assert(ue_engine_set_session_profile(&r.e, UE_SESS_INTERNET, "corp", 0, NULL) == 0);
-    assert(!r.e.ctx.prof[0].impl.blocked_until_event);
+    assert(!r.e.ctx.prof[0].impl.cycle_exhausted);
     assert(bo_has(&r, true, UE_BO_DNN));
 
     (void)ue_engine_set_radio(&r.e, false);
@@ -23477,7 +23477,7 @@ static void run_early_tests(void)
     test_29_without_ie_starts_no_network_backoff();
     test_29_local_backoff_2s();
     test_reject_loop_bounded();
-    test_reject_loop_blocked_until_event();
+    test_reject_loop_cycle_exhausted();
     test_host_action_keeps_network_backoff();
     test_reject_27_retry_after_12_minutes();
     test_impl_backoff_event_driven_and_reset();

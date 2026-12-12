@@ -1503,7 +1503,7 @@ static void engine_local_backoff(struct ue_context *ctx,
     LOG_INF(SM, "%s: local back-off for cause #%u: %llu ms%s",
             sm == &ctx->sm_ims ? "IMS" : "host", cause,
             (unsigned long long)ms,
-            s->blocked_until_event ? ", no retry until an event" : "");
+            s->cycle_exhausted ? ", recovery cycle exhausted" : "");
 }
 
 /* The default back-off value of §6.2.12 when the network gives none and no
@@ -6679,13 +6679,13 @@ uint64_t ue_engine_next_deadline(const struct ue_engine *engine)
     }
 
     /* The UE's own back-off ends once, at the deadline fixed at the
-     * reject; one that waits for an event has none. */
+     * reject; one whose cycle is exhausted has none. */
     {
         const struct ue_bo_impl *s[2] = { &ctx->prof[0].impl,
                                           &ctx->prof[1].impl };
 
         for (int i = 0; i < 2; i++)
-            if (!s[i]->blocked_until_event && s[i]->until_ms > ctx->last_tick_ms)
+            if (!s[i]->cycle_exhausted && s[i]->until_ms > ctx->last_tick_ms)
                 next = min_u64(next, s[i]->until_ms);
     }
 

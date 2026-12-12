@@ -434,7 +434,7 @@ static void test_impl_sequence_2_4_8_to_120(void)
 
     for (unsigned i = 0; i < sizeof(want) / sizeof(want[0]); i++)
         assert(ue_bo_impl_next_ms(&s, 31, UE_BO_IMPL_RND_MID) == want[i]);
-    assert(!s.blocked_until_event);   /* two at the cap */
+    assert(!s.cycle_exhausted);   /* two at the cap */
     printf("  the implementation back-off runs 2, 4, 8 ... 120 s ok\n");
 }
 
@@ -509,10 +509,10 @@ static void test_impl_blocked_after_three_at_cap(void)
         (void)ue_bo_impl_next_ms(&s, 38, UE_BO_IMPL_RND_MID);
     for (int i = 0; i < 2; i++) {
         (void)ue_bo_impl_next_ms(&s, 38, UE_BO_IMPL_RND_MID);
-        assert(!s.blocked_until_event);
+        assert(!s.cycle_exhausted);
     }
     assert(ue_bo_impl_next_ms(&s, 38, UE_BO_IMPL_RND_MID) == 108000);
-    assert(s.blocked_until_event);
+    assert(s.cycle_exhausted);
     assert(ue_bo_impl_blocks(&s, UINT64_MAX - 1));
 
     /* A cause that changes at the cap starts the count again. */
@@ -520,8 +520,8 @@ static void test_impl_blocked_after_three_at_cap(void)
     for (int i = 0; i < 8; i++)
         (void)ue_bo_impl_next_ms(&s, 38, UE_BO_IMPL_RND_MID);
     (void)ue_bo_impl_next_ms(&s, 31, UE_BO_IMPL_RND_MID);
-    assert(!s.blocked_until_event && s.same_cause_at_cap == 1);
-    printf("  three rejects of one cause at the cap block until an event ok\n");
+    assert(!s.cycle_exhausted && s.same_cause_at_cap == 1);
+    printf("  three rejects of one cause at the cap end the recovery cycle ok\n");
 }
 
 static void test_host_action_lifts_impl_not_network(void)
@@ -535,7 +535,7 @@ static void test_host_action_lifts_impl_not_network(void)
 
     for (unsigned i = 0; i < 4; i++) {
         ue_bo_add(&b, UE_BO_PLMN_DNN, &k, 27, 720000, true, 0);
-        s.blocked_until_event = true;
+        s.cycle_exhausted = true;
         s.until_ms = 5000;
         s.step = 5;
         ue_bo_on_retry_event(&b, &s, evs[i]);
