@@ -53,6 +53,12 @@ bool mbim_indications_emit_register_state_deregistered(
     mbim_indications_enqueue_fn enqueue,
     void *user);
 
+/* RegisterState Denied (6) with the network's cause as NwError. */
+bool mbim_indications_emit_register_state_denied(
+    mbim_indications_enqueue_fn enqueue,
+    void *user,
+    uint32_t nw_error);
+
 bool mbim_indications_emit_register_state_registered(
     mbim_indications_enqueue_fn enqueue,
     void *user,

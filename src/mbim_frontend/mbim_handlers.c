@@ -1504,7 +1504,10 @@ bool mbim_handlers_handle_command(const uint8_t *cmd,
              * with the registered PLMN and its operator as provider, so a
              * host that opens the session while registered learns them. */
             struct mbim_register_state_fields f = {
-                .registerstate = !state->registered ? 1 : state->roaming ? 4 : 3,
+                .nwerror = !state->registered && state->reg_denied
+                               ? state->reg_reject_cause : 0,
+                .registerstate = state->registered ? (state->roaming ? 4 : 3)
+                                 : state->reg_denied ? 6 : 1,
                 .availabledataclasses = state->packet_attached ? 0x20 : 0,
                 .registrationflag = 0,
                 .with_provider = state->registered,

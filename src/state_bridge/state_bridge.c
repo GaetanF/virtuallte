@@ -770,6 +770,23 @@ static int64_t reg_reject_emitted(const struct ue_engine_snapshot *s)
                ? (int64_t)s->mm_last_reject_cause_code : -1;
 }
 
+/*
+ * The registration denied for good: the UE is de-registered after a reject
+ * the engine counts permanent (a cause that makes the USIM invalid for 5GS
+ * services, or the PLMN not allowed, or an Authentication Reject), which a
+ * later registration attempt or the radio cycle clears (switch-off is the
+ * lift for this product). The key is the 5GMM cause that came with it, 0
+ * when none did; -1 when the registration is not denied.
+ */
+static int reg_denied_key(const struct ue_engine_snapshot *s)
+{
+    if (s->mm_state != UE_MM_DEREGISTERED ||
+        s->mm_last_reject_class != UE_REJECT_PERMANENT)
+        return -1;
+    return s->mm_last_reject_cause_code <= 0xff
+               ? (int)s->mm_last_reject_cause_code : 0;
+}
+
 static int64_t data_reject_emitted(const struct ue_engine_snapshot *s)
 {
     return s->sm_state == UE_SM_INACTIVE &&
@@ -809,6 +826,9 @@ int state_bridge_poll(void)
     g_modem_state.packet_attached = g_modem_state.registered;
     g_modem_state.attach_wanted = snap->host_attach_wanted;
     g_modem_state.dereg_pending = snap->host_dereg_pending;
+    g_modem_state.reg_denied = reg_denied_key(snap) >= 0;
+    g_modem_state.reg_reject_cause = g_modem_state.reg_denied
+                                         ? (uint8_t)reg_denied_key(snap) : 0;
     g_modem_state.serving_connected = g_modem_state.registered;
     g_modem_state.connect_activated = (snap->sm_state == UE_SM_ACTIVE);
     switch (snap->sm_state) {
@@ -906,11 +926,28 @@ int state_bridge_poll(void)
 
     if (g_default_bridge->prev.mm_state == UE_MM_REGISTERED_HOME &&
         snap->mm_state != UE_MM_REGISTERED_HOME) {
-        ind_enqueue(g_default_bridge, MBIM_BRIDGE_IND_REGISTER_DEREGISTERED);
+        /* Denied (6) when the network took the registration away for good,
+         * else Deregistered; the packet service follows either. */
+        enum mbim_bridge_indication reg =
+            reg_denied_key(snap) >= 0 ? MBIM_BRIDGE_IND_REGISTER_DENIED
+                                      : MBIM_BRIDGE_IND_REGISTER_DEREGISTERED;
+
+        ind_enqueue(g_default_bridge, reg);
         ind_enqueue(g_default_bridge, MBIM_BRIDGE_IND_PACKET_DETACHED);
-        LOG_DBG(SBRG, "indications enqueued types=%d,%d",
-                MBIM_BRIDGE_IND_REGISTER_DEREGISTERED,
+        LOG_DBG(SBRG, "indications enqueued types=%d,%d", reg,
                 MBIM_BRIDGE_IND_PACKET_DETACHED);
+    } else if (reg_denied_key(&g_default_bridge->prev) !=
+               reg_denied_key(snap)) {
+        /* Denied without having been registered, or a new cause; or the
+         * denial lifted (a new attempt, the radio cycle) while the UE is
+         * not registered: the host reads Deregistered again. */
+        if (reg_denied_key(snap) >= 0) {
+            ind_enqueue(g_default_bridge, MBIM_BRIDGE_IND_REGISTER_DENIED);
+            LOG_INF(SBRG, "registration denied, cause %d",
+                    reg_denied_key(snap));
+        } else if (snap->mm_state != UE_MM_REGISTERED_HOME) {
+            ind_enqueue(g_default_bridge, MBIM_BRIDGE_IND_REGISTER_DEREGISTERED);
+        }
     }
 
     g_default_bridge->prev = *snap;

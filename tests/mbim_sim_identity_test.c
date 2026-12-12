@@ -392,6 +392,16 @@ int main(void)
     assert(rlen == 48 + 48);
     assert(rd32(resp + 48 + 20) == 0 && rd32(resp + 48 + 24) == 0);
     assert(rd32(resp + 48 + 28) == 0 && rd32(resp + 48 + 32) == 0);
+    /* Denied for good: Denied (6) and the network's cause, as in the
+     * indication; the radio state and the registered flag are not read. */
+    st.reg_denied = true;
+    st.reg_reject_cause = 7;
+    assert(run(&st, MBIM_CID_REGISTER_STATE, 0, NULL, 0) == MBIM_STATUS_SUCCESS);
+    assert(rlen == 48 + 48);
+    assert(rd32(resp + 48) == 7 && rd32(resp + 48 + 4) == 6);
+    assert(rd32(resp + 48 + 20) == 0 && rd32(resp + 48 + 24) == 0);
+    st.reg_denied = false;
+    st.reg_reject_cause = 0;
     /* Registered: the same fixed part, plus the registered PLMN and its
      * operator as ProviderId/ProviderName, as in the indication. */
     st.registered = true;

@@ -515,6 +515,7 @@ bool mbim_wire_build_subscriber_ready(uint8_t *buf, uint32_t cap, bool sim_ready
 
 /* The values of one MBIM_REGISTRATION_STATE_INFO. */
 struct mbim_register_state_fields {
+    uint32_t nwerror;                /* the network's cause, 0 = none */
     uint32_t registerstate;          /* MbimRegisterState */
     uint32_t availabledataclasses;   /* MbimDataClass */
     uint32_t registrationflag;       /* MbimRegistrationFlag */

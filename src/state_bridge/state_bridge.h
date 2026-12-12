@@ -23,6 +23,7 @@ enum mbim_bridge_indication {
     MBIM_BRIDGE_IND_PACKET_ATTACHING,
     MBIM_BRIDGE_IND_PACKET_ATTACHED,
     MBIM_BRIDGE_IND_PACKET_DETACHED,
+    MBIM_BRIDGE_IND_REGISTER_DENIED,
 };
 
 int state_bridge_init(struct state_bridge **out_bridge);

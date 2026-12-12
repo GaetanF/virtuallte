@@ -197,6 +197,31 @@ static void test_register_roaming(void)
 
 /* RADIO_STATE: every call emits (one indication per change is the caller's
  * rule), with the hardware and software radio states given. */
+/* RegisterState Denied (6) carries the network's cause as NwError: the
+ * 48-byte fixed part, no provider (errata Table 10-48). */
+static void test_register_state_denied_is_6_with_nwerror(void)
+{
+    struct capture c = {0};
+    const uint8_t *p;
+
+    assert(mbim_indications_emit_register_state_denied(capture_enqueue, &c, 7));
+    p = assert_indication(&c, UUID_BASIC_CONNECT, MBIM_CID_REGISTER_STATE, 48);
+    assert(le32(p + 0) == 7);                   /* NwError */
+    assert(le32(p + 4) == 6);                   /* RegisterState Denied */
+    assert(le32(p + 12) == 0);                  /* no data class */
+    assert(le32(p + 20) == 0 && le32(p + 24) == 0);   /* no ProviderId */
+    assert(le32(p + 28) == 0 && le32(p + 32) == 0);   /* no ProviderName */
+
+    /* No cause came with it (an Authentication Reject): NwError 0. */
+    memset(&c, 0, sizeof(c));
+    assert(mbim_indications_emit_register_state_denied(capture_enqueue, &c, 0));
+    p = assert_indication(&c, UUID_BASIC_CONNECT, MBIM_CID_REGISTER_STATE, 48);
+    assert(le32(p + 0) == 0 && le32(p + 4) == 6);
+
+    /* A full queue is a failure the caller retries. */
+    assert(!mbim_indications_emit_register_state_denied(reject_enqueue, &c, 7));
+}
+
 static void test_radio_state(void)
 {
     struct capture c = {0};
@@ -277,6 +302,7 @@ int main(void)
     test_packet_service_detached_state_is_4();
     test_register_home_operator_name();
     test_register_roaming();
+    test_register_state_denied_is_6_with_nwerror();
     test_radio_state();
     test_subscriber_ready_status();
     test_enqueue_failure_allows_retry();

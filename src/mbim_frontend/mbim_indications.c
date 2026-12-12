@@ -231,6 +231,26 @@ bool mbim_indications_emit_register_state_deregistered(mbim_indications_enqueue_
     return true;
 }
 
+bool mbim_indications_emit_register_state_denied(mbim_indications_enqueue_fn enqueue,
+                                                 void *user, uint32_t nw_error)
+{
+    struct mbim_register_state_fields f = {
+        .registerstate = 6,
+        .nwerror = nw_error,
+    };
+    uint8_t payload[MBIM_REGISTER_STATE_MAX_LEN];
+    uint32_t payload_len;
+
+    if (!mbim_wire_build_register_state(payload, sizeof(payload), &f, &payload_len))
+        return false;
+    if (!queue_indication_uuid_cid(enqueue, user, UUID_BASIC_CONNECT, MBIM_CID_REGISTER_STATE, payload, payload_len))
+        return false;
+    LOG_DBG(MBIM, "emitted MBIM_REGISTER_STATE denied indication nw_error=%u",
+            nw_error);
+    LOG_DBG(MBIM, "emit indication type=%d", MBIM_CID_REGISTER_STATE);
+    return true;
+}
+
 bool mbim_indications_emit_register_state_registered(mbim_indications_enqueue_fn enqueue,
                                                       void *user,
                                                       const struct modem_state *state)

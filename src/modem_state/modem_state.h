@@ -54,6 +54,11 @@ struct modem_state {
     /* The engine has a host de-registration taken but not yet run: the
      * registered flag above is the one about to end. */
     bool dereg_pending;
+    /* The 5GS registration was denied for good (the network's cause, or an
+     * Authentication Reject, until the radio is cycled) and the cause that
+     * came with it, 0 when none came. */
+    bool reg_denied;
+    uint8_t reg_reject_cause;
     bool serving_connected;
     bool connect_activated;          /* data PDU ACTIVE (data-plane gate) */
     /* MBIM SessionId the host activated the data session with. Owned by the

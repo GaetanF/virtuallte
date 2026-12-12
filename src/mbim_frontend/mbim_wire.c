@@ -283,7 +283,7 @@ bool mbim_wire_build_register_state(uint8_t *buf, uint32_t cap,
         return false;
     }
     memset(buf, 0, need);
-    put_le32(&r->nwerror, 0);
+    put_le32(&r->nwerror, f->nwerror);
     put_le32(&r->registerstate, f->registerstate);
     put_le32(&r->registermode, 1);                 /* automatic */
     put_le32(&r->availabledataclasses, f->availabledataclasses);

@@ -2263,6 +2263,65 @@ static void test_deregistration_sends_detached(void)
 }
 
 /*
+ * The network takes the registration away for good (De-registration Request
+ * #7, integrity protected: the USIM is invalid for 5GS until the radio is
+ * cycled): one Denied with the cause, before the packet service is Detached;
+ * the radio cycle lifts it with one Deregistered indication, and nothing
+ * stays denied.
+ */
+static void test_permanent_reject_publishes_denied(void)
+{
+    struct loopback lb = { .seq = 1, .sub = &default_subscriber,
+                           .auth_failure_cause = -1 };
+    enum mbim_bridge_indication seq[16];
+    struct ue_engine_snapshot snap;
+    uint8_t dl[8];
+    bool down = false;
+    int n, dn;
+
+    start_registered(&lb);
+    assert(!g_modem_state.reg_denied && g_modem_state.reg_reject_cause == 0);
+    dn = nb_deregistration_request_nw(dl, sizeof(dl), false, 7);
+    assert(dn > 0);
+    send_protected(lb.fd, &lb.ue, 2, lb.seq++, dl, (size_t)dn, &lb.keys);
+    for (int i = 0; i < 300 && !down; ++i) {
+        const struct timespec delay = { 0, 10000000 };
+
+        (void)loopback_pump(&lb, 10, NULL);
+        assert(state_bridge_get_snapshot(&snap) == 0);
+        down = snap.mm_state != UE_MM_REGISTERED_HOME;
+        if (!down)
+            nanosleep(&delay, NULL);
+    }
+    assert(down);
+    n = drain_indications(seq, 16);
+    assert(g_modem_state.reg_denied && g_modem_state.reg_reject_cause == 7);
+    assert(!g_modem_state.registered && !g_modem_state.packet_attached);
+    assert(count_ind(seq, n, MBIM_BRIDGE_IND_REGISTER_DENIED) == 1);
+    assert(count_ind(seq, n, MBIM_BRIDGE_IND_REGISTER_DEREGISTERED) == 0);
+    assert(count_ind(seq, n, MBIM_BRIDGE_IND_PACKET_DETACHED) == 1);
+    for (int i = 0; i < n; i++) {
+        if (seq[i] == MBIM_BRIDGE_IND_PACKET_DETACHED)
+            assert(i > 0 && seq[i - 1] == MBIM_BRIDGE_IND_REGISTER_DENIED);
+    }
+    /* Nothing more while it stays denied. */
+    (void)loopback_pump(&lb, 1000, NULL);
+    assert(drain_indications(NULL, 0) == 0);
+    assert(g_modem_state.reg_denied);
+
+    /* The radio cycle lifts it. */
+    assert(state_bridge_set_radio(false) == 0);
+    n = drain_indications(seq, 16);
+    assert(!g_modem_state.reg_denied && g_modem_state.reg_reject_cause == 0);
+    assert(count_ind(seq, n, MBIM_BRIDGE_IND_REGISTER_DEREGISTERED) == 1);
+    assert(count_ind(seq, n, MBIM_BRIDGE_IND_REGISTER_DENIED) == 0);
+    printf("  permanent reject #7: one Denied before the Detached, lifted "
+           "by the radio cycle ok\n");
+    state_bridge_shutdown_default();
+    close(lb.fd);
+}
+
+/*
  * The cell goes away while registered (5GMM-REGISTERED.NO-CELL-AVAILABLE):
  * the registration is kept, so the packet service stays attached.
  */
@@ -2415,6 +2474,7 @@ int main(void)
     test_session_release_keeps_packet_attached();
     test_deregistration_sends_detached();
     test_no_cell_keeps_attached();
+    test_permanent_reject_publishes_denied();
     test_packet_service_set_and_cgatt_agree();
     return 0;
 }

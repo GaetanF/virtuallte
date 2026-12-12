@@ -1471,6 +1471,10 @@ static void drain_pending_indications(int fd)
             mbim_emit_register_state_searching_indication(fd);
         } else if (next_ind == MBIM_BRIDGE_IND_REGISTER_DEREGISTERED) {
             mbim_indications_emit_register_state_deregistered(mbim_enqueue_indication_blob, &fd);
+        } else if (next_ind == MBIM_BRIDGE_IND_REGISTER_DENIED) {
+            mbim_indications_emit_register_state_denied(
+                mbim_enqueue_indication_blob, &fd,
+                g_modem_state.reg_reject_cause);
         } else if (next_ind == MBIM_BRIDGE_IND_REGISTERED) {
             mbim_emit_register_state_registered_indication(fd);
         } else if (next_ind == MBIM_BRIDGE_IND_PACKET_ATTACHING) {
