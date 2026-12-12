@@ -59,6 +59,7 @@ static void base_state(struct modem_state *st, enum modem_data_state data)
     st->data_state = data;
     st->connect_activated = (data == MODEM_DATA_ACTIVE);
     st->data_up = (data == MODEM_DATA_ACTIVE);
+    st->data_desired = true;         /* a Set is pending for a wanted session */
     strcpy(st->apn, "internet");
 }
 
@@ -105,22 +106,22 @@ static void test_decide(void)
 
     /* Already up on the default DNN (auto-connect): answer at once. */
     base_state(&st, MODEM_DATA_ACTIVE);
-    mbim_connect_decide(&st, &r, true, false, &d);
+    mbim_connect_decide(&st, &r, true, false, 0, &d);
     assert(d.action == MBIM_CONNECT_ACT_REPLY && d.status == MBIM_STATUS_SUCCESS &&
            d.activation_state == MBIM_ACTIVATION_STATE_ACTIVATED);
     strcpy(r.access_string, "INTERNET");          /* DNNs are case-insensitive */
-    mbim_connect_decide(&st, &r, true, false, &d);
+    mbim_connect_decide(&st, &r, true, false, 0, &d);
     assert(d.action == MBIM_CONNECT_ACT_REPLY && d.status == MBIM_STATUS_SUCCESS);
 
     /* Another DNN, or another session id, while one is up. */
     strcpy(r.access_string, "other");
-    mbim_connect_decide(&st, &r, true, false, &d);
+    mbim_connect_decide(&st, &r, true, false, 0, &d);
     assert(d.status == MBIM_STATUS_MAX_ACTIVATED_CONTEXTS);
     r.access_string[0] = '\0';
     st.connect_session_bound = true;
     st.connect_session_id = 0;
     r.session_id = 1;
-    mbim_connect_decide(&st, &r, true, false, &d);
+    mbim_connect_decide(&st, &r, true, false, 0, &d);
     assert(d.status == MBIM_STATUS_MAX_ACTIVATED_CONTEXTS);
     r.session_id = 0;
 
@@ -131,11 +132,11 @@ static void test_decide(void)
     r.access_string[0] = '\0';
     strcpy(r.access_string, "other");
     base_state(&st, MODEM_DATA_ACTIVATING);
-    mbim_connect_decide(&st, &r, true, false, &d);
+    mbim_connect_decide(&st, &r, true, false, 0, &d);
     assert(d.action == MBIM_CONNECT_ACT_REPLY &&
            d.status == MBIM_STATUS_MAX_ACTIVATED_CONTEXTS);
     base_state(&st, MODEM_DATA_DEACTIVATING);
-    mbim_connect_decide(&st, &r, true, false, &d);
+    mbim_connect_decide(&st, &r, true, false, 0, &d);
     assert(d.action == MBIM_CONNECT_ACT_REPLY &&
            d.status == MBIM_STATUS_MAX_ACTIVATED_CONTEXTS);
     r.access_string[0] = '\0';
@@ -143,33 +144,33 @@ static void test_decide(void)
     /* The IMS DNN is internal. */
     base_state(&st, MODEM_DATA_INACTIVE);
     strcpy(r.access_string, "ims");
-    mbim_connect_decide(&st, &r, true, false, &d);
+    mbim_connect_decide(&st, &r, true, false, 0, &d);
     assert(d.status == MBIM_STATUS_INVALID_ACCESS_STRING);
-    mbim_connect_decide(&st, &r, false, false, &d);   /* no IMS: plain DNN */
+    mbim_connect_decide(&st, &r, false, false, 0, &d);   /* no IMS: plain DNN */
     assert(d.action == MBIM_CONNECT_ACT_START && !strcmp(d.dnn, "ims"));
 
     /* Inactive: request with the AccessString, or the default DNN. */
     strcpy(r.access_string, "web.lab");
-    mbim_connect_decide(&st, &r, true, false, &d);
+    mbim_connect_decide(&st, &r, true, false, 0, &d);
     assert(d.action == MBIM_CONNECT_ACT_START && !strcmp(d.dnn, "web.lab"));
     r.access_string[0] = '\0';
-    mbim_connect_decide(&st, &r, true, false, &d);
+    mbim_connect_decide(&st, &r, true, false, 0, &d);
     assert(d.action == MBIM_CONNECT_ACT_START && !strcmp(d.dnn, "internet"));
 
     /* A pending CONNECT makes the next one busy. */
-    mbim_connect_decide(&st, &r, true, true, &d);
+    mbim_connect_decide(&st, &r, true, true, 0, &d);
     assert(d.action == MBIM_CONNECT_ACT_REPLY && d.status == MBIM_STATUS_BUSY);
 
     /* Deactivate: wait while there is something to release. */
     r.activate = false;
-    mbim_connect_decide(&st, &r, true, false, &d);
+    mbim_connect_decide(&st, &r, true, false, 0, &d);
     assert(d.action == MBIM_CONNECT_ACT_STOP_REPLY);
     base_state(&st, MODEM_DATA_ACTIVE);
-    mbim_connect_decide(&st, &r, true, false, &d);
+    mbim_connect_decide(&st, &r, true, false, 0, &d);
     assert(d.action == MBIM_CONNECT_ACT_STOP);
     st.connect_session_bound = true;
     st.connect_session_id = 4;
-    mbim_connect_decide(&st, &r, true, false, &d);  /* not the host's session */
+    mbim_connect_decide(&st, &r, true, false, 0, &d);  /* not the host's session */
     assert(d.action == MBIM_CONNECT_ACT_REPLY &&
            d.activation_state == MBIM_ACTIVATION_STATE_DEACTIVATED);
 }
@@ -217,6 +218,7 @@ static void test_query_and_poll(void)
 
     /* Deactivation: pending until INACTIVE. */
     base_state(&st, MODEM_DATA_DEACTIVATING);
+    st.data_desired = false;
     assert(!mbim_connect_poll(&st, false, 0, false, &status, &act, &nw));
     st.data_state = MODEM_DATA_INACTIVE;
     assert(mbim_connect_poll(&st, false, 0, false, &status, &act, &nw));
@@ -340,6 +342,7 @@ static void test_handler(void)
 
     /* While pending: BUSY, no second request. */
     actions.connect_pending = true;
+    actions.connect_pending_session_id = 5;
     assert(mbim_handlers_handle_command(cmd, len, &st, &actions, resp, &resp_len,
                                         &ev, &deferred));
     assert(!deferred.pending && resp_len == 48 &&
@@ -412,7 +415,7 @@ static void test_connect_waits_for_the_user_path(void)
     base_state(&st, MODEM_DATA_ACTIVE);
     st.data_up = false;
     st.data_session_gen = 4;
-    mbim_connect_decide(&st, &r, true, false, &d);
+    mbim_connect_decide(&st, &r, true, false, 0, &d);
     assert(d.action == MBIM_CONNECT_ACT_START);
     assert(mbim_connect_query_state(&st, 0) != MBIM_ACTIVATION_STATE_ACTIVATED);
     assert(!mbim_connect_poll(&st, true, 0, false, &status, &act, &nw));
@@ -423,7 +426,7 @@ static void test_connect_waits_for_the_user_path(void)
     assert(!st.connect_told);
     /* The path binds: answered Activated at once, the Set and the query. */
     st.data_up = true;
-    mbim_connect_decide(&st, &r, true, false, &d);
+    mbim_connect_decide(&st, &r, true, false, 0, &d);
     assert(d.action == MBIM_CONNECT_ACT_REPLY && d.status == MBIM_STATUS_SUCCESS &&
            d.activation_state == MBIM_ACTIVATION_STATE_ACTIVATED);
     assert(mbim_connect_poll(&st, true, 0, false, &status, &act, &nw));
@@ -461,6 +464,146 @@ static void test_connect_waits_for_the_user_path(void)
     assert(st.connect_told);
 }
 
+/*
+ * Transactions of one SessionId: a second Set for the SessionId a Set is
+ * still processing fails BUSY and the original goes on (errata 10.5.12,
+ * mbim10-errata1.txt:6072-6074); another SessionId is a different context and
+ * meets the rules of one data session (MAX_ACTIVATED_CONTEXTS for an
+ * activation, nothing of ours to deactivate).
+ */
+static void test_second_set_for_a_session_is_busy(void)
+{
+    struct modem_state st;
+    struct mbim_connect_request r = { .session_id = 2, .activate = true };
+    struct mbim_connect_decision d;
+
+    base_state(&st, MODEM_DATA_ACTIVATING);
+    for (int act = 0; act < 2; act++) {
+        r.activate = act;
+        mbim_connect_decide(&st, &r, true, true, 2, &d);
+        assert(d.action == MBIM_CONNECT_ACT_REPLY && d.status == MBIM_STATUS_BUSY);
+    }
+    r.session_id = 3;
+    r.activate = true;
+    mbim_connect_decide(&st, &r, true, true, 2, &d);
+    assert(d.action == MBIM_CONNECT_ACT_REPLY &&
+           d.status == MBIM_STATUS_MAX_ACTIVATED_CONTEXTS);
+    r.activate = false;
+    mbim_connect_decide(&st, &r, true, true, 2, &d);
+    assert(d.action == MBIM_CONNECT_ACT_REPLY && d.status == MBIM_STATUS_SUCCESS &&
+           d.activation_state == MBIM_ACTIVATION_STATE_DEACTIVATED);
+    /* The same while a Deactivate is the pending one: the other SessionId
+     * cannot start a second transaction either. */
+    base_state(&st, MODEM_DATA_DEACTIVATING);
+    r.session_id = 3;
+    r.activate = true;
+    mbim_connect_decide(&st, &r, true, true, 2, &d);
+    assert(d.action == MBIM_CONNECT_ACT_REPLY &&
+           d.status == MBIM_STATUS_MAX_ACTIVATED_CONTEXTS);
+}
+
+/*
+ * A Set's COMMAND_DONE never carries Activating or Deactivating: the
+ * functions use the transient states only for Queries and events
+ * (mbim10-errata1.txt:6064-6067). A failure at the deadline says what the
+ * session is not yet: not Activated, for an Activate; still Activated, for a
+ * Deactivate.
+ */
+static void test_set_answers_no_transient_state(void)
+{
+    struct modem_state st;
+    uint32_t status, act, nw;
+
+    base_state(&st, MODEM_DATA_ACTIVATING);
+    assert(mbim_connect_poll(&st, true, 0, true, &status, &act, &nw));
+    assert(status == MBIM_STATUS_FAILURE && act == MBIM_ACTIVATION_STATE_DEACTIVATED);
+    base_state(&st, MODEM_DATA_ACTIVE);
+    st.data_up = false;
+    assert(mbim_connect_poll(&st, true, 0, true, &status, &act, &nw));
+    assert(act == MBIM_ACTIVATION_STATE_DEACTIVATED);
+    base_state(&st, MODEM_DATA_DEACTIVATING);
+    st.data_desired = false;
+    assert(mbim_connect_poll(&st, false, 0, true, &status, &act, &nw));
+    assert(status == MBIM_STATUS_FAILURE && act == MBIM_ACTIVATION_STATE_ACTIVATED);
+    /* The query keeps the transient states: it is allowed them. */
+    assert(mbim_connect_query_state(&st, 0) == MBIM_ACTIVATION_STATE_DEACTIVATING);
+}
+
+/*
+ * A Set that joins an establishment already under way (the first Set's
+ * deadline passed, the session is still being established) is answered by
+ * that attempt's own reject, with its cause, not only by the next one.
+ */
+static void test_set_joining_an_attempt_sees_its_reject(void)
+{
+    struct modem_state st;
+    struct mbim_handler_actions actions = {
+        .request_connect = fake_connect, .request_disconnect = fake_disconnect,
+        .ims_enabled = true,
+    };
+    struct mbim_deferred_command deferred;
+    struct mbim_vendor_event ev;
+    uint8_t ib[256], cmd[512], resp[4096];
+    uint32_t n, len, resp_len, status, act, nw;
+
+    base_state(&st, MODEM_DATA_ACTIVATING);
+    st.data_attempt = 5;
+    memset(&fake, 0, sizeof(fake));
+    n = build_set_ib(ib, 0, 1, NULL, 1);
+    len = build_cmd(cmd, 30, 1, ib, n);
+    assert(mbim_handlers_handle_command(cmd, len, &st, &actions, resp, &resp_len,
+                                        &ev, &deferred));
+    assert(deferred.pending && deferred.activate);
+    /* The running attempt (5) counts for this Set. */
+    st.data_state = MODEM_DATA_INACTIVE;
+    st.data_rejected = true;
+    st.data_nw_error = 26;
+    assert(mbim_connect_poll(&st, true, deferred.start_attempt, false, &status,
+                             &act, &nw));
+    assert(status == MBIM_STATUS_FAILURE && nw == 26 &&
+           act == MBIM_ACTIVATION_STATE_DEACTIVATED);
+    /* A Set made from INACTIVE still ignores the reject that stands. */
+    base_state(&st, MODEM_DATA_INACTIVE);
+    st.data_attempt = 5;
+    st.data_rejected = true;
+    assert(mbim_handlers_handle_command(cmd, len, &st, &actions, resp, &resp_len,
+                                        &ev, &deferred));
+    assert(!mbim_connect_poll(&st, true, deferred.start_attempt, false, &status,
+                              &act, &nw));
+}
+
+/*
+ * The host's wish for the session is gone while its Set waits (another
+ * writer: an MBIM Detach set, `data disconnect`, +CGACT=0), or has come
+ * back while a Deactivate waits: the Set ends at once, as a failure that
+ * says what the session is, not at its deadline.
+ */
+static void test_set_ends_when_the_wish_is_taken_over(void)
+{
+    struct modem_state st;
+    uint32_t status, act, nw;
+
+    base_state(&st, MODEM_DATA_ACTIVATING);
+    st.data_desired = false;
+    assert(mbim_connect_poll(&st, true, 0, false, &status, &act, &nw));
+    assert(status == MBIM_STATUS_FAILURE && act == MBIM_ACTIVATION_STATE_DEACTIVATED &&
+           nw == 0);
+    /* Success of the Set still wins over a wish gone at the same look. */
+    base_state(&st, MODEM_DATA_ACTIVE);
+    st.data_desired = false;
+    assert(mbim_connect_poll(&st, true, 0, false, &status, &act, &nw));
+    assert(status == MBIM_STATUS_SUCCESS && act == MBIM_ACTIVATION_STATE_ACTIVATED);
+    /* A Deactivate whose session is wanted again. */
+    base_state(&st, MODEM_DATA_DEACTIVATING);
+    st.data_desired = true;
+    assert(mbim_connect_poll(&st, false, 0, false, &status, &act, &nw));
+    assert(status == MBIM_STATUS_FAILURE && act == MBIM_ACTIVATION_STATE_ACTIVATED);
+    /* ... but the release finishing at the same look is the Set's success. */
+    st.data_state = MODEM_DATA_INACTIVE;
+    assert(mbim_connect_poll(&st, false, 0, false, &status, &act, &nw));
+    assert(status == MBIM_STATUS_SUCCESS && act == MBIM_ACTIVATION_STATE_DEACTIVATED);
+}
+
 int main(void)
 {
     test_parse();
@@ -469,6 +612,10 @@ int main(void)
     test_build_done();
     test_handler();
     test_connect_waits_for_the_user_path();
+    test_second_set_for_a_session_is_busy();
+    test_set_answers_no_transient_state();
+    test_set_joining_an_attempt_sees_its_reject();
+    test_set_ends_when_the_wish_is_taken_over();
     printf("mbim_connect_test: OK\n");
     return 0;
 }

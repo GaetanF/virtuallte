@@ -2276,6 +2276,7 @@ static void prepare_mbim_response(void)
             .ims_enabled = state_bridge_ims_enabled(),
             .ims_registered = state_bridge_ims_registered(),
             .connect_pending = g_core_ctx.connect_pending,
+            .connect_pending_session_id = g_core_ctx.connect_session_id,
             .voice = core_voice_ops(),
             .subscriptions = &g_core_ctx.subs,
             .user = NULL,

@@ -28,6 +28,7 @@ struct mbim_handler_actions {
     bool ims_enabled;
     bool ims_registered;
     bool connect_pending;     /* a deferred CONNECT awaits completion */
+    uint32_t connect_pending_session_id;   /* ... for this SessionId */
     bool packet_service_pending; /* a deferred Attach set awaits completion */
     /* VirtualLTE voice service (mbim_voice.h); NULL or !enabled: not
      * announced in DEVICE_SERVICES, commands answer NO_DEVICE_SUPPORT. */

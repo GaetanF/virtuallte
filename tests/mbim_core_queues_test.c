@@ -1316,6 +1316,7 @@ static void test_deferred_connect(void)
     struct host_wish_mark wish;
 
     drain_responses();
+    g_modem_state.data_desired = true;      /* the host's wish stands */
 
     /* Activation completes once the session is ACTIVE. */
     g_modem_state.data_state = MODEM_DATA_ACTIVATING;
@@ -1336,7 +1337,7 @@ static void test_deferred_connect(void)
     core_complete_deferred_connect();
     assert(!g_core_ctx.connect_pending && !g_modem_state.connect_session_bound);
     assert_connect_done(61, MBIM_STATUS_FAILURE, 2,
-                        MBIM_ACTIVATION_STATE_ACTIVATING);
+                        MBIM_ACTIVATION_STATE_DEACTIVATED);
 
     /* The host's deadline is not a command: the Activate that timed out
      * keeps the wish active (no Deactivate is written), the NAS procedure
@@ -1350,7 +1351,7 @@ static void test_deferred_connect(void)
     core_complete_deferred_connect();
     assert(!g_core_ctx.connect_pending);
     assert_connect_done(64, MBIM_STATUS_FAILURE, 2,
-                        MBIM_ACTIVATION_STATE_ACTIVATING);
+                        MBIM_ACTIVATION_STATE_DEACTIVATED);
     host_wish_assert_unchanged(&wish, true);
     g_modem_state.data_state = MODEM_DATA_ACTIVE;
     g_modem_state.data_up = true;       /* the late Accept */
@@ -1385,12 +1386,13 @@ static void test_deferred_connect(void)
      * no Activate is written, and the late release answers nothing. */
     host_wish(false);
     host_wish_snapshot(&wish);
+    g_modem_state.data_desired = false;
     g_modem_state.data_state = MODEM_DATA_DEACTIVATING;
     arm_deferred_connect(65, 2, false, test_now_ms() - 1);
     core_complete_deferred_connect();
     assert(!g_core_ctx.connect_pending);
     assert_connect_done(65, MBIM_STATUS_FAILURE, 2,
-                        MBIM_ACTIVATION_STATE_DEACTIVATING);
+                        MBIM_ACTIVATION_STATE_ACTIVATED);
     host_wish_assert_unchanged(&wish, false);
     g_modem_state.data_state = MODEM_DATA_INACTIVE;     /* the late release */
     core_complete_deferred_connect();
@@ -1491,7 +1493,10 @@ static void test_at_activate_failures_write_nothing(void)
             g_modem_state.data_state = MODEM_DATA_ACTIVATING;
             now += 61000;
         }
-        assert(strstr(at_line(at, NULL, now), "+CME ERROR: 148"));
+        /* A #26 reject is 126 (table 9.2.2.2.3); no cause, and the deadline,
+         * are 148. */
+        assert(strstr(at_line(at, NULL, now), k == 0 ? "+CME ERROR: 126"
+                                                      : "+CME ERROR: 148"));
         host_wish_assert_unchanged(&wish, true);
         g_modem_state.data_rejected = false;
     }
@@ -2471,6 +2476,7 @@ static uint32_t host_connect_set(uint32_t tid, uint32_t session_id, bool activat
         .request_disconnect = test_request_disconnect,
         .ims_enabled = true,
         .connect_pending = connect_pending,
+        .connect_pending_session_id = g_core_ctx.connect_session_id,
     };
     struct mbim_vendor_event ev = {0};
     uint8_t cmd[48 + MBIM_CONNECT_SET_FIXED_LEN] = {0};
@@ -2522,6 +2528,7 @@ static void test_connect_set_waits_for_the_user_path(void)
     g_core_ctx.pending_lte_attach_status_ind = false;
     g_modem_state.data_state = MODEM_DATA_ACTIVE;
     g_modem_state.data_up = false;
+    g_modem_state.data_desired = true;
     g_modem_state.data_session_gen = 3;
     g_modem_state.connect_session_bound = true;
     g_modem_state.connect_told = false;
@@ -2708,6 +2715,173 @@ static void test_attach_ops_keep_the_data_wish_and_mbim_detach_does_not(void)
     printf("  +CGATT, ctl attach and data switch keep the data wish, the MBIM Detach set ends it ok\n");
 }
 
+/* The CONNECT Set is looked at on every tick for the rest of the test: the
+ * answers it queued, which must be exactly `want`, then nothing more. */
+static int connect_answers_after(int ticks)
+{
+    int n = 0;
+
+    for (int i = 0; i < ticks; i++) {
+        core_complete_deferred_connect();
+        n += mbim_resp_queue_count();
+        drain_responses();
+    }
+    return n;
+}
+
+/*
+ * One final response per Set, whatever the order of the deadline, the
+ * Accept, the Reject and the host's cancel; a finished Set is not reused by
+ * what comes after, and a Set the host session lost answers nothing. When
+ * two outcomes are due on the same tick the real one wins over the deadline.
+ */
+static void test_connect_one_final_response_every_order(void)
+{
+    struct modem_state saved = g_modem_state;
+    uint8_t out[4096];
+
+    drain_responses();
+    g_modem_state.connect_session_bound = true;
+    g_modem_state.data_session_gen = 3;
+
+    /* Accept and deadline on the same tick: Success, once. */
+    g_modem_state.data_state = MODEM_DATA_ACTIVE;
+    g_modem_state.data_up = true;
+    g_modem_state.data_desired = true;
+    arm_deferred_connect(100, 2, true, test_now_ms() - 1);
+    core_complete_deferred_connect();
+    assert(mbim_resp_dequeue(out) == 48 + MBIM_CONNECT_INFO_LEN);
+    assert(get_le32(out + 8) == 100 && get_le32(out + 40) == MBIM_STATUS_SUCCESS &&
+           get_le32(out + 52) == MBIM_ACTIVATION_STATE_ACTIVATED);
+    assert(mbim_resp_queue_empty() && connect_answers_after(3) == 0);
+
+    /* Reject and deadline on the same tick: the reject, with its cause. */
+    g_modem_state.data_state = MODEM_DATA_INACTIVE;
+    g_modem_state.data_up = false;
+    g_modem_state.connect_session_bound = true;
+    arm_deferred_connect(101, 2, true, test_now_ms() - 1);
+    g_modem_state.data_rejected = true;
+    g_modem_state.data_attempt = g_core_ctx.connect_start_attempt + 1;
+    g_modem_state.data_nw_error = 26;
+    core_complete_deferred_connect();
+    assert(mbim_resp_dequeue(out) == 48 + MBIM_CONNECT_INFO_LEN);
+    assert(get_le32(out + 8) == 101 && get_le32(out + 40) == MBIM_STATUS_FAILURE &&
+           get_le32(out + 48 + 32) == 26);
+    assert(mbim_resp_queue_empty());
+    /* ... and an Accept after the reject answers nothing. */
+    g_modem_state.data_rejected = false;
+    g_modem_state.data_state = MODEM_DATA_ACTIVE;
+    g_modem_state.data_up = true;
+    assert(connect_answers_after(3) == 0);
+
+    /* The deadline first, then the Accept: one failure, the Accept silent. */
+    g_modem_state.data_state = MODEM_DATA_ACTIVATING;
+    g_modem_state.data_up = false;
+    arm_deferred_connect(102, 2, true, test_now_ms() - 1);
+    assert(connect_answers_after(1) == 1);
+    g_modem_state.data_state = MODEM_DATA_ACTIVE;
+    g_modem_state.data_up = true;
+    assert(connect_answers_after(3) == 0);
+
+    /* The host's cancel (the wish gone) and the deadline on the same tick:
+     * one failure; the Accept that follows is silent. */
+    g_modem_state.data_state = MODEM_DATA_ACTIVATING;
+    g_modem_state.data_up = false;
+    g_modem_state.data_desired = false;
+    arm_deferred_connect(103, 2, true, test_now_ms() - 1);
+    assert(connect_answers_after(1) == 1);
+    g_modem_state.data_state = MODEM_DATA_ACTIVE;
+    g_modem_state.data_up = true;
+    assert(connect_answers_after(3) == 0);
+
+    /* The cancel alone, far from the deadline: answered at once, once. */
+    g_modem_state.data_state = MODEM_DATA_ACTIVATING;
+    g_modem_state.data_up = false;
+    g_modem_state.data_desired = true;
+    arm_deferred_connect(107, 2, true, test_now_ms() + 60000);
+    assert(connect_answers_after(2) == 0);
+    g_modem_state.data_desired = false;
+    assert(connect_answers_after(1) == 1);
+    g_modem_state.data_state = MODEM_DATA_ACTIVE;
+    g_modem_state.data_up = true;
+    assert(connect_answers_after(3) == 0);
+
+    /* Deactivate: the release and the deadline on the same tick: Success. */
+    g_modem_state.data_desired = false;
+    g_modem_state.data_state = MODEM_DATA_INACTIVE;
+    g_modem_state.data_up = false;
+    arm_deferred_connect(104, 2, false, test_now_ms() - 1);
+    core_complete_deferred_connect();
+    assert(mbim_resp_dequeue(out) == 48 + MBIM_CONNECT_INFO_LEN);
+    assert(get_le32(out + 40) == MBIM_STATUS_SUCCESS &&
+           get_le32(out + 52) == MBIM_ACTIVATION_STATE_DEACTIVATED);
+    assert(connect_answers_after(3) == 0);
+
+    /* The host session lost while the Set waits: nothing is ever answered. */
+    g_modem_state.data_desired = true;
+    g_modem_state.data_state = MODEM_DATA_ACTIVATING;
+    arm_deferred_connect(105, 2, true, test_now_ms() + 60000);
+    core_abandon_deferred_commands("USB reset");
+    g_modem_state.data_state = MODEM_DATA_ACTIVE;
+    g_modem_state.data_up = true;
+    assert(connect_answers_after(3) == 0);
+    arm_deferred_connect(106, 2, true, test_now_ms() + 60000);
+    core_abandon_deferred_commands("USB reset");
+    g_modem_state.data_state = MODEM_DATA_INACTIVE;
+    g_modem_state.data_up = false;
+    assert(connect_answers_after(3) == 0);
+    g_modem_state = saved;
+    printf("  CONNECT Set: one final response in every order of deadline, Accept, Reject, cancel ok\n");
+}
+
+/*
+ * The Set the handler defers goes through the real handler and the core's
+ * own storage: a second Set of the SessionId is BUSY and the first is
+ * answered once, a Set of another SessionId never takes the slot, and the
+ * Set that joins an attempt under way sees that attempt's reject.
+ */
+static void test_connect_set_through_the_handler_and_the_slot(void)
+{
+    struct modem_state saved = g_modem_state;
+    struct mbim_deferred_command d1 = {0}, d2 = {0};
+    uint8_t out[4096];
+
+    drain_responses();
+    g_connect_requests = 0;
+    g_modem_state.data_state = MODEM_DATA_INACTIVE;
+    g_modem_state.data_up = false;
+    g_modem_state.data_desired = true;
+    g_modem_state.data_attempt = 7;
+    strcpy(g_modem_state.apn, "internet");
+    g_modem_state.connect_session_bound = false;
+    assert(host_connect_set(110, 2, true, false, &d1) == 0 && d1.pending);
+    assert(g_connect_requests == 1 && g_modem_state.connect_session_bound);
+    test_store_deferred(&d1, test_now_ms() + 60000);
+    g_modem_state.data_state = MODEM_DATA_ACTIVATING;
+
+    /* Same SessionId, either direction: BUSY, nothing requested, the first
+     * Set still pending. */
+    for (int act = 0; act < 2; act++) {
+        assert(host_connect_set(111 + (uint32_t)act, 2, act, true, &d2) == 48);
+        assert(!d2.pending);
+        assert(mbim_resp_dequeue(out) == 48 &&
+               get_le32(out + 40) == MBIM_STATUS_BUSY);
+    }
+    assert(g_connect_requests == 1 && g_disconnect_requests == 0);
+    assert(g_core_ctx.connect_pending);
+    /* Another SessionId: the one data session is not shared out. */
+    assert(host_connect_set(113, 3, true, true, &d2) != 0 && !d2.pending);
+    assert(mbim_resp_dequeue(out) > 0 &&
+           get_le32(out + 40) == MBIM_STATUS_MAX_ACTIVATED_CONTEXTS);
+    assert(g_connect_requests == 1 && g_core_ctx.connect_pending);
+    /* The first Set is answered once, by the Accept with its path. */
+    g_modem_state.data_state = MODEM_DATA_ACTIVE;
+    g_modem_state.data_up = true;
+    assert(connect_answers_after(3) == 1);
+    g_modem_state = saved;
+    printf("  CONNECT Set through the handler: BUSY for its SessionId, one answer ok\n");
+}
+
 /* A DNS server of 0.0.0.0 is no DNS server: the configuration says none
  * (availability bit and count), the query and the indication alike. */
 static void test_zero_dns_is_not_announced(void)
@@ -2803,6 +2977,8 @@ int main(void)
     test_ip_configuration_held_while_the_path_is_down();
     test_ip_configuration_needs_an_active_data_state();
     test_zero_dns_is_not_announced();
+    test_connect_one_final_response_every_order();
+    test_connect_set_through_the_handler_and_the_slot();
     test_attach_ops_keep_the_data_wish_and_mbim_detach_does_not();
     test_connect_set_waits_for_the_user_path();
     test_immediate_reply_is_the_one_announcement();

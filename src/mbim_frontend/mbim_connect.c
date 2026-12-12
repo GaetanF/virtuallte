@@ -64,7 +64,8 @@ static void reply(struct mbim_connect_decision *out, uint32_t status,
 
 void mbim_connect_decide(const struct modem_state *st,
                          const struct mbim_connect_request *req,
-                         bool ims_enabled, bool busy,
+                         bool ims_enabled, bool pending,
+                         uint32_t pending_session_id,
                          struct mbim_connect_decision *out)
 {
     const char *dnn = req->access_string[0] ? req->access_string : st->apn;
@@ -72,8 +73,17 @@ void mbim_connect_decide(const struct modem_state *st,
                     !strcasecmp(req->access_string, st->apn);
 
     memset(out, 0, sizeof(*out));
-    if (busy) {
-        reply(out, MBIM_STATUS_BUSY, MBIM_ACTIVATION_STATE_UNKNOWN);
+    if (pending) {
+        /* A Set for the SessionId another Set is still processing fails
+         * BUSY and the original goes on (errata 10.5.12, l.6072-6074). Another
+         * SessionId is another context: one data session at a time. */
+        if (req->session_id == pending_session_id)
+            reply(out, MBIM_STATUS_BUSY, MBIM_ACTIVATION_STATE_UNKNOWN);
+        else if (req->activate)
+            reply(out, MBIM_STATUS_MAX_ACTIVATED_CONTEXTS,
+                  MBIM_ACTIVATION_STATE_DEACTIVATED);
+        else
+            reply(out, MBIM_STATUS_SUCCESS, MBIM_ACTIVATION_STATE_DEACTIVATED);
         return;
     }
 
@@ -147,6 +157,20 @@ uint32_t mbim_connect_query_state(const struct modem_state *st,
     }
 }
 
+/* A Set's COMMAND_DONE never carries Activating or Deactivating (errata
+ * 10.5.12, l.6064-6067): the state a failed Set reports is the one the
+ * session has not left yet. */
+static uint32_t set_answer_state(const struct modem_state *st)
+{
+    uint32_t q = mbim_connect_query_state(st, st->connect_session_id);
+
+    if (q == MBIM_ACTIVATION_STATE_ACTIVATING)
+        return MBIM_ACTIVATION_STATE_DEACTIVATED;
+    if (q == MBIM_ACTIVATION_STATE_DEACTIVATING)
+        return MBIM_ACTIVATION_STATE_ACTIVATED;
+    return q;
+}
+
 bool mbim_connect_poll(const struct modem_state *st, bool activate,
                        uint32_t start_attempt, bool deadline_passed,
                        uint32_t *status, uint32_t *activation_state,
@@ -168,14 +192,26 @@ bool mbim_connect_poll(const struct modem_state *st, bool activate,
             *nw_error = st->data_nw_error;
             return true;
         }
+        /* The host's wish for the session is gone (another writer): the Set
+         * ends now. The engine releases a session that comes up. */
+        if (!st->data_desired) {
+            *status = MBIM_STATUS_FAILURE;
+            *activation_state = MBIM_ACTIVATION_STATE_DEACTIVATED;
+            return true;
+        }
     } else if (st->data_state == MODEM_DATA_INACTIVE) {
         *status = MBIM_STATUS_SUCCESS;
         *activation_state = MBIM_ACTIVATION_STATE_DEACTIVATED;
         return true;
+    } else if (st->data_desired) {
+        /* Wanted again while the release runs (another writer). */
+        *status = MBIM_STATUS_FAILURE;
+        *activation_state = set_answer_state(st);
+        return true;
     }
     if (deadline_passed) {
         *status = MBIM_STATUS_FAILURE;
-        *activation_state = mbim_connect_query_state(st, st->connect_session_id);
+        *activation_state = set_answer_state(st);
         return true;
     }
     return false;

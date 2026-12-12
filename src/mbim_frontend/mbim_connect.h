@@ -64,10 +64,12 @@ struct mbim_connect_decision {
 };
 
 /* Decide how to serve a CONNECT set against the current modem state.
- * `ims_enabled` reserves MODEM_IMS_DNN; `busy` = a CONNECT is still pending. */
+ * `ims_enabled` reserves MODEM_IMS_DNN; `pending` = a CONNECT Set is still
+ * being processed, for SessionId `pending_session_id`. */
 void mbim_connect_decide(const struct modem_state *st,
                          const struct mbim_connect_request *req,
-                         bool ims_enabled, bool busy,
+                         bool ims_enabled, bool pending,
+                         uint32_t pending_session_id,
                          struct mbim_connect_decision *out);
 
 /* Activation state reported to a query (or a completed set) for session_id. */

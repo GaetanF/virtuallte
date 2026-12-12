@@ -84,6 +84,13 @@ struct modem_state {
     bool data_end_by_network;
     bool connect_told;
     uint32_t connect_told_gen;
+    /* The host wants its data session (the engine's wish, set by the host's
+     * commands alone) and the MBIM SessionId the host last asked it for while
+     * that wish stands: a session that comes up late, after its CONNECT was
+     * answered a failure, is announced to that SessionId. */
+    bool data_desired;
+    bool connect_wish;
+    uint32_t connect_wish_id;
     enum modem_data_state data_state;
     uint32_t data_attempt;           /* establishment attempt counter */
     bool data_rejected;              /* last attempt rejected/abandoned */

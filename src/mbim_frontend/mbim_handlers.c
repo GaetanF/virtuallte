@@ -1103,7 +1103,11 @@ static bool connect_defer(const uint8_t *cmd, const struct modem_state *state,
     deferred->cid = MBIM_CID_CONNECT;
     deferred->session_id = req->session_id;
     deferred->activate = req->activate;
-    deferred->start_attempt = state->data_attempt;
+    /* A Set that joins an establishment under way counts that attempt's own
+     * reject: the attempt before it is the one results start after. */
+    deferred->start_attempt = state->data_attempt -
+                              (state->data_state == MODEM_DATA_ACTIVATING &&
+                               state->data_attempt ? 1u : 0u);
     memcpy(deferred->header, cmd, sizeof(deferred->header));
     *resp_len = 0;
     return true;
@@ -1142,7 +1146,8 @@ static bool handle_connect(const uint8_t *cmd, uint32_t cmd_len,
         return true;
     }
     mbim_connect_decide(state, &req, actions && actions->ims_enabled,
-                        actions && actions->connect_pending, &d);
+                        actions && actions->connect_pending,
+                        actions ? actions->connect_pending_session_id : 0, &d);
     LOG_INF(MBIM, "CONNECT set session_id=%u %s apn='%s' ip_type=%u data=%d",
             req.session_id, req.activate ? "activate" : "deactivate",
             req.access_string, req.ip_type, (int)state->data_state);
