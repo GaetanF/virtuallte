@@ -358,6 +358,9 @@ struct loopback {
      * accepts) with a Back-off timer value (GPRS timer 3 byte, -1 none). */
     int ims_reject_cause, ims_reject_ie;
     int ims_requests;        /* IMS Establishment Requests seen */
+    /* A core that answers a Registration Request with a plain Registration
+     * Reject of this 5GMM cause (0: it does not). */
+    int reg_reject_cause, reg_rejects;
 };
 
 static void loopback_auth(struct loopback *lb)
@@ -604,6 +607,16 @@ static void loopback_handle(struct loopback *lb, const uint8_t *wire,
                 lb->reg_updates++;
                 return;
             }
+        }
+        if (lb->reg_reject_cause) {
+            uint8_t dl[8];
+            int dl_len = nb_registration_reject(dl, sizeof(dl),
+                                                lb->reg_reject_cause, -1, -1);
+
+            assert(dl_len > 0);
+            lb->reg_rejects++;
+            send_nas(lb->fd, &lb->ue, dl, (size_t)dl_len);
+            return;
         }
         if (lb->reg_silent) {
             return;
@@ -2298,6 +2311,56 @@ static void test_deregistration_sends_detached(void)
     close(lb.fd);
 }
 
+static bool reg_rejected(const struct loopback *lb)
+{
+    return lb->reg_rejects >= 1;
+}
+
+/*
+ * A Registration Reject that arrives without integrity protection (the UE
+ * has no security context yet) is not a denial, whatever its cause (24501
+ * 5.5.1.2.5: #3, #6, #7 and #11 make the USIM invalid only when the message
+ * is integrity checked): the registration stays de-registered, the class of
+ * the reject stays temporary, no Denied is queued and the host reads the
+ * registration as not denied. A reject class that is ignored fails here.
+ */
+static void test_unprotected_reject_is_not_a_denial(void)
+{
+    static const int causes[] = { 3, 6, 7, 11 };
+
+    for (unsigned k = 0; k < sizeof(causes) / sizeof(causes[0]); k++) {
+        struct loopback lb = { .seq = 1, .sub = &default_subscriber,
+                               .auth_failure_cause = -1,
+                               .reg_reject_cause = causes[k] };
+        enum mbim_bridge_indication seq[16];
+        struct ue_engine_snapshot snap;
+        int n;
+
+        start_ue(&lb, NULL);
+        assert(loopback_pump(&lb, 10000, reg_rejected));
+        /* The UE has read it when the snapshot says so. */
+        for (int i = 0; i < 300; i++) {
+            const struct timespec delay = { 0, 10000000 };
+
+            assert(state_bridge_get_snapshot(&snap) == 0);
+            if (snap.mm_last_cause == UE_MM_CAUSE_REGISTRATION_REJECTED)
+                break;
+            (void)loopback_pump(&lb, 10, NULL);
+            nanosleep(&delay, NULL);
+        }
+        assert(snap.mm_state != UE_MM_REGISTERED_HOME);
+        assert(snap.mm_last_cause == UE_MM_CAUSE_REGISTRATION_REJECTED);
+        assert(snap.mm_last_reject_cause_code == (uint32_t)causes[k]);
+        assert(snap.mm_last_reject_class == UE_REJECT_TEMPORARY);
+        n = drain_indications(seq, 16);
+        assert(!g_modem_state.reg_denied && g_modem_state.reg_reject_cause == 0);
+        assert(count_ind(seq, n, MBIM_BRIDGE_IND_REGISTER_DENIED) == 0);
+        state_bridge_shutdown_default();
+        close(lb.fd);
+    }
+    printf("  unprotected Registration Reject #3/#6/#7/#11: not denied ok\n");
+}
+
 /*
  * The network takes the registration away for good (De-registration Request
  * #7, integrity protected: the USIM is invalid for 5GS until the radio is
@@ -2920,6 +2983,7 @@ int main(void)
     test_deregistration_sends_detached();
     test_no_cell_keeps_attached();
     test_permanent_reject_publishes_denied();
+    test_unprotected_reject_is_not_a_denial();
     test_packet_service_set_and_cgatt_agree();
     test_indication_order_synthetic();
     test_connect_waits_for_the_user_path();

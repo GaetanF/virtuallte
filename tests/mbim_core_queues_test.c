@@ -31,6 +31,93 @@ static void queue_bridge_indication(enum mbim_bridge_indication ind)
     pthread_mutex_unlock(&g_default_bridge->engine_lock);
 }
 
+static void drain_responses(void);
+
+/* A snapshot the synthetic queueing reads: registered, or de-registered
+ * with a permanent reject of the given 5GMM cause (0: no reject). */
+static struct ue_engine_snapshot synth_reg(bool registered, unsigned cause)
+{
+    struct ue_engine_snapshot s;
+
+    memset(&s, 0, sizeof(s));
+    s.mm_state = registered ? UE_MM_REGISTERED_HOME : UE_MM_DEREGISTERED;
+    if (cause) {
+        s.mm_last_reject_class = UE_REJECT_PERMANENT;
+        s.mm_last_reject_cause_code = cause;
+    }
+    return s;
+}
+
+/* The next MBIM indication of the response queue: its CID, and the first two
+ * words of its information buffer. */
+static uint32_t next_ind_words(uint32_t *w0, uint32_t *w1)
+{
+    uint8_t out[4096];
+
+    assert(mbim_resp_dequeue(out) > 0);
+    assert(get_le32(out) == MBIM_INDICATE_STATUS_MSG);
+    *w0 = get_le32(out + 44);
+    *w1 = get_le32(out + 48);
+    return get_le32(out + 36);
+}
+
+/*
+ * A Denied indication reports the cause it was queued with. The denial
+ * lifting before the host's queue is read (the poll that lifts it has
+ * already cleared the cause the query reads) leaves the cause of the first
+ * indication as it was, and a later one tells the host it is no longer
+ * denied.
+ */
+static void test_denied_carries_its_cause(void)
+{
+    struct ue_engine_snapshot base = synth_reg(true, 0);
+    struct ue_engine_snapshot s;
+    uint32_t nwerror, state;
+
+    drain_responses();
+    g_core_ctx.pending_lte_attach_status_ind = false;
+    state_bridge_test_reset_indications(&base);
+    s = synth_reg(false, 7);
+    state_bridge_test_queue_indications(&s);
+    /* The next poll lifts it, before anything was drained. */
+    s = synth_reg(false, 0);
+    state_bridge_test_queue_indications(&s);
+    g_modem_state.reg_denied = false;
+    g_modem_state.reg_reject_cause = 0;
+
+    drain_pending_indications(-1);
+    assert(next_ind_words(&nwerror, &state) == MBIM_CID_REGISTER_STATE);
+    assert(state == 6 && nwerror == 7);
+    assert(next_ind_words(&nwerror, &state) == MBIM_CID_PACKET_SERVICE);
+    assert(next_ind_words(&nwerror, &state) == MBIM_CID_REGISTER_STATE);
+    assert(state == 1 && nwerror == 0);
+    assert(mbim_resp_queue_empty());
+    g_core_ctx.pending_lte_attach_status_ind = false;
+    printf("  Denied carries the cause it was queued with ok\n");
+}
+
+/* The Denied of a registration lost for good comes before the packet
+ * service goes Detached, in this order and nothing else between them. */
+static void test_denied_before_detached(void)
+{
+    struct ue_engine_snapshot base = synth_reg(true, 0);
+    struct ue_engine_snapshot s = synth_reg(false, 11);
+    uint32_t w0, w1;
+
+    drain_responses();
+    g_core_ctx.pending_lte_attach_status_ind = false;
+    state_bridge_test_reset_indications(&base);
+    state_bridge_test_queue_indications(&s);
+    drain_pending_indications(-1);
+    assert(next_ind_words(&w0, &w1) == MBIM_CID_REGISTER_STATE);
+    assert(w1 == 6 && w0 == 11);
+    assert(next_ind_words(&w0, &w1) == MBIM_CID_PACKET_SERVICE);
+    assert(w1 == MBIM_PACKET_SERVICE_STATE_DETACHED);
+    assert(mbim_resp_queue_empty());
+    g_core_ctx.pending_lte_attach_status_ind = false;
+    printf("  Denied comes before the packet service Detached ok\n");
+}
+
 static void test_order_and_saturation(void)
 {
     uint8_t output[4096], held[48] = {0};
@@ -1275,6 +1362,7 @@ static void test_voice_indications(void)
 static void test_state_generation(void)
 {
     struct state_bridge *b = g_default_bridge;
+    struct ue_engine_snapshot saved_snap;
     uint32_t g0;
     bool stable = false;
 
@@ -1336,6 +1424,43 @@ static void test_state_generation(void)
     g_modem_state.connect_session_bound = !g_modem_state.connect_session_bound;
     assert(state_bridge_poll() == 0);
     assert(state_bridge_generation() == g0 + 2);
+
+    /* The registration denied for good flips with the same 5GMM state, the
+     * same last cause and code: the unprotected reject that was kept as
+     * temporary, then the protected one (only the reject class changes).
+     * The snapshot is set by hand under the lock, the engine being idle. */
+    pthread_mutex_lock(&b->engine_lock);
+    saved_snap = b->engine.ctx.snapshot;
+    pthread_mutex_unlock(&b->engine_lock);
+    for (int k = 0; k < 2; k++) {
+        struct ue_engine_snapshot *snap = &b->engine.ctx.snapshot;
+
+        pthread_mutex_lock(&b->engine_lock);
+        snap->mm_state = UE_MM_DEREGISTERED;
+        snap->mm_last_cause = UE_MM_CAUSE_REGISTRATION_REJECTED;
+        snap->mm_last_reject_cause_code = 7;
+        snap->mm_last_reject_class = k ? UE_REJECT_PERMANENT
+                                       : UE_REJECT_TEMPORARY;
+        pthread_mutex_unlock(&b->engine_lock);
+        assert(state_bridge_poll() == 0);
+        g0 = state_bridge_generation();
+        assert(state_bridge_poll() == 0);
+        assert(state_bridge_generation() == g0);
+        pthread_mutex_lock(&b->engine_lock);
+        snap->mm_last_reject_class = k ? UE_REJECT_TEMPORARY
+                                       : UE_REJECT_PERMANENT;
+        pthread_mutex_unlock(&b->engine_lock);
+        assert(state_bridge_poll() == 0);
+        assert(state_bridge_generation() == g0 + 1);
+    }
+    /* Back to what the engine had: the indications the poke queued go. */
+    pthread_mutex_lock(&b->engine_lock);
+    b->engine.ctx.snapshot = saved_snap;
+    pthread_mutex_unlock(&b->engine_lock);
+    state_bridge_test_reset_indications(&saved_snap);
+    assert(state_bridge_poll() == 0);
+    while (state_bridge_next_indication() != MBIM_BRIDGE_IND_NONE)
+        ;
 }
 
 /* ---- SUBSCRIBER_READY_STATUS indications (OPEN/CLOSE, subscribe list) ---- */
@@ -1659,6 +1784,8 @@ int main(void)
             log_set_domain_level((enum log_domain)(1 << d), LOG_LVL_DEBUG);
     }
     assert(state_bridge_init_default() == 0);
+    test_denied_carries_its_cause();
+    test_denied_before_detached();
     test_state_generation();
     test_order_and_saturation();
     test_sms_when_queue_fills();

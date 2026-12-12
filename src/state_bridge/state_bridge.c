@@ -69,6 +69,10 @@ struct state_bridge {
      * exists is never a data race. */
     atomic_uint generation;
     enum mbim_bridge_indication ind_queue[16];
+    /* What an indication carries, fixed when it was queued: the 5GMM cause
+     * of a Denied, the 5GSM cause of a Deactivated, the session generation
+     * of an Activated. */
+    uint32_t ind_arg[16];
     int ind_head;
     int ind_tail;
     /* What the host was last told, and the generations of the snapshot that
@@ -492,11 +496,14 @@ static void ind_coalesce(struct state_bridge *b,
                          enum mbim_bridge_indication incoming)
 {
     enum mbim_bridge_indication pend[16];
+    uint32_t pend_arg[16];
     int n = 0, counts[5] = { 0 }, dropped = 0, last = -1;
     int itype = ind_type(incoming), type = itype;
 
-    for (int i = b->ind_head; i != b->ind_tail; i = (i + 1) % 16)
+    for (int i = b->ind_head; i != b->ind_tail; i = (i + 1) % 16) {
+        pend_arg[n] = b->ind_arg[i];
         pend[n++] = b->ind_queue[i];
+    }
     for (int i = 0; i < n; i++)
         counts[ind_type(pend[i])]++;
     if (!counts[itype]) {
@@ -518,13 +525,15 @@ static void ind_coalesce(struct state_bridge *b,
             dropped++;
             continue;
         }
+        b->ind_arg[b->ind_tail] = pend_arg[i];
         b->ind_queue[b->ind_tail++] = pend[i];
     }
     LOG_WRN(SBRG, "indication queue full: %d older indication(s) of type %d "
             "replaced by the latest state", dropped, type);
 }
 
-static void ind_enqueue(struct state_bridge *b, enum mbim_bridge_indication ind)
+static void ind_enqueue_arg(struct state_bridge *b,
+                            enum mbim_bridge_indication ind, uint32_t arg)
 {
     if (!b || ind == MBIM_BRIDGE_IND_NONE)
         return;
@@ -533,20 +542,31 @@ static void ind_enqueue(struct state_bridge *b, enum mbim_bridge_indication ind)
         ind_coalesce(b, ind);
 
     b->ind_queue[b->ind_tail] = ind;
+    b->ind_arg[b->ind_tail] = arg;
     b->ind_tail = (b->ind_tail + 1) % 16;
     wake_frontends();
     LOG_DBG(SBRG, "indication queued type=%d count=%d head=%d tail=%d",
             ind, ind_queue_count(b), b->ind_head, b->ind_tail);
 }
 
-static enum mbim_bridge_indication ind_dequeue(struct state_bridge *b)
+static void ind_enqueue(struct state_bridge *b, enum mbim_bridge_indication ind)
+{
+    ind_enqueue_arg(b, ind, 0);
+}
+
+static enum mbim_bridge_indication ind_dequeue(struct state_bridge *b,
+                                               uint32_t *arg)
 {
     enum mbim_bridge_indication ind;
 
+    if (arg)
+        *arg = 0;
     if (!b || ind_queue_empty(b))
         return MBIM_BRIDGE_IND_NONE;
 
     ind = b->ind_queue[b->ind_head];
+    if (arg)
+        *arg = b->ind_arg[b->ind_head];
     b->ind_head = (b->ind_head + 1) % 16;
     LOG_DBG(SBRG, "indication dequeued type=%d count=%d head=%d tail=%d",
             ind, ind_queue_count(b), b->ind_head, b->ind_tail);
@@ -954,7 +974,8 @@ static void bridge_queue_indications(struct state_bridge *b,
 
         if (reg >= 0 && reg != BRIDGE_REG_HOME)
             LOG_INF(SBRG, "registration denied, cause %d", reg);
-        ind_enqueue(b, ind);
+        ind_enqueue_arg(b, ind, reg >= 0 && reg != BRIDGE_REG_HOME
+                                    ? (uint32_t)reg : 0);
         b->pub.reg = reg;
     }
     if (attached != b->pub.attached) {
@@ -1087,6 +1108,7 @@ int state_bridge_poll(void)
      * configuration. */
     if (g_default_bridge->prev.radio_on != snap->radio_on ||
         g_default_bridge->prev.mm_state != snap->mm_state ||
+        reg_denied_key(&g_default_bridge->prev) != reg_denied_key(snap) ||
         g_default_bridge->prev.sm_state != snap->sm_state ||
         g_default_bridge->prev.ims_pdu_active != snap->ims_pdu_active ||
         g_default_bridge->prev_ims_registered != ims_registered ||
@@ -1166,11 +1188,19 @@ int state_bridge_request_disconnect(void)
 
 enum mbim_bridge_indication state_bridge_next_indication(void)
 {
+    return state_bridge_next_indication_arg(NULL);
+}
+
+enum mbim_bridge_indication state_bridge_next_indication_arg(uint32_t *arg)
+{
     enum mbim_bridge_indication ind;
+
+    if (arg)
+        *arg = 0;
     if (!g_default_bridge)
         return MBIM_BRIDGE_IND_NONE;
     pthread_mutex_lock(&g_default_bridge->engine_lock);
-    ind = ind_dequeue(g_default_bridge);
+    ind = ind_dequeue(g_default_bridge, arg);
     pthread_mutex_unlock(&g_default_bridge->engine_lock);
     LOG_DBG(SBRG, "state_bridge_next_indication -> %d", ind);
     return ind;

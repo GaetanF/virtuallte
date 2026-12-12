@@ -124,6 +124,9 @@ int state_bridge_set_attach(bool attach, bool end_data_wish);
  */
 int state_bridge_request_ims_pdu_recycle(void);
 enum mbim_bridge_indication state_bridge_next_indication(void);
+/* The same, with what the indication carries since it was queued: the 5GMM
+ * cause of a Denied. */
+enum mbim_bridge_indication state_bridge_next_indication_arg(uint32_t *arg);
 bool state_bridge_has_pending_indication(void);
 
 /* SMS over IMS (IMS-only: no SMS-over-NAS path). */

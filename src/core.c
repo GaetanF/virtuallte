@@ -1463,7 +1463,9 @@ static void drain_pending_indications(int fd)
     }
 
     while (!mbim_resp_queue_full() && state_bridge_has_pending_indication()) {
-        enum mbim_bridge_indication next_ind = state_bridge_next_indication();
+        uint32_t ind_arg;
+        enum mbim_bridge_indication next_ind =
+            state_bridge_next_indication_arg(&ind_arg);
 
         LOG_DBG(CORE, "draining bridge indication next_ind=%d", next_ind);
 
@@ -1473,8 +1475,7 @@ static void drain_pending_indications(int fd)
             mbim_indications_emit_register_state_deregistered(mbim_enqueue_indication_blob, &fd);
         } else if (next_ind == MBIM_BRIDGE_IND_REGISTER_DENIED) {
             mbim_indications_emit_register_state_denied(
-                mbim_enqueue_indication_blob, &fd,
-                g_modem_state.reg_reject_cause);
+                mbim_enqueue_indication_blob, &fd, ind_arg);
         } else if (next_ind == MBIM_BRIDGE_IND_REGISTERED) {
             mbim_emit_register_state_registered_indication(fd);
         } else if (next_ind == MBIM_BRIDGE_IND_PACKET_ATTACHING) {
