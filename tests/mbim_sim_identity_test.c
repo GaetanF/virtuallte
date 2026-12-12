@@ -1,6 +1,7 @@
 /* MBIM HOME_PROVIDER from the configured SIM identity. */
 #include "../src/mbim_frontend/mbim_handlers.h"
 #include "../src/mbim_frontend/mbim_protocol.h"
+#include "../src/mbim_frontend/mbim_wire.h"
 #include "../src/mbim_frontend/mbim_subscriptions.h"
 #include "../src/modem_state/modem_state.h"
 
@@ -24,8 +25,9 @@ static uint8_t resp[8192];
 static uint32_t rlen;
 
 /* Run one basic-connect command; returns the status. */
-static uint32_t run(struct modem_state *st, uint32_t cid, uint32_t type,
-                    const uint8_t *ib, uint32_t ib_len)
+static uint32_t run_svc(const uint8_t *svc, struct modem_state *st,
+                        uint32_t cid, uint32_t type,
+                        const uint8_t *ib, uint32_t ib_len)
 {
     uint8_t cmd[128] = {0};
     struct mbim_handler_actions a = {0};
@@ -34,7 +36,7 @@ static uint32_t run(struct modem_state *st, uint32_t cid, uint32_t type,
     wr32(cmd + 4, 48 + ib_len);
     wr32(cmd + 8, 9);
     wr32(cmd + 12, 1);
-    memcpy(cmd + 20, UUID_BASIC_CONNECT, 16);
+    memcpy(cmd + 20, svc, 16);
     wr32(cmd + 36, cid);
     wr32(cmd + 40, type);
     wr32(cmd + 44, ib_len);
@@ -45,6 +47,12 @@ static uint32_t run(struct modem_state *st, uint32_t cid, uint32_t type,
     assert(rd32(resp + 8) == 9 && rd32(resp + 36) == cid);
     assert(rd32(resp + 44) == rlen - 48);
     return rd32(resp + 40);
+}
+
+static uint32_t run(struct modem_state *st, uint32_t cid, uint32_t type,
+                    const uint8_t *ib, uint32_t ib_len)
+{
+    return run_svc(UUID_BASIC_CONNECT, st, cid, type, ib, ib_len);
 }
 
 /* Decode the UTF-16LE string {off,size} of the InformationBuffer (resp+48). */
@@ -239,6 +247,41 @@ static void test_packet_service_set_attach_radio_off(void)
     assert(rd32(resp + 48 + 4) == 4);
 }
 
+/*
+ * MBIM 1.0 Table 10-66: MBIMContextTypeInternet is
+ * 7E5E2A7E-4E6F-7272-736B-656E7E5E2A7E (wire bytes in textual order);
+ * B43F758C-... is MBIMContextTypeNone. In both provisioned-context
+ * layouts the element starts with ContextId (4 bytes), then ContextType.
+ */
+static const uint8_t ctx_type_internet[16] = MBIM_CONTEXT_TYPE_INTERNET_UUID;
+
+static void test_provisioned_contexts_type_internet(void)
+{
+    struct modem_state st;
+    uint32_t el;
+
+    modem_state_init_defaults(&st);
+    assert(run(&st, MBIM_CID_PROVISIONED_CONTEXTS, 0, NULL, 0) == MBIM_STATUS_SUCCESS);
+    assert(rd32(resp + 48) == 1);               /* ProvisionedContextsCount */
+    el = rd32(resp + 48 + 4);                   /* element offset from the IB */
+    assert(el >= 12 && 48 + el + 20 <= rlen);
+    assert(memcmp(resp + 48 + el + 4, ctx_type_internet, 16) == 0);
+}
+
+static void test_provisioned_context_v2_type_internet(void)
+{
+    struct modem_state st;
+    uint32_t el;
+
+    modem_state_init_defaults(&st);
+    assert(run_svc(UUID_BASIC_CONNECT_EXTENSIONS, &st,
+                   MBIM_EXT_CID_PROVISIONED_CONTEXT_V2, 0, NULL, 0) == MBIM_STATUS_SUCCESS);
+    assert(rd32(resp + 48) == 1);               /* ElementCount */
+    el = rd32(resp + 48 + 4);
+    assert(el >= 12 && 48 + el + 20 <= rlen);
+    assert(memcmp(resp + 48 + el + 4, ctx_type_internet, 16) == 0);
+}
+
 int main(void)
 {
     struct modem_state st;
@@ -252,6 +295,8 @@ int main(void)
     test_packet_service_set_detach_deregisters();
     test_packet_service_set_refusals();
     test_packet_service_set_attach_radio_off();
+    test_provisioned_contexts_type_internet();
+    test_provisioned_context_v2_type_internet();
 
     modem_state_init_defaults(&st);
     st.sim_ready = true;

@@ -628,10 +628,7 @@ static bool handle_vendor_command(const uint8_t *cmd,
              * + ref-struct-array of MBIM_MS_CONTEXT_V2 (72B element,
              * accessstring offset element-relative). Single enabled context.
              */
-            static const uint8_t context_type_internet[16] = {
-                0xb4, 0x3f, 0x75, 0x8c, 0xa5, 0x60, 0x4b, 0x46,
-                0xb3, 0x5e, 0xc5, 0x86, 0x96, 0x41, 0xfb, 0x54
-            };
+            static const uint8_t context_type_internet[16] = MBIM_CONTEXT_TYPE_INTERNET_UUID;
             struct mbim_wire_builder b;
             struct mbim_ms_provisioned_contexts_info_v2 *hdr;
             struct mbim_ms_context_v2 *el;
@@ -1414,10 +1411,7 @@ bool mbim_handlers_handle_command(const uint8_t *cmd,
          * start while appending the APN so the builder produces that
          * element-relative offset, then reset to 0.
          */
-        static const uint8_t context_type_uuid[16] = {
-            0xb4, 0x3f, 0x75, 0x8c, 0xa5, 0x60, 0x4b, 0x46,
-            0xb3, 0x5e, 0xc5, 0x86, 0x96, 0x41, 0xfb, 0x54
-        };
+        static const uint8_t context_type_uuid[16] = MBIM_CONTEXT_TYPE_INTERNET_UUID;
         struct mbim_wire_builder b;
         struct mbim_basic_connect_provisioned_contexts *hdr;
         struct mbimprovisionedcontextelement *el;

@@ -2,6 +2,16 @@
 #define MBIM_WIRE_H
 
 /*
+ * MBIM_CONTEXT_TYPES (MBIM 1.0 Table 10-66), as the 16 wire bytes of the
+ * UUID in textual order. MBIMContextTypeInternet is
+ * 7E5E2A7E-4E6F-7272-736B-656E7E5E2A7E; MBIMContextTypeNone is
+ * B43F758C-A560-4B46-B35E-C5869641FB54.
+ */
+#define MBIM_CONTEXT_TYPE_INTERNET_UUID { \
+    0x7e, 0x5e, 0x2a, 0x7e, 0x4e, 0x6f, 0x72, 0x72, \
+    0x73, 0x6b, 0x65, 0x6e, 0x7e, 0x5e, 0x2a, 0x7e }
+
+/*
  * mbim_wire - typed wire structs (binary-layout reference) + a small
  * builder/serialiser and debug dumpers for MBIM InformationBuffers.
  *

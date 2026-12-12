@@ -8,10 +8,7 @@
 #include "mbim_wire.h"
 
 /* MBIMContextTypeInternet */
-static const uint8_t context_type_internet[16] = {
-    0x7e, 0x5e, 0x2a, 0x7e, 0x4e, 0x6f, 0x72, 0x72,
-    0x73, 0x6b, 0x65, 0x6e, 0x7e, 0x5e, 0x2a, 0x7e
-};
+static const uint8_t context_type_internet[16] = MBIM_CONTEXT_TYPE_INTERNET_UUID;
 
 /*
  * MBIM_SET_CONNECT:
