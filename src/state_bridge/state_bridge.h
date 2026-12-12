@@ -128,6 +128,9 @@ enum mbim_bridge_indication state_bridge_next_indication(void);
  * cause of a Denied. */
 enum mbim_bridge_indication state_bridge_next_indication_arg(uint32_t *arg);
 bool state_bridge_has_pending_indication(void);
+/* A host session starts or ends (MBIM OPEN, CLOSE, session lost): the queue
+ * is emptied and the host is told changes from the state read now. */
+void state_bridge_reset_indications(void);
 
 /* SMS over IMS (IMS-only: no SMS-over-NAS path). */
 int state_bridge_send_sms_ims(const uint8_t *sms_pdu, size_t sms_pdu_len,

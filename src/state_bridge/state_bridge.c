@@ -843,6 +843,30 @@ void state_bridge_shutdown_default(void)
     g_default_bridge = NULL;
 }
 
+/*
+ * A new host session (MBIM OPEN), or the end of one: what was queued for the
+ * host before is not for the next one, and what the next host is told
+ * changes from is the state it reads now, with the data session counted as
+ * announced when it is up.
+ */
+void state_bridge_reset_indications(void)
+{
+    struct state_bridge *b = g_default_bridge;
+    const struct ue_engine_snapshot *snap;
+
+    if (!b)
+        return;
+    pthread_mutex_lock(&b->engine_lock);
+    snap = ue_engine_snapshot(&b->engine);
+    b->ind_head = b->ind_tail = 0;
+    if (snap) {
+        bridge_publish_baseline(b, snap);
+        b->pub.connect_active =
+            snap->sm_state == UE_SM_ACTIVE && snap->host_up_available;
+    }
+    pthread_mutex_unlock(&b->engine_lock);
+}
+
 #ifdef VLTE_TEST_HOOKS
 void state_bridge_test_reset_indications(const struct ue_engine_snapshot *basis)
 {

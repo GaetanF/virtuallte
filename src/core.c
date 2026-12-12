@@ -415,6 +415,7 @@ static void core_mbim_open_srs_baseline(void)
 static void reset_mbim_standard_indication_state(void)
 {
     mbim_indications_reset(&g_core_ctx.mbim_ind_state);
+    state_bridge_reset_indications();
     g_core_ctx.pending_lte_attach_status_ind = false;
     g_core_ctx.pending_sms_read_ind = false;
     g_core_ctx.n_pending_sms_status = 0;
@@ -2220,6 +2221,7 @@ static void prepare_mbim_response(void)
          * one (possible after a USB reset without a CLOSE). */
         core_abandon_deferred_commands("MBIM open");
         core_mbim_open_srs_baseline();
+        state_bridge_reset_indications();
         put_le32(&last_mbim_resp[0], MBIM_OPEN_DONE);
         put_le32(&last_mbim_resp[4], 16);
         put_le32(&last_mbim_resp[8], tid);

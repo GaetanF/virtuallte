@@ -6962,7 +6962,10 @@ static void test_rls_loss_keeps_registration(void)
     int setups;
 
     rig_init(&r, "208010123456789");
+    /* No session bound: no user path. */
+    assert(!ue_up_host_path_available(&r.e.ctx.up));
     (void)rig_host_session_up(&r, &s);
+    assert(ue_up_host_path_available(&r.e.ctx.up));
     gen0 = ue_engine_snapshot(&r.e)->host_session_gen;
     ims0 = ue_engine_snapshot(&r.e)->ims_session_gen;
     assert(r.e.ctx.n1_connected && !r.e.ctx.ll_failure_while_connected);
@@ -6986,6 +6989,10 @@ static void test_rls_loss_keeps_registration(void)
     assert(r.e.ctx.guti_len > 0 && r.e.ctx.nas_sec.active);
     assert(r.e.ctx.sm.state == UE_SM_ACTIVE);
     assert(ue_up_get_state(&r.e.ctx.up) == UE_UP_SUSPENDED && r.e.ctx.up.has_session);
+    /* The session is kept, its user path is not there while the link is
+     * lost. */
+    assert(!ue_up_host_path_available(&r.e.ctx.up));
+    assert(!ue_engine_snapshot(&r.e)->host_up_available);
     assert(ue_engine_snapshot(&r.e)->host_session_gen == gen0);
     assert(ue_engine_snapshot(&r.e)->ims_session_gen == ims0);
     assert(r.e.ctx.ll_failure_while_connected);
@@ -7030,8 +7037,13 @@ static void test_rls_loss_in_idle_no_ll_flag(void)
     rig_send_rrc_release(&r);
     assert(rig_pump(&r, 3000, n1_released));
     assert(ue_nas_timer_running(&r.e.ctx.mm.timers.t3512));
+    /* Released by the network into 5GMM-IDLE with the link up: a Service
+     * Request resumes the session, so its path counts as available. */
+    assert(ue_up_get_state(&r.e.ctx.up) == UE_UP_SUSPENDED);
+    assert(ue_up_host_path_available(&r.e.ctx.up));
 
     rls_lose_cell(&r);
+    assert(!ue_up_host_path_available(&r.e.ctx.up));
     assert(r.e.ctx.mm.state == UE_MM_REGISTERED_HOME);
     assert(r.e.ctx.mm.substate == UE_MM_SUB_NO_CELL_AVAILABLE);
     assert(!r.e.ctx.ll_failure_while_connected);

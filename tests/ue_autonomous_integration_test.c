@@ -1047,6 +1047,10 @@ static void gnb_lost_then_back(struct loopback *lb, uint64_t extra_silent_ms,
     est_internet = lb->internet_est;
 
     lose_the_gnb(lb, extra_silent_ms, &snap);
+    /* Read while the link is lost: the session is kept, the user path is
+     * not there, and the host is told nothing. */
+    assert(!snap.host_up_available && snap.sm_state == UE_SM_ACTIVE);
+    assert_no_connectivity_indication();
     /* The link failure leaves the registration, the 5GMM context and both
      * PDU sessions, and the generations of the sessions. */
     assert(snap.mm_state == UE_MM_REGISTERED_HOME);
@@ -2918,6 +2922,29 @@ static void test_queue_overflow_keeps_the_latest_state(void)
     s.mm_last_reject_cause_code = 14;
     queue_synth(&s, seq, &n);
     EXPECT_IND(seq, n, I_DET, I_DENY, I_ACT);
+
+    /* The incoming indication replaces ALL the pending ones of its type
+     * (not only the older of them): 7 registration flips make 14, a denial
+     * makes the 15th, the next denial arrives with the queue full. */
+    state_bridge_test_reset_indications(&base);
+    reg = true;
+    for (int i = 0; i < 7; i++) {
+        reg = !reg;
+        s = synth(reg, false, false, 0, 0);
+        state_bridge_test_queue_indications(&s);
+    }
+    assert(!reg);
+    s = synth(false, false, false, 0, 0);
+    s.mm_last_reject_class = UE_REJECT_PERMANENT;
+    s.mm_last_reject_cause_code = 7;
+    state_bridge_test_queue_indications(&s);
+    s.mm_last_reject_cause_code = 8;
+    state_bridge_test_queue_indications(&s);
+    n = read_indications(seq, 16);
+    assert(count_ind(seq, n, I_REG) + count_ind(seq, n, I_DEREG) +
+           count_ind(seq, n, I_DENY) == 1);
+    assert(count_ind(seq, n, I_DENY) == 1);
+    assert(count_ind(seq, n, I_ATT) + count_ind(seq, n, I_DET) == 7);
     printf("  queue full: the latest state of each type is kept ok\n");
     stop_synthetic(&lb);
 }

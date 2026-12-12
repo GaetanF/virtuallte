@@ -1775,6 +1775,70 @@ static void test_learned_impu_is_not_sim_data(void)
     drain_responses();
 }
 
+/* The engine's snapshot, set by hand under the lock (the engine is idle). */
+static void poke_snapshot(const struct ue_engine_snapshot *snap)
+{
+    struct state_bridge *b = g_default_bridge;
+
+    pthread_mutex_lock(&b->engine_lock);
+    b->engine.ctx.snapshot = *snap;
+    pthread_mutex_unlock(&b->engine_lock);
+}
+
+/*
+ * A host that was closed (or lost to a USB reset) missed the changes of the
+ * UE: the next host gets the state it reads at OPEN, and is told what
+ * changes after, not what changed before.
+ */
+static void test_open_forgets_what_the_old_host_missed(void)
+{
+    struct state_bridge *b = g_default_bridge;
+    struct ue_engine_snapshot saved, home = synth_reg(true, 0);
+    struct ue_engine_snapshot away = synth_reg(false, 0);
+    uint32_t w0, w1;
+
+    pthread_mutex_lock(&b->engine_lock);
+    saved = b->engine.ctx.snapshot;
+    pthread_mutex_unlock(&b->engine_lock);
+    for (int how = 0; how < 3; how++) {
+        drain_responses();
+        g_core_ctx.pending_lte_attach_status_ind = false;
+        poke_snapshot(&home);
+        assert(state_bridge_poll() == 0);
+        state_bridge_test_reset_indications(&home);
+        /* Home, then away, then home, nobody reading. */
+        poke_snapshot(&away);
+        assert(state_bridge_poll() == 0);
+        poke_snapshot(&home);
+        assert(state_bridge_poll() == 0);
+        assert(state_bridge_has_pending_indication());
+        if (how == 0)
+            host_msg(MBIM_OPEN_MSG);
+        else if (how == 1)
+            host_msg(MBIM_CLOSE_MSG);
+        else
+            core_mbim_session_lost();
+        assert(!state_bridge_has_pending_indication());
+        drain_pending_indications(-1);
+        drain_responses();
+        g_core_ctx.pending_lte_attach_status_ind = false;
+        /* A change after: one indication for the registration, one for
+         * the packet service. */
+        poke_snapshot(&away);
+        assert(state_bridge_poll() == 0);
+        drain_pending_indications(-1);
+        assert(next_ind_words(&w0, &w1) == MBIM_CID_REGISTER_STATE);
+        assert(w1 == 1);
+        assert(next_ind_words(&w0, &w1) == MBIM_CID_PACKET_SERVICE);
+        assert(mbim_resp_queue_empty());
+    }
+    poke_snapshot(&saved);
+    state_bridge_test_reset_indications(&saved);
+    drain_responses();
+    g_core_ctx.pending_lte_attach_status_ind = false;
+    printf("  OPEN, CLOSE and a lost session: the old host's changes are not replayed ok\n");
+}
+
 /* A registered UE whose host session is as given. */
 static struct ue_engine_snapshot synth_conn(bool sm_active, bool up,
                                             uint32_t gen, uint8_t cause)
@@ -1955,6 +2019,7 @@ int main(void)
     test_voice_indications();
     test_srs_indications();
     test_radio_state_indications();
+    test_open_forgets_what_the_old_host_missed();
     test_connect_indication_fields();
     test_connect_indications_need_a_host_binding();
     test_connect_activated_once_per_generation();
