@@ -349,6 +349,7 @@ struct loopback {
      * 1 and 2, with no authentication. */
     bool update_known;
     int reg_updates;         /* such Accepts sent */
+    uint16_t update_pdu_status;  /* the update Accept's PDU session status, 0: PSI 1 and 2 */
     struct reg_request_info last_rr;   /* the last Registration Request read */
     struct reg_request_info rejected_rr;   /* the one answered with Reject #9 */
     uint64_t ue_sti;         /* the UE's link identity, last heard */
@@ -644,7 +645,9 @@ static void loopback_handle(struct loopback *lb, const uint8_t *wire,
                 const struct nb_accept na = { .guti = guti,
                                               .guti_len = sizeof(guti),
                                               .has_pdu_status = true,
-                                              .pdu_status = 0x0006 };
+                                              .pdu_status = lb->update_pdu_status
+                                                  ? lb->update_pdu_status
+                                                  : 0x0006 };
                 uint8_t acc[64];
                 int an = nb_registration_accept(acc, sizeof(acc), &na);
 
@@ -1084,6 +1087,10 @@ static void gnb_lost_then_back(struct loopback *lb, uint64_t extra_silent_ms,
      * not there, and the host is told nothing. */
     assert(!snap.host_up_available && snap.sm_state == UE_SM_ACTIVE);
     assert_no_connectivity_indication();
+    /* What the host reads: the NAS session is ACTIVE, the session is not
+     * reported up while its user path is not there. */
+    assert(g_modem_state.data_state == MODEM_DATA_ACTIVE &&
+           !g_modem_state.data_up);
     /* The link failure leaves the registration, the 5GMM context and both
      * PDU sessions, and the generations of the sessions. */
     assert(snap.mm_state == UE_MM_REGISTERED_HOME);
@@ -2753,6 +2760,67 @@ static void test_session_end_origin_published(void)
            "generation ok\n");
 }
 
+/*
+ * The network's PDU session status of a registration update that no longer
+ * holds the host's session (8541-8542): the session ends locally and the
+ * end is the network's, as the host's views tell it (+CGEV NW PDN DEACT).
+ */
+static void test_pdu_status_end_is_the_networks(void)
+{
+    struct loopback lb = { .seq = 1, .sub = &default_subscriber,
+                           .auth_failure_cause = -1 };
+    struct ue_engine_snapshot snap;
+
+    lb.accept_guti = lb.update_known = lb.answer_sr = true;
+    start_registered(&lb);
+    assert(state_bridge_poll() == 0);
+    assert(g_modem_state.data_up && !g_modem_state.data_end_by_network);
+    lose_the_gnb(&lb, 0, &snap);
+    release_gen0 = snap.host_session_gen;
+    lb.update_pdu_status = 0x0004;              /* PSI 2 only */
+    lb.internet_reject_cause = 27;              /* nothing comes back */
+    lb.silent = false;
+    lb.setup = lb.setup_complete = false;
+    assert(loopback_pump(&lb, 5000, host_session_ended));
+    assert(state_bridge_poll() == 0);
+    assert(state_bridge_get_snapshot(&snap) == 0);
+    assert(snap.host_end_reason == UE_DROP_PDU_STATUS);
+    assert(!g_modem_state.data_up && g_modem_state.data_end_by_network);
+    state_bridge_shutdown_default();
+    close(lb.fd);
+    printf("  PDU session status end: published as the network's ok\n");
+}
+
+/*
+ * The network de-registers the UE (Deregistration Request #7): the sessions
+ * end with the 5GMM and the end is the network's.
+ */
+static void test_network_deregistration_end_is_the_networks(void)
+{
+    struct loopback lb = { .seq = 1, .sub = &default_subscriber,
+                           .auth_failure_cause = -1 };
+    struct ue_engine_snapshot snap;
+    uint8_t dl[8];
+    int dn;
+
+    start_registered(&lb);
+    assert(state_bridge_poll() == 0);
+    assert(g_modem_state.data_up && !g_modem_state.data_end_by_network);
+    assert(state_bridge_get_snapshot(&snap) == 0);
+    release_gen0 = snap.host_session_gen;
+    dn = nb_deregistration_request_nw(dl, sizeof(dl), false, 7);
+    assert(dn > 0);
+    send_protected(lb.fd, &lb.ue, 2, lb.seq++, dl, (size_t)dn, &lb.keys);
+    assert(loopback_pump(&lb, 3000, host_session_ended));
+    assert(state_bridge_poll() == 0);
+    assert(state_bridge_get_snapshot(&snap) == 0);
+    assert(snap.host_end_reason == UE_DROP_MM_CAUSE);
+    assert(!g_modem_state.data_up && g_modem_state.data_end_by_network);
+    state_bridge_shutdown_default();
+    close(lb.fd);
+    printf("  network de-registration end: published as the network's ok\n");
+}
+
 /* The session ends and is established again (the same one asked for): its
  * address configuration is read with the Activated; the generation of the
  * address does not move for a session that was not there. */
@@ -3974,6 +4042,8 @@ int main(void)
     test_new_address_configuration_queues_ip_config();
     test_ims_mod_command_dns_leaves_the_host_session();
     test_session_end_origin_published();
+    test_pdu_status_end_is_the_networks();
+    test_network_deregistration_end_is_the_networks();
     test_reestablished_session_is_no_ip_change();
     test_packet_service_set_and_cgatt_agree();
     test_cgatt0_keeps_the_data_wish_unlike_mbim_detach();

@@ -2715,6 +2715,34 @@ static void test_attach_ops_keep_the_data_wish_and_mbim_detach_does_not(void)
     printf("  +CGATT, ctl attach and data switch keep the data wish, the MBIM Detach set ends it ok\n");
 }
 
+/*
+ * The AT view of the host's session is what the bridge published, field for
+ * field: the user path, the network's end, the generation and the address.
+ */
+static void test_at_view_carries_the_session(void)
+{
+    struct modem_state saved = g_modem_state;
+    struct at_modem_view v;
+    static const uint8_t ip[4] = { 10, 45, 0, 7 };
+
+    g_modem_state.data_state = MODEM_DATA_ACTIVE;
+    g_modem_state.data_up = true;
+    g_modem_state.data_end_by_network = true;
+    g_modem_state.data_session_gen = 9;
+    memcpy(g_modem_state.ip.ipv4_addr, ip, 4);
+    at_port_ops()->view(NULL, &v);
+    assert(v.session_up && v.session_end_by_network && v.session_gen == 9);
+    assert(!memcmp(v.ipv4_addr, ip, 4) && v.data_state == AT_DATA_ACTIVE);
+    /* ACTIVE with no user path is not up. */
+    g_modem_state.data_up = false;
+    g_modem_state.data_end_by_network = false;
+    at_port_ops()->view(NULL, &v);
+    assert(!v.session_up && !v.session_end_by_network &&
+           v.data_state == AT_DATA_ACTIVE);
+    g_modem_state = saved;
+    printf("  AT view: session_up, session_end_by_network, generation and address come from the bridge ok\n");
+}
+
 /* The CONNECT Set is looked at on every tick for the rest of the test: the
  * answers it queued, which must be exactly `want`, then nothing more. */
 static int connect_answers_after(int ticks)
@@ -3171,6 +3199,7 @@ int main(void)
     test_late_accept_after_a_cancel_is_not_announced();
     test_refused_under_backoff_announces_the_late_session();
     test_attach_ops_keep_the_data_wish_and_mbim_detach_does_not();
+    test_at_view_carries_the_session();
     test_connect_set_waits_for_the_user_path();
     test_immediate_reply_is_the_one_announcement();
     test_told_generation_alone_decides();

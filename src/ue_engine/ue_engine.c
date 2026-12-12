@@ -1867,6 +1867,14 @@ static int engine_ims_pick_psi(const struct ue_context *ctx)
  * (§6.4.3.5 d, e, g, h); with 5GMM not registered the session ends with it.
  * The update (§5.5.1.3.2 m) is asked for by those two cases only (§6.4.3.5
  * a and d): no other 5GSM failure escalates to 5GMM.
+ *
+ * The end is the network's (a 5GMM cause) when 5GMM is not registered: the
+ * only local end of a session that is taken for that reason is the one
+ * ue_sm_tick makes when 5GMM has left REGISTERED. A UE-driven local end (the
+ * fifth T3582 expiry, a release with nothing to send) is only made while 5GMM
+ * is registered, so it never reaches this label; a release request that comes
+ * back not forwarded finds no release in progress once 5GMM's de-registration
+ * has released the sessions.
  */
 static void engine_apply_sm_end(struct ue_context *ctx,
                                 enum ue_session_kind kind, unsigned res,

@@ -423,6 +423,43 @@ static void test_cgerep_mode0_silent(void)
            "\r\nOK\r\n\r\n+CGEV: ME PDN DEACT 1\r\n\r\n+CGEV: ME PDN ACT 1\r\n");
 }
 
+/* +CGEREP mode 0 holds the last eight codes (27.007 10.1.19: the oldest can
+ * be discarded): ten changes give the last eight when <bfr> 1 sends them. */
+static void test_cgerep_mode0_keeps_the_last_eight(void)
+{
+    char want[512] = "\r\nOK\r\n";
+
+    reset_modem();
+    session_up();
+    new_session();
+    for (int i = 0; i < 5; i++) {
+        session_ends(false);
+        tick(1);
+        session_up();
+        tick(1);
+    }
+    assert(!strcmp(drain(), ""));
+    /* The last eight of DEACT, ACT x5: DEACT 3 .. ACT 5, i.e. four pairs. */
+    for (int i = 0; i < 4; i++)
+        strcat(want, "\r\n+CGEV: ME PDN DEACT 1\r\n\r\n+CGEV: ME PDN ACT 1\r\n");
+    expect("AT+CGEREP=1,1", want);
+    tick(3);
+    assert(!strcmp(drain(), ""));
+}
+
+/* A session already up when the first tick looks at the modem is not an
+ * activation: nothing changed, so nothing was held in mode 0 for <bfr> 1 to
+ * send, and nothing is reported later. */
+static void test_cgev_session_up_at_the_first_tick_is_not_reported(void)
+{
+    reset_modem();
+    session_up();
+    new_session();
+    expect("AT+CGEREP=1,1", "\r\nOK\r\n");
+    tick(5);
+    assert(!strcmp(drain(), ""));
+}
+
 /* The host deactivates the context: the UE ended the session. */
 static void test_cgev_me_on_host_deactivate(void)
 {
@@ -1557,6 +1594,8 @@ int main(void)
     test_cgerep_syntax();
     test_cgerep_mode1_reports_nw_pdn_deact();
     test_cgerep_mode0_silent();
+    test_cgerep_mode0_keeps_the_last_eight();
+    test_cgev_session_up_at_the_first_tick_is_not_reported();
     test_cgev_me_on_host_deactivate();
     test_cgev_me_act_waits_for_the_user_path();
     test_cgpaddr_current_ip();
