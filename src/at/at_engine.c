@@ -1075,8 +1075,11 @@ static enum res cmd_cgerep(struct at_engine *at, enum variant var, const struct 
 /*
  * +CGPADDR[=<cid>[,<cid>...]] (27.007 10.1.14): the address the
  * session of each context was given, dot-separated ("a1.a2.a3.a4"), or the
- * cid alone when it has none. Only the host's session that is up has one:
- * the address of a session whose user path is not available is not given.
+ * cid alone when it has none (the first form of the table, "<cid>" without
+ * a trailing comma). Only the host's session has one: the address is given
+ * while the session is up, and also during a link loss when it was reported
+ * up (the session is kept); a session whose user path never came is not
+ * given one.
  */
 static void cgpaddr_line(struct at_engine *at, const struct at_modem_view *v, int cid)
 {
