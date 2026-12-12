@@ -17704,6 +17704,94 @@ static void test_follow_on_ignores_a_blocked_request(void)
 }
 
 /*
+ * The Follow-on request indicator of the Registration Request that opens the
+ * connection (§5.5.1.2.2, §5.5.1.3.2) reads the IMS PDU session's wish as it
+ * reads the host session's: wanted and allowed (no network back-off, no
+ * back-off of the UE's own, no exhausted cycle) sets it, a session that will
+ * not be asked for does not. Without it the Accept starts T3540 (§5.3.1.3 b)
+ * and the 5GSM request waits for a release of N1. Only the IMS wish is
+ * possibly set here, the host session is not wanted.
+ */
+enum fo_case { FO_IMS_WANTED, FO_IMS_NETWORK_BACKOFF, FO_IMS_NOT_WANTED };
+
+/* The Registration Request that opens the connection, read in the encoder's
+ * options kept for the Security Mode Complete. */
+static bool initial_registration_follow_on(enum fo_case c)
+{
+    static struct engine_rig r;
+    bool fo;
+
+    rig_init(&r, "208010123456789");
+    r.e.ctx.prof[0].desired_active = false;       /* the host's session: no */
+    r.e.ctx.prof[1].desired_active = c != FO_IMS_NOT_WANTED;
+    if (c == FO_IMS_NETWORK_BACKOFF) {
+        struct ue_bo_key k;
+
+        memset(&k, 0, sizeof(k));
+        k.plmn[0] = 0x02;           /* 208 01 */
+        k.plmn[1] = 0xf8;
+        k.plmn[2] = 0x10;
+        strcpy(k.dnn, r.e.ctx.prof[1].dnn);
+        k.sst = r.e.ctx.prof[1].sst;
+        k.pdu_type = (uint8_t)ue_network_pdu_type_from_string(
+            r.e.ctx.prof[1].pdu_type);
+        ue_bo_add(&r.e.ctx.backoffs, UE_BO_PLMN_DNN, &k, 27,
+                  UINT64_MAX, true, 0);
+    }
+    r.answer_setup = true;
+    assert(ue_engine_set_radio(&r.e, true) == 0);
+    assert(rig_pump(&r, 5000, rig_setup_completed));
+    assert(r.e.ctx.initial_reg_valid);
+    fo = r.e.ctx.initial_reg_opts.follow_on;
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    return fo;
+}
+
+/* The UE's own back-off (a radio on lifts it, so it is set once registered)
+ * and the exhausted cycle: a mobility registration update is the carrier. */
+static bool update_follow_on_ims_ue_blocked(bool exhausted)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint8_t plain[256];
+    int before, n;
+    bool fo;
+
+    rig_init(&r, "208010123456789");
+    r.e.ctx.prof[0].desired_active = false;
+    assert(rig_register(&r, &s));
+    r.e.ctx.prof[1].desired_active = true;
+    if (exhausted)
+        r.e.ctx.prof[1].impl.cycle_exhausted = true;
+    else
+        r.e.ctx.prof[1].impl.until_ms = UINT64_MAX;
+    /* No Follow-on request in the first Accept: T3540 runs; the update is
+     * the network's release awaited, ended here. */
+    ue_nas_timer_stop(&r.e.ctx.mm.timers.t3540);
+    before = r.ul_nas;
+    assert(ue_engine_request_mobility_update(&r.e) == 0);
+    assert(rig_wait_ul(&r, before, 3000));
+    n = rig_unprotect_ul(&r, &s, plain, sizeof(plain));
+    assert(n > 3 && ul_is(plain, n, 0x41) && (plain[3] & 7) == 2);
+    assert(r.e.ctx.sm_ims.state == UE_SM_INACTIVE);
+    fo = (plain[3] & 8) != 0;
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    return fo;
+}
+
+static void test_follow_on_reads_the_ims_wish(void)
+{
+    assert(initial_registration_follow_on(FO_IMS_WANTED));
+    assert(!initial_registration_follow_on(FO_IMS_NETWORK_BACKOFF));
+    assert(!update_follow_on_ims_ue_blocked(false));
+    assert(!update_follow_on_ims_ue_blocked(true));
+    assert(!initial_registration_follow_on(FO_IMS_NOT_WANTED));
+    printf("  an IMS-only start sets the Follow-on request, unless blocked ok\n");
+}
+
+/*
  * The 5GMM action of cause #28 in a DL NAS TRANSPORT (§5.4.5.3.3 g 2) with
  * what else could hold the update: T3540 after an Accept and a running
  * T3346 both stop on the network's message (§5.3.1.3 b, §5.4.5.3.3) and the
@@ -24078,6 +24166,7 @@ static void run_early_tests(void)
     test_dlnas_cause28_any_returned_payload();
     test_status_does_not_answer_an_unsent_request();
     test_follow_on_ignores_a_blocked_request();
+    test_follow_on_reads_the_ims_wish();
     test_cause28_with_t3540_t3346_and_not_registered();
     test_27_without_ie_12_minutes();
     test_27_with_ie_plmn_dnn();

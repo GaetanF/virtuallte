@@ -444,6 +444,12 @@ static bool engine_signalling_pending(const struct ue_context *ctx)
     if (ctx->sm.state != UE_SM_ACTIVE &&
         engine_auto_wanted(ctx, UE_SESS_INTERNET, ctx->last_tick_ms))
         return true;
+    /* The IMS PDU session wanted and allowed the same way, none yet: the
+     * Accept would otherwise start T3540 (§5.3.1.3 b) and the request wait
+     * for a release of N1. */
+    if (ctx->sm_ims.state != UE_SM_ACTIVE &&
+        engine_auto_wanted(ctx, UE_SESS_IMS, ctx->last_tick_ms))
+        return true;
     /* The IMS PDU session wanted, its answer not in yet. */
     if (ctx->sm_ims.state == UE_SM_ESTABLISHING)
         return true;

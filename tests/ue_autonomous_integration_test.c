@@ -2913,9 +2913,8 @@ static void test_radio_cycle_host_view(void)
         (void)loopback_pump(&lb, 300, NULL);
         assert(state_bridge_get_snapshot(&snap) == 0);
         assert(snap.radio_on && snap.mm_state == UE_MM_REGISTERED_HOME);
-        /* IMS follows its own wish: back with the host's session. */
-        if (wanted)
-            assert(snap.ims_pdu_active);
+        /* IMS follows its own wish, whatever the host's data wish is. */
+        assert(snap.ims_pdu_active && lb.ims);
         n = drain_with_args(seq, args, 16);
         assert(count_ind(seq, n, MBIM_BRIDGE_IND_REGISTERED) == 1);
         assert(count_ind(seq, n, MBIM_BRIDGE_IND_PACKET_ATTACHED) == 1);
