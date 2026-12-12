@@ -1240,15 +1240,17 @@ static int apply_flow_op(struct ue_qos_model *m, const struct ue_qos_flow_op *o,
 
 /* Is there a GBR flow for this QFI used as its 5QI, with no description? */
 static bool gbr_without_description(const struct ue_qos_model *m, uint8_t qfi,
-                                    struct ue_qos_5qi_use *use)
+                                    struct ue_qos_5qi_use *u)
 {
-    struct ue_qos_5qi_use u = ue_qos_qfi_as_5qi(qfi);
+    *u = ue_qos_qfi_as_5qi(qfi);
+    return u->cls == UE_QOS_5QI_GBR && find_flow(m, qfi) < 0;
+}
 
-    if (u.cls != UE_QOS_5QI_GBR || find_flow(m, qfi) >= 0)
-        return false;
+/* The use of the first diagnosed item is the one reported. */
+static void use_note(struct ue_qos_5qi_use *use, const struct ue_qos_5qi_use *u)
+{
     if (use->origin == UE_QOS_5QI_ORIGIN_NONE)
-        *use = u;
-    return true;
+        *use = *u;
 }
 
 static bool in_list(const uint8_t *l, unsigned n, uint8_t v)
@@ -1280,24 +1282,31 @@ static int end_checks_judge(struct ue_qos_model *m,
 
     /* b) 7 A): a rule of the message whose flow has no description */
     for (size_t i = 0; i < nr; i++) {
+        struct ue_qos_5qi_use u;
         int idx;
 
         if (rops[i].op == QR_DELETE)
             continue;
         idx = find_rule(m, rops[i].qri);
-        if (idx >= 0 && gbr_without_description(m, m->rules[idx].qfi, use) &&
-            !in_list(f7, n7, m->rules[idx].qri))
+        if (idx >= 0 && gbr_without_description(m, m->rules[idx].qfi, &u) &&
+            !in_list(f7, n7, m->rules[idx].qri)) {
+            use_note(use, &u);
             f7[n7++] = m->rules[idx].qri;
+        }
     }
     /* b) 7 B): the description of a flow a rule still uses is deleted */
     for (size_t i = 0; i < nf; i++) {
+        struct ue_qos_5qi_use u;
+
         if (fops[i].op != QF_DELETE ||
-            !gbr_without_description(m, fops[i].qfi, use))
+            !gbr_without_description(m, fops[i].qfi, &u))
             continue;
         for (unsigned j = 0; j < m->n_rules; j++)
             if (m->rules[j].qfi == fops[i].qfi &&
-                !in_list(f7, n7, m->rules[j].qri))
+                !in_list(f7, n7, m->rules[j].qri)) {
+                use_note(use, &u);
                 f7[n7++] = m->rules[j].qri;
+            }
     }
     /* b) 8: a GBR flow that lacks one of the four mandatory parameters; the
      * 5QI is the flow's own, or, when it carries none, its QFI used as one */
@@ -1322,8 +1331,7 @@ static int end_checks_judge(struct ue_qos_model *m,
         if (u.cls == UE_QOS_5QI_GBR &&
             (f->present & FP_GBR_MANDATORY) != FP_GBR_MANDATORY &&
             !in_list(f8, n8, f->qfi)) {
-            if (use->origin == UE_QOS_5QI_ORIGIN_NONE)
-                *use = u;
+            use_note(use, &u);
             f8[n8++] = f->qfi;
         }
     }

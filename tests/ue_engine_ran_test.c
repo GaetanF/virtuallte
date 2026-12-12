@@ -19618,6 +19618,80 @@ static void test_mod_command_add_rule_complete_and_applied(void)
 }
 
 /*
+ * A Modification Command whose flow description of a GBR 5QI lacks a
+ * mandatory parameter (§6.3.2.4 b) 8, 24501.txt:12134), on the standard 5QI
+ * table: with no other valid rule or description the command is rejected
+ * with #84 and the model is what it was; with another valid description the
+ * command is completed, and the UE asks for the faulty one to be deleted
+ * with #84. 5QI 1 is a GBR one, 5QI 82 a Delay-critical GBR one (TS 23.501
+ * table 5.7.4-1); QFI 5 carries the faulty description (no MFBR uplink).
+ */
+static void mod_command_gbr_lacking_mfbr(uint8_t five_qi, bool other_valid)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint8_t flows[64], del5[] = { 0x05, 0x40, 0x00 };
+    struct ul_msg m[2];
+    struct ue_qos_model before_m;
+    size_t fl = 0;
+    uint8_t psi;
+    int before;
+    const uint8_t bad5[] = {
+        0x05, 0x20, 0x44,                      /* QFI 5, create, E=1, 4 parameters */
+        0x01, 0x01, five_qi,                   /* 5QI */
+        0x02, 0x03, 0x06, 0x03, 0xe8,          /* GFBR uplink */
+        0x03, 0x03, 0x06, 0x03, 0xe8,          /* GFBR downlink */
+        0x05, 0x03, 0x06, 0x03, 0xe8,          /* MFBR downlink; no MFBR uplink */
+    };
+    const uint8_t good6[] = { 0x06, 0x20, 0x41, 0x01, 0x01, 0x09 };
+
+    rig_init(&r, "208010123456789");
+    psi = rig_host_session_up(&r, &s);       /* the rig's Accept, on a neutral table */
+    ue_qos_test_set_5qi_table(NULL);         /* the Command, on the standard one */
+    before_m = r.e.ctx.qos[0];
+    memcpy(flows, bad5, sizeof(bad5));
+    fl = sizeof(bad5);
+    if (other_valid) {
+        memcpy(flows + fl, good6, sizeof(good6));
+        fl += sizeof(good6);
+    }
+    before = r.ul_nas;
+    send_mod_command(&r, &s, psi, 0, NULL, 0, flows, fl, false);
+    if (!other_valid) {
+        struct mod_ul u = next_sm_ul(&r, &s, before);
+
+        assert(u.type == SM_MT_MOD_REJECT && u.psi == psi && u.o10 == 84);
+        assert(memcmp(&before_m, &r.e.ctx.qos[0], sizeof(before_m)) == 0);
+        (void)rig_settle(&r);
+        assert(r.ul_nas == before + 1);
+    } else {
+        assert(ul_wait_read(&r, &s, before, 2, m) == 2);
+        assert(m[0].type == SM_MT_MOD_COMPLETE && m[0].psi == psi);
+        assert_mod_request(&m[1], psi, 84, NULL, 0, del5, sizeof(del5));
+        assert(r.e.ctx.qos[0].n_flows == 1 && r.e.ctx.qos[0].flows[0].qfi == 6);
+    }
+    rig_5qi_classes_neutral();
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+}
+
+static void test_mod_command_gbr_without_mfbr_on_the_standard_table(void)
+{
+    mod_command_gbr_lacking_mfbr(1, false);
+    printf("  Command, GBR 5QI 1 lacking MFBR, nothing else valid: rejected "
+           "#84 ok\n");
+    mod_command_gbr_lacking_mfbr(1, true);
+    printf("  Command, GBR 5QI 1 lacking MFBR, another valid description: "
+           "completed, deleted with #84 ok\n");
+    mod_command_gbr_lacking_mfbr(82, false);
+    printf("  Command, delay-critical 5QI 82 lacking MFBR, nothing else "
+           "valid: rejected #84 ok\n");
+    mod_command_gbr_lacking_mfbr(82, true);
+    printf("  Command, delay-critical 5QI 82 lacking MFBR, another valid "
+           "description: completed, deleted with #84 ok\n");
+}
+
+/*
  * §6.3.2.4 a) 8: a modification of a QoS rule the model does not hold is a
  * semantic error in the QoS operation: the command is rejected with #83, the
  * copy is dropped and every other IE is discarded (NOTE 4). The model and
@@ -23951,6 +24025,7 @@ static void run_qos_tests(void)
 {
     test_mod_command_add_rule_complete_and_applied();
     test_mod_command_reject_keeps_model();
+    test_mod_command_gbr_without_mfbr_on_the_standard_table();
     test_mod_command_retransmitted_same_pti();
     test_mod_command_release_without_complete();
     test_mod_command_complete_then_release();

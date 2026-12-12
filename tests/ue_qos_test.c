@@ -3490,6 +3490,33 @@ static void test_5qi_origin_of_a_diagnosis(void)
     assert(res.gbr_use.origin == UE_QOS_5QI_ORIGIN_NONE);
 }
 
+/* A GBR QFI whose description is deleted, with no rule using it, is no
+ * diagnosis: nothing is recorded, and a diagnosis of the same message keeps
+ * its own 5QI and origin. */
+static void test_5qi_origin_of_an_unused_deleted_description(void)
+{
+    ue_qos_test_set_5qi_table(NULL);
+    base_model();
+    fop_create(&fq[0], 3, 9);                /* QFI 3 is a GBR 5QI as a QFI */
+    apply(NULL, 0, fq, 1);
+    expect(UE_QOS_OK, 0, 0);
+    cur_m = work_m;
+
+    memset(&fq[0], 0, sizeof(fq[0]));
+    fq[0].op = QF_DELETE;
+    fq[0].qfi = fq[0].params.qfi = 3;
+    apply(NULL, 0, fq, 1);
+    expect(UE_QOS_OK, 0, 0);
+    assert(res.gbr_use.origin == UE_QOS_5QI_ORIGIN_NONE);
+
+    fop_create(&fq[1], 9, 1);                /* explicit GBR 5QI, no rates */
+    fop_rates(&fq[1], UE_QOS_FP_GFBR_UL);
+    fop_create(&fq[2], 62, 9);
+    apply(NULL, 0, fq, 3);
+    expect(UE_QOS_MODIFY_REQ, 84, UE_QOS_ERR_B(8));
+    assert(res.gbr_use.origin == UE_QOS_5QI_EXPLICIT && res.gbr_use.value == 1);
+}
+
 /* The uplink classifier (§6.2.5.1.3) decides on packet filters and
  * precedence: two models that differ in the 5QI of their flow descriptions,
  * and in whether those carry one, classify every packet alike. */
@@ -3604,6 +3631,7 @@ int main(int argc, char **argv)
     RUN(test_unlisted_5qi_is_not_diagnosed);
     RUN(test_5qi_origin_of_a_stored_flow);
     RUN(test_5qi_origin_of_a_diagnosis);
+    RUN(test_5qi_origin_of_an_unused_deleted_description);
     RUN(test_ul_classifier_reads_no_5qi);
     RUN(test_63224_c);
     RUN(test_63224_d1_in_message);
