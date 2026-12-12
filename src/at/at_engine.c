@@ -344,6 +344,15 @@ static int cme_of_cause(const struct cme_row *t, size_t n, unsigned cause)
 #define CME_OF_5GSM(c) cme_of_cause(cme_5gsm, sizeof(cme_5gsm) / sizeof(cme_5gsm[0]), (c))
 #define CME_OF_5GMM(c) cme_of_cause(cme_5gmm, sizeof(cme_5gmm) / sizeof(cme_5gmm[0]), (c))
 
+/* The error of a denial that stands. An Authentication Reject carries no 5GMM
+ * cause (the view gives 0): the UE treats the USIM as invalid for 5GS
+ * services (24501 5.4.1.3.5), as it does for #3, whose error is 103 Illegal
+ * UE (27007.txt:8568). */
+static int cme_of_denial(unsigned cause)
+{
+    return cause ? CME_OF_5GMM(cause) : CME_OF_5GMM(3);
+}
+
 static const char *cme_text(int e)
 {
     switch (e) {
@@ -2017,10 +2026,10 @@ static void complete_deferred(struct at_engine *at)
             /* The radio went off while the command waited: nothing can be
              * established; the wish is the host's to withdraw. */
             r = cme(at, 30);
-        } else if (!v.attached && v.reg == AT_REG_DENIED && v.reject_cause) {
+        } else if (!v.attached && v.reg == AT_REG_DENIED) {
             /* The attach the command made first failed: the failure-to-
              * attach error (27007.txt:9247, table 9.2.2.1.3), at once. */
-            r = cme(at, CME_OF_5GMM(v.reject_cause));
+            r = cme(at, cme_of_denial(v.reject_cause));
         } else if (at->cgact_wish_seen && !v.data_desired) {
             /* Another host took the wish away: last writer wins. */
             r = cme(at, 148);
@@ -2049,8 +2058,8 @@ static void complete_deferred(struct at_engine *at)
             r = cme(at, 148);       /* another host withdrew it: last writer wins */
         else if (!v.radio_on)
             r = cme(at, 30);
-        else if (v.reg == AT_REG_DENIED && v.reject_cause)
-            r = cme(at, CME_OF_5GMM(v.reject_cause));
+        else if (v.reg == AT_REG_DENIED)
+            r = cme(at, cme_of_denial(v.reject_cause));
         else if (at->now >= at->deadline)
             r = cme(at, 31);        /* ends the command; the wish stays */
         break;

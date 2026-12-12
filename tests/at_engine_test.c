@@ -1357,6 +1357,39 @@ static void test_cgatt1_attaches_and_waits_for_the_registration(void)
     assert(!strcmp(drain(), "\r\nOK\r\n"));
 }
 
+/*
+ * An Authentication Reject carries no 5GMM cause (the view gives 0): the
+ * denial stands all the same, and +CGATT=1 / +CGACT=1 answer at once, as
+ * with any other denial, with the error of the cause the UE handles it as
+ * (24501 5.4.1.3.5: the USIM is invalid for 5GS services, as for #3; 27007
+ * table 9.2.2.1.3: 103 Illegal UE (#3)). They do not wait for the deadline.
+ */
+static void test_attach_under_an_authentication_reject_answers_at_once(void)
+{
+    reset_modem();
+    new_session();
+    expect("AT+CMEE=1", "\r\nOK\r\n");
+    m.v.attached = m.v.attach_wanted = false;
+    m.v.reg = AT_REG_DENIED;
+    m.v.reject_cause = 0;
+    expect("AT+CGATT=1", "");
+    tick(1);
+    assert(!strcmp(drain(), "\r\n+CME ERROR: 103\r\n"));
+    assert(at_engine_tick(at, clock_ms) == UINT64_MAX);
+
+    reset_modem();
+    new_session();
+    expect("AT+CMEE=1", "\r\nOK\r\n");
+    m.v.attached = m.v.attach_wanted = false;
+    m.v.reg = AT_REG_DENIED;
+    m.v.reject_cause = 0;
+    expect("AT+CGACT=1,1", "");
+    tick(1);
+    assert(!strcmp(drain(), "\r\n+CME ERROR: 103\r\n"));
+    assert(at_engine_tick(at, clock_ms) == UINT64_MAX);
+    m.v.reg = AT_REG_HOME;
+}
+
 static void test_cgatt_refusals_and_deadline_write_nothing(void)
 {
     reset_modem();
@@ -1888,6 +1921,7 @@ int main(void)
     test_cgact_ends_when_the_wish_is_taken_over();
     test_cgact1_attach_failure_answers_the_cause();
     test_cgatt1_under_a_standing_denial();
+    test_attach_under_an_authentication_reject_answers_at_once();
     test_cgatt_ends_when_another_host_changes_the_wish();
     test_cgatt_cme_of_every_5gmm_cause();
     test_sms();
