@@ -706,6 +706,7 @@ static void engine_renew_link_identity(struct ue_context *ctx)
     uint32_t base = 0;
 
     ctx->rrc_gen++;
+    ctx->sti_renewals++;
     if (ue_ran_transport_renew_sti(&ctx->ran, &base) != 0)
         LOG_WRN(RRC, "link identity not renewed: the request waits for an "
                 "acknowledgement of the current one");
@@ -7226,6 +7227,51 @@ const struct ue_engine_snapshot *ue_engine_snapshot(const struct ue_engine *engi
     if (!engine)
         return NULL;
     return &engine->ctx.snapshot;
+}
+
+static uint64_t diag_left(uint64_t until, uint64_t now)
+{
+    return until > now ? until - now : 0;
+}
+
+void ue_engine_diag(const struct ue_engine *engine, uint64_t now,
+                    struct ue_engine_diag *out)
+{
+    const struct ue_context *ctx;
+
+    memset(out, 0, sizeof(*out));
+    if (!engine)
+        return;
+    ctx = &engine->ctx;
+    out->sti_renewals = ctx->sti_renewals;
+    out->link = (uint8_t)atomic_load(&ctx->ran.state);
+    if (ue_nas_timer_running(&ctx->mm.timers.t3346))
+        out->t3346_left_ms = diag_left(ctx->mm.timers.t3346.expires_ms, now);
+    _Static_assert(UE_DIAG_BO_MAX >= UE_BO_ENTRIES, "diag holds every entry");
+    for (int i = 0; i < UE_BO_ENTRIES; i++) {
+        const struct ue_bo_entry *e = &ctx->backoffs.e[i];
+
+        if (!e->used)
+            continue;
+        out->bo[out->n_backoff].scope = (uint8_t)e->scope;
+        out->bo[out->n_backoff].network = e->network;
+        out->bo[out->n_backoff].forever = e->until_ms == UE_BO_FOREVER;
+        out->bo[out->n_backoff].cause = e->cause;
+        out->bo[out->n_backoff].left_ms =
+            e->until_ms == UE_BO_FOREVER ? 0 : diag_left(e->until_ms, now);
+        snprintf(out->bo[out->n_backoff].dnn, sizeof(out->bo[0].dnn), "%s",
+                 e->key.dnn);
+        out->n_backoff++;
+    }
+    for (int i = 0; i < 2; i++) {
+        const struct ue_bo_impl *s = &ctx->prof[i].impl;
+
+        out->own[i].step = s->step;
+        out->own[i].exhausted = s->cycle_exhausted;
+        out->own[i].hold_left_ms = diag_left(s->until_ms, now);
+        out->own[i].rearm_set = s->rearm_at_ms != 0;
+        out->own[i].rearm_left_ms = diag_left(s->rearm_at_ms, now);
+    }
 }
 
 uint32_t ue_engine_take_changed(struct ue_engine *engine)

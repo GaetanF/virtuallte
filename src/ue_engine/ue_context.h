@@ -214,6 +214,8 @@ struct ue_context {
      * never a time. */
     bool sti_ack_wait;
     uint32_t sti_ack_base;
+    /* How many times the link identity was renewed (status only). */
+    uint32_t sti_renewals;
     /* The transport state the current tick read once (engine_real_tick):
      * every decision of the tick reads this, never the live state, so one
      * tick sees one link. Outside a tick it is the last sample. */

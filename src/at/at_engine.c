@@ -2389,6 +2389,11 @@ uint64_t at_engine_tick(struct at_engine *at, uint64_t now_ms)
     return next;
 }
 
+bool at_engine_command_pending(const struct at_engine *at)
+{
+    return at && at->mode == M_DEFERRED;
+}
+
 void at_engine_reset(struct at_engine *at)
 {
     if (at->sms_ref_live)

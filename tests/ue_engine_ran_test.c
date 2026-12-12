@@ -2193,6 +2193,12 @@ static void test_local_release_renews_sti(void)
     assert(r.setup_completes == 2);
     assert(r.fb_ctx_sti == r.ue_sti_seen);
     assert(!r.e.ctx.sti_ack_wait);
+    {
+        struct ue_engine_diag d;
+
+        ue_engine_diag(&r.e, rig_now(&r), &d);
+        assert(d.sti_renewals >= 1);
+    }
 
     (void)ue_engine_set_radio(&r.e, false);
     rig_deinit(&r);
@@ -3301,6 +3307,30 @@ static void test_radio_on_again_keeps_forbidden_state(void)
     rig_deinit(&r);
     printf("  radio on again, forbidden PLMN: 5U3, cause #11 and limited "
            "service kept ok\n");
+}
+
+/*
+ * A radio cycle after a reject #11: the forbidden PLMN entry goes with the
+ * switch-off (24501.txt 5.3.13), and the refusal that rested on it with it. A
+ * host that reads Deregistered afterwards is reading the state before the
+ * registration the radio-on starts; the network's next reject #11 forbids the
+ * PLMN again.
+ */
+static void test_radio_cycle_lifts_the_forbidden_plmn_refusal(void)
+{
+    static const uint8_t plmn[3] = {0x02, 0xF8, 0x10};
+    static struct engine_rig r;
+
+    forbidden_after_cause11(&r);
+    assert(r.e.ctx.mm.plmn_forbidden);
+    assert(ue_engine_set_radio(&r.e, false) == 0);
+    assert(!ue_forbidden_plmn(&r.e.ctx.forbidden, plmn));
+    assert(!r.e.ctx.mm.plmn_forbidden);
+    assert(ue_engine_set_radio(&r.e, true) == 0);
+    assert(!r.e.ctx.mm.plmn_forbidden);
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  a radio cycle after #11 erases the forbidden PLMN and its refusal ok\n");
 }
 
 /* Radio off twice: the second request changes nothing. */
@@ -23201,6 +23231,60 @@ static void test_registration_accept_keeps_the_exhausted_cycle(void)
 }
 
 /*
+ * What the status reads beyond the snapshot: the back-off entries with the
+ * time left (a network timer, a deactivated one, a block that is no timer),
+ * the UE's own back-off per context with its re-arm time, and the link.
+ */
+static void test_diag_reads_backoffs_and_recovery(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    struct ue_engine_diag d;
+    struct ue_bo_key k;
+    uint64_t now, at;
+
+    rig_init(&r, "208010123456789");
+    assert(rig_register(&r, &s));
+    assert(ims_cycle_run(&r, &s) == 9);
+    (void)rig_settle(&r);
+    assert(r.e.ctx.prof[1].impl.cycle_exhausted);
+
+    now = rig_now(&r);
+    ue_engine_diag(&r.e, now, &d);
+    assert(d.n_backoff == 0 && d.t3346_left_ms == 0);
+    assert(d.own[1].exhausted && !d.own[0].exhausted);
+    assert(!d.own[1].rearm_set && d.own[1].rearm_left_ms == 0);
+    assert(d.link == UE_RAN_TRANSPORT_CONNECTED);
+
+    /* The exhausted cycle is the UE's own: no entry of the table. */
+    at = now + 120000;
+    assert(ue_engine_set_ims_rearm_at(&r.e, at) == 0);
+    ue_engine_diag(&r.e, now, &d);
+    assert(d.own[1].rearm_set && d.own[1].rearm_left_ms == 120000);
+    ue_engine_diag(&r.e, at + 5, &d);
+    assert(d.own[1].rearm_set && d.own[1].rearm_left_ms == 0);
+
+    memset(&k, 0, sizeof(k));
+    strcpy(k.dnn, "ims");
+    ue_bo_apply_nw_timer(&r.e.ctx.backoffs, UE_BO_DNN, &k, 26, 60000, now);
+    ue_bo_add(&r.e.ctx.backoffs, UE_BO_PDU_TYPE, &k, 28, UE_BO_FOREVER, true, 0);
+    ue_engine_diag(&r.e, now + 10000, &d);
+    assert(d.n_backoff == 2);
+    assert(d.bo[0].scope == UE_BO_DNN && d.bo[0].network && !d.bo[0].forever);
+    assert(d.bo[0].cause == 26 && d.bo[0].left_ms == 50000);
+    assert(!strcmp(d.bo[0].dnn, "ims"));
+    assert(d.bo[1].scope == UE_BO_PDU_TYPE && d.bo[1].forever &&
+           d.bo[1].left_ms == 0);
+    /* A timer past its end reads no time left. */
+    ue_engine_diag(&r.e, now + 70000, &d);
+    assert(d.bo[0].left_ms == 0);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  the diagnostics read the back-offs, the UE's own cycle, the re-arm time and the link ok\n");
+}
+
+/*
  * The re-arm deadline is a deadline of the engine, not a poll: with none set
  * the engine asks for no wake-up for it; set, the engine wakes at it and not
  * before, and the try follows. One that finds IMS not wanted does nothing.
@@ -23955,6 +24039,7 @@ static void run_early_tests(void)
     test_forbidden_plmn_radio_on_again_idle();
     test_radio_on_again_while_registered_changes_nothing();
     test_radio_on_again_keeps_forbidden_state();
+    test_radio_cycle_lifts_the_forbidden_plmn_refusal();
     test_radio_off_twice_second_is_a_no_op();
     test_forbidden_plmn_ran_loss_then_cell();
     test_plain_reject76_discarded();
@@ -24951,6 +25036,7 @@ static void run_desired_tests(void)
     test_ims_rearm_ignored_when_not_wanted_or_not_exhausted();
     test_registration_accept_keeps_the_exhausted_cycle();
     test_ims_rearm_deadline_wakes_once_at_it();
+    test_diag_reads_backoffs_and_recovery();
     test_ims_ignores_host_auto_reconnect();
     test_recycle_ignored_during_procedure();
     test_recycle_releases_then_establishes();

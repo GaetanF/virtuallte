@@ -20,6 +20,9 @@
 #include "../src/common/log.h"
 #include "../src/common/sms_address.h"
 #include "../src/ims_service/ims_call.h"
+#include "../src/ue_engine/ue_engine.h"
+#include "../src/ue_engine/ue_ran_transport.h"
+#include "../src/ue_engine/ue_sm_backoff.h"
 #include "../src/ue_engine/ue_types.h"
 
 /* ---- fake ctl_port ------------------------------------------------------ */
@@ -148,7 +151,9 @@ static struct {
     uint32_t calls_gen;
     uint32_t state_gen;
     bool ims_enabled, ims_registered, voice_enabled, sms_enabled;
-    bool host_busy, host_bound;
+    bool host_busy, host_bound, attach_busy, at_busy;
+    struct ue_engine_diag diag;
+    bool diag_ok;
     uint32_t sms_used, sms_total;
 
     /* actions */
@@ -206,6 +211,16 @@ static bool f_voice_enabled(void *u) { (void)u; return m.voice_enabled; }
 static bool f_sms_enabled(void *u) { (void)u; return m.sms_enabled; }
 static bool f_host_busy(void *u) { (void)u; return m.host_busy; }
 static bool f_host_bound(void *u) { (void)u; return m.host_bound; }
+static bool f_attach_busy(void *u) { (void)u; return m.attach_busy; }
+static bool f_at_busy(void *u) { (void)u; return m.at_busy; }
+static int f_diag(void *u, struct ue_engine_diag *out)
+{
+    (void)u;
+    if (!m.diag_ok)
+        return -ENODEV;
+    *out = m.diag;
+    return 0;
+}
 static uint32_t f_state_gen(void *u) { (void)u; return m.state_gen; }
 
 static int f_set_radio(void *u, bool on) { (void)u; m.radio_calls++; m.radio_on_arg = on; return m.rc; }
@@ -359,6 +374,9 @@ static const struct at_ops ops = {
     .sms_enabled = f_sms_enabled,
     .host_data_busy = f_host_busy,
     .host_data_bound = f_host_bound,
+    .host_attach_busy = f_attach_busy,
+    .host_at_busy = f_at_busy,
+    .diag = f_diag,
     .state_generation = f_state_gen,
     .wake_stats = f_wake_stats,
 };
@@ -385,6 +403,8 @@ static void known_modem(void)
     SET(m.v.sca, "+33600000000");
 
     m.snap_ok = true;
+    m.diag_ok = true;
+    m.diag.link = UE_RAN_TRANSPORT_CONNECTED;
     m.snap.radio_on = true;
     m.snap.sim_ready = true;
     m.snap.mm_state = UE_MM_REGISTERED_HOME;
@@ -495,7 +515,19 @@ static const char *nth_event(int client, int nth)
     "\"voice\":{\"enabled\":true,\"calls\":[{\"id\":1,\"state\":\"active\","  \
     "\"direction\":\"mo\",\"number\":\"+33611223344\"}]},"                    \
     "\"sms\":{\"enabled\":true,\"sca\":\"+33600000000\",\"used\":1,"          \
-    "\"capacity\":32}"
+    "\"capacity\":32},"                                                       \
+    "\"mm\":{\"registered\":true,\"last_cause\":\"registration_accepted\"," \
+    "\"gen\":0},"                                                           \
+    "\"link\":{\"radio_on\":true,\"cell\":\"connected\",\"available\":true," \
+    "\"sti_renewals\":0},"                                                  \
+    "\"host\":{\"nas_session\":true,\"user_path\":false,\"desired\":false," \
+    "\"attach_wanted\":false,\"dereg_pending\":false,\"session_gen\":0," \
+    "\"ip_gen\":0,\"own_backoff\":{\"step\":0,\"exhausted\":false}," \
+    "\"transaction\":{\"mbim_connect\":false,\"mbim_packet_service\":false," \
+    "\"at_command\":false}},"                                               \
+    "\"ims_session\":{\"desired\":false,\"session_gen\":0,\"pcscf_gen\":0," \
+    "\"recovery_exhausted\":false,\"network_backoff\":false},"              \
+    "\"backoff\":[]"
 
 /* ---- tests -------------------------------------------------------------- */
 
@@ -615,6 +647,198 @@ static void test_status_denied_cause(void)
     EXPECT_HAS(r, "\"registration\":{\"state\":\"denied\",");
     EXPECT_LACKS(r, "\"reject_cause\":7");
     EXPECT_LACKS(r, "\"registration\":{\"state\":\"denied\",\"mm_state\":\"deregistered\",\"guti\":\"GUTI0001\",\"reject_cause\"");
+}
+
+/* 5GMM-REGISTERED.NO-CELL-AVAILABLE with the update status 5U1, and the
+ * set the substate belongs to follows the 5GMM state. */
+static void test_status_shows_substate_and_update_status(void)
+{
+    const char *r;
+
+    reset();
+    m.snap.mm_state = UE_MM_REGISTERED_HOME;
+    m.snap.mm_substate = UE_MM_SUB_NO_CELL_AVAILABLE;
+    m.snap.mm_update_status = UE_5U1_UPDATED;
+    m.snap.mm_gen = 12;
+    r = exec(0, "1", "status");
+    EXPECT_HAS(r, "\"mm\":{\"registered\":true,\"substate\":"
+                  "\"REGISTERED.NO-CELL-AVAILABLE\",\"update_status\":\"5U1\","
+                  "\"last_cause\":\"registration_accepted\",\"gen\":12}");
+    m.snap.mm_state = UE_MM_DEREGISTERED;
+    m.snap.mm_substate = UE_MM_SUB_ATTEMPTING_REGISTRATION;
+    m.snap.mm_update_status = UE_5U2_NOT_UPDATED;
+    r = exec(0, "2", "status");
+    EXPECT_HAS(r, "\"registered\":false,\"substate\":"
+                  "\"DEREGISTERED.ATTEMPTING-REGISTRATION\",\"update_status\":\"5U2\"");
+    m.snap.mm_update_status = UE_5U3_ROAMING_NOT_ALLOWED;
+    EXPECT_HAS(exec(0, "3", "status"), "\"update_status\":\"5U3\"");
+    m.snap.mm_substate = UE_MM_SUB_NONE;
+    m.snap.mm_update_status = 0;
+    r = exec(0, "4", "status");
+    EXPECT_LACKS(r, "\"substate\"");
+    EXPECT_LACKS(r, "\"update_status\"");
+    m.diag.t3346_left_ms = 90000;
+    EXPECT_HAS(exec(0, "5", "status"), "\"gen\":12,\"t3346_ms\":90000}");
+}
+
+/* The back-offs with the time left, each scope apart, and the UE's own
+ * state apart from the network's. */
+static void test_status_shows_backoff_remaining(void)
+{
+    const char *r;
+
+    reset();
+    m.diag.n_backoff = 3;
+    m.diag.bo[0].scope = UE_BO_DNN;
+    m.diag.bo[0].network = true;
+    m.diag.bo[0].cause = 26;
+    m.diag.bo[0].left_ms = 59000;
+    strcpy(m.diag.bo[0].dnn, "internet");
+    m.diag.bo[1].scope = UE_BO_SNSSAI;
+    m.diag.bo[1].network = true;
+    m.diag.bo[1].cause = 69;
+    m.diag.bo[1].left_ms = 1;
+    m.diag.bo[2].scope = UE_BO_PDU_TYPE_ALLOWED;
+    m.diag.bo[2].network = true;
+    m.diag.bo[2].cause = 50;
+    m.diag.bo[2].forever = true;
+    strcpy(m.diag.bo[2].dnn, "ims");
+    r = exec(0, "1", "status");
+    EXPECT_HAS(r, "\"backoff\":[{\"scope\":\"dnn\",\"origin\":\"network\",\"cause\":26,"
+                  "\"dnn\":\"internet\",\"remaining_ms\":59000},"
+                  "{\"scope\":\"snssai\",\"origin\":\"network\",\"cause\":69,"
+                  "\"remaining_ms\":1},"
+                  "{\"scope\":\"pdu_type_allowed\",\"origin\":\"network\",\"cause\":50,"
+                  "\"dnn\":\"ims\",\"forever\":true}]");
+    /* The UE's own back-off of each context, never among the network's. */
+    m.diag.own[0].step = 3;
+    m.diag.own[0].hold_left_ms = 8000;
+    r = exec(0, "2", "status");
+    EXPECT_HAS(r, "\"own_backoff\":{\"step\":3,\"exhausted\":false,\"retry_in_ms\":8000}");
+    EXPECT_LACKS(r, "\"origin\":\"ue\"");
+    /* Without the engine's diagnostics the sections that need them are
+     * left out, the rest stays. */
+    m.diag_ok = false;
+    r = exec(0, "3", "status");
+    EXPECT_LACKS(r, "\"backoff\"");
+    EXPECT_LACKS(r, "\"sti_renewals\"");
+    EXPECT_LACKS(r, "\"own_backoff\"");
+    EXPECT_HAS(r, "\"mm\":{");
+    EXPECT_HAS(r, "\"host\":{\"nas_session\":true");
+}
+
+/* The six facts a host reads as one state are separate fields: registered,
+ * radio available, NAS session, user path, wanted, transaction. */
+static void test_status_keeps_the_owner_distinctions_apart(void)
+{
+    const char *r;
+
+    reset();
+    m.snap.mm_state = UE_MM_REGISTERED_HOME;
+    m.snap.radio_on = true;
+    m.diag.link = UE_RAN_TRANSPORT_LOST;
+    m.snap.sm_state = UE_SM_ACTIVE;
+    m.snap.host_up_available = false;
+    m.snap.host_desired = true;
+    m.snap.host_attach_wanted = true;
+    m.snap.host_session_gen = 4;
+    m.snap.host_ip_gen = 2;
+    m.snap.host_end_cause = 36;
+    m.diag.sti_renewals = 5;
+    m.attach_busy = true;
+    r = exec(0, "1", "status");
+    /* 1 registered, 2 no cell: radio on is not radio available, 3 the NAS
+     * session is established, 4 with no user path, 5 wanted, 6 a
+     * PACKET_SERVICE set waits. */
+    EXPECT_HAS(r, "\"mm\":{\"registered\":true");
+    EXPECT_HAS(r, "\"link\":{\"radio_on\":true,\"cell\":\"lost\",\"available\":false,"
+                  "\"sti_renewals\":5}");
+    EXPECT_HAS(r, "\"host\":{\"nas_session\":true,\"user_path\":false,\"desired\":true,"
+                  "\"attach_wanted\":true,\"dereg_pending\":false,\"session_gen\":4,"
+                  "\"ip_gen\":2,\"end_cause\":36,");
+    EXPECT_HAS(r, "\"transaction\":{\"mbim_connect\":false,\"mbim_packet_service\":true,"
+                  "\"at_command\":false}");
+    m.attach_busy = false;
+    m.host_busy = true;
+    EXPECT_HAS(exec(0, "2", "status"), "\"transaction\":{\"mbim_connect\":true,"
+                                       "\"mbim_packet_service\":false,\"at_command\":false}");
+    m.host_busy = false;
+    m.at_busy = true;
+    EXPECT_HAS(exec(0, "3", "status"), "\"at_command\":true}");
+    /* Registered, radio off, link idle, session released, wish kept. */
+    m.at_busy = false;
+    m.snap.radio_on = false;
+    m.snap.mm_state = UE_MM_DEREGISTERED;
+    m.snap.sm_state = UE_SM_INACTIVE;
+    m.diag.link = UE_RAN_TRANSPORT_IDLE;
+    r = exec(0, "4", "status");
+    EXPECT_HAS(r, "\"mm\":{\"registered\":false");
+    EXPECT_HAS(r, "\"link\":{\"radio_on\":false,\"cell\":\"idle\",\"available\":false");
+    EXPECT_HAS(r, "\"nas_session\":false,\"user_path\":false,\"desired\":true");
+    /* A cell and the radio on: available. */
+    m.snap.radio_on = true;
+    m.diag.link = UE_RAN_TRANSPORT_CONNECTED;
+    EXPECT_HAS(exec(0, "5", "status"), "\"cell\":\"connected\",\"available\":true");
+}
+
+/* The IMS session's own cycle is over, or a network back-off blocks it:
+ * two facts, and the re-arm time. */
+static void test_status_tells_an_exhausted_cycle_from_a_network_block(void)
+{
+    const char *r;
+
+    reset();
+    m.snap.ims_desired = true;
+    m.snap.ims_session_gen = 3;
+    m.snap.ims_pcscf_gen = 1;
+    m.snap.ims_recovery_exhausted = true;
+    m.diag.own[1].exhausted = true;
+    r = exec(0, "1", "status");
+    EXPECT_HAS(r, "\"ims_session\":{\"desired\":true,\"session_gen\":3,\"pcscf_gen\":1,"
+                  "\"recovery_exhausted\":true,\"network_backoff\":false}");
+    EXPECT_LACKS(r, "\"rearm_in_ms\"");
+    /* A re-arm time pending: time left; due at the next tick reads 0. */
+    m.diag.own[1].rearm_set = true;
+    m.diag.own[1].rearm_left_ms = 45000;
+    EXPECT_HAS(exec(0, "2", "status"),
+               "\"network_backoff\":false,\"rearm_in_ms\":45000}");
+    m.diag.own[1].rearm_left_ms = 0;
+    EXPECT_HAS(exec(0, "3", "status"), "\"rearm_in_ms\":0}");
+    /* A network back-off, the cycle not over. */
+    m.snap.ims_recovery_exhausted = false;
+    m.snap.ims_network_backoff = true;
+    m.diag.own[1].exhausted = false;
+    m.diag.own[1].rearm_set = false;
+    m.diag.own[1].hold_left_ms = 7000;
+    EXPECT_HAS(exec(0, "4", "status"),
+               "\"recovery_exhausted\":false,\"network_backoff\":true,\"retry_in_ms\":7000}");
+}
+
+/* Nothing that is a key, an authentication value or a sequence number is
+ * a status field, whatever the snapshot holds. */
+static void test_status_redacts_nothing_secret(void)
+{
+    static const char *const names[] = {
+        "\"k\"", "\"opc\"", "\"op\"", "\"key", "\"res\"", "\"res_star", "\"resstar",
+        "\"sqn", "\"rand", "\"autn", "\"kamf", "\"kausf", "\"knas", "\"ck\"", "\"ik\"",
+        "\"supi_key",
+    };
+    const char *r;
+
+    reset();
+    m.snap.mm_state = UE_MM_REGISTERED_HOME;
+    m.snap.ims_desired = true;
+    m.snap.ims_recovery_exhausted = true;
+    m.diag.n_backoff = 1;
+    m.diag.bo[0].network = true;
+    strcpy(m.diag.bo[0].dnn, "internet");
+    r = exec(0, "1", "status");
+    assert(r && strlen(r) > 500);
+    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++)
+        EXPECT_LACKS(r, names[i]);
+    /* The test subscriber key, in hex, in no form. */
+    EXPECT_LACKS(r, "465b5ce8b199b49faa5f0a2ee238a6bc");
+    EXPECT_LACKS(r, "465B5CE8B199B49FAA5F0A2EE238A6BC");
 }
 
 static void test_unknown_command(void)
@@ -910,9 +1134,39 @@ static void test_worst_case_fits(void)
         FILL(m.calls[i].number);
     }
 
+    /* The engine's own sections at their largest too: every back-off slot
+     * used, every number at its maximum, every flag set. */
+    m.diag.n_backoff = UE_DIAG_BO_MAX;
+    for (int i = 0; i < UE_DIAG_BO_MAX; i++) {
+        m.diag.bo[i].scope = UE_BO_PLMN_DNN_SNSSAI;
+        m.diag.bo[i].network = true;
+        m.diag.bo[i].cause = 255;
+        m.diag.bo[i].left_ms = UINT64_MAX;
+        FILL(m.diag.bo[i].dnn);
+    }
+    m.diag.t3346_left_ms = UINT64_MAX;
+    m.diag.sti_renewals = UINT32_MAX;
+    for (int i = 0; i < 2; i++) {
+        m.diag.own[i].step = 255;
+        m.diag.own[i].exhausted = true;
+        m.diag.own[i].hold_left_ms = UINT64_MAX;
+        m.diag.own[i].rearm_set = true;
+        m.diag.own[i].rearm_left_ms = UINT64_MAX;
+    }
+    m.snap.mm_state = UE_MM_DEREGISTERED;
+    m.snap.mm_substate = UE_MM_SUB_ATTEMPTING_REGISTRATION_UPDATE;
+    m.snap.mm_update_status = UE_5U3_ROAMING_NOT_ALLOWED;
+    m.snap.mm_gen = m.snap.host_session_gen = m.snap.host_ip_gen = UINT32_MAX;
+    m.snap.ims_session_gen = m.snap.ims_pcscf_gen = UINT32_MAX;
+    m.snap.host_end_cause = 255;
+    m.snap.host_desired = m.snap.host_attach_wanted = m.snap.host_dereg_pending = true;
+    m.snap.ims_desired = m.snap.ims_recovery_exhausted = m.snap.ims_network_backoff = true;
+    m.attach_busy = m.host_busy = m.at_busy = true;
+
     r = exec(0, "1234567890abcdef", "status");
     assert(r && strlen(r) < CTL_CMD_JSON_MAX);
-    EXPECT_HAS(r, "\"capacity\":4294967295}}}");
+    EXPECT_HAS(r, "\"capacity\":4294967295},\"mm\":{");
+    EXPECT_HAS(r, "\"backoff\":[");
     fprintf(stderr, "  worst-case status: %zu bytes (CTL_CMD_JSON_MAX %d, CTL_OUT_MAX %d)\n",
             strlen(r), CTL_CMD_JSON_MAX, CTL_OUT_MAX);
 
@@ -1583,6 +1837,11 @@ int main(void)
     test_status_registered_plmn();
     test_status_reject_causes();
     test_status_denied_cause();
+    test_status_shows_substate_and_update_status();
+    test_status_shows_backoff_remaining();
+    test_status_keeps_the_owner_distinctions_apart();
+    test_status_tells_an_exhausted_cycle_from_a_network_block();
+    test_status_redacts_nothing_secret();
     test_unknown_command();
     test_stats_verb_reports_wake_counters();
     test_stats_verb_without_op_errors();

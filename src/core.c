@@ -305,6 +305,11 @@ bool core_connect_pending(void)
     return g_core_ctx.connect_pending;
 }
 
+bool core_packet_service_pending(void)
+{
+    return g_core_ctx.packet_service_pending;
+}
+
 static uint64_t core_now_ms(void)
 {
     struct timespec ts;

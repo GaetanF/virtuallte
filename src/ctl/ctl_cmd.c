@@ -16,6 +16,9 @@
 #include "../common/log.h"
 #include "../common/sms_address.h"
 #include "../ims_service/ims_call.h"
+#include "../ue_engine/ue_engine.h"
+#include "../ue_engine/ue_ran_transport.h"
+#include "../ue_engine/ue_sm_backoff.h"
 #include "../ue_engine/ue_types.h"
 
 #ifndef VLTE_VERSION
@@ -36,9 +39,10 @@
      VIEW_SIZE(manufacturer) + VIEW_SIZE(model) + VIEW_SIZE(firmware) +       \
      VIEW_SIZE(imei) + VIEW_SIZE(imsi) + VIEW_SIZE(iccid) + VIEW_SIZE(sca) +  \
      SNAP_SIZE(serial) + SNAP_SIZE(mm_last_assigned_guti) +                   \
+     UE_DIAG_BO_MAX * sizeof(((struct ue_engine_diag *)0)->bo[0].dnn) +       \
      IMS_CALL_MAX * sizeof(((struct at_call *)0)->number) + INSTANCE_MAX +    \
      CTL_ID_MAX + 1)
-#define JSON_FIXED_MAX 4096
+#define JSON_FIXED_MAX 6144
 _Static_assert(6 * STRING_BYTES + JSON_FIXED_MAX <= CTL_CMD_JSON_MAX,
                "worst-case status does not fit CTL_CMD_JSON_MAX");
 _Static_assert(CTL_CMD_JSON_MAX < CTL_OUT_MAX,
@@ -338,8 +342,15 @@ enum {
     SEC_IMS = 1u << 5,
     SEC_VOICE = 1u << 6,
     SEC_SMS = 1u << 7,
+    /* Read on request only (never in a state event): the engine's own view
+     * of what the host sees as one state. */
+    SEC_MM = 1u << 8,
+    SEC_LINK = 1u << 9,
+    SEC_HOST = 1u << 10,
+    SEC_IMS_SESSION = 1u << 11,
+    SEC_BACKOFF = 1u << 12,
     SEC_STATE = SEC_RADIO | SEC_REGISTRATION | SEC_DATA | SEC_IMS,
-    SEC_ALL = 0xff,
+    SEC_ALL = 0x1fff,
 };
 
 /* The modem, read once per line. */
@@ -397,6 +408,82 @@ static const char *data_name(enum at_data_state s)
     }
 }
 
+/* TS 24.501 5.1.3.2: the substate with the set it belongs to. */
+static const char *mm_substate_name(enum ue_mm_substate s)
+{
+    switch (s) {
+    case UE_MM_SUB_NORMAL_SERVICE: return "NORMAL-SERVICE";
+    case UE_MM_SUB_ATTEMPTING_REGISTRATION_UPDATE: return "ATTEMPTING-REGISTRATION-UPDATE";
+    case UE_MM_SUB_NO_CELL_AVAILABLE: return "NO-CELL-AVAILABLE";
+    case UE_MM_SUB_PLMN_SEARCH: return "PLMN-SEARCH";
+    case UE_MM_SUB_UPDATE_NEEDED: return "UPDATE-NEEDED";
+    case UE_MM_SUB_LIMITED_SERVICE: return "LIMITED-SERVICE";
+    case UE_MM_SUB_ATTEMPTING_REGISTRATION: return "ATTEMPTING-REGISTRATION";
+    case UE_MM_SUB_NO_SUPI: return "NO-SUPI";
+    case UE_MM_SUB_NON_ALLOWED_SERVICE: return "NON-ALLOWED-SERVICE";
+    default: return NULL;
+    }
+}
+
+/* TS 24.501 5.1.3.3. */
+static const char *update_status_name(enum ue_5gs_update_status u)
+{
+    switch (u) {
+    case UE_5U1_UPDATED: return "5U1";
+    case UE_5U2_NOT_UPDATED: return "5U2";
+    case UE_5U3_ROAMING_NOT_ALLOWED: return "5U3";
+    default: return NULL;
+    }
+}
+
+static const char *mm_cause_name(enum ue_mm_last_cause c)
+{
+    switch (c) {
+    case UE_MM_CAUSE_POWER_ON: return "power_on";
+    case UE_MM_CAUSE_SIM_BECAME_READY: return "sim_became_ready";
+    case UE_MM_CAUSE_REGISTER_REQUESTED: return "register_requested";
+    case UE_MM_CAUSE_REGISTRATION_ACCEPTED: return "registration_accepted";
+    case UE_MM_CAUSE_REGISTRATION_REJECTED: return "registration_rejected";
+    case UE_MM_CAUSE_REGISTRATION_TIMEOUT: return "registration_timeout";
+    case UE_MM_CAUSE_REGISTRATION_RETRY: return "registration_retry";
+    case UE_MM_CAUSE_RADIO_OFF: return "radio_off";
+    case UE_MM_CAUSE_SIM_NOT_READY: return "sim_not_ready";
+    case UE_MM_CAUSE_NW_DEREGISTERED: return "nw_deregistered";
+    case UE_MM_CAUSE_AUTH_REJECTED: return "auth_rejected";
+    case UE_MM_CAUSE_UE_DEREGISTERED: return "ue_deregistered";
+    case UE_MM_CAUSE_SERVICE_ACCEPTED: return "service_accepted";
+    case UE_MM_CAUSE_SERVICE_REJECTED: return "service_rejected";
+    case UE_MM_CAUSE_SERVICE_TIMEOUT: return "service_timeout";
+    default: return NULL;
+    }
+}
+
+static const char *link_name(unsigned s)
+{
+    switch (s) {
+    case UE_RAN_TRANSPORT_SEARCHING: return "searching";
+    case UE_RAN_TRANSPORT_CONNECTED: return "connected";
+    case UE_RAN_TRANSPORT_LOST: return "lost";
+    default: return "idle";
+    }
+}
+
+static const char *bo_scope_name(unsigned s)
+{
+    switch (s) {
+    case UE_BO_DNN: return "dnn";
+    case UE_BO_SNSSAI_DNN: return "snssai_dnn";
+    case UE_BO_SNSSAI: return "snssai";
+    case UE_BO_PLMN_DNN_SNSSAI: return "plmn_dnn_snssai";
+    case UE_BO_PLMN_DNN: return "plmn_dnn";
+    case UE_BO_PDU_TYPE: return "pdu_type";
+    case UE_BO_PDU_TYPE_ALLOWED: return "pdu_type_allowed";
+    case UE_BO_SSC_MODE: return "ssc_mode";
+    case UE_BO_MODIFY: return "modify";
+    default: return "unknown";
+    }
+}
+
 /* +CLCC <stat> values (ims_call_state). */
 static const char *call_state_name(int s)
 {
@@ -437,14 +524,142 @@ static void write_calls(struct jw *w)
     jw_arr_end(w);
 }
 
+/* The own back-off of one context. */
+static void write_own_backoff(struct jw *w, const char *k,
+                              const struct ue_engine_diag *d, int ctx)
+{
+    jw_obj(w, k);
+    jw_kuint(w, "step", d->own[ctx].step);
+    jw_kbool(w, "exhausted", d->own[ctx].exhausted);
+    if (d->own[ctx].hold_left_ms)
+        jw_ku64(w, "retry_in_ms", d->own[ctx].hold_left_ms);
+    jw_obj_end(w);
+}
+
+/*
+ * The facts a host reads as one state, kept apart (never one flag): the
+ * registration (mm), the radio and the link to a cell (link), the NAS
+ * session, the user path and what the host wants (host), and the host
+ * transaction in progress, plus the IMS session's recovery and the
+ * back-offs with their time left.
+ */
+static void write_engine_sections(struct jw *w, unsigned mask,
+                                  const struct modem *md,
+                                  const struct ue_engine_diag *d, bool have_diag)
+{
+    const struct ue_engine_snapshot *s = &md->s;
+
+    if ((mask & SEC_MM) && md->have_snap) {
+        const char *sub = mm_substate_name(s->mm_substate);
+        const char *upd = update_status_name(s->mm_update_status);
+        const char *cause = mm_cause_name(s->mm_last_cause);
+
+        jw_obj(w, "mm");
+        jw_kbool(w, "registered", s->mm_state == UE_MM_REGISTERED_HOME);
+        if (sub) {
+            char full[64];
+
+            snprintf(full, sizeof(full), "%s%s",
+                     s->mm_state == UE_MM_REGISTERED_HOME ? "REGISTERED." :
+                     (s->mm_state == UE_MM_DEREGISTERED ||
+                      s->mm_state == UE_MM_SEARCHING) ? "DEREGISTERED." : "",
+                     sub);
+            jw_kstr(w, "substate", full);
+        }
+        if (upd)
+            jw_kstr(w, "update_status", upd);
+        if (cause)
+            jw_kstr(w, "last_cause", cause);
+        jw_kuint(w, "gen", s->mm_gen);
+        if (have_diag && d->t3346_left_ms)
+            jw_ku64(w, "t3346_ms", d->t3346_left_ms);
+        jw_obj_end(w);
+    }
+    if ((mask & SEC_LINK) && md->have_snap) {
+        jw_obj(w, "link");
+        jw_kbool(w, "radio_on", s->radio_on);
+        if (have_diag) {
+            jw_kstr(w, "cell", link_name(d->link));
+            /* The radio is available when it is on and a cell answers. */
+            jw_kbool(w, "available",
+                     s->radio_on && d->link == UE_RAN_TRANSPORT_CONNECTED);
+            jw_kuint(w, "sti_renewals", d->sti_renewals);
+        }
+        jw_obj_end(w);
+    }
+    if ((mask & SEC_HOST) && md->have_snap) {
+        jw_obj(w, "host");
+        /* 3. the 5GSM session is established (ACTIVE) */
+        jw_kbool(w, "nas_session", s->sm_state == UE_SM_ACTIVE);
+        /* 4. its user path is bound and carrying (or resumable) */
+        jw_kbool(w, "user_path", s->host_up_available);
+        /* 5. what the host wants */
+        jw_kbool(w, "desired", s->host_desired);
+        jw_kbool(w, "attach_wanted", s->host_attach_wanted);
+        jw_kbool(w, "dereg_pending", s->host_dereg_pending);
+        jw_kuint(w, "session_gen", s->host_session_gen);
+        jw_kuint(w, "ip_gen", s->host_ip_gen);
+        if (s->host_end_cause)
+            jw_kuint(w, "end_cause", s->host_end_cause);
+        if (have_diag)
+            write_own_backoff(w, "own_backoff", d, 0);
+        /* 6. a host transaction waits for its answer */
+        jw_obj(w, "transaction");
+        jw_kbool(w, "mbim_connect", call_op(g.ops->host_data_busy));
+        jw_kbool(w, "mbim_packet_service", call_op(g.ops->host_attach_busy));
+        jw_kbool(w, "at_command", call_op(g.ops->host_at_busy));
+        jw_obj_end(w);
+        jw_obj_end(w);
+    }
+    if ((mask & SEC_IMS_SESSION) && md->have_snap) {
+        jw_obj(w, "ims_session");
+        jw_kbool(w, "desired", s->ims_desired);
+        jw_kuint(w, "session_gen", s->ims_session_gen);
+        jw_kuint(w, "pcscf_gen", s->ims_pcscf_gen);
+        /* The UE's own bounded cycle is over: not a prohibition by the
+         * network, which is the other flag. */
+        jw_kbool(w, "recovery_exhausted", s->ims_recovery_exhausted);
+        jw_kbool(w, "network_backoff", s->ims_network_backoff);
+        if (have_diag) {
+            if (d->own[1].hold_left_ms)
+                jw_ku64(w, "retry_in_ms", d->own[1].hold_left_ms);
+            if (d->own[1].rearm_set)
+                jw_ku64(w, "rearm_in_ms", d->own[1].rearm_left_ms);
+        }
+        jw_obj_end(w);
+    }
+    if ((mask & SEC_BACKOFF) && have_diag) {
+        jw_arr(w, "backoff");
+        for (unsigned i = 0; i < d->n_backoff && i < UE_DIAG_BO_MAX; i++) {
+            jw_obj(w, NULL);
+            jw_kstr(w, "scope", bo_scope_name(d->bo[i].scope));
+            jw_kstr(w, "origin", d->bo[i].network ? "network" : "ue");
+            jw_kuint(w, "cause", d->bo[i].cause);
+            jw_kfield_opt(w, "dnn", d->bo[i].dnn);
+            if (d->bo[i].forever)
+                jw_kbool(w, "forever", true);
+            else
+                jw_ku64(w, "remaining_ms", d->bo[i].left_ms);
+            jw_obj_end(w);
+        }
+        jw_arr_end(w);
+    }
+}
+
 /* The status sections in `mask`, as members of the current object. */
 static void write_status(struct jw *w, unsigned mask)
 {
     struct modem md;
+    struct ue_engine_diag diag;
+    bool have_diag = false;
+
     const struct at_modem_view *v = &md.v;
     const struct ue_engine_snapshot *s = &md.s;
 
+    memset(&diag, 0, sizeof(diag));
     read_modem(&md);
+    if (mask & (SEC_MM | SEC_LINK | SEC_HOST | SEC_IMS_SESSION | SEC_BACKOFF))
+        have_diag = g.ops->diag && g.ops->diag(g.user, &diag) == 0;
 
     if (mask & SEC_MODEM) {
         jw_obj(w, "modem");
@@ -542,6 +757,7 @@ static void write_status(struct jw *w, unsigned mask)
         }
         jw_obj_end(w);
     }
+    write_engine_sections(w, mask, &md, &diag, have_diag);
 }
 
 /* ---- events --------------------------------------------------------------- */

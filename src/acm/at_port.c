@@ -198,6 +198,14 @@ static int op_snapshot(void *u, struct ue_engine_snapshot *out)
     return state_bridge_get_snapshot(out);
 }
 
+static int op_diag(void *u, struct ue_engine_diag *out)
+{
+    (void)u;
+    return state_bridge_get_diag(out);
+}
+
+static bool op_host_attach_busy(void *u) { (void)u; return core_packet_service_pending(); }
+static bool op_host_at_busy(void *u) { (void)u; return at_engine_command_pending(g_at); }
 static bool op_ims_registered(void *u) { (void)u; return state_bridge_ims_registered(); }
 static bool op_ims_enabled(void *u) { (void)u; return state_bridge_ims_enabled(); }
 static bool op_voice_enabled(void *u) { (void)u; return state_bridge_voice_enabled(); }
@@ -246,12 +254,15 @@ static const struct at_ops g_ops = {
     .voice_dtmf = op_dtmf,
     .voice_mute = op_mute,
     .snapshot = op_snapshot,
+    .diag = op_diag,
     .ims_registered = op_ims_registered,
     .ims_enabled = op_ims_enabled,
     .voice_enabled = op_voice_enabled,
     .sms_enabled = op_sms_enabled,
     .host_data_busy = op_host_data_busy,
     .host_data_bound = op_host_data_bound,
+    .host_attach_busy = op_host_attach_busy,
+    .host_at_busy = op_host_at_busy,
     .state_generation = op_state_generation,
     .wake_stats = op_wake_stats,
 };

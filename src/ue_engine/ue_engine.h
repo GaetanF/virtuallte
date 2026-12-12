@@ -229,6 +229,40 @@ int ue_engine_inject_ims_ip(struct ue_engine *engine,
                             size_t len);
 
 const struct ue_engine_snapshot *ue_engine_snapshot(const struct ue_engine *engine);
+
+/*
+ * What the status shows and the snapshot does not carry (the snapshot is
+ * copied on every change; this is read on request, under the engine lock):
+ * the 5GSM back-off entries with the time left, the UE's own back-off of
+ * each context, the IMS re-arm time, T3346, the state of the RLS link and the
+ * count of link identity renewals. Times are the time left at now_ms (the
+ * engine clock, ue_timers_now_ms), in ms; 0 for none.
+ */
+#define UE_DIAG_BO_MAX 12
+struct ue_engine_diag {
+    uint32_t sti_renewals;
+    uint8_t link;                    /* enum ue_ran_transport_state */
+    uint64_t t3346_left_ms;          /* the 5GMM back-off (TS 24.501 5.3.9) */
+    unsigned n_backoff;
+    struct {
+        uint8_t scope;               /* enum ue_bo_scope */
+        bool network;                /* a timer of the network, else the UE's */
+        bool forever;                /* until switch-off or USIM change */
+        uint8_t cause;               /* 5GSM cause that started it */
+        uint64_t left_ms;
+        char dnn[64];
+    } bo[UE_DIAG_BO_MAX];
+    /* The UE's own back-off per context: [0] the host's, [1] IMS. */
+    struct {
+        uint8_t step;                /* rejects since the last success */
+        bool exhausted;              /* the bounded recovery cycle is over */
+        uint64_t hold_left_ms;       /* the delay still held after a reject */
+        bool rearm_set;              /* a re-arm time is pending */
+        uint64_t rearm_left_ms;      /* 0 with rearm_set: due at the next tick */
+    } own[2];
+};
+void ue_engine_diag(const struct ue_engine *engine, uint64_t now_ms,
+                    struct ue_engine_diag *out);
 uint32_t ue_engine_take_changed(struct ue_engine *engine);
 
 #endif

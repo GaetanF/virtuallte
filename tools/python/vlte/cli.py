@@ -91,11 +91,13 @@ def _value(val):
         return "yes" if val else "no"
     if isinstance(val, list):
         return ", ".join(str(x) for x in val)
+    if isinstance(val, dict):
+        return " ".join("%s=%s" % (k, _value(v)) for k, v in val.items())
     return str(val)
 
 
 STATUS_ORDER = ("modem", "sim", "radio", "registration", "data", "ims",
-                "voice", "sms")
+                "voice", "sms", "mm", "link", "host", "ims_session")
 
 
 def render_status(res):
@@ -114,6 +116,11 @@ def render_status(res):
                 lines.extend(show_lines(val, "    "))
             else:
                 lines.append("  %s: %s" % (key, _value(val)))
+    backoffs = res.get("backoff")
+    if isinstance(backoffs, list):
+        lines.append("backoff:" if backoffs else "backoff: none")
+        for bo in backoffs:
+            lines.append("  " + _value(bo))
     return lines
 
 

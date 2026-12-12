@@ -78,6 +78,7 @@ struct at_modem_view {
 };
 
 struct ue_engine_snapshot;
+struct ue_engine_diag;
 
 enum at_sms_result { AT_SMS_PENDING, AT_SMS_ACK, AT_SMS_ERROR, AT_SMS_TIMEOUT };
 
@@ -140,12 +141,17 @@ struct at_ops {
     int (*voice_dtmf)(void *user, uint32_t id, char digit, unsigned ms);
     int (*voice_mute)(void *user, bool mute);
     int (*snapshot)(void *user, struct ue_engine_snapshot *out);
+    /* What the snapshot does not carry (back-offs with their time left, the
+     * UE's own cycle, the link): src/ue_engine/ue_engine.h. */
+    int (*diag)(void *user, struct ue_engine_diag *out);
     bool (*ims_registered)(void *user);
     bool (*ims_enabled)(void *user);
     bool (*voice_enabled)(void *user);
     bool (*sms_enabled)(void *user);
     bool (*host_data_busy)(void *user);     /* a deferred MBIM CONNECT is pending */
     bool (*host_data_bound)(void *user);    /* the MBIM host bound the data session */
+    bool (*host_attach_busy)(void *user);   /* a deferred MBIM PACKET_SERVICE set is pending */
+    bool (*host_at_busy)(void *user);       /* a deferred AT command is pending */
     /* Bumped whenever a field of the radio, registration, data or ims
      * status sections changes, host data binding included
      * (state_bridge_generation()). */
@@ -173,6 +179,9 @@ void at_engine_input(struct at_engine *at, const void *buf, size_t len);
  * at_engine_shutdown() was called. */
 int at_engine_output(struct at_engine *at, void *buf, size_t cap, int timeout_ms);
 void at_engine_shutdown(struct at_engine *at);
+
+/* EP0 thread. A command is deferred: its final response is still to come. */
+bool at_engine_command_pending(const struct at_engine *at);
 
 /* Any thread, before input arrives: called after every at_engine_input()
  * so that the EP0 thread ticks (the EP0 loop's wake-up). */

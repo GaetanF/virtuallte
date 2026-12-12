@@ -102,6 +102,10 @@ size_t state_bridge_context_size(void);
 uint32_t state_bridge_generation(void);
 /* Copy the engine snapshot without driving it or involving MBIM. */
 int state_bridge_get_snapshot(struct ue_engine_snapshot *out);
+struct ue_engine_diag;
+/* The engine's diagnostics (back-offs, the UE's own cycle, link) read under
+ * the engine lock, times left at the engine clock. */
+int state_bridge_get_diag(struct ue_engine_diag *out);
 int state_bridge_set_radio(bool on);
 int state_bridge_request_register(void);
 /*

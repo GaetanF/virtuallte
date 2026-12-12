@@ -950,6 +950,16 @@ int state_bridge_get_snapshot(struct ue_engine_snapshot *out)
     return 0;
 }
 
+int state_bridge_get_diag(struct ue_engine_diag *out)
+{
+    if (!g_default_bridge || !out)
+        return -ENODEV;
+    pthread_mutex_lock(&g_default_bridge->engine_lock);
+    ue_engine_diag(&g_default_bridge->engine, ue_timers_now_ms(), out);
+    pthread_mutex_unlock(&g_default_bridge->engine_lock);
+    return 0;
+}
+
 /* The reject causes as the control socket's status reports them (same
  * conditions as src/ctl/ctl_cmd.c), -1 when none is reported: a stale code
  * without a rejection must not produce an event. */

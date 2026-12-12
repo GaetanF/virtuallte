@@ -39,5 +39,7 @@ void core_wake_ep0(void *arg);
 uint64_t core_backstop_work(void);
 /* EP0 thread. A deferred MBIM CONNECT is waiting for its answer. */
 bool core_connect_pending(void);
+/* EP0 thread. A deferred MBIM PACKET_SERVICE set is waiting for its answer. */
+bool core_packet_service_pending(void);
 
 #endif

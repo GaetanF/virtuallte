@@ -312,9 +312,30 @@ class Commands(CliTest):
         order = [l for l in lines if not l.startswith(" ")]
         self.assertEqual(order, ["instance: ue1", "modem:", "sim:", "radio:",
                                  "registration:", "data:", "ims:", "voice:",
-                                 "sms:"])
+                                 "sms:"])  # no engine sections in this status
         for fake in ("signal", "rssi", "roaming", "coverage"):
             self.assertNotIn(fake, out)
+
+    def test_status_engine_sections_and_backoffs(self):
+        status = dict(STATUS)
+        status["mm"] = {"registered": True,
+                        "substate": "REGISTERED.NO-CELL-AVAILABLE",
+                        "update_status": "5U1", "gen": 3}
+        status["host"] = {"nas_session": True, "user_path": False,
+                          "transaction": {"mbim_connect": True,
+                                          "at_command": False}}
+        status["backoff"] = [{"scope": "dnn", "origin": "network",
+                              "cause": 26, "remaining_ms": 59000}]
+        self.server("ue1", {"status": status})
+        out, err, rc = self.vlte("status")
+        self.assertEqual((err, rc), ("", 0))
+        lines = out.splitlines()
+        for want in ("mm:", "  substate: REGISTERED.NO-CELL-AVAILABLE",
+                     "  update_status: 5U1", "host:", "  user_path: no",
+                     "  transaction: mbim_connect=yes at_command=no",
+                     "backoff:",
+                     "  scope=dnn origin=network cause=26 remaining_ms=59000"):
+            self.assertIn(want, lines)
 
     def test_stats_human_and_json(self):
         stats = {"loops": 120, "by_event": 60, "by_deadline": 0,
