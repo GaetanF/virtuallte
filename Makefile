@@ -134,7 +134,7 @@ IMS_SRC += src/common/vlte_crypto.c
 # is installed (not a build dependency).
 HAVE_MBIM_GLIB := $(shell pkg-config --exists mbim-glib 2>/dev/null && echo 1 || echo 0)
 ifeq ($(HAVE_MBIM_GLIB),1)
-TESTS += mbim_sms_send_libmbim_test mbim_sim_libmbim_test
+TESTS += mbim_sms_send_libmbim_test mbim_sim_libmbim_test mbim_context_type_libmbim_test
 endif
 
 TEST_BINS := $(addprefix tests/,$(TESTS))
@@ -237,6 +237,7 @@ endif
 ifeq ($(HAVE_MBIM_GLIB),0)
 	@echo "SKIP mbim_sms_send_libmbim_test: pkg-config mbim-glib not found"
 	@echo "SKIP mbim_sim_libmbim_test: pkg-config mbim-glib not found"
+	@echo "SKIP mbim_context_type_libmbim_test: pkg-config mbim-glib not found"
 endif
 	@rd=$$($(RUN_TESTS) --init $(TEST_LOG_ROOT)) || exit 1; export VLTE_TEST_RUNDIR=$$rd; rc=0; \
 	$(RUN_TESTS) --in $$rd $(TEST_BINS) || rc=1; \
@@ -487,6 +488,9 @@ tests/mbim_sms_send_libmbim_test: tests/mbim_sms_send_libmbim_test.c src/modem_s
 
 tests/mbim_sim_libmbim_test: tests/mbim_sim_libmbim_test.c src/modem_state/modem_state.c src/mbim_frontend/mbim_handlers.c src/mbim_frontend/mbim_indications.c src/mbim_frontend/mbim_subscriptions.c src/mbim_frontend/mbim_voice.c src/mbim_frontend/mbim_connect.c src/common/sms_address.c src/mbim_frontend/mbim_wire.c src/mbim_frontend/mbim_protocol.c src/common/log.c src/common/utils.c
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(shell pkg-config --cflags mbim-glib) -o $@ $(filter %.c,$^) $(LDLIBS) $(shell pkg-config --libs mbim-glib)
+
+tests/mbim_context_type_libmbim_test: tests/mbim_context_type_libmbim_test.c
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(shell pkg-config --cflags mbim-glib) -o $@ $< $(shell pkg-config --libs mbim-glib)
 
 tests/mbim_core_queues_test: tests/mbim_core_queues_test.c src/core.c src/state_bridge/state_bridge.c $(filter-out src/core.c src/main.c src/state_bridge/state_bridge.c,$(SRC))
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(filter-out src/core.c src/state_bridge/state_bridge.c,$(filter %.c,$^)) $(LDLIBS)
