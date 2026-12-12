@@ -24136,6 +24136,519 @@ static void test_sm_retry_waits_for_normal_service(void)
 }
 
 
+/*
+ * A 5GSM request that cannot leave for want of a NAS security context (the
+ * UE is registered with none after the UL NAS COUNT wrapped, TS 24.501
+ * §4.4.3.5: N1 is released, the ngKSI deleted) is held whole, with no timer:
+ * T3580, T3581 and T3582 run from the send (§6.4.1.2, §6.4.2.2, §6.4.3.2).
+ * What ends it is 5GMM's: the registration that brings a context (here the
+ * periodic update, T3512, §5.3.7), which sends it once, or the end of the
+ * request (its wish falls, the radio goes off, the UE de-registers, a
+ * registration is rejected, the network's PDU session status), which drops
+ * it and sends nothing later.
+ */
+static const uint8_t held_accept[] = {
+    0x7e, 0x00, 0x42, 0x01, 0x01, 0x77, 0x00, 0x0b, 0xf2,
+    0x02, 0xf8, 0x10, 0x01, 0x00, 0x40, 0x00, 0x00, 0x00, 0x01
+};
+
+static bool ims_active(struct engine_rig *r)
+{
+    return r->e.ctx.sm_ims.state == UE_SM_ACTIVE;
+}
+
+static struct ue_sm_ctx *held_sm(struct engine_rig *r, enum ue_session_kind k)
+{
+    return k == UE_SESS_IMS ? &r->e.ctx.sm_ims : &r->e.ctx.sm;
+}
+
+/* The wish of the session, written as its commands write it. */
+static void held_wish(struct engine_rig *r, enum ue_session_kind k, bool on)
+{
+    if (k == UE_SESS_IMS) {
+        assert(ue_engine_set_ims_context(&r->e, true, "ims", 0, "ipv4") == 0);
+        assert(ue_engine_set_ims_enabled(&r->e, on) == 0);
+    } else {
+        (void)ue_engine_set_desired(&r->e, UE_SESS_INTERNET, on,
+                                    on ? "internet" : NULL);
+    }
+}
+
+/* The UL NAS COUNT at its wrap: the next uplink is refused. */
+static void held_at_wrap(struct engine_rig *r)
+{
+    r->e.ctx.nas_sec.ul_count.overflow = 0xffff;
+    r->e.ctx.nas_sec.ul_count.sqn = 0xff;
+}
+
+/* The request is held, whole: the procedure started, nothing sent, no timer,
+ * the connection released and no context. */
+static void held_assert_held(struct engine_rig *r, struct ue_sm_ctx *sm,
+                             enum ue_sm_state st)
+{
+    assert(sm->state == st && sm->request_unsent && sm->pti != 0);
+    assert(sm->next_step_deadline_ms == 0);
+    assert(r->e.ctx.rrc_state == UE_RRC_IDLE && !r->e.ctx.n1_connected);
+    assert(!r->e.ctx.nas_sec.active && r->e.ctx.nas_sec.ngksi == 7);
+    assert(r->e.ctx.mm.state == UE_MM_REGISTERED_HOME);
+}
+
+/* Nothing of 5GSM is held any more. */
+static void held_assert_gone(struct ue_sm_ctx *sm)
+{
+    assert(sm->state == UE_SM_INACTIVE && !sm->request_unsent &&
+           !sm->connect_requested && !sm->disconnect_requested &&
+           !sm->mod_requested && sm->procedure == UE_SM_PROC_IDLE &&
+           sm->pti == 0 && sm->next_step_deadline_ms == 0);
+}
+
+/* A registered UE whose session of kind k is wanted, the request held. */
+static void held_establishment(struct engine_rig *r, struct rig_sec *s,
+                               enum ue_session_kind k)
+{
+    rig_init(r, "208010123456789");
+    assert(rig_register(r, s));
+    held_at_wrap(r);
+    held_wish(r, k, true);
+    (void)rig_pump(r, 500, NULL);
+    assert(rig_settle(r));
+    held_assert_held(r, held_sm(r, k), UE_SM_ESTABLISHING);
+}
+
+/* A registered UE with the session of kind k up; the count then at its wrap. */
+static void held_session_up(struct engine_rig *r, struct rig_sec *s,
+                            enum ue_session_kind k)
+{
+    uint8_t acc[64], psi, pti;
+    int before, an;
+
+    rig_init(r, "208010123456789");
+    assert(rig_register(r, s));
+    before = r->ul_nas;
+    held_wish(r, k, true);
+    (void)rig_settle(r);
+    assert(next_ul_is_sm(r, s, before, SM_MT_EST_REQUEST, &psi, &pti));
+    an = build_pdu_accept(acc, sizeof(acc), psi, pti);
+    assert(an > 0);
+    send_sm_settle(r, s, psi, acc, (size_t)an);
+    assert(rig_pump(r, 2000, k == UE_SESS_IMS ? ims_active : sm_active));
+    assert(held_sm(r, k)->state == UE_SM_ACTIVE);
+}
+
+/* The wrapped UE is in 5GMM-IDLE with T3512 running: the periodic update is
+ * what comes. Nothing leaves before it; at the timer's expiry the UE
+ * registers (the identity it has, ngKSI 7), the rig authenticates it and
+ * sets the security mode up. Returns the uplink count at that point. */
+static int held_registration(struct engine_rig *r, struct rig_sec *s)
+{
+    struct ue_nas_timer *t = &r->e.ctx.mm.timers.t3512;
+    uint64_t left;
+    int before = r->ul_nas;
+
+    assert(ue_nas_timer_running(t));
+    left = t->expires_ms - rig_now(r);
+    (void)rig_run_until(r, left - 2000, 1000, NULL);
+    (void)rig_settle(r);
+    assert(r->ul_nas == before && r->e.ctx.mm.procedure == UE_MM_PROC_IDLE);
+    assert(!r->e.ctx.nas_sec.active);
+    setups_wanted = r->setup_completes + 1;
+    (void)rig_run_until(r, 2000, 100, NULL);
+    assert(rig_pump(r, 5000, setups_reached));
+    assert(rig_establish_security(r, s, UE_NIA2, UE_NEA2));
+    return r->ul_nas;
+}
+
+/* The Accept of the update, and the uplinks that follow it, read: the
+ * Registration Complete and, when held is true, the held request. */
+static int held_accept_read(struct engine_rig *r, struct rig_sec *s,
+                            const uint8_t *accept, size_t len, int before,
+                            int want, struct ul_msg *m)
+{
+    send_protected_settle(r, s, accept, len);
+    return ul_wait_read(r, s, before, want, m);
+}
+
+/* Held, then the context comes back: the request leaves once, protected,
+ * under the PSI and PTI it was made with, and nothing again. */
+static void held_leaves_once(enum ue_session_kind k, bool release)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    struct ue_sm_ctx *sm;
+    struct ul_msg m[3];
+    uint8_t psi, pti;
+    uint32_t attempt;
+    int before;
+
+    if (release) {
+        held_session_up(&r, &s, k);
+        held_at_wrap(&r);
+        held_wish(&r, k, false);
+        (void)rig_pump(&r, 500, NULL);
+        assert(rig_settle(&r));
+    } else {
+        held_establishment(&r, &s, k);
+    }
+    sm = held_sm(&r, k);
+    held_assert_held(&r, sm, release ? UE_SM_RELEASING : UE_SM_ESTABLISHING);
+    psi = sm->psi;
+    pti = sm->pti;
+    attempt = sm->establishment_attempt_id;
+
+    /* No timer runs for it, however long the UE waits for T3512. */
+    before = held_registration(&r, &s);
+    /* The security mode control brings the context: the request leaves at
+     * once, protected, before the update's Accept, and its timer starts. */
+    assert(ul_wait_read(&r, &s, before, 1, m) == 1);
+    assert(m[0].type == (release ? SM_MT_REL_REQUEST : SM_MT_EST_REQUEST) &&
+           m[0].psi == psi && m[0].pti == pti);
+    assert(!sm->request_unsent && sm->establishment_attempt_id == attempt &&
+           sm->est_retx_count == 0 && sm->rel_retx_count == 0);
+    assert(sm->next_step_deadline_ms != 0);
+
+    /* Once: the Accept and the Complete send nothing of it again. */
+    assert(held_accept_read(&r, &s, held_accept, sizeof(held_accept),
+                            before + 1, 1, m) == 1);
+    assert(m[0].type == 0 && m[0].len == 3 && m[0].plain[2] == 0x43);
+    (void)rig_run_until(&r, 10000, 500, NULL);
+    (void)rig_settle(&r);
+    assert(r.ul_nas == before + 2);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+}
+
+static void test_held_establishment_leaves_once_with_the_context(void)
+{
+    held_leaves_once(UE_SESS_INTERNET, false);
+    held_leaves_once(UE_SESS_IMS, false);
+    printf("  a held establishment leaves once when the context is back, host "
+           "and IMS ok\n");
+}
+
+static void test_held_release_leaves_once_with_the_context(void)
+{
+    held_leaves_once(UE_SESS_INTERNET, true);
+    held_leaves_once(UE_SESS_IMS, true);
+    printf("  a held release leaves once when the context is back, host and "
+           "IMS ok\n");
+}
+
+/* The modification asked for at the wrap is held as the others are, and is
+ * sent once, under its PTI, when the context is back. */
+static const struct ue_sm_mod_content held_mod = {
+    .cause = 83, .rules_len = 4, .rules = { 0x01, 0x00, 0x01, 0x40 },
+};
+
+static void held_modification(struct engine_rig *r, struct rig_sec *s)
+{
+    held_session_up(r, s, UE_SESS_INTERNET);
+    held_at_wrap(r);
+    assert(ue_sm_request_modify(&r->e.ctx.sm, &held_mod));
+    (void)rig_pump(r, 500, NULL);
+    assert(rig_settle(r));
+    assert(r->e.ctx.sm.state == UE_SM_ACTIVE &&
+           r->e.ctx.sm.procedure == UE_SM_PROC_MODIFY_PDU &&
+           r->e.ctx.sm.request_unsent && r->e.ctx.sm.pti != 0);
+    assert(r->e.ctx.sm.next_step_deadline_ms == 0);
+    assert(!r->e.ctx.nas_sec.active && r->e.ctx.rrc_state == UE_RRC_IDLE);
+}
+
+static void test_held_modification_leaves_once_with_the_context(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    struct ul_msg m[3];
+    uint8_t pti;
+    int before;
+
+    held_modification(&r, &s);
+    pti = r.e.ctx.sm.pti;
+    before = held_registration(&r, &s);
+    assert(ul_wait_read(&r, &s, before, 1, m) == 1);
+    assert_mod_request(&m[0], r.e.ctx.sm.psi, 83, held_mod.rules, 4, NULL, 0);
+    assert(m[0].pti == pti && !r.e.ctx.sm.request_unsent &&
+           r.e.ctx.sm.mod_retx_count == 0);
+    assert(held_accept_read(&r, &s, held_accept, sizeof(held_accept),
+                            before + 1, 1, m) == 1);
+    assert(m[0].type == 0 && m[0].plain[2] == 0x43);
+    (void)rig_run_until(&r, 10000, 500, NULL);
+    (void)rig_settle(&r);
+    assert(r.ul_nas == before + 2);
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  a held modification leaves once when the context is back ok\n");
+}
+
+/* The wish falls while the modification is held: the release replaces it,
+ * and it is the release that leaves, once. */
+static void test_held_modification_gives_way_to_a_release(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    struct ul_msg m[3];
+    int before;
+
+    held_modification(&r, &s);
+    held_wish(&r, UE_SESS_INTERNET, false);
+    (void)rig_pump(&r, 500, NULL);
+    assert(rig_settle(&r));
+    /* N1 is not there for the release to start: it waits with the held
+     * modification, which it will replace. */
+    assert(r.e.ctx.sm.state == UE_SM_ACTIVE && r.e.ctx.sm.request_unsent &&
+           r.e.ctx.sm.disconnect_requested);
+    before = held_registration(&r, &s);
+    assert(ul_wait_read(&r, &s, before, 1, m) == 1);
+    assert(m[0].type == SM_MT_REL_REQUEST);
+    assert(held_accept_read(&r, &s, held_accept, sizeof(held_accept),
+                            before + 1, 1, m) == 1);
+    assert(m[0].type == 0 && m[0].plain[2] == 0x43);
+    (void)rig_run_until(&r, 10000, 500, NULL);
+    (void)rig_settle(&r);
+    assert(r.ul_nas == before + 2);
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  a held modification gives way to the release the wish asks for "
+           "ok\n");
+}
+
+/* The wish falls while the establishment is held: the request is dropped at
+ * once, and when the context comes back nothing of it is sent. */
+static void held_cancelled(enum ue_session_kind k)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    struct ul_msg m[2];
+    struct ue_sm_ctx *sm;
+    int before;
+
+    held_establishment(&r, &s, k);
+    sm = held_sm(&r, k);
+    held_wish(&r, k, false);
+    (void)rig_pump(&r, 500, NULL);
+    assert(rig_settle(&r));
+    held_assert_gone(sm);
+
+    before = held_registration(&r, &s);
+    (void)rig_run_until(&r, 1000, 100, NULL);
+    (void)rig_settle(&r);
+    assert(r.ul_nas == before);
+    assert(held_accept_read(&r, &s, held_accept, sizeof(held_accept), before,
+                            1, m) == 1);
+    assert(m[0].type == 0 && m[0].plain[2] == 0x43);
+    (void)rig_run_until(&r, 30000, 500, NULL);
+    (void)rig_settle(&r);
+    assert(r.ul_nas == before + 1);
+    held_assert_gone(sm);
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+}
+
+static void test_held_establishment_is_dropped_when_the_wish_falls(void)
+{
+    held_cancelled(UE_SESS_INTERNET);
+    held_cancelled(UE_SESS_IMS);
+    printf("  a held establishment is dropped when its wish falls, host and "
+           "IMS ok\n");
+}
+
+/* Radio off ends the held request, whatever it is, with the network's
+ * context of the UE. */
+static void test_held_requests_end_with_the_radio(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    int before;
+
+    for (int k = 0; k < 2; k++) {
+        enum ue_session_kind kind = k ? UE_SESS_IMS : UE_SESS_INTERNET;
+
+        held_establishment(&r, &s, kind);
+        before = r.ul_nas;
+        (void)ue_engine_set_radio(&r.e, false);
+        (void)rig_settle(&r);
+        held_assert_gone(held_sm(&r, kind));
+        (void)rig_run_until(&r, 30000, 500, NULL);
+        (void)rig_settle(&r);
+        assert(r.ul_nas == before);
+        held_assert_gone(held_sm(&r, kind));
+        rig_deinit(&r);
+
+        held_session_up(&r, &s, kind);
+        held_at_wrap(&r);
+        held_wish(&r, kind, false);
+        (void)rig_pump(&r, 500, NULL);
+        assert(rig_settle(&r));
+        assert(held_sm(&r, kind)->state == UE_SM_RELEASING &&
+               held_sm(&r, kind)->request_unsent);
+        before = r.ul_nas;
+        (void)ue_engine_set_radio(&r.e, false);
+        (void)rig_settle(&r);
+        held_assert_gone(held_sm(&r, kind));
+        (void)rig_run_until(&r, 30000, 500, NULL);
+        assert(r.ul_nas == before);
+        rig_deinit(&r);
+    }
+
+    held_modification(&r, &s);
+    before = r.ul_nas;
+    (void)ue_engine_set_radio(&r.e, false);
+    (void)rig_settle(&r);
+    held_assert_gone(&r.e.ctx.sm);
+    (void)rig_run_until(&r, 30000, 500, NULL);
+    assert(r.ul_nas == before);
+    rig_deinit(&r);
+    printf("  a held request ends with the radio, nothing is sent later ok\n");
+}
+
+/* The UE de-registers (the host's +CGATT=0 / Detach): the sessions end with
+ * it, the held requests with them, and no 5GSM message leaves. */
+static void test_held_requests_end_with_the_deregistration(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    int before;
+
+    for (int k = 0; k < 2; k++) {
+        enum ue_session_kind kind = k ? UE_SESS_IMS : UE_SESS_INTERNET;
+
+        held_establishment(&r, &s, kind);
+        assert(ue_engine_request_deregistration(&r.e) == 0);
+        (void)rig_settle(&r);
+        held_assert_gone(held_sm(&r, kind));
+        before = r.ul_nas;
+        (void)rig_run_until(&r, 30000, 500, NULL);
+        (void)rig_settle(&r);
+        assert(r.ul_nas == before);
+        held_assert_gone(held_sm(&r, kind));
+        (void)ue_engine_set_radio(&r.e, false);
+        rig_deinit(&r);
+
+        held_session_up(&r, &s, kind);
+        held_at_wrap(&r);
+        held_wish(&r, kind, false);
+        (void)rig_pump(&r, 500, NULL);
+        assert(rig_settle(&r));
+        assert(held_sm(&r, kind)->state == UE_SM_RELEASING &&
+               held_sm(&r, kind)->request_unsent);
+        assert(ue_engine_request_deregistration(&r.e) == 0);
+        (void)rig_settle(&r);
+        held_assert_gone(held_sm(&r, kind));
+        (void)ue_engine_set_radio(&r.e, false);
+        rig_deinit(&r);
+    }
+
+    held_modification(&r, &s);
+    assert(ue_engine_request_deregistration(&r.e) == 0);
+    (void)rig_settle(&r);
+    held_assert_gone(&r.e.ctx.sm);
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  a held request ends with the UE's de-registration ok\n");
+}
+
+/* The registration that would bring the context is rejected for good
+ * (#7, §5.5.1.3.5): the UE is not registered, so 5GSM ends with it. */
+static void test_held_requests_end_with_a_registration_reject(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    int before;
+
+    for (int k = 0; k < 2; k++) {
+        enum ue_session_kind kind = k ? UE_SESS_IMS : UE_SESS_INTERNET;
+        uint8_t rej[] = { 0x7e, 0x00, 0x44, 0x07 };
+        struct ue_nas_timer *t;
+        uint64_t left;
+
+        held_establishment(&r, &s, kind);
+        t = &r.e.ctx.mm.timers.t3512;
+        assert(ue_nas_timer_running(t));
+        left = t->expires_ms - rig_now(&r);
+        (void)rig_run_until(&r, left - 2000, 1000, NULL);
+        setups_wanted = r.setup_completes + 1;
+        r.answer_setup = true;
+        (void)rig_run_until(&r, 2000, 100, NULL);
+        assert(rig_pump(&r, 5000, setups_reached));
+        rig_send_dl_nas(&r, rej, sizeof(rej));
+        assert(rig_pump(&r, 3000, registration_rejected));
+        (void)rig_settle(&r);
+        held_assert_gone(held_sm(&r, kind));
+        before = r.ul_nas;
+        (void)rig_run_until(&r, 60000, 500, NULL);
+        assert(r.ul_nas == before);
+        held_assert_gone(held_sm(&r, kind));
+        (void)ue_engine_set_radio(&r.e, false);
+        rig_deinit(&r);
+    }
+    printf("  a held request ends with a registration rejected for good ok\n");
+}
+
+/*
+ * With T3512 deactivated (§5.3.7: "the UE shall not perform the periodic
+ * registration update procedure") the held request has no timer to wait for
+ * and the text gives the UE no other reason to register for it: it stays
+ * held, asking nothing and waking nothing, until a registration the
+ * procedures of §5.5.1.3.2 call for (a tracking area outside the list,
+ * the network's configuration update, a lower layer failure ...). Here the
+ * mobility update stands for it, and the request leaves once, with the
+ * context it brings.
+ */
+static void test_held_request_waits_for_a_registration_without_t3512(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    struct ul_msg m[2];
+    struct ue_sm_ctx *sm;
+    uint8_t psi, pti;
+    int before;
+
+    rig_init(&r, "208010123456789");
+    assert(rig_register(&r, &s));
+    r.e.ctx.mm.timers.t3512_value_ms = 0;
+    held_at_wrap(&r);
+    held_wish(&r, UE_SESS_INTERNET, true);
+    (void)rig_pump(&r, 500, NULL);
+    assert(rig_settle(&r));
+    sm = &r.e.ctx.sm;
+    held_assert_held(&r, sm, UE_SM_ESTABLISHING);
+    assert(!ue_nas_timer_running(&r.e.ctx.mm.timers.t3512));
+    psi = sm->psi;
+    pti = sm->pti;
+
+    before = r.ul_nas;
+    (void)rig_run_until(&r, 3 * 3600 * 1000, 60000, NULL);
+    assert(rig_settle(&r));
+    assert(r.ul_nas == before && r.settle_capped == 0);
+    held_assert_held(&r, sm, UE_SM_ESTABLISHING);
+
+    setups_wanted = r.setup_completes + 1;
+    assert(ue_engine_request_mobility_update(&r.e) == 0);
+    assert(rig_pump(&r, 5000, setups_reached));
+    assert(rig_establish_security(&r, &s, UE_NIA2, UE_NEA2));
+    before = r.ul_nas;
+    assert(ul_wait_read(&r, &s, before, 1, m) == 1);
+    assert(m[0].type == SM_MT_EST_REQUEST && m[0].psi == psi &&
+           m[0].pti == pti && !sm->request_unsent);
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  with T3512 off a held request waits for a registration, then "
+           "leaves once ok\n");
+}
+
+static void run_held_tests(void)
+{
+    test_held_establishment_leaves_once_with_the_context();
+    test_held_release_leaves_once_with_the_context();
+    test_held_modification_leaves_once_with_the_context();
+    test_held_modification_gives_way_to_a_release();
+    test_held_establishment_is_dropped_when_the_wish_falls();
+    test_held_requests_end_with_the_radio();
+    test_held_requests_end_with_the_deregistration();
+    test_held_requests_end_with_a_registration_reject();
+    test_held_request_waits_for_a_registration_without_t3512();
+}
+
 static void run_desired_tests(void)
 {
     test_nw_release_reconnects_when_desired();
@@ -24198,11 +24711,18 @@ int main(void)
         printf("ue_engine_ran_test: chain passed\n");
         return 0;
     }
+    /* RAN_TEST_ONLY_HELD=1: the held 5GSM requests alone. */
+    if (getenv("RAN_TEST_ONLY_HELD")) {
+        run_held_tests();
+        printf("ue_engine_ran_test: held requests passed\n");
+        return 0;
+    }
     if (!from || (strcmp(from, "qos") != 0 && strcmp(from, "desired") != 0))
         run_early_tests();
     if (!from || strcmp(from, "desired") != 0)
         run_qos_tests();
     run_desired_tests();
+    run_held_tests();
     printf("ue_engine_ran_test: all passed\n");
     return 0;
 }
