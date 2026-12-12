@@ -308,7 +308,7 @@ static void accept_pdu_session(struct ue *u, uint8_t psi, uint8_t pti)
     bool ims = psi != 1;
     unsigned host;
     uint8_t ip[4];
-    uint8_t m[64];
+    uint8_t m[96];
     size_t n = 0;
 
     if (g_new_ip) {                 /* `new-ip`: a fresh address this time */
@@ -337,6 +337,16 @@ static void accept_pdu_session(struct ue *u, uint8_t psi, uint8_t pti)
     }
     m[n++] = 0x29; m[n++] = 5; m[n++] = 1;
     memcpy(m + n, ip, 4); n += 4;
+    {
+        /* authorized QoS flow descriptions (IEI 79H, §9.11.4.12): QFI 1,
+         * create, E bit, one parameter, the 5QI (01H, one octet) 9. The
+         * default rule's QFI 1 would otherwise be read as the GBR 5QI 1
+         * (TS 23.501 table 5.7.4-1), a GBR flow without description. */
+        static const uint8_t qfd[] = { 0x79, 0, 6, 1, 0x20, 0x41, 1, 1, 9 };
+
+        memcpy(m + n, qfd, sizeof(qfd));
+        n += sizeof(qfd);
+    }
     if (ims) {
         const uint8_t epco[] = { 0x7b, 0, 8, 0x80, 0x00, 0x0c, 4 };
         memcpy(m + n, epco, sizeof(epco)); n += sizeof(epco);
