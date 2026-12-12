@@ -43,6 +43,14 @@ struct at_modem_view {
     enum at_data_state data_state;
     uint32_t data_attempt;
     char data_apn[64];
+    /* The host's session: the count of its ends, whether it is ACTIVE with
+     * a user path (the only state it is reported as up in), whether the
+     * network ended the one the count last moved for, and its address
+     * (0.0.0.0: none). */
+    uint32_t session_gen;
+    bool session_up;
+    bool session_end_by_network;
+    uint8_t ipv4_addr[4];
     char plmn[16];            /* registered PLMN; empty when not registered */
     char oper_long[64];
     char manufacturer[64], model[64], firmware[64];

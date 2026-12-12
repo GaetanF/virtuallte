@@ -332,6 +332,164 @@ static void test_network(void)
     expect("AT+COPS=3,0;+COPS?", "\r\n+COPS: 0,0,\"Visited\",11\r\n\r\nOK\r\n");
 }
 
+/* ---- packet domain events and addresses ------------------------------- */
+
+/* The host's session is up, under the default context, with an address. */
+static void session_up(void)
+{
+    m.v.data_state = AT_DATA_ACTIVE;
+    strcpy(m.v.data_apn, "internet");
+    m.v.session_up = true;
+    memcpy(m.v.ipv4_addr, (uint8_t[]){ 10, 45, 0, 7 }, 4);
+}
+
+/* The session ends: one more generation, by the network or by the UE. */
+static void session_ends(bool by_network)
+{
+    m.v.session_gen++;
+    m.v.session_end_by_network = by_network;
+    m.v.session_up = false;
+    m.v.data_state = AT_DATA_INACTIVE;
+}
+
+/* 27.007 10.1.19: modes 0-2 and <bfr> 0-1, read, test. */
+static void test_cgerep_syntax(void)
+{
+    reset_modem();
+    new_session();
+    expect("AT+CGEREP=?", "\r\n+CGEREP: (0-2),(0,1)\r\n\r\nOK\r\n");
+    expect("AT+CGEREP?", "\r\n+CGEREP: 0,0\r\n\r\nOK\r\n");
+    expect("AT+CGEREP=1", "\r\nOK\r\n");
+    expect("AT+CGEREP?", "\r\n+CGEREP: 1,0\r\n\r\nOK\r\n");
+    expect("AT+CGEREP=2,1", "\r\nOK\r\n");
+    expect("AT+CGEREP?", "\r\n+CGEREP: 2,1\r\n\r\nOK\r\n");
+    expect("AT+CMEE=1", "\r\nOK\r\n");
+    expect("AT+CGEREP=3", "\r\n+CME ERROR: 4\r\n");
+    expect("AT+CGEREP=1,2", "\r\n+CME ERROR: 4\r\n");
+    expect("AT+CGEREP?", "\r\n+CGEREP: 2,1\r\n\r\nOK\r\n");
+}
+
+static void test_cgerep_mode1_reports_nw_pdn_deact(void)
+{
+    reset_modem();
+    session_up();
+    new_session();
+    expect("AT+CGEREP=1", "\r\nOK\r\n");
+    session_ends(true);
+    tick(1);
+    assert(!strcmp(drain(), "\r\n+CGEV: NW PDN DEACT 1\r\n"));
+    /* Nothing more without a change. */
+    tick(5);
+    assert(!strcmp(drain(), ""));
+}
+
+static void test_cgerep_mode0_silent(void)
+{
+    reset_modem();
+    session_up();
+    new_session();
+    /* Mode 0 (the default): the codes are held, none is forwarded. */
+    session_ends(true);
+    tick(1);
+    assert(!strcmp(drain(), ""));
+    session_up();
+    tick(1);
+    assert(!strcmp(drain(), ""));
+    /* Entering mode 1 with <bfr> 0 clears what was held. */
+    expect("AT+CGEREP=1,0", "\r\nOK\r\n");
+    tick(2);
+    assert(!strcmp(drain(), ""));
+
+    /* <bfr> 1 sends it, after the OK (27.007 10.1.19). */
+    expect("AT+CGEREP=0", "\r\nOK\r\n");
+    session_ends(false);
+    tick(1);
+    session_up();
+    tick(1);
+    assert(!strcmp(drain(), ""));
+    expect("AT+CGEREP=2,1",
+           "\r\nOK\r\n\r\n+CGEV: ME PDN DEACT 1\r\n\r\n+CGEV: ME PDN ACT 1\r\n");
+}
+
+/* The host deactivates the context: the UE ended the session. */
+static void test_cgev_me_on_host_deactivate(void)
+{
+    reset_modem();
+    session_up();
+    new_session();
+    expect("AT+CGEREP=1", "\r\nOK\r\n");
+    expect("AT+CGACT=0,1", "");
+    assert(m.disconnect_calls == 1);
+    session_ends(false);
+    tick(2);
+    assert(!strcmp(drain(), "\r\nOK\r\n\r\n+CGEV: ME PDN DEACT 1\r\n"));
+}
+
+/* An establishment the UE makes on its own is reported once the user path is
+ * there (not when the NAS session is), one end with its re-establishment
+ * between two looks gives the pair, and a link loss with the session kept
+ * gives nothing. */
+static void test_cgev_me_act_waits_for_the_user_path(void)
+{
+    reset_modem();
+    new_session();
+    expect("AT+CGEREP=1", "\r\nOK\r\n");
+    m.v.data_state = AT_DATA_ACTIVE;
+    strcpy(m.v.data_apn, "internet");
+    tick(3);
+    assert(!strcmp(drain(), ""));
+    m.v.session_up = true;
+    tick(1);
+    assert(!strcmp(drain(), "\r\n+CGEV: ME PDN ACT 1\r\n"));
+    m.v.session_up = false;                     /* the RAN link lost */
+    tick(3);
+    m.v.session_up = true;
+    tick(3);
+    assert(!strcmp(drain(), ""));
+    /* Ended by the network and established again before anyone looked. */
+    m.v.session_gen += 2;
+    m.v.session_end_by_network = true;
+    tick(1);
+    assert(!strcmp(drain(), "\r\n+CGEV: NW PDN DEACT 1\r\n\r\n+CGEV: ME PDN ACT 1\r\n"));
+    /* The registration code comes before the session's. */
+    expect("AT+C5GREG=1", "\r\nOK\r\n");
+    m.v.reg = AT_REG_SEARCHING;
+    session_ends(true);
+    tick(1);
+    assert(!strcmp(drain(), "\r\n+C5GREG: 2\r\n\r\n+CGEV: NW PDN DEACT 1\r\n"));
+}
+
+static void test_cgpaddr_current_ip(void)
+{
+    reset_modem();
+    session_up();
+    new_session();
+    expect("AT+CGDCONT=2,\"IPV4V6\",\"other\"", "\r\nOK\r\n");
+    expect("AT+CGPADDR=1", "\r\n+CGPADDR: 1,\"10.45.0.7\"\r\n\r\nOK\r\n");
+    expect("AT+CGPADDR", "\r\n+CGPADDR: 1,\"10.45.0.7\"\r\n+CGPADDR: 2\r\n\r\nOK\r\n");
+    expect("AT+CGPADDR=2,1", "\r\n+CGPADDR: 2\r\n+CGPADDR: 1,\"10.45.0.7\"\r\n\r\nOK\r\n");
+    expect("AT+CGPADDR=?", "\r\n+CGPADDR: (1,2)\r\n\r\nOK\r\n");
+    expect("AT+CMEE=1", "\r\nOK\r\n");
+    expect("AT+CGPADDR=3", "\r\n+CME ERROR: 50\r\n");
+    expect("AT+CGPADDR=0", "\r\n+CME ERROR: 50\r\n");
+}
+
+static void test_cgpaddr_no_session_cid_only(void)
+{
+    reset_modem();
+    new_session();
+    expect("AT+CGPADDR=1", "\r\n+CGPADDR: 1\r\n\r\nOK\r\n");
+    /* A session whose user path is not available has no address to give. */
+    m.v.data_state = AT_DATA_ACTIVE;
+    strcpy(m.v.data_apn, "internet");
+    memcpy(m.v.ipv4_addr, (uint8_t[]){ 10, 45, 0, 7 }, 4);
+    expect("AT+CGPADDR=1", "\r\n+CGPADDR: 1\r\n\r\nOK\r\n");
+    session_up();
+    expect("AT+CGPADDR=1", "\r\n+CGPADDR: 1,\"10.45.0.7\"\r\n\r\nOK\r\n");
+    session_ends(false);
+    expect("AT+CGPADDR=1", "\r\n+CGPADDR: 1\r\n\r\nOK\r\n");
+}
+
 /* +C5GREG <stat> per row of the host table: the read and the unsolicited
  * code print the same value; +CREG and +CGREG, with no CS or GPRS
  * registration behind them, stay "not registered, not searching". */
@@ -869,6 +1027,13 @@ int main(void)
     test_basics();
     test_network();
     test_c5greg_stat_rows();
+    test_cgerep_syntax();
+    test_cgerep_mode1_reports_nw_pdn_deact();
+    test_cgerep_mode0_silent();
+    test_cgev_me_on_host_deactivate();
+    test_cgev_me_act_waits_for_the_user_path();
+    test_cgpaddr_current_ip();
+    test_cgpaddr_no_session_cid_only();
     test_c5greg_denied_n3();
     reset_modem();
     test_c5greg_test_form_0_3();

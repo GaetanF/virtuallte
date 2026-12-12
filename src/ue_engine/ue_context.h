@@ -429,6 +429,8 @@ struct ue_context {
      * written with host_session_gen, so a later refused establishment
      * (which overwrites sm.release_cause) does not change it. */
     uint8_t host_end_cause;
+    /* Why that session ended (enum ue_drop_reason), written with it. */
+    uint8_t host_end_reason;
 
     /* The PSI and PTI of the last Release Command each context completed
      * with an assigned PTI (0 = none): a command with the same pair again is

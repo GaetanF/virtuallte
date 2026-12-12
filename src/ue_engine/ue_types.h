@@ -280,6 +280,8 @@ struct ue_engine_snapshot {
     /* The 5GSM cause of the session host_session_gen last counted, fixed
      * with that count (host_release_cause follows later attempts too). */
     uint8_t host_end_cause;
+    /* Why that session ended (enum ue_drop_reason), fixed with the count. */
+    uint8_t host_end_reason;
     uint8_t ims_release_cause;
     uint8_t host_release_reason;
     uint8_t ims_release_reason;

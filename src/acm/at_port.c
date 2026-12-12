@@ -53,6 +53,10 @@ static void op_view(void *user, struct at_modem_view *v)
     default: v->data_state = AT_DATA_INACTIVE; break;
     }
     v->data_attempt = st->data_attempt;
+    v->session_gen = st->data_session_gen;
+    v->session_up = st->data_up;
+    v->session_end_by_network = st->data_end_by_network;
+    memcpy(v->ipv4_addr, st->ip.ipv4_addr, sizeof(v->ipv4_addr));
     COPY(v->data_apn, st->apn);
     COPY(v->plmn, st->oper.plmn);
     COPY(v->oper_long, st->oper.name);

@@ -2613,6 +2613,51 @@ static void test_ims_mod_command_dns_leaves_the_host_session(void)
            "address generation untouched ok\n");
 }
 
+/*
+ * What the AT frontend reads of a session's end: the session is up only with
+ * its user path, and the network's Release Command is told from the UE's own
+ * release (the two +CGEV codes), per generation.
+ */
+static void test_session_end_origin_published(void)
+{
+    struct loopback lb = { .seq = 1, .sub = &default_subscriber,
+                           .auth_failure_cause = -1 };
+    struct ue_engine_snapshot snap;
+
+    start_ue(&lb, NULL);
+    assert(loopback_pump(&lb, 10000, both_up));
+    assert(loopback_pump(&lb, 100, NULL));
+    assert(state_bridge_poll() == 0);
+    assert(g_modem_state.data_up && !g_modem_state.data_end_by_network);
+    assert(state_bridge_get_snapshot(&snap) == 0);
+    release_gen0 = snap.host_session_gen;
+
+    send_network_release(&lb, 1, 36);
+    lb.internet = false;
+    assert(loopback_pump(&lb, 3000, host_session_ended));
+    assert(state_bridge_poll() == 0);
+    assert(!g_modem_state.data_up && g_modem_state.data_end_by_network);
+    assert(g_modem_state.data_session_gen != release_gen0);
+
+    /* Established again, then released by the UE's own request. */
+    if (!lb.internet) {
+        assert(state_bridge_request_connect("internet") == 0);
+        assert(loopback_pump(&lb, 5000, both_up));
+    }
+    assert(loopback_pump(&lb, 100, NULL));
+    assert(state_bridge_poll() == 0);
+    assert(g_modem_state.data_up);
+    release_gen0 = g_modem_state.data_session_gen;
+    assert(state_bridge_request_disconnect() == 0);
+    assert(loopback_pump(&lb, 3000, host_session_ended));
+    assert(state_bridge_poll() == 0);
+    assert(!g_modem_state.data_up && !g_modem_state.data_end_by_network);
+    state_bridge_shutdown_default();
+    close(lb.fd);
+    printf("  a session's end: network or UE, published with its "
+           "generation ok\n");
+}
+
 /* The session ends and is established again (the same one asked for): its
  * address configuration is read with the Activated; the generation of the
  * address does not move for a session that was not there. */
@@ -3473,6 +3518,7 @@ int main(void)
     test_release_then_refusal_between_polls();
     test_new_address_configuration_queues_ip_config();
     test_ims_mod_command_dns_leaves_the_host_session();
+    test_session_end_origin_published();
     test_reestablished_session_is_no_ip_change();
     test_packet_service_set_and_cgatt_agree();
     test_indication_order_synthetic();

@@ -22,6 +22,8 @@ void modem_state_init_defaults(struct modem_state *st)
     st->reg_last_cause = 0;
     st->serving_connected = false;
     st->connect_activated = false;
+    st->data_up = false;
+    st->data_end_by_network = false;
     st->connect_session_id = 0;
 
     strcpy(st->apn, "internet");

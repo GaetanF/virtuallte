@@ -1166,6 +1166,15 @@ int state_bridge_poll(void)
     g_modem_state.sim_ready = snap->sim_ready;
     bridge_publish_registration(snap);
     g_modem_state.data_session_gen = snap->host_session_gen;
+    g_modem_state.data_up =
+        snap->sm_state == UE_SM_ACTIVE && snap->host_up_available;
+    /* A session that never ended has no end to attribute (reason 0 is a
+     * network release). */
+    g_modem_state.data_end_by_network =
+        snap->host_session_gen != 0 &&
+        (snap->host_end_reason == UE_DROP_NW_RELEASE ||
+         snap->host_end_reason == UE_DROP_PDU_STATUS ||
+         snap->host_end_reason == UE_DROP_MM_CAUSE);
     g_modem_state.attach_wanted = snap->host_attach_wanted;
     g_modem_state.dereg_pending = snap->host_dereg_pending;
     g_modem_state.serving_connected = g_modem_state.registered;

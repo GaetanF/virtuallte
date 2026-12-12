@@ -24,6 +24,7 @@
 #define SMS_IN_MAX   700        /* PDU hex or text typed after the prompt */
 #define CID_MAX      4
 #define CALLS_MAX    4
+#define CGEV_BUF_MAX 8          /* +CGEV events held in +CGEREP mode 0 */
 #define STORE_MAX    64
 
 #define CGACT_TIMEOUT_MS 60000
@@ -97,6 +98,16 @@ struct at_engine {
     bool sms_ref_live;
     uint8_t sms_mr;
     int cgact_cid;
+
+    /* +CGEREP (27.007 10.1.19): the mode and the buffered events of mode 0,
+     * and the host's session as the events last saw it (the count of its
+     * ends, whether it was reported up, under which cid). */
+    int cgerep_mode, cgerep_bfr;
+    struct { uint8_t ev, cid; } cgev_buf[CGEV_BUF_MAX];
+    int cgev_buf_n;
+    uint32_t sess_gen;
+    bool sess_up;
+    int sess_cid;
 
     /* SMS input after the "> " prompt. */
     char sms_in[SMS_IN_MAX];
@@ -845,6 +856,135 @@ static enum res cmd_cgact(struct at_engine *at, enum variant var, const struct a
     return R_DEFER;
 }
 
+/* The context a host session of this DNN belongs to: the first defined one
+ * whose APN (the default one when empty) is the session's; 0 if none. */
+static int session_cid(const struct at_engine *at, const struct at_modem_view *v)
+{
+    for (int i = 1; i <= CID_MAX; i++)
+        if (at->ctx[i].defined &&
+            !strcasecmp(v->data_apn, at->ctx[i].apn[0] ? at->ctx[i].apn
+                                                       : at->cfg.default_apn))
+            return i;
+    return 0;
+}
+
+/*
+ * +CGEREP=[<mode>[,<bfr>]] (27.007 10.1.19): mode 0 holds the
+ * +CGEV codes in the MT, 1 and 2 forward them. The MT-TE link is never
+ * reserved here (there is no online data mode on this port), so 1 and 2 act
+ * the same. <bfr> 0 clears the held codes when mode 1 or 2 is entered, 1
+ * sends them after the OK.
+ */
+enum cgev_event { CGEV_NW_PDN_DEACT, CGEV_ME_PDN_DEACT, CGEV_ME_PDN_ACT };
+
+static void cgev_urc(struct at_engine *at, uint8_t ev, uint8_t cid)
+{
+    /* 27.007 10.1.19: NW PDN DEACT <cid>, ME PDN DEACT <cid>, ME PDN ACT
+     * <cid> with none of its optional parameters. */
+    static const char *const text[] = {
+        [CGEV_NW_PDN_DEACT] = "NW PDN DEACT", [CGEV_ME_PDN_DEACT] = "ME PDN DEACT",
+        [CGEV_ME_PDN_ACT] = "ME PDN ACT",
+    };
+
+    urc(at, "+CGEV: %s %u", text[ev], (unsigned)cid);
+}
+
+static void cgev_report(struct at_engine *at, enum cgev_event ev, int cid)
+{
+    if (at->cgerep_mode == 0) {
+        if (at->cgev_buf_n == CGEV_BUF_MAX) {       /* the oldest is dropped */
+            memmove(&at->cgev_buf[0], &at->cgev_buf[1],
+                    sizeof(at->cgev_buf[0]) * (CGEV_BUF_MAX - 1));
+            at->cgev_buf_n--;
+        }
+        at->cgev_buf[at->cgev_buf_n].ev = (uint8_t)ev;
+        at->cgev_buf[at->cgev_buf_n++].cid = (uint8_t)cid;
+        return;
+    }
+    cgev_urc(at, (uint8_t)ev, (uint8_t)cid);
+}
+
+static enum res cmd_cgerep(struct at_engine *at, enum variant var, const struct args *a)
+{
+    int mode = 0, bfr = 0;
+
+    switch (var) {
+    case V_TEST: info(at, "+CGEREP: (0-2),(0,1)"); return R_OK;
+    case V_READ: info(at, "+CGEREP: %d,%d", at->cgerep_mode, at->cgerep_bfr); return R_OK;
+    case V_SET:
+        break;
+    default:
+        return R_ERROR;
+    }
+    if (a->n > 2 || (!arg_absent(a, 0) && !arg_int(a, 0, 0, 2, &mode)) ||
+        (!arg_absent(a, 1) && !arg_int(a, 1, 0, 1, &bfr)))
+        return cme(at, 4);
+    at->cgerep_mode = mode;
+    at->cgerep_bfr = bfr;
+    if (mode) {
+        for (int i = 0; bfr && i < at->cgev_buf_n; i++)
+            cgev_urc(at, at->cgev_buf[i].ev, at->cgev_buf[i].cid);
+        at->cgev_buf_n = 0;
+    }
+    return R_OK;
+}
+
+/*
+ * +CGPADDR[=<cid>[,<cid>...]] (27.007 10.1.14): the address the
+ * session of each context was given, dot-separated ("a1.a2.a3.a4"), or the
+ * cid alone when it has none. Only the host's session that is up has one:
+ * the address of a session whose user path is not available is not given.
+ */
+static void cgpaddr_line(struct at_engine *at, const struct at_modem_view *v, int cid)
+{
+    const uint8_t *ip = v->ipv4_addr;
+
+    if (ctx_active(at, v, cid) && (v->session_up || at->sess_up) &&
+        (ip[0] | ip[1] | ip[2] | ip[3]))
+        info(at, "+CGPADDR: %d,\"%u.%u.%u.%u\"", cid, ip[0], ip[1], ip[2], ip[3]);
+    else
+        info(at, "+CGPADDR: %d", cid);
+}
+
+static enum res cmd_cgpaddr(struct at_engine *at, enum variant var, const struct args *a)
+{
+    struct at_modem_view v;
+    int cid[CID_MAX], n = 0;
+
+    view(at, &v);
+    switch (var) {
+    case V_TEST: {
+        size_t k = 0;
+        char list[32] = "";
+
+        for (int i = 1; i <= CID_MAX; i++)
+            if (at->ctx[i].defined)
+                k += (size_t)snprintf(list + k, sizeof(list) - k, "%s%d", k ? "," : "", i);
+        info(at, "+CGPADDR: (%s)", list);
+        return R_OK;
+    }
+    case V_EXEC:
+        for (int i = 1; i <= CID_MAX; i++)
+            if (at->ctx[i].defined)
+                cid[n++] = i;
+        break;
+    case V_SET:
+        if (a->n > CID_MAX)
+            return cme(at, 50);
+        for (int i = 0; i < a->n; i++) {
+            if (!arg_int(a, i, 1, CID_MAX, &cid[n]) || !at->ctx[cid[n]].defined)
+                return cme(at, 50);
+            n++;
+        }
+        break;
+    default:
+        return R_ERROR;
+    }
+    for (int i = 0; i < n; i++)
+        cgpaddr_line(at, &v, cid[i]);
+    return R_OK;
+}
+
 /* ---- SMS --------------------------------------------------------------- */
 
 static enum res cmd_cmgf(struct at_engine *at, enum variant var, const struct args *a)
@@ -1320,6 +1460,9 @@ static void set_defaults(struct at_engine *at)
     at->cnmi_bfr = 0;
     at->clip = false;
     at->cops_format = 0;
+    at->cgerep_mode = 0;
+    at->cgerep_bfr = 0;
+    at->cgev_buf_n = 0;
 }
 
 static void init_contexts(struct at_engine *at)
@@ -1368,6 +1511,8 @@ static const struct {
     { "CEREG", cmd_cereg, false }, { "C5GREG", cmd_c5greg, false },
     { "CGDCONT", cmd_cgdcont, false },
     { "CGACT", cmd_cgact, false },
+    { "CGEREP", cmd_cgerep, false },
+    { "CGPADDR", cmd_cgpaddr, false },
     { "CMGF", cmd_cmgf, true },
     { "CSCS", cmd_cscs, false },
     { "CSCA", cmd_csca, true },
@@ -1766,6 +1911,38 @@ static void poll_registration(struct at_engine *at, const struct at_modem_view *
     }
 }
 
+/*
+ * The host's session, as +CGEV tells it (27.007 10.1.19): one
+ * code per change, after the registration's and in the order the MBIM
+ * indications have. A session is up when it is ACTIVE with its user path
+ * available: an establishment made on the UE's own is reported when the
+ * path is there, not before; a session whose radio link is lost and comes
+ * back is reported neither ended nor started. The end of a session that was
+ * reported up is NW PDN DEACT when the network ended it (a Release Command,
+ * the network's PDU session status, a 5GMM cause), ME PDN DEACT when the UE
+ * did; a session that ended and came back between two looks gives both.
+ */
+static void poll_session(struct at_engine *at, const struct at_modem_view *v)
+{
+    bool ended = v->session_gen != at->sess_gen;
+
+    if (at->sess_up && (ended || (!v->session_up && v->data_state == AT_DATA_INACTIVE))) {
+        cgev_report(at, v->session_end_by_network ? CGEV_NW_PDN_DEACT
+                                                  : CGEV_ME_PDN_DEACT, at->sess_cid);
+        at->sess_up = false;
+    }
+    at->sess_gen = v->session_gen;
+    if (!at->sess_up && v->session_up) {
+        int cid = session_cid(at, v);
+
+        if (cid) {
+            cgev_report(at, CGEV_ME_PDN_ACT, cid);
+            at->sess_up = true;
+            at->sess_cid = cid;
+        }
+    }
+}
+
 static struct seen_call *seen(struct at_engine *at, uint32_t id)
 {
     for (int i = 0; i < CALLS_MAX; i++)
@@ -1843,6 +2020,9 @@ static void resync(struct at_engine *at)
 
     view(at, &v);
     at->last_reg = v.reg;
+    at->sess_gen = v.session_gen;
+    at->sess_up = v.session_up && session_cid(at, &v);
+    at->sess_cid = session_cid(at, &v);
     poll_calls(at, true);
     at->synced = true;
 }
@@ -1864,6 +2044,7 @@ uint64_t at_engine_tick(struct at_engine *at, uint64_t now_ms)
      * in the order seen, and only between responses (flush_urcs). */
     view(at, &v);
     poll_registration(at, &v);
+    poll_session(at, &v);
     for (int i = 0; i < CALLS_MAX; i++)
         ringing |= at->calls[i].used && at->calls[i].state == 4;
     {

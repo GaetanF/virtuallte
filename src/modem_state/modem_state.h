@@ -77,6 +77,11 @@ struct modem_state {
      * an indication. The one announcement per generation is made by
      * whichever comes first. */
     uint32_t data_session_gen;
+    /* The session is ACTIVE with its user path available, and whether the
+     * network ended the session data_session_gen last counted (a release,
+     * the network's PDU session status, a 5GMM cause) or the UE did. */
+    bool data_up;
+    bool data_end_by_network;
     bool connect_told;
     uint32_t connect_told_gen;
     enum modem_data_state data_state;

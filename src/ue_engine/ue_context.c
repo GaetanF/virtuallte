@@ -223,6 +223,7 @@ void ue_context_refresh_snapshot(struct ue_context *ctx)
     s->ims_pcscf_gen = ctx->ims_pcscf_gen;
     s->host_release_cause = ctx->sm.release_cause;
     s->host_end_cause = ctx->host_end_cause;
+    s->host_end_reason = ctx->host_end_reason;
     s->ims_release_cause = ctx->sm_ims.release_cause;
     s->host_release_reason = ctx->host_release_reason;
     s->ims_release_reason = ctx->ims_release_reason;
