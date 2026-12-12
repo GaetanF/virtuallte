@@ -103,8 +103,10 @@ static struct state_bridge *g_default_bridge;
  * change state_bridge_poll() and the frontends' tick read. */
 static void (*g_wake)(void *);
 static void *g_wake_arg;
-/* Engine workers running (every bridge): the hook is plain data the workers
- * read, so it may only change while there is none. */
+/* Bridges alive, from before any thread that may call wake_frontends() (engine
+ * worker, IMS notify, RLS) can start until after the last of them is stopped:
+ * the hook is plain data those threads read, so it may only change while
+ * there is none. */
 static _Atomic int g_engine_workers;
 
 void state_bridge_set_wake(void (*wake)(void *), void *arg)
@@ -708,6 +710,8 @@ int state_bridge_init_with_config(struct state_bridge **out_bridge,
     pthread_mutex_init(&bridge->engine_lock, NULL);
     mono_cond_init(&bridge->engine_cond);
     atomic_init(&bridge->generation, 0);
+    /* Counted before any thread of this bridge can run; fail undoes it. */
+    atomic_fetch_add_explicit(&g_engine_workers, 1, memory_order_release);
     if (ue_engine_init(&bridge->engine, cfg, 1) < 0)
         goto fail;
 
@@ -774,7 +778,6 @@ int state_bridge_init_with_config(struct state_bridge **out_bridge,
         goto fail;
     }
     bridge->engine_thread_started = true;
-    atomic_fetch_add_explicit(&g_engine_workers, 1, memory_order_release);
 
     *out_bridge = bridge;
     return 0;
@@ -788,6 +791,7 @@ fail:
     pthread_cond_destroy(&bridge->engine_cond);
     pthread_mutex_destroy(&bridge->engine_lock);
     pthread_mutex_destroy(&bridge->sms_lock);
+    atomic_fetch_sub_explicit(&g_engine_workers, 1, memory_order_release);
     free(bridge);
     return -1;
 }
@@ -825,7 +829,6 @@ void state_bridge_destroy(struct state_bridge *bridge)
         pthread_mutex_unlock(&bridge->engine_lock);
         if (bridge->engine_thread_started) {
             pthread_join(bridge->engine_thread, NULL);
-            atomic_fetch_sub_explicit(&g_engine_workers, 1, memory_order_release);
         }
         ims_service_stop(bridge->ims);
         bridge_switch_off(bridge);
@@ -836,6 +839,8 @@ void state_bridge_destroy(struct state_bridge *bridge)
         pthread_cond_destroy(&bridge->engine_cond);
         pthread_mutex_destroy(&bridge->engine_lock);
         pthread_mutex_destroy(&bridge->sms_lock);
+        /* Every thread that reads the hook is stopped: it may change now. */
+        atomic_fetch_sub_explicit(&g_engine_workers, 1, memory_order_release);
     }
     free(bridge);
 }
