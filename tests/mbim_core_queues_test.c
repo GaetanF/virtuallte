@@ -2921,9 +2921,13 @@ static void test_late_accept_after_the_deadline_is_announced_once(void)
     g_modem_state.connect_told = false;
     strcpy(g_modem_state.apn, "internet");
     state_bridge_test_reset_indications(&base);
+    g_connect_requests = g_disconnect_requests = 0;
     assert(host_connect_set(120, 4, true, false, &d) == 0 && d.pending);
     test_store_deferred(&d, test_now_ms() - 1);         /* the host gave up */
     core_complete_deferred_connect();
+    /* The deadline asks nothing of the engine: it only answers the host, so
+     * the network procedure's timers run as they are. */
+    assert(g_connect_requests == 1 && g_disconnect_requests == 0);
     assert(!g_core_ctx.connect_pending && !g_modem_state.connect_session_bound);
     assert_connect_done(120, MBIM_STATUS_FAILURE, 4, MBIM_ACTIVATION_STATE_DEACTIVATED);
 

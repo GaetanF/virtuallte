@@ -366,6 +366,7 @@ struct loopback {
     int internet_requests;   /* Establishment Requests for PSI 1 seen */
     /* A core that holds the Accept of the host's data session. */
     bool hold_internet, accept_held;
+    int est_wanted;          /* requests a pump waits for (est_count_reached) */
     uint8_t held_psi, held_pti;
     /* A core that answers a Registration Request with a plain Registration
      * Reject of this 5GMM cause (0: it does not). */
@@ -1706,6 +1707,70 @@ static void test_bridge_follows_advanced_clock(void)
     state_bridge_shutdown_default();
     close(lb.fd);
     state_bridge_set_backstop(0);
+}
+
+static bool est_count_reached(const struct loopback *lb)
+{
+    return lb->unanswered_est >= lb->est_wanted;
+}
+
+/*
+ * T3580 is the network procedure's timer: the 55 s a host Set waits (and the
+ * 6 s of +CGACT) neither shorten nor stretch it. The core stays mute and the
+ * clock goes through the Set's deadline to the fifth expiry: the request is
+ * sent again at 16, 32, 48 and 64 s, and the procedure is aborted at 80 s,
+ * (24.501 6.4.1.3); the host's wish and the session generation are never
+ * written on the way, and the abort is followed by the engine's own
+ * back-off, not by anything of the host's.
+ */
+static void test_host_deadline_never_shortens_t3580(void)
+{
+    struct loopback lb = { .seq = 1, .sub = &default_subscriber };
+    struct ue_engine_snapshot snap;
+    uint32_t gen;
+
+    state_bridge_set_backstop(5000);
+    start_ue(&lb, NULL);
+    assert(loopback_pump(&lb, 10000, both_up));
+    assert(state_bridge_request_disconnect() == 0);
+    (void)loopback_pump(&lb, 3000, NULL);
+    lb.core_silent = true;
+    assert(state_bridge_request_connect("internet") == 0);
+    lb.est_wanted = 1;
+    assert(loopback_pump(&lb, 3000, est_count_reached));
+    assert(state_bridge_get_snapshot(&snap) == 0 && snap.host_desired);
+    gen = snap.host_session_gen;
+    for (int n = 2; n <= 5; n++) {
+        ue_timers_test_advance_ms(16001);
+        lb.est_wanted = n;
+        assert(loopback_pump(&lb, 3000, est_count_reached));
+        assert(lb.unanswered_est == n);      /* exactly one per expiry */
+        assert(state_bridge_get_snapshot(&snap) == 0);
+        assert(snap.sm_state == UE_SM_ESTABLISHING && snap.host_desired &&
+               snap.host_session_gen == gen);
+        /* Across the 55 s of a Set (the 4th step ends at 64 s), nothing
+         * but the timer moves it. */
+        (void)loopback_pump(&lb, 100, NULL);
+        assert(lb.unanswered_est == n);
+    }
+    ue_timers_test_advance_ms(16001);        /* the fifth expiry */
+    (void)loopback_pump(&lb, 700, NULL);
+    assert(lb.unanswered_est == 5);
+    assert(state_bridge_get_snapshot(&snap) == 0);
+    assert(snap.sm_state == UE_SM_INACTIVE && snap.host_desired &&
+           snap.host_session_gen == gen && snap.mm_state == UE_MM_REGISTERED_HOME);
+    (void)loopback_pump(&lb, 700, NULL);
+    assert(lb.unanswered_est == 5);          /* the local back-off holds it */
+    /* The host still wants the session: the engine's own back-off ends and
+     * a new attempt starts, with its own T3580 (not the host's doing). */
+    ue_timers_test_advance_ms(16001);
+    lb.est_wanted = 6;
+    assert(loopback_pump(&lb, 3000, est_count_reached));
+    assert(lb.unanswered_est == 6);
+    state_bridge_shutdown_default();
+    close(lb.fd);
+    state_bridge_set_backstop(0);
+    printf("  host deadlines pass, T3580 keeps its 16 s steps and its abort ok\n");
 }
 
 static bool second_setup_request(const struct loopback *lb)
@@ -3914,6 +3979,7 @@ int main(void)
     test_cgatt0_keeps_the_data_wish_unlike_mbim_detach();
     test_ctl_data_off_keeps_registration_on_the_bridge();
     test_connect_under_network_backoff_answers_the_cause();
+    test_host_deadline_never_shortens_t3580();
     test_late_accept_while_wanted_is_announced_once();
     test_late_accept_after_a_cancel_is_released_and_not_announced();
     test_backoff_refusal_late_session_announced_once_or_never();
