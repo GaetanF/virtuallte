@@ -2792,6 +2792,26 @@ static void engine_ims_set_pcscf(struct ue_context *ctx,
  * Only the 5GSM messages that a PSI, a PTI and the session's state allow are
  * processed (§7.3, §6.3.2.6 a).
  */
+/*
+ * A Modification Command accepted for the host's established session brings
+ * a DNS server (ePCO container 000DH) other than the one held: the session
+ * keeps its address, its configuration changed (§8.3.9: a command carries no
+ * PDU address). Counted once per real change, for the host to read it again.
+ * A session being established takes its configuration with its Accept and
+ * is announced by its own generation.
+ */
+static void engine_host_dns_changed(struct ue_context *ctx,
+                                    const struct ue_nas_event *ev)
+{
+    if (!ev->has_dns || !engine_host_established(ctx) ||
+        memcmp(ctx->sm.ip.dns1, ev->dns_ipv4, 4) == 0)
+        return;
+    memcpy(ctx->sm.ip.dns1, ev->dns_ipv4, 4);
+    ctx->host_ip_gen++;
+    LOG_DBG(SM, "host session DNS server changed, address configuration "
+            "generation %u", (unsigned)ctx->host_ip_gen);
+}
+
 static void engine_on_mod_command(struct ue_context *ctx,
                                   const struct ue_nas_event *ev,
                                   uint64_t now_ms)
@@ -2922,6 +2942,8 @@ static void engine_on_mod_command(struct ue_context *ctx,
          * 24008 makes an absent one withdraw it). */
         if (sm == &ctx->sm_ims && ev->has_pcscf)
             engine_ims_set_pcscf(ctx, ev);
+        if (sm == &ctx->sm)
+            engine_host_dns_changed(ctx, ev);
         LOG_INF(SM, "Modification Command psi=%u applied: %u rules, %u flows",
                 (unsigned)ev->psi, (unsigned)ctx->qos[k].n_rules,
                 (unsigned)ctx->qos[k].n_flows);

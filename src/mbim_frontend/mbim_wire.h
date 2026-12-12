@@ -545,6 +545,21 @@ bool mbim_wire_build_register_state(uint8_t *buf, uint32_t cap,
                                     const struct mbim_register_state_fields *f,
                                     uint32_t *len);
 
+/*
+ * MBIM_IP_CONFIGURATION_INFO (errata Table 10-105), the same bytes for the
+ * query response and the unsolicited event: the session, the IPv4 address
+ * with its prefix at offset 60, the 4-byte gateway at 68 and one DNS server
+ * at 72 (all the elements the function obtained, and the full list of them),
+ * the MTU, no IPv6. 76 bytes; false, with *len 0, if cap is smaller.
+ */
+#define MBIM_IP_CONFIGURATION_LEN 76
+bool mbim_wire_build_ip_configuration(uint8_t *buf, uint32_t cap,
+                                      uint32_t session_id,
+                                      const uint8_t addr[4],
+                                      const uint8_t gw[4],
+                                      const uint8_t dns[4], uint32_t mtu,
+                                      uint32_t *len);
+
 /* One-line JSON of the SUBSCRIBER_READY_STATUS logical model. */
 void mbim_dump_subscriber_ready_model(uint32_t readystate, const char *imsi,
                                       const char *iccid, uint32_t readyinfo,

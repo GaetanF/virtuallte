@@ -1601,41 +1601,13 @@ bool mbim_handlers_handle_command(const uint8_t *cmd,
         return handle_connect(cmd, cmd_len, cmd_type, ib_len, state, actions,
                               resp, resp_len, deferred);
     } else if (cid == MBIM_CID_IP_CONFIGURATION) {
-        /*
-         * struct mbim_basic_connect_ip_configuration (60B fixed), then a
-         * mbimipv4element (prefix+addr) at offset 60, a 4-byte ref-ipv4
-         * gateway at 68 and a 4-byte ipv4 DNS at 72. info_len = 76.
-         */
-        struct mbim_basic_connect_ip_configuration *ic =
-            (struct mbim_basic_connect_ip_configuration *)&resp[48];
-        uint32_t addr_off = (uint32_t)sizeof(*ic);                 /* 60 */
-        uint32_t gw_off   = addr_off + (uint32_t)sizeof(struct mbimipv4element); /* 68 */
-        uint32_t dns_off  = gw_off + 4;                            /* 72 */
-        uint32_t info_len = dns_off + 4;                           /* 76 */
-        struct mbimipv4element *addr =
-            (struct mbimipv4element *)&resp[48 + addr_off];
+        /* The same InformationBuffer as the unsolicited event. */
+        uint32_t info_len;
 
-        put_le32(&ic->sessionid, state->connect_session_id);
-        put_le32(&ic->ipv4configurationavailable, 0x0f); /* addr|gw|dns|mtu */
-        put_le32(&ic->ipv6configurationavailable, 0);
-        put_le32(&ic->ipv4addresscount, 1);
-        put_le32(&ic->ipv4address, addr_off);
-        put_le32(&ic->ipv6addresscount, 0);
-        put_le32(&ic->ipv6address, 0);
-        put_le32(&ic->ipv4gateway, gw_off);
-        put_le32(&ic->ipv6gateway, 0);
-        put_le32(&ic->ipv4dnsservercount, 1);
-        put_le32(&ic->ipv4dnsserver, dns_off);
-        put_le32(&ic->ipv6dnsservercount, 0);
-        put_le32(&ic->ipv6dnsserver, 0);
-        put_le32(&ic->ipv4mtu, state->ip.mtu);
-        put_le32(&ic->ipv6mtu, 0);
-
-        put_le32(&addr->onlinkprefixlength, 24);
-        memcpy(addr->ipv4address, state->ip.ipv4_addr, 4);
-        memcpy(&resp[48 + gw_off], state->ip.ipv4_gw, 4);
-        memcpy(&resp[48 + dns_off], state->ip.ipv4_dns1, 4);
-
+        (void)mbim_wire_build_ip_configuration(
+            &resp[48], MBIM_INFOBUF_CAP, state->connect_session_id,
+            state->ip.ipv4_addr, state->ip.ipv4_gw, state->ip.ipv4_dns1,
+            state->ip.mtu, &info_len);
         put_le32(&resp[4], 48 + info_len);
         put_le32(&resp[44], info_len);
         *resp_len = 48 + info_len;

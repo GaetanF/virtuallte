@@ -1995,6 +1995,75 @@ static void test_connect_activated_once_per_generation(void)
     printf("  CONNECT Activated: once per session generation ok\n");
 }
 
+/* The IP_CONFIGURATION indication: the InformationBuffer of the query, byte
+ * for byte, for the host's session, once per change of the address
+ * configuration generation; nothing for a session no host bound. */
+static void test_ip_configuration_indication(void)
+{
+    struct modem_state saved = g_modem_state;
+    struct ue_engine_snapshot base = synth_conn(true, true, 2, 0);
+    struct ue_engine_snapshot s = base;
+    uint8_t out[4096], q[4096], cmd[48] = {0};
+    struct mbim_handler_actions a = {0};
+    uint32_t qlen = 0, n;
+
+    drain_responses();
+    g_core_ctx.pending_lte_attach_status_ind = false;
+    g_modem_state.connect_session_bound = true;
+    g_modem_state.connect_session_id = 3;
+    g_modem_state.connect_told = true;
+    g_modem_state.data_state = MODEM_DATA_ACTIVE;
+    memcpy(g_modem_state.ip.ipv4_addr, (uint8_t[]){ 10, 45, 0, 7 }, 4);
+    memcpy(g_modem_state.ip.ipv4_gw, (uint8_t[]){ 10, 45, 0, 1 }, 4);
+    memcpy(g_modem_state.ip.ipv4_dns1, (uint8_t[]){ 8, 8, 4, 4 }, 4);
+    g_modem_state.ip.mtu = 1400;
+    state_bridge_test_reset_indications(&base);
+    state_bridge_test_queue_indications(&base);         /* told Activated */
+    drain_pending_indications(-1);
+    drain_responses();
+
+    s.host_ip_gen = base.host_ip_gen + 1;
+    state_bridge_test_queue_indications(&s);
+    drain_pending_indications(-1);
+    n = (uint32_t)mbim_resp_dequeue(out);
+    assert(n == 44 + MBIM_IP_CONFIGURATION_LEN);
+    assert(get_le32(out) == MBIM_INDICATE_STATUS_MSG);
+    assert(!memcmp(out + 20, UUID_BASIC_CONNECT, 16));
+    assert(get_le32(out + 36) == MBIM_CID_IP_CONFIGURATION);
+    assert(get_le32(out + 40) == MBIM_IP_CONFIGURATION_LEN);
+    assert(get_le32(out + 44) == 3);                        /* SessionId */
+    assert(mbim_resp_queue_empty());
+
+    /* The query answers with the same InformationBuffer. */
+    put_le32(cmd, MBIM_COMMAND_MSG);
+    put_le32(cmd + 4, 48);
+    put_le32(cmd + 8, 9);
+    put_le32(cmd + 12, 1);
+    memcpy(cmd + 20, UUID_BASIC_CONNECT, 16);
+    put_le32(cmd + 36, MBIM_CID_IP_CONFIGURATION);
+    assert(mbim_handlers_handle_command(cmd, 48, &g_modem_state, &a, q, &qlen,
+                                        NULL, NULL));
+    assert(qlen == 48 + MBIM_IP_CONFIGURATION_LEN);
+    assert(!memcmp(q + 48, out + 44, MBIM_IP_CONFIGURATION_LEN));
+    assert(!memcmp(out + 44 + 60 + 4, g_modem_state.ip.ipv4_addr, 4));
+    assert(!memcmp(out + 44 + 68, g_modem_state.ip.ipv4_gw, 4));
+    assert(!memcmp(out + 44 + 72, g_modem_state.ip.ipv4_dns1, 4));
+    assert(get_le32(out + 44 + 52) == 1400);                /* ipv4mtu */
+
+    /* The same generation again: nothing; no host session: nothing. */
+    state_bridge_test_queue_indications(&s);
+    drain_pending_indications(-1);
+    assert(mbim_resp_queue_empty());
+    g_modem_state.connect_session_bound = false;
+    s.host_ip_gen++;
+    state_bridge_test_queue_indications(&s);
+    drain_pending_indications(-1);
+    assert(mbim_resp_queue_empty());
+    g_modem_state = saved;
+    printf("  IP_CONFIGURATION indication: the query's buffer, once per "
+           "change, host session only ok\n");
+}
+
 int main(void)
 {
     modem_state_init_defaults(&g_modem_state);
@@ -2024,6 +2093,7 @@ int main(void)
     test_connect_indication_fields();
     test_connect_indications_need_a_host_binding();
     test_connect_activated_once_per_generation();
+    test_ip_configuration_indication();
     test_init_failure();
     state_bridge_shutdown_default();
     return 0;

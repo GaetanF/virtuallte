@@ -1473,6 +1473,23 @@ static void core_announce_connect_deactivated(int fd, uint32_t cause)
                 g_modem_state.connect_session_id, (unsigned)cause);
 }
 
+/* The host's session has another address configuration (the state holds it,
+ * published with the indication): told to the host that bound the session
+ * only, as CONNECT is. */
+static void core_announce_ip_configuration(int fd)
+{
+    if (!g_modem_state.connect_session_bound ||
+        g_modem_state.data_state != MODEM_DATA_ACTIVE) {
+        LOG_DBG(CORE, "IP_CONFIGURATION: no host session");
+        return;
+    }
+    if (mbim_indications_emit_ip_configuration(
+            mbim_enqueue_indication_blob, &fd, g_modem_state.connect_session_id,
+            &g_modem_state))
+        LOG_INF(CORE, "IP_CONFIGURATION indicated session_id=%u",
+                g_modem_state.connect_session_id);
+}
+
 static void drain_pending_indications(int fd)
 {
     if (!mbim_held_queue_empty())
@@ -1553,10 +1570,7 @@ static void drain_pending_indications(int fd)
         } else if (next_ind == MBIM_BRIDGE_IND_CONNECT_DEACTIVATED) {
             core_announce_connect_deactivated(fd, ind_arg);
         } else if (next_ind == MBIM_BRIDGE_IND_IP_CONFIGURATION) {
-            /* The address configuration has no wire form yet: the host
-             * reads it with a query. */
-            LOG_DBG(CORE, "bridge indication %d: no MBIM indication yet",
-                    next_ind);
+            core_announce_ip_configuration(fd);
         } else {
             break;
         }

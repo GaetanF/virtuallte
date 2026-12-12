@@ -79,6 +79,13 @@ bool mbim_indications_emit_connect_deactivated(
     mbim_indications_enqueue_fn enqueue, void *user, uint32_t session_id,
     uint32_t nw_error);
 
+/* IP_CONFIGURATION (Basic Connect CID 15) for the host's session: the
+ * InformationBuffer of the query response, with the configuration of the
+ * state. */
+bool mbim_indications_emit_ip_configuration(
+    mbim_indications_enqueue_fn enqueue, void *user, uint32_t session_id,
+    const struct modem_state *state);
+
 bool mbim_indications_emit_lte_attach_status(
     mbim_indications_enqueue_fn enqueue,
     void *user,

@@ -246,6 +246,37 @@ static void test_connect_deactivated_indication_fields(void)
     assert(!mbim_indications_emit_connect_activated(reject_enqueue, &c, 5));
 }
 
+/* IP_CONFIGURATION (CID 15): MBIM_IP_CONFIGURATION_INFO, errata Table
+ * 10-105, field by field. */
+static void test_ip_configuration_indication_fields(void)
+{
+    struct modem_state st;
+    struct capture c = {0};
+    const uint8_t *p;
+
+    memset(&st, 0, sizeof(st));
+    memcpy(st.ip.ipv4_addr, (uint8_t[]){ 10, 45, 0, 7 }, 4);
+    memcpy(st.ip.ipv4_gw, (uint8_t[]){ 10, 45, 0, 1 }, 4);
+    memcpy(st.ip.ipv4_dns1, (uint8_t[]){ 8, 8, 4, 4 }, 4);
+    st.ip.mtu = 1400;
+    assert(mbim_indications_emit_ip_configuration(capture_enqueue, &c, 5, &st));
+    p = assert_indication(&c, UUID_BASIC_CONNECT, MBIM_CID_IP_CONFIGURATION, 76);
+    assert(le32(p + 0) == 5);                   /* SessionId */
+    assert(le32(p + 4) == 0x0f);                /* IPv4: address, gateway, DNS, MTU */
+    assert(le32(p + 8) == 0);                   /* no IPv6 */
+    assert(le32(p + 12) == 1 && le32(p + 16) == 60);  /* one address at 60 */
+    assert(le32(p + 20) == 0 && le32(p + 24) == 0);
+    assert(le32(p + 28) == 68);                 /* gateway */
+    assert(le32(p + 32) == 0);
+    assert(le32(p + 36) == 1 && le32(p + 40) == 72);  /* one DNS server */
+    assert(le32(p + 44) == 0 && le32(p + 48) == 0);
+    assert(le32(p + 52) == 1400 && le32(p + 56) == 0);
+    assert(le32(p + 60) == 24 && !memcmp(p + 64, st.ip.ipv4_addr, 4));
+    assert(!memcmp(p + 68, st.ip.ipv4_gw, 4));
+    assert(!memcmp(p + 72, st.ip.ipv4_dns1, 4));
+    assert(!mbim_indications_emit_ip_configuration(reject_enqueue, &c, 5, &st));
+}
+
 static void test_radio_state(void)
 {
     struct capture c = {0};
@@ -328,6 +359,7 @@ int main(void)
     test_register_roaming();
     test_register_state_denied_is_6_with_nwerror();
     test_connect_deactivated_indication_fields();
+    test_ip_configuration_indication_fields();
     test_radio_state();
     test_subscriber_ready_status();
     test_enqueue_failure_allows_retry();

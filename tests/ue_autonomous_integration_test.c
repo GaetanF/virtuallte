@@ -2485,6 +2485,123 @@ static void test_release_then_refusal_between_polls(void)
            "Deactivated carries 36 ok\n");
 }
 
+static uint32_t ip_gen0;
+
+static bool host_ip_moved(const struct loopback *lb)
+{
+    struct ue_engine_snapshot snap;
+
+    (void)lb;
+    return state_bridge_get_snapshot(&snap) == 0 && snap.host_ip_gen != ip_gen0;
+}
+
+/* The network's Modification Command for the host's session, with only an
+ * extended protocol configuration options IE: the DNS server it carries. */
+static void send_mod_command_dns(struct loopback *lb, const uint8_t dns[4])
+{
+    uint8_t epco[8] = { 0x80, 0x00, 0x0D, 0x04, dns[0], dns[1], dns[2], dns[3] };
+    uint8_t sm[32], nas[64];
+    int sn = nb_sm_mod_command(sm, sizeof(sm), 1, 0, NULL, 0, NULL, 0, epco,
+                               sizeof(epco));
+    int n;
+
+    assert(sn > 0);
+    n = nb_dl_nas_transport_sm(nas, sizeof(nas), 1, sm, (size_t)sn, -1);
+    assert(n > 0);
+    send_protected(lb->fd, &lb->ue, 2, lb->seq++, nas, (size_t)n, &lb->keys);
+}
+
+/*
+ * A change of the address configuration under the established session
+ * (the DNS server of a Modification Command, the only part a command can
+ * change, §8.3.9) is one IP_CONFIGURATION indication; the same again is
+ * none, and neither moves the session generation. The release and the
+ * re-establishment of the session, with another address, are the session's
+ * own Deactivated and Activated: no IP_CONFIGURATION with them.
+ */
+static void test_new_address_configuration_queues_ip_config(void)
+{
+    struct loopback lb = { .seq = 1, .sub = &default_subscriber,
+                           .auth_failure_cause = -1 };
+    enum mbim_bridge_indication seq[16];
+    uint32_t args[16];
+    struct ue_engine_snapshot snap;
+    const uint8_t dns_a[4] = { 9, 9, 9, 9 };
+    const uint8_t dns_b[4] = { 8, 8, 4, 4 };
+    uint32_t session_gen;
+    int n;
+
+    start_ue(&lb, NULL);
+    assert(loopback_pump(&lb, 10000, both_up));
+    assert(loopback_pump(&lb, 100, NULL));
+    (void)drain_with_args(seq, args, 16);
+    assert(state_bridge_get_snapshot(&snap) == 0);
+    ip_gen0 = snap.host_ip_gen;
+    session_gen = snap.host_session_gen;
+
+    send_mod_command_dns(&lb, dns_a);
+    assert(loopback_pump(&lb, 5000, host_ip_moved));
+    n = drain_with_args(seq, args, 16);
+    assert(n == 1 && seq[0] == MBIM_BRIDGE_IND_IP_CONFIGURATION);
+    assert(state_bridge_get_snapshot(&snap) == 0);
+    assert(snap.host_ip_gen == ip_gen0 + 1);
+    assert(snap.host_session_gen == session_gen);
+    assert(snap.sm_state == UE_SM_ACTIVE);
+
+    /* The same configuration again: nothing. */
+    send_mod_command_dns(&lb, dns_a);
+    assert(loopback_pump(&lb, 1500, NULL));
+    assert(drain_with_args(seq, args, 16) == 0);
+    assert(state_bridge_get_snapshot(&snap) == 0);
+    assert(snap.host_ip_gen == ip_gen0 + 1);
+
+    /* Another one: one more. */
+    ip_gen0 = snap.host_ip_gen;
+    send_mod_command_dns(&lb, dns_b);
+    assert(loopback_pump(&lb, 5000, host_ip_moved));
+    n = drain_with_args(seq, args, 16);
+    assert(n == 1 && seq[0] == MBIM_BRIDGE_IND_IP_CONFIGURATION);
+    state_bridge_shutdown_default();
+    close(lb.fd);
+    printf("  a new DNS under the session: one IP_CONFIGURATION, the same "
+           "again none ok\n");
+}
+
+/* The session ends and is established again (the same one asked for): its
+ * address configuration is read with the Activated; the generation of the
+ * address does not move for a session that was not there. */
+static void test_reestablished_session_is_no_ip_change(void)
+{
+    struct loopback lb = { .seq = 1, .sub = &default_subscriber,
+                           .auth_failure_cause = -1 };
+    enum mbim_bridge_indication seq[16];
+    uint32_t args[16];
+    struct ue_engine_snapshot snap;
+    int n;
+
+    start_ue(&lb, NULL);
+    assert(loopback_pump(&lb, 10000, both_up));
+    assert(loopback_pump(&lb, 100, NULL));
+    (void)drain_with_args(seq, args, 16);
+    assert(state_bridge_get_snapshot(&snap) == 0);
+    release_gen0 = snap.host_session_gen;
+    ip_gen0 = snap.host_ip_gen;
+    send_network_release(&lb, 1, 36);
+    lb.internet = false;
+    assert(loopback_pump(&lb, 3000, host_session_ended));
+    assert(loopback_pump(&lb, 5000, both_up));
+    assert(loopback_pump(&lb, 300, NULL));
+    n = drain_with_args(seq, args, 16);
+    assert(n == 2 && seq[0] == MBIM_BRIDGE_IND_CONNECT_DEACTIVATED &&
+           seq[1] == MBIM_BRIDGE_IND_CONNECT_ACTIVATED);
+    assert(state_bridge_get_snapshot(&snap) == 0);
+    assert(snap.host_ip_gen == ip_gen0);
+    state_bridge_shutdown_default();
+    close(lb.fd);
+    printf("  a session established again: Deactivated, Activated, no "
+           "IP_CONFIGURATION ok\n");
+}
+
 static bool reg_rejected(const struct loopback *lb)
 {
     return lb->reg_rejects >= 1;
@@ -3242,6 +3359,8 @@ int main(void)
     test_unprotected_reject_is_not_a_denial();
     test_release_command_queues_connect_deactivated();
     test_release_then_refusal_between_polls();
+    test_new_address_configuration_queues_ip_config();
+    test_reestablished_session_is_no_ip_change();
     test_packet_service_set_and_cgatt_agree();
     test_indication_order_synthetic();
     test_connect_waits_for_the_user_path();
