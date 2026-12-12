@@ -187,8 +187,8 @@ bool mbim_connect_poll(const struct modem_state *st, bool activate,
 {
     *nw_error = 0;
     if (activate) {
-        /* Success is the user path being there (R-UP: never newly
-         * Activated without it); the NAS session alone waits. */
+        /* Success is the user path being there: a session is never
+         * newly Activated without it, the NAS session alone waits. */
         if (st->data_state == MODEM_DATA_ACTIVE && st->data_up) {
             *status = MBIM_STATUS_SUCCESS;
             *activation_state = MBIM_ACTIVATION_STATE_ACTIVATED;
