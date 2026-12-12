@@ -12,6 +12,7 @@
 #include "../common/usb_worker.h"
 #include "../mbim_frontend/mbim_handlers.h"
 #include "../mbim_frontend/mbim_protocol.h"
+#include "../mbim_frontend/mbim_wire.h"
 #include "../modem_state/modem_state.h"
 #include "../state_bridge/state_bridge.h"
 #include "../ue_engine/ue_types.h"
@@ -29,22 +30,21 @@ static struct at_engine *g_at;
 static void op_view(void *user, struct at_modem_view *v)
 {
     const struct modem_state *st = &g_modem_state;
-    struct ue_engine_snapshot snap;
+    struct mbim_register_state_fields rs;
 
     (void)user;
     v->sim_ready = st->sim_ready;
     v->radio_on = st->radio_sw_on;
-    /* Registered as MBIM REGISTER_STATE reports it (home or roaming); the
-     * engine tells whether a registration is under way. */
-    if (st->registered)
-        v->reg = st->roaming ? AT_REG_ROAMING : AT_REG_HOME;
-    else if (st->reg_denied)
-        v->reg = AT_REG_DENIED;
-    else if (state_bridge_get_snapshot(&snap) == 0 &&
-             (snap.mm_state == UE_MM_SEARCHING || snap.mm_state == UE_MM_REGISTERING))
-        v->reg = AT_REG_SEARCHING;
-    else
-        v->reg = AT_REG_NOT_SEARCHING;
+    /* One derivation with MBIM REGISTER_STATE (the design's host table):
+     * the state and the 5GMM cause it carries are the same. */
+    mbim_wire_register_state_fields(st, &rs);
+    switch (rs.registerstate) {
+    case 3: v->reg = AT_REG_HOME; break;
+    case 4: v->reg = AT_REG_ROAMING; break;
+    case 2: v->reg = AT_REG_SEARCHING; break;
+    case 6: v->reg = AT_REG_DENIED; break;
+    default: v->reg = AT_REG_NOT_SEARCHING; break;
+    }
     v->reject_cause = v->reg == AT_REG_DENIED ? st->reg_reject_cause : 0;
     switch (st->data_state) {
     case MODEM_DATA_ACTIVATING: v->data_state = AT_DATA_ACTIVATING; break;

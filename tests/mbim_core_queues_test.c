@@ -225,6 +225,23 @@ static void check_register_row(const char *row, struct ue_engine_snapshot s,
                 want_state, want_nwerror);
         abort();
     }
+    /* +C5GREG <stat> follows the same row: the AT view of the modem, which
+     * the read and the URC both print, agrees with the REGISTER_STATE. */
+    {
+        struct at_modem_view v;
+        enum at_reg want_at =
+            want_state == 3 ? AT_REG_HOME : want_state == 4 ? AT_REG_ROAMING
+            : want_state == 2 ? AT_REG_SEARCHING : want_state == 6
+            ? AT_REG_DENIED : AT_REG_NOT_SEARCHING;
+
+        at_port_ops()->view(NULL, &v);
+        if (v.reg != want_at ||
+            (want_at == AT_REG_DENIED && v.reject_cause != want_nwerror)) {
+            fprintf(stderr, "row %s: AT stat %d (cause %u), want %d\n", row,
+                    (int)v.reg, (unsigned)v.reject_cause, (int)want_at);
+            abort();
+        }
+    }
     assert(packet_service_query_state() ==
            (s.mm_state == UE_MM_REGISTERED_HOME
                 ? (uint32_t)MBIM_PACKET_SERVICE_STATE_ATTACHED

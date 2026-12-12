@@ -332,6 +332,32 @@ static void test_network(void)
     expect("AT+COPS=3,0;+COPS?", "\r\n+COPS: 0,0,\"Visited\",11\r\n\r\nOK\r\n");
 }
 
+/* +C5GREG <stat> per row of the host table: the read and the unsolicited
+ * code print the same value; +CREG and +CGREG, with no CS or GPRS
+ * registration behind them, stay "not registered, not searching". */
+static void test_c5greg_stat_rows(void)
+{
+    static const struct { enum at_reg reg; const char *stat; } rows[] = {
+        { AT_REG_SEARCHING, "2" }, { AT_REG_DENIED, "3" },
+        { AT_REG_NOT_SEARCHING, "0" }, { AT_REG_ROAMING, "5" },
+        { AT_REG_HOME, "1" },
+    };
+    char want[64];
+
+    new_session();
+    expect("AT+C5GREG=1", "\r\nOK\r\n");
+    for (size_t i = 0; i < sizeof(rows) / sizeof(rows[0]); i++) {
+        m.v.reg = rows[i].reg;
+        tick(1);
+        snprintf(want, sizeof(want), "\r\n+C5GREG: %s\r\n", rows[i].stat);
+        assert(!strcmp(drain(), want));
+        snprintf(want, sizeof(want), "\r\n+C5GREG: 1,%s\r\n\r\nOK\r\n",
+                 rows[i].stat);
+        expect("AT+C5GREG?", want);
+        expect("AT+CREG?;+CGREG?", "\r\n+CREG: 0,0\r\n+CGREG: 0,0\r\n\r\nOK\r\n");
+    }
+}
+
 /* +C5GREG <stat> 3, registration denied, and with <n>=3 the 5GMM cause
  * (27007 10.1.47: <cause_type> 0 is a 5GMM cause, TS 24.501 Annex A). The
  * location fields are only given while registered, so they stay empty
@@ -842,6 +868,7 @@ int main(void)
     test_codec();
     test_basics();
     test_network();
+    test_c5greg_stat_rows();
     test_c5greg_denied_n3();
     reset_modem();
     test_c5greg_test_form_0_3();
