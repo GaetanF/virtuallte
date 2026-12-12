@@ -47,7 +47,10 @@ int state_bridge_poll(void);
 /* The EP0 loop's wake-up (any thread, non-blocking), called once a change
  * that state_bridge_poll() or the frontends' polls would see is published:
  * engine snapshot, bridge indication, incoming SMS, IMS registration, call
- * list, SMS outcome. Set before state_bridge_init*(). */
+ * list, SMS outcome. The hook is read by the engine workers without a lock:
+ * set it (or clear it) only while no bridge's engine worker runs, i.e. before
+ * state_bridge_init*() or after the bridge is shut down. A call made while a
+ * worker runs is logged and ignored. */
 void state_bridge_set_wake(void (*wake)(void *), void *arg);
 
 /* The engine worker's backstop ([debug] backstop_ms, 0 = off): the longest

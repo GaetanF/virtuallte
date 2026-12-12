@@ -103,9 +103,16 @@ static struct state_bridge *g_default_bridge;
  * change state_bridge_poll() and the frontends' tick read. */
 static void (*g_wake)(void *);
 static void *g_wake_arg;
+/* Engine workers running (every bridge): the hook is plain data the workers
+ * read, so it may only change while there is none. */
+static _Atomic int g_engine_workers;
 
 void state_bridge_set_wake(void (*wake)(void *), void *arg)
 {
+    if (atomic_load_explicit(&g_engine_workers, memory_order_acquire) != 0) {
+        LOG_ERR(CORE, "state_bridge_set_wake() while an engine worker runs: ignored");
+        return;
+    }
     g_wake = wake;
     g_wake_arg = arg;
 }
@@ -767,6 +774,7 @@ int state_bridge_init_with_config(struct state_bridge **out_bridge,
         goto fail;
     }
     bridge->engine_thread_started = true;
+    atomic_fetch_add_explicit(&g_engine_workers, 1, memory_order_release);
 
     *out_bridge = bridge;
     return 0;
@@ -815,8 +823,10 @@ void state_bridge_destroy(struct state_bridge *bridge)
         atomic_store(&bridge->engine_running, false);
         engine_wake_locked(bridge);
         pthread_mutex_unlock(&bridge->engine_lock);
-        if (bridge->engine_thread_started)
+        if (bridge->engine_thread_started) {
             pthread_join(bridge->engine_thread, NULL);
+            atomic_fetch_sub_explicit(&g_engine_workers, 1, memory_order_release);
+        }
         ims_service_stop(bridge->ims);
         bridge_switch_off(bridge);
         ue_engine_stop(&bridge->engine);

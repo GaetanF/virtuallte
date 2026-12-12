@@ -3412,10 +3412,13 @@ static void test_late_accept_while_wanted_is_announced_once(void)
     int wakes, act = 0, deact = 0;
     uint64_t end;
 
+    /* The hook is read by the engine worker: installed before it starts. */
+    state_bridge_set_wake(count_wake, NULL);
     start_with_a_held_accept(&lb);
     assert(g_modem_state.data_desired);
     assert(g_modem_state.data_state == MODEM_DATA_ACTIVATING);
-    state_bridge_set_wake(count_wake, NULL);
+    /* A change while the worker runs is refused, the hook stays. */
+    state_bridge_set_wake(NULL, NULL);
     wakes = __atomic_load_n(&g_wakes, __ATOMIC_RELAXED);
     loopback_release_accept(&lb);
     assert(loopback_pump(&lb, 3000, internet_up));
@@ -3435,9 +3438,9 @@ static void test_late_accept_while_wanted_is_announced_once(void)
     }
     (void)pump_and_watch_up(&lb, 500, &act, &deact);
     assert(act == 0 && deact == 0);
-    state_bridge_set_wake(NULL, NULL);
     printf("  late Accept while the session is wanted: one Activated, the frontends woken ok\n");
     state_bridge_shutdown_default();
+    state_bridge_set_wake(NULL, NULL);
     close(lb.fd);
 }
 
