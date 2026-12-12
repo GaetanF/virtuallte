@@ -1940,7 +1940,11 @@ static void complete_deferred(struct at_engine *at)
         if (ctx_up(at, &v, at->cgact_cid)) {
             r = R_OK;
         } else if (v.data_attempt != at->attempt && v.data_state == AT_DATA_INACTIVE) {
-            r = cme(at, 148);       /* the attempt ended without a session */
+            /* The attempt ended without a session: the code of the 5GSM
+             * cause it was rejected with (27007.txt:8583-8585), 148 when no
+             * cause came (a T3580 abort). */
+            r = cme(at, v.data_rejected && v.data_nw_error
+                            ? CME_OF_5GSM(v.data_nw_error) : 148);
         } else if (!v.attached && v.reg == AT_REG_DENIED && v.reject_cause) {
             /* The attach the command made first failed: the failure-to-
              * attach error (27007.txt:9247, table 9.2.2.1.3), at once. */

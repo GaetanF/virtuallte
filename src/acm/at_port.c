@@ -56,6 +56,8 @@ static void op_view(void *user, struct at_modem_view *v)
     v->attach_wanted = st->attach_wanted;
     v->dereg_pending = st->dereg_pending;
     v->data_attempt = st->data_attempt;
+    v->data_rejected = st->data_rejected;
+    v->data_nw_error = (uint8_t)st->data_nw_error;
     v->session_gen = st->data_session_gen;
     v->session_up = st->data_up;
     v->session_end_by_network = st->data_end_by_network;

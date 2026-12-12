@@ -42,6 +42,10 @@ struct at_modem_view {
     uint8_t reject_cause;     /* 5GMM cause of a denied registration, 0 none */
     enum at_data_state data_state;
     uint32_t data_attempt;
+    /* The last attempt ended in a reject, and the 5GSM cause it came with
+     * (0: none, a T3580 abort). */
+    bool data_rejected;
+    uint8_t data_nw_error;
     char data_apn[64];
     /* The host's session: the count of its ends, whether it is ACTIVE with
      * a user path (the only state it is reported as up in), whether the

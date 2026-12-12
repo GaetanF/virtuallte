@@ -838,6 +838,39 @@ static void test_cgatt_cme_of_every_5gmm_cause(void)
     }
 }
 
+/*
+ * The 5GSM reject that ends the attempt of a +CGACT=1 answers it with the
+ * 27.007 code of its cause (table 9.2.2.2.3, 27007.txt:8583-8585), the same
+ * table a command refused under a back-off uses; a T3580 abort has no cause
+ * and stays 148.
+ */
+static void test_cgact1_rejected_attempt_answers_the_cause(void)
+{
+    static const struct { uint8_t cause; int cme; } rows[] = {
+        { 26, 126 }, { 27, 127 }, { 28, 128 }, { 67, 205 }, { 69, 207 },
+        { 0, 148 },
+    };
+
+    reset_modem();
+    new_session();
+    expect("AT+CMEE=1", "\r\nOK\r\n");
+    for (size_t i = 0; i < sizeof(rows) / sizeof(rows[0]); i++) {
+        char want[48];
+
+        m.v.data_state = AT_DATA_INACTIVE;
+        m.v.data_attempt = (uint32_t)(10 + i);
+        m.v.data_rejected = false;
+        m.v.data_nw_error = 0;
+        expect("AT+CGACT=1,1", "");
+        m.v.data_attempt++;
+        m.v.data_rejected = true;
+        m.v.data_nw_error = rows[i].cause;
+        tick(2);
+        snprintf(want, sizeof(want), "\r\n+CME ERROR: %d\r\n", rows[i].cme);
+        assert(!strcmp(drain(), want));
+    }
+}
+
 /* +CGATT (27.007 10.1.9, 27007.txt:9208-9231). <state> 1 is registered(5GS),
  * 0 deregistered(5GS); the set command is ignored with OK when the MT is in
  * the requested state (9220), and ends when the registration state does. */
@@ -1454,6 +1487,7 @@ int main(void)
     test_cgact1_during_network_backoff_errors_without_nas();
     test_cgact1_attaches_first();
     test_cgact_waits_for_the_user_path();
+    test_cgact1_rejected_attempt_answers_the_cause();
     test_cgact1_attach_failure_answers_the_cause();
     test_cgatt1_under_a_standing_denial();
     test_cgatt_ends_when_another_host_changes_the_wish();
