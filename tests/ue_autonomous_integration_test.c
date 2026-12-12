@@ -3027,6 +3027,40 @@ static void test_connect_under_network_backoff_answers_the_cause(void)
 }
 
 /*
+ * The operator's data switch releases the host's session and keeps the
+ * registration, the IMS session and the wish; switched on, the engine's
+ * rules bring the session back.
+ */
+static void test_ctl_data_off_keeps_registration_on_the_bridge(void)
+{
+    struct loopback lb = { .seq = 1, .sub = &default_subscriber,
+                           .auth_failure_cause = -1 };
+    struct ue_engine_snapshot snap;
+    int est;
+
+    start_registered(&lb);
+    est = lb.internet_est;
+    assert(state_bridge_set_admin_data(false) == 0);
+    assert(state_bridge_set_admin_data(false) == 0);
+    (void)loopback_pump(&lb, 3000, NULL);
+    assert(lb.releases == 1);
+    assert(state_bridge_get_snapshot(&snap) == 0);
+    assert(snap.mm_state == UE_MM_REGISTERED_HOME && snap.host_attach_wanted &&
+           snap.sm_state == UE_SM_INACTIVE && snap.host_desired &&
+           snap.ims_pdu_active);
+    (void)loopback_pump(&lb, 1500, NULL);
+    assert(lb.internet_est == est);
+    lb.internet = false;
+    assert(state_bridge_set_admin_data(true) == 0);
+    assert(loopback_pump(&lb, 8000, internet_up));
+    assert(lb.internet_est == est + 1);
+    printf("  data switched off keeps the registration, the IMS session and "
+           "the wish ok\n");
+    state_bridge_shutdown_default();
+    close(lb.fd);
+}
+
+/*
  * +CGATT=0 is state_bridge_set_attach(false, false): the UE de-registers and
  * releases both sessions, and the host's wish for its data session stays, so
  * that +CGATT=1 brings the session back. The MBIM Detach set (end_data_wish)
@@ -3626,6 +3660,7 @@ int main(void)
     test_reestablished_session_is_no_ip_change();
     test_packet_service_set_and_cgatt_agree();
     test_cgatt0_keeps_the_data_wish_unlike_mbim_detach();
+    test_ctl_data_off_keeps_registration_on_the_bridge();
     test_connect_under_network_backoff_answers_the_cause();
     test_indication_order_synthetic();
     test_connect_waits_for_the_user_path();

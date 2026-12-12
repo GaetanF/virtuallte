@@ -124,6 +124,7 @@ struct at_ops {
 
     /* Used by the control socket (src/ctl), never by the AT engine: a
      * frontend that does not need them may leave them NULL. */
+    int (*set_admin_data)(void *user, bool enabled);   /* ctl data on|off */
     int (*voice_dtmf)(void *user, uint32_t id, char digit, unsigned ms);
     int (*voice_mute)(void *user, bool mute);
     int (*snapshot)(void *user, struct ue_engine_snapshot *out);

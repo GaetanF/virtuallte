@@ -12,6 +12,7 @@
 #include "ctl_port.h"
 #include "../at/at_engine.h"
 #include "../at/sms_codec.h"
+#include "../common/host_connect.h"
 #include "../common/log.h"
 #include "../common/sms_address.h"
 #include "../ims_service/ims_call.h"
@@ -862,6 +863,17 @@ static void data_connect(struct ctl_client *c, const char *id, char **w, int n)
         return;
     }
     rc = g.ops->request_connect(g.user, dnn);
+    if (host_connect_nw_backoff_cause(rc)) {
+        char msg[96];
+
+        /* Taken, the wish written; the engine sends nothing until the
+         * timer ends. */
+        snprintf(msg, sizeof(msg),
+                 "a back-off timer of the network holds the session (5GSM cause #%d)",
+                 host_connect_nw_backoff_cause(rc));
+        reply_error(c, id, "failure", msg);
+        return;
+    }
     if (rc < 0) {
         reply_errno(c, id, rc);
         return;
@@ -906,6 +918,30 @@ static void data_disconnect(struct ctl_client *c, const char *id, char **w, int 
         reply_ok(c, id);
 }
 
+/* data on|off: the operator's switch for the host's data. Off releases the
+ * host's session and keeps the registration, the IMS session and the wish
+ * for the session; on lets the engine's rules run. Not 3GPP, not on the AT
+ * port; idempotent. */
+static void data_switch(struct ctl_client *c, const char *id, char **w, int n)
+{
+    bool on;
+    int rc;
+
+    if (n != 1 || !on_off(w[0], &on)) {
+        reply_invalid(c, id, "usage: data on|off");
+        return;
+    }
+    if (!g.ops->set_admin_data) {
+        reply_error(c, id, "not_supported", "not supported");
+        return;
+    }
+    rc = g.ops->set_admin_data(g.user, on);
+    if (rc < 0)
+        reply_errno(c, id, rc);
+    else
+        reply_ok(c, id);
+}
+
 static void cmd_data(struct ctl_client *c, const char *id, const char *args)
 {
     char buf[CTL_LINE_MAX], *w[ARGS_MAX];
@@ -915,10 +951,38 @@ static void cmd_data(struct ctl_client *c, const char *id, const char *args)
         data_connect(c, id, w, n);
     else if (n >= 1 && !strcmp(w[0], "disconnect"))
         data_disconnect(c, id, w, n);
+    else if (n >= 1 && (!strcmp(w[0], "on") || !strcmp(w[0], "off")))
+        data_switch(c, id, w, n);
     else if (n >= 1)
         reply_error(c, id, "unknown_command", "unknown data command");
     else
-        reply_invalid(c, id, "usage: data connect [DNN] | data disconnect [force]");
+        reply_invalid(c, id,
+                      "usage: data connect [DNN] | data disconnect [force] | data on|off");
+}
+
+/* attach on|off: the host's attach wish, the one +CGATT writes: off
+ * de-registers the UE and releases its sessions locally, nothing registers
+ * until on; the wish for the data session is kept. Idempotent; answered when
+ * the engine has taken it, the registration follows (state events). */
+static void cmd_attach(struct ctl_client *c, const char *id, const char *args)
+{
+    char buf[CTL_LINE_MAX], *w[ARGS_MAX];
+    bool on;
+    int rc;
+
+    if (split_args(args, buf, sizeof(buf), w, 1) != 1 || !on_off(w[0], &on)) {
+        reply_invalid(c, id, "usage: attach on|off");
+        return;
+    }
+    if (!g.ops->request_attach) {
+        reply_error(c, id, "not_supported", "not supported");
+        return;
+    }
+    rc = g.ops->request_attach(g.user, on);
+    if (rc < 0)
+        reply_errno(c, id, rc);
+    else
+        reply_ok(c, id);
 }
 
 /* The first call whose state is in `states` (a +CLCC <stat> bit mask). */
@@ -1460,6 +1524,7 @@ static const struct {
 } actions[] = {
     { "radio", cmd_radio },
     { "data", cmd_data },
+    { "attach", cmd_attach },
     { "voice", cmd_voice },
     { "sms", cmd_sms },
     { "diag", cmd_diag },

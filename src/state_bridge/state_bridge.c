@@ -24,7 +24,7 @@
 
 enum bridge_command_type {
     BRIDGE_RADIO, BRIDGE_REGISTER, BRIDGE_CONNECT, BRIDGE_DISCONNECT,
-    BRIDGE_IMS_RECYCLE, BRIDGE_ATTACH
+    BRIDGE_IMS_RECYCLE, BRIDGE_ATTACH, BRIDGE_ADMIN_DATA
 };
 
 struct bridge_command {
@@ -249,6 +249,10 @@ static void bridge_execute_commands(struct state_bridge *b)
             if (cmd->result == 0 && !cmd->on && cmd->end_data_wish)
                 (void)ue_engine_set_desired(&b->engine, UE_SESS_INTERNET,
                                             false, NULL);
+            break;
+        case BRIDGE_ADMIN_DATA:
+            cmd->result = ue_engine_set_admin_data(&b->engine, cmd->on) == 0
+                              ? 0 : -ENODEV;
             break;
         case BRIDGE_DISCONNECT:
             /* Data only: the radio, the registration and the IMS PDU stay. */
@@ -1320,6 +1324,13 @@ int state_bridge_set_attach(bool attach, bool end_data_wish)
                                   .end_data_wish = end_data_wish };
     LOG_INF(SBRG, "set_attach %s%s", attach ? "attach" : "detach",
             end_data_wish && !attach ? ", data session no longer wanted" : "");
+    return bridge_submit(g_default_bridge, &cmd);
+}
+
+int state_bridge_set_admin_data(bool enabled)
+{
+    struct bridge_command cmd = { .type = BRIDGE_ADMIN_DATA, .on = enabled };
+    LOG_INF(SBRG, "set_admin_data %s", enabled ? "on" : "off");
     return bridge_submit(g_default_bridge, &cmd);
 }
 

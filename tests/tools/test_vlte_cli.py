@@ -350,6 +350,16 @@ class Commands(CliTest):
         self.assertEqual(self.vlte("radio", "off", "--json"), ("{}\n", "", 0))
         self.assertEqual(srv.requests, ["radio off", "radio off"])
 
+    def test_data_switch_and_attach(self):
+        srv = self.server("ue1", {"data off": {}, "data on": {},
+                                  "attach off": {}, "attach on": {}})
+        self.assertEqual(self.vlte("data", "off"), ("data off\n", "", 0))
+        self.assertEqual(self.vlte("data", "on", "--json"), ("{}\n", "", 0))
+        self.assertEqual(self.vlte("attach", "off"), ("attach off\n", "", 0))
+        self.assertEqual(self.vlte("attach", "on"), ("attach on\n", "", 0))
+        self.assertEqual(srv.requests, ["data off", "data on", "attach off",
+                                        "attach on"])
+
     def test_diag_crypto(self):
         srv = self.server("ue1", {"diag crypto on": {}, "diag crypto off": {},
                                   "diag crypto status": {"crypto": True}})

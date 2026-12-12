@@ -145,7 +145,7 @@ static const struct at_ops ops = {
     .voice_list = f_vlist,
     /* Control-socket ops: the AT engine must never call them (a call would
      * crash on NULL). */
-    .voice_dtmf = NULL, .voice_mute = NULL, .snapshot = NULL,
+    .voice_dtmf = NULL, .voice_mute = NULL, .snapshot = NULL, .set_admin_data = NULL,
     .ims_registered = NULL, .ims_enabled = NULL, .voice_enabled = NULL,
     .sms_enabled = NULL, .host_data_busy = NULL, .host_data_bound = NULL,
     .state_generation = NULL,

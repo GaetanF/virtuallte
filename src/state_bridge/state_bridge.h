@@ -126,6 +126,13 @@ int state_bridge_request_disconnect(void);
  */
 int state_bridge_set_attach(bool attach, bool end_data_wish);
 /*
+ * The operator's data switch (`vlte data off|on`): off releases the host's
+ * session and keeps the registration, the IMS session and the wish for it;
+ * on lets the engine's rules run. Not 3GPP, no AT or MBIM mapping. Posted as
+ * a bridge command, executed on the engine thread.
+ */
+int state_bridge_set_admin_data(bool enabled);
+/*
  * IMS asks for its PDU session to be made again: posted as a bridge command
  * and executed on the engine thread (ue_engine_request_ims_pdu_recycle).
  * 0 accepted; -EBUSY an IMS 5GSM procedure runs or a back-off blocks (retry

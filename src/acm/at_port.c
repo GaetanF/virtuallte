@@ -79,6 +79,7 @@ static int op_disconnect(void *u) { (void)u; return state_bridge_request_disconn
 /* +CGATT keeps the host's wish for its data session (the MBIM Detach set
  * does not), hence end_data_wish false. */
 static int op_attach(void *u, bool attach) { (void)u; return state_bridge_set_attach(attach, false); }
+static int op_admin_data(void *u, bool enabled) { (void)u; return state_bridge_set_admin_data(enabled); }
 
 /* Same field MBIM SMS_CONFIGURATION sets. */
 static int op_set_sca(void *u, const char *sca)
@@ -220,6 +221,7 @@ static const struct at_ops g_ops = {
     .request_connect = op_connect,
     .request_disconnect = op_disconnect,
     .request_attach = op_attach,
+    .set_admin_data = op_admin_data,
     .set_sca = op_set_sca,
     .sms_send = op_sms_send,
     .sms_poll = op_sms_poll,

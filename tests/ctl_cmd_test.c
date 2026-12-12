@@ -16,6 +16,7 @@
 #include "../src/ctl/ctl_port.h"
 #include "../src/at/at_engine.h"
 #include "../src/at/sms_codec.h"
+#include "../src/common/host_connect.h"
 #include "../src/common/log.h"
 #include "../src/common/sms_address.h"
 #include "../src/ims_service/ims_call.h"
@@ -155,6 +156,8 @@ static struct {
     int radio_calls; bool radio_on_arg;
     int connect_calls; char connect_apn[64];
     int disconnect_calls;
+    int attach_calls, admin_data_calls;
+    bool attach_arg, admin_data_arg;
     int sms_send_calls; uint8_t sent[256]; size_t sent_len;
     enum at_sms_result poll; int poll_calls;
     int cancel_calls; uint32_t cancel_ref;
@@ -214,6 +217,20 @@ static int f_connect(void *u, const char *apn)
     return m.rc;
 }
 static int f_disconnect(void *u) { (void)u; m.disconnect_calls++; return m.rc; }
+static int f_attach(void *u, bool attach)
+{
+    (void)u;
+    m.attach_calls++;
+    m.attach_arg = attach;
+    return m.rc;
+}
+static int f_admin_data(void *u, bool enabled)
+{
+    (void)u;
+    m.admin_data_calls++;
+    m.admin_data_arg = enabled;
+    return m.rc;
+}
 
 static int f_sms_send(void *u, const uint8_t *pdu, size_t len, uint32_t *ref)
 {
@@ -319,6 +336,8 @@ static const struct at_ops ops = {
     .set_radio = f_set_radio,
     .request_connect = f_connect,
     .request_disconnect = f_disconnect,
+    .request_attach = f_attach,
+    .set_admin_data = f_admin_data,
     .sms_send = f_sms_send,
     .sms_poll = f_sms_poll,
     .sms_cancel = f_sms_cancel,
@@ -1033,6 +1052,58 @@ static void test_data_disconnect_force(void)
     assert(m.disconnect_calls == 2);
 }
 
+/* data on|off is the operator's switch for the host's data: not 3GPP, not an
+ * AT command. attach on|off is the host's attach wish, the one +CGATT writes
+ * (its data wish stays: the ops entry takes no end-of-wish argument). */
+static void test_ctl_data_off_keeps_registration(void)
+{
+    reset();
+    EXPECT_EQ(exec(0, "w1", "data off"), OK_EMPTY("w1"));
+    assert(m.admin_data_calls == 1 && !m.admin_data_arg);
+    /* The registration is not touched, no session command goes out. */
+    assert(m.attach_calls == 0 && m.disconnect_calls == 0 &&
+           m.connect_calls == 0 && m.radio_calls == 0);
+    /* Idempotent: the same word again is accepted again. */
+    EXPECT_EQ(exec(0, "w2", "data off"), OK_EMPTY("w2"));
+    EXPECT_EQ(exec(0, "w3", "data on"), OK_EMPTY("w3"));
+    assert(m.admin_data_calls == 3 && m.admin_data_arg);
+    /* Switching on asks for no session either: the engine's rules do. */
+    assert(m.connect_calls == 0);
+    EXPECT_HAS(exec(0, "w4", "data on now"), ERR("w4", "invalid"));
+    EXPECT_HAS(exec(0, "w5", "data ON"), ERR("w5", "unknown_command"));
+    m.rc = -ENODEV;
+    EXPECT_HAS(exec(0, "w6", "data off"), ERR("w6", "not_supported"));
+}
+
+static void test_ctl_attach_on_off(void)
+{
+    reset();
+    EXPECT_EQ(exec(0, "a1", "attach off"), OK_EMPTY("a1"));
+    assert(m.attach_calls == 1 && !m.attach_arg);
+    EXPECT_EQ(exec(0, "a2", "attach on"), OK_EMPTY("a2"));
+    assert(m.attach_calls == 2 && m.attach_arg);
+    /* 1: taken, the registration not there yet. Not an error. */
+    m.rc = 1;
+    EXPECT_EQ(exec(0, "a3", "attach on"), OK_EMPTY("a3"));
+    m.rc = -EIO;
+    EXPECT_HAS(exec(0, "a4", "attach off"), ERR("a4", "failure"));
+    m.rc = 0;
+    EXPECT_HAS(exec(0, "a5", "attach"), ERR("a5", "invalid"));
+    EXPECT_HAS(exec(0, "a6", "attach maybe"), ERR("a6", "invalid"));
+    EXPECT_HAS(exec(0, "a7", "attach on now"), ERR("a7", "invalid"));
+    assert(m.attach_calls == 4);
+}
+
+static void test_data_connect_under_network_backoff(void)
+{
+    reset();
+    m.v.data_state = AT_DATA_INACTIVE;
+    m.rc = HOST_CONNECT_NW_BACKOFF(26);
+    EXPECT_HAS(exec(0, "b1", "data connect"), ERR("b1", "failure"));
+    EXPECT_HAS(exec(0, "b2", "data connect"), "5GSM cause #26");
+    assert(m.connect_calls == 2);
+}
+
 static void test_voice_errno_mapping(void)
 {
     static const struct { int rc; const char *code; } map[] = {
@@ -1533,6 +1604,9 @@ int main(void)
     test_data_connect_other_dnn_busy();
     test_data_disconnect_owned();
     test_data_disconnect_force();
+    test_ctl_data_off_keeps_registration();
+    test_ctl_attach_on_off();
+    test_data_connect_under_network_backoff();
     test_voice_errno_mapping();
     test_voice_answer_default_incoming();
     test_voice_hangup_default_live();

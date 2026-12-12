@@ -188,6 +188,14 @@ def cmd_data_disconnect(client, args):
     return res, ["data disconnect requested"]
 
 
+def cmd_data_switch(client, args):
+    return client.request("data", args.on), ["data %s" % args.on]
+
+
+def cmd_attach(client, args):
+    return client.request("attach", args.on), ["attach %s" % args.on]
+
+
 def cmd_voice_list(client, args):
     res = client.request("voice", "list")
     return res, show_lines(res.get("calls"))
@@ -270,6 +278,9 @@ COMMANDS = {
     "diag crypto": cmd_diag_crypto,
     "data connect": cmd_data_connect,
     "data disconnect": cmd_data_disconnect,
+    "data on": cmd_data_switch,
+    "data off": cmd_data_switch,
+    "attach": cmd_attach,
     "voice list": cmd_voice_list,
     "voice dial": cmd_voice_dial,
     "voice answer": cmd_voice_answer,
@@ -668,6 +679,13 @@ def build_parser():
     opt = add(dsub, "disconnect")
     opt.add_argument("--force", action="store_true",
                    help="also when the MBIM host owns the session")
+    opt = add(dsub, "on", help="data switch on (the usual rules bring the session back)")
+    opt.set_defaults(on="on")
+    opt = add(dsub, "off", help="data switch off: release the host's session, keep the "
+              "registration")
+    opt.set_defaults(on="off")
+    opt = add(sub, "attach", help="the host's attach wish (as AT+CGATT=1|0)")
+    opt.add_argument("on", choices=["on", "off"])
     voice = add(sub, "voice", help="IMS calls")
     vsub = voice.add_subparsers(dest="sub", required=True, metavar="ACTION")
     add(vsub, "list")
