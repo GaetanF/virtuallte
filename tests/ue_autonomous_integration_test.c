@@ -364,10 +364,50 @@ struct loopback {
      * accepts). */
     int internet_reject_cause, internet_reject_ie;
     int internet_requests;   /* Establishment Requests for PSI 1 seen */
+    /* A core that holds the Accept of the host's data session. */
+    bool hold_internet, accept_held;
+    uint8_t held_psi, held_pti;
     /* A core that answers a Registration Request with a plain Registration
      * Reject of this 5GMM cause (0: it does not). */
     int reg_reject_cause, reg_rejects;
 };
+
+/* The core's Accept of a PDU session establishment (psi, pti of the request). */
+static void loopback_send_est_accept(struct loopback *lb, uint8_t psi, uint8_t pti)
+{
+    /* Authorized QoS rules (§9.11.4.13): the default rule, QRI 1, create,
+     * DQR, one bidirectional match-all filter, precedence 255, QFI 1;
+     * Session-AMBR (§9.11.4.14): 1000 Mbps each way; Authorized QoS flow
+     * descriptions (IEI 79H, §9.11.4.12): QFI 1, create, E bit, one
+     * parameter, the 5QI (01H, one octet) 9. A default rule on QFI 1
+     * with no description would be a GBR flow without one, QFI 1 read
+     * as a 5QI (§6.4.1.3 b) 4). */
+    uint8_t accept[] = { 0x7e,0,NAS_MSG_DL_NAS_TRANSPORT,1,0,39,
+                         0x2e,psi,pti,NAS_MSG_PDU_SESSION_EST_ACCEPT,
+                         1,
+                         0,9, 1,0,6,0x31,0x31,1,1,0xff,1,
+                         6, 6,3,0xe8,6,3,0xe8,
+                         0x29,5,1,10,0,0,1,
+                         0x79,0,6, 1,0x20,0x41,1,1,9 };
+    send_protected(lb->fd, &lb->ue, 2, lb->seq++, accept, sizeof(accept),
+                   &lb->keys);
+    if (psi == 1) {
+        lb->internet = true;
+        lb->internet_est++;
+    } else {
+        lb->ims = true;
+        lb->ims_psi = psi;
+    }
+}
+
+/* A core that holds the Accept of the host's data session (the request is
+ * counted, nothing answers it) until the test lets it go. */
+static void loopback_release_accept(struct loopback *lb)
+{
+    assert(lb->accept_held);
+    lb->accept_held = false;
+    loopback_send_est_accept(lb, lb->held_psi, lb->held_pti);
+}
 
 static void loopback_auth(struct loopback *lb)
 {
@@ -786,29 +826,13 @@ static void loopback_handle(struct loopback *lb, const uint8_t *wire,
         }
         if (psi != 1)
             lb->ims_requests++;
-        /* Authorized QoS rules (§9.11.4.13): the default rule, QRI 1, create,
-         * DQR, one bidirectional match-all filter, precedence 255, QFI 1;
-         * Session-AMBR (§9.11.4.14): 1000 Mbps each way; Authorized QoS flow
-         * descriptions (IEI 79H, §9.11.4.12): QFI 1, create, E bit, one
-         * parameter, the 5QI (01H, one octet) 9. A default rule on QFI 1
-         * with no description would be a GBR flow without one, QFI 1 read
-         * as a 5QI (§6.4.1.3 b) 4). */
-        uint8_t accept[] = { 0x7e,0,NAS_MSG_DL_NAS_TRANSPORT,1,0,39,
-                             0x2e,psi,pti,NAS_MSG_PDU_SESSION_EST_ACCEPT,
-                             1,
-                             0,9, 1,0,6,0x31,0x31,1,1,0xff,1,
-                             6, 6,3,0xe8,6,3,0xe8,
-                             0x29,5,1,10,0,0,1,
-                             0x79,0,6, 1,0x20,0x41,1,1,9 };
-        send_protected(lb->fd, &lb->ue, 2, lb->seq++, accept, sizeof(accept),
-                       &lb->keys);
-        if (psi == 1) {
-            lb->internet = true;
-            lb->internet_est++;
-        } else {
-            lb->ims = true;
-            lb->ims_psi = psi;
+        if (psi == 1 && lb->hold_internet) {
+            lb->accept_held = true;
+            lb->held_psi = psi;
+            lb->held_pti = pti;
+            return;
         }
+        loopback_send_est_accept(lb, psi, pti);
     } else if (lb->security && plen >= 10 && plain[2] == 0x67 &&
                plain[6] == 0x2e &&
                plain[9] == NAS_MSG_PDU_SESSION_RELEASE_REQUEST) {
@@ -3076,6 +3100,183 @@ static void test_connect_under_network_backoff_answers_the_cause(void)
     close(lb.fd);
 }
 
+
+static bool accept_is_held(const struct loopback *lb)
+{
+    return lb->accept_held;
+}
+
+static int g_wakes;
+
+static void count_wake(void *arg)
+{
+    (void)arg;
+    __atomic_add_fetch(&g_wakes, 1, __ATOMIC_RELAXED);
+}
+
+/* A UE registered with its IMS session up and the Accept of the host's data
+ * session held by the core: the host's Set has been waiting (and, in these
+ * scenarios, its deadline has passed: the engine knows nothing of that). */
+static void start_with_a_held_accept(struct loopback *lb)
+{
+    start_ue(lb, NULL);
+    assert(loopback_pump(lb, 10000, accept_is_held));
+    (void)loopback_pump(lb, 100, NULL);
+    (void)drain_indications(NULL, 0);
+    assert(lb->internet_requests == 1 && !lb->internet);
+}
+
+/* Pumps ms and polls every few ms, returns whether the host session was ever
+ * seen with its user path; the indications read on the way are counted. */
+static bool pump_and_watch_up(struct loopback *lb, uint64_t ms, int *activated,
+                              int *deactivated)
+{
+    bool saw_up = false;
+    uint64_t end = ue_timers_now_ms() + ms;
+
+    while (ue_timers_now_ms() < end) {
+        enum mbim_bridge_indication ind;
+
+        (void)loopback_pump(lb, 10, NULL);
+        assert(state_bridge_poll() == 0);
+        saw_up |= g_modem_state.data_up;
+        while ((ind = state_bridge_next_indication()) != MBIM_BRIDGE_IND_NONE) {
+            if (ind == MBIM_BRIDGE_IND_CONNECT_ACTIVATED)
+                (*activated)++;
+            if (ind == MBIM_BRIDGE_IND_CONNECT_DEACTIVATED)
+                (*deactivated)++;
+        }
+    }
+    return saw_up;
+}
+
+/*
+ * The Accept comes after the host gave up on its Set and the host still wants
+ * the session: it is announced once, when its user path is there, and the
+ * frontends are woken by the engine for it (the test polls only after a
+ * wake: no timer, the engine has no backstop here).
+ */
+static void test_late_accept_while_wanted_is_announced_once(void)
+{
+    struct loopback lb = { .seq = 1, .sub = &default_subscriber,
+                           .auth_failure_cause = -1, .hold_internet = true };
+    enum mbim_bridge_indication ind;
+    struct ue_engine_snapshot snap;
+    int wakes, act = 0, deact = 0;
+    uint64_t end;
+
+    start_with_a_held_accept(&lb);
+    assert(g_modem_state.data_desired);
+    assert(g_modem_state.data_state == MODEM_DATA_ACTIVATING);
+    state_bridge_set_wake(count_wake, NULL);
+    wakes = __atomic_load_n(&g_wakes, __ATOMIC_RELAXED);
+    loopback_release_accept(&lb);
+    assert(loopback_pump(&lb, 3000, internet_up));
+    end = ue_timers_now_ms() + 3000;
+    while (__atomic_load_n(&g_wakes, __ATOMIC_RELAXED) == wakes &&
+           ue_timers_now_ms() < end)
+        (void)loopback_pump(&lb, 5, NULL);
+    assert(__atomic_load_n(&g_wakes, __ATOMIC_RELAXED) > wakes);
+    assert(state_bridge_poll() == 0);
+    assert(g_modem_state.data_up && g_modem_state.data_desired);
+    assert(state_bridge_get_snapshot(&snap) == 0 && snap.host_up_available);
+    ind = state_bridge_next_indication();
+    assert(ind == MBIM_BRIDGE_IND_CONNECT_ACTIVATED);
+    while ((ind = state_bridge_next_indication()) != MBIM_BRIDGE_IND_NONE) {
+        assert(ind != MBIM_BRIDGE_IND_CONNECT_ACTIVATED);
+        assert(ind != MBIM_BRIDGE_IND_CONNECT_DEACTIVATED);
+    }
+    (void)pump_and_watch_up(&lb, 500, &act, &deact);
+    assert(act == 0 && deact == 0);
+    state_bridge_set_wake(NULL, NULL);
+    printf("  late Accept while the session is wanted: one Activated, the frontends woken ok\n");
+    state_bridge_shutdown_default();
+    close(lb.fd);
+}
+
+/*
+ * The host's explicit cancel while the establishment is under way (its
+ * Deactivate, +CGACT=0, the control socket, the MBIM Detach set), then the
+ * Accept: the session is released and the host is told neither Activated nor
+ * Deactivated, and the user path is never reported available. +CGATT=0 and
+ * the Detach set also drop the registration, and the Accept finds nothing.
+ */
+static void test_late_accept_after_a_cancel_is_released_and_not_announced(void)
+{
+    for (int how = 0; how < 3; how++) {
+        struct loopback lb = { .seq = 1, .sub = &default_subscriber,
+                               .auth_failure_cause = -1, .hold_internet = true };
+        struct ue_engine_snapshot snap;
+        int act = 0, deact = 0, rel;
+        bool saw_up;
+
+        start_with_a_held_accept(&lb);
+        rel = lb.releases;
+        if (how == 0)
+            assert(state_bridge_request_disconnect() == 0);   /* Deactivate, +CGACT=0 */
+        else if (how == 1)
+            assert(state_bridge_set_attach(false, false) == 0);   /* +CGATT=0 */
+        else
+            assert(state_bridge_set_attach(false, true) == 0);    /* MBIM Detach set */
+        loopback_release_accept(&lb);
+        saw_up = pump_and_watch_up(&lb, 3000, &act, &deact);
+        assert(!saw_up && act == 0 && deact == 0);
+        assert(state_bridge_get_snapshot(&snap) == 0);
+        assert(snap.sm_state == UE_SM_INACTIVE && !snap.host_up_available);
+        assert(!lb.internet || how != 0);
+        if (how == 0) {
+            /* The session was established and released by the UE. */
+            assert(lb.releases == rel + 1 && !snap.host_desired &&
+                   snap.mm_state == UE_MM_REGISTERED_HOME);
+        } else {
+            /* De-registered: nothing registers or establishes again; the
+             * wish is kept by +CGATT=0, ended by the Detach set. */
+            assert(snap.mm_state != UE_MM_REGISTERED_HOME);
+            assert(snap.host_desired == (how == 1));
+        }
+        state_bridge_shutdown_default();
+        close(lb.fd);
+    }
+    printf("  late Accept after a cancel (Deactivate, +CGATT=0, Detach): released, nothing announced ok\n");
+}
+
+/*
+ * A host Activate refused at once under a network back-off keeps the wish:
+ * when the timer ends and the session comes up it is announced once; if the
+ * host deactivated meanwhile, the session never comes.
+ */
+static void test_backoff_refusal_late_session_announced_once_or_never(void)
+{
+    for (int cancel = 0; cancel < 2; cancel++) {
+        struct loopback lb = { .seq = 1, .sub = &default_subscriber,
+                               .auth_failure_cause = -1, .internet_reject_cause = 26,
+                               .internet_reject_ie = 0x62 };
+        int act = 0, deact = 0, asked;
+        bool saw_up;
+
+        start_ue(&lb, NULL);
+        assert(loopback_pump(&lb, 10000, internet_asked));
+        (void)loopback_pump(&lb, 100, NULL);
+        (void)drain_indications(NULL, 0);
+        asked = lb.internet_requests;
+        assert(state_bridge_request_disconnect() == 0);
+        assert(state_bridge_request_connect("internet") == HOST_CONNECT_NW_BACKOFF(26));
+        assert(state_bridge_poll() == 0 && g_modem_state.data_desired);
+        if (cancel)
+            assert(state_bridge_request_disconnect() == 0);
+        lb.internet_reject_cause = 0;
+        saw_up = pump_and_watch_up(&lb, 9000, &act, &deact);
+        if (cancel) {
+            assert(!saw_up && act == 0 && lb.internet_requests == asked);
+        } else {
+            assert(saw_up && act == 1 && deact == 0 && lb.internet_requests == asked + 1);
+        }
+        state_bridge_shutdown_default();
+        close(lb.fd);
+    }
+    printf("  refused under a back-off: the late session is announced once, never after a cancel ok\n");
+}
+
 /*
  * The operator's data switch releases the host's session and keeps the
  * registration, the IMS session and the wish; switched on, the engine's
@@ -3713,6 +3914,9 @@ int main(void)
     test_cgatt0_keeps_the_data_wish_unlike_mbim_detach();
     test_ctl_data_off_keeps_registration_on_the_bridge();
     test_connect_under_network_backoff_answers_the_cause();
+    test_late_accept_while_wanted_is_announced_once();
+    test_late_accept_after_a_cancel_is_released_and_not_announced();
+    test_backoff_refusal_late_session_announced_once_or_never();
     test_indication_order_synthetic();
     test_connect_waits_for_the_user_path();
     test_down_up_between_polls_one_pair_synthetic();

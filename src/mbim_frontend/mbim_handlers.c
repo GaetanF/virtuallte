@@ -1157,6 +1157,8 @@ static bool handle_connect(const uint8_t *cmd, uint32_t cmd_len,
         if (d.status == MBIM_STATUS_SUCCESS && req.activate) {
             state->connect_session_id = req.session_id;
             state->connect_session_bound = true;
+            state->connect_wish = true;
+            state->connect_wish_id = req.session_id;
         }
         if (d.status != MBIM_STATUS_SUCCESS)
             LOG_WRN(MBIM, "CONNECT set refused status=0x%08x", d.status);
@@ -1172,6 +1174,7 @@ static bool handle_connect(const uint8_t *cmd, uint32_t cmd_len,
         if (actions && actions->request_disconnect)
             (void)actions->request_disconnect(actions->user);
         state->connect_session_bound = false;
+        state->connect_wish = false;        /* the host cancelled it */
         if (d.action == MBIM_CONNECT_ACT_STOP &&
             connect_defer(cmd, state, &req, deferred, resp_len))
             return true;
@@ -1182,6 +1185,14 @@ static bool handle_connect(const uint8_t *cmd, uint32_t cmd_len,
     case MBIM_CONNECT_ACT_START:
         rc = (actions && actions->request_connect)
                  ? actions->request_connect(actions->user, d.dnn) : -1;
+        /* The engine took the wish (a Set the network's back-off holds is
+         * taken too): a session that comes up later, after this Set was
+         * answered a failure, is announced to this SessionId while the wish
+         * stands. */
+        if (rc == 0 || host_connect_nw_backoff_cause(rc)) {
+            state->connect_wish = true;
+            state->connect_wish_id = req.session_id;
+        }
         if (host_connect_nw_backoff_cause(rc)) {
             /* A back-off timer of the network holds the request: a failure
              * whose InformationBuffer carries the 5GSM cause in NwError (the

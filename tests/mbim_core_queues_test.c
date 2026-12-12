@@ -2452,13 +2452,13 @@ static void test_ip_configuration_needs_an_active_data_state(void)
 
 /* A host CONNECT Set through the real handler; the engine's request is the
  * fake of the test, which counts it. */
-static int g_connect_requests, g_disconnect_requests;
+static int g_connect_requests, g_disconnect_requests, g_connect_rc;
 
 static int test_request_connect(void *u, const char *apn)
 {
     (void)u; (void)apn;
     g_connect_requests++;
-    return 0;
+    return g_connect_rc;
 }
 
 static int test_request_disconnect(void *u)
@@ -2882,6 +2882,190 @@ static void test_connect_set_through_the_handler_and_the_slot(void)
     printf("  CONNECT Set through the handler: BUSY for its SessionId, one answer ok\n");
 }
 
+/* One poll of the bridge for a registered UE whose host session is as given;
+ * the modem state follows it as the real poll would set it. */
+static void poll_session_synth(bool active, bool up, uint32_t gen, bool desired)
+{
+    struct ue_engine_snapshot s = synth_conn(active, up, gen, 0);
+
+    s.host_desired = desired;
+    g_modem_state.data_state = active ? MODEM_DATA_ACTIVE : MODEM_DATA_ACTIVATING;
+    g_modem_state.data_up = active && up;
+    g_modem_state.data_session_gen = gen;
+    g_modem_state.data_desired = desired;
+    state_bridge_test_queue_indications(&s);
+}
+
+/*
+ * A CONNECT Set whose deadline passed (a failure, the binding dropped) while
+ * the host still wants the session: the session that comes up late is
+ * announced once, when its user path is there, to the SessionId the host
+ * asked with; no announcement for the closed Set's own transaction.
+ */
+static void test_late_accept_after_the_deadline_is_announced_once(void)
+{
+    struct modem_state saved = g_modem_state;
+    struct ue_engine_snapshot base = synth_conn(false, false, 3, 0);
+    struct mbim_deferred_command d = {0};
+    uint8_t info[MBIM_CONNECT_INFO_LEN];
+
+    drain_responses();
+    g_core_ctx.pending_lte_attach_status_ind = false;
+    g_connect_rc = 0;
+    g_modem_state.data_state = MODEM_DATA_ACTIVATING;
+    g_modem_state.data_up = false;
+    g_modem_state.data_desired = true;
+    g_modem_state.data_session_gen = 3;
+    g_modem_state.connect_session_bound = false;
+    g_modem_state.connect_wish = false;
+    g_modem_state.connect_told = false;
+    strcpy(g_modem_state.apn, "internet");
+    state_bridge_test_reset_indications(&base);
+    assert(host_connect_set(120, 4, true, false, &d) == 0 && d.pending);
+    test_store_deferred(&d, test_now_ms() - 1);         /* the host gave up */
+    core_complete_deferred_connect();
+    assert(!g_core_ctx.connect_pending && !g_modem_state.connect_session_bound);
+    assert_connect_done(120, MBIM_STATUS_FAILURE, 4, MBIM_ACTIVATION_STATE_DEACTIVATED);
+
+    poll_session_synth(true, false, 3, true);           /* the Accept, no path */
+    drain_pending_indications(-1);
+    assert(mbim_resp_queue_empty());
+    poll_session_synth(true, true, 3, true);            /* the path binds */
+    drain_pending_indications(-1);
+    next_connect_info(info);
+    assert(get_le32(info) == 4 && get_le32(info + 4) == MBIM_ACTIVATION_STATE_ACTIVATED);
+    assert(g_modem_state.connect_session_bound && g_modem_state.connect_told);
+    assert(mbim_resp_queue_empty());
+    poll_session_synth(true, true, 3, true);
+    drain_pending_indications(-1);
+    assert(mbim_resp_queue_empty() && connect_answers_after(2) == 0);
+    g_modem_state = saved;
+    printf("  late Accept after the host deadline: one Activated, with the path ok\n");
+}
+
+/*
+ * The host's explicit cancel (its Deactivate, the control socket, another
+ * writer's de-registration) or the loss of its session ends the wish: the
+ * session that comes up late is released by the engine and announced to
+ * nobody.
+ */
+static void test_late_accept_after_a_cancel_is_not_announced(void)
+{
+    struct modem_state saved = g_modem_state;
+    struct ue_engine_snapshot base = synth_conn(false, false, 3, 0);
+    struct mbim_deferred_command d = {0};
+
+    for (int how = 0; how < 3; how++) {
+        drain_responses();
+        g_core_ctx.pending_lte_attach_status_ind = false;
+        g_connect_rc = 0;
+        g_modem_state.data_state = MODEM_DATA_ACTIVATING;
+        g_modem_state.data_up = false;
+        g_modem_state.data_desired = true;
+        g_modem_state.data_session_gen = 3;
+        g_modem_state.connect_session_bound = false;
+        g_modem_state.connect_wish = false;
+        g_modem_state.connect_told = false;
+        strcpy(g_modem_state.apn, "internet");
+        state_bridge_test_reset_indications(&base);
+        assert(host_connect_set(121, 4, true, false, &d) == 0 && d.pending);
+        test_store_deferred(&d, test_now_ms() - 1);
+        core_complete_deferred_connect();
+        drain_responses();
+        if (how == 0) {
+            /* The host's Deactivate, after its Activate gave up. */
+            struct mbim_deferred_command d2 = {0};
+
+            (void)host_connect_set(122, 4, false, false, &d2);
+            drain_responses();
+            assert(!g_modem_state.connect_wish);    /* the frontend's own end */
+        } else if (how == 1) {
+            /* Another writer: the wish of the engine is gone, the
+             * frontend's record of its own is still there. */
+            assert(g_modem_state.connect_wish);
+        } else {
+            core_abandon_deferred_commands("USB reset");
+            assert(!g_modem_state.connect_wish);
+        }
+        poll_session_synth(true, true, 3, how == 0 || how == 2);
+        drain_pending_indications(-1);
+        assert(mbim_resp_queue_empty());
+        assert(!g_modem_state.connect_session_bound);
+    }
+    /* The bridge's own poll drops the record when the engine's wish is gone. */
+    {
+        struct ue_engine_snapshot snap, away = synth_conn(false, false, 3, 0);
+
+        pthread_mutex_lock(&g_default_bridge->engine_lock);
+        snap = g_default_bridge->engine.ctx.snapshot;
+        pthread_mutex_unlock(&g_default_bridge->engine_lock);
+        g_modem_state.connect_wish = true;
+        away.host_desired = true;
+        poke_snapshot(&away);
+        assert(state_bridge_poll() == 0 && g_modem_state.connect_wish);
+        away.host_desired = false;
+        poke_snapshot(&away);
+        assert(state_bridge_poll() == 0 && !g_modem_state.connect_wish);
+        poke_snapshot(&snap);
+        state_bridge_test_reset_indications(&snap);
+    }
+    g_modem_state = saved;
+    printf("  late Accept after a cancel or a lost host session: nothing announced ok\n");
+}
+
+/*
+ * A Set refused at once under a back-off of the network (the engine sends
+ * nothing) still records the host's wish: when the back-off ends and the
+ * session comes up it is announced once; a Deactivate first ends that.
+ */
+static void test_refused_under_backoff_announces_the_late_session(void)
+{
+    struct modem_state saved = g_modem_state;
+    struct ue_engine_snapshot base = synth_conn(false, false, 3, 0);
+    struct mbim_deferred_command d = {0};
+    uint8_t out[4096], info[MBIM_CONNECT_INFO_LEN];
+
+    for (int cancel = 0; cancel < 2; cancel++) {
+        drain_responses();
+        g_core_ctx.pending_lte_attach_status_ind = false;
+        g_modem_state.data_state = MODEM_DATA_INACTIVE;
+        g_modem_state.data_up = false;
+        g_modem_state.data_desired = true;
+        g_modem_state.data_session_gen = 3;
+        g_modem_state.connect_session_bound = false;
+        g_modem_state.connect_wish = false;
+        g_modem_state.connect_told = false;
+        strcpy(g_modem_state.apn, "internet");
+        state_bridge_test_reset_indications(&base);
+        g_connect_rc = HOST_CONNECT_NW_BACKOFF(26);
+        assert(host_connect_set(123, 4, true, false, &d) == 84 && !d.pending);
+        assert(mbim_resp_dequeue(out) == 84 && get_le32(out + 40) == MBIM_STATUS_FAILURE &&
+               get_le32(out + 48 + 32) == 26);
+        assert(!g_modem_state.connect_session_bound);
+        g_connect_rc = 0;
+        if (cancel) {
+            struct mbim_deferred_command d2 = {0};
+
+            (void)host_connect_set(124, 4, false, false, &d2);
+            drain_responses();
+            g_modem_state.data_desired = false;
+        }
+        poll_session_synth(true, true, 3, !cancel);
+        drain_pending_indications(-1);
+        if (cancel) {
+            assert(mbim_resp_queue_empty());
+            continue;
+        }
+        next_connect_info(info);
+        assert(get_le32(info) == 4 && get_le32(info + 4) == MBIM_ACTIVATION_STATE_ACTIVATED);
+        poll_session_synth(true, true, 3, true);
+        drain_pending_indications(-1);
+        assert(mbim_resp_queue_empty());
+    }
+    g_modem_state = saved;
+    printf("  Set refused under a back-off: the late session is announced once, none after a Deactivate ok\n");
+}
+
 /* A DNS server of 0.0.0.0 is no DNS server: the configuration says none
  * (availability bit and count), the query and the indication alike. */
 static void test_zero_dns_is_not_announced(void)
@@ -2979,6 +3163,9 @@ int main(void)
     test_zero_dns_is_not_announced();
     test_connect_one_final_response_every_order();
     test_connect_set_through_the_handler_and_the_slot();
+    test_late_accept_after_the_deadline_is_announced_once();
+    test_late_accept_after_a_cancel_is_not_announced();
+    test_refused_under_backoff_announces_the_late_session();
     test_attach_ops_keep_the_data_wish_and_mbim_detach_does_not();
     test_connect_set_waits_for_the_user_path();
     test_immediate_reply_is_the_one_announcement();

@@ -1184,6 +1184,10 @@ int state_bridge_poll(void)
     bridge_publish_registration(snap);
     g_modem_state.data_session_gen = snap->host_session_gen;
     g_modem_state.data_desired = snap->host_desired;
+    /* The wish the host made through MBIM follows the engine's: another
+     * writer taking it away ends it. */
+    if (!snap->host_desired)
+        g_modem_state.connect_wish = false;
     g_modem_state.data_up =
         snap->sm_state == UE_SM_ACTIVE && snap->host_up_available;
     /* A session that never ended has no end to attribute (reason 0 is a

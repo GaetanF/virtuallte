@@ -294,8 +294,10 @@ void core_abandon_deferred_commands(const char *reason)
     core_abandon_deferred_connect(reason);
     core_abandon_deferred_packet_service(reason);
     /* The SessionId belonged to the dead host session; the next host binds
-     * its own (the data PDU itself is left as it is). */
+     * its own (the data PDU itself is left as it is), and a wish made for
+     * the dead host's SessionId is not announced to the next. */
     g_modem_state.connect_session_bound = false;
+    g_modem_state.connect_wish = false;
 }
 
 bool core_connect_pending(void)
@@ -1441,9 +1443,19 @@ static void core_store_incoming_sms(void)
 static void core_announce_connect_activated(int fd, uint32_t gen)
 {
     if (!g_modem_state.connect_session_bound) {
-        LOG_DBG(CORE, "CONNECT Activated (generation %u): no host session",
-                (unsigned)gen);
-        return;
+        /* The host's Set was answered a failure (its deadline, a reject, a
+         * back-off) but it still wants the session, and the session comes up
+         * now: it is the host's, announced to the SessionId it asked with. */
+        if (g_modem_state.connect_wish && g_modem_state.data_desired) {
+            g_modem_state.connect_session_id = g_modem_state.connect_wish_id;
+            g_modem_state.connect_session_bound = true;
+            LOG_DBG(CORE, "CONNECT Activated (generation %u): the host's late session",
+                    (unsigned)gen);
+        } else {
+            LOG_DBG(CORE, "CONNECT Activated (generation %u): no host session",
+                    (unsigned)gen);
+            return;
+        }
     }
     if (g_modem_state.connect_told && g_modem_state.connect_told_gen == gen) {
         LOG_DBG(CORE, "CONNECT Activated (generation %u): already told",
