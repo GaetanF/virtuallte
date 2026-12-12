@@ -479,6 +479,21 @@ static void test_cfun_reads_back_the_level_set(void)
     expect("AT+CFUN?", "\r\n+CFUN: 4\r\n\r\nOK\r\n");
 }
 
+/* The "switched off with +CFUN=0" memory ends with any radio on, whoever
+ * switched it on: off again by another frontend reads 4, with no +CFUN? read
+ * in between. */
+static void test_cfun_zero_memory_ends_with_any_radio_on(void)
+{
+    reset_modem();
+    new_session();
+    expect("AT+CFUN=0", "\r\nOK\r\n");
+    m.v.radio_on = true;                        /* on by another frontend */
+    tick(2);
+    m.v.radio_on = false;                       /* and off again */
+    tick(2);
+    expect("AT+CFUN?", "\r\n+CFUN: 4\r\n\r\nOK\r\n");
+}
+
 /* Airplane mode: +CGACT=1 asks nothing of the modem while the radio is off
  * (+CME ERROR 30, as +CGATT=1) and takes no wish. */
 static void test_cgact_with_the_radio_off(void)
@@ -1723,6 +1738,7 @@ int main(void)
     test_cgerep_mode0_keeps_the_last_eight();
     test_cgev_session_up_at_the_first_tick_is_not_reported();
     test_cfun_reads_back_the_level_set();
+    test_cfun_zero_memory_ends_with_any_radio_on();
     test_cgact_with_the_radio_off();
     test_cgact_waiting_when_the_radio_goes_off();
     test_cgev_radio_cycle();

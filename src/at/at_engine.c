@@ -2298,6 +2298,9 @@ uint64_t at_engine_tick(struct at_engine *at, uint64_t now_ms)
      * every change (the EP0 loop is woken by them), so they leave at once,
      * in the order seen, and only between responses (flush_urcs). */
     view(at, &v);
+    /* The "switched off with +CFUN=0" memory ends with any radio on. */
+    if (v.radio_on)
+        at->cfun_zero = false;
     poll_registration(at, &v);
     poll_session(at, &v);
     for (int i = 0; i < CALLS_MAX; i++)
