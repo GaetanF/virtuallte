@@ -358,6 +358,7 @@ struct loopback {
      * accepts) with a Back-off timer value (GPRS timer 3 byte, -1 none). */
     int ims_reject_cause, ims_reject_ie;
     int ims_requests;        /* IMS Establishment Requests seen */
+    uint8_t ims_psi;         /* the PSI the UE gave its IMS session */
     /* A core that refuses the host's data session: the 5GSM cause (0: it
      * accepts). */
     int internet_reject_cause;
@@ -800,6 +801,7 @@ static void loopback_handle(struct loopback *lb, const uint8_t *wire,
             lb->internet_est++;
         } else {
             lb->ims = true;
+            lb->ims_psi = psi;
         }
     } else if (lb->security && plen >= 10 && plain[2] == 0x67 &&
                plain[6] == 0x2e &&
@@ -2497,18 +2499,24 @@ static bool host_ip_moved(const struct loopback *lb)
 
 /* The network's Modification Command for the host's session, with only an
  * extended protocol configuration options IE: the DNS server it carries. */
-static void send_mod_command_dns(struct loopback *lb, const uint8_t dns[4])
+static void send_mod_command_dns_psi(struct loopback *lb, uint8_t psi,
+                                     const uint8_t dns[4])
 {
     uint8_t epco[8] = { 0x80, 0x00, 0x0D, 0x04, dns[0], dns[1], dns[2], dns[3] };
     uint8_t sm[32], nas[64];
-    int sn = nb_sm_mod_command(sm, sizeof(sm), 1, 0, NULL, 0, NULL, 0, epco,
+    int sn = nb_sm_mod_command(sm, sizeof(sm), psi, 0, NULL, 0, NULL, 0, epco,
                                sizeof(epco));
     int n;
 
     assert(sn > 0);
-    n = nb_dl_nas_transport_sm(nas, sizeof(nas), 1, sm, (size_t)sn, -1);
+    n = nb_dl_nas_transport_sm(nas, sizeof(nas), psi, sm, (size_t)sn, -1);
     assert(n > 0);
     send_protected(lb->fd, &lb->ue, 2, lb->seq++, nas, (size_t)n, &lb->keys);
+}
+
+static void send_mod_command_dns(struct loopback *lb, const uint8_t dns[4])
+{
+    send_mod_command_dns_psi(lb, 1, dns);
 }
 
 /*
@@ -2565,6 +2573,44 @@ static void test_new_address_configuration_queues_ip_config(void)
     close(lb.fd);
     printf("  a new DNS under the session: one IP_CONFIGURATION, the same "
            "again none ok\n");
+}
+
+/*
+ * The IMS session's Modification Command with another DNS server is the IMS
+ * session's: the host's address configuration generation and the Internet
+ * session's DNS stay as they are, and the host is told nothing.
+ */
+static void test_ims_mod_command_dns_leaves_the_host_session(void)
+{
+    struct loopback lb = { .seq = 1, .sub = &default_subscriber,
+                           .auth_failure_cause = -1 };
+    enum mbim_bridge_indication seq[16];
+    uint32_t args[16];
+    struct ue_engine_snapshot before, after;
+    const uint8_t dns_ims[4] = { 7, 7, 7, 7 };
+    int n;
+
+    start_ue(&lb, NULL);
+    assert(loopback_pump(&lb, 10000, both_up));
+    assert(loopback_pump(&lb, 100, NULL));
+    (void)drain_with_args(seq, args, 16);
+    assert(lb.ims_psi >= 2 && lb.ims_psi <= 15);
+    assert(state_bridge_get_snapshot(&before) == 0);
+    assert(memcmp(before.ip.dns1, dns_ims, 4) != 0);
+
+    send_mod_command_dns_psi(&lb, lb.ims_psi, dns_ims);
+    assert(loopback_pump(&lb, 1500, NULL));
+    n = drain_with_args(seq, args, 16);
+    assert(n == 0);
+    assert(state_bridge_get_snapshot(&after) == 0);
+    assert(after.host_ip_gen == before.host_ip_gen);
+    assert(!memcmp(after.ip.dns1, before.ip.dns1, 4));
+    assert(after.host_session_gen == before.host_session_gen);
+    assert(after.sm_state == UE_SM_ACTIVE);
+    state_bridge_shutdown_default();
+    close(lb.fd);
+    printf("  an IMS Modification Command's DNS: the host session and its "
+           "address generation untouched ok\n");
 }
 
 /* The session ends and is established again (the same one asked for): its
@@ -3081,6 +3127,16 @@ static void test_down_up_between_polls_one_pair_synthetic(void)
     s.host_up_available = true;
     queue_synth(&s, seq, &n);
     EXPECT_IND(seq, n, I_IP);
+    /* Exactly once: the same state again, and the path lost and back with
+     * no new change, tell nothing more. */
+    queue_synth(&s, seq, &n);
+    assert(n == 0);
+    s.host_up_available = false;
+    queue_synth(&s, seq, &n);
+    assert(n == 0);
+    s.host_up_available = true;
+    queue_synth(&s, seq, &n);
+    assert(n == 0);
     printf("  down and up between polls: one Deactivated, one Activated ok\n");
     stop_synthetic(&lb);
 }
@@ -3416,6 +3472,7 @@ int main(void)
     test_release_command_queues_connect_deactivated();
     test_release_then_refusal_between_polls();
     test_new_address_configuration_queues_ip_config();
+    test_ims_mod_command_dns_leaves_the_host_session();
     test_reestablished_session_is_no_ip_change();
     test_packet_service_set_and_cgatt_agree();
     test_indication_order_synthetic();

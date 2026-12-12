@@ -2340,6 +2340,127 @@ static void test_ip_configuration_indication(void)
            "change, host session only ok\n");
 }
 
+/* A held-back change: the host's session has another address configuration
+ * while its user path is down, which is told once, when the path is back. */
+static void test_ip_configuration_held_while_the_path_is_down(void)
+{
+    struct modem_state saved = g_modem_state;
+    struct ue_engine_snapshot base = synth_conn(true, true, 2, 0);
+    struct ue_engine_snapshot s = base;
+    uint32_t w0, w1;
+
+    drain_responses();
+    g_core_ctx.pending_lte_attach_status_ind = false;
+    g_modem_state.connect_session_bound = true;
+    g_modem_state.connect_session_id = 3;
+    g_modem_state.connect_told = true;
+    g_modem_state.data_state = MODEM_DATA_ACTIVE;
+    state_bridge_test_reset_indications(&base);
+    state_bridge_test_queue_indications(&base);
+    drain_pending_indications(-1);
+    drain_responses();
+
+    s.host_ip_gen = base.host_ip_gen + 1;
+    s.host_up_available = false;
+    state_bridge_test_queue_indications(&s);
+    drain_pending_indications(-1);
+    assert(mbim_resp_queue_empty());
+    s.host_up_available = true;
+    state_bridge_test_queue_indications(&s);
+    drain_pending_indications(-1);
+    assert(next_ind_words(&w0, &w1) == MBIM_CID_IP_CONFIGURATION);
+    assert(mbim_resp_queue_empty());
+    state_bridge_test_queue_indications(&s);
+    drain_pending_indications(-1);
+    assert(mbim_resp_queue_empty());
+    g_modem_state = saved;
+    printf("  IP_CONFIGURATION held while the path is down: once, when it "
+           "is back ok\n");
+}
+
+/* A session that is gone by the time the indication is drained (the poll
+ * queued it, the data state has moved since) is not announced. */
+static void test_ip_configuration_needs_an_active_data_state(void)
+{
+    struct modem_state saved = g_modem_state;
+    struct ue_engine_snapshot base = synth_conn(true, true, 2, 0);
+    struct ue_engine_snapshot s = base;
+    static const enum modem_data_state states[] = {
+        MODEM_DATA_INACTIVE, MODEM_DATA_ACTIVATING, MODEM_DATA_DEACTIVATING
+    };
+
+    drain_responses();
+    g_core_ctx.pending_lte_attach_status_ind = false;
+    g_modem_state.connect_session_bound = true;
+    g_modem_state.connect_session_id = 3;
+    g_modem_state.connect_told = true;
+    for (size_t i = 0; i < sizeof(states) / sizeof(states[0]); i++) {
+        g_modem_state.data_state = MODEM_DATA_ACTIVE;
+        state_bridge_test_reset_indications(&base);
+        state_bridge_test_queue_indications(&base);
+        drain_pending_indications(-1);
+        drain_responses();
+        s.host_ip_gen++;
+        state_bridge_test_queue_indications(&s);
+        g_modem_state.data_state = states[i];
+        drain_pending_indications(-1);
+        assert(mbim_resp_queue_empty());
+    }
+    g_modem_state = saved;
+    printf("  IP_CONFIGURATION: nothing while the data state is not active ok\n");
+}
+
+/* A DNS server of 0.0.0.0 is no DNS server: the configuration says none
+ * (availability bit and count), the query and the indication alike. */
+static void test_zero_dns_is_not_announced(void)
+{
+    struct modem_state saved = g_modem_state;
+    uint8_t out[4096], q[4096], cmd[48] = {0};
+    struct mbim_handler_actions a = {0};
+    uint32_t qlen = 0, n;
+
+    drain_responses();
+    g_modem_state.connect_session_bound = true;
+    g_modem_state.connect_session_id = 3;
+    g_modem_state.data_state = MODEM_DATA_ACTIVE;
+    memcpy(g_modem_state.ip.ipv4_addr, (uint8_t[]){ 10, 45, 0, 7 }, 4);
+    memcpy(g_modem_state.ip.ipv4_gw, (uint8_t[]){ 10, 45, 0, 1 }, 4);
+    memset(g_modem_state.ip.ipv4_dns1, 0, 4);
+    g_modem_state.ip.mtu = 1400;
+    assert(mbim_indications_emit_ip_configuration(
+        mbim_enqueue_indication_blob, &(int){ -1 }, 3, &g_modem_state));
+    n = (uint32_t)mbim_resp_dequeue(out);
+    assert(n == 44 + MBIM_IP_CONFIGURATION_LEN);
+    /* Address, gateway and MTU are still there (Table 10-105 bits 0, 1, 3). */
+    assert((get_le32(out + 44 + 4) & 0xb) == 0xb);
+    assert((get_le32(out + 44 + 4) & 0x4) == 0);            /* no DNS info */
+    assert(get_le32(out + 44 + 36) == 0);                   /* DnsCount */
+    assert(get_le32(out + 44 + 40) == 0);                   /* DnsOffset */
+    assert(get_le32(out + 44 + 12) == 1);                   /* one address */
+    assert(get_le32(out + 44 + 52) == 1400);
+
+    put_le32(cmd, MBIM_COMMAND_MSG);
+    put_le32(cmd + 4, 48);
+    put_le32(cmd + 8, 9);
+    put_le32(cmd + 12, 1);
+    memcpy(cmd + 20, UUID_BASIC_CONNECT, 16);
+    put_le32(cmd + 36, MBIM_CID_IP_CONFIGURATION);
+    assert(mbim_handlers_handle_command(cmd, 48, &g_modem_state, &a, q, &qlen,
+                                        NULL, NULL));
+    assert(qlen == 48 + MBIM_IP_CONFIGURATION_LEN);
+    assert(!memcmp(q + 48, out + 44, MBIM_IP_CONFIGURATION_LEN));
+
+    /* A real server is announced as before. */
+    memcpy(g_modem_state.ip.ipv4_dns1, (uint8_t[]){ 8, 8, 4, 4 }, 4);
+    assert(mbim_indications_emit_ip_configuration(
+        mbim_enqueue_indication_blob, &(int){ -1 }, 3, &g_modem_state));
+    assert(mbim_resp_dequeue(out) > 0);
+    assert((get_le32(out + 44 + 4) & 0x4) == 0x4);
+    assert(get_le32(out + 44 + 36) == 1);
+    g_modem_state = saved;
+    printf("  a DNS of 0.0.0.0 is not announced as a DNS server ok\n");
+}
+
 int main(void)
 {
     modem_state_init_defaults(&g_modem_state);
@@ -2381,6 +2502,9 @@ int main(void)
     test_connect_indications_need_a_host_binding();
     test_connect_activated_once_per_generation();
     test_ip_configuration_indication();
+    test_ip_configuration_held_while_the_path_is_down();
+    test_ip_configuration_needs_an_active_data_state();
+    test_zero_dns_is_not_announced();
     test_init_failure();
     state_bridge_shutdown_default();
     return 0;

@@ -1087,7 +1087,12 @@ static void bridge_queue_indications(struct state_bridge *b,
     }
 
     /* A session the host was told was up has ended (its generation moved,
-     * or it is plainly inactive). */
+     * or it is plainly inactive). host_end_cause is the cause of the end
+     * that generation counted: an established session leaves ACTIVE only
+     * through engine_drop_host_session, which moves the generation with the
+     * cause, so the inactive branch alone (no generation move) is not
+     * expected to be reached with a session told Activated; were it, the
+     * cause read here would be that of an earlier end. */
     if (b->pub.connect_active &&
         (ended || s->sm_state == UE_SM_INACTIVE)) {
         ind_enqueue_arg(b, MBIM_BRIDGE_IND_CONNECT_DEACTIVATED,
