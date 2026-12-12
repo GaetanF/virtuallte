@@ -249,6 +249,9 @@ struct ue_engine_snapshot {
     /* The host's attach wish (+CGATT, the MBIM packet service set): false
      * after a detach until the host attaches again. */
     bool host_attach_wanted;
+    /* A host de-registration taken (the attach wish already false) that the
+     * tick has not run yet: mm_state still reads REGISTERED until it does. */
+    bool host_dereg_pending;
     bool ims_desired;
     /* The IMS session's recovery, two states that are never one: the UE's
      * own bounded cycle is over (it tries no more until a retry event or a

@@ -1532,6 +1532,7 @@ bool mbim_handlers_handle_command(const uint8_t *cmd,
              * Detaching (errata 10.5.10.1). */
             uint32_t action;
             bool attach;
+            int rc;
 
             if (ib_len < 4 || cmd_len < 52)
                 return mbim_status_only(resp, resp_len,
@@ -1553,16 +1554,21 @@ bool mbim_handlers_handle_command(const uint8_t *cmd,
             if (attach && !state->radio_sw_on)
                 return mbim_status_only(resp, resp_len,
                                         MBIM_STATUS_RADIO_POWER_OFF);
-            if (actions->packet_service_set(actions->user, attach) != 0)
+            /* The answer may have to wait: with no room to keep it, the
+             * wish is not taken. */
+            if (!deferred)
                 return mbim_status_only(resp, resp_len, MBIM_STATUS_FAILURE);
-            if (attach == state->registered) {
+            rc = actions->packet_service_set(actions->user, attach);
+            if (rc < 0)
+                return mbim_status_only(resp, resp_len, MBIM_STATUS_FAILURE);
+            /* The registered flag is the last poll's: an Attach that the
+             * engine says is not settled waits whatever it reads. */
+            if (attach == state->registered && !(attach && rc > 0)) {
                 /* Already in the requested state. */
                 attached = attach;
             } else {
                 /* The answer is the final state: it waits for the
                  * registration (attach) or its end (detach). */
-                if (!deferred)
-                    return mbim_status_only(resp, resp_len, MBIM_STATUS_FAILURE);
                 deferred->pending = true;
                 deferred->kind = MBIM_DEFERRED_PACKET_SERVICE;
                 deferred->tid = get_le32(&cmd[8]);

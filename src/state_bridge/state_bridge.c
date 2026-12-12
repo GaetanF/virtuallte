@@ -202,6 +202,17 @@ static void bridge_execute_commands(struct state_bridge *b)
             /* The host's attach wish: the same entry as +CGATT. */
             cmd->result = cmd->on ? ue_engine_request_attach(&b->engine)
                                   : ue_engine_request_deregistration(&b->engine);
+            /* An attach is settled only when the UE is registered and no
+             * de-registration of the host's is still to run: 1 says the
+             * registration is not there yet (or is about to end). */
+            if (cmd->result == 0 && cmd->on) {
+                const struct ue_engine_snapshot *s =
+                    ue_engine_snapshot(&b->engine);
+
+                if (s->mm_state != UE_MM_REGISTERED_HOME ||
+                    s->host_dereg_pending)
+                    cmd->result = 1;
+            }
             /* After the de-registration, whose local release has taken the
              * sessions already: no Release Request leaves for the wish. */
             if (cmd->result == 0 && !cmd->on && cmd->end_data_wish)
@@ -797,6 +808,7 @@ int state_bridge_poll(void)
      * REGISTERED.NO-CELL-AVAILABLE keeps it, the registration being kept. */
     g_modem_state.packet_attached = g_modem_state.registered;
     g_modem_state.attach_wanted = snap->host_attach_wanted;
+    g_modem_state.dereg_pending = snap->host_dereg_pending;
     g_modem_state.serving_connected = g_modem_state.registered;
     g_modem_state.connect_activated = (snap->sm_state == UE_SM_ACTIVE);
     switch (snap->sm_state) {

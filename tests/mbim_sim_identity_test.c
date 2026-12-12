@@ -206,6 +206,41 @@ static void test_packet_service_set_detach_deregisters(void)
     assert(rd32(resp + 48 + 8) == 0);
 }
 
+/* The registered flag is the last poll's: when the engine says the
+ * registration is going away (a de-registration taken but not polled), an
+ * Attach is not answered Attached at once; it waits like any other. */
+static void test_packet_service_set_attach_during_dereg_waits(void)
+{
+    struct modem_state st;
+    struct ps_calls calls = { .result = 1 };
+    struct mbim_deferred_command d = {0};
+
+    modem_state_init_defaults(&st);
+    st.radio_sw_on = true;
+    st.registered = true;
+    st.packet_attached = true;
+    assert(run_ps_set(&st, 0, &calls, false, &d) == 0xffffffffu);
+    assert(calls.calls == 1 && calls.attach);
+    assert(d.pending && d.kind == MBIM_DEFERRED_PACKET_SERVICE && d.activate);
+    assert(rlen == 0);
+}
+
+/* Without room to keep the answer, the set is refused before the engine
+ * takes the host's wish. */
+static void test_packet_service_set_without_storage_changes_nothing(void)
+{
+    struct modem_state st;
+    struct ps_calls calls = {0};
+
+    modem_state_init_defaults(&st);
+    st.radio_sw_on = true;
+    st.registered = false;
+    assert(run_ps_set(&st, 0, &calls, false, NULL) == MBIM_STATUS_FAILURE);
+    assert(calls.calls == 0 && rlen == 48);
+    assert(run_ps_set(&st, 1, &calls, false, NULL) == MBIM_STATUS_FAILURE);
+    assert(calls.calls == 0 && rlen == 48);
+}
+
 static void test_packet_service_set_refusals(void)
 {
     struct modem_state st;
@@ -293,6 +328,8 @@ int main(void)
     test_packet_service_set_attach_when_deregistered_registers();
     test_packet_service_set_attach_when_registered_answers_attached();
     test_packet_service_set_detach_deregisters();
+    test_packet_service_set_attach_during_dereg_waits();
+    test_packet_service_set_without_storage_changes_nothing();
     test_packet_service_set_refusals();
     test_packet_service_set_attach_radio_off();
     test_provisioned_contexts_type_internet();

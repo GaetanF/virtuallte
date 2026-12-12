@@ -2350,7 +2350,8 @@ static void test_packet_service_set_and_cgatt_agree(void)
     lb.setup = lb.setup_complete = lb.auth = lb.security = false;
     lb.internet = lb.ims = false;
     est = lb.internet_est;
-    assert(state_bridge_set_attach(true, true) == 0);
+    /* 1: taken, but the registration is not there yet. */
+    assert(state_bridge_set_attach(true, true) == 1);
     assert(loopback_pump(&lb, 10000, registered_now));
     assert(lb.registration_requests > regs);
     /* The attach registers and the IMS session follows its own wish; the

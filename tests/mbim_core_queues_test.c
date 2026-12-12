@@ -851,6 +851,7 @@ static void test_deferred_packet_service_attach(void)
     drain_responses();
 
     /* Not registered yet: nothing is answered. */
+    g_modem_state.radio_sw_on = true;
     g_modem_state.packet_attached = false;
     g_modem_state.attach_wanted = true;
     arm_deferred_ps(70, true, test_now_ms() + 60000);
@@ -863,6 +864,35 @@ static void test_deferred_packet_service_attach(void)
     assert_packet_service_done(70, MBIM_STATUS_SUCCESS, 2);
     core_complete_deferred_packet_service();
     assert(mbim_resp_queue_empty());
+
+    /* A de-registration taken but not yet run: the registered flag read is
+     * the one that is going away, so Attached is not answered on it. */
+    g_modem_state.packet_attached = true;
+    g_modem_state.dereg_pending = true;
+    arm_deferred_ps(74, true, test_now_ms() + 60000);
+    core_complete_deferred_packet_service();
+    assert(g_core_ctx.packet_service_pending && mbim_resp_queue_empty());
+    g_modem_state.dereg_pending = false;
+    g_modem_state.packet_attached = false;
+    core_complete_deferred_packet_service();
+    assert(g_core_ctx.packet_service_pending && mbim_resp_queue_empty());
+    g_modem_state.packet_attached = true;
+    core_complete_deferred_packet_service();
+    assert(!g_core_ctx.packet_service_pending);
+    assert_packet_service_done(74, MBIM_STATUS_SUCCESS, 2);
+
+    /* The radio switched off while the Attach waits: answered at once,
+     * RADIO_POWER_OFF, not a failure at the deadline. */
+    g_modem_state.radio_sw_on = true;
+    g_modem_state.packet_attached = false;
+    arm_deferred_ps(75, true, test_now_ms() + 60000);
+    core_complete_deferred_packet_service();
+    assert(g_core_ctx.packet_service_pending && mbim_resp_queue_empty());
+    g_modem_state.radio_sw_on = false;
+    core_complete_deferred_packet_service();
+    assert(!g_core_ctx.packet_service_pending);
+    assert_packet_service_done(75, MBIM_STATUS_RADIO_POWER_OFF, 4);
+    g_modem_state.radio_sw_on = true;
 
     /* The attach wish withdrawn meanwhile: a failure, still Detached. */
     g_modem_state.packet_attached = false;

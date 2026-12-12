@@ -352,7 +352,8 @@ static void core_complete_deferred_connect(void)
 }
 
 /* Answer a deferred packet service set: Attached once the UE is registered
- * (Attach), Detached once its registration has ended (Detach), a failure
+ * (Attach), Detached once its registration has ended (Detach),
+ * RADIO_POWER_OFF when the radio went off while an Attach waited, a failure
  * carrying the state as it is when the attach wish was withdrawn meanwhile
  * (a Detach set) or the deadline passed. The deadline ends the host's
  * transaction only; the wish and the registration attempts go on, and the
@@ -367,8 +368,16 @@ static void core_complete_deferred_packet_service(void)
         return;
     attach = g_core_ctx.packet_service_attach;
     attached = g_modem_state.packet_attached;
+    /* The registration read is the one a de-registration taken, not yet
+     * run, is about to end: not an answer to an Attach. */
+    if (attach && attached && g_modem_state.dereg_pending)
+        return;
     if (attach ? attached : !attached) {
         /* Done. */
+    } else if (attach && !g_modem_state.radio_sw_on) {
+        /* Nothing can attach with the radio off: answered as the set is
+         * when it arrives so (errata 10.5.10.8). */
+        status = MBIM_STATUS_RADIO_POWER_OFF;
     } else if ((attach && !g_modem_state.attach_wanted) ||
                core_now_ms() >= g_core_ctx.packet_service_deadline_ms) {
         status = MBIM_STATUS_FAILURE;

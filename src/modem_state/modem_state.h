@@ -51,6 +51,9 @@ struct modem_state {
     bool roaming;                    /* registered on a PLMN != home PLMN */
     bool packet_attached;
     bool attach_wanted;              /* the host's attach wish (not a state) */
+    /* The engine has a host de-registration taken but not yet run: the
+     * registered flag above is the one about to end. */
+    bool dereg_pending;
     bool serving_connected;
     bool connect_activated;          /* data PDU ACTIVE (data-plane gate) */
     /* MBIM SessionId the host activated the data session with. Owned by the

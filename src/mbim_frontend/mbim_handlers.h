@@ -17,7 +17,9 @@ struct mbim_handler_actions {
     int (*request_disconnect)(void *user);
     void (*set_radio)(void *user, bool on);
     /* The packet service set (Attach or Detach): the host's attach wish,
-     * shared with +CGATT. 0 on success. */
+     * shared with +CGATT. 0 on success; 1 for an Attach whose registration is
+     * not there yet or is about to end (a de-registration taken, not run);
+     * negative on failure. */
     int (*packet_service_set)(void *user, bool attach);
     /* SMS over IMS (IMS-only). Returns 0 on success and fills *reference. */
     int (*send_sms_ims)(void *user, const uint8_t *pdu, uint32_t pdu_len,

@@ -200,6 +200,7 @@ void ue_context_refresh_snapshot(struct ue_context *ctx)
 
     s->host_desired = ctx->prof[0].desired_active;
     s->host_attach_wanted = ctx->mm.host_attach_wanted;
+    s->host_dereg_pending = ctx->host_dereg_pending;
     s->ims_desired = ctx->prof[1].desired_active;
     s->ims_recovery_exhausted = ctx->prof[1].impl.cycle_exhausted;
     s->host_intent_seq = ctx->prof[0].intent_seq;
