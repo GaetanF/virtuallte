@@ -1487,15 +1487,15 @@ bool mbim_handlers_handle_command(const uint8_t *cmd,
         if (cmd_type != 0) {
             if (actions && actions->request_register)
                 actions->request_register(actions->user);
-            /* SET response: full 48-byte struct, registrationflag = 2. A
-             * registration that is denied is answered as the query reads it
-             * (Denied and the cause): the request does not turn it into
-             * Deregistered, whatever the engine does with it next. */
-            put_le32(&r->nwerror,
-                     !state->registered && state->reg_denied
-                         ? state->reg_reject_cause : 0);
-            put_le32(&r->registerstate,
-                     !state->registered && state->reg_denied ? 6 : 1);
+            /* SET response: full 48-byte struct, registrationflag = 2. The
+             * state is the one the query reads (Home, Searching, Denied and
+             * the cause, Deregistered), from the same function: the request
+             * does not change it, whatever the engine does with it next. */
+            struct mbim_register_state_fields f;
+
+            mbim_wire_register_state_fields(state, &f);
+            put_le32(&r->nwerror, f.nwerror);
+            put_le32(&r->registerstate, f.registerstate);
             put_le32(&r->registermode, 1);
             put_le32(&r->availabledataclasses, 0);
             put_le32(&r->currentcellularclass, 1);

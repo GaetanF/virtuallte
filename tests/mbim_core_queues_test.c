@@ -367,7 +367,19 @@ static void test_register_set_while_denied_answers_denied(void)
     (void)register_state_cmd(0, qry);
     assert(get_le32(set + 4) == 6 && get_le32(set) == 7);
     assert(get_le32(qry + 4) == 6 && get_le32(qry) == 7);
-    printf("  REGISTER_STATE set while denied answers Denied ok\n");
+    /* Registered, and searching with a kept registration: the set answers
+     * what the query reads. */
+    s = synth_mm(UE_MM_REGISTERED_HOME, UE_MM_SUB_NORMAL_SERVICE);
+    state_bridge_test_publish_registration(&s);
+    (void)register_state_cmd(1, set);
+    (void)register_state_cmd(0, qry);
+    assert(get_le32(set + 4) == 3 && get_le32(qry + 4) == 3);
+    s = synth_mm(UE_MM_REGISTERED_HOME, UE_MM_SUB_NO_CELL_AVAILABLE);
+    state_bridge_test_publish_registration(&s);
+    (void)register_state_cmd(1, set);
+    (void)register_state_cmd(0, qry);
+    assert(get_le32(set + 4) == 2 && get_le32(qry + 4) == 2);
+    printf("  REGISTER_STATE set answers what the query reads ok\n");
 }
 
 static void test_order_and_saturation(void)
