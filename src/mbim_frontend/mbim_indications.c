@@ -200,7 +200,7 @@ bool mbim_indications_emit_packet_service_detached(mbim_indications_enqueue_fn e
     uint8_t payload[28];
     memset(payload, 0, sizeof(payload));
     put_le32(&payload[0], 0);
-    put_le32(&payload[4], 0);
+    put_le32(&payload[4], MBIM_PACKET_SERVICE_STATE_DETACHED);
     put_le32(&payload[8], 0);
     put_le32(&payload[12], 0);
     put_le32(&payload[16], 0);

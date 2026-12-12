@@ -79,6 +79,20 @@ static void test_packet_service_attached(void)
     assert(le32(p + 20) == 100000000);
 }
 
+/* MBIM_PACKET_SERVICE_INFO (Table 10-55 of the MBIM 1.0 errata) leads with
+ * NwError, then PacketServiceState; Table 10-53 gives MBIMPacketServiceStateDetached
+ * the value 4 (0 is Unknown). */
+static void test_packet_service_detached_state_is_4(void)
+{
+    struct capture c = {0};
+    const uint8_t *p;
+
+    assert(mbim_indications_emit_packet_service_detached(capture_enqueue, &c));
+    p = assert_indication(&c, UUID_BASIC_CONNECT, MBIM_CID_PACKET_SERVICE, 28);
+    assert(le32(p + 0) == 0);                   /* NwError */
+    assert(le32(p + 4) == 4);                   /* PacketServiceState */
+}
+
 /* ProviderName carries the operator name, UTF-16LE padded to 4, cut to 20
  * characters. */
 static void test_register_home_operator_name(void)
@@ -260,6 +274,7 @@ int main(void)
 {
     test_sms_store_status();
     test_packet_service_attached();
+    test_packet_service_detached_state_is_4();
     test_register_home_operator_name();
     test_register_roaming();
     test_radio_state();

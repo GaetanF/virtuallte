@@ -128,6 +128,13 @@ struct mbim_basic_connect_register_state {
     uint32_t registrationflag;
 } __attribute__((packed));
 
+/* MBIM_PACKET_SERVICE_STATE (MBIM 1.0 errata, Table 10-53). */
+#define MBIM_PACKET_SERVICE_STATE_UNKNOWN    0u
+#define MBIM_PACKET_SERVICE_STATE_ATTACHING  1u
+#define MBIM_PACKET_SERVICE_STATE_ATTACHED   2u
+#define MBIM_PACKET_SERVICE_STATE_DETACHING  3u
+#define MBIM_PACKET_SERVICE_STATE_DETACHED   4u
+
 /* ID 10: Packet Service */
 struct mbim_basic_connect_packet_service {
     uint32_t nwerror;
