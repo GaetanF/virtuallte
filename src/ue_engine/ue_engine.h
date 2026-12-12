@@ -183,9 +183,17 @@ int ue_engine_set_ims_context(struct ue_engine *engine, bool present,
  *  - ue_engine_set_ims_rearm_at: a re-arm at an engine time (ue_timers_now_ms)
  *    as a deadline of ue_engine_next_deadline, taken once: the same as the
  *    call above at that time, and nothing when IMS is then not wanted. 0:
- *    none, and no wake-up is asked for. The policy that sets it is not the
+ *    none, and no wake-up is asked for. A time that is not after the last
+ *    tick is due at the next tick. The policy that sets it is not the
  *    engine's.
+ * Whatever lifts the UE's own state of the IMS session (an IMS Accept, the
+ * IMS toggle, a radio cycle, a change of PLMN or of profile) starts a fresh
+ * cycle, and a pending re-arm time is then moot: it is dropped with it.
  * A Registration Accept and any other 5GMM event lift nothing.
+ * Both entry points, like ue_engine_set_ims_enabled, run under the engine
+ * lock (the bridge's step), never concurrently with a tick. Neither wakes
+ * the engine worker: a caller outside the tick must wake it, or the try
+ * waits for the next wake-up.
  */
 int ue_engine_ims_recovery_rearm(struct ue_engine *engine);
 int ue_engine_set_ims_rearm_at(struct ue_engine *engine, uint64_t at_ms);

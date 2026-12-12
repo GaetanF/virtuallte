@@ -216,7 +216,8 @@ struct ue_bo_impl {
     uint64_t until_ms;          /* the retry is held until then, 0: none */
     /* When set, the engine starts a new recovery cycle at this time
      * (UE_RETRY_RECOVERY_REARM), as a deadline of its own. 0: none, and
-     * nothing wakes the engine for it. */
+     * nothing wakes the engine for it. A reset of this state (every lift of
+     * the cycle) starts a fresh cycle and drops a pending time with it. */
     uint64_t rearm_at_ms;
 };
 

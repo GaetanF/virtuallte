@@ -18498,7 +18498,7 @@ static void t3580_abort_backoff(bool ims)
     assert(n > 0 && ul_sm_type(plain, n, &psi, &pti) == SM_MT_EST_REQUEST);
 
     /* Silent for good: eight more abandoned procedures reach the cap three
-     * times and the context holds until an event. */
+     * times and the cycle is over: the UE tries no more. */
     for (int i = 0; i < 4000 && !impl->cycle_exhausted; i++) {
         (void)rig_run_until(&r, 500, 500, NULL);
         while (rig_serve(&r, 2))
@@ -19413,7 +19413,7 @@ static void test_qos_release_is_an_involuntary_loss(void)
  * A core that answers every request with the same bad Accept (an empty rules
  * IE, #96): the session is released each time, and the next request is held
  * by the implementation back-off, which the Accept does not reset: 2 s
- * doubling, then blocked until an event after the cap rule, never a tight
+ * doubling, then the cycle is over after the cap rule, never a tight
  * loop. Host and IMS.
  */
 static void qos_error_loop_is_bounded(bool ims)
@@ -22774,6 +22774,8 @@ static void test_ims_rearm_starts_a_new_bounded_cycle(void)
     struct ue_session_profile host_before;
     struct ue_sm_backoffs nw_before;
     uint64_t now;
+    bool wish;
+    uint32_t seq;
 
     rig_init(&r, "208010123456789");
     assert(rig_register(&r, &s));
@@ -22792,7 +22794,11 @@ static void test_ims_rearm_starts_a_new_bounded_cycle(void)
     host_before = r.e.ctx.prof[0];
     nw_before = r.e.ctx.backoffs;
 
+    wish = r.e.ctx.prof[1].desired_active;
+    seq = r.e.ctx.prof[1].intent_seq;
     assert(ue_engine_ims_recovery_rearm(&r.e) == 0);
+    assert(r.e.ctx.prof[1].desired_active == wish &&
+           r.e.ctx.prof[1].intent_seq == seq);
     assert(!r.e.ctx.prof[1].impl.cycle_exhausted &&
            r.e.ctx.prof[1].impl.step == 0);
     assert(!ue_engine_snapshot(&r.e)->ims_recovery_exhausted);
@@ -22941,12 +22947,23 @@ static void test_ims_rearm_deadline_wakes_once_at_it(void)
     uint64_t base, at, due0;
     uint8_t psi, pti;
     int before;
+    bool wish;
+    uint32_t seq;
 
     rig_init(&r, "208010123456789");
     assert(rig_register(&r, &s));
     assert(ims_cycle_run(&r, &s) == 9);
     (void)rig_settle(&r);
     assert(r.e.ctx.prof[1].impl.cycle_exhausted);
+    wish = r.e.ctx.prof[1].desired_active;
+    seq = r.e.ctx.prof[1].intent_seq;
+
+    /* A time that is not after the last tick is due at the next one. */
+    assert(ue_engine_set_ims_rearm_at(&r.e, 1) == 0);
+    assert(r.e.ctx.prof[1].impl.rearm_at_ms == r.e.ctx.last_tick_ms + 1);
+    assert(ue_engine_next_deadline(&r.e) <= r.e.ctx.last_tick_ms + 1);
+    assert(ue_engine_set_ims_rearm_at(&r.e, 0) == 0);
+    assert(r.e.ctx.prof[1].impl.rearm_at_ms == 0);
 
     /* No deadline set: none asked for, and idle time changes nothing. */
     assert(r.e.ctx.prof[1].impl.rearm_at_ms == 0);
@@ -22976,6 +22993,8 @@ static void test_ims_rearm_deadline_wakes_once_at_it(void)
     assert(r.deadline_ticks > base);
     assert(!r.e.ctx.prof[1].impl.cycle_exhausted &&
            r.e.ctx.prof[1].impl.rearm_at_ms == 0);
+    assert(r.e.ctx.prof[1].desired_active == wish &&
+           r.e.ctx.prof[1].intent_seq == seq);
     assert(next_ul_is_sm(&r, &s, before, SM_MT_EST_REQUEST, &psi, &pti));
     assert(psi == r.e.ctx.sm_ims.psi);
     /* It does not stand for another one. */

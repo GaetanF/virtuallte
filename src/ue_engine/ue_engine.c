@@ -21,6 +21,8 @@
 #include "ue_sm.h"
 #include "ue_up.h"
 
+static void engine_refresh_snapshot(struct ue_context *ctx);
+
 _Static_assert(sizeof(struct ue_engine_progress) < 1024,
                "the progress mark is compared on every tick: keep it small");
 
@@ -48,7 +50,7 @@ int ue_engine_start(struct ue_engine *engine)
     if (!engine)
         return -1;
     engine->ctx.running = true;
-    ue_context_refresh_snapshot(&engine->ctx);
+    engine_refresh_snapshot(&engine->ctx);
     return 0;
 }
 
@@ -57,7 +59,7 @@ int ue_engine_stop(struct ue_engine *engine)
     if (!engine)
         return -1;
     engine->ctx.running = false;
-    ue_context_refresh_snapshot(&engine->ctx);
+    engine_refresh_snapshot(&engine->ctx);
     return 0;
 }
 
@@ -1282,9 +1284,17 @@ static bool engine_nw_blocked(const struct ue_context *ctx,
     return ue_bo_blocks(&ctx->backoffs, &k, now_ms, NULL);
 }
 
-bool ue_engine_ims_network_blocked(const struct ue_context *ctx)
+static bool engine_ims_network_blocked(const struct ue_context *ctx)
 {
     return engine_nw_blocked(ctx, &ctx->sm_ims, ctx->last_tick_ms);
+}
+
+/* The context's snapshot, plus what only the engine can tell: whether a
+ * back-off of the network blocks an IMS establishment at the last tick. */
+static void engine_refresh_snapshot(struct ue_context *ctx)
+{
+    ue_context_refresh_snapshot(ctx);
+    ctx->snapshot.ims_network_backoff = engine_ims_network_blocked(ctx);
 }
 
 /* Whether a back-off of the network blocks a PDU SESSION MODIFICATION REQUEST
@@ -5182,7 +5192,7 @@ static void engine_answer_paging(struct ue_context *ctx, uint64_t now_ms)
             started = true;
             ctx->paging_reg_pending = true;
             ctx->changed_flags |= UE_ENGINE_CHANGED_MM;
-            ue_context_refresh_snapshot(ctx);
+            engine_refresh_snapshot(ctx);
         } else
             started = engine_start_service_request(ctx, now_ms,
                                                    UE_SR_MT_SERVICES, true,
@@ -5195,7 +5205,7 @@ static void engine_answer_paging(struct ue_context *ctx, uint64_t now_ms)
             if (started) {
                 ctx->paging_reg_pending = true;
                 ctx->changed_flags |= UE_ENGINE_CHANGED_MM;
-                ue_context_refresh_snapshot(ctx);
+                engine_refresh_snapshot(ctx);
             }
         }
     } else {
@@ -5475,7 +5485,7 @@ static bool engine_start_service_request(struct ue_context *ctx,
         return false;
     act = ue_mm_request_service_ex(&ctx->mm, t, paging, ims, now_ms);
     ctx->changed_flags |= UE_ENGINE_CHANGED_MM;
-    ue_context_refresh_snapshot(ctx);
+    engine_refresh_snapshot(ctx);
     if (!(act & UE_MM_ACT_START_SERVICE_REQUEST))
         return false;
     ctx->sr_has_ul_data = ul_data_psis != 0;
@@ -6573,7 +6583,7 @@ int ue_engine_ims_recovery_rearm(struct ue_engine *engine)
         return -1;
     rc = engine_ims_rearm(&engine->ctx);
     if (rc == 0)
-        ue_context_refresh_snapshot(&engine->ctx);
+        engine_refresh_snapshot(&engine->ctx);
     return rc;
 }
 
@@ -6581,6 +6591,10 @@ int ue_engine_set_ims_rearm_at(struct ue_engine *engine, uint64_t at_ms)
 {
     if (!engine)
         return -1;
+    /* A time that is not after the last tick would never be asked for as a
+     * deadline: it is taken as due at the next tick. */
+    if (at_ms && at_ms <= engine->ctx.last_tick_ms)
+        at_ms = engine->ctx.last_tick_ms + 1;
     engine->ctx.prof[1].impl.rearm_at_ms = at_ms;
     return 0;
 }
@@ -6599,7 +6613,7 @@ int ue_engine_set_ims_enabled(struct ue_engine *engine, bool enabled)
     if (enabled)
         ue_bo_on_retry_event(NULL, &ctx->prof[1].impl, UE_RETRY_IMS_ENABLED);
     engine_ims_wish_update(ctx);
-    ue_context_refresh_snapshot(ctx);
+    engine_refresh_snapshot(ctx);
     return 0;
 }
 
@@ -6619,7 +6633,7 @@ int ue_engine_set_ims_context(struct ue_engine *engine, bool present,
         (void)ue_engine_set_session_profile(engine, UE_SESS_IMS, dnn, sst,
                                             pdu_type);
     engine_ims_wish_update(ctx);
-    ue_context_refresh_snapshot(ctx);
+    engine_refresh_snapshot(ctx);
     return 0;
 }
 
@@ -6649,7 +6663,7 @@ int ue_engine_request_ims_pdu_recycle(struct ue_engine *engine)
                 "established again");
         ue_sm_request_disconnect(sm);
         ctx->changed_flags |= UE_ENGINE_CHANGED_SM;
-        ue_context_refresh_snapshot(ctx);
+        engine_refresh_snapshot(ctx);
     }
     /* With no session the next tick establishes it when it may. */
     return 0;
@@ -6668,7 +6682,7 @@ int ue_engine_tick(struct ue_engine *engine, uint64_t now_ms)
         return -1;
     engine_drop_tai_list_unless_registered(&engine->ctx);
 
-    ue_context_refresh_snapshot(&engine->ctx);
+    engine_refresh_snapshot(&engine->ctx);
     return 0;
 }
 
@@ -6913,7 +6927,7 @@ int ue_engine_set_radio(struct ue_engine *engine, bool on)
         sm_proc_before != engine->ctx.sm.procedure ||
         sm_step_before != engine->ctx.sm.proc_step)
         engine->ctx.changed_flags |= UE_ENGINE_CHANGED_SM;
-    ue_context_refresh_snapshot(&engine->ctx);
+    engine_refresh_snapshot(&engine->ctx);
     return 0;
 }
 
@@ -6934,7 +6948,7 @@ int ue_engine_request_register(struct ue_engine *engine)
         proc_before != engine->ctx.mm.procedure ||
         step_before != engine->ctx.mm.proc_step)
         engine->ctx.changed_flags |= UE_ENGINE_CHANGED_MM;
-    ue_context_refresh_snapshot(&engine->ctx);
+    engine_refresh_snapshot(&engine->ctx);
     return 0;
 }
 
@@ -6955,7 +6969,7 @@ int ue_engine_request_periodic_update(struct ue_engine *engine)
         proc_before != engine->ctx.mm.procedure ||
         step_before != engine->ctx.mm.proc_step)
         engine->ctx.changed_flags |= UE_ENGINE_CHANGED_MM;
-    ue_context_refresh_snapshot(&engine->ctx);
+    engine_refresh_snapshot(&engine->ctx);
     return 0;
 }
 
@@ -6994,7 +7008,7 @@ int ue_engine_request_mobility_update(struct ue_engine *engine)
         proc_before != engine->ctx.mm.procedure ||
         step_before != engine->ctx.mm.proc_step)
         engine->ctx.changed_flags |= UE_ENGINE_CHANGED_MM;
-    ue_context_refresh_snapshot(&engine->ctx);
+    engine_refresh_snapshot(&engine->ctx);
     return 0;
 }
 
@@ -7044,7 +7058,7 @@ int ue_engine_set_session_profile(struct ue_engine *engine,
         sm->s_nssai_sst = p->sst;
     }
     engine->ctx.changed_flags |= UE_ENGINE_CHANGED_DNN;
-    ue_context_refresh_snapshot(&engine->ctx);
+    engine_refresh_snapshot(&engine->ctx);
     return 0;
 }
 
@@ -7113,7 +7127,7 @@ uint32_t ue_engine_set_desired(struct ue_engine *engine,
         step_before != sm->proc_step)
         ctx->changed_flags |= UE_ENGINE_CHANGED_SM;
     ctx->changed_flags |= UE_ENGINE_CHANGED_DNN;
-    ue_context_refresh_snapshot(ctx);
+    engine_refresh_snapshot(ctx);
     return p->intent_seq;
 }
 
@@ -7136,7 +7150,7 @@ int ue_engine_set_admin_data(struct ue_engine *engine, bool enabled)
                              UE_RETRY_HOST_ACTION);
     }
     ctx->changed_flags |= UE_ENGINE_CHANGED_SM;
-    ue_context_refresh_snapshot(ctx);
+    engine_refresh_snapshot(ctx);
     return 0;
 }
 
@@ -7193,7 +7207,7 @@ int ue_engine_request_deregistration(struct ue_engine *e)
         (void)ue_mm_request_deregistration(&ctx->mm, 0);
     }
     ctx->changed_flags |= UE_ENGINE_CHANGED_MM | UE_ENGINE_CHANGED_SM;
-    ue_context_refresh_snapshot(ctx);
+    engine_refresh_snapshot(ctx);
     return 0;
 }
 
@@ -7207,6 +7221,6 @@ int ue_engine_request_attach(struct ue_engine *e)
     else
         ue_mm_request_attach(&e->ctx.mm);
     e->ctx.changed_flags |= UE_ENGINE_CHANGED_MM;
-    ue_context_refresh_snapshot(&e->ctx);
+    engine_refresh_snapshot(&e->ctx);
     return 0;
 }
