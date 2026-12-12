@@ -63,11 +63,40 @@ static void ib_str(uint32_t off_field, char *out, size_t cap)
     out[i] = 0;
 }
 
+/* The PACKET_SERVICE query (MBIM_PACKET_SERVICE_INFO, errata Table 10-55:
+ * NwError, PacketServiceState) answers Attached (2) when the snapshot is
+ * attached and Detached (4) when it is not; Table 10-53 reserves 0 for
+ * Unknown. */
+static void test_packet_service_query_detached_is_4(void)
+{
+    struct modem_state st;
+
+    modem_state_init_defaults(&st);
+    st.packet_attached = false;
+    assert(run(&st, MBIM_CID_PACKET_SERVICE, 0, NULL, 0) == MBIM_STATUS_SUCCESS);
+    assert(rd32(resp + 48 + 0) == 0);           /* NwError */
+    assert(rd32(resp + 48 + 4) == 4);           /* PacketServiceState */
+}
+
+static void test_packet_service_query_attached_is_2(void)
+{
+    struct modem_state st;
+
+    modem_state_init_defaults(&st);
+    st.packet_attached = true;
+    assert(run(&st, MBIM_CID_PACKET_SERVICE, 0, NULL, 0) == MBIM_STATUS_SUCCESS);
+    assert(rd32(resp + 48 + 0) == 0);
+    assert(rd32(resp + 48 + 4) == 2);
+}
+
 int main(void)
 {
     struct modem_state st;
     uint8_t set[4] = {0};
     char s[32];
+
+    test_packet_service_query_detached_is_4();
+    test_packet_service_query_attached_is_2();
 
     modem_state_init_defaults(&st);
     st.sim_ready = true;

@@ -1484,7 +1484,9 @@ bool mbim_handlers_handle_command(const uint8_t *cmd,
 
         LOG_DBG(MBIM, "PACKET_SERVICE query");
         put_le32(&ps->nwerror, 0);
-        put_le32(&ps->packetservicestate, state->packet_attached ? 2 : 0);
+        put_le32(&ps->packetservicestate,
+                 state->packet_attached ? MBIM_PACKET_SERVICE_STATE_ATTACHED
+                                        : MBIM_PACKET_SERVICE_STATE_DETACHED);
         put_le32(&ps->highestavailabledataclass, state->packet_attached ? 0x20 : 0);
         put_le32(&ul[0], state->packet_attached ? 50000000u : 0u);  /* uplink lo */
         put_le32(&ul[4], 0);                                        /* uplink hi */
