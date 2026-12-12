@@ -1389,11 +1389,6 @@ int state_bridge_request_disconnect(void)
     return bridge_submit(g_default_bridge, &cmd);
 }
 
-enum mbim_bridge_indication state_bridge_next_indication(void)
-{
-    return state_bridge_next_indication_arg(NULL);
-}
-
 enum mbim_bridge_indication state_bridge_next_indication_arg(uint32_t *arg)
 {
     enum mbim_bridge_indication ind;

@@ -1023,7 +1023,7 @@ static void assert_no_connectivity_indication(void)
     enum mbim_bridge_indication ind;
 
     assert(state_bridge_poll() == 0);
-    while ((ind = state_bridge_next_indication()) != MBIM_BRIDGE_IND_NONE)
+    while ((ind = state_bridge_next_indication_arg(NULL)) != MBIM_BRIDGE_IND_NONE)
         assert(ind != MBIM_BRIDGE_IND_PACKET_DETACHED &&
                ind != MBIM_BRIDGE_IND_REGISTER_DEREGISTERED &&
                ind != MBIM_BRIDGE_IND_CONNECT_ACTIVATED &&
@@ -1040,7 +1040,7 @@ static void settle_indications(struct loopback *lb)
 
     for (int i = 0; i < 200 && !activated; i++) {
         assert(state_bridge_poll() == 0);
-        while ((ind = state_bridge_next_indication()) != MBIM_BRIDGE_IND_NONE)
+        while ((ind = state_bridge_next_indication_arg(NULL)) != MBIM_BRIDGE_IND_NONE)
             activated |= ind == MBIM_BRIDGE_IND_CONNECT_ACTIVATED;
         if (!activated)
             loopback_pump(lb, 20, NULL);
@@ -2313,7 +2313,7 @@ static int drain_indications(enum mbim_bridge_indication *seq, int max)
     int n = 0;
 
     assert(state_bridge_poll() == 0);
-    while ((ind = state_bridge_next_indication()) != MBIM_BRIDGE_IND_NONE) {
+    while ((ind = state_bridge_next_indication_arg(NULL)) != MBIM_BRIDGE_IND_NONE) {
         if (seq && n < max)
             seq[n] = ind;
         n++;
@@ -3387,7 +3387,7 @@ static bool pump_and_watch_up(struct loopback *lb, uint64_t ms, int *activated,
         (void)loopback_pump(lb, 10, NULL);
         assert(state_bridge_poll() == 0);
         saw_up |= g_modem_state.data_up;
-        while ((ind = state_bridge_next_indication()) != MBIM_BRIDGE_IND_NONE) {
+        while ((ind = state_bridge_next_indication_arg(NULL)) != MBIM_BRIDGE_IND_NONE) {
             if (ind == MBIM_BRIDGE_IND_CONNECT_ACTIVATED)
                 (*activated)++;
             if (ind == MBIM_BRIDGE_IND_CONNECT_DEACTIVATED)
@@ -3430,9 +3430,9 @@ static void test_late_accept_while_wanted_is_announced_once(void)
     assert(state_bridge_poll() == 0);
     assert(g_modem_state.data_up && g_modem_state.data_desired);
     assert(state_bridge_get_snapshot(&snap) == 0 && snap.host_up_available);
-    ind = state_bridge_next_indication();
+    ind = state_bridge_next_indication_arg(NULL);
     assert(ind == MBIM_BRIDGE_IND_CONNECT_ACTIVATED);
-    while ((ind = state_bridge_next_indication()) != MBIM_BRIDGE_IND_NONE) {
+    while ((ind = state_bridge_next_indication_arg(NULL)) != MBIM_BRIDGE_IND_NONE) {
         assert(ind != MBIM_BRIDGE_IND_CONNECT_ACTIVATED);
         assert(ind != MBIM_BRIDGE_IND_CONNECT_DEACTIVATED);
     }
@@ -3642,7 +3642,7 @@ static int read_indications(enum mbim_bridge_indication *seq, int max)
     enum mbim_bridge_indication ind;
     int n = 0;
 
-    while ((ind = state_bridge_next_indication()) != MBIM_BRIDGE_IND_NONE) {
+    while ((ind = state_bridge_next_indication_arg(NULL)) != MBIM_BRIDGE_IND_NONE) {
         if (n < max)
             seq[n] = ind;
         n++;

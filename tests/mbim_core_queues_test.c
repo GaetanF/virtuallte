@@ -1743,7 +1743,7 @@ static void test_state_generation(void)
     pthread_mutex_unlock(&b->engine_lock);
     state_bridge_test_reset_indications(&saved_snap);
     assert(state_bridge_poll() == 0);
-    while (state_bridge_next_indication() != MBIM_BRIDGE_IND_NONE)
+    while (state_bridge_next_indication_arg(NULL) != MBIM_BRIDGE_IND_NONE)
         ;
 }
 

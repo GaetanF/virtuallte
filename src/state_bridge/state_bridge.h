@@ -147,9 +147,8 @@ int state_bridge_set_admin_data(bool enabled);
  * engine: never call it with the IMS service lock held.
  */
 int state_bridge_request_ims_pdu_recycle(void);
-enum mbim_bridge_indication state_bridge_next_indication(void);
-/* The same, with what the indication carries since it was queued: the 5GMM
- * cause of a Denied. */
+/* The next queued indication, with what it carries since it was queued (the
+ * 5GMM cause of a Denied; arg may be NULL). */
 enum mbim_bridge_indication state_bridge_next_indication_arg(uint32_t *arg);
 bool state_bridge_has_pending_indication(void);
 /* A host session starts or ends (MBIM OPEN, CLOSE, session lost): the queue
