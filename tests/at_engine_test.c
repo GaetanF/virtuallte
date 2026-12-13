@@ -1141,7 +1141,7 @@ static void test_cgatt_cme_of_every_5gmm_cause(void)
 /*
  * One data session, one host command at a time in effect: a +CGACT=1 whose
  * deadline passed leaves the establishment running (it is no +CGACT=0), and a
- * new +CGACT=1 then joins it: no second request reaches the engine, and the
+ * new +CGACT=1 then joins it: no second establishment, and the
  * answer is that attempt's own end. A late Accept after the deadline is the
  * one "+CGEV: ME PDN ACT" the host gets, once its path is there.
  */
@@ -1161,9 +1161,10 @@ static void test_cgact1_after_its_deadline_joins_the_running_attempt(void)
     tick(6100);
     assert(!strcmp(drain(), "\r\n+CME ERROR: 148\r\n"));
 
-    /* Joins: no second establishment, the running attempt's own reject. */
+    /* Joins: no second establishment, the running attempt's own reject. The
+     * wish is written again (it is this command's, whoever wrote it). */
     expect("AT+CGACT=1,1", "");
-    assert(m.connect_calls == 1);
+    assert(m.connect_calls == 2);
     m.v.data_state = AT_DATA_INACTIVE;              /* attempt 5 itself ended */
     m.v.data_rejected = true;
     m.v.data_nw_error = 26;

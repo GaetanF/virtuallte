@@ -3579,6 +3579,58 @@ static void test_abandoned_set_ends_the_mbim_wish(void)
 }
 
 /*
+ * +CGACT=1 on the AT port joins an establishment the MBIM host's Set started:
+ * the wish is AT's from then on (it takes the session over). The Set's
+ * deadline ends nothing, the Accept that comes late is kept, and the AT
+ * command answers by its own rules.
+ */
+static void test_at_join_takes_over_the_mbim_set(void)
+{
+    struct modem_state saved = g_modem_state;
+    struct mbim_deferred_command d = {0};
+    struct at_config ac = { .default_apn = "internet", .pdp_type = "IP" };
+    struct at_engine *at;
+    uint64_t now = 100000;
+
+    stage_no_host_session();
+    stage_engine_radio_on();
+    host_wish(false);
+    g_connect_real = true;
+    assert(host_connect_set(134, 6, true, false, &d) == 0 && d.pending);
+    g_connect_real = false;
+    assert(engine_data_wish() && g_modem_state.connect_wish);
+    g_modem_state.sim_ready = true;
+    g_modem_state.radio_sw_on = true;
+    g_modem_state.data_state = MODEM_DATA_ACTIVATING;
+    g_modem_state.data_desired = true;
+    test_store_deferred(&d, test_now_ms() - 1);
+
+    at = at_engine_create(at_port_ops(), NULL, &ac);
+    assert(at);
+    (void)at_line(at, NULL, now);
+    (void)at_line(at, "ATE0", now);
+    (void)at_line(at, "AT+CMEE=1", now);
+    assert(!strcmp(at_line(at, "AT+CGACT=1,1", now), ""));
+    assert(at_engine_command_pending(at));
+
+    core_complete_deferred_connect();       /* the Set's deadline */
+    assert_connect_done(134, MBIM_STATUS_FAILURE, 6,
+                        MBIM_ACTIVATION_STATE_DEACTIVATED);
+    assert(engine_data_wish());             /* AT's wish: not ended */
+    assert(at_engine_command_pending(at));
+    g_modem_state.data_state = MODEM_DATA_ACTIVE;       /* the late Accept */
+    g_modem_state.data_up = true;
+    assert(strstr(at_line(at, NULL, now + 20), "OK"));
+    assert(engine_data_wish());
+
+    at_engine_destroy(at);
+    assert(at_port_ops()->set_radio(NULL, false) == 0);
+    host_wish(true);
+    g_modem_state = saved;
+    printf("  +CGACT=1 joining a Set's establishment takes the wish over ok\n");
+}
+
+/*
  * A Set for a session the UE holds already (brought up by itself, or by
  * another frontend) is answered Activated at once and makes the session the
  * MBIM host's: its end ends the wish, nothing comes back by itself.
@@ -3898,6 +3950,7 @@ int main(void)
     test_set_deadline_ends_the_mbim_wish();
     test_set_deadline_leaves_a_wish_another_frontend_wrote();
     test_abandoned_set_ends_the_mbim_wish();
+    test_at_join_takes_over_the_mbim_set();
     test_set_on_a_live_session_makes_it_the_mbim_hosts();
     test_deactivated_ends_the_mbim_binding();
     test_deactivated_during_a_pending_activate_keeps_its_binding();

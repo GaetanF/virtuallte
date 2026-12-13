@@ -1030,9 +1030,14 @@ static enum res cmd_cgact(struct at_engine *at, enum variant var, const struct a
             at->ops->request_attach(at->user, true) < 0)
             return cme(at, 148);
         /* An establishment already under way (a +CGACT=1 whose deadline
-         * passed, still wanted): this command joins it, no second request,
-         * and the attempt that counts is the running one. */
+         * passed, still wanted, or an MBIM Set's): this command joins it,
+         * no second 5GSM request, and the attempt that counts is the
+         * running one. The wish is written again all the same: it is AT's
+         * lasting wish from here on, so a one-session wish of an MBIM Set
+         * does not end with that Set. */
         if (v.data_state == AT_DATA_ACTIVATING && v.data_desired) {
+            if (at->ops->request_connect(at->user, apn) < 0)
+                return cme(at, 148);
             at->deferred = D_CGACT_ON;
             at->attempt = v.data_attempt ? v.data_attempt - 1 : 0;
             at->cgact_cid = cid;
