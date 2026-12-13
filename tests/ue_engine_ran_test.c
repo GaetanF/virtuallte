@@ -5702,7 +5702,7 @@ static void test_auth_stored_deleted_on_protected_dl(void)
     uint8_t dl[64];
     int i, dlen;
 
-    for (i = 0; i < 4; i++) {
+    for (i = 0; i < 5; i++) {
         if (i == 0 || i == 1) {
             ast_secured_registering(&r, &s);
             ast_hold_challenge(&r);
@@ -5711,6 +5711,17 @@ static void test_auth_stored_deleted_on_protected_dl(void)
                 dlen = (int)sizeof(ast_accept);
             } else
                 dlen = nb_registration_reject(dl, sizeof(dl), 22, -1, -1);
+        } else if (i == 4) {
+            /* A Registration Reject #22 of a mobility update: the UE stays
+             * registered, so no 5GMM-DEREGISTERED rule hides the deletion
+             * the Reject itself makes. */
+            ast_start(&r);
+            assert(rig_register(&r, &s));
+            assert(ue_engine_request_mobility_update(&r.e) == 0);
+            (void)rig_pump(&r, 500, NULL);
+            assert(r.e.ctx.mm.procedure == UE_MM_PROC_REGISTRATION);
+            ast_hold_challenge(&r);
+            dlen = nb_registration_reject(dl, sizeof(dl), 22, -1, -1);
         } else {
             ast_start(&r);
             assert(rig_register(&r, &s));
@@ -5727,6 +5738,8 @@ static void test_auth_stored_deleted_on_protected_dl(void)
         rig_send_protected_dl(&r, &s, NAS_RIG_SHT_INT_CIPH, dl, (size_t)dlen);
         (void)rig_pump(&r, 300, NULL);
         assert(!r.e.ctx.auth_stored.valid);
+        if (i == 4)
+            assert(r.e.ctx.mm.state == UE_MM_REGISTERED_HOME);
         (void)ue_engine_set_radio(&r.e, false);
         rig_deinit(&r);
     }
