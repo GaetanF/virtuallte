@@ -5731,14 +5731,14 @@ static void test_auth_stored_deleted_on_protected_dl(void)
             ast_hold_challenge(&r);
             if (i == 2)
                 dlen = nb_service_accept(dl, sizeof(dl), false, 0);
-            else
-                dlen = nb_service_reject(dl, sizeof(dl), 9, -1);
+            else    /* #28: the UE stays registered (§5.6.1.5) */
+                dlen = nb_service_reject(dl, sizeof(dl), 28, -1);
         }
         assert(dlen > 0);
         rig_send_protected_dl(&r, &s, NAS_RIG_SHT_INT_CIPH, dl, (size_t)dlen);
         (void)rig_pump(&r, 300, NULL);
         assert(!r.e.ctx.auth_stored.valid);
-        if (i == 4)
+        if (i >= 3)
             assert(r.e.ctx.mm.state == UE_MM_REGISTERED_HOME);
         (void)ue_engine_set_radio(&r.e, false);
         rig_deinit(&r);
