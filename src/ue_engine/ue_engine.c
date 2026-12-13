@@ -3338,7 +3338,7 @@ static bool engine_auth_stored_match(struct ue_context *ctx,
 {
     if (!ctx->auth_stored.valid)
         return false;
-    if (now_ms - ctx->auth_stored.started_ms >= ENGINE_T3516_MS) {
+    if (now_ms - ctx->auth_challenge_ms >= ENGINE_T3516_MS) {
         engine_auth_stored_forget(ctx);
         return false;
     }
@@ -3672,25 +3672,11 @@ static void engine_process_nas_event(struct ue_context *ctx,
      * in its case) and by an Authentication Reject. */
     if (event->type == UE_NAS_EVENT_AUTHENTICATION_REQUEST) {
         ctx->auth_challenge_open = true;
-        ctx->auth_challenge_ms = now_ms;
     } else if ((event->type == UE_NAS_EVENT_REGISTRATION_ACCEPT &&
                 answers_request && !event->unknown_comprehension_required) ||
                event->type == UE_NAS_EVENT_REGISTRATION_REJECT) {
         ctx->auth_challenge_open = false;
     }
-
-    /*
-     * 24501.txt:5077-5084: the stored RAND and RES* are deleted upon receipt
-     * of a SECURITY MODE COMMAND, SERVICE REJECT, REGISTRATION REJECT,
-     * REGISTRATION ACCEPT, AUTHENTICATION REJECT or SERVICE ACCEPT.
-     */
-    if (event->type == UE_NAS_EVENT_SECURITY_MODE_COMMAND ||
-        event->type == UE_NAS_EVENT_SERVICE_REJECT ||
-        event->type == UE_NAS_EVENT_REGISTRATION_REJECT ||
-        event->type == UE_NAS_EVENT_REGISTRATION_ACCEPT ||
-        event->type == UE_NAS_EVENT_AUTHENTICATION_REJECT ||
-        event->type == UE_NAS_EVENT_SERVICE_ACCEPT)
-        engine_auth_stored_forget(ctx);
 
     /* Any other 5GMM procedure of the network (authentication, security
      * mode control, identification, configuration update, de-registration,
@@ -3775,6 +3761,9 @@ static void engine_process_nas_event(struct ue_context *ctx,
                 engine_send_nas_uplink(ctx, sbuf, slen, false);
             break;
         }
+        /* An Accept the UE processes: 24501.txt:5081 deletes the stored
+         * RAND and RES* (not one answering no request or in error). */
+        engine_auth_stored_forget(ctx);
         /*
          * Real registration accepted by the network. Drive MM to
          * REGISTERED_HOME. If the Accept carried a 5G-GUTI, store it (for reuse
@@ -3927,6 +3916,9 @@ static void engine_process_nas_event(struct ue_context *ctx,
         struct ue_mm_env mm_env = engine_mm_env(ctx);
         unsigned actions;
 
+        /* MM handles the Reject: 24501.txt:5080 deletes the stored RAND
+         * and RES*. */
+        engine_auth_stored_forget(ctx);
         /* A plain one reaches here only before secure exchange
          * (engine_dl_processed), and not with #76, #78, #81 or #82: MM
          * handles it as §5.3.20.2 says. */
@@ -4278,6 +4270,11 @@ static void engine_process_nas_event(struct ue_context *ctx,
             break;
         }
 
+        /* The RAND goes to the USIM: T3516 starts, or is reset and
+         * restarted (24501.txt:5076). The stored answer above leaves it
+         * where it was. */
+        ctx->auth_challenge_ms = now_ms;
+
         if (parse_hex_bytes(ctx->cfg.sim.key, k, sizeof(k)) < 0 ||
             parse_hex_bytes(ctx->cfg.sim.opc, opc, sizeof(opc)) < 0)
             break;
@@ -4373,6 +4370,9 @@ static void engine_process_nas_event(struct ue_context *ctx,
          * 6.1.1.4); the SUPI is the IMSI. */
         if (ue_plmn_serving_network_name(&ctx->serving_plmn, snn, sizeof(snn)) < 0) {
             LOG_ERR(NAS, "Authentication Request: no serving PLMN, no serving network name");
+            /* The new challenge took the place of the stored one
+             * (24501.txt:5076) and is not answered: no stale answer. */
+            engine_auth_stored_forget(ctx);
             break;
         }
         snprintf(supi, sizeof(supi), "%s", ctx->cfg.sim.imsi);
@@ -4387,8 +4387,10 @@ static void engine_process_nas_event(struct ue_context *ctx,
                                supi,
                                abba, abba_len,
                                UE_NIA2, UE_NEA0,
-                               &ctx->nas_sec.keys) < 0)
+                               &ctx->nas_sec.keys) < 0) {
+            engine_auth_stored_forget(ctx);
             break;
+        }
 
         ctx->nas_sec_non_current = ctx->nas_sec;
         ctx->nas_sec_non_current.active = true;
@@ -4428,7 +4430,6 @@ static void engine_process_nas_event(struct ue_context *ctx,
             ctx->auth_stored.has_ngksi = event->has_ngksi;
             ctx->auth_stored.ngksi = event->has_ngksi ? event->ngksi : 0;
             memcpy(ctx->auth_stored.res_star, ctx->nas_sec.keys.res_star, 16);
-            ctx->auth_stored.started_ms = now_ms;
         }
         break;
     }
@@ -4545,6 +4546,12 @@ static void engine_process_nas_event(struct ue_context *ctx,
                 "replayed UE security capabilities altered");
             break;
         }
+        /* The command is accepted: 24501.txt:5079, upon receipt of a
+         * SECURITY MODE COMMAND the stored RAND and RES* are deleted. One
+         * the UE refuses above (algorithms, ngKSI, MAC, replayed
+         * capabilities) does not delete them: the AMF's retransmission of
+         * the challenge is then still answered from them. */
+        engine_auth_stored_forget(ctx);
 
         if (!duplicate_smc) {
             target_ctx->keys = derived_keys;
@@ -4750,6 +4757,8 @@ static void engine_process_nas_event(struct ue_context *ctx,
                     "with no authentication under way: discarded");
             break;
         }
+        /* An Authentication Reject the UE acts on: 24501.txt:5082. */
+        engine_auth_stored_forget(ctx);
         ctx->auth_challenge_open = false;
         ctx->waiting_core_response = false;
         engine_apply_mm_actions(
@@ -4791,6 +4800,8 @@ static void engine_process_nas_event(struct ue_context *ctx,
                 engine_send_nas_uplink(ctx, sbuf, slen, false);
             break;
         }
+        /* A Service Accept answering the request out: 24501.txt:5084. */
+        engine_auth_stored_forget(ctx);
         /* §5.3.1.3 f facts. The request left from 5GMM-IDLE, where the
          * user-plane resources are released (ue_up_suspend_idle): what the
          * Accept re-establishes is its PDU session reactivation result's to
@@ -4866,6 +4877,8 @@ static void engine_process_nas_event(struct ue_context *ctx,
             }
             break;
         }
+        /* A Service Reject answering the request out: 24501.txt:5079. */
+        engine_auth_stored_forget(ctx);
         engine_store_forbidden(ctx, (uint8_t)event->mm_cause,
                                UE_MM_REJ_SERVICE, integrity_ok, now_ms);
         actions = ue_mm_on_service_reject(&ctx->mm,

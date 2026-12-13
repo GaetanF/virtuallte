@@ -332,8 +332,9 @@ struct ue_context {
      * the stored RES* and the USIM is not asked again. Set only once the
      * challenge is accepted and its Authentication Response is sent;
      * deleted when an Authentication Failure is sent (§5.4.1.3.6), on the
-     * messages and events of §5.4.1.3.3 a-d, and on T3516's expiry
-     * (started_ms + 30 s). The AUTN and ngKSI are kept with the RAND: the
+     * accepted messages and the events of §5.4.1.3.3 a-d, and on T3516's
+     * expiry (auth_challenge_ms + 30 s: the one clock of T3516, started when
+     * a RAND goes to the USIM, not by a stored answer). The AUTN and ngKSI are kept with the RAND: the
      * stored answer is for that authentication context only, never for the
      * RAND alone.
      */
@@ -344,7 +345,6 @@ struct ue_context {
         bool has_ngksi;
         uint8_t ngksi;
         uint8_t res_star[16];
-        uint64_t started_ms;          /* T3516 started */
     } auth_stored;
 
     /* NAS security context (REAL backend) */

@@ -5584,7 +5584,7 @@ static void test_nas_shortcut_not_on_rand_alone(void)
 /* Where T3516 started for the stored challenge (one clock after the fix). */
 static uint64_t ast_t3516_start(const struct engine_rig *r)
 {
-    return r->e.ctx.auth_stored.started_ms;
+    return r->e.ctx.auth_challenge_ms;
 }
 
 /* A stored challenge: run 0 answered. */
@@ -5671,7 +5671,7 @@ static void ast_hold_challenge(struct engine_rig *r)
     memset(&r->e.ctx.auth_stored, 0, sizeof(r->e.ctx.auth_stored));
     r->e.ctx.auth_stored.valid = true;
     r->e.ctx.auth_stored.rand[0] = 0x5a;
-    r->e.ctx.auth_stored.started_ms = ue_timers_now_ms();
+    r->e.ctx.auth_challenge_ms = ue_timers_now_ms();
 }
 
 /* The UE after its Security Mode Complete, a registration waiting for its
@@ -5894,8 +5894,11 @@ static void test_auth_stored_deleted_when_accept_breaks(void)
     assert(!r.e.ctx.auth_stored.valid);
     r.e.ctx.serving_plmn = saved;
     r.e.ctx.nas_sec_non_current_valid = false;
-    assert(ast_send(&r, n0, 42) == 0x57);          /* run 0 is a new challenge */
+    /* The network's retransmission of run 1 is a new challenge, answered
+     * from the USIM (run 0's SQN is behind run 1's by now). */
+    assert(ast_send(&r, n1, 42) == 0x57);
     assert(r.e.ctx.nas_sec_non_current_valid);
+    ast_assert_stored(&r, n1, &k1);
 
     (void)ue_engine_set_radio(&r.e, false);
     rig_deinit(&r);
@@ -5956,7 +5959,7 @@ static void test_auth_stored_deleted_on_idle(void)
     ast_start(&r);
     assert(rig_register(&r, &s));
     r.e.ctx.auth_stored.valid = true;
-    r.e.ctx.auth_stored.started_ms = ue_timers_now_ms();
+    r.e.ctx.auth_challenge_ms = ue_timers_now_ms();
     rig_send_rrc_release(&r);
     (void)rig_pump(&r, 300, NULL);
     assert(r.e.ctx.mm.state == UE_MM_REGISTERED_HOME);
@@ -5977,7 +5980,7 @@ static void test_auth_stored_deleted_on_t3516(void)
     ast_start(&r);
     ast_stored_challenge(&r, &k, n0);
     /* T3516 started 30 s ago: the stored challenge is gone. */
-    r.e.ctx.auth_stored.started_ms -= 30001;
+    r.e.ctx.auth_challenge_ms -= 30001;
     r.e.ctx.nas_sec_non_current_valid = false;
     assert(ast_send(&r, n0, 42) == 0x57);
     assert(r.e.ctx.nas_sec_non_current_valid);        /* run, not shortcut */
