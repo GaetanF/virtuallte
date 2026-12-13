@@ -6060,6 +6060,494 @@ static void test_auth_stored_deleted_on_deregistered(void)
            "ok\n");
 }
 
+/*
+ * T3520 (TS 24.501 §5.4.1.3.7, 24501.txt:5159-5200), the supervision of an
+ * Authentication Failure.
+ *
+ *   5159, 5167, 5172, 5177: "send an AUTHENTICATION FAILURE message ... and
+ *   start the timer T3520 ... Furthermore, the UE shall stop any of the
+ *   retransmission timers that are running (e.g. T3510, T3517 or T3521)".
+ *   5161, 5169, 5174, 5179: "Upon receipt of the AUTHENTICATION REQUEST
+ *   message, the UE shall stop the timer T3520, if running".
+ *   5174, 5181: a request the UE validates "shall start any retransmission
+ *   timers (e.g. T3510, T3517 or T3521), if they were running and stopped".
+ *   5182, g): "request RRC to locally release the RRC connection and treat
+ *   the active cell as barred ... The UE shall start any retransmission
+ *   timers".
+ *   5197: "stop timer T3520 ... if the timer is running and the UE enters
+ *   5GMM-IDLE mode".
+ *   5198-5200: the UE "shall deem that the network has failed the
+ *   authentication check ... and proceed as described in item g above if
+ *   any of the following occurs: the timer T3520 expires; the UE detects any
+ *   combination of the 5G authentication failures: 5GMM causes #20, #21, #26
+ *   or #71, during three consecutive authentication challenges", the second
+ *   and third received "while the timer T3520 started after the previous 5G
+ *   authentication failure is running".
+ * Cause #71 is not sent by this UE (see the Authentication Request branch
+ * of the engine); #20, #21 and #26 are counted.
+ */
+static bool t3520_is_running(struct engine_rig *r)
+{
+    return ue_nas_timer_running(&r->e.ctx.mm.timers.t3520);
+}
+
+static bool t3520_ended(struct engine_rig *r)
+{
+    return !t3520_is_running(r);
+}
+
+static int t3520_setups_base;
+
+static bool t3520_setup_more(struct engine_rig *r)
+{
+    return r->setup_requests > t3520_setups_base;
+}
+
+/* The challenge of run, its ngKSI run (so a number apart every time). */
+static int t3520_request(struct engine_rig *r, unsigned run,
+                         struct ue_nas_keys *k, uint8_t *nas)
+{
+    return ast_request(r, run, (uint8_t)run, k, nas);
+}
+
+/* The same challenge with its MAC-A damaged: #20. */
+static int t3520_send_bad_mac(struct engine_rig *r, unsigned run,
+                              uint8_t *cause)
+{
+    struct ue_nas_keys k;
+    uint8_t nas[64];
+    int n = t3520_request(r, run, &k, nas);
+    uint8_t type;
+
+    nas[AST_MAC_AT] ^= 0x01;
+    type = ast_send(r, nas, n);
+    *cause = r->last_ul_nas[3];
+    return type;
+}
+
+/* The challenge of run with an AUTN whose AMF separation bit is 0 and a
+ * MAC-A that fits: the UE finds it non-5G, #26 (24501.txt:5145). */
+static int t3520_request_amf0(struct engine_rig *r, unsigned run,
+                              uint8_t *nas)
+{
+    static const uint8_t amf0[2] = { 0x00, 0x00 };
+    uint8_t rand[16] = { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 };
+    uint8_t sqn[6] = { 0 };
+    uint32_t seq = 1u + run;
+    struct ue_milenage_result m;
+    struct ue_nas_keys k;
+    int n = t3520_request(r, run, &k, nas);
+
+    rand[15] = (uint8_t)(0x10 + run);
+    sqn[2] = (uint8_t)(seq >> 24);
+    sqn[3] = (uint8_t)(seq >> 16);
+    sqn[4] = (uint8_t)(seq >> 8);
+    sqn[5] = (uint8_t)seq;
+    assert(ue_milenage_compute(nas_rig_opc, nas_rig_k, rand, sqn, amf0, &m) == 0);
+    memcpy(nas + AST_MAC_AT - 2, amf0, 2);
+    memcpy(nas + AST_MAC_AT, m.mac_a, 8);
+    return n;
+}
+
+/* T3520 runs, started by a failure that left at or after 'before'. */
+static void t3520_assert_started(struct engine_rig *r, uint64_t before)
+{
+    const struct ue_nas_timer *t = &r->e.ctx.mm.timers.t3520;
+
+    assert(UE_MM_T3520_MS == 15000);
+    assert(ue_nas_timer_running(t));
+    assert(t->expires_ms >= before + 15000 &&
+           t->expires_ms <= rig_now(r) + 15000);
+}
+
+/* §5.4.1.3.7 c, d, e, f (24501.txt:5159, 5167, 5172, 5177): an
+ * Authentication Failure starts T3520, 15 s (table 10.2.1), and stops
+ * T3510. Every cause the UE sends: #20, #21, #26. */
+static void test_t3520_started_on_auth_failure_15000(void)
+{
+    static struct engine_rig r;
+    struct ue_nas_keys k;
+    uint8_t n[64], cause;
+    uint64_t before;
+    int l;
+
+    ast_start(&r);
+    assert(ue_nas_timer_running(&r.e.ctx.mm.timers.t3510));  /* request out */
+    assert(!t3520_is_running(&r));
+
+    /* #20 */
+    before = rig_now(&r);
+    assert(t3520_send_bad_mac(&r, 0, &cause) == 0x59 && cause == 0x14);
+    t3520_assert_started(&r, before);
+    assert(!ue_nas_timer_running(&r.e.ctx.mm.timers.t3510));
+
+    /* A challenge accepted, then #21 (SQN behind: run 0 after run 1). */
+    l = t3520_request(&r, 1, &k, n);
+    assert(ast_send(&r, n, l) == 0x57);
+    assert(!t3520_is_running(&r));
+    l = t3520_request(&r, 0, &k, n);
+    before = rig_now(&r);
+    assert(ast_send(&r, n, l) == 0x59 && r.last_ul_nas[3] == 0x15);
+    t3520_assert_started(&r, before);
+
+    /* #26 */
+    l = t3520_request(&r, 2, &k, n);
+    assert(ast_send(&r, n, l) == 0x57);
+    assert(!t3520_is_running(&r));
+    l = t3520_request_amf0(&r, 3, n);
+    before = rig_now(&r);
+    assert(ast_send(&r, n, l) == 0x59 && r.last_ul_nas[3] == 0x1a);
+    t3520_assert_started(&r, before);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  an Authentication Failure (#20, #21, #26) starts T3520, 15000 "
+           "ms, and stops T3510 ok\n");
+}
+
+/* 24501.txt:5161, 5174 (and 5181): the next Authentication Request stops
+ * T3520. One the UE validates restarts the retransmission timers it
+ * stopped; one it refuses again starts T3520 afresh and restarts nothing. */
+static void test_t3520_stopped_on_new_auth_request(void)
+{
+    static struct engine_rig r;
+    struct ue_nas_keys k;
+    uint8_t n[64], cause;
+    uint64_t t3510_first, t3520_first, before;
+    int l;
+
+    ast_start(&r);
+    t3510_first = r.e.ctx.mm.timers.t3510.expires_ms;
+    assert(t3510_first != 0);
+    assert(t3520_send_bad_mac(&r, 0, &cause) == 0x59);
+    assert(t3520_is_running(&r));
+    assert(!ue_nas_timer_running(&r.e.ctx.mm.timers.t3510));
+    t3520_first = r.e.ctx.mm.timers.t3520.expires_ms;
+    rig_advance(&r, 2000);
+
+    /* A request refused again: T3520 afresh, T3510 still stopped. */
+    assert(t3520_send_bad_mac(&r, 1, &cause) == 0x59);
+    assert(t3520_is_running(&r));
+    assert(r.e.ctx.mm.timers.t3520.expires_ms >= t3520_first + 2000);
+    assert(!ue_nas_timer_running(&r.e.ctx.mm.timers.t3510));
+    rig_advance(&r, 1000);
+
+    /* A request the UE validates: T3520 stops, T3510 starts again for its
+     * full 15 s (5174: "shall start any retransmission timers"). */
+    l = t3520_request(&r, 2, &k, n);
+    before = rig_now(&r);
+    assert(ast_send(&r, n, l) == 0x57);
+    assert(!t3520_is_running(&r));
+    assert(ue_nas_timer_running(&r.e.ctx.mm.timers.t3510));
+    assert(r.e.ctx.mm.timers.t3510.expires_ms >= before + 15000);
+    assert(r.e.ctx.mm.timers.t3510.expires_ms > t3510_first + 3000);
+    /* No release, no barring: the failure was not the network's. */
+    assert(r.e.ctx.rrc_state == UE_RRC_CONNECTED && r.e.ctx.cell_bar_n == 0);
+
+    /* T3520 does not run on after it was stopped. */
+    (void)rig_run_until(&r, 3000, 100, NULL);
+    assert(r.e.ctx.rrc_state == UE_RRC_CONNECTED && r.e.ctx.cell_bar_n == 0);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  a new Authentication Request stops T3520; a validated one "
+           "restarts T3510 ok\n");
+}
+
+/*
+ * 24501.txt:5199, 5182: T3520 expires, the UE deems the network failed the
+ * authentication check: the RRC connection is released locally (the link
+ * identity renewed, NR2-6) and the active cell is treated as barred.
+ *
+ * TS 38.304 §5.3.1 (38304.txt:1138-1139): "When cell status "barred" is
+ * indicated or to be treated as if the cell status is "barred", the UE is
+ * not permitted to select/reselect this cell, not even for emergency
+ * calls". The barring that applies to a NAS request is none of the
+ * "unable to acquire the MIB / SIB1" or OD-SIB1 cases, which allow "up to
+ * 300 seconds": it is the closing "else": "the UE shall exclude the barred
+ * cell as a candidate for cell selection/reselection for 300 seconds"
+ * (38304.txt:1166-1167; the same 300 s at 1183 for a "not allowed"
+ * intraFreqReselection in licensed spectrum). The 300 s are the engine's
+ * clock; the cell is the gNB's STI.
+ */
+static void test_t3520_expiry_releases_and_renews_sti(void)
+{
+    static struct engine_rig r;
+    uint8_t cause;
+    uint64_t sti0, bar_from;
+    uint32_t renewals0;
+
+    ast_start(&r);
+    sti0 = r.ue_sti_seen;
+    assert(sti0 != 0);
+    renewals0 = r.e.ctx.sti_renewals;
+    assert(t3520_send_bad_mac(&r, 0, &cause) == 0x59);
+    assert(t3520_is_running(&r));
+    assert(r.e.ctx.rrc_state == UE_RRC_CONNECTED && r.e.ctx.n1_connected);
+    assert(r.e.ctx.cell_bar_n == 0);
+    t3520_setups_base = r.setup_requests;
+
+    /* Not before 15 s. */
+    assert(!rig_run_until(&r, 14000, 100, t3520_ended));
+    assert(r.e.ctx.rrc_state == UE_RRC_CONNECTED && r.e.ctx.cell_bar_n == 0);
+    assert(rig_run_until(&r, 1500, 50, t3520_ended));
+    bar_from = r.e.ctx.last_tick_ms;
+
+    /* Released locally, the link identity renewed, the cell barred. */
+    assert(r.e.ctx.rrc_state == UE_RRC_IDLE && !r.e.ctx.n1_connected);
+    assert(r.e.ctx.sti_renewals == renewals0 + 1);
+    assert(r.e.ctx.cell_bar_n == 1);
+    assert(r.e.ctx.cell_bar[0].sti == ENGINE_RIG_STI);
+    assert(r.e.ctx.cell_bar[0].until_ms >= bar_from + 300000 - 200 &&
+           r.e.ctx.cell_bar[0].until_ms <= bar_from + 300000 + 200);
+    /* The UE heartbeats on its new identity; the engine saw the cell go
+     * (its handling, not only the transport's state). */
+    assert(rig_pump(&r, 3000, rlf_handled));
+    (void)rig_pump(&r, 1500, NULL);
+    assert(r.ue_sti_seen != sti0);
+    assert(ran_lost(&r));
+
+    /* No RRCSetupRequest to the barred cell for the 300 s. */
+    assert(!rig_run_until(&r, 290000, 1000, t3520_setup_more));
+    assert(r.setup_requests == t3520_setups_base);
+    assert(r.e.ctx.cell_bar_n == 1 && ran_lost(&r));
+
+    /* The barring ends: the cell is a candidate again, and one request goes
+     * (the renewed identity acknowledged first, in real time). */
+    (void)rig_run_until(&r, 12000, 500, NULL);
+    assert(r.e.ctx.cell_bar_n == 0);
+    assert(rig_pump(&r, 8000, t3520_setup_more));
+    assert(r.setup_requests == t3520_setups_base + 1);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  T3520 expiry: local release, new STI, cell barred 300 s, then "
+           "a request ok\n");
+}
+
+/* T3520's expiry restarts T3510, which the first failure stopped
+ * (24501.txt:5182). Seen at the start of the tick that follows the
+ * expiry's: the lost cell takes the registration away on the tick after. */
+static struct {
+    struct ue_context *ctx;
+    bool seen;
+    uint64_t t3510_expires, rrc_state;
+} t3520_mon;
+
+static void t3520_mon_hook(struct ue_ran_transport_ctx *t,
+                           enum ue_ran_transport_state *sample)
+{
+    (void)t;
+    (void)sample;
+    if (t3520_mon.seen || ue_nas_timer_running(&t3520_mon.ctx->mm.timers.t3520))
+        return;
+    t3520_mon.seen = true;
+    t3520_mon.t3510_expires = t3520_mon.ctx->mm.timers.t3510.expires_ms;
+    t3520_mon.rrc_state = (uint64_t)t3520_mon.ctx->rrc_state;
+}
+
+static void test_t3520_restarts_t3510(void)
+{
+    static struct engine_rig r;
+    uint8_t cause;
+    uint64_t t3520_end;
+
+    ast_start(&r);
+    assert(ue_nas_timer_running(&r.e.ctx.mm.timers.t3510));
+    assert(t3520_send_bad_mac(&r, 0, &cause) == 0x59);
+    assert(!ue_nas_timer_running(&r.e.ctx.mm.timers.t3510));
+    t3520_end = r.e.ctx.mm.timers.t3520.expires_ms;
+
+    memset(&t3520_mon, 0, sizeof(t3520_mon));
+    t3520_mon.ctx = &r.e.ctx;
+    ue_engine_test_set_link_sampled(t3520_mon_hook);
+    assert(rig_run_until(&r, 16000, 100, t3520_ended));
+    (void)rig_pump(&r, 50, NULL);
+    ue_engine_test_set_link_sampled(NULL);
+
+    assert(t3520_mon.seen);
+    printf("  T3510 after the expiry tick: expires %llu (T3520 ended %llu), "
+           "rrc_state %llu\n",
+           (unsigned long long)t3520_mon.t3510_expires,
+           (unsigned long long)t3520_end,
+           (unsigned long long)t3520_mon.rrc_state);
+    assert(t3520_mon.t3510_expires >= t3520_end + 15000 &&
+           t3520_mon.t3510_expires <= t3520_end + 15000 + 500);
+    assert(t3520_mon.rrc_state == (uint64_t)UE_RRC_IDLE);   /* released first */
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  T3520 expiry restarts T3510 ok\n");
+}
+
+/* 24501.txt:5200: three consecutive failures, #20, #21, #26 in any
+ * combination, each received while the previous T3520 runs, are the
+ * network failing the check: item g. Two, a validated challenge, then two
+ * are not. */
+static void test_three_consecutive_failures_network_failing_check(void)
+{
+    static struct engine_rig r;
+    struct ue_nas_keys k;
+    uint8_t n[64], cause;
+    uint32_t renewals0;
+    int l;
+
+    ast_start(&r);
+    renewals0 = r.e.ctx.sti_renewals;
+    t3520_setups_base = r.setup_requests;
+    l = t3520_request(&r, 1, &k, n);
+    assert(ast_send(&r, n, l) == 0x57);
+
+    /* #21, #20: two. */
+    l = t3520_request(&r, 0, &k, n);
+    assert(ast_send(&r, n, l) == 0x59 && r.last_ul_nas[3] == 0x15);
+    rig_advance(&r, 1000);
+    assert(t3520_send_bad_mac(&r, 2, &cause) == 0x59 && cause == 0x14);
+    assert(r.e.ctx.rrc_state == UE_RRC_CONNECTED && r.e.ctx.cell_bar_n == 0);
+
+    /* A validated challenge ends the sequence. */
+    l = t3520_request(&r, 2, &k, n);
+    assert(ast_send(&r, n, l) == 0x57);
+    assert(!t3520_is_running(&r));
+
+    /* #20, #26: two again. */
+    assert(t3520_send_bad_mac(&r, 3, &cause) == 0x59 && cause == 0x14);
+    rig_advance(&r, 1000);
+    l = t3520_request_amf0(&r, 3, n);
+    assert(ast_send(&r, n, l) == 0x59 && r.last_ul_nas[3] == 0x1a);
+    assert(r.e.ctx.rrc_state == UE_RRC_CONNECTED && r.e.ctx.cell_bar_n == 0);
+    assert(r.e.ctx.sti_renewals == renewals0);
+    assert(t3520_is_running(&r));
+
+    /* #21: the third, received while T3520 runs. It leaves, then item g. */
+    rig_advance(&r, 1000);
+    l = t3520_request(&r, 0, &k, n);
+    assert(ast_send(&r, n, l) == 0x59 && r.last_ul_nas[3] == 0x15);
+    assert(r.e.ctx.rrc_state == UE_RRC_IDLE && !r.e.ctx.n1_connected);
+    assert(r.e.ctx.sti_renewals == renewals0 + 1);
+    assert(r.e.ctx.cell_bar_n == 1);
+    assert(!t3520_is_running(&r));
+    assert(rig_pump(&r, 3000, rlf_handled));
+    assert(!rig_run_until(&r, 60000, 1000, t3520_setup_more));
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  three consecutive failures (#21, #20 | validated | #20, #26, "
+           "#21): item g on the third ok\n");
+}
+
+/* 24501.txt:5197: T3520 stops when the UE enters 5GMM-IDLE. The expiry
+ * that would have released and barred never comes. */
+static void test_t3520_stopped_on_idle(void)
+{
+    static struct engine_rig r;
+    uint8_t cause;
+    uint32_t renewals0;
+
+    ast_start(&r);
+    renewals0 = r.e.ctx.sti_renewals;
+    assert(t3520_send_bad_mac(&r, 0, &cause) == 0x59);
+    assert(t3520_is_running(&r));
+    rig_send_rrc_release(&r);
+    (void)rig_pump(&r, 300, NULL);
+    assert(r.e.ctx.rrc_state == UE_RRC_IDLE);
+    assert(!t3520_is_running(&r));
+    /* The registration whose T3510 the failure stopped moves on: the
+     * release counts the attempt, T3511 holds the next. */
+    assert(r.e.ctx.mm.attempt_counter == 1);
+    assert(ue_nas_timer_running(&r.e.ctx.mm.timers.t3511) ||
+           r.e.ctx.rrc_state != UE_RRC_IDLE);
+
+    (void)rig_run_until(&r, 20000, 100, NULL);
+    assert(r.e.ctx.sti_renewals == renewals0);
+    assert(r.e.ctx.cell_bar_n == 0);
+    assert(ran_connected(&r));
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  5GMM-IDLE stops T3520: no release, no barring ok\n");
+}
+
+/* 24501.txt:5136 (§5.4.1.3.5): an Authentication Reject stops T3520 (and
+ * T3510, T3516, T3517, T3519, T3521): the UE is DEREGISTERED. */
+static void test_t3520_stopped_on_auth_reject(void)
+{
+    static struct engine_rig r;
+    uint8_t cause, rej[8];
+    uint32_t renewals0;
+    int rl;
+
+    ast_start(&r);
+    renewals0 = r.e.ctx.sti_renewals;
+    assert(t3520_send_bad_mac(&r, 0, &cause) == 0x59);
+    assert(t3520_is_running(&r));
+    rl = nb_authentication_reject(rej, sizeof(rej));
+    rig_send_dl_nas(&r, rej, (size_t)rl);
+    assert(rig_pump(&r, 1000, deregistered));
+    assert(!t3520_is_running(&r));
+    (void)rig_run_until(&r, 20000, 100, NULL);
+    assert(r.e.ctx.sti_renewals == renewals0 && r.e.ctx.cell_bar_n == 0);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  an Authentication Reject stops T3520 ok\n");
+}
+
+/*
+ * Registered, no request out (T3510 holds nothing): T3520 still stops on
+ * 5GMM-IDLE, by the release and by the loss of the cell (24501.txt:5197,
+ * "upon detection of a lower layer failure, release of the N1 NAS
+ * signalling connection"). A failure of a registered UE arrives protected;
+ * the protected challenge the rig sends is one the UE answers #20.
+ */
+static void t3520_registered_failure(struct engine_rig *r, struct rig_sec *s)
+{
+    struct ue_nas_keys k;
+    uint8_t n[64];
+    int l = ast_request(r, 5, 5, &k, n);
+    int ul = r->ul_nas;
+
+    n[AST_MAC_AT] ^= 0x01;
+    rig_send_protected_dl(r, s, 0, n, (size_t)l);
+    assert(rig_wait_ul(r, ul, 3000));
+    assert(t3520_is_running(r));
+}
+
+static void test_t3520_stopped_on_idle_registered(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint32_t renewals0;
+
+    rig_init(&r, "208010123456789");
+    assert(rig_register(&r, &s));
+    renewals0 = r.e.ctx.sti_renewals;
+    t3520_registered_failure(&r, &s);
+    rig_send_rrc_release(&r);
+    (void)rig_pump(&r, 300, NULL);
+    assert(r.e.ctx.rrc_state == UE_RRC_IDLE);
+    assert(!t3520_is_running(&r));
+    (void)rig_run_until(&r, 20000, 100, NULL);
+    assert(r.e.ctx.sti_renewals == renewals0 && r.e.ctx.cell_bar_n == 0);
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+
+    /* The cell lost: wait for the engine to have handled it. */
+    rig_init(&r, "208010123456789");
+    assert(rig_register(&r, &s));
+    t3520_registered_failure(&r, &s);
+    ue_ran_transport_test_set_hb_timeout(&r.e.ctx.ran, 1500);
+    r.answer_hb = false;
+    assert(rig_pump(&r, 8000, ran_lost));
+    assert(rig_pump(&r, 3000, rlf_handled));
+    assert(!t3520_is_running(&r));
+    assert(r.e.ctx.cell_bar_n == 0);
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  5GMM-IDLE of a registered UE (release, cell loss) stops "
+           "T3520 ok\n");
+}
+
 /* RAN_TEST_AKA_ONE=<name> runs that one test of the group. */
 static void run_aka_stored_tests(void)
 {
@@ -6080,6 +6568,14 @@ static void run_aka_stored_tests(void)
     AKA_RUN(test_auth_stored_deleted_on_idle);
     AKA_RUN(test_auth_stored_deleted_on_t3516);
     AKA_RUN(test_auth_stored_deleted_on_deregistered);
+    AKA_RUN(test_t3520_started_on_auth_failure_15000);
+    AKA_RUN(test_t3520_stopped_on_new_auth_request);
+    AKA_RUN(test_t3520_expiry_releases_and_renews_sti);
+    AKA_RUN(test_t3520_restarts_t3510);
+    AKA_RUN(test_three_consecutive_failures_network_failing_check);
+    AKA_RUN(test_t3520_stopped_on_idle);
+    AKA_RUN(test_t3520_stopped_on_auth_reject);
+    AKA_RUN(test_t3520_stopped_on_idle_registered);
 #undef AKA_RUN
 }
 

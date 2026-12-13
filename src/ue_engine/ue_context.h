@@ -225,6 +225,11 @@ struct ue_context {
     uint32_t sti_ack_base;
     /* How many times the link identity was renewed (status only). */
     uint32_t sti_renewals;
+    /* Cells the UE treats as barred (24501.txt:5182, TS 38.304 barred cell
+     * rule), by gNB STI, until the engine time given: the transport's
+     * selection leaves them out. In RAM only. */
+    struct { uint64_t sti; uint64_t until_ms; } cell_bar[4];
+    uint8_t cell_bar_n;
     /* The transport state the current tick read once (engine_real_tick):
      * every decision of the tick reads this, never the live state, so one
      * tick sees one link. Outside a tick it is the last sample. */
@@ -318,9 +323,9 @@ struct ue_context {
      * Authentication is under way on this N1 connection: an Authentication
      * Request arrived at auth_challenge_ms and no Security Mode Command,
      * Registration Accept, Reject or Authentication Reject has ended it.
-     * It stands for T3516 (30 s from the challenge) and T3520 (15 s from an
-     * Authentication Failure sent for it) of §5.4.1.3.5 item 2, which the
-     * UE does not run as timers: a condition only, no deadline.
+     * It stands for T3516 (30 s from the challenge), which the UE does not
+     * run as a timer: a condition only, no deadline. T3520 (15 s from an
+     * Authentication Failure) is a timer of MM (ue_mm_timers).
      */
     bool auth_challenge_open;
     uint64_t auth_challenge_ms;

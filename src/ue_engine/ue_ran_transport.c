@@ -844,23 +844,63 @@ static struct ue_ran_cell_info *alloc_cell(struct ue_ran_transport_ctx *t)
     return NULL;
 }
 
+/* link_lock held: the engine treats the cell as barred. */
+static bool cell_excluded_locked(const struct ue_ran_transport_ctx *t,
+                                 const struct ue_ran_cell_info *c)
+{
+    for (int i = 0; i < t->excluded_n; i++)
+        if (t->excluded_sti[i] == c->sti)
+            return true;
+    return false;
+}
+
 /*
  * The strongest cell serves. The current serving cell is kept unless
  * another is strictly stronger: equal cells never ping-pong, and a static
- * radio never changes cell (nor wakes the engine) on a heartbeat ack.
+ * radio never changes cell (nor wakes the engine) on a heartbeat ack. A
+ * cell the engine treats as barred is no candidate, serving or not.
  */
 static void select_best_serving_cell(struct ue_ran_transport_ctx *t)
 {
     const struct ue_ran_cell_info *cur = find_cell_by_id(t, t->serving_cell_id);
-    int i, best_dbm = cur ? cur->dbm : -999, best_id = cur ? cur->cell_id : -1;
+    int i, best_dbm, best_id;
 
+    if (cur && cell_excluded_locked(t, cur))
+        cur = NULL;
+    best_dbm = cur ? cur->dbm : -999;
+    best_id = cur ? cur->cell_id : -1;
     for (i = 0; i < UE_RAN_TRANSPORT_MAX_CELLS; i++) {
-        if (t->cells[i].valid && t->cells[i].dbm > best_dbm) {
+        if (t->cells[i].valid && t->cells[i].dbm > best_dbm &&
+            !cell_excluded_locked(t, &t->cells[i])) {
             best_dbm = t->cells[i].dbm;
             best_id = t->cells[i].cell_id;
         }
     }
     set_serving_cell_locked(t, best_id);
+}
+
+static bool update_state_locked(struct ue_ran_transport_ctx *t);
+
+void ue_ran_transport_set_excluded(struct ue_ran_transport_ctx *t,
+                                   const uint64_t *stis, int n)
+{
+    if (!t)
+        return;
+    if (n > UE_RAN_TRANSPORT_MAX_EXCLUDED)
+        n = UE_RAN_TRANSPORT_MAX_EXCLUDED;
+    if (n < 0 || !stis)
+        n = 0;
+    pthread_mutex_lock(&t->link_lock);
+    for (int i = 0; i < n; i++)
+        t->excluded_sti[i] = stis[i];
+    t->excluded_n = n;
+    select_best_serving_cell(t);
+    /* The state follows now, for the engine's next tick. No wake from
+     * here: the caller is the engine, inside its tick, and the engine's
+     * wake takes the lock the tick holds; serving_changed is left set, and
+     * the rx thread wakes the engine at its next step (ran_step). */
+    (void)update_state_locked(t);
+    pthread_mutex_unlock(&t->link_lock);
 }
 
 /* Cells whose last heartbeat ack is older than heartbeat_timeout_ms. */

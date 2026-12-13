@@ -634,6 +634,8 @@ static void mm_enter_deregistered(struct ue_mm_ctx *mm,
     mm_stop_t3512(mm);
     mm_dereg_stop(mm);
     mm_sr_reset(mm);
+    /* §5.4.1.3.5 (24501.txt:5136): T3520 stops with the others. */
+    ue_mm_auth_stop(mm);
 }
 
 static bool mm_start_registration_procedure(struct ue_mm_ctx *mm)
@@ -834,13 +836,141 @@ static unsigned mm_on_t3510_expiry(struct ue_mm_ctx *mm, uint64_t now_ms,
     return UE_MM_ACT_LOCAL_RELEASE_N1 | mm_registration_failed(mm, now_ms, env);
 }
 
+
+/*
+ * Authentication Failure supervision (§5.4.1.3.7, 24501.txt:5159-5200).
+ */
+
+static bool mm_request_in_flight(const struct ue_mm_ctx *mm);
+
+/* T3520 stops, with what it counted and what the failure held. */
+void ue_mm_auth_stop(struct ue_mm_ctx *mm)
+{
+    /* T3510 stopped for the failure, its request still unanswered, and the
+     * connection ends here without MM having counted it (a release that is
+     * not a lower layer failure of MM's): nothing would end the wait. T3510
+     * is left expired, the next tick's expiry aborts the procedure and
+     * counts the attempt (§5.5.1.2.7 c). */
+    if (ue_mm_auth_holds_t3510(mm) && mm_request_in_flight(mm))
+        mm->timers.t3510.expires_ms = 1;
+    ue_nas_timer_stop(&mm->timers.t3520);
+    mm->auth_failures = 0;
+    mm->auth_held = 0;
+}
+
+bool ue_mm_auth_holds_t3510(const struct ue_mm_ctx *mm)
+{
+    return mm && (mm->auth_held & UE_MM_AUTH_HELD_T3510);
+}
+
+/*
+ * The timers of the held set start, each only if the procedure it
+ * supervises is still there: the request unanswered (T3510), the SERVICE
+ * REQUEST that left (T3517), the de-registration (T3521). A local release
+ * of N1 aborts a service request and a de-registration first
+ * (§5.6.1.7 l, §5.5.2.2.6 a), which leaves nothing for those two.
+ */
+static void mm_auth_start_held(struct ue_mm_ctx *mm, uint8_t held,
+                               uint64_t now_ms)
+{
+    if ((held & UE_MM_AUTH_HELD_T3510) && ue_mm_registration_active(mm) &&
+        mm->register_requested &&
+        mm->proc_step == UE_MM_STEP_WAIT_REGISTRATION_RESPONSE) {
+        ue_nas_timer_start(&mm->timers.t3510, now_ms, UE_MM_T3510_MS);
+        LOG_INF(MM, "T3510 started again");
+    }
+    if ((held & UE_MM_AUTH_HELD_T3517) &&
+        mm->procedure == UE_MM_PROC_SERVICE_REQUEST && !mm->sr_unsent) {
+        ue_nas_timer_start(&mm->timers.t3517, now_ms, UE_MM_T3517_MS);
+        LOG_INF(MM, "T3517 started again");
+    }
+    if ((held & UE_MM_AUTH_HELD_T3521) &&
+        mm->procedure == UE_MM_PROC_DEREGISTRATION) {
+        ue_nas_timer_start(&mm->timers.t3521, now_ms, UE_MM_T3521_MS);
+        LOG_INF(MM, "T3521 started again");
+    }
+}
+
+/* The network is deemed to have failed the check (item g): the sequence is
+ * over, and the held timers are owed once the release has run. */
+static unsigned mm_auth_network_failed(struct ue_mm_ctx *mm)
+{
+    uint8_t held = mm->auth_held;
+
+    mm->auth_held = 0;     /* owed below, not abandoned */
+    ue_mm_auth_stop(mm);
+    mm->auth_restart = held;
+    return UE_MM_ACT_AUTH_NETWORK_FAILED;
+}
+
+unsigned ue_mm_on_auth_failure_sent(struct ue_mm_ctx *mm, uint64_t now_ms)
+{
+    /* 24501.txt:5200: the second and third failure are consecutive only if
+     * their challenge came while the T3520 started after the previous one
+     * runs. One that ran out at this very time is the expiry's. */
+    bool in_window = ue_nas_timer_running(&mm->timers.t3520);
+
+    if (in_window && ue_nas_timer_expired(&mm->timers.t3520, now_ms)) {
+        LOG_WRN(MM, "authentication failure after T3520 ran out: the "
+                "network is deemed to have failed the check");
+        return mm_auth_network_failed(mm);
+    }
+
+    /* "The UE shall stop any of the retransmission timers that are running
+     * (e.g. T3510, T3517 or T3521)" (24501.txt:5159). */
+    if (ue_nas_timer_running(&mm->timers.t3510)) {
+        ue_nas_timer_stop(&mm->timers.t3510);
+        mm->auth_held |= UE_MM_AUTH_HELD_T3510;
+    }
+    if (ue_nas_timer_running(&mm->timers.t3517)) {
+        ue_nas_timer_stop(&mm->timers.t3517);
+        mm->auth_held |= UE_MM_AUTH_HELD_T3517;
+    }
+    if (ue_nas_timer_running(&mm->timers.t3521)) {
+        ue_nas_timer_stop(&mm->timers.t3521);
+        mm->auth_held |= UE_MM_AUTH_HELD_T3521;
+    }
+    mm->auth_failures = in_window ? (uint8_t)(mm->auth_failures + 1) : 1;
+    if (mm->auth_failures >= 3) {
+        LOG_WRN(MM, "three consecutive authentication failures: the network "
+                "is deemed to have failed the check");
+        return mm_auth_network_failed(mm);
+    }
+    ue_nas_timer_start(&mm->timers.t3520, now_ms, UE_MM_T3520_MS);
+    LOG_INF(MM, "T3520 started (failure %u of the sequence)",
+            (unsigned)mm->auth_failures);
+    return UE_MM_ACT_NONE;
+}
+
+void ue_mm_on_auth_challenge_accepted(struct ue_mm_ctx *mm, uint64_t now_ms)
+{
+    uint8_t held = mm->auth_held;
+
+    /* 24501.txt:5174, 5181: validated while T3520 runs. */
+    if (!ue_nas_timer_running(&mm->timers.t3520) && !held &&
+        mm->auth_failures == 0)
+        return;
+    mm->auth_held = 0;     /* started again below, not abandoned */
+    ue_mm_auth_stop(mm);
+    mm_auth_start_held(mm, held, now_ms);
+}
+
+void ue_mm_auth_restart_timers(struct ue_mm_ctx *mm, uint64_t now_ms)
+{
+    uint8_t held = mm->auth_restart;
+
+    mm->auth_restart = 0;
+    mm_auth_start_held(mm, held, now_ms);
+}
+
 /* A Registration Request has left and is not answered yet: T3510
  * supervises it, or its answer was discarded (§5.3.20.2 #62). */
 static bool mm_request_in_flight(const struct ue_mm_ctx *mm)
 {
     return ue_mm_registration_active(mm) && mm->register_requested &&
            mm->proc_step == UE_MM_STEP_WAIT_REGISTRATION_RESPONSE &&
-           (ue_nas_timer_running(&mm->timers.t3510) || mm->answer_discarded);
+           (ue_nas_timer_running(&mm->timers.t3510) || mm->answer_discarded ||
+            ue_mm_auth_holds_t3510(mm));
 }
 
 bool ue_mm_answer_awaited(const struct ue_mm_ctx *mm)
@@ -848,8 +978,22 @@ bool ue_mm_answer_awaited(const struct ue_mm_ctx *mm)
     return mm && mm_request_in_flight(mm);
 }
 
+static unsigned mm_lower_layer_failure(struct ue_mm_ctx *mm, uint64_t now_ms,
+                                       const struct ue_mm_env *env);
+
 unsigned ue_mm_on_lower_layer_failure(struct ue_mm_ctx *mm, uint64_t now_ms,
                                       const struct ue_mm_env *env)
+{
+    unsigned actions = mm_lower_layer_failure(mm, now_ms, env);
+
+    /* The connection is gone, 5GMM-IDLE: T3520 stops (24501.txt:5197). The
+     * request it held T3510 for was counted above. */
+    ue_mm_auth_stop(mm);
+    return actions;
+}
+
+static unsigned mm_lower_layer_failure(struct ue_mm_ctx *mm, uint64_t now_ms,
+                                       const struct ue_mm_env *env)
 {
     /* §5.5.2.2.6 a: the de-registration is aborted, DEREGISTERED. */
     if (mm->procedure == UE_MM_PROC_DEREGISTRATION) {
@@ -889,7 +1033,7 @@ uint64_t ue_mm_next_deadline(const struct ue_mm_ctx *mm)
         &mm->timers.t3510, &mm->timers.t3511, &mm->timers.t3502,
         &mm->timers.t3512, &mm->timers.t3517, &mm->timers.t3525,
         &mm->timers.t3346, &mm->timers.t3540, &mm->timers.t3247,
-        &mm->timers.t3521,
+        &mm->timers.t3521, &mm->timers.t3520,
     };
     uint64_t next = UINT64_MAX;
     size_t i;
@@ -932,6 +1076,7 @@ void ue_mm_init(struct ue_mm_ctx *mm, bool radio_on, bool sim_present)
     mm->update_after_local_release_owed = false;
     mm->host_attach_wanted = true;
     mm->t3521_expiries = 0;
+    mm->auth_failures = mm->auth_held = mm->auth_restart = 0;
     mm->dereg_unsent = false;
     mm->dereg_after_update = false;
     mm->dereg_after_t3540 = false;
@@ -988,6 +1133,8 @@ void ue_mm_on_radio(struct ue_mm_ctx *mm, bool on)
         ue_nas_timer_stop(&mm->timers.t3511);
         ue_nas_timer_stop(&mm->timers.t3502);
         mm_stop_t3512(mm);
+        ue_mm_auth_stop(mm);
+        mm->auth_restart = 0;
         /* No N1 connection is left to supervise. T3346 runs on: the UE
          * stays switched on with the same USIM (§5.3.9). */
         ue_nas_timer_stop(&mm->timers.t3540);
@@ -2746,6 +2893,13 @@ unsigned ue_mm_tick(struct ue_mm_ctx *mm, uint64_t now_ms,
                     const struct ue_mm_env *env)
 {
     unsigned actions = UE_MM_ACT_NONE;
+
+    /* T3520 expired (24501.txt:5199): the network failed the check. */
+    if (ue_nas_timer_expired(&mm->timers.t3520, now_ms)) {
+        LOG_WRN(MM, "T3520 expired: the network is deemed to have failed "
+                "the authentication check");
+        actions |= mm_auth_network_failed(mm);
+    }
 
     /* T3510 supervises a Registration Request that has left. */
     if (ue_nas_timer_expired(&mm->timers.t3510, now_ms)) {

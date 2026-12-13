@@ -5870,9 +5870,120 @@ static void test_trigger_m_deferred_and_owed(void)
            "owed periodic update, after a running service request ok\n");
 }
 
+
+/*
+ * T3520 and the retransmission timers of the other procedures (§5.4.1.3.7,
+ * 24501.txt:5159-5182): an Authentication Failure stops T3517 and T3521 as
+ * it stops T3510, T3520 starts for 15 s; a challenge the UE validates stops
+ * T3520 and starts the timers it stopped, each for its full value; three
+ * consecutive failures, each while the T3520 of the previous one runs, are
+ * item g, as is T3520's expiry, which leaves the held timers to
+ * ue_mm_auth_restart_timers once the connection is released.
+ */
+static void test_auth_failure_holds_t3517_and_t3521(void)
+{
+    struct ue_mm_ctx mm;
+
+    assert(UE_MM_T3520_MS == 15000);
+    mm_sr_ready(&mm);
+    mm_sr_sent(&mm, UE_SR_SIGNALLING, false, 1000);
+    assert(mm.timers.t3517.expires_ms == 16000);
+    assert(ue_mm_on_auth_failure_sent(&mm, 3000) == UE_MM_ACT_NONE);
+    assert(!ue_nas_timer_running(&mm.timers.t3517));
+    assert(mm.timers.t3520.expires_ms == 18000);
+    assert(ue_mm_service_request_awaited(&mm));      /* still unanswered */
+    ue_mm_on_auth_challenge_accepted(&mm, 5000);
+    assert(!ue_nas_timer_running(&mm.timers.t3520));
+    assert(mm.timers.t3517.expires_ms == 20000);     /* full 15 s again */
+
+    mm_registered_idle_procedure(&mm);
+    assert(ue_mm_request_deregistration(&mm, 1500) &
+           UE_MM_ACT_SEND_DEREGISTRATION);
+    assert(mm.timers.t3521.expires_ms == 1500 + UE_MM_T3521_MS);
+    assert(ue_mm_on_auth_failure_sent(&mm, 2000) == UE_MM_ACT_NONE);
+    assert(!ue_nas_timer_running(&mm.timers.t3521));
+    ue_mm_on_auth_challenge_accepted(&mm, 4000);
+    assert(mm.timers.t3521.expires_ms == 4000 + UE_MM_T3521_MS);
+    assert(!ue_nas_timer_running(&mm.timers.t3520));
+    printf("  an Authentication Failure holds T3517 and T3521, a validated "
+           "challenge restarts them ok\n");
+}
+
+/* Three consecutive failures, the second and third while T3520 runs; one
+ * that comes after T3520 ran out is the expiry's. */
+static void test_auth_three_consecutive_and_expiry(void)
+{
+    struct ue_mm_ctx mm;
+
+    mm_sr_ready(&mm);
+    mm_sr_sent(&mm, UE_SR_SIGNALLING, false, 1000);
+    assert(ue_mm_on_auth_failure_sent(&mm, 2000) == UE_MM_ACT_NONE);
+    assert(ue_mm_on_auth_failure_sent(&mm, 3000) == UE_MM_ACT_NONE);
+    assert(mm.timers.t3520.expires_ms == 18000);        /* restarted */
+    assert(ue_mm_on_auth_failure_sent(&mm, 4000) ==
+           UE_MM_ACT_AUTH_NETWORK_FAILED);
+    assert(!ue_nas_timer_running(&mm.timers.t3520));
+    assert(mm.auth_restart == UE_MM_AUTH_HELD_T3517);
+
+    /* The expiry: the tick says so, once. */
+    mm_sr_ready(&mm);
+    mm_sr_sent(&mm, UE_SR_SIGNALLING, false, 1000);
+    assert(ue_mm_on_auth_failure_sent(&mm, 2000) == UE_MM_ACT_NONE);
+    assert(ue_mm_next_deadline(&mm) == 17000);
+    assert(ue_mm_tick(&mm, 16999, &env_n1) == UE_MM_ACT_NONE);
+    assert(ue_mm_tick(&mm, 17000, &env_n1) & UE_MM_ACT_AUTH_NETWORK_FAILED);
+    assert(!ue_nas_timer_running(&mm.timers.t3520));
+    assert(ue_mm_tick(&mm, 17001, &env_n1) == UE_MM_ACT_NONE);
+    /* The engine releases N1: the service request is aborted (§5.6.1.7 l),
+     * so T3517 has nothing left to supervise and is not started. */
+    ue_mm_on_idle(&mm, 17001);
+    ue_mm_auth_restart_timers(&mm, 17001);
+    assert(!ue_nas_timer_running(&mm.timers.t3517));
+    assert(!ue_nas_timer_running(&mm.timers.t3520) && mm.auth_restart == 0);
+
+    /* Not consecutive: a failure after the previous T3520 ran out. */
+    mm_sr_ready(&mm);
+    assert(ue_mm_on_auth_failure_sent(&mm, 2000) == UE_MM_ACT_NONE);
+    assert(ue_mm_on_auth_failure_sent(&mm, 17000) ==
+           UE_MM_ACT_AUTH_NETWORK_FAILED);
+    /* IDLE stops T3520 and forgets the count. */
+    mm_sr_ready(&mm);
+    assert(ue_mm_on_auth_failure_sent(&mm, 2000) == UE_MM_ACT_NONE);
+    assert(ue_mm_on_auth_failure_sent(&mm, 3000) == UE_MM_ACT_NONE);
+    ue_mm_auth_stop(&mm);
+    assert(!ue_nas_timer_running(&mm.timers.t3520));
+    assert(ue_mm_on_auth_failure_sent(&mm, 4000) == UE_MM_ACT_NONE);
+    assert(ue_mm_on_auth_failure_sent(&mm, 5000) == UE_MM_ACT_NONE);
+    printf("  three consecutive failures and T3520's expiry are item g ok\n");
+}
+
+
+/* A connection that ends without MM's lower layer failure while T3510 is
+ * held: the unanswered request must not wait for nothing. */
+static void test_auth_held_t3510_ends_with_the_connection(void)
+{
+    struct ue_mm_ctx mm;
+
+    ue_mm_init(&mm, true, true);
+    ue_mm_request_register(&mm);
+    ue_mm_transition_to_registering(&mm);
+    ue_mm_on_registration_sent(&mm, 1000);
+    assert(ue_mm_on_auth_failure_sent(&mm, 2000) == UE_MM_ACT_NONE);
+    assert(!ue_nas_timer_running(&mm.timers.t3510));
+    assert(ue_mm_answer_awaited(&mm));
+    ue_mm_auth_stop(&mm);
+    assert(ue_nas_timer_running(&mm.timers.t3510));
+    assert(ue_mm_tick(&mm, 2001, &env_n1) & UE_MM_ACT_LOCAL_RELEASE_N1);
+    assert(mm.attempt_counter == 1);
+    printf("  a held T3510 ends with the connection: attempt counted ok\n");
+}
+
 int main(void)
 {
     printf("ue_mm_test\n");
+    test_auth_held_t3510_ends_with_the_connection();
+    test_auth_failure_holds_t3517_and_t3521();
+    test_auth_three_consecutive_and_expiry();
     test_dereg_request_during_initial_registration_sent();
     test_update_on_paging_in_attempting();
     test_update_on_paging_each_timer_alone();

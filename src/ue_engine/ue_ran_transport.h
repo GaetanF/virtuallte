@@ -68,6 +68,8 @@ struct ue_ran_gnb_endpoint {
  * Cell info tracked from heartbeat ACKs.
  */
 #define UE_RAN_TRANSPORT_MAX_CELLS 16
+/* Cells the engine can have treated as barred at once. */
+#define UE_RAN_TRANSPORT_MAX_EXCLUDED 4
 
 struct ue_ran_cell_info {
     bool valid;
@@ -118,6 +120,10 @@ struct ue_ran_transport_ctx {
     struct ue_ran_cell_info cells[UE_RAN_TRANSPORT_MAX_CELLS];
     int cell_count;
     int serving_cell_id;   /* -1: none; changed only by set_serving_cell_locked */
+    /* The gNB STIs of the cells the UE treats as barred (set by the engine,
+     * under link_lock): selection leaves them out. */
+    uint64_t excluded_sti[UE_RAN_TRANSPORT_MAX_EXCLUDED];
+    int excluded_n;
     int next_cell_id;
 
     /* Bumped on every change of serving cell, none <-> some included.
@@ -356,6 +362,17 @@ int ue_ran_transport_recv_data_pdu(struct ue_ran_transport_ctx *t,
                                    uint8_t *buf, size_t buf_len);
 
 bool ue_ran_transport_is_connected(const struct ue_ran_transport_ctx *t);
+
+/*
+ * The cells, by gNB STI, that cell selection leaves out (TS 38.304 §5.3.1:
+ * a barred cell is not a candidate). The list replaces the previous one; at
+ * most UE_RAN_TRANSPORT_MAX_EXCLUDED are taken. A serving cell on it is
+ * dropped at once (another cell serves, or none: the link is LOST), and a
+ * cell taken off it can serve again at once. The engine owns the clock of
+ * the barring and calls this when it begins and when it ends.
+ */
+void ue_ran_transport_set_excluded(struct ue_ran_transport_ctx *t,
+                                   const uint64_t *stis, int n);
 int ue_ran_transport_serving_cell_dbm(const struct ue_ran_transport_ctx *t);
 
 /*

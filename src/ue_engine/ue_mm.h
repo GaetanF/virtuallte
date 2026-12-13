@@ -13,6 +13,8 @@
  * the defaults used until the network provides its own. */
 enum {
     UE_MM_T3510_MS = 15000,
+    /* T3520 supervises an AUTHENTICATION FAILURE (table 10.2.1, 15 s). */
+    UE_MM_T3520_MS = 15000,
     UE_MM_T3511_MS = 10000,
     UE_MM_T3502_DEFAULT_MS = 720000,     /* 12 min */
     UE_MM_T3512_DEFAULT_MS = 3240000,    /* 54 min */
@@ -51,7 +53,7 @@ enum {
  * two that the network sets. */
 struct ue_mm_timers {
     struct ue_nas_timer t3510, t3511, t3502, t3512, t3517, t3525, t3346,
-                        t3540, t3247, t3521;
+                        t3540, t3247, t3521, t3520;
     uint64_t t3502_value_ms;   /* UE_MM_T3502_DEFAULT_MS until provided */
     /* UE_MM_T3512_DEFAULT_MS until an Accept gives one; 0 = deactivated.
      * Kept, "deactivated" included, until a new value is received
@@ -85,6 +87,20 @@ enum ue_mm_action {
      * progresses (§5.5.1.2.7 g, §5.5.1.3.7 g): the request is not acted on,
      * and nothing is answered. Returned alone by ue_mm_on_nw_deregistration. */
     UE_MM_ACT_NW_DEREG_IGNORED = 1u << 7,
+    /* The UE deems that the network has failed the authentication check
+     * (§5.4.1.3.7 item g, 24501.txt:5182, 5198-5200): T3520 expired, or
+     * three consecutive challenges failed. The engine releases the RRC
+     * connection locally, treats the active cell as barred, then has MM
+     * restart the retransmission timers (ue_mm_auth_restart_timers). */
+    UE_MM_ACT_AUTH_NETWORK_FAILED = 1u << 8,
+};
+
+/* The retransmission timers an Authentication Failure stopped
+ * (24501.txt:5159, 5167, 5172, 5177), as a set. */
+enum {
+    UE_MM_AUTH_HELD_T3510 = 1u << 0,
+    UE_MM_AUTH_HELD_T3517 = 1u << 1,
+    UE_MM_AUTH_HELD_T3521 = 1u << 2,
 };
 
 /* The procedure a 5GMM cause rejected: the initial registration
@@ -227,6 +243,17 @@ struct ue_mm_ctx {
      * 5GMM-DEREGISTERED-INITIATED): the T3521 expiries so far, and whether
      * the request is still to leave (it waits for an N1 connection). */
     uint8_t t3521_expiries;
+    /*
+     * Authentication failures (§5.4.1.3.7, 24501.txt:5159-5200): the
+     * consecutive challenges refused so far (T3520 running means the next
+     * failure is the next of the sequence), the retransmission timers the
+     * first failure stopped (UE_MM_AUTH_HELD_*), and the set owed after the
+     * network was deemed to have failed the check, taken by
+     * ue_mm_auth_restart_timers once the connection is released.
+     */
+    uint8_t auth_failures;
+    uint8_t auth_held;
+    uint8_t auth_restart;
     bool dereg_unsent;
     /* The host asked for a de-registration while a mobility or periodic
      * update waited for its answer: it starts once that update is over
@@ -501,6 +528,30 @@ void ue_mm_on_switched_off(struct ue_mm_ctx *mm);
 /* The Registration Request is still unanswered: it left under T3510, or
  * its answer was discarded and the release of N1 is awaited. */
 bool ue_mm_answer_awaited(const struct ue_mm_ctx *mm);
+
+/*
+ * T3520 and the supervision of Authentication Failures (TS 24.501
+ * §5.4.1.3.7, 24501.txt:5159-5200).
+ *
+ * ue_mm_on_auth_failure_sent: an AUTHENTICATION FAILURE (#20, #21, #26,
+ * #71) has left. The retransmission timers that run (T3510, T3517, T3521)
+ * stop and are remembered, T3520 starts (15 s). The failure is the second
+ * or third of a sequence when T3520 runs from the previous one; the third
+ * returns UE_MM_ACT_AUTH_NETWORK_FAILED, and T3520 is not started.
+ * ue_mm_on_auth_challenge_accepted: a challenge the UE validated and
+ * answered: T3520 stops, the sequence ends and the timers the first
+ * failure stopped start again. ue_mm_auth_restart_timers: after item g's
+ * release, the timers UE_MM_ACT_AUTH_NETWORK_FAILED left owed start.
+ * ue_mm_auth_stop: T3520 stops with what it counted and held, for 5GMM-IDLE
+ * (24501.txt:5197), 5GMM-DEREGISTERED and a lower layer failure.
+ * ue_mm_auth_holds_t3510: T3510 is stopped for it; the request it
+ * supervised is still unanswered.
+ */
+unsigned ue_mm_on_auth_failure_sent(struct ue_mm_ctx *mm, uint64_t now_ms);
+void ue_mm_on_auth_challenge_accepted(struct ue_mm_ctx *mm, uint64_t now_ms);
+void ue_mm_auth_restart_timers(struct ue_mm_ctx *mm, uint64_t now_ms);
+void ue_mm_auth_stop(struct ue_mm_ctx *mm);
+bool ue_mm_auth_holds_t3510(const struct ue_mm_ctx *mm);
 
 /*
  * The service request procedure (TS 24.501 §5.6.1), the UE in

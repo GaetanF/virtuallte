@@ -644,8 +644,12 @@ static void engine_reset_rrc_tracking(struct ue_context *ctx)
      * same octets are a replay, checked as any command. */
     ctx->smc_last_valid = false;
     ctx->auth_challenge_open = false;
-    /* 5GMM-IDLE (24501.txt:5087, d): the RRC connection is gone. */
+    /* 5GMM-IDLE (24501.txt:5087, d): the RRC connection is gone. T3520
+     * stops too (24501.txt:5197): "if the timer is running and the UE
+     * enters 5GMM-IDLE mode, e.g. upon detection of a lower layer failure,
+     * release of the N1 NAS signalling connection". */
     engine_auth_stored_forget(ctx);
+    ue_mm_auth_stop(&ctx->mm);
     ctx->rrc_setup_unanswered = false;
     ctx->rrc_s_tmsi_part1_sent = false;
     /* The AMF retransmits an Accept only on the connection it sent it on:
@@ -831,6 +835,114 @@ static void engine_clear_nas_identity_context(struct ue_context *ctx)
     engine_clear_nas_identity(ctx);
 }
 
+
+/*
+ * The cells the UE treats as barred. TS 38.304 §5.3.1 (38304.txt:1138-1139):
+ * "When cell status "barred" is indicated or to be treated as if the cell
+ * status is "barred", the UE is not permitted to select/reselect this
+ * cell". A barring that TS 24.501 asks for (24501.txt:5182, item g) is none
+ * of the MIB, SIB1 or OD-SIB1 cases that allow "up to 300 seconds": the
+ * rule that applies is the closing "else" (38304.txt:1166-1167): "the UE
+ * shall exclude the barred cell as a candidate for cell
+ * selection/reselection for 300 seconds". The list is the engine's, on its
+ * clock, and the transport's selection leaves those cells out
+ * (ue_ran_transport_set_excluded). RAM only.
+ */
+#define ENGINE_CELL_BAR_MS 300000u
+
+static void engine_cell_bar_sync(struct ue_context *ctx)
+{
+    uint64_t stis[4];
+    int i;
+
+    for (i = 0; i < ctx->cell_bar_n; i++)
+        stis[i] = ctx->cell_bar[i].sti;
+    ue_ran_transport_set_excluded(&ctx->ran, stis, (int)ctx->cell_bar_n);
+}
+
+/* The serving cell is barred for 300 s. A cell already barred has its
+ * time renewed; with the list full, the entry that ends first is replaced. */
+static void engine_cell_bar_serving(struct ue_context *ctx, uint64_t now_ms)
+{
+    struct ue_ran_serving_cell sc;
+    int i, slot = -1;
+
+    if (!ue_ran_transport_get_serving_cell(&ctx->ran, &sc)) {
+        LOG_WRN(RAN, "no serving cell to treat as barred");
+        return;
+    }
+    for (i = 0; i < ctx->cell_bar_n; i++)
+        if (ctx->cell_bar[i].sti == sc.sti)
+            slot = i;
+    if (slot < 0 && ctx->cell_bar_n < 4) {
+        slot = ctx->cell_bar_n++;
+    } else if (slot < 0) {
+        slot = 0;
+        for (i = 1; i < 4; i++)
+            if (ctx->cell_bar[i].until_ms < ctx->cell_bar[slot].until_ms)
+                slot = i;
+    }
+    ctx->cell_bar[slot].sti = sc.sti;
+    ctx->cell_bar[slot].until_ms = now_ms + ENGINE_CELL_BAR_MS;
+    LOG_INF(RAN, "cell id=%d treated as barred for %u s", sc.cell_id,
+            ENGINE_CELL_BAR_MS / 1000u);
+    engine_cell_bar_sync(ctx);
+}
+
+/* A barring that has run its 300 s ends: the cell is a candidate again. */
+static void engine_cell_bar_expire(struct ue_context *ctx, uint64_t now_ms)
+{
+    int i, kept = 0;
+
+    for (i = 0; i < ctx->cell_bar_n; i++)
+        if (now_ms < ctx->cell_bar[i].until_ms)
+            ctx->cell_bar[kept++] = ctx->cell_bar[i];
+    if (kept == ctx->cell_bar_n)
+        return;
+    ctx->cell_bar_n = (uint8_t)kept;
+    LOG_INF(RAN, "barring of a cell ended");
+    engine_cell_bar_sync(ctx);
+}
+
+static void engine_cell_bar_clear(struct ue_context *ctx)
+{
+    if (ctx->cell_bar_n == 0)
+        return;
+    ctx->cell_bar_n = 0;
+    engine_cell_bar_sync(ctx);
+}
+
+static uint64_t engine_cell_bar_deadline(const struct ue_context *ctx)
+{
+    uint64_t next = UINT64_MAX;
+    int i;
+
+    for (i = 0; i < ctx->cell_bar_n; i++)
+        if (ctx->cell_bar[i].until_ms < next)
+            next = ctx->cell_bar[i].until_ms;
+    return next;
+}
+
+/*
+ * 24501.txt:5182, item g: the UE deems that the network has failed the
+ * authentication check: "it shall request RRC to locally release the RRC
+ * connection and treat the active cell as barred. The UE shall start any
+ * retransmission timers (e.g. T3510, T3517 or T3521), if they were running
+ * and stopped when the UE received the first AUTHENTICATION REQUEST message
+ * containing an incorrect authentication challenge data". The release is
+ * the engine's local release of N1, which renews the link identity: the
+ * gNB keeps its context of the old one while heartbeats of it come.
+ */
+static void engine_network_failed_authentication(struct ue_context *ctx,
+                                                 uint64_t now_ms)
+{
+    LOG_WRN(NAS, "network failed the authentication check: RRC connection "
+            "released locally, active cell barred");
+    engine_local_release_n1(ctx, now_ms);
+    engine_cell_bar_serving(ctx, now_ms);
+    ue_mm_auth_restart_timers(&ctx->mm, now_ms);
+}
+
 /*
  * The actions 5GMM asked for (ue_mm_tick, ue_mm_on_*), in this order: the
  * PDU sessions released locally, the N1 connection released, the NAS
@@ -894,6 +1006,8 @@ static void engine_apply_mm_actions(struct ue_context *ctx, unsigned actions,
     if (actions & UE_MM_ACT_START_REGISTRATION)
         LOG_INF(MM, "registration restarted (attempt counter %u)",
                 (unsigned)ctx->mm.attempt_counter);
+    if (actions & UE_MM_ACT_AUTH_NETWORK_FAILED)
+        engine_network_failed_authentication(ctx, now_ms);
 }
 
 /*
@@ -3349,10 +3463,16 @@ static bool engine_auth_stored_match(struct ue_context *ctx,
            (!event->has_ngksi || ctx->auth_stored.ngksi == event->ngksi);
 }
 
-/* An Authentication Failure leaves: 24501.txt:5151, "the UE shall delete any
- * previously stored RAND and RES* and shall stop timer T3516". */
+/*
+ * An Authentication Failure leaves: 24501.txt:5151, "the UE shall delete any
+ * previously stored RAND and RES* and shall stop timer T3516, if running".
+ * T3520 starts, the retransmission timers that run stop (24501.txt:5159,
+ * 5167, 5172, 5177), and three consecutive failures are the network failing
+ * the check (24501.txt:5200).
+ */
 static void engine_send_auth_failure(struct ue_context *ctx, uint8_t cause,
-                                     const uint8_t *auts, size_t auts_len)
+                                     const uint8_t *auts, size_t auts_len,
+                                     uint64_t now_ms)
 {
     uint8_t fbuf[32];
     int flen = ue_nas_encode_auth_failure(fbuf, sizeof(fbuf), cause, auts,
@@ -3361,6 +3481,8 @@ static void engine_send_auth_failure(struct ue_context *ctx, uint8_t cause,
     engine_auth_stored_forget(ctx);
     if (flen > 0)
         engine_send_nas_uplink(ctx, fbuf, flen, false);
+    engine_apply_mm_actions(ctx, ue_mm_on_auth_failure_sent(&ctx->mm, now_ms),
+                            now_ms);
 }
 
 /*
@@ -4266,6 +4388,7 @@ static void engine_process_nas_event(struct ue_context *ctx,
                 LOG_INF(NAS, "Authentication Response sent (RES*=%zu bytes, "
                         "stored)", sizeof(ctx->auth_stored.res_star));
                 engine_send_nas_uplink(ctx, nas_buf, nas_len, false);
+                ue_mm_on_auth_challenge_accepted(&ctx->mm, now_ms);
             }
             break;
         }
@@ -4279,6 +4402,14 @@ static void engine_process_nas_event(struct ue_context *ctx,
         ctx->auth_challenge_ms = now_ms;
         engine_auth_stored_forget(ctx);
 
+        /*
+         * Cause #71 (24501.txt:5140, 5148) is not sent: "already in use in
+         * the UE" is not defined for the UE, and the ngKSI of the current
+         * context is reused by a core after a de-registration (the
+         * autonomous integration test's attach after a detach), which this
+         * check would answer with #71 and never register. The causes
+         * counted for item g are #20, #21 and #26.
+         */
         if (parse_hex_bytes(ctx->cfg.sim.key, k, sizeof(k)) < 0 ||
             parse_hex_bytes(ctx->cfg.sim.opc, opc, sizeof(opc)) < 0)
             break;
@@ -4316,7 +4447,7 @@ static void engine_process_nas_event(struct ue_context *ctx,
         if (memcmp(calc_autn_mac, autn_mac, 8) != 0) {
             /* XMAC != MAC → Authentication Failure, cause MAC failure (#20). */
             LOG_WRN(NAS, "Authentication Request: MAC failure, sending Auth Failure #20");
-            engine_send_auth_failure(ctx, 0x14, NULL, 0);
+            engine_send_auth_failure(ctx, 0x14, NULL, 0, now_ms);
             break;
         }
 
@@ -4338,7 +4469,7 @@ static void engine_process_nas_event(struct ue_context *ctx,
                     auts[j] = (uint8_t)(ctx->auth_sqn_ms[j] ^ rs.ak_star[j]);
                 memcpy(auts + 6, rs.mac_s, 8);
                 LOG_WRN(NAS, "Authentication Request: SQN behind, sending Auth Failure #21 (synch) + AUTS");
-                engine_send_auth_failure(ctx, 0x15, auts, sizeof(auts));
+                engine_send_auth_failure(ctx, 0x15, auts, sizeof(auts), now_ms);
             }
             break;
         }
@@ -4355,7 +4486,7 @@ static void engine_process_nas_event(struct ue_context *ctx,
          */
         if (!(amf[0] & 0x80)) {
             LOG_WRN(NAS, "AUTN AMF separation bit is 0: non-5G authentication refused");
-            engine_send_auth_failure(ctx, 0x1a, NULL, 0);
+            engine_send_auth_failure(ctx, 0x1a, NULL, 0, now_ms);
             break;
         }
 
@@ -4429,6 +4560,10 @@ static void engine_process_nas_event(struct ue_context *ctx,
             ctx->auth_stored.has_ngksi = event->has_ngksi;
             ctx->auth_stored.ngksi = event->has_ngksi ? event->ngksi : 0;
             memcpy(ctx->auth_stored.res_star, ctx->nas_sec.keys.res_star, 16);
+            /* Validated while T3520 runs, or not: the sequence of failures
+             * ends, and the timers the first one stopped start again
+             * (24501.txt:5174, 5181). */
+            ue_mm_on_auth_challenge_accepted(&ctx->mm, now_ms);
         }
         break;
     }
@@ -6062,10 +6197,15 @@ static int engine_real_tick(struct ue_context *ctx, uint64_t now_ms)
     ctx->last_tick_ms = now_ms;
     /* Radio off: no RAN transport, no MM/SM, no NAS, no user plane */
     if (!ctx->radio_on) {
+        engine_cell_bar_clear(ctx);
         engine_reset_rrc_tracking(ctx);
         ue_up_tick(&ctx->up, now_ms);
         return 0;
     }
+
+    /* A barring that has run 300 s ends before the link is sampled: the
+     * cell is a candidate again for this tick. */
+    engine_cell_bar_expire(ctx, now_ms);
 
     /* The state of the link is read once for the tick: the RLS thread may
      * change it at any time, and a loss seen by the radio link failure step
@@ -6184,7 +6324,7 @@ static int engine_real_tick(struct ue_context *ctx, uint64_t now_ms)
             engine_sync_forbidden_ta(ctx, now_ms);
         }
         if (!ue_nas_timer_running(&ctx->mm.timers.t3510) &&
-            !ctx->mm.answer_discarded)
+            !ctx->mm.answer_discarded && !ue_mm_auth_holds_t3510(&ctx->mm))
             ctx->waiting_core_response = false;
         engine_apply_mm_actions(ctx, actions, now_ms);
         engine_auth_stored_forget_if_deregistered(ctx);
@@ -6994,6 +7134,9 @@ uint64_t ue_engine_next_deadline(const struct ue_engine *engine)
 
     /* The periodic erasure of the forbidden tracking areas, while any. */
     next = min_u64(next, ue_forbidden_next_deadline(&ctx->forbidden));
+
+    /* The end of a cell's barring. */
+    next = min_u64(next, engine_cell_bar_deadline(ctx));
 
     /* 5e: the no-downlink warning. */
     if (engine_no_dl_warn_pending(ctx))
