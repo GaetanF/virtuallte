@@ -132,6 +132,39 @@ int vlte_crypto_hmac_sha1(const uint8_t *key, size_t key_len,
     return hmac("SHA1", 20, key, key_len, iov, niov, out);
 }
 
+/* ---- SHA-256 and base64 --------------------------------------------------- */
+
+int vlte_crypto_sha256(const uint8_t *in, size_t len, uint8_t out[32])
+{
+    static const uint8_t none;
+    unsigned int n = 0;
+
+    if (!out || (!in && len))
+        return -1;
+    if (EVP_Digest(in ? in : &none, len, out, &n, EVP_sha256(), NULL) != 1 || n != 32) {
+        OPENSSL_cleanse(out, 32);
+        return -1;
+    }
+    return 0;
+}
+
+int vlte_crypto_base64_encode(const uint8_t *in, size_t len, char *out, size_t cap)
+{
+    static const uint8_t none;
+
+    if (!out || (!in && len) || len > (size_t)INT_MAX / 2)
+        return -1;
+    size_t need = 4 * ((len + 2) / 3) + 1;
+    if (cap < need)
+        return -1;
+    int n = EVP_EncodeBlock((unsigned char *)out, in ? in : &none, (int)len);
+    if (n < 0 || (size_t)n + 1 != need) {
+        out[0] = '\0';
+        return -1;
+    }
+    return 0;
+}
+
 /* ---- AES-128-GCM --------------------------------------------------------- */
 
 int vlte_crypto_aes128_gcm_seal(const uint8_t key[16], const uint8_t nonce[12],

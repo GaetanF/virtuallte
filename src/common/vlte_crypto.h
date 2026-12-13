@@ -1,7 +1,7 @@
 /* vlte_crypto: the only door to OpenSSL (>= 3.0) in the tree.
  *
  * A thin facade over OpenSSL's EVP API for IMS IPsec (TS 33.203): HMAC-SHA-1/
- * SHA-256, AES-128-GCM and AES-128-CBC (no padding), random bytes, constant-
+ * SHA-256, plain SHA-256, base64, AES-128-GCM and AES-128-CBC (no padding), random bytes, constant-
  * time comparison and cleansing. No primitive is implemented here; every
  * operation is OpenSSL's. A cipher context is created per call and freed
  * before return (which wipes its key schedule). Nothing here logs.
@@ -39,6 +39,16 @@ struct vlte_iov {
     const uint8_t *p;
     size_t n;
 };
+
+/* SHA-256 of len bytes (EVP_Digest). len == 0 is valid (in may then be
+ * NULL) and gives the digest of the empty string. */
+int vlte_crypto_sha256(const uint8_t *in, size_t len, uint8_t out[32]);
+
+/* RFC 4648 base64 with padding, NUL-terminated. cap is the size of out and
+ * counts the NUL, so the output needs 4 * ceil(len / 3) + 1 bytes. -1 when
+ * cap is too small (out is then left untouched) or len is absurdly large;
+ * len == 0 is valid and gives "" (cap >= 1). in may be NULL when len == 0. */
+int vlte_crypto_base64_encode(const uint8_t *in, size_t len, char *out, size_t cap);
 
 /* HMAC over the concatenation of the niov pieces. */
 int vlte_crypto_hmac_sha256(const uint8_t *key, size_t key_len,
