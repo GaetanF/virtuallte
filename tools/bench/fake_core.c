@@ -94,6 +94,9 @@ struct ue {
     uint8_t seq;
     uint32_t pdu_id;
     bool setup, setup_complete, auth, security;
+    /* The ngKSI of the last Authentication Request, given or not yet. */
+    uint8_t ngksi;
+    bool ngksi_given;
     uint8_t ims_ip[4];
     bool ims_registered;
     uint64_t last_seen;
@@ -240,6 +243,14 @@ static void send_auth(struct ue *u)
     const uint8_t abba[2] = { 0, 0 };
     struct ue_milenage_result m;
     uint8_t nas[45] = { 0x7e,0,NAS_MSG_AUTHENTICATION_REQUEST,0,2,0,0,0x21 };
+
+    /* A different ngKSI from the one given before (TS 24.501 5.4.1.3.2,
+     * 24501.txt:5063, 5090): the UE keeps its 5G NAS security context across
+     * a de-registration or a link loss and answers an ngKSI it holds with
+     * #71 (5148). */
+    u->ngksi = u->ngksi_given ? (uint8_t)((u->ngksi + 1) % 7) : 0;
+    u->ngksi_given = true;
+    nas[3] = u->ngksi;
 
     if (ue_milenage_compute(sim_opc, sim_k, rand, sqn, amf, &m) != 0 ||
         ue_nas_derive_keys(m.ck, m.ik, m.ak, rand, m.res, sqn,
@@ -669,15 +680,16 @@ static void serve(const uint8_t *wire, size_t n, const struct sockaddr_in *from)
         return;
     }
     if (plain[2] == NAS_MSG_AUTHENTICATION_RESPONSE && !u->auth) {
-        /* Table 8.2.25.1.1: NIA2/NEA0, ngKSI 0, then the Replayed UE
+        /* Table 8.2.25.1.1: NIA2/NEA0, the ngKSI given, then the Replayed UE
          * security capabilities (§9.11.3.54, LV) as the UE sent them. */
-        const uint8_t smc[] = { 0x7e,0,NAS_MSG_SECURITY_MODE_COMMAND,2,0,
-                                2,0xa0,0xa0 };
+        uint8_t smc[] = { 0x7e,0,NAS_MSG_SECURITY_MODE_COMMAND,2,0,
+                          2,0xa0,0xa0 };
         if (plen != 21 || memcmp(plain + 5, u->keys.res_star, 16) != 0) {
             note(u, "authentication failed (check [sim] key/opc)");
             return;
         }
         u->auth = true;
+        smc[4] = u->ngksi;
         send_protected(u, 3, smc, sizeof(smc));
     } else if (plain[2] == NAS_MSG_SECURITY_MODE_COMPLETE && !u->security) {
         const uint8_t accept[] = { 0x7e,0,NAS_MSG_REGISTRATION_ACCEPT,1,1 };
