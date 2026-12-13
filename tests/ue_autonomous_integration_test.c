@@ -106,7 +106,7 @@ static const struct subscriber default_subscriber = {
  */
 static void send_auth(int fd, const struct sockaddr_in *ue, struct ue_nas_keys *keys,
                       const struct subscriber *sub, const uint8_t *autn_amf,
-                      unsigned round, uint8_t rand_out[16])
+                      unsigned round, uint8_t ngksi, uint8_t rand_out[16])
 {
     static const uint8_t amf_5g[2] = { 0x80,0x00 };
     static const uint8_t k[16] = {
@@ -122,7 +122,7 @@ static void send_auth(int fd, const struct sockaddr_in *ue, struct ue_nas_keys *
     const uint8_t *amf = autn_amf ? autn_amf : amf_5g;
     struct ue_milenage_result m;
     const uint8_t abba[2] = { 0, 0 };
-    uint8_t nas[45] = { 0x7e,0,NAS_MSG_AUTHENTICATION_REQUEST,(uint8_t)(round % 7),2,0,0,0x21 };
+    uint8_t nas[45] = { 0x7e,0,NAS_MSG_AUTHENTICATION_REQUEST,ngksi,2,0,0,0x21 };
     for (int i = 0; i < 16; ++i)
         rand[i] ^= (uint8_t)(round * 0x11);
     memcpy(rand_out, rand, 16);
@@ -327,6 +327,8 @@ struct loopback {
     enum loopback_unknown_guti unknown_guti;
     int identity_requests, rejects9;
     unsigned auth_round;     /* vector number: 0 first, +1 per core restart */
+    uint8_t ngksi, ngksi_last;   /* the ngKSI of the last Authentication Request */
+    bool ngksi_given;
     int auths;               /* Authentication Requests sent */
     int smc_completes;       /* Security Mode Completes received */
     uint8_t rand_first[16], rand_last[16];
@@ -413,8 +415,18 @@ static void loopback_release_accept(struct loopback *lb)
 
 static void loopback_auth(struct loopback *lb)
 {
+    /* The ngKSI of the round, unless the UE holds it: 24501.txt:5063,
+     * 5090, the network picks one the UE does not hold, and a UE that is
+     * given one it holds answers #71 (24501.txt:5148). The next value
+     * modulo 7 from the one this core gave last (the UE keeps that context
+     * across a de-registration). */
+    lb->ngksi = (uint8_t)(lb->auth_round % 7);
+    if (lb->ngksi_given && lb->ngksi == lb->ngksi_last)
+        lb->ngksi = (uint8_t)((lb->ngksi + 1) % 7);
+    lb->ngksi_last = lb->ngksi;
+    lb->ngksi_given = true;
     send_auth(lb->fd, &lb->ue, &lb->keys, lb->sub, lb->autn_amf,
-              lb->auth_round, lb->rand_last);
+              lb->auth_round, lb->ngksi, lb->rand_last);
     if (lb->auths++ == 0)
         memcpy(lb->rand_first, lb->rand_last, sizeof(lb->rand_first));
 }
@@ -774,7 +786,7 @@ static void loopback_handle(struct loopback *lb, const uint8_t *wire,
         /* Table 8.2.25.1.1: NIA2/NEA0, the ngKSI, then the Replayed UE
          * security capabilities (§9.11.3.54, LV) as the UE sent them. */
         const uint8_t smc[] = { 0x7e,0,NAS_MSG_SECURITY_MODE_COMMAND,2,
-                                (uint8_t)(lb->auth_round % 7), 2,0xa0,0xa0 };
+                                lb->ngksi, 2,0xa0,0xa0 };
         assert(plen == 21 && plain[3] == 0x2d && plain[4] == 16);
         assert(memcmp(plain + 5, lb->keys.res_star, 16) == 0);
         lb->auth = true;
