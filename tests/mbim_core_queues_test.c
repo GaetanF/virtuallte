@@ -1351,10 +1351,13 @@ static void test_deferred_connect(void)
     assert_connect_done(61, MBIM_STATUS_FAILURE, 2,
                         MBIM_ACTIVATION_STATE_DEACTIVATED);
 
-    /* The host's deadline is not a command: the Activate that timed out
-     * keeps the wish active (no Deactivate is written), the NAS procedure
-     * is not asked to stop, and the transaction, once answered, stays
-     * closed when the session comes up late. */
+    /* A wish the Set did not write (another frontend's, written here as
+     * +CGACT=1 writes it; no MBIM wish record) is left by the Set's
+     * deadline: no Deactivate is written, the NAS procedure is not asked to
+     * stop, and the transaction, once answered, stays closed when the
+     * session comes up late. (The MBIM host's own wish ends at its deadline:
+     * test_set_deadline_ends_the_mbim_wish.) */
+    g_modem_state.connect_wish = false;
     host_wish(true);
     host_wish_snapshot(&wish);
     g_modem_state.data_state = MODEM_DATA_ACTIVATING;
@@ -1372,9 +1375,12 @@ static void test_deferred_connect(void)
     host_wish_assert_unchanged(&wish, true);
 
     /* A network reject, and a T3580 abort (no cause), answer the Activate
-     * with the failure and its NwError; neither is a command: the wish, the
-     * command count, the UE's own back-off and the cause the host was given
-     * stay as the engine has them. */
+     * with the failure and its NwError. With a wish the Set did not write,
+     * the wish, the command count, the UE's own back-off and the cause the
+     * host was given stay as the engine has them. (The MBIM host's own wish
+     * ends with the reject or the abort in the engine, the cause kept:
+     * test_mbim_rejected_establishment_ends_the_wish,
+     * test_mbim_t3580_abort_ends_the_wish.) */
     for (int k = 0; k < 2; k++) {
         host_wish(true);
         stage_reject_state(k == 0 ? 26 : 0);
@@ -3615,6 +3621,111 @@ static void test_deactivated_ends_the_mbim_binding(void)
     printf("  Deactivated ends the MBIM binding: the next session is not announced ok\n");
 }
 
+/*
+ * The end of the host's session is drained after the host's new Activate was
+ * taken (the drain waited: a held command, a full queue; the host learnt the
+ * end by a query): the end is told, and the binding and the wish record are
+ * the new Set's, which its own answer settles: the session it gets is told
+ * Activated by the answer and its end is told too.
+ */
+static void test_deactivated_during_a_pending_activate_keeps_its_binding(void)
+{
+    struct modem_state saved = g_modem_state;
+    struct ue_engine_snapshot base = synth_conn(false, false, 2, 0);
+    struct ue_engine_snapshot ended = synth_conn(false, false, 4, 36);
+    struct mbim_deferred_command d = {0};
+    uint8_t info[MBIM_CONNECT_INFO_LEN];
+
+    stage_no_host_session();
+    g_modem_state.connect_session_bound = true;
+    g_modem_state.connect_session_id = 8;
+    g_modem_state.connect_wish = true;
+    g_modem_state.connect_wish_id = 8;
+    state_bridge_test_reset_indications(&base);
+    poll_session_synth(true, true, 3, true);
+    drain_pending_indications(-1);
+    next_connect_info(info);
+    assert(get_le32(info + 4) == MBIM_ACTIVATION_STATE_ACTIVATED);
+
+    g_modem_state.data_state = MODEM_DATA_INACTIVE;
+    g_modem_state.data_up = false;
+    g_modem_state.data_desired = false;
+    g_modem_state.data_session_gen = 4;
+    state_bridge_test_queue_indications(&ended);        /* not drained yet */
+    g_connect_rc = 0;
+    assert(host_connect_set(140, 8, true, false, &d) == 0 && d.pending);
+    test_store_deferred(&d, test_now_ms() + 60000);
+    drain_pending_indications(-1);
+    next_connect_info(info);
+    assert(get_le32(info) == 8 &&
+           get_le32(info + 4) == MBIM_ACTIVATION_STATE_DEACTIVATED &&
+           get_le32(info + 32) == 36);
+    assert(g_modem_state.connect_session_bound && g_modem_state.connect_wish);
+
+    poll_session_synth(true, true, 5, true);
+    core_complete_deferred_connect();
+    assert_connect_done(140, MBIM_STATUS_SUCCESS, 8,
+                        MBIM_ACTIVATION_STATE_ACTIVATED);
+    drain_pending_indications(-1);
+    assert(mbim_resp_queue_empty());
+    g_modem_state.data_state = MODEM_DATA_INACTIVE;
+    g_modem_state.data_up = false;
+    g_modem_state.data_session_gen = 6;
+    ended = synth_conn(false, false, 6, 36);
+    state_bridge_test_queue_indications(&ended);
+    drain_pending_indications(-1);
+    next_connect_info(info);
+    assert(get_le32(info + 4) == MBIM_ACTIVATION_STATE_DEACTIVATED);
+    assert(!g_modem_state.connect_session_bound);
+    g_modem_state = saved;
+    printf("  an end drained after the next Activate: told, the new Set keeps its binding ok\n");
+}
+
+/*
+ * The host's Activate meets a view of its session that is already stale (the
+ * session ended in the engine, the poll that tells it has not run): it is
+ * answered Activated at once and takes the wish over, then the end is
+ * drained. The end is told, and the wish written on the stale view ends with
+ * it: the establishment it started is not kept for a host told Deactivated.
+ */
+static void test_stale_takeover_ends_with_the_deactivated(void)
+{
+    struct modem_state saved = g_modem_state;
+    struct ue_engine_snapshot base = synth_conn(false, false, 2, 0);
+    struct ue_engine_snapshot ended = synth_conn(false, false, 4, 36);
+    struct mbim_deferred_command d = {0};
+    uint8_t info[MBIM_CONNECT_INFO_LEN];
+
+    stage_no_host_session();
+    stage_engine_radio_on();
+    host_wish(true);
+    g_modem_state.connect_session_bound = true;
+    g_modem_state.connect_session_id = 9;
+    state_bridge_test_reset_indications(&base);
+    poll_session_synth(true, true, 3, true);
+    drain_pending_indications(-1);
+    next_connect_info(info);
+    assert(get_le32(info + 4) == MBIM_ACTIVATION_STATE_ACTIVATED);
+
+    state_bridge_test_queue_indications(&ended);        /* the view: still up */
+    g_connect_real = true;
+    assert(host_connect_set(141, 9, true, false, &d) ==
+           48 + MBIM_CONNECT_INFO_LEN && !d.pending);
+    g_connect_real = false;
+    assert_connect_done(141, MBIM_STATUS_SUCCESS, 9,
+                        MBIM_ACTIVATION_STATE_ACTIVATED);
+    assert(engine_data_wish());
+    drain_pending_indications(-1);
+    next_connect_info(info);
+    assert(get_le32(info + 4) == MBIM_ACTIVATION_STATE_DEACTIVATED);
+    assert(!g_modem_state.connect_session_bound && !g_modem_state.connect_wish);
+    assert(!engine_data_wish());
+    assert(at_port_ops()->set_radio(NULL, false) == 0);
+    host_wish(true);
+    g_modem_state = saved;
+    printf("  an Activated answered on a stale view: the end drained after it ends its wish ok\n");
+}
+
 int main(void)
 {
     modem_state_init_defaults(&g_modem_state);
@@ -3680,6 +3791,8 @@ int main(void)
     test_set_deadline_leaves_a_wish_another_frontend_wrote();
     test_set_on_a_live_session_makes_it_the_mbim_hosts();
     test_deactivated_ends_the_mbim_binding();
+    test_deactivated_during_a_pending_activate_keeps_its_binding();
+    test_stale_takeover_ends_with_the_deactivated();
     test_init_failure();
     state_bridge_shutdown_default();
     return 0;

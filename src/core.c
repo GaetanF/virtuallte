@@ -1487,10 +1487,20 @@ static void core_announce_connect_deactivated(int fd, uint32_t cause)
             cause))
         LOG_INF(CORE, "CONNECT Deactivated indicated session_id=%u 5GSM cause %u",
                 g_modem_state.connect_session_id, (unsigned)cause);
+    /* An Activate the host sent before this end was drained keeps the
+     * binding and the wish it made: its own answer settles them. */
+    if (g_core_ctx.connect_pending && g_core_ctx.connect_activate)
+        return;
     /* The session the host bound has ended (its wish ended with it in the
-     * engine): what comes up next is not announced to this host. */
+     * engine): what comes up next is not announced to this host. A wish
+     * still recorded was written on a view already stale (an Activate
+     * answered at once for a session that had ended): it ends too, unless
+     * another frontend wrote the wish since. */
     g_modem_state.connect_session_bound = false;
-    g_modem_state.connect_wish = false;
+    if (g_modem_state.connect_wish) {
+        g_modem_state.connect_wish = false;
+        (void)state_bridge_end_connect_once();
+    }
 }
 
 /* The host's session has another address configuration (the state holds it,
