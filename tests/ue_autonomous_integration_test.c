@@ -3309,10 +3309,11 @@ static bool internet_up(const struct loopback *lb)
 }
 
 /*
- * A host command under a back-off timer of the network: the bridge answers
- * with the 5GSM cause of the timer at once (the frontends turn it into
- * +CME ERROR 126 and an MBIM NwError of 26), the wish is written, nothing is
- * sent while the timer runs and the request goes out when it ends.
+ * A host command (+CGACT=1, the control socket) under a back-off timer of the
+ * network: the bridge answers with the 5GSM cause of the timer at once (the
+ * AT port turns it into +CME ERROR 126), the wish is written, nothing is sent
+ * while the timer runs and the request goes out when it ends. The MBIM
+ * host's (NwError 26) ends its wish: test_mbim_backoff_refusal_ends_the_wish.
  */
 static void test_connect_under_network_backoff_answers_the_cause(void)
 {
@@ -3362,7 +3363,7 @@ static void count_wake(void *arg)
 }
 
 /* A UE registered with its IMS session up and the Accept of the host's data
- * session held by the core: the host's Set has been waiting (and, in these
+ * session held by the core: a host command has been waiting (and, in these
  * scenarios, its deadline has passed: the engine knows nothing of that). */
 static void start_with_a_held_accept(struct loopback *lb)
 {
@@ -3398,10 +3399,13 @@ static bool pump_and_watch_up(struct loopback *lb, uint64_t ms, int *activated,
 }
 
 /*
- * The Accept comes after the host gave up on its Set and the host still wants
- * the session: it is announced once, when its user path is there, and the
- * frontends are woken by the engine for it (the test polls only after a
- * wake: no timer, the engine has no backstop here).
+ * The Accept comes after the host gave up on its command and the wish (here
+ * the one the UE started with, as +CGACT=1 or the control socket write it:
+ * one that does not lapse) still stands: it is announced once, when its user
+ * path is there, and the frontends are woken by the engine for it (the test
+ * polls only after a wake: no timer, the engine has no backstop here). The
+ * MBIM host's wish ends at its deadline instead:
+ * test_mbim_deadline_then_late_accept_is_released.
  */
 static void test_late_accept_while_wanted_is_announced_once(void)
 {
@@ -3491,9 +3495,10 @@ static void test_late_accept_after_a_cancel_is_released_and_not_announced(void)
 }
 
 /*
- * A host Activate refused at once under a network back-off keeps the wish:
- * when the timer ends and the session comes up it is announced once; if the
- * host deactivated meanwhile, the session never comes.
+ * An Activate of +CGACT=1 or the control socket refused at once under a
+ * network back-off keeps the wish: when the timer ends and the session comes
+ * up it is announced once; if the host deactivated meanwhile, the session
+ * never comes. (The MBIM host's ends: test_mbim_backoff_refusal_ends_the_wish.)
  */
 static void test_backoff_refusal_late_session_announced_once_or_never(void)
 {
@@ -3528,17 +3533,18 @@ static void test_backoff_refusal_late_session_announced_once_or_never(void)
 }
 
 /*
- * The MBIM host's session lost (the network's Release Command #36, or the
- * network's de-registration with re-registration required): one Deactivated
- * with the cause, the wish ends with the session and nothing is established
- * again, whatever [data] auto_reconnect says (on here); the host asks again.
+ * The MBIM host's session lost (the network's Release Command #36, the
+ * network's de-registration with re-registration required, or a Release
+ * Command #39 "reactivation requested"): one Deactivated with the cause, the
+ * wish ends with the session and nothing is established again, whatever
+ * [data] auto_reconnect says (on here) and #39 included; the host asks again.
  * Two hosts: the wish is the last writer's. +CGACT=1 after the MBIM CONNECT
  * makes it AT's (the session comes back by itself, as before); the MBIM
  * CONNECT after +CGACT=1 makes it the MBIM host's.
  */
 static void test_mbim_session_lost_is_not_established_again(void)
 {
-    for (int how = 0; how < 2; how++) {
+    for (int how = 0; how < 3; how++) {
         for (int order = 0; order < 3; order++) {
             struct loopback lb = { .seq = 1, .sub = &default_subscriber,
                                    .auth_failure_cause = -1 };
@@ -3559,8 +3565,8 @@ static void test_mbim_session_lost_is_not_established_again(void)
             asked = lb.internet_requests;
             assert(state_bridge_get_snapshot(&snap) == 0 && snap.host_desired);
             release_gen0 = snap.host_session_gen;
-            if (how == 0) {
-                send_network_release(&lb, 1, 36);
+            if (how != 1) {
+                send_network_release(&lb, 1, how == 0 ? 36 : 39);
             } else {
                 uint8_t dl[8];
                 int dn = nb_deregistration_request_nw(dl, sizeof(dl), true, -1);
@@ -3573,8 +3579,8 @@ static void test_mbim_session_lost_is_not_established_again(void)
             assert(loopback_pump(&lb, 3000, host_session_ended));
             n = drain_with_args(seq, args, 16);
             assert(count_ind(seq, n, MBIM_BRIDGE_IND_CONNECT_DEACTIVATED) == 1);
-            if (how == 0) {
-                assert(n == 1 && args[0] == 36);
+            if (how != 1) {
+                assert(n == 1 && args[0] == (how == 0 ? 36u : 39u));
             } else {
                 /* Registered again (after T3540: the loopback core releases
                  * no RRC connection), the IMS session with it. */
@@ -3599,8 +3605,8 @@ static void test_mbim_session_lost_is_not_established_again(void)
             close(lb.fd);
         }
     }
-    printf("  MBIM host's session lost (#36, de-registration): its wish ends, "
-           "nothing comes back by itself; +CGACT's wish does ok\n");
+    printf("  MBIM host's session lost (#36, de-registration, #39): its wish "
+           "ends, nothing comes back by itself; +CGACT's wish does ok\n");
 }
 
 /*
@@ -3700,7 +3706,7 @@ static void test_mbim_deadline_then_late_accept_is_released(void)
         struct loopback lb = { .seq = 1, .sub = &default_subscriber,
                                .auth_failure_cause = -1, .hold_internet = true };
         struct ue_engine_snapshot snap;
-        int act = 0, deact = 0, rel;
+        int act = 0, deact = 0, rel, ended;
         bool saw_up;
 
         start_with_a_held_accept(&lb);
@@ -3708,7 +3714,7 @@ static void test_mbim_deadline_then_late_accept_is_released(void)
         if (at_since)
             assert(state_bridge_request_connect("internet") == 0);
         rel = lb.releases;
-        assert(state_bridge_end_connect_once() == !at_since);
+        ended = state_bridge_end_connect_once();
         assert(state_bridge_get_snapshot(&snap) == 0);
         assert(snap.host_desired == (bool)at_since);
         /* The establishment goes on: still being answered. */
@@ -3724,6 +3730,7 @@ static void test_mbim_deadline_then_late_accept_is_released(void)
             assert(state_bridge_get_snapshot(&snap) == 0);
             assert(snap.sm_state == UE_SM_INACTIVE && !snap.host_desired);
         }
+        assert(ended == !at_since);
         state_bridge_shutdown_default();
         close(lb.fd);
     }
@@ -3770,6 +3777,162 @@ static void test_mbim_radio_cycle_ends_the_wish(void)
     close(lb.fd);
     printf("  radio cycle on the MBIM host's session: its wish ends, only "
            "the registration and IMS come back ok\n");
+}
+
+/*
+ * The MBIM host's session over the radio link lost and back: a short loss
+ * that keeps the session ACTIVE (the update lists PSI 1) is no end; the
+ * wish stays, nothing is told, nothing asked again. When the update's PDU
+ * session status drops PSI 1 the session ends: one Deactivated, the MBIM
+ * wish with it, nothing asked again though the core would accept; the wish
+ * +CGACT wrote stays and brings the session back.
+ */
+static void test_mbim_wish_over_a_radio_loss_and_a_pdu_status_end(void)
+{
+    for (int k = 0; k < 3; k++) {       /* kept; ended (MBIM); ended (AT) */
+        struct loopback lb = { .seq = 1, .sub = &default_subscriber,
+                               .auth_failure_cause = -1 };
+        enum mbim_bridge_indication seq[16];
+        uint32_t args[16];
+        struct ue_engine_snapshot snap;
+        int n, est;
+
+        lb.accept_guti = lb.update_known = lb.answer_sr = true;
+        start_registered(&lb);
+        assert((k == 2 ? state_bridge_request_connect("internet")
+                       : state_bridge_request_connect_once("internet")) == 0);
+        (void)drain_with_args(seq, args, 16);
+        est = lb.internet_est;
+        lose_the_gnb(&lb, 0, &snap);
+        assert(snap.sm_state == UE_SM_ACTIVE && snap.host_desired);
+        release_gen0 = snap.host_session_gen;
+        if (k)
+            lb.update_pdu_status = 0x0004;      /* PSI 2 only */
+        lb.internet = false;
+        lb.silent = false;
+        lb.setup = lb.setup_complete = false;
+        if (k == 0) {
+            assert(loopback_pump(&lb, 5000, update_accepted));
+            (void)loopback_pump(&lb, 1000, NULL);
+            assert(state_bridge_get_snapshot(&snap) == 0);
+            assert(snap.sm_state == UE_SM_ACTIVE && snap.host_desired &&
+                   snap.host_session_gen == release_gen0);
+            n = drain_with_args(seq, args, 16);
+            assert(count_ind(seq, n, MBIM_BRIDGE_IND_CONNECT_DEACTIVATED) == 0);
+            assert(lb.internet_est == est);
+        } else {
+            assert(loopback_pump(&lb, 5000, host_session_ended));
+            assert(state_bridge_get_snapshot(&snap) == 0);
+            assert(snap.host_end_reason == UE_DROP_PDU_STATUS);
+            assert(snap.host_desired == (k == 2));
+            n = drain_with_args(seq, args, 16);
+            assert(count_ind(seq, n, MBIM_BRIDGE_IND_CONNECT_DEACTIVATED) == 1);
+            /* Past T3540 and the Service Request a wanted session waits for
+             * (the loopback core releases no RRC connection), on a new RRC
+             * connection. */
+            lb.setup = lb.setup_complete = false;
+            if (k == 1) {
+                (void)loopback_pump(&lb, 15000, NULL);
+                assert(state_bridge_get_snapshot(&snap) == 0);
+                assert(!snap.host_desired && snap.sm_state == UE_SM_INACTIVE);
+                assert(lb.internet_est == est && !lb.internet);
+            } else {
+                assert(loopback_pump(&lb, 20000, internet_up));
+                assert(lb.internet_est == est + 1);
+            }
+        }
+        state_bridge_shutdown_default();
+        close(lb.fd);
+    }
+    printf("  MBIM wish: kept over a short radio loss, ended by the PDU "
+           "session status; +CGACT's brings the session back ok\n");
+}
+
+/*
+ * Another frontend ends the MBIM host's session: +CGATT=0 (the attach wish
+ * of AT, the data wish kept for AT's own) or the control socket's data off.
+ * The MBIM host is told the end and its wish ends with it: +CGATT=1 or data
+ * on brings nothing back for it. (+CGACT's wish comes back:
+ * test_cgatt0_keeps_the_data_wish_unlike_mbim_detach,
+ * test_ctl_data_off_keeps_registration_on_the_bridge.)
+ */
+static void test_mbim_wish_ends_with_cgatt0_and_data_off(void)
+{
+    for (int how = 0; how < 2; how++) {
+        struct loopback lb = { .seq = 1, .sub = &default_subscriber,
+                               .auth_failure_cause = -1 };
+        struct ue_engine_snapshot snap;
+        int est;
+
+        lb.accept_guti = lb.update_known = lb.answer_sr = lb.accept_dereg = true;
+        start_registered(&lb);
+        assert(state_bridge_request_connect_once("internet") == 0);
+        est = lb.internet_est;
+        if (how == 0)
+            assert(state_bridge_set_attach(false, false) == 0);   /* +CGATT=0 */
+        else
+            assert(state_bridge_set_admin_data(false) == 0);      /* data off */
+        (void)loopback_pump(&lb, 2000, NULL);
+        assert(state_bridge_get_snapshot(&snap) == 0);
+        assert(snap.sm_state == UE_SM_INACTIVE && !snap.host_desired);
+        lb.internet = false;
+        if (how == 0) {
+            lb.setup = lb.setup_complete = lb.auth = lb.security = false;
+            lb.ims = false;
+            assert(state_bridge_set_attach(true, false) >= 0);    /* +CGATT=1 */
+            assert(loopback_pump(&lb, 25000, ims_up));
+        } else {
+            assert(state_bridge_set_admin_data(true) == 0);       /* data on */
+        }
+        (void)loopback_pump(&lb, 3000, NULL);
+        assert(state_bridge_get_snapshot(&snap) == 0);
+        assert(!snap.host_desired && snap.sm_state == UE_SM_INACTIVE);
+        assert(!lb.internet && lb.internet_est == est);
+        state_bridge_shutdown_default();
+        close(lb.fd);
+    }
+    printf("  +CGATT=0 or data off on the MBIM host's session: its wish ends, "
+           "+CGATT=1 or data on bring nothing back ok\n");
+}
+
+/*
+ * The MBIM host's establishment given up by T3580 (its fifth expiry, the core
+ * silent): the wish ends with it, so the UE's own back-off ending asks
+ * nothing (+CGACT's wish asks again: test_host_deadline_never_shortens_t3580).
+ */
+static void test_mbim_t3580_abort_ends_the_wish(void)
+{
+    struct loopback lb = { .seq = 1, .sub = &default_subscriber };
+    struct ue_engine_snapshot snap;
+
+    state_bridge_set_backstop(5000);
+    start_ue(&lb, NULL);
+    assert(loopback_pump(&lb, 10000, both_up));
+    assert(state_bridge_request_disconnect() == 0);
+    (void)loopback_pump(&lb, 3000, NULL);
+    lb.core_silent = true;
+    assert(state_bridge_request_connect_once("internet") == 0);
+    lb.est_wanted = 1;
+    assert(loopback_pump(&lb, 3000, est_count_reached));
+    for (int n = 2; n <= 5; n++) {
+        ue_timers_test_advance_ms(16001);
+        lb.est_wanted = n;
+        assert(loopback_pump(&lb, 3000, est_count_reached));
+    }
+    assert(state_bridge_get_snapshot(&snap) == 0 && snap.host_desired);
+    ue_timers_test_advance_ms(16001);        /* the fifth expiry */
+    (void)loopback_pump(&lb, 700, NULL);
+    assert(lb.unanswered_est == 5);
+    assert(state_bridge_get_snapshot(&snap) == 0);
+    assert(snap.sm_state == UE_SM_INACTIVE && !snap.host_desired);
+    ue_timers_test_advance_ms(16001);        /* past the UE's own back-off */
+    (void)loopback_pump(&lb, 1500, NULL);
+    assert(lb.unanswered_est == 5);
+    state_bridge_shutdown_default();
+    close(lb.fd);
+    state_bridge_set_backstop(0);
+    printf("  MBIM establishment given up by T3580: its wish ends, nothing "
+           "asked again ok\n");
 }
 
 /*
@@ -4422,6 +4585,9 @@ int main(void)
     test_mbim_backoff_refusal_ends_the_wish();
     test_mbim_deadline_then_late_accept_is_released();
     test_mbim_radio_cycle_ends_the_wish();
+    test_mbim_wish_over_a_radio_loss_and_a_pdu_status_end();
+    test_mbim_wish_ends_with_cgatt0_and_data_off();
+    test_mbim_t3580_abort_ends_the_wish();
     test_indication_order_synthetic();
     test_connect_waits_for_the_user_path();
     test_down_up_between_polls_one_pair_synthetic();
