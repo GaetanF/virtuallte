@@ -271,14 +271,21 @@ void core_abandon_deferred_sms_send(const char *reason)
     g_core_ctx.sms_send_pending = false;
 }
 
-/* Same as above for a deferred CONNECT: the PDU intent already reached the
- * engine and stands; only the answer is dropped. */
+/* Same as above for a deferred CONNECT. The answer is dropped, and so is the
+ * wish an Activate wrote: the host is gone, so the UE establishes no session
+ * for it and a late Accept is released unannounced. A wish another frontend
+ * wrote since stays (the engine ends only the one-session wish); a session
+ * already up is not touched here. */
 static void core_abandon_deferred_connect(const char *reason)
 {
     if (!g_core_ctx.connect_pending)
         return;
     LOG_INF(CORE, "CONNECT tid=%u abandoned (%s)",
             get_le32(&g_core_ctx.connect_header[8]), reason);
+    if (g_core_ctx.connect_activate && g_modem_state.connect_wish) {
+        g_modem_state.connect_wish = false;
+        (void)state_bridge_end_connect_once();
+    }
     g_core_ctx.connect_pending = false;
 }
 

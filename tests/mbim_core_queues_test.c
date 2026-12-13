@@ -3547,6 +3547,38 @@ static void test_set_deadline_leaves_a_wish_another_frontend_wrote(void)
 }
 
 /*
+ * The host goes away (CLOSE, USB reset) with its Activate pending: nobody
+ * is left to want the session, so the wish it wrote ends and the UE
+ * establishes nothing for it. A wish another frontend wrote since stays.
+ */
+static void test_abandoned_set_ends_the_mbim_wish(void)
+{
+    struct modem_state saved = g_modem_state;
+
+    for (int at_wrote = 0; at_wrote < 2; at_wrote++) {
+        struct mbim_deferred_command d = {0};
+
+        stage_no_host_session();
+        stage_engine_radio_on();
+        host_wish(false);
+        g_connect_real = true;
+        assert(host_connect_set(133, 6, true, false, &d) == 0 && d.pending);
+        g_connect_real = false;
+        assert(engine_data_wish() && g_modem_state.connect_wish);
+        if (at_wrote)
+            assert(at_port_ops()->request_connect(NULL, "internet") == 0);
+        test_store_deferred(&d, test_now_ms() + 55000);
+        core_abandon_deferred_commands("test");
+        assert(!g_core_ctx.connect_pending);
+        assert(!g_modem_state.connect_wish && !g_modem_state.connect_session_bound);
+        assert(engine_data_wish() == (bool)at_wrote);
+        host_wish(false);
+    }
+    g_modem_state = saved;
+    printf("  a host gone with its Set pending ends the wish it wrote ok\n");
+}
+
+/*
  * A Set for a session the UE holds already (brought up by itself, or by
  * another frontend) is answered Activated at once and makes the session the
  * MBIM host's: its end ends the wish, nothing comes back by itself.
@@ -3865,6 +3897,7 @@ int main(void)
     test_radio_off_ends_the_mbim_wish_not_the_at_one();
     test_set_deadline_ends_the_mbim_wish();
     test_set_deadline_leaves_a_wish_another_frontend_wrote();
+    test_abandoned_set_ends_the_mbim_wish();
     test_set_on_a_live_session_makes_it_the_mbim_hosts();
     test_deactivated_ends_the_mbim_binding();
     test_deactivated_during_a_pending_activate_keeps_its_binding();
