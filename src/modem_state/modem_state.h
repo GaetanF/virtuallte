@@ -85,9 +85,12 @@ struct modem_state {
     bool connect_told;
     uint32_t connect_told_gen;
     /* The host wants its data session (the engine's wish, set by the host's
-     * commands alone) and the MBIM SessionId the host last asked it for while
-     * that wish stands: a session that comes up late, after its CONNECT was
-     * answered a failure, is announced to that SessionId. */
+     * commands alone), and the frontend's record that the MBIM host wrote it
+     * with the SessionId it asked with. The MBIM wish holds for one session:
+     * a failed CONNECT ends it (the core asks the engine), so does the end of
+     * the session (the engine), and a session that comes up later is
+     * announced to nobody. The poll drops the record when the engine's wish
+     * is gone. */
     bool data_desired;
     bool connect_wish;
     uint32_t connect_wish_id;

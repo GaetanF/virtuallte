@@ -210,10 +210,13 @@ static void bridge_request_register_cb(void *user)
     state_bridge_request_register();
 }
 
+/* The MBIM host's Activate: a wish for one session. The host recovers its
+ * session itself (it is told the end with its cause and asks again), so the
+ * UE never establishes it again nor adopts one for it. */
 static int bridge_request_connect_cb(void *user, const char *apn)
 {
     (void)user;
-    return state_bridge_request_connect(apn);
+    return state_bridge_request_connect_once(apn);
 }
 
 /* The packet service set. Detach is the UE-initiated de-registration and
@@ -322,14 +325,14 @@ static void mbim_resp_enqueue(const uint8_t *data, uint32_t len, const char *sou
 static void mbim_mark_notification_needed(const char *reason);
 
 /* Answer a deferred CONNECT once the data PDU reached the requested state,
- * was rejected, or the deadline passed. The deadline ends the host's
- * transaction only: it is not a command, so it writes no wish and stops no
- * 5GSM procedure (T3580 and T3582 run on to their own end, far past it); a
- * session that comes up late is reported through the session state, not on
- * the closed transaction. A reject or a T3580 abort of the attempt is a
- * network result, not a command either: it is answered with its failure and
- * its cause, and the wish, the UE's own back-off and the recorded cause stay
- * the engine's; retries follow its own rules. */
+ * was rejected, or the deadline passed. An Activate answered a failure ends
+ * the wish it wrote, as the host's own Deactivate would: the MBIM host asks
+ * again, a session that comes up late is released by the engine and
+ * announced to nobody. The engine ended it already for a reject, a T3580
+ * abort or the radio switched off (the cause recorded stays); the deadline
+ * is ended here, unless another frontend wrote the wish since. The deadline
+ * stops no 5GSM procedure (T3580 and T3582 run on to their own end, far past
+ * it). A Deactivate's deadline writes nothing. */
 static void core_complete_deferred_connect(void)
 {
     uint32_t status, act_state, nw_error;
@@ -344,9 +347,13 @@ static void core_complete_deferred_connect(void)
                            g_core_ctx.connect_start_attempt, expired,
                            &status, &act_state, &nw_error))
         return;
-    if (status != MBIM_STATUS_SUCCESS && g_core_ctx.connect_activate)
+    if (status != MBIM_STATUS_SUCCESS && g_core_ctx.connect_activate) {
         g_modem_state.connect_session_bound = false;
-    else if (status == MBIM_STATUS_SUCCESS && g_core_ctx.connect_activate &&
+        if (g_modem_state.connect_wish) {
+            g_modem_state.connect_wish = false;
+            (void)state_bridge_end_connect_once();
+        }
+    } else if (status == MBIM_STATUS_SUCCESS && g_core_ctx.connect_activate &&
              act_state == MBIM_ACTIVATION_STATE_ACTIVATED)
         mbim_connect_told_activated(&g_modem_state);
     len = mbim_connect_build_done(resp, sizeof(resp), g_core_ctx.connect_header,
@@ -1437,31 +1444,21 @@ static void core_store_incoming_sms(void)
 }
 
 /*
- * The host's data session, told on the wire. Only a session the host bound
- * (its CONNECT, or the re-establishment of that session after the network or
- * the UE lost it) is announced; a session of the auto-reconnect option that
- * no host claimed is not. Activated is made once per session generation: the
- * COMMAND_DONE of the host's own CONNECT counts as the announcement.
- * Deactivated carries the 5GSM cause. The host's own Deactivate cleared the
+ * The host's data session, told on the wire. Only the session the host bound
+ * with its CONNECT is announced: never one the UE established by itself, nor
+ * one that comes up after the host's Set was answered a failure or after the
+ * host was told its session ended (the MBIM host reconnects by itself).
+ * Activated is made once per session generation: the COMMAND_DONE of the
+ * host's own CONNECT counts as the announcement. Deactivated carries the
+ * 5GSM cause and ends the binding. The host's own Deactivate cleared the
  * binding before its end was seen: its COMMAND_DONE said it.
  */
 static void core_announce_connect_activated(int fd, uint32_t gen)
 {
     if (!g_modem_state.connect_session_bound) {
-        /* The host's Set was answered a failure (its deadline, a reject, a
-         * back-off) but it still wants the session, and the session comes up
-         * now: it is the host's, announced to the SessionId it asked with. */
-        /* data_desired is implied by connect_wish; kept as defence in depth. */
-        if (g_modem_state.connect_wish && g_modem_state.data_desired) {
-            g_modem_state.connect_session_id = g_modem_state.connect_wish_id;
-            g_modem_state.connect_session_bound = true;
-            LOG_DBG(CORE, "CONNECT Activated (generation %u): the host's late session",
-                    (unsigned)gen);
-        } else {
-            LOG_DBG(CORE, "CONNECT Activated (generation %u): no host session",
-                    (unsigned)gen);
-            return;
-        }
+        LOG_DBG(CORE, "CONNECT Activated (generation %u): no host session",
+                (unsigned)gen);
+        return;
     }
     if (g_modem_state.connect_told && g_modem_state.connect_told_gen == gen) {
         LOG_DBG(CORE, "CONNECT Activated (generation %u): already told",
@@ -1490,6 +1487,10 @@ static void core_announce_connect_deactivated(int fd, uint32_t cause)
             cause))
         LOG_INF(CORE, "CONNECT Deactivated indicated session_id=%u 5GSM cause %u",
                 g_modem_state.connect_session_id, (unsigned)cause);
+    /* The session the host bound has ended (its wish ended with it in the
+     * engine): what comes up next is not announced to this host. */
+    g_modem_state.connect_session_bound = false;
+    g_modem_state.connect_wish = false;
 }
 
 /* The host's session has another address configuration (the state holds it,

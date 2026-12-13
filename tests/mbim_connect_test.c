@@ -310,7 +310,9 @@ static void test_handler(void)
     assert(!deferred.pending && resp_len == 84);
     assert(le32(&resp[40]) == MBIM_STATUS_SUCCESS);
     assert(le32(&resp[48]) == 0 && le32(&resp[52]) == MBIM_ACTIVATION_STATE_ACTIVATED);
-    assert(fake.connects == 0 && st.connect_session_bound);
+    /* The host takes the session over: its wish is written (for one
+     * session), nothing is established again. */
+    assert(fake.connects == 1 && st.connect_session_bound);
 
     /* Query echoes the requested session id (never the 5GS PSI). */
     put32(ib, 0);
@@ -338,7 +340,7 @@ static void test_handler(void)
                                         &ev, &deferred));
     assert(deferred.pending && deferred.activate && deferred.session_id == 5);
     assert(deferred.start_attempt == 3 && !memcmp(deferred.header, cmd, 48));
-    assert(fake.connects == 1 && !strcmp(fake.apn, "web.lab"));
+    assert(fake.connects == 2 && !strcmp(fake.apn, "web.lab"));
     assert(st.connect_session_bound && st.connect_session_id == 5);
 
     /* While pending: BUSY, no second request. */
@@ -347,7 +349,7 @@ static void test_handler(void)
     assert(mbim_handlers_handle_command(cmd, len, &st, &actions, resp, &resp_len,
                                         &ev, &deferred));
     assert(!deferred.pending && resp_len == 48 &&
-           le32(&resp[40]) == MBIM_STATUS_BUSY && fake.connects == 1);
+           le32(&resp[40]) == MBIM_STATUS_BUSY && fake.connects == 2);
     actions.connect_pending = false;
 
     /* The engine refuses (another DNN pending): MAX_ACTIVATED_CONTEXTS. */
@@ -374,7 +376,9 @@ static void test_handler(void)
     assert(le32(&resp[48]) == 5 &&
            le32(&resp[52]) == MBIM_ACTIVATION_STATE_DEACTIVATED &&
            le32(&resp[48 + 32]) == 26);
-    assert(!st.connect_session_bound);
+    /* The wish ended with the refusal (the engine's): no record of it, so
+     * nothing is announced when the timer ends. */
+    assert(!st.connect_session_bound && !st.connect_wish);
     /* Another failure of the engine stays without a cause. */
     fake.connect_rc = -1;
     assert(mbim_handlers_handle_command(cmd, len, &st, &actions, resp, &resp_len,
@@ -388,7 +392,7 @@ static void test_handler(void)
     assert(mbim_handlers_handle_command(cmd, len, &st, &actions, resp, &resp_len,
                                         &ev, &deferred));
     assert(le32(&resp[40]) == MBIM_STATUS_INVALID_ACCESS_STRING);
-    assert(fake.connects == 4);       /* not even requested */
+    assert(fake.connects == 5);       /* not even requested */
 }
 
 /*

@@ -1155,6 +1155,18 @@ static bool handle_connect(const uint8_t *cmd, uint32_t cmd_len,
     switch (d.action) {
     case MBIM_CONNECT_ACT_REPLY:
         if (d.status == MBIM_STATUS_SUCCESS && req.activate) {
+            /* The session is up already (the UE's own, or another
+             * frontend's): the host takes it over, and the wish is the
+             * host's now, ending with the session. */
+            rc = (actions && actions->request_connect)
+                     ? actions->request_connect(actions->user,
+                                                req.access_string[0]
+                                                    ? req.access_string
+                                                    : state->apn)
+                     : 0;
+            if (rc != 0)
+                LOG_WRN(MBIM, "CONNECT set on a live session: wish not "
+                        "taken over (%d)", rc);
             state->connect_session_id = req.session_id;
             state->connect_session_bound = true;
             state->connect_wish = true;
@@ -1185,11 +1197,11 @@ static bool handle_connect(const uint8_t *cmd, uint32_t cmd_len,
     case MBIM_CONNECT_ACT_START:
         rc = (actions && actions->request_connect)
                  ? actions->request_connect(actions->user, d.dnn) : -1;
-        /* The engine took the wish (a Set the network's back-off holds is
-         * taken too): a session that comes up later, after this Set was
-         * answered a failure, is announced to this SessionId while the wish
-         * stands. */
-        if (rc == 0 || host_connect_nw_backoff_cause(rc)) {
+        /* The engine took the wish: the frontend's record of it, which a
+         * failure of this Set ends (core_complete_deferred_connect). A Set
+         * the network's back-off holds is answered a failure now and its
+         * wish ended by the engine: nothing comes up later for it. */
+        if (rc == 0) {
             state->connect_wish = true;
             state->connect_wish_id = req.session_id;
         }
