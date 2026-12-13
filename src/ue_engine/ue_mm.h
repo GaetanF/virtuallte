@@ -252,6 +252,9 @@ struct ue_mm_ctx {
      * ue_mm_auth_restart_timers once the connection is released.
      */
     uint8_t auth_failures;
+    /* An Authentication Request stopped a running T3520 and has not been
+     * answered yet: the failure it ends in is the next of the sequence. */
+    bool auth_window;
     uint8_t auth_held;
     uint8_t auth_restart;
     bool dereg_unsent;
@@ -533,6 +536,12 @@ bool ue_mm_answer_awaited(const struct ue_mm_ctx *mm);
  * T3520 and the supervision of Authentication Failures (TS 24.501
  * §5.4.1.3.7, 24501.txt:5159-5200).
  *
+ * ue_mm_on_auth_request_received: an AUTHENTICATION REQUEST arrived: T3520
+ * stops (24501.txt:5167, 5172, 5177), whatever the challenge turns out to
+ * be; the window stays open for the failure it may end in.
+ * ue_mm_on_auth_request_dropped: the request ended with no answer (an early
+ * check that sends nothing): the window closes, the sequence ends and the
+ * held timers start again, so nothing is left waiting on a stopped timer.
  * ue_mm_on_auth_failure_sent: an AUTHENTICATION FAILURE (#20, #21, #26,
  * #71) has left. The retransmission timers that run (T3510, T3517, T3521)
  * stop and are remembered, T3520 starts (15 s). The failure is the second
@@ -547,6 +556,8 @@ bool ue_mm_answer_awaited(const struct ue_mm_ctx *mm);
  * ue_mm_auth_holds_t3510: T3510 is stopped for it; the request it
  * supervised is still unanswered.
  */
+void ue_mm_on_auth_request_received(struct ue_mm_ctx *mm, uint64_t now_ms);
+void ue_mm_on_auth_request_dropped(struct ue_mm_ctx *mm, uint64_t now_ms);
 unsigned ue_mm_on_auth_failure_sent(struct ue_mm_ctx *mm, uint64_t now_ms);
 void ue_mm_on_auth_challenge_accepted(struct ue_mm_ctx *mm, uint64_t now_ms);
 void ue_mm_auth_restart_timers(struct ue_mm_ctx *mm, uint64_t now_ms);

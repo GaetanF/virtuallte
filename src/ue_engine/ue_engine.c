@@ -649,6 +649,8 @@ static void engine_reset_rrc_tracking(struct ue_context *ctx)
      * enters 5GMM-IDLE mode, e.g. upon detection of a lower layer failure,
      * release of the N1 NAS signalling connection". */
     engine_auth_stored_forget(ctx);
+    /* Also leaves an unanswered request's held T3510 expired, for MM to
+     * count (ue_mm_auth_stop). */
     ue_mm_auth_stop(&ctx->mm);
     ctx->rrc_setup_unanswered = false;
     ctx->rrc_s_tmsi_part1_sent = false;
@@ -4368,6 +4370,10 @@ static void engine_process_nas_event(struct ue_context *ctx,
         int i;
 
         LOG_INF(NAS, "Authentication Request received");
+        /* T3520 stops on receipt, whatever the challenge turns out to be
+         * (24501.txt:5167, 5172, 5177). A request that ends with no answer
+         * is closed below, after the switch. */
+        ue_mm_on_auth_request_received(&ctx->mm, now_ms);
         if (!event->has_auth_rand || !event->has_auth_autn)
             break;
         LOG_CRYPTO("5G-AKA challenge", "TS 33.501 6.1.3.2",
@@ -4403,13 +4409,30 @@ static void engine_process_nas_event(struct ue_context *ctx,
         engine_auth_stored_forget(ctx);
 
         /*
-         * Cause #71 (24501.txt:5140, 5148) is not sent: "already in use in
-         * the UE" is not defined for the UE, and the ngKSI of the current
-         * context is reused by a core after a de-registration (the
-         * autonomous integration test's attach after a detach), which this
-         * check would answer with #71 and never register. The causes
-         * counted for item g are #20, #21 and #26.
+         * 24501.txt:5140: "The ME shall check that ngKSI received in the
+         * AUTHENTICATION REQUEST message is not already in use."; 5148: "If
+         * the UE detects that ngKSI received ... is already in use in the UE
+         * shall send an AUTHENTICATION FAILURE message to the network, with
+         * the 5GMM cause #71 "ngKSI already in use". The UE shall then follow
+         * the procedure described in clause 5.4.1.3.7, item e" (5171-5173);
+         * 44324: "already associated with one of the 5G security contexts
+         * stored in the UE". In use is the ngKSI of the current or of the
+         * non-current 5G NAS security context the UE holds, 7 ("no key") never.
+         * Checked after the stored-challenge shortcut above (a retransmission
+         * of the accepted challenge carries the ngKSI of its own partial
+         * context and gets the stored RES*), before the RAND goes to the USIM.
+         * The network picks another one (24501.txt:5063, 5090).
          */
+        if (event->has_ngksi && event->ngksi != 7 &&
+            ((ctx->nas_sec.active && ctx->nas_sec.ngksi == event->ngksi) ||
+             (ctx->nas_sec_non_current_valid &&
+              ctx->nas_sec_non_current.ngksi == event->ngksi))) {
+            LOG_WRN(NAS, "Authentication Request: ngKSI %u already in use, "
+                    "sending Auth Failure #71", (unsigned)event->ngksi);
+            engine_send_auth_failure(ctx, 0x47, NULL, 0, now_ms);
+            break;
+        }
+
         if (parse_hex_bytes(ctx->cfg.sim.key, k, sizeof(k)) < 0 ||
             parse_hex_bytes(ctx->cfg.sim.opc, opc, sizeof(opc)) < 0)
             break;
@@ -5075,6 +5098,10 @@ static void engine_process_nas_event(struct ue_context *ctx,
         break;
     }
 
+    /* An Authentication Request that ended with no answer (a check that
+     * sends nothing): the failure sequence it stopped T3520 for is over. */
+    if (event->type == UE_NAS_EVENT_AUTHENTICATION_REQUEST)
+        ue_mm_on_auth_request_dropped(&ctx->mm, now_ms);
     engine_drop_tai_list_unless_registered(ctx);
     engine_auth_stored_forget_if_deregistered(ctx);
     if (mm_before != ctx->mm.state ||

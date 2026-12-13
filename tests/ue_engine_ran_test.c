@@ -5877,7 +5877,11 @@ static void test_auth_stored_t3516_window(void)
                                                start + 30000));
     assert(!r.e.ctx.auth_stored.valid);
 
-    /* The stored answer given again leaves the start where it was. */
+    /* The stored answer given again leaves the start where it was. The
+     * context run 0 made is still held, and its ngKSI is in use (#71,
+     * 24501.txt:5148): the test drops it, to ask the USIM again as the
+     * test did before #71 (NR1b-3 fix round, adapted). */
+    r.e.ctx.nas_sec_non_current_valid = false;
     ast_stored_challenge_again(&r, &k, n0);
     start = ast_t3516_start(&r);
     r.e.ctx.nas_sec_non_current_valid = false;
@@ -6548,6 +6552,271 @@ static void test_t3520_stopped_on_idle_registered(void)
            "T3520 ok\n");
 }
 
+/* Registered UE, protected bad-MAC challenge of the given run (ngKSI run,
+ * not the one in use). */
+static void t3520_registered_bad_mac(struct engine_rig *r, struct rig_sec *s,
+                                     unsigned run)
+{
+    struct ue_nas_keys k;
+    uint8_t n[64];
+    int l = ast_request(r, run, (uint8_t)(run % 7), &k, n);
+
+    n[AST_MAC_AT] ^= 0x01;
+    rig_send_protected_dl(r, s, 0, n, (size_t)l);
+    (void)rig_pump(r, 200, NULL);
+}
+
+/*
+ * Item g and the retransmission timers (24501.txt:5182): T3521, stopped by
+ * the first failure, is started again "if they were running and stopped"
+ * only while its procedure is there. The local release of N1 aborts a
+ * de-registration that waits for its Accept (§5.5.2.2.6 a, 24501.txt:9384:
+ * DEREGISTERED), so there is no T3521 to start, and none does. The same for
+ * T3517 (§5.6.1.7 l). T3510's registration survives the release and its
+ * timer is started again (test_t3520_restarts_t3510).
+ */
+static void test_item_g_with_t3521_held_aborts_the_deregistration(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+
+    rig_init(&r, "208010123456789");
+    assert(rig_register(&r, &s));
+    assert(ue_engine_request_deregistration(&r.e) == 0);
+    (void)rig_settle(&r);
+    assert(r.e.ctx.mm.procedure == UE_MM_PROC_DEREGISTRATION);
+    assert(ue_nas_timer_running(&r.e.ctx.mm.timers.t3521));
+    t3520_registered_bad_mac(&r, &s, 5);
+    assert(t3520_is_running(&r));
+    assert(!ue_nas_timer_running(&r.e.ctx.mm.timers.t3521));
+    rig_advance(&r, 500);
+    t3520_registered_bad_mac(&r, &s, 6);
+    rig_advance(&r, 500);
+    assert(r.e.ctx.cell_bar_n == 0);
+    t3520_registered_bad_mac(&r, &s, 7);
+    assert(r.e.ctx.cell_bar_n == 1);
+    assert(r.e.ctx.rrc_state == UE_RRC_IDLE);
+    assert(r.e.ctx.mm.procedure == UE_MM_PROC_IDLE);
+    assert(!ue_nas_timer_running(&r.e.ctx.mm.timers.t3521));
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  item g with T3521 held: the release aborts the de-registration, "
+           "T3521 not started ok\n");
+}
+
+/* A challenge of a registered UE arrives protected, and the answer is read
+ * through the rig's keys: its message type, its cause in *cause. */
+static uint8_t t71_challenge(struct engine_rig *r, struct rig_sec *s,
+                             unsigned run, uint8_t ngksi, uint8_t *cause)
+{
+    struct ue_nas_keys k;
+    uint8_t n[64], plain[64];
+    int l = ast_request(r, run, ngksi, &k, n);
+    int before = r->ul_nas;
+
+    rig_send_protected_dl(r, s, 0, n, (size_t)l);
+    assert(rig_wait_ul(r, before, 3000));
+    assert(rig_unprotect_ul(r, s, plain, sizeof(plain)) > 3);
+    *cause = plain[3];
+    return plain[2];
+}
+
+/*
+ * #71 (24501.txt:5140, 5148, 44324 "already associated with one of the 5G
+ * security contexts stored in the UE"): the ngKSI of the current context,
+ * or of the non-current one a challenge just created. Refused before the
+ * RAND goes to the USIM: no key derived, nothing stored; T3520 starts.
+ */
+static void test_auth_ngksi_in_use_sends_71(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    struct ue_nas_keys k;
+    uint8_t n[64], inuse, cause;
+    uint8_t before_keys[sizeof(r.e.ctx.nas_sec.keys)];
+    uint64_t before;
+    int l;
+
+    /* The current context (registered). */
+    rig_init(&r, "208010123456789");
+    assert(rig_register(&r, &s));
+    inuse = r.e.ctx.nas_sec.ngksi;
+    assert(r.e.ctx.nas_sec.active && inuse < 7);
+    memcpy(before_keys, &r.e.ctx.nas_sec.keys, sizeof(before_keys));
+    before = rig_now(&r);
+    assert(t71_challenge(&r, &s, 5, inuse, &cause) == 0x59 && cause == 0x47);
+    t3520_assert_started(&r, before);
+    assert(!r.e.ctx.auth_stored.valid);
+    assert(!memcmp(before_keys, &r.e.ctx.nas_sec.keys, sizeof(before_keys)));
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+
+    /* The non-current context (a challenge accepted, no Security Mode
+     * Command yet): another RAND under that ngKSI. */
+    ast_start(&r);
+    l = t3520_request(&r, 1, &k, n);
+    assert(ast_send(&r, n, l) == 0x57);
+    assert(r.e.ctx.nas_sec_non_current_valid && !r.e.ctx.nas_sec.active);
+    l = t3520_request(&r, 2, &k, n);
+    n[3] = (uint8_t)(1 & 0x07);                 /* ngKSI 1, the held one */
+    before = rig_now(&r);
+    assert(ast_send(&r, n, l) == 0x59 && r.last_ul_nas[3] == 0x47);
+    t3520_assert_started(&r, before);
+    assert(!r.e.ctx.auth_stored.valid);
+    /* Another ngKSI is a new context. */
+    l = t3520_request(&r, 3, &k, n);
+    assert(ast_send(&r, n, l) == 0x57);
+    assert(!t3520_is_running(&r));
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  an ngKSI the UE holds (current, non-current): #71, T3520 ok\n");
+}
+
+/* #71 counts in the three consecutive failures (24501.txt:5201). */
+static void test_auth_71_counts_toward_three_failures(void)
+{
+    static struct engine_rig r;
+    struct ue_nas_keys k;
+    uint8_t n[64], cause;
+    uint32_t renewals0;
+    int l;
+
+    ast_start(&r);
+    renewals0 = r.e.ctx.sti_renewals;
+    l = t3520_request(&r, 1, &k, n);
+    assert(ast_send(&r, n, l) == 0x57);            /* ngKSI 1 held */
+    l = t3520_request(&r, 2, &k, n);
+    n[3] = 1;
+    assert(ast_send(&r, n, l) == 0x59 && r.last_ul_nas[3] == 0x47);   /* 1 */
+    rig_advance(&r, 500);
+    assert(t3520_send_bad_mac(&r, 3, &cause) == 0x59 && cause == 0x14); /* 2 */
+    assert(r.e.ctx.rrc_state == UE_RRC_CONNECTED && r.e.ctx.cell_bar_n == 0);
+    rig_advance(&r, 500);
+    l = t3520_request(&r, 4, &k, n);
+    n[3] = 1;
+    assert(ast_send(&r, n, l) == 0x59 && r.last_ul_nas[3] == 0x47);   /* 3 */
+    assert(r.e.ctx.rrc_state == UE_RRC_IDLE);
+    assert(r.e.ctx.sti_renewals == renewals0 + 1 && r.e.ctx.cell_bar_n == 1);
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  #71 is one of the three consecutive failures ok\n");
+}
+
+/* The retransmission of the accepted challenge carries the ngKSI of its
+ * own partial context: the stored RES* answers it (24501.txt:5076), not
+ * #71; the same ngKSI with another RAND is #71. */
+static void test_auth_retransmission_same_ngksi_not_71(void)
+{
+    static struct engine_rig r;
+    struct ue_nas_keys k;
+    uint8_t n[64], other[64];
+    int l, lo;
+
+    ast_start(&r);
+    l = t3520_request(&r, 1, &k, n);
+    assert(ast_send(&r, n, l) == 0x57);
+    ast_assert_stored(&r, n, &k);
+    assert(ast_send(&r, n, l) == 0x57);                /* the same again */
+    assert(!t3520_is_running(&r));
+    lo = t3520_request(&r, 2, &k, other);
+    other[3] = n[3];
+    assert(ast_send(&r, other, lo) == 0x59 && r.last_ul_nas[3] == 0x47);
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  a retransmitted challenge gets the stored RES*, not #71 ok\n");
+}
+
+/*
+ * 24501.txt:5167, 5172, 5177: T3520 stops on receipt of an Authentication
+ * Request. One the UE cannot answer (a key it cannot read, as NR1b-1's key
+ * test) leaves no T3520 running to expire into item g, and T3510, which
+ * the failure had stopped, runs again: the registration is not left
+ * waiting on a stopped timer.
+ */
+static void test_auth_request_stops_t3520_whatever_follows(void)
+{
+    static struct engine_rig r;
+    struct ue_nas_keys k;
+    uint8_t n[64], cause, keep;
+    uint32_t renewals0;
+    int l, before;
+
+    ast_start(&r);
+    renewals0 = r.e.ctx.sti_renewals;
+    assert(t3520_send_bad_mac(&r, 0, &cause) == 0x59);
+    assert(t3520_is_running(&r));
+    assert(!ue_nas_timer_running(&r.e.ctx.mm.timers.t3510));
+    l = t3520_request(&r, 1, &k, n);
+    keep = (uint8_t)r.e.ctx.cfg.sim.key[0];
+    r.e.ctx.cfg.sim.key[0] = 'z';
+    before = r.ul_nas;
+    rig_send_dl_nas(&r, n, (size_t)l);
+    (void)rig_pump(&r, 300, NULL);
+    assert(r.ul_nas == before);                       /* no answer */
+    assert(!t3520_is_running(&r));
+    assert(ue_nas_timer_running(&r.e.ctx.mm.timers.t3510));
+    r.e.ctx.cfg.sim.key[0] = (char)keep;
+
+    /* No item g follows T3520's old deadline. */
+    (void)rig_run_until(&r, 16000, 100, NULL);
+    assert(r.e.ctx.cell_bar_n == 0);
+    (void)renewals0;
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  an Authentication Request stops T3520 though it is not "
+           "answered ok\n");
+}
+
+/* The barring is the engine's RAM, gone with the radio (the cell search
+ * starts over): the list and the transport's exclusion are empty, and the
+ * cell serves again. */
+static void test_cell_barring_cleared_on_radio_off(void)
+{
+    static struct engine_rig r;
+    uint8_t cause;
+
+    ast_start(&r);
+    assert(t3520_send_bad_mac(&r, 0, &cause) == 0x59);
+    assert(rig_run_until(&r, 16000, 50, t3520_ended));
+    assert(r.e.ctx.cell_bar_n == 1 && r.e.ctx.ran.excluded_n == 1);
+    assert(ran_lost(&r) || rig_pump(&r, 3000, ran_lost));
+    assert(ue_engine_set_radio(&r.e, false) == 0);
+    (void)rig_pump(&r, 100, NULL);
+    assert(r.e.ctx.cell_bar_n == 0 && r.e.ctx.ran.excluded_n == 0);
+    assert(ue_engine_set_radio(&r.e, true) == 0);
+    assert(rig_pump(&r, 6000, ran_connected));
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  radio off clears the barring, the cell serves again ok\n");
+}
+
+/* With the list full, the barring that ends first makes room. */
+static void test_cell_barring_list_full_replaces_the_earliest(void)
+{
+    static struct engine_rig r;
+    uint8_t cause;
+    uint64_t now;
+    static const uint64_t span[4] = { 200000, 50000, 250000, 290000 };
+
+    ast_start(&r);
+    assert(t3520_send_bad_mac(&r, 0, &cause) == 0x59);
+    now = rig_now(&r);
+    for (int i = 0; i < 4; i++) {
+        r.e.ctx.cell_bar[i].sti = 100u + (uint64_t)i;
+        r.e.ctx.cell_bar[i].until_ms = now + span[i];
+    }
+    r.e.ctx.cell_bar_n = 4;
+    assert(rig_run_until(&r, 16000, 50, t3520_ended));
+    assert(r.e.ctx.cell_bar_n == 4);
+    assert(r.e.ctx.cell_bar[0].sti == 100 && r.e.ctx.cell_bar[2].sti == 102 &&
+           r.e.ctx.cell_bar[3].sti == 103);
+    assert(r.e.ctx.cell_bar[1].sti == ENGINE_RIG_STI);
+    assert(r.e.ctx.ran.excluded_n == 4);
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  a full barring list replaces the entry that ends first ok\n");
+}
+
 /* RAN_TEST_AKA_ONE=<name> runs that one test of the group. */
 static void run_aka_stored_tests(void)
 {
@@ -6575,6 +6844,13 @@ static void run_aka_stored_tests(void)
     AKA_RUN(test_three_consecutive_failures_network_failing_check);
     AKA_RUN(test_t3520_stopped_on_idle);
     AKA_RUN(test_t3520_stopped_on_auth_reject);
+    AKA_RUN(test_item_g_with_t3521_held_aborts_the_deregistration);
+    AKA_RUN(test_auth_ngksi_in_use_sends_71);
+    AKA_RUN(test_auth_71_counts_toward_three_failures);
+    AKA_RUN(test_auth_retransmission_same_ngksi_not_71);
+    AKA_RUN(test_auth_request_stops_t3520_whatever_follows);
+    AKA_RUN(test_cell_barring_cleared_on_radio_off);
+    AKA_RUN(test_cell_barring_list_full_replaces_the_earliest);
     AKA_RUN(test_t3520_stopped_on_idle_registered);
 #undef AKA_RUN
 }
@@ -8713,16 +8989,18 @@ static void test_initial_retry_before_secure_exchange_takes_container_form(void)
 }
 
 /*
- * A core that re-authenticates the UE under the ngKSI the UE already uses
- * (0), though §5.4.1.3.2 (24501.txt:5063) asks it for a different one: a
- * restarted core on a new connection, before secure exchange, then its
- * Security Mode Command for ngKSI 0 at DL COUNT 0. The context that 5G AKA
- * just created (a new K_AMF, partial, §4.4.2.1.1 947 a) is the one the
- * command takes into use: its check at COUNT 0 passes (5303), the Complete
- * is protected with it at UL COUNT 0 (5299-5300 a) and what follows is
- * verified under the new keys.
+ * A core that re-authenticates the UE on a new connection, before secure
+ * exchange, under an ngKSI other than the one the UE holds (§5.4.1.3.2,
+ * 24501.txt:5063, 5090: the network picks a different one; a UE given the
+ * one it holds answers #71, 5148), then its Security Mode Command for
+ * that ngKSI at DL COUNT 0. The context that 5G AKA just created (a new
+ * K_AMF, partial, §4.4.2.1.1 947 a) is the one the command takes into use:
+ * its check at COUNT 0 passes (5303), the Complete is protected with it at
+ * UL COUNT 0 (5299-5300 a) and what follows is verified under the new keys.
+ * (Adapted in NR1b-3: it used to give the ngKSI the UE already used, 0,
+ * which the UE now refuses with #71.)
  */
-static void test_smc_after_aka_reusing_ngksi_takes_new_context(void)
+static void test_smc_after_aka_new_ngksi_takes_new_context(void)
 {
     static struct engine_rig r;
     struct rig_sec s, s2;
@@ -8731,7 +9009,8 @@ static void test_smc_after_aka_reusing_ngksi_takes_new_context(void)
 
     update_on_new_connection(&r, &s);
     memset(&s2, 0, sizeof(s2));
-    n = nas_rig_auth_request(r.e.ctx.cfg.sim.imsi, r.auth_runs++, 0,
+    assert(r.e.ctx.nas_sec.ngksi == 0);          /* the one the UE holds */
+    n = nas_rig_auth_request(r.e.ctx.cfg.sim.imsi, r.auth_runs++, 1,
                              &s2.keys, dl, sizeof(dl));
     assert(n > 0);
     before = r.ul_nas;
@@ -8742,24 +9021,24 @@ static void test_smc_after_aka_reusing_ngksi_takes_new_context(void)
     s2.nea = UE_NEA2;
     assert(nas_rig_select_algs(&s2.keys, s2.nia, s2.nea) == 0);
     before = r.ul_nas;
-    send_smc(&r, &s2, (uint8_t)((UE_NEA2 << 4) | UE_NIA2), 0, ue_caps,
+    send_smc(&r, &s2, (uint8_t)((UE_NEA2 << 4) | UE_NIA2), 1, ue_caps,
              sizeof(ue_caps), false);
     s2.dl_count++;
     assert(rig_wait_ul(&r, before, 3000));
     n = rig_unprotect_ul(&r, &s2, plain, sizeof(plain));
-    printf("  SMC under the reused ngKSI 0: UL sht=0x%02x n=%d type=0x%02x "
+    printf("  SMC under the new ngKSI 1: UL sht=0x%02x n=%d type=0x%02x "
            "ul_count=%u\n", r.last_ul_nas[1], n, n >= 3 ? plain[2] : 0,
            (unsigned)s2.ul_count_seen);
     assert(r.last_ul_nas[1] == NAS_RIG_SHT_INT_CIPH_NEW_CTX);
     assert(n >= 3 && ul_is(plain, n, 0x5e) && s2.ul_count_seen == 0);
     s2.active = true;
-    assert_secctx_current(&r, 0);
+    assert_secctx_current(&r, 1);
     assert(!r.e.ctx.nas_sec_non_current_valid);
     assert_unanswered_since(&r, &s2, r.ul_nas);
 
     (void)ue_engine_set_radio(&r.e, false);
     rig_deinit(&r);
-    printf("  a Security Mode Command after 5G AKA under the same ngKSI "
+    printf("  a Security Mode Command after 5G AKA under a new ngKSI "
            "takes the new context ok\n");
 }
 
@@ -25383,7 +25662,7 @@ static void run_early_tests(void)
     test_trigger_m_t3510_releases_n1_and_renews_sti();
     test_smc_complete_container_only_when_required();
     test_initial_retry_before_secure_exchange_takes_container_form();
-    test_smc_after_aka_reusing_ngksi_takes_new_context();
+    test_smc_after_aka_new_ngksi_takes_new_context();
     test_red_triggers_update_after_release();
     test_red_without_ack_and_twice_one_update();
     test_command_without_red_starts_no_update();

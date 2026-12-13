@@ -843,7 +843,8 @@ static unsigned mm_on_t3510_expiry(struct ue_mm_ctx *mm, uint64_t now_ms,
 
 static bool mm_request_in_flight(const struct ue_mm_ctx *mm);
 
-/* T3520 stops, with what it counted and what the failure held. */
+/* T3520 stops, with what it counted and what the failure held. Side
+ * effect: see the T3510 case below. */
 void ue_mm_auth_stop(struct ue_mm_ctx *mm)
 {
     /* T3510 stopped for the failure, its request still unanswered, and the
@@ -855,6 +856,7 @@ void ue_mm_auth_stop(struct ue_mm_ctx *mm)
         mm->timers.t3510.expires_ms = 1;
     ue_nas_timer_stop(&mm->timers.t3520);
     mm->auth_failures = 0;
+    mm->auth_window = false;
     mm->auth_held = 0;
 }
 
@@ -903,14 +905,42 @@ static unsigned mm_auth_network_failed(struct ue_mm_ctx *mm)
     return UE_MM_ACT_AUTH_NETWORK_FAILED;
 }
 
+void ue_mm_on_auth_request_received(struct ue_mm_ctx *mm, uint64_t now_ms)
+{
+    mm->auth_window = false;
+    /* "Upon receipt of the AUTHENTICATION REQUEST message, the UE shall stop
+     * the timer T3520, if running" (24501.txt:5167, 5172, 5177). One that ran
+     * out already is the expiry's: the tick says so. */
+    if (ue_nas_timer_running(&mm->timers.t3520) &&
+        !ue_nas_timer_expired(&mm->timers.t3520, now_ms)) {
+        ue_nas_timer_stop(&mm->timers.t3520);
+        mm->auth_window = true;
+    }
+}
+
+void ue_mm_on_auth_request_dropped(struct ue_mm_ctx *mm, uint64_t now_ms)
+{
+    uint8_t held;
+
+    if (!mm->auth_window)
+        return;
+    held = mm->auth_held;
+    LOG_DBG(MM, "authentication request not answered: the sequence ends");
+    mm->auth_held = 0;
+    ue_mm_auth_stop(mm);
+    mm_auth_start_held(mm, held, now_ms);
+}
+
 unsigned ue_mm_on_auth_failure_sent(struct ue_mm_ctx *mm, uint64_t now_ms)
 {
     /* 24501.txt:5200: the second and third failure are consecutive only if
      * their challenge came while the T3520 started after the previous one
-     * runs. One that ran out at this very time is the expiry's. */
-    bool in_window = ue_nas_timer_running(&mm->timers.t3520);
+     * runs: the request stopped it and opened the window. */
+    bool in_window = mm->auth_window;
 
-    if (in_window && ue_nas_timer_expired(&mm->timers.t3520, now_ms)) {
+    mm->auth_window = false;
+    /* A T3520 that ran out and was not stopped by a request is the expiry's. */
+    if (ue_nas_timer_expired(&mm->timers.t3520, now_ms)) {
         LOG_WRN(MM, "authentication failure after T3520 ran out: the "
                 "network is deemed to have failed the check");
         return mm_auth_network_failed(mm);
