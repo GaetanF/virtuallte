@@ -94,13 +94,12 @@ struct ue {
     uint8_t seq;
     uint32_t pdu_id;
     bool setup, setup_complete, auth, security;
-    /* The ngKSI of the last Authentication Request, given or not yet. */
-    uint8_t ngksi;
-    bool ngksi_given;
     uint8_t ims_ip[4];
     bool ims_registered;
     uint64_t last_seen;
     /* Kept across an RRC setup: */
+    uint8_t ngksi;      /* the ngKSI of the last Authentication Request */
+    bool ngksi_given;
     bool forgotten;     /* its keys and GUTI were dropped (`forget`) */
     unsigned ip_gen;    /* addresses handed out after `new-ip` */
     uint64_t sti;       /* the UE's link identity, last heard */
@@ -622,8 +621,12 @@ static void serve(const uint8_t *wire, size_t n, const struct sockaddr_in *from)
         unsigned idx = u->idx, ip_gen = u->ip_gen;
         bool forgotten = u->forgotten, muted = u->muted;
         uint64_t sti = u->sti;
+        uint8_t ngksi = u->ngksi;
+        bool ngksi_given = u->ngksi_given;
 
         memset(u, 0, sizeof(*u));
+        u->ngksi = ngksi;
+        u->ngksi_given = ngksi_given;
         u->used = true;
         u->addr = a;
         u->idx = idx;
