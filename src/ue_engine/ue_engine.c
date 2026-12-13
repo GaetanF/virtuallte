@@ -4272,8 +4272,12 @@ static void engine_process_nas_event(struct ue_context *ctx,
 
         /* The RAND goes to the USIM: T3516 starts, or is reset and
          * restarted (24501.txt:5076). The stored answer above leaves it
-         * where it was. */
+         * where it was. The challenge replaces the stored one
+         * (24501.txt:5076): whether it is answered, refused by a failure,
+         * or stopped by an early check that sends nothing, the older
+         * answer must not outlive the window this request restarted. */
         ctx->auth_challenge_ms = now_ms;
+        engine_auth_stored_forget(ctx);
 
         if (parse_hex_bytes(ctx->cfg.sim.key, k, sizeof(k)) < 0 ||
             parse_hex_bytes(ctx->cfg.sim.opc, opc, sizeof(opc)) < 0)
@@ -4370,9 +4374,6 @@ static void engine_process_nas_event(struct ue_context *ctx,
          * 6.1.1.4); the SUPI is the IMSI. */
         if (ue_plmn_serving_network_name(&ctx->serving_plmn, snn, sizeof(snn)) < 0) {
             LOG_ERR(NAS, "Authentication Request: no serving PLMN, no serving network name");
-            /* The new challenge took the place of the stored one
-             * (24501.txt:5076) and is not answered: no stale answer. */
-            engine_auth_stored_forget(ctx);
             break;
         }
         snprintf(supi, sizeof(supi), "%s", ctx->cfg.sim.imsi);
@@ -4387,10 +4388,8 @@ static void engine_process_nas_event(struct ue_context *ctx,
                                supi,
                                abba, abba_len,
                                UE_NIA2, UE_NEA0,
-                               &ctx->nas_sec.keys) < 0) {
-            engine_auth_stored_forget(ctx);
+                               &ctx->nas_sec.keys) < 0)
             break;
-        }
 
         ctx->nas_sec_non_current = ctx->nas_sec;
         ctx->nas_sec_non_current.active = true;

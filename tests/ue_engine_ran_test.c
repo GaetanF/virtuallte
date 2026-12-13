@@ -5800,6 +5800,7 @@ static void test_nas_stored_rand_kept_on_refused_smc(void)
     struct ue_nas_keys k;
     uint8_t n0[64], smc[8], ok_keys_int[16];
     int i, before;
+    bool non_current;
 
     ast_start(&r);
     memset(&s, 0, sizeof(s));
@@ -5809,6 +5810,8 @@ static void test_nas_stored_rand_kept_on_refused_smc(void)
     s.nia = UE_NIA2;
     s.nea = UE_NEA0;
     memcpy(ok_keys_int, s.keys.knas_int, 16);
+    non_current = r.e.ctx.nas_sec_non_current_valid;
+    assert(non_current);
 
     for (i = 0; i < 4; i++) {
         static const uint8_t base[8] = { 0x7e, 0x00, 0x5d, 0x02, 0x00,
@@ -5829,6 +5832,9 @@ static void test_nas_stored_rand_kept_on_refused_smc(void)
                               sizeof(smc));
         assert(rig_wait_ul(&r, before, 3000));
         assert(r.last_ul_nas[2] == 0x5f);          /* Security Mode Reject */
+        /* #24 for the first three; the altered capabilities (valid MAC,
+         * so only the capability check refuses it) get #23 (§5.4.2.5). */
+        assert(r.last_ul_nas[3] == (i == 3 ? 0x17 : 0x18));
         assert(r.e.ctx.auth_stored.valid);
         ast_assert_stored(&r, n0, &k);
         /* The retransmitted challenge is the stored answer, as is. */
@@ -5836,6 +5842,8 @@ static void test_nas_stored_rand_kept_on_refused_smc(void)
         assert(ast_send(&r, n0, 42) == 0x57);
         assert(!memcmp(r.last_ul_nas + 5, k.res_star, 16));
         assert(!r.e.ctx.nas_sec_non_current_valid);
+        /* The context the next command names is still there. */
+        r.e.ctx.nas_sec_non_current_valid = non_current;
     }
     (void)ue_engine_set_radio(&r.e, false);
     rig_deinit(&r);
@@ -5917,6 +5925,35 @@ static void test_auth_stored_deleted_when_accept_breaks(void)
     rig_deinit(&r);
     printf("  a challenge whose accept stops half way leaves no stored "
            "answer ok\n");
+}
+
+/*
+ * A challenge that stops at the early checks (here a SIM key the UE cannot
+ * read) answers nothing and replaces the stored one (24501.txt:5076): the
+ * older answer does not outlive the T3516 window the new request restarted.
+ */
+static void test_auth_stored_deleted_when_key_unusable(void)
+{
+    static struct engine_rig r;
+    struct ue_nas_keys k0, k1;
+    uint8_t n0[64], n1[64], keep;
+    int l1, before;
+
+    ast_start(&r);
+    ast_stored_challenge(&r, &k0, n0);
+    l1 = ast_request(&r, 1, 1, &k1, n1);
+    keep = (uint8_t)r.e.ctx.cfg.sim.key[0];
+    r.e.ctx.cfg.sim.key[0] = 'z';
+    before = r.ul_nas;
+    rig_send_dl_nas(&r, n1, (size_t)l1);
+    (void)rig_pump(&r, 300, NULL);
+    assert(r.ul_nas == before);                    /* no answer leaves */
+    assert(!r.e.ctx.auth_stored.valid);
+    r.e.ctx.cfg.sim.key[0] = (char)keep;
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  a challenge stopped by a key the UE cannot read leaves no "
+           "stored answer ok\n");
 }
 
 /*
@@ -6038,6 +6075,7 @@ static void run_aka_stored_tests(void)
     AKA_RUN(test_nas_stored_rand_kept_on_refused_smc);
     AKA_RUN(test_auth_stored_t3516_window);
     AKA_RUN(test_auth_stored_deleted_when_accept_breaks);
+    AKA_RUN(test_auth_stored_deleted_when_key_unusable);
     AKA_RUN(test_auth_default_abba);
     AKA_RUN(test_auth_stored_deleted_on_idle);
     AKA_RUN(test_auth_stored_deleted_on_t3516);
