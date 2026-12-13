@@ -5375,6 +5375,379 @@ static void initial_registration_answered_challenge(struct engine_rig *r)
 }
 
 /*
+ * The 5G AKA challenge kept in the ME (TS 24.501 §5.4.1.3.3, 24501.txt:5076,
+ * 5077-5090) and what deletes it (§5.4.1.3.6, 24501.txt:5151).
+ * The Authentication Request of the rig is 42 octets: RAND at 8..23, AUTN
+ * at 26..41 (SQN xor AK, AMF, MAC-A at 34..41), ngKSI in octet 3.
+ */
+#define AST_RAND_AT 8
+#define AST_AUTN_AT 26
+#define AST_MAC_AT  34
+
+/* The UE has radio and an RRC connection, no authentication yet. */
+static void ast_start(struct engine_rig *r)
+{
+    rig_init(r, "208010123456789");
+    r->answer_setup = true;
+    assert(ue_engine_set_radio(&r->e, true) == 0);
+    assert(rig_pump(r, 5000, rig_setup_completed));
+}
+
+/* The rig's challenge number run for ngKSI ngksi; keys get RES* and K_AMF. */
+static int ast_request(struct engine_rig *r, unsigned run, uint8_t ngksi,
+                       struct ue_nas_keys *keys, uint8_t *nas)
+{
+    int n = nas_rig_auth_request(r->e.ctx.cfg.sim.imsi, run, ngksi, keys,
+                                 nas, 64);
+
+    assert(n == 42);
+    return n;
+}
+
+/* Send it; the UE's answer is the next NAS uplink: its message type
+ * (0x57 Authentication Response, 0x59 Authentication Failure). */
+static uint8_t ast_send(struct engine_rig *r, const uint8_t *nas, int n)
+{
+    int before = r->ul_nas;
+
+    rig_send_dl_nas(r, nas, (size_t)n);
+    assert(rig_wait_ul(r, before, 3000));
+    return r->last_ul_nas[2];
+}
+
+static void ast_assert_stored(struct engine_rig *r, const uint8_t *nas,
+                              const struct ue_nas_keys *keys)
+{
+    assert(r->e.ctx.auth_stored.valid);
+    assert(!memcmp(r->e.ctx.auth_stored.rand, nas + AST_RAND_AT, 16));
+    assert(!memcmp(r->e.ctx.auth_stored.autn, nas + AST_AUTN_AT, 16));
+    assert(r->e.ctx.auth_stored.has_ngksi &&
+           r->e.ctx.auth_stored.ngksi == (nas[3] & 0x07));
+    assert(!memcmp(r->e.ctx.auth_stored.res_star, keys->res_star, 16));
+}
+
+/*
+ * §5.4.1.3.3 (24501.txt:5076) stores the RAND with the RES* when the UE
+ * answers; a challenge the UE does not answer (MAC failure #20, SQN out of
+ * range #21) leaves nothing stored and nothing of its RAND in the context.
+ */
+static void test_res_stored_after_success_only(void)
+{
+    static struct engine_rig r;
+    struct ue_nas_keys k0, k1;
+    uint8_t n0[64], n1[64], bad[64], rand_before[16];
+    int l0, l1;
+
+    ast_start(&r);
+    l0 = ast_request(&r, 0, 0, &k0, n0);
+    l1 = ast_request(&r, 1, 1, &k1, n1);
+
+    /* MAC failure: #20, nothing stored, RAND not taken into the context. */
+    memcpy(bad, n0, (size_t)l0);
+    bad[AST_MAC_AT] ^= 0x01;
+    assert(ast_send(&r, bad, l0) == 0x59);
+    assert(r.last_ul_nas[3] == 0x14);
+    assert(!r.e.ctx.auth_stored.valid);
+    assert(!memcmp(r.e.ctx.nas_sec.rand, (uint8_t[16]){0}, 16));
+
+    /* Accepted: the Response carries RES*, and RAND, AUTN, ngKSI, RES*
+     * are stored. */
+    assert(ast_send(&r, n0, l0) == 0x57);
+    ast_assert_stored(&r, n0, &k0);
+    memcpy(rand_before, r.e.ctx.nas_sec.rand, 16);
+    assert(!memcmp(rand_before, n0 + AST_RAND_AT, 16));
+
+    /* A later challenge that fails does not become the stored one and does
+     * not leave its RAND in the context. */
+    memcpy(bad, n1, (size_t)l1);
+    bad[AST_MAC_AT] ^= 0x01;
+    assert(ast_send(&r, bad, l1) == 0x59);
+    assert(!r.e.ctx.auth_stored.valid);
+    assert(!memcmp(r.e.ctx.nas_sec.rand, rand_before, 16));
+
+    /* SQN behind (#21): run 1 accepted, then run 0 (a lower SQN). */
+    assert(ast_send(&r, n1, l1) == 0x57);
+    ast_assert_stored(&r, n1, &k1);
+    assert(ast_send(&r, n0, l0) == 0x59 && r.last_ul_nas[3] == 0x15);
+    assert(!r.e.ctx.auth_stored.valid);
+    assert(!memcmp(r.e.ctx.nas_sec.rand, n1 + AST_RAND_AT, 16));
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  RAND and RES* stored only once the challenge is answered ok\n");
+}
+
+/*
+ * §5.4.1.3.6 (24501.txt:5151): "If the UE returns an AUTHENTICATION
+ * FAILURE message to the network, the UE shall delete any previously stored
+ * RAND and RES*". The same request again is then a new challenge: AKA runs
+ * and the non-current security context is installed again.
+ */
+static void test_auth_failure_clears_stored_rand(void)
+{
+    static struct engine_rig r;
+    struct ue_nas_keys k0, k1;
+    uint8_t n0[64], n1[64], bad[64];
+    int l0, l1;
+
+    ast_start(&r);
+    l0 = ast_request(&r, 0, 0, &k0, n0);
+    l1 = ast_request(&r, 1, 1, &k1, n1);
+
+    /* Failure #20 on another challenge clears what run 0 stored. */
+    assert(ast_send(&r, n0, l0) == 0x57);
+    ast_assert_stored(&r, n0, &k0);
+    memcpy(bad, n1, (size_t)l1);
+    bad[AST_MAC_AT] ^= 0x01;
+    assert(ast_send(&r, bad, l1) == 0x59 && r.last_ul_nas[3] == 0x14);
+    assert(!r.e.ctx.auth_stored.valid);
+    r.e.ctx.nas_sec_non_current_valid = false;
+    assert(ast_send(&r, n0, l0) == 0x57);
+    assert(r.e.ctx.nas_sec_non_current_valid);   /* processed as new */
+    ast_assert_stored(&r, n0, &k0);
+
+    /* Failure #21 (SQN behind) clears what run 1 stored. */
+    assert(ast_send(&r, n1, l1) == 0x57);
+    ast_assert_stored(&r, n1, &k1);
+    {
+        /* run 0 again: its SQN is behind run 1's. */
+        assert(ast_send(&r, n0, l0) == 0x59 && r.last_ul_nas[3] == 0x15);
+    }
+    assert(!r.e.ctx.auth_stored.valid);
+    r.e.ctx.nas_sec_non_current_valid = false;
+    assert(ast_send(&r, n1, l1) == 0x57);
+    assert(r.e.ctx.nas_sec_non_current_valid);
+    ast_assert_stored(&r, n1, &k1);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  Authentication Failure deletes the stored RAND and RES* ok\n");
+}
+
+/*
+ * §5.4.1.3.3 (24501.txt:5076): the stored RES* answers the same
+ * Authentication Request without the USIM. It is for one authentication
+ * context: RAND, AUTN and ngKSI all the same, never the RAND alone
+ * (nr-recovery plan NR1b-2, "never on RAND alone"). The shortcut changes
+ * nothing: no key installed, no NAS count reset, no SQN state written.
+ */
+static void test_nas_shortcut_not_on_rand_alone(void)
+{
+    static struct engine_rig r;
+    struct ue_nas_keys k0;
+    uint8_t n0[64], other[64];
+    struct ue_nas_security_ctx snap_sec;
+    uint8_t snap_sqn[6];
+    int l0;
+
+    ast_start(&r);
+    l0 = ast_request(&r, 0, 0, &k0, n0);
+    assert(ast_send(&r, n0, l0) == 0x57);
+    ast_assert_stored(&r, n0, &k0);
+
+    /* The identical request: answered with the stored RES*, nothing else
+     * touched (the non-current context installed by the first run is
+     * removed to show a second install does not happen). */
+    r.e.ctx.nas_sec_non_current_valid = false;
+    memcpy(&snap_sec, &r.e.ctx.nas_sec, sizeof(snap_sec));
+    memcpy(snap_sqn, r.e.ctx.auth_sqn_ms, 6);
+    assert(ast_send(&r, n0, l0) == 0x57);
+    assert(!memcmp(r.last_ul_nas + 5, k0.res_star, 16));
+    assert(!r.e.ctx.nas_sec_non_current_valid);
+    assert(!memcmp(&snap_sec, &r.e.ctx.nas_sec, sizeof(snap_sec)));
+    assert(!memcmp(snap_sqn, r.e.ctx.auth_sqn_ms, 6));
+    ast_assert_stored(&r, n0, &k0);
+
+    /* The same RAND with another AUTN (MAC altered): not the stored
+     * answer, a MAC failure. */
+    memcpy(other, n0, (size_t)l0);
+    other[AST_MAC_AT] ^= 0x01;
+    assert(ast_send(&r, other, l0) == 0x59 && r.last_ul_nas[3] == 0x14);
+    assert(!r.e.ctx.auth_stored.valid);
+
+    /* The same RAND and AUTN with another ngKSI: processed as new. */
+    assert(ast_send(&r, n0, l0) == 0x57);
+    ast_assert_stored(&r, n0, &k0);
+    r.e.ctx.nas_sec_non_current_valid = false;
+    memcpy(other, n0, (size_t)l0);
+    other[3] = 1;
+    assert(ast_send(&r, other, l0) == 0x57);
+    assert(r.e.ctx.nas_sec_non_current_valid);
+    assert(r.e.ctx.nas_sec_non_current.ngksi == 1);
+    assert(r.e.ctx.auth_stored.valid && r.e.ctx.auth_stored.ngksi == 1);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  stored RES* answers the identical request only ok\n");
+}
+
+/* A stored challenge: run 0 answered. */
+static void ast_stored_challenge(struct engine_rig *r, struct ue_nas_keys *k,
+                                 uint8_t *nas)
+{
+    int l = ast_request(r, 0, 0, k, nas);
+
+    assert(ast_send(r, nas, l) == 0x57);
+    ast_assert_stored(r, nas, k);
+}
+
+/* §5.4.1.3.3 a) 1: upon receipt of a SECURITY MODE COMMAND. */
+static void test_nas_stored_rand_deleted_on_smc(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint8_t n0[64];
+    uint8_t smc[] = { 0x7e, 0x00, 0x5d, 0x02, 0x00, 0x02, 0xa0, 0xa0 };
+    int before;
+
+    ast_start(&r);
+    memset(&s, 0, sizeof(s));
+    ast_stored_challenge(&r, &s.keys, n0);
+    assert(nas_rig_select_algs(&s.keys, UE_NIA2, UE_NEA0) == 0);
+    s.nia = UE_NIA2;
+    s.nea = UE_NEA0;
+    before = r.ul_nas;
+    rig_send_protected_dl(&r, &s, NAS_RIG_SHT_INT_NEW_CTX, smc, sizeof(smc));
+    assert(rig_wait_ul(&r, before, 3000));
+    assert(!r.e.ctx.auth_stored.valid);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  Security Mode Command deletes the stored RAND and RES* ok\n");
+}
+
+/* §5.4.1.3.3 a) 3 and 5: REGISTRATION REJECT, AUTHENTICATION REJECT. */
+static void test_auth_stored_deleted_on_plain_rejects(void)
+{
+    static struct engine_rig r;
+    struct ue_nas_keys k;
+    uint8_t n0[64], rej[16];
+    int rl;
+
+    ast_start(&r);
+    ast_stored_challenge(&r, &k, n0);
+    rl = nb_registration_reject(rej, sizeof(rej), 11, -1, -1);
+    rig_send_dl_nas(&r, rej, (size_t)rl);
+    (void)rig_pump(&r, 300, NULL);
+    assert(!r.e.ctx.auth_stored.valid);
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+
+    ast_start(&r);
+    ast_stored_challenge(&r, &k, n0);
+    rl = nb_authentication_reject(rej, sizeof(rej));
+    rig_send_dl_nas(&r, rej, (size_t)rl);
+    (void)rig_pump(&r, 300, NULL);
+    assert(!r.e.ctx.auth_stored.valid);
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  Registration Reject, Authentication Reject delete the "
+           "stored RAND and RES* ok\n");
+}
+
+/* §5.4.1.3.3 a) 2, 4, 6: SERVICE REJECT, REGISTRATION ACCEPT, SERVICE
+ * ACCEPT, each protected on a registered UE that is challenged again. */
+static void test_auth_stored_deleted_on_protected_dl(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint8_t dl[64];
+    int i, dlen;
+
+    ast_start(&r);
+    assert(rig_register(&r, &s));
+    for (i = 0; i < 3; i++) {
+        /* A challenge answered earlier on this connection, as the UE keeps
+         * it. (A fresh challenge cannot be used: the UE's AKA overwrites its
+         * current NAS keys before the Security Mode Command, so the next
+         * protected message of the rig fails its integrity check: NR-F6,
+         * NR1b-2.) */
+        memset(&r.e.ctx.auth_stored, 0, sizeof(r.e.ctx.auth_stored));
+        r.e.ctx.auth_stored.valid = true;
+        r.e.ctx.auth_stored.rand[0] = (uint8_t)(i + 1);
+        r.e.ctx.auth_stored.started_ms = ue_timers_now_ms();
+        if (i == 0)
+            dlen = nb_service_accept(dl, sizeof(dl), false, 0);
+        else if (i == 1) {
+            struct nb_accept a;
+
+            memset(&a, 0, sizeof(a));
+            dlen = nb_registration_accept(dl, sizeof(dl), &a);
+        } else
+            dlen = nb_service_reject(dl, sizeof(dl), 9, -1);
+        assert(dlen > 0);
+        rig_send_protected_dl(&r, &s, NAS_RIG_SHT_INT_CIPH, dl, (size_t)dlen);
+        (void)rig_pump(&r, 300, NULL);
+        assert(!r.e.ctx.auth_stored.valid);
+    }
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  Service Reject, Service Accept, Registration Accept delete "
+           "the stored RAND and RES* ok\n");
+}
+
+/* §5.4.1.3.3 b) (T3516 expiry, 30 s: 24501.txt table 10.2.1) and d)
+ * (5GMM-IDLE: the RRC connection released). */
+static void test_auth_stored_deleted_on_t3516_and_idle(void)
+{
+    static struct engine_rig r;
+    struct ue_nas_keys k;
+    uint8_t n0[64];
+
+    ast_start(&r);
+    ast_stored_challenge(&r, &k, n0);
+    /* T3516 started 30 s ago: the stored challenge is gone. */
+    r.e.ctx.auth_stored.started_ms -= 30001;
+    r.e.ctx.nas_sec_non_current_valid = false;
+    assert(ast_send(&r, n0, 42) == 0x57);
+    assert(r.e.ctx.nas_sec_non_current_valid);        /* run, not shortcut */
+    ast_assert_stored(&r, n0, &k);
+
+    rig_send_rrc_release(&r);
+    (void)rig_pump(&r, 300, NULL);
+    assert(!r.e.ctx.auth_stored.valid);
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  T3516 expiry and RRC release delete the stored RAND and "
+           "RES* ok\n");
+}
+
+/* §5.4.1.3.3 c) (24501.txt:5086): the UE enters 5GMM-DEREGISTERED. */
+static void test_auth_stored_deleted_on_deregistered(void)
+{
+    static struct engine_rig r;
+    struct ue_nas_keys k;
+    uint8_t n0[64];
+
+    ast_start(&r);
+    ast_stored_challenge(&r, &k, n0);
+    assert(r.e.ctx.mm.state != UE_MM_DEREGISTERED);
+    r.e.ctx.mm.state = UE_MM_DEREGISTERED;
+    (void)rig_pump(&r, 100, NULL);
+    assert(!r.e.ctx.auth_stored.valid);
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  entering 5GMM-DEREGISTERED deletes the stored RAND and RES* "
+           "ok\n");
+}
+
+/* RAN_TEST_AKA_ONE=<name> runs that one test of the group. */
+static void run_aka_stored_tests(void)
+{
+    const char *one = getenv("RAN_TEST_AKA_ONE");
+#define AKA_RUN(f) do { if (!one || !strcmp(one, #f)) f(); } while (0)
+    AKA_RUN(test_res_stored_after_success_only);
+    AKA_RUN(test_auth_failure_clears_stored_rand);
+    AKA_RUN(test_nas_shortcut_not_on_rand_alone);
+    AKA_RUN(test_nas_stored_rand_deleted_on_smc);
+    AKA_RUN(test_auth_stored_deleted_on_plain_rejects);
+    AKA_RUN(test_auth_stored_deleted_on_protected_dl);
+    AKA_RUN(test_auth_stored_deleted_on_t3516_and_idle);
+    AKA_RUN(test_auth_stored_deleted_on_deregistered);
+#undef AKA_RUN
+}
+
+/*
  * An Authentication Reject during 5G AKA (table 8.2.5.1.1, 7e 00 58),
  * plain: before secure exchange §4.4.4.2 d lets the UE process it
  * (24501.txt:1105). §5.4.1.3.5 item 2 (5112-5114), T3516 running: T3247
@@ -24090,6 +24463,7 @@ static void run_early_tests(void)
     test_network_dereg_during_initial_registration_is_ignored();
     test_network_dereg_non3gpp_only_during_registration();
     test_auth_reject_during_aka();
+    run_aka_stored_tests();
     test_auth_reject_invalidates_usim();
     test_auth_reject_plain_discarded();
     test_auth_reject_plain_during_reauth_after_secure_exchange_discarded();
@@ -25087,6 +25461,12 @@ int main(void)
     if (getenv("RAN_TEST_ONLY_CHAIN")) {      /* the chain test alone */
         test_chain_t3582_to_t3502();
         printf("ue_engine_ran_test: chain passed\n");
+        return 0;
+    }
+    /* RAN_TEST_ONLY_AKA=1: the stored authentication challenge alone. */
+    if (getenv("RAN_TEST_ONLY_AKA")) {
+        run_aka_stored_tests();
+        printf("ue_engine_ran_test: stored authentication challenge passed\n");
         return 0;
     }
     /* RAN_TEST_ONLY_HELD=1: the held 5GSM requests alone. */

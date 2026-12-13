@@ -606,6 +606,27 @@ static int engine_build_initial_deregistration(struct ue_context *ctx,
                                             NAS_SHT_INTEGRITY_PROTECTED);
 }
 
+/*
+ * The stored RAND and RES* are deleted (TS 24.501 §5.4.1.3.3, 24501.txt:5077,
+ * and §5.4.1.3.6, 24501.txt:5151). T3516 is not a timer here: what it ran
+ * for is the age of the stored answer (engine_auth_stored_match).
+ */
+static void engine_auth_stored_forget(struct ue_context *ctx)
+{
+    if (ctx->auth_stored.valid)
+        LOG_DBG(NAS, "stored RAND and RES* deleted");
+    memset(&ctx->auth_stored, 0, sizeof(ctx->auth_stored));
+}
+
+/* 24501.txt:5086, c): the UE enters 5GMM-DEREGISTERED or 5GMM-NULL (here
+ * the SIM not ready). */
+static void engine_auth_stored_forget_if_deregistered(struct ue_context *ctx)
+{
+    if (ctx->mm.state == UE_MM_DEREGISTERED ||
+        ctx->mm.state == UE_MM_SIM_NOT_READY)
+        engine_auth_stored_forget(ctx);
+}
+
 static void engine_reset_rrc_tracking(struct ue_context *ctx)
 {
     ctx->rrc_state = UE_RRC_IDLE;
@@ -623,6 +644,8 @@ static void engine_reset_rrc_tracking(struct ue_context *ctx)
      * same octets are a replay, checked as any command. */
     ctx->smc_last_valid = false;
     ctx->auth_challenge_open = false;
+    /* 5GMM-IDLE (24501.txt:5087, d): the RRC connection is gone. */
+    engine_auth_stored_forget(ctx);
     ctx->rrc_setup_unanswered = false;
     ctx->rrc_s_tmsi_part1_sent = false;
     /* The AMF retransmits an Accept only on the connection it sent it on:
@@ -3300,6 +3323,47 @@ static void engine_process_nas_event(struct ue_context *ctx,
 #define ENGINE_T3516_MS 30000u
 
 /*
+ * 24501.txt:5076: "if the stored RAND value is equal to the new received
+ * value in the AUTHENTICATION REQUEST message, then the ME shall not pass the
+ * RAND to the USIM, but shall send the AUTHENTICATION RESPONSE message with
+ * the stored RES*". The stored answer is for one authentication context: the
+ * RAND, the AUTN and the ngKSI of the challenge it answered, never the RAND
+ * alone (a RAND that came with another AUTN or ngKSI is a challenge to
+ * check, and one the network may have forged). Past T3516's 30 s it is
+ * deleted (24501.txt:5085).
+ */
+static bool engine_auth_stored_match(struct ue_context *ctx,
+                                     const struct ue_nas_event *event,
+                                     uint64_t now_ms)
+{
+    if (!ctx->auth_stored.valid)
+        return false;
+    if (now_ms - ctx->auth_stored.started_ms >= ENGINE_T3516_MS) {
+        engine_auth_stored_forget(ctx);
+        return false;
+    }
+    return event->has_auth_rand && event->has_auth_autn &&
+           memcmp(ctx->auth_stored.rand, event->auth_rand, 16) == 0 &&
+           memcmp(ctx->auth_stored.autn, event->auth_autn, 16) == 0 &&
+           ctx->auth_stored.has_ngksi == event->has_ngksi &&
+           (!event->has_ngksi || ctx->auth_stored.ngksi == event->ngksi);
+}
+
+/* An Authentication Failure leaves: 24501.txt:5151, "the UE shall delete any
+ * previously stored RAND and RES* and shall stop timer T3516". */
+static void engine_send_auth_failure(struct ue_context *ctx, uint8_t cause,
+                                     const uint8_t *auts, size_t auts_len)
+{
+    uint8_t fbuf[32];
+    int flen = ue_nas_encode_auth_failure(fbuf, sizeof(fbuf), cause, auts,
+                                          auts_len);
+
+    engine_auth_stored_forget(ctx);
+    if (flen > 0)
+        engine_send_nas_uplink(ctx, fbuf, flen, false);
+}
+
+/*
  * The integrity check of a Security Mode Command under the context it
  * names (base_ctx), with the algorithms it selects; out_count is the DL
  * COUNT it passed at. A context the UE already uses (the current one, same
@@ -3614,6 +3678,19 @@ static void engine_process_nas_event(struct ue_context *ctx,
                event->type == UE_NAS_EVENT_REGISTRATION_REJECT) {
         ctx->auth_challenge_open = false;
     }
+
+    /*
+     * 24501.txt:5077-5084: the stored RAND and RES* are deleted upon receipt
+     * of a SECURITY MODE COMMAND, SERVICE REJECT, REGISTRATION REJECT,
+     * REGISTRATION ACCEPT, AUTHENTICATION REJECT or SERVICE ACCEPT.
+     */
+    if (event->type == UE_NAS_EVENT_SECURITY_MODE_COMMAND ||
+        event->type == UE_NAS_EVENT_SERVICE_REJECT ||
+        event->type == UE_NAS_EVENT_REGISTRATION_REJECT ||
+        event->type == UE_NAS_EVENT_REGISTRATION_ACCEPT ||
+        event->type == UE_NAS_EVENT_AUTHENTICATION_REJECT ||
+        event->type == UE_NAS_EVENT_SERVICE_ACCEPT)
+        engine_auth_stored_forget(ctx);
 
     /* Any other 5GMM procedure of the network (authentication, security
      * mode control, identification, configuration update, de-registration,
@@ -4168,8 +4245,9 @@ static void engine_process_nas_event(struct ue_context *ctx,
     case UE_NAS_EVENT_AUTHENTICATION_REQUEST: {
         uint8_t k[16], opc[16], amf[2], sqn[6], autn_mac[8], calc_autn_mac[8];
         uint8_t nas_buf[64];
-        const uint8_t *abba = NULL;
-        size_t abba_len = 0;
+        static const uint8_t abba_default[2] = { 0x00, 0x00 };
+        const uint8_t *abba = abba_default;
+        size_t abba_len = sizeof(abba_default);
         uint8_t sqn_xor_ak[6];
         char snn[96], supi[48];
         int nas_len;
@@ -4182,6 +4260,24 @@ static void engine_process_nas_event(struct ue_context *ctx,
                    "RAND=%s AUTN=%s", LOG_HEX(event->auth_rand, 16),
                    LOG_HEX(event->auth_autn, 16));
 
+        /*
+         * 24501.txt:5076: the same challenge again (RAND, AUTN and ngKSI
+         * those of the one answered): the stored RES* answers it, the USIM
+         * is not asked. Nothing else moves: no key derived or installed, no
+         * NAS count, no SQN state.
+         */
+        if (engine_auth_stored_match(ctx, event, now_ms)) {
+            nas_len = ue_nas_encode_auth_response(
+                nas_buf, sizeof(nas_buf), ctx->auth_stored.res_star,
+                sizeof(ctx->auth_stored.res_star));
+            if (nas_len > 0) {
+                LOG_INF(NAS, "Authentication Response sent (RES*=%zu bytes, "
+                        "stored)", sizeof(ctx->auth_stored.res_star));
+                engine_send_nas_uplink(ctx, nas_buf, nas_len, false);
+            }
+            break;
+        }
+
         if (parse_hex_bytes(ctx->cfg.sim.key, k, sizeof(k)) < 0 ||
             parse_hex_bytes(ctx->cfg.sim.opc, opc, sizeof(opc)) < 0)
             break;
@@ -4189,18 +4285,10 @@ static void engine_process_nas_event(struct ue_context *ctx,
          * AMF the network sent, never a configured one (TS 33.102 6.3.3). */
         memcpy(amf, event->auth_autn + 6, sizeof(amf));
 
-        memcpy(ctx->nas_sec.rand, event->auth_rand, 16);
-        memcpy(ctx->nas_sec.sqn_xor_ak, event->auth_autn, 6);
         if (event->has_auth_abba && event->auth_abba_len <= sizeof(ctx->nas_sec.abba)) {
-            memcpy(ctx->nas_sec.abba, event->auth_abba, event->auth_abba_len);
-            ctx->nas_sec.abba_len = event->auth_abba_len;
-        } else {
-            ctx->nas_sec.abba[0] = 0x00;
-            ctx->nas_sec.abba[1] = 0x00;
-            ctx->nas_sec.abba_len = 2;
+            abba = event->auth_abba;
+            abba_len = event->auth_abba_len;
         }
-        abba = ctx->nas_sec.abba;
-        abba_len = ctx->nas_sec.abba_len;
 
         memset(sqn, 0, sizeof(sqn));
         if (ue_milenage_compute(opc, k, event->auth_rand, sqn, amf,
@@ -4226,11 +4314,8 @@ static void engine_process_nas_event(struct ue_context *ctx,
         memcpy(autn_mac, event->auth_autn + 8, 8);
         if (memcmp(calc_autn_mac, autn_mac, 8) != 0) {
             /* XMAC != MAC → Authentication Failure, cause MAC failure (#20). */
-            uint8_t fbuf[16];
-            int flen = ue_nas_encode_auth_failure(fbuf, sizeof(fbuf), 0x14, NULL, 0);
             LOG_WRN(NAS, "Authentication Request: MAC failure, sending Auth Failure #20");
-            if (flen > 0)
-                engine_send_nas_uplink(ctx, fbuf, flen, false);
+            engine_send_auth_failure(ctx, 0x14, NULL, 0);
             break;
         }
 
@@ -4244,8 +4329,6 @@ static void engine_process_nas_event(struct ue_context *ctx,
             struct ue_milenage_result rs;
             uint8_t amf_zero[2] = { 0x00, 0x00 };
             uint8_t auts[14];
-            uint8_t fbuf[32];
-            int flen;
             int j;
 
             if (ue_milenage_compute(opc, k, event->auth_rand,
@@ -4253,11 +4336,8 @@ static void engine_process_nas_event(struct ue_context *ctx,
                 for (j = 0; j < 6; j++)
                     auts[j] = (uint8_t)(ctx->auth_sqn_ms[j] ^ rs.ak_star[j]);
                 memcpy(auts + 6, rs.mac_s, 8);
-                flen = ue_nas_encode_auth_failure(fbuf, sizeof(fbuf), 0x15,
-                                                  auts, sizeof(auts));
                 LOG_WRN(NAS, "Authentication Request: SQN behind, sending Auth Failure #21 (synch) + AUTS");
-                if (flen > 0)
-                    engine_send_nas_uplink(ctx, fbuf, flen, false);
+                engine_send_auth_failure(ctx, 0x15, auts, sizeof(auts));
             }
             break;
         }
@@ -4273,15 +4353,17 @@ static void engine_process_nas_event(struct ue_context *ctx,
          * #26 (TS 24.501 5.4.1.3.6 b). No RES*, no keys, no ngKSI.
          */
         if (!(amf[0] & 0x80)) {
-            uint8_t fbuf[16];
-            int flen = ue_nas_encode_auth_failure(fbuf, sizeof(fbuf), 0x1a, NULL, 0);
             LOG_WRN(NAS, "AUTN AMF separation bit is 0: non-5G authentication refused");
-            if (flen > 0)
-                engine_send_nas_uplink(ctx, fbuf, flen, false);
+            engine_send_auth_failure(ctx, 0x1a, NULL, 0);
             break;
         }
 
-        /* Accept this challenge: record its ngKSI. */
+        /* Accept this challenge: its RAND, SQN xor AK and ABBA enter the
+         * context, and its ngKSI is recorded. */
+        memcpy(ctx->nas_sec.rand, event->auth_rand, 16);
+        memcpy(ctx->nas_sec.sqn_xor_ak, event->auth_autn, 6);
+        memcpy(ctx->nas_sec.abba, abba, abba_len);
+        ctx->nas_sec.abba_len = (uint8_t)abba_len;
         if (event->has_ngksi) {
             ctx->reg_ngksi = event->ngksi;
             ctx->reg_ngksi_valid = true;
@@ -4334,6 +4416,19 @@ static void engine_process_nas_event(struct ue_context *ctx,
         if (nas_len > 0) {
             LOG_INF(NAS, "Authentication Response sent (RES*=%zu bytes)", sizeof(ctx->nas_sec.keys.res_star));
             engine_send_nas_uplink(ctx, nas_buf, nas_len, false);
+            /*
+             * The challenge is accepted and answered: only now are its RAND
+             * and RES* stored (24501.txt:5076), with the AUTN and ngKSI
+             * that make it the one context the stored answer is for, and
+             * T3516 starts, or is reset and restarted.
+             */
+            ctx->auth_stored.valid = true;
+            memcpy(ctx->auth_stored.rand, event->auth_rand, 16);
+            memcpy(ctx->auth_stored.autn, event->auth_autn, 16);
+            ctx->auth_stored.has_ngksi = event->has_ngksi;
+            ctx->auth_stored.ngksi = event->has_ngksi ? event->ngksi : 0;
+            memcpy(ctx->auth_stored.res_star, ctx->nas_sec.keys.res_star, 16);
+            ctx->auth_stored.started_ms = now_ms;
         }
         break;
     }
@@ -4834,6 +4929,7 @@ static void engine_process_nas_event(struct ue_context *ctx,
     }
 
     engine_drop_tai_list_unless_registered(ctx);
+    engine_auth_stored_forget_if_deregistered(ctx);
     if (mm_before != ctx->mm.state ||
         mm_proc_before != ctx->mm.procedure ||
         mm_step_before != ctx->mm.proc_step)
@@ -6079,6 +6175,7 @@ static int engine_real_tick(struct ue_context *ctx, uint64_t now_ms)
             !ctx->mm.answer_discarded)
             ctx->waiting_core_response = false;
         engine_apply_mm_actions(ctx, actions, now_ms);
+        engine_auth_stored_forget_if_deregistered(ctx);
     }
     /*
      * 5GMM out of the registered state: it entered 5GMM-DEREGISTERED (a

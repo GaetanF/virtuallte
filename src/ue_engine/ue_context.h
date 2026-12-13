@@ -325,6 +325,28 @@ struct ue_context {
     bool auth_challenge_open;
     uint64_t auth_challenge_ms;
 
+    /*
+     * The 5G AKA challenge the UE answered, kept in the volatile memory of
+     * the ME (TS 24.501 §5.4.1.3.3, 24501.txt:5076): the RAND with its
+     * RES*, so that an identical Authentication Request is answered with
+     * the stored RES* and the USIM is not asked again. Set only once the
+     * challenge is accepted and its Authentication Response is sent;
+     * deleted when an Authentication Failure is sent (§5.4.1.3.6), on the
+     * messages and events of §5.4.1.3.3 a-d, and on T3516's expiry
+     * (started_ms + 30 s). The AUTN and ngKSI are kept with the RAND: the
+     * stored answer is for that authentication context only, never for the
+     * RAND alone.
+     */
+    struct {
+        bool valid;
+        uint8_t rand[16];
+        uint8_t autn[16];
+        bool has_ngksi;
+        uint8_t ngksi;
+        uint8_t res_star[16];
+        uint64_t started_ms;          /* T3516 started */
+    } auth_stored;
+
     /* NAS security context (REAL backend) */
     struct ue_nas_security_ctx nas_sec;
     struct ue_nas_security_ctx nas_sec_non_current;
