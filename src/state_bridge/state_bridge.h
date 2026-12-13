@@ -112,12 +112,28 @@ int state_bridge_get_diag(struct ue_engine_diag *out);
 int state_bridge_set_radio(bool on);
 int state_bridge_request_register(void);
 /*
- * The host asks for its data session (CONNECT Activate, +CGACT=1): the wish
- * is written. 0 taken; -EBUSY another DNN holds the one data session;
+ * The host asks for its data session (+CGACT=1, the control socket's data
+ * connect): the wish is written, and [data] auto_reconnect applies to it.
+ * 0 taken; -EBUSY another DNN holds the one data session;
  * HOST_CONNECT_NW_BACKOFF(cause) taken, but a back-off timer of the network
  * holds the request (src/common/host_connect.h); another negative errno.
  */
 int state_bridge_request_connect(const char *apn);
+/*
+ * The MBIM host's CONNECT Activate: as state_bridge_request_connect, with a
+ * wish that holds for one session (ue_engine_set_desired_once). The session's
+ * end, the failure of its establishment and a refusal under a network
+ * back-off (answered as above) end the wish; nothing is established again
+ * for it. A Set for a session in place takes it over and is held by no
+ * back-off.
+ */
+int state_bridge_request_connect_once(const char *apn);
+/*
+ * The MBIM host's Activate was answered a failure at its deadline: the wish
+ * it wrote ends (ue_engine_end_wish_once), unless another host wrote the wish
+ * since. 1 ended, 0 nothing to end, negative errno.
+ */
+int state_bridge_end_connect_once(void);
 int state_bridge_request_disconnect(void);
 /*
  * The host attaches (true) or detaches (false) the UE: the MBIM packet

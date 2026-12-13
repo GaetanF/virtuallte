@@ -1136,6 +1136,33 @@ static bool engine_host_established(const struct ue_context *ctx)
 }
 
 /*
+ * A wish for the host's session that lapses (ue_session_profile.wish_lapses,
+ * the MBIM host's) ends with what ended its session or its attempt: `what`
+ * says which, for the log. It is the end of a wish, not a Deactivate of the
+ * host's: what the session context recorded of the end (its last cause, the
+ * reject cause the host is answered with) is left as it is; a request still
+ * waiting goes with the wish, and an establishment still being answered is
+ * released on its Accept and not asked again after a reject. Nothing when
+ * the wish does not lapse (the AT port's, the control socket's, the
+ * configuration's): [data] auto_reconnect decides for those.
+ */
+static void engine_end_lapsing_wish(struct ue_context *ctx, const char *what)
+{
+    struct ue_session_profile *p = &ctx->prof[0];
+
+    if (!p->desired_active || !p->wish_lapses)
+        return;
+    p->desired_active = false;
+    p->wish_lapses = false;
+    ctx->sm.connect_requested = false;
+    if (ctx->sm.state == UE_SM_ESTABLISHING)
+        ctx->sm.disconnect_requested = true;
+    ctx->changed_flags |= UE_ENGINE_CHANGED_DNN;
+    LOG_INF(SM, "host session no longer wanted: %s (the MBIM host "
+            "reconnects by itself)", what);
+}
+
+/*
  * The host's PDU session ends: its user plane binding is dropped (kept, the
  * next link-up would resume it on a PSI the network no longer has), SM is
  * INACTIVE (unless the SM tick that asked for this already made it so), and
@@ -1154,6 +1181,10 @@ static void engine_drop_host_session(struct ue_context *ctx,
     bool established = engine_host_established(ctx);
     bool was_setting_up = ctx->sm.state == UE_SM_ESTABLISHING;
 
+    /* Whatever ends the session, or the attempt being answered, ends a
+     * wish that lapses with it. */
+    if (established || was_setting_up)
+        engine_end_lapsing_wish(ctx, "its session ended");
     if (was_setting_up && why == UE_DROP_NW_RELEASE) {
         ctx->host_release_reason = (uint8_t)why;
         ctx->sm.release_cause = sm_cause;
@@ -1912,6 +1943,7 @@ static void engine_note_est_aborted(struct ue_context *ctx,
     if (kind == UE_SESS_IMS) {
         engine_drop_session(ctx, UE_SESS_IMS, UE_DROP_EST_FAILED, 0);
     } else {
+        engine_end_lapsing_wish(ctx, "its establishment was given up");
         ctx->host_release_reason = (uint8_t)UE_DROP_EST_FAILED;
         ctx->sm.release_cause = 0;
     }
@@ -3958,6 +3990,9 @@ static void engine_process_nas_event(struct ue_context *ctx,
             break;
         }
         cause = engine_reject_cause(event->sm_cause);
+        /* Before 5GSM acts on the reject: an establishment whose wish ends
+         * with it is not retried. */
+        engine_end_lapsing_wish(ctx, "its establishment was rejected");
         ue_sm_on_pdu_session_reject(&ctx->sm, cause,
                                     engine_est_blocked(ctx, &ctx->sm, now_ms) ||
                                     !engine_mm_normal_service(ctx));
@@ -6932,6 +6967,9 @@ int ue_engine_set_radio(struct ue_engine *engine, bool on)
             }
         }
     } else if (!on) {
+        /* Switched off, whoever asked: the MBIM host's session (being
+         * established, up, or only asked for) ends, and its wish with it. */
+        engine_end_lapsing_wish(&engine->ctx, "the radio was switched off");
         /*
          * Graceful detach: signal the network BEFORE tearing down the RAN
          * link. A "switch off" Deregistration Request is fire-and-forget (no
@@ -7130,9 +7168,9 @@ int ue_engine_set_session_profile(struct ue_engine *engine,
     return 0;
 }
 
-uint32_t ue_engine_set_desired(struct ue_engine *engine,
-                               enum ue_session_kind kind, bool active,
-                               const char *dnn)
+static uint32_t engine_set_desired(struct ue_engine *engine,
+                                   enum ue_session_kind kind, bool active,
+                                   const char *dnn, bool lapses)
 {
     struct ue_context *ctx;
     struct ue_session_profile *p;
@@ -7152,13 +7190,16 @@ uint32_t ue_engine_set_desired(struct ue_engine *engine,
         strcasecmp(dnn, sm->active_dnn) != 0)
         return 0;
 
-    /* The command is the only writer of the wish. */
+    /* The command is the only writer of the wish, and says whether it
+     * lapses with its session. */
     p->desired_active = active;
+    p->wish_lapses = active && lapses;
     p->intent_seq++;
-    LOG_INF(SM, "%s session %s by the host (intent %u)",
+    LOG_INF(SM, "%s session %s by the host (intent %u%s)",
             kind == UE_SESS_IMS ? "IMS" : "host",
             active ? "activation wanted" : "deactivation wanted",
-            (unsigned)p->intent_seq);
+            (unsigned)p->intent_seq,
+            p->wish_lapses ? ", for this session only" : "");
     if (active)
         (void)ue_engine_set_session_profile(engine, kind, dnn, 0, NULL);
     /* A host action lifts the UE's own back-off of the session, never a
@@ -7197,6 +7238,39 @@ uint32_t ue_engine_set_desired(struct ue_engine *engine,
     ctx->changed_flags |= UE_ENGINE_CHANGED_DNN;
     engine_refresh_snapshot(ctx);
     return p->intent_seq;
+}
+
+uint32_t ue_engine_set_desired(struct ue_engine *engine,
+                               enum ue_session_kind kind, bool active,
+                               const char *dnn)
+{
+    return engine_set_desired(engine, kind, active, dnn, false);
+}
+
+uint32_t ue_engine_set_desired_once(struct ue_engine *engine, const char *dnn)
+{
+    return engine_set_desired(engine, UE_SESS_INTERNET, true, dnn, true);
+}
+
+bool ue_engine_end_wish_once(struct ue_engine *engine)
+{
+    struct ue_context *ctx;
+    bool active;
+
+    if (!engine)
+        return false;
+    ctx = &engine->ctx;
+    if (!ctx->prof[0].desired_active || !ctx->prof[0].wish_lapses)
+        return false;
+    active = ctx->sm.state == UE_SM_ACTIVE;
+    engine_end_lapsing_wish(ctx, "its host's request failed");
+    /* A session in place (up, its user path not there) is released as the
+     * host's Deactivate would release it. */
+    if (active)
+        ue_sm_request_disconnect(&ctx->sm);
+    ctx->changed_flags |= UE_ENGINE_CHANGED_SM;
+    engine_refresh_snapshot(ctx);
+    return true;
 }
 
 int ue_engine_set_admin_data(struct ue_engine *engine, bool enabled)

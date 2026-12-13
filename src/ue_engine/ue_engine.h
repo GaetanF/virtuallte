@@ -127,6 +127,25 @@ uint32_t ue_engine_set_desired(struct ue_engine *engine,
                                enum ue_session_kind kind, bool active,
                                const char *dnn);
 /*
+ * The MBIM host's Activate: as ue_engine_set_desired(engine, UE_SESS_INTERNET,
+ * true, dnn), with a wish that holds for one session. The host recovers its
+ * session itself, so the session's end, whatever ended it, and the failure of
+ * the establishment made under it (a reject, T3580's end, the radio switched
+ * off) end the wish as well: the UE establishes nothing again for it, whatever
+ * [data] auto_reconnect says. A later command of another host
+ * (ue_engine_set_desired) makes the wish that host's.
+ */
+uint32_t ue_engine_set_desired_once(struct ue_engine *engine, const char *dnn);
+/*
+ * The MBIM host's request failed on the host's side (its deadline passed):
+ * the wish it wrote ends, as with ue_engine_set_desired(false) (a session in
+ * place is released, one being answered is released on its Accept, a waiting
+ * request is dropped; T3580 runs to its end), but only if it is still the
+ * one that lapses: a wish another host wrote since is left. What the session
+ * context recorded of its last end or reject is kept. True if it ended.
+ */
+bool ue_engine_end_wish_once(struct ue_engine *engine);
+/*
  * The 5GSM cause of the network's back-off timer that holds the host
  * session's establishment now, judged on its profile; 0 when none does (the
  * UE's own back-off does not count). Reads, changes nothing.

@@ -33,19 +33,28 @@ enum ue_rrc_state {
  * One PDU session the UE keeps a profile of. `desired_active` is written
  * only by a command of the host (ue_engine_set_desired), never by
  * the network, by a back-off or by the recovery: a session released by the
- * network keeps it, one the host deactivated clears it, and only what
+ * network keeps it (unless it lapses, below), one the host deactivated
+ * clears it, and only what
  * desired_active holds is ever established again by the UE. intent_seq counts
  * the host's commands; attempt_seq is the intent_seq an establishment
  * attempt started under, so that the result of an attempt the host has since
  * overruled is told apart and never writes desired_active.
  * (+CGATT=0 writes the attach wish, mm.host_attach_wanted, and no
  * desired_active.)
+ * wish_lapses: the wish was written by a host that recovers its session
+ * itself (the MBIM host's CONNECT): it holds for one session. The session's
+ * end, whatever ended it, and the failure of an establishment made under it
+ * (a reject, T3580, the radio switched off) end the wish too, so nothing is
+ * established again for it, whatever [data] auto_reconnect says. The next
+ * command of any host writes the flag again with the wish (the AT and
+ * control-socket ones clear it): the last writer owns the wish.
  */
 struct ue_session_profile {
     char dnn[64];
     uint8_t sst;
     char pdu_type[16];
     bool desired_active;
+    bool wish_lapses;
     uint32_t intent_seq;
     uint32_t attempt_seq;
     /* The UE's own back-off after a reject the network gave no timer for

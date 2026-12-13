@@ -24,13 +24,14 @@
 
 enum bridge_command_type {
     BRIDGE_RADIO, BRIDGE_REGISTER, BRIDGE_CONNECT, BRIDGE_DISCONNECT,
-    BRIDGE_IMS_RECYCLE, BRIDGE_ATTACH, BRIDGE_ADMIN_DATA
+    BRIDGE_IMS_RECYCLE, BRIDGE_ATTACH, BRIDGE_ADMIN_DATA, BRIDGE_END_ONCE
 };
 
 struct bridge_command {
     enum bridge_command_type type;
     bool on;
     bool end_data_wish;
+    bool once;          /* BRIDGE_CONNECT: the wish holds for one session */
     const char *apn;
     int result;
     bool done;
@@ -221,20 +222,32 @@ static void bridge_execute_commands(struct state_bridge *b)
                 ue_engine_request_register(&b->engine);
             }
             /* 0 is a refusal (a DNN other than the live session's). */
-            cmd->result = ue_engine_set_desired(&b->engine, UE_SESS_INTERNET,
-                                                true, cmd->apn) ? 0 : -EBUSY;
+            cmd->result = (cmd->once
+                ? ue_engine_set_desired_once(&b->engine, cmd->apn)
+                : ue_engine_set_desired(&b->engine, UE_SESS_INTERNET, true,
+                                        cmd->apn)) ? 0 : -EBUSY;
             /* Taken (the wish is written), but a back-off timer of the
              * network holds the request: the host is told why, and the
-             * engine sends nothing until it ends. */
-            if (cmd->result == 0) {
+             * engine sends nothing until it ends. The MBIM host's wish ends
+             * with the refusal (the host asks again), another host's waits
+             * for the timer; the MBIM host's Set for a session in place
+             * (which it takes over) is held by nothing. */
+            if (cmd->result == 0 &&
+                !(cmd->once &&
+                  ue_engine_snapshot(&b->engine)->sm_state == UE_SM_ACTIVE)) {
                 uint8_t cause = ue_engine_host_network_backoff(&b->engine);
 
                 if (cause) {
                     LOG_INF(SBRG, "host data request held by a network "
                             "back-off (5GSM cause #%u)", (unsigned)cause);
                     cmd->result = HOST_CONNECT_NW_BACKOFF(cause);
+                    if (cmd->once)
+                        (void)ue_engine_end_wish_once(&b->engine);
                 }
             }
+            break;
+        case BRIDGE_END_ONCE:
+            cmd->result = ue_engine_end_wish_once(&b->engine) ? 1 : 0;
             break;
         case BRIDGE_IMS_RECYCLE:
             cmd->result = ue_engine_request_ims_pdu_recycle(&b->engine);
@@ -1369,6 +1382,24 @@ int state_bridge_request_connect(const char *apn)
     struct bridge_command cmd = { .type = BRIDGE_CONNECT, .apn = apn };
     LOG_INF(SBRG, "request_connect apn=%s", apn);
     return bridge_submit(g_default_bridge, &cmd);
+}
+
+int state_bridge_request_connect_once(const char *apn)
+{
+    struct bridge_command cmd = { .type = BRIDGE_CONNECT, .apn = apn,
+                                  .once = true };
+    LOG_INF(SBRG, "request_connect apn=%s, for one session", apn);
+    return bridge_submit(g_default_bridge, &cmd);
+}
+
+int state_bridge_end_connect_once(void)
+{
+    struct bridge_command cmd = { .type = BRIDGE_END_ONCE };
+    int rc = bridge_submit(g_default_bridge, &cmd);
+
+    if (rc > 0)
+        LOG_INF(SBRG, "end_connect_once: the failed request's wish ended");
+    return rc;
 }
 
 int state_bridge_request_ims_pdu_recycle(void)
