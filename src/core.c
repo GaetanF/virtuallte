@@ -1481,6 +1481,16 @@ static void core_announce_connect_deactivated(int fd, uint32_t cause)
                 (unsigned)cause);
         return;
     }
+    /* The host was told Activated for the session up now (its next Set's
+     * answer came before this end was drained): the end is an earlier
+     * session's, not the one the host has. */
+    if (g_modem_state.connect_told &&
+        g_modem_state.connect_told_gen == g_modem_state.data_session_gen &&
+        g_modem_state.data_state == MODEM_DATA_ACTIVE) {
+        LOG_DBG(CORE, "CONNECT Deactivated (cause %u) of an earlier session: "
+                "not told", (unsigned)cause);
+        return;
+    }
     g_modem_state.connect_told = false;
     if (mbim_indications_emit_connect_deactivated(
             mbim_enqueue_indication_blob, &fd, g_modem_state.connect_session_id,

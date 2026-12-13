@@ -3715,6 +3715,10 @@ static void test_stale_takeover_ends_with_the_deactivated(void)
     assert_connect_done(141, MBIM_STATUS_SUCCESS, 9,
                         MBIM_ACTIVATION_STATE_ACTIVATED);
     assert(engine_data_wish());
+    /* The poll of the next tick reads the end, then the drain tells it. */
+    g_modem_state.data_state = MODEM_DATA_INACTIVE;
+    g_modem_state.data_up = false;
+    g_modem_state.data_session_gen = 4;
     drain_pending_indications(-1);
     next_connect_info(info);
     assert(get_le32(info + 4) == MBIM_ACTIVATION_STATE_DEACTIVATED);
@@ -3724,6 +3728,78 @@ static void test_stale_takeover_ends_with_the_deactivated(void)
     host_wish(true);
     g_modem_state = saved;
     printf("  an Activated answered on a stale view: the end drained after it ends its wish ok\n");
+}
+
+/*
+ * The end of an earlier session drained only after the host's next Set was
+ * answered Activated for the session up now (deferred, then completed; or at
+ * once on a session another frontend brought up): the host was told the
+ * session it has is up, so the earlier end is not told. The binding, the
+ * wish record and the wish stay with the session the host was told; its own
+ * end is told.
+ */
+static void test_an_earlier_end_drained_after_the_answer_is_not_told(void)
+{
+    for (int how = 0; how < 2; how++) {     /* deferred Set; immediate Set */
+        struct modem_state saved = g_modem_state;
+        struct ue_engine_snapshot base = synth_conn(false, false, 2, 0);
+        struct ue_engine_snapshot ended = synth_conn(false, false, 4, 36);
+        struct mbim_deferred_command d = {0};
+        uint8_t info[MBIM_CONNECT_INFO_LEN];
+
+        stage_no_host_session();
+        stage_engine_radio_on();
+        g_modem_state.connect_session_bound = true;
+        g_modem_state.connect_session_id = 10;
+        state_bridge_test_reset_indications(&base);
+        poll_session_synth(true, true, 3, true);
+        drain_pending_indications(-1);
+        next_connect_info(info);
+        assert(get_le32(info + 4) == MBIM_ACTIVATION_STATE_ACTIVATED);
+
+        /* The end of session 3, not drained yet (a held command). */
+        state_bridge_test_queue_indications(&ended);
+        g_connect_real = true;
+        if (how == 0) {
+            g_modem_state.data_state = MODEM_DATA_INACTIVE;
+            g_modem_state.data_up = false;
+            g_modem_state.data_session_gen = 4;
+            assert(host_connect_set(150, 10, true, false, &d) == 0 && d.pending);
+            test_store_deferred(&d, test_now_ms() + 60000);
+            poll_session_synth(true, true, 5, true);
+            core_complete_deferred_connect();
+            assert_connect_done(150, MBIM_STATUS_SUCCESS, 10,
+                                MBIM_ACTIVATION_STATE_ACTIVATED);
+        } else {
+            /* Another frontend's session 5 is up when the Set comes. */
+            host_wish(true);
+            poll_session_synth(true, true, 5, true);
+            assert(host_connect_set(151, 10, true, false, &d) ==
+                   48 + MBIM_CONNECT_INFO_LEN && !d.pending);
+            assert_connect_done(151, MBIM_STATUS_SUCCESS, 10,
+                                MBIM_ACTIVATION_STATE_ACTIVATED);
+        }
+        g_connect_real = false;
+        assert(g_modem_state.connect_session_bound && engine_data_wish());
+        drain_pending_indications(-1);
+        assert(mbim_resp_queue_empty());            /* session 3's end: not told */
+        assert(g_modem_state.connect_session_bound && engine_data_wish());
+
+        /* Session 5 ends: told. */
+        g_modem_state.data_state = MODEM_DATA_INACTIVE;
+        g_modem_state.data_up = false;
+        g_modem_state.data_session_gen = 6;
+        ended = synth_conn(false, false, 6, 36);
+        state_bridge_test_queue_indications(&ended);
+        drain_pending_indications(-1);
+        next_connect_info(info);
+        assert(get_le32(info + 4) == MBIM_ACTIVATION_STATE_DEACTIVATED);
+        assert(!g_modem_state.connect_session_bound);
+        assert(at_port_ops()->set_radio(NULL, false) == 0);
+        host_wish(true);
+        g_modem_state = saved;
+    }
+    printf("  an earlier end drained after the next Set was answered: not told ok\n");
 }
 
 int main(void)
@@ -3793,6 +3869,7 @@ int main(void)
     test_deactivated_ends_the_mbim_binding();
     test_deactivated_during_a_pending_activate_keeps_its_binding();
     test_stale_takeover_ends_with_the_deactivated();
+    test_an_earlier_end_drained_after_the_answer_is_not_told();
     test_init_failure();
     state_bridge_shutdown_default();
     return 0;
