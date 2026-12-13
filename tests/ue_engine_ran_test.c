@@ -8762,6 +8762,48 @@ static void test_rls_loss_unregistered_renews_once(void)
            "ok\n");
 }
 
+static bool stale_sample_fired;
+/*
+ * Rig self-test: the transport thread sets LOST after the tick read the
+ * link, and wakes the engine late. rig_pump(ran_lost) returns on the state
+ * alone; rig_run_until then must not step virtual time until the engine has
+ * been woken and has read the loss.
+ */
+static void link_stale_while_lost(struct ue_ran_transport_ctx *t,
+                                  enum ue_ran_transport_state *sample)
+{
+    if (!stale_sample_fired &&
+        atomic_load(&t->state) == UE_RAN_TRANSPORT_LOST) {
+        stale_sample_fired = true;
+        *sample = UE_RAN_TRANSPORT_CONNECTED;
+    }
+}
+
+static void test_rig_waits_for_late_transport_wake(void)
+{
+    static struct engine_rig r;
+
+    rig_init(&r, "208010123456789");
+    r.answer_setup = true;
+    r.core_silent = true;
+    assert(ue_engine_set_radio(&r.e, true) == 0);
+    assert(rig_pump(&r, 3000, setup_completed));
+    stale_sample_fired = false;
+    ue_engine_test_set_link_sampled(link_stale_while_lost);
+    r.ev_delay_ms = 300;
+    r.answer_hb = false;
+    assert(rig_pump(&r, 8000, ran_lost));
+    assert(stale_sample_fired);
+    assert(!rlf_handled(&r));       /* the engine has not read it yet */
+    (void)rig_run_until(&r, 300, 100, NULL);
+    ue_engine_test_set_link_sampled(NULL);
+    assert(rlf_handled(&r));
+    r.ev_delay_ms = 0;
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  the rig waits for a late transport wake-up ok\n");
+}
+
 /* The IMS session, like the host's, stays 5GSM ACTIVE with its user plane
  * suspended; its generation does not move, so the IMS worker (which acts on
  * 5GMM leaving REGISTERED) drops nothing. */
@@ -25655,6 +25697,7 @@ static void run_early_tests(void)
     test_secctx_new_smc();
     test_secctx_radio_off_on();
     test_secctx_rls_loss();
+    test_rig_waits_for_late_transport_wake();
     test_rls_loss_keeps_registration();
     test_rls_loss_in_idle_no_ll_flag();
     test_rls_loss_renews_once();

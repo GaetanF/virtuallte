@@ -424,6 +424,12 @@ int ul_data_pdus, last_ul_data_psi;
      * thread that sends it that many real milliseconds later (a transport
      * that delivers late). rig_join_delayed_dl() joins it. */
     unsigned dl_delay_ms;
+    /* Test-only: when non-zero, the transport's wake-up reaches the engine
+     * that many real milliseconds after the thread set its state (a thread
+     * the scheduler held between the two). */
+    unsigned ev_delay_ms;
+    /* The transport state (plus one) rig_wait_link_wake gave up on. */
+    int link_wait_gave_up;
     pthread_t dl_delay_th;
     bool dl_delay_live;
     struct sockaddr_in dl_delay_to;
@@ -451,6 +457,8 @@ static inline void rig_on_transport_event(void *ctx)
 {
     struct engine_rig *r = ctx;
 
+    if (r->ev_delay_ms)
+        (void)poll(NULL, 0, (int)r->ev_delay_ms);
     pthread_mutex_lock(&r->ev_lock);
     r->events++;
     atomic_store(&r->woken, true);
@@ -979,6 +987,39 @@ static inline void rig_wait_dl_wake(struct engine_rig *r,
     r->dl_waited = r->dl_sent;
 }
 
+/* The transport's state is not the one the engine's last tick read: the
+ * state changed after that read, and the transport's wake-up for it (raised
+ * by its thread after it set the state) is still to come. */
+static inline bool rig_link_unsampled(struct engine_rig *r)
+{
+    return r->e.ctx.radio_on &&
+           atomic_load(&r->e.ctx.ran.state) != r->e.ctx.tick_link;
+}
+
+/* A wait on the transport state (rig_pump with ran_lost, ran_connected)
+ * returns as the thread sets it, before the thread has woken the engine:
+ * virtual time must not pass until the engine has been, at most
+ * RIG_DL_WAKE_MS of real time, so the change is handled at the virtual time
+ * it happened. Not waited for twice for one unanswered state. */
+static inline void rig_wait_link_wake(struct engine_rig *r)
+{
+    uint64_t until = mono_now_ms() + RIG_DL_WAKE_MS;
+    int rc = 0;
+    int st = (int)atomic_load(&r->e.ctx.ran.state);
+
+    if (!rig_link_unsampled(r) || r->link_wait_gave_up == st + 1)
+        return;
+    pthread_mutex_lock(&r->ev_lock);
+    while (!atomic_load(&r->woken) && rc != ETIMEDOUT)
+        rc = mono_cond_wait_until(&r->ev_cond, &r->ev_lock, until);
+    pthread_mutex_unlock(&r->ev_lock);
+    if (!atomic_load(&r->woken)) {
+        fprintf(stderr, "engine rig: no engine wake-up within %d ms of a "
+                "transport state change\n", RIG_DL_WAKE_MS);
+        r->link_wait_gave_up = st + 1;
+    }
+}
+
 static inline bool rig_run_until(struct engine_rig *r, uint64_t virtual_ms,
                                  uint64_t step_ms,
                                  bool (*done)(struct engine_rig *))
@@ -998,6 +1039,7 @@ static inline bool rig_run_until(struct engine_rig *r, uint64_t virtual_ms,
          * wait has covered yet: virtual time stays put until it is. */
         if (r->dl_sent != r->dl_waited)
             rig_wait_dl_wake(r, r->dl_events_base);
+        rig_wait_link_wake(r);
         r->clock_skew_ms += step_ms;
         elapsed += step_ms;
         while (rig_serve(r, 0))
