@@ -3036,6 +3036,28 @@ static void run_cause9_on_update(bool release)
 }
 
 /*
+ * A downlink the rig sent before rig_run_until is waited for like one sent
+ * during it: the release below reaches the transport 200 ms late (a
+ * delivering thread, real time), and the 8000 ms of virtual time must not
+ * run out before the engine has handled it.
+ */
+static void test_run_until_waits_for_a_downlink_sent_before(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+
+    rig_init(&r, "208010123456789");
+    assert(rig_register(&r, &s));
+    assert(r.e.ctx.rrc_state == UE_RRC_CONNECTED);
+    r.dl_delay_ms = 200;
+    rig_send_rrc_release(&r);
+    (void)rig_run_until(&r, 8000, 100, NULL);
+    rig_join_delayed_dl(&r);
+    assert(r.e.ctx.rrc_state == UE_RRC_IDLE);
+    rig_deinit(&r);
+}
+
+/*
  * A protected Registration Reject #11 to a mobility update (TS 24.501
  * §5.5.1.3.5; 24501.txt:8888: "store the PLMN identity in the forbidden
  * PLMN list as specified in clause 5.3.13A"). The serving PLMN, 208/01,
@@ -24033,6 +24055,7 @@ static void run_early_tests(void)
     test_reject9_on_update_ends_ims_session();
     test_reject22_on_update_keeps_sessions();
     test_cause9_on_update_reregisters_with_suci();
+    test_run_until_waits_for_a_downlink_sent_before();
     test_cause11_forbids_serving_plmn_no_attempt();
     test_forbidden_tas_clear_deadline_and_radio_off();
     test_forbidden_plmn_radio_on_again_n1_up();

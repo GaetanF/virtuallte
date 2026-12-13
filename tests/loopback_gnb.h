@@ -43,8 +43,9 @@
  *   - rig_run_until() closes that gap for the downlinks the rig itself
  *     sends (dl_sent): before it advances virtual time again, it waits, in
  *     bounded real time, for the transport to wake the engine, and asserts
- *     the wake-up came. A downlink is then handled at the virtual time it
- *     was sent, not seconds of virtual time later.
+ *     the wake-up came, a downlink sent just before the call included. A
+ *     downlink is then handled at the virtual time it was sent, not
+ *     seconds of virtual time later.
  */
 
 #include "../src/common/mono_wait.h"
@@ -409,12 +410,24 @@ int ul_data_pdus, last_ul_data_psi;
     /* Downlink RRC PDUs the gNB sent (rig_send_rrc, rig_send_dl_nas,
      * rig_send_rrc_release), and rig_now() when the last one left. */
     uint64_t dl_sent, last_dl_ms;
+    /* Of dl_sent, the downlinks rig_wait_dl_wake has waited for (it sets
+     * it to dl_sent), and the transport's wake-up count read just before
+     * the latest one left: the wake-up it raises is a later count. */
+    uint64_t dl_waited, dl_events_base;
     /* Of those, the DL NAS messages (rig_send_dl_nas). */
     int dl_nas_sent;
     /* The last downlink RRC PDU and its channel. */
     uint8_t last_dl_pdu[512];
     size_t last_dl_pdu_len;
     uint32_t last_dl_channel;
+    /* Test-only: when non-zero, rig_send_rrc_release hands the frame to a
+     * thread that sends it that many real milliseconds later (a transport
+     * that delivers late). rig_join_delayed_dl() joins it. */
+    unsigned dl_delay_ms;
+    pthread_t dl_delay_th;
+    bool dl_delay_live;
+    struct sockaddr_in dl_delay_to;
+    uint64_t dl_delay_sti;
     /* Engine ticks the rig made, all paths. */
     uint64_t rig_ticks;
     /* rig_run_until wake-ups because the engine's next deadline was
@@ -551,8 +564,11 @@ static inline void rig_init(struct engine_rig *r, const char *imsi)
     (void)rc;
 }
 
+static inline void rig_join_delayed_dl(struct engine_rig *r);
+
 static inline void rig_deinit(struct engine_rig *r)
 {
+    rig_join_delayed_dl(r);
     ue_engine_stop(&r->e);
     ue_engine_deinit(&r->e);          /* joins the transport's thread */
     pthread_cond_destroy(&r->ev_cond);
@@ -562,6 +578,16 @@ static inline void rig_deinit(struct engine_rig *r)
     loopback_gnb_close(&r->gnb);
 }
 
+/* Called before a downlink is sent: the transport's wake-up count now is
+ * the base the wake-up for it is awaited from (rig_wait_dl_wake). The latest
+ * send's base serves: downlinks reach the transport in the order sent. */
+static inline void rig_dl_about_to_send(struct engine_rig *r)
+{
+    pthread_mutex_lock(&r->ev_lock);
+    r->dl_events_base = r->events;
+    pthread_mutex_unlock(&r->ev_lock);
+}
+
 /* Downlink RRC from the rig's cell to the UE (which must be known). */
 static inline void rig_send_rrc(struct engine_rig *r, uint32_t ch,
                                 const uint8_t *pdu, size_t len)
@@ -569,6 +595,7 @@ static inline void rig_send_rrc(struct engine_rig *r, uint32_t ch,
     int rc;
 
     assert(r->ue_known);
+    rig_dl_about_to_send(r);
     rc = loopback_gnb_send_rrc(&r->gnb, &r->ue, r->sti, ch, pdu, len);
     assert(rc == 0);
     r->dl_sent++;
@@ -605,16 +632,45 @@ static inline void rig_send_dl_nas(struct engine_rig *r, const uint8_t *nas,
                                    size_t len)
 {
     assert(r->ue_known);
+    rig_dl_about_to_send(r);
     loopback_gnb_send_dl_nas(&r->gnb, &r->ue, r->sti, nas, len);
     r->dl_sent++;
     r->dl_nas_sent++;
     r->last_dl_ms = rig_now(r);
 }
 
+static void *rig_delayed_release(void *arg)
+{
+    struct engine_rig *r = arg;
+
+    (void)poll(NULL, 0, (int)r->dl_delay_ms);
+    loopback_gnb_send_rrc_release(&r->gnb, &r->dl_delay_to, r->dl_delay_sti);
+    return NULL;
+}
+
+static inline void rig_join_delayed_dl(struct engine_rig *r)
+{
+    if (r->dl_delay_live)
+        (void)pthread_join(r->dl_delay_th, NULL);
+    r->dl_delay_live = false;
+}
+
 static inline void rig_send_rrc_release(struct engine_rig *r)
 {
     assert(r->ue_known);
-    loopback_gnb_send_rrc_release(&r->gnb, &r->ue, r->sti);
+    rig_dl_about_to_send(r);
+    if (r->dl_delay_ms) {
+        int prc;
+
+        r->dl_delay_to = r->ue;
+        r->dl_delay_sti = r->sti;
+        prc = pthread_create(&r->dl_delay_th, NULL, rig_delayed_release, r);
+        assert(prc == 0);
+        (void)prc;
+        r->dl_delay_live = true;
+    } else {
+        loopback_gnb_send_rrc_release(&r->gnb, &r->ue, r->sti);
+    }
     r->dl_sent++;
     r->last_dl_ms = rig_now(r);
     r->fb_ctx_sti = 0;            /* the context goes with the release */
@@ -887,11 +943,14 @@ static inline bool rig_settle(struct engine_rig *r)
  * fires here. The iteration count is fixed by virtual_ms / step_ms, not by
  * the real time it takes. Returns done(r) at the end (true without done).
  *
- * When the gNB sent a downlink while serving, virtual time stays put until
- * the transport has woken the engine for it (a wake-up counted after the
- * serving began), at most RIG_DL_WAKE_MS of real time: the wake-up must
- * come, so a downlink is handled at the virtual time it was sent. Only the
- * rig's own downlinks are waited for: an ack to a heartbeat is not.
+ * When the rig sent a downlink that no wait has covered yet (dl_sent above
+ * dl_waited), whether before the call (rig_send_rrc_release, rig_send_dl_nas)
+ * or while serving, virtual time stays put until the transport has woken the
+ * engine for it (a wake-up counted after that downlink was sent), at most
+ * RIG_DL_WAKE_MS of real time: the wake-up must come, so a downlink is
+ * handled at the virtual time it was sent. Only the rig's own downlinks are
+ * waited for: an ack to a heartbeat is not. The wake-up is any one counted
+ * after the send, not necessarily the one of that downlink.
  * The uplink is not waited for either: what the UE sends on a tick is
  * served at the next step only if the loopback has delivered it by then
  * (on macOS it may not have), so the gNB may see it a step or more of
@@ -917,6 +976,7 @@ static inline void rig_wait_dl_wake(struct engine_rig *r,
         fprintf(stderr, "engine rig: no engine wake-up within %d ms of a "
                 "downlink\n", RIG_DL_WAKE_MS);
     assert(woke);
+    r->dl_waited = r->dl_sent;
 }
 
 static inline bool rig_run_until(struct engine_rig *r, uint64_t virtual_ms,
@@ -929,21 +989,21 @@ static inline bool rig_run_until(struct engine_rig *r, uint64_t virtual_ms,
     assert(step_ms > 0);
     for (;;) {
         bool due, woken;
-        uint64_t dl_before = r->dl_sent, events_before;
 
         if (done && done(r))
             return true;
         if (elapsed >= virtual_ms)
             return done ? done(r) : true;
+        /* A downlink sent before this call, or by the last turn, that no
+         * wait has covered yet: virtual time stays put until it is. */
+        if (r->dl_sent != r->dl_waited)
+            rig_wait_dl_wake(r, r->dl_events_base);
         r->clock_skew_ms += step_ms;
         elapsed += step_ms;
-        pthread_mutex_lock(&r->ev_lock);
-        events_before = r->events;
-        pthread_mutex_unlock(&r->ev_lock);
         while (rig_serve(r, 0))
             ;
-        if (r->dl_sent != dl_before)
-            rig_wait_dl_wake(r, events_before);
+        if (r->dl_sent != r->dl_waited)
+            rig_wait_dl_wake(r, r->dl_events_base);
         due = ue_engine_next_deadline(&r->e) <= rig_now(r);
         woken = atomic_exchange(&r->woken, false);
         if (!due && !woken && !progressing)
