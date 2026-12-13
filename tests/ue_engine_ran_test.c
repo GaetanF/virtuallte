@@ -6672,6 +6672,53 @@ static void test_auth_ngksi_in_use_sends_71(void)
     printf("  an ngKSI the UE holds (current, non-current): #71, T3520 ok\n");
 }
 
+/*
+ * ngKSI 7 is "no key is available (UE to network)" and "reserved (network
+ * to UE)" (24501.txt:29948-29951, 9.11.3.32): it names no context, so it is
+ * never "already in use" (5148). The spec gives the UE nothing to do with a
+ * reserved value in an Authentication Request, and the code does not treat it
+ * as an error: the challenge is processed as any other and no #71 is sent
+ * while the UE holds a context (current, here).
+ */
+static void test_auth_ngksi_7_is_not_in_use(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    struct ue_nas_keys k;
+    uint8_t n[64], plain[64];
+    int l, before, pl;
+
+    /* A held context (registered) and a challenge with ngKSI 7. */
+    rig_init(&r, "208010123456789");
+    assert(rig_register(&r, &s));
+    assert(r.e.ctx.nas_sec.active && r.e.ctx.nas_sec.ngksi < 7);
+    l = ast_request(&r, 5, 7, &k, n);
+    before = r.ul_nas;
+    rig_send_protected_dl(&r, &s, 0, n, (size_t)l);
+    assert(rig_wait_ul(&r, before, 3000));
+    pl = rig_unprotect_ul(&r, &s, plain, sizeof(plain));
+    assert(!(pl > 3 && plain[2] == 0x59 && plain[3] == 0x47));
+    assert(!(r.last_ul_nas[2] == 0x59 && r.last_ul_nas[3] == 0x47));
+    assert(!t3520_is_running(&r));
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+
+    /* The challenge accepted under ngKSI 7 leaves a non-current context
+     * that carries 7 (the code takes the ngKSI as it came); a second one
+     * under 7 must not meet it as "in use": 7 names no context. */
+    ast_start(&r);
+    l = ast_request(&r, 1, 7, &k, n);
+    assert(ast_send(&r, n, l) == 0x57);
+    assert(r.e.ctx.nas_sec_non_current_valid &&
+           r.e.ctx.nas_sec_non_current.ngksi == 7);
+    l = ast_request(&r, 2, 7, &k, n);
+    assert(ast_send(&r, n, l) == 0x57);
+    assert(!t3520_is_running(&r));
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  an Authentication Request with ngKSI 7 is not answered #71 ok\n");
+}
+
 /* #71 counts in the three consecutive failures (24501.txt:5201). */
 static void test_auth_71_counts_toward_three_failures(void)
 {
@@ -6847,6 +6894,7 @@ static void run_aka_stored_tests(void)
     AKA_RUN(test_item_g_with_t3521_held_aborts_the_deregistration);
     AKA_RUN(test_auth_ngksi_in_use_sends_71);
     AKA_RUN(test_auth_71_counts_toward_three_failures);
+    AKA_RUN(test_auth_ngksi_7_is_not_in_use);
     AKA_RUN(test_auth_retransmission_same_ngksi_not_71);
     AKA_RUN(test_auth_request_stops_t3520_whatever_follows);
     AKA_RUN(test_cell_barring_cleared_on_radio_off);
