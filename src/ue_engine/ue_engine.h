@@ -79,6 +79,16 @@ int ue_engine_request_attach(struct ue_engine *e);
  */
 void ue_engine_test_delete_security_context(struct ue_engine *engine);
 /*
+ * Test builds only: whether the stored authentication challenge (TS 24.501
+ * 5.4.1.3.3) answers an Authentication Request carrying rand, autn and
+ * ngksi (has_ngksi false: none) at now_ms: the shortcut's own test, with
+ * the T3516 age included. An expired challenge is deleted by the call.
+ */
+bool ue_engine_test_auth_stored_answers(struct ue_engine *engine,
+                                        const uint8_t *rand,
+                                        const uint8_t *autn, bool has_ngksi,
+                                        uint8_t ngksi, uint64_t now_ms);
+/*
  * Test builds only: the RRCSetupRequest random value is drawn from fn
  * instead of the system entropy source (fn returns 0, or -1 for no
  * entropy); NULL restores it.

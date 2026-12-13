@@ -5581,6 +5581,12 @@ static void test_nas_shortcut_not_on_rand_alone(void)
     printf("  stored RES* answers the identical request only ok\n");
 }
 
+/* Where T3516 started for the stored challenge (one clock after the fix). */
+static uint64_t ast_t3516_start(const struct engine_rig *r)
+{
+    return r->e.ctx.auth_stored.started_ms;
+}
+
 /* A stored challenge: run 0 answered. */
 static void ast_stored_challenge(struct engine_rig *r, struct ue_nas_keys *k,
                                  uint8_t *nas)
@@ -5589,6 +5595,13 @@ static void ast_stored_challenge(struct engine_rig *r, struct ue_nas_keys *k,
 
     assert(ast_send(r, nas, l) == 0x57);
     ast_assert_stored(r, nas, k);
+}
+
+/* The stored challenge again, after it was deleted: run 0 answered. */
+static void ast_stored_challenge_again(struct engine_rig *r,
+                                       struct ue_nas_keys *k, uint8_t *nas)
+{
+    ast_stored_challenge(r, k, nas);
 }
 
 /* §5.4.1.3.3 a) 1: upon receipt of a SECURITY MODE COMMAND. */
@@ -5645,9 +5658,43 @@ static void test_auth_stored_deleted_on_plain_rejects(void)
            "stored RAND and RES* ok\n");
 }
 
-/* §5.4.1.3.3 a) 2, 3, 4, 6: SERVICE ACCEPT, REGISTRATION ACCEPT,
- * REGISTRATION REJECT (#22, the UE stays registered) and SERVICE REJECT,
- * each protected, on a registered UE that holds a stored challenge. */
+static void sr_start(struct engine_rig *r, enum ue_sr_type t, bool paging,
+                     bool ims, uint16_t psis);
+
+/* A challenge answered earlier on this connection, as the UE keeps it,
+ * set by hand: a fresh challenge on a registered UE overwrites the
+ * current NAS keys before the Security Mode Command (NR-F6, owed to
+ * NR1b-2), so the rig's next protected message would fail its integrity
+ * check. The real-flow variant of these tests is NR1b-2's. */
+static void ast_hold_challenge(struct engine_rig *r)
+{
+    memset(&r->e.ctx.auth_stored, 0, sizeof(r->e.ctx.auth_stored));
+    r->e.ctx.auth_stored.valid = true;
+    r->e.ctx.auth_stored.rand[0] = 0x5a;
+    r->e.ctx.auth_stored.started_ms = ue_timers_now_ms();
+}
+
+/* The UE after its Security Mode Complete, a registration waiting for its
+ * answer. */
+static void ast_secured_registering(struct engine_rig *r, struct rig_sec *s)
+{
+    ast_start(r);
+    assert(rig_establish_security(r, s, UE_NIA2, UE_NEA2));
+    r->e.ctx.prof[0].desired_active = false;
+    assert(r->e.ctx.mm.procedure == UE_MM_PROC_REGISTRATION);
+}
+
+static const uint8_t ast_accept[] = {
+    0x7e, 0x00, 0x42, 0x01, 0x01, 0x77, 0x00, 0x0b, 0xf2,
+    0x02, 0xf8, 0x10, 0x01, 0x00, 0x40, 0x00, 0x00, 0x00, 0x01
+};
+
+/*
+ * §5.4.1.3.3 a) 2, 3, 4, 6 (24501.txt:5079-5084): the stored challenge is
+ * deleted by a SERVICE ACCEPT, REGISTRATION ACCEPT, REGISTRATION REJECT and
+ * SERVICE REJECT the UE accepts, each protected, each answering a request
+ * that is out.
+ */
 static void test_auth_stored_deleted_on_protected_dl(void)
 {
     static struct engine_rig r;
@@ -5655,38 +5702,248 @@ static void test_auth_stored_deleted_on_protected_dl(void)
     uint8_t dl[64];
     int i, dlen;
 
-    ast_start(&r);
-    assert(rig_register(&r, &s));
     for (i = 0; i < 4; i++) {
-        /* A challenge answered earlier on this connection, as the UE keeps
-         * it. (A fresh challenge cannot be used: the UE's AKA overwrites its
-         * current NAS keys before the Security Mode Command, so the next
-         * protected message of the rig fails its integrity check: NR-F6,
-         * NR1b-2.) */
-        memset(&r.e.ctx.auth_stored, 0, sizeof(r.e.ctx.auth_stored));
-        r.e.ctx.auth_stored.valid = true;
-        r.e.ctx.auth_stored.rand[0] = (uint8_t)(i + 1);
-        r.e.ctx.auth_stored.started_ms = ue_timers_now_ms();
-        if (i == 0)
-            dlen = nb_service_accept(dl, sizeof(dl), false, 0);
-        else if (i == 1) {
-            struct nb_accept a;
-
-            memset(&a, 0, sizeof(a));
-            dlen = nb_registration_accept(dl, sizeof(dl), &a);
-        } else if (i == 2)
-            dlen = nb_registration_reject(dl, sizeof(dl), 22, -1, -1);
-        else
-            dlen = nb_service_reject(dl, sizeof(dl), 9, -1);
+        if (i == 0 || i == 1) {
+            ast_secured_registering(&r, &s);
+            ast_hold_challenge(&r);
+            if (i == 0) {
+                memcpy(dl, ast_accept, sizeof(ast_accept));
+                dlen = (int)sizeof(ast_accept);
+            } else
+                dlen = nb_registration_reject(dl, sizeof(dl), 22, -1, -1);
+        } else {
+            ast_start(&r);
+            assert(rig_register(&r, &s));
+            rig_send_rrc_release(&r);
+            (void)rig_pump(&r, 300, NULL);
+            sr_start(&r, UE_SR_SIGNALLING, false, false, 0);
+            ast_hold_challenge(&r);
+            if (i == 2)
+                dlen = nb_service_accept(dl, sizeof(dl), false, 0);
+            else
+                dlen = nb_service_reject(dl, sizeof(dl), 9, -1);
+        }
         assert(dlen > 0);
         rig_send_protected_dl(&r, &s, NAS_RIG_SHT_INT_CIPH, dl, (size_t)dlen);
         (void)rig_pump(&r, 300, NULL);
         assert(!r.e.ctx.auth_stored.valid);
+        (void)ue_engine_set_radio(&r.e, false);
+        rig_deinit(&r);
+    }
+    printf("  Registration Accept, Registration Reject, Service Accept, "
+           "Service Reject the UE accepts delete the stored RAND and "
+           "RES* ok\n");
+}
+
+/*
+ * The same messages when the UE does not accept them keep the stored
+ * challenge: a Registration Accept answering no request (5GMM STATUS #98),
+ * a Service Accept and a Service Reject with no service request out. A
+ * deletion on "receipt" (24501.txt:5078) is for a message the UE processes.
+ */
+static void test_auth_stored_kept_on_unexpected_dl(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint8_t dl[64];
+    int i, dlen, before;
+
+    ast_start(&r);
+    assert(rig_register(&r, &s));
+    for (i = 0; i < 3; i++) {
+        if (i == 0) {
+            memcpy(dl, ast_accept, sizeof(ast_accept));
+            dlen = (int)sizeof(ast_accept);
+        } else if (i == 1)
+            dlen = nb_service_accept(dl, sizeof(dl), false, 0);
+        else
+            dlen = nb_service_reject(dl, sizeof(dl), 9, -1);
+        assert(dlen > 0);
+        ast_hold_challenge(&r);
+        before = r.ul_nas;
+        rig_send_protected_dl(&r, &s, NAS_RIG_SHT_INT_CIPH, dl, (size_t)dlen);
+        assert(rig_wait_ul(&r, before, 3000));    /* 5GMM STATUS #98 */
+        assert(r.e.ctx.auth_stored.valid);
     }
     (void)ue_engine_set_radio(&r.e, false);
     rig_deinit(&r);
-    printf("  Service Accept, Registration Accept, Registration Reject, "
-           "Service Reject delete the stored RAND and RES* ok\n");
+    printf("  messages the UE does not accept keep the stored RAND and "
+           "RES* ok\n");
+}
+
+/*
+ * A Security Mode Command the UE refuses keeps the stored challenge: the
+ * response to it may be lost, and the AMF's T3560 retransmission of the
+ * same challenge must be answered with the stored RES*, not sent to the
+ * USIM, where its SQN is no longer fresh (a synch failure, the very case
+ * 24501.txt:5076 stores the RAND for). Four refusals: a MAC that fails,
+ * algorithms the UE does not take, an ngKSI no context has, replayed
+ * capabilities that were altered (§5.4.2.3, 24501.txt:5284).
+ */
+static void test_nas_stored_rand_kept_on_refused_smc(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    struct ue_nas_keys k;
+    uint8_t n0[64], smc[8], ok_keys_int[16];
+    int i, before;
+
+    ast_start(&r);
+    memset(&s, 0, sizeof(s));
+    ast_stored_challenge(&r, &k, n0);
+    s.keys = k;
+    assert(nas_rig_select_algs(&s.keys, UE_NIA2, UE_NEA0) == 0);
+    s.nia = UE_NIA2;
+    s.nea = UE_NEA0;
+    memcpy(ok_keys_int, s.keys.knas_int, 16);
+
+    for (i = 0; i < 4; i++) {
+        static const uint8_t base[8] = { 0x7e, 0x00, 0x5d, 0x02, 0x00,
+                                         0x02, 0xa0, 0xa0 };
+
+        memcpy(smc, base, sizeof(smc));
+        memcpy(s.keys.knas_int, ok_keys_int, 16);
+        if (i == 0)
+            s.keys.knas_int[0] ^= 0x01;     /* the MAC fails */
+        else if (i == 1)
+            smc[3] = 0x03;                  /* NIA3: not advertised */
+        else if (i == 2)
+            smc[4] = 0x05;                  /* ngKSI 5: no such context */
+        else
+            smc[7] = 0xb0;                  /* altered capabilities */
+        before = r.ul_nas;
+        rig_send_protected_at(&r, &s, NAS_RIG_SHT_INT_NEW_CTX, 0, smc,
+                              sizeof(smc));
+        assert(rig_wait_ul(&r, before, 3000));
+        assert(r.last_ul_nas[2] == 0x5f);          /* Security Mode Reject */
+        assert(r.e.ctx.auth_stored.valid);
+        ast_assert_stored(&r, n0, &k);
+        /* The retransmitted challenge is the stored answer, as is. */
+        r.e.ctx.nas_sec_non_current_valid = false;
+        assert(ast_send(&r, n0, 42) == 0x57);
+        assert(!memcmp(r.last_ul_nas + 5, k.res_star, 16));
+        assert(!r.e.ctx.nas_sec_non_current_valid);
+    }
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  a Security Mode Command the UE refuses keeps the stored RAND "
+           "and RES* ok\n");
+}
+
+/*
+ * 24501.txt:5076, 5085, T3516: "start, or reset and restart" only when the
+ * RAND goes to the USIM. The stored answer serves up to 29999 ms from that
+ * start and is gone at 30000 ms (table 10.2.1); a stored answer given again
+ * does not move the start.
+ */
+static void test_auth_stored_t3516_window(void)
+{
+    static struct engine_rig r;
+    struct ue_nas_keys k;
+    uint8_t n0[64];
+    uint64_t start;
+
+    ast_start(&r);
+    ast_stored_challenge(&r, &k, n0);
+    start = ast_t3516_start(&r);
+
+    assert(ue_engine_test_auth_stored_answers(&r.e, n0 + AST_RAND_AT,
+                                              n0 + AST_AUTN_AT, true, 0,
+                                              start + 29999));
+    assert(r.e.ctx.auth_stored.valid);
+    assert(!ue_engine_test_auth_stored_answers(&r.e, n0 + AST_RAND_AT,
+                                               n0 + AST_AUTN_AT, true, 0,
+                                               start + 30000));
+    assert(!r.e.ctx.auth_stored.valid);
+
+    /* The stored answer given again leaves the start where it was. */
+    ast_stored_challenge_again(&r, &k, n0);
+    start = ast_t3516_start(&r);
+    r.e.ctx.nas_sec_non_current_valid = false;
+    assert(ast_send(&r, n0, 42) == 0x57);
+    assert(!r.e.ctx.nas_sec_non_current_valid);     /* the shortcut */
+    assert(ast_t3516_start(&r) == start);
+    assert(r.e.ctx.auth_challenge_ms == start);     /* one clock */
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  T3516: 29999 ms answers, 30000 ms does not, the shortcut "
+           "does not restart it ok\n");
+}
+
+/*
+ * The accept of a challenge that stops half way (no serving PLMN for the
+ * serving network name) replaces the older stored one: it must not stay
+ * answerable. The key-derivation failure after it takes the same path.
+ */
+static void test_auth_stored_deleted_when_accept_breaks(void)
+{
+    static struct engine_rig r;
+    struct ue_nas_keys k0, k1;
+    uint8_t n0[64], n1[64];
+    struct ue_plmn saved;
+    int l1;
+
+    ast_start(&r);
+    ast_stored_challenge(&r, &k0, n0);
+    l1 = ast_request(&r, 1, 1, &k1, n1);
+    saved = r.e.ctx.serving_plmn;
+    memset(&r.e.ctx.serving_plmn, 0, sizeof(r.e.ctx.serving_plmn));
+    rig_send_dl_nas(&r, n1, (size_t)l1);
+    (void)rig_pump(&r, 300, NULL);                 /* no answer leaves */
+    assert(!r.e.ctx.auth_stored.valid);
+    r.e.ctx.serving_plmn = saved;
+    r.e.ctx.nas_sec_non_current_valid = false;
+    assert(ast_send(&r, n0, 42) == 0x57);          /* run 0 is a new challenge */
+    assert(r.e.ctx.nas_sec_non_current_valid);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  a challenge whose accept stops half way leaves no stored "
+           "answer ok\n");
+}
+
+/*
+ * The ABBA the UE cannot take (an IE longer than the 16 octets it keeps) is
+ * the default 0x0000 (TS 33.501 §6.1.3.2, Annex A.7: ABBA 0x0000 when no
+ * feature is used): its K_AMF is the one the network derives with 0x0000, so
+ * a Security Mode Command protected with it is accepted. (The same with the
+ * IE as the rig builds it first, as a control.)
+ */
+static void test_auth_default_abba(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint8_t n0[64], nb[64], smc[] = { 0x7e, 0x00, 0x5d, 0x02, 0x00, 0x02,
+                                      0xa0, 0xa0 };
+    int i, l, before;
+
+    for (i = 0; i < 2; i++) {
+        ast_start(&r);
+        memset(&s, 0, sizeof(s));
+        l = ast_request(&r, 0, 0, &s.keys, n0);
+        memcpy(nb, n0, (size_t)l);
+        if (i == 1) {
+            /* 7e 00 56 0k | 02 00 00 | 21 ...: an ABBA of 17 octets. */
+            nb[4] = 17;
+            memset(nb + 5, 0xaa, 17);
+            memcpy(nb + 22, n0 + 7, (size_t)(l - 7));
+            l += 15;
+        }
+        assert(ast_send(&r, nb, l) == 0x57);
+        assert(nas_rig_select_algs(&s.keys, UE_NIA2, UE_NEA0) == 0);
+        s.nia = UE_NIA2;
+        s.nea = UE_NEA0;
+        before = r.ul_nas;
+        rig_send_protected_dl(&r, &s, NAS_RIG_SHT_INT_NEW_CTX, smc,
+                              sizeof(smc));
+        assert(rig_wait_ul(&r, before, 3000));
+        /* Security Mode Complete (SHT 4), not a plain Reject (SHT 0). */
+        assert(r.last_ul_nas[1] == NAS_RIG_SHT_INT_CIPH_NEW_CTX);
+        (void)ue_engine_set_radio(&r.e, false);
+        rig_deinit(&r);
+    }
+    printf("  an ABBA too long for the UE: the default 0x0000 gives the network's keys ok\n");
 }
 
 /* §5.4.1.3.3 d) (24501.txt:5087): a registered UE enters 5GMM-IDLE, its
@@ -5761,6 +6018,11 @@ static void run_aka_stored_tests(void)
     AKA_RUN(test_nas_stored_rand_deleted_on_smc);
     AKA_RUN(test_auth_stored_deleted_on_plain_rejects);
     AKA_RUN(test_auth_stored_deleted_on_protected_dl);
+    AKA_RUN(test_auth_stored_kept_on_unexpected_dl);
+    AKA_RUN(test_nas_stored_rand_kept_on_refused_smc);
+    AKA_RUN(test_auth_stored_t3516_window);
+    AKA_RUN(test_auth_stored_deleted_when_accept_breaks);
+    AKA_RUN(test_auth_default_abba);
     AKA_RUN(test_auth_stored_deleted_on_idle);
     AKA_RUN(test_auth_stored_deleted_on_t3516);
     AKA_RUN(test_auth_stored_deleted_on_deregistered);

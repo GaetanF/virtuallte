@@ -7183,6 +7183,23 @@ void ue_engine_test_delete_security_context(struct ue_engine *engine)
         engine_delete_security_context(&engine->ctx);
 }
 
+bool ue_engine_test_auth_stored_answers(struct ue_engine *engine,
+                                        const uint8_t *rand,
+                                        const uint8_t *autn, bool has_ngksi,
+                                        uint8_t ngksi, uint64_t now_ms)
+{
+    struct ue_nas_event ev;
+
+    memset(&ev, 0, sizeof(ev));
+    ev.has_auth_rand = true;
+    memcpy(ev.auth_rand, rand, 16);
+    ev.has_auth_autn = true;
+    memcpy(ev.auth_autn, autn, 16);
+    ev.has_ngksi = has_ngksi;
+    ev.ngksi = ngksi;
+    return engine && engine_auth_stored_match(&engine->ctx, &ev, now_ms);
+}
+
 bool ue_engine_test_request_service(struct ue_engine *engine, uint64_t now_ms,
                                     enum ue_sr_type t, bool paging, bool ims,
                                     uint16_t ul_data_psis)
