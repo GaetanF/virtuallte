@@ -5645,8 +5645,9 @@ static void test_auth_stored_deleted_on_plain_rejects(void)
            "stored RAND and RES* ok\n");
 }
 
-/* §5.4.1.3.3 a) 2, 4, 6: SERVICE REJECT, REGISTRATION ACCEPT, SERVICE
- * ACCEPT, each protected on a registered UE that is challenged again. */
+/* §5.4.1.3.3 a) 2, 3, 4, 6: SERVICE ACCEPT, REGISTRATION ACCEPT,
+ * REGISTRATION REJECT (#22, the UE stays registered) and SERVICE REJECT,
+ * each protected, on a registered UE that holds a stored challenge. */
 static void test_auth_stored_deleted_on_protected_dl(void)
 {
     static struct engine_rig r;
@@ -5656,7 +5657,7 @@ static void test_auth_stored_deleted_on_protected_dl(void)
 
     ast_start(&r);
     assert(rig_register(&r, &s));
-    for (i = 0; i < 3; i++) {
+    for (i = 0; i < 4; i++) {
         /* A challenge answered earlier on this connection, as the UE keeps
          * it. (A fresh challenge cannot be used: the UE's AKA overwrites its
          * current NAS keys before the Security Mode Command, so the next
@@ -5673,7 +5674,9 @@ static void test_auth_stored_deleted_on_protected_dl(void)
 
             memset(&a, 0, sizeof(a));
             dlen = nb_registration_accept(dl, sizeof(dl), &a);
-        } else
+        } else if (i == 2)
+            dlen = nb_registration_reject(dl, sizeof(dl), 22, -1, -1);
+        else
             dlen = nb_service_reject(dl, sizeof(dl), 9, -1);
         assert(dlen > 0);
         rig_send_protected_dl(&r, &s, NAS_RIG_SHT_INT_CIPH, dl, (size_t)dlen);
@@ -5682,13 +5685,33 @@ static void test_auth_stored_deleted_on_protected_dl(void)
     }
     (void)ue_engine_set_radio(&r.e, false);
     rig_deinit(&r);
-    printf("  Service Reject, Service Accept, Registration Accept delete "
-           "the stored RAND and RES* ok\n");
+    printf("  Service Accept, Registration Accept, Registration Reject, "
+           "Service Reject delete the stored RAND and RES* ok\n");
 }
 
-/* §5.4.1.3.3 b) (T3516 expiry, 30 s: 24501.txt table 10.2.1) and d)
- * (5GMM-IDLE: the RRC connection released). */
-static void test_auth_stored_deleted_on_t3516_and_idle(void)
+/* §5.4.1.3.3 d) (24501.txt:5087): a registered UE enters 5GMM-IDLE, its
+ * RRC connection released; it stays registered, so no other rule applies. */
+static void test_auth_stored_deleted_on_idle(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+
+    ast_start(&r);
+    assert(rig_register(&r, &s));
+    r.e.ctx.auth_stored.valid = true;
+    r.e.ctx.auth_stored.started_ms = ue_timers_now_ms();
+    rig_send_rrc_release(&r);
+    (void)rig_pump(&r, 300, NULL);
+    assert(r.e.ctx.mm.state == UE_MM_REGISTERED_HOME);
+    assert(!r.e.ctx.auth_stored.valid);
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  5GMM-IDLE deletes the stored RAND and RES* ok\n");
+}
+
+/* §5.4.1.3.3 b) (24501.txt:5085): T3516 expiry, 30 s (table 10.2.1); the
+ * stored challenge of that age is no longer answered from. */
+static void test_auth_stored_deleted_on_t3516(void)
 {
     static struct engine_rig r;
     struct ue_nas_keys k;
@@ -5703,13 +5726,9 @@ static void test_auth_stored_deleted_on_t3516_and_idle(void)
     assert(r.e.ctx.nas_sec_non_current_valid);        /* run, not shortcut */
     ast_assert_stored(&r, n0, &k);
 
-    rig_send_rrc_release(&r);
-    (void)rig_pump(&r, 300, NULL);
-    assert(!r.e.ctx.auth_stored.valid);
     (void)ue_engine_set_radio(&r.e, false);
     rig_deinit(&r);
-    printf("  T3516 expiry and RRC release delete the stored RAND and "
-           "RES* ok\n");
+    printf("  T3516 expiry deletes the stored RAND and RES* ok\n");
 }
 
 /* §5.4.1.3.3 c) (24501.txt:5086): the UE enters 5GMM-DEREGISTERED. */
@@ -5742,7 +5761,8 @@ static void run_aka_stored_tests(void)
     AKA_RUN(test_nas_stored_rand_deleted_on_smc);
     AKA_RUN(test_auth_stored_deleted_on_plain_rejects);
     AKA_RUN(test_auth_stored_deleted_on_protected_dl);
-    AKA_RUN(test_auth_stored_deleted_on_t3516_and_idle);
+    AKA_RUN(test_auth_stored_deleted_on_idle);
+    AKA_RUN(test_auth_stored_deleted_on_t3516);
     AKA_RUN(test_auth_stored_deleted_on_deregistered);
 #undef AKA_RUN
 }
