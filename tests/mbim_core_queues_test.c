@@ -3631,6 +3631,55 @@ static void test_at_join_takes_over_the_mbim_set(void)
 }
 
 /*
+ * A network back-off holds a request for the profile's key, not for the
+ * session in place (the session may have come up under another PDU session
+ * type than the one blocked): a Set for the session already ACTIVE takes it
+ * over and is answered Activated, held by no timer; the same Set with no
+ * session is refused with the timer's cause and writes no wish.
+ */
+static void test_takeover_set_is_not_held_by_a_network_backoff(void)
+{
+    struct state_bridge *b = g_default_bridge;
+    struct ue_engine_snapshot saved_snap;
+    struct ue_sm_ctx saved_sm;
+    struct ue_bo_key k;
+    int rc;
+
+    stage_no_host_session();
+    stage_engine_radio_on();
+    host_wish(false);
+    pthread_mutex_lock(&b->engine_lock);
+    saved_snap = b->engine.ctx.snapshot;
+    memset(&k, 0, sizeof(k));
+    memcpy(k.dnn, b->engine.ctx.prof[0].dnn, sizeof(k.dnn) - 1);
+    k.sst = b->engine.ctx.prof[0].sst;
+    k.pdu_type = ue_network_pdu_type_from_string(b->engine.ctx.prof[0].pdu_type);
+    ue_bo_add(&b->engine.ctx.backoffs, UE_BO_PDU_TYPE, &k, 26, UE_BO_FOREVER,
+              true, 0);
+    pthread_mutex_unlock(&b->engine_lock);
+
+    rc = bridge_request_connect_cb(NULL, "internet");
+    assert(rc == (int)HOST_CONNECT_NW_BACKOFF(26) && !engine_data_wish());
+
+    /* The session in place (the engine is not ticked here: it stays). */
+    pthread_mutex_lock(&b->engine_lock);
+    saved_sm = b->engine.ctx.sm;
+    b->engine.ctx.sm.state = UE_SM_ACTIVE;
+    strcpy(b->engine.ctx.sm.active_dnn, "internet");
+    pthread_mutex_unlock(&b->engine_lock);
+    assert(bridge_request_connect_cb(NULL, "internet") == 0);
+    assert(engine_data_wish());
+
+    pthread_mutex_lock(&b->engine_lock);
+    b->engine.ctx.sm = saved_sm;
+    ue_bo_clear_all(&b->engine.ctx.backoffs);
+    pthread_mutex_unlock(&b->engine_lock);
+    poke_snapshot(&saved_snap);
+    host_wish(true);
+    printf("  a takeover Set on a live session is held by no network back-off ok\n");
+}
+
+/*
  * A Set for a session the UE holds already (brought up by itself, or by
  * another frontend) is answered Activated at once and makes the session the
  * MBIM host's: its end ends the wish, nothing comes back by itself.
@@ -3815,6 +3864,34 @@ static void test_stale_takeover_ends_with_the_deactivated(void)
 }
 
 /*
+ * The guard that keeps an earlier session's end from the host needs the
+ * session the host was told about to be up now: told for this generation
+ * but with the session no longer ACTIVE, the end is the host's own and is
+ * told.
+ */
+static void test_an_end_of_the_told_session_is_told_when_not_active(void)
+{
+    struct modem_state saved = g_modem_state;
+    uint8_t info[MBIM_CONNECT_INFO_LEN];
+
+    stage_no_host_session();
+    g_modem_state.connect_session_bound = true;
+    g_modem_state.connect_session_id = 11;
+    g_modem_state.connect_told = true;
+    g_modem_state.data_session_gen = 7;
+    g_modem_state.connect_told_gen = 7;
+    g_modem_state.data_state = MODEM_DATA_INACTIVE;
+    core_announce_connect_deactivated(-1, 36);
+    next_connect_info(info);
+    assert(get_le32(info) == 11 &&
+           get_le32(info + 4) == MBIM_ACTIVATION_STATE_DEACTIVATED &&
+           get_le32(info + 32) == 36);
+    assert(!g_modem_state.connect_session_bound && !g_modem_state.connect_told);
+    g_modem_state = saved;
+    printf("  the end of the told session is told when it is not ACTIVE ok\n");
+}
+
+/*
  * The end of an earlier session drained only after the host's next Set was
  * answered Activated for the session up now (deferred, then completed; or at
  * once on a session another frontend brought up): the host was told the
@@ -3951,6 +4028,8 @@ int main(void)
     test_set_deadline_leaves_a_wish_another_frontend_wrote();
     test_abandoned_set_ends_the_mbim_wish();
     test_at_join_takes_over_the_mbim_set();
+    test_takeover_set_is_not_held_by_a_network_backoff();
+    test_an_end_of_the_told_session_is_told_when_not_active();
     test_set_on_a_live_session_makes_it_the_mbim_hosts();
     test_deactivated_ends_the_mbim_binding();
     test_deactivated_during_a_pending_activate_keeps_its_binding();
