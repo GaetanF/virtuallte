@@ -788,6 +788,21 @@ enum usim_st_err usim_state_open(struct usim_state **out, const struct usim_path
         r = USIM_ST_IDENTITY;
         goto fail;
     }
+    /* Fix round 8 (A4-N1): an entry is never held by secrets registry.meta
+     * records as retired (with their lease): every provisioning marks its
+     * secrets "unknown" before it writes their entry. Such an entry was put
+     * back from an earlier copy: refused (registry.meta, read again under
+     * lock-<h> by ctx_open, is the bound). */
+    int ri = usim_meta_id_find(&c.meta, c.name, e.id);
+    if (ri >= 0 && c.meta.ids[ri].lease != USIM_LEASE_UNKNOWN) {
+        usim_refusal("usim_state: identity: imsi %s: its registry entry holds secrets this "
+                "host retired (registry.meta records their lease): the entry was put back "
+                "from an earlier copy: set new secrets (K or OPc) in the configuration, then "
+                "vlte usim evict %s confirm and vlte usim reprovision --new-secrets (root)",
+                imsi, imsi);
+        r = USIM_ST_IDENTITY;
+        goto fail;
+    }
     r = dir_identity(c.sd_fd, p->state_dir, &here);
     if (r != USIM_ST_OK)
         goto fail;

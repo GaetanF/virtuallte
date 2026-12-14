@@ -7302,6 +7302,48 @@ static void test_old_format_copies_mean_history_unknown(void)
     }
 }
 
+/* ------------------------------------------------------- fix round 8 */
+
+/* A4-N1: the instance uid puts back its entry and state from before a
+ * renewal (K1 retired, registry.meta records its lease): the open refuses
+ * them, naming evict and reprovision; SEQ 300000 never fresh again. */
+static void test_open_refuses_a_retired_entry_put_back(void)
+{
+    struct tree t;
+    tree_new(&t);
+    tree_host(&t);
+    uint8_t k3[16];
+    id_of(3, k3);
+    CHECK_EQ(prov_new(&t.p, IMSI1, ID1), USIM_ST_OK);
+    CHECK_EQ(use_at(&t.p, IMSI1, ID1, 1, 10, 0), USIM_ST_OK);
+    char ep[PATH_MAX], sp[PATH_MAX];
+    entry_path(ep, &t, IMSI1);
+    state_path(sp, t.sd, IMSI1);
+    static uint8_t eb[16384], sb[16384];
+    ssize_t en = read_file(ep, eb, sizeof(eb)), sn = read_file(sp, sb, sizeof(sb));
+    CHECK(en > 0 && sn > 0);
+    CHECK_EQ(use_at(&t.p, IMSI1, ID1, 2, 300000, 0), USIM_ST_OK);
+    CHECK_EQ(prov(&t.p, IMSI1, k3, USIM_PROV_REPROVISION_NEW_SECRETS, NULL, NULL), USIM_ST_OK);
+    CHECK(kept_lease(&t, ID1) >= 300000);
+    CHECK_EQ(write_file(ep, eb, (size_t)en, 0600), 0);
+    CHECK_EQ(write_file(sp, sb, (size_t)sn, 0600), 0);
+    capture_start(&t);
+    CHECK_EQ(open_err(&t.p, IMSI1, ID1), USIM_ST_IDENTITY);
+    const char *out = capture_end();
+    CHECK(strstr(out, "retired") != NULL);
+    CHECK(strstr(out, "new secrets") != NULL);
+    CHECK(strstr(out, "reprovision") != NULL);
+    /* The way out it names: new secrets (K4), evict, reprovision; K1
+     * brought back later is seeded above its record. */
+    uint8_t k4[16];
+    id_of(4, k4);
+    CHECK_EQ(usim_registry_evict(&t.p, IMSI1, k4), USIM_ST_OK);
+    CHECK_EQ(prov(&t.p, IMSI1, k4, USIM_PROV_REPROVISION_NEW_SECRETS, NULL, NULL), USIM_ST_OK);
+    CHECK_EQ(use_at(&t.p, IMSI1, k4, 3, 5, 0), USIM_ST_OK);
+    check_back_never_fresh(&t, ID1, (const uint64_t[]){ 300000 }, 1);
+    tree_free(&t);
+}
+
 int main(void)
 {
     log_init();
@@ -7504,6 +7546,7 @@ int main(void)
     RUN(test_crash_then_meta_lost_never_replays);
     RUN(test_triple_loss_warns);
     RUN(test_old_format_copies_mean_history_unknown);
+    RUN(test_open_refuses_a_retired_entry_put_back);
 
     if (failures) {
         fprintf(stderr, "ue_usim_state_test: %d check(s) FAILED\n", failures);
