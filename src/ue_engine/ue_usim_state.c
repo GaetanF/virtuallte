@@ -801,6 +801,24 @@ static enum usim_st_err provision(const struct usim_paths *p, const char *imsi,
         r = USIM_ST_PERM;
         goto out;
     }
+    if (!check && how->how != USIM_PROV_RECOVER) {
+        /* Re-review R-M5: every decision below is taken on registry.meta
+         * as read under the registry lock, held to the end, so a migrate
+         * commit or a rebuild cannot change this USIM's fate in between
+         * (an exclusion overwritten by "known"). After lock-<h>. */
+        r = usim_meta_lock(&c.host, &mfd);
+        if (r != USIM_ST_OK)
+            goto out;
+        usim_meta_free(&c.meta);
+        r = usim_meta_read(&c.host, &c.meta);
+        if (r != USIM_ST_OK) {
+            usim_refusal("usim_state: %s: registry.meta changed under %s (now %s); nothing "
+                    "changed: retry", usim_st_err_name(r), how_name(how->how),
+                    r == USIM_ST_REGISTRY ? "invalid" : "missing");
+            goto out;
+        }
+        fate = usim_meta_fate(&c.meta, c.name);
+    }
     if (how->how == USIM_PROV_MIGRATE && c.meta.migration_done) {
         usim_refusal("usim_state: migrate refused: migration is already done on this host");
         r = USIM_ST_REGISTERED;
@@ -1005,7 +1023,7 @@ static enum usim_st_err provision(const struct usim_paths *p, const char *imsi,
                  : fate || how->how == USIM_PROV_RECOVER ? 0
                  : how->how == USIM_PROV_MIGRATE ? USIM_META_MIGRATED : USIM_META_KNOWN;
     if (new_fate) {
-        r = usim_meta_lock(&c.host, &mfd);
+        r = mfd >= 0 ? USIM_ST_OK : usim_meta_lock(&c.host, &mfd);
         if (r == USIM_ST_OK)
             r = usim_meta_set_fate(&c.host, c.name, new_fate);
         if (r == USIM_ST_PERM)

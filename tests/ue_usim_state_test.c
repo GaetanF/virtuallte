@@ -4176,6 +4176,48 @@ static void test_provision_check_writes_nothing(void)
     tree_free(&t);
 }
 
+/* Re-review R-M5: a migrate commit excluding IMSI2 lands while a root
+ * provision --new-usim of IMSI2 has read registry.meta and not yet locked
+ * it. The provisioning reads the fate again under the registry lock: it is
+ * refused (blocked), nothing is written, and the exclusion stays. */
+struct race_commit { const struct tree *t; enum usim_st_err r; bool ran; };
+
+static void hook_commit_exclude(int op, void *arg)
+{
+    struct race_commit *rc = arg;
+    if (op != UT_LOCK_USIM)
+        return;
+    usim_test_set_hook(NULL, NULL);
+    const char *exc[] = { IMSI2 };
+    rc->r = usim_registry_migrate_commit(&rc->t->p, NULL, 0, exc, 1);
+    rc->ran = true;
+}
+
+static void test_provision_reads_the_fate_under_the_registry_lock(void)
+{
+    struct tree t;
+    tree_new(&t);
+    tree_host(&t);
+    if (geteuid() != 0)
+        CHECK_EQ(mkdir(t.sd2, 0700), 0);
+    struct race_commit rc = { .t = &t };
+    usim_test_reset();
+    usim_test_set_hook(hook_commit_exclude, &rc);
+    capture_start(&t);
+    enum usim_st_err r = prov_new(&t.p2, IMSI2, ID2);
+    const char *out = capture_end();
+    usim_test_set_hook(NULL, NULL);
+    CHECK(rc.ran);
+    CHECK_EQ(rc.r, USIM_ST_OK);
+    CHECK_EQ(r, USIM_ST_BLOCKED);
+    CHECK(strstr(out, "reprovision --new-secrets") != NULL);
+    CHECK_EQ(fate_of(&t, IMSI2), USIM_META_BLOCKED);
+    char e[PATH_MAX];
+    entry_path(e, &t, IMSI2);
+    CHECK(!file_exists(e));
+    tree_free(&t);
+}
+
 static void unlink_state(const char *sd, const char *imsi)
 {
     char s[PATH_MAX];
@@ -5650,6 +5692,7 @@ int main(void)
     RUN(test_new_usim_entry_lost_is_case_4);
     RUN(test_migrated_entry_lost_is_case_4);
     RUN(test_provision_check_writes_nothing);
+    RUN(test_provision_reads_the_fate_under_the_registry_lock);
     RUN(test_reprovision_without_entry_records_statement);
     RUN(test_reprovision_same_identity_as_held_refused);
     RUN(test_reprovision_after_interrupted_release_completes);
