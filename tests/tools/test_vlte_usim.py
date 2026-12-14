@@ -367,6 +367,15 @@ class UsimHost(unittest.TestCase):
         proc = self.refused_unchanged("-i", "ue1", "usim", "recover", "0000000012c0",
                                       "confirm", code=2)
         self.assertIn("not a recover source", proc.stderr)
+        # virtuallte-usim itself refuses it, naming why.
+        before = self.tree()
+        proc = subprocess.run([ADMIN, "--config", os.path.join(self.conf, "ue1.conf"),
+                               "--instance", "ue1", "recover", "0000000012c0", "confirm"],
+                              env=self.env, stderr=subprocess.PIPE,
+                              stdout=subprocess.DEVNULL, universal_newlines=True)
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("not a recover source", proc.stderr)
+        self.assertEqual(self.tree(), before)
 
     def test_usim_recover_default_jump_ahead(self):
         self.provisioned()
