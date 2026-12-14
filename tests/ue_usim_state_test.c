@@ -886,7 +886,8 @@ static void test_state_registry_missing_with_states_refuses_all(void)
     capture_start(&t);
     CHECK_EQ(usim_state_open(&st, &t.p, IMSI1, ID1), USIM_ST_REGISTRY);
     const char *out = capture_end();
-    CHECK(strstr(out, "recover") != NULL);
+    /* Case 3 (amendment 2026-12-14): rebuilt from the valid entries. */
+    CHECK(strstr(out, "vlte usim recover --rebuild-registry") != NULL);
     CHECK_EQ(prov_new(&t.p2, IMSI2, ID2), USIM_ST_REGISTRY);
     CHECK_EQ(prov(&t.p2, IMSI2, ID2, USIM_PROV_MIGRATE, sqn, "hss"), USIM_ST_REGISTRY);
     CHECK_EQ(usim_registry_setup_host(&t.p), USIM_ST_REGISTRY);
@@ -902,7 +903,10 @@ static void test_state_registry_missing_with_states_refuses_all(void)
     unlink(e);
     snprintf(meta, sizeof(meta), "%s/registry.meta", u.reg);
     unlink(meta);
+    capture_start(&u);
     CHECK_EQ(usim_state_open(&st, &u.p, IMSI1, ID1), USIM_ST_REGISTRY);
+    out = capture_end();
+    CHECK(strstr(out, "vlte usim recover --rebuild-registry") != NULL);
     tree_free(&u);
     tree_free(&t);
 }
@@ -922,7 +926,10 @@ static void test_state_registry_corrupt_refuses_all(void)
     CHECK_EQ(write_file(meta, buf, (size_t)n, 0644), 0);
     uint8_t sqn[6];
     sqn_of(100, 0, sqn);
+    capture_start(&t);
     CHECK_EQ(usim_state_open(&st, &t.p, IMSI1, ID1), USIM_ST_REGISTRY);
+    const char *out = capture_end();
+    CHECK(strstr(out, "invalid") && strstr(out, "vlte usim recover --rebuild-registry"));
     CHECK_EQ(prov_new(&t.p2, IMSI2, ID2), USIM_ST_REGISTRY);
     CHECK_EQ(prov(&t.p2, IMSI2, ID2, USIM_PROV_MIGRATE, sqn, "hss"), USIM_ST_REGISTRY);
     CHECK_EQ(usim_registry_setup_host(&t.p), USIM_ST_REGISTERED);   /* it exists, invalid */
@@ -937,8 +944,28 @@ static void test_state_registry_corrupt_refuses_all(void)
     n = read_file(e, buf, sizeof(buf));
     buf[20] ^= 0x40;
     CHECK_EQ(write_file(e, buf, (size_t)n, 0600), 0);
+    capture_start(&u);
     CHECK_EQ(usim_state_open(&st, &u.p, IMSI1, ID1), USIM_ST_REGISTRY);
+    out = capture_end();
+    /* Case 4: the lease is unknown. */
+    CHECK(strstr(out, "vlte usim reprovision --new-secrets") && !strstr(out, "recover"));
     tree_free(&u);
+
+    /* registry.meta invalid and no USIM state at all: nothing proves this
+     * USIM's status (case 5). */
+    struct tree v;
+    tree_new(&v);
+    tree_host(&v);
+    PATHF(meta, "%s/registry.meta", v.reg);
+    n = read_file(meta, buf, sizeof(buf));
+    CHECK(n > 0);
+    buf[n - 1] ^= 0xff;
+    CHECK_EQ(write_file(meta, buf, (size_t)n, 0644), 0);
+    capture_start(&v);
+    CHECK_EQ(usim_state_open(&st, &v.p, IMSI1, ID1), USIM_ST_REGISTRY);
+    out = capture_end();
+    CHECK(strstr(out, "vlte usim reprovision --new-secrets") && !strstr(out, "recover"));
+    tree_free(&v);
     tree_free(&t);
 }
 

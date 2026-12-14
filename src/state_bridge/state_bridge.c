@@ -621,36 +621,6 @@ static int unhex16(const char *s, uint8_t out[16])
     return s[32] == '\0' ? 0 : -1;
 }
 
-/* What resolves a refusal, for the ERROR line (design §9.8, five states). */
-static const char *usim_command_for(enum usim_st_err e)
-{
-    switch (e) {
-    case USIM_ST_NEVER_PROVISIONED:
-        return "vlte usim provision --new-usim (a USIM never used anywhere) or "
-               "vlte usim migrate (a USIM used before)";
-    case USIM_ST_LOST:
-    case USIM_ST_CORRUPT:
-        return "vlte usim recover";
-    case USIM_ST_REGISTRY:
-        return "vlte usim recover (root)";
-    case USIM_ST_MIGRATION_PENDING:
-        return "vlte usim setup-host (root), then vlte usim migrate or "
-               "vlte usim provision --new-usim";
-    case USIM_ST_MOVED:
-    case USIM_ST_FOREIGN_OWNER:
-        return "vlte usim transfer (root)";
-    case USIM_ST_BLOCKED:
-    case USIM_ST_IDENTITY:
-        return "vlte usim reprovision --new-secrets (root)";
-    case USIM_ST_LOCKED:
-        return "stop the other instance that uses this USIM";
-    case USIM_ST_BASE:
-        return "set [sim] state_dir, or check the instance's state directory";
-    default:
-        return "vlte usim status";
-    }
-}
-
 /* Engine thread with engine_lock held, or init before the worker starts.
  * Opens the USIM state unless it is open; hands the result to the engine
  * (which holds every registration back without it) and to IMS. */
@@ -678,18 +648,26 @@ static void bridge_usim_open(struct state_bridge *b)
         code = USIM_ST_BASE;
     } else if (!p.state_dir || p.state_dir[0] != '/') {
         LOG_ERR(SBRG, "usim_state: base: no state directory: the 5G registration is "
-                "not started: %s", usim_command_for(USIM_ST_BASE));
+                "not started: set [sim] state_dir, or check the instance's state directory");
         code = USIM_ST_BASE;
     } else {
-        r = usim_state_open(&st, &p, cfg->sim.imsi, b->usim_id);
+        /* The module diagnoses the refusal and names its command (the one
+         * mapping, ue_usim_state.c); this is the one ERROR line for it. */
+        char report[512];
+
+        r = usim_state_open_quiet(&st, &p, cfg->sim.imsi, b->usim_id, report, sizeof(report));
         if (r != USIM_ST_OK)
             st = NULL;
         code = (int)r;
-        if (r != USIM_ST_OK)
+        if (r != USIM_ST_OK) {
+            const char *name = usim_st_err_name(r), *why = report;
+            size_t n = strlen(name);
+
+            if (!strncmp(why, name, n) && why[n] == ':' && why[n + 1] == ' ')
+                why += n + 2;   /* the state is named once */
             LOG_ERR(SBRG, "usim_state: %s: the 5G registration is not started (no NAS or "
-                    "IMS authentication without the USIM state): %s",
-                    usim_st_err_name(r), usim_command_for(r));
-        else
+                    "IMS authentication without the USIM state): %s", name, why);
+        } else
             LOG_INF(SBRG, "usim_state: ok: USIM state open");
     }
     b->usim = st;

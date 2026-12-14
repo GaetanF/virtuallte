@@ -9,6 +9,7 @@
 #include <fcntl.h>
 #include <grp.h>
 #include <limits.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -95,6 +96,47 @@ int usim_test_point(int op)
 #endif
 
 /* ------------------------------------------------------------- helpers */
+
+/* The caller's report of a quiet opening (usim_state_open_quiet). */
+static _Thread_local char *t_refusal_buf;
+static _Thread_local size_t t_refusal_cap;
+static _Thread_local bool t_refusal_kept;
+
+void usim_refusal_capture(char *buf, size_t cap)
+{
+    t_refusal_buf = cap ? buf : NULL;
+    t_refusal_cap = cap;
+    t_refusal_kept = false;
+    if (t_refusal_buf)
+        t_refusal_buf[0] = '\0';
+}
+
+bool usim_refusal_captured(void)
+{
+    return t_refusal_kept;
+}
+
+void usim_refusal(const char *fmt, ...)
+{
+    static const char prefix[] = "usim_state: ";
+    char line[768];
+    va_list ap;
+
+    va_start(ap, fmt);
+    vsnprintf(line, sizeof(line), fmt, ap);
+    va_end(ap);
+    if (!t_refusal_buf) {
+        LOG_ERR(ENGINE, "%s", line);
+        return;
+    }
+    LOG_DBG(ENGINE, "%s", line);
+    const char *text = strncmp(line, prefix, sizeof(prefix) - 1) ? line
+                                                                  : line + sizeof(prefix) - 1;
+    size_t used = strlen(t_refusal_buf);
+    if (used + 3 < t_refusal_cap)
+        snprintf(t_refusal_buf + used, t_refusal_cap - used, "%s%s", used ? "; " : "", text);
+    t_refusal_kept = true;
+}
 
 const char *usim_st_err_name(enum usim_st_err e)
 {
@@ -313,7 +355,7 @@ static enum usim_st_err host_ids(const struct usim_paths *p, struct usim_host *h
     if (getgrnam_r(USIM_GROUP, &gr, buf, sizeof(buf), &res) != 0 || !res) {
         /* No group: the host is not set up (the five states treat it as
          * registry.meta absent). */
-        LOG_ERR(ENGINE, "usim_state: no group %s on this host: run vlte usim setup-host",
+        usim_refusal("usim_state: no group %s on this host: run vlte usim setup-host",
                 USIM_GROUP);
         return USIM_ST_MIGRATION_PENDING;
     }
@@ -337,7 +379,7 @@ static enum usim_st_err open_shared_dir(const char *path, uid_t owner, gid_t gid
         !(st.st_mode & S_ISVTX) || !(st.st_mode & S_ISGID) || (st.st_mode & S_IRWXO) ||
         st.st_gid != gid) {
         close(fd);
-        LOG_ERR(ENGINE, "usim_state: perm: %s must be a 3770 directory of root and group %s",
+        usim_refusal("usim_state: perm: %s must be a 3770 directory of root and group %s",
                 path, USIM_GROUP);
         return USIM_ST_PERM;
     }
@@ -516,7 +558,7 @@ enum usim_st_err usim_meta_lock(const struct usim_host *h, int *fd)
     }
     close(*fd);
     *fd = -1;
-    LOG_ERR(ENGINE, "usim_state: locked: registry.meta is being updated by another command; "
+    usim_refusal("usim_state: locked: registry.meta is being updated by another command; "
             "nothing changed: retry");
     return USIM_ST_LOCKED;
 }
@@ -619,7 +661,7 @@ static void reg_scan(const struct usim_host *h, unsigned cnt[RK_UNKNOWN + 1],
             st.st_uid == geteuid() && unlinkat(h->reg_dfd, de->d_name, 0) == 0)
             continue;
         if (k == RK_UNKNOWN && !cnt[RK_UNKNOWN])
-            LOG_ERR(ENGINE, "usim_state: registry: unexpected name in the registry directory: "
+            usim_refusal("usim_state: registry: unexpected name in the registry directory: "
                     "%s", de->d_name);
         cnt[k]++;
     }
@@ -656,7 +698,7 @@ static enum usim_st_err lock_open(const struct usim_host *h, const char name[33]
     } else if (errno == EEXIST) {
         fd = usim_open_reg(h->lock_dfd, ln, O_RDONLY, 0, &st);
         if (fd < 0) {
-            LOG_ERR(ENGINE, "usim_state: perm: %s must be a regular file, not a link", ln);
+            usim_refusal("usim_state: perm: %s must be a regular file, not a link", ln);
             return errno == ENOENT ? USIM_ST_IO : USIM_ST_PERM;
         }
     } else {
@@ -665,7 +707,7 @@ static enum usim_st_err lock_open(const struct usim_host *h, const char name[33]
     if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) ||
         (check_mode && (st.st_gid != h->gid || (st.st_mode & (S_IWGRP | S_IWOTH))))) {
         close(fd);
-        LOG_ERR(ENGINE, "usim_state: perm: %s must be a regular file of group %s, "
+        usim_refusal("usim_state: perm: %s must be a regular file of group %s, "
                 "not writable by the group", ln, USIM_GROUP);
         return USIM_ST_PERM;
     }
@@ -974,7 +1016,7 @@ enum usim_st_err usim_registry_setup_host(const struct usim_paths *p)
         usim_meta_free(&m);
         usim_meta_unlock(mfd);
         usim_host_close(&h);
-        LOG_ERR(ENGINE, "usim_state: setup-host refused: registry.meta exists");
+        usim_refusal("usim_state: setup-host refused: registry.meta exists");
         return USIM_ST_REGISTERED;
     }
     unsigned cnt[RK_UNKNOWN + 1];
@@ -982,14 +1024,14 @@ enum usim_st_err usim_registry_setup_host(const struct usim_paths *p)
     if (cnt[RK_ENTRY]) {
         usim_meta_unlock(mfd);
         usim_host_close(&h);
-        LOG_ERR(ENGINE, "usim_state: registry: entries exist without registry.meta: "
-                "run vlte usim recover (root)");
+        usim_refusal("usim_state: registry: entries exist without registry.meta: "
+                "run vlte usim recover --rebuild-registry (root)");
         return USIM_ST_REGISTRY;
     }
     if (cnt[RK_UNKNOWN]) {
         usim_meta_unlock(mfd);
         usim_host_close(&h);
-        LOG_ERR(ENGINE, "usim_state: setup-host refused: the registry directory holds a name "
+        usim_refusal("usim_state: setup-host refused: the registry directory holds a name "
                 "it does not know; check it and remove it by hand (root)");
         return USIM_ST_PERM;
     }
@@ -1021,7 +1063,7 @@ enum usim_st_err usim_registry_migrate_commit(const struct usim_paths *p,
     if (r != USIM_ST_OK)
         goto out;
     if (m.migration_done) {
-        LOG_ERR(ENGINE, "usim_state: migration already done on this host");
+        usim_refusal("usim_state: migration already done on this host");
         r = USIM_ST_REGISTERED;
         goto free;
     }
@@ -1068,11 +1110,11 @@ static enum usim_st_err chown_check(int dfd, const char *name, uid_t own1, uid_t
     if (*fd < 0) {
         if (errno == ENOENT)
             return USIM_ST_OK;
-        LOG_ERR(ENGINE, "usim_state: perm: %s is not a regular file", name);
+        usim_refusal("usim_state: perm: %s is not a regular file", name);
         return USIM_ST_PERM;
     }
     if (st.st_nlink != 1 || (st.st_uid != own1 && st.st_uid != own2)) {
-        LOG_ERR(ENGINE, "usim_state: perm: %s has %u links or owner uid %u (expected one link, "
+        usim_refusal("usim_state: perm: %s has %u links or owner uid %u (expected one link, "
                 "uid %u or %u): nothing changed", name, (unsigned)st.st_nlink,
                 (unsigned)st.st_uid, (unsigned)own1, (unsigned)own2);
         close(*fd);
@@ -1089,7 +1131,7 @@ static bool lock_single_link(int fd, const char name[33])
     struct stat st;
     if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_nlink == 1)
         return true;
-    LOG_ERR(ENGINE, "usim_state: perm: lock-%s has more than one link: nothing changed; "
+    usim_refusal("usim_state: perm: lock-%s has more than one link: nothing changed; "
             "check it and remove it by hand (root) while no instance runs", name);
     return false;
 }
@@ -1138,7 +1180,7 @@ enum usim_st_err usim_registry_transfer(const struct usim_paths *p, const char *
     if (r != USIM_ST_OK)
         goto out;
     if (!vlte_crypto_equal(e.id, id, 16)) {
-        LOG_ERR(ENGINE, "usim_state: identity: transfer refused: the entry is not this USIM's "
+        usim_refusal("usim_state: identity: transfer refused: the entry is not this USIM's "
                 "(vlte usim evict, then vlte usim reprovision --new-secrets)");
         r = USIM_ST_IDENTITY;
         goto out;
@@ -1153,7 +1195,7 @@ enum usim_st_err usim_registry_transfer(const struct usim_paths *p, const char *
         goto out;
     }
     if (dst.st_uid != owner && dst.st_uid != new_owner) {
-        LOG_ERR(ENGINE, "usim_state: perm: the state directory %s belongs to uid %u (expected "
+        usim_refusal("usim_state: perm: the state directory %s belongs to uid %u (expected "
                 "uid %u or %u): nothing changed", p->state_dir, (unsigned)dst.st_uid,
                 (unsigned)owner, (unsigned)new_owner);
         r = USIM_ST_PERM;
@@ -1230,7 +1272,7 @@ enum usim_st_err usim_registry_evict(const struct usim_paths *p, const char *ims
     /* lock-<h> first: a regular file (never removed, never replaced), one
      * link. A lock that is not is refused, for the administrator. */
     if (lock_open(&h, name, &lfd, false) != USIM_ST_OK) {
-        LOG_ERR(ENGINE, "usim_state: evict refused: lock-%s is not a regular file: check it "
+        usim_refusal("usim_state: evict refused: lock-%s is not a regular file: check it "
                 "and remove it by hand (root) while no instance runs", name);
         r = USIM_ST_PERM;
         goto out;
@@ -1260,14 +1302,14 @@ enum usim_st_err usim_registry_evict(const struct usim_paths *p, const char *ims
             r = USIM_ST_PERM;
             goto out;
         }
-        LOG_ERR(ENGINE, "usim_state: evict refused: the entry is this USIM's");
+        usim_refusal("usim_state: evict refused: the entry is this USIM's");
         r = USIM_ST_REGISTERED;
         goto out;
     }
     /* Any other entry-<h>, whatever its type, owner or mode: the name is
      * removed, never followed. A directory only when empty. */
     if (unlinkat(h.reg_dfd, en, S_ISDIR(st.st_mode) ? AT_REMOVEDIR : 0) != 0) {
-        LOG_ERR(ENGINE, "usim_state: evict refused: entry-%s could not be removed (errno %d): "
+        usim_refusal("usim_state: evict refused: entry-%s could not be removed (errno %d): "
                 "check it and remove it by hand (root)", name, errno);
         r = USIM_ST_PERM;
         goto out;

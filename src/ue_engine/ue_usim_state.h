@@ -52,6 +52,14 @@ int  usim_state_identity(const uint8_t k[16], const char *imsi, const uint8_t op
  * the command that resolves it. *out is set only on USIM_ST_OK. */
 enum usim_st_err usim_state_open(struct usim_state **out, const struct usim_paths *p,
                                  const char *imsi, const uint8_t id[16]);
+/* usim_state_open for a caller that reports a refusal itself (the state
+ * bridge): the module's refusal lines go to DEBUG and, joined with "; ",
+ * into report (cap bytes; "" on USIM_ST_OK). A refusal always fills it:
+ * the cause as the module diagnosed it and the command that resolves it,
+ * the one source of that mapping. */
+enum usim_st_err usim_state_open_quiet(struct usim_state **out, const struct usim_paths *p,
+                                       const char *imsi, const uint8_t id[16],
+                                       char *report, size_t cap);
 
 enum usim_prov_how { USIM_PROV_NEW_DECLARED, USIM_PROV_RECOVER, USIM_PROV_REPROVISION_NEW_SECRETS,
                      USIM_PROV_MIGRATE, USIM_PROV_LAB_ZERO };  /* one USIM per call */

@@ -123,6 +123,17 @@ static bool error_line_with(const char *text, const char *a, const char *b)
 #ifdef USIM_STATE_TESTING
 /* ===================== the state bridge (test paths) ======================== */
 
+/* The ERROR lines of the captured text, counted. */
+static int error_lines(const char *text)
+{
+    int n = 0;
+
+    for (const char *l = text; (l = strstr(l, "[ERR]")) != NULL; l++)
+        n++;
+    return n;
+}
+
+
 #include "../src/modem_state/modem_state.h"
 #include "../src/state_bridge/state_bridge.h"
 #include "../src/ue_engine/ue_engine.h"
@@ -146,7 +157,33 @@ static void config_for(struct ue_instance_config *c, uint16_t gnb_port)
 }
 
 enum scenario { SC_OK, SC_NEVER_PROVISIONED, SC_LOST, SC_REGISTRY_MISSING,
-                SC_MIGRATION_PENDING };
+                SC_MIGRATION_PENDING, SC_ENTRY_LOST, SC_IDENTITY, SC_META_CORRUPT,
+                SC_META_CORRUPT_NO_STATE };
+
+/* snprintf into a fixed buffer; a truncated path aborts the test. */
+#define PATHF(buf, ...)                                                      \
+    do {                                                                     \
+        if (snprintf((buf), sizeof(buf), __VA_ARGS__) >= (int)sizeof(buf))  \
+            abort();                                                         \
+    } while (0)
+
+static void corrupt_meta(void)
+{
+    char path[PATH_MAX];
+    uint8_t b[4096];
+    FILE *f;
+    size_t n;
+
+    PATHF(path, "%s/registry.meta", tt.reg);
+    f = fopen(path, "r+b");
+    assert(f);
+    n = fread(b, 1, sizeof(b), f);
+    assert(n > 0);
+    b[n - 1] ^= 0xff;
+    rewind(f);
+    assert(fwrite(b, 1, n, f) == n);
+    fclose(f);
+}
 
 static void prepare(enum scenario sc)
 {
@@ -160,8 +197,23 @@ static void prepare(enum scenario sc)
     assert(usim_tt_setup_host(&tt) == USIM_ST_OK);
     if (sc == SC_NEVER_PROVISIONED)
         return;
+    if (sc == SC_META_CORRUPT_NO_STATE) {
+        corrupt_meta();
+        return;
+    }
     assert(usim_tt_provision(&tt, &cfg) == USIM_ST_OK);
-    if (sc == SC_LOST) {
+    if (sc == SC_ENTRY_LOST) {
+        char h[33];
+
+        usim_state_name(cfg.sim.imsi, h);
+        PATHF(path, "%s/entry-%s", tt.reg, h);
+        assert(unlink(path) == 0);
+    } else if (sc == SC_IDENTITY) {
+        /* The configured K changed since the USIM was registered. */
+        cfg.sim.key[0] = cfg.sim.key[0] == '0' ? '1' : '0';
+    } else if (sc == SC_META_CORRUPT) {
+        corrupt_meta();
+    } else if (sc == SC_LOST) {
         usim_tt_state_path(&tt, cfg.sim.imsi, path, sizeof(path));
         assert(unlink(path) == 0);
     } else if (sc == SC_REGISTRY_MISSING) {
@@ -236,14 +288,20 @@ static bool mm_started(void)
 }
 
 /* The host asks for a registration in each of its three ways; the UE has a
- * cell (heartbeats answered) and still sends nothing but heartbeats. */
-static void expect_no_registration(const char *state, const char *command)
+ * cell (heartbeats answered) and still sends nothing but heartbeats. At
+ * start, one ERROR: the module's diagnosis and the command it names
+ * (command), never another verb (not_command) nor a generic fallback. */
+static void expect_no_registration_hint(const char *state, const char *command,
+                                        const char *not_command)
 {
     const char *log = start_bridge();
     struct wire w;
 
     CHECK_STR(state_bridge_usim_state(), state);
     CHECK(error_line_with(log, "registration", command));
+    CHECK(error_lines(log) == 1);
+    CHECK(!not_command || !strstr(log, not_command));
+    CHECK(strstr(log, "vlte usim status") == NULL);
     CHECK(state_bridge_set_radio(true) == 0);       /* the radio itself is on */
     w = pump(800, true);
     CHECK(state_bridge_request_register() == -EACCES);
@@ -267,6 +325,11 @@ static void expect_no_registration(const char *state, const char *command)
     CHECK_STR(state_bridge_usim_state(), state);
 }
 
+static void expect_no_registration(const char *state, const char *command)
+{
+    expect_no_registration_hint(state, command, NULL);
+}
+
 static void test_bridge_no_registration_never_provisioned(void)
 {
     prepare(SC_NEVER_PROVISIONED);
@@ -277,14 +340,15 @@ static void test_bridge_no_registration_never_provisioned(void)
 static void test_bridge_no_registration_lost(void)
 {
     prepare(SC_LOST);
-    expect_no_registration("lost", "vlte usim recover");
+    expect_no_registration_hint("lost", "vlte usim recover", "--new-secrets");
     stop_bridge();
 }
 
 static void test_bridge_no_registration_registry_missing(void)
 {
     prepare(SC_REGISTRY_MISSING);
-    expect_no_registration("registry", "vlte usim recover");
+    expect_no_registration_hint("registry", "vlte usim recover --rebuild-registry",
+                                "--new-secrets");
     stop_bridge();
 }
 
@@ -292,6 +356,26 @@ static void test_bridge_no_registration_migration_pending(void)
 {
     prepare(SC_MIGRATION_PENDING);
     expect_no_registration("migration_pending", "vlte usim setup-host");
+    stop_bridge();
+}
+
+/* The refusal hints follow the module and the S3-5e amendment (review
+ * I2): a lost entry or another identity (case 4), registry.meta invalid
+ * with states (case 3) or without any (case 5). */
+static void test_bridge_refusal_hints(void)
+{
+    prepare(SC_ENTRY_LOST);
+    expect_no_registration_hint("registry", "vlte usim reprovision --new-secrets", "recover");
+    stop_bridge();
+    prepare(SC_IDENTITY);
+    expect_no_registration_hint("identity", "vlte usim reprovision --new-secrets", "recover");
+    stop_bridge();
+    prepare(SC_META_CORRUPT);
+    expect_no_registration_hint("registry", "vlte usim recover --rebuild-registry",
+                                "--new-secrets");
+    stop_bridge();
+    prepare(SC_META_CORRUPT_NO_STATE);
+    expect_no_registration_hint("registry", "vlte usim reprovision --new-secrets", "recover");
     stop_bridge();
 }
 
@@ -515,6 +599,7 @@ int main(void)
     RUN(test_bridge_no_registration_lost);
     RUN(test_bridge_no_registration_registry_missing);
     RUN(test_bridge_no_registration_migration_pending);
+    RUN(test_bridge_refusal_hints);
     RUN(test_registration_starts_when_state_ok);
     RUN(test_usim_state_error_in_status_and_event);
     RUN(test_host_sees_registration_failure);

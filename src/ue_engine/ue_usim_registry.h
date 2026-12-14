@@ -132,6 +132,15 @@ enum usim_st_err usim_registry_evict(const struct usim_paths *p, const char *ims
 
 /* --- Internal to ue_usim_state.c --- */
 
+/* Every refusal line of the module (both files): an ERROR naming what
+ * resolves the refusal; on a thread inside usim_state_open_quiet(), a DEBUG
+ * line, also kept (without its "usim_state: " prefix) for the caller's own
+ * report. */
+void usim_refusal(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+void usim_refusal_capture(char *buf, size_t cap);   /* buf NULL: stop */
+bool usim_refusal_captured(void);                   /* a line was kept */
+
+
 struct usim_host {
     int   reg_dfd;
     int   lock_dfd;

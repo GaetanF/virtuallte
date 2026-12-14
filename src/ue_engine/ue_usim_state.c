@@ -240,7 +240,7 @@ static enum usim_st_err open_state_dir(const char *path, int *out)
     struct stat st;
     if (fstat(fd, &st) != 0 || st.st_uid != geteuid() || (st.st_mode & (S_IRWXG | S_IRWXO))) {
         close(fd);
-        LOG_ERR(ENGINE, "usim_state: perm: the state directory %s must be 0700 and owned by "
+        usim_refusal("usim_state: perm: the state directory %s must be 0700 and owned by "
                 "uid %u", path, (unsigned)geteuid());
         return USIM_ST_PERM;
     }
@@ -309,7 +309,7 @@ static bool lock_guard(struct usim_host *h, const char name[33], int lock_fd, bo
     if (usim_lock_unchanged(h, name, lock_fd))
         return true;
     *failed = true;
-    LOG_ERR(ENGINE, "usim_state: lock_replaced: lock-%s changed under this instance; "
+    usim_refusal("usim_state: lock_replaced: lock-%s changed under this instance; "
             "no authentication until restart", name);
     return false;
 }
@@ -349,7 +349,7 @@ static enum usim_st_err state_write(struct usim_host *h, const char name[33], in
 out:
     vlte_crypto_cleanse(b, sizeof(b));
     if (r == USIM_ST_IO)
-        LOG_ERR(ENGINE, "usim_state: usim_state_io: writing the USIM state failed (errno %d); "
+        usim_refusal("usim_state: usim_state_io: writing the USIM state failed (errno %d); "
                 "nothing is sent", errno);
     return r;
 }
@@ -364,7 +364,7 @@ static enum usim_st_err lease_write(struct usim_host *h, const char name[33], in
     enum usim_st_err r = create ? usim_entry_create(h, name, e, reduced)
                                 : usim_entry_update(h, name, e, reduced);
     if (r == USIM_ST_IO)
-        LOG_ERR(ENGINE, "usim_state: usim_state_io: writing the registry entry failed; "
+        usim_refusal("usim_state: usim_state_io: writing the registry entry failed; "
                 "nothing is sent");
     if (r == USIM_ST_OK && !lock_guard(h, name, lock_fd, failed))
         r = USIM_ST_LOCK_REPLACED;
@@ -420,29 +420,34 @@ static enum usim_st_err ctx_open(struct ctx *c, const struct usim_paths *p, cons
     if (r == USIM_ST_OK)
         r = lock_instance(c->sd_fd, c->name, &c->inst_fd);
     if (r == USIM_ST_LOCKED)
-        LOG_ERR(ENGINE, "usim_state: locked: imsi %s is in use by another instance of %s",
+        usim_refusal("usim_state: locked: imsi %s is in use by another instance of %s",
                 imsi, p->state_dir);
     if (r != USIM_ST_OK)
         return r;
     r = usim_host_open(p, &c->host);
     if (r == USIM_ST_OK)
         r = usim_meta_read(&c->host, &c->meta);
-    if (r == USIM_ST_MIGRATION_PENDING) {
+    if (r == USIM_ST_MIGRATION_PENDING || r == USIM_ST_REGISTRY) {
+        /* Amendment 2026-12-14: with USIM states (an entry or a state file)
+         * the registry is rebuilt from the valid entries (case 3); without
+         * any, nothing proves this USIM's status (case 5). */
         bool states = state_exists(c->sd_fd, c->name) ||
                       (c->host.reg_dfd >= 0 && usim_registry_has_entries(&c->host));
         if (states) {
-            LOG_ERR(ENGINE, "usim_state: registry: registry.meta is missing while USIM states "
-                    "exist: run vlte usim recover (root)");
+            usim_refusal("usim_state: registry: registry.meta is %s while USIM states "
+                         "exist: run vlte usim recover --rebuild-registry (root)",
+                         r == USIM_ST_REGISTRY ? "invalid" : "missing");
             return USIM_ST_REGISTRY;
         }
-        LOG_ERR(ENGINE, "usim_state: migration_pending: this host is not set up for durable "
+        if (r == USIM_ST_REGISTRY) {
+            usim_refusal("usim_state: registry: registry.meta is invalid and no USIM state "
+                         "proves this USIM's status: vlte usim reprovision --new-secrets "
+                         "(root)");
+            return r;
+        }
+        usim_refusal("usim_state: migration_pending: this host is not set up for durable "
                 "USIM state: run vlte usim setup-host, then vlte usim migrate or "
                 "vlte usim provision --new-usim");
-        return r;
-    }
-    if (r == USIM_ST_REGISTRY) {
-        LOG_ERR(ENGINE, "usim_state: registry: registry.meta is invalid: "
-                "run vlte usim recover (root)");
         return r;
     }
     if (r != USIM_ST_OK)
@@ -450,7 +455,7 @@ static enum usim_st_err ctx_open(struct ctx *c, const struct usim_paths *p, cons
     c->meta_ok = true;
     r = usim_lock_usim(&c->host, c->name, &c->lock_fd);
     if (r == USIM_ST_LOCKED)
-        LOG_ERR(ENGINE, "usim_state: locked: imsi %s is in use by another instance", imsi);
+        usim_refusal("usim_state: locked: imsi %s is in use by another instance", imsi);
     if (r != USIM_ST_OK)
         return r;
     unsigned foreign = usim_entry_tmp_cleanup(&c->host, c->name);
@@ -472,7 +477,7 @@ static enum usim_st_err ctx_entry(struct ctx *c, const char *imsi, struct usim_e
     enum usim_st_err r = usim_entry_read(&c->host, c->name, e, &owner);
     *have = r == USIM_ST_OK;
     if (r == USIM_ST_FOREIGN_OWNER) {
-        LOG_ERR(ENGINE, "usim_state: foreign_owner: the registry entry of imsi %s belongs to "
+        usim_refusal("usim_state: foreign_owner: the registry entry of imsi %s belongs to "
                 "uid %u: run vlte usim transfer (root), or vlte usim evict if it is not "
                 "this USIM's", imsi, (unsigned)owner);
         return r;
@@ -481,7 +486,7 @@ static enum usim_st_err ctx_entry(struct ctx *c, const char *imsi, struct usim_e
         return r;
     enum usim_st_err o = usim_lock_check_owner(&c->host, c->lock_fd, *have, owner);
     if (o != USIM_ST_OK) {
-        LOG_ERR(ENGINE, "usim_state: foreign_owner: lock-%s belongs to another uid", c->name);
+        usim_refusal("usim_state: foreign_owner: lock-%s belongs to another uid", c->name);
         return o;
     }
     return r;
@@ -515,7 +520,7 @@ enum usim_st_err usim_state_open(struct usim_state **out, const struct usim_path
     if (r != USIM_ST_OK)
         goto fail;
     if (usim_meta_fate(&c.meta, c.name) == USIM_META_BLOCKED) {
-        LOG_ERR(ENGINE, "usim_state: blocked: imsi %s was excluded at migration: "
+        usim_refusal("usim_state: blocked: imsi %s was excluded at migration: "
                 "vlte usim reprovision --new-secrets (or, lab only, "
                 "vlte usim provision --lab-zero-sqn)", imsi);
         r = USIM_ST_BLOCKED;
@@ -524,23 +529,23 @@ enum usim_st_err usim_state_open(struct usim_state **out, const struct usim_path
     r = ctx_entry(&c, imsi, &e, &have);
     if (r == USIM_ST_NEVER_PROVISIONED) {
         if (state_exists(c.sd_fd, c.name)) {
-            LOG_ERR(ENGINE, "usim_state: registry: imsi %s has a state but no registry entry: "
+            usim_refusal("usim_state: registry: imsi %s has a state but no registry entry: "
                     "its lease is unknown: vlte usim reprovision --new-secrets", imsi);
             r = USIM_ST_REGISTRY;
         } else {
-            LOG_ERR(ENGINE, "usim_state: never_provisioned: imsi %s has no USIM state: "
+            usim_refusal("usim_state: never_provisioned: imsi %s has no USIM state: "
                     "vlte usim provision --new-usim (a USIM never used anywhere) or "
                     "vlte usim migrate (a USIM already used)", imsi);
         }
         goto fail;
     }
     if (r == USIM_ST_REGISTRY)
-        LOG_ERR(ENGINE, "usim_state: registry: the registry entry of imsi %s is unreadable: "
+        usim_refusal("usim_state: registry: the registry entry of imsi %s is unreadable: "
                 "its lease is unknown: vlte usim reprovision --new-secrets", imsi);
     if (r != USIM_ST_OK)
         goto fail;
     if (!vlte_crypto_equal(e.id, id, 16)) {
-        LOG_ERR(ENGINE, "usim_state: identity: the configured K/OPc of imsi %s do not match "
+        usim_refusal("usim_state: identity: the configured K/OPc of imsi %s do not match "
                 "its registered USIM: vlte usim reprovision --new-secrets", imsi);
         r = USIM_ST_IDENTITY;
         goto fail;
@@ -550,7 +555,7 @@ enum usim_st_err usim_state_open(struct usim_state **out, const struct usim_path
         goto fail;
     if (strcmp(here.state_dir, e.state_dir) != 0 || here.dir_dev != e.dir_dev ||
         here.dir_ino != e.dir_ino) {
-        LOG_ERR(ENGINE, "usim_state: moved: imsi %s is registered with another state "
+        usim_refusal("usim_state: moved: imsi %s is registered with another state "
                 "directory: vlte usim transfer (root) or vlte usim recover", imsi);
         r = USIM_ST_MOVED;
         goto fail;
@@ -564,11 +569,11 @@ enum usim_st_err usim_state_open(struct usim_state **out, const struct usim_path
     if (r == USIM_ST_OK && (!vlte_crypto_equal(st->s.id, id, 16) || strcmp(st->s.imsi, imsi)))
         r = USIM_ST_IDENTITY;
     if (r == USIM_ST_LOST || r == USIM_ST_CORRUPT || r == USIM_ST_VERSION)
-        LOG_ERR(ENGINE, "usim_state: %s: the USIM state of imsi %s is %s: run vlte usim "
+        usim_refusal("usim_state: %s: the USIM state of imsi %s is %s: run vlte usim "
                 "recover", usim_st_err_name(r), imsi,
                 r == USIM_ST_LOST ? "missing" : "invalid");
     else if (r == USIM_ST_IDENTITY)
-        LOG_ERR(ENGINE, "usim_state: identity: the USIM state of imsi %s is another USIM's: "
+        usim_refusal("usim_state: identity: the USIM state of imsi %s is another USIM's: "
                 "run vlte usim recover", imsi);
     if (r != USIM_ST_OK) {
         free(st);
@@ -588,7 +593,7 @@ enum usim_st_err usim_state_open(struct usim_state **out, const struct usim_path
         ne.lease = usim_lease_bound(m);
         ne.generation++;
         if (ne.lease <= m) {   /* not reached while decode bounds the slots below 2^43 */
-            LOG_ERR(ENGINE, "usim_state: exhausted: imsi %s has no sequence numbers left: "
+            usim_refusal("usim_state: exhausted: imsi %s has no sequence numbers left: "
                     "vlte usim reprovision --new-secrets", imsi);
             r = USIM_ST_EXHAUSTED;
         } else {
@@ -614,6 +619,42 @@ fail:
 wipe:
     vlte_crypto_cleanse(&e, sizeof(e));
     vlte_crypto_cleanse(&here, sizeof(here));
+    return r;
+}
+
+/* A refusal the module gave no line for (an I/O error, an access refused
+ * before any check could name the file). */
+static void refusal_default(enum usim_st_err r)
+{
+    switch (r) {
+    case USIM_ST_PERM:
+        usim_refusal("usim_state: perm: the state directory, the USIM registry or the USIM "
+                     "locks cannot be reached: the account must be in group %s and the "
+                     "state directory its own (0700)", USIM_GROUP);
+        break;
+    case USIM_ST_IO:
+        usim_refusal("usim_state: usim_state_io: reading the USIM state or the registry "
+                     "failed: check the state directory and the registry, then ask again");
+        break;
+    default:
+        usim_refusal("usim_state: %s: the USIM state was not opened", usim_st_err_name(r));
+        break;
+    }
+}
+
+enum usim_st_err usim_state_open_quiet(struct usim_state **out, const struct usim_paths *p,
+                                       const char *imsi, const uint8_t id[16],
+                                       char *report, size_t cap)
+{
+    if (!report || !cap)
+        return usim_state_open(out, p, imsi, id);
+    usim_refusal_capture(report, cap);
+    enum usim_st_err r = usim_state_open(out, p, imsi, id);
+    if (r != USIM_ST_OK && !usim_refusal_captured())
+        refusal_default(r);
+    usim_refusal_capture(NULL, 0);
+    if (r == USIM_ST_OK)
+        report[0] = '\0';
     return r;
 }
 
@@ -665,13 +706,13 @@ enum usim_st_err usim_state_provision(const struct usim_paths *p, const char *im
         goto out;
     int fate = usim_meta_fate(&c.meta, c.name);
     if (how->how == USIM_PROV_MIGRATE && c.meta.migration_done) {
-        LOG_ERR(ENGINE, "usim_state: migrate refused: migration is already done on this host");
+        usim_refusal("usim_state: migrate refused: migration is already done on this host");
         r = USIM_ST_REGISTERED;
         goto out;
     }
     r = ctx_entry(&c, imsi, &e, &have);
     if (r == USIM_ST_REGISTRY)
-        LOG_ERR(ENGINE, "usim_state: registry: the registry entry of imsi %s is unreadable: "
+        usim_refusal("usim_state: registry: the registry entry of imsi %s is unreadable: "
                 "its lease is unknown: vlte usim reprovision --new-secrets", imsi);
     if (r != USIM_ST_OK && r != USIM_ST_NEVER_PROVISIONED)
         goto out;
@@ -695,26 +736,26 @@ enum usim_st_err usim_state_provision(const struct usim_paths *p, const char *im
     case USIM_PROV_LAB_ZERO:
     case USIM_PROV_MIGRATE:
         if (have) {
-            LOG_ERR(ENGINE, "usim_state: registered: imsi %s is already registered; %s refused "
+            usim_refusal("usim_state: registered: imsi %s is already registered; %s refused "
                     "(no override): vlte usim recover or reprovision --new-secrets", imsi,
                     how_name(how->how));
             r = USIM_ST_REGISTERED;
             goto out;
         }
         if (fate == USIM_META_BLOCKED && how->how != USIM_PROV_LAB_ZERO) {
-            LOG_ERR(ENGINE, "usim_state: blocked: imsi %s was excluded at migration: "
+            usim_refusal("usim_state: blocked: imsi %s was excluded at migration: "
                     "vlte usim reprovision --new-secrets", imsi);
             r = USIM_ST_BLOCKED;
             goto out;
         }
         if (fate == USIM_META_MIGRATED && how->how == USIM_PROV_NEW_DECLARED) {
-            LOG_ERR(ENGINE, "usim_state: registered: imsi %s was covered by the migration; "
+            usim_refusal("usim_state: registered: imsi %s was covered by the migration; "
                     "provision --new-usim refused", imsi);
             r = USIM_ST_REGISTERED;
             goto out;
         }
         if (state_file) {
-            LOG_ERR(ENGINE, "usim_state: registry: imsi %s has a state but no registry entry: "
+            usim_refusal("usim_state: registry: imsi %s has a state but no registry entry: "
                     "its lease is unknown: vlte usim reprovision --new-secrets", imsi);
             r = USIM_ST_REGISTRY;
             goto out;
@@ -731,13 +772,13 @@ enum usim_st_err usim_state_provision(const struct usim_paths *p, const char *im
         break;
     case USIM_PROV_REPROVISION_NEW_SECRETS:
         if (have && vlte_crypto_equal(e.id, id, 16)) {
-            LOG_ERR(ENGINE, "usim_state: identity: reprovision --new-secrets needs a changed "
+            usim_refusal("usim_state: identity: reprovision --new-secrets needs a changed "
                     "K or OPc for imsi %s", imsi);
             r = USIM_ST_IDENTITY;
             goto out;
         }
         if (!have && !entry_file && fate != USIM_META_BLOCKED) {
-            LOG_ERR(ENGINE, "usim_state: never_provisioned: imsi %s is not registered", imsi);
+            usim_refusal("usim_state: never_provisioned: imsi %s is not registered", imsi);
             r = USIM_ST_NEVER_PROVISIONED;
             goto out;
         }
@@ -753,13 +794,13 @@ enum usim_st_err usim_state_provision(const struct usim_paths *p, const char *im
         /* Only a valid entry proves a bound (its lease B); without one the
          * SQN history is uncertain (owner ruling 2026-12-14). */
         if (!have) {
-            LOG_ERR(ENGINE, "usim_state: registry: imsi %s: the registry entry is lost: its lease "
+            usim_refusal("usim_state: registry: imsi %s: the registry entry is lost: its lease "
                     "is unknown: recover refused; vlte usim reprovision --new-secrets", imsi);
             r = USIM_ST_REGISTRY;
             goto out;
         }
         if (!vlte_crypto_equal(e.id, id, 16)) {
-            LOG_ERR(ENGINE, "usim_state: identity: the registry entry of imsi %s is "
+            usim_refusal("usim_state: identity: the registry entry of imsi %s is "
                     "another USIM's", imsi);
             r = USIM_ST_IDENTITY;
             goto out;
@@ -793,7 +834,7 @@ enum usim_st_err usim_state_provision(const struct usim_paths *p, const char *im
         if (r == USIM_ST_OK)
             r = usim_meta_set_fate(&c.host, c.name, USIM_META_MIGRATED);
         if (r == USIM_ST_PERM)
-            LOG_ERR(ENGINE, "usim_state: perm: releasing blocked imsi %s writes registry.meta: "
+            usim_refusal("usim_state: perm: releasing blocked imsi %s writes registry.meta: "
                     "run %s as root; nothing changed", imsi, how_name(how->how));
         if (r != USIM_ST_OK)
             goto out;
@@ -873,7 +914,7 @@ enum usim_st_err usim_state_accept(struct usim_state *st, const uint8_t rand[16]
         return USIM_ST_BASE;
     uint64_t seq = sqn_seq(sqn);
     if (seq >= USIM_SEQ_LIMIT - 1) {
-        LOG_ERR(ENGINE, "usim_state: exhausted: no sequence number left after this one; "
+        usim_refusal("usim_state: exhausted: no sequence number left after this one; "
                 "AKA refused: vlte usim reprovision --new-secrets");
         return USIM_ST_EXHAUSTED;
     }
@@ -955,7 +996,7 @@ enum usim_st_err usim_state_learn_akav2(struct usim_state *st, const char *impi,
     warn_reduced(st);
     st->learn_pending = r != USIM_ST_OK;
     if (r != USIM_ST_OK)
-        LOG_ERR(ENGINE, "usim_state: usim_state_io: the learned AKAv2 preference is kept in "
+        usim_refusal("usim_state: usim_state_io: the learned AKAv2 preference is kept in "
                 "memory only (pending, not durable)");
     return r;
 }
