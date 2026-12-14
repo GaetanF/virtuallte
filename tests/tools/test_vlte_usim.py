@@ -372,6 +372,85 @@ class UsimHost(unittest.TestCase):
                           "--instance", name, "test-aka", str(seq))
         return proc.returncode, (proc.stdout + proc.stderr).strip()
 
+    def migrated_then_lost(self, resume):
+        """Re-review R-I1 through the CLI: ue1 migrated at SEQ 500 (and ue3
+        with --resume, so that a migrated USIM is skipped), ue2 not; ue1
+        authenticates at SEQ 1000, then loses its entry and its state."""
+        lines = {IMSI1: "000000003e80", IMSI2: "000000002000"}
+        if resume:
+            self.write_conf("ue3", IMSI3, K3)
+            os.makedirs(self.state_dir("ue3"), mode=0o700)
+            lines = {IMSI1: "000000003e80", IMSI3: "000000003000", IMSI2: "000000002000"}
+        self.partial_migrate(lines, fail="lock_instance:%d" % (3 if resume else 2))
+        self.assertEqual(len(self.entries()), 2 if resume else 1)
+        self.assertEqual(self.aka("ue1", 1000), (0, "fresh: accepted"))
+        self.lose("ue1", IMSI1)
+        # The same SQN file, a seedable USIM (ue2) first: nothing is seeded.
+        order = {IMSI2: "000000002000", IMSI1: "000000003e80"}
+        if resume:
+            order[IMSI3] = "000000003000"
+        self.migrate_file(order)
+
+    def check_lost_refused(self, resume):
+        extra = ("--resume",) if resume else ()
+        proc = self.refused_unchanged(*self.migrate_words(*extra), code=1)
+        self.assertIn("imsi %s (instance ue1) was migrated" % IMSI1, proc.stderr)
+        self.assertIn("reprovision --new-secrets", proc.stderr)
+        self.assertIn("nothing changed", proc.stderr)
+        self.assertFalse(os.path.exists(self.entry_of(IMSI2)))
+        # SEQ 1000 is never fresh again: the USIM state stays refused.
+        code, out = self.aka("ue1", 1000)
+        self.assertEqual(code, 1)
+        self.assertIn("reprovision --new-secrets", out)
+        return proc
+
+    def test_usim_migrate_never_reseeds_a_migrated_usim_whose_entry_is_lost(self):
+        """Re-review R-I1, plain migrate: refused before any write (case 4),
+        the durable tree unchanged; both exits it names are accepted."""
+        self.migrated_then_lost(resume=False)
+        proc = self.check_lost_refused(resume=False)
+        self.assertIn("then vlte usim migrate again", proc.stderr)
+        # Exit 1: --exclude it (blocked until its secrets are renewed).
+        self.migrate_file({IMSI2: "000000002000"})
+        proc = self.vlte(*self.migrate_words("--exclude", IMSI1), ok=True)
+        self.assertIn("migration done", proc.stdout)
+        proc = self.refused_unchanged("usim", "provision", "--new-usim", IMSI1, "confirm",
+                                      code=1)
+        self.assertIn("blocked", proc.stderr)
+        self.assertEqual(self.aka("ue1", 1000)[0], 1)
+
+    def test_usim_migrate_resume_never_reseeds_a_migrated_usim_whose_entry_is_lost(self):
+        """Re-review R-I1, --resume (another migrated USIM is skipped):
+        refused before any write; then the other exit, new secrets."""
+        self.migrated_then_lost(resume=True)
+        proc = self.check_lost_refused(resume=True)
+        self.assertIn("then vlte usim migrate --resume again", proc.stderr)
+        self.check_lost_refused(resume=False)
+        # Exit 2: new secrets, and the file without it.
+        self.write_conf("ue1", IMSI1, "0f" * 16)
+        self.vlte("-i", "ue1", "usim", "reprovision", "--new-secrets", "confirm", ok=True)
+        self.migrate_file({IMSI2: "000000002000", IMSI3: "000000003000"})
+        proc = self.vlte(*self.migrate_words("--resume"), ok=True)
+        self.assertIn("imsi %s: already migrated: skipped" % IMSI3, proc.stdout)
+        self.assertIn("imsi %s: migrated" % IMSI2, proc.stdout)
+        self.assertIn("imsi %s: already provisioned (origin reprovisioned)" % IMSI1,
+                      proc.stdout)
+        self.assertEqual(self.aka("ue1", 1), (0, "fresh: accepted"))
+
+    def test_usim_migrate_failed_after_the_record_is_case_4(self):
+        """A seeding that fails after the module recorded the USIM migrated
+        (its entry write fails): that USIM is case 4, never resumed (the
+        fix report's deviation, true since R-I1); its exit is accepted."""
+        self.partial_migrate(fail="entry_tmp:2")
+        self.assertEqual(len(self.entries()), 1)
+        proc = self.refused_unchanged(*self.migrate_words("--resume"), code=1)
+        self.assertIn("imsi %s (instance ue2) was migrated" % IMSI2, proc.stderr)
+        self.write_conf("ue2", IMSI2, "0e" * 16)
+        self.vlte("-i", "ue2", "usim", "reprovision", "--new-secrets", "confirm", ok=True)
+        self.migrate_file({IMSI1: "000000001000"})
+        proc = self.vlte(*self.migrate_words("--resume"), ok=True)
+        self.assertIn("migration done", proc.stdout)
+
     def test_usim_migrate_partial_then_resume(self):
         """Review M-3: a partial migrate is completed by --resume (the
         migrated USIM skipped, the other seeded, migration done last); a

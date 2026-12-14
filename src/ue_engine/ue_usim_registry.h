@@ -146,6 +146,11 @@ enum usim_st_err usim_registry_entry_check(const struct usim_paths *p, const cha
  * MIGRATION_PENDING (absent) or REGISTRY (invalid). Reads only. */
 enum usim_st_err usim_registry_meta_state(const struct usim_paths *p, bool *migration_done);
 
+/* The fate registry.meta records for imsi (0: none; USIM_META_*), read
+ * only: OK, MIGRATION_PENDING (absent) or REGISTRY (invalid; *fate 0). */
+enum usim_st_err usim_registry_meta_fate(const struct usim_paths *p, const char *imsi,
+                                         int *fate);
+
 /* vlte usim recover --rebuild-registry (root, amendment 2026-12-14 case 3).
  * Only when registry.meta is missing or invalid. A missing registry.meta
  * with no entry and no state file of a configured USIM (cfg[i].state_dir)

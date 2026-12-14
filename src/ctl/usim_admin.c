@@ -587,7 +587,10 @@ static struct inst *configured_imsi(const char *imsi)
  * instance runs. G11: verified semantics or a note. Every state directory
  * to seed exists. Then each USIM is seeded, and "migration done" is
  * recorded last. --resume completes a partial migrate: a listed USIM whose
- * valid entry is migrated is skipped; a plain re-run is refused. */
+ * valid entry is migrated is skipped; a plain re-run is refused. A USIM
+ * registry.meta records (migrated, or provisioned here) without a valid
+ * entry is case 4, refused before any write, plain or --resume
+ * (re-review R-I1). */
 static int migrate(int argc, char **argv)
 {
     const char *sqn_file = NULL, *note = NULL, *excl[SQN_LINES];
@@ -704,6 +707,10 @@ static int migrate(int argc, char **argv)
     /* Each configured USIM: its entry decides. */
     bool seed[INST_MAX] = { false }, skipped_any = false;
     char unlisted[1024] = "";
+    const struct inst *lost[INST_MAX];
+    int lost_fate[INST_MAX];
+    size_t nlost = 0;
+    const char *partial = NULL;
     for (size_t i = 0; i < g_n; i++) {
         struct inst *in = &g_inst[i];
         const char *imsi = in->cfg.sim.imsi;
@@ -718,6 +725,20 @@ static int migrate(int argc, char **argv)
         r = usim_registry_entry_check(&g_p, imsi, in->id, &origin);
         usim_refusal_capture(NULL, 0);
         if (r == USIM_ST_NEVER_PROVISIONED) {
+            /* Re-review R-I1: no entry, but registry.meta records it
+             * (migrated, or provisioned here): case 4, never seeded again,
+             * listed or not; excluded, it is blocked, the same exit. */
+            int fate = 0;
+            if (usim_registry_meta_fate(&g_p, imsi, &fate) != USIM_ST_OK) {
+                fprintf(stderr, "error: registry: registry.meta could not be read again; "
+                        "nothing changed: retry\n");
+                return 1;
+            }
+            if (!excluded && (fate == USIM_META_MIGRATED || fate == USIM_META_KNOWN)) {
+                lost_fate[nlost] = fate;
+                lost[nlost++] = in;
+                continue;
+            }
             if (listed) {
                 seed[i] = true;
             } else if (!excluded) {
@@ -741,11 +762,10 @@ static int migrate(int argc, char **argv)
             return 1;
         }
         if (origin == USIM_ORIGIN_MIGRATED && !resume) {
-            fprintf(stderr, "error: registered: a partial migrate is in place (imsi %s is "
-                    "migrated, migration is not done): complete it with vlte usim migrate "
-                    "--resume, with the same SQN file and options; nothing changed\n",
-                    imsi);
-            return 1;
+            /* Reported after every USIM is classified: a lost one first. */
+            if (!partial)
+                partial = imsi;
+            continue;
         }
         if (listed && origin != USIM_ORIGIN_MIGRATED) {
             fprintf(stderr, "error: registered: imsi %s is already provisioned (origin %s): "
@@ -755,6 +775,25 @@ static int migrate(int argc, char **argv)
         }
         if (listed)
             skipped_any = true;
+    }
+    for (size_t i = 0; i < nlost; i++)
+        fprintf(stderr, "error: registry: imsi %s (instance %s) was %s on this host and its "
+                "registry entry is lost: its lease is unknown: migrate never seeds it again: "
+                "renew its secrets (vlte usim -i %s reprovision --new-secrets confirm, root) "
+                "and remove it from %s, or --exclude it (blocked until its secrets are "
+                "renewed), then vlte usim migrate%s again\n", lost[i]->cfg.sim.imsi,
+                lost[i]->name, lost_fate[i] == USIM_META_MIGRATED ? "migrated" : "provisioned",
+                lost[i]->name, sqn_file, skipped_any || partial ? " --resume" : "");
+    if (nlost) {
+        fprintf(stderr, "error: migrate refused before any write; nothing changed\n");
+        return 1;
+    }
+    if (partial) {
+        fprintf(stderr, "error: registered: a partial migrate is in place (imsi %s is "
+                "migrated, migration is not done): complete it with vlte usim migrate "
+                "--resume, with the same SQN file and options; nothing changed\n",
+                partial);
+        return 1;
     }
     if (unlisted[0]) {
         fprintf(stderr, "error: migrate: configured but neither in %s nor --exclude: %s\n",

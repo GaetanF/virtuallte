@@ -1211,6 +1211,28 @@ enum usim_st_err usim_registry_meta_state(const struct usim_paths *p, bool *migr
     return r;
 }
 
+enum usim_st_err usim_registry_meta_fate(const struct usim_paths *p, const char *imsi,
+                                         int *fate)
+{
+    struct usim_host h;
+    struct usim_meta m;
+    char name[33];
+    *fate = 0;
+    if (!usim_imsi_ok(imsi))
+        return USIM_ST_BASE;
+    enum usim_st_err r = usim_host_open(p, &h);
+    if (r != USIM_ST_OK)
+        return r;
+    r = usim_meta_read(&h, &m);
+    if (r == USIM_ST_OK) {
+        usim_state_name(imsi, name);
+        *fate = usim_meta_fate(&m, name);
+    }
+    usim_meta_free(&m);
+    usim_host_close(&h);
+    return r;
+}
+
 /* True when a configured USIM's state directory holds its state file
  * (whatever it holds): a USIM state exists on this host. */
 static bool cfg_state_exists(const struct usim_configured *c)
