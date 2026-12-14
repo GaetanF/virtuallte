@@ -246,6 +246,57 @@ static void test_check_does_not_record(void)
     CHECK(sqn_ms_is(&s, 7, 6));
 }
 
+/* A refused check, on the C.2.1 path and on the C.2.2 path, leaves the
+ * struct unchanged. */
+static void test_refused_check_does_not_change_state(void)
+{
+    struct usim_sqn s, before;
+
+    usim_sqn_init(&s, NULL);
+    accept_at(&s, 1000, 6);
+    accept_at(&s, 20, 11);
+    memcpy(&before, &s, sizeof s);
+    /* C.2.1: more than Delta above the highest SEQ, on a fresh slot. */
+    CHECK(check_at(&s, 1000 + USIM_SQN_DELTA + 1, 0) == USIM_SQN_SYNC_FAILURE);
+    /* C.2.2: replay and lower SEQ at the same IND. */
+    CHECK(check_at(&s, 1000, 6) == USIM_SQN_SYNC_FAILURE);
+    CHECK(check_at(&s, 19, 11) == USIM_SQN_SYNC_FAILURE);
+    CHECK(memcmp(&before, &s, sizeof s) == 0);
+    CHECK(sqn_ms_is(&s, 1000, 6));
+}
+
+/* IND 31 is a slot of its own. */
+static void test_ind_31(void)
+{
+    struct usim_sqn s;
+
+    usim_sqn_init(&s, NULL);
+    accept_at(&s, 5, 31);
+    CHECK(s.seq_ms[31] == 5);
+    CHECK(check_at(&s, 5, 31) == USIM_SQN_SYNC_FAILURE);
+    CHECK(check_at(&s, 5, 30) == USIM_SQN_FRESH);
+    CHECK(check_at(&s, 5, 0) == USIM_SQN_FRESH);
+    CHECK(sqn_ms_is(&s, 5, 31));
+}
+
+/* SEQ 2^43 - 1 at IND 31: SQN = ffffffffffff, split and rebuilt exactly. */
+static void test_top_of_range(void)
+{
+    const uint64_t top = (1ull << (48 - USIM_SQN_IND_BITS)) - 1;
+    struct usim_sqn s;
+    uint8_t seed[6], got[6], want[6];
+
+    mk_sqn(top - 5, 31, seed);
+    usim_sqn_init(&s, seed);
+    accept_at(&s, top, 31);
+    CHECK(s.seq_ms[31] == top);
+    CHECK(check_at(&s, top, 31) == USIM_SQN_SYNC_FAILURE);
+    CHECK(check_at(&s, top, 30) == USIM_SQN_FRESH);
+    usim_sqn_ms(&s, got);
+    unhex("ffffffffffff", want, sizeof want);
+    CHECK(memcmp(got, want, 6) == 0);
+}
+
 /* TS 35.208 test set 1. */
 #define SET1_K    "465b5ce8b199b49faa5f0a2ee238a6bc"
 #define SET1_OPC  "cd63cb71954a9f4e48a5994e37a02baf"
@@ -298,6 +349,31 @@ static void test_auts_vector(void)
     CHECK(memcmp(r.mac_s, auts + 6, 8) != 0);
 }
 
+/* A NULL argument fails with -1 and leaves auts untouched. ue_milenage_compute
+ * itself fails only on NULL arguments, which usim_auts rejects first, so its
+ * own failure branch cannot be reached from here. */
+static void test_auts_null_arguments(void)
+{
+    uint8_t k[16], opc[16], rand[16], sqn_ms[6], auts[14], fill[14];
+
+    unhex(SET1_K, k, sizeof k);
+    unhex(SET1_OPC, opc, sizeof opc);
+    unhex(SET1_RAND, rand, sizeof rand);
+    mk_sqn(12345, 7, sqn_ms);
+    memset(fill, 0x5a, sizeof fill);
+
+    memcpy(auts, fill, sizeof auts);
+    CHECK(usim_auts(NULL, opc, rand, sqn_ms, auts) == -1);
+    CHECK(memcmp(auts, fill, sizeof auts) == 0);
+    CHECK(usim_auts(k, NULL, rand, sqn_ms, auts) == -1);
+    CHECK(memcmp(auts, fill, sizeof auts) == 0);
+    CHECK(usim_auts(k, opc, NULL, sqn_ms, auts) == -1);
+    CHECK(memcmp(auts, fill, sizeof auts) == 0);
+    CHECK(usim_auts(k, opc, rand, NULL, auts) == -1);
+    CHECK(memcmp(auts, fill, sizeof auts) == 0);
+    CHECK(usim_auts(k, opc, rand, sqn_ms, NULL) == -1);
+}
+
 int main(void)
 {
     RUN(test_initial_zero_array_refuses_seq0);
@@ -312,7 +388,11 @@ int main(void)
     RUN(test_delta_bound);
     RUN(test_sqn_ms_is_highest_accepted_anywhere);
     RUN(test_check_does_not_record);
+    RUN(test_refused_check_does_not_change_state);
+    RUN(test_ind_31);
+    RUN(test_top_of_range);
     RUN(test_auts_vector);
+    RUN(test_auts_null_arguments);
 
     if (failures) {
         fprintf(stderr, "ue_usim_sqn_test: %d check(s) FAILED\n", failures);
