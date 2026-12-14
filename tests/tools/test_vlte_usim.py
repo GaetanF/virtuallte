@@ -1214,15 +1214,17 @@ class UsimHost(unittest.TestCase):
     def test_renewal_then_old_secrets_never_replay_cli(self):
         """A2-I1 (I2c): the renewal the exhausted refusal documents (new
         secrets K3 configured, evict, reprovision), then the old K1 back
-        through the identity refusal's exit: evict recorded K1's lease, the
-        reprovision seeds K1 from it, SEQ 70000 is never fresh again."""
+        through the identity refusal's exit: evict recorded K1's lease, so
+        K3 starts from 0 (fix round 6) and the reprovision seeds K1 from
+        that record: SEQ 70000 is never fresh again for K1."""
         self.provisioned()
         self.assertEqual(self.aka("ue1", 70000), (0, "fresh: accepted"))
         self.write_conf("ue1", IMSI1, K3)
         self.vlte("-i", "ue1", "usim", "evict", IMSI1, "confirm", ok=True)
         self.vlte("-i", "ue1", "usim", "reprovision", "--new-secrets", "confirm", ok=True)
-        # Case 4 seeds K3 from the USIM state it found (K1's).
-        self.assert_replay_refused(self.aka("ue1", 70000))
+        # Fix round 6: evict recorded K1's lease, so case 4 does not
+        # inherit K1's state: K3 starts from 0 (its SEQs are its own).
+        self.assertEqual(self.aka("ue1", 1), (0, "fresh: accepted"))
         self.assertEqual(self.aka("ue1", 70010), (0, "fresh: accepted"))
         self.write_conf("ue1", IMSI1, K1)
         code, out = self.aka("ue1", 70000)

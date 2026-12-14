@@ -1105,13 +1105,22 @@ static enum usim_st_err provision(const struct usim_paths *p, const char *imsi,
          *   IMSI since it was written, whichever identity it held
          *   (adversarial review A-I2: "another identity" proves nothing);
          * - the highest SEQ_MS of a readable state of this IMSI, whatever
-         *   its identity (fix round 5, case 4 included).
+         *   its identity (fix round 5), except in case 4 when registry.meta
+         *   records that identity's lease: the record bounds it (seeded
+         *   above it if it ever comes back), so a renewal after a real
+         *   exhaustion starts from 0 (fix round 6). Its lease unknown, or
+         *   no record: inherited (fail-closed).
          * The network resyncs by AUTS. From 0 only when none is known. */
         floor_v = vi >= 0 ? c.meta.ids[vi].lease : 0;
         seed = floor_v;
         if (have && e.lease > seed)
             seed = e.lease;
-        if (old_held && seq_max(&old.sqn) > seed)
+        bool inherit = old_held;
+        if (old_held && !have) {
+            int k = usim_meta_id_find(&c.meta, c.name, old.id);
+            inherit = k < 0 || c.meta.ids[k].lease == USIM_LEASE_UNKNOWN;
+        }
+        if (inherit && seq_max(&old.sqn) > seed)
             seed = seq_max(&old.sqn);
         if (seed >= USIM_SEQ_LIMIT - 1) {
             if (floor_v >= USIM_SEQ_LIMIT - 1)

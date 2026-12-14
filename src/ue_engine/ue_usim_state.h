@@ -99,8 +99,10 @@ struct usim_prov { enum usim_prov_how how; const uint8_t *sqn_ms; /* migrate see
  * IMSI whatever its identity; lease that + 2^16, EXHAUSTED at 2^43 - 1; the
  * network resyncs by AUTS (adversarial review A-I2, re-check A2-I1).
  * Without a valid entry it is a per-USIM root statement that the secrets
- * are new (stored: "previous entry: lost"), seeded the same way (case 4:
- * from 0 only when nothing is known). Secrets registry.meta knows with an
+ * are new (stored: "previous entry: lost"), seeded the same way, except
+ * that a state of an identity whose lease registry.meta records is not
+ * inherited (that record bounds it; fix round 6); from 0 only when nothing
+ * is known. Secrets registry.meta knows with an
  * unknown lease (they held the entry when it was lost, or a command stopped
  * before recording them) are refused (IDENTITY: new secrets). Every
  * reprovision marks the state akav2_unknown (A-M3). It is refused

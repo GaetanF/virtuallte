@@ -5849,8 +5849,8 @@ static void id_of(unsigned n, uint8_t id[16]);
  * case 4). Close to the bound, the lease saturates at 2^43. Fix round 5
  * (A2-I1): that exit taken with the old secrets ID1 (retired with their
  * lease) never brings SEQ 1 back; taken with genuinely new secrets, they
- * start above the highest SEQ_MS of the state they find (case 4 seeds
- * from any readable state of the IMSI). */
+ * start from 0 (fix round 6: the state they find is of an identity whose
+ * lease evict recorded). */
 static void test_reprovision_exhausted_names_evict_then_reprovision(void)
 {
     struct tree t;
@@ -5875,13 +5875,14 @@ static void test_reprovision_exhausted_names_evict_then_reprovision(void)
     CHECK_EQ(prov(&t.p, IMSI1, ID1, USIM_PROV_REPROVISION_NEW_SECRETS, NULL, NULL), USIM_ST_OK);
     CHECK_EQ(use_at(&t.p, IMSI1, ID1, 1, 1, 0), USIM_ST_BASE);
     CHECK_EQ(use_at(&t.p, IMSI1, ID1, 1, USIM_SEQ_LIMIT - 5, 0), USIM_ST_OK);
-    /* With genuinely new secrets: above the state found (SEQ_MS 2^43 - 5). */
+    /* With genuinely new secrets: evict recorded ID1's lease, so they do
+     * not inherit its state (fix round 6): from 0. */
     uint8_t k3[16];
     id_of(3, k3);
     CHECK_EQ(usim_registry_evict(&t.p, IMSI1, k3), USIM_ST_OK);
     CHECK_EQ(prov(&t.p, IMSI1, k3, USIM_PROV_REPROVISION_NEW_SECRETS, NULL, NULL), USIM_ST_OK);
-    CHECK_EQ(use_at(&t.p, IMSI1, k3, 1, USIM_SEQ_LIMIT - 5, 0), USIM_ST_BASE);
-    CHECK_EQ(use_at(&t.p, IMSI1, k3, 1, USIM_SEQ_LIMIT - 3, 0), USIM_ST_OK);
+    CHECK_EQ(lease_of(&t, IMSI1), USIM_LEASE_STEP);
+    CHECK_EQ(use_at(&t.p, IMSI1, k3, 1, 1, 0), USIM_ST_OK);
     tree_free(&t);
     tree_new(&t);
     tree_host(&t);
@@ -6242,9 +6243,12 @@ static void test_renewal_then_old_secrets_seeded_above(void)
     uint64_t b = lease_of(&t, IMSI1);
     CHECK(b > 70000);
     CHECK_EQ(usim_registry_evict(&t.p, IMSI1, k3), USIM_ST_OK);
+    /* Fix round 6: evict recorded K1's lease, so K3 (case 4) does not
+     * inherit K1's state: it starts from 0. */
     CHECK_EQ(prov(&t.p, IMSI1, k3, USIM_PROV_REPROVISION_NEW_SECRETS, NULL, NULL), USIM_ST_OK);
-    check_seeded(&t.p, IMSI1, k3, 70000, 1, 70000);
-    CHECK_EQ(use_at(&t.p, IMSI1, k3, 2, 70010, 0), USIM_ST_OK);
+    CHECK_EQ(lease_of(&t, IMSI1), USIM_LEASE_STEP);
+    CHECK_EQ(use_at(&t.p, IMSI1, k3, 2, 1, 0), USIM_ST_OK);
+    CHECK_EQ(use_at(&t.p, IMSI1, k3, 4, 70010, 0), USIM_ST_OK);
     /* K1 back: refused at open, then reprovisioned from its recorded lease. */
     CHECK_EQ(open_err(&t.p, IMSI1, ID1), USIM_ST_IDENTITY);
     CHECK_EQ(prov(&t.p, IMSI1, ID1, USIM_PROV_REPROVISION_NEW_SECRETS, NULL, NULL), USIM_ST_OK);
@@ -6283,12 +6287,16 @@ static void test_renewal_at_the_limit_then_old_secrets_exhausted(void)
     tree_free(&t);
 }
 
-/* Pinned, open point of fix round 5: after a real exhaustion (K1 accepted
- * SEQ 2^43 - 2, the last one), the documented exit (new secrets K3, evict,
- * reprovision) seeds K3 from K1's state, as case 4 seeds from any readable
- * state of the IMSI: K3 holds no SEQ either, its every AKA is refused
- * (exhausted). Nothing replays; the exit does not renew the USIM. */
-static void test_real_exhaustion_case_4_inherits_the_floor(void)
+/* Fix round 6 (controller's ruling on fix round 5's open point): after a
+ * real exhaustion (K1 accepted SEQ 2^43 - 2, the last one), the documented
+ * exit (new secrets K3, evict, reprovision) renews the USIM: evict records
+ * K1's lease, so case 4 does not inherit K1's state, K3 starts from 0. K1
+ * brought back is refused (exhausted: its record is at the limit); below
+ * the limit, it is seeded above its record (test_renewal_*). */
+static long long kept_lease(const struct tree *t, const uint8_t *id);
+static void drop_record(struct tree *t, const uint8_t *id);
+
+static void test_real_exhaustion_renewal_from_0(void)
 {
     struct tree t;
     tree_new(&t);
@@ -6302,14 +6310,86 @@ static void test_real_exhaustion_case_4_inherits_the_floor(void)
     CHECK_EQ(use_at(&t.p, IMSI1, ID1, 1, USIM_SEQ_LIMIT - 2, 0), USIM_ST_OK);
     CHECK_EQ(use_at(&t.p, IMSI1, ID1, 2, USIM_SEQ_LIMIT - 1, 0), USIM_ST_EXHAUSTED);
     CHECK_EQ(usim_registry_evict(&t.p, IMSI1, k3), USIM_ST_OK);
+    CHECK_EQ(kept_lease(&t, ID1), (long long)USIM_SEQ_LIMIT);
     CHECK_EQ(prov(&t.p, IMSI1, k3, USIM_PROV_REPROVISION_NEW_SECRETS, NULL, NULL), USIM_ST_OK);
-    CHECK_EQ(lease_of(&t, IMSI1), USIM_SEQ_LIMIT);
-    CHECK_EQ(use_at(&t.p, IMSI1, k3, 3, 1, 0), USIM_ST_BASE);
-    CHECK_EQ(use_at(&t.p, IMSI1, k3, 4, USIM_SEQ_LIMIT - 2, 0), USIM_ST_BASE);
-    CHECK_EQ(use_at(&t.p, IMSI1, k3, 5, USIM_SEQ_LIMIT - 1, 0), USIM_ST_EXHAUSTED);
+    CHECK_EQ(lease_of(&t, IMSI1), USIM_LEASE_STEP);
+    CHECK_EQ(use_at(&t.p, IMSI1, k3, 3, 1, 0), USIM_ST_OK);
+    CHECK_EQ(use_at(&t.p, IMSI1, k3, 4, 70000, 0), USIM_ST_OK);
+    CHECK_EQ(kept_lease(&t, ID1), (long long)USIM_SEQ_LIMIT);
+    /* K1 back: no SEQ is left above its record. */
+    char *before = snap_tree(&t);
     CHECK_EQ(prov(&t.p, IMSI1, ID1, USIM_PROV_REPROVISION_NEW_SECRETS, NULL, NULL),
              USIM_ST_EXHAUSTED);
+    CHECK_TREE_SAME(&t, before);
+    CHECK_EQ(open_err(&t.p, IMSI1, ID1), USIM_ST_IDENTITY);
     tree_free(&t);
+}
+
+/* Fix round 6, fail-closed: case 4 still inherits the floor of another
+ * identity's readable state when registry.meta does not bound that
+ * identity: its lease unknown (its entry lost without evict), or no record
+ * of it. The state identity is recorded unknown when it has no record. */
+static void test_case_4_inherits_when_the_other_lease_is_unknown(void)
+{
+    uint8_t k3[16];
+    id_of(3, k3);
+    for (int norec = 0; norec < 2; norec++) {
+        struct tree t;
+        tree_new(&t);
+        tree_host(&t);
+        CHECK_EQ(prov_new(&t.p, IMSI1, ID1), USIM_ST_OK);
+        CHECK_EQ(use_at(&t.p, IMSI1, ID1, 1, 70000, 0), USIM_ST_OK);
+        unlink_entry(&t, IMSI1);
+        if (norec)
+            drop_record(&t, ID1);
+        CHECK_EQ(prov(&t.p, IMSI1, k3, USIM_PROV_REPROVISION_NEW_SECRETS, NULL, NULL),
+                 USIM_ST_OK);
+        check_seeded(&t.p, IMSI1, k3, 70000, 1, 70000);
+        CHECK_EQ(kept_lease(&t, ID1), -1);
+        CHECK_EQ(kept_lease(&t, k3), -1);
+        tree_free(&t);
+    }
+}
+
+/* Every root verb that provisions marks its target "lease unknown" in its
+ * first registry.meta write: --lab-zero-sqn and migrate as --new-usim and
+ * reprovision; a crash right after (before the entry) leaves it unknown,
+ * so a retry is refused (the documented cost). */
+struct how_crash { const struct usim_paths *p; enum usim_prov_how how; };
+
+static int child_how_crash(void *arg)
+{
+    const struct how_crash *a = arg;
+    uint8_t sqn[6];
+    sqn_of(4000, 9, sqn);
+    usim_test_reset();
+    usim_test_fail(UT_ENTRY_TMP, 1, true);
+    prov(a->p, IMSI1, ID1, a->how, a->how == USIM_PROV_MIGRATE ? sqn : NULL,
+         a->how == USIM_PROV_MIGRATE ? "hss" : NULL);
+    return 2;
+}
+
+static void test_lab_zero_and_migrate_mark_their_target_unknown(void)
+{
+    uint8_t sqn[6];
+    sqn_of(4000, 9, sqn);
+    for (int mig = 0; mig < 2; mig++) {
+        enum usim_prov_how how = mig ? USIM_PROV_MIGRATE : USIM_PROV_LAB_ZERO;
+        struct tree t;
+        tree_new(&t);
+        tree_host(&t);
+        CHECK_EQ(kept_lease(&t, ID1), -2);
+        CHECK_EQ(prov(&t.p, IMSI1, ID1, how, mig ? sqn : NULL, mig ? "hss" : NULL),
+                 USIM_ST_OK);
+        CHECK_EQ(kept_lease(&t, ID1), -1);
+        tree_free(&t);
+        tree_new(&t);
+        tree_host(&t);
+        struct how_crash a = { &t.p, how };
+        CHECK_EQ(run_child(child_how_crash, &a), 77);
+        CHECK_EQ(kept_lease(&t, ID1), -1);
+        tree_free(&t);
+    }
 }
 
 /* A2-I1, the review's I2b: K1's entry is lost (a file loss), genuinely new
@@ -6417,8 +6497,6 @@ static void test_identity_history_overflow_refused(void)
  * (K1 -> X done, X used, then X -> K1, K1 with a recorded lease); A
  * without a record in registry.meta (drop_record: from the first
  * registry.meta rename on; before it nothing changed). */
-static long long kept_lease(const struct tree *t, const uint8_t *id);
-
 struct rp_crash { const struct usim_paths *p; int op, nth; const uint8_t *id; };
 
 static int child_rp_crash(void *arg)
@@ -6634,6 +6712,68 @@ static void test_evict_and_case_4_crash_at_each_step_never_replays(void)
             check_back_never_fresh(&t, ID1, old1, k1 ? 2 : 1);
             tree_free(&t);
         }
+    }
+}
+
+/* Fix round 6: the renewal itself (evict K1, case-4 reprovision with new
+ * secrets, its state left in place) crashed at each durable step, then
+ * completed: K1 running on while its entry stands, the exit taken again
+ * (with other new secrets when the crashed ones are burned), the new
+ * secrets used, then K1 brought back: none of its SEQs is ever fresh. */
+static void test_renewal_crash_at_each_step_never_replays(void)
+{
+    static const struct { int op, nth; bool evict; } ops[] = {
+        { UT_REG_DIR_SYNC, 1, true }, { UT_META_TMP, 1, true }, { UT_META_SYNC, 1, true },
+        { UT_META_RENAME, 1, true }, { UT_META_DIR_SYNC, 1, true },
+        { UT_META_TMP, 1, false }, { UT_META_SYNC, 1, false }, { UT_META_RENAME, 1, false },
+        { UT_META_DIR_SYNC, 1, false }, { UT_ENTRY_TMP, 1, false }, { UT_ENTRY_LINK, 1, false },
+        { UT_REG_DIR_SYNC, 1, false }, { UT_STATE_TMP, 1, false }, { UT_STATE_RENAME, 1, false },
+        { UT_STATE_DIR_SYNC, 1, false } };
+    uint8_t k3[16], k4[16];
+    id_of(3, k3);
+    id_of(4, k4);
+    for (size_t i = 0; i < sizeof(ops) / sizeof(ops[0]); i++) {
+        struct tree t;
+        tree_new(&t);
+        tree_host(&t);
+        fprintf(stderr, "renewal case: op %d #%d %s\n", ops[i].op, ops[i].nth,
+                ops[i].evict ? "evict" : "case 4");
+        CHECK_EQ(prov_new(&t.p, IMSI1, ID1), USIM_ST_OK);
+        CHECK_EQ(use_at(&t.p, IMSI1, ID1, 1, 70000, 0), USIM_ST_OK);
+        if (!ops[i].evict)
+            CHECK_EQ(usim_registry_evict(&t.p, IMSI1, k3), USIM_ST_OK);
+        struct ev_crash a = { &t.p, ops[i].op, ops[i].nth, k3, ops[i].evict };
+        CHECK_EQ(run_child(child_ev_crash, &a), 77);
+        struct usim_entry e;
+        bool have = entry_of(&t, IMSI1, &e) == USIM_ST_OK;
+        bool k1 = have && vlte_crypto_equal(e.id, ID1, 16);
+        uint64_t hi = 70000;
+        if (k1) {
+            hi = lease_of(&t, IMSI1) + 10;
+            CHECK_EQ(use_at(&t.p, IMSI1, ID1, 2, hi, 0), USIM_ST_OK);
+        }
+        const uint8_t *nk = k3;
+        if (have && vlte_crypto_equal(e.id, k3, 16)) {
+            /* The case-4 entry stands: K3 runs (recovered if its state is
+             * not there). */
+            if (open_err(&t.p, IMSI1, k3) != USIM_ST_OK)
+                CHECK_EQ(prov(&t.p, IMSI1, k3, USIM_PROV_RECOVER, NULL, NULL), USIM_ST_OK);
+        } else {
+            if (have)
+                CHECK_EQ(usim_registry_evict(&t.p, IMSI1, k3), USIM_ST_OK);
+            enum usim_st_err r = prov(&t.p, IMSI1, k3, USIM_PROV_REPROVISION_NEW_SECRETS,
+                                      NULL, NULL);
+            if (r == USIM_ST_IDENTITY) {
+                nk = k4;
+                r = prov(&t.p, IMSI1, k4, USIM_PROV_REPROVISION_NEW_SECRETS, NULL, NULL);
+            }
+            CHECK_EQ(r, USIM_ST_OK);
+        }
+        uint64_t n = lease_of(&t, IMSI1) - USIM_LEASE_STEP + 1;
+        CHECK_EQ(use_at(&t.p, IMSI1, nk, 3, n, 0), USIM_ST_OK);
+        uint64_t old1[] = { 70000, hi };
+        check_back_never_fresh(&t, ID1, old1, k1 ? 2 : 1);
+        tree_free(&t);
     }
 }
 
@@ -6985,7 +7125,7 @@ int main(void)
     RUN(test_renewal_then_old_secrets_seeded_above);
     RUN(test_renewal_at_the_limit_then_old_secrets_exhausted);
     RUN(test_entry_lost_new_secrets_then_old_secrets_refused);
-    RUN(test_real_exhaustion_case_4_inherits_the_floor);
+    RUN(test_real_exhaustion_renewal_from_0);
     RUN(test_reprovision_records_the_retired_lease);
     RUN(test_identity_history_overflow_refused);
     RUN(test_reprovision_crash_at_each_step_never_replays);
@@ -6993,6 +7133,9 @@ int main(void)
     RUN(test_meta_format_1_refused_then_rebuilt);
     RUN(test_identity_history_records);
     RUN(test_evict_is_roots);
+    RUN(test_case_4_inherits_when_the_other_lease_is_unknown);
+    RUN(test_lab_zero_and_migrate_mark_their_target_unknown);
+    RUN(test_renewal_crash_at_each_step_never_replays);
 
     if (failures) {
         fprintf(stderr, "ue_usim_state_test: %d check(s) FAILED\n", failures);
