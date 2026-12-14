@@ -1209,6 +1209,53 @@ class UsimHost(unittest.TestCase):
         proc = self.refused_unchanged("-i", "ue1", "usim", "evict", IMSI1, "confirm", code=1)
         self.assertIn("recover --rebuild-registry", proc.stderr)
 
+    # ---- the adversarial re-check A2-I1, inverted (fix round 5) ------------
+
+    def test_renewal_then_old_secrets_never_replay_cli(self):
+        """A2-I1 (I2c): the renewal the exhausted refusal documents (new
+        secrets K3 configured, evict, reprovision), then the old K1 back
+        through the identity refusal's exit: evict recorded K1's lease, the
+        reprovision seeds K1 from it, SEQ 70000 is never fresh again."""
+        self.provisioned()
+        self.assertEqual(self.aka("ue1", 70000), (0, "fresh: accepted"))
+        self.write_conf("ue1", IMSI1, K3)
+        self.vlte("-i", "ue1", "usim", "evict", IMSI1, "confirm", ok=True)
+        self.vlte("-i", "ue1", "usim", "reprovision", "--new-secrets", "confirm", ok=True)
+        # Case 4 seeds K3 from the USIM state it found (K1's).
+        self.assert_replay_refused(self.aka("ue1", 70000))
+        self.assertEqual(self.aka("ue1", 70010), (0, "fresh: accepted"))
+        self.write_conf("ue1", IMSI1, K1)
+        code, out = self.aka("ue1", 70000)
+        self.assertEqual(code, 1, out)
+        self.assertIn("identity", out)
+        self.vlte("-i", "ue1", "usim", "reprovision", "--new-secrets", "confirm", ok=True)
+        self.assert_replay_refused(self.aka("ue1", 70000))
+        self.assert_replay_refused(self.aka("ue1", 196608))
+        self.assertEqual(self.aka("ue1", 196609), (0, "fresh: accepted"))
+
+    def test_entry_lost_new_secrets_then_old_secrets_refused_cli(self):
+        """A2-I1 (I2b): ue1's entry is lost, genuinely new K3 is
+        reprovisioned (case 4), then K1 comes back: K1's lease is unknown
+        (its entry was lost while it ran): refused, new secrets needed,
+        nothing changed; SEQ 70000 is never fresh again."""
+        self.provisioned()
+        self.assertEqual(self.aka("ue1", 70000), (0, "fresh: accepted"))
+        os.unlink(self.entry_of(IMSI1))
+        code, out = self.aka("ue1", 70001)
+        self.assertEqual(code, 1, out)
+        self.write_conf("ue1", IMSI1, K3)
+        self.vlte("-i", "ue1", "usim", "reprovision", "--new-secrets", "confirm", ok=True)
+        self.assert_replay_refused(self.aka("ue1", 70000))
+        self.assertEqual(self.aka("ue1", 70010), (0, "fresh: accepted"))
+        self.write_conf("ue1", IMSI1, K1)
+        proc = self.refused_unchanged("-i", "ue1", "usim", "reprovision", "--new-secrets",
+                                      "confirm", code=1)
+        self.assertIn("cannot bound", proc.stderr)
+        self.assertIn("new secrets are needed", proc.stderr)
+        code, out = self.aka("ue1", 70000)
+        self.assertEqual(code, 1, out)
+        self.assertNotIn("fresh", out)
+
 
 class ProductionAdmin(unittest.TestCase):
     def test_production_admin_has_no_test_seam(self):
