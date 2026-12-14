@@ -77,43 +77,32 @@ def admin_path():
     return SYSTEM_ADMIN             # never a PATH lookup: root runs it
 
 
-def read_sim(path):
-    """[sim] of an instance configuration: {'sim_present', 'imsi', 'state_dir'}."""
-    sim, sec = {}, None
-    with open(path) as conf:
-        for raw in conf:
-            line = raw.split("#", 1)[0].split(";", 1)[0].strip()
-            if not line:
-                continue
-            if line.startswith("[") and line.endswith("]"):
-                sec = line[1:-1].strip()
-            elif sec == "sim" and "=" in line:
-                key, val = line.split("=", 1)
-                sim[key.strip()] = val.strip()
-    present = sim.get("sim_present", "true").lower() in ("1", "true", "yes", "on")
-    return {"sim_present": present, "imsi": sim.get("imsi", "")}
-
-
 def configured():
-    """Every configured instance with a SIM: [(name, conf path, imsi)]."""
-    out = []
+    """Every configured instance with a SIM: [(name, conf path, imsi)]. The
+    IMSI is the daemon's own reading of the file (virtuallte-usim imsi:
+    defaults, op= and every other rule included), never a parse here."""
     base = conf_dir()
     try:
         names = sorted(os.listdir(base))
     except OSError:
         names = []
-    for fname in names:
-        name = fname[:-5]
-        if not fname.endswith(".conf") or not ctl.valid_name(name):
-            continue
-        path = os.path.join(base, fname)
-        try:
-            sim = read_sim(path)
-        except OSError as err:
-            raise UsimError(1, "%s: %s" % (path, err))
-        if sim["sim_present"] and sim["imsi"]:
-            out.append((name, path, sim["imsi"]))
-    return out
+    insts = [(fname[:-5], os.path.join(base, fname)) for fname in names
+             if fname.endswith(".conf") and ctl.valid_name(fname[:-5])]
+    if not insts:
+        return []
+    argv = [admin_path()]
+    for name, path in insts:
+        argv += ["--config", path, "--instance", name]
+    try:
+        proc = subprocess.run(argv + ["imsi"], stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, universal_newlines=True)
+    except OSError as err:
+        raise UsimError(1, "%s: %s" % (argv[0], err))
+    if proc.returncode != 0:
+        raise UsimError(1, proc.stderr.strip() or "virtuallte-usim imsi failed")
+    imsis = dict(row.split() for row in proc.stdout.splitlines() if row.strip())
+    return [(name, path, imsis[name]) for name, path in insts
+            if imsis.get(name, "-") != "-"]
 
 
 def run_admin(words, insts=(), state_dir=None):

@@ -172,6 +172,33 @@ class UsimHost(unittest.TestCase):
         st = os.stat(os.path.join(self.reg, "registry", "registry.meta"))
         self.assertEqual(stat.S_IMODE(st.st_mode), 0o644)
 
+    def test_identity_is_the_daemons_reading_of_the_conf(self):
+        """A conf with no [sim] keys (the daemon's default SIM) and one with
+        op=: vlte usim and virtuallte-usim see the IMSI the daemon sees, so
+        migrate's coverage (G4) cannot skip them."""
+        with open(os.path.join(self.conf, "ue3.conf"), "w") as fh:
+            fh.write("[network]\nmcc=208\nmnc=01\n")
+        with open(os.path.join(self.conf, "ue4.conf"), "w") as fh:
+            fh.write("[sim]\nimsi=208010000000004\nmnc_length=2\nkey=%s\nop=%s\n"
+                     % (K1, OPC))
+        with open(os.path.join(self.conf, "ue5.conf"), "w") as fh:
+            fh.write("[sim]\nsim_present=false\n")
+        with mock.patch.dict(os.environ, self.env):
+            got = usim.configured()
+        self.assertEqual([(name, imsi) for name, _, imsi in got],
+                         [("ue1", IMSI1), ("ue2", IMSI2), ("ue3", "208010123456789"),
+                          ("ue4", "208010000000004")])
+        # Unlisted, the default-SIM instance is caught by G4.
+        self.setup_host()
+        self.migrate_file({IMSI1: "000000001000", IMSI2: "000000002000",
+                           "208010000000004": "000000001000"})
+        proc = self.refused_unchanged(*self.migrate_words(), code=2)
+        self.assertIn("208010123456789", proc.stderr)
+        # op=: virtuallte-usim loads it as the daemon does (OPc derived
+        # from OP and K by ue_instance_config_load_file).
+        os.makedirs(self.state_dir("ue4"), mode=0o700)
+        self.vlte("usim", "provision", "--new-usim", "208010000000004", "confirm", ok=True)
+
     # ---- provision -----------------------------------------------------------
 
     def test_usim_provision_refused_before_setup_host(self):

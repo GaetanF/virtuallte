@@ -101,8 +101,13 @@ static int load(struct inst *in, bool create, bool need_dir)
         return 2;
     }
     ue_instance_config_set_defaults(&in->cfg);
+    /* The daemon's own path (main.c): defaults, the file, finalize. */
     if (ue_instance_config_load_file(&in->cfg, in->conf, err, sizeof(err)) < 0) {
         fprintf(stderr, "error: %s: %s\n", in->conf, err);
+        return 1;
+    }
+    if (ue_instance_config_finalize(&in->cfg, 1, false) < 0) {
+        fprintf(stderr, "error: %s: invalid instance configuration\n", in->conf);
         return 1;
     }
     if (!in->cfg.sim.sim_present || ue_sim_validate_identity(&in->cfg.sim, err, sizeof(err)) < 0 ||
@@ -438,6 +443,25 @@ int main(int argc, char **argv)
     }
     if (i >= argc)
         return usage();
+    /* imsi: the IMSI each configuration gives the daemon ("-": no SIM), so
+     * that vlte usim never parses a configuration itself. Reads only. */
+    if (!strcmp(argv[i], "imsi") && argc - i == 1) {
+        for (size_t k = 0; k < g_n; k++) {
+            struct ue_instance_config cfg;
+            char err[256] = "";
+
+            ue_instance_config_set_defaults(&cfg);
+            if (ue_instance_config_load_file(&cfg, g_inst[k].conf, err, sizeof(err)) < 0 ||
+                ue_instance_config_finalize(&cfg, 1, false) < 0) {
+                fprintf(stderr, "error: %s: %s\n", g_inst[k].conf,
+                        err[0] ? err : "invalid instance configuration");
+                return 1;
+            }
+            printf("%s %s\n", g_inst[k].name ? g_inst[k].name : "-",
+                   cfg.sim.sim_present && cfg.sim.imsi[0] ? cfg.sim.imsi : "-");
+        }
+        return 0;
+    }
     /* Root's verbs are refused before anything is read or created. */
     const char *v = argv[i];
     bool lab = argc - i > 1 && !strcmp(argv[i + 1], "--lab-zero-sqn");
