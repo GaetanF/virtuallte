@@ -9,9 +9,11 @@ canonical paths, the group and root itself are checked in the Lima VM
 
 import hashlib
 import os
+import signal
 import stat
 import subprocess
 import sys
+import time
 import unittest
 from unittest import mock
 
@@ -336,6 +338,140 @@ class UsimHost(unittest.TestCase):
         with srv:
             proc = self.refused_unchanged(*self.migrate_words(), code=1)
         self.assertIn("control socket", proc.stderr)
+
+    # ---- G5's probes (re-review R-M1, R-M2, R-M3) ------------------------------
+
+    def fake_tool(self, name, body):
+        path = os.path.join(self.root, name)
+        with open(path, "w") as fh:
+            fh.write("#!/bin/sh\n" + body)
+        os.chmod(path, 0o755)
+        return path
+
+    def pid_dead(self, pidfile):
+        """The fake's recorded pid is gone; a survivor is killed here (only
+        that pid, which this test started) and fails the test."""
+        deadline = time.monotonic() + 5
+        with open(pidfile) as fh:
+            pid = int(fh.read().split()[0])
+        while time.monotonic() < deadline:
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                return True
+            time.sleep(0.05)
+        os.kill(pid, signal.SIGKILL)
+        return False
+
+    def probe_migrate(self, env, limit=20):
+        """migrate with G5 given env; (proc, seconds). A probe that hangs
+        fails the test at limit instead of hanging it."""
+        self.setup_host()
+        self.migrate_file({IMSI1: "000000001000", IMSI2: "000000002000"})
+        before = self.tree()
+        t0 = time.monotonic()
+        try:
+            proc = subprocess.run([sys.executable, TOOL] + self.migrate_words(),
+                                  env=dict(self.env, **env), stdout=subprocess.PIPE,
+                                  stderr=subprocess.PIPE, universal_newlines=True,
+                                  timeout=limit)
+        except subprocess.TimeoutExpired:
+            self.fail("migrate did not end within %d s: a G5 probe hangs" % limit)
+        took = time.monotonic() - t0
+        if proc.returncode != 0:
+            self.assertEqual(self.tree(), before, "a refused migrate changed the tree")
+        return proc, took
+
+    def systemctl_env(self, path, booted=True):
+        run = os.path.join(self.root, "systemd-system")
+        if booted:
+            os.makedirs(run, exist_ok=True)
+        return {"VLTE_USIM_TEST_SYSTEMCTL": path, "VLTE_USIM_TEST_SYSTEMD_RUN": run,
+                "VLTE_USIM_TEST_PROBE_MS": "700"}
+
+    def test_g5_systemctl_that_never_answers_is_stopped_and_refuses(self):
+        """R-M1: a systemctl that never answers, or that closes its output
+        and stays: migrate refuses at the bound, and the child it spawned
+        (its process group) is killed and reaped."""
+        pid1 = os.path.join(self.root, "hang.pid")
+        hang = self.fake_tool("systemctl-hang", "echo $$ > %s\nexec sleep 30\n" % pid1)
+        proc, took = self.probe_migrate(self.systemctl_env(hang))
+        self.assertEqual(proc.returncode, 1, proc.stderr)
+        self.assertIn("systemctl gave no answer", proc.stderr)
+        self.assertLess(took, 10)
+        self.assertTrue(self.pid_dead(pid1), "the hanging systemctl survived")
+        pid2 = os.path.join(self.root, "stay.pid")
+        stay = self.fake_tool("systemctl-stay",
+                              "exec >&-\nsleep 30 &\necho $! > %s\nwait\n" % pid2)
+        rmtree(os.path.join(self.reg, "registry"))
+        rmtree(os.path.join(self.reg, "locks"))
+        proc, took = self.probe_migrate(self.systemctl_env(stay))
+        self.assertEqual(proc.returncode, 1, proc.stderr)
+        self.assertIn("systemctl gave no answer", proc.stderr)
+        self.assertTrue(self.pid_dead(pid2), "the child of systemctl survived")
+
+    def test_g5_systemctl_lists_units_absent_or_not_executable(self):
+        """R-M2: an active unit refuses; systemctl absent: no unit to list
+        (macOS), migrate goes on; present but not executable: refused."""
+        unit = self.fake_tool("systemctl-unit", "echo 'virtuallte@ue9.service loaded "
+                              "activating start VirtualLTE'\n")
+        proc, _ = self.probe_migrate(self.systemctl_env(unit))
+        self.assertEqual(proc.returncode, 1, proc.stderr)
+        self.assertIn("unit virtuallte@ue9.service", proc.stderr)
+        noexec = self.fake_tool("systemctl-noexec", "exit 0\n")
+        os.chmod(noexec, 0o644)
+        rmtree(os.path.join(self.reg, "registry"))
+        rmtree(os.path.join(self.reg, "locks"))
+        proc, _ = self.probe_migrate(self.systemctl_env(noexec))
+        self.assertEqual(proc.returncode, 1, proc.stderr)
+        self.assertIn("cannot be run", proc.stderr)
+        rmtree(os.path.join(self.reg, "registry"))
+        rmtree(os.path.join(self.reg, "locks"))
+        proc, _ = self.probe_migrate(self.systemctl_env(os.path.join(self.root, "none")))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+
+    def test_g5_systemd_not_running_is_named(self):
+        """R-M3: systemctl installed, systemd not running (no
+        /run/systemd/system): the refusal names that cause."""
+        empty = self.fake_tool("systemctl-empty", "exit 0\n")
+        proc, _ = self.probe_migrate(self.systemctl_env(empty, booted=False))
+        self.assertEqual(proc.returncode, 1, proc.stderr)
+        self.assertIn("systemd is not running", proc.stderr)
+        rmtree(os.path.join(self.reg, "registry"))
+        rmtree(os.path.join(self.reg, "locks"))
+        proc, _ = self.probe_migrate(self.systemctl_env(empty))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+
+    @unittest.skipIf(sys.platform == "darwin",
+                     "macOS refuses a connect to a full backlog at once (ECONNREFUSED): "
+                     "no wait to bound; runs on Linux (the VM)")
+    def test_g5_control_socket_with_a_full_backlog_refuses_in_time(self):
+        """R-M1: a listener whose backlog is full and that never accepts
+        (a blocked daemon, or anyone who can create a control.sock): the
+        connect is bounded, and refuses."""
+        import socket
+        sdir = os.path.join(self.run_dir, "x")
+        os.makedirs(sdir)
+        path = os.path.join(sdir, "control.sock")
+        srv = socket.socket(socket.AF_UNIX)
+        self.addCleanup(srv.close)
+        srv.bind(path)
+        srv.listen(0)
+        held = []
+        for _ in range(16):
+            cli = socket.socket(socket.AF_UNIX)
+            cli.setblocking(False)
+            try:
+                cli.connect(path)
+            except OSError:
+                cli.close()
+                break
+            held.append(cli)
+            self.addCleanup(cli.close)
+        proc, took = self.probe_migrate({"VLTE_USIM_TEST_PROBE_MS": "700"})
+        self.assertEqual(proc.returncode, 1, proc.stderr)
+        self.assertIn("gave no answer within", proc.stderr)
+        self.assertLess(took, 10)
 
     def partial_migrate(self, lines=None, fail="lock_instance:2"):
         """Every check passes, then a seeding step fails (the test build

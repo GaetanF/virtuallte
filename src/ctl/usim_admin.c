@@ -41,6 +41,9 @@
 #include <fcntl.h>
 #include <spawn.h>
 #include <sys/wait.h>
+#include <poll.h>
+#include <signal.h>
+#include <time.h>
 #include <unistd.h>
 #if defined(__APPLE__) && !defined(USIM_STATE_TESTING)
 #include <grp.h>
@@ -421,51 +424,118 @@ static int load_configured(void)
     return 0;
 }
 
+/* G5's time bounds (re-review R-M1): a probe that does not answer in time
+ * cannot prove that no instance runs, and refuses. */
+#define PROBE_UNIT_MS 10000             /* systemctl, pgrep */
+#define PROBE_SOCK_MS 2000              /* one control socket */
+#define SYSTEMD_RUN "/run/systemd/system" /* sd_booted(3) */
+
+static long long now_ms(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+static void sleep_ms(int ms)
+{
+    struct timespec ts = { ms / 1000, (long)(ms % 1000) * 1000000 };
+    nanosleep(&ts, NULL);
+}
+
 /* argv[0..] -> its output (cap bytes, NUL-terminated) and exit status; -1
- * when it cannot run. A fixed path, never a PATH search: root runs it. */
-static int spawn_read(char *const argv[], char *out, size_t cap)
+ * when it cannot run, -2 when it did not end within ms: then its process
+ * group (its own, made at the spawn) is killed and the child reaped. A
+ * fixed path, never a PATH search: root runs it. */
+static int spawn_read(char *const argv[], char *out, size_t cap, int ms)
 {
     int pfd[2], st;
     pid_t pid;
     posix_spawn_file_actions_t fa;
+    posix_spawnattr_t at;
     size_t n = 0;
+    long long deadline = now_ms() + ms;
 
+    out[0] = '\0';
     if (pipe(pfd) != 0)
         return -1;
     posix_spawn_file_actions_init(&fa);
     posix_spawn_file_actions_adddup2(&fa, pfd[1], 1);
     posix_spawn_file_actions_addclose(&fa, pfd[0]);
     posix_spawn_file_actions_addopen(&fa, 2, "/dev/null", O_WRONLY, 0);
-    int e = posix_spawn(&pid, argv[0], &fa, NULL, argv, environ);
+    posix_spawnattr_init(&at);
+    posix_spawnattr_setflags(&at, POSIX_SPAWN_SETPGROUP);
+    posix_spawnattr_setpgroup(&at, 0);
+    int e = posix_spawn(&pid, argv[0], &fa, &at, argv, environ);
     posix_spawn_file_actions_destroy(&fa);
+    posix_spawnattr_destroy(&at);
     close(pfd[1]);
     if (e != 0) {
         close(pfd[0]);
         return -1;
     }
+    fcntl(pfd[0], F_SETFL, fcntl(pfd[0], F_GETFL) | O_NONBLOCK);
+    bool timed_out = false;
     for (;;) {
+        long long left = deadline - now_ms();
+        if (left <= 0) {
+            timed_out = true;
+            break;
+        }
+        struct pollfd pf = { .fd = pfd[0], .events = POLLIN };
+        int pr = poll(&pf, 1, (int)left);
+        if (pr < 0 && errno == EINTR)
+            continue;
+        if (pr < 0)
+            break;
+        if (pr == 0)
+            continue;               /* the deadline, checked above */
         ssize_t r = read(pfd[0], out + n, n + 1 < cap ? cap - 1 - n : 0);
-        if (r < 0 && errno == EINTR)
+        if (r < 0 && (errno == EINTR || errno == EAGAIN))
             continue;
         if (r <= 0)
-            break;
+            break;                  /* EOF, or more than cap: it gets SIGPIPE */
         n += (size_t)r;
     }
     out[n] = '\0';
     close(pfd[0]);
-    while (waitpid(pid, &st, 0) < 0)
-        if (errno != EINTR)
+    /* The exit too is bounded: a child may close its output and stay. */
+    for (;;) {
+        pid_t w = timed_out ? 0 : waitpid(pid, &st, WNOHANG);
+        if (w == pid)
+            return WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+        if (w < 0 && errno != EINTR)
             return -1;
-    return WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+        if (timed_out || now_ms() >= deadline) {
+            kill(-pid, SIGKILL);
+            while (waitpid(pid, &st, 0) < 0 && errno == EINTR)
+                ;
+            return -2;
+        }
+        sleep_ms(10);
+    }
 }
 
-static const char *first_exec(const char *a, const char *b)
+/* The first of a and b that exists: *path, 0 when it is executable, 1 when
+ * it exists and is not (re-review R-M2), -1 when neither exists. */
+static int find_tool(const char *a, const char *b, const char **path)
 {
-    if (access(a, X_OK) == 0)
-        return a;
-    if (b && access(b, X_OK) == 0)
-        return b;
-    return NULL;
+    const char *c[2] = { a, b };
+    for (int i = 0; i < 2; i++) {
+        struct stat st;
+        if (!c[i])
+            continue;
+        if (stat(c[i], &st) != 0) {
+            if (errno == ENOENT || errno == ENOTDIR)
+                continue;
+            *path = c[i];
+            return 1;               /* there, but not usable */
+        }
+        *path = c[i];
+        return S_ISREG(st.st_mode) && access(c[i], X_OK) == 0 ? 0 : 1;
+    }
+    *path = NULL;
+    return -1;
 }
 
 static void held_add(char *held, size_t cap, const char *what, const char *name)
@@ -474,9 +544,51 @@ static void held_add(char *held, size_t cap, const char *what, const char *name)
     snprintf(held + u, cap - u, "%s%s %s", u ? "; " : "", what, name);
 }
 
-/* A control socket that accepts a connection (an old daemon included: no
- * hello needed), or that refuses this uid: held. */
-static void live_sockets(const char *base, char *held, size_t cap)
+/* One control socket: 1 when it accepts a connection or refuses this uid
+ * (held), 0 when nothing listens (a stale socket), -1 when it gives no
+ * answer within ms (a full backlog: EAGAIN on Linux; re-review R-M1). */
+static int sock_live(const struct sockaddr_un *sa, int ms)
+{
+    long long deadline = now_ms() + ms;
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0), live = 0;
+
+    if (fd < 0)
+        return 0;
+    fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK);
+    for (;;) {
+        if (connect(fd, (const struct sockaddr *)sa, sizeof(*sa)) == 0 || errno == EISCONN ||
+            errno == EACCES || errno == EPERM) {
+            live = 1;
+            break;
+        }
+        long long left = deadline - now_ms();
+        if (errno == EINPROGRESS || errno == EALREADY) {
+            struct pollfd pf = { .fd = fd, .events = POLLOUT };
+            int err = 0;
+            socklen_t el = sizeof(err);
+            if (left <= 0 || poll(&pf, 1, (int)left) <= 0) {
+                live = -1;
+                break;
+            }
+            if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &el) == 0 && err == 0)
+                live = 1;
+            break;
+        }
+        if (errno != EAGAIN && errno != EINTR)
+            break;                  /* ECONNREFUSED, ENOENT: nothing listens */
+        if (left <= 0) {
+            live = -1;
+            break;
+        }
+        sleep_ms(left < 20 ? (int)left : 20);
+    }
+    close(fd);
+    return live;
+}
+
+/* Every control socket under base that answers, refuses this uid, or does
+ * not answer in time: held. */
+static void live_sockets(const char *base, int ms, char *held, size_t cap)
 {
     DIR *d = opendir(base);
     struct dirent *de;
@@ -494,71 +606,121 @@ static void live_sockets(const char *base, char *held, size_t cap)
                      de->d_name) >= (int)sizeof(sa.sun_path) ||
             lstat(sa.sun_path, &st) != 0)
             continue;
-        int fd = socket(AF_UNIX, SOCK_STREAM, 0);
-        if (fd < 0)
-            continue;
-        if (connect(fd, (struct sockaddr *)&sa, sizeof(sa)) == 0 || errno == EACCES ||
-            errno == EPERM)
+        int live = sock_live(&sa, ms);
+        if (live > 0)
             held_add(held, cap, "control socket", sa.sun_path);
-        close(fd);
+        else if (live < 0)
+            held_add(held, cap, "control socket that gave no answer within 2 s",
+                     sa.sun_path);
     }
     closedir(d);
 }
 
-/* G5: no daemon, old or new, is live: an active virtuallte@ unit (Linux), a
- * control socket that answers, a live virtuallte process. 0 when none, 1
- * (refused, held named) otherwise; a probe that cannot run refuses. The test
- * build replaces the unit and process probes by injected answers (a daemon
- * on the test host must not decide the tests). */
+/* The virtuallte@ units that are not inactive, through systemctl (sc_a, or
+ * sc_b, fixed paths): 0 listed into held, 1 refused (named). systemctl
+ * absent (macOS, a host without systemd): no unit to list, 0. */
+static int units_probe(const char *sc_a, const char *sc_b, const char *sd_run, int ms,
+                       char *held, size_t cap)
+{
+    char out[4096];
+    const char *sc = NULL;
+    int f = find_tool(sc_a, sc_b, &sc);
+
+    if (f < 0)
+        return 0;
+    if (f > 0) {
+        fprintf(stderr, "error: migrate: %s is there but cannot be run: the virtuallte@ "
+                "units cannot be listed, so no instance can be proven stopped; nothing "
+                "changed\n", sc);
+        return 1;
+    }
+    struct stat st;
+    if (stat(sd_run, &st) != 0 || !S_ISDIR(st.st_mode)) {
+        /* Re-review R-M3: systemctl cannot list units without systemd. */
+        fprintf(stderr, "error: migrate: %s is installed but systemd is not running on "
+                "this host (no %s, a container for example): the virtuallte@ units cannot "
+                "be listed, so no instance can be proven stopped; migrate runs where "
+                "systemd runs, or where systemctl is not installed; nothing changed\n", sc,
+                sd_run);
+        return 1;
+    }
+    char *const argv[] = { (char *)sc, "list-units", "--plain", "--no-legend", "--no-pager",
+                           "--state=active,activating,reloading,deactivating",
+                           "virtuallte@*", NULL };
+    int rc = spawn_read(argv, out, sizeof(out), ms);
+    if (rc == -2) {
+        fprintf(stderr, "error: migrate: systemctl gave no answer within %d s (stopped): "
+                "cannot prove no instance runs; nothing changed\n", ms / 1000 ? ms / 1000 : 1);
+        return 1;
+    }
+    if (rc != 0) {
+        fprintf(stderr, "error: migrate: systemctl failed: cannot prove no instance "
+                "runs; nothing changed\n");
+        return 1;
+    }
+    for (char *l = strtok(out, "\n"); l; l = strtok(NULL, "\n")) {
+        char unit[256];
+        if (sscanf(l, "%255s", unit) == 1)
+            held_add(held, cap, "unit", unit);
+    }
+    return 0;
+}
+
+/* G5: no daemon, old or new, is live: a virtuallte@ unit that is not
+ * inactive (Linux), a control socket that answers, a live virtuallte
+ * process. 0 when none, 1 (refused, held named) otherwise; a probe that
+ * cannot run, or does not answer in time, refuses. The test build replaces
+ * the unit probe by an injected answer unless it is given a systemctl to
+ * run (VLTE_USIM_TEST_SYSTEMCTL, VLTE_USIM_TEST_SYSTEMD_RUN), the process
+ * name by VLTE_USIM_TEST_PROC, and may shorten both bounds
+ * (VLTE_USIM_TEST_PROBE_MS): a daemon on the test host must not decide the
+ * tests. */
 static int migrate_stopped(void)
 {
     char held[2048] = "", out[4096];
+    int unit_ms = PROBE_UNIT_MS, sock_ms = PROBE_SOCK_MS;
 
 #ifdef USIM_STATE_TESTING
     const char *units = getenv("VLTE_USIM_TEST_UNITS"), *proc = getenv("VLTE_USIM_TEST_PROC");
+    const char *tsc = getenv("VLTE_USIM_TEST_SYSTEMCTL"), *tms = getenv("VLTE_USIM_TEST_PROBE_MS");
+    const char *trun = getenv("VLTE_USIM_TEST_SYSTEMD_RUN");
+    if (tms && atoi(tms) > 0)
+        unit_ms = sock_ms = atoi(tms);
+    if (tsc && tsc[0] &&
+        units_probe(tsc, NULL, trun && trun[0] ? trun : SYSTEMD_RUN, unit_ms, held,
+                    sizeof(held)) != 0)
+        return 1;
     if (units && units[0])
         held_add(held, sizeof(held), "unit", units);
     const char *run = getenv("VLTE_RUNTIME_DIR");
     if (run && run[0])
-        live_sockets(run, held, sizeof(held));
+        live_sockets(run, sock_ms, held, sizeof(held));
 #else
     const char *proc = "virtuallte";
-    const char *sc = first_exec("/usr/bin/systemctl", "/bin/systemctl");
-    if (sc) {
-        char *const argv[] = { (char *)sc, "list-units", "--plain", "--no-legend",
-                               "--state=active,activating,reloading,deactivating",
-                               "virtuallte@*", NULL };
-        int rc = spawn_read(argv, out, sizeof(out));
-        if (rc != 0) {
-            fprintf(stderr, "error: migrate: systemctl failed: cannot prove no instance "
-                    "runs; nothing changed\n");
-            return 1;
-        }
-        for (char *l = strtok(out, "\n"); l; l = strtok(NULL, "\n")) {
-            char unit[256];
-            if (sscanf(l, "%255s", unit) == 1)
-                held_add(held, sizeof(held), "unit", unit);
-        }
-    }
+    if (units_probe("/usr/bin/systemctl", "/bin/systemctl", SYSTEMD_RUN, unit_ms, held,
+                    sizeof(held)) != 0)
+        return 1;
     /* Every runtime base a daemon may use: the system one, this
      * environment's, and the per-user one. Scanning more only refuses more. */
-    live_sockets(RUN_BASE, held, sizeof(held));
+    live_sockets(RUN_BASE, sock_ms, held, sizeof(held));
     const char *env = getenv("VLTE_RUNTIME_DIR"), *xdg = getenv("XDG_RUNTIME_DIR");
     if (env && env[0] == '/' && strcmp(env, RUN_BASE))
-        live_sockets(env, held, sizeof(held));
+        live_sockets(env, sock_ms, held, sizeof(held));
     if (xdg && xdg[0] == '/') {
         char ub[512];
         if (snprintf(ub, sizeof(ub), "%s/virtuallte", xdg) < (int)sizeof(ub))
-            live_sockets(ub, held, sizeof(held));
+            live_sockets(ub, sock_ms, held, sizeof(held));
     }
 #endif
     if (proc && proc[0]) {
-        const char *pg = first_exec("/usr/bin/pgrep", "/bin/pgrep");
+        const char *pg = NULL;
+        int f = find_tool("/usr/bin/pgrep", "/bin/pgrep", &pg);
         char *const argv[] = { (char *)pg, "-x", (char *)proc, NULL };
-        int rc = pg ? spawn_read(argv, out, sizeof(out)) : -1;
+        int rc = f == 0 ? spawn_read(argv, out, sizeof(out), unit_ms) : -1;
         if (rc != 0 && rc != 1) {
-            fprintf(stderr, "error: migrate: pgrep failed: cannot prove no instance runs; "
-                    "nothing changed\n");
+            fprintf(stderr, "error: migrate: pgrep %s: cannot prove no instance runs; "
+                    "nothing changed\n", rc == -2 ? "gave no answer in time (stopped)" :
+                    "failed or is missing");
             return 1;
         }
         for (char *l = strtok(out, "\n"); rc == 0 && l; l = strtok(NULL, "\n"))
