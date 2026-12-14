@@ -164,6 +164,13 @@ grep -q '\[ERR\].*usim_state: .*registration is not started' "$TMP/a.log" ||
 if [ "$(id -u)" != 0 ]; then
     [ -d "$XDG_STATE_HOME/virtuallte" ] || fail "no $XDG_STATE_HOME/virtuallte"
 fi
+# vlte usim (S3-5e): the daemon's own uid passes the peer check of the
+# real socket (SO_PEERCRED / getpeereid); the root verbs never go through
+# the daemon.
+R=$(ctl req "u1 usim status")
+case "$R" in *'"ok":true'*'"usim_state":"'*) ;; *) fail "usim status: $R" ;; esac
+R=$(ctl req "u2 usim setup-host")
+case "$R" in *'"code":"not_supported"'*) ;; *) fail "usim setup-host via the daemon: $R" ;; esac
 R=$(ctl req "2 diag crypto status")
 case "$R" in *'"ok":true'*'"crypto":false'*) ;; *) fail "diag crypto status: $R" ;; esac
 

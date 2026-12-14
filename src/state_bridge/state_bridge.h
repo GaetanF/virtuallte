@@ -64,6 +64,25 @@ const char *state_bridge_usim_state(void);
  * thread; 0 without a bridge. */
 uint32_t state_bridge_usim_generation(void);
 
+/* vlte usim status (S3-5e): 0 when the state is open, -ENOENT when it is
+ * not, -ENODEV without a bridge. No id, SQN, RAND or lease. Any thread. */
+struct state_bridge_usim_info {
+    uint64_t generation;
+    const char *origin;
+    unsigned rands, learned;
+    bool learn_pending, reduced_sync, akav2_unknown;
+};
+int state_bridge_usim_info(struct state_bridge_usim_info *out);
+/* The USIM verbs the daemon carries out itself, as its own uid: provision
+ * --new-usim (arg: the IMSI, which must be the configured one), recover,
+ * aka-reset (arg: a realm, or NULL for all). 0 done; > 0 the module's
+ * enum usim_st_err, its diagnosis in why; -EINVAL another IMSI, -ENOENT
+ * aka-reset without an open state, -ENODEV no SIM or no bridge. The state
+ * is opened again afterwards (a change logs and publishes). EP0 thread. */
+enum state_bridge_usim_op { SB_USIM_NEW_USIM, SB_USIM_RECOVER, SB_USIM_AKA_RESET };
+int state_bridge_usim_admin(enum state_bridge_usim_op op, const char *arg, char *why,
+                            size_t cap);
+
 int state_bridge_poll(void);
 /* The EP0 loop's wake-up (any thread, non-blocking), called once a change
  * that state_bridge_poll() or the frontends' polls would see is published:

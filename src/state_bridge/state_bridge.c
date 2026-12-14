@@ -627,6 +627,16 @@ static int unhex16(const char *s, uint8_t out[16])
     return s[32] == '\0' ? 0 : -1;
 }
 
+static void bridge_usim_paths(struct usim_paths *p)
+{
+    memset(p, 0, sizeof(*p));
+    p->state_dir = g_usim_state_dir;
+#ifdef USIM_STATE_TESTING
+    if (g_usim_test_paths_set)
+        *p = g_usim_test_paths;
+#endif
+}
+
 /* Engine thread with engine_lock held, or init before the worker starts.
  * Opens the USIM state unless it is open; hands the result to the engine
  * (which holds every registration back without it) and to IMS. */
@@ -640,12 +650,7 @@ static void bridge_usim_open(struct state_bridge *b)
 
     if (b->usim)
         return;
-    memset(&p, 0, sizeof(p));
-    p.state_dir = g_usim_state_dir;
-#ifdef USIM_STATE_TESTING
-    if (g_usim_test_paths_set)
-        p = g_usim_test_paths;
-#endif
+    bridge_usim_paths(&p);
     char report[512] = "";
     const char *why = report;
 
@@ -719,6 +724,87 @@ const char *state_bridge_usim_state(void)
 uint32_t state_bridge_usim_generation(void)
 {
     return g_default_bridge ? atomic_load(&g_default_bridge->usim_gen) : 0;
+}
+
+int state_bridge_usim_info(struct state_bridge_usim_info *out)
+{
+    struct state_bridge *b = g_default_bridge;
+    struct usim_state_info info;
+    int rc = -ENOENT;
+
+    if (!b)
+        return -ENODEV;
+    pthread_mutex_lock(&b->engine_lock);
+    if (b->usim) {
+        usim_state_get_info(b->usim, &info);
+        memset(out, 0, sizeof(*out));
+        out->generation = info.generation;
+        out->origin = usim_origin_name(info.origin);
+        out->rands = info.n_rand;
+        out->learned = info.n_learned;
+        out->learn_pending = info.learn_pending;
+        out->reduced_sync = info.reduced_sync;
+        out->akav2_unknown = info.akav2_unknown;
+        rc = 0;
+    }
+    pthread_mutex_unlock(&b->engine_lock);
+    return rc;
+}
+
+/* The daemon's own USIM verbs (vlte usim, S3-5e): under engine_lock, the
+ * state is closed (the engine and IMS stop using it first), the module
+ * provisions or recovers as this uid, then the state is opened again (a
+ * change logs and publishes as at any opening). */
+int state_bridge_usim_admin(enum state_bridge_usim_op op, const char *arg, char *why,
+                            size_t cap)
+{
+    struct state_bridge *b = g_default_bridge;
+    const struct ue_instance_config *cfg;
+    struct usim_paths p;
+    int rc;
+
+    if (why && cap)
+        why[0] = '\0';
+    if (!b)
+        return -ENODEV;
+    pthread_mutex_lock(&b->engine_lock);
+    cfg = &b->engine.ctx.cfg;
+    if (!cfg->sim.sim_present || !b->usim_id_ok) {
+        rc = -ENODEV;
+    } else if (op == SB_USIM_AKA_RESET) {
+        rc = b->usim ? (int)usim_state_forget_aka(b->usim, arg) : -ENOENT;
+        if (rc == 0)
+            LOG_WRN(SBRG, "usim_state: learned AKAv2 preferences reset (%s)",
+                    arg ? "one realm" : "every realm");
+    } else if (op == SB_USIM_NEW_USIM && (!arg || strcmp(arg, cfg->sim.imsi))) {
+        rc = -EINVAL;
+    } else if (!g_usim_state_dir[0]
+#ifdef USIM_STATE_TESTING
+               && !g_usim_test_paths_set
+#endif
+               ) {
+        rc = -ENODEV;
+    } else {
+        struct usim_prov how = { .how = op == SB_USIM_NEW_USIM ? USIM_PROV_NEW_DECLARED
+                                                                : USIM_PROV_RECOVER };
+
+        if (b->usim) {
+            ue_engine_set_usim(&b->engine, NULL);
+            ims_service_set_usim(b->ims, NULL);
+            usim_state_close(b->usim);
+            b->usim = NULL;
+        }
+        bridge_usim_paths(&p);
+        usim_refusal_capture(why, cap);
+        rc = (int)usim_state_provision(&p, cfg->sim.imsi, b->usim_id, &how);
+        usim_refusal_capture(NULL, 0);
+        if (rc == 0)
+            LOG_WRN(SBRG, "usim_state: %s done by the administrator",
+                    op == SB_USIM_NEW_USIM ? "provision --new-usim" : "recover");
+        bridge_usim_open(b);
+    }
+    pthread_mutex_unlock(&b->engine_lock);
+    return rc;
 }
 
 int state_bridge_init(struct state_bridge **out_bridge)

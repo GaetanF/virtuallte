@@ -46,7 +46,9 @@
 #ifndef CTL_CMD_H
 #define CTL_CMD_H
 
+#include <stdbool.h>
 #include <stddef.h>
+#include <sys/types.h>
 #include <stdint.h>
 
 struct at_ops;
@@ -68,6 +70,10 @@ void ctl_cmd_set_default_dnn(const char *dnn);
 
 /* Test-only: the monotonic clock (milliseconds) of the deferred commands. */
 void ctl_cmd_set_clock(uint64_t (*now)(void));
+
+/* Test-only: membership of uid (primary gid base) in group want, for the
+ * usim peer checks (NULL: getgrouplist). */
+void ctl_cmd_set_group_lookup(bool (*in_group)(uid_t uid, gid_t base, gid_t want));
 
 /* The ctl_exec_fn given to ctl_port_start(). */
 void ctl_cmd_exec(struct ctl_client *c, const char *id, const char *line, void *user);

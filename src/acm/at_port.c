@@ -185,6 +185,30 @@ static bool op_host_data_bound(void *u) { (void)u; return g_modem_state.connect_
 static uint32_t op_state_generation(void *u) { (void)u; return state_bridge_generation(); }
 static const char *op_usim_state(void *u) { (void)u; return state_bridge_usim_state(); }
 static uint32_t op_usim_generation(void *u) { (void)u; return state_bridge_usim_generation(); }
+static int op_usim_info(void *u, struct at_usim_info *out)
+{
+    struct state_bridge_usim_info i;
+    int rc = state_bridge_usim_info(&i);
+
+    (void)u;
+    if (rc < 0)
+        return rc;
+    out->generation = i.generation;
+    out->origin = i.origin;
+    out->rands = i.rands;
+    out->learned = i.learned;
+    out->learn_pending = i.learn_pending;
+    out->reduced_sync = i.reduced_sync;
+    out->akav2_unknown = i.akav2_unknown;
+    return 0;
+}
+static int op_usim_admin(void *u, enum at_usim_op op, const char *arg, char *why, size_t cap)
+{
+    (void)u;
+    return state_bridge_usim_admin(op == AT_USIM_NEW_USIM ? SB_USIM_NEW_USIM :
+                                   op == AT_USIM_RECOVER ? SB_USIM_RECOVER : SB_USIM_AKA_RESET,
+                                   arg, why, cap);
+}
 
 static int op_wake_stats(void *u, struct at_wake_stats *out)
 {
@@ -233,6 +257,8 @@ static const struct at_ops g_ops = {
     .state_generation = op_state_generation,
     .usim_state = op_usim_state,
     .usim_generation = op_usim_generation,
+    .usim_info = op_usim_info,
+    .usim_admin = op_usim_admin,
     .wake_stats = op_wake_stats,
 };
 

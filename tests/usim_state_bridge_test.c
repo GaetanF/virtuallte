@@ -493,6 +493,46 @@ static void test_bridge_new_error_when_command_changes(void)
     stop_bridge();
 }
 
+/* vlte usim through the daemon (S3-5e): provision --new-usim of the
+ * configured IMSI, then the gate opens and the registration starts; a
+ * second one is refused (no override); recover and aka-reset run on the
+ * daemon's own state; status carries no id, SQN or RAND. */
+static void test_usim_provision_then_aka_allowed(void)
+{
+    char why[512];
+    struct state_bridge_usim_info info;
+    struct wire w;
+
+    prepare(SC_NEVER_PROVISIONED);
+    (void)start_bridge();
+    CHECK_STR(state_bridge_usim_state(), "never_provisioned");
+    CHECK(state_bridge_usim_info(&info) == -ENOENT);
+    CHECK(state_bridge_set_radio(true) == 0);
+    CHECK(state_bridge_request_register() == -EACCES);
+    CHECK(state_bridge_usim_admin(SB_USIM_NEW_USIM, "208010123456780", why,
+                                  sizeof(why)) == -EINVAL);
+    CHECK(state_bridge_usim_admin(SB_USIM_NEW_USIM, cfg.sim.imsi, why, sizeof(why)) == 0);
+    CHECK_STR(state_bridge_usim_state(), "ok");
+    CHECK(state_bridge_usim_info(&info) == 0);
+    CHECK_STR(info.origin, "new-declared");
+    CHECK(state_bridge_request_register() == 0);
+    w = pump(5000, true);
+    CHECK(w.pdus >= 1);
+    /* No override. */
+    CHECK(state_bridge_usim_admin(SB_USIM_NEW_USIM, cfg.sim.imsi, why, sizeof(why)) ==
+          USIM_ST_REGISTERED);
+    CHECK(strstr(why, "no override") != NULL);
+    CHECK_STR(state_bridge_usim_state(), "ok");
+    /* Recover on the daemon's own state: a conservative jump. */
+    CHECK(state_bridge_usim_admin(SB_USIM_RECOVER, NULL, why, sizeof(why)) == 0);
+    CHECK(state_bridge_usim_info(&info) == 0);
+    CHECK_STR(info.origin, "recovered");
+    CHECK(!info.akav2_unknown);
+    CHECK(state_bridge_usim_admin(SB_USIM_AKA_RESET, "ims.example", why, sizeof(why)) == 0);
+    CHECK(state_bridge_usim_admin(SB_USIM_AKA_RESET, NULL, why, sizeof(why)) == 0);
+    stop_bridge();
+}
+
 /* What an MBIM and an AT host see, recorded: the radio is on, the SIM is
  * ready, nothing is registered nor searching, and every request that needs
  * a registration fails. */
@@ -674,6 +714,7 @@ int main(void)
     RUN(test_usim_state_error_in_status_and_event);
     RUN(test_host_sees_registration_failure);
     RUN(test_bridge_new_error_when_command_changes);
+    RUN(test_usim_provision_then_aka_allowed);
     if (failures) {
         fprintf(stderr, "usim_state_bridge_test: %d failure(s)\n", failures);
         return 1;
