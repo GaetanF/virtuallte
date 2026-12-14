@@ -1362,9 +1362,21 @@ enum usim_st_err usim_registry_rebuild(const struct usim_paths *p,
         if (rep)
             *rep = rr;
     } else {
+        /* Review M-7: say which. A failure after the rename (the directory
+         * sync) leaves the new registry.meta in place: a retry would be
+         * refused as sound. */
+        struct usim_meta now;
+        bool in_place = r == USIM_ST_IO && usim_meta_read(&h, &now) == USIM_ST_OK;
+        if (in_place) {
+            in_place = now.rebuilt;
+            usim_meta_free(&now);
+        }
         usim_refusal("usim_state: usim_state_io: writing registry.meta failed: %s",
-                     r == USIM_ST_IO ? "the previous file is unchanged or the new one is "
-                     "complete; retry" : "nothing changed");
+                     in_place ? "the rebuilt registry.meta is in place but its directory "
+                     "could not be synced: the rebuild is done (do not retry); check the "
+                     "file system" :
+                     r == USIM_ST_IO ? "the previous file is unchanged; retry" :
+                     "nothing changed");
     }
 out:
     for (size_t i = 0; i < n; i++)

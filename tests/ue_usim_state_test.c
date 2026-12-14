@@ -4483,18 +4483,33 @@ static void test_rebuild_write_or_sync_failure_refused_no_partial(void)
         tree_two(&t);
         meta_corrupt(&t);
         char *before = snap_tree(&t);
+        char why[1024] = "";
         usim_test_reset();
         usim_test_fail(steps[i], 1, false);
+        usim_refusal_capture(why, sizeof(why));
         enum usim_st_err r = rebuild2(&t, NULL);
+        usim_refusal_capture(NULL, 0);
         usim_test_reset();
+        CHECK_EQ(r, USIM_ST_IO);
         if (steps[i] == UT_META_DIR_SYNC) {
-            /* Renamed, then the directory sync failed: IO, the new file is
-             * in place (rename is atomic), and the verb reports IO. */
-            CHECK_EQ(r, USIM_ST_IO);
+            /* Renamed, then the directory sync failed: the new file is in
+             * place (rename is atomic), rebuilt with migration done; the
+             * refusal says so (review M-7), and a retry is refused as
+             * sound, nothing written. */
+            struct usim_meta m;
+            CHECK_EQ(meta_of(&t, &m), USIM_ST_OK);
+            CHECK(m.rebuilt && m.migration_done);
+            usim_meta_free(&m);
+            CHECK(strstr(why, "the rebuild is done (do not retry)") != NULL);
+            CHECK(strstr(why, "; retry") == NULL);
             free(before);
-        } else {
-            CHECK_EQ(r, USIM_ST_IO);
+            before = snap_tree(&t);
+            CHECK_EQ(rebuild2(&t, NULL), USIM_ST_REGISTERED);
             CHECK_TREE_SAME(&t, before);
+        } else {
+            CHECK(strstr(why, "unchanged; retry") != NULL);
+            CHECK_TREE_SAME(&t, before);
+            CHECK_EQ(rebuild2(&t, NULL), USIM_ST_OK);   /* the retry it names */
         }
         tree_free(&t);
     }
