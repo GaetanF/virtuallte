@@ -984,7 +984,10 @@ static void test_state_registry_corrupt_refuses_all(void)
     capture_start(&v);
     CHECK_EQ(usim_state_open(&st, &v.p, IMSI1, ID1), USIM_ST_REGISTRY);
     out = capture_end();
-    CHECK(strstr(out, "vlte usim reprovision --new-secrets") && !strstr(out, "recover"));
+    /* Review I-3: reprovision is refused while registry.meta is invalid;
+     * the rebuild first, then reprovision. */
+    const char *rb = strstr(out, "vlte usim recover --rebuild-registry");
+    CHECK(rb && strstr(rb, "then vlte usim reprovision --new-secrets"));
     tree_free(&v);
     tree_free(&t);
 }
@@ -4811,6 +4814,242 @@ static void test_rebuild_proves_entry_whose_state_dir_is_gone(void)
     tree_free(&t);
 }
 
+/* Review I-3: for every diagnosis these tests can reach, the commands it
+ * names are parsed from its text, and none of them is refused in that
+ * state: run in the order given ("then"), each alternative ("or") from
+ * the same state. */
+enum dx_cmd { DX_SETUP, DX_REBUILD, DX_REPROV, DX_RECOVER, DX_NEWUSIM, DX_LABZERO,
+              DX_MIGRATE, DX_EVICT, DX_TRANSFER, DX__N };
+
+static int dx_parse(const char *out, enum dx_cmd *cmds, int cap)
+{
+    static const struct { const char *w; enum dx_cmd c; } words[] = {
+        { "setup-host", DX_SETUP }, { "recover --rebuild-registry", DX_REBUILD },
+        { "reprovision --new-secrets", DX_REPROV }, { "recover", DX_RECOVER },
+        { "provision --new-usim", DX_NEWUSIM }, { "provision --lab-zero-sqn", DX_LABZERO },
+        { "migrate", DX_MIGRATE }, { "evict", DX_EVICT }, { "transfer", DX_TRANSFER },
+    };
+    int n = 0;
+    for (const char *p = out; (p = strstr(p, "vlte usim ")) && n < cap; ) {
+        p += strlen("vlte usim ");
+        int hit = -1;
+        for (size_t i = 0; i < sizeof(words) / sizeof(words[0]); i++) {
+            size_t l = strlen(words[i].w);
+            if (!strncmp(p, words[i].w, l) && (p[l] == ' ' || p[l] == ',' || p[l] == ';' ||
+                                                 p[l] == ')' || p[l] == '\n' || p[l] == '\0')) {
+                hit = (int)i;
+                break;
+            }
+        }
+        if (hit < 0)
+            cmds[n++] = DX__N;          /* a verb this test does not know: fails */
+        else
+            cmds[n++] = words[hit].c;
+    }
+    return n;
+}
+
+struct dx_ctx {
+    struct tree t;
+    struct usim_paths p;        /* the instance the diagnosis is about */
+    const char *imsi;
+    const uint8_t *id;          /* the configured identity */
+    uint8_t new_id[16];         /* the identity of new secrets */
+};
+
+static void dx_new_id(const char *imsi, uint8_t out[16])
+{
+    uint8_t k[16];
+    memcpy(k, K1, 16);
+    k[3] ^= 0x3c;
+    usim_state_identity(k, imsi, OPC1, out);
+}
+
+static enum usim_st_err dx_run(struct dx_ctx *x, enum dx_cmd c)
+{
+    uint8_t sqn[6];
+    switch (c) {
+    case DX_SETUP:    return usim_registry_setup_host(&x->t.p);
+    case DX_REBUILD:  return rebuild2(&x->t, NULL);
+    case DX_REPROV:   return prov(&x->p, x->imsi, x->new_id,
+                                  USIM_PROV_REPROVISION_NEW_SECRETS, NULL, NULL);
+    case DX_RECOVER:  return prov(&x->p, x->imsi, x->id, USIM_PROV_RECOVER, NULL, NULL);
+    case DX_NEWUSIM:  return prov_new(&x->p, x->imsi, x->id);
+    case DX_LABZERO:  return prov(&x->p, x->imsi, x->id, USIM_PROV_LAB_ZERO, NULL, NULL);
+    case DX_MIGRATE:  sqn_of(500, 0, sqn);
+                      return prov(&x->p, x->imsi, x->id, USIM_PROV_MIGRATE, sqn, "hss");
+    case DX_EVICT:    return usim_registry_evict(&x->p, x->imsi, x->id);
+    case DX_TRANSFER: return usim_registry_transfer(&x->p, x->imsi, x->id, geteuid());
+    default:          return USIM_ST_BASE;
+    }
+}
+
+enum dx_scn { DS_NEVER, DS_PENDING, DS_META_LOST, DS_META_INVALID_EMPTY, DS_META_LOST_STATE,
+              DS_LOST, DS_CORRUPT, DS_BLOCKED, DS_UNKNOWN, DS_KNOWN_NO_ENTRY,
+              DS_STATE_NO_ENTRY, DS_ENTRY_UNREADABLE, DS_IDENTITY, DS_MOVED, DS__N };
+
+static void dx_dir(struct dx_ctx *x, const char *name)
+{
+    static char dirs[DS__N][PATH_MAX];
+    static int k;
+    char *d = dirs[k++ % DS__N];
+    snprintf(d, PATH_MAX, "%s/%s", x->t.root, name);
+    mkdir(d, 0700);
+    x->p.state_dir = d;
+}
+
+/* Builds the state. */
+static void dx_setup(struct dx_ctx *x, enum dx_scn s)
+{
+    struct tree *t = &x->t;
+    memset(x, 0, sizeof(*x));
+    x->imsi = IMSI1;
+    x->id = ID1;
+    if (s == DS_PENDING) {
+        tree_new(t);
+    } else if (s == DS_NEVER || s == DS_META_INVALID_EMPTY) {
+        tree_new(t);
+        tree_host(t);
+        if (s == DS_META_INVALID_EMPTY)
+            meta_corrupt(t);
+    } else if (s == DS_BLOCKED) {
+        tree_blocked(t);
+        x->imsi = IMSI2;
+        x->id = ID2;
+    } else {
+        tree_two(t);
+    }
+    x->p = t->p;
+    if (s == DS_BLOCKED)
+        x->p = t->p2;
+    dx_new_id(x->imsi, x->new_id);
+    char path[PATH_MAX];
+    uint8_t buf[16384];
+    ssize_t n;
+    switch (s) {
+    case DS_META_LOST:
+        meta_remove(t);
+        break;
+    case DS_META_LOST_STATE:
+        unlink_entry(t, IMSI1);
+        unlink_entry(t, IMSI2);
+        meta_remove(t);
+        break;
+    case DS_LOST:
+        unlink_state(t->sd, IMSI1);
+        break;
+    case DS_CORRUPT:
+        state_path(path, t->sd, IMSI1);
+        n = read_file(path, buf, sizeof(buf));
+        buf[n / 2] ^= 0x01;
+        CHECK_EQ(write_file(path, buf, (size_t)n, 0600), 0);
+        break;
+    case DS_UNKNOWN:
+        meta_remove(t);
+        CHECK_EQ(rebuild2(t, NULL), USIM_ST_OK);
+        x->imsi = IMSI3;
+        x->id = ID3;
+        dx_new_id(IMSI3, x->new_id);
+        dx_dir(x, "sd3");
+        break;
+    case DS_KNOWN_NO_ENTRY:
+        unlink_entry(t, IMSI1);
+        unlink_state(t->sd, IMSI1);
+        break;
+    case DS_STATE_NO_ENTRY:
+        unlink_entry(t, IMSI1);
+        break;
+    case DS_ENTRY_UNREADABLE:
+        entry_path(path, t, IMSI1);
+        n = read_file(path, buf, sizeof(buf));
+        buf[20] ^= 0x40;
+        CHECK_EQ(write_file(path, buf, (size_t)n, 0600), 0);
+        break;
+    case DS_IDENTITY:
+        /* The configuration now holds other secrets than the entry's. */
+        x->id = x->new_id;
+        break;
+    case DS_MOVED:
+        dx_dir(x, "sd3");
+        break;
+    default:
+        break;
+    }
+}
+
+/* The opening's refusal, its lines in out. */
+static enum usim_st_err dx_open(struct dx_ctx *x, char *out, size_t cap)
+{
+    struct usim_state *st = NULL;
+    capture_start(&x->t);
+    enum usim_st_err r = usim_state_open(&st, &x->p, x->imsi, x->id);
+    snprintf(out, cap, "%s", capture_end());
+    if (st)
+        usim_state_close(st);
+    return r;
+}
+
+static void test_diagnoses_name_no_refused_verb(void)
+{
+    static const struct {
+        enum dx_scn s;
+        enum usim_st_err code;
+        int n;
+        enum dx_cmd named[3];
+        const char *paths;      /* ">" then, "|" or: indexes into named */
+    } rows[] = {
+        { DS_NEVER, USIM_ST_NEVER_PROVISIONED, 2, { DX_NEWUSIM, DX_MIGRATE }, "0|1" },
+        { DS_PENDING, USIM_ST_MIGRATION_PENDING, 3, { DX_SETUP, DX_MIGRATE, DX_NEWUSIM },
+          "0>1|0>2" },
+        { DS_META_LOST, USIM_ST_REGISTRY, 1, { DX_REBUILD }, "0" },
+        { DS_META_INVALID_EMPTY, USIM_ST_REGISTRY, 2, { DX_REBUILD, DX_REPROV }, "0>1" },
+        { DS_META_LOST_STATE, USIM_ST_REGISTRY, 1, { DX_REBUILD }, "0" },
+        { DS_LOST, USIM_ST_LOST, 1, { DX_RECOVER }, "0" },
+        { DS_CORRUPT, USIM_ST_CORRUPT, 1, { DX_RECOVER }, "0" },
+        { DS_BLOCKED, USIM_ST_BLOCKED, 2, { DX_REPROV, DX_LABZERO }, "0|1" },
+        { DS_UNKNOWN, USIM_ST_REGISTRY, 1, { DX_REPROV }, "0" },
+        { DS_KNOWN_NO_ENTRY, USIM_ST_REGISTRY, 1, { DX_REPROV }, "0" },
+        { DS_STATE_NO_ENTRY, USIM_ST_REGISTRY, 1, { DX_REPROV }, "0" },
+        { DS_ENTRY_UNREADABLE, USIM_ST_REGISTRY, 2, { DX_EVICT, DX_REPROV }, "0>1" },
+        { DS_IDENTITY, USIM_ST_IDENTITY, 1, { DX_REPROV }, "0" },
+        { DS_MOVED, USIM_ST_MOVED, 2, { DX_TRANSFER, DX_RECOVER }, "0|1" },
+    };
+    for (size_t i = 0; i < sizeof(rows) / sizeof(rows[0]); i++) {
+        struct dx_ctx x;
+        char text[4096];
+        dx_setup(&x, rows[i].s);
+        enum usim_st_err r = dx_open(&x, text, sizeof(text));
+        enum dx_cmd got[8];
+        int n = dx_parse(text, got, 8);
+        if (r != rows[i].code || n != rows[i].n)
+            fprintf(stderr, "row %zu: %s, %d command(s): %s\n", i, usim_st_err_name(r), n,
+                    text);
+        CHECK_EQ(r, rows[i].code);
+        CHECK_EQ(n, rows[i].n);
+        for (int k = 0; k < n && k < rows[i].n; k++)
+            CHECK_EQ(got[k], rows[i].named[k]);
+        tree_free(&x.t);
+        /* Each path from the same state: every step done. */
+        for (const char *pth = rows[i].paths; *pth; ) {
+            dx_setup(&x, rows[i].s);
+            for (;;) {
+                int k = *pth++ - '0';
+                enum usim_st_err rk = dx_run(&x, rows[i].named[k]);
+                if (rk != USIM_ST_OK)
+                    fprintf(stderr, "row %zu: command %d refused: %s\n", i, k,
+                            usim_st_err_name(rk));
+                CHECK_EQ(rk, USIM_ST_OK);
+                if (*pth != '>')
+                    break;
+                pth++;
+            }
+            if (*pth == '|')
+                pth++;
+            tree_free(&x.t);
+        }
+    }
+}
+
 static void test_missing_shared_dir_names_tmpfiles(void)
 {
     struct tree t;
@@ -5054,6 +5293,7 @@ int main(void)
     RUN(test_usim_evict_then_recover_refused_needs_new_secrets);
     RUN(test_rebuild_never_set_up_host_refused);
     RUN(test_rebuild_proves_entry_whose_state_dir_is_gone);
+    RUN(test_diagnoses_name_no_refused_verb);
     RUN(test_missing_shared_dir_names_tmpfiles);
     RUN(test_root_verbs_chown_to_instance_uid);
 

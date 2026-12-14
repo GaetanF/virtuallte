@@ -476,8 +476,12 @@ static enum usim_st_err ctx_open(struct ctx *c, const struct usim_paths *p, cons
             return USIM_ST_REGISTRY;
         }
         if (r == USIM_ST_REGISTRY) {
+            /* Review I-3: reprovision is refused while registry.meta is
+             * invalid; the rebuild comes first (it proves nothing here, so
+             * this USIM's status is then unknown: reprovision). */
             usim_refusal("usim_state: registry: registry.meta is invalid and no USIM state "
-                         "proves this USIM's status: vlte usim reprovision --new-secrets "
+                         "proves this USIM's status: run vlte usim recover --rebuild-registry "
+                         "confirm (root), then vlte usim reprovision --new-secrets confirm "
                          "(root)");
             return r;
         }
