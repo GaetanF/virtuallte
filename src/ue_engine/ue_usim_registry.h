@@ -347,6 +347,14 @@ void usim_meta_hist(const struct usim_meta *m, const char name[33], struct usim_
 /* In memory: the union of a copy into m (per identity the higher lease,
  * unknown the highest; a copy of the earlier format or marked lost marks
  * the hash lost). EXHAUSTED past USIM_IDS_PER_USIM. */
+/* Fix round 8 (A4-I1): a provisioning's view of a copy it reads (its
+ * entry's, its state's) next to a sound registry.meta. It only adds the
+ * identities m lacks (their lease as the copy says when current, else
+ * unknown) and raises a finite lease to a current copy's higher one; it
+ * never changes another record or any mark. *added (may be NULL): how many
+ * identities it added. EXHAUSTED past USIM_IDS_PER_USIM. */
+enum usim_st_err usim_meta_add_hist(struct usim_meta *m, const char name[33],
+                                    const struct usim_hist *h, bool current, unsigned *added);
 enum usim_st_err usim_meta_merge_hist(struct usim_meta *m, const char name[33],
                                       const struct usim_hist *h);
 /* In memory: the fate of name (added if absent; EXHAUSTED past 65536). */

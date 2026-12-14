@@ -1283,6 +1283,35 @@ class UsimHost(unittest.TestCase):
         proc = self.vlte("-i", "ue1", "usim", "reprovision", "--new-secrets", "confirm", ok=True)
         self.assertIn("would replay", proc.stdout + proc.stderr)
 
+    def test_unconfigured_at_rebuild_never_replays_cli(self):
+        """Fix round 8 (A4-I1, the adversarial re-check's UCcli): K1 at SEQ
+        300000, the documented renewal to K3, ue2 on the host, K1 configured
+        again and K3 evicted (its state stays); ue1 out of the configuration
+        while registry.meta is lost and rebuilt; ue1 back with K1. The
+        reprovision reads K3's state: without its entry nothing proves it
+        current, K1 counts as unknown: refused, with the warning; SEQ 300000
+        is never fresh again."""
+        self.provisioned()
+        self.assertEqual(self.aka("ue1", 300000), (0, "fresh: accepted"))
+        self.write_conf("ue1", IMSI1, K3)
+        self.vlte("-i", "ue1", "usim", "evict", IMSI1, "confirm", ok=True)
+        self.vlte("-i", "ue1", "usim", "reprovision", "--new-secrets", "confirm", ok=True)
+        self.assertEqual(self.aka("ue1", 10), (0, "fresh: accepted"))
+        self.vlte("usim", "provision", "--new-usim", IMSI2, "confirm", ok=True)
+        self.write_conf("ue1", IMSI1, K1)
+        self.vlte("-i", "ue1", "usim", "evict", IMSI1, "confirm", ok=True)
+        off = os.path.join(self.root, "ue1.conf.off")
+        os.rename(os.path.join(self.conf, "ue1.conf"), off)
+        os.unlink(os.path.join(self.reg, "registry", "registry.meta"))
+        self.vlte("usim", "recover", "--rebuild-registry", "confirm", ok=True)
+        os.rename(off, os.path.join(self.conf, "ue1.conf"))
+        proc = self.vlte("-i", "ue1", "usim", "reprovision", "--new-secrets", "confirm", ok=False)
+        self.assertIn("identity", proc.stdout + proc.stderr)
+        self.assertIn("would replay", proc.stdout + proc.stderr)
+        code, out = self.aka("ue1", 300000)
+        self.assertEqual(code, 1, out)
+        self.assertNotIn("fresh: accepted", out)
+
     def test_entry_lost_new_secrets_then_old_secrets_refused_cli(self):
         """A2-I1 (I2b): ue1's entry is lost, genuinely new K3 is
         reprovisioned (case 4), then K1 comes back: K1's lease is unknown

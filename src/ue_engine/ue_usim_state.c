@@ -1068,6 +1068,38 @@ static enum usim_st_err provision(const struct usim_paths *p, const char *imsi,
     have_old = old_held && vlte_crypto_equal(old.id, id, 16);
     bool state_file = state_exists(c.sd_fd, c.name);
     const char *statement = NULL;
+    /* Fix round 8 (A4-I1): the copies this verb reads (its entry's, its
+     * state's) are taken into the records it decides on and writes, so it
+     * never ignores, nor overwrites, history it read (a USIM not configured
+     * at a rebuild left none in registry.meta). They only add identities
+     * registry.meta lacks: they never undo a record it holds (evict's lease
+     * of the secrets it removed) nor a mark. Its state is current only next
+     * to its entry (A4-I2): otherwise its finite records count as unknown.
+     * In a rebuilt registry, a hash the rebuild gave no fate, or a copy
+     * that brought identities the rebuild did not know, marks the history
+     * lost: the refusals below and the reprovision then warn. In memory:
+     * written with the first registry.meta write (recover writes none). */
+    {
+        struct stat sdst;
+        bool cur_state = old_held && have && fstat(c.sd_fd, &sdst) == 0 &&
+                         (uint64_t)sdst.st_dev == e.dir_dev && (uint64_t)sdst.st_ino == e.dir_ino;
+        unsigned add_e = 0, add_s = 0;
+        enum usim_st_err hr = have ? usim_meta_add_hist(&c.meta, c.name, &e.hist, true, &add_e)
+                                   : USIM_ST_OK;
+        if (hr == USIM_ST_OK && old_held)
+            hr = usim_meta_add_hist(&c.meta, c.name, &old.hist, cur_state, &add_s);
+        if (hr == USIM_ST_OK && c.meta.rebuilt && (fate == 0 || add_e || add_s))
+            hr = usim_meta_set_hist_lost(&c.meta, c.name);
+        if (hr == USIM_ST_EXHAUSTED)
+            usim_refusal("usim_state: exhausted: imsi %s: its entry and state record more "
+                    "identities than registry.meta keeps per USIM (%u): %s refused, nothing "
+                    "changed: this USIM can only be renewed under a new IMSI", imsi,
+                    USIM_IDS_PER_USIM, how_name(how->how));
+        if (hr != USIM_ST_OK) {
+            r = hr;
+            goto out;
+        }
+    }
 
     memset(&s, 0, sizeof(s));
     memset(&ne, 0, sizeof(ne));

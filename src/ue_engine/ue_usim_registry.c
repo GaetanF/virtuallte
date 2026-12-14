@@ -696,6 +696,42 @@ void usim_meta_hist(const struct usim_meta *m, const char name[33], struct usim_
         out->flags = USIM_HIST_LOST;
 }
 
+enum usim_st_err usim_meta_add_hist(struct usim_meta *m, const char name[33],
+                                    const struct usim_hist *h, bool current, unsigned *added)
+{
+    uint8_t hb[16];
+    if (added)
+        *added = 0;
+    if (name_bytes(name, hb) != 0)
+        return USIM_ST_BASE;
+    for (uint8_t k = 0; k < h->n; k++) {
+        uint64_t l = current ? h->r[k].lease : USIM_LEASE_UNKNOWN;
+        uint32_t i;
+        for (i = 0; i < m->n_ids; i++)
+            if (!memcmp(m->ids[i].h, hb, 16) && !memcmp(m->ids[i].vd, h->r[k].vd, 16))
+                break;
+        if (i < m->n_ids) {
+            if (current && m->ids[i].lease != USIM_LEASE_UNKNOWN && l != USIM_LEASE_UNKNOWN &&
+                l > m->ids[i].lease)
+                m->ids[i].lease = l;
+            continue;
+        }
+        if (ids_of_hash(m, hb) >= USIM_IDS_PER_USIM || m->n_ids >= USIM_IDS_MAX)
+            return USIM_ST_EXHAUSTED;
+        void *nl = realloc(m->ids, (m->n_ids + 1) * sizeof(*m->ids));
+        if (!nl)
+            return USIM_ST_IO;
+        m->ids = nl;
+        memcpy(m->ids[m->n_ids].h, hb, 16);
+        memcpy(m->ids[m->n_ids].vd, h->r[k].vd, 16);
+        m->ids[m->n_ids].lease = l;
+        m->n_ids++;
+        if (added)
+            (*added)++;
+    }
+    return USIM_ST_OK;
+}
+
 enum usim_st_err usim_meta_merge_hist(struct usim_meta *m, const char name[33],
                                       const struct usim_hist *h)
 {

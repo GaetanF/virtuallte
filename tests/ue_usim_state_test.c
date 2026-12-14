@@ -7477,7 +7477,7 @@ static int child_transfer_crash(void *arg)
  * by the transfer (op < 0), or that write crashed at op (fix round 8: the
  * neutralising write, last): either way the rebuild does not trust it
  * without its entry, K0 is refused with the warning, never fresh. */
-static void stale_dir_leg(int op)
+static void stale_dir_leg(int op, bool configured)
 {
     struct tree t;
     tree_new(&t);
@@ -7486,8 +7486,11 @@ static void stale_dir_leg(int op)
         CHECK_EQ(mkdir(t.sd2, 0700), 0);
     uint8_t k5[16];
     id_of(5, k5);
-    fprintf(stderr, "stale dir: neutralising write %s %d\n", op < 0 ? "done" : "crashed at",
-            op);
+    fprintf(stderr, "stale dir: neutralising write %s %d, IMSI1 %sconfigured at the rebuild\n",
+            op < 0 ? "done" : "crashed at", op, configured ? "" : "not ");
+    /* Not configured (fix round 8, A4-I1): another USIM on the host. */
+    if (!configured)
+        CHECK_EQ(prov_new(&t.p2, IMSI2, ID2), USIM_ST_OK);
     CHECK_EQ(prov_new(&t.p, IMSI1, ID1), USIM_ST_OK);
     CHECK_EQ(use_at(&t.p, IMSI1, ID1, 1, 1000, 0), USIM_ST_OK);
     CHECK_EQ(prov(&t.p, IMSI1, k5, USIM_PROV_REPROVISION_NEW_SECRETS, NULL, NULL), USIM_ST_OK);
@@ -7508,9 +7511,19 @@ static void stale_dir_leg(int op)
     unlink_entry(&t, IMSI1);
     unlink_state(t.sd2, IMSI1);
     struct usim_rebuild_report rep;
-    rebuild_with(&t, ID1, &rep);
-    CHECK_EQ(rep.history_lost, 1);
-    CHECK_EQ(kept_lease(&t, ID1), -1);
+    if (configured) {
+        rebuild_with(&t, ID1, &rep);
+        CHECK_EQ(rep.history_lost, 1);
+    } else {
+        struct usim_configured c2 = { IMSI2, { 0 }, t.sd2 };
+        memcpy(c2.id, ID2, 16);
+        meta_remove(&t);
+        CHECK_EQ(usim_registry_rebuild(&t.p, &c2, 1, &rep), USIM_ST_OK);
+        CHECK_EQ(rep.history_lost, 0);
+        CHECK_EQ(kept_lease(&t, ID1), -2);
+    }
+    if (configured)
+        CHECK_EQ(kept_lease(&t, ID1), -1);
     capture_start(&t);
     CHECK_EQ(prov(&t.p, IMSI1, ID1, USIM_PROV_REPROVISION_NEW_SECRETS, NULL, NULL),
              USIM_ST_IDENTITY);
@@ -7523,8 +7536,9 @@ static void test_stale_state_dir_never_replays(void)
 {
     static const int ops[] = { -1, UT_STATE_TMP, UT_STATE_SYNC, UT_STATE_CLOSE,
                                UT_STATE_RENAME, UT_STATE_DIR_SYNC };
-    for (size_t i = 0; i < sizeof(ops) / sizeof(ops[0]); i++)
-        stale_dir_leg(ops[i]);
+    for (int configured = 1; configured >= 0; configured--)
+        for (size_t i = 0; i < sizeof(ops) / sizeof(ops[0]); i++)
+            stale_dir_leg(ops[i], configured);
 }
 
 /* A4-I2: a recover that moves the USIM (its configuration now names sd2)
@@ -7548,6 +7562,59 @@ static void test_moving_recover_neutralises_what_it_leaves(void)
     CHECK_EQ(prov(&t.p2, IMSI1, ID1, USIM_PROV_RECOVER, NULL, NULL), USIM_ST_OK);
     check_neutralised(t.sd2, false, 0);
     tree_free(&t);
+}
+
+/* A4-I1 (the review's adv4_unconfigured): K1 at SEQ 300000, the
+ * documented renewal to K3 (evict, reprovision), K3 at 10, another USIM on
+ * the host, K1 configured again and K3 evicted (its state stays, its copy
+ * records K1's lease); registry.meta lost and rebuilt with IMSI1 not
+ * configured (or configured). K1 back by reprovision reads that state:
+ * without its entry nothing proves it current, K1 counts as unknown (the
+ * history marked lost): refused, with the warning; SEQ 300000 never fresh.
+ * New secrets (K4) are taken, with the warning. */
+static void unconfigured_leg(bool configured)
+{
+    struct tree t;
+    tree_new(&t);
+    tree_host(&t);
+    uint8_t k3[16], k4[16];
+    id_of(3, k3);
+    id_of(4, k4);
+    CHECK_EQ(prov_new(&t.p2, IMSI2, ID2), USIM_ST_OK);
+    CHECK_EQ(prov_new(&t.p, IMSI1, ID1), USIM_ST_OK);
+    CHECK_EQ(use_at(&t.p, IMSI1, ID1, 1, 300000, 0), USIM_ST_OK);
+    CHECK_EQ(usim_registry_evict(&t.p, IMSI1, k3), USIM_ST_OK);
+    CHECK_EQ(prov(&t.p, IMSI1, k3, USIM_PROV_REPROVISION_NEW_SECRETS, NULL, NULL), USIM_ST_OK);
+    CHECK_EQ(use_at(&t.p, IMSI1, k3, 2, 10, 0), USIM_ST_OK);
+    CHECK_EQ(usim_registry_evict(&t.p, IMSI1, ID1), USIM_ST_OK);
+    meta_remove(&t);
+    struct usim_configured c[2] = { { IMSI2, { 0 }, t.sd2 }, { IMSI1, { 0 }, t.sd } };
+    memcpy(c[0].id, ID2, 16);
+    memcpy(c[1].id, ID1, 16);
+    struct usim_rebuild_report rep;
+    CHECK_EQ(usim_registry_rebuild(&t.p, c, configured ? 2 : 1, &rep), USIM_ST_OK);
+    CHECK_EQ(rep.history_lost, configured ? 1u : 0u);
+    capture_start(&t);
+    CHECK_EQ(prov(&t.p, IMSI1, ID1, USIM_PROV_REPROVISION_NEW_SECRETS, NULL, NULL),
+             USIM_ST_IDENTITY);
+    const char *out = capture_end();
+    CHECK(strstr(out, "would replay") != NULL);
+    CHECK(strstr(out, "genuinely new secrets") != NULL);
+    CHECK_EQ(open_err(&t.p, IMSI1, ID1), USIM_ST_REGISTRY);
+    capture_start(&t);
+    CHECK_EQ(prov(&t.p, IMSI1, k4, USIM_PROV_REPROVISION_NEW_SECRETS, NULL, NULL), USIM_ST_OK);
+    out = capture_end();
+    CHECK(strstr(out, "would replay") != NULL);
+    CHECK_EQ(kept_lease(&t, ID1), -1);
+    CHECK_EQ(prov(&t.p, IMSI1, ID1, USIM_PROV_REPROVISION_NEW_SECRETS, NULL, NULL),
+             USIM_ST_IDENTITY);
+    tree_free(&t);
+}
+
+static void test_unconfigured_at_rebuild_never_replays(void)
+{
+    unconfigured_leg(false);
+    unconfigured_leg(true);
 }
 
 int main(void)
@@ -7756,6 +7823,7 @@ int main(void)
     RUN(test_rebuild_ignores_a_planted_entry);
     RUN(test_stale_state_dir_never_replays);
     RUN(test_moving_recover_neutralises_what_it_leaves);
+    RUN(test_unconfigured_at_rebuild_never_replays);
 
     if (failures) {
         fprintf(stderr, "ue_usim_state_test: %d check(s) FAILED\n", failures);
