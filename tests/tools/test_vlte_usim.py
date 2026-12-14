@@ -1235,6 +1235,54 @@ class UsimHost(unittest.TestCase):
         self.assert_replay_refused(self.aka("ue1", 196608))
         self.assertEqual(self.aka("ue1", 196609), (0, "fresh: accepted"))
 
+    def test_rebuild_restores_history_cli(self):
+        """R3-1 (the adversarial re-check's RB2, minimal): K1 at SEQ
+        300000, the documented renewal to K3 (evict, reprovision), then
+        registry.meta lost and the documented rebuild: K3's entry and state
+        carry K1's record (fix round 7), so K1 brought back is seeded above
+        it: SEQ 300000 is never fresh again."""
+        self.provisioned()
+        self.assertEqual(self.aka("ue1", 300000), (0, "fresh: accepted"))
+        self.write_conf("ue1", IMSI1, K3)
+        self.vlte("-i", "ue1", "usim", "evict", IMSI1, "confirm", ok=True)
+        self.vlte("-i", "ue1", "usim", "reprovision", "--new-secrets", "confirm", ok=True)
+        self.assertEqual(self.aka("ue1", 10), (0, "fresh: accepted"))
+        os.unlink(os.path.join(self.reg, "registry", "registry.meta"))
+        code, out = self.aka("ue1", 11)
+        self.assertEqual(code, 1, out)
+        proc = self.vlte("usim", "recover", "--rebuild-registry", "confirm", ok=True)
+        # ue2 (configured, never provisioned: nothing to restore) is named,
+        # ue1 is not.
+        self.assertNotIn("imsi %s: no copy" % IMSI1, proc.stdout + proc.stderr)
+        self.write_conf("ue1", IMSI1, K1)
+        code, out = self.aka("ue1", 300000)
+        self.assertEqual(code, 1, out)
+        self.assertIn("identity", out)
+        self.vlte("-i", "ue1", "usim", "reprovision", "--new-secrets", "confirm", ok=True)
+        self.assert_replay_refused(self.aka("ue1", 300000))
+
+    def test_triple_loss_warns_cli(self):
+        """Fix round 7: registry.meta, ue1's entry and its state all lost
+        (ue2's entry kept: a host set up): the rebuild, the refusal and the
+        reprovision say that secrets used under that IMSI before would
+        replay, so that only genuinely new ones may be given."""
+        self.provisioned()
+        self.write_conf("ue2", IMSI2, K2)
+        self.vlte("usim", "provision", "--new-usim", IMSI2, "confirm", ok=True)
+        self.assertEqual(self.aka("ue1", 70000), (0, "fresh: accepted"))
+        os.unlink(os.path.join(self.reg, "registry", "registry.meta"))
+        self.lose("ue1", IMSI1)
+        proc = self.vlte("usim", "recover", "--rebuild-registry", "confirm", ok=True)
+        self.assertIn("imsi %s: no copy" % IMSI1, proc.stdout + proc.stderr)
+        self.assertIn("would replay", proc.stdout + proc.stderr)
+        code, out = self.aka("ue1", 1)
+        self.assertEqual(code, 1, out)
+        self.assertIn("would replay", out)
+        self.assertIn("genuinely new secrets", out)
+        self.write_conf("ue1", IMSI1, K3)
+        proc = self.vlte("-i", "ue1", "usim", "reprovision", "--new-secrets", "confirm", ok=True)
+        self.assertIn("would replay", proc.stdout + proc.stderr)
+
     def test_entry_lost_new_secrets_then_old_secrets_refused_cli(self):
         """A2-I1 (I2b): ue1's entry is lost, genuinely new K3 is
         reprovisioned (case 4), then K1 comes back: K1's lease is unknown

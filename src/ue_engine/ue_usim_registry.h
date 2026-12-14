@@ -137,6 +137,7 @@ struct usim_rebuild_report {
     unsigned exhausted;     /* of those, B >= 2^43 - 1: recover refused, new secrets */
     unsigned unproven;      /* configured USIMs without a valid entry (case 4/5) */
     unsigned other_entries; /* entries no configured USIM proves: left untouched */
+    unsigned history_lost;  /* configured USIMs whose identity history no copy kept */
 };
 
 /* The registry entry of one configured USIM, as root reads it (any owner):
@@ -170,8 +171,13 @@ enum usim_st_err usim_registry_meta_fate(const struct usim_paths *p, const char 
  * lock is held; a lock held by an instance refuses the whole rebuild
  * (USIM_ST_LOCKED). Entries are never written. Every hash without a valid
  * entry has an unknown status: provision --new-usim and --lab-zero-sqn are
- * refused for it, only reprovision --new-secrets remains. A refusal writes
- * nothing; registry.meta is replaced in one rename. rep may be NULL. */
+ * refused for it, only reprovision --new-secrets remains. The identity
+ * history is restored from the copies the readable entries and the
+ * configured USIMs' states carry (fix round 7: union, per identity the
+ * higher lease, unknown winning); a configured USIM of which no copy (of
+ * the current format) survives is marked USIM_META_HLOST and named. A
+ * refusal writes nothing; registry.meta is replaced in one rename. rep may
+ * be NULL. */
 enum usim_st_err usim_registry_rebuild(const struct usim_paths *p,
                                        const struct usim_configured *cfg, size_t n,
                                        struct usim_rebuild_report *rep);
@@ -221,17 +227,23 @@ struct usim_host;
  * when no SEQ is left above the bound. Anything else is left as it is
  * (*adopted false, *new_lease = lease). write false: the check only;
  * true: the state is written (owner's, under lock_fd). */
+struct usim_hist;
+/* hist (may be NULL: kept as read): the identity records the written
+ * state carries (fix round 7). */
 enum usim_st_err usim_state_transfer_seed(struct usim_host *h, const char name[33], int sd_fd,
                                           int lock_fd, int fd, const char *imsi,
                                           const uint8_t id[16], uint64_t lease, uid_t owner,
-                                          bool write, uint64_t *new_lease, bool *adopted);
+                                          bool write, const struct usim_hist *hist,
+                                          uint64_t *new_lease, bool *adopted);
 /* usim_registry_evict's floor (fix round 5), in ue_usim_state.c: the
  * highest SEQ_MS of a readable state of imsi (whatever its identity) at
  * state_dir/usim-<h>.state, a regular file; 0 when there is none. With id
  * and found (each may be NULL): that state's identity, and whether there
  * is one (the rebuild records it). */
+/* hist (may be NULL): that state's copy of the identity records (fix
+ * round 7). */
 uint64_t usim_state_seq_floor(const char *state_dir, const char name[33], const char *imsi,
-                              uint8_t id[16], bool *found);
+                              uint8_t id[16], bool *found, struct usim_hist *hist);
 
 /* Every refusal line of the module (both files): an ERROR naming what
  * resolves the refusal; on a thread inside usim_state_open_quiet(), a DEBUG
@@ -250,6 +262,24 @@ struct usim_host {
     uid_t uid;                  /* the uid the ownership checks use */
 };
 
+/* Fix round 7 (R3-1): the identity records of one IMSI, as registry.meta
+ * keeps them, copied into its entry and its state file so that a rebuild
+ * restores them after the loss of registry.meta. flags: USIM_HIST_LOST
+ * (registry.meta was rebuilt without this IMSI's history), USIM_HIST_OLD
+ * (read from a file of the earlier format: no copy, history unknown; never
+ * written, a write carries USIM_HIST_LOST then). */
+#define USIM_IDS_PER_USIM  16u      /* identities kept per hash, never removed */
+#define USIM_HIST_LOST     0x01u
+#define USIM_HIST_OLD      0x02u
+#define USIM_HIST_SIZE     (8u + USIM_IDS_PER_USIM * 24u)
+struct usim_hist {
+    uint8_t n;
+    uint8_t flags;
+    struct usim_hist_rec { uint8_t vd[16]; uint64_t lease; } r[USIM_IDS_PER_USIM];
+};
+void usim_hist_encode(const struct usim_hist *h, uint8_t b[USIM_HIST_SIZE]);
+bool usim_hist_decode(const uint8_t b[USIM_HIST_SIZE], struct usim_hist *h);
+
 struct usim_entry {
     uint8_t  id[16];
     char     imsi[USIM_IMSI_MAX + 1];
@@ -260,6 +290,7 @@ struct usim_entry {
     uint64_t dir_dev;
     uint64_t dir_ino;
     uint64_t generation;
+    struct usim_hist hist;      /* its IMSI's identity records (fix round 7) */
 };
 
 struct usim_meta {
@@ -276,13 +307,17 @@ struct usim_meta {
     uint32_t n_ids;
     struct usim_meta_id { uint8_t h[16]; uint8_t vd[16]; uint64_t lease; } *ids;
 };
-#define USIM_IDS_PER_USIM  16u      /* identities kept per hash, never removed */
 #define USIM_IDS_MAX       65536u   /* identities kept in registry.meta */
 #define USIM_LEASE_UNKNOWN UINT64_MAX
 /* KNOWN: recorded by a root provisioning (provision --new-usim, --lab-zero-sqn,
  * reprovision) before its entry is written, so the loss of that entry is
  * never taken for a USIM never provisioned (case 4, review I-2). */
 enum { USIM_META_MIGRATED = 1, USIM_META_BLOCKED = 2, USIM_META_KNOWN = 3 };
+/* A bit beside the fate (fix round 7): registry.meta was rebuilt without
+ * this hash's identity history (its registry.meta, entry and state were
+ * all lost, or only files of the earlier format survived): secrets used
+ * under it before would replay. Kept for good. usim_meta_fate masks it. */
+#define USIM_META_HLOST 0x40u
 
 enum usim_st_err usim_host_open(const struct usim_paths *p, struct usim_host *h);
 void usim_host_close(struct usim_host *h);
@@ -295,6 +330,16 @@ void usim_meta_free(struct usim_meta *m);
 /* A deep copy (IO when out of memory; *dst emptied). */
 enum usim_st_err usim_meta_copy(struct usim_meta *dst, const struct usim_meta *src);
 int  usim_meta_fate(const struct usim_meta *m, const char name[33]);
+bool usim_meta_hist_lost(const struct usim_meta *m, const char name[33]);
+/* In memory: marks name's history lost (added with no fate if absent). */
+enum usim_st_err usim_meta_set_hist_lost(struct usim_meta *m, const char name[33]);
+/* name's records in m, as the entry and the state file copy them. */
+void usim_meta_hist(const struct usim_meta *m, const char name[33], struct usim_hist *out);
+/* In memory: the union of a copy into m (per identity the higher lease,
+ * unknown the highest; a copy of the earlier format or marked lost marks
+ * the hash lost). EXHAUSTED past USIM_IDS_PER_USIM. */
+enum usim_st_err usim_meta_merge_hist(struct usim_meta *m, const char name[33],
+                                      const struct usim_hist *h);
 /* In memory: the fate of name (added if absent; EXHAUSTED past 65536). */
 enum usim_st_err usim_meta_put_fate(struct usim_meta *m, const char name[33], int fate);
 /* SHA-256("VirtualLTE/usim-id-digest" 0x00 0x01 id)[0..15]: what

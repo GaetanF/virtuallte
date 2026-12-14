@@ -30,6 +30,9 @@
 #define ENTRY_MAGIC  "VLTEUENT"
 #define FORMAT_V1    1u
 #define ENTRY_SIZE   (16u + 16u + 16u + 8u + 8u + 8u + USIM_DIR_MAX + 8u + 8u + 8u + 32u)
+/* Fix round 7: entries of format 2 carry their IMSI's identity records. */
+#define FORMAT_V2    2u
+#define ENTRY_SIZE2  (ENTRY_SIZE + USIM_HIST_SIZE)
 
 /* ------------------------------------------------------------ test seam */
 
@@ -497,6 +500,8 @@ enum usim_st_err usim_meta_read(const struct usim_host *h, struct usim_meta *m)
         for (uint32_t i = 0; i < cnt; i++) {
             memcpy(m->list[i].h, b + META_HDR + i * META_ITEM, 16);
             m->list[i].fate = b[META_HDR + i * META_ITEM + 16];
+            if ((m->list[i].fate & ~USIM_META_HLOST) > USIM_META_KNOWN)
+                goto bad;
         }
     }
     if (nid) {
@@ -581,8 +586,19 @@ int usim_meta_fate(const struct usim_meta *m, const char name[33])
         return 0;
     for (uint32_t i = 0; i < m->n; i++)
         if (memcmp(m->list[i].h, h, 16) == 0)
-            return m->list[i].fate;
+            return m->list[i].fate & ~USIM_META_HLOST;
     return 0;
+}
+
+bool usim_meta_hist_lost(const struct usim_meta *m, const char name[33])
+{
+    uint8_t h[16];
+    if (name_bytes(name, h) != 0)
+        return false;
+    for (uint32_t i = 0; i < m->n; i++)
+        if (memcmp(m->list[i].h, h, 16) == 0)
+            return (m->list[i].fate & USIM_META_HLOST) != 0;
+    return false;
 }
 
 enum usim_st_err usim_meta_put_fate(struct usim_meta *m, const char name[33], int fate)
@@ -592,7 +608,9 @@ enum usim_st_err usim_meta_put_fate(struct usim_meta *m, const char name[33], in
         return USIM_ST_BASE;
     for (uint32_t i = 0; i < m->n; i++) {
         if (memcmp(m->list[i].h, hb, 16) == 0) {
-            m->list[i].fate = (uint8_t)fate;
+            /* The history-lost bit is kept for good. */
+            m->list[i].fate = (uint8_t)((fate & ~USIM_META_HLOST) |
+                                        (m->list[i].fate & USIM_META_HLOST));
             return USIM_ST_OK;
         }
     }
@@ -606,6 +624,110 @@ enum usim_st_err usim_meta_put_fate(struct usim_meta *m, const char name[33], in
     m->list[m->n].fate = (uint8_t)fate;
     m->n++;
     return USIM_ST_OK;
+}
+
+enum usim_st_err usim_meta_set_hist_lost(struct usim_meta *m, const char name[33])
+{
+    int fate = usim_meta_fate(m, name);
+    enum usim_st_err r = usim_meta_put_fate(m, name, fate);
+    uint8_t hb[16];
+    if (r != USIM_ST_OK || name_bytes(name, hb) != 0)
+        return r == USIM_ST_OK ? USIM_ST_BASE : r;
+    for (uint32_t i = 0; i < m->n; i++)
+        if (memcmp(m->list[i].h, hb, 16) == 0)
+            m->list[i].fate |= USIM_META_HLOST;
+    return USIM_ST_OK;
+}
+
+/* ------------------------------------------------- identity record copies */
+
+void usim_hist_encode(const struct usim_hist *h, uint8_t b[USIM_HIST_SIZE])
+{
+    memset(b, 0, USIM_HIST_SIZE);
+    uint8_t n = h->n > USIM_IDS_PER_USIM ? USIM_IDS_PER_USIM : h->n;
+    b[0] = n;
+    /* A copy read from the earlier format is written as lost. */
+    b[1] = (h->flags & (USIM_HIST_LOST | USIM_HIST_OLD)) ? USIM_HIST_LOST : 0;
+    for (uint8_t i = 0; i < n; i++) {
+        memcpy(b + 8 + 24u * i, h->r[i].vd, 16);
+        put64(b + 8 + 24u * i + 16, h->r[i].lease);
+    }
+}
+
+bool usim_hist_decode(const uint8_t b[USIM_HIST_SIZE], struct usim_hist *h)
+{
+    memset(h, 0, sizeof(*h));
+    if (b[0] > USIM_IDS_PER_USIM || (b[1] & ~USIM_HIST_LOST))
+        return false;
+    for (unsigned i = 2; i < 8; i++)
+        if (b[i])
+            return false;
+    h->n = b[0];
+    h->flags = b[1];
+    for (uint8_t i = 0; i < h->n; i++) {
+        memcpy(h->r[i].vd, b + 8 + 24u * i, 16);
+        h->r[i].lease = get64(b + 8 + 24u * i + 16);
+        if (h->r[i].lease > USIM_SEQ_LIMIT && h->r[i].lease != USIM_LEASE_UNKNOWN)
+            return false;
+        for (uint8_t j = 0; j < i; j++)
+            if (!memcmp(h->r[j].vd, h->r[i].vd, 16))
+                return false;
+    }
+    for (unsigned i = 8 + 24u * h->n; i < USIM_HIST_SIZE; i++)
+        if (b[i])
+            return false;
+    return true;
+}
+
+void usim_meta_hist(const struct usim_meta *m, const char name[33], struct usim_hist *out)
+{
+    uint8_t hb[16];
+    memset(out, 0, sizeof(*out));
+    if (name_bytes(name, hb) != 0)
+        return;
+    for (uint32_t i = 0; i < m->n_ids && out->n < USIM_IDS_PER_USIM; i++) {
+        if (memcmp(m->ids[i].h, hb, 16))
+            continue;
+        memcpy(out->r[out->n].vd, m->ids[i].vd, 16);
+        out->r[out->n].lease = m->ids[i].lease;
+        out->n++;
+    }
+    if (usim_meta_hist_lost(m, name))
+        out->flags = USIM_HIST_LOST;
+}
+
+enum usim_st_err usim_meta_merge_hist(struct usim_meta *m, const char name[33],
+                                      const struct usim_hist *h)
+{
+    uint8_t hb[16];
+    if (name_bytes(name, hb) != 0)
+        return USIM_ST_BASE;
+    enum usim_st_err r = USIM_ST_OK;
+    if (h->flags & (USIM_HIST_LOST | USIM_HIST_OLD))
+        r = usim_meta_set_hist_lost(m, name);
+    for (uint8_t k = 0; r == USIM_ST_OK && k < h->n; k++) {
+        uint32_t i;
+        for (i = 0; i < m->n_ids; i++)
+            if (!memcmp(m->ids[i].h, hb, 16) && !memcmp(m->ids[i].vd, h->r[k].vd, 16))
+                break;
+        if (i < m->n_ids) {
+            /* Per identity the higher lease; unknown (UINT64_MAX) wins. */
+            if (h->r[k].lease > m->ids[i].lease)
+                m->ids[i].lease = h->r[k].lease;
+            continue;
+        }
+        if (ids_of_hash(m, hb) >= USIM_IDS_PER_USIM || m->n_ids >= USIM_IDS_MAX)
+            return USIM_ST_EXHAUSTED;
+        void *nl = realloc(m->ids, (m->n_ids + 1) * sizeof(*m->ids));
+        if (!nl)
+            return USIM_ST_IO;
+        m->ids = nl;
+        memcpy(m->ids[m->n_ids].h, hb, 16);
+        memcpy(m->ids[m->n_ids].vd, h->r[k].vd, 16);
+        m->ids[m->n_ids].lease = h->r[k].lease;
+        m->n_ids++;
+    }
+    return r;
 }
 
 void usim_identity_digest(const uint8_t id[16], uint8_t vd[16])
@@ -931,13 +1053,14 @@ static void entry_name(const char name[33], char out[48])
     snprintf(out, 48, "entry-%s", name);
 }
 
-static void entry_encode(const struct usim_entry *e, uint8_t b[ENTRY_SIZE])
+/* Always format 2 (fix round 7). */
+static void entry_encode(const struct usim_entry *e, uint8_t b[ENTRY_SIZE2])
 {
-    memset(b, 0, ENTRY_SIZE);
+    memset(b, 0, ENTRY_SIZE2);
     size_t o = 16;
     memcpy(b, ENTRY_MAGIC, 8);
-    put32(b + 8, FORMAT_V1);
-    put32(b + 12, ENTRY_SIZE);
+    put32(b + 8, FORMAT_V2);
+    put32(b + 12, ENTRY_SIZE2);
     memcpy(b + o, e->id, 16);
     o += 16;
     memcpy(b + o, e->imsi, strnlen(e->imsi, USIM_IMSI_MAX));
@@ -956,6 +1079,8 @@ static void entry_encode(const struct usim_entry *e, uint8_t b[ENTRY_SIZE])
     o += 8;
     put64(b + o, e->generation);
     o += 8;
+    usim_hist_encode(&e->hist, b + o);
+    o += USIM_HIST_SIZE;
     if (vlte_crypto_sha256(b, o, b + o) != 0)
         memset(b + o, 0, 32);     /* never matches: refused when read */
 }
@@ -963,8 +1088,11 @@ static void entry_encode(const struct usim_entry *e, uint8_t b[ENTRY_SIZE])
 static bool entry_decode(const uint8_t *b, size_t n, struct usim_entry *e)
 {
     uint8_t d[32];
-    if (n != ENTRY_SIZE || memcmp(b, ENTRY_MAGIC, 8) != 0 || get32(b + 8) != FORMAT_V1 ||
-        get32(b + 12) != ENTRY_SIZE)
+    /* Format 1 (before fix round 7) is still read, for its lease: its
+     * history is unknown (USIM_HIST_OLD), never empty. */
+    uint32_t v = n >= 16 ? get32(b + 8) : 0;
+    size_t want = v == FORMAT_V1 ? ENTRY_SIZE : v == FORMAT_V2 ? ENTRY_SIZE2 : 0;
+    if (!want || n != want || memcmp(b, ENTRY_MAGIC, 8) != 0 || get32(b + 12) != want)
         return false;
     if (vlte_crypto_sha256(b, n - 32, d) != 0 || memcmp(d, b + n - 32, 32) != 0)
         return false;
@@ -995,7 +1123,12 @@ static bool entry_decode(const uint8_t *b, size_t n, struct usim_entry *e)
     e->dir_ino = get64(b + o);
     o += 8;
     e->generation = get64(b + o);
-    return true;
+    o += 8;
+    if (v == FORMAT_V1) {
+        e->hist.flags = USIM_HIST_OLD;
+        return true;
+    }
+    return usim_hist_decode(b + o, &e->hist);
 }
 
 /* check_owner false: root verbs, which read any owner's entry. */
@@ -1018,7 +1151,7 @@ static enum usim_st_err entry_read_ex(const struct usim_host *h, const char name
     uint8_t *b = NULL;
     size_t n = 0;
     struct stat st2;
-    if (usim_read_at(h->reg_dfd, en, &b, &n, ENTRY_SIZE, &st2) != 0)
+    if (usim_read_at(h->reg_dfd, en, &b, &n, ENTRY_SIZE2, &st2) != 0)
         return errno == EACCES ? USIM_ST_PERM : USIM_ST_REGISTRY;
     bool ok = st2.st_ino == st.st_ino && st2.st_dev == st.st_dev && entry_decode(b, n, e);
     vlte_crypto_cleanse(b, n);
@@ -1039,7 +1172,7 @@ static enum usim_st_err entry_write(const struct usim_host *h, const char name[3
                                     bool *reduced)
 {
     char en[48], tmp[80];
-    uint8_t b[ENTRY_SIZE];
+    uint8_t b[ENTRY_SIZE2];
     entry_name(name, en);
     if (usim_tmp_name(en, tmp, sizeof(tmp)) != 0)
         return USIM_ST_IO;
@@ -1280,7 +1413,7 @@ enum usim_st_err usim_registry_migrate_commit(const struct usim_paths *p,
         int was = 0;
         for (uint32_t j = 0; j < n_read; j++)
             if (memcmp(m.list[j].h, hb, 16) == 0)
-                was = m.list[j].fate;
+                was = m.list[j].fate & ~USIM_META_HLOST;
         if (i >= n_migrated && (was == USIM_META_MIGRATED || was == USIM_META_KNOWN)) {
             /* Adversarial review A-M1: recorded here and no entry (case 4):
              * blocked, lab-zero would release it from SEQ 0. As the
@@ -1296,7 +1429,7 @@ enum usim_st_err usim_registry_migrate_commit(const struct usim_paths *p,
         bool found = false;
         for (uint32_t j = 0; j < m.n; j++) {
             if (memcmp(m.list[j].h, hb, 16) == 0) {
-                m.list[j].fate = fate;
+                m.list[j].fate = (uint8_t)(fate | (m.list[j].fate & USIM_META_HLOST));
                 found = true;
             }
         }
@@ -1402,31 +1535,59 @@ enum usim_st_err usim_registry_meta_fate(const struct usim_paths *p, const char 
 static bool entry_retired(const struct usim_host *h, const char name[33], const char *imsi,
                           const char *state_dir, uint8_t id[16], uint64_t *lease);
 
-/* The rebuild keeps, lease unknown, every identity it finds for a
- * configured USIM besides a proven one: the entry's (another identity's,
- * or unproven) and the USIM state's. Their history is lost with
- * registry.meta; unknown, they are refused (new secrets) instead of being
- * taken for never seen (fix round 5). */
-static enum usim_st_err rebuild_found_ids(const struct usim_host *h, struct usim_meta *m,
-                                          const struct usim_configured *c, const char name[33])
+/* Fix round 7 (R3-1): the rebuild restores an IMSI's identity history
+ * from the copies its entry and its state file carry: their union, per
+ * identity the higher lease, unknown the highest. The identities of the
+ * entry and of the state themselves are kept too, unknown when no copy
+ * records them. A copy of the earlier format, or one marked lost, marks the
+ * history lost; so does a configured USIM of which no copy survives (its
+ * registry.meta, entry and state all lost): then secrets used before under
+ * it would replay, which the refusals and reprovision say. */
+/* holder: the identity of an entry (it may be running: unknown whatever a
+ * copy says); else a state's (unknown when no copy records it). */
+static enum usim_st_err rebuild_copy(struct usim_meta *m, const char name[33],
+                                     const uint8_t id[16], const struct usim_hist *hist,
+                                     bool holder, bool *copy)
 {
+    enum usim_st_err r = usim_meta_merge_hist(m, name, hist);
+    if (!(hist->flags & USIM_HIST_OLD))
+        *copy = true;
+    if (r == USIM_ST_OK && (holder || usim_meta_id_find(m, name, id) < 0))
+        r = usim_meta_put_id(m, name, id, USIM_LEASE_UNKNOWN);
+    return r;
+}
+
+static enum usim_st_err rebuild_found_ids(const struct usim_host *h, struct usim_meta *m,
+                                          const struct usim_configured *c, const char name[33],
+                                          unsigned *lost)
+{
+    struct usim_entry e;
+    struct usim_hist sh;
     uint8_t id[16];
-    uint64_t lease = 0;
-    bool found = false;
+    bool found = false, copy = false;
     enum usim_st_err r = USIM_ST_OK;
-    if (entry_retired(h, name, c->imsi, NULL, id, &lease) &&
-        usim_meta_id_find(m, name, id) < 0)
-        r = usim_meta_put_id(m, name, id, USIM_LEASE_UNKNOWN);
+    if (entry_read_ex(h, name, &e, NULL, false) == USIM_ST_OK && !strcmp(e.imsi, c->imsi))
+        r = rebuild_copy(m, name, e.id, &e.hist, true, &copy);
     if (r == USIM_ST_OK && c->state_dir)
-        (void)usim_state_seq_floor(c->state_dir, name, c->imsi, id, &found);
-    if (r == USIM_ST_OK && found && usim_meta_id_find(m, name, id) < 0)
-        r = usim_meta_put_id(m, name, id, USIM_LEASE_UNKNOWN);
+        (void)usim_state_seq_floor(c->state_dir, name, c->imsi, id, &found, &sh);
+    if (r == USIM_ST_OK && found)
+        r = rebuild_copy(m, name, id, &sh, false, &copy);
+    if (r == USIM_ST_OK && (!copy || usim_meta_hist_lost(m, name))) {
+        r = usim_meta_set_hist_lost(m, name);
+        (*lost)++;
+        LOG_WRN(ENGINE, "usim_state: imsi %s: no copy of its identity history survived (its "
+                "registry entry and USIM state are lost, or of an earlier format): if it was "
+                "used on this host, secrets used under it before would replay: give it only "
+                "genuinely new secrets", c->imsi);
+    }
+    vlte_crypto_cleanse(&e, sizeof(e));
+    vlte_crypto_cleanse(&sh, sizeof(sh));
     vlte_crypto_cleanse(id, sizeof(id));
     return r;
 }
 
-/* The rebuild keeps the identity of every other valid entry too (a USIM
- * not configured at the rebuild), lease unknown. */
+/* Every other valid entry (a USIM not configured at the rebuild): its
+ * copy as well, its history lost when the entry is of the earlier format. */
 static enum usim_st_err rebuild_entry_ids(const struct usim_host *h, struct usim_meta *m)
 {
     int fd = dup(h->reg_dfd);
@@ -1443,19 +1604,15 @@ static enum usim_st_err rebuild_entry_ids(const struct usim_host *h, struct usim
         if (reg_kind(de->d_name) != RK_ENTRY)
             continue;
         char name[33], en[33];
-        uint8_t id[16];
-        uint64_t lease = 0;
         struct usim_entry e;
+        bool copy = false;
         snprintf(name, sizeof(name), "%s", de->d_name + 6);
-        bool ok = entry_read_ex(h, name, &e, NULL, false) == USIM_ST_OK;
-        if (ok) {
+        if (entry_read_ex(h, name, &e, NULL, false) == USIM_ST_OK) {
             usim_state_name(e.imsi, en);
-            ok = !strcmp(en, name) && entry_retired(h, name, e.imsi, NULL, id, &lease);
+            if (!strcmp(en, name))
+                r = rebuild_copy(m, name, e.id, &e.hist, true, &copy);
         }
-        if (ok && usim_meta_id_find(m, name, id) < 0)
-            r = usim_meta_put_id(m, name, id, USIM_LEASE_UNKNOWN);
         vlte_crypto_cleanse(&e, sizeof(e));
-        vlte_crypto_cleanse(id, sizeof(id));
     }
     closedir(d);
     return r;
@@ -1570,7 +1727,8 @@ enum usim_st_err usim_registry_rebuild(const struct usim_paths *p,
             continue;
         if (fstatat(h.reg_dfd, en, &st, AT_SYMLINK_NOFOLLOW) != 0) {
             rr.unproven++;
-            if ((r = rebuild_found_ids(&h, &m, &cfg[i], name)) != USIM_ST_OK)
+            if ((r = rebuild_found_ids(&h, &m, &cfg[i], name, &rr.history_lost)) !=
+                USIM_ST_OK)
                 goto out;
             continue;
         }
@@ -1587,21 +1745,20 @@ enum usim_st_err usim_registry_rebuild(const struct usim_paths *p,
         enum usim_origin origin = USIM_ORIGIN_NEW_DECLARED;
         if (entry_valid(&h, name, cfg[i].imsi, cfg[i].id, &lease, &origin) != USIM_ST_OK) {
             rr.unproven++;
-            if ((r = rebuild_found_ids(&h, &m, &cfg[i], name)) != USIM_ST_OK)
+            if ((r = rebuild_found_ids(&h, &m, &cfg[i], name, &rr.history_lost)) !=
+                USIM_ST_OK)
                 goto out;
             continue;
         }
-        name_bytes(name, m.list[m.n].h);
-        m.list[m.n].fate = origin == USIM_ORIGIN_MIGRATED ? USIM_META_MIGRATED
-                                                          : USIM_META_KNOWN;
-        m.n++;
+        r = usim_meta_put_fate(&m, name, origin == USIM_ORIGIN_MIGRATED ? USIM_META_MIGRATED
+                                                                         : USIM_META_KNOWN);
         /* The identity of the proven entry is kept (it holds the entry: lease
-         * unknown here, the entry's is the bound). The identities retired
-         * before the loss cannot be restored from the entries (documented
-         * limit, fix round 5). */
-        r = usim_meta_put_id(&m, name, cfg[i].id, USIM_LEASE_UNKNOWN);
+         * unknown here, the entry's is the bound), and the history its
+         * entry and state copy (fix round 7). */
         if (r == USIM_ST_OK)
-            r = rebuild_found_ids(&h, &m, &cfg[i], name);
+            r = usim_meta_put_id(&m, name, cfg[i].id, USIM_LEASE_UNKNOWN);
+        if (r == USIM_ST_OK)
+            r = rebuild_found_ids(&h, &m, &cfg[i], name, &rr.history_lost);
         if (r != USIM_ST_OK)
             goto out;
         rr.proven++;
@@ -1622,6 +1779,7 @@ enum usim_st_err usim_registry_rebuild(const struct usim_paths *p,
                 "%u configured without a valid entry (status unknown: vlte usim reprovision "
                 "--new-secrets), %u other entr%s left untouched", rr.proven, rr.unproven,
                 rr.other_entries, rr.other_entries == 1 ? "y" : "ies");
+
         if (rr.exhausted)
             LOG_WRN(ENGINE, "usim_state: %u proven USIM(s) have no sequence number left: "
                     "renew their secrets (set them in the configuration, then vlte usim evict "
@@ -1735,6 +1893,16 @@ enum usim_st_err usim_registry_transfer(const struct usim_paths *p, const char *
     r = entry_read_ex(&h, name, &e, &owner, false);
     if (r != USIM_ST_OK)
         goto out;
+    /* Fix round 7: the copies it writes carry the identity records of
+     * registry.meta, read under lock-<h> (kept as read without it). */
+    struct usim_meta tm;
+    struct usim_hist hist;
+    bool have_hist = usim_meta_read(&h, &tm) == USIM_ST_OK;
+    if (have_hist) {
+        usim_meta_hist(&tm, name, &hist);
+        e.hist = hist;
+    }
+    usim_meta_free(&tm);
     if (!vlte_crypto_equal(e.id, id, 16)) {
         usim_refusal("usim_state: identity: transfer refused: the entry is not this USIM's "
                 "(vlte usim evict, then vlte usim reprovision --new-secrets)");
@@ -1770,7 +1938,7 @@ enum usim_st_err usim_registry_transfer(const struct usim_paths *p, const char *
     bool adopted = false;
     if (r == USIM_ST_OK)
         r = usim_state_transfer_seed(&h, name, sfd, lfd, ffd, imsi, id, e.lease, new_owner,
-                                     false, &lease, &adopted);
+                                     false, NULL, &lease, &adopted);
     if (r != USIM_ST_OK)
         goto out;
     if (fchown(sfd, new_owner, (gid_t)-1) != 0 ||
@@ -1785,7 +1953,7 @@ enum usim_st_err usim_registry_transfer(const struct usim_paths *p, const char *
      * holds it, so no instance runs (the instance lock is not needed). */
     if (adopted)
         r = usim_state_transfer_seed(&h, name, sfd, lfd, ffd, imsi, id, e.lease, new_owner,
-                                     true, &lease, &adopted);
+                                     true, have_hist ? &hist : NULL, &lease, &adopted);
     if (r != USIM_ST_OK)
         goto out;
     memset(e.state_dir, 0, sizeof(e.state_dir));
@@ -1826,7 +1994,7 @@ static bool entry_is_identity(int dfd, const char *name, const uint8_t id[16])
     size_t n = 0;
     struct stat st;
     struct usim_entry e;
-    if (usim_read_at(dfd, name, &b, &n, ENTRY_SIZE, &st) != 0)
+    if (usim_read_at(dfd, name, &b, &n, ENTRY_SIZE2, &st) != 0)
         return false;
     bool same = entry_decode(b, n, &e) && vlte_crypto_equal(e.id, id, 16);
     vlte_crypto_cleanse(b, n);
@@ -1853,7 +2021,8 @@ static bool entry_retired(const struct usim_host *h, const char name[33], const 
     if (ok) {
         memcpy(id, e.id, 16);
         *lease = e.lease;
-        uint64_t f = state_dir ? usim_state_seq_floor(state_dir, name, imsi, NULL, NULL) : 0;
+        uint64_t f = state_dir ? usim_state_seq_floor(state_dir, name, imsi, NULL, NULL, NULL)
+                               : 0;
         if (f > *lease)
             *lease = f;
     }
