@@ -53,11 +53,25 @@ static const char *current_test = "?";
         }                                                                    \
     } while (0)
 
+/* USIM_TEST_ONLY=name[,name...]: only those tests (targeted runs). */
+static bool run_selected(const char *name)
+{
+    const char *only = getenv("USIM_TEST_ONLY");
+    if (!only || !*only)
+        return true;
+    size_t l = strlen(name);
+    for (const char *p = only; (p = strstr(p, name)); p += l)
+        if ((p == only || p[-1] == ',') && (p[l] == ',' || p[l] == '\0'))
+            return true;
+    return false;
+}
+
 #define RUN(t)                     \
     do {                           \
         current_test = #t;         \
         usim_test_reset();         \
-        t();                       \
+        if (run_selected(#t))      \
+            t();                   \
     } while (0)
 
 #define TUID_A 61001
@@ -570,7 +584,8 @@ static size_t trace_index(int op)
             abort();                                                         \
     } while (0)
 
-/* A dump of the durable tree (registry, locks, both state directories):
+/* A dump of the durable tree (registry, locks, the state directories sd1
+ * to sd3):
  * one line per name with type, mode, owner, link count, inode, size and the
  * SHA-256 of a file's content. Equal dumps: nothing was created, removed,
  * rewritten or renamed. */
@@ -647,6 +662,11 @@ static char *snap_tree(const struct tree *t)
     snap_dir(&s, t->locks, "locks");
     snap_dir(&s, t->sd, "sd1");
     snap_dir(&s, t->sd2, "sd2");
+    /* sd3: the third instance directory some tests aim refused verbs at
+     * (review M-7). */
+    char sd3[PATH_MAX];
+    PATHF(sd3, "%s/sd3", t->root);
+    snap_dir(&s, sd3, "sd3");
     return s.b;
 }
 
