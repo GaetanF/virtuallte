@@ -464,8 +464,10 @@ static int spawn_read(char *const argv[], char *out, size_t cap, int ms)
     if (pipe(pfd) != 0)
         return -1;
     posix_spawn_file_actions_init(&fa);
+    /* Only fd 1 carries the pipe: a child that closes it ends our read. */
     posix_spawn_file_actions_adddup2(&fa, pfd[1], 1);
     posix_spawn_file_actions_addclose(&fa, pfd[0]);
+    posix_spawn_file_actions_addclose(&fa, pfd[1]);
     posix_spawn_file_actions_addopen(&fa, 2, "/dev/null", O_WRONLY, 0);
     posix_spawnattr_init(&at);
     posix_spawnattr_setflags(&at, POSIX_SPAWN_SETPGROUP);
