@@ -7033,6 +7033,41 @@ static void test_rebuild_from_the_entry_alone(void)
     tree_free(&t);
 }
 
+/* A renewal without evict (reprovision replaces K1's valid entry: the
+ * provisioning itself retires K1, with its lease), registry.meta lost right
+ * after it, before any run: the copies that renewal wrote carry K1's lease
+ * (taken from the records it leaves, not from those it found, where K1 was
+ * still "unknown"): K1 comes back seeded above it, not refused. */
+static void test_rebuild_after_a_direct_renewal(void)
+{
+    struct tree t;
+    tree_new(&t);
+    tree_host(&t);
+    uint8_t k3[16];
+    id_of(3, k3);
+    CHECK_EQ(prov_new(&t.p, IMSI1, ID1), USIM_ST_OK);
+    CHECK_EQ(use_at(&t.p, IMSI1, ID1, 1, 300000, 0), USIM_ST_OK);
+    CHECK_EQ(prov(&t.p, IMSI1, k3, USIM_PROV_REPROVISION_NEW_SECRETS, NULL, NULL), USIM_ST_OK);
+    long long l1 = kept_lease(&t, ID1);
+    CHECK(l1 >= 300000);
+    struct usim_rebuild_report rep;
+    rebuild_with(&t, k3, &rep);
+    CHECK_EQ(rep.proven, 1);
+    CHECK_EQ(rep.history_lost, 0);
+    CHECK_EQ(kept_lease(&t, ID1), l1);
+    CHECK_EQ(kept_lease(&t, k3), -1);
+    CHECK_EQ(usim_registry_evict(&t.p, IMSI1, ID1), USIM_ST_OK);
+    CHECK_EQ(prov(&t.p, IMSI1, ID1, USIM_PROV_REPROVISION_NEW_SECRETS, NULL, NULL), USIM_ST_OK);
+    CHECK(lease_of(&t, IMSI1) > (uint64_t)l1);
+    struct usim_state *st = NULL;
+    CHECK_EQ(usim_state_open(&st, &t.p, IMSI1, ID1), USIM_ST_OK);
+    if (st) {
+        CHECK_EQ(chk(st, 0x6000, 300000, 0), USIM_CHAL_SYNC_FAILURE);
+        usim_state_close(st);
+    }
+    tree_free(&t);
+}
+
 /* The same with only the state file surviving (registry.meta and K3's
  * entry lost): its copy restores K1's record; K1 back (case 4) is seeded
  * above it; K3 (the state's own, lease unknown) is refused. */
@@ -7464,6 +7499,7 @@ int main(void)
     RUN(test_rebuild_restores_history_from_copies);
     RUN(test_rebuild_from_the_state_alone);
     RUN(test_rebuild_from_the_entry_alone);
+    RUN(test_rebuild_after_a_direct_renewal);
     RUN(test_rebuild_after_several_renewals);
     RUN(test_crash_then_meta_lost_never_replays);
     RUN(test_triple_loss_warns);
