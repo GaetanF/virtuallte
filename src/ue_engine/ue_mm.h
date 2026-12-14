@@ -15,6 +15,10 @@ struct ue_mm_ctx {
     enum ue_reject_class last_reject_class;
     uint32_t last_reject_cause_code;
     bool register_requested;
+    /* The USIM state is not open (S3-5d): no registration is requested,
+     * so no Registration Request is built and no AKA can occur, NAS or
+     * IMS. Set by the state bridge (ue_engine_set_usim). */
+    bool usim_refused;
     uint8_t retry_count;
     uint8_t max_retries;
     uint32_t registration_attempt_id;

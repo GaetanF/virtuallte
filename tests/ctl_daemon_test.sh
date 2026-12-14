@@ -19,6 +19,10 @@ set -eu
 DAEMON=$(cd "$(dirname "$1")" && pwd)/$(basename "$1")
 TMP=$(mktemp -d)
 export VLTE_RUNTIME_DIR="$TMP/run"
+# The instances' USIM state directories (S3-5d) stay in the scratch tree:
+# never under $HOME nor /var/lib (root ignores $XDG_STATE_HOME).
+export XDG_STATE_HOME="$TMP/state"
+if [ "$(id -u)" = 0 ]; then export STATE_DIRECTORY="$TMP/state/root"; else unset STATE_DIRECTORY; fi
 PIDS=""
 
 cleanup() {
@@ -149,6 +153,17 @@ MODE=$(stat -c %a "$SOCK")
 [ "$MODE" = 660 ] || fail "control.sock mode $MODE"
 R=$(ctl req "1 status")
 case "$R" in *'"ok":true'*'"instance":"ctltest"'*) ;; *) fail "status: $R" ;; esac
+# The USIM state (S3-5d): reported, and here never "ok" (no USIM of the
+# scratch tree is provisioned in the canonical registry), with one ERROR in
+# the daemon log. Non-root, the state directory is under $XDG_STATE_HOME,
+# whose virtuallte/ parent the daemon creates (0700).
+case "$R" in *'"usim_state":"'*) ;; *) fail "status without usim_state: $R" ;; esac
+case "$R" in *'"usim_state":"ok"'*) fail "usim_state ok without provisioning: $R" ;; esac
+grep -q '\[ERR\].*usim_state: .*registration is not started' "$TMP/a.log" ||
+    fail "no usim_state ERROR in the daemon log"
+if [ "$(id -u)" != 0 ]; then
+    [ -d "$XDG_STATE_HOME/virtuallte" ] || fail "no $XDG_STATE_HOME/virtuallte"
+fi
 R=$(ctl req "2 diag crypto status")
 case "$R" in *'"ok":true'*'"crypto":false'*) ;; *) fail "diag crypto status: $R" ;; esac
 

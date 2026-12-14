@@ -342,6 +342,30 @@ class InstanceIdentityTest(unittest.TestCase):
         self.assertEqual(imsis[0], bench.SIM["imsi"])
 
 
+class ProductionPathsTest(unittest.TestCase):
+    """S3-5d: vlte-bench passes no path override (S3-B5: no bench exception
+    in production code). Its daemons open the USIM state as any instance
+    does: the canonical registry and locks, and the state directory of the
+    instance (instance_state_dir), so an unprovisioned bench instance does
+    not register."""
+
+    def test_bench_uses_production_paths(self):
+        with tempfile.TemporaryDirectory() as d:
+            for prof in ("radio-off", "radio-on", "registered", "audio"):
+                path = os.path.join(d, prof + ".conf")
+                bench.write_conf(path, prof, 1000, 2000, "warn", index=1)
+                with open(path) as f:
+                    text = f.read()
+                for word in ("state_dir", "registry", "lock"):
+                    self.assertNotIn(word, text, prof)
+        with open(BENCH) as f:
+            src = f.read()
+        for word in ("STATE_DIRECTORY", "XDG_STATE_HOME", "state_dir",
+                     "usim-registry", "usim_registry", "usim-locks",
+                     "USIM_STATE_TESTING", "registry_dir", "lock_dir"):
+            self.assertNotIn(word, src)
+
+
 class StatsAfterStopTest(unittest.TestCase):
     def test_stats_read_after_stop(self):
         script = (

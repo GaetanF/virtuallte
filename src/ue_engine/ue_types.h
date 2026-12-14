@@ -44,6 +44,7 @@ enum ue_mm_last_cause {
     UE_MM_CAUSE_REGISTRATION_RETRY,
     UE_MM_CAUSE_RADIO_OFF,
     UE_MM_CAUSE_SIM_NOT_READY,
+    UE_MM_CAUSE_USIM_STATE,     /* not started: the USIM state refuses AKA */
 };
 
 enum ue_sm_procedure {

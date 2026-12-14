@@ -60,6 +60,7 @@ modprobedir    ?= $(sysconfdir)/modprobe.d
 libexecdir     ?= $(prefix)/libexec
 confdir        := $(sysconfdir)/virtuallte
 sysusersdir    ?= $(prefix)/lib/sysusers.d
+tmpfilesdir    ?= $(prefix)/lib/tmpfiles.d
 # The vlte package: tools/vlte* add this directory to sys.path.
 pythondir      ?= $(prefix)/lib/virtuallte/python
 
@@ -72,7 +73,7 @@ TESTS := ims_ip_test ue_plmn_test ims_digest_test apn_context_test ue_rls_test m
 TESTS += mbim_core_queues_test instance_test ctl_port_test ctl_cmd_test mono_wait_test
 TESTS += ue_ran_transport_test ue_engine_ran_test ue_mm_test nas_dl_builder_test
 TESTS += ims_secagree_test fake_core_sip_test fake_core_suci_test fake_core_nas_auth_test
-TESTS += ue_usim_sqn_test
+TESTS += ue_usim_sqn_test usim_state_bridge_test
 
 # --- PJSIP detection -------------------------------------------------------
 # The IMS SIP engine (src/ims_service/ims_sip_engine.c) is built on PJSIP, so
@@ -92,7 +93,7 @@ HAVE_PJSIP := $(shell pkg-config --exists libpjproject 2>/dev/null && echo 1 || 
 # Tests whose sources pull in $(wildcard src/ims_service/*.c), and therefore
 # PJSIP at both compile and link time.
 PJSIP_TESTS := ims_shutdown_test ims_clock_step_test ims_register_identity_test ims_sip_flow_test ims_call_flow_test ims_media_test ims_aka_conformance_test \
-	       ue_worker_test ue_autonomous_integration_test mbim_core_queues_test
+	       ue_worker_test ue_autonomous_integration_test mbim_core_queues_test usim_state_bridge_test
 
 UNAME_S := $(shell uname -s)
 
@@ -120,7 +121,7 @@ endif
 # OpenSSL's EVP for IMS IPsec (HMAC, AES-GCM/CBC). macOS: Homebrew's openssl
 # keg, the one pjproject already links; Linux: libssl-dev.
 HAVE_LIBCRYPTO := $(shell pkg-config --exists 'libcrypto >= 3.0' 2>/dev/null && echo 1 || echo 0)
-CRYPTO_TESTS := vlte_crypto_test ims_ipsec_kdf_test ims_esp_test ue_usim_state_test
+CRYPTO_TESTS := vlte_crypto_test ims_ipsec_kdf_test ims_esp_test ue_usim_state_test usim_state_bridge_prod_test
 TESTS += $(CRYPTO_TESTS)
 ifeq ($(HAVE_LIBCRYPTO),1)
 override CPPFLAGS += $(shell pkg-config --cflags libcrypto)
@@ -216,6 +217,18 @@ install: $(TARGET)
 	# leaves that to the package or to `systemd-sysusers` on the target.
 	$(if $(DESTDIR),,command -v systemd-sysusers >/dev/null && \
 		systemd-sysusers $(sysusersdir)/virtuallte.conf || true)
+	# The USIM registry and locks (design §9.8): their group, then their
+	# directories (3770 root:virtuallte-usim). Live install: created now;
+	# a staged one leaves them to the package or to systemd-sysusers and
+	# systemd-tmpfiles --create on the target.
+	install -D -m 0644 packaging/virtuallte-usim.sysusers \
+		$(DESTDIR)$(sysusersdir)/virtuallte-usim.conf
+	install -D -m 0644 packaging/virtuallte-usim.tmpfiles \
+		$(DESTDIR)$(tmpfilesdir)/virtuallte-usim.conf
+	$(if $(DESTDIR),,command -v systemd-sysusers >/dev/null && \
+		systemd-sysusers $(sysusersdir)/virtuallte-usim.conf || true)
+	$(if $(DESTDIR),,command -v systemd-tmpfiles >/dev/null && \
+		systemd-tmpfiles --create $(tmpfilesdir)/virtuallte-usim.conf || true)
 	# vlte and the legacy vlte-voice/vlte-audio (Debian: virtuallte-tools).
 	install -d -m 0755 $(DESTDIR)$(bindir) $(DESTDIR)$(pythondir)/vlte
 	install -m 0755 tools/vlte tools/vlte-voice tools/vlte-audio \
@@ -384,6 +397,16 @@ USIM_STATE_SRC := src/ue_engine/ue_usim_state.c src/ue_engine/ue_usim_registry.c
 tests/ue_usim_state_test: tests/ue_usim_state_test.c src/ue_engine/ue_usim_state.c src/ue_engine/ue_usim_registry.c src/ue_engine/ue_usim_state.h src/ue_engine/ue_usim_registry.h src/ue_engine/ue_usim_sqn.c src/ue_engine/ue_nas_security.c src/common/vlte_crypto.c src/common/log.c
 	$(CC) $(CPPFLAGS) -DUSIM_STATE_TESTING $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
 
+# S3-5d. usim_state_bridge_test: a real state bridge on injected USIM paths
+# (-DUSIM_STATE_TESTING on every source: struct usim_paths changes with it);
+# usim_state_bridge_prod_test: the same file without it, the production
+# module on its canonical paths, and the packaging.
+tests/usim_state_bridge_test: tests/usim_state_bridge_test.c tests/usim_test_tree.h tests/loopback_gnb.h src/state_bridge/state_bridge.c $(wildcard src/ue_engine/*.c) $(IMS_SRC) src/apn_context/apn_context.c src/runtime/instance.c src/runtime/ue_instance_config.c src/runtime/ue_plmn.c src/runtime/ue_timers.c src/modem_state/modem_state.c src/common/log.c src/common/pcap_writer.c
+	$(CC) $(CPPFLAGS) -DUSIM_STATE_TESTING $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
+
+tests/usim_state_bridge_prod_test: tests/usim_state_bridge_test.c $(USIM_STATE_SRC) src/ue_engine/ue_usim_sqn.c src/ue_engine/ue_nas_security.c src/common/vlte_crypto.c src/runtime/instance.c src/runtime/ue_instance_config.c src/runtime/ue_plmn.c src/common/log.c
+	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
+
 tests/ue_plmn_test: tests/ue_plmn_test.c src/runtime/ue_plmn.c
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
 
@@ -471,11 +494,14 @@ tests/ims_aka_conformance_test: tests/ims_aka_conformance_test.c tests/sip_test_
 tests/ims_call_flow_test: tests/ims_call_flow_test.c tests/sip_test_peer.h $(IMS_SRC) src/runtime/ue_instance_config.c src/runtime/ue_plmn.c src/common/log.c src/ue_engine/ue_nas_security.c
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS) -lm
 
-tests/ue_worker_test: tests/ue_worker_test.c src/state_bridge/state_bridge.c $(wildcard src/ue_engine/*.c) $(IMS_SRC) src/apn_context/apn_context.c src/runtime/ue_instance_config.c src/runtime/ue_plmn.c src/runtime/ue_timers.c src/modem_state/modem_state.c src/common/log.c src/common/pcap_writer.c
-	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
+# Both register through a real state bridge: a provisioned USIM state on
+# injected paths (tests/usim_test_tree.h), -DUSIM_STATE_TESTING on every
+# source (struct usim_paths changes with it).
+tests/ue_worker_test: tests/ue_worker_test.c tests/usim_test_tree.h src/state_bridge/state_bridge.c $(wildcard src/ue_engine/*.c) $(IMS_SRC) src/apn_context/apn_context.c src/runtime/ue_instance_config.c src/runtime/ue_plmn.c src/runtime/ue_timers.c src/modem_state/modem_state.c src/common/log.c src/common/pcap_writer.c
+	$(CC) $(CPPFLAGS) -DUSIM_STATE_TESTING $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
 
-tests/ue_autonomous_integration_test: tests/ue_autonomous_integration_test.c src/state_bridge/state_bridge.c $(wildcard src/ue_engine/*.c) $(IMS_SRC) src/apn_context/apn_context.c src/runtime/ue_instance_config.c src/runtime/ue_plmn.c src/runtime/ue_timers.c src/modem_state/modem_state.c src/common/log.c src/common/pcap_writer.c
-	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
+tests/ue_autonomous_integration_test: tests/ue_autonomous_integration_test.c tests/usim_test_tree.h src/state_bridge/state_bridge.c $(wildcard src/ue_engine/*.c) $(IMS_SRC) src/apn_context/apn_context.c src/runtime/ue_instance_config.c src/runtime/ue_plmn.c src/runtime/ue_timers.c src/modem_state/modem_state.c src/common/log.c src/common/pcap_writer.c
+	$(CC) $(CPPFLAGS) -DUSIM_STATE_TESTING $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
 
 
 tests/usb_worker_test: tests/usb_worker_test.c src/common/usb_worker.c

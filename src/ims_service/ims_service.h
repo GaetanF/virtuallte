@@ -48,6 +48,11 @@ typedef void (*ims_service_notify_cb)(void *user_data);
 void ims_service_set_notify_callback(struct ims_service *svc,
                                      ims_service_notify_cb cb, void *user_data);
 
+/* The durable USIM state (or NULL), from the state bridge (S3-5d). Takes
+ * no lock: callable with the engine lock held. Not used before S3-6. */
+struct usim_state;
+void ims_service_set_usim(struct ims_service *svc, struct usim_state *st);
+
 void ims_service_set_sms_downlink_callback(struct ims_service *svc,
                                            ims_service_sms_downlink_cb cb,
                                            void *user_data);

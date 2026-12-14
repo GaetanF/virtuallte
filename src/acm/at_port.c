@@ -183,6 +183,8 @@ static bool op_sms_enabled(void *u) { (void)u; return state_bridge_sms_enabled()
 static bool op_host_data_busy(void *u) { (void)u; return core_connect_pending(); }
 static bool op_host_data_bound(void *u) { (void)u; return g_modem_state.connect_session_bound; }
 static uint32_t op_state_generation(void *u) { (void)u; return state_bridge_generation(); }
+static const char *op_usim_state(void *u) { (void)u; return state_bridge_usim_state(); }
+static uint32_t op_usim_generation(void *u) { (void)u; return state_bridge_usim_generation(); }
 
 static int op_wake_stats(void *u, struct at_wake_stats *out)
 {
@@ -229,6 +231,8 @@ static const struct at_ops g_ops = {
     .host_data_busy = op_host_data_busy,
     .host_data_bound = op_host_data_bound,
     .state_generation = op_state_generation,
+    .usim_state = op_usim_state,
+    .usim_generation = op_usim_generation,
     .wake_stats = op_wake_stats,
 };
 

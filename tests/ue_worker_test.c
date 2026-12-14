@@ -1,6 +1,7 @@
 #include "../src/modem_state/modem_state.h"
 #include "../src/state_bridge/state_bridge.h"
 #include "../src/ue_engine/ue_engine.h"
+#include "usim_test_tree.h"
 
 #include <assert.h>
 #include <pthread.h>
@@ -48,7 +49,14 @@ int main(void)
     snprintf(cfg.network.mcc, sizeof(cfg.network.mcc), "208");
     snprintf(cfg.network.mnc, sizeof(cfg.network.mnc), "92");
     assert(ue_instance_config_finalize(&cfg, 1, false) == 0);
+    /* A provisioned USIM state (S3-5d): without it no registration starts. */
+    struct usim_tt tt;
+    usim_tt_new(&tt);
+    assert(usim_tt_setup_host(&tt) == USIM_ST_OK);
+    assert(usim_tt_provision(&tt, &cfg) == USIM_ST_OK);
+    state_bridge_test_set_usim_paths(&tt.p);
     assert(state_bridge_init_default_with_config(&cfg) == 0);
+    assert(!strcmp(state_bridge_usim_state(), "ok"));
     /* The MBIM state carries the SIM's home PLMN with the radio off. */
     assert(state_bridge_poll() == 0);
     assert(!g_modem_state.radio_sw_on && !g_modem_state.registered);
@@ -85,5 +93,6 @@ int main(void)
     assert(searching);
     /* Stop while registration is in progress and no network has answered. */
     state_bridge_shutdown_default();
+    usim_tt_free(&tt);
     return 0;
 }

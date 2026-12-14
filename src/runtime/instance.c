@@ -2,6 +2,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -201,4 +202,64 @@ void instance_runtime_close(struct instance_runtime *rt)
         close(rt->lock_fd);
         rt->lock_fd = -1;
     }
+}
+
+#define STATE_DEFAULT_BASE "/var/lib/virtuallte"
+
+int instance_state_dir_resolve(const char *cfg_dir, const char *state_directory,
+                               const char *xdg_state_home, uid_t euid,
+                               const char *name, char *out, size_t cap)
+{
+    int n;
+
+    if (!out || cap == 0 || !instance_name_valid(name))
+        return -EINVAL;
+    out[0] = '\0';
+    if (cfg_dir && cfg_dir[0]) {
+        if (cfg_dir[0] != '/')
+            return -EINVAL;
+        n = snprintf(out, cap, "%s", cfg_dir);
+    } else if (state_directory && state_directory[0]) {
+        /* systemd: one element per StateDirectory= entry, ':'-separated. */
+        if (state_directory[0] != '/' || strchr(state_directory, ':'))
+            return -EINVAL;
+        n = snprintf(out, cap, "%s", state_directory);
+    } else if (euid != 0 && xdg_state_home && xdg_state_home[0] == '/') {
+        n = snprintf(out, cap, "%s/virtuallte/%s", xdg_state_home, name);
+    } else {
+        n = snprintf(out, cap, STATE_DEFAULT_BASE "/%s", name);
+    }
+    if (n < 0 || (size_t)n >= cap) {
+        out[0] = '\0';
+        return -ENAMETOOLONG;
+    }
+    return 0;
+}
+
+int instance_state_dir(const char *cfg_dir, const char *name, char *out, size_t cap)
+{
+    const char *sd = getenv("STATE_DIRECTORY");
+    const char *xdg = getenv("XDG_STATE_HOME");
+    uid_t euid = geteuid();
+    char parent[PATH_MAX];
+    int rc = instance_state_dir_resolve(cfg_dir, sd, xdg, euid, name, out, cap);
+    bool xdg_default = euid != 0 && xdg && xdg[0] == '/';
+
+    if (rc < 0)
+        return rc;
+    /* The two defaults: their parent is ours to create, and, for the XDG
+     * one, $XDG_STATE_HOME itself when missing (0700, as the XDG base
+     * directory specification asks); the state directory itself is created
+     * 0700 by the USIM state module. A configured directory and systemd's
+     * are the administrator's. */
+    if ((cfg_dir && cfg_dir[0]) || (sd && sd[0]))
+        return 0;
+    if (xdg_default && mkdir(xdg, 0700) != 0 && errno != EEXIST)
+        LOG_WRN(CORE, "cannot create %s: %s", xdg, strerror(errno));
+    if (snprintf(parent, sizeof(parent), "%s", out) >= (int)sizeof(parent))
+        return -ENAMETOOLONG;
+    *strrchr(parent, '/') = '\0';
+    if (mkdir(parent, xdg_default ? 0700 : 0755) != 0 && errno != EEXIST)
+        LOG_WRN(CORE, "cannot create %s: %s", parent, strerror(errno));
+    return 0;
 }

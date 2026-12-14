@@ -34,6 +34,33 @@ int state_bridge_init_default(void);
 int state_bridge_init_default_with_config(const struct ue_instance_config *cfg);
 void state_bridge_shutdown_default(void);
 
+/*
+ * The durable USIM state (S3-5d, design §9.8). The bridge opens it at start,
+ * before the engine starts, and hands it to the engine and to IMS. While it
+ * is not open, no 5G registration starts, so no Registration Request is
+ * sent and no AKA can occur, NAS or IMS (fail-closed at the instance
+ * level); the radio still comes on, register and connect fail with
+ * -EACCES, and one ERROR names the command that resolves it. Each host
+ * request for a registration (radio on, register, connect) reopens it
+ * while it is not open: no polling.
+ */
+struct usim_paths;
+/* The instance's state directory (absolute, instance_state_dir()), set
+ * before state_bridge_init*(). The registry and the USIM locks are
+ * canonical (ue_usim_registry.h): nothing sets them in production. */
+void state_bridge_set_usim_state_dir(const char *dir);
+#ifdef USIM_STATE_TESTING
+/* Test builds only: every path, the group and the uids (NULL: unset). */
+void state_bridge_test_set_usim_paths(const struct usim_paths *p);
+#endif
+/* `usim_state` of vlte status: usim_st_err_name() of the last opening
+ * ("ok", "never_provisioned", "lost", "registry", "migration_pending",
+ * ...), "no_sim" without a SIM, "none" without a bridge. Any thread. */
+const char *state_bridge_usim_state(void);
+/* Bumped at each opening, refused or not (the ctl "usim" event). Any
+ * thread; 0 without a bridge. */
+uint32_t state_bridge_usim_generation(void);
+
 int state_bridge_poll(void);
 /* The EP0 loop's wake-up (any thread, non-blocking), called once a change
  * that state_bridge_poll() or the frontends' polls would see is published:

@@ -22,6 +22,8 @@
 #endif
 
 #define INSTANCE_MAX 64
+/* The longest usim_state word ("migration_pending", ...): bounded here. */
+#define USIM_STATE_NAME_MAX 32
 
 /* ---- worst-case size ------------------------------------------------------
  * A line larger than CTL_OUT_MAX disconnects its client, so the largest
@@ -36,7 +38,7 @@
      VIEW_SIZE(imei) + VIEW_SIZE(imsi) + VIEW_SIZE(iccid) + VIEW_SIZE(sca) +  \
      SNAP_SIZE(serial) + SNAP_SIZE(mm_last_assigned_guti) +                   \
      IMS_CALL_MAX * sizeof(((struct at_call *)0)->number) + INSTANCE_MAX +    \
-     CTL_ID_MAX + 1)
+     CTL_ID_MAX + USIM_STATE_NAME_MAX + 1)
 #define JSON_FIXED_MAX 4096
 _Static_assert(6 * STRING_BYTES + JSON_FIXED_MAX <= CTL_CMD_JSON_MAX,
                "worst-case status does not fit CTL_CMD_JSON_MAX");
@@ -73,6 +75,7 @@ static struct {
     uint32_t seq;               /* last published event */
     uint32_t state_gen;         /* reference generations */
     uint32_t calls_gen;
+    uint32_t usim_gen;
     uint8_t text_mr;            /* last TP-MR, as AT's text mode */
     unsigned nsms;              /* used slots in sms[] */
     struct sms_pending sms[SMS_PENDING_MAX];
@@ -458,6 +461,12 @@ static void write_status(struct jw *w, unsigned mask)
         jw_kbool(w, "ready", v->sim_ready);
         jw_kfield_opt(w, "imsi", v->imsi);
         jw_kfield_opt(w, "iccid", v->iccid);
+        if (g.ops->usim_state) {
+            const char *u = g.ops->usim_state(g.user);
+
+            if (u && strlen(u) < USIM_STATE_NAME_MAX)
+                jw_kstr(w, "usim_state", u);
+        }
         jw_obj_end(w);
     }
     if (mask & SEC_RADIO) {
@@ -571,6 +580,11 @@ static uint32_t state_generation(void)
     return g.ops->state_generation ? g.ops->state_generation(g.user) : 0;
 }
 
+static uint32_t usim_generation(void)
+{
+    return g.ops->usim_generation ? g.ops->usim_generation(g.user) : 0;
+}
+
 static uint32_t calls_generation(void)
 {
     struct at_call calls[IMS_CALL_MAX];
@@ -591,7 +605,7 @@ static bool listened(void)
  * no seq is consumed). */
 static void compare_generations(void)
 {
-    uint32_t sg = state_generation(), cg = calls_generation();
+    uint32_t sg = state_generation(), cg = calls_generation(), ug = usim_generation();
 
     if (sg != g.state_gen) {
         g.state_gen = sg;
@@ -602,6 +616,11 @@ static void compare_generations(void)
         g.calls_gen = cg;
         if (listened())
             publish("calls", 0);
+    }
+    if (ug != g.usim_gen) {
+        g.usim_gen = ug;
+        if (listened())
+            publish("usim", SEC_SIM);
     }
 }
 
@@ -1522,6 +1541,7 @@ int ctl_cmd_init(const struct at_ops *ops, void *user, const char *instance)
     g.user = user;
     snprintf(g.instance, sizeof(g.instance), "%s", instance);
     g.state_gen = state_generation();
+    g.usim_gen = usim_generation();
     g.calls_gen = calls_generation();
     return 0;
 }

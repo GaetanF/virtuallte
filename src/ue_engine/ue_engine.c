@@ -1819,6 +1819,15 @@ int ue_engine_set_radio(struct ue_engine *engine, bool on)
     return 0;
 }
 
+void ue_engine_set_usim(struct ue_engine *engine, struct usim_state *st)
+{
+    if (!engine)
+        return;
+    engine->ctx.usim = st;
+    engine->ctx.mm.usim_refused = st == NULL;
+    ue_context_refresh_snapshot(&engine->ctx);
+}
+
 int ue_engine_request_register(struct ue_engine *engine)
 {
     enum ue_mm_state before;

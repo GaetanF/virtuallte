@@ -85,6 +85,20 @@ static int parse_bool(const char *s, bool *out)
     return -1;
 }
 
+/* A [sim] key that would name the USIM registry or the USIM locks: those
+ * paths are canonical in production (S3-B3, ue_usim_registry.h), so no
+ * configuration may set them, under any spelling. */
+static bool sim_key_names_canonical_path(const char *key)
+{
+    char low[64];
+    size_t i;
+
+    for (i = 0; key[i] && i < sizeof(low) - 1; i++)
+        low[i] = (char)tolower((unsigned char)key[i]);
+    low[i] = '\0';
+    return strstr(low, "registry") || strstr(low, "lock");
+}
+
 static int copy_value(char *dest, size_t cap, const char *value)
 {
     size_t n = strlen(value);
@@ -500,7 +514,22 @@ static int load_file(struct ue_instance_config *cfg, const char *path,
             else if (!strcasecmp(key, "serial"))
                 snprintf(cfg->device.serial, sizeof(cfg->device.serial), "%s", value);
         } else if (!strcasecmp(section, "sim")) {
-            if (!strcasecmp(key, "imsi")) {
+            if (sim_key_names_canonical_path(key)) {
+                set_err(err, err_cap, "[sim] %s: the USIM registry and lock paths are "
+                        "canonical and cannot be configured (only state_dir can)", key);
+                goto fail;
+            } else if (!strcasecmp(key, "state_dir")) {
+                if (value[0] != '/') {
+                    set_err(err, err_cap, "[sim] state_dir=%s: expected an absolute path",
+                            value);
+                    goto fail;
+                }
+                if (copy_value(cfg->sim.state_dir, sizeof(cfg->sim.state_dir), value) < 0) {
+                    set_err(err, err_cap, "[sim] state_dir: longer than %zu bytes",
+                            sizeof(cfg->sim.state_dir) - 1);
+                    goto fail;
+                }
+            } else if (!strcasecmp(key, "imsi")) {
                 if (sc->sim.imsi) {
                     set_err(err, err_cap, "[sim] imsi is set twice");
                     fclose(f);

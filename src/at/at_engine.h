@@ -111,6 +111,10 @@ struct at_ops {
      * status sections changes, host data binding included
      * (state_bridge_generation()). */
     uint32_t (*state_generation)(void *user);
+    /* The USIM state (S3-5d): status's sim.usim_state (NULL: omitted), and
+     * a generation bumped at each opening of it (the "usim" event). */
+    const char *(*usim_state)(void *user);
+    uint32_t (*usim_generation)(void *user);
     /* Reads counters only: never takes the engine lock nor wakes it. */
     int (*wake_stats)(void *user, struct at_wake_stats *out);
 };

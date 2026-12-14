@@ -26,7 +26,7 @@ static void mm_start_registration_procedure(struct ue_mm_ctx *mm);
  */
 static void mm_invoke_pending_registration(struct ue_mm_ctx *mm)
 {
-    if (!mm || !mm->register_requested)
+    if (!mm || !mm->register_requested || mm->usim_refused)
         return;
 
     if (mm->state != UE_MM_DEREGISTERED && mm->state != UE_MM_REGISTERED_HOME) {
@@ -294,8 +294,25 @@ void ue_mm_set_profile(struct ue_mm_ctx *mm,
     mm->mnc_length = mnc_length;
 }
 
+/* Every registration request goes through here: refused while the USIM
+ * state is not open. The request is dropped, not kept for later: the host
+ * asks again (state_bridge reopens the state on that request). */
+static bool mm_usim_refuses(struct ue_mm_ctx *mm)
+{
+    if (!mm->usim_refused)
+        return false;
+    mm->register_requested = false;
+    mm->retry_count = 0;
+    if (mm->state == UE_MM_DEREGISTERED)
+        mm->last_cause = UE_MM_CAUSE_USIM_STATE;
+    LOG_DBG(MM, "registration not started: no USIM state");
+    return true;
+}
+
 void ue_mm_request_register(struct ue_mm_ctx *mm)
 {
+    if (mm_usim_refuses(mm))
+        return;
     mm->register_requested = true;
     mm->retry_count = 0;
     mm_set_pending_initial_registration(mm);
@@ -304,6 +321,8 @@ void ue_mm_request_register(struct ue_mm_ctx *mm)
 
 void ue_mm_request_mobility_update(struct ue_mm_ctx *mm)
 {
+    if (mm_usim_refuses(mm))
+        return;
     mm->register_requested = true;
     mm->retry_count = 0;
     mm_set_pending_mobility_update(mm);
@@ -312,6 +331,8 @@ void ue_mm_request_mobility_update(struct ue_mm_ctx *mm)
 
 void ue_mm_request_periodic_update(struct ue_mm_ctx *mm)
 {
+    if (mm_usim_refuses(mm))
+        return;
     mm->register_requested = true;
     mm->retry_count = 0;
     mm_set_pending_periodic_update(mm);

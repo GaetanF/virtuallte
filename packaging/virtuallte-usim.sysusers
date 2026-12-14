@@ -1,0 +1,3 @@
+# The group of the USIM registry and locks (virtuallte-usim.tmpfiles). The
+# administrator adds to it the accounts that run a non-root daemon.
+g virtuallte-usim -

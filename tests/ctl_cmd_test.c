@@ -146,6 +146,8 @@ static struct {
     size_t ncalls;
     uint32_t calls_gen;
     uint32_t state_gen;
+    const char *usim_state;         /* NULL: the op reports nothing */
+    uint32_t usim_gen;
     bool ims_enabled, ims_registered, voice_enabled, sms_enabled;
     bool host_busy, host_bound;
     uint32_t sms_used, sms_total;
@@ -204,6 +206,8 @@ static bool f_sms_enabled(void *u) { (void)u; return m.sms_enabled; }
 static bool f_host_busy(void *u) { (void)u; return m.host_busy; }
 static bool f_host_bound(void *u) { (void)u; return m.host_bound; }
 static uint32_t f_state_gen(void *u) { (void)u; return m.state_gen; }
+static const char *f_usim_state(void *u) { (void)u; return m.usim_state; }
+static uint32_t f_usim_gen(void *u) { (void)u; return m.usim_gen; }
 
 static int f_set_radio(void *u, bool on) { (void)u; m.radio_calls++; m.radio_on_arg = on; return m.rc; }
 static int f_connect(void *u, const char *apn)
@@ -341,6 +345,8 @@ static const struct at_ops ops = {
     .host_data_busy = f_host_busy,
     .host_data_bound = f_host_bound,
     .state_generation = f_state_gen,
+    .usim_state = f_usim_state,
+    .usim_generation = f_usim_gen,
     .wake_stats = f_wake_stats,
 };
 
@@ -690,6 +696,45 @@ static void test_subscribe_snapshot_then_events(void)
     ctl_cmd_sms_stored(3);
     assert(count_events(0) == 3);
     EXPECT_EQ(nth_event(0, 2), "{\"event\":\"sms\",\"seq\":3,\"data\":{\"index\":3}}");
+}
+
+/* The USIM state (S3-5d): `usim_state` in the sim section of status, and a
+ * "usim" event (the sim section) when the bridge's usim generation moves:
+ * at each opening, a refused one included. */
+static void test_usim_state_in_status_and_event(void)
+{
+    const char *r;
+
+    reset();
+    m.usim_state = "never_provisioned";
+    m.usim_gen = 1;
+    assert(ctl_cmd_init(&ops, NULL, "ue1") == 0);   /* reference: gen 1 */
+    r = exec(0, "1", "status");
+    EXPECT_HAS(r, "\"sim\":{\"ready\":true,\"imsi\":\"001010000000001\","
+                  "\"iccid\":\"8901000000000000001\",\"usim_state\":\"never_provisioned\"}");
+    r = exec(0, "s", "subscribe");
+    EXPECT_HAS(r, "\"usim_state\":\"never_provisioned\"");
+    ctl_cmd_tick();
+    assert(count_events(0) == 0);       /* nothing new since the init */
+
+    /* A refused attempt (the host asked again): one event, same state. */
+    m.usim_gen++;
+    ctl_cmd_tick();
+    ctl_cmd_tick();
+    assert(count_events(0) == 1);
+    EXPECT_EQ(nth_event(0, 0),
+              "{\"event\":\"usim\",\"seq\":1,\"data\":{\"sim\":{\"ready\":true,"
+              "\"imsi\":\"001010000000001\",\"iccid\":\"8901000000000000001\","
+              "\"usim_state\":\"never_provisioned\"}}}");
+    /* Provisioned meanwhile: the next opening is OK. */
+    m.usim_state = "ok";
+    m.usim_gen++;
+    ctl_cmd_tick();
+    assert(count_events(0) == 2);
+    EXPECT_HAS(nth_event(0, 1), "\"event\":\"usim\",\"seq\":2");
+    EXPECT_HAS(nth_event(0, 1), "\"usim_state\":\"ok\"");
+    /* The state event is not affected. */
+    EXPECT_LACKS(nth_event(0, 1), "\"registration\"");
 }
 
 /* Only the host's data binding changes (MBIM CONNECT): the bridge bumps
@@ -1494,6 +1539,7 @@ int main(void)
     test_subscribe_snapshot_then_events();
     test_no_event_without_change();
     test_host_bound_change_one_event();
+    test_usim_state_in_status_and_event();
     test_tick_idle_before_subscribe();
     test_change_between_requests_not_lost();
     test_subscribe_flushes_pending_events_first();

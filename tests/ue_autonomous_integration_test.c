@@ -9,6 +9,7 @@
 #include "../src/common/mono_wait.h"
 #include "../src/modem_state/modem_state.h"
 #include "nas_dl_builder.h"
+#include "usim_test_tree.h"
 
 #include <arpa/inet.h>
 #include <assert.h>
@@ -20,6 +21,30 @@
 #include <sys/time.h>
 #include <time.h>
 #include <unistd.h>
+
+/* One USIM registry, lock and state tree for the whole run (S3-5d): each
+ * subscriber's USIM is provisioned there before its bridge starts, since
+ * no registration starts without the USIM state. */
+static struct usim_tt g_usim_tree;
+
+static void usim_tree_free(void)
+{
+    usim_tt_free(&g_usim_tree);
+}
+
+static void usim_ready(const struct ue_instance_config *cfg)
+{
+    enum usim_st_err r;
+
+    if (!g_usim_tree.root[0]) {
+        usim_tt_new(&g_usim_tree);
+        assert(usim_tt_setup_host(&g_usim_tree) == USIM_ST_OK);
+        atexit(usim_tree_free);
+    }
+    r = usim_tt_provision(&g_usim_tree, cfg);
+    assert(r == USIM_ST_OK || r == USIM_ST_REGISTERED);
+    state_bridge_test_set_usim_paths(&g_usim_tree.p);
+}
 
 static const uint64_t gnb_sti_initial = 0x1122334455667788ULL;
 /* The serving gNB's STI: the loopback is one gNB at a time. */
@@ -667,6 +692,7 @@ static void start_ue(struct loopback *lb, const char *conf)
     snprintf(cfg.sms.sca, sizeof(cfg.sms.sca), "+33609001390");
     assert(ue_instance_config_finalize(&cfg, 1, false) == 0);
     modem_state_init_defaults(&g_modem_state);
+    usim_ready(&cfg);
     assert(state_bridge_init_default_with_config(&cfg) == 0);
     /* [sms] sca seeds the SCA the MBIM frontend reports and inserts. */
     assert(!strcmp(g_modem_state.sms_sca, "+33609001390"));
@@ -812,6 +838,7 @@ static void test_wake_stats_counts_one_event_wake(void)
     snprintf(cfg.network.mnc, sizeof(cfg.network.mnc), "%s", default_subscriber.mnc);
     assert(ue_instance_config_finalize(&cfg, 1, false) == 0);
     modem_state_init_defaults(&g_modem_state);
+    usim_ready(&cfg);
     assert(state_bridge_init_default_with_config(&cfg) == 0);
     /* A command done: the worker's first pass (which follows no sleep, and
      * may run the next command without a wake-up) is over. */

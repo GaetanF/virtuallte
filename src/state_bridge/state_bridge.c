@@ -3,6 +3,7 @@
 #include "../common/log.h"
 #include "../common/mono_wait.h"
 #include "../common/pcap_writer.h"
+#include "../common/secure_zero.h"
 #include <errno.h>
 #include <pthread.h>
 #include <stdbool.h>
@@ -17,6 +18,7 @@
 #include "../ue_engine/ue_engine.h"
 #include "../ue_engine/ue_network_adapter.h"
 #include "../ue_engine/ue_up.h"
+#include "../ue_engine/ue_usim_state.h"
 #include "../runtime/ue_instance_config.h"
 #include "../runtime/ue_timers.h"
 #include "../common/thread_name.h"
@@ -78,7 +80,20 @@ struct state_bridge {
     int sms_head;
     int sms_tail;
     pthread_mutex_t sms_lock;
+
+    /* The durable USIM state (S3-5d). Opened at start, and again on each
+     * host request for a registration while it is not open (engine
+     * thread, engine_lock held); closed at destroy. usim_code (any
+     * thread): an enum usim_st_err, or USIM_CODE_NO_SIM; usim_gen: bumped
+     * at each opening, refused or not. */
+    struct usim_state *usim;
+    uint8_t usim_id[16];            /* a verifier, never logged */
+    bool usim_id_ok;
+    atomic_int usim_code;
+    atomic_uint usim_gen;
 };
+
+#define USIM_CODE_NO_SIM (-1)
 
 static struct state_bridge *g_default_bridge;
 
@@ -168,6 +183,7 @@ static void bridge_ims_notify_cb(void *user_data)
 }
 
 static void ind_enqueue(struct state_bridge *b, enum mbim_bridge_indication ind);
+static void bridge_usim_open(struct state_bridge *b);
 
 static void bridge_execute_commands(struct state_bridge *b)
 {
@@ -176,15 +192,30 @@ static void bridge_execute_commands(struct state_bridge *b)
         b->cmd_head = cmd->next;
         if (!b->cmd_head)
             b->cmd_tail = NULL;
+        /* A host request that needs a registration: open the USIM state
+         * first if it is not (an event, never a poll). */
+        if ((cmd->type == BRIDGE_RADIO && cmd->on) || cmd->type == BRIDGE_REGISTER ||
+            cmd->type == BRIDGE_CONNECT)
+            bridge_usim_open(b);
         switch (cmd->type) {
         case BRIDGE_RADIO:
+            /* The radio comes on either way; without the USIM state the
+             * engine starts no registration. */
             cmd->result = ue_engine_set_radio(&b->engine, cmd->on);
             break;
         case BRIDGE_REGISTER:
+            if (!b->usim) {
+                cmd->result = -EACCES;
+                break;
+            }
             ind_enqueue(b, MBIM_BRIDGE_IND_REGISTER_SEARCHING);
             cmd->result = ue_engine_request_register(&b->engine);
             break;
         case BRIDGE_CONNECT:
+            if (!b->usim) {
+                cmd->result = -EACCES;
+                break;
+            }
             if (!ue_engine_snapshot(&b->engine)->radio_on) {
                 ue_engine_set_radio(&b->engine, true);
                 ue_engine_request_register(&b->engine);
@@ -538,6 +569,146 @@ static int bridge_ims_ip_downlink_cb(int psi, const uint8_t *data,
     return ims_service_receive_ip(b->ims, psi, data, len);
 }
 
+/* ---- the durable USIM state (S3-5d) ---- */
+
+/* main.c: instance_state_dir(), before state_bridge_init*(). */
+static char g_usim_state_dir[1024];
+#ifdef USIM_STATE_TESTING
+static struct usim_paths g_usim_test_paths;
+static bool g_usim_test_paths_set;
+#endif
+
+void state_bridge_set_usim_state_dir(const char *dir)
+{
+    snprintf(g_usim_state_dir, sizeof(g_usim_state_dir), "%s", dir ? dir : "");
+}
+
+#ifdef USIM_STATE_TESTING
+void state_bridge_test_set_usim_paths(const struct usim_paths *p)
+{
+    g_usim_test_paths_set = p != NULL;
+    if (p)
+        g_usim_test_paths = *p;
+}
+#endif
+
+static int unhex16(const char *s, uint8_t out[16])
+{
+    for (int i = 0; i < 16; i++) {
+        int v = 0;
+
+        for (int j = 0; j < 2; j++) {
+            char c = s[2 * i + j];
+
+            v <<= 4;
+            if (c >= '0' && c <= '9')
+                v |= c - '0';
+            else if (c >= 'a' && c <= 'f')
+                v |= c - 'a' + 10;
+            else if (c >= 'A' && c <= 'F')
+                v |= c - 'A' + 10;
+            else
+                return -1;
+        }
+        out[i] = (uint8_t)v;
+    }
+    return s[32] == '\0' ? 0 : -1;
+}
+
+/* What resolves a refusal, for the ERROR line (design §9.8, five states). */
+static const char *usim_command_for(enum usim_st_err e)
+{
+    switch (e) {
+    case USIM_ST_NEVER_PROVISIONED:
+        return "vlte usim provision --new-usim (a USIM never used anywhere) or "
+               "vlte usim migrate (a USIM used before)";
+    case USIM_ST_LOST:
+    case USIM_ST_CORRUPT:
+        return "vlte usim recover";
+    case USIM_ST_REGISTRY:
+        return "vlte usim recover (root)";
+    case USIM_ST_MIGRATION_PENDING:
+        return "vlte usim setup-host (root), then vlte usim migrate or "
+               "vlte usim provision --new-usim";
+    case USIM_ST_MOVED:
+    case USIM_ST_FOREIGN_OWNER:
+        return "vlte usim transfer (root)";
+    case USIM_ST_BLOCKED:
+    case USIM_ST_IDENTITY:
+        return "vlte usim reprovision --new-secrets (root)";
+    case USIM_ST_LOCKED:
+        return "stop the other instance that uses this USIM";
+    case USIM_ST_BASE:
+        return "set [sim] state_dir, or check the instance's state directory";
+    default:
+        return "vlte usim status";
+    }
+}
+
+/* Engine thread with engine_lock held, or init before the worker starts.
+ * Opens the USIM state unless it is open; hands the result to the engine
+ * (which holds every registration back without it) and to IMS. */
+static void bridge_usim_open(struct state_bridge *b)
+{
+    const struct ue_instance_config *cfg = &b->engine.ctx.cfg;
+    enum usim_st_err r = USIM_ST_BASE;
+    struct usim_state *st = NULL;
+    struct usim_paths p;
+    int code;
+
+    if (b->usim)
+        return;
+    memset(&p, 0, sizeof(p));
+    p.state_dir = g_usim_state_dir;
+#ifdef USIM_STATE_TESTING
+    if (g_usim_test_paths_set)
+        p = g_usim_test_paths;
+#endif
+    if (!cfg->sim.sim_present) {
+        code = USIM_CODE_NO_SIM;
+    } else if (!b->usim_id_ok) {
+        LOG_ERR(SBRG, "usim_state: base: [sim] key/opc/imsi do not give a USIM identity: "
+                "the 5G registration is not started");
+        code = USIM_ST_BASE;
+    } else if (!p.state_dir || p.state_dir[0] != '/') {
+        LOG_ERR(SBRG, "usim_state: base: no state directory: the 5G registration is "
+                "not started: %s", usim_command_for(USIM_ST_BASE));
+        code = USIM_ST_BASE;
+    } else {
+        r = usim_state_open(&st, &p, cfg->sim.imsi, b->usim_id);
+        if (r != USIM_ST_OK)
+            st = NULL;
+        code = (int)r;
+        if (r != USIM_ST_OK)
+            LOG_ERR(SBRG, "usim_state: %s: the 5G registration is not started (no NAS or "
+                    "IMS authentication without the USIM state): %s",
+                    usim_st_err_name(r), usim_command_for(r));
+        else
+            LOG_INF(SBRG, "usim_state: ok: USIM state open");
+    }
+    b->usim = st;
+    ue_engine_set_usim(&b->engine, st);
+    ims_service_set_usim(b->ims, st);
+    atomic_store(&b->usim_code, code);
+    atomic_fetch_add(&b->usim_gen, 1);
+    wake_frontends();
+}
+
+const char *state_bridge_usim_state(void)
+{
+    int code;
+
+    if (!g_default_bridge)
+        return "none";
+    code = atomic_load(&g_default_bridge->usim_code);
+    return code == USIM_CODE_NO_SIM ? "no_sim" : usim_st_err_name((enum usim_st_err)code);
+}
+
+uint32_t state_bridge_usim_generation(void)
+{
+    return g_default_bridge ? atomic_load(&g_default_bridge->usim_gen) : 0;
+}
+
 int state_bridge_init(struct state_bridge **out_bridge)
 {
     struct ue_instance_config cfg;
@@ -593,6 +764,23 @@ int state_bridge_init_with_config(struct state_bridge **out_bridge,
                     cfg->pcap.path);
     }
 
+    /* The USIM identity (a verifier) from the configured K and OPc, kept
+     * for the reopenings; K and OPc are wiped here. */
+    {
+        uint8_t k[16], opc[16];
+
+        bridge->usim_id_ok = cfg->sim.sim_present &&
+                             unhex16(cfg->sim.key, k) == 0 &&
+                             unhex16(cfg->sim.opc, opc) == 0 &&
+                             usim_state_identity(k, cfg->sim.imsi, opc, bridge->usim_id) == 0;
+        secure_zero(k, sizeof(k));
+        secure_zero(opc, sizeof(opc));
+    }
+    /* Before the engine starts: without the state, no registration ever
+     * does. A refusal does not stop the instance (the host sees the
+     * modem, and every registration fail). */
+    bridge_usim_open(bridge);
+
     ims_service_set_tx_callback(bridge->ims, bridge_ims_ip_uplink_cb, bridge);
     ims_service_set_sms_downlink_callback(bridge->ims, bridge_sms_downlink_cb, bridge);
     ims_service_set_notify_callback(bridge->ims, bridge_ims_notify_cb, bridge);
@@ -629,6 +817,9 @@ fail:
     ims_service_stop(bridge->ims);
     ue_engine_deinit(&bridge->engine);
     ims_service_destroy(bridge->ims);
+    if (bridge->usim)
+        usim_state_close(bridge->usim);
+    secure_zero(bridge->usim_id, sizeof(bridge->usim_id));
     pcap_writer_close(bridge->pcap);
     pthread_cond_destroy(&bridge->engine_cond);
     pthread_mutex_destroy(&bridge->engine_lock);
@@ -657,6 +848,11 @@ void state_bridge_destroy(struct state_bridge *bridge)
         ue_engine_stop(&bridge->engine);
         ue_engine_deinit(&bridge->engine);
         ims_service_destroy(bridge->ims);
+        /* Last user gone (engine thread joined, IMS destroyed): the
+         * instance and USIM locks are released. */
+        if (bridge->usim)
+            usim_state_close(bridge->usim);
+        secure_zero(bridge->usim_id, sizeof(bridge->usim_id));
         pcap_writer_close(bridge->pcap);
         pthread_cond_destroy(&bridge->engine_cond);
         pthread_mutex_destroy(&bridge->engine_lock);
