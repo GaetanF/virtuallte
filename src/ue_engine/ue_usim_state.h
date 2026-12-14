@@ -93,9 +93,15 @@ struct usim_prov { enum usim_prov_how how; const uint8_t *sqn_ms; /* migrate see
  * this USIM's state file), and while an unreadable entry is in place
  * (evict it first). In a rebuilt registry (usim_registry_rebuild) a USIM
  * without a valid entry has an unknown status: NEW_DECLARED and LAB_ZERO
- * are refused (USIM_ST_REGISTRY). MIGRATE and LAB_ZERO are root's. LAB_ZERO and REPROVISION release a blocked hash: in
- * registry.meta first, under the registry lock and as its owner (root),
- * before any other write; refused (PERM, LOCKED), nothing is written. */
+ * are refused (USIM_ST_REGISTRY). NEW_DECLARED, MIGRATE, LAB_ZERO and
+ * REPROVISION are root's (review I-2). Each of them records a hash
+ * registry.meta does not know yet (known; migrated for MIGRATE), and
+ * LAB_ZERO and REPROVISION release a blocked hash: in registry.meta first,
+ * under the registry lock and as its owner (root), before any other write;
+ * refused (PERM, LOCKED), nothing is written. A hash registry.meta knows
+ * without an entry is case 4: NEW_DECLARED and LAB_ZERO are refused, only
+ * REPROVISION_NEW_SECRETS remains (MIGRATE, before migration is done, may
+ * seed a migrated hash again). */
 enum usim_st_err usim_state_provision(const struct usim_paths *p, const char *imsi,
                                       const uint8_t id[16], const struct usim_prov *how);
 

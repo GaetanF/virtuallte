@@ -1185,7 +1185,12 @@ static void test_recover_registry_lost_needs_a_source(void)
     CHECK_EQ(prov(&t.p, IMSI1, ID1, USIM_PROV_RECOVER, NULL, NULL), USIM_ST_REGISTRY);
     CHECK_EQ(prov(&t.p, IMSI1, ID1, USIM_PROV_RECOVER, sqn, NULL), USIM_ST_REGISTRY);
     CHECK_TREE_SAME(&t, before);
-    CHECK_EQ(usim_state_open(&st, &t.p, IMSI1, ID1), USIM_ST_NEVER_PROVISIONED);
+    /* registry.meta knows IMSI1 (review I-2): case 4, never "never
+     * provisioned". */
+    capture_start(&t);
+    CHECK_EQ(usim_state_open(&st, &t.p, IMSI1, ID1), USIM_ST_REGISTRY);
+    out = capture_end();
+    CHECK(strstr(out, "reprovision --new-secrets") && !strstr(out, "--new-usim"));
     tree_free(&t);
 }
 
@@ -1451,7 +1456,12 @@ static void test_entry_create_atomic_link(void)
     char e2[PATH_MAX];
     entry_path(e2, &t, IMSI2);
     CHECK(!file_exists(e2));
-    CHECK_EQ(prov_new(&t.p2, IMSI2, ID2), USIM_ST_OK);
+    /* registry.meta recorded IMSI2 before its entry (review I-2): nothing
+     * tells this crash from an entry lost after use, so the old secrets
+     * stay refused (case 4); the root statement of reprovision passes. */
+    CHECK_EQ(prov_new(&t.p2, IMSI2, ID2), USIM_ST_REGISTRY);
+    CHECK_EQ(prov(&t.p2, IMSI2, IDX, USIM_PROV_REPROVISION_NEW_SECRETS, NULL, NULL),
+             USIM_ST_OK);
     CHECK_EQ(count_prefix(t.reg, pre), 0);
     CHECK(file_exists(e2));
     tree_free(&t);
@@ -1611,6 +1621,16 @@ static int child_prov(void *arg)
     return (int)usim_state_provision(&a->p, a->imsi, a->id, &pr);
 }
 
+/* The provisioning of uid's instance: provision --new-usim is root's
+ * (review I-2), so root runs it into the instance's own directory (root
+ * mode: the instance's uid owns what it writes); recover runs as uid. */
+static int prov_for(uid_t uid, bool member, struct as_args *a)
+{
+    if (a->how != USIM_PROV_NEW_DECLARED)
+        return run_as(uid, member, child_prov, a);
+    return child_prov(a);
+}
+
 static void test_two_uids_same_usim_second_refused(void)
 {
     if (!need_root())
@@ -1623,7 +1643,7 @@ static void test_two_uids_same_usim_second_refused(void)
     sd_for(sdb, &t, "sdb", TUID_B);
     struct as_args a = { t.p, IMSI1, ID1, USIM_PROV_NEW_DECLARED, 0 };
     a.p.state_dir = sda;
-    CHECK_EQ(run_as(TUID_A, true, child_prov, &a), USIM_ST_OK);
+    CHECK_EQ(prov_for(TUID_A, true, &a), USIM_ST_OK);
     /* Group inheritance from the shared directories (setgid on Linux, the
      * BSD default on macOS): the creator's primary gid is not the group. */
     char ep[PATH_MAX], lp[PATH_MAX];
@@ -1645,7 +1665,7 @@ static void test_two_uids_same_usim_second_refused(void)
     CHECK_EQ(run_as(TUID_B, true, child_open, &b), USIM_ST_LOCKED);
     hold_end(&h);
     CHECK_EQ(run_as(TUID_B, true, child_open, &b), USIM_ST_FOREIGN_OWNER);
-    CHECK_EQ(run_as(TUID_B, true, child_prov, &b), USIM_ST_FOREIGN_OWNER);
+    CHECK_EQ(prov_for(TUID_B, true, &b), USIM_ST_FOREIGN_OWNER);
     tree_free(&t);
 }
 
@@ -1660,7 +1680,7 @@ static void test_root_and_nonroot_same_lock(void)
     sd_for(sda, &t, "sda", TUID_A);
     struct as_args a = { t.p, IMSI1, ID1, USIM_PROV_NEW_DECLARED, 0 };
     a.p.state_dir = sda;
-    CHECK_EQ(run_as(TUID_A, true, child_prov, &a), USIM_ST_OK);
+    CHECK_EQ(prov_for(TUID_A, true, &a), USIM_ST_OK);
     struct holder h;
     hold_start(&h, &a.p, IMSI1, ID1, TUID_A, true);
     CHECK_EQ(h.rc, USIM_ST_OK);
@@ -1710,7 +1730,7 @@ static void test_moved_instance_foreign_owner_refused_then_transfer(void)
     sd_for(sda, &t, "sda", TUID_A);
     struct as_args a = { t.p, IMSI1, ID1, USIM_PROV_NEW_DECLARED, 0 };
     a.p.state_dir = sda;
-    CHECK_EQ(run_as(TUID_A, true, child_prov, &a), USIM_ST_OK);
+    CHECK_EQ(prov_for(TUID_A, true, &a), USIM_ST_OK);
     /* The instance now runs as B (its directory was handed over). */
     chown_tree(sda, TUID_B);
     CHECK_EQ(run_as(TUID_B, true, child_open, &a), USIM_ST_FOREIGN_OWNER);
@@ -1893,11 +1913,11 @@ static void test_nonmember_cannot_open_lock_or_entry(void)
     sd_for(sdc, &t, "sdc", TUID_C);
     struct as_args a = { t.p, IMSI1, ID1, USIM_PROV_NEW_DECLARED, 0 };
     a.p.state_dir = sda;
-    CHECK_EQ(run_as(TUID_A, true, child_prov, &a), USIM_ST_OK);
+    CHECK_EQ(prov_for(TUID_A, true, &a), USIM_ST_OK);
     struct as_args c = a;
     c.p.state_dir = sdc;
     CHECK_EQ(run_as(TUID_C, false, child_open, &c), USIM_ST_PERM);
-    CHECK_EQ(run_as(TUID_C, false, child_prov, &c), USIM_ST_PERM);
+    CHECK_EQ(run_as(TUID_C, false, child_prov, &c), USIM_ST_PERM);   /* not root */
     CHECK_EQ(run_as(TUID_C, false, child_probe, &t), 0);
     tree_free(&t);
 }
@@ -1913,7 +1933,7 @@ static void test_member_cannot_replace_other_uid_entry(void)
     sd_for(sda, &t, "sda", TUID_A);
     struct as_args a = { t.p, IMSI1, ID1, USIM_PROV_NEW_DECLARED, 0 };
     a.p.state_dir = sda;
-    CHECK_EQ(run_as(TUID_A, true, child_prov, &a), USIM_ST_OK);
+    CHECK_EQ(prov_for(TUID_A, true, &a), USIM_ST_OK);
     char ep[PATH_MAX];
     entry_path(ep, &t, IMSI1);
     uint8_t before[4096], after[4096];
@@ -2952,7 +2972,7 @@ static void test_lock_owned_by_other_uid_refused(void)
     CHECK_EQ(run_as(TUID_C, true, child_mk_lock, &t), 0);
     struct as_args a = { t.p, IMSI1, ID1, USIM_PROV_NEW_DECLARED, 0 };
     a.p.state_dir = sda;
-    CHECK_EQ(run_as(TUID_A, true, child_prov, &a), USIM_ST_FOREIGN_OWNER);
+    CHECK_EQ(prov_for(TUID_A, true, &a), USIM_ST_FOREIGN_OWNER);
     CHECK_EQ(count_prefix(t.reg, "entry-"), 0);
     tree_free(&t);
 }
@@ -2985,7 +3005,7 @@ static void test_entry_squatting_is_foreign_owner_not_modification(void)
     sd_for(sda, &t, "sda", TUID_A);
     struct as_args a = { t.p, IMSI1, ID1, USIM_PROV_NEW_DECLARED, 0 };
     a.p.state_dir = sda;
-    CHECK_EQ(run_as(TUID_A, true, child_prov, &a), USIM_ST_OK);
+    CHECK_EQ(prov_for(TUID_A, true, &a), USIM_ST_OK);
     char ep[PATH_MAX], sp[PATH_MAX];
     entry_path(ep, &t, IMSI1);
     state_path(sp, sda, IMSI1);
@@ -2997,7 +3017,7 @@ static void test_entry_squatting_is_foreign_owner_not_modification(void)
     ssize_t nb = read_file(sp, before, sizeof(before));
     CHECK_EQ(run_as(TUID_A, true, child_open, &a), USIM_ST_FOREIGN_OWNER);
     a.how = USIM_PROV_RECOVER;
-    CHECK_EQ(run_as(TUID_A, true, child_prov, &a), USIM_ST_FOREIGN_OWNER);
+    CHECK_EQ(prov_for(TUID_A, true, &a), USIM_ST_FOREIGN_OWNER);
     ssize_t na = read_file(sp, after, sizeof(after));
     CHECK(nb == na && memcmp(before, after, (size_t)na) == 0);
     CHECK_EQ(usim_registry_transfer(&a.p, IMSI1, ID1, TUID_A), USIM_ST_IDENTITY);
@@ -3006,7 +3026,7 @@ static void test_entry_squatting_is_foreign_owner_not_modification(void)
     CHECK(!file_exists(ep));
     /* The lease is unknown (owner ruling 2026-12-14): recover is refused
      * and changes nothing; the way back is reprovision --new-secrets. */
-    CHECK_EQ(run_as(TUID_A, true, child_prov, &a), USIM_ST_REGISTRY);   /* recover */
+    CHECK_EQ(prov_for(TUID_A, true, &a), USIM_ST_REGISTRY);   /* recover */
     CHECK(!file_exists(ep));
     na = read_file(sp, after, sizeof(after));
     CHECK(nb == na && memcmp(before, after, (size_t)na) == 0);
@@ -3030,7 +3050,7 @@ static void test_foreign_tmp_does_not_block(void)
     sd_for(sda, &t, "sda", TUID_A);
     struct as_args a = { t.p, IMSI1, ID1, USIM_PROV_NEW_DECLARED, 0 };
     a.p.state_dir = sda;
-    CHECK_EQ(run_as(TUID_A, true, child_prov, &a), USIM_ST_OK);
+    CHECK_EQ(prov_for(TUID_A, true, &a), USIM_ST_OK);
     capture_start(&t);
     CHECK_EQ(run_as(TUID_A, true, child_upd, &a), 0);
     const char *out = capture_end();
@@ -3351,7 +3371,7 @@ static void test_transfer_root_checks_owner_and_links(void)
     sd_for(sda, &t, "sda", TUID_A);
     struct as_args a = { t.p, IMSI1, ID1, USIM_PROV_NEW_DECLARED, 0 };
     a.p.state_dir = sda;
-    CHECK_EQ(run_as(TUID_A, true, child_prov, &a), USIM_ST_OK);
+    CHECK_EQ(prov_for(TUID_A, true, &a), USIM_ST_OK);
     char sp[PATH_MAX], keep[PATH_MAX], vc[PATH_MAX], va[PATH_MAX], ip[PATH_MAX];
     state_path(sp, sda, IMSI1);
     path_in(ip, sda, "usim-", IMSI1, ".lock");
@@ -3395,6 +3415,9 @@ static void test_transfer_root_checks_owner_and_links(void)
     char lp[PATH_MAX], alias[PATH_MAX];
     lock_path(lp, &t, IMSI1);
     PATHF(alias, "%s/lock-alias", t.root);
+    /* Root provisioned it (review I-2), so root made lock-<h>; the old
+     * owner's here, as when its daemon made it first. */
+    CHECK_EQ(chown(lp, TUID_A, (gid_t)-1), 0);
     CHECK_EQ(link(lp, alias), 0);
     CHECK_EQ(usim_registry_transfer(&a.p, IMSI1, ID1, TUID_B), USIM_ST_PERM);
     CHECK_EQ(stat(lp, &s), 0);
@@ -3531,21 +3554,22 @@ static int child_lab_zero_crash(void *arg)
     return 2;
 }
 
-static void test_release_then_crash_rerunnable(void)
+static void test_release_then_crash_needs_new_secrets(void)
 {
-    /* A crash after the release, before the entry: no entry, so no AKA;
-     * lab-zero runs again. */
+    /* A crash after the release, before the entry: no entry, so no AKA.
+     * registry.meta knows the hash without an entry: case 4 (review I-2,
+     * controller ruling), so neither zero path runs again; reprovision
+     * --new-secrets does (test_reprovision_after_interrupted_release_completes). */
     struct tree t;
     tree_blocked(&t);
     CHECK_EQ(run_child(child_lab_zero_crash, &t.p2), 77);
     CHECK_EQ(fate_of(&t, IMSI2), USIM_META_MIGRATED);
     struct usim_state *st = NULL;
-    CHECK_EQ(usim_state_open(&st, &t.p2, IMSI2, ID2), USIM_ST_NEVER_PROVISIONED);
+    CHECK_EQ(usim_state_open(&st, &t.p2, IMSI2, ID2), USIM_ST_REGISTRY);
+    char *before = snap_tree(&t);
     CHECK_EQ(prov_new(&t.p2, IMSI2, ID2), USIM_ST_REGISTERED);   /* still known */
-    CHECK_EQ(prov(&t.p2, IMSI2, ID2, USIM_PROV_LAB_ZERO, NULL, NULL), USIM_ST_OK);
-    st = open_ok(&t.p2, IMSI2, ID2);
-    if (st)
-        usim_state_close(st);
+    CHECK_EQ(prov(&t.p2, IMSI2, ID2, USIM_PROV_LAB_ZERO, NULL, NULL), USIM_ST_REGISTRY);
+    CHECK_TREE_SAME(&t, before);
     tree_free(&t);
 }
 
@@ -3946,12 +3970,12 @@ static void test_evict_root_orphan_lock_and_matching_identity(void)
     a.p.state_dir = sda;
     /* An orphan lock-<h> of another uid, no entry. */
     CHECK_EQ(run_as(TUID_C, true, child_mk_lock, &t), 0);
-    CHECK_EQ(run_as(TUID_A, true, child_prov, &a), USIM_ST_FOREIGN_OWNER);
+    CHECK_EQ(prov_for(TUID_A, true, &a), USIM_ST_FOREIGN_OWNER);
     CHECK_EQ(usim_registry_evict(&t.p, IMSI1, ID1), USIM_ST_OK);
     struct stat s;
     CHECK_EQ(stat(lp, &s), 0);
     CHECK_EQ(s.st_uid, 0);
-    CHECK_EQ(run_as(TUID_A, true, child_prov, &a), USIM_ST_OK);
+    CHECK_EQ(prov_for(TUID_A, true, &a), USIM_ST_OK);
     CHECK_EQ(run_as(TUID_A, true, child_open, &a), USIM_ST_OK);
     /* The entry is this USIM's: refused, but the lock still goes to root. */
     CHECK_EQ(chown(lp, TUID_C, (gid_t)-1), 0);
@@ -4538,17 +4562,78 @@ static void test_rebuild_keeps_configured_aka_policy(void)
     tree_free(&t);
 }
 
+/* Review I-2: provision --new-usim records the USIM in registry.meta,
+ * durably, before its entry; the entry and the state lost afterwards on an
+ * intact registry, the USIM is case 4: the old secrets stay refused (its
+ * accepted SEQ 300 would be fresh again from SEQ 0), only reprovision
+ * --new-secrets passes, and not while a state still holds the identity. */
+static void test_new_usim_entry_lost_is_case_4(void)
+{
+    struct tree t;
+    tree_two(&t);
+    CHECK(fate_of(&t, IMSI1) != 0);
+    /* The order: registry.meta renamed and its directory synced, then the
+     * entry's temporary. */
+    char sd3[PATH_MAX];
+    PATHF(sd3, "%s/sd3", t.root);
+    CHECK_EQ(mkdir(sd3, 0700), 0);
+    struct usim_paths p3 = t.p;
+    p3.state_dir = sd3;
+    usim_test_reset();
+    CHECK_EQ(prov_new(&p3, IMSI3, ID3), USIM_ST_OK);
+    CHECK(trace_index(UT_META_RENAME) != (size_t)-1);
+    CHECK(trace_index(UT_META_DIR_SYNC) != (size_t)-1);
+    CHECK(trace_index(UT_META_RENAME) < trace_index(UT_ENTRY_TMP));
+    CHECK(trace_index(UT_META_DIR_SYNC) < trace_index(UT_ENTRY_TMP));
+    usim_test_reset();
+    CHECK(fate_of(&t, IMSI3) != 0);
+
+    /* IMSI2 loses its entry, its state stays: the identity is still held
+     * there, so the same secrets are no new secrets. */
+    unlink_entry(&t, IMSI2);
+    char *before = snap_tree(&t);
+    CHECK_EQ(prov(&t.p2, IMSI2, ID2, USIM_PROV_REPROVISION_NEW_SECRETS, NULL, NULL),
+             USIM_ST_IDENTITY);
+    CHECK_TREE_SAME(&t, before);
+
+    /* IMSI1 loses both. */
+    unlink_entry(&t, IMSI1);
+    unlink_state(t.sd, IMSI1);
+    struct usim_state *st = NULL;
+    before = snap_tree(&t);
+    capture_start(&t);
+    CHECK_EQ(usim_state_open(&st, &t.p, IMSI1, ID1), USIM_ST_REGISTRY);
+    const char *out = capture_end();
+    CHECK(strstr(out, "reprovision --new-secrets") != NULL);
+    CHECK(strstr(out, "--new-usim") == NULL);
+    CHECK(prov_new(&t.p, IMSI1, ID1) != USIM_ST_OK);
+    CHECK(prov(&t.p, IMSI1, ID1, USIM_PROV_LAB_ZERO, NULL, NULL) != USIM_ST_OK);
+    CHECK(prov(&t.p, IMSI1, ID1, USIM_PROV_RECOVER, NULL, NULL) != USIM_ST_OK);
+    CHECK_TREE_SAME(&t, before);
+    /* The exit: the root's per-USIM statement of new secrets. */
+    CHECK_EQ(prov(&t.p, IMSI1, IDX, USIM_PROV_REPROVISION_NEW_SECRETS, NULL, NULL),
+             USIM_ST_OK);
+    st = open_ok(&t.p, IMSI1, IDX);
+    if (st)
+        usim_state_close(st);
+    tree_free(&t);
+}
+
 static void test_reprovision_without_entry_records_statement(void)
 {
     struct tree t;
     tree_two(&t);
     unlink_entry(&t, IMSI1);
     unlink_state(t.sd, IMSI1);
-    /* Entry and state gone, no fate, registry not rebuilt: nothing tells
-     * this USIM from one never provisioned, so reprovision has nothing to
-     * renew (provision --new-usim or migrate). */
+    /* Entry and state gone, registry intact: registry.meta knows IMSI1
+     * (provision --new-usim recorded it, review I-2), so this is case 4,
+     * and reprovision --new-secrets is its exit (inverted from the S3-5e
+     * round, where it was refused as never provisioned). */
     CHECK_EQ(prov(&t.p, IMSI1, IDX, USIM_PROV_REPROVISION_NEW_SECRETS, NULL, NULL),
-             USIM_ST_NEVER_PROVISIONED);
+             USIM_ST_OK);
+    struct usim_entry e0;
+    CHECK_EQ(entry_of(&t, IMSI1, &e0), USIM_ST_OK);
+    CHECK_EQ(e0.origin, USIM_ORIGIN_REPROVISIONED);
     tree_free(&t);
 
     tree_two(&t);
@@ -4715,7 +4800,7 @@ static void test_root_verbs_chown_to_instance_uid(void)
     chmod(sda, 0700);
     struct as_args a = { t.p, IMSI1, ID1, USIM_PROV_NEW_DECLARED, 0 };
     a.p.state_dir = sda;
-    CHECK_EQ(run_as(TUID_A, true, child_prov, &a), USIM_ST_OK);
+    CHECK_EQ(prov_for(TUID_A, true, &a), USIM_ST_OK);
     state_path(s, sda, IMSI1);
     entry_path(e, &t, IMSI1);
     path_in(il, sda, "usim-", IMSI1, ".lock");
@@ -4877,7 +4962,7 @@ int main(void)
     RUN(test_registry_tmp_is_not_an_entry);
     RUN(test_release_blocked_before_any_write);
     RUN(test_release_blocked_needs_root_tree_unchanged);
-    RUN(test_release_then_crash_rerunnable);
+    RUN(test_release_then_crash_needs_new_secrets);
     RUN(test_registry_meta_updates_serialised);
     RUN(test_shared_dirs_root_owned_setgid);
     RUN(test_close_failure_after_write_is_io);
@@ -4904,6 +4989,7 @@ int main(void)
     RUN(test_recover_provision_aka_concurrent_serialised);
     RUN(test_rebuild_lost_akav2_marks_unknown_no_downgrade);
     RUN(test_rebuild_keeps_configured_aka_policy);
+    RUN(test_new_usim_entry_lost_is_case_4);
     RUN(test_reprovision_without_entry_records_statement);
     RUN(test_reprovision_same_identity_as_held_refused);
     RUN(test_reprovision_after_interrupted_release_completes);

@@ -575,6 +575,13 @@ enum usim_st_err usim_state_open(struct usim_state **out, const struct usim_path
             usim_refusal("usim_state: registry: imsi %s has a state but no registry entry: "
                     "its lease is unknown: vlte usim reprovision --new-secrets", imsi);
             r = USIM_ST_REGISTRY;
+        } else if (usim_meta_fate(&c.meta, c.name) != 0) {
+            /* Case 4 (review I-2): registry.meta knows this USIM, its entry
+             * is lost: the lease, hence the SQN history, is unknown. */
+            usim_refusal("usim_state: registry: imsi %s was provisioned on this host and its "
+                    "registry entry is lost: its lease is unknown: vlte usim reprovision "
+                    "--new-secrets (root)", imsi);
+            r = USIM_ST_REGISTRY;
         } else {
             usim_refusal("usim_state: never_provisioned: imsi %s has no USIM state: "
                     "vlte usim provision --new-usim (a USIM never used anywhere) or "
@@ -751,8 +758,11 @@ enum usim_st_err usim_state_provision(const struct usim_paths *p, const char *im
     int fate = usim_meta_fate(&c.meta, c.name);
     /* Root verbs (plan S3-5e; review minor): root only, in the registry's
      * sense (meta_uid stands for root under test). */
+    /* provision --new-usim too (review I-2): it records the USIM in the
+     * root-owned registry.meta before its entry. */
     if ((how->how == USIM_PROV_REPROVISION_NEW_SECRETS || how->how == USIM_PROV_MIGRATE ||
-         how->how == USIM_PROV_LAB_ZERO) && geteuid() != c.host.meta_uid) {
+         how->how == USIM_PROV_LAB_ZERO || how->how == USIM_PROV_NEW_DECLARED) &&
+        geteuid() != c.host.meta_uid) {
         usim_refusal("usim_state: perm: %s is a root command; nothing changed",
                 how_name(how->how));
         r = USIM_ST_PERM;
@@ -831,6 +841,23 @@ enum usim_st_err usim_state_provision(const struct usim_paths *p, const char *im
         if (state_file) {
             usim_refusal("usim_state: registry: imsi %s has a state but no registry entry: "
                     "its lease is unknown: vlte usim reprovision --new-secrets", imsi);
+            r = USIM_ST_REGISTRY;
+            goto out;
+        }
+        if ((fate == USIM_META_KNOWN && how->how != USIM_PROV_MIGRATE) ||
+            (fate == USIM_META_MIGRATED && how->how == USIM_PROV_LAB_ZERO)) {
+            /* Case 4 (review I-2): registry.meta knows this USIM and its
+             * entry is lost; neither zero path with the old secrets. */
+            usim_refusal("usim_state: registry: imsi %s was provisioned on this host and "
+                    "its registry entry is lost: its lease is unknown: vlte usim reprovision "
+                    "--new-secrets (root)", imsi);
+            r = USIM_ST_REGISTRY;
+            goto out;
+        }
+        if (fate == USIM_META_KNOWN) {
+            usim_refusal("usim_state: registry: imsi %s was provisioned on this host "
+                    "outside the migration and its registry entry is lost: migrate "
+                    "refused: vlte usim reprovision --new-secrets (root)", imsi);
             r = USIM_ST_REGISTRY;
             goto out;
         }
@@ -922,13 +949,20 @@ enum usim_st_err usim_state_provision(const struct usim_paths *p, const char *im
      * (root). Refused (PERM, LOCKED, IO), nothing is written. Released and
      * then interrupted, the hash has no entry: no AKA, and lab-zero can be
      * run again. */
-    if (release) {
+    /* A root provisioning of a hash registry.meta does not know records it
+     * there the same way, before the entry (review I-2): its entry lost
+     * later, the USIM is case 4, never "never provisioned". */
+    int new_fate = release ? USIM_META_MIGRATED
+                 : fate || how->how == USIM_PROV_RECOVER ? 0
+                 : how->how == USIM_PROV_MIGRATE ? USIM_META_MIGRATED : USIM_META_KNOWN;
+    if (new_fate) {
         r = usim_meta_lock(&c.host, &mfd);
         if (r == USIM_ST_OK)
-            r = usim_meta_set_fate(&c.host, c.name, USIM_META_MIGRATED);
+            r = usim_meta_set_fate(&c.host, c.name, new_fate);
         if (r == USIM_ST_PERM)
-            usim_refusal("usim_state: perm: releasing blocked imsi %s writes registry.meta: "
-                    "run %s as root; nothing changed", imsi, how_name(how->how));
+            usim_refusal("usim_state: perm: %s imsi %s writes registry.meta: run %s as "
+                    "root; nothing changed", release ? "releasing blocked" : "recording",
+                    imsi, how_name(how->how));
         if (r != USIM_ST_OK)
             goto out;
     }

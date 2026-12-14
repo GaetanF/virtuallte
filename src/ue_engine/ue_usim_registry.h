@@ -202,7 +202,10 @@ struct usim_meta {
     uint32_t n;
     struct usim_meta_hash { uint8_t h[16]; uint8_t fate; } *list;
 };
-enum { USIM_META_MIGRATED = 1, USIM_META_BLOCKED = 2 };
+/* KNOWN: recorded by a root provisioning (provision --new-usim, --lab-zero-sqn,
+ * reprovision) before its entry is written, so the loss of that entry is
+ * never taken for a USIM never provisioned (case 4, review I-2). */
+enum { USIM_META_MIGRATED = 1, USIM_META_BLOCKED = 2, USIM_META_KNOWN = 3 };
 
 enum usim_st_err usim_host_open(const struct usim_paths *p, struct usim_host *h);
 void usim_host_close(struct usim_host *h);
