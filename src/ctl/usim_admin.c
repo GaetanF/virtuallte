@@ -191,8 +191,14 @@ static int done(enum usim_st_err r, const char *why, const char *what)
         printf("%s\n", what);
         return 0;
     }
-    fprintf(stderr, "error: %s: %s\n", usim_st_err_name(r),
-            why[0] ? why : "refused by the USIM state");
+    const char *name = usim_st_err_name(r);
+    size_t len = strlen(name);
+
+    /* "error: CODE: ...", once: the module's lines start with their code. */
+    if (!strncmp(why, name, len) && why[len] == ':')
+        fprintf(stderr, "error: %s\n", why);
+    else
+        fprintf(stderr, "error: %s: %s\n", name, why[0] ? why : "refused by the USIM state");
     return 1;
 }
 
