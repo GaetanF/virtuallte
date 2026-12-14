@@ -1969,8 +1969,8 @@ enum usim_st_err usim_registry_evict(const struct usim_paths *p, const char *ims
             if (r == USIM_ST_EXHAUSTED)
                 usim_refusal("usim_state: exhausted: registry.meta already keeps %u "
                              "identities for imsi %s (the most it keeps per USIM, never "
-                             "removed): evict refused, nothing changed", USIM_IDS_PER_USIM,
-                             imsi);
+                             "removed): evict refused, nothing changed: this USIM can only "
+                             "be renewed under a new IMSI", USIM_IDS_PER_USIM, imsi);
             if (r == USIM_ST_OK && (r = usim_meta_store(&h, &m)) != USIM_ST_OK)
                 usim_refusal("usim_state: usim_state_io: imsi %s: recording the secrets the "
                              "entry holds in registry.meta failed: evict refused (the entry "

@@ -1243,7 +1243,8 @@ static enum usim_st_err provision(const struct usim_paths *p, const char *imsi,
         if (ids_full)
             usim_refusal("usim_state: exhausted: registry.meta already keeps %u identities for "
                     "imsi %s (the most it keeps per USIM, never removed): %s refused, nothing "
-                    "changed", USIM_IDS_PER_USIM, imsi, how_name(how->how));
+                    "changed: this USIM can only be renewed under a new IMSI",
+                    USIM_IDS_PER_USIM, imsi, how_name(how->how));
         if (r != USIM_ST_OK)
             goto out;
     }

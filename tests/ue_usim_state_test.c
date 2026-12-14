@@ -6478,6 +6478,8 @@ static void test_identity_history_overflow_refused(void)
     const char *out = capture_end();
     CHECK(strstr(out, "16 identities") != NULL);
     CHECK(strstr(out, "nothing changed") != NULL);
+    /* R3-3 (fix round 7): the refusal names the exit. */
+    CHECK(strstr(out, "new IMSI") != NULL);
     CHECK_TREE_SAME(&t, before);
     /* An identity already kept comes back (no new record). */
     CHECK_EQ(prov(&t.p, IMSI1, ID1, USIM_PROV_REPROVISION_NEW_SECRETS, NULL, NULL), USIM_ST_OK);
