@@ -580,7 +580,7 @@ enum usim_st_err usim_state_open(struct usim_state **out, const struct usim_path
         struct usim_entry ne = st->entry;
         ne.lease = usim_lease_bound(m);
         ne.generation++;
-        if (ne.lease <= m) {
+        if (ne.lease <= m) {   /* not reached while decode bounds the slots below 2^43 */
             LOG_ERR(ENGINE, "usim_state: exhausted: imsi %s has no sequence numbers left: "
                     "vlte usim reprovision --new-secrets", imsi);
             r = USIM_ST_EXHAUSTED;

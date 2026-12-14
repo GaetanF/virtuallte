@@ -171,16 +171,10 @@ int usim_sync_file(int fd, int op, bool *reduced)
 {
     if (USIM_T_POINT(op))
         return -1;
-#if defined(__APPLE__)
-    if (fcntl(fd, F_FULLFSYNC) == 0)
-        return 0;
-    if (fsync(fd) != 0)
-        return -1;
-    if (reduced)
-        *reduced = true;
-    return 0;
-#else
     (void)reduced;
+#if defined(__APPLE__)
+    return fcntl(fd, F_FULLFSYNC) == 0 ? 0 : -1;
+#else
     return fsync(fd);
 #endif
 }
@@ -294,9 +288,11 @@ static enum usim_st_err host_ids(const struct usim_paths *p, struct usim_host *h
     char buf[4096];
     struct group gr, *res = NULL;
     if (getgrnam_r(USIM_GROUP, &gr, buf, sizeof(buf), &res) != 0 || !res) {
-        LOG_ERR(ENGINE, "usim_state: perm: no group %s on this host: run vlte usim setup-host",
+        /* No group: the host is not set up (the five states treat it as
+         * registry.meta absent). */
+        LOG_ERR(ENGINE, "usim_state: no group %s on this host: run vlte usim setup-host",
                 USIM_GROUP);
-        return USIM_ST_PERM;
+        return USIM_ST_MIGRATION_PENDING;
     }
     h->gid = res->gr_gid;
     h->meta_uid = 0;
@@ -829,7 +825,7 @@ enum usim_st_err usim_registry_setup_host(const struct usim_paths *p)
         return USIM_ST_BASE;
     enum usim_st_err r = host_ids(p, &h);
     if (r != USIM_ST_OK)
-        return r;
+        return r == USIM_ST_MIGRATION_PENDING ? USIM_ST_PERM : r;
     const char *reg, *locks;
     host_paths(p, &reg, &locks);
     if (!reg || !locks || reg[0] != '/' || locks[0] != '/')

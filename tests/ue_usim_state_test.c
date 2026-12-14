@@ -163,6 +163,14 @@ static void mkdir_shared(const char *path)
         abort();
 }
 
+static int run_as(uid_t uid, bool member, int (*fn)(void *), void *arg);
+
+static int child_can_reach(void *arg)
+{
+    struct stat st;
+    return stat(arg, &st) == 0 ? 0 : 1;
+}
+
 static void tree_new(struct tree *t)
 {
     const char *tmp = getenv("TMPDIR");
@@ -189,6 +197,11 @@ static void tree_new(struct tree *t)
     t->p = p;
     t->p2 = p;
     t->p2.state_dir = t->sd2;
+    if (geteuid() == 0 && run_as(TUID_A, true, child_can_reach, t->reg) != 0) {
+        fprintf(stderr, "TMPDIR %s is not traversable by the test uids: use a 0755 "
+                "directory\n", tmp);
+        exit(2);
+    }
 }
 
 static int rm_tree(const char *path)
@@ -429,8 +442,10 @@ static int run_as(uid_t uid, bool member, int (*fn)(void *), void *arg)
     fflush(stderr);
     pid_t pid = fork();
     if (pid == 0) {
+        /* The USIM group only as a supplementary group (a member), so files
+         * get it from the directory, not from the primary gid. */
         gid_t g = member ? g_gid : 65534;
-        if (setgroups(1, &g) != 0 || setgid(g) != 0 || setuid(uid) != 0)
+        if (setgroups(1, &g) != 0 || setgid((gid_t)uid) != 0 || setuid(uid) != 0)
             _exit(99);
         _exit(fn(arg));
     }
@@ -489,7 +504,7 @@ static void hold_start(struct holder *h, const struct usim_paths *p, const char 
     if (h->pid == 0) {
         if (switch_uid) {
             gid_t g = g_gid;
-            if (setgroups(1, &g) != 0 || setgid(g) != 0 || setuid(uid) != 0)
+            if (setgroups(1, &g) != 0 || setgid((gid_t)uid) != 0 || setuid(uid) != 0)
                 _exit(99);
         }
         struct usim_state *st = NULL;
@@ -1451,6 +1466,17 @@ static void test_two_uids_same_usim_second_refused(void)
     struct as_args a = { t.p, IMSI1, ID1, USIM_PROV_NEW_DECLARED, 0 };
     a.p.state_dir = sda;
     CHECK_EQ(run_as(TUID_A, true, child_prov, &a), USIM_ST_OK);
+    /* Group inheritance from the shared directories (setgid on Linux, the
+     * BSD default on macOS): the creator's primary gid is not the group. */
+    char ep[PATH_MAX], lp[PATH_MAX];
+    struct stat es, ls;
+    entry_path(ep, &t, IMSI1);
+    lock_path(lp, &t, IMSI1);
+    CHECK_EQ(stat(ep, &es), 0);
+    CHECK_EQ(stat(lp, &ls), 0);
+    CHECK_EQ(es.st_uid, TUID_A);
+    CHECK_EQ(es.st_gid, g_gid);
+    CHECK_EQ(ls.st_gid, g_gid);
     struct usim_paths pa = t.p;
     pa.state_dir = sda;
     struct holder h;
@@ -2035,7 +2061,7 @@ static void test_file_holds_no_key(void)
     tree_free(&t);
 }
 
-/* ------------------------------------------------- kept from revision 2.1 */
+/* ------------------------- format, files, lease, state, learned entries */
 
 static void test_bad_checksum_refused(void)
 {
@@ -2214,7 +2240,20 @@ static void test_open_extends_lease_when_below_sqn_ms(void)
     CHECK_EQ(lease_of(&t, IMSI1), usim_lease_bound(40000));
     if (st)
         usim_state_close(st);
-    /* Not extendable: refused. */
+    /* The extension cannot be written: the USIM is refused, the entry is
+     * unchanged, and nothing is held. */
+    set_lease(&t, IMSI1, 30000);
+    usim_test_fail(UT_ENTRY_RENAME, 1, false);
+    st = NULL;
+    CHECK_EQ(usim_state_open(&st, &t.p, IMSI1, ID1), USIM_ST_IO);
+    CHECK(st == NULL);
+    CHECK_EQ(lease_of(&t, IMSI1), 30000);
+    st = open_ok(&t.p, IMSI1, ID1);              /* the locks were released */
+    CHECK_EQ(lease_of(&t, IMSI1), usim_lease_bound(40000));
+    if (st)
+        usim_state_close(st);
+    /* At the top of the range the extension saturates at 2^43 and still
+     * covers the array. */
     struct tree u;
     tree_new(&u);
     tree_host(&u);
@@ -2223,6 +2262,7 @@ static void test_open_extends_lease_when_below_sqn_ms(void)
     CHECK_EQ(prov(&u.p, IMSI1, ID1, USIM_PROV_MIGRATE, sqn, "hss"), USIM_ST_OK);
     set_lease(&u, IMSI1, USIM_SEQ_LIMIT - 2);
     CHECK_EQ(usim_state_open(&st, &u.p, IMSI1, ID1), USIM_ST_OK);
+    CHECK_EQ(lease_of(&u, IMSI1), USIM_SEQ_LIMIT);
     if (st)
         usim_state_close(st);
     tree_free(&u);

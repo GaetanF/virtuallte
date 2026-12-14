@@ -182,9 +182,9 @@ enum usim_st_err usim_entry_update(const struct usim_host *h, const char name[33
  * uids' residue (left in place). */
 unsigned usim_entry_tmp_cleanup(const struct usim_host *h, const char name[33]);
 
-/* fsync (Linux) or F_FULLFSYNC (macOS, falling back to fsync) of a file;
- * fsync of a directory, then F_FULLFSYNC on macOS when the system accepts
- * it. A fallback sets *reduced. op names the step for the test trace. */
+/* fsync (Linux) or F_FULLFSYNC (macOS, no fallback) of a file; fsync of a
+ * directory, then F_FULLFSYNC on macOS when the system accepts it, which
+ * otherwise sets *reduced. op names the step for the test trace. */
 struct stat;
 int usim_sync_file(int fd, int op, bool *reduced);
 int usim_sync_dir(int dfd, int op, bool *reduced);
