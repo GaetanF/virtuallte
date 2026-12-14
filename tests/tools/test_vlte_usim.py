@@ -633,6 +633,26 @@ class UsimHost(unittest.TestCase):
         proc = self.vlte(*self.migrate_words(), ok=True)
         self.assertIn("migration done", proc.stdout)
 
+    def test_root_ignores_state_directory(self):
+        """Re-review R-M7: as root, STATE_DIRECTORY (a root shell's or a
+        root unit's) never names the instances' state directories: migrate
+        seeds each USIM into its own, and a root verb on one instance looks
+        there too."""
+        other = os.path.join(self.root, "other")
+        os.makedirs(other, mode=0o700)
+        self.setup_host()
+        self.migrate_file({IMSI1: "000000001000", IMSI2: "000000002000"})
+        self.vlte(*self.migrate_words(), env={"STATE_DIRECTORY": other}, ok=True)
+        self.assertEqual(os.listdir(other), [])
+        self.assertTrue(self.state_files("ue1"))
+        self.assertTrue(self.state_files("ue2"))
+        for fname in self.state_files("ue1"):
+            os.unlink(os.path.join(self.state_dir("ue1"), fname))
+        self.vlte("-i", "ue1", "usim", "recover", "confirm", env={"STATE_DIRECTORY": other},
+                  ok=True)
+        self.assertEqual(os.listdir(other), [])
+        self.assertTrue(self.state_files("ue1"))
+
     def test_usim_migrate_partial_then_resume(self):
         """Review M-3: a partial migrate is completed by --resume (the
         migrated USIM skipped, the other seeded, migration done last); a

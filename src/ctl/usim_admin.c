@@ -147,6 +147,10 @@ static int load(struct inst *in, bool create, bool need_dir, bool no_sim_ok)
     } else if ((rc = create ? instance_state_dir(in->cfg.sim.state_dir, in->name,
                                                  in->state_dir, sizeof(in->state_dir))
                             : instance_state_dir_resolve(in->cfg.sim.state_dir,
+                                                         /* Re-review R-M7: a root
+                                                          * shell's or unit's, never
+                                                          * an instance's. */
+                                                         is_root() ? NULL :
                                                          getenv("STATE_DIRECTORY"),
                                                          getenv("XDG_STATE_HOME"), geteuid(),
                                                          in->name, in->state_dir,
