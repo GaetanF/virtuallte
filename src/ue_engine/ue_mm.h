@@ -21,6 +21,12 @@ struct ue_mm_ctx {
      * IMS needs a registration. Set by the state bridge
      * (ue_engine_set_usim). */
     bool usim_refused;
+    /* An initial registration was dropped by that gate and nothing has
+     * asked for one since (S3-5d, review I1): the host's CONNECT, once the
+     * USIM state is open, starts it (state_bridge.c). Cleared when a
+     * registration request passes the gate, on radio off and SIM not ready;
+     * never set by a network reject or a timeout. */
+    bool usim_dropped_register;
     uint8_t retry_count;
     uint8_t max_retries;
     uint32_t registration_attempt_id;

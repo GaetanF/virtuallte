@@ -255,6 +255,12 @@ struct loopback {
     int ul_dropped;          /* uplink RRC PDUs dropped for want of a context */
     int setup_requests;      /* RRCSetupRequests received */
     int registration_requests;   /* Registration Requests received */
+    /* Every Registration Request answered by a plain Registration Reject
+     * with this 5GMM cause (0: none), carrying the T3346 / T3502 value IEs
+     * when >= 0 (GPRS timer 2), then an RRCRelease (as UERANSIM: the AMF
+     * releases the context). */
+    int reject_cause, reject_t3346, reject_t3502;
+    int rejects;             /* Registration Rejects sent */
 };
 
 static void loopback_auth(struct loopback *lb)
@@ -412,6 +418,22 @@ static void loopback_handle(struct loopback *lb, const uint8_t *wire,
                           (const uint8_t[]){ 0x7e, 0x00, NAS_MSG_REGISTRATION_REQUEST },
                           3))
             lb->registration_requests++;
+        if (lb->reject_cause > 0) {
+            uint8_t rej[16];
+            const uint8_t rrc_release[] = { 0x10, 0x00 };
+            int rej_len = nb_registration_reject(rej, sizeof(rej),
+                                                 (uint8_t)lb->reject_cause,
+                                                 lb->reject_t3346,
+                                                 lb->reject_t3502);
+
+            assert(rej_len > 0);
+            send_nas(lb->fd, &lb->ue, rej, (size_t)rej_len);
+            send_rrc(lb->fd, &lb->ue, UE_RRC_CHANNEL_DL_DCCH, rrc_release,
+                     sizeof(rrc_release));
+            lb->setup = lb->setup_complete = false;
+            lb->rejects++;
+            return;
+        }
         if (lb->sub->identity_request) {
             const uint8_t identity_request[] = { 0x7e, 0, NAS_MSG_IDENTITY_REQUEST, 1 };
             send_nas(lb->fd, &lb->ue, identity_request, sizeof(identity_request));
@@ -1275,6 +1297,96 @@ static void test_connect_after_refused_start_registers(void)
     usim_tt_free(&g_refused_tree);
 }
 
+/*
+ * The network rejected the registration and MM is deregistered with the
+ * USIM state open: a host CONNECT (radio on) must not start a new
+ * registration. TS 24.501 §5.5.1.2.5 (#3/#6/#7: USIM invalid until switch
+ * off or USIM removal) and the T3346 / T3502 back-off (§5.5.1.2.5,
+ * §5.5.1.2.7 d) forbid it; only the registration the USIM gate dropped is
+ * the host's to start again (review I1). The engine models neither T3346
+ * nor T3502: the reject carries the IE, and what is checked is that the
+ * CONNECT puts nothing on the radio (no RRCSetupRequest, no Registration
+ * Request) while the timer would run.
+ */
+static bool rejected_deregistered(const struct loopback *lb)
+{
+    struct ue_engine_snapshot snap;
+
+    (void)lb;
+    return state_bridge_get_snapshot(&snap) == 0 &&
+           snap.mm_state == UE_MM_DEREGISTERED &&
+           snap.mm_last_cause == UE_MM_CAUSE_REGISTRATION_REJECTED;
+}
+
+static bool registration_sent(const struct loopback *lb)
+{
+    return lb->registration_requests > 0;
+}
+
+static void connect_after_reject_sends_nothing(const char *what, int cause,
+                                               int t3346, int t3502,
+                                               int rejects)
+{
+    struct loopback lb = { .seq = 1, .sub = &default_subscriber, .auth_failure_cause = -1,
+                           .reject_cause = cause, .reject_t3346 = t3346,
+                           .reject_t3502 = t3502 };
+    struct ue_engine_snapshot snap;
+    int rc, setups, regs;
+
+    start_ue(&lb, NULL);            /* the radio is on, the USIM state open */
+    assert(!strcmp(state_bridge_usim_state(), "ok"));
+    assert(loopback_pump(&lb, 10000, rejected_deregistered));
+    /* Quiescent: no retry left in flight. */
+    (void)loopback_pump(&lb, 1000, NULL);
+    assert(state_bridge_get_snapshot(&snap) == 0);
+    printf("  %s: rejects=%d registration_requests=%d setup_requests=%d mm %d "
+           "cause %u\n", what, lb.rejects, lb.registration_requests,
+           lb.setup_requests, (int)snap.mm_state,
+           (unsigned)snap.mm_last_reject_cause_code);
+    assert(lb.rejects == rejects);
+    assert(lb.registration_requests == rejects);
+    assert(snap.radio_on && snap.mm_state == UE_MM_DEREGISTERED);
+    assert(snap.mm_last_cause == UE_MM_CAUSE_REGISTRATION_REJECTED);
+    assert(snap.mm_last_reject_cause_code == (uint32_t)cause);
+
+    setups = lb.setup_requests;
+    regs = lb.registration_requests;
+    lb.setup_requests = lb.registration_requests = 0;
+    rc = state_bridge_request_connect("internet");
+    (void)loopback_pump(&lb, 3000, registration_sent);
+    assert(state_bridge_get_snapshot(&snap) == 0);
+    printf("  %s: connect rc=%d, then setup_requests=%d registration_requests=%d "
+           "(before: %d, %d) mm %d sm %d\n", what, rc, lb.setup_requests,
+           lb.registration_requests, setups, regs, (int)snap.mm_state,
+           (int)snap.sm_state);
+    assert(lb.setup_requests == 0);
+    assert(lb.registration_requests == 0);
+    assert(snap.mm_state == UE_MM_DEREGISTERED);
+    assert(!lb.internet);
+    state_bridge_shutdown_default();
+    close(lb.fd);
+}
+
+static void test_connect_after_reject_3_sends_nothing(void)
+{
+    /* #3 illegal UE: permanent, one attempt. */
+    connect_after_reject_sends_nothing("reject #3", 3, -1, -1, 1);
+}
+
+static void test_connect_while_t3346_sends_nothing(void)
+{
+    /* #22 congestion with T3346 = 1 min (GPRS timer 2: unit 001 = 1 min),
+     * every attempt: the engine's own retries (max 2) run out first. */
+    connect_after_reject_sends_nothing("T3346 (#22)", 22, 0x21, -1, 3);
+}
+
+static void test_connect_while_t3502_sends_nothing(void)
+{
+    /* #111 protocol error, an abnormal case (§5.5.1.2.7 d), with T3502 =
+     * 12 min (unit 001 = 1 min, value 12): the attempts run out. */
+    connect_after_reject_sends_nothing("T3502 (#111)", 111, -1, 0x2c, 3);
+}
+
 int main(void)
 {
     /* No engine backstop: every wake-up and deadline must be real. */
@@ -1298,5 +1410,8 @@ int main(void)
     repro_gnb_fast_restart();
     repro_ul_nas_unanswered_after_gnb_restart();
     test_connect_after_refused_start_registers();
+    test_connect_after_reject_3_sends_nothing();
+    test_connect_while_t3346_sends_nothing();
+    test_connect_while_t3502_sends_nothing();
     return 0;
 }

@@ -218,6 +218,7 @@ void ue_mm_init(struct ue_mm_ctx *mm, bool radio_on, bool sim_present)
     mm->register_requested = false;
     /* Not gated until the state bridge says so (ue_engine_set_usim). */
     mm->usim_refused = false;
+    mm->usim_dropped_register = false;
     mm->pending_reg_type = UE_MM_REG_INITIAL;
     mm->pending_reg_trigger = UE_MM_REG_TRIGGER_EXPLICIT_REQUEST;
     mm->last_assigned_guti[0] = '\0';
@@ -249,6 +250,7 @@ void ue_mm_on_radio(struct ue_mm_ctx *mm, bool on)
         mm->last_reject_class = UE_REJECT_TEMPORARY;
         mm->last_reject_cause_code = UE_MM_REG_REJECT_NONE;
         mm->register_requested = false;
+        mm->usim_dropped_register = false;
         mm->retry_count = 0;
         mm->next_step_deadline_ms = 0;
         return;
@@ -271,6 +273,7 @@ void ue_mm_on_sim(struct ue_mm_ctx *mm, bool sim_ready)
         mm->last_reject_class = UE_REJECT_TEMPORARY;
         mm->last_reject_cause_code = UE_MM_REG_REJECT_NONE;
         mm->register_requested = false;
+        mm->usim_dropped_register = false;
         mm->retry_count = 0;
         mm->next_step_deadline_ms = 0;
         return;
@@ -298,11 +301,14 @@ void ue_mm_set_profile(struct ue_mm_ctx *mm,
 
 /* Every registration request goes through here: refused while the USIM
  * state is not open. The request is dropped, not kept for later: the host
- * asks again (state_bridge reopens the state on that request). */
+ * asks again (state_bridge reopens the state on that request; a dropped
+ * initial registration is marked usim_dropped_register for its CONNECT). */
 static bool mm_usim_refuses(struct ue_mm_ctx *mm)
 {
-    if (!mm->usim_refused)
+    if (!mm->usim_refused) {
+        mm->usim_dropped_register = false;
         return false;
+    }
     mm->register_requested = false;
     mm->retry_count = 0;
     if (mm->state == UE_MM_DEREGISTERED)
@@ -313,8 +319,10 @@ static bool mm_usim_refuses(struct ue_mm_ctx *mm)
 
 void ue_mm_request_register(struct ue_mm_ctx *mm)
 {
-    if (mm_usim_refuses(mm))
+    if (mm_usim_refuses(mm)) {
+        mm->usim_dropped_register = true;
         return;
+    }
     mm->register_requested = true;
     mm->retry_count = 0;
     mm_set_pending_initial_registration(mm);

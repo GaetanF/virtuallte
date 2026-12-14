@@ -218,12 +218,16 @@ static void bridge_execute_commands(struct state_bridge *b)
                 break;
             }
             /* A host connect implies the registration it needs: radio off,
-             * or deregistered with nothing pending (a USIM state opened by
-             * this very request: the radio-on registration was refused). */
+             * or the one the USIM gate dropped (the radio-on registration
+             * refused before the USIM state was open, by this request or
+             * an earlier one). Never after a network reject or a timeout:
+             * a USIM made invalid (#3/#6/#7), a back-off (T3346, T3502)
+             * or a forbidden PLMN/TA is not the host's to override. */
             if (!ue_engine_snapshot(&b->engine)->radio_on) {
                 ue_engine_set_radio(&b->engine, true);
                 ue_engine_request_register(&b->engine);
-            } else if (b->engine.ctx.mm.state == UE_MM_DEREGISTERED &&
+            } else if (b->engine.ctx.mm.usim_dropped_register &&
+                       b->engine.ctx.mm.state == UE_MM_DEREGISTERED &&
                        !b->engine.ctx.mm.register_requested) {
                 ue_engine_request_register(&b->engine);
             }
