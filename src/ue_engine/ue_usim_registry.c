@@ -917,23 +917,47 @@ out:
     return r;
 }
 
-/* fchown of dfd/name when it is a regular file (no link). */
-static int chown_at(int dfd, const char *name, uid_t uid)
+/* A file root is about to fchown: a regular file (usim_open_reg), with one
+ * link (never a hard link to another file), owned by one of the expected
+ * owners. *fd is -1 when it does not exist. */
+static enum usim_st_err chown_check(int dfd, const char *name, uid_t own1, uid_t own2, int *fd)
 {
     struct stat st;
-    int fd = usim_open_reg(dfd, name, O_RDONLY, 0, &st);
-    if (fd < 0)
-        return errno == ENOENT ? 0 : -1;
-    int rc = fchown(fd, uid, (gid_t)-1);
-    close(fd);
-    return rc;
+    *fd = usim_open_reg(dfd, name, O_RDONLY, 0, &st);
+    if (*fd < 0) {
+        if (errno == ENOENT)
+            return USIM_ST_OK;
+        LOG_ERR(ENGINE, "usim_state: perm: %s is not a regular file", name);
+        return USIM_ST_PERM;
+    }
+    if (st.st_nlink != 1 || (st.st_uid != own1 && st.st_uid != own2)) {
+        LOG_ERR(ENGINE, "usim_state: perm: %s has %u links or owner uid %u (expected one link, "
+                "uid %u or %u): nothing changed", name, (unsigned)st.st_nlink,
+                (unsigned)st.st_uid, (unsigned)own1, (unsigned)own2);
+        close(*fd);
+        *fd = -1;
+        return USIM_ST_PERM;
+    }
+    return USIM_ST_OK;
+}
+
+/* lock-<h> as root may give it to root: one link only, so the fchown never
+ * reaches another file. */
+static bool lock_single_link(int fd, const char name[33])
+{
+    struct stat st;
+    if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_nlink == 1)
+        return true;
+    LOG_ERR(ENGINE, "usim_state: perm: lock-%s has more than one link: nothing changed; "
+            "check it and remove it by hand (root) while no instance runs", name);
+    return false;
 }
 
 /* Gives lock-<h> to root when a uid other than root and keep owns it. */
 static int lock_to_root(int fd, uid_t keep)
 {
     struct stat st;
-    if (fstat(fd, &st) != 0)
+    if (fstat(fd, &st) != 0 || st.st_nlink != 1)
         return -1;
     if (st.st_uid == 0 || st.st_uid == keep)
         return 0;
@@ -951,7 +975,7 @@ enum usim_st_err usim_registry_transfer(const struct usim_paths *p, const char *
         return r;
     char name[33], sn[48], iln[48], real[PATH_MAX];
     usim_state_name(imsi, name);
-    int lfd = -1, sfd = -1;
+    int lfd = -1, sfd = -1, ffd = -1, ifd = -1;
     struct usim_entry e;
     struct stat dst;
     uid_t owner;
@@ -964,25 +988,45 @@ enum usim_st_err usim_registry_transfer(const struct usim_paths *p, const char *
         r = USIM_ST_LOCKED;
         goto out;
     }
+    if (!lock_single_link(lfd, name)) {
+        r = USIM_ST_PERM;
+        goto out;
+    }
     r = entry_read_ex(&h, name, &e, &owner, false);
     if (r != USIM_ST_OK)
         goto out;
     if (!vlte_crypto_equal(e.id, id, 16)) {
         LOG_ERR(ENGINE, "usim_state: identity: transfer refused: the entry is not this USIM's "
-                "(vlte usim evict, then recover)");
+                "(vlte usim evict, then vlte usim reprovision --new-secrets)");
         r = USIM_ST_IDENTITY;
         goto out;
     }
+    /* Everything is checked before anything changes: the directory, then
+     * the state file and the instance lock, each a regular file with one
+     * link, owned by the old owner (the entry's) or the new one. */
     sfd = open(p->state_dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
-    if (sfd < 0 || fstat(sfd, &dst) != 0 || !realpath(p->state_dir, real) ||
-        strlen(real) >= USIM_DIR_MAX) {
+    if (sfd < 0 || fstat(sfd, &dst) != 0 || !S_ISDIR(dst.st_mode) ||
+        !realpath(p->state_dir, real) || strlen(real) >= USIM_DIR_MAX) {
+        r = USIM_ST_PERM;
+        goto out;
+    }
+    if (dst.st_uid != owner && dst.st_uid != new_owner) {
+        LOG_ERR(ENGINE, "usim_state: perm: the state directory %s belongs to uid %u (expected "
+                "uid %u or %u): nothing changed", p->state_dir, (unsigned)dst.st_uid,
+                (unsigned)owner, (unsigned)new_owner);
         r = USIM_ST_PERM;
         goto out;
     }
     snprintf(sn, sizeof(sn), "usim-%s.state", name);
     snprintf(iln, sizeof(iln), "usim-%s.lock", name);
-    if (fchown(sfd, new_owner, (gid_t)-1) != 0 || chown_at(sfd, sn, new_owner) != 0 ||
-        chown_at(sfd, iln, new_owner) != 0) {
+    r = chown_check(sfd, sn, owner, new_owner, &ffd);
+    if (r == USIM_ST_OK)
+        r = chown_check(sfd, iln, owner, new_owner, &ifd);
+    if (r != USIM_ST_OK)
+        goto out;
+    if (fchown(sfd, new_owner, (gid_t)-1) != 0 ||
+        (ffd >= 0 && fchown(ffd, new_owner, (gid_t)-1) != 0) ||
+        (ifd >= 0 && fchown(ifd, new_owner, (gid_t)-1) != 0)) {
         r = USIM_ST_PERM;
         goto out;
     }
@@ -997,6 +1041,11 @@ enum usim_st_err usim_registry_transfer(const struct usim_paths *p, const char *
     if (r == USIM_ST_OK)
         LOG_INF(ENGINE, "usim_state: imsi %s transferred to uid %u", imsi, (unsigned)new_owner);
 out:
+    vlte_crypto_cleanse(&e, sizeof(e));
+    if (ffd >= 0)
+        close(ffd);
+    if (ifd >= 0)
+        close(ifd);
     if (sfd >= 0)
         close(sfd);
     if (lfd >= 0)

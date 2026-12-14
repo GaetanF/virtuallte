@@ -3034,6 +3034,150 @@ static void test_fifo_squat_refused_no_hang(void)
     tree_free(&t);
 }
 
+struct xfer_args { struct usim_paths p; uid_t to; };
+
+static int child_transfer(void *arg)
+{
+    struct xfer_args *x = arg;
+    return (int)usim_registry_transfer(&x->p, IMSI1, ID1, x->to);
+}
+
+static bool same_file(const char *a, const uint8_t *buf, ssize_t n)
+{
+    uint8_t now[8192];
+    ssize_t m = read_file(a, now, sizeof(now));
+    return m == n && memcmp(now, buf, (size_t)n) == 0;
+}
+
+static void test_transfer_refuses_hard_linked_file(void)
+{
+    /* transfer fchowns only a regular file with one link (and the expected
+     * owner): a hard link to another file never gets a new owner. Here the
+     * new owner is this uid, so it runs without root. */
+    struct tree t;
+    tree_new(&t);
+    tree_host(&t);
+    CHECK_EQ(prov_new(&t.p, IMSI1, ID1), USIM_ST_OK);
+    char sp[PATH_MAX], keep[PATH_MAX], ip[PATH_MAX], victim[PATH_MAX], ep[PATH_MAX];
+    state_path(sp, t.sd, IMSI1);
+    path_in(ip, t.sd, "usim-", IMSI1, ".lock");
+    entry_path(ep, &t, IMSI1);
+    snprintf(keep, sizeof(keep), "%s/state.keep", t.root);
+    snprintf(victim, sizeof(victim), "%s/victim", t.root);
+    CHECK_EQ(write_file(victim, (const uint8_t *)"victim", 6, 0600), 0);
+    uint8_t eb[4096];
+    ssize_t en = read_file(ep, eb, sizeof(eb));
+    struct xfer_args x = { t.p, geteuid() };
+
+    CHECK_EQ(rename(sp, keep), 0);
+    CHECK_EQ(link(victim, sp), 0);                       /* the state */
+    CHECK_EQ(run_guarded(child_transfer, &x), USIM_ST_PERM);
+    CHECK(same_file(ep, eb, en));
+    CHECK_EQ(unlink(sp), 0);
+    CHECK_EQ(rename(keep, sp), 0);
+
+    CHECK_EQ(rename(ip, keep), 0);
+    CHECK_EQ(link(victim, ip), 0);                       /* the instance lock */
+    CHECK_EQ(run_guarded(child_transfer, &x), USIM_ST_PERM);
+    CHECK(same_file(ep, eb, en));
+    CHECK_EQ(unlink(ip), 0);
+    CHECK_EQ(rename(keep, ip), 0);
+
+    char lp[PATH_MAX], alias[PATH_MAX];                  /* lock-<h> */
+    lock_path(lp, &t, IMSI1);
+    snprintf(alias, sizeof(alias), "%s/lock-alias", t.root);
+    CHECK_EQ(link(lp, alias), 0);
+    CHECK_EQ(run_guarded(child_transfer, &x), USIM_ST_PERM);
+    CHECK(same_file(ep, eb, en));
+    CHECK_EQ(unlink(alias), 0);
+
+    CHECK_EQ(rename(sp, keep), 0);
+    CHECK_EQ(mkfifo(sp, 0600), 0);                       /* a FIFO: no hang */
+    CHECK_EQ(run_guarded(child_transfer, &x), USIM_ST_PERM);
+    CHECK(same_file(ep, eb, en));
+    CHECK_EQ(unlink(sp), 0);
+    CHECK_EQ(rename(keep, sp), 0);
+
+    struct stat vs;
+    CHECK_EQ(stat(victim, &vs), 0);
+    CHECK_EQ(vs.st_nlink, 1);
+    CHECK_EQ(run_guarded(child_transfer, &x), USIM_ST_OK);   /* sound tree */
+    struct usim_state *st = open_ok(&t.p, IMSI1, ID1);
+    if (st)
+        usim_state_close(st);
+    tree_free(&t);
+}
+
+static void test_transfer_root_checks_owner_and_links(void)
+{
+    if (!need_root())
+        return;
+    struct tree t;
+    tree_new(&t);
+    tree_host(&t);
+    char sda[PATH_MAX];
+    sd_for(sda, &t, "sda", TUID_A);
+    struct as_args a = { t.p, IMSI1, ID1, USIM_PROV_NEW_DECLARED, 0 };
+    a.p.state_dir = sda;
+    CHECK_EQ(run_as(TUID_A, true, child_prov, &a), USIM_ST_OK);
+    char sp[PATH_MAX], keep[PATH_MAX], vc[PATH_MAX], va[PATH_MAX], ip[PATH_MAX];
+    state_path(sp, sda, IMSI1);
+    path_in(ip, sda, "usim-", IMSI1, ".lock");
+    snprintf(keep, sizeof(keep), "%s/state.keep", t.root);
+    snprintf(vc, sizeof(vc), "%s/victim-c", t.root);
+    snprintf(va, sizeof(va), "%s/victim-a", t.root);
+    CHECK_EQ(write_file(vc, (const uint8_t *)"c", 1, 0600), 0);
+    CHECK_EQ(write_file(va, (const uint8_t *)"a", 1, 0600), 0);
+    CHECK_EQ(chown(vc, TUID_C, (gid_t)-1), 0);
+    CHECK_EQ(chown(va, TUID_A, (gid_t)-1), 0);
+    struct stat s;
+
+    /* Another uid's file, hard-linked in: wrong owner. */
+    CHECK_EQ(rename(sp, keep), 0);
+    CHECK_EQ(link(vc, sp), 0);
+    CHECK_EQ(usim_registry_transfer(&a.p, IMSI1, ID1, TUID_B), USIM_ST_PERM);
+    CHECK_EQ(stat(vc, &s), 0);
+    CHECK_EQ(s.st_uid, TUID_C);
+    CHECK_EQ(stat(sda, &s), 0);
+    CHECK_EQ(s.st_uid, TUID_A);                          /* no partial chown */
+    CHECK_EQ(stat(ip, &s), 0);
+    CHECK_EQ(s.st_uid, TUID_A);
+    CHECK_EQ(unlink(sp), 0);
+
+    /* The old owner's own file, hard-linked in: two links. */
+    CHECK_EQ(link(va, sp), 0);
+    CHECK_EQ(usim_registry_transfer(&a.p, IMSI1, ID1, TUID_B), USIM_ST_PERM);
+    CHECK_EQ(stat(va, &s), 0);
+    CHECK_EQ(s.st_uid, TUID_A);
+    CHECK_EQ(unlink(sp), 0);
+    CHECK_EQ(rename(keep, sp), 0);
+
+    /* A state directory of a third uid. */
+    CHECK_EQ(chown(sda, TUID_C, (gid_t)-1), 0);
+    CHECK_EQ(usim_registry_transfer(&a.p, IMSI1, ID1, TUID_B), USIM_ST_PERM);
+    CHECK_EQ(stat(sp, &s), 0);
+    CHECK_EQ(s.st_uid, TUID_A);
+    CHECK_EQ(chown(sda, TUID_A, (gid_t)-1), 0);
+
+    /* lock-<h> with a second link, owned by the old owner: never given away. */
+    char lp[PATH_MAX], alias[PATH_MAX];
+    lock_path(lp, &t, IMSI1);
+    snprintf(alias, sizeof(alias), "%s/lock-alias", t.root);
+    CHECK_EQ(link(lp, alias), 0);
+    CHECK_EQ(usim_registry_transfer(&a.p, IMSI1, ID1, TUID_B), USIM_ST_PERM);
+    CHECK_EQ(stat(lp, &s), 0);
+    CHECK_EQ(s.st_uid, TUID_A);
+    CHECK_EQ(stat(sp, &s), 0);
+    CHECK_EQ(s.st_uid, TUID_A);
+    CHECK_EQ(unlink(alias), 0);
+
+    CHECK_EQ(usim_registry_transfer(&a.p, IMSI1, ID1, TUID_B), USIM_ST_OK);
+    CHECK_EQ(stat(sp, &s), 0);
+    CHECK_EQ(s.st_uid, TUID_B);
+    CHECK_EQ(run_as(TUID_B, true, child_open, &a), USIM_ST_OK);
+    tree_free(&t);
+}
+
 int main(void)
 {
     log_init();
@@ -3148,6 +3292,8 @@ int main(void)
     RUN(test_accept_record_before_write);
 
     RUN(test_fifo_squat_refused_no_hang);
+    RUN(test_transfer_refuses_hard_linked_file);
+    RUN(test_transfer_root_checks_owner_and_links);
 
     if (failures) {
         fprintf(stderr, "ue_usim_state_test: %d check(s) FAILED\n", failures);
