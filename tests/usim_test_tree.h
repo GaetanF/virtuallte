@@ -61,9 +61,10 @@ static inline void usim_tt_new(struct usim_tt *t)
         perror("mkdtemp");
         abort();
     }
-    snprintf(t->reg, sizeof(t->reg), "%s/reg", t->root);
-    snprintf(t->locks, sizeof(t->locks), "%s/locks", t->root);
-    snprintf(t->sd, sizeof(t->sd), "%s/state", t->root);
+    if (snprintf(t->reg, sizeof(t->reg), "%s/reg", t->root) >= (int)sizeof(t->reg) ||
+        snprintf(t->locks, sizeof(t->locks), "%s/locks", t->root) >= (int)sizeof(t->locks) ||
+        snprintf(t->sd, sizeof(t->sd), "%s/state", t->root) >= (int)sizeof(t->sd))
+        abort();
     usim_tt_mkshared(t->reg);
     usim_tt_mkshared(t->locks);
     t->p.state_dir = t->sd;
