@@ -209,21 +209,32 @@ int usim_write_all(int fd, const uint8_t *b, size_t n)
     return 0;
 }
 
+int usim_open_reg(int dfd, const char *name, int flags, mode_t mode, struct stat *st)
+{
+    /* O_NONBLOCK: opening a FIFO (or a device) another uid put there must
+     * not wait; it is then refused as not a regular file. */
+    int fd = openat(dfd, name, flags | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, mode);
+    if (fd < 0)
+        return -1;
+    int e = EINVAL, fl;
+    if (fstat(fd, st) != 0)
+        e = errno;
+    else if (S_ISREG(st->st_mode) && (fl = fcntl(fd, F_GETFL)) >= 0 &&
+             fcntl(fd, F_SETFL, fl & ~O_NONBLOCK) == 0)
+        return fd;
+    else if (S_ISREG(st->st_mode))
+        e = errno;
+    close(fd);
+    errno = e;
+    return -1;
+}
+
 int usim_read_at(int dfd, const char *name, uint8_t **buf, size_t *len, size_t cap,
                  struct stat *st)
 {
-    int fd = openat(dfd, name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    int fd = usim_open_reg(dfd, name, O_RDONLY, 0, st);
     if (fd < 0)
         return -1;
-    if (fstat(fd, st) != 0) {
-        close(fd);
-        return -1;
-    }
-    if (!S_ISREG(st->st_mode)) {
-        close(fd);
-        errno = EINVAL;
-        return -1;
-    }
     uint8_t *b = malloc(cap + 1);
     size_t n = 0;
     if (!b) {
@@ -305,7 +316,7 @@ static enum usim_st_err host_ids(const struct usim_paths *p, struct usim_host *h
  * group, nothing for "other". */
 static enum usim_st_err open_shared_dir(const char *path, gid_t gid, int *out)
 {
-    int fd = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    int fd = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
     if (fd < 0)
         return errno == ENOENT ? USIM_ST_MIGRATION_PENDING : USIM_ST_PERM;
     struct stat st;
@@ -548,9 +559,11 @@ static enum usim_st_err lock_open(const struct usim_host *h, const char name[33]
             return USIM_ST_PERM;
         }
     } else if (errno == EEXIST) {
-        fd = openat(h->lock_dfd, ln, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
-        if (fd < 0)
+        fd = usim_open_reg(h->lock_dfd, ln, O_RDONLY, 0, &st);
+        if (fd < 0) {
+            LOG_ERR(ENGINE, "usim_state: perm: %s must be a regular file, not a link", ln);
             return errno == ENOENT ? USIM_ST_IO : USIM_ST_PERM;
+        }
     } else {
         return errno == EACCES || errno == EPERM ? USIM_ST_PERM : USIM_ST_IO;
     }
@@ -907,13 +920,11 @@ out:
 /* fchown of dfd/name when it is a regular file (no link). */
 static int chown_at(int dfd, const char *name, uid_t uid)
 {
-    int fd = openat(dfd, name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    struct stat st;
+    int fd = usim_open_reg(dfd, name, O_RDONLY, 0, &st);
     if (fd < 0)
         return errno == ENOENT ? 0 : -1;
-    struct stat st;
-    int rc = -1;
-    if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode))
-        rc = fchown(fd, uid, (gid_t)-1);
+    int rc = fchown(fd, uid, (gid_t)-1);
     close(fd);
     return rc;
 }
@@ -962,7 +973,7 @@ enum usim_st_err usim_registry_transfer(const struct usim_paths *p, const char *
         r = USIM_ST_IDENTITY;
         goto out;
     }
-    sfd = open(p->state_dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    sfd = open(p->state_dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
     if (sfd < 0 || fstat(sfd, &dst) != 0 || !realpath(p->state_dir, real) ||
         strlen(real) >= USIM_DIR_MAX) {
         r = USIM_ST_PERM;

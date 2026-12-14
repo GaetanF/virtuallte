@@ -191,6 +191,10 @@ int usim_sync_dir(int dfd, int op, bool *reduced);
 /* Unique temporary name: "<base>.tmp.<16 hex>". */
 int usim_tmp_name(const char *base, char *out, size_t cap);
 int usim_write_all(int fd, const uint8_t *b, size_t n);
+/* openat(dfd, name, flags | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, mode), then
+ * fstat into *st: a regular file only (EINVAL otherwise), with O_NONBLOCK
+ * cleared. A FIFO squat is refused, never waited on. -1 with errno. */
+int usim_open_reg(int dfd, const char *name, int flags, mode_t mode, struct stat *st);
 /* A regular file at dfd/name, not a link, into a malloc'd buffer (at most
  * cap bytes are meaningful; *len > cap means too long). -1 with errno. */
 int usim_read_at(int dfd, const char *name, uint8_t **buf, size_t *len, size_t cap,

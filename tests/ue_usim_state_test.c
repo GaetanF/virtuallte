@@ -2949,6 +2949,91 @@ static void test_accept_record_before_write(void)
     tree_free(&t);
 }
 
+/* ------------------------------------------------ fix round 2026-12-14 */
+
+/* Runs fn(arg) in a child under alarm(10): a hang is 128 + SIGALRM. */
+static int run_guarded(int (*fn)(void *), void *arg)
+{
+    fflush(stdout);
+    fflush(stderr);
+    pid_t pid = fork();
+    if (pid == 0) {
+        alarm(10);
+        _exit(fn(arg));
+    }
+    int status;
+    waitpid(pid, &status, 0);
+    if (WIFEXITED(status))
+        return WEXITSTATUS(status);
+    return 128 + WTERMSIG(status);
+}
+
+static int child_open_imsi1(void *arg)
+{
+    struct usim_state *st = NULL;
+    enum usim_st_err r = usim_state_open(&st, arg, IMSI1, ID1);
+    if (st)
+        usim_state_close(st);
+    return (int)r;
+}
+
+static int child_prov_imsi1(void *arg)
+{
+    return (int)prov_new(arg, IMSI1, ID1);
+}
+
+static int child_setup_host(void *arg)
+{
+    return (int)usim_registry_setup_host(arg);
+}
+
+static void test_fifo_squat_refused_no_hang(void)
+{
+    /* A FIFO where a regular file is expected: refused, never a hang
+     * (O_NONBLOCK on every open of a path another uid can create). */
+    struct tree t;
+    tree_new(&t);
+    tree_host(&t);
+    char lp[PATH_MAX];
+    lock_path(lp, &t, IMSI1);
+    CHECK_EQ(mkfifo(lp, 0640), 0);                       /* lock-<h> */
+    CHECK_EQ(run_guarded(child_prov_imsi1, &t.p), USIM_ST_PERM);
+    CHECK_EQ(run_guarded(child_open_imsi1, &t.p), USIM_ST_PERM);
+    CHECK_EQ(count_prefix(t.reg, "entry-"), 0);
+    tree_free(&t);
+
+    /* usim-<h>.state */
+    tree_new(&t);
+    tree_host(&t);
+    CHECK_EQ(prov_new(&t.p, IMSI1, ID1), USIM_ST_OK);
+    char sp[PATH_MAX];
+    state_path(sp, t.sd, IMSI1);
+    CHECK_EQ(unlink(sp), 0);
+    CHECK_EQ(mkfifo(sp, 0600), 0);
+    CHECK_EQ(run_guarded(child_open_imsi1, &t.p), USIM_ST_PERM);
+    tree_free(&t);
+
+    /* usim-<h>.lock, the instance lock */
+    tree_new(&t);
+    tree_host(&t);
+    CHECK_EQ(prov_new(&t.p, IMSI1, ID1), USIM_ST_OK);
+    char ip[PATH_MAX];
+    path_in(ip, t.sd, "usim-", IMSI1, ".lock");
+    CHECK_EQ(unlink(ip), 0);
+    CHECK_EQ(mkfifo(ip, 0600), 0);
+    CHECK_EQ(run_guarded(child_open_imsi1, &t.p), USIM_ST_PERM);
+    tree_free(&t);
+
+    /* registry.meta, pre-created by a member before setup-host */
+    tree_new(&t);
+    char meta[PATH_MAX];
+    snprintf(meta, sizeof(meta), "%s/registry.meta", t.reg);
+    CHECK_EQ(mkfifo(meta, 0644), 0);
+    CHECK_EQ(run_guarded(child_setup_host, &t.p), USIM_ST_REGISTERED);
+    CHECK_EQ(run_guarded(child_open_imsi1, &t.p), USIM_ST_REGISTRY);
+    tree_free(&t);
+}
+
 int main(void)
 {
     log_init();
@@ -3061,6 +3146,8 @@ int main(void)
 
     RUN(test_lock_order_instance_then_usim);
     RUN(test_accept_record_before_write);
+
+    RUN(test_fifo_squat_refused_no_hang);
 
     if (failures) {
         fprintf(stderr, "ue_usim_state_test: %d check(s) FAILED\n", failures);

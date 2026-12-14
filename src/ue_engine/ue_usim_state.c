@@ -228,11 +228,11 @@ static void state_name(const char name[33], char out[48])
  * by the effective uid, nothing for group or other. */
 static enum usim_st_err open_state_dir(const char *path, int *out)
 {
-    int fd = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    int fd = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
     if (fd < 0 && errno == ENOENT) {
         if (mkdir(path, 0700) != 0 && errno != EEXIST)
             return errno == EACCES ? USIM_ST_PERM : USIM_ST_IO;
-        fd = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        fd = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
         if (fd >= 0)
             fchmod(fd, 0700);
     }
@@ -256,11 +256,11 @@ static enum usim_st_err lock_instance(int sd_fd, const char name[33], int *out)
     snprintf(ln, sizeof(ln), "usim-%s.lock", name);
     if (USIM_T_POINT(UT_LOCK_INSTANCE))
         return USIM_ST_IO;
-    int fd = openat(sd_fd, ln, O_RDONLY | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
-    if (fd < 0)
-        return errno == ELOOP || errno == EACCES ? USIM_ST_PERM : USIM_ST_IO;
     struct stat st;
-    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_uid != geteuid()) {
+    int fd = usim_open_reg(sd_fd, ln, O_RDONLY | O_CREAT, 0600, &st);
+    if (fd < 0)
+        return errno == ELOOP || errno == EACCES || errno == EINVAL ? USIM_ST_PERM : USIM_ST_IO;
+    if (st.st_uid != geteuid()) {
         close(fd);
         return USIM_ST_PERM;
     }
