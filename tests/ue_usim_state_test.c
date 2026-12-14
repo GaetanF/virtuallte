@@ -205,6 +205,12 @@ static void tree_new(struct tree *t)
     snprintf(t->sd2, sizeof(t->sd2), "%s/sd2", t->root);
     mkdir_shared(t->reg);
     mkdir_shared(t->locks);
+    if (geteuid() == 0) {
+        /* Root mode never creates a state directory (review M-5): the
+         * instance's daemon does; here, root's own (0700). */
+        if (mkdir(t->sd, 0700) != 0 || mkdir(t->sd2, 0700) != 0)
+            abort();
+    }
     struct usim_paths p = {
         .state_dir = t->sd, .registry_dir = t->reg, .lock_dir = t->locks,
         .usim_gid = g_gid, .meta_uid = geteuid(),
@@ -2375,7 +2381,11 @@ static void test_state_dir_created_0700_and_open_dir_refused(void)
     tree_new(&t);
     tree_host(&t);
     struct stat st_;
+    if (geteuid() == 0)     /* root mode does not create it: test_root_never_creates_state_dir */
+        CHECK_EQ(rmdir(t.sd), 0);
     CHECK(stat(t.sd, &st_) != 0);
+    if (geteuid() == 0)
+        CHECK_EQ(mkdir(t.sd, 0700), 0);
     CHECK_EQ(prov_new(&t.p, IMSI1, ID1), USIM_ST_OK);
     CHECK_EQ(stat(t.sd, &st_), 0);
     CHECK_EQ(st_.st_mode & 07777, 0700);
@@ -2383,6 +2393,40 @@ static void test_state_dir_created_0700_and_open_dir_refused(void)
     mkdir(t.sd2, 0755);
     chmod(t.sd2, 0755);
     CHECK_EQ(prov_new(&t.p2, IMSI2, ID2), USIM_ST_PERM);
+    tree_free(&t);
+}
+
+/* Review M-5: root mode never creates an instance's state directory (it
+ * would be root's): every root verb into a missing one is refused, and
+ * nothing is created. */
+static void test_root_never_creates_state_dir(void)
+{
+    if (!need_root())
+        return;
+    struct tree t;
+    tree_new(&t);
+    tree_host(&t);
+    char sda[PATH_MAX];
+    sd_for(sda, &t, "sda", TUID_A);
+    struct as_args a = { t.p, IMSI1, ID1, USIM_PROV_NEW_DECLARED, 0 };
+    a.p.state_dir = sda;
+    CHECK_EQ(prov_for(TUID_A, true, &a), USIM_ST_OK);
+    char gone[PATH_MAX];
+    PATHF(gone, "%s/missing", t.root);
+    struct usim_paths pg = t.p;
+    pg.state_dir = gone;
+    char *before = snap_tree(&t);
+    struct stat st;
+    capture_start(&t);
+    CHECK_EQ(prov(&pg, IMSI2, ID2, USIM_PROV_NEW_DECLARED, NULL, NULL), USIM_ST_PERM);
+    CHECK_EQ(prov(&pg, IMSI1, ID1, USIM_PROV_RECOVER, NULL, NULL), USIM_ST_PERM);
+    CHECK_EQ(prov(&pg, IMSI1, IDX, USIM_PROV_REPROVISION_NEW_SECRETS, NULL, NULL),
+             USIM_ST_PERM);
+    CHECK_EQ(prov(&pg, IMSI2, ID2, USIM_PROV_LAB_ZERO, NULL, NULL), USIM_ST_PERM);
+    const char *out = capture_end();
+    CHECK(strstr(out, "does not exist") != NULL);
+    CHECK(lstat(gone, &st) != 0);
+    CHECK_TREE_SAME(&t, before);
     tree_free(&t);
 }
 
@@ -5264,6 +5308,7 @@ int main(void)
     RUN(test_open_refuses_group_readable_file);
     RUN(test_open_refuses_open_dir);
     RUN(test_state_dir_created_0700_and_open_dir_refused);
+    RUN(test_root_never_creates_state_dir);
     RUN(test_initial_lease_above_seed);
     RUN(test_open_extends_lease_when_below_sqn_ms);
     RUN(test_lease_extended_before_state_write);

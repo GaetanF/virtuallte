@@ -235,6 +235,15 @@ static void state_name(const char name[33], char out[48])
 static enum usim_st_err open_state_dir(const char *path, bool root_mode, int *out, uid_t *owner)
 {
     int fd = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0 && errno == ENOENT && root_mode) {
+        /* Review M-5: root never creates an instance's state directory
+         * (it would be root's): the instance's own, made by its daemon or
+         * by systemd's StateDirectory=. */
+        usim_refusal("usim_state: perm: the state directory %s does not exist: root does "
+                     "not create it (start the instance once, or give its --state-dir); "
+                     "nothing changed", path);
+        return USIM_ST_PERM;
+    }
     if (fd < 0 && errno == ENOENT) {
         if (mkdir(path, 0700) != 0 && errno != EEXIST)
             return errno == EACCES ? USIM_ST_PERM : USIM_ST_IO;
