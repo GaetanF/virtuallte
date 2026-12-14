@@ -215,7 +215,7 @@ static int done(enum usim_st_err r, const char *why, const char *what)
 static int provision(struct inst *in, enum usim_prov_how how, const uint8_t *sqn,
                      const char *source, const char *what)
 {
-    char why[1024];
+    char why[2048];
     struct usim_paths p = g_p;
     struct usim_prov pv = { .how = how, .sqn_ms = sqn, .source = source };
     enum usim_st_err r;
@@ -242,7 +242,7 @@ static int confirmed(int argc, char **argv, int want)
 
 static int verb(int argc, char **argv)
 {
-    char why[1024] = "";
+    char why[2048] = "";
     const char *v = argv[0];
     struct inst *in;
     enum usim_st_err r;
