@@ -216,6 +216,8 @@ void ue_mm_init(struct ue_mm_ctx *mm, bool radio_on, bool sim_present)
     mm->last_reject_class = UE_REJECT_TEMPORARY;
     mm->last_reject_cause_code = UE_MM_REG_REJECT_NONE;
     mm->register_requested = false;
+    /* Not gated until the state bridge says so (ue_engine_set_usim). */
+    mm->usim_refused = false;
     mm->pending_reg_type = UE_MM_REG_INITIAL;
     mm->pending_reg_trigger = UE_MM_REG_TRIGGER_EXPLICIT_REQUEST;
     mm->last_assigned_guti[0] = '\0';

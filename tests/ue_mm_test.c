@@ -12,6 +12,7 @@
 
 #include <assert.h>
 #include <stdio.h>
+#include <string.h>
 
 static void test_permanent_reject_keeps_cause(void)
 {
@@ -81,9 +82,39 @@ static void test_no_cell_no_deadline(void)
     printf("  no cell: searching with no deadline ok\n");
 }
 
+/*
+ * The USIM state gate (S3-5d): ue_mm_init leaves it open whatever the memory
+ * held before, and while the state bridge closes it no request (initial,
+ * mobility, periodic) starts a registration.
+ */
+static void test_usim_gate(void)
+{
+    struct ue_mm_ctx mm;
+
+    memset(&mm, 0xa5, sizeof(mm));
+    mm.usim_refused = true;     /* what a previous user left */
+    ue_mm_init(&mm, true, true);
+    assert(!mm.usim_refused);
+    ue_mm_request_register(&mm);
+    assert(mm.register_requested);
+
+    ue_mm_init(&mm, true, true);
+    mm.usim_refused = true;
+    ue_mm_request_register(&mm);
+    assert(!mm.register_requested);
+    assert(mm.state == UE_MM_DEREGISTERED);
+    assert(mm.last_cause == UE_MM_CAUSE_USIM_STATE);
+    ue_mm_request_mobility_update(&mm);
+    ue_mm_request_periodic_update(&mm);
+    assert(!mm.register_requested);
+    assert(mm.state == UE_MM_DEREGISTERED);
+    printf("  usim gate: open after init, closed refuses every request ok\n");
+}
+
 int main(void)
 {
     printf("ue_mm_test\n");
+    test_usim_gate();
     test_permanent_reject_keeps_cause();
     test_raw_cause_kept(3, UE_REJECT_PERMANENT);
     test_raw_cause_kept(7, UE_REJECT_TEMPORARY);
