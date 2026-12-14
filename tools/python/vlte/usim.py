@@ -12,7 +12,8 @@ On the host, by virtuallte-usim (never setuid; root where it says so):
   [--resume] confirm (its guards G4, G5 and G11 are virtuallte-usim's own).
 
 One USIM per call, never implicit; no host-wide zero path. An operator SQN
-is never a recover source.
+is never a recover source. As root, VLTE_USIM_ADMIN and VLTE_CONF_DIR are
+ignored: root runs the installed program on the canonical configurations.
 """
 
 import os
@@ -52,13 +53,16 @@ class UsimError(Exception):
 
 
 def conf_dir():
-    return os.environ.get("VLTE_CONF_DIR") or ctl.CONF_DIR
+    """VLTE_CONF_DIR, except as root (the canonical directory)."""
+    env = os.environ.get("VLTE_CONF_DIR")
+    return env if env and os.geteuid() != 0 else ctl.CONF_DIR
 
 
 def admin_path():
-    """VLTE_USIM_ADMIN, else the build tree's, else the installed one."""
+    """VLTE_USIM_ADMIN (never as root: it names the program root would run),
+    else the build tree's, else the installed one."""
     env = os.environ.get("VLTE_USIM_ADMIN")
-    if env:
+    if env and os.geteuid() != 0:
         return env
     here = os.path.dirname(os.path.realpath(__file__))
     tree = os.path.join(here, "..", "..", "..", ADMIN_NAME)

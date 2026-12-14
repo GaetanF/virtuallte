@@ -684,6 +684,18 @@ class ProductionAdmin(unittest.TestCase):
         with open(ADMIN, "rb") as fh:
             self.assertIn(b"VLTE_USIM_TEST_ROOT", fh.read())
 
+    def test_root_ignores_admin_and_conf_overrides(self):
+        """As root, vlte runs the installed virtuallte-usim on the canonical
+        configurations: VLTE_USIM_ADMIN and VLTE_CONF_DIR are a user's."""
+        env = {"VLTE_USIM_ADMIN": "/tmp/not-the-admin", "VLTE_CONF_DIR": "/tmp/not-conf"}
+        with mock.patch.dict(os.environ, env):
+            with mock.patch.object(usim.os, "geteuid", lambda: 0):
+                self.assertNotEqual(usim.admin_path(), "/tmp/not-the-admin")
+                self.assertEqual(usim.conf_dir(), "/etc/virtuallte")
+            with mock.patch.object(usim.os, "geteuid", lambda: 1000):
+                self.assertEqual(usim.admin_path(), "/tmp/not-the-admin")
+                self.assertEqual(usim.conf_dir(), "/tmp/not-conf")
+
     def test_admin_path_never_searches_path(self):
         with mock.patch.dict(os.environ, {"PATH": "/nonexistent"}):
             os.environ.pop("VLTE_USIM_ADMIN", None)
