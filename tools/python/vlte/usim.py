@@ -13,7 +13,8 @@ On the host, by virtuallte-usim (never setuid; root where it says so):
 
 One USIM per call, never implicit; no host-wide zero path. An operator SQN
 is never a recover source. As root, VLTE_USIM_ADMIN and VLTE_CONF_DIR are
-ignored: root runs the installed program on the canonical configurations.
+ignored: root runs the build tree's or the installed virtuallte-usim (never
+one an environment variable names) on the canonical configurations.
 """
 
 import os
