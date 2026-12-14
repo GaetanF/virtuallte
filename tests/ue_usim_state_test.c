@@ -1141,8 +1141,10 @@ static void test_recover_extends_lease_beyond_jump(void)
     usim_test_reset();
     CHECK_EQ(prov(&t.p, IMSI1, ID1, USIM_PROV_RECOVER, NULL, NULL), USIM_ST_OK);
     CHECK_EQ(lease_of(&t, IMSI1), b + USIM_LEASE_STEP);
-    /* The lease is durable before the state that relies on it. */
-    CHECK(trace_index(UT_ENTRY_RENAME) < trace_index(UT_STATE_TMP));
+    /* The state first, then the lease (fix round 4, as transfer): the
+     * slots are at the old lease, so a stop in between leaves a state the
+     * open finds at its lease and extends before any AKA. */
+    CHECK(trace_index(UT_STATE_DIR_SYNC) < trace_index(UT_ENTRY_TMP));
     st = open_ok(&t.p, IMSI1, ID1);
     if (st) {
         usim_test_reset();
@@ -5963,6 +5965,155 @@ static void test_evict_refused_until_meta_sound(void)
     tree_free(&t);
 }
 
+/* ------------------------------ fix round 4 (recover: order and AKAv2) */
+
+/* Every durable step of a recover with a valid entry (an update: no link). */
+static const int recover_ops[] = { UT_STATE_TMP, UT_STATE_SYNC, UT_STATE_CLOSE,
+                                   UT_STATE_RENAME, UT_STATE_DIR_SYNC, UT_ENTRY_TMP,
+                                   UT_ENTRY_SYNC, UT_ENTRY_CLOSE, UT_ENTRY_RENAME,
+                                   UT_REG_DIR_SYNC };
+
+struct recover_crash { const struct usim_paths *p; int op; };
+
+/* A recover of IMSI1 at p, killed (_exit(77)) at the first occurrence of op. */
+static int child_recover_crash(void *arg)
+{
+    const struct recover_crash *a = arg;
+    usim_test_reset();
+    usim_test_fail(a->op, 1, true);
+    return prov(a->p, IMSI1, ID1, USIM_PROV_RECOVER, NULL, NULL) == USIM_ST_OK ? 0 : 1;
+}
+
+/* IMSI1 at p after an interrupted recover: either the entry still names
+ * another directory (moved), or SEQ old and every slot up to floor are
+ * refused. */
+static void check_no_replay_at(const struct usim_paths *p, uint64_t old, uint64_t floor)
+{
+    struct usim_state *st = NULL;
+    enum usim_st_err ro = usim_state_open(&st, p, IMSI1, ID1);
+    if (ro == USIM_ST_OK) {
+        CHECK_EQ(chk(st, 0x7777, old, 0), USIM_CHAL_SYNC_FAILURE);
+        CHECK_EQ(chk(st, 0x7778, floor, 5), USIM_CHAL_SYNC_FAILURE);
+        usim_state_close(st);
+    } else {
+        CHECK_EQ(ro, USIM_ST_MOVED);
+    }
+}
+
+/* Fix round 4 (fix round 3's open point 4): recover writes the state
+ * before the entry, as transfer does. The instance moves to sd2 by
+ * recover, accepts SEQ 70000 there, and recovers back into sd1, which
+ * still holds the state it left. That recover is stopped at each durable
+ * step, by a real crash (a child killed there) and by a failed step: SEQ
+ * 70000 is never fresh again at sd1, whatever is left, and a retry
+ * completes. The entry first, a stop before the state left the entry on
+ * sd1 over the old state. */
+static void test_recover_back_stopped_at_each_step_never_replays(void)
+{
+    for (int crash = 1; crash >= 0; crash--) {
+        for (size_t i = 0; i < sizeof(recover_ops) / sizeof(recover_ops[0]); i++) {
+            struct tree t;
+            tree_new(&t);
+            tree_host(&t);
+            if (geteuid() != 0)
+                CHECK_EQ(mkdir(t.sd2, 0700), 0);
+            CHECK_EQ(prov_new(&t.p, IMSI1, ID1), USIM_ST_OK);
+            CHECK_EQ(use_at(&t.p, IMSI1, ID1, 1, 1000, 0), USIM_ST_OK);
+            CHECK_EQ(prov(&t.p2, IMSI1, ID1, USIM_PROV_RECOVER, NULL, NULL), USIM_ST_OK);
+            CHECK_EQ(use_at(&t.p2, IMSI1, ID1, 3, 70000, 0), USIM_ST_OK);
+            uint64_t b = lease_of(&t, IMSI1);
+            if (crash) {
+                struct recover_crash a = { &t.p, recover_ops[i] };
+                int rc = run_child(child_recover_crash, &a);
+                if (rc != 77)
+                    fprintf(stderr, "op %d: the recover did not crash (rc %d)\n",
+                            recover_ops[i], rc);
+                CHECK_EQ(rc, 77);
+            } else {
+                usim_test_reset();
+                usim_test_fail(recover_ops[i], 1, false);
+                enum usim_st_err r = prov(&t.p, IMSI1, ID1, USIM_PROV_RECOVER, NULL, NULL);
+                usim_test_reset();
+                if (r == USIM_ST_OK)
+                    fprintf(stderr, "op %d: the recover did not fail\n", recover_ops[i]);
+                CHECK(r != USIM_ST_OK);
+            }
+            check_no_replay_at(&t.p, 70000, b);
+            CHECK_EQ(prov(&t.p, IMSI1, ID1, USIM_PROV_RECOVER, NULL, NULL), USIM_ST_OK);
+            struct usim_state *st = open_ok(&t.p, IMSI1, ID1);
+            if (st) {
+                CHECK_EQ(chk(st, 0x7777, 70000, 0), USIM_CHAL_SYNC_FAILURE);
+                CHECK_EQ(chk(st, 0x7778, b, 5), USIM_CHAL_SYNC_FAILURE);
+                usim_state_close(st);
+            }
+            tree_free(&t);
+        }
+    }
+}
+
+/* Fix round 4: the order itself, in the trace: the state is durable (its
+ * rename and directory sync) before the entry's first step. */
+static void test_recover_writes_state_before_entry(void)
+{
+    struct tree t;
+    tree_new(&t);
+    tree_host(&t);
+    CHECK_EQ(prov_new(&t.p, IMSI1, ID1), USIM_ST_OK);
+    unlink_state(t.sd, IMSI1);
+    usim_test_reset();
+    CHECK_EQ(prov(&t.p, IMSI1, ID1, USIM_PROV_RECOVER, NULL, NULL), USIM_ST_OK);
+    const int *ops;
+    size_t n = usim_test_trace(&ops);
+    int want[] = { UT_STATE_TMP, UT_STATE_SYNC, UT_STATE_RENAME, UT_STATE_DIR_SYNC,
+                   UT_ENTRY_TMP, UT_ENTRY_SYNC, UT_ENTRY_RENAME, UT_REG_DIR_SYNC };
+    CHECK(trace_has_order(ops, n, want, 8));
+    CHECK_EQ(trace_count(UT_STATE_RENAME), 1);
+    CHECK_EQ(trace_count(UT_ENTRY_RENAME), 1);
+    CHECK(trace_index(UT_STATE_DIR_SYNC) < trace_index(UT_ENTRY_TMP));
+    usim_test_reset();
+    tree_free(&t);
+}
+
+/* Fix round 4: a recover in place (the state lost) stopped at each step,
+ * by a real crash: the state written first, at the lease, and the entry
+ * not yet, the open finds the slots at the lease and extends it before any
+ * AKA; SEQ 1000 is never fresh again. */
+static void test_recover_in_place_crash_at_each_step_never_replays(void)
+{
+    for (size_t i = 0; i < sizeof(recover_ops) / sizeof(recover_ops[0]); i++) {
+        struct tree t;
+        tree_new(&t);
+        tree_host(&t);
+        CHECK_EQ(prov_new(&t.p, IMSI1, ID1), USIM_ST_OK);
+        CHECK_EQ(use_at(&t.p, IMSI1, ID1, 1, 1000, 0), USIM_ST_OK);
+        uint64_t b = lease_of(&t, IMSI1);
+        unlink_state(t.sd, IMSI1);
+        struct recover_crash a = { &t.p, recover_ops[i] };
+        int rc = run_child(child_recover_crash, &a);
+        if (rc != 77)
+            fprintf(stderr, "op %d: the recover did not crash (rc %d)\n", recover_ops[i], rc);
+        CHECK_EQ(rc, 77);
+        struct usim_state *st = NULL;
+        enum usim_st_err ro = usim_state_open(&st, &t.p, IMSI1, ID1);
+        if (ro == USIM_ST_OK) {
+            CHECK_EQ(chk(st, 0x7777, 1000, 0), USIM_CHAL_SYNC_FAILURE);
+            CHECK_EQ(chk(st, 0x7778, b, 5), USIM_CHAL_SYNC_FAILURE);
+            usim_state_close(st);
+            CHECK(lease_of(&t, IMSI1) > b);
+        } else {
+            CHECK_EQ(ro, USIM_ST_LOST);
+        }
+        CHECK_EQ(prov(&t.p, IMSI1, ID1, USIM_PROV_RECOVER, NULL, NULL), USIM_ST_OK);
+        st = open_ok(&t.p, IMSI1, ID1);
+        if (st) {
+            CHECK_EQ(chk(st, 0x7777, 1000, 0), USIM_CHAL_SYNC_FAILURE);
+            CHECK_EQ(chk(st, 0x7778, b, 5), USIM_CHAL_SYNC_FAILURE);
+            usim_state_close(st);
+        }
+        tree_free(&t);
+    }
+}
+
 int main(void)
 {
     log_init();
@@ -6139,6 +6290,9 @@ int main(void)
     RUN(test_reprovision_exhausted_names_evict_then_reprovision);
     RUN(test_migrate_commit_never_excludes_known_or_migrated);
     RUN(test_evict_refused_until_meta_sound);
+    RUN(test_recover_back_stopped_at_each_step_never_replays);
+    RUN(test_recover_writes_state_before_entry);
+    RUN(test_recover_in_place_crash_at_each_step_never_replays);
 
     if (failures) {
         fprintf(stderr, "ue_usim_state_test: %d check(s) FAILED\n", failures);

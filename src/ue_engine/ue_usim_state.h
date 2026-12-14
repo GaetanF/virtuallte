@@ -74,7 +74,10 @@ struct usim_prov { enum usim_prov_how how; const uint8_t *sqn_ms; /* migrate see
  * afterwards. An entry owned by another uid than the state directory is
  * refused (FOREIGN_OWNER: transfer). */
 
-/* Takes both locks, writes the entry and the state, releases. Initial
+/* Takes both locks, writes the entry and the state, releases: the entry
+ * first, except for recover, which writes the state first, as transfer
+ * does (stopped in between, the entry never names a directory whose older
+ * state is not seeded yet). Initial
  * leases: new-declared and lab-zero 2^16; migrate round_up(SEQ + 1) + 2^16;
  * recover: every slot at max(B, the state's highest SEQ_MS when it is
  * readable and this USIM's), lease that + 2^16; a bound >= 2^43 - 1 is

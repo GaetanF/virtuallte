@@ -1140,8 +1140,6 @@ static enum usim_st_err provision(const struct usim_paths *p, const char *imsi,
         if (r != USIM_ST_OK)
             goto out;
     }
-    /* The entry (lease) first, then the state: a crash in between leaves a
-     * lost state, which recover handles with the lease known. */
     ne.origin = (uint8_t)origin;
     memcpy(ne.id, id, 16);
     snprintf(ne.imsi, sizeof(ne.imsi), "%s", imsi);
@@ -1151,9 +1149,19 @@ static enum usim_st_err provision(const struct usim_paths *p, const char *imsi,
     r = dir_identity(c.sd_fd, p->state_dir, &ne);
     if (r != USIM_ST_OK)
         goto out;
-    r = lease_write(&c.host, c.name, c.lock_fd, &ne, !entry_file, &red, &failed);
-    if (r != USIM_ST_OK)
-        goto out;
+    /* Provisioning: the entry (lease) first, then the state; a crash in
+     * between leaves a lost state, which recover handles with the lease
+     * known. Recover: the state first, then the entry, as transfer does
+     * (fix round 4): stopped in between, the entry still names the
+     * directory it named (moved there, or this one with the old lease,
+     * which the open extends above the seeded slots), never a directory
+     * whose older state it has not seeded yet. */
+    bool state_first = how->how == USIM_PROV_RECOVER;
+    if (!state_first) {
+        r = lease_write(&c.host, c.name, c.lock_fd, &ne, !entry_file, &red, &failed);
+        if (r != USIM_ST_OK)
+            goto out;
+    }
     memcpy(s.id, id, 16);
     snprintf(s.imsi, sizeof(s.imsi), "%s", imsi);
     s.origin = (uint8_t)origin;
@@ -1181,6 +1189,11 @@ static enum usim_st_err provision(const struct usim_paths *p, const char *imsi,
     r = state_write(&c.host, c.name, c.sd_fd, c.lock_fd, &s, c.inst_uid, &red, &failed);
     if (r != USIM_ST_OK)
         goto out;
+    if (state_first) {
+        r = lease_write(&c.host, c.name, c.lock_fd, &ne, !entry_file, &red, &failed);
+        if (r != USIM_ST_OK)
+            goto out;
+    }
     if (how->how == USIM_PROV_RECOVER && have_old)
         LOG_WRN(ENGINE, "usim_state: imsi %s recovered; %u learned AKAv2 preference(s) kept",
                 imsi, (unsigned)s.n_learned);
