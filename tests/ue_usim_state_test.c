@@ -5877,6 +5877,55 @@ static void test_reprovision_exhausted_names_evict_then_reprovision(void)
     tree_free(&t);
 }
 
+/* Adversarial review A-M1: the module's migrate commit never excludes a
+ * hash registry.meta already records as known or migrated (its entry lost:
+ * case 4); blocked, lab-zero would release it from SEQ 0. Refused before
+ * any write, migration not done. */
+static void test_migrate_commit_never_excludes_known_or_migrated(void)
+{
+    struct tree t;
+    tree_new(&t);
+    tree_host(&t);
+    if (geteuid() != 0)
+        CHECK_EQ(mkdir(t.sd2, 0700), 0);
+    uint8_t sqn[6];
+    sqn_of(10, 0, sqn);
+    CHECK_EQ(prov_new(&t.p, IMSI1, ID1), USIM_ST_OK);
+    CHECK_EQ(use_at(&t.p, IMSI1, ID1, 1, 3000, 0), USIM_ST_OK);
+    unlink_entry(&t, IMSI1);
+    unlink_state(t.sd, IMSI1);
+    CHECK_EQ(prov(&t.p2, IMSI2, ID2, USIM_PROV_MIGRATE, sqn, "hss"), USIM_ST_OK);
+    CHECK_EQ(use_at(&t.p2, IMSI2, ID2, 1, 3000, 0), USIM_ST_OK);
+    unlink_entry(&t, IMSI2);
+    unlink_state(t.sd2, IMSI2);
+    CHECK_EQ(fate_of(&t, IMSI1), USIM_META_KNOWN);
+    CHECK_EQ(fate_of(&t, IMSI2), USIM_META_MIGRATED);
+    static const char *const ex1[] = { IMSI1 }, *const ex2[] = { IMSI2 };
+    static const char *const *exs[] = { ex1, ex2 };
+    for (int k = 0; k < 2; k++) {
+        char *before = snap_tree(&t);
+        capture_start(&t);
+        CHECK_EQ(usim_registry_migrate_commit(&t.p, NULL, 0, exs[k], 1), USIM_ST_REGISTRY);
+        const char *out = capture_end();
+        CHECK(strstr(out, "reprovision --new-secrets") != NULL);
+        CHECK(strstr(out, "nothing changed") != NULL);
+        CHECK_TREE_SAME(&t, before);
+    }
+    struct usim_meta m;
+    CHECK_EQ(meta_of(&t, &m), USIM_ST_OK);
+    CHECK(!m.migration_done);
+    usim_meta_free(&m);
+    CHECK_EQ(fate_of(&t, IMSI1), USIM_META_KNOWN);
+    CHECK_EQ(fate_of(&t, IMSI2), USIM_META_MIGRATED);
+    CHECK_EQ(prov(&t.p, IMSI1, ID1, USIM_PROV_LAB_ZERO, NULL, NULL), USIM_ST_REGISTRY);
+    CHECK_EQ(prov(&t.p2, IMSI2, ID2, USIM_PROV_LAB_ZERO, NULL, NULL), USIM_ST_REGISTRY);
+    /* A hash it does not know is still excluded (blocked). */
+    static const char *const ex3[] = { IMSI3 };
+    CHECK_EQ(usim_registry_migrate_commit(&t.p, NULL, 0, ex3, 1), USIM_ST_OK);
+    CHECK_EQ(fate_of(&t, IMSI3), USIM_META_BLOCKED);
+    tree_free(&t);
+}
+
 int main(void)
 {
     log_init();
@@ -6051,6 +6100,7 @@ int main(void)
     RUN(test_reprovision_aba_never_replays);
     RUN(test_reprovision_seeds_from_lease_only_case_4_from_zero);
     RUN(test_reprovision_exhausted_names_evict_then_reprovision);
+    RUN(test_migrate_commit_never_excludes_known_or_migrated);
 
     if (failures) {
         fprintf(stderr, "ue_usim_state_test: %d check(s) FAILED\n", failures);

@@ -1130,6 +1130,7 @@ enum usim_st_err usim_registry_migrate_commit(const struct usim_paths *p,
         goto free;
     }
     m.list = nl;
+    uint32_t n_read = m.n;              /* the fates as read, before this commit */
     for (size_t i = 0; i < n_migrated + n_excluded; i++) {
         const char *imsi = i < n_migrated ? migrated[i] : excluded[i - n_migrated];
         char name[33], en[48];
@@ -1150,6 +1151,21 @@ enum usim_st_err usim_registry_migrate_commit(const struct usim_paths *p,
             goto free;
         }
         name_bytes(name, hb);
+        int was = 0;
+        for (uint32_t j = 0; j < n_read; j++)
+            if (memcmp(m.list[j].h, hb, 16) == 0)
+                was = m.list[j].fate;
+        if (i >= n_migrated && (was == USIM_META_MIGRATED || was == USIM_META_KNOWN)) {
+            /* Adversarial review A-M1: recorded here and no entry (case 4):
+             * blocked, lab-zero would release it from SEQ 0. As the
+             * binary's pre-check (757838e), in the module as well. */
+            usim_refusal("usim_state: registry: imsi %s was %s on this host and its registry "
+                         "entry is lost: its lease is unknown: it is never excluded; renew its "
+                         "secrets (vlte usim reprovision --new-secrets, root); nothing changed",
+                         imsi, was == USIM_META_MIGRATED ? "migrated" : "provisioned");
+            r = USIM_ST_REGISTRY;
+            goto free;
+        }
         uint8_t fate = i < n_migrated ? USIM_META_MIGRATED : USIM_META_BLOCKED;
         bool found = false;
         for (uint32_t j = 0; j < m.n; j++) {

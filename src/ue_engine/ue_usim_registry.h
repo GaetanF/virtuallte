@@ -114,7 +114,10 @@ enum usim_st_err usim_registry_setup_host(const struct usim_paths *p);
  * shot: USIM_ST_REGISTERED if migration is already done, or if an excluded
  * IMSI has a registry entry (an entry-<h> name, whatever it is): a USIM
  * that holds an entry is never blocked, so a rebuild can never lift a
- * block (review I-1). A hash already listed gets its new fate (no
+ * block (review I-1). USIM_ST_REGISTRY if an excluded IMSI's hash is
+ * already recorded known or migrated (its entry lost: case 4; blocked,
+ * lab-zero would release it from SEQ 0; adversarial review A-M1). A
+ * refusal writes nothing. A hash already listed gets its new fate (no
  * duplicate). */
 enum usim_st_err usim_registry_migrate_commit(const struct usim_paths *p,
                                               const char *const *migrated, size_t n_migrated,
