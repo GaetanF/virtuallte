@@ -1157,6 +1157,26 @@ class UsimHost(unittest.TestCase):
         self.vlte("usim", "transfer", "ue1b", "confirm", ok=True)
         self.assert_replay_refused(self.aka("ue1b", 66000))
 
+    def test_reprovision_aba_never_replays_cli(self):
+        """A-I2 (R1): a K typo, then the typo fixed, each through the
+        identity refusal's exit (reprovision --new-secrets): with a valid
+        entry it seeds from the lease, so SEQ 5000 is never fresh again with
+        the real K; the WARN says AKAv2 is unknown (A-M3)."""
+        self.provisioned()
+        self.assertEqual(self.aka("ue1", 5000), (0, "fresh: accepted"))
+        self.write_conf("ue1", IMSI1, K3)
+        code, out = self.aka("ue1", 6000)
+        self.assertEqual(code, 1, out)
+        self.assertIn("identity", out)
+        proc = self.vlte("-i", "ue1", "usim", "reprovision", "--new-secrets", "confirm", ok=True)
+        self.assertIn("AKAv2", proc.stderr)
+        self.assertIn("aka-reset", proc.stderr)
+        self.assert_replay_refused(self.aka("ue1", 5000))
+        self.write_conf("ue1", IMSI1, K1)
+        self.vlte("-i", "ue1", "usim", "reprovision", "--new-secrets", "confirm", ok=True)
+        self.assert_replay_refused(self.aka("ue1", 5000))
+        self.assertEqual(self.aka("ue1", 300000), (0, "fresh: accepted"))
+
 
 class ProductionAdmin(unittest.TestCase):
     def test_production_admin_has_no_test_seam(self):

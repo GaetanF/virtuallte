@@ -87,8 +87,13 @@ struct usim_prov { enum usim_prov_how how; const uint8_t *sqn_ms; /* migrate see
  * NEW_DECLARED is refused for a registered USIM (no override) and for a hash
  * registry.meta lists; MIGRATE needs sqn_ms and source and is refused once
  * migration is done; REPROVISION_NEW_SECRETS (root) needs an entry with
- * another identity or, without a valid entry, is a per-USIM root statement
- * that the secrets are new (stored: "previous entry: lost"); it is refused
+ * another identity, which proves nothing about the secrets (they may be the
+ * ones that entry replaced): it seeds from the lease as recover does (every
+ * slot at max(B, this IMSI's state's highest SEQ_MS), lease that + 2^16,
+ * EXHAUSTED at 2^43 - 1; the network resyncs by AUTS; adversarial review
+ * A-I2). Without a valid entry it is a per-USIM root statement that the
+ * secrets are new, from SEQ 0 (stored: "previous entry: lost"). Every
+ * reprovision marks the state akav2_unknown (A-M3). It is refused
  * when the identity equals one the host still holds (a readable entry, or
  * this USIM's state file), and while an unreadable entry is in place
  * (evict it first). In a rebuilt registry (usim_registry_rebuild) a USIM

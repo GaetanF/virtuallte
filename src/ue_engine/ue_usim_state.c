@@ -748,7 +748,8 @@ enum usim_st_err usim_state_open(struct usim_state **out, const struct usim_path
         ne.generation++;
         if (ne.lease <= m) {   /* not reached while decode bounds the slots below 2^43 */
             usim_refusal("usim_state: exhausted: imsi %s has no sequence numbers left: "
-                    "vlte usim reprovision --new-secrets", imsi);
+                    "renew its secrets: set them in the configuration, then vlte usim evict "
+                    "%s confirm and vlte usim reprovision --new-secrets (root)", imsi, imsi);
             r = USIM_ST_EXHAUSTED;
         } else {
             r = lease_write(&st->host, st->name, st->lock_fd, &ne, false, &st->reduced_sync,
@@ -1032,6 +1033,28 @@ static enum usim_st_err provision(const struct usim_paths *p, const char *imsi,
         if (!have)
             statement = fate == USIM_META_BLOCKED ? "previous entry: none (blocked)"
                                                   : "previous entry: lost";
+        /* With one, its lease bounds every SEQ accepted under this IMSI,
+         * whichever identity the entry held then: "another identity" does
+         * not prove new secrets (they may be the ones it replaced), so the
+         * array is never lowered (adversarial review A-I2): seeded as
+         * recover seeds, and the network resyncs by AUTS. Only case 4
+         * starts from 0. */
+        if (have) {
+            seed = e.lease;
+            if (old_held && seq_max(&old.sqn) > seed)
+                seed = seq_max(&old.sqn);
+            if (seed >= USIM_SEQ_LIMIT - 1) {
+                usim_refusal("usim_state: exhausted: imsi %s: no sequence number is left "
+                        "above the bound of its entry (the old secrets'): reprovision refused, "
+                        "nothing changed: vlte usim evict %s confirm (root) first, then retry",
+                        imsi, imsi);
+                r = USIM_ST_EXHAUSTED;
+                goto out;
+            }
+            lease = seed + USIM_LEASE_STEP;
+            if (lease > USIM_SEQ_LIMIT)
+                lease = USIM_SEQ_LIMIT;
+        }
         origin = USIM_ORIGIN_REPROVISIONED;
         release = fate == USIM_META_BLOCKED;
         break;
@@ -1065,7 +1088,9 @@ static enum usim_st_err provision(const struct usim_paths *p, const char *imsi,
         if (seed >= USIM_SEQ_LIMIT - 1) {
             /* Normative limit (amendment 2026-12-14): no SEQ above the bound. */
             usim_refusal("usim_state: exhausted: imsi %s: no sequence number is left above "
-                    "its bound: vlte usim reprovision --new-secrets (root)", imsi);
+                    "its bound: renew its secrets: set them in the configuration, then vlte "
+                    "usim evict %s confirm and vlte usim reprovision --new-secrets (root)",
+                    imsi, imsi);
             r = USIM_ST_EXHAUSTED;
             goto out;
         }
@@ -1145,6 +1170,10 @@ static enum usim_st_err provision(const struct usim_paths *p, const char *imsi,
         } else {
             s.flags |= SF_AKAV2_UNKNOWN;
         }
+    } else if (how->how == USIM_PROV_REPROVISION_NEW_SECRETS) {
+        /* Whatever was learned before, nothing proves it current: unknown,
+         * never a silent fall back to AKAv1 (A-M3). */
+        s.flags |= SF_AKAV2_UNKNOWN;
     }
     s.declared_at = ne.declared_at;
     s.generation = have_old ? old.generation + 1 : 1;
@@ -1162,7 +1191,10 @@ static enum usim_st_err provision(const struct usim_paths *p, const char *imsi,
         LOG_WRN(ENGINE, "usim_state: imsi %s provisioned lab-zero (lab only): replays of its "
                 "old NAS challenges become possible", imsi);
     else if (how->how == USIM_PROV_REPROVISION_NEW_SECRETS)
-        LOG_WRN(ENGINE, "usim_state: imsi %s reprovisioned with new secrets", imsi);
+        LOG_WRN(ENGINE, "usim_state: imsi %s reprovisioned with new secrets, %s; its learned "
+                "AKAv2 preferences are unknown: every realm is treated as AKAv2 until vlte "
+                "usim aka-reset", imsi, have ? "seeded from its lease (the network resyncs by "
+                "AUTS)" : "from SEQ 0 (no valid entry: the root's statement)");
     else
         LOG_INF(ENGINE, "usim_state: imsi %s: %s done", imsi, how_name(how->how));
     warn_reduced_once(red);
@@ -1222,8 +1254,12 @@ enum usim_st_err usim_state_accept(struct usim_state *st, const uint8_t rand[16]
         return USIM_ST_BASE;
     uint64_t seq = sqn_seq(sqn);
     if (seq >= USIM_SEQ_LIMIT - 1) {
+        /* A reprovision seeds from the lease (A-I2), here at the bound:
+         * the old secrets' entry is evicted first. */
         usim_refusal("usim_state: exhausted: no sequence number left after this one; "
-                "AKA refused: vlte usim reprovision --new-secrets");
+                "AKA refused: renew the secrets of imsi %s: set them in the configuration, "
+                "then vlte usim evict %s confirm and vlte usim reprovision --new-secrets "
+                "(root)", st->entry.imsi, st->entry.imsi);
         return USIM_ST_EXHAUSTED;
     }
     /* 1. The lease. */

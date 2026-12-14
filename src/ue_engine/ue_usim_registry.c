@@ -1405,7 +1405,8 @@ enum usim_st_err usim_registry_rebuild(const struct usim_paths *p,
                 rr.other_entries, rr.other_entries == 1 ? "y" : "ies");
         if (rr.exhausted)
             LOG_WRN(ENGINE, "usim_state: %u proven USIM(s) have no sequence number left: "
-                    "vlte usim reprovision --new-secrets", rr.exhausted);
+                    "renew their secrets (set them in the configuration, then vlte usim evict "
+                    "IMSI confirm and vlte usim reprovision --new-secrets)", rr.exhausted);
         if (rep)
             *rep = rr;
     } else {

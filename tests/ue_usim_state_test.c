@@ -1088,10 +1088,13 @@ static void test_reprovision_requires_changed_identity(void)
         usim_state_get_info(st, &info);
         CHECK_EQ(info.origin, USIM_ORIGIN_REPROVISIONED);
         CHECK_EQ(info.n_rand, 0);
-        CHECK_EQ(chk(st, 2, 1, 4), USIM_CHAL_FRESH);   /* a new array */
+        /* A new array, seeded from the lease (adversarial review A-I2):
+         * never lowered; the network resyncs by AUTS. */
+        CHECK_EQ(chk(st, 2, 1, 4), USIM_CHAL_SYNC_FAILURE);
+        CHECK_EQ(chk(st, 2, USIM_LEASE_STEP + 1, 4), USIM_CHAL_FRESH);
         usim_state_close(st);
     }
-    CHECK_EQ(lease_of(&t, IMSI1), USIM_LEASE_STEP);
+    CHECK_EQ(lease_of(&t, IMSI1), 2 * USIM_LEASE_STEP);
     tree_free(&t);
 }
 
@@ -5775,6 +5778,105 @@ static void test_transfer_adopts_only_this_usims_state_and_respects_2_43(void)
     tree_free(&t);
 }
 
+/* Adversarial review A-I2 (its R1, inverted): reprovision A -> X (a K
+ * typo, following the identity refusal) -> A (the typo fixed, the same
+ * exit). With a valid entry a reprovision never lowers the array: it seeds
+ * from the lease as recover does, the network resyncs by AUTS. */
+static void test_reprovision_aba_never_replays(void)
+{
+    struct tree t;
+    tree_new(&t);
+    tree_host(&t);
+    CHECK_EQ(prov_new(&t.p, IMSI1, ID1), USIM_ST_OK);
+    CHECK_EQ(use_at(&t.p, IMSI1, ID1, 1, 5000, 0), USIM_ST_OK);
+    uint64_t b0 = lease_of(&t, IMSI1);
+    CHECK_EQ(open_err(&t.p, IMSI1, IDX), USIM_ST_IDENTITY);
+    capture_start(&t);
+    CHECK_EQ(prov(&t.p, IMSI1, IDX, USIM_PROV_REPROVISION_NEW_SECRETS, NULL, NULL), USIM_ST_OK);
+    const char *out = capture_end();
+    CHECK(strstr(out, "AKAv2") != NULL && strstr(out, "aka-reset") != NULL);
+    CHECK_EQ(lease_of(&t, IMSI1), b0 + USIM_LEASE_STEP);
+    check_seeded(&t.p, IMSI1, IDX, 5000, 1, b0);
+    uint64_t b1 = lease_of(&t, IMSI1);
+    CHECK_EQ(open_err(&t.p, IMSI1, ID1), USIM_ST_IDENTITY);
+    CHECK_EQ(prov(&t.p, IMSI1, ID1, USIM_PROV_REPROVISION_NEW_SECRETS, NULL, NULL), USIM_ST_OK);
+    CHECK_EQ(lease_of(&t, IMSI1), b1 + USIM_LEASE_STEP);
+    check_seeded(&t.p, IMSI1, ID1, 5000, 1, b1);
+    CHECK_EQ(use_at(&t.p, IMSI1, ID1, 2, b1 + 1, 0), USIM_ST_OK);
+    tree_free(&t);
+}
+
+/* A-I2: the array is never lowered by a reprovision with an entry: a state
+ * above the lease (restored entry) keeps its highest slot; only case 4 (no
+ * entry, lease unknown) starts from 0, and it marks AKAv2 unknown too
+ * (A-M3). */
+static void test_reprovision_seeds_from_lease_only_case_4_from_zero(void)
+{
+    struct tree t;
+    tree_new(&t);
+    tree_host(&t);
+    CHECK_EQ(prov_new(&t.p, IMSI1, ID1), USIM_ST_OK);
+    CHECK_EQ(use_at(&t.p, IMSI1, ID1, 1, 30000, 7), USIM_ST_OK);
+    set_lease(&t, IMSI1, 20000);                /* below the state's 30000 */
+    CHECK_EQ(prov(&t.p, IMSI1, IDX, USIM_PROV_REPROVISION_NEW_SECRETS, NULL, NULL), USIM_ST_OK);
+    CHECK_EQ(lease_of(&t, IMSI1), 30000 + USIM_LEASE_STEP);
+    check_seeded(&t.p, IMSI1, IDX, 30000, 1, 30000);
+    /* Case 4: no entry, the root's statement: from 0, AKAv2 unknown. */
+    CHECK_EQ(prov_new(&t.p2, IMSI2, ID2), USIM_ST_OK);
+    CHECK_EQ(use_at(&t.p2, IMSI2, ID2, 1, 900, 0), USIM_ST_OK);
+    unlink_entry(&t, IMSI2);
+    unlink_state(t.sd2, IMSI2);
+    CHECK_EQ(prov(&t.p2, IMSI2, ID3, USIM_PROV_REPROVISION_NEW_SECRETS, NULL, NULL), USIM_ST_OK);
+    CHECK_EQ(lease_of(&t, IMSI2), USIM_LEASE_STEP);
+    struct usim_state *st = open_ok(&t.p2, IMSI2, ID3);
+    if (st) {
+        CHECK_EQ(chk(st, 2, 1, 0), USIM_CHAL_FRESH);
+        struct usim_state_info info;
+        usim_state_get_info(st, &info);
+        CHECK(info.akav2_unknown);
+        usim_state_close(st);
+    }
+    tree_free(&t);
+}
+
+/* A-I2, exhaustion as elsewhere: a reprovision with an entry whose bound
+ * leaves no SEQ is refused, nothing changed, and names the exit that is
+ * not refused there (evict the old identity's entry, then reprovision:
+ * case 4). Close to the bound, the lease saturates at 2^43. */
+static void test_reprovision_exhausted_names_evict_then_reprovision(void)
+{
+    struct tree t;
+    tree_new(&t);
+    tree_host(&t);
+    CHECK_EQ(prov_new(&t.p, IMSI1, ID1), USIM_ST_OK);
+    set_lease(&t, IMSI1, USIM_SEQ_LIMIT - 10);
+    CHECK_EQ(prov(&t.p, IMSI1, IDX, USIM_PROV_REPROVISION_NEW_SECRETS, NULL, NULL), USIM_ST_OK);
+    CHECK_EQ(lease_of(&t, IMSI1), USIM_SEQ_LIMIT);
+    char *before = snap_tree(&t);
+    capture_start(&t);
+    CHECK_EQ(prov(&t.p, IMSI1, ID1, USIM_PROV_REPROVISION_NEW_SECRETS, NULL, NULL),
+             USIM_ST_EXHAUSTED);
+    const char *out = capture_end();
+    CHECK_TREE_SAME(&t, before);
+    const char *ev = strstr(out, "vlte usim evict"), *rp = strstr(out, "first, then retry");
+    CHECK(ev != NULL && rp != NULL && ev < rp);
+    /* The path it names: evict (the entry is the old identity's), then
+     * reprovision, case 4. */
+    CHECK_EQ(usim_registry_evict(&t.p, IMSI1, ID1), USIM_ST_OK);
+    CHECK_EQ(prov(&t.p, IMSI1, ID1, USIM_PROV_REPROVISION_NEW_SECRETS, NULL, NULL), USIM_ST_OK);
+    CHECK_EQ(use_at(&t.p, IMSI1, ID1, 1, 1, 0), USIM_ST_OK);
+    /* recover refused at the bound names the same exit. */
+    set_lease(&t, IMSI1, USIM_SEQ_LIMIT - 1);
+    unlink_state(t.sd, IMSI1);
+    capture_start(&t);
+    CHECK_EQ(prov(&t.p, IMSI1, ID1, USIM_PROV_RECOVER, NULL, NULL), USIM_ST_EXHAUSTED);
+    out = capture_end();
+    ev = strstr(out, "vlte usim evict");
+    rp = strstr(out, "reprovision --new-secrets");
+    CHECK(ev != NULL && rp != NULL && ev < rp);
+    tree_free(&t);
+}
+
 int main(void)
 {
     log_init();
@@ -5946,6 +6048,9 @@ int main(void)
     RUN(test_two_instances_same_usim_never_replay);
     RUN(test_transfer_back_failure_at_each_step_never_replays);
     RUN(test_transfer_adopts_only_this_usims_state_and_respects_2_43);
+    RUN(test_reprovision_aba_never_replays);
+    RUN(test_reprovision_seeds_from_lease_only_case_4_from_zero);
+    RUN(test_reprovision_exhausted_names_evict_then_reprovision);
 
     if (failures) {
         fprintf(stderr, "ue_usim_state_test: %d check(s) FAILED\n", failures);
