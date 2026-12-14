@@ -84,10 +84,13 @@ static int unhex(const char *s, uint8_t *out, size_t n)
     return 0;
 }
 
-/* create: the verbs the instance's uid runs before its daemon ever did
- * (provision, recover) create the default parent as the daemon would
- * (instance_state_dir); every other verb only resolves it. */
-static int load(struct inst *in, bool create)
+static bool is_root(void);
+
+/* create: provision and recover run by the instance's own uid (not root)
+ * create the default parent as the daemon would (instance_state_dir);
+ * otherwise the directory is only resolved. Root never creates a state
+ * directory (it would be root's, not the instance's): it must exist. */
+static int load(struct inst *in, bool create, bool need_dir)
 {
     char err[256] = "";
     uint8_t k[16], opc[16];
@@ -126,6 +129,13 @@ static int load(struct inst *in, bool create)
                                                          sizeof(in->state_dir))) < 0) {
         fprintf(stderr, "error: instance %s: no state directory: %s\n", in->name,
                 strerror(-rc));
+        return 1;
+    }
+    struct stat st;
+    if (need_dir && (lstat(in->state_dir, &st) != 0 || !S_ISDIR(st.st_mode))) {
+        fprintf(stderr, "error: perm: instance %s: the state directory %s must exist (not "
+                "a link): root does not create it; start the instance once, or give "
+                "--state-dir\n", in->name, in->state_dir);
         return 1;
     }
     return 0;
@@ -438,7 +448,7 @@ int main(int argc, char **argv)
     for (size_t k = 0; k < g_n; k++) {
         if (!g_inst[k].name)
             return usage();
-        if ((rc = load(&g_inst[k], user_verb)) != 0)
+        if ((rc = load(&g_inst[k], user_verb && !is_root(), is_root())) != 0)
             return rc;
     }
     return verb(argc - i, argv + i);

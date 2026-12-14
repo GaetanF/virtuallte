@@ -317,7 +317,7 @@ PYTHON3 ?= python3
 # tests/tools/test_fake_core_cmds.py drives the bench's fake core.
 check-tools: tools/bench/fake_core
 ifeq ($(HAVE_LIBCRYPTO),1)
-check-tools: tests/virtuallte-usim-test
+check-tools: tests/virtuallte-usim-test virtuallte-usim
 endif
 check-tools:
 	@rd=$${VLTE_TEST_RUNDIR:-$$($(RUN_TESTS) --init $(TEST_LOG_ROOT))} || exit 1; \

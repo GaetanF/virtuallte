@@ -81,24 +81,23 @@ class UsimHost(unittest.TestCase):
         return {"VLTE_USIM_TEST_META_UID": str(os.geteuid() + 1)}
 
     def tree(self):
-        """Every durable file: path -> (mode, size, content digest), and the
-        modes of the registry and lock directories. The lock files (lock-<h>,
-        usim-<h>.lock: empty, never removed, taken before the module can
-        refuse) and the empty state directories they live in are not state:
-        left out, as in tests/ue_usim_state_test.c."""
+        """Every durable name: path -> (mode, uid, size, content digest).
+        The lock files (lock-<h>, usim-<h>.lock: empty, never removed, taken
+        before the module can refuse) are not state: left out, as in
+        tests/ue_usim_state_test.c. Directories are kept (mode, uid)."""
         out = {}
-        for sub in ("registry", "locks"):
-            path = os.path.join(self.reg, sub)
-            if os.path.lexists(path):
-                out[path] = os.lstat(path).st_mode
         for base in (self.reg, self.state):
-            for top, _, files in os.walk(base):
-                for name in files:
+            for top, dirs, files in os.walk(base):
+                for name in dirs + files:
                     path = os.path.join(top, name)
                     if name.startswith("lock-") or (name.startswith("usim-") and
                                                     name.endswith(".lock")):
                         continue
                     st = os.lstat(path)
+                    if stat.S_ISDIR(st.st_mode):
+                        # A lock file added inside changes its size.
+                        out[path] = (st.st_mode, st.st_uid)
+                        continue
                     digest = None
                     if stat.S_ISREG(st.st_mode):
                         with open(path, "rb") as fh:
@@ -223,7 +222,8 @@ class UsimHost(unittest.TestCase):
         # The entry is lost: the hash stays known to registry.meta.
         for name in self.entries():
             os.unlink(os.path.join(self.reg, "registry", name))
-        rmtree(self.state_dir("ue1"))
+        for name in self.state_files("ue1"):
+            os.unlink(os.path.join(self.state_dir("ue1"), name))
         proc = self.refused_unchanged("usim", "provision", "--new-usim", IMSI1,
                                       "confirm", code=1)
         self.assertIn("reprovision --new-secrets", proc.stderr)
@@ -299,6 +299,43 @@ class UsimHost(unittest.TestCase):
         with srv:
             proc = self.refused_unchanged(*self.migrate_words(), code=1)
         self.assertIn("control socket", proc.stderr)
+
+    def test_usim_migrate_partial_refused_on_rerun(self):
+        """The second USIM is refused (its state directory is missing):
+        the first is migrated, migration is not done, and a re-run is
+        refused naming the state found (no silent resume)."""
+        self.setup_host()
+        rmtree(self.state_dir("ue2"))
+        self.migrate_file({IMSI1: "000000001000", IMSI2: "000000002000"})
+        proc = self.vlte(*self.migrate_words(), ok=False)
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("migration not done", proc.stderr)
+        self.assertEqual(len(self.entries()), 1)
+        os.makedirs(self.state_dir("ue2"), mode=0o700)
+        proc = self.refused_unchanged(*self.migrate_words(), code=1)
+        self.assertIn("registered", proc.stderr)
+        self.assertIn(IMSI1, proc.stderr)
+
+    def test_root_needs_the_state_dir_and_takes_state_dir(self):
+        """Root never creates an instance's state directory; --state-dir
+        names one that is not the default (a non-root daemon's)."""
+        self.provisioned()
+        real = self.state_dir("ue1")
+        moved = os.path.join(self.root, "ue1-state")
+        os.rename(real, moved)
+        proc = self.refused_unchanged("-i", "ue1", "usim", "recover", "confirm", code=1)
+        self.assertIn("must exist", proc.stderr)
+        self.assertFalse(os.path.exists(real))
+        # --state-dir reaches the directory where the instance's state is.
+        self.vlte("usim", "transfer", "ue1", "--state-dir", moved, "confirm", ok=True)
+        for name in self.state_files_in(moved):
+            os.unlink(os.path.join(moved, name))
+        self.vlte("-i", "ue1", "usim", "recover", "--state-dir", moved, "confirm", ok=True)
+        self.assertTrue(self.state_files_in(moved))
+        self.assertFalse(os.path.exists(real))
+
+    def state_files_in(self, path):
+        return [fname for fname in os.listdir(path) if not fname.endswith(".lock")]
 
     def test_usim_migrate_sqn_file_seeds_every_slot(self):
         """The value as given, for each USIM (every slot: the module's
@@ -412,6 +449,27 @@ class UsimHost(unittest.TestCase):
         # ue2 has no valid entry: status unknown, new-usim refused.
         self.refused_unchanged("usim", "provision", "--new-usim", IMSI2, "confirm",
                                code=1)
+
+
+class ProductionAdmin(unittest.TestCase):
+    def test_production_admin_has_no_test_seam(self):
+        """virtuallte-usim (the installed one) never reads the test
+        build's path injection."""
+        prod = os.path.join(TOP, "virtuallte-usim")
+        if not os.path.isfile(prod):
+            self.skipTest("virtuallte-usim not built (needs libcrypto >= 3.0)")
+        with open(prod, "rb") as fh:
+            data = fh.read()
+        for seam in (b"VLTE_USIM_TEST_ROOT", b"VLTE_USIM_TEST_META_UID"):
+            self.assertNotIn(seam, data)
+        with open(ADMIN, "rb") as fh:
+            self.assertIn(b"VLTE_USIM_TEST_ROOT", fh.read())
+
+    def test_admin_path_never_searches_path(self):
+        with mock.patch.dict(os.environ, {"PATH": "/nonexistent"}):
+            os.environ.pop("VLTE_USIM_ADMIN", None)
+            path = usim.admin_path()
+        self.assertIn(path, (usim.SYSTEM_ADMIN, os.path.join(TOP, "virtuallte-usim")))
 
 
 class UsimMigrateLogic(unittest.TestCase):

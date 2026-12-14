@@ -49,7 +49,9 @@ USAGE = """usage: vlte usim status
        vlte usim migrate --sqn-file FILE [--exclude IMSI]... \\
                  [--semantics-verified-by NOTE] confirm        (root)
 options: -i NAME (the instance), --config FILE (its configuration, default
-/etc/virtuallte/NAME.conf), --json"""
+/etc/virtuallte/NAME.conf), --state-dir DIR (its state directory, when root
+acts on an instance whose directory is not the default one: a non-root
+daemon's $XDG_STATE_HOME/virtuallte/NAME), --json"""
 
 
 class UsimError(Exception):
@@ -72,7 +74,7 @@ def admin_path():
     tree = os.path.join(here, "..", "..", "..", ADMIN_NAME)
     if os.path.isfile(tree) and os.access(tree, os.X_OK):
         return os.path.normpath(tree)
-    return shutil.which(ADMIN_NAME) or SYSTEM_ADMIN
+    return SYSTEM_ADMIN             # never a PATH lookup: root runs it
 
 
 def read_sim(path):
@@ -114,11 +116,14 @@ def configured():
     return out
 
 
-def run_admin(words, insts=()):
-    """virtuallte-usim [--config C --instance N]... WORDS: its exit code."""
+def run_admin(words, insts=(), state_dir=None):
+    """virtuallte-usim [--config C --instance N [--state-dir D]]... WORDS:
+    its exit code. state_dir: the one instance's (--state-dir)."""
     argv = [admin_path()]
     for name, path in insts:
         argv += ["--config", path, "--instance", name]
+        if state_dir:
+            argv += ["--state-dir", state_dir]
     argv += list(words)
     try:
         return subprocess.call(argv)
@@ -212,7 +217,7 @@ def v_provision(args, words):
         _print(args, res, "provisioned (new-declared): usim_state %s"
                % res.get("usim_state"))
         return 0
-    return run_admin(["provision", how, imsi, "confirm"], [(name, conf)])
+    return run_admin(["provision", how, imsi, "confirm"], [(name, conf)], args.state_dir)
 
 
 def v_recover(args, words):
@@ -229,7 +234,7 @@ def v_recover(args, words):
         res = _ctl(name, ["usim", "recover", "confirm"], args.timeout)
         _print(args, res, "recovered: usim_state %s" % res.get("usim_state"))
         return 0
-    return run_admin(["recover", "confirm"], [(name, conf)])
+    return run_admin(["recover", "confirm"], [(name, conf)], args.state_dir)
 
 
 def v_reprovision(args, words):
@@ -237,7 +242,7 @@ def v_reprovision(args, words):
     if words[1] != "--new-secrets":
         raise UsimError(2, "usage: vlte usim reprovision --new-secrets confirm")
     name, conf = _instance_conf(args)
-    return run_admin(["reprovision", "--new-secrets", "confirm"], [(name, conf)])
+    return run_admin(["reprovision", "--new-secrets", "confirm"], [(name, conf)], args.state_dir)
 
 
 def v_transfer(args, words):
@@ -246,7 +251,7 @@ def v_transfer(args, words):
         raise UsimError(2, "transfer: the instance is %s, not -i %s" % (words[1], args.instance))
     args.instance = words[1]
     name, conf = _instance_conf(args)
-    return run_admin(["transfer", "confirm"], [(name, conf)])
+    return run_admin(["transfer", "confirm"], [(name, conf)], args.state_dir)
 
 
 def v_evict(args, words):
@@ -254,7 +259,7 @@ def v_evict(args, words):
     if not IMSI_RE.match(words[1]):
         raise UsimError(2, "evict: one IMSI")
     name, conf = _instance_conf(args, words[1])
-    return run_admin(["evict", words[1], "confirm"], [(name, conf)])
+    return run_admin(["evict", words[1], "confirm"], [(name, conf)], args.state_dir)
 
 
 def v_setup_host(args, words):
@@ -458,11 +463,13 @@ VERBS = {
 
 
 class Args:
-    def __init__(self, instance=None, json=False, timeout=10.0, config=None):
+    def __init__(self, instance=None, json=False, timeout=10.0, config=None,
+                 state_dir=None):
         self.instance = instance
         self.json = json
         self.timeout = timeout
         self.config = config
+        self.state_dir = state_dir
 
 
 def split_options(words, args):
@@ -472,11 +479,13 @@ def split_options(words, args):
     idx = 0
     while idx < len(words):
         word = words[idx]
-        if word in ("-i", "--instance", "--config", "--timeout"):
+        if word in ("-i", "--instance", "--config", "--timeout", "--state-dir"):
             if idx + 1 >= len(words):
                 raise UsimError(2, "%s needs a value" % word)
             if word == "--config":
                 args.config = words[idx + 1]
+            elif word == "--state-dir":
+                args.state_dir = words[idx + 1]
             elif word == "--timeout":
                 args.timeout = float(words[idx + 1])
             else:

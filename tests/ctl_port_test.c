@@ -242,6 +242,18 @@ static void test_exec(struct ctl_client *c, const char *id, const char *line,
         atomic_store(&g_exec_gone_seen, ctl_client_gone(c) ? 1 : 0);
         atomic_store(&g_exec_reply_rc, ctl_client_reply(c, "{\"late\":1}"));
         return;
+    } else if (!strcmp(line, "peer")) {
+        /* The peer's credentials as accept read them (S3-5e). */
+        uid_t uid;
+        gid_t gid;
+        char buf[128];
+
+        if (ctl_client_peer(c, &uid, &gid) == 0)
+            snprintf(buf, sizeof(buf), "peer %u %u", (unsigned)uid, (unsigned)gid);
+        else
+            snprintf(buf, sizeof(buf), "peer unknown");
+        echo_reply(c, id, buf);
+        return;
     } else if (!strcmp(line, "gonecheck")) {
         atomic_store(&g_exec_gone_seen, ctl_client_gone(c) ? 1 : 0);
     } else if (!strcmp(line, "flood")) {
@@ -496,6 +508,21 @@ static void test_echo_id_and_order(void)
     conn_send(k, "solo\nc1 crlf\r\n");
     expect_echo(k, "solo", "");
     expect_echo(k, "c1", "crlf");
+    conn_close(k);
+    port_down();
+}
+
+/* S3-5e: the usim verbs check the peer: ctl_port reads its uid and gid
+ * at accept (SO_PEERCRED, getpeereid). Here the peer is this process. */
+static void test_peer_credentials(void)
+{
+    char want[64];
+
+    port_up();
+    struct conn *k = conn_open();
+    conn_send(k, "p1 peer\n");
+    snprintf(want, sizeof(want), "peer %u %u", (unsigned)geteuid(), (unsigned)getegid());
+    expect_echo(k, "p1", want);
     conn_close(k);
     port_down();
 }
@@ -1252,6 +1279,7 @@ int main(void)
 
     RUN(test_hello_first);
     RUN(test_echo_id_and_order);
+    RUN(test_peer_credentials);
     RUN(test_bad_id);
     RUN(test_too_long);
     RUN(test_client_queue_overloaded);
