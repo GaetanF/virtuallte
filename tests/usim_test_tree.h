@@ -25,6 +25,7 @@
 #include "../src/ue_engine/ue_usim_state.h"
 
 #include <dirent.h>
+#include <errno.h>
 #include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -138,13 +139,17 @@ static inline enum usim_st_err usim_tt_setup_host(struct usim_tt *t)
     return usim_registry_setup_host(&t->p);
 }
 
-/* new-declared; USIM_ST_REGISTERED when it already is. */
+/* new-declared; USIM_ST_REGISTERED when it already is. The instance's
+ * state directory is made first, as its daemon makes it: root never
+ * creates it (review M-5), and these tests also run as root. */
 static inline enum usim_st_err usim_tt_provision(struct usim_tt *t,
                                                  const struct ue_instance_config *cfg)
 {
     struct usim_prov how = { .how = USIM_PROV_NEW_DECLARED };
     uint8_t id[16];
 
+    if (mkdir(t->sd, 0700) != 0 && errno != EEXIST)
+        return USIM_ST_IO;
     if (usim_tt_identity(cfg, id) != 0)
         return USIM_ST_BASE;
     return usim_state_provision(&t->p, cfg->sim.imsi, id, &how);

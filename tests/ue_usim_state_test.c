@@ -5160,10 +5160,10 @@ static void dx_dir(struct dx_ctx *x, const char *name)
 {
     static char dirs[DS__N][PATH_MAX];
     static int k;
-    char *d = dirs[k++ % DS__N];
-    snprintf(d, PATH_MAX, "%s/%s", x->t.root, name);
-    mkdir(d, 0700);
-    x->p.state_dir = d;
+    char (*d)[PATH_MAX] = &dirs[k++ % DS__N];
+    PATHF(*d, "%s/%s", x->t.root, name);
+    mkdir(*d, 0700);
+    x->p.state_dir = *d;
 }
 
 /* Builds the state. */
