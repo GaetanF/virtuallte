@@ -1542,6 +1542,15 @@ enum usim_st_err usim_registry_transfer(const struct usim_paths *p, const char *
     r = chown_check(sfd, sn, owner, new_owner, &ffd);
     if (r == USIM_ST_OK)
         r = chown_check(sfd, iln, owner, new_owner, &ifd);
+    /* The state it adopts may be older than what this USIM accepted since
+     * (it left that directory and came back, or another instance of it ran
+     * elsewhere): seeded from the lease as recover seeds it (adversarial
+     * review A-I1). Checked here, written after the chown. */
+    uint64_t lease = e.lease;
+    bool adopted = false;
+    if (r == USIM_ST_OK)
+        r = usim_state_transfer_seed(&h, name, sfd, lfd, ffd, imsi, id, e.lease, new_owner,
+                                     false, &lease, &adopted);
     if (r != USIM_ST_OK)
         goto out;
     if (fchown(sfd, new_owner, (gid_t)-1) != 0 ||
@@ -1550,15 +1559,30 @@ enum usim_st_err usim_registry_transfer(const struct usim_paths *p, const char *
         r = USIM_ST_PERM;
         goto out;
     }
+    /* The state first, then the entry: stopped in between, the entry still
+     * names the old directory (moved), and the state here is above the
+     * lease. lock-<h> alone serialises it: every open and provisioning
+     * holds it, so no instance runs (the instance lock is not needed). */
+    if (adopted)
+        r = usim_state_transfer_seed(&h, name, sfd, lfd, ffd, imsi, id, e.lease, new_owner,
+                                     true, &lease, &adopted);
+    if (r != USIM_ST_OK)
+        goto out;
     memset(e.state_dir, 0, sizeof(e.state_dir));
     memcpy(e.state_dir, real, strlen(real));
     e.dir_dev = (uint64_t)dst.st_dev;
     e.dir_ino = (uint64_t)dst.st_ino;
+    e.lease = lease;
     e.generation++;
     r = entry_write(&h, name, &e, false, new_owner, &red);
     if (r == USIM_ST_OK && lock_to_root(&h, lfd, new_owner) != 0)
         r = USIM_ST_PERM;
-    if (r == USIM_ST_OK)
+    if (r == USIM_ST_OK && adopted)
+        LOG_WRN(ENGINE, "usim_state: imsi %s transferred to uid %u; its USIM state there is "
+                "seeded from the lease (the network resyncs by AUTS); its learned AKAv2 "
+                "preferences are unknown: every realm is treated as AKAv2 until vlte usim "
+                "aka-reset", imsi, (unsigned)new_owner);
+    else if (r == USIM_ST_OK)
         LOG_INF(ENGINE, "usim_state: imsi %s transferred to uid %u", imsi, (unsigned)new_owner);
 out:
     vlte_crypto_cleanse(&e, sizeof(e));

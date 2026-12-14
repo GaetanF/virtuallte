@@ -5440,7 +5440,7 @@ static void test_diagnoses_name_no_refused_verb(void)
         { DS_STATE_NO_ENTRY, USIM_ST_REGISTRY, 1, { DX_REPROV }, "0" },
         { DS_ENTRY_UNREADABLE, USIM_ST_REGISTRY, 2, { DX_EVICT, DX_REPROV }, "0>1" },
         { DS_IDENTITY, USIM_ST_IDENTITY, 1, { DX_REPROV }, "0" },
-        { DS_MOVED, USIM_ST_MOVED, 2, { DX_TRANSFER, DX_RECOVER }, "0|1" },
+        { DS_MOVED, USIM_ST_MOVED, 2, { DX_RECOVER, DX_TRANSFER }, "0|1" },
     };
     for (size_t i = 0; i < sizeof(rows) / sizeof(rows[0]); i++) {
         struct dx_ctx x;
@@ -5561,6 +5561,217 @@ static void test_root_verbs_chown_to_instance_uid(void)
     char *before = snap_tree(&t);
     CHECK_EQ(prov(&b.p, IMSI2, ID2, USIM_PROV_RECOVER, NULL, NULL), USIM_ST_FOREIGN_OWNER);
     free(before);
+    tree_free(&t);
+}
+
+/* --------------------------- fix round 3 (S3-5e adversarial review, A-*) */
+
+/* One AKA at seq on the USIM state at p: its accept result, or the open's
+ * refusal. */
+static enum usim_st_err use_at(const struct usim_paths *p, const char *imsi, const uint8_t *id,
+                               uint32_t r, uint64_t seq, unsigned ind)
+{
+    struct usim_state *st = NULL;
+    enum usim_st_err ro = usim_state_open(&st, p, imsi, id);
+    if (ro != USIM_ST_OK)
+        return ro;
+    enum usim_st_err ra = auth(st, r, seq, ind);
+    usim_state_close(st);
+    return ra;
+}
+
+static enum usim_st_err open_err(const struct usim_paths *p, const char *imsi, const uint8_t *id)
+{
+    struct usim_state *st = NULL;
+    enum usim_st_err r = usim_state_open(&st, p, imsi, id);
+    if (st)
+        usim_state_close(st);
+    return r;
+}
+
+/* The state at p as recover leaves it: SEQ old (any RAND) and every slot
+ * below floor refused, floor + 1 fresh, AKAv2 unknown; then SEQ old is
+ * refused by accept as well. */
+static void check_seeded(const struct usim_paths *p, const char *imsi, const uint8_t *id,
+                         uint64_t old, uint32_t old_rand, uint64_t floor)
+{
+    struct usim_state *st = open_ok(p, imsi, id);
+    if (!st)
+        return;
+    CHECK_EQ(chk(st, old_rand, old, 0), USIM_CHAL_SYNC_FAILURE);
+    CHECK_EQ(chk(st, 0x7777, old, 0), USIM_CHAL_SYNC_FAILURE);
+    for (unsigned ind = 0; ind < USIM_SQN_ARRAY; ind++)
+        CHECK_EQ(chk(st, 0x8000 + ind, floor, ind), USIM_CHAL_SYNC_FAILURE);
+    CHECK_EQ(chk(st, 0x9000, floor + 1, 3), USIM_CHAL_FRESH);
+    struct usim_state_info info;
+    usim_state_get_info(st, &info);
+    CHECK(info.akav2_unknown);
+    CHECK(usim_state_akav2_learned(st, "imsi@ims.example", "ims.example"));
+    CHECK_EQ(acc(st, 0x7777, old, 0), USIM_ST_BASE);
+    usim_state_close(st);
+}
+
+/* Adversarial review A-I1 (its T1, inverted): the instance moves to sd2
+ * (transfer, then recover there: lost), authenticates at SEQ 70000, moves
+ * back to sd1, which still holds the state it left. The transfer back
+ * seeds that state as recover does (every slot max(slot, B), lease
+ * B + 2^16, AKAv2 unknown): SEQ 70000 is never fresh again. */
+static void test_transfer_back_never_replays(void)
+{
+    struct tree t;
+    tree_new(&t);
+    tree_host(&t);
+    if (geteuid() != 0)
+        CHECK_EQ(mkdir(t.sd2, 0700), 0);
+    CHECK_EQ(prov_new(&t.p, IMSI1, ID1), USIM_ST_OK);
+    CHECK_EQ(use_at(&t.p, IMSI1, ID1, 1, 1000, 0), USIM_ST_OK);
+    CHECK_EQ(usim_registry_transfer(&t.p2, IMSI1, ID1, geteuid()), USIM_ST_OK);
+    CHECK_EQ(open_err(&t.p2, IMSI1, ID1), USIM_ST_LOST);    /* nothing to adopt */
+    CHECK_EQ(prov(&t.p2, IMSI1, ID1, USIM_PROV_RECOVER, NULL, NULL), USIM_ST_OK);
+    CHECK_EQ(use_at(&t.p2, IMSI1, ID1, 3, 70000, 0), USIM_ST_OK);
+    uint64_t b = lease_of(&t, IMSI1);
+    CHECK(b > 70000);
+    CHECK_EQ(open_err(&t.p, IMSI1, ID1), USIM_ST_MOVED);
+    capture_start(&t);
+    CHECK_EQ(usim_registry_transfer(&t.p, IMSI1, ID1, geteuid()), USIM_ST_OK);
+    const char *out = capture_end();
+    CHECK(strstr(out, "AKAv2") != NULL && strstr(out, "aka-reset") != NULL);
+    CHECK_EQ(lease_of(&t, IMSI1), b + USIM_LEASE_STEP);
+    check_seeded(&t.p, IMSI1, ID1, 70000, 3, b);
+    CHECK_EQ(use_at(&t.p, IMSI1, ID1, 4, b + 1, 0), USIM_ST_OK);
+    tree_free(&t);
+}
+
+/* A-I1 (its T1b, inverted): two instances configured with the same USIM
+ * (sd1, sd2) started in turn, each moved refusal resolved by the verbs its
+ * hint names, recover first. */
+static void test_two_instances_same_usim_never_replay(void)
+{
+    struct tree t;
+    tree_new(&t);
+    tree_host(&t);
+    if (geteuid() != 0)
+        CHECK_EQ(mkdir(t.sd2, 0700), 0);
+    CHECK_EQ(prov_new(&t.p, IMSI1, ID1), USIM_ST_OK);
+    CHECK_EQ(use_at(&t.p, IMSI1, ID1, 1, 500, 0), USIM_ST_OK);
+    capture_start(&t);
+    CHECK_EQ(open_err(&t.p2, IMSI1, ID1), USIM_ST_MOVED);
+    const char *out = capture_end();
+    const char *rec = strstr(out, "vlte usim recover"), *xfer = strstr(out, "vlte usim transfer");
+    CHECK(rec != NULL && xfer != NULL && rec < xfer);
+    CHECK_EQ(prov(&t.p2, IMSI1, ID1, USIM_PROV_RECOVER, NULL, NULL), USIM_ST_OK);
+    CHECK_EQ(use_at(&t.p2, IMSI1, ID1, 5, 66000, 0), USIM_ST_OK);
+    uint64_t b = lease_of(&t, IMSI1);
+    /* Instance 1 again: moved; transfer (root) this time. */
+    CHECK_EQ(open_err(&t.p, IMSI1, ID1), USIM_ST_MOVED);
+    CHECK_EQ(usim_registry_transfer(&t.p, IMSI1, ID1, geteuid()), USIM_ST_OK);
+    check_seeded(&t.p, IMSI1, ID1, 66000, 5, b);
+    /* Instance 2 again, by transfer as well: its own state, still above. */
+    uint64_t b2 = lease_of(&t, IMSI1);
+    CHECK_EQ(open_err(&t.p2, IMSI1, ID1), USIM_ST_MOVED);
+    CHECK_EQ(usim_registry_transfer(&t.p2, IMSI1, ID1, geteuid()), USIM_ST_OK);
+    check_seeded(&t.p2, IMSI1, ID1, 66000, 5, b2);
+    tree_free(&t);
+}
+
+/* A-I1: a step of the transfer back fails (each durable step in turn):
+ * SEQ 70000 is never fresh, whatever is left; a retry completes. */
+static void test_transfer_back_failure_at_each_step_never_replays(void)
+{
+    static const int ops[] = { UT_STATE_TMP, UT_STATE_SYNC, UT_STATE_RENAME,
+                               UT_STATE_DIR_SYNC, UT_ENTRY_TMP, UT_ENTRY_SYNC,
+                               UT_ENTRY_RENAME, UT_REG_DIR_SYNC };
+    for (size_t i = 0; i < sizeof(ops) / sizeof(ops[0]); i++) {
+        struct tree t;
+        tree_new(&t);
+        tree_host(&t);
+        if (geteuid() != 0)
+            CHECK_EQ(mkdir(t.sd2, 0700), 0);
+        CHECK_EQ(prov_new(&t.p, IMSI1, ID1), USIM_ST_OK);
+        CHECK_EQ(use_at(&t.p, IMSI1, ID1, 1, 1000, 0), USIM_ST_OK);
+        CHECK_EQ(prov(&t.p2, IMSI1, ID1, USIM_PROV_RECOVER, NULL, NULL), USIM_ST_OK);
+        CHECK_EQ(use_at(&t.p2, IMSI1, ID1, 3, 70000, 0), USIM_ST_OK);
+        usim_test_reset();
+        usim_test_fail(ops[i], 1, false);
+        enum usim_st_err r = usim_registry_transfer(&t.p, IMSI1, ID1, geteuid());
+        usim_test_reset();
+        if (r == USIM_ST_OK)
+            fprintf(stderr, "op %d: the transfer did not fail\n", ops[i]);
+        CHECK(r != USIM_ST_OK);
+        struct usim_state *st = NULL;
+        enum usim_st_err ro = usim_state_open(&st, &t.p, IMSI1, ID1);
+        if (ro == USIM_ST_OK) {
+            CHECK_EQ(chk(st, 0x7777, 70000, 0), USIM_CHAL_SYNC_FAILURE);
+            usim_state_close(st);
+        } else {
+            CHECK_EQ(ro, USIM_ST_MOVED);
+        }
+        CHECK_EQ(usim_registry_transfer(&t.p, IMSI1, ID1, geteuid()), USIM_ST_OK);
+        st = open_ok(&t.p, IMSI1, ID1);
+        if (st) {
+            CHECK_EQ(chk(st, 0x7777, 70000, 0), USIM_CHAL_SYNC_FAILURE);
+            usim_state_close(st);
+        }
+        tree_free(&t);
+    }
+}
+
+/* A-I1: what transfer leaves as it is: an unreadable state, or another
+ * USIM's, is not adopted (the instance's open refuses it, recover
+ * follows); a bound with no SEQ left above it is refused before any change,
+ * and the lease never passes 2^43. */
+static void test_transfer_adopts_only_this_usims_state_and_respects_2_43(void)
+{
+    struct tree t;
+    tree_new(&t);
+    tree_host(&t);
+    if (geteuid() != 0)
+        CHECK_EQ(mkdir(t.sd2, 0700), 0);
+    CHECK_EQ(prov_new(&t.p, IMSI1, ID1), USIM_ST_OK);
+    char s1[PATH_MAX], s2[PATH_MAX];
+    state_path(s1, t.sd, IMSI1);
+    state_path(s2, t.sd2, IMSI1);
+    uint8_t buf[8192];
+    ssize_t n = read_file(s1, buf, sizeof(buf));
+    CHECK(n > 0);
+    buf[n / 2] ^= 0xff;                                   /* corrupt */
+    CHECK_EQ(write_file(s2, buf, (size_t)n, 0600), 0);
+    uint64_t b = lease_of(&t, IMSI1);
+    CHECK_EQ(usim_registry_transfer(&t.p2, IMSI1, ID1, geteuid()), USIM_ST_OK);
+    CHECK(same_file(s2, buf, n));
+    CHECK_EQ(lease_of(&t, IMSI1), b);
+    CHECK_EQ(open_err(&t.p2, IMSI1, ID1), USIM_ST_CORRUPT);
+    CHECK_EQ(prov(&t.p2, IMSI1, ID1, USIM_PROV_RECOVER, NULL, NULL), USIM_ST_OK);
+    /* Another USIM's state (IMSI2's file renamed): left, refused at open. */
+    CHECK_EQ(prov_new(&t.p, IMSI2, ID2), USIM_ST_OK);
+    char o2[PATH_MAX];
+    state_path(o2, t.sd, IMSI2);
+    n = read_file(o2, buf, sizeof(buf));
+    CHECK(n > 0);
+    CHECK_EQ(write_file(s1, buf, (size_t)n, 0600), 0);
+    b = lease_of(&t, IMSI1);
+    CHECK_EQ(usim_registry_transfer(&t.p, IMSI1, ID1, geteuid()), USIM_ST_OK);
+    CHECK(same_file(s1, buf, n));
+    CHECK_EQ(lease_of(&t, IMSI1), b);
+    CHECK_EQ(open_err(&t.p, IMSI1, ID1), USIM_ST_IDENTITY);
+    CHECK_EQ(prov(&t.p, IMSI1, ID1, USIM_PROV_RECOVER, NULL, NULL), USIM_ST_OK);
+    /* No SEQ left above the bound: refused, nothing changed. */
+    set_lease(&t, IMSI1, USIM_SEQ_LIMIT - 1);
+    char *before = snap_tree(&t);
+    capture_start(&t);
+    CHECK_EQ(usim_registry_transfer(&t.p2, IMSI1, ID1, geteuid()), USIM_ST_EXHAUSTED);
+    CHECK(strstr(capture_end(), "evict") != NULL);
+    CHECK_TREE_SAME(&t, before);
+    /* Close to it: seeded, and the lease saturates at 2^43. */
+    set_lease(&t, IMSI1, USIM_SEQ_LIMIT - 10);
+    CHECK_EQ(usim_registry_transfer(&t.p, IMSI1, ID1, geteuid()), USIM_ST_OK);
+    CHECK_EQ(lease_of(&t, IMSI1), USIM_SEQ_LIMIT);
+    struct usim_state *st = open_ok(&t.p, IMSI1, ID1);
+    if (st) {
+        CHECK_EQ(chk(st, 1, USIM_SEQ_LIMIT - 10, 0), USIM_CHAL_SYNC_FAILURE);
+        CHECK_EQ(chk(st, 1, USIM_SEQ_LIMIT - 9, 0), USIM_CHAL_FRESH);
+        usim_state_close(st);
+    }
     tree_free(&t);
 }
 
@@ -5731,6 +5942,10 @@ int main(void)
     RUN(test_diagnoses_name_no_refused_verb);
     RUN(test_missing_shared_dir_names_tmpfiles);
     RUN(test_root_verbs_chown_to_instance_uid);
+    RUN(test_transfer_back_never_replays);
+    RUN(test_two_instances_same_usim_never_replay);
+    RUN(test_transfer_back_failure_at_each_step_never_replays);
+    RUN(test_transfer_adopts_only_this_usims_state_and_respects_2_43);
 
     if (failures) {
         fprintf(stderr, "ue_usim_state_test: %d check(s) FAILED\n", failures);

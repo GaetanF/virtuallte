@@ -175,7 +175,12 @@ enum usim_st_err usim_registry_rebuild(const struct usim_paths *p,
  * (p->state_dir is the new one). Refuses (USIM_ST_IDENTITY) unless the
  * entry's identity is id, so a squatted entry is never adopted. Then hands the
  * entry, the state directory and its USIM files to new_owner, records the new
- * directory, and gives lock-<h> to root if another uid owns it. */
+ * directory, and gives lock-<h> to root if another uid owns it. A state of
+ * this USIM found there may be older than what it accepted since: it is
+ * seeded as recover seeds one (every slot max(slot, B), lease the highest +
+ * 2^16, AKAv2 unknown), written before the entry; EXHAUSTED, nothing
+ * changed, when no SEQ is left above B (adversarial review A-I1). Any other
+ * file there is left for the instance's open to refuse. */
 enum usim_st_err usim_registry_transfer(const struct usim_paths *p, const char *imsi,
                                         const uint8_t id[16], uid_t new_owner);
 
@@ -191,6 +196,20 @@ enum usim_st_err usim_registry_evict(const struct usim_paths *p, const char *ims
                                      const uint8_t id[16]);
 
 /* --- Internal to ue_usim_state.c --- */
+
+struct usim_host;
+/* usim_registry_transfer's state (adversarial review A-I1), in
+ * ue_usim_state.c: fd is this USIM's state file in the new directory
+ * (checked by the caller) or -1. A readable state of imsi and id is seeded
+ * as recover seeds one: every slot max(slot, lease), *new_lease the highest
+ * slot + 2^16 (at most 2^43), AKAv2 unknown; EXHAUSTED (nothing written)
+ * when no SEQ is left above the bound. Anything else is left as it is
+ * (*adopted false, *new_lease = lease). write false: the check only;
+ * true: the state is written (owner's, under lock_fd). */
+enum usim_st_err usim_state_transfer_seed(struct usim_host *h, const char name[33], int sd_fd,
+                                          int lock_fd, int fd, const char *imsi,
+                                          const uint8_t id[16], uint64_t lease, uid_t owner,
+                                          bool write, uint64_t *new_lease, bool *adopted);
 
 /* Every refusal line of the module (both files): an ERROR naming what
  * resolves the refusal; on a thread inside usim_state_open_quiet(), a DEBUG

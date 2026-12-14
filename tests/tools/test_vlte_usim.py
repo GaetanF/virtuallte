@@ -1076,6 +1076,88 @@ class UsimHost(unittest.TestCase):
         self.assertEqual(len(self.entries()), 1)
 
 
+    # ---- the adversarial review of S3-5e, inverted (fix round 3) -----------
+
+    def aka_in(self, name, seq, state_dir):
+        """aka() with the instance's state directory given (--state-dir)."""
+        proc = self.admin("--config", os.path.join(self.conf, name + ".conf"),
+                          "--instance", name, "--state-dir", state_dir, "test-aka", str(seq))
+        return proc.returncode, (proc.stdout + proc.stderr).strip()
+
+    def moved_dir(self):
+        moved = os.path.join(self.root, "ue1-moved")
+        os.makedirs(moved, mode=0o700)
+        return moved
+
+    def assert_replay_refused(self, code_out):
+        code, out = code_out
+        self.assertEqual(code, 1, out)
+        self.assertIn("sync_failure", out)
+
+    def assert_recover_named_first(self, out):
+        self.assertIn("moved", out)
+        self.assertLess(out.index("vlte usim recover"), out.index("vlte usim transfer"), out)
+
+    def test_transfer_back_never_replays_cli(self):
+        """A-I1 (T1): ue1 moves to another state directory (transfer, then
+        recover there: lost), authenticates at SEQ 70000, and moves back
+        with transfer: the state it left there is seeded from the lease,
+        SEQ 70000 is never fresh again, and the WARN says AKAv2 is unknown."""
+        self.provisioned()
+        self.assertEqual(self.aka("ue1", 1000), (0, "fresh: accepted"))
+        moved = self.moved_dir()
+        self.vlte("usim", "transfer", "ue1", "--state-dir", moved, "confirm", ok=True)
+        code, out = self.aka_in("ue1", 2000, moved)
+        self.assertEqual(code, 1, out)
+        self.assertIn("lost", out)
+        self.vlte("-i", "ue1", "usim", "recover", "--state-dir", moved, "confirm", ok=True)
+        self.assertEqual(self.aka_in("ue1", 70000, moved), (0, "fresh: accepted"))
+        code, out = self.aka("ue1", 70000)
+        self.assertEqual(code, 1, out)
+        self.assert_recover_named_first(out)
+        proc = self.vlte("usim", "transfer", "ue1", "confirm", ok=True)
+        self.assertIn("AKAv2", proc.stderr)
+        self.assertIn("aka-reset", proc.stderr)
+        self.assert_replay_refused(self.aka("ue1", 70000))
+        self.assertEqual(self.aka("ue1", 300000), (0, "fresh: accepted"))
+
+    def test_recover_then_transfer_back_never_replays_cli(self):
+        """A-I1 (T1b): the move out by recover (the moved hint's first
+        verb), the way back by transfer: SEQ 70000 stays refused."""
+        self.provisioned()
+        self.assertEqual(self.aka("ue1", 1000), (0, "fresh: accepted"))
+        moved = self.moved_dir()
+        code, out = self.aka_in("ue1", 2000, moved)
+        self.assertEqual(code, 1, out)
+        self.assert_recover_named_first(out)
+        self.vlte("-i", "ue1", "usim", "recover", "--state-dir", moved, "confirm", ok=True)
+        self.assertEqual(self.aka_in("ue1", 70000, moved), (0, "fresh: accepted"))
+        self.vlte("usim", "transfer", "ue1", "confirm", ok=True)
+        self.assert_replay_refused(self.aka("ue1", 70000))
+
+    def test_two_instances_same_usim_never_replay_cli(self):
+        """A-I1, two instances configured with the same USIM (ue1, ue1b,
+        each its own state directory), started in turn: each moved refusal
+        resolved by a verb its hint names; no SEQ accepted by one is fresh
+        for the other."""
+        self.provisioned()
+        self.write_conf("ue1b", IMSI1, K1)
+        os.makedirs(self.state_dir("ue1b"), mode=0o700)
+        self.assertEqual(self.aka("ue1", 500), (0, "fresh: accepted"))
+        code, out = self.aka("ue1b", 600)
+        self.assertEqual(code, 1, out)
+        self.assert_recover_named_first(out)
+        self.vlte("-i", "ue1b", "usim", "recover", "confirm", ok=True)
+        self.assertEqual(self.aka("ue1b", 66000), (0, "fresh: accepted"))
+        code, out = self.aka("ue1", 66000)
+        self.assertEqual(code, 1, out)
+        self.assert_recover_named_first(out)
+        self.vlte("usim", "transfer", "ue1", "confirm", ok=True)
+        self.assert_replay_refused(self.aka("ue1", 66000))
+        self.vlte("usim", "transfer", "ue1b", "confirm", ok=True)
+        self.assert_replay_refused(self.aka("ue1b", 66000))
+
+
 class ProductionAdmin(unittest.TestCase):
     def test_production_admin_has_no_test_seam(self):
         """virtuallte-usim (the installed one) never reads the test

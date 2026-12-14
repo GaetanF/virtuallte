@@ -407,6 +407,74 @@ static enum usim_st_err lease_write(struct usim_host *h, const char name[33], in
     return r;
 }
 
+static void warn_reduced_once(bool reduced);
+
+/* Declared in ue_usim_registry.h (its transfer). fd: usim-<h>.state in the
+ * new directory, opened and checked by the caller, or -1. */
+enum usim_st_err usim_state_transfer_seed(struct usim_host *h, const char name[33], int sd_fd,
+                                          int lock_fd, int fd, const char *imsi,
+                                          const uint8_t id[16], uint64_t lease, uid_t owner,
+                                          bool write, uint64_t *new_lease, bool *adopted)
+{
+    *new_lease = lease;
+    *adopted = false;
+    struct stat st;
+    if (fd < 0 || fstat(fd, &st) != 0 || st.st_size != (off_t)STATE_SIZE)
+        return USIM_ST_OK;              /* nothing this USIM can adopt */
+    uint8_t *b = malloc(STATE_SIZE);
+    struct sfile s;
+    if (!b)
+        return USIM_ST_IO;
+    size_t n = 0;
+    while (n < STATE_SIZE) {
+        ssize_t r = pread(fd, b + n, STATE_SIZE - n, (off_t)n);
+        if (r < 0 && errno == EINTR)
+            continue;
+        if (r <= 0)
+            break;
+        n += (size_t)r;
+    }
+    enum usim_st_err r = n == STATE_SIZE ? state_decode(b, n, &s) : USIM_ST_CORRUPT;
+    vlte_crypto_cleanse(b, STATE_SIZE);
+    free(b);
+    if (r != USIM_ST_OK || strcmp(s.imsi, imsi) || !vlte_crypto_equal(s.id, id, 16)) {
+        /* Unreadable, or another USIM's: left as it is; the instance's open
+         * refuses it and recover seeds from the lease. */
+        r = USIM_ST_OK;
+        goto out;
+    }
+    /* As recover (adversarial review A-I1): the lease bounds every SEQ this
+     * USIM accepted, wherever; this state may be older than that. */
+    uint64_t m = 0;
+    for (unsigned i = 0; i < USIM_SQN_ARRAY; i++) {
+        if (s.sqn.seq_ms[i] < lease)
+            s.sqn.seq_ms[i] = lease;
+        if (s.sqn.seq_ms[i] > m)
+            m = s.sqn.seq_ms[i];
+    }
+    if (m >= USIM_SEQ_LIMIT - 1) {
+        usim_refusal("usim_state: exhausted: imsi %s: no sequence number is left above its "
+                "bound: transfer refused, nothing changed: renew its secrets: set them in "
+                "the configuration, then vlte usim evict %s confirm and vlte usim reprovision "
+                "--new-secrets (root)", imsi, imsi);
+        r = USIM_ST_EXHAUSTED;
+        goto out;
+    }
+    *new_lease = m + USIM_LEASE_STEP > USIM_SEQ_LIMIT ? USIM_SEQ_LIMIT : m + USIM_LEASE_STEP;
+    *adopted = true;
+    if (write) {
+        bool red = false, failed = false;
+        /* The learned AKAv2 preferences may be older too: unknown (A-M3). */
+        s.flags |= SF_AKAV2_UNKNOWN;
+        s.generation++;
+        r = state_write(h, name, sd_fd, lock_fd, &s, owner, &red, &failed);
+        warn_reduced_once(red);
+    }
+out:
+    vlte_crypto_cleanse(&s, sizeof(s));
+    return r;
+}
+
 /* Once per process (design 9.8: logged once at start-up). */
 static void warn_reduced_once(bool reduced)
 {
@@ -639,8 +707,10 @@ enum usim_st_err usim_state_open(struct usim_state **out, const struct usim_path
         goto fail;
     if (strcmp(here.state_dir, e.state_dir) != 0 || here.dir_dev != e.dir_dev ||
         here.dir_ino != e.dir_ino) {
+        /* Both seed from the lease (adversarial review A-I1); recover is
+         * the instance's own. */
         usim_refusal("usim_state: moved: imsi %s is registered with another state "
-                "directory: vlte usim transfer (root) or vlte usim recover", imsi);
+                "directory: vlte usim recover, or vlte usim transfer (root)", imsi);
         r = USIM_ST_MOVED;
         goto fail;
     }
