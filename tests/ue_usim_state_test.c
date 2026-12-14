@@ -6114,6 +6114,63 @@ static void test_recover_in_place_crash_at_each_step_never_replays(void)
     }
 }
 
+/* Fix round 4 (fix round 3's open point 5, its probe as a test): recover
+ * back into sd1, which still holds an older state of this USIM, after a
+ * realm was learned at sd2. The learned table found at sd1 is older than
+ * what was learned since: recover marks AKAv2 unknown (every realm counts
+ * as learned until aka-reset) and says so, never a silent fall back to
+ * AKAv1. A recover in place (the entry names this directory) keeps what it
+ * reads, as before. */
+static void test_recover_from_another_dir_marks_akav2_unknown(void)
+{
+    struct tree t;
+    tree_new(&t);
+    tree_host(&t);
+    if (geteuid() != 0)
+        CHECK_EQ(mkdir(t.sd2, 0700), 0);
+    CHECK_EQ(prov_new(&t.p, IMSI1, ID1), USIM_ST_OK);
+    CHECK_EQ(use_at(&t.p, IMSI1, ID1, 1, 1000, 0), USIM_ST_OK);
+    CHECK_EQ(prov(&t.p2, IMSI1, ID1, USIM_PROV_RECOVER, NULL, NULL), USIM_ST_OK);
+    struct usim_state *st = open_ok(&t.p2, IMSI1, ID1);
+    if (st) {
+        CHECK_EQ(usim_state_forget_aka(st, NULL), USIM_ST_OK);     /* aka-reset */
+        CHECK_EQ(usim_state_learn_akav2(st, "imsi@r.example", "r.example"), USIM_ST_OK);
+        usim_state_close(st);
+    }
+    capture_start(&t);
+    CHECK_EQ(prov(&t.p, IMSI1, ID1, USIM_PROV_RECOVER, NULL, NULL), USIM_ST_OK);
+    const char *out = capture_end();
+    CHECK(strstr(out, "another state directory") != NULL);
+    CHECK(strstr(out, "AKAv2 preferences are unknown") != NULL);
+    CHECK(strstr(out, "aka-reset") != NULL);
+    st = open_ok(&t.p, IMSI1, ID1);
+    if (st) {
+        struct usim_state_info info;
+        usim_state_get_info(st, &info);
+        CHECK(info.akav2_unknown);
+        CHECK(usim_state_akav2_learned(st, "imsi@r.example", "r.example"));
+        CHECK(usim_state_akav2_learned(st, "imsi@other.example", "other.example"));
+        /* aka-reset, a realm learned here, then a recover in place. */
+        CHECK_EQ(usim_state_forget_aka(st, NULL), USIM_ST_OK);
+        CHECK_EQ(usim_state_learn_akav2(st, "imsi@r2.example", "r2.example"), USIM_ST_OK);
+        usim_state_close(st);
+    }
+    capture_start(&t);
+    CHECK_EQ(prov(&t.p, IMSI1, ID1, USIM_PROV_RECOVER, NULL, NULL), USIM_ST_OK);
+    out = capture_end();
+    CHECK(strstr(out, "1 learned AKAv2 preference(s) kept") != NULL);
+    st = open_ok(&t.p, IMSI1, ID1);
+    if (st) {
+        struct usim_state_info info;
+        usim_state_get_info(st, &info);
+        CHECK(!info.akav2_unknown);
+        CHECK(usim_state_akav2_learned(st, "imsi@r2.example", "r2.example"));
+        CHECK(!usim_state_akav2_learned(st, "imsi@other.example", "other.example"));
+        usim_state_close(st);
+    }
+    tree_free(&t);
+}
+
 int main(void)
 {
     log_init();
@@ -6293,6 +6350,7 @@ int main(void)
     RUN(test_recover_back_stopped_at_each_step_never_replays);
     RUN(test_recover_writes_state_before_entry);
     RUN(test_recover_in_place_crash_at_each_step_never_replays);
+    RUN(test_recover_from_another_dir_marks_akav2_unknown);
 
     if (failures) {
         fprintf(stderr, "ue_usim_state_test: %d check(s) FAILED\n", failures);

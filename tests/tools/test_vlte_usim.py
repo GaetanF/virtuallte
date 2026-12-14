@@ -1135,6 +1135,22 @@ class UsimHost(unittest.TestCase):
         self.vlte("usim", "transfer", "ue1", "confirm", ok=True)
         self.assert_replay_refused(self.aka("ue1", 70000))
 
+    def test_recover_back_marks_akav2_unknown_cli(self):
+        """Fix round 4: recover out to another directory, then recover back
+        into the configured one, which still holds the older state: SEQ 70000
+        stays refused, and the WARN says the learned AKAv2 preferences are
+        unknown until aka-reset (the ones found there may be older)."""
+        self.provisioned()
+        self.assertEqual(self.aka("ue1", 1000), (0, "fresh: accepted"))
+        moved = self.moved_dir()
+        self.vlte("-i", "ue1", "usim", "recover", "--state-dir", moved, "confirm", ok=True)
+        self.assertEqual(self.aka_in("ue1", 70000, moved), (0, "fresh: accepted"))
+        proc = self.vlte("-i", "ue1", "usim", "recover", "confirm", ok=True)
+        self.assertIn("another state directory", proc.stderr)
+        self.assertIn("AKAv2 preferences are unknown", proc.stderr)
+        self.assertIn("aka-reset", proc.stderr)
+        self.assert_replay_refused(self.aka("ue1", 70000))
+
     def test_two_instances_same_usim_never_replay_cli(self):
         """A-I1, two instances configured with the same USIM (ue1, ue1b,
         each its own state directory), started in turn: each moved refusal

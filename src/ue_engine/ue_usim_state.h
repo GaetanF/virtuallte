@@ -82,8 +82,10 @@ struct usim_prov { enum usim_prov_how how; const uint8_t *sqn_ms; /* migrate see
  * recover: every slot at max(B, the state's highest SEQ_MS when it is
  * readable and this USIM's), lease that + 2^16; a bound >= 2^43 - 1 is
  * EXHAUSTED. Recover keeps the learned AKAv2 entries it can read; when it
- * cannot read them the state is marked akav2_unknown (every realm counts
- * as learned until usim_state_forget_aka(st, NULL)). Recover needs a valid entry:
+ * cannot read them, or reads them in another directory than its entry's
+ * (they may be older than the ones learned since), the state is marked
+ * akav2_unknown (every realm counts as learned until
+ * usim_state_forget_aka(st, NULL)). Recover needs a valid entry:
  * a lost or unreadable one is refused (USIM_ST_REGISTRY, lease unknown: the
  * way back is reprovision --new-secrets; owner ruling 2026-12-14), and an
  * operator sqn_ms is never a source. Refused on an uninitialised host;

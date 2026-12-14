@@ -644,6 +644,13 @@ static enum usim_st_err dir_identity(int sd_fd, const char *path, struct usim_en
     return USIM_ST_OK;
 }
 
+/* The same state directory: path, device and inode (moved otherwise). */
+static bool same_dir(const struct usim_entry *a, const struct usim_entry *b)
+{
+    return !strcmp(a->state_dir, b->state_dir) && a->dir_dev == b->dir_dev &&
+           a->dir_ino == b->dir_ino;
+}
+
 /* ------------------------------------------------------------------ open */
 
 enum usim_st_err usim_state_open(struct usim_state **out, const struct usim_paths *p,
@@ -705,8 +712,7 @@ enum usim_st_err usim_state_open(struct usim_state **out, const struct usim_path
     r = dir_identity(c.sd_fd, p->state_dir, &here);
     if (r != USIM_ST_OK)
         goto fail;
-    if (strcmp(here.state_dir, e.state_dir) != 0 || here.dir_dev != e.dir_dev ||
-        here.dir_ino != e.dir_ino) {
+    if (!same_dir(&here, &e)) {
         /* Both seed from the lease (adversarial review A-I1); recover is
          * the instance's own. */
         usim_refusal("usim_state: moved: imsi %s is registered with another state "
@@ -1149,6 +1155,9 @@ static enum usim_st_err provision(const struct usim_paths *p, const char *imsi,
     r = dir_identity(c.sd_fd, p->state_dir, &ne);
     if (r != USIM_ST_OK)
         goto out;
+    /* Recover into another directory than its entry's (moved): the state
+     * found there is older than what was learned since elsewhere. */
+    bool elsewhere = how->how == USIM_PROV_RECOVER && !same_dir(&ne, &e);
     /* Provisioning: the entry (lease) first, then the state; a crash in
      * between leaves a lost state, which recover handles with the lease
      * known. Recover: the state first, then the entry, as transfer does
@@ -1170,11 +1179,15 @@ static enum usim_st_err provision(const struct usim_paths *p, const char *imsi,
     if (how->how == USIM_PROV_RECOVER) {
         /* The learned AKAv2 preferences are kept when the state is read;
          * otherwise unknown: every realm counts as learned (no fall back to
-         * AKAv1) until aka-reset (amendment 2026-12-14). */
+         * AKAv1) until aka-reset (amendment 2026-12-14). Read in another
+         * directory than the entry's, they may be older than the ones
+         * learned since: unknown as well (fix round 4, as transfer). */
         if (have_old) {
             s.n_learned = old.n_learned;
             memcpy(s.learned, old.learned, sizeof(s.learned));
             s.flags = old.flags;
+            if (elsewhere)
+                s.flags |= SF_AKAV2_UNKNOWN;
         } else {
             s.flags |= SF_AKAV2_UNKNOWN;
         }
@@ -1194,7 +1207,12 @@ static enum usim_st_err provision(const struct usim_paths *p, const char *imsi,
         if (r != USIM_ST_OK)
             goto out;
     }
-    if (how->how == USIM_PROV_RECOVER && have_old)
+    if (how->how == USIM_PROV_RECOVER && have_old && elsewhere)
+        LOG_WRN(ENGINE, "usim_state: imsi %s recovered from a state in another state "
+                "directory than its entry's; its learned AKAv2 preferences are unknown (the "
+                "ones found there may be older): every realm is treated as AKAv2 until vlte "
+                "usim aka-reset", imsi);
+    else if (how->how == USIM_PROV_RECOVER && have_old)
         LOG_WRN(ENGINE, "usim_state: imsi %s recovered; %u learned AKAv2 preference(s) kept",
                 imsi, (unsigned)s.n_learned);
     else if (how->how == USIM_PROV_RECOVER)
