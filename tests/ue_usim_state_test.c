@@ -338,6 +338,21 @@ static void set_lease(const struct tree *t, const char *imsi, uint64_t lease)
     usim_host_close(&h);
 }
 
+static void set_entry_id(const struct tree *t, const char *imsi, const uint8_t *id)
+{
+    struct usim_host h;
+    struct usim_entry e;
+    char name[33];
+    uid_t owner;
+    bool red = false;
+    usim_state_name(imsi, name);
+    CHECK_EQ(usim_host_open(&t->p, &h), USIM_ST_OK);
+    CHECK_EQ(usim_entry_read(&h, name, &e, &owner), USIM_ST_OK);
+    memcpy(e.id, id, 16);
+    CHECK_EQ(usim_entry_update(&h, name, &e, &red), USIM_ST_OK);
+    usim_host_close(&h);
+}
+
 static struct usim_state *open_ok(const struct usim_paths *p, const char *imsi, const uint8_t *id)
 {
     struct usim_state *st = NULL;
@@ -585,6 +600,24 @@ static void test_identity_mismatch_refused(void)
     struct usim_state *st = NULL;
     CHECK_EQ(usim_state_open(&st, &t.p, IMSI1, IDX), USIM_ST_IDENTITY);
     CHECK(st == NULL);
+
+    /* The entry and the state are each checked: an entry of another
+     * identity next to a matching state, then the reverse. */
+    set_entry_id(&t, IMSI1, IDX);
+    CHECK_EQ(usim_state_open(&st, &t.p, IMSI1, ID1), USIM_ST_IDENTITY);
+    set_entry_id(&t, IMSI1, ID1);
+    st = open_ok(&t.p, IMSI1, ID1);
+    if (st)
+        usim_state_close(st);
+    char sp[PATH_MAX];
+    state_path(sp, t.sd, IMSI1);
+    uint8_t buf[8192];
+    ssize_t n = read_file(sp, buf, sizeof(buf));
+    CHECK(n > 64);
+    memcpy(buf + 16, IDX, 16);          /* the id follows the 16-byte header */
+    CHECK_EQ(vlte_crypto_sha256(buf, (size_t)n - 32, buf + n - 32), 0);
+    CHECK_EQ(write_file(sp, buf, (size_t)n, 0600), 0);
+    CHECK_EQ(usim_state_open(&st, &t.p, IMSI1, ID1), USIM_ST_IDENTITY);
     tree_free(&t);
 }
 
@@ -1208,6 +1241,27 @@ static void test_entry_create_atomic_link(void)
     int want[] = { UT_ENTRY_TMP, UT_ENTRY_SYNC, UT_ENTRY_LINK, UT_REG_DIR_SYNC };
     CHECK(trace_has_order(ops, n, want, 4));
     CHECK_EQ(trace_count(UT_ENTRY_RENAME), 0);
+
+    /* link() never replaces: creating over an entry is refused and leaves
+     * it as it was (a rename would overwrite it). */
+    char e1[PATH_MAX];
+    entry_path(e1, &t, IMSI1);
+    uint8_t before[4096], after[4096];
+    ssize_t nb = read_file(e1, before, sizeof(before));
+    struct usim_host hh;
+    struct usim_entry forged;
+    char n1[33];
+    bool red = false;
+    memset(&forged, 0, sizeof(forged));
+    memcpy(forged.id, IDX, 16);
+    forged.lease = USIM_LEASE_STEP;
+    usim_state_name(IMSI1, n1);
+    CHECK_EQ(usim_host_open(&t.p, &hh), USIM_ST_OK);
+    CHECK_EQ(usim_entry_create(&hh, n1, &forged, &red), USIM_ST_REGISTERED);
+    usim_host_close(&hh);
+    ssize_t na = read_file(e1, after, sizeof(after));
+    CHECK(nb > 0 && nb == na && memcmp(before, after, (size_t)na) == 0);
+
     char h[33], pre[64];
     usim_state_name(IMSI1, h);
     snprintf(pre, sizeof(pre), "entry-%s.tmp.", h);
@@ -2559,13 +2613,24 @@ static int child_mk_lock(void *arg)
 
 static int child_squat(void *arg)
 {
-    /* A forged entry: the same layout as a real one, another identity. */
+    /* A forged entry, written directly (the squatter does not go through
+     * provisioning): the same layout as a real one, another identity. */
     const struct tree *t = arg;
-    struct usim_paths pb = t->p;
-    char sdb[PATH_MAX];
-    snprintf(sdb, sizeof(sdb), "%s/sdb", t->root);
-    pb.state_dir = sdb;
-    return prov_new(&pb, IMSI1, IDX) == USIM_ST_OK ? 0 : 1;
+    struct usim_host h;
+    struct usim_entry e;
+    char name[33];
+    bool red = false;
+    if (usim_host_open(&t->p, &h) != USIM_ST_OK)
+        return 2;
+    memset(&e, 0, sizeof(e));
+    memcpy(e.id, IDX, 16);
+    snprintf(e.imsi, sizeof(e.imsi), "%s", IMSI1);
+    snprintf(e.state_dir, sizeof(e.state_dir), "%s/sdb", t->root);
+    e.lease = USIM_LEASE_STEP;
+    usim_state_name(IMSI1, name);
+    enum usim_st_err r = usim_entry_create(&h, name, &e, &red);
+    usim_host_close(&h);
+    return r == USIM_ST_OK ? 0 : 1;
 }
 
 static int child_mk_tmp(void *arg)
@@ -2606,6 +2671,8 @@ static void test_lock_owned_by_other_uid_refused(void)
     int fd = open(lp, O_RDONLY | O_CREAT, 0640);
     CHECK(fd >= 0);
     close(fd);
+    if (geteuid() == 0)      /* a root-owned lock is valid for everyone */
+        CHECK_EQ(chown(lp, TUID_C, (gid_t)-1), 0);
     CHECK_EQ(prov_new(&o2, IMSI2, ID2), USIM_ST_FOREIGN_OWNER);
     CHECK_EQ(count_prefix(t.reg, "entry-"), 1);
     tree_free(&t);
