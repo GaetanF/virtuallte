@@ -374,8 +374,11 @@ static void test_bridge_refusal_hints(void)
     expect_no_registration_hint("registry", "vlte usim recover --rebuild-registry",
                                 "--new-secrets");
     stop_bridge();
+    /* Without any state (review I-3): the rebuild first, reprovision then;
+     * never reprovision alone, which ctx_open refuses in this state. */
     prepare(SC_META_CORRUPT_NO_STATE);
-    expect_no_registration_hint("registry", "vlte usim reprovision --new-secrets", "recover");
+    expect_no_registration_hint("registry", "vlte usim recover --rebuild-registry confirm "
+                                "(root), then vlte usim reprovision --new-secrets", NULL);
     stop_bridge();
 }
 
@@ -473,7 +476,11 @@ static void test_bridge_new_error_when_command_changes(void)
     usim_state_name(cfg.sim.imsi, h);
     PATHF(path, "%s/entry-%s", tt.reg, h);
     CHECK(unlink(path) == 0);
-    CHECK(usim_registry_rebuild(&tt.p, NULL, 0, NULL) == USIM_ST_OK);
+    /* This USIM's state file is still there (review M-1: a rebuild with no
+     * entry left needs a configured state, else it names setup-host). */
+    struct usim_configured uc = { .imsi = cfg.sim.imsi, .state_dir = tt.sd };
+    CHECK(usim_tt_identity(&cfg, uc.id) == 0);
+    CHECK(usim_registry_rebuild(&tt.p, &uc, 1, NULL) == USIM_ST_OK);
     capture_start(tt.root);
     CHECK(state_bridge_request_register() == -EACCES);
     CHECK(state_bridge_request_register() == -EACCES);
