@@ -32,9 +32,24 @@ static void usim_tree_free(void)
     usim_tt_free(&g_usim_tree);
 }
 
+/* start_ue() with g_start_unprovisioned: the UE starts on a tree of its
+ * own, set up but with no USIM provisioned (the USIM state is refused);
+ * g_started_cfg keeps the configuration for a later provisioning. */
+static bool g_start_unprovisioned;
+static struct usim_tt g_refused_tree;
+static struct ue_instance_config g_started_cfg;
+
 static void usim_ready(const struct ue_instance_config *cfg)
 {
     enum usim_st_err r;
+
+    g_started_cfg = *cfg;
+    if (g_start_unprovisioned) {
+        usim_tt_new(&g_refused_tree);
+        assert(usim_tt_setup_host(&g_refused_tree) == USIM_ST_OK);
+        state_bridge_test_set_usim_paths(&g_refused_tree.p);
+        return;
+    }
 
     if (!g_usim_tree.root[0]) {
         usim_tt_new(&g_usim_tree);
@@ -1215,6 +1230,51 @@ static void repro_ul_nas_unanswered_after_gnb_restart(void)
     close(lb.fd);
 }
 
+static bool registered_with_data(const struct loopback *lb)
+{
+    return lb->setup && lb->auth && lb->security && lb->internet;
+}
+
+/*
+ * A USIM provisioned after the instance started (review I1): the state is
+ * refused at start and the radio is on, so MM stays deregistered with no
+ * request pending. The host's CONNECT alone (no register, no radio
+ * cycle) reopens the state, registers and brings the data session up.
+ */
+static void test_connect_after_refused_start_registers(void)
+{
+    struct loopback lb = { .seq = 1, .sub = &default_subscriber, .auth_failure_cause = -1 };
+    struct ue_engine_snapshot snap;
+    int rc;
+
+    g_start_unprovisioned = true;
+    start_ue(&lb, NULL);            /* the radio is on */
+    g_start_unprovisioned = false;
+    loopback_pump(&lb, 1000, NULL);
+    assert(state_bridge_get_snapshot(&snap) == 0);
+    printf("  refused start: usim_state=%s setup_requests=%d mm %d\n",
+           state_bridge_usim_state(), lb.setup_requests, (int)snap.mm_state);
+    assert(!strcmp(state_bridge_usim_state(), "never_provisioned"));
+    assert(lb.setup_requests == 0 && !lb.setup);
+    assert(snap.radio_on && snap.mm_state == UE_MM_DEREGISTERED);
+
+    assert(usim_tt_provision(&g_refused_tree, &g_started_cfg) == USIM_ST_OK);
+    rc = state_bridge_request_connect("internet");
+    printf("  connect after provisioning: rc=%d usim_state=%s\n", rc, state_bridge_usim_state());
+    assert(rc == 0);
+    assert(!strcmp(state_bridge_usim_state(), "ok"));
+    bool up = loopback_pump(&lb, 10000, registered_with_data);
+    assert(state_bridge_get_snapshot(&snap) == 0);
+    printf("  after connect: setup=%d auth=%d security=%d internet=%d mm %d sm %d\n",
+           lb.setup, lb.auth, lb.security, lb.internet, (int)snap.mm_state,
+           (int)snap.sm_state);
+    assert(up);
+    assert(snapshot_matches(UE_SM_ACTIVE, &snap));
+    state_bridge_shutdown_default();
+    close(lb.fd);
+    usim_tt_free(&g_refused_tree);
+}
+
 int main(void)
 {
     /* No engine backstop: every wake-up and deadline must be real. */
@@ -1237,5 +1297,6 @@ int main(void)
     test_dropped_registration_request_is_counted();
     repro_gnb_fast_restart();
     repro_ul_nas_unanswered_after_gnb_restart();
+    test_connect_after_refused_start_registers();
     return 0;
 }

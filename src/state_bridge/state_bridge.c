@@ -216,8 +216,14 @@ static void bridge_execute_commands(struct state_bridge *b)
                 cmd->result = -EACCES;
                 break;
             }
+            /* A host connect implies the registration it needs: radio off,
+             * or deregistered with nothing pending (a USIM state opened by
+             * this very request: the radio-on registration was refused). */
             if (!ue_engine_snapshot(&b->engine)->radio_on) {
                 ue_engine_set_radio(&b->engine, true);
+                ue_engine_request_register(&b->engine);
+            } else if (b->engine.ctx.mm.state == UE_MM_DEREGISTERED &&
+                       !b->engine.ctx.mm.register_requested) {
                 ue_engine_request_register(&b->engine);
             }
             cmd->result = ue_engine_request_connect(&b->engine, cmd->apn);
