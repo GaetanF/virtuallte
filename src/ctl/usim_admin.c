@@ -13,30 +13,39 @@
  *     recover --rebuild-registry confirm               root, every configured USIM
  *     transfer confirm                                 root
  *     evict IMSI confirm                               root
- *     migrate-usim IMSI SQN_HEX SOURCE confirm         root (vlte usim migrate)
- *     migrate-commit [--migrated IMSI]... [--excluded IMSI]... confirm   root
+ *     migrate --sqn-file FILE [--exclude IMSI]... [--semantics-verified-by NOTE]
+ *             [--resume] confirm                       root, no --config
  *
  * One USIM per call, never implicit: a verb on one USIM takes exactly one
  * --config/--instance pair, and an IMSI it names must be that config's.
+ * migrate is one verb, its guards inside (review I-4, M-3): it reads every
+ * configured instance itself (G4 coverage), refuses while any instance
+ * runs (G5) and without verified SQN semantics (G11), checks every state
+ * directory, then seeds and commits; --resume completes a partial one. No
+ * raw step of it is callable.
  * Output: one line, never an id, an SQN, a RAND or a lease. Exit: 0 done,
  * 1 refused (the module's diagnosis and the command that resolves it on
  * stderr), 2 usage. */
 
+#include <ctype.h>
+#include <dirent.h>
 #include <errno.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/un.h>
 #include <fcntl.h>
+#include <spawn.h>
+#include <sys/wait.h>
 #include <unistd.h>
 #if defined(__APPLE__) && !defined(USIM_STATE_TESTING)
 #include <grp.h>
-#include <spawn.h>
-#include <sys/wait.h>
-extern char **environ;
 #endif
+extern char **environ;
 
 #include "../common/log.h"
 #include "../runtime/instance.h"
@@ -45,6 +54,10 @@ extern char **environ;
 #include "../ue_engine/ue_usim_state.h"
 
 #define INST_MAX 64
+#define CONF_DIR "/etc/virtuallte"      /* the daemon's configurations (vlte) */
+#define RUN_BASE "/run/virtuallte"      /* instance_runtime_base()'s default */
+#define SQN_LINES (INST_MAX * 4)
+#define SOURCE_MAX 63                   /* the module's stored provenance */
 
 struct inst {
     const char *conf, *name, *state_dir_arg;
@@ -64,8 +77,8 @@ static int usage(void)
             "  setup-host | provision --new-usim|--lab-zero-sqn IMSI confirm |\n"
             "  reprovision --new-secrets confirm | recover confirm |\n"
             "  recover --rebuild-registry confirm | transfer confirm | evict IMSI confirm |\n"
-            "  migrate-usim IMSI SQN_HEX SOURCE confirm |\n"
-            "  migrate-commit [--migrated IMSI]... [--excluded IMSI]... confirm\n");
+            "  migrate --sqn-file FILE [--exclude IMSI]... [--semantics-verified-by NOTE]\n"
+            "          [--resume] confirm\n");
     return 2;
 }
 
@@ -90,7 +103,7 @@ static bool is_root(void);
  * create the default parent as the daemon would (instance_state_dir);
  * otherwise the directory is only resolved. Root never creates a state
  * directory (it would be root's, not the instance's): it must exist. */
-static int load(struct inst *in, bool create, bool need_dir)
+static int load(struct inst *in, bool create, bool need_dir, bool no_sim_ok)
 {
     char err[256] = "";
     uint8_t k[16], opc[16];
@@ -110,6 +123,9 @@ static int load(struct inst *in, bool create, bool need_dir)
         fprintf(stderr, "error: %s: invalid instance configuration\n", in->conf);
         return 1;
     }
+    /* No SIM (vlte usim imsi prints "-"): no USIM, nothing to cover. */
+    if (no_sim_ok && (!in->cfg.sim.sim_present || !in->cfg.sim.imsi[0]))
+        return -1;
     if (!in->cfg.sim.sim_present || ue_sim_validate_identity(&in->cfg.sim, err, sizeof(err)) < 0 ||
         unhex(in->cfg.sim.key, k, 16) || unhex(in->cfg.sim.opc, opc, 16) ||
         usim_state_identity(k, in->cfg.sim.imsi, opc, in->id) != 0) {
@@ -203,7 +219,8 @@ static struct inst *one(const char *imsi)
 static int done(enum usim_st_err r, const char *why, const char *what)
 {
     if (r == USIM_ST_OK) {
-        printf("%s\n", what);
+        if (what[0])
+            printf("%s\n", what);
         return 0;
     }
     const char *name = usim_st_err_name(r);
@@ -234,6 +251,581 @@ static int provision(struct inst *in, enum usim_prov_how how, const uint8_t *sqn
                  "opened (as root, the state directory must exist: the instance's "
                  "StateDirectory=, or the daemon started once)", in->state_dir);
     return done(r, why, what);
+}
+
+/* ---------------------------------------------------------------- migrate */
+
+/* The configurations root reads: CONF_DIR (the test build: injected). */
+static const char *conf_dir(void)
+{
+#ifdef USIM_STATE_TESTING
+    const char *d = getenv("VLTE_USIM_TEST_CONF_DIR");
+    if (d && d[0] == '/')
+        return d;
+#endif
+    return CONF_DIR;
+}
+
+/* G11: the cores whose SQN export semantics were verified, as
+ * docs/upgrade.md lists them. None yet: every migrate names who verified
+ * its file (--semantics-verified-by). */
+static const struct { const char *core, *semantics; } verified_semantics[] = {
+    { NULL, NULL },
+};
+
+static bool semantics_verified(const char *core, const char *sem)
+{
+    for (size_t i = 0; verified_semantics[i].core; i++)
+        if (!strcmp(verified_semantics[i].core, core) &&
+            !strcmp(verified_semantics[i].semantics, sem))
+            return true;
+    return false;
+}
+
+struct sqn_line {
+    char imsi[USIM_IMSI_MAX + 1];
+    char sqn_hex[13];
+    char sem[12];
+    char src[33];
+};
+
+static bool word_ok(const char *w, size_t max)
+{
+    size_t n = strlen(w);
+    if (!n || n > max)
+        return false;
+    for (size_t i = 0; i < n; i++)
+        if (!isalnum((unsigned char)w[i]) && w[i] != '.' && w[i] != '_' && w[i] != '-')
+            return false;
+    return true;
+}
+
+/* Lines `IMSI SQN_HEX last-used|next-to-use SOURCE`, '#' comments. Any other
+ * line refuses (2). */
+static int parse_sqn_file(const char *path, struct sqn_line *out, size_t *n)
+{
+    char raw[512];
+    unsigned lineno = 0;
+    uint8_t sqn[6];
+    FILE *f = fopen(path, "r");
+
+    *n = 0;
+    if (!f) {
+        fprintf(stderr, "error: migrate: --sqn-file %s: %s\n", path, strerror(errno));
+        return 1;
+    }
+    while (fgets(raw, sizeof(raw), f)) {
+        char *hash = strchr(raw, '#'), *w[5];
+        int nw = 0;
+        lineno++;
+        if (hash)
+            *hash = '\0';
+        for (char *tok = strtok(raw, " \t\r\n"); tok && nw < 5; tok = strtok(NULL, " \t\r\n"))
+            w[nw++] = tok;
+        if (!nw)
+            continue;
+        if (nw != 4 || !usim_imsi_ok(w[0]) || unhex(w[1], sqn, sizeof(sqn)) ||
+            (strcmp(w[2], "last-used") && strcmp(w[2], "next-to-use")) || !word_ok(w[3], 32)) {
+            fprintf(stderr, "error: migrate: %s:%u: want `IMSI SQN_HEX "
+                    "last-used|next-to-use SOURCE`\n", path, lineno);
+            fclose(f);
+            return 2;
+        }
+        for (size_t i = 0; i < *n; i++) {
+            if (!strcmp(out[i].imsi, w[0])) {
+                fprintf(stderr, "error: migrate: %s:%u: imsi %s listed twice\n", path,
+                        lineno, w[0]);
+                fclose(f);
+                return 2;
+            }
+        }
+        if (*n >= SQN_LINES) {
+            fprintf(stderr, "error: migrate: %s: more than %d lines\n", path, SQN_LINES);
+            fclose(f);
+            return 2;
+        }
+        snprintf(out[*n].imsi, sizeof(out[*n].imsi), "%s", w[0]);
+        snprintf(out[*n].sqn_hex, sizeof(out[*n].sqn_hex), "%s", w[1]);
+        snprintf(out[*n].sem, sizeof(out[*n].sem), "%s", w[2]);
+        snprintf(out[*n].src, sizeof(out[*n].src), "%s", w[3]);
+        (*n)++;
+    }
+    fclose(f);
+    return 0;
+}
+
+static int cmp_name(const void *a, const void *b)
+{
+    return strcmp(*(char *const *)a, *(char *const *)b);
+}
+
+/* Every configured instance with a SIM, read as its daemon reads it, into
+ * g_inst (G4: the coverage is the binary's own reading, never a list it is
+ * given). */
+static int load_configured(void)
+{
+    static char paths[INST_MAX][1024], names[INST_MAX][64];
+    char *found[INST_MAX];
+    size_t nf = 0;
+    const char *dir = conf_dir();
+    DIR *d = opendir(dir);
+    struct dirent *de;
+
+    if (!d) {
+        fprintf(stderr, "error: migrate: %s: %s\n", dir, strerror(errno));
+        return 1;
+    }
+    while ((de = readdir(d))) {
+        size_t l = strlen(de->d_name);
+        char nm[64];
+        if (l <= 5 || strcmp(de->d_name + l - 5, ".conf") || l - 5 >= sizeof(nm))
+            continue;
+        memcpy(nm, de->d_name, l - 5);
+        nm[l - 5] = '\0';
+        if (!instance_name_valid(nm))
+            continue;
+        if (nf >= INST_MAX) {
+            closedir(d);
+            fprintf(stderr, "error: migrate: more than %d instances under %s\n", INST_MAX,
+                    dir);
+            return 1;
+        }
+        found[nf] = names[nf];
+        snprintf(names[nf], sizeof(names[nf]), "%s", nm);
+        nf++;
+    }
+    closedir(d);
+    qsort(found, nf, sizeof(found[0]), cmp_name);
+    g_n = 0;
+    for (size_t i = 0; i < nf; i++) {
+        struct inst *in = &g_inst[g_n];
+        int rc;
+        memset(in, 0, sizeof(*in));
+        snprintf(paths[i], sizeof(paths[i]), "%s/%s.conf", dir, found[i]);
+        in->conf = paths[i];
+        in->name = found[i];
+        rc = load(in, false, false, true);
+        if (rc == -1)
+            continue;               /* no SIM */
+        if (rc != 0)
+            return rc;
+        for (size_t k = 0; k < g_n; k++) {
+            if (!strcmp(g_inst[k].cfg.sim.imsi, in->cfg.sim.imsi)) {
+                fprintf(stderr, "error: migrate: imsi %s is configured twice (%s, %s)\n",
+                        in->cfg.sim.imsi, g_inst[k].name, in->name);
+                return 2;
+            }
+        }
+        g_n++;
+    }
+    return 0;
+}
+
+/* argv[0..] -> its output (cap bytes, NUL-terminated) and exit status; -1
+ * when it cannot run. A fixed path, never a PATH search: root runs it. */
+static int spawn_read(char *const argv[], char *out, size_t cap)
+{
+    int pfd[2], st;
+    pid_t pid;
+    posix_spawn_file_actions_t fa;
+    size_t n = 0;
+
+    if (pipe(pfd) != 0)
+        return -1;
+    posix_spawn_file_actions_init(&fa);
+    posix_spawn_file_actions_adddup2(&fa, pfd[1], 1);
+    posix_spawn_file_actions_addclose(&fa, pfd[0]);
+    posix_spawn_file_actions_addopen(&fa, 2, "/dev/null", O_WRONLY, 0);
+    int e = posix_spawn(&pid, argv[0], &fa, NULL, argv, environ);
+    posix_spawn_file_actions_destroy(&fa);
+    close(pfd[1]);
+    if (e != 0) {
+        close(pfd[0]);
+        return -1;
+    }
+    for (;;) {
+        ssize_t r = read(pfd[0], out + n, n + 1 < cap ? cap - 1 - n : 0);
+        if (r < 0 && errno == EINTR)
+            continue;
+        if (r <= 0)
+            break;
+        n += (size_t)r;
+    }
+    out[n] = '\0';
+    close(pfd[0]);
+    while (waitpid(pid, &st, 0) < 0)
+        if (errno != EINTR)
+            return -1;
+    return WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+}
+
+static const char *first_exec(const char *a, const char *b)
+{
+    if (access(a, X_OK) == 0)
+        return a;
+    if (b && access(b, X_OK) == 0)
+        return b;
+    return NULL;
+}
+
+static void held_add(char *held, size_t cap, const char *what, const char *name)
+{
+    size_t u = strlen(held);
+    snprintf(held + u, cap - u, "%s%s %s", u ? "; " : "", what, name);
+}
+
+/* A control socket that accepts a connection (an old daemon included: no
+ * hello needed), or that refuses this uid: held. */
+static void live_sockets(const char *base, char *held, size_t cap)
+{
+    DIR *d = opendir(base);
+    struct dirent *de;
+
+    if (!d)
+        return;
+    while ((de = readdir(d))) {
+        struct sockaddr_un sa;
+        struct stat st;
+        if (de->d_name[0] == '.')
+            continue;
+        memset(&sa, 0, sizeof(sa));
+        sa.sun_family = AF_UNIX;
+        if (snprintf(sa.sun_path, sizeof(sa.sun_path), "%s/%s/control.sock", base,
+                     de->d_name) >= (int)sizeof(sa.sun_path) ||
+            lstat(sa.sun_path, &st) != 0)
+            continue;
+        int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+        if (fd < 0)
+            continue;
+        if (connect(fd, (struct sockaddr *)&sa, sizeof(sa)) == 0 || errno == EACCES ||
+            errno == EPERM)
+            held_add(held, cap, "control socket", sa.sun_path);
+        close(fd);
+    }
+    closedir(d);
+}
+
+/* G5: no daemon, old or new, is live: an active virtuallte@ unit (Linux), a
+ * control socket that answers, a live virtuallte process. 0 when none, 1
+ * (refused, held named) otherwise; a probe that cannot run refuses. The test
+ * build replaces the unit and process probes by injected answers (a daemon
+ * on the test host must not decide the tests). */
+static int migrate_stopped(void)
+{
+    char held[2048] = "", out[4096];
+
+#ifdef USIM_STATE_TESTING
+    const char *units = getenv("VLTE_USIM_TEST_UNITS"), *proc = getenv("VLTE_USIM_TEST_PROC");
+    if (units && units[0])
+        held_add(held, sizeof(held), "unit", units);
+    const char *run = getenv("VLTE_RUNTIME_DIR");
+    if (run && run[0])
+        live_sockets(run, held, sizeof(held));
+#else
+    const char *proc = "virtuallte";
+    const char *sc = first_exec("/usr/bin/systemctl", "/bin/systemctl");
+    if (sc) {
+        char *const argv[] = { (char *)sc, "list-units", "--plain", "--no-legend",
+                               "--state=active,activating,reloading,deactivating",
+                               "virtuallte@*", NULL };
+        int rc = spawn_read(argv, out, sizeof(out));
+        if (rc != 0) {
+            fprintf(stderr, "error: migrate: systemctl failed: cannot prove no instance "
+                    "runs; nothing changed\n");
+            return 1;
+        }
+        for (char *l = strtok(out, "\n"); l; l = strtok(NULL, "\n")) {
+            char unit[256];
+            if (sscanf(l, "%255s", unit) == 1)
+                held_add(held, sizeof(held), "unit", unit);
+        }
+    }
+    /* Every runtime base a daemon may use: the system one, this
+     * environment's, and the per-user one. Scanning more only refuses more. */
+    live_sockets(RUN_BASE, held, sizeof(held));
+    const char *env = getenv("VLTE_RUNTIME_DIR"), *xdg = getenv("XDG_RUNTIME_DIR");
+    if (env && env[0] == '/' && strcmp(env, RUN_BASE))
+        live_sockets(env, held, sizeof(held));
+    if (xdg && xdg[0] == '/') {
+        char ub[512];
+        if (snprintf(ub, sizeof(ub), "%s/virtuallte", xdg) < (int)sizeof(ub))
+            live_sockets(ub, held, sizeof(held));
+    }
+#endif
+    if (proc && proc[0]) {
+        const char *pg = first_exec("/usr/bin/pgrep", "/bin/pgrep");
+        char *const argv[] = { (char *)pg, "-x", (char *)proc, NULL };
+        int rc = pg ? spawn_read(argv, out, sizeof(out)) : -1;
+        if (rc != 0 && rc != 1) {
+            fprintf(stderr, "error: migrate: pgrep failed: cannot prove no instance runs; "
+                    "nothing changed\n");
+            return 1;
+        }
+        for (char *l = strtok(out, "\n"); rc == 0 && l; l = strtok(NULL, "\n"))
+            held_add(held, sizeof(held), "pid", l);
+    }
+    if (held[0]) {
+        fprintf(stderr, "error: migrate: stop every instance first (%s); nothing changed\n",
+                held);
+        return 1;
+    }
+    return 0;
+}
+
+static struct inst *configured_imsi(const char *imsi)
+{
+    for (size_t i = 0; i < g_n; i++)
+        if (!strcmp(g_inst[i].cfg.sim.imsi, imsi))
+            return &g_inst[i];
+    return NULL;
+}
+
+/* vlte usim migrate (plan S3-5e; review I-4, M-3): every guard here, before
+ * any write. G4: every configured IMSI is listed, excluded, or already
+ * provisioned (a valid entry: reported, neither seeded nor excluded;
+ * excluding it is refused, review I-1); nothing unconfigured. G5: no
+ * instance runs. G11: verified semantics or a note. Every state directory
+ * to seed exists. Then each USIM is seeded, and "migration done" is
+ * recorded last. --resume completes a partial migrate: a listed USIM whose
+ * valid entry is migrated is skipped; a plain re-run is refused. */
+static int migrate(int argc, char **argv)
+{
+    const char *sqn_file = NULL, *note = NULL, *excl[SQN_LINES];
+    size_t ne = 0, nl = 0;
+    bool resume = false;
+    static struct sqn_line lines[SQN_LINES];
+    char why[2048] = "";
+    int rc;
+
+    if (argc < 2 || strcmp(argv[argc - 1], "confirm")) {
+        fprintf(stderr, "error: migrate: give its arguments, then confirm (nothing was "
+                "changed)\n");
+        return 2;
+    }
+    for (int i = 1; i < argc - 1; i++) {
+        const char *o = argv[i];
+        if (!strcmp(o, "--resume")) {
+            resume = true;
+            continue;
+        }
+        if (!strcmp(o, "--upgrade") || !strcmp(o, "--all-configured")) {
+            fprintf(stderr, "error: migrate: %s is not an option\n", o);
+            return 2;
+        }
+        if (i + 1 >= argc - 1) {
+            fprintf(stderr, "error: migrate: %s needs a value\n", o);
+            return 2;
+        }
+        const char *val = argv[++i];
+        if (!strcmp(o, "--sqn-file")) {
+            sqn_file = val;
+        } else if (!strcmp(o, "--semantics-verified-by")) {
+            note = val;
+        } else if (!strcmp(o, "--exclude")) {
+            if (!usim_imsi_ok(val) || ne >= SQN_LINES) {
+                fprintf(stderr, "error: migrate: --exclude takes one IMSI\n");
+                return 2;
+            }
+            excl[ne++] = val;
+        } else {
+            fprintf(stderr, "error: migrate: unknown option %s\n", o);
+            return 2;
+        }
+    }
+    if (!sqn_file) {
+        fprintf(stderr, "error: migrate: --sqn-file FILE is required (no SQN file, no "
+                "migration: provision --new-usim or --lab-zero-sqn per USIM)\n");
+        return 2;
+    }
+    if ((rc = parse_sqn_file(sqn_file, lines, &nl)) != 0)
+        return rc;
+    /* G11 */
+    char unverified[1024] = "";
+    for (size_t i = 0; i < nl; i++) {
+        char pair[64];
+        snprintf(pair, sizeof(pair), "%s %s", lines[i].src, lines[i].sem);
+        if (!semantics_verified(lines[i].src, lines[i].sem) && !strstr(unverified, pair)) {
+            size_t u = strlen(unverified);
+            snprintf(unverified + u, sizeof(unverified) - u, "%s%s", u ? ", " : "", pair);
+        }
+    }
+    if (unverified[0] && !note) {
+        fprintf(stderr, "error: migrate: semantics not on the verified list of "
+                "docs/upgrade.md (%s): give --semantics-verified-by NOTE\n", unverified);
+        return 2;
+    }
+    char sources[SQN_LINES][SOURCE_MAX + 1];
+    for (size_t i = 0; i < nl; i++) {
+        int n = snprintf(sources[i], sizeof(sources[i]), "%s %s%s%s", lines[i].src,
+                         lines[i].sem, note ? "; " : "", note ? note : "");
+        if (n < 0 || n > SOURCE_MAX) {
+            fprintf(stderr, "error: migrate: imsi %s: the source and the note take at most "
+                    "%d characters\n", lines[i].imsi, SOURCE_MAX);
+            return 2;
+        }
+    }
+    /* G4: the configured set is read here, never given. */
+    if ((rc = load_configured()) != 0)
+        return rc;
+    for (size_t i = 0; i < ne; i++) {
+        for (size_t j = 0; j < nl; j++) {
+            if (!strcmp(excl[i], lines[j].imsi)) {
+                fprintf(stderr, "error: migrate: %s both listed and excluded\n", excl[i]);
+                return 2;
+            }
+        }
+        if (!configured_imsi(excl[i])) {
+            fprintf(stderr, "error: migrate: not configured under %s: %s\n", conf_dir(),
+                    excl[i]);
+            return 2;
+        }
+    }
+    for (size_t j = 0; j < nl; j++) {
+        if (!configured_imsi(lines[j].imsi)) {
+            fprintf(stderr, "error: migrate: not configured under %s: %s\n", conf_dir(),
+                    lines[j].imsi);
+            return 2;
+        }
+    }
+    bool mig_done = false;
+    usim_refusal_capture(why, sizeof(why));
+    enum usim_st_err r = usim_registry_meta_state(&g_p, &mig_done);
+    usim_refusal_capture(NULL, 0);
+    if (r == USIM_ST_OK && mig_done) {
+        fprintf(stderr, "error: registered: migration is already done on this host "
+                "(one shot); nothing changed\n");
+        return 1;
+    }
+    if (r != USIM_ST_OK)
+        return done(r, why[0] ? why : r == USIM_ST_MIGRATION_PENDING ?
+                    "registry.meta is missing: run vlte usim setup-host (root) first" :
+                    "registry.meta is invalid: vlte usim recover --rebuild-registry confirm "
+                    "(root)", "");
+    /* Each configured USIM: its entry decides. */
+    bool seed[INST_MAX] = { false }, skipped_any = false;
+    char unlisted[1024] = "";
+    for (size_t i = 0; i < g_n; i++) {
+        struct inst *in = &g_inst[i];
+        const char *imsi = in->cfg.sim.imsi;
+        bool listed = false, excluded = false;
+        for (size_t j = 0; j < nl; j++)
+            listed |= !strcmp(lines[j].imsi, imsi);
+        for (size_t j = 0; j < ne; j++)
+            excluded |= !strcmp(excl[j], imsi);
+        enum usim_origin origin = USIM_ORIGIN_NEW_DECLARED;
+        why[0] = '\0';
+        usim_refusal_capture(why, sizeof(why));
+        r = usim_registry_entry_check(&g_p, imsi, in->id, &origin);
+        usim_refusal_capture(NULL, 0);
+        if (r == USIM_ST_NEVER_PROVISIONED) {
+            if (listed) {
+                seed[i] = true;
+            } else if (!excluded) {
+                size_t u = strlen(unlisted);
+                snprintf(unlisted + u, sizeof(unlisted) - u, "%s%s", u ? ", " : "", imsi);
+            }
+            continue;
+        }
+        if (r != USIM_ST_OK) {
+            fprintf(stderr, "error: %s: imsi %s (instance %s) has a registry entry that is "
+                    "not its valid entry: vlte usim evict %s confirm (root) first, then list "
+                    "or exclude it; nothing changed\n", usim_st_err_name(r), imsi, in->name,
+                    imsi);
+            return 1;
+        }
+        const char *on = usim_origin_name(origin);
+        if (excluded) {
+            fprintf(stderr, "error: registered: imsi %s is already provisioned (origin %s): "
+                    "it is never excluded (it would be unblocked by a rebuild): drop "
+                    "--exclude %s; nothing changed\n", imsi, on, imsi);
+            return 1;
+        }
+        if (origin == USIM_ORIGIN_MIGRATED && !resume) {
+            fprintf(stderr, "error: registered: a partial migrate is in place (imsi %s is "
+                    "migrated, migration is not done): complete it with vlte usim migrate "
+                    "--resume, with the same SQN file and options; nothing changed\n",
+                    imsi);
+            return 1;
+        }
+        if (listed && origin != USIM_ORIGIN_MIGRATED) {
+            fprintf(stderr, "error: registered: imsi %s is already provisioned (origin %s): "
+                    "remove it from %s (it is neither seeded nor excluded); nothing "
+                    "changed\n", imsi, on, sqn_file);
+            return 1;
+        }
+        if (listed)
+            skipped_any = true;
+    }
+    if (unlisted[0]) {
+        fprintf(stderr, "error: migrate: configured but neither in %s nor --exclude: %s\n",
+                sqn_file, unlisted);
+        return 2;
+    }
+    if (resume && !skipped_any) {
+        fprintf(stderr, "error: migrate --resume: no partial migrate here (no listed USIM is "
+                "migrated): run vlte usim migrate without --resume; nothing changed\n");
+        return 1;
+    }
+    /* G5 */
+    if (migrate_stopped() != 0)
+        return 1;
+    /* Every state directory to seed, before any write: root never creates
+     * one. */
+    char missing[1024] = "";
+    for (size_t i = 0; i < g_n; i++) {
+        struct stat st;
+        if (seed[i] && (lstat(g_inst[i].state_dir, &st) != 0 || !S_ISDIR(st.st_mode))) {
+            size_t u = strlen(missing);
+            snprintf(missing + u, sizeof(missing) - u, "%s%s (%s)", u ? ", " : "",
+                     g_inst[i].name, g_inst[i].state_dir);
+        }
+    }
+    if (missing[0]) {
+        fprintf(stderr, "error: perm: migrate: these state directories must exist (not a "
+                "link): %s: root does not create them: start each instance once; nothing "
+                "changed\n", missing);
+        return 1;
+    }
+    /* The report of what is neither seeded nor excluded. */
+    for (size_t i = 0; i < g_n; i++) {
+        enum usim_origin origin;
+        bool listed = false;
+        for (size_t j = 0; j < nl; j++)
+            listed |= !strcmp(lines[j].imsi, g_inst[i].cfg.sim.imsi);
+        if (seed[i] || usim_registry_entry_check(&g_p, g_inst[i].cfg.sim.imsi, g_inst[i].id,
+                                                 &origin) != USIM_ST_OK)
+            continue;
+        if (listed)
+            printf("imsi %s: already migrated: skipped\n", g_inst[i].cfg.sim.imsi);
+        else
+            printf("imsi %s: already provisioned (origin %s): neither seeded nor excluded\n",
+                   g_inst[i].cfg.sim.imsi, usim_origin_name(origin));
+    }
+    /* Seeding, in the file's order; the value as the core gave it
+     * (next-to-use is never decremented: a one-step error is a resync). */
+    for (size_t j = 0; j < nl; j++) {
+        struct inst *in = configured_imsi(lines[j].imsi);
+        uint8_t sqn[6];
+        size_t k = (size_t)(in - g_inst);
+        if (!seed[k])
+            continue;
+        unhex(lines[j].sqn_hex, sqn, sizeof(sqn));
+        if (provision(in, USIM_PROV_MIGRATE, sqn, sources[j], "") != 0) {
+            fprintf(stderr, "error: migrate stopped at imsi %s: migration not done: once "
+                    "the cause is fixed, vlte usim migrate --resume with the same SQN file "
+                    "and options\n", lines[j].imsi);
+            return 1;
+        }
+        printf("imsi %s: migrated\n", lines[j].imsi);
+    }
+    const char *mig[SQN_LINES];
+    for (size_t j = 0; j < nl; j++)
+        mig[j] = lines[j].imsi;
+    why[0] = '\0';
+    usim_refusal_capture(why, sizeof(why));
+    r = usim_registry_migrate_commit(&g_p, mig, nl, excl, ne);
+    usim_refusal_capture(NULL, 0);
+    return done(r, why, "migration done");
 }
 
 static int confirmed(int argc, char **argv, int want)
@@ -365,44 +957,8 @@ static int verb(int argc, char **argv)
         return done(r, why, "evicted: that USIM's lease is unknown, only reprovision "
                     "--new-secrets brings it back");
     }
-    if (!strcmp(v, "migrate-usim")) {
-        uint8_t sqn[6];
-
-        if (!confirmed(argc, argv, 5))
-            return 2;
-        if (need_root(v))
-            return 1;
-        if (!(in = one(argv[1])))
-            return 2;
-        if (unhex(argv[2], sqn, sizeof(sqn))) {
-            fprintf(stderr, "error: SQN_HEX: 12 hex digits\n");
-            return 2;
-        }
-        return provision(in, USIM_PROV_MIGRATE, sqn, argv[3], "migrated");
-    }
-    if (!strcmp(v, "migrate-commit")) {
-        const char *mig[INST_MAX * 4], *exc[INST_MAX * 4];
-        size_t nm = 0, ne = 0;
-
-        if (argc < 2 || strcmp(argv[argc - 1], "confirm") || (argc - 2) % 2)
-            return usage();
-        for (int i = 1; i < argc - 1; i += 2) {
-            if (!usim_imsi_ok(argv[i + 1]) || nm >= INST_MAX * 4 || ne >= INST_MAX * 4)
-                return usage();
-            if (!strcmp(argv[i], "--migrated"))
-                mig[nm++] = argv[i + 1];
-            else if (!strcmp(argv[i], "--excluded"))
-                exc[ne++] = argv[i + 1];
-            else
-                return usage();
-        }
-        if (need_root(v))
-            return 1;
-        usim_refusal_capture(why, sizeof(why));
-        r = usim_registry_migrate_commit(&g_p, mig, nm, exc, ne);
-        usim_refusal_capture(NULL, 0);
-        return done(r, why, "migration done");
-    }
+    if (!strcmp(v, "migrate"))
+        return migrate(argc, argv);
     return usage();
 }
 
@@ -473,12 +1029,18 @@ int main(int argc, char **argv)
     bool user_verb = !strcmp(v, "recover") && !rebuild;
     if (!user_verb && need_root(v))
         return 1;
+    if (!strcmp(v, "migrate") && g_n) {
+        fprintf(stderr, "error: migrate reads every configured instance itself (%s): "
+                "give no --config\n", conf_dir());
+        return 2;
+    }
     for (size_t k = 0; k < g_n; k++) {
         if (!g_inst[k].name)
             return usage();
         /* The rebuild never needs a state directory (review I-5): it reads
          * the registry only, and a state file where one is found. */
-        if ((rc = load(&g_inst[k], user_verb && !is_root(), is_root() && !rebuild)) != 0)
+        if ((rc = load(&g_inst[k], user_verb && !is_root(), is_root() && !rebuild,
+                       false)) != 0)
             return rc;
     }
     return verb(argc - i, argv + i);

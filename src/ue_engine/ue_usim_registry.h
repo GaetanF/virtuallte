@@ -134,6 +134,18 @@ struct usim_rebuild_report {
     unsigned other_entries; /* entries no configured USIM proves: left untouched */
 };
 
+/* The registry entry of one configured USIM, as root reads it (any owner):
+ * OK when it is a valid entry (a regular 0600 file with one link, readable,
+ * of this IMSI and of identity id; its origin in *origin, may be NULL),
+ * NEVER_PROVISIONED when there is none, IDENTITY when it is another USIM's,
+ * REGISTRY or PERM when it is unreadable or not a regular 0600 file. */
+enum usim_st_err usim_registry_entry_check(const struct usim_paths *p, const char *imsi,
+                                           const uint8_t id[16], enum usim_origin *origin);
+
+/* registry.meta as it stands: OK (sound; *migration_done set),
+ * MIGRATION_PENDING (absent) or REGISTRY (invalid). Reads only. */
+enum usim_st_err usim_registry_meta_state(const struct usim_paths *p, bool *migration_done);
+
 /* vlte usim recover --rebuild-registry (root, amendment 2026-12-14 case 3).
  * Only when registry.meta is missing or invalid. A missing registry.meta
  * with no entry and no state file of a configured USIM (cfg[i].state_dir)

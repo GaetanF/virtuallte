@@ -8,13 +8,11 @@ canonical paths, the group and root itself are checked in the Lima VM
 (tests/ue_usim_state_test as root, plan S3-5e)."""
 
 import hashlib
-import io
 import os
 import stat
 import subprocess
 import sys
 import unittest
-from contextlib import redirect_stderr, redirect_stdout
 from unittest import mock
 
 from fake_ctl import FakeServer, rmtree, short_tmpdir
@@ -24,7 +22,7 @@ TOP = os.path.normpath(os.path.join(HERE, "..", ".."))
 TOOL = os.path.join(TOP, "tools", "vlte")
 ADMIN = os.path.join(TOP, "tests", "virtuallte-usim-test")
 sys.path.insert(0, os.path.join(TOP, "tools", "python"))
-from vlte import cli, usim  # noqa: E402
+from vlte import usim  # noqa: E402
 
 IMSI1, IMSI2 = "001010000000001", "001010000000002"
 K1 = "00112233445566778899aabbccddeeff"
@@ -51,8 +49,13 @@ class UsimHost(unittest.TestCase):
             os.makedirs(path, mode=0o700)
         self.env = dict(os.environ, VLTE_CONF_DIR=self.conf, VLTE_USIM_ADMIN=ADMIN,
                         VLTE_USIM_TEST_ROOT=self.reg, XDG_STATE_HOME=self.state,
-                        VLTE_RUNTIME_DIR=self.run_dir)
-        self.env.pop("VLTE_USIM_TEST_META_UID", None)
+                        VLTE_RUNTIME_DIR=self.run_dir, VLTE_USIM_TEST_CONF_DIR=self.conf)
+        # The test build's liveness probes (G5) answer "none" unless a test
+        # injects a unit or a process name: a daemon running on the test
+        # host must not decide these tests; the control sockets stay real,
+        # under VLTE_RUNTIME_DIR.
+        for var in ("VLTE_USIM_TEST_META_UID", "VLTE_USIM_TEST_UNITS", "VLTE_USIM_TEST_PROC"):
+            self.env.pop(var, None)
         self.env.pop("STATE_DIRECTORY", None)
         self.env.pop("VLTE_INSTANCE", None)
         self.write_conf("ue1", IMSI1, K1)
@@ -67,33 +70,21 @@ class UsimHost(unittest.TestCase):
             fh.write(conf_text(imsi, key))
 
     def vlte(self, *words, env=None, ok=None):
-        if "migrate" in words:
-            proc = self.vlte_in_process(words, env)
-        else:
-            proc = subprocess.run([sys.executable, TOOL] + list(words),
-                                  env=dict(self.env, **(env or {})),
-                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                  universal_newlines=True, timeout=60)
+        proc = subprocess.run([sys.executable, TOOL] + list(words),
+                              env=dict(self.env, **(env or {})),
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              universal_newlines=True, timeout=60)
         if ok is not None:
             self.assertEqual(proc.returncode == 0, ok,
                              "%s: rc %d\n%s%s" % (words, proc.returncode,
                                                    proc.stdout, proc.stderr))
         return proc
 
-    def vlte_in_process(self, words, env):
-        """migrate in this process, its liveness probes of the host (units,
-        virtuallte processes) answering "none": a daemon running on the
-        test host must not decide these tests (UsimMigrateLogic covers the
-        probes; the control sockets stay real, under VLTE_RUNTIME_DIR).
-        virtuallte-usim itself still runs as a separate process."""
-        out, err = io.StringIO(), io.StringIO()
-        with mock.patch.dict(os.environ, dict(self.env, **(env or {})), clear=True), \
-                mock.patch.object(usim, "active_units", lambda: []), \
-                mock.patch.object(usim, "live_pids", lambda: []), \
-                redirect_stdout(out), redirect_stderr(err):
-            code = cli.main(list(words))
-        return subprocess.CompletedProcess(list(words), code, out.getvalue(),
-                                           err.getvalue())
+    def admin(self, *words, env=None):
+        """virtuallte-usim itself (no vlte in front)."""
+        return subprocess.run([ADMIN] + list(words), env=dict(self.env, **(env or {})),
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              universal_newlines=True, timeout=60)
 
     def not_root(self):
         return {"VLTE_USIM_TEST_META_UID": str(os.geteuid() + 1)}
@@ -345,21 +336,158 @@ class UsimHost(unittest.TestCase):
             proc = self.refused_unchanged(*self.migrate_words(), code=1)
         self.assertIn("control socket", proc.stderr)
 
-    def test_usim_migrate_partial_refused_on_rerun(self):
-        """The second USIM is refused (its state directory is missing):
-        the first is migrated, migration is not done, and a re-run is
-        refused naming the state found (no silent resume)."""
+    def partial_migrate(self):
+        """ue2's state directory refuses the write (not root here), after
+        every check passed: ue1 is migrated, ue2 is not, migration is not
+        done."""
+        if os.geteuid() == 0:
+            self.skipTest("root writes into a 0500 directory")
+        self.setup_host()
+        self.migrate_file({IMSI1: "000000001000", IMSI2: "000000002000"})
+        os.chmod(self.state_dir("ue2"), 0o500)
+        self.addCleanup(os.chmod, self.state_dir("ue2"), 0o700)
+        proc = self.vlte(*self.migrate_words(), ok=False)
+        self.assertEqual(proc.returncode, 1, proc.stderr)
+        self.assertIn("migration not done", proc.stderr)
+        self.assertIn("--resume", proc.stderr)
+        self.assertEqual(len(self.entries()), 1)
+        os.chmod(self.state_dir("ue2"), 0o700)
+
+    def test_usim_migrate_partial_then_resume(self):
+        """Review M-3: a partial migrate is completed by --resume (the
+        migrated USIM skipped, the other seeded, migration done last); a
+        plain re-run stays refused, naming --resume."""
+        self.partial_migrate()
+        proc = self.refused_unchanged(*self.migrate_words(), code=1)
+        self.assertIn("--resume", proc.stderr)
+        self.assertIn(IMSI1, proc.stderr)
+        proc = self.vlte(*self.migrate_words("--resume"), ok=True)
+        self.assertIn("imsi %s: already migrated: skipped" % IMSI1, proc.stdout)
+        self.assertIn("imsi %s: migrated" % IMSI2, proc.stdout)
+        self.assertIn("migration done", proc.stdout)
+        self.assertEqual(len(self.entries()), 2)
+        for words in (self.migrate_words(), self.migrate_words("--resume")):
+            proc = self.refused_unchanged(*words, code=1)
+            self.assertIn("already done", proc.stderr)
+
+    def test_usim_migrate_resume_refused_when_a_guard_fails(self):
+        """Review I-4: --resume passes G4, G5 and G11 again, in
+        virtuallte-usim; each refusal leaves the durable tree as it was."""
+        self.partial_migrate()
+        # G11: no note for unverified semantics.
+        proc = self.refused_unchanged(*self.migrate_words("--resume", note=None), code=2)
+        self.assertIn("--semantics-verified-by", proc.stderr)
+        # G4: ue2 neither listed nor excluded; an unconfigured IMSI.
+        self.migrate_file({IMSI1: "000000001000"})
+        proc = self.refused_unchanged(*self.migrate_words("--resume"), code=2)
+        self.assertIn(IMSI2, proc.stderr)
+        self.migrate_file({IMSI1: "000000001000", IMSI2: "000000002000",
+                           "001010000000009": "000000001000"})
+        self.refused_unchanged(*self.migrate_words("--resume"), code=2)
+        self.migrate_file({IMSI1: "000000001000", IMSI2: "000000002000"})
+        # G5: an active unit, a live process (this test's own sleep, its
+        # name given to the probe in place of virtuallte), an answering
+        # control socket.
+        live = subprocess.Popen(["/bin/sleep", "60"])
+        self.addCleanup(live.wait)
+        self.addCleanup(live.kill)
+        for env in ({"VLTE_USIM_TEST_UNITS": "virtuallte@ue2.service"},
+                    {"VLTE_USIM_TEST_PROC": "sleep"}):
+            proc = self.refused_unchanged(*self.migrate_words("--resume"), env=env,
+                                          code=1)
+            self.assertIn("stop every instance", proc.stderr)
+        with FakeServer(self.run_dir, "ue2", hello={"event": "x"}):
+            proc = self.refused_unchanged(*self.migrate_words("--resume"), code=1)
+        self.assertIn("control socket", proc.stderr)
+        # A state directory missing: checked before any write.
+        rmtree(self.state_dir("ue2"))
+        proc = self.refused_unchanged(*self.migrate_words("--resume"), code=1)
+        self.assertIn("must exist", proc.stderr)
+        os.makedirs(self.state_dir("ue2"), mode=0o700)
+        # Not root.
+        self.refused_unchanged(*self.migrate_words("--resume"), env=self.not_root(),
+                               code=1)
+        self.vlte(*self.migrate_words("--resume"), ok=True)
+
+    def test_usim_migrate_resume_without_partial_refused(self):
+        self.setup_host()
+        self.migrate_file({IMSI1: "000000001000", IMSI2: "000000002000"})
+        proc = self.refused_unchanged(*self.migrate_words("--resume"), code=1)
+        self.assertIn("no partial migrate", proc.stderr)
+
+    def test_usim_migrate_checks_every_state_dir_before_any_write(self):
+        """Review I-4: a missing state directory (the second one) refuses
+        before the first USIM is seeded."""
         self.setup_host()
         rmtree(self.state_dir("ue2"))
         self.migrate_file({IMSI1: "000000001000", IMSI2: "000000002000"})
-        proc = self.vlte(*self.migrate_words(), ok=False)
-        self.assertEqual(proc.returncode, 1)
-        self.assertIn("migration not done", proc.stderr)
-        self.assertEqual(len(self.entries()), 1)
-        os.makedirs(self.state_dir("ue2"), mode=0o700)
         proc = self.refused_unchanged(*self.migrate_words(), code=1)
-        self.assertIn("registered", proc.stderr)
-        self.assertIn(IMSI1, proc.stderr)
+        self.assertIn("ue2", proc.stderr)
+        self.assertEqual(self.entries(), [])
+
+    def test_usim_migrate_guards_are_virtuallte_usims(self):
+        """Review I-4: virtuallte-usim migrate, called without vlte,
+        enforces G4, G5 and G11 itself; the raw steps are gone."""
+        self.setup_host()
+        self.migrate_file({IMSI1: "000000001000", IMSI2: "000000002000"})
+        base = ["migrate", "--sqn-file", self.sqn_file]
+        note = ["--semantics-verified-by", "lab"]
+        before = self.tree()
+        for words, env, code, text in (
+                (base + ["confirm"], None, 2, "--semantics-verified-by"),
+                (["migrate", "--sqn-file", self.sqn_file + ".1"] + note + ["confirm"], None,
+                 1, "sqn-file"),
+                (base + note + ["--exclude", IMSI1, "confirm"], None, 2, "both listed"),
+                (base + note + ["confirm"], {"VLTE_USIM_TEST_UNITS": "virtuallte@ue1.service"},
+                 1, "stop every instance"),
+                (["--config", os.path.join(self.conf, "ue1.conf"), "--instance", "ue1"] +
+                 base + note + ["confirm"], None, 2, "no --config"),
+                (["migrate-usim", IMSI1, "000000001000", "open5gs", "confirm"], None, 2, "usage"),
+                (["migrate-commit", "--migrated", IMSI1, "confirm"], None, 2, "usage")):
+            proc = self.admin(*words, env=env)
+            self.assertEqual(proc.returncode, code, (words, proc.stderr))
+            self.assertIn(text, proc.stderr)
+            self.assertEqual(self.tree(), before, words)
+        with open(self.sqn_file, "w") as fh:
+            fh.write("%s 000000001000 last-used open5gs\n" % IMSI1)
+        proc = self.admin(*(base + note + ["confirm"]))
+        self.assertEqual(proc.returncode, 2, proc.stderr)
+        self.assertIn(IMSI2, proc.stderr)
+        self.assertEqual(self.tree(), before)
+
+    def test_usim_migrate_never_excludes_a_provisioned_usim(self):
+        """Review I-1 (the review's exp-py-2): a USIM provisioned before the
+        migration is never excluded (it would be blocked, then unblocked by
+        a rebuild); unlisted, it is reported already provisioned, neither
+        seeded nor excluded, and a rebuild keeps every block."""
+        self.setup_host()
+        self.vlte("usim", "provision", "--new-usim", IMSI1, "confirm", ok=True)
+        self.migrate_file({IMSI2: "000000002000"})
+        proc = self.refused_unchanged(*self.migrate_words("--exclude", IMSI1), code=1)
+        self.assertIn("never excluded", proc.stderr)
+        # Listed: it is not seeded again.
+        self.migrate_file({IMSI1: "000000001000", IMSI2: "000000002000"})
+        proc = self.refused_unchanged(*self.migrate_words(), code=1)
+        self.assertIn("already provisioned", proc.stderr)
+        self.migrate_file({IMSI2: "000000002000"})
+        proc = self.vlte(*self.migrate_words(), ok=True)
+        self.assertIn("imsi %s: already provisioned (origin new-declared): neither seeded "
+                      "nor excluded" % IMSI1, proc.stdout)
+        self.assertEqual(len(self.entries()), 2)
+        os.unlink(os.path.join(self.reg, "registry", "registry.meta"))
+        self.vlte("usim", "recover", "--rebuild-registry", "confirm", ok=True)
+        self.vlte("-i", "ue1", "usim", "recover", "confirm", ok=True)
+
+    def test_usim_migrate_block_survives_a_rebuild(self):
+        """Review I-1: an excluded (blocked) USIM has no entry, so a rebuilt
+        registry never lifts its block: it stays refused."""
+        self.setup_host()
+        self.migrate_file({IMSI1: "000000001000"})
+        self.vlte(*self.migrate_words("--exclude", IMSI2), ok=True)
+        os.unlink(os.path.join(self.reg, "registry", "registry.meta"))
+        self.vlte("usim", "recover", "--rebuild-registry", "confirm", ok=True)
+        self.refused_unchanged("usim", "provision", "--new-usim", IMSI2, "confirm", code=1)
+        self.refused_unchanged("-i", "ue2", "usim", "recover", "confirm", code=1)
 
     def test_root_needs_the_state_dir_and_takes_state_dir(self):
         """Root never creates an instance's state directory; --state-dir
@@ -504,7 +632,6 @@ class UsimHost(unittest.TestCase):
         self.refused_unchanged("usim", "provision", "--new-usim", IMSI2, "confirm",
                                code=1)
 
-
     def test_usim_rebuild_needs_no_state_dir(self):
         """Review I-5: the rebuild reads the registry (and a state file
         where one is found): a configured instance whose state directory
@@ -550,7 +677,9 @@ class ProductionAdmin(unittest.TestCase):
             self.skipTest("virtuallte-usim not built (needs libcrypto >= 3.0)")
         with open(prod, "rb") as fh:
             data = fh.read()
-        for seam in (b"VLTE_USIM_TEST_ROOT", b"VLTE_USIM_TEST_META_UID"):
+        for seam in (b"VLTE_USIM_TEST_ROOT", b"VLTE_USIM_TEST_META_UID",
+                     b"VLTE_USIM_TEST_CONF_DIR", b"VLTE_USIM_TEST_UNITS",
+                     b"VLTE_USIM_TEST_PROC"):
             self.assertNotIn(seam, data)
         with open(ADMIN, "rb") as fh:
             self.assertIn(b"VLTE_USIM_TEST_ROOT", fh.read())
@@ -560,71 +689,6 @@ class ProductionAdmin(unittest.TestCase):
             os.environ.pop("VLTE_USIM_ADMIN", None)
             path = usim.admin_path()
         self.assertIn(path, (usim.SYSTEM_ADMIN, os.path.join(TOP, "virtuallte-usim")))
-
-
-class UsimMigrateLogic(unittest.TestCase):
-    """The checks vlte usim migrate makes before any write (G4, G5, G11)."""
-
-    def setUp(self):
-        self.root = short_tmpdir()
-        self.addCleanup(rmtree, self.root)
-        os.makedirs(os.path.join(self.root, "etc"))
-        for name, imsi in (("ue1", IMSI1), ("ue2", IMSI2)):
-            with open(os.path.join(self.root, "etc", name + ".conf"), "w") as fh:
-                fh.write(conf_text(imsi, K1))
-        self.sqn = os.path.join(self.root, "sqn.txt")
-        with open(self.sqn, "w") as fh:
-            fh.write("%s 0000000012c0 next-to-use open5gs\n" % IMSI1)
-            fh.write("%s 0000000022c0 last-used open5gs\n" % IMSI2)
-        patcher = mock.patch.dict(os.environ, {"VLTE_CONF_DIR": os.path.join(
-            self.root, "etc"), "VLTE_RUNTIME_DIR": os.path.join(self.root, "run")})
-        patcher.start()
-        self.addCleanup(patcher.stop)
-        self.calls = []
-
-    def fake_admin(self, words, insts=()):
-        self.calls.append((list(words), list(insts)))
-        return 0
-
-    def migrate(self, units=(), pids=()):
-        words = ["migrate", "--sqn-file", self.sqn, "--semantics-verified-by", "lab",
-                 "confirm"]
-        err = io.StringIO()
-        with mock.patch.object(usim, "run_admin", self.fake_admin), \
-                mock.patch.object(usim, "active_units", lambda: list(units)), \
-                mock.patch.object(usim, "live_pids", lambda: list(pids)), \
-                redirect_stderr(err), redirect_stdout(io.StringIO()):
-            rc = usim.main(words, usim.Args())
-        return rc, err.getvalue()
-
-    def test_usim_migrate_next_to_use_not_decremented(self):
-        rc, _ = self.migrate()
-        self.assertEqual(rc, 0)
-        seeds = {call[0][1]: call[0][2] for call in self.calls
-                 if call[0][0] == "migrate-usim"}
-        self.assertEqual(seeds, {IMSI1: "0000000012c0", IMSI2: "0000000022c0"})
-        sources = {call[0][1]: call[0][3] for call in self.calls
-                   if call[0][0] == "migrate-usim"}
-        self.assertIn("next-to-use", sources[IMSI1])
-        self.assertEqual(self.calls[-1][0][0], "migrate-commit")   # last
-
-    def test_usim_migrate_refused_when_instances_running(self):
-        for units, pids in ((["virtuallte@ue1.service"], []), ([], ["4242"])):
-            self.calls = []
-            rc, err = self.migrate(units=units, pids=pids)
-            self.assertEqual(rc, 1)
-            self.assertIn("stop every instance", err)
-            self.assertEqual(self.calls, [])
-
-    def test_usim_migrate_stops_at_first_refusal_without_commit(self):
-        def refuse_second(words, insts=()):
-            self.calls.append((list(words), list(insts)))
-            return 1 if len(self.calls) == 2 else 0
-        self.fake_admin = refuse_second
-        rc, err = self.migrate()
-        self.assertEqual(rc, 1)
-        self.assertNotIn("migrate-commit", [call[0][0] for call in self.calls])
-        self.assertIn("migration not done", err)
 
 
 class UsimCtl(unittest.TestCase):

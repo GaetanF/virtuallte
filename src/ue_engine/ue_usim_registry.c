@@ -1180,6 +1180,37 @@ static enum usim_st_err entry_valid(const struct usim_host *h, const char name[3
     return r;
 }
 
+enum usim_st_err usim_registry_entry_check(const struct usim_paths *p, const char *imsi,
+                                           const uint8_t id[16], enum usim_origin *origin)
+{
+    if (!p || !usim_imsi_ok(imsi) || !id)
+        return USIM_ST_BASE;
+    struct usim_host h;
+    enum usim_st_err r = usim_host_open(p, &h);
+    if (r != USIM_ST_OK)
+        return r;
+    char name[33];
+    usim_state_name(imsi, name);
+    r = entry_valid(&h, name, imsi, id, NULL, origin);
+    usim_host_close(&h);
+    return r;
+}
+
+enum usim_st_err usim_registry_meta_state(const struct usim_paths *p, bool *migration_done)
+{
+    struct usim_host h;
+    struct usim_meta m;
+    enum usim_st_err r = usim_host_open(p, &h);
+    if (r != USIM_ST_OK)
+        return r;
+    r = usim_meta_read(&h, &m);
+    if (migration_done)
+        *migration_done = r == USIM_ST_OK && m.migration_done;
+    usim_meta_free(&m);
+    usim_host_close(&h);
+    return r;
+}
+
 /* True when a configured USIM's state directory holds its state file
  * (whatever it holds): a USIM state exists on this host. */
 static bool cfg_state_exists(const struct usim_configured *c)
