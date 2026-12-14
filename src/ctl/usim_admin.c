@@ -801,6 +801,24 @@ static int migrate(int argc, char **argv)
             printf("imsi %s: already provisioned (origin %s): neither seeded nor excluded\n",
                    g_inst[i].cfg.sim.imsi, usim_origin_name(origin));
     }
+#ifdef USIM_STATE_TESTING
+    /* Test build only: VLTE_USIM_TEST_SEED_FAIL=STEP:N fails the Nth STEP
+     * of the seeding (an I/O error after every check passed), so a test
+     * can make a partial migrate, as root too. */
+    const char *sf = getenv("VLTE_USIM_TEST_SEED_FAIL");
+    if (sf && sf[0]) {
+        static const struct { const char *name; int op; } steps[] = {
+            { "lock_instance", UT_LOCK_INSTANCE }, { "entry_tmp", UT_ENTRY_TMP },
+            { "state_tmp", UT_STATE_TMP },
+        };
+        const char *colon = strchr(sf, ':');
+        usim_test_reset();
+        for (size_t k = 0; colon && k < sizeof(steps) / sizeof(steps[0]); k++)
+            if ((size_t)(colon - sf) == strlen(steps[k].name) &&
+                !strncmp(sf, steps[k].name, (size_t)(colon - sf)))
+                usim_test_fail(steps[k].op, atoi(colon + 1), false);
+    }
+#endif
     /* Seeding, in the file's order; the value as the core gave it
      * (next-to-use is never decremented: a one-step error is a resync). */
     size_t seeded = 0;
@@ -838,6 +856,42 @@ static int migrate(int argc, char **argv)
     usim_refusal_capture(NULL, 0);
     return done(r, why, "migration done");
 }
+
+#ifdef USIM_STATE_TESTING
+/* Test build only: test-aka SEQ, one AKA as the daemon makes it on this
+ * instance's USIM state (IND 0, a RAND derived from SEQ): "fresh: accepted"
+ * (0), the verdict (1), or the open refusal (1). */
+static int test_aka(struct inst *in, const char *seq_s)
+{
+    char why[2048] = "";
+    struct usim_paths p = g_p;
+    struct usim_state *st = NULL;
+    uint64_t seq = strtoull(seq_s, NULL, 10), v = seq << 5;
+    uint8_t rand[16] = { 0x7e }, sqn[6];
+
+    for (int i = 0; i < 6; i++)
+        sqn[i] = (uint8_t)(v >> (8 * (5 - i)));
+    for (int i = 0; i < 8; i++)
+        rand[8 + i] = (uint8_t)(seq >> (8 * i));
+    p.state_dir = in->state_dir;
+    usim_refusal_capture(why, sizeof(why));
+    enum usim_st_err r = usim_state_open(&st, &p, in->cfg.sim.imsi, in->id);
+    usim_refusal_capture(NULL, 0);
+    if (r != USIM_ST_OK)
+        return done(r, why, "");
+    enum usim_chal c = usim_state_check(st, rand, sqn, NULL);
+    int rc = 1;
+    if (c == USIM_CHAL_FRESH && usim_state_accept(st, rand, sqn, USIM_USE_NAS) == USIM_ST_OK) {
+        printf("fresh: accepted\n");
+        rc = 0;
+    } else {
+        printf("%s\n", c == USIM_CHAL_FRESH ? "fresh: accept failed" :
+               c == USIM_CHAL_RAND_SEEN ? "rand_seen" : "sync_failure");
+    }
+    usim_state_close(st);
+    return rc;
+}
+#endif
 
 static int confirmed(int argc, char **argv, int want)
 {
@@ -970,6 +1024,10 @@ static int verb(int argc, char **argv)
     }
     if (!strcmp(v, "migrate"))
         return migrate(argc, argv);
+#ifdef USIM_STATE_TESTING
+    if (!strcmp(v, "test-aka") && argc == 2 && (in = one(NULL)))
+        return test_aka(in, argv[1]);
+#endif
     return usage();
 }
 

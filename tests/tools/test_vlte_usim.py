@@ -24,9 +24,10 @@ ADMIN = os.path.join(TOP, "tests", "virtuallte-usim-test")
 sys.path.insert(0, os.path.join(TOP, "tools", "python"))
 from vlte import usim  # noqa: E402
 
-IMSI1, IMSI2 = "001010000000001", "001010000000002"
+IMSI1, IMSI2, IMSI3 = "001010000000001", "001010000000002", "001010000000003"
 K1 = "00112233445566778899aabbccddeeff"
 K2 = "ffeeddccbbaa99887766554433221100"
+K3 = "0123456789abcdef0123456789abcdef"
 OPC = "000102030405060708090a0b0c0d0e0f"
 
 
@@ -336,22 +337,40 @@ class UsimHost(unittest.TestCase):
             proc = self.refused_unchanged(*self.migrate_words(), code=1)
         self.assertIn("control socket", proc.stderr)
 
-    def partial_migrate(self):
-        """ue2's state directory refuses the write (not root here), after
-        every check passed: ue1 is migrated, ue2 is not, migration is not
-        done."""
-        if os.geteuid() == 0:
-            self.skipTest("root writes into a 0500 directory")
+    def partial_migrate(self, lines=None, fail="lock_instance:2"):
+        """Every check passes, then a seeding step fails (the test build
+        injects an I/O error, VLTE_USIM_TEST_SEED_FAIL, so this runs as root
+        too, re-review R-M9). By default the second USIM's instance lock
+        fails, before the module records it: ue1 is migrated, ue2 is not,
+        migration is not done."""
         self.setup_host()
-        self.migrate_file({IMSI1: "000000001000", IMSI2: "000000002000"})
-        os.chmod(self.state_dir("ue2"), 0o500)
-        self.addCleanup(os.chmod, self.state_dir("ue2"), 0o700)
-        proc = self.vlte(*self.migrate_words(), ok=False)
+        self.migrate_file(lines or {IMSI1: "000000001000", IMSI2: "000000002000"})
+        proc = self.vlte(*self.migrate_words(), env={"VLTE_USIM_TEST_SEED_FAIL": fail},
+                         ok=False)
         self.assertEqual(proc.returncode, 1, proc.stderr)
         self.assertIn("migration not done", proc.stderr)
         self.assertIn("--resume", proc.stderr)
-        self.assertEqual(len(self.entries()), 1)
-        os.chmod(self.state_dir("ue2"), 0o700)
+        if lines is None:
+            self.assertEqual(len(self.entries()), 1)
+        return proc
+
+    def entry_of(self, imsi):
+        name = hashlib.sha256(b"VirtualLTE/usim-name\x00\x01" +
+                              imsi.encode()).hexdigest()[:32]
+        return os.path.join(self.reg, "registry", "entry-" + name)
+
+    def lose(self, name, imsi):
+        """The entry and the state of one USIM lost (registry.meta kept)."""
+        os.unlink(self.entry_of(imsi))
+        for fname in self.state_files(name):
+            os.unlink(os.path.join(self.state_dir(name), fname))
+
+    def aka(self, name, seq):
+        """One AKA at SEQ on the instance's USIM state, as its daemon makes
+        it (the test build's test-aka): its output line, or the refusal."""
+        proc = self.admin("--config", os.path.join(self.conf, name + ".conf"),
+                          "--instance", name, "test-aka", str(seq))
+        return proc.returncode, (proc.stdout + proc.stderr).strip()
 
     def test_usim_migrate_partial_then_resume(self):
         """Review M-3: a partial migrate is completed by --resume (the
@@ -413,18 +432,14 @@ class UsimHost(unittest.TestCase):
         """The first USIM to seed refuses: nothing is migrated, so the
         refusal names a plain migrate, never --resume (which is refused
         there, "no partial migrate"); the command it names is accepted."""
-        if os.geteuid() == 0:
-            self.skipTest("root writes into a 0500 directory")
         self.setup_host()
         self.migrate_file({IMSI1: "000000001000", IMSI2: "000000002000"})
-        os.chmod(self.state_dir("ue1"), 0o500)
-        self.addCleanup(os.chmod, self.state_dir("ue1"), 0o700)
-        proc = self.vlte(*self.migrate_words(), ok=False)
+        proc = self.vlte(*self.migrate_words(),
+                         env={"VLTE_USIM_TEST_SEED_FAIL": "lock_instance:1"}, ok=False)
         self.assertEqual(proc.returncode, 1, proc.stderr)
         self.assertIn("nothing was migrated", proc.stderr)
         self.assertIn("(no --resume)", proc.stderr)
         self.assertEqual(self.entries(), [])
-        os.chmod(self.state_dir("ue1"), 0o700)
         self.refused_unchanged(*self.migrate_words("--resume"), code=1)
         self.vlte(*self.migrate_words(), ok=True)
 
