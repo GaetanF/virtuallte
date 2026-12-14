@@ -10,9 +10,11 @@
  * the USIM identity (a verifier, never a key), the lease B (every SEQ the UE
  * may accept without a new write is below B), the origin and the state
  * directory of the instance (path, st_dev, st_ino). registry.meta belongs to
- * root, 0644; it holds the format version, the "migration done" flag and the
+ * root, 0644; it holds the format version, the "migration done" flag, the
  * hashes known at migration with their fate (migrated, or excluded and
- * blocked). Only usim_registry_setup_host() creates it.
+ * blocked) and, per hash, the identities ever provisioned under it (a digest
+ * of each verifier, never the verifier) with the lease recorded when one
+ * was retired. Only usim_registry_setup_host() creates it.
  *
  * Writes: a new entry is a unique temporary (O_CREAT|O_EXCL|O_NOFOLLOW),
  * synced, then link() to the final name (fails if it exists), then unlink of
@@ -193,10 +195,18 @@ enum usim_st_err usim_registry_transfer(const struct usim_paths *p, const char *
  * with USIM_ST_REGISTERED. In every case lock-<h> is kept and given to root
  * if a uid other than the entry's owner (any uid, without an entry) owns
  * it; a lock-<h> that is not a regular file with one link is refused
- * (PERM), never removed. The victim's lease is unknown: it gets back only
- * through reprovision --new-secrets (owner ruling 2026-12-14). Refused
- * (USIM_ST_REGISTRY, nothing changed) while registry.meta is missing or
- * invalid: the rebuild comes first (adversarial review A-M2). */
+ * (PERM), never removed. Root's only (PERM otherwise, nothing changed).
+ * The evicted identity retires (fix round 5): when the entry is a valid
+ * one of this IMSI (regular, 0600, one link, readable), registry.meta
+ * records its lease, max(the entry's, the highest SEQ_MS of a readable
+ * state of this IMSI in p->state_dir), after the entry is gone (stopped
+ * in between, the identity stays "lease unknown", never a stale floor);
+ * an unreadable entry gives no identity, nothing is recorded. A new record
+ * past the per-USIM bound is refused (EXHAUSTED) before any change. The
+ * USIM whose entry it was gets back through reprovision --new-secrets
+ * only (owner ruling 2026-12-14). Refused (USIM_ST_REGISTRY, nothing
+ * changed) while registry.meta is missing or invalid: the rebuild comes
+ * first (adversarial review A-M2). */
 enum usim_st_err usim_registry_evict(const struct usim_paths *p, const char *imsi,
                                      const uint8_t id[16]);
 
@@ -215,6 +225,13 @@ enum usim_st_err usim_state_transfer_seed(struct usim_host *h, const char name[3
                                           int lock_fd, int fd, const char *imsi,
                                           const uint8_t id[16], uint64_t lease, uid_t owner,
                                           bool write, uint64_t *new_lease, bool *adopted);
+/* usim_registry_evict's floor (fix round 5), in ue_usim_state.c: the
+ * highest SEQ_MS of a readable state of imsi (whatever its identity) at
+ * state_dir/usim-<h>.state, a regular file; 0 when there is none. With id
+ * and found (each may be NULL): that state's identity, and whether there
+ * is one (the rebuild records it). */
+uint64_t usim_state_seq_floor(const char *state_dir, const char name[33], const char *imsi,
+                              uint8_t id[16], bool *found);
 
 /* Every refusal line of the module (both files): an ERROR naming what
  * resolves the refusal; on a thread inside usim_state_open_quiet(), a DEBUG
@@ -251,7 +268,17 @@ struct usim_meta {
                                    for every hash it did not prove */
     uint32_t n;
     struct usim_meta_hash { uint8_t h[16]; uint8_t fate; } *list;
+    /* The identities provisioned under each hash (fix round 5): vd is
+     * usim_identity_digest(id); lease is USIM_LEASE_UNKNOWN while the
+     * identity may hold the entry (set before its entry is written) or
+     * after it was lost there, else the lease recorded when a root verb
+     * retired it from a valid entry (written after that entry changed). */
+    uint32_t n_ids;
+    struct usim_meta_id { uint8_t h[16]; uint8_t vd[16]; uint64_t lease; } *ids;
 };
+#define USIM_IDS_PER_USIM  16u      /* identities kept per hash, never removed */
+#define USIM_IDS_MAX       65536u   /* identities kept in registry.meta */
+#define USIM_LEASE_UNKNOWN UINT64_MAX
 /* KNOWN: recorded by a root provisioning (provision --new-usim, --lab-zero-sqn,
  * reprovision) before its entry is written, so the loss of that entry is
  * never taken for a USIM never provisioned (case 4, review I-2). */
@@ -259,16 +286,34 @@ enum { USIM_META_MIGRATED = 1, USIM_META_BLOCKED = 2, USIM_META_KNOWN = 3 };
 
 enum usim_st_err usim_host_open(const struct usim_paths *p, struct usim_host *h);
 void usim_host_close(struct usim_host *h);
-/* OK, MIGRATION_PENDING (absent) or REGISTRY (invalid). */
+/* OK, MIGRATION_PENDING (absent) or REGISTRY (invalid, including a
+ * registry.meta of format 1, written before the identities were kept: never
+ * read as an empty history; usim_meta_old_format says which). */
 enum usim_st_err usim_meta_read(const struct usim_host *h, struct usim_meta *m);
+bool usim_meta_old_format(const struct usim_host *h);
 void usim_meta_free(struct usim_meta *m);
+/* A deep copy (IO when out of memory; *dst emptied). */
+enum usim_st_err usim_meta_copy(struct usim_meta *dst, const struct usim_meta *src);
 int  usim_meta_fate(const struct usim_meta *m, const char name[33]);
+/* In memory: the fate of name (added if absent; EXHAUSTED past 65536). */
+enum usim_st_err usim_meta_put_fate(struct usim_meta *m, const char name[33], int fate);
+/* SHA-256("VirtualLTE/usim-id-digest" 0x00 0x01 id)[0..15]: what
+ * registry.meta keeps of an identity (0644: never the verifier itself). */
+void usim_identity_digest(const uint8_t id[16], uint8_t vd[16]);
+/* The record of identity id under name: its index in m->ids, or -1. */
+int  usim_meta_id_find(const struct usim_meta *m, const char name[33], const uint8_t id[16]);
+/* In memory: sets the lease of identity id under name, adding the record
+ * when absent; EXHAUSTED when that passes USIM_IDS_PER_USIM for the hash or
+ * USIM_IDS_MAX in all (nothing changed). */
+enum usim_st_err usim_meta_put_id(struct usim_meta *m, const char name[33],
+                                  const uint8_t id[16], uint64_t lease);
+/* Replaces registry.meta with m (the caller holds the registry lock and is
+ * its owner, root). */
+enum usim_st_err usim_meta_store(const struct usim_host *h, const struct usim_meta *m);
 /* The registry lock: every registry.meta read-modify-write holds it, so no
  * update is lost. Taken after lock-<h>; LOCKED after a bounded wait. */
 enum usim_st_err usim_meta_lock(const struct usim_host *h, int *fd);
 void usim_meta_unlock(int fd);
-/* The caller holds the registry lock. */
-enum usim_st_err usim_meta_set_fate(const struct usim_host *h, const char name[33], int fate);
 /* True when an entry-<h> name exists (whatever its type); temporaries
  * (entry-<h>.tmp.*, registry.meta.tmp.*) are not entries. */
 bool usim_registry_has_entries(const struct usim_host *h);

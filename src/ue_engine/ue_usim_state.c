@@ -475,6 +475,40 @@ out:
     return r;
 }
 
+/* Declared in ue_usim_registry.h (its evict). */
+uint64_t usim_state_seq_floor(const char *state_dir, const char name[33], const char *imsi,
+                              uint8_t id[16], bool *found)
+{
+    if (found)
+        *found = false;
+    char sn[48];
+    uint8_t *b = NULL;
+    size_t n = 0;
+    struct stat st;
+    struct sfile s;
+    uint64_t m = 0;
+    if (!state_dir || state_dir[0] != '/')
+        return 0;
+    int dfd = open(state_dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    if (dfd < 0)
+        return 0;
+    state_name(name, sn);
+    if (usim_read_at(dfd, sn, &b, &n, STATE_SIZE, &st) == 0) {
+        if (state_decode(b, n, &s) == USIM_ST_OK && !strcmp(s.imsi, imsi)) {
+            m = seq_max(&s.sqn);
+            if (id)
+                memcpy(id, s.id, 16);
+            if (found)
+                *found = true;
+        }
+        vlte_crypto_cleanse(b, n);
+        free(b);
+        vlte_crypto_cleanse(&s, sizeof(s));
+    }
+    close(dfd);
+    return m;
+}
+
 /* Once per process (design 9.8: logged once at start-up). */
 static void warn_reduced_once(bool reduced)
 {
@@ -564,20 +598,26 @@ static enum usim_st_err ctx_open(struct ctx *c, const struct usim_paths *p, cons
          * any, nothing proves this USIM's status (case 5). */
         bool states = state_exists(c->sd_fd, c->name) ||
                       (c->host.reg_dfd >= 0 && usim_registry_has_entries(&c->host));
+        /* Fix round 5: a registry.meta of format 1 has no identity
+         * history; never read as an empty one: rebuilt (a documented
+         * limit: the identities retired before are not restored). */
+        bool old = r == USIM_ST_REGISTRY && c->host.reg_dfd >= 0 &&
+                   usim_meta_old_format(&c->host);
         if (states) {
             usim_refusal("usim_state: registry: registry.meta is %s while USIM states "
                          "exist: run vlte usim recover --rebuild-registry (root)",
-                         r == USIM_ST_REGISTRY ? "invalid" : "missing");
+                         r != USIM_ST_REGISTRY ? "missing" : old ? "of an older format (no "
+                         "identity history)" : "invalid");
             return USIM_ST_REGISTRY;
         }
         if (r == USIM_ST_REGISTRY) {
             /* Review I-3: reprovision is refused while registry.meta is
              * invalid; the rebuild comes first (it proves nothing here, so
              * this USIM's status is then unknown: reprovision). */
-            usim_refusal("usim_state: registry: registry.meta is invalid and no USIM state "
+            usim_refusal("usim_state: registry: registry.meta is %s and no USIM state "
                          "proves this USIM's status: run vlte usim recover --rebuild-registry "
                          "confirm (root), then vlte usim reprovision --new-secrets confirm "
-                         "(root)");
+                         "(root)", old ? "of an older format (no identity history)" : "invalid");
             return r;
         }
         usim_refusal("usim_state: migration_pending: this host is not set up for durable "
@@ -860,8 +900,12 @@ static enum usim_st_err provision(const struct usim_paths *p, const char *imsi,
     struct ctx c;
     struct usim_entry e, ne;
     struct sfile s, old;
+    struct usim_meta m1, m4;            /* registry.meta before the entry, after it */
     bool have, have_old = false, red = false, failed = false, release = false;
+    bool retire = false;
     int mfd = -1;
+    memset(&m1, 0, sizeof(m1));
+    memset(&m4, 0, sizeof(m4));
     enum usim_st_err r = ctx_open(&c, p, imsi, root_caller(p), check);
     if (r != USIM_ST_OK)
         goto out;
@@ -928,7 +972,8 @@ static enum usim_st_err provision(const struct usim_paths *p, const char *imsi,
 
     memset(&s, 0, sizeof(s));
     memset(&ne, 0, sizeof(ne));
-    uint64_t seed = 0, lease = USIM_LEASE_STEP;
+    uint64_t seed = 0, lease = USIM_LEASE_STEP, floor_v = 0;
+    int vi = -1;
     enum usim_origin origin = USIM_ORIGIN_NEW_DECLARED;
     switch (how->how) {
     case USIM_PROV_NEW_DECLARED:
@@ -1027,6 +1072,20 @@ static enum usim_st_err provision(const struct usim_paths *p, const char *imsi,
             r = USIM_ST_REGISTRY;
             goto out;
         }
+        /* Fix round 5 (adversarial re-check A2-I1): secrets provisioned
+         * here before whose lease was not recorded when they left the
+         * entry (lost while in use, or a verb stopped before the record)
+         * cannot be bounded: the owner ruling's "old secrets" refusal. */
+        vi = usim_meta_id_find(&c.meta, c.name, id);
+        if (vi >= 0 && c.meta.ids[vi].lease == USIM_LEASE_UNKNOWN) {
+            usim_refusal("usim_state: identity: imsi %s: the configured K and OPc give secrets "
+                    "this host provisioned before, whose accepted sequence numbers it cannot "
+                    "bound (their entry was lost, or a command stopped, while they were in "
+                    "use): new secrets are needed (change K or OPc in the configuration); "
+                    "nothing changed", imsi);
+            r = USIM_ST_IDENTITY;
+            goto out;
+        }
         if (!have && fate == 0 && !state_file && !c.meta.rebuilt) {
             usim_refusal("usim_state: never_provisioned: imsi %s is not registered: vlte usim "
                     "provision --new-usim (a USIM never used anywhere) or vlte usim migrate",
@@ -1039,28 +1098,42 @@ static enum usim_st_err provision(const struct usim_paths *p, const char *imsi,
         if (!have)
             statement = fate == USIM_META_BLOCKED ? "previous entry: none (blocked)"
                                                   : "previous entry: lost";
-        /* With one, its lease bounds every SEQ accepted under this IMSI,
-         * whichever identity the entry held then: "another identity" does
-         * not prove new secrets (they may be the ones it replaced), so the
-         * array is never lowered (adversarial review A-I2): seeded as
-         * recover seeds, and the network resyncs by AUTS. Only case 4
-         * starts from 0. */
-        if (have) {
+        /* The array is never lowered: seeded from the highest of
+         * - the lease recorded when these secrets were retired here (fix
+         *   round 5: they may be old secrets coming back);
+         * - the entry's lease, which bounds every SEQ accepted under this
+         *   IMSI since it was written, whichever identity it held
+         *   (adversarial review A-I2: "another identity" proves nothing);
+         * - the highest SEQ_MS of a readable state of this IMSI, whatever
+         *   its identity (fix round 5, case 4 included).
+         * The network resyncs by AUTS. From 0 only when none is known. */
+        floor_v = vi >= 0 ? c.meta.ids[vi].lease : 0;
+        seed = floor_v;
+        if (have && e.lease > seed)
             seed = e.lease;
-            if (old_held && seq_max(&old.sqn) > seed)
-                seed = seq_max(&old.sqn);
-            if (seed >= USIM_SEQ_LIMIT - 1) {
+        if (old_held && seq_max(&old.sqn) > seed)
+            seed = seq_max(&old.sqn);
+        if (seed >= USIM_SEQ_LIMIT - 1) {
+            if (floor_v >= USIM_SEQ_LIMIT - 1)
+                usim_refusal("usim_state: exhausted: imsi %s: these secrets were used on this "
+                        "host up to the last sequence number: new secrets are needed (change "
+                        "K or OPc in the configuration); nothing changed", imsi);
+            else if (have)
                 usim_refusal("usim_state: exhausted: imsi %s: no sequence number is left "
                         "above the bound of its entry (the old secrets'): reprovision refused, "
                         "nothing changed: vlte usim evict %s confirm (root) first, then retry",
                         imsi, imsi);
-                r = USIM_ST_EXHAUSTED;
-                goto out;
-            }
-            lease = seed + USIM_LEASE_STEP;
-            if (lease > USIM_SEQ_LIMIT)
-                lease = USIM_SEQ_LIMIT;
+            else
+                usim_refusal("usim_state: exhausted: imsi %s: the USIM state in %s leaves "
+                        "no sequence number above it: reprovision refused, nothing changed",
+                        imsi, p->state_dir);
+            r = USIM_ST_EXHAUSTED;
+            goto out;
         }
+        lease = seed + USIM_LEASE_STEP;
+        if (lease > USIM_SEQ_LIMIT)
+            lease = USIM_SEQ_LIMIT;
+        retire = have;
         origin = USIM_ORIGIN_REPROVISIONED;
         release = fate == USIM_META_BLOCKED;
         break;
@@ -1106,6 +1179,65 @@ static enum usim_st_err provision(const struct usim_paths *p, const char *imsi,
         break;
     }
 
+    /* What registry.meta will say (fix round 5), built now so that a
+     * refusal comes before any write, a check included:
+     * - m1, written before the entry: the fate, and these secrets "lease
+     *   unknown" (they are about to hold the entry: a lease recorded for
+     *   them before is no bound once they run again); the identity the
+     *   entry holds, unknown as well (it may have no record, after a
+     *   rebuild: stopped before m4, it is then refused, never "never
+     *   seen"); a readable state of another identity about to be
+     *   overwritten, unknown too when it has no record;
+     * - m4, written after the entry and the state: the identity the entry
+     *   held retires with its lease, max(its entry's, the state's highest
+     *   SEQ_MS). Stopped before m4, it stays unknown (refused, new
+     *   secrets), never a stale floor. */
+    int new_fate = release ? USIM_META_MIGRATED
+                 : fate || how->how == USIM_PROV_RECOVER ? 0
+                 : how->how == USIM_PROV_MIGRATE ? USIM_META_MIGRATED : USIM_META_KNOWN;
+    if (how->how != USIM_PROV_RECOVER) {
+        bool ids_full = false;
+        r = usim_meta_copy(&m1, &c.meta);
+        if (r == USIM_ST_OK && new_fate)
+            r = usim_meta_put_fate(&m1, c.name, new_fate);
+        if (r == USIM_ST_EXHAUSTED) {
+            /* Re-review R-M8: hashes are never removed; META_MAX (65536)
+             * bounds the USIMs recorded over the host's life. */
+            usim_refusal("usim_state: exhausted: registry.meta already records the most "
+                    "USIMs it can hold (65536, never removed): imsi %s cannot be recorded; "
+                    "nothing changed", imsi);
+            goto out;
+        }
+        if (r == USIM_ST_OK)
+            r = usim_meta_put_id(&m1, c.name, id, USIM_LEASE_UNKNOWN);
+        ids_full = r == USIM_ST_EXHAUSTED;
+        if (r == USIM_ST_OK && old_held && !have_old && !(have && vlte_crypto_equal(old.id, e.id, 16)) &&
+            usim_meta_id_find(&m1, c.name, old.id) < 0) {
+            r = usim_meta_put_id(&m1, c.name, old.id, USIM_LEASE_UNKNOWN);
+            ids_full = r == USIM_ST_EXHAUSTED;
+        }
+        if (r == USIM_ST_OK && retire) {
+            r = usim_meta_put_id(&m1, c.name, e.id, USIM_LEASE_UNKNOWN);
+            ids_full = r == USIM_ST_EXHAUSTED;
+        }
+        if (r == USIM_ST_OK)
+            r = usim_meta_copy(&m4, &m1);
+        if (r == USIM_ST_OK && retire) {
+            uint64_t rl = e.lease;
+            if (old_held && seq_max(&old.sqn) > rl)
+                rl = seq_max(&old.sqn);
+            int k = usim_meta_id_find(&c.meta, c.name, e.id);
+            if (k >= 0 && c.meta.ids[k].lease != USIM_LEASE_UNKNOWN && c.meta.ids[k].lease > rl)
+                rl = c.meta.ids[k].lease;
+            r = usim_meta_put_id(&m4, c.name, e.id, rl);
+        }
+        if (ids_full)
+            usim_refusal("usim_state: exhausted: registry.meta already keeps %u identities for "
+                    "imsi %s (the most it keeps per USIM, never removed): %s refused, nothing "
+                    "changed", USIM_IDS_PER_USIM, imsi, how_name(how->how));
+        if (r != USIM_ST_OK)
+            goto out;
+    }
     /* Every refusal so far is read from the durable state: a check stops
      * here, before the first write (re-review R-M6). */
     if (check) {
@@ -1120,23 +1252,14 @@ static enum usim_st_err provision(const struct usim_paths *p, const char *imsi,
     /* A root provisioning of a hash registry.meta does not know records it
      * there the same way, before the entry (review I-2): its entry lost
      * later, the USIM is case 4, never "never provisioned". */
-    int new_fate = release ? USIM_META_MIGRATED
-                 : fate || how->how == USIM_PROV_RECOVER ? 0
-                 : how->how == USIM_PROV_MIGRATE ? USIM_META_MIGRATED : USIM_META_KNOWN;
-    if (new_fate) {
+    if (how->how != USIM_PROV_RECOVER) {
         r = mfd >= 0 ? USIM_ST_OK : usim_meta_lock(&c.host, &mfd);
         if (r == USIM_ST_OK)
-            r = usim_meta_set_fate(&c.host, c.name, new_fate);
+            r = usim_meta_store(&c.host, &m1);
         if (r == USIM_ST_PERM)
             usim_refusal("usim_state: perm: %s imsi %s writes registry.meta: run %s as "
                     "root; nothing changed", release ? "releasing blocked" : "recording",
                     imsi, how_name(how->how));
-        else if (r == USIM_ST_EXHAUSTED)
-            /* Re-review R-M8: hashes are never removed; META_MAX (65536)
-             * bounds the USIMs recorded over the host's life. */
-            usim_refusal("usim_state: exhausted: registry.meta already records the most "
-                    "USIMs it can hold (65536, never removed): imsi %s cannot be recorded; "
-                    "nothing changed", imsi);
         else if (r == USIM_ST_IO)
             usim_refusal("usim_state: io: %s imsi %s in registry.meta failed (a write or "
                     "sync of the registry directory): check its file system, then retry; "
@@ -1207,6 +1330,14 @@ static enum usim_st_err provision(const struct usim_paths *p, const char *imsi,
         if (r != USIM_ST_OK)
             goto out;
     }
+    /* The identity the entry held retires with its lease, now that the
+     * entry is this one's (fix round 5). A failure leaves it unknown:
+     * those secrets stay refused, nothing replays; the reprovision itself
+     * is done. */
+    if (retire && usim_meta_store(&c.host, &m4) != USIM_ST_OK)
+        LOG_WRN(ENGINE, "usim_state: imsi %s: reprovisioned, but the lease of the secrets it "
+                "replaced could not be recorded in registry.meta: those secrets stay refused "
+                "(new secrets are needed for them); check the file system", imsi);
     if (how->how == USIM_PROV_RECOVER && have_old && elsewhere)
         LOG_WRN(ENGINE, "usim_state: imsi %s recovered from a state in another state "
                 "directory than its entry's; its learned AKAv2 preferences are unknown (the "
@@ -1224,12 +1355,19 @@ static enum usim_st_err provision(const struct usim_paths *p, const char *imsi,
     else if (how->how == USIM_PROV_REPROVISION_NEW_SECRETS)
         LOG_WRN(ENGINE, "usim_state: imsi %s reprovisioned with new secrets, %s; its learned "
                 "AKAv2 preferences are unknown: every realm is treated as AKAv2 until vlte "
-                "usim aka-reset", imsi, have ? "seeded from its lease (the network resyncs by "
-                "AUTS)" : "from SEQ 0 (no valid entry: the root's statement)");
+                "usim aka-reset", imsi,
+                seed && floor_v == seed ? "seeded from the lease recorded when these secrets "
+                "were retired here (the network resyncs by AUTS)" :
+                have ? "seeded from its lease (the network resyncs by AUTS)" :
+                seed ? "seeded from the USIM state found (no valid entry: the root's "
+                "statement; the network resyncs by AUTS)" :
+                "from SEQ 0 (no valid entry: the root's statement)");
     else
         LOG_INF(ENGINE, "usim_state: imsi %s: %s done", imsi, how_name(how->how));
     warn_reduced_once(red);
 out:
+    usim_meta_free(&m1);
+    usim_meta_free(&m4);
     usim_meta_unlock(mfd);
     vlte_crypto_cleanse(&old, sizeof(old));
     vlte_crypto_cleanse(&s, sizeof(s));

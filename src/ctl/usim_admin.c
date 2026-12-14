@@ -1269,8 +1269,13 @@ static int verb(int argc, char **argv)
             return 1;
         if (!(in = one(argv[1])))
             return 2;
+        /* The instance's state directory: the highest SEQ_MS of a state
+         * found there raises the lease recorded for the evicted secrets
+         * (fix round 5). */
+        struct usim_paths pe = g_p;
+        pe.state_dir = in->state_dir[0] ? in->state_dir : NULL;
         usim_refusal_capture(why, sizeof(why));
-        r = usim_registry_evict(&g_p, in->cfg.sim.imsi, in->id);
+        r = usim_registry_evict(&pe, in->cfg.sim.imsi, in->id);
         usim_refusal_capture(NULL, 0);
         return done(r, why, "evicted: that USIM's lease is unknown, only reprovision "
                     "--new-secrets brings it back");

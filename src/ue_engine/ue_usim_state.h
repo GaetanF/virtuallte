@@ -91,13 +91,18 @@ struct usim_prov { enum usim_prov_how how; const uint8_t *sqn_ms; /* migrate see
  * operator sqn_ms is never a source. Refused on an uninitialised host;
  * NEW_DECLARED is refused for a registered USIM (no override) and for a hash
  * registry.meta lists; MIGRATE needs sqn_ms and source and is refused once
- * migration is done; REPROVISION_NEW_SECRETS (root) needs an entry with
- * another identity, which proves nothing about the secrets (they may be the
- * ones that entry replaced): it seeds from the lease as recover does (every
- * slot at max(B, this IMSI's state's highest SEQ_MS), lease that + 2^16,
- * EXHAUSTED at 2^43 - 1; the network resyncs by AUTS; adversarial review
- * A-I2). Without a valid entry it is a per-USIM root statement that the
- * secrets are new, from SEQ 0 (stored: "previous entry: lost"). Every
+ * migration is done; REPROVISION_NEW_SECRETS (root) with an entry of
+ * another identity proves nothing about the secrets (they may be the ones
+ * that entry replaced, or older ones): every slot is seeded at the highest
+ * of the lease registry.meta recorded when these secrets were retired here,
+ * the entry's lease, and the highest SEQ_MS of a readable state of this
+ * IMSI whatever its identity; lease that + 2^16, EXHAUSTED at 2^43 - 1; the
+ * network resyncs by AUTS (adversarial review A-I2, re-check A2-I1).
+ * Without a valid entry it is a per-USIM root statement that the secrets
+ * are new (stored: "previous entry: lost"), seeded the same way (case 4:
+ * from 0 only when nothing is known). Secrets registry.meta knows with an
+ * unknown lease (they held the entry when it was lost, or a command stopped
+ * before recording them) are refused (IDENTITY: new secrets). Every
  * reprovision marks the state akav2_unknown (A-M3). It is refused
  * when the identity equals one the host still holds (a readable entry, or
  * this USIM's state file), and while an unreadable entry is in place
@@ -108,7 +113,13 @@ struct usim_prov { enum usim_prov_how how; const uint8_t *sqn_ms; /* migrate see
  * registry.meta does not know yet (known; migrated for MIGRATE), and
  * LAB_ZERO and REPROVISION release a blocked hash: in registry.meta first,
  * under the registry lock and as its owner (root), before any other write;
- * refused (PERM, LOCKED), nothing is written. A hash registry.meta knows
+ * refused (PERM, LOCKED), nothing is written. That first write also records
+ * the identity being provisioned, lease unknown (fix round 5; past 16
+ * identities per USIM: EXHAUSTED, nothing written); a reprovision that
+ * replaces a valid entry records the replaced identity's lease (max of the
+ * entry's and the state's highest SEQ_MS) in a second write, after the
+ * entry and the state: stopped before it, that identity stays unknown.
+ * A hash registry.meta knows
  * without an entry is case 4: NEW_DECLARED, LAB_ZERO and MIGRATE are
  * refused (a migrated hash is never seeded again, re-review R-I1), only
  * REPROVISION_NEW_SECRETS remains. Root mode never creates the state
