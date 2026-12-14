@@ -1213,6 +1213,11 @@ enum usim_st_err usim_registry_rebuild(const struct usim_paths *p,
             return USIM_ST_BASE;
     struct usim_host h;
     enum usim_st_err r = usim_host_open(p, &h);
+    if (r == USIM_ST_MIGRATION_PENDING)
+        /* Review M-1: no shared directory (or no group): never set up. */
+        usim_refusal("usim_state: migration_pending: the USIM registry directories are "
+                     "missing: this host was never set up: run vlte usim setup-host "
+                     "(root); nothing changed");
     if (r != USIM_ST_OK)
         return r;
     if (geteuid() != h.meta_uid) {

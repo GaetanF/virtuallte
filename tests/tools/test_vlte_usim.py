@@ -505,6 +505,30 @@ class UsimHost(unittest.TestCase):
                                code=1)
 
 
+    def test_usim_rebuild_needs_no_state_dir(self):
+        """Review I-5: the rebuild reads the registry (and a state file
+        where one is found): a configured instance whose state directory
+        is gone does not refuse it, and its proven entry stays proven."""
+        self.setup_host()
+        self.vlte("usim", "provision", "--new-usim", IMSI1, "confirm", ok=True)
+        self.vlte("usim", "provision", "--new-usim", IMSI2, "confirm", ok=True)
+        rmtree(self.state_dir("ue2"))
+        os.unlink(os.path.join(self.reg, "registry", "registry.meta"))
+        proc = self.vlte("usim", "recover", "--rebuild-registry", "confirm", ok=True)
+        self.assertIn("2 proven", proc.stdout)
+        self.assertFalse(os.path.exists(self.state_dir("ue2")))
+        self.assertTrue(os.path.exists(os.path.join(self.reg, "registry", "registry.meta")))
+
+    def test_usim_rebuild_on_a_host_never_set_up_names_setup_host(self):
+        """Review M-1: no registry.meta and no entry: refused, nothing
+        written, setup-host named."""
+        proc = self.refused_unchanged("usim", "recover", "--rebuild-registry", "confirm",
+                                      code=1)
+        self.assertIn("setup-host", proc.stderr)
+        self.assertFalse(os.path.exists(os.path.join(self.reg, "registry",
+                                                     "registry.meta")))
+        self.vlte("usim", "setup-host", ok=True)
+
     def test_usim_new_usim_is_roots_and_never_the_daemons(self):
         """Review I-2: provision --new-usim is a root verb of virtuallte-usim;
         with the instance running, vlte does not route it to the daemon."""

@@ -302,6 +302,9 @@ static int verb(int argc, char **argv)
             for (size_t i = 0; i < g_n; i++) {
                 cfg[i].imsi = g_inst[i].cfg.sim.imsi;
                 memcpy(cfg[i].id, g_inst[i].id, 16);
+                /* Where its state file may be (review M-1); not required
+                 * to exist (review I-5). */
+                cfg[i].state_dir = g_inst[i].state_dir[0] ? g_inst[i].state_dir : NULL;
             }
             usim_refusal_capture(why, sizeof(why));
             r = usim_registry_rebuild(&g_p, cfg, g_n, &rep);
@@ -473,7 +476,9 @@ int main(int argc, char **argv)
     for (size_t k = 0; k < g_n; k++) {
         if (!g_inst[k].name)
             return usage();
-        if ((rc = load(&g_inst[k], user_verb && !is_root(), is_root())) != 0)
+        /* The rebuild never needs a state directory (review I-5): it reads
+         * the registry only, and a state file where one is found. */
+        if ((rc = load(&g_inst[k], user_verb && !is_root(), is_root() && !rebuild)) != 0)
             return rc;
     }
     return verb(argc - i, argv + i);
