@@ -8538,6 +8538,7 @@ static void test_radio_cycle_keeps_security_context(void)
     uint32_t prev;
     uint8_t ngksi;
     int before, n;
+    struct ue_nas_count dl;
 
     rig_init(&r, "208010123456789");
     assert(rig_register(&r, &s));
@@ -8549,6 +8550,7 @@ static void test_radio_cycle_keeps_security_context(void)
     assert(r.e.ctx.auth_sqn_ms_valid);
     memcpy(sqn_ms, r.e.ctx.auth_sqn_ms, sizeof(sqn_ms));
     prev = s.ul_count_seen;
+    dl = r.e.ctx.nas_sec.dl_count;
 
     before = r.ul_nas;
     assert(ue_engine_set_radio(&r.e, false) == 0);
@@ -8564,9 +8566,15 @@ static void test_radio_cycle_keeps_security_context(void)
            memcmp(r.e.ctx.guti, guti, guti_len) == 0);
     assert(r.e.ctx.auth_sqn_ms_valid &&
            memcmp(r.e.ctx.auth_sqn_ms, sqn_ms, sizeof(sqn_ms)) == 0);
+    /* The DL NAS COUNT, the largest verified (1039), stays too: a replay
+     * of an earlier downlink is still one after the cycle. */
+    assert(r.e.ctx.nas_sec.dl_count.sqn == dl.sqn &&
+           r.e.ctx.nas_sec.dl_count.overflow == dl.overflow);
 
     setups_wanted = r.setup_completes + 1;
     assert(ue_engine_set_radio(&r.e, true) == 0);
+    assert(r.e.ctx.nas_sec.dl_count.sqn == dl.sqn &&
+           r.e.ctx.nas_sec.dl_count.overflow == dl.overflow);
     assert(rig_pump(&r, 5000, setups_reached));
     assert_setup_request_under(&r, &s, prev, ngksi);
     n = rig_unprotect_ul_pdu(&s, r.last_setup_nas, r.last_setup_nas_len,
