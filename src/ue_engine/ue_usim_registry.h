@@ -120,6 +120,7 @@ enum usim_st_err usim_registry_migrate_commit(const struct usim_paths *p,
 struct usim_configured {
     const char *imsi;
     uint8_t     id[16];
+    const char *state_dir;      /* may be NULL: where its state file may be */
 };
 
 struct usim_rebuild_report {
@@ -130,12 +131,16 @@ struct usim_rebuild_report {
 };
 
 /* vlte usim recover --rebuild-registry (root, amendment 2026-12-14 case 3).
- * Only when registry.meta is missing or invalid. Writes a new registry.meta
+ * Only when registry.meta is missing or invalid. A missing registry.meta
+ * with no entry and no state file of a configured USIM (cfg[i].state_dir)
+ * is a host never set up: refused (USIM_ST_MIGRATION_PENDING, setup-host;
+ * review M-1). Writes a new registry.meta
  * marked rebuilt, with migration done (a later migrate is refused) and the
  * hash of every configured USIM whose entry is valid: a regular 0600 file
- * with one link, readable, of this IMSI and of the configured identity,
- * whose recorded state directory exists with the recorded st_dev/st_ino and
- * the entry's owner. Each of these is locked (lock-<h>) while the registry
+ * with one link, readable, of this IMSI and of the configured identity
+ * (the amendment's reliable data; its state directory may be gone: recover
+ * then proves it as well, review M-2), with the fate of its origin
+ * (migrated, else known). Each of these is locked (lock-<h>) while the registry
  * lock is held; a lock held by an instance refuses the whole rebuild
  * (USIM_ST_LOCKED). Entries are never written. Every hash without a valid
  * entry has an unknown status: provision --new-usim and --lab-zero-sqn are

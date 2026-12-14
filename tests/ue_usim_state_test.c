@@ -4031,7 +4031,7 @@ static enum usim_st_err meta_of(const struct tree *t, struct usim_meta *m)
 
 static enum usim_st_err rebuild2(const struct tree *t, struct usim_rebuild_report *rep)
 {
-    struct usim_configured c[2] = { { IMSI1, { 0 } }, { IMSI2, { 0 } } };
+    struct usim_configured c[2] = { { IMSI1, { 0 }, t->sd }, { IMSI2, { 0 }, t->sd2 } };
     memcpy(c[0].id, ID1, 16);
     memcpy(c[1].id, ID2, 16);
     return usim_registry_rebuild(&t->p, c, 2, rep);
@@ -4754,6 +4754,63 @@ static void test_usim_evict_then_recover_refused_needs_new_secrets(void)
     tree_free(&t);
 }
 
+/* Review M-1: no registry.meta and no entry is a host never set up: the
+ * rebuild is refused and names setup-host, unless a configured USIM still
+ * has its state file (then the registry was lost: rebuilt, every status
+ * unknown). */
+static void test_rebuild_never_set_up_host_refused(void)
+{
+    struct tree t;
+    tree_new(&t);
+    char *before = snap_tree(&t);
+    capture_start(&t);
+    CHECK_EQ(rebuild2(&t, NULL), USIM_ST_MIGRATION_PENDING);
+    const char *out = capture_end();
+    CHECK(strstr(out, "vlte usim setup-host") != NULL);
+    CHECK_TREE_SAME(&t, before);
+    CHECK_EQ(usim_registry_setup_host(&t.p), USIM_ST_OK);
+    tree_free(&t);
+
+    tree_two(&t);
+    unlink_entry(&t, IMSI1);
+    unlink_entry(&t, IMSI2);
+    meta_remove(&t);
+    struct usim_rebuild_report rep;
+    CHECK_EQ(rebuild2(&t, &rep), USIM_ST_OK);
+    CHECK_EQ(rep.proven, 0);
+    CHECK_EQ(rep.unproven, 2);
+    struct usim_meta m;
+    CHECK_EQ(meta_of(&t, &m), USIM_ST_OK);
+    CHECK(m.rebuilt && m.migration_done);
+    usim_meta_free(&m);
+    tree_free(&t);
+}
+
+/* Review M-2: an entry whose state directory is gone is still a valid
+ * entry (its lease is the bound): the rebuild proves it, and recover, which
+ * accepts it, agrees with the report. */
+static void test_rebuild_proves_entry_whose_state_dir_is_gone(void)
+{
+    struct tree t;
+    tree_two(&t);
+    uint64_t b = lease_of(&t, IMSI1);
+    CHECK_EQ(rm_tree(t.sd), 0);
+    meta_remove(&t);
+    struct usim_rebuild_report rep;
+    CHECK_EQ(rebuild2(&t, &rep), USIM_ST_OK);
+    CHECK_EQ(rep.proven, 2);
+    CHECK_EQ(rep.unproven, 0);
+    CHECK(fate_of(&t, IMSI1) != 0);
+    if (geteuid() == 0)
+        CHECK_EQ(mkdir(t.sd, 0700), 0);
+    CHECK_EQ(prov(&t.p, IMSI1, ID1, USIM_PROV_RECOVER, NULL, NULL), USIM_ST_OK);
+    CHECK_EQ(lease_of(&t, IMSI1), b + USIM_LEASE_STEP);
+    struct usim_state *st = open_ok(&t.p, IMSI1, ID1);
+    if (st)
+        usim_state_close(st);
+    tree_free(&t);
+}
+
 static void test_missing_shared_dir_names_tmpfiles(void)
 {
     struct tree t;
@@ -4995,6 +5052,8 @@ int main(void)
     RUN(test_reprovision_after_interrupted_release_completes);
     RUN(test_error_never_names_the_refused_verb);
     RUN(test_usim_evict_then_recover_refused_needs_new_secrets);
+    RUN(test_rebuild_never_set_up_host_refused);
+    RUN(test_rebuild_proves_entry_whose_state_dir_is_gone);
     RUN(test_missing_shared_dir_names_tmpfiles);
     RUN(test_root_verbs_chown_to_instance_uid);
 

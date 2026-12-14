@@ -1130,31 +1130,50 @@ out:
 
 /* A valid entry of a configured USIM (amendment 2026-12-14, reliable data):
  * a regular 0600 file with one link, readable, decoding, of this IMSI and
- * this identity, whose recorded state directory is there (same st_dev and
- * st_ino) and belongs to the entry's owner. */
-static bool entry_proven(const struct usim_host *h, const char name[33], const char *imsi,
-                         const uint8_t id[16], uint64_t *lease)
+ * this identity. Its recorded state directory is not required: recover
+ * proves such an entry too (its lease is the bound), so the rebuild's
+ * report and recover agree (review M-2). */
+static enum usim_st_err entry_valid(const struct usim_host *h, const char name[33],
+                                    const char *imsi, const uint8_t id[16], uint64_t *lease,
+                                    enum usim_origin *origin)
 {
     char en[48];
-    struct stat st, ds;
+    struct stat st;
     struct usim_entry e;
     entry_name(name, en);
-    if (fstatat(h->reg_dfd, en, &st, AT_SYMLINK_NOFOLLOW) != 0 || !S_ISREG(st.st_mode) ||
-        st.st_nlink != 1 || (st.st_mode & 07777) != 0600)
-        return false;
-    if (entry_read_ex(h, name, &e, NULL, false) != USIM_ST_OK)
-        return false;
-    bool ok = !strcmp(e.imsi, imsi) && vlte_crypto_equal(e.id, id, 16);
-    if (ok) {
-        int dfd = open(e.state_dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
-        ok = dfd >= 0 && fstat(dfd, &ds) == 0 && (uint64_t)ds.st_dev == e.dir_dev &&
-             (uint64_t)ds.st_ino == e.dir_ino && ds.st_uid == st.st_uid;
-        if (dfd >= 0)
-            close(dfd);
-    }
-    *lease = e.lease;
+    if (fstatat(h->reg_dfd, en, &st, AT_SYMLINK_NOFOLLOW) != 0)
+        return errno == ENOENT ? USIM_ST_NEVER_PROVISIONED : USIM_ST_PERM;
+    if (!S_ISREG(st.st_mode) || st.st_nlink != 1 || (st.st_mode & 07777) != 0600)
+        return USIM_ST_PERM;
+    enum usim_st_err r = entry_read_ex(h, name, &e, NULL, false);
+    if (r != USIM_ST_OK)
+        return r == USIM_ST_NEVER_PROVISIONED ? USIM_ST_REGISTRY : r;
+    r = strcmp(e.imsi, imsi) || !vlte_crypto_equal(e.id, id, 16) ? USIM_ST_IDENTITY
+                                                                   : USIM_ST_OK;
+    if (lease)
+        *lease = e.lease;
+    if (origin)
+        *origin = (enum usim_origin)e.origin;
     vlte_crypto_cleanse(&e, sizeof(e));
-    return ok;
+    return r;
+}
+
+/* True when a configured USIM's state directory holds its state file
+ * (whatever it holds): a USIM state exists on this host. */
+static bool cfg_state_exists(const struct usim_configured *c)
+{
+    char name[33], sn[48];
+    struct stat st;
+    if (!c->state_dir || c->state_dir[0] != '/')
+        return false;
+    int dfd = open(c->state_dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    if (dfd < 0)
+        return false;
+    usim_state_name(c->imsi, name);
+    snprintf(sn, sizeof(sn), "usim-%s.state", name);
+    bool there = fstatat(dfd, sn, &st, AT_SYMLINK_NOFOLLOW) == 0;
+    close(dfd);
+    return there;
 }
 
 enum usim_st_err usim_registry_rebuild(const struct usim_paths *p,
@@ -1202,13 +1221,28 @@ enum usim_st_err usim_registry_rebuild(const struct usim_paths *p,
     }
     if (r != USIM_ST_MIGRATION_PENDING && r != USIM_ST_REGISTRY)
         goto out;
+    unsigned cnt[RK_UNKNOWN + 1];
+    reg_scan(&h, cnt, false);
+    if (r == USIM_ST_MIGRATION_PENDING && !cnt[RK_ENTRY]) {
+        /* Review M-1: no registry.meta, no entry: unless a configured USIM
+         * still has its state file, nothing was ever set up here. */
+        bool states = false;
+        for (size_t i = 0; i < n && !states; i++)
+            states = cfg_state_exists(&cfg[i]);
+        if (!states) {
+            usim_refusal("usim_state: migration_pending: registry.meta is missing and no "
+                         "registry entry or USIM state was found: this host was never set "
+                         "up: run vlte usim setup-host (root); nothing changed (an "
+                         "instance whose state directory is not the default one: give its "
+                         "--state-dir)");
+            goto out;
+        }
+    }
     m.list = calloc(n ? n : 1, sizeof(*m.list));
     if (!m.list) {
         r = USIM_ST_IO;
         goto out;
     }
-    unsigned cnt[RK_UNKNOWN + 1];
-    reg_scan(&h, cnt, false);
     /* Each configured USIM with an entry: its lock-<h> (held by a running
      * instance: the whole rebuild is refused), then the proof, read under
      * that lock. Nothing is written before the last check. */
@@ -1239,12 +1273,14 @@ enum usim_st_err usim_registry_rebuild(const struct usim_paths *p,
             r = lr;
             goto out;
         }
-        if (!entry_proven(&h, name, cfg[i].imsi, cfg[i].id, &lease)) {
+        enum usim_origin origin = USIM_ORIGIN_NEW_DECLARED;
+        if (entry_valid(&h, name, cfg[i].imsi, cfg[i].id, &lease, &origin) != USIM_ST_OK) {
             rr.unproven++;
             continue;
         }
         name_bytes(name, m.list[m.n].h);
-        m.list[m.n].fate = USIM_META_MIGRATED;
+        m.list[m.n].fate = origin == USIM_ORIGIN_MIGRATED ? USIM_META_MIGRATED
+                                                          : USIM_META_KNOWN;
         m.n++;
         rr.proven++;
         entries_proven++;
