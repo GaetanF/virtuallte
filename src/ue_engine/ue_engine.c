@@ -7277,8 +7277,9 @@ int ue_engine_set_radio(struct ue_engine *engine, bool on)
          * link. A "switch off" Deregistration Request is fire-and-forget (no
          * Deregistration Accept expected), so we send it over the still-open
          * transport and then stop it. This makes the AMF/SMF release the UE
-         * context, PDU sessions and IP allocation, so the next radio ON starts
-         * from a clean network state instead of colliding with stale context.
+         * context, PDU sessions and IP allocation, so the next radio ON does
+         * not collide with stale network-side context (the UE side keeps its
+         * identity and security context, below).
          * The UE keeps its 5G-GUTI and its 5G NAS security context
          * (24501.txt:968): the request uses one UL NAS COUNT, and the initial
          * registration after radio ON goes on from the next one.
