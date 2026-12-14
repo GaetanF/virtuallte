@@ -117,9 +117,14 @@ enum usim_st_err usim_registry_migrate_commit(const struct usim_paths *p,
 enum usim_st_err usim_registry_transfer(const struct usim_paths *p, const char *imsi,
                                         const uint8_t id[16], uid_t new_owner);
 
-/* Removes an entry whose identity is not id (a squatted entry); a matching
- * one is refused with USIM_ST_REGISTERED. lock-<h> is kept, given to root if
- * another uid owns it. The victim then recovers (lost-registry rule). */
+/* Removes an entry-<h> that is not this USIM's (identity id, read from its
+ * content), whatever its type, owner or mode, without following a link; a
+ * non-empty directory is refused (PERM). This USIM's own entry is refused
+ * with USIM_ST_REGISTERED. In every case lock-<h> is kept and given to root
+ * if a uid other than the entry's owner (any uid, without an entry) owns
+ * it; a lock-<h> that is not a regular file with one link is refused
+ * (PERM), never removed. The victim's lease is unknown: it gets back only
+ * through reprovision --new-secrets (owner ruling 2026-12-14). */
 enum usim_st_err usim_registry_evict(const struct usim_paths *p, const char *imsi,
                                      const uint8_t id[16]);
 

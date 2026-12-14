@@ -3178,6 +3178,130 @@ static void test_transfer_root_checks_owner_and_links(void)
     tree_free(&t);
 }
 
+static int child_evict_imsi1(void *arg)
+{
+    return (int)usim_registry_evict(arg, IMSI1, ID1);
+}
+
+static void test_evict_removes_any_squatted_entry(void)
+{
+    /* A squatted entry-<h> is removed whatever its type or mode, without
+     * following a link; only this USIM's own entry is kept. */
+    struct tree t;
+    tree_new(&t);
+    tree_host(&t);
+    char ep[PATH_MAX], target[PATH_MAX], sub[PATH_MAX];
+    entry_path(ep, &t, IMSI1);
+    snprintf(target, sizeof(target), "%s/target", t.root);
+    CHECK_EQ(write_file(target, (const uint8_t *)"target", 6, 0600), 0);
+
+    CHECK_EQ(write_file(ep, (const uint8_t *)"forged", 6, 0644), 0);     /* 0644 */
+    CHECK_EQ(chmod(ep, 0644), 0);
+    CHECK_EQ(run_guarded(child_evict_imsi1, &t.p), USIM_ST_OK);
+    CHECK(!file_exists(ep));
+    CHECK_EQ(mkdir(ep, 0755), 0);                                         /* a directory */
+    CHECK_EQ(run_guarded(child_evict_imsi1, &t.p), USIM_ST_OK);
+    CHECK(!file_exists(ep));
+    CHECK_EQ(mkfifo(ep, 0600), 0);                                        /* a FIFO */
+    CHECK_EQ(run_guarded(child_evict_imsi1, &t.p), USIM_ST_OK);
+    CHECK(!file_exists(ep));
+    CHECK_EQ(symlink(target, ep), 0);                                     /* a link */
+    CHECK_EQ(run_guarded(child_evict_imsi1, &t.p), USIM_ST_OK);
+    CHECK(!file_exists(ep));
+    CHECK(same_file(target, (const uint8_t *)"target", 6));
+    /* A directory with content: refused with an ERROR, left in place. */
+    CHECK_EQ(mkdir(ep, 0755), 0);
+    snprintf(sub, sizeof(sub), "%s/x", ep);
+    CHECK_EQ(write_file(sub, (const uint8_t *)"x", 1, 0600), 0);
+    capture_start(&t);
+    CHECK_EQ(run_guarded(child_evict_imsi1, &t.p), USIM_ST_PERM);
+    const char *out = capture_end();
+    CHECK(strstr(out, "ERR") != NULL && strstr(out, "by hand") != NULL);
+    CHECK(file_exists(sub));
+    CHECK_EQ(unlink(sub), 0);
+    CHECK_EQ(rmdir(ep), 0);
+
+    /* This USIM's own entry is kept, even when its mode is wrong. */
+    CHECK_EQ(prov_new(&t.p, IMSI1, ID1), USIM_ST_OK);
+    CHECK_EQ(chmod(ep, 0644), 0);
+    CHECK_EQ(run_guarded(child_evict_imsi1, &t.p), USIM_ST_REGISTERED);
+    CHECK(file_exists(ep));
+    CHECK_EQ(chmod(ep, 0600), 0);
+    struct usim_state *st = open_ok(&t.p, IMSI1, ID1);
+    if (st)
+        usim_state_close(st);
+    tree_free(&t);
+}
+
+static int child_evict_imsi2(void *arg)
+{
+    return (int)usim_registry_evict(arg, IMSI2, ID2);
+}
+
+static void test_evict_refuses_unsafe_lock(void)
+{
+    /* A lock-<h> that is not a regular file, or has two links, is never
+     * removed or fchowned: refused with an ERROR, no hang. */
+    struct tree t;
+    tree_new(&t);
+    tree_host(&t);
+    char lp[PATH_MAX], alias[PATH_MAX];
+    lock_path(lp, &t, IMSI2);
+    CHECK_EQ(mkfifo(lp, 0640), 0);
+    capture_start(&t);
+    CHECK_EQ(run_guarded(child_evict_imsi2, &t.p), USIM_ST_PERM);
+    const char *out = capture_end();
+    CHECK(strstr(out, "ERR") != NULL);
+    struct stat s;
+    CHECK(lstat(lp, &s) == 0 && S_ISFIFO(s.st_mode));
+    CHECK_EQ(unlink(lp), 0);
+    /* Two links: never fchowned, refused. */
+    CHECK_EQ(prov_new(&t.p, IMSI2, ID2), USIM_ST_OK);
+    snprintf(alias, sizeof(alias), "%s/lock-alias", t.root);
+    CHECK_EQ(link(lp, alias), 0);
+    CHECK_EQ(run_guarded(child_evict_imsi2, &t.p), USIM_ST_PERM);
+    CHECK_EQ(unlink(alias), 0);
+    tree_free(&t);
+}
+
+static void test_evict_root_orphan_lock_and_matching_identity(void)
+{
+    if (!need_root())
+        return;
+    struct tree t;
+    tree_new(&t);
+    tree_host(&t);
+    char sda[PATH_MAX], lp[PATH_MAX];
+    sd_for(sda, &t, "sda", TUID_A);
+    lock_path(lp, &t, IMSI1);
+    struct as_args a = { t.p, IMSI1, ID1, USIM_PROV_NEW_DECLARED, 0 };
+    a.p.state_dir = sda;
+    /* An orphan lock-<h> of another uid, no entry. */
+    CHECK_EQ(run_as(TUID_C, true, child_mk_lock, &t), 0);
+    CHECK_EQ(run_as(TUID_A, true, child_prov, &a), USIM_ST_FOREIGN_OWNER);
+    CHECK_EQ(usim_registry_evict(&t.p, IMSI1, ID1), USIM_ST_OK);
+    struct stat s;
+    CHECK_EQ(stat(lp, &s), 0);
+    CHECK_EQ(s.st_uid, 0);
+    CHECK_EQ(run_as(TUID_A, true, child_prov, &a), USIM_ST_OK);
+    CHECK_EQ(run_as(TUID_A, true, child_open, &a), USIM_ST_OK);
+    /* The entry is this USIM's: refused, but the lock still goes to root. */
+    CHECK_EQ(chown(lp, TUID_C, (gid_t)-1), 0);
+    CHECK_EQ(run_as(TUID_A, true, child_open, &a), USIM_ST_FOREIGN_OWNER);
+    CHECK_EQ(usim_registry_evict(&t.p, IMSI1, ID1), USIM_ST_REGISTERED);
+    CHECK_EQ(stat(lp, &s), 0);
+    CHECK_EQ(s.st_uid, 0);
+    CHECK_EQ(run_as(TUID_A, true, child_open, &a), USIM_ST_OK);
+    /* A member's 0644 squat of another IMSI's entry, as root. */
+    char ep2[PATH_MAX];
+    entry_path(ep2, &t, IMSI2);
+    CHECK_EQ(write_file(ep2, (const uint8_t *)"forged", 6, 0644), 0);
+    CHECK_EQ(chown(ep2, TUID_C, (gid_t)-1), 0);
+    CHECK_EQ(usim_registry_evict(&t.p, IMSI2, ID2), USIM_ST_OK);
+    CHECK(!file_exists(ep2));
+    tree_free(&t);
+}
+
 int main(void)
 {
     log_init();
@@ -3294,6 +3418,9 @@ int main(void)
     RUN(test_fifo_squat_refused_no_hang);
     RUN(test_transfer_refuses_hard_linked_file);
     RUN(test_transfer_root_checks_owner_and_links);
+    RUN(test_evict_removes_any_squatted_entry);
+    RUN(test_evict_refuses_unsafe_lock);
+    RUN(test_evict_root_orphan_lock_and_matching_identity);
 
     if (failures) {
         fprintf(stderr, "ue_usim_state_test: %d check(s) FAILED\n", failures);

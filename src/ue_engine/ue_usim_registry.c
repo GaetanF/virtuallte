@@ -953,15 +953,16 @@ static bool lock_single_link(int fd, const char name[33])
     return false;
 }
 
-/* Gives lock-<h> to root when a uid other than root and keep owns it. */
-static int lock_to_root(int fd, uid_t keep)
+/* Gives lock-<h> to root (meta_uid: 0 in production) when a uid other than
+ * root and keep owns it. One link only. */
+static int lock_to_root(const struct usim_host *h, int fd, uid_t keep)
 {
     struct stat st;
     if (fstat(fd, &st) != 0 || st.st_nlink != 1)
         return -1;
-    if (st.st_uid == 0 || st.st_uid == keep)
+    if (st.st_uid == 0 || st.st_uid == h->meta_uid || st.st_uid == keep)
         return 0;
-    return fchown(fd, 0, (gid_t)-1);
+    return fchown(fd, h->meta_uid, (gid_t)-1);
 }
 
 enum usim_st_err usim_registry_transfer(const struct usim_paths *p, const char *imsi,
@@ -1036,7 +1037,7 @@ enum usim_st_err usim_registry_transfer(const struct usim_paths *p, const char *
     e.dir_ino = (uint64_t)dst.st_ino;
     e.generation++;
     r = entry_write(&h, name, &e, false, new_owner, &red);
-    if (r == USIM_ST_OK && lock_to_root(lfd, new_owner) != 0)
+    if (r == USIM_ST_OK && lock_to_root(&h, lfd, new_owner) != 0)
         r = USIM_ST_PERM;
     if (r == USIM_ST_OK)
         LOG_INF(ENGINE, "usim_state: imsi %s transferred to uid %u", imsi, (unsigned)new_owner);
@@ -1054,6 +1055,23 @@ out:
     return r;
 }
 
+/* True when dfd/name is a readable entry whose identity is id (by content,
+ * whatever its owner or mode). */
+static bool entry_is_identity(int dfd, const char *name, const uint8_t id[16])
+{
+    uint8_t *b = NULL;
+    size_t n = 0;
+    struct stat st;
+    struct usim_entry e;
+    if (usim_read_at(dfd, name, &b, &n, ENTRY_SIZE, &st) != 0)
+        return false;
+    bool same = entry_decode(b, n, &e) && vlte_crypto_equal(e.id, id, 16);
+    vlte_crypto_cleanse(b, n);
+    vlte_crypto_cleanse(&e, sizeof(e));
+    free(b);
+    return same;
+}
+
 enum usim_st_err usim_registry_evict(const struct usim_paths *p, const char *imsi,
                                      const uint8_t id[16])
 {
@@ -1067,9 +1085,12 @@ enum usim_st_err usim_registry_evict(const struct usim_paths *p, const char *ims
     usim_state_name(imsi, name);
     entry_name(name, en);
     int lfd = -1;
-    struct usim_entry e;
-    uid_t owner;
+    struct stat st;
+    /* lock-<h> first: a regular file (never removed, never replaced), one
+     * link. A lock that is not is refused, for the administrator. */
     if (lock_open(&h, name, &lfd, false) != USIM_ST_OK) {
+        LOG_ERR(ENGINE, "usim_state: evict refused: lock-%s is not a regular file: check it "
+                "and remove it by hand (root) while no instance runs", name);
         r = USIM_ST_PERM;
         goto out;
     }
@@ -1077,21 +1098,46 @@ enum usim_st_err usim_registry_evict(const struct usim_paths *p, const char *ims
         r = USIM_ST_LOCKED;
         goto out;
     }
-    r = entry_read_ex(&h, name, &e, &owner, false);
-    if (r == USIM_ST_OK && vlte_crypto_equal(e.id, id, 16)) {
+    if (!lock_single_link(lfd, name)) {
+        r = USIM_ST_PERM;
+        goto out;
+    }
+    if (fstatat(h.reg_dfd, en, &st, AT_SYMLINK_NOFOLLOW) != 0) {
+        if (errno != ENOENT) {
+            r = USIM_ST_PERM;
+            goto out;
+        }
+        /* No entry: only the lock may be squatted. */
+        r = lock_to_root(&h, lfd, (uid_t)-1) == 0 ? USIM_ST_OK : USIM_ST_PERM;
+        LOG_INF(ENGINE, "usim_state: imsi %s has no registry entry; lock-%s checked", imsi, name);
+        goto out;
+    }
+    if (S_ISREG(st.st_mode) && entry_is_identity(h.reg_dfd, en, id)) {
+        /* This USIM's own entry is kept; its lock still goes to root if
+         * a uid other than the entry's owns it. */
+        if (lock_to_root(&h, lfd, st.st_uid) != 0) {
+            r = USIM_ST_PERM;
+            goto out;
+        }
         LOG_ERR(ENGINE, "usim_state: evict refused: the entry is this USIM's");
         r = USIM_ST_REGISTERED;
         goto out;
     }
-    if (r != USIM_ST_OK && r != USIM_ST_REGISTRY)
+    /* Any other entry-<h>, whatever its type, owner or mode: the name is
+     * removed, never followed. A directory only when empty. */
+    if (unlinkat(h.reg_dfd, en, S_ISDIR(st.st_mode) ? AT_REMOVEDIR : 0) != 0) {
+        LOG_ERR(ENGINE, "usim_state: evict refused: entry-%s could not be removed (errno %d): "
+                "check it and remove it by hand (root)", name, errno);
+        r = USIM_ST_PERM;
         goto out;
-    if (unlinkat(h.reg_dfd, en, 0) != 0 || usim_sync_dir(h.reg_dfd, 0, NULL) != 0) {
+    }
+    if (usim_sync_dir(h.reg_dfd, 0, NULL) != 0) {
         r = USIM_ST_IO;
         goto out;
     }
-    r = lock_to_root(lfd, (uid_t)-1) == 0 ? USIM_ST_OK : USIM_ST_PERM;
-    LOG_WRN(ENGINE, "usim_state: imsi %s: foreign entry evicted; its owner runs "
-            "vlte usim recover", imsi);
+    r = lock_to_root(&h, lfd, (uid_t)-1) == 0 ? USIM_ST_OK : USIM_ST_PERM;
+    LOG_WRN(ENGINE, "usim_state: imsi %s: foreign entry evicted; the lease of this USIM is "
+            "unknown: its owner runs vlte usim reprovision --new-secrets", imsi);
 out:
     if (lfd >= 0)
         close(lfd);
