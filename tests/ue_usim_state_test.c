@@ -27,6 +27,7 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 static int failures;
@@ -917,7 +918,7 @@ static void test_state_registry_corrupt_refuses_all(void)
     CHECK_EQ(usim_state_open(&st, &t.p, IMSI1, ID1), USIM_ST_REGISTRY);
     CHECK_EQ(prov_new(&t.p2, IMSI2, ID2), USIM_ST_REGISTRY);
     CHECK_EQ(prov(&t.p2, IMSI2, ID2, USIM_PROV_MIGRATE, sqn, "hss"), USIM_ST_REGISTRY);
-    CHECK(usim_registry_setup_host(&t.p) != USIM_ST_OK);
+    CHECK_EQ(usim_registry_setup_host(&t.p), USIM_ST_REGISTERED);   /* it exists, invalid */
 
     /* An unreadable entry under a sound registry.meta. */
     struct tree u;
@@ -2437,40 +2438,72 @@ static void test_lease_from_max_of_seq_and_sqn_ms(void)
         CHECK_EQ(lease_of(&t, IMSI1), usim_lease_bound(b + 10));
         usim_state_close(st);
     }
-    /* SEQ below SEQ_MS max (another IND) but at or above B. */
-    set_lease(&t, IMSI1, 70000);
-    st = NULL;
-    struct usim_state *s2 = open_ok(&t.p, IMSI1, ID1);   /* B <= max: extended */
-    if (s2) {
-        uint64_t b = lease_of(&t, IMSI1);
-        CHECK(b > usim_lease_bound(60000));
-        usim_state_close(s2);
+    /* SEQ below SEQ_MS max (another IND) but at or above B, in accept.
+     * Open always leaves B above max SEQ_MS, so the in-memory lease is
+     * lowered through the test seam (as a restored entry would be). */
+    st = open_ok(&t.p, IMSI1, ID1);
+    if (st) {
+        CHECK_EQ(auth(st, 3, 4 * USIM_LEASE_STEP + 100, 5), USIM_ST_OK);   /* max SEQ_MS */
+        uint64_t m = 4 * USIM_LEASE_STEP + 100;
+        usim_state_test_set_lease(st, USIM_LEASE_STEP);
+        usim_test_reset();
+        CHECK_EQ(auth(st, 4, 2 * USIM_LEASE_STEP + 7, 7), USIM_ST_OK);    /* B <= SEQ < max */
+        CHECK_EQ(trace_count(UT_ENTRY_RENAME), 1);
+        CHECK_EQ(lease_of(&t, IMSI1), usim_lease_bound(m));
+        CHECK(usim_lease_bound(m) > usim_lease_bound(2 * USIM_LEASE_STEP + 7));
+        usim_state_close(st);
     }
     tree_free(&t);
 }
 
-struct ext_args { const struct usim_paths *p; const char *imsi; const uint8_t *id; };
+struct ext_args { const struct usim_paths *p; unsigned ind; int wfd; };
+
+/* Twenty rounds on the SAME USIM: open (waiting while the other process
+ * holds it), take SEQ = max SEQ_MS + 2^16 (a lease extension every other
+ * round), accept, report SEQ and IND, close. */
 static int child_extend(void *arg)
 {
     struct ext_args *a = arg;
-    struct usim_state *st = NULL;
-    if (usim_state_open(&st, a->p, a->imsi, a->id) != USIM_ST_OK)
-        return 1;
-    for (uint32_t i = 1; i <= 30; i++)
-        if (auth(st, i, i * USIM_LEASE_STEP, 0) != USIM_ST_OK)
+    for (unsigned i = 0; i < 20; i++) {
+        struct usim_state *st = NULL;
+        enum usim_st_err r;
+        while ((r = usim_state_open(&st, a->p, IMSI1, ID1)) == USIM_ST_LOCKED) {
+            struct timespec ts = { 0, 1000 * 1000 };
+            nanosleep(&ts, NULL);
+        }
+        if (r != USIM_ST_OK)
+            return 1;
+        uint8_t rnd[16], sqn[6], ms[6];
+        rand_of(1000 * a->ind + i, rnd);
+        sqn_of(1, a->ind, sqn);
+        usim_state_check(st, rnd, sqn, ms);
+        uint64_t v = 0;
+        for (int k = 0; k < 6; k++)
+            v = (v << 8) | ms[k];
+        uint64_t seq = (v >> USIM_SQN_IND_BITS) + USIM_LEASE_STEP;
+        if (auth(st, 1000 * a->ind + i, seq, a->ind) != USIM_ST_OK)
             return 2;
-    usim_state_close(st);
+        uint64_t rec[2] = { seq, a->ind };
+        if (write(a->wfd, rec, sizeof(rec)) != sizeof(rec))
+            return 3;
+        usim_state_close(st);
+    }
     return 0;
 }
 
 static void test_registry_concurrent_extensions_not_lost(void)
 {
+    /* Two processes extend the lease of one USIM in turn: each extension
+     * starts from the durable state the other left, so none is lost (the
+     * lease always covers every accepted SEQ). */
     struct tree t;
     tree_new(&t);
     tree_host(&t);
     CHECK_EQ(prov_new(&t.p, IMSI1, ID1), USIM_ST_OK);
-    CHECK_EQ(prov_new(&t.p2, IMSI2, ID2), USIM_ST_OK);
-    struct ext_args a = { &t.p, IMSI1, ID1 }, b = { &t.p2, IMSI2, ID2 };
+    int pfd[2];
+    if (pipe(pfd) != 0)
+        abort();
+    struct ext_args a = { &t.p, 1, pfd[1] }, b = { &t.p, 2, pfd[1] };
     fflush(stdout);
     fflush(stderr);
     pid_t p1 = fork();
@@ -2479,15 +2512,34 @@ static void test_registry_concurrent_extensions_not_lost(void)
     pid_t p2 = fork();
     if (p2 == 0)
         _exit(child_extend(&b));
+    close(pfd[1]);
+    uint64_t rec[2], max = 0;
+    unsigned n = 0;
+    uint64_t seen[64][2];
+    while (read(pfd[0], rec, sizeof(rec)) == sizeof(rec) && n < 64) {
+        seen[n][0] = rec[0];
+        seen[n++][1] = rec[1];
+        if (rec[0] > max)
+            max = rec[0];
+    }
+    close(pfd[0]);
     int s1, s2;
     waitpid(p1, &s1, 0);
     waitpid(p2, &s2, 0);
     CHECK_EQ(WEXITSTATUS(s1), 0);
     CHECK_EQ(WEXITSTATUS(s2), 0);
-    /* SEQ k * 2^16 extends to (k + 2) * 2^16 for odd k: the last extension
-     * of each process is at k = 29. */
-    CHECK_EQ(lease_of(&t, IMSI1), usim_lease_bound(29 * USIM_LEASE_STEP));
-    CHECK_EQ(lease_of(&t, IMSI2), usim_lease_bound(29 * USIM_LEASE_STEP));
+    CHECK_EQ(n, 40);
+    CHECK_EQ(max, 40 * USIM_LEASE_STEP);        /* each round one step above the last */
+    /* SEQ k * 2^16 reaches B at every odd k and extends it to (k + 2) * 2^16,
+     * whichever process runs round k: the last is k = 39. */
+    CHECK_EQ(lease_of(&t, IMSI1), 41 * USIM_LEASE_STEP);
+    CHECK(lease_of(&t, IMSI1) > max);
+    struct usim_state *st = open_ok(&t.p, IMSI1, ID1);
+    if (st) {
+        for (unsigned i = 0; i < n; i++)
+            CHECK_EQ(chk(st, 5000 + i, seen[i][0], (unsigned)seen[i][1]), USIM_CHAL_SYNC_FAILURE);
+        usim_state_close(st);
+    }
     tree_free(&t);
 }
 
@@ -2819,8 +2871,10 @@ static void test_lock_owned_by_other_uid_refused(void)
     struct usim_paths other = t.p;
     other.as_other_uid = true;
     other.as_uid = geteuid() + 1;
+    /* With an entry the entry's owner check refuses first (see
+     * test_foreign_owner_entry_refused_simulated). */
     CHECK_EQ(usim_state_open(&st, &other, IMSI1, ID1), USIM_ST_FOREIGN_OWNER);
-    /* No entry: a lock-<h> of another uid is refused too. */
+    /* No entry: here the lock-<h> owner check is the one that refuses. */
     char lp[PATH_MAX];
     struct usim_paths o2 = t.p2;
     o2.as_other_uid = true;
@@ -3045,6 +3099,7 @@ static void test_lock_order_instance_then_usim(void)
     char ip[PATH_MAX];
     path_in(ip, t.sd2, "usim-", IMSI1, ".lock");
     int fd = open(ip, O_RDONLY);
+    CHECK(fd >= 0);                 /* the refused open created it first */
     if (fd >= 0) {
         CHECK(flock(fd, LOCK_EX | LOCK_NB) == 0);
         close(fd);

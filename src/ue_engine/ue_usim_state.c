@@ -997,3 +997,10 @@ void usim_state_get_info(struct usim_state *st, struct usim_state_info *out)
     out->learn_pending = st->learn_pending;
     out->reduced_sync = st->reduced_sync;
 }
+
+#ifdef USIM_STATE_TESTING
+void usim_state_test_set_lease(struct usim_state *st, uint64_t lease)
+{
+    st->entry.lease = lease;
+}
+#endif

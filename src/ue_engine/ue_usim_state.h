@@ -101,4 +101,10 @@ struct usim_state_info { uint64_t generation; enum usim_origin origin; uint8_t n
 void usim_state_get_info(struct usim_state *st, struct usim_state_info *out); /* no id, SQN or RAND */
 void usim_state_close(struct usim_state *st);
 
+#ifdef USIM_STATE_TESTING
+/* Sets the in-memory lease B only (as a restored entry below max SEQ_MS
+ * would); accept's extension from max(SEQ, max SEQ_MS) is then reached. */
+void usim_state_test_set_lease(struct usim_state *st, uint64_t lease);
+#endif
+
 #endif
