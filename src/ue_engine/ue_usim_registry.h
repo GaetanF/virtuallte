@@ -172,10 +172,14 @@ enum usim_st_err usim_registry_meta_fate(const struct usim_paths *p, const char 
  * (USIM_ST_LOCKED). Entries are never written. Every hash without a valid
  * entry has an unknown status: provision --new-usim and --lab-zero-sqn are
  * refused for it, only reprovision --new-secrets remains. The identity
- * history is restored from the copies the readable entries and the
+ * history is restored from the copies the trusted entries and the
  * configured USIMs' states carry (fix round 7: union, per identity the
- * higher lease, unknown winning); a configured USIM of which no copy (of
- * the current format) survives is marked USIM_META_HLOST and named. A
+ * higher lease, unknown winning). Fix round 8: an entry's copy counts only
+ * for a regular file with one link owned by root or by the owner of the
+ * USIM's state directory; a state's only in the directory its entry names
+ * (otherwise its leases count as unknown, the history as lost). A
+ * configured USIM of which no such copy (of the current format) survives
+ * is marked USIM_META_HLOST and named. A
  * refusal writes nothing; registry.meta is replaced in one rename. rep may
  * be NULL. */
 enum usim_st_err usim_registry_rebuild(const struct usim_paths *p,
