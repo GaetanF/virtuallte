@@ -448,9 +448,10 @@ static void sleep_ms(int ms)
 }
 
 /* argv[0..] -> its output (cap bytes, NUL-terminated) and exit status; -1
- * when it cannot run, -2 when it did not end within ms: then its process
- * group (its own, made at the spawn) is killed and the child reaped. A
- * fixed path, never a PATH search: root runs it. */
+ * when it cannot run, -2 when it did not end within ms, -3 when its output
+ * fills out (out holds what was read): in both, its process group (its own,
+ * made at the spawn) is killed and the child reaped. A fixed path, never a
+ * PATH search: root runs it. */
 static int spawn_read(char *const argv[], char *out, size_t cap, int ms)
 {
     int pfd[2], st;
@@ -481,8 +482,12 @@ static int spawn_read(char *const argv[], char *out, size_t cap, int ms)
         return -1;
     }
     fcntl(pfd[0], F_SETFL, fcntl(pfd[0], F_GETFL) | O_NONBLOCK);
-    bool timed_out = false;
+    bool timed_out = false, full = false;
     for (;;) {
+        if (n + 1 >= cap) {
+            full = true;
+            break;
+        }
         long long left = deadline - now_ms();
         if (left <= 0) {
             timed_out = true;
@@ -496,27 +501,27 @@ static int spawn_read(char *const argv[], char *out, size_t cap, int ms)
             break;
         if (pr == 0)
             continue;               /* the deadline, checked above */
-        ssize_t r = read(pfd[0], out + n, n + 1 < cap ? cap - 1 - n : 0);
+        ssize_t r = read(pfd[0], out + n, cap - 1 - n);
         if (r < 0 && (errno == EINTR || errno == EAGAIN))
             continue;
         if (r <= 0)
-            break;                  /* EOF, or more than cap: it gets SIGPIPE */
+            break;                  /* EOF */
         n += (size_t)r;
     }
     out[n] = '\0';
     close(pfd[0]);
     /* The exit too is bounded: a child may close its output and stay. */
     for (;;) {
-        pid_t w = timed_out ? 0 : waitpid(pid, &st, WNOHANG);
+        pid_t w = timed_out || full ? 0 : waitpid(pid, &st, WNOHANG);
         if (w == pid)
             return WIFEXITED(st) ? WEXITSTATUS(st) : -1;
         if (w < 0 && errno != EINTR)
             return -1;
-        if (timed_out || now_ms() >= deadline) {
+        if (full || timed_out || now_ms() >= deadline) {
             kill(-pid, SIGKILL);
             while (waitpid(pid, &st, 0) < 0 && errno == EINTR)
                 ;
-            return -2;
+            return full ? -3 : -2;
         }
         sleep_ms(10);
     }
@@ -659,11 +664,14 @@ static int units_probe(const char *sc_a, const char *sc_b, const char *sd_run, i
                 "cannot prove no instance runs; nothing changed\n", ms / 1000 ? ms / 1000 : 1);
         return 1;
     }
-    if (rc != 0) {
+    if (rc != 0 && rc != -3) {
         fprintf(stderr, "error: migrate: systemctl failed: cannot prove no instance "
                 "runs; nothing changed\n");
         return 1;
     }
+    /* -3: the rest, unread, refuses; named first, before held fills. */
+    if (rc == -3)
+        held_add(held, cap, "units", "past systemctl's first 4 KiB (not read)");
     for (char *l = strtok(out, "\n"); l; l = strtok(NULL, "\n")) {
         char unit[256];
         if (sscanf(l, "%255s", unit) == 1)
@@ -723,13 +731,15 @@ static int migrate_stopped(void)
         int f = find_tool("/usr/bin/pgrep", "/bin/pgrep", &pg);
         char *const argv[] = { (char *)pg, "-x", (char *)proc, NULL };
         int rc = f == 0 ? spawn_read(argv, out, sizeof(out), unit_ms) : -1;
-        if (rc != 0 && rc != 1) {
+        if (rc != 0 && rc != 1 && rc != -3) {
             fprintf(stderr, "error: migrate: pgrep %s: cannot prove no instance runs; "
                     "nothing changed\n", rc == -2 ? "gave no answer in time (stopped)" :
                     "failed or is missing");
             return 1;
         }
-        for (char *l = strtok(out, "\n"); rc == 0 && l; l = strtok(NULL, "\n"))
+        if (rc == -3)
+            held_add(held, sizeof(held), "pids", "past pgrep's first 4 KiB (not read)");
+        for (char *l = strtok(out, "\n"); rc != 1 && l; l = strtok(NULL, "\n"))
             held_add(held, sizeof(held), "pid", l);
     }
     if (held[0]) {

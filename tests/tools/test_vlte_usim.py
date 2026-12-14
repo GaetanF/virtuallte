@@ -441,6 +441,32 @@ class UsimHost(unittest.TestCase):
         proc, _ = self.probe_migrate(self.systemctl_env(os.path.join(self.root, "none")))
         self.assertEqual(proc.returncode, 0, proc.stderr)
 
+    def test_g5_systemctl_output_over_its_buffer_names_the_units(self):
+        """Re-review D4: systemctl lists more than the probe reads (400
+        active units): the units read are named, and the probe says it read
+        only part; output that names no unit within the buffer (a unit past
+        it) still refuses. The fake is stopped at once, not at 10 s."""
+        many = self.fake_tool("systemctl-many", "i=0; while [ $i -lt 400 ]; do echo "
+                              "\"virtuallte@u$i.service loaded active running VirtualLTE\"; "
+                              "i=$((i+1)); done\n")
+        proc, _ = self.probe_migrate(self.systemctl_env(many))
+        self.assertEqual(proc.returncode, 1, proc.stderr)
+        self.assertIn("unit virtuallte@u0.service", proc.stderr)
+        self.assertIn("units past systemctl's first 4 KiB (not read)", proc.stderr)
+        self.assertNotIn("systemctl failed", proc.stderr)
+        pidfile = os.path.join(self.root, "systemctl-blank.pid")
+        blank = self.fake_tool("systemctl-blank", "echo $$ > %s\ni=0; while [ $i -lt 200 ]; "
+                               "do echo '                                        '; "
+                               "i=$((i+1)); done\necho 'virtuallte@ue9.service loaded active'"
+                               "\nexec sleep 30\n" % pidfile)
+        rmtree(os.path.join(self.reg, "registry"))
+        rmtree(os.path.join(self.reg, "locks"))
+        proc, took = self.probe_migrate(self.systemctl_env(blank))
+        self.assertEqual(proc.returncode, 1, proc.stderr)
+        self.assertIn("units past systemctl's first 4 KiB (not read)", proc.stderr)
+        self.assertLess(took, 8, "the probe waited for its deadline")
+        self.assertTrue(self.pid_dead(pidfile), "the fake systemctl survived")
+
     def test_g5_systemd_not_running_is_named(self):
         """R-M3: systemctl installed, systemd not running (no
         /run/systemd/system): the refusal names that cause."""
