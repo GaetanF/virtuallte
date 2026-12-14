@@ -895,14 +895,15 @@ static int migrate(int argc, char **argv)
         if (r == USIM_ST_NEVER_PROVISIONED) {
             /* Re-review R-I1: no entry, but registry.meta records it
              * (migrated, or provisioned here): case 4, never seeded again,
-             * listed or not; excluded, it is blocked, the same exit. */
+             * listed, excluded or neither (excluded, it would be blocked,
+             * and lab-zero releases a blocked USIM from SEQ 0). */
             int fate = 0;
             if (usim_registry_meta_fate(&g_p, imsi, &fate) != USIM_ST_OK) {
                 fprintf(stderr, "error: registry: registry.meta could not be read again; "
                         "nothing changed: retry\n");
                 return 1;
             }
-            if (!excluded && (fate == USIM_META_MIGRATED || fate == USIM_META_KNOWN)) {
+            if (fate == USIM_META_MIGRATED || fate == USIM_META_KNOWN) {
                 lost_fate[nlost] = fate;
                 lost[nlost++] = in;
                 continue;
@@ -947,9 +948,8 @@ static int migrate(int argc, char **argv)
     for (size_t i = 0; i < nlost; i++)
         fprintf(stderr, "error: registry: imsi %s (instance %s) was %s on this host and its "
                 "registry entry is lost: its lease is unknown: migrate never seeds it again: "
-                "renew its secrets (vlte usim -i %s reprovision --new-secrets confirm, root) "
-                "and remove it from %s, or --exclude it (blocked until its secrets are "
-                "renewed), then vlte usim migrate%s again\n", lost[i]->cfg.sim.imsi,
+                "renew its secrets (vlte usim -i %s reprovision --new-secrets confirm, root), "
+                "remove it from %s (and from --exclude), then vlte usim migrate%s again\n", lost[i]->cfg.sim.imsi,
                 lost[i]->name, lost_fate[i] == USIM_META_MIGRATED ? "migrated" : "provisioned",
                 lost[i]->name, sqn_file, skipped_any || partial ? " --resume" : "");
     if (nlost) {

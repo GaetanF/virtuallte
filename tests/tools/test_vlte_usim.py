@@ -557,13 +557,34 @@ class UsimHost(unittest.TestCase):
         self.migrated_then_lost(resume=False)
         proc = self.check_lost_refused(resume=False)
         self.assertIn("then vlte usim migrate again", proc.stderr)
-        # Exit 1: --exclude it (blocked until its secrets are renewed).
+        self.assertNotIn("or --exclude it", proc.stderr)
+        # Excluding it is no exit: blocked, lab-zero would start it from
+        # zero and SEQ 1000 would be fresh again.
         self.migrate_file({IMSI2: "000000002000"})
-        proc = self.vlte(*self.migrate_words("--exclude", IMSI1), ok=True)
+        proc = self.refused_unchanged(*self.migrate_words("--exclude", IMSI1), code=1)
+        self.assertIn("imsi %s (instance ue1) was migrated" % IMSI1, proc.stderr)
+        # The exit: new secrets, then the file without it.
+        self.write_conf("ue1", IMSI1, "0f" * 16)
+        self.vlte("-i", "ue1", "usim", "reprovision", "--new-secrets", "confirm", ok=True)
+        proc = self.vlte(*self.migrate_words(), ok=True)
+        self.assertIn("imsi %s: already provisioned (origin reprovisioned)" % IMSI1,
+                      proc.stdout)
         self.assertIn("migration done", proc.stdout)
-        proc = self.refused_unchanged("usim", "provision", "--new-usim", IMSI1, "confirm",
-                                      code=1)
-        self.assertIn("blocked", proc.stderr)
+
+    def test_usim_migrate_never_seeds_a_known_usim_whose_entry_is_lost(self):
+        """Re-review R-I1, "or known": a USIM provisioned here (--new-usim),
+        authenticated at SEQ 1000, its entry and state lost: migrate refuses
+        it before any write, listed or excluded."""
+        self.setup_host()
+        self.vlte("usim", "provision", "--new-usim", IMSI1, "confirm", ok=True)
+        self.assertEqual(self.aka("ue1", 1000), (0, "fresh: accepted"))
+        self.lose("ue1", IMSI1)
+        self.migrate_file({IMSI2: "000000002000", IMSI1: "000000003e80"})
+        proc = self.refused_unchanged(*self.migrate_words(), code=1)
+        self.assertIn("imsi %s (instance ue1) was provisioned" % IMSI1, proc.stderr)
+        self.assertFalse(os.path.exists(self.entry_of(IMSI2)))
+        self.migrate_file({IMSI2: "000000002000"})
+        self.refused_unchanged(*self.migrate_words("--exclude", IMSI1), code=1)
         self.assertEqual(self.aka("ue1", 1000)[0], 1)
 
     def test_usim_migrate_resume_never_reseeds_a_migrated_usim_whose_entry_is_lost(self):
