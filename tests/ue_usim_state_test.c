@@ -7344,6 +7344,83 @@ static void test_open_refuses_a_retired_entry_put_back(void)
     tree_free(&t);
 }
 
+/* A4-M1 (root: the test uids): IMSI1's registry.meta, entry and state lost
+ * (the triple loss), another member of the group (TUID_B) plants an entry
+ * of IMSI1 built from the public format (another identity, an empty copy):
+ * the rebuild does not count its copy, IMSI1's history stays named lost. */
+struct plant {
+    char path[PATH_MAX];
+    uint8_t buf[16384];
+    size_t n;
+};
+
+static int plant_child(void *arg)
+{
+    struct plant *p = arg;
+    int fd = open(p->path, O_WRONLY | O_CREAT | O_EXCL, 0600);
+    if (fd < 0)
+        return 10;
+    ssize_t w = write(fd, p->buf, p->n);
+    close(fd);
+    return w == (ssize_t)p->n ? 0 : 11;
+}
+
+static void plant_leg(bool plant)
+{
+    struct tree t;
+    tree_new(&t);
+    tree_host(&t);
+    uint8_t k3[16];
+    id_of(3, k3);
+    CHECK_EQ(prov_new(&t.p2, IMSI2, ID2), USIM_ST_OK);
+    CHECK_EQ(prov_new(&t.p, IMSI1, ID1), USIM_ST_OK);
+    CHECK_EQ(use_at(&t.p, IMSI1, ID1, 1, 300000, 0), USIM_ST_OK);
+    CHECK_EQ(usim_registry_evict(&t.p, IMSI1, k3), USIM_ST_OK);
+    CHECK_EQ(prov(&t.p, IMSI1, k3, USIM_PROV_REPROVISION_NEW_SECRETS, NULL, NULL), USIM_ST_OK);
+    static struct plant pl;
+    entry_path(pl.path, &t, IMSI1);
+    ssize_t n = read_file(pl.path, pl.buf, sizeof(pl.buf));
+    CHECK(n > (ssize_t)(32 + USIM_HIST_SIZE));
+    if (n <= (ssize_t)(32 + USIM_HIST_SIZE)) {
+        tree_free(&t);
+        return;
+    }
+    pl.n = (size_t)n;
+    memset(pl.buf + 16, 0x5c, 16);                      /* another identity */
+    memset(pl.buf + n - 32 - USIM_HIST_SIZE, 0, USIM_HIST_SIZE);
+    CHECK_EQ(vlte_crypto_sha256(pl.buf, pl.n - 32, pl.buf + pl.n - 32), 0);
+    unlink_entry(&t, IMSI1);
+    unlink_state(t.sd, IMSI1);
+    if (plant) {
+        CHECK_EQ(run_as(TUID_B, true, plant_child, &pl), 0);
+        struct stat st;
+        CHECK(stat(pl.path, &st) == 0 && st.st_uid == TUID_B);
+    }
+    meta_remove(&t);
+    struct usim_configured c[2] = { { IMSI2, { 0 }, t.sd2 }, { IMSI1, { 0 }, t.sd } };
+    memcpy(c[0].id, ID2, 16);
+    memcpy(c[1].id, k3, 16);
+    struct usim_rebuild_report rep;
+    CHECK_EQ(usim_registry_rebuild(&t.p, c, 2, &rep), USIM_ST_OK);
+    CHECK_EQ(rep.history_lost, 1);
+    struct usim_meta m;
+    memset(&m, 0, sizeof(m));
+    CHECK_EQ(meta_of(&t, &m), USIM_ST_OK);
+    char name[33];
+    usim_state_name(IMSI1, name);
+    CHECK(usim_meta_hist_lost(&m, name));
+    usim_meta_free(&m);
+    tree_free(&t);
+}
+
+static void test_rebuild_ignores_a_planted_entry(void)
+{
+    if (!need_root())
+        return;
+    plant_leg(false);
+    plant_leg(true);
+}
+
 int main(void)
 {
     log_init();
@@ -7547,6 +7624,7 @@ int main(void)
     RUN(test_triple_loss_warns);
     RUN(test_old_format_copies_mean_history_unknown);
     RUN(test_open_refuses_a_retired_entry_put_back);
+    RUN(test_rebuild_ignores_a_planted_entry);
 
     if (failures) {
         fprintf(stderr, "ue_usim_state_test: %d check(s) FAILED\n", failures);

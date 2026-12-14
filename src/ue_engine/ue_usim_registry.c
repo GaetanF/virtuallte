@@ -1557,6 +1557,29 @@ static enum usim_st_err rebuild_copy(struct usim_meta *m, const char name[33],
     return r;
 }
 
+/* Fix round 8 (A4-M1): any member of the group can create names in the
+ * registry directory. An entry vouches for its copy only as a regular file
+ * with one link, owned by root or by the owner of this USIM's state
+ * directory: dir, the configured one; NULL (a USIM not configured), the
+ * one the entry records, while it is still that directory (dev/ino). */
+static bool entry_trusted(const struct usim_host *h, const char name[33],
+                          const struct usim_entry *e, const char *dir)
+{
+    char en[48];
+    struct stat st, ds;
+    entry_name(name, en);
+    if (fstatat(h->reg_dfd, en, &st, AT_SYMLINK_NOFOLLOW) != 0 || !S_ISREG(st.st_mode) ||
+        st.st_nlink != 1)
+        return false;
+    if (st.st_uid == h->meta_uid)
+        return true;
+    if (dir)
+        return stat(dir, &ds) == 0 && S_ISDIR(ds.st_mode) && ds.st_uid == st.st_uid;
+    return stat(e->state_dir, &ds) == 0 && S_ISDIR(ds.st_mode) &&
+           (uint64_t)ds.st_dev == e->dir_dev && (uint64_t)ds.st_ino == e->dir_ino &&
+           ds.st_uid == st.st_uid;
+}
+
 static enum usim_st_err rebuild_found_ids(const struct usim_host *h, struct usim_meta *m,
                                           const struct usim_configured *c, const char name[33],
                                           unsigned *lost)
@@ -1566,7 +1589,8 @@ static enum usim_st_err rebuild_found_ids(const struct usim_host *h, struct usim
     uint8_t id[16];
     bool found = false, copy = false;
     enum usim_st_err r = USIM_ST_OK;
-    if (entry_read_ex(h, name, &e, NULL, false) == USIM_ST_OK && !strcmp(e.imsi, c->imsi))
+    if (entry_read_ex(h, name, &e, NULL, false) == USIM_ST_OK && !strcmp(e.imsi, c->imsi) &&
+        entry_trusted(h, name, &e, c->state_dir))
         r = rebuild_copy(m, name, e.id, &e.hist, true, &copy);
     if (r == USIM_ST_OK && c->state_dir)
         (void)usim_state_seq_floor(c->state_dir, name, c->imsi, id, &found, &sh);
@@ -1586,9 +1610,11 @@ static enum usim_st_err rebuild_found_ids(const struct usim_host *h, struct usim
     return r;
 }
 
-/* Every other valid entry (a USIM not configured at the rebuild): its
- * copy as well, its history lost when the entry is of the earlier format. */
-static enum usim_st_err rebuild_entry_ids(const struct usim_host *h, struct usim_meta *m)
+/* Every other valid entry (a USIM not configured at the rebuild; the
+ * configured ones are rebuild_found_ids'): its copy as well, when the entry
+ * is trusted; its history lost when the entry is of the earlier format. */
+static enum usim_st_err rebuild_entry_ids(const struct usim_host *h, struct usim_meta *m,
+                                          const struct usim_configured *cfg, size_t n)
 {
     int fd = dup(h->reg_dfd);
     DIR *d = fd >= 0 ? fdopendir(fd) : NULL;
@@ -1607,9 +1633,15 @@ static enum usim_st_err rebuild_entry_ids(const struct usim_host *h, struct usim
         struct usim_entry e;
         bool copy = false;
         snprintf(name, sizeof(name), "%s", de->d_name + 6);
-        if (entry_read_ex(h, name, &e, NULL, false) == USIM_ST_OK) {
+        bool configured = false;
+        for (size_t i = 0; i < n && !configured; i++) {
+            char cn[33];
+            usim_state_name(cfg[i].imsi, cn);
+            configured = !strcmp(cn, name);
+        }
+        if (!configured && entry_read_ex(h, name, &e, NULL, false) == USIM_ST_OK) {
             usim_state_name(e.imsi, en);
-            if (!strcmp(en, name))
+            if (!strcmp(en, name) && entry_trusted(h, name, &e, NULL))
                 r = rebuild_copy(m, name, e.id, &e.hist, true, &copy);
         }
         vlte_crypto_cleanse(&e, sizeof(e));
@@ -1767,7 +1799,7 @@ enum usim_st_err usim_registry_rebuild(const struct usim_paths *p,
             rr.exhausted++;
     }
     rr.other_entries = cnt[RK_ENTRY] > entries_proven ? cnt[RK_ENTRY] - entries_proven : 0;
-    if ((r = rebuild_entry_ids(&h, &m)) != USIM_ST_OK)
+    if ((r = rebuild_entry_ids(&h, &m, cfg, n)) != USIM_ST_OK)
         goto out;
     m.migration_done = true;
     m.rebuilt = true;
