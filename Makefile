@@ -178,7 +178,7 @@ require-libcrypto:
 	@echo "      macOS: brew install openssl (the same keg pjproject uses)." >&2
 	@exit 1
 endif
-all: $(if $(filter 0,$(HAVE_PJSIP)),require-pjsip) $(if $(filter 0,$(HAVE_LIBCRYPTO)),require-libcrypto) $(TARGET)
+all: $(if $(filter 0,$(HAVE_PJSIP)),require-pjsip) $(if $(filter 0,$(HAVE_LIBCRYPTO)),require-libcrypto) $(TARGET) virtuallte-usim
 
 $(TARGET): $(OBJ)
 	$(CC) $(LDFLAGS) -o $@ $^ $(LDLIBS)
@@ -193,8 +193,9 @@ $(TARGET): $(OBJ)
 
 HDRS := $(wildcard src/*.h src/*/*.h tests/*.h)
 
-install: $(TARGET)
+install: $(TARGET) virtuallte-usim
 	install -D -m 0755 $(TARGET) $(DESTDIR)$(sbindir)/virtuallte
+	install -D -m 0755 virtuallte-usim $(DESTDIR)$(sbindir)/virtuallte-usim
 	install -D -m 0644 packaging/virtuallte@.service \
 		$(DESTDIR)$(unitdir)/virtuallte@.service
 	install -D -m 0644 packaging/virtuallte-attach@.service \
@@ -315,6 +316,9 @@ endif
 PYTHON3 ?= python3
 # tests/tools/test_fake_core_cmds.py drives the bench's fake core.
 check-tools: tools/bench/fake_core
+ifeq ($(HAVE_LIBCRYPTO),1)
+check-tools: tests/virtuallte-usim-test
+endif
 check-tools:
 	@rd=$${VLTE_TEST_RUNDIR:-$$($(RUN_TESTS) --init $(TEST_LOG_ROOT))} || exit 1; \
 	export VLTE_TEST_RUNDIR=$$rd; rc=0; \
@@ -403,6 +407,15 @@ tests/ue_usim_state_test: tests/ue_usim_state_test.c src/ue_engine/ue_usim_state
 # module on its canonical paths, and the packaging.
 tests/usim_state_bridge_test: tests/usim_state_bridge_test.c tests/usim_test_tree.h tests/loopback_gnb.h src/state_bridge/state_bridge.c $(wildcard src/ue_engine/*.c) $(IMS_SRC) src/apn_context/apn_context.c src/runtime/instance.c src/runtime/ue_instance_config.c src/runtime/ue_plmn.c src/runtime/ue_timers.c src/modem_state/modem_state.c src/common/log.c src/common/pcap_writer.c
 	$(CC) $(CPPFLAGS) -DUSIM_STATE_TESTING $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
+
+# S3-5e. virtuallte-usim: the host-side USIM verbs (vlte usim runs it; no
+# setuid). tests/virtuallte-usim-test: the same with the test seam
+# (VLTE_USIM_TEST_ROOT, VLTE_USIM_TEST_META_UID), for tests/tools only.
+USIM_ADMIN_SRC := src/ctl/usim_admin.c $(USIM_STATE_SRC) src/ue_engine/ue_usim_sqn.c src/ue_engine/ue_nas_security.c src/common/vlte_crypto.c src/runtime/instance.c src/runtime/ue_instance_config.c src/runtime/ue_plmn.c src/common/log.c
+virtuallte-usim: $(USIM_ADMIN_SRC) $(HDRS) $(if $(filter 0,$(HAVE_LIBCRYPTO)),require-libcrypto)
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
+tests/virtuallte-usim-test: $(USIM_ADMIN_SRC) $(HDRS)
+	$(CC) $(CPPFLAGS) -DUSIM_STATE_TESTING $(CFLAGS) $(LDFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
 
 tests/usim_state_bridge_prod_test: tests/usim_state_bridge_test.c $(USIM_STATE_SRC) src/ue_engine/ue_usim_sqn.c src/ue_engine/ue_nas_security.c src/common/vlte_crypto.c src/runtime/instance.c src/runtime/ue_instance_config.c src/runtime/ue_plmn.c src/common/log.c
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
@@ -544,7 +557,7 @@ clean-test-logs:
 	rm -rf $(TEST_LOG_ROOT)
 
 clean:
-	rm -f $(TARGET) $(OBJ) $(OBJ:.o=.d) $(TEST_BINS) tests/xfrm/esp_xfrm_driver
+	rm -f $(TARGET) virtuallte-usim tests/virtuallte-usim-test $(OBJ) $(OBJ:.o=.d) $(TEST_BINS) tests/xfrm/esp_xfrm_driver
 	rm -rf tests/*.dSYM
 
 # --- USB qualification tools (not part of the product or of `make check`) ---

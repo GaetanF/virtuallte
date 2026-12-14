@@ -820,8 +820,11 @@ enum usim_st_err usim_state_provision(const struct usim_paths *p, const char *im
             goto out;
         }
         if (fate == USIM_META_MIGRATED && how->how == USIM_PROV_NEW_DECLARED) {
-            usim_refusal("usim_state: registered: imsi %s was covered by the migration; "
-                    "provision --new-usim refused", imsi);
+            /* Its entry is gone (it is not registered): the lease is
+             * unknown (case 4, amendment 2026-12-14). */
+            usim_refusal("usim_state: registered: imsi %s was covered by the migration and "
+                    "has no valid entry: its lease is unknown: vlte usim reprovision "
+                    "--new-secrets (root)", imsi);
             r = USIM_ST_REGISTERED;
             goto out;
         }
