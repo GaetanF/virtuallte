@@ -6458,6 +6458,8 @@ static void test_reprovision_records_the_retired_lease(void)
 
 /* The identities kept per USIM are bounded (16): a 17th is refused, named,
  * before any write; an identity already kept still comes back. */
+static void rebuild_with(struct tree *t, const uint8_t *id, struct usim_rebuild_report *rep);
+
 static void test_identity_history_overflow_refused(void)
 {
     struct tree t;
@@ -6483,6 +6485,8 @@ static void test_identity_history_overflow_refused(void)
     CHECK_TREE_SAME(&t, before);
     /* An identity already kept comes back (no new record). */
     CHECK_EQ(prov(&t.p, IMSI1, ID1, USIM_PROV_REPROVISION_NEW_SECRETS, NULL, NULL), USIM_ST_OK);
+    /* Another USIM keeps its own. */
+    CHECK_EQ(prov_new(&t.p2, IMSI2, ID2), USIM_ST_OK);
     /* Fix round 7: the bound survives the loss of registry.meta (the
      * rebuild restores the 16 records from the copies). */
     struct usim_rebuild_report rep;
@@ -6493,8 +6497,6 @@ static void test_identity_history_overflow_refused(void)
              USIM_ST_EXHAUSTED);
     out = capture_end();
     CHECK(strstr(out, "new IMSI") != NULL);
-    /* Another USIM keeps its own. */
-    CHECK_EQ(prov_new(&t.p2, IMSI2, ID2), USIM_ST_OK);
     tree_free(&t);
 }
 
@@ -6732,8 +6734,6 @@ static void test_evict_and_case_4_crash_at_each_step_never_replays(void)
  * completed: K1 running on while its entry stands, the exit taken again
  * (with other new secrets when the crashed ones are burned), the new
  * secrets used, then K1 brought back: none of its SEQs is ever fresh. */
-static void rebuild_with(struct tree *t, const uint8_t *id, struct usim_rebuild_report *rep);
-
 static void test_renewal_crash_at_each_step_never_replays(void)
 {
     static const struct { int op, nth; bool evict; } ops[] = {
