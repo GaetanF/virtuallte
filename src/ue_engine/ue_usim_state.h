@@ -66,17 +66,34 @@ enum usim_prov_how { USIM_PROV_NEW_DECLARED, USIM_PROV_RECOVER, USIM_PROV_REPROV
 struct usim_prov { enum usim_prov_how how; const uint8_t *sqn_ms; /* migrate seed (recover: ignored) */
                    const char *source; /* migrate: provenance, stored */ };
 
+/* Root mode (amendment 2026-12-14): when the caller is root, the expected
+ * owner of the state directory, the instance lock, the state file and the
+ * entry is the owner of the state directory (which must exist), never the
+ * caller; every file root creates or rewrites there is fchown'ed to that
+ * uid before it is linked or renamed into place, so the daemon opens it
+ * afterwards. An entry owned by another uid than the state directory is
+ * refused (FOREIGN_OWNER: transfer). */
+
 /* Takes both locks, writes the entry and the state, releases. Initial
  * leases: new-declared and lab-zero 2^16; migrate round_up(SEQ + 1) + 2^16;
  * recover: every slot at max(B, the state's highest SEQ_MS when it is
- * readable and this USIM's), lease that + 2^16. Recover needs a valid entry:
+ * readable and this USIM's), lease that + 2^16; a bound >= 2^43 - 1 is
+ * EXHAUSTED. Recover keeps the learned AKAv2 entries it can read; when it
+ * cannot read them the state is marked akav2_unknown (every realm counts
+ * as learned until usim_state_forget_aka(st, NULL)). Recover needs a valid entry:
  * a lost or unreadable one is refused (USIM_ST_REGISTRY, lease unknown: the
  * way back is reprovision --new-secrets; owner ruling 2026-12-14), and an
  * operator sqn_ms is never a source. Refused on an uninitialised host;
  * NEW_DECLARED is refused for a registered USIM (no override) and for a hash
  * registry.meta lists; MIGRATE needs sqn_ms and source and is refused once
- * migration is done; REPROVISION_NEW_SECRETS needs an entry with another
- * identity. LAB_ZERO and REPROVISION release a blocked hash: in
+ * migration is done; REPROVISION_NEW_SECRETS (root) needs an entry with
+ * another identity or, without a valid entry, is a per-USIM root statement
+ * that the secrets are new (stored: "previous entry: lost"); it is refused
+ * when the identity equals one the host still holds (a readable entry, or
+ * this USIM's state file), and while an unreadable entry is in place
+ * (evict it first). In a rebuilt registry (usim_registry_rebuild) a USIM
+ * without a valid entry has an unknown status: NEW_DECLARED and LAB_ZERO
+ * are refused (USIM_ST_REGISTRY). MIGRATE and LAB_ZERO are root's. LAB_ZERO and REPROVISION release a blocked hash: in
  * registry.meta first, under the registry lock and as its owner (root),
  * before any other write; refused (PERM, LOCKED), nothing is written. */
 enum usim_st_err usim_state_provision(const struct usim_paths *p, const char *imsi,
@@ -96,16 +113,20 @@ enum usim_chal usim_state_check(struct usim_state *st, const uint8_t rand[16],
 enum usim_st_err usim_state_accept(struct usim_state *st, const uint8_t rand[16],
                                    const uint8_t sqn[6], enum usim_use use);
 
+/* True when (impi, realm) was learned, and for every pair while the state
+ * is marked akav2_unknown. */
 bool usim_state_akav2_learned(struct usim_state *st, const char *impi, const char *realm);
 /* Durable before return; on failure the entry is kept in RAM, marked pending,
  * and written with the next state write. A learned entry is never removed by
  * learning. EXHAUSTED when the table is full or a name is too long. */
 enum usim_st_err usim_state_learn_akav2(struct usim_state *st, const char *impi, const char *realm);
-/* realm NULL: every entry. Durable before return; unchanged on failure. */
+/* realm NULL: every entry and the akav2_unknown mark; a realm keeps the
+ * mark. Durable before return; unchanged on failure. */
 enum usim_st_err usim_state_forget_aka(struct usim_state *st, const char *realm);
 
 struct usim_state_info { uint64_t generation; enum usim_origin origin; uint8_t n_rand,
-                         n_learned; bool learn_pending; bool reduced_sync; };
+                         n_learned; bool learn_pending; bool reduced_sync;
+                         bool akav2_unknown; };
 void usim_state_get_info(struct usim_state *st, struct usim_state_info *out); /* no id, SQN or RAND */
 void usim_state_close(struct usim_state *st);
 

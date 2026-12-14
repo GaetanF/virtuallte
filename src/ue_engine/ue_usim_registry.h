@@ -50,6 +50,8 @@ enum usim_st_err {
     USIM_ST_MOVED,              /* the entry names another state directory */
     USIM_ST_LOCK_REPLACED,      /* lock-<h> changed under the instance: fail closed */
     USIM_ST_BLOCKED,            /* excluded at migration */
+    USIM_ST_SHARED_DIR,         /* a shared directory is missing while registry.meta
+                                   exists (systemd-tmpfiles, not setup-host) */
 };
 
 enum usim_origin { USIM_ORIGIN_NEW_DECLARED, USIM_ORIGIN_MIGRATED, USIM_ORIGIN_RECOVERED,
@@ -114,6 +116,35 @@ enum usim_st_err usim_registry_migrate_commit(const struct usim_paths *p,
                                               const char *const *migrated, size_t n_migrated,
                                               const char *const *excluded, size_t n_excluded);
 
+/* A configured USIM: the identity computed from its configured K/OPc. */
+struct usim_configured {
+    const char *imsi;
+    uint8_t     id[16];
+};
+
+struct usim_rebuild_report {
+    unsigned proven;        /* valid entries kept (one per configured USIM at most) */
+    unsigned exhausted;     /* of those, B >= 2^43 - 1: recover refused, new secrets */
+    unsigned unproven;      /* configured USIMs without a valid entry (case 4/5) */
+    unsigned other_entries; /* entries no configured USIM proves: left untouched */
+};
+
+/* vlte usim recover --rebuild-registry (root, amendment 2026-12-14 case 3).
+ * Only when registry.meta is missing or invalid. Writes a new registry.meta
+ * marked rebuilt, with migration done (a later migrate is refused) and the
+ * hash of every configured USIM whose entry is valid: a regular 0600 file
+ * with one link, readable, of this IMSI and of the configured identity,
+ * whose recorded state directory exists with the recorded st_dev/st_ino and
+ * the entry's owner. Each of these is locked (lock-<h>) while the registry
+ * lock is held; a lock held by an instance refuses the whole rebuild
+ * (USIM_ST_LOCKED). Entries are never written. Every hash without a valid
+ * entry has an unknown status: provision --new-usim and --lab-zero-sqn are
+ * refused for it, only reprovision --new-secrets remains. A refusal writes
+ * nothing; registry.meta is replaced in one rename. rep may be NULL. */
+enum usim_st_err usim_registry_rebuild(const struct usim_paths *p,
+                                       const struct usim_configured *cfg, size_t n,
+                                       struct usim_rebuild_report *rep);
+
 /* An instance moved to another uid or another state directory
  * (p->state_dir is the new one). Refuses (USIM_ST_IDENTITY) unless the
  * entry's identity is id, so a squatted entry is never adopted. Then hands the
@@ -166,6 +197,8 @@ struct usim_entry {
 
 struct usim_meta {
     bool     migration_done;
+    bool     rebuilt;           /* written by usim_registry_rebuild: status unknown
+                                   for every hash it did not prove */
     uint32_t n;
     struct usim_meta_hash { uint8_t h[16]; uint8_t fate; } *list;
 };
@@ -202,6 +235,10 @@ enum usim_st_err usim_entry_read(const struct usim_host *h, const char name[33],
 /* REGISTERED if the entry exists. */
 enum usim_st_err usim_entry_create(const struct usim_host *h, const char name[33],
                                    const struct usim_entry *e, bool *reduced_sync);
+/* As usim_entry_create; root mode: the new entry belongs to owner. */
+enum usim_st_err usim_entry_create_owned(const struct usim_host *h, const char name[33],
+                                         const struct usim_entry *e, uid_t owner,
+                                         bool *reduced_sync);
 enum usim_st_err usim_entry_update(const struct usim_host *h, const char name[33],
                                    const struct usim_entry *e, bool *reduced_sync);
 /* Removes this uid's entry-<h>.tmp.* residue; returns the count of other
@@ -232,7 +269,7 @@ enum usim_t_op {
     UT_LOCK_INSTANCE = 1, UT_LOCK_USIM, UT_ENTRY_TMP, UT_ENTRY_SYNC, UT_ENTRY_LINK,
     UT_ENTRY_RENAME, UT_REG_DIR_SYNC, UT_RECORD, UT_STATE_TMP, UT_STATE_SYNC,
     UT_STATE_RENAME, UT_STATE_DIR_SYNC, UT_META_TMP, UT_META_RENAME, UT_ENTRY_CLOSE,
-    UT_STATE_CLOSE, UT__N
+    UT_STATE_CLOSE, UT_META_SYNC, UT_META_DIR_SYNC, UT__N
 };
 
 #ifdef USIM_STATE_TESTING

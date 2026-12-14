@@ -143,7 +143,7 @@ const char *usim_st_err_name(enum usim_st_err e)
     static const char *const n[] = {
         "ok", "never_provisioned", "lost", "corrupt", "registry", "migration_pending",
         "version", "identity", "locked", "perm", "foreign_owner", "io", "registered",
-        "exhausted", "base", "moved", "lock_replaced", "blocked",
+        "exhausted", "base", "moved", "lock_replaced", "blocked", "shared_dir",
     };
     return (unsigned)e < sizeof(n) / sizeof(n[0]) ? n[e] : "?";
 }
@@ -404,6 +404,23 @@ enum usim_st_err usim_host_open(const struct usim_paths *p, struct usim_host *h)
     r = open_shared_dir(reg, h->meta_uid, h->gid, &h->reg_dfd);
     if (r == USIM_ST_OK)
         r = open_shared_dir(locks, h->meta_uid, h->gid, &h->lock_dfd);
+    if (r == USIM_ST_MIGRATION_PENDING && h->reg_dfd >= 0) {
+        /* The lock directory is missing while the registry is there: with
+         * registry.meta the host was set up, and only the directory is to
+         * be made again (amendment 2026-12-14, S3-5d follow-up a); setup-host
+         * would be refused. Without registry.meta the five states apply. */
+        struct stat st;
+        if (fstatat(h->reg_dfd, META_NAME, &st, AT_SYMLINK_NOFOLLOW) == 0) {
+#if defined(__APPLE__)
+            usim_refusal("usim_state: shared_dir: %s is missing while registry.meta exists: "
+                         "re-create it as a 3770 root:virtuallte-usim directory (root)", locks);
+#else
+            usim_refusal("usim_state: shared_dir: %s is missing while registry.meta exists: "
+                         "run systemd-tmpfiles --create virtuallte-usim.conf (root)", locks);
+#endif
+            r = USIM_ST_SHARED_DIR;
+        }
+    }
     if (r != USIM_ST_OK)
         usim_host_close(h);
     return r;
@@ -448,7 +465,10 @@ enum usim_st_err usim_meta_read(const struct usim_host *h, struct usim_meta *m)
         goto out;
     if (vlte_crypto_sha256(b, n - 32, d) != 0 || memcmp(d, b + n - 32, 32) != 0)
         goto out;
+    if (get32(b + 12) & ~3u)
+        goto out;
     m->migration_done = get32(b + 12) & 1u;
+    m->rebuilt = (get32(b + 12) & 2u) != 0;
     m->n = cnt;
     if (cnt) {
         m->list = calloc(cnt, sizeof(*m->list));
@@ -500,7 +520,7 @@ static enum usim_st_err meta_write(const struct usim_host *h, const struct usim_
         return USIM_ST_IO;
     memcpy(b, META_MAGIC, 8);
     put32(b + 8, FORMAT_V1);
-    put32(b + 12, m->migration_done ? 1u : 0u);
+    put32(b + 12, (m->migration_done ? 1u : 0u) | (m->rebuilt ? 2u : 0u));
     put32(b + 16, m->n);
     for (uint32_t i = 0; i < m->n; i++) {
         memcpy(b + META_HDR + i * META_ITEM, m->list[i].h, 16);
@@ -516,7 +536,7 @@ static enum usim_st_err meta_write(const struct usim_host *h, const struct usim_
     if (fd < 0)
         goto out;
     bool ok = fchmod(fd, 0644) == 0 && usim_write_all(fd, b, n) == 0 &&
-              usim_sync_file(fd, 0, NULL) == 0;
+              usim_sync_file(fd, UT_META_SYNC, NULL) == 0;
     if (close(fd) != 0)
         ok = false;
     if (ok && USIM_T_POINT(UT_META_RENAME))
@@ -532,7 +552,7 @@ static enum usim_st_err meta_write(const struct usim_host *h, const struct usim_
         }
     }
     unlinkat(h->reg_dfd, tmp, 0);
-    if (ok && usim_sync_dir(h->reg_dfd, 0, NULL) == 0)
+    if (ok && usim_sync_dir(h->reg_dfd, UT_META_DIR_SYNC, NULL) == 0)
         r = USIM_ST_OK;
 out:
     free(b);
@@ -913,6 +933,14 @@ enum usim_st_err usim_entry_create(const struct usim_host *h, const char name[33
     return entry_write(h, name, e, true, (uid_t)-1, reduced_sync);
 }
 
+enum usim_st_err usim_entry_create_owned(const struct usim_host *h, const char name[33],
+                                         const struct usim_entry *e, uid_t owner,
+                                         bool *reduced_sync)
+{
+    return entry_write(h, name, e, true, owner == geteuid() ? (uid_t)-1 : owner,
+                       reduced_sync);
+}
+
 enum usim_st_err usim_entry_update(const struct usim_host *h, const char name[33],
                                    const struct usim_entry *e, bool *reduced_sync)
 {
@@ -1094,6 +1122,161 @@ enum usim_st_err usim_registry_migrate_commit(const struct usim_paths *p,
     r = meta_write(&h, &m, false);
 free:
 out:
+    usim_meta_free(&m);
+    usim_meta_unlock(mfd);
+    usim_host_close(&h);
+    return r;
+}
+
+/* A valid entry of a configured USIM (amendment 2026-12-14, reliable data):
+ * a regular 0600 file with one link, readable, decoding, of this IMSI and
+ * this identity, whose recorded state directory is there (same st_dev and
+ * st_ino) and belongs to the entry's owner. */
+static bool entry_proven(const struct usim_host *h, const char name[33], const char *imsi,
+                         const uint8_t id[16], uint64_t *lease)
+{
+    char en[48];
+    struct stat st, ds;
+    struct usim_entry e;
+    entry_name(name, en);
+    if (fstatat(h->reg_dfd, en, &st, AT_SYMLINK_NOFOLLOW) != 0 || !S_ISREG(st.st_mode) ||
+        st.st_nlink != 1 || (st.st_mode & 07777) != 0600)
+        return false;
+    if (entry_read_ex(h, name, &e, NULL, false) != USIM_ST_OK)
+        return false;
+    bool ok = !strcmp(e.imsi, imsi) && vlte_crypto_equal(e.id, id, 16);
+    if (ok) {
+        int dfd = open(e.state_dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+        ok = dfd >= 0 && fstat(dfd, &ds) == 0 && (uint64_t)ds.st_dev == e.dir_dev &&
+             (uint64_t)ds.st_ino == e.dir_ino && ds.st_uid == st.st_uid;
+        if (dfd >= 0)
+            close(dfd);
+    }
+    *lease = e.lease;
+    vlte_crypto_cleanse(&e, sizeof(e));
+    return ok;
+}
+
+enum usim_st_err usim_registry_rebuild(const struct usim_paths *p,
+                                       const struct usim_configured *cfg, size_t n,
+                                       struct usim_rebuild_report *rep)
+{
+    struct usim_rebuild_report rr;
+    memset(&rr, 0, sizeof(rr));
+    if (rep)
+        *rep = rr;
+    if (!p || (n && !cfg) || n > META_MAX)
+        return USIM_ST_BASE;
+    for (size_t i = 0; i < n; i++)
+        if (!usim_imsi_ok(cfg[i].imsi))
+            return USIM_ST_BASE;
+    struct usim_host h;
+    enum usim_st_err r = usim_host_open(p, &h);
+    if (r != USIM_ST_OK)
+        return r;
+    if (geteuid() != h.meta_uid) {
+        usim_host_close(&h);
+        usim_refusal("usim_state: perm: recover --rebuild-registry writes registry.meta: "
+                     "run it as root; nothing changed");
+        return USIM_ST_PERM;
+    }
+    int mfd = -1, *lfd = calloc(n ? n : 1, sizeof(int));
+    struct usim_meta m;
+    memset(&m, 0, sizeof(m));
+    if (!lfd) {
+        usim_host_close(&h);
+        return USIM_ST_IO;
+    }
+    for (size_t i = 0; i < n; i++)
+        lfd[i] = -1;
+    r = usim_meta_lock(&h, &mfd);
+    if (r != USIM_ST_OK)
+        goto out;
+    r = usim_meta_read(&h, &m);
+    usim_meta_free(&m);
+    memset(&m, 0, sizeof(m));
+    if (r == USIM_ST_OK) {
+        usim_refusal("usim_state: registered: registry.meta is sound: nothing to rebuild");
+        r = USIM_ST_REGISTERED;
+        goto out;
+    }
+    if (r != USIM_ST_MIGRATION_PENDING && r != USIM_ST_REGISTRY)
+        goto out;
+    m.list = calloc(n ? n : 1, sizeof(*m.list));
+    if (!m.list) {
+        r = USIM_ST_IO;
+        goto out;
+    }
+    unsigned cnt[RK_UNKNOWN + 1];
+    reg_scan(&h, cnt, false);
+    /* Each configured USIM with an entry: its lock-<h> (held by a running
+     * instance: the whole rebuild is refused), then the proof, read under
+     * that lock. Nothing is written before the last check. */
+    unsigned entries_proven = 0;
+    for (size_t i = 0; i < n; i++) {
+        char name[33], en[48];
+        struct stat st;
+        uint64_t lease = 0;
+        usim_state_name(cfg[i].imsi, name);
+        entry_name(name, en);
+        bool dup = false;
+        for (size_t j = 0; j < i; j++)
+            if (!strcmp(cfg[j].imsi, cfg[i].imsi))
+                dup = true;
+        if (dup)
+            continue;
+        if (fstatat(h.reg_dfd, en, &st, AT_SYMLINK_NOFOLLOW) != 0) {
+            rr.unproven++;
+            continue;
+        }
+        enum usim_st_err lr = lock_open(&h, name, &lfd[i], true);
+        if (lr == USIM_ST_OK && flock(lfd[i], LOCK_EX | LOCK_NB) != 0)
+            lr = errno == EWOULDBLOCK ? USIM_ST_LOCKED : USIM_ST_IO;
+        if (lr != USIM_ST_OK) {
+            if (lr == USIM_ST_LOCKED)
+                usim_refusal("usim_state: locked: imsi %s is in use by a running instance: "
+                             "stop every instance, then retry; nothing changed", cfg[i].imsi);
+            r = lr;
+            goto out;
+        }
+        if (!entry_proven(&h, name, cfg[i].imsi, cfg[i].id, &lease)) {
+            rr.unproven++;
+            continue;
+        }
+        name_bytes(name, m.list[m.n].h);
+        m.list[m.n].fate = USIM_META_MIGRATED;
+        m.n++;
+        rr.proven++;
+        entries_proven++;
+        if (lease >= USIM_SEQ_LIMIT - 1)
+            rr.exhausted++;
+    }
+    rr.other_entries = cnt[RK_ENTRY] > entries_proven ? cnt[RK_ENTRY] - entries_proven : 0;
+    m.migration_done = true;
+    m.rebuilt = true;
+    struct stat ms;
+    bool exists = fstatat(h.reg_dfd, META_NAME, &ms, AT_SYMLINK_NOFOLLOW) == 0;
+    r = meta_write(&h, &m, !exists);
+    if (r == USIM_ST_OK) {
+        LOG_WRN(ENGINE, "usim_state: registry.meta rebuilt: %u USIM(s) proven by their entry, "
+                "%u configured without a valid entry (status unknown: vlte usim reprovision "
+                "--new-secrets), %u other entr%s left untouched", rr.proven, rr.unproven,
+                rr.other_entries, rr.other_entries == 1 ? "y" : "ies");
+        if (rr.exhausted)
+            LOG_WRN(ENGINE, "usim_state: %u proven USIM(s) have no sequence number left: "
+                    "vlte usim reprovision --new-secrets", rr.exhausted);
+        if (rep)
+            *rep = rr;
+    } else {
+        usim_refusal("usim_state: usim_state_io: writing registry.meta failed: %s",
+                     r == USIM_ST_IO ? "the previous file is unchanged or the new one is "
+                     "complete; retry" : "nothing changed");
+    }
+out:
+    for (size_t i = 0; i < n; i++)
+        if (lfd[i] >= 0)
+            close(lfd[i]);
+    free(lfd);
     usim_meta_free(&m);
     usim_meta_unlock(mfd);
     usim_host_close(&h);

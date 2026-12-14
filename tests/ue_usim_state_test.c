@@ -3950,6 +3950,791 @@ static void test_evict_root_orphan_lock_and_matching_identity(void)
     tree_free(&t);
 }
 
+/* ------------------------------------- S3-5e: amendment 2026-12-14 cases */
+
+static void meta_file(char *out, const struct tree *t)
+{
+    snprintf(out, PATH_MAX, "%s/registry.meta", t->reg);
+}
+
+static void meta_corrupt(const struct tree *t)
+{
+    char meta[PATH_MAX];
+    uint8_t buf[8192];
+    meta_file(meta, t);
+    ssize_t n = read_file(meta, buf, sizeof(buf));
+    CHECK(n > 0);
+    buf[n - 1] ^= 0xff;
+    CHECK_EQ(write_file(meta, buf, (size_t)n, 0644), 0);
+}
+
+static void meta_remove(const struct tree *t)
+{
+    char meta[PATH_MAX];
+    meta_file(meta, t);
+    CHECK_EQ(unlink(meta), 0);
+}
+
+static enum usim_st_err meta_of(const struct tree *t, struct usim_meta *m)
+{
+    struct usim_host h;
+    enum usim_st_err r = usim_host_open(&t->p, &h);
+    if (r == USIM_ST_OK)
+        r = usim_meta_read(&h, m);
+    usim_host_close(&h);
+    return r;
+}
+
+static enum usim_st_err rebuild2(const struct tree *t, struct usim_rebuild_report *rep)
+{
+    struct usim_configured c[2] = { { IMSI1, { 0 } }, { IMSI2, { 0 } } };
+    memcpy(c[0].id, ID1, 16);
+    memcpy(c[1].id, ID2, 16);
+    return usim_registry_rebuild(&t->p, c, 2, rep);
+}
+
+static void unlink_state(const char *sd, const char *imsi)
+{
+    char s[PATH_MAX];
+    state_path(s, sd, imsi);
+    CHECK_EQ(unlink(s), 0);
+}
+
+static void unlink_entry(const struct tree *t, const char *imsi)
+{
+    char e[PATH_MAX];
+    entry_path(e, t, imsi);
+    CHECK_EQ(unlink(e), 0);
+}
+
+/* IMSI1 in sd1 and IMSI2 in sd2, both provisioned new and authenticated
+ * once (SEQ 300 and 400). */
+static void tree_two(struct tree *t)
+{
+    struct usim_state *st;
+    tree_new(t);
+    tree_host(t);
+    CHECK_EQ(prov_new(&t->p, IMSI1, ID1), USIM_ST_OK);
+    CHECK_EQ(prov_new(&t->p2, IMSI2, ID2), USIM_ST_OK);
+    if ((st = open_ok(&t->p, IMSI1, ID1))) {
+        CHECK_EQ(auth(st, 1, 300, 3), USIM_ST_OK);
+        CHECK_EQ(usim_state_learn_akav2(st, "u1@ims", "ims.example"), USIM_ST_OK);
+        usim_state_close(st);
+    }
+    if ((st = open_ok(&t->p2, IMSI2, ID2))) {
+        CHECK_EQ(auth(st, 2, 400, 4), USIM_ST_OK);
+        usim_state_close(st);
+    }
+}
+
+static void test_recover_meta_missing_with_states_refused_without_rebuild(void)
+{
+    struct tree t;
+    tree_two(&t);
+    meta_remove(&t);
+    char *before = snap_tree(&t);
+    capture_start(&t);
+    CHECK_EQ(prov(&t.p, IMSI1, ID1, USIM_PROV_RECOVER, NULL, NULL), USIM_ST_REGISTRY);
+    CHECK_EQ(prov(&t.p, IMSI1, IDX, USIM_PROV_REPROVISION_NEW_SECRETS, NULL, NULL),
+             USIM_ST_REGISTRY);
+    CHECK_EQ(prov(&t.p, IMSI1, ID1, USIM_PROV_LAB_ZERO, NULL, NULL), USIM_ST_REGISTRY);
+    CHECK_EQ(usim_registry_setup_host(&t.p), USIM_ST_REGISTRY);
+    const char *out = capture_end();
+    CHECK(strstr(out, "vlte usim recover --rebuild-registry") != NULL);
+    CHECK_TREE_SAME(&t, before);
+    tree_free(&t);
+}
+
+static void test_recover_meta_corrupt_refused_without_rebuild(void)
+{
+    struct tree t;
+    tree_two(&t);
+    meta_corrupt(&t);
+    char *before = snap_tree(&t);
+    CHECK_EQ(prov(&t.p, IMSI1, ID1, USIM_PROV_RECOVER, NULL, NULL), USIM_ST_REGISTRY);
+    CHECK_EQ(prov(&t.p, IMSI1, IDX, USIM_PROV_REPROVISION_NEW_SECRETS, NULL, NULL),
+             USIM_ST_REGISTRY);
+    CHECK_EQ(prov_new(&t.p2, IMSI2, ID2), USIM_ST_REGISTRY);
+    CHECK_EQ(usim_registry_setup_host(&t.p), USIM_ST_REGISTERED);
+    CHECK_TREE_SAME(&t, before);
+    /* Then rebuilt: the corrupt file is replaced, in one rename. */
+    CHECK_EQ(rebuild2(&t, NULL), USIM_ST_OK);
+    struct usim_meta m;
+    CHECK_EQ(meta_of(&t, &m), USIM_ST_OK);
+    CHECK(m.rebuilt && m.migration_done);
+    usim_meta_free(&m);
+    tree_free(&t);
+}
+
+static void test_rebuild_marks_migration_done(void)
+{
+    struct tree t;
+    tree_two(&t);
+    meta_remove(&t);
+    struct usim_rebuild_report rep;
+    CHECK_EQ(rebuild2(&t, &rep), USIM_ST_OK);
+    CHECK_EQ(rep.proven, 2);
+    CHECK_EQ(rep.unproven, 0);
+    struct usim_meta m;
+    CHECK_EQ(meta_of(&t, &m), USIM_ST_OK);
+    CHECK(m.migration_done);
+    CHECK(m.rebuilt);
+    char h1[33];
+    usim_state_name(IMSI1, h1);
+    CHECK(usim_meta_fate(&m, h1) != 0);
+    usim_meta_free(&m);
+    /* Case 1 for both: the states are intact, every origin kept. */
+    struct usim_state *st = open_ok(&t.p, IMSI1, ID1);
+    if (st) {
+        struct usim_state_info info;
+        usim_state_get_info(st, &info);
+        CHECK_EQ(info.origin, USIM_ORIGIN_NEW_DECLARED);
+        CHECK(!info.akav2_unknown);
+        CHECK(usim_state_akav2_learned(st, "u1@ims", "ims.example"));
+        CHECK(!usim_state_akav2_learned(st, "u1@ims", "other.example"));
+        CHECK_EQ(chk(st, 9, 300, 3), USIM_CHAL_SYNC_FAILURE);
+        usim_state_close(st);
+    }
+    struct usim_entry e;
+    CHECK_EQ(entry_of(&t, IMSI2, &e), USIM_ST_OK);
+    CHECK_EQ(e.origin, USIM_ORIGIN_NEW_DECLARED);
+    /* One shot: a sound registry.meta is never rebuilt. */
+    char *before = snap_tree(&t);
+    CHECK_EQ(rebuild2(&t, NULL), USIM_ST_REGISTERED);
+    CHECK_TREE_SAME(&t, before);
+    tree_free(&t);
+}
+
+static void test_rebuild_then_upgrade_refused(void)
+{
+    /* --upgrade is the per-USIM migrate path (USIM_PROV_MIGRATE). */
+    struct tree t;
+    tree_two(&t);
+    meta_remove(&t);
+    CHECK_EQ(rebuild2(&t, NULL), USIM_ST_OK);
+    struct tree u = t;   /* a third instance directory, never provisioned */
+    char sd3[PATH_MAX];
+    PATHF(sd3, "%s/sd3", t.root);
+    u.p.state_dir = sd3;
+    uint8_t sqn[6];
+    sqn_of(9000, 0, sqn);
+    struct usim_state *st = NULL;
+    CHECK(usim_state_open(&st, &u.p, IMSI3, ID3) != USIM_ST_OK);   /* the locks exist */
+    char *before = snap_tree(&t);
+    CHECK_EQ(prov(&u.p, IMSI3, ID3, USIM_PROV_MIGRATE, sqn, "hss"), USIM_ST_REGISTERED);
+    CHECK_EQ(prov(&t.p, IMSI1, ID1, USIM_PROV_MIGRATE, sqn, "hss"), USIM_ST_REGISTERED);
+    CHECK_TREE_SAME(&t, before);
+    tree_free(&t);
+}
+
+static void test_rebuild_then_migrate_refused(void)
+{
+    struct tree t;
+    tree_two(&t);
+    meta_corrupt(&t);
+    CHECK_EQ(rebuild2(&t, NULL), USIM_ST_OK);
+    char *before = snap_tree(&t);
+    const char *mig[] = { IMSI3 };
+    CHECK_EQ(usim_registry_migrate_commit(&t.p, mig, 1, NULL, 0), USIM_ST_REGISTERED);
+    CHECK_TREE_SAME(&t, before);
+    tree_free(&t);
+}
+
+static void test_rebuild_unknown_status_new_usim_refused(void)
+{
+    /* IMSI3 has no entry: a rebuilt registry cannot tell a new USIM from
+     * one excluded, blocked or migrated before the loss (case 5). */
+    struct tree t;
+    tree_two(&t);
+    meta_remove(&t);
+    CHECK_EQ(rebuild2(&t, NULL), USIM_ST_OK);
+    char sd3[PATH_MAX];
+    PATHF(sd3, "%s/sd3", t.root);
+    struct usim_paths p3 = t.p;
+    p3.state_dir = sd3;
+    struct usim_state *st = NULL;
+    capture_start(&t);
+    CHECK_EQ(usim_state_open(&st, &p3, IMSI3, ID3), USIM_ST_REGISTRY);
+    char *before = snap_tree(&t);
+    CHECK_EQ(prov_new(&p3, IMSI3, ID3), USIM_ST_REGISTRY);
+    const char *out = capture_end();
+    CHECK(strstr(out, "reprovision --new-secrets") != NULL);
+    CHECK(strstr(out, "vlte usim provision --new-usim") == NULL);
+    CHECK_TREE_SAME(&t, before);
+    tree_free(&t);
+}
+
+static void test_rebuild_unknown_status_lab_zero_refused(void)
+{
+    struct tree t;
+    tree_two(&t);
+    unlink_entry(&t, IMSI2);          /* IMSI2 lost its entry too */
+    meta_remove(&t);
+    struct usim_rebuild_report rep;
+    CHECK_EQ(rebuild2(&t, &rep), USIM_ST_OK);
+    CHECK_EQ(rep.proven, 1);
+    CHECK_EQ(rep.unproven, 1);
+    char *before = snap_tree(&t);
+    CHECK_EQ(prov(&t.p2, IMSI2, ID2, USIM_PROV_LAB_ZERO, NULL, NULL), USIM_ST_REGISTRY);
+    CHECK_EQ(prov_new(&t.p2, IMSI2, ID2), USIM_ST_REGISTRY);
+    CHECK_TREE_SAME(&t, before);
+    tree_free(&t);
+}
+
+static void test_previously_excluded_not_reprovisionable_after_rebuild(void)
+{
+    /* IMSI2 and IMSI3 excluded (blocked) at migration, then registry.meta
+     * lost: the rebuilt registry does not know them, so neither provision
+     * path with the old secrets is open. */
+    struct tree t;
+    tree_blocked(&t);
+    meta_remove(&t);
+    CHECK_EQ(rebuild2(&t, NULL), USIM_ST_OK);
+    struct usim_state *st = NULL;
+    CHECK_EQ(usim_state_open(&st, &t.p2, IMSI2, ID2), USIM_ST_REGISTRY);
+    char *before = snap_tree(&t);
+    CHECK_EQ(prov_new(&t.p2, IMSI2, ID2), USIM_ST_REGISTRY);
+    CHECK_EQ(prov(&t.p2, IMSI2, ID2, USIM_PROV_LAB_ZERO, NULL, NULL), USIM_ST_REGISTRY);
+    CHECK_TREE_SAME(&t, before);
+    /* IMSI1 (migrated, entry valid) stays usable. */
+    st = open_ok(&t.p, IMSI1, ID1);
+    if (st)
+        usim_state_close(st);
+    tree_free(&t);
+}
+
+static void test_previously_blocked_not_reprovisionable_after_rebuild(void)
+{
+    /* IMSI2's entry lost (its lease unknown: blocked, case 4) together with
+     * registry.meta: the old secrets stay refused; only new ones pass. */
+    struct tree t;
+    tree_two(&t);
+    unlink_entry(&t, IMSI2);
+    meta_remove(&t);
+    CHECK_EQ(rebuild2(&t, NULL), USIM_ST_OK);
+    struct usim_state *st = NULL;
+    CHECK_EQ(usim_state_open(&st, &t.p2, IMSI2, ID2), USIM_ST_REGISTRY);
+    char *before = snap_tree(&t);
+    CHECK_EQ(prov_new(&t.p2, IMSI2, ID2), USIM_ST_REGISTRY);
+    CHECK_EQ(prov(&t.p2, IMSI2, ID2, USIM_PROV_LAB_ZERO, NULL, NULL), USIM_ST_REGISTRY);
+    CHECK_EQ(prov(&t.p2, IMSI2, ID2, USIM_PROV_RECOVER, NULL, NULL), USIM_ST_REGISTRY);
+    /* Its state file still holds the old identity: not new secrets. */
+    CHECK_EQ(prov(&t.p2, IMSI2, ID2, USIM_PROV_REPROVISION_NEW_SECRETS, NULL, NULL),
+             USIM_ST_IDENTITY);
+    CHECK_TREE_SAME(&t, before);
+    uint8_t idn[16], k2[16];
+    memcpy(k2, K1, 16);
+    k2[1] ^= 0x5a;
+    usim_state_identity(k2, IMSI2, OPC1, idn);
+    CHECK_EQ(prov(&t.p2, IMSI2, idn, USIM_PROV_REPROVISION_NEW_SECRETS, NULL, NULL),
+             USIM_ST_OK);
+    st = open_ok(&t.p2, IMSI2, idn);
+    if (st)
+        usim_state_close(st);
+    tree_free(&t);
+}
+
+static void test_rebuild_meta_and_some_states_lost(void)
+{
+    /* IMSI1: state lost, entry valid -> case 2 (recover). IMSI2: entry and
+     * state lost -> case 4 (new secrets only). */
+    struct tree t;
+    tree_two(&t);
+    unlink_state(t.sd, IMSI1);
+    unlink_state(t.sd2, IMSI2);
+    unlink_entry(&t, IMSI2);
+    meta_remove(&t);
+    struct usim_rebuild_report rep;
+    CHECK_EQ(rebuild2(&t, &rep), USIM_ST_OK);
+    CHECK_EQ(rep.proven, 1);
+    CHECK_EQ(rep.unproven, 1);
+    struct usim_state *st = NULL;
+    CHECK_EQ(usim_state_open(&st, &t.p, IMSI1, ID1), USIM_ST_LOST);
+    CHECK_EQ(prov(&t.p, IMSI1, ID1, USIM_PROV_RECOVER, NULL, NULL), USIM_ST_OK);
+    st = open_ok(&t.p, IMSI1, ID1);
+    if (st)
+        usim_state_close(st);
+    CHECK_EQ(usim_state_open(&st, &t.p2, IMSI2, ID2), USIM_ST_REGISTRY);
+    char *before = snap_tree(&t);
+    capture_start(&t);
+    CHECK_EQ(prov(&t.p2, IMSI2, ID2, USIM_PROV_RECOVER, NULL, NULL), USIM_ST_REGISTRY);
+    const char *out = capture_end();
+    CHECK(strstr(out, "reprovision --new-secrets") != NULL);
+    CHECK_TREE_SAME(&t, before);
+    tree_free(&t);
+}
+
+static void test_rebuild_from_valid_entries_bound_is_lease(void)
+{
+    struct tree t;
+    tree_two(&t);
+    uint64_t b = lease_of(&t, IMSI1);
+    CHECK(b > 300);
+    unlink_state(t.sd, IMSI1);
+    meta_remove(&t);
+    CHECK_EQ(rebuild2(&t, NULL), USIM_ST_OK);
+    CHECK_EQ(lease_of(&t, IMSI1), b);                 /* entries never written */
+    CHECK_EQ(prov(&t.p, IMSI1, ID1, USIM_PROV_RECOVER, NULL, NULL), USIM_ST_OK);
+    CHECK_EQ(lease_of(&t, IMSI1), b + USIM_LEASE_STEP);
+    struct usim_state *st = open_ok(&t.p, IMSI1, ID1);
+    if (st) {
+        for (unsigned i = 0; i < USIM_SQN_ARRAY; i++) {
+            CHECK_EQ(chk(st, 50 + i, b, i), USIM_CHAL_SYNC_FAILURE);
+            CHECK_EQ(chk(st, 50 + i, b + 1, i), USIM_CHAL_FRESH);
+        }
+        usim_state_close(st);
+    }
+    tree_free(&t);
+}
+
+static void test_recover_lease_unknown_refused_needs_new_secrets(void)
+{
+    struct tree t;
+    tree_two(&t);
+    unlink_entry(&t, IMSI1);
+    char *before = snap_tree(&t);
+    capture_start(&t);
+    CHECK_EQ(prov(&t.p, IMSI1, ID1, USIM_PROV_RECOVER, NULL, NULL), USIM_ST_REGISTRY);
+    const char *out = capture_end();
+    CHECK(strstr(out, "vlte usim reprovision --new-secrets") != NULL);
+    CHECK_TREE_SAME(&t, before);
+    tree_free(&t);
+}
+
+static void test_recover_sqn_ms_hex_not_a_source(void)
+{
+    /* An operator SQN_MS far above the lease: the slots follow the lease
+     * only, the value is never taken (a mutant taking it is caught by the
+     * slots and by the lease). */
+    struct tree t;
+    tree_two(&t);
+    uint64_t b = lease_of(&t, IMSI1);
+    unlink_state(t.sd, IMSI1);
+    uint8_t sqn[6];
+    sqn_of(b + 5000, 0, sqn);
+    CHECK_EQ(prov(&t.p, IMSI1, ID1, USIM_PROV_RECOVER, sqn, NULL), USIM_ST_OK);
+    CHECK_EQ(lease_of(&t, IMSI1), b + USIM_LEASE_STEP);
+    struct usim_state *st = open_ok(&t.p, IMSI1, ID1);
+    if (st) {
+        CHECK_EQ(chk(st, 70, b + 1, 0), USIM_CHAL_FRESH);
+        usim_state_close(st);
+    }
+    tree_free(&t);
+}
+
+static void test_rebuild_bound_exhausted_refused(void)
+{
+    struct tree t;
+    tree_two(&t);
+    set_lease(&t, IMSI1, USIM_SEQ_LIMIT - 1);
+    unlink_state(t.sd, IMSI1);
+    meta_remove(&t);
+    struct usim_rebuild_report rep;
+    CHECK_EQ(rebuild2(&t, &rep), USIM_ST_OK);
+    CHECK_EQ(rep.exhausted, 1);
+    char *before = snap_tree(&t);
+    capture_start(&t);
+    CHECK_EQ(prov(&t.p, IMSI1, ID1, USIM_PROV_RECOVER, NULL, NULL), USIM_ST_EXHAUSTED);
+    const char *out = capture_end();
+    CHECK(strstr(out, "reprovision --new-secrets") != NULL);
+    CHECK_TREE_SAME(&t, before);
+    struct usim_state *st = NULL;
+    CHECK_EQ(usim_state_open(&st, &t.p, IMSI1, ID1), USIM_ST_LOST);
+    tree_free(&t);
+}
+
+static int child_rebuild_crash(void *arg)
+{
+    struct tree *t = arg;
+    return (int)rebuild2(t, NULL);
+}
+
+static void test_rebuild_crash_at_each_step_leaves_old_or_new(void)
+{
+    const int steps[] = { UT_META_TMP, UT_META_SYNC, UT_META_RENAME, UT_META_DIR_SYNC };
+    for (int corrupt = 0; corrupt < 2; corrupt++) {
+        for (size_t i = 0; i < sizeof(steps) / sizeof(steps[0]); i++) {
+            struct tree t;
+            tree_two(&t);
+            if (corrupt)
+                meta_corrupt(&t);
+            else
+                meta_remove(&t);
+            usim_test_reset();
+            usim_test_fail(steps[i], 1, true);
+            CHECK_EQ(run_child(child_rebuild_crash, &t), 77);
+            usim_test_reset();
+            struct usim_meta m;
+            enum usim_st_err r = meta_of(&t, &m);
+            /* Old (missing or invalid) or new (rebuilt), never a mix. */
+            if (r == USIM_ST_OK) {
+                CHECK(m.rebuilt && m.migration_done);
+                CHECK(steps[i] == UT_META_DIR_SYNC);
+                usim_meta_free(&m);
+            } else {
+                CHECK_EQ(r, corrupt ? USIM_ST_REGISTRY : USIM_ST_MIGRATION_PENDING);
+                CHECK(steps[i] != UT_META_DIR_SYNC);
+                CHECK_EQ(rebuild2(&t, NULL), USIM_ST_OK);   /* rerunnable */
+            }
+            struct usim_state *st = open_ok(&t.p, IMSI1, ID1);
+            if (st)
+                usim_state_close(st);
+            tree_free(&t);
+        }
+    }
+}
+
+static void test_rebuild_write_or_sync_failure_refused_no_partial(void)
+{
+    const int steps[] = { UT_META_TMP, UT_META_SYNC, UT_META_RENAME, UT_META_DIR_SYNC };
+    for (size_t i = 0; i < sizeof(steps) / sizeof(steps[0]); i++) {
+        struct tree t;
+        tree_two(&t);
+        meta_corrupt(&t);
+        char *before = snap_tree(&t);
+        usim_test_reset();
+        usim_test_fail(steps[i], 1, false);
+        enum usim_st_err r = rebuild2(&t, NULL);
+        usim_test_reset();
+        if (steps[i] == UT_META_DIR_SYNC) {
+            /* Renamed, then the directory sync failed: IO, the new file is
+             * in place (rename is atomic), and the verb reports IO. */
+            CHECK_EQ(r, USIM_ST_IO);
+            free(before);
+        } else {
+            CHECK_EQ(r, USIM_ST_IO);
+            CHECK_TREE_SAME(&t, before);
+        }
+        tree_free(&t);
+    }
+}
+
+static void test_recover_provision_aka_concurrent_serialised(void)
+{
+    /* An instance holds IMSI1 (its locks) while registry.meta is lost: the
+     * rebuild is refused (LOCKED), as recover is; nothing is written. */
+    struct tree t;
+    tree_two(&t);
+    struct holder h;
+    hold_start(&h, &t.p, IMSI1, ID1, 0, false);
+    CHECK_EQ(h.rc, USIM_ST_OK);
+    meta_remove(&t);
+    char *before = snap_tree(&t);
+    CHECK_EQ(rebuild2(&t, NULL), USIM_ST_LOCKED);
+    CHECK_TREE_SAME(&t, before);
+    hold_end(&h);
+    CHECK_EQ(rebuild2(&t, NULL), USIM_ST_OK);
+    hold_start(&h, &t.p, IMSI1, ID1, 0, false);
+    CHECK_EQ(h.rc, USIM_ST_OK);
+    before = snap_tree(&t);
+    CHECK_EQ(prov(&t.p, IMSI1, ID1, USIM_PROV_RECOVER, NULL, NULL), USIM_ST_LOCKED);
+    CHECK_EQ(prov(&t.p, IMSI1, IDX, USIM_PROV_REPROVISION_NEW_SECRETS, NULL, NULL),
+             USIM_ST_LOCKED);
+    CHECK_TREE_SAME(&t, before);
+    hold_end(&h);
+    tree_free(&t);
+}
+
+static void test_rebuild_lost_akav2_marks_unknown_no_downgrade(void)
+{
+    struct tree t;
+    tree_two(&t);
+    /* The state, with its learned entry, is corrupt: recover cannot read
+     * it, so every realm counts as AKAv2 learned. */
+    char s[PATH_MAX];
+    uint8_t buf[16384];
+    state_path(s, t.sd, IMSI1);
+    ssize_t n = read_file(s, buf, sizeof(buf));
+    buf[n / 2] ^= 0x01;
+    CHECK_EQ(write_file(s, buf, (size_t)n, 0600), 0);
+    meta_remove(&t);
+    CHECK_EQ(rebuild2(&t, NULL), USIM_ST_OK);
+    struct usim_state *st = NULL;
+    CHECK_EQ(usim_state_open(&st, &t.p, IMSI1, ID1), USIM_ST_CORRUPT);
+    CHECK_EQ(prov(&t.p, IMSI1, ID1, USIM_PROV_RECOVER, NULL, NULL), USIM_ST_OK);
+    st = open_ok(&t.p, IMSI1, ID1);
+    if (st) {
+        struct usim_state_info info;
+        usim_state_get_info(st, &info);
+        CHECK(info.akav2_unknown);
+        CHECK(usim_state_akav2_learned(st, "u1@ims", "ims.example"));
+        CHECK(usim_state_akav2_learned(st, "anyone", "any.realm"));
+        /* A realm reset keeps the mark (strict reading). */
+        CHECK_EQ(usim_state_forget_aka(st, "any.realm"), USIM_ST_OK);
+        CHECK(usim_state_akav2_learned(st, "anyone", "any.realm"));
+        usim_state_close(st);
+    }
+    /* Durable: reopened, still marked. */
+    st = open_ok(&t.p, IMSI1, ID1);
+    if (st) {
+        CHECK(usim_state_akav2_learned(st, "x", "y"));
+        CHECK_EQ(usim_state_forget_aka(st, NULL), USIM_ST_OK);
+        CHECK(!usim_state_akav2_learned(st, "x", "y"));
+        usim_state_close(st);
+    }
+    /* A recover that can read the state keeps what was learned. */
+    st = open_ok(&t.p2, IMSI2, ID2);
+    if (st) {
+        CHECK_EQ(usim_state_learn_akav2(st, "u2@ims", "ims.example"), USIM_ST_OK);
+        usim_state_close(st);
+    }
+    CHECK_EQ(prov(&t.p2, IMSI2, ID2, USIM_PROV_RECOVER, NULL, NULL), USIM_ST_OK);
+    st = open_ok(&t.p2, IMSI2, ID2);
+    if (st) {
+        struct usim_state_info info;
+        usim_state_get_info(st, &info);
+        CHECK(!info.akav2_unknown);
+        CHECK(usim_state_akav2_learned(st, "u2@ims", "ims.example"));
+        usim_state_close(st);
+    }
+    tree_free(&t);
+}
+
+static void test_rebuild_keeps_configured_aka_policy(void)
+{
+    /* A configured aka_policy is configuration, not USIM state: rebuild and
+     * recover read and write only registry.meta, the entries' directory and
+     * the state directories. A configuration file beside them is never
+     * touched, and a learned preference is never dropped. */
+    struct tree t;
+    tree_two(&t);
+    char conf[PATH_MAX];
+    PATHF(conf, "%s/sd1/../instance.conf", t.root);
+    const char *text = "[ims]\naka_policy=strict\n";
+    CHECK_EQ(write_file(conf, (const uint8_t *)text, strlen(text), 0600), 0);
+    struct stat a, b;
+    CHECK_EQ(stat(conf, &a), 0);
+    meta_remove(&t);
+    CHECK_EQ(rebuild2(&t, NULL), USIM_ST_OK);
+    CHECK_EQ(prov(&t.p, IMSI1, ID1, USIM_PROV_RECOVER, NULL, NULL), USIM_ST_OK);
+    CHECK_EQ(stat(conf, &b), 0);
+    CHECK(a.st_ino == b.st_ino && a.st_size == b.st_size &&
+          a.st_mtime == b.st_mtime);
+    struct usim_state *st = open_ok(&t.p, IMSI1, ID1);
+    if (st) {
+        CHECK(usim_state_akav2_learned(st, "u1@ims", "ims.example"));
+        usim_state_close(st);
+    }
+    tree_free(&t);
+}
+
+static void test_reprovision_without_entry_records_statement(void)
+{
+    struct tree t;
+    tree_two(&t);
+    unlink_entry(&t, IMSI1);
+    unlink_state(t.sd, IMSI1);
+    /* Entry and state gone, no fate, registry not rebuilt: nothing tells
+     * this USIM from one never provisioned, so reprovision has nothing to
+     * renew (provision --new-usim or migrate). */
+    CHECK_EQ(prov(&t.p, IMSI1, IDX, USIM_PROV_REPROVISION_NEW_SECRETS, NULL, NULL),
+             USIM_ST_NEVER_PROVISIONED);
+    tree_free(&t);
+
+    tree_two(&t);
+    unlink_entry(&t, IMSI1);          /* lost; the state stays */
+    CHECK_EQ(prov(&t.p, IMSI1, IDX, USIM_PROV_REPROVISION_NEW_SECRETS, NULL, NULL), USIM_ST_OK);
+    struct usim_entry e;
+    CHECK_EQ(entry_of(&t, IMSI1, &e), USIM_ST_OK);
+    CHECK_EQ(e.origin, USIM_ORIGIN_REPROVISIONED);
+    CHECK(e.declared_at > 0);
+    CHECK(vlte_crypto_equal(e.id, IDX, 16));
+    char s[PATH_MAX];
+    uint8_t buf[16384];
+    state_path(s, t.sd, IMSI1);
+    ssize_t n = read_file(s, buf, sizeof(buf));
+    CHECK(n > 0 && memmem(buf, (size_t)n, "previous entry: lost", 20) != NULL);
+    struct usim_state *st = open_ok(&t.p, IMSI1, IDX);
+    if (st)
+        usim_state_close(st);
+    tree_free(&t);
+}
+
+static void test_reprovision_same_identity_as_held_refused(void)
+{
+    struct tree t;
+    tree_two(&t);
+    /* The entry is lost, the state still holds ID1: the "new" secrets are
+     * the old ones. */
+    unlink_entry(&t, IMSI1);
+    char *before = snap_tree(&t);
+    capture_start(&t);
+    CHECK_EQ(prov(&t.p, IMSI1, ID1, USIM_PROV_REPROVISION_NEW_SECRETS, NULL, NULL),
+             USIM_ST_IDENTITY);
+    const char *out = capture_end();
+    CHECK(strstr(out, "vlte usim reprovision") == NULL);
+    CHECK_TREE_SAME(&t, before);
+    /* An unreadable entry is never overwritten: evict it first. */
+    tree_free(&t);
+    tree_two(&t);
+    char e[PATH_MAX];
+    uint8_t buf[4096];
+    entry_path(e, &t, IMSI1);
+    ssize_t n = read_file(e, buf, sizeof(buf));
+    buf[20] ^= 0x40;
+    CHECK_EQ(write_file(e, buf, (size_t)n, 0600), 0);
+    before = snap_tree(&t);
+    capture_start(&t);
+    CHECK_EQ(prov(&t.p, IMSI1, IDX, USIM_PROV_REPROVISION_NEW_SECRETS, NULL, NULL),
+             USIM_ST_REGISTRY);
+    out = capture_end();
+    CHECK(strstr(out, "vlte usim evict") != NULL);
+    CHECK(strstr(out, "vlte usim reprovision") == NULL);
+    CHECK_TREE_SAME(&t, before);
+    CHECK_EQ(usim_registry_evict(&t.p, IMSI1, IDX), USIM_ST_OK);
+    CHECK_EQ(prov(&t.p, IMSI1, IDX, USIM_PROV_REPROVISION_NEW_SECRETS, NULL, NULL), USIM_ST_OK);
+    tree_free(&t);
+}
+
+static void test_reprovision_after_interrupted_release_completes(void)
+{
+    struct tree t;
+    tree_blocked(&t);
+    struct as_args a = { t.p2, IMSI2, IDX, USIM_PROV_REPROVISION_NEW_SECRETS, 0 };
+    CHECK_EQ(run_child(child_lab_zero_crash, &t.p2), 77);   /* released, no entry */
+    CHECK_EQ(fate_of(&t, IMSI2), USIM_META_MIGRATED);
+    CHECK_EQ(child_prov_how(&a), USIM_ST_OK);
+    struct usim_state *st = open_ok(&t.p2, IMSI2, IDX);
+    if (st) {
+        struct usim_state_info info;
+        usim_state_get_info(st, &info);
+        CHECK_EQ(info.origin, USIM_ORIGIN_REPROVISIONED);
+        usim_state_close(st);
+    }
+    tree_free(&t);
+}
+
+static void test_error_never_names_the_refused_verb(void)
+{
+    /* Case 4 (entry lost): every refused verb names reprovision
+     * --new-secrets, none names itself as the way out. */
+    struct tree t;
+    tree_two(&t);
+    unlink_entry(&t, IMSI1);
+    capture_start(&t);
+    CHECK_EQ(prov(&t.p, IMSI1, ID1, USIM_PROV_RECOVER, NULL, NULL), USIM_ST_REGISTRY);
+    const char *out = capture_end();
+    CHECK(strstr(out, "reprovision --new-secrets") && !strstr(out, "vlte usim recover"));
+    capture_start(&t);
+    CHECK_EQ(prov_new(&t.p, IMSI1, ID1), USIM_ST_REGISTRY);
+    out = capture_end();
+    CHECK(strstr(out, "reprovision --new-secrets") && !strstr(out, "vlte usim provision"));
+    capture_start(&t);
+    CHECK_EQ(prov(&t.p, IMSI1, ID1, USIM_PROV_LAB_ZERO, NULL, NULL), USIM_ST_REGISTRY);
+    out = capture_end();
+    CHECK(strstr(out, "reprovision --new-secrets") && !strstr(out, "vlte usim provision"));
+    struct usim_state *st = NULL;
+    capture_start(&t);
+    CHECK_EQ(usim_state_open(&st, &t.p, IMSI1, ID1), USIM_ST_REGISTRY);
+    out = capture_end();
+    CHECK(strstr(out, "reprovision --new-secrets") && !strstr(out, "vlte usim recover"));
+    tree_free(&t);
+}
+
+static void test_usim_evict_then_recover_refused_needs_new_secrets(void)
+{
+    /* A squatted entry of another identity, evicted: the USIM's lease is
+     * unknown (case 4), recover stays refused, new secrets pass. */
+    struct tree t;
+    tree_two(&t);
+    set_entry_id(&t, IMSI1, ID3);       /* the entry now names another USIM */
+    CHECK_EQ(usim_registry_evict(&t.p, IMSI1, ID1), USIM_ST_OK);
+    char *before = snap_tree(&t);
+    capture_start(&t);
+    CHECK_EQ(prov(&t.p, IMSI1, ID1, USIM_PROV_RECOVER, NULL, NULL), USIM_ST_REGISTRY);
+    const char *out = capture_end();
+    CHECK(strstr(out, "reprovision --new-secrets") != NULL);
+    CHECK_TREE_SAME(&t, before);
+    CHECK_EQ(prov(&t.p, IMSI1, IDX, USIM_PROV_REPROVISION_NEW_SECRETS, NULL, NULL), USIM_ST_OK);
+    tree_free(&t);
+}
+
+static void test_missing_shared_dir_names_tmpfiles(void)
+{
+    struct tree t;
+    tree_two(&t);
+    CHECK_EQ(rm_tree(t.locks), 0);
+    struct usim_state *st = NULL;
+    capture_start(&t);
+    CHECK_EQ(usim_state_open(&st, &t.p, IMSI1, ID1), USIM_ST_SHARED_DIR);
+    CHECK_EQ(prov(&t.p, IMSI1, ID1, USIM_PROV_RECOVER, NULL, NULL), USIM_ST_SHARED_DIR);
+    CHECK_EQ(prov_new(&t.p2, IMSI3, ID3), USIM_ST_SHARED_DIR);
+    const char *out = capture_end();
+#if defined(__APPLE__)
+    CHECK(strstr(out, "3770 root:virtuallte-usim") != NULL);
+#else
+    CHECK(strstr(out, "systemd-tmpfiles --create virtuallte-usim.conf") != NULL);
+#endif
+    CHECK(strstr(out, "setup-host") == NULL);
+    CHECK(strstr(out, "rebuild-registry") == NULL);
+    CHECK_EQ(strcmp(usim_st_err_name(USIM_ST_SHARED_DIR), "shared_dir"), 0);
+    /* registry.meta absent too: then setup-host (or the rebuild) is right. */
+    mkdir_shared(t.locks);
+    meta_remove(&t);
+    CHECK_EQ(rm_tree(t.locks), 0);
+    CHECK_EQ(usim_state_open(&st, &t.p, IMSI1, ID1), USIM_ST_REGISTRY);
+    tree_free(&t);
+}
+
+/* Root mode (VM root only): a root verb on a non-root instance leaves
+ * every file it writes to the instance's uid. */
+static int child_open_a(void *arg)
+{
+    return child_open(arg);
+}
+
+static void test_root_verbs_chown_to_instance_uid(void)
+{
+    if (!need_root())
+        return;
+    struct tree t;
+    tree_new(&t);
+    tree_host(&t);
+    char sda[PATH_MAX], s[PATH_MAX], e[PATH_MAX], il[PATH_MAX];
+    sd_for(sda, &t, "sda", TUID_A);
+    chmod(sda, 0700);
+    struct as_args a = { t.p, IMSI1, ID1, USIM_PROV_NEW_DECLARED, 0 };
+    a.p.state_dir = sda;
+    CHECK_EQ(run_as(TUID_A, true, child_prov, &a), USIM_ST_OK);
+    state_path(s, sda, IMSI1);
+    entry_path(e, &t, IMSI1);
+    path_in(il, sda, "usim-", IMSI1, ".lock");
+    struct stat st;
+    /* recover, as root */
+    CHECK_EQ(unlink(s), 0);
+    CHECK_EQ(prov(&a.p, IMSI1, ID1, USIM_PROV_RECOVER, NULL, NULL), USIM_ST_OK);
+    CHECK(stat(s, &st) == 0 && st.st_uid == TUID_A && (st.st_mode & 0777) == 0600);
+    CHECK(stat(e, &st) == 0 && st.st_uid == TUID_A);
+    CHECK(stat(il, &st) == 0 && st.st_uid == TUID_A);
+    CHECK_EQ(run_as(TUID_A, true, child_open_a, &a), USIM_ST_OK);
+    /* reprovision with new secrets, as root, the instance lock removed */
+    CHECK_EQ(unlink(il), 0);
+    CHECK_EQ(prov(&a.p, IMSI1, IDX, USIM_PROV_REPROVISION_NEW_SECRETS, NULL, NULL), USIM_ST_OK);
+    CHECK(stat(s, &st) == 0 && st.st_uid == TUID_A);
+    CHECK(stat(e, &st) == 0 && st.st_uid == TUID_A);
+    CHECK(stat(il, &st) == 0 && st.st_uid == TUID_A);
+    a.id = IDX;
+    CHECK_EQ(run_as(TUID_A, true, child_open_a, &a), USIM_ST_OK);
+    /* lab-zero of a new IMSI in another directory of TUID_A */
+    char sdb[PATH_MAX], s2[PATH_MAX], e2[PATH_MAX];
+    sd_for(sdb, &t, "sdb", TUID_A);
+    chmod(sdb, 0700);
+    struct as_args b = { t.p, IMSI2, ID2, USIM_PROV_NEW_DECLARED, 0 };
+    b.p.state_dir = sdb;
+    CHECK_EQ(prov(&b.p, IMSI2, ID2, USIM_PROV_LAB_ZERO, NULL, NULL), USIM_ST_OK);
+    state_path(s2, sdb, IMSI2);
+    entry_path(e2, &t, IMSI2);
+    CHECK(stat(s2, &st) == 0 && st.st_uid == TUID_A);
+    CHECK(stat(e2, &st) == 0 && st.st_uid == TUID_A);
+    CHECK_EQ(run_as(TUID_A, true, child_open_a, &b), USIM_ST_OK);
+    /* an entry of another uid than the state directory: refused, unchanged */
+    CHECK_EQ(chown(e2, TUID_B, (gid_t)-1), 0);
+    char *before = snap_tree(&t);
+    CHECK_EQ(prov(&b.p, IMSI2, ID2, USIM_PROV_RECOVER, NULL, NULL), USIM_ST_FOREIGN_OWNER);
+    free(before);
+    tree_free(&t);
+}
+
 int main(void)
 {
     log_init();
@@ -4079,6 +4864,33 @@ int main(void)
     RUN(test_reduced_sync_warned_once_per_process);
     RUN(test_crash_in_accept_windows);
     RUN(test_crash_in_provision_between_entry_and_state);
+
+    RUN(test_recover_meta_missing_with_states_refused_without_rebuild);
+    RUN(test_recover_meta_corrupt_refused_without_rebuild);
+    RUN(test_rebuild_marks_migration_done);
+    RUN(test_rebuild_then_upgrade_refused);
+    RUN(test_rebuild_then_migrate_refused);
+    RUN(test_rebuild_unknown_status_new_usim_refused);
+    RUN(test_rebuild_unknown_status_lab_zero_refused);
+    RUN(test_previously_excluded_not_reprovisionable_after_rebuild);
+    RUN(test_previously_blocked_not_reprovisionable_after_rebuild);
+    RUN(test_rebuild_meta_and_some_states_lost);
+    RUN(test_rebuild_from_valid_entries_bound_is_lease);
+    RUN(test_recover_lease_unknown_refused_needs_new_secrets);
+    RUN(test_recover_sqn_ms_hex_not_a_source);
+    RUN(test_rebuild_bound_exhausted_refused);
+    RUN(test_rebuild_crash_at_each_step_leaves_old_or_new);
+    RUN(test_rebuild_write_or_sync_failure_refused_no_partial);
+    RUN(test_recover_provision_aka_concurrent_serialised);
+    RUN(test_rebuild_lost_akav2_marks_unknown_no_downgrade);
+    RUN(test_rebuild_keeps_configured_aka_policy);
+    RUN(test_reprovision_without_entry_records_statement);
+    RUN(test_reprovision_same_identity_as_held_refused);
+    RUN(test_reprovision_after_interrupted_release_completes);
+    RUN(test_error_never_names_the_refused_verb);
+    RUN(test_usim_evict_then_recover_refused_needs_new_secrets);
+    RUN(test_missing_shared_dir_names_tmpfiles);
+    RUN(test_root_verbs_chown_to_instance_uid);
 
     if (failures) {
         fprintf(stderr, "ue_usim_state_test: %d check(s) FAILED\n", failures);
