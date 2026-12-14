@@ -3685,6 +3685,113 @@ static void test_reduced_sync_warned_once_per_process(void)
     tree_free(&t);
 }
 
+struct crash_args { const struct usim_paths *p; int op; uint64_t seq; };
+
+static int child_crash_at(void *arg)
+{
+    struct crash_args *c = arg;
+    struct usim_state *st = NULL;
+    if (usim_state_open(&st, c->p, IMSI1, ID1) != USIM_ST_OK)
+        return 1;
+    usim_test_reset();
+    usim_test_fail(c->op, 1, true);
+    auth(st, 77, c->seq, 3);
+    return 2;
+}
+
+static void test_crash_in_accept_windows(void)
+{
+    /* SIGKILL-like stops (_exit) in the windows the other crash tests leave
+     * out; each reopen is consistent and the unanswered challenge is either
+     * still fresh (not recorded) or already recorded (stale), never lost
+     * below the lease. */
+    struct tree t;
+    struct usim_state *st = fresh(&t);
+    if (st)
+        usim_state_close(st);
+    char h[33], pre[64];
+    usim_state_name(IMSI1, h);
+    snprintf(pre, sizeof(pre), "entry-%s.tmp.", h);
+
+    /* After the lease rename, before the registry directory sync. */
+    struct crash_args c = { &t.p, UT_REG_DIR_SYNC, USIM_LEASE_STEP + 5 };
+    CHECK_EQ(run_child(child_crash_at, &c), 77);
+    CHECK_EQ(count_prefix(t.reg, pre), 0);
+    CHECK_EQ(lease_of(&t, IMSI1), usim_lease_bound(c.seq));
+    st = open_ok(&t.p, IMSI1, ID1);
+    if (st) {
+        CHECK_EQ(chk(st, 78, c.seq, 3), USIM_CHAL_FRESH);      /* never recorded */
+        usim_state_close(st);
+    }
+
+    /* After the lease write, before the state temporary. */
+    c.op = UT_STATE_TMP;
+    c.seq = usim_lease_bound(c.seq) + 9;
+    CHECK_EQ(run_child(child_crash_at, &c), 77);
+    CHECK_EQ(lease_of(&t, IMSI1), usim_lease_bound(c.seq));
+    st = open_ok(&t.p, IMSI1, ID1);
+    struct usim_state_info before = { 0 }, after = { 0 };
+    if (st) {
+        CHECK_EQ(chk(st, 78, c.seq, 3), USIM_CHAL_FRESH);
+        usim_state_get_info(st, &before);
+        usim_state_close(st);
+    }
+
+    /* After the state rename, before the state directory sync. */
+    c.op = UT_STATE_DIR_SYNC;
+    c.seq += 1;
+    CHECK_EQ(run_child(child_crash_at, &c), 77);
+    st = open_ok(&t.p, IMSI1, ID1);
+    if (st) {
+        usim_state_get_info(st, &after);
+        CHECK_EQ(after.generation, before.generation + 1);
+        CHECK_EQ(chk(st, 79, c.seq, 3), USIM_CHAL_SYNC_FAILURE);  /* recorded */
+        CHECK(lease_of(&t, IMSI1) > c.seq);
+        usim_state_close(st);
+    }
+    char tmp[PATH_MAX];
+    snprintf(tmp, sizeof(tmp), "%s/usim-%s.state.tmp", t.sd, h);
+    CHECK(!file_exists(tmp));
+    tree_free(&t);
+}
+
+static int child_prov_crash_between(void *arg)
+{
+    usim_test_reset();
+    usim_test_fail(UT_STATE_TMP, 1, true);
+    prov_new(arg, IMSI1, ID1);
+    return 2;
+}
+
+static void test_crash_in_provision_between_entry_and_state(void)
+{
+    /* The entry (lease) is written first: a crash before the state leaves
+     * a lost state, and recover starts above the known lease. */
+    struct tree t;
+    tree_new(&t);
+    tree_host(&t);
+    CHECK_EQ(run_child(child_prov_crash_between, &t.p), 77);
+    char e[PATH_MAX], s[PATH_MAX];
+    entry_path(e, &t, IMSI1);
+    state_path(s, t.sd, IMSI1);
+    CHECK(file_exists(e));
+    CHECK(!file_exists(s));
+    struct usim_state *st = NULL;
+    CHECK_EQ(usim_state_open(&st, &t.p, IMSI1, ID1), USIM_ST_LOST);
+    CHECK_EQ(prov_new(&t.p, IMSI1, ID1), USIM_ST_REGISTERED);
+    uint64_t b = lease_of(&t, IMSI1);
+    CHECK_EQ(b, USIM_LEASE_STEP);
+    CHECK_EQ(prov(&t.p, IMSI1, ID1, USIM_PROV_RECOVER, NULL, NULL), USIM_ST_OK);
+    CHECK_EQ(lease_of(&t, IMSI1), b + USIM_LEASE_STEP);
+    st = open_ok(&t.p, IMSI1, ID1);
+    if (st) {
+        CHECK_EQ(chk(st, 1, b, 0), USIM_CHAL_SYNC_FAILURE);
+        CHECK_EQ(chk(st, 1, b + 1, 0), USIM_CHAL_FRESH);
+        usim_state_close(st);
+    }
+    tree_free(&t);
+}
+
 static int child_evict_imsi1(void *arg)
 {
     return (int)usim_registry_evict(arg, IMSI1, ID1);
@@ -3936,6 +4043,8 @@ int main(void)
     RUN(test_shared_dirs_root_owned_setgid);
     RUN(test_close_failure_after_write_is_io);
     RUN(test_reduced_sync_warned_once_per_process);
+    RUN(test_crash_in_accept_windows);
+    RUN(test_crash_in_provision_between_entry_and_state);
 
     if (failures) {
         fprintf(stderr, "ue_usim_state_test: %d check(s) FAILED\n", failures);
