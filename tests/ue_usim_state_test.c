@@ -563,6 +563,13 @@ static size_t trace_index(int op)
     return (size_t)-1;
 }
 
+/* snprintf into a fixed buffer; a truncated path aborts the test. */
+#define PATHF(buf, ...)                                                      \
+    do {                                                                     \
+        if (snprintf((buf), sizeof(buf), __VA_ARGS__) >= (int)sizeof(buf))  \
+            abort();                                                         \
+    } while (0)
+
 /* A dump of the durable tree (registry, locks, both state directories):
  * one line per name with type, mode, owner, link count, inode, size and the
  * SHA-256 of a file's content. Equal dumps: nothing was created, removed,
@@ -594,7 +601,7 @@ static void snap_dir(struct sbuf *s, const char *path, const char *rel)
     DIR *d = opendir(path);
     if (!d) {
         char line[PATH_MAX + 32];
-        snprintf(line, sizeof(line), "%s: absent\n", rel);
+        PATHF(line, "%s: absent\n", rel);
         sb_add(s, line);
         return;
     }
@@ -606,8 +613,8 @@ static void snap_dir(struct sbuf *s, const char *path, const char *rel)
     qsort(names, nn, sizeof(names[0]), cmp_str);
     for (size_t i = 0; i < nn; i++) {
         char p[PATH_MAX], r[PATH_MAX], line[2 * PATH_MAX];
-        snprintf(p, sizeof(p), "%s/%s", path, names[i]);
-        snprintf(r, sizeof(r), "%s/%s", rel, names[i]);
+        PATHF(p, "%s/%s", path, names[i]);
+        PATHF(r, "%s/%s", rel, names[i]);
         struct stat st;
         if (lstat(p, &st) != 0) {
             free(names[i]);
@@ -3205,7 +3212,7 @@ static void test_fifo_squat_refused_no_hang(void)
     /* registry.meta, pre-created by a member before setup-host */
     tree_new(&t);
     char meta[PATH_MAX];
-    snprintf(meta, sizeof(meta), "%s/registry.meta", t.reg);
+    PATHF(meta, "%s/registry.meta", t.reg);
     CHECK_EQ(mkfifo(meta, 0644), 0);
     CHECK_EQ(run_guarded(child_setup_host, &t.p), USIM_ST_REGISTERED);
     CHECK_EQ(run_guarded(child_open_imsi1, &t.p), USIM_ST_REGISTRY);
@@ -3240,8 +3247,8 @@ static void test_transfer_refuses_hard_linked_file(void)
     state_path(sp, t.sd, IMSI1);
     path_in(ip, t.sd, "usim-", IMSI1, ".lock");
     entry_path(ep, &t, IMSI1);
-    snprintf(keep, sizeof(keep), "%s/state.keep", t.root);
-    snprintf(victim, sizeof(victim), "%s/victim", t.root);
+    PATHF(keep, "%s/state.keep", t.root);
+    PATHF(victim, "%s/victim", t.root);
     CHECK_EQ(write_file(victim, (const uint8_t *)"victim", 6, 0600), 0);
     uint8_t eb[4096];
     ssize_t en = read_file(ep, eb, sizeof(eb));
@@ -3263,7 +3270,7 @@ static void test_transfer_refuses_hard_linked_file(void)
 
     char lp[PATH_MAX], alias[PATH_MAX];                  /* lock-<h> */
     lock_path(lp, &t, IMSI1);
-    snprintf(alias, sizeof(alias), "%s/lock-alias", t.root);
+    PATHF(alias, "%s/lock-alias", t.root);
     CHECK_EQ(link(lp, alias), 0);
     CHECK_EQ(run_guarded(child_transfer, &x), USIM_ST_PERM);
     CHECK(same_file(ep, eb, en));
@@ -3301,9 +3308,9 @@ static void test_transfer_root_checks_owner_and_links(void)
     char sp[PATH_MAX], keep[PATH_MAX], vc[PATH_MAX], va[PATH_MAX], ip[PATH_MAX];
     state_path(sp, sda, IMSI1);
     path_in(ip, sda, "usim-", IMSI1, ".lock");
-    snprintf(keep, sizeof(keep), "%s/state.keep", t.root);
-    snprintf(vc, sizeof(vc), "%s/victim-c", t.root);
-    snprintf(va, sizeof(va), "%s/victim-a", t.root);
+    PATHF(keep, "%s/state.keep", t.root);
+    PATHF(vc, "%s/victim-c", t.root);
+    PATHF(va, "%s/victim-a", t.root);
     CHECK_EQ(write_file(vc, (const uint8_t *)"c", 1, 0600), 0);
     CHECK_EQ(write_file(va, (const uint8_t *)"a", 1, 0600), 0);
     CHECK_EQ(chown(vc, TUID_C, (gid_t)-1), 0);
@@ -3340,7 +3347,7 @@ static void test_transfer_root_checks_owner_and_links(void)
     /* lock-<h> with a second link, owned by the old owner: never given away. */
     char lp[PATH_MAX], alias[PATH_MAX];
     lock_path(lp, &t, IMSI1);
-    snprintf(alias, sizeof(alias), "%s/lock-alias", t.root);
+    PATHF(alias, "%s/lock-alias", t.root);
     CHECK_EQ(link(lp, alias), 0);
     CHECK_EQ(usim_registry_transfer(&a.p, IMSI1, ID1, TUID_B), USIM_ST_PERM);
     CHECK_EQ(stat(lp, &s), 0);
@@ -3364,10 +3371,10 @@ static void test_registry_tmp_is_not_an_entry(void)
     tree_new(&t);
     char h[33], tmp[PATH_MAX], junk[PATH_MAX], mtmp[PATH_MAX], meta[PATH_MAX];
     usim_state_name(IMSI1, h);
-    snprintf(tmp, sizeof(tmp), "%s/entry-%s.tmp.0123456789abcdef", t.reg, h);
-    snprintf(junk, sizeof(junk), "%s/entry-junk", t.reg);
-    snprintf(mtmp, sizeof(mtmp), "%s/registry.meta.tmp.0123456789abcdef", t.reg);
-    snprintf(meta, sizeof(meta), "%s/registry.meta", t.reg);
+    PATHF(tmp, "%s/entry-%s.tmp.0123456789abcdef", t.reg, h);
+    PATHF(junk, "%s/entry-junk", t.reg);
+    PATHF(mtmp, "%s/registry.meta.tmp.0123456789abcdef", t.reg);
+    PATHF(meta, "%s/registry.meta", t.reg);
     CHECK_EQ(write_file(tmp, (const uint8_t *)"x", 1, 0600), 0);
     struct usim_state *st = NULL;
     CHECK_EQ(usim_state_open(&st, &t.p, IMSI1, ID1), USIM_ST_MIGRATION_PENDING);
@@ -3391,7 +3398,7 @@ static void test_registry_tmp_is_not_an_entry(void)
     tree_new(&t);
     tree_host(&t);
     CHECK_EQ(prov_new(&t.p, IMSI1, ID1), USIM_ST_OK);
-    snprintf(meta, sizeof(meta), "%s/registry.meta", t.reg);
+    PATHF(meta, "%s/registry.meta", t.reg);
     CHECK_EQ(unlink(meta), 0);
     CHECK_EQ(usim_state_open(&st, &t.p2, IMSI2, ID2), USIM_ST_REGISTRY);
     CHECK_EQ(usim_registry_setup_host(&t.p), USIM_ST_REGISTRY);
@@ -3401,7 +3408,7 @@ static void test_registry_tmp_is_not_an_entry(void)
         return;
     /* Another uid's temporary does not block setup-host. */
     tree_new(&t);
-    snprintf(tmp, sizeof(tmp), "%s/entry-%s.tmp.ffffffffffffffff", t.reg, h);
+    PATHF(tmp, "%s/entry-%s.tmp.ffffffffffffffff", t.reg, h);
     CHECK_EQ(run_as(TUID_B, true, child_mk_tmp, tmp), 0);
     CHECK_EQ(usim_state_open(&st, &t.p, IMSI1, ID1), USIM_ST_MIGRATION_PENDING);
     CHECK_EQ(usim_registry_setup_host(&t.p), USIM_ST_OK);
@@ -3617,7 +3624,7 @@ static void test_shared_dirs_root_owned_setgid(void)
     tree_free(&t);
     tree_new(&t);
     char other[PATH_MAX];
-    snprintf(other, sizeof(other), "%s/other", t.root);
+    PATHF(other, "%s/other", t.root);
     CHECK_EQ(mkdir(other, 0700), 0);
     CHECK_EQ(rmdir(t.reg), 0);
     CHECK_EQ(symlink(other, t.reg), 0);
@@ -3711,7 +3718,7 @@ static void test_crash_in_accept_windows(void)
         usim_state_close(st);
     char h[33], pre[64];
     usim_state_name(IMSI1, h);
-    snprintf(pre, sizeof(pre), "entry-%s.tmp.", h);
+    PATHF(pre, "entry-%s.tmp.", h);
 
     /* After the lease rename, before the registry directory sync. */
     struct crash_args c = { &t.p, UT_REG_DIR_SYNC, USIM_LEASE_STEP + 5 };
@@ -3750,7 +3757,7 @@ static void test_crash_in_accept_windows(void)
         usim_state_close(st);
     }
     char tmp[PATH_MAX];
-    snprintf(tmp, sizeof(tmp), "%s/usim-%s.state.tmp", t.sd, h);
+    PATHF(tmp, "%s/usim-%s.state.tmp", t.sd, h);
     CHECK(!file_exists(tmp));
     tree_free(&t);
 }
@@ -3806,7 +3813,7 @@ static void test_evict_removes_any_squatted_entry(void)
     tree_host(&t);
     char ep[PATH_MAX], target[PATH_MAX], sub[PATH_MAX];
     entry_path(ep, &t, IMSI1);
-    snprintf(target, sizeof(target), "%s/target", t.root);
+    PATHF(target, "%s/target", t.root);
     CHECK_EQ(write_file(target, (const uint8_t *)"target", 6, 0600), 0);
 
     CHECK_EQ(write_file(ep, (const uint8_t *)"forged", 6, 0644), 0);     /* 0644 */
@@ -3825,7 +3832,7 @@ static void test_evict_removes_any_squatted_entry(void)
     CHECK(same_file(target, (const uint8_t *)"target", 6));
     /* A directory with content: refused with an ERROR, left in place. */
     CHECK_EQ(mkdir(ep, 0755), 0);
-    snprintf(sub, sizeof(sub), "%s/x", ep);
+    PATHF(sub, "%s/x", ep);
     CHECK_EQ(write_file(sub, (const uint8_t *)"x", 1, 0600), 0);
     capture_start(&t);
     CHECK_EQ(run_guarded(child_evict_imsi1, &t.p), USIM_ST_PERM);
@@ -3871,7 +3878,7 @@ static void test_evict_refuses_unsafe_lock(void)
     CHECK_EQ(unlink(lp), 0);
     /* Two links: never fchowned, refused. */
     CHECK_EQ(prov_new(&t.p, IMSI2, ID2), USIM_ST_OK);
-    snprintf(alias, sizeof(alias), "%s/lock-alias", t.root);
+    PATHF(alias, "%s/lock-alias", t.root);
     CHECK_EQ(link(lp, alias), 0);
     CHECK_EQ(run_guarded(child_evict_imsi2, &t.p), USIM_ST_PERM);
     CHECK_EQ(unlink(alias), 0);
