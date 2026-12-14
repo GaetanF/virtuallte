@@ -3523,6 +3523,56 @@ static void test_registry_meta_updates_serialised(void)
     tree_free(&t);
 }
 
+static void test_shared_dirs_root_owned_setgid(void)
+{
+    /* The shared directories are 3770 root:virtuallte-usim (meta_uid stands
+     * for root under test). */
+    struct tree t;
+    tree_new(&t);
+    tree_host(&t);
+    struct usim_host h;
+    struct usim_paths o = t.p;
+    o.meta_uid = geteuid() + 1;                 /* the directories are not "root's" */
+    CHECK_EQ(usim_host_open(&o, &h), USIM_ST_PERM);
+    CHECK_EQ(chmod(t.reg, 01770), 0);           /* no setgid */
+    CHECK_EQ(usim_host_open(&t.p, &h), USIM_ST_PERM);
+    CHECK_EQ(prov_new(&t.p, IMSI1, ID1), USIM_ST_PERM);
+    CHECK_EQ(chmod(t.reg, 03770), 0);
+    CHECK_EQ(chmod(t.locks, 01770), 0);
+    CHECK_EQ(usim_host_open(&t.p, &h), USIM_ST_PERM);
+    CHECK_EQ(chmod(t.locks, 03770), 0);
+    CHECK_EQ(usim_host_open(&t.p, &h), USIM_ST_OK);
+    usim_host_close(&h);
+    tree_free(&t);
+
+    /* setup-host creates missing directories 3770 with the group, through
+     * descriptors, and never follows a link put in their place. */
+    tree_new(&t);
+    CHECK_EQ(rmdir(t.reg), 0);
+    CHECK_EQ(rmdir(t.locks), 0);
+    CHECK_EQ(usim_registry_setup_host(&t.p), USIM_ST_OK);
+    struct stat s;
+    CHECK_EQ(lstat(t.reg, &s), 0);
+    CHECK(S_ISDIR(s.st_mode));
+    CHECK_EQ(s.st_mode & 07777, 03770);
+    CHECK_EQ(s.st_gid, g_gid);
+    CHECK_EQ(lstat(t.locks, &s), 0);
+    CHECK_EQ(s.st_mode & 07777, 03770);
+    CHECK_EQ(prov_new(&t.p, IMSI1, ID1), USIM_ST_OK);
+    tree_free(&t);
+    tree_new(&t);
+    char other[PATH_MAX];
+    snprintf(other, sizeof(other), "%s/other", t.root);
+    CHECK_EQ(mkdir(other, 0700), 0);
+    CHECK_EQ(rmdir(t.reg), 0);
+    CHECK_EQ(symlink(other, t.reg), 0);
+    CHECK_EQ(usim_registry_setup_host(&t.p), USIM_ST_PERM);
+    CHECK_EQ(lstat(other, &s), 0);
+    CHECK_EQ(s.st_mode & 07777, 0700);
+    CHECK_EQ(count_prefix(other, "registry"), 0);
+    tree_free(&t);
+}
+
 static int child_evict_imsi1(void *arg)
 {
     return (int)usim_registry_evict(arg, IMSI1, ID1);
@@ -3771,6 +3821,7 @@ int main(void)
     RUN(test_release_blocked_needs_root_tree_unchanged);
     RUN(test_release_then_crash_rerunnable);
     RUN(test_registry_meta_updates_serialised);
+    RUN(test_shared_dirs_root_owned_setgid);
 
     if (failures) {
         fprintf(stderr, "ue_usim_state_test: %d check(s) FAILED\n", failures);

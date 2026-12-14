@@ -313,19 +313,21 @@ static enum usim_st_err host_ids(const struct usim_paths *p, struct usim_host *h
 #endif
 }
 
-/* A shared directory: a directory, not a link, sticky, group = the USIM
- * group, nothing for "other". */
-static enum usim_st_err open_shared_dir(const char *path, gid_t gid, int *out)
+/* A shared directory: a directory, not a link, owned by root (meta_uid),
+ * group = the USIM group, setgid and sticky, nothing for "other" (3770
+ * root:virtuallte-usim). */
+static enum usim_st_err open_shared_dir(const char *path, uid_t owner, gid_t gid, int *out)
 {
     int fd = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
     if (fd < 0)
         return errno == ENOENT ? USIM_ST_MIGRATION_PENDING : USIM_ST_PERM;
     struct stat st;
-    if (fstat(fd, &st) != 0 || !S_ISDIR(st.st_mode) || !(st.st_mode & S_ISVTX) ||
-        (st.st_mode & S_IRWXO) || st.st_gid != gid) {
+    if (fstat(fd, &st) != 0 || !S_ISDIR(st.st_mode) || st.st_uid != owner ||
+        !(st.st_mode & S_ISVTX) || !(st.st_mode & S_ISGID) || (st.st_mode & S_IRWXO) ||
+        st.st_gid != gid) {
         close(fd);
-        LOG_ERR(ENGINE, "usim_state: perm: %s must be a 3770 directory of group %s", path,
-                USIM_GROUP);
+        LOG_ERR(ENGINE, "usim_state: perm: %s must be a 3770 directory of root and group %s",
+                path, USIM_GROUP);
         return USIM_ST_PERM;
     }
     *out = fd;
@@ -346,9 +348,9 @@ enum usim_st_err usim_host_open(const struct usim_paths *p, struct usim_host *h)
     enum usim_st_err r = host_ids(p, h);
     if (r != USIM_ST_OK)
         return r;
-    r = open_shared_dir(reg, h->gid, &h->reg_dfd);
+    r = open_shared_dir(reg, h->meta_uid, h->gid, &h->reg_dfd);
     if (r == USIM_ST_OK)
-        r = open_shared_dir(locks, h->gid, &h->lock_dfd);
+        r = open_shared_dir(locks, h->meta_uid, h->gid, &h->lock_dfd);
     if (r != USIM_ST_OK)
         usim_host_close(h);
     return r;
@@ -900,16 +902,32 @@ unsigned usim_entry_tmp_cleanup(const struct usim_host *h, const char name[33])
 
 /* ------------------------------------------------------ administrative */
 
-/* Creates a missing shared directory 3770 root:group (production). */
+/* Creates a missing shared directory 3770 root:group, through descriptors:
+ * mkdirat in its parent, then openat(O_NOFOLLOW), fstat, fchown, fchmod.
+ * An existing name (a link included) is left for usim_host_open to judge. */
 static void ensure_shared_dir(const char *path, gid_t gid)
 {
-    struct stat st;
-    if (lstat(path, &st) == 0 || errno != ENOENT)
+    char parent[PATH_MAX];
+    const char *slash = strrchr(path, '/');
+    if (!slash || !slash[1] || (size_t)(slash - path) >= sizeof(parent))
         return;
-    if (mkdir(path, 0700) != 0)
+    size_t pl = slash == path ? 1 : (size_t)(slash - path);
+    memcpy(parent, path, pl);
+    parent[pl] = 0;
+    int pfd = open(parent, O_RDONLY | O_DIRECTORY | O_NONBLOCK | O_CLOEXEC);
+    if (pfd < 0)
         return;
-    if (chown(path, (uid_t)-1, gid) != 0 || chmod(path, 03770) != 0)
-        LOG_WRN(ENGINE, "usim_state: could not set 3770 on %s", path);
+    if (mkdirat(pfd, slash + 1, 0700) == 0) {
+        int fd = openat(pfd, slash + 1, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_NONBLOCK |
+                        O_CLOEXEC);
+        struct stat st;
+        if (fd < 0 || fstat(fd, &st) != 0 || !S_ISDIR(st.st_mode) || st.st_uid != geteuid() ||
+            fchown(fd, (uid_t)-1, gid) != 0 || fchmod(fd, 03770) != 0)
+            LOG_WRN(ENGINE, "usim_state: could not set 3770 on %s", path);
+        if (fd >= 0)
+            close(fd);
+    }
+    close(pfd);
 }
 
 enum usim_st_err usim_registry_setup_host(const struct usim_paths *p)
