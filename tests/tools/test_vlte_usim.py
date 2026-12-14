@@ -24,7 +24,7 @@ TOP = os.path.normpath(os.path.join(HERE, "..", ".."))
 TOOL = os.path.join(TOP, "tools", "vlte")
 ADMIN = os.path.join(TOP, "tests", "virtuallte-usim-test")
 sys.path.insert(0, os.path.join(TOP, "tools", "python"))
-from vlte import usim  # noqa: E402
+from vlte import cli, usim  # noqa: E402
 
 IMSI1, IMSI2 = "001010000000001", "001010000000002"
 K1 = "00112233445566778899aabbccddeeff"
@@ -67,15 +67,33 @@ class UsimHost(unittest.TestCase):
             fh.write(conf_text(imsi, key))
 
     def vlte(self, *words, env=None, ok=None):
-        proc = subprocess.run([sys.executable, TOOL] + list(words),
-                              env=dict(self.env, **(env or {})),
-                              stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                              universal_newlines=True, timeout=60)
+        if "migrate" in words:
+            proc = self.vlte_in_process(words, env)
+        else:
+            proc = subprocess.run([sys.executable, TOOL] + list(words),
+                                  env=dict(self.env, **(env or {})),
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                  universal_newlines=True, timeout=60)
         if ok is not None:
             self.assertEqual(proc.returncode == 0, ok,
                              "%s: rc %d\n%s%s" % (words, proc.returncode,
                                                    proc.stdout, proc.stderr))
         return proc
+
+    def vlte_in_process(self, words, env):
+        """migrate in this process, its liveness probes of the host (units,
+        virtuallte processes) answering "none": a daemon running on the
+        test host must not decide these tests (UsimMigrateLogic covers the
+        probes; the control sockets stay real, under VLTE_RUNTIME_DIR).
+        virtuallte-usim itself still runs as a separate process."""
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.dict(os.environ, dict(self.env, **(env or {})), clear=True), \
+                mock.patch.object(usim, "active_units", lambda: []), \
+                mock.patch.object(usim, "live_pids", lambda: []), \
+                redirect_stdout(out), redirect_stderr(err):
+            code = cli.main(list(words))
+        return subprocess.CompletedProcess(list(words), code, out.getvalue(),
+                                           err.getvalue())
 
     def not_root(self):
         return {"VLTE_USIM_TEST_META_UID": str(os.geteuid() + 1)}

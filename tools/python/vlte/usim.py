@@ -126,9 +126,13 @@ def run_admin(words, insts=(), state_dir=None):
             argv += ["--state-dir", state_dir]
     argv += list(words)
     try:
-        return subprocess.call(argv)
+        proc = subprocess.run(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              universal_newlines=True)
     except OSError as err:
         raise UsimError(1, "%s: %s" % (argv[0], err))
+    sys.stdout.write(proc.stdout)
+    sys.stderr.write(proc.stderr)
+    return proc.returncode
 
 
 def _live(name):
