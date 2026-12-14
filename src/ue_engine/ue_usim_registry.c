@@ -1336,9 +1336,10 @@ enum usim_st_err usim_registry_rebuild(const struct usim_paths *p,
         if (!states) {
             usim_refusal("usim_state: migration_pending: registry.meta is missing and no "
                          "registry entry or USIM state was found: this host was never set "
-                         "up: run vlte usim setup-host (root); nothing changed (an "
-                         "instance whose state directory is not the default one: give its "
-                         "--state-dir)");
+                         "up: run vlte usim setup-host (root); nothing changed (if an "
+                         "instance keeps its USIM state where root does not look, show it: "
+                         "vlte usim -i NAME --state-dir DIR recover --rebuild-registry "
+                         "confirm)");
             goto out;
         }
     }

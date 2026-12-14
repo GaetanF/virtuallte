@@ -43,7 +43,8 @@ USAGE = """usage: vlte usim status
 options: -i NAME (the instance), --config FILE (its configuration, default
 /etc/virtuallte/NAME.conf), --state-dir DIR (its state directory, when root
 acts on an instance whose directory is not the default one: a non-root
-daemon's $XDG_STATE_HOME/virtuallte/NAME), --json"""
+daemon's $XDG_STATE_HOME/virtuallte/NAME; with --rebuild-registry, that of
+the instance -i NAME), --json"""
 
 
 class UsimError(Exception):
@@ -100,13 +101,14 @@ def configured():
             if imsis.get(name, "-") != "-"]
 
 
-def run_admin(words, insts=(), state_dir=None):
+def run_admin(words, insts=(), state_dir=None, state_dir_of=None):
     """virtuallte-usim [--config C --instance N [--state-dir D]]... WORDS:
-    its exit code. state_dir: the one instance's (--state-dir)."""
+    its exit code. state_dir: the one instance's (--state-dir), or only
+    instance state_dir_of's when several are given."""
     argv = [admin_path()]
     for name, path in insts:
         argv += ["--config", path, "--instance", name]
-        if state_dir:
+        if state_dir and state_dir_of in (None, name):
             argv += ["--state-dir", state_dir]
     argv += list(words)
     try:
@@ -208,7 +210,21 @@ def v_recover(args, words):
     if len(words) >= 2 and words[1] == "--rebuild-registry":
         _need_confirm(words, 3)
         insts = [(nm, path) for nm, path, _ in configured()]
-        return run_admin(["recover", "--rebuild-registry", "confirm"], insts)
+        # Re-review R-M4: the state directory of one instance, where root
+        # does not look (it proves the host was set up); never all of them.
+        owner = None
+        if args.state_dir:
+            owner = args.instance
+            if owner is None and len(insts) == 1:
+                owner = insts[0][0]
+            if owner is None:
+                raise UsimError(2, "recover --rebuild-registry: --state-dir is one "
+                                "instance's: give it with -i NAME")
+            if owner not in [nm for nm, _ in insts]:
+                raise UsimError(2, "recover --rebuild-registry: %s is not a configured "
+                                "instance with a SIM under %s" % (owner, conf_dir()))
+        return run_admin(["recover", "--rebuild-registry", "confirm"], insts,
+                         args.state_dir, owner)
     if len(words) == 3 and words[2] == "confirm":
         raise UsimError(2, "recover: an operator SQN is not a recover source (only "
                         "the registry's lease is): vlte usim recover confirm")

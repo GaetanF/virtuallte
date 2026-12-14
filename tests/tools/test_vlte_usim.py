@@ -653,6 +653,38 @@ class UsimHost(unittest.TestCase):
         self.assertEqual(os.listdir(other), [])
         self.assertTrue(self.state_files("ue1"))
 
+    def test_rebuild_takes_the_state_dir_of_one_instance(self):
+        """Re-review R-M4: registry.meta and every entry lost, the only
+        state file in a directory that is not its instance's default: the
+        rebuild's "never set up" refusal names -i NAME --state-dir DIR,
+        which vlte passes to that instance (it was ignored), and the
+        rebuild is then accepted; setup-host is never reached."""
+        self.setup_host()
+        moved = os.path.join(self.root, "ue1-state")
+        os.makedirs(moved, mode=0o700)
+        self.vlte("-i", "ue1", "usim", "--state-dir", moved, "provision", "--new-usim", IMSI1,
+                  "confirm", ok=True)
+        os.unlink(os.path.join(self.reg, "registry", "registry.meta"))
+        for name in self.entries():
+            os.unlink(os.path.join(self.reg, "registry", name))
+        proc = self.refused_unchanged("usim", "recover", "--rebuild-registry", "confirm",
+                                      code=1)
+        self.assertIn("setup-host", proc.stderr)
+        self.assertIn("-i NAME --state-dir DIR recover --rebuild-registry", proc.stderr)
+        # Two instances configured: --state-dir needs the one it is for.
+        proc = self.refused_unchanged("usim", "--state-dir", moved, "recover",
+                                      "--rebuild-registry", "confirm", code=2)
+        self.assertIn("-i NAME", proc.stderr)
+        proc = self.vlte("usim", "-i", "ue1", "--state-dir", moved, "recover",
+                         "--rebuild-registry", "confirm", ok=True)
+        self.assertIn("registry rebuilt", proc.stdout)
+        # The host stays set up; its USIM, unproven, comes back with new
+        # secrets only.
+        self.refused_unchanged("usim", "setup-host", code=1)
+        self.write_conf("ue1", IMSI1, "0f" * 16)
+        self.vlte("-i", "ue1", "usim", "--state-dir", moved, "reprovision", "--new-secrets",
+                  "confirm", ok=True)
+
     def test_usim_migrate_partial_then_resume(self):
         """Review M-3: a partial migrate is completed by --resume (the
         migrated USIM skipped, the other seeded, migration done last); a
