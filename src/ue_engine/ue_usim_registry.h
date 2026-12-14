@@ -252,6 +252,8 @@ bool usim_registry_has_entries(const struct usim_host *h);
 /* lock-<h>: created 0640 if missing, then flock(LOCK_EX|LOCK_NB). Checks the
  * type and group/mode; the owner is checked by usim_lock_check_owner. */
 enum usim_st_err usim_lock_usim(const struct usim_host *h, const char name[33], int *fd);
+/* usim_lock_usim without creating it: absent, nothing holds it (OK, *fd -1). */
+enum usim_st_err usim_lock_usim_check(const struct usim_host *h, const char name[33], int *fd);
 enum usim_st_err usim_lock_check_owner(const struct usim_host *h, int fd, bool have_entry,
                                        uid_t entry_owner);
 /* Before and after each write: the path still names the locked inode. */

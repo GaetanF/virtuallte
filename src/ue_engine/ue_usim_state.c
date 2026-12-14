@@ -229,13 +229,14 @@ static void state_name(const char name[33], char out[48])
     snprintf(out, 48, "usim-%s.state", name);
 }
 
-/* Opens (creating it 0700 if missing) the instance's state directory: owned
- * by the effective uid (root mode: by any uid, given in *owner), nothing for
- * group or other. */
-static enum usim_st_err open_state_dir(const char *path, bool root_mode, int *out, uid_t *owner)
+/* Opens (creating it 0700 if missing, unless root mode or a check) the
+ * instance's state directory: owned by the effective uid (root mode: by any
+ * uid, given in *owner), nothing for group or other. */
+static enum usim_st_err open_state_dir(const char *path, bool root_mode, bool check, int *out,
+                                       uid_t *owner)
 {
     int fd = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
-    if (fd < 0 && errno == ENOENT && root_mode) {
+    if (fd < 0 && errno == ENOENT && (root_mode || check)) {
         /* Review M-5: root never creates an instance's state directory
          * (it would be root's): the instance's own, made by its daemon or
          * by systemd's StateDirectory=. */
@@ -266,8 +267,10 @@ static enum usim_st_err open_state_dir(const char *path, bool root_mode, int *ou
     return USIM_ST_OK;
 }
 
-/* usim-<h>.lock in the state directory: the stable instance lock. */
-static enum usim_st_err lock_instance(int sd_fd, const char name[33], uid_t owner, int *out)
+/* usim-<h>.lock in the state directory: the stable instance lock. check:
+ * never created; absent, nothing holds it (*out -1). */
+static enum usim_st_err lock_instance(int sd_fd, const char name[33], uid_t owner, bool check,
+                                      int *out)
 {
     char ln[48];
     snprintf(ln, sizeof(ln), "usim-%s.lock", name);
@@ -275,11 +278,17 @@ static enum usim_st_err lock_instance(int sd_fd, const char name[33], uid_t owne
         return USIM_ST_IO;
     struct stat st;
     /* Root mode: a lock root creates is the instance's (fchown). */
-    int fd = usim_open_reg(sd_fd, ln, O_RDONLY | O_CREAT | O_EXCL, 0600, &st);
+    int fd = check ? -1 : usim_open_reg(sd_fd, ln, O_RDONLY | O_CREAT | O_EXCL, 0600, &st);
+    if (check)
+        errno = EEXIST;
     if (fd >= 0 && owner != geteuid() && fchown(fd, owner, (gid_t)-1) == 0)
         st.st_uid = owner;
     if (fd < 0 && errno == EEXIST)
         fd = usim_open_reg(sd_fd, ln, O_RDONLY, 0, &st);
+    if (fd < 0 && check && errno == ENOENT) {
+        *out = -1;
+        return USIM_ST_OK;
+    }
     if (fd < 0)
         return errno == ELOOP || errno == EACCES || errno == EINVAL ? USIM_ST_PERM : USIM_ST_IO;
     if (st.st_uid != owner) {
@@ -420,6 +429,7 @@ struct ctx {
     struct usim_host host;
     char  name[33];
     int   sd_fd, inst_fd, lock_fd;
+    bool  check;                /* usim_state_provision_check: no cleanup */
     uid_t inst_uid;             /* the expected owner of the instance's files */
     struct usim_meta meta;
     bool  meta_ok;
@@ -454,16 +464,24 @@ static bool root_caller(const struct usim_paths *p)
 /* root_mode (provisioning by root, amendment 2026-12-14): the instance's
  * uid is the state directory's owner, never the caller's. */
 static enum usim_st_err ctx_open(struct ctx *c, const struct usim_paths *p, const char *imsi,
-                                 bool root_mode)
+                                 bool root_mode, bool check)
 {
     memset(c, 0, sizeof(*c));
+    c->check = check;
     c->sd_fd = c->inst_fd = c->lock_fd = -1;
     c->host.reg_dfd = c->host.lock_dfd = -1;
     c->inst_uid = geteuid();
     usim_state_name(imsi, c->name);
-    enum usim_st_err r = open_state_dir(p->state_dir, root_mode, &c->sd_fd, &c->inst_uid);
+    enum usim_st_err r = open_state_dir(p->state_dir, root_mode, check, &c->sd_fd,
+                                        &c->inst_uid);
+    if (r == USIM_ST_OK && check && faccessat(c->sd_fd, ".", W_OK, AT_EACCESS) != 0) {
+        /* A write there would fail (an existing lock file passes). */
+        usim_refusal("usim_state: perm: the state directory %s is not writable by uid %u",
+                     p->state_dir, (unsigned)geteuid());
+        return USIM_ST_PERM;
+    }
     if (r == USIM_ST_OK)
-        r = lock_instance(c->sd_fd, c->name, c->inst_uid, &c->inst_fd);
+        r = lock_instance(c->sd_fd, c->name, c->inst_uid, check, &c->inst_fd);
     if (r == USIM_ST_LOCKED)
         usim_refusal("usim_state: locked: imsi %s is in use by another instance of %s",
                 imsi, p->state_dir);
@@ -504,10 +522,11 @@ static enum usim_st_err ctx_open(struct ctx *c, const struct usim_paths *p, cons
     c->meta_ok = true;
     if (root_mode)
         c->host.uid = c->inst_uid;  /* entry and lock-<h> owner checks */
-    r = usim_lock_usim(&c->host, c->name, &c->lock_fd);
+    r = check ? usim_lock_usim_check(&c->host, c->name, &c->lock_fd)
+              : usim_lock_usim(&c->host, c->name, &c->lock_fd);
     if (r == USIM_ST_LOCKED)
         usim_refusal("usim_state: locked: imsi %s is in use by another instance", imsi);
-    if (r != USIM_ST_OK)
+    if (r != USIM_ST_OK || check)
         return r;
     unsigned foreign = usim_entry_tmp_cleanup(&c->host, c->name);
     if (foreign)
@@ -535,7 +554,8 @@ static enum usim_st_err ctx_entry(struct ctx *c, const char *imsi, struct usim_e
     }
     if (r != USIM_ST_OK && r != USIM_ST_NEVER_PROVISIONED)
         return r;
-    enum usim_st_err o = usim_lock_check_owner(&c->host, c->lock_fd, *have, owner);
+    enum usim_st_err o = c->lock_fd < 0 ? USIM_ST_OK :   /* a check: no lock-<h> yet */
+                         usim_lock_check_owner(&c->host, c->lock_fd, *have, owner);
     if (o != USIM_ST_OK) {
         usim_refusal("usim_state: foreign_owner: lock-%s belongs to another uid", c->name);
         return o;
@@ -567,7 +587,7 @@ enum usim_st_err usim_state_open(struct usim_state **out, const struct usim_path
     struct ctx c;
     struct usim_entry e, here;
     bool have;
-    enum usim_st_err r = ctx_open(&c, p, imsi, false);
+    enum usim_st_err r = ctx_open(&c, p, imsi, false, false);
     if (r != USIM_ST_OK)
         goto fail;
     if (usim_meta_fate(&c.meta, c.name) == USIM_META_BLOCKED) {
@@ -751,8 +771,8 @@ static const char *how_name(enum usim_prov_how how)
     return "?";
 }
 
-enum usim_st_err usim_state_provision(const struct usim_paths *p, const char *imsi,
-                                      const uint8_t id[16], const struct usim_prov *how)
+static enum usim_st_err provision(const struct usim_paths *p, const char *imsi,
+                                  const uint8_t id[16], const struct usim_prov *how, bool check)
 {
     if (!p || !p->state_dir || p->state_dir[0] != '/' || !usim_imsi_ok(imsi) || !id || !how ||
         how->how > USIM_PROV_LAB_ZERO)
@@ -765,7 +785,7 @@ enum usim_st_err usim_state_provision(const struct usim_paths *p, const char *im
     struct sfile s, old;
     bool have, have_old = false, red = false, failed = false, release = false;
     int mfd = -1;
-    enum usim_st_err r = ctx_open(&c, p, imsi, root_caller(p));
+    enum usim_st_err r = ctx_open(&c, p, imsi, root_caller(p), check);
     if (r != USIM_ST_OK)
         goto out;
     int fate = usim_meta_fate(&c.meta, c.name);
@@ -967,6 +987,12 @@ enum usim_st_err usim_state_provision(const struct usim_paths *p, const char *im
         break;
     }
 
+    /* Every refusal so far is read from the durable state: a check stops
+     * here, before the first write (re-review R-M6). */
+    if (check) {
+        r = USIM_ST_OK;
+        goto out;
+    }
     /* A blocked hash is released first, under the registry lock: the first
      * durable write, and the only one that needs registry.meta's owner
      * (root). Refused (PERM, LOCKED, IO), nothing is written. Released and
@@ -1048,6 +1074,18 @@ out:
     vlte_crypto_cleanse(&ne, sizeof(ne));
     ctx_close(&c);
     return r;
+}
+
+enum usim_st_err usim_state_provision(const struct usim_paths *p, const char *imsi,
+                                      const uint8_t id[16], const struct usim_prov *how)
+{
+    return provision(p, imsi, id, how, false);
+}
+
+enum usim_st_err usim_state_provision_check(const struct usim_paths *p, const char *imsi,
+                                            const uint8_t id[16], const struct usim_prov *how)
+{
+    return provision(p, imsi, id, how, true);
 }
 
 /* ---------------------------------------------------- challenge and accept */

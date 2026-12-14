@@ -4132,6 +4132,50 @@ static void test_migrated_entry_lost_is_case_4(void)
     tree_free(&t);
 }
 
+/* Re-review R-M6: the check pass gives the refusal provisioning would give,
+ * from the durable state, and writes nothing, the OK case included (no
+ * entry, no state, no record in registry.meta). */
+static void test_provision_check_writes_nothing(void)
+{
+    struct tree t;
+    tree_new(&t);
+    tree_host(&t);
+    uint8_t sqn[6];
+    sqn_of(500, 0, sqn);
+    struct usim_prov pv = { .how = USIM_PROV_MIGRATE, .sqn_ms = sqn, .source = "hss" };
+    /* The check never creates the state directory: it is there. */
+    if (geteuid() != 0) {
+        CHECK_EQ(usim_state_provision_check(&t.p, IMSI1, ID1, &pv), USIM_ST_PERM);
+        CHECK_EQ(mkdir(t.sd, 0700), 0);
+        CHECK_EQ(mkdir(t.sd2, 0700), 0);
+    }
+    char *before = snap_tree(&t);
+    usim_test_reset();
+    CHECK_EQ(usim_state_provision_check(&t.p, IMSI1, ID1, &pv), USIM_ST_OK);
+    const int *ops;
+    size_t n = usim_test_trace(&ops);
+    for (size_t i = 0; i < n; i++)
+        CHECK(ops[i] == UT_LOCK_INSTANCE || ops[i] == UT_LOCK_USIM);
+    CHECK_TREE_SAME(&t, before);
+    CHECK_EQ(fate_of(&t, IMSI1), 0);
+    /* A state file without an entry: the provisioning's refusal. */
+    CHECK_EQ(prov(&t.p, IMSI1, ID1, USIM_PROV_MIGRATE, sqn, "hss"), USIM_ST_OK);
+    unlink_entry(&t, IMSI1);
+    before = snap_tree(&t);
+    CHECK_EQ(usim_state_provision_check(&t.p, IMSI1, ID1, &pv), USIM_ST_REGISTRY);
+    CHECK_TREE_SAME(&t, before);
+    /* A lock held (an instance runs). */
+    CHECK_EQ(prov_new(&t.p2, IMSI2, ID2), USIM_ST_OK);
+    struct holder h;
+    hold_start(&h, &t.p2, IMSI2, ID2, geteuid(), false);
+    CHECK_EQ(h.rc, USIM_ST_OK);
+    before = snap_tree(&t);
+    CHECK_EQ(usim_state_provision_check(&t.p2, IMSI2, ID2, &pv), USIM_ST_LOCKED);
+    CHECK_TREE_SAME(&t, before);
+    hold_end(&h);
+    tree_free(&t);
+}
+
 static void unlink_state(const char *sd, const char *imsi)
 {
     char s[PATH_MAX];
@@ -5605,6 +5649,7 @@ int main(void)
     RUN(test_rebuild_recover_keep_learned_akav2_touch_no_config);
     RUN(test_new_usim_entry_lost_is_case_4);
     RUN(test_migrated_entry_lost_is_case_4);
+    RUN(test_provision_check_writes_nothing);
     RUN(test_reprovision_without_entry_records_statement);
     RUN(test_reprovision_same_identity_as_held_refused);
     RUN(test_reprovision_after_interrupted_release_completes);

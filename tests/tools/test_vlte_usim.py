@@ -451,6 +451,52 @@ class UsimHost(unittest.TestCase):
         proc = self.vlte(*self.migrate_words("--resume"), ok=True)
         self.assertIn("migration done", proc.stdout)
 
+    def test_usim_migrate_prechecks_every_usim_before_any_write(self):
+        """Re-review R-M6: what the module would refuse for a USIM to seed,
+        read from the durable state, refuses migrate before the first USIM
+        is seeded (ue1 first in the file, ue2 the refused one): a state file
+        without an entry, its lock-<h> or its instance lock held, and, not
+        root, a state directory this uid cannot write."""
+        import fcntl
+        self.setup_host()
+        self.migrate_file({IMSI1: "000000001000", IMSI2: "000000002000"})
+        h2 = os.path.basename(self.entry_of(IMSI2))[len("entry-"):]
+
+        def refused(text):
+            proc = self.refused_unchanged(*self.migrate_words(), code=1)
+            self.assertIn("imsi %s (instance ue2): " % IMSI2, proc.stderr)
+            self.assertIn(text, proc.stderr)
+            self.assertIn("refused before any write; nothing changed", proc.stderr)
+            self.assertEqual(self.entries(), [])
+
+        if os.geteuid() != 0:
+            os.chmod(self.state_dir("ue2"), 0o500)
+            try:
+                refused("perm")
+            finally:
+                os.chmod(self.state_dir("ue2"), 0o700)
+        state = os.path.join(self.state_dir("ue2"), "usim-%s.state" % h2)
+        with open(state, "wb") as fh:
+            fh.write(b"x")
+        refused("a state but no registry entry")
+        os.unlink(state)
+        for lock in (os.path.join(self.reg, "locks", "lock-" + h2),
+                     os.path.join(self.state_dir("ue2"), "usim-%s.lock" % h2)):
+            fd = os.open(lock, os.O_RDONLY | os.O_CREAT, 0o600)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX)
+                refused("locked")
+            finally:
+                os.close(fd)
+        if os.geteuid() != 0:
+            os.chmod(self.state_dir("ue2"), 0o500)
+            try:
+                refused("perm")
+            finally:
+                os.chmod(self.state_dir("ue2"), 0o700)
+        proc = self.vlte(*self.migrate_words(), ok=True)
+        self.assertIn("migration done", proc.stdout)
+
     def test_usim_migrate_partial_then_resume(self):
         """Review M-3: a partial migrate is completed by --resume (the
         migrated USIM skipped, the other seeded, migration done last); a

@@ -703,12 +703,15 @@ static void lock_name(const char name[33], char out[40])
 }
 
 static enum usim_st_err lock_open(const struct usim_host *h, const char name[33], int *out,
-                                  bool check_mode)
+                                  bool check_mode, bool create)
 {
     char ln[40];
     struct stat st;
     lock_name(name, ln);
-    int fd = openat(h->lock_dfd, ln, O_RDONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0640);
+    int fd = -1;
+    errno = EEXIST;
+    if (create)
+        fd = openat(h->lock_dfd, ln, O_RDONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0640);
     if (fd >= 0) {
         if (fchmod(fd, 0640) != 0 || fstat(fd, &st) != 0 ||
             (st.st_gid != h->gid && fchown(fd, (uid_t)-1, h->gid) != 0)) {
@@ -717,6 +720,10 @@ static enum usim_st_err lock_open(const struct usim_host *h, const char name[33]
         }
     } else if (errno == EEXIST) {
         fd = usim_open_reg(h->lock_dfd, ln, O_RDONLY, 0, &st);
+        if (fd < 0 && !create && errno == ENOENT) {
+            *out = -1;
+            return USIM_ST_OK;
+        }
         if (fd < 0) {
             usim_refusal("usim_state: perm: %s must be a regular file, not a link", ln);
             return errno == ENOENT ? USIM_ST_IO : USIM_ST_PERM;
@@ -740,8 +747,25 @@ enum usim_st_err usim_lock_usim(const struct usim_host *h, const char name[33], 
     int fd;
     if (USIM_T_POINT(UT_LOCK_USIM))
         return USIM_ST_IO;
-    enum usim_st_err r = lock_open(h, name, &fd, true);
+    enum usim_st_err r = lock_open(h, name, &fd, true, true);
     if (r != USIM_ST_OK)
+        return r;
+    if (flock(fd, LOCK_EX | LOCK_NB) != 0) {
+        close(fd);
+        return errno == EWOULDBLOCK ? USIM_ST_LOCKED : USIM_ST_IO;
+    }
+    *out = fd;
+    return USIM_ST_OK;
+}
+
+enum usim_st_err usim_lock_usim_check(const struct usim_host *h, const char name[33], int *out)
+{
+    int fd;
+    *out = -1;
+    if (USIM_T_POINT(UT_LOCK_USIM))
+        return USIM_ST_IO;
+    enum usim_st_err r = lock_open(h, name, &fd, true, false);
+    if (r != USIM_ST_OK || fd < 0)
         return r;
     if (flock(fd, LOCK_EX | LOCK_NB) != 0) {
         close(fd);
@@ -1343,7 +1367,7 @@ enum usim_st_err usim_registry_rebuild(const struct usim_paths *p,
             rr.unproven++;
             continue;
         }
-        enum usim_st_err lr = lock_open(&h, name, &lfd[i], true);
+        enum usim_st_err lr = lock_open(&h, name, &lfd[i], true, true);
         if (lr == USIM_ST_OK && flock(lfd[i], LOCK_EX | LOCK_NB) != 0)
             lr = errno == EWOULDBLOCK ? USIM_ST_LOCKED : USIM_ST_IO;
         if (lr != USIM_ST_OK) {
@@ -1475,7 +1499,7 @@ enum usim_st_err usim_registry_transfer(const struct usim_paths *p, const char *
     struct stat dst;
     uid_t owner;
     bool red = false;
-    if (lock_open(&h, name, &lfd, false) != USIM_ST_OK) {
+    if (lock_open(&h, name, &lfd, false, true) != USIM_ST_OK) {
         r = USIM_ST_PERM;
         goto out;
     }
@@ -1582,7 +1606,7 @@ enum usim_st_err usim_registry_evict(const struct usim_paths *p, const char *ims
     struct stat st;
     /* lock-<h> first: a regular file (never removed, never replaced), one
      * link. A lock that is not is refused, for the administrator. */
-    if (lock_open(&h, name, &lfd, false) != USIM_ST_OK) {
+    if (lock_open(&h, name, &lfd, false, true) != USIM_ST_OK) {
         usim_refusal("usim_state: evict refused: lock-%s is not a regular file: check it "
                 "and remove it by hand (root) while no instance runs", name);
         r = USIM_ST_PERM;

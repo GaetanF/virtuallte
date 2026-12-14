@@ -825,6 +825,39 @@ static int migrate(int argc, char **argv)
                 "changed\n", missing);
         return 1;
     }
+    /* Re-review R-M6: every refusal of the module that the durable state
+     * predicts (a state file without an entry, a lock held, a directory
+     * root cannot use), for every USIM to seed, before the first write. */
+    bool refused = false;
+    for (size_t j = 0; j < nl; j++) {
+        struct inst *in = configured_imsi(lines[j].imsi);
+        size_t k = (size_t)(in - g_inst);
+        uint8_t sqn[6];
+        if (!seed[k])
+            continue;
+        unhex(lines[j].sqn_hex, sqn, sizeof(sqn));
+        struct usim_paths p = g_p;
+        struct usim_prov pv = { .how = USIM_PROV_MIGRATE, .sqn_ms = sqn,
+                                .source = sources[j] };
+        p.state_dir = in->state_dir;
+        why[0] = '\0';
+        usim_refusal_capture(why, sizeof(why));
+        r = usim_state_provision_check(&p, in->cfg.sim.imsi, in->id, &pv);
+        usim_refusal_capture(NULL, 0);
+        if (r != USIM_ST_OK) {
+            const char *code = usim_st_err_name(r);
+            size_t cl = strlen(code);
+            bool coded = !strncmp(why, code, cl) && why[cl] == ':';
+            fprintf(stderr, "error: imsi %s (instance %s): %s%s%s\n", in->cfg.sim.imsi,
+                    in->name, coded ? "" : code, coded ? "" : ": ",
+                    why[0] ? why : "the state directory or the registry could not be opened");
+            refused = true;
+        }
+    }
+    if (refused) {
+        fprintf(stderr, "error: migrate refused before any write; nothing changed\n");
+        return 1;
+    }
     /* The report of what is neither seeded nor excluded. */
     for (size_t i = 0; i < g_n; i++) {
         enum usim_origin origin;

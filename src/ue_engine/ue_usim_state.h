@@ -106,6 +106,15 @@ struct usim_prov { enum usim_prov_how how; const uint8_t *sqn_ms; /* migrate see
 enum usim_st_err usim_state_provision(const struct usim_paths *p, const char *imsi,
                                       const uint8_t id[16], const struct usim_prov *how);
 
+/* What usim_state_provision would refuse, read from the durable state
+ * only (re-review R-M6): the same checks, locks and diagnoses, then it
+ * stops before the first write. OK when only a write could still fail.
+ * Nothing is created, written or removed: an existing lock is tried (a
+ * held one is LOCKED) and released on return; the state directory must
+ * exist and be writable. */
+enum usim_st_err usim_state_provision_check(const struct usim_paths *p, const char *imsi,
+                                            const uint8_t id[16], const struct usim_prov *how);
+
 enum usim_chal { USIM_CHAL_FRESH, USIM_CHAL_SYNC_FAILURE, USIM_CHAL_RAND_SEEN };
 
 /* C.2.1 and C.2.2 on the 32 slots, then the RAND ring. Records nothing.
