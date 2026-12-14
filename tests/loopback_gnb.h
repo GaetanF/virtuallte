@@ -1198,9 +1198,11 @@ static inline bool rig_establish_security(struct engine_rig *r,
                                           uint8_t nea)
 {
     uint8_t nas[128], plain[128];
-    int n, before;
+    const uint8_t *resp;
+    int n, before, resp_len;
     unsigned run;
     uint8_t ngksi;
+    bool had_ctx;
 
     /* The UE's subscriber is the one the rig's core authenticates. */
     assert(strcmp(r->e.ctx.cfg.sim.key, NAS_RIG_SIM_KEY_HEX) == 0);
@@ -1228,6 +1230,14 @@ static inline bool rig_establish_security(struct engine_rig *r,
         }
     }
 
+    /* A UE that kept a current context (a radio off/on keeps it, task
+     * NR1b-R) protects its answer with it (TS 24.501 §4.4.2.6: the
+     * authentication messages are "integrity protected and ciphered using
+     * the current 5G NAS security context, if any"). The rig, re-registering
+     * it here, does not hold that context: it reads the inner message of an
+     * integrity-protected answer (SHT 1, not ciphered) and leaves its MAC
+     * unchecked; a UE with no context must answer plain. */
+    had_ctx = r->e.ctx.nas_sec.active;
     run = r->auth_runs++;
     ngksi = (uint8_t)(run % 7);
     n = nas_rig_auth_request(r->e.ctx.cfg.sim.imsi, run, ngksi, &s->keys, nas,
@@ -1239,12 +1249,19 @@ static inline bool rig_establish_security(struct engine_rig *r,
         fprintf(stderr, "engine rig: no Authentication Response\n");
         return false;
     }
+    resp = r->last_ul_nas;
+    resp_len = r->last_ul_nas_len;
+    if (had_ctx && resp_len == 28 && resp[0] == 0x7e &&
+        resp[1] == NAS_RIG_SHT_INT) {
+        resp += 7;
+        resp_len -= 7;
+    }
     /* Authentication Response (TS 24.501 §8.2.2.1), plain: 7e 00 57, then
      * the Authentication response parameter (§9.11.3.17, TLV 2d 10 RES*). */
-    if (r->last_ul_nas_len != 21 || r->last_ul_nas[0] != 0x7e ||
-        r->last_ul_nas[1] != 0x00 || r->last_ul_nas[2] != 0x57 ||
-        r->last_ul_nas[3] != 0x2d || r->last_ul_nas[4] != 16 ||
-        memcmp(r->last_ul_nas + 5, s->keys.res_star, 16) != 0) {
+    if (resp_len != 21 || resp[0] != 0x7e ||
+        resp[1] != 0x00 || resp[2] != 0x57 ||
+        resp[3] != 0x2d || resp[4] != 16 ||
+        memcmp(resp + 5, s->keys.res_star, 16) != 0) {
         fprintf(stderr, "engine rig: Authentication Response not the "
                 "expected one (len %d, bytes %02x %02x %02x)\n",
                 r->last_ul_nas_len, r->last_ul_nas[0], r->last_ul_nas[1],
@@ -1284,10 +1301,14 @@ static inline bool rig_establish_security(struct engine_rig *r,
     /* Security Mode Complete (§8.2.26.1): 7e 00 5e and the NAS message
      * container (§9.11.3.33, IEI 71), integrity protected and ciphered with
      * the new context (SHT 4) at UL COUNT 0. */
+    /* A UE whose initial message was protected with a kept context sends
+     * no container unless the AMF asks for it (TS 24.501 §4.4.6 b: the
+     * rig's SMC carries no RINMR): the message type alone then. */
     n = rig_unprotect_ul(r, s, plain, sizeof(plain));
-    if (r->last_ul_nas[1] != NAS_RIG_SHT_INT_CIPH_NEW_CTX || n < 4 ||
+    if (r->last_ul_nas[1] != NAS_RIG_SHT_INT_CIPH_NEW_CTX ||
+        n < (had_ctx ? 3 : 4) ||
         s->ul_count_seen != 0 || plain[0] != 0x7e || plain[1] != 0x00 ||
-        plain[2] != 0x5e || plain[3] != 0x71) {
+        plain[2] != 0x5e || (!had_ctx && plain[3] != 0x71)) {
         fprintf(stderr, "engine rig: Security Mode Complete not verified "
                 "(sht 0x%02x, len %d, rc %d)\n", r->last_ul_nas[1],
                 r->last_ul_nas_len, n);

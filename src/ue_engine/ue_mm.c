@@ -1141,7 +1141,10 @@ void ue_mm_on_radio(struct ue_mm_ctx *mm, bool on)
     if (!on) {
         mm->state = UE_MM_POWERED_OFF;
         mm->substate = UE_MM_SUB_NONE;
-        mm->update_status = UE_5U2_NOT_UPDATED;
+        /* The 5GS update status stays (24501.txt:3300: changed only by a
+         * registration, a network-initiated de-registration, an AKA, a
+         * service request, a paging or a 5G-GUTI deletion; a switch-off is
+         * none of them). */
         mm->procedure = UE_MM_PROC_IDLE;
         mm->proc_step = UE_MM_STEP_NONE;
         mm->last_cause = UE_MM_CAUSE_RADIO_OFF;
@@ -1177,7 +1180,14 @@ void ue_mm_on_radio(struct ue_mm_ctx *mm, bool on)
     mm->attempt_counter = 0;   /* power-on */
     if (mm->state == UE_MM_SIM_NOT_READY)
         return;
-    mm_enter_deregistered(mm, UE_MM_CAUSE_POWER_ON, true);
+    {
+        /* Switched on again: the update status the UE was switched off
+         * with is still its own (3300; annex C keeps it, 44461). */
+        enum ue_5gs_update_status us = mm->update_status;
+
+        mm_enter_deregistered(mm, UE_MM_CAUSE_POWER_ON, true);
+        mm->update_status = us;
+    }
     mm->last_reject_class = UE_REJECT_TEMPORARY;
     mm->last_reject_cause_code = UE_MM_REG_REJECT_NONE;
 }

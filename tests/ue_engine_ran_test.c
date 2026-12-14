@@ -8484,15 +8484,245 @@ static void test_secctx_new_smc(void)
 }
 
 /*
- * Radio off, then on: the context is gone, but no clause invalidates it.
- * §4.4.2.1.3 (24501.txt:968; 965 for leaving 5GMM-DEREGISTERED) has the UE
- * store the current native 5G NAS security context in the USIM or
- * non-volatile memory on entering 5GMM-DEREGISTERED, and use it again.
- * This UE keeps none there yet: the row pins that current behaviour (the
- * registration at radio on in clear, ngKSI 7, with the SUCI) and is to be
- * inverted when the context and the 5G-GUTI persist across switch-off.
+ * Radio off, then on, the process alive (CFUN 4 then 1, ctl radio off/on,
+ * MBIM RADIO_STATE off/on all end in ue_engine_set_radio): what 24.501 lets
+ * the UE keep is kept, in RAM only (NR-A9). The table, with its quotes, is
+ * task-NR1b-R-table.md. Radio off is a switch-off: a registered UE sends a
+ * Deregistration Request "switch off" (24501.txt:9347), protected, which
+ * the AMF does not answer (9354), and nothing in §5.5.2.2 deletes the
+ * 5G-GUTI, the ngKSI or the context. §4.4.2.1.3 (968) stores the current
+ * native 5G NAS security context on entering 5GMM-DEREGISTERED, annex C
+ * (44456-44463) the 5G-GUTI and that context; the stored UL NAS COUNT is the
+ * one of the next message (1038).
  */
-static void test_secctx_radio_off_on(void)
+
+/* The Deregistration Request "switch off" the rig heard at radio off,
+ * verified under s: its UL COUNT is now s->ul_count_seen. */
+static void assert_switch_off_dereg_under(struct engine_rig *r,
+                                          struct rig_sec *s, uint32_t prev,
+                                          uint8_t ngksi)
+{
+    uint8_t plain[128];
+    int n = rig_unprotect_ul(r, s, plain, sizeof(plain));
+
+    printf("  switch-off: sht=0x%02x n=%d type=0x%02x ul_count %u -> %u\n",
+           r->last_ul_nas[1], n, n > 2 ? plain[2] : 0, (unsigned)prev,
+           (unsigned)s->ul_count_seen);
+    assert(n > 3 && plain[2] == 0x45);          /* Deregistration Request */
+    assert(plain[3] & 0x08);                    /* switch off */
+    assert(((plain[3] >> 4) & 0x07) == ngksi);
+    assert(s->ul_count_seen == prev + 1);
+}
+
+/*
+ * Kept: the current context, its ngKSI and the 5G-GUTI. The first
+ * Registration Request after radio on, an initial registration, is
+ * integrity protected with the kept context (24501.txt:1025), names its
+ * ngKSI and carries the 5G-GUTI (6743), no SUCI; its UL COUNT is the one
+ * after the switch-off de-registration's, not 0. The network's Accept, at
+ * the DL COUNT that follows its last, is taken under the same context: the
+ * Registration Complete follows at the next UL COUNT.
+ */
+static void test_radio_cycle_keeps_security_context(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    /* The rig's Registration Accept, its 5G-GUTI again (rig_register_algs):
+     * the Registration Complete acknowledges it. */
+    static const uint8_t accept[] = {
+        0x7e, 0x00, 0x42, 0x01, 0x01, 0x77, 0x00, 0x0b, 0xf2,
+        0x02, 0xf8, 0x10, 0x01, 0x00, 0x40, 0x00, 0x00, 0x00, 0x01
+    };
+    uint8_t guti[16], plain[256], sqn_ms[6];
+    size_t guti_len;
+    uint32_t prev;
+    uint8_t ngksi;
+    int before, n;
+
+    rig_init(&r, "208010123456789");
+    assert(rig_register(&r, &s));
+    ngksi = r.e.ctx.nas_sec.ngksi;
+    assert(r.e.ctx.nas_sec.active && ngksi < 7);
+    guti_len = r.e.ctx.guti_len;
+    assert(guti_len > 0 && guti_len <= sizeof(guti));
+    memcpy(guti, r.e.ctx.guti, guti_len);
+    assert(r.e.ctx.auth_sqn_ms_valid);
+    memcpy(sqn_ms, r.e.ctx.auth_sqn_ms, sizeof(sqn_ms));
+    prev = s.ul_count_seen;
+
+    before = r.ul_nas;
+    assert(ue_engine_set_radio(&r.e, false) == 0);
+    (void)rig_pump(&r, 500, NULL);
+    assert(r.ul_nas == before + 1);
+    assert_switch_off_dereg_under(&r, &s, prev, ngksi);
+    prev = s.ul_count_seen;
+
+    /* Off: the context, its ngKSI, the 5G-GUTI and the USIM's SQN_MS
+     * stay. */
+    assert_secctx_current(&r, ngksi);
+    assert(r.e.ctx.guti_len == guti_len &&
+           memcmp(r.e.ctx.guti, guti, guti_len) == 0);
+    assert(r.e.ctx.auth_sqn_ms_valid &&
+           memcmp(r.e.ctx.auth_sqn_ms, sqn_ms, sizeof(sqn_ms)) == 0);
+
+    setups_wanted = r.setup_completes + 1;
+    assert(ue_engine_set_radio(&r.e, true) == 0);
+    assert(rig_pump(&r, 5000, setups_reached));
+    assert_setup_request_under(&r, &s, prev, ngksi);
+    n = rig_unprotect_ul_pdu(&s, r.last_setup_nas, r.last_setup_nas_len,
+                             plain, sizeof(plain));
+    (void)n;
+    assert((plain[3] & 0x07) == 1);              /* initial registration */
+    prev = s.ul_count_seen;
+
+    /* The network goes on under the same context. */
+    before = r.ul_nas;
+    rig_send_protected_dl(&r, &s, NAS_RIG_SHT_INT_CIPH, accept,
+                          sizeof(accept));
+    assert(rig_wait_ul(&r, before, 3000));
+    n = rig_unprotect_ul(&r, &s, plain, sizeof(plain));
+    assert(n == 3 && plain[2] == 0x43);          /* Registration Complete */
+    assert(s.ul_count_seen == prev + 1);
+    assert(rig_pump(&r, 1000, rig_registered));
+    assert(r.e.ctx.nas_sec.ngksi == ngksi);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  a radio off/on keeps the security context ok\n");
+}
+
+/*
+ * Kept: the 5G-GUTI and the 5GS update status (24501.txt:3300: changed
+ * only by a registration, a network-initiated de-registration, an AKA, a
+ * service request, a paging, a 5G-GUTI deletion; a switch-off is none of
+ * them). The TAI list is not: the UE is deregistered (3884, "the UE shall
+ * delete the TAI list"). The last visited registered TAI (3885) is not
+ * modelled: the UE has no TAI of its own (NR1 ruling: none is invented).
+ */
+static void test_radio_cycle_keeps_guti_and_tai(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    static const uint8_t list1[] = { 0x00, 0x02, 0xf8, 0x10, 0x00, 0x00, 0x01 };
+    uint8_t guti[16], plain[256];
+    size_t guti_len;
+    int n;
+
+    rig_init(&r, "208010123456789");
+    assert(rig_register(&r, &s));
+    accept_with_tai(&r, &s, list1, sizeof(list1));
+    assert(r.e.ctx.tai_list_valid);
+    assert(r.e.ctx.mm.update_status == UE_5U1_UPDATED);
+    guti_len = r.e.ctx.guti_len;
+    assert(guti_len > 0 && guti_len <= sizeof(guti));
+    memcpy(guti, r.e.ctx.guti, guti_len);
+
+    assert(ue_engine_set_radio(&r.e, false) == 0);
+    (void)rig_settle(&r);
+    printf("  off: guti_len=%zu update_status=%d tai_list_valid=%d\n",
+           r.e.ctx.guti_len, (int)r.e.ctx.mm.update_status,
+           (int)r.e.ctx.tai_list_valid);
+    assert(r.e.ctx.guti_len == guti_len &&
+           memcmp(r.e.ctx.guti, guti, guti_len) == 0);
+    assert(r.e.ctx.mm.update_status == UE_5U1_UPDATED);
+    assert(!r.e.ctx.tai_list_valid && r.e.ctx.tai_list_len == 0);
+
+    setups_wanted = r.setup_completes + 1;
+    assert(ue_engine_set_radio(&r.e, true) == 0);
+    assert(r.e.ctx.mm.update_status == UE_5U1_UPDATED);
+    assert(rig_pump(&r, 5000, setups_reached));
+    n = rig_unprotect_ul_pdu(&s, r.last_setup_nas, r.last_setup_nas_len,
+                             plain, sizeof(plain));
+    assert(reg_request_identity_type(plain, n) == 2);     /* 5G-GUTI */
+    assert(r.e.ctx.guti_len == guti_len &&
+           memcmp(r.e.ctx.guti, guti, guti_len) == 0);
+    assert(!r.e.ctx.tai_list_valid);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  a radio off/on keeps the 5G-GUTI and the update status, not "
+           "the TAI list ok\n");
+}
+
+/*
+ * Invalidated by a radio off, one block per row of the table:
+ * - the non-current (partial native) context of an AKA not taken into use
+ *   (24501.txt:957 g: "delete any mapped 5G NAS security context or
+ *   partial native 5G NAS security context"; 968 stores only the current);
+ * - the stored RAND and RES* (5086 c, 5087 d);
+ * - T3520 (5197: stopped on entering 5GMM-IDLE);
+ * - the TAI list (3884);
+ * - what belonged to the N1 connection: the last SMC and DL security
+ *   header kept for replay handling (1024).
+ * Pinned elsewhere: the forbidden tracking areas (4175-4176) by
+ * test_forbidden_tas_clear_deadline_and_radio_off and
+ * test_radio_off_on_in_a_forbidden_ta_registers; the barred cell by
+ * test_cell_barring_cleared_on_radio_off.
+ */
+static void test_radio_cycle_invalidates_where_required(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    struct ue_nas_keys k;
+    static const uint8_t list1[] = { 0x00, 0x02, 0xf8, 0x10, 0x00, 0x00, 0x01 };
+    uint8_t nas[64], cause;
+    int l;
+
+    /* An AKA answered, no SMC yet: a non-current context and the stored
+     * challenge. */
+    ast_start(&r);
+    l = ast_request(&r, r.auth_runs++, 1, &k, nas);
+    assert(ast_send(&r, nas, l) == 0x57);
+    assert(r.e.ctx.nas_sec_non_current_valid);
+    assert(r.e.ctx.auth_stored.valid);
+    assert(ue_engine_set_radio(&r.e, false) == 0);
+    (void)rig_settle(&r);
+    printf("  off: non_current=%d auth_stored=%d\n",
+           (int)r.e.ctx.nas_sec_non_current_valid,
+           (int)r.e.ctx.auth_stored.valid);
+    assert(!r.e.ctx.nas_sec_non_current_valid);
+    assert(!r.e.ctx.auth_stored.valid);
+    assert(ue_engine_set_radio(&r.e, true) == 0);
+    (void)rig_settle(&r);
+    assert(!r.e.ctx.nas_sec_non_current_valid);
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+
+    /* T3520 running after a #20. */
+    ast_start(&r);
+    assert(t3520_send_bad_mac(&r, 0, &cause) == 0x59);
+    assert(t3520_is_running(&r));
+    assert(ue_engine_set_radio(&r.e, false) == 0);
+    assert(!t3520_is_running(&r));
+    (void)rig_settle(&r);
+    assert(!t3520_is_running(&r));
+    rig_deinit(&r);
+
+    /* Registered, a TAI list, the connection's SMC and DL header kept. */
+    rig_init(&r, "208010123456789");
+    assert(rig_register(&r, &s));
+    accept_with_tai(&r, &s, list1, sizeof(list1));
+    assert(r.e.ctx.tai_list_valid);
+    assert(r.e.ctx.smc_last_valid && r.e.ctx.dl_sec_hdr_valid);
+    assert(ue_engine_set_radio(&r.e, false) == 0);
+    (void)rig_settle(&r);
+    printf("  off: tai_list_valid=%d smc_last_valid=%d dl_sec_hdr_valid=%d\n",
+           (int)r.e.ctx.tai_list_valid, (int)r.e.ctx.smc_last_valid,
+           (int)r.e.ctx.dl_sec_hdr_valid);
+    assert(!r.e.ctx.tai_list_valid && r.e.ctx.tai_list_len == 0);
+    assert(!r.e.ctx.smc_last_valid && !r.e.ctx.dl_sec_hdr_valid);
+    assert(r.e.ctx.smc_last_inner_len == 0 &&
+           r.e.ctx.smc_last_payload_len == 0);
+    rig_deinit(&r);
+    printf("  a radio off/on invalidates what 24.501 invalidates ok\n");
+}
+
+/*
+ * A process restart forgets everything (NR-A9: RAM only, nothing is
+ * persisted): a new engine, through its own init path, has no 5G-GUTI, no
+ * context and no ngKSI, and registers in clear with the SUCI.
+ */
+static void test_process_restart_forgets_all(void)
 {
     static struct engine_rig r;
     struct rig_sec s;
@@ -8501,9 +8731,14 @@ static void test_secctx_radio_off_on(void)
     assert(rig_register(&r, &s));
     assert(ue_engine_set_radio(&r.e, false) == 0);
     (void)rig_settle(&r);
-    assert_secctx_gone(&r);
-    assert(r.e.ctx.guti_len == 0);
+    assert(r.e.ctx.nas_sec.active && r.e.ctx.guti_len > 0);
+    rig_deinit(&r);
 
+    rig_init(&r, "208010123456789");
+    assert_secctx_gone(&r);
+    assert(r.e.ctx.guti_len == 0 && !r.e.ctx.auth_sqn_ms_valid);
+    assert(r.e.ctx.mm.update_status != UE_5U1_UPDATED);
+    r.answer_setup = true;
     setups_wanted = r.setup_completes + 1;
     assert(ue_engine_set_radio(&r.e, true) == 0);
     assert(rig_pump(&r, 5000, setups_reached));
@@ -8511,7 +8746,20 @@ static void test_secctx_radio_off_on(void)
 
     (void)ue_engine_set_radio(&r.e, false);
     rig_deinit(&r);
-    printf("  radio off and on invalidates the security context ok\n");
+    printf("  a process restart forgets the contexts ok\n");
+}
+
+/* RAN_TEST_RADIO_CYCLE_ONE=<name> runs that one of them. */
+static void run_radio_cycle_tests(void)
+{
+    const char *one = getenv("RAN_TEST_RADIO_CYCLE_ONE");
+
+#define RC_RUN(f) do { if (!one || !strcmp(one, #f)) f(); } while (0)
+    RC_RUN(test_radio_cycle_keeps_security_context);
+    RC_RUN(test_radio_cycle_keeps_guti_and_tai);
+    RC_RUN(test_radio_cycle_invalidates_where_required);
+    RC_RUN(test_process_restart_forgets_all);
+#undef RC_RUN
 }
 
 /*
@@ -10136,7 +10384,8 @@ static void test_ue_dereg_radio_cycle_then_attach(void)
 {
     static struct engine_rig r;
     struct rig_sec s;
-    int before;
+    uint8_t plain[256];
+    int before, n;
 
     rig_init(&r, "208010123456789");
     assert(rig_register(&r, &s));
@@ -10160,9 +10409,15 @@ static void test_ue_dereg_radio_cycle_then_attach(void)
     setups_wanted = r.setup_completes + 1;
     assert(ue_engine_request_attach(&r.e) == 0);
     assert(rig_pump(&r, 5000, setups_reached));
-    printf("  attach: setup NAS msg=0x%02x\n", r.last_setup_nas[2]);
-    assert(r.last_setup_nas[0] == 0x7e && r.last_setup_nas[2] == 0x41);
-    assert((r.last_setup_nas[3] & 0x07) == 1);   /* initial registration */
+    /* The UE kept its context across the radio cycle (task NR1b-R): the
+     * request is integrity protected with it (24501.txt:1025). */
+    n = rig_unprotect_ul_pdu(&s, r.last_setup_nas, r.last_setup_nas_len,
+                             plain, sizeof(plain));
+    printf("  attach: setup NAS sht=0x%02x msg=0x%02x\n", r.last_setup_nas[1],
+           n > 2 ? plain[2] : 0);
+    assert(r.last_setup_nas[1] == NAS_RIG_SHT_INT);
+    assert(n > 3 && plain[0] == 0x7e && plain[2] == 0x41);
+    assert((plain[3] & 0x07) == 1);              /* initial registration */
 
     (void)ue_engine_set_radio(&r.e, false);
     rig_deinit(&r);
@@ -25695,7 +25950,7 @@ static void run_early_tests(void)
     test_secctx_reject9_update();
     test_secctx_auth_reject();
     test_secctx_new_smc();
-    test_secctx_radio_off_on();
+    run_radio_cycle_tests();
     test_secctx_rls_loss();
     test_rig_waits_for_late_transport_wake();
     test_rls_loss_keeps_registration();
@@ -26669,6 +26924,12 @@ int main(void)
     if (getenv("RAN_TEST_ONLY_AKA")) {
         run_aka_stored_tests();
         printf("ue_engine_ran_test: stored authentication challenge passed\n");
+        return 0;
+    }
+    /* RAN_TEST_ONLY_RADIO_CYCLE=1: what a radio off/on keeps, alone. */
+    if (getenv("RAN_TEST_ONLY_RADIO_CYCLE")) {
+        run_radio_cycle_tests();
+        printf("ue_engine_ran_test: radio cycle contexts passed\n");
         return 0;
     }
     /* RAN_TEST_ONLY_HELD=1: the held 5GSM requests alone. */

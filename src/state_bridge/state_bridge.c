@@ -816,7 +816,8 @@ fail:
  * (§5.5.2.2.2, 9354: the procedure is complete at the AMF's receipt, no
  * Accept). It is the radio-off path of the
  * running daemon (ue_engine_set_radio), which sends nothing when the UE is
- * not registered or has no RAN link. Nothing of the NAS context is kept.
+ * not registered or has no RAN link. Nothing of the NAS context outlives
+ * the process (NR-A9: RAM only).
  * The engine thread is gone: the lock is the one its commands run under.
  */
 static void bridge_switch_off(struct state_bridge *b)

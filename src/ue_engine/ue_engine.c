@@ -831,10 +831,31 @@ static void engine_clear_security_context(struct ue_context *ctx)
     ctx->smc_last_payload_len = 0;
 }
 
-static void engine_clear_nas_identity_context(struct ue_context *ctx)
+/*
+ * Switched off, the USIM unchanged and the process alive (radio off, then
+ * on): only what 24.501 deletes goes (task-NR1b-R-table.md). The current
+ * native 5G NAS security context, with its ngKSI and its NAS COUNTs, is
+ * what §4.4.2.1.3 stores on entering 5GMM-DEREGISTERED (24501.txt:968) and
+ * the initial message after switch-on is protected with (1025, 1038); the
+ * 5G-GUTI (3869) and the USIM's SQN_MS stay with it, in RAM only (NR-A9).
+ * Deleted: a non-current, partial native context (957 g; only the current
+ * one is stored, 968), and what belonged to the N1 connection, the last
+ * Security Mode Command and DL security header kept for replay handling
+ * (1024). The TAI list goes with the registration
+ * (engine_drop_tai_list_unless_registered, 3884).
+ */
+static void engine_switch_off_security(struct ue_context *ctx)
 {
-    engine_clear_security_context(ctx);
-    engine_clear_nas_identity(ctx);
+    if (ctx->nas_sec_non_current_valid) {
+        memset(&ctx->nas_sec_non_current, 0,
+               sizeof(ctx->nas_sec_non_current));
+        ctx->nas_sec_non_current_valid = false;
+        ctx->nas_sec_gen++;
+    }
+    ctx->dl_sec_hdr_valid = false;
+    ctx->smc_last_valid = false;
+    ctx->smc_last_inner_len = 0;
+    ctx->smc_last_payload_len = 0;
 }
 
 
@@ -3223,15 +3244,17 @@ static void engine_release_pdu_sessions_local(struct ue_context *ctx)
     LOG_INF(SM, "PDU sessions released locally");
 }
 
-/* The network's context of this UE is forgotten (why: radio on, radio off): RRC, NAS identity and SM runtime, the STI, the
- * serving cell, and both PDU sessions end. */
+/* The network's context of this UE is forgotten (why: radio on, radio off):
+ * RRC, the SM runtime, the STI, the serving cell, and both PDU sessions
+ * end. The 5G NAS security context and the 5G-GUTI stay
+ * (engine_switch_off_security). */
 static void engine_forget_network_context(struct ue_context *ctx,
                                           enum ue_drop_reason why)
 {
     if (!ctx)
         return;
     engine_reset_rrc_tracking(ctx);
-    engine_clear_nas_identity_context(ctx);
+    engine_switch_off_security(ctx);
     /*
      * Both sessions end first: the IMS drop unbinds the user plane on the
      * PSI its context holds, which clearing the runtime would zero, and the
@@ -7256,6 +7279,9 @@ int ue_engine_set_radio(struct ue_engine *engine, bool on)
          * transport and then stop it. This makes the AMF/SMF release the UE
          * context, PDU sessions and IP allocation, so the next radio ON starts
          * from a clean network state instead of colliding with stale context.
+         * The UE keeps its 5G-GUTI and its 5G NAS security context
+         * (24501.txt:968): the request uses one UL NAS COUNT, and the initial
+         * registration after radio ON goes on from the next one.
          */
         if (engine->ctx.ran.state != UE_RAN_TRANSPORT_IDLE &&
             engine->ctx.nas_sec.active &&
