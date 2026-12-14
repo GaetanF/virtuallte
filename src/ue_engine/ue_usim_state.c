@@ -443,14 +443,14 @@ enum usim_st_err usim_state_transfer_seed(struct usim_host *h, const char name[3
     if (fd < 0 || fstat(fd, &st) != 0 ||
         (st.st_size != (off_t)STATE_SIZE && st.st_size != (off_t)STATE_SIZE2))
         return USIM_ST_OK;              /* nothing this USIM can adopt */
-    size_t want = (size_t)st.st_size;
+    size_t want = st.st_size == (off_t)STATE_SIZE ? STATE_SIZE : STATE_SIZE2;
     uint8_t *b = malloc(STATE_SIZE2);
     struct sfile s;
     if (!b)
         return USIM_ST_IO;
     size_t n = 0;
-    while (n < want) {
-        ssize_t r = pread(fd, b + n, want - n, (off_t)n);
+    while (n < STATE_SIZE2) {
+        ssize_t r = pread(fd, b + n, STATE_SIZE2 - n, (off_t)n);
         if (r < 0 && errno == EINTR)
             continue;
         if (r <= 0)
