@@ -72,6 +72,7 @@ TESTS := ims_ip_test ue_plmn_test ims_digest_test apn_context_test ue_rls_test m
 TESTS += mbim_core_queues_test instance_test ctl_port_test ctl_cmd_test mono_wait_test
 TESTS += ue_ran_transport_test ue_engine_ran_test ue_mm_test nas_dl_builder_test
 TESTS += ims_secagree_test fake_core_sip_test fake_core_suci_test fake_core_nas_auth_test
+TESTS += ue_usim_sqn_test
 
 # --- PJSIP detection -------------------------------------------------------
 # The IMS SIP engine (src/ims_service/ims_sip_engine.c) is built on PJSIP, so
@@ -369,6 +370,9 @@ tests/mbim_ntb_test: tests/mbim_ntb_test.c src/mbim_frontend/mbim_ntb.c
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
 
 tests/ue_nas_security_test: tests/ue_nas_security_test.c src/ue_engine/ue_nas_security.c src/common/log.c
+	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
+
+tests/ue_usim_sqn_test: tests/ue_usim_sqn_test.c src/ue_engine/ue_usim_sqn.c src/ue_engine/ue_usim_sqn.h src/ue_engine/ue_nas_security.c src/common/log.c
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
 
 tests/ue_plmn_test: tests/ue_plmn_test.c src/runtime/ue_plmn.c
