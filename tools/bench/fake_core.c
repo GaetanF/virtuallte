@@ -97,6 +97,7 @@ struct ue {
     uint8_t ims_ip[4];
     bool ims_registered;
     uint64_t last_seen;
+    uint8_t ue_ngksi;   /* the ngKSI the UE's initial message named (7: none) */
     /* Kept across an RRC setup: */
     uint8_t ngksi;      /* the ngKSI of the last Authentication Request */
     bool ngksi_given;
@@ -218,6 +219,29 @@ static void send_nas(struct ue *u, const uint8_t *nas, size_t len)
              ue_rrc_bw_byte_len(&bw));
 }
 
+/* The dedicatedNAS-Message of an RRCSetupComplete as ue_rrc.c writes it
+ * (TS 38.331: c1 index 2, transaction id, criticalExtensions 0, 6-bit
+ * presence bitmap, selectedPLMN-Identity, then the octet string), < 128
+ * octets; -1 otherwise. */
+static int extract_setup_complete_nas(const uint8_t *rrc, size_t len,
+                                      uint8_t *nas, size_t cap)
+{
+    struct ue_rrc_bitreader br;
+    uint64_t v, n;
+
+    ue_rrc_br_init(&br, rrc, len);
+    if (ue_rrc_br_get_bits(&br, 1, &v) < 0 || v != 0 ||
+        ue_rrc_br_get_bits(&br, 4, &v) < 0 || v != 2 ||
+        ue_rrc_br_get_bits(&br, 2, &v) < 0 ||
+        ue_rrc_br_get_bits(&br, 1, &v) < 0 || v != 0 ||
+        ue_rrc_br_get_bits(&br, 6, &v) < 0 ||
+        ue_rrc_br_get_bits(&br, 4, &v) < 0 ||
+        ue_rrc_br_get_bits(&br, 8, &n) < 0 || n >= 128 || n > cap ||
+        ue_rrc_br_get_bytes(&br, nas, (size_t)n) < 0)
+        return -1;
+    return (int)n;
+}
+
 static int extract_ul_nas(const uint8_t *rrc, size_t len, uint8_t *nas,
                           size_t cap)
 {
@@ -248,6 +272,11 @@ static void send_auth(struct ue *u)
      * a de-registration or a link loss and answers an ngKSI it holds with
      * #71 (5148). */
     u->ngksi = u->ngksi_given ? (uint8_t)((u->ngksi + 1) % 7) : 0;
+    /* Nor the one the UE names in its initial message: a UE switched off
+     * and on keeps its context (24501.txt:968) and comes back from a new
+     * socket, which this core takes for a new UE. */
+    if (u->ngksi == u->ue_ngksi)
+        u->ngksi = (uint8_t)((u->ngksi + 1) % 7);
     u->ngksi_given = true;
     nas[3] = u->ngksi;
 
@@ -641,7 +670,17 @@ static void serve(const uint8_t *wire, size_t n, const struct sockaddr_in *from)
     }
     if (!u->setup_complete && u->setup &&
         msg.u.pdu_tx.payload == UE_RRC_CHANNEL_UL_DCCH) {
+        uint8_t first[512];
+        int fl = extract_setup_complete_nas(msg.u.pdu_tx.pdu,
+                                            msg.u.pdu_tx.pdu_len, first,
+                                            sizeof(first));
+        /* The ngKSI octet of a Registration Request (§8.2.6.1), plain or
+         * behind the 7 octets of a security header. */
+        int at = fl > 2 && first[1] != 0 ? 7 : 0;
+
         u->setup_complete = true;
+        u->ue_ngksi = fl > at + 3 && first[at + 2] == NAS_MSG_REGISTRATION_REQUEST
+                          ? (uint8_t)((first[at + 3] >> 4) & 7) : 7;
         if (!u->forgotten) {
             send_auth(u);
             return;
