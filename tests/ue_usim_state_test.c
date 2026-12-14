@@ -4541,6 +4541,164 @@ static void test_recover_provision_aka_concurrent_serialised(void)
     tree_free(&t);
 }
 
+/* Review M-7: a real race through the registry lock. Processes released
+ * together by one pipe write: (A) six USIMs provisioned at once (two more
+ * processes contend for the first one): every USIM is recorded in
+ * registry.meta, none lost by a concurrent update, one entry each; (B)
+ * registry.meta lost, then three rebuilds, three recovers of a USIM whose
+ * state is gone and two --new-usim of an unconfigured USIM at once: one
+ * rebuild writes, the others find it sound or wait; the --new-usim never
+ * succeeds; the result is a sound rebuilt registry with every USIM proven. */
+#define RACE_N 6
+struct race_usim {
+    char imsi[16];
+    uint8_t id[16];
+    char sd[PATH_MAX];
+    struct usim_paths p;
+};
+
+enum race_job { RJ_PROVISION, RJ_REBUILD, RJ_RECOVER };
+
+static pid_t race_fork(int go, enum race_job job, const struct race_usim *u,
+                       const struct race_usim *all, size_t n)
+{
+    fflush(stdout);
+    fflush(stderr);
+    pid_t pid = fork();
+    if (pid != 0)
+        return pid;
+    wait_byte(go);
+    enum usim_st_err r = USIM_ST_BASE;
+    for (int tries = 0; tries < 50; tries++) {
+        if (job == RJ_PROVISION) {
+            r = prov_new(&u->p, u->imsi, u->id);
+        } else if (job == RJ_RECOVER) {
+            r = prov(&u->p, u->imsi, u->id, USIM_PROV_RECOVER, NULL, NULL);
+        } else {
+            struct usim_configured c[RACE_N];
+            for (size_t i = 0; i < n; i++) {
+                c[i].imsi = all[i].imsi;
+                memcpy(c[i].id, all[i].id, 16);
+                c[i].state_dir = all[i].sd;
+            }
+            r = usim_registry_rebuild(&u->p, c, n, NULL);
+        }
+        /* A provisioning waits for the lock (the invariant here is the
+         * record, not the wait's bound); the others report it. */
+        if (r != USIM_ST_LOCKED || job != RJ_PROVISION)
+            break;
+    }
+    _exit((int)r);
+}
+
+static int race_rc(pid_t pid)
+{
+    int st;
+    CHECK_EQ(waitpid(pid, &st, 0), pid);
+    return WIFEXITED(st) ? WEXITSTATUS(st) : 128 + WTERMSIG(st);
+}
+
+static void test_meta_lock_real_race(void)
+{
+    struct tree t;
+    tree_new(&t);
+    tree_host(&t);
+    struct race_usim u[RACE_N + 1];
+    for (size_t i = 0; i <= RACE_N; i++) {
+        snprintf(u[i].imsi, sizeof(u[i].imsi), "0010100000009%02u", (unsigned)i);
+        memset(u[i].id, 0x40 + (int)i, 16);
+        PATHF(u[i].sd, "%s/race%u", t.root, (unsigned)i);
+        CHECK_EQ(mkdir(u[i].sd, 0700), 0);
+        u[i].p = t.p;
+        u[i].p.state_dir = u[i].sd;
+    }
+    /* (A) */
+    int go[2];
+    CHECK_EQ(pipe(go), 0);
+    pid_t pid[RACE_N + 2];
+    for (size_t i = 0; i < RACE_N; i++)
+        pid[i] = race_fork(go[0], RJ_PROVISION, &u[i], u, RACE_N);
+    pid[RACE_N] = race_fork(go[0], RJ_PROVISION, &u[0], u, RACE_N);
+    pid[RACE_N + 1] = race_fork(go[0], RJ_PROVISION, &u[0], u, RACE_N);
+    char ones[RACE_N + 2];
+    memset(ones, 1, sizeof(ones));
+    CHECK_EQ(write(go[1], ones, sizeof(ones)), (ssize_t)sizeof(ones));
+    int rc[RACE_N + 2], ok0 = 0;
+    for (size_t i = 0; i < RACE_N + 2; i++)
+        rc[i] = race_rc(pid[i]);
+    for (size_t i = 1; i < RACE_N; i++)
+        CHECK_EQ(rc[i], USIM_ST_OK);
+    for (size_t i = 0; i < RACE_N + 2; i++)
+        if (i == 0 || i >= RACE_N) {
+            ok0 += rc[i] == USIM_ST_OK;
+            CHECK(rc[i] == USIM_ST_OK || rc[i] == USIM_ST_REGISTERED ||
+                  rc[i] == USIM_ST_LOCKED);
+        }
+    CHECK_EQ(ok0, 1);
+    CHECK_EQ(count_prefix(t.reg, "entry-"), RACE_N);
+    struct usim_meta m;
+    CHECK_EQ(meta_of(&t, &m), USIM_ST_OK);
+    for (size_t i = 0; i < RACE_N; i++) {
+        char h[33];
+        usim_state_name(u[i].imsi, h);
+        CHECK_EQ(usim_meta_fate(&m, h), USIM_META_KNOWN);
+    }
+    usim_meta_free(&m);
+    close(go[0]);
+    close(go[1]);
+
+    /* (B) */
+    unlink_state(u[0].sd, u[0].imsi);
+    meta_remove(&t);
+    CHECK_EQ(pipe(go), 0);
+    pid_t q[8];
+    size_t nq = 0;
+    for (int k = 0; k < 3; k++)
+        q[nq++] = race_fork(go[0], RJ_REBUILD, &u[0], u, RACE_N);
+    for (int k = 0; k < 3; k++)
+        q[nq++] = race_fork(go[0], RJ_RECOVER, &u[0], u, RACE_N);
+    for (int k = 0; k < 2; k++)
+        q[nq++] = race_fork(go[0], RJ_PROVISION, &u[RACE_N], u, RACE_N);
+    CHECK_EQ(write(go[1], ones, nq), (ssize_t)nq);
+    int rebuilt = 0;
+    for (size_t i = 0; i < nq; i++) {
+        int r = race_rc(q[i]);
+        if (i < 3) {
+            rebuilt += r == USIM_ST_OK;
+            CHECK(r == USIM_ST_OK || r == USIM_ST_REGISTERED || r == USIM_ST_LOCKED);
+        } else if (i < 6) {
+            /* Before the rebuild: registry.meta missing (REGISTRY); after
+             * it: recovered once, then the state is there (REGISTERED). */
+            CHECK(r == USIM_ST_OK || r == USIM_ST_REGISTRY || r == USIM_ST_REGISTERED ||
+                  r == USIM_ST_LOCKED || r == USIM_ST_MIGRATION_PENDING);
+        } else {
+            CHECK(r != USIM_ST_OK);
+        }
+    }
+    close(go[0]);
+    close(go[1]);
+    CHECK_EQ(rebuilt, 1);
+    CHECK_EQ(meta_of(&t, &m), USIM_ST_OK);
+    CHECK(m.rebuilt && m.migration_done);
+    for (size_t i = 0; i < RACE_N; i++) {
+        char h[33];
+        usim_state_name(u[i].imsi, h);
+        CHECK_EQ(usim_meta_fate(&m, h), USIM_META_KNOWN);
+    }
+    char h7[33];
+    usim_state_name(u[RACE_N].imsi, h7);
+    CHECK_EQ(usim_meta_fate(&m, h7), 0);
+    usim_meta_free(&m);
+    CHECK_EQ(count_prefix(t.reg, "entry-"), RACE_N);
+    /* Whatever the order, IMSI 0 comes back (recover, if no racer did). */
+    enum usim_st_err r = prov(&u[0].p, u[0].imsi, u[0].id, USIM_PROV_RECOVER, NULL, NULL);
+    CHECK(r == USIM_ST_OK || r == USIM_ST_REGISTERED);
+    struct usim_state *st = open_ok(&u[0].p, u[0].imsi, u[0].id);
+    if (st)
+        usim_state_close(st);
+    tree_free(&t);
+}
+
 static void test_rebuild_lost_akav2_marks_unknown_no_downgrade(void)
 {
     struct tree t;
@@ -4596,31 +4754,40 @@ static void test_rebuild_lost_akav2_marks_unknown_no_downgrade(void)
     tree_free(&t);
 }
 
-static void test_rebuild_keeps_configured_aka_policy(void)
+/* Review M-7: there is no aka_policy on this branch; what exists is the
+ * learned AKAv2 preference, in the USIM state. A rebuild and a recover of
+ * a readable state keep it (no downgrade, no akav2_unknown), and neither
+ * writes outside registry.meta, the entries and the state directories: an
+ * instance configuration beside them is untouched (same inode, size, mtime
+ * and bytes). */
+static void test_rebuild_recover_keep_learned_akav2_touch_no_config(void)
 {
-    /* A configured aka_policy is configuration, not USIM state: rebuild and
-     * recover read and write only registry.meta, the entries' directory and
-     * the state directories. A configuration file beside them is never
-     * touched, and a learned preference is never dropped. */
     struct tree t;
     tree_two(&t);
     char conf[PATH_MAX];
-    PATHF(conf, "%s/sd1/../instance.conf", t.root);
-    const char *text = "[ims]\naka_policy=strict\n";
+    PATHF(conf, "%s/instance.conf", t.root);
+    const char *text = "[sim]\nimsi=001010000000001\n[ims]\nenabled=true\n";
     CHECK_EQ(write_file(conf, (const uint8_t *)text, strlen(text), 0600), 0);
     struct stat a, b;
     CHECK_EQ(stat(conf, &a), 0);
     meta_remove(&t);
     CHECK_EQ(rebuild2(&t, NULL), USIM_ST_OK);
-    CHECK_EQ(prov(&t.p, IMSI1, ID1, USIM_PROV_RECOVER, NULL, NULL), USIM_ST_OK);
-    CHECK_EQ(stat(conf, &b), 0);
-    CHECK(a.st_ino == b.st_ino && a.st_size == b.st_size &&
-          a.st_mtime == b.st_mtime);
     struct usim_state *st = open_ok(&t.p, IMSI1, ID1);
     if (st) {
+        struct usim_state_info info;
+        usim_state_get_info(st, &info);
+        CHECK(!info.akav2_unknown);
         CHECK(usim_state_akav2_learned(st, "u1@ims", "ims.example"));
+        CHECK(!usim_state_akav2_learned(st, "u1@ims", "other.realm"));
         usim_state_close(st);
     }
+    unlink_state(t.sd, IMSI1);
+    CHECK_EQ(prov(&t.p, IMSI1, ID1, USIM_PROV_RECOVER, NULL, NULL), USIM_ST_OK);
+    CHECK_EQ(stat(conf, &b), 0);
+    CHECK(a.st_ino == b.st_ino && a.st_size == b.st_size && a.st_mtime == b.st_mtime);
+    uint8_t buf[256];
+    CHECK_EQ(read_file(conf, buf, sizeof(buf)), (ssize_t)strlen(text));
+    CHECK(memcmp(buf, text, strlen(text)) == 0);
     tree_free(&t);
 }
 
@@ -5385,8 +5552,9 @@ int main(void)
     RUN(test_rebuild_crash_at_each_step_leaves_old_or_new);
     RUN(test_rebuild_write_or_sync_failure_refused_no_partial);
     RUN(test_recover_provision_aka_concurrent_serialised);
+    RUN(test_meta_lock_real_race);
     RUN(test_rebuild_lost_akav2_marks_unknown_no_downgrade);
-    RUN(test_rebuild_keeps_configured_aka_policy);
+    RUN(test_rebuild_recover_keep_learned_akav2_touch_no_config);
     RUN(test_new_usim_entry_lost_is_case_4);
     RUN(test_reprovision_without_entry_records_statement);
     RUN(test_reprovision_same_identity_as_held_refused);
