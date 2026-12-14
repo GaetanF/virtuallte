@@ -5926,6 +5926,43 @@ static void test_migrate_commit_never_excludes_known_or_migrated(void)
     tree_free(&t);
 }
 
+/* Adversarial review A-M2: evict refuses until registry.meta is sound
+ * (missing or invalid), names the rebuild and changes nothing; after the
+ * rebuild it runs. */
+static void test_evict_refused_until_meta_sound(void)
+{
+    struct tree t;
+    tree_new(&t);
+    tree_host(&t);
+    CHECK_EQ(prov_new(&t.p, IMSI1, ID1), USIM_ST_OK);
+    CHECK_EQ(use_at(&t.p, IMSI1, ID1, 1, 4000, 0), USIM_ST_OK);
+    char ep[PATH_MAX];
+    entry_path(ep, &t, IMSI1);
+    uint8_t buf[4096];
+    ssize_t n = read_file(ep, buf, sizeof(buf));
+    CHECK(n > 0);
+    buf[n / 2] ^= 0xff;                                   /* the entry is corrupt */
+    CHECK_EQ(write_file(ep, buf, (size_t)n, 0600), 0);
+    for (int k = 0; k < 2; k++) {
+        if (k == 0)
+            meta_corrupt(&t);
+        else
+            meta_remove(&t);
+        char *before = snap_tree(&t);
+        capture_start(&t);
+        enum usim_st_err r = usim_registry_evict(&t.p, IMSI1, ID1);
+        const char *out = capture_end();
+        CHECK_EQ(r, USIM_ST_REGISTRY);
+        CHECK(strstr(out, "vlte usim recover --rebuild-registry") != NULL);
+        CHECK(strstr(out, "nothing changed") != NULL);
+        CHECK_TREE_SAME(&t, before);
+    }
+    CHECK_EQ(rebuild2(&t, NULL), USIM_ST_OK);
+    CHECK_EQ(usim_registry_evict(&t.p, IMSI1, ID1), USIM_ST_OK);
+    CHECK(!file_exists(ep));
+    tree_free(&t);
+}
+
 int main(void)
 {
     log_init();
@@ -6101,6 +6138,7 @@ int main(void)
     RUN(test_reprovision_seeds_from_lease_only_case_4_from_zero);
     RUN(test_reprovision_exhausted_names_evict_then_reprovision);
     RUN(test_migrate_commit_never_excludes_known_or_migrated);
+    RUN(test_evict_refused_until_meta_sound);
 
     if (failures) {
         fprintf(stderr, "ue_usim_state_test: %d check(s) FAILED\n", failures);

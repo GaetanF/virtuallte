@@ -194,7 +194,9 @@ enum usim_st_err usim_registry_transfer(const struct usim_paths *p, const char *
  * if a uid other than the entry's owner (any uid, without an entry) owns
  * it; a lock-<h> that is not a regular file with one link is refused
  * (PERM), never removed. The victim's lease is unknown: it gets back only
- * through reprovision --new-secrets (owner ruling 2026-12-14). */
+ * through reprovision --new-secrets (owner ruling 2026-12-14). Refused
+ * (USIM_ST_REGISTRY, nothing changed) while registry.meta is missing or
+ * invalid: the rebuild comes first (adversarial review A-M2). */
 enum usim_st_err usim_registry_evict(const struct usim_paths *p, const char *imsi,
                                      const uint8_t id[16]);
 

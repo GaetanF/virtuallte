@@ -1177,6 +1177,22 @@ class UsimHost(unittest.TestCase):
         self.assert_replay_refused(self.aka("ue1", 5000))
         self.assertEqual(self.aka("ue1", 300000), (0, "fresh: accepted"))
 
+    def test_usim_evict_refused_until_meta_sound_cli(self):
+        """A-M2: registry.meta lost and ue1's entry corrupt: evict is
+        refused, nothing changed, and the rebuild is named."""
+        self.provisioned()
+        self.assertEqual(self.aka("ue1", 4000), (0, "fresh: accepted"))
+        os.unlink(os.path.join(self.reg, "registry", "registry.meta"))
+        path = self.entry_of(IMSI1)
+        with open(path, "rb") as fh:
+            data = bytearray(fh.read())
+        data[len(data) // 2] ^= 0xff
+        os.chmod(path, 0o600)
+        with open(path, "wb") as fh:
+            fh.write(bytes(data))
+        proc = self.refused_unchanged("-i", "ue1", "usim", "evict", IMSI1, "confirm", code=1)
+        self.assertIn("recover --rebuild-registry", proc.stderr)
+
 
 class ProductionAdmin(unittest.TestCase):
     def test_production_admin_has_no_test_seam(self):

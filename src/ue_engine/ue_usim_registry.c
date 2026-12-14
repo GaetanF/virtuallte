@@ -1646,6 +1646,21 @@ enum usim_st_err usim_registry_evict(const struct usim_paths *p, const char *ims
     entry_name(name, en);
     int lfd = -1;
     struct stat st;
+    /* Adversarial review A-M2: registry.meta sound first. Without it, an
+     * evicted entry would leave a host that looks never set up (setup-host
+     * passes, a USIM would be "new" again): the rebuild comes first, and
+     * reads the entries as they are. Before any change. */
+    struct usim_meta m;
+    memset(&m, 0, sizeof(m));
+    r = usim_meta_read(&h, &m);
+    usim_meta_free(&m);
+    if (r != USIM_ST_OK) {
+        usim_refusal("usim_state: registry: registry.meta is %s: evict refused, nothing "
+                     "changed: vlte usim recover --rebuild-registry confirm (root) first",
+                     r == USIM_ST_REGISTRY ? "invalid" : "missing");
+        r = USIM_ST_REGISTRY;
+        goto out;
+    }
     /* lock-<h> first: a regular file (never removed, never replaced), one
      * link. A lock that is not is refused, for the administrator. */
     if (lock_open(&h, name, &lfd, false, true) != USIM_ST_OK) {
