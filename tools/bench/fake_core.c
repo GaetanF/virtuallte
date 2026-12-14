@@ -52,7 +52,8 @@
  * seconds (default 600000); a short one makes the UE refresh within a
  * bench window. --stats-file PATH receives, at exit, one JSON object with
  * the REGISTERs each UE sent (initial, refresh, de-REGISTER) and the
- * 200s that reached it. The counters live in the UE slot: beyond 1024
+ * 200s that reached it, and nas_resync, the synch failures whose AUTS
+ * verified (a resynchronisation each). The counters live in the UE slot: beyond 1024
  * source addresses the least recently seen slot is reused and its counters
  * are lost with it. Stopped by SIGINT/SIGTERM, fake_core exits 0, or 1
  * when the stats file cannot be written (the reason on stderr).
@@ -143,6 +144,8 @@ static unsigned g_next_idx;
 static int g_fd = -1;
 static bool g_quiet;
 static uint32_t g_ims_expires = FC_SIP_DEFAULT_EXPIRES;
+/* Synch failures whose AUTS verified (the stats file's nas_resync). */
+static unsigned g_nas_resync;
 static const char *g_stats_path;
 static volatile sig_atomic_t g_stop;
 static int g_wake[2] = { -1, -1 };  /* signal handler -> poll */
@@ -321,6 +324,7 @@ static void auth_failure(struct ue *u, const uint8_t *plain, size_t len)
                   "SEQ %llu", u->idx,
                   (unsigned long long)fc_hss_seq_he(&g_hss, u->supi));
         note(u, "resynchronised (AUTS)");
+        g_nas_resync++;
         send_auth(u);
         break;
     case FC_AUTH_FAILURE_BAD_MAC_S:
@@ -1045,7 +1049,8 @@ static int stats_write(const char *path)
         close(fd);
         return -1;
     }
-    fprintf(f, "{\"ims_expires\":%u,\"ues\":[", (unsigned)g_ims_expires);
+    fprintf(f, "{\"ims_expires\":%u,\"nas_resync\":%u,\"ues\":[",
+            (unsigned)g_ims_expires, g_nas_resync);
     for (int i = 0; i < MAX_UES; i++) {
         const struct ue *u = &g_ues[i];
         char label[48];

@@ -395,6 +395,92 @@ class StatsAfterStopTest(unittest.TestCase):
         self.assertFalse(os.path.exists(fleet.tmp))
 
 
+class UsimPrepareTest(unittest.TestCase):
+    """S3-B5: setup-host once, provision --new-usim for the unregistered
+    USIMs only, nas_resync in the report."""
+
+    def run_prepare(self, replies, euid=1000):
+        """replies: per vlte usim call, (rc, stderr)."""
+        calls = []
+        replies = list(replies)
+
+        def fake_run(argv, **kw):
+            calls.append(list(argv))
+            rc, err = replies.pop(0)
+            return types.SimpleNamespace(returncode=rc, stdout="", stderr=err)
+
+        orig_run, orig_euid = bench.subprocess.run, bench.os.geteuid
+        bench.subprocess.run, bench.os.geteuid = fake_run, lambda: euid
+        try:
+            out = bench.prepare_usims("vlte", ["b0.conf", "b1.conf"])
+        finally:
+            bench.subprocess.run, bench.os.geteuid = orig_run, orig_euid
+        self.assertEqual(replies, [])
+        return out, calls
+
+    def test_bench_setup_host_once(self):
+        pending = (1, "error: migration_pending: the host is not set up: vlte usim "
+                      "setup-host (root)\n")
+        out, calls = self.run_prepare([pending, (0, ""), (0, ""), (0, "")])
+        self.assertEqual(out, {"setup_host": True, "provisioned": 2, "registered": 0})
+        setups = [c for c in calls if "setup-host" in c]
+        self.assertEqual(setups, [["sudo", "-n", "vlte", "usim", "setup-host"]])
+        # As root: no sudo.
+        out, calls = self.run_prepare([pending, (0, ""), (0, ""), (0, "")], euid=0)
+        self.assertIn(["vlte", "usim", "setup-host"], calls)
+        # Set up already: never run.
+        out, calls = self.run_prepare([(0, ""), (0, "")])
+        self.assertFalse(out["setup_host"])
+        self.assertFalse([c for c in calls if "setup-host" in c])
+
+    def test_bench_provisions_unregistered_only(self):
+        reg = (1, "error: registered: imsi 208010123456789 is already registered; "
+                  "provision --new-usim refused (no override)\n")
+        out, calls = self.run_prepare([reg, (0, "")])
+        self.assertEqual(out, {"setup_host": False, "provisioned": 1, "registered": 1})
+        self.assertEqual(calls[1], ["vlte", "usim", "-i", "b1", "--config", "b1.conf",
+                                    "provision", "--new-usim", bench.imsi_for(1),
+                                    "confirm"])
+        # One USIM per call, its own IMSI; never a lab zero or a migration.
+        for c in calls:
+            self.assertNotIn("--lab-zero-sqn", c)
+            self.assertNotIn("migrate", c)
+
+    def test_bench_provision_refusal_stops_the_run(self):
+        lost = (1, "error: registry: imsi x: its lease is unknown: vlte usim "
+                   "reprovision --new-secrets\n")
+        with self.assertRaises(RuntimeError):
+            self.run_prepare([lost])
+
+    def test_bench_second_run_resyncs_and_registers(self):
+        """Second run: every USIM registered, nothing provisioned, no
+        setup-host; the daemons then meet fake_core's SEQ 1 below their
+        durable state (live: AUTS, the resync, registration; recorded as
+        nas_resync)."""
+        reg = (1, "error: registered: already registered (no override)\n")
+        out, calls = self.run_prepare([reg, reg])
+        self.assertEqual(out, {"setup_host": False, "provisioned": 0, "registered": 2})
+        self.assertEqual(len(calls), 2)
+
+    def test_bench_report_counts_nas_resync(self):
+        import contextlib
+        import io
+        meta = {"profile": "registered", "instances": 2, "repeat": 1,
+                "duration": 1, "attach": False, "nas_resync": 2,
+                "usim": {"setup_host": False, "provisioned": 0, "registered": 2}}
+        dist = {"median": 1, "min": 1, "max": 1}
+        summ = {k: dist for k in ("cpu_oncpu_pct", "cpu_user_pct", "cpu_sys_pct",
+                                  "cs_per_s", "rss_kib", "threads", "fds")}
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            try:
+                bench.print_report(meta, summ)
+            except KeyError:
+                pass
+        self.assertIn("nas_resync (AUTS)", buf.getvalue())
+        self.assertIn("2 already registered", buf.getvalue())
+
+
 def shutil_rm(p):
     import shutil
     shutil.rmtree(p, ignore_errors=True)

@@ -1,6 +1,7 @@
 """fake_core's command FIFO (--cmd-fifo): one command per line, one reply
 line (`ok <cmd> ...` or `err <reason>`) on stdout."""
 
+import json
 import os
 import select
 import signal
@@ -193,6 +194,24 @@ class AuthTest(unittest.TestCase):
         log = core.log()
         for secret in (fake_ue.K, fake_ue.OPC, rand, rand2):
             self.assertNotIn(secret.hex(), log)
+
+    def test_stats_count_nas_resync(self):
+        """--stats-file: nas_resync counts the AUTS that verified (the
+        bench's second-run report, plan S3-5e)."""
+        path = os.path.join(short_tmpdir(), "stats.json")
+        self.addCleanup(rmtree, os.path.dirname(path))
+        core = self.core("--stats-file", path)
+        ue = core.ue()
+        ue.rrc_setup(fake_ue.Ue.reg_request())
+        rand, _ = ue.challenge()
+        ue.synch_failure(rand, (100 << 5 | 3).to_bytes(6, "big"))
+        rand2, _ = ue.challenge()
+        ue.answer(rand2)
+        self.assertEqual(fake_ue.plain_nas(ue.recv_nas())[2], 0x42)
+        core.proc.send_signal(signal.SIGTERM)
+        self.assertEqual(core.proc.wait(timeout=10), 0)
+        with open(path) as fh:
+            self.assertEqual(json.load(fh)["nas_resync"], 1)
 
     def reauth_done(self, ue, rand, ngksi):
         """Answer the re-authentication: Security Mode Command (integrity

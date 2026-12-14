@@ -47,6 +47,17 @@ Profiles:
 so host drivers (cdc_mbim, cdc_acm, snd-usb-audio, ModemManager...) poll
 it: the difference with an unattached run is the host's share.
 
+USIM state (S3-B5): the radio-on and registered profiles need each
+instance's USIM provisioned. Before the daemons start, the bench runs
+`vlte usim provision --new-usim IMSI confirm` for each instance (its IMSIs
+and K/OPc are generated for fake_core: the statement is true); a USIM
+already registered is left as it is (no override, nothing provisioned on
+later runs). On a host not set up yet it runs `vlte usim setup-host` once
+(`sudo -n` when not root). fake_core restarts its SEQ at 1, below the
+durable state of a USIM registered by an earlier run: that USIM's first
+authentication is then a synchronisation failure, resolved by AUTS; the
+report counts them (nas_resync, from fake_core's stats file).
+
 Examples (from the build tree):
   tools/bench/vlte-bench run --profile radio-on
   tools/bench/vlte-bench run --profile registered --instances 10 --json out.json
@@ -543,6 +554,51 @@ level={log}
            **dict(SIM, imsi=imsi_for(index))))
 
 
+def usim_provision(cli, conf, name, imsi):
+    """vlte usim provision --new-usim for one bench instance: (code, text),
+    code "ok" or the USIM state's refusal ("registered", ...)."""
+    proc = subprocess.run([cli, "usim", "-i", name, "--config", conf,
+                           "provision", "--new-usim", imsi, "confirm"],
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                          universal_newlines=True)
+    if proc.returncode == 0:
+        return "ok", proc.stdout.strip()
+    refusal = re.match(r"error: ([a-z_]+):", proc.stderr)
+    return (refusal.group(1) if refusal else "failed"), proc.stderr.strip()
+
+
+def usim_setup_host(cli):
+    """vlte usim setup-host, as root (sudo -n when not root)."""
+    argv = [cli, "usim", "setup-host"]
+    if os.geteuid() != 0:
+        argv = ["sudo", "-n"] + argv
+    proc = subprocess.run(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                          universal_newlines=True)
+    if proc.returncode != 0:
+        raise RuntimeError("vlte usim setup-host: %s" % proc.stderr.strip())
+
+
+def prepare_usims(cli, confs):
+    """S3-B5: every instance's USIM provisioned before the daemons start.
+    setup-host once on a host that is not set up; provision --new-usim for
+    each USIM without an entry; a registered one is left as it is."""
+    out = {"setup_host": False, "provisioned": 0, "registered": 0}
+    for i, conf in enumerate(confs):
+        imsi = imsi_for(i)
+        code, text = usim_provision(cli, conf, "b%d" % i, imsi)
+        if code == "migration_pending" and not out["setup_host"]:
+            usim_setup_host(cli)
+            out["setup_host"] = True
+            code, text = usim_provision(cli, conf, "b%d" % i, imsi)
+        if code == "ok":
+            out["provisioned"] += 1
+        elif code == "registered":
+            out["registered"] += 1
+        else:
+            raise RuntimeError("vlte usim provision b%d: %s" % (i, text))
+    return out
+
+
 def wait_until(pred, timeout, what):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
@@ -574,6 +630,7 @@ class Fleet:
         # them before the run directory goes.
         self.stats_path = None
         self.ims_stats = None
+        self.usim = None
         self.warn_lines = []
         self.failed = False
         os.environ["VLTE_RUNTIME_DIR"] = os.path.join(self.tmp, "run")
@@ -582,14 +639,13 @@ class Fleet:
         a = self.args
         n = a.instances
         gnb_port = free_ports(1, socket.SOCK_DGRAM)[0]
-        if a.ims_expires:
-            self.stats_path = os.path.join(self.tmp, "fake-core-stats.json")
         if a.profile == "registered":
+            self.stats_path = os.path.join(self.tmp, "fake-core-stats.json")
             self.core = subprocess.Popen(
-                [a.fake_core, "-q", "-p", str(gnb_port)] +
+                [a.fake_core, "-q", "-p", str(gnb_port), "--stats-file",
+                 self.stats_path] +
                 (["--cmd-fifo", a.core_cmd] if a.core_cmd else []) +
-                (["--ims-expires", str(a.ims_expires), "--stats-file",
-                  self.stats_path] if a.ims_expires else []),
+                (["--ims-expires", str(a.ims_expires)] if a.ims_expires else []),
                 stdout=subprocess.DEVNULL)
         else:
             # Nobody answers, but the heartbeats are received (no ICMP
@@ -602,6 +658,8 @@ class Fleet:
             confs.append(os.path.join(self.tmp, "b%d.conf" % i))
             write_conf(confs[i], a.profile, self.usbip_ports[i], gnb_port,
                        a.log_level, a.backstop_ms, index=i)
+        if a.profile in ("radio-on", "registered"):
+            self.usim = prepare_usims(a.cli, confs)
         self.spawned = []
         for i in range(n):
             log = open(os.path.join(self.tmp, "b%d.log" % i), "w")
@@ -865,6 +923,13 @@ def print_report(meta, s):
         v = s[key]
         print("%-26s median %-10s [%s .. %s]" % (label, v["median"], v["min"],
                                                 v["max"]))
+    if meta.get("usim"):
+        prep = meta["usim"]
+        print("%-26s %s provisioned, %s already registered%s" % (
+            "usim", prep["provisioned"], prep["registered"],
+            ", setup-host run" if prep["setup_host"] else ""))
+    if meta.get("nas_resync") is not None:
+        print("%-26s %s" % ("nas_resync (AUTS)", meta["nas_resync"]))
     for key, v in s.get("wake", {}).items():
         print("%-26s median %-10s [%s .. %s]" % (key, v["median"], v["min"],
                                                 v["max"]))
@@ -982,6 +1047,8 @@ def cmd_run(a):
         rcs = fleet.stop()
     meta["exit_codes"] = rcs
     meta["backstop_hits"] = fleet.backstop_hits
+    meta["usim"] = fleet.usim
+    meta["nas_resync"] = (fleet.ims_stats or {}).get("nas_resync")
     s = summarize(windows, rtts, cli)
     ims_failed = False
     if a.ims_expires:
