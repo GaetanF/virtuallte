@@ -409,6 +409,25 @@ class UsimHost(unittest.TestCase):
                                code=1)
         self.vlte(*self.migrate_words("--resume"), ok=True)
 
+    def test_usim_migrate_first_refusal_names_a_plain_rerun(self):
+        """The first USIM to seed refuses: nothing is migrated, so the
+        refusal names a plain migrate, never --resume (which is refused
+        there, "no partial migrate"); the command it names is accepted."""
+        if os.geteuid() == 0:
+            self.skipTest("root writes into a 0500 directory")
+        self.setup_host()
+        self.migrate_file({IMSI1: "000000001000", IMSI2: "000000002000"})
+        os.chmod(self.state_dir("ue1"), 0o500)
+        self.addCleanup(os.chmod, self.state_dir("ue1"), 0o700)
+        proc = self.vlte(*self.migrate_words(), ok=False)
+        self.assertEqual(proc.returncode, 1, proc.stderr)
+        self.assertIn("nothing was migrated", proc.stderr)
+        self.assertIn("(no --resume)", proc.stderr)
+        self.assertEqual(self.entries(), [])
+        os.chmod(self.state_dir("ue1"), 0o700)
+        self.refused_unchanged(*self.migrate_words("--resume"), code=1)
+        self.vlte(*self.migrate_words(), ok=True)
+
     def test_usim_migrate_resume_without_partial_refused(self):
         self.setup_host()
         self.migrate_file({IMSI1: "000000001000", IMSI2: "000000002000"})

@@ -803,6 +803,7 @@ static int migrate(int argc, char **argv)
     }
     /* Seeding, in the file's order; the value as the core gave it
      * (next-to-use is never decremented: a one-step error is a resync). */
+    size_t seeded = 0;
     for (size_t j = 0; j < nl; j++) {
         struct inst *in = configured_imsi(lines[j].imsi);
         uint8_t sqn[6];
@@ -811,11 +812,21 @@ static int migrate(int argc, char **argv)
             continue;
         unhex(lines[j].sqn_hex, sqn, sizeof(sqn));
         if (provision(in, USIM_PROV_MIGRATE, sqn, sources[j], "") != 0) {
-            fprintf(stderr, "error: migrate stopped at imsi %s: migration not done: once "
-                    "the cause is fixed, vlte usim migrate --resume with the same SQN file "
-                    "and options\n", lines[j].imsi);
+            /* Name the command that is accepted from here: --resume once a
+             * listed USIM is migrated, a plain migrate while none is (the
+             * --resume refusal "no partial migrate", review I-3's rule). */
+            if (seeded || skipped_any)
+                fprintf(stderr, "error: migrate stopped at imsi %s: migration not done: "
+                        "once the cause is fixed, vlte usim migrate --resume with the same "
+                        "SQN file and options\n", lines[j].imsi);
+            else
+                fprintf(stderr, "error: migrate stopped at imsi %s, the first to seed: "
+                        "nothing was migrated: once the cause is fixed, vlte usim migrate "
+                        "again (no --resume), with the same SQN file and options\n",
+                        lines[j].imsi);
             return 1;
         }
+        seeded++;
         printf("imsi %s: migrated\n", lines[j].imsi);
     }
     const char *mig[SQN_LINES];
