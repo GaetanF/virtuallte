@@ -219,7 +219,8 @@ bool usim_imsi_ok(const char *imsi);
 enum usim_t_op {
     UT_LOCK_INSTANCE = 1, UT_LOCK_USIM, UT_ENTRY_TMP, UT_ENTRY_SYNC, UT_ENTRY_LINK,
     UT_ENTRY_RENAME, UT_REG_DIR_SYNC, UT_RECORD, UT_STATE_TMP, UT_STATE_SYNC,
-    UT_STATE_RENAME, UT_STATE_DIR_SYNC, UT_META_TMP, UT_META_RENAME, UT__N
+    UT_STATE_RENAME, UT_STATE_DIR_SYNC, UT_META_TMP, UT_META_RENAME, UT_ENTRY_CLOSE,
+    UT_STATE_CLOSE, UT__N
 };
 
 #ifdef USIM_STATE_TESTING
@@ -230,6 +231,9 @@ size_t usim_test_trace(const int **ops);
 void   usim_test_fail(int op, int nth, bool crash);
 /* Called at every point, before the step runs. */
 void   usim_test_set_hook(void (*hook)(int op, void *arg), void *arg);
+/* Every directory sync reports a reduced guarantee (as a file system
+ * without F_FULLFSYNC on directories would). */
+void   usim_test_force_reduced(bool on);
 int    usim_test_point(int op);
 #define USIM_T_POINT(op) usim_test_point(op)
 #else

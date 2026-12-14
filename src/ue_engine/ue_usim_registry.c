@@ -68,6 +68,13 @@ void usim_test_set_hook(void (*hook)(int op, void *arg), void *arg)
     t_hook_arg = arg;
 }
 
+static bool t_reduced;
+
+void usim_test_force_reduced(bool on)
+{
+    t_reduced = on;
+}
+
 int usim_test_point(int op)
 {
     if (!op)
@@ -186,6 +193,10 @@ int usim_sync_dir(int dfd, int op, bool *reduced)
         return -1;
     if (fsync(dfd) != 0)
         return -1;
+#ifdef USIM_STATE_TESTING
+    if (t_reduced && reduced)
+        *reduced = true;
+#endif
 #if defined(__APPLE__)
     if (fcntl(dfd, F_FULLFSYNC) != 0 && reduced)
         *reduced = true;
@@ -464,7 +475,8 @@ static enum usim_st_err meta_write(const struct usim_host *h, const struct usim_
         goto out;
     bool ok = fchmod(fd, 0644) == 0 && usim_write_all(fd, b, n) == 0 &&
               usim_sync_file(fd, 0, NULL) == 0;
-    close(fd);
+    if (close(fd) != 0)
+        ok = false;
     if (ok && USIM_T_POINT(UT_META_RENAME))
         ok = false;
     else if (ok) {
@@ -797,6 +809,7 @@ static enum usim_st_err entry_read_ex(const struct usim_host *h, const char name
     if (usim_read_at(h->reg_dfd, en, &b, &n, ENTRY_SIZE, &st2) != 0)
         return errno == EACCES ? USIM_ST_PERM : USIM_ST_REGISTRY;
     bool ok = st2.st_ino == st.st_ino && st2.st_dev == st.st_dev && entry_decode(b, n, e);
+    vlte_crypto_cleanse(b, n);
     free(b);
     return ok ? USIM_ST_OK : USIM_ST_REGISTRY;
 }
@@ -818,19 +831,20 @@ static enum usim_st_err entry_write(const struct usim_host *h, const char name[3
     entry_name(name, en);
     if (usim_tmp_name(en, tmp, sizeof(tmp)) != 0)
         return USIM_ST_IO;
-    entry_encode(e, b);
     if (USIM_T_POINT(UT_ENTRY_TMP))
         return USIM_ST_IO;
     int fd = openat(h->reg_dfd, tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
     if (fd < 0)
         return errno == EACCES ? USIM_ST_PERM : USIM_ST_IO;
+    entry_encode(e, b);
     enum usim_st_err r = USIM_ST_IO;
     bool ok = fchmod(fd, 0600) == 0 && usim_write_all(fd, b, sizeof(b)) == 0;
     if (ok && chown_to != (uid_t)-1)
         ok = fchown(fd, chown_to, (gid_t)-1) == 0;
     if (ok)
         ok = usim_sync_file(fd, UT_ENTRY_SYNC, reduced) == 0;
-    close(fd);
+    if (close(fd) != 0 || USIM_T_POINT(UT_ENTRY_CLOSE))
+        ok = false;
     if (ok) {
         if (create) {
             if (USIM_T_POINT(UT_ENTRY_LINK) ||
@@ -847,6 +861,7 @@ static enum usim_st_err entry_write(const struct usim_host *h, const char name[3
     unlinkat(h->reg_dfd, tmp, 0);
     if (ok && usim_sync_dir(h->reg_dfd, UT_REG_DIR_SYNC, reduced) == 0)
         r = USIM_ST_OK;
+    vlte_crypto_cleanse(b, sizeof(b));
     return r;
 }
 

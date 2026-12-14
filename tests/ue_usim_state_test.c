@@ -3573,6 +3573,63 @@ static void test_shared_dirs_root_owned_setgid(void)
     tree_free(&t);
 }
 
+static void test_close_failure_after_write_is_io(void)
+{
+    /* close() is checked after a write: a failure there is a failed write. */
+    struct tree t;
+    struct usim_state *st = fresh(&t);
+    if (st) {
+        CHECK_EQ(auth(st, 1, 10, 0), USIM_ST_OK);
+        char s[PATH_MAX];
+        state_path(s, t.sd, IMSI1);
+        uint8_t before[8192];
+        ssize_t nb = read_file(s, before, sizeof(before));
+        usim_test_fail(UT_STATE_CLOSE, 1, false);
+        CHECK_EQ(auth(st, 2, 20, 0), USIM_ST_IO);
+        CHECK(same_file(s, before, nb));
+        uint64_t b = lease_of(&t, IMSI1);
+        usim_test_fail(UT_ENTRY_CLOSE, 1, false);
+        CHECK_EQ(auth(st, 3, b + 1, 0), USIM_ST_IO);
+        CHECK_EQ(lease_of(&t, IMSI1), b);
+        CHECK_EQ(chk(st, 3, b + 1, 0), USIM_CHAL_FRESH);
+        CHECK_EQ(auth(st, 4, b + 2, 0), USIM_ST_OK);
+        usim_state_close(st);
+    }
+    tree_free(&t);
+}
+
+static int child_reduced_twice(void *arg)
+{
+    struct tree *t = arg;
+    usim_test_force_reduced(true);
+    if (prov_new(&t->p, IMSI1, ID1) != USIM_ST_OK || prov_new(&t->p2, IMSI2, ID2) != USIM_ST_OK)
+        return 1;
+    for (int i = 0; i < 2; i++) {
+        struct usim_state *st = NULL;
+        if (usim_state_open(&st, &t->p, IMSI1, ID1) != USIM_ST_OK)
+            return 2;
+        if (auth(st, 1 + i, USIM_LEASE_STEP * (i + 1), 0) != USIM_ST_OK)
+            return 3;
+        usim_state_close(st);
+    }
+    return 0;
+}
+
+static void test_reduced_sync_warned_once_per_process(void)
+{
+    struct tree t;
+    tree_new(&t);
+    tree_host(&t);
+    capture_start(&t);
+    CHECK_EQ(run_child(child_reduced_twice, &t), 0);
+    const char *out = capture_end();
+    unsigned n = 0;
+    for (const char *q = out; (q = strstr(q, "reduced_sync")); q++)
+        n++;
+    CHECK_EQ(n, 1);
+    tree_free(&t);
+}
+
 static int child_evict_imsi1(void *arg)
 {
     return (int)usim_registry_evict(arg, IMSI1, ID1);
@@ -3822,6 +3879,8 @@ int main(void)
     RUN(test_release_then_crash_rerunnable);
     RUN(test_registry_meta_updates_serialised);
     RUN(test_shared_dirs_root_owned_setgid);
+    RUN(test_close_failure_after_write_is_io);
+    RUN(test_reduced_sync_warned_once_per_process);
 
     if (failures) {
         fprintf(stderr, "ue_usim_state_test: %d check(s) FAILED\n", failures);

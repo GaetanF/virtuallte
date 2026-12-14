@@ -60,7 +60,6 @@ struct usim_state {
     struct sfile s;
     bool     learn_pending;
     bool     reduced_sync;
-    bool     reduced_warned;
     bool     failed_closed;
 };
 
@@ -338,7 +337,8 @@ static enum usim_st_err state_write(struct usim_host *h, const char name[33], in
         goto out;
     bool ok = fchmod(fd, 0600) == 0 && usim_write_all(fd, b, sizeof(b)) == 0 &&
               usim_sync_file(fd, UT_STATE_SYNC, reduced) == 0;
-    close(fd);
+    if (close(fd) != 0 || USIM_T_POINT(UT_STATE_CLOSE))
+        ok = false;
     if (!ok || USIM_T_POINT(UT_STATE_RENAME) || renameat(sd_fd, tmp, sd_fd, sn) != 0) {
         unlinkat(sd_fd, tmp, 0);
         goto out;
@@ -371,13 +371,20 @@ static enum usim_st_err lease_write(struct usim_host *h, const char name[33], in
     return r;
 }
 
-static void warn_reduced(struct usim_state *st)
+/* Once per process (design 9.8: logged once at start-up). */
+static void warn_reduced_once(bool reduced)
 {
-    if (st->reduced_sync && !st->reduced_warned) {
-        st->reduced_warned = true;
+    static bool warned;
+    if (reduced && !warned) {
+        warned = true;
         LOG_WRN(ENGINE, "usim_state: reduced_sync: the directory does not accept F_FULLFSYNC; "
                 "fsync only (reduced durability guarantee)");
     }
+}
+
+static void warn_reduced(struct usim_state *st)
+{
+    warn_reduced_once(st->reduced_sync);
 }
 
 /* Takes both locks, in order, and opens the host. Common to open and
@@ -590,18 +597,23 @@ enum usim_st_err usim_state_open(struct usim_state **out, const struct usim_path
             if (r == USIM_ST_OK)
                 st->entry = ne;
         }
+        vlte_crypto_cleanse(&ne, sizeof(ne));
         if (r != USIM_ST_OK) {
             usim_state_close(st);
-            return r;
+            goto wipe;
         }
     }
     warn_reduced(st);
     LOG_INF(ENGINE, "usim_state: imsi %s opened (origin %s)", imsi,
             usim_origin_name((enum usim_origin)st->s.origin));
     *out = st;
-    return USIM_ST_OK;
+    r = USIM_ST_OK;
+    goto wipe;
 fail:
     ctx_close(&c);
+wipe:
+    vlte_crypto_cleanse(&e, sizeof(e));
+    vlte_crypto_cleanse(&here, sizeof(here));
     return r;
 }
 
@@ -816,11 +828,13 @@ enum usim_st_err usim_state_provision(const struct usim_paths *p, const char *im
         LOG_WRN(ENGINE, "usim_state: imsi %s reprovisioned with new secrets", imsi);
     else
         LOG_INF(ENGINE, "usim_state: imsi %s: %s done", imsi, how_name(how->how));
-    if (red)
-        LOG_WRN(ENGINE, "usim_state: reduced_sync: fsync only on this file system");
+    warn_reduced_once(red);
 out:
     usim_meta_unlock(mfd);
     vlte_crypto_cleanse(&old, sizeof(old));
+    vlte_crypto_cleanse(&s, sizeof(s));
+    vlte_crypto_cleanse(&e, sizeof(e));
+    vlte_crypto_cleanse(&ne, sizeof(ne));
     ctx_close(&c);
     return r;
 }
