@@ -723,6 +723,15 @@ static void engine_process_nas_event(struct ue_context *ctx,
         int nas_len;
         int i;
 
+        /* No AKA without the durable USIM state (S3-5d): a challenge that
+         * arrives while it is refused is dropped before anything is
+         * computed or stored; no response, no key, no RES*. Keyed on the
+         * MM gate, not on ctx->usim: engines without a state bridge (unit
+         * tests) are not gated. */
+        if (ctx->mm.usim_refused) {
+            LOG_WRN(NAS, "Authentication Request dropped: no USIM state (AKA refused)");
+            break;
+        }
         LOG_INF(NAS, "Authentication Request received");
         if (!event->has_auth_rand || !event->has_auth_autn)
             break;

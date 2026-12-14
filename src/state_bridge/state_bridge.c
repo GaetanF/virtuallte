@@ -200,7 +200,7 @@ static void bridge_execute_commands(struct state_bridge *b)
         switch (cmd->type) {
         case BRIDGE_RADIO:
             /* The radio comes on either way; without the USIM state the
-             * engine starts no registration. */
+             * engine starts no registration and runs no AKA. */
             cmd->result = ue_engine_set_radio(&b->engine, cmd->on);
             break;
         case BRIDGE_REGISTER:

@@ -47,7 +47,8 @@ void ue_engine_progress_mark(const struct ue_engine *engine,
                              struct ue_engine_progress *out);
 
 /* The opened USIM state, or NULL when it could not be opened: then no
- * registration starts (no Registration Request, so no AKA). The state
+ * registration starts (no Registration Request) and a downlink
+ * Authentication Request is dropped (no AKA, no response). The state
  * bridge calls it before ue_engine_start() and after each reopening; an
  * engine used without a bridge (unit tests) is not gated. The engine does
  * not own st. */

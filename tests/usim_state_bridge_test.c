@@ -390,8 +390,127 @@ static void test_host_sees_registration_failure(void)
     stop_bridge();
 }
 
+/* --- a downlink Authentication Request while refused (review C1) ---------- */
+
+#include "../src/common/log.h"
+#include "../src/common/vlte_crypto.h"
+#include "../src/ue_engine/ue_nas_security.h"
+#include "../src/ue_engine/ue_rrc.h"
+
+/* DLInformationTransfer (DL-DCCH) carrying one plain NAS message. */
+static void send_dl_nas(const struct sockaddr_in *to, const uint8_t *nas, size_t len)
+{
+    uint8_t rrc[512];
+    struct ue_rrc_bitwriter bw;
+    int rc = 0;
+
+    ue_rrc_bw_init(&bw, rrc, sizeof(rrc));
+    rc |= ue_rrc_bw_put_bits(&bw, 0, 1);    /* c1 */
+    rc |= ue_rrc_bw_put_bits(&bw, 5, 4);    /* dlInformationTransfer */
+    rc |= ue_rrc_bw_put_bits(&bw, 0, 2);    /* rrc-TransactionIdentifier */
+    rc |= ue_rrc_bw_put_bits(&bw, 0, 1);    /* criticalExtensions: the IEs */
+    rc |= ue_rrc_bw_put_bits(&bw, 4, 3);    /* dedicatedNAS-Message present */
+    rc |= ue_rrc_bw_put_bits(&bw, len, 8);
+    rc |= ue_rrc_bw_put_bytes(&bw, nas, len);
+    assert(rc == 0);
+    assert(loopback_gnb_send_rrc(&gnb, to, 0x1122334455667788ULL, UE_RRC_CHANNEL_DL_DCCH, rrc,
+                                 ue_rrc_bw_byte_len(&bw)) == 0);
+}
+
+static int unhex(const char *h, uint8_t *o, int n)
+{
+    for (int i = 0; i < n; i++) {
+        unsigned v;
+
+        if (sscanf(h + 2 * i, "%2x", &v) != 1)
+            return -1;
+        o[i] = (uint8_t)v;
+    }
+    return 0;
+}
+
+/* While the USIM state is refused the UE runs no AKA: a plain 5GMM
+ * Authentication Request with a valid AUTN (Milenage on the configured
+ * K/OPc), sent by the configured gNB on a cell the UE has, is dropped: no
+ * RLS PDU (no Authentication Response, no RES*), no challenge computed
+ * (the crypto channel, on for this test, stays silent), one WARN. */
+static void test_bridge_refused_ignores_authentication_request(void)
+{
+    uint8_t k[16], opc[16], rnd[16], sqn[6] = { 0, 0, 0, 0, 0x10, 0x20 };
+    uint8_t amf[2] = { 0x80, 0 }, nas[64], buf[4096];
+    struct ue_milenage_result m;
+    struct sockaddr_in from;
+    struct ue_rls_message msg;
+    int pdus = 0, hb = 0;
+    bool sent = false;
+    size_t n = 0;
+
+    prepare(SC_NEVER_PROVISIONED);
+    (void)start_bridge();
+    assert(unhex(cfg.sim.key, k, 16) == 0 && unhex(cfg.sim.opc, opc, 16) == 0);
+    for (int i = 0; i < 16; i++)
+        rnd[i] = (uint8_t)(0x30 + i);
+    assert(ue_milenage_compute(opc, k, rnd, sqn, amf, &m) == 0);
+    nas[n++] = 0x7e;                        /* 5GMM, plain */
+    nas[n++] = 0x00;
+    nas[n++] = 0x56;                        /* Authentication Request */
+    nas[n++] = 0x00;                        /* ngKSI 0 */
+    nas[n++] = 0x02;                        /* ABBA 0x0000 */
+    nas[n++] = 0x00;
+    nas[n++] = 0x00;
+    nas[n++] = 0x21;                        /* RAND */
+    memcpy(nas + n, rnd, 16);
+    n += 16;
+    nas[n++] = 0x20;                        /* AUTN */
+    nas[n++] = 16;
+    for (int i = 0; i < 6; i++)
+        nas[n++] = sqn[i] ^ m.ak[i];
+    nas[n++] = amf[0];
+    nas[n++] = amf[1];
+    memcpy(nas + n, m.mac_a, 8);
+    n += 8;
+    vlte_crypto_cleanse(k, sizeof(k));
+    vlte_crypto_cleanse(opc, sizeof(opc));
+
+    log_set_level(LOG_LVL_DEBUG);
+    log_crypto_set_enabled(true);
+    capture_start(tt.root);
+    CHECK(state_bridge_set_radio(true) == 0);
+    uint64_t end = mono_now_ms() + 3000;
+    while (mono_now_ms() < end) {
+        int type = loopback_gnb_recv(&gnb, 100, &msg, &from, buf, sizeof(buf));
+
+        if (type == UE_RLS_HEARTBEAT) {
+            loopback_gnb_send_hb_ack(&gnb, &from, 0x1122334455667788ULL, -60);
+            if (++hb == 2 && !sent) {
+                send_dl_nas(&from, nas, n);
+                sent = true;
+            }
+        } else if (type == UE_RLS_PDU_TRANSMISSION) {
+            pdus++;
+        }
+    }
+    const char *log = capture_end();
+    log_crypto_set_enabled(false);
+    log_set_level(LOG_LVL_INFO);
+    fprintf(stderr, "  wire: Authentication Request sent=%d, %d heartbeats answered, "
+            "%d RLS PDUs from the UE\n", sent, hb, pdus);
+    CHECK(sent);
+    CHECK(pdus == 0);
+    /* Delivered and dropped: the WARN proves the message reached the UE. */
+    CHECK(strstr(log, "[WRN]") && strstr(log, "Authentication Request dropped"));
+    CHECK(strstr(log, "Authentication Response") == NULL);
+    CHECK(strstr(log, "Authentication Failure") == NULL);
+    CHECK(strstr(log, "5G-AKA") == NULL);           /* the challenge line (crypto) */
+    CHECK(strstr(log, "RES*") == NULL);
+    CHECK(strstr(log, "RAND") == NULL);             /* no secret in the WARN either */
+    CHECK_STR(state_bridge_usim_state(), "never_provisioned");
+    stop_bridge();
+}
+
 int main(void)
 {
+    RUN(test_bridge_refused_ignores_authentication_request);
     RUN(test_bridge_no_registration_never_provisioned);
     RUN(test_bridge_no_registration_lost);
     RUN(test_bridge_no_registration_registry_missing);
