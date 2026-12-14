@@ -1233,10 +1233,15 @@ static inline bool rig_establish_security(struct engine_rig *r,
     /* A UE that kept a current context (a radio off/on keeps it, task
      * NR1b-R) protects its answer with it (TS 24.501 §4.4.2.6: the
      * authentication messages are "integrity protected and ciphered using
-     * the current 5G NAS security context, if any"). The rig, re-registering
-     * it here, does not hold that context: it reads the inner message of an
-     * integrity-protected answer (SHT 1, not ciphered) and leaves its MAC
-     * unchecked; a UE with no context must answer plain. */
+     * the current 5G NAS security context, if any"). The rig reads the inner
+     * message of an integrity-protected answer (SHT 1, not ciphered) and
+     * leaves its MAC unchecked. The operative reason is NR-F6 (ledger
+     * nr-trace.md, 2026-12-14): the UE derives the new keys into its current
+     * context before the SMC, so the MAC is made with the new keys and would
+     * fail under the kept context. Skipping it models an AMF that processes
+     * an Authentication Response whose MAC fails (24501.txt:1124-1133, before
+     * secure exchange is established). Fixed by NR1b-2; the check returns
+     * there. A UE with no context must answer plain. */
     had_ctx = r->e.ctx.nas_sec.active;
     run = r->auth_runs++;
     ngksi = (uint8_t)(run % 7);

@@ -8607,7 +8607,7 @@ static void test_radio_cycle_keeps_security_context(void)
  * delete the TAI list"). The last visited registered TAI (3885) is not
  * modelled: the UE has no TAI of its own (NR1 ruling: none is invented).
  */
-static void test_radio_cycle_keeps_guti_and_tai(void)
+static void test_radio_cycle_keeps_guti_drops_tai_list(void)
 {
     static struct engine_rig r;
     struct rig_sec s;
@@ -8732,7 +8732,7 @@ static void test_radio_cycle_invalidates_where_required(void)
  * persisted): a new engine, through its own init path, has no 5G-GUTI, no
  * context and no ngKSI, and registers in clear with the SUCI.
  */
-static void test_process_restart_forgets_all(void)
+static void test_new_engine_starts_empty(void)
 {
     static struct engine_rig r;
     struct rig_sec s;
@@ -8766,9 +8766,9 @@ static void run_radio_cycle_tests(void)
 
 #define RC_RUN(f) do { if (!one || !strcmp(one, #f)) f(); } while (0)
     RC_RUN(test_radio_cycle_keeps_security_context);
-    RC_RUN(test_radio_cycle_keeps_guti_and_tai);
+    RC_RUN(test_radio_cycle_keeps_guti_drops_tai_list);
     RC_RUN(test_radio_cycle_invalidates_where_required);
-    RC_RUN(test_process_restart_forgets_all);
+    RC_RUN(test_new_engine_starts_empty);
 #undef RC_RUN
 }
 
