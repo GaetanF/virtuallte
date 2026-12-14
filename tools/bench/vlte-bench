@@ -49,11 +49,13 @@ it: the difference with an unattached run is the host's share.
 
 USIM state (S3-B5): the radio-on and registered profiles need each
 instance's USIM provisioned. Before the daemons start, the bench runs
-`vlte usim provision --new-usim IMSI confirm` for each instance (its IMSIs
-and K/OPc are generated for fake_core: the statement is true); a USIM
-already registered is left as it is (no override, nothing provisioned on
-later runs). On a host not set up yet it runs `vlte usim setup-host` once
-(`sudo -n` when not root). fake_core restarts its SEQ at 1, below the
+`vlte usim provision --new-usim IMSI --state-dir DIR confirm` for each
+instance (its IMSIs and K/OPc are generated for fake_core: the statement is
+true), into the state directory the instance will use, created first; a
+USIM already registered is left as it is (no override, nothing provisioned
+on later runs). On a host not set up yet it runs `vlte usim setup-host`
+once. Both are root's: `sudo -n` when not root on Linux; on macOS the bench
+never runs sudo and refuses when not root. fake_core restarts its SEQ at 1, below the
 durable state of a USIM registered by an earlier run: that USIM's first
 authentication is then a synchronisation failure, resolved by AUTS; the
 report counts them (nas_resync, from fake_core's stats file).
@@ -554,12 +556,46 @@ level={log}
            **dict(SIM, imsi=imsi_for(index))))
 
 
+def as_root(argv):
+    """argv as root: itself when root, else `sudo -n argv` on Linux. On
+    macOS the bench never calls sudo (review M-6): it refuses, before any
+    call, naming what to run as root."""
+    if os.geteuid() == 0:
+        return list(argv)
+    if os.uname().sysname == "Darwin":
+        raise RuntimeError("%s needs root, and the bench never runs sudo on macOS: run "
+                           "it as root yourself, then the bench again" % " ".join(argv))
+    return ["sudo", "-n"] + list(argv)
+
+
+def bench_state_dir(name):
+    """The state directory instance `name` uses (instance_state_dir: no
+    StateDirectory=, no state_dir in its configuration):
+    $XDG_STATE_HOME/virtuallte/NAME when not root, else
+    /var/lib/virtuallte/NAME."""
+    xdg = os.environ.get("XDG_STATE_HOME", "")
+    if os.geteuid() != 0 and xdg.startswith("/"):
+        return os.path.join(xdg, "virtuallte", name)
+    return os.path.join("/var/lib/virtuallte", name)
+
+
 def usim_provision(cli, conf, name, imsi):
-    """vlte usim provision --new-usim for one bench instance: (code, text),
-    code "ok" or the USIM state's refusal ("registered", ...)."""
-    proc = subprocess.run([cli, "usim", "-i", name, "--config", conf,
-                           "provision", "--new-usim", imsi, "confirm"],
-                          stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    """vlte usim provision --new-usim for one bench instance, as root (it is
+    root's, review I-2), into the state directory the instance will use,
+    created first as the instance's daemon would (root never creates it):
+    (code, text), code "ok" or the USIM state's refusal ("registered", ...)."""
+    sd = bench_state_dir(name)
+    argv = as_root([cli, "usim", "-i", name, "--config", conf, "provision", "--new-usim",
+                    imsi, "--state-dir", sd, "confirm"])
+    try:
+        os.makedirs(os.path.dirname(sd), mode=0o700, exist_ok=True)
+        os.mkdir(sd, 0o700)
+    except FileExistsError:
+        pass
+    except OSError as err:
+        raise RuntimeError("the state directory of %s: %s (the daemon could not create "
+                           "it either)" % (name, err))
+    proc = subprocess.run(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                           universal_newlines=True)
     if proc.returncode == 0:
         return "ok", proc.stdout.strip()
@@ -568,12 +604,9 @@ def usim_provision(cli, conf, name, imsi):
 
 
 def usim_setup_host(cli):
-    """vlte usim setup-host, as root (sudo -n when not root)."""
-    argv = [cli, "usim", "setup-host"]
-    if os.geteuid() != 0:
-        argv = ["sudo", "-n"] + argv
-    proc = subprocess.run(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                          universal_newlines=True)
+    """vlte usim setup-host, as root."""
+    proc = subprocess.run(as_root([cli, "usim", "setup-host"]), stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE, universal_newlines=True)
     if proc.returncode != 0:
         raise RuntimeError("vlte usim setup-host: %s" % proc.stderr.strip())
 
@@ -581,7 +614,9 @@ def usim_setup_host(cli):
 def prepare_usims(cli, confs):
     """S3-B5: every instance's USIM provisioned before the daemons start.
     setup-host once on a host that is not set up; provision --new-usim for
-    each USIM without an entry; a registered one is left as it is."""
+    each USIM without an entry; a registered one is left as it is. Both
+    are root's: the bench runs them with sudo -n when not root (Linux), and
+    refuses on macOS when not root (review M-6)."""
     out = {"setup_host": False, "provisioned": 0, "registered": 0}
     for i, conf in enumerate(confs):
         imsi = imsi_for(i)

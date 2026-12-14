@@ -6,11 +6,14 @@ import importlib.util
 import json
 import os
 import re
+import shutil
+import stat
 import subprocess
 import sys
 import tempfile
 import types
 import unittest
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 BENCH = os.path.join(HERE, "..", "..", "tools", "bench", "vlte-bench")
@@ -360,11 +363,16 @@ class ProductionPathsTest(unittest.TestCase):
                     self.assertNotIn(word, text, prof)
         with open(BENCH) as f:
             src = f.read()
-        for word in ("STATE_DIRECTORY", "XDG_STATE_HOME", "state_dir",
+        for word in ("STATE_DIRECTORY", "state_dir =", "state_dir=",
                      "usim-registry", "usim_registry", "usim-locks",
                      "/run/virtuallte-usim",
                      "USIM_STATE_TESTING", "registry_dir", "lock_dir"):
             self.assertNotIn(word, src)
+        # XDG_STATE_HOME is read (the instance's own state directory, where
+        # root provisions it: review I-2), never set.
+        self.assertIsNone(re.search(r"environ\[\s*.XDG_STATE_HOME.\s*\]\s*=|"
+                                    r"putenv|XDG_STATE_HOME.\s*:", src))
+        self.assertIn('os.environ.get("XDG_STATE_HOME", "")', src)
 
 
 class StatsAfterStopTest(unittest.TestCase):
@@ -399,23 +407,47 @@ class UsimPrepareTest(unittest.TestCase):
     """S3-B5: setup-host once, provision --new-usim for the unregistered
     USIMs only, nas_resync in the report."""
 
-    def run_prepare(self, replies, euid=1000):
-        """replies: per vlte usim call, (rc, stderr)."""
-        calls = []
+    def run_prepare(self, replies, euid=1000, sysname="Linux"):
+        """replies: per vlte usim call, (rc, stderr). The state directories
+        go under a scratch XDG_STATE_HOME (as root: /var/lib/virtuallte,
+        whose creation is stubbed)."""
+        calls, made = [], []
+        self.made = made
         replies = list(replies)
+        xdg = tempfile.mkdtemp(prefix="vlte-bench-xdg-")
+        self.addCleanup(shutil.rmtree, xdg, True)
 
         def fake_run(argv, **kw):
             calls.append(list(argv))
             rc, err = replies.pop(0)
             return types.SimpleNamespace(returncode=rc, stdout="", stderr=err)
 
-        orig_run, orig_euid = bench.subprocess.run, bench.os.geteuid
+        def fake_uname():
+            return types.SimpleNamespace(sysname=sysname)
+
+        saved = (bench.subprocess.run, bench.os.geteuid, bench.os.uname, bench.os.mkdir,
+                 bench.os.makedirs)
+        real_mkdir, real_makedirs = bench.os.mkdir, bench.os.makedirs
+
+        def mkdir(path, mode=0o777):
+            made.append(path)
+            if path.startswith(xdg):
+                real_mkdir(path, mode)
+
+        def makedirs(path, mode=0o777, exist_ok=False):
+            if path.startswith(xdg):
+                real_makedirs(path, mode, exist_ok)
+
         bench.subprocess.run, bench.os.geteuid = fake_run, lambda: euid
+        bench.os.uname, bench.os.mkdir, bench.os.makedirs = fake_uname, mkdir, makedirs
         try:
-            out = bench.prepare_usims("vlte", ["b0.conf", "b1.conf"])
+            with mock.patch.dict(os.environ, {"XDG_STATE_HOME": xdg}):
+                out = bench.prepare_usims("vlte", ["b0.conf", "b1.conf"])
         finally:
-            bench.subprocess.run, bench.os.geteuid = orig_run, orig_euid
+            (bench.subprocess.run, bench.os.geteuid, bench.os.uname, bench.os.mkdir,
+             bench.os.makedirs) = saved
         self.assertEqual(replies, [])
+        self.xdg, self.made = xdg, made
         return out, calls
 
     def test_bench_setup_host_once(self):
@@ -434,13 +466,36 @@ class UsimPrepareTest(unittest.TestCase):
         self.assertFalse([c for c in calls if "setup-host" in c])
 
     def test_bench_provisions_unregistered_only(self):
+        """provision --new-usim is root's (review I-2): sudo -n when not
+        root, into the instance's state directory, created first (0700, the
+        user's) since root never creates it."""
         reg = (1, "error: registered: imsi 208010123456789 is already registered; "
                   "provision --new-usim refused (no override)\n")
         out, calls = self.run_prepare([reg, (0, "")])
         self.assertEqual(out, {"setup_host": False, "provisioned": 1, "registered": 1})
-        self.assertEqual(calls[1], ["vlte", "usim", "-i", "b1", "--config", "b1.conf",
-                                    "provision", "--new-usim", bench.imsi_for(1),
-                                    "confirm"])
+        sd = os.path.join(self.xdg, "virtuallte", "b1")
+        self.assertEqual(calls[1], ["sudo", "-n", "vlte", "usim", "-i", "b1", "--config",
+                                    "b1.conf", "provision", "--new-usim",
+                                    bench.imsi_for(1), "--state-dir", sd, "confirm"])
+        st = os.stat(sd)
+        self.assertEqual(stat.S_IMODE(st.st_mode), 0o700)
+        self.assertEqual(st.st_uid, os.geteuid())
+        # As root: no sudo, the root daemon's directory.
+        out, calls = self.run_prepare([reg, (0, "")], euid=0)
+        self.assertEqual(calls[1][:3], ["vlte", "usim", "-i"])
+        self.assertIn("/var/lib/virtuallte/b1", calls[1])
+        self.assertIn("/var/lib/virtuallte/b1", self.made)
+
+    def test_bench_never_runs_sudo_on_macos(self):
+        """Review M-6: on Darwin, not root, the bench refuses before any
+        call; root still runs (no sudo)."""
+        with self.assertRaises(RuntimeError) as cm:
+            self.run_prepare([], sysname="Darwin")
+        self.assertIn("never runs sudo on macOS", str(cm.exception))
+        self.assertEqual(self.made, [])
+        out, calls = self.run_prepare([(0, ""), (0, "")], euid=0, sysname="Darwin")
+        self.assertEqual(out["provisioned"], 2)
+        self.assertFalse([c for c in calls if c[0] == "sudo"])
         # One USIM per call, its own IMSI; never a lab zero or a migration.
         for c in calls:
             self.assertNotIn("--lab-zero-sqn", c)
