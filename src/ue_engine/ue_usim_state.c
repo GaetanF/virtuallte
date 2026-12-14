@@ -647,6 +647,7 @@ enum usim_st_err usim_state_provision(const struct usim_paths *p, const char *im
     struct usim_entry e, ne;
     struct sfile s, old;
     bool have, have_old = false, red = false, failed = false, release = false;
+    int mfd = -1;
     enum usim_st_err r = ctx_open(&c, p, imsi);
     if (r != USIM_ST_OK)
         goto out;
@@ -770,6 +771,21 @@ enum usim_st_err usim_state_provision(const struct usim_paths *p, const char *im
         break;
     }
 
+    /* A blocked hash is released first, under the registry lock: the first
+     * durable write, and the only one that needs registry.meta's owner
+     * (root). Refused (PERM, LOCKED, IO), nothing is written. Released and
+     * then interrupted, the hash has no entry: no AKA, and lab-zero can be
+     * run again. */
+    if (release) {
+        r = usim_meta_lock(&c.host, &mfd);
+        if (r == USIM_ST_OK)
+            r = usim_meta_set_fate(&c.host, c.name, USIM_META_MIGRATED);
+        if (r == USIM_ST_PERM)
+            LOG_ERR(ENGINE, "usim_state: perm: releasing blocked imsi %s writes registry.meta: "
+                    "run %s as root; nothing changed", imsi, how_name(how->how));
+        if (r != USIM_ST_OK)
+            goto out;
+    }
     /* The entry (lease) first, then the state: a crash in between leaves a
      * lost state, which recover handles with the lease known. */
     ne.origin = (uint8_t)origin;
@@ -793,11 +809,6 @@ enum usim_st_err usim_state_provision(const struct usim_paths *p, const char *im
     r = state_write(&c.host, c.name, c.sd_fd, c.lock_fd, &s, &red, &failed);
     if (r != USIM_ST_OK)
         goto out;
-    if (release) {
-        r = usim_meta_set_fate(&c.host, c.name, USIM_META_MIGRATED);
-        if (r != USIM_ST_OK)
-            goto out;
-    }
     if (how->how == USIM_PROV_LAB_ZERO)
         LOG_WRN(ENGINE, "usim_state: imsi %s provisioned lab-zero (lab only): replays of its "
                 "old NAS challenges become possible", imsi);
@@ -808,6 +819,7 @@ enum usim_st_err usim_state_provision(const struct usim_paths *p, const char *im
     if (red)
         LOG_WRN(ENGINE, "usim_state: reduced_sync: fsync only on this file system");
 out:
+    usim_meta_unlock(mfd);
     vlte_crypto_cleanse(&old, sizeof(old));
     ctx_close(&c);
     return r;

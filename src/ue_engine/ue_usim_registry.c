@@ -14,6 +14,7 @@
 #include <string.h>
 #include <sys/file.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 #define META_NAME    "registry.meta"
@@ -454,13 +455,17 @@ static enum usim_st_err meta_write(const struct usim_host *h, const struct usim_
     if (vlte_crypto_sha256(b, n - 32, b + n - 32) != 0 ||
         usim_tmp_name(META_NAME, tmp, sizeof(tmp)) != 0)
         goto out;
+    if (USIM_T_POINT(UT_META_TMP))
+        goto out;
     int fd = openat(h->reg_dfd, tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644);
     if (fd < 0)
         goto out;
     bool ok = fchmod(fd, 0644) == 0 && usim_write_all(fd, b, n) == 0 &&
               usim_sync_file(fd, 0, NULL) == 0;
     close(fd);
-    if (ok) {
+    if (ok && USIM_T_POINT(UT_META_RENAME))
+        ok = false;
+    else if (ok) {
         if (create) {
             if (linkat(h->reg_dfd, tmp, h->reg_dfd, META_NAME, 0) != 0) {
                 r = errno == EEXIST ? USIM_ST_REGISTERED : USIM_ST_IO;
@@ -476,6 +481,36 @@ static enum usim_st_err meta_write(const struct usim_host *h, const struct usim_
 out:
     free(b);
     return r;
+}
+
+enum usim_st_err usim_meta_lock(const struct usim_host *h, int *fd)
+{
+    /* flock on the registry directory itself, through a descriptor of its
+     * own (flock belongs to the open file description): no lock file that
+     * a member could squat. A member can still hold it (local denial of
+     * service, design 9.8): the wait is bounded, then LOCKED. */
+    *fd = openat(h->reg_dfd, ".", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    if (*fd < 0)
+        return USIM_ST_IO;
+    for (int i = 0; i < 100; i++) {
+        if (flock(*fd, LOCK_EX | LOCK_NB) == 0)
+            return USIM_ST_OK;
+        if (errno != EWOULDBLOCK && errno != EINTR)
+            break;
+        struct timespec ts = { 0, 10 * 1000 * 1000 };
+        nanosleep(&ts, NULL);
+    }
+    close(*fd);
+    *fd = -1;
+    LOG_ERR(ENGINE, "usim_state: locked: registry.meta is being updated by another command; "
+            "nothing changed: retry");
+    return USIM_ST_LOCKED;
+}
+
+void usim_meta_unlock(int fd)
+{
+    if (fd >= 0)
+        close(fd);
 }
 
 enum usim_st_err usim_meta_set_fate(const struct usim_host *h, const char name[33], int fate)
@@ -894,10 +929,17 @@ enum usim_st_err usim_registry_setup_host(const struct usim_paths *p)
     r = usim_host_open(p, &h);
     if (r != USIM_ST_OK)
         return r == USIM_ST_MIGRATION_PENDING ? USIM_ST_IO : r;
+    int mfd;
+    r = usim_meta_lock(&h, &mfd);
+    if (r != USIM_ST_OK) {
+        usim_host_close(&h);
+        return r;
+    }
     struct usim_meta m;
     r = usim_meta_read(&h, &m);
     if (r == USIM_ST_OK || r == USIM_ST_REGISTRY) {
         usim_meta_free(&m);
+        usim_meta_unlock(mfd);
         usim_host_close(&h);
         LOG_ERR(ENGINE, "usim_state: setup-host refused: registry.meta exists");
         return USIM_ST_REGISTERED;
@@ -905,12 +947,14 @@ enum usim_st_err usim_registry_setup_host(const struct usim_paths *p)
     unsigned cnt[RK_UNKNOWN + 1];
     reg_scan(&h, cnt, true);
     if (cnt[RK_ENTRY]) {
+        usim_meta_unlock(mfd);
         usim_host_close(&h);
         LOG_ERR(ENGINE, "usim_state: registry: entries exist without registry.meta: "
                 "run vlte usim recover (root)");
         return USIM_ST_REGISTRY;
     }
     if (cnt[RK_UNKNOWN]) {
+        usim_meta_unlock(mfd);
         usim_host_close(&h);
         LOG_ERR(ENGINE, "usim_state: setup-host refused: the registry directory holds a name "
                 "it does not know; check it and remove it by hand (root)");
@@ -921,6 +965,7 @@ enum usim_st_err usim_registry_setup_host(const struct usim_paths *p)
                 cnt[RK_ENTRY_TMP] + cnt[RK_META_TMP]);
     memset(&m, 0, sizeof(m));
     r = meta_write(&h, &m, true);
+    usim_meta_unlock(mfd);
     usim_host_close(&h);
     return r;
 }
@@ -933,7 +978,12 @@ enum usim_st_err usim_registry_migrate_commit(const struct usim_paths *p,
     enum usim_st_err r = usim_host_open(p, &h);
     if (r != USIM_ST_OK)
         return r;
+    int mfd = -1;
     struct usim_meta m;
+    memset(&m, 0, sizeof(m));
+    r = usim_meta_lock(&h, &mfd);
+    if (r != USIM_ST_OK)
+        goto out;
     r = usim_meta_read(&h, &m);
     if (r != USIM_ST_OK)
         goto out;
@@ -968,8 +1018,9 @@ enum usim_st_err usim_registry_migrate_commit(const struct usim_paths *p,
     m.migration_done = true;
     r = meta_write(&h, &m, false);
 free:
-    usim_meta_free(&m);
 out:
+    usim_meta_free(&m);
+    usim_meta_unlock(mfd);
     usim_host_close(&h);
     return r;
 }

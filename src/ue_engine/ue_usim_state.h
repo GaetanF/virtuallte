@@ -68,7 +68,9 @@ struct usim_prov { enum usim_prov_how how; const uint8_t *sqn_ms; /* migrate see
  * NEW_DECLARED is refused for a registered USIM (no override) and for a hash
  * registry.meta lists; MIGRATE needs sqn_ms and source and is refused once
  * migration is done; REPROVISION_NEW_SECRETS needs an entry with another
- * identity. LAB_ZERO and REPROVISION release a blocked hash. */
+ * identity. LAB_ZERO and REPROVISION release a blocked hash: in
+ * registry.meta first, under the registry lock and as its owner (root),
+ * before any other write; refused (PERM, LOCKED), nothing is written. */
 enum usim_st_err usim_state_provision(const struct usim_paths *p, const char *imsi,
                                       const uint8_t id[16], const struct usim_prov *how);
 

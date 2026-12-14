@@ -165,6 +165,11 @@ void usim_host_close(struct usim_host *h);
 enum usim_st_err usim_meta_read(const struct usim_host *h, struct usim_meta *m);
 void usim_meta_free(struct usim_meta *m);
 int  usim_meta_fate(const struct usim_meta *m, const char name[33]);
+/* The registry lock: every registry.meta read-modify-write holds it, so no
+ * update is lost. Taken after lock-<h>; LOCKED after a bounded wait. */
+enum usim_st_err usim_meta_lock(const struct usim_host *h, int *fd);
+void usim_meta_unlock(int fd);
+/* The caller holds the registry lock. */
 enum usim_st_err usim_meta_set_fate(const struct usim_host *h, const char name[33], int fate);
 /* True when an entry-<h> name exists (whatever its type); temporaries
  * (entry-<h>.tmp.*, registry.meta.tmp.*) are not entries. */
@@ -214,7 +219,7 @@ bool usim_imsi_ok(const char *imsi);
 enum usim_t_op {
     UT_LOCK_INSTANCE = 1, UT_LOCK_USIM, UT_ENTRY_TMP, UT_ENTRY_SYNC, UT_ENTRY_LINK,
     UT_ENTRY_RENAME, UT_REG_DIR_SYNC, UT_RECORD, UT_STATE_TMP, UT_STATE_SYNC,
-    UT_STATE_RENAME, UT_STATE_DIR_SYNC, UT__N
+    UT_STATE_RENAME, UT_STATE_DIR_SYNC, UT_META_TMP, UT_META_RENAME, UT__N
 };
 
 #ifdef USIM_STATE_TESTING

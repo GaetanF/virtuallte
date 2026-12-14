@@ -3354,6 +3354,175 @@ static void test_registry_tmp_is_not_an_entry(void)
     tree_free(&t);
 }
 
+static int fate_of(const struct tree *t, const char *imsi)
+{
+    struct usim_host h;
+    struct usim_meta m;
+    char name[33];
+    usim_state_name(imsi, name);
+    if (usim_host_open(&t->p, &h) != USIM_ST_OK)
+        return -1;
+    int f = -1;
+    if (usim_meta_read(&h, &m) == USIM_ST_OK)
+        f = usim_meta_fate(&m, name);
+    usim_meta_free(&m);
+    usim_host_close(&h);
+    return f;
+}
+
+/* A tree where IMSI2 and IMSI3 were excluded at migration (blocked). */
+static void tree_blocked(struct tree *t)
+{
+    tree_new(t);
+    tree_host(t);
+    uint8_t sqn[6];
+    sqn_of(500, 0, sqn);
+    CHECK_EQ(prov(&t->p, IMSI1, ID1, USIM_PROV_MIGRATE, sqn, "hss"), USIM_ST_OK);
+    const char *mig[] = { IMSI1 };
+    const char *exc[] = { IMSI2, IMSI3 };
+    CHECK_EQ(usim_registry_migrate_commit(&t->p, mig, 1, exc, 2), USIM_ST_OK);
+}
+
+static void test_release_blocked_before_any_write(void)
+{
+    /* lab-zero or reprovision of a blocked hash: registry.meta is written
+     * first (the release), then the entry and the state. A failed release
+     * leaves the durable tree unchanged. */
+    struct tree t;
+    tree_blocked(&t);
+    struct usim_state *st = NULL;
+    CHECK_EQ(usim_state_open(&st, &t.p2, IMSI2, ID2), USIM_ST_BLOCKED);   /* the locks exist */
+    char *before = snap_tree(&t);
+    usim_test_reset();
+    usim_test_fail(UT_META_TMP, 1, false);
+    CHECK_EQ(prov(&t.p2, IMSI2, ID2, USIM_PROV_LAB_ZERO, NULL, NULL), USIM_ST_IO);
+    CHECK_EQ(trace_index(UT_ENTRY_TMP), (size_t)-1);
+    CHECK_TREE_SAME(&t, before);
+    before = snap_tree(&t);
+    usim_test_reset();
+    usim_test_fail(UT_META_RENAME, 1, false);
+    CHECK_EQ(prov(&t.p2, IMSI2, ID2, USIM_PROV_REPROVISION_NEW_SECRETS, NULL, NULL), USIM_ST_IO);
+    CHECK_TREE_SAME(&t, before);
+    CHECK_EQ(fate_of(&t, IMSI2), USIM_META_BLOCKED);
+    usim_test_reset();
+    CHECK_EQ(prov(&t.p2, IMSI2, ID2, USIM_PROV_LAB_ZERO, NULL, NULL), USIM_ST_OK);
+    CHECK(trace_index(UT_META_RENAME) < trace_index(UT_ENTRY_TMP));
+    CHECK_EQ(fate_of(&t, IMSI2), USIM_META_MIGRATED);
+    st = open_ok(&t.p2, IMSI2, ID2);
+    if (st)
+        usim_state_close(st);
+    tree_free(&t);
+}
+
+static int child_lab_zero_crash(void *arg)
+{
+    usim_test_reset();
+    usim_test_fail(UT_ENTRY_TMP, 1, true);
+    prov(arg, IMSI2, ID2, USIM_PROV_LAB_ZERO, NULL, NULL);
+    return 2;
+}
+
+static void test_release_then_crash_rerunnable(void)
+{
+    /* A crash after the release, before the entry: no entry, so no AKA;
+     * lab-zero runs again. */
+    struct tree t;
+    tree_blocked(&t);
+    CHECK_EQ(run_child(child_lab_zero_crash, &t.p2), 77);
+    CHECK_EQ(fate_of(&t, IMSI2), USIM_META_MIGRATED);
+    struct usim_state *st = NULL;
+    CHECK_EQ(usim_state_open(&st, &t.p2, IMSI2, ID2), USIM_ST_NEVER_PROVISIONED);
+    CHECK_EQ(prov_new(&t.p2, IMSI2, ID2), USIM_ST_REGISTERED);   /* still known */
+    CHECK_EQ(prov(&t.p2, IMSI2, ID2, USIM_PROV_LAB_ZERO, NULL, NULL), USIM_ST_OK);
+    st = open_ok(&t.p2, IMSI2, ID2);
+    if (st)
+        usim_state_close(st);
+    tree_free(&t);
+}
+
+static int child_prov_how(void *arg)
+{
+    struct as_args *a = arg;
+    struct usim_prov pr = { .how = a->how };
+    return (int)usim_state_provision(&a->p, a->imsi, a->id, &pr);
+}
+
+static void test_release_blocked_needs_root_tree_unchanged(void)
+{
+    /* A non-root instance on a host whose registry.meta is root's: the
+     * release is refused before anything is written. */
+    if (!need_root())
+        return;
+    struct tree t;
+    tree_blocked(&t);
+    char sda[PATH_MAX];
+    sd_for(sda, &t, "sd2", TUID_A);                     /* t.sd2, in the snapshot */
+    struct as_args a = { t.p, IMSI2, ID2, USIM_PROV_LAB_ZERO, 0 };
+    a.p.state_dir = sda;
+    CHECK_EQ(run_as(TUID_A, true, child_open, &a), USIM_ST_BLOCKED);   /* the locks exist */
+    char *before = snap_tree(&t);
+    CHECK_EQ(run_as(TUID_A, true, child_prov_how, &a), USIM_ST_PERM);
+    a.how = USIM_PROV_REPROVISION_NEW_SECRETS;
+    CHECK_EQ(run_as(TUID_A, true, child_prov_how, &a), USIM_ST_PERM);
+    CHECK_TREE_SAME(&t, before);
+    CHECK_EQ(fate_of(&t, IMSI2), USIM_META_BLOCKED);
+    tree_free(&t);
+}
+
+/* The child pauses in its registry.meta write (after its read) until go. */
+struct pause { int ready[2], go[2]; };
+static void hook_pause_meta(int op, void *arg)
+{
+    struct pause *pz = arg;
+    if (op != UT_META_TMP)
+        return;
+    usim_test_set_hook(NULL, NULL);
+    send_byte(pz->ready[1]);
+    wait_byte(pz->go[0]);
+}
+
+static void test_registry_meta_updates_serialised(void)
+{
+    /* Two administrative commands that both update registry.meta: the
+     * second waits for the registry lock or is refused (LOCKED) before it
+     * writes anything; no update is lost. */
+    struct tree t;
+    tree_blocked(&t);
+    struct pause pz;
+    if (pipe(pz.ready) != 0 || pipe(pz.go) != 0)
+        abort();
+    fflush(stdout);
+    fflush(stderr);
+    pid_t pid = fork();
+    if (pid == 0) {
+        usim_test_reset();
+        usim_test_set_hook(hook_pause_meta, &pz);
+        _exit((int)prov(&t.p, IMSI2, ID2, USIM_PROV_LAB_ZERO, NULL, NULL));
+    }
+    wait_byte(pz.ready[0]);                 /* the child read registry.meta */
+    enum usim_st_err r3 = prov(&t.p2, IMSI3, ID3, USIM_PROV_LAB_ZERO, NULL, NULL);
+    CHECK_EQ(r3, USIM_ST_LOCKED);
+    const char *mig[] = { IMSI1 };
+    CHECK_EQ(usim_registry_migrate_commit(&t.p, mig, 1, NULL, 0), USIM_ST_LOCKED);
+    send_byte(pz.go[1]);
+    int status;
+    waitpid(pid, &status, 0);
+    CHECK(WIFEXITED(status));
+    CHECK_EQ(WEXITSTATUS(status), USIM_ST_OK);
+    if (r3 != USIM_ST_OK)
+        r3 = prov(&t.p2, IMSI3, ID3, USIM_PROV_LAB_ZERO, NULL, NULL);
+    CHECK_EQ(r3, USIM_ST_OK);
+    /* Both releases are in registry.meta, and migration is still done. */
+    CHECK_EQ(fate_of(&t, IMSI2), USIM_META_MIGRATED);
+    CHECK_EQ(fate_of(&t, IMSI3), USIM_META_MIGRATED);
+    CHECK_EQ(usim_registry_migrate_commit(&t.p, mig, 1, NULL, 0), USIM_ST_REGISTERED);
+    close(pz.ready[0]);
+    close(pz.ready[1]);
+    close(pz.go[0]);
+    close(pz.go[1]);
+    tree_free(&t);
+}
+
 static int child_evict_imsi1(void *arg)
 {
     return (int)usim_registry_evict(arg, IMSI1, ID1);
@@ -3598,6 +3767,10 @@ int main(void)
     RUN(test_evict_refuses_unsafe_lock);
     RUN(test_evict_root_orphan_lock_and_matching_identity);
     RUN(test_registry_tmp_is_not_an_entry);
+    RUN(test_release_blocked_before_any_write);
+    RUN(test_release_blocked_needs_root_tree_unchanged);
+    RUN(test_release_then_crash_rerunnable);
+    RUN(test_registry_meta_updates_serialised);
 
     if (failures) {
         fprintf(stderr, "ue_usim_state_test: %d check(s) FAILED\n", failures);
