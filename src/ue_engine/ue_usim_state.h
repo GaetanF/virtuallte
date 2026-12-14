@@ -55,14 +55,16 @@ enum usim_st_err usim_state_open(struct usim_state **out, const struct usim_path
 
 enum usim_prov_how { USIM_PROV_NEW_DECLARED, USIM_PROV_RECOVER, USIM_PROV_REPROVISION_NEW_SECRETS,
                      USIM_PROV_MIGRATE, USIM_PROV_LAB_ZERO };  /* one USIM per call */
-struct usim_prov { enum usim_prov_how how; const uint8_t *sqn_ms; /* migrate/recover seed */
+struct usim_prov { enum usim_prov_how how; const uint8_t *sqn_ms; /* migrate seed (recover: ignored) */
                    const char *source; /* migrate: provenance, stored */ };
 
 /* Takes both locks, writes the entry and the state, releases. Initial
  * leases: new-declared and lab-zero 2^16; migrate round_up(SEQ + 1) + 2^16;
- * recover B + 2^16 with every slot at B, or, without an entry (lost
- * registry), every slot at max(state SEQ_MS max, SEQ(sqn_ms)) + 2^20 and the
- * lease above it (no source: refused). Refused on an uninitialised host;
+ * recover: every slot at max(B, the state's highest SEQ_MS when it is
+ * readable and this USIM's), lease that + 2^16. Recover needs a valid entry:
+ * a lost or unreadable one is refused (USIM_ST_REGISTRY, lease unknown: the
+ * way back is reprovision --new-secrets; owner ruling 2026-12-14), and an
+ * operator sqn_ms is never a source. Refused on an uninitialised host;
  * NEW_DECLARED is refused for a registered USIM (no override) and for a hash
  * registry.meta lists; MIGRATE needs sqn_ms and source and is refused once
  * migration is done; REPROVISION_NEW_SECRETS needs an entry with another

@@ -516,26 +516,72 @@ enum usim_st_err usim_meta_set_fate(const struct usim_host *h, const char name[3
     return r;
 }
 
-bool usim_registry_has_entries(const struct usim_host *h)
+static bool hex_run(const char *s, size_t n)
 {
+    for (size_t i = 0; i < n; i++)
+        if (!((s[i] >= '0' && s[i] <= '9') || (s[i] >= 'a' && s[i] <= 'f')))
+            return false;
+    return true;
+}
+
+/* The names the registry directory may hold. */
+enum reg_kind { RK_DOT, RK_META, RK_META_TMP, RK_ENTRY, RK_ENTRY_TMP, RK_UNKNOWN };
+
+static enum reg_kind reg_kind(const char *n)
+{
+    size_t l = strlen(n);
+    if (!strcmp(n, ".") || !strcmp(n, ".."))
+        return RK_DOT;
+    if (!strcmp(n, META_NAME))
+        return RK_META;
+    if (l == sizeof(META_NAME) - 1 + 5 + 16 && !strncmp(n, META_NAME ".tmp.", 18) &&
+        hex_run(n + 18, 16))
+        return RK_META_TMP;
+    if (l >= 6 + 32 && !strncmp(n, "entry-", 6) && hex_run(n + 6, 32)) {
+        if (l == 6 + 32)
+            return RK_ENTRY;
+        if (l == 6 + 32 + 5 + 16 && !strncmp(n + 38, ".tmp.", 5) && hex_run(n + 43, 16))
+            return RK_ENTRY_TMP;
+    }
+    return RK_UNKNOWN;
+}
+
+/* Counts the names of each kind; logs the first unknown one. With
+ * clean_meta_tmp, this uid's registry.meta temporaries are removed. */
+static void reg_scan(const struct usim_host *h, unsigned cnt[RK_UNKNOWN + 1],
+                     bool clean_meta_tmp)
+{
+    memset(cnt, 0, sizeof(unsigned) * (RK_UNKNOWN + 1));
     int fd = dup(h->reg_dfd);
-    if (fd < 0)
-        return true;
-    DIR *d = fdopendir(fd);
+    DIR *d = fd >= 0 ? fdopendir(fd) : NULL;
     if (!d) {
-        close(fd);
-        return true;
+        if (fd >= 0)
+            close(fd);
+        cnt[RK_UNKNOWN]++;              /* unreadable: fail closed */
+        return;
     }
     rewinddir(d);
-    bool any = false;
     struct dirent *de;
-    while ((de = readdir(d)))
-        if (!strncmp(de->d_name, "entry-", 6)) {
-            any = true;
-            break;
-        }
+    while ((de = readdir(d))) {
+        enum reg_kind k = reg_kind(de->d_name);
+        struct stat st;
+        if (k == RK_META_TMP && clean_meta_tmp &&
+            fstatat(h->reg_dfd, de->d_name, &st, AT_SYMLINK_NOFOLLOW) == 0 &&
+            st.st_uid == geteuid() && unlinkat(h->reg_dfd, de->d_name, 0) == 0)
+            continue;
+        if (k == RK_UNKNOWN && !cnt[RK_UNKNOWN])
+            LOG_ERR(ENGINE, "usim_state: registry: unexpected name in the registry directory: "
+                    "%s", de->d_name);
+        cnt[k]++;
+    }
     closedir(d);
-    return any;
+}
+
+bool usim_registry_has_entries(const struct usim_host *h)
+{
+    unsigned cnt[RK_UNKNOWN + 1];
+    reg_scan(h, cnt, false);
+    return cnt[RK_ENTRY] > 0;
 }
 
 /* ---------------------------------------------------------------- locks */
@@ -856,12 +902,23 @@ enum usim_st_err usim_registry_setup_host(const struct usim_paths *p)
         LOG_ERR(ENGINE, "usim_state: setup-host refused: registry.meta exists");
         return USIM_ST_REGISTERED;
     }
-    if (usim_registry_has_entries(&h)) {
+    unsigned cnt[RK_UNKNOWN + 1];
+    reg_scan(&h, cnt, true);
+    if (cnt[RK_ENTRY]) {
         usim_host_close(&h);
         LOG_ERR(ENGINE, "usim_state: registry: entries exist without registry.meta: "
                 "run vlte usim recover (root)");
         return USIM_ST_REGISTRY;
     }
+    if (cnt[RK_UNKNOWN]) {
+        usim_host_close(&h);
+        LOG_ERR(ENGINE, "usim_state: setup-host refused: the registry directory holds a name "
+                "it does not know; check it and remove it by hand (root)");
+        return USIM_ST_PERM;
+    }
+    if (cnt[RK_ENTRY_TMP] || cnt[RK_META_TMP])
+        LOG_WRN(ENGINE, "usim_state: %u temporary registry file(s) left in place",
+                cnt[RK_ENTRY_TMP] + cnt[RK_META_TMP]);
     memset(&m, 0, sizeof(m));
     r = meta_write(&h, &m, true);
     usim_host_close(&h);

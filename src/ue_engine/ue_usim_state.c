@@ -518,7 +518,7 @@ enum usim_st_err usim_state_open(struct usim_state **out, const struct usim_path
     if (r == USIM_ST_NEVER_PROVISIONED) {
         if (state_exists(c.sd_fd, c.name)) {
             LOG_ERR(ENGINE, "usim_state: registry: imsi %s has a state but no registry entry: "
-                    "run vlte usim recover", imsi);
+                    "its lease is unknown: vlte usim reprovision --new-secrets", imsi);
             r = USIM_ST_REGISTRY;
         } else {
             LOG_ERR(ENGINE, "usim_state: never_provisioned: imsi %s has no USIM state: "
@@ -529,7 +529,7 @@ enum usim_st_err usim_state_open(struct usim_state **out, const struct usim_path
     }
     if (r == USIM_ST_REGISTRY)
         LOG_ERR(ENGINE, "usim_state: registry: the registry entry of imsi %s is unreadable: "
-                "run vlte usim recover (root)", imsi);
+                "its lease is unknown: vlte usim reprovision --new-secrets", imsi);
     if (r != USIM_ST_OK)
         goto fail;
     if (!vlte_crypto_equal(e.id, id, 16)) {
@@ -657,11 +657,9 @@ enum usim_st_err usim_state_provision(const struct usim_paths *p, const char *im
         goto out;
     }
     r = ctx_entry(&c, imsi, &e, &have);
-    if (r == USIM_ST_REGISTRY && how->how == USIM_PROV_RECOVER)
-        r = USIM_ST_NEVER_PROVISIONED;          /* an unreadable entry: B unknown */
-    else if (r == USIM_ST_REGISTRY)
+    if (r == USIM_ST_REGISTRY)
         LOG_ERR(ENGINE, "usim_state: registry: the registry entry of imsi %s is unreadable: "
-                "run vlte usim recover (root)", imsi);
+                "its lease is unknown: vlte usim reprovision --new-secrets", imsi);
     if (r != USIM_ST_OK && r != USIM_ST_NEVER_PROVISIONED)
         goto out;
     bool entry_file = r == USIM_ST_OK;
@@ -704,7 +702,7 @@ enum usim_st_err usim_state_provision(const struct usim_paths *p, const char *im
         }
         if (state_file) {
             LOG_ERR(ENGINE, "usim_state: registry: imsi %s has a state but no registry entry: "
-                    "run vlte usim recover", imsi);
+                    "its lease is unknown: vlte usim reprovision --new-secrets", imsi);
             r = USIM_ST_REGISTRY;
             goto out;
         }
@@ -739,49 +737,34 @@ enum usim_st_err usim_state_provision(const struct usim_paths *p, const char *im
             goto out;
         }
         origin = USIM_ORIGIN_RECOVERED;
-        if (have) {
-            if (!vlte_crypto_equal(e.id, id, 16)) {
-                LOG_ERR(ENGINE, "usim_state: identity: the registry entry of imsi %s is "
-                        "another USIM's", imsi);
-                r = USIM_ST_IDENTITY;
-                goto out;
-            }
-            seed = e.lease;
-            lease = seed + USIM_LEASE_STEP;
-            if (lease > USIM_SEQ_LIMIT)
-                lease = USIM_SEQ_LIMIT;
-            if (seed >= USIM_SEQ_LIMIT) {
-                r = USIM_ST_EXHAUSTED;
-                goto out;
-            }
-        } else {
-            bool src = false;
-            uint64_t m = 0;
-            if (have_old) {
-                m = seq_max(&old.sqn);
-                src = true;
-            }
-            if (how->sqn_ms) {
-                uint64_t q = sqn_seq(how->sqn_ms);
-                m = !src || q > m ? q : m;
-                src = true;
-            }
-            if (!src) {
-                LOG_ERR(ENGINE, "usim_state: registry: imsi %s: the registry entry is lost and "
-                        "no SQN source is readable: recovery refused; "
-                        "vlte usim reprovision --new-secrets", imsi);
-                r = USIM_ST_REGISTRY;
-                goto out;
-            }
-            seed = m + USIM_RECOVER_GAP;
-            if (seed >= USIM_SEQ_LIMIT) {
-                r = USIM_ST_EXHAUSTED;
-                goto out;
-            }
-            lease = usim_lease_bound(seed);
-            LOG_WRN(ENGINE, "usim_state: imsi %s: registry entry lost; the lost reservation is "
-                    "unknown: sequence numbers jump by 2^20", imsi);
+        /* Only a valid entry proves a bound (its lease B); without one the
+         * SQN history is uncertain (owner ruling 2026-12-14). */
+        if (!have) {
+            LOG_ERR(ENGINE, "usim_state: registry: imsi %s: the registry entry is lost: its lease "
+                    "is unknown: recover refused; vlte usim reprovision --new-secrets", imsi);
+            r = USIM_ST_REGISTRY;
+            goto out;
         }
+        if (!vlte_crypto_equal(e.id, id, 16)) {
+            LOG_ERR(ENGINE, "usim_state: identity: the registry entry of imsi %s is "
+                    "another USIM's", imsi);
+            r = USIM_ST_IDENTITY;
+            goto out;
+        }
+        /* max(B, the state's highest SEQ_MS when it is this USIM's). */
+        seed = e.lease;
+        if (have_old && seq_max(&old.sqn) > seed)
+            seed = seq_max(&old.sqn);
+        if (how->sqn_ms)
+            LOG_WRN(ENGINE, "usim_state: imsi %s: an operator SQN_MS is not a recover source: "
+                    "ignored", imsi);
+        if (seed >= USIM_SEQ_LIMIT) {
+            r = USIM_ST_EXHAUSTED;
+            goto out;
+        }
+        lease = seed + USIM_LEASE_STEP;
+        if (lease > USIM_SEQ_LIMIT)
+            lease = USIM_SEQ_LIMIT;
         LOG_WRN(ENGINE, "usim_state: imsi %s recovered; %u learned AKAv2 preference(s) lost",
                 imsi, have_old ? (unsigned)old.n_learned : 0u);
         break;

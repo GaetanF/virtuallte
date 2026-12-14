@@ -562,6 +562,98 @@ static size_t trace_index(int op)
     return (size_t)-1;
 }
 
+/* A dump of the durable tree (registry, locks, both state directories):
+ * one line per name with type, mode, owner, link count, inode, size and the
+ * SHA-256 of a file's content. Equal dumps: nothing was created, removed,
+ * rewritten or renamed. */
+struct sbuf { char *b; size_t n, cap; };
+
+static void sb_add(struct sbuf *s, const char *line)
+{
+    size_t l = strlen(line);
+    if (s->n + l + 1 > s->cap) {
+        s->cap = (s->n + l + 1) * 2;
+        s->b = realloc(s->b, s->cap);
+        if (!s->b)
+            abort();
+    }
+    memcpy(s->b + s->n, line, l + 1);
+    s->n += l;
+}
+
+static int cmp_str(const void *a, const void *b)
+{
+    return strcmp(*(char *const *)a, *(char *const *)b);
+}
+
+static void snap_dir(struct sbuf *s, const char *path, const char *rel)
+{
+    char *names[512];
+    size_t nn = 0;
+    DIR *d = opendir(path);
+    if (!d) {
+        char line[PATH_MAX + 32];
+        snprintf(line, sizeof(line), "%s: absent\n", rel);
+        sb_add(s, line);
+        return;
+    }
+    struct dirent *de;
+    while ((de = readdir(d)) && nn < 512)
+        if (strcmp(de->d_name, ".") && strcmp(de->d_name, ".."))
+            names[nn++] = strdup(de->d_name);
+    closedir(d);
+    qsort(names, nn, sizeof(names[0]), cmp_str);
+    for (size_t i = 0; i < nn; i++) {
+        char p[PATH_MAX], r[PATH_MAX], line[2 * PATH_MAX];
+        snprintf(p, sizeof(p), "%s/%s", path, names[i]);
+        snprintf(r, sizeof(r), "%s/%s", rel, names[i]);
+        struct stat st;
+        if (lstat(p, &st) != 0) {
+            free(names[i]);
+            continue;
+        }
+        char hx[65] = "-";
+        if (S_ISREG(st.st_mode)) {
+            static uint8_t buf[1 << 20];
+            uint8_t dg[32];
+            ssize_t n = read_file(p, buf, sizeof(buf));
+            if (n >= 0 && vlte_crypto_sha256(buf, (size_t)n, dg) == 0)
+                hex(dg, 32, hx);
+        }
+        snprintf(line, sizeof(line), "%s %o %u:%u n%u i%llu s%lld %s\n", r,
+                 (unsigned)st.st_mode, (unsigned)st.st_uid, (unsigned)st.st_gid,
+                 (unsigned)st.st_nlink, (unsigned long long)st.st_ino,
+                 (long long)st.st_size, hx);
+        sb_add(s, line);
+        if (S_ISDIR(st.st_mode))
+            snap_dir(s, p, r);
+        free(names[i]);
+    }
+}
+
+static char *snap_tree(const struct tree *t)
+{
+    struct sbuf s = { NULL, 0, 0 };
+    sb_add(&s, "");
+    snap_dir(&s, t->reg, "reg");
+    snap_dir(&s, t->locks, "locks");
+    snap_dir(&s, t->sd, "sd1");
+    snap_dir(&s, t->sd2, "sd2");
+    return s.b;
+}
+
+/* CHECKs that the tree still matches before (and frees before). */
+#define CHECK_TREE_SAME(t, before)                                           \
+    do {                                                                     \
+        char *_after = snap_tree(t);                                         \
+        if (strcmp((before), _after) != 0)                                   \
+            fprintf(stderr, "tree before:\n%stree after:\n%s", (before),    \
+                    _after);                                                 \
+        CHECK(strcmp((before), _after) == 0);                                \
+        free(_after);                                                        \
+        free(before);                                                        \
+    } while (0)
+
 /* ------------------------------------------------------ identity and names */
 
 static void test_identity_encoding_vector(void)
@@ -994,6 +1086,10 @@ static void test_recover_extends_lease_beyond_jump(void)
     tree_free(&t);
 }
 
+/* Name kept from the plan. Superseded 2026-12-14 (owner ruling 2, plan
+ * amendment): no source restores a lost lease, so without a valid entry
+ * recover is refused, an operator SQN_MS included, and nothing changes;
+ * the way back is reprovision --new-secrets. */
 static void test_recover_registry_lost_needs_a_source(void)
 {
     struct tree t;
@@ -1005,29 +1101,36 @@ static void test_recover_registry_lost_needs_a_source(void)
     char e[PATH_MAX], s[PATH_MAX];
     entry_path(e, &t, IMSI1);
     state_path(s, t.sd, IMSI1);
-    unlink(e);
-    unlink(s);
+    uint8_t sqn[6];
+    sqn_of(900, 7, sqn);
+
+    /* An unreadable entry, state readable. */
+    uint8_t buf[4096];
+    ssize_t n = read_file(e, buf, sizeof(buf));
+    buf[20] ^= 0x40;
+    CHECK_EQ(write_file(e, buf, (size_t)n, 0600), 0);
+    char *before = snap_tree(&t);
+    CHECK_EQ(prov(&t.p, IMSI1, ID1, USIM_PROV_RECOVER, NULL, NULL), USIM_ST_REGISTRY);
+    CHECK_EQ(prov(&t.p, IMSI1, ID1, USIM_PROV_RECOVER, sqn, NULL), USIM_ST_REGISTRY);
+    CHECK_TREE_SAME(&t, before);
+
+    /* The entry lost, the state readable: the state's SEQ_MS is no bound. */
+    CHECK_EQ(unlink(e), 0);
+    before = snap_tree(&t);
     capture_start(&t);
     CHECK_EQ(prov(&t.p, IMSI1, ID1, USIM_PROV_RECOVER, NULL, NULL), USIM_ST_REGISTRY);
     const char *out = capture_end();
     CHECK(strstr(out, "reprovision --new-secrets") != NULL);
-    CHECK_EQ(count_prefix(t.reg, "entry-"), 0);
+    CHECK_EQ(prov(&t.p, IMSI1, ID1, USIM_PROV_RECOVER, sqn, NULL), USIM_ST_REGISTRY);
+    CHECK_TREE_SAME(&t, before);
 
-    uint8_t sqn[6];
-    sqn_of(900, 7, sqn);
-    capture_start(&t);
-    CHECK_EQ(prov(&t.p, IMSI1, ID1, USIM_PROV_RECOVER, sqn, NULL), USIM_ST_OK);
-    out = capture_end();
-    CHECK(strstr(out, "WRN") != NULL);
-    st = open_ok(&t.p, IMSI1, ID1);
-    if (st) {
-        for (unsigned i = 0; i < USIM_SQN_ARRAY; i += 5) {
-            CHECK_EQ(chk(st, 1, 900 + USIM_RECOVER_GAP, i), USIM_CHAL_SYNC_FAILURE);
-            CHECK_EQ(chk(st, 1, 900 + USIM_RECOVER_GAP + 1, i), USIM_CHAL_FRESH);
-        }
-        usim_state_close(st);
-    }
-    CHECK_EQ(lease_of(&t, IMSI1), usim_lease_bound(900 + USIM_RECOVER_GAP));
+    /* Entry and state lost. */
+    CHECK_EQ(unlink(s), 0);
+    before = snap_tree(&t);
+    CHECK_EQ(prov(&t.p, IMSI1, ID1, USIM_PROV_RECOVER, NULL, NULL), USIM_ST_REGISTRY);
+    CHECK_EQ(prov(&t.p, IMSI1, ID1, USIM_PROV_RECOVER, sqn, NULL), USIM_ST_REGISTRY);
+    CHECK_TREE_SAME(&t, before);
+    CHECK_EQ(usim_state_open(&st, &t.p, IMSI1, ID1), USIM_ST_NEVER_PROVISIONED);
     tree_free(&t);
 }
 
@@ -2511,38 +2614,53 @@ static void test_accept_write_failure_returns_io(void)
     tree_free(&t);
 }
 
+/* Name kept from the plan. With the entry valid, recover starts from
+ * max(B, the state's highest SEQ_MS when it is readable and this USIM's);
+ * an operator SQN_MS is not a source (owner ruling 2026-12-14) and changes
+ * nothing. */
 static void test_recover_with_sqn_ms_takes_max_with_lease(void)
 {
     struct tree t;
     struct usim_state *st = fresh(&t);
     if (st) {
         CHECK_EQ(auth(st, 1, 3000, 2), USIM_ST_OK);
+        CHECK_EQ(auth(st, 2, 200000, 5), USIM_ST_OK);
         usim_state_close(st);
     }
-    char e[PATH_MAX];
-    entry_path(e, &t, IMSI1);
-    unlink(e);                         /* lost registry entry; state readable */
-    uint8_t low[6], high[6];
-    sqn_of(1000, 0, low);
-    CHECK_EQ(prov(&t.p, IMSI1, ID1, USIM_PROV_RECOVER, low, NULL), USIM_ST_OK);
-    uint64_t seed = 3000 + USIM_RECOVER_GAP;
-    CHECK_EQ(lease_of(&t, IMSI1), usim_lease_bound(seed));
+    /* An entry whose lease is below the state (a restored entry). */
+    set_lease(&t, IMSI1, 50000);
+    uint8_t high[6];
+    sqn_of(900000, 3, high);
+    capture_start(&t);
+    CHECK_EQ(prov(&t.p, IMSI1, ID1, USIM_PROV_RECOVER, high, NULL), USIM_ST_OK);
+    const char *out = capture_end();
+    CHECK(strstr(out, "not a recover source") != NULL);
+    CHECK_EQ(lease_of(&t, IMSI1), 200000 + USIM_LEASE_STEP);
     st = open_ok(&t.p, IMSI1, ID1);
     if (st) {
-        CHECK_EQ(chk(st, 5, seed, 0), USIM_CHAL_SYNC_FAILURE);
-        CHECK_EQ(chk(st, 5, seed + 1, 0), USIM_CHAL_FRESH);
+        for (unsigned i = 0; i < USIM_SQN_ARRAY; i += 3) {
+            CHECK_EQ(chk(st, 5, 200000, i), USIM_CHAL_SYNC_FAILURE);
+            CHECK_EQ(chk(st, 5, 200001, i), USIM_CHAL_FRESH);
+        }
         usim_state_close(st);
     }
-    unlink(e);
-    sqn_of(seed + 50000, 3, high);
-    CHECK_EQ(prov(&t.p, IMSI1, ID1, USIM_PROV_RECOVER, high, NULL), USIM_ST_OK);
-    CHECK_EQ(lease_of(&t, IMSI1), usim_lease_bound(seed + 50000 + USIM_RECOVER_GAP));
-    /* Without an entry and with no source the state can give: refused. */
-    unlink(e);
+    /* The lease above the state: B is the base. */
+    set_lease(&t, IMSI1, 300000);
+    CHECK_EQ(prov(&t.p, IMSI1, ID1, USIM_PROV_RECOVER, NULL, NULL), USIM_ST_OK);
+    CHECK_EQ(lease_of(&t, IMSI1), 300000 + USIM_LEASE_STEP);
+    st = open_ok(&t.p, IMSI1, ID1);
+    if (st) {
+        CHECK_EQ(chk(st, 6, 300000, 9), USIM_CHAL_SYNC_FAILURE);
+        CHECK_EQ(chk(st, 6, 300001, 9), USIM_CHAL_FRESH);
+        usim_state_close(st);
+    }
+    /* The state lost: B. */
     char s[PATH_MAX];
     state_path(s, t.sd, IMSI1);
-    unlink(s);
-    CHECK_EQ(prov(&t.p, IMSI1, ID1, USIM_PROV_RECOVER, NULL, NULL), USIM_ST_REGISTRY);
+    CHECK_EQ(unlink(s), 0);
+    uint64_t b = lease_of(&t, IMSI1);
+    CHECK_EQ(prov(&t.p, IMSI1, ID1, USIM_PROV_RECOVER, high, NULL), USIM_ST_OK);
+    CHECK_EQ(lease_of(&t, IMSI1), b + USIM_LEASE_STEP);
     tree_free(&t);
 }
 
@@ -2778,8 +2896,13 @@ static void test_entry_squatting_is_foreign_owner_not_modification(void)
     CHECK_EQ(usim_registry_evict(&a.p, IMSI1, IDX), USIM_ST_REGISTERED);
     CHECK_EQ(usim_registry_evict(&a.p, IMSI1, ID1), USIM_ST_OK);
     CHECK(!file_exists(ep));
-    CHECK_EQ(run_as(TUID_A, true, child_prov, &a), USIM_ST_OK);   /* recover */
-    CHECK_EQ(run_as(TUID_A, true, child_open, &a), USIM_ST_OK);
+    /* The lease is unknown (owner ruling 2026-12-14): recover is refused
+     * and changes nothing; the way back is reprovision --new-secrets. */
+    CHECK_EQ(run_as(TUID_A, true, child_prov, &a), USIM_ST_REGISTRY);   /* recover */
+    CHECK(!file_exists(ep));
+    na = read_file(sp, after, sizeof(after));
+    CHECK(nb == na && memcmp(before, after, (size_t)na) == 0);
+    CHECK_EQ(run_as(TUID_A, true, child_open, &a), USIM_ST_REGISTRY);
     tree_free(&t);
 }
 
@@ -3178,6 +3301,59 @@ static void test_transfer_root_checks_owner_and_links(void)
     tree_free(&t);
 }
 
+static void test_registry_tmp_is_not_an_entry(void)
+{
+    /* Before setup-host: a temporary is not an entry (not REGISTRY); an
+     * unknown name still refuses setup-host, without being an entry. */
+    struct tree t;
+    tree_new(&t);
+    char h[33], tmp[PATH_MAX], junk[PATH_MAX], mtmp[PATH_MAX], meta[PATH_MAX];
+    usim_state_name(IMSI1, h);
+    snprintf(tmp, sizeof(tmp), "%s/entry-%s.tmp.0123456789abcdef", t.reg, h);
+    snprintf(junk, sizeof(junk), "%s/entry-junk", t.reg);
+    snprintf(mtmp, sizeof(mtmp), "%s/registry.meta.tmp.0123456789abcdef", t.reg);
+    snprintf(meta, sizeof(meta), "%s/registry.meta", t.reg);
+    CHECK_EQ(write_file(tmp, (const uint8_t *)"x", 1, 0600), 0);
+    struct usim_state *st = NULL;
+    CHECK_EQ(usim_state_open(&st, &t.p, IMSI1, ID1), USIM_ST_MIGRATION_PENDING);
+    CHECK_EQ(write_file(junk, (const uint8_t *)"x", 1, 0600), 0);
+    CHECK_EQ(usim_state_open(&st, &t.p, IMSI1, ID1), USIM_ST_MIGRATION_PENDING);
+    capture_start(&t);
+    CHECK_EQ(usim_registry_setup_host(&t.p), USIM_ST_PERM);
+    const char *out = capture_end();
+    CHECK(strstr(out, "entry-junk") != NULL);
+    CHECK(!file_exists(meta));
+    CHECK_EQ(unlink(junk), 0);
+    /* A crashed setup-host's own temporary is removed; the entry's is left. */
+    CHECK_EQ(write_file(mtmp, (const uint8_t *)"x", 1, 0644), 0);
+    CHECK_EQ(usim_registry_setup_host(&t.p), USIM_ST_OK);
+    CHECK(!file_exists(mtmp));
+    CHECK(file_exists(tmp));
+    CHECK_EQ(prov_new(&t.p, IMSI1, ID1), USIM_ST_OK);
+    tree_free(&t);
+
+    /* A real entry without registry.meta: still a lost registry. */
+    tree_new(&t);
+    tree_host(&t);
+    CHECK_EQ(prov_new(&t.p, IMSI1, ID1), USIM_ST_OK);
+    snprintf(meta, sizeof(meta), "%s/registry.meta", t.reg);
+    CHECK_EQ(unlink(meta), 0);
+    CHECK_EQ(usim_state_open(&st, &t.p2, IMSI2, ID2), USIM_ST_REGISTRY);
+    CHECK_EQ(usim_registry_setup_host(&t.p), USIM_ST_REGISTRY);
+    tree_free(&t);
+
+    if (!need_root())
+        return;
+    /* Another uid's temporary does not block setup-host. */
+    tree_new(&t);
+    snprintf(tmp, sizeof(tmp), "%s/entry-%s.tmp.ffffffffffffffff", t.reg, h);
+    CHECK_EQ(run_as(TUID_B, true, child_mk_tmp, tmp), 0);
+    CHECK_EQ(usim_state_open(&st, &t.p, IMSI1, ID1), USIM_ST_MIGRATION_PENDING);
+    CHECK_EQ(usim_registry_setup_host(&t.p), USIM_ST_OK);
+    CHECK(file_exists(tmp));
+    tree_free(&t);
+}
+
 static int child_evict_imsi1(void *arg)
 {
     return (int)usim_registry_evict(arg, IMSI1, ID1);
@@ -3421,6 +3597,7 @@ int main(void)
     RUN(test_evict_removes_any_squatted_entry);
     RUN(test_evict_refuses_unsafe_lock);
     RUN(test_evict_root_orphan_lock_and_matching_identity);
+    RUN(test_registry_tmp_is_not_an_entry);
 
     if (failures) {
         fprintf(stderr, "ue_usim_state_test: %d check(s) FAILED\n", failures);

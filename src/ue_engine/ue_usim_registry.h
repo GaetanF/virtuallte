@@ -71,7 +71,6 @@ const char *usim_origin_name(enum usim_origin o);
 /* SEQ is 43 bits (TS 33.102 Annex C profile 2). */
 #define USIM_SEQ_LIMIT   (1ull << 43)
 #define USIM_LEASE_STEP  (1ull << 16)
-#define USIM_RECOVER_GAP (1ull << 20)
 #define USIM_IMSI_MAX    15
 #define USIM_DIR_MAX     1024
 
@@ -98,8 +97,11 @@ uint64_t usim_lease_bound(uint64_t seq_max);
 /* --- Administrative verbs (root in production) --- */
 
 /* Creates registry.meta (no USIM seeded), and the two directories when they
- * are missing. USIM_ST_REGISTERED if registry.meta exists; USIM_ST_REGISTRY
- * if entries exist without it (a lost registry: recover). */
+ * are missing. USIM_ST_REGISTERED if registry.meta exists (sound or not);
+ * USIM_ST_REGISTRY if entries exist without it (a lost registry);
+ * USIM_ST_PERM if the registry directory holds a name it does not know.
+ * This uid's registry.meta temporaries are removed; entry temporaries are
+ * left (WARN). */
 enum usim_st_err usim_registry_setup_host(const struct usim_paths *p);
 
 /* The last step of a migration: records the hashes of the migrated and of
@@ -164,6 +166,8 @@ enum usim_st_err usim_meta_read(const struct usim_host *h, struct usim_meta *m);
 void usim_meta_free(struct usim_meta *m);
 int  usim_meta_fate(const struct usim_meta *m, const char name[33]);
 enum usim_st_err usim_meta_set_fate(const struct usim_host *h, const char name[33], int fate);
+/* True when an entry-<h> name exists (whatever its type); temporaries
+ * (entry-<h>.tmp.*, registry.meta.tmp.*) are not entries. */
 bool usim_registry_has_entries(const struct usim_host *h);
 
 /* lock-<h>: created 0640 if missing, then flock(LOCK_EX|LOCK_NB). Checks the
