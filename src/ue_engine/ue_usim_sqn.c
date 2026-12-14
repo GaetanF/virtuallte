@@ -75,7 +75,12 @@ enum usim_sqn_verdict usim_sqn_check(const struct usim_sqn *s, const uint8_t sqn
 void usim_sqn_record(struct usim_sqn *s, const uint8_t sqn[6])
 {
     uint64_t v = sqn_value(sqn);
-    s->seq_ms[v & IND_MASK] = v >> USIM_SQN_IND_BITS;
+    uint64_t seq = v >> USIM_SQN_IND_BITS;
+    unsigned ind = (unsigned)(v & IND_MASK);
+
+    /* A slot never decreases: C.2.2 a sets SEQ_MS(i) only on a fresh SQN. */
+    if (seq > s->seq_ms[ind])
+        s->seq_ms[ind] = seq;
 }
 
 void usim_sqn_ms(const struct usim_sqn *s, uint8_t sqn_ms[6])

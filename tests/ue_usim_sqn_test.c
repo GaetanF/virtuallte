@@ -183,6 +183,23 @@ static void test_lower_seq_same_ind_refused(void)
     CHECK(check_at(&s, 101, 4) == USIM_SQN_FRESH);
 }
 
+/* record never lowers a slot (C.2.2 a sets SEQ_MS(i) only on a fresh SQN):
+ * a stray record of a lower SEQ must not re-admit a superseded challenge. */
+static void test_record_never_lowers_slot(void)
+{
+    struct usim_sqn s;
+    uint8_t sqn[6];
+
+    usim_sqn_init(&s, NULL);
+    accept_at(&s, 100, 4);
+    mk_sqn(3, 4, sqn);
+    usim_sqn_record(&s, sqn); /* not FRESH: must not take effect */
+    CHECK(check_at(&s, 50, 4) == USIM_SQN_SYNC_FAILURE);
+    CHECK(check_at(&s, 100, 4) == USIM_SQN_SYNC_FAILURE);
+    CHECK(check_at(&s, 101, 4) == USIM_SQN_FRESH);
+    CHECK(sqn_ms_is(&s, 100, 4));
+}
+
 static void test_delta_bound(void)
 {
     struct usim_sqn s;
@@ -291,6 +308,7 @@ int main(void)
     RUN(test_replay_refused);
     RUN(test_ind_slots_independent);
     RUN(test_lower_seq_same_ind_refused);
+    RUN(test_record_never_lowers_slot);
     RUN(test_delta_bound);
     RUN(test_sqn_ms_is_highest_accepted_anywhere);
     RUN(test_check_does_not_record);
