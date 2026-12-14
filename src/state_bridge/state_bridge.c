@@ -92,6 +92,7 @@ struct state_bridge {
     atomic_int usim_code;
     atomic_uint usim_gen;
     bool usim_opened;               /* usim_code holds a result */
+    char usim_cmd[256];             /* the command the last refusal named */
 };
 
 #define USIM_CODE_NO_SIM (-1)
@@ -668,9 +669,22 @@ static void bridge_usim_open(struct state_bridge *b)
     b->usim = st;
     ue_engine_set_usim(&b->engine, st);
     ims_service_set_usim(b->ims, st);
+    /* The command that resolves the refusal, as the module named it: from
+     * its first "vlte usim " or "systemd-tmpfiles" to the end. */
+    char cmd[sizeof(b->usim_cmd)] = "";
+    if (code != USIM_ST_OK && code != USIM_CODE_NO_SIM) {
+        const char *c1 = strstr(why, "vlte usim "), *c2 = strstr(why, "systemd-tmpfiles");
+        const char *c0 = c1 && (!c2 || c1 < c2) ? c1 : c2;
+
+        snprintf(cmd, sizeof(cmd), "%s", c0 ? c0 : why);
+    }
     /* A host that retries into the same refusal gets no new ERROR and no
-     * event (the reopen itself stays: an event, never a poll). */
-    if (b->usim_opened && atomic_load(&b->usim_code) == code) {
+     * event (the reopen itself stays: an event, never a poll). The same
+     * code with another command (amendment 2026-12-14, S3-5d follow-up b)
+     * is a change. */
+    bool same_cmd = !strcmp(cmd, b->usim_cmd);
+    snprintf(b->usim_cmd, sizeof(b->usim_cmd), "%s", cmd);
+    if (b->usim_opened && atomic_load(&b->usim_code) == code && same_cmd) {
         if (code != USIM_ST_OK && code != USIM_CODE_NO_SIM)
             LOG_DBG(SBRG, "usim_state: %s: still refused", usim_st_err_name((enum usim_st_err)code));
         return;

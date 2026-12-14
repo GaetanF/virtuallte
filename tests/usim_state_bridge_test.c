@@ -455,6 +455,44 @@ static void test_usim_state_error_in_status_and_event(void)
     CHECK_STR(state_bridge_usim_state(), "none");
 }
 
+/* S3-5d follow-up (b), amendment 2026-12-14: the same state code with
+ * another command that resolves it is a change: a new ERROR and an event
+ * (here registry.meta missing, case 3, then rebuilt without this USIM's
+ * entry, case 4/5: "registry" both times). */
+static void test_bridge_new_error_when_command_changes(void)
+{
+    uint32_t g0, g1, g2;
+    const char *log;
+    char path[PATH_MAX], h[33];
+
+    prepare(SC_REGISTRY_MISSING);
+    log = start_bridge();
+    CHECK(error_lines(log) == 1);
+    CHECK(error_line_with(log, "registry", "recover --rebuild-registry"));
+    g0 = state_bridge_usim_generation();
+    usim_state_name(cfg.sim.imsi, h);
+    PATHF(path, "%s/entry-%s", tt.reg, h);
+    CHECK(unlink(path) == 0);
+    CHECK(usim_registry_rebuild(&tt.p, NULL, 0, NULL) == USIM_ST_OK);
+    capture_start(tt.root);
+    CHECK(state_bridge_request_register() == -EACCES);
+    CHECK(state_bridge_request_register() == -EACCES);
+    log = capture_end();
+    g1 = state_bridge_usim_generation();
+    CHECK(error_lines(log) == 1);
+    CHECK(error_line_with(log, "registry", "reprovision --new-secrets"));
+    CHECK(g1 != g0);
+    CHECK_STR(state_bridge_usim_state(), "registry");
+    /* The same command again: nothing new. */
+    capture_start(tt.root);
+    CHECK(state_bridge_request_register() == -EACCES);
+    log = capture_end();
+    g2 = state_bridge_usim_generation();
+    CHECK(error_lines(log) == 0);
+    CHECK(g2 == g1);
+    stop_bridge();
+}
+
 /* What an MBIM and an AT host see, recorded: the radio is on, the SIM is
  * ready, nothing is registered nor searching, and every request that needs
  * a registration fails. */
@@ -635,6 +673,7 @@ int main(void)
     RUN(test_registration_starts_when_state_ok);
     RUN(test_usim_state_error_in_status_and_event);
     RUN(test_host_sees_registration_failure);
+    RUN(test_bridge_new_error_when_command_changes);
     if (failures) {
         fprintf(stderr, "usim_state_bridge_test: %d failure(s)\n", failures);
         return 1;
