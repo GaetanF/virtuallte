@@ -8618,6 +8618,8 @@ static void test_radio_cycle_keeps_guti_and_tai(void)
     memcpy(guti, r.e.ctx.guti, guti_len);
 
     assert(ue_engine_set_radio(&r.e, false) == 0);
+    /* Gone at the switch-off itself, not only at the next tick. */
+    assert(!r.e.ctx.tai_list_valid && r.e.ctx.tai_list_len == 0);
     (void)rig_settle(&r);
     printf("  off: guti_len=%zu update_status=%d tai_list_valid=%d\n",
            r.e.ctx.guti_len, (int)r.e.ctx.mm.update_status,
