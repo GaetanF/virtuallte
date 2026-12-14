@@ -1108,15 +1108,37 @@ enum usim_st_err usim_registry_migrate_commit(const struct usim_paths *p,
     m.list = nl;
     for (size_t i = 0; i < n_migrated + n_excluded; i++) {
         const char *imsi = i < n_migrated ? migrated[i] : excluded[i - n_migrated];
-        char name[33];
+        char name[33], en[48];
+        struct stat st;
+        uint8_t hb[16];
         if (!usim_imsi_ok(imsi)) {
             r = USIM_ST_BASE;
             goto free;
         }
         usim_state_name(imsi, name);
-        name_bytes(name, m.list[m.n].h);
-        m.list[m.n].fate = i < n_migrated ? USIM_META_MIGRATED : USIM_META_BLOCKED;
-        m.n++;
+        entry_name(name, en);
+        if (i >= n_migrated && fstatat(h.reg_dfd, en, &st, AT_SYMLINK_NOFOLLOW) == 0) {
+            /* Review I-1: a USIM holding an entry is provisioned; blocked,
+             * it would be unblocked by a rebuild that proves its entry. */
+            usim_refusal("usim_state: registered: imsi %s has a registry entry (already "
+                         "provisioned): it is never excluded; nothing changed", imsi);
+            r = USIM_ST_REGISTERED;
+            goto free;
+        }
+        name_bytes(name, hb);
+        uint8_t fate = i < n_migrated ? USIM_META_MIGRATED : USIM_META_BLOCKED;
+        bool found = false;
+        for (uint32_t j = 0; j < m.n; j++) {
+            if (memcmp(m.list[j].h, hb, 16) == 0) {
+                m.list[j].fate = fate;
+                found = true;
+            }
+        }
+        if (!found) {
+            memcpy(m.list[m.n].h, hb, 16);
+            m.list[m.n].fate = fate;
+            m.n++;
+        }
     }
     m.migration_done = true;
     r = meta_write(&h, &m, false);

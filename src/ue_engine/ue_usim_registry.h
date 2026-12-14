@@ -111,7 +111,11 @@ enum usim_st_err usim_registry_setup_host(const struct usim_paths *p);
 
 /* The last step of a migration: records the hashes of the migrated and of
  * the excluded IMSIs (excluded = blocked) and sets "migration done". One
- * shot: USIM_ST_REGISTERED if migration is already done. */
+ * shot: USIM_ST_REGISTERED if migration is already done, or if an excluded
+ * IMSI has a registry entry (an entry-<h> name, whatever it is): a USIM
+ * that holds an entry is never blocked, so a rebuild can never lift a
+ * block (review I-1). A hash already listed gets its new fate (no
+ * duplicate). */
 enum usim_st_err usim_registry_migrate_commit(const struct usim_paths *p,
                                               const char *const *migrated, size_t n_migrated,
                                               const char *const *excluded, size_t n_excluded);

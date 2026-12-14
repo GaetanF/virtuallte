@@ -4757,6 +4757,48 @@ static void test_usim_evict_then_recover_refused_needs_new_secrets(void)
     tree_free(&t);
 }
 
+/* Review I-1 (the review's E8, module side): a USIM provisioned before
+ * the migration holds an entry; excluding it is refused, so it is never
+ * blocked with an entry, and a rebuild never lifts a block. */
+static void test_excluding_a_provisioned_usim_refused(void)
+{
+    struct tree t;
+    tree_new(&t);
+    tree_host(&t);
+    CHECK_EQ(prov_new(&t.p, IMSI1, ID1), USIM_ST_OK);
+    char *before = snap_tree(&t);
+    const char *exc1[] = { IMSI1 };
+    capture_start(&t);
+    CHECK_EQ(usim_registry_migrate_commit(&t.p, NULL, 0, exc1, 1), USIM_ST_REGISTERED);
+    const char *out = capture_end();
+    CHECK(strstr(out, "already provisioned") != NULL);
+    CHECK_TREE_SAME(&t, before);
+    struct usim_state *st = open_ok(&t.p, IMSI1, ID1);
+    if (st)
+        usim_state_close(st);
+    /* IMSI2, without an entry, is excluded (blocked); registry.meta lost
+     * and rebuilt: IMSI2 is not proven, its old secrets stay refused. */
+    const char *exc2[] = { IMSI2 };
+    CHECK_EQ(usim_registry_migrate_commit(&t.p, NULL, 0, exc2, 1), USIM_ST_OK);
+    CHECK_EQ(fate_of(&t, IMSI2), USIM_META_BLOCKED);
+    CHECK_EQ(fate_of(&t, IMSI1), USIM_META_KNOWN);
+    meta_remove(&t);
+    struct usim_rebuild_report rep;
+    CHECK_EQ(rebuild2(&t, &rep), USIM_ST_OK);
+    CHECK_EQ(rep.proven, 1);
+    CHECK_EQ(rep.unproven, 1);
+    st = open_ok(&t.p, IMSI1, ID1);
+    if (st)
+        usim_state_close(st);
+    st = NULL;
+    CHECK_EQ(usim_state_open(&st, &t.p2, IMSI2, ID2), USIM_ST_REGISTRY);
+    before = snap_tree(&t);
+    CHECK(prov_new(&t.p2, IMSI2, ID2) != USIM_ST_OK);
+    CHECK(prov(&t.p2, IMSI2, ID2, USIM_PROV_LAB_ZERO, NULL, NULL) != USIM_ST_OK);
+    CHECK_TREE_SAME(&t, before);
+    tree_free(&t);
+}
+
 /* Review M-1: no registry.meta and no entry is a host never set up: the
  * rebuild is refused and names setup-host, unless a configured USIM still
  * has its state file (then the registry was lost: rebuilt, every status
@@ -5291,6 +5333,7 @@ int main(void)
     RUN(test_reprovision_after_interrupted_release_completes);
     RUN(test_error_never_names_the_refused_verb);
     RUN(test_usim_evict_then_recover_refused_needs_new_secrets);
+    RUN(test_excluding_a_provisioned_usim_refused);
     RUN(test_rebuild_never_set_up_host_refused);
     RUN(test_rebuild_proves_entry_whose_state_dir_is_gone);
     RUN(test_diagnoses_name_no_refused_verb);
