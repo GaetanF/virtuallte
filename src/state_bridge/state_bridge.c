@@ -776,8 +776,6 @@ int state_bridge_usim_admin(enum state_bridge_usim_op op, const char *arg, char 
         if (rc == 0)
             LOG_WRN(SBRG, "usim_state: learned AKAv2 preferences reset (%s)",
                     arg ? "one realm" : "every realm");
-    } else if (op == SB_USIM_NEW_USIM && (!arg || strcmp(arg, cfg->sim.imsi))) {
-        rc = -EINVAL;
     } else if (!g_usim_state_dir[0]
 #ifdef USIM_STATE_TESTING
                && !g_usim_test_paths_set
@@ -785,8 +783,7 @@ int state_bridge_usim_admin(enum state_bridge_usim_op op, const char *arg, char 
                ) {
         rc = -ENODEV;
     } else {
-        struct usim_prov how = { .how = op == SB_USIM_NEW_USIM ? USIM_PROV_NEW_DECLARED
-                                                                : USIM_PROV_RECOVER };
+        struct usim_prov how = { .how = USIM_PROV_RECOVER };
 
         if (b->usim) {
             ue_engine_set_usim(&b->engine, NULL);
@@ -799,8 +796,7 @@ int state_bridge_usim_admin(enum state_bridge_usim_op op, const char *arg, char 
         rc = (int)usim_state_provision(&p, cfg->sim.imsi, b->usim_id, &how);
         usim_refusal_capture(NULL, 0);
         if (rc == 0)
-            LOG_WRN(SBRG, "usim_state: %s done by the administrator",
-                    op == SB_USIM_NEW_USIM ? "provision --new-usim" : "recover");
+            LOG_WRN(SBRG, "usim_state: recover done by the administrator");
         bridge_usim_open(b);
     }
     pthread_mutex_unlock(&b->engine_lock);

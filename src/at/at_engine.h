@@ -83,8 +83,9 @@ struct at_usim_info {
     bool akav2_unknown;
 };
 
-/* The USIM verbs a running daemon carries out itself (its own files). */
-enum at_usim_op { AT_USIM_NEW_USIM, AT_USIM_RECOVER, AT_USIM_AKA_RESET };
+/* The USIM verbs a running daemon carries out itself (its own files);
+ * provisioning is root's, never the daemon's (review I-2). */
+enum at_usim_op { AT_USIM_RECOVER, AT_USIM_AKA_RESET };
 
 struct at_ops {
     void (*view)(void *user, struct at_modem_view *v);

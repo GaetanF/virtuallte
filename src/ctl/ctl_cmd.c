@@ -1584,8 +1584,8 @@ static void usim_admin(struct ctl_client *c, const char *id, enum at_usim_op op,
     reply_result(c, id, &jw);
 }
 
-/* usim status | recover confirm | aka-reset [REALM] |
- * provision new-usim IMSI confirm */
+/* usim status | recover confirm | aka-reset [REALM]. Provisioning is
+ * root's, by virtuallte-usim on the host (review I-2): never the daemon's. */
 static void cmd_usim(struct ctl_client *c, const char *id, const char *args)
 {
     char buf[CTL_LINE_MAX], *w[ARGS_MAX];
@@ -1593,11 +1593,11 @@ static void cmd_usim(struct ctl_client *c, const char *id, const char *args)
     bool changes = n >= 1 && strcmp(w[0], "status");
 
     if (n < 1) {
-        reply_invalid(c, id, "usage: usim status|recover confirm|aka-reset [REALM]|"
-                      "provision new-usim IMSI confirm");
+        reply_invalid(c, id, "usage: usim status|recover confirm|aka-reset [REALM]");
         return;
     }
     if (!strcmp(w[0], "setup-host") || !strcmp(w[0], "migrate") ||
+        !strcmp(w[0], "provision") ||
         !strcmp(w[0], "reprovision") || !strcmp(w[0], "transfer") ||
         !strcmp(w[0], "evict") ||
         (!strcmp(w[0], "recover") && n >= 2 && !strcmp(w[1], "--rebuild-registry"))) {
@@ -1605,8 +1605,7 @@ static void cmd_usim(struct ctl_client *c, const char *id, const char *args)
                     "host, with the instance stopped where it says so");
         return;
     }
-    if (strcmp(w[0], "status") && strcmp(w[0], "recover") && strcmp(w[0], "aka-reset") &&
-        strcmp(w[0], "provision")) {
+    if (strcmp(w[0], "status") && strcmp(w[0], "recover") && strcmp(w[0], "aka-reset")) {
         reply_error(c, id, "unknown_command", "unknown usim command");
         return;
     }
@@ -1629,18 +1628,10 @@ static void cmd_usim(struct ctl_client *c, const char *id, const char *args)
             reply_invalid(c, id, "usage: usim recover confirm");
         else
             usim_admin(c, id, AT_USIM_RECOVER, NULL);
-    } else if (!strcmp(w[0], "aka-reset")) {
-        if (n > 2)
-            reply_invalid(c, id, "usage: usim aka-reset [REALM]");
-        else
-            usim_admin(c, id, AT_USIM_AKA_RESET, n == 2 ? w[1] : NULL);
-    } else if (n >= 2 && strcmp(w[1], "new-usim")) {
-        reply_error(c, id, "not_supported", "only provision new-usim goes through the "
-                    "daemon: --lab-zero-sqn is a root command (vlte usim, on the host)");
-    } else if (n != 4 || strcmp(w[3], "confirm")) {
-        reply_invalid(c, id, "usage: usim provision new-usim IMSI confirm");
+    } else if (n > 2) {
+        reply_invalid(c, id, "usage: usim aka-reset [REALM]");
     } else {
-        usim_admin(c, id, AT_USIM_NEW_USIM, w[2]);
+        usim_admin(c, id, AT_USIM_AKA_RESET, n == 2 ? w[1] : NULL);
     }
 }
 

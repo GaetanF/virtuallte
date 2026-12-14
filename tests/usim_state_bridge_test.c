@@ -500,11 +500,12 @@ static void test_bridge_new_error_when_command_changes(void)
     stop_bridge();
 }
 
-/* vlte usim through the daemon (S3-5e): provision --new-usim of the
- * configured IMSI, then the gate opens and the registration starts; a
- * second one is refused (no override); recover and aka-reset run on the
+/* vlte usim and the daemon (S3-5e, review I-2): provisioning is root's, by
+ * virtuallte-usim, with the daemon running; the daemon opens the state at
+ * the next request that needs a registration, and the gate opens; a second
+ * provisioning is refused; recover and aka-reset run on the
  * daemon's own state; status carries no id, SQN or RAND. */
-static void test_usim_provision_then_aka_allowed(void)
+static void test_usim_provisioned_by_root_then_aka_allowed(void)
 {
     char why[512];
     struct state_bridge_usim_info info;
@@ -516,19 +517,17 @@ static void test_usim_provision_then_aka_allowed(void)
     CHECK(state_bridge_usim_info(&info) == -ENOENT);
     CHECK(state_bridge_set_radio(true) == 0);
     CHECK(state_bridge_request_register() == -EACCES);
-    CHECK(state_bridge_usim_admin(SB_USIM_NEW_USIM, "208010123456780", why,
-                                  sizeof(why)) == -EINVAL);
-    CHECK(state_bridge_usim_admin(SB_USIM_NEW_USIM, cfg.sim.imsi, why, sizeof(why)) == 0);
+    CHECK(usim_tt_provision(&tt, &cfg) == USIM_ST_OK);
+    CHECK(state_bridge_request_register() == 0);
     CHECK_STR(state_bridge_usim_state(), "ok");
     CHECK(state_bridge_usim_info(&info) == 0);
     CHECK_STR(info.origin, "new-declared");
-    CHECK(state_bridge_request_register() == 0);
     w = pump(5000, true);
     CHECK(w.pdus >= 1);
-    /* No override. */
-    CHECK(state_bridge_usim_admin(SB_USIM_NEW_USIM, cfg.sim.imsi, why, sizeof(why)) ==
-          USIM_ST_REGISTERED);
-    CHECK(strstr(why, "no override") != NULL);
+    /* No override: while the daemon holds the state, root's second
+     * provisioning is refused on its lock; the module's no-override rule
+     * itself is tests/ue_usim_state_test.c's. */
+    CHECK(usim_tt_provision(&tt, &cfg) == USIM_ST_LOCKED);
     CHECK_STR(state_bridge_usim_state(), "ok");
     /* Recover on the daemon's own state: a conservative jump. */
     CHECK(state_bridge_usim_admin(SB_USIM_RECOVER, NULL, why, sizeof(why)) == 0);
@@ -721,7 +720,7 @@ int main(void)
     RUN(test_usim_state_error_in_status_and_event);
     RUN(test_host_sees_registration_failure);
     RUN(test_bridge_new_error_when_command_changes);
-    RUN(test_usim_provision_then_aka_allowed);
+    RUN(test_usim_provisioned_by_root_then_aka_allowed);
     if (failures) {
         fprintf(stderr, "usim_state_bridge_test: %d failure(s)\n", failures);
         return 1;

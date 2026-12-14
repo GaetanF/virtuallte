@@ -861,7 +861,7 @@ static void test_usim_verbs_peer_checks(void)
     EXPECT_HAS(exec(0, "7", "usim recover confirm"), "permission_denied");
     EXPECT_HAS(exec(0, "8", "usim aka-reset"), "permission_denied");
     EXPECT_HAS(exec(0, "9", "usim provision new-usim 001010000000001 confirm"),
-               "permission_denied");
+               "not_supported");
     assert(m.usim_calls == 0);
     as_peer(0, 0, 0);
     EXPECT_HAS(exec(0, "10", "usim recover confirm"), "\"ok\":true");
@@ -879,7 +879,7 @@ static void test_usim_verbs_refused_for_other_uid(void)
     EXPECT_HAS(exec(0, "2", "usim recover confirm"), "permission_denied");
     EXPECT_HAS(exec(0, "3", "usim aka-reset ims.example"), "permission_denied");
     EXPECT_HAS(exec(0, "4", "usim provision new-usim 001010000000001 confirm"),
-               "permission_denied");
+               "not_supported");
     assert(m.usim_calls == 0);
 }
 
@@ -910,32 +910,28 @@ static void test_usim_recover_requires_confirm(void)
     EXPECT_HAS(r, "reprovision --new-secrets");
 }
 
-static void test_usim_provision_registered_refused(void)
+/* Review I-2: provisioning is root's, by virtuallte-usim on the host; the
+ * daemon refuses every form of it, root's peer included, and never reaches
+ * the module. */
+static void test_usim_provision_never_through_the_daemon(void)
 {
     const char *r;
 
     reset();
     m.usim_state = "never_provisioned";
-    r = exec(0, "1", "usim provision new-usim 001010000000001");
-    EXPECT_HAS(r, "\"code\":\"invalid\"");
-    r = exec(0, "2", "usim provision lab-zero 001010000000001 confirm");
-    EXPECT_HAS(r, "\"code\":\"not_supported\"");
+    as_peer(0, 0, 0);
+    for (const char *line = "usim provision new-usim 001010000000001 confirm\0"
+                            "usim provision new-usim 001010000000001\0"
+                            "usim provision lab-zero 001010000000001 confirm\0";
+         *line; line += strlen(line) + 1) {
+        r = exec(0, "1", line);
+        EXPECT_HAS(r, "\"code\":\"not_supported\"");
+        EXPECT_HAS(r, "root command");
+    }
+    as_peer(0, geteuid(), getegid());
+    EXPECT_HAS(exec(0, "2", "usim provision new-usim 001010000000001 confirm"),
+               "not_supported");
     assert(m.usim_calls == 0);
-    m.usim_rc = 0;
-    m.usim_state = "ok";
-    r = exec(0, "3", "usim provision new-usim 001010000000001 confirm");
-    EXPECT_HAS(r, "\"usim_state\":\"ok\"");
-    assert(m.usim_op == AT_USIM_NEW_USIM && !strcmp(m.usim_arg, "001010000000001"));
-    m.usim_rc = 12;         /* USIM_ST_REGISTERED */
-    m.usim_why = "registered: imsi 001010000000001 is already registered; provision "
-                 "--new-usim refused (no override)";
-    r = exec(0, "4", "usim provision new-usim 001010000000001 confirm");
-    EXPECT_HAS(r, "\"code\":\"refused\"");
-    EXPECT_HAS(r, "no override");
-    /* Not this instance's IMSI. */
-    m.usim_rc = -EINVAL;
-    r = exec(0, "5", "usim provision new-usim 001010000000009 confirm");
-    EXPECT_HAS(r, "\"code\":\"invalid\"");
 }
 
 static void test_usim_aka_reset_realm(void)
@@ -1779,7 +1775,7 @@ int main(void)
     test_usim_verbs_peer_checks();
     test_usim_verbs_refused_for_other_uid();
     test_usim_recover_requires_confirm();
-    test_usim_provision_registered_refused();
+    test_usim_provision_never_through_the_daemon();
     test_usim_aka_reset_realm();
     test_usim_root_verbs_not_through_the_daemon();
     test_tick_idle_before_subscribe();

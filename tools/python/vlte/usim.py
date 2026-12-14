@@ -2,11 +2,10 @@
 
 Through the instance's control socket (the daemon's own state, as its uid,
 behind the daemon's peer check):
-  status, aka-reset [REALM], and while the instance runs, recover confirm and
-  provision --new-usim IMSI confirm.
+  status, aka-reset [REALM], and while the instance runs, recover confirm.
 On the host, by virtuallte-usim (never setuid; root where it says so):
-  setup-host, provision --new-usim|--lab-zero-sqn IMSI confirm (instance
-  stopped), reprovision --new-secrets confirm, recover confirm (instance
+  setup-host, provision --new-usim|--lab-zero-sqn IMSI confirm (root: it
+  records the USIM in registry.meta first, review I-2), reprovision --new-secrets confirm, recover confirm (instance
   stopped), recover --rebuild-registry confirm, transfer INSTANCE confirm,
   evict IMSI confirm, migrate --sqn-file FILE [--exclude IMSI]...
   [--semantics-verified-by NOTE] confirm.
@@ -38,7 +37,7 @@ VERIFIED_SEMANTICS = frozenset()
 
 USAGE = """usage: vlte usim status
        vlte usim aka-reset [REALM]
-       vlte usim provision --new-usim IMSI confirm
+       vlte usim provision --new-usim IMSI confirm            (root)
        vlte usim provision --lab-zero-sqn IMSI confirm        (root, lab only)
        vlte usim recover confirm
        vlte usim recover --rebuild-registry confirm           (root)
@@ -204,12 +203,8 @@ def v_provision(args, words):
     if not IMSI_RE.match(imsi):
         raise UsimError(2, "provision: one IMSI (digits), never a list or a pattern")
     name, conf = _instance_conf(args, imsi)
-    if how == "--new-usim" and _live(name):
-        res = _ctl(name, ["usim", "provision", "new-usim", imsi, "confirm"],
-                   args.timeout)
-        _print(args, res, "provisioned (new-declared): usim_state %s"
-               % res.get("usim_state"))
-        return 0
+    # Root's, through virtuallte-usim only (review I-2): the daemon never
+    # provisions; a running one opens the state at its next radio on.
     return run_admin(["provision", how, imsi, "confirm"], [(name, conf)], args.state_dir)
 
 

@@ -205,8 +205,7 @@ static int op_usim_info(void *u, struct at_usim_info *out)
 static int op_usim_admin(void *u, enum at_usim_op op, const char *arg, char *why, size_t cap)
 {
     (void)u;
-    return state_bridge_usim_admin(op == AT_USIM_NEW_USIM ? SB_USIM_NEW_USIM :
-                                   op == AT_USIM_RECOVER ? SB_USIM_RECOVER : SB_USIM_AKA_RESET,
+    return state_bridge_usim_admin(op == AT_USIM_RECOVER ? SB_USIM_RECOVER : SB_USIM_AKA_RESET,
                                    arg, why, cap);
 }
 

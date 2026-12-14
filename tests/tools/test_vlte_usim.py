@@ -505,6 +505,18 @@ class UsimHost(unittest.TestCase):
                                code=1)
 
 
+    def test_usim_new_usim_is_roots_and_never_the_daemons(self):
+        """Review I-2: provision --new-usim is a root verb of virtuallte-usim;
+        with the instance running, vlte does not route it to the daemon."""
+        self.setup_host()
+        self.refused_unchanged("usim", "provision", "--new-usim", IMSI1, "confirm",
+                               env=self.not_root(), code=1)
+        with FakeServer(self.run_dir, "ue1", responses={}) as srv:
+            self.vlte("usim", "provision", "--new-usim", IMSI1, "confirm", ok=True)
+        self.assertNotIn("usim provision new-usim %s confirm" % IMSI1, list(srv.requests))
+        self.assertEqual(len(self.entries()), 1)
+
+
 class ProductionAdmin(unittest.TestCase):
     def test_production_admin_has_no_test_seam(self):
         """virtuallte-usim (the installed one) never reads the test

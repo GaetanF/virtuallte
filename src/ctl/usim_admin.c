@@ -6,7 +6,7 @@
  *
  *   virtuallte-usim [--config FILE --instance NAME [--state-dir DIR]]... VERB
  *     setup-host                                       root
- *     provision --new-usim IMSI confirm                root or the instance's uid
+ *     provision --new-usim IMSI confirm                root (review I-2)
  *     provision --lab-zero-sqn IMSI confirm            root, lab only
  *     reprovision --new-secrets confirm                root
  *     recover confirm                                  root or the instance's uid
@@ -272,7 +272,7 @@ static int verb(int argc, char **argv)
         bool lab = !strcmp(argv[1], "--lab-zero-sqn");
         if (!lab && strcmp(argv[1], "--new-usim"))
             return usage();
-        if (lab && need_root(v))
+        if (need_root(v))
             return 1;
         if (!(in = one(argv[2])))
             return 2;
@@ -462,11 +462,12 @@ int main(int argc, char **argv)
         }
         return 0;
     }
-    /* Root's verbs are refused before anything is read or created. */
+    /* Root's verbs are refused before anything is read or created. Only
+     * recover is the instance's own (provision --new-usim is root's since
+     * review I-2). */
     const char *v = argv[i];
-    bool lab = argc - i > 1 && !strcmp(argv[i + 1], "--lab-zero-sqn");
     bool rebuild = argc - i > 1 && !strcmp(argv[i + 1], "--rebuild-registry");
-    bool user_verb = (!strcmp(v, "provision") && !lab) || (!strcmp(v, "recover") && !rebuild);
+    bool user_verb = !strcmp(v, "recover") && !rebuild;
     if (!user_verb && need_root(v))
         return 1;
     for (size_t k = 0; k < g_n; k++) {

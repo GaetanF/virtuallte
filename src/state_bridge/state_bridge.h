@@ -73,13 +73,14 @@ struct state_bridge_usim_info {
     bool learn_pending, reduced_sync, akav2_unknown;
 };
 int state_bridge_usim_info(struct state_bridge_usim_info *out);
-/* The USIM verbs the daemon carries out itself, as its own uid: provision
- * --new-usim (arg: the IMSI, which must be the configured one), recover,
- * aka-reset (arg: a realm, or NULL for all). 0 done; > 0 the module's
- * enum usim_st_err, its diagnosis in why; -EINVAL another IMSI, -ENOENT
- * aka-reset without an open state, -ENODEV no SIM or no bridge. The state
- * is opened again afterwards (a change logs and publishes). EP0 thread. */
-enum state_bridge_usim_op { SB_USIM_NEW_USIM, SB_USIM_RECOVER, SB_USIM_AKA_RESET };
+/* The USIM verbs the daemon carries out itself, as its own uid: recover,
+ * aka-reset (arg: a realm, or NULL for all). Provisioning is root's, by
+ * virtuallte-usim (review I-2); the state it writes is opened at the next
+ * host request that needs a registration. 0 done; > 0 the module's enum
+ * usim_st_err, its diagnosis in why; -ENOENT aka-reset without an open
+ * state, -ENODEV no SIM or no bridge. The state is opened again afterwards
+ * (a change logs and publishes). EP0 thread. */
+enum state_bridge_usim_op { SB_USIM_RECOVER, SB_USIM_AKA_RESET };
 int state_bridge_usim_admin(enum state_bridge_usim_op op, const char *arg, char *why,
                             size_t cap);
 
