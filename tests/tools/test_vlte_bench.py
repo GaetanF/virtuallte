@@ -362,6 +362,7 @@ class ProductionPathsTest(unittest.TestCase):
             src = f.read()
         for word in ("STATE_DIRECTORY", "XDG_STATE_HOME", "state_dir",
                      "usim-registry", "usim_registry", "usim-locks",
+                     "/run/virtuallte-usim",
                      "USIM_STATE_TESTING", "registry_dir", "lock_dir"):
             self.assertNotIn(word, src)
 

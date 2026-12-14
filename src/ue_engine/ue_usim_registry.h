@@ -64,8 +64,11 @@ const char *usim_origin_name(enum usim_origin o);
 #define USIM_REGISTRY_DIR "/Library/Application Support/VirtualLTE/usim-registry"
 #define USIM_LOCK_DIR     "/Library/Application Support/VirtualLTE/usim-locks"
 #else
-#define USIM_REGISTRY_DIR "/var/lib/virtuallte/usim-registry"
-#define USIM_LOCK_DIR     "/run/virtuallte/usim"
+/* Outside /var/lib/virtuallte/ and /run/virtuallte/, where systemd manages
+ * each instance's StateDirectory= and RuntimeDirectory= (virtuallte/%i):
+ * no instance name can reach these (design §9.8, note 2026-12-14). */
+#define USIM_REGISTRY_DIR "/var/lib/virtuallte-usim-registry"
+#define USIM_LOCK_DIR     "/run/virtuallte-usim"
 #endif
 
 /* SEQ is 43 bits (TS 33.102 Annex C profile 2). */

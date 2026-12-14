@@ -4,6 +4,9 @@
 # remove or rename it), nothing for "other". Members of virtuallte-usim run
 # non-root daemons. The registry is never an instance's StateDirectory=, so
 # `systemctl clean` of an instance cannot remove it. registry.meta is made
-# by `vlte usim setup-host`, never by the package.
-d /var/lib/virtuallte/usim-registry 3770 root virtuallte-usim -
-d /run/virtuallte/usim 3770 root virtuallte-usim -
+# by `vlte usim setup-host`, never by the package. Both live outside
+# /var/lib/virtuallte/ and /run/virtuallte/, where systemd creates and
+# removes each instance's directories (virtuallte/%i): an instance's name
+# can never designate them.
+d /var/lib/virtuallte-usim-registry 3770 root virtuallte-usim -
+d /run/virtuallte-usim 3770 root virtuallte-usim -

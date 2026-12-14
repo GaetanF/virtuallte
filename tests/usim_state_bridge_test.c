@@ -745,8 +745,20 @@ static void test_production_refuses_other_bases(void)
 
     _Static_assert(sizeof(struct usim_paths) == sizeof(const char *),
                    "production struct usim_paths holds the state directory only");
-    CHECK(strcmp(USIM_REGISTRY_DIR, "/var/lib/virtuallte/usim-registry") == 0 ||
-          strcmp(USIM_REGISTRY_DIR, "/Library/Application Support/VirtualLTE/usim-registry") == 0);
+#ifdef __APPLE__
+    CHECK_STR(USIM_REGISTRY_DIR, "/Library/Application Support/VirtualLTE/usim-registry");
+    CHECK_STR(USIM_LOCK_DIR, "/Library/Application Support/VirtualLTE/usim-locks");
+#else
+    CHECK_STR(USIM_REGISTRY_DIR, "/var/lib/virtuallte-usim-registry");
+    CHECK_STR(USIM_LOCK_DIR, "/run/virtuallte-usim");
+#endif
+    /* Never inside an instance's systemd directories (RuntimeDirectory=
+     * and StateDirectory=virtuallte/%i): an instance named after them
+     * would remove them when it stops (review I3). */
+    CHECK(strncmp(USIM_REGISTRY_DIR, "/var/lib/virtuallte/", 20) != 0 &&
+          strncmp(USIM_REGISTRY_DIR, "/run/virtuallte/", 16) != 0);
+    CHECK(strncmp(USIM_LOCK_DIR, "/var/lib/virtuallte/", 20) != 0 &&
+          strncmp(USIM_LOCK_DIR, "/run/virtuallte/", 16) != 0);
 
     tmp_new();
     snprintf(conf, sizeof(conf), "%s/u.conf", tmp_root);
@@ -924,8 +936,12 @@ static void test_unit_has_single_state_directory_and_registry_rw_path(void)
     CHECK(count_lines(u, "StateDirectory=virtuallte/%i") == 1);
     /* The state directory is the module's: 0700, owned by the daemon. */
     CHECK(count_lines(u, "StateDirectoryMode=0700") == 1);
-    CHECK(count_lines(u, "ReadWritePaths=/var/lib/virtuallte/usim-registry /run/virtuallte/usim")
+    /* "-": a missing shared directory lets the daemon start and report
+     * the refusal, instead of failing the unit with 226/NAMESPACE. */
+    CHECK(count_lines(u, "ReadWritePaths=-/var/lib/virtuallte-usim-registry -/run/virtuallte-usim")
           == 1);
+    CHECK(strstr(u, "/var/lib/virtuallte/usim") == NULL);
+    CHECK(strstr(u, "/run/virtuallte/usim") == NULL);
     /* The registry is never an instance's StateDirectory=: a systemctl
      * clean of one instance cannot remove it. */
     CHECK(strstr(u, "StateDirectory=virtuallte/usim") == NULL);
@@ -938,9 +954,9 @@ static void test_unit_tmpfiles_sysusers_text(void)
 
     CHECK(t != NULL);
     if (t) {
-        CHECK(count_lines(t, "d /var/lib/virtuallte/usim-registry 3770 root virtuallte-usim -")
+        CHECK(count_lines(t, "d /var/lib/virtuallte-usim-registry 3770 root virtuallte-usim -")
               == 1);
-        CHECK(count_lines(t, "d /run/virtuallte/usim 3770 root virtuallte-usim -") == 1);
+        CHECK(count_lines(t, "d /run/virtuallte-usim 3770 root virtuallte-usim -") == 1);
         CHECK(count_prefix(t, "d ") == 2);
     }
     const char *s = slurp("packaging/virtuallte-usim.sysusers");

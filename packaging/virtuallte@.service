@@ -52,9 +52,12 @@ ReadWritePaths=/run/virtuallte
 StateDirectory=virtuallte/%i
 StateDirectoryMode=0700
 # The host-wide USIM registry and USIM locks (virtuallte-usim.tmpfiles,
-# group virtuallte-usim.sysusers): canonical paths, never a StateDirectory=,
-# so that cleaning an instance cannot remove them.
-ReadWritePaths=/var/lib/virtuallte/usim-registry /run/virtuallte/usim
+# group virtuallte-usim.sysusers): canonical paths outside every instance's
+# StateDirectory= and RuntimeDirectory=, so that no instance (whatever its
+# name) can clean or remove them. "-": when one is missing the daemon still
+# starts and reports the refused USIM state, instead of failing with
+# 226/NAMESPACE.
+ReadWritePaths=-/var/lib/virtuallte-usim-registry -/run/virtuallte-usim
 LogsDirectory=virtuallte
 LogsDirectoryMode=0750
 # Keep /dev/raw-gadget accessible (default DevicePolicy=auto); do not set
