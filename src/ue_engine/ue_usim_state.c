@@ -1,0 +1,990 @@
+/* ue_usim_state: the durable state of the virtual USIM. See ue_usim_state.h. */
+#include "ue_usim_state.h"
+#include "ue_usim_sqn.h"
+#include "common/log.h"
+#include "common/vlte_crypto.h"
+
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/file.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
+
+#define STATE_MAGIC  "VLTEUSIM"
+#define STATE_V1     1u
+#define SOURCE_MAX   64
+#define RING_ITEM    23u
+#define LEARN_ITEM   ((USIM_NAI_MAX + 1) * 2)
+#define STATE_SIZE   (16u + 16u + 16u + 8u + SOURCE_MAX + 8u + 8u + USIM_SQN_ARRAY * 8u + 8u + \
+                      USIM_RAND_RING * RING_ITEM + 8u + USIM_LEARNED_MAX * LEARN_ITEM + 32u)
+
+struct ring_item {
+    uint8_t rand[16];
+    uint8_t sqn[6];
+    uint8_t use;
+};
+
+struct learned {
+    char impi[USIM_NAI_MAX + 1];
+    char realm[USIM_NAI_MAX + 1];
+};
+
+/* The content of usim-<h>.state. */
+struct sfile {
+    uint8_t  id[16];
+    char     imsi[USIM_IMSI_MAX + 1];
+    uint8_t  origin;
+    char     source[SOURCE_MAX];
+    uint64_t declared_at;
+    uint64_t generation;
+    struct usim_sqn sqn;
+    uint8_t  ring_head;
+    uint8_t  ring_n;
+    struct ring_item ring[USIM_RAND_RING];
+    uint8_t  n_learned;
+    struct learned learned[USIM_LEARNED_MAX];
+};
+
+struct usim_state {
+    struct usim_host host;
+    char     name[33];
+    int      sd_fd;
+    int      inst_fd;
+    int      lock_fd;
+    struct usim_entry entry;
+    struct sfile s;
+    bool     learn_pending;
+    bool     reduced_sync;
+    bool     reduced_warned;
+    bool     failed_closed;
+};
+
+/* --------------------------------------------------------------- format */
+
+static void put64(uint8_t *p, uint64_t v)
+{
+    for (int i = 0; i < 8; i++)
+        p[i] = (uint8_t)(v >> (8 * i));
+}
+
+static uint64_t get64(const uint8_t *p)
+{
+    uint64_t v = 0;
+    for (int i = 7; i >= 0; i--)
+        v = (v << 8) | p[i];
+    return v;
+}
+
+static uint64_t sqn_seq(const uint8_t sqn[6])
+{
+    uint64_t v = 0;
+    for (int i = 0; i < 6; i++)
+        v = (v << 8) | sqn[i];
+    return v >> USIM_SQN_IND_BITS;
+}
+
+static uint64_t seq_max(const struct usim_sqn *q)
+{
+    uint64_t m = 0;
+    for (unsigned i = 0; i < USIM_SQN_ARRAY; i++)
+        if (q->seq_ms[i] > m)
+            m = q->seq_ms[i];
+    return m;
+}
+
+static void seq_fill(struct usim_sqn *q, uint64_t seq)
+{
+    for (unsigned i = 0; i < USIM_SQN_ARRAY; i++)
+        q->seq_ms[i] = seq;
+}
+
+static void state_encode(const struct sfile *s, uint8_t b[STATE_SIZE])
+{
+    memset(b, 0, STATE_SIZE);
+    memcpy(b, STATE_MAGIC, 8);
+    b[8] = STATE_V1;                /* u32 LE */
+    b[12] = (uint8_t)(STATE_SIZE & 0xff);
+    b[13] = (uint8_t)(STATE_SIZE >> 8);
+    size_t o = 16;
+    memcpy(b + o, s->id, 16);
+    o += 16;
+    memcpy(b + o, s->imsi, strnlen(s->imsi, USIM_IMSI_MAX));
+    o += 16;
+    b[o] = s->origin;
+    o += 8;
+    memcpy(b + o, s->source, strnlen(s->source, SOURCE_MAX - 1));
+    o += SOURCE_MAX;
+    put64(b + o, s->declared_at);
+    o += 8;
+    put64(b + o, s->generation);
+    o += 8;
+    for (unsigned i = 0; i < USIM_SQN_ARRAY; i++, o += 8)
+        put64(b + o, s->sqn.seq_ms[i]);
+    b[o] = s->ring_head;
+    b[o + 1] = s->ring_n;
+    o += 8;
+    for (unsigned i = 0; i < USIM_RAND_RING; i++, o += RING_ITEM) {
+        memcpy(b + o, s->ring[i].rand, 16);
+        memcpy(b + o + 16, s->ring[i].sqn, 6);
+        b[o + 22] = s->ring[i].use;
+    }
+    b[o] = s->n_learned;
+    o += 8;
+    for (unsigned i = 0; i < USIM_LEARNED_MAX; i++, o += LEARN_ITEM) {
+        memcpy(b + o, s->learned[i].impi, strnlen(s->learned[i].impi, USIM_NAI_MAX));
+        memcpy(b + o + USIM_NAI_MAX + 1, s->learned[i].realm,
+               strnlen(s->learned[i].realm, USIM_NAI_MAX));
+    }
+    if (vlte_crypto_sha256(b, o, b + o) != 0)
+        memset(b + o, 0, 32);       /* never matches: refused when read */
+}
+
+static enum usim_st_err state_decode(const uint8_t *b, size_t n, struct sfile *s)
+{
+    uint8_t d[32];
+    if (n < 16 || memcmp(b, STATE_MAGIC, 8) != 0)
+        return USIM_ST_CORRUPT;
+    if (b[8] != STATE_V1 || b[9] || b[10] || b[11])
+        return USIM_ST_VERSION;
+    if (n != STATE_SIZE || (size_t)(b[12] | b[13] << 8 | b[14] << 16 | b[15] << 24) != n)
+        return USIM_ST_CORRUPT;
+    if (vlte_crypto_sha256(b, n - 32, d) != 0 || memcmp(d, b + n - 32, 32) != 0)
+        return USIM_ST_CORRUPT;
+    memset(s, 0, sizeof(*s));
+    size_t o = 16;
+    memcpy(s->id, b + o, 16);
+    o += 16;
+    memcpy(s->imsi, b + o, 16);
+    o += 16;
+    s->origin = b[o];
+    o += 8;
+    memcpy(s->source, b + o, SOURCE_MAX);
+    o += SOURCE_MAX;
+    s->declared_at = get64(b + o);
+    o += 8;
+    s->generation = get64(b + o);
+    o += 8;
+    for (unsigned i = 0; i < USIM_SQN_ARRAY; i++, o += 8) {
+        s->sqn.seq_ms[i] = get64(b + o);
+        if (s->sqn.seq_ms[i] >= USIM_SEQ_LIMIT)
+            return USIM_ST_CORRUPT;
+    }
+    s->ring_head = b[o];
+    s->ring_n = b[o + 1];
+    o += 8;
+    for (unsigned i = 0; i < USIM_RAND_RING; i++, o += RING_ITEM) {
+        memcpy(s->ring[i].rand, b + o, 16);
+        memcpy(s->ring[i].sqn, b + o + 16, 6);
+        s->ring[i].use = b[o + 22];
+    }
+    s->n_learned = b[o];
+    o += 8;
+    for (unsigned i = 0; i < USIM_LEARNED_MAX; i++, o += LEARN_ITEM) {
+        memcpy(s->learned[i].impi, b + o, USIM_NAI_MAX + 1);
+        memcpy(s->learned[i].realm, b + o + USIM_NAI_MAX + 1, USIM_NAI_MAX + 1);
+        if (s->learned[i].impi[USIM_NAI_MAX] || s->learned[i].realm[USIM_NAI_MAX])
+            return USIM_ST_CORRUPT;
+    }
+    if (s->imsi[USIM_IMSI_MAX] || s->source[SOURCE_MAX - 1] || s->origin > USIM_ORIGIN_LAB_ZERO ||
+        s->ring_head >= USIM_RAND_RING || s->ring_n > USIM_RAND_RING ||
+        s->n_learned > USIM_LEARNED_MAX)
+        return USIM_ST_CORRUPT;
+    return USIM_ST_OK;
+}
+
+/* -------------------------------------------------------------- identity */
+
+int usim_state_identity(const uint8_t k[16], const char *imsi, const uint8_t opc[16],
+                        uint8_t id[16])
+{
+    static const uint8_t tag[] = "VirtualLTE/usim-id";
+    if (!k || !opc || !id || !usim_imsi_ok(imsi))
+        return -1;
+    uint8_t sep[3] = { 0x00, 0x01, (uint8_t)strlen(imsi) }, olen = 16, mac[32];
+    struct vlte_iov iov[5] = {
+        { tag, sizeof(tag) - 1 }, { sep, 3 }, { (const uint8_t *)imsi, strlen(imsi) },
+        { &olen, 1 }, { opc, 16 },
+    };
+    if (vlte_crypto_hmac_sha256(k, 16, iov, 5, mac) != 0)
+        return -1;
+    memcpy(id, mac, 16);
+    vlte_crypto_cleanse(mac, sizeof(mac));
+    return 0;
+}
+
+/* ------------------------------------------------------- shared pieces */
+
+static void state_name(const char name[33], char out[48])
+{
+    snprintf(out, 48, "usim-%s.state", name);
+}
+
+/* Opens (creating it 0700 if missing) the instance's state directory: owned
+ * by the effective uid, nothing for group or other. */
+static enum usim_st_err open_state_dir(const char *path, int *out)
+{
+    int fd = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0 && errno == ENOENT) {
+        if (mkdir(path, 0700) != 0 && errno != EEXIST)
+            return errno == EACCES ? USIM_ST_PERM : USIM_ST_IO;
+        fd = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        if (fd >= 0)
+            fchmod(fd, 0700);
+    }
+    if (fd < 0)
+        return errno == EACCES || errno == ELOOP || errno == ENOTDIR ? USIM_ST_PERM : USIM_ST_IO;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || st.st_uid != geteuid() || (st.st_mode & (S_IRWXG | S_IRWXO))) {
+        close(fd);
+        LOG_ERR(ENGINE, "usim_state: perm: the state directory %s must be 0700 and owned by "
+                "uid %u", path, (unsigned)geteuid());
+        return USIM_ST_PERM;
+    }
+    *out = fd;
+    return USIM_ST_OK;
+}
+
+/* usim-<h>.lock in the state directory: the stable instance lock. */
+static enum usim_st_err lock_instance(int sd_fd, const char name[33], int *out)
+{
+    char ln[48];
+    snprintf(ln, sizeof(ln), "usim-%s.lock", name);
+    if (USIM_T_POINT(UT_LOCK_INSTANCE))
+        return USIM_ST_IO;
+    int fd = openat(sd_fd, ln, O_RDONLY | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (fd < 0)
+        return errno == ELOOP || errno == EACCES ? USIM_ST_PERM : USIM_ST_IO;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_uid != geteuid()) {
+        close(fd);
+        return USIM_ST_PERM;
+    }
+    if (flock(fd, LOCK_EX | LOCK_NB) != 0) {
+        close(fd);
+        return errno == EWOULDBLOCK ? USIM_ST_LOCKED : USIM_ST_IO;
+    }
+    *out = fd;
+    return USIM_ST_OK;
+}
+
+static bool state_exists(int sd_fd, const char name[33])
+{
+    char sn[48];
+    struct stat st;
+    state_name(name, sn);
+    return fstatat(sd_fd, sn, &st, AT_SYMLINK_NOFOLLOW) == 0;
+}
+
+/* Reads usim-<h>.state: LOST (absent), PERM, VERSION, CORRUPT or OK. */
+static enum usim_st_err state_read(int sd_fd, const char name[33], struct sfile *s)
+{
+    char sn[48];
+    uint8_t *b = NULL;
+    size_t n = 0;
+    struct stat st;
+    state_name(name, sn);
+    if (usim_read_at(sd_fd, sn, &b, &n, STATE_SIZE, &st) != 0)
+        return errno == ENOENT ? USIM_ST_LOST
+             : errno == ELOOP || errno == EACCES || errno == EINVAL ? USIM_ST_PERM
+             : USIM_ST_CORRUPT;
+    enum usim_st_err r;
+    if (st.st_uid != geteuid() || (st.st_mode & (S_IRWXG | S_IRWXO)))
+        r = USIM_ST_PERM;
+    else
+        r = state_decode(b, n, s);
+    vlte_crypto_cleanse(b, n);
+    free(b);
+    return r;
+}
+
+/* The lock-<h> path must still name the locked inode. */
+static bool lock_guard(struct usim_host *h, const char name[33], int lock_fd, bool *failed)
+{
+    if (*failed)
+        return false;
+    if (usim_lock_unchanged(h, name, lock_fd))
+        return true;
+    *failed = true;
+    LOG_ERR(ENGINE, "usim_state: lock_replaced: lock-%s changed under this instance; "
+            "no authentication until restart", name);
+    return false;
+}
+
+/* Steps 3-4: temporary, sync, rename, directory sync; lock checked before
+ * and after. */
+static enum usim_st_err state_write(struct usim_host *h, const char name[33], int sd_fd,
+                                    int lock_fd, const struct sfile *s, bool *reduced,
+                                    bool *failed)
+{
+    char sn[48], tmp[56];
+    uint8_t b[STATE_SIZE];
+    if (!lock_guard(h, name, lock_fd, failed))
+        return USIM_ST_LOCK_REPLACED;
+    state_name(name, sn);
+    snprintf(tmp, sizeof(tmp), "%s.tmp", sn);
+    state_encode(s, b);
+    enum usim_st_err r = USIM_ST_IO;
+    if (USIM_T_POINT(UT_STATE_TMP))
+        goto out;
+    int fd = openat(sd_fd, tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (fd < 0 && errno == EEXIST && unlinkat(sd_fd, tmp, 0) == 0)
+        fd = openat(sd_fd, tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (fd < 0)
+        goto out;
+    bool ok = fchmod(fd, 0600) == 0 && usim_write_all(fd, b, sizeof(b)) == 0 &&
+              usim_sync_file(fd, UT_STATE_SYNC, reduced) == 0;
+    close(fd);
+    if (!ok || USIM_T_POINT(UT_STATE_RENAME) || renameat(sd_fd, tmp, sd_fd, sn) != 0) {
+        unlinkat(sd_fd, tmp, 0);
+        goto out;
+    }
+    if (usim_sync_dir(sd_fd, UT_STATE_DIR_SYNC, reduced) != 0)
+        goto out;
+    r = lock_guard(h, name, lock_fd, failed) ? USIM_ST_OK : USIM_ST_LOCK_REPLACED;
+out:
+    vlte_crypto_cleanse(b, sizeof(b));
+    if (r == USIM_ST_IO)
+        LOG_ERR(ENGINE, "usim_state: usim_state_io: writing the USIM state failed (errno %d); "
+                "nothing is sent", errno);
+    return r;
+}
+
+/* Step 1, or a lease set by provisioning. */
+static enum usim_st_err lease_write(struct usim_host *h, const char name[33], int lock_fd,
+                                    const struct usim_entry *e, bool create, bool *reduced,
+                                    bool *failed)
+{
+    if (!lock_guard(h, name, lock_fd, failed))
+        return USIM_ST_LOCK_REPLACED;
+    enum usim_st_err r = create ? usim_entry_create(h, name, e, reduced)
+                                : usim_entry_update(h, name, e, reduced);
+    if (r == USIM_ST_IO)
+        LOG_ERR(ENGINE, "usim_state: usim_state_io: writing the registry entry failed; "
+                "nothing is sent");
+    if (r == USIM_ST_OK && !lock_guard(h, name, lock_fd, failed))
+        r = USIM_ST_LOCK_REPLACED;
+    return r;
+}
+
+static void warn_reduced(struct usim_state *st)
+{
+    if (st->reduced_sync && !st->reduced_warned) {
+        st->reduced_warned = true;
+        LOG_WRN(ENGINE, "usim_state: reduced_sync: the directory does not accept F_FULLFSYNC; "
+                "fsync only (reduced durability guarantee)");
+    }
+}
+
+/* Takes both locks, in order, and opens the host. Common to open and
+ * provision. Logs the refusal. */
+struct ctx {
+    struct usim_host host;
+    char  name[33];
+    int   sd_fd, inst_fd, lock_fd;
+    struct usim_meta meta;
+    bool  meta_ok;
+};
+
+static void ctx_close(struct ctx *c)
+{
+    if (c->lock_fd >= 0)
+        close(c->lock_fd);
+    if (c->inst_fd >= 0)
+        close(c->inst_fd);
+    if (c->sd_fd >= 0)
+        close(c->sd_fd);
+    usim_meta_free(&c->meta);
+    usim_host_close(&c->host);
+    c->lock_fd = c->inst_fd = c->sd_fd = -1;
+}
+
+static enum usim_st_err ctx_open(struct ctx *c, const struct usim_paths *p, const char *imsi)
+{
+    memset(c, 0, sizeof(*c));
+    c->sd_fd = c->inst_fd = c->lock_fd = -1;
+    c->host.reg_dfd = c->host.lock_dfd = -1;
+    usim_state_name(imsi, c->name);
+    enum usim_st_err r = open_state_dir(p->state_dir, &c->sd_fd);
+    if (r == USIM_ST_OK)
+        r = lock_instance(c->sd_fd, c->name, &c->inst_fd);
+    if (r == USIM_ST_LOCKED)
+        LOG_ERR(ENGINE, "usim_state: locked: imsi %s is in use by another instance of %s",
+                imsi, p->state_dir);
+    if (r != USIM_ST_OK)
+        return r;
+    r = usim_host_open(p, &c->host);
+    if (r == USIM_ST_OK)
+        r = usim_meta_read(&c->host, &c->meta);
+    if (r == USIM_ST_MIGRATION_PENDING) {
+        bool states = state_exists(c->sd_fd, c->name) ||
+                      (c->host.reg_dfd >= 0 && usim_registry_has_entries(&c->host));
+        if (states) {
+            LOG_ERR(ENGINE, "usim_state: registry: registry.meta is missing while USIM states "
+                    "exist: run vlte usim recover (root)");
+            return USIM_ST_REGISTRY;
+        }
+        LOG_ERR(ENGINE, "usim_state: migration_pending: this host is not set up for durable "
+                "USIM state: run vlte usim setup-host, then vlte usim migrate or "
+                "vlte usim provision --new-usim");
+        return r;
+    }
+    if (r == USIM_ST_REGISTRY) {
+        LOG_ERR(ENGINE, "usim_state: registry: registry.meta is invalid: "
+                "run vlte usim recover (root)");
+        return r;
+    }
+    if (r != USIM_ST_OK)
+        return r;
+    c->meta_ok = true;
+    r = usim_lock_usim(&c->host, c->name, &c->lock_fd);
+    if (r == USIM_ST_LOCKED)
+        LOG_ERR(ENGINE, "usim_state: locked: imsi %s is in use by another instance", imsi);
+    if (r != USIM_ST_OK)
+        return r;
+    unsigned foreign = usim_entry_tmp_cleanup(&c->host, c->name);
+    if (foreign)
+        LOG_WRN(ENGINE, "usim_state: %u temporary registry file(s) of another uid left for "
+                "imsi %s", foreign, imsi);
+    char sn[48], tmp[56];
+    state_name(c->name, sn);
+    snprintf(tmp, sizeof(tmp), "%s.tmp", sn);
+    unlinkat(c->sd_fd, tmp, 0);
+    return USIM_ST_OK;
+}
+
+/* Reads the entry and checks lock-<h>'s owner against it. */
+static enum usim_st_err ctx_entry(struct ctx *c, const char *imsi, struct usim_entry *e,
+                                  bool *have)
+{
+    uid_t owner = 0;
+    enum usim_st_err r = usim_entry_read(&c->host, c->name, e, &owner);
+    *have = r == USIM_ST_OK;
+    if (r == USIM_ST_FOREIGN_OWNER) {
+        LOG_ERR(ENGINE, "usim_state: foreign_owner: the registry entry of imsi %s belongs to "
+                "uid %u: run vlte usim transfer (root), or vlte usim evict if it is not "
+                "this USIM's", imsi, (unsigned)owner);
+        return r;
+    }
+    if (r != USIM_ST_OK && r != USIM_ST_NEVER_PROVISIONED)
+        return r;
+    enum usim_st_err o = usim_lock_check_owner(&c->host, c->lock_fd, *have, owner);
+    if (o != USIM_ST_OK) {
+        LOG_ERR(ENGINE, "usim_state: foreign_owner: lock-%s belongs to another uid", c->name);
+        return o;
+    }
+    return r;
+}
+
+static enum usim_st_err dir_identity(int sd_fd, const char *path, struct usim_entry *e)
+{
+    char real[PATH_MAX];
+    struct stat st;
+    if (!realpath(path, real) || strlen(real) >= USIM_DIR_MAX || fstat(sd_fd, &st) != 0)
+        return USIM_ST_PERM;
+    memset(e->state_dir, 0, sizeof(e->state_dir));
+    memcpy(e->state_dir, real, strlen(real));
+    e->dir_dev = (uint64_t)st.st_dev;
+    e->dir_ino = (uint64_t)st.st_ino;
+    return USIM_ST_OK;
+}
+
+/* ------------------------------------------------------------------ open */
+
+enum usim_st_err usim_state_open(struct usim_state **out, const struct usim_paths *p,
+                                 const char *imsi, const uint8_t id[16])
+{
+    if (!out || !p || !p->state_dir || p->state_dir[0] != '/' || !usim_imsi_ok(imsi) || !id)
+        return USIM_ST_BASE;
+    *out = NULL;
+    struct ctx c;
+    struct usim_entry e, here;
+    bool have;
+    enum usim_st_err r = ctx_open(&c, p, imsi);
+    if (r != USIM_ST_OK)
+        goto fail;
+    if (usim_meta_fate(&c.meta, c.name) == USIM_META_BLOCKED) {
+        LOG_ERR(ENGINE, "usim_state: blocked: imsi %s was excluded at migration: "
+                "vlte usim reprovision --new-secrets (or, lab only, "
+                "vlte usim provision --lab-zero-sqn)", imsi);
+        r = USIM_ST_BLOCKED;
+        goto fail;
+    }
+    r = ctx_entry(&c, imsi, &e, &have);
+    if (r == USIM_ST_NEVER_PROVISIONED) {
+        if (state_exists(c.sd_fd, c.name)) {
+            LOG_ERR(ENGINE, "usim_state: registry: imsi %s has a state but no registry entry: "
+                    "run vlte usim recover", imsi);
+            r = USIM_ST_REGISTRY;
+        } else {
+            LOG_ERR(ENGINE, "usim_state: never_provisioned: imsi %s has no USIM state: "
+                    "vlte usim provision --new-usim (a USIM never used anywhere) or "
+                    "vlte usim migrate (a USIM already used)", imsi);
+        }
+        goto fail;
+    }
+    if (r == USIM_ST_REGISTRY)
+        LOG_ERR(ENGINE, "usim_state: registry: the registry entry of imsi %s is unreadable: "
+                "run vlte usim recover (root)", imsi);
+    if (r != USIM_ST_OK)
+        goto fail;
+    if (!vlte_crypto_equal(e.id, id, 16)) {
+        LOG_ERR(ENGINE, "usim_state: identity: the configured K/OPc of imsi %s do not match "
+                "its registered USIM: vlte usim reprovision --new-secrets", imsi);
+        r = USIM_ST_IDENTITY;
+        goto fail;
+    }
+    r = dir_identity(c.sd_fd, p->state_dir, &here);
+    if (r != USIM_ST_OK)
+        goto fail;
+    if (strcmp(here.state_dir, e.state_dir) != 0 || here.dir_dev != e.dir_dev ||
+        here.dir_ino != e.dir_ino) {
+        LOG_ERR(ENGINE, "usim_state: moved: imsi %s is registered with another state "
+                "directory: vlte usim transfer (root) or vlte usim recover", imsi);
+        r = USIM_ST_MOVED;
+        goto fail;
+    }
+    struct usim_state *st = calloc(1, sizeof(*st));
+    if (!st) {
+        r = USIM_ST_IO;
+        goto fail;
+    }
+    r = state_read(c.sd_fd, c.name, &st->s);
+    if (r == USIM_ST_OK && (!vlte_crypto_equal(st->s.id, id, 16) || strcmp(st->s.imsi, imsi)))
+        r = USIM_ST_IDENTITY;
+    if (r == USIM_ST_LOST || r == USIM_ST_CORRUPT || r == USIM_ST_VERSION)
+        LOG_ERR(ENGINE, "usim_state: %s: the USIM state of imsi %s is %s: run vlte usim "
+                "recover", usim_st_err_name(r), imsi,
+                r == USIM_ST_LOST ? "missing" : "invalid");
+    else if (r == USIM_ST_IDENTITY)
+        LOG_ERR(ENGINE, "usim_state: identity: the USIM state of imsi %s is another USIM's: "
+                "run vlte usim recover", imsi);
+    if (r != USIM_ST_OK) {
+        free(st);
+        goto fail;
+    }
+    st->host = c.host;
+    memcpy(st->name, c.name, sizeof(st->name));
+    st->sd_fd = c.sd_fd;
+    st->inst_fd = c.inst_fd;
+    st->lock_fd = c.lock_fd;
+    st->entry = e;
+    usim_meta_free(&c.meta);
+    /* B <= max SEQ_MS: extend the lease before any AKA. */
+    uint64_t m = seq_max(&st->s.sqn);
+    if (st->entry.lease <= m) {
+        struct usim_entry ne = st->entry;
+        ne.lease = usim_lease_bound(m);
+        ne.generation++;
+        if (ne.lease <= m) {
+            LOG_ERR(ENGINE, "usim_state: exhausted: imsi %s has no sequence numbers left: "
+                    "vlte usim reprovision --new-secrets", imsi);
+            r = USIM_ST_EXHAUSTED;
+        } else {
+            r = lease_write(&st->host, st->name, st->lock_fd, &ne, false, &st->reduced_sync,
+                            &st->failed_closed);
+            if (r == USIM_ST_OK)
+                st->entry = ne;
+        }
+        if (r != USIM_ST_OK) {
+            usim_state_close(st);
+            return r;
+        }
+    }
+    warn_reduced(st);
+    LOG_INF(ENGINE, "usim_state: imsi %s opened (origin %s)", imsi,
+            usim_origin_name((enum usim_origin)st->s.origin));
+    *out = st;
+    return USIM_ST_OK;
+fail:
+    ctx_close(&c);
+    return r;
+}
+
+void usim_state_close(struct usim_state *st)
+{
+    if (!st)
+        return;
+    if (st->lock_fd >= 0)
+        close(st->lock_fd);
+    if (st->inst_fd >= 0)
+        close(st->inst_fd);
+    if (st->sd_fd >= 0)
+        close(st->sd_fd);
+    usim_host_close(&st->host);
+    vlte_crypto_cleanse(st, sizeof(*st));
+    free(st);
+}
+
+/* ------------------------------------------------------------- provision */
+
+static const char *how_name(enum usim_prov_how how)
+{
+    switch (how) {
+    case USIM_PROV_NEW_DECLARED:           return "provision --new-usim";
+    case USIM_PROV_RECOVER:                return "recover";
+    case USIM_PROV_REPROVISION_NEW_SECRETS: return "reprovision --new-secrets";
+    case USIM_PROV_MIGRATE:                return "migrate";
+    case USIM_PROV_LAB_ZERO:               return "provision --lab-zero-sqn";
+    }
+    return "?";
+}
+
+enum usim_st_err usim_state_provision(const struct usim_paths *p, const char *imsi,
+                                      const uint8_t id[16], const struct usim_prov *how)
+{
+    if (!p || !p->state_dir || p->state_dir[0] != '/' || !usim_imsi_ok(imsi) || !id || !how ||
+        how->how > USIM_PROV_LAB_ZERO)
+        return USIM_ST_BASE;
+    if (how->how == USIM_PROV_MIGRATE &&
+        (!how->sqn_ms || !how->source || !how->source[0] || strlen(how->source) >= SOURCE_MAX))
+        return USIM_ST_BASE;
+    struct ctx c;
+    struct usim_entry e, ne;
+    struct sfile s, old;
+    bool have, have_old = false, red = false, failed = false, release = false;
+    enum usim_st_err r = ctx_open(&c, p, imsi);
+    if (r != USIM_ST_OK)
+        goto out;
+    int fate = usim_meta_fate(&c.meta, c.name);
+    if (how->how == USIM_PROV_MIGRATE && c.meta.migration_done) {
+        LOG_ERR(ENGINE, "usim_state: migrate refused: migration is already done on this host");
+        r = USIM_ST_REGISTERED;
+        goto out;
+    }
+    r = ctx_entry(&c, imsi, &e, &have);
+    if (r == USIM_ST_REGISTRY && how->how == USIM_PROV_RECOVER)
+        r = USIM_ST_NEVER_PROVISIONED;          /* an unreadable entry: B unknown */
+    else if (r == USIM_ST_REGISTRY)
+        LOG_ERR(ENGINE, "usim_state: registry: the registry entry of imsi %s is unreadable: "
+                "run vlte usim recover (root)", imsi);
+    if (r != USIM_ST_OK && r != USIM_ST_NEVER_PROVISIONED)
+        goto out;
+    bool entry_file = r == USIM_ST_OK;
+    if (!entry_file) {
+        char en[48];
+        struct stat sb;
+        snprintf(en, sizeof(en), "entry-%s", c.name);
+        entry_file = fstatat(c.host.reg_dfd, en, &sb, AT_SYMLINK_NOFOLLOW) == 0;
+    }
+    have_old = state_read(c.sd_fd, c.name, &old) == USIM_ST_OK &&
+               vlte_crypto_equal(old.id, id, 16) && !strcmp(old.imsi, imsi);
+    bool state_file = state_exists(c.sd_fd, c.name);
+
+    memset(&s, 0, sizeof(s));
+    memset(&ne, 0, sizeof(ne));
+    uint64_t seed = 0, lease = USIM_LEASE_STEP;
+    enum usim_origin origin = USIM_ORIGIN_NEW_DECLARED;
+    switch (how->how) {
+    case USIM_PROV_NEW_DECLARED:
+    case USIM_PROV_LAB_ZERO:
+    case USIM_PROV_MIGRATE:
+        if (have) {
+            LOG_ERR(ENGINE, "usim_state: registered: imsi %s is already registered; %s refused "
+                    "(no override): vlte usim recover or reprovision --new-secrets", imsi,
+                    how_name(how->how));
+            r = USIM_ST_REGISTERED;
+            goto out;
+        }
+        if (fate == USIM_META_BLOCKED && how->how != USIM_PROV_LAB_ZERO) {
+            LOG_ERR(ENGINE, "usim_state: blocked: imsi %s was excluded at migration: "
+                    "vlte usim reprovision --new-secrets", imsi);
+            r = USIM_ST_BLOCKED;
+            goto out;
+        }
+        if (fate == USIM_META_MIGRATED && how->how == USIM_PROV_NEW_DECLARED) {
+            LOG_ERR(ENGINE, "usim_state: registered: imsi %s was covered by the migration; "
+                    "provision --new-usim refused", imsi);
+            r = USIM_ST_REGISTERED;
+            goto out;
+        }
+        if (state_file) {
+            LOG_ERR(ENGINE, "usim_state: registry: imsi %s has a state but no registry entry: "
+                    "run vlte usim recover", imsi);
+            r = USIM_ST_REGISTRY;
+            goto out;
+        }
+        if (how->how == USIM_PROV_MIGRATE) {
+            origin = USIM_ORIGIN_MIGRATED;
+            seed = sqn_seq(how->sqn_ms);
+            lease = usim_lease_bound(seed);
+            snprintf(s.source, sizeof(s.source), "%s", how->source);
+        } else if (how->how == USIM_PROV_LAB_ZERO) {
+            origin = USIM_ORIGIN_LAB_ZERO;
+            release = fate == USIM_META_BLOCKED;
+        }
+        break;
+    case USIM_PROV_REPROVISION_NEW_SECRETS:
+        if (have && vlte_crypto_equal(e.id, id, 16)) {
+            LOG_ERR(ENGINE, "usim_state: identity: reprovision --new-secrets needs a changed "
+                    "K or OPc for imsi %s", imsi);
+            r = USIM_ST_IDENTITY;
+            goto out;
+        }
+        if (!have && !entry_file && fate != USIM_META_BLOCKED) {
+            LOG_ERR(ENGINE, "usim_state: never_provisioned: imsi %s is not registered", imsi);
+            r = USIM_ST_NEVER_PROVISIONED;
+            goto out;
+        }
+        origin = USIM_ORIGIN_REPROVISIONED;
+        release = fate == USIM_META_BLOCKED;
+        break;
+    case USIM_PROV_RECOVER:
+        if (fate == USIM_META_BLOCKED) {
+            r = USIM_ST_BLOCKED;
+            goto out;
+        }
+        origin = USIM_ORIGIN_RECOVERED;
+        if (have) {
+            if (!vlte_crypto_equal(e.id, id, 16)) {
+                LOG_ERR(ENGINE, "usim_state: identity: the registry entry of imsi %s is "
+                        "another USIM's", imsi);
+                r = USIM_ST_IDENTITY;
+                goto out;
+            }
+            seed = e.lease;
+            lease = seed + USIM_LEASE_STEP;
+            if (lease > USIM_SEQ_LIMIT)
+                lease = USIM_SEQ_LIMIT;
+            if (seed >= USIM_SEQ_LIMIT) {
+                r = USIM_ST_EXHAUSTED;
+                goto out;
+            }
+        } else {
+            bool src = false;
+            uint64_t m = 0;
+            if (have_old) {
+                m = seq_max(&old.sqn);
+                src = true;
+            }
+            if (how->sqn_ms) {
+                uint64_t q = sqn_seq(how->sqn_ms);
+                m = !src || q > m ? q : m;
+                src = true;
+            }
+            if (!src) {
+                LOG_ERR(ENGINE, "usim_state: registry: imsi %s: the registry entry is lost and "
+                        "no SQN source is readable: recovery refused; "
+                        "vlte usim reprovision --new-secrets", imsi);
+                r = USIM_ST_REGISTRY;
+                goto out;
+            }
+            seed = m + USIM_RECOVER_GAP;
+            if (seed >= USIM_SEQ_LIMIT) {
+                r = USIM_ST_EXHAUSTED;
+                goto out;
+            }
+            lease = usim_lease_bound(seed);
+            LOG_WRN(ENGINE, "usim_state: imsi %s: registry entry lost; the lost reservation is "
+                    "unknown: sequence numbers jump by 2^20", imsi);
+        }
+        LOG_WRN(ENGINE, "usim_state: imsi %s recovered; %u learned AKAv2 preference(s) lost",
+                imsi, have_old ? (unsigned)old.n_learned : 0u);
+        break;
+    }
+
+    /* The entry (lease) first, then the state: a crash in between leaves a
+     * lost state, which recover handles with the lease known. */
+    ne.origin = (uint8_t)origin;
+    memcpy(ne.id, id, 16);
+    snprintf(ne.imsi, sizeof(ne.imsi), "%s", imsi);
+    ne.declared_at = (uint64_t)time(NULL);
+    ne.lease = lease;
+    ne.generation = have ? e.generation + 1 : 1;
+    r = dir_identity(c.sd_fd, p->state_dir, &ne);
+    if (r != USIM_ST_OK)
+        goto out;
+    r = lease_write(&c.host, c.name, c.lock_fd, &ne, !entry_file, &red, &failed);
+    if (r != USIM_ST_OK)
+        goto out;
+    memcpy(s.id, id, 16);
+    snprintf(s.imsi, sizeof(s.imsi), "%s", imsi);
+    s.origin = (uint8_t)origin;
+    s.declared_at = ne.declared_at;
+    s.generation = have_old ? old.generation + 1 : 1;
+    seq_fill(&s.sqn, seed);
+    r = state_write(&c.host, c.name, c.sd_fd, c.lock_fd, &s, &red, &failed);
+    if (r != USIM_ST_OK)
+        goto out;
+    if (release) {
+        r = usim_meta_set_fate(&c.host, c.name, USIM_META_MIGRATED);
+        if (r != USIM_ST_OK)
+            goto out;
+    }
+    if (how->how == USIM_PROV_LAB_ZERO)
+        LOG_WRN(ENGINE, "usim_state: imsi %s provisioned lab-zero (lab only): replays of its "
+                "old NAS challenges become possible", imsi);
+    else if (how->how == USIM_PROV_REPROVISION_NEW_SECRETS)
+        LOG_WRN(ENGINE, "usim_state: imsi %s reprovisioned with new secrets", imsi);
+    else
+        LOG_INF(ENGINE, "usim_state: imsi %s: %s done", imsi, how_name(how->how));
+    if (red)
+        LOG_WRN(ENGINE, "usim_state: reduced_sync: fsync only on this file system");
+out:
+    vlte_crypto_cleanse(&old, sizeof(old));
+    ctx_close(&c);
+    return r;
+}
+
+/* ---------------------------------------------------- challenge and accept */
+
+static bool rand_seen(const struct usim_state *st, const uint8_t rand[16])
+{
+    for (unsigned i = 0; i < st->s.ring_n; i++)
+        if (memcmp(st->s.ring[i].rand, rand, 16) == 0)
+            return true;
+    return false;
+}
+
+enum usim_chal usim_state_check(struct usim_state *st, const uint8_t rand[16],
+                                const uint8_t sqn[6], uint8_t sqn_ms[6])
+{
+    if (!st || !rand || !sqn)
+        return USIM_CHAL_SYNC_FAILURE;
+    enum usim_sqn_verdict v = usim_sqn_check(&st->s.sqn, sqn);
+    if (sqn_ms)
+        usim_sqn_ms(&st->s.sqn, sqn_ms);
+    if (v != USIM_SQN_FRESH)
+        return USIM_CHAL_SYNC_FAILURE;
+    return rand_seen(st, rand) ? USIM_CHAL_RAND_SEEN : USIM_CHAL_FRESH;
+}
+
+enum usim_st_err usim_state_accept(struct usim_state *st, const uint8_t rand[16],
+                                   const uint8_t sqn[6], enum usim_use use)
+{
+    if (!st || !rand || !sqn)
+        return USIM_ST_BASE;
+    if (st->failed_closed)
+        return USIM_ST_LOCK_REPLACED;
+    if (usim_state_check(st, rand, sqn, NULL) != USIM_CHAL_FRESH)
+        return USIM_ST_BASE;
+    uint64_t seq = sqn_seq(sqn);
+    if (seq >= USIM_SEQ_LIMIT - 1) {
+        LOG_ERR(ENGINE, "usim_state: exhausted: no sequence number left after this one; "
+                "AKA refused: vlte usim reprovision --new-secrets");
+        return USIM_ST_EXHAUSTED;
+    }
+    /* 1. The lease. */
+    if (seq >= st->entry.lease) {
+        uint64_t m = seq_max(&st->s.sqn);
+        struct usim_entry ne = st->entry;
+        ne.lease = usim_lease_bound(seq > m ? seq : m);
+        ne.generation++;
+        if (seq >= ne.lease)
+            return USIM_ST_EXHAUSTED;
+        enum usim_st_err r = lease_write(&st->host, st->name, st->lock_fd, &ne, false,
+                                         &st->reduced_sync, &st->failed_closed);
+        warn_reduced(st);
+        if (r != USIM_ST_OK)
+            return r;
+        st->entry = ne;
+    }
+    /* 2. Memory: stays advanced if the write fails. */
+    if (USIM_T_POINT(UT_RECORD))
+        return USIM_ST_IO;
+    usim_sqn_record(&st->s.sqn, sqn);
+    struct ring_item *it = &st->s.ring[st->s.ring_head];
+    memcpy(it->rand, rand, 16);
+    memcpy(it->sqn, sqn, 6);
+    it->use = (uint8_t)use;
+    st->s.ring_head = (uint8_t)((st->s.ring_head + 1) % USIM_RAND_RING);
+    if (st->s.ring_n < USIM_RAND_RING)
+        st->s.ring_n++;
+    st->s.generation++;
+    /* 3-4. The state file. */
+    enum usim_st_err r = state_write(&st->host, st->name, st->sd_fd, st->lock_fd, &st->s,
+                                     &st->reduced_sync, &st->failed_closed);
+    warn_reduced(st);
+    if (r == USIM_ST_OK)
+        st->learn_pending = false;
+    return r;
+}
+
+/* ---------------------------------------------------------------- learned */
+
+static int learned_find(const struct usim_state *st, const char *impi, const char *realm)
+{
+    for (unsigned i = 0; i < st->s.n_learned; i++)
+        if (!strcmp(st->s.learned[i].impi, impi) && !strcmp(st->s.learned[i].realm, realm))
+            return (int)i;
+    return -1;
+}
+
+bool usim_state_akav2_learned(struct usim_state *st, const char *impi, const char *realm)
+{
+    if (!st || !impi || !realm)
+        return false;
+    return learned_find(st, impi, realm) >= 0;
+}
+
+enum usim_st_err usim_state_learn_akav2(struct usim_state *st, const char *impi, const char *realm)
+{
+    if (!st || !impi || !realm || !impi[0] || !realm[0])
+        return USIM_ST_BASE;
+    if (st->failed_closed)
+        return USIM_ST_LOCK_REPLACED;
+    if (strlen(impi) > USIM_NAI_MAX || strlen(realm) > USIM_NAI_MAX)
+        return USIM_ST_EXHAUSTED;
+    if (learned_find(st, impi, realm) >= 0 && !st->learn_pending)
+        return USIM_ST_OK;
+    if (learned_find(st, impi, realm) < 0) {
+        if (st->s.n_learned >= USIM_LEARNED_MAX) {
+            LOG_WRN(ENGINE, "usim_state: the learned AKAv2 table is full (%d)", USIM_LEARNED_MAX);
+            return USIM_ST_EXHAUSTED;
+        }
+        struct learned *l = &st->s.learned[st->s.n_learned++];
+        snprintf(l->impi, sizeof(l->impi), "%s", impi);
+        snprintf(l->realm, sizeof(l->realm), "%s", realm);
+    }
+    st->s.generation++;
+    enum usim_st_err r = state_write(&st->host, st->name, st->sd_fd, st->lock_fd, &st->s,
+                                     &st->reduced_sync, &st->failed_closed);
+    warn_reduced(st);
+    st->learn_pending = r != USIM_ST_OK;
+    if (r != USIM_ST_OK)
+        LOG_ERR(ENGINE, "usim_state: usim_state_io: the learned AKAv2 preference is kept in "
+                "memory only (pending, not durable)");
+    return r;
+}
+
+enum usim_st_err usim_state_forget_aka(struct usim_state *st, const char *realm)
+{
+    if (!st)
+        return USIM_ST_BASE;
+    if (st->failed_closed)
+        return USIM_ST_LOCK_REPLACED;
+    struct sfile n = st->s;
+    unsigned k = 0;
+    for (unsigned i = 0; i < n.n_learned; i++)
+        if (realm && strcmp(n.learned[i].realm, realm))
+            n.learned[k++] = n.learned[i];
+    for (unsigned i = k; i < USIM_LEARNED_MAX; i++)
+        memset(&n.learned[i], 0, sizeof(n.learned[i]));
+    n.n_learned = (uint8_t)k;
+    n.generation++;
+    enum usim_st_err r = state_write(&st->host, st->name, st->sd_fd, st->lock_fd, &n,
+                                     &st->reduced_sync, &st->failed_closed);
+    warn_reduced(st);
+    if (r == USIM_ST_OK) {
+        st->s = n;
+        st->learn_pending = false;
+    }
+    return r;
+}
+
+void usim_state_get_info(struct usim_state *st, struct usim_state_info *out)
+{
+    memset(out, 0, sizeof(*out));
+    if (!st)
+        return;
+    out->generation = st->s.generation;
+    out->origin = (enum usim_origin)st->s.origin;
+    out->n_rand = st->s.ring_n;
+    out->n_learned = st->s.n_learned;
+    out->learn_pending = st->learn_pending;
+    out->reduced_sync = st->reduced_sync;
+}

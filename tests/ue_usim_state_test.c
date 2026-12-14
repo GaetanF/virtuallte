@@ -1,0 +1,2964 @@
+/* ue_usim_state: the durable USIM freshness state, the host registry and the
+ * locks (radio-ipsec-design.md 9.8). Built with -DUSIM_STATE_TESTING: every
+ * test has its own tree under $TMPDIR (registry, locks, state directories).
+ *
+ * Tests that need other uids run only as root (forked children switch to
+ * the test uids TUID_A, TUID_B, TUID_C); otherwise they print
+ * "SKIP <name>: <reason>". When the group virtuallte-usim exists and this
+ * process is a member, the trees use it; otherwise the effective gid stands
+ * for it. */
+#define _GNU_SOURCE     /* memmem */
+#include "../src/ue_engine/ue_usim_state.h"
+#include "../src/ue_engine/ue_usim_sqn.h"
+#include "../src/ue_engine/ue_nas_security.h"
+#include "../src/common/vlte_crypto.h"
+#include "../src/common/log.h"
+
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <grp.h>
+#include <limits.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/file.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+static int failures;
+static int skipped;
+static const char *current_test = "?";
+
+#define CHECK(cond)                                                          \
+    do {                                                                     \
+        if (!(cond)) {                                                       \
+            fprintf(stderr, "%s:%d: %s: CHECK failed: %s\n", __FILE__,      \
+                    __LINE__, current_test, #cond);                          \
+            failures++;                                                      \
+        }                                                                    \
+    } while (0)
+
+#define CHECK_EQ(a, b)                                                       \
+    do {                                                                     \
+        long long _a = (long long)(a), _b = (long long)(b);                  \
+        if (_a != _b) {                                                      \
+            fprintf(stderr, "%s:%d: %s: CHECK failed: %s == %s (%lld vs %lld)\n", \
+                    __FILE__, __LINE__, current_test, #a, #b, _a, _b);       \
+            failures++;                                                      \
+        }                                                                    \
+    } while (0)
+
+#define RUN(t)                     \
+    do {                           \
+        current_test = #t;         \
+        usim_test_reset();         \
+        t();                       \
+    } while (0)
+
+#define TUID_A 61001
+#define TUID_B 61002
+#define TUID_C 61003
+
+static void skip(const char *why)
+{
+    printf("SKIP %s: %s\n", current_test, why);
+    skipped++;
+}
+
+static bool need_root(void)
+{
+    if (geteuid() == 0)
+        return true;
+    skip("not root (needs the test uids 61001-61003)");
+    return false;
+}
+
+/* ---------------------------------------------------------------- helpers */
+
+static size_t unhex(const char *s, uint8_t *out, size_t cap)
+{
+    size_t n = strlen(s) / 2;
+    if (n > cap)
+        abort();
+    for (size_t i = 0; i < n; i++) {
+        unsigned v;
+        if (sscanf(s + 2 * i, "%2x", &v) != 1)
+            abort();
+        out[i] = (uint8_t)v;
+    }
+    return n;
+}
+
+static void hex(const uint8_t *b, size_t n, char *out)
+{
+    for (size_t i = 0; i < n; i++)
+        sprintf(out + 2 * i, "%02x", b[i]);
+}
+
+/* TS 35.208 test set 1. */
+#define SET1_K    "465b5ce8b199b49faa5f0a2ee238a6bc"
+#define SET1_OPC  "cd63cb71954a9f4e48a5994e37a02baf"
+#define IMSI1 "001010000000001"
+#define IMSI2 "001010000000002"
+#define IMSI3 "001010000000003"
+
+static uint8_t K1[16], OPC1[16], ID1[16], ID2[16], ID3[16], IDX[16];
+
+static void sqn_of(uint64_t seq, unsigned ind, uint8_t sqn[6])
+{
+    uint64_t v = (seq << USIM_SQN_IND_BITS) | ind;
+    for (int i = 5; i >= 0; i--) {
+        sqn[i] = (uint8_t)(v & 0xff);
+        v >>= 8;
+    }
+}
+
+static void rand_of(uint32_t n, uint8_t rand[16])
+{
+    memset(rand, 0xa5, 16);
+    rand[0] = (uint8_t)(n >> 24);
+    rand[1] = (uint8_t)(n >> 16);
+    rand[2] = (uint8_t)(n >> 8);
+    rand[3] = (uint8_t)n;
+}
+
+struct tree {
+    char root[PATH_MAX];
+    char reg[PATH_MAX];
+    char locks[PATH_MAX];
+    char sd[PATH_MAX];       /* state directory of instance 1 */
+    char sd2[PATH_MAX];      /* state directory of instance 2 */
+    struct usim_paths p;     /* -> sd */
+    struct usim_paths p2;    /* -> sd2 */
+};
+
+static gid_t g_gid;
+
+static gid_t test_gid(void)
+{
+    struct group *gr = getgrnam(USIM_GROUP);
+    if (gr) {
+        gid_t gs[256];
+        int n = getgroups(256, gs);
+        for (int i = 0; i < n; i++)
+            if (gs[i] == gr->gr_gid)
+                return gr->gr_gid;
+        if (getegid() == gr->gr_gid || geteuid() == 0)
+            return gr->gr_gid;
+    }
+    return getegid();
+}
+
+static void mkdir_shared(const char *path)
+{
+    if (mkdir(path, 0700) != 0)
+        abort();
+    if (chown(path, (uid_t)-1, g_gid) != 0)
+        abort();
+    if (chmod(path, 03770) != 0)
+        abort();
+}
+
+static void tree_new(struct tree *t)
+{
+    const char *tmp = getenv("TMPDIR");
+    if (!tmp || !*tmp)
+        tmp = "/tmp";
+    memset(t, 0, sizeof(*t));
+    snprintf(t->root, sizeof(t->root), "%s/usim-state-test.XXXXXX", tmp);
+    if (!mkdtemp(t->root)) {
+        perror("mkdtemp");
+        abort();
+    }
+    if (geteuid() == 0)
+        chmod(t->root, 0711);
+    snprintf(t->reg, sizeof(t->reg), "%s/reg", t->root);
+    snprintf(t->locks, sizeof(t->locks), "%s/locks", t->root);
+    snprintf(t->sd, sizeof(t->sd), "%s/sd1", t->root);
+    snprintf(t->sd2, sizeof(t->sd2), "%s/sd2", t->root);
+    mkdir_shared(t->reg);
+    mkdir_shared(t->locks);
+    struct usim_paths p = {
+        .state_dir = t->sd, .registry_dir = t->reg, .lock_dir = t->locks,
+        .usim_gid = g_gid, .meta_uid = geteuid(),
+    };
+    t->p = p;
+    t->p2 = p;
+    t->p2.state_dir = t->sd2;
+}
+
+static int rm_tree(const char *path)
+{
+    struct stat st;
+    if (lstat(path, &st) != 0)
+        return 0;
+    if (S_ISDIR(st.st_mode)) {
+        chmod(path, 0700);
+        DIR *d = opendir(path);
+        if (d) {
+            struct dirent *de;
+            while ((de = readdir(d))) {
+                if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, ".."))
+                    continue;
+                char sub[PATH_MAX];
+                snprintf(sub, sizeof(sub), "%s/%s", path, de->d_name);
+                rm_tree(sub);
+            }
+            closedir(d);
+        }
+        return rmdir(path);
+    }
+    return unlink(path);
+}
+
+static void tree_free(struct tree *t)
+{
+    rm_tree(t->root);
+}
+
+static void tree_host(struct tree *t)
+{
+    CHECK_EQ(usim_registry_setup_host(&t->p), USIM_ST_OK);
+}
+
+static enum usim_st_err prov(const struct usim_paths *p, const char *imsi, const uint8_t *id,
+                             enum usim_prov_how how, const uint8_t *sqn, const char *src)
+{
+    struct usim_prov pr = { .how = how, .sqn_ms = sqn, .source = src };
+    return usim_state_provision(p, imsi, id, &pr);
+}
+
+static enum usim_st_err prov_new(const struct usim_paths *p, const char *imsi, const uint8_t *id)
+{
+    return prov(p, imsi, id, USIM_PROV_NEW_DECLARED, NULL, NULL);
+}
+
+static void path_in(char *out, const char *dir, const char *prefix, const char *imsi,
+                    const char *suffix)
+{
+    char h[33];
+    usim_state_name(imsi, h);
+    snprintf(out, PATH_MAX, "%s/%s%s%s", dir, prefix, h, suffix);
+}
+
+static void state_path(char *out, const char *sd, const char *imsi)
+{
+    path_in(out, sd, "usim-", imsi, ".state");
+}
+
+static void entry_path(char *out, const struct tree *t, const char *imsi)
+{
+    path_in(out, t->reg, "entry-", imsi, "");
+}
+
+static void lock_path(char *out, const struct tree *t, const char *imsi)
+{
+    path_in(out, t->locks, "lock-", imsi, "");
+}
+
+static ssize_t read_file(const char *path, uint8_t *buf, size_t cap)
+{
+    int fd = open(path, O_RDONLY);
+    if (fd < 0)
+        return -1;
+    ssize_t n = read(fd, buf, cap);
+    close(fd);
+    return n;
+}
+
+static int write_file(const char *path, const uint8_t *buf, size_t n, mode_t mode)
+{
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, mode);
+    if (fd < 0)
+        return -1;
+    ssize_t w = write(fd, buf, n);
+    close(fd);
+    return w == (ssize_t)n ? 0 : -1;
+}
+
+static bool file_exists(const char *path)
+{
+    struct stat st;
+    return lstat(path, &st) == 0;
+}
+
+static unsigned count_prefix(const char *dir, const char *prefix)
+{
+    unsigned n = 0;
+    DIR *d = opendir(dir);
+    if (!d)
+        return 0;
+    struct dirent *de;
+    while ((de = readdir(d)))
+        if (!strncmp(de->d_name, prefix, strlen(prefix)))
+            n++;
+    closedir(d);
+    return n;
+}
+
+/* Reads the entry through the module, with the uid of this process. */
+static enum usim_st_err entry_of(const struct tree *t, const char *imsi, struct usim_entry *e)
+{
+    struct usim_host h;
+    char name[33];
+    uid_t owner;
+    usim_state_name(imsi, name);
+    enum usim_st_err r = usim_host_open(&t->p, &h);
+    if (r != USIM_ST_OK)
+        return r;
+    r = usim_entry_read(&h, name, e, &owner);
+    usim_host_close(&h);
+    return r;
+}
+
+static uint64_t lease_of(const struct tree *t, const char *imsi)
+{
+    struct usim_entry e;
+    if (entry_of(t, imsi, &e) != USIM_ST_OK)
+        return 0;
+    return e.lease;
+}
+
+static void set_lease(const struct tree *t, const char *imsi, uint64_t lease)
+{
+    struct usim_host h;
+    struct usim_entry e;
+    char name[33];
+    uid_t owner;
+    bool red = false;
+    usim_state_name(imsi, name);
+    CHECK_EQ(usim_host_open(&t->p, &h), USIM_ST_OK);
+    CHECK_EQ(usim_entry_read(&h, name, &e, &owner), USIM_ST_OK);
+    e.lease = lease;
+    CHECK_EQ(usim_entry_update(&h, name, &e, &red), USIM_ST_OK);
+    usim_host_close(&h);
+}
+
+static struct usim_state *open_ok(const struct usim_paths *p, const char *imsi, const uint8_t *id)
+{
+    struct usim_state *st = NULL;
+    enum usim_st_err r = usim_state_open(&st, p, imsi, id);
+    CHECK_EQ(r, USIM_ST_OK);
+    return r == USIM_ST_OK ? st : NULL;
+}
+
+/* Provisions IMSI1 (new) in t->sd and opens it. */
+static struct usim_state *fresh(struct tree *t)
+{
+    tree_new(t);
+    tree_host(t);
+    CHECK_EQ(prov_new(&t->p, IMSI1, ID1), USIM_ST_OK);
+    return open_ok(&t->p, IMSI1, ID1);
+}
+
+static enum usim_chal chk(struct usim_state *st, uint32_t r, uint64_t seq, unsigned ind)
+{
+    uint8_t rand[16], sqn[6], ms[6];
+    rand_of(r, rand);
+    sqn_of(seq, ind, sqn);
+    return usim_state_check(st, rand, sqn, ms);
+}
+
+static enum usim_st_err acc(struct usim_state *st, uint32_t r, uint64_t seq, unsigned ind)
+{
+    uint8_t rand[16], sqn[6];
+    rand_of(r, rand);
+    sqn_of(seq, ind, sqn);
+    return usim_state_accept(st, rand, sqn, USIM_USE_NAS);
+}
+
+/* check then accept, as the authentication sequence does. */
+static enum usim_st_err auth(struct usim_state *st, uint32_t r, uint64_t seq, unsigned ind)
+{
+    if (chk(st, r, seq, ind) != USIM_CHAL_FRESH)
+        return USIM_ST_BASE;
+    return acc(st, r, seq, ind);
+}
+
+/* stderr captured to a file. */
+static int cap_fd = -1, cap_saved = -1;
+static char cap_path[PATH_MAX];
+
+static void capture_start(const struct tree *t)
+{
+    snprintf(cap_path, sizeof(cap_path), "%s/stderr.log", t->root);
+    fflush(stderr);
+    cap_saved = dup(2);
+    cap_fd = open(cap_path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    dup2(cap_fd, 2);
+}
+
+/* Returns the captured text (static buffer). */
+static const char *capture_end(void)
+{
+    static char buf[65536];
+    fflush(stderr);
+    dup2(cap_saved, 2);
+    close(cap_saved);
+    close(cap_fd);
+    ssize_t n = read_file(cap_path, (uint8_t *)buf, sizeof(buf) - 1);
+    buf[n > 0 ? n : 0] = 0;
+    fputs(buf, stderr);
+    return buf;
+}
+
+/* Runs fn(arg) in a child with uid/gid (gid becomes the only group when
+ * member, none otherwise); returns its exit code, or 128 + signal. */
+static int run_as(uid_t uid, bool member, int (*fn)(void *), void *arg)
+{
+    fflush(stdout);
+    fflush(stderr);
+    pid_t pid = fork();
+    if (pid == 0) {
+        gid_t g = member ? g_gid : 65534;
+        if (setgroups(1, &g) != 0 || setgid(g) != 0 || setuid(uid) != 0)
+            _exit(99);
+        _exit(fn(arg));
+    }
+    int status;
+    waitpid(pid, &status, 0);
+    if (WIFEXITED(status))
+        return WEXITSTATUS(status);
+    return 128 + WTERMSIG(status);
+}
+
+static int run_child(int (*fn)(void *), void *arg)
+{
+    fflush(stdout);
+    fflush(stderr);
+    pid_t pid = fork();
+    if (pid == 0)
+        _exit(fn(arg));
+    int status;
+    waitpid(pid, &status, 0);
+    if (WIFEXITED(status))
+        return WEXITSTATUS(status);
+    return 128 + WTERMSIG(status);
+}
+
+static void wait_byte(int fd)
+{
+    char c;
+    while (read(fd, &c, 1) < 0 && errno == EINTR) {
+    }
+}
+
+static void send_byte(int fd)
+{
+    char c = 1;
+    if (write(fd, &c, 1) != 1)
+        abort();
+}
+
+/* A child that opens (paths, imsi, id), says so on ready, then waits for go
+ * and closes. */
+struct holder {
+    pid_t pid;
+    int ready[2];
+    int go[2];
+    int rc;          /* the child's open result, read from ready */
+};
+
+static void hold_start(struct holder *h, const struct usim_paths *p, const char *imsi,
+                       const uint8_t *id, uid_t uid, bool switch_uid)
+{
+    if (pipe(h->ready) != 0 || pipe(h->go) != 0)
+        abort();
+    fflush(stdout);
+    fflush(stderr);
+    h->pid = fork();
+    if (h->pid == 0) {
+        if (switch_uid) {
+            gid_t g = g_gid;
+            if (setgroups(1, &g) != 0 || setgid(g) != 0 || setuid(uid) != 0)
+                _exit(99);
+        }
+        struct usim_state *st = NULL;
+        char r = (char)usim_state_open(&st, p, imsi, id);
+        if (write(h->ready[1], &r, 1) != 1)
+            _exit(98);
+        wait_byte(h->go[0]);
+        if (st)
+            usim_state_close(st);
+        _exit(0);
+    }
+    char r;
+    if (read(h->ready[0], &r, 1) != 1)
+        r = -1;
+    h->rc = r;
+}
+
+static void hold_end(struct holder *h)
+{
+    send_byte(h->go[1]);
+    int status;
+    waitpid(h->pid, &status, 0);
+    close(h->ready[0]);
+    close(h->ready[1]);
+    close(h->go[0]);
+    close(h->go[1]);
+}
+
+static bool trace_has_order(const int *ops, size_t n, const int *want, size_t nw)
+{
+    size_t j = 0;
+    for (size_t i = 0; i < n && j < nw; i++)
+        if (ops[i] == want[j])
+            j++;
+    return j == nw;
+}
+
+static size_t trace_count(int op)
+{
+    const int *ops;
+    size_t n = usim_test_trace(&ops), c = 0;
+    for (size_t i = 0; i < n; i++)
+        if (ops[i] == op)
+            c++;
+    return c;
+}
+
+static size_t trace_index(int op)
+{
+    const int *ops;
+    size_t n = usim_test_trace(&ops);
+    for (size_t i = 0; i < n; i++)
+        if (ops[i] == op)
+            return i;
+    return (size_t)-1;
+}
+
+/* ------------------------------------------------------ identity and names */
+
+static void test_identity_encoding_vector(void)
+{
+    /* HMAC-SHA-256(K, "VirtualLTE/usim-id" 00 01 0f "001010000000001" 10 OPc),
+     * computed independently with openssl dgst -mac HMAC. */
+    uint8_t id[16], want[16];
+    unhex("acdc6f2ba3eb8afde5e37f6423b795a9", want, 16);
+    CHECK_EQ(usim_state_identity(K1, IMSI1, OPC1, id), 0);
+    CHECK(memcmp(id, want, 16) == 0);
+
+    /* The same layout built here, through the facade. */
+    uint8_t m[128], full[32];
+    size_t n = 0;
+    memcpy(m, "VirtualLTE/usim-id", 18);
+    n = 18;
+    m[n++] = 0x00;
+    m[n++] = 0x01;
+    m[n++] = 15;
+    memcpy(m + n, IMSI1, 15);
+    n += 15;
+    m[n++] = 0x10;
+    memcpy(m + n, OPC1, 16);
+    n += 16;
+    struct vlte_iov iov = { m, n };
+    CHECK_EQ(vlte_crypto_hmac_sha256(K1, 16, &iov, 1, full), 0);
+    CHECK(memcmp(id, full, 16) == 0);
+
+    CHECK_EQ(usim_state_identity(K1, "00101abc", OPC1, id), -1);
+    CHECK_EQ(usim_state_identity(K1, "0010100000000012", OPC1, id), -1);
+}
+
+static void test_identity_includes_imsi(void)
+{
+    uint8_t a[16], b[16], c[16], opc2[16];
+    memcpy(opc2, OPC1, 16);
+    opc2[15] ^= 1;
+    usim_state_identity(K1, IMSI1, OPC1, a);
+    usim_state_identity(K1, IMSI2, OPC1, b);
+    usim_state_identity(K1, IMSI1, opc2, c);
+    CHECK(memcmp(a, b, 16) != 0);
+    CHECK(memcmp(a, c, 16) != 0);
+}
+
+static void test_identity_mismatch_refused(void)
+{
+    struct tree t;
+    tree_new(&t);
+    tree_host(&t);
+    CHECK_EQ(prov_new(&t.p, IMSI1, ID1), USIM_ST_OK);
+    struct usim_state *st = NULL;
+    CHECK_EQ(usim_state_open(&st, &t.p, IMSI1, IDX), USIM_ST_IDENTITY);
+    CHECK(st == NULL);
+    tree_free(&t);
+}
+
+static void test_names_do_not_depend_on_k(void)
+{
+    /* hex(SHA-256("VirtualLTE/usim-name" 00 01 "001010000000001"))[0..32], by shasum. */
+    char h1[33], h2[33];
+    usim_state_name(IMSI1, h1);
+    CHECK(strcmp(h1, "0243043438ad37a1b1cc56bf2cae860d") == 0);
+    usim_state_name(IMSI2, h2);
+    CHECK(strcmp(h1, h2) != 0);
+    CHECK_EQ(strlen(h1), 32);
+
+    /* Two K, one IMSI: the same files. */
+    struct tree t;
+    tree_new(&t);
+    tree_host(&t);
+    CHECK_EQ(prov_new(&t.p, IMSI1, ID1), USIM_ST_OK);
+    char path[PATH_MAX];
+    state_path(path, t.sd, IMSI1);
+    CHECK(file_exists(path));
+    entry_path(path, &t, IMSI1);
+    CHECK(file_exists(path));
+    CHECK_EQ(prov(&t.p, IMSI1, IDX, USIM_PROV_REPROVISION_NEW_SECRETS, NULL, NULL), USIM_ST_OK);
+    state_path(path, t.sd, IMSI1);
+    CHECK(file_exists(path));
+    CHECK_EQ(count_prefix(t.reg, "entry-"), 1);
+    tree_free(&t);
+}
+
+static void test_id_never_in_status_or_logs(void)
+{
+    struct tree t;
+    tree_new(&t);
+    char idhex[33], randhex[33], sqnhex[13];
+    hex(ID1, 16, idhex);
+    uint8_t rand[16], sqn[6];
+    rand_of(7, rand);
+    sqn_of(1234, 3, sqn);
+    hex(rand, 16, randhex);
+    hex(sqn, 6, sqnhex);
+
+    log_set_level(LOG_LVL_TRACE);
+    capture_start(&t);
+    struct usim_state *st = NULL;
+    usim_state_open(&st, &t.p, IMSI1, ID1);           /* migration pending */
+    tree_host(&t);
+    usim_state_open(&st, &t.p, IMSI1, ID1);           /* never provisioned */
+    prov_new(&t.p, IMSI1, ID1);
+    prov_new(&t.p, IMSI1, ID1);                       /* registered */
+    usim_state_open(&st, &t.p, IMSI1, IDX);           /* identity */
+    st = NULL;
+    usim_state_open(&st, &t.p, IMSI1, ID1);
+    if (st) {
+        usim_state_check(st, rand, sqn, NULL);
+        usim_state_accept(st, rand, sqn, USIM_USE_IMS);
+        usim_state_check(st, rand, sqn, NULL);
+        usim_state_accept(st, rand, sqn, USIM_USE_IMS);
+        usim_test_fail(UT_STATE_RENAME, 1, false);
+        uint8_t r2[16], s2[6];
+        rand_of(8, r2);
+        sqn_of(1235, 3, s2);
+        usim_state_accept(st, r2, s2, USIM_USE_IMS);
+        usim_state_learn_akav2(st, "user@realm", "realm");
+        struct usim_state_info info;
+        usim_state_get_info(st, &info);
+        usim_state_close(st);
+    }
+    const char *out = capture_end();
+    log_set_level(LOG_LVL_INFO);
+    CHECK(strstr(out, idhex) == NULL);
+    CHECK(strstr(out, randhex) == NULL);
+    CHECK(strstr(out, sqnhex) == NULL);
+    CHECK(strstr(out, "1234") == NULL);
+    CHECK(strlen(out) > 0);
+    tree_free(&t);
+}
+
+/* -------------------------------------------------------------- five states */
+
+static void test_state_never_provisioned(void)
+{
+    struct tree t;
+    tree_new(&t);
+    tree_host(&t);
+    capture_start(&t);
+    struct usim_state *st = NULL;
+    CHECK_EQ(usim_state_open(&st, &t.p, IMSI1, ID1), USIM_ST_NEVER_PROVISIONED);
+    const char *out = capture_end();
+    CHECK(strstr(out, "provision --new-usim") != NULL);
+    CHECK(strstr(out, "migrate") != NULL);
+    CHECK(st == NULL);
+    tree_free(&t);
+}
+
+static void test_state_provisioned_ok(void)
+{
+    struct tree t;
+    struct usim_state *st = fresh(&t);
+    CHECK(st != NULL);
+    if (st) {
+        struct usim_state_info info;
+        usim_state_get_info(st, &info);
+        CHECK_EQ(info.origin, USIM_ORIGIN_NEW_DECLARED);
+        CHECK_EQ(info.n_rand, 0);
+        CHECK_EQ(info.n_learned, 0);
+        CHECK(!info.learn_pending);
+        usim_state_close(st);
+    }
+    tree_free(&t);
+}
+
+static void test_state_lost_or_corrupt(void)
+{
+    struct tree t;
+    struct usim_state *st = fresh(&t);
+    if (st)
+        usim_state_close(st);
+    char path[PATH_MAX];
+    state_path(path, t.sd, IMSI1);
+    uint8_t buf[8192];
+    ssize_t n = read_file(path, buf, sizeof(buf));
+    CHECK(n > 64);
+
+    buf[n / 2] ^= 0x01;
+    CHECK_EQ(write_file(path, buf, (size_t)n, 0600), 0);
+    capture_start(&t);
+    CHECK_EQ(usim_state_open(&st, &t.p, IMSI1, ID1), USIM_ST_CORRUPT);
+    const char *out = capture_end();
+    CHECK(strstr(out, "recover") != NULL);
+
+    unlink(path);
+    capture_start(&t);
+    CHECK_EQ(usim_state_open(&st, &t.p, IMSI1, ID1), USIM_ST_LOST);
+    out = capture_end();
+    CHECK(strstr(out, "recover") != NULL);
+    tree_free(&t);
+}
+
+static void test_state_registry_missing_with_states_refuses_all(void)
+{
+    struct tree t;
+    struct usim_state *st = fresh(&t);
+    if (st)
+        usim_state_close(st);
+    char meta[PATH_MAX];
+    snprintf(meta, sizeof(meta), "%s/registry.meta", t.reg);
+    CHECK_EQ(unlink(meta), 0);
+    uint8_t sqn[6];
+    sqn_of(100, 0, sqn);
+    capture_start(&t);
+    CHECK_EQ(usim_state_open(&st, &t.p, IMSI1, ID1), USIM_ST_REGISTRY);
+    const char *out = capture_end();
+    CHECK(strstr(out, "recover") != NULL);
+    CHECK_EQ(prov_new(&t.p2, IMSI2, ID2), USIM_ST_REGISTRY);
+    CHECK_EQ(prov(&t.p2, IMSI2, ID2, USIM_PROV_MIGRATE, sqn, "hss"), USIM_ST_REGISTRY);
+    CHECK_EQ(usim_registry_setup_host(&t.p), USIM_ST_REGISTRY);
+    CHECK(!file_exists(meta));
+
+    /* A state left in this instance's directory, without any entry. */
+    struct tree u;
+    tree_new(&u);
+    tree_host(&u);
+    CHECK_EQ(prov_new(&u.p, IMSI1, ID1), USIM_ST_OK);
+    char e[PATH_MAX];
+    entry_path(e, &u, IMSI1);
+    unlink(e);
+    snprintf(meta, sizeof(meta), "%s/registry.meta", u.reg);
+    unlink(meta);
+    CHECK_EQ(usim_state_open(&st, &u.p, IMSI1, ID1), USIM_ST_REGISTRY);
+    tree_free(&u);
+    tree_free(&t);
+}
+
+static void test_state_registry_corrupt_refuses_all(void)
+{
+    struct tree t;
+    struct usim_state *st = fresh(&t);
+    if (st)
+        usim_state_close(st);
+    char meta[PATH_MAX];
+    snprintf(meta, sizeof(meta), "%s/registry.meta", t.reg);
+    uint8_t buf[4096];
+    ssize_t n = read_file(meta, buf, sizeof(buf));
+    CHECK(n > 0);
+    buf[n - 1] ^= 0xff;
+    CHECK_EQ(write_file(meta, buf, (size_t)n, 0644), 0);
+    uint8_t sqn[6];
+    sqn_of(100, 0, sqn);
+    CHECK_EQ(usim_state_open(&st, &t.p, IMSI1, ID1), USIM_ST_REGISTRY);
+    CHECK_EQ(prov_new(&t.p2, IMSI2, ID2), USIM_ST_REGISTRY);
+    CHECK_EQ(prov(&t.p2, IMSI2, ID2, USIM_PROV_MIGRATE, sqn, "hss"), USIM_ST_REGISTRY);
+    CHECK(usim_registry_setup_host(&t.p) != USIM_ST_OK);
+
+    /* An unreadable entry under a sound registry.meta. */
+    struct tree u;
+    st = fresh(&u);
+    if (st)
+        usim_state_close(st);
+    char e[PATH_MAX];
+    entry_path(e, &u, IMSI1);
+    n = read_file(e, buf, sizeof(buf));
+    buf[20] ^= 0x40;
+    CHECK_EQ(write_file(e, buf, (size_t)n, 0600), 0);
+    CHECK_EQ(usim_state_open(&st, &u.p, IMSI1, ID1), USIM_ST_REGISTRY);
+    tree_free(&u);
+    tree_free(&t);
+}
+
+static void test_state_migration_pending(void)
+{
+    struct tree t;
+    tree_new(&t);
+    struct usim_state *st = NULL;
+    capture_start(&t);
+    CHECK_EQ(usim_state_open(&st, &t.p, IMSI1, ID1), USIM_ST_MIGRATION_PENDING);
+    const char *out = capture_end();
+    CHECK(strstr(out, "setup-host") != NULL);
+    CHECK_EQ(prov_new(&t.p, IMSI1, ID1), USIM_ST_MIGRATION_PENDING);
+    CHECK_EQ(prov(&t.p, IMSI1, ID1, USIM_PROV_LAB_ZERO, NULL, NULL), USIM_ST_MIGRATION_PENDING);
+    CHECK_EQ(count_prefix(t.reg, "entry-"), 0);
+    tree_free(&t);
+}
+
+/* ----------------------------------------------------------- provisioning */
+
+static void test_provision_new_only(void)
+{
+    struct tree t;
+    struct usim_state *st = fresh(&t);
+    if (st) {
+        CHECK_EQ(chk(st, 1, 0, 0), USIM_CHAL_SYNC_FAILURE);     /* SEQ 0 never fresh */
+        CHECK_EQ(chk(st, 1, 1, 0), USIM_CHAL_FRESH);
+        CHECK_EQ(chk(st, 1, USIM_SQN_DELTA + 1, 0), USIM_CHAL_SYNC_FAILURE);
+        usim_state_close(st);
+    }
+    CHECK_EQ(lease_of(&t, IMSI1), USIM_LEASE_STEP);
+    struct usim_entry e;
+    CHECK_EQ(entry_of(&t, IMSI1, &e), USIM_ST_OK);
+    CHECK_EQ(e.origin, USIM_ORIGIN_NEW_DECLARED);
+    CHECK(e.declared_at > 0);
+
+    /* A hash registry.meta lists (migrated, or excluded) is refused. */
+    const char *mig[] = { IMSI2 };
+    const char *exc[] = { IMSI3 };
+    CHECK_EQ(usim_registry_migrate_commit(&t.p, mig, 1, exc, 1), USIM_ST_OK);
+    CHECK_EQ(prov_new(&t.p2, IMSI2, ID2), USIM_ST_REGISTERED);
+    CHECK_EQ(prov_new(&t.p2, IMSI3, ID3), USIM_ST_BLOCKED);
+    tree_free(&t);
+}
+
+static void test_provision_registered_refused_no_override(void)
+{
+    struct tree t;
+    struct usim_state *st = fresh(&t);
+    if (st) {
+        CHECK_EQ(auth(st, 1, 10, 0), USIM_ST_OK);
+        usim_state_close(st);
+    }
+    uint8_t sqn[6];
+    sqn_of(5, 0, sqn);
+    char path[PATH_MAX];
+    state_path(path, t.sd, IMSI1);
+    uint8_t before[8192], after[8192];
+    ssize_t nb = read_file(path, before, sizeof(before));
+    CHECK_EQ(prov_new(&t.p, IMSI1, ID1), USIM_ST_REGISTERED);
+    CHECK_EQ(prov_new(&t.p2, IMSI1, ID1), USIM_ST_REGISTERED);
+    CHECK_EQ(prov(&t.p, IMSI1, ID1, USIM_PROV_LAB_ZERO, NULL, NULL), USIM_ST_REGISTERED);
+    CHECK_EQ(prov(&t.p, IMSI1, ID1, USIM_PROV_MIGRATE, sqn, "hss"), USIM_ST_REGISTERED);
+    ssize_t na = read_file(path, after, sizeof(after));
+    CHECK(nb == na && memcmp(before, after, (size_t)na) == 0);
+    st = open_ok(&t.p, IMSI1, ID1);
+    if (st) {
+        CHECK_EQ(chk(st, 2, 10, 0), USIM_CHAL_SYNC_FAILURE);
+        usim_state_close(st);
+    }
+    tree_free(&t);
+}
+
+static void test_reprovision_requires_changed_identity(void)
+{
+    struct tree t;
+    struct usim_state *st = fresh(&t);
+    if (st) {
+        CHECK_EQ(auth(st, 1, 1000, 4), USIM_ST_OK);
+        usim_state_close(st);
+    }
+    CHECK_EQ(prov(&t.p, IMSI1, ID1, USIM_PROV_REPROVISION_NEW_SECRETS, NULL, NULL),
+             USIM_ST_IDENTITY);
+    CHECK_EQ(prov(&t.p, IMSI2, ID2, USIM_PROV_REPROVISION_NEW_SECRETS, NULL, NULL),
+             USIM_ST_NEVER_PROVISIONED);
+    CHECK_EQ(prov(&t.p, IMSI1, IDX, USIM_PROV_REPROVISION_NEW_SECRETS, NULL, NULL), USIM_ST_OK);
+    CHECK_EQ(usim_state_open(&st, &t.p, IMSI1, ID1), USIM_ST_IDENTITY);
+    st = open_ok(&t.p, IMSI1, IDX);
+    if (st) {
+        struct usim_state_info info;
+        usim_state_get_info(st, &info);
+        CHECK_EQ(info.origin, USIM_ORIGIN_REPROVISIONED);
+        CHECK_EQ(info.n_rand, 0);
+        CHECK_EQ(chk(st, 2, 1, 4), USIM_CHAL_FRESH);   /* a new array */
+        usim_state_close(st);
+    }
+    CHECK_EQ(lease_of(&t, IMSI1), USIM_LEASE_STEP);
+    tree_free(&t);
+}
+
+/* --------------------------------------------------------------- recovery */
+
+static void test_recover_jumps_every_slot_beyond_lease(void)
+{
+    struct tree t;
+    struct usim_state *st = fresh(&t);
+    if (st) {
+        CHECK_EQ(auth(st, 1, 5000, 2), USIM_ST_OK);
+        usim_state_close(st);
+    }
+    uint64_t b = lease_of(&t, IMSI1);
+    CHECK_EQ(b, USIM_LEASE_STEP);
+    char path[PATH_MAX];
+    state_path(path, t.sd, IMSI1);
+    unlink(path);
+    CHECK_EQ(prov(&t.p, IMSI1, ID1, USIM_PROV_RECOVER, NULL, NULL), USIM_ST_OK);
+    st = open_ok(&t.p, IMSI1, ID1);
+    if (st) {
+        for (unsigned i = 0; i < USIM_SQN_ARRAY; i++) {
+            CHECK_EQ(chk(st, 10 + i, b, i), USIM_CHAL_SYNC_FAILURE);
+            CHECK_EQ(chk(st, 10 + i, b + 1, i), USIM_CHAL_FRESH);
+        }
+        struct usim_state_info info;
+        usim_state_get_info(st, &info);
+        CHECK_EQ(info.origin, USIM_ORIGIN_RECOVERED);
+        usim_state_close(st);
+    }
+    tree_free(&t);
+}
+
+static void test_recover_extends_lease_beyond_jump(void)
+{
+    struct tree t;
+    struct usim_state *st = fresh(&t);
+    if (st)
+        usim_state_close(st);
+    uint64_t b = lease_of(&t, IMSI1);
+    char path[PATH_MAX];
+    state_path(path, t.sd, IMSI1);
+    unlink(path);
+    usim_test_reset();
+    CHECK_EQ(prov(&t.p, IMSI1, ID1, USIM_PROV_RECOVER, NULL, NULL), USIM_ST_OK);
+    CHECK_EQ(lease_of(&t, IMSI1), b + USIM_LEASE_STEP);
+    /* The lease is durable before the state that relies on it. */
+    CHECK(trace_index(UT_ENTRY_RENAME) < trace_index(UT_STATE_TMP));
+    st = open_ok(&t.p, IMSI1, ID1);
+    if (st) {
+        usim_test_reset();
+        CHECK_EQ(auth(st, 1, b + 1, 0), USIM_ST_OK);
+        CHECK_EQ(trace_count(UT_ENTRY_RENAME), 0);    /* within the lease */
+        usim_state_close(st);
+    }
+    tree_free(&t);
+}
+
+static void test_recover_registry_lost_needs_a_source(void)
+{
+    struct tree t;
+    struct usim_state *st = fresh(&t);
+    if (st) {
+        CHECK_EQ(auth(st, 1, 700, 1), USIM_ST_OK);
+        usim_state_close(st);
+    }
+    char e[PATH_MAX], s[PATH_MAX];
+    entry_path(e, &t, IMSI1);
+    state_path(s, t.sd, IMSI1);
+    unlink(e);
+    unlink(s);
+    capture_start(&t);
+    CHECK_EQ(prov(&t.p, IMSI1, ID1, USIM_PROV_RECOVER, NULL, NULL), USIM_ST_REGISTRY);
+    const char *out = capture_end();
+    CHECK(strstr(out, "reprovision --new-secrets") != NULL);
+    CHECK_EQ(count_prefix(t.reg, "entry-"), 0);
+
+    uint8_t sqn[6];
+    sqn_of(900, 7, sqn);
+    capture_start(&t);
+    CHECK_EQ(prov(&t.p, IMSI1, ID1, USIM_PROV_RECOVER, sqn, NULL), USIM_ST_OK);
+    out = capture_end();
+    CHECK(strstr(out, "WRN") != NULL);
+    st = open_ok(&t.p, IMSI1, ID1);
+    if (st) {
+        for (unsigned i = 0; i < USIM_SQN_ARRAY; i += 5) {
+            CHECK_EQ(chk(st, 1, 900 + USIM_RECOVER_GAP, i), USIM_CHAL_SYNC_FAILURE);
+            CHECK_EQ(chk(st, 1, 900 + USIM_RECOVER_GAP + 1, i), USIM_CHAL_FRESH);
+        }
+        usim_state_close(st);
+    }
+    CHECK_EQ(lease_of(&t, IMSI1), usim_lease_bound(900 + USIM_RECOVER_GAP));
+    tree_free(&t);
+}
+
+static void test_recover_refuses_old_challenge_any_ind(void)
+{
+    struct tree t;
+    struct usim_state *st = fresh(&t);
+    if (st) {
+        for (unsigned i = 0; i < 8; i++)
+            CHECK_EQ(auth(st, 100 + i, 50 + i, i * 4), USIM_ST_OK);
+        usim_state_close(st);
+    }
+    char s[PATH_MAX];
+    state_path(s, t.sd, IMSI1);
+    unlink(s);
+    CHECK_EQ(prov(&t.p, IMSI1, ID1, USIM_PROV_RECOVER, NULL, NULL), USIM_ST_OK);
+    st = open_ok(&t.p, IMSI1, ID1);
+    if (st) {
+        for (unsigned i = 0; i < 8; i++)
+            for (unsigned ind = 0; ind < USIM_SQN_ARRAY; ind++)
+                CHECK_EQ(chk(st, 200 + i, 50 + i, ind), USIM_CHAL_SYNC_FAILURE);
+        CHECK_EQ(chk(st, 300, 60000, 3), USIM_CHAL_SYNC_FAILURE);
+        usim_state_close(st);
+    }
+    tree_free(&t);
+}
+
+/* -------------------------------------------------------------- migration */
+
+static void test_migrate_last_used_vs_next_semantics(void)
+{
+    /* The module takes the value as given; the line's semantics only decide
+     * what the administrator writes. A last-used value is not fresh; a
+     * next-to-use value is not fresh either (a resync, never an acceptance),
+     * and the one after it is. */
+    struct tree t;
+    tree_new(&t);
+    tree_host(&t);
+    uint8_t last[6], next[6];
+    sqn_of(4000, 9, last);
+    sqn_of(4001, 9, next);
+    CHECK_EQ(prov(&t.p, IMSI1, ID1, USIM_PROV_MIGRATE, last, "hss-export-last-used"), USIM_ST_OK);
+    CHECK_EQ(prov(&t.p2, IMSI2, ID2, USIM_PROV_MIGRATE, next, "hss-export-next-to-use"),
+             USIM_ST_OK);
+    struct usim_state *st = open_ok(&t.p, IMSI1, ID1);
+    if (st) {
+        for (unsigned i = 0; i < USIM_SQN_ARRAY; i += 3)
+            CHECK_EQ(chk(st, 1, 4000, i), USIM_CHAL_SYNC_FAILURE);
+        CHECK_EQ(chk(st, 1, 4001, 0), USIM_CHAL_FRESH);
+        struct usim_state_info info;
+        usim_state_get_info(st, &info);
+        CHECK_EQ(info.origin, USIM_ORIGIN_MIGRATED);
+        usim_state_close(st);
+    }
+    st = open_ok(&t.p2, IMSI2, ID2);
+    if (st) {
+        CHECK_EQ(chk(st, 1, 4001, 9), USIM_CHAL_SYNC_FAILURE);
+        CHECK_EQ(chk(st, 1, 4001, 0), USIM_CHAL_SYNC_FAILURE);
+        CHECK_EQ(chk(st, 1, 4002, 0), USIM_CHAL_FRESH);
+        usim_state_close(st);
+    }
+    /* The provenance is stored in the state. */
+    char s[PATH_MAX];
+    state_path(s, t.sd, IMSI1);
+    uint8_t buf[8192];
+    ssize_t n = read_file(s, buf, sizeof(buf));
+    CHECK(n > 0 && memmem(buf, (size_t)n, "hss-export-last-used", 20) != NULL);
+    CHECK_EQ(lease_of(&t, IMSI1), usim_lease_bound(4000));
+    tree_free(&t);
+}
+
+static void test_migrate_no_default_zero(void)
+{
+    struct tree t;
+    tree_new(&t);
+    tree_host(&t);
+    uint8_t sqn[6];
+    sqn_of(10, 0, sqn);
+    CHECK_EQ(prov(&t.p, IMSI1, ID1, USIM_PROV_MIGRATE, NULL, "hss"), USIM_ST_BASE);
+    CHECK_EQ(prov(&t.p, IMSI1, ID1, USIM_PROV_MIGRATE, sqn, NULL), USIM_ST_BASE);
+    CHECK_EQ(prov(&t.p, IMSI1, ID1, USIM_PROV_MIGRATE, sqn, ""), USIM_ST_BASE);
+    CHECK_EQ(count_prefix(t.reg, "entry-"), 0);
+    char s[PATH_MAX];
+    state_path(s, t.sd, IMSI1);
+    CHECK(!file_exists(s));
+    tree_free(&t);
+}
+
+static void test_lab_zero_marks_origin_and_warns(void)
+{
+    struct tree t;
+    tree_new(&t);
+    tree_host(&t);
+    capture_start(&t);
+    CHECK_EQ(prov(&t.p, IMSI1, ID1, USIM_PROV_LAB_ZERO, NULL, NULL), USIM_ST_OK);
+    const char *out = capture_end();
+    CHECK(strstr(out, "WRN") != NULL);
+    CHECK(strstr(out, "lab-zero") != NULL);
+    CHECK(strstr(out, "replay") != NULL);
+    struct usim_state *st = open_ok(&t.p, IMSI1, ID1);
+    if (st) {
+        struct usim_state_info info;
+        usim_state_get_info(st, &info);
+        CHECK_EQ(info.origin, USIM_ORIGIN_LAB_ZERO);
+        CHECK_EQ(chk(st, 1, 1, 0), USIM_CHAL_FRESH);
+        usim_state_close(st);
+    }
+    struct usim_entry e;
+    CHECK_EQ(entry_of(&t, IMSI1, &e), USIM_ST_OK);
+    CHECK_EQ(e.origin, USIM_ORIGIN_LAB_ZERO);
+    tree_free(&t);
+}
+
+static void test_migrate_one_shot(void)
+{
+    struct tree t;
+    tree_new(&t);
+    tree_host(&t);
+    uint8_t sqn[6];
+    sqn_of(77, 0, sqn);
+    CHECK_EQ(prov(&t.p, IMSI1, ID1, USIM_PROV_MIGRATE, sqn, "hss"), USIM_ST_OK);
+    const char *mig[] = { IMSI1 };
+    CHECK_EQ(usim_registry_migrate_commit(&t.p, mig, 1, NULL, 0), USIM_ST_OK);
+    CHECK_EQ(prov(&t.p2, IMSI2, ID2, USIM_PROV_MIGRATE, sqn, "hss"), USIM_ST_REGISTERED);
+    CHECK_EQ(usim_registry_migrate_commit(&t.p, mig, 1, NULL, 0), USIM_ST_REGISTERED);
+    CHECK_EQ(count_prefix(t.reg, "entry-"), 1);
+    tree_free(&t);
+}
+
+/* ----------------------------------------------------------------- bounds */
+
+static void test_lease_covers_values_after_jump(void)
+{
+    struct tree t;
+    struct usim_state *st = fresh(&t);
+    if (st) {
+        uint64_t j = USIM_SQN_DELTA;       /* the largest jump C.2.1 allows */
+        CHECK_EQ(auth(st, 1, j, 6), USIM_ST_OK);
+        uint64_t b = lease_of(&t, IMSI1);
+        CHECK(b > j);
+        CHECK_EQ(b, usim_lease_bound(j));
+        CHECK_EQ(b % USIM_LEASE_STEP, 0);
+        CHECK(b - j > USIM_LEASE_STEP - 1);
+        usim_state_close(st);
+    }
+    CHECK_EQ(usim_lease_bound(0), 2 * USIM_LEASE_STEP);
+    CHECK_EQ(usim_lease_bound(USIM_LEASE_STEP - 1), 2 * USIM_LEASE_STEP);
+    CHECK_EQ(usim_lease_bound(USIM_LEASE_STEP), 3 * USIM_LEASE_STEP);
+    tree_free(&t);
+}
+
+static void test_lease_saturates_at_2_43(void)
+{
+    CHECK_EQ(usim_lease_bound(USIM_SEQ_LIMIT - 1), USIM_SEQ_LIMIT);
+    CHECK_EQ(usim_lease_bound(USIM_SEQ_LIMIT - USIM_LEASE_STEP - 1), USIM_SEQ_LIMIT);
+    CHECK_EQ(usim_lease_bound(USIM_SEQ_LIMIT - 3 * USIM_LEASE_STEP),
+             USIM_SEQ_LIMIT - USIM_LEASE_STEP);
+}
+
+static void test_exhaustion_refuses_aka(void)
+{
+    struct tree t;
+    tree_new(&t);
+    tree_host(&t);
+    uint8_t sqn[6];
+    sqn_of(USIM_SEQ_LIMIT - 4, 0, sqn);
+    CHECK_EQ(prov(&t.p, IMSI1, ID1, USIM_PROV_MIGRATE, sqn, "hss"), USIM_ST_OK);
+    CHECK_EQ(lease_of(&t, IMSI1), USIM_SEQ_LIMIT);
+    struct usim_state *st = open_ok(&t.p, IMSI1, ID1);
+    if (st) {
+        CHECK_EQ(auth(st, 1, USIM_SEQ_LIMIT - 2, 1), USIM_ST_OK);
+        struct usim_state_info a, b;
+        usim_state_get_info(st, &a);
+        CHECK_EQ(chk(st, 2, USIM_SEQ_LIMIT - 1, 2), USIM_CHAL_FRESH);
+        CHECK_EQ(acc(st, 2, USIM_SEQ_LIMIT - 1, 2), USIM_ST_EXHAUSTED);
+        usim_state_get_info(st, &b);
+        CHECK_EQ(a.generation, b.generation);
+        CHECK_EQ(chk(st, 2, USIM_SEQ_LIMIT - 1, 2), USIM_CHAL_FRESH); /* nothing recorded */
+        usim_state_close(st);
+    }
+    tree_free(&t);
+}
+
+static void test_seq_delta_bounds(void)
+{
+    struct tree t;
+    struct usim_state *st = fresh(&t);
+    if (st) {
+        CHECK_EQ(chk(st, 1, USIM_SQN_DELTA, 0), USIM_CHAL_FRESH);
+        CHECK_EQ(chk(st, 1, USIM_SQN_DELTA + 1, 0), USIM_CHAL_SYNC_FAILURE);
+        CHECK_EQ(auth(st, 1, 1000, 0), USIM_ST_OK);
+        CHECK_EQ(chk(st, 2, 1000 + USIM_SQN_DELTA, 1), USIM_CHAL_FRESH);
+        CHECK_EQ(chk(st, 2, 1000 + USIM_SQN_DELTA + 1, 1), USIM_CHAL_SYNC_FAILURE);
+        uint8_t ms[6], rand[16], sqn[6], want[6];
+        rand_of(3, rand);
+        sqn_of(1000 + USIM_SQN_DELTA + 1, 1, sqn);
+        CHECK_EQ(usim_state_check(st, rand, sqn, ms), USIM_CHAL_SYNC_FAILURE);
+        sqn_of(1000, 0, want);
+        CHECK(memcmp(ms, want, 6) == 0);
+        usim_state_close(st);
+    }
+    tree_free(&t);
+}
+
+/* --------------------------------------------------- registry consistency */
+
+static int child_prov_new2(void *arg)
+{
+    return prov_new(arg, IMSI2, ID2);
+}
+
+static int child_prov_new1(void *arg)
+{
+    return prov_new(arg, IMSI1, ID1);
+}
+
+static void test_entry_create_atomic_link(void)
+{
+    struct tree t;
+    tree_new(&t);
+    tree_host(&t);
+    usim_test_reset();
+    CHECK_EQ(prov_new(&t.p, IMSI1, ID1), USIM_ST_OK);
+    const int *ops;
+    size_t n = usim_test_trace(&ops);
+    int want[] = { UT_ENTRY_TMP, UT_ENTRY_SYNC, UT_ENTRY_LINK, UT_REG_DIR_SYNC };
+    CHECK(trace_has_order(ops, n, want, 4));
+    CHECK_EQ(trace_count(UT_ENTRY_RENAME), 0);
+    char h[33], pre[64];
+    usim_state_name(IMSI1, h);
+    snprintf(pre, sizeof(pre), "entry-%s.tmp.", h);
+    CHECK_EQ(count_prefix(t.reg, pre), 0);
+
+    /* A crash between the temporary and link(): no entry, then the next
+     * provisioning removes its own residue and succeeds. */
+    usim_test_fail(UT_ENTRY_LINK, 1, true);
+    CHECK_EQ(run_child(child_prov_new2, &t.p2), 77);
+    usim_test_reset();
+    usim_state_name(IMSI2, h);
+    snprintf(pre, sizeof(pre), "entry-%s.tmp.", h);
+    CHECK_EQ(count_prefix(t.reg, pre), 1);
+    char e2[PATH_MAX];
+    entry_path(e2, &t, IMSI2);
+    CHECK(!file_exists(e2));
+    CHECK_EQ(prov_new(&t.p2, IMSI2, ID2), USIM_ST_OK);
+    CHECK_EQ(count_prefix(t.reg, pre), 0);
+    CHECK(file_exists(e2));
+    tree_free(&t);
+}
+
+static int g_hook_lock_fd_probe;
+static const struct tree *g_hook_tree;
+static void hook_probe_lock(int op, void *arg)
+{
+    (void)arg;
+    if (op != UT_ENTRY_RENAME && op != UT_ENTRY_LINK)
+        return;
+    char lp[PATH_MAX];
+    lock_path(lp, g_hook_tree, IMSI1);
+    int fd = open(lp, O_RDONLY);
+    if (fd < 0)
+        return;
+    if (flock(fd, LOCK_EX | LOCK_NB) == 0) {
+        g_hook_lock_fd_probe = -1;          /* not held: wrong */
+        flock(fd, LOCK_UN);
+    } else if (g_hook_lock_fd_probe == 0) {
+        g_hook_lock_fd_probe = 1;
+    }
+    close(fd);
+}
+
+static void test_entry_update_under_usim_lock_only(void)
+{
+    struct tree t;
+    tree_new(&t);
+    tree_host(&t);
+    g_hook_tree = &t;
+    g_hook_lock_fd_probe = 0;
+    usim_test_set_hook(hook_probe_lock, NULL);
+    CHECK_EQ(prov_new(&t.p, IMSI1, ID1), USIM_ST_OK);            /* link */
+    struct usim_state *st = open_ok(&t.p, IMSI1, ID1);
+    if (st) {
+        CHECK_EQ(auth(st, 1, USIM_LEASE_STEP + 5, 0), USIM_ST_OK);   /* rename */
+        usim_state_close(st);
+    }
+    char s[PATH_MAX];
+    state_path(s, t.sd, IMSI1);
+    unlink(s);
+    CHECK_EQ(prov(&t.p, IMSI1, ID1, USIM_PROV_RECOVER, NULL, NULL), USIM_ST_OK);
+    usim_test_set_hook(NULL, NULL);
+    CHECK_EQ(g_hook_lock_fd_probe, 1);
+    tree_free(&t);
+}
+
+static void test_registry_tmp_left_over_removed(void)
+{
+    struct tree t;
+    struct usim_state *st = fresh(&t);
+    if (st)
+        usim_state_close(st);
+    char h[33], tmp[PATH_MAX], stmp[PATH_MAX], pre[64];
+    usim_state_name(IMSI1, h);
+    snprintf(tmp, sizeof(tmp), "%s/entry-%s.tmp.0011223344556677", t.reg, h);
+    CHECK_EQ(write_file(tmp, (const uint8_t *)"x", 1, 0600), 0);
+    snprintf(stmp, sizeof(stmp), "%s/usim-%s.state.tmp", t.sd, h);
+    CHECK_EQ(write_file(stmp, (const uint8_t *)"x", 1, 0600), 0);
+    st = open_ok(&t.p, IMSI1, ID1);
+    if (st)
+        usim_state_close(st);
+    snprintf(pre, sizeof(pre), "entry-%s.tmp.", h);
+    CHECK_EQ(count_prefix(t.reg, pre), 0);
+    CHECK(!file_exists(stmp));
+    tree_free(&t);
+}
+
+/* ---------------------------------------------------- qualification list */
+
+static void test_two_instances_same_usim_second_refused(void)
+{
+    struct tree t;
+    tree_new(&t);
+    tree_host(&t);
+    CHECK_EQ(prov_new(&t.p, IMSI1, ID1), USIM_ST_OK);
+    struct holder h;
+    hold_start(&h, &t.p, IMSI1, ID1, 0, false);
+    CHECK_EQ(h.rc, USIM_ST_OK);
+    struct usim_state *st = NULL;
+    CHECK_EQ(usim_state_open(&st, &t.p, IMSI1, ID1), USIM_ST_LOCKED);    /* same dir */
+    CHECK_EQ(usim_state_open(&st, &t.p2, IMSI1, ID1), USIM_ST_LOCKED);   /* other dir */
+    CHECK_EQ(prov_new(&t.p2, IMSI1, ID1), USIM_ST_LOCKED);
+    hold_end(&h);
+    st = open_ok(&t.p, IMSI1, ID1);
+    if (st)
+        usim_state_close(st);
+    tree_free(&t);
+}
+
+static int child_auth_many(void *arg)
+{
+    const struct usim_paths *p = ((const struct usim_paths **)arg)[0];
+    const char *imsi = ((const char **)arg)[1];
+    const uint8_t *id = ((const uint8_t **)arg)[2];
+    struct usim_state *st = NULL;
+    if (usim_state_open(&st, p, imsi, id) != USIM_ST_OK)
+        return 1;
+    for (uint32_t i = 1; i <= 40; i++)
+        if (auth(st, i, i * 3000, i % 32) != USIM_ST_OK)
+            return 2;
+    usim_state_close(st);
+    return 0;
+}
+
+static void test_distinct_usims_independent(void)
+{
+    struct tree t;
+    tree_new(&t);
+    tree_host(&t);
+    CHECK_EQ(prov_new(&t.p, IMSI1, ID1), USIM_ST_OK);
+    CHECK_EQ(prov_new(&t.p2, IMSI2, ID2), USIM_ST_OK);
+    struct holder h;
+    hold_start(&h, &t.p, IMSI1, ID1, 0, false);
+    CHECK_EQ(h.rc, USIM_ST_OK);
+    const void *a[3] = { &t.p2, IMSI2, ID2 };
+    CHECK_EQ(run_child(child_auth_many, a), 0);
+    hold_end(&h);
+    CHECK_EQ(lease_of(&t, IMSI1), USIM_LEASE_STEP);
+    CHECK_EQ(lease_of(&t, IMSI2), usim_lease_bound(40 * 3000));
+    tree_free(&t);
+}
+
+/* Root-mode helpers: a state directory owned by uid. */
+static void sd_for(char *out, const struct tree *t, const char *name, uid_t uid)
+{
+    snprintf(out, PATH_MAX, "%s/%s", t->root, name);
+    mkdir(out, 0700);
+    if (chown(out, uid, g_gid) != 0)
+        abort();
+}
+
+struct as_args {
+    struct usim_paths p;
+    const char *imsi;
+    const uint8_t *id;
+    enum usim_prov_how how;
+    int expect;
+};
+
+static int child_open(void *arg)
+{
+    struct as_args *a = arg;
+    struct usim_state *st = NULL;
+    enum usim_st_err r = usim_state_open(&st, &a->p, a->imsi, a->id);
+    if (st)
+        usim_state_close(st);
+    return (int)r;
+}
+
+static int child_prov(void *arg)
+{
+    struct as_args *a = arg;
+    struct usim_prov pr = { .how = a->how };
+    return (int)usim_state_provision(&a->p, a->imsi, a->id, &pr);
+}
+
+static void test_two_uids_same_usim_second_refused(void)
+{
+    if (!need_root())
+        return;
+    struct tree t;
+    tree_new(&t);
+    tree_host(&t);
+    char sda[PATH_MAX], sdb[PATH_MAX];
+    sd_for(sda, &t, "sda", TUID_A);
+    sd_for(sdb, &t, "sdb", TUID_B);
+    struct as_args a = { t.p, IMSI1, ID1, USIM_PROV_NEW_DECLARED, 0 };
+    a.p.state_dir = sda;
+    CHECK_EQ(run_as(TUID_A, true, child_prov, &a), USIM_ST_OK);
+    struct usim_paths pa = t.p;
+    pa.state_dir = sda;
+    struct holder h;
+    hold_start(&h, &pa, IMSI1, ID1, TUID_A, true);
+    CHECK_EQ(h.rc, USIM_ST_OK);
+    struct as_args b = a;
+    b.p.state_dir = sdb;
+    CHECK_EQ(run_as(TUID_B, true, child_open, &b), USIM_ST_LOCKED);
+    hold_end(&h);
+    CHECK_EQ(run_as(TUID_B, true, child_open, &b), USIM_ST_FOREIGN_OWNER);
+    CHECK_EQ(run_as(TUID_B, true, child_prov, &b), USIM_ST_FOREIGN_OWNER);
+    tree_free(&t);
+}
+
+static void test_root_and_nonroot_same_lock(void)
+{
+    if (!need_root())
+        return;
+    struct tree t;
+    tree_new(&t);
+    tree_host(&t);
+    char sda[PATH_MAX];
+    sd_for(sda, &t, "sda", TUID_A);
+    struct as_args a = { t.p, IMSI1, ID1, USIM_PROV_NEW_DECLARED, 0 };
+    a.p.state_dir = sda;
+    CHECK_EQ(run_as(TUID_A, true, child_prov, &a), USIM_ST_OK);
+    struct holder h;
+    hold_start(&h, &a.p, IMSI1, ID1, TUID_A, true);
+    CHECK_EQ(h.rc, USIM_ST_OK);
+    struct usim_state *st = NULL;
+    CHECK_EQ(usim_state_open(&st, &t.p, IMSI1, ID1), USIM_ST_LOCKED);   /* root */
+    hold_end(&h);
+    /* Root holds it; the user's instance is locked out. */
+    hold_start(&h, &t.p, IMSI1, ID1, 0, false);
+    CHECK_EQ(h.rc, USIM_ST_FOREIGN_OWNER);    /* root respects the entry owner */
+    hold_end(&h);
+    char lp[PATH_MAX];
+    lock_path(lp, &t, IMSI1);
+    int fd = open(lp, O_RDONLY);
+    CHECK(fd >= 0 && flock(fd, LOCK_EX | LOCK_NB) == 0);
+    CHECK_EQ(run_as(TUID_A, true, child_open, &a), USIM_ST_LOCKED);
+    close(fd);
+    CHECK_EQ(run_as(TUID_A, true, child_open, &a), USIM_ST_OK);
+    tree_free(&t);
+}
+
+static void chown_tree(const char *dir, uid_t uid)
+{
+    if (chown(dir, uid, (gid_t)-1) != 0)
+        abort();
+    DIR *d = opendir(dir);
+    struct dirent *de;
+    while (d && (de = readdir(d))) {
+        if (de->d_name[0] == '.')
+            continue;
+        char p[PATH_MAX];
+        snprintf(p, sizeof(p), "%s/%s", dir, de->d_name);
+        if (lchown(p, uid, (gid_t)-1) != 0)
+            abort();
+    }
+    if (d)
+        closedir(d);
+}
+
+static void test_moved_instance_foreign_owner_refused_then_transfer(void)
+{
+    if (!need_root())
+        return;
+    struct tree t;
+    tree_new(&t);
+    tree_host(&t);
+    char sda[PATH_MAX];
+    sd_for(sda, &t, "sda", TUID_A);
+    struct as_args a = { t.p, IMSI1, ID1, USIM_PROV_NEW_DECLARED, 0 };
+    a.p.state_dir = sda;
+    CHECK_EQ(run_as(TUID_A, true, child_prov, &a), USIM_ST_OK);
+    /* The instance now runs as B (its directory was handed over). */
+    chown_tree(sda, TUID_B);
+    CHECK_EQ(run_as(TUID_B, true, child_open, &a), USIM_ST_FOREIGN_OWNER);
+    CHECK_EQ(usim_registry_transfer(&a.p, IMSI1, IDX, TUID_B), USIM_ST_IDENTITY);
+    CHECK_EQ(run_as(TUID_B, true, child_open, &a), USIM_ST_FOREIGN_OWNER);
+    CHECK_EQ(usim_registry_transfer(&a.p, IMSI1, ID1, TUID_B), USIM_ST_OK);
+    CHECK_EQ(run_as(TUID_B, true, child_open, &a), USIM_ST_OK);
+    CHECK_EQ(run_as(TUID_A, true, child_open, &a), USIM_ST_PERM);
+    tree_free(&t);
+}
+
+static int child_auth_forever(void *arg)
+{
+    const struct usim_paths *p = ((const struct usim_paths **)arg)[0];
+    int wfd = (int)(intptr_t)((void **)arg)[1];
+    struct usim_state *st = NULL;
+    if (usim_state_open(&st, p, IMSI1, ID1) != USIM_ST_OK)
+        return 1;
+    for (uint32_t i = 1;; i++) {
+        if (auth(st, i, i * 7, i % 32) != USIM_ST_OK)
+            return 2;
+        uint32_t v = i;
+        if (write(wfd, &v, sizeof(v)) != sizeof(v))
+            return 3;
+    }
+}
+
+static void test_crash_kill9_then_reopen_consistent(void)
+{
+    struct tree t;
+    tree_new(&t);
+    tree_host(&t);
+    CHECK_EQ(prov_new(&t.p, IMSI1, ID1), USIM_ST_OK);
+    int pfd[2];
+    if (pipe(pfd) != 0)
+        abort();
+    fflush(stdout);
+    fflush(stderr);
+    pid_t pid = fork();
+    if (pid == 0) {
+        close(pfd[0]);
+        const void *a[2] = { &t.p, (void *)(intptr_t)pfd[1] };
+        _exit(child_auth_forever(a));
+    }
+    close(pfd[1]);
+    uint32_t last = 0, v;
+    while (last < 25 && read(pfd[0], &v, sizeof(v)) == sizeof(v))
+        last = v;
+    kill(pid, SIGKILL);
+    int status;
+    waitpid(pid, &status, 0);
+    close(pfd[0]);
+    CHECK(WIFSIGNALED(status));
+    struct usim_state *st = open_ok(&t.p, IMSI1, ID1);
+    if (st) {
+        for (uint32_t i = 1; i <= last; i++)
+            CHECK_EQ(chk(st, 9000 + i, i * 7, i % 32), USIM_CHAL_SYNC_FAILURE);
+        usim_state_close(st);
+    }
+    tree_free(&t);
+}
+
+static int child_open_exit(void *arg)
+{
+    const struct usim_paths *p = arg;
+    struct usim_state *st = NULL;
+    if (usim_state_open(&st, p, IMSI1, ID1) != USIM_ST_OK)
+        return 1;
+    return 0;                   /* exits without closing */
+}
+
+static void test_lock_reused_after_process_exit(void)
+{
+    struct tree t;
+    tree_new(&t);
+    tree_host(&t);
+    CHECK_EQ(prov_new(&t.p, IMSI1, ID1), USIM_ST_OK);
+    char lp[PATH_MAX], ip[PATH_MAX];
+    lock_path(lp, &t, IMSI1);
+    path_in(ip, t.sd, "usim-", IMSI1, ".lock");
+    struct stat a, b, c, d;
+    CHECK_EQ(stat(lp, &a), 0);
+    CHECK_EQ(stat(ip, &c), 0);
+    CHECK_EQ(run_child(child_open_exit, &t.p), 0);
+    CHECK_EQ(run_child(child_open_exit, &t.p2), 1);     /* MOVED, not LOCKED */
+    struct usim_state *st = open_ok(&t.p, IMSI1, ID1);
+    if (st)
+        usim_state_close(st);
+    CHECK_EQ(stat(lp, &b), 0);
+    CHECK_EQ(stat(ip, &d), 0);
+    CHECK(a.st_ino == b.st_ino);
+    CHECK(c.st_ino == d.st_ino);
+    tree_free(&t);
+}
+
+static void test_concurrent_provision_auth_recover_serialised(void)
+{
+    struct tree t;
+    tree_new(&t);
+    tree_host(&t);
+    /* Two concurrent provisionings of one USIM: one wins, the other does not
+     * write. */
+    fflush(stdout);
+    fflush(stderr);
+    pid_t p1 = fork();
+    if (p1 == 0)
+        _exit(child_prov_new1(&t.p));
+    pid_t p2 = fork();
+    if (p2 == 0)
+        _exit(child_prov_new1(&t.p2));
+    int s1, s2;
+    waitpid(p1, &s1, 0);
+    waitpid(p2, &s2, 0);
+    int r1 = WEXITSTATUS(s1), r2 = WEXITSTATUS(s2);
+    CHECK((r1 == USIM_ST_OK) != (r2 == USIM_ST_OK));
+    CHECK(r1 == USIM_ST_OK || r1 == USIM_ST_LOCKED || r1 == USIM_ST_REGISTERED);
+    CHECK(r2 == USIM_ST_OK || r2 == USIM_ST_LOCKED || r2 == USIM_ST_REGISTERED);
+    CHECK_EQ(count_prefix(t.reg, "entry-"), 1);
+    const struct usim_paths *win = r1 == USIM_ST_OK ? &t.p : &t.p2;
+
+    /* An instance authenticates; recovery and provisioning wait for it. */
+    struct holder h;
+    hold_start(&h, win, IMSI1, ID1, 0, false);
+    CHECK_EQ(h.rc, USIM_ST_OK);
+    CHECK_EQ(prov(win, IMSI1, ID1, USIM_PROV_RECOVER, NULL, NULL), USIM_ST_LOCKED);
+    CHECK_EQ(prov(&t.p, IMSI1, ID1, USIM_PROV_REPROVISION_NEW_SECRETS, NULL, NULL),
+             USIM_ST_LOCKED);
+    hold_end(&h);
+    char s[PATH_MAX];
+    state_path(s, win->state_dir, IMSI1);
+    unlink(s);
+    CHECK_EQ(prov(win, IMSI1, ID1, USIM_PROV_RECOVER, NULL, NULL), USIM_ST_OK);
+    tree_free(&t);
+}
+
+static int child_probe(void *arg)
+{
+    const struct tree *t = arg;
+    char lp[PATH_MAX], ep[PATH_MAX];
+    lock_path(lp, t, IMSI1);
+    entry_path(ep, t, IMSI1);
+    if (open(lp, O_RDONLY) >= 0)
+        return 1;
+    if (open(ep, O_RDONLY) >= 0)
+        return 2;
+    return 0;
+}
+
+static int child_attack(void *arg)
+{
+    const struct tree *t = arg;
+    char tmp[PATH_MAX], lp[PATH_MAX], ep[PATH_MAX];
+    entry_path(ep, t, IMSI1);
+    snprintf(tmp, sizeof(tmp), "%s/forged", t->reg);
+    if (write_file(tmp, (const uint8_t *)"forged", 6, 0600) != 0)
+        return 10;
+    int bad = 0;
+    if (rename(tmp, ep) == 0)
+        bad |= 1;
+    if (unlink(ep) == 0)
+        bad |= 2;
+    if (open(ep, O_WRONLY) >= 0)
+        bad |= 4;
+    lock_path(lp, t, IMSI1);
+    if (unlink(lp) == 0)
+        bad |= 8;
+    unlink(tmp);
+    return bad;
+}
+
+static void test_nonmember_cannot_open_lock_or_entry(void)
+{
+    if (!need_root())
+        return;
+    struct tree t;
+    tree_new(&t);
+    tree_host(&t);
+    char sda[PATH_MAX], sdc[PATH_MAX];
+    sd_for(sda, &t, "sda", TUID_A);
+    sd_for(sdc, &t, "sdc", TUID_C);
+    struct as_args a = { t.p, IMSI1, ID1, USIM_PROV_NEW_DECLARED, 0 };
+    a.p.state_dir = sda;
+    CHECK_EQ(run_as(TUID_A, true, child_prov, &a), USIM_ST_OK);
+    struct as_args c = a;
+    c.p.state_dir = sdc;
+    CHECK_EQ(run_as(TUID_C, false, child_open, &c), USIM_ST_PERM);
+    CHECK_EQ(run_as(TUID_C, false, child_prov, &c), USIM_ST_PERM);
+    CHECK_EQ(run_as(TUID_C, false, child_probe, &t), 0);
+    tree_free(&t);
+}
+
+static void test_member_cannot_replace_other_uid_entry(void)
+{
+    if (!need_root())
+        return;
+    struct tree t;
+    tree_new(&t);
+    tree_host(&t);
+    char sda[PATH_MAX];
+    sd_for(sda, &t, "sda", TUID_A);
+    struct as_args a = { t.p, IMSI1, ID1, USIM_PROV_NEW_DECLARED, 0 };
+    a.p.state_dir = sda;
+    CHECK_EQ(run_as(TUID_A, true, child_prov, &a), USIM_ST_OK);
+    char ep[PATH_MAX];
+    entry_path(ep, &t, IMSI1);
+    uint8_t before[4096], after[4096];
+    ssize_t nb = read_file(ep, before, sizeof(before));
+    CHECK_EQ(run_as(TUID_B, true, child_attack, &t), 0);
+    ssize_t na = read_file(ep, after, sizeof(after));
+    CHECK(nb == na && memcmp(before, after, (size_t)na) == 0);
+    CHECK_EQ(run_as(TUID_A, true, child_open, &a), USIM_ST_OK);
+    tree_free(&t);
+}
+
+static void test_lock_file_with_group_write_refused(void)
+{
+    struct tree t;
+    struct usim_state *st = fresh(&t);
+    if (st)
+        usim_state_close(st);
+    char lp[PATH_MAX];
+    lock_path(lp, &t, IMSI1);
+    CHECK_EQ(chmod(lp, 0660), 0);
+    CHECK_EQ(usim_state_open(&st, &t.p, IMSI1, ID1), USIM_ST_PERM);
+    CHECK_EQ(chmod(lp, 0642), 0);
+    CHECK_EQ(usim_state_open(&st, &t.p, IMSI1, ID1), USIM_ST_PERM);
+    CHECK_EQ(chmod(lp, 0640), 0);
+    st = open_ok(&t.p, IMSI1, ID1);
+    if (st)
+        usim_state_close(st);
+    tree_free(&t);
+}
+
+/* ------------------------------------------------------------- durability */
+
+static void test_lock_still_held_after_accept_rename(void)
+{
+    struct tree t;
+    struct usim_state *st = fresh(&t);
+    if (st) {
+        CHECK_EQ(auth(st, 1, USIM_LEASE_STEP + 1, 0), USIM_ST_OK);
+        char lp[PATH_MAX], ip[PATH_MAX];
+        lock_path(lp, &t, IMSI1);
+        path_in(ip, t.sd, "usim-", IMSI1, ".lock");
+        int fd = open(lp, O_RDONLY);
+        CHECK(fd >= 0);
+        CHECK(flock(fd, LOCK_EX | LOCK_NB) != 0);
+        close(fd);
+        fd = open(ip, O_RDONLY);
+        CHECK(fd >= 0);
+        CHECK(flock(fd, LOCK_EX | LOCK_NB) != 0);
+        close(fd);
+        usim_state_close(st);
+    }
+    tree_free(&t);
+}
+
+static void test_accept_write_failure_sends_nothing(void)
+{
+    struct tree t;
+    struct usim_state *st = fresh(&t);
+    if (st) {
+        CHECK_EQ(auth(st, 1, 10, 0), USIM_ST_OK);
+        char s[PATH_MAX];
+        state_path(s, t.sd, IMSI1);
+        uint8_t before[8192], after[8192];
+        ssize_t nb = read_file(s, before, sizeof(before));
+        usim_test_fail(UT_STATE_RENAME, 1, false);
+        CHECK_EQ(auth(st, 2, 20, 0), USIM_ST_IO);
+        ssize_t na = read_file(s, after, sizeof(after));
+        CHECK(nb == na && memcmp(before, after, (size_t)na) == 0);
+        char h[33], tmp[PATH_MAX];
+        usim_state_name(IMSI1, h);
+        snprintf(tmp, sizeof(tmp), "%s/usim-%s.state.tmp", t.sd, h);
+        CHECK(!file_exists(tmp));
+        usim_state_close(st);
+    }
+    tree_free(&t);
+}
+
+static void test_write_failure_then_next_accept_succeeds(void)
+{
+    struct tree t;
+    struct usim_state *st = fresh(&t);
+    if (st) {
+        usim_test_fail(UT_STATE_SYNC, 1, false);
+        CHECK_EQ(auth(st, 1, 10, 0), USIM_ST_IO);
+        /* Memory stays advanced: the same challenge is not fresh again. */
+        CHECK_EQ(chk(st, 1, 10, 0), USIM_CHAL_SYNC_FAILURE);
+        CHECK_EQ(auth(st, 2, 20, 1), USIM_ST_OK);
+        usim_state_close(st);
+    }
+    st = open_ok(&t.p, IMSI1, ID1);
+    if (st) {
+        CHECK_EQ(chk(st, 3, 10, 0), USIM_CHAL_SYNC_FAILURE);
+        CHECK_EQ(chk(st, 3, 20, 1), USIM_CHAL_SYNC_FAILURE);
+        usim_state_close(st);
+    }
+    tree_free(&t);
+}
+
+static int child_crash_in_write(void *arg)
+{
+    const struct usim_paths *p = arg;
+    struct usim_state *st = NULL;
+    if (usim_state_open(&st, p, IMSI1, ID1) != USIM_ST_OK)
+        return 1;
+    usim_test_fail(UT_STATE_RENAME, 1, true);
+    auth(st, 2, 20, 0);
+    return 2;
+}
+
+static void test_crash_between_tmp_and_rename_keeps_old(void)
+{
+    struct tree t;
+    struct usim_state *st = fresh(&t);
+    struct usim_state_info before = { 0 }, after = { 0 };
+    if (st) {
+        CHECK_EQ(auth(st, 1, 10, 0), USIM_ST_OK);
+        usim_state_get_info(st, &before);
+        usim_state_close(st);
+    }
+    CHECK_EQ(run_child(child_crash_in_write, &t.p), 77);
+    char h[33], tmp[PATH_MAX];
+    usim_state_name(IMSI1, h);
+    snprintf(tmp, sizeof(tmp), "%s/usim-%s.state.tmp", t.sd, h);
+    CHECK(file_exists(tmp));
+    st = open_ok(&t.p, IMSI1, ID1);
+    if (st) {
+        usim_state_get_info(st, &after);
+        CHECK_EQ(after.generation, before.generation);
+        CHECK_EQ(chk(st, 3, 20, 0), USIM_CHAL_FRESH);   /* never answered */
+        CHECK_EQ(chk(st, 3, 10, 0), USIM_CHAL_SYNC_FAILURE);
+        usim_state_close(st);
+    }
+    CHECK(!file_exists(tmp));
+    tree_free(&t);
+}
+
+/* -------------------------------------------------------------- freshness */
+
+static void test_rand_seen_with_new_sqn(void)
+{
+    struct tree t;
+    struct usim_state *st = fresh(&t);
+    if (st) {
+        CHECK_EQ(auth(st, 42, 10, 0), USIM_ST_OK);
+        CHECK_EQ(chk(st, 42, 11, 0), USIM_CHAL_RAND_SEEN);
+        CHECK_EQ(chk(st, 42, 500, 9), USIM_CHAL_RAND_SEEN);
+        CHECK_EQ(acc(st, 42, 500, 9), USIM_ST_BASE);
+        CHECK_EQ(chk(st, 43, 11, 0), USIM_CHAL_FRESH);
+        usim_state_close(st);
+    }
+    st = open_ok(&t.p, IMSI1, ID1);
+    if (st) {
+        CHECK_EQ(chk(st, 42, 600, 3), USIM_CHAL_RAND_SEEN);
+        usim_state_close(st);
+    }
+    tree_free(&t);
+}
+
+static void test_same_rand_same_sqn_is_sync_failure(void)
+{
+    struct tree t;
+    struct usim_state *st = fresh(&t);
+    if (st) {
+        CHECK_EQ(auth(st, 42, 10, 0), USIM_ST_OK);
+        CHECK_EQ(chk(st, 42, 10, 0), USIM_CHAL_SYNC_FAILURE);
+        CHECK_EQ(acc(st, 42, 10, 0), USIM_ST_BASE);
+        usim_state_close(st);
+    }
+    tree_free(&t);
+}
+
+/* ---------------------------------------------------- learned preferences */
+
+static void test_learn_durable_before_return(void)
+{
+    struct tree t;
+    struct usim_state *st = fresh(&t);
+    if (st) {
+        usim_test_reset();
+        CHECK(!usim_state_akav2_learned(st, "u@r", "r"));
+        CHECK_EQ(usim_state_learn_akav2(st, "u@r", "r"), USIM_ST_OK);
+        CHECK_EQ(trace_count(UT_STATE_RENAME), 1);
+        CHECK_EQ(trace_count(UT_STATE_DIR_SYNC), 1);
+        usim_state_close(st);
+    }
+    st = open_ok(&t.p, IMSI1, ID1);
+    if (st) {
+        CHECK(usim_state_akav2_learned(st, "u@r", "r"));
+        struct usim_state_info info;
+        usim_state_get_info(st, &info);
+        CHECK_EQ(info.n_learned, 1);
+        CHECK(!info.learn_pending);
+        usim_state_close(st);
+    }
+    tree_free(&t);
+}
+
+static void test_learn_write_failure_ram_only_pending(void)
+{
+    struct tree t;
+    struct usim_state *st = fresh(&t);
+    if (st) {
+        usim_test_fail(UT_STATE_RENAME, 1, false);
+        CHECK_EQ(usim_state_learn_akav2(st, "u@r", "r"), USIM_ST_IO);
+        CHECK(usim_state_akav2_learned(st, "u@r", "r"));
+        struct usim_state_info info;
+        usim_state_get_info(st, &info);
+        CHECK(info.learn_pending);
+        usim_state_close(st);
+    }
+    st = open_ok(&t.p, IMSI1, ID1);
+    if (st) {
+        CHECK(!usim_state_akav2_learned(st, "u@r", "r"));
+        /* Pending again, then the next natural write makes it durable. */
+        usim_test_fail(UT_STATE_RENAME, 1, false);
+        CHECK_EQ(usim_state_learn_akav2(st, "u@r", "r"), USIM_ST_IO);
+        CHECK_EQ(auth(st, 1, 5, 0), USIM_ST_OK);
+        struct usim_state_info info;
+        usim_state_get_info(st, &info);
+        CHECK(!info.learn_pending);
+        usim_state_close(st);
+    }
+    st = open_ok(&t.p, IMSI1, ID1);
+    if (st) {
+        CHECK(usim_state_akav2_learned(st, "u@r", "r"));
+        usim_state_close(st);
+    }
+    tree_free(&t);
+}
+
+static void test_learned_never_weakened(void)
+{
+    struct tree t;
+    struct usim_state *st = fresh(&t);
+    if (st) {
+        CHECK_EQ(usim_state_learn_akav2(st, "u@r", "r"), USIM_ST_OK);
+        usim_test_fail(UT_STATE_RENAME, 1, false);
+        CHECK_EQ(usim_state_learn_akav2(st, "v@r", "r"), USIM_ST_IO);
+        CHECK(usim_state_akav2_learned(st, "u@r", "r"));
+        CHECK_EQ(usim_state_learn_akav2(st, "u@r", "r"), USIM_ST_OK);   /* idempotent */
+        char impi[32];
+        enum usim_st_err last = USIM_ST_OK;
+        for (int i = 0; i < USIM_LEARNED_MAX + 2; i++) {
+            snprintf(impi, sizeof(impi), "w%d@r", i);
+            last = usim_state_learn_akav2(st, impi, "r");
+        }
+        CHECK_EQ(last, USIM_ST_EXHAUSTED);
+        CHECK(usim_state_akav2_learned(st, "u@r", "r"));
+        CHECK(usim_state_akav2_learned(st, "v@r", "r"));
+        struct usim_state_info info;
+        usim_state_get_info(st, &info);
+        CHECK_EQ(info.n_learned, USIM_LEARNED_MAX);
+        char longname[USIM_NAI_MAX + 8];
+        memset(longname, 'a', sizeof(longname) - 1);
+        longname[sizeof(longname) - 1] = 0;
+        CHECK_EQ(usim_state_learn_akav2(st, longname, "r"), USIM_ST_EXHAUSTED);
+        usim_state_close(st);
+    }
+    st = open_ok(&t.p, IMSI1, ID1);
+    if (st) {
+        CHECK(usim_state_akav2_learned(st, "u@r", "r"));
+        CHECK(usim_state_akav2_learned(st, "v@r", "r"));
+        usim_state_close(st);
+    }
+    tree_free(&t);
+}
+
+/* ---------------------------------------------------------------- secrets */
+
+static void test_file_holds_no_key(void)
+{
+    struct tree t;
+    struct usim_state *st = fresh(&t);
+    uint8_t rand[16], sqn[6], amf[2] = { 0x80, 0x00 };
+    rand_of(5, rand);
+    sqn_of(33, 1, sqn);
+    struct ue_milenage_result m;
+    CHECK_EQ(ue_milenage_compute(OPC1, K1, rand, sqn, amf, &m), 0);
+    struct ue_nas_keys keys;
+    uint8_t abba[2] = { 0, 0 };
+    CHECK_EQ(ue_nas_derive_keys(m.ck, m.ik, m.ak, rand, m.res, sqn,
+                                "5G:mnc001.mcc001.3gppnetwork.org", "imsi-" IMSI1, abba, 2,
+                                2, 2, &keys), 0);
+    if (st) {
+        CHECK_EQ(usim_state_accept(st, rand, sqn, USIM_USE_IMS_SA), USIM_ST_OK);
+        CHECK_EQ(usim_state_learn_akav2(st, "u@r", "r"), USIM_ST_OK);
+        usim_state_close(st);
+    }
+    const struct { const uint8_t *p; size_t n; } secrets[] = {
+        { K1, 16 }, { OPC1, 16 }, { m.ck, 16 }, { m.ik, 16 }, { m.res, 8 },
+        { keys.res_star, 16 }, { keys.kausf, 32 }, { keys.knas_enc, 16 },
+    };
+    char paths[2][PATH_MAX];
+    state_path(paths[0], t.sd, IMSI1);
+    entry_path(paths[1], &t, IMSI1);
+    for (int f = 0; f < 2; f++) {
+        uint8_t buf[16384];
+        ssize_t n = read_file(paths[f], buf, sizeof(buf));
+        CHECK(n > 0);
+        for (size_t i = 0; i < sizeof(secrets) / sizeof(secrets[0]); i++)
+            CHECK(memmem(buf, (size_t)n, secrets[i].p, secrets[i].n) == NULL);
+    }
+    tree_free(&t);
+}
+
+/* ------------------------------------------------- kept from revision 2.1 */
+
+static void test_bad_checksum_refused(void)
+{
+    struct tree t;
+    struct usim_state *st = fresh(&t);
+    if (st)
+        usim_state_close(st);
+    char s[PATH_MAX];
+    state_path(s, t.sd, IMSI1);
+    uint8_t buf[8192];
+    ssize_t n = read_file(s, buf, sizeof(buf));
+    buf[n - 1] ^= 0x80;
+    CHECK_EQ(write_file(s, buf, (size_t)n, 0600), 0);
+    CHECK_EQ(usim_state_open(&st, &t.p, IMSI1, ID1), USIM_ST_CORRUPT);
+    tree_free(&t);
+}
+
+static void test_truncated_file_refused(void)
+{
+    struct tree t;
+    struct usim_state *st = fresh(&t);
+    if (st)
+        usim_state_close(st);
+    char s[PATH_MAX];
+    state_path(s, t.sd, IMSI1);
+    uint8_t buf[8192];
+    ssize_t n = read_file(s, buf, sizeof(buf));
+    CHECK_EQ(write_file(s, buf, (size_t)n - 1, 0600), 0);
+    CHECK_EQ(usim_state_open(&st, &t.p, IMSI1, ID1), USIM_ST_CORRUPT);
+    CHECK_EQ(write_file(s, buf, 0, 0600), 0);
+    CHECK_EQ(usim_state_open(&st, &t.p, IMSI1, ID1), USIM_ST_CORRUPT);
+    tree_free(&t);
+}
+
+static void test_unknown_version_refused(void)
+{
+    struct tree t;
+    struct usim_state *st = fresh(&t);
+    if (st)
+        usim_state_close(st);
+    char s[PATH_MAX];
+    state_path(s, t.sd, IMSI1);
+    uint8_t buf[8192];
+    ssize_t n = read_file(s, buf, sizeof(buf));
+    CHECK(memcmp(buf, "VLTEUSIM", 8) == 0);
+    buf[8] = 2;          /* version, little-endian u32 after the magic */
+    /* A consistent checksum: the version alone decides. */
+    CHECK_EQ(vlte_crypto_sha256(buf, (size_t)n - 32, buf + n - 32), 0);
+    CHECK_EQ(write_file(s, buf, (size_t)n, 0600), 0);
+    CHECK_EQ(usim_state_open(&st, &t.p, IMSI1, ID1), USIM_ST_VERSION);
+    tree_free(&t);
+}
+
+static void test_lock_file_symlink_refused(void)
+{
+    struct tree t;
+    struct usim_state *st = fresh(&t);
+    if (st)
+        usim_state_close(st);
+    char lp[PATH_MAX], real[PATH_MAX];
+    lock_path(lp, &t, IMSI1);
+    snprintf(real, sizeof(real), "%s/elsewhere", t.locks);
+    CHECK_EQ(rename(lp, real), 0);
+    CHECK_EQ(symlink(real, lp), 0);
+    CHECK_EQ(usim_state_open(&st, &t.p, IMSI1, ID1), USIM_ST_PERM);
+    unlink(lp);
+    CHECK_EQ(rename(real, lp), 0);
+    /* The instance lock too. */
+    char ip[PATH_MAX], ireal[PATH_MAX];
+    path_in(ip, t.sd, "usim-", IMSI1, ".lock");
+    snprintf(ireal, sizeof(ireal), "%s/ilock", t.sd);
+    CHECK_EQ(rename(ip, ireal), 0);
+    CHECK_EQ(symlink(ireal, ip), 0);
+    CHECK_EQ(usim_state_open(&st, &t.p, IMSI1, ID1), USIM_ST_PERM);
+    tree_free(&t);
+}
+
+static void test_open_refuses_group_readable_file(void)
+{
+    struct tree t;
+    struct usim_state *st = fresh(&t);
+    if (st)
+        usim_state_close(st);
+    char s[PATH_MAX];
+    state_path(s, t.sd, IMSI1);
+    CHECK_EQ(chmod(s, 0640), 0);
+    CHECK_EQ(usim_state_open(&st, &t.p, IMSI1, ID1), USIM_ST_PERM);
+    CHECK_EQ(chmod(s, 0604), 0);
+    CHECK_EQ(usim_state_open(&st, &t.p, IMSI1, ID1), USIM_ST_PERM);
+    char e[PATH_MAX];
+    entry_path(e, &t, IMSI1);
+    CHECK_EQ(chmod(s, 0600), 0);
+    CHECK_EQ(chmod(e, 0640), 0);
+    CHECK_EQ(usim_state_open(&st, &t.p, IMSI1, ID1), USIM_ST_PERM);
+    tree_free(&t);
+}
+
+static void test_open_refuses_open_dir(void)
+{
+    struct tree t;
+    struct usim_state *st = fresh(&t);
+    if (st)
+        usim_state_close(st);
+    CHECK_EQ(chmod(t.sd, 0750), 0);
+    CHECK_EQ(usim_state_open(&st, &t.p, IMSI1, ID1), USIM_ST_PERM);
+    CHECK_EQ(chmod(t.sd, 0701), 0);
+    CHECK_EQ(usim_state_open(&st, &t.p, IMSI1, ID1), USIM_ST_PERM);
+    CHECK_EQ(chmod(t.sd, 0700), 0);
+    /* The shared directories: sticky and nothing for "other". */
+    CHECK_EQ(chmod(t.reg, 02770), 0);
+    CHECK_EQ(usim_state_open(&st, &t.p, IMSI1, ID1), USIM_ST_PERM);
+    CHECK_EQ(chmod(t.reg, 03775), 0);
+    CHECK_EQ(usim_state_open(&st, &t.p, IMSI1, ID1), USIM_ST_PERM);
+    CHECK_EQ(chmod(t.reg, 03770), 0);
+    CHECK_EQ(chmod(t.locks, 03771), 0);
+    CHECK_EQ(usim_state_open(&st, &t.p, IMSI1, ID1), USIM_ST_PERM);
+    CHECK_EQ(chmod(t.locks, 03770), 0);
+    st = open_ok(&t.p, IMSI1, ID1);
+    if (st)
+        usim_state_close(st);
+    struct usim_paths rel = t.p;
+    rel.state_dir = "relative/dir";
+    CHECK_EQ(usim_state_open(&st, &rel, IMSI1, ID1), USIM_ST_BASE);
+    tree_free(&t);
+}
+
+static void test_state_dir_created_0700_and_open_dir_refused(void)
+{
+    struct tree t;
+    tree_new(&t);
+    tree_host(&t);
+    struct stat st_;
+    CHECK(stat(t.sd, &st_) != 0);
+    CHECK_EQ(prov_new(&t.p, IMSI1, ID1), USIM_ST_OK);
+    CHECK_EQ(stat(t.sd, &st_), 0);
+    CHECK_EQ(st_.st_mode & 07777, 0700);
+    CHECK_EQ(st_.st_uid, geteuid());
+    mkdir(t.sd2, 0755);
+    chmod(t.sd2, 0755);
+    CHECK_EQ(prov_new(&t.p2, IMSI2, ID2), USIM_ST_PERM);
+    tree_free(&t);
+}
+
+static void test_initial_lease_above_seed(void)
+{
+    struct tree t;
+    tree_new(&t);
+    tree_host(&t);
+    CHECK_EQ(prov_new(&t.p, IMSI1, ID1), USIM_ST_OK);
+    CHECK_EQ(lease_of(&t, IMSI1), USIM_LEASE_STEP);
+    uint8_t sqn[6];
+    sqn_of(3 * USIM_LEASE_STEP, 4, sqn);      /* a multiple of the step */
+    CHECK_EQ(prov(&t.p2, IMSI2, ID2, USIM_PROV_MIGRATE, sqn, "hss"), USIM_ST_OK);
+    CHECK_EQ(lease_of(&t, IMSI2), 5 * USIM_LEASE_STEP);
+    CHECK(lease_of(&t, IMSI2) > 3 * USIM_LEASE_STEP);
+    tree_free(&t);
+}
+
+static void test_open_extends_lease_when_below_sqn_ms(void)
+{
+    struct tree t;
+    struct usim_state *st = fresh(&t);
+    if (st) {
+        CHECK_EQ(auth(st, 1, 40000, 3), USIM_ST_OK);
+        usim_state_close(st);
+    }
+    set_lease(&t, IMSI1, 40000);            /* B <= max SEQ_MS */
+    usim_test_reset();
+    st = open_ok(&t.p, IMSI1, ID1);
+    CHECK_EQ(trace_count(UT_ENTRY_RENAME), 1);
+    CHECK_EQ(lease_of(&t, IMSI1), usim_lease_bound(40000));
+    if (st)
+        usim_state_close(st);
+    set_lease(&t, IMSI1, 30000);
+    st = open_ok(&t.p, IMSI1, ID1);
+    CHECK_EQ(lease_of(&t, IMSI1), usim_lease_bound(40000));
+    if (st)
+        usim_state_close(st);
+    /* Not extendable: refused. */
+    struct tree u;
+    tree_new(&u);
+    tree_host(&u);
+    uint8_t sqn[6];
+    sqn_of(USIM_SEQ_LIMIT - 2, 0, sqn);
+    CHECK_EQ(prov(&u.p, IMSI1, ID1, USIM_PROV_MIGRATE, sqn, "hss"), USIM_ST_OK);
+    set_lease(&u, IMSI1, USIM_SEQ_LIMIT - 2);
+    CHECK_EQ(usim_state_open(&st, &u.p, IMSI1, ID1), USIM_ST_OK);
+    if (st)
+        usim_state_close(st);
+    tree_free(&u);
+    tree_free(&t);
+}
+
+static void test_lease_extended_before_state_write(void)
+{
+    struct tree t;
+    struct usim_state *st = fresh(&t);
+    if (st) {
+        usim_test_reset();
+        CHECK_EQ(auth(st, 1, USIM_LEASE_STEP, 0), USIM_ST_OK);   /* SEQ = B */
+        const int *ops;
+        size_t n = usim_test_trace(&ops);
+        int want[] = { UT_ENTRY_TMP, UT_ENTRY_SYNC, UT_ENTRY_RENAME, UT_REG_DIR_SYNC,
+                       UT_RECORD, UT_STATE_TMP, UT_STATE_SYNC, UT_STATE_RENAME,
+                       UT_STATE_DIR_SYNC };
+        CHECK(trace_has_order(ops, n, want, 9));
+        CHECK(trace_index(UT_REG_DIR_SYNC) < trace_index(UT_STATE_TMP));
+        /* A failed lease write: nothing in memory, nothing on disk. */
+        usim_test_fail(UT_ENTRY_RENAME, 1, false);
+        uint64_t b = lease_of(&t, IMSI1);
+        CHECK_EQ(auth(st, 2, b + 5, 0), USIM_ST_IO);
+        CHECK_EQ(lease_of(&t, IMSI1), b);
+        CHECK_EQ(chk(st, 2, b + 5, 0), USIM_CHAL_FRESH);
+        usim_state_close(st);
+    }
+    tree_free(&t);
+}
+
+static void test_lease_written_once_per_step(void)
+{
+    struct tree t;
+    struct usim_state *st = fresh(&t);
+    if (st) {
+        usim_test_reset();
+        for (uint32_t i = 1; i <= 20; i++)
+            CHECK_EQ(auth(st, i, i * 1000, 0), USIM_ST_OK);   /* < 2^16 */
+        CHECK_EQ(trace_count(UT_ENTRY_TMP), 0);
+        CHECK_EQ(trace_count(UT_ENTRY_RENAME), 0);
+        CHECK_EQ(trace_count(UT_STATE_RENAME), 20);
+        usim_test_reset();
+        for (uint32_t i = 0; i < 5; i++)
+            CHECK_EQ(auth(st, 100 + i, USIM_LEASE_STEP + i, 0), USIM_ST_OK);
+        CHECK_EQ(trace_count(UT_ENTRY_RENAME), 1);
+        CHECK_EQ(lease_of(&t, IMSI1), usim_lease_bound(USIM_LEASE_STEP));
+        usim_state_close(st);
+    }
+    tree_free(&t);
+}
+
+static void test_lease_from_max_of_seq_and_sqn_ms(void)
+{
+    struct tree t;
+    struct usim_state *st = fresh(&t);
+    if (st) {
+        CHECK_EQ(auth(st, 1, 60000, 5), USIM_ST_OK);
+        usim_state_close(st);
+    }
+    /* A lease left at 50000 (below SEQ_MS 60000 at IND 5) is extended from
+     * the max at open; then a SEQ above the new lease extends from SEQ. */
+    set_lease(&t, IMSI1, 50000);
+    st = open_ok(&t.p, IMSI1, ID1);
+    CHECK_EQ(lease_of(&t, IMSI1), usim_lease_bound(60000));
+    if (st) {
+        uint64_t b = lease_of(&t, IMSI1);
+        CHECK_EQ(auth(st, 2, b + 10, 6), USIM_ST_OK);
+        CHECK_EQ(lease_of(&t, IMSI1), usim_lease_bound(b + 10));
+        usim_state_close(st);
+    }
+    /* SEQ below SEQ_MS max (another IND) but at or above B. */
+    set_lease(&t, IMSI1, 70000);
+    st = NULL;
+    struct usim_state *s2 = open_ok(&t.p, IMSI1, ID1);   /* B <= max: extended */
+    if (s2) {
+        uint64_t b = lease_of(&t, IMSI1);
+        CHECK(b > usim_lease_bound(60000));
+        usim_state_close(s2);
+    }
+    tree_free(&t);
+}
+
+struct ext_args { const struct usim_paths *p; const char *imsi; const uint8_t *id; };
+static int child_extend(void *arg)
+{
+    struct ext_args *a = arg;
+    struct usim_state *st = NULL;
+    if (usim_state_open(&st, a->p, a->imsi, a->id) != USIM_ST_OK)
+        return 1;
+    for (uint32_t i = 1; i <= 30; i++)
+        if (auth(st, i, i * USIM_LEASE_STEP, 0) != USIM_ST_OK)
+            return 2;
+    usim_state_close(st);
+    return 0;
+}
+
+static void test_registry_concurrent_extensions_not_lost(void)
+{
+    struct tree t;
+    tree_new(&t);
+    tree_host(&t);
+    CHECK_EQ(prov_new(&t.p, IMSI1, ID1), USIM_ST_OK);
+    CHECK_EQ(prov_new(&t.p2, IMSI2, ID2), USIM_ST_OK);
+    struct ext_args a = { &t.p, IMSI1, ID1 }, b = { &t.p2, IMSI2, ID2 };
+    fflush(stdout);
+    fflush(stderr);
+    pid_t p1 = fork();
+    if (p1 == 0)
+        _exit(child_extend(&a));
+    pid_t p2 = fork();
+    if (p2 == 0)
+        _exit(child_extend(&b));
+    int s1, s2;
+    waitpid(p1, &s1, 0);
+    waitpid(p2, &s2, 0);
+    CHECK_EQ(WEXITSTATUS(s1), 0);
+    CHECK_EQ(WEXITSTATUS(s2), 0);
+    /* SEQ k * 2^16 extends to (k + 2) * 2^16 for odd k: the last extension
+     * of each process is at k = 29. */
+    CHECK_EQ(lease_of(&t, IMSI1), usim_lease_bound(29 * USIM_LEASE_STEP));
+    CHECK_EQ(lease_of(&t, IMSI2), usim_lease_bound(29 * USIM_LEASE_STEP));
+    tree_free(&t);
+}
+
+static void test_accept_then_reopen_keeps_sqn_and_rand(void)
+{
+    struct tree t;
+    struct usim_state *st = fresh(&t);
+    struct usim_state_info a = { 0 }, b = { 0 };
+    if (st) {
+        CHECK_EQ(auth(st, 11, 500, 7), USIM_ST_OK);
+        CHECK_EQ(auth(st, 12, 400, 8), USIM_ST_OK);
+        usim_state_get_info(st, &a);
+        usim_state_close(st);
+    }
+    st = open_ok(&t.p, IMSI1, ID1);
+    if (st) {
+        usim_state_get_info(st, &b);
+        CHECK_EQ(a.generation, b.generation);
+        CHECK_EQ(b.n_rand, 2);
+        CHECK_EQ(chk(st, 20, 500, 7), USIM_CHAL_SYNC_FAILURE);
+        CHECK_EQ(chk(st, 20, 400, 8), USIM_CHAL_SYNC_FAILURE);
+        CHECK_EQ(chk(st, 20, 450, 9), USIM_CHAL_FRESH);   /* out of order, other IND */
+        CHECK_EQ(chk(st, 11, 501, 7), USIM_CHAL_RAND_SEEN);
+        CHECK_EQ(chk(st, 12, 401, 8), USIM_CHAL_RAND_SEEN);
+        uint8_t ms[6], rand[16], sqn[6], want[6];
+        rand_of(30, rand);
+        sqn_of(500, 7, sqn);
+        usim_state_check(st, rand, sqn, ms);
+        sqn_of(500, 7, want);
+        CHECK(memcmp(ms, want, 6) == 0);
+        usim_state_close(st);
+    }
+    tree_free(&t);
+}
+
+static void test_rand_ring_evicts_oldest(void)
+{
+    struct tree t;
+    struct usim_state *st = fresh(&t);
+    if (st) {
+        for (uint32_t i = 0; i < USIM_RAND_RING + 1; i++)
+            CHECK_EQ(auth(st, 1000 + i, 10 + i, i % 32), USIM_ST_OK);
+        struct usim_state_info info;
+        usim_state_get_info(st, &info);
+        CHECK_EQ(info.n_rand, USIM_RAND_RING);
+        CHECK_EQ(chk(st, 1000, 5000, 0), USIM_CHAL_FRESH);      /* evicted */
+        CHECK_EQ(chk(st, 1001, 5000, 0), USIM_CHAL_RAND_SEEN);
+        CHECK_EQ(chk(st, 1000 + USIM_RAND_RING, 5000, 0), USIM_CHAL_RAND_SEEN);
+        usim_state_close(st);
+    }
+    st = open_ok(&t.p, IMSI1, ID1);
+    if (st) {
+        CHECK_EQ(chk(st, 1000, 5000, 0), USIM_CHAL_FRESH);
+        CHECK_EQ(chk(st, 1001, 5000, 0), USIM_CHAL_RAND_SEEN);
+        usim_state_close(st);
+    }
+    tree_free(&t);
+}
+
+static void test_learned_aka_scoped_by_impi_and_realm(void)
+{
+    struct tree t;
+    struct usim_state *st = fresh(&t);
+    if (st) {
+        CHECK_EQ(usim_state_learn_akav2(st, "a@r1", "r1"), USIM_ST_OK);
+        CHECK(usim_state_akav2_learned(st, "a@r1", "r1"));
+        CHECK(!usim_state_akav2_learned(st, "a@r1", "r2"));
+        CHECK(!usim_state_akav2_learned(st, "b@r1", "r1"));
+        CHECK(!usim_state_akav2_learned(st, "a@r", "r1"));
+        CHECK(!usim_state_akav2_learned(st, "a@r1", "r"));
+        usim_state_close(st);
+    }
+    tree_free(&t);
+}
+
+static void test_forget_aka_by_realm_and_all(void)
+{
+    struct tree t;
+    struct usim_state *st = fresh(&t);
+    if (st) {
+        CHECK_EQ(usim_state_learn_akav2(st, "a@r1", "r1"), USIM_ST_OK);
+        CHECK_EQ(usim_state_learn_akav2(st, "b@r1", "r1"), USIM_ST_OK);
+        CHECK_EQ(usim_state_learn_akav2(st, "a@r2", "r2"), USIM_ST_OK);
+        CHECK_EQ(usim_state_forget_aka(st, "r1"), USIM_ST_OK);
+        CHECK(!usim_state_akav2_learned(st, "a@r1", "r1"));
+        CHECK(!usim_state_akav2_learned(st, "b@r1", "r1"));
+        CHECK(usim_state_akav2_learned(st, "a@r2", "r2"));
+        usim_state_close(st);
+    }
+    st = open_ok(&t.p, IMSI1, ID1);
+    if (st) {
+        CHECK(!usim_state_akav2_learned(st, "a@r1", "r1"));
+        CHECK(usim_state_akav2_learned(st, "a@r2", "r2"));
+        usim_test_fail(UT_STATE_RENAME, 1, false);
+        CHECK_EQ(usim_state_forget_aka(st, NULL), USIM_ST_IO);
+        CHECK(usim_state_akav2_learned(st, "a@r2", "r2"));   /* unchanged */
+        CHECK_EQ(usim_state_forget_aka(st, NULL), USIM_ST_OK);
+        CHECK(!usim_state_akav2_learned(st, "a@r2", "r2"));
+        usim_state_close(st);
+    }
+    st = open_ok(&t.p, IMSI1, ID1);
+    if (st) {
+        struct usim_state_info info;
+        usim_state_get_info(st, &info);
+        CHECK_EQ(info.n_learned, 0);
+        usim_state_close(st);
+    }
+    tree_free(&t);
+}
+
+static void test_accept_write_failure_returns_io(void)
+{
+    struct tree t;
+    struct usim_state *st = fresh(&t);
+    if (st) {
+        const int ops[] = { UT_STATE_TMP, UT_STATE_SYNC, UT_STATE_RENAME, UT_STATE_DIR_SYNC };
+        for (unsigned i = 0; i < 4; i++) {
+            usim_test_fail(ops[i], 1, false);
+            CHECK_EQ(auth(st, 10 + i, 100 + i * 10, 0), USIM_ST_IO);
+        }
+        CHECK_EQ(auth(st, 20, 1000, 0), USIM_ST_OK);
+        usim_state_close(st);
+    }
+    tree_free(&t);
+}
+
+static void test_recover_with_sqn_ms_takes_max_with_lease(void)
+{
+    struct tree t;
+    struct usim_state *st = fresh(&t);
+    if (st) {
+        CHECK_EQ(auth(st, 1, 3000, 2), USIM_ST_OK);
+        usim_state_close(st);
+    }
+    char e[PATH_MAX];
+    entry_path(e, &t, IMSI1);
+    unlink(e);                         /* lost registry entry; state readable */
+    uint8_t low[6], high[6];
+    sqn_of(1000, 0, low);
+    CHECK_EQ(prov(&t.p, IMSI1, ID1, USIM_PROV_RECOVER, low, NULL), USIM_ST_OK);
+    uint64_t seed = 3000 + USIM_RECOVER_GAP;
+    CHECK_EQ(lease_of(&t, IMSI1), usim_lease_bound(seed));
+    st = open_ok(&t.p, IMSI1, ID1);
+    if (st) {
+        CHECK_EQ(chk(st, 5, seed, 0), USIM_CHAL_SYNC_FAILURE);
+        CHECK_EQ(chk(st, 5, seed + 1, 0), USIM_CHAL_FRESH);
+        usim_state_close(st);
+    }
+    unlink(e);
+    sqn_of(seed + 50000, 3, high);
+    CHECK_EQ(prov(&t.p, IMSI1, ID1, USIM_PROV_RECOVER, high, NULL), USIM_ST_OK);
+    CHECK_EQ(lease_of(&t, IMSI1), usim_lease_bound(seed + 50000 + USIM_RECOVER_GAP));
+    /* Without an entry and with no source the state can give: refused. */
+    unlink(e);
+    char s[PATH_MAX];
+    state_path(s, t.sd, IMSI1);
+    unlink(s);
+    CHECK_EQ(prov(&t.p, IMSI1, ID1, USIM_PROV_RECOVER, NULL, NULL), USIM_ST_REGISTRY);
+    tree_free(&t);
+}
+
+static void test_second_open_same_dir_locked(void)
+{
+    struct tree t;
+    struct usim_state *st = fresh(&t);
+    struct usim_state *s2 = NULL;
+    CHECK_EQ(usim_state_open(&s2, &t.p, IMSI1, ID1), USIM_ST_LOCKED);
+    CHECK(s2 == NULL);
+    if (st)
+        usim_state_close(st);
+    s2 = open_ok(&t.p, IMSI1, ID1);
+    if (s2)
+        usim_state_close(s2);
+    tree_free(&t);
+}
+
+static void test_provision_creates_0600_in_0700_dir(void)
+{
+    struct tree t;
+    struct usim_state *st = fresh(&t);
+    if (st)
+        usim_state_close(st);
+    struct stat s1, s2, s3, s4;
+    char s[PATH_MAX], e[PATH_MAX], l[PATH_MAX], m[PATH_MAX];
+    state_path(s, t.sd, IMSI1);
+    entry_path(e, &t, IMSI1);
+    lock_path(l, &t, IMSI1);
+    snprintf(m, sizeof(m), "%s/registry.meta", t.reg);
+    CHECK_EQ(stat(s, &s1), 0);
+    CHECK_EQ(stat(e, &s2), 0);
+    CHECK_EQ(stat(l, &s3), 0);
+    CHECK_EQ(stat(m, &s4), 0);
+    CHECK_EQ(s1.st_mode & 07777, 0600);
+    CHECK_EQ(s2.st_mode & 07777, 0600);
+    CHECK_EQ(s3.st_mode & 07777, 0640);
+    CHECK_EQ(s3.st_gid, g_gid);
+    CHECK_EQ(s4.st_mode & 07777, 0644);
+    struct stat d;
+    CHECK_EQ(stat(t.sd, &d), 0);
+    CHECK_EQ(d.st_mode & 07777, 0700);
+    tree_free(&t);
+}
+
+/* ------------------------------------------------------ non-root hardening */
+
+static const struct tree *g_replace_tree;
+static void hook_replace_lock(int op, void *arg)
+{
+    (void)arg;
+    if (op != UT_STATE_RENAME)
+        return;
+    char lp[PATH_MAX];
+    lock_path(lp, g_replace_tree, IMSI1);
+    unlink(lp);
+    int fd = open(lp, O_RDONLY | O_CREAT | O_EXCL, 0640);
+    if (fd >= 0)
+        close(fd);
+    usim_test_set_hook(NULL, NULL);
+}
+
+static void test_lock_replaced_detected_fail_closed(void)
+{
+    /* Between two writes. */
+    struct tree t;
+    struct usim_state *st = fresh(&t);
+    if (st) {
+        CHECK_EQ(auth(st, 1, 10, 0), USIM_ST_OK);
+        char lp[PATH_MAX];
+        lock_path(lp, &t, IMSI1);
+        CHECK_EQ(unlink(lp), 0);
+        int fd = open(lp, O_RDONLY | O_CREAT | O_EXCL, 0640);
+        CHECK(fd >= 0);
+        close(fd);
+        capture_start(&t);
+        CHECK_EQ(auth(st, 2, 20, 0), USIM_ST_LOCK_REPLACED);
+        const char *out = capture_end();
+        CHECK(strstr(out, "lock_replaced") != NULL);
+        CHECK_EQ(auth(st, 3, 30, 0), USIM_ST_LOCK_REPLACED);
+        CHECK_EQ(usim_state_learn_akav2(st, "u@r", "r"), USIM_ST_LOCK_REPLACED);
+        CHECK_EQ(usim_state_forget_aka(st, NULL), USIM_ST_LOCK_REPLACED);
+        usim_state_close(st);
+    }
+    tree_free(&t);
+
+    /* During a write: its own after-check fails it. */
+    st = fresh(&t);
+    if (st) {
+        g_replace_tree = &t;
+        usim_test_set_hook(hook_replace_lock, NULL);
+        CHECK_EQ(auth(st, 1, 10, 0), USIM_ST_LOCK_REPLACED);
+        CHECK_EQ(auth(st, 2, 20, 0), USIM_ST_LOCK_REPLACED);
+        usim_test_set_hook(NULL, NULL);
+        usim_state_close(st);
+    }
+    tree_free(&t);
+}
+
+static int child_mk_lock(void *arg)
+{
+    const struct tree *t = arg;
+    char l[PATH_MAX];
+    lock_path(l, t, IMSI1);
+    int f = open(l, O_RDONLY | O_CREAT | O_EXCL, 0640);
+    return f >= 0 ? 0 : 1;
+}
+
+static int child_squat(void *arg)
+{
+    /* A forged entry: the same layout as a real one, another identity. */
+    const struct tree *t = arg;
+    struct usim_paths pb = t->p;
+    char sdb[PATH_MAX];
+    snprintf(sdb, sizeof(sdb), "%s/sdb", t->root);
+    pb.state_dir = sdb;
+    return prov_new(&pb, IMSI1, IDX) == USIM_ST_OK ? 0 : 1;
+}
+
+static int child_mk_tmp(void *arg)
+{
+    return write_file(arg, (const uint8_t *)"x", 1, 0600);
+}
+
+static int child_upd(void *arg)
+{
+    struct as_args *aa = arg;
+    struct usim_state *st = NULL;
+    if (usim_state_open(&st, &aa->p, IMSI1, ID1) != USIM_ST_OK)
+        return 1;
+    if (auth(st, 1, 3 * USIM_LEASE_STEP, 0) != USIM_ST_OK)
+        return 2;
+    usim_state_close(st);
+    return 0;
+}
+
+static void test_lock_owned_by_other_uid_refused(void)
+{
+    /* Simulated without root: the checks take this process for another uid,
+     * so the lock and entry it created belong to "someone else". */
+    struct tree t;
+    struct usim_state *st = fresh(&t);
+    if (st)
+        usim_state_close(st);
+    struct usim_paths other = t.p;
+    other.as_other_uid = true;
+    other.as_uid = geteuid() + 1;
+    CHECK_EQ(usim_state_open(&st, &other, IMSI1, ID1), USIM_ST_FOREIGN_OWNER);
+    /* No entry: a lock-<h> of another uid is refused too. */
+    char lp[PATH_MAX];
+    struct usim_paths o2 = t.p2;
+    o2.as_other_uid = true;
+    o2.as_uid = geteuid() + 1;
+    lock_path(lp, &t, IMSI2);
+    int fd = open(lp, O_RDONLY | O_CREAT, 0640);
+    CHECK(fd >= 0);
+    close(fd);
+    CHECK_EQ(prov_new(&o2, IMSI2, ID2), USIM_ST_FOREIGN_OWNER);
+    CHECK_EQ(count_prefix(t.reg, "entry-"), 1);
+    tree_free(&t);
+
+    if (!need_root())
+        return;
+    tree_new(&t);
+    tree_host(&t);
+    char sda[PATH_MAX];
+    sd_for(sda, &t, "sda", TUID_A);
+    CHECK_EQ(run_as(TUID_C, true, child_mk_lock, &t), 0);
+    struct as_args a = { t.p, IMSI1, ID1, USIM_PROV_NEW_DECLARED, 0 };
+    a.p.state_dir = sda;
+    CHECK_EQ(run_as(TUID_A, true, child_prov, &a), USIM_ST_FOREIGN_OWNER);
+    CHECK_EQ(count_prefix(t.reg, "entry-"), 0);
+    tree_free(&t);
+}
+
+static void test_foreign_owner_entry_refused_simulated(void)
+{
+    struct tree t;
+    struct usim_state *st = fresh(&t);
+    if (st)
+        usim_state_close(st);
+    char lp[PATH_MAX];
+    lock_path(lp, &t, IMSI1);
+    /* A root-owned lock is accepted for any entry owner; the entry is not. */
+    struct usim_paths other = t.p;
+    other.as_other_uid = true;
+    other.as_uid = geteuid() + 1;
+    CHECK_EQ(prov(&other, IMSI1, ID1, USIM_PROV_RECOVER, NULL, NULL), USIM_ST_FOREIGN_OWNER);
+    CHECK_EQ(prov_new(&other, IMSI1, ID1), USIM_ST_FOREIGN_OWNER);
+    tree_free(&t);
+}
+
+static void test_entry_squatting_is_foreign_owner_not_modification(void)
+{
+    if (!need_root())
+        return;
+    struct tree t;
+    tree_new(&t);
+    tree_host(&t);
+    char sda[PATH_MAX];
+    sd_for(sda, &t, "sda", TUID_A);
+    struct as_args a = { t.p, IMSI1, ID1, USIM_PROV_NEW_DECLARED, 0 };
+    a.p.state_dir = sda;
+    CHECK_EQ(run_as(TUID_A, true, child_prov, &a), USIM_ST_OK);
+    char ep[PATH_MAX], sp[PATH_MAX];
+    entry_path(ep, &t, IMSI1);
+    state_path(sp, sda, IMSI1);
+    CHECK_EQ(unlink(ep), 0);                       /* the entry was lost */
+    char sdb[PATH_MAX];
+    sd_for(sdb, &t, "sdb", TUID_B);
+    CHECK_EQ(run_as(TUID_B, true, child_squat, &t), 0);
+    uint8_t before[8192], after[8192];
+    ssize_t nb = read_file(sp, before, sizeof(before));
+    CHECK_EQ(run_as(TUID_A, true, child_open, &a), USIM_ST_FOREIGN_OWNER);
+    a.how = USIM_PROV_RECOVER;
+    CHECK_EQ(run_as(TUID_A, true, child_prov, &a), USIM_ST_FOREIGN_OWNER);
+    ssize_t na = read_file(sp, after, sizeof(after));
+    CHECK(nb == na && memcmp(before, after, (size_t)na) == 0);
+    CHECK_EQ(usim_registry_transfer(&a.p, IMSI1, ID1, TUID_A), USIM_ST_IDENTITY);
+    CHECK_EQ(usim_registry_evict(&a.p, IMSI1, IDX), USIM_ST_REGISTERED);
+    CHECK_EQ(usim_registry_evict(&a.p, IMSI1, ID1), USIM_ST_OK);
+    CHECK(!file_exists(ep));
+    CHECK_EQ(run_as(TUID_A, true, child_prov, &a), USIM_ST_OK);   /* recover */
+    CHECK_EQ(run_as(TUID_A, true, child_open, &a), USIM_ST_OK);
+    tree_free(&t);
+}
+
+static void test_foreign_tmp_does_not_block(void)
+{
+    if (!need_root())
+        return;
+    struct tree t;
+    tree_new(&t);
+    tree_host(&t);
+    char h[33], tmp[PATH_MAX], pre[64];
+    usim_state_name(IMSI1, h);
+    snprintf(pre, sizeof(pre), "entry-%s.tmp.", h);
+    snprintf(tmp, sizeof(tmp), "%s/%sffffffffffffffff", t.reg, pre);
+    CHECK_EQ(run_as(TUID_B, true, child_mk_tmp, tmp), 0);
+    char sda[PATH_MAX];
+    sd_for(sda, &t, "sda", TUID_A);
+    struct as_args a = { t.p, IMSI1, ID1, USIM_PROV_NEW_DECLARED, 0 };
+    a.p.state_dir = sda;
+    CHECK_EQ(run_as(TUID_A, true, child_prov, &a), USIM_ST_OK);
+    capture_start(&t);
+    CHECK_EQ(run_as(TUID_A, true, child_upd, &a), 0);
+    const char *out = capture_end();
+    CHECK(strstr(out, "WRN") != NULL);
+    CHECK(file_exists(tmp));
+    CHECK_EQ(count_prefix(t.reg, pre), 1);
+    tree_free(&t);
+}
+
+static void test_own_tmp_residue_removed(void)
+{
+    struct tree t;
+    struct usim_state *st = fresh(&t);
+    if (st)
+        usim_state_close(st);
+    char h[33], a[PATH_MAX], b[PATH_MAX], pre[64], other[PATH_MAX];
+    usim_state_name(IMSI1, h);
+    snprintf(pre, sizeof(pre), "entry-%s.tmp.", h);
+    snprintf(a, sizeof(a), "%s/%s0000000000000001", t.reg, pre);
+    snprintf(b, sizeof(b), "%s/%s0000000000000002", t.reg, pre);
+    char h2[33];
+    usim_state_name(IMSI2, h2);
+    snprintf(other, sizeof(other), "%s/entry-%s.tmp.0000000000000003", t.reg, h2);
+    write_file(a, (const uint8_t *)"x", 1, 0600);
+    write_file(b, (const uint8_t *)"x", 1, 0600);
+    write_file(other, (const uint8_t *)"x", 1, 0600);
+    st = open_ok(&t.p, IMSI1, ID1);
+    if (st)
+        usim_state_close(st);
+    CHECK(!file_exists(a));
+    CHECK(!file_exists(b));
+    CHECK(file_exists(other));       /* another USIM's residue: not under our lock */
+    tree_free(&t);
+}
+
+static void test_state_copy_other_dir_refused(void)
+{
+    struct tree t;
+    struct usim_state *st = fresh(&t);
+    if (st) {
+        CHECK_EQ(auth(st, 1, 10, 0), USIM_ST_OK);
+        usim_state_close(st);
+    }
+    char s1[PATH_MAX], s2[PATH_MAX];
+    state_path(s1, t.sd, IMSI1);
+    state_path(s2, t.sd2, IMSI1);
+    uint8_t buf[8192];
+    ssize_t n = read_file(s1, buf, sizeof(buf));
+    st = open_ok(&t.p, IMSI1, ID1);
+    if (st) {
+        CHECK_EQ(auth(st, 2, 20, 0), USIM_ST_OK);
+        usim_state_close(st);
+    }
+    mkdir(t.sd2, 0700);
+    CHECK_EQ(write_file(s2, buf, (size_t)n, 0600), 0);   /* an older copy */
+    capture_start(&t);
+    CHECK_EQ(usim_state_open(&st, &t.p2, IMSI1, ID1), USIM_ST_MOVED);
+    const char *out = capture_end();
+    CHECK(strstr(out, "transfer") != NULL && strstr(out, "recover") != NULL);
+    /* Same path, another directory (removed and recreated). */
+    char s1b[PATH_MAX];
+    snprintf(s1b, sizeof(s1b), "%s.old", t.sd);
+    CHECK_EQ(rename(t.sd, s1b), 0);
+    mkdir(t.sd, 0700);
+    state_path(s1, t.sd, IMSI1);
+    CHECK_EQ(write_file(s1, buf, (size_t)n, 0600), 0);
+    CHECK_EQ(usim_state_open(&st, &t.p, IMSI1, ID1), USIM_ST_MOVED);
+    tree_free(&t);
+}
+
+static void test_blocked_hash_refuses_aka(void)
+{
+    struct tree t;
+    tree_new(&t);
+    tree_host(&t);
+    uint8_t sqn[6];
+    sqn_of(500, 0, sqn);
+    CHECK_EQ(prov(&t.p, IMSI1, ID1, USIM_PROV_MIGRATE, sqn, "hss"), USIM_ST_OK);
+    const char *mig[] = { IMSI1 };
+    const char *exc[] = { IMSI2 };
+    CHECK_EQ(usim_registry_migrate_commit(&t.p, mig, 1, exc, 1), USIM_ST_OK);
+    struct usim_state *st = NULL;
+    capture_start(&t);
+    CHECK_EQ(usim_state_open(&st, &t.p2, IMSI2, ID2), USIM_ST_BLOCKED);
+    const char *out = capture_end();
+    CHECK(strstr(out, "reprovision --new-secrets") != NULL);
+    CHECK_EQ(prov_new(&t.p2, IMSI2, ID2), USIM_ST_BLOCKED);
+    st = open_ok(&t.p, IMSI1, ID1);
+    if (st)
+        usim_state_close(st);
+    /* The exits: lab-zero (lab) or new secrets. */
+    CHECK_EQ(prov(&t.p2, IMSI2, ID2, USIM_PROV_LAB_ZERO, NULL, NULL), USIM_ST_OK);
+    st = open_ok(&t.p2, IMSI2, ID2);
+    if (st)
+        usim_state_close(st);
+    tree_free(&t);
+}
+
+/* ------------------------------------------------------------- ordering */
+
+static void test_lock_order_instance_then_usim(void)
+{
+    struct tree t;
+    tree_new(&t);
+    tree_host(&t);
+    usim_test_reset();
+    CHECK_EQ(prov_new(&t.p, IMSI1, ID1), USIM_ST_OK);
+    CHECK(trace_index(UT_LOCK_INSTANCE) < trace_index(UT_LOCK_USIM));
+    usim_test_reset();
+    struct usim_state *st = open_ok(&t.p, IMSI1, ID1);
+    CHECK(trace_index(UT_LOCK_INSTANCE) != (size_t)-1);
+    CHECK(trace_index(UT_LOCK_INSTANCE) < trace_index(UT_LOCK_USIM));
+    /* Holding the USIM lock elsewhere: the instance lock is not kept. */
+    struct holder h;
+    if (st)
+        usim_state_close(st);
+    hold_start(&h, &t.p, IMSI1, ID1, 0, false);
+    CHECK_EQ(h.rc, USIM_ST_OK);
+    CHECK_EQ(usim_state_open(&st, &t.p2, IMSI1, ID1), USIM_ST_LOCKED);
+    char ip[PATH_MAX];
+    path_in(ip, t.sd2, "usim-", IMSI1, ".lock");
+    int fd = open(ip, O_RDONLY);
+    if (fd >= 0) {
+        CHECK(flock(fd, LOCK_EX | LOCK_NB) == 0);
+        close(fd);
+    }
+    hold_end(&h);
+    tree_free(&t);
+}
+
+static void test_accept_record_before_write(void)
+{
+    struct tree t;
+    struct usim_state *st = fresh(&t);
+    if (st) {
+        usim_test_reset();
+        CHECK_EQ(auth(st, 1, 10, 0), USIM_ST_OK);
+        const int *ops;
+        size_t n = usim_test_trace(&ops);
+        int want[] = { UT_RECORD, UT_STATE_TMP, UT_STATE_SYNC, UT_STATE_RENAME,
+                       UT_STATE_DIR_SYNC };
+        CHECK(trace_has_order(ops, n, want, 5));
+        CHECK_EQ(trace_count(UT_STATE_SYNC), 1);
+        CHECK_EQ(trace_count(UT_STATE_DIR_SYNC), 1);
+        usim_state_close(st);
+    }
+    tree_free(&t);
+}
+
+int main(void)
+{
+    log_init();
+    log_set_level(LOG_LVL_INFO);
+    g_gid = test_gid();
+    unhex(SET1_K, K1, 16);
+    unhex(SET1_OPC, OPC1, 16);
+    usim_state_identity(K1, IMSI1, OPC1, ID1);
+    usim_state_identity(K1, IMSI2, OPC1, ID2);
+    usim_state_identity(K1, IMSI3, OPC1, ID3);
+    uint8_t k2[16];
+    memcpy(k2, K1, 16);
+    k2[0] ^= 0xff;
+    usim_state_identity(k2, IMSI1, OPC1, IDX);
+    printf("uid %u gid %u (%s)\n", (unsigned)geteuid(), (unsigned)g_gid,
+           getgrgid(g_gid) ? getgrgid(g_gid)->gr_name : "?");
+
+    RUN(test_identity_encoding_vector);
+    RUN(test_identity_includes_imsi);
+    RUN(test_identity_mismatch_refused);
+    RUN(test_names_do_not_depend_on_k);
+    RUN(test_id_never_in_status_or_logs);
+
+    RUN(test_state_never_provisioned);
+    RUN(test_state_provisioned_ok);
+    RUN(test_state_lost_or_corrupt);
+    RUN(test_state_registry_missing_with_states_refuses_all);
+    RUN(test_state_registry_corrupt_refuses_all);
+    RUN(test_state_migration_pending);
+
+    RUN(test_provision_new_only);
+    RUN(test_provision_registered_refused_no_override);
+    RUN(test_reprovision_requires_changed_identity);
+
+    RUN(test_recover_jumps_every_slot_beyond_lease);
+    RUN(test_recover_extends_lease_beyond_jump);
+    RUN(test_recover_registry_lost_needs_a_source);
+    RUN(test_recover_refuses_old_challenge_any_ind);
+
+    RUN(test_migrate_last_used_vs_next_semantics);
+    RUN(test_migrate_no_default_zero);
+    RUN(test_lab_zero_marks_origin_and_warns);
+    RUN(test_migrate_one_shot);
+
+    RUN(test_lease_covers_values_after_jump);
+    RUN(test_lease_saturates_at_2_43);
+    RUN(test_exhaustion_refuses_aka);
+    RUN(test_seq_delta_bounds);
+
+    RUN(test_entry_create_atomic_link);
+    RUN(test_entry_update_under_usim_lock_only);
+    RUN(test_registry_tmp_left_over_removed);
+
+    RUN(test_two_instances_same_usim_second_refused);
+    RUN(test_distinct_usims_independent);
+    RUN(test_two_uids_same_usim_second_refused);
+    RUN(test_root_and_nonroot_same_lock);
+    RUN(test_moved_instance_foreign_owner_refused_then_transfer);
+    RUN(test_crash_kill9_then_reopen_consistent);
+    RUN(test_lock_reused_after_process_exit);
+    RUN(test_concurrent_provision_auth_recover_serialised);
+    RUN(test_nonmember_cannot_open_lock_or_entry);
+    RUN(test_member_cannot_replace_other_uid_entry);
+    RUN(test_lock_file_with_group_write_refused);
+
+    RUN(test_lock_still_held_after_accept_rename);
+    RUN(test_accept_write_failure_sends_nothing);
+    RUN(test_write_failure_then_next_accept_succeeds);
+    RUN(test_crash_between_tmp_and_rename_keeps_old);
+
+    RUN(test_rand_seen_with_new_sqn);
+    RUN(test_same_rand_same_sqn_is_sync_failure);
+
+    RUN(test_learn_durable_before_return);
+    RUN(test_learn_write_failure_ram_only_pending);
+    RUN(test_learned_never_weakened);
+
+    RUN(test_file_holds_no_key);
+
+    RUN(test_bad_checksum_refused);
+    RUN(test_truncated_file_refused);
+    RUN(test_unknown_version_refused);
+    RUN(test_lock_file_symlink_refused);
+    RUN(test_open_refuses_group_readable_file);
+    RUN(test_open_refuses_open_dir);
+    RUN(test_state_dir_created_0700_and_open_dir_refused);
+    RUN(test_initial_lease_above_seed);
+    RUN(test_open_extends_lease_when_below_sqn_ms);
+    RUN(test_lease_extended_before_state_write);
+    RUN(test_lease_written_once_per_step);
+    RUN(test_lease_from_max_of_seq_and_sqn_ms);
+    RUN(test_registry_concurrent_extensions_not_lost);
+    RUN(test_accept_then_reopen_keeps_sqn_and_rand);
+    RUN(test_rand_ring_evicts_oldest);
+    RUN(test_learned_aka_scoped_by_impi_and_realm);
+    RUN(test_forget_aka_by_realm_and_all);
+    RUN(test_accept_write_failure_returns_io);
+    RUN(test_recover_with_sqn_ms_takes_max_with_lease);
+    RUN(test_second_open_same_dir_locked);
+    RUN(test_provision_creates_0600_in_0700_dir);
+
+    RUN(test_lock_replaced_detected_fail_closed);
+    RUN(test_lock_owned_by_other_uid_refused);
+    RUN(test_foreign_owner_entry_refused_simulated);
+    RUN(test_entry_squatting_is_foreign_owner_not_modification);
+    RUN(test_foreign_tmp_does_not_block);
+    RUN(test_own_tmp_residue_removed);
+    RUN(test_state_copy_other_dir_refused);
+    RUN(test_blocked_hash_refuses_aka);
+
+    RUN(test_lock_order_instance_then_usim);
+    RUN(test_accept_record_before_write);
+
+    if (failures) {
+        fprintf(stderr, "ue_usim_state_test: %d check(s) FAILED\n", failures);
+        return 1;
+    }
+    printf("ue_usim_state_test: all passed (%d skipped)\n", skipped);
+    return 0;
+}

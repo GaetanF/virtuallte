@@ -1,0 +1,1044 @@
+/* ue_usim_registry: the host-wide USIM registry and the USIM locks. See
+ * ue_usim_registry.h. */
+#include "ue_usim_registry.h"
+#include "common/log.h"
+#include "common/vlte_crypto.h"
+
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <grp.h>
+#include <limits.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/file.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#define META_NAME    "registry.meta"
+#define META_MAGIC   "VLTEUREG"
+#define META_HDR     20u
+#define META_ITEM    17u
+#define META_MAX     65536u
+#define ENTRY_MAGIC  "VLTEUENT"
+#define FORMAT_V1    1u
+#define ENTRY_SIZE   (16u + 16u + 16u + 8u + 8u + 8u + USIM_DIR_MAX + 8u + 8u + 8u + 32u)
+
+/* ------------------------------------------------------------ test seam */
+
+#ifdef USIM_STATE_TESTING
+#define T_MAX 8192
+static int    t_ops[T_MAX];
+static size_t t_n;
+static int    t_fail_op, t_fail_nth, t_seen;
+static bool   t_crash;
+static void (*t_hook)(int, void *);
+static void  *t_hook_arg;
+
+void usim_test_reset(void)
+{
+    t_n = 0;
+    t_fail_op = 0;
+    t_fail_nth = 0;
+    t_seen = 0;
+    t_crash = false;
+    t_hook = NULL;
+    t_hook_arg = NULL;
+}
+
+size_t usim_test_trace(const int **ops)
+{
+    *ops = t_ops;
+    return t_n;
+}
+
+void usim_test_fail(int op, int nth, bool crash)
+{
+    t_fail_op = op;
+    t_fail_nth = nth;
+    t_seen = 0;
+    t_crash = crash;
+}
+
+void usim_test_set_hook(void (*hook)(int op, void *arg), void *arg)
+{
+    t_hook = hook;
+    t_hook_arg = arg;
+}
+
+int usim_test_point(int op)
+{
+    if (!op)
+        return 0;
+    if (t_n < T_MAX)
+        t_ops[t_n++] = op;
+    if (t_hook)
+        t_hook(op, t_hook_arg);
+    if (t_fail_op == op && ++t_seen == t_fail_nth) {
+        t_fail_op = 0;
+        if (t_crash)
+            _exit(77);
+        errno = EIO;
+        return -1;
+    }
+    return 0;
+}
+#endif
+
+/* ------------------------------------------------------------- helpers */
+
+const char *usim_st_err_name(enum usim_st_err e)
+{
+    static const char *const n[] = {
+        "ok", "never_provisioned", "lost", "corrupt", "registry", "migration_pending",
+        "version", "identity", "locked", "perm", "foreign_owner", "io", "registered",
+        "exhausted", "base", "moved", "lock_replaced", "blocked",
+    };
+    return (unsigned)e < sizeof(n) / sizeof(n[0]) ? n[e] : "?";
+}
+
+const char *usim_origin_name(enum usim_origin o)
+{
+    static const char *const n[] = { "new-declared", "migrated", "recovered", "reprovisioned",
+                                     "lab-zero" };
+    return (unsigned)o < sizeof(n) / sizeof(n[0]) ? n[o] : "?";
+}
+
+void usim_state_name(const char *imsi, char out[33])
+{
+    static const char tag[] = "VirtualLTE/usim-name";
+    uint8_t m[sizeof(tag) + 2 + USIM_IMSI_MAX], d[32];
+    size_t n = sizeof(tag) - 1, il = imsi ? strnlen(imsi, USIM_IMSI_MAX) : 0;
+    memcpy(m, tag, n);
+    m[n++] = 0x00;
+    m[n++] = 0x01;
+    if (il)
+        memcpy(m + n, imsi, il);
+    n += il;
+    if (vlte_crypto_sha256(m, n, d) != 0)
+        memset(d, 0, sizeof(d));
+    for (int i = 0; i < 16; i++)
+        snprintf(out + 2 * i, 3, "%02x", d[i]);
+    out[32] = 0;
+}
+
+uint64_t usim_lease_bound(uint64_t seq_max)
+{
+    if (seq_max >= USIM_SEQ_LIMIT)
+        return USIM_SEQ_LIMIT;
+    uint64_t up = (seq_max + 1 + USIM_LEASE_STEP - 1) & ~(USIM_LEASE_STEP - 1);
+    uint64_t b = up + USIM_LEASE_STEP;
+    return b > USIM_SEQ_LIMIT ? USIM_SEQ_LIMIT : b;
+}
+
+static void put64(uint8_t *p, uint64_t v)
+{
+    for (int i = 0; i < 8; i++)
+        p[i] = (uint8_t)(v >> (8 * i));
+}
+
+static uint64_t get64(const uint8_t *p)
+{
+    uint64_t v = 0;
+    for (int i = 7; i >= 0; i--)
+        v = (v << 8) | p[i];
+    return v;
+}
+
+static void put32(uint8_t *p, uint32_t v)
+{
+    for (int i = 0; i < 4; i++)
+        p[i] = (uint8_t)(v >> (8 * i));
+}
+
+static uint32_t get32(const uint8_t *p)
+{
+    return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
+}
+
+int usim_tmp_name(const char *base, char *out, size_t cap)
+{
+    uint8_t r[8];
+    if (vlte_crypto_random(r, sizeof(r)) != 0)
+        return -1;
+    int n = snprintf(out, cap, "%s.tmp.%02x%02x%02x%02x%02x%02x%02x%02x", base, r[0], r[1],
+                     r[2], r[3], r[4], r[5], r[6], r[7]);
+    return n > 0 && (size_t)n < cap ? 0 : -1;
+}
+
+int usim_sync_file(int fd, int op, bool *reduced)
+{
+    if (USIM_T_POINT(op))
+        return -1;
+#if defined(__APPLE__)
+    if (fcntl(fd, F_FULLFSYNC) == 0)
+        return 0;
+    if (fsync(fd) != 0)
+        return -1;
+    if (reduced)
+        *reduced = true;
+    return 0;
+#else
+    (void)reduced;
+    return fsync(fd);
+#endif
+}
+
+int usim_sync_dir(int dfd, int op, bool *reduced)
+{
+    if (USIM_T_POINT(op))
+        return -1;
+    if (fsync(dfd) != 0)
+        return -1;
+#if defined(__APPLE__)
+    if (fcntl(dfd, F_FULLFSYNC) != 0 && reduced)
+        *reduced = true;
+#else
+    (void)reduced;
+#endif
+    return 0;
+}
+
+int usim_write_all(int fd, const uint8_t *b, size_t n)
+{
+    while (n) {
+        ssize_t w = write(fd, b, n);
+        if (w < 0) {
+            if (errno == EINTR)
+                continue;
+            return -1;
+        }
+        b += w;
+        n -= (size_t)w;
+    }
+    return 0;
+}
+
+int usim_read_at(int dfd, const char *name, uint8_t **buf, size_t *len, size_t cap,
+                 struct stat *st)
+{
+    int fd = openat(dfd, name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0)
+        return -1;
+    if (fstat(fd, st) != 0) {
+        close(fd);
+        return -1;
+    }
+    if (!S_ISREG(st->st_mode)) {
+        close(fd);
+        errno = EINVAL;
+        return -1;
+    }
+    uint8_t *b = malloc(cap + 1);
+    size_t n = 0;
+    if (!b) {
+        close(fd);
+        return -1;
+    }
+    for (;;) {
+        ssize_t r = read(fd, b + n, cap + 1 - n);
+        if (r < 0 && errno == EINTR)
+            continue;
+        if (r < 0) {
+            free(b);
+            close(fd);
+            return -1;
+        }
+        if (r == 0)
+            break;
+        n += (size_t)r;
+        if (n > cap)
+            break;
+    }
+    close(fd);
+    *buf = b;
+    *len = n;
+    return 0;
+}
+
+bool usim_imsi_ok(const char *imsi)
+{
+    size_t n = imsi ? strnlen(imsi, USIM_IMSI_MAX + 1) : 0;
+    if (n < 5 || n > USIM_IMSI_MAX)
+        return false;
+    for (size_t i = 0; i < n; i++)
+        if (imsi[i] < '0' || imsi[i] > '9')
+            return false;
+    return true;
+}
+
+/* ---------------------------------------------------------------- host */
+
+static void host_paths(const struct usim_paths *p, const char **reg, const char **locks)
+{
+#ifdef USIM_STATE_TESTING
+    *reg = p->registry_dir;
+    *locks = p->lock_dir;
+#else
+    (void)p;
+    *reg = USIM_REGISTRY_DIR;
+    *locks = USIM_LOCK_DIR;
+#endif
+}
+
+static enum usim_st_err host_ids(const struct usim_paths *p, struct usim_host *h)
+{
+#ifdef USIM_STATE_TESTING
+    h->gid = p->usim_gid;
+    h->meta_uid = p->meta_uid;
+    h->uid = p->as_other_uid ? p->as_uid : geteuid();
+    return USIM_ST_OK;
+#else
+    (void)p;
+    char buf[4096];
+    struct group gr, *res = NULL;
+    if (getgrnam_r(USIM_GROUP, &gr, buf, sizeof(buf), &res) != 0 || !res) {
+        LOG_ERR(ENGINE, "usim_state: perm: no group %s on this host: run vlte usim setup-host",
+                USIM_GROUP);
+        return USIM_ST_PERM;
+    }
+    h->gid = res->gr_gid;
+    h->meta_uid = 0;
+    h->uid = geteuid();
+    return USIM_ST_OK;
+#endif
+}
+
+/* A shared directory: a directory, not a link, sticky, group = the USIM
+ * group, nothing for "other". */
+static enum usim_st_err open_shared_dir(const char *path, gid_t gid, int *out)
+{
+    int fd = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0)
+        return errno == ENOENT ? USIM_ST_MIGRATION_PENDING : USIM_ST_PERM;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISDIR(st.st_mode) || !(st.st_mode & S_ISVTX) ||
+        (st.st_mode & S_IRWXO) || st.st_gid != gid) {
+        close(fd);
+        LOG_ERR(ENGINE, "usim_state: perm: %s must be a 3770 directory of group %s", path,
+                USIM_GROUP);
+        return USIM_ST_PERM;
+    }
+    *out = fd;
+    return USIM_ST_OK;
+}
+
+enum usim_st_err usim_host_open(const struct usim_paths *p, struct usim_host *h)
+{
+    const char *reg, *locks;
+    memset(h, 0, sizeof(*h));
+    h->reg_dfd = -1;
+    h->lock_dfd = -1;
+    if (!p)
+        return USIM_ST_BASE;
+    host_paths(p, &reg, &locks);
+    if (!reg || !locks || reg[0] != '/' || locks[0] != '/')
+        return USIM_ST_BASE;
+    enum usim_st_err r = host_ids(p, h);
+    if (r != USIM_ST_OK)
+        return r;
+    r = open_shared_dir(reg, h->gid, &h->reg_dfd);
+    if (r == USIM_ST_OK)
+        r = open_shared_dir(locks, h->gid, &h->lock_dfd);
+    if (r != USIM_ST_OK)
+        usim_host_close(h);
+    return r;
+}
+
+void usim_host_close(struct usim_host *h)
+{
+    if (h->reg_dfd >= 0)
+        close(h->reg_dfd);
+    if (h->lock_dfd >= 0)
+        close(h->lock_dfd);
+    h->reg_dfd = -1;
+    h->lock_dfd = -1;
+}
+
+/* ---------------------------------------------------------------- meta */
+
+void usim_meta_free(struct usim_meta *m)
+{
+    free(m->list);
+    m->list = NULL;
+    m->n = 0;
+}
+
+enum usim_st_err usim_meta_read(const struct usim_host *h, struct usim_meta *m)
+{
+    uint8_t *b = NULL;
+    size_t n = 0;
+    struct stat st;
+    memset(m, 0, sizeof(*m));
+    if (usim_read_at(h->reg_dfd, META_NAME, &b, &n, META_HDR + META_MAX * META_ITEM + 32,
+                     &st) != 0)
+        return errno == ENOENT ? USIM_ST_MIGRATION_PENDING : USIM_ST_REGISTRY;
+    enum usim_st_err r = USIM_ST_REGISTRY;
+    uint8_t d[32];
+    if (st.st_uid != h->meta_uid || (st.st_mode & (S_IWGRP | S_IWOTH)))
+        goto out;
+    if (n < META_HDR + 32 || memcmp(b, META_MAGIC, 8) != 0 || get32(b + 8) != FORMAT_V1)
+        goto out;
+    uint32_t cnt = get32(b + 16);
+    if (cnt > META_MAX || n != META_HDR + (size_t)cnt * META_ITEM + 32)
+        goto out;
+    if (vlte_crypto_sha256(b, n - 32, d) != 0 || memcmp(d, b + n - 32, 32) != 0)
+        goto out;
+    m->migration_done = get32(b + 12) & 1u;
+    m->n = cnt;
+    if (cnt) {
+        m->list = calloc(cnt, sizeof(*m->list));
+        if (!m->list)
+            goto out;
+        for (uint32_t i = 0; i < cnt; i++) {
+            memcpy(m->list[i].h, b + META_HDR + i * META_ITEM, 16);
+            m->list[i].fate = b[META_HDR + i * META_ITEM + 16];
+        }
+    }
+    r = USIM_ST_OK;
+out:
+    free(b);
+    return r;
+}
+
+static int name_bytes(const char name[33], uint8_t h[16])
+{
+    for (int i = 0; i < 16; i++) {
+        unsigned v;
+        if (sscanf(name + 2 * i, "%2x", &v) != 1)
+            return -1;
+        h[i] = (uint8_t)v;
+    }
+    return 0;
+}
+
+int usim_meta_fate(const struct usim_meta *m, const char name[33])
+{
+    uint8_t h[16];
+    if (name_bytes(name, h) != 0)
+        return 0;
+    for (uint32_t i = 0; i < m->n; i++)
+        if (memcmp(m->list[i].h, h, 16) == 0)
+            return m->list[i].fate;
+    return 0;
+}
+
+/* Writes registry.meta: create (link, fails if present) or replace (rename). */
+static enum usim_st_err meta_write(const struct usim_host *h, const struct usim_meta *m,
+                                   bool create)
+{
+    if (geteuid() != h->meta_uid)
+        return USIM_ST_PERM;
+    size_t n = META_HDR + (size_t)m->n * META_ITEM + 32;
+    uint8_t *b = calloc(1, n);
+    char tmp[64];
+    if (!b)
+        return USIM_ST_IO;
+    memcpy(b, META_MAGIC, 8);
+    put32(b + 8, FORMAT_V1);
+    put32(b + 12, m->migration_done ? 1u : 0u);
+    put32(b + 16, m->n);
+    for (uint32_t i = 0; i < m->n; i++) {
+        memcpy(b + META_HDR + i * META_ITEM, m->list[i].h, 16);
+        b[META_HDR + i * META_ITEM + 16] = m->list[i].fate;
+    }
+    enum usim_st_err r = USIM_ST_IO;
+    if (vlte_crypto_sha256(b, n - 32, b + n - 32) != 0 ||
+        usim_tmp_name(META_NAME, tmp, sizeof(tmp)) != 0)
+        goto out;
+    int fd = openat(h->reg_dfd, tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644);
+    if (fd < 0)
+        goto out;
+    bool ok = fchmod(fd, 0644) == 0 && usim_write_all(fd, b, n) == 0 &&
+              usim_sync_file(fd, 0, NULL) == 0;
+    close(fd);
+    if (ok) {
+        if (create) {
+            if (linkat(h->reg_dfd, tmp, h->reg_dfd, META_NAME, 0) != 0) {
+                r = errno == EEXIST ? USIM_ST_REGISTERED : USIM_ST_IO;
+                ok = false;
+            }
+        } else if (renameat(h->reg_dfd, tmp, h->reg_dfd, META_NAME) != 0) {
+            ok = false;
+        }
+    }
+    unlinkat(h->reg_dfd, tmp, 0);
+    if (ok && usim_sync_dir(h->reg_dfd, 0, NULL) == 0)
+        r = USIM_ST_OK;
+out:
+    free(b);
+    return r;
+}
+
+enum usim_st_err usim_meta_set_fate(const struct usim_host *h, const char name[33], int fate)
+{
+    struct usim_meta m;
+    enum usim_st_err r = usim_meta_read(h, &m);
+    if (r != USIM_ST_OK)
+        return r;
+    uint8_t hb[16];
+    if (name_bytes(name, hb) != 0) {
+        usim_meta_free(&m);
+        return USIM_ST_BASE;
+    }
+    bool found = false;
+    for (uint32_t i = 0; i < m.n; i++) {
+        if (memcmp(m.list[i].h, hb, 16) == 0) {
+            m.list[i].fate = (uint8_t)fate;
+            found = true;
+        }
+    }
+    if (!found) {
+        if (m.n >= META_MAX) {
+            usim_meta_free(&m);
+            return USIM_ST_EXHAUSTED;
+        }
+        void *nl = realloc(m.list, (m.n + 1) * sizeof(*m.list));
+        if (!nl) {
+            usim_meta_free(&m);
+            return USIM_ST_IO;
+        }
+        m.list = nl;
+        memcpy(m.list[m.n].h, hb, 16);
+        m.list[m.n].fate = (uint8_t)fate;
+        m.n++;
+    }
+    r = meta_write(h, &m, false);
+    usim_meta_free(&m);
+    return r;
+}
+
+bool usim_registry_has_entries(const struct usim_host *h)
+{
+    int fd = dup(h->reg_dfd);
+    if (fd < 0)
+        return true;
+    DIR *d = fdopendir(fd);
+    if (!d) {
+        close(fd);
+        return true;
+    }
+    rewinddir(d);
+    bool any = false;
+    struct dirent *de;
+    while ((de = readdir(d)))
+        if (!strncmp(de->d_name, "entry-", 6)) {
+            any = true;
+            break;
+        }
+    closedir(d);
+    return any;
+}
+
+/* ---------------------------------------------------------------- locks */
+
+static void lock_name(const char name[33], char out[40])
+{
+    snprintf(out, 40, "lock-%s", name);
+}
+
+static enum usim_st_err lock_open(const struct usim_host *h, const char name[33], int *out,
+                                  bool check_mode)
+{
+    char ln[40];
+    struct stat st;
+    lock_name(name, ln);
+    int fd = openat(h->lock_dfd, ln, O_RDONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0640);
+    if (fd >= 0) {
+        if (fchmod(fd, 0640) != 0 || fstat(fd, &st) != 0 ||
+            (st.st_gid != h->gid && fchown(fd, (uid_t)-1, h->gid) != 0)) {
+            close(fd);
+            return USIM_ST_PERM;
+        }
+    } else if (errno == EEXIST) {
+        fd = openat(h->lock_dfd, ln, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+        if (fd < 0)
+            return errno == ENOENT ? USIM_ST_IO : USIM_ST_PERM;
+    } else {
+        return errno == EACCES || errno == EPERM ? USIM_ST_PERM : USIM_ST_IO;
+    }
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) ||
+        (check_mode && (st.st_gid != h->gid || (st.st_mode & (S_IWGRP | S_IWOTH))))) {
+        close(fd);
+        LOG_ERR(ENGINE, "usim_state: perm: %s must be a regular file of group %s, "
+                "not writable by the group", ln, USIM_GROUP);
+        return USIM_ST_PERM;
+    }
+    *out = fd;
+    return USIM_ST_OK;
+}
+
+enum usim_st_err usim_lock_usim(const struct usim_host *h, const char name[33], int *out)
+{
+    int fd;
+    if (USIM_T_POINT(UT_LOCK_USIM))
+        return USIM_ST_IO;
+    enum usim_st_err r = lock_open(h, name, &fd, true);
+    if (r != USIM_ST_OK)
+        return r;
+    if (flock(fd, LOCK_EX | LOCK_NB) != 0) {
+        close(fd);
+        return errno == EWOULDBLOCK ? USIM_ST_LOCKED : USIM_ST_IO;
+    }
+    *out = fd;
+    return USIM_ST_OK;
+}
+
+enum usim_st_err usim_lock_check_owner(const struct usim_host *h, int fd, bool have_entry,
+                                       uid_t entry_owner)
+{
+    struct stat st;
+    if (fstat(fd, &st) != 0)
+        return USIM_ST_IO;
+    if (st.st_uid == 0)
+        return USIM_ST_OK;
+    if (st.st_uid == (have_entry ? entry_owner : h->uid))
+        return USIM_ST_OK;
+    return USIM_ST_FOREIGN_OWNER;
+}
+
+bool usim_lock_unchanged(const struct usim_host *h, const char name[33], int fd)
+{
+    char ln[40];
+    struct stat a, b;
+    lock_name(name, ln);
+    if (fstatat(h->lock_dfd, ln, &a, AT_SYMLINK_NOFOLLOW) != 0 || fstat(fd, &b) != 0)
+        return false;
+    return a.st_dev == b.st_dev && a.st_ino == b.st_ino;
+}
+
+/* --------------------------------------------------------------- entries */
+
+static void entry_name(const char name[33], char out[48])
+{
+    snprintf(out, 48, "entry-%s", name);
+}
+
+static void entry_encode(const struct usim_entry *e, uint8_t b[ENTRY_SIZE])
+{
+    memset(b, 0, ENTRY_SIZE);
+    size_t o = 16;
+    memcpy(b, ENTRY_MAGIC, 8);
+    put32(b + 8, FORMAT_V1);
+    put32(b + 12, ENTRY_SIZE);
+    memcpy(b + o, e->id, 16);
+    o += 16;
+    memcpy(b + o, e->imsi, strnlen(e->imsi, USIM_IMSI_MAX));
+    o += 16;
+    b[o] = e->origin;
+    o += 8;
+    put64(b + o, e->declared_at);
+    o += 8;
+    put64(b + o, e->lease);
+    o += 8;
+    memcpy(b + o, e->state_dir, strnlen(e->state_dir, USIM_DIR_MAX - 1));
+    o += USIM_DIR_MAX;
+    put64(b + o, e->dir_dev);
+    o += 8;
+    put64(b + o, e->dir_ino);
+    o += 8;
+    put64(b + o, e->generation);
+    o += 8;
+    if (vlte_crypto_sha256(b, o, b + o) != 0)
+        memset(b + o, 0, 32);     /* never matches: refused when read */
+}
+
+static bool entry_decode(const uint8_t *b, size_t n, struct usim_entry *e)
+{
+    uint8_t d[32];
+    if (n != ENTRY_SIZE || memcmp(b, ENTRY_MAGIC, 8) != 0 || get32(b + 8) != FORMAT_V1 ||
+        get32(b + 12) != ENTRY_SIZE)
+        return false;
+    if (vlte_crypto_sha256(b, n - 32, d) != 0 || memcmp(d, b + n - 32, 32) != 0)
+        return false;
+    memset(e, 0, sizeof(*e));
+    size_t o = 16;
+    memcpy(e->id, b + o, 16);
+    o += 16;
+    memcpy(e->imsi, b + o, 16);
+    if (e->imsi[USIM_IMSI_MAX] != 0)
+        return false;
+    o += 16;
+    e->origin = b[o];
+    if (e->origin > USIM_ORIGIN_LAB_ZERO)
+        return false;
+    o += 8;
+    e->declared_at = get64(b + o);
+    o += 8;
+    e->lease = get64(b + o);
+    if (e->lease > USIM_SEQ_LIMIT)
+        return false;
+    o += 8;
+    memcpy(e->state_dir, b + o, USIM_DIR_MAX);
+    if (e->state_dir[USIM_DIR_MAX - 1] != 0)
+        return false;
+    o += USIM_DIR_MAX;
+    e->dir_dev = get64(b + o);
+    o += 8;
+    e->dir_ino = get64(b + o);
+    o += 8;
+    e->generation = get64(b + o);
+    return true;
+}
+
+/* check_owner false: root verbs, which read any owner's entry. */
+static enum usim_st_err entry_read_ex(const struct usim_host *h, const char name[33],
+                                      struct usim_entry *e, uid_t *owner, bool check_owner)
+{
+    char en[48];
+    struct stat st;
+    entry_name(name, en);
+    if (fstatat(h->reg_dfd, en, &st, AT_SYMLINK_NOFOLLOW) != 0)
+        return errno == ENOENT ? USIM_ST_NEVER_PROVISIONED : USIM_ST_PERM;
+    if (!S_ISREG(st.st_mode))
+        return USIM_ST_PERM;
+    if (owner)
+        *owner = st.st_uid;
+    if (check_owner && st.st_uid != h->uid)
+        return USIM_ST_FOREIGN_OWNER;
+    if (st.st_mode & (S_IRWXG | S_IRWXO))
+        return USIM_ST_PERM;
+    uint8_t *b = NULL;
+    size_t n = 0;
+    struct stat st2;
+    if (usim_read_at(h->reg_dfd, en, &b, &n, ENTRY_SIZE, &st2) != 0)
+        return errno == EACCES ? USIM_ST_PERM : USIM_ST_REGISTRY;
+    bool ok = st2.st_ino == st.st_ino && st2.st_dev == st.st_dev && entry_decode(b, n, e);
+    free(b);
+    return ok ? USIM_ST_OK : USIM_ST_REGISTRY;
+}
+
+enum usim_st_err usim_entry_read(const struct usim_host *h, const char name[33],
+                                 struct usim_entry *e, uid_t *owner)
+{
+    return entry_read_ex(h, name, e, owner, true);
+}
+
+/* A unique temporary, synced, then link() (create) or rename() (replace),
+ * then the directory synced. chown_to != -1: the new entry's owner (root). */
+static enum usim_st_err entry_write(const struct usim_host *h, const char name[33],
+                                    const struct usim_entry *e, bool create, uid_t chown_to,
+                                    bool *reduced)
+{
+    char en[48], tmp[80];
+    uint8_t b[ENTRY_SIZE];
+    entry_name(name, en);
+    if (usim_tmp_name(en, tmp, sizeof(tmp)) != 0)
+        return USIM_ST_IO;
+    entry_encode(e, b);
+    if (USIM_T_POINT(UT_ENTRY_TMP))
+        return USIM_ST_IO;
+    int fd = openat(h->reg_dfd, tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (fd < 0)
+        return errno == EACCES ? USIM_ST_PERM : USIM_ST_IO;
+    enum usim_st_err r = USIM_ST_IO;
+    bool ok = fchmod(fd, 0600) == 0 && usim_write_all(fd, b, sizeof(b)) == 0;
+    if (ok && chown_to != (uid_t)-1)
+        ok = fchown(fd, chown_to, (gid_t)-1) == 0;
+    if (ok)
+        ok = usim_sync_file(fd, UT_ENTRY_SYNC, reduced) == 0;
+    close(fd);
+    if (ok) {
+        if (create) {
+            if (USIM_T_POINT(UT_ENTRY_LINK) ||
+                linkat(h->reg_dfd, tmp, h->reg_dfd, en, 0) != 0) {
+                if (errno == EEXIST)
+                    r = USIM_ST_REGISTERED;
+                ok = false;
+            }
+        } else if (USIM_T_POINT(UT_ENTRY_RENAME) ||
+                   renameat(h->reg_dfd, tmp, h->reg_dfd, en) != 0) {
+            ok = false;
+        }
+    }
+    unlinkat(h->reg_dfd, tmp, 0);
+    if (ok && usim_sync_dir(h->reg_dfd, UT_REG_DIR_SYNC, reduced) == 0)
+        r = USIM_ST_OK;
+    return r;
+}
+
+enum usim_st_err usim_entry_create(const struct usim_host *h, const char name[33],
+                                   const struct usim_entry *e, bool *reduced_sync)
+{
+    return entry_write(h, name, e, true, (uid_t)-1, reduced_sync);
+}
+
+enum usim_st_err usim_entry_update(const struct usim_host *h, const char name[33],
+                                   const struct usim_entry *e, bool *reduced_sync)
+{
+    uid_t keep = (uid_t)-1;
+    if (geteuid() == 0) {
+        char en[48];
+        struct stat st;
+        entry_name(name, en);
+        if (fstatat(h->reg_dfd, en, &st, AT_SYMLINK_NOFOLLOW) == 0 && st.st_uid != 0)
+            keep = st.st_uid;
+    }
+    return entry_write(h, name, e, false, keep, reduced_sync);
+}
+
+unsigned usim_entry_tmp_cleanup(const struct usim_host *h, const char name[33])
+{
+    char pre[64];
+    unsigned foreign = 0;
+    snprintf(pre, sizeof(pre), "entry-%s.tmp.", name);
+    int fd = dup(h->reg_dfd);
+    if (fd < 0)
+        return 0;
+    DIR *d = fdopendir(fd);
+    if (!d) {
+        close(fd);
+        return 0;
+    }
+    rewinddir(d);
+    struct dirent *de;
+    while ((de = readdir(d))) {
+        if (strncmp(de->d_name, pre, strlen(pre)) != 0)
+            continue;
+        struct stat st;
+        if (fstatat(h->reg_dfd, de->d_name, &st, AT_SYMLINK_NOFOLLOW) != 0)
+            continue;
+        if (st.st_uid == geteuid())
+            unlinkat(h->reg_dfd, de->d_name, 0);
+        else
+            foreign++;
+    }
+    closedir(d);
+    return foreign;
+}
+
+/* ------------------------------------------------------ administrative */
+
+/* Creates a missing shared directory 3770 root:group (production). */
+static void ensure_shared_dir(const char *path, gid_t gid)
+{
+    struct stat st;
+    if (lstat(path, &st) == 0 || errno != ENOENT)
+        return;
+    if (mkdir(path, 0700) != 0)
+        return;
+    if (chown(path, (uid_t)-1, gid) != 0 || chmod(path, 03770) != 0)
+        LOG_WRN(ENGINE, "usim_state: could not set 3770 on %s", path);
+}
+
+enum usim_st_err usim_registry_setup_host(const struct usim_paths *p)
+{
+    struct usim_host h;
+    if (!p)
+        return USIM_ST_BASE;
+    enum usim_st_err r = host_ids(p, &h);
+    if (r != USIM_ST_OK)
+        return r;
+    const char *reg, *locks;
+    host_paths(p, &reg, &locks);
+    if (!reg || !locks || reg[0] != '/' || locks[0] != '/')
+        return USIM_ST_BASE;
+    ensure_shared_dir(reg, h.gid);
+    ensure_shared_dir(locks, h.gid);
+    r = usim_host_open(p, &h);
+    if (r != USIM_ST_OK)
+        return r == USIM_ST_MIGRATION_PENDING ? USIM_ST_IO : r;
+    struct usim_meta m;
+    r = usim_meta_read(&h, &m);
+    if (r == USIM_ST_OK || r == USIM_ST_REGISTRY) {
+        usim_meta_free(&m);
+        usim_host_close(&h);
+        LOG_ERR(ENGINE, "usim_state: setup-host refused: registry.meta exists");
+        return USIM_ST_REGISTERED;
+    }
+    if (usim_registry_has_entries(&h)) {
+        usim_host_close(&h);
+        LOG_ERR(ENGINE, "usim_state: registry: entries exist without registry.meta: "
+                "run vlte usim recover (root)");
+        return USIM_ST_REGISTRY;
+    }
+    memset(&m, 0, sizeof(m));
+    r = meta_write(&h, &m, true);
+    usim_host_close(&h);
+    return r;
+}
+
+enum usim_st_err usim_registry_migrate_commit(const struct usim_paths *p,
+                                              const char *const *migrated, size_t n_migrated,
+                                              const char *const *excluded, size_t n_excluded)
+{
+    struct usim_host h;
+    enum usim_st_err r = usim_host_open(p, &h);
+    if (r != USIM_ST_OK)
+        return r;
+    struct usim_meta m;
+    r = usim_meta_read(&h, &m);
+    if (r != USIM_ST_OK)
+        goto out;
+    if (m.migration_done) {
+        LOG_ERR(ENGINE, "usim_state: migration already done on this host");
+        r = USIM_ST_REGISTERED;
+        goto free;
+    }
+    size_t total = m.n + n_migrated + n_excluded;
+    if (total > META_MAX) {
+        r = USIM_ST_EXHAUSTED;
+        goto free;
+    }
+    void *nl = realloc(m.list, (total ? total : 1) * sizeof(*m.list));
+    if (!nl) {
+        r = USIM_ST_IO;
+        goto free;
+    }
+    m.list = nl;
+    for (size_t i = 0; i < n_migrated + n_excluded; i++) {
+        const char *imsi = i < n_migrated ? migrated[i] : excluded[i - n_migrated];
+        char name[33];
+        if (!usim_imsi_ok(imsi)) {
+            r = USIM_ST_BASE;
+            goto free;
+        }
+        usim_state_name(imsi, name);
+        name_bytes(name, m.list[m.n].h);
+        m.list[m.n].fate = i < n_migrated ? USIM_META_MIGRATED : USIM_META_BLOCKED;
+        m.n++;
+    }
+    m.migration_done = true;
+    r = meta_write(&h, &m, false);
+free:
+    usim_meta_free(&m);
+out:
+    usim_host_close(&h);
+    return r;
+}
+
+/* fchown of dfd/name when it is a regular file (no link). */
+static int chown_at(int dfd, const char *name, uid_t uid)
+{
+    int fd = openat(dfd, name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0)
+        return errno == ENOENT ? 0 : -1;
+    struct stat st;
+    int rc = -1;
+    if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode))
+        rc = fchown(fd, uid, (gid_t)-1);
+    close(fd);
+    return rc;
+}
+
+/* Gives lock-<h> to root when a uid other than root and keep owns it. */
+static int lock_to_root(int fd, uid_t keep)
+{
+    struct stat st;
+    if (fstat(fd, &st) != 0)
+        return -1;
+    if (st.st_uid == 0 || st.st_uid == keep)
+        return 0;
+    return fchown(fd, 0, (gid_t)-1);
+}
+
+enum usim_st_err usim_registry_transfer(const struct usim_paths *p, const char *imsi,
+                                        const uint8_t id[16], uid_t new_owner)
+{
+    if (!p || !p->state_dir || p->state_dir[0] != '/' || !usim_imsi_ok(imsi) || !id)
+        return USIM_ST_BASE;
+    struct usim_host h;
+    enum usim_st_err r = usim_host_open(p, &h);
+    if (r != USIM_ST_OK)
+        return r;
+    char name[33], sn[48], iln[48], real[PATH_MAX];
+    usim_state_name(imsi, name);
+    int lfd = -1, sfd = -1;
+    struct usim_entry e;
+    struct stat dst;
+    uid_t owner;
+    bool red = false;
+    if (lock_open(&h, name, &lfd, false) != USIM_ST_OK) {
+        r = USIM_ST_PERM;
+        goto out;
+    }
+    if (flock(lfd, LOCK_EX | LOCK_NB) != 0) {
+        r = USIM_ST_LOCKED;
+        goto out;
+    }
+    r = entry_read_ex(&h, name, &e, &owner, false);
+    if (r != USIM_ST_OK)
+        goto out;
+    if (!vlte_crypto_equal(e.id, id, 16)) {
+        LOG_ERR(ENGINE, "usim_state: identity: transfer refused: the entry is not this USIM's "
+                "(vlte usim evict, then recover)");
+        r = USIM_ST_IDENTITY;
+        goto out;
+    }
+    sfd = open(p->state_dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (sfd < 0 || fstat(sfd, &dst) != 0 || !realpath(p->state_dir, real) ||
+        strlen(real) >= USIM_DIR_MAX) {
+        r = USIM_ST_PERM;
+        goto out;
+    }
+    snprintf(sn, sizeof(sn), "usim-%s.state", name);
+    snprintf(iln, sizeof(iln), "usim-%s.lock", name);
+    if (fchown(sfd, new_owner, (gid_t)-1) != 0 || chown_at(sfd, sn, new_owner) != 0 ||
+        chown_at(sfd, iln, new_owner) != 0) {
+        r = USIM_ST_PERM;
+        goto out;
+    }
+    memset(e.state_dir, 0, sizeof(e.state_dir));
+    memcpy(e.state_dir, real, strlen(real));
+    e.dir_dev = (uint64_t)dst.st_dev;
+    e.dir_ino = (uint64_t)dst.st_ino;
+    e.generation++;
+    r = entry_write(&h, name, &e, false, new_owner, &red);
+    if (r == USIM_ST_OK && lock_to_root(lfd, new_owner) != 0)
+        r = USIM_ST_PERM;
+    if (r == USIM_ST_OK)
+        LOG_INF(ENGINE, "usim_state: imsi %s transferred to uid %u", imsi, (unsigned)new_owner);
+out:
+    if (sfd >= 0)
+        close(sfd);
+    if (lfd >= 0)
+        close(lfd);
+    usim_host_close(&h);
+    return r;
+}
+
+enum usim_st_err usim_registry_evict(const struct usim_paths *p, const char *imsi,
+                                     const uint8_t id[16])
+{
+    if (!p || !usim_imsi_ok(imsi) || !id)
+        return USIM_ST_BASE;
+    struct usim_host h;
+    enum usim_st_err r = usim_host_open(p, &h);
+    if (r != USIM_ST_OK)
+        return r;
+    char name[33], en[48];
+    usim_state_name(imsi, name);
+    entry_name(name, en);
+    int lfd = -1;
+    struct usim_entry e;
+    uid_t owner;
+    if (lock_open(&h, name, &lfd, false) != USIM_ST_OK) {
+        r = USIM_ST_PERM;
+        goto out;
+    }
+    if (flock(lfd, LOCK_EX | LOCK_NB) != 0) {
+        r = USIM_ST_LOCKED;
+        goto out;
+    }
+    r = entry_read_ex(&h, name, &e, &owner, false);
+    if (r == USIM_ST_OK && vlte_crypto_equal(e.id, id, 16)) {
+        LOG_ERR(ENGINE, "usim_state: evict refused: the entry is this USIM's");
+        r = USIM_ST_REGISTERED;
+        goto out;
+    }
+    if (r != USIM_ST_OK && r != USIM_ST_REGISTRY)
+        goto out;
+    if (unlinkat(h.reg_dfd, en, 0) != 0 || usim_sync_dir(h.reg_dfd, 0, NULL) != 0) {
+        r = USIM_ST_IO;
+        goto out;
+    }
+    r = lock_to_root(lfd, (uid_t)-1) == 0 ? USIM_ST_OK : USIM_ST_PERM;
+    LOG_WRN(ENGINE, "usim_state: imsi %s: foreign entry evicted; its owner runs "
+            "vlte usim recover", imsi);
+out:
+    if (lfd >= 0)
+        close(lfd);
+    usim_host_close(&h);
+    return r;
+}

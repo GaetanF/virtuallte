@@ -120,7 +120,7 @@ endif
 # OpenSSL's EVP for IMS IPsec (HMAC, AES-GCM/CBC). macOS: Homebrew's openssl
 # keg, the one pjproject already links; Linux: libssl-dev.
 HAVE_LIBCRYPTO := $(shell pkg-config --exists 'libcrypto >= 3.0' 2>/dev/null && echo 1 || echo 0)
-CRYPTO_TESTS := vlte_crypto_test ims_ipsec_kdf_test ims_esp_test
+CRYPTO_TESTS := vlte_crypto_test ims_ipsec_kdf_test ims_esp_test ue_usim_state_test
 TESTS += $(CRYPTO_TESTS)
 ifeq ($(HAVE_LIBCRYPTO),1)
 override CPPFLAGS += $(shell pkg-config --cflags libcrypto)
@@ -375,6 +375,11 @@ tests/ue_nas_security_test: tests/ue_nas_security_test.c src/ue_engine/ue_nas_se
 tests/ue_usim_sqn_test: tests/ue_usim_sqn_test.c src/ue_engine/ue_usim_sqn.c src/ue_engine/ue_usim_sqn.h src/ue_engine/ue_nas_security.c src/common/log.c
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
 
+# The USIM state test injects its registry, lock and state paths (and the
+# group and uids the checks expect): -DUSIM_STATE_TESTING, this rule only.
+tests/ue_usim_state_test: tests/ue_usim_state_test.c src/ue_engine/ue_usim_state.c src/ue_engine/ue_usim_registry.c src/ue_engine/ue_usim_state.h src/ue_engine/ue_usim_registry.h src/ue_engine/ue_usim_sqn.c src/ue_engine/ue_nas_security.c src/common/vlte_crypto.c src/common/log.c
+	$(CC) $(CPPFLAGS) -DUSIM_STATE_TESTING $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
+
 tests/ue_plmn_test: tests/ue_plmn_test.c src/runtime/ue_plmn.c
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
 
@@ -423,16 +428,16 @@ tests/ims_sms_tracker_test: tests/ims_sms_tracker_test.c src/ims_service/ims_sms
 tests/ims_rpdata_test: tests/ims_rpdata_test.c src/ims_service/ims_rpdata.c
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
 
-tests/ue_radio_initial_test: tests/ue_radio_initial_test.c $(wildcard src/ue_engine/*.c) src/runtime/ue_instance_config.c src/runtime/ue_plmn.c src/runtime/ue_timers.c src/modem_state/modem_state.c src/common/log.c
+tests/ue_radio_initial_test: tests/ue_radio_initial_test.c $(wildcard src/ue_engine/*.c) src/common/vlte_crypto.c src/runtime/ue_instance_config.c src/runtime/ue_plmn.c src/runtime/ue_timers.c src/modem_state/modem_state.c src/common/log.c
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
 
-tests/ue_engine_ran_test: tests/ue_engine_ran_test.c tests/loopback_gnb.h tests/rrc_pcch_builder.h tests/nas_rig_security.h tests/nas_dl_builder.h $(wildcard src/ue_engine/*.c) src/runtime/ue_instance_config.c src/runtime/ue_plmn.c src/runtime/ue_timers.c src/modem_state/modem_state.c src/common/log.c
+tests/ue_engine_ran_test: tests/ue_engine_ran_test.c tests/loopback_gnb.h tests/rrc_pcch_builder.h tests/nas_rig_security.h tests/nas_dl_builder.h $(wildcard src/ue_engine/*.c) src/common/vlte_crypto.c src/runtime/ue_instance_config.c src/runtime/ue_plmn.c src/runtime/ue_timers.c src/modem_state/modem_state.c src/common/log.c
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
 
 # ue_mm_test pulls src/ue_engine/*.c: ue_mm.c calls
 # ue_network_mm_submit_registration (ue_network_adapter.c), which pulls in the
 # NAS codec and security, RRC and the RAN transport.
-tests/ue_mm_test: tests/ue_mm_test.c $(wildcard src/ue_engine/*.c) src/runtime/ue_instance_config.c src/runtime/ue_plmn.c src/runtime/ue_timers.c src/modem_state/modem_state.c src/common/log.c
+tests/ue_mm_test: tests/ue_mm_test.c $(wildcard src/ue_engine/*.c) src/common/vlte_crypto.c src/runtime/ue_instance_config.c src/runtime/ue_plmn.c src/runtime/ue_timers.c src/modem_state/modem_state.c src/common/log.c
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
 
 tests/ims_shutdown_test: tests/ims_shutdown_test.c $(IMS_SRC) src/runtime/ue_instance_config.c src/runtime/ue_plmn.c src/common/log.c src/ue_engine/ue_nas_security.c

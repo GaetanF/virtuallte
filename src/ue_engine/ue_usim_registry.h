@@ -1,0 +1,221 @@
+/* ue_usim_registry: the host-wide USIM registry and the USIM locks.
+ *
+ * One registry and one lock space per host, at canonical paths:
+ *   registry  <reg>/registry.meta and <reg>/entry-<h>, one entry per USIM;
+ *   locks     <locks>/lock-<h>, one per USIM, never unlinked or replaced.
+ * <h> is usim_state_name(IMSI): a function of the IMSI only, never of K.
+ *
+ * Both directories are 3770 root:virtuallte-usim (setgid, sticky, nothing for
+ * "other"). An entry is 0600 and belongs to the uid that created it; it holds
+ * the USIM identity (a verifier, never a key), the lease B (every SEQ the UE
+ * may accept without a new write is below B), the origin and the state
+ * directory of the instance (path, st_dev, st_ino). registry.meta belongs to
+ * root, 0644; it holds the format version, the "migration done" flag and the
+ * hashes known at migration with their fate (migrated, or excluded and
+ * blocked). Only usim_registry_setup_host() creates it.
+ *
+ * Writes: a new entry is a unique temporary (O_CREAT|O_EXCL|O_NOFOLLOW),
+ * synced, then link() to the final name (fails if it exists), then unlink of
+ * the temporary; an update is a unique temporary, synced, then rename(), then
+ * the directory is synced. Every entry write happens under lock-<h>.
+ *
+ * Paths are canonical in production. Test binaries built with
+ * -DUSIM_STATE_TESTING may inject them (struct usim_paths), plus the group
+ * and the uids the checks expect. Nothing here logs an id, an SQN or a RAND. */
+#ifndef UE_USIM_REGISTRY_H
+#define UE_USIM_REGISTRY_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <sys/types.h>
+
+enum usim_st_err {
+    USIM_ST_OK,
+    USIM_ST_NEVER_PROVISIONED,  /* registry sound, no entry, no state */
+    USIM_ST_LOST,               /* entry present, state file absent */
+    USIM_ST_CORRUPT,            /* entry present, state file invalid */
+    USIM_ST_REGISTRY,           /* registry.meta absent or invalid while states
+                                   exist, entry unreadable, or state without entry */
+    USIM_ST_MIGRATION_PENDING,  /* registry.meta absent, no state: host not set up */
+    USIM_ST_VERSION,            /* unknown file version */
+    USIM_ST_IDENTITY,           /* usim_id differs from the configured K/OPc */
+    USIM_ST_LOCKED,             /* another process holds a lock */
+    USIM_ST_PERM,               /* unsafe file type, owner, group or mode */
+    USIM_ST_FOREIGN_OWNER,      /* entry or lock-<h> owned by another uid */
+    USIM_ST_IO,                 /* a durable write failed: nothing may be sent */
+    USIM_ST_REGISTERED,         /* already registered or set up: refused, no override */
+    USIM_ST_EXHAUSTED,          /* SEQ range or table exhausted */
+    USIM_ST_BASE,               /* invalid argument or a non-canonical base */
+    USIM_ST_MOVED,              /* the entry names another state directory */
+    USIM_ST_LOCK_REPLACED,      /* lock-<h> changed under the instance: fail closed */
+    USIM_ST_BLOCKED,            /* excluded at migration */
+};
+
+enum usim_origin { USIM_ORIGIN_NEW_DECLARED, USIM_ORIGIN_MIGRATED, USIM_ORIGIN_RECOVERED,
+                   USIM_ORIGIN_REPROVISIONED, USIM_ORIGIN_LAB_ZERO };
+
+/* "ok", "never_provisioned", "lost", ... (the usim_state: status words). */
+const char *usim_st_err_name(enum usim_st_err e);
+const char *usim_origin_name(enum usim_origin o);
+
+#define USIM_GROUP "virtuallte-usim"
+#if defined(__APPLE__)
+#define USIM_REGISTRY_DIR "/Library/Application Support/VirtualLTE/usim-registry"
+#define USIM_LOCK_DIR     "/Library/Application Support/VirtualLTE/usim-locks"
+#else
+#define USIM_REGISTRY_DIR "/var/lib/virtuallte/usim-registry"
+#define USIM_LOCK_DIR     "/run/virtuallte/usim"
+#endif
+
+/* SEQ is 43 bits (TS 33.102 Annex C profile 2). */
+#define USIM_SEQ_LIMIT   (1ull << 43)
+#define USIM_LEASE_STEP  (1ull << 16)
+#define USIM_RECOVER_GAP (1ull << 20)
+#define USIM_IMSI_MAX    15
+#define USIM_DIR_MAX     1024
+
+/* Canonical paths in production; injectable only under USIM_STATE_TESTING. */
+struct usim_paths {
+    const char *state_dir;      /* the instance's state directory, absolute */
+#ifdef USIM_STATE_TESTING
+    const char *registry_dir;
+    const char *lock_dir;
+    gid_t usim_gid;             /* stands for the virtuallte-usim group */
+    uid_t meta_uid;             /* stands for root as the owner of registry.meta */
+    bool  as_other_uid;         /* the checks take this process for uid as_uid */
+    uid_t as_uid;
+#endif
+};
+
+/* hex(SHA-256("VirtualLTE/usim-name" 0x00 0x01 IMSI))[0..32]: file and lock
+ * names. A function of the IMSI only. */
+void usim_state_name(const char *imsi, char out[33]);
+
+/* B' = min(2^43, round_up(seq_max + 1, 2^16) + 2^16). */
+uint64_t usim_lease_bound(uint64_t seq_max);
+
+/* --- Administrative verbs (root in production) --- */
+
+/* Creates registry.meta (no USIM seeded), and the two directories when they
+ * are missing. USIM_ST_REGISTERED if registry.meta exists; USIM_ST_REGISTRY
+ * if entries exist without it (a lost registry: recover). */
+enum usim_st_err usim_registry_setup_host(const struct usim_paths *p);
+
+/* The last step of a migration: records the hashes of the migrated and of
+ * the excluded IMSIs (excluded = blocked) and sets "migration done". One
+ * shot: USIM_ST_REGISTERED if migration is already done. */
+enum usim_st_err usim_registry_migrate_commit(const struct usim_paths *p,
+                                              const char *const *migrated, size_t n_migrated,
+                                              const char *const *excluded, size_t n_excluded);
+
+/* An instance moved to another uid or another state directory
+ * (p->state_dir is the new one). Refuses (USIM_ST_IDENTITY) unless the
+ * entry's identity is id, so a squatted entry is never adopted. Then hands the
+ * entry, the state directory and its USIM files to new_owner, records the new
+ * directory, and gives lock-<h> to root if another uid owns it. */
+enum usim_st_err usim_registry_transfer(const struct usim_paths *p, const char *imsi,
+                                        const uint8_t id[16], uid_t new_owner);
+
+/* Removes an entry whose identity is not id (a squatted entry); a matching
+ * one is refused with USIM_ST_REGISTERED. lock-<h> is kept, given to root if
+ * another uid owns it. The victim then recovers (lost-registry rule). */
+enum usim_st_err usim_registry_evict(const struct usim_paths *p, const char *imsi,
+                                     const uint8_t id[16]);
+
+/* --- Internal to ue_usim_state.c --- */
+
+struct usim_host {
+    int   reg_dfd;
+    int   lock_dfd;
+    gid_t gid;
+    uid_t meta_uid;
+    uid_t uid;                  /* the uid the ownership checks use */
+};
+
+struct usim_entry {
+    uint8_t  id[16];
+    char     imsi[USIM_IMSI_MAX + 1];
+    uint8_t  origin;            /* enum usim_origin */
+    uint64_t declared_at;       /* unix seconds of the provisioning */
+    uint64_t lease;             /* B */
+    char     state_dir[USIM_DIR_MAX];
+    uint64_t dir_dev;
+    uint64_t dir_ino;
+    uint64_t generation;
+};
+
+struct usim_meta {
+    bool     migration_done;
+    uint32_t n;
+    struct usim_meta_hash { uint8_t h[16]; uint8_t fate; } *list;
+};
+enum { USIM_META_MIGRATED = 1, USIM_META_BLOCKED = 2 };
+
+enum usim_st_err usim_host_open(const struct usim_paths *p, struct usim_host *h);
+void usim_host_close(struct usim_host *h);
+/* OK, MIGRATION_PENDING (absent) or REGISTRY (invalid). */
+enum usim_st_err usim_meta_read(const struct usim_host *h, struct usim_meta *m);
+void usim_meta_free(struct usim_meta *m);
+int  usim_meta_fate(const struct usim_meta *m, const char name[33]);
+enum usim_st_err usim_meta_set_fate(const struct usim_host *h, const char name[33], int fate);
+bool usim_registry_has_entries(const struct usim_host *h);
+
+/* lock-<h>: created 0640 if missing, then flock(LOCK_EX|LOCK_NB). Checks the
+ * type and group/mode; the owner is checked by usim_lock_check_owner. */
+enum usim_st_err usim_lock_usim(const struct usim_host *h, const char name[33], int *fd);
+enum usim_st_err usim_lock_check_owner(const struct usim_host *h, int fd, bool have_entry,
+                                       uid_t entry_owner);
+/* Before and after each write: the path still names the locked inode. */
+bool usim_lock_unchanged(const struct usim_host *h, const char name[33], int fd);
+
+/* OK, NEVER_PROVISIONED (no entry), FOREIGN_OWNER, PERM or REGISTRY
+ * (unreadable: bad format, version or checksum). */
+enum usim_st_err usim_entry_read(const struct usim_host *h, const char name[33],
+                                 struct usim_entry *e, uid_t *owner);
+/* REGISTERED if the entry exists. */
+enum usim_st_err usim_entry_create(const struct usim_host *h, const char name[33],
+                                   const struct usim_entry *e, bool *reduced_sync);
+enum usim_st_err usim_entry_update(const struct usim_host *h, const char name[33],
+                                   const struct usim_entry *e, bool *reduced_sync);
+/* Removes this uid's entry-<h>.tmp.* residue; returns the count of other
+ * uids' residue (left in place). */
+unsigned usim_entry_tmp_cleanup(const struct usim_host *h, const char name[33]);
+
+/* fsync (Linux) or F_FULLFSYNC (macOS, falling back to fsync) of a file;
+ * fsync of a directory, then F_FULLFSYNC on macOS when the system accepts
+ * it. A fallback sets *reduced. op names the step for the test trace. */
+struct stat;
+int usim_sync_file(int fd, int op, bool *reduced);
+int usim_sync_dir(int dfd, int op, bool *reduced);
+/* Unique temporary name: "<base>.tmp.<16 hex>". */
+int usim_tmp_name(const char *base, char *out, size_t cap);
+int usim_write_all(int fd, const uint8_t *b, size_t n);
+/* A regular file at dfd/name, not a link, into a malloc'd buffer (at most
+ * cap bytes are meaningful; *len > cap means too long). -1 with errno. */
+int usim_read_at(int dfd, const char *name, uint8_t **buf, size_t *len, size_t cap,
+                 struct stat *st);
+bool usim_imsi_ok(const char *imsi);
+
+/* The durable steps, named for the test trace (a no-op in production). */
+enum usim_t_op {
+    UT_LOCK_INSTANCE = 1, UT_LOCK_USIM, UT_ENTRY_TMP, UT_ENTRY_SYNC, UT_ENTRY_LINK,
+    UT_ENTRY_RENAME, UT_REG_DIR_SYNC, UT_RECORD, UT_STATE_TMP, UT_STATE_SYNC,
+    UT_STATE_RENAME, UT_STATE_DIR_SYNC, UT__N
+};
+
+#ifdef USIM_STATE_TESTING
+/* Ordered trace of the steps, with injected failures or crashes. */
+void   usim_test_reset(void);
+size_t usim_test_trace(const int **ops);
+/* The nth (1-based) occurrence of op fails (crash: _exit(77) instead). */
+void   usim_test_fail(int op, int nth, bool crash);
+/* Called at every point, before the step runs. */
+void   usim_test_set_hook(void (*hook)(int op, void *arg), void *arg);
+int    usim_test_point(int op);
+#define USIM_T_POINT(op) usim_test_point(op)
+#else
+#define USIM_T_POINT(op) ((void)(op), 0)
+#endif
+
+#endif
