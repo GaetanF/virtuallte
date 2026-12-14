@@ -6766,7 +6766,9 @@ static void test_renewal_crash_at_each_step_never_replays(void)
         if (lost) {
             struct usim_rebuild_report rep;
             rebuild_with(&t, have ? e.id : k3, &rep);
-            CHECK_EQ(rep.history_lost, 0);
+            /* Fix round 8 (A4-I2): without its entry, the state found is
+             * not trusted: the history is lost (fail-closed). */
+            CHECK_EQ(rep.history_lost, have ? 0u : 1u);
         }
         bool k1 = have && vlte_crypto_equal(e.id, ID1, 16);
         uint64_t hi = 70000;
@@ -7069,8 +7071,11 @@ static void test_rebuild_after_a_direct_renewal(void)
 }
 
 /* The same with only the state file surviving (registry.meta and K3's
- * entry lost): its copy restores K1's record; K1 back (case 4) is seeded
- * above it; K3 (the state's own, lease unknown) is refused. */
+ * entry lost). Fix round 8 (A4-I2, inverted from fix round 7): without
+ * its entry nothing proves this state current (it may be a copy a
+ * transfer or recover left behind): its records count as unknown and the
+ * history as lost; K1 and K3 are refused, with the warning; new secrets
+ * (K4) only. */
 static void test_rebuild_from_the_state_alone(void)
 {
     struct tree t;
@@ -7089,21 +7094,25 @@ static void test_rebuild_from_the_state_alone(void)
     struct usim_rebuild_report rep;
     rebuild_with(&t, k3, &rep);
     CHECK_EQ(rep.unproven, 1);
-    CHECK_EQ(rep.history_lost, 0);
-    CHECK_EQ(kept_lease(&t, ID1), l1);
+    CHECK_EQ(rep.history_lost, 1);
+    CHECK(l1 >= 300000);
+    CHECK_EQ(kept_lease(&t, ID1), -1);
     CHECK_EQ(kept_lease(&t, k3), -1);
-    /* K3: its state is there (the host still holds it) and its lease is
-     * unknown: refused either way. */
     CHECK_EQ(prov(&t.p, IMSI1, k3, USIM_PROV_REPROVISION_NEW_SECRETS, NULL, NULL),
              USIM_ST_IDENTITY);
-    CHECK_EQ(prov(&t.p, IMSI1, ID1, USIM_PROV_REPROVISION_NEW_SECRETS, NULL, NULL), USIM_ST_OK);
+    capture_start(&t);
+    CHECK_EQ(prov(&t.p, IMSI1, ID1, USIM_PROV_REPROVISION_NEW_SECRETS, NULL, NULL),
+             USIM_ST_IDENTITY);
+    const char *out = capture_end();
+    CHECK(strstr(out, "would replay") != NULL);
+    CHECK_EQ(prov(&t.p, IMSI1, k4, USIM_PROV_REPROVISION_NEW_SECRETS, NULL, NULL), USIM_ST_OK);
+    /* K4 inherits the state found (no record bounds it): above 5000. */
     struct usim_state *st = NULL;
-    CHECK_EQ(usim_state_open(&st, &t.p, IMSI1, ID1), USIM_ST_OK);
+    CHECK_EQ(usim_state_open(&st, &t.p, IMSI1, k4), USIM_ST_OK);
     if (st) {
-        CHECK_EQ(chk(st, 0x5000, 300000, 0), USIM_CHAL_SYNC_FAILURE);
+        CHECK_EQ(chk(st, 0x5000, 5000, 0), USIM_CHAL_SYNC_FAILURE);
         usim_state_close(st);
     }
-    (void)k4;
     tree_free(&t);
 }
 
@@ -7365,7 +7374,7 @@ static int plant_child(void *arg)
     return w == (ssize_t)p->n ? 0 : 11;
 }
 
-static void plant_leg(bool plant)
+static void plant_leg(bool plant, bool keep_state)
 {
     struct tree t;
     tree_new(&t);
@@ -7390,7 +7399,8 @@ static void plant_leg(bool plant)
     memset(pl.buf + n - 32 - USIM_HIST_SIZE, 0, USIM_HIST_SIZE);
     CHECK_EQ(vlte_crypto_sha256(pl.buf, pl.n - 32, pl.buf + pl.n - 32), 0);
     unlink_entry(&t, IMSI1);
-    unlink_state(t.sd, IMSI1);
+    if (!keep_state)
+        unlink_state(t.sd, IMSI1);
     if (plant) {
         CHECK_EQ(run_as(TUID_B, true, plant_child, &pl), 0);
         struct stat st;
@@ -7403,6 +7413,10 @@ static void plant_leg(bool plant)
     struct usim_rebuild_report rep;
     CHECK_EQ(usim_registry_rebuild(&t.p, c, 2, &rep), USIM_ST_OK);
     CHECK_EQ(rep.history_lost, 1);
+    /* Fix round 8 (A4-I2): the planted entry does not vouch for the state
+     * kept either: K1's finite record there counts as unknown. */
+    if (keep_state)
+        CHECK_EQ(kept_lease(&t, ID1), -1);
     struct usim_meta m;
     memset(&m, 0, sizeof(m));
     CHECK_EQ(meta_of(&t, &m), USIM_ST_OK);
@@ -7417,8 +7431,123 @@ static void test_rebuild_ignores_a_planted_entry(void)
 {
     if (!need_root())
         return;
-    plant_leg(false);
-    plant_leg(true);
+    plant_leg(false, false);
+    plant_leg(true, false);
+    plant_leg(true, true);
+}
+
+/* The copy a state in dir carries: neutralised (history lost, every record
+ * unknown) or not; its sequence numbers kept (floor at least min_seq). */
+static void check_neutralised(const char *dir, bool want, uint64_t min_seq)
+{
+    char name[33];
+    uint8_t id[16];
+    bool found = false;
+    struct usim_hist h;
+    memset(&h, 0, sizeof(h));
+    usim_state_name(IMSI1, name);
+    uint64_t fl = usim_state_seq_floor(dir, name, IMSI1, id, &found, &h);
+    CHECK(found);
+    CHECK(fl >= min_seq);
+    CHECK_EQ((h.flags & USIM_HIST_LOST) != 0, want);
+    bool all_unknown = true;
+    for (uint8_t k = 0; k < h.n; k++)
+        if (h.r[k].lease != USIM_LEASE_UNKNOWN)
+            all_unknown = false;
+    if (want)
+        CHECK(all_unknown);
+    CHECK(h.n >= 1);
+}
+
+struct tr_crash { const struct usim_paths *p; int op; const uint8_t *id; };
+
+static int child_transfer_crash(void *arg)
+{
+    const struct tr_crash *a = arg;
+    usim_test_reset();
+    usim_test_fail(a->op, 1, true);
+    usim_registry_transfer(a->p, IMSI1, a->id, geteuid());
+    return 2;
+}
+
+/* A4-I2 (the review's adv4_stale_dir): K0 (ID1) at sd, renewed to K5 at
+ * sd, moved to sd2 (transfer, recover), K0 back at sd2 and used up to SEQ
+ * 2000000; registry.meta, the entry and sd2's state lost; the rebuild
+ * with the configuration back on sd. The state left in sd was neutralised
+ * by the transfer (op < 0), or that write crashed at op (fix round 8: the
+ * neutralising write, last): either way the rebuild does not trust it
+ * without its entry, K0 is refused with the warning, never fresh. */
+static void stale_dir_leg(int op)
+{
+    struct tree t;
+    tree_new(&t);
+    tree_host(&t);
+    if (geteuid() != 0)
+        CHECK_EQ(mkdir(t.sd2, 0700), 0);
+    uint8_t k5[16];
+    id_of(5, k5);
+    fprintf(stderr, "stale dir: neutralising write %s %d\n", op < 0 ? "done" : "crashed at",
+            op);
+    CHECK_EQ(prov_new(&t.p, IMSI1, ID1), USIM_ST_OK);
+    CHECK_EQ(use_at(&t.p, IMSI1, ID1, 1, 1000, 0), USIM_ST_OK);
+    CHECK_EQ(prov(&t.p, IMSI1, k5, USIM_PROV_REPROVISION_NEW_SECRETS, NULL, NULL), USIM_ST_OK);
+    uint64_t b = lease_of(&t, IMSI1);
+    CHECK_EQ(use_at(&t.p, IMSI1, k5, 2, b + 10, 0), USIM_ST_OK);
+    if (op < 0) {
+        CHECK_EQ(usim_registry_transfer(&t.p2, IMSI1, k5, geteuid()), USIM_ST_OK);
+    } else {
+        struct tr_crash a = { &t.p2, op, k5 };
+        CHECK_EQ(run_child(child_transfer_crash, &a), 77);
+    }
+    /* Crashed at the directory sync, the rename is done already. */
+    check_neutralised(t.sd, op < 0 || op == UT_STATE_DIR_SYNC, b + 10);
+    CHECK_EQ(prov(&t.p2, IMSI1, k5, USIM_PROV_RECOVER, NULL, NULL), USIM_ST_OK);
+    CHECK_EQ(prov(&t.p2, IMSI1, ID1, USIM_PROV_REPROVISION_NEW_SECRETS, NULL, NULL), USIM_ST_OK);
+    CHECK_EQ(use_at(&t.p2, IMSI1, ID1, 3, 2000000, 0), USIM_ST_OK);
+    CHECK_EQ(kept_lease(&t, ID1), -1);
+    unlink_entry(&t, IMSI1);
+    unlink_state(t.sd2, IMSI1);
+    struct usim_rebuild_report rep;
+    rebuild_with(&t, ID1, &rep);
+    CHECK_EQ(rep.history_lost, 1);
+    CHECK_EQ(kept_lease(&t, ID1), -1);
+    capture_start(&t);
+    CHECK_EQ(prov(&t.p, IMSI1, ID1, USIM_PROV_REPROVISION_NEW_SECRETS, NULL, NULL),
+             USIM_ST_IDENTITY);
+    const char *out = capture_end();
+    CHECK(strstr(out, "would replay") != NULL);
+    tree_free(&t);
+}
+
+static void test_stale_state_dir_never_replays(void)
+{
+    static const int ops[] = { -1, UT_STATE_TMP, UT_STATE_SYNC, UT_STATE_CLOSE,
+                               UT_STATE_RENAME, UT_STATE_DIR_SYNC };
+    for (size_t i = 0; i < sizeof(ops) / sizeof(ops[0]); i++)
+        stale_dir_leg(ops[i]);
+}
+
+/* A4-I2: a recover that moves the USIM (its configuration now names sd2)
+ * neutralises the state left in sd; the one it writes in sd2 carries the
+ * records as they are. */
+static void test_moving_recover_neutralises_what_it_leaves(void)
+{
+    struct tree t;
+    tree_new(&t);
+    tree_host(&t);
+    if (geteuid() != 0)
+        CHECK_EQ(mkdir(t.sd2, 0700), 0);
+    CHECK_EQ(prov_new(&t.p, IMSI1, ID1), USIM_ST_OK);
+    CHECK_EQ(use_at(&t.p, IMSI1, ID1, 1, 70000, 0), USIM_ST_OK);
+    check_neutralised(t.sd, false, 70000);
+    CHECK_EQ(prov(&t.p2, IMSI1, ID1, USIM_PROV_RECOVER, NULL, NULL), USIM_ST_OK);
+    check_neutralised(t.sd, true, 70000);
+    check_neutralised(t.sd2, false, 0);
+    CHECK_EQ(use_at(&t.p2, IMSI1, ID1, 2, lease_of(&t, IMSI1) + 1, 0), USIM_ST_OK);
+    /* A recover in place neutralises nothing. */
+    CHECK_EQ(prov(&t.p2, IMSI1, ID1, USIM_PROV_RECOVER, NULL, NULL), USIM_ST_OK);
+    check_neutralised(t.sd2, false, 0);
+    tree_free(&t);
 }
 
 int main(void)
@@ -7625,6 +7754,8 @@ int main(void)
     RUN(test_old_format_copies_mean_history_unknown);
     RUN(test_open_refuses_a_retired_entry_put_back);
     RUN(test_rebuild_ignores_a_planted_entry);
+    RUN(test_stale_state_dir_never_replays);
+    RUN(test_moving_recover_neutralises_what_it_leaves);
 
     if (failures) {
         fprintf(stderr, "ue_usim_state_test: %d check(s) FAILED\n", failures);

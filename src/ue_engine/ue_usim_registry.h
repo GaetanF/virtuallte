@@ -227,6 +227,15 @@ struct usim_host;
  * when no SEQ is left above the bound. Anything else is left as it is
  * (*adopted false, *new_lease = lease). write false: the check only;
  * true: the state is written (owner's, under lock_fd). */
+/* Fix round 8 (A4-I2): transfer, and a recover that moves the USIM,
+ * neutralise the copy of the state they leave behind in the former
+ * directory (dir, still dev/ino): every record unknown and the history
+ * marked lost, the sequence numbers kept; only a regular file with one
+ * link, of this IMSI. Under lock-<h> (lock_fd). Never an error of the
+ * verb: what cannot be done is logged. */
+void usim_state_neutralise(struct usim_host *h, const char name[33], int lock_fd,
+                           const char *imsi, const char *dir, uint64_t dev, uint64_t ino);
+
 struct usim_hist;
 /* hist (may be NULL: kept as read): the identity records the written
  * state carries (fix round 7). */

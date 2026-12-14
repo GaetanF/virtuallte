@@ -1589,20 +1589,36 @@ static enum usim_st_err rebuild_found_ids(const struct usim_host *h, struct usim
     uint8_t id[16];
     bool found = false, copy = false;
     enum usim_st_err r = USIM_ST_OK;
-    if (entry_read_ex(h, name, &e, NULL, false) == USIM_ST_OK && !strcmp(e.imsi, c->imsi) &&
-        entry_trusted(h, name, &e, c->state_dir))
+    bool ent = entry_read_ex(h, name, &e, NULL, false) == USIM_ST_OK &&
+               !strcmp(e.imsi, c->imsi) && entry_trusted(h, name, &e, c->state_dir);
+    if (ent)
         r = rebuild_copy(m, name, e.id, &e.hist, true, &copy);
     if (r == USIM_ST_OK && c->state_dir)
         (void)usim_state_seq_floor(c->state_dir, name, c->imsi, id, &found, &sh);
-    if (r == USIM_ST_OK && found)
+    if (r == USIM_ST_OK && found) {
+        /* Fix round 8 (A4-I2): a state is provably current only in the
+         * directory its trusted entry names (dev/ino). Any other (no valid
+         * entry, or another directory: a copy a transfer or recover left
+         * behind) may predate later "unknown" marks: its finite records
+         * count as unknown, and the history as lost (fail-closed). */
+        struct stat ds;
+        bool cur = ent && stat(c->state_dir, &ds) == 0 && (uint64_t)ds.st_dev == e.dir_dev &&
+                   (uint64_t)ds.st_ino == e.dir_ino;
+        if (!cur) {
+            for (uint8_t k = 0; k < sh.n; k++)
+                sh.r[k].lease = USIM_LEASE_UNKNOWN;
+            sh.flags |= USIM_HIST_LOST;
+        }
         r = rebuild_copy(m, name, id, &sh, false, &copy);
+    }
     if (r == USIM_ST_OK && (!copy || usim_meta_hist_lost(m, name))) {
         r = usim_meta_set_hist_lost(m, name);
         (*lost)++;
-        LOG_WRN(ENGINE, "usim_state: imsi %s: no copy of its identity history survived (its "
-                "registry entry and USIM state are lost, or of an earlier format): if it was "
-                "used on this host, secrets used under it before would replay: give it only "
-                "genuinely new secrets", c->imsi);
+        LOG_WRN(ENGINE, "usim_state: imsi %s: no copy of its identity history survived that "
+                "the rebuild can trust (its registry entry and USIM state are lost, its USIM "
+                "state was found without its registry entry, or they are of an earlier "
+                "format): if it was used on this host, secrets used under it before would "
+                "replay: give it only genuinely new secrets", c->imsi);
     }
     vlte_crypto_cleanse(&e, sizeof(e));
     vlte_crypto_cleanse(&sh, sizeof(sh));
@@ -1988,6 +2004,10 @@ enum usim_st_err usim_registry_transfer(const struct usim_paths *p, const char *
                                      true, have_hist ? &hist : NULL, &lease, &adopted);
     if (r != USIM_ST_OK)
         goto out;
+    char old_dir[USIM_DIR_MAX];
+    uint64_t old_dev = e.dir_dev, old_ino = e.dir_ino;
+    memcpy(old_dir, e.state_dir, sizeof(old_dir));
+    old_dir[sizeof(old_dir) - 1] = 0;
     memset(e.state_dir, 0, sizeof(e.state_dir));
     memcpy(e.state_dir, real, strlen(real));
     e.dir_dev = (uint64_t)dst.st_dev;
@@ -1997,6 +2017,10 @@ enum usim_st_err usim_registry_transfer(const struct usim_paths *p, const char *
     r = entry_write(&h, name, &e, false, new_owner, &red);
     if (r == USIM_ST_OK && lock_to_root(&h, lfd, new_owner) != 0)
         r = USIM_ST_PERM;
+    /* Fix round 8 (A4-I2): moved, the state left in the former directory
+     * is neutralised, last (the entry names the new one already). */
+    if (r == USIM_ST_OK && (old_dev != e.dir_dev || old_ino != e.dir_ino))
+        usim_state_neutralise(&h, name, lfd, imsi, old_dir, old_dev, old_ino);
     if (r == USIM_ST_OK && adopted)
         LOG_WRN(ENGINE, "usim_state: imsi %s transferred to uid %u; its USIM state there is "
                 "seeded from the lease (the network resyncs by AUTS); its learned AKAv2 "

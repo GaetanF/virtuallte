@@ -431,6 +431,46 @@ static void warn_reduced_once(bool reduced);
 
 /* Declared in ue_usim_registry.h (its transfer). fd: usim-<h>.state in the
  * new directory, opened and checked by the caller, or -1. */
+void usim_state_neutralise(struct usim_host *h, const char name[33], int lock_fd,
+                           const char *imsi, const char *dir, uint64_t dev, uint64_t ino)
+{
+    char sn[48];
+    struct stat ds, fs;
+    struct sfile s;
+    bool red = false, failed = false;
+    const char *why = NULL;
+    state_name(name, sn);
+    int dfd = open(dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    if (dfd < 0) {
+        if (errno != ENOENT)
+            why = "its directory cannot be opened";
+    } else if (fstat(dfd, &ds) != 0 || (uint64_t)ds.st_dev != dev ||
+               (uint64_t)ds.st_ino != ino) {
+        why = "the path no longer names the directory the entry named";
+    } else if (fstatat(dfd, sn, &fs, AT_SYMLINK_NOFOLLOW) != 0) {
+        if (errno != ENOENT)
+            why = "it cannot be read";
+    } else if (!S_ISREG(fs.st_mode) || fs.st_nlink != 1) {
+        why = "it is not a regular file with one link";
+    } else if (state_read(dfd, name, fs.st_uid, &s) != USIM_ST_OK || strcmp(s.imsi, imsi)) {
+        why = "it is unreadable or another USIM's";
+    } else {
+        for (uint8_t k = 0; k < s.hist.n; k++)
+            s.hist.r[k].lease = USIM_LEASE_UNKNOWN;
+        s.hist.flags = (uint8_t)((s.hist.flags & ~USIM_HIST_OLD) | USIM_HIST_LOST);
+        if (state_write(h, name, dfd, lock_fd, &s, fs.st_uid, &red, &failed) != USIM_ST_OK)
+            why = "it could not be rewritten";
+        warn_reduced_once(red);
+    }
+    if (why)
+        LOG_WRN(ENGINE, "usim_state: imsi %s: the USIM state left in %s was not neutralised "
+                "(%s): a registry rebuild never trusts it without its entry anyway", imsi,
+                dir, why);
+    if (dfd >= 0)
+        close(dfd);
+    vlte_crypto_cleanse(&s, sizeof(s));
+}
+
 enum usim_st_err usim_state_transfer_seed(struct usim_host *h, const char name[33], int sd_fd,
                                           int lock_fd, int fd, const char *imsi,
                                           const uint8_t id[16], uint64_t lease, uid_t owner,
@@ -1141,7 +1181,8 @@ static enum usim_st_err provision(const struct usim_paths *p, const char *imsi,
                     "this host provisioned before, whose accepted sequence numbers it cannot "
                     "bound (their entry was lost, or a command stopped, while they were in "
                     "use): new secrets are needed (change K or OPc in the configuration); "
-                    "nothing changed", imsi);
+                    "nothing changed%s", imsi,
+                    usim_meta_hist_lost(&c.meta, c.name) ? HLOST_WARN : "");
             r = USIM_ST_IDENTITY;
             goto out;
         }
@@ -1409,6 +1450,12 @@ static enum usim_st_err provision(const struct usim_paths *p, const char *imsi,
         if (r != USIM_ST_OK)
             goto out;
     }
+    /* Fix round 8 (A4-I2): a recover that moved the USIM neutralises the
+     * state left in the directory its entry named, last. */
+    if (how->how == USIM_PROV_RECOVER && have && elsewhere &&
+        (ne.dir_dev != e.dir_dev || ne.dir_ino != e.dir_ino))
+        usim_state_neutralise(&c.host, c.name, c.lock_fd, imsi, e.state_dir, e.dir_dev,
+                              e.dir_ino);
     /* The identity the entry held retires with its lease, now that the
      * entry is this one's (fix round 5). A failure leaves it unknown:
      * those secrets stay refused, nothing replays; the reprovision itself
