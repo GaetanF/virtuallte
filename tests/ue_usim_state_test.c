@@ -4084,6 +4084,54 @@ static enum usim_st_err rebuild2(const struct tree *t, struct usim_rebuild_repor
     return usim_registry_rebuild(&t->p, c, 2, rep);
 }
 
+static void unlink_state(const char *sd, const char *imsi);
+static void unlink_entry(const struct tree *t, const char *imsi);
+
+/* Re-review R-I1 (its X1, inverted): a USIM migrated from SEQ 500 and
+ * authenticated at SEQ 1000 before migration is done, whose entry and
+ * state are both lost, is case 4. A migrate from the same old SQN file is
+ * refused, writes nothing, and SEQ 1000 is never fresh again; the only exit
+ * is reprovision --new-secrets. */
+static void test_migrated_entry_lost_is_case_4(void)
+{
+    struct tree t;
+    tree_new(&t);
+    tree_host(&t);
+    uint8_t sqn[6];
+    sqn_of(500, 0, sqn);
+    CHECK_EQ(prov(&t.p, IMSI1, ID1, USIM_PROV_MIGRATE, sqn, "hss"), USIM_ST_OK);
+    struct usim_state *st = open_ok(&t.p, IMSI1, ID1);
+    if (st) {
+        CHECK_EQ(auth(st, 7, 1000, 2), USIM_ST_OK);
+        usim_state_close(st);
+    }
+    unlink_entry(&t, IMSI1);
+    unlink_state(t.sd, IMSI1);
+    CHECK_EQ(fate_of(&t, IMSI1), USIM_META_MIGRATED);
+    char *before = snap_tree(&t);
+    capture_start(&t);
+    CHECK_EQ(prov(&t.p, IMSI1, ID1, USIM_PROV_MIGRATE, sqn, "hss"), USIM_ST_REGISTRY);
+    const char *out = capture_end();
+    CHECK(strstr(out, "reprovision --new-secrets") != NULL);
+    CHECK(strstr(out, "vlte usim migrate") == NULL);
+    CHECK_TREE_SAME(&t, before);
+    st = NULL;
+    CHECK_EQ(usim_state_open(&st, &t.p, IMSI1, ID1), USIM_ST_REGISTRY);
+    if (st) {
+        CHECK(chk(st, 7, 1000, 2) != USIM_CHAL_FRESH);
+        usim_state_close(st);
+    }
+    /* Neither zero path either, and after the commit the same. */
+    CHECK(prov_new(&t.p, IMSI1, ID1) != USIM_ST_OK);
+    CHECK(prov(&t.p, IMSI1, ID1, USIM_PROV_LAB_ZERO, NULL, NULL) != USIM_ST_OK);
+    const char *mig[] = { IMSI1 };
+    CHECK_EQ(usim_registry_migrate_commit(&t.p, mig, 1, NULL, 0), USIM_ST_OK);
+    CHECK(prov(&t.p, IMSI1, ID1, USIM_PROV_MIGRATE, sqn, "hss") != USIM_ST_OK);
+    CHECK_EQ(prov(&t.p, IMSI1, IDX, USIM_PROV_REPROVISION_NEW_SECRETS, NULL, NULL),
+             USIM_ST_OK);
+    tree_free(&t);
+}
+
 static void unlink_state(const char *sd, const char *imsi)
 {
     char s[PATH_MAX];
@@ -5556,6 +5604,7 @@ int main(void)
     RUN(test_rebuild_lost_akav2_marks_unknown_no_downgrade);
     RUN(test_rebuild_recover_keep_learned_akav2_touch_no_config);
     RUN(test_new_usim_entry_lost_is_case_4);
+    RUN(test_migrated_entry_lost_is_case_4);
     RUN(test_reprovision_without_entry_records_statement);
     RUN(test_reprovision_same_identity_as_held_refused);
     RUN(test_reprovision_after_interrupted_release_completes);

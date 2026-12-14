@@ -99,9 +99,9 @@ struct usim_prov { enum usim_prov_how how; const uint8_t *sqn_ms; /* migrate see
  * LAB_ZERO and REPROVISION release a blocked hash: in registry.meta first,
  * under the registry lock and as its owner (root), before any other write;
  * refused (PERM, LOCKED), nothing is written. A hash registry.meta knows
- * without an entry is case 4: NEW_DECLARED and LAB_ZERO are refused, only
- * REPROVISION_NEW_SECRETS remains (MIGRATE, before migration is done, may
- * seed a migrated hash again). Root mode never creates the state
+ * without an entry is case 4: NEW_DECLARED, LAB_ZERO and MIGRATE are
+ * refused (a migrated hash is never seeded again, re-review R-I1), only
+ * REPROVISION_NEW_SECRETS remains. Root mode never creates the state
  * directory (PERM). */
 enum usim_st_err usim_state_provision(const struct usim_paths *p, const char *imsi,
                                       const uint8_t id[16], const struct usim_prov *how);

@@ -857,13 +857,23 @@ enum usim_st_err usim_state_provision(const struct usim_paths *p, const char *im
             r = USIM_ST_REGISTRY;
             goto out;
         }
-        if ((fate == USIM_META_KNOWN && how->how != USIM_PROV_MIGRATE) ||
-            (fate == USIM_META_MIGRATED && how->how == USIM_PROV_LAB_ZERO)) {
+        if (fate == USIM_META_KNOWN && how->how != USIM_PROV_MIGRATE) {
             /* Case 4 (review I-2): registry.meta knows this USIM and its
              * entry is lost; neither zero path with the old secrets. */
             usim_refusal("usim_state: registry: imsi %s was provisioned on this host and "
                     "its registry entry is lost: its lease is unknown: vlte usim reprovision "
                     "--new-secrets (root)", imsi);
+            r = USIM_ST_REGISTRY;
+            goto out;
+        }
+        if (fate == USIM_META_MIGRATED) {
+            /* Case 4 (re-review R-I1): migrated here, its entry lost. It
+             * may have authenticated before migration was done; seeded
+             * again from the old SQN file, a SEQ it accepted would be fresh
+             * again. Lab-zero and migrate alike: only new secrets. */
+            usim_refusal("usim_state: registry: imsi %s was migrated on this host and its "
+                    "registry entry is lost: its lease is unknown: %s refused: vlte usim "
+                    "reprovision --new-secrets (root)", imsi, how_name(how->how));
             r = USIM_ST_REGISTRY;
             goto out;
         }
@@ -960,8 +970,8 @@ enum usim_st_err usim_state_provision(const struct usim_paths *p, const char *im
     /* A blocked hash is released first, under the registry lock: the first
      * durable write, and the only one that needs registry.meta's owner
      * (root). Refused (PERM, LOCKED, IO), nothing is written. Released and
-     * then interrupted, the hash has no entry: no AKA, and lab-zero can be
-     * run again. */
+     * then interrupted, the hash is migrated with no entry: case 4, only
+     * reprovision --new-secrets (lab-zero is refused there). */
     /* A root provisioning of a hash registry.meta does not know records it
      * there the same way, before the entry (review I-2): its entry lost
      * later, the USIM is case 4, never "never provisioned". */
