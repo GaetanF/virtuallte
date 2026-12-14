@@ -41,9 +41,10 @@ void state_bridge_shutdown_default(void);
  * and the engine's AKA gate drops any downlink Authentication Request, so
  * no NAS AKA runs; IMS AKA needs a registration (fail-closed at the
  * instance level). The radio still comes on, register and connect fail with
- * -EACCES, and one ERROR names the command that resolves it. Each host
- * request for a registration (radio on, register, connect) reopens it
- * while it is not open: no polling.
+ * -EACCES, and one ERROR carries the module's diagnosis and the command
+ * that resolves it. Each host request for a registration (radio on,
+ * register, connect) reopens it while it is not open: no polling; a new
+ * ERROR and a new event only when the state found changes.
  */
 struct usim_paths;
 /* The instance's state directory (absolute, instance_state_dir()), set
@@ -58,7 +59,8 @@ void state_bridge_test_set_usim_paths(const struct usim_paths *p);
  * ("ok", "never_provisioned", "lost", "registry", "migration_pending",
  * ...), "no_sim" without a SIM, "none" without a bridge. Any thread. */
 const char *state_bridge_usim_state(void);
-/* Bumped at each opening, refused or not (the ctl "usim" event). Any
+/* Bumped when the state changes, the first opening included (the ctl
+ * "usim" event); a retry into the same refusal leaves it. Any
  * thread; 0 without a bridge. */
 uint32_t state_bridge_usim_generation(void);
 

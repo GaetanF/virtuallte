@@ -1811,8 +1811,11 @@ int ue_engine_set_radio(struct ue_engine *engine, bool on)
 
     /* Radio ON starts a fresh initial registration after the forced cleanup. */
     if (on && engine->ctx.mm.state == UE_MM_DEREGISTERED) {
-        LOG_INF(MM, "%s registration after radio ON",
-                had_register_request ? "re-invoking pending" : "starting fresh");
+        /* Refused without the USIM state: the gate drops the request (its
+         * DEBUG line), so no INFO claims a registration. */
+        if (!engine->ctx.mm.usim_refused)
+            LOG_INF(MM, "%s registration after radio ON",
+                    had_register_request ? "re-invoking pending" : "starting fresh");
         ue_mm_request_register(&engine->ctx.mm);
     }
 

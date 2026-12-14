@@ -394,28 +394,60 @@ static void test_registration_starts_when_state_ok(void)
 }
 
 /* The bridge's side of `vlte status`/events: the state name, and a
- * generation bumped at every opening (start, and each host request while
- * refused). The ctl rendering is in ctl_cmd_test. */
+ * generation bumped when the state changes (start, then a host request
+ * that finds another state). A host that retries into the same refusal
+ * gets no new ERROR line, no event and no registration INFO (review M1,
+ * M2); the reopen itself stays. The ctl rendering is in ctl_cmd_test. */
 static void test_usim_state_error_in_status_and_event(void)
 {
-    uint32_t g0, g1, g2;
+    uint32_t g0, g1, g2, g3;
+    const char *log;
     struct wire w;
+    char meta[PATH_MAX];
 
     prepare(SC_NEVER_PROVISIONED);
-    (void)start_bridge();
+    log = start_bridge();
+    CHECK(error_lines(log) == 1);
     CHECK_STR(state_bridge_usim_state(), "never_provisioned");
     g0 = state_bridge_usim_generation();
     CHECK(g0 != 0);
+
+    /* Retries into the same refusal: radio on, register, connect. */
+    capture_start(tt.root);
     CHECK(state_bridge_set_radio(true) == 0);
+    CHECK(state_bridge_request_register() == -EACCES);
+    CHECK(state_bridge_request_connect("internet") == -EACCES);
+    CHECK(state_bridge_request_register() == -EACCES);
+    log = capture_end();
     g1 = state_bridge_usim_generation();
-    CHECK(g1 != g0);            /* a refused attempt is an event */
+    CHECK(error_lines(log) == 0);
+    CHECK(strstr(log, "registration after radio ON") == NULL);
+    CHECK(g1 == g0);
     CHECK_STR(state_bridge_usim_state(), "never_provisioned");
 
-    /* The administrator provisions the USIM: the next request opens it. */
-    CHECK(usim_tt_provision(&tt, &cfg) == USIM_ST_OK);
-    CHECK(state_bridge_request_register() == 0);
+    /* Another refusal: one ERROR, one event. */
+    PATHF(meta, "%s/registry.meta", tt.reg);
+    CHECK(unlink(meta) == 0);
+    capture_start(tt.root);
+    CHECK(state_bridge_request_register() == -EACCES);
+    CHECK(state_bridge_request_register() == -EACCES);
+    log = capture_end();
     g2 = state_bridge_usim_generation();
+    CHECK(error_lines(log) == 1);
+    CHECK(error_line_with(log, "migration_pending", "vlte usim setup-host"));
     CHECK(g2 != g1);
+    CHECK_STR(state_bridge_usim_state(), "migration_pending");
+
+    /* The administrator sets the host up and provisions the USIM: the next
+     * request opens it. */
+    CHECK(usim_tt_setup_host(&tt) == USIM_ST_OK);
+    CHECK(usim_tt_provision(&tt, &cfg) == USIM_ST_OK);
+    capture_start(tt.root);
+    CHECK(state_bridge_request_register() == 0);
+    log = capture_end();
+    g3 = state_bridge_usim_generation();
+    CHECK(error_lines(log) == 0);
+    CHECK(g3 != g2);
     CHECK_STR(state_bridge_usim_state(), "ok");
     w = pump(5000, true);
     CHECK(w.pdus >= 1);

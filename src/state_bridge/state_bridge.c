@@ -85,12 +85,13 @@ struct state_bridge {
      * host request for a registration while it is not open (engine
      * thread, engine_lock held); closed at destroy. usim_code (any
      * thread): an enum usim_st_err, or USIM_CODE_NO_SIM; usim_gen: bumped
-     * at each opening, refused or not. */
+     * when usim_code changes (the first opening included). */
     struct usim_state *usim;
     uint8_t usim_id[16];            /* a verifier, never logged */
     bool usim_id_ok;
     atomic_int usim_code;
     atomic_uint usim_gen;
+    bool usim_opened;               /* usim_code holds a result */
 };
 
 #define USIM_CODE_NO_SIM (-1)
@@ -640,39 +641,48 @@ static void bridge_usim_open(struct state_bridge *b)
     if (g_usim_test_paths_set)
         p = g_usim_test_paths;
 #endif
+    char report[512] = "";
+    const char *why = report;
+
     if (!cfg->sim.sim_present) {
         code = USIM_CODE_NO_SIM;
     } else if (!b->usim_id_ok) {
-        LOG_ERR(SBRG, "usim_state: base: [sim] key/opc/imsi do not give a USIM identity: "
-                "the 5G registration is not started");
+        why = "[sim] key/opc/imsi do not give a USIM identity";
         code = USIM_ST_BASE;
     } else if (!p.state_dir || p.state_dir[0] != '/') {
-        LOG_ERR(SBRG, "usim_state: base: no state directory: the 5G registration is "
-                "not started: set [sim] state_dir, or check the instance's state directory");
+        why = "no state directory: set [sim] state_dir, or check the instance's state "
+              "directory";
         code = USIM_ST_BASE;
     } else {
         /* The module diagnoses the refusal and names its command (the one
-         * mapping, ue_usim_state.c); this is the one ERROR line for it. */
-        char report[512];
-
+         * mapping, ue_usim_state.c); the bridge logs it once. */
         r = usim_state_open_quiet(&st, &p, cfg->sim.imsi, b->usim_id, report, sizeof(report));
         if (r != USIM_ST_OK)
             st = NULL;
         code = (int)r;
-        if (r != USIM_ST_OK) {
-            const char *name = usim_st_err_name(r), *why = report;
-            size_t n = strlen(name);
-
-            if (!strncmp(why, name, n) && why[n] == ':' && why[n + 1] == ' ')
-                why += n + 2;   /* the state is named once */
-            LOG_ERR(SBRG, "usim_state: %s: the 5G registration is not started (no NAS or "
-                    "IMS authentication without the USIM state): %s", name, why);
-        } else
-            LOG_INF(SBRG, "usim_state: ok: USIM state open");
     }
     b->usim = st;
     ue_engine_set_usim(&b->engine, st);
     ims_service_set_usim(b->ims, st);
+    /* A host that retries into the same refusal gets no new ERROR and no
+     * event (the reopen itself stays: an event, never a poll). */
+    if (b->usim_opened && atomic_load(&b->usim_code) == code) {
+        if (code != USIM_ST_OK && code != USIM_CODE_NO_SIM)
+            LOG_DBG(SBRG, "usim_state: %s: still refused", usim_st_err_name((enum usim_st_err)code));
+        return;
+    }
+    b->usim_opened = true;
+    if (code == USIM_ST_OK) {
+        LOG_INF(SBRG, "usim_state: ok: USIM state open");
+    } else if (code != USIM_CODE_NO_SIM) {
+        const char *name = usim_st_err_name((enum usim_st_err)code);
+        size_t n = strlen(name);
+
+        if (!strncmp(why, name, n) && why[n] == ':' && why[n + 1] == ' ')
+            why += n + 2;   /* the state is named once */
+        LOG_ERR(SBRG, "usim_state: %s: the 5G registration is not started (no NAS or "
+                "IMS authentication without the USIM state): %s", name, why);
+    }
     atomic_store(&b->usim_code, code);
     atomic_fetch_add(&b->usim_gen, 1);
     wake_frontends();
