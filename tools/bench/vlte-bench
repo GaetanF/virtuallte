@@ -43,8 +43,9 @@ Profiles:
                PDU connected, IMS PDU up and IMS registered
   audio        mbim-acm-audio profile, radio off (attach it to stream)
 
---attach imports every instance into this host's vhci_hcd (sudo usbip),
-so host drivers (cdc_mbim, cdc_acm, snd-usb-audio, ModemManager...) poll
+--attach imports every instance into this host's vhci_hcd (usbip as root:
+`sudo -n` when not root on Linux, refused on macOS when not root), so host
+drivers (cdc_mbim, cdc_acm, snd-usb-audio, ModemManager...) poll
 it: the difference with an unattached run is the host's share.
 
 USIM state (S3-B5): the radio-on and registered profiles need each
@@ -568,6 +569,12 @@ def as_root(argv):
     return ["sudo", "-n"] + list(argv)
 
 
+def usbip(words):
+    """usbip WORDS as root (--attach, its detach): sudo -n on Linux when
+    not root; on macOS, not root, refused (review M-6, re-review R-M9)."""
+    return as_root(["usbip"] + list(words))
+
+
 def bench_state_dir(name):
     """The state directory instance `name` uses (instance_state_dir: no
     StateDirectory=, no state_dir in its configuration):
@@ -709,8 +716,8 @@ class Fleet:
         t_attach = time.monotonic()
         if a.attach:
             for p in self.usbip_ports:
-                subprocess.run(["sudo", "usbip", "--tcp-port", str(p), "attach",
-                                "-r", "127.0.0.1", "-b", "1-1"], check=True,
+                subprocess.run(usbip(["--tcp-port", str(p), "attach", "-r",
+                                      "127.0.0.1", "-b", "1-1"]), check=True,
                                stdout=subprocess.DEVNULL)
                 self.attached.append(p)
         self.attach_s = time.monotonic() - t_attach
@@ -804,7 +811,7 @@ class Fleet:
             elif port and "-> usbip://127.0.0.1:" in line:
                 tcp = int(line.split("127.0.0.1:")[1].split("/")[0])
                 if tcp in self.attached:
-                    subprocess.run(["sudo", "usbip", "detach", "-p", port],
+                    subprocess.run(usbip(["detach", "-p", port]),
                                    stdout=subprocess.DEVNULL,
                                    stderr=subprocess.DEVNULL)
                 port = None
@@ -1143,7 +1150,8 @@ def main():
     r.add_argument("--duration", type=float, default=30)
     r.add_argument("--repeat", type=positive, default=3)
     r.add_argument("--attach", action="store_true",
-                   help="import the devices into vhci_hcd (sudo usbip)")
+                   help="import the devices into vhci_hcd (usbip as root: sudo -n "
+                        "on Linux; on macOS, run the bench as root)")
     r.add_argument("--daemon", default=os.path.join(TOP, "virtuallte"))
     r.add_argument("--fake-core", default=os.path.join(HERE, "fake_core"))
     r.add_argument("--core-cmd", metavar="FIFO",
@@ -1189,6 +1197,11 @@ def main():
             ap.error("--ims-expires needs --profile registered")
     if a.cmd == "run" and a.historical and a.ims_expires is None:
         ap.error("--historical needs --ims-expires (the refresh run)")
+    if a.cmd == "run" and a.attach:
+        try:
+            usbip([])           # macOS, not root: refused before anything starts
+        except RuntimeError as e:
+            ap.error("--attach: %s" % e)
     return cmd_run(a) if a.cmd == "run" else cmd_measure(a)
 
 

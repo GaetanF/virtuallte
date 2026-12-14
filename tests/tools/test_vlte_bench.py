@@ -501,6 +501,35 @@ class UsimPrepareTest(unittest.TestCase):
             self.assertNotIn("--lab-zero-sqn", c)
             self.assertNotIn("migrate", c)
 
+    def test_bench_attach_never_runs_sudo_on_macos(self):
+        """Re-review R-M9: --attach runs usbip as root; on Darwin, not
+        root, the bench refuses before it starts anything (no daemon, no
+        sudo); on Linux, not root, usbip runs as sudo -n, as every other
+        root call of the bench."""
+        argv = ["vlte-bench", "run", "--profile", "radio-off", "--attach"]
+        started = []
+        with mock.patch.object(bench.sys, "argv", argv), \
+                mock.patch.object(bench.os, "uname",
+                                  lambda: types.SimpleNamespace(sysname="Darwin")), \
+                mock.patch.object(bench.os, "geteuid", lambda: 1000), \
+                mock.patch.object(bench, "cmd_run", lambda a: started.append(a)), \
+                mock.patch.object(bench.subprocess, "Popen",
+                                  lambda *a, **k: started.append(a)), \
+                mock.patch.object(bench.subprocess, "run",
+                                  lambda *a, **k: started.append(a)), \
+                mock.patch("sys.stderr"):
+            with self.assertRaises(SystemExit) as cm:
+                bench.main()
+        self.assertEqual(cm.exception.code, 2)
+        self.assertEqual(started, [])
+        with mock.patch.object(bench.os, "uname",
+                               lambda: types.SimpleNamespace(sysname="Linux")), \
+                mock.patch.object(bench.os, "geteuid", lambda: 1000):
+            self.assertEqual(bench.usbip(["detach", "-p", "1"]),
+                             ["sudo", "-n", "usbip", "detach", "-p", "1"])
+        with open(bench.__file__) as fh:
+            self.assertNotIn('["sudo", "usbip"', fh.read())
+
     def test_bench_provision_refusal_stops_the_run(self):
         lost = (1, "error: registry: imsi x: its lease is unknown: vlte usim "
                    "reprovision --new-secrets\n")
