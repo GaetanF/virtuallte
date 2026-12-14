@@ -1030,6 +1030,18 @@ static enum usim_st_err provision(const struct usim_paths *p, const char *imsi,
             usim_refusal("usim_state: perm: %s imsi %s writes registry.meta: run %s as "
                     "root; nothing changed", release ? "releasing blocked" : "recording",
                     imsi, how_name(how->how));
+        else if (r == USIM_ST_EXHAUSTED)
+            /* Re-review R-M8: hashes are never removed; META_MAX (65536)
+             * bounds the USIMs recorded over the host's life. */
+            usim_refusal("usim_state: exhausted: registry.meta already records the most "
+                    "USIMs it can hold (65536, never removed): imsi %s cannot be recorded; "
+                    "nothing changed", imsi);
+        else if (r == USIM_ST_IO)
+            usim_refusal("usim_state: io: %s imsi %s in registry.meta failed (a write or "
+                    "sync of the registry directory): check its file system, then retry; "
+                    "if the retry finds the USIM recorded without its entry, vlte usim "
+                    "reprovision --new-secrets (root)", release ? "releasing blocked" :
+                    "recording", imsi);
         if (r != USIM_ST_OK)
             goto out;
     }

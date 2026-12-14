@@ -4218,6 +4218,32 @@ static void test_provision_reads_the_fate_under_the_registry_lock(void)
     tree_free(&t);
 }
 
+/* Re-review R-M8: a failure to record the USIM in registry.meta is
+ * diagnosed (it returned without a line), and names what to check and the
+ * exit if the record landed. */
+static void test_record_failure_is_diagnosed(void)
+{
+    struct tree t;
+    tree_new(&t);
+    tree_host(&t);
+    if (geteuid() != 0)
+        CHECK_EQ(mkdir(t.sd, 0700), 0);
+    usim_test_reset();
+    usim_test_fail(UT_META_TMP, 1, false);
+    capture_start(&t);
+    CHECK_EQ(prov_new(&t.p, IMSI1, ID1), USIM_ST_IO);
+    const char *out = capture_end();
+    CHECK(strstr(out, "registry.meta") != NULL);
+    CHECK(strstr(out, "reprovision --new-secrets") != NULL);
+    CHECK(strstr(out, "vlte usim provision") == NULL);
+    char e[PATH_MAX];
+    entry_path(e, &t, IMSI1);
+    CHECK(!file_exists(e));
+    CHECK_EQ(fate_of(&t, IMSI1), 0);
+    usim_test_reset();
+    tree_free(&t);
+}
+
 static void unlink_state(const char *sd, const char *imsi)
 {
     char s[PATH_MAX];
@@ -5693,6 +5719,7 @@ int main(void)
     RUN(test_migrated_entry_lost_is_case_4);
     RUN(test_provision_check_writes_nothing);
     RUN(test_provision_reads_the_fate_under_the_registry_lock);
+    RUN(test_record_failure_is_diagnosed);
     RUN(test_reprovision_without_entry_records_statement);
     RUN(test_reprovision_same_identity_as_held_refused);
     RUN(test_reprovision_after_interrupted_release_completes);

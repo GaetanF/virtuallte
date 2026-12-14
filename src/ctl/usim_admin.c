@@ -987,7 +987,10 @@ static int migrate(int argc, char **argv)
     }
     if (missing[0]) {
         fprintf(stderr, "error: perm: migrate: these state directories must exist (not a "
-                "link): %s: root does not create them: start each instance once; nothing "
+                "link): %s: root does not create them: start each instance once, as the "
+                "user it runs as (systemd's StateDirectory= creates the default one); an "
+                "instance whose state directory is elsewhere names it in its "
+                "configuration ([sim] state_dir: migrate takes no --state-dir); nothing "
                 "changed\n", missing);
         return 1;
     }

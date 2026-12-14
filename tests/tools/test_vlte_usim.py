@@ -771,6 +771,9 @@ class UsimHost(unittest.TestCase):
         proc = self.refused_unchanged(*self.migrate_words(), code=1)
         self.assertIn("ue2", proc.stderr)
         self.assertEqual(self.entries(), [])
+        # Re-review R-M8: migrate takes no --state-dir; the exit for a
+        # directory that is not root's default is the configuration's.
+        self.assertIn("[sim] state_dir", proc.stderr)
 
     def test_usim_migrate_guards_are_virtuallte_usims(self):
         """Review I-4: virtuallte-usim migrate, called without vlte,
