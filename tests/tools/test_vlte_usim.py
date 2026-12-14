@@ -22,6 +22,10 @@ from fake_ctl import FakeServer, rmtree, short_tmpdir
 HERE = os.path.dirname(os.path.abspath(__file__))
 TOP = os.path.normpath(os.path.join(HERE, "..", ".."))
 TOOL = os.path.join(TOP, "tools", "vlte")
+# As real root (the VM), vlte would run another virtuallte-usim on
+# /etc/virtuallte: this wrapper keeps it on the test build and the scratch
+# configurations (re-review R-M9: the --resume tests run as root).
+TOOL_AS_ROOT = os.path.join(HERE, "vlte_as_test_root.py")
 ADMIN = os.path.join(TOP, "tests", "virtuallte-usim-test")
 sys.path.insert(0, os.path.join(TOP, "tools", "python"))
 from vlte import usim  # noqa: E402
@@ -69,11 +73,17 @@ class UsimHost(unittest.TestCase):
             os.makedirs(self.state_dir(name), mode=0o700)
 
     def write_conf(self, name, imsi, key):
+        text = conf_text(imsi, key)
+        if os.geteuid() == 0:
+            # Root ignores XDG_STATE_HOME: the scratch state directory is
+            # named, never /var/lib/virtuallte/NAME.
+            text = text.replace("[sim]\n", "[sim]\nstate_dir=%s\n" % self.state_dir(name), 1)
         with open(os.path.join(self.conf, name + ".conf"), "w") as fh:
-            fh.write(conf_text(imsi, key))
+            fh.write(text)
 
     def vlte(self, *words, env=None, ok=None):
-        proc = subprocess.run([sys.executable, TOOL] + list(words),
+        tool = TOOL_AS_ROOT if os.geteuid() == 0 else TOOL
+        proc = subprocess.run([sys.executable, tool] + list(words),
                               env=dict(self.env, **(env or {})),
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                               universal_newlines=True, timeout=60)
@@ -371,7 +381,8 @@ class UsimHost(unittest.TestCase):
         before = self.tree()
         t0 = time.monotonic()
         try:
-            proc = subprocess.run([sys.executable, TOOL] + self.migrate_words(),
+            tool = TOOL_AS_ROOT if os.geteuid() == 0 else TOOL
+            proc = subprocess.run([sys.executable, tool] + self.migrate_words(),
                                   env=dict(self.env, **env), stdout=subprocess.PIPE,
                                   stderr=subprocess.PIPE, universal_newlines=True,
                                   timeout=limit)
@@ -1029,7 +1040,9 @@ class ProductionAdmin(unittest.TestCase):
             data = fh.read()
         for seam in (b"VLTE_USIM_TEST_ROOT", b"VLTE_USIM_TEST_META_UID",
                      b"VLTE_USIM_TEST_CONF_DIR", b"VLTE_USIM_TEST_UNITS",
-                     b"VLTE_USIM_TEST_PROC"):
+                     b"VLTE_USIM_TEST_PROC", b"VLTE_USIM_TEST_SEED_FAIL",
+                     b"VLTE_USIM_TEST_SYSTEMCTL", b"VLTE_USIM_TEST_SYSTEMD_RUN",
+                     b"VLTE_USIM_TEST_PROBE_MS", b"test-aka"):
             self.assertNotIn(seam, data)
         with open(ADMIN, "rb") as fh:
             self.assertIn(b"VLTE_USIM_TEST_ROOT", fh.read())
