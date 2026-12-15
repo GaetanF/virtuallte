@@ -6865,6 +6865,8 @@ static void test_cell_barring_list_full_replaces_the_earliest(void)
 }
 
 /* RAN_TEST_AKA_ONE=<name> runs that one test of the group. */
+static void test_usim_gate_drops_auth_request_on_connection(void);
+
 static void run_aka_stored_tests(void)
 {
     const char *one = getenv("RAN_TEST_AKA_ONE");
@@ -6900,6 +6902,7 @@ static void run_aka_stored_tests(void)
     AKA_RUN(test_cell_barring_cleared_on_radio_off);
     AKA_RUN(test_cell_barring_list_full_replaces_the_earliest);
     AKA_RUN(test_t3520_stopped_on_idle_registered);
+    AKA_RUN(test_usim_gate_drops_auth_request_on_connection);
 #undef AKA_RUN
 }
 
@@ -7072,6 +7075,54 @@ static void test_auth_reject_plain_during_reauth_after_secure_exchange_discarded
     rig_deinit(&r);
     printf("  a plain Authentication Reject during a re-authentication is "
            "discarded ok\n");
+}
+
+
+/*
+ * The AKA gate of S3-5d (review C1) on an RRC connection: a registered UE
+ * whose USIM state the bridge closes (a vlte usim recover whose reopening is
+ * refused: ue_engine_set_usim(NULL)) gets a re-authentication. The
+ * Authentication Request reaches NAS and is dropped there: no answer (no
+ * Response, no Failure), no challenge stored, no non-current context, the
+ * current one and the registration kept. On this line a dedicated
+ * downlink outside an RRC connection never reaches NAS (918ce15), so the
+ * gate is only reached on a connection.
+ */
+static void test_usim_gate_drops_auth_request_on_connection(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s, s2;
+    uint8_t dl[128];
+    int before, n;
+    bool answered;
+
+    rig_init(&r, "208010123456789");
+    assert(rig_register(&r, &s));
+    assert(!r.e.ctx.mm.usim_refused);
+    ue_engine_set_usim(&r.e, NULL);
+    assert(r.e.ctx.mm.usim_refused);
+
+    memset(&s2, 0, sizeof(s2));
+    n = nas_rig_auth_request(r.e.ctx.cfg.sim.imsi, r.auth_runs++, 1,
+                             &s2.keys, dl, sizeof(dl));
+    assert(n > 0);
+    before = r.ul_nas;
+    send_protected_settle(&r, &s, dl, (size_t)n);
+    answered = rig_wait_ul(&r, before, 1500);
+    printf("  USIM state closed, re-authentication on the connection: "
+           "answered=%d challenge_open=%d non_current=%d mm=%d ngksi=%u\n",
+           (int)answered, (int)r.e.ctx.auth_challenge_open,
+           (int)r.e.ctx.nas_sec_non_current_valid, (int)r.e.ctx.mm.state,
+           (unsigned)r.e.ctx.nas_sec.ngksi);
+    assert(!answered);
+    assert(!r.e.ctx.auth_challenge_open);
+    assert(!r.e.ctx.nas_sec_non_current_valid);
+    assert(r.e.ctx.nas_sec.active && r.e.ctx.nas_sec.ngksi == 0);
+    assert(r.e.ctx.mm.state == UE_MM_REGISTERED_HOME);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  the USIM gate drops an Authentication Request on a connection ok\n");
 }
 
 /*

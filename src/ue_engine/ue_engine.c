@@ -3794,6 +3794,18 @@ static void engine_process_nas_event(struct ue_context *ctx,
     enum ue_mm_proc_step mm_step_before;
     enum ue_sm_proc_step sm_step_before;
 
+    /* No AKA without the durable USIM state (S3-5d): a challenge that
+     * arrives while it is refused is dropped before anything is computed,
+     * stored or started, as if it had not come: no response, no key, no
+     * RES*, no authentication window opened, T3520 and T3540 left as they
+     * are. Keyed on the MM gate, not on ctx->usim: engines without a state
+     * bridge (unit tests) are not gated. */
+    if (event->type == UE_NAS_EVENT_AUTHENTICATION_REQUEST &&
+        ctx->mm.usim_refused) {
+        LOG_WRN(NAS, "Authentication Request dropped: no USIM state (AKA refused)");
+        return;
+    }
+
     mm_before = ctx->mm.state;
     /* A Registration Accept or Reject answers the Registration Request
      * that has left and waits for its answer, if one does; its type is the
@@ -4392,15 +4404,6 @@ static void engine_process_nas_event(struct ue_context *ctx,
         int nas_len;
         int i;
 
-        /* No AKA without the durable USIM state (S3-5d): a challenge that
-         * arrives while it is refused is dropped before anything is
-         * computed or stored; no response, no key, no RES*. Keyed on the
-         * MM gate, not on ctx->usim: engines without a state bridge (unit
-         * tests) are not gated. */
-        if (ctx->mm.usim_refused) {
-            LOG_WRN(NAS, "Authentication Request dropped: no USIM state (AKA refused)");
-            break;
-        }
         LOG_INF(NAS, "Authentication Request received");
         /* T3520 stops on receipt, whatever the challenge turns out to be
          * (24501.txt:5167, 5172, 5177). A request that ends with no answer
