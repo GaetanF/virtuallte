@@ -10257,12 +10257,23 @@ static bool stale_sample_fired;
  * link, and wakes the engine late. rig_pump(ran_lost) returns on the state
  * alone; rig_run_until then must not step virtual time until the engine has
  * been woken and has read the loss.
+ *
+ * The hook makes that order itself. The first tick that reads the link
+ * after it is installed holds, after its read, until the thread has set
+ * LOST (at most about 8 s), and what it read stays CONNECTED. It does not
+ * rely on the scheduler: the thread may set LOST after the hook of a tick
+ * and before rig_pump checks the state, and that pump then returns with no
+ * tick that read LOST under the hook.
  */
 static void link_stale_while_lost(struct ue_ran_transport_ctx *t,
                                   enum ue_ran_transport_state *sample)
 {
-    if (!stale_sample_fired &&
-        atomic_load(&t->state) == UE_RAN_TRANSPORT_LOST) {
+    if (stale_sample_fired)
+        return;
+    for (int i = 0; i < 8000 &&
+         atomic_load(&t->state) != UE_RAN_TRANSPORT_LOST; i++)
+        usleep(1000);
+    if (atomic_load(&t->state) == UE_RAN_TRANSPORT_LOST) {
         stale_sample_fired = true;
         *sample = UE_RAN_TRANSPORT_CONNECTED;
     }
