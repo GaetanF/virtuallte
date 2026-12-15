@@ -258,6 +258,16 @@ int ue_nas_security_protect(uint8_t *buf, size_t buf_len,
  *   0x03 INTEGRITY_PROTECTED_NEW_CTX
  *   0x04 INTEGRITY_PROTECTED_CIPHERED_NEW_CTX
  */
+/* A plain AUTHENTICATION RESPONSE or AUTHENTICATION FAILURE (TS 24.501
+ * 8.2.2, 8.2.4): its parameters (RES*, AUTS) never go into a log line, at
+ * any level; a TRACE dump of it shows its first `head` octets only. */
+bool ue_nas_is_aka_answer(const uint8_t *plain, size_t len);
+
+/* The hex of the first min(len, max) octets of pdu for a TRACE line; when
+ * aka_answer, only the first head octets and a note. */
+void ue_nas_trace_hex(char *out, size_t cap, const uint8_t *pdu, size_t len,
+                      size_t max, bool aka_answer, size_t head);
+
 int ue_nas_security_protect_with_sht(uint8_t *buf, size_t buf_len,
                                      struct ue_nas_security_ctx *ctx,
                                      const uint8_t *plain, size_t plain_len,

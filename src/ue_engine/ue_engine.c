@@ -157,7 +157,8 @@ static struct ue_mm_env engine_mm_env(const struct ue_context *ctx)
 /* A NAS PDU, as it is to go (protected or not), in an
  * ULInformationTransfer on the connection. */
 static int engine_send_ul_info_transfer(struct ue_context *ctx,
-                                        const uint8_t *send_pdu, int send_len)
+                                        const uint8_t *send_pdu, int send_len,
+                                        bool aka_answer)
 {
     uint8_t rrc_buf[8192 + 64];
     int rrc_len;
@@ -167,15 +168,12 @@ static int engine_send_ul_info_transfer(struct ue_context *ctx,
     if (rrc_len <= 0)
         return -1;
     {
-        size_t i;
-        size_t dump = (size_t)send_len < 120 ? (size_t)send_len : 120;
-        char hex[640] = "";
-        int hpos = 0;
-        for (i = 0; i < dump && hpos < (int)sizeof(hex) - 4; i++)
-            hpos += snprintf(hex + hpos, sizeof(hex) - (size_t)hpos,
-                             "%s%02x", i ? " " : "", send_pdu[i]);
-        LOG_TRC(NAS, "NAS UL payload len=%d hex=%s%s",
-                send_len, hex, (size_t)send_len > dump ? " ..." : "");
+        /* An AKA answer (RES*, AUTS): its header only, plain or behind
+         * the 7 octets of a security header (no secrets in logs). */
+        char hex[640];
+        ue_nas_trace_hex(hex, sizeof(hex), send_pdu, (size_t)send_len, 120,
+                         aka_answer, send_pdu[1] == 0 ? 3 : 7);
+        LOG_TRC(NAS, "NAS UL payload len=%d hex=%s", send_len, hex);
     }
     return ue_ran_transport_send_nas_pdu(&ctx->ran,
                                          rrc_buf, (size_t)rrc_len,
@@ -223,7 +221,9 @@ static int engine_send_nas_uplink(struct ue_context *ctx,
     }
 
     LOG_TRC(NAS, "NAS UL send %d bytes (protected=%s)", nas_len, ctx->nas_sec.active ? "yes" : "no");
-    return engine_send_ul_info_transfer(ctx, send_pdu, send_len);
+    return engine_send_ul_info_transfer(ctx, send_pdu, send_len,
+                                        ue_nas_is_aka_answer(nas_pdu,
+                                                             (size_t)nas_len));
 }
 
 /*
@@ -6919,7 +6919,7 @@ static int engine_real_tick(struct ue_context *ctx, uint64_t now_ms)
             if (ctx->reg_answers_paging)
                 engine_expect_dl_resume(ctx);
             if ((built_protected ?
-                 engine_send_ul_info_transfer(ctx, reg_buf, reg_len) :
+                 engine_send_ul_info_transfer(ctx, reg_buf, reg_len, false) :
                  engine_send_nas_uplink(ctx, reg_buf, reg_len, false)) < 0)
                 ue_up_abandon_dl_resume(&ctx->up);
             if (ue_mm_update_in_progress(&ctx->mm))

@@ -826,6 +826,33 @@ int ue_nas_cipher(enum ue_nas_ciphering_alg alg,
  * 9. NAS security protect/unprotect
  * ================================================================ */
 
+bool ue_nas_is_aka_answer(const uint8_t *plain, size_t len)
+{
+    return plain && len >= 3 && plain[0] == NAS_EPD_5GMM && plain[1] == 0 &&
+           (plain[2] == 0x57 || plain[2] == 0x59);
+}
+
+void ue_nas_trace_hex(char *out, size_t cap, const uint8_t *pdu, size_t len,
+                      size_t max, bool aka_answer, size_t head)
+{
+    size_t dump = len < max ? len : max;
+    size_t i;
+    int pos = 0;
+
+    if (!out || cap == 0)
+        return;
+    out[0] = '\0';
+    if (aka_answer && dump > head)
+        dump = head;
+    for (i = 0; i < dump && pos >= 0 && (size_t)pos + 4 < cap; i++)
+        pos += snprintf(out + pos, cap - (size_t)pos, "%s%02x", i ? " " : "",
+                        pdu[i]);
+    if (pos >= 0 && (size_t)pos < cap)
+        snprintf(out + pos, cap - (size_t)pos, "%s",
+                 aka_answer && len > head ? " [AKA parameters not logged]"
+                 : len > dump ? " ..." : "");
+}
+
 int ue_nas_security_protect_with_sht(uint8_t *buf, size_t buf_len,
                                      struct ue_nas_security_ctx *ctx,
                                      const uint8_t *plain, size_t plain_len,
@@ -871,15 +898,10 @@ int ue_nas_security_protect_with_sht(uint8_t *buf, size_t buf_len,
     memcpy(buf + 7, plain, plain_len);
 
     {
-        size_t i;
-        size_t dump = plain_len < 96 ? plain_len : 96;
-        char hex[512] = "";
-        int hpos = 0;
-        for (i = 0; i < dump && hpos < (int)sizeof(hex) - 4; i++)
-            hpos += snprintf(hex + hpos, sizeof(hex) - (size_t)hpos,
-                             "%s%02x", i ? " " : "", buf[7 + i]);
-        LOG_TRC(NAS, "UL protected NAS plain len=%zu hex=%s%s",
-                plain_len, hex, plain_len > dump ? " ..." : "");
+        char hex[512];
+        ue_nas_trace_hex(hex, sizeof(hex), buf + 7, plain_len, 96,
+                         ue_nas_is_aka_answer(plain, plain_len), 3);
+        LOG_TRC(NAS, "UL protected NAS plain len=%zu hex=%s", plain_len, hex);
     }
 
     /* Cipher the payload only for ciphered SHT values. */
@@ -901,15 +923,12 @@ int ue_nas_security_protect_with_sht(uint8_t *buf, size_t buf_len,
             sht, (unsigned)count, (unsigned)sqn_byte,
             (unsigned)ctx->int_alg, (unsigned)ctx->enc_alg, (unsigned)mac);
     {
-        size_t i;
-        size_t dump = total < 120 ? total : 120;
-        char hex[640] = "";
-        int hpos = 0;
-        for (i = 0; i < dump && hpos < (int)sizeof(hex) - 4; i++)
-            hpos += snprintf(hex + hpos, sizeof(hex) - (size_t)hpos,
-                             "%s%02x", i ? " " : "", buf[i]);
-        LOG_TRC(NAS, "UL protected NAS pdu len=%zu hex=%s%s",
-                total, hex, total > dump ? " ..." : "");
+        char hex[640];
+        /* Unciphered (NEA0 or integrity only), its payload is the plain
+         * message: an AKA answer shows its security header only. */
+        ue_nas_trace_hex(hex, sizeof(hex), buf, total, 120,
+                         ue_nas_is_aka_answer(plain, plain_len), 7);
+        LOG_TRC(NAS, "UL protected NAS pdu len=%zu hex=%s", total, hex);
     }
 
     /* Increment uplink COUNT */

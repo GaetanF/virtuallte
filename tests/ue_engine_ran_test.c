@@ -108,6 +108,7 @@
 #include "../src/ue_engine/ue_guti.h"
 #include "../src/ue_engine/ue_network_adapter.h"
 #include "../src/ue_engine/ue_types.h"
+#include "../src/common/log.h"
 #include "../src/ue_engine/ue_usim_state.h"
 /* The network side of a resynchronisation (TS 33.102 §6.3.5), to check
  * the UE's AUTS: fake_core's HSS. */
@@ -7859,6 +7860,82 @@ static void f6_assert_current_is(struct engine_rig *r, struct rig_sec *s,
  * 24501.txt:1124) and with a protected one (after the kept context
  * verified the network's downlink).
  */
+/* "%02x %02x ..." of the first n octets, as the TRACE dumps print them. */
+static void aka_hex_spaced(const uint8_t *b, size_t n, char *out, size_t cap)
+{
+    size_t i;
+    int pos = 0;
+
+    out[0] = '\0';
+    for (i = 0; i < n && pos >= 0 && (size_t)pos + 4 < cap; i++)
+        pos += snprintf(out + pos, cap - (size_t)pos, "%s%02x", i ? " " : "", b[i]);
+}
+
+/* No secret of an AKA answer in any log line, TRACE included: neither the
+ * RES* of a re-authentication on the connection nor the AUTS of a #21 (the
+ * owner's rule: no K, OPc, CK, IK, RES, KAUSF, keys in any log level). */
+static void test_nas_aka_answers_not_in_trace_logs(void)
+{
+    static struct engine_rig r;
+    static char logbuf[1 << 21];
+    struct rig_sec s;
+    struct ue_nas_keys nk, nk0;
+    uint8_t dl[64], plain[128], auts[14];
+    char path[PATH_MAX], h[3][64];
+    int n, before, saved, fd;
+    ssize_t got;
+
+    rig_init(&r, "208010123456789");
+    assert(rig_register(&r, &s));
+    assert(snprintf(path, sizeof(path), "%s/aka-trace.log", r.usim_tt.root) <
+           (int)sizeof(path));
+    fflush(stderr);
+    saved = dup(2);
+    fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    assert(saved >= 0 && fd >= 0);
+    dup2(fd, 2);
+    close(fd);
+    log_set_level(LOG_LVL_TRACE);
+
+    /* A re-authentication on the connection: RES* under the current
+     * context. Then the first challenge again: #21 with an AUTS. */
+    f6_reauth_connected(&r, &s, 1, 1, &nk);
+    n = nas_rig_auth_request(r.e.ctx.cfg.sim.imsi, 0, 2, &nk0, dl, sizeof(dl));
+    before = r.ul_nas;
+    send_protected_settle(&r, &s, dl, (size_t)n);
+    assert(rig_wait_ul(&r, before, 3000));
+    n = rig_unprotect_ul(&r, &s, plain, sizeof(plain));
+
+    log_set_level(LOG_LVL_INFO);
+    fflush(stderr);
+    dup2(saved, 2);
+    close(saved);
+    assert(n == 20 && ul_is(plain, n, 0x59) && plain[3] == 0x15);
+    memcpy(auts, plain + 6, sizeof(auts));
+
+    fd = open(path, O_RDONLY);
+    assert(fd >= 0);
+    got = read(fd, logbuf, sizeof(logbuf) - 1);
+    close(fd);
+    assert(got > 0);
+    logbuf[got] = '\0';
+    aka_hex_spaced(nk.res_star, 8, h[0], sizeof(h[0]));
+    aka_hex_spaced(nk.res_star + 8, 8, h[1], sizeof(h[1]));
+    aka_hex_spaced(auts, 8, h[2], sizeof(h[2]));
+    printf("  TRACE log %zd bytes: RES* half 1 %s, half 2 %s, AUTS %s; "
+           "redaction notes %s\n", got,
+           strstr(logbuf, h[0]) ? "FOUND" : "absent",
+           strstr(logbuf, h[1]) ? "FOUND" : "absent",
+           strstr(logbuf, h[2]) ? "FOUND" : "absent",
+           strstr(logbuf, "[AKA parameters not logged]") ? "present" : "absent");
+    assert(strstr(logbuf, "UL protected NAS plain") != NULL);   /* TRACE ran */
+    assert(!strstr(logbuf, h[0]) && !strstr(logbuf, h[1]) && !strstr(logbuf, h[2]));
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  no RES* or AUTS in TRACE logs ok\n");
+}
+
 static void test_nas_new_keys_not_used_before_smc(void)
 {
     static struct engine_rig r;
@@ -8173,6 +8250,7 @@ static void run_aka_usim_tests(void)
     AKA_RUN(test_nas_state_io_failure_then_fresh_challenge_accepted);
     AKA_RUN(test_nas_lock_replaced_at_lease_then_replay_sends_nothing);
     AKA_RUN(test_nas_lock_replaced_undetected_sends_nothing);
+    AKA_RUN(test_nas_aka_answers_not_in_trace_logs);
     AKA_RUN(test_nas_missing_state_refuses_aka);
     AKA_RUN(test_nas_new_keys_not_used_before_smc);
     AKA_RUN(test_radio_off_between_auth_and_smc_keeps_no_mixed_context);
