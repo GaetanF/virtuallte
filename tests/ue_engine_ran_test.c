@@ -5449,7 +5449,9 @@ static void ast_assert_stored(struct engine_rig *r, const uint8_t *nas,
 /*
  * §5.4.1.3.3 (24501.txt:5076) stores the RAND with the RES* when the UE
  * answers; a challenge the UE does not answer (MAC failure #20, SQN out of
- * range #21) leaves nothing stored and nothing of its RAND in the context.
+ * range #21) leaves nothing stored and nothing of its RAND in a context.
+ * The RAND of an answered challenge is in its partial context, the
+ * non-current one, never in the current context (NR-F6).
  */
 static void test_res_stored_after_success_only(void)
 {
@@ -5462,35 +5464,39 @@ static void test_res_stored_after_success_only(void)
     l0 = ast_request(&r, 0, 0, &k0, n0);
     l1 = ast_request(&r, 1, 1, &k1, n1);
 
-    /* MAC failure: #20, nothing stored, RAND not taken into the context. */
+    /* MAC failure: #20, nothing stored, RAND not taken into a context. */
     memcpy(bad, n0, (size_t)l0);
     bad[AST_MAC_AT] ^= 0x01;
     assert(ast_send(&r, bad, l0) == 0x59);
     assert(r.last_ul_nas[3] == 0x14);
     assert(!r.e.ctx.auth_stored.valid);
+    assert(!r.e.ctx.nas_sec_non_current_valid);
     assert(!memcmp(r.e.ctx.nas_sec.rand, (uint8_t[16]){0}, 16));
 
     /* Accepted: the Response carries RES*, and RAND, AUTN, ngKSI, RES*
-     * are stored. */
+     * are stored; the RAND is the partial context's. */
     assert(ast_send(&r, n0, l0) == 0x57);
     ast_assert_stored(&r, n0, &k0);
-    memcpy(rand_before, r.e.ctx.nas_sec.rand, 16);
+    assert(r.e.ctx.nas_sec_non_current_valid);
+    memcpy(rand_before, r.e.ctx.nas_sec_non_current.rand, 16);
     assert(!memcmp(rand_before, n0 + AST_RAND_AT, 16));
+    assert(!memcmp(r.e.ctx.nas_sec.rand, (uint8_t[16]){0}, 16));
 
     /* A later challenge that fails does not become the stored one and does
-     * not leave its RAND in the context. */
+     * not leave its RAND in a context. */
     memcpy(bad, n1, (size_t)l1);
     bad[AST_MAC_AT] ^= 0x01;
     assert(ast_send(&r, bad, l1) == 0x59);
     assert(!r.e.ctx.auth_stored.valid);
-    assert(!memcmp(r.e.ctx.nas_sec.rand, rand_before, 16));
+    assert(!memcmp(r.e.ctx.nas_sec_non_current.rand, rand_before, 16));
+    assert(!memcmp(r.e.ctx.nas_sec.rand, (uint8_t[16]){0}, 16));
 
     /* SQN behind (#21): run 1 accepted, then run 0 (a lower SQN). */
     assert(ast_send(&r, n1, l1) == 0x57);
     ast_assert_stored(&r, n1, &k1);
     assert(ast_send(&r, n0, l0) == 0x59 && r.last_ul_nas[3] == 0x15);
     assert(!r.e.ctx.auth_stored.valid);
-    assert(!memcmp(r.e.ctx.nas_sec.rand, n1 + AST_RAND_AT, 16));
+    assert(!memcmp(r.e.ctx.nas_sec_non_current.rand, n1 + AST_RAND_AT, 16));
 
     (void)ue_engine_set_radio(&r.e, false);
     rig_deinit(&r);
@@ -7160,6 +7166,11 @@ static void test_usim_gate_drops_auth_request_on_connection(void)
 /* --- NR1b-2: 5G AKA on the durable USIM state (design §9.8) ------------- */
 
 static void update_on_new_connection(struct engine_rig *r, struct rig_sec *s);
+static void send_smc(struct engine_rig *r, struct rig_sec *s, uint8_t algs,
+                     uint8_t ngksi, const uint8_t *caps, size_t caps_len,
+                     bool flip_mac);
+/* What the UE advertises (§9.11.3.54), as ue_caps further down. */
+static const uint8_t f6_ue_caps[] = { 0xa0, 0xa0 };
 
 static uint64_t aka_sqn48(const uint8_t s[6])
 {
@@ -7615,6 +7626,334 @@ static void test_nas_missing_state_refuses_aka(void)
     printf("  no USIM state, no AKA ok\n");
 }
 
+
+/* --- NR-F6: no key of a new authentication before its SMC ---------------- */
+
+/* At the last step of the state write: whether the new partial context is
+ * installed already, and whether the current context (arg, a copy taken
+ * before the challenge) is unchanged. */
+static bool g_aka_hook_current_same;
+
+static void aka_order_hook_keys(int op, void *arg)
+{
+    if (op != UT_STATE_DIR_SYNC || !g_aka_hook_rig)
+        return;
+    g_aka_hook_hits++;
+    g_aka_hook_non_current = g_aka_hook_rig->e.ctx.nas_sec_non_current_valid;
+    {
+        const struct ue_nas_security_ctx *was = arg, *now =
+            &g_aka_hook_rig->e.ctx.nas_sec;
+
+        /* Its COUNTs move with the protected challenge; its keys, its
+         * Milenage results and RAND must not. */
+        g_aka_hook_current_same =
+            now->ngksi == was->ngksi &&
+            !memcmp(&now->keys, &was->keys, sizeof(now->keys)) &&
+            !memcmp(&now->milenage, &was->milenage, sizeof(now->milenage)) &&
+            !memcmp(now->rand, was->rand, sizeof(now->rand));
+    }
+}
+
+/* The network re-authenticates a registered UE on its connection: run
+ * run, ngKSI ngksi, sent protected with the current context s; the
+ * Authentication Response comes back protected with that same context
+ * (TS 24.501 §4.4.2.6; secure exchange: integrity protected and
+ * ciphered) and carries the new RES*. nk gets the new keys. */
+static void f6_reauth_connected(struct engine_rig *r, struct rig_sec *s,
+                                unsigned run, uint8_t ngksi,
+                                struct ue_nas_keys *nk)
+{
+    uint8_t dl[64], plain[128];
+    int n, before;
+
+    n = nas_rig_auth_request(r->e.ctx.cfg.sim.imsi, run, ngksi, nk, dl,
+                             sizeof(dl));
+    assert(n == 42);
+    before = r->ul_nas;
+    send_protected_settle(r, s, dl, (size_t)n);
+    assert(rig_wait_ul(r, before, 3000));
+    printf("  re-authentication on the connection: response sht=0x%02x\n",
+           r->last_ul_nas[1]);
+    assert(r->last_ul_nas[1] == NAS_RIG_SHT_INT_CIPH);
+    n = rig_unprotect_ul(r, s, plain, sizeof(plain));
+    assert(n == 21 && ul_is(plain, n, 0x57) &&
+           memcmp(plain + 5, nk->res_star, 16) == 0);
+}
+
+/* The UE's current context is still the one s holds: same ngKSI, same
+ * K_AMF and K_NASint, and a protected Identity Request under s is
+ * verified and answered under s. */
+static void f6_assert_current_is(struct engine_rig *r, struct rig_sec *s,
+                                 uint8_t ngksi)
+{
+    uint8_t req[8];
+    int n = nb_identity_request(req, sizeof(req), 1);
+
+    assert(r->e.ctx.nas_sec.active && r->e.ctx.nas_sec.ngksi == ngksi);
+    assert(!memcmp(r->e.ctx.nas_sec.keys.kamf, s->keys.kamf, 32));
+    assert(!memcmp(r->e.ctx.nas_sec.keys.knas_int, s->keys.knas_int, 16));
+    assert(n > 0);
+    assert_control_answered(r, s, r->ul_nas, req, (size_t)n, 0x5c);
+}
+
+/*
+ * NR-F6. 24501.txt:5058: the AMF "shall initiate a security mode control
+ * procedure ... to take the new partial native 5G NAS security context
+ * into use"; 937: a context is taken into use when the AMF initiates a
+ * security mode control procedure; 944: after a re-authentication the UE
+ * has a current context and a non-current one "not yet taken into use".
+ * So a new authentication leaves the current context as it is until its
+ * Security Mode Command: the Authentication Response is protected with the
+ * current context, and so is everything up to the SMC; the SMC takes the
+ * new one into use (UL COUNT 0, SHT 4). Three ways in: on the connection
+ * of a registered UE (protected request), and after a radio off/on that
+ * kept the context, with a plain request (before secure exchange,
+ * 24501.txt:1124) and with a protected one (after the kept context
+ * verified the network's downlink).
+ */
+static void test_nas_new_keys_not_used_before_smc(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s, s2;
+    struct ue_nas_keys nk;
+    uint8_t dl[64], plain[256];
+    int n, before;
+
+    /* 1. Registered, re-authenticated on the connection. */
+    rig_init(&r, "208010123456789");
+    assert(rig_register(&r, &s));
+    f6_reauth_connected(&r, &s, 1, 1, &nk);
+    assert(r.e.ctx.nas_sec_non_current_valid &&
+           r.e.ctx.nas_sec_non_current.ngksi == 1 &&
+           !memcmp(r.e.ctx.nas_sec_non_current.keys.kamf, nk.kamf, 32));
+    f6_assert_current_is(&r, &s, 0);
+    /* The SMC under ngKSI 1 takes the new context into use. */
+    memset(&s2, 0, sizeof(s2));
+    s2.keys = nk;
+    s2.nia = UE_NIA2;
+    s2.nea = UE_NEA2;
+    assert(nas_rig_select_algs(&s2.keys, s2.nia, s2.nea) == 0);
+    before = r.ul_nas;
+    send_smc(&r, &s2, (uint8_t)((UE_NEA2 << 4) | UE_NIA2), 1, f6_ue_caps,
+             sizeof(f6_ue_caps), false);
+    s2.dl_count++;
+    assert(rig_wait_ul(&r, before, 3000));
+    assert(r.last_ul_nas[1] == NAS_RIG_SHT_INT_CIPH_NEW_CTX);
+    n = rig_unprotect_ul(&r, &s2, plain, sizeof(plain));
+    assert(n >= 3 && ul_is(plain, n, 0x5e) && s2.ul_count_seen == 0);
+    assert(r.e.ctx.nas_sec.ngksi == 1 && !r.e.ctx.nas_sec_non_current_valid &&
+           !memcmp(r.e.ctx.nas_sec.keys.kamf, nk.kamf, 32));
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  on the connection: old keys until the SMC ok\n");
+
+    /* 2. Radio off/on with the context kept, plain request. */
+    rig_init(&r, "208010123456789");
+    assert(rig_register(&r, &s));
+    assert(ue_engine_set_radio(&r.e, false) == 0);
+    (void)rig_pump(&r, 500, NULL);
+    setups_wanted = r.setup_completes + 1;
+    r.answer_setup = true;
+    assert(ue_engine_set_radio(&r.e, true) == 0);
+    assert(rig_pump(&r, 5000, setups_reached));
+    (void)rig_settle(&r);
+    assert(rig_unprotect_ul_pdu(&s, r.last_setup_nas, r.last_setup_nas_len,
+                                plain, sizeof(plain)) > 0);
+    n = nas_rig_auth_request(r.e.ctx.cfg.sim.imsi, 1, 1, &nk, dl, sizeof(dl));
+    before = r.ul_nas;
+    rig_send_dl_nas(&r, dl, (size_t)n);
+    assert(rig_wait_ul(&r, before, 3000));
+    printf("  after a radio cycle, plain request: response sht=0x%02x\n",
+           r.last_ul_nas[1]);
+    assert(r.last_ul_nas[1] == NAS_RIG_SHT_INT);
+    n = rig_unprotect_ul(&r, &s, plain, sizeof(plain));
+    assert(n == 21 && ul_is(plain, n, 0x57) &&
+           memcmp(plain + 5, nk.res_star, 16) == 0);
+    assert(r.e.ctx.nas_sec.ngksi == 0 &&
+           !memcmp(r.e.ctx.nas_sec.keys.kamf, s.keys.kamf, 32));
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  after a radio cycle, plain request: MAC under the kept "
+           "context ok\n");
+
+    /* 3. Radio off/on, the network verifies the request, then a
+     * protected request under the kept context. */
+    rig_init(&r, "208010123456789");
+    assert(rig_register(&r, &s));
+    assert(ue_engine_set_radio(&r.e, false) == 0);
+    (void)rig_pump(&r, 500, NULL);
+    setups_wanted = r.setup_completes + 1;
+    r.answer_setup = true;
+    assert(ue_engine_set_radio(&r.e, true) == 0);
+    assert(rig_pump(&r, 5000, setups_reached));
+    (void)rig_settle(&r);
+    assert(rig_unprotect_ul_pdu(&s, r.last_setup_nas, r.last_setup_nas_len,
+                                plain, sizeof(plain)) > 0);
+    f6_reauth_connected(&r, &s, 1, 1, &nk);
+    f6_assert_current_is(&r, &s, 0);
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  after a radio cycle, protected request: MAC under the kept "
+           "context ok\n");
+    printf("  no new NAS key before the Security Mode Command ok\n");
+}
+
+/*
+ * NR-F6, the window between the Authentication Response and the SMC: a
+ * radio off there. The partial context goes (only the current one is
+ * stored at switch-off, 24501.txt:968), and the current one stays whole:
+ * its ngKSI with its own keys, never the old ngKSI with the new keys. The
+ * Registration Request after radio on is protected with it and verifies
+ * under the network's current context.
+ */
+static void test_radio_off_between_auth_and_smc_keeps_no_mixed_context(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    struct ue_nas_keys nk;
+    uint8_t plain[256];
+
+    rig_init(&r, "208010123456789");
+    assert(rig_register(&r, &s));
+    f6_reauth_connected(&r, &s, 1, 1, &nk);
+    assert(ue_engine_set_radio(&r.e, false) == 0);
+    (void)rig_pump(&r, 500, NULL);
+    printf("  radio off before the SMC: ngksi=%u non_current=%d\n",
+           (unsigned)r.e.ctx.nas_sec.ngksi,
+           (int)r.e.ctx.nas_sec_non_current_valid);
+    assert(r.e.ctx.nas_sec.active && r.e.ctx.nas_sec.ngksi == 0);
+    assert(!memcmp(r.e.ctx.nas_sec.keys.kamf, s.keys.kamf, 32));
+    assert(!memcmp(r.e.ctx.nas_sec.keys.knas_int, s.keys.knas_int, 16));
+    assert(!r.e.ctx.nas_sec_non_current_valid);
+    assert(!r.e.ctx.auth_stored.valid);
+
+    setups_wanted = r.setup_completes + 1;
+    r.answer_setup = true;
+    assert(ue_engine_set_radio(&r.e, true) == 0);
+    assert(rig_pump(&r, 5000, setups_reached));
+    assert(r.last_setup_nas[1] == NAS_RIG_SHT_INT);
+    assert(rig_unprotect_ul_pdu(&s, r.last_setup_nas, r.last_setup_nas_len,
+                                plain, sizeof(plain)) > 0);
+    assert(((r.last_setup_nas[7 + 3] >> 4) & 7) == 0);    /* ngKSI 0 */
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  a radio off between the response and the SMC leaves no "
+           "mixed context ok\n");
+}
+
+/*
+ * Design §9.8 steps 4 and 7: the challenge is recorded durably before any
+ * key derived from it is installed or used. When the state file is renamed
+ * into place, the UE has no new partial context and its current context
+ * is unchanged; after it, the new context is there.
+ */
+static void test_nas_accept_before_first_key_use(void)
+{
+    static struct engine_rig r;
+    static struct ue_nas_security_ctx snap;
+    struct rig_sec s;
+    struct ue_nas_keys nk;
+
+    rig_init(&r, "208010123456789");
+    assert(rig_register(&r, &s));
+    snap = r.e.ctx.nas_sec;
+    g_aka_hook_rig = &r;
+    g_aka_hook_hits = 0;
+    g_aka_hook_non_current = true;
+    usim_test_set_hook(aka_order_hook_keys, &snap);
+    f6_reauth_connected(&r, &s, 1, 1, &nk);
+    usim_test_set_hook(NULL, NULL);
+    g_aka_hook_rig = NULL;
+    printf("  at the state write: hits=%d non_current=%d current_same=%d\n",
+           g_aka_hook_hits, (int)g_aka_hook_non_current,
+           (int)g_aka_hook_current_same);
+    assert(g_aka_hook_hits == 1);
+    assert(!g_aka_hook_non_current && g_aka_hook_current_same);
+    assert(r.e.ctx.nas_sec_non_current_valid &&
+           !memcmp(r.e.ctx.nas_sec_non_current.keys.kamf, nk.kamf, 32));
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  the USIM state is recorded before the first key use ok\n");
+}
+
+/*
+ * Design §9.8 step 1, "never reset the NAS counters on a retransmission":
+ * the stored answer to a re-authentication goes protected with the current
+ * context at its next UL COUNT; the partial context is not re-made (its
+ * COUNTs and keys as they were) and the current one's COUNTs go on.
+ */
+static void test_nas_shortcut_resets_no_count(void)
+{
+    static struct engine_rig r;
+    static struct ue_nas_security_ctx nc_snap;
+    struct rig_sec s;
+    struct ue_nas_keys nk;
+    uint8_t dl[64], plain[128];
+    uint32_t ul_before, dl_before;
+    const int *ops;
+    int n, before;
+
+    rig_init(&r, "208010123456789");
+    assert(rig_register(&r, &s));
+    n = nas_rig_auth_request(r.e.ctx.cfg.sim.imsi, 1, 1, &nk, dl, sizeof(dl));
+    before = r.ul_nas;
+    send_protected_settle(&r, &s, dl, (size_t)n);
+    assert(rig_wait_ul(&r, before, 3000));
+    assert(rig_unprotect_ul(&r, &s, plain, sizeof(plain)) == 21);
+    nc_snap = r.e.ctx.nas_sec_non_current;
+    ul_before = ue_nas_count_value(&r.e.ctx.nas_sec.ul_count);
+    dl_before = ue_nas_count_value(&r.e.ctx.nas_sec.dl_count);
+    usim_test_reset();
+
+    /* The network's retransmission, at its next DL COUNT. */
+    before = r.ul_nas;
+    send_protected_settle(&r, &s, dl, (size_t)n);
+    assert(rig_wait_ul(&r, before, 3000));
+    n = rig_unprotect_ul(&r, &s, plain, sizeof(plain));
+    printf("  stored answer: ul %u -> %u, dl %u -> %u, steps=%zu\n",
+           ul_before, ue_nas_count_value(&r.e.ctx.nas_sec.ul_count),
+           dl_before, ue_nas_count_value(&r.e.ctx.nas_sec.dl_count),
+           usim_test_trace(&ops));
+    assert(n == 21 && ul_is(plain, n, 0x57) &&
+           !memcmp(plain + 5, nk.res_star, 16));
+    assert(ue_nas_count_value(&r.e.ctx.nas_sec.ul_count) == ul_before + 1);
+    assert(ue_nas_count_value(&r.e.ctx.nas_sec.dl_count) == dl_before + 1);
+    assert(!memcmp(&nc_snap, &r.e.ctx.nas_sec_non_current, sizeof(nc_snap)));
+    assert(usim_test_trace(&ops) == 0);
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  the stored answer resets no NAS COUNT ok\n");
+}
+
+
+/*
+ * Design §9.8, "never answer from an invalidated context": the stored
+ * answer is for the partial context its challenge made. Once that context
+ * is deleted (a deletion of the 5G NAS security contexts that keeps the
+ * registration), the retransmission is not answered from the store: it
+ * goes to the USIM, whose recorded SQN makes it a replay (#21).
+ */
+static void test_nas_shortcut_not_from_deleted_context(void)
+{
+    static struct engine_rig r;
+    struct ue_nas_keys k;
+    uint8_t n0[64];
+    int l;
+
+    ast_start(&r);
+    l = ast_request(&r, 0, 0, &k, n0);
+    assert(ast_send(&r, n0, l) == 0x57);
+    ast_assert_stored(&r, n0, &k);
+    ue_engine_test_delete_security_context(&r.e);
+    assert(!r.e.ctx.nas_sec_non_current_valid);
+    assert(ast_send(&r, n0, l) == 0x59 && r.last_ul_nas[3] == 0x15);
+    assert(!r.e.ctx.auth_stored.valid);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  no stored answer once its context is deleted ok\n");
+}
+
 static void run_aka_usim_tests(void)
 {
     const char *one = getenv("RAN_TEST_AKA_ONE");
@@ -7628,6 +7967,11 @@ static void run_aka_usim_tests(void)
     AKA_RUN(test_nas_state_io_failure_sends_nothing);
     AKA_RUN(test_nas_state_io_failure_then_retransmit_sends_nothing);
     AKA_RUN(test_nas_missing_state_refuses_aka);
+    AKA_RUN(test_nas_new_keys_not_used_before_smc);
+    AKA_RUN(test_radio_off_between_auth_and_smc_keeps_no_mixed_context);
+    AKA_RUN(test_nas_accept_before_first_key_use);
+    AKA_RUN(test_nas_shortcut_resets_no_count);
+    AKA_RUN(test_nas_shortcut_not_from_deleted_context);
 #undef AKA_RUN
 }
 
@@ -9008,8 +9352,8 @@ static void test_secctx_new_smc(void)
     s2.nea = UE_NEA2;
     assert(nas_rig_select_algs(&s2.keys, s2.nia, s2.nea) == 0);
     before = r.ul_nas;
-    send_smc(&r, &s2, (uint8_t)((UE_NEA2 << 4) | UE_NIA2), 1, ue_caps,
-             sizeof(ue_caps), false);
+    send_smc(&r, &s2, (uint8_t)((UE_NEA2 << 4) | UE_NIA2), 1, f6_ue_caps,
+             sizeof(f6_ue_caps), false);
     s2.dl_count++;
     assert(rig_wait_ul(&r, before, 3000));
     assert(r.last_ul_nas[1] == NAS_RIG_SHT_INT_CIPH_NEW_CTX);
@@ -9933,8 +10277,8 @@ static void test_smc_after_aka_new_ngksi_takes_new_context(void)
     s2.nea = UE_NEA2;
     assert(nas_rig_select_algs(&s2.keys, s2.nia, s2.nea) == 0);
     before = r.ul_nas;
-    send_smc(&r, &s2, (uint8_t)((UE_NEA2 << 4) | UE_NIA2), 1, ue_caps,
-             sizeof(ue_caps), false);
+    send_smc(&r, &s2, (uint8_t)((UE_NEA2 << 4) | UE_NIA2), 1, f6_ue_caps,
+             sizeof(f6_ue_caps), false);
     s2.dl_count++;
     assert(rig_wait_ul(&r, before, 3000));
     n = rig_unprotect_ul(&r, &s2, plain, sizeof(plain));

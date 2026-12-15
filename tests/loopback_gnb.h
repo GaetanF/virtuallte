@@ -340,6 +340,18 @@ static inline int loopback_gnb_extract_setup_complete_nas(const uint8_t *rrc,
  *                at the most: erased at 2000 to 3200 ms. Those times are
  *                real ms (the transport's clock), checked as the gNB serves.
  */
+/* The rig core's side of a 5G NAS security context (helpers below). */
+struct rig_sec {
+    struct ue_nas_keys keys;     /* K_AMF, K_NASint, K_NASenc as the UE derives them */
+    uint8_t nia, nea;            /* the algorithms the SMC selected */
+    uint32_t dl_count;           /* next DL NAS COUNT the rig uses */
+    uint32_t ul_count_seen;      /* last UL COUNT verified (valid if ul_seen) */
+    bool ul_seen;
+    uint8_t last_dl[512];        /* for replay */
+    size_t last_dl_len;
+    bool active;                 /* Security Mode Complete verified */
+};
+
 struct engine_rig {
     struct ue_engine e;
     struct loopback_gnb gnb;
@@ -457,6 +469,11 @@ int ul_data_pdus, last_ul_data_psi;
      * engine; closed and removed by rig_deinit. */
     struct usim_tt usim_tt;
     struct usim_state *usim;
+    /* The rig core's current context: the last one rig_establish_security
+     * took into use. A new authentication's response, from a UE that kept
+     * its context, is checked under it. */
+    struct rig_sec sec_kept;
+    bool sec_kept_valid;
 };
 
 #define ENGINE_RIG_STI 0x1122334455667788ull
@@ -1106,16 +1123,7 @@ static inline bool rig_run_until(struct engine_rig *r, uint64_t virtual_ms,
  *   rig_unprotect_ul_pdu    the same for any uplink NAS PDU, such as the
  *                           one of an RRCSetupComplete (last_setup_nas).
  */
-struct rig_sec {
-    struct ue_nas_keys keys;     /* K_AMF, K_NASint, K_NASenc as the UE derives them */
-    uint8_t nia, nea;            /* the algorithms the SMC selected */
-    uint32_t dl_count;           /* next DL NAS COUNT the rig uses */
-    uint32_t ul_count_seen;      /* last UL COUNT verified (valid if ul_seen) */
-    bool ul_seen;
-    uint8_t last_dl[512];        /* for replay */
-    size_t last_dl_len;
-    bool active;                 /* Security Mode Complete verified */
-};
+/* struct rig_sec: above, before struct engine_rig, which keeps one. */
 
 static inline bool rig_ul_target_reached(struct engine_rig *r)
 {
@@ -1222,7 +1230,8 @@ static inline bool rig_establish_security(struct engine_rig *r,
                                           struct rig_sec *s, uint8_t nia,
                                           uint8_t nea)
 {
-    uint8_t nas[128], plain[128];
+    uint8_t nas[128], plain[128], resp_plain[128];
+    struct rig_sec kept;
     const uint8_t *resp;
     int n, before, resp_len;
     unsigned run;
@@ -1245,7 +1254,6 @@ static inline bool rig_establish_security(struct engine_rig *r,
     assert(strcmp(r->e.ctx.cfg.network.mcc, "208") == 0);
     assert(strcmp(r->e.ctx.cfg.network.mnc, "01") == 0);
 
-    memset(s, 0, sizeof(*s));
     if (r->setup_completes == 0) {
         r->answer_setup = true;
         if (ue_engine_set_radio(&r->e, true) != 0 ||
@@ -1258,16 +1266,17 @@ static inline bool rig_establish_security(struct engine_rig *r,
     /* A UE that kept a current context (a radio off/on keeps it, task
      * NR1b-R) protects its answer with it (TS 24.501 §4.4.2.6: the
      * authentication messages are "integrity protected and ciphered using
-     * the current 5G NAS security context, if any"). The rig reads the inner
-     * message of an integrity-protected answer (SHT 1, not ciphered) and
-     * leaves its MAC unchecked. The operative reason is NR-F6 (ledger
-     * nr-trace.md, 2026-12-14): the UE derives the new keys into its current
-     * context before the SMC, so the MAC is made with the new keys and would
-     * fail under the kept context. Skipping it models an AMF that processes
-     * an Authentication Response whose MAC fails (24501.txt:1124-1133, before
-     * secure exchange is established). Fixed by NR1b-2; the check returns
-     * there. A UE with no context must answer plain. */
+     * the current 5G NAS security context, if any"); the new context is
+     * taken into use only by the SMC (24501.txt:5058, NR-F6). The rig checks
+     * the answer's MAC under its own current context, the one it last took
+     * into use (s, the caller's, may be anything: it is the output). A UE
+     * with no context must answer plain. */
     had_ctx = r->e.ctx.nas_sec.active;
+    if (r->sec_kept_valid)
+        kept = r->sec_kept;
+    else
+        memset(&kept, 0, sizeof(kept));
+    memset(s, 0, sizeof(*s));
     run = r->auth_runs++;
     ngksi = (uint8_t)(run % 7);
     n = nas_rig_auth_request(r->e.ctx.cfg.sim.imsi, run, ngksi, &s->keys, nas,
@@ -1281,10 +1290,28 @@ static inline bool rig_establish_security(struct engine_rig *r,
     }
     resp = r->last_ul_nas;
     resp_len = r->last_ul_nas_len;
-    if (had_ctx && resp_len == 28 && resp[0] == 0x7e &&
-        resp[1] == NAS_RIG_SHT_INT) {
-        resp += 7;
-        resp_len -= 7;
+    if (had_ctx) {
+        if (!kept.active ||
+            (r->last_ul_nas[1] != NAS_RIG_SHT_INT &&
+             r->last_ul_nas[1] != NAS_RIG_SHT_INT_CIPH)) {
+            fprintf(stderr, "engine rig: Authentication Response not "
+                    "protected with a current context (sht 0x%02x)\n",
+                    r->last_ul_nas[1]);
+            return false;
+        }
+        resp_len = rig_unprotect_ul_pdu(&kept, r->last_ul_nas,
+                                        (size_t)r->last_ul_nas_len,
+                                        resp_plain, sizeof(resp_plain));
+        if (resp_len < 0) {
+            fprintf(stderr, "engine rig: Authentication Response MAC not "
+                    "verified under the current context (sht 0x%02x, sqn "
+                    "%u, last UL COUNT %u, nia %u nea %u)\n",
+                    r->last_ul_nas[1], r->last_ul_nas[6],
+                    (unsigned)kept.ul_count_seen, kept.nia, kept.nea);
+            return false;
+        }
+        resp = resp_plain;
+        r->sec_kept = kept;
     }
     /* Authentication Response (TS 24.501 §8.2.2.1), plain: 7e 00 57, then
      * the Authentication response parameter (§9.11.3.17, TLV 2d 10 RES*). */
@@ -1345,6 +1372,8 @@ static inline bool rig_establish_security(struct engine_rig *r,
         return false;
     }
     s->active = true;
+    r->sec_kept = *s;
+    r->sec_kept_valid = true;
     return true;
 }
 

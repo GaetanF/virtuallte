@@ -4648,44 +4648,41 @@ static void engine_process_nas_event(struct ue_context *ctx,
             break;
         }
 
-        /* Accept this challenge: its RAND, SQN xor AK, ABBA and keys enter
-         * the context, and its ngKSI is recorded. */
-        ctx->nas_sec.milenage = milenage;
-        ctx->nas_sec.keys = keys;
+        /*
+         * NR-F6: the partial native 5G NAS security context of this
+         * challenge (24501.txt:5056: its RAND, SQN xor AK, ABBA and keys)
+         * becomes the non-current one, kept, not used. The current context
+         * stays as it is, keys and ngKSI, until the Security Mode Command
+         * takes the new one into use (5058; 937, 944: design §9.8, step 7,
+         * in the SMC handler). The Authentication Response below and every
+         * message until then are protected with the current context.
+         * The SMC looks the new one up by the ngKSI the network assigned
+         * here (a re-registration after a radio off/on uses 1, not 0); its
+         * NAS COUNTs start at 0.
+         */
+        memset(&ctx->nas_sec_non_current, 0, sizeof(ctx->nas_sec_non_current));
+        ctx->nas_sec_non_current.milenage = milenage;
+        ctx->nas_sec_non_current.keys = keys;
         memset(&milenage, 0, sizeof(milenage));
         memset(&keys, 0, sizeof(keys));
-        memcpy(ctx->nas_sec.rand, event->auth_rand, 16);
-        memcpy(ctx->nas_sec.sqn_xor_ak, event->auth_autn, 6);
-        memcpy(ctx->nas_sec.abba, abba, abba_len);
-        ctx->nas_sec.abba_len = (uint8_t)abba_len;
+        memcpy(ctx->nas_sec_non_current.rand, event->auth_rand, 16);
+        memcpy(ctx->nas_sec_non_current.sqn_xor_ak, event->auth_autn, 6);
+        memcpy(ctx->nas_sec_non_current.abba, abba, abba_len);
+        ctx->nas_sec_non_current.abba_len = (uint8_t)abba_len;
+        ctx->nas_sec_non_current.active = true;
+        ctx->nas_sec_non_current.int_alg = UE_NIA2;
+        ctx->nas_sec_non_current.enc_alg = UE_NEA0;
+        ctx->nas_sec_non_current.bearer = 1;
+        ctx->nas_sec_non_current.ngksi = event->has_ngksi ? event->ngksi : 0;
+        ctx->nas_sec_non_current_valid = true;
         if (event->has_ngksi) {
             ctx->reg_ngksi = event->ngksi;
             ctx->reg_ngksi_valid = true;
         }
 
-        ctx->nas_sec_non_current = ctx->nas_sec;
-        ctx->nas_sec_non_current.active = true;
-        ctx->nas_sec_non_current.int_alg = UE_NIA2;
-        ctx->nas_sec_non_current.enc_alg = UE_NEA0;
-        ctx->nas_sec_non_current.bearer = 1;
-        /*
-         * Key the new (non-current) security context with the ngKSI the network
-         * assigned in this Authentication Request, not a hardcoded 0. The AMF
-         * echoes the same ngKSI in the Security Mode Command, where we look the
-         * context up by ngKSI. The first registration after boot happens to use
-         * ngKSI=0, but a re-registration (e.g. after radio off/on) uses ngKSI=1,
-         * which previously failed with "context not found for ngKSI=1".
-         */
-        ctx->nas_sec_non_current.ngksi = event->has_ngksi ? event->ngksi : 0;
-        ctx->nas_sec_non_current.ul_count.overflow = 0;
-        ctx->nas_sec_non_current.ul_count.sqn = 0;
-        ctx->nas_sec_non_current.dl_count.overflow = 0;
-        ctx->nas_sec_non_current.dl_count.sqn = 0;
-        ctx->nas_sec_non_current_valid = true;
-
-        nas_len = ue_nas_encode_auth_response(nas_buf, sizeof(nas_buf),
-                                              ctx->nas_sec.keys.res_star,
-                                              sizeof(ctx->nas_sec.keys.res_star));
+        nas_len = ue_nas_encode_auth_response(
+            nas_buf, sizeof(nas_buf), ctx->nas_sec_non_current.keys.res_star,
+            sizeof(ctx->nas_sec_non_current.keys.res_star));
         if (nas_len > 0) {
             /*
              * Step 5: the challenge is accepted and recorded: its RAND and
@@ -4693,8 +4690,10 @@ static void engine_process_nas_event(struct ue_context *ctx,
              * that make it the one context the stored answer is for, and
              * T3516 starts, or is reset and restarted. Step 6: the answer.
              */
-            engine_auth_stored_keep(ctx, event, ctx->nas_sec.keys.res_star);
-            LOG_INF(NAS, "Authentication Response sent (RES*=%zu bytes)", sizeof(ctx->nas_sec.keys.res_star));
+            engine_auth_stored_keep(ctx, event,
+                                    ctx->nas_sec_non_current.keys.res_star);
+            LOG_INF(NAS, "Authentication Response sent (RES*=%zu bytes)",
+                    sizeof(ctx->nas_sec_non_current.keys.res_star));
             engine_send_nas_uplink(ctx, nas_buf, nas_len, false);
             /* Validated while T3520 runs, or not: the sequence of failures
              * ends, and the timers the first one stopped start again
@@ -4753,9 +4752,6 @@ static void engine_process_nas_event(struct ue_context *ctx,
                     ctx->dl_sec_hdr_mac, ctx->dl_sec_hdr_sqn);
         }
 
-        LOG_DBG(NAS, "Security Mode Command key derivation ABBA len=%u",
-                (unsigned)ctx->nas_sec.abba_len);
-
         /* The context the command names by its ngKSI. The one 5G AKA has
          * just created comes first: a core that reused the current ngKSI
          * for it (against §5.4.1.3.2, 24501.txt:5063) means the new
@@ -4768,6 +4764,9 @@ static void engine_process_nas_event(struct ue_context *ctx,
             target_ctx = &ctx->nas_sec;
         }
 
+        if (target_ctx)
+            LOG_DBG(NAS, "Security Mode Command key derivation ABBA len=%u",
+                    (unsigned)target_ctx->abba_len);
         if (!target_ctx) {
             LOG_WRN(NAS, "Security Mode Command context not found for ngKSI=%u",
                     (unsigned)ngksi);
