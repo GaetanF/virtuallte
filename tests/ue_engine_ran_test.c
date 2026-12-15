@@ -8585,6 +8585,7 @@ static void test_radio_cycle_keeps_security_context(void)
     uint8_t ngksi;
     int before, n;
     struct ue_nas_count dl;
+    static struct rig_sec s_before;
 
     rig_init(&r, "208010123456789");
     assert(rig_register(&r, &s));
@@ -8622,10 +8623,13 @@ static void test_radio_cycle_keeps_security_context(void)
     assert(r.e.ctx.nas_sec.dl_count.sqn == dl.sqn &&
            r.e.ctx.nas_sec.dl_count.overflow == dl.overflow);
     assert(rig_pump(&r, 5000, setups_reached));
+    /* The request read twice: by the helper, which moves s past its
+     * COUNT, and here, under s as it was before. */
+    s_before = s;
     assert_setup_request_under(&r, &s, prev, ngksi);
-    n = rig_unprotect_ul_pdu(&s, r.last_setup_nas, r.last_setup_nas_len,
-                             plain, sizeof(plain));
-    (void)n;
+    n = rig_unprotect_ul_pdu(&s_before, r.last_setup_nas,
+                             r.last_setup_nas_len, plain, sizeof(plain));
+    assert(n > 3);
     assert((plain[3] & 0x07) == 1);              /* initial registration */
     prev = s.ul_count_seen;
 
