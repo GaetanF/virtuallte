@@ -664,7 +664,11 @@ static int unhex(const char *h, uint8_t *o, int n)
  * Authentication Request with a valid AUTN (Milenage on the configured
  * K/OPc), sent by the configured gNB on a cell the UE has, is dropped: no
  * RLS PDU (no Authentication Response, no RES*), no challenge computed
- * (the crypto channel, on for this test, stays silent), one WARN. */
+ * (the crypto channel, on for this test, stays silent). The UE has no RRC
+ * connection (it starts none without the state), so the DL-DCCH message
+ * is dropped by RRC before NAS (918ce15). The NAS gate itself, on a
+ * connection, is
+ * test_usim_gate_drops_auth_request_on_connection (ue_engine_ran_test). */
 static void test_bridge_refused_ignores_authentication_request(void)
 {
     uint8_t k[16], opc[16], rnd[16], sqn[6] = { 0, 0, 0, 0, 0x10, 0x20 };
@@ -728,8 +732,12 @@ static void test_bridge_refused_ignores_authentication_request(void)
             "%d RLS PDUs from the UE\n", sent, hb, pdus);
     CHECK(sent);
     CHECK(pdus == 0);
-    /* Delivered and dropped: the WARN proves the message reached the UE. */
-    CHECK(strstr(log, "[WRN]") && strstr(log, "Authentication Request dropped"));
+    /* Sent on the UE's cell (its heartbeats answered) and never seen by NAS:
+     * RRC drops it outside a connection (a TRACE line, not asked for here:
+     * at TRACE this test's later stderr lines come out empty when stderr is
+     * a regular file). */
+    CHECK(strstr(log, "Authentication Request received") == NULL);
+    CHECK(strstr(log, "Authentication Request dropped") == NULL);
     CHECK(strstr(log, "Authentication Response") == NULL);
     CHECK(strstr(log, "Authentication Failure") == NULL);
     CHECK(strstr(log, "5G-AKA") == NULL);           /* the challenge line (crypto) */
