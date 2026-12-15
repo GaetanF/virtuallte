@@ -323,6 +323,53 @@ class AuthTest(unittest.TestCase):
         ue.secure = True
         self.reauth_done(ue, rand, ngksi)
 
+    def test_reauth_ul_count_checked(self):
+        """The core checks the UL NAS COUNT of a re-authentication's
+        answers: a replayed count (the one the registration's Security Mode
+        Complete used) is ignored; the Security Mode Complete under the new
+        context must start at 0 (TS 24.501 4.4.3.1: the counts of a new
+        context start at 0)."""
+        core = self.core()
+        ue = core.ue()
+        ue.register()
+        self.assertEqual(ue.ul_count, 1)
+        self.assertEqual(core.cmd("reauth 0"), "ok reauth 1 ue")
+        rand, _, ngksi = ue.challenge_ksi()
+        res, ck, ik, _ = fake_ue.milenage_f2345(ue.k, ue.opc, rand)
+        resp = bytes([0x7e, 0, 0x57, 0x2d, 0x10]) + fake_ue.res_star(ck, ik, rand, res)
+        # Replayed count 0: no Security Mode Command.
+        ue.ul_count = 0
+        ue.send_ul(resp)
+        self.assertIsNone(ue.recv_nas(0.5))
+        self.assertIn("authentication response not under the current "
+                      "context: ignored", core.log())
+        # The next count: answered.
+        ue.ul_count = 1
+        ue.send_ul(resp)
+        nas = ue.recv_nas()
+        self.assertIsNotNone(nas)
+        self.assertEqual(fake_ue.plain_nas(nas)[2], 0x5d)
+        new_int = fake_ue.knas_int(ue.k, ue.opc, rand, ue.sqn_of[rand], ue.imsi)
+        ue.check_mac(nas, new_int)
+        ue.cur_int, ue.secure = new_int, True
+        # A Security Mode Complete under the new context at count 3: ignored.
+        ue.ul_count = 3
+        ue.send_ul(bytes([0x7e, 0, 0x5e]), sht=4)
+        self.assertIsNone(ue.recv_nas(0.3))
+        self.assertIn("security mode complete not under the new context: "
+                      "ignored", core.log())
+        self.assertNotIn("security mode complete under the new context",
+                         core.log())
+        # At count 0: re-authenticated.
+        ue.ul_count = 0
+        ue.send_ul(bytes([0x7e, 0, 0x5e]), sht=4)
+        end = time.monotonic() + 3
+        while ("security mode complete under the new context" not in
+               core.log() and time.monotonic() < end):
+            time.sleep(0.05)
+        self.assertIn("security mode complete under the new context", core.log())
+        self.assertEqual(ngksi, 1)
+
     def test_reauth_arguments(self):
         core = self.core()
         self.assertEqual(core.cmd("reauth"),

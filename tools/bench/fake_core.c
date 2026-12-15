@@ -139,6 +139,7 @@ struct ue {
      * Command on (`keys` protects everything sent until then). */
     struct ue_nas_keys new_keys;
     bool reauth;                /* authenticating again while registered */
+    uint32_t ul_next;           /* the UL NAS COUNT expected next under keys */
     uint8_t seq;
     uint32_t pdu_id;
     bool setup, setup_complete, auth, security;
@@ -385,23 +386,35 @@ static void send_auth(struct ue *u)
     send_auth_ksi(u, true);
 }
 
-/* An uplink NAS message protected with the context of key (NIA2, TS 33.501
- * D.3, direction 0, bearer 1 as the daemon uses). The UL NAS COUNT is
- * known here by its sequence number only: the overflow is tried from 0,
- * a bench connection sends few messages. */
-static bool ul_mac_ok(const uint8_t *nas, size_t len, const uint8_t key[16])
+/* The UL NAS COUNT of a protected uplink with sequence number sn: the
+ * expected one's overflow, one more if sn is below it (TS 24.501 4.4.3.1:
+ * the count only increases, so a replayed or older sequence number lands a
+ * full cycle ahead, where its MAC fails). */
+static uint32_t ul_count_of(const struct ue *u, uint8_t sn)
 {
-    uint32_t mac;
+    uint32_t c = (u->ul_next & ~0xffu) | sn;
+
+    return c < u->ul_next ? c + 0x100 : c;
+}
+
+/* An uplink NAS message protected with the context of key (NIA2, TS 33.501
+ * D.3, direction 0, bearer 1 as the daemon uses), at the UL NAS COUNT that
+ * follows the last one seen: a replay or a count from the past fails. On
+ * success the expected count moves past it. */
+static bool ul_mac_ok(struct ue *u, const uint8_t *nas, size_t len,
+                      const uint8_t key[16])
+{
+    uint32_t mac, count;
 
     if (len < 8 || nas[1] == 0)
         return false;
+    count = ul_count_of(u, nas[6]);
     mac = (uint32_t)nas[2] << 24 | (uint32_t)nas[3] << 16 |
           (uint32_t)nas[4] << 8 | nas[5];
-    for (uint32_t ovf = 0; ovf < 16; ovf++)
-        if (ue_nas_compute_mac(UE_NIA2, ovf << 8 | nas[6], 1, 0, key,
-                               nas + 6, len - 6) == mac)
-            return true;
-    return false;
+    if (ue_nas_compute_mac(UE_NIA2, count, 1, 0, key, nas + 6, len - 6) != mac)
+        return false;
+    u->ul_next = count + 1;
+    return true;
 }
 
 /* An Authentication Failure to the challenge outstanding. */
@@ -802,13 +815,20 @@ static void serve(const uint8_t *wire, size_t n, const struct sockaddr_in *from)
     /* After secure exchange, the answer to a challenge is processed only
      * if it passes the integrity check of the current context (4.4.4.2):
      * the new one is taken into use by the Security Mode Command only
-     * (24501.txt:937, 5058). */
-    if ((plain[2] == NAS_MSG_AUTHENTICATION_FAILURE ||
-         plain[2] == NAS_MSG_AUTHENTICATION_RESPONSE) && !u->auth &&
-        u->security) {
+     * (24501.txt:937, 5058). Other protected uplinks only move the
+     * expected UL NAS COUNT along (not checked). */
+    bool answer = (plain[2] == NAS_MSG_AUTHENTICATION_FAILURE ||
+                   plain[2] == NAS_MSG_AUTHENTICATION_RESPONSE) && !u->auth &&
+                  u->security;
+    bool reauth_complete = plain[2] == NAS_MSG_SECURITY_MODE_COMPLETE &&
+                           u->reauth && u->auth;
+
+    if (!answer && !reauth_complete && nas_len > 7 && nas[1] != 0)
+        u->ul_next = ul_count_of(u, nas[6]) + 1;
+    if (answer) {
         bool resp = plain[2] == NAS_MSG_AUTHENTICATION_RESPONSE;
 
-        if (!ul_mac_ok(nas, (size_t)nas_len, u->keys.knas_int)) {
+        if (!ul_mac_ok(u, nas, (size_t)nas_len, u->keys.knas_int)) {
             log_write(LOG_DOM_NAS, LOG_LVL_WARN, "ue%u: authentication %s "
                       "not under the current context: ignored", u->idx,
                       resp ? "response" : "failure");
@@ -839,15 +859,17 @@ static void serve(const uint8_t *wire, size_t n, const struct sockaddr_in *from)
         u->challenged = false;
         u->keys = u->new_keys;
         memset(&u->new_keys, 0, sizeof(u->new_keys));
+        u->ul_next = 0;             /* the new context's counts start at 0 */
         /* The new context's downlink count starts at 0 with the Security
          * Mode Command; what follows counts from there, as after the first
          * authentication. */
         u->seq = 0;
         send_protected(u, 3, smc, sizeof(smc));
-    } else if (plain[2] == NAS_MSG_SECURITY_MODE_COMPLETE && u->reauth &&
-               u->auth) {
-        /* Protected with the new context, its UL NAS COUNT from 0. */
-        if (!ul_mac_ok(nas, (size_t)nas_len, u->keys.knas_int)) {
+    } else if (reauth_complete) {
+        /* Protected with the new context, its UL NAS COUNT 0: the first
+         * uplink of the new context (24501.txt:5299-5300). */
+        if ((nas_len > 7 && nas[6] != 0) ||
+            !ul_mac_ok(u, nas, (size_t)nas_len, u->keys.knas_int)) {
             log_write(LOG_DOM_NAS, LOG_LVL_WARN, "ue%u: security mode "
                       "complete not under the new context: ignored", u->idx);
             note(u, "security mode complete not under the new context");
@@ -1036,6 +1058,7 @@ static void cmd_forget(char **arg, int na, const char *line)
         memset(&u->new_keys, 0, sizeof(u->new_keys));
         u->reauth = u->challenged = false;
         u->seq = 0;
+        u->ul_next = 0;
         u->auth = u->security = false;
         u->ims_registered = false;
         u->forgotten = true;
