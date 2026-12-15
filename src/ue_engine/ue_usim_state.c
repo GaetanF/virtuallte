@@ -67,6 +67,7 @@ struct usim_state {
     bool     learn_pending;
     bool     reduced_sync;
     bool     failed_closed;
+    bool     not_durable;   /* memory advanced by an accept whose write failed */
 };
 
 /* Fix round 7 (R3-1): a rebuilt registry.meta without this IMSI's identity
@@ -1559,11 +1560,36 @@ static bool rand_seen(const struct usim_state *st, const uint8_t rand[16])
     return false;
 }
 
+/* After a failed accept the memory stays advanced (write protocol step 2),
+ * so that the same SQN is never taken as fresh again; but nothing is
+ * answered from it before it is durable: the state is written again here,
+ * and only a successful write lets a verdict out. */
+static bool durable_again(struct usim_state *st)
+{
+    if (!st->not_durable)
+        return true;
+    if (st->failed_closed)
+        return false;
+    enum usim_st_err r = state_write(&st->host, st->name, st->sd_fd, st->lock_fd, &st->s,
+                                     geteuid(), &st->reduced_sync, &st->failed_closed);
+    warn_reduced(st);
+    if (r != USIM_ST_OK)
+        return false;
+    st->not_durable = false;
+    st->learn_pending = false;
+    return true;
+}
+
 enum usim_chal usim_state_check(struct usim_state *st, const uint8_t rand[16],
                                 const uint8_t sqn[6], uint8_t sqn_ms[6])
 {
     if (!st || !rand || !sqn)
         return USIM_CHAL_SYNC_FAILURE;
+    if (!durable_again(st)) {
+        if (sqn_ms)
+            memset(sqn_ms, 0, 6);
+        return USIM_CHAL_NOT_DURABLE;
+    }
     enum usim_sqn_verdict v = usim_sqn_check(&st->s.sqn, sqn);
     if (sqn_ms)
         usim_sqn_ms(&st->s.sqn, sqn_ms);
@@ -1579,7 +1605,10 @@ enum usim_st_err usim_state_accept(struct usim_state *st, const uint8_t rand[16]
         return USIM_ST_BASE;
     if (st->failed_closed)
         return USIM_ST_LOCK_REPLACED;
-    if (usim_state_check(st, rand, sqn, NULL) != USIM_CHAL_FRESH)
+    enum usim_chal c = usim_state_check(st, rand, sqn, NULL);
+    if (c == USIM_CHAL_NOT_DURABLE)
+        return st->failed_closed ? USIM_ST_LOCK_REPLACED : USIM_ST_IO;
+    if (c != USIM_CHAL_FRESH)
         return USIM_ST_BASE;
     uint64_t seq = sqn_seq(sqn);
     if (seq >= USIM_SEQ_LIMIT - 1) {
@@ -1622,6 +1651,7 @@ enum usim_st_err usim_state_accept(struct usim_state *st, const uint8_t rand[16]
     enum usim_st_err r = state_write(&st->host, st->name, st->sd_fd, st->lock_fd, &st->s,
                                      geteuid(), &st->reduced_sync, &st->failed_closed);
     warn_reduced(st);
+    st->not_durable = r != USIM_ST_OK;
     if (r == USIM_ST_OK)
         st->learn_pending = false;
     return r;
@@ -1670,6 +1700,8 @@ enum usim_st_err usim_state_learn_akav2(struct usim_state *st, const char *impi,
                                      geteuid(), &st->reduced_sync, &st->failed_closed);
     warn_reduced(st);
     st->learn_pending = r != USIM_ST_OK;
+    if (r == USIM_ST_OK)
+        st->not_durable = false;
     if (r != USIM_ST_OK)
         usim_refusal("usim_state: usim_state_io: the learned AKAv2 preference is kept in "
                 "memory only (pending, not durable)");

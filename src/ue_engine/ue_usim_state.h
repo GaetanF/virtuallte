@@ -14,7 +14,9 @@
  *
  * Write protocol, before any successful AKA response:
  * 1. SEQ >= B: extend the lease (registry entry), under lock-<h>;
- * 2. update the state in memory (it stays advanced on a failure);
+ * 2. update the state in memory (it stays advanced on a failure, and until
+ *    a later write succeeds nothing is answered from it: check retries the
+ *    write and gives USIM_CHAL_NOT_DURABLE while it fails);
  * 3. write usim-<h>.state.tmp (O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC, 0600);
  * 4. sync it, rename, sync the directory.
  * Before and after each write lock-<h> must still be the locked inode;
@@ -138,16 +140,19 @@ enum usim_st_err usim_state_provision(const struct usim_paths *p, const char *im
 enum usim_st_err usim_state_provision_check(const struct usim_paths *p, const char *imsi,
                                             const uint8_t id[16], const struct usim_prov *how);
 
-enum usim_chal { USIM_CHAL_FRESH, USIM_CHAL_SYNC_FAILURE, USIM_CHAL_RAND_SEEN };
+enum usim_chal { USIM_CHAL_FRESH, USIM_CHAL_SYNC_FAILURE, USIM_CHAL_RAND_SEEN,
+                 USIM_CHAL_NOT_DURABLE };
 
-/* C.2.1 and C.2.2 on the 32 slots, then the RAND ring. Records nothing.
- * sqn_ms (may be NULL) receives SQN_MS for the AUTS. */
+/* C.2.1 and C.2.2 on the 32 slots, then the RAND ring. Records nothing new.
+ * sqn_ms (may be NULL) receives SQN_MS for the AUTS. After an accept whose
+ * write failed, the state in memory is written again first; while that
+ * fails: USIM_CHAL_NOT_DURABLE, sqn_ms zeroed, no AKA answer of any kind. */
 enum usim_chal usim_state_check(struct usim_state *st, const uint8_t rand[16],
                                 const uint8_t sqn[6], uint8_t sqn_ms[6]);
 
 /* Steps 1-4 of the write protocol; returns once durable. USIM_ST_OK, or:
  * EXHAUSTED (SEQ >= 2^43 - 1, or the lease cannot pass SEQ), IO (a write
- * failed), LOCK_REPLACED, or BASE when check would not find the challenge
+ * failed, this one or an earlier one not yet written again), LOCK_REPLACED, or BASE when check would not find the challenge
  * FRESH (nothing is recorded). Only USIM_ST_OK allows the AKA response. */
 enum usim_st_err usim_state_accept(struct usim_state *st, const uint8_t rand[16],
                                    const uint8_t sqn[6], enum usim_use use);

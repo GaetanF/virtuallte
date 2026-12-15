@@ -7555,40 +7555,97 @@ static void test_nas_state_io_failure_sends_nothing(void)
 }
 
 /*
- * The state write fails, then the network retransmits the very challenge
- * (T3560): no answer either. Not a RES* (nothing was stored), and not a #21
- * built from the SQN the failed write left in memory: the challenge stays
- * refused. A new challenge is then checked and answered as usual.
+ * The state write fails, then the network sends the very challenge again:
+ * no answer while the disk fails. Not a RES* (nothing was stored), and not a
+ * #21 built from the SQN the failed write left in memory: no AKA answer is
+ * computed from an SQN that is not durable (NR1b-2 follow-up ruling). It
+ * holds while T3516 runs (the refused record), after T3516 (the record is
+ * gone), and after a fresh challenge, refused too, replaced the record.
  */
+static void ast_send_nothing(struct engine_rig *r, const uint8_t *nas, int l,
+                             bool disk_fails, const char *what)
+{
+    int before = r->ul_nas;
+
+    usim_test_reset();
+    if (disk_fails)
+        usim_test_fail(UT_STATE_RENAME, 1, false);
+    rig_send_dl_nas(r, nas, (size_t)l);
+    bool answered = rig_wait_ul(r, before, 1000);
+    usim_test_reset();
+    printf("  %s: answered=%d", what, (int)answered);
+    if (answered)
+        printf(" type=0x%02x cause=%u", r->last_ul_nas[2], r->last_ul_nas[3]);
+    printf("\n");
+    assert(!answered);
+    assert(!r->e.ctx.nas_sec_non_current_valid);
+}
+
 static void test_nas_state_io_failure_then_retransmit_sends_nothing(void)
 {
     static struct engine_rig r;
     struct ue_nas_keys k;
-    uint8_t n0[64];
-    int l, before;
+    uint8_t n0[64], n1[64];
+    int l0, l1;
 
     ast_start(&r);
-    l = ast_request(&r, 0, 0, &k, n0);
-    usim_test_reset();
-    usim_test_fail(UT_STATE_RENAME, 1, false);
-    before = r.ul_nas;
-    rig_send_dl_nas(&r, n0, (size_t)l);
-    assert(!rig_wait_ul(&r, before, 1000));
-    usim_test_reset();
+    l0 = ast_request(&r, 0, 0, &k, n0);
+    ast_send_nothing(&r, n0, l0, true, "the state write fails");
 
-    before = r.ul_nas;
-    rig_send_dl_nas(&r, n0, (size_t)l);
-    assert(!rig_wait_ul(&r, before, 1000));
-    printf("  retransmitted after a failed write: answered=%d\n",
-           (int)(r.ul_nas != before));
-    assert(!r.e.ctx.nas_sec_non_current_valid);
-
-    l = ast_request(&r, 1, 1, &k, n0);
-    assert(ast_send(&r, n0, l) == 0x57);
+    /* T3516 running: the refused record. */
+    ast_send_nothing(&r, n0, l0, true, "again, T3516 running");
+    /* T3516 expired: the record is gone, the challenge is checked again. */
+    r.e.ctx.auth_challenge_ms -= 30001;
+    ast_send_nothing(&r, n0, l0, true, "again, after T3516");
+    /* A fresh challenge, its write failing too, replaces the record. */
+    l1 = ast_request(&r, 1, 1, &k, n1);
+    ast_send_nothing(&r, n1, l1, true, "a fresh challenge, the disk failing");
+    ast_send_nothing(&r, n0, l0, true, "the first again, its record replaced");
 
     (void)ue_engine_set_radio(&r.e, false);
     rig_deinit(&r);
-    printf("  its retransmission sends nothing either ok\n");
+    printf("  no answer from an SQN that is not durable ok\n");
+}
+
+/*
+ * After failed writes, the disk works again: a later fresh challenge is
+ * accepted and answered, and the state it answers from is durable (a new
+ * USIM state object, as after a restart, finds the earlier SQNs accepted).
+ */
+static void test_nas_state_io_failure_then_fresh_challenge_accepted(void)
+{
+    static struct engine_rig r;
+    struct ue_nas_keys k;
+    uint8_t n0[64], n2[64], rand[16], sqn[6], ms[6], id[16];
+    int l0, l2;
+    struct usim_state *st2 = NULL;
+
+    ast_start(&r);
+    l0 = ast_request(&r, 0, 0, &k, n0);
+    ast_send_nothing(&r, n0, l0, true, "the state write fails");
+    r.e.ctx.auth_challenge_ms -= 30001;
+    ast_send_nothing(&r, n0, l0, true, "again, after T3516");
+
+    l2 = ast_request(&r, 2, 2, &k, n2);
+    assert(ast_send(&r, n2, l2) == 0x57);
+    printf("  the disk works again: a fresh challenge answered ok\n");
+
+    /* Durable: run 2's SEQ is on disk, run 0's below it. */
+    ue_engine_set_usim(&r.e, NULL);
+    usim_state_close(r.usim);
+    r.usim = NULL;
+    assert(usim_tt_identity(&r.e.ctx.cfg, id) == 0);
+    assert(usim_state_open(&st2, &r.usim_tt.p, r.e.ctx.cfg.sim.imsi, id) ==
+           USIM_ST_OK);
+    nas_rig_vector(2, rand, sqn);
+    assert(usim_state_check(st2, rand, sqn, ms) == USIM_CHAL_SYNC_FAILURE);
+    assert(!memcmp(ms, sqn, 6));
+    r.usim = st2;
+    ue_engine_set_usim(&r.e, st2);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  its SQN is durable ok\n");
 }
 
 /*
@@ -8023,6 +8080,7 @@ static void run_aka_usim_tests(void)
     AKA_RUN(test_nas_accept_before_auth_response);
     AKA_RUN(test_nas_state_io_failure_sends_nothing);
     AKA_RUN(test_nas_state_io_failure_then_retransmit_sends_nothing);
+    AKA_RUN(test_nas_state_io_failure_then_fresh_challenge_accepted);
     AKA_RUN(test_nas_missing_state_refuses_aka);
     AKA_RUN(test_nas_new_keys_not_used_before_smc);
     AKA_RUN(test_radio_off_between_auth_and_smc_keeps_no_mixed_context);

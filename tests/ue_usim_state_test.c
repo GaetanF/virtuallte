@@ -2046,6 +2046,56 @@ static void test_write_failure_then_next_accept_succeeds(void)
     tree_free(&t);
 }
 
+/* After a failed write the memory stays advanced (write protocol step 2),
+ * but nothing is answered from a value that is not durable: no verdict and
+ * no SQN_MS for an AUTS, while the disk fails. The first check once the
+ * disk works writes the advanced state, then answers from it. */
+static void test_write_failure_no_verdict_until_durable(void)
+{
+    struct tree t;
+    struct usim_state *st = fresh(&t);
+    static const uint8_t z6[6];
+    uint8_t rand[16], sqn[6], ms[6], want[6];
+    if (st) {
+        CHECK_EQ(auth(st, 1, 10, 0), USIM_ST_OK);
+        usim_test_fail(UT_STATE_RENAME, 1, false);
+        CHECK_EQ(auth(st, 2, 20, 0), USIM_ST_IO);
+        /* The failed challenge again, then a fresh one: the disk fails. */
+        for (int i = 0; i < 2; i++) {
+            rand_of(i ? 3 : 2, rand);
+            sqn_of(i ? 30 : 20, 0, sqn);
+            memset(ms, 0xee, sizeof(ms));
+            usim_test_fail(UT_STATE_RENAME, 1, false);
+            enum usim_chal c = usim_state_check(st, rand, sqn, ms);
+            CHECK_EQ(c, USIM_CHAL_NOT_DURABLE);
+            CHECK(memcmp(ms, z6, sizeof(ms)) == 0);
+            usim_test_fail(UT_STATE_RENAME, 1, false);
+            CHECK(usim_state_accept(st, rand, sqn, USIM_USE_NAS) != USIM_ST_OK);
+        }
+        usim_test_reset();
+        /* The disk works: SQN_MS is the advanced one, now written. */
+        rand_of(2, rand);
+        sqn_of(20, 0, sqn);
+        CHECK_EQ(usim_state_check(st, rand, sqn, ms), USIM_CHAL_SYNC_FAILURE);
+        CHECK(memcmp(ms, sqn, sizeof(ms)) >= 0);
+        memcpy(want, ms, sizeof(want));
+        /* Durable now: the next check writes nothing. */
+        usim_test_reset();
+        CHECK_EQ(usim_state_check(st, rand, sqn, ms), USIM_CHAL_SYNC_FAILURE);
+        CHECK_EQ(trace_count(UT_STATE_TMP), 0);
+        usim_state_close(st);
+    }
+    st = open_ok(&t.p, IMSI1, ID1);
+    if (st) {
+        rand_of(4, rand);
+        sqn_of(20, 0, sqn);
+        CHECK_EQ(usim_state_check(st, rand, sqn, ms), USIM_CHAL_SYNC_FAILURE);
+        CHECK(memcmp(ms, want, sizeof(ms)) == 0);
+        usim_state_close(st);
+    }
+    tree_free(&t);
+}
+
 static int child_crash_in_write(void *arg)
 {
     const struct usim_paths *p = arg;
@@ -2785,6 +2835,8 @@ static void test_accept_write_failure_returns_io(void)
         for (unsigned i = 0; i < 4; i++) {
             usim_test_fail(ops[i], 1, false);
             CHECK_EQ(auth(st, 10 + i, 100 + i * 10, 0), USIM_ST_IO);
+            /* The next check, the disk working, writes it again first. */
+            CHECK_EQ(chk(st, 90 + i, 1, 0), USIM_CHAL_SYNC_FAILURE);
         }
         CHECK_EQ(auth(st, 20, 1000, 0), USIM_ST_OK);
         usim_state_close(st);
@@ -2918,7 +2970,10 @@ static void test_lock_replaced_detected_fail_closed(void)
         CHECK_EQ(auth(st, 2, 20, 0), USIM_ST_LOCK_REPLACED);
         const char *out = capture_end();
         CHECK(strstr(out, "lock_replaced") != NULL);
-        CHECK_EQ(auth(st, 3, 30, 0), USIM_ST_LOCK_REPLACED);
+        /* Its memory is not durable and can no longer be written: no
+         * verdict; accept is refused. */
+        CHECK_EQ(chk(st, 3, 30, 0), USIM_CHAL_NOT_DURABLE);
+        CHECK_EQ(acc(st, 3, 30, 0), USIM_ST_LOCK_REPLACED);
         CHECK_EQ(usim_state_learn_akav2(st, "u@r", "r"), USIM_ST_LOCK_REPLACED);
         CHECK_EQ(usim_state_forget_aka(st, NULL), USIM_ST_LOCK_REPLACED);
         usim_state_close(st);
@@ -2931,7 +2986,8 @@ static void test_lock_replaced_detected_fail_closed(void)
         g_replace_tree = &t;
         usim_test_set_hook(hook_replace_lock, NULL);
         CHECK_EQ(auth(st, 1, 10, 0), USIM_ST_LOCK_REPLACED);
-        CHECK_EQ(auth(st, 2, 20, 0), USIM_ST_LOCK_REPLACED);
+        CHECK_EQ(chk(st, 2, 20, 0), USIM_CHAL_NOT_DURABLE);
+        CHECK_EQ(acc(st, 2, 20, 0), USIM_ST_LOCK_REPLACED);
         usim_test_set_hook(NULL, NULL);
         usim_state_close(st);
     }
@@ -7781,6 +7837,7 @@ int main(void)
     RUN(test_lock_still_held_after_accept_rename);
     RUN(test_accept_write_failure_sends_nothing);
     RUN(test_write_failure_then_next_accept_succeeds);
+    RUN(test_write_failure_no_verdict_until_durable);
     RUN(test_crash_between_tmp_and_rename_keeps_old);
 
     RUN(test_rand_seen_with_new_sqn);

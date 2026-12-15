@@ -4588,6 +4588,16 @@ static void engine_process_nas_event(struct ue_context *ctx,
                 memset(auts, 0, sizeof(auts));
                 break;
             }
+            if (chal == USIM_CHAL_NOT_DURABLE) {
+                /* An earlier state write failed and writing it again fails:
+                 * neither a RES* nor an AUTS is computed from an SQN that
+                 * is not durable (NR1b-2 follow-up, design §9.8 "Échecs":
+                 * no fallback to memory alone). The module logged the
+                 * usim_state_io ERROR. */
+                LOG_ERR(NAS, "Authentication Request: the USIM state is not durable, "
+                        "AKA refused, not answered");
+                break;
+            }
             if (chal == USIM_CHAL_RAND_SEEN) {
                 /* A RAND the USIM accepted already, under a fresh SQN: a
                  * network fault or a forgery, refused with no answer
