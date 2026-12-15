@@ -5700,10 +5700,11 @@ static void sr_start(struct engine_rig *r, enum ue_sr_type t, bool paging,
                      bool ims, uint16_t psis);
 
 /* A challenge answered earlier on this connection, as the UE keeps it,
- * set by hand: a fresh challenge on a registered UE overwrites the
- * current NAS keys before the Security Mode Command (NR-F6, owed to
- * NR1b-2), so the rig's next protected message would fail its integrity
- * check. The real-flow variant of these tests is NR1b-2's. */
+ * set by hand, so that each message below is tried on its own. The real
+ * flow, a challenge answered on a registered UE and then a protected
+ * Registration Accept, is test_auth_stored_deleted_on_protected_dl_real_flow
+ * (possible once NR-F6 was fixed: the current context stays in use until
+ * the Security Mode Command). */
 static void ast_hold_challenge(struct engine_rig *r)
 {
     memset(&r->e.ctx.auth_stored, 0, sizeof(r->e.ctx.auth_stored));
@@ -7954,6 +7955,62 @@ static void test_nas_shortcut_not_from_deleted_context(void)
     printf("  no stored answer once its context is deleted ok\n");
 }
 
+/*
+ * NR1b-1 review I-2, the real flow: a registered UE re-authenticated on
+ * its connection (ngKSI 1), then a Registration Accept protected with the
+ * current context, which the UE verifies and takes (24501.txt:5081: the
+ * stored RAND and RES* are deleted upon its receipt). The network's
+ * retransmission of the challenge is then no longer answered from the
+ * store: its ngKSI is that of the partial context the challenge made, still
+ * held, so the UE answers #71 (24501.txt:5148), not the stored RES*.
+ */
+static void test_auth_stored_deleted_on_protected_dl_real_flow(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    struct ue_nas_keys nk;
+    uint8_t dl[64], plain[128];
+    static const uint8_t accept[] = {
+        0x7e, 0x00, 0x42, 0x01, 0x01, 0x77, 0x00, 0x0b, 0xf2,
+        0x02, 0xf8, 0x10, 0x01, 0x00, 0x40, 0x00, 0x00, 0x00, 0x01
+    };
+    int n, before;
+
+    rig_init(&r, "208010123456789");
+    assert(rig_register(&r, &s));
+    /* A mobility update on the connection, so that an Accept answers. */
+    assert(ue_engine_request_mobility_update(&r.e) == 0);
+    before = r.ul_nas;
+    assert(rig_wait_ul(&r, before, 3000));
+    n = rig_unprotect_ul(&r, &s, plain, sizeof(plain));
+    assert(n > 3 && ul_is(plain, n, 0x41));
+    f6_reauth_connected(&r, &s, 1, 1, &nk);
+    assert(r.e.ctx.auth_stored.valid);
+
+    before = r.ul_nas;
+    rig_send_protected_dl(&r, &s, NAS_RIG_SHT_INT_CIPH, accept, sizeof(accept));
+    assert(rig_wait_ul(&r, before, 3000));
+    n = rig_unprotect_ul(&r, &s, plain, sizeof(plain));
+    assert(n == 3 && ul_is(plain, n, 0x43));          /* Registration Complete */
+    printf("  protected Accept taken: stored=%d\n",
+           (int)r.e.ctx.auth_stored.valid);
+    assert(!r.e.ctx.auth_stored.valid);
+
+    n = nas_rig_auth_request(r.e.ctx.cfg.sim.imsi, 1, 1, &nk, dl, sizeof(dl));
+    before = r.ul_nas;
+    send_protected_settle(&r, &s, dl, (size_t)n);
+    assert(rig_wait_ul(&r, before, 3000));
+    n = rig_unprotect_ul(&r, &s, plain, sizeof(plain));
+    printf("  the challenge again: type=0x%02x cause=%u\n",
+           n > 2 ? plain[2] : 0, n > 3 ? plain[3] : 0);
+    assert(n == 4 && ul_is(plain, n, 0x59) && plain[3] == 0x47);
+    assert(!r.e.ctx.auth_stored.valid);
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  a protected Accept deletes the stored challenge (real flow) "
+           "ok\n");
+}
+
 static void run_aka_usim_tests(void)
 {
     const char *one = getenv("RAN_TEST_AKA_ONE");
@@ -7972,6 +8029,7 @@ static void run_aka_usim_tests(void)
     AKA_RUN(test_nas_accept_before_first_key_use);
     AKA_RUN(test_nas_shortcut_resets_no_count);
     AKA_RUN(test_nas_shortcut_not_from_deleted_context);
+    AKA_RUN(test_auth_stored_deleted_on_protected_dl_real_flow);
 #undef AKA_RUN
 }
 
