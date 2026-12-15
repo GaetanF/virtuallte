@@ -462,6 +462,7 @@ static const char *mm_cause_name(enum ue_mm_last_cause c)
     case UE_MM_CAUSE_SERVICE_ACCEPTED: return "service_accepted";
     case UE_MM_CAUSE_SERVICE_REJECTED: return "service_rejected";
     case UE_MM_CAUSE_SERVICE_TIMEOUT: return "service_timeout";
+    case UE_MM_CAUSE_USIM_STATE: return "usim_state";
     default: return NULL;
     }
 }

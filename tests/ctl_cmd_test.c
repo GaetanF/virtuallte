@@ -696,6 +696,19 @@ static void test_status_denied_cause(void)
     EXPECT_LACKS(r, "\"registration\":{\"state\":\"denied\",\"mm_state\":\"deregistered\",\"guti\":\"GUTI0001\",\"reject_cause\"");
 }
 
+/* No registration for want of the USIM state (S3-5d): the mm section names
+ * the cause, as it names the others. */
+static void test_status_mm_cause_usim_state(void)
+{
+    const char *r;
+
+    reset();
+    m.snap.mm_state = UE_MM_DEREGISTERED;
+    m.snap.mm_last_cause = UE_MM_CAUSE_USIM_STATE;
+    r = exec(0, "1", "status");
+    EXPECT_HAS(r, "\"last_cause\":\"usim_state\"");
+}
+
 /* 5GMM-REGISTERED.NO-CELL-AVAILABLE with the update status 5U1, and the
  * set the substate belongs to follows the 5GMM state. */
 static void test_status_shows_substate_and_update_status(void)
@@ -2113,6 +2126,7 @@ int main(void)
     test_status_registered_plmn();
     test_status_reject_causes();
     test_status_denied_cause();
+    test_status_mm_cause_usim_state();
     test_status_shows_substate_and_update_status();
     test_status_shows_backoff_remaining();
     test_status_keeps_the_owner_distinctions_apart();
