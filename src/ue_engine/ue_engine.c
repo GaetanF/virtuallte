@@ -3962,7 +3962,7 @@ static void engine_process_nas_event(struct ue_context *ctx,
                 engine_send_nas_uplink(ctx, sbuf, slen, false);
             break;
         }
-        /* An Accept the UE processes: 24501.txt:5081 deletes the stored
+        /* An Accept the UE processes: 24501.txt:5082 deletes the stored
          * RAND and RES* (not one answering no request or in error). */
         engine_auth_stored_forget(ctx);
         /*
