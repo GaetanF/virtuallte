@@ -7430,7 +7430,7 @@ static void test_nas_rand_seen_refused(void)
     static struct engine_rig r;
     static uint8_t before_f[8192], after_f[8192];
     struct ue_nas_keys k;
-    uint8_t n0[64], rand[16], sqn[6], unused[6];
+    uint8_t n0[64], rand[16], sqn[6], other_rand[16], other_sqn[6];
     ssize_t nb, na;
     int l, before;
 
@@ -7438,8 +7438,8 @@ static void test_nas_rand_seen_refused(void)
     l = ast_request(&r, 0, 0, &k, n0);
     assert(ast_send(&r, n0, l) == 0x57);
     nb = aka_state_file(&r, before_f, sizeof(before_f));
-    nas_rig_vector(0, rand, unused);
-    nas_rig_vector(9, unused, sqn);                    /* SEQ 10: fresh */
+    nas_rig_vector(0, rand, other_sqn);
+    nas_rig_vector(9, other_rand, sqn);                /* SEQ 10: fresh */
     l = nas_rig_auth_request_vec(r.e.ctx.cfg.sim.imsi, rand, sqn, 1, &k, n0,
                                  sizeof(n0));
     assert(l == 42);
