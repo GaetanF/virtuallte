@@ -7871,22 +7871,24 @@ static void aka_hex_spaced(const uint8_t *b, size_t n, char *out, size_t cap)
         pos += snprintf(out + pos, cap - (size_t)pos, "%s%02x", i ? " " : "", b[i]);
 }
 
-/* No secret of an AKA answer in any log line, TRACE included: neither the
- * RES* of a re-authentication on the connection nor the AUTS of a #21 (the
- * owner's rule: no K, OPc, CK, IK, RES, KAUSF, keys in any log level). */
+/* No secret of an AKA answer in any log line, TRACE included (the owner's
+ * rule: no K, OPc, CK, IK, RES, KAUSF, keys in any log level). Each dump
+ * site gets an answer it would show in clear: the plain Response of the
+ * registration (the on-air payload), a ciphered re-authentication Response
+ * and a #21 AUTS (the plain message before protection), and an
+ * integrity-only Response after a radio cycle (the protected PDU). */
 static void test_nas_aka_answers_not_in_trace_logs(void)
 {
     static struct engine_rig r;
     static char logbuf[1 << 21];
     struct rig_sec s;
-    struct ue_nas_keys nk, nk0;
-    uint8_t dl[64], plain[128], auts[14];
-    char path[PATH_MAX], h[3][64];
-    int n, before, saved, fd;
+    struct ue_nas_keys nk, nk0, nk2;
+    uint8_t dl[64], plain[256], auts[14], reg_res[16];
+    char path[PATH_MAX], h[7][64];
+    int n, before, saved, fd, i, found = 0;
     ssize_t got;
 
     rig_init(&r, "208010123456789");
-    assert(rig_register(&r, &s));
     assert(snprintf(path, sizeof(path), "%s/aka-trace.log", r.usim_tt.root) <
            (int)sizeof(path));
     fflush(stderr);
@@ -7897,21 +7899,44 @@ static void test_nas_aka_answers_not_in_trace_logs(void)
     close(fd);
     log_set_level(LOG_LVL_TRACE);
 
+    /* The registration: its Authentication Response goes plain. */
+    assert(rig_register(&r, &s));
+    memcpy(reg_res, s.keys.res_star, sizeof(reg_res));
     /* A re-authentication on the connection: RES* under the current
-     * context. Then the first challenge again: #21 with an AUTS. */
+     * context, ciphered. Then the first challenge again: #21 with an AUTS,
+     * ciphered. */
     f6_reauth_connected(&r, &s, 1, 1, &nk);
     n = nas_rig_auth_request(r.e.ctx.cfg.sim.imsi, 0, 2, &nk0, dl, sizeof(dl));
     before = r.ul_nas;
     send_protected_settle(&r, &s, dl, (size_t)n);
     assert(rig_wait_ul(&r, before, 3000));
     n = rig_unprotect_ul(&r, &s, plain, sizeof(plain));
+    assert(n == 20 && ul_is(plain, n, 0x59) && plain[3] == 0x15);
+    memcpy(auts, plain + 6, sizeof(auts));
+    /* A radio cycle, the context kept, and a plain request: the Response
+     * goes integrity protected only. */
+    assert(ue_engine_set_radio(&r.e, false) == 0);
+    (void)rig_pump(&r, 500, NULL);
+    setups_wanted = r.setup_completes + 1;
+    r.answer_setup = true;
+    assert(ue_engine_set_radio(&r.e, true) == 0);
+    assert(rig_pump(&r, 5000, setups_reached));
+    (void)rig_settle(&r);
+    assert(rig_unprotect_ul_pdu(&s, r.last_setup_nas, r.last_setup_nas_len,
+                                plain, sizeof(plain)) > 0);
+    n = nas_rig_auth_request(r.e.ctx.cfg.sim.imsi, 2, 3, &nk2, dl, sizeof(dl));
+    before = r.ul_nas;
+    rig_send_dl_nas(&r, dl, (size_t)n);
+    assert(rig_wait_ul(&r, before, 3000));
+    assert(r.last_ul_nas[1] == NAS_RIG_SHT_INT);
+    n = rig_unprotect_ul(&r, &s, plain, sizeof(plain));
+    assert(n == 21 && ul_is(plain, n, 0x57) &&
+           memcmp(plain + 5, nk2.res_star, 16) == 0);
 
     log_set_level(LOG_LVL_INFO);
     fflush(stderr);
     dup2(saved, 2);
     close(saved);
-    assert(n == 20 && ul_is(plain, n, 0x59) && plain[3] == 0x15);
-    memcpy(auts, plain + 6, sizeof(auts));
 
     fd = open(path, O_RDONLY);
     assert(fd >= 0);
@@ -7919,17 +7944,29 @@ static void test_nas_aka_answers_not_in_trace_logs(void)
     close(fd);
     assert(got > 0);
     logbuf[got] = '\0';
-    aka_hex_spaced(nk.res_star, 8, h[0], sizeof(h[0]));
-    aka_hex_spaced(nk.res_star + 8, 8, h[1], sizeof(h[1]));
-    aka_hex_spaced(auts, 8, h[2], sizeof(h[2]));
-    printf("  TRACE log %zd bytes: RES* half 1 %s, half 2 %s, AUTS %s; "
-           "redaction notes %s\n", got,
+    aka_hex_spaced(reg_res, 8, h[0], sizeof(h[0]));
+    aka_hex_spaced(reg_res + 8, 8, h[1], sizeof(h[1]));
+    aka_hex_spaced(nk.res_star, 8, h[2], sizeof(h[2]));
+    aka_hex_spaced(nk.res_star + 8, 8, h[3], sizeof(h[3]));
+    aka_hex_spaced(auts, 8, h[4], sizeof(h[4]));
+    aka_hex_spaced(nk2.res_star, 8, h[5], sizeof(h[5]));
+    aka_hex_spaced(nk2.res_star + 8, 8, h[6], sizeof(h[6]));
+    printf("  TRACE log %zd bytes: registration RES* %s/%s, re-auth RES* "
+           "%s/%s, AUTS %s, integrity-only RES* %s/%s; redaction notes %s\n",
+           got,
            strstr(logbuf, h[0]) ? "FOUND" : "absent",
            strstr(logbuf, h[1]) ? "FOUND" : "absent",
            strstr(logbuf, h[2]) ? "FOUND" : "absent",
+           strstr(logbuf, h[3]) ? "FOUND" : "absent",
+           strstr(logbuf, h[4]) ? "FOUND" : "absent",
+           strstr(logbuf, h[5]) ? "FOUND" : "absent",
+           strstr(logbuf, h[6]) ? "FOUND" : "absent",
            strstr(logbuf, "[AKA parameters not logged]") ? "present" : "absent");
     assert(strstr(logbuf, "UL protected NAS plain") != NULL);   /* TRACE ran */
-    assert(!strstr(logbuf, h[0]) && !strstr(logbuf, h[1]) && !strstr(logbuf, h[2]));
+    for (i = 0; i < 7; i++)
+        if (strstr(logbuf, h[i]))
+            found++;
+    assert(found == 0);
 
     (void)ue_engine_set_radio(&r.e, false);
     rig_deinit(&r);
