@@ -71,9 +71,10 @@ struct ue_context {
     bool sim_ready;
     /* The durable USIM state (ue_usim_state.h), opened and owned by the
      * state bridge; NULL while it is not open, and then mm.usim_refused
-     * holds every registration back and drops every Authentication Request
-     * (S3-5d). Its per-challenge use (NAS AKA) comes with NR1b-2; not
-     * thread-safe: the engine thread only. */
+     * holds every registration back (S3-5d). Every Authentication Request
+     * is checked on it and recorded in it before it is answered (NR1b-2);
+     * without it none is answered. Not thread-safe: the engine thread
+     * only. */
     struct usim_state *usim;
 
     struct ue_instance_config cfg;
@@ -343,8 +344,10 @@ struct ue_context {
      * the ME (TS 24.501 §5.4.1.3.3, 24501.txt:5076): the RAND with its
      * RES*, so that an identical Authentication Request is answered with
      * the stored RES* and the USIM is not asked again. Set only once the
-     * challenge is accepted and its Authentication Response is sent;
-     * deleted when an Authentication Failure is sent (§5.4.1.3.6), on the
+     * challenge is accepted and recorded in the USIM state, just before its
+     * Authentication Response is sent (design §9.8, steps 4 to 6), and
+     * given again only while its partial context is still the non-current
+     * one; deleted when an Authentication Failure is sent (§5.4.1.3.6), on the
      * accepted messages and the events of §5.4.1.3.3 a-d, and on T3516's
      * expiry (auth_challenge_ms + 30 s: the one clock of T3516, started when
      * a RAND goes to the USIM, not by a stored answer). The AUTN and ngKSI are kept with the RAND: the
@@ -353,12 +356,22 @@ struct ue_context {
      */
     struct {
         bool valid;
+        /* The challenge was valid but the USIM state did not record it
+         * (design §9.8, step 4): no RES* is kept, and a retransmission of
+         * it is not answered. */
+        bool refused;
         uint8_t rand[16];
         uint8_t autn[16];
         bool has_ngksi;
         uint8_t ngksi;
         uint8_t res_star[16];
+        /* nas_sec_gen when the answer was kept: the partial context it
+         * belongs to is still the non-current one while it is unchanged. */
+        uint32_t sec_gen;
     } auth_stored;
+    /* Challenges refused because their RAND is in the USIM state's ring of
+     * accepted RANDs while their SQN is fresh (design §9.8). */
+    uint32_t auth_rand_seen_refused;
 
     /* NAS security context (REAL backend) */
     struct ue_nas_security_ctx nas_sec;
@@ -414,10 +427,6 @@ struct ue_context {
      * Requests instead of the SUCI. */
     uint8_t guti[16];
     size_t guti_len;
-
-    /* AKA: highest accepted SQN (48-bit, big-endian) for resync detection. */
-    uint8_t auth_sqn_ms[6];
-    bool auth_sqn_ms_valid;
 
     /* ngKSI assigned by the network (Authentication Request), reused in
      * subsequent (mobility/periodic) Registration Requests. */

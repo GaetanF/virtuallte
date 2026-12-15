@@ -84,7 +84,8 @@ int ue_engine_request_attach(struct ue_engine *e);
  * and non-current, and keeps its registration, 5G-GUTI and sessions. This
  * is the deletion a 5GMM procedure orders for the security context alone;
  * no procedure on this branch orders it yet, so tests reach that state
- * here. Nothing else (SQN, last SMC) is touched.
+ * here. Nothing else (the last SMC) is touched; the SQN state is the
+ * USIM state's, outside the engine.
  */
 void ue_engine_test_delete_security_context(struct ue_engine *engine);
 /*

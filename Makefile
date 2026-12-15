@@ -125,7 +125,7 @@ HAVE_LIBCRYPTO := $(shell pkg-config --exists 'libcrypto >= 3.0' 2>/dev/null && 
 CRYPTO_TESTS := vlte_crypto_test ims_ipsec_kdf_test ims_esp_test ue_usim_state_test usim_state_bridge_prod_test
 # Engine tests listed above that link the USIM state module, so the crypto
 # facade too.
-CRYPTO_ENGINE_TESTS := ue_engine_ran_test
+CRYPTO_ENGINE_TESTS := ue_engine_ran_test ue_mm_test ue_radio_initial_test
 TESTS += $(CRYPTO_TESTS)
 ifeq ($(HAVE_LIBCRYPTO),1)
 override CPPFLAGS += $(shell pkg-config --cflags libcrypto)
@@ -488,19 +488,20 @@ tests/ims_sms_tracker_test: tests/ims_sms_tracker_test.c src/ims_service/ims_sms
 tests/ims_rpdata_test: tests/ims_rpdata_test.c src/ims_service/ims_rpdata.c
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
 
-tests/ue_radio_initial_test: tests/ue_radio_initial_test.c $(filter-out $(USIM_STATE_SRC),$(wildcard src/ue_engine/*.c)) src/runtime/ue_instance_config.c src/runtime/ue_plmn.c src/runtime/ue_timers.c src/modem_state/modem_state.c src/common/log.c
+tests/ue_radio_initial_test: tests/ue_radio_initial_test.c $(wildcard src/ue_engine/*.c) src/common/vlte_crypto.c src/runtime/ue_instance_config.c src/runtime/ue_plmn.c src/runtime/ue_timers.c src/modem_state/modem_state.c src/common/log.c
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
 
 # The rig's UE authenticates against a USIM state provisioned in a tree of
 # its own (tests/usim_test_tree.h): -DUSIM_STATE_TESTING on every source
-# (struct usim_paths changes with it), and the crypto facade.
-tests/ue_engine_ran_test: tests/ue_engine_ran_test.c tests/loopback_gnb.h tests/rrc_ul_reader.h tests/rrc_pcch_builder.h tests/nas_rig_security.h tests/nas_dl_builder.h tests/usim_test_tree.h $(wildcard src/ue_engine/*.c) src/common/vlte_crypto.c src/runtime/ue_instance_config.c src/runtime/ue_plmn.c src/runtime/ue_timers.c src/modem_state/modem_state.c src/common/log.c
+# (struct usim_paths changes with it), and the crypto facade. fake_core's
+# HSS checks the AUTS of a synchronisation failure.
+tests/ue_engine_ran_test: tests/ue_engine_ran_test.c tests/loopback_gnb.h tests/rrc_ul_reader.h tests/rrc_pcch_builder.h tests/nas_rig_security.h tests/nas_dl_builder.h tests/usim_test_tree.h tools/bench/fake_core_hss.c tools/bench/fake_core_hss.h tools/bench/fake_core_suci.c tools/bench/fake_core_suci.h $(wildcard src/ue_engine/*.c) src/common/vlte_crypto.c src/runtime/ue_instance_config.c src/runtime/ue_plmn.c src/runtime/ue_timers.c src/modem_state/modem_state.c src/common/log.c
 	$(CC) $(CPPFLAGS) -DUSIM_STATE_TESTING $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
 
 # ue_mm_test pulls src/ue_engine/*.c: ue_mm.c calls
 # ue_network_mm_submit_registration (ue_network_adapter.c), which pulls in the
 # NAS codec and security, RRC and the RAN transport.
-tests/ue_mm_test: tests/ue_mm_test.c $(filter-out $(USIM_STATE_SRC),$(wildcard src/ue_engine/*.c)) src/runtime/ue_instance_config.c src/runtime/ue_plmn.c src/runtime/ue_timers.c src/modem_state/modem_state.c src/common/log.c
+tests/ue_mm_test: tests/ue_mm_test.c $(wildcard src/ue_engine/*.c) src/common/vlte_crypto.c src/runtime/ue_instance_config.c src/runtime/ue_plmn.c src/runtime/ue_timers.c src/modem_state/modem_state.c src/common/log.c
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
 
 # ue_sm_test runs the 5GSM state machine alone: it provides the two network

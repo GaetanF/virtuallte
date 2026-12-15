@@ -108,8 +108,14 @@
 #include "../src/ue_engine/ue_guti.h"
 #include "../src/ue_engine/ue_network_adapter.h"
 #include "../src/ue_engine/ue_types.h"
+#include "../src/ue_engine/ue_usim_state.h"
+/* The network side of a resynchronisation (TS 33.102 §6.3.5), to check
+ * the UE's AUTS: fake_core's HSS. */
+#include "../tools/bench/fake_core_hss.h"
 
 #include <assert.h>
+#include <fcntl.h>
+#include <limits.h>
 #include <unistd.h>
 #if defined(__APPLE__)
 #include <mach/mach.h>
@@ -119,6 +125,15 @@
 #include <stdatomic.h>
 #include <stdio.h>
 #include <string.h>
+
+/* SQN_MS of the rig's USIM state: the highest SQN it accepted anywhere in
+ * its array (usim_state_check reads it, and records nothing). */
+static void rig_sqn_ms(struct engine_rig *r, uint8_t sqn_ms[6])
+{
+    static const uint8_t z16[16], z6[6];
+
+    (void)usim_state_check(r->usim, z16, z6, sqn_ms);
+}
 
 static bool setup_requested(struct engine_rig *r)
 {
@@ -4023,8 +4038,7 @@ static void test_smc_container_is_the_sent_request(void)
      * UE's SQN check runs on it as it is. The command answered on the
      * released connection is not answered again on the next one. */
     ue_engine_test_delete_security_context(&r.e);
-    assert(!r.e.ctx.nas_sec.active && !r.e.ctx.smc_last_valid &&
-           r.e.ctx.auth_sqn_ms_valid);
+    assert(!r.e.ctx.nas_sec.active && !r.e.ctx.smc_last_valid);
 
     setups_wanted = r.setup_completes + 1;
     assert(ue_engine_request_mobility_update(&r.e) == 0);
@@ -4039,10 +4053,15 @@ static void test_smc_container_is_the_sent_request(void)
     assert(!memcmp(r.last_setup_nas + 17, "\x2e\x02\xa0\xa0", 4));
 
     assert(rig_establish_security(&r, &s, UE_NIA2, UE_NEA2));
-    /* The second 5G-AKA was taken as new: SEQ 2 stored (SQN 0x40, IND 0,
-     * nas_rig_vector), ngKSI 1 current. */
+    /* The second 5G-AKA was taken as new: SEQ 2 recorded in the USIM state
+     * (SQN 0x40, IND 0, nas_rig_vector), ngKSI 1 current. */
     assert(r.auth_runs == 2);
-    assert(r.e.ctx.auth_sqn_ms[5] == 0x40 && r.e.ctx.nas_sec.ngksi == 1);
+    {
+        uint8_t ms[6];
+
+        rig_sqn_ms(&r, ms);
+        assert(ms[5] == 0x40 && r.e.ctx.nas_sec.ngksi == 1);
+    }
     /* Security Mode Complete, SHT 4 at UL COUNT 0: 7e 00 5e, then 71 and
      * the container (TLV-E). */
     n = nas_rig_unprotect(&s.keys, s.nia, s.nea, 0, NAS_RIG_UPLINK,
@@ -5481,19 +5500,21 @@ static void test_res_stored_after_success_only(void)
 /*
  * §5.4.1.3.6 (24501.txt:5151): "If the UE returns an AUTHENTICATION
  * FAILURE message to the network, the UE shall delete any previously stored
- * RAND and RES*". The same request again is then a new challenge: AKA runs
- * and the non-current security context is installed again.
+ * RAND and RES*". The same request again is then a new challenge: it goes
+ * to the USIM, which recorded its SQN already, and gets #21 (NR1b-2), not
+ * the stored RES*.
  */
 static void test_auth_failure_clears_stored_rand(void)
 {
     static struct engine_rig r;
-    struct ue_nas_keys k0, k1;
-    uint8_t n0[64], n1[64], bad[64];
-    int l0, l1;
+    struct ue_nas_keys k0, k1, k2;
+    uint8_t n0[64], n1[64], n2[64], bad[64];
+    int l0, l1, l2;
 
     ast_start(&r);
     l0 = ast_request(&r, 0, 0, &k0, n0);
     l1 = ast_request(&r, 1, 1, &k1, n1);
+    l2 = ast_request(&r, 2, 2, &k2, n2);
 
     /* Failure #20 on another challenge clears what run 0 stored. */
     assert(ast_send(&r, n0, l0) == 0x57);
@@ -5502,23 +5523,23 @@ static void test_auth_failure_clears_stored_rand(void)
     bad[AST_MAC_AT] ^= 0x01;
     assert(ast_send(&r, bad, l1) == 0x59 && r.last_ul_nas[3] == 0x14);
     assert(!r.e.ctx.auth_stored.valid);
+    /* Run 0 again (its partial context dropped, so that its ngKSI is not
+     * in use): the USIM, not the store, answers it. */
     r.e.ctx.nas_sec_non_current_valid = false;
-    assert(ast_send(&r, n0, l0) == 0x57);
-    assert(r.e.ctx.nas_sec_non_current_valid);   /* processed as new */
-    ast_assert_stored(&r, n0, &k0);
+    assert(ast_send(&r, n0, l0) == 0x59 && r.last_ul_nas[3] == 0x15);
+    assert(!r.e.ctx.auth_stored.valid);
 
     /* Failure #21 (SQN behind) clears what run 1 stored. */
     assert(ast_send(&r, n1, l1) == 0x57);
     ast_assert_stored(&r, n1, &k1);
-    {
-        /* run 0 again: its SQN is behind run 1's. */
-        assert(ast_send(&r, n0, l0) == 0x59 && r.last_ul_nas[3] == 0x15);
-    }
+    /* run 0 again: its SQN is behind run 1's. */
+    assert(ast_send(&r, n0, l0) == 0x59 && r.last_ul_nas[3] == 0x15);
     assert(!r.e.ctx.auth_stored.valid);
+    /* A fresh challenge is processed as new. */
     r.e.ctx.nas_sec_non_current_valid = false;
-    assert(ast_send(&r, n1, l1) == 0x57);
+    assert(ast_send(&r, n2, l2) == 0x57);
     assert(r.e.ctx.nas_sec_non_current_valid);
-    ast_assert_stored(&r, n1, &k1);
+    ast_assert_stored(&r, n2, &k2);
 
     (void)ue_engine_set_radio(&r.e, false);
     rig_deinit(&r);
@@ -5537,9 +5558,11 @@ static void test_nas_shortcut_not_on_rand_alone(void)
     static struct engine_rig r;
     struct ue_nas_keys k0;
     uint8_t n0[64], other[64];
-    struct ue_nas_security_ctx snap_sec;
-    uint8_t snap_sqn[6];
-    int l0;
+    static struct ue_nas_security_ctx snap_sec, snap_nc;
+    struct ue_nas_keys k1;
+    uint8_t n1[64];
+    const int *ops;
+    int l0, l1;
 
     ast_start(&r);
     l0 = ast_request(&r, 0, 0, &k0, n0);
@@ -5547,35 +5570,38 @@ static void test_nas_shortcut_not_on_rand_alone(void)
     ast_assert_stored(&r, n0, &k0);
 
     /* The identical request: answered with the stored RES*, nothing else
-     * touched (the non-current context installed by the first run is
-     * removed to show a second install does not happen). */
-    r.e.ctx.nas_sec_non_current_valid = false;
+     * touched: both contexts as they were (the partial one not made
+     * again), and no step of the USIM state's write protocol run. */
     memcpy(&snap_sec, &r.e.ctx.nas_sec, sizeof(snap_sec));
-    memcpy(snap_sqn, r.e.ctx.auth_sqn_ms, 6);
+    memcpy(&snap_nc, &r.e.ctx.nas_sec_non_current, sizeof(snap_nc));
+    usim_test_reset();
     assert(ast_send(&r, n0, l0) == 0x57);
     assert(!memcmp(r.last_ul_nas + 5, k0.res_star, 16));
-    assert(!r.e.ctx.nas_sec_non_current_valid);
+    assert(r.e.ctx.nas_sec_non_current_valid);
+    assert(!memcmp(&snap_nc, &r.e.ctx.nas_sec_non_current, sizeof(snap_nc)));
     assert(!memcmp(&snap_sec, &r.e.ctx.nas_sec, sizeof(snap_sec)));
-    assert(!memcmp(snap_sqn, r.e.ctx.auth_sqn_ms, 6));
+    assert(usim_test_trace(&ops) == 0);
     ast_assert_stored(&r, n0, &k0);
 
     /* The same RAND with another AUTN (MAC altered): not the stored
-     * answer, a MAC failure. */
+     * answer. A new challenge, whose ngKSI is the partial context's: #71
+     * (24501.txt:5148). */
     memcpy(other, n0, (size_t)l0);
     other[AST_MAC_AT] ^= 0x01;
-    assert(ast_send(&r, other, l0) == 0x59 && r.last_ul_nas[3] == 0x14);
+    assert(ast_send(&r, other, l0) == 0x59 && r.last_ul_nas[3] == 0x47);
     assert(!r.e.ctx.auth_stored.valid);
 
-    /* The same RAND and AUTN with another ngKSI: processed as new. */
-    assert(ast_send(&r, n0, l0) == 0x57);
-    ast_assert_stored(&r, n0, &k0);
-    r.e.ctx.nas_sec_non_current_valid = false;
-    memcpy(other, n0, (size_t)l0);
-    other[3] = 1;
-    assert(ast_send(&r, other, l0) == 0x57);
+    /* Run 1 answered and stored under ngKSI 1; its RAND and AUTN with
+     * another ngKSI are not the stored answer: the USIM is asked (#21). */
+    l1 = ast_request(&r, 1, 1, &k1, n1);
+    assert(ast_send(&r, n1, l1) == 0x57);
+    ast_assert_stored(&r, n1, &k1);
+    memcpy(other, n1, (size_t)l1);
+    other[3] = 2;
+    assert(ast_send(&r, other, l1) == 0x59 && r.last_ul_nas[3] == 0x15);
     assert(r.e.ctx.nas_sec_non_current_valid);
     assert(r.e.ctx.nas_sec_non_current.ngksi == 1);
-    assert(r.e.ctx.auth_stored.valid && r.e.ctx.auth_stored.ngksi == 1);
+    assert(!r.e.ctx.auth_stored.valid);
 
     (void)ue_engine_set_radio(&r.e, false);
     rig_deinit(&r);
@@ -5598,11 +5624,16 @@ static void ast_stored_challenge(struct engine_rig *r, struct ue_nas_keys *k,
     ast_assert_stored(r, nas, k);
 }
 
-/* The stored challenge again, after it was deleted: run 0 answered. */
+/* A stored challenge again, after the first was deleted: run 1, under
+ * ngKSI 1, answered (run 0's SQN is recorded in the USIM state: asked
+ * again, it is a replay). */
 static void ast_stored_challenge_again(struct engine_rig *r,
                                        struct ue_nas_keys *k, uint8_t *nas)
 {
-    ast_stored_challenge(r, k, nas);
+    int l = ast_request(r, 1, 1, k, nas);
+
+    assert(ast_send(r, nas, l) == 0x57);
+    ast_assert_stored(r, nas, k);
 }
 
 /* §5.4.1.3.3 a) 1: upon receipt of a SECURITY MODE COMMAND. */
@@ -5799,6 +5830,7 @@ static void test_nas_stored_rand_kept_on_refused_smc(void)
     static struct engine_rig r;
     struct rig_sec s;
     struct ue_nas_keys k;
+    static struct ue_nas_security_ctx nc_snap;
     uint8_t n0[64], smc[8], ok_keys_int[16];
     int i, before;
     bool non_current;
@@ -5838,13 +5870,14 @@ static void test_nas_stored_rand_kept_on_refused_smc(void)
         assert(r.last_ul_nas[3] == (i == 3 ? 0x17 : 0x18));
         assert(r.e.ctx.auth_stored.valid);
         ast_assert_stored(&r, n0, &k);
-        /* The retransmitted challenge is the stored answer, as is. */
-        r.e.ctx.nas_sec_non_current_valid = false;
+        /* The retransmitted challenge is the stored answer, as is: the
+         * partial context the next command names is not made again. */
+        nc_snap = r.e.ctx.nas_sec_non_current;
         assert(ast_send(&r, n0, 42) == 0x57);
         assert(!memcmp(r.last_ul_nas + 5, k.res_star, 16));
-        assert(!r.e.ctx.nas_sec_non_current_valid);
-        /* The context the next command names is still there. */
-        r.e.ctx.nas_sec_non_current_valid = non_current;
+        assert(r.e.ctx.nas_sec_non_current_valid == non_current);
+        assert(!memcmp(&nc_snap, &r.e.ctx.nas_sec_non_current,
+                       sizeof(nc_snap)));
     }
     (void)ue_engine_set_radio(&r.e, false);
     rig_deinit(&r);
@@ -5861,6 +5894,7 @@ static void test_nas_stored_rand_kept_on_refused_smc(void)
 static void test_auth_stored_t3516_window(void)
 {
     static struct engine_rig r;
+    static struct ue_nas_security_ctx nc_snap;
     struct ue_nas_keys k;
     uint8_t n0[64];
     uint64_t start;
@@ -5878,16 +5912,15 @@ static void test_auth_stored_t3516_window(void)
                                                start + 30000));
     assert(!r.e.ctx.auth_stored.valid);
 
-    /* The stored answer given again leaves the start where it was. The
-     * context run 0 made is still held, and its ngKSI is in use (#71,
-     * 24501.txt:5148): the test drops it, to ask the USIM again as the
-     * test did before #71 (NR1b-3 fix round, adapted). */
-    r.e.ctx.nas_sec_non_current_valid = false;
+    /* The stored answer given again leaves the start where it was: a new
+     * challenge stored, then given again from the store (its partial
+     * context not made again). */
     ast_stored_challenge_again(&r, &k, n0);
     start = ast_t3516_start(&r);
-    r.e.ctx.nas_sec_non_current_valid = false;
+    nc_snap = r.e.ctx.nas_sec_non_current;
     assert(ast_send(&r, n0, 42) == 0x57);
-    assert(!r.e.ctx.nas_sec_non_current_valid);     /* the shortcut */
+    assert(!memcmp(&nc_snap, &r.e.ctx.nas_sec_non_current,
+                   sizeof(nc_snap)));                /* the shortcut */
     assert(ast_t3516_start(&r) == start);
     assert(r.e.ctx.auth_challenge_ms == start);     /* one clock */
 
@@ -6034,12 +6067,14 @@ static void test_auth_stored_deleted_on_t3516(void)
 
     ast_start(&r);
     ast_stored_challenge(&r, &k, n0);
-    /* T3516 started 30 s ago: the stored challenge is gone. */
+    /* T3516 started 30 s ago: the stored challenge is gone. Its
+     * retransmission goes to the USIM (its partial context dropped, so
+     * that its ngKSI is not in use), which recorded its SQN: #21, not the
+     * stored RES*. */
     r.e.ctx.auth_challenge_ms -= 30001;
     r.e.ctx.nas_sec_non_current_valid = false;
-    assert(ast_send(&r, n0, 42) == 0x57);
-    assert(r.e.ctx.nas_sec_non_current_valid);        /* run, not shortcut */
-    ast_assert_stored(&r, n0, &k);
+    assert(ast_send(&r, n0, 42) == 0x59 && r.last_ul_nas[3] == 0x15);
+    assert(!r.e.ctx.auth_stored.valid);
 
     (void)ue_engine_set_radio(&r.e, false);
     rig_deinit(&r);
@@ -6861,6 +6896,7 @@ static void test_cell_barring_list_full_replaces_the_earliest(void)
 
 /* RAN_TEST_AKA_ONE=<name> runs that one test of the group. */
 static void test_usim_gate_drops_auth_request_on_connection(void);
+static void run_aka_usim_tests(void);
 
 static void run_aka_stored_tests(void)
 {
@@ -6899,6 +6935,7 @@ static void run_aka_stored_tests(void)
     AKA_RUN(test_t3520_stopped_on_idle_registered);
     AKA_RUN(test_usim_gate_drops_auth_request_on_connection);
 #undef AKA_RUN
+    run_aka_usim_tests();
 }
 
 /*
@@ -7118,6 +7155,480 @@ static void test_usim_gate_drops_auth_request_on_connection(void)
     (void)ue_engine_set_radio(&r.e, false);
     rig_deinit(&r);
     printf("  the USIM gate drops an Authentication Request on a connection ok\n");
+}
+
+/* --- NR1b-2: 5G AKA on the durable USIM state (design §9.8) ------------- */
+
+static void update_on_new_connection(struct engine_rig *r, struct rig_sec *s);
+
+static uint64_t aka_sqn48(const uint8_t s[6])
+{
+    uint64_t v = 0;
+
+    for (int i = 0; i < 6; i++)
+        v = v << 8 | s[i];
+    return v;
+}
+
+/*
+ * plain[n], the UE's Authentication Failure (table 8.2.4.1.1: 7e 00 59,
+ * the 5GMM cause, the Authentication failure parameter IE 30 0e AUTS): #21
+ * with an AUTS of 14 octets that the network side verifies (TS 33.102
+ * §6.3.5, fake_core's HSS: f5* gives SQN_MS, f1* its MAC-S, AMF* 0000) for
+ * the RAND rand, its SQN_MS the one want holds (MAC-S covers SEQ and IND).
+ */
+static void aka_assert_auts(struct engine_rig *r, const uint8_t *plain, int n,
+                            const uint8_t rand[16], const uint8_t want[6])
+{
+    static struct fc_hss h;
+    const char *supi = r->e.ctx.cfg.sim.imsi;
+
+    printf("  Authentication Failure: len=%d type=0x%02x cause=%u auts_len=%u\n",
+           n, n > 2 ? plain[2] : 0, n > 3 ? plain[3] : 0,
+           n > 5 ? plain[5] : 0);
+    assert(n == 20 && plain[0] == 0x7e && plain[2] == 0x59 &&
+           plain[3] == 0x15 && plain[4] == 0x30 && plain[5] == 14);
+    fc_hss_init(&h, 1);
+    assert(fc_hss_auth_failure(&h, supi, nas_rig_k, nas_rig_opc, rand, plain,
+                               (size_t)n) == FC_AUTH_FAILURE_RESYNCED);
+    assert(fc_hss_seq_he(&h, supi) == (aka_sqn48(want) >> 5) + 1);
+}
+
+/* The rig's USIM state file, whole: its length. */
+static ssize_t aka_state_file(struct engine_rig *r, uint8_t *buf, size_t cap)
+{
+    char path[PATH_MAX];
+    ssize_t n;
+    int fd;
+
+    usim_tt_state_path(&r->usim_tt, r->e.ctx.cfg.sim.imsi, path, sizeof(path));
+    fd = open(path, O_RDONLY);
+    assert(fd >= 0);
+    n = read(fd, buf, cap);
+    close(fd);
+    assert(n > 0 && (size_t)n < cap);
+    return n;
+}
+
+/*
+ * TS 33.102 annex C.2.2 b (33102.txt:1197): "If SEQ <= SEQMS (i) the USIM
+ * shall generate a synchronisation failure message using the highest
+ * previously accepted sequence number anywhere in the array, i.e. SQNMS";
+ * 24501.txt:5150: Authentication Failure #21 with the AUTS. The same AUTN
+ * twice: the second answer is #21 whose AUTS gives back the SQN_MS the
+ * durable state holds. Neither a radio off/on (the context kept, NR1b-R)
+ * nor a deletion of the 5G-GUTI and the context (a Registration Reject
+ * #9) gets past the state: the old challenge is #21 each time.
+ */
+static void test_sqn_replay_sends_synch_failure(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    struct ue_nas_keys k;
+    uint8_t dl[64], plain[128], rand0[16], sqn0[6], ms[6];
+    uint8_t rej[16];
+    int n, rl, before;
+
+    rig_init(&r, "208010123456789");
+    assert(rig_register(&r, &s));
+    nas_rig_vector(0, rand0, sqn0);
+    rig_sqn_ms(&r, ms);
+    assert(!memcmp(ms, sqn0, 6));
+
+    /* Run 0 again (ngKSI 1: 0 is in use), protected as the connection
+     * asks once secure exchange is established. */
+    n = nas_rig_auth_request(r.e.ctx.cfg.sim.imsi, 0, 1, &k, dl, sizeof(dl));
+    before = r.ul_nas;
+    send_protected_settle(&r, &s, dl, (size_t)n);
+    assert(rig_wait_ul(&r, before, 3000));
+    n = rig_unprotect_ul(&r, &s, plain, sizeof(plain));
+    aka_assert_auts(&r, plain, n, rand0, sqn0);
+    assert(r.e.ctx.nas_sec.active && r.e.ctx.nas_sec.ngksi == 0 &&
+           !r.e.ctx.nas_sec_non_current_valid);
+    rig_sqn_ms(&r, ms);
+    assert(!memcmp(ms, sqn0, 6));
+    printf("  the same AUTN twice: #21, AUTS gives the stored SQN_MS ok\n");
+
+    /* A radio off/on: the context is kept, the state too. */
+    assert(ue_engine_set_radio(&r.e, false) == 0);
+    (void)rig_pump(&r, 500, NULL);
+    setups_wanted = r.setup_completes + 1;
+    r.answer_setup = true;
+    assert(ue_engine_set_radio(&r.e, true) == 0);
+    assert(rig_pump(&r, 5000, setups_reached));
+    (void)rig_settle(&r);
+    n = nas_rig_auth_request(r.e.ctx.cfg.sim.imsi, 0, 1, &k, dl, sizeof(dl));
+    before = r.ul_nas;
+    rig_send_dl_nas(&r, dl, (size_t)n);
+    assert(rig_wait_ul(&r, before, 3000));
+    /* Integrity protected with the kept context (no secure exchange yet
+     * on this connection: not ciphered), its MAC checked. */
+    assert(r.last_ul_nas[1] == NAS_RIG_SHT_INT);
+    n = rig_unprotect_ul(&r, &s, plain, sizeof(plain));
+    aka_assert_auts(&r, plain, n, rand0, sqn0);
+    printf("  after a radio off/on: #21 ok\n");
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+
+    /* The 5G-GUTI and the context deleted: a restarted core's plain
+     * Registration Reject #9 on a new connection (24501.txt:1106 e,
+     * §5.5.1.3.5); the UE registers again with the SUCI, in clear, and
+     * the old challenge is still behind the state. */
+    rl = nb_registration_reject(rej, sizeof(rej), 9, -1, -1);
+    assert(rl > 0);
+    update_on_new_connection(&r, &s);
+    send_plain_settle(&r, rej, (size_t)rl);
+    assert(r.e.ctx.guti_len == 0 && !r.e.ctx.nas_sec.active);
+    setups_wanted = r.setup_completes + 1;
+    rig_send_rrc_release(&r);
+    assert(rig_pump(&r, 5000, setups_reached));
+    (void)rig_settle(&r);
+    assert(r.last_setup_nas[1] == 0x00);
+    n = nas_rig_auth_request(r.e.ctx.cfg.sim.imsi, 0, 1, &k, dl, sizeof(dl));
+    before = r.ul_nas;
+    rig_send_dl_nas(&r, dl, (size_t)n);
+    assert(rig_wait_ul(&r, before, 3000));
+    assert(r.last_ul_nas[1] == 0x00);
+    aka_assert_auts(&r, r.last_ul_nas, r.last_ul_nas_len, rand0, sqn0);
+    printf("  after the identity is deleted: #21 ok\n");
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  a replayed sequence number gets a synchronisation failure ok\n");
+}
+
+/*
+ * NAS and IMS check every challenge against one window, the durable USIM
+ * state's (design §9.5, §9.8): what NAS accepts is not fresh for IMS, and
+ * what IMS accepts is not fresh for NAS. IMS does not use the state on this
+ * branch yet (S3-6): its side is the state's own calls, on the rig's state
+ * between two NAS challenges, with USIM_USE_IMS.
+ */
+static void test_nas_and_ims_share_window(void)
+{
+    static struct engine_rig r;
+    struct ue_nas_keys k;
+    uint8_t n0[64], rand[16], sqn[6], ims_rand[16];
+    int l;
+
+    ast_start(&r);
+    l = ast_request(&r, 0, 0, &k, n0);
+    assert(ast_send(&r, n0, l) == 0x57);            /* SEQ 1, NAS */
+
+    /* IMS: SEQ 1 at IND 0 again, another RAND: not fresh. */
+    nas_rig_vector(0, rand, sqn);
+    memset(ims_rand, 0x5a, sizeof(ims_rand));
+    assert(usim_state_check(r.usim, ims_rand, sqn, NULL) ==
+           USIM_CHAL_SYNC_FAILURE);
+    /* IMS accepts SEQ 5. */
+    nas_rig_vector(4, rand, sqn);
+    assert(usim_state_accept(r.usim, ims_rand, sqn, USIM_USE_IMS) ==
+           USIM_ST_OK);
+
+    /* NAS: SEQ 3, fresh before IMS took SEQ 5, is behind now: #21. */
+    l = ast_request(&r, 2, 1, &k, n0);
+    assert(ast_send(&r, n0, l) == 0x59 && r.last_ul_nas[3] == 0x15);
+    /* NAS: SEQ 6 is fresh for both. */
+    l = ast_request(&r, 5, 1, &k, n0);
+    assert(ast_send(&r, n0, l) == 0x57);
+    nas_rig_vector(5, rand, sqn);
+    assert(usim_state_check(r.usim, ims_rand, sqn, NULL) ==
+           USIM_CHAL_SYNC_FAILURE);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  NAS and IMS share one window ok\n");
+}
+
+/*
+ * The AUTS of a NAS #21 carries SQN_MS, the highest SQN accepted anywhere
+ * in the array, whichever domain accepted it (33102.txt:1197): here one
+ * IMS accepted at another IND than the challenge's.
+ */
+static void test_nas_resync_uses_shared_sqn_ms(void)
+{
+    static struct engine_rig r;
+    struct ue_nas_keys k;
+    uint8_t n0[64], rand[16], sqn[6], ims_rand[16], ims_sqn[6];
+    int l;
+
+    ast_start(&r);
+    l = ast_request(&r, 0, 0, &k, n0);
+    assert(ast_send(&r, n0, l) == 0x57);
+    memset(ims_rand, 0xa5, sizeof(ims_rand));
+    nas_rig_vector(9, rand, ims_sqn);                 /* SEQ 10 */
+    ims_sqn[5] |= 0x03;                                /* IND 3 */
+    assert(usim_state_accept(r.usim, ims_rand, ims_sqn, USIM_USE_IMS) ==
+           USIM_ST_OK);
+
+    /* Run 0 again under another ngKSI: SEQ 1 at IND 0, not above
+     * SEQ_MS(0) = 1 (C.2.2 b); SQN_MS is IMS's SEQ 10 at IND 3. */
+    l = ast_request(&r, 0, 1, &k, n0);
+    assert(ast_send(&r, n0, l) == 0x59);
+    nas_rig_vector(0, rand, sqn);
+    aka_assert_auts(&r, r.last_ul_nas, r.last_ul_nas_len, rand, ims_sqn);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  a NAS resynchronisation gives the shared SQN_MS ok\n");
+}
+
+/*
+ * Design §9.8 step 1: the same challenge again (RAND, AUTN and ngKSI) is
+ * answered with the stored RES*, and the USIM state is neither asked nor
+ * written: no step of the write protocol runs, the state file is
+ * unchanged.
+ */
+static void test_nas_retransmitted_same_rand_resends_res_without_state_write(void)
+{
+    static struct engine_rig r;
+    static uint8_t before_f[8192], after_f[8192];
+    struct ue_nas_keys k;
+    uint8_t n0[64];
+    const int *ops;
+    ssize_t nb, na;
+    int l;
+
+    ast_start(&r);
+    l = ast_request(&r, 0, 0, &k, n0);
+    assert(ast_send(&r, n0, l) == 0x57);
+    nb = aka_state_file(&r, before_f, sizeof(before_f));
+    usim_test_reset();
+    assert(ast_send(&r, n0, l) == 0x57);
+    assert(!memcmp(r.last_ul_nas + 5, k.res_star, 16));
+    printf("  retransmission: state steps run=%zu\n", usim_test_trace(&ops));
+    assert(usim_test_trace(&ops) == 0);
+    na = aka_state_file(&r, after_f, sizeof(after_f));
+    assert(nb == na && !memcmp(before_f, after_f, (size_t)na));
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  a retransmitted challenge gets its RES* again, no state "
+           "written ok\n");
+}
+
+/*
+ * A RAND the USIM state accepted already, under a fresh SQN (design §9.8:
+ * a network fault or a forgery): refused, with no answer, an ERROR and a
+ * counter; nothing recorded.
+ */
+static void test_nas_rand_seen_refused(void)
+{
+    static struct engine_rig r;
+    static uint8_t before_f[8192], after_f[8192];
+    struct ue_nas_keys k;
+    uint8_t n0[64], rand[16], sqn[6], unused[6];
+    ssize_t nb, na;
+    int l, before;
+
+    ast_start(&r);
+    l = ast_request(&r, 0, 0, &k, n0);
+    assert(ast_send(&r, n0, l) == 0x57);
+    nb = aka_state_file(&r, before_f, sizeof(before_f));
+    nas_rig_vector(0, rand, unused);
+    nas_rig_vector(9, unused, sqn);                    /* SEQ 10: fresh */
+    l = nas_rig_auth_request_vec(r.e.ctx.cfg.sim.imsi, rand, sqn, 1, &k, n0,
+                                 sizeof(n0));
+    assert(l == 42);
+    before = r.ul_nas;
+    rig_send_dl_nas(&r, n0, (size_t)l);
+    assert(!rig_wait_ul(&r, before, 1000));
+    printf("  RAND seen with a fresh SQN: answered=%d refused=%u\n",
+           (int)(r.ul_nas != before), (unsigned)r.e.ctx.auth_rand_seen_refused);
+    assert(r.e.ctx.auth_rand_seen_refused == 1);
+    na = aka_state_file(&r, after_f, sizeof(after_f));
+    assert(nb == na && !memcmp(before_f, after_f, (size_t)na));
+    assert(usim_state_check(r.usim, (uint8_t[16]){ 0x77 }, sqn, NULL) ==
+           USIM_CHAL_FRESH);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  a RAND seen again is refused ok\n");
+}
+
+/* The engine's transport PDUs sent when the state file was renamed into
+ * place (design §9.8 step 4, its last durable step but the directory
+ * sync), and whether the answer was stored then. */
+static struct engine_rig *g_aka_hook_rig;
+static uint64_t g_aka_hook_tx;
+static int g_aka_hook_hits;
+static bool g_aka_hook_stored, g_aka_hook_non_current;
+
+static void aka_order_hook(int op, void *arg)
+{
+    (void)arg;
+    if (op != UT_STATE_DIR_SYNC || !g_aka_hook_rig)
+        return;
+    g_aka_hook_hits++;
+    g_aka_hook_tx = g_aka_hook_rig->e.ctx.ran.tx_pdu_count;
+    g_aka_hook_stored = g_aka_hook_rig->e.ctx.auth_stored.valid;
+    g_aka_hook_non_current = g_aka_hook_rig->e.ctx.nas_sec_non_current_valid;
+}
+
+/*
+ * Design §9.8 steps 4 to 6: the challenge is recorded durably before its
+ * answer is stored and before the Authentication Response leaves. At the
+ * last step of the state write no PDU has left since the challenge came,
+ * and nothing is stored.
+ */
+static void test_nas_accept_before_auth_response(void)
+{
+    static struct engine_rig r;
+    struct ue_nas_keys k;
+    uint8_t n0[64];
+    uint64_t tx_before;
+    int l;
+
+    ast_start(&r);
+    l = ast_request(&r, 0, 0, &k, n0);
+    (void)rig_settle(&r);
+    tx_before = r.e.ctx.ran.tx_pdu_count;
+    g_aka_hook_rig = &r;
+    g_aka_hook_hits = 0;
+    usim_test_set_hook(aka_order_hook, NULL);
+    assert(ast_send(&r, n0, l) == 0x57);
+    usim_test_set_hook(NULL, NULL);
+    g_aka_hook_rig = NULL;
+    printf("  at the state write: hits=%d tx=%llu (before %llu) stored=%d\n",
+           g_aka_hook_hits, (unsigned long long)g_aka_hook_tx,
+           (unsigned long long)tx_before, (int)g_aka_hook_stored);
+    assert(g_aka_hook_hits == 1);
+    assert(g_aka_hook_tx == tx_before);
+    assert(!g_aka_hook_stored);
+    assert(r.e.ctx.ran.tx_pdu_count > tx_before);
+    ast_assert_stored(&r, n0, &k);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  the USIM state is recorded before the Authentication "
+           "Response ok\n");
+}
+
+/*
+ * The state write fails (the rename of the state file, injected): no
+ * answer leaves, no key of the challenge is kept, nothing is stored, and
+ * the state file is the one before (design §9.8, "Échecs").
+ */
+static void test_nas_state_io_failure_sends_nothing(void)
+{
+    static struct engine_rig r;
+    static uint8_t before_f[8192], after_f[8192];
+    struct ue_nas_keys k;
+    uint8_t n0[64];
+    ssize_t nb, na;
+    int l, before;
+
+    ast_start(&r);
+    l = ast_request(&r, 0, 0, &k, n0);
+    nb = aka_state_file(&r, before_f, sizeof(before_f));
+    usim_test_reset();
+    usim_test_fail(UT_STATE_RENAME, 1, false);
+    before = r.ul_nas;
+    rig_send_dl_nas(&r, n0, (size_t)l);
+    assert(!rig_wait_ul(&r, before, 1000));
+    usim_test_reset();
+    printf("  state write failed: answered=%d non_current=%d stored=%d "
+           "refused=%d\n", (int)(r.ul_nas != before),
+           (int)r.e.ctx.nas_sec_non_current_valid,
+           (int)r.e.ctx.auth_stored.valid, (int)r.e.ctx.auth_stored.refused);
+    assert(!r.e.ctx.nas_sec_non_current_valid);
+    assert(!r.e.ctx.auth_stored.valid || r.e.ctx.auth_stored.refused);
+    na = aka_state_file(&r, after_f, sizeof(after_f));
+    assert(nb == na && !memcmp(before_f, after_f, (size_t)na));
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  a failed USIM state write sends nothing ok\n");
+}
+
+/*
+ * The state write fails, then the network retransmits the very challenge
+ * (T3560): no answer either. Not a RES* (nothing was stored), and not a #21
+ * built from the SQN the failed write left in memory: the challenge stays
+ * refused. A new challenge is then checked and answered as usual.
+ */
+static void test_nas_state_io_failure_then_retransmit_sends_nothing(void)
+{
+    static struct engine_rig r;
+    struct ue_nas_keys k;
+    uint8_t n0[64];
+    int l, before;
+
+    ast_start(&r);
+    l = ast_request(&r, 0, 0, &k, n0);
+    usim_test_reset();
+    usim_test_fail(UT_STATE_RENAME, 1, false);
+    before = r.ul_nas;
+    rig_send_dl_nas(&r, n0, (size_t)l);
+    assert(!rig_wait_ul(&r, before, 1000));
+    usim_test_reset();
+
+    before = r.ul_nas;
+    rig_send_dl_nas(&r, n0, (size_t)l);
+    assert(!rig_wait_ul(&r, before, 1000));
+    printf("  retransmitted after a failed write: answered=%d\n",
+           (int)(r.ul_nas != before));
+    assert(!r.e.ctx.nas_sec_non_current_valid);
+
+    l = ast_request(&r, 1, 1, &k, n0);
+    assert(ast_send(&r, n0, l) == 0x57);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  its retransmission sends nothing either ok\n");
+}
+
+/*
+ * No USIM state open (an engine without one, or one the state bridge
+ * closed): no Authentication Request is answered, nothing is computed or
+ * kept (design §9.8: "A missing or invalid state refuses the NAS AKA").
+ */
+static void test_nas_missing_state_refuses_aka(void)
+{
+    static struct engine_rig r;
+    struct ue_nas_keys k;
+    uint8_t n0[64];
+    int l, before;
+
+    ast_start(&r);
+    /* An engine with no state given, the MM gate open: the engine's own
+     * refusal, not the bridge's (S3-5d). */
+    r.e.ctx.usim = NULL;
+    assert(!r.e.ctx.mm.usim_refused);
+    l = ast_request(&r, 0, 0, &k, n0);
+    before = r.ul_nas;
+    rig_send_dl_nas(&r, n0, (size_t)l);
+    assert(!rig_wait_ul(&r, before, 1000));
+    printf("  no USIM state: answered=%d non_current=%d stored=%d open=%d\n",
+           (int)(r.ul_nas != before), (int)r.e.ctx.nas_sec_non_current_valid,
+           (int)r.e.ctx.auth_stored.valid, (int)r.e.ctx.auth_challenge_open);
+    assert(!r.e.ctx.nas_sec_non_current_valid && !r.e.ctx.auth_stored.valid);
+    assert(!r.e.ctx.auth_challenge_open);
+
+    /* Given back: the same challenge is answered. */
+    ue_engine_set_usim(&r.e, r.usim);
+    assert(ast_send(&r, n0, l) == 0x57);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  no USIM state, no AKA ok\n");
+}
+
+static void run_aka_usim_tests(void)
+{
+    const char *one = getenv("RAN_TEST_AKA_ONE");
+#define AKA_RUN(f) do { if (!one || !strcmp(one, #f)) f(); } while (0)
+    AKA_RUN(test_sqn_replay_sends_synch_failure);
+    AKA_RUN(test_nas_and_ims_share_window);
+    AKA_RUN(test_nas_resync_uses_shared_sqn_ms);
+    AKA_RUN(test_nas_retransmitted_same_rand_resends_res_without_state_write);
+    AKA_RUN(test_nas_rand_seen_refused);
+    AKA_RUN(test_nas_accept_before_auth_response);
+    AKA_RUN(test_nas_state_io_failure_sends_nothing);
+    AKA_RUN(test_nas_state_io_failure_then_retransmit_sends_nothing);
+    AKA_RUN(test_nas_missing_state_refuses_aka);
+#undef AKA_RUN
 }
 
 /*
@@ -8594,8 +9105,7 @@ static void test_radio_cycle_keeps_security_context(void)
     guti_len = r.e.ctx.guti_len;
     assert(guti_len > 0 && guti_len <= sizeof(guti));
     memcpy(guti, r.e.ctx.guti, guti_len);
-    assert(r.e.ctx.auth_sqn_ms_valid);
-    memcpy(sqn_ms, r.e.ctx.auth_sqn_ms, sizeof(sqn_ms));
+    rig_sqn_ms(&r, sqn_ms);
     prev = s.ul_count_seen;
     dl = r.e.ctx.nas_sec.dl_count;
 
@@ -8611,8 +9121,12 @@ static void test_radio_cycle_keeps_security_context(void)
     assert_secctx_current(&r, ngksi);
     assert(r.e.ctx.guti_len == guti_len &&
            memcmp(r.e.ctx.guti, guti, guti_len) == 0);
-    assert(r.e.ctx.auth_sqn_ms_valid &&
-           memcmp(r.e.ctx.auth_sqn_ms, sqn_ms, sizeof(sqn_ms)) == 0);
+    {
+        uint8_t now_ms_sqn[6];
+
+        rig_sqn_ms(&r, now_ms_sqn);
+        assert(memcmp(now_ms_sqn, sqn_ms, sizeof(sqn_ms)) == 0);
+    }
     /* The DL NAS COUNT, the largest verified (1039), stays too: a replay
      * of an earlier downlink is still one after the cycle. */
     assert(r.e.ctx.nas_sec.dl_count.sqn == dl.sqn &&
@@ -8796,7 +9310,7 @@ static void test_new_engine_starts_empty(void)
 
     rig_init(&r, "208010123456789");
     assert_secctx_gone(&r);
-    assert(r.e.ctx.guti_len == 0 && !r.e.ctx.auth_sqn_ms_valid);
+    assert(r.e.ctx.guti_len == 0);
     assert(r.e.ctx.mm.update_status != UE_5U1_UPDATED);
     r.answer_setup = true;
     setups_wanted = r.setup_completes + 1;

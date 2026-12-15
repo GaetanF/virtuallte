@@ -20,6 +20,8 @@
 #include "ue_rrc.h"
 #include "ue_sm.h"
 #include "ue_up.h"
+#include "ue_usim_sqn.h"
+#include "ue_usim_state.h"
 
 static void engine_refresh_snapshot(struct ue_context *ctx);
 
@@ -618,6 +620,37 @@ static void engine_auth_stored_forget(struct ue_context *ctx)
     memset(&ctx->auth_stored, 0, sizeof(ctx->auth_stored));
 }
 
+/* The challenge of event, accepted and recorded durably (design §9.8, step
+ * 5): its RAND and RES*, with its AUTN and ngKSI, and the generation of the
+ * 5G NAS security contexts its partial context was made under. */
+static void engine_auth_stored_keep(struct ue_context *ctx,
+                                    const struct ue_nas_event *event,
+                                    const uint8_t res_star[16])
+{
+    memset(&ctx->auth_stored, 0, sizeof(ctx->auth_stored));
+    ctx->auth_stored.valid = true;
+    memcpy(ctx->auth_stored.rand, event->auth_rand, 16);
+    memcpy(ctx->auth_stored.autn, event->auth_autn, 16);
+    ctx->auth_stored.has_ngksi = event->has_ngksi;
+    ctx->auth_stored.ngksi = event->has_ngksi ? event->ngksi : 0;
+    memcpy(ctx->auth_stored.res_star, res_star, 16);
+    ctx->auth_stored.sec_gen = ctx->nas_sec_gen;
+}
+
+/* The challenge of event, valid but not recorded by the USIM state: kept
+ * as refused, with no RES*, so that its retransmission is not answered. */
+static void engine_auth_stored_refuse(struct ue_context *ctx,
+                                      const struct ue_nas_event *event)
+{
+    memset(&ctx->auth_stored, 0, sizeof(ctx->auth_stored));
+    ctx->auth_stored.valid = true;
+    ctx->auth_stored.refused = true;
+    memcpy(ctx->auth_stored.rand, event->auth_rand, 16);
+    memcpy(ctx->auth_stored.autn, event->auth_autn, 16);
+    ctx->auth_stored.has_ngksi = event->has_ngksi;
+    ctx->auth_stored.ngksi = event->has_ngksi ? event->ngksi : 0;
+}
+
 /* 24501.txt:5086, c): the UE enters 5GMM-DEREGISTERED or 5GMM-NULL (here
  * the SIM not ready). */
 static void engine_auth_stored_forget_if_deregistered(struct ue_context *ctx)
@@ -810,8 +843,6 @@ static void engine_clear_nas_identity(struct ue_context *ctx)
     /* No 5G-S-TMSI is provided any more: an RRCSetupComplete still to come
      * carries no ng-5G-S-TMSI-Part2 (TS 38.331 §5.3.3.4). */
     ctx->rrc_s_tmsi_part1_sent = false;
-    memset(ctx->auth_sqn_ms, 0, sizeof(ctx->auth_sqn_ms));
-    ctx->auth_sqn_ms_valid = false;
     ctx->reg_ngksi = 7;
     ctx->reg_ngksi_valid = false;
     ctx->initial_reg_valid = false;
@@ -837,7 +868,8 @@ static void engine_clear_security_context(struct ue_context *ctx)
  * native 5G NAS security context, with its ngKSI and its NAS COUNTs, is
  * what §4.4.2.1.3 stores on entering 5GMM-DEREGISTERED (24501.txt:968) and
  * the initial message after switch-on is protected with (1025, 1038); the
- * 5G-GUTI (3869) and the USIM's SQN_MS stay with it, in RAM only (NR-A9).
+ * 5G-GUTI (3869) stays with it, in RAM only (NR-A9); the SQN state is
+ * the durable USIM state's, outside the engine (design §9.8).
  * Deleted: a non-current, partial native context (957 g; only the current
  * one is stored, 968), and what belonged to the N1 connection, the last
  * Security Mode Command and DL security header kept for replay handling
@@ -3481,6 +3513,16 @@ static bool engine_auth_stored_match(struct ue_context *ctx,
         engine_auth_stored_forget(ctx);
         return false;
     }
+    /* An answer belongs to the partial context its challenge made: once
+     * that context is consumed or deleted (a Security Mode Command, a
+     * radio off, a deletion: each moves nas_sec_gen), the answer is never
+     * given again (design §9.8, "never" rules). */
+    if (!ctx->auth_stored.refused &&
+        (!ctx->nas_sec_non_current_valid ||
+         ctx->auth_stored.sec_gen != ctx->nas_sec_gen)) {
+        engine_auth_stored_forget(ctx);
+        return false;
+    }
     return event->has_auth_rand && event->has_auth_autn &&
            memcmp(ctx->auth_stored.rand, event->auth_rand, 16) == 0 &&
            memcmp(ctx->auth_stored.autn, event->auth_autn, 16) == 0 &&
@@ -3794,14 +3836,14 @@ static void engine_process_nas_event(struct ue_context *ctx,
     enum ue_mm_proc_step mm_step_before;
     enum ue_sm_proc_step sm_step_before;
 
-    /* No AKA without the durable USIM state (S3-5d): a challenge that
-     * arrives while it is refused is dropped before anything is computed,
-     * stored or started, as if it had not come: no response, no key, no
-     * RES*, no authentication window opened, T3520 and T3540 left as they
-     * are. Keyed on the MM gate, not on ctx->usim: engines without a state
-     * bridge (unit tests) are not gated. */
+    /* No AKA without the durable USIM state (S3-5d, NR1b-2): a challenge
+     * that arrives while it is refused, or with no state open at all, is
+     * dropped before anything is computed, stored or started, as if it had
+     * not come: no response, no key, no RES*, no authentication window
+     * opened, T3520 and T3540 left as they are. The SQN freshness of every
+     * challenge is the state's (design §9.8), never a copy in memory. */
     if (event->type == UE_NAS_EVENT_AUTHENTICATION_REQUEST &&
-        ctx->mm.usim_refused) {
+        (ctx->mm.usim_refused || !ctx->usim)) {
         LOG_WRN(NAS, "Authentication Request dropped: no USIM state (AKA refused)");
         return;
     }
@@ -4403,6 +4445,10 @@ static void engine_process_nas_event(struct ue_context *ctx,
         char snn[96], supi[48];
         int nas_len;
         int i;
+        /* This challenge's Milenage results and keys: kept apart until
+         * the USIM state has recorded it. */
+        struct ue_milenage_result milenage;
+        struct ue_nas_keys keys;
 
         LOG_INF(NAS, "Authentication Request received");
         /* T3520 stops on receipt, whatever the challenge turns out to be
@@ -4416,12 +4462,19 @@ static void engine_process_nas_event(struct ue_context *ctx,
                    LOG_HEX(event->auth_autn, 16));
 
         /*
-         * 24501.txt:5076: the same challenge again (RAND, AUTN and ngKSI
-         * those of the one answered): the stored RES* answers it, the USIM
-         * is not asked. Nothing else moves: no key derived or installed, no
-         * NAS count, no SQN state.
+         * Design §9.8, step 1: a legitimate retransmission. 24501.txt:5076:
+         * the same challenge again (RAND, AUTN and ngKSI those of the one
+         * answered): the stored RES* answers it, the USIM is not asked.
+         * Nothing else moves: no key derived or installed, no NAS count, no
+         * SQN state written. A challenge whose durable record failed has no
+         * stored answer: its retransmission is not answered either.
          */
         if (engine_auth_stored_match(ctx, event, now_ms)) {
+            if (ctx->auth_stored.refused) {
+                LOG_WRN(NAS, "Authentication Request: retransmission of a "
+                        "challenge the USIM state did not record, not answered");
+                break;
+            }
             nas_len = ue_nas_encode_auth_response(
                 nas_buf, sizeof(nas_buf), ctx->auth_stored.res_star,
                 sizeof(ctx->auth_stored.res_star));
@@ -4482,15 +4535,15 @@ static void engine_process_nas_event(struct ue_context *ctx,
 
         memset(sqn, 0, sizeof(sqn));
         if (ue_milenage_compute(opc, k, event->auth_rand, sqn, amf,
-                                &ctx->nas_sec.milenage) < 0)
+                                &milenage) < 0)
             break;
 
         memcpy(sqn_xor_ak, event->auth_autn, 6);
         for (i = 0; i < 6; i++)
-            sqn[i] = sqn_xor_ak[i] ^ ctx->nas_sec.milenage.ak[i];
+            sqn[i] = sqn_xor_ak[i] ^ milenage.ak[i];
 
         if (ue_milenage_compute(opc, k, event->auth_rand, sqn, amf,
-                                &ctx->nas_sec.milenage) < 0)
+                                &milenage) < 0)
             break;
 
         /* Logged before the MAC check: a MAC failure is when it is needed. */
@@ -4498,9 +4551,9 @@ static void engine_process_nas_event(struct ue_context *ctx,
             ue_milenage_log_crypto(k, opc,
                                    ctx->cfg.sim.opc_source == UE_SIM_OPC_FROM_OP,
                                    event->auth_rand, event->auth_autn, amf,
-                                   &ctx->nas_sec.milenage);
+                                   &milenage);
 
-        memcpy(calc_autn_mac, ctx->nas_sec.milenage.mac_a, 8);
+        memcpy(calc_autn_mac, milenage.mac_a, 8);
         memcpy(autn_mac, event->auth_autn + 8, 8);
         if (memcmp(calc_autn_mac, autn_mac, 8) != 0) {
             /* XMAC != MAC → Authentication Failure, cause MAC failure (#20). */
@@ -4510,31 +4563,42 @@ static void engine_process_nas_event(struct ue_context *ctx,
         }
 
         /*
-         * SQN range check (TS 33.102 §6.3.5). If our highest accepted SQN is
-         * ahead of the received SQN, the network is behind: reply with
-         * Authentication Failure, cause synch failure (#21), carrying an AUTS
-         * resync token so the network can re-synchronise.
+         * Step 2, freshness, on the durable USIM state shared by NAS and IMS
+         * (usim_state_check: TS 33.102 annex C.2.1, C.2.2, then the ring of
+         * accepted RANDs). 33102.txt:1197: "If SEQ <= SEQMS (i) the USIM
+         * shall generate a synchronisation failure message using the highest
+         * previously accepted sequence number anywhere in the array, i.e.
+         * SQNMS" (C.2.1, 1189, the same for a jump beyond Delta);
+         * 24501.txt:5150: Authentication Failure #21 "synch failure" with
+         * the AUTS (33102.txt:537: Conc(SQNMS) || MAC-S). Nothing is
+         * recorded.
          */
-        if (ctx->auth_sqn_ms_valid && memcmp(sqn, ctx->auth_sqn_ms, 6) < 0) {
-            struct ue_milenage_result rs;
-            uint8_t amf_zero[2] = { 0x00, 0x00 };
-            uint8_t auts[14];
-            int j;
+        {
+            uint8_t sqn_ms[6], auts[14];
+            enum usim_chal chal = usim_state_check(ctx->usim, event->auth_rand,
+                                                   sqn, sqn_ms);
 
-            if (ue_milenage_compute(opc, k, event->auth_rand,
-                                    ctx->auth_sqn_ms, amf_zero, &rs) == 0) {
-                for (j = 0; j < 6; j++)
-                    auts[j] = (uint8_t)(ctx->auth_sqn_ms[j] ^ rs.ak_star[j]);
-                memcpy(auts + 6, rs.mac_s, 8);
-                LOG_WRN(NAS, "Authentication Request: SQN behind, sending Auth Failure #21 (synch) + AUTS");
-                engine_send_auth_failure(ctx, 0x15, auts, sizeof(auts), now_ms);
+            if (chal == USIM_CHAL_SYNC_FAILURE) {
+                if (usim_auts(k, opc, event->auth_rand, sqn_ms, auts) == 0) {
+                    LOG_WRN(NAS, "Authentication Request: SQN behind, sending Auth Failure #21 (synch) + AUTS");
+                    engine_send_auth_failure(ctx, 0x15, auts, sizeof(auts), now_ms);
+                } else {
+                    LOG_ERR(NAS, "Authentication Request: SQN behind, no AUTS computed: not answered");
+                }
+                memset(auts, 0, sizeof(auts));
+                break;
             }
-            break;
+            if (chal == USIM_CHAL_RAND_SEEN) {
+                /* A RAND the USIM accepted already, under a fresh SQN: a
+                 * network fault or a forgery, refused with no answer
+                 * (design §9.8, a hardening of VirtualLTE). */
+                ctx->auth_rand_seen_refused++;
+                LOG_ERR(NAS, "Authentication Request: RAND already accepted once, "
+                        "challenge refused, not answered (%u so far)",
+                        (unsigned)ctx->auth_rand_seen_refused);
+                break;
+            }
         }
-
-        /* The USIM accepts AUTN (MAC and SQN): it records the SQN. */
-        memcpy(ctx->auth_sqn_ms, sqn, 6);
-        ctx->auth_sqn_ms_valid = true;
 
         /*
          * Then the ME accessing 5G checks the AMF separation bit, bit 0 (the
@@ -4548,8 +4612,48 @@ static void engine_process_nas_event(struct ue_context *ctx,
             break;
         }
 
-        /* Accept this challenge: its RAND, SQN xor AK and ABBA enter the
-         * context, and its ngKSI is recorded. */
+        /*
+         * The keys 5G-AKA binds to the serving network (TS 33.501 6.1.1.4;
+         * the SUPI is the IMSI), computed before anything is recorded and
+         * not used yet: a challenge the UE cannot finish is not recorded
+         * either.
+         */
+        if (ue_plmn_serving_network_name(&ctx->serving_plmn, snn, sizeof(snn)) < 0) {
+            LOG_ERR(NAS, "Authentication Request: no serving PLMN, no serving network name");
+            break;
+        }
+        snprintf(supi, sizeof(supi), "%s", ctx->cfg.sim.imsi);
+        if (ue_nas_derive_keys(milenage.ck, milenage.ik, milenage.ak,
+                               event->auth_rand, milenage.res, sqn, snn,
+                               supi, abba, abba_len, UE_NIA2, UE_NEA0,
+                               &keys) < 0)
+            break;
+
+        /*
+         * Steps 3 and 4: the new SQN state is validated and recorded
+         * durably (usim_state_accept: the lease, then the state file
+         * synced and renamed) before anything of this challenge is kept or
+         * sent. Without the record, no answer and no key: the module has
+         * logged the usim_state_io ERROR; this challenge is remembered as
+         * refused, so a retransmission of it gets no answer either, and is
+         * never answered from the USIM state the failed write left in
+         * memory.
+         */
+        if (usim_state_accept(ctx->usim, event->auth_rand, sqn, USIM_USE_NAS) != USIM_ST_OK) {
+            LOG_ERR(NAS, "Authentication Request: the USIM state was not recorded, "
+                    "AKA refused, not answered");
+            engine_auth_stored_refuse(ctx, event);
+            memset(&milenage, 0, sizeof(milenage));
+            memset(&keys, 0, sizeof(keys));
+            break;
+        }
+
+        /* Accept this challenge: its RAND, SQN xor AK, ABBA and keys enter
+         * the context, and its ngKSI is recorded. */
+        ctx->nas_sec.milenage = milenage;
+        ctx->nas_sec.keys = keys;
+        memset(&milenage, 0, sizeof(milenage));
+        memset(&keys, 0, sizeof(keys));
         memcpy(ctx->nas_sec.rand, event->auth_rand, 16);
         memcpy(ctx->nas_sec.sqn_xor_ak, event->auth_autn, 6);
         memcpy(ctx->nas_sec.abba, abba, abba_len);
@@ -4558,27 +4662,6 @@ static void engine_process_nas_event(struct ue_context *ctx,
             ctx->reg_ngksi = event->ngksi;
             ctx->reg_ngksi_valid = true;
         }
-
-        /* 5G-AKA binds the keys to the serving network (TS 33.501
-         * 6.1.1.4); the SUPI is the IMSI. */
-        if (ue_plmn_serving_network_name(&ctx->serving_plmn, snn, sizeof(snn)) < 0) {
-            LOG_ERR(NAS, "Authentication Request: no serving PLMN, no serving network name");
-            break;
-        }
-        snprintf(supi, sizeof(supi), "%s", ctx->cfg.sim.imsi);
-
-        if (ue_nas_derive_keys(ctx->nas_sec.milenage.ck,
-                               ctx->nas_sec.milenage.ik,
-                               ctx->nas_sec.milenage.ak,
-                               event->auth_rand,
-                               ctx->nas_sec.milenage.res,
-                               sqn,
-                               snn,
-                               supi,
-                               abba, abba_len,
-                               UE_NIA2, UE_NEA0,
-                               &ctx->nas_sec.keys) < 0)
-            break;
 
         ctx->nas_sec_non_current = ctx->nas_sec;
         ctx->nas_sec_non_current.active = true;
@@ -4604,20 +4687,15 @@ static void engine_process_nas_event(struct ue_context *ctx,
                                               ctx->nas_sec.keys.res_star,
                                               sizeof(ctx->nas_sec.keys.res_star));
         if (nas_len > 0) {
+            /*
+             * Step 5: the challenge is accepted and recorded: its RAND and
+             * RES* are stored (24501.txt:5076), with the AUTN and ngKSI
+             * that make it the one context the stored answer is for, and
+             * T3516 starts, or is reset and restarted. Step 6: the answer.
+             */
+            engine_auth_stored_keep(ctx, event, ctx->nas_sec.keys.res_star);
             LOG_INF(NAS, "Authentication Response sent (RES*=%zu bytes)", sizeof(ctx->nas_sec.keys.res_star));
             engine_send_nas_uplink(ctx, nas_buf, nas_len, false);
-            /*
-             * The challenge is accepted and answered: only now are its RAND
-             * and RES* stored (24501.txt:5076), with the AUTN and ngKSI
-             * that make it the one context the stored answer is for, and
-             * T3516 starts, or is reset and restarted.
-             */
-            ctx->auth_stored.valid = true;
-            memcpy(ctx->auth_stored.rand, event->auth_rand, 16);
-            memcpy(ctx->auth_stored.autn, event->auth_autn, 16);
-            ctx->auth_stored.has_ngksi = event->has_ngksi;
-            ctx->auth_stored.ngksi = event->has_ngksi ? event->ngksi : 0;
-            memcpy(ctx->auth_stored.res_star, ctx->nas_sec.keys.res_star, 16);
             /* Validated while T3520 runs, or not: the sequence of failures
              * ends, and the timers the first one stopped start again
              * (24501.txt:5174, 5181). */
