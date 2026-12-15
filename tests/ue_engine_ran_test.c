@@ -4039,9 +4039,10 @@ static void test_smc_container_is_the_sent_request(void)
     assert(!memcmp(r.last_setup_nas + 17, "\x2e\x02\xa0\xa0", 4));
 
     assert(rig_establish_security(&r, &s, UE_NIA2, UE_NEA2));
-    /* The second 5G-AKA was taken as new: SQN 2 stored, ngKSI 1 current. */
+    /* The second 5G-AKA was taken as new: SEQ 2 stored (SQN 0x40, IND 0,
+     * nas_rig_vector), ngKSI 1 current. */
     assert(r.auth_runs == 2);
-    assert(r.e.ctx.auth_sqn_ms[5] == 2 && r.e.ctx.nas_sec.ngksi == 1);
+    assert(r.e.ctx.auth_sqn_ms[5] == 0x40 && r.e.ctx.nas_sec.ngksi == 1);
     /* Security Mode Complete, SHT 4 at UL COUNT 0: 7e 00 5e, then 71 and
      * the container (TLV-E). */
     n = nas_rig_unprotect(&s.keys, s.nia, s.nea, 0, NAS_RIG_UPLINK,
@@ -6135,18 +6136,12 @@ static int t3520_request_amf0(struct engine_rig *r, unsigned run,
                               uint8_t *nas)
 {
     static const uint8_t amf0[2] = { 0x00, 0x00 };
-    uint8_t rand[16] = { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 };
-    uint8_t sqn[6] = { 0 };
-    uint32_t seq = 1u + run;
+    uint8_t rand[16], sqn[6];
     struct ue_milenage_result m;
     struct ue_nas_keys k;
     int n = t3520_request(r, run, &k, nas);
 
-    rand[15] = (uint8_t)(0x10 + run);
-    sqn[2] = (uint8_t)(seq >> 24);
-    sqn[3] = (uint8_t)(seq >> 16);
-    sqn[4] = (uint8_t)(seq >> 8);
-    sqn[5] = (uint8_t)seq;
+    nas_rig_vector(run, rand, sqn);
     assert(ue_milenage_compute(nas_rig_opc, nas_rig_k, rand, sqn, amf0, &m) == 0);
     memcpy(nas + AST_MAC_AT - 2, amf0, 2);
     memcpy(nas + AST_MAC_AT, m.mac_a, 8);

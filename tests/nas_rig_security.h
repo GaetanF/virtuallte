@@ -60,12 +60,28 @@ enum { NAS_RIG_UPLINK = 0, NAS_RIG_DOWNLINK = 1 };
 #define NAS_RIG_BEARER 1
 
 /*
- * 5G-AKA number run (0, 1, ...) for the test subscriber (imsi is the SUPI):
- * fresh on every run, as a network's are. RAND is 01..10 with its last
- * octet 0x10 + run, SQN is 1 + run (rising, TS 33.102 §6.3.2), so run 0 is
- * the RAND 01..10 and SQN 1 of a first authentication. Then the
- * Authentication Request for ngKSI ngksi (TS 24.501 §8.2.1.1, table
- * 8.2.1.1.1):
+ * The RAND and SQN of 5G-AKA number run (0, 1, ...): fresh on every run, as
+ * a network's are. RAND is 01..10 with its last octet 0x10 + run. SQN =
+ * SEQ || IND with a 5-bit IND (TS 33.102 annex C.1, C.3.2): SEQ is 1 + run
+ * (C.1.1.2: one more per vector) and IND 0, so run 0 is fresh against a
+ * USIM array of zeros (C.2.2 a, 33102.txt:1196: SEQ > SEQ_MS(i)).
+ */
+static inline void nas_rig_vector(unsigned run, uint8_t rand[16],
+                                  uint8_t sqn[6])
+{
+    uint64_t v = (uint64_t)(1u + run) << 5;
+
+    for (int i = 0; i < 16; i++)
+        rand[i] = (uint8_t)(i + 1);
+    rand[15] = (uint8_t)(0x10 + run);
+    for (int i = 5; i >= 0; i--, v >>= 8)
+        sqn[i] = (uint8_t)v;
+}
+
+/*
+ * The 5G-AKA vector of RAND rand and SQN sqn for the test subscriber (imsi
+ * is the SUPI), and the Authentication Request for ngKSI ngksi
+ * (TS 24.501 §8.2.1.1, table 8.2.1.1.1):
  *   7e 00 56                 EPD, plain header, message type
  *   0k                       spare half octet, ngKSI k (TSC 0, §9.11.3.32)
  *   02 00 00                 ABBA (§9.11.3.10, LV): 0x0000
@@ -75,22 +91,13 @@ enum { NAS_RIG_UPLINK = 0, NAS_RIG_DOWNLINK = 1 };
  * keys gets K_AMF and RES* (K_NAS* still for NIA2/NEA0, as the UE derives
  * them at this point). Returns the message length (42), or -1.
  */
-static inline int nas_rig_auth_request(const char *supi, unsigned run,
-                                       uint8_t ngksi,
-                                       struct ue_nas_keys *keys,
-                                       uint8_t *nas, size_t cap)
+static inline int nas_rig_auth_request_vec(const char *supi,
+                                           const uint8_t rand[16],
+                                           const uint8_t sqn[6], uint8_t ngksi,
+                                           struct ue_nas_keys *keys,
+                                           uint8_t *nas, size_t cap)
 {
-    uint8_t rand[16] = { 1, 2, 3, 4, 5, 6, 7, 8,
-                         9, 10, 11, 12, 13, 14, 15, 16 };
-    uint8_t sqn[6] = { 0, 0, 0, 0, 0, 1 };
     static const uint8_t abba[2] = { 0, 0 };
-    uint32_t seq = 1u + run;
-
-    rand[15] = (uint8_t)(0x10 + run);
-    sqn[2] = (uint8_t)(seq >> 24);
-    sqn[3] = (uint8_t)(seq >> 16);
-    sqn[4] = (uint8_t)(seq >> 8);
-    sqn[5] = (uint8_t)seq;
     struct ue_milenage_result m;
     size_t pos = 0;
 
@@ -109,8 +116,8 @@ static inline int nas_rig_auth_request(const char *supi, unsigned run,
     memcpy(nas + pos, abba, sizeof(abba));
     pos += sizeof(abba);
     nas[pos++] = 0x21;
-    memcpy(nas + pos, rand, sizeof(rand));
-    pos += sizeof(rand);
+    memcpy(nas + pos, rand, 16);
+    pos += 16;
     nas[pos++] = 0x20;
     nas[pos++] = 16;
     for (int i = 0; i < 6; i++)
@@ -120,6 +127,18 @@ static inline int nas_rig_auth_request(const char *supi, unsigned run,
     memcpy(nas + pos, m.mac_a, sizeof(m.mac_a));
     pos += sizeof(m.mac_a);
     return (int)pos;
+}
+
+/* 5G-AKA number run (nas_rig_vector) for the test subscriber. */
+static inline int nas_rig_auth_request(const char *supi, unsigned run,
+                                       uint8_t ngksi,
+                                       struct ue_nas_keys *keys,
+                                       uint8_t *nas, size_t cap)
+{
+    uint8_t rand[16], sqn[6];
+
+    nas_rig_vector(run, rand, sqn);
+    return nas_rig_auth_request_vec(supi, rand, sqn, ngksi, keys, nas, cap);
 }
 
 /* K_NASint and K_NASenc from K_AMF for the selected algorithms

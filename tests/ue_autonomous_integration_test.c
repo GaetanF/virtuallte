@@ -135,14 +135,22 @@ static const struct subscriber default_subscriber = {
 };
 
 /*
- * Authentication Request for the given round. Round 0 is the first vector;
- * each later round uses a fresh RAND and a higher SQN, as a core that draws
- * a new vector for every authentication does, and a different ngKSI (the
- * ngKSI wraps after 7 rounds). A restarted core may reuse the previous
- * ngKSI; the UE then drops the next protected downlink on an integrity
- * failure, which this loopback does not exercise. The RAND used is returned
- * in rand_out and is never logged. autn_amf: the AMF field the core puts in
- * AUTN; NULL means 0x8000.
+ * The SEQ of the last vector drawn. One counter for the whole run, as an
+ * HSS keeps one per subscriber (TS 33.102 annex C.1.1.2): the subscribers
+ * share one USIM state tree for the run (g_usim_tree), so a vector is
+ * never drawn twice, whichever test or core round draws it.
+ */
+static uint64_t g_auth_seq;
+
+/*
+ * Authentication Request of a new vector: a fresh RAND and a higher SQN
+ * (SEQ one more than the last, IND 0: TS 33.102 annex C.1), as a core that
+ * draws a new vector for every authentication does. The round gives the
+ * ngKSI the caller chose (it wraps after 7 rounds). A restarted core may
+ * reuse the previous ngKSI; the UE then drops the next protected downlink
+ * on an integrity failure, which this loopback does not exercise. The RAND
+ * used is returned in rand_out and is never logged. autn_amf: the AMF field
+ * the core puts in AUTN; NULL means 0x8000.
  */
 static void send_auth(int fd, const struct sockaddr_in *ue, struct ue_nas_keys *keys,
                       const struct subscriber *sub, const uint8_t *autn_amf,
@@ -158,13 +166,18 @@ static void send_auth(int fd, const struct sockaddr_in *ue, struct ue_nas_keys *
         0xff,0x14,0xc1,0xf4,0x5f,0x88,0x73,0x7d
     };
     uint8_t rand[16] = { 1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16 };
-    const uint8_t sqn[6] = { 0,0,0,0,0,(uint8_t)(1 + round) };
+    uint8_t sqn[6];
     const uint8_t *amf = autn_amf ? autn_amf : amf_5g;
     struct ue_milenage_result m;
     const uint8_t abba[2] = { 0, 0 };
     uint8_t nas[45] = { 0x7e,0,NAS_MSG_AUTHENTICATION_REQUEST,ngksi,2,0,0,0x21 };
+    uint64_t seq = ++g_auth_seq, v = seq << 5;
+
+    (void)round;
+    for (int i = 5; i >= 0; i--, v >>= 8)
+        sqn[i] = (uint8_t)v;
     for (int i = 0; i < 16; ++i)
-        rand[i] ^= (uint8_t)(round * 0x11);
+        rand[i] ^= (uint8_t)(seq * 0x11 + (uint64_t)(i == 0 ? seq >> 8 : 0));
     memcpy(rand_out, rand, 16);
     assert(ue_milenage_compute(opc, k, rand, sqn, amf, &m) == 0);
     assert(ue_nas_derive_keys(m.ck, m.ik, m.ak, rand, m.res, sqn,
