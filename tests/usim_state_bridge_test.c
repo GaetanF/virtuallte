@@ -681,6 +681,9 @@ static void test_bridge_refused_ignores_authentication_request(void)
     size_t n = 0;
 
     prepare(SC_NEVER_PROVISIONED);
+    /* The level is a plain global the engine worker reads: set before the
+     * bridge starts it, restored after the bridge has joined it. */
+    log_set_level(LOG_LVL_DEBUG);
     (void)start_bridge();
     assert(unhex(cfg.sim.key, k, 16) == 0 && unhex(cfg.sim.opc, opc, 16) == 0);
     for (int i = 0; i < 16; i++)
@@ -707,7 +710,6 @@ static void test_bridge_refused_ignores_authentication_request(void)
     vlte_crypto_cleanse(k, sizeof(k));
     vlte_crypto_cleanse(opc, sizeof(opc));
 
-    log_set_level(LOG_LVL_DEBUG);
     log_crypto_set_enabled(true);
     capture_start(tt.root);
     CHECK(state_bridge_set_radio(true) == 0);
@@ -727,7 +729,6 @@ static void test_bridge_refused_ignores_authentication_request(void)
     }
     const char *log = capture_end();
     log_crypto_set_enabled(false);
-    log_set_level(LOG_LVL_INFO);
     fprintf(stderr, "  wire: Authentication Request sent=%d, %d heartbeats answered, "
             "%d RLS PDUs from the UE\n", sent, hb, pdus);
     CHECK(sent);
@@ -745,6 +746,7 @@ static void test_bridge_refused_ignores_authentication_request(void)
     CHECK(strstr(log, "RAND") == NULL);             /* no secret in the WARN either */
     CHECK_STR(state_bridge_usim_state(), "never_provisioned");
     stop_bridge();
+    log_set_level(LOG_LVL_INFO);
 }
 
 int main(void)
