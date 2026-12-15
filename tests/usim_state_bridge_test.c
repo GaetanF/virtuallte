@@ -590,6 +590,37 @@ static void test_host_sees_registration_failure(void)
     stop_bridge();
 }
 
+/* The host's attach (+CGATT=1, the MBIM packet service Attach, vlte attach)
+ * needs a registration as register and connect do: refused without the USIM
+ * state, nothing on the radio; once root has provisioned the USIM, the
+ * attach itself opens the state and the registration starts. */
+static void test_attach_needs_usim_state(void)
+{
+    struct wire w;
+    int rc;
+
+    prepare(SC_NEVER_PROVISIONED);
+    (void)start_bridge();
+    CHECK(state_bridge_set_radio(true) == 0);
+    rc = state_bridge_set_attach(true, false);
+    w = pump(1200, true);
+    fprintf(stderr, "  refused attach: rc=%d usim_state=%s, %d RLS PDUs\n", rc,
+            state_bridge_usim_state(), w.pdus);
+    CHECK(rc == -EACCES);
+    CHECK(w.pdus == 0);
+    CHECK(!mm_started());
+    CHECK(usim_tt_provision(&tt, &cfg) == USIM_ST_OK);
+    rc = state_bridge_set_attach(true, false);
+    fprintf(stderr, "  attach after provisioning: rc=%d usim_state=%s\n", rc,
+            state_bridge_usim_state());
+    CHECK(rc >= 0);
+    CHECK_STR(state_bridge_usim_state(), "ok");
+    w = pump(5000, true);
+    CHECK(w.pdus >= 1);
+    CHECK(mm_started());
+    stop_bridge();
+}
+
 /* --- a downlink Authentication Request while refused (review C1) ---------- */
 
 #include "../src/common/log.h"
@@ -721,6 +752,7 @@ int main(void)
     RUN(test_host_sees_registration_failure);
     RUN(test_bridge_new_error_when_command_changes);
     RUN(test_usim_provisioned_by_root_then_aka_allowed);
+    RUN(test_attach_needs_usim_state);
     if (failures) {
         fprintf(stderr, "usim_state_bridge_test: %d failure(s)\n", failures);
         return 1;

@@ -49,10 +49,10 @@ void state_bridge_shutdown_default(void);
  * is not open, no 5G registration starts (no Registration Request is sent),
  * and the engine's AKA gate drops any downlink Authentication Request, so
  * no NAS AKA runs; IMS AKA needs a registration (fail-closed at the
- * instance level). The radio still comes on, register and connect fail with
- * -EACCES, and one ERROR carries the module's diagnosis and the command
- * that resolves it. Each host request for a registration (radio on,
- * register, connect) reopens it while it is not open: no polling; a new
+ * instance level). The radio still comes on, register, connect and attach
+ * fail with -EACCES, and one ERROR carries the module's diagnosis and the
+ * command that resolves it. Each host request for a registration (radio on,
+ * register, connect, attach) reopens it while it is not open: no polling; a new
  * ERROR and a new event only when the state found changes.
  */
 struct usim_paths;

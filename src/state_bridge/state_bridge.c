@@ -228,7 +228,7 @@ static void bridge_execute_commands(struct state_bridge *b)
         /* A host request that needs a registration: open the USIM state
          * first if it is not (an event, never a poll). */
         if ((cmd->type == BRIDGE_RADIO && cmd->on) || cmd->type == BRIDGE_REGISTER ||
-            cmd->type == BRIDGE_CONNECT)
+            cmd->type == BRIDGE_CONNECT || (cmd->type == BRIDGE_ATTACH && cmd->on))
             bridge_usim_open(b);
         switch (cmd->type) {
         case BRIDGE_RADIO:
@@ -296,6 +296,13 @@ static void bridge_execute_commands(struct state_bridge *b)
             cmd->result = ue_engine_request_ims_pdu_recycle(&b->engine);
             break;
         case BRIDGE_ATTACH:
+            /* An attach needs a registration: refused without the USIM
+             * state, as register and connect are (S3-5d). A detach is
+             * not. */
+            if (cmd->on && !b->usim) {
+                cmd->result = -EACCES;
+                break;
+            }
             /* The host's attach wish: the same entry as +CGATT. */
             cmd->result = cmd->on ? ue_engine_request_attach(&b->engine)
                                   : ue_engine_request_deregistration(&b->engine);
