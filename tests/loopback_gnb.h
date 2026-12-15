@@ -196,6 +196,9 @@ static inline int loopback_gnb_send_rrc(const struct loopback_gnb *g,
 #include "../src/ue_engine/ue_rrc.h"
 #include "nas_rig_security.h"
 #include "rrc_pcch_builder.h"
+/* The rig's UE has a USIM state, provisioned in a tree of its own: no 5G
+ * AKA without it (S3-5d, NR1b-2). */
+#include "usim_test_tree.h"
 
 #include <stdio.h>
 
@@ -448,6 +451,12 @@ int ul_data_pdus, last_ul_data_psi;
     uint64_t past_deadline_progressing;
     /* rig_run_until wake-ups still progressing after 8 ticks. */
     uint64_t settle_capped;
+    /* The USIM state of the UE (rig_init): a registry, lock and state tree
+     * of the rig's own under $TMPDIR, the configured USIM provisioned
+     * there (new-declared: SEQ_MS all zero), opened and given to the
+     * engine; closed and removed by rig_deinit. */
+    struct usim_tt usim_tt;
+    struct usim_state *usim;
 };
 
 #define ENGINE_RIG_STI 0x1122334455667788ull
@@ -561,6 +570,19 @@ static inline void rig_init(struct engine_rig *r, const char *imsi)
     assert(rc == 0);
     rc = ue_engine_init(&r->e, &cfg, 1);
     assert(rc == 0);
+    {
+        uint8_t id[16];
+
+        usim_tt_new(&r->usim_tt);
+        rc = usim_tt_setup_host(&r->usim_tt) == USIM_ST_OK &&
+             usim_tt_provision(&r->usim_tt, &r->e.ctx.cfg) == USIM_ST_OK &&
+             usim_tt_identity(&r->e.ctx.cfg, id) == 0 &&
+             usim_state_open(&r->usim, &r->usim_tt.p, r->e.ctx.cfg.sim.imsi,
+                             id) == USIM_ST_OK ? 0 : -1;
+        assert(rc == 0);
+        memset(id, 0, sizeof(id));
+        ue_engine_set_usim(&r->e, r->usim);
+    }
     atomic_init(&r->woken, false);
     rc = pthread_mutex_init(&r->ev_lock, NULL);
     assert(rc == 0);
@@ -579,6 +601,9 @@ static inline void rig_deinit(struct engine_rig *r)
     rig_join_delayed_dl(r);
     ue_engine_stop(&r->e);
     ue_engine_deinit(&r->e);          /* joins the transport's thread */
+    usim_state_close(r->usim);
+    r->usim = NULL;
+    usim_tt_free(&r->usim_tt);
     pthread_cond_destroy(&r->ev_cond);
     pthread_mutex_destroy(&r->ev_lock);
     if (r->cell2)

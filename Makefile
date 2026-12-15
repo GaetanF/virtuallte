@@ -123,12 +123,15 @@ endif
 # keg, the one pjproject already links; Linux: libssl-dev.
 HAVE_LIBCRYPTO := $(shell pkg-config --exists 'libcrypto >= 3.0' 2>/dev/null && echo 1 || echo 0)
 CRYPTO_TESTS := vlte_crypto_test ims_ipsec_kdf_test ims_esp_test ue_usim_state_test usim_state_bridge_prod_test
+# Engine tests listed above that link the USIM state module, so the crypto
+# facade too.
+CRYPTO_ENGINE_TESTS := ue_engine_ran_test
 TESTS += $(CRYPTO_TESTS)
 ifeq ($(HAVE_LIBCRYPTO),1)
 override CPPFLAGS += $(shell pkg-config --cflags libcrypto)
 override LDLIBS   += $(shell pkg-config --libs libcrypto)
 else
-TESTS := $(filter-out $(CRYPTO_TESTS) $(PJSIP_TESTS),$(TESTS))
+TESTS := $(filter-out $(CRYPTO_TESTS) $(CRYPTO_ENGINE_TESTS) $(PJSIP_TESTS),$(TESTS))
 endif
 # The IMS sources ($(wildcard src/ims_service/*.c)) call the crypto facade.
 IMS_SRC += src/common/vlte_crypto.c
@@ -246,7 +249,7 @@ ifeq ($(HAVE_PJSIP),0)
 	done
 endif
 ifeq ($(HAVE_LIBCRYPTO),0)
-	@for t in $(CRYPTO_TESTS) $(if $(filter 1,$(HAVE_PJSIP)),$(PJSIP_TESTS)); do \
+	@for t in $(CRYPTO_TESTS) $(CRYPTO_ENGINE_TESTS) $(if $(filter 1,$(HAVE_PJSIP)),$(PJSIP_TESTS)); do \
 	  echo "SKIP $$t: pkg-config 'libcrypto >= 3.0' not found"; \
 	done
 endif
@@ -488,8 +491,11 @@ tests/ims_rpdata_test: tests/ims_rpdata_test.c src/ims_service/ims_rpdata.c
 tests/ue_radio_initial_test: tests/ue_radio_initial_test.c $(filter-out $(USIM_STATE_SRC),$(wildcard src/ue_engine/*.c)) src/runtime/ue_instance_config.c src/runtime/ue_plmn.c src/runtime/ue_timers.c src/modem_state/modem_state.c src/common/log.c
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
 
-tests/ue_engine_ran_test: tests/ue_engine_ran_test.c tests/loopback_gnb.h tests/rrc_ul_reader.h tests/rrc_pcch_builder.h tests/nas_rig_security.h tests/nas_dl_builder.h $(filter-out $(USIM_STATE_SRC),$(wildcard src/ue_engine/*.c)) src/runtime/ue_instance_config.c src/runtime/ue_plmn.c src/runtime/ue_timers.c src/modem_state/modem_state.c src/common/log.c
-	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
+# The rig's UE authenticates against a USIM state provisioned in a tree of
+# its own (tests/usim_test_tree.h): -DUSIM_STATE_TESTING on every source
+# (struct usim_paths changes with it), and the crypto facade.
+tests/ue_engine_ran_test: tests/ue_engine_ran_test.c tests/loopback_gnb.h tests/rrc_ul_reader.h tests/rrc_pcch_builder.h tests/nas_rig_security.h tests/nas_dl_builder.h tests/usim_test_tree.h $(wildcard src/ue_engine/*.c) src/common/vlte_crypto.c src/runtime/ue_instance_config.c src/runtime/ue_plmn.c src/runtime/ue_timers.c src/modem_state/modem_state.c src/common/log.c
+	$(CC) $(CPPFLAGS) -DUSIM_STATE_TESTING $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
 
 # ue_mm_test pulls src/ue_engine/*.c: ue_mm.c calls
 # ue_network_mm_submit_registration (ue_network_adapter.c), which pulls in the
