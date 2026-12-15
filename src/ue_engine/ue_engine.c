@@ -875,7 +875,7 @@ static void engine_switch_off_security(struct ue_context *ctx)
 
 static void engine_cell_bar_sync(struct ue_context *ctx)
 {
-    uint64_t stis[4];
+    uint64_t stis[4] = { 0 };
     int i;
 
     for (i = 0; i < ctx->cell_bar_n; i++)

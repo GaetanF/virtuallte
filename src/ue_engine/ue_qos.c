@@ -2,6 +2,10 @@
 
 #include <string.h>
 
+/* A filter's length is one octet, so it always fits its raw[] buffer. */
+_Static_assert(sizeof(((struct ue_qos_pf *)0)->len) == 1, "a packet filter's length is one octet");
+_Static_assert(UE_QOS_PF_RAW >= UINT8_MAX, "a packet filter's raw[] holds any length");
+
 /*
  * QoS rules IE, value part (24501.txt:39713-39769, table 9.11.4.13.1):
  *
@@ -355,7 +359,8 @@ int ue_qos_encode_rules(const struct ue_qos_rule_op *ops, size_t n,
             for (unsigned k = 0; k < o->n_pf; k++) {
                 const struct ue_qos_pf *pf = &o->pf[k];
 
-                if (pf->len > UE_QOS_PF_RAW || off + 2 + pf->len > cap)
+                /* pf->len is one octet: never past raw[] (asserted above). */
+                if (off + 2 + pf->len > cap)
                     return -1;
                 out[off++] = (uint8_t)((pf->dir & 3) << 4 | (pf->id & 0x0F));
                 out[off++] = pf->len;

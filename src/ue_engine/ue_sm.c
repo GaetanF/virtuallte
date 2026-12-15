@@ -39,7 +39,7 @@ static uint8_t sm_alloc_pti(struct ue_sm_ctx *sm)
     if (sm->next_pti < lo || sm->next_pti > hi)
         sm->next_pti = (uint8_t)lo;
     sm->pti = sm->next_pti;
-    sm->next_pti = (uint8_t)(sm->next_pti >= hi ? lo : sm->next_pti + 1);
+    sm->next_pti = (uint8_t)(sm->next_pti >= hi ? lo : sm->next_pti + 1u);
     return sm->pti;
 }
 
