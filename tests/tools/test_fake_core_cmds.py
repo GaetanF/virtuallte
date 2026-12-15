@@ -261,6 +261,9 @@ class AuthTest(unittest.TestCase):
         self.assertEqual(fake_ue.seq_ind(ue.register()), (1, 0))
         self.assertEqual(core.cmd("reauth 0"), "ok reauth 1 ue")
         rand, sqn, ngksi = ue.challenge_ksi()
+        # Secure exchange is established: the request is integrity protected
+        # with the current context (TS 24.501 4.4.4.2), its MAC checked.
+        self.assertEqual(ue.last_challenge[1], 2)
         # A new challenge on the NAS connection: the next SEQ, a new ngKSI.
         self.assertEqual(fake_ue.seq_ind(sqn), (2, 0))
         self.assertEqual(ngksi, 1)
@@ -270,6 +273,11 @@ class AuthTest(unittest.TestCase):
         rand, sqn, ngksi = ue.challenge_ksi()
         self.assertEqual((fake_ue.seq_ind(sqn), ngksi), ((3, 0), 2))
         self.reauth_done(ue, rand, 2)
+        # Answered under the current context, completed under the new one.
+        self.assertEqual(core.log().count("authentication response under the "
+                                          "current context"), 2)
+        self.assertEqual(core.log().count("security mode complete under the "
+                                          "new context"), 2)
         # The session goes on: a PDU session is still served.
         ue.establish(1, 5)
         sm, _ = ue.sm_message()
@@ -282,16 +290,38 @@ class AuthTest(unittest.TestCase):
         self.assertEqual(fake_ue.seq_ind(ue.register()), (50, 0))
         self.assertEqual(core.cmd("reauth 0 seq=1"), "ok reauth 1 ue")
         rand, sqn, ngksi = ue.challenge_ksi()
+        self.assertEqual(ue.last_challenge[1], 2)
         self.assertEqual(fake_ue.seq_ind(sqn), (1, 0))
-        # The USIM has accepted SEQ 50: SEQ 1 is not fresh, synch failure.
+        # The USIM has accepted SEQ 50: SEQ 1 is not fresh, synch failure,
+        # sent under the current context; the new challenge is protected too.
         ue.synch_failure(rand, (50 << 5).to_bytes(6, "big"))
         rand2, sqn2, ngksi2 = ue.challenge_ksi()
+        self.assertEqual(ue.last_challenge[1], 2)
         self.assertEqual(fake_ue.seq_ind(sqn2), (51, 0))
         self.assertEqual(ngksi2, ngksi)
         self.reauth_done(ue, rand2, ngksi)
         log = core.log()
         for secret in (fake_ue.K, fake_ue.OPC, rand, rand2):
             self.assertNotIn(secret.hex(), log)
+
+    def test_reauth_answer_not_protected_ignored(self):
+        """After secure exchange the core processes a challenge's answer only
+        under the current context: a plain Authentication Response draws no
+        Security Mode Command, the protected one does."""
+        core = self.core()
+        ue = core.ue()
+        ue.register()
+        self.assertEqual(core.cmd("reauth 0"), "ok reauth 1 ue")
+        rand, _, ngksi = ue.challenge_ksi()
+        ue.secure = False
+        res, ck, ik, _ = fake_ue.milenage_f2345(ue.k, ue.opc, rand)
+        ue.send_nas(bytes([0x7e, 0, 0x57, 0x2d, 0x10]) +
+                    fake_ue.res_star(ck, ik, rand, res))
+        self.assertIsNone(ue.recv_nas(0.5))
+        self.assertIn("authentication response not under the current "
+                      "context: ignored", core.log())
+        ue.secure = True
+        self.reauth_done(ue, rand, ngksi)
 
     def test_reauth_arguments(self):
         core = self.core()

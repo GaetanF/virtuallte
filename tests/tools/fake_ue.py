@@ -1,7 +1,10 @@
 """A minimal UE for tests/tools/test_fake_core_cmds.py: RLS over UDP to
-fake_core, RRC setup, 5G-AKA (Milenage, TS 35.206; RES*, TS 33.501 A.4)
-and plain uplink NAS. It never checks a downlink MAC: it reads what the
-network sends and keeps no security context.
+fake_core, RRC setup, 5G-AKA (Milenage, TS 35.206; RES*, TS 33.501 A.4).
+It keeps the integrity key of its current 5G NAS security context (TS
+33.501 A.2, A.6-A.8; NIA2, D.3): it checks the MAC of a protected
+Authentication Request and of the Security Mode Command, and protects its
+answers to a challenge once secure exchange is established. Other uplink
+NAS is plain, other downlink MACs are not checked.
 
 Credentials and PLMN are the bench's (tools/bench/fake_core.c)."""
 
@@ -39,6 +42,53 @@ def aes128_ecb(key, data):
 
 def aes128_encrypt(key, block):
     return aes128_ecb(key, block)
+
+
+def aes128_cbc_last(key, data):
+    """The last block of AES-128-CBC (IV 0, no padding) of whole blocks."""
+    assert len(key) == 16 and len(data) % 16 == 0 and data
+    r = subprocess.run(
+        ["openssl", "enc", "-aes-128-cbc", "-nopad", "-nosalt",
+         "-K", key.hex(), "-iv", "00" * 16], input=data, capture_output=True,
+        timeout=20)
+    if r.returncode != 0 or len(r.stdout) != len(data):
+        raise RuntimeError("openssl enc failed (exit %d)" % r.returncode)
+    return r.stdout[-16:]
+
+
+def aes_cmac(key, msg):
+    """AES-CMAC (RFC 4493)."""
+    def dbl(b):
+        v = int.from_bytes(b, "big") << 1
+        if v >> 128:
+            v ^= 0x87
+        return (v & ((1 << 128) - 1)).to_bytes(16, "big")
+    k1 = dbl(aes128_encrypt(key, bytes(16)))
+    k2 = dbl(k1)
+    if msg and len(msg) % 16 == 0:
+        last = _xor(msg[-16:], k1)
+        body = msg[:-16]
+    else:
+        n = len(msg) - len(msg) % 16
+        tail = msg[n:] + b"\x80"
+        last = _xor(tail + bytes(16 - len(tail)), k2)
+        body = msg[:n]
+    return aes128_cbc_last(key, body + last)
+
+
+def nia2(key, count, direction, msg):
+    """128-NIA2 MAC-I (TS 33.501 D.3, TS 33.401 B.2.3): bearer 1, as the
+    daemon and fake_core use."""
+    head = struct.pack(">I", count) + bytes([1 << 3 | direction << 2, 0, 0, 0])
+    return aes_cmac(key, head + msg)[:4]
+
+
+def kdf(key, fc, *params):
+    """The 3GPP KDF (TS 33.220 B.2): HMAC-SHA-256(key, FC || P || L ...)."""
+    s = bytes([fc])
+    for p in params:
+        s += p + struct.pack(">H", len(p))
+    return hmac.new(key, s, hashlib.sha256).digest()
 
 
 def _xor(a, b):
@@ -86,6 +136,16 @@ def milenage_f2345(k, opc, rand):
     enc = aes128_ecb(k, blocks)
     o2, o3, o4 = (_xor(enc[i:i + 16], opc) for i in (0, 16, 32))
     return o2[8:], o3, o4, o2[:6]
+
+
+def knas_int(k, opc, rand, sqn, supi):
+    """K_NASint for NIA2 of the challenge (TS 33.501 A.2, A.6, A.7 with
+    ABBA 0000, A.8)."""
+    _, ck, ik, ak = milenage_f2345(k, opc, rand)
+    kausf = kdf(ck + ik, 0x6A, SNN, _xor(sqn, ak))
+    kseaf = kdf(kausf, 0x6C, SNN)
+    kamf = kdf(kseaf, 0x6D, supi.encode(), b"\0\0")
+    return kdf(kamf, 0x69, b"\x02", b"\x02")[16:]
 
 
 def res_star(ck, ik, rand, res):
@@ -153,6 +213,11 @@ class Ue:
         self.addr = ("127.0.0.1", port)
         self.pdu_id = 0
         self.imsi = imsi
+        self.cur_int = None     # K_NASint of the current context
+        self.secure = False     # secure exchange established
+        self.ul_count = 0
+        self.sqn_of = {}        # RAND -> SQN of the challenges seen
+        self.last_challenge = None  # the last Authentication Request PDU
 
     def close(self):
         self.sock.close()
@@ -170,6 +235,25 @@ class Ue:
 
     def send_nas(self, nas, channel=CH_UL_DCCH):
         self.send_pdu(channel, _ul_rrc(nas))
+
+    def send_ul(self, plain, sht=2):
+        """plain, protected with the current context (UL NAS COUNT, NIA2)
+        once secure exchange is established; plain before."""
+        if not self.secure:
+            self.send_nas(plain)
+            return
+        seq = bytes([self.ul_count & 0xff])
+        mac = nia2(self.cur_int, self.ul_count, 0, seq + plain)
+        self.ul_count += 1
+        self.send_nas(bytes([0x7e, sht]) + mac + seq + plain)
+
+    def check_mac(self, nas, key):
+        """The MAC of a protected DL NAS PDU under key, DL NAS COUNT = its
+        sequence number (overflow 0: a test connection sends few)."""
+        assert nas[1] != 0, "not protected"
+        assert key is not None, "no security context"
+        assert nia2(key, nas[6], 1, nas[6:]) == nas[2:6], \
+            "DL MAC does not verify"
 
     def _next_pdu(self, timeout):
         """(channel, pdu) of the next DL PDU transmission, or None."""
@@ -235,6 +319,7 @@ class Ue:
 
     def rrc_setup(self, first_nas):
         """RRC setup request, then the setup complete carrying first_nas."""
+        self.secure = False     # a new N1 connection
         self.send_pdu(CH_UL_CCCH, b"\x00")
         assert self.recv_ccch() is not None, "no RRC Setup"
         self.send_nas(first_nas)
@@ -283,12 +368,18 @@ class Ue:
         """As challenge, and the request's ngKSI."""
         nas = self.recv_nas()
         assert nas is not None, "no Authentication Request"
+        self.last_challenge = nas
+        if self.secure:
+            # After secure exchange only a message that passes the
+            # integrity check is processed (TS 24.501 4.4.4.2).
+            self.check_mac(nas, self.cur_int)
         auth = plain_nas(nas)
         assert auth[2] == 0x56, "expected Authentication Request"
         rand, autn = auth[8:24], auth[26:42]
         sqn = _xor(autn[:6], milenage_f2345(self.k, self.opc, rand)[3])
         assert milenage_f1(self.k, self.opc, rand, sqn, autn[6:8]) == autn[8:], \
             "MAC-A does not verify"
+        self.sqn_of[rand] = sqn
         return rand, sqn, auth[3] & 7
 
     def answer(self, rand):
@@ -296,13 +387,20 @@ class Ue:
         Complete; returns the Security Mode Command as received (its
         security header included)."""
         res, ck, ik, _ = milenage_f2345(self.k, self.opc, rand)
-        self.send_nas(bytes([0x7e, 0, 0x57, 0x2d, 0x10]) +
-                      res_star(ck, ik, rand, res))
+        # Protected with the current context, not the new one (TS 24.501
+        # 5.4.1.3.2: the new one is taken into use by the SMC).
+        self.send_ul(bytes([0x7e, 0, 0x57, 0x2d, 0x10]) +
+                     res_star(ck, ik, rand, res))
+        new_int = knas_int(self.k, self.opc, rand, self.sqn_of[rand],
+                           self.imsi)
         nas = self.recv_nas()
         assert nas is not None, "no Security Mode Command"
         smc = plain_nas(nas)
         assert smc[2] == 0x5d, "expected Security Mode Command"
-        self.send_nas(bytes([0x7e, 0, 0x5e]))
+        assert nas[1] == 3, "SMC not protected with a new context"
+        self.check_mac(nas, new_int)
+        self.cur_int, self.ul_count, self.secure = new_int, 0, True
+        self.send_ul(bytes([0x7e, 0, 0x5e]), sht=4)
         return nas
 
     def authenticate(self):
@@ -319,7 +417,7 @@ class Ue:
         if bad_mac:
             mac_s = mac_s[:7] + bytes([mac_s[7] ^ 1])
         auts = _xor(sqn_ms, milenage_f5star(self.k, self.opc, rand)) + mac_s
-        self.send_nas(bytes([0x7e, 0, 0x59, 21, 0x30, len(auts)]) + auts)
+        self.send_ul(bytes([0x7e, 0, 0x59, 21, 0x30, len(auts)]) + auts)
 
     def establish(self, psi, pti, dnn=b"internet"):
         """UL NAS Transport carrying a PDU Session Establishment Request."""

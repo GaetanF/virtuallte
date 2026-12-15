@@ -33,8 +33,11 @@
  *                       connection (TS 24.501 §5.4.1.3: the AMF may at any
  *                       time), with a new ngKSI; seq=N first sets the
  *                       subscriber's next SEQ to N (1..2^43-1), so that a
- *                       SEQ below the USIM's draws a synch failure. A
- *                       Security Mode Command takes the new keys into use.
+ *                       SEQ below the USIM's draws a synch failure. The
+ *                       request (and the one after an AUTS) is protected
+ *                       with the current context; the answer must be too.
+ *                       A Security Mode Command takes the new keys into
+ *                       use; its Complete must be under them.
  *   mute <ue|*>         stop acknowledging that UE's heartbeats (it still
  *                       hears the UE: a one-way loss of the RLS link);
  *   unmute <ue|*>       acknowledge them again
@@ -329,6 +332,9 @@ static void sub_keys(const char *supi, const uint8_t **k, const uint8_t **opc)
 /* A new challenge for the UE's subscriber: the next SEQ of its counter and
  * a fresh RAND; new_ksi false keeps the ngKSI of the challenge it replaces
  * (after a synchronisation failure: the UE took nothing of that one). */
+static void send_protected(struct ue *u, uint8_t sht,
+                           const uint8_t *plain, size_t len);
+
 static void send_auth_ksi(struct ue *u, bool new_ksi)
 {
     uint8_t nas[FC_AUTH_REQUEST_LEN];
@@ -360,12 +366,42 @@ static void send_auth_ksi(struct ue *u, bool new_ksi)
     }
     nas[3] = u->ngksi;              /* ngKSI: native, value 0..6 */
     u->challenged = true;
-    send_nas(u, nas, sizeof(nas));
+    /* Secure exchange established on this connection (its Security Mode
+     * Complete): the UE processes no message that does not pass the
+     * integrity check, 24501.txt:1111 (4.4.4.2) "the NAS shall discard
+     * this message"; the challenge, the first of a `reauth` as the one
+     * sent again after an AUTS, is protected with the current context
+     * (`keys`, its next DL NAS COUNT). Its ciphering is the context's:
+     * NEA0 here (the Security Mode Command selects NIA2/NEA0). Before
+     * secure exchange, plain (4.4.4.2 b, AUTHENTICATION REQUEST). */
+    if (u->security)
+        send_protected(u, 2, nas, sizeof(nas));
+    else
+        send_nas(u, nas, sizeof(nas));
 }
 
 static void send_auth(struct ue *u)
 {
     send_auth_ksi(u, true);
+}
+
+/* An uplink NAS message protected with the context of key (NIA2, TS 33.501
+ * D.3, direction 0, bearer 1 as the daemon uses). The UL NAS COUNT is
+ * known here by its sequence number only: the overflow is tried from 0,
+ * a bench connection sends few messages. */
+static bool ul_mac_ok(const uint8_t *nas, size_t len, const uint8_t key[16])
+{
+    uint32_t mac;
+
+    if (len < 8 || nas[1] == 0)
+        return false;
+    mac = (uint32_t)nas[2] << 24 | (uint32_t)nas[3] << 16 |
+          (uint32_t)nas[4] << 8 | nas[5];
+    for (uint32_t ovf = 0; ovf < 16; ovf++)
+        if (ue_nas_compute_mac(UE_NIA2, ovf << 8 | nas[6], 1, 0, key,
+                               nas + 6, len - 6) == mac)
+            return true;
+    return false;
 }
 
 /* An Authentication Failure to the challenge outstanding. */
@@ -763,6 +799,29 @@ static void serve(const uint8_t *wire, size_t n, const struct sockaddr_in *from)
         }
         return;
     }
+    /* After secure exchange, the answer to a challenge is processed only
+     * if it passes the integrity check of the current context (4.4.4.2):
+     * the new one is taken into use by the Security Mode Command only
+     * (24501.txt:937, 5058). */
+    if ((plain[2] == NAS_MSG_AUTHENTICATION_FAILURE ||
+         plain[2] == NAS_MSG_AUTHENTICATION_RESPONSE) && !u->auth &&
+        u->security) {
+        bool resp = plain[2] == NAS_MSG_AUTHENTICATION_RESPONSE;
+
+        if (!ul_mac_ok(nas, (size_t)nas_len, u->keys.knas_int)) {
+            log_write(LOG_DOM_NAS, LOG_LVL_WARN, "ue%u: authentication %s "
+                      "not under the current context: ignored", u->idx,
+                      resp ? "response" : "failure");
+            note(u, resp ? "authentication response not under the current "
+                           "context" : "authentication failure not under the "
+                           "current context");
+            return;
+        }
+        log_write(LOG_DOM_NAS, LOG_LVL_INFO, "ue%u: authentication %s under "
+                  "the current context", u->idx, resp ? "response" : "failure");
+        note(u, resp ? "authentication response under the current context"
+                     : "authentication failure under the current context");
+    }
     if (plain[2] == NAS_MSG_AUTHENTICATION_FAILURE && !u->auth &&
         u->challenged) {
         auth_failure(u, plain, (size_t)plen);
@@ -787,6 +846,15 @@ static void serve(const uint8_t *wire, size_t n, const struct sockaddr_in *from)
         send_protected(u, 3, smc, sizeof(smc));
     } else if (plain[2] == NAS_MSG_SECURITY_MODE_COMPLETE && u->reauth &&
                u->auth) {
+        /* Protected with the new context, its UL NAS COUNT from 0. */
+        if (!ul_mac_ok(nas, (size_t)nas_len, u->keys.knas_int)) {
+            log_write(LOG_DOM_NAS, LOG_LVL_WARN, "ue%u: security mode "
+                      "complete not under the new context: ignored", u->idx);
+            note(u, "security mode complete not under the new context");
+            return;
+        }
+        log_write(LOG_DOM_NAS, LOG_LVL_INFO, "ue%u: security mode complete "
+                  "under the new context", u->idx);
         u->reauth = false;
         note(u, "re-authenticated");
     } else if (plain[2] == NAS_MSG_SECURITY_MODE_COMPLETE && !u->security) {
