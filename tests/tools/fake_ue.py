@@ -146,7 +146,8 @@ def plain_nas(nas):
 
 
 class Ue:
-    def __init__(self, port, imsi="208010123456789"):
+    def __init__(self, port, imsi="208010123456789", k=K, opc=OPC):
+        self.k, self.opc = k, opc
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.sock.bind(("127.0.0.1", 0))
         self.addr = ("127.0.0.1", port)
@@ -285,8 +286,8 @@ class Ue:
         auth = plain_nas(nas)
         assert auth[2] == 0x56, "expected Authentication Request"
         rand, autn = auth[8:24], auth[26:42]
-        sqn = _xor(autn[:6], milenage_f2345(K, OPC, rand)[3])
-        assert milenage_f1(K, OPC, rand, sqn, autn[6:8]) == autn[8:], \
+        sqn = _xor(autn[:6], milenage_f2345(self.k, self.opc, rand)[3])
+        assert milenage_f1(self.k, self.opc, rand, sqn, autn[6:8]) == autn[8:], \
             "MAC-A does not verify"
         return rand, sqn, auth[3] & 7
 
@@ -294,7 +295,7 @@ class Ue:
         """The Authentication Response to RAND, then the Security Mode
         Complete; returns the Security Mode Command as received (its
         security header included)."""
-        res, ck, ik, _ = milenage_f2345(K, OPC, rand)
+        res, ck, ik, _ = milenage_f2345(self.k, self.opc, rand)
         self.send_nas(bytes([0x7e, 0, 0x57, 0x2d, 0x10]) +
                       res_star(ck, ik, rand, res))
         nas = self.recv_nas()
@@ -314,10 +315,10 @@ class Ue:
     def synch_failure(self, rand, sqn_ms, bad_mac=False):
         """Authentication Failure #21 with the AUTS of a USIM at SQN_MS
         (6 octets): SQN_MS xor AK* || MAC-S over AMF 0000."""
-        mac_s = milenage_f1star(K, OPC, rand, sqn_ms, b"\0\0")
+        mac_s = milenage_f1star(self.k, self.opc, rand, sqn_ms, b"\0\0")
         if bad_mac:
             mac_s = mac_s[:7] + bytes([mac_s[7] ^ 1])
-        auts = _xor(sqn_ms, milenage_f5star(K, OPC, rand)) + mac_s
+        auts = _xor(sqn_ms, milenage_f5star(self.k, self.opc, rand)) + mac_s
         self.send_nas(bytes([0x7e, 0, 0x59, 21, 0x30, len(auts)]) + auts)
 
     def establish(self, psi, pti, dnn=b"internet"):

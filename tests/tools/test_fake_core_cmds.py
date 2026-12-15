@@ -38,8 +38,8 @@ class Core:
                 stdout=subprocess.PIPE, stderr=log)
         self.wait_fifo()
 
-    def ue(self, imsi="208010123456789"):
-        ue = fake_ue.Ue(self.port, imsi)
+    def ue(self, imsi="208010123456789", k=fake_ue.K, opc=fake_ue.OPC):
+        ue = fake_ue.Ue(self.port, imsi, k, opc)
         self.ues.append(ue)
         return ue
 
@@ -177,6 +177,39 @@ class AuthTest(unittest.TestCase):
                                 bad], capture_output=True, timeout=10)
             self.assertEqual(r.returncode, 2, bad)
             self.assertIn(b"--initial-seq", r.stderr)
+
+    def test_subscriber_option_keys(self):
+        """--subscriber IMSI:K:OPC: that subscriber is challenged with its
+        own key and OPc, every other with the bench's."""
+        k2 = bytes.fromhex("0f1e2d3c4b5a69788796a5b4c3d2e1f0")
+        opc2 = bytes.fromhex("1032547698badcfe0123456789abcdef")
+        core = self.core("--subscriber",
+                         "208010000000002:%s:%s" % (k2.hex(), opc2.hex()))
+        self.assertEqual(fake_ue.seq_ind(
+            core.ue("208010000000002", k2, opc2).register()), (1, 0))
+        # The bench's key does not verify for that subscriber.
+        ue = core.ue("208010000000002")
+        ue.rrc_setup(fake_ue.Ue.reg_request("208010000000002"))
+        with self.assertRaisesRegex(AssertionError, "MAC-A"):
+            ue.challenge()
+        # Any other subscriber keeps the bench's key.
+        self.assertEqual(fake_ue.seq_ind(core.ue().register()), (1, 0))
+        good = "208010000000003:%s:%s" % (k2.hex(), opc2.hex())
+        for bad in (["208010000000002:00:" + opc2.hex()],
+                    ["2080100000000021:%s:%s" % (k2.hex(), opc2.hex())],
+                    ["20801x000000002:%s:%s" % (k2.hex(), opc2.hex())],
+                    ["208010000000002:%s" % k2.hex()],
+                    ["208010000000002:%s:%sg" % (k2.hex(), opc2.hex()[:-1])],
+                    [good, good]):
+            argv = [FAKE_CORE, "-q", "-p", "0"]
+            for one in bad:
+                argv += ["--subscriber", one]
+            r = subprocess.run(argv, capture_output=True, timeout=10)
+            self.assertEqual(r.returncode, 2, bad)
+            self.assertIn(b"--subscriber", r.stderr)
+        log = core.log()
+        for secret in (k2, opc2):
+            self.assertNotIn(secret.hex(), log)
 
     def test_auts_resyncs_and_registers(self):
         core = self.core()

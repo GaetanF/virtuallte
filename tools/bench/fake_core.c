@@ -44,7 +44,10 @@
  * <ue> is the UE number in the milestone lines, or * for every UE.
  *
  * The UE's [sim] must use the key/OPc below and mcc 208 / mnc 01 (the
- * serving network name is part of the key derivation). PSI 1 is taken as
+ * serving network name is part of the key derivation), unless its IMSI is
+ * given its own with --subscriber IMSI:K:OPC (repeatable, up to
+ * FC_SUBS_MAX; K and OPc as 32 hex digits each): that subscriber is
+ * challenged with its own key, every other with the bench's. PSI 1 is taken as
  * the internet PDU and any other PSI as the IMS PDU (virtuallte's own
  * numbering). Downlink PDUs carry increasing PDU ids, as a gNB's do, so
  * the UE acknowledges them (uplink PDU_TRANSMISSION_ACK, ignored here).
@@ -52,6 +55,7 @@
  *
  * usage: fake_core [-a ADDR] [-p PORT] [-q] [--cmd-fifo PATH]
  *                  [--ims-expires S] [--stats-file PATH] [--initial-seq N]
+ *                  [--subscriber IMSI:K:OPC]...
  *                                                (default 127.0.0.1:4997)
  * Prints one line per UE milestone (unless -q); runs until SIGINT/SIGTERM.
  * --ims-expires S is the IMS registration lifetime granted, 1..600000
@@ -111,6 +115,14 @@ static const uint8_t sim_opc[16] = {
     0x63,0xbf,0xa5,0x0e,0xe6,0x52,0x33,0x65,
     0xff,0x14,0xc1,0xf4,0x5f,0x88,0x73,0x7d
 };
+
+/* --subscriber: the subscribers that have keys of their own. */
+#define FC_SUBS_MAX 64
+static struct {
+    char supi[FC_SUPI_MAX];
+    uint8_t k[16], opc[16];
+} g_subs[FC_SUBS_MAX];
+static unsigned g_n_subs;
 
 struct ue {
     bool used;
@@ -301,6 +313,19 @@ static int extract_ul_nas(const uint8_t *rrc, size_t len, uint8_t *nas,
     return (int)n;
 }
 
+/* The subscriber's key and OPc: its own (--subscriber), else the bench's. */
+static void sub_keys(const char *supi, const uint8_t **k, const uint8_t **opc)
+{
+    *k = sim_k;
+    *opc = sim_opc;
+    for (unsigned i = 0; i < g_n_subs; i++)
+        if (!strcmp(g_subs[i].supi, supi)) {
+            *k = g_subs[i].k;
+            *opc = g_subs[i].opc;
+            return;
+        }
+}
+
 /* A new challenge for the UE's subscriber: the next SEQ of its counter and
  * a fresh RAND; new_ksi false keeps the ngKSI of the challenge it replaces
  * (after a synchronisation failure: the UE took nothing of that one). */
@@ -308,8 +333,10 @@ static void send_auth_ksi(struct ue *u, bool new_ksi)
 {
     uint8_t nas[FC_AUTH_REQUEST_LEN];
     uint64_t seq = fc_hss_seq_he(&g_hss, u->supi);
+    const uint8_t *k, *opc;
 
-    if (fc_hss_auth_request(&g_hss, u->supi, sim_k, sim_opc, u->rand,
+    sub_keys(u->supi, &k, &opc);
+    if (fc_hss_auth_request(&g_hss, u->supi, k, opc, u->rand,
                             &u->new_keys, nas, sizeof(nas)) < 0) {
         log_write(LOG_DOM_NAS, LOG_LVL_WARN, "ue%u: no authentication "
                   "vector (SEQ exhausted or no entropy)", u->idx);
@@ -346,8 +373,10 @@ static void auth_failure(struct ue *u, const uint8_t *plain, size_t len)
 {
     const uint8_t reject[] = { 0x7e,0,NAS_MSG_AUTHENTICATION_REJECT };
     char what[64];
+    const uint8_t *k, *opc;
 
-    switch (fc_hss_auth_failure(&g_hss, u->supi, sim_k, sim_opc, u->rand,
+    sub_keys(u->supi, &k, &opc);
+    switch (fc_hss_auth_failure(&g_hss, u->supi, k, opc, u->rand,
                                 plain, len)) {
     case FC_AUTH_FAILURE_RESYNCED:
         log_write(LOG_DOM_NAS, LOG_LVL_DEBUG, "ue%u: resynchronised, next "
@@ -814,6 +843,46 @@ static bool parse_uint(const char *s, unsigned long max, unsigned long *out)
     return true;
 }
 
+/* 32 hex digits, nothing else. */
+static bool parse_hex16(const char *s, size_t n, uint8_t out[16])
+{
+    if (n != 32)
+        return false;
+    for (size_t i = 0; i < 32; i++)
+        if (!isxdigit((unsigned char)s[i]))
+            return false;
+    for (size_t i = 0; i < 16; i++) {
+        char two[3] = { s[2 * i], s[2 * i + 1], '\0' };
+
+        out[i] = (uint8_t)strtoul(two, NULL, 16);
+    }
+    return true;
+}
+
+/* --subscriber IMSI:K:OPC: 5..15 digits, then two keys of 32 hex digits.
+ * An IMSI given twice is refused. */
+static bool parse_subscriber(const char *s)
+{
+    const char *c1 = strchr(s, ':'), *c2 = c1 ? strchr(c1 + 1, ':') : NULL;
+    size_t n = c1 ? (size_t)(c1 - s) : 0;
+
+    if (!c2 || g_n_subs >= FC_SUBS_MAX || n < 5 || n >= FC_SUPI_MAX)
+        return false;
+    for (size_t i = 0; i < n; i++)
+        if (!isdigit((unsigned char)s[i]))
+            return false;
+    for (unsigned i = 0; i < g_n_subs; i++)
+        if (strlen(g_subs[i].supi) == n && !strncmp(g_subs[i].supi, s, n))
+            return false;
+    if (!parse_hex16(c1 + 1, (size_t)(c2 - c1 - 1), g_subs[g_n_subs].k) ||
+        !parse_hex16(c2 + 1, strlen(c2 + 1), g_subs[g_n_subs].opc))
+        return false;
+    memcpy(g_subs[g_n_subs].supi, s, n);
+    g_subs[g_n_subs].supi[n] = '\0';
+    g_n_subs++;
+    return true;
+}
+
 /* A `<ue|*>` selector: every live UE, or the one with that number. */
 static bool ue_selected(const char *sel, const struct ue *u)
 {
@@ -1181,6 +1250,7 @@ int main(int argc, char **argv)
         { "ims-expires", required_argument, NULL, 'e' },
         { "stats-file", required_argument, NULL, 's' },
         { "initial-seq", required_argument, NULL, 'n' },
+        { "subscriber", required_argument, NULL, 'u' },
         { NULL, 0, NULL, 0 },
     };
     const char *addr = "127.0.0.1", *fifo = NULL;
@@ -1217,11 +1287,17 @@ int main(int argc, char **argv)
                 return 2;
             }
             initial_seq = v;
+        } else if (opt == 'u') {
+            if (!parse_subscriber(optarg)) {
+                fprintf(stderr, "fake_core: --subscriber: IMSI:K:OPC (5..15 digits, "
+                        "32 hex digits each, each IMSI once, at most %d)\n", FC_SUBS_MAX);
+                return 2;
+            }
         } else {
             fprintf(stderr,
                     "usage: %s [-a ADDR] [-p PORT] [-q] [--cmd-fifo PATH]"
                     " [--ims-expires S] [--stats-file PATH]"
-                    " [--initial-seq N]\n",
+                    " [--initial-seq N] [--subscriber IMSI:K:OPC]...\n",
                     argv[0]);
             return 2;
         }
