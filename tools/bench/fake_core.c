@@ -302,8 +302,9 @@ static int extract_ul_nas(const uint8_t *rrc, size_t len, uint8_t *nas,
 }
 
 /* A new challenge for the UE's subscriber: the next SEQ of its counter and
- * a fresh RAND. */
-static void send_auth(struct ue *u)
+ * a fresh RAND; new_ksi false keeps the ngKSI of the challenge it replaces
+ * (after a synchronisation failure: the UE took nothing of that one). */
+static void send_auth_ksi(struct ue *u, bool new_ksi)
 {
     uint8_t nas[FC_AUTH_REQUEST_LEN];
     uint64_t seq = fc_hss_seq_he(&g_hss, u->supi);
@@ -322,14 +323,22 @@ static void send_auth(struct ue *u)
      * #71 (5148). Nor the one the UE names in its initial message: a UE
      * switched off and on keeps its context (24501.txt:968) and comes back
      * from a new socket, which this core takes for a new UE. Every new
-     * challenge (first, `reauth`, after a resynchronisation) takes one. */
-    u->ngksi = u->ngksi_given ? (uint8_t)((u->ngksi + 1) % 7) : 0;
-    if (u->ngksi == u->ue_ngksi)
-        u->ngksi = (uint8_t)((u->ngksi + 1) % 7);
-    u->ngksi_given = true;
+     * challenge (first, `reauth`) takes one; the one sent again after a
+     * resynchronisation keeps it. */
+    if (new_ksi || !u->ngksi_given) {
+        u->ngksi = u->ngksi_given ? (uint8_t)((u->ngksi + 1) % 7) : 0;
+        if (u->ngksi == u->ue_ngksi)
+            u->ngksi = (uint8_t)((u->ngksi + 1) % 7);
+        u->ngksi_given = true;
+    }
     nas[3] = u->ngksi;              /* ngKSI: native, value 0..6 */
     u->challenged = true;
     send_nas(u, nas, sizeof(nas));
+}
+
+static void send_auth(struct ue *u)
+{
+    send_auth_ksi(u, true);
 }
 
 /* An Authentication Failure to the challenge outstanding. */
@@ -346,7 +355,7 @@ static void auth_failure(struct ue *u, const uint8_t *plain, size_t len)
                   (unsigned long long)fc_hss_seq_he(&g_hss, u->supi));
         note(u, "resynchronised (AUTS)");
         g_nas_resync++;
-        send_auth(u);
+        send_auth_ksi(u, false);
         break;
     case FC_AUTH_FAILURE_BAD_MAC_S:
         /* As a home network whose MAC-S check fails: no new vector. */
