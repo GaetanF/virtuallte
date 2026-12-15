@@ -141,12 +141,15 @@ enum usim_st_err usim_state_provision_check(const struct usim_paths *p, const ch
                                             const uint8_t id[16], const struct usim_prov *how);
 
 enum usim_chal { USIM_CHAL_FRESH, USIM_CHAL_SYNC_FAILURE, USIM_CHAL_RAND_SEEN,
-                 USIM_CHAL_NOT_DURABLE };
+                 USIM_CHAL_NOT_DURABLE, USIM_CHAL_LOCK_REPLACED };
 
 /* C.2.1 and C.2.2 on the 32 slots, then the RAND ring. Records nothing new.
  * sqn_ms (may be NULL) receives SQN_MS for the AUTS. After an accept whose
  * write failed, the state in memory is written again first; while that
- * fails: USIM_CHAL_NOT_DURABLE, sqn_ms zeroed, no AKA answer of any kind. */
+ * fails: USIM_CHAL_NOT_DURABLE, sqn_ms zeroed, no AKA answer of any kind.
+ * First of all, lock-<h> must still name the locked inode (one stat):
+ * otherwise, or once a write found it replaced, USIM_CHAL_LOCK_REPLACED,
+ * sqn_ms zeroed, no AKA answer until restart. */
 enum usim_chal usim_state_check(struct usim_state *st, const uint8_t rand[16],
                                 const uint8_t sqn[6], uint8_t sqn_ms[6]);
 

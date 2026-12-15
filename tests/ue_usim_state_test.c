@@ -2096,6 +2096,68 @@ static void test_write_failure_no_verdict_until_durable(void)
     tree_free(&t);
 }
 
+/* lock-<h> unlinked and created again under the open state. */
+static void replace_lock(struct tree *t)
+{
+    char lp[PATH_MAX];
+    lock_path(lp, t, IMSI1);
+    CHECK_EQ(unlink(lp), 0);
+    int fd = open(lp, O_RDONLY | O_CREAT | O_EXCL, 0640);
+    CHECK(fd >= 0);
+    if (fd >= 0)
+        close(fd);
+}
+
+/* No verdict that would let an AKA answer out: neither FRESH (RES*) nor
+ * SYNC_FAILURE (AUTS), and no SQN_MS. */
+static void check_no_answer(struct usim_state *st, uint32_t r, uint64_t seq)
+{
+    static const uint8_t z6[6];
+    uint8_t rand[16], sqn[6], ms[6];
+    rand_of(r, rand);
+    sqn_of(seq, 0, sqn);
+    memset(ms, 0xee, sizeof(ms));
+    enum usim_chal c = usim_state_check(st, rand, sqn, ms);
+    CHECK_EQ(c, USIM_CHAL_LOCK_REPLACED);
+    CHECK(memcmp(ms, z6, sizeof(ms)) == 0);
+}
+
+/* The replacement detected by the lease write of a challenge beyond the
+ * lease: fail closed, no AKA answer at all until restart (design :1148),
+ * not even the AUTS of a replayed old challenge. */
+static void test_lock_replaced_at_lease_no_verdict(void)
+{
+    struct tree t;
+    struct usim_state *st = fresh(&t);
+    if (st) {
+        CHECK_EQ(auth(st, 1, 10, 0), USIM_ST_OK);
+        replace_lock(&t);
+        CHECK_EQ(acc(st, 2, 300000, 0), USIM_ST_LOCK_REPLACED);
+        check_no_answer(st, 3, 5);        /* replayed: would be #21 */
+        check_no_answer(st, 4, 20);       /* fresh: would be RES* */
+        CHECK_EQ(acc(st, 4, 20, 0), USIM_ST_LOCK_REPLACED);
+        usim_state_close(st);
+    }
+    tree_free(&t);
+}
+
+/* The replacement not noticed by any write: the check verifies the lock
+ * before any verdict. */
+static void test_lock_replaced_undetected_no_verdict(void)
+{
+    struct tree t;
+    struct usim_state *st = fresh(&t);
+    if (st) {
+        CHECK_EQ(auth(st, 1, 10, 0), USIM_ST_OK);
+        replace_lock(&t);
+        check_no_answer(st, 3, 5);
+        check_no_answer(st, 4, 20);
+        CHECK_EQ(acc(st, 4, 20, 0), USIM_ST_LOCK_REPLACED);
+        usim_state_close(st);
+    }
+    tree_free(&t);
+}
+
 static int child_crash_in_write(void *arg)
 {
     const struct usim_paths *p = arg;
@@ -2967,12 +3029,14 @@ static void test_lock_replaced_detected_fail_closed(void)
         CHECK(fd >= 0);
         close(fd);
         capture_start(&t);
-        CHECK_EQ(auth(st, 2, 20, 0), USIM_ST_LOCK_REPLACED);
+        /* The write finds it (accept alone: the check would find it
+         * first, test_lock_replaced_undetected_no_verdict). */
+        CHECK_EQ(acc(st, 2, 20, 0), USIM_ST_LOCK_REPLACED);
         const char *out = capture_end();
         CHECK(strstr(out, "lock_replaced") != NULL);
-        /* Its memory is not durable and can no longer be written: no
-         * verdict; accept is refused. */
-        CHECK_EQ(chk(st, 3, 30, 0), USIM_CHAL_NOT_DURABLE);
+        /* Failed closed: no verdict that lets an answer out; accept is
+         * refused. */
+        CHECK_EQ(chk(st, 3, 30, 0), USIM_CHAL_LOCK_REPLACED);
         CHECK_EQ(acc(st, 3, 30, 0), USIM_ST_LOCK_REPLACED);
         CHECK_EQ(usim_state_learn_akav2(st, "u@r", "r"), USIM_ST_LOCK_REPLACED);
         CHECK_EQ(usim_state_forget_aka(st, NULL), USIM_ST_LOCK_REPLACED);
@@ -2986,7 +3050,7 @@ static void test_lock_replaced_detected_fail_closed(void)
         g_replace_tree = &t;
         usim_test_set_hook(hook_replace_lock, NULL);
         CHECK_EQ(auth(st, 1, 10, 0), USIM_ST_LOCK_REPLACED);
-        CHECK_EQ(chk(st, 2, 20, 0), USIM_CHAL_NOT_DURABLE);
+        CHECK_EQ(chk(st, 2, 20, 0), USIM_CHAL_LOCK_REPLACED);
         CHECK_EQ(acc(st, 2, 20, 0), USIM_ST_LOCK_REPLACED);
         usim_test_set_hook(NULL, NULL);
         usim_state_close(st);
@@ -7838,6 +7902,8 @@ int main(void)
     RUN(test_accept_write_failure_sends_nothing);
     RUN(test_write_failure_then_next_accept_succeeds);
     RUN(test_write_failure_no_verdict_until_durable);
+    RUN(test_lock_replaced_at_lease_no_verdict);
+    RUN(test_lock_replaced_undetected_no_verdict);
     RUN(test_crash_between_tmp_and_rename_keeps_old);
 
     RUN(test_rand_seen_with_new_sqn);

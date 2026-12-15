@@ -4588,6 +4588,15 @@ static void engine_process_nas_event(struct ue_context *ctx,
                 memset(auts, 0, sizeof(auts));
                 break;
             }
+            if (chal == USIM_CHAL_LOCK_REPLACED) {
+                /* The USIM's lock no longer names the inode this instance
+                 * holds (another may hold the USIM): fail closed, neither
+                 * RES* nor AUTS until restart (design :1148). The module
+                 * logged the lock_replaced ERROR. */
+                LOG_ERR(NAS, "Authentication Request: the USIM state lock was replaced, "
+                        "AKA refused until restart, not answered");
+                break;
+            }
             if (chal == USIM_CHAL_NOT_DURABLE) {
                 /* An earlier state write failed and writing it again fails:
                  * neither a RES* nor an AUTS is computed from an SQN that

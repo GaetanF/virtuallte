@@ -1566,10 +1566,12 @@ static bool rand_seen(const struct usim_state *st, const uint8_t rand[16])
  * and only a successful write lets a verdict out. */
 static bool durable_again(struct usim_state *st)
 {
-    if (!st->not_durable)
-        return true;
+    /* Failed closed first: after a lock replacement nothing at all is
+     * answered until restart (design :1148), durable or not. */
     if (st->failed_closed)
         return false;
+    if (!st->not_durable)
+        return true;
     enum usim_st_err r = state_write(&st->host, st->name, st->sd_fd, st->lock_fd, &st->s,
                                      geteuid(), &st->reduced_sync, &st->failed_closed);
     warn_reduced(st);
@@ -1580,15 +1582,13 @@ static bool durable_again(struct usim_state *st)
     return true;
 }
 
-enum usim_chal usim_state_check(struct usim_state *st, const uint8_t rand[16],
-                                const uint8_t sqn[6], uint8_t sqn_ms[6])
+static enum usim_chal check_verdict(struct usim_state *st, const uint8_t rand[16],
+                                    const uint8_t sqn[6], uint8_t sqn_ms[6])
 {
-    if (!st || !rand || !sqn)
-        return USIM_CHAL_SYNC_FAILURE;
     if (!durable_again(st)) {
         if (sqn_ms)
             memset(sqn_ms, 0, 6);
-        return USIM_CHAL_NOT_DURABLE;
+        return st->failed_closed ? USIM_CHAL_LOCK_REPLACED : USIM_CHAL_NOT_DURABLE;
     }
     enum usim_sqn_verdict v = usim_sqn_check(&st->s.sqn, sqn);
     if (sqn_ms)
@@ -1598,6 +1598,23 @@ enum usim_chal usim_state_check(struct usim_state *st, const uint8_t rand[16],
     return rand_seen(st, rand) ? USIM_CHAL_RAND_SEEN : USIM_CHAL_FRESH;
 }
 
+enum usim_chal usim_state_check(struct usim_state *st, const uint8_t rand[16],
+                                const uint8_t sqn[6], uint8_t sqn_ms[6])
+{
+    if (!st || !rand || !sqn)
+        return USIM_CHAL_SYNC_FAILURE;
+    /* Before any verdict that lets an AKA answer out (RES* or AUTS),
+     * lock-<h> must still name the locked inode, as around every write:
+     * a replacement no write has seen yet fails closed here (one stat per
+     * challenge). */
+    if (!lock_guard(&st->host, st->name, st->lock_fd, &st->failed_closed)) {
+        if (sqn_ms)
+            memset(sqn_ms, 0, 6);
+        return USIM_CHAL_LOCK_REPLACED;
+    }
+    return check_verdict(st, rand, sqn, sqn_ms);
+}
+
 enum usim_st_err usim_state_accept(struct usim_state *st, const uint8_t rand[16],
                                    const uint8_t sqn[6], enum usim_use use)
 {
@@ -1605,9 +1622,12 @@ enum usim_st_err usim_state_accept(struct usim_state *st, const uint8_t rand[16]
         return USIM_ST_BASE;
     if (st->failed_closed)
         return USIM_ST_LOCK_REPLACED;
-    enum usim_chal c = usim_state_check(st, rand, sqn, NULL);
+    /* The lock is checked around the writes below. */
+    enum usim_chal c = check_verdict(st, rand, sqn, NULL);
+    if (c == USIM_CHAL_LOCK_REPLACED)
+        return USIM_ST_LOCK_REPLACED;
     if (c == USIM_CHAL_NOT_DURABLE)
-        return st->failed_closed ? USIM_ST_LOCK_REPLACED : USIM_ST_IO;
+        return USIM_ST_IO;
     if (c != USIM_CHAL_FRESH)
         return USIM_ST_BASE;
     uint64_t seq = sqn_seq(sqn);

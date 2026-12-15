@@ -7660,6 +7660,84 @@ static void test_nas_state_io_failure_then_fresh_challenge_accepted(void)
     printf("  its SQN is durable ok\n");
 }
 
+/* lock-<h> of the rig's USIM unlinked and created again: the instance's
+ * lock no longer names the inode it holds (another instance may hold the
+ * USIM now). */
+static void aka_replace_lock(struct engine_rig *r)
+{
+    char h[33], path[PATH_MAX];
+    int fd;
+
+    usim_state_name(r->e.ctx.cfg.sim.imsi, h);
+    assert(snprintf(path, sizeof(path), "%s/lock-%s", r->usim_tt.locks, h) <
+           (int)sizeof(path));
+    assert(unlink(path) == 0);
+    fd = open(path, O_RDONLY | O_CREAT | O_EXCL, 0640);
+    assert(fd >= 0);
+    close(fd);
+}
+
+/* The rig's challenge run 0, answered 30 s ago and its context gone: sent
+ * again, it reaches the USIM state check (no stored answer). */
+static void aka_age_first_challenge(struct engine_rig *r)
+{
+    r->e.ctx.auth_challenge_ms -= 30001;
+    r->e.ctx.nas_sec_non_current_valid = false;
+}
+
+/*
+ * The lock replaced, detected by the lease write of a fresh challenge
+ * beyond the lease: "no authentication until restart" (design :1148, « un
+ * échec fermé … aucune AKA »). A replayed old challenge then gets nothing:
+ * not a #21, whose AUTS would come from a state no longer authoritative.
+ */
+static void test_nas_lock_replaced_at_lease_then_replay_sends_nothing(void)
+{
+    static struct engine_rig r;
+    struct ue_nas_keys k;
+    uint8_t n0[64], nf[64];
+    int l0, lf;
+
+    ast_start(&r);
+    l0 = ast_request(&r, 0, 0, &k, n0);
+    assert(ast_send(&r, n0, l0) == 0x57);
+    aka_age_first_challenge(&r);
+    aka_replace_lock(&r);
+    lf = ast_request(&r, 300000, 1, &k, nf);      /* SEQ beyond the lease */
+    ast_send_nothing(&r, nf, lf, false, "lock replaced, a challenge beyond the lease");
+    ast_send_nothing(&r, n0, l0, false, "then the old challenge replayed");
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  after a lock replacement found at the lease, no AKA answer ok\n");
+}
+
+/*
+ * The lock replaced and no write since to notice it: the check verifies
+ * the lock before any verdict, so neither the replayed old challenge (#21)
+ * nor a fresh one (RES*) is answered.
+ */
+static void test_nas_lock_replaced_undetected_sends_nothing(void)
+{
+    static struct engine_rig r;
+    struct ue_nas_keys k;
+    uint8_t n0[64], n1[64];
+    int l0, l1;
+
+    ast_start(&r);
+    l0 = ast_request(&r, 0, 0, &k, n0);
+    assert(ast_send(&r, n0, l0) == 0x57);
+    aka_replace_lock(&r);
+    aka_age_first_challenge(&r);
+    ast_send_nothing(&r, n0, l0, false, "lock replaced, the old challenge replayed");
+    l1 = ast_request(&r, 1, 1, &k, n1);
+    ast_send_nothing(&r, n1, l1, false, "then a fresh challenge");
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  after an unnoticed lock replacement, no AKA answer ok\n");
+}
+
 /*
  * No USIM state open (an engine without one, or one the state bridge
  * closed): no Authentication Request is answered, nothing is computed or
@@ -8093,6 +8171,8 @@ static void run_aka_usim_tests(void)
     AKA_RUN(test_nas_state_io_failure_sends_nothing);
     AKA_RUN(test_nas_state_io_failure_then_retransmit_sends_nothing);
     AKA_RUN(test_nas_state_io_failure_then_fresh_challenge_accepted);
+    AKA_RUN(test_nas_lock_replaced_at_lease_then_replay_sends_nothing);
+    AKA_RUN(test_nas_lock_replaced_undetected_sends_nothing);
     AKA_RUN(test_nas_missing_state_refuses_aka);
     AKA_RUN(test_nas_new_keys_not_used_before_smc);
     AKA_RUN(test_radio_off_between_auth_and_smc_keeps_no_mixed_context);

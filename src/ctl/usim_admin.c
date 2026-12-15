@@ -1140,7 +1140,8 @@ static int test_aka(struct inst *in, const char *seq_s)
     } else {
         printf("%s\n", c == USIM_CHAL_FRESH ? "fresh: accept failed" :
                c == USIM_CHAL_RAND_SEEN ? "rand_seen" :
-               c == USIM_CHAL_NOT_DURABLE ? "not_durable" : "sync_failure");
+               c == USIM_CHAL_NOT_DURABLE ? "not_durable" :
+               c == USIM_CHAL_LOCK_REPLACED ? "lock_replaced" : "sync_failure");
     }
     usim_state_close(st);
     return rc;
