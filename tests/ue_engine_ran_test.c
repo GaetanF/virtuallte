@@ -7558,27 +7558,35 @@ static void test_nas_state_io_failure_sends_nothing(void)
  * The state write fails, then the network sends the very challenge again:
  * no answer while the disk fails. Not a RES* (nothing was stored), and not a
  * #21 built from the SQN the failed write left in memory: no AKA answer is
- * computed from an SQN that is not durable (NR1b-2 follow-up ruling). It
- * holds while T3516 runs (the refused record), after T3516 (the record is
- * gone), and after a fresh challenge, refused too, replaced the record.
+ * computed from an SQN that is not durable (NR1b-2 follow-up ruling).
+ * While T3516 runs, the refused record answers the retransmission with
+ * nothing and without a USIM state call, even with the disk working again.
+ * After T3516 the record is gone: the challenge is checked again, and the
+ * check, writing the state again first, gives no verdict while the disk
+ * fails. A fresh challenge stops there too (no record is written for it),
+ * and so does the first challenge after it.
  */
-static void ast_send_nothing(struct engine_rig *r, const uint8_t *nas, int l,
-                             bool disk_fails, const char *what)
+static size_t ast_send_nothing(struct engine_rig *r, const uint8_t *nas, int l,
+                               bool disk_fails, const char *what)
 {
     int before = r->ul_nas;
+    const int *ops;
+    size_t steps;
 
     usim_test_reset();
     if (disk_fails)
         usim_test_fail(UT_STATE_RENAME, 1, false);
     rig_send_dl_nas(r, nas, (size_t)l);
     bool answered = rig_wait_ul(r, before, 1000);
+    steps = usim_test_trace(&ops);
     usim_test_reset();
-    printf("  %s: answered=%d", what, (int)answered);
+    printf("  %s: answered=%d state_steps=%zu", what, (int)answered, steps);
     if (answered)
         printf(" type=0x%02x cause=%u", r->last_ul_nas[2], r->last_ul_nas[3]);
     printf("\n");
     assert(!answered);
     assert(!r->e.ctx.nas_sec_non_current_valid);
+    return steps;
 }
 
 static void test_nas_state_io_failure_then_retransmit_sends_nothing(void)
@@ -7592,15 +7600,19 @@ static void test_nas_state_io_failure_then_retransmit_sends_nothing(void)
     l0 = ast_request(&r, 0, 0, &k, n0);
     ast_send_nothing(&r, n0, l0, true, "the state write fails");
 
-    /* T3516 running: the refused record. */
-    ast_send_nothing(&r, n0, l0, true, "again, T3516 running");
-    /* T3516 expired: the record is gone, the challenge is checked again. */
+    /* T3516 running, the disk working again: the refused record answers
+     * nothing, and no USIM state call is made. */
+    assert(r.e.ctx.auth_stored.valid && r.e.ctx.auth_stored.refused);
+    assert(ast_send_nothing(&r, n0, l0, false,
+                            "again, T3516 running, the disk working") == 0);
+    /* T3516 expired: the record is gone, the challenge is checked again;
+     * the disk fails again. */
     r.e.ctx.auth_challenge_ms -= 30001;
-    ast_send_nothing(&r, n0, l0, true, "again, after T3516");
-    /* A fresh challenge, its write failing too, replaces the record. */
+    ast_send_nothing(&r, n0, l0, true, "again, after T3516, the disk failing");
+    /* A fresh challenge, the disk failing: stopped at the check. */
     l1 = ast_request(&r, 1, 1, &k, n1);
     ast_send_nothing(&r, n1, l1, true, "a fresh challenge, the disk failing");
-    ast_send_nothing(&r, n0, l0, true, "the first again, its record replaced");
+    ast_send_nothing(&r, n0, l0, true, "the first again, the disk failing");
 
     (void)ue_engine_set_radio(&r.e, false);
     rig_deinit(&r);
