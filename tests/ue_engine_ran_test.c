@@ -7958,7 +7958,7 @@ static void test_nas_shortcut_not_from_deleted_context(void)
 /*
  * NR1b-1 review I-2, the real flow: a registered UE re-authenticated on
  * its connection (ngKSI 1), then a Registration Accept protected with the
- * current context, which the UE verifies and takes (24501.txt:5081: the
+ * current context, which the UE verifies and takes (24501.txt:5082: the
  * stored RAND and RES* are deleted upon its receipt). The network's
  * retransmission of the challenge is then no longer answered from the
  * store: its ngKSI is that of the partial context the challenge made, still
