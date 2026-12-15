@@ -4,18 +4,29 @@
 # renews its identity alone: the others keep theirs and their registration.
 # The failure is a one-way loss, scripted with fake_core's `mute <ue>`: the
 # gNB hears the UE and stops acknowledging its heartbeats.
+# A daemon registers only with a provisioned USIM state (S3-5d), and four
+# instances need four distinct USIMs (the USIM lock holds one per IMSI). The
+# daemons are the test build (tests/virtuallte-test: the USIM registry and
+# locks under $VLTE_USIM_TEST_ROOT), the four USIMs (distinct IMSI, K, OPc)
+# are provisioned there as the user by tests/virtuallte-usim-test
+# (setup-host, provision --new-usim), and fake_core knows the four
+# subscribers' keys (--subscriber). Every check of the USIM state module
+# runs as in production; only its registry and lock paths are a scratch tree.
 # Linux only (the daemon does not build elsewhere).
-# Usage: tests/vlte_sti_instances_test.sh ./virtuallte [tools/bench/fake_core]
+# Usage: tests/vlte_sti_instances_test.sh tests/virtuallte-test tests/virtuallte-usim-test
+#            [tools/bench/fake_core]
 # Every wait is a bounded poll with a deadline; no fixed sleep synchronises.
 set -eu
 
 DAEMON=$(cd "$(dirname "$1")" && pwd)/$(basename "$1")
+ADMIN=$(cd "$(dirname "$2")" && pwd)/$(basename "$2")
 HERE=$(cd "$(dirname "$0")" && pwd)
-FAKE_CORE=${2:-$HERE/../tools/bench/fake_core}
+FAKE_CORE=${3:-$HERE/../tools/bench/fake_core}
 VLTE_BIN="$HERE/../tools/vlte"
 TMP=$(mktemp -d)
 export VLTE_RUNTIME_DIR="$TMP/run"
-unset VLTE_INSTANCE || true
+export VLTE_USIM_TEST_ROOT="$TMP/usim"
+unset VLTE_INSTANCE VLTE_USIM_TEST_META_UID STATE_DIRECTORY || true
 PIDS=""
 
 cleanup() {
@@ -53,6 +64,12 @@ fail() {
 
 vlte() { python3 -I "$VLTE_BIN" "$@"; }
 
+# The test build only: the production daemon would look for its USIM state
+# in the canonical registry, never in this scratch tree.
+LC_ALL=C grep -a -q VLTE_USIM_TEST_ROOT "$DAEMON" \
+    || fail "$DAEMON is not the test daemon (tests/virtuallte-test)"
+[ -x "$ADMIN" ] || fail "$ADMIN is not built"
+
 # Bounded wait for a predicate (a shell command), 0.05 s apart.
 # until_ok SECONDS DESCRIPTION COMMAND...
 until_ok() {
@@ -75,14 +92,20 @@ print(*(s.getsockname()[1] for s in socks), u.getsockname()[1])')
 set -- $PORTS
 GNB=$5
 
-mkconf() {   # mkconf NAME USBIP_PORT
-    cat > "$TMP/$1.conf" <<CONF_END
+# Four distinct USIMs: IMSI, K and OPc of instance bN.
+imsi_of() { echo "20801000000010$1"; }
+key_of() { echo "0${1}1${1}2${1}3${1}4${1}5${1}6${1}7${1}8${1}9${1}a${1}b${1}c${1}d${1}e${1}f${1}"; }
+opc_of() { echo "${1}f${1}e${1}d${1}c${1}b${1}a${1}9${1}8${1}7${1}6${1}5${1}4${1}3${1}2${1}1${1}0"; }
+
+mkconf() {   # mkconf N USBIP_PORT: instance bN
+    cat > "$TMP/b$1.conf" <<CONF_END
 [sim]
 sim_present=true
-imsi=208010123456789
+imsi=$(imsi_of $1)
 mnc_length=2
-key=00112233445566778899aabbccddeeff
-opc=63bfa50ee6523365ff14c1f45f88737d
+key=$(key_of $1)
+opc=$(opc_of $1)
+state_dir=$TMP/state/b$1
 [network]
 mcc=208
 mnc=01
@@ -106,18 +129,34 @@ level=warn
 CONF_END
 }
 
+# The USIM states, as root would provision them on a host (here the user
+# stands for root in the test build's registry): setup-host once, then one
+# new-declared USIM per instance, in the instance's own state directory.
+# Never --lab-zero-sqn.
+mkdir -m 0700 "$TMP/usim" "$TMP/state"
+"$ADMIN" setup-host > "$TMP/admin.log" 2>&1 || { cat "$TMP/admin.log" >&2; fail "setup-host"; }
+i=1
+for P in "$1" "$2" "$3" "$4"; do
+    mkconf $i "$P"
+    mkdir -m 0700 "$TMP/state/b$i"
+    "$ADMIN" --config "$TMP/b$i.conf" --instance b$i provision --new-usim "$(imsi_of $i)" \
+        confirm >> "$TMP/admin.log" 2>&1 || { cat "$TMP/admin.log" >&2; fail "provision b$i"; }
+    i=$((i + 1))
+done
+
 mkfifo "$TMP/cmd"
-"$FAKE_CORE" -p "$GNB" --cmd-fifo "$TMP/cmd" > "$TMP/core.out" 2>&1 &
+"$FAKE_CORE" -p "$GNB" --cmd-fifo "$TMP/cmd" \
+    --subscriber "$(imsi_of 1):$(key_of 1):$(opc_of 1)" \
+    --subscriber "$(imsi_of 2):$(key_of 2):$(opc_of 2)" \
+    --subscriber "$(imsi_of 3):$(key_of 3):$(opc_of 3)" \
+    --subscriber "$(imsi_of 4):$(key_of 4):$(opc_of 4)" > "$TMP/core.out" 2>&1 &
 PIDS="$PIDS $!"
 core_up() { grep -q "listening" "$TMP/core.out"; }
 until_ok 10 "fake_core did not start" core_up
 
-i=1
-for P in "$1" "$2" "$3" "$4"; do
-    mkconf b$i "$P"
+for i in 1 2 3 4; do
     "$DAEMON" --config "$TMP/b$i.conf" --instance b$i >> "$TMP/b$i.log" 2>&1 &
     PIDS="$PIDS $!"
-    i=$((i + 1))
 done
 
 ctl_up() { [ -S "$VLTE_RUNTIME_DIR/b$1/control.sock" ]; }

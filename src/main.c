@@ -23,6 +23,9 @@
 #include "usb/usb_profile.h"
 #include "usb/usb_raw_gadget.h"
 #include "usb/usb_usbip.h"
+#ifdef USIM_STATE_TESTING
+#include "ue_engine/ue_usim_registry.h"
+#endif
 
 _Static_assert(ATOMIC_INT_LOCK_FREE == 2, "signal flag must be lock-free");
 atomic_int g_shutdown_requested;
@@ -90,6 +93,48 @@ static int start_control(const struct instance_runtime *rt, const char *config_p
 #define NAME_RULE "1-32 characters among a-z 0-9 _ -, the first one a-z or 0-9 " \
                   "([a-z0-9][a-z0-9_-]{0,31})"
 
+#ifdef USIM_STATE_TESTING
+/* Test build only (tests/virtuallte-test; the daemon itself has no seam,
+ * tests/no_offset_in_production_symbols_test.sh): the USIM registry and
+ * locks under $VLTE_USIM_TEST_ROOT, laid out as tests/virtuallte-usim-test
+ * lays them out (registry/, locks/), this process's gid standing for the
+ * virtuallte-usim group and its uid for root as registry.meta's owner.
+ * Every check of the module still runs on those paths. Without the
+ * variable the test build does not start: it never falls back to the
+ * canonical paths. */
+static char g_usim_test_root[1024];
+
+static int usim_test_daemon_root(void)
+{
+    const char *root = getenv("VLTE_USIM_TEST_ROOT");
+
+    if (!root || root[0] != '/' ||
+        snprintf(g_usim_test_root, sizeof(g_usim_test_root), "%s", root) >=
+            (int)sizeof(g_usim_test_root) - 16) {
+        fprintf(stderr, "error: test build: set VLTE_USIM_TEST_ROOT to an absolute path\n");
+        return -1;
+    }
+    return 0;
+}
+
+static void usim_test_daemon_paths(const char *state_dir)
+{
+    static char reg[1040], lck[1040], sd[1024];
+    static struct usim_paths p;
+
+    snprintf(reg, sizeof(reg), "%s/registry", g_usim_test_root);
+    snprintf(lck, sizeof(lck), "%s/locks", g_usim_test_root);
+    snprintf(sd, sizeof(sd), "%s", state_dir);
+    memset(&p, 0, sizeof(p));
+    p.state_dir = sd;
+    p.registry_dir = reg;
+    p.lock_dir = lck;
+    p.usim_gid = getegid();
+    p.meta_uid = geteuid();
+    state_bridge_test_set_usim_paths(&p);
+}
+#endif
+
 static int usage_instance(const char *argv0)
 {
     fprintf(stderr, "usage: %s [--config FILE] [--instance NAME] "
@@ -107,6 +152,10 @@ int main(int argc, char **argv)
 
     if (resolver_rc >= 0)
         return resolver_rc;
+#ifdef USIM_STATE_TESTING
+    if (usim_test_daemon_root() < 0)
+        return 2;
+#endif
     if (ue_ran_resolver_use_self() < 0)
         LOG_WRN(RAN, "own executable not found: gNB hostnames cannot be "
                 "resolved (IP addresses work)");
@@ -292,6 +341,9 @@ int main(int argc, char **argv)
             usim_dir[0] = '\0';
         }
         state_bridge_set_usim_state_dir(usim_dir);
+#ifdef USIM_STATE_TESTING
+        usim_test_daemon_paths(usim_dir);
+#endif
     }
     if (state_bridge_init_default_with_config(&cfg) < 0) {
         LOG_ERR(CORE, "failed to init state bridge");

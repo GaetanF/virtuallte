@@ -302,21 +302,31 @@ check-instances:
 	@$(RUN_IN) --name vlte_multi_instance_test -- echo "SKIP tests/vlte_multi_instance_test.sh: the daemon needs OpenSSL (pkg-config 'libcrypto >= 3.0' not found)"
 	@$(RUN_IN) --name vlte_sti_instances_test -- echo "SKIP tests/vlte_sti_instances_test.sh: the daemon needs OpenSSL (pkg-config 'libcrypto >= 3.0' not found)"
 else
-check-instances: $(TARGET) tools/bench/fake_core
+check-instances: $(TARGET) tests/virtuallte-test tests/virtuallte-usim-test tools/bench/fake_core
 	@$(RUN_IN) --name vlte_multi_instance_test -- tests/vlte_multi_instance_test.sh ./$(TARGET)
-	@$(RUN_IN) --name vlte_sti_instances_test -- tests/vlte_sti_instances_test.sh ./$(TARGET) tools/bench/fake_core
+	@$(RUN_IN) --name vlte_sti_instances_test -- tests/vlte_sti_instances_test.sh tests/virtuallte-test tests/virtuallte-usim-test tools/bench/fake_core
 endif
 
-# The daemon carries no test seam (VLTE_TEST_HOOKS): checked on its symbols
-# where it builds, once it is built; the script SKIPs on Darwin.
+# tests/virtuallte-test: the daemon with the USIM path seam (VLTE_USIM_TEST_ROOT,
+# src/main.c), for tests/vlte_sti_instances_test.sh only: four daemons
+# registered on USIM states the user provisions in a scratch tree. Every
+# source takes -DUSIM_STATE_TESTING (struct usim_paths changes with it), so
+# it builds from the sources, never from the daemon's objects; it is never
+# installed, and the daemon is checked not to carry the seam (below).
+tests/virtuallte-test: $(SRC) $(HDRS) $(wildcard $(CURDIR)/debian/changelog)
+	$(CC) $(CPPFLAGS) -DUSIM_STATE_TESTING $(VLTE_VERSION_DEF) $(CFLAGS) $(LDFLAGS) -o $@ $(SRC) $(LDLIBS)
+
+# The daemon carries no test seam (VLTE_TEST_HOOKS, the USIM paths): checked
+# on its symbols and strings where it builds, once it is built, against the
+# test build that must carry the USIM one; the script SKIPs on Darwin.
 NO_SEAMS_TEST := tests/no_offset_in_production_symbols_test.sh
 ifeq ($(UNAME_S),Darwin)
 NO_SEAMS_CMD = $(NO_SEAMS_TEST) ./$(TARGET)
 else ifeq ($(HAVE_PJSIP),0)
 NO_SEAMS_CMD = echo "SKIP $(NO_SEAMS_TEST): the daemon needs PJSIP (pkg-config libpjproject not found)"
 else
-check-tools: $(TARGET)
-NO_SEAMS_CMD = $(NO_SEAMS_TEST) ./$(TARGET)
+check-tools: $(TARGET) tests/virtuallte-test
+NO_SEAMS_CMD = $(NO_SEAMS_TEST) ./$(TARGET) tests/virtuallte-test
 endif
 
 # Golden tests of the Python tools (tools/vlte, vlte-voice, vlte-audio).
@@ -585,7 +595,7 @@ clean-test-logs:
 	rm -rf $(TEST_LOG_ROOT)
 
 clean:
-	rm -f $(TARGET) virtuallte-usim tests/virtuallte-usim-test $(OBJ) $(OBJ:.o=.d) $(TEST_BINS) tests/xfrm/esp_xfrm_driver
+	rm -f $(TARGET) virtuallte-usim tests/virtuallte-usim-test tests/virtuallte-test $(OBJ) $(OBJ:.o=.d) $(TEST_BINS) tests/xfrm/esp_xfrm_driver
 	rm -rf tests/*.dSYM
 
 # --- USB qualification tools (not part of the product or of `make check`) ---

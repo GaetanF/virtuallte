@@ -8,6 +8,7 @@
 # Unit-test binaries and macOS debug bundles
 /tests/*_test
 /tests/virtuallte-usim-test
+/tests/virtuallte-test
 /tests/xfrm/esp_xfrm_driver
 **/*.dSYM/
 
