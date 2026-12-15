@@ -1691,10 +1691,21 @@ static enum usim_st_err rebuild_entry_ids(const struct usim_host *h, struct usim
             usim_state_name(cfg[i].imsi, cn);
             configured = !strcmp(cn, name);
         }
-        if (!configured && entry_read_ex(h, name, &e, NULL, false) == USIM_ST_OK) {
+        uid_t owner = 0;
+        if (!configured && entry_read_ex(h, name, &e, &owner, false) == USIM_ST_OK) {
             usim_state_name(e.imsi, en);
-            if (!strcmp(en, name) && entry_trusted(h, name, &e, NULL))
+            if (!strcmp(en, name) && entry_trusted(h, name, &e, NULL)) {
+                /* Fix round 9 (A5-1): not configured, nothing ties the
+                 * entry to this USIM's instance: the directory it names is
+                 * whoever wrote it. Not root's, its leases count as unknown
+                 * and the history as lost, as for a non-current state. */
+                if (owner != h->meta_uid) {
+                    for (uint8_t k = 0; k < e.hist.n; k++)
+                        e.hist.r[k].lease = USIM_LEASE_UNKNOWN;
+                    e.hist.flags |= USIM_HIST_LOST;
+                }
                 r = rebuild_copy(m, name, e.id, &e.hist, true, &copy);
+            }
         }
         vlte_crypto_cleanse(&e, sizeof(e));
     }

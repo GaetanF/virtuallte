@@ -7617,6 +7617,102 @@ static void test_unconfigured_at_rebuild_never_replays(void)
     unconfigured_leg(true);
 }
 
+/* A5-1 (root: the test uids; the review's adv5_plant_unconfigured): K1 at
+ * SEQ 300000, the renewal to K3 (records K1 393216, K3 at its lease), K3
+ * evicted; registry.meta lost. Another member of the group (TUID_B) plants
+ * an entry of IMSI1 naming its own state directory (so it passes the
+ * owner check) with finite low records for K1 and K3, and IMSI1 is not
+ * configured at the rebuild. Fix round 9: an unconfigured USIM's entry not
+ * owned by root has its leases read as unknown and the history marked
+ * lost: K1 stays refused (identity, with the warning), never fresh. */
+static void put64le(uint8_t *p, uint64_t v)
+{
+    for (int i = 0; i < 8; i++)
+        p[i] = (uint8_t)(v >> (8 * i));
+}
+
+static void plant_unconfigured_leg(bool plant)
+{
+    struct tree t;
+    tree_new(&t);
+    tree_host(&t);
+    char sdb[PATH_MAX];
+    sd_for(sdb, &t, "sdb", TUID_B);
+    uint8_t k3[16];
+    id_of(3, k3);
+    CHECK_EQ(prov_new(&t.p2, IMSI2, ID2), USIM_ST_OK);
+    CHECK_EQ(prov_new(&t.p, IMSI1, ID1), USIM_ST_OK);
+    CHECK_EQ(use_at(&t.p, IMSI1, ID1, 1, 300000, 0), USIM_ST_OK);
+    CHECK_EQ(usim_registry_evict(&t.p, IMSI1, k3), USIM_ST_OK);
+    CHECK_EQ(prov(&t.p, IMSI1, k3, USIM_PROV_REPROVISION_NEW_SECRETS, NULL, NULL), USIM_ST_OK);
+    CHECK_EQ(use_at(&t.p, IMSI1, k3, 2, 10, 0), USIM_ST_OK);
+    CHECK_EQ(usim_registry_evict(&t.p, IMSI1, ID1), USIM_ST_OK);
+    CHECK(kept_lease(&t, ID1) >= 300000);
+    meta_remove(&t);
+    if (plant) {
+        static struct plant pl;
+        char e2[PATH_MAX];
+        entry_path(e2, &t, IMSI2);
+        ssize_t n = read_file(e2, pl.buf, sizeof(pl.buf));
+        CHECK(n == 1544);
+        if (n != 1544) {
+            tree_free(&t);
+            return;
+        }
+        pl.n = (size_t)n;
+        memset(pl.buf + 16, 0x5c, 16);                  /* an id B makes up */
+        memset(pl.buf + 32, 0, 16);
+        memcpy(pl.buf + 32, IMSI1, strlen(IMSI1));
+        memset(pl.buf + 72, 0, 1024);
+        memcpy(pl.buf + 72, sdb, strlen(sdb));
+        struct stat ds;
+        CHECK_EQ(stat(sdb, &ds), 0);
+        put64le(pl.buf + 1096, (uint64_t)ds.st_dev);
+        put64le(pl.buf + 1104, (uint64_t)ds.st_ino);
+        struct usim_hist h;
+        memset(&h, 0, sizeof(h));
+        usim_identity_digest(ID1, h.r[0].vd);
+        usim_identity_digest(k3, h.r[1].vd);
+        h.n = 2;                                        /* leases 0 */
+        usim_hist_encode(&h, pl.buf + 1120);
+        CHECK_EQ(vlte_crypto_sha256(pl.buf, pl.n - 32, pl.buf + pl.n - 32), 0);
+        entry_path(pl.path, &t, IMSI1);
+        CHECK_EQ(run_as(TUID_B, true, plant_child, &pl), 0);
+    }
+    struct usim_configured c = { IMSI2, { 0 }, t.sd2 };
+    memcpy(c.id, ID2, 16);
+    struct usim_rebuild_report rep;
+    CHECK_EQ(usim_registry_rebuild(&t.p, &c, 1, &rep), USIM_ST_OK);
+    if (plant) {
+        CHECK_EQ(kept_lease(&t, ID1), -1);
+        CHECK_EQ(kept_lease(&t, k3), -1);
+        struct usim_meta m;
+        memset(&m, 0, sizeof(m));
+        CHECK_EQ(meta_of(&t, &m), USIM_ST_OK);
+        char name[33];
+        usim_state_name(IMSI1, name);
+        CHECK(usim_meta_hist_lost(&m, name));
+        usim_meta_free(&m);
+        /* The planted entry is B's: root's evict moves it aside. */
+        CHECK_EQ(usim_registry_evict(&t.p, IMSI1, ID1), USIM_ST_OK);
+    }
+    capture_start(&t);
+    CHECK_EQ(prov(&t.p, IMSI1, ID1, USIM_PROV_REPROVISION_NEW_SECRETS, NULL, NULL),
+             USIM_ST_IDENTITY);
+    const char *out = capture_end();
+    CHECK(strstr(out, "would replay") != NULL);
+    CHECK(open_err(&t.p, IMSI1, ID1) != USIM_ST_OK);
+    tree_free(&t);
+}
+
+static void test_rebuild_distrusts_an_unconfigured_entry_not_roots(void)
+{
+    if (!need_root())
+        return;
+    plant_unconfigured_leg(false);
+    plant_unconfigured_leg(true);
+}
+
 int main(void)
 {
     log_init();
@@ -7824,6 +7920,7 @@ int main(void)
     RUN(test_stale_state_dir_never_replays);
     RUN(test_moving_recover_neutralises_what_it_leaves);
     RUN(test_unconfigured_at_rebuild_never_replays);
+    RUN(test_rebuild_distrusts_an_unconfigured_entry_not_roots);
 
     if (failures) {
         fprintf(stderr, "ue_usim_state_test: %d check(s) FAILED\n", failures);
