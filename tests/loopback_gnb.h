@@ -441,8 +441,9 @@ int ul_data_pdus, last_ul_data_psi;
     unsigned dl_delay_ms;
     /* Test-only: when non-zero, the transport's wake-up reaches the engine
      * that many real milliseconds after the thread set its state (a thread
-     * the scheduler held between the two). */
-    unsigned ev_delay_ms;
+     * the scheduler held between the two). Atomic: a test sets it while
+     * the transport's thread runs, and that thread reads it. */
+    atomic_uint ev_delay_ms;
     /* The transport state (plus one) rig_wait_link_wake gave up on. */
     int link_wait_gave_up;
     pthread_t dl_delay_th;
@@ -482,9 +483,10 @@ int ul_data_pdus, last_ul_data_psi;
 static inline void rig_on_transport_event(void *ctx)
 {
     struct engine_rig *r = ctx;
+    unsigned delay_ms = atomic_load(&r->ev_delay_ms);
 
-    if (r->ev_delay_ms)
-        (void)poll(NULL, 0, (int)r->ev_delay_ms);
+    if (delay_ms)
+        (void)poll(NULL, 0, (int)delay_ms);
     pthread_mutex_lock(&r->ev_lock);
     r->events++;
     atomic_store(&r->woken, true);
@@ -601,6 +603,7 @@ static inline void rig_init(struct engine_rig *r, const char *imsi)
         ue_engine_set_usim(&r->e, r->usim);
     }
     atomic_init(&r->woken, false);
+    atomic_init(&r->ev_delay_ms, 0);
     rc = pthread_mutex_init(&r->ev_lock, NULL);
     assert(rc == 0);
     rc = mono_cond_init(&r->ev_cond);

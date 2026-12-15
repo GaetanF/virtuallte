@@ -10290,7 +10290,7 @@ static void test_rig_waits_for_late_transport_wake(void)
     assert(rig_pump(&r, 3000, setup_completed));
     stale_sample_fired = false;
     ue_engine_test_set_link_sampled(link_stale_while_lost);
-    r.ev_delay_ms = 300;
+    atomic_store(&r.ev_delay_ms, 300);
     r.answer_hb = false;
     assert(rig_pump(&r, 8000, ran_lost));
     assert(stale_sample_fired);
@@ -10298,7 +10298,7 @@ static void test_rig_waits_for_late_transport_wake(void)
     (void)rig_run_until(&r, 300, 100, NULL);
     ue_engine_test_set_link_sampled(NULL);
     assert(rlf_handled(&r));
-    r.ev_delay_ms = 0;
+    atomic_store(&r.ev_delay_ms, 0);
     (void)ue_engine_set_radio(&r.e, false);
     rig_deinit(&r);
     printf("  the rig waits for a late transport wake-up ok\n");
