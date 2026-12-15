@@ -92,7 +92,9 @@ static inline int usim_tt_rm(const char *path)
 
             if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, ".."))
                 continue;
-            snprintf(sub, sizeof(sub), "%s/%s", path, de->d_name);
+            if (snprintf(sub, sizeof(sub), "%s/%s", path,
+                         de->d_name) >= (int)sizeof(sub))
+                abort();
             usim_tt_rm(sub);
         }
         if (d)
@@ -162,7 +164,8 @@ static inline void usim_tt_state_path(const struct usim_tt *t, const char *imsi,
     char h[33];
 
     usim_state_name(imsi, h);
-    snprintf(out, cap, "%s/usim-%s.state", t->sd, h);
+    if (snprintf(out, cap, "%s/usim-%s.state", t->sd, h) >= (int)cap)
+        abort();
 }
 
 #endif
