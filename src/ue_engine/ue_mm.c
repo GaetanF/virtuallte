@@ -711,6 +711,7 @@ static void mm_set_pending_after_local_release(struct ue_mm_ctx *mm)
 }
 
 static unsigned mm_restart_if_required(struct ue_mm_ctx *mm);
+static bool mm_usim_refuses(struct ue_mm_ctx *mm);
 
 /*
  * T3502 expiry, or a T3502 of zero (§5.5.1.2.7, §5.5.1.3.7): in an
@@ -807,6 +808,10 @@ static unsigned mm_restart_if_required(struct ue_mm_ctx *mm)
 {
     if (!mm->register_requested || mm->procedure != UE_MM_PROC_IDLE ||
         mm->usim_invalid_5gs)
+        return UE_MM_ACT_NONE;
+    /* The USIM state closed since the request was recorded: dropped, as
+     * the gate drops any request (S3-5d). */
+    if (mm_usim_refuses(mm))
         return UE_MM_ACT_NONE;
     /* Another back-off still holds the attempt. */
     if (ue_nas_timer_running(&mm->timers.t3346) ||
@@ -1447,6 +1452,8 @@ bool ue_mm_request_registration_on_paging(struct ue_mm_ctx *mm)
         mm->pending_reg_type == UE_MM_REG_INITIAL ||
         !ue_nas_timer_running(&mm->timers.t3346) ||
         ue_mm_n1_signalling_held(mm) || mm_t3540_holds(mm))
+        return false;
+    if (mm_usim_refuses(mm))
         return false;
     LOG_INF(MM, "paging: the registration update held by T3346 starts");
     return mm_start_registration_procedure(mm);

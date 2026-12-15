@@ -6040,9 +6040,69 @@ static void test_usim_gate(void)
     printf("  usim gate: open after init, closed refuses every request ok\n");
 }
 
+
+/*
+ * A registration recorded under T3346, T3502 or held for a paging, and the
+ * USIM state closed meanwhile (S3-5d: a `vlte usim recover` whose reopening
+ * is refused): the timer's expiry or the paging starts nothing, the request
+ * is dropped as the gate drops any (no Registration Request without the
+ * USIM state).
+ */
+static void test_usim_gate_holds_timer_and_paging_starts(void)
+{
+    struct ue_mm_ctx mm;
+    uint64_t now = 1000;
+    unsigned act;
+
+    /* T3346 (#22, protected, 60 s). */
+    mm_registration_sent(&mm, 1000);
+    (void)ue_mm_on_registration_reject_ex(&mm, 22, true, true, 60000, 2000,
+                                          &env_n1);
+    ue_mm_request_register(&mm);
+    assert(mm.procedure == UE_MM_PROC_IDLE && mm.register_requested);
+    mm.usim_refused = true;
+    act = ue_mm_tick(&mm, 62000, NULL);
+    printf("  usim gate, T3346 expiry: actions=0x%x procedure=%d "
+           "register_requested=%d\n", act, (int)mm.procedure,
+           (int)mm.register_requested);
+    assert(!(act & UE_MM_ACT_START_REGISTRATION));
+    assert(mm.procedure == UE_MM_PROC_IDLE);
+    assert(!mm.register_requested);
+    assert(mm.last_cause == UE_MM_CAUSE_USIM_STATE);
+
+    /* T3502 after the fifth failed attempt (#111: the counter to 5). */
+    mm_registration_sent(&mm, 1000);
+    (void)ue_mm_on_registration_reject_ex(&mm, 111, true, false, 0, 2000,
+                                          &env_n1);
+    assert(ue_nas_timer_running(&mm.timers.t3502));
+    assert(mm.register_requested);
+    mm.usim_refused = true;
+    act = mm_next_attempt(&mm, &now, &env_n1);
+    printf("  usim gate, T3502 expiry: actions=0x%x procedure=%d "
+           "register_requested=%d\n", act, (int)mm.procedure,
+           (int)mm.register_requested);
+    assert(!(act & UE_MM_ACT_START_REGISTRATION));
+    assert(mm.procedure == UE_MM_PROC_IDLE);
+    assert(!mm.register_requested);
+
+    /* An update held by T3346, then a paging. */
+    mm_update_started(&mm);
+    ue_mm_on_registration_accept(&mm);
+    mm.procedure = UE_MM_PROC_IDLE;
+    ue_nas_timer_start(&mm.timers.t3346, 0, 60000);
+    assert(ue_mm_request_mobility_update(&mm));
+    assert(mm.procedure == UE_MM_PROC_IDLE && mm.register_requested);
+    mm.usim_refused = true;
+    assert(!ue_mm_request_registration_on_paging(&mm));
+    assert(mm.procedure == UE_MM_PROC_IDLE);
+    assert(!mm.register_requested);
+    printf("  usim gate: no start on T3346 / T3502 expiry or paging ok\n");
+}
+
 int main(void)
 {
     printf("ue_mm_test\n");
+    test_usim_gate_holds_timer_and_paging_starts();
     test_usim_gate();
     test_auth_request_stops_t3520_and_dropped_ends_the_sequence();
     test_auth_held_t3510_ends_with_the_connection();
