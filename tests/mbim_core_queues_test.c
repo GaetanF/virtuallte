@@ -12,8 +12,32 @@ atomic_int g_shutdown_requested;
 #include "../src/usb/usb_raw_gadget.h"
 #include "../src/at/at_engine.h"
 #include "../src/acm/at_port.h"
-
+#include "usim_test_tree.h"
 #include <assert.h>
+
+/* The bridge's USIM state (S3-5d): without it no host request that needs a
+ * registration (register, connect, attach) is taken. One tree for the run,
+ * the default configuration's USIM provisioned in it before the bridge
+ * starts. */
+static struct usim_tt g_usim_tree;
+
+static void usim_tree_free(void)
+{
+    usim_tt_free(&g_usim_tree);
+}
+
+static void usim_ready_default(void)
+{
+    struct ue_instance_config cfg;
+
+    assert(ue_instance_config_set_defaults(&cfg) == 0);
+    assert(ue_instance_config_finalize(&cfg, 1, false) == 0);
+    usim_tt_new(&g_usim_tree);
+    assert(usim_tt_setup_host(&g_usim_tree) == USIM_ST_OK);
+    atexit(usim_tree_free);
+    assert(usim_tt_provision(&g_usim_tree, &cfg) == USIM_ST_OK);
+    state_bridge_test_set_usim_paths(&g_usim_tree.p);
+}
 
 static void response(uint32_t tid)
 {
@@ -3971,6 +3995,7 @@ int main(void)
         for (int d = 0; d < LOG_DOM_COUNT; d++)
             log_set_domain_level((enum log_domain)(1 << d), LOG_LVL_DEBUG);
     }
+    usim_ready_default();
     assert(state_bridge_init_default() == 0);
     test_denied_carries_its_cause();
     test_denied_before_detached();

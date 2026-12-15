@@ -554,8 +554,8 @@ tests/mbim_sim_libmbim_test: tests/mbim_sim_libmbim_test.c src/modem_state/modem
 tests/mbim_context_type_libmbim_test: tests/mbim_context_type_libmbim_test.c
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(shell pkg-config --cflags mbim-glib) -o $@ $< $(shell pkg-config --libs mbim-glib)
 
-tests/mbim_core_queues_test: tests/mbim_core_queues_test.c src/core.c src/state_bridge/state_bridge.c $(filter-out src/core.c src/main.c src/state_bridge/state_bridge.c,$(SRC))
-	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(filter-out src/core.c src/state_bridge/state_bridge.c,$(filter %.c,$^)) $(LDLIBS)
+tests/mbim_core_queues_test: tests/mbim_core_queues_test.c tests/usim_test_tree.h src/core.c src/state_bridge/state_bridge.c $(filter-out src/core.c src/main.c src/state_bridge/state_bridge.c,$(SRC))
+	$(CC) $(CPPFLAGS) -DUSIM_STATE_TESTING $(CFLAGS) -o $@ $(filter-out src/core.c src/state_bridge/state_bridge.c,$(filter %.c,$^)) $(LDLIBS)
 
 USB_CORE_SRC := src/usb/usb_dev.c src/usb/usb_profile.c src/common/log.c
 
