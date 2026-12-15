@@ -62,11 +62,19 @@ struct ue_session_profile {
     struct ue_bo_impl impl;
 };
 
+struct usim_state;
+
 struct ue_context {
     uint32_t ue_id;
     bool running;
     bool radio_on;
     bool sim_ready;
+    /* The durable USIM state (ue_usim_state.h), opened and owned by the
+     * state bridge; NULL while it is not open, and then mm.usim_refused
+     * holds every registration back and drops every Authentication Request
+     * (S3-5d). Its per-challenge use (NAS AKA) comes with NR1b-2; not
+     * thread-safe: the engine thread only. */
+    struct usim_state *usim;
 
     struct ue_instance_config cfg;
     /*

@@ -12,6 +12,7 @@
 #include "nas_dl_builder.h"
 #include "rrc_pcch_builder.h"
 #include "rrc_ul_reader.h"
+#include "usim_test_tree.h"
 
 #include <arpa/inet.h>
 #include <assert.h>
@@ -23,6 +24,45 @@
 #include <sys/time.h>
 #include <time.h>
 #include <unistd.h>
+
+/* One USIM registry, lock and state tree for the whole run (S3-5d): each
+ * subscriber's USIM is provisioned there before its bridge starts, since
+ * no registration starts without the USIM state. */
+static struct usim_tt g_usim_tree;
+
+static void usim_tree_free(void)
+{
+    usim_tt_free(&g_usim_tree);
+}
+
+/* start_ue() with g_start_unprovisioned: the UE starts on a tree of its
+ * own, set up but with no USIM provisioned (the USIM state is refused);
+ * g_started_cfg keeps the configuration for a later provisioning. */
+static bool g_start_unprovisioned;
+static struct usim_tt g_refused_tree;
+static struct ue_instance_config g_started_cfg;
+
+static void usim_ready(const struct ue_instance_config *cfg)
+{
+    enum usim_st_err r;
+
+    g_started_cfg = *cfg;
+    if (g_start_unprovisioned) {
+        usim_tt_new(&g_refused_tree);
+        assert(usim_tt_setup_host(&g_refused_tree) == USIM_ST_OK);
+        state_bridge_test_set_usim_paths(&g_refused_tree.p);
+        return;
+    }
+
+    if (!g_usim_tree.root[0]) {
+        usim_tt_new(&g_usim_tree);
+        assert(usim_tt_setup_host(&g_usim_tree) == USIM_ST_OK);
+        atexit(usim_tree_free);
+    }
+    r = usim_tt_provision(&g_usim_tree, cfg);
+    assert(r == USIM_ST_OK || r == USIM_ST_REGISTERED);
+    state_bridge_test_set_usim_paths(&g_usim_tree.p);
+}
 
 static const uint64_t gnb_sti_initial = 0x1122334455667788ULL;
 /* The serving gNB's STI: the loopback is one gNB at a time. */
@@ -374,6 +414,12 @@ struct loopback {
     /* A core that answers a Registration Request with a plain Registration
      * Reject of this 5GMM cause (0: it does not). */
     int reg_reject_cause, reg_rejects;
+    /* Every Registration Request answered by a plain Registration Reject
+     * with this 5GMM cause (0: none), carrying the T3346 / T3502 value IEs
+     * when >= 0 (GPRS timer 2), then an RRCRelease (as UERANSIM: the AMF
+     * releases the context). */
+    int reject_cause, reject_t3346, reject_t3502;
+    int rejects;             /* Registration Rejects sent */
 };
 
 /* The core's Accept of a PDU session establishment (psi, pti of the request). */
@@ -678,6 +724,22 @@ static void loopback_handle(struct loopback *lb, const uint8_t *wire,
             assert(dl_len > 0);
             lb->reg_rejects++;
             send_nas(lb->fd, &lb->ue, dl, (size_t)dl_len);
+            return;
+        }
+        if (lb->reject_cause > 0) {
+            uint8_t rej[16];
+            const uint8_t rrc_release[] = { 0x10, 0x00 };
+            int rej_len = nb_registration_reject(rej, sizeof(rej),
+                                                 (uint8_t)lb->reject_cause,
+                                                 lb->reject_t3346,
+                                                 lb->reject_t3502);
+
+            assert(rej_len > 0);
+            send_nas(lb->fd, &lb->ue, rej, (size_t)rej_len);
+            send_rrc(lb->fd, &lb->ue, UE_RRC_CHANNEL_DL_DCCH, rrc_release,
+                     sizeof(rrc_release));
+            lb->setup = lb->setup_complete = false;
+            lb->rejects++;
             return;
         }
         if (lb->reg_silent) {
@@ -1299,6 +1361,7 @@ static void start_ue(struct loopback *lb, const char *conf)
     snprintf(cfg.sms.sca, sizeof(cfg.sms.sca), "+33609001390");
     assert(ue_instance_config_finalize(&cfg, 1, false) == 0);
     modem_state_init_defaults(&g_modem_state);
+    usim_ready(&cfg);
     assert(state_bridge_init_default_with_config(&cfg) == 0);
     /* [sms] sca seeds the SCA the MBIM frontend reports and inserts. */
     assert(!strcmp(g_modem_state.sms_sca, "+33609001390"));
@@ -1598,6 +1661,7 @@ static void test_wake_stats_counts_one_event_wake(void)
     snprintf(cfg.network.mnc, sizeof(cfg.network.mnc), "%s", default_subscriber.mnc);
     assert(ue_instance_config_finalize(&cfg, 1, false) == 0);
     modem_state_init_defaults(&g_modem_state);
+    usim_ready(&cfg);
     assert(state_bridge_init_default_with_config(&cfg) == 0);
     /* A command done: the worker's first pass (which follows no sleep, and
      * may run the next command without a wake-up) is over. */
@@ -4534,6 +4598,140 @@ static void test_no_duplicate_on_unchanged_gen(void)
     close(lb.fd);
 }
 
+static bool registered_with_data(const struct loopback *lb)
+{
+    return lb->setup && lb->auth && lb->security && lb->internet;
+}
+
+/*
+ * A USIM provisioned after the instance started (review I1): the state is
+ * refused at start and the radio is on, so MM stays deregistered with no
+ * request pending. The host's CONNECT alone (no register, no radio
+ * cycle) reopens the state, registers and brings the data session up.
+ */
+static void test_connect_after_refused_start_registers(void)
+{
+    struct loopback lb = { .seq = 1, .sub = &default_subscriber, .auth_failure_cause = -1 };
+    struct ue_engine_snapshot snap;
+    int rc;
+
+    g_start_unprovisioned = true;
+    start_ue(&lb, NULL);            /* the radio is on */
+    g_start_unprovisioned = false;
+    loopback_pump(&lb, 1000, NULL);
+    assert(state_bridge_get_snapshot(&snap) == 0);
+    printf("  refused start: usim_state=%s setup_requests=%d mm %d\n",
+           state_bridge_usim_state(), lb.setup_requests, (int)snap.mm_state);
+    assert(!strcmp(state_bridge_usim_state(), "never_provisioned"));
+    assert(lb.setup_requests == 0 && !lb.setup);
+    assert(snap.radio_on && snap.mm_state == UE_MM_DEREGISTERED);
+
+    assert(usim_tt_provision(&g_refused_tree, &g_started_cfg) == USIM_ST_OK);
+    rc = state_bridge_request_connect("internet");
+    printf("  connect after provisioning: rc=%d usim_state=%s\n", rc, state_bridge_usim_state());
+    assert(rc == 0);
+    assert(!strcmp(state_bridge_usim_state(), "ok"));
+    bool up = loopback_pump(&lb, 10000, registered_with_data);
+    assert(state_bridge_get_snapshot(&snap) == 0);
+    printf("  after connect: setup=%d auth=%d security=%d internet=%d mm %d sm %d\n",
+           lb.setup, lb.auth, lb.security, lb.internet, (int)snap.mm_state,
+           (int)snap.sm_state);
+    assert(up);
+    assert(snapshot_matches(UE_SM_ACTIVE, &snap));
+    state_bridge_shutdown_default();
+    close(lb.fd);
+    usim_tt_free(&g_refused_tree);
+}
+
+/*
+ * The network rejected the registration and MM is deregistered with the
+ * USIM state open: a host CONNECT (radio on) must not start a new
+ * registration. TS 24.501 §5.5.1.2.5 (#3/#6/#7: USIM invalid until switch
+ * off or USIM removal) and the T3346 / T3502 back-off (§5.5.1.2.5,
+ * §5.5.1.2.7 d) forbid it; only the registration the USIM gate dropped is
+ * the host's to start again (review I1). The engine models neither T3346
+ * nor T3502: the reject carries the IE, and what is checked is that the
+ * CONNECT puts nothing on the radio (no RRCSetupRequest, no Registration
+ * Request) while the timer would run.
+ */
+static bool rejected_deregistered(const struct loopback *lb)
+{
+    struct ue_engine_snapshot snap;
+
+    (void)lb;
+    return state_bridge_get_snapshot(&snap) == 0 &&
+           snap.mm_state == UE_MM_DEREGISTERED &&
+           snap.mm_last_cause == UE_MM_CAUSE_REGISTRATION_REJECTED;
+}
+
+static bool registration_sent(const struct loopback *lb)
+{
+    return lb->registration_requests > 0;
+}
+
+static void connect_after_reject_sends_nothing(const char *what, int cause,
+                                               int t3346, int t3502,
+                                               int rejects)
+{
+    struct loopback lb = { .seq = 1, .sub = &default_subscriber, .auth_failure_cause = -1,
+                           .reject_cause = cause, .reject_t3346 = t3346,
+                           .reject_t3502 = t3502 };
+    struct ue_engine_snapshot snap;
+    int rc, setups, regs;
+
+    start_ue(&lb, NULL);            /* the radio is on, the USIM state open */
+    assert(!strcmp(state_bridge_usim_state(), "ok"));
+    assert(loopback_pump(&lb, 10000, rejected_deregistered));
+    /* Quiescent: no retry left in flight. */
+    (void)loopback_pump(&lb, 1000, NULL);
+    assert(state_bridge_get_snapshot(&snap) == 0);
+    printf("  %s: rejects=%d registration_requests=%d setup_requests=%d mm %d "
+           "cause %u\n", what, lb.rejects, lb.registration_requests,
+           lb.setup_requests, (int)snap.mm_state,
+           (unsigned)snap.mm_last_reject_cause_code);
+    assert(lb.rejects == rejects);
+    assert(lb.registration_requests == rejects);
+    assert(snap.radio_on && snap.mm_state == UE_MM_DEREGISTERED);
+    assert(snap.mm_last_cause == UE_MM_CAUSE_REGISTRATION_REJECTED);
+    assert(snap.mm_last_reject_cause_code == (uint32_t)cause);
+
+    setups = lb.setup_requests;
+    regs = lb.registration_requests;
+    lb.setup_requests = lb.registration_requests = 0;
+    rc = state_bridge_request_connect("internet");
+    (void)loopback_pump(&lb, 3000, registration_sent);
+    assert(state_bridge_get_snapshot(&snap) == 0);
+    printf("  %s: connect rc=%d, then setup_requests=%d registration_requests=%d "
+           "(before: %d, %d) mm %d sm %d\n", what, rc, lb.setup_requests,
+           lb.registration_requests, setups, regs, (int)snap.mm_state,
+           (int)snap.sm_state);
+    assert(lb.setup_requests == 0);
+    assert(lb.registration_requests == 0);
+    assert(snap.mm_state == UE_MM_DEREGISTERED);
+    assert(!lb.internet);
+    state_bridge_shutdown_default();
+    close(lb.fd);
+}
+
+static void test_connect_after_reject_3_sends_nothing(void)
+{
+    /* #3 illegal UE: permanent, one attempt. */
+    connect_after_reject_sends_nothing("reject #3", 3, -1, -1, 1);
+}
+
+static void test_connect_while_t3346_sends_nothing(void)
+{
+    /* #22 congestion with T3346 = 1 min (GPRS timer 2: unit 001 = 1 min),
+     * every attempt: the engine's own retries (max 2) run out first. */
+    connect_after_reject_sends_nothing("T3346 (#22)", 22, 0x21, -1, 3);
+}
+
+static void test_connect_while_t3502_sends_nothing(void)
+{
+    /* #111 protocol error, an abnormal case (§5.5.1.2.7 d), with T3502 =
+     * 12 min (unit 001 = 1 min, value 12): the attempts run out. */
+    connect_after_reject_sends_nothing("T3502 (#111)", 111, -1, 0x2c, 3);
+}
 
 int main(void)
 {
@@ -4608,5 +4806,9 @@ int main(void)
     test_indication_order_on_core_forgot();
     test_down_up_between_polls_one_pair();
     test_no_duplicate_on_unchanged_gen();
+    test_connect_after_refused_start_registers();
+    test_connect_after_reject_3_sends_nothing();
+    test_connect_while_t3346_sends_nothing();
+    test_connect_while_t3502_sends_nothing();
     return 0;
 }

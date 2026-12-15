@@ -931,6 +931,12 @@ void ims_service_set_notify_callback(struct ims_service *svc,
     pthread_mutex_unlock(&svc->lock);
 }
 
+void ims_service_set_usim(struct ims_service *svc, struct usim_state *st)
+{
+    if (svc)
+        atomic_store(&svc->usim, st);
+}
+
 void ims_service_set_sms_downlink_callback(struct ims_service *svc,
                                            ims_service_sms_downlink_cb cb,
                                            void *user_data)

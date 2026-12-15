@@ -195,7 +195,7 @@ bool ue_mm_registration_active(const struct ue_mm_ctx *mm)
  */
 static void mm_invoke_pending_registration(struct ue_mm_ctx *mm)
 {
-    if (!mm || !mm->register_requested)
+    if (!mm || !mm->register_requested || mm->usim_refused)
         return;
 
     if (mm->state != UE_MM_DEREGISTERED && mm->state != UE_MM_REGISTERED_HOME) {
@@ -1088,6 +1088,9 @@ void ue_mm_init(struct ue_mm_ctx *mm, bool radio_on, bool sim_present)
     mm->last_reject_class = UE_REJECT_TEMPORARY;
     mm->last_reject_cause_code = UE_MM_REG_REJECT_NONE;
     mm->register_requested = false;
+    /* Not gated until the state bridge says so (ue_engine_set_usim). */
+    mm->usim_refused = false;
+    mm->usim_dropped_register = false;
     mm->pending_reg_type = UE_MM_REG_INITIAL;
     mm->pending_reg_trigger = UE_MM_REG_TRIGGER_EXPLICIT_REQUEST;
     mm->last_assigned_guti[0] = '\0';
@@ -1151,6 +1154,7 @@ void ue_mm_on_radio(struct ue_mm_ctx *mm, bool on)
         mm->last_reject_class = UE_REJECT_TEMPORARY;
         mm->last_reject_cause_code = UE_MM_REG_REJECT_NONE;
         mm->register_requested = false;
+        mm->usim_dropped_register = false;
         mm->answer_discarded = false;
         mm->dereg_after_update = false;
         mm->dereg_after_t3540 = false;
@@ -1204,6 +1208,7 @@ void ue_mm_on_sim(struct ue_mm_ctx *mm, bool sim_ready)
         mm->last_reject_class = UE_REJECT_TEMPORARY;
         mm->last_reject_cause_code = UE_MM_REG_REJECT_NONE;
         mm->register_requested = false;
+        mm->usim_dropped_register = false;
         mm->answer_discarded = false;
         mm->dereg_after_update = false;
         mm->dereg_after_t3540 = false;
@@ -1329,10 +1334,30 @@ static bool mm_t3540_holds(const struct ue_mm_ctx *mm)
     return true;
 }
 
+/* Every registration request goes through here (mm_request_registration_ex):
+ * refused while the USIM state is not open (S3-5d). The request is dropped,
+ * not kept for later: the host asks again (state_bridge reopens the state on
+ * that request; a dropped initial registration is marked
+ * usim_dropped_register for its CONNECT). */
+static bool mm_usim_refuses(struct ue_mm_ctx *mm)
+{
+    if (!mm->usim_refused) {
+        mm->usim_dropped_register = false;
+        return false;
+    }
+    mm->register_requested = false;
+    if (mm->state == UE_MM_DEREGISTERED)
+        mm->last_cause = UE_MM_CAUSE_USIM_STATE;
+    LOG_DBG(MM, "registration not started: no USIM state");
+    return true;
+}
+
 /*
  * Every registration request goes through here, its kind given by the
- * pending type it sets. A refused one (forbidden PLMN or tracking area,
- * USIM invalid) changes nothing and returns false; one a running procedure
+ * pending type it sets. Without the USIM state it is dropped (and an
+ * initial one marked, mm_usim_refuses). A refused one (forbidden PLMN or
+ * tracking area, USIM invalid) changes nothing and returns false; one a
+ * running procedure
  * answers changes nothing; under T3346, T3540, T3511 or T3502 it is
  * recorded for their end; else it starts. True when the request is taken:
  * started, recorded or answered by the procedure that runs.
@@ -1341,6 +1366,11 @@ static bool mm_request_registration_ex(struct ue_mm_ctx *mm,
                                        void (*set_pending)(struct ue_mm_ctx *),
                                        const char *what, bool paging)
 {
+    if (mm_usim_refuses(mm)) {
+        if (set_pending == mm_set_pending_initial_registration)
+            mm->usim_dropped_register = true;
+        return false;
+    }
     if (mm_forbidden_plmn_refuses(mm, what) || mm_usim_invalid(mm))
         return false;
     if (mm_procedure_running(mm))

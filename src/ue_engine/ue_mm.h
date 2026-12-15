@@ -180,6 +180,18 @@ struct ue_mm_ctx {
      * §5.5.1.3.7): failed attempts, at most 5; reset on power-on, SIM,
      * accept and T3502 expiry. */
     uint8_t attempt_counter;
+    /* The USIM state is not open (S3-5d): no registration is requested
+     * (no Registration Request is built), and a downlink Authentication
+     * Request is dropped by the AKA gate (ue_engine.c), so no NAS AKA runs;
+     * IMS needs a registration. Set by the state bridge
+     * (ue_engine_set_usim). */
+    bool usim_refused;
+    /* An initial registration was dropped by that gate and nothing has
+     * asked for one since (S3-5d, review I1): the host's CONNECT, once the
+     * USIM state is open, starts it (state_bridge.c). Cleared when a
+     * registration request passes the gate, on radio off and SIM not ready;
+     * never set by a network reject or a timeout. */
+    bool usim_dropped_register;
     uint32_t registration_attempt_id;
     char last_assigned_guti[32];
     char imsi[32];

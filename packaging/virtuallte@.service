@@ -46,6 +46,18 @@ RuntimeDirectoryMode=0755
 # /run/virtuallte/%i, which systemd removes whenever this unit stops (also
 # when it is refused because a hand-run daemon already holds the name).
 ReadWritePaths=/run/virtuallte
+# The USIM state of the instance (design §9.8): /var/lib/virtuallte/%i,
+# given to the daemon as $STATE_DIRECTORY (one entry). 0700: the state
+# module refuses a directory that group or others can reach.
+StateDirectory=virtuallte/%i
+StateDirectoryMode=0700
+# The host-wide USIM registry and USIM locks (virtuallte-usim.tmpfiles,
+# group virtuallte-usim.sysusers): canonical paths outside every instance's
+# StateDirectory= and RuntimeDirectory=, so that no instance (whatever its
+# name) can clean or remove them. "-": when one is missing the daemon still
+# starts and reports the refused USIM state, instead of failing with
+# 226/NAMESPACE.
+ReadWritePaths=-/var/lib/virtuallte-usim-registry -/run/virtuallte-usim
 LogsDirectory=virtuallte
 LogsDirectoryMode=0750
 # Keep /dev/raw-gadget accessible (default DevicePolicy=auto); do not set

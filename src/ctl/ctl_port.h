@@ -2,6 +2,7 @@
 #define CTL_PORT_H
 
 #include <stdbool.h>
+#include <sys/types.h>
 
 /* Per-instance control socket transport (AF_UNIX SOCK_STREAM, one JSON
  * line per message, '\n'-framed).
@@ -84,6 +85,11 @@ int ctl_client_reply(struct ctl_client *c, const char *json_line);
 void ctl_client_defer(struct ctl_client *c);
 /* EP0. Ends a deferred request; c must not be used afterwards. */
 void ctl_client_done(struct ctl_client *c);
+
+/* EP0. The peer's credentials, read at accept (SO_PEERCRED on Linux,
+ * getpeereid elsewhere): 0, or -ENOTCONN when they could not be read (a
+ * peer check then refuses). */
+int ctl_client_peer(const struct ctl_client *c, uid_t *uid, gid_t *gid);
 
 /* EP0. True when the client disconnected or was marked for
  * disconnection: deferred work for it should be cancelled. */

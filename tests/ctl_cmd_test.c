@@ -29,6 +29,9 @@
 
 struct ctl_client {
     int idx;
+    bool peer_unknown;      /* no peer credentials */
+    uid_t uid;              /* the peer, as ctl_port reads it */
+    gid_t gid;
     bool subscribed;
     bool gone;
     bool fail_reply;        /* next replies return -ENOSPC */
@@ -75,6 +78,14 @@ void ctl_client_done(struct ctl_client *c)
     c->ndone++;
 }
 bool ctl_client_gone(const struct ctl_client *c) { return c->gone; }
+int ctl_client_peer(const struct ctl_client *c, uid_t *uid, gid_t *gid)
+{
+    if (c->peer_unknown)
+        return -ENOTCONN;
+    *uid = c->uid;
+    *gid = c->gid;
+    return 0;
+}
 void ctl_client_subscribe(struct ctl_client *c) { c->subscribed = true; }
 
 /* Same contract as ctl_port: subscribed clients that are not gone. */
@@ -150,6 +161,8 @@ static struct {
     size_t ncalls;
     uint32_t calls_gen;
     uint32_t state_gen;
+    const char *usim_state;         /* NULL: the op reports nothing */
+    uint32_t usim_gen;
     bool ims_enabled, ims_registered, voice_enabled, sms_enabled;
     bool host_busy, host_bound, attach_busy, at_busy;
     struct ue_engine_diag diag;
@@ -173,6 +186,12 @@ static struct {
     int dtmf_calls; char dtmf_digit; unsigned dtmf_ms;
     int mute_calls; bool mute_arg;
     int wake_stats_calls;
+    /* the USIM state administration (S3-5e) */
+    bool usim_open;
+    struct at_usim_info usim;
+    int usim_rc;                    /* returned by usim_admin */
+    const char *usim_why;
+    int usim_calls; enum at_usim_op usim_op; char usim_arg[160]; bool usim_arg_null;
 } m;
 
 static void f_view(void *u, struct at_modem_view *v) { (void)u; *v = m.v; }
@@ -222,6 +241,26 @@ static int f_diag(void *u, struct ue_engine_diag *out)
     return 0;
 }
 static uint32_t f_state_gen(void *u) { (void)u; return m.state_gen; }
+static const char *f_usim_state(void *u) { (void)u; return m.usim_state; }
+static uint32_t f_usim_gen(void *u) { (void)u; return m.usim_gen; }
+static int f_usim_info(void *u, struct at_usim_info *out)
+{
+    (void)u;
+    if (!m.usim_open)
+        return -ENOENT;
+    *out = m.usim;
+    return 0;
+}
+static int f_usim_admin(void *u, enum at_usim_op op, const char *arg, char *why, size_t cap)
+{
+    (void)u;
+    m.usim_calls++;
+    m.usim_op = op;
+    m.usim_arg_null = arg == NULL;
+    snprintf(m.usim_arg, sizeof(m.usim_arg), "%s", arg ? arg : "");
+    snprintf(why, cap, "%s", m.usim_why ? m.usim_why : "");
+    return m.usim_rc;
+}
 
 static int f_set_radio(void *u, bool on) { (void)u; m.radio_calls++; m.radio_on_arg = on; return m.rc; }
 static int f_connect(void *u, const char *apn)
@@ -378,6 +417,10 @@ static const struct at_ops ops = {
     .host_at_busy = f_at_busy,
     .diag = f_diag,
     .state_generation = f_state_gen,
+    .usim_state = f_usim_state,
+    .usim_generation = f_usim_gen,
+    .usim_info = f_usim_info,
+    .usim_admin = f_usim_admin,
     .wake_stats = f_wake_stats,
 };
 
@@ -435,8 +478,12 @@ static void reset(void)
 {
     known_modem();
     memset(g_clients, 0, sizeof(g_clients));
-    for (int i = 0; i < NCLIENTS; i++)
+    for (int i = 0; i < NCLIENTS; i++) {
         g_clients[i].idx = i;
+        g_clients[i].uid = geteuid();   /* the daemon's own uid by default */
+        g_clients[i].gid = getegid();
+    }
+    ctl_cmd_set_group_lookup(NULL);
     g_nlog = 0;
     g_nwarn = 0;
     assert(ctl_cmd_init(&ops, NULL, "ue1") == 0);
@@ -957,6 +1004,235 @@ static void test_subscribe_snapshot_then_events(void)
     ctl_cmd_sms_stored(3);
     assert(count_events(0) == 3);
     EXPECT_EQ(nth_event(0, 2), "{\"event\":\"sms\",\"seq\":3,\"data\":{\"index\":3}}");
+}
+
+/* The USIM state (S3-5d): `usim_state` in the sim section of status, and a
+ * "usim" event (the sim section) when the bridge's usim generation moves:
+ * at each opening, a refused one included. */
+static void test_usim_state_in_status_and_event(void)
+{
+    const char *r;
+
+    reset();
+    m.usim_state = "never_provisioned";
+    m.usim_gen = 1;
+    assert(ctl_cmd_init(&ops, NULL, "ue1") == 0);   /* reference: gen 1 */
+    r = exec(0, "1", "status");
+    EXPECT_HAS(r, "\"sim\":{\"ready\":true,\"imsi\":\"001010000000001\","
+                  "\"iccid\":\"8901000000000000001\",\"usim_state\":\"never_provisioned\"}");
+    r = exec(0, "s", "subscribe");
+    EXPECT_HAS(r, "\"usim_state\":\"never_provisioned\"");
+    ctl_cmd_tick();
+    assert(count_events(0) == 0);       /* nothing new since the init */
+
+    /* A refused attempt (the host asked again): one event, same state. */
+    m.usim_gen++;
+    ctl_cmd_tick();
+    ctl_cmd_tick();
+    assert(count_events(0) == 1);
+    EXPECT_EQ(nth_event(0, 0),
+              "{\"event\":\"usim\",\"seq\":1,\"data\":{\"sim\":{\"ready\":true,"
+              "\"imsi\":\"001010000000001\",\"iccid\":\"8901000000000000001\","
+              "\"usim_state\":\"never_provisioned\"}}}");
+    /* Provisioned meanwhile: the next opening is OK. */
+    m.usim_state = "ok";
+    m.usim_gen++;
+    ctl_cmd_tick();
+    assert(count_events(0) == 2);
+    EXPECT_HAS(nth_event(0, 1), "\"event\":\"usim\",\"seq\":2");
+    EXPECT_HAS(nth_event(0, 1), "\"usim_state\":\"ok\"");
+    /* The state event is not affected. */
+    EXPECT_LACKS(nth_event(0, 1), "\"registration\"");
+}
+
+/* ---- vlte usim (S3-5e) ------------------------------------------------- */
+
+static gid_t g_member_gid;
+static bool fake_in_group(uid_t uid, gid_t base, gid_t want)
+{
+    (void)base;
+    return uid == 4242 && want == g_member_gid;
+}
+
+static void usim_known(void)
+{
+    m.usim_open = true;
+    m.usim.generation = 7;
+    m.usim.origin = "new-declared";
+    m.usim.rands = 3;
+    m.usim.learned = 1;
+    m.usim.learn_pending = false;
+    m.usim.reduced_sync = true;
+    m.usim.akav2_unknown = false;
+    m.usim_state = "ok";
+}
+
+static void as_peer(int client, uid_t uid, gid_t gid)
+{
+    g_clients[client].uid = uid;
+    g_clients[client].gid = gid;
+}
+
+static void test_usim_status_has_no_id_sqn_or_rand(void)
+{
+    const char *r;
+
+    reset();
+    usim_known();
+    r = exec(0, "1", "usim status");
+    EXPECT_EQ(r, "{\"id\":\"1\",\"ok\":true,\"result\":{\"usim_state\":\"ok\","
+                 "\"generation\":7,\"origin\":\"new-declared\",\"rands\":3,\"learned\":1,"
+                 "\"learn_pending\":false,\"reduced_sync\":true,\"akav2_unknown\":false}}");
+    EXPECT_LACKS(r, "sqn");
+    EXPECT_LACKS(r, "rand\"");
+    EXPECT_LACKS(r, "lease");
+    EXPECT_LACKS(r, "\"usim_id\"");
+    /* Not open: the state word only. */
+    m.usim_open = false;
+    m.usim_state = "lost";
+    r = exec(0, "2", "usim status");
+    EXPECT_EQ(r, "{\"id\":\"2\",\"ok\":true,\"result\":{\"usim_state\":\"lost\"}}");
+    r = exec(0, "3", "usim status now");
+    EXPECT_HAS(r, "\"code\":\"invalid\"");
+}
+
+static void test_usim_verbs_peer_checks(void)
+{
+    const char *r;
+
+    reset();
+    usim_known();
+    g_member_gid = getegid() + 1000;
+    ctl_cmd_set_group_lookup(fake_in_group);
+    /* status: root, the daemon's uid, its group (primary or supplementary). */
+    as_peer(0, 0, 0);
+    EXPECT_HAS(exec(0, "1", "usim status"), "\"ok\":true");
+    as_peer(0, geteuid(), 12345);
+    EXPECT_HAS(exec(0, "2", "usim status"), "\"ok\":true");
+    as_peer(0, 4243, getegid());
+    EXPECT_HAS(exec(0, "3", "usim status"), "\"ok\":true");
+    /* A supplementary member: getgrouplist of the peer, not its primary gid. */
+    ctl_cmd_set_group_lookup(fake_in_group);
+    g_member_gid = getegid();
+    as_peer(0, 4242, 777);
+    EXPECT_HAS(exec(0, "4", "usim status"), "\"ok\":true");
+    /* Anyone else is refused, even connected. */
+    as_peer(0, 4243, 777);
+    r = exec(0, "5", "usim status");
+    EXPECT_HAS(r, "\"code\":\"permission_denied\"");
+    g_clients[0].peer_unknown = true;
+    EXPECT_HAS(exec(0, "6", "usim status"), "\"code\":\"permission_denied\"");
+    g_clients[0].peer_unknown = false;
+    /* The changing verbs: root or the daemon's uid only, not the group. */
+    as_peer(0, 4242, 777);
+    EXPECT_HAS(exec(0, "7", "usim recover confirm"), "permission_denied");
+    EXPECT_HAS(exec(0, "8", "usim aka-reset"), "permission_denied");
+    EXPECT_HAS(exec(0, "9", "usim provision new-usim 001010000000001 confirm"),
+               "not_supported");
+    assert(m.usim_calls == 0);
+    as_peer(0, 0, 0);
+    EXPECT_HAS(exec(0, "10", "usim recover confirm"), "\"ok\":true");
+    as_peer(0, geteuid(), getegid());
+    EXPECT_HAS(exec(0, "11", "usim aka-reset"), "\"ok\":true");
+    assert(m.usim_calls == 2);
+}
+
+static void test_usim_verbs_refused_for_other_uid(void)
+{
+    reset();
+    usim_known();
+    as_peer(0, geteuid() + 1, getegid() + 1);
+    EXPECT_HAS(exec(0, "1", "usim status"), "permission_denied");
+    EXPECT_HAS(exec(0, "2", "usim recover confirm"), "permission_denied");
+    EXPECT_HAS(exec(0, "3", "usim aka-reset ims.example"), "permission_denied");
+    EXPECT_HAS(exec(0, "4", "usim provision new-usim 001010000000001 confirm"),
+               "not_supported");
+    assert(m.usim_calls == 0);
+}
+
+static void test_usim_recover_requires_confirm(void)
+{
+    const char *r;
+
+    reset();
+    usim_known();
+    r = exec(0, "1", "usim recover");
+    EXPECT_HAS(r, "\"code\":\"invalid\"");
+    EXPECT_HAS(r, "confirm");
+    /* An operator SQN is not a recover source (amendment 2026-12-14). */
+    r = exec(0, "2", "usim recover 0000000012c0 confirm");
+    EXPECT_HAS(r, "\"code\":\"invalid\"");
+    EXPECT_HAS(r, "not a recover source");
+    assert(m.usim_calls == 0);
+    m.usim_rc = 0;
+    r = exec(0, "3", "usim recover confirm");
+    EXPECT_EQ(r, "{\"id\":\"3\",\"ok\":true,\"result\":{\"usim_state\":\"ok\"}}");
+    assert(m.usim_calls == 1 && m.usim_op == AT_USIM_RECOVER);
+    /* Refused by the module: its diagnosis, never itself as the way out. */
+    m.usim_rc = 4;          /* USIM_ST_REGISTRY */
+    m.usim_why = "registry: imsi 001010000000001: the registry entry is lost: its lease "
+                 "is unknown: recover refused; vlte usim reprovision --new-secrets";
+    r = exec(0, "4", "usim recover confirm");
+    EXPECT_HAS(r, "\"code\":\"refused\"");
+    EXPECT_HAS(r, "reprovision --new-secrets");
+}
+
+/* Review I-2: provisioning is root's, by virtuallte-usim on the host; the
+ * daemon refuses every form of it, root's peer included, and never reaches
+ * the module. */
+static void test_usim_provision_never_through_the_daemon(void)
+{
+    const char *r;
+
+    reset();
+    m.usim_state = "never_provisioned";
+    as_peer(0, 0, 0);
+    for (const char *line = "usim provision new-usim 001010000000001 confirm\0"
+                            "usim provision new-usim 001010000000001\0"
+                            "usim provision lab-zero 001010000000001 confirm\0";
+         *line; line += strlen(line) + 1) {
+        r = exec(0, "1", line);
+        EXPECT_HAS(r, "\"code\":\"not_supported\"");
+        EXPECT_HAS(r, "root command");
+    }
+    as_peer(0, geteuid(), getegid());
+    EXPECT_HAS(exec(0, "2", "usim provision new-usim 001010000000001 confirm"),
+               "not_supported");
+    assert(m.usim_calls == 0);
+}
+
+static void test_usim_aka_reset_realm(void)
+{
+    const char *r;
+
+    reset();
+    usim_known();
+    m.usim_rc = 0;
+    r = exec(0, "1", "usim aka-reset ims.example");
+    EXPECT_HAS(r, "\"ok\":true");
+    assert(m.usim_op == AT_USIM_AKA_RESET && !m.usim_arg_null &&
+           !strcmp(m.usim_arg, "ims.example"));
+    r = exec(0, "2", "usim aka-reset");
+    EXPECT_HAS(r, "\"ok\":true");
+    assert(m.usim_arg_null);
+    r = exec(0, "3", "usim aka-reset a b");
+    EXPECT_HAS(r, "\"code\":\"invalid\"");
+}
+
+static void test_usim_root_verbs_not_through_the_daemon(void)
+{
+    const char *verbs[] = { "usim setup-host", "usim migrate --sqn-file f confirm",
+                            "usim reprovision confirm", "usim transfer ue1 confirm",
+                            "usim evict 001010000000001 confirm",
+                            "usim recover --rebuild-registry confirm" };
+
+    reset();
+    as_peer(0, 0, 0);
+    for (size_t i = 0; i < sizeof(verbs) / sizeof(verbs[0]); i++) {
+        const char *r = exec(0, "1", verbs[i]);
+        EXPECT_HAS(r, "\"ok\":false");
+    }
+    assert(m.usim_calls == 0);
 }
 
 /* Only the host's data binding changes (MBIM CONNECT): the bridge bumps
@@ -1849,6 +2125,14 @@ int main(void)
     test_subscribe_snapshot_then_events();
     test_no_event_without_change();
     test_host_bound_change_one_event();
+    test_usim_state_in_status_and_event();
+    test_usim_status_has_no_id_sqn_or_rand();
+    test_usim_verbs_peer_checks();
+    test_usim_verbs_refused_for_other_uid();
+    test_usim_recover_requires_confirm();
+    test_usim_provision_never_through_the_daemon();
+    test_usim_aka_reset_realm();
+    test_usim_root_verbs_not_through_the_daemon();
     test_tick_idle_before_subscribe();
     test_change_between_requests_not_lost();
     test_subscribe_flushes_pending_events_first();

@@ -1,6 +1,7 @@
 """fake_core's command FIFO (--cmd-fifo): one command per line, one reply
 line (`ok <cmd> ...` or `err <reason>`) on stdout."""
 
+import json
 import os
 import select
 import signal
@@ -20,7 +21,7 @@ FAKE_CORE = os.path.join(HERE, "..", "..", "tools", "bench", "fake_core")
 class Core:
     """A fake_core with a command FIFO in a private temp dir."""
 
-    def __init__(self):
+    def __init__(self, args=()):
         self.tmp = short_tmpdir()
         self.fifo = os.path.join(self.tmp, "cmd")
         self.log_path = os.path.join(self.tmp, "log")
@@ -33,12 +34,12 @@ class Core:
         with open(self.log_path, "wb") as log:
             self.proc = subprocess.Popen(
                 [FAKE_CORE, "-q", "-p", str(self.port),
-                 "--cmd-fifo", self.fifo],
+                 "--cmd-fifo", self.fifo] + list(args),
                 stdout=subprocess.PIPE, stderr=log)
         self.wait_fifo()
 
-    def ue(self):
-        ue = fake_ue.Ue(self.port)
+    def ue(self, imsi="208010123456789"):
+        ue = fake_ue.Ue(self.port, imsi)
         self.ues.append(ue)
         return ue
 
@@ -124,6 +125,163 @@ class CryptoTest(unittest.TestCase):
         self.assertEqual(ck.hex(), "b40ba9a3c58b2a05bbf0d987b21bf8cb")
         self.assertEqual(ik.hex(), "f769bcd751044604127672711c6d3441")
         self.assertEqual(ak.hex(), "aa689c648370")
+        # f1* and f5* (MAC-S, AK*), as the C Milenage gives them.
+        self.assertEqual(
+            fake_ue.milenage_f1star(k, opc, rand, sqn, amf).hex(),
+            "01cfaf9ec4e871e9")
+        self.assertEqual(fake_ue.milenage_f5star(k, opc, rand).hex(),
+                         "451e8beca43b")
+
+
+class AuthTest(unittest.TestCase):
+    """5G-AKA: one SEQ counter per subscriber (SQN = SEQ || IND, IND 0), a
+    fresh RAND per challenge, resynchronisation on an AUTS."""
+
+    def core(self, *args):
+        core = Core(args)
+        self.addCleanup(core.close)
+        return core
+
+    def test_seq_per_subscriber_across_ue_records(self):
+        core = self.core()
+        self.assertEqual(fake_ue.seq_ind(core.ue().register()), (1, 0))
+        # The same subscriber from another address: another UE record,
+        # the same counter.
+        self.assertEqual(fake_ue.seq_ind(core.ue().register()), (2, 0))
+        # Another subscriber has its own.
+        self.assertEqual(
+            fake_ue.seq_ind(core.ue("208010123456790").register()), (1, 0))
+        # `forget` drops the keys, not the counter.
+        ue = core.ue()
+        ue.register()                                   # SEQ 3
+        self.assertEqual(core.cmd("forget"), "ok forget 4 ue")
+        ue.rrc_setup(fake_ue.Ue.REG_REQUEST_GUTI)
+        ue.recv_nas()                                   # Identity Request
+        ue.send_nas(fake_ue.Ue.identity_response())
+        rand, sqn = ue.challenge()
+        self.assertEqual(fake_ue.seq_ind(sqn), (4, 0))
+
+    def test_rand_differs_per_challenge(self):
+        ue = self.core().ue()
+        ue.rrc_setup(fake_ue.Ue.reg_request())
+        first, _ = ue.challenge()
+        ue.rrc_setup(fake_ue.Ue.reg_request())
+        second, _ = ue.challenge()
+        self.assertNotEqual(first, second)
+
+    def test_initial_seq_option(self):
+        core = self.core("--initial-seq", "1000")
+        self.assertEqual(fake_ue.seq_ind(core.ue().register()), (1000, 0))
+        for bad in ("0", "8796093022208", "x"):
+            r = subprocess.run([FAKE_CORE, "-q", "-p", "0", "--initial-seq",
+                                bad], capture_output=True, timeout=10)
+            self.assertEqual(r.returncode, 2, bad)
+            self.assertIn(b"--initial-seq", r.stderr)
+
+    def test_auts_resyncs_and_registers(self):
+        core = self.core()
+        ue = core.ue()
+        ue.rrc_setup(fake_ue.Ue.reg_request())
+        rand, sqn = ue.challenge()
+        self.assertEqual(fake_ue.seq_ind(sqn), (1, 0))
+        # The USIM is at SEQ 100 (IND 3).
+        ue.synch_failure(rand, (100 << 5 | 3).to_bytes(6, "big"))
+        rand2, sqn2 = ue.challenge()
+        self.assertEqual(fake_ue.seq_ind(sqn2), (101, 0))
+        self.assertNotEqual(rand2, rand)
+        ue.answer(rand2)
+        self.assertEqual(fake_ue.plain_nas(ue.recv_nas())[2], 0x42)
+        log = core.log()
+        for secret in (fake_ue.K, fake_ue.OPC, rand, rand2):
+            self.assertNotIn(secret.hex(), log)
+
+    def test_stats_count_nas_resync(self):
+        """--stats-file: nas_resync counts the AUTS that verified (the
+        bench's second-run report, plan S3-5e)."""
+        path = os.path.join(short_tmpdir(), "stats.json")
+        self.addCleanup(rmtree, os.path.dirname(path))
+        core = self.core("--stats-file", path)
+        ue = core.ue()
+        ue.rrc_setup(fake_ue.Ue.reg_request())
+        rand, _ = ue.challenge()
+        ue.synch_failure(rand, (100 << 5 | 3).to_bytes(6, "big"))
+        rand2, _ = ue.challenge()
+        ue.answer(rand2)
+        self.assertEqual(fake_ue.plain_nas(ue.recv_nas())[2], 0x42)
+        core.proc.send_signal(signal.SIGTERM)
+        self.assertEqual(core.proc.wait(timeout=10), 0)
+        with open(path) as fh:
+            self.assertEqual(json.load(fh)["nas_resync"], 1)
+
+    def reauth_done(self, ue, rand, ngksi):
+        """Answer the re-authentication: Security Mode Command (integrity
+        protected with the new context, SHT 3) with the request's ngKSI."""
+        smc = ue.answer(rand)
+        self.assertEqual(smc[1], 3)
+        self.assertEqual(fake_ue.plain_nas(smc)[4] & 7, ngksi)
+        # No Registration Accept follows: the UE stays registered.
+        self.assertIsNone(ue.recv_nas(0.3))
+
+    def test_reauth_registered_ue(self):
+        core = self.core()
+        ue = core.ue()
+        self.assertEqual(fake_ue.seq_ind(ue.register()), (1, 0))
+        self.assertEqual(core.cmd("reauth 0"), "ok reauth 1 ue")
+        rand, sqn, ngksi = ue.challenge_ksi()
+        # A new challenge on the NAS connection: the next SEQ, a new ngKSI.
+        self.assertEqual(fake_ue.seq_ind(sqn), (2, 0))
+        self.assertEqual(ngksi, 1)
+        self.reauth_done(ue, rand, 1)
+        # Again, on every registered UE: ngKSI 2.
+        self.assertEqual(core.cmd("reauth *"), "ok reauth 1 ue")
+        rand, sqn, ngksi = ue.challenge_ksi()
+        self.assertEqual((fake_ue.seq_ind(sqn), ngksi), ((3, 0), 2))
+        self.reauth_done(ue, rand, 2)
+        # The session goes on: a PDU session is still served.
+        ue.establish(1, 5)
+        sm, _ = ue.sm_message()
+        self.assertEqual(sm[3], 0xc2)
+        self.assertIn("command: reauth 0", core.log())
+
+    def test_reauth_behind_resyncs(self):
+        core = self.core("--initial-seq", "50")
+        ue = core.ue()
+        self.assertEqual(fake_ue.seq_ind(ue.register()), (50, 0))
+        self.assertEqual(core.cmd("reauth 0 seq=1"), "ok reauth 1 ue")
+        rand, sqn, ngksi = ue.challenge_ksi()
+        self.assertEqual(fake_ue.seq_ind(sqn), (1, 0))
+        # The USIM has accepted SEQ 50: SEQ 1 is not fresh, synch failure.
+        ue.synch_failure(rand, (50 << 5).to_bytes(6, "big"))
+        rand2, sqn2, ngksi2 = ue.challenge_ksi()
+        self.assertEqual(fake_ue.seq_ind(sqn2), (51, 0))
+        self.assertEqual(ngksi2, ngksi)
+        self.reauth_done(ue, rand2, ngksi)
+        log = core.log()
+        for secret in (fake_ue.K, fake_ue.OPC, rand, rand2):
+            self.assertNotIn(secret.hex(), log)
+
+    def test_reauth_arguments(self):
+        core = self.core()
+        self.assertEqual(core.cmd("reauth"),
+                         "err usage: reauth <ue|*> [seq=N]")
+        self.assertEqual(core.cmd("reauth 7"), "err no such ue")
+        for bad in ("seq=0", "seq=x", "seq=", "seq=8796093022208", "1"):
+            self.assertEqual(core.cmd("reauth * " + bad), "err bad seq")
+        # No registered UE: nothing to send.
+        self.assertEqual(core.cmd("reauth *"), "ok reauth 0 ue")
+
+    def test_bad_mac_s_rejected(self):
+        core = self.core()
+        ue = core.ue()
+        ue.rrc_setup(fake_ue.Ue.reg_request())
+        rand, _ = ue.challenge()
+        ue.synch_failure(rand, (100 << 5).to_bytes(6, "big"), bad_mac=True)
+        # Authentication Reject (TS 24.501 §8.2.5), and no new challenge.
+        self.assertEqual(ue.recv_nas().hex(), "7e0058")
+        self.assertIsNone(ue.recv_nas(0.3))
+        self.assertIn("wrong MAC-S", core.log())
+        # The counter did not move: the next challenge is SEQ 2.
+        self.assertEqual(fake_ue.seq_ind(ue.register()), (2, 0))
 
 
 class CommandTest(unittest.TestCase):
@@ -269,6 +427,58 @@ class NetworkTest(unittest.TestCase):
     def test_ue_registers(self):
         self.registered()
 
+    def test_registration_in_rrc_setup_complete(self):
+        other = self.core.ue("208010123456790")
+        other.rrc_setup_complete(fake_ue.Ue.reg_request("208010123456790"))
+        other.authenticate()
+        self.assertEqual(fake_ue.plain_nas(other.recv_nas())[2], 0x42)
+
+    def test_two_imsis_both_register(self):
+        other = self.core.ue("208010123456790")
+        self.registered()
+        other.register()
+
+    def test_non_null_scheme_refused(self):
+        other = self.core.ue("208010123456790")
+        other.rrc_setup(fake_ue.Ue.reg_request("208010123456790", scheme=1))
+        self.assertIsNone(other.recv_nas(0.5))
+        self.assertIn("no null-scheme SUCI", self.core.log())
+        # Not a fallback to the default subscriber: nothing was sent, and
+        # a SUCI of the null scheme is served on a new attempt.
+        other.rrc_setup(fake_ue.Ue.reg_request("208010123456790"))
+        other.authenticate()
+
+    def test_guti_registration_ignored(self):
+        self.ue.rrc_setup(fake_ue.Ue.REG_REQUEST_GUTI)
+        self.assertIsNone(self.ue.recv_nas(0.5))
+
+    def test_first_ul_dcch_unparsable_logged_and_consumed(self):
+        # The first UL-DCCH PDU after the RRC setup is the setup complete,
+        # whatever it holds: one without a NAS PDU is logged, and a later
+        # Registration Request on the same RRC connection is not taken as
+        # the setup complete.
+        self.ue.rrc_setup_raw(b"\xff")
+        self.assertIsNone(self.ue.recv_nas(0.5))
+        self.assertIn("first UL-DCCH PDU without NAS", self.core.log())
+        self.ue.send_nas(fake_ue.Ue.reg_request())
+        self.assertIsNone(self.ue.recv_nas(0.5))
+        # A new RRC setup starts over.
+        self.ue.register()
+
+    def test_fragmented_nas_length_refused(self):
+        # X.691 11.9.3.8: a length determinant whose first octet starts
+        # with 11 announces a fragment, not a 14-bit length (0xc0 0x20 is
+        # no length of 32).
+        nas = fake_ue.Ue.reg_request()
+        nas += bytes(32 - len(nas))
+        self.ue.rrc_setup_raw(fake_ue._setup_complete_raw([0xc0, 0x20], nas))
+        self.assertIsNone(self.ue.recv_nas(0.5))
+        self.assertIn("first UL-DCCH PDU without NAS", self.core.log())
+        # The two-octet form (10xxxxxx) is still read.
+        self.ue.rrc_setup_raw(fake_ue._setup_complete_raw([0x80, 0x20], nas))
+        self.ue.authenticate()
+        self.assertEqual(fake_ue.plain_nas(self.ue.recv_nas())[2], 0x42)
+
     def sm_of(self, expect_type, timeout=2.0):
         sm, psi = self.ue.sm_message(timeout)
         self.assertEqual(sm[0], 0x2e)
@@ -299,7 +509,7 @@ class NetworkTest(unittest.TestCase):
     def test_release_selects_the_ue(self):
         self.registered()
         other = self.core.ue()
-        other.rrc_setup(fake_ue.Ue.REG_REQUEST_SUCI)
+        other.rrc_setup(fake_ue.Ue.reg_request())
         other.authenticate()
         other.recv_nas()                        # Registration Accept
         self.assertEqual(self.core.cmd("release * 1 36"), "ok release 2 ue")
@@ -317,7 +527,7 @@ class NetworkTest(unittest.TestCase):
         nas = fake_ue.plain_nas(self.ue.recv_nas())
         self.assertEqual(nas.hex(), "7e005b01")     # Identity Request: SUCI
         # The Identity Response restarts authentication.
-        self.ue.send_nas(bytes([0x7e, 0, 0x5c, 0, 2, 0x01, 0]))
+        self.ue.send_nas(fake_ue.Ue.identity_response())
         self.ue.authenticate()
         self.assertEqual(fake_ue.plain_nas(self.ue.recv_nas())[2], 0x42)
 
@@ -328,7 +538,7 @@ class NetworkTest(unittest.TestCase):
         nas = fake_ue.plain_nas(self.ue.recv_nas())
         self.assertEqual(nas.hex(), "7e004409")     # Registration Reject #9
         # The UE then registers with its SUCI and is served again.
-        self.ue.rrc_setup(fake_ue.Ue.REG_REQUEST_SUCI)
+        self.ue.rrc_setup(fake_ue.Ue.reg_request())
         self.ue.authenticate()
         self.assertEqual(fake_ue.plain_nas(self.ue.recv_nas())[2], 0x42)
 
@@ -382,12 +592,12 @@ class NetworkTest(unittest.TestCase):
     def test_silence_stops_nas_answers(self):
         self.registered()
         self.assertEqual(self.core.cmd("silence on"), "ok silence on")
-        self.ue.rrc_setup(fake_ue.Ue.REG_REQUEST_SUCI)   # radio still answers
+        self.ue.rrc_setup(fake_ue.Ue.reg_request())   # radio still answers
         self.assertIsNone(self.ue.recv_nas(0.5))
         self.ue.establish(1, 1)
         self.assertIsNone(self.ue.recv_nas(0.3))
         self.assertEqual(self.core.cmd("silence off"), "ok silence off")
-        self.ue.rrc_setup(fake_ue.Ue.REG_REQUEST_SUCI)
+        self.ue.rrc_setup(fake_ue.Ue.reg_request())
         self.ue.authenticate()
         self.assertEqual(fake_ue.plain_nas(self.ue.recv_nas())[2], 0x42)
 

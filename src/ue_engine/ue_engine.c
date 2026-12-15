@@ -4392,6 +4392,15 @@ static void engine_process_nas_event(struct ue_context *ctx,
         int nas_len;
         int i;
 
+        /* No AKA without the durable USIM state (S3-5d): a challenge that
+         * arrives while it is refused is dropped before anything is
+         * computed or stored; no response, no key, no RES*. Keyed on the
+         * MM gate, not on ctx->usim: engines without a state bridge (unit
+         * tests) are not gated. */
+        if (ctx->mm.usim_refused) {
+            LOG_WRN(NAS, "Authentication Request dropped: no USIM state (AKA refused)");
+            break;
+        }
         LOG_INF(NAS, "Authentication Request received");
         /* T3520 stops on receipt, whatever the challenge turns out to be
          * (24501.txt:5167, 5172, 5177). A request that ends with no answer
@@ -7319,11 +7328,14 @@ int ue_engine_set_radio(struct ue_engine *engine, bool on)
 
     /* Radio ON starts a fresh initial registration after the forced cleanup. */
     if (on && engine->ctx.mm.state == UE_MM_DEREGISTERED) {
-        /* On a forbidden PLMN MM refuses it, and says so. */
+        /* On a forbidden PLMN MM refuses it, and says so. Refused without
+         * the USIM state: the gate drops the request (its DEBUG line), so no
+         * INFO claims a registration. */
         if (!engine->ctx.mm.host_attach_wanted)
             LOG_INF(MM, "radio ON: no registration, the host de-registered "
                     "the UE");
-        else if (!ue_mm_registration_barred(&engine->ctx.mm))
+        else if (!engine->ctx.mm.usim_refused &&
+                 !ue_mm_registration_barred(&engine->ctx.mm))
             LOG_INF(MM, "%s registration after radio ON",
                     had_register_request ? "re-invoking pending" :
                     "starting fresh");
@@ -7341,6 +7353,15 @@ int ue_engine_set_radio(struct ue_engine *engine, bool on)
         engine->ctx.changed_flags |= UE_ENGINE_CHANGED_SM;
     engine_refresh_snapshot(&engine->ctx);
     return 0;
+}
+
+void ue_engine_set_usim(struct ue_engine *engine, struct usim_state *st)
+{
+    if (!engine)
+        return;
+    engine->ctx.usim = st;
+    engine->ctx.mm.usim_refused = st == NULL;
+    ue_context_refresh_snapshot(&engine->ctx);
 }
 
 int ue_engine_request_register(struct ue_engine *engine)

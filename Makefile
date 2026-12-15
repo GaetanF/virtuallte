@@ -60,6 +60,7 @@ modprobedir    ?= $(sysconfdir)/modprobe.d
 libexecdir     ?= $(prefix)/libexec
 confdir        := $(sysconfdir)/virtuallte
 sysusersdir    ?= $(prefix)/lib/sysusers.d
+tmpfilesdir    ?= $(prefix)/lib/tmpfiles.d
 # The vlte package: tools/vlte* add this directory to sys.path.
 pythondir      ?= $(prefix)/lib/virtuallte/python
 
@@ -72,6 +73,8 @@ TESTS := ims_ip_test ue_plmn_test ims_digest_test apn_context_test ue_rls_test m
 TESTS += mbim_core_queues_test instance_test ctl_port_test ctl_cmd_test mono_wait_test
 TESTS += ue_ran_transport_test ue_engine_ran_test ue_mm_test ue_sm_test nas_dl_builder_test ue_forbidden_test ue_rrc_test
 TESTS += ims_secagree_test ue_sm_backoff_test ue_qos_test
+TESTS += fake_core_sip_test fake_core_suci_test fake_core_nas_auth_test
+TESTS += ue_usim_sqn_test usim_state_bridge_test
 
 # --- PJSIP detection -------------------------------------------------------
 # The IMS SIP engine (src/ims_service/ims_sip_engine.c) is built on PJSIP, so
@@ -91,7 +94,7 @@ HAVE_PJSIP := $(shell pkg-config --exists libpjproject 2>/dev/null && echo 1 || 
 # Tests whose sources pull in $(wildcard src/ims_service/*.c), and therefore
 # PJSIP at both compile and link time.
 PJSIP_TESTS := ims_shutdown_test ims_clock_step_test ims_register_identity_test ims_sip_flow_test ims_call_flow_test ims_media_test ims_aka_conformance_test \
-	       ue_worker_test ue_autonomous_integration_test mbim_core_queues_test
+	       ue_worker_test ue_autonomous_integration_test mbim_core_queues_test usim_state_bridge_test
 
 UNAME_S := $(shell uname -s)
 
@@ -119,7 +122,7 @@ endif
 # OpenSSL's EVP for IMS IPsec (HMAC, AES-GCM/CBC). macOS: Homebrew's openssl
 # keg, the one pjproject already links; Linux: libssl-dev.
 HAVE_LIBCRYPTO := $(shell pkg-config --exists 'libcrypto >= 3.0' 2>/dev/null && echo 1 || echo 0)
-CRYPTO_TESTS := vlte_crypto_test ims_ipsec_kdf_test ims_esp_test
+CRYPTO_TESTS := vlte_crypto_test ims_ipsec_kdf_test ims_esp_test ue_usim_state_test usim_state_bridge_prod_test
 TESTS += $(CRYPTO_TESTS)
 ifeq ($(HAVE_LIBCRYPTO),1)
 override CPPFLAGS += $(shell pkg-config --cflags libcrypto)
@@ -176,7 +179,7 @@ require-libcrypto:
 	@echo "      macOS: brew install openssl (the same keg pjproject uses)." >&2
 	@exit 1
 endif
-all: $(if $(filter 0,$(HAVE_PJSIP)),require-pjsip) $(if $(filter 0,$(HAVE_LIBCRYPTO)),require-libcrypto) $(TARGET)
+all: $(if $(filter 0,$(HAVE_PJSIP)),require-pjsip) $(if $(filter 0,$(HAVE_LIBCRYPTO)),require-libcrypto) $(TARGET) virtuallte-usim
 
 $(TARGET): $(OBJ)
 	$(CC) $(LDFLAGS) -o $@ $^ $(LDLIBS)
@@ -191,8 +194,9 @@ $(TARGET): $(OBJ)
 
 HDRS := $(wildcard src/*.h src/*/*.h tests/*.h)
 
-install: $(TARGET)
+install: $(TARGET) virtuallte-usim
 	install -D -m 0755 $(TARGET) $(DESTDIR)$(sbindir)/virtuallte
+	install -D -m 0755 virtuallte-usim $(DESTDIR)$(sbindir)/virtuallte-usim
 	install -D -m 0644 packaging/virtuallte@.service \
 		$(DESTDIR)$(unitdir)/virtuallte@.service
 	install -D -m 0644 packaging/virtuallte-attach@.service \
@@ -215,6 +219,18 @@ install: $(TARGET)
 	# leaves that to the package or to `systemd-sysusers` on the target.
 	$(if $(DESTDIR),,command -v systemd-sysusers >/dev/null && \
 		systemd-sysusers $(sysusersdir)/virtuallte.conf || true)
+	# The USIM registry and locks (design §9.8): their group, then their
+	# directories (3770 root:virtuallte-usim). Live install: created now;
+	# a staged one leaves them to the package or to systemd-sysusers and
+	# systemd-tmpfiles --create on the target.
+	install -D -m 0644 packaging/virtuallte-usim.sysusers \
+		$(DESTDIR)$(sysusersdir)/virtuallte-usim.conf
+	install -D -m 0644 packaging/virtuallte-usim.tmpfiles \
+		$(DESTDIR)$(tmpfilesdir)/virtuallte-usim.conf
+	$(if $(DESTDIR),,command -v systemd-sysusers >/dev/null && \
+		systemd-sysusers $(sysusersdir)/virtuallte-usim.conf || true)
+	$(if $(DESTDIR),,command -v systemd-tmpfiles >/dev/null && \
+		systemd-tmpfiles --create $(tmpfilesdir)/virtuallte-usim.conf || true)
 	# vlte and the legacy vlte-voice/vlte-audio (Debian: virtuallte-tools).
 	install -d -m 0755 $(DESTDIR)$(bindir) $(DESTDIR)$(pythondir)/vlte
 	install -m 0755 tools/vlte tools/vlte-voice tools/vlte-audio \
@@ -307,6 +323,9 @@ endif
 PYTHON3 ?= python3
 # tests/tools/test_fake_core_cmds.py drives the bench's fake core.
 check-tools: tools/bench/fake_core
+ifeq ($(HAVE_LIBCRYPTO),1)
+check-tools: tests/virtuallte-usim-test virtuallte-usim
+endif
 check-tools:
 	@rd=$${VLTE_TEST_RUNDIR:-$$($(RUN_TESTS) --init $(TEST_LOG_ROOT))} || exit 1; \
 	export VLTE_TEST_RUNDIR=$$rd; rc=0; \
@@ -350,6 +369,15 @@ tests/ims_esp_test: tests/ims_esp_test.c src/ims_service/ims_esp.c src/ims_servi
 tests/ims_secagree_test: tests/ims_secagree_test.c src/ims_service/ims_secagree.c src/ims_service/ims_secagree.h
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
 
+tests/fake_core_sip_test: tests/fake_core_sip_test.c tools/bench/fake_core_sip.c tools/bench/fake_core_sip.h
+	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
+
+tests/fake_core_suci_test: tests/fake_core_suci_test.c tools/bench/fake_core_suci.c tools/bench/fake_core_suci.h src/ue_engine/ue_nas_security.c src/common/log.c
+	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
+
+tests/fake_core_nas_auth_test: tests/fake_core_nas_auth_test.c tools/bench/fake_core_hss.c tools/bench/fake_core_hss.h tools/bench/fake_core_suci.c tools/bench/fake_core_suci.h src/ue_engine/ue_nas_security.c src/common/log.c
+	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
+
 tests/log_test: tests/log_test.c src/common/log.c
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
 
@@ -366,6 +394,37 @@ tests/mbim_ntb_test: tests/mbim_ntb_test.c src/mbim_frontend/mbim_ntb.c
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
 
 tests/ue_nas_security_test: tests/ue_nas_security_test.c tests/nas_rig_security.h src/ue_engine/ue_nas_security.c src/common/log.c
+	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
+
+tests/ue_usim_sqn_test: tests/ue_usim_sqn_test.c src/ue_engine/ue_usim_sqn.c src/ue_engine/ue_usim_sqn.h src/ue_engine/ue_nas_security.c src/common/log.c
+	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
+
+# The USIM state sources need the crypto facade (libcrypto); the engine tests
+# that take every ue_engine source leave them out.
+USIM_STATE_SRC := src/ue_engine/ue_usim_state.c src/ue_engine/ue_usim_registry.c
+
+# The USIM state test injects its registry, lock and state paths (and the
+# group and uids the checks expect): -DUSIM_STATE_TESTING, this rule only.
+tests/ue_usim_state_test: tests/ue_usim_state_test.c src/ue_engine/ue_usim_state.c src/ue_engine/ue_usim_registry.c src/ue_engine/ue_usim_state.h src/ue_engine/ue_usim_registry.h src/ue_engine/ue_usim_sqn.c src/ue_engine/ue_nas_security.c src/common/vlte_crypto.c src/common/log.c
+	$(CC) $(CPPFLAGS) -DUSIM_STATE_TESTING $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
+
+# S3-5d. usim_state_bridge_test: a real state bridge on injected USIM paths
+# (-DUSIM_STATE_TESTING on every source: struct usim_paths changes with it);
+# usim_state_bridge_prod_test: the same file without it, the production
+# module on its canonical paths, and the packaging.
+tests/usim_state_bridge_test: tests/usim_state_bridge_test.c tests/usim_test_tree.h tests/loopback_gnb.h src/state_bridge/state_bridge.c $(wildcard src/ue_engine/*.c) $(IMS_SRC) src/apn_context/apn_context.c src/runtime/instance.c src/runtime/ue_instance_config.c src/runtime/ue_plmn.c src/runtime/ue_timers.c src/modem_state/modem_state.c src/common/log.c src/common/pcap_writer.c
+	$(CC) $(CPPFLAGS) -DUSIM_STATE_TESTING $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
+
+# S3-5e. virtuallte-usim: the host-side USIM verbs (vlte usim runs it; no
+# setuid). tests/virtuallte-usim-test: the same with the test seam
+# (VLTE_USIM_TEST_ROOT, VLTE_USIM_TEST_META_UID), for tests/tools only.
+USIM_ADMIN_SRC := src/ctl/usim_admin.c $(USIM_STATE_SRC) src/ue_engine/ue_usim_sqn.c src/ue_engine/ue_nas_security.c src/common/vlte_crypto.c src/runtime/instance.c src/runtime/ue_instance_config.c src/runtime/ue_plmn.c src/common/log.c
+virtuallte-usim: $(USIM_ADMIN_SRC) $(HDRS) $(if $(filter 0,$(HAVE_LIBCRYPTO)),require-libcrypto)
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
+tests/virtuallte-usim-test: $(USIM_ADMIN_SRC) $(HDRS)
+	$(CC) $(CPPFLAGS) -DUSIM_STATE_TESTING $(CFLAGS) $(LDFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
+
+tests/usim_state_bridge_prod_test: tests/usim_state_bridge_test.c $(USIM_STATE_SRC) src/ue_engine/ue_usim_sqn.c src/ue_engine/ue_nas_security.c src/common/vlte_crypto.c src/runtime/instance.c src/runtime/ue_instance_config.c src/runtime/ue_plmn.c src/common/log.c
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
 
 tests/ue_plmn_test: tests/ue_plmn_test.c src/runtime/ue_plmn.c
@@ -416,16 +475,16 @@ tests/ims_sms_tracker_test: tests/ims_sms_tracker_test.c src/ims_service/ims_sms
 tests/ims_rpdata_test: tests/ims_rpdata_test.c src/ims_service/ims_rpdata.c
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
 
-tests/ue_radio_initial_test: tests/ue_radio_initial_test.c $(wildcard src/ue_engine/*.c) src/runtime/ue_instance_config.c src/runtime/ue_plmn.c src/runtime/ue_timers.c src/modem_state/modem_state.c src/common/log.c
+tests/ue_radio_initial_test: tests/ue_radio_initial_test.c $(filter-out $(USIM_STATE_SRC),$(wildcard src/ue_engine/*.c)) src/runtime/ue_instance_config.c src/runtime/ue_plmn.c src/runtime/ue_timers.c src/modem_state/modem_state.c src/common/log.c
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
 
-tests/ue_engine_ran_test: tests/ue_engine_ran_test.c tests/loopback_gnb.h tests/rrc_ul_reader.h tests/rrc_pcch_builder.h tests/nas_rig_security.h tests/nas_dl_builder.h $(wildcard src/ue_engine/*.c) src/runtime/ue_instance_config.c src/runtime/ue_plmn.c src/runtime/ue_timers.c src/modem_state/modem_state.c src/common/log.c
+tests/ue_engine_ran_test: tests/ue_engine_ran_test.c tests/loopback_gnb.h tests/rrc_ul_reader.h tests/rrc_pcch_builder.h tests/nas_rig_security.h tests/nas_dl_builder.h $(filter-out $(USIM_STATE_SRC),$(wildcard src/ue_engine/*.c)) src/runtime/ue_instance_config.c src/runtime/ue_plmn.c src/runtime/ue_timers.c src/modem_state/modem_state.c src/common/log.c
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
 
 # ue_mm_test pulls src/ue_engine/*.c: ue_mm.c calls
 # ue_network_mm_submit_registration (ue_network_adapter.c), which pulls in the
 # NAS codec and security, RRC and the RAN transport.
-tests/ue_mm_test: tests/ue_mm_test.c $(wildcard src/ue_engine/*.c) src/runtime/ue_instance_config.c src/runtime/ue_plmn.c src/runtime/ue_timers.c src/modem_state/modem_state.c src/common/log.c
+tests/ue_mm_test: tests/ue_mm_test.c $(filter-out $(USIM_STATE_SRC),$(wildcard src/ue_engine/*.c)) src/runtime/ue_instance_config.c src/runtime/ue_plmn.c src/runtime/ue_timers.c src/modem_state/modem_state.c src/common/log.c
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
 
 # ue_sm_test runs the 5GSM state machine alone: it provides the two network
@@ -473,11 +532,14 @@ tests/ims_aka_conformance_test: tests/ims_aka_conformance_test.c tests/sip_test_
 tests/ims_call_flow_test: tests/ims_call_flow_test.c tests/sip_test_peer.h $(IMS_SRC) src/runtime/ue_instance_config.c src/runtime/ue_plmn.c src/common/log.c src/ue_engine/ue_nas_security.c
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS) -lm
 
-tests/ue_worker_test: tests/ue_worker_test.c src/state_bridge/state_bridge.c $(wildcard src/ue_engine/*.c) $(IMS_SRC) src/apn_context/apn_context.c src/runtime/ue_instance_config.c src/runtime/ue_plmn.c src/runtime/ue_timers.c src/modem_state/modem_state.c src/common/log.c src/common/pcap_writer.c
-	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
+# Both register through a real state bridge: a provisioned USIM state on
+# injected paths (tests/usim_test_tree.h), -DUSIM_STATE_TESTING on every
+# source (struct usim_paths changes with it).
+tests/ue_worker_test: tests/ue_worker_test.c tests/usim_test_tree.h src/state_bridge/state_bridge.c $(wildcard src/ue_engine/*.c) $(IMS_SRC) src/apn_context/apn_context.c src/runtime/ue_instance_config.c src/runtime/ue_plmn.c src/runtime/ue_timers.c src/modem_state/modem_state.c src/common/log.c src/common/pcap_writer.c
+	$(CC) $(CPPFLAGS) -DUSIM_STATE_TESTING $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
 
-tests/ue_autonomous_integration_test: tests/ue_autonomous_integration_test.c src/state_bridge/state_bridge.c $(wildcard src/ue_engine/*.c) $(IMS_SRC) src/apn_context/apn_context.c src/runtime/ue_instance_config.c src/runtime/ue_plmn.c src/runtime/ue_timers.c src/modem_state/modem_state.c src/common/log.c src/common/pcap_writer.c
-	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
+tests/ue_autonomous_integration_test: tests/ue_autonomous_integration_test.c tests/usim_test_tree.h src/state_bridge/state_bridge.c $(wildcard src/ue_engine/*.c) $(IMS_SRC) src/apn_context/apn_context.c src/runtime/ue_instance_config.c src/runtime/ue_plmn.c src/runtime/ue_timers.c src/modem_state/modem_state.c src/common/log.c src/common/pcap_writer.c
+	$(CC) $(CPPFLAGS) -DUSIM_STATE_TESTING $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
 
 
 tests/usb_worker_test: tests/usb_worker_test.c src/common/usb_worker.c
@@ -523,7 +585,7 @@ clean-test-logs:
 	rm -rf $(TEST_LOG_ROOT)
 
 clean:
-	rm -f $(TARGET) $(OBJ) $(OBJ:.o=.d) $(TEST_BINS) tests/xfrm/esp_xfrm_driver
+	rm -f $(TARGET) virtuallte-usim tests/virtuallte-usim-test $(OBJ) $(OBJ:.o=.d) $(TEST_BINS) tests/xfrm/esp_xfrm_driver
 	rm -rf tests/*.dSYM
 
 # --- USB qualification tools (not part of the product or of `make check`) ---
@@ -548,9 +610,9 @@ usb-qual: tools/usb-qual/iso_gate_dev tools/usb-qual/uac_loop_dev $(if $(filter 
 
 # --- Benchmark tools (not part of the product or of `make check`) -----------
 # fake_core: scripted loopback gNB/core/P-CSCF for tools/bench/vlte-bench.
-FAKE_CORE_SRC := tools/bench/fake_core.c src/ue_engine/ue_rls.c src/ue_engine/ue_rrc.c src/ue_engine/ue_nas_security.c src/ims_service/ims_ip.c src/common/log.c
+FAKE_CORE_SRC := tools/bench/fake_core.c tools/bench/fake_core_hss.c tools/bench/fake_core_sip.c tools/bench/fake_core_suci.c src/ue_engine/ue_rls.c src/ue_engine/ue_rrc.c src/ue_engine/ue_nas_security.c src/ims_service/ims_ip.c src/common/log.c
 
-tools/bench/fake_core: $(FAKE_CORE_SRC) $(wildcard src/ue_engine/*.h src/ims_service/ims_ip.h)
+tools/bench/fake_core: $(FAKE_CORE_SRC) $(wildcard src/ue_engine/*.h src/ims_service/ims_ip.h tools/bench/fake_core_hss.h tools/bench/fake_core_sip.h tools/bench/fake_core_suci.h)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(FAKE_CORE_SRC) -pthread
 
 .PHONY: bench-tools

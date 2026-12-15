@@ -6,6 +6,9 @@
 #include <stdbool.h>
 #include <stdio.h>
 #include <string.h>
+#include <grp.h>
+#include <pwd.h>
+#include <stdlib.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -26,6 +29,8 @@
 #endif
 
 #define INSTANCE_MAX 64
+/* The longest usim_state word ("migration_pending", ...): bounded here. */
+#define USIM_STATE_NAME_MAX 32
 
 /* ---- worst-case size ------------------------------------------------------
  * A line larger than CTL_OUT_MAX disconnects its client, so the largest
@@ -41,7 +46,7 @@
      SNAP_SIZE(serial) + SNAP_SIZE(mm_last_assigned_guti) +                   \
      UE_DIAG_BO_MAX * sizeof(((struct ue_engine_diag *)0)->bo[0].dnn) +       \
      IMS_CALL_MAX * sizeof(((struct at_call *)0)->number) + INSTANCE_MAX +    \
-     CTL_ID_MAX + 1)
+     CTL_ID_MAX + USIM_STATE_NAME_MAX + 1)
 #define JSON_FIXED_MAX 6144
 _Static_assert(6 * STRING_BYTES + JSON_FIXED_MAX <= CTL_CMD_JSON_MAX,
                "worst-case status does not fit CTL_CMD_JSON_MAX");
@@ -78,6 +83,7 @@ static struct {
     uint32_t seq;               /* last published event */
     uint32_t state_gen;         /* reference generations */
     uint32_t calls_gen;
+    uint32_t usim_gen;
     uint8_t text_mr;            /* last TP-MR, as AT's text mode */
     unsigned nsms;              /* used slots in sms[] */
     struct sms_pending sms[SMS_PENDING_MAX];
@@ -85,6 +91,8 @@ static struct {
 
 /* Kept across ctl_cmd_init(). */
 static char g_default_dnn[VIEW_SIZE(data_apn)];
+static bool in_group_system(uid_t uid, gid_t base, gid_t want);
+static bool (*g_in_group)(uid_t, gid_t, gid_t) = in_group_system;
 
 static uint64_t monotonic_ms(void)
 {
@@ -676,6 +684,12 @@ static void write_status(struct jw *w, unsigned mask)
         jw_kbool(w, "ready", v->sim_ready);
         jw_kfield_opt(w, "imsi", v->imsi);
         jw_kfield_opt(w, "iccid", v->iccid);
+        if (g.ops->usim_state) {
+            const char *u = g.ops->usim_state(g.user);
+
+            if (u && strlen(u) < USIM_STATE_NAME_MAX)
+                jw_kstr(w, "usim_state", u);
+        }
         jw_obj_end(w);
     }
     if (mask & SEC_RADIO) {
@@ -792,6 +806,11 @@ static uint32_t state_generation(void)
     return g.ops->state_generation ? g.ops->state_generation(g.user) : 0;
 }
 
+static uint32_t usim_generation(void)
+{
+    return g.ops->usim_generation ? g.ops->usim_generation(g.user) : 0;
+}
+
 static uint32_t calls_generation(void)
 {
     struct at_call calls[IMS_CALL_MAX];
@@ -812,7 +831,7 @@ static bool listened(void)
  * no seq is consumed). */
 static void compare_generations(void)
 {
-    uint32_t sg = state_generation(), cg = calls_generation();
+    uint32_t sg = state_generation(), cg = calls_generation(), ug = usim_generation();
 
     if (sg != g.state_gen) {
         g.state_gen = sg;
@@ -823,6 +842,11 @@ static void compare_generations(void)
         g.calls_gen = cg;
         if (listened())
             publish("calls", 0);
+    }
+    if (ug != g.usim_gen) {
+        g.usim_gen = ug;
+        if (listened())
+            publish("usim", SEC_SIM);
     }
 }
 
@@ -1734,6 +1758,167 @@ static void cmd_diag(struct ctl_client *c, const char *id, const char *args)
     }
 }
 
+/* ---- vlte usim (S3-5e) -----------------------------------------------------
+ * The verbs a running daemon carries out on its own USIM state. The peer is
+ * checked here, whatever the socket mode: status for root, the daemon's
+ * uid or a member of the daemon's group (supplementary groups included,
+ * getgrouplist); the changing verbs for root or the daemon's uid. The root
+ * verbs (setup-host, migrate, reprovision, lab-zero, transfer, evict,
+ * --rebuild-registry) run on the host as root (vlte usim), never here. */
+
+static bool in_group_system(uid_t uid, gid_t base, gid_t want)
+{
+    char buf[4096];
+    struct passwd pw, *res = NULL;
+    int n = 256;
+#if defined(__APPLE__)
+    int groups[256];
+#else
+    gid_t groups[256];
+#endif
+
+    if (getpwuid_r(uid, &pw, buf, sizeof(buf), &res) != 0 || !res)
+        return false;
+#if defined(__APPLE__)
+    if (getgrouplist(res->pw_name, (int)base, groups, &n) < 0)
+        return false;
+    for (int i = 0; i < n; i++)
+        if ((gid_t)groups[i] == want)
+            return true;
+#else
+    if (getgrouplist(res->pw_name, base, groups, &n) < 0)
+        return false;
+    for (int i = 0; i < n; i++)
+        if (groups[i] == want)
+            return true;
+#endif
+    return false;
+}
+
+enum peer_need { PEER_ROOT_OR_DAEMON, PEER_OR_GROUP };
+
+static bool peer_allowed(struct ctl_client *c, enum peer_need need)
+{
+    uid_t uid;
+    gid_t gid;
+
+    if (ctl_client_peer(c, &uid, &gid) != 0)
+        return false;
+    if (uid == 0 || uid == geteuid())
+        return true;
+    if (need == PEER_ROOT_OR_DAEMON)
+        return false;
+    return gid == getegid() || g_in_group(uid, gid, getegid());
+}
+
+static void usim_status(struct ctl_client *c, const char *id)
+{
+    char out[512];
+    struct jw jw;
+    struct at_usim_info info;
+    const char *state = g.ops->usim_state ? g.ops->usim_state(g.user) : NULL;
+
+    result_begin(&jw, out, sizeof(out), id);
+    jw_kstr(&jw, "usim_state", state ? state : "none");
+    if (g.ops->usim_info && g.ops->usim_info(g.user, &info) == 0) {
+        jw_ku64(&jw, "generation", info.generation);
+        jw_kstr(&jw, "origin", info.origin ? info.origin : "?");
+        jw_kuint(&jw, "rands", info.rands);
+        jw_kuint(&jw, "learned", info.learned);
+        jw_kbool(&jw, "learn_pending", info.learn_pending);
+        jw_kbool(&jw, "reduced_sync", info.reduced_sync);
+        jw_kbool(&jw, "akav2_unknown", info.akav2_unknown);
+    }
+    reply_result(c, id, &jw);
+}
+
+static void usim_admin(struct ctl_client *c, const char *id, enum at_usim_op op,
+                       const char *arg)
+{
+    char why[512] = "";
+    char out[256];
+    struct jw jw;
+    int rc;
+
+    if (!g.ops->usim_admin) {
+        reply_error(c, id, "not_supported", "not supported");
+        return;
+    }
+    rc = g.ops->usim_admin(g.user, op, arg, why, sizeof(why));
+    if (rc > 0) {
+        /* The module's diagnosis: no id, SQN, RAND or lease in it. */
+        reply_error(c, id, "refused", why[0] ? why : "refused by the USIM state");
+        return;
+    }
+    if (rc == -EINVAL) {
+        reply_invalid(c, id, "not this instance's IMSI");
+        return;
+    }
+    if (rc == -ENOENT) {
+        reply_error(c, id, "refused", "the USIM state is not open (vlte usim status)");
+        return;
+    }
+    if (rc < 0) {
+        reply_errno(c, id, rc);
+        return;
+    }
+    result_begin(&jw, out, sizeof(out), id);
+    if (g.ops->usim_state)
+        jw_kstr(&jw, "usim_state", g.ops->usim_state(g.user));
+    reply_result(c, id, &jw);
+}
+
+/* usim status | recover confirm | aka-reset [REALM]. Provisioning is
+ * root's, by virtuallte-usim on the host (review I-2): never the daemon's. */
+static void cmd_usim(struct ctl_client *c, const char *id, const char *args)
+{
+    char buf[CTL_LINE_MAX], *w[ARGS_MAX];
+    int n = split_args(args, buf, sizeof(buf), w, ARGS_MAX);
+    bool changes = n >= 1 && strcmp(w[0], "status");
+
+    if (n < 1) {
+        reply_invalid(c, id, "usage: usim status|recover confirm|aka-reset [REALM]");
+        return;
+    }
+    if (!strcmp(w[0], "setup-host") || !strcmp(w[0], "migrate") ||
+        !strcmp(w[0], "provision") ||
+        !strcmp(w[0], "reprovision") || !strcmp(w[0], "transfer") ||
+        !strcmp(w[0], "evict") ||
+        (!strcmp(w[0], "recover") && n >= 2 && !strcmp(w[1], "--rebuild-registry"))) {
+        reply_error(c, id, "not_supported", "a root command: run vlte usim as root on the "
+                    "host, with the instance stopped where it says so");
+        return;
+    }
+    if (strcmp(w[0], "status") && strcmp(w[0], "recover") && strcmp(w[0], "aka-reset")) {
+        reply_error(c, id, "unknown_command", "unknown usim command");
+        return;
+    }
+    if (!peer_allowed(c, changes ? PEER_ROOT_OR_DAEMON : PEER_OR_GROUP)) {
+        reply_error(c, id, "permission_denied", changes ?
+                    "root or the daemon's user only" :
+                    "root, the daemon's user or a member of its group only");
+        return;
+    }
+    if (!strcmp(w[0], "status")) {
+        if (n != 1)
+            reply_invalid(c, id, "usage: usim status");
+        else
+            usim_status(c, id);
+    } else if (!strcmp(w[0], "recover")) {
+        if (n == 3 && !strcmp(w[2], "confirm"))
+            reply_invalid(c, id, "an operator SQN is not a recover source: usim recover "
+                          "confirm (the registry's lease only)");
+        else if (n != 2 || strcmp(w[1], "confirm"))
+            reply_invalid(c, id, "usage: usim recover confirm");
+        else
+            usim_admin(c, id, AT_USIM_RECOVER, NULL);
+    } else if (n > 2) {
+        reply_invalid(c, id, "usage: usim aka-reset [REALM]");
+    } else {
+        usim_admin(c, id, AT_USIM_AKA_RESET, n == 2 ? w[1] : NULL);
+    }
+}
+
 static const struct {
     const char *verb;
     void (*fn)(struct ctl_client *c, const char *id, const char *args);
@@ -1744,6 +1929,7 @@ static const struct {
     { "voice", cmd_voice },
     { "sms", cmd_sms },
     { "diag", cmd_diag },
+    { "usim", cmd_usim },
 };
 
 void ctl_cmd_exec(struct ctl_client *c, const char *id, const char *line, void *user)
@@ -1793,6 +1979,11 @@ void ctl_cmd_set_default_dnn(const char *dnn)
     snprintf(g_default_dnn, sizeof(g_default_dnn), "%s", dnn ? dnn : "");
 }
 
+void ctl_cmd_set_group_lookup(bool (*in_group)(uid_t uid, gid_t base, gid_t want))
+{
+    g_in_group = in_group ? in_group : in_group_system;
+}
+
 void ctl_cmd_set_clock(uint64_t (*now)(void))
 {
     g_now = now ? now : monotonic_ms;
@@ -1807,6 +1998,7 @@ int ctl_cmd_init(const struct at_ops *ops, void *user, const char *instance)
     g.user = user;
     snprintf(g.instance, sizeof(g.instance), "%s", instance);
     g.state_gen = state_generation();
+    g.usim_gen = usim_generation();
     g.calls_gen = calls_generation();
     return 0;
 }

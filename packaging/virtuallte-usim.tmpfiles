@@ -1,0 +1,12 @@
+# The host-wide USIM registry and the USIM locks of VirtualLTE (design
+# §9.8): one of each per host, at canonical paths. 3770 = setgid (files get
+# the group) and sticky (only a file's owner, the directory's or root may
+# remove or rename it), nothing for "other". Members of virtuallte-usim run
+# non-root daemons. The registry is never an instance's StateDirectory=, so
+# `systemctl clean` of an instance cannot remove it. registry.meta is made
+# by `vlte usim setup-host`, never by the package. Both live outside
+# /var/lib/virtuallte/ and /run/virtuallte/, where systemd creates and
+# removes each instance's directories (virtuallte/%i): an instance's name
+# can never designate them.
+d /var/lib/virtuallte-usim-registry 3770 root virtuallte-usim -
+d /run/virtuallte-usim 3770 root virtuallte-usim -

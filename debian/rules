@@ -29,5 +29,10 @@ override_dh_installsystemd:
 # dh_installsysusers installs the file and the postinst snippet (the copy
 # make install puts in debian/tmp is in debian/not-installed). debhelper
 # 13.3+ has the tool but only runs it in the sequence from compat 14 on.
+# The USIM registry's group and directories (virtuallte-usim.conf in
+# sysusers.d and tmpfiles.d, from make install: debian/virtuallte.install)
+# get their postinst snippets from the same two tools, which also handle
+# the files a package ships; sysusers runs first, so the group exists when
+# systemd-tmpfiles creates the directories.
 execute_before_dh_installtmpfiles:
 	dh_installsysusers

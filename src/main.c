@@ -278,6 +278,21 @@ int main(int argc, char **argv)
     usb_dev_set_backstop(dev, cfg.debug.backstop_ms);
     state_bridge_set_backstop(cfg.debug.backstop_ms);
     state_bridge_set_wake(core_wake_ep0, NULL);
+    /* The USIM state directory: [sim] state_dir, $STATE_DIRECTORY,
+     * $XDG_STATE_HOME/virtuallte/<instance> or /var/lib/virtuallte/<instance>.
+     * Unresolvable: none, and the USIM state is refused (no registration). */
+    {
+        char usim_dir[1024];
+        int src = instance_state_dir(cfg.sim.state_dir, instance_rt.name, usim_dir,
+                                     sizeof(usim_dir));
+
+        if (src < 0) {
+            LOG_ERR(CORE, "instance %s: no USIM state directory: %s (set [sim] state_dir "
+                    "to an absolute path)", instance_rt.name, strerror(-src));
+            usim_dir[0] = '\0';
+        }
+        state_bridge_set_usim_state_dir(usim_dir);
+    }
     if (state_bridge_init_default_with_config(&cfg) < 0) {
         LOG_ERR(CORE, "failed to init state bridge");
         usb_dev_destroy(dev);

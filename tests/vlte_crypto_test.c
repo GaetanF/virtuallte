@@ -170,6 +170,57 @@ static void test_hmac_sha256_kat(void)
     CHECK_HEX(out, 32, want);
 }
 
+static void test_sha256_abc(void)
+{
+    uint8_t out[32];
+    memset(out, 0, sizeof out);
+    CHECK(vlte_crypto_sha256((const uint8_t *)"abc", 3, out) == 0);
+    CHECK_HEX(out, 32, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+}
+
+static void test_sha256_empty(void)
+{
+    uint8_t out[32];
+    memset(out, 0, sizeof out);
+    CHECK(vlte_crypto_sha256(NULL, 0, out) == 0);
+    CHECK_HEX(out, 32, "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+    memset(out, 0, sizeof out);
+    CHECK(vlte_crypto_sha256((const uint8_t *)"", 0, out) == 0);
+    CHECK_HEX(out, 32, "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+}
+
+/* RFC 4648 section 10. */
+static void test_base64_rfc4648_vectors(void)
+{
+    static const struct { const char *in, *want; } v[] = {
+        { "", "" },         { "f", "Zg==" },         { "fo", "Zm8=" },
+        { "foo", "Zm9v" },  { "foob", "Zm9vYg==" },  { "fooba", "Zm9vYmE=" },
+        { "foobar", "Zm9vYmFy" },
+    };
+    for (size_t i = 0; i < sizeof v / sizeof v[0]; i++) {
+        char out[16];
+        memset(out, 'X', sizeof out);
+        CHECK(vlte_crypto_base64_encode((const uint8_t *)v[i].in, strlen(v[i].in),
+                                        out, sizeof out) == 0);
+        CHECK(strcmp(out, v[i].want) == 0);
+    }
+}
+
+/* cap counts the NUL: "Zm9v" needs exactly 5. */
+static void test_base64_cap_too_small(void)
+{
+    char out[8];
+    memset(out, 'X', sizeof out);
+    CHECK(vlte_crypto_base64_encode((const uint8_t *)"foo", 3, out, 4) == -1);
+    CHECK(vlte_crypto_base64_encode((const uint8_t *)"foo", 3, out, 0) == -1);
+    CHECK(vlte_crypto_base64_encode((const uint8_t *)"foo", 3, out, 5) == 0);
+    CHECK(strcmp(out, "Zm9v") == 0);
+    CHECK(vlte_crypto_base64_encode((const uint8_t *)"", 0, out, 0) == -1);
+    CHECK(vlte_crypto_base64_encode((const uint8_t *)"", 0, out, 1) == 0);
+    CHECK(out[0] == '\0');
+    CHECK(vlte_crypto_base64_encode((const uint8_t *)"f", 1, out, 4) == -1);
+}
+
 static void test_hmac_sha1_kat(void)
 {
     static const char key[] = "Jefe";
@@ -315,6 +366,10 @@ int main(int argc, char **argv)
     test_gcm_kat();
     test_hmac_sha256_kat();
     test_hmac_sha1_kat();
+    test_sha256_abc();
+    test_sha256_empty();
+    test_base64_rfc4648_vectors();
+    test_base64_cap_too_small();
     test_cbc_kat();
     test_equal_and_cleanse();
     test_random();

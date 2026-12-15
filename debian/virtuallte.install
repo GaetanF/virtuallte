@@ -3,3 +3,6 @@ etc/virtuallte/ue1.conf.example
 lib/systemd/system/
 usr/libexec/virtuallte/
 usr/sbin/virtuallte
+usr/sbin/virtuallte-usim
+usr/lib/sysusers.d/virtuallte-usim.conf
+usr/lib/tmpfiles.d/virtuallte-usim.conf

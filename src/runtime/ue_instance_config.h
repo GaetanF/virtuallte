@@ -44,6 +44,11 @@ struct ue_sim_profile {
     char key[64];
     char opc[64];    /* always the OPc (hex), whatever key the file used */
     enum ue_sim_opc_source opc_source; /* for the crypto diag line and docs only */
+    /* [sim] state_dir: the instance's USIM state directory, absolute;
+     * empty = instance_state_dir()'s default. Never the USIM registry nor
+     * the USIM locks: those paths are canonical (ue_usim_registry.h) and
+     * no key sets them. */
+    char state_dir[512];
 };
 
 struct ue_network_profile {

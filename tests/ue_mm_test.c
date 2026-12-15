@@ -6011,9 +6011,39 @@ static void test_auth_request_stops_t3520_and_dropped_ends_the_sequence(void)
            "ends the sequence ok\n");
 }
 
+/*
+ * The USIM state gate (S3-5d): ue_mm_init leaves it open whatever the memory
+ * held before, and while the state bridge closes it no request (initial,
+ * mobility, periodic) starts a registration.
+ */
+static void test_usim_gate(void)
+{
+    struct ue_mm_ctx mm;
+
+    memset(&mm, 0xa5, sizeof(mm));
+    mm.usim_refused = true;     /* what a previous user left */
+    ue_mm_init(&mm, true, true);
+    assert(!mm.usim_refused);
+    ue_mm_request_register(&mm);
+    assert(mm.register_requested);
+
+    ue_mm_init(&mm, true, true);
+    mm.usim_refused = true;
+    ue_mm_request_register(&mm);
+    assert(!mm.register_requested);
+    assert(mm.state == UE_MM_DEREGISTERED);
+    assert(mm.last_cause == UE_MM_CAUSE_USIM_STATE);
+    ue_mm_request_mobility_update(&mm);
+    ue_mm_request_periodic_update(&mm);
+    assert(!mm.register_requested);
+    assert(mm.state == UE_MM_DEREGISTERED);
+    printf("  usim gate: open after init, closed refuses every request ok\n");
+}
+
 int main(void)
 {
     printf("ue_mm_test\n");
+    test_usim_gate();
     test_auth_request_stops_t3520_and_dropped_ends_the_sequence();
     test_auth_held_t3510_ends_with_the_connection();
     test_auth_failure_holds_t3517_and_t3521();

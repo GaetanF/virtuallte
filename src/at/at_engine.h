@@ -101,6 +101,21 @@ struct at_wake_stats {
 
 /* Called on the EP0 thread only. Return values: 0 or a negative errno, as
  * the state_bridge functions they wrap. */
+/* `vlte usim status` (S3-5e): never an id, an SQN, a RAND or a lease. */
+struct at_usim_info {
+    uint64_t generation;
+    const char *origin;         /* "new-declared", "migrated", ... */
+    unsigned rands;             /* accepted RANDs kept */
+    unsigned learned;           /* learned AKAv2 preferences */
+    bool learn_pending;
+    bool reduced_sync;
+    bool akav2_unknown;
+};
+
+/* The USIM verbs a running daemon carries out itself (its own files);
+ * provisioning is root's, never the daemon's (review I-2). */
+enum at_usim_op { AT_USIM_RECOVER, AT_USIM_AKA_RESET };
+
 struct at_ops {
     void (*view)(void *user, struct at_modem_view *v);
     int (*set_radio)(void *user, bool on);
@@ -156,6 +171,19 @@ struct at_ops {
      * status sections changes, host data binding included
      * (state_bridge_generation()). */
     uint32_t (*state_generation)(void *user);
+    /* The USIM state (S3-5d): status's sim.usim_state (NULL: omitted), and
+     * a generation bumped at each opening of it (the "usim" event). */
+    const char *(*usim_state)(void *user);
+    uint32_t (*usim_generation)(void *user);
+    /* The USIM state administration (S3-5e, ctl `usim`). usim_info: 0
+     * and *out when the state is open, -ENOENT when it is not (no id, SQN,
+     * RAND or lease). usim_admin: 0 done, > 0 the enum usim_st_err of the
+     * module's refusal (its diagnosis in why), < 0 -errno (-EINVAL: not
+     * this instance's IMSI; -ENOENT: the state is not open; -ENODEV: no
+     * SIM). NULL: not supported. */
+    int (*usim_info)(void *user, struct at_usim_info *out);
+    int (*usim_admin)(void *user, enum at_usim_op op, const char *arg, char *why,
+                      size_t cap);
     /* Reads counters only: never takes the engine lock nor wakes it. */
     int (*wake_stats)(void *user, struct at_wake_stats *out);
 };

@@ -12,6 +12,10 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 VLTE_BIN="$HERE/../tools/vlte"
 TMP=$(mktemp -d)
 export VLTE_RUNTIME_DIR="$TMP/run"
+# The instances' USIM state directories (S3-5d) stay in the scratch tree:
+# never under $HOME nor /var/lib (root ignores $XDG_STATE_HOME).
+export XDG_STATE_HOME="$TMP/state"
+if [ "$(id -u)" = 0 ]; then export STATE_DIRECTORY="$TMP/state/root"; else unset STATE_DIRECTORY; fi
 unset VLTE_INSTANCE || true
 PIDS=""
 

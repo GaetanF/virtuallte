@@ -25,6 +25,7 @@ import time
 from vlte import audio
 from vlte import ctl
 from vlte import legacy_voice
+from vlte import usim
 from vlte.mbim import STATES, show
 
 SMS_SEND_TIMEOUT = 50.0     # the daemon answers a deferred send within 45 s
@@ -727,6 +728,8 @@ def build_parser():
     opt.add_argument("--auto-answer", action="store_true")
     add(sub, "audio", help="vlte-audio on the instance's audio socket "
         "(options of vlte-audio but -s)")
+    add(sub, "usim", help="the durable USIM state: status, provision, recover, "
+        "migrate... (vlte usim help)")
     parser.commands = set(sub.choices)
     return parser
 
@@ -824,11 +827,38 @@ def run(parser, args, extra):
     return 0
 
 
+def split_usim(argv):
+    """(global options, usim words) when the command is `usim`, else None:
+    its verbs take options of their own (--new-usim, --sqn-file...)."""
+    takes_value = ("-i", "--instance", "--timeout")
+    idx = 0
+    while idx < len(argv) and argv[idx].startswith("-"):
+        idx += 2 if argv[idx] in takes_value else 1
+    if idx < len(argv) and argv[idx] == "usim":
+        return argv[:idx], argv[idx + 1:]
+    return None
+
+
+def run_usim(head, words):
+    opts = argparse.ArgumentParser(prog="vlte", add_help=False, allow_abbrev=False)
+    opts.add_argument("-i", "--instance")
+    opts.add_argument("--json", action="store_true")
+    opts.add_argument("--timeout", type=float, default=10.0)
+    known = opts.parse_args(head)
+    if known.instance is not None and not ctl.valid_name(known.instance):
+        print("usage error: invalid instance name %r" % known.instance, file=sys.stderr)
+        return 2
+    return usim.main(words, usim.Args(known.instance, known.json, known.timeout))
+
+
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else list(argv)
     device, rest = split_device(argv)
     if device is not None:
         return device_mode(device, rest)
+    split = split_usim(argv)
+    if split is not None:
+        return run_usim(*split)
     parser = build_parser()
     args, extra = parser.parse_known_args(argv)
     if extra and args.cmd != "audio":

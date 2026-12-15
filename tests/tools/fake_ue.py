@@ -58,6 +58,22 @@ def milenage_f1(k, opc, rand, sqn, amf):
     return out1[:8]
 
 
+def milenage_f1star(k, opc, rand, sqn, amf):
+    """MAC-S of TS 35.206 (the second half of OUT1)."""
+    temp = aes128_encrypt(k, _xor(rand, opc))
+    in1 = sqn + amf + sqn + amf
+    out1 = _xor(aes128_encrypt(k, _xor(temp, _rot(_xor(in1, opc), 64))), opc)
+    return out1[8:]
+
+
+def milenage_f5star(k, opc, rand):
+    """AK* of TS 35.206 (r5 = 96, c5 = 8)."""
+    temp = aes128_encrypt(k, _xor(rand, opc))
+    rot = _rot(_xor(temp, opc), 96)
+    out5 = _xor(aes128_encrypt(k, rot[:15] + bytes([rot[15] ^ 8])), opc)
+    return out5[:6]
+
+
 def milenage_f2345(k, opc, rand):
     """(RES, CK, IK, AK) of TS 35.206 with r2..r4 = 0, 32, 64 and
     c2..c4 = 1, 2, 4."""
@@ -88,6 +104,26 @@ def _ul_rrc(nas):
     return (v << pad).to_bytes((nbits + pad) // 8, "big")
 
 
+def _setup_complete(nas):
+    """RRC Setup Complete (what the daemon sends): c1 index 2, transaction
+    id 0, no optional IE, PLMN 0, one length octet, the NAS bytes."""
+    head = 2 << 13 | 0                       # 5 + 2 + 1 + 6 + 4 = 18 bits
+    v = (head << 8 | len(nas)) << (8 * len(nas)) | int.from_bytes(nas, "big")
+    nbits = 18 + 8 + 8 * len(nas)
+    pad = -nbits % 8
+    return (v << pad).to_bytes((nbits + pad) // 8, "big")
+
+
+def _setup_complete_raw(length_octets, body):
+    """RRC Setup Complete as _setup_complete, with the length determinant
+    given octet by octet (to send an encoding fake_core must refuse)."""
+    tail = bytes(length_octets) + body
+    v = (2 << 13) << (8 * len(tail)) | int.from_bytes(tail, "big")
+    nbits = 18 + 8 * len(tail)
+    pad = -nbits % 8
+    return (v << pad).to_bytes((nbits + pad) // 8, "big")
+
+
 def dl_rrc_nas(rrc):
     """The NAS PDU of a DL information transfer: 1+4+2+1+3 bits, an 8-bit
     length, then the bytes."""
@@ -98,17 +134,24 @@ def dl_rrc_nas(rrc):
     return body.to_bytes(n, "big")
 
 
+def seq_ind(sqn):
+    """(SEQ, IND) of a 6-octet SQN: SEQ (43 bits) || IND (5 bits)."""
+    v = int.from_bytes(sqn, "big")
+    return v >> 5, v & 31
+
+
 def plain_nas(nas):
     """The plain message of a (possibly integrity protected) NAS PDU."""
     return nas[7:] if nas[1] != 0 else nas
 
 
 class Ue:
-    def __init__(self, port):
+    def __init__(self, port, imsi="208010123456789"):
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.sock.bind(("127.0.0.1", 0))
         self.addr = ("127.0.0.1", port)
         self.pdu_id = 0
+        self.imsi = imsi
 
     def close(self):
         self.sock.close()
@@ -176,37 +219,106 @@ class Ue:
                 return got[1]
         return None
 
+    def rrc_setup_complete(self, first_nas):
+        """As rrc_setup, with the NAS in an RRC Setup Complete."""
+        self.send_pdu(CH_UL_CCCH, b"\x00")
+        assert self.recv_ccch() is not None, "no RRC Setup"
+        self.send_pdu(CH_UL_DCCH, _setup_complete(first_nas))
+
+    def rrc_setup_raw(self, ul_dcch):
+        """RRC setup request, then ul_dcch (any bytes) as the first UL-DCCH
+        PDU."""
+        self.send_pdu(CH_UL_CCCH, b"\x00")
+        assert self.recv_ccch() is not None, "no RRC Setup"
+        self.send_pdu(CH_UL_DCCH, ul_dcch)
+
     def rrc_setup(self, first_nas):
         """RRC setup request, then the setup complete carrying first_nas."""
         self.send_pdu(CH_UL_CCCH, b"\x00")
         assert self.recv_ccch() is not None, "no RRC Setup"
         self.send_nas(first_nas)
 
-    # Registration Request, 5GS mobile identity of type 1 (SUCI).
-    REG_REQUEST_SUCI = bytes([0x7e, 0, 0x41, 0x79, 0, 2, 0x01, 0])
+    @staticmethod
+    def suci(imsi="208010123456789", scheme=0):
+        """5GS mobile identity value: SUCI of a 2-digit-MNC IMSI (TS 24.501
+        9.11.3.4), routing indicator 0, the given protection scheme."""
+        d = [int(c) for c in imsi]
+        msin = d[5:]
+        out = bytes([0x01, d[1] << 4 | d[0], 0xf0 | d[2], d[4] << 4 | d[3],
+                     0, 0, scheme, 0])
+        for i in range(0, len(msin), 2):
+            hi = msin[i + 1] if i + 1 < len(msin) else 0xf
+            out += bytes([hi << 4 | msin[i]])
+        return out
+
+    @staticmethod
+    def reg_request(imsi="208010123456789", scheme=0):
+        sc = Ue.suci(imsi, scheme)
+        return bytes([0x7e, 0, 0x41, 0x79]) + struct.pack(">H", len(sc)) + sc
+
+    @staticmethod
+    def identity_response(imsi="208010123456789"):
+        sc = Ue.suci(imsi)
+        return bytes([0x7e, 0, 0x5c]) + struct.pack(">H", len(sc)) + sc
+
     # The same with a 5G-GUTI (type 2).
     REG_REQUEST_GUTI = bytes([0x7e, 0, 0x41, 0x79, 0, 2, 0xf2, 0])
 
     def register(self):
-        """Registration Request, AKA and SMC; returns the Registration
-        Accept's plain NAS."""
-        self.rrc_setup(self.REG_REQUEST_SUCI)
-        self.authenticate()
+        """Registration Request, AKA and SMC; returns the challenge's SQN
+        (the Registration Accept checked)."""
+        self.rrc_setup(self.reg_request(self.imsi))
+        sqn = self.authenticate()
         accept = plain_nas(self.recv_nas())
         assert accept[2] == 0x42, "expected Registration Accept"
-        return accept
+        return sqn
 
-    def authenticate(self):
-        """Answer an Authentication Request and the Security Mode Command."""
-        auth = plain_nas(self.recv_nas())
+    def challenge(self):
+        """(RAND, SQN) of the next Authentication Request, its MAC-A
+        checked (TS 33.102 §6.3.3)."""
+        return self.challenge_ksi()[:2]
+
+    def challenge_ksi(self):
+        """As challenge, and the request's ngKSI."""
+        nas = self.recv_nas()
+        assert nas is not None, "no Authentication Request"
+        auth = plain_nas(nas)
         assert auth[2] == 0x56, "expected Authentication Request"
-        rand = auth[8:24]
+        rand, autn = auth[8:24], auth[26:42]
+        sqn = _xor(autn[:6], milenage_f2345(K, OPC, rand)[3])
+        assert milenage_f1(K, OPC, rand, sqn, autn[6:8]) == autn[8:], \
+            "MAC-A does not verify"
+        return rand, sqn, auth[3] & 7
+
+    def answer(self, rand):
+        """The Authentication Response to RAND, then the Security Mode
+        Complete; returns the Security Mode Command as received (its
+        security header included)."""
         res, ck, ik, _ = milenage_f2345(K, OPC, rand)
         self.send_nas(bytes([0x7e, 0, 0x57, 0x2d, 0x10]) +
                       res_star(ck, ik, rand, res))
-        smc = plain_nas(self.recv_nas())
+        nas = self.recv_nas()
+        assert nas is not None, "no Security Mode Command"
+        smc = plain_nas(nas)
         assert smc[2] == 0x5d, "expected Security Mode Command"
         self.send_nas(bytes([0x7e, 0, 0x5e]))
+        return nas
+
+    def authenticate(self):
+        """Answer an Authentication Request and the Security Mode Command;
+        returns the challenge's SQN."""
+        rand, sqn = self.challenge()
+        self.answer(rand)
+        return sqn
+
+    def synch_failure(self, rand, sqn_ms, bad_mac=False):
+        """Authentication Failure #21 with the AUTS of a USIM at SQN_MS
+        (6 octets): SQN_MS xor AK* || MAC-S over AMF 0000."""
+        mac_s = milenage_f1star(K, OPC, rand, sqn_ms, b"\0\0")
+        if bad_mac:
+            mac_s = mac_s[:7] + bytes([mac_s[7] ^ 1])
+        auts = _xor(sqn_ms, milenage_f5star(K, OPC, rand)) + mac_s
+        self.send_nas(bytes([0x7e, 0, 0x59, 21, 0x30, len(auts)]) + auts)
 
     def establish(self, psi, pti, dnn=b"internet"):
         """UL NAS Transport carrying a PDU Session Establishment Request."""

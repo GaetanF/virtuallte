@@ -545,6 +545,32 @@ static void test_msisdn(void)
 }
 
 /* The shipped example loads as is: coherent SIM identity, no MSISDN. */
+/* [sim] state_dir (S3-5d): optional and absolute; the USIM registry and
+ * lock paths are canonical, so no key can set them. */
+static void test_sim_state_dir(void)
+{
+    struct ue_instance_config cfg;
+    static const char *const refused[] = {
+        "registry_dir", "lock_dir", "usim_registry_dir", "usim_lock_dir",
+        "registry", "locks", "Registry_Dir",
+    };
+
+    assert(ue_instance_config_set_defaults(&cfg) == 0);
+    assert(cfg.sim.state_dir[0] == '\0');
+    assert(load_snippet(&cfg, "[sim]\nstate_dir=/srv/vlte/ue1\n") == 0);
+    assert(!strcmp(cfg.sim.state_dir, "/srv/vlte/ue1"));
+    assert(load_snippet(&cfg, "[sim]\nstate_dir=srv/vlte/ue1\n") < 0);
+    assert(strstr(g_err, "[sim] state_dir") && strstr(g_err, "absolute"));
+    assert(load_snippet(&cfg, "[sim]\nstate_dir=\n") < 0);
+    for (size_t i = 0; i < sizeof(refused) / sizeof(refused[0]); i++) {
+        char text[128];
+
+        snprintf(text, sizeof(text), "[sim]\n%s=/tmp/elsewhere\n", refused[i]);
+        assert(load_snippet(&cfg, text) < 0);
+        assert(strstr(g_err, refused[i]) && strstr(g_err, "canonical"));
+    }
+}
+
 static void test_retired_keys(void)
 {
     struct ue_instance_config cfg;
@@ -879,5 +905,6 @@ int main(void)
     test_op_warn_logged_once_without_values();
     test_opc_default_source();
     test_key_and_opc_hex();
+    test_sim_state_dir();
     return 0;
 }

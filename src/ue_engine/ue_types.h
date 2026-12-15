@@ -91,6 +91,7 @@ enum ue_mm_last_cause {
     UE_MM_CAUSE_SERVICE_ACCEPTED,
     UE_MM_CAUSE_SERVICE_REJECTED,
     UE_MM_CAUSE_SERVICE_TIMEOUT,
+    UE_MM_CAUSE_USIM_STATE,     /* not started: the USIM state refuses AKA */
 };
 
 enum ue_sm_procedure {

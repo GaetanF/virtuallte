@@ -6,6 +6,8 @@
  * "registered with data and IMS" profile, without UERANSIM/Open5GS:
  *   - RLS: HEARTBEAT_ACK to every heartbeat;
  *   - RRC setup, 5G-AKA (Milenage), Security Mode, Registration Accept;
+ *     one SEQ counter per subscriber (SUPI), a random RAND per challenge,
+ *     resynchronisation on an AUTS (fake_core_hss.h);
  *   - PDU Session Establishment Accept on any PSI (internet 10.45.0.x;
  *     IMS 10.46.0.x with a P-CSCF in the ePCO);
  *   - SIP: 200 OK to REGISTER (and de-REGISTER) on the IMS PDU.
@@ -27,6 +29,12 @@
  *                       setup and the heartbeats are still answered)
  *   modify <ue> <psi> <hex>   send the given 5GSM PDU Session Modification
  *                       Command (the whole message, EPD 0x2e first)
+ *   reauth <ue|*> [seq=N]   authenticate a registered UE again on its NAS
+ *                       connection (TS 24.501 §5.4.1.3: the AMF may at any
+ *                       time), with a new ngKSI; seq=N first sets the
+ *                       subscriber's next SEQ to N (1..2^43-1), so that a
+ *                       SEQ below the USIM's draws a synch failure. A
+ *                       Security Mode Command takes the new keys into use.
  *   mute <ue|*>         stop acknowledging that UE's heartbeats (it still
  *                       hears the UE: a one-way loss of the RLS link);
  *   unmute <ue|*>       acknowledge them again
@@ -43,8 +51,22 @@
  * Derived from the scripted core of tests/ue_autonomous_integration_test.c.
  *
  * usage: fake_core [-a ADDR] [-p PORT] [-q] [--cmd-fifo PATH]
+ *                  [--ims-expires S] [--stats-file PATH] [--initial-seq N]
  *                                                (default 127.0.0.1:4997)
  * Prints one line per UE milestone (unless -q); runs until SIGINT/SIGTERM.
+ * --ims-expires S is the IMS registration lifetime granted, 1..600000
+ * seconds (default 600000); a short one makes the UE refresh within a
+ * bench window. --stats-file PATH receives, at exit, one JSON object with
+ * the REGISTERs each UE sent (initial, refresh, de-REGISTER) and the
+ * 200s that reached it, and nas_resync, the synch failures whose AUTS
+ * verified (a resynchronisation each). The counters live in the UE slot: beyond 1024
+ * source addresses the least recently seen slot is reused and its counters
+ * are lost with it. Stopped by SIGINT/SIGTERM, fake_core exits 0, or 1
+ * when the stats file cannot be written (the reason on stderr).
+ * --initial-seq N is the SEQ of a subscriber's first challenge, 1..2^43-1
+ * (default 1). A synch failure whose AUTS verifies moves the subscriber's
+ * counter past the USIM's and is answered with a new challenge; one that
+ * does not verify gets an Authentication Reject.
  */
 #include "../../src/common/log.h"
 #include "../../src/ims_service/ims_ip.h"
@@ -53,6 +75,9 @@
 #include "../../src/ue_engine/ue_ran_transport.h"
 #include "../../src/ue_engine/ue_rls.h"
 #include "../../src/ue_engine/ue_rrc.h"
+#include "fake_core_hss.h"
+#include "fake_core_sip.h"
+#include "fake_core_suci.h"
 
 #include <arpa/inet.h>
 #include <ctype.h>
@@ -69,6 +94,7 @@
 #include <strings.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 #define MAX_UES 1024
@@ -91,15 +117,23 @@ struct ue {
     struct sockaddr_in addr;
     unsigned idx;
     struct ue_nas_keys keys;
+    char supi[FC_SUPI_MAX];     /* from the SUCI of its Registration Request */
+    uint8_t rand[16];           /* of the challenge outstanding */
+    bool challenged;            /* an Authentication Request is unanswered */
+    /* The keys of the challenge outstanding, in use from its Security Mode
+     * Command on (`keys` protects everything sent until then). */
+    struct ue_nas_keys new_keys;
+    bool reauth;                /* authenticating again while registered */
     uint8_t seq;
     uint32_t pdu_id;
     bool setup, setup_complete, auth, security;
     uint8_t ims_ip[4];
     bool ims_registered;
+    struct fc_sip_stats sip;    /* kept across an RRC setup */
     uint64_t last_seen;
     uint8_t ue_ngksi;   /* the ngKSI the UE's initial message named (7: none) */
     /* Kept across an RRC setup: */
-    uint8_t ngksi;      /* the ngKSI of the last Authentication Request */
+    uint8_t ngksi;      /* of the challenge outstanding or the last one */
     bool ngksi_given;
     bool forgotten;     /* its keys and GUTI were dropped (`forget`) */
     unsigned ip_gen;    /* addresses handed out after `new-ip` */
@@ -115,9 +149,14 @@ struct ue {
 static uint64_t g_clock;    /* datagrams served: LRU order of the slots */
 
 static struct ue g_ues[MAX_UES];
+static struct fc_hss g_hss;         /* outlives the UE records */
 static unsigned g_next_idx;
 static int g_fd = -1;
 static bool g_quiet;
+static uint32_t g_ims_expires = FC_SIP_DEFAULT_EXPIRES;
+/* Synch failures whose AUTS verified (the stats file's nas_resync). */
+static unsigned g_nas_resync;
+static const char *g_stats_path;
 static volatile sig_atomic_t g_stop;
 static int g_wake[2] = { -1, -1 };  /* signal handler -> poll */
 
@@ -145,6 +184,14 @@ static void on_signal(int sig)
     if (g_wake[1] >= 0)
         (void)!write(g_wake[1], "x", 1);
     errno = saved;
+}
+
+static uint64_t mono_ms(void)
+{
+    struct timespec ts;
+
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
 }
 
 static void note(const struct ue *u, const char *what)
@@ -184,7 +231,7 @@ static struct ue *ue_for(const struct sockaddr_in *a)
     return free_slot;
 }
 
-static void send_pdu(struct ue *u, enum ue_rls_pdu_type type, uint32_t payload,
+static bool send_pdu(struct ue *u, enum ue_rls_pdu_type type, uint32_t payload,
                      const uint8_t *pdu, size_t len)
 {
     uint8_t wire[4096];
@@ -192,9 +239,9 @@ static void send_pdu(struct ue *u, enum ue_rls_pdu_type type, uint32_t payload,
                                            sizeof(wire), gnb_sti, type,
                                            ++u->pdu_id, payload, pdu,
                                            (uint32_t)len);
-    if (n > 0)
-        (void)sendto(g_fd, wire, (size_t)n, 0,
-                     (const struct sockaddr *)&u->addr, sizeof(u->addr));
+    return n > 0 &&
+           sendto(g_fd, wire, (size_t)n, 0, (const struct sockaddr *)&u->addr,
+                  sizeof(u->addr)) == n;
 }
 
 /* DLInformationTransfer carrying one NAS PDU (< 128 bytes); nothing while
@@ -219,29 +266,8 @@ static void send_nas(struct ue *u, const uint8_t *nas, size_t len)
              ue_rrc_bw_byte_len(&bw));
 }
 
-/* The dedicatedNAS-Message of an RRCSetupComplete as ue_rrc.c writes it
- * (TS 38.331: c1 index 2, transaction id, criticalExtensions 0, 6-bit
- * presence bitmap, selectedPLMN-Identity, then the octet string), < 128
- * octets; -1 otherwise. */
-static int extract_setup_complete_nas(const uint8_t *rrc, size_t len,
-                                      uint8_t *nas, size_t cap)
-{
-    struct ue_rrc_bitreader br;
-    uint64_t v, n;
-
-    ue_rrc_br_init(&br, rrc, len);
-    if (ue_rrc_br_get_bits(&br, 1, &v) < 0 || v != 0 ||
-        ue_rrc_br_get_bits(&br, 4, &v) < 0 || v != 2 ||
-        ue_rrc_br_get_bits(&br, 2, &v) < 0 ||
-        ue_rrc_br_get_bits(&br, 1, &v) < 0 || v != 0 ||
-        ue_rrc_br_get_bits(&br, 6, &v) < 0 ||
-        ue_rrc_br_get_bits(&br, 4, &v) < 0 ||
-        ue_rrc_br_get_bits(&br, 8, &n) < 0 || n >= 128 || n > cap ||
-        ue_rrc_br_get_bytes(&br, nas, (size_t)n) < 0)
-        return -1;
-    return (int)n;
-}
-
+/* The NAS PDU of an UL Information Transfer or of an RRC Setup Complete
+ * (whose dedicatedNAS-Message is the Registration Request). */
 static int extract_ul_nas(const uint8_t *rrc, size_t len, uint8_t *nas,
                           size_t cap)
 {
@@ -249,51 +275,97 @@ static int extract_ul_nas(const uint8_t *rrc, size_t len, uint8_t *nas,
     uint64_t v, n;
 
     ue_rrc_br_init(&br, rrc, len);
-    if (ue_rrc_br_get_bits(&br, 5, &v) < 0 || v != 7 ||
-        ue_rrc_br_get_bits(&br, 1, &v) < 0 || v != 0 ||
-        ue_rrc_br_get_bits(&br, 3, &v) < 0 || v != 4 ||
-        ue_rrc_br_get_bits(&br, 8, &n) < 0 || n >= 128 || n > cap ||
-        ue_rrc_br_get_bytes(&br, nas, (size_t)n) < 0)
+    if (ue_rrc_br_get_bits(&br, 5, &v) < 0)
+        return -1;
+    if (v == 2) {
+        /* transaction id, critical extensions, 6 optional-IE bits and the
+         * selected PLMN, then a length of one octet (below 128) or two. */
+        if (ue_rrc_br_get_bits(&br, 13, &v) < 0 ||
+            ue_rrc_br_get_bits(&br, 8, &n) < 0)
+            return -1;
+        if ((n & 0xc0) == 0xc0)
+            return -1;      /* a fragment (X.691 11.9.3.8): not sent here */
+        if (n & 0x80) {
+            if (ue_rrc_br_get_bits(&br, 8, &v) < 0)
+                return -1;
+            n = (n & 0x3f) << 8 | v;
+        }
+    } else if (v != 7 ||
+               ue_rrc_br_get_bits(&br, 1, &v) < 0 || v != 0 ||
+               ue_rrc_br_get_bits(&br, 3, &v) < 0 || v != 4 ||
+               ue_rrc_br_get_bits(&br, 8, &n) < 0 || n >= 128) {
+        return -1;
+    }
+    if (n > cap || ue_rrc_br_get_bytes(&br, nas, (size_t)n) < 0)
         return -1;
     return (int)n;
 }
 
+/* A new challenge for the UE's subscriber: the next SEQ of its counter and
+ * a fresh RAND. */
 static void send_auth(struct ue *u)
 {
-    const uint8_t rand[16] = { 1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16 };
-    const uint8_t sqn[6] = { 0,0,0,0,0,1 };
-    const uint8_t amf[2] = { 0x80,0x00 };
-    const uint8_t abba[2] = { 0, 0 };
-    struct ue_milenage_result m;
-    uint8_t nas[45] = { 0x7e,0,NAS_MSG_AUTHENTICATION_REQUEST,0,2,0,0,0x21 };
+    uint8_t nas[FC_AUTH_REQUEST_LEN];
+    uint64_t seq = fc_hss_seq_he(&g_hss, u->supi);
 
+    if (fc_hss_auth_request(&g_hss, u->supi, sim_k, sim_opc, u->rand,
+                            &u->new_keys, nas, sizeof(nas)) < 0) {
+        log_write(LOG_DOM_NAS, LOG_LVL_WARN, "ue%u: no authentication "
+                  "vector (SEQ exhausted or no entropy)", u->idx);
+        return;
+    }
+    log_write(LOG_DOM_NAS, LOG_LVL_DEBUG, "ue%u: challenge SEQ %llu", u->idx,
+              (unsigned long long)seq);
     /* A different ngKSI from the one given before (TS 24.501 5.4.1.3.2,
      * 24501.txt:5063, 5090): the UE keeps its 5G NAS security context across
      * a de-registration or a link loss and answers an ngKSI it holds with
-     * #71 (5148). */
+     * #71 (5148). Nor the one the UE names in its initial message: a UE
+     * switched off and on keeps its context (24501.txt:968) and comes back
+     * from a new socket, which this core takes for a new UE. Every new
+     * challenge (first, `reauth`, after a resynchronisation) takes one. */
     u->ngksi = u->ngksi_given ? (uint8_t)((u->ngksi + 1) % 7) : 0;
-    /* Nor the one the UE names in its initial message: a UE switched off
-     * and on keeps its context (24501.txt:968) and comes back from a new
-     * socket, which this core takes for a new UE. */
     if (u->ngksi == u->ue_ngksi)
         u->ngksi = (uint8_t)((u->ngksi + 1) % 7);
     u->ngksi_given = true;
-    nas[3] = u->ngksi;
+    nas[3] = u->ngksi;              /* ngKSI: native, value 0..6 */
+    u->challenged = true;
+    send_nas(u, nas, sizeof(nas));
+}
 
-    if (ue_milenage_compute(sim_opc, sim_k, rand, sqn, amf, &m) != 0 ||
-        ue_nas_derive_keys(m.ck, m.ik, m.ak, rand, m.res, sqn,
-                           "5G:mnc001.mcc208.3gppnetwork.org",
-                           "208010123456789", abba, sizeof(abba),
-                           UE_NIA2, UE_NEA0, &u->keys) != 0)
-        return;
-    memcpy(nas + 8, rand, 16);
-    nas[24] = 0x20;
-    nas[25] = 16;
-    for (int i = 0; i < 6; ++i)
-        nas[26 + i] = sqn[i] ^ m.ak[i];
-    memcpy(nas + 32, amf, 2);
-    memcpy(nas + 34, m.mac_a, 8);
-    send_nas(u, nas, 42);
+/* An Authentication Failure to the challenge outstanding. */
+static void auth_failure(struct ue *u, const uint8_t *plain, size_t len)
+{
+    const uint8_t reject[] = { 0x7e,0,NAS_MSG_AUTHENTICATION_REJECT };
+    char what[64];
+
+    switch (fc_hss_auth_failure(&g_hss, u->supi, sim_k, sim_opc, u->rand,
+                                plain, len)) {
+    case FC_AUTH_FAILURE_RESYNCED:
+        log_write(LOG_DOM_NAS, LOG_LVL_DEBUG, "ue%u: resynchronised, next "
+                  "SEQ %llu", u->idx,
+                  (unsigned long long)fc_hss_seq_he(&g_hss, u->supi));
+        note(u, "resynchronised (AUTS)");
+        g_nas_resync++;
+        send_auth(u);
+        break;
+    case FC_AUTH_FAILURE_BAD_MAC_S:
+        /* As a home network whose MAC-S check fails: no new vector. */
+        log_write(LOG_DOM_NAS, LOG_LVL_WARN, "ue%u: synch failure with a "
+                  "wrong MAC-S: authentication rejected", u->idx);
+        u->challenged = false;
+        send_nas(u, reject, sizeof(reject));
+        note(u, "authentication rejected (bad AUTS)");
+        break;
+    case FC_AUTH_FAILURE_MALFORMED:
+        log_write(LOG_DOM_NAS, LOG_LVL_WARN, "ue%u: synch failure without a "
+                  "well-formed AUTS: ignored", u->idx);
+        break;
+    case FC_AUTH_FAILURE_OTHER:
+        snprintf(what, sizeof(what), "authentication failure (#%u)",
+                 len > 3 ? plain[3] : 0u);
+        note(u, what);
+        break;
+    }
 }
 
 /* Every protected DL message takes the UE's next DL NAS COUNT, the Security
@@ -480,122 +552,31 @@ static void ul_transport_dnn(const uint8_t *p, size_t len, char *out,
     }
 }
 
-/* Copy the header line `name:` (compact form `c:` too) of a SIP message. */
-static size_t copy_header(const char *msg, const char *name, char compact,
-                          char *out, size_t cap)
-{
-    size_t nl = strlen(name);
-    const char *p = msg;
-
-    while (p && *p) {
-        const char *eol = strstr(p, "\r\n");
-        size_t len = eol ? (size_t)(eol - p) : strlen(p);
-
-        if (len == 0)
-            break;
-        if ((len > nl && !strncasecmp(p, name, nl) && p[nl] == ':') ||
-            (compact && len > 1 && (p[0] == compact || p[0] == (compact ^ 0x20)) &&
-             p[1] == ':')) {
-            if (len + 2 >= cap)
-                return 0;
-            memcpy(out, p, len);
-            memcpy(out + len, "\r\n", 3);
-            return len + 2;
-        }
-        p = eol ? eol + 2 : NULL;
-    }
-    return 0;
-}
-
-/* Append to a bounded buffer; false (and nothing appended) if it does not
- * fit. */
-static bool append(char *buf, size_t cap, size_t *n, const char *fmt, ...)
-    __attribute__((format(printf, 4, 5)));
-static bool append(char *buf, size_t cap, size_t *n, const char *fmt, ...)
-{
-    va_list ap;
-    int w;
-
-    if (*n >= cap)
-        return false;
-    va_start(ap, fmt);
-    w = vsnprintf(buf + *n, cap - *n, fmt, ap);
-    va_end(ap);
-    if (w < 0 || (size_t)w >= cap - *n) {
-        buf[*n] = '\0';
-        return false;
-    }
-    *n += (size_t)w;
-    return true;
-}
-
-/* A de-REGISTER: expires=0 on the Contact, or an Expires header of 0. */
-static bool is_deregister(const char *req)
-{
-    char h[1024];
-
-    if (copy_header(req, "Contact", 'm', h, sizeof(h))) {
-        const char *e = strstr(h, "expires=0");
-        if (e && (e[9] < '0' || e[9] > '9'))
-            return true;
-    }
-    return copy_header(req, "Expires", 0, h, sizeof(h)) &&
-           strtoul(h + strlen("Expires:"), NULL, 10) == 0;
-}
-
-/* Answer a SIP REGISTER with 200 OK (no challenge, long expiry). */
+/* Answer a SIP REGISTER with 200 OK (no challenge). */
 static void sip_rx(struct ue *u, uint32_t psi, const uint8_t *ip, size_t len)
 {
     struct ims_udp_packet pkt;
-    char req[4096], rsp[4096], hdr[1024], to[1024];
+    char rsp[4096];
     uint8_t out[4200];
-    size_t n = 0;
+    size_t n;
     int olen;
 
-    if (ims_ip_parse_udp_ipv4(ip, len, &pkt) != 0 || pkt.dst_port != 5060 ||
-        pkt.payload_len >= sizeof(req))
+    if (ims_ip_parse_udp_ipv4(ip, len, &pkt) != 0 || pkt.dst_port != 5060)
         return;
-    memcpy(req, pkt.payload, pkt.payload_len);
-    req[pkt.payload_len] = '\0';
-    if (strncmp(req, "REGISTER ", 9) != 0)
-        return;
-
-    if (!append(rsp, sizeof(rsp), &n, "SIP/2.0 200 OK\r\n"))
-        return;
-    for (const char *const *h = (const char *const[]){ "Via", "From", "Call-ID",
-                                                       "CSeq", NULL };
-         *h; h++) {
-        char compact = !strcmp(*h, "Via") ? 'v' : !strcmp(*h, "From") ? 'f'
-                     : !strcmp(*h, "Call-ID") ? 'i' : 0;
-        if (copy_header(req, *h, compact, hdr, sizeof(hdr)) &&
-            !append(rsp, sizeof(rsp), &n, "%s", hdr))
-            return;
+    n = fc_sip_registrar_rx(&u->sip, g_ims_expires, u->idx,
+                            (const char *)pkt.payload, pkt.payload_len,
+                            mono_ms(), rsp, sizeof(rsp));
+    if (u->sip.last_binding) {
+        u->ims_registered = !u->sip.last_dereg;
+        note(u, u->sip.last_dereg ? "IMS de-registered" : "IMS registered");
     }
-    if (copy_header(req, "To", 't', to, sizeof(to))) {
-        to[strlen(to) - 2] = '\0';
-        if (!append(rsp, sizeof(rsp), &n, "%s;tag=bench%u\r\n", to, u->idx))
-            return;
-    }
-    if (copy_header(req, "Contact", 'm', hdr, sizeof(hdr))) {
-        bool dereg = is_deregister(req);
-        char *semi;
-
-        hdr[strlen(hdr) - 2] = '\0';
-        /* Replace the Contact's own expires parameter, if any. */
-        if ((semi = strstr(hdr, ";expires=")) != NULL)
-            *semi = '\0';
-        if (!append(rsp, sizeof(rsp), &n, "%s;expires=%u\r\n", hdr,
-                    dereg ? 0u : 600000u))
-            return;
-        u->ims_registered = !dereg;
-        note(u, dereg ? "IMS de-registered" : "IMS registered");
-    }
-    if (!append(rsp, sizeof(rsp), &n, "Content-Length: 0\r\n\r\n"))
+    if (n == 0)
         return;
     olen = ims_ip_build_udp_ipv4(out, sizeof(out), pkt.dst_ip, pkt.src_ip,
                                  5060, pkt.src_port, (const uint8_t *)rsp, n);
-    if (olen > 0)
-        send_pdu(u, UE_RLS_PDU_TYPE_DATA, psi, out, (size_t)olen);
+    if (olen > 0 &&
+        send_pdu(u, UE_RLS_PDU_TYPE_DATA, psi, out, (size_t)olen))
+        fc_sip_ok_sent(&u->sip);
 }
 
 static void serve(const uint8_t *wire, size_t n, const struct sockaddr_in *from)
@@ -605,6 +586,7 @@ static void serve(const uint8_t *wire, size_t n, const struct sockaddr_in *from)
     uint8_t nas[1024];
     int nas_len, plen;
     uint8_t *plain;
+    bool first;
 
     if (ue_rls_decode(&ue_rls_default_version, wire, n, &msg) < 0)
         return;
@@ -649,13 +631,16 @@ static void serve(const uint8_t *wire, size_t n, const struct sockaddr_in *from)
         struct sockaddr_in a = u->addr;
         unsigned idx = u->idx, ip_gen = u->ip_gen;
         bool forgotten = u->forgotten, muted = u->muted;
+        struct fc_sip_stats sip = u->sip;
         uint64_t sti = u->sti;
         uint8_t ngksi = u->ngksi;
         bool ngksi_given = u->ngksi_given;
 
         memset(u, 0, sizeof(*u));
+        u->sip = sip;
         u->ngksi = ngksi;
         u->ngksi_given = ngksi_given;
+        u->ue_ngksi = 7;            /* none named yet */
         u->used = true;
         u->addr = a;
         u->idx = idx;
@@ -668,37 +653,51 @@ static void serve(const uint8_t *wire, size_t n, const struct sockaddr_in *from)
                  sizeof(rrc_setup));
         return;
     }
-    if (!u->setup_complete && u->setup &&
-        msg.u.pdu_tx.payload == UE_RRC_CHANNEL_UL_DCCH) {
-        uint8_t first[512];
-        int fl = extract_setup_complete_nas(msg.u.pdu_tx.pdu,
-                                            msg.u.pdu_tx.pdu_len, first,
-                                            sizeof(first));
+    /* The first UL-DCCH PDU after the RRC setup is the setup complete,
+     * whatever it carries. */
+    first = !u->setup_complete && u->setup &&
+            msg.u.pdu_tx.payload == UE_RRC_CHANNEL_UL_DCCH;
+    if (first)
+        u->setup_complete = true;
+    nas_len = extract_ul_nas(msg.u.pdu_tx.pdu, msg.u.pdu_tx.pdu_len, nas,
+                             sizeof(nas));
+    plain = nas;
+    plen = nas_len;
+    if (nas_len >= 3 && nas[1] != 0 && nas_len > 7) {
+        plain += 7;
+        plen -= 7;
+    }
+    if (nas_len < 3 || plen < 3) {
+        if (first) {
+            const uint8_t *p = msg.u.pdu_tx.pdu;
+            size_t pl = msg.u.pdu_tx.pdu_len;
+
+            log_write(LOG_DOM_NAS, LOG_LVL_WARN, "first UL-DCCH PDU without "
+                      "NAS (%zu bytes: %02x %02x %02x %02x ...): no "
+                      "registration", pl, pl > 0 ? p[0] : 0,
+                      pl > 1 ? p[1] : 0, pl > 2 ? p[2] : 0, pl > 3 ? p[3] : 0);
+        }
+        return;
+    }
+    if (first) {
         /* The ngKSI octet of a Registration Request (§8.2.6.1), plain or
          * behind the 7 octets of a security header. */
-        int at = fl > 2 && first[1] != 0 ? 7 : 0;
-
-        u->setup_complete = true;
-        u->ue_ngksi = fl > at + 3 && first[at + 2] == NAS_MSG_REGISTRATION_REQUEST
-                          ? (uint8_t)((first[at + 3] >> 4) & 7) : 7;
+        u->ue_ngksi = plain[2] == NAS_MSG_REGISTRATION_REQUEST && plen > 3
+                          ? (uint8_t)((plain[3] >> 4) & 7) : 7;
         if (!u->forgotten) {
+            /* The keys are the SUPI's: no SUCI of the null scheme, no
+             * authentication (a 5G-GUTI is never one: this core allocates
+             * none). */
+            if (fc_nas_supi(plain, plen, u->supi) != 0) {
+                log_write(LOG_DOM_NAS, LOG_LVL_WARN, "registration ignored: "
+                          "no null-scheme SUCI");
+                return;
+            }
             send_auth(u);
             return;
         }
         /* A forgotten UE: its first NAS is examined below. */
     }
-    nas_len = extract_ul_nas(msg.u.pdu_tx.pdu, msg.u.pdu_tx.pdu_len, nas,
-                             sizeof(nas));
-    if (nas_len < 3)
-        return;
-    plain = nas;
-    plen = nas_len;
-    if (nas[1] != 0 && nas_len > 7) {
-        plain += 7;
-        plen -= 7;
-    }
-    if (plen < 3)
-        return;
     if (u->forgotten) {
         /* The network no longer knows this UE: it asks for the identity,
          * or rejects with #9; a Registration Request carrying a SUCI, or
@@ -707,6 +706,11 @@ static void serve(const uint8_t *wire, size_t n, const struct sockaddr_in *from)
                     (plain[6] & 7) == 1;
 
         if (suci || plain[2] == NAS_MSG_IDENTITY_RESPONSE) {
+            if (fc_nas_supi(plain, plen, u->supi) != 0) {
+                log_write(LOG_DOM_NAS, LOG_LVL_WARN, "identity ignored: not "
+                          "a null-scheme SUCI");
+                return;
+            }
             u->forgotten = false;
             send_auth(u);
         } else if (g_forget_reject9) {
@@ -721,18 +725,32 @@ static void serve(const uint8_t *wire, size_t n, const struct sockaddr_in *from)
         }
         return;
     }
-    if (plain[2] == NAS_MSG_AUTHENTICATION_RESPONSE && !u->auth) {
-        /* Table 8.2.25.1.1: NIA2/NEA0, the ngKSI given, then the Replayed UE
-         * security capabilities (§9.11.3.54, LV) as the UE sent them. */
-        uint8_t smc[] = { 0x7e,0,NAS_MSG_SECURITY_MODE_COMMAND,2,0,
-                          2,0xa0,0xa0 };
-        if (plen != 21 || memcmp(plain + 5, u->keys.res_star, 16) != 0) {
+    if (plain[2] == NAS_MSG_AUTHENTICATION_FAILURE && !u->auth &&
+        u->challenged) {
+        auth_failure(u, plain, (size_t)plen);
+    } else if (plain[2] == NAS_MSG_AUTHENTICATION_RESPONSE && !u->auth) {
+        /* Table 8.2.25.1.1: NIA2/NEA0, the ngKSI of the challenge, then the
+         * Replayed UE security capabilities (§9.11.3.54, LV) as the UE sent
+         * them. */
+        const uint8_t smc[] = { 0x7e,0,NAS_MSG_SECURITY_MODE_COMMAND,2,
+                                u->ngksi, 2,0xa0,0xa0 };
+        if (plen != 21 || memcmp(plain + 5, u->new_keys.res_star, 16) != 0) {
             note(u, "authentication failed (check [sim] key/opc)");
             return;
         }
         u->auth = true;
-        smc[4] = u->ngksi;
+        u->challenged = false;
+        u->keys = u->new_keys;
+        memset(&u->new_keys, 0, sizeof(u->new_keys));
+        /* The new context's downlink count starts at 0 with the Security
+         * Mode Command; what follows counts from there, as after the first
+         * authentication. */
+        u->seq = 0;
         send_protected(u, 3, smc, sizeof(smc));
+    } else if (plain[2] == NAS_MSG_SECURITY_MODE_COMPLETE && u->reauth &&
+               u->auth) {
+        u->reauth = false;
+        note(u, "re-authenticated");
     } else if (plain[2] == NAS_MSG_SECURITY_MODE_COMPLETE && !u->security) {
         const uint8_t accept[] = { 0x7e,0,NAS_MSG_REGISTRATION_ACCEPT,1,1 };
         u->security = true;
@@ -869,6 +887,8 @@ static void cmd_forget(char **arg, int na, const char *line)
         if (!u->used)
             continue;
         memset(&u->keys, 0, sizeof(u->keys));
+        memset(&u->new_keys, 0, sizeof(u->new_keys));
+        u->reauth = u->challenged = false;
         u->seq = 0;
         u->auth = u->security = false;
         u->ims_registered = false;
@@ -944,6 +964,41 @@ static void cmd_modify(char **arg, int na, const char *line)
     reply("ok modify %zu ue", sent);
 }
 
+static void cmd_reauth(char **arg, int na, const char *line)
+{
+    unsigned long seq = 0;
+    unsigned sent = 0;
+
+    if (na < 2 || na > 3)
+        return reply("err usage: reauth <ue|*> [seq=N]");
+    if (na == 3 && (strncmp(arg[2], "seq=", 4) ||
+                    !parse_uint(arg[2] + 4, FC_SEQ_MAX, &seq) || seq < 1))
+        return reply("err bad seq");
+    if (!ue_selector_ok(arg[1]))
+        return reply("err no such ue");
+    log_write(LOG_DOM_NAS, LOG_LVL_INFO, "command: %s", line);
+    for (int i = 0; i < MAX_UES; i++) {
+        struct ue *u = &g_ues[i];
+
+        if (!ue_selected(arg[1], u) || !reachable(u) || !u->supi[0])
+            continue;
+        if (seq && fc_hss_set_seq_he(&g_hss, u->supi, seq) != 0)
+            continue;
+        /* A new challenge, under a new ngKSI (send_auth picks it). */
+        u->auth = false;
+        u->reauth = true;
+        u->challenged = false;
+        send_auth(u);
+        if (u->challenged) {
+            sent++;
+        } else {                    /* no vector: the old context stays */
+            u->auth = true;
+            u->reauth = false;
+        }
+    }
+    reply("ok reauth %u ue", sent);
+}
+
 static void cmd_mute(char **arg, int na, const char *line, bool mute)
 {
     unsigned n = 0;
@@ -999,6 +1054,8 @@ static void command(char *line)
         cmd_modify(arg, na, orig);
     } else if (!strcmp(arg[0], "mute") || !strcmp(arg[0], "unmute")) {
         cmd_mute(arg, na, orig, arg[0][0] == 'm');
+    } else if (!strcmp(arg[0], "reauth")) {
+        cmd_reauth(arg, na, orig);
     } else {
         reply("err unknown");
     }
@@ -1060,16 +1117,68 @@ static int cmd_open(const char *path)
     return 0;
 }
 
+/* The per-UE SIP counters as one JSON object, written to PATH.tmp and
+ * renamed over PATH (mode 0644: counters only, no secret). */
+static int stats_write(const char *path)
+{
+    char tmp[4096];
+    FILE *f;
+    int fd, first = 1;
+
+    if (snprintf(tmp, sizeof(tmp), "%s.tmp", path) >= (int)sizeof(tmp))
+        return -1;
+    fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    if (fd < 0)
+        return -1;
+    (void)fchmod(fd, 0644);
+    f = fdopen(fd, "w");
+    if (!f) {
+        close(fd);
+        return -1;
+    }
+    fprintf(f, "{\"ims_expires\":%u,\"nas_resync\":%u,\"ues\":[",
+            (unsigned)g_ims_expires, g_nas_resync);
+    for (int i = 0; i < MAX_UES; i++) {
+        const struct ue *u = &g_ues[i];
+        char label[48];
+
+        if (!u->used)
+            continue;
+        if (u->sip.user[0])
+            snprintf(label, sizeof(label), "%s", u->sip.user);
+        else
+            snprintf(label, sizeof(label), "ue%u", u->idx);
+        fputs(first ? "" : ",", f);
+        first = 0;
+        fc_sip_stats_write(f, label, &u->sip);
+    }
+    fputs("]}\n", f);
+    if (fflush(f) != 0 || ferror(f)) {
+        fclose(f);
+        unlink(tmp);
+        return -1;
+    }
+    if (fclose(f) != 0 || rename(tmp, path) != 0) {
+        unlink(tmp);
+        return -1;
+    }
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     static const struct option longopts[] = {
         { "cmd-fifo", required_argument, NULL, 'c' },
+        { "ims-expires", required_argument, NULL, 'e' },
+        { "stats-file", required_argument, NULL, 's' },
+        { "initial-seq", required_argument, NULL, 'n' },
         { NULL, 0, NULL, 0 },
     };
     const char *addr = "127.0.0.1", *fifo = NULL;
     int port = 4997, opt;
     struct sockaddr_in sa;
     struct sigaction act;
+    uint64_t initial_seq = FC_SEQ_DEFAULT;
 
     while ((opt = getopt_long(argc, argv, "a:p:q", longopts, NULL)) != -1) {
         if (opt == 'a')
@@ -1080,13 +1189,35 @@ int main(int argc, char **argv)
             g_quiet = true;
         else if (opt == 'c')
             fifo = optarg;
-        else {
+        else if (opt == 'e') {
+            unsigned long v;
+
+            if (!parse_uint(optarg, FC_SIP_DEFAULT_EXPIRES, &v) || v < 1) {
+                fprintf(stderr, "fake_core: --ims-expires: 1..600000\n");
+                return 2;
+            }
+            g_ims_expires = (uint32_t)v;
+        } else if (opt == 's')
+            g_stats_path = optarg;
+        else if (opt == 'n') {
+            unsigned long v;
+
+            if (!parse_uint(optarg, FC_SEQ_MAX, &v) || v < 1) {
+                fprintf(stderr, "fake_core: --initial-seq: 1..%llu\n",
+                        (unsigned long long)FC_SEQ_MAX);
+                return 2;
+            }
+            initial_seq = v;
+        } else {
             fprintf(stderr,
-                    "usage: %s [-a ADDR] [-p PORT] [-q] [--cmd-fifo PATH]\n",
+                    "usage: %s [-a ADDR] [-p PORT] [-q] [--cmd-fifo PATH]"
+                    " [--ims-expires S] [--stats-file PATH]"
+                    " [--initial-seq N]\n",
                     argv[0]);
             return 2;
         }
     }
+    fc_hss_init(&g_hss, initial_seq);
     memset(&sa, 0, sizeof(sa));
     sa.sin_family = AF_INET;
     sa.sin_port = htons((uint16_t)port);
@@ -1154,6 +1285,10 @@ int main(int argc, char **argv)
         close(g_cmd_fd);
         if (g_cmd_made)
             unlink(g_cmd_path);
+    }
+    if (g_stats_path && stats_write(g_stats_path) < 0) {
+        perror("fake_core: --stats-file");
+        return 1;
     }
     return 0;
 }

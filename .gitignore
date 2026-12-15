@@ -3,9 +3,11 @@
 # make: header dependencies of the objects (-MMD)
 /src/**/*.d
 /virtuallte
+/virtuallte-usim
 
 # Unit-test binaries and macOS debug bundles
 /tests/*_test
+/tests/virtuallte-usim-test
 /tests/xfrm/esp_xfrm_driver
 **/*.dSYM/
 

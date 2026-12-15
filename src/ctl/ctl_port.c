@@ -74,6 +74,9 @@
  *   every client close (the only fd the port releases) re-attempts the
  *   spare and resumes the listener.
  */
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE             /* struct ucred (SO_PEERCRED) */
+#endif
 #include "ctl_port.h"
 
 #include "../common/log.h"
@@ -118,6 +121,11 @@ struct ctl_client {
     bool overflow;                /* gone because the output overflowed */
     bool eof;                     /* peer sent EOF (half-close or close) */
     atomic_bool gone;             /* written under g_lock, read anywhere */
+
+    /* set at accept, then read-only */
+    bool peer_ok;
+    uid_t peer_uid;
+    gid_t peer_gid;
 
     /* under out_lock */
     pthread_mutex_t out_lock;
@@ -347,6 +355,15 @@ void ctl_client_done(struct ctl_client *c)
         poke_io();
     if (wake)
         g_wake(g_wake_arg);
+}
+
+int ctl_client_peer(const struct ctl_client *c, uid_t *uid, gid_t *gid)
+{
+    if (!c->peer_ok)
+        return -ENOTCONN;
+    *uid = c->peer_uid;
+    *gid = c->peer_gid;
+    return 0;
 }
 
 bool ctl_client_gone(const struct ctl_client *c)
@@ -627,6 +644,23 @@ static void reap(void)
     }
 }
 
+/* The connecting process's uid and gid, as the kernel recorded them. */
+static int peer_ids(int fd, uid_t *uid, gid_t *gid)
+{
+#if defined(__linux__)
+    struct ucred cr;
+    socklen_t len = sizeof(cr);
+
+    if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &cr, &len) != 0 || len != sizeof(cr))
+        return -1;
+    *uid = cr.uid;
+    *gid = cr.gid;
+    return 0;
+#else
+    return getpeereid(fd, uid, gid);
+#endif
+}
+
 static void accept_clients(void)
 {
     static const char busy[] = "{\"event\":\"error\",\"code\":\"overloaded\"}\n";
@@ -695,6 +729,7 @@ static void accept_clients(void)
         }
         c->fd = fd;
         c->out = out;
+        c->peer_ok = peer_ids(fd, &c->peer_uid, &c->peer_gid) == 0;
         c->serial = ++g_serial;
         atomic_init(&c->gone, false);
         pthread_mutex_init(&c->out_lock, NULL);
