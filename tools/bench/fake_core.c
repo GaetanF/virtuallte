@@ -398,9 +398,9 @@ static uint32_t ul_count_of(const struct ue *u, uint8_t sn)
 }
 
 /* An uplink NAS message protected with the context of key (NIA2, TS 33.501
- * D.3, direction 0, bearer 1 as the daemon uses), at the UL NAS COUNT that
- * follows the last one seen: a replay or a count from the past fails. On
- * success the expected count moves past it. */
+ * D.3, direction 0, bearer 1 as the daemon uses), at exactly the UL NAS
+ * COUNT that follows the last one seen: a replay, a count from the past or
+ * one ahead fails. On success the expected count moves past it. */
 static bool ul_mac_ok(struct ue *u, const uint8_t *nas, size_t len,
                       const uint8_t key[16])
 {
@@ -409,6 +409,8 @@ static bool ul_mac_ok(struct ue *u, const uint8_t *nas, size_t len,
     if (len < 8 || nas[1] == 0)
         return false;
     count = ul_count_of(u, nas[6]);
+    if (count != u->ul_next)
+        return false;
     mac = (uint32_t)nas[2] << 24 | (uint32_t)nas[3] << 16 |
           (uint32_t)nas[4] << 8 | nas[5];
     if (ue_nas_compute_mac(UE_NIA2, count, 1, 0, key, nas + 6, len - 6) != mac)
@@ -816,7 +818,10 @@ static void serve(const uint8_t *wire, size_t n, const struct sockaddr_in *from)
      * if it passes the integrity check of the current context (4.4.4.2):
      * the new one is taken into use by the Security Mode Command only
      * (24501.txt:937, 5058). Other protected uplinks only move the
-     * expected UL NAS COUNT along (not checked). */
+     * expected UL NAS COUNT along (not checked). An RRC setup clears it
+     * and always leads to a new authentication; uplinks dropped before this
+     * point (a silenced core) are not counted, and a checked answer after
+     * them is then refused as ahead. */
     bool answer = (plain[2] == NAS_MSG_AUTHENTICATION_FAILURE ||
                    plain[2] == NAS_MSG_AUTHENTICATION_RESPONSE) && !u->auth &&
                   u->security;

@@ -326,7 +326,8 @@ class AuthTest(unittest.TestCase):
     def test_reauth_ul_count_checked(self):
         """The core checks the UL NAS COUNT of a re-authentication's
         answers: a replayed count (the one the registration's Security Mode
-        Complete used) is ignored; the Security Mode Complete under the new
+        Complete used) is ignored, and so is a count ahead of the next one
+        (it must be the next); the Security Mode Complete under the new
         context must start at 0 (TS 24.501 4.4.3.1: the counts of a new
         context start at 0)."""
         core = self.core()
@@ -343,6 +344,10 @@ class AuthTest(unittest.TestCase):
         self.assertIsNone(ue.recv_nas(0.5))
         self.assertIn("authentication response not under the current "
                       "context: ignored", core.log())
+        # A count ahead of the next one (1): no Security Mode Command.
+        ue.ul_count = 5
+        ue.send_ul(resp)
+        self.assertIsNone(ue.recv_nas(0.5))
         # The next count: answered.
         ue.ul_count = 1
         ue.send_ul(resp)
