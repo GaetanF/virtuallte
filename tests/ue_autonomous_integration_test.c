@@ -4598,9 +4598,11 @@ static void test_no_duplicate_on_unchanged_gen(void)
     close(lb.fd);
 }
 
+/* Registered with both sessions up: snapshot_matches() below asks for the
+ * IMS PDU too, and nothing answers it once the loopback stops pumping. */
 static bool registered_with_data(const struct loopback *lb)
 {
-    return lb->setup && lb->auth && lb->security && lb->internet;
+    return lb->setup && lb->auth && lb->security && both_up(lb);
 }
 
 /*
@@ -4646,13 +4648,21 @@ static void test_connect_after_refused_start_registers(void)
 /*
  * The network rejected the registration and MM is deregistered with the
  * USIM state open: a host CONNECT (radio on) must not start a new
- * registration. TS 24.501 §5.5.1.2.5 (#3/#6/#7: USIM invalid until switch
- * off or USIM removal) and the T3346 / T3502 back-off (§5.5.1.2.5,
- * §5.5.1.2.7 d) forbid it; only the registration the USIM gate dropped is
- * the host's to start again (review I1). The engine models neither T3346
- * nor T3502: the reject carries the IE, and what is checked is that the
- * CONNECT puts nothing on the radio (no RRCSetupRequest, no Registration
- * Request) while the timer would run.
+ * registration; only the registration the USIM gate dropped is the host's
+ * to start again (review I1). The loopback's reject comes before any
+ * security, so it is not integrity protected, and the UE applies 24.501 as
+ * this line models it, one reject each:
+ * - #3 (§5.3.20.2, 24501.txt:4351-4358): T3247, 5U3, the TA forbidden for
+ *   roaming, DEREGISTERED.LIMITED-SERVICE;
+ * - #22 with T3346 (§5.5.1.2.5): T3346 from the default range (the IE of
+ *   an unprotected reject is not used), the attempt counter reset,
+ *   DEREGISTERED.ATTEMPTING-REGISTRATION, the request kept for its expiry;
+ * - #111 (§5.5.1.2.7 d): the attempt counter set to 5, T3502,
+ *   DEREGISTERED.ATTEMPTING-REGISTRATION.
+ * The substate (and T3346's time left) is checked before the CONNECT, so
+ * the silence after it is the timer's or the limited service's; the
+ * CONNECT then puts nothing on the radio (no RRCSetupRequest, no
+ * Registration Request).
  */
 static bool rejected_deregistered(const struct loopback *lb)
 {
@@ -4671,8 +4681,11 @@ static bool registration_sent(const struct loopback *lb)
 
 static void connect_after_reject_sends_nothing(const char *what, int cause,
                                                int t3346, int t3502,
-                                               int rejects)
+                                               int rejects,
+                                               enum ue_mm_substate substate,
+                                               bool t3346_runs)
 {
+    struct ue_engine_diag diag;
     struct loopback lb = { .seq = 1, .sub = &default_subscriber, .auth_failure_cause = -1,
                            .reject_cause = cause, .reject_t3346 = t3346,
                            .reject_t3502 = t3502 };
@@ -4694,6 +4707,11 @@ static void connect_after_reject_sends_nothing(const char *what, int cause,
     assert(snap.radio_on && snap.mm_state == UE_MM_DEREGISTERED);
     assert(snap.mm_last_cause == UE_MM_CAUSE_REGISTRATION_REJECTED);
     assert(snap.mm_last_reject_cause_code == (uint32_t)cause);
+    assert(state_bridge_get_diag(&diag) == 0);
+    printf("  %s: substate %d, T3346 left %llu ms\n", what,
+           (int)snap.mm_substate, (unsigned long long)diag.t3346_left_ms);
+    assert(snap.mm_substate == substate);
+    assert(t3346_runs ? diag.t3346_left_ms > 0 : diag.t3346_left_ms == 0);
 
     setups = lb.setup_requests;
     regs = lb.registration_requests;
@@ -4715,22 +4733,28 @@ static void connect_after_reject_sends_nothing(const char *what, int cause,
 
 static void test_connect_after_reject_3_sends_nothing(void)
 {
-    /* #3 illegal UE: permanent, one attempt. */
-    connect_after_reject_sends_nothing("reject #3", 3, -1, -1, 1);
+    /* #3 illegal UE, not integrity protected: limited service. */
+    connect_after_reject_sends_nothing("reject #3", 3, -1, -1, 1,
+                                       UE_MM_SUB_LIMITED_SERVICE, false);
 }
 
 static void test_connect_while_t3346_sends_nothing(void)
 {
-    /* #22 congestion with T3346 = 1 min (GPRS timer 2: unit 001 = 1 min),
-     * every attempt: the engine's own retries (max 2) run out first. */
-    connect_after_reject_sends_nothing("T3346 (#22)", 22, 0x21, -1, 3);
+    /* #22 congestion with T3346 = 1 min in the IE (GPRS timer 2: unit 001
+     * = 1 min); unprotected, T3346 runs with a default-range value. */
+    connect_after_reject_sends_nothing("T3346 (#22)", 22, 0x21, -1, 1,
+                                       UE_MM_SUB_ATTEMPTING_REGISTRATION,
+                                       true);
 }
 
 static void test_connect_while_t3502_sends_nothing(void)
 {
     /* #111 protocol error, an abnormal case (§5.5.1.2.7 d), with T3502 =
-     * 12 min (unit 001 = 1 min, value 12): the attempts run out. */
-    connect_after_reject_sends_nothing("T3502 (#111)", 111, -1, 0x2c, 3);
+     * 12 min (unit 001 = 1 min, value 12) in the IE: the counter goes to 5
+     * at once, T3502 runs. */
+    connect_after_reject_sends_nothing("T3502 (#111)", 111, -1, 0x2c, 1,
+                                       UE_MM_SUB_ATTEMPTING_REGISTRATION,
+                                       false);
 }
 
 int main(void)
