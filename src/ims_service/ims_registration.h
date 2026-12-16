@@ -60,6 +60,26 @@ struct ims_reg_identity {
  * registration for whoever picks the next P-CSCF: the reason, with the
  * Retry-After duration when the 503 gave one.
  */
+/*
+ * Which kind of failure it was, read by whoever decides what to try next
+ * (another P-CSCF, a longer wait). TS 24.229 §5.1.1.2.1 gives every 4xx,
+ * 5xx or 6xx to a REGISTER without Retry-After the same RFC 5626 retry delay
+ * (24229a.txt:5149-5152): the class names the failure, it does not change
+ * that delay.
+ */
+enum ims_reg_class {
+    IMS_REG_CLASS_NONE = 0,         /* none, or the REGISTER never left the UE */
+    IMS_REG_CLASS_TRANSPORT,        /* Timer F, transport error: the P-CSCF */
+    IMS_REG_CLASS_AUTHENTICATION,   /* challenge not answerable, 403 after AKA */
+    IMS_REG_CLASS_TEMPORARY,        /* 5xx, 408, 480, 600, or a Retry-After */
+    IMS_REG_CLASS_PERMANENT,        /* any other final answer */
+    /* A request other than REGISTER refused for itself (an SMS, a call):
+     * never a failure of the registration, never counted by it. */
+    IMS_REG_CLASS_FUNCTIONAL,
+};
+
+const char *ims_reg_class_name(enum ims_reg_class c);
+
 enum ims_reg_loss_reason {
     IMS_REG_LOSS_NONE = 0,
     IMS_REG_LOSS_TIMEOUT,       /* Timer F (non-INVITE) or Timer B (INVITE) */
@@ -74,6 +94,7 @@ enum ims_reg_loss_reason {
 
 struct ims_reg_loss {
     enum ims_reg_loss_reason reason;
+    enum ims_reg_class cls;
     int status;                 /* final response status, 0: none */
     bool has_retry_after;
     uint32_t retry_after_s;
@@ -122,7 +143,22 @@ struct ims_registration {
     uint32_t granted_expires;
     uint64_t refresh_at_ms;
     uint64_t retry_at_ms;
+    /* Consecutive failed attempts (RFC 5626 §4.5 "consecutive-failures"):
+     * 0 after a 2xx. A REGISTER that never left the UE is none. */
     unsigned failures;
+    /* REGISTERs in a row that could not be built or handed over (no
+     * entropy, no transaction free): their own short delay, growing. */
+    unsigned local_failures;
+
+    /* Retry delay (RFC 5626 §4.5): base-time and max-time in ms, and the
+     * random source of the 50..100 % draw. Each registration has its own
+     * state (ims_reg_seed(), kept across ims_reg_reset()), so instances
+     * failing together do not retry together. */
+    uint32_t backoff_base_ms;
+    uint32_t backoff_max_ms;
+    uint64_t rng;
+    uint64_t (*random)(void *ud);       /* NULL: rng */
+    void *random_ud;
 
     int n_service_routes;
     char service_routes[IMS_REG_MAX_ROUTES][IMS_SIP_URI_MAX];
@@ -161,6 +197,29 @@ void ims_reg_identity_from_config(struct ims_reg_identity *id,
 void ims_reg_init(struct ims_registration *reg,
                   const struct ims_reg_identity *id);
 
+/* RFC 5626 §4.5 defaults (rfc5626.txt:1183-1201): base-time when every
+ * flow failed, and max-time. */
+#define IMS_REG_BACKOFF_BASE_MS     30000u
+#define IMS_REG_BACKOFF_MAX_MS    1800000u
+
+/* Seeds the retry delay's random draw (a process-wide source of entropy in
+ * the service; any value in tests: the same seed gives the same delays). */
+void ims_reg_seed(struct ims_registration *reg, uint64_t seed);
+/* Replaces the random source: fn returns 64 random bits (0 draws the
+ * shortest delay, UINT64_MAX the longest). NULL: back to the seeded one. */
+void ims_reg_set_random(struct ims_registration *reg,
+                        uint64_t (*fn)(void *ud), void *ud);
+
+#ifdef VLTE_TEST_HOOKS
+/*
+ * Test builds only: base-time and max-time of the retry delay, in ms, taken
+ * by every registration initialised after the call (0: the RFC 5626
+ * defaults). Lets a test that runs on the real clock see a back-off in
+ * seconds; the formula and the draw are unchanged.
+ */
+void ims_reg_test_set_backoff(uint32_t base_ms, uint32_t max_ms);
+#endif
+
 /* Start registering on a fresh binding (new Call-ID). */
 enum ims_reg_event ims_reg_start(struct ims_registration *reg,
                                  const uint8_t local_ip[4],
@@ -182,6 +241,11 @@ enum ims_reg_event ims_reg_on_response(struct ims_registration *reg,
 /* After a refused first transmission, a REGISTER is tried again this long
  * after (no SIP transaction ran: nothing to back off from). */
 #define IMS_REG_LOCAL_RETRY_MS 2000u
+/* A REGISTER that could not be built or handed to the engine is tried again
+ * after IMS_REG_LOCAL_RETRY_MS, doubled at each one in a row up to this:
+ * a cause that lasts (no identity, no entropy) never wakes the worker every
+ * two seconds. */
+#define IMS_REG_LOCAL_RETRY_MAX_MS 120000u
 
 /*
  * The REGISTER built last never left the UE (its first transmission was
@@ -227,6 +291,14 @@ struct ims_req_end {
  */
 bool ims_reg_loss_of_request(const struct ims_req_end *end,
                              struct ims_reg_loss *out);
+
+/*
+ * The class of that end: the loss's (transport, temporary) when it loses
+ * the binding, FUNCTIONAL for any other final answer of 300 or more (the
+ * request refused for itself: never a registration failure), NONE for a
+ * 2xx and for an end the UE made or that never left.
+ */
+enum ims_reg_class ims_reg_class_of_request(const struct ims_req_end *end);
 
 /*
  * The contact is no longer bound: an initial registration with a new

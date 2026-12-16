@@ -12,8 +12,6 @@
 #include "../ue_engine/ue_nas_security.h"
 #include "ims_digest.h"
 
-#define IMS_REG_BACKOFF_BASE_MS   5000u
-#define IMS_REG_BACKOFF_MAX_MS  120000u
 #define IMS_REG_MAX_AUTH_ROUNDS     2
 
 static void forget_public_ids(struct ims_registration *reg);
@@ -165,25 +163,86 @@ out:
     return rc;
 }
 
-static uint64_t backoff_ms(unsigned failures)
-{
-    uint64_t ms = IMS_REG_BACKOFF_BASE_MS;
+#ifdef VLTE_TEST_HOOKS
+static uint32_t g_test_backoff_base_ms, g_test_backoff_max_ms;
 
-    while (failures-- > 1 && ms < IMS_REG_BACKOFF_MAX_MS)
-        ms *= 2;
-    return ms > IMS_REG_BACKOFF_MAX_MS ? IMS_REG_BACKOFF_MAX_MS : ms;
+void ims_reg_test_set_backoff(uint32_t base_ms, uint32_t max_ms)
+{
+    g_test_backoff_base_ms = base_ms;
+    g_test_backoff_max_ms = max_ms;
+}
+#endif
+
+/* splitmix64: any state, a seed of 1, 2, 3... included, gives independent
+ * looking draws. Not for secrets: a retry delay only. */
+static uint64_t draw(struct ims_registration *reg)
+{
+    uint64_t z;
+
+    if (reg->random)
+        return reg->random(reg->random_ud);
+    z = (reg->rng += 0x9e3779b97f4a7c15ull);
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ull;
+    z = (z ^ (z >> 27)) * 0x94d049bb133111ebull;
+    return z ^ (z >> 31);
 }
 
-static void enter_backoff(struct ims_registration *reg, uint64_t now_ms)
+/* Uniform in [lo, hi] (hi - lo < 2^32): 0 draws lo, UINT64_MAX hi. */
+static uint64_t uniform(struct ims_registration *reg, uint64_t lo, uint64_t hi)
 {
-    reg->failures++;
-    reg->state = IMS_REG_BACKOFF;
-    reg->retry_at_ms = now_ms + backoff_ms(reg->failures);
+    uint64_t span = hi - lo + 1;
+
+    return lo + (((draw(reg) >> 32) * span) >> 32);
+}
+
+/*
+ * RFC 5626 §4.5 (rfc5626.txt:1193, 1203-1207):
+ * W = min(max-time, base-time * 2^consecutive-failures), the delay drawn
+ * uniformly in 50..100 % of W. consecutive-failures counts the failure
+ * just made: the first retry comes 30 to 60 s after the first failure
+ * (rfc5626.txt:1213-1216).
+ */
+static uint64_t retry_delay_ms(struct ims_registration *reg)
+{
+    uint64_t w = reg->backoff_base_ms;
+    unsigned n = reg->failures;
+
+    while (n-- > 0 && w < reg->backoff_max_ms)
+        w *= 2;
+    if (w > reg->backoff_max_ms)
+        w = reg->backoff_max_ms;
+    return uniform(reg, (w + 1) / 2, w);
+}
+
+/* No binding and nothing in flight: the routes and identities go. */
+static void forget_binding(struct ims_registration *reg)
+{
     reg->refresh_at_ms = 0;
     reg->have_challenge = false;
     reg->n_service_routes = 0;
     reg->n_paths = 0;
     forget_public_ids(reg);
+}
+
+/* A failed attempt: counted, the next initial registration after the
+ * retry delay. */
+static void enter_backoff(struct ims_registration *reg, uint64_t now_ms)
+{
+    reg->failures++;
+    reg->state = IMS_REG_BACKOFF;
+    reg->retry_at_ms = now_ms + retry_delay_ms(reg);
+    forget_binding(reg);
+}
+
+/* Nothing left the UE: no failure counted, a short delay of its own. */
+static uint64_t local_delay_ms(struct ims_registration *reg)
+{
+    uint64_t ms = IMS_REG_LOCAL_RETRY_MS;
+    unsigned n = reg->local_failures++;
+
+    while (n-- > 0 && ms < IMS_REG_LOCAL_RETRY_MAX_MS)
+        ms *= 2;
+    return ms < IMS_REG_LOCAL_RETRY_MAX_MS ? ms : IMS_REG_LOCAL_RETRY_MAX_MS;
 }
 
 /* Returns -1, with no Call-ID and no From tag, when entropy fails. */
@@ -437,6 +496,14 @@ void ims_reg_init(struct ims_registration *reg,
 {
     memset(reg, 0, sizeof(*reg));
     reg->id = *id;
+    reg->backoff_base_ms = IMS_REG_BACKOFF_BASE_MS;
+    reg->backoff_max_ms = IMS_REG_BACKOFF_MAX_MS;
+#ifdef VLTE_TEST_HOOKS
+    if (g_test_backoff_base_ms)
+        reg->backoff_base_ms = g_test_backoff_base_ms;
+    if (g_test_backoff_max_ms)
+        reg->backoff_max_ms = g_test_backoff_max_ms;
+#endif
     if (id->impu[0])
         snprintf(reg->registered_uri, sizeof(reg->registered_uri), "<%s>", id->impu);
     pick_public_uri(reg);
@@ -444,14 +511,31 @@ void ims_reg_init(struct ims_registration *reg,
 
 void ims_reg_reset(struct ims_registration *reg)
 {
-    struct ims_reg_identity id = reg->id;
-    uint32_t binding = reg->binding;
-    struct ims_reg_loss loss = reg->loss;
+    struct ims_registration keep = *reg;
 
-    ims_reg_init(reg, &id);
-    /* Bindings keep counting, and the last loss stays readable. */
-    reg->binding = binding;
-    reg->loss = loss;
+    ims_reg_init(reg, &keep.id);
+    /* Bindings keep counting, and the last loss stays readable. The random
+     * source goes on: a reset never replays the same delays. */
+    reg->binding = keep.binding;
+    reg->loss = keep.loss;
+    reg->backoff_base_ms = keep.backoff_base_ms;
+    reg->backoff_max_ms = keep.backoff_max_ms;
+    reg->rng = keep.rng;
+    reg->random = keep.random;
+    reg->random_ud = keep.random_ud;
+    secure_zero(&keep.id, sizeof(keep.id));
+}
+
+void ims_reg_seed(struct ims_registration *reg, uint64_t seed)
+{
+    reg->rng = seed;
+}
+
+void ims_reg_set_random(struct ims_registration *reg,
+                        uint64_t (*fn)(void *ud), void *ud)
+{
+    reg->random = fn;
+    reg->random_ud = ud;
 }
 
 enum ims_reg_event ims_reg_start(struct ims_registration *reg,
@@ -467,8 +551,11 @@ enum ims_reg_event ims_reg_start(struct ims_registration *reg,
              local_ip[0], local_ip[1], local_ip[2], local_ip[3], local_port,
              reg->id.mmtel ? k_mmtel_tag : "");
     if (new_binding(reg) != 0) {
-        /* Nothing goes out; the attempt is retried at the backoff deadline. */
-        enter_backoff(reg, now_ms);
+        /* Nothing goes out: no failure of the network, tried again after
+         * the local delay. */
+        reg->state = IMS_REG_BACKOFF;
+        reg->retry_at_ms = now_ms + local_delay_ms(reg);
+        forget_binding(reg);
         return IMS_REG_EV_FAILED;
     }
     reg->n_service_routes = 0;
@@ -654,6 +741,7 @@ static enum ims_reg_event on_success(struct ims_registration *reg,
     reg->refresh_at_ms = now_ms + (uint64_t)(exp - lead) * 1000u;
     reg->state = IMS_REG_REGISTERED;
     reg->failures = 0;
+    reg->local_failures = 0;
     reg->auth_rounds = 0;
     reg->retry_at_ms = 0;
 
@@ -671,17 +759,52 @@ static enum ims_reg_event on_success(struct ims_registration *reg,
     return IMS_REG_EV_REGISTERED;
 }
 
-/* Why a REGISTER failed, kept as the binding's loss (its effect is the
- * back-off, as before). */
+/* The REGISTER left the UE and the engine reported how it ended. */
+static bool register_left(const struct ims_reg_response *rsp)
+{
+    return rsp->status != 0 || rsp->outcome == IMS_SIP_OUTCOME_TIMEOUT ||
+           rsp->outcome == IMS_SIP_OUTCOME_TRANSPORT;
+}
+
+/*
+ * The class of a REGISTER that failed (it left the UE). Read before the
+ * failure clears the challenge: a 403 is an authentication failure only
+ * when it answers a response to a challenge of this attempt (TS 24.229
+ * §5.1.1.5.1, 24229a.txt:5489-5490); on an unchallenged REGISTER it is one
+ * of the 4xx below.
+ */
+static enum ims_reg_class register_class(const struct ims_registration *reg,
+                                         const struct ims_reg_response *rsp)
+{
+    int st = rsp->status;
+
+    if (st == 0)
+        return IMS_REG_CLASS_TRANSPORT;
+    if (st == 401 || (st == 403 && reg->have_challenge))
+        return IMS_REG_CLASS_AUTHENTICATION;
+    /* 408, 480 and every 5xx say the server, not the request, failed; 600
+     * is one of the answers after which an initial registration may be
+     * tried again (24229a.txt:5125); a Retry-After says when to come back
+     * (24229a.txt:5134-5135). */
+    if (st == 408 || st == 480 || (st >= 500 && st < 600) || st == 600 ||
+        rsp->has_retry_after)
+        return IMS_REG_CLASS_TEMPORARY;
+    return IMS_REG_CLASS_PERMANENT;
+}
+
+/* Why a REGISTER failed, kept as the binding's loss, with its class. */
 static void register_loss(struct ims_registration *reg,
                           const struct ims_reg_response *rsp)
 {
     struct ims_reg_loss *l = &reg->loss;
+    enum ims_reg_class cls = register_left(rsp) ? register_class(reg, rsp)
+                                                : IMS_REG_CLASS_NONE;
 
     memset(l, 0, sizeof(*l));
     l->on_register = true;
     l->binding = reg->binding;
     l->status = rsp->status;
+    l->cls = cls;
     if (rsp->status == 0)
         /* Only an end the engine reported as such is a timeout or a
          * transport error; anything else (never handed to the engine,
@@ -698,6 +821,30 @@ static void register_loss(struct ims_registration *reg,
         l->has_retry_after = true;
         l->retry_after_s = rsp->retry_after_s;
     }
+}
+
+/*
+ * A REGISTER that never left the UE (not built, no transaction free): no
+ * SIP transaction failed, so no failure is counted and nothing is known of
+ * the P-CSCF. A refresh keeps its binding and comes again after the local
+ * delay; an initial attempt starts over after it (its reason is kept).
+ */
+static enum ims_reg_event register_not_sent(struct ims_registration *reg,
+                                            const struct ims_reg_response *rsp,
+                                            uint64_t now_ms)
+{
+    uint64_t at = now_ms + local_delay_ms(reg);
+
+    if (reg->state == IMS_REG_REFRESHING) {
+        reg->state = IMS_REG_REGISTERED;
+        reg->refresh_at_ms = at;
+        return IMS_REG_EV_NONE;
+    }
+    register_loss(reg, rsp);
+    reg->state = IMS_REG_BACKOFF;
+    reg->retry_at_ms = at;
+    forget_binding(reg);
+    return IMS_REG_EV_FAILED;
 }
 
 enum ims_reg_event ims_reg_on_response(struct ims_registration *reg,
@@ -731,10 +878,15 @@ enum ims_reg_event ims_reg_on_response(struct ims_registration *reg,
         return IMS_REG_EV_DEREGISTERED;
     }
 
-    LOG_WRN(IMS, "IMS REGISTER %s (status %d), retry later",
-            rsp->status ? "rejected" : "unanswered", rsp->status);
+    if (!register_left(rsp))
+        return register_not_sent(reg, rsp, now_ms);
+    reg->local_failures = 0;
     register_loss(reg, rsp);
     enter_backoff(reg, now_ms);
+    LOG_WRN(IMS, "IMS REGISTER %s (status %d, %s), initial registration in "
+            "%llu ms", rsp->status ? "rejected" : "unanswered", rsp->status,
+            ims_reg_class_name(reg->loss.cls),
+            (unsigned long long)(reg->retry_at_ms - now_ms));
     return IMS_REG_EV_FAILED;
 }
 
@@ -772,6 +924,37 @@ uint32_t ims_reg_binding(const struct ims_registration *reg)
     return ims_reg_is_registered(reg) ? reg->binding : 0;
 }
 
+const char *ims_reg_class_name(enum ims_reg_class c)
+{
+    switch (c) {
+    case IMS_REG_CLASS_NONE:           return "no class";
+    case IMS_REG_CLASS_TRANSPORT:      return "transport";
+    case IMS_REG_CLASS_AUTHENTICATION: return "authentication";
+    case IMS_REG_CLASS_TEMPORARY:      return "temporary";
+    case IMS_REG_CLASS_PERMANENT:      return "permanent";
+    case IMS_REG_CLASS_FUNCTIONAL:     return "functional";
+    }
+    return "?";
+}
+
+/* A loss of the binding through a request: the P-CSCF did not answer, or
+ * the network asked for a new registration. */
+static enum ims_reg_class loss_class(enum ims_reg_loss_reason r)
+{
+    switch (r) {
+    case IMS_REG_LOSS_TIMEOUT:
+    case IMS_REG_LOSS_TRANSPORT:
+        return IMS_REG_CLASS_TRANSPORT;
+    case IMS_REG_LOSS_NONE:
+    case IMS_REG_LOSS_NOT_SENT:
+        return IMS_REG_CLASS_NONE;
+    case IMS_REG_LOSS_REJECTED:
+        return IMS_REG_CLASS_PERMANENT;
+    default:
+        return IMS_REG_CLASS_TEMPORARY;
+    }
+}
+
 bool ims_reg_loss_of_request(const struct ims_req_end *end,
                              struct ims_reg_loss *out)
 {
@@ -785,15 +968,18 @@ bool ims_reg_loss_of_request(const struct ims_req_end *end,
         if (end->provisional || !end->sent)
             return false;
         out->reason = IMS_REG_LOSS_TIMEOUT;
+        out->cls = IMS_REG_CLASS_TRANSPORT;
         return true;
     case IMS_SIP_OUTCOME_TRANSPORT:
         /* A fatal transport error in the same states (5954, 5956). */
         if (end->provisional)
             return false;
         out->reason = IMS_REG_LOSS_TRANSPORT;
+        out->cls = IMS_REG_CLASS_TRANSPORT;
         return true;
     case IMS_SIP_OUTCOME_RESPONSE:
         out->status = end->status;
+        out->cls = IMS_REG_CLASS_TEMPORARY;
         if (end->status == 504 && end->restoration) {
             /* S-CSCF restoration (5936-5946). */
             out->reason = IMS_REG_LOSS_RESTORATION;
@@ -818,6 +1004,17 @@ bool ims_reg_loss_of_request(const struct ims_req_end *end,
     }
 }
 
+enum ims_reg_class ims_reg_class_of_request(const struct ims_req_end *end)
+{
+    struct ims_reg_loss loss;
+
+    if (ims_reg_loss_of_request(end, &loss))
+        return loss.cls;
+    if (end->outcome == IMS_SIP_OUTCOME_RESPONSE && end->status >= 300)
+        return IMS_REG_CLASS_FUNCTIONAL;
+    return IMS_REG_CLASS_NONE;
+}
+
 enum ims_reg_event ims_reg_invalidate(struct ims_registration *reg,
                                       const struct ims_reg_loss *why,
                                       uint64_t now_ms)
@@ -828,6 +1025,8 @@ enum ims_reg_event ims_reg_invalidate(struct ims_registration *reg,
     if (!ims_reg_is_registered(reg) || why->binding != reg->binding)
         return IMS_REG_EV_NONE;
     reg->loss = *why;
+    if (reg->loss.cls == IMS_REG_CLASS_NONE)
+        reg->loss.cls = loss_class(why->reason);
     /* "Not bound to any public user identity" (24229a.txt:5958): the
      * binding is gone, an initial registration (new Call-ID) follows at the
      * back-off deadline. */
@@ -845,16 +1044,10 @@ enum ims_reg_event ims_reg_tick(struct ims_registration *reg, uint64_t now_ms)
         reg->auth_rounds = 0;
         return IMS_REG_EV_SEND;
     }
-    if (reg->state == IMS_REG_BACKOFF && now_ms >= reg->retry_at_ms) {
-        unsigned failures = reg->failures;
-        enum ims_reg_event ev = ims_reg_start(reg, reg->local_ip,
-                                              reg->local_port, now_ms);
-        /* A retry that failed again (no entropy) keeps its count, so the
-         * backoff keeps growing. */
-        if (ev != IMS_REG_EV_FAILED)
-            reg->failures = failures;
-        return ev;
-    }
+    /* The failure count goes on across the new attempt (ims_reg_start
+     * leaves it), until a 2xx. */
+    if (reg->state == IMS_REG_BACKOFF && now_ms >= reg->retry_at_ms)
+        return ims_reg_start(reg, reg->local_ip, reg->local_port, now_ms);
     return IMS_REG_EV_NONE;
 }
 

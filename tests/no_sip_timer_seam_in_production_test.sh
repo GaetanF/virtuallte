@@ -6,7 +6,8 @@
 # does not link), against a test binary that must carry the override: a
 # check that cannot see the seam where it is proves nothing where it is not.
 # Usage: tests/no_sip_timer_seam_in_production_test.sh \
-#            src/ims_service/ims_sip_engine.o tests/ims_sip_tools_test
+#            src/ims_service/ims_sip_engine.o tests/ims_sip_tools_test \
+#            [src/ims_service/ims_registration.o tests/ims_sip_recovery_test]
 set -u
 
 obj=${1:?usage: $0 src/ims_service/ims_sip_engine.o tests/ims_sip_tools_test}
@@ -45,3 +46,37 @@ for sym in $seam g_test_timers test_apply_timers; do
     fi
 done
 echo "PASS $0: $seam in the test build $test_bin, none of $seam, g_test_timers, test_apply_timers in $obj (ims_sip_engine_create present)"
+
+# The registration's retry delay (RFC 5626 base-time and max-time) has a
+# test seam as well, ims_reg_test_set_backoff: the same check on the
+# daemon's object of the registration, against a test binary that uses it.
+reg_obj=${3:-}
+reg_test=${4:-}
+[ -n "$reg_obj" ] || exit 0
+reg_seam=ims_reg_test_set_backoff
+for f in "$reg_obj" "$reg_test"; do
+    if [ ! -f "$f" ]; then
+        echo "FAIL $0: $f not found (it must be built first)"
+        exit 1
+    fi
+done
+if ! printf '%s\n' "$(nm "$reg_test")" | grep -q "$reg_seam"; then
+    echo "FAIL $0: no $reg_seam in $reg_test: the check cannot see the seam"
+    exit 1
+fi
+if ! syms=$(nm "$reg_obj"); then
+    echo "FAIL $0: nm $reg_obj failed"
+    exit 1
+fi
+if ! printf '%s\n' "$syms" | grep -q ims_reg_init; then
+    echo "FAIL $0: no ims_reg_init in $reg_obj: nothing checked"
+    exit 1
+fi
+for sym in $reg_seam g_test_backoff_base_ms g_test_backoff_max_ms; do
+    n=$(printf '%s\n' "$syms" | grep -c "$sym" || true)
+    if [ "$n" != 0 ]; then
+        echo "FAIL $0: $reg_obj has $n $sym symbol(s)"
+        exit 1
+    fi
+done
+echo "PASS $0: $reg_seam in the test build $reg_test, none of $reg_seam, g_test_backoff_base_ms, g_test_backoff_max_ms in $reg_obj (ims_reg_init present)"

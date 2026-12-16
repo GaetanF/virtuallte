@@ -17,6 +17,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/random.h>
 #include <time.h>
 
 #include "../common/log.h"
@@ -565,6 +566,24 @@ static void apply_pdu_state(struct ims_service *svc,
         send_register(svc);
 }
 
+/*
+ * The seed of this instance's retry delays: from the system entropy, so
+ * that instances failing together draw apart. A delay is no secret: when
+ * entropy fails, the clock and the instance's address still differ
+ * between instances.
+ */
+static uint64_t retry_seed(const struct ims_service *svc)
+{
+    uint64_t seed;
+
+    if (getentropy(&seed, sizeof(seed)) == 0)
+        return seed;
+    LOG_WRN(IMS, "IMS: no system entropy for the retry delays, seeded from "
+            "the clock");
+    return ims_service_now_ms() ^ (uint64_t)(uintptr_t)svc ^
+           ((uint64_t)clock() << 32);
+}
+
 void ims_service_notify_locked(struct ims_service *svc)
 {
     if (svc->notify_cb)
@@ -719,8 +738,9 @@ static void apply_loss(struct ims_service *svc, bool stopping)
     if (refreshing)
         ims_sip_engine_abandon(svc->engine, on_register_response);
     LOG_INF(IMS, "IMS registration lost: %s%s on a request from the "
-            "registered contact, initial registration in %llu ms",
+            "registered contact (%s), initial registration in %llu ms",
             loss_name(loss.reason), loss.status ? "" : " (no response)",
+            ims_reg_class_name(svc->reg.loss.cls),
             (unsigned long long)(svc->reg.retry_at_ms > now_ms()
                                      ? svc->reg.retry_at_ms - now_ms() : 0));
 }
@@ -930,6 +950,7 @@ int ims_service_init(struct ims_service **out,
     ims_sms_tracker_init(&svc->sms_tracker);
     ims_reg_identity_from_config(&id, cfg);
     ims_reg_init(&svc->reg, &id);
+    ims_reg_seed(&svc->reg, retry_seed(svc));
     pthread_mutex_init(&svc->lock, NULL);
     /* Deadlines on the monotonic clock: a wall-clock step neither delays the
      * SIP timers nor turns every timed wait into an immediate timeout. */

@@ -30,6 +30,19 @@ static const struct ims_sip_test_timers k_timers = {
     .t1_ms = 50, .t2_ms = 400, .timeout_ms = 64 * 50,
 };
 
+/*
+ * The retry delay on the same scale: base-time 1 s instead of RFC 5626's
+ * 30 s, so W is 2 s after one failure and the first retry comes 1 to 2 s
+ * after it. The formula and the draw are the product's.
+ */
+#define TEST_BACKOFF_BASE_MS 1000u
+#define TEST_BACKOFF_MAX_MS 60000u
+#define FIRST_RETRY_MIN_MS (TEST_BACKOFF_BASE_MS)
+#define FIRST_RETRY_MAX_MS (2 * TEST_BACKOFF_BASE_MS)
+
+/* When the last loss was seen (wait_lost, answer_loses). */
+static uint64_t g_lost_at;
+
 /* [SCA-len=0] SUBMIT: 01 MR=00 DA-len=0b 91 (+33611223344) PID DCS UDL "hi" */
 static const uint8_t k_sms[] = {0x00, 0x01, 0x00, 0x0b, 0x91, 0x33, 0x16,
                                 0x21, 0x32, 0x43, 0xf4, 0x00, 0x00, 0x02,
@@ -71,6 +84,7 @@ static struct ims_service *start(struct sip_peer *peer, bool voice,
     struct ims_service *svc;
 
     ims_sip_engine_test_set_timers(&k_timers);
+    ims_reg_test_set_backoff(TEST_BACKOFF_BASE_MS, TEST_BACKOFF_MAX_MS);
     assert(ue_instance_config_set_defaults(&cfg) == 0);
     cfg.voice.enabled = voice;
     assert(ims_service_init(&svc, &cfg) == 0);
@@ -89,6 +103,7 @@ static void finish(struct ims_service *svc)
 {
     ims_service_destroy(svc);
     ims_sip_engine_test_set_timers(NULL);
+    ims_reg_test_set_backoff(0, 0);
 }
 
 /* The SMS result, waiting up to timeout_ms for it to be final. */
@@ -144,7 +159,8 @@ static void test_local_send_failure_mo_sms(void)
 
 /*
  * An initial REGISTER the uplink refuses: tried again IMS_REG_LOCAL_RETRY_MS
- * later with no failure counted (the back-off would wait 5 s).
+ * later with no failure counted (a counted failure would wait 50..100 % of
+ * the retry delay's W, and be counted).
  */
 static void test_local_send_failure_initial_register(void)
 {
@@ -254,7 +270,8 @@ static uint64_t wait_lost(struct ims_service *svc, uint64_t from,
                           unsigned max_ms)
 {
     assert(wait_until(not_registered, svc, (int)max_ms) == 0);
-    return test_now_ms() - from;
+    g_lost_at = test_now_ms();
+    return g_lost_at - from;
 }
 
 static uint32_t submit_sms(struct ims_service *svc)
@@ -265,26 +282,28 @@ static uint32_t submit_sms(struct ims_service *svc)
     return ref;
 }
 
-/* Back-off of a first failure (5 s) and a margin for the REGISTER. */
-#define FIRST_BACKOFF_MS 5000u
-
 /*
  * After a loss: exactly one initial REGISTER, on a new Call-ID, follows
- * through the back-off, and the service is registered again. `n_before`
- * REGISTER transactions were seen before the loss.
+ * through the back-off (a first failure: 50..100 % of W, the loss seen up
+ * to a few ms after it happened), and the service is registered again.
+ * `n_before` REGISTER transactions were seen before the loss.
  */
 static void expect_one_initial_register(struct sip_peer *peer,
                                         struct ims_service *svc,
                                         int n_before, const char *old_call_id)
 {
     struct peer_txn txn;
-    uint64_t end = test_now_ms() + FIRST_BACKOFF_MS + 1500;
+    uint64_t end = test_now_ms() + FIRST_RETRY_MAX_MS + 1500;
 
     while (peer_count(peer, "REGISTER") < n_before + 1) {
         assert(test_now_ms() < end);
         ms_sleep(10);
     }
     assert(peer_txn(peer, "REGISTER", n_before, &txn) == 0);
+    printf("  initial REGISTER %lld ms after the loss was seen\n",
+           (long long)txn.first_ms - (long long)g_lost_at);
+    assert(txn.first_ms + 100 >= g_lost_at + FIRST_RETRY_MIN_MS);
+    assert(txn.first_ms <= g_lost_at + FIRST_RETRY_MAX_MS + 500);
     assert(strcmp(txn.call_id, old_call_id) != 0);
     assert(wait_until(is_registered, svc, 1000) == 0);
     ms_sleep(300);
@@ -343,10 +362,12 @@ static bool invite_answer_loses(struct sip_peer *peer, struct ims_service *svc,
     assert(cause == (uint32_t)rule.code);
     end = test_now_ms() + 500;
     while (test_now_ms() < end)
-        if (!ims_service_registered(svc))
+        if (!ims_service_registered(svc)) {
+            g_lost_at = test_now_ms();
             return true;
-        else
+        } else {
             ms_sleep(5);
+        }
     assert(info(svc).failures == 0 && peer_count(peer, "REGISTER") == regs);
     return false;
 }
@@ -532,6 +553,7 @@ static void test_loss_abandons_the_refresh_in_flight(void)
     uint64_t lost_at;
 
     ims_sip_engine_test_set_timers(&k_timers);
+    ims_reg_test_set_backoff(TEST_BACKOFF_BASE_MS, TEST_BACKOFF_MAX_MS);
     assert(ue_instance_config_set_defaults(&cfg) == 0);
     assert(ims_service_init(&svc, &cfg) == 0);
     peer_init(&peer, svc);
@@ -588,10 +610,12 @@ static bool answer_loses(struct sip_peer *peer, struct ims_service *svc,
     assert(sms_result(svc, ref, 1000) == IMS_SMS_RESULT_SEND_FAILED);
     end = test_now_ms() + 500;
     while (test_now_ms() < end)
-        if (!ims_service_registered(svc))
+        if (!ims_service_registered(svc)) {
+            g_lost_at = test_now_ms();
             return true;
-        else
+        } else {
             ms_sleep(5);
+        }
     assert(info(svc).failures == 0 && peer_count(peer, "REGISTER") == regs);
     return false;
 }
@@ -646,6 +670,10 @@ static void test_503_retry_after_threshold(void)
     i = info(svc);
     assert(i.loss.reason == IMS_REG_LOSS_UNAVAILABLE &&
            i.loss.has_retry_after && i.loss.retry_after_s == 33);
+    /* The initial REGISTER goes to the same P-CSCF after the retry delay
+     * (1..2 s here), not after the 33 s: the Retry-After of a request
+     * other than REGISTER is kept for the choice of the next P-CSCF, it
+     * is not applied to this one yet. */
     expect_one_initial_register(&peer, svc, 1, reg0.call_id);
 
     /* With a comment and parameters: the delta-seconds is what counts. */
@@ -866,6 +894,73 @@ static void test_late_outcome_does_not_invalidate_new_binding(void)
     printf("test_late_outcome_does_not_invalidate_new_binding: ok\n");
 }
 
+/* ------------------------------------------------------------------------ */
+/* answers to REGISTER                                                       */
+/* ------------------------------------------------------------------------ */
+
+/* A service on the scaled clocks whose REGISTERs the peer answers by the
+ * rules given (in order); the PDU not up yet. */
+static struct ims_service *start_scripted(struct sip_peer *peer, bool voice,
+                                          const struct peer_rule *rules,
+                                          size_t n)
+{
+    struct ims_service *svc = start(peer, voice, 0, false);
+
+    peer_script_clear(peer);
+    for (size_t k = 0; k < n; k++)
+        peer_script(peer, &rules[k]);
+    return svc;
+}
+
+static int register_count_at_least(struct sip_peer *peer, int n,
+                                   unsigned max_ms)
+{
+    uint64_t end = test_now_ms() + max_ms;
+
+    while (peer_count(peer, "REGISTER") < n) {
+        if (test_now_ms() >= end)
+            return -1;
+        ms_sleep(5);
+    }
+    return 0;
+}
+
+/*
+ * IMS disabled while a retry is pending: the IMS PDU session goes (that is
+ * what disabling IMS does to the service), and with it the retry. Nothing
+ * is sent at the time it would have come, nor later; a new session
+ * registers at once.
+ */
+static void test_disabled_ims_no_register_during_backoff(void)
+{
+    static struct sip_peer peer;
+    const struct peer_rule rules[] = {
+        { .method = "REGISTER", .count = 1, .act = PEER_ACT_RESPOND,
+          .code = 500 },
+        { .method = "REGISTER", .act = PEER_ACT_ACCEPT },
+    };
+    struct ims_service *svc = start_scripted(&peer, false, rules, 2);
+    uint64_t t0;
+
+    peer_activate(&peer);
+    assert(register_count_at_least(&peer, 1, 2000) == 0);
+    ms_sleep(100);
+    assert(peer_answered(&peer, "REGISTER", 500) == 1);
+    assert(!ims_service_registered(svc) && info(svc).failures == 1);
+    ims_service_set_pdu_active(svc, false, NULL, false, NULL);
+    t0 = test_now_ms();
+    ms_sleep(FIRST_RETRY_MAX_MS + 1500);
+    printf("  IMS PDU released during the retry delay: %d REGISTER in "
+           "%llu ms\n", peer_count(&peer, "REGISTER"),
+           (unsigned long long)(test_now_ms() - t0));
+    assert(peer_count(&peer, "REGISTER") == 1);
+    peer_activate(&peer);
+    assert(wait_until(is_registered, svc, 1000) == 0);
+    assert(peer_count(&peer, "REGISTER") == 2);
+    finish(svc);
+    printf("test_disabled_ims_no_register_during_backoff: ok\n");
+}
+
 /* RECOVERY_TESTS="name,name": only those (a reproduction, one at a time). */
 static bool selected(const char *name)
 {
@@ -904,6 +999,7 @@ int main(void)
     RUN(test_504_restoration_invalidates);
     RUN(test_timer_b_invalidates);
     RUN(test_late_outcome_does_not_invalidate_new_binding);
+    RUN(test_disabled_ims_no_register_during_backoff);
     printf("ims_sip_recovery_test: OK\n");
     return 0;
 }

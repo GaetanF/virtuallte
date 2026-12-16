@@ -93,6 +93,29 @@ static struct ims_reg_response response(int status, uint32_t expires)
     return r;
 }
 
+/* The random source forced to its ends: the shortest, the longest delay. */
+static uint64_t draw_min(void *ud)
+{
+    (void)ud;
+    return 0;
+}
+
+static uint64_t draw_max(void *ud)
+{
+    (void)ud;
+    return UINT64_MAX;
+}
+
+/* RFC 5626 §4.5 upper bound after `failures` consecutive failures. */
+static uint64_t upper_wait(unsigned failures)
+{
+    uint64_t w = IMS_REG_BACKOFF_BASE_MS;
+
+    while (failures-- > 0 && w < IMS_REG_BACKOFF_MAX_MS)
+        w *= 2;
+    return w < IMS_REG_BACKOFF_MAX_MS ? w : IMS_REG_BACKOFF_MAX_MS;
+}
+
 static void test_identity(void)
 {
     struct ue_instance_config cfg;
@@ -434,20 +457,24 @@ static void test_backoff(void)
     uint64_t at;
 
     ims_reg_init(&reg, &id);
+    /* The shortest draw: 50 % of W, W = 60 s after one failure, 120 s
+     * after two (RFC 5626 §4.5). */
+    ims_reg_set_random(&reg, draw_min, NULL);
     ims_reg_start(&reg, IP, 5062, 0);
     assert(ims_reg_build_request(&reg, &req) == 0);
     snprintf(first, sizeof(first), "%s", req.req.call_id);
+    r.outcome = IMS_SIP_OUTCOME_TIMEOUT;
     assert(ims_reg_on_response(&reg, &r, 0) == IMS_REG_EV_FAILED);
     assert(!ims_reg_is_registered(&reg));
-    assert(ims_reg_next_deadline(&reg, &at) && at == 5000);
-    assert(ims_reg_tick(&reg, 4999) == IMS_REG_EV_NONE);
-    assert(ims_reg_tick(&reg, 5000) == IMS_REG_EV_SEND);
+    assert(ims_reg_next_deadline(&reg, &at) && at == 30000);
+    assert(ims_reg_tick(&reg, 29999) == IMS_REG_EV_NONE);
+    assert(ims_reg_tick(&reg, 30000) == IMS_REG_EV_SEND);
     assert(ims_reg_build_request(&reg, &req) == 0);
     assert(strcmp(req.req.call_id, first) != 0 && req.req.cseq == 1);
 
     r = response(403, 0);
-    assert(ims_reg_on_response(&reg, &r, 5000) == IMS_REG_EV_FAILED);
-    assert(ims_reg_next_deadline(&reg, &at) && at == 5000 + 10000);
+    assert(ims_reg_on_response(&reg, &r, 30000) == IMS_REG_EV_FAILED);
+    assert(ims_reg_next_deadline(&reg, &at) && at == 30000 + 60000);
 
     /* A successful registration resets the backoff. */
     assert(ims_reg_tick(&reg, at) == IMS_REG_EV_SEND);
@@ -458,6 +485,7 @@ static void test_backoff(void)
     /* A failed refresh drops the binding and retries from scratch. */
     assert(ims_reg_tick(&reg, reg.refresh_at_ms) == IMS_REG_EV_SEND);
     r = response(0, 0);
+    r.outcome = IMS_SIP_OUTCOME_TIMEOUT;
     assert(ims_reg_on_response(&reg, &r, 0) == IMS_REG_EV_FAILED);
     assert(!ims_reg_is_registered(&reg) && reg.n_service_routes == 0);
 }
@@ -556,6 +584,7 @@ static void test_invalidate(void)
     uint64_t at;
 
     registered(&reg, 1000, first);
+    ims_reg_set_random(&reg, draw_min, NULL);
     b = ims_reg_binding(&reg);
     assert(b != 0 && reg.n_service_routes == 1);
     why.binding = b;
@@ -565,15 +594,18 @@ static void test_invalidate(void)
            reg.loss.status == 503 && reg.loss.has_retry_after &&
            reg.loss.retry_after_s == 40 && !reg.loss.on_register &&
            reg.loss.binding == b);
-    /* Through the back-off (first failure: 5 s), routes forgotten. */
+    /* Through the back-off (first failure, the shortest draw: 30 s; the
+     * Retry-After of a request other than REGISTER is not applied here),
+     * routes forgotten, the class beside the reason. */
     assert(reg.failures == 1 && reg.n_service_routes == 0);
-    assert(ims_reg_next_deadline(&reg, &at) && at == 2000 + 5000);
+    assert(reg.loss.cls == IMS_REG_CLASS_TEMPORARY);
+    assert(ims_reg_next_deadline(&reg, &at) && at == 2000 + 30000);
 
     /* Idempotent: a second failure of the same binding changes nothing. */
     why.reason = IMS_REG_LOSS_TIMEOUT;
     assert(ims_reg_invalidate(&reg, &why, 2500) == IMS_REG_EV_NONE);
     assert(reg.failures == 1 && reg.loss.reason == IMS_REG_LOSS_UNAVAILABLE);
-    assert(ims_reg_next_deadline(&reg, &at) && at == 7000);
+    assert(ims_reg_next_deadline(&reg, &at) && at == 32000);
 
     /* The initial registration: a new Call-ID, a new binding. */
     assert(ims_reg_tick(&reg, at) == IMS_REG_EV_SEND);
@@ -640,23 +672,33 @@ static void test_register_failure_reason(void)
     assert(!ims_reg_is_registered(&reg) && reg.failures == 1);
     assert(reg.loss.reason == IMS_REG_LOSS_TIMEOUT && reg.loss.on_register &&
            reg.loss.status == 0 && reg.loss.binding == b);
+    assert(reg.loss.cls == IMS_REG_CLASS_TRANSPORT);
 
     /* A REGISTER that could not be handed to the engine (no UAC slot free,
-     * not built): the service feeds a zeroed response. Its effect is the
-     * same as before, but it is no timeout of the P-CSCF. */
+     * not built): the service feeds a zeroed response. It never left: no
+     * failure counted, a refresh keeps its binding, and on an initial
+     * attempt it is no timeout of the P-CSCF either. */
     registered(&reg, 0, cid);
     assert(ims_reg_tick(&reg, reg.refresh_at_ms) == IMS_REG_EV_SEND);
     {
         struct ims_reg_response none;
+        struct ims_reg_identity id = identity();
 
         memset(&none, 0, sizeof(none));
+        assert(ims_reg_on_response(&reg, &none, 0) == IMS_REG_EV_NONE);
+        assert(ims_reg_is_registered(&reg) && reg.failures == 0);
+        assert(reg.loss.reason == IMS_REG_LOSS_NONE);
+
+        ims_reg_init(&reg, &id);
+        assert(ims_reg_start(&reg, IP, 5062, 0) == IMS_REG_EV_SEND);
         assert(ims_reg_on_response(&reg, &none, 0) == IMS_REG_EV_FAILED);
-        assert(!ims_reg_is_registered(&reg) && reg.failures == 1);
+        assert(!ims_reg_is_registered(&reg) && reg.failures == 0);
         assert(reg.loss.on_register && reg.loss.status == 0);
         assert(reg.loss.reason != IMS_REG_LOSS_TIMEOUT &&
                reg.loss.reason != IMS_REG_LOSS_TRANSPORT &&
                reg.loss.reason != IMS_REG_LOSS_NONE);
-        assert(reg.loss.reason == IMS_REG_LOSS_NOT_SENT);
+        assert(reg.loss.reason == IMS_REG_LOSS_NOT_SENT &&
+               reg.loss.cls == IMS_REG_CLASS_NONE);
     }
 
     registered(&reg, 0, cid);
@@ -1248,8 +1290,9 @@ static void test_backoff_retry_recovers(void)
     assert(g_rand_calls == 0);
 }
 
-/* The retry path keeps counting, so the backoff grows against a
- * source that stays broken. */
+/* Without entropy nothing is built, so nothing leaves: no failure of the
+ * network is counted, but the local delay grows against a source that
+ * stays broken (2, 4, 8 s...), so it never wakes the worker every 2 s. */
 static void test_backoff_grows_without_entropy(void)
 {
     struct ims_reg_identity id = identity();
@@ -1259,15 +1302,23 @@ static void test_backoff_grows_without_entropy(void)
     ims_reg_init(&reg, &id);
     g_entropy_fail = true;
     assert(ims_reg_start(&reg, IP, 5062, 1000) == IMS_REG_EV_FAILED);
-    assert(reg.failures == 1 && reg.retry_at_ms == 1000 + 5000);
-    assert(ims_reg_tick(&reg, 6000) == IMS_REG_EV_FAILED);
+    assert(reg.failures == 0 && reg.retry_at_ms == 1000 + 2000);
+    assert(ims_reg_tick(&reg, 3000) == IMS_REG_EV_FAILED);
     assert(reg.state == IMS_REG_BACKOFF);
-    assert(reg.failures == 2 && reg.retry_at_ms == 6000 + 10000);
-    assert(ims_reg_tick(&reg, 16000) == IMS_REG_EV_FAILED);
-    assert(reg.failures == 3 && reg.retry_at_ms == 16000 + 20000);
+    assert(reg.failures == 0 && reg.retry_at_ms == 3000 + 4000);
+    assert(ims_reg_tick(&reg, 7000) == IMS_REG_EV_FAILED);
+    assert(reg.failures == 0 && reg.retry_at_ms == 7000 + 8000);
+    for (int k = 0; k < 10; k++)
+        assert(ims_reg_tick(&reg, reg.retry_at_ms) == IMS_REG_EV_FAILED);
+    assert(reg.failures == 0);
+    {
+        uint64_t at = reg.retry_at_ms;
 
-    g_entropy_fail = false;
-    assert(ims_reg_tick(&reg, 36000) == IMS_REG_EV_SEND);
+        assert(ims_reg_tick(&reg, at) == IMS_REG_EV_FAILED);
+        assert(reg.retry_at_ms == at + IMS_REG_LOCAL_RETRY_MAX_MS);
+        g_entropy_fail = false;
+        assert(ims_reg_tick(&reg, reg.retry_at_ms) == IMS_REG_EV_SEND);
+    }
     assert(g_rand_calls == 0);
 }
 
@@ -1299,9 +1350,11 @@ static void test_no_entropy_no_cnonce(void)
     assert(ims_reg_build_request(&reg, &req) == -1);
     assert(g_rand_calls == 0);
 
-    /* The service reports the unsent request as unanswered: backoff. */
+    /* The service reports the unsent request: tried again after the local
+     * delay, no failure counted. */
     assert(ims_reg_on_response(&reg, &none, 0) == IMS_REG_EV_FAILED);
-    assert(reg.state == IMS_REG_BACKOFF);
+    assert(reg.state == IMS_REG_BACKOFF && reg.failures == 0);
+    assert(reg.retry_at_ms == IMS_REG_LOCAL_RETRY_MS);
 }
 
 /* A challenge without qop takes no cnonce, so draws nothing. */
@@ -1324,6 +1377,380 @@ static void test_no_qop_draws_no_cnonce(void)
            !strstr(req.authorization, "qop"));
 }
 
+
+/* ------------------------------------------------------------------------ */
+/* failure classes and the retry delay                                       */
+/* ------------------------------------------------------------------------ */
+
+
+/* A new initial attempt at `now` that fails with `status` (0: Timer F);
+ * returns the delay to the next one. */
+static uint64_t fail_attempt(struct ims_registration *reg, uint64_t now,
+                             int status)
+{
+    struct ims_reg_request req;
+    struct ims_reg_response r = response(status, 0);
+    uint64_t at;
+
+    if (reg->state == IMS_REG_BACKOFF)
+        assert(ims_reg_tick(reg, now) == IMS_REG_EV_SEND);
+    else if (reg->state == IMS_REG_IDLE)
+        assert(ims_reg_start(reg, IP, 5062, now) == IMS_REG_EV_SEND);
+    assert(ims_reg_build_request(reg, &req) == 0);
+    if (status == 0)
+        r.outcome = IMS_SIP_OUTCOME_TIMEOUT;
+    assert(ims_reg_on_response(reg, &r, now) == IMS_REG_EV_FAILED);
+    assert(ims_reg_next_deadline(reg, &at) && at >= now);
+    return at - now;
+}
+
+/*
+ * RFC 5626 §4.5 (rfc5626.txt:1193): "W = min (max-time, (base-time * (2 ^
+ * consecutive-failures)))", base-time 30 s when every flow failed, max-time
+ * 1800 s (1183-1201), the delay "a uniform random time between 50 and 100%
+ * of the upper-bound wait time" (1205-1207); "the first retry happens
+ * somewhere between 30 and 60 seconds after the failure of the first
+ * registration request" (1213-1216): consecutive-failures counts the
+ * failure just made. n = 0..8 below is the index of the failure (n + 1
+ * failures in a row): W = 60, 120, 240, 480, 960, then 1800 s. A 2xx resets
+ * the count. The same seed gives the same delays, another seed others.
+ */
+static void test_backoff_sequence_bounds(void)
+{
+    static const int statuses[] = { 0, 500, 503, 408, 404, 0, 504, 480, 600 };
+    struct ims_reg_identity id = identity();
+    struct ims_registration reg, again, other;
+    uint64_t now = 1000, d[9], w;
+    int n;
+
+    ims_reg_init(&reg, &id);
+    ims_reg_seed(&reg, 42);
+    for (n = 0; n < 9; n++) {
+        d[n] = fail_attempt(&reg, now, statuses[n]);
+        w = upper_wait((unsigned)n + 1);
+        printf("  failure n=%d (status %d): W %llu ms, delay %llu ms\n", n,
+               statuses[n], (unsigned long long)w, (unsigned long long)d[n]);
+        assert(reg.failures == (unsigned)n + 1);
+        assert(w == (n < 5 ? 60000ull << n : 1800000ull));
+        assert(d[n] >= w / 2 && d[n] <= w);
+        now += d[n];
+    }
+    /* A 2xx: back to the first delay. */
+    assert(ims_reg_tick(&reg, now) == IMS_REG_EV_SEND);
+    {
+        struct ims_reg_response ok = response(200, 3600);
+
+        assert(ims_reg_on_response(&reg, &ok, now) == IMS_REG_EV_REGISTERED);
+    }
+    assert(reg.failures == 0);
+    ims_reg_reset(&reg);
+    w = fail_attempt(&reg, now, 500);
+    assert(reg.failures == 1 && w >= 30000 && w <= 60000);
+
+    /* The ends of the draw, exactly. */
+    for (n = 0; n < 9; n++) {
+        uint64_t t = 0;
+
+        ims_reg_init(&reg, &id);
+        ims_reg_set_random(&reg, draw_min, NULL);
+        for (int k = 0; k <= n; k++)
+            t += (w = fail_attempt(&reg, t, 500));
+        assert(w == upper_wait((unsigned)n + 1) / 2);
+        ims_reg_set_random(&reg, draw_max, NULL);
+        ims_reg_reset(&reg);
+        for (int k = 0; k <= n; k++)
+            t += (w = fail_attempt(&reg, t, 500));
+        assert(w == upper_wait((unsigned)n + 1));
+    }
+
+    /* A reset (PDU gone) goes on with the draw: it never replays the
+     * delays the instance already drew. */
+    {
+        struct ims_registration a, b;
+        uint64_t a1, a2, b1;
+
+        ims_reg_init(&a, &id);
+        ims_reg_seed(&a, 5);
+        ims_reg_init(&b, &id);
+        ims_reg_seed(&b, 5);
+        a1 = fail_attempt(&a, 0, 500);
+        ims_reg_reset(&a);
+        a2 = fail_attempt(&a, 0, 500);
+        b1 = fail_attempt(&b, 0, 500);
+        assert(a1 == b1 && a2 != a1);
+    }
+
+    /* Seeded: the same seed, the same delays; another seed, others. */
+    ims_reg_init(&again, &id);
+    ims_reg_seed(&again, 42);
+    ims_reg_init(&other, &id);
+    ims_reg_seed(&other, 43);
+    now = 1000;
+    {
+        int same = 0;
+
+        for (n = 0; n < 9; n++) {
+            uint64_t a = fail_attempt(&again, now, statuses[n]);
+            uint64_t b = fail_attempt(&other, now, statuses[n]);
+
+            assert(a == d[n]);
+            same += a == b;
+            now += a > b ? a : b;
+        }
+        assert(same < 3);
+    }
+}
+
+/*
+ * 100 instances, each seeded apart (seeds 1..100: neighbouring seeds, the
+ * hardest case for the draw), fail at the same instant. Their next
+ * attempts must not come together. A delay is drawn in [W/2, W], a window
+ * W/2 wide, so the spread can never reach W: asserted is a spread of at
+ * least 0.45 W (90 % of the window; for 100 independent uniform draws the
+ * chance of less is 100 * 0.9^99 - 99 * 0.9^100, about 3e-4, and the seeds
+ * are fixed, so the run is deterministic) and at least 20 instances in each
+ * third of the window (no clustering). Again after a second failure.
+ */
+static void test_100_instances_desynchronised(void)
+{
+    struct ims_reg_identity id = identity();
+    static struct ims_registration regs[100];
+    uint64_t now = 5000;
+
+    for (int i = 0; i < 100; i++) {
+        ims_reg_init(&regs[i], &id);
+        ims_reg_seed(&regs[i], (uint64_t)i + 1);
+    }
+    for (unsigned round = 1; round <= 2; round++) {
+        uint64_t w = upper_wait(round), lo = UINT64_MAX, hi = 0;
+        int third[3] = { 0, 0, 0 };
+
+        for (int i = 0; i < 100; i++) {
+            uint64_t d = fail_attempt(&regs[i], now, 503);
+            int k;
+
+            assert(d >= w / 2 && d <= w);
+            lo = d < lo ? d : lo;
+            hi = d > hi ? d : hi;
+            k = (int)((d - w / 2) * 3 / (w / 2 + 1));
+            third[k]++;
+            /* All retried at the same instant below, as the worst case. */
+        }
+        printf("  100 instances, failure %u: W %llu ms, attempts spread over "
+               "%llu ms (%llu..%llu), thirds %d/%d/%d\n", round,
+               (unsigned long long)w, (unsigned long long)(hi - lo),
+               (unsigned long long)lo, (unsigned long long)hi, third[0],
+               third[1], third[2]);
+        assert(hi - lo >= w * 45 / 100);
+        assert(third[0] >= 20 && third[1] >= 20 && third[2] >= 20);
+        now += w;
+    }
+}
+
+/*
+ * A REGISTER that never left the UE (not built, no transaction free: the
+ * service reports a zeroed end) is no failure: no class, the count of
+ * failures unchanged, so the next real failure's delay is the one it would
+ * have been. It is tried again after a local delay that grows while the
+ * cause lasts. A refresh that cannot leave keeps its binding.
+ */
+static void test_local_send_failure_moves_no_counter(void)
+{
+    struct ims_reg_identity id = identity();
+    struct ims_registration reg;
+    struct ims_reg_response none;
+    uint64_t now = 0, at;
+    char cid[64];
+
+    memset(&none, 0, sizeof(none));
+    ims_reg_init(&reg, &id);
+    ims_reg_set_random(&reg, draw_max, NULL);
+    now += fail_attempt(&reg, now, 500);
+    now += fail_attempt(&reg, now, 0);
+    assert(reg.failures == 2);
+
+    assert(ims_reg_tick(&reg, now) == IMS_REG_EV_SEND);
+    assert(ims_reg_on_response(&reg, &none, now) == IMS_REG_EV_FAILED);
+    assert(reg.failures == 2 && reg.state == IMS_REG_BACKOFF);
+    assert(reg.loss.reason == IMS_REG_LOSS_NOT_SENT &&
+           reg.loss.cls == IMS_REG_CLASS_NONE);
+    assert(ims_reg_next_deadline(&reg, &at) &&
+           at == now + IMS_REG_LOCAL_RETRY_MS);
+    now = at;
+    assert(ims_reg_tick(&reg, now) == IMS_REG_EV_SEND);
+    none.outcome = IMS_SIP_OUTCOME_LOCAL;
+    assert(ims_reg_on_response(&reg, &none, now) == IMS_REG_EV_FAILED);
+    assert(reg.failures == 2);
+    assert(ims_reg_next_deadline(&reg, &at) &&
+           at == now + 2 * IMS_REG_LOCAL_RETRY_MS);
+    now = at;
+    /* The third failure in a row: n as if nothing had happened between. */
+    assert(fail_attempt(&reg, now, 500) == upper_wait(3));
+    assert(reg.failures == 3 && reg.loss.cls == IMS_REG_CLASS_TEMPORARY);
+
+    /* A refresh that cannot leave: still registered, nothing counted. */
+    registered(&reg, 0, cid);
+    assert(ims_reg_tick(&reg, reg.refresh_at_ms) == IMS_REG_EV_SEND);
+    now = reg.refresh_at_ms;
+    none.outcome = IMS_SIP_OUTCOME_NONE;
+    assert(ims_reg_on_response(&reg, &none, 3000000) == IMS_REG_EV_NONE);
+    assert(ims_reg_is_registered(&reg) && reg.failures == 0);
+    assert(ims_reg_next_deadline(&reg, &at) &&
+           at == 3000000 + IMS_REG_LOCAL_RETRY_MS);
+    (void)now;
+}
+
+static struct ims_req_end req_end(enum ims_sip_outcome o, int status,
+                                  bool invite)
+{
+    struct ims_req_end e = { .outcome = o, .status = status, .invite = invite,
+                             .sent = true };
+
+    return e;
+}
+
+/*
+ * A request other than REGISTER refused for itself (an SMS or a call
+ * answered 4xx, 6xx, or a 5xx that is no 503) is a functional error: never
+ * a loss, never a failure of the registration, no counter moves, no delay.
+ * Only the ends that lose the binding have the registration's classes.
+ */
+static void test_functional_error_no_backoff(void)
+{
+    static const int codes[] = { 400, 403, 404, 408, 480, 486, 488, 500, 504,
+                                 600, 603, 606 };
+    struct ims_registration reg;
+    struct ims_reg_loss loss;
+    struct ims_req_end e;
+    char cid[64];
+    uint64_t refresh, at;
+
+    registered(&reg, 0, cid);
+    refresh = reg.refresh_at_ms;
+    for (size_t k = 0; k < sizeof(codes) / sizeof(codes[0]); k++) {
+        for (int inv = 0; inv < 2; inv++) {
+            e = req_end(IMS_SIP_OUTCOME_RESPONSE, codes[k], inv);
+            assert(ims_reg_class_of_request(&e) == IMS_REG_CLASS_FUNCTIONAL);
+            assert(!ims_reg_loss_of_request(&e, &loss));
+            loss.binding = ims_reg_binding(&reg);
+            assert(ims_reg_invalidate(&reg, &loss, 10) == IMS_REG_EV_NONE);
+        }
+    }
+    assert(ims_reg_is_registered(&reg) && reg.failures == 0);
+    assert(reg.loss.reason == IMS_REG_LOSS_NONE);
+    assert(ims_reg_next_deadline(&reg, &at) && at == refresh);
+
+    e = req_end(IMS_SIP_OUTCOME_RESPONSE, 200, false);
+    assert(ims_reg_class_of_request(&e) == IMS_REG_CLASS_NONE);
+    e = req_end(IMS_SIP_OUTCOME_LOCAL, 0, false);
+    e.sent = false;
+    assert(ims_reg_class_of_request(&e) == IMS_REG_CLASS_NONE);
+    e = req_end(IMS_SIP_OUTCOME_ABANDONED, 0, true);
+    assert(ims_reg_class_of_request(&e) == IMS_REG_CLASS_NONE);
+    /* The ends that lose the binding: the registration's classes. */
+    e = req_end(IMS_SIP_OUTCOME_TIMEOUT, 0, false);
+    assert(ims_reg_class_of_request(&e) == IMS_REG_CLASS_TRANSPORT);
+    e = req_end(IMS_SIP_OUTCOME_RESPONSE, 503, false);
+    assert(ims_reg_class_of_request(&e) == IMS_REG_CLASS_TEMPORARY);
+    assert(ims_reg_loss_of_request(&e, &loss) &&
+           loss.cls == IMS_REG_CLASS_TEMPORARY);
+    loss.binding = ims_reg_binding(&reg);
+    assert(ims_reg_invalidate(&reg, &loss, 10) == IMS_REG_EV_FAILED);
+    assert(reg.failures == 1 && reg.loss.cls == IMS_REG_CLASS_TEMPORARY);
+}
+
+/* The class a REGISTER's final answer gets, on a fresh initial attempt. */
+static enum ims_reg_class register_answer_class(int status, bool retry_after)
+{
+    struct ims_reg_identity id = identity();
+    struct ims_registration reg;
+    struct ims_reg_response r = response(status, 0);
+
+    ims_reg_init(&reg, &id);
+    assert(ims_reg_start(&reg, IP, 5062, 0) == IMS_REG_EV_SEND);
+    if (status == 0)
+        r.outcome = IMS_SIP_OUTCOME_TIMEOUT;
+    r.has_retry_after = retry_after;
+    r.retry_after_s = retry_after ? 10 : 0;
+    assert(ims_reg_on_response(&reg, &r, 0) == IMS_REG_EV_FAILED);
+    assert(reg.failures == 1 && reg.loss.on_register);
+    return reg.loss.cls;
+}
+
+/*
+ * 24229a.txt:5489-5490: a 403 to the REGISTER that answered a challenge
+ * means the authentication failed ("consider the registration to have
+ * failed"); 5125: after a 403 to an initial registration the UE "may
+ * attempt to perform initial registration again", through the retry delay
+ * of every 4xx without Retry-After (5149-5152). So the class is
+ * authentication when a challenge was answered in this attempt, permanent
+ * on an unchallenged REGISTER, and the delay is the same. The other
+ * answers' classes as recorded.
+ */
+static void test_initial_register_403_is_authentication_class(void)
+{
+    struct ims_reg_identity id = identity();
+    struct ims_registration reg;
+    struct ims_reg_request req;
+    struct ims_reg_response r = challenge(true);
+    uint64_t at;
+
+    ims_reg_init(&reg, &id);
+    ims_reg_set_random(&reg, draw_min, NULL);
+    assert(ims_reg_start(&reg, IP, 5062, 0) == IMS_REG_EV_SEND);
+    assert(ims_reg_build_request(&reg, &req) == 0);
+    assert(ims_reg_on_response(&reg, &r, 0) == IMS_REG_EV_SEND);
+    assert(ims_reg_build_request(&reg, &req) == 0);
+    assert(!strstr(req.authorization, "response=\"\""));
+    r = response(403, 0);
+    assert(ims_reg_on_response(&reg, &r, 0) == IMS_REG_EV_FAILED);
+    assert(!ims_reg_is_registered(&reg) && reg.failures == 1);
+    assert(reg.loss.cls == IMS_REG_CLASS_AUTHENTICATION &&
+           reg.loss.status == 403 && reg.loss.on_register);
+    assert(ims_reg_next_deadline(&reg, &at) && at == upper_wait(1) / 2);
+
+    /* Unchallenged: a 4xx like the others. */
+    assert(register_answer_class(403, false) == IMS_REG_CLASS_PERMANENT);
+    /* The other answers. */
+    assert(register_answer_class(0, false) == IMS_REG_CLASS_TRANSPORT);
+    assert(register_answer_class(401, false) == IMS_REG_CLASS_AUTHENTICATION);
+    assert(register_answer_class(408, false) == IMS_REG_CLASS_TEMPORARY);
+    assert(register_answer_class(480, false) == IMS_REG_CLASS_TEMPORARY);
+    assert(register_answer_class(500, false) == IMS_REG_CLASS_TEMPORARY);
+    assert(register_answer_class(503, false) == IMS_REG_CLASS_TEMPORARY);
+    assert(register_answer_class(504, false) == IMS_REG_CLASS_TEMPORARY);
+    assert(register_answer_class(600, false) == IMS_REG_CLASS_TEMPORARY);
+    assert(register_answer_class(404, true) == IMS_REG_CLASS_TEMPORARY);
+    assert(register_answer_class(603, true) == IMS_REG_CLASS_TEMPORARY);
+    assert(register_answer_class(400, false) == IMS_REG_CLASS_PERMANENT);
+    assert(register_answer_class(404, false) == IMS_REG_CLASS_PERMANENT);
+    assert(register_answer_class(420, false) == IMS_REG_CLASS_PERMANENT);
+    assert(register_answer_class(302, false) == IMS_REG_CLASS_PERMANENT);
+    assert(register_answer_class(603, false) == IMS_REG_CLASS_PERMANENT);
+    assert(register_answer_class(606, false) == IMS_REG_CLASS_PERMANENT);
+}
+
+/*
+ * IMS disabled (its PDU session released: the service resets the
+ * registration) while a retry is pending: the deadline goes with it, and
+ * nothing is sent at the time it would have come.
+ */
+static void test_disabled_ims_no_register_during_backoff(void)
+{
+    struct ims_reg_identity id = identity();
+    struct ims_registration reg;
+    uint64_t d, at;
+
+    ims_reg_init(&reg, &id);
+    d = fail_attempt(&reg, 0, 503);
+    assert(reg.state == IMS_REG_BACKOFF);
+    ims_reg_reset(&reg);
+    assert(reg.state == IMS_REG_IDLE && !ims_reg_next_deadline(&reg, &at));
+    assert(ims_reg_tick(&reg, d) == IMS_REG_EV_NONE);
+    assert(ims_reg_tick(&reg, d + IMS_REG_BACKOFF_MAX_MS) == IMS_REG_EV_NONE);
+    assert(reg.state == IMS_REG_IDLE);
+}
+
 int main(void)
 {
     test_home_domain();
@@ -1341,6 +1768,12 @@ int main(void)
     test_challenge_loop_and_mac();
     test_deregistration();
     test_sms_addressing();
+    test_backoff_sequence_bounds();
+    test_100_instances_desynchronised();
+    test_local_send_failure_moves_no_counter();
+    test_functional_error_no_backoff();
+    test_initial_register_403_is_authentication_class();
+    test_disabled_ims_no_register_during_backoff();
     if (probe_entropy_seam()) {
         test_no_entropy_fails_explicitly();
         test_no_entropy_no_half_binding();
