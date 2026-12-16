@@ -1569,6 +1569,132 @@ static void test_ims_flap_between_polls_seen(void)
     printf("test_ims_flap_between_polls_seen: ok\n");
 }
 
+/* ------------------------------------------------------------------------ */
+/* nothing replayed; a transaction keeps its timers through an outage        */
+/* ------------------------------------------------------------------------ */
+
+static int peer_down(void *ud)
+{
+    return peer_link_down(ud);
+}
+
+/*
+ * A MESSAGE leaves, then the radio is lost (its answer lost with it) for
+ * longer than its Timer F: the SMS fails, the binding is lost (the request
+ * left the registered contact), and when the access returns only the
+ * initial registration leaves. The MESSAGE is never sent again: one
+ * transaction at the P-CSCF.
+ */
+static void test_message_expired_during_outage_not_resent(void)
+{
+    static struct sip_peer peer;
+    struct ims_service *svc = start(&peer, false, 0, true);
+    struct peer_txn msg;
+    uint32_t ref;
+
+    peer_script(&peer, &(struct peer_rule){ .method = "MESSAGE",
+                                            .act = PEER_ACT_ACCEPT });
+    peer_radio_down_after(&peer, "MESSAGE", 1);
+    ref = submit_sms(svc);
+    assert(wait_until(peer_down, &peer, 1000) == 0);
+    peer_push_access(&peer, false);
+    assert(sms_result(svc, ref, k_timers.timeout_ms + 1000) ==
+           IMS_SMS_RESULT_SEND_FAILED);
+    assert(wait_until(not_registered, svc, 1000) == 0);
+    assert(info(svc).loss.reason == IMS_REG_LOSS_TIMEOUT);
+    peer_radio(&peer, true);
+    assert(register_count_at_least(&peer, 2, IMS_REG_RETURN_SPREAD_MS +
+                                             FIRST_RETRY_MAX_MS + 800) == 0);
+    assert(wait_until(is_registered, svc, 1000) == 0);
+    ms_sleep(1000);
+    assert(peer_txn(&peer, "MESSAGE", 0, &msg) == 0);
+    printf("  MESSAGE expired during the outage: %d transaction(s), %u "
+           "datagram(s) held\n", peer_count(&peer, "MESSAGE"), peer_held(&peer));
+    assert(peer_count(&peer, "MESSAGE") == 1 && msg.sends == 1);
+    finish(svc);
+    printf("test_message_expired_during_outage_not_resent: ok\n");
+}
+
+/*
+ * The same for a call: the INVITE leaves, the radio is lost past its Timer
+ * B. The call is released, and nothing dials it again: one INVITE, one
+ * call in the list.
+ */
+static void test_invite_expired_during_outage_no_duplicate_call(void)
+{
+    static struct sip_peer peer;
+    struct ims_service *svc = start(&peer, true, 0, true);
+    struct ims_call_info list[4];
+    uint32_t id, cause = 0;
+    size_t n;
+
+    peer_radio_down_after(&peer, "INVITE", 1);
+    id = dial(svc);
+    assert(wait_until(peer_down, &peer, 1000) == 0);
+    peer_push_access(&peer, false);
+    assert(call_released(svc, id, k_timers.timeout_ms + 1000, &cause));
+    assert(wait_until(not_registered, svc, 1000) == 0);
+    peer_radio(&peer, true);
+    assert(wait_until(is_registered, svc, IMS_REG_RETURN_SPREAD_MS +
+                                          FIRST_RETRY_MAX_MS + 1500) == 0);
+    ms_sleep(1000);
+    n = ims_service_call_list(svc, list, 4, NULL);
+    printf("  INVITE expired during the outage: cause %u, %d INVITE(s), %zu "
+           "call(s) listed\n", cause, peer_count(&peer, "INVITE"), n);
+    assert(peer_count(&peer, "INVITE") == 1);
+    for (size_t k = 0; k < n; k++)
+        assert(list[k].id == id && list[k].state == IMS_CALL_RELEASED);
+    finish(svc);
+    printf("test_invite_expired_during_outage_no_duplicate_call: ok\n");
+}
+
+/*
+ * RFC 3261's own timers (T1 500 ms): a refresh leaves, the radio is lost
+ * for 1 s (its 200 lost, its first retransmission held), then comes back.
+ * The transaction was never suspended: its next retransmission (1.5 s
+ * after it began) reaches the P-CSCF and gets the 200 again. One refresh
+ * transaction, one binding, nothing sent anew, nothing counted.
+ */
+static void test_register_in_flight_survives_short_outage(void)
+{
+    static const struct ims_sip_test_timers rfc = {
+        .t1_ms = 500, .t2_ms = 4000, .timeout_ms = 64 * 500,
+    };
+    static struct sip_peer peer;
+    struct ue_instance_config cfg;
+    struct ims_service *svc;
+    struct peer_txn t1;
+
+    ims_sip_engine_test_set_timers(&rfc);
+    assert(ue_instance_config_set_defaults(&cfg) == 0);
+    assert(ims_service_init(&svc, &cfg) == 0);
+    peer_init(&peer, svc);
+    peer_script(&peer, &(struct peer_rule){ .method = "REGISTER",
+                                            .act = PEER_ACT_ACCEPT,
+                                            .expires_s = 8 });
+    peer_activate(&peer);
+    assert(wait_until(is_registered, svc, 3000) == 0);
+    peer_radio_down_after(&peer, "REGISTER", 1);
+    assert(wait_until(peer_down, &peer, 6000) == 0);
+    peer_push_access(&peer, false);
+    ms_sleep(1000);
+    peer_radio(&peer, true);
+    assert(wait_until(two_register_200s, &peer, 3000) == 0);
+    ms_sleep(500);
+    assert(peer_txn(&peer, "REGISTER", 1, &t1) == 0);
+    printf("  refresh across a 1 s outage: %u datagrams at the P-CSCF over "
+           "%llu ms, %u held, %d REGISTER transaction(s)\n", t1.sends,
+           (unsigned long long)(t1.last_ms - t1.first_ms), peer_held(&peer),
+           peer_count(&peer, "REGISTER"));
+    assert(peer_count(&peer, "REGISTER") == 2 && t1.sends >= 2);
+    assert(t1.last_ms - t1.first_ms >= 1400 && t1.last_ms - t1.first_ms < 2000);
+    assert(peer_held(&peer) >= 1);
+    assert(ims_service_registered(svc) && info(svc).failures == 0);
+    assert(info(svc).loss.reason == IMS_REG_LOSS_NONE);
+    finish(svc);
+    printf("test_register_in_flight_survives_short_outage: ok\n");
+}
+
 /* RECOVERY_TESTS="name,name": only those (a reproduction, one at a time). */
 static bool selected(const char *name)
 {
@@ -1623,6 +1749,9 @@ int main(void)
     RUN(test_t3525_blocks_refresh_as_temporary);
     RUN(test_mo_sms_without_access_fails_at_once);
     RUN(test_ims_flap_between_polls_seen);
+    RUN(test_message_expired_during_outage_not_resent);
+    RUN(test_invite_expired_during_outage_no_duplicate_call);
+    RUN(test_register_in_flight_survives_short_outage);
     printf("ims_sip_recovery_test: OK\n");
     return 0;
 }

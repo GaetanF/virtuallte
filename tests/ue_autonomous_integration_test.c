@@ -14,6 +14,7 @@
 #include "rrc_ul_reader.h"
 #include "usim_test_tree.h"
 #include "sip_test_peer.h"
+#include "../src/ims_service/ims_sip_engine.h"
 
 #include <arpa/inet.h>
 #include <assert.h>
@@ -3031,6 +3032,61 @@ static void test_refresh_in_idle_triggers_sr(void)
     printf("  a refresh in idle goes through a Service Request ok\n");
 }
 
+static bool message_at_peer(const struct loopback *lb)
+{
+    return peer_count(lb->ims_peer, "MESSAGE") >= 1;
+}
+
+/*
+ * A MESSAGE left the UE (the P-CSCF has it, and never answers), then the
+ * radio is lost for longer than its Timer F (64*T1, scaled here to 3.2 s):
+ * the transaction keeps its timers through the loss, ends on Timer F, and,
+ * having left from the registered contact, the binding is lost (TS 24.229
+ * §5.1.2A.1.6). The SMS fails; nothing is sent again.
+ */
+static void test_request_in_flight_outlasting_timer_f_invalidates(void)
+{
+    static const struct ims_sip_test_timers scaled = {
+        .t1_ms = 50, .t2_ms = 400, .timeout_ms = 64 * 50,
+    };
+    /* SUBMIT to +33611223344, "hi" */
+    static const uint8_t sms[] = { 0x00, 0x01, 0x00, 0x0b, 0x91, 0x33, 0x16,
+                                   0x21, 0x32, 0x43, 0xf4, 0x00, 0x00, 0x02,
+                                   0xe8, 0x34 };
+    static struct sip_peer peer;
+    struct loopback lb = { .seq = 1, .sub = &default_subscriber,
+                           .auth_failure_cause = -1 };
+    struct ue_engine_snapshot snap;
+    struct ims_service_reg_info i;
+    enum ims_sms_result res = IMS_SMS_RESULT_NONE;
+    uint32_t ref = 0;
+    bool done = false;
+
+    ims_sip_engine_test_set_timers(&scaled);
+    lb.accept_guti = lb.update_known = lb.answer_sr = true;
+    ims_registered_behind_gnb(&lb, &peer, 3600);
+    peer_script(&peer, &(struct peer_rule){ .method = "MESSAGE",
+                                             .act = PEER_ACT_SILENT });
+    assert(state_bridge_send_sms_ims(sms, sizeof(sms), &ref) == 0);
+    assert(loopback_pump(&lb, 1000, message_at_peer));
+    lose_the_gnb(&lb, 2500, &snap);
+    i = ims_info();
+    assert(state_bridge_poll_sms_result(ref, &done, &res) == 0);
+    printf("  MESSAGE in flight across a %s loss: registered %d, loss %d, "
+           "SMS done %d result %d, %d MESSAGE(s)\n", "Timer F+", (int)i.registered,
+           (int)i.loss.reason, (int)done, (int)res, peer_count(&peer, "MESSAGE"));
+    assert(!i.registered && i.loss.reason == IMS_REG_LOSS_TIMEOUT);
+    assert(!state_bridge_ims_registered());
+    assert(done && res == IMS_SMS_RESULT_SEND_FAILED);
+    assert(peer_count(&peer, "MESSAGE") == 1);
+    lb.ims_peer = NULL;
+    state_bridge_shutdown_default();
+    close(lb.fd);
+    ims_sip_engine_test_set_timers(NULL);
+    printf("  a request in flight across a loss longer than Timer F loses "
+           "the binding ok\n");
+}
+
 /*
  * What the AT frontend reads of a session's end: the session is up only with
  * its user path, and the network's Release Command is told from the UE's own
@@ -5007,6 +5063,7 @@ static const struct {
     IMS_TEST(test_radio_loss_alone_keeps_the_ims_binding),
     IMS_TEST(test_bridge_pushes_ims_access_facts),
     IMS_TEST(test_refresh_in_idle_triggers_sr),
+    IMS_TEST(test_request_in_flight_outlasting_timer_f_invalidates),
 #undef IMS_TEST
 };
 
@@ -5078,6 +5135,7 @@ int main(void)
     test_radio_loss_alone_keeps_the_ims_binding();
     test_bridge_pushes_ims_access_facts();
     test_refresh_in_idle_triggers_sr();
+    test_request_in_flight_outlasting_timer_f_invalidates();
     test_session_end_origin_published();
     test_pdu_status_end_is_the_networks();
     test_network_deregistration_end_is_the_networks();
