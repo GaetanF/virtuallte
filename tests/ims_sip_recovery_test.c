@@ -1376,6 +1376,199 @@ static void test_kept_binding_lost_at_expiry(void)
     printf("test_kept_binding_lost_at_expiry: ok\n");
 }
 
+/* ------------------------------------------------------------------------ */
+/* the access                                                                */
+/* ------------------------------------------------------------------------ */
+
+static int access_lost_seen(void *ud)
+{
+    return !info(ud).access.available;
+}
+
+static int held_one(void *ud)
+{
+    return peer_held(ud) >= 1;
+}
+
+/*
+ * No cell (the access unavailable) when the refresh's time comes: nothing
+ * is handed to the SIP stack, not even held for a connection, and the
+ * binding stays. On the access's return the refresh leaves as a new
+ * transaction (same Call-ID, next CSeq) after the spread (0..2 s), and is
+ * accepted: nothing counted.
+ */
+static void test_refresh_deferred_in_no_cell_sent_on_return(void)
+{
+    static struct sip_peer peer;
+    struct ims_service *svc = start(&peer, false, 8, true);
+    struct peer_txn t0, t1;
+    uint64_t back;
+
+    assert(peer_txn(&peer, "REGISTER", 0, &t0) == 0);
+    peer_radio(&peer, false);
+    assert(wait_until(access_lost_seen, svc, 1000) == 0);
+    /* The refresh is due 4 s after the 200. */
+    ms_sleep((unsigned)(t0.last_ms + 4800 - test_now_ms()));
+    assert(peer_count(&peer, "REGISTER") == 1 && peer_held(&peer) == 0);
+    assert(ims_service_registered(svc) && info(svc).access_outages == 1);
+    back = test_now_ms();
+    peer_radio(&peer, true);
+    assert(register_count_at_least(&peer, 2, IMS_REG_RETURN_SPREAD_MS + 600) == 0);
+    assert(peer_txn(&peer, "REGISTER", 1, &t1) == 0);
+    printf("  refresh due during the loss: sent %lld ms after the return "
+           "(spread 0..%u ms)\n", (long long)t1.first_ms - (long long)back,
+           IMS_REG_RETURN_SPREAD_MS);
+    assert(t1.first_ms <= back + IMS_REG_RETURN_SPREAD_MS + 300);
+    assert(!strcmp(t1.call_id, t0.call_id) && t1.cseq == t0.cseq + 1);
+    assert(wait_until(two_register_200s, &peer, 1000) == 0);
+    assert(ims_service_registered(svc) && info(svc).failures == 0);
+    assert(info(svc).loss.reason == IMS_REG_LOSS_NONE);
+    finish(svc);
+    printf("test_refresh_deferred_in_no_cell_sent_on_return: ok\n");
+}
+
+static int attempt_temporary(void *ud)
+{
+    return info(ud).attempt_cls == IMS_REG_CLASS_TEMPORARY;
+}
+
+/*
+ * 5GMM-IDLE: the refresh is handed over, its datagrams held for the
+ * connection. T3525 then forbids the service request for it: a temporary
+ * error of that attempt, its transaction given up (no more datagrams),
+ * the binding kept, nothing counted. Once a request may be made again, the
+ * refresh leaves as a new transaction.
+ */
+static void test_t3525_blocks_refresh_as_temporary(void)
+{
+    static struct sip_peer peer;
+    struct ims_service *svc = start(&peer, false, 8, true);
+    struct peer_txn t0, t1;
+    unsigned held;
+    uint64_t back;
+
+    assert(peer_txn(&peer, "REGISTER", 0, &t0) == 0);
+    peer_link(&peer, false);
+    assert(wait_until(held_one, &peer, 6000) == 0);
+    ms_sleep(200);
+    peer_push_sr_blocked(&peer, true);
+    assert(wait_until(attempt_temporary, svc, 1000) == 0);
+    assert(ims_service_registered(svc) && info(svc).failures == 0);
+    assert(info(svc).loss.reason == IMS_REG_LOSS_NONE);
+    held = peer_held(&peer);
+    ms_sleep(600);
+    printf("  refresh held %u datagrams, none after the block\n", held);
+    assert(peer_held(&peer) == held && peer_count(&peer, "REGISTER") == 1);
+    peer_link(&peer, true);
+    back = test_now_ms();
+    peer_push_sr_blocked(&peer, false);
+    assert(register_count_at_least(&peer, 2, IMS_REG_RETURN_SPREAD_MS + 600) == 0);
+    assert(peer_txn(&peer, "REGISTER", 1, &t1) == 0);
+    assert(t1.first_ms <= back + IMS_REG_RETURN_SPREAD_MS + 300);
+    assert(!strcmp(t1.call_id, t0.call_id) && t1.cseq > t0.cseq + 1);
+    assert(wait_until(two_register_200s, &peer, 1000) == 0);
+    assert(ims_service_registered(svc) && info(svc).failures == 0);
+    /* The given-up transaction never comes back. */
+    ms_sleep(k_timers.timeout_ms);
+    assert(peer_count(&peer, "REGISTER") == 2);
+    finish(svc);
+    printf("test_t3525_blocks_refresh_as_temporary: ok\n");
+}
+
+/*
+ * No cell: an MO SMS fails at once to its frontend, never handed to the
+ * SIP stack (nothing held), and nothing is sent when the access returns.
+ * In 5GMM-IDLE it is handed over, held for the connection, and the
+ * connection's return carries it: one MESSAGE.
+ */
+static void test_mo_sms_without_access_fails_at_once(void)
+{
+    static struct sip_peer peer;
+    struct ims_service *svc = start(&peer, false, 0, true);
+    uint32_t ref;
+    uint64_t t;
+
+    peer_script(&peer, &(struct peer_rule){ .method = "MESSAGE",
+                                            .act = PEER_ACT_ACCEPT });
+    peer_radio(&peer, false);
+    assert(wait_until(access_lost_seen, svc, 1000) == 0);
+    t = test_now_ms();
+    ref = submit_sms(svc);
+    assert(sms_result(svc, ref, 1000) == IMS_SMS_RESULT_SEND_FAILED);
+    printf("  no cell: SMS failed %llu ms after its submission\n",
+           (unsigned long long)(test_now_ms() - t));
+    assert(test_now_ms() - t < 500);
+    assert(peer_held(&peer) == 0 && peer_count(&peer, "MESSAGE") == 0);
+    peer_radio(&peer, true);
+    ms_sleep(1500);
+    assert(peer_count(&peer, "MESSAGE") == 0 && peer_held(&peer) == 0);
+
+    peer_link(&peer, false);
+    ref = submit_sms(svc);
+    assert(wait_until(held_one, &peer, 1000) == 0);
+    assert(peer_count(&peer, "MESSAGE") == 0);
+    peer_link(&peer, true);
+    for (t = test_now_ms() + 1500; peer_count(&peer, "MESSAGE") < 1;) {
+        assert(test_now_ms() < t);
+        ms_sleep(5);
+    }
+    assert(sms_result(svc, ref, 300) == IMS_SMS_RESULT_NONE);
+    ms_sleep(300);
+    assert(peer_count(&peer, "MESSAGE") == 1);
+    assert(peer_answered(&peer, "MESSAGE", 200) == 1);
+    finish(svc);
+    printf("test_mo_sms_without_access_fails_at_once: ok\n");
+}
+
+static int sms_taken_by_worker(void *ud)
+{
+    struct ims_service *svc = ud;
+    int empty;
+
+    pthread_mutex_lock(&svc->lock);
+    empty = svc->sms_head == svc->sms_tail;
+    pthread_mutex_unlock(&svc->lock);
+    return empty;
+}
+
+/*
+ * The access goes and comes back while the worker is busy (held inside the
+ * uplink, here by the peer's lock): two pushes, the level the same as
+ * before. Compared by generation, the outage is seen once.
+ */
+static void test_ims_flap_between_polls_seen(void)
+{
+    static struct sip_peer peer;
+    struct ims_service *svc = start(&peer, false, 0, true);
+    struct ims_access_facts f;
+    struct ims_service_reg_info i;
+
+    memset(&f, 0, sizeof(f));
+    f.available = true;
+    pthread_mutex_lock(&peer.lock);
+    (void)submit_sms(svc);
+    /* The worker took the SMS and waits for the peer's lock to send it. */
+    assert(wait_until(sms_taken_by_worker, svc, 1000) == 0);
+    ms_sleep(50);
+    f.available = false;
+    f.available_gen = 1;
+    ims_service_set_access(svc, &f);
+    f.available = true;
+    f.available_gen = 2;
+    ims_service_set_access(svc, &f);
+    pthread_mutex_unlock(&peer.lock);
+    ms_sleep(300);
+    i = info(svc);
+    printf("  access gone and back between two cycles: generation %u, "
+           "outages seen %u\n", (unsigned)i.access.available_gen,
+           i.access_outages);
+    assert(i.access.available && i.access.available_gen == 2);
+    assert(i.access_outages == 1);
+    assert(ims_service_registered(svc));
+    finish(svc);
+    printf("test_ims_flap_between_polls_seen: ok\n");
+}
+
 /* RECOVERY_TESTS="name,name": only those (a reproduction, one at a time). */
 static bool selected(const char *name)
 {
@@ -1426,6 +1619,10 @@ int main(void)
     RUN(test_two_invalid_challenges_stop);
     RUN(test_instances_seeded_apart);
     RUN(test_kept_binding_lost_at_expiry);
+    RUN(test_refresh_deferred_in_no_cell_sent_on_return);
+    RUN(test_t3525_blocks_refresh_as_temporary);
+    RUN(test_mo_sms_without_access_fails_at_once);
+    RUN(test_ims_flap_between_polls_seen);
     printf("ims_sip_recovery_test: OK\n");
     return 0;
 }

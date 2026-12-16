@@ -22,6 +22,11 @@
  * one, and a retransmission of an answered request gets the same answer
  * again (§17.2.2).
  *
+ * A radio loss (peer_radio, peer_radio_down_after): the UE's datagrams are
+ * held as the user-plane latch holds them (accepted, never delivered,
+ * counted in `held`), the peer's answers are lost, and the service is told
+ * the access is unavailable; peer_radio(true) brings both back.
+ *
  * The peer is not bound to an ims_service: peer_init_detached() and a
  * `deliver` hook put it behind another transport (a scripted gNB's user
  * plane), peer_tx() taking the UE's IPv4/UDP datagrams.
@@ -179,6 +184,17 @@ struct sip_peer {
     unsigned refused;        /* datagrams refused so far */
     /* Path the ACCEPTed REGISTER's 200 carries (RFC 3327); "": none. */
     char path[256];
+    /* The radio link: while down, the UE's datagrams are held (peer_tx
+     * returns 1, "accepted, not sent"), never recorded or queued, and no
+     * answer reaches the UE. down_after_left > 0: it goes down right after
+     * that many more request datagrams of down_after_method were recorded
+     * (their answers lost). */
+    bool link_down;
+    unsigned held;
+    char down_after_method[16];
+    int down_after_left;
+    /* The access facts last pushed to the service (peer_radio). */
+    struct ims_access_facts access;
 };
 
 PEER_FN uint64_t test_now_ms(void)
@@ -307,8 +323,14 @@ PEER_FN void peer_inject_bytes(struct sip_peer *p, const uint8_t *data,
     uint8_t pkt[PEER_MAX_MSG + 64];
     int n = ims_ip_build_udp_ipv4(pkt, sizeof(pkt), p->pcscf_ip, p->ue_ip,
                                   src_port, dst_port, data, len);
+    bool down;
 
     assert(n > 0);
+    pthread_mutex_lock(&p->lock);
+    down = p->link_down;
+    pthread_mutex_unlock(&p->lock);
+    if (down)                   /* lost with the radio link */
+        return;
     if (p->deliver) {
         p->deliver(p->deliver_ud, pkt, (size_t)n);
         return;
@@ -653,6 +675,11 @@ PEER_FN int peer_tx(const uint8_t *packet, size_t len, void *ud)
     memcpy(in.dst_ip, udp.dst_ip, 4);
 
     pthread_mutex_lock(&p->lock);
+    if (p->link_down) {
+        p->held++;
+        pthread_mutex_unlock(&p->lock);
+        return 1;
+    }
     if (p->refuse_left != 0 && strncmp(in.text, "SIP/2.0 ", 8) &&
         (!p->refuse_method[0] ||
          (!strncmp(in.text, p->refuse_method, strlen(p->refuse_method)) &&
@@ -666,6 +693,15 @@ PEER_FN int peer_tx(const uint8_t *packet, size_t len, void *ud)
     if (strncmp(in.text, "SIP/2.0 ", 8)) {
         answer_len = peer_on_request(p, &in, answer, sizeof(answer));
         answer_port = in.src_port;
+        if (p->down_after_left > 0 &&
+            (!p->down_after_method[0] ||
+             (!strncmp(in.text, p->down_after_method,
+                       strlen(p->down_after_method)) &&
+              in.text[strlen(p->down_after_method)] == ' ')) &&
+            --p->down_after_left == 0) {
+            p->link_down = true;
+            answer_len = 0;          /* lost with the link */
+        }
     }
     if (((p->tail + 1) % PEER_QUEUE) != p->head) {
         m = &p->q[p->tail];
@@ -805,6 +841,96 @@ PEER_FN unsigned peer_refused(struct sip_peer *p)
 
     pthread_mutex_lock(&p->lock);
     n = p->refused;
+    pthread_mutex_unlock(&p->lock);
+    return n;
+}
+
+/* The access facts as the state bridge pushes them: `available` with its
+ * generation, bumped on each change only. */
+PEER_FN void peer_push_access(struct sip_peer *p, bool available)
+{
+    struct ims_access_facts f;
+
+    pthread_mutex_lock(&p->lock);
+    if (p->access.available_gen == 0 && !p->access.available)
+        p->access.available = true;       /* the service's initial view */
+    if (p->access.available != available) {
+        p->access.available = available;
+        p->access.available_gen++;
+    }
+    f = p->access;
+    pthread_mutex_unlock(&p->lock);
+    if (p->svc)
+        ims_service_set_access(p->svc, &f);
+}
+
+/* A radio loss (false) or its end (true): the link and the access. */
+PEER_FN void peer_radio(struct sip_peer *p, bool up)
+{
+    pthread_mutex_lock(&p->lock);
+    p->link_down = !up;
+    p->down_after_left = 0;
+    pthread_mutex_unlock(&p->lock);
+    peer_push_access(p, up);
+}
+
+/* The link alone (5GMM-IDLE: the access stays available, datagrams are
+ * held for the connection a service request brings back). */
+PEER_FN void peer_link(struct sip_peer *p, bool up)
+{
+    pthread_mutex_lock(&p->lock);
+    p->link_down = !up;
+    p->down_after_left = 0;
+    pthread_mutex_unlock(&p->lock);
+}
+
+/* T3525 starts (true) or ends: the service request for IMS signalling is
+ * blocked, with its generation. */
+PEER_FN void peer_push_sr_blocked(struct sip_peer *p, bool blocked)
+{
+    struct ims_access_facts f;
+
+    pthread_mutex_lock(&p->lock);
+    if (p->access.available_gen == 0 && !p->access.available)
+        p->access.available = true;
+    if (p->access.sr_blocked_t3525 != blocked) {
+        p->access.sr_blocked_t3525 = blocked;
+        p->access.sr_blocked_gen++;
+    }
+    f = p->access;
+    pthread_mutex_unlock(&p->lock);
+    ims_service_set_access(p->svc, &f);
+}
+
+/* The link goes down right after the next `n` request datagrams of
+ * `method` (NULL: any) reach the peer: they are recorded, their answers
+ * lost. The access is not pushed (the test does it when it wants). */
+PEER_FN void peer_radio_down_after(struct sip_peer *p, const char *method,
+                                   int n)
+{
+    pthread_mutex_lock(&p->lock);
+    snprintf(p->down_after_method, sizeof(p->down_after_method), "%s",
+             method ? method : "");
+    p->down_after_left = n;
+    pthread_mutex_unlock(&p->lock);
+}
+
+PEER_FN bool peer_link_down(struct sip_peer *p)
+{
+    bool d;
+
+    pthread_mutex_lock(&p->lock);
+    d = p->link_down;
+    pthread_mutex_unlock(&p->lock);
+    return d;
+}
+
+PEER_FN unsigned peer_held(struct sip_peer *p)
+{
+    unsigned n;
+
+    pthread_mutex_lock(&p->lock);
+    n = p->held;
     pthread_mutex_unlock(&p->lock);
     return n;
 }

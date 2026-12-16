@@ -142,6 +142,9 @@ struct ims_service {
     bool init_done;
     struct ims_pdu_state pdu;
     unsigned pdu_gen;
+    /* The access facts last pushed, and a count of the pushes. */
+    struct ims_access_facts access;
+    unsigned access_seq;
     bool pdu_went_down;     /* a deactivation happened since the worker looked */
     ims_service_tx_ip_cb tx_cb;
     void *tx_cb_data;
@@ -164,6 +167,12 @@ struct ims_service {
     struct ims_sms_relay relay;
     unsigned seen_pdu_gen;
     struct ims_pdu_state bound;
+    /* The access facts as applied: requests leave only with `access_ok`
+     * (available, and no service request blocked by T3525). */
+    unsigned seen_access_seq;
+    struct ims_access_facts seen_access;
+    bool access_ok;
+    unsigned access_outages;
     struct ims_mo_ctx mo_ctx[IMS_SMS_QUEUE_SIZE];
     struct ims_mo_ctx rp_ctx[IMS_SMS_QUEUE_SIZE];
     struct ims_mo_ctx rp_untracked;     /* rp_ctx all in use */

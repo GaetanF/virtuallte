@@ -193,6 +193,9 @@ struct ims_registration {
      */
     bool access;
     bool due;
+    /* The class of the last attempt that ended without losing the binding
+     * (a service request that could not be made for it: temporary). */
+    enum ims_reg_class attempt_cls;
     uint64_t release_at_ms;      /* with `due` and `access`: when it leaves */
     enum ims_sip_outcome last_outcome;
 
@@ -266,7 +269,8 @@ void ims_reg_set_random(struct ims_registration *reg,
 void ims_reg_test_set_backoff(uint32_t base_ms, uint32_t max_ms);
 #endif
 
-/* Start registering on a fresh binding (new Call-ID). */
+/* Start registering on a fresh binding (new Call-ID). While the user plane
+ * is unavailable the attempt is held for it (NONE). */
 enum ims_reg_event ims_reg_start(struct ims_registration *reg,
                                  const uint8_t local_ip[4],
                                  uint16_t local_port,
@@ -385,6 +389,17 @@ bool ims_reg_next_deadline(const struct ims_registration *reg, uint64_t *ms);
  */
 void ims_reg_set_access(struct ims_registration *reg, bool available,
                         uint64_t now_ms);
+
+/*
+ * The REGISTER in flight has not left the UE and cannot: no service
+ * request may be made for it now (T3525 runs, TS 24.501 §5.6.1.7). A
+ * temporary error of the attempt (attempt_cls), not of the registration:
+ * the binding stays, nothing is counted, and the same step (a refresh, an
+ * initial registration) is held for the access. The caller abandons the
+ * transaction first: it is never sent again as it was.
+ */
+enum ims_reg_event ims_reg_attempt_blocked(struct ims_registration *reg,
+                                           uint64_t now_ms);
 
 /* The facts of the registration, read together. */
 struct ims_reg_facts {

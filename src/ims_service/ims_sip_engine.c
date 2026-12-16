@@ -889,7 +889,24 @@ int ims_sip_engine_send(struct ims_sip_engine *eng,
         slot->tsx = NULL;
         return -1;
     }
-    return 0;
+    return tsx_left(eng, tsx) ? 0 : IMS_SIP_SEND_HELD;
+}
+
+bool ims_sip_engine_left(const struct ims_sip_engine *eng,
+                         ims_sip_engine_resp_cb cb)
+{
+    int i;
+
+    if (!eng || !cb)
+        return false;
+    for (i = 0; i < IMS_SIP_MAX_UAC; i++) {
+        const struct ims_uac *slot = &eng->uac[i];
+
+        if (slot->in_use && !slot->done && slot->cb == cb && slot->tsx &&
+            tsx_left(eng, slot->tsx))
+            return true;
+    }
+    return false;
 }
 
 int ims_sip_engine_respond(struct ims_sip_engine *eng,

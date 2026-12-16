@@ -121,6 +121,9 @@ void state_bridge_test_queue_indications(const struct ue_engine_snapshot *snap);
 /* Publishes the registration fields of a synthetic snapshot to g_modem_state,
  * as the poll does. */
 void state_bridge_test_publish_registration(const struct ue_engine_snapshot *snap);
+/* The IMS service's published registration info (zeroed without one). */
+struct ims_service_reg_info;
+void state_bridge_test_ims_info(struct ims_service_reg_info *out);
 #endif
 
 /* The engine worker's wake-ups since the process started (every bridge of

@@ -38,6 +38,31 @@ uint32_t ims_service_registration_generation(struct ims_service *svc);
  * between two reads cannot pair a state with the other one's count. */
 bool ims_service_registration(struct ims_service *svc, uint32_t *gen);
 
+/*
+ * The radio facts the IMS service acts on, pushed by the state bridge on
+ * change only, each with its generation (it counts that fact's changes, so
+ * a change and its undoing between two looks of the worker are still
+ * seen). The service never reads the engine.
+ */
+struct ims_access_facts {
+    /* The user plane can be reached: 5GMM neither NO-CELL-AVAILABLE nor
+     * PLMN-SEARCH. 5GMM-IDLE is available (a service request brings the
+     * connection back). */
+    bool available;
+    uint32_t available_gen;
+    /* A service request for IMS signalling was not made because T3525
+     * runs (TS 24.501 §5.6.1.7 a), until it ends. */
+    bool sr_blocked_t3525;
+    uint32_t sr_blocked_gen;
+    /* The IMS PDU session's and its P-CSCF's generations, carried. */
+    uint32_t ims_session_gen;
+    uint32_t pcscf_gen;
+};
+/* Takes the service lock: call it after releasing any lock of the caller's
+ * that the service's callbacks may take. */
+void ims_service_set_access(struct ims_service *svc,
+                            const struct ims_access_facts *f);
+
 /* What the registration went through, as the worker last published it. */
 struct ims_service_reg_info {
     bool registered;
@@ -48,6 +73,14 @@ struct ims_service_reg_info {
     unsigned local_send_failures;
     /* Why the binding was last lost (IMS_REG_LOSS_NONE: never). */
     struct ims_reg_loss loss;
+    /* The class of the last attempt that ended without losing the binding
+     * (IMS_REG_CLASS_NONE: none). */
+    enum ims_reg_class attempt_cls;
+    /* The access facts as the worker last applied them, and the periods of
+     * unavailability it saw (one that came and went between two of its
+     * cycles included). */
+    struct ims_access_facts access;
+    unsigned access_outages;
 };
 void ims_service_registration_info(struct ims_service *svc,
                                    struct ims_service_reg_info *out);

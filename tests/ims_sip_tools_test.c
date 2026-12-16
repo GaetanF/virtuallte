@@ -270,7 +270,8 @@ static void test_local_send_failure_not_timer_f(void)
     memset(&o, 0, sizeof(o));
     o.held_mask = 1u;
     (void)run_unanswered(&o, 6000, finished);
-    assert(o.send_rc == 0 && o.calls == 1);
+    /* Handed over, its first transmission held: the send says so. */
+    assert(o.send_rc == IMS_SIP_SEND_HELD && o.calls == 1);
     assert(o.res.outcome == IMS_SIP_OUTCOME_TIMEOUT && o.res.sent);
     assert(o.sends >= 6);
 
@@ -280,7 +281,7 @@ static void test_local_send_failure_not_timer_f(void)
     (void)run_unanswered(&o, 6000, finished);
     printf("  all held: outcome %d sent %d after %u transmissions\n",
            (int)o.res.outcome, (int)o.res.sent, o.sends);
-    assert(o.send_rc == 0 && o.calls == 1);
+    assert(o.send_rc == IMS_SIP_SEND_HELD && o.calls == 1);
     assert(o.res.outcome == IMS_SIP_OUTCOME_TIMEOUT && !o.res.sent);
     ims_sip_engine_test_set_timers(NULL);
     printf("test_local_send_failure_not_timer_f: ok\n");

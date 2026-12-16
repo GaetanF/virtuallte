@@ -2909,6 +2909,128 @@ static void test_radio_loss_alone_keeps_the_ims_binding(void)
     printf("  a radio loss alone keeps the IMS registration ok\n");
 }
 
+/* The IMS service's view of the access, as the bridge pushed it. */
+static struct ims_service_reg_info ims_info(void)
+{
+    struct ims_service_reg_info i;
+
+    state_bridge_test_ims_info(&i);
+    return i;
+}
+
+/* A registration with a P-CSCF behind the gNB, its REGISTERs accepted for
+ * `expires_s`. */
+static void ims_registered_behind_gnb(struct loopback *lb, struct sip_peer *peer,
+                                      unsigned expires_s)
+{
+    static const uint8_t pcscf[4] = { 10, 0, 0, 9 };
+    static const uint8_t ue_ims_ip[4] = { 10, 0, 0, 1 };   /* the Accept's */
+
+    peer_init_detached(peer, ims_peer_deliver, lb);
+    memcpy(peer->ue_ip, ue_ims_ip, 4);
+    memcpy(peer->pcscf_ip, pcscf, 4);
+    peer_script(peer, &(struct peer_rule){ .method = "REGISTER",
+                                            .act = PEER_ACT_ACCEPT,
+                                            .expires_s = expires_s });
+    lb->ims_peer = peer;
+    start_ue(lb, NULL);
+    assert(loopback_pump(lb, 10000, both_up));
+    send_mod_command_pcscf(lb, pcscf);
+    assert(loopback_pump(lb, 5000, ims_registered_on_bridge));
+    assert(peer_count(peer, "REGISTER") == 1);
+}
+
+/*
+ * The bridge pushes the access facts to the IMS service, on change, each
+ * with its generation: no cell is "unavailable" (generation 1), the cell
+ * back is "available" (generation 2); the IMS session's and its P-CSCF's
+ * generations are carried as the engine counts them.
+ */
+static void test_bridge_pushes_ims_access_facts(void)
+{
+    static struct sip_peer peer;
+    struct loopback lb = { .seq = 1, .sub = &default_subscriber,
+                           .auth_failure_cause = -1 };
+    struct ue_engine_snapshot snap;
+    struct ims_service_reg_info i;
+
+    lb.accept_guti = lb.update_known = lb.answer_sr = true;
+    ims_registered_behind_gnb(&lb, &peer, 3600);
+    i = ims_info();
+    assert(state_bridge_get_snapshot(&snap) == 0);
+    assert(i.access.available && i.access.available_gen == 0);
+    assert(i.access.ims_session_gen == snap.ims_session_gen);
+    assert(i.access.pcscf_gen == snap.ims_pcscf_gen && snap.ims_pcscf_gen > 0);
+
+    lose_the_gnb(&lb, 300, &snap);
+    i = ims_info();
+    printf("  no cell: IMS told available=%d gen %u, outages %u\n",
+           (int)i.access.available, (unsigned)i.access.available_gen,
+           i.access_outages);
+    assert(!i.access.available && i.access.available_gen == 1);
+    assert(i.access_outages == 1);
+
+    lb.silent = false;
+    lb.setup = lb.setup_complete = false;
+    assert(loopback_pump(&lb, 5000, update_accepted));
+    assert(loopback_pump(&lb, 5000, update_settled));
+    assert(loopback_pump(&lb, 300, NULL));
+    i = ims_info();
+    assert(i.access.available && i.access.available_gen == 2);
+    assert(i.access_outages == 1 && state_bridge_ims_registered());
+    lb.ims_peer = NULL;
+    state_bridge_shutdown_default();
+    close(lb.fd);
+    printf("  the bridge pushes the IMS access facts with their generations ok\n");
+}
+
+static bool refresh_answered(const struct loopback *lb)
+{
+    return peer_answered(lb->ims_peer, "REGISTER", 200) >= 2;
+}
+
+/*
+ * 5GMM-IDLE is no loss of access: the refresh is handed over, its datagram
+ * latched by the user plane, which asks for the connection with a Service
+ * Request; after its Accept a retransmission carries the refresh to the
+ * P-CSCF, which accepts it. The registration never drops.
+ */
+static void test_refresh_in_idle_triggers_sr(void)
+{
+    static struct sip_peer peer;
+    static const uint8_t rrc_release[] = { 0x10, 0x00 };
+    struct loopback lb = { .seq = 1, .sub = &default_subscriber,
+                           .auth_failure_cause = -1 };
+    struct peer_txn t0, t1;
+    uint32_t gen0, gen;
+    int srs;
+
+    lb.accept_guti = lb.answer_sr = true;
+    ims_registered_behind_gnb(&lb, &peer, 6);
+    assert(state_bridge_ims_registration(&gen0));
+    assert(peer_txn(&peer, "REGISTER", 0, &t0) == 0);
+    srs = lb.service_requests;
+    send_rrc(lb.fd, &lb.ue, UE_RRC_CHANNEL_DL_DCCH, rrc_release,
+             sizeof(rrc_release));
+    lb.setup = lb.setup_complete = false;
+    /* The refresh at 3 s: the Service Request, then the refresh. */
+    assert(loopback_pump(&lb, 9000, refresh_answered));
+    assert(peer_txn(&peer, "REGISTER", 1, &t1) == 0);
+    printf("  refresh in idle: %d Service Request(s), the refresh %lld ms "
+           "after the 200, %u datagram(s) at the P-CSCF\n",
+           lb.service_requests - srs,
+           (long long)t1.first_ms - (long long)t0.last_ms, t1.sends);
+    assert(lb.service_requests == srs + 1 && lb.sr_accepts >= 1);
+    assert(!strcmp(t1.call_id, t0.call_id) && t1.cseq == t0.cseq + 1);
+    assert(peer_count(&peer, "REGISTER") == 2);
+    assert(state_bridge_ims_registration(&gen) && gen == gen0);
+    assert(ims_info().access.available && ims_info().access_outages == 0);
+    lb.ims_peer = NULL;
+    state_bridge_shutdown_default();
+    close(lb.fd);
+    printf("  a refresh in idle goes through a Service Request ok\n");
+}
+
 /*
  * What the AT frontend reads of a session's end: the session is up only with
  * its user path, and the network's Release Command is told from the UE's own
@@ -4875,10 +4997,44 @@ static void test_connect_while_t3502_sends_nothing(void)
                                        false);
 }
 
+/* The IMS tests, by name: AUTONOMOUS_TESTS="name,name" runs only those
+ * (one reproduction at a time); unset, main runs everything. */
+static const struct {
+    const char *name;
+    void (*fn)(void);
+} k_ims_tests[] = {
+#define IMS_TEST(t) { #t, t }
+    IMS_TEST(test_radio_loss_alone_keeps_the_ims_binding),
+    IMS_TEST(test_bridge_pushes_ims_access_facts),
+    IMS_TEST(test_refresh_in_idle_triggers_sr),
+#undef IMS_TEST
+};
+
+static bool run_selected(void)
+{
+    const char *only = getenv("AUTONOMOUS_TESTS");
+
+    if (!only || !only[0])
+        return false;
+    for (size_t k = 0; k < sizeof(k_ims_tests) / sizeof(k_ims_tests[0]); k++) {
+        const char *n = k_ims_tests[k].name, *p;
+        size_t len = strlen(n);
+
+        for (p = only; (p = strstr(p, n)) != NULL; p += len)
+            if ((p == only || p[-1] == ',') && (p[len] == ',' || !p[len])) {
+                k_ims_tests[k].fn();
+                break;
+            }
+    }
+    return true;
+}
+
 int main(void)
 {
     /* No engine backstop: every wake-up and deadline must be real. */
     state_bridge_set_backstop(0);
+    if (run_selected())
+        return 0;
     auth_uses_autn_amf();
     auth_refuses_separation_bit_0();
     test_wake_stats_counts_one_event_wake();
@@ -4920,6 +5076,8 @@ int main(void)
     test_new_address_configuration_queues_ip_config();
     test_ims_mod_command_dns_leaves_the_host_session();
     test_radio_loss_alone_keeps_the_ims_binding();
+    test_bridge_pushes_ims_access_facts();
+    test_refresh_in_idle_triggers_sr();
     test_session_end_origin_published();
     test_pdu_status_end_is_the_networks();
     test_network_deregistration_end_is_the_networks();

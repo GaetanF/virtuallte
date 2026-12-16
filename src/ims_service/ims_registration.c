@@ -607,6 +607,15 @@ enum ims_reg_event ims_reg_start(struct ims_registration *reg,
              reg->id.contact_user,
              local_ip[0], local_ip[1], local_ip[2], local_ip[3], local_port,
              reg->id.mmtel ? k_mmtel_tag : "");
+    if (!reg->access) {
+        /* Nothing can leave: the first attempt is held for the access, a
+         * retry not yet sent, nothing counted. */
+        reg->state = IMS_REG_BACKOFF;
+        reg->retry_at_ms = now_ms;
+        reg->due = true;
+        forget_binding(reg);
+        return IMS_REG_EV_NONE;
+    }
     if (new_binding(reg) != 0) {
         /* Nothing goes out: no failure of the network, tried again after
          * the local delay. */
@@ -1388,6 +1397,30 @@ void ims_reg_set_access(struct ims_registration *reg, bool available,
     if (available && !was && reg->due)
         reg->release_at_ms =
             now_ms + uniform(reg, 0, IMS_REG_RETURN_SPREAD_MS);
+}
+
+enum ims_reg_event ims_reg_attempt_blocked(struct ims_registration *reg,
+                                           uint64_t now_ms)
+{
+    switch (reg->state) {
+    case IMS_REG_REFRESHING:
+        reg->state = IMS_REG_REGISTERED;
+        reg->refresh_at_ms = 0;
+        break;
+    case IMS_REG_REGISTERING:
+        reg->state = IMS_REG_BACKOFF;
+        reg->retry_at_ms = now_ms;
+        break;
+    default:
+        return IMS_REG_EV_NONE;
+    }
+    reg->due = true;
+    reg->release_at_ms = now_ms;
+    reg->attempt_cls = IMS_REG_CLASS_TEMPORARY;
+    reg->last_outcome = IMS_SIP_OUTCOME_LOCAL;
+    LOG_INF(IMS, "IMS SIP REGISTER not sent: no service request may be made "
+            "for it now (temporary), held for the access");
+    return IMS_REG_EV_NONE;
 }
 
 void ims_reg_facts(const struct ims_registration *reg,

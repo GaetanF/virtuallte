@@ -55,6 +55,10 @@ struct state_bridge {
         bool valid, active, has_pcscf;
         uint8_t ipv4[4], pcscf[4];
     } ims_pub;
+    /* Engine thread: the access facts last given to ims_service, each
+     * generation counting its fact's changes (available from the start). */
+    struct ims_access_facts ims_access;
+    bool ims_access_valid;
     atomic_bool engine_running;
     bool engine_thread_started;
     struct bridge_command *cmd_head;
@@ -408,6 +412,47 @@ static bool bridge_engine_step(struct state_bridge *b, uint64_t *tick_ms)
 }
 
 /*
+ * Engine thread, engine_lock held: the access facts IMS acts on, from the
+ * engine's snapshot. Unavailable only with no cell or while searching a
+ * PLMN (5GMM NO-CELL-AVAILABLE, PLMN-SEARCH); 5GMM-IDLE is available, a
+ * service request brings the connection back. Returns true, with the facts
+ * in *out, when one changed since the last push.
+ */
+static bool bridge_ims_access(struct state_bridge *b,
+                              struct ims_access_facts *out)
+{
+    const struct ue_engine_snapshot *snap = &b->engine.ctx.snapshot;
+    struct ims_access_facts *a = &b->ims_access;
+    bool available = snap->mm_substate != UE_MM_SUB_NO_CELL_AVAILABLE &&
+                     snap->mm_substate != UE_MM_SUB_PLMN_SEARCH;
+    bool changed = !b->ims_access_valid;
+
+    if (!b->ims_access_valid) {
+        memset(a, 0, sizeof(*a));
+        a->available = true;
+        b->ims_access_valid = true;
+    }
+    if (a->available != available) {
+        a->available = available;
+        a->available_gen++;
+        changed = true;
+    }
+    if (a->sr_blocked_t3525 != snap->sr_blocked_t3525) {
+        a->sr_blocked_t3525 = snap->sr_blocked_t3525;
+        a->sr_blocked_gen++;
+        changed = true;
+    }
+    if (a->ims_session_gen != snap->ims_session_gen ||
+        a->pcscf_gen != snap->ims_pcscf_gen) {
+        a->ims_session_gen = snap->ims_session_gen;
+        a->pcscf_gen = snap->ims_pcscf_gen;
+        changed = true;
+    }
+    *out = *a;
+    return changed;
+}
+
+/*
  * The engine worker: sleeps until a producer wakes it or the engine's next
  * deadline (MM/SM/RRC timers), with an instrumented backstop like the EP0
  * loop's ([debug] backstop_ms): a backstop pass that finds work is a missed
@@ -425,8 +470,9 @@ static void *bridge_engine_worker(void *arg)
     ue_network_adapter_set_count_wrap_pending(&b->engine.ctx.nas_count_wrap_pending);
     pthread_mutex_lock(&b->engine_lock);
     for (;;) {
-        bool changed, pub_ims;
+        bool changed, pub_ims, pub_access;
         bool ims_active, ims_has_pcscf;
+        struct ims_access_facts access;
         uint8_t ims_ip[4], ims_pcscf[4];
         uint64_t deadline, wait_until, tick_ms;
         unsigned backstop_ms;
@@ -468,13 +514,16 @@ static void *bridge_engine_worker(void *arg)
             memcpy(b->ims_pub.ipv4, ims_ip, 4);
             memcpy(b->ims_pub.pcscf, ims_pcscf, 4);
         }
+        pub_access = bridge_ims_access(b, &access);
         deadline = ue_engine_next_deadline(&b->engine);
 
-        if (pub_ims || changed) {
+        if (pub_ims || pub_access || changed) {
             pthread_mutex_unlock(&b->engine_lock);
             if (pub_ims)
                 ims_service_set_pdu_active(b->ims, ims_active, ims_ip,
                                            ims_has_pcscf, ims_pcscf);
+            if (pub_access)
+                ims_service_set_access(b->ims, &access);
             if (changed)
                 wake_frontends();
             pthread_mutex_lock(&b->engine_lock);
@@ -1882,6 +1931,14 @@ bool state_bridge_ims_registered(void)
 {
     return g_default_bridge && ims_service_registered(g_default_bridge->ims);
 }
+
+#ifdef VLTE_TEST_HOOKS
+void state_bridge_test_ims_info(struct ims_service_reg_info *out)
+{
+    ims_service_registration_info(g_default_bridge ? g_default_bridge->ims
+                                                   : NULL, out);
+}
+#endif
 
 bool state_bridge_ims_registration(uint32_t *gen)
 {

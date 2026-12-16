@@ -189,10 +189,21 @@ void ims_sip_engine_abandon(struct ims_sip_engine *eng,
 /* ims_sip_engine_send(): the first transmission was refused by the tx
  * callback, the request never left the UE. */
 #define IMS_SIP_SEND_REFUSED (-2)
+/* ims_sip_engine_send(): handed to the transaction layer, its first
+ * transmission held for a connection (not left yet): a retransmission may
+ * carry it, its end is reported through cb. */
+#define IMS_SIP_SEND_HELD 1
+
+/* Whether a request still running whose end goes to `cb` has had a
+ * transmission leave the UE. */
+bool ims_sip_engine_left(const struct ims_sip_engine *eng,
+                         ims_sip_engine_resp_cb cb);
 
 /*
- * Returns 0 when the request was handed to the transaction layer: its end
- * is reported through cb, never from within this call. IMS_SIP_SEND_REFUSED
+ * Returns 0 when the request was handed to the transaction layer and left
+ * the UE, IMS_SIP_SEND_HELD when it was handed over and its first
+ * transmission is held: its end is reported through cb, never from within
+ * this call. IMS_SIP_SEND_REFUSED
  * when its first transmission was refused (a local send failure, nothing to
  * time out), -1 when it could not be built: cb is then never called.
  */

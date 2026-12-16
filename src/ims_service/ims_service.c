@@ -215,7 +215,7 @@ static void send_register(struct ims_service *svc)
         (void)ims_reg_on_local_failure(&svc->reg, now_ms());
         return;
     }
-    if (rc != 0) {
+    if (rc < 0) {
         struct ims_reg_response none;
 
         LOG_WRN(IMS, "IMS SIP %s could not be sent", what);
@@ -224,7 +224,11 @@ static void send_register(struct ims_service *svc)
         (void)ims_reg_on_response(&svc->reg, &none, now_ms());
         return;
     }
-    LOG_INF(IMS, "IMS SIP %s sent (cseq=%u)", what, svc->reg.cseq);
+    if (rc == IMS_SIP_SEND_HELD)
+        LOG_INF(IMS, "IMS SIP %s handed over (cseq=%u), held until the "
+                "connection is back", what, svc->reg.cseq);
+    else
+        LOG_INF(IMS, "IMS SIP %s sent (cseq=%u)", what, svc->reg.cseq);
 }
 
 /* The end of the UE's RP-ACK or RP-ERROR MESSAGE. */
@@ -322,7 +326,7 @@ static int send_rp_answer(struct ims_service *svc, const char *target,
 
     rc = send_sms_message(svc, ims_reg_answer_identity(&svc->reg), target,
                           rpdu, len, on_message_response, ctx);
-    if (rc != 0)
+    if (rc < 0)
         ctx->used = false;
     return rc;
 }
@@ -333,7 +337,7 @@ static void send_rp_ack(struct ims_service *svc, const char *target, uint8_t mr)
     size_t len = ims_sms_build_rp_ack(mr, ack);
     int rc = send_rp_answer(svc, target, ack, len);
 
-    if (rc == 0) {
+    if (rc >= 0) {
         LOG_INF(IMS, "IMS SMS RP-ACK sent (mr=%u) to %s", mr, target);
         return;
     }
@@ -350,7 +354,7 @@ static void send_rp_error(struct ims_service *svc, const char *target, uint8_t m
     size_t len = ims_sms_build_rp_error(mr, cause, err);
     int rc = send_rp_answer(svc, target, err, len);
 
-    if (rc == 0) {
+    if (rc >= 0) {
         LOG_WRN(IMS, "IMS SMS MT refused: RP-ERROR cause %u sent (mr=%u) to %s",
                 cause, mr, target);
         return;
@@ -483,6 +487,14 @@ static void send_mo_sms(struct ims_service *svc, const struct ims_sms_item *it)
 
     if (!ims_reg_is_registered(&svc->reg))
         goto fail;
+    if (!svc->access_ok) {
+        /* Nothing can leave: failed at once, never handed to the SIP stack,
+         * so never sent later either. */
+        LOG_WRN(IMS, "IMS SMS ref=%u not sent: no access (%s)", it->reference,
+                svc->seen_access.available ? "service request blocked"
+                                           : "no cell");
+        goto fail;
+    }
     if (!from) {
         LOG_WRN(IMS, "IMS SMS ref=%u refused: no public user identity from "
                 "P-Associated-URI (the temporary IMPU is for REGISTER only)", it->reference);
@@ -508,7 +520,7 @@ static void send_mo_sms(struct ims_service *svc, const struct ims_sms_item *it)
     ctx->used = true;
     rc = send_sms_message(svc, from, request_uri, rpdu, (size_t)rpdu_len,
                           on_mo_sms_response, ctx);
-    if (rc != 0) {
+    if (rc < 0) {
         ctx->used = false;
         /* Never left: failed at once, never sent again by the service. */
         if (rc == IMS_SIP_SEND_REFUSED) {
@@ -518,8 +530,13 @@ static void send_mo_sms(struct ims_service *svc, const struct ims_sms_item *it)
         }
         goto fail;
     }
-    LOG_INF(IMS, "IMS SMS MESSAGE sent ref=%u len=%zu to %s", it->reference,
-            it->pdu_len, request_uri);
+    if (rc == IMS_SIP_SEND_HELD)
+        LOG_INF(IMS, "IMS SMS MESSAGE ref=%u len=%zu to %s handed over, held "
+                "until the connection is back", it->reference, it->pdu_len,
+                request_uri);
+    else
+        LOG_INF(IMS, "IMS SMS MESSAGE sent ref=%u len=%zu to %s",
+                it->reference, it->pdu_len, request_uri);
     return;
 
 fail:
@@ -624,6 +641,9 @@ static void publish_registered(struct ims_service *svc)
     svc->info.failures = svc->reg.failures;
     svc->info.local_send_failures = svc->local_send_failures;
     svc->info.loss = svc->reg.loss;
+    svc->info.attempt_cls = svc->reg.attempt_cls;
+    svc->info.access = svc->seen_access;
+    svc->info.access_outages = svc->access_outages;
     pthread_mutex_unlock(&svc->lock);
 }
 
@@ -760,13 +780,59 @@ static void apply_loss(struct ims_service *svc, bool stopping)
                                      ? svc->reg.retry_at_ms - now_ms() : 0));
 }
 
+/* Unavailability periods within `moved` changes of a level that started
+ * at `was`: each change from available is one. */
+static unsigned outages_in(bool was, uint32_t moved)
+{
+    return was ? (moved + 1) / 2 : moved / 2;
+}
+
+/*
+ * The access facts the bridge pushed, compared by generation: a loss and
+ * its return between two cycles still count as an outage, and what was
+ * held is released as on any return.
+ */
+static void apply_access(struct ims_service *svc,
+                         const struct ims_access_facts *f)
+{
+    struct ims_access_facts old = svc->seen_access;
+    uint32_t moved = f->available_gen - old.available_gen;
+    bool blocked_now = f->sr_blocked_t3525 &&
+                       (f->sr_blocked_gen != old.sr_blocked_gen ||
+                        !old.sr_blocked_t3525);
+    uint64_t now = now_ms();
+    unsigned outages = outages_in(old.available, moved);
+
+    svc->seen_access = *f;
+    if (outages) {
+        svc->access_outages += outages;
+        LOG_INF(IMS, "IMS access %s (%u outage%s seen)",
+                f->available ? "back" : "lost", outages,
+                outages > 1 ? "s" : "");
+        if (f->available)               /* gone and back since the last look */
+            ims_reg_set_access(&svc->reg, false, now);
+    }
+    svc->access_ok = f->available && !f->sr_blocked_t3525;
+    ims_reg_set_access(&svc->reg, svc->access_ok, now);
+    /* A REGISTER handed over in 5GMM-IDLE, its transmissions held for a
+     * connection that T3525 now forbids asking for: it will not leave. */
+    if (blocked_now &&
+        (svc->reg.state == IMS_REG_REFRESHING ||
+         svc->reg.state == IMS_REG_REGISTERING) &&
+        !ims_sip_engine_left(svc->engine, on_register_response)) {
+        ims_sip_engine_abandon(svc->engine, on_register_response);
+        (void)ims_reg_attempt_blocked(&svc->reg, now);
+    }
+}
+
 static void worker_cycle(struct ims_service *svc, uint64_t budget_ms,
                          bool stopping)
 {
     struct ims_pdu_state pdu;
+    struct ims_access_facts access;
     struct ims_ip_item ip;
     struct ims_sms_item sms;
-    bool pdu_changed, went_down, have_ip, have_sms;
+    bool pdu_changed, access_changed, went_down, have_ip, have_sms;
 
     /* What the engine's timers just did (a REGISTER that timed out) is
      * published before the sleep, not at the next wake-up. */
@@ -777,6 +843,7 @@ static void worker_cycle(struct ims_service *svc, uint64_t budget_ms,
     if ((stopping || svc->running) && sms_queue_empty(svc) &&
         ip_queue_empty(svc) && !ims_voice_has_work_locked(svc) &&
         svc->pdu_gen == svc->seen_pdu_gen &&
+        svc->access_seq == svc->seen_access_seq &&
         budget_ms > 0) {
         (void)mono_cond_wait_until(&svc->cond, &svc->lock,
                                    budget_ms == UINT64_MAX ? MONO_FOREVER
@@ -787,7 +854,15 @@ static void worker_cycle(struct ims_service *svc, uint64_t budget_ms,
     pdu = svc->pdu;
     went_down = svc->pdu_went_down;
     svc->pdu_went_down = false;
+    access_changed = svc->access_seq != svc->seen_access_seq;
+    svc->seen_access_seq = svc->access_seq;
+    access = svc->access;
     pthread_mutex_unlock(&svc->lock);
+
+    /* Before the PDU: a session that comes up while nothing can leave
+     * waits for the access. */
+    if (access_changed && !stopping)
+        apply_access(svc, &access);
 
     if (pdu_changed && !stopping) {
         /* A down/up pair can be coalesced into one wakeup: the binding is
@@ -966,6 +1041,10 @@ int ims_service_init(struct ims_service **out,
     ims_reg_identity_from_config(&id, cfg);
     ims_reg_init(&svc->reg, &id);
     ims_reg_seed(&svc->reg, retry_seed(svc));
+    /* Available until the bridge says otherwise. */
+    svc->access.available = true;
+    svc->seen_access = svc->access;
+    svc->access_ok = true;
     pthread_mutex_init(&svc->lock, NULL);
     /* Deadlines on the monotonic clock: a wall-clock step neither delays the
      * SIP timers nor turns every timed wait into an immediate timeout. */
@@ -1158,6 +1237,33 @@ void ims_service_set_pdu_active(struct ims_service *svc,
     if (changed)
         LOG_INF(IMS, "IMS PDU state active=%s pcscf=%s", active ? "yes" : "no",
                 next.has_pcscf ? "yes" : "no");
+}
+
+void ims_service_set_access(struct ims_service *svc,
+                            const struct ims_access_facts *f)
+{
+    bool changed;
+
+    if (!svc || !f)
+        return;
+    pthread_mutex_lock(&svc->lock);
+    changed = svc->access.available != f->available ||
+              svc->access.available_gen != f->available_gen ||
+              svc->access.sr_blocked_t3525 != f->sr_blocked_t3525 ||
+              svc->access.sr_blocked_gen != f->sr_blocked_gen ||
+              svc->access.ims_session_gen != f->ims_session_gen ||
+              svc->access.pcscf_gen != f->pcscf_gen;
+    if (changed) {
+        svc->access = *f;
+        svc->access_seq++;
+        pthread_cond_broadcast(&svc->cond);
+    }
+    pthread_mutex_unlock(&svc->lock);
+    if (changed)
+        LOG_DBG(IMS, "IMS access available=%s (gen %u) sr_blocked=%s (gen %u) "
+                "session gen %u P-CSCF gen %u", f->available ? "yes" : "no",
+                f->available_gen, f->sr_blocked_t3525 ? "yes" : "no",
+                f->sr_blocked_gen, f->ims_session_gen, f->pcscf_gen);
 }
 
 void ims_service_set_tx_callback(struct ims_service *svc,
