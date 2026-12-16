@@ -1,7 +1,8 @@
 #!/bin/sh
 # The daemon carries none of the test seams: the advance of
 # ue_timers_now_ms() and the RLS heartbeat timeout setter exist only in test
-# builds (VLTE_TEST_HOOKS); nor the USIM state's injected paths (S3-5d:
+# builds (VLTE_TEST_HOOKS), nor the SIP transaction timers' override; nor
+# the USIM state's injected paths (S3-5d:
 # usim_test_* and the bridge's path setter exist only with
 # -DUSIM_STATE_TESTING, never in production), nor the test daemon's
 # (tests/virtuallte-test: VLTE_USIM_TEST_ROOT, read by src/main.c).
@@ -58,7 +59,8 @@ if ! printf '%s\n' "$syms" | grep -q usim_state_open; then
 fi
 for sym in ue_timers_test_advance_ms g_test_offset_ms \
            ue_ran_transport_test_set_hb_timeout \
-           state_bridge_test_set_usim_paths g_usim_test_paths usim_test_; do
+           state_bridge_test_set_usim_paths g_usim_test_paths usim_test_ \
+           ims_sip_engine_test_set_timers; do
     n=$(printf '%s\n' "$syms" | grep -c "$sym" || true)
     if [ "$n" != 0 ]; then
         echo "FAIL $0: $bin has $n $sym symbol(s)"
@@ -71,4 +73,4 @@ if LC_ALL=C grep -a -q VLTE_USIM_TEST_ROOT "$bin"; then
     exit 1
 fi
 [ -z "$test_bin" ] || echo "the test daemon $test_bin carries the USIM seam (seen by these checks)"
-echo "PASS $0: no VLTE_USIM_TEST_ROOT, ue_timers_to_mono_ms and usim_state_open present, no ue_timers_test_advance_ms, g_test_offset_ms, ue_ran_transport_test_set_hb_timeout, state_bridge_test_set_usim_paths, g_usim_test_paths nor usim_test_* in $bin"
+echo "PASS $0: no VLTE_USIM_TEST_ROOT, ue_timers_to_mono_ms and usim_state_open present, no ue_timers_test_advance_ms, g_test_offset_ms, ue_ran_transport_test_set_hb_timeout, state_bridge_test_set_usim_paths, g_usim_test_paths, usim_test_* nor ims_sip_engine_test_set_timers in $bin"

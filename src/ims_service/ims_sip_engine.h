@@ -95,6 +95,30 @@ typedef void (*ims_sip_engine_req_cb)(void *user_data,
 int ims_sip_engine_create(struct ims_sip_engine **out);
 void ims_sip_engine_destroy(struct ims_sip_engine *eng);
 
+#ifdef VLTE_TEST_HOOKS
+/*
+ * Test builds only: the SIP transaction timers, in ms. A field left at 0
+ * keeps PJSIP's compiled value (T1 500, T2 4000, T4 5000, timeout 32000).
+ *
+ * PJSIP keeps them process-wide (pjsip_cfg()->tsx) and its transaction layer
+ * copies them when its module is initialised: the values set here are
+ * written there by the next ims_sip_engine_create(), on the engine's thread,
+ * and hold for that engine's life. Set them before ims_service_init(); NULL
+ * restores PJSIP's values, again from the next create.
+ *
+ * PJSIP's transaction timeout is not derived from T1: it is one value
+ * (pjsip_cfg()->tsx.td) for Timer B and F (RFC 3261's 64*T1), and also for
+ * Timer D, H and J. A test scaling T1 sets it too.
+ */
+struct ims_sip_test_timers {
+    unsigned t1_ms;
+    unsigned t2_ms;
+    unsigned t4_ms;
+    unsigned timeout_ms;
+};
+void ims_sip_engine_test_set_timers(const struct ims_sip_test_timers *t);
+#endif
+
 /* (Re)bind the transport. Changing an address replaces the transport so the
  * Via sent-by follows the new PDU address. */
 int ims_sip_engine_set_addresses(struct ims_sip_engine *eng,

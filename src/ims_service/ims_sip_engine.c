@@ -395,6 +395,37 @@ static pj_bool_t on_rx_request(pjsip_rx_data *rdata)
 /* lifecycle                                                                 */
 /* ------------------------------------------------------------------------ */
 
+#ifdef VLTE_TEST_HOOKS
+static pthread_mutex_t g_test_timers_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct ims_sip_test_timers g_test_timers;
+
+void ims_sip_engine_test_set_timers(const struct ims_sip_test_timers *t)
+{
+    pthread_mutex_lock(&g_test_timers_lock);
+    if (t)
+        g_test_timers = *t;
+    else
+        memset(&g_test_timers, 0, sizeof(g_test_timers));
+    pthread_mutex_unlock(&g_test_timers_lock);
+}
+
+/* Before pjsip_tsx_layer_init_module(), which copies pjsip_cfg()->tsx. Every
+ * value is written, PJSIP's own included: an earlier engine's override never
+ * outlives a restore. */
+static void test_apply_timers(void)
+{
+    struct ims_sip_test_timers t;
+
+    pthread_mutex_lock(&g_test_timers_lock);
+    t = g_test_timers;
+    pthread_mutex_unlock(&g_test_timers_lock);
+    pjsip_cfg()->tsx.t1 = t.t1_ms ? t.t1_ms : PJSIP_T1_TIMEOUT;
+    pjsip_cfg()->tsx.t2 = t.t2_ms ? t.t2_ms : PJSIP_T2_TIMEOUT;
+    pjsip_cfg()->tsx.t4 = t.t4_ms ? t.t4_ms : PJSIP_T4_TIMEOUT;
+    pjsip_cfg()->tsx.td = t.timeout_ms ? t.timeout_ms : PJSIP_TD_TIMEOUT;
+}
+#endif
+
 int ims_sip_engine_create(struct ims_sip_engine **out)
 {
     struct ims_sip_engine *eng;
@@ -419,6 +450,9 @@ int ims_sip_engine_create(struct ims_sip_engine **out)
     /* No TCP on the internal path: never switch transport on large requests
      * (an INVITE with SDP easily exceeds the UDP threshold). */
     pjsip_cfg()->endpt.disable_tcp_switch = PJ_TRUE;
+#ifdef VLTE_TEST_HOOKS
+    test_apply_timers();
+#endif
 
     if (pjsip_tsx_layer_init_module(eng->endpt) != PJ_SUCCESS ||
         pjsip_ua_init_module(eng->endpt, NULL) != PJ_SUCCESS ||
