@@ -469,7 +469,9 @@ static void make_bad_mac_nonce(char *out)
 
 /* Diagnostic on, a 401 whose MAC-A is wrong: the challenge and Milenage
  * lines are there (f1 shows the mismatch), and no digest is computed, so
- * there is no HA1 or response line. The UE answers with no REGISTER. */
+ * there is no HA1 or response line. The UE refuses the challenge with a
+ * REGISTER of the same registration carrying the refused nonce, an empty
+ * response and no auts (TS 24.229 §5.1.1.5.3, 24229a.txt:5493-5494). */
 static void test_ims_aka_crypto_lines_mac_failure(void)
 {
     char bad[64], www[512];
@@ -497,8 +499,19 @@ static void test_ims_aka_crypto_lines_mac_failure(void)
              "WWW-Authenticate: Digest realm=\"%s\", nonce=\"%s\", "
              "algorithm=AKAv1-MD5\r\n", REALM, bad);
     peer_respond(&peer, &reg1, 401, "Unauthorized", www, NULL, NULL, 0);
-    /* network not authenticated: no answer to the challenge */
-    assert(peer_wait(&peer, "REGISTER ", 500, &m) != 0);
+    /* network not authenticated: the challenge refused, not answered */
+    assert(peer_wait(&peer, "REGISTER ", 500, &m) == 0);
+    {
+        char v[512], p[128], c1[128], c2[128];
+
+        assert(sip_hdr(m.text, "Authorization", v, sizeof(v)) == 0);
+        assert(sip_param(v, "response", p, sizeof(p)) == 0 && !p[0]);
+        assert(sip_param(v, "nonce", p, sizeof(p)) == 0 && !strcmp(p, bad));
+        assert(!strstr(v, "auts") && !strstr(v, "cnonce"));
+        sip_hdr(reg1.text, "Call-ID", c1, sizeof(c1));
+        sip_hdr(m.text, "Call-ID", c2, sizeof(c2));
+        assert(!strcmp(c1, c2));
+    }
     {
         struct stopper st = { .svc = svc };
         pthread_t th;

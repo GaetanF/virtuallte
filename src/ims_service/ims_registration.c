@@ -13,6 +13,9 @@
 #include "ims_digest.h"
 
 #define IMS_REG_MAX_AUTH_ROUNDS     2
+/* TS 24.229 §5.1.1.5.10 (24229a.txt:5553): "A UE shall only respond to two
+ * consecutive invalid challenges". */
+#define IMS_REG_MAX_INVALID_CHALLENGES 2
 /* 423s answered again in one attempt, each with a larger Min-Expires. */
 #define IMS_REG_MAX_423             2
 
@@ -133,8 +136,10 @@ static int aka_res(const struct ims_reg_identity *id, const char *nonce,
 
     memset(&r, 0, sizeof(r));
     len = b64_decode(nonce, raw, sizeof(raw));
-    if (len < 32)
+    if (len < 32) {
+        rc = -3;                            /* no RAND || AUTN in it */
         goto out;
+    }
     LOG_CRYPTO("IMS-AKA challenge", "TS 33.203 6.1.1; RFC 3310 3.2",
                "nonce=base64(RAND||AUTN%s) RAND=%s AUTN=%s",
                len > 32 ? "||server data" : "",
@@ -287,8 +292,10 @@ static int new_binding(struct ims_registration *reg)
     snprintf(reg->call_id, sizeof(reg->call_id), "%s@virtuallte", rnd);
     reg->cseq = 0;
     reg->have_challenge = false;
+    reg->challenge_refused = false;
     reg->nc = 0;
     reg->auth_rounds = 0;
+    reg->invalid_challenges = 0;
     reg->last_min_expires = 0;
     reg->n_423 = 0;
     return 0;
@@ -641,6 +648,41 @@ enum ims_reg_event ims_reg_stop(struct ims_registration *reg, uint64_t now_ms)
     }
 }
 
+enum { CHALLENGE_VALID, CHALLENGE_INVALID, CHALLENGE_UNANSWERABLE };
+
+/*
+ * TS 24.229 §5.1.1.5.1 (24229a.txt:5462-5464): RAND and AUTN extracted,
+ * the MAC checked. INVALID: the network is not authenticated (the MAC
+ * does not verify, or the nonce holds no RAND || AUTN); UNANSWERABLE: an
+ * algorithm the UE does not support, or SIM keys it cannot use. RES is
+ * computed and wiped at once; the answer computes it again.
+ */
+static int challenge_verdict(const struct ims_registration *reg,
+                             const struct ims_sip_challenge *c)
+{
+    uint8_t res[8];
+    int rc;
+
+    if (strcasecmp(c->algorithm, "AKAv1-MD5") && strcasecmp(c->algorithm, "MD5")) {
+        LOG_WRN(IMS, "IMS REGISTER: unsupported algorithm %s", c->algorithm);
+        return CHALLENGE_UNANSWERABLE;
+    }
+    rc = aka_res(&reg->id, c->nonce, res);
+    secure_zero(res, sizeof(res));
+    if (rc == 0)
+        return CHALLENGE_VALID;
+    if (rc == -2) {
+        LOG_WRN(IMS, "IMS AKA: MAC mismatch, network not authenticated");
+        return CHALLENGE_INVALID;
+    }
+    if (rc == -3) {
+        LOG_WRN(IMS, "IMS AKA: nonce carries no RAND and AUTN");
+        return CHALLENGE_INVALID;
+    }
+    LOG_WRN(IMS, "IMS AKA: cannot compute RES (SIM keys)");
+    return CHALLENGE_UNANSWERABLE;
+}
+
 static int build_authorization(struct ims_registration *reg, char *out,
                                size_t cap, const char *uri)
 {
@@ -662,6 +704,15 @@ static int build_authorization(struct ims_registration *reg, char *out,
         return 0;
     }
 
+    if (reg->challenge_refused) {
+        /* TS 24.229 §5.1.1.5.3 (24229a.txt:5493-5494): the challenge is
+         * deemed invalid, said with no "auts" and an empty "response". */
+        rc = snprintf(out, cap,
+                      "Digest username=\"%s\", realm=\"%s\", nonce=\"%s\", "
+                      "uri=\"%s\", response=\"\", algorithm=%s",
+                      reg->id.impi, c->realm, c->nonce, uri, c->algorithm);
+        return (rc > 0 && (size_t)rc < cap) ? 0 : -1;
+    }
     if (strcasecmp(c->algorithm, "AKAv1-MD5") && strcasecmp(c->algorithm, "MD5")) {
         LOG_WRN(IMS, "IMS REGISTER: unsupported algorithm %s", c->algorithm);
         return -1;
@@ -796,6 +847,7 @@ static enum ims_reg_event on_success(struct ims_registration *reg,
     reg->failures = 0;
     reg->local_failures = 0;
     reg->auth_rounds = 0;
+    reg->invalid_challenges = 0;
     reg->n_423 = 0;
     reg->last_min_expires = 0;
     reg->retry_at_ms = 0;
@@ -929,12 +981,30 @@ enum ims_reg_event ims_reg_on_response(struct ims_registration *reg,
     if (rsp->status >= 200 && rsp->status < 300)
         return on_success(reg, rsp, now_ms);
 
-    if ((rsp->status == 401) && rsp->has_challenge &&
-        ++reg->auth_rounds <= IMS_REG_MAX_AUTH_ROUNDS) {
-        reg->challenge = rsp->challenge;
-        reg->have_challenge = true;
-        reg->nc = 0;
-        return IMS_REG_EV_SEND;
+    if (rsp->status == 401 && rsp->has_challenge) {
+        int v = challenge_verdict(reg, &rsp->challenge);
+
+        if (v == CHALLENGE_INVALID &&
+            ++reg->invalid_challenges <= IMS_REG_MAX_INVALID_CHALLENGES) {
+            LOG_WRN(IMS, "IMS REGISTER: challenge refused (%d in a row), "
+                    "said with an empty response", reg->invalid_challenges);
+            reg->challenge = rsp->challenge;
+            reg->have_challenge = true;
+            reg->challenge_refused = true;
+            reg->nc = 0;
+            return IMS_REG_EV_SEND;
+        }
+        if (v == CHALLENGE_VALID &&
+            ++reg->auth_rounds <= IMS_REG_MAX_AUTH_ROUNDS) {
+            reg->invalid_challenges = 0;
+            reg->challenge = rsp->challenge;
+            reg->have_challenge = true;
+            reg->challenge_refused = false;
+            reg->nc = 0;
+            return IMS_REG_EV_SEND;
+        }
+        /* Not answerable, a third invalid one in a row, or too many valid
+         * ones: the attempt ends (authentication class, below). */
     }
 
     if (deregistering) {

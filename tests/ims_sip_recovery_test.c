@@ -18,6 +18,7 @@
  */
 
 #include "sip_test_peer.h"
+#include "aka_test_vectors.h"
 
 #include <errno.h>
 
@@ -87,6 +88,9 @@ static struct ims_service *start(struct sip_peer *peer, bool voice,
     ims_reg_test_set_backoff(TEST_BACKOFF_BASE_MS, TEST_BACKOFF_MAX_MS);
     assert(ue_instance_config_set_defaults(&cfg) == 0);
     cfg.voice.enabled = voice;
+    /* The subscriber of aka_test_vectors.h, for the tests that challenge. */
+    snprintf(cfg.sim.key, sizeof(cfg.sim.key), "%s", K_HEX);
+    snprintf(cfg.sim.opc, sizeof(cfg.sim.opc), "%s", OPC_HEX);
     assert(ims_service_init(&svc, &cfg) == 0);
     peer_init(peer, svc);
     peer_script(peer, &(struct peer_rule){ .method = "REGISTER",
@@ -1219,6 +1223,80 @@ static void test_loss_abandons_the_replacing_register(void)
     printf("test_loss_abandons_the_replacing_register: ok\n");
 }
 
+
+static int one_failure(void *ud)
+{
+    return info(ud).failures >= 1;
+}
+
+/*
+ * On the wire (24229a.txt:5493-5494, 5553): every challenge carries a MAC
+ * that does not verify. The UE refuses the first two with a REGISTER of the
+ * same registration carrying the refused nonce, an empty response and no
+ * auts; the third ends the attempt (authentication class), and nothing
+ * more goes before the retry delay. A new, valid vector then: the next
+ * attempt, on a new Call-ID, answers it and registers.
+ */
+static void test_two_invalid_challenges_stop(void)
+{
+    static struct sip_peer peer;
+    const struct peer_rule rules[] = {
+        { .method = "REGISTER", .act = PEER_ACT_ACCEPT },
+    };
+    struct ims_service *svc = start_scripted(&peer, false, rules, 1);
+    struct ims_service_reg_info i;
+    char bad[64], good[64], www[256], v[512], p[128];
+    struct peer_msg m[5];
+    struct peer_txn t;
+
+    make_nonce_vector(1, true, bad);
+    make_www(bad, www, sizeof(www));
+    peer_set_challenge(&peer, www, bad);
+    peer_activate(&peer);
+    assert(wait_until(one_failure, svc, 3000) == 0);
+    ms_sleep(300);
+    assert(peer_count(&peer, "REGISTER") == 3);
+    assert(peer_answered(&peer, "REGISTER", 401) == 3);
+    i = info(svc);
+    assert(!i.registered && i.failures == 1);
+    assert(i.loss.cls == IMS_REG_CLASS_AUTHENTICATION && i.loss.status == 401);
+    for (int k = 0; k < 3; k++) {
+        assert(peer_wait(&peer, "REGISTER ", 100, &m[k]) == 0);
+        assert(peer_txn(&peer, "REGISTER", k, &t) == 0 &&
+               t.cseq == (unsigned)k + 1);
+        assert(sip_hdr(m[k].text, "Authorization", v, sizeof(v)) == 0);
+        assert(sip_param(v, "response", p, sizeof(p)) == 0 && !p[0]);
+        assert(!strstr(v, "auts"));
+        if (k > 0) {
+            assert(sip_param(v, "nonce", p, sizeof(p)) == 0 && !strcmp(p, bad));
+            assert(peer_txn(&peer, "REGISTER", 0, &t) == 0);
+            sip_hdr(m[k].text, "Call-ID", p, sizeof(p));
+            assert(!strcmp(p, t.call_id));
+        }
+    }
+    printf("  invalid MAC: 3 REGISTERs (2 refusals with an empty response), "
+           "then stopped, class %d\n", (int)i.loss.cls);
+
+    make_nonce_vector(2, false, good);
+    assert(strcmp(good, bad) != 0);
+    make_www(good, www, sizeof(www));
+    peer_set_challenge(&peer, www, good);
+    assert(wait_until(is_registered, svc, FIRST_RETRY_MAX_MS + 1500) == 0);
+    assert(peer_count(&peer, "REGISTER") == 5);
+    assert(peer_txn(&peer, "REGISTER", 3, &t) == 0);
+    assert(peer_txn(&peer, "REGISTER", 0, &(struct peer_txn){ 0 }) == 0);
+    for (int k = 3; k < 5; k++)
+        assert(peer_wait(&peer, "REGISTER ", 100, &m[k]) == 0);
+    assert(sip_hdr(m[4].text, "Authorization", v, sizeof(v)) == 0);
+    assert(sip_param(v, "nonce", p, sizeof(p)) == 0 && !strcmp(p, good));
+    assert(sip_param(v, "response", p, sizeof(p)) == 0 && strlen(p) == 32);
+    assert(sip_param(v, "nc", p, sizeof(p)) == 0 && !strcmp(p, "00000001"));
+    sip_hdr(m[0].text, "Call-ID", p, sizeof(p));
+    assert(strcmp(p, t.call_id) != 0);
+    finish(svc);
+    printf("test_two_invalid_challenges_stop: ok\n");
+}
+
 /* RECOVERY_TESTS="name,name": only those (a reproduction, one at a time). */
 static bool selected(const char *name)
 {
@@ -1266,6 +1344,7 @@ int main(void)
     RUN(test_reregister_504_initial_registration);
     RUN(test_305_leaves_the_pcscf_ignoring_the_contact);
     RUN(test_loss_abandons_the_replacing_register);
+    RUN(test_two_invalid_challenges_stop);
     printf("ims_sip_recovery_test: OK\n");
     return 0;
 }

@@ -83,6 +83,8 @@ static struct ims_reg_identity identity(void)
     return id;
 }
 
+static struct ims_reg_response challenge(bool qop_auth);
+
 static struct ims_reg_response response(int status, uint32_t expires)
 {
     struct ims_reg_response r;
@@ -1036,11 +1038,24 @@ static void test_challenge_loop_and_mac(void)
     snprintf(r.challenge.nonce, sizeof(r.challenge.nonce),
              "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=");
     assert(ims_reg_on_response(&reg, &r, 0) == IMS_REG_EV_SEND);
-    /* Network authentication fails: nothing is sent. */
-    assert(ims_reg_build_request(&reg, &req) != 0);
+    /* Network authentication fails: the challenge is refused with an
+     * empty response (24229a.txt:5493-5494), never answered with RES. */
+    assert(ims_reg_build_request(&reg, &req) == 0);
+    assert(strstr(req.authorization, "response=\"\""));
     assert(ims_reg_on_response(&reg, &r, 0) == IMS_REG_EV_SEND);
-    /* Third consecutive 401: give up this attempt. */
+    /* Third consecutive invalid 401: give up this attempt (only two are
+     * answered, 24229a.txt:5553). */
     assert(ims_reg_on_response(&reg, &r, 0) == IMS_REG_EV_FAILED);
+    assert(reg.loss.cls == IMS_REG_CLASS_AUTHENTICATION);
+
+    /* Valid challenges: answered twice, a third gives up too. */
+    ims_reg_init(&reg, &id);
+    ims_reg_start(&reg, IP, 5062, 0);
+    r = challenge(true);
+    assert(ims_reg_on_response(&reg, &r, 0) == IMS_REG_EV_SEND);
+    assert(ims_reg_on_response(&reg, &r, 0) == IMS_REG_EV_SEND);
+    assert(ims_reg_on_response(&reg, &r, 0) == IMS_REG_EV_FAILED);
+    assert(reg.loss.cls == IMS_REG_CLASS_AUTHENTICATION);
 }
 
 static void test_deregistration(void)
@@ -2213,6 +2228,125 @@ static void test_305_leaves_the_pcscf_ignoring_the_contact(void)
     assert(reg.failures == 2 && reg.loss.reason == IMS_REG_LOSS_USE_PROXY);
 }
 
+
+/* ------------------------------------------------------------------------ */
+/* invalid challenges                                                        */
+/* ------------------------------------------------------------------------ */
+
+/* A 401 whose AUTN does not verify: 32 bytes of zeros, valid base64. */
+static struct ims_reg_response bad_challenge(void)
+{
+    struct ims_reg_response r = challenge(true);
+
+    snprintf(r.challenge.nonce, sizeof(r.challenge.nonce),
+             "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=");
+    return r;
+}
+
+/* The REGISTER that refuses a challenge: the same registration, the
+ * refused nonce, an empty response, no auts, nothing computed. */
+static void expect_refusal(struct ims_registration *reg, const char *call_id,
+                           unsigned cseq)
+{
+    struct ims_reg_request req;
+
+    assert(ims_reg_build_request(reg, &req) == 0);
+    assert(!strcmp(req.req.call_id, call_id) && req.req.cseq == (int)cseq);
+    assert(strstr(req.authorization, "response=\"\""));
+    assert(strstr(req.authorization,
+                  "nonce=\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\""));
+    assert(!strstr(req.authorization, "auts") &&
+           !strstr(req.authorization, "cnonce"));
+}
+
+/*
+ * 24229a.txt:5493-5494: "If, in a 401 (Unauthorized) response, either the
+ * MAC or SQN is incorrect the UE shall respond with a further REGISTER
+ * indicating to the S-CSCF that the challenge has been deemed invalid ...
+ * in the case where the UE deems the MAC parameter to be invalid the
+ * subsequent REGISTER request shall contain no "auts" Authorization header
+ * field parameter and an empty "response" Authorization header field
+ * parameter". 5553: "A UE shall only respond to two consecutive invalid
+ * challenges. The UE may attempt to register with the network again after
+ * an implementation specific time." So the first and the second invalid
+ * challenge get that REGISTER, a third in a row ends the attempt: the
+ * authentication class, the retry delay. A valid challenge between them
+ * breaks the row. A challenge the UE cannot answer at all (an algorithm it
+ * does not support) ends the attempt at once.
+ */
+static void test_two_invalid_challenges_stop(void)
+{
+    struct ims_reg_identity id = identity();
+    struct ims_registration reg;
+    struct ims_reg_request req;
+    struct ims_reg_response bad = bad_challenge(), good = challenge(true);
+    char cid[64];
+    uint64_t at;
+
+    ims_reg_init(&reg, &id);
+    ims_reg_set_random(&reg, draw_min, NULL);
+    assert(ims_reg_start(&reg, IP, 5062, 0) == IMS_REG_EV_SEND);
+    assert(ims_reg_build_request(&reg, &req) == 0);
+    snprintf(cid, sizeof(cid), "%s", req.req.call_id);
+    assert(ims_reg_on_response(&reg, &bad, 0) == IMS_REG_EV_SEND);
+    expect_refusal(&reg, cid, 2);
+    assert(ims_reg_on_response(&reg, &bad, 0) == IMS_REG_EV_SEND);
+    expect_refusal(&reg, cid, 3);
+    assert(ims_reg_on_response(&reg, &bad, 0) == IMS_REG_EV_FAILED);
+    assert(!ims_reg_is_registered(&reg) && reg.failures == 1);
+    assert(reg.loss.cls == IMS_REG_CLASS_AUTHENTICATION &&
+           reg.loss.status == 401);
+    assert(ims_reg_next_deadline(&reg, &at) && at == upper_wait(1) / 2);
+    /* The next attempt: a new Call-ID, the count of refusals afresh. */
+    assert(ims_reg_tick(&reg, at) == IMS_REG_EV_SEND);
+    assert(ims_reg_build_request(&reg, &req) == 0);
+    assert(strcmp(req.req.call_id, cid) != 0);
+    snprintf(cid, sizeof(cid), "%s", req.req.call_id);
+    assert(ims_reg_on_response(&reg, &bad, at) == IMS_REG_EV_SEND);
+    expect_refusal(&reg, cid, 2);
+
+    /* A valid challenge breaks the row: answered with RES. */
+    assert(ims_reg_on_response(&reg, &good, at) == IMS_REG_EV_SEND);
+    assert(ims_reg_build_request(&reg, &req) == 0);
+    assert(!strstr(req.authorization, "response=\"\"") &&
+           strstr(req.authorization, "cnonce="));
+    assert(ims_reg_on_response(&reg, &bad, at) == IMS_REG_EV_SEND);
+    expect_refusal(&reg, cid, 4);
+    assert(ims_reg_on_response(&reg, &bad, at) == IMS_REG_EV_SEND);
+    expect_refusal(&reg, cid, 5);
+    assert(ims_reg_on_response(&reg, &bad, at) == IMS_REG_EV_FAILED);
+    assert(reg.loss.cls == IMS_REG_CLASS_AUTHENTICATION && reg.failures == 2);
+
+    /* Not answerable: an algorithm the UE does not support. */
+    ims_reg_init(&reg, &id);
+    assert(ims_reg_start(&reg, IP, 5062, 0) == IMS_REG_EV_SEND);
+    snprintf(good.challenge.algorithm, sizeof(good.challenge.algorithm),
+             "SHA-512-256");
+    assert(ims_reg_on_response(&reg, &good, 0) == IMS_REG_EV_FAILED);
+    assert(reg.loss.cls == IMS_REG_CLASS_AUTHENTICATION && reg.failures == 1);
+
+    /* A refused challenge on a refresh: refused the same way, the binding
+     * in use meanwhile; the third ends it. */
+    {
+        struct ims_reg_response ok = response(200, 3600);
+
+        ims_reg_init(&reg, &id);
+        assert(ims_reg_start(&reg, IP, 5062, 0) == IMS_REG_EV_SEND);
+        assert(ims_reg_build_request(&reg, &req) == 0);
+        assert(ims_reg_on_response(&reg, &ok, 0) == IMS_REG_EV_REGISTERED);
+        assert(ims_reg_tick(&reg, reg.refresh_at_ms) == IMS_REG_EV_SEND);
+        assert(ims_reg_build_request(&reg, &req) == 0);
+        snprintf(cid, sizeof(cid), "%s", req.req.call_id);
+        assert(ims_reg_on_response(&reg, &bad, 0) == IMS_REG_EV_SEND);
+        assert(ims_reg_is_registered(&reg));
+        expect_refusal(&reg, cid, 3);
+        assert(ims_reg_on_response(&reg, &bad, 0) == IMS_REG_EV_SEND);
+        assert(ims_reg_on_response(&reg, &bad, 0) == IMS_REG_EV_FAILED);
+        assert(!ims_reg_is_registered(&reg) &&
+               reg.loss.cls == IMS_REG_CLASS_AUTHENTICATION);
+    }
+}
+
 int main(void)
 {
     test_home_domain();
@@ -2247,6 +2381,7 @@ int main(void)
     test_reregister_504_initial_registration();
     test_reregister_other_failures_lose_at_once();
     test_305_leaves_the_pcscf_ignoring_the_contact();
+    test_two_invalid_challenges_stop();
     if (probe_entropy_seam()) {
         test_no_entropy_fails_explicitly();
         test_no_entropy_no_half_binding();

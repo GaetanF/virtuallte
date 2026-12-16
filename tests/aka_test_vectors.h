@@ -9,6 +9,7 @@
  */
 
 #include <assert.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -59,22 +60,55 @@ AKA_FN void b64(const uint8_t *in, size_t n, char *out)
     out[o] = '\0';
 }
 
-AKA_FN void make_nonce(char *out)
+/*
+ * The nonce of vector `idx`: idx 0 is test set 1 itself; idx n > 0 a new
+ * vector of the same subscriber, as an HSS would issue the next one: RAND
+ * with its last byte XOR n, SQN + n, the MAC and AK computed for them
+ * (TS 35.206 f1, f5), so the UE accepts it and RAND/AUTN differ from every
+ * other idx. With `bad_mac`, one bit of MAC-A flipped: a challenge the UE
+ * must refuse (TS 33.102 6.3.3, "XMAC ... different from MAC").
+ */
+AKA_FN void make_nonce_vector(unsigned idx, bool bad_mac, char *out)
 {
-    uint8_t k[16], opc[16], raw[32];
+    uint8_t k[16], opc[16], rnd[16], sqn[6], raw[32];
     struct ue_milenage_result r;
+    unsigned carry = idx;
     int i;
 
     hex_to(K_HEX, k, 16);
     hex_to(OPC_HEX, opc, 16);
-    assert(ue_milenage_compute(opc, k, RAND, SQN, AMF, &r) == 0);
-    assert(!memcmp(r.res, RES, 8));
-    memcpy(raw, RAND, 16);
+    memcpy(rnd, RAND, 16);
+    rnd[15] ^= (uint8_t)idx;
+    memcpy(sqn, SQN, 6);
+    for (i = 5; i >= 0 && carry; i--) {
+        carry += sqn[i];
+        sqn[i] = (uint8_t)carry;
+        carry >>= 8;
+    }
+    assert(ue_milenage_compute(opc, k, rnd, sqn, AMF, &r) == 0);
+    if (idx == 0)
+        assert(!memcmp(r.res, RES, 8));
+    memcpy(raw, rnd, 16);
     for (i = 0; i < 6; i++)
-        raw[16 + i] = SQN[i] ^ r.ak[i];
+        raw[16 + i] = sqn[i] ^ r.ak[i];
     memcpy(raw + 22, AMF, 2);
     memcpy(raw + 24, r.mac_a, 8);
+    if (bad_mac)
+        raw[31] ^= 0x01;
     b64(raw, sizeof(raw), out);
+}
+
+AKA_FN void make_nonce(char *out)
+{
+    make_nonce_vector(0, false, out);
+}
+
+/* A WWW-Authenticate value for `nonce`, as the tests' P-CSCF sends it. */
+AKA_FN void make_www(const char *nonce, char *out, size_t cap)
+{
+    snprintf(out, cap,
+             "Digest realm=\"ims.mnc001.mcc208.3gppnetwork.org\", "
+             "nonce=\"%s\", algorithm=AKAv1-MD5, qop=\"auth\"", nonce);
 }
 
 #endif /* AKA_TEST_VECTORS_H */

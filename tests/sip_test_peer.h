@@ -61,7 +61,10 @@ enum peer_act {
     /* REGISTER: challenge (peer_set_challenge) or store the binding and
      * answer 200; Expires 0 removes it. SUBSCRIBE: 200 and the dialog is
      * kept for peer_send_notify(). Any other method: 200 with no body (an
-     * INVITE's would carry no SDP: answer calls by hand). */
+     * INVITE's would carry no SDP: answer calls by hand).
+     * A counted ACCEPT rule counts every REGISTER transaction it serves,
+     * the 401 it answers with a challenge included: with the challenge on,
+     * an initial registration takes two of its count (401, then 200). */
     PEER_ACT_ACCEPT = 1,
     /* Answer `code` with the headers the rule asks for. */
     PEER_ACT_RESPOND,
@@ -815,7 +818,10 @@ PEER_FN void peer_script_clear(struct sip_peer *p)
 }
 
 /* REGISTERs under ACCEPT are challenged with `www` (a WWW-Authenticate
- * value) until one carries `nonce` after the 401 that gave it. */
+ * value) until one carries `nonce` after the 401 that gave it. Called
+ * again with another vector (make_nonce_vector() in aka_test_vectors.h),
+ * it issues a new challenge: the next REGISTER is challenged with it,
+ * whatever nonce it carries. */
 PEER_FN void peer_set_challenge(struct sip_peer *p, const char *www,
                                 const char *nonce)
 {
@@ -828,7 +834,9 @@ PEER_FN void peer_set_challenge(struct sip_peer *p, const char *www,
 }
 
 /* The network loses the UE's registration: the binding goes, and with the
- * challenge on, the nonce too, so the next REGISTER is challenged anew. */
+ * challenge on, the nonce too, so the next REGISTER is challenged anew,
+ * with the same challenge (the same nonce, byte for byte): give a new
+ * vector with peer_set_challenge() for a distinct RAND/AUTN. */
 PEER_FN void peer_forget_binding(struct sip_peer *p)
 {
     pthread_mutex_lock(&p->lock);

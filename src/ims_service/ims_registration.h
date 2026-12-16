@@ -147,8 +147,12 @@ struct ims_registration {
 
     bool have_challenge;
     struct ims_sip_challenge challenge;
+    /* The stored challenge was refused (its AUTN does not verify): the
+     * next REGISTER says so, with an empty response. */
+    bool challenge_refused;
     uint32_t nc;
-    int auth_rounds;             /* consecutive 401s in this attempt */
+    int auth_rounds;             /* valid challenges answered in this attempt */
+    int invalid_challenges;      /* refused challenges in a row */
 
     uint32_t granted_expires;
     uint64_t expires_at_ms;      /* when the binding of the last 2xx ends */

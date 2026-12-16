@@ -715,6 +715,50 @@ static void test_peer_forget_binding(void)
     printf("test_peer_forget_binding: ok\n");
 }
 
+
+/*
+ * A new vector for a new challenge: after the network forgets the binding,
+ * peer_set_challenge() with vector 1 makes the re-challenge carry another
+ * RAND and AUTN than vector 0 (not the byte-identical nonce
+ * peer_forget_binding() alone would repeat). The UE answers it afresh.
+ */
+static void test_peer_new_vector(void)
+{
+    static struct sip_peer peer;
+    struct ims_service *svc = start_service(&peer);
+    struct answered_wait w = { &peer, 2 };
+    char n0[64], n1[64], www[256], v[512], p[128];
+    struct peer_msg m;
+
+    make_nonce_vector(0, false, n0);
+    make_nonce_vector(1, false, n1);
+    assert(strcmp(n0, n1) != 0);
+    /* RAND (bytes 0..15) differs in its last byte (base64 characters
+     * 20..23 hold bytes 15..17), and AUTN's MAC (bytes 24..31,
+     * characters 32..43), computed over the new RAND and SQN, too. */
+    assert(memcmp(n0, n1, 20) == 0 && memcmp(n0 + 20, n1 + 20, 4) != 0);
+    assert(memcmp(n0 + 32, n1 + 32, 12) != 0);
+    make_www(n0, www, sizeof(www));
+    peer_set_challenge(&peer, www, n0);
+    peer_script(&peer, &(struct peer_rule){ .method = "REGISTER",
+                                             .act = PEER_ACT_ACCEPT,
+                                             .expires_s = 4 });
+    peer_activate(&peer);
+    assert(wait_until(is_registered, svc, 3000) == 0);
+    peer_forget_binding(&peer);
+    make_www(n1, www, sizeof(www));
+    peer_set_challenge(&peer, www, n1);
+    assert(wait_until(register_200s, &w, 5000) == 0);
+    for (int k = 0; k < 4; k++)
+        assert(peer_wait(&peer, "REGISTER ", 100, &m) == 0);
+    assert(sip_hdr(m.text, "Authorization", v, sizeof(v)) == 0);
+    assert(sip_param(v, "nonce", p, sizeof(p)) == 0 && !strcmp(p, n1));
+    assert(sip_param(v, "response", p, sizeof(p)) == 0 && strlen(p) == 32);
+    assert(sip_param(v, "nc", p, sizeof(p)) == 0 && !strcmp(p, "00000001"));
+    ims_service_destroy(svc);
+    printf("test_peer_new_vector: ok\n");
+}
+
 static int one_register(void *ud)
 {
     return peer_count(ud, "REGISTER") >= 1;
@@ -787,6 +831,7 @@ int main(void)
     test_failed_retransmission_keeps_transaction();
     test_peer_script_selftest();
     test_peer_forget_binding();
+    test_peer_new_vector();
     test_peer_silence_triggers_timer_f();
     printf("ims_sip_tools_test: OK\n");
     return 0;
