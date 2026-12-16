@@ -216,9 +216,11 @@ static void capture_deliver(void *ud, const uint8_t *packet, size_t len)
     c->n++;
 }
 
-/* A request of the UE to the peer, as its datagram. */
-static void ue_sends(struct sip_peer *p, const char *method, const char *branch,
-                     unsigned cseq, const char *extra)
+/* A request of the UE to the peer, as its datagram, in the dialog call_id
+ * (to_tag: the peer's tag once the dialog exists, NULL before). */
+static void ue_sends_call(struct sip_peer *p, const char *method,
+                          const char *branch, const char *call_id,
+                          const char *to_tag, unsigned cseq, const char *extra)
 {
     char text[2048];
     uint8_t pkt[2200];
@@ -229,16 +231,27 @@ static void ue_sends(struct sip_peer *p, const char *method, const char *branch,
                  "Via: SIP/2.0/UDP 10.60.0.2:5062;rport;branch=%s\r\n"
                  "Max-Forwards: 70\r\n"
                  "From: <sip:user@ims.test>;tag=ue1\r\n"
-                 "To: <sip:user@ims.test>\r\n"
-                 "Call-ID: call-%s@ue\r\nCSeq: %u %s\r\n"
+                 "To: <sip:user@ims.test>%s%s\r\n"
+                 "Call-ID: %s\r\nCSeq: %u %s\r\n"
                  "Contact: <sip:user@10.60.0.2:5062>\r\n%s"
                  "Content-Length: 0\r\n\r\n",
-                 method, branch, branch, cseq, method, extra ? extra : "");
+                 method, branch, to_tag ? ";tag=" : "", to_tag ? to_tag : "",
+                 call_id, cseq, method, extra ? extra : "");
     assert(n > 0 && (size_t)n < sizeof(text));
     len = ims_ip_build_udp_ipv4(pkt, sizeof(pkt), p->ue_ip, p->pcscf_ip, 5062,
                                 5060, (const uint8_t *)text, (size_t)n);
     assert(len > 0);
     assert(peer_tx(pkt, (size_t)len, p) == 0);
+}
+
+/* A request outside any dialog, its Call-ID made from its branch. */
+static void ue_sends(struct sip_peer *p, const char *method, const char *branch,
+                     unsigned cseq, const char *extra)
+{
+    char call_id[128];
+
+    snprintf(call_id, sizeof(call_id), "call-%s@ue", branch);
+    ue_sends_call(p, method, branch, call_id, NULL, cseq, extra);
 }
 
 static int status_of(const struct peer_msg *m)
@@ -393,6 +406,52 @@ static void test_peer_script_selftest(void)
     ue_sends(&p, "SUBSCRIBE", "z9hG4bKs2", 2, "Event: reg\r\n");
     assert(c.n == 12 && status_of(&c.last) == 489);
 
+    /* The NOTIFY sequence: a refresh SUBSCRIBE in the dialog keeps it (a
+     * CSeq lower than the last one is answered 500, rfc3261.txt:4269-4272);
+     * a new subscription starts it again. Every NOTIFY is a new branch
+     * ("unique across space and time", rfc3261.txt:2166). */
+    {
+        char branches[3][96], via[256];
+        int nb = 0;
+
+        peer_script(&p, &(struct peer_rule){ .method = "SUBSCRIBE", .count = 3,
+                                              .act = PEER_ACT_ACCEPT });
+        ue_sends_call(&p, "SUBSCRIBE", "z9hG4bKs3", "dlg-a@ue", NULL, 1,
+                      "Event: reg\r\nExpires: 600000\r\n");
+        assert(c.n == 13 && status_of(&c.last) == 200);
+        assert(peer_send_notify(&p, "active", NULL) == 0);
+        assert(sip_hdr(c.last.text, "CSeq", v, sizeof(v)) == 0 &&
+               !strcmp(v, "1 NOTIFY"));
+        assert(sip_hdr(c.last.text, "Via", via, sizeof(via)) == 0);
+        assert(sip_param(via, "branch", branches[nb++], sizeof(branches[0])) == 0);
+
+        /* Refresh in the dialog. */
+        ue_sends_call(&p, "SUBSCRIBE", "z9hG4bKs4", "dlg-a@ue", "pcscf1", 2,
+                      "Event: reg\r\nExpires: 600000\r\n");
+        assert(c.n == 15 && status_of(&c.last) == 200);
+        assert(peer_send_notify(&p, "active", NULL) == 0);
+        assert(sip_hdr(c.last.text, "CSeq", v, sizeof(v)) == 0 &&
+               !strcmp(v, "2 NOTIFY"));
+        assert(sip_hdr(c.last.text, "Call-ID", v, sizeof(v)) == 0 &&
+               !strcmp(v, "dlg-a@ue"));
+        assert(sip_hdr(c.last.text, "Via", via, sizeof(via)) == 0);
+        assert(sip_param(via, "branch", branches[nb++], sizeof(branches[0])) == 0);
+
+        /* A new subscription. */
+        ue_sends_call(&p, "SUBSCRIBE", "z9hG4bKs5", "dlg-b@ue", NULL, 1,
+                      "Event: reg\r\nExpires: 600000\r\n");
+        assert(c.n == 17 && status_of(&c.last) == 200);
+        assert(peer_send_notify(&p, "active", NULL) == 0);
+        assert(sip_hdr(c.last.text, "CSeq", v, sizeof(v)) == 0 &&
+               !strcmp(v, "1 NOTIFY"));
+        assert(sip_hdr(c.last.text, "Call-ID", v, sizeof(v)) == 0 &&
+               !strcmp(v, "dlg-b@ue"));
+        assert(sip_hdr(c.last.text, "Via", via, sizeof(via)) == 0);
+        assert(sip_param(via, "branch", branches[nb], sizeof(branches[0])) == 0);
+        for (int k = 0; k < nb; k++)
+            assert(strcmp(branches[k], branches[nb]) != 0);
+    }
+
     /* Order kept: a rule added behind a live one, after a used-up one
      * ahead of both, comes after the live one. */
     peer_script(&p, &(struct peer_rule){ .method = "INFO", .count = 1,
@@ -400,23 +459,23 @@ static void test_peer_script_selftest(void)
     peer_script(&p, &(struct peer_rule){ .method = "INFO", .count = 1,
                                           .act = PEER_ACT_RESPOND, .code = 500 });
     ue_sends(&p, "INFO", "z9hG4bKi1", 1, NULL);
-    assert(c.n == 13 && status_of(&c.last) == 403);
+    assert(c.n == 19 && status_of(&c.last) == 403);
     peer_script(&p, &(struct peer_rule){ .method = "INFO", .count = 1,
                                           .act = PEER_ACT_RESPOND, .code = 408 });
     ue_sends(&p, "INFO", "z9hG4bKi2", 2, NULL);
-    assert(c.n == 14 && status_of(&c.last) == 500);
+    assert(c.n == 20 && status_of(&c.last) == 500);
     ue_sends(&p, "INFO", "z9hG4bKi3", 3, NULL);
-    assert(c.n == 15 && status_of(&c.last) == 408);
+    assert(c.n == 21 && status_of(&c.last) == 408);
 
     /* Silent until told. */
     peer_script(&p, &(struct peer_rule){ .act = PEER_ACT_SILENT });
     ue_sends(&p, "MESSAGE", "z9hG4bKm7", 8, NULL);
     ue_sends(&p, "OPTIONS", "z9hG4bKo1", 1, NULL);
-    assert(c.n == 15);
+    assert(c.n == 21);
     peer_script_clear(&p);
     peer_script(&p, &(struct peer_rule){ .act = PEER_ACT_ACCEPT, .count = 1 });
     ue_sends(&p, "OPTIONS", "z9hG4bKo2", 2, NULL);
-    assert(c.n == 16 && status_of(&c.last) == 200);
+    assert(c.n == 22 && status_of(&c.last) == 200);
     printf("test_peer_script_selftest: ok\n");
 }
 

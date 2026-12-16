@@ -156,7 +156,8 @@ struct sip_peer {
     char sub_target[256];    /* the UE's Contact URI */
     unsigned sub_cseq;
     unsigned sub_expires;
-    unsigned notify_seq;
+    unsigned notify_seq;     /* NOTIFY CSeq in the current dialog */
+    unsigned branch_seq;     /* the peer's requests: never reset */
 };
 
 PEER_FN uint64_t test_now_ms(void)
@@ -468,9 +469,13 @@ static size_t peer_accept_subscribe(struct sip_peer *p,
         expires = (unsigned)strtoul(v, NULL, 10);
     if (s->r.expires_s)
         expires = s->r.expires_s;
+    /* A refresh in the dialog keeps the NOTIFY sequence (a lower CSeq is
+     * answered 500, rfc3261.txt:4269-4272); a new dialog starts it again. */
+    sip_hdr(req, "Call-ID", v, sizeof(v));
+    if (!p->sub_on || strcmp(v, p->sub_call_id))
+        p->notify_seq = 0;
     p->sub_on = true;
     p->sub_expires = expires;
-    p->notify_seq = 0;
     sip_hdr(req, "Call-ID", p->sub_call_id, sizeof(p->sub_call_id));
     sip_hdr(req, "From", p->sub_to, sizeof(p->sub_to));
     sip_hdr(req, "To", v, sizeof(v));
@@ -870,6 +875,7 @@ PEER_FN int peer_send_notify(struct sip_peer *p, const char *sub_state,
         return -1;
     }
     p->notify_seq++;
+    p->branch_seq++;
     n = snprintf(out, sizeof(out),
                  "NOTIFY %s SIP/2.0\r\n"
                  "Via: SIP/2.0/UDP %u.%u.%u.%u:5060;branch=z9hG4bKpeernotify%u\r\n"
@@ -880,7 +886,7 @@ PEER_FN int peer_send_notify(struct sip_peer *p, const char *sub_state,
                  "%s%s%s"
                  "Content-Length: %zu\r\n\r\n",
                  p->sub_target, p->pcscf_ip[0], p->pcscf_ip[1], p->pcscf_ip[2],
-                 p->pcscf_ip[3], p->notify_seq, p->sub_from, p->sub_to,
+                 p->pcscf_ip[3], p->branch_seq, p->sub_from, p->sub_to,
                  p->sub_call_id, p->notify_seq, p->pcscf_ip[0], p->pcscf_ip[1],
                  p->pcscf_ip[2], p->pcscf_ip[3], sub_state,
                  body ? "Content-Type: " : "",
