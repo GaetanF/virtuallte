@@ -590,9 +590,12 @@ static void test_peer_silence_triggers_timer_f(void)
     printf("  silent peer: REGISTER cseq %u sent %u times over %llu ms on "
            "branch %s, then nothing\n", txn.cseq, txn.sends,
            (unsigned long long)span, txn.branch);
-    /* 0, 50, 150, 350, 750, ..., 3150: ten sends. */
-    assert(txn.sends >= 9 && txn.sends <= 10);
-    assert(span >= 2700 && span < 3200);
+    /* 0, 50, 150, 350, then every 400 ms to 3150: eleven sends. Each
+     * retransmission timer starts when the previous one is served, so a
+     * few ms of lateness each time can put the last one past Timer F,
+     * which runs from the first send: ten then. */
+    assert(txn.sends >= 10 && txn.sends <= 11);
+    assert(span >= 2700 && span < 3250);   /* ms rounding at the bound */
     assert(txn.answer == 0);
     /* No send of that transaction after Timer F. */
     sleep_ms(300);
