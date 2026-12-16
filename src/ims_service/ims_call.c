@@ -40,6 +40,7 @@ struct ims_call_mgr {
     struct ims_call_hooks hooks;
     struct ims_media_endpt *me;
     bool registered;
+    uint32_t binding;             /* 0 when not registered */
     char from[IMS_SIP_URI_MAX];
     char contact[320];
     char realm[128];
@@ -204,6 +205,36 @@ static void on_state_changed(pjsip_inv_session *inv, pjsip_event *e)
                 pjsip_inv_state_name(inv->state));
         notify(mgr);
     }
+}
+
+/*
+ * Every transaction of a session, whatever the call has become: the
+ * session's state handler runs first, and may already have released the
+ * call (Timer B ends it). A request of the UE is stamped with the binding
+ * when its transaction starts, in the engine module's slot, and its end is
+ * handed over with that stamp: a dialog may outlive the binding it began
+ * on.
+ */
+static void on_tsx_state_changed(pjsip_inv_session *inv, pjsip_transaction *tsx,
+                                 pjsip_event *e)
+{
+    struct ims_call_mgr *mgr = g_mgr;
+    struct ims_sip_result res;
+    struct ims_sip_msg view;
+    int slot;
+
+    (void)inv;
+    if (!mgr || tsx->role != PJSIP_ROLE_UAC)
+        return;
+    slot = mgr->eng->mod.id;
+    if (tsx->state == PJSIP_TSX_STATE_CALLING && !tsx->mod_data[slot])
+        tsx->mod_data[slot] = (void *)(uintptr_t)mgr->binding;
+    if (!ims_sip_tsx_result(mgr->eng, tsx, e, &res, &view) ||
+        !mgr->hooks.request_ended)
+        return;
+    mgr->hooks.request_ended(mgr->hooks.ud,
+                             (uint32_t)(uintptr_t)tsx->mod_data[slot], &res,
+                             view.msg ? &view : NULL);
 }
 
 static void on_new_session(pjsip_inv_session *inv, pjsip_event *e)
@@ -401,6 +432,7 @@ int ims_call_mgr_create(struct ims_sip_engine *eng,
         .on_media_update = &on_media_update,
         .on_rx_offer = &on_rx_offer,
         .on_create_offer = &on_create_offer,
+        .on_tsx_state_changed = &on_tsx_state_changed,
     };
     struct ims_call_mgr *mgr;
 
@@ -451,6 +483,7 @@ void ims_call_set_identity(struct ims_call_mgr *mgr,
     if (!mgr)
         return;
     mgr->registered = id != NULL;
+    mgr->binding = id ? id->binding : 0;
     if (!id)
         return;
     snprintf(mgr->from, sizeof(mgr->from), "%s", id->from ? id->from : "");

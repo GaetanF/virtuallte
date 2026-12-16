@@ -87,10 +87,20 @@ static void hook_changed(void *ud)
     (void)ud;          /* the list is rebuilt at the end of every cycle */
 }
 
+/* A call's request ended: the same trigger as any other request. */
+static void hook_request_ended(void *ud, uint32_t binding,
+                               const struct ims_sip_result *res,
+                               const struct ims_sip_msg *rsp)
+{
+    ims_service_request_ended(ud, binding, res, rsp);
+}
+
 int ims_voice_worker_start(struct ims_service *svc)
 {
     struct ims_call_hooks hooks = { .changed = hook_changed,
-                                    .alloc_id = hook_alloc_id, .ud = svc };
+                                    .alloc_id = hook_alloc_id,
+                                    .request_ended = hook_request_ended,
+                                    .ud = svc };
 
     if (!svc->voice.enabled)
         return 0;
@@ -148,6 +158,7 @@ static void sync_identity(struct ims_service *svc)
         id.routes = routes;
         id.n_routes = (size_t)svc->reg.n_service_routes;
         memcpy(id.local_ip, svc->bound.ipv4, 4);
+        id.binding = ims_reg_binding(&svc->reg);
         /* Cheap: refreshed every cycle so a re-registration's Service-Route
          * is picked up. */
         ims_call_set_identity(v->mgr, &id);

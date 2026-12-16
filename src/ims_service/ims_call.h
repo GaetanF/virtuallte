@@ -66,9 +66,18 @@ void ims_call_number_from_uri(const char *uri, char *out, size_t cap);
 struct ims_sip_engine;
 struct ims_call_mgr;
 
+struct ims_sip_result;
+struct ims_sip_msg;
+
 struct ims_call_hooks {
     void (*changed)(void *ud);           /* call list changed */
     uint32_t (*alloc_id)(void *ud);      /* CallId for an MT call */
+    /* A request the UE sent in a call (INVITE, re-INVITE, BYE, CANCEL,
+     * UPDATE, PRACK) ended: `binding` is the identity's binding when its
+     * transaction started, `rsp` the final response received or NULL. */
+    void (*request_ended)(void *ud, uint32_t binding,
+                          const struct ims_sip_result *res,
+                          const struct ims_sip_msg *rsp);
     void *ud;
 };
 
@@ -80,6 +89,7 @@ struct ims_call_identity {
     const char *const *routes;
     size_t n_routes;
     uint8_t local_ip[4];
+    uint32_t binding;          /* the registration's binding, never 0 */
 };
 
 int ims_call_mgr_create(struct ims_sip_engine *eng,

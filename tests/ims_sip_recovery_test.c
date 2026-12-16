@@ -12,7 +12,9 @@
  *     Call-ID, follows through the back-off; nothing is sent again;
  *   - so does a 503 without Retry-After or with one above 32 s, and a 504
  *     asking for S-CSCF restoration, every condition of it met;
- *   - answers about the request itself never touch the registration.
+ *   - answers about the request itself never touch the registration;
+ *   - calls feed the same triggers through their INVITE session, and the
+ *     late end of a request of an older binding never touches the new one.
  */
 
 #include "sip_test_peer.h"
@@ -289,6 +291,66 @@ static void expect_one_initial_register(struct sip_peer *peer,
     assert(peer_count(peer, "REGISTER") == n_before + 1);
 }
 
+/* ---- calls ---- */
+
+static uint32_t dial(struct ims_service *svc)
+{
+    uint32_t id = 0;
+
+    assert(ims_service_call_dial(svc, "+33611223344", &id) == 0);
+    return id;
+}
+
+/* Whether call `id` is released within max_ms (its end cause in *cause). */
+static bool call_released(struct ims_service *svc, uint32_t id,
+                          unsigned max_ms, uint32_t *cause)
+{
+    struct ims_call_info list[4];
+    uint64_t end = test_now_ms() + max_ms;
+
+    for (;;) {
+        size_t n = ims_service_call_list(svc, list, 4, NULL);
+
+        for (size_t k = 0; k < n; k++)
+            if (list[k].id == id && list[k].state == IMS_CALL_RELEASED) {
+                if (cause)
+                    *cause = list[k].end_cause;
+                return true;
+            }
+        if (test_now_ms() >= end)
+            return false;
+        ms_sleep(5);
+    }
+}
+
+/*
+ * One INVITE answered by `rule`: whether the registration was lost within
+ * 500 ms of the call's end. When kept, nothing more happened.
+ */
+static bool invite_answer_loses(struct sip_peer *peer, struct ims_service *svc,
+                                struct peer_rule rule)
+{
+    int regs = peer_count(peer, "REGISTER");
+    uint64_t end;
+    uint32_t id, cause = 0;
+
+    rule.method = "INVITE";
+    rule.count = 1;
+    rule.act = PEER_ACT_RESPOND;
+    peer_script(peer, &rule);
+    id = dial(svc);
+    assert(call_released(svc, id, 1500, &cause));
+    assert(cause == (uint32_t)rule.code);
+    end = test_now_ms() + 500;
+    while (test_now_ms() < end)
+        if (!ims_service_registered(svc))
+            return true;
+        else
+            ms_sleep(5);
+    assert(info(svc).failures == 0 && peer_count(peer, "REGISTER") == regs);
+    return false;
+}
+
 /*
  * TS 24.229 §5.1.2A.1.6 (24229a.txt:5953-5957): Timer F of a MESSAGE in
  * "Trying" makes the contact "not bound". The service drops the
@@ -438,6 +500,21 @@ static void test_functional_error_keeps_registration(void)
     assert(peer_count(&peer, "REGISTER") == 1);
     assert(peer_answered(&peer, "MESSAGE", 404) == 1);
     finish(svc);
+
+    /* Calls: refused, busy, declined... the call ends, the registration
+     * stays. */
+    {
+        static const int call_codes[] = { 403, 404, 480, 486, 488, 500, 600,
+                                           603 };
+
+        svc = start(&peer, true, 0, true);
+        for (size_t k = 0; k < sizeof(call_codes) / sizeof(call_codes[0]);
+             k++)
+            assert(!invite_answer_loses(&peer, svc, (struct peer_rule){
+                .code = call_codes[k] }));
+        assert(peer_count(&peer, "INVITE") == 8);
+        finish(svc);
+    }
     printf("test_functional_error_keeps_registration: ok\n");
 }
 
@@ -580,6 +657,20 @@ static void test_503_retry_after_threshold(void)
     assert(i.loss.has_retry_after && i.loss.retry_after_s == 33);
     assert(peer_count(&peer, "MESSAGE") == 5);
     finish(svc);
+
+    /* An INVITE: the same bound, as Timer B (5982-5983). */
+    svc = start(&peer, true, 0, true);
+    assert(!invite_answer_loses(&peer, svc, (struct peer_rule){
+        .code = 503, .has_retry_after = true, .retry_after_s = 32 }));
+    assert(peer_txn(&peer, "REGISTER", 0, &reg0) == 0);
+    assert(invite_answer_loses(&peer, svc, (struct peer_rule){
+        .code = 503, .has_retry_after = true, .retry_after_s = 33 }));
+    i = info(svc);
+    assert(i.loss.reason == IMS_REG_LOSS_UNAVAILABLE &&
+           i.loss.retry_after_s == 33);
+    expect_one_initial_register(&peer, svc, 1, reg0.call_id);
+    assert(peer_count(&peer, "INVITE") == 2);
+    finish(svc);
     printf("test_503_retry_after_threshold: ok\n");
 }
 
@@ -704,6 +795,77 @@ static void test_504_restoration_invalidates(void)
     printf("test_504_restoration_invalidates: ok\n");
 }
 
+/* ------------------------------------------------------------------------ */
+/* calls                                                                     */
+/* ------------------------------------------------------------------------ */
+
+/*
+ * TS 24.229 §5.1.2A.1.6 (24229a.txt:5955): Timer B of an INVITE in
+ * "Calling", through the INVITE session's transaction callback, loses the
+ * binding like Timer F of a MESSAGE. The call ends (408 from the session);
+ * the INVITE is never sent again.
+ */
+static void test_timer_b_invalidates(void)
+{
+    static struct sip_peer peer;
+    struct ims_service *svc = start(&peer, true, 0, true);
+    struct peer_txn reg0, inv;
+    uint64_t t0, took;
+    uint32_t id, cause = 0;
+
+    assert(peer_txn(&peer, "REGISTER", 0, &reg0) == 0);
+    peer_script(&peer, &(struct peer_rule){ .method = "INVITE", .count = 1,
+                                             .act = PEER_ACT_SILENT });
+    t0 = test_now_ms();
+    id = dial(svc);
+    took = wait_lost(svc, t0, 3200 + 1500);
+    assert(peer_txn(&peer, "INVITE", 0, &inv) == 0);
+    assert(call_released(svc, id, 500, &cause));
+    printf("  INVITE unanswered: registration lost %llu ms after the dial, "
+           "%u sends, call released with cause %u\n",
+           (unsigned long long)took, inv.sends, cause);
+    assert(took >= 3150 && took < 3200 + 400);
+    assert(info(svc).loss.reason == IMS_REG_LOSS_TIMEOUT);
+    expect_one_initial_register(&peer, svc, 1, reg0.call_id);
+    assert(peer_count(&peer, "INVITE") == 1);
+    finish(svc);
+    printf("test_timer_b_invalidates: ok\n");
+}
+
+/*
+ * An INVITE sent from one binding is still ringing when that binding is
+ * lost and a new one registered. Its late 503 belongs to the old binding:
+ * the new registration is never touched by it.
+ */
+static void test_late_outcome_does_not_invalidate_new_binding(void)
+{
+    static struct sip_peer peer;
+    struct ims_service *svc = start(&peer, true, 0, true);
+    struct peer_msg invite;
+    struct peer_txn reg0;
+    uint32_t id, cause = 0;
+
+    assert(peer_txn(&peer, "REGISTER", 0, &reg0) == 0);
+    id = dial(svc);
+    assert(peer_wait(&peer, "INVITE ", 2000, &invite) == 0);
+    peer_respond(&peer, &invite, 180, "Ringing", NULL, NULL, NULL, 0);
+    ms_sleep(100);
+    /* The binding goes through a MESSAGE, and comes back. */
+    assert(answer_loses(&peer, svc, (struct peer_rule){ .code = 503 }));
+    expect_one_initial_register(&peer, svc, 1, reg0.call_id);
+    /* The old INVITE ends now, on an answer that would lose a binding. */
+    peer_respond(&peer, &invite, 503, "Service Unavailable", NULL, NULL,
+                 NULL, 0);
+    assert(call_released(svc, id, 1000, &cause));
+    ms_sleep(500);
+    printf("  late 503 to the old binding's INVITE: call released (%u), "
+           "registered %d\n", cause, (int)ims_service_registered(svc));
+    assert(ims_service_registered(svc) && info(svc).failures == 0);
+    assert(peer_count(&peer, "REGISTER") == 2);
+    finish(svc);
+    printf("test_late_outcome_does_not_invalidate_new_binding: ok\n");
+}
+
 /* RECOVERY_TESTS="name,name": only those (a reproduction, one at a time). */
 static bool selected(const char *name)
 {
@@ -740,6 +902,8 @@ int main(void)
     RUN(test_503_retry_after_threshold);
     RUN(test_503_unreadable_retry_after);
     RUN(test_504_restoration_invalidates);
+    RUN(test_timer_b_invalidates);
+    RUN(test_late_outcome_does_not_invalidate_new_binding);
     printf("ims_sip_recovery_test: OK\n");
     return 0;
 }
