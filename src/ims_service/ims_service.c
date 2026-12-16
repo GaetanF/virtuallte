@@ -170,9 +170,11 @@ static void on_register_response(void *ud, const struct ims_sip_result *res,
         if (status == 423)
             LOG_INF(IMS, "IMS SIP REGISTER interval too brief: again with "
                     "Expires %u", svc->reg.requested_expires);
-        else
+        else if (status == 401)
             LOG_INF(IMS, "IMS SIP REGISTER challenged (%s)",
                     r.challenge.algorithm);
+        /* Otherwise the initial registration after a refresh's 403, 408,
+         * 500 or 504, logged by the registration. */
         send_register(svc);
         break;
     case IMS_REG_EV_REGISTERED:

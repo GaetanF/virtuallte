@@ -244,14 +244,14 @@ static void enter_backoff(struct ims_registration *reg, uint64_t now_ms)
 }
 
 /*
- * A Retry-After to the REGISTER (24229a.txt:5134 for a 4xx, 5xx except 503
- * or 6xx, 5136-5146 for a 503 above Timer F; 5147 keeps the P-CSCF for one
+ * A Retry-After to the REGISTER (24229a.txt:5137 for a 4xx, 5xx except 503
+ * or 6xx, 5138-5146 for a 503 above Timer F; 5147-5148 keep the P-CSCF for one
  * below): no new attempt before it. The wait is drawn in [Retry-After,
  * Retry-After + 10 %], never below; the retry delay wins when longer
  * (rfc5626.txt:1208-1211). A Retry-After above IMS_REG_RETRY_AFTER_MAX_S is
  * read as that. After a 4xx, 5xx (not 503) or 6xx, no initial registration
  * can occur within the Retry-After, so "the counter of unsuccessful initial
- * registration attempts is reset" (24229a.txt:5135).
+ * registration attempts is reset" (24229a.txt:5137).
  */
 static void apply_retry_after(struct ims_registration *reg, int status,
                               uint32_t retry_after_s, uint64_t now_ms)
@@ -903,7 +903,7 @@ static enum ims_reg_class register_class(const struct ims_registration *reg,
     /* 408, 480 and every 5xx say the server, not the request, failed; 600
      * is one of the answers after which an initial registration may be
      * tried again (24229a.txt:5125); a Retry-After says when to come back
-     * (24229a.txt:5134-5135). */
+     * (24229a.txt:5137). */
     if (st == 408 || st == 480 || (st >= 500 && st < 600) || st == 600 ||
         rsp->has_retry_after)
         return IMS_REG_CLASS_TEMPORARY;
@@ -1043,7 +1043,7 @@ enum ims_reg_event ims_reg_on_response(struct ims_registration *reg,
 
     /* 403, 408, 500 or 504 to a re-REGISTER (24229a.txt:5350): an initial
      * registration at once, on a new Call-ID, after a Retry-After if one
-     * came (24229a.txt:5134). The text does not void the binding: it stays
+     * came (24229a.txt:5137). The text does not void the binding: it stays
      * in use until that attempt ends, unless it expires first. */
     if (reg->state == IMS_REG_REFRESHING &&
         (rsp->status == 403 || rsp->status == 408 || rsp->status == 500 ||

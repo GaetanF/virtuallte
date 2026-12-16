@@ -1704,7 +1704,7 @@ static enum ims_reg_class register_answer_class(int status, bool retry_after)
     r.retry_after_s = retry_after ? 10 : 0;
     assert(ims_reg_on_response(&reg, &r, 0) == IMS_REG_EV_FAILED);
     /* With a Retry-After (not on a 503) the count is reset
-     * (24229a.txt:5135). */
+     * (24229a.txt:5137). */
     assert(reg.failures == (retry_after && status != 503 ? 0u : 1u));
     assert(reg.loss.on_register);
     return reg.loss.cls;
@@ -1811,12 +1811,12 @@ static uint64_t fail_with_retry_after(struct ims_registration *reg,
 }
 
 /*
- * 24229a.txt:5134 (4xx, 5xx except 503, 6xx) and 5136-5146 (503 above
+ * 24229a.txt:5137 (4xx, 5xx except 503, 6xx) and 5138-5146 (503 above
  * Timer F, the P-CSCF "unavailable for the time indicated by the
  * Retry-After header field"): no new attempt before the Retry-After
  * (RFC 3261 §20.33). Above it by at most 10 %, never below; a longer retry
  * delay wins. Shown with 503 and 500, and with the draw at both ends.
- * 24229a.txt:5135: "If no initial registration occurs within the time
+ * 24229a.txt:5137: "If no initial registration occurs within the time
  * period indicated by the Retry-After header field, the counter of
  * unsuccessful initial registration attempts is reset": none can occur
  * within it here, so after a 4xx, 5xx (not 503) or 6xx with Retry-After
@@ -2112,7 +2112,7 @@ static void reregister_answer(int status)
     assert(strcmp(req.req.call_id, cid) != 0);
 
     /* With a Retry-After: the initial registration not before it (24229a.
-     * txt:5134), still registered while the binding lasts. */
+     * txt:5137), still registered while the binding lasts. */
     registered(&reg, 0, cid);
     ims_reg_set_random(&reg, draw_min, NULL);
     t = reg.refresh_at_ms;

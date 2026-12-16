@@ -973,7 +973,7 @@ static void test_disabled_ims_no_register_during_backoff(void)
  * On the wire: a 503 with Retry-After 2 to the initial REGISTER, then a
  * 500 with Retry-After 5: the next REGISTER never before the Retry-After,
  * at most 10 % after it (the scaled retry delay, 1..2 s then 2..4 s, is
- * shorter here). 24229a.txt:5134, 5136-5146; RFC 3261 §20.33.
+ * shorter here). 24229a.txt:5137, 5138-5146; RFC 3261 §20.33.
  */
 static void test_retry_after_honoured(void)
 {
