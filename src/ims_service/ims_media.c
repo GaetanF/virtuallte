@@ -286,8 +286,8 @@ int ims_media_start(struct ims_media *m, const pjmedia_sdp_session *local,
                                       local, remote, 0);
     if (st == PJ_SUCCESS && si.type == PJMEDIA_TYPE_AUDIO &&
         si.dir == PJMEDIA_DIR_NONE) {
-        /* Inactive both ways (RFC 3264 §8.4, a hold): no stream, and no
-         * failure; a later offer brings it back. */
+        /* Inactive both ways (a hold): no stream, and no failure; a later
+         * offer brings it back. */
         LOG_INF(IMS, "IMS media inactive: stream stopped until resumed");
         ims_media_stop(m);
         return IMS_MEDIA_INACTIVE;

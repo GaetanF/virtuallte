@@ -299,11 +299,12 @@ static void on_tsx_state_changed(pjsip_inv_session *inv, pjsip_transaction *tsx,
         mgr->hooks.request_ended(mgr->hooks.ud,
                                  (uint32_t)(uintptr_t)tsx->mod_data[slot],
                                  &res, view.msg ? &view : NULL);
-    /* A failed request of the dialog that PJSIP's session survived (an
-     * early dialog keeps its INVITE pending: PJSIP sends its BYE and waits
-     * for the INVITE's end, which may never come): the call ends here,
-     * with nothing more sent for it. A confirmed session already ended
-     * through on_state_changed, which read the same event. */
+    /* A failed request of the dialog: PJSIP 2.18 sends its BYE but keeps
+     * the session until that BYE ends, and an early dialog until its
+     * INVITE ends, which may never come (seen on the wire in the call-end
+     * tests). The call ends here, at the failure, with nothing more sent
+     * for it. Should PJSIP end the session itself first, on_state_changed
+     * read the same event and the call is already released. */
     c = find_inv(mgr, inv);
     if (!c || c->state == IMS_CALL_RELEASED)
         return;
