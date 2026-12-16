@@ -343,7 +343,10 @@ static void send_rp_ack(struct ims_service *svc, const char *target, uint8_t mr)
     int rc = send_rp_answer(svc, target, ack, len);
 
     if (rc >= 0) {
-        LOG_INF(IMS, "IMS SMS RP-ACK sent (mr=%u) to %s", mr, target);
+        LOG_INF(IMS, "IMS SMS RP-ACK %s (mr=%u) to %s",
+                rc == IMS_SIP_SEND_HELD ? "handed over, held until the "
+                                          "connection is back" : "sent",
+                mr, target);
         return;
     }
     if (rc == IMS_SIP_SEND_REFUSED)
@@ -360,8 +363,10 @@ static void send_rp_error(struct ims_service *svc, const char *target, uint8_t m
     int rc = send_rp_answer(svc, target, err, len);
 
     if (rc >= 0) {
-        LOG_WRN(IMS, "IMS SMS MT refused: RP-ERROR cause %u sent (mr=%u) to %s",
-                cause, mr, target);
+        LOG_WRN(IMS, "IMS SMS MT refused: RP-ERROR cause %u %s (mr=%u) to %s",
+                cause, rc == IMS_SIP_SEND_HELD ? "handed over, held until the "
+                                                 "connection is back" : "sent",
+                mr, target);
         return;
     }
     if (rc == IMS_SIP_SEND_REFUSED)
