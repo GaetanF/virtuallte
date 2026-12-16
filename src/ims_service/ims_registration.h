@@ -93,8 +93,8 @@ enum ims_reg_loss_reason {
     /* REGISTER: 305 (Use Proxy), the P-CSCF used is to be left (its
      * Contact is never used, TS 24.229 §5.1.1.2.1). */
     IMS_REG_LOSS_USE_PROXY,
-    /* The binding kept while an initial registration replaced it (after a
-     * refresh's 403, 408, 500 or 504) reached its expiry first. */
+    /* The binding reached its expiry (the granted lifetime of its last
+     * 2xx) before a refresh or a replacing registration renewed it. */
     IMS_REG_LOSS_EXPIRED,
 };
 
@@ -119,6 +119,10 @@ struct ims_reg_response {
     bool has_min_expires;               /* 423: Min-Expires (§20.23) */
     uint32_t min_expires;
     uint32_t expires;                   /* granted lifetime (s) */
+    /* At least one transmission of the REGISTER left the UE (a datagram
+     * held for the connection did not): a Timer F without it says nothing
+     * of the P-CSCF. */
+    bool sent;
     bool has_challenge;
     struct ims_sip_challenge challenge;
     int n_service_routes;
@@ -158,7 +162,9 @@ struct ims_registration {
     int invalid_challenges;      /* refused challenges in a row */
 
     uint32_t granted_expires;
-    uint64_t expires_at_ms;      /* when the binding of the last 2xx ends */
+    /* When the binding of the last 2xx ends (0: no binding, or its expiry
+     * served): never moved but by a new 2xx, an outage included. */
+    uint64_t expires_at_ms;
     /* A re-REGISTER answered 403, 408, 500 or 504: an initial registration
      * runs on a new Call-ID while the old binding, not yet expired, is
      * still the one in use (registered, its routes and identities). */
@@ -171,6 +177,24 @@ struct ims_registration {
     /* REGISTERs in a row that could not be built or handed over (no
      * entropy, no transaction free): their own short delay, growing. */
     unsigned local_failures;
+
+    /*
+     * The facts held apart (each changes while the others stay; read
+     * together by ims_reg_facts()):
+     *  - the user plane is available (pushed by the service);
+     *  - a refresh or a retry whose time came while it was not: due, not
+     *    sent, with no deadline of its own until the access returns, then
+     *    released at release_at_ms (a spread);
+     *  - a REGISTER in flight (the state);
+     *  - how the last REGISTER transaction ended (last_outcome);
+     *  - the binding valid until expires_at_ms.
+     * The validity of security associations, the sixth, comes with them:
+     * none exists in this build, so nothing here depends on one.
+     */
+    bool access;
+    bool due;
+    uint64_t release_at_ms;      /* with `due` and `access`: when it leaves */
+    enum ims_sip_outcome last_outcome;
 
     /* Retry delay (RFC 5626 §4.5): base-time and max-time in ms, and the
      * random source of the 50..100 % draw. Each registration has its own
@@ -334,10 +358,45 @@ enum ims_reg_event ims_reg_invalidate(struct ims_registration *reg,
                                       const struct ims_reg_loss *why,
                                       uint64_t now_ms);
 
-/* Timers: SEND when a refresh or a retry is due. */
+/*
+ * Timers: SEND when a refresh or a retry is due and the user plane is
+ * available, FAILED when the binding reaches its expiry (registered no
+ * more, loss reason EXPIRED, nothing counted; a REGISTER in flight goes on
+ * and its answer decides, otherwise an initial registration follows
+ * through the retry delay).
+ */
 enum ims_reg_event ims_reg_tick(struct ims_registration *reg, uint64_t now_ms);
-/* Next deadline (refresh or retry), false when none. */
+/* Next deadline (refresh, retry, release after the access returned, the
+ * binding's expiry), false when none. A refresh or retry held for the
+ * access has none. */
 bool ims_reg_next_deadline(const struct ims_registration *reg, uint64_t *ms);
+
+/* What is held for the access leaves on its return after a spread drawn in
+ * 0..IMS_REG_RETURN_SPREAD_MS, so instances that lost the access together
+ * do not come back together. */
+#define IMS_REG_RETURN_SPREAD_MS 2000u
+
+/*
+ * The user plane is available or not (initially available). While it is
+ * not, a refresh or a retry whose time comes is held, not sent and not
+ * counted, with no deadline of its own; the binding's expiry still runs.
+ * On its return, what is held is released after the spread. A REGISTER in
+ * flight is never touched: its transaction keeps its own timers.
+ */
+void ims_reg_set_access(struct ims_registration *reg, bool available,
+                        uint64_t now_ms);
+
+/* The facts of the registration, read together. */
+struct ims_reg_facts {
+    bool refresh_due;           /* the refresh's time came, not yet sent */
+    bool in_flight;             /* a REGISTER transaction runs */
+    bool tsx_expired;           /* the last REGISTER ended on Timer F */
+    bool binding_valid;
+    uint64_t binding_until_ms;  /* the binding's expiry, 0: none */
+    bool user_plane;            /* available */
+};
+void ims_reg_facts(const struct ims_registration *reg,
+                   struct ims_reg_facts *out);
 
 bool ims_reg_is_registered(const struct ims_registration *reg);
 

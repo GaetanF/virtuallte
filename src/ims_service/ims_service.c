@@ -122,6 +122,7 @@ static void on_register_response(void *ud, const struct ims_sip_result *res,
     memset(&r, 0, sizeof(r));
     r.status = status;
     r.outcome = res->outcome;
+    r.sent = res->sent;
     if (!rsp)
         LOG_DBG(IMS, "IMS SIP REGISTER ended without a response (%s)",
                 outcome_name(res->outcome));

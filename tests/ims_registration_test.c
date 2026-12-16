@@ -465,7 +465,8 @@ static void test_backoff(void)
     ims_reg_start(&reg, IP, 5062, 0);
     assert(ims_reg_build_request(&reg, &req) == 0);
     snprintf(first, sizeof(first), "%s", req.req.call_id);
-    r.outcome = IMS_SIP_OUTCOME_TIMEOUT;
+    r.outcome = IMS_SIP_OUTCOME_TIMEOUT;  /* left the UE */
+    r.sent = true;
     assert(ims_reg_on_response(&reg, &r, 0) == IMS_REG_EV_FAILED);
     assert(!ims_reg_is_registered(&reg));
     assert(ims_reg_next_deadline(&reg, &at) && at == 30000);
@@ -487,7 +488,8 @@ static void test_backoff(void)
     /* A failed refresh drops the binding and retries from scratch. */
     assert(ims_reg_tick(&reg, reg.refresh_at_ms) == IMS_REG_EV_SEND);
     r = response(0, 0);
-    r.outcome = IMS_SIP_OUTCOME_TIMEOUT;
+    r.outcome = IMS_SIP_OUTCOME_TIMEOUT;  /* left the UE */
+    r.sent = true;
     assert(ims_reg_on_response(&reg, &r, 0) == IMS_REG_EV_FAILED);
     assert(!ims_reg_is_registered(&reg) && reg.n_service_routes == 0);
 }
@@ -669,7 +671,8 @@ static void test_register_failure_reason(void)
     registered(&reg, 0, cid);
     b = ims_reg_binding(&reg);
     assert(ims_reg_tick(&reg, reg.refresh_at_ms) == IMS_REG_EV_SEND);
-    r.outcome = IMS_SIP_OUTCOME_TIMEOUT;
+    r.outcome = IMS_SIP_OUTCOME_TIMEOUT;  /* left the UE */
+    r.sent = true;
     assert(ims_reg_on_response(&reg, &r, 0) == IMS_REG_EV_FAILED);
     assert(!ims_reg_is_registered(&reg) && reg.failures == 1);
     assert(reg.loss.reason == IMS_REG_LOSS_TIMEOUT && reg.loss.on_register &&
@@ -1416,7 +1419,7 @@ static uint64_t fail_attempt(struct ims_registration *reg, uint64_t now,
         assert(ims_reg_start(reg, IP, 5062, now) == IMS_REG_EV_SEND);
     assert(ims_reg_build_request(reg, &req) == 0);
     if (status == 0)
-        r.outcome = IMS_SIP_OUTCOME_TIMEOUT;
+        r.outcome = IMS_SIP_OUTCOME_TIMEOUT, r.sent = true;
     assert(ims_reg_on_response(reg, &r, now) == IMS_REG_EV_FAILED);
     assert(ims_reg_next_deadline(reg, &at) && at >= now);
     return at - now;
@@ -1699,7 +1702,7 @@ static enum ims_reg_class register_answer_class(int status, bool retry_after)
     ims_reg_init(&reg, &id);
     assert(ims_reg_start(&reg, IP, 5062, 0) == IMS_REG_EV_SEND);
     if (status == 0)
-        r.outcome = IMS_SIP_OUTCOME_TIMEOUT;
+        r.outcome = IMS_SIP_OUTCOME_TIMEOUT, r.sent = true;
     r.has_retry_after = retry_after;
     r.retry_after_s = retry_after ? 10 : 0;
     assert(ims_reg_on_response(&reg, &r, 0) == IMS_REG_EV_FAILED);
@@ -2105,7 +2108,8 @@ static void reregister_answer(int status)
     snprintf(cid2, sizeof(cid2), "%s", req.req.call_id);
     assert(ims_reg_binding(&reg) != b);
     r = response(0, 0);
-    r.outcome = IMS_SIP_OUTCOME_TIMEOUT;
+    r.outcome = IMS_SIP_OUTCOME_TIMEOUT;  /* left the UE */
+    r.sent = true;
     assert(ims_reg_on_response(&reg, &r, t + 32000) == IMS_REG_EV_FAILED);
     assert(!ims_reg_is_registered(&reg) && reg.failures == 1);
     assert(reg.n_service_routes == 0 && !ims_reg_mo_identity(&reg));
@@ -2335,7 +2339,7 @@ static void test_reregister_other_failures_lose_at_once(void)
         assert(ims_reg_tick(&reg, reg.refresh_at_ms) == IMS_REG_EV_SEND);
         r = response(statuses[k], 0);
         if (!statuses[k])
-            r.outcome = IMS_SIP_OUTCOME_TIMEOUT;
+            r.outcome = IMS_SIP_OUTCOME_TIMEOUT, r.sent = true;
         assert(ims_reg_on_response(&reg, &r, 0) == IMS_REG_EV_FAILED);
         assert(!ims_reg_is_registered(&reg) && reg.failures == 1);
     }
@@ -2501,8 +2505,371 @@ static void test_two_invalid_challenges_stop(void)
     }
 }
 
+/* ------------------------------------------------------------------------ */
+/* the facts held apart; the binding's expiry; the access                    */
+/* ------------------------------------------------------------------------ */
+
+static struct ims_reg_facts facts(const struct ims_registration *reg)
+{
+    struct ims_reg_facts f;
+
+    ims_reg_facts(reg, &f);
+    return f;
+}
+
+static bool same_facts(const struct ims_reg_facts *a,
+                       const struct ims_reg_facts *b)
+{
+    return a->refresh_due == b->refresh_due && a->in_flight == b->in_flight &&
+           a->tsx_expired == b->tsx_expired &&
+           a->binding_valid == b->binding_valid &&
+           a->binding_until_ms == b->binding_until_ms &&
+           a->user_plane == b->user_plane;
+}
+
+/* A REGISTER's Timer F, `sent` saying whether a transmission left. */
+static struct ims_reg_response timer_f(bool sent)
+{
+    struct ims_reg_response r = response(0, 0);
+
+    r.outcome = IMS_SIP_OUTCOME_TIMEOUT;
+    r.sent = sent;
+    return r;
+}
+
+/* Registered at 0 for 3600 s: refresh at 3000 s, expiry at 3600 s. */
+#define T_REFRESH 3000000u
+#define T_EXPIRY  3600000u
+
+/*
+ * The refresh's time comes while the user plane is unavailable: the
+ * refresh is due and not sent. Only that fact moves; the binding, its
+ * expiry, the absence of a REGISTER in flight and the access stay. Its
+ * only deadline left is the binding's expiry.
+ */
+static void test_fact_refresh_due(void)
+{
+    struct ims_registration reg;
+    struct ims_reg_facts before, after;
+    char cid[64];
+    uint64_t at;
+
+    registered(&reg, 0, cid);
+    ims_reg_set_access(&reg, false, 1000);
+    before = facts(&reg);
+    assert(!before.refresh_due && !before.in_flight && before.binding_valid &&
+           before.binding_until_ms == T_EXPIRY && !before.user_plane &&
+           !before.tsx_expired);
+    assert(ims_reg_tick(&reg, T_REFRESH) == IMS_REG_EV_NONE);
+    after = facts(&reg);
+    assert(after.refresh_due);
+    after.refresh_due = false;
+    assert(same_facts(&before, &after));
+    assert(ims_reg_next_deadline(&reg, &at) && at == T_EXPIRY);
+    printf("test_fact_refresh_due: ok\n");
+}
+
+/* The refresh leaves: a REGISTER is in flight, nothing else moves. */
+static void test_fact_register_in_flight(void)
+{
+    struct ims_registration reg;
+    struct ims_reg_facts before, after;
+    char cid[64];
+
+    registered(&reg, 0, cid);
+    before = facts(&reg);
+    assert(ims_reg_tick(&reg, T_REFRESH) == IMS_REG_EV_SEND);
+    after = facts(&reg);
+    assert(after.in_flight && !after.refresh_due);
+    after.in_flight = false;
+    assert(same_facts(&before, &after));
+    printf("test_fact_register_in_flight: ok\n");
+}
+
+/*
+ * The transaction of a refresh none of whose transmissions left (all held
+ * for a connection) ends on Timer F: the transaction expired, the binding
+ * and its expiry stay, the access too; nothing is counted.
+ */
+static void test_fact_transaction_expired(void)
+{
+    struct ims_registration reg;
+    struct ims_reg_facts before, after;
+    struct ims_reg_response r = timer_f(false);
+    char cid[64];
+
+    registered(&reg, 0, cid);
+    assert(ims_reg_tick(&reg, T_REFRESH) == IMS_REG_EV_SEND);
+    before = facts(&reg);
+    assert(ims_reg_on_response(&reg, &r, T_REFRESH + 32000) == IMS_REG_EV_NONE);
+    after = facts(&reg);
+    assert(after.tsx_expired && !after.in_flight && !after.refresh_due);
+    after.tsx_expired = false;
+    after.in_flight = true;
+    assert(same_facts(&before, &after));
+    assert(ims_reg_is_registered(&reg) && reg.failures == 0);
+    printf("test_fact_transaction_expired: ok\n");
+}
+
+/*
+ * The binding's validity: a 2xx moves its expiry, nothing else; its expiry
+ * ends it at once while the refresh waits for the access, which stays
+ * unavailable.
+ */
+static void test_fact_binding_valid_until(void)
+{
+    struct ims_registration reg;
+    struct ims_reg_facts before, after;
+    struct ims_reg_response r = response(200, 1200);
+    char cid[64];
+
+    registered(&reg, 0, cid);
+    assert(ims_reg_tick(&reg, T_REFRESH) == IMS_REG_EV_SEND);
+    assert(ims_reg_on_response(&reg, &r, T_REFRESH) == IMS_REG_EV_REGISTERED);
+    after = facts(&reg);
+    assert(after.binding_valid &&
+           after.binding_until_ms == T_REFRESH + 1200000u);
+    ims_reg_set_access(&reg, false, T_REFRESH + 1);
+    assert(ims_reg_tick(&reg, reg.refresh_at_ms) == IMS_REG_EV_NONE);
+    before = facts(&reg);
+    assert(before.refresh_due && before.binding_valid);
+    assert(ims_reg_tick(&reg, T_REFRESH + 1200000u) == IMS_REG_EV_FAILED);
+    after = facts(&reg);
+    assert(!after.binding_valid && !after.user_plane && !after.in_flight &&
+           !after.tsx_expired);
+    assert(!ims_reg_is_registered(&reg));
+    printf("test_fact_binding_valid_until: ok\n");
+}
+
+/* The access goes and comes: only that fact moves while nothing is due. */
+static void test_fact_user_plane_available(void)
+{
+    struct ims_registration reg;
+    struct ims_reg_facts before, after;
+    char cid[64];
+    uint64_t at;
+
+    registered(&reg, 0, cid);
+    before = facts(&reg);
+    assert(before.user_plane);
+    ims_reg_set_access(&reg, false, 5000);
+    after = facts(&reg);
+    assert(!after.user_plane);
+    after.user_plane = true;
+    assert(same_facts(&before, &after));
+    assert(ims_reg_next_deadline(&reg, &at) && at == T_REFRESH);
+    ims_reg_set_access(&reg, true, 6000);
+    assert(same_facts(&before, (after = facts(&reg), &after)));
+    assert(ims_reg_next_deadline(&reg, &at) && at == T_REFRESH);
+    printf("test_fact_user_plane_available: ok\n");
+}
+
+/*
+ * A REGISTER in flight is not due: neither the access returning nor any
+ * later pass sends another one (no second REGISTER while one runs, RFC
+ * 3261 §10.2, rfc3261.txt:3219-3222); its answer decides.
+ */
+static void test_refresh_due_while_in_flight_not_sent(void)
+{
+    struct ims_registration reg;
+    struct ims_reg_response r = response(200, 3600);
+    char cid[64];
+    uint64_t at;
+
+    registered(&reg, 0, cid);
+    assert(ims_reg_tick(&reg, T_REFRESH) == IMS_REG_EV_SEND);
+    ims_reg_set_access(&reg, false, T_REFRESH + 100);
+    ims_reg_set_access(&reg, true, T_REFRESH + 1100);
+    assert(!facts(&reg).refresh_due && facts(&reg).in_flight);
+    /* Only the expiry wakes: nothing was held to send on the return. */
+    assert(ims_reg_next_deadline(&reg, &at) && at == T_EXPIRY);
+    for (uint64_t t = T_REFRESH + 1100; t < T_EXPIRY; t += 7000)
+        assert(ims_reg_tick(&reg, t) == IMS_REG_EV_NONE);
+    assert(ims_reg_on_response(&reg, &r, T_EXPIRY - 1) == IMS_REG_EV_REGISTERED);
+    printf("test_refresh_due_while_in_flight_not_sent: ok\n");
+}
+
+/*
+ * The binding's expiry runs during an outage and is never moved: the
+ * refresh due then waits for the access with no deadline of its own; at the
+ * expiry the binding is lost at once (reason expired, nothing counted); the
+ * initial registration that follows through the retry delay waits for the
+ * access too, and leaves
+ * on its return, after the spread, on a new Call-ID.
+ */
+static void test_binding_expires_during_outage_not_extended(void)
+{
+    struct ims_registration reg;
+    struct ims_reg_request req;
+    char cid[64];
+    uint64_t at;
+
+    registered(&reg, 0, cid);
+    ims_reg_set_random(&reg, draw_max, NULL);
+    ims_reg_set_access(&reg, false, 100000);
+    assert(ims_reg_tick(&reg, T_REFRESH) == IMS_REG_EV_NONE);
+    assert(ims_reg_next_deadline(&reg, &at) && at == T_EXPIRY);
+    assert(ims_reg_tick(&reg, T_EXPIRY - 1) == IMS_REG_EV_NONE);
+    assert(ims_reg_is_registered(&reg));
+    assert(ims_reg_tick(&reg, T_EXPIRY) == IMS_REG_EV_FAILED);
+    assert(!ims_reg_is_registered(&reg) && ims_reg_binding(&reg) == 0);
+    assert(reg.loss.reason == IMS_REG_LOSS_EXPIRED && reg.failures == 0);
+    assert(reg.n_service_routes == 0);
+    /* Served. The initial registration's time comes through the retry
+     * delay (nothing counted: W = base-time, the longest draw 30 s), and
+     * is held: nothing more to wake for while the access is away. */
+    assert(ims_reg_next_deadline(&reg, &at) &&
+           at == T_EXPIRY + IMS_REG_BACKOFF_BASE_MS);
+    assert(ims_reg_tick(&reg, at) == IMS_REG_EV_NONE);
+    assert(!ims_reg_next_deadline(&reg, &at));
+    assert(ims_reg_tick(&reg, T_EXPIRY + 3600000u) == IMS_REG_EV_NONE);
+    ims_reg_set_access(&reg, true, 9000000);
+    assert(ims_reg_next_deadline(&reg, &at) &&
+           at == 9000000 + IMS_REG_RETURN_SPREAD_MS);
+    assert(ims_reg_tick(&reg, at - 1) == IMS_REG_EV_NONE);
+    assert(ims_reg_tick(&reg, at) == IMS_REG_EV_SEND);
+    assert(ims_reg_build_request(&reg, &req) == 0);
+    assert(strcmp(req.req.call_id, cid) != 0 && req.req.cseq == 1);
+    assert(reg.failures == 0);
+
+    /* Not only during an outage: a refresh the uplink refuses again and
+     * again keeps the binding up to its expiry, never after it. */
+    registered(&reg, 0, cid);
+    at = T_REFRESH;
+    while (at < T_EXPIRY) {
+        enum ims_reg_event ev = ims_reg_tick(&reg, at);
+
+        if (ev == IMS_REG_EV_SEND)
+            assert(ims_reg_on_local_failure(&reg, at) == IMS_REG_EV_NONE);
+        assert(ims_reg_is_registered(&reg));
+        assert(ims_reg_next_deadline(&reg, &at));
+        assert(at <= T_EXPIRY);
+    }
+    assert(ims_reg_tick(&reg, T_EXPIRY) == IMS_REG_EV_FAILED);
+    assert(!ims_reg_is_registered(&reg) && reg.loss.reason == IMS_REG_LOSS_EXPIRED);
+    printf("test_binding_expires_during_outage_not_extended: ok\n");
+}
+
+/*
+ * What is due on the access's return leaves after a spread drawn in 0..2 s
+ * from the registration's random source: exactly at the return with the
+ * lowest draw, 2 s after with the highest, in between and not always the
+ * same with the seeded source.
+ */
+static void test_return_spread_bounds(void)
+{
+    struct ims_registration reg;
+    uint64_t at, lo = UINT64_MAX, hi = 0;
+    char cid[64];
+
+    for (int k = 0; k < 2; k++) {
+        registered(&reg, 0, cid);
+        ims_reg_set_random(&reg, k ? draw_max : draw_min, NULL);
+        ims_reg_set_access(&reg, false, 1);
+        assert(ims_reg_tick(&reg, T_REFRESH) == IMS_REG_EV_NONE);
+        ims_reg_set_access(&reg, true, T_REFRESH + 500);
+        assert(ims_reg_next_deadline(&reg, &at));
+        assert(at == T_REFRESH + 500 + (k ? IMS_REG_RETURN_SPREAD_MS : 0));
+        assert(ims_reg_tick(&reg, at) == IMS_REG_EV_SEND);
+    }
+    for (uint64_t seed = 1; seed <= 200; seed++) {
+        registered(&reg, 0, cid);
+        ims_reg_seed(&reg, seed);
+        ims_reg_set_access(&reg, false, 1);
+        assert(ims_reg_tick(&reg, T_REFRESH) == IMS_REG_EV_NONE);
+        ims_reg_set_access(&reg, true, T_REFRESH);
+        assert(ims_reg_next_deadline(&reg, &at));
+        assert(at >= T_REFRESH && at <= T_REFRESH + IMS_REG_RETURN_SPREAD_MS);
+        lo = at - T_REFRESH < lo ? at - T_REFRESH : lo;
+        hi = at - T_REFRESH > hi ? at - T_REFRESH : hi;
+    }
+    printf("  200 seeds: spread %llu..%llu ms\n", (unsigned long long)lo,
+           (unsigned long long)hi);
+    assert(lo < 200 && hi > IMS_REG_RETURN_SPREAD_MS - 200);
+    printf("test_return_spread_bounds: ok\n");
+}
+
+/*
+ * An attempt that was not sent moves no counter: a retry held for the
+ * access, an initial REGISTER or a refresh whose transmissions never left
+ * and that ended on Timer F. The class says nothing of the P-CSCF.
+ */
+static void test_unsent_attempt_moves_no_counter(void)
+{
+    struct ims_registration reg;
+    struct ims_reg_identity id = identity();
+    struct ims_reg_response r = response(404, 0);
+    char cid[64];
+    uint64_t at;
+
+    ims_reg_init(&reg, &id);
+    assert(ims_reg_start(&reg, IP, 5062, 0) == IMS_REG_EV_SEND);
+    assert(ims_reg_on_response(&reg, &r, 0) == IMS_REG_EV_FAILED);
+    assert(reg.failures == 1);
+    ims_reg_set_access(&reg, false, 10);
+    assert(ims_reg_next_deadline(&reg, &at));
+    assert(ims_reg_tick(&reg, at) == IMS_REG_EV_NONE);
+    assert(ims_reg_tick(&reg, at + 3600000u) == IMS_REG_EV_NONE);
+    assert(reg.failures == 1 && reg.local_failures == 0);
+    assert(!ims_reg_next_deadline(&reg, &at));
+    ims_reg_set_access(&reg, true, 4000000);
+    assert(ims_reg_next_deadline(&reg, &at));
+    assert(ims_reg_tick(&reg, at) == IMS_REG_EV_SEND);
+    r = timer_f(false);
+    assert(ims_reg_on_response(&reg, &r, at + 32000) == IMS_REG_EV_FAILED);
+    assert(reg.failures == 1 && reg.loss.cls == IMS_REG_CLASS_NONE);
+    assert(reg.loss.reason == IMS_REG_LOSS_NOT_SENT);
+
+    registered(&reg, 0, cid);
+    assert(ims_reg_tick(&reg, T_REFRESH) == IMS_REG_EV_SEND);
+    r = timer_f(false);
+    assert(ims_reg_on_response(&reg, &r, T_REFRESH + 32000) == IMS_REG_EV_NONE);
+    assert(ims_reg_is_registered(&reg) && reg.failures == 0);
+    printf("test_unsent_attempt_moves_no_counter: ok\n");
+}
+
+/*
+ * A registered worker with nothing to do wakes once per refresh period:
+ * the refresh is its one deadline (the expiry, later, is never the next
+ * one), so it has no wake in between. Ten hours at 3600 s granted: one
+ * wake per 3000 s period.
+ */
+static void test_idle_registered_one_wake_per_period(void)
+{
+    struct ims_registration reg;
+    struct ims_reg_response r = response(200, 3600);
+    char cid[64];
+    uint64_t now = 0, at;
+    unsigned wakes = 0, periods = 0;
+
+    registered(&reg, 0, cid);
+    while (ims_reg_next_deadline(&reg, &at) && at <= 36000000u) {
+        assert(at > now);
+        now = at;
+        wakes++;
+        if (ims_reg_tick(&reg, now) == IMS_REG_EV_SEND) {
+            periods++;
+            assert(ims_reg_on_response(&reg, &r, now) == IMS_REG_EV_REGISTERED);
+        }
+    }
+    printf("  10 h registered and idle: %u wakes, %u refreshes "
+           "(%.3f wakes/min)\n", wakes, periods, wakes / 600.0);
+    assert(wakes == periods && periods == 36000u / 3000u);
+    printf("test_idle_registered_one_wake_per_period: ok\n");
+}
+
 int main(void)
 {
+    test_fact_refresh_due();
+    test_fact_register_in_flight();
+    test_fact_transaction_expired();
+    test_fact_binding_valid_until();
+    test_fact_user_plane_available();
+    test_refresh_due_while_in_flight_not_sent();
+    test_binding_expires_during_outage_not_extended();
+    test_return_spread_bounds();
+    test_unsent_attempt_moves_no_counter();
+    test_idle_registered_one_wake_per_period();
     test_home_domain();
     test_identity();
     test_pau_parsing();

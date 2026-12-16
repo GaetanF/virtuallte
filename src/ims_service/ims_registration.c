@@ -259,6 +259,7 @@ static void enter_backoff(struct ims_registration *reg, uint64_t now_ms)
     reg->failures++;
     reg->state = IMS_REG_BACKOFF;
     reg->retry_at_ms = now_ms + retry_delay_ms(reg);
+    reg->due = false;
     forget_binding(reg);
 }
 
@@ -551,6 +552,7 @@ void ims_reg_init(struct ims_registration *reg,
     reg->backoff_base_ms = IMS_REG_BACKOFF_BASE_MS;
     reg->backoff_max_ms = IMS_REG_BACKOFF_MAX_MS;
     reg->expires_floor = IMS_REG_DEFAULT_EXPIRES;
+    reg->access = true;
 #ifdef VLTE_TEST_HOOKS
     if (g_test_backoff_base_ms)
         reg->backoff_base_ms = g_test_backoff_base_ms;
@@ -576,6 +578,8 @@ void ims_reg_reset(struct ims_registration *reg)
     reg->rng = keep.rng;
     reg->random = keep.random;
     reg->random_ud = keep.random_ud;
+    /* The access is the radio's, not the session's. */
+    reg->access = keep.access;
     secure_zero(&keep.id, sizeof(keep.id));
 }
 
@@ -622,6 +626,7 @@ enum ims_reg_event ims_reg_start(struct ims_registration *reg,
     reg->state = IMS_REG_REGISTERING;
     reg->refresh_at_ms = 0;
     reg->retry_at_ms = 0;
+    reg->due = false;
     return IMS_REG_EV_SEND;
 }
 
@@ -643,12 +648,14 @@ static enum ims_reg_event restart_keeping_binding(struct ims_registration *reg,
     reg->state = IMS_REG_REGISTERING;
     reg->refresh_at_ms = 0;
     reg->retry_at_ms = 0;
+    reg->due = false;
     return IMS_REG_EV_SEND;
 }
 
 enum ims_reg_event ims_reg_stop(struct ims_registration *reg, uint64_t now_ms)
 {
     (void)now_ms;
+    reg->due = false;
     switch (reg->state) {
     case IMS_REG_REGISTERED:
     case IMS_REG_REFRESHING:
@@ -859,6 +866,7 @@ static enum ims_reg_event on_success(struct ims_registration *reg,
     reg->granted_expires = exp;
     reg->expires_at_ms = now_ms + (uint64_t)exp * 1000u;
     reg->keep_binding = false;
+    reg->due = false;
     /* TS 24.229 §5.1.1.4.1: refresh 600 s before expiry when the lifetime
      * exceeds 1200 s, otherwise when half of it has elapsed. */
     lead = exp > 1200 ? 600 : exp / 2;
@@ -886,10 +894,13 @@ static enum ims_reg_event on_success(struct ims_registration *reg,
     return IMS_REG_EV_REGISTERED;
 }
 
-/* The REGISTER left the UE and the engine reported how it ended. */
+/* The REGISTER left the UE and the engine reported how it ended: a Timer
+ * F whose transmissions were all held for a connection never reached the
+ * P-CSCF. */
 static bool register_left(const struct ims_reg_response *rsp)
 {
-    return rsp->status != 0 || rsp->outcome == IMS_SIP_OUTCOME_TIMEOUT ||
+    return rsp->status != 0 ||
+           (rsp->outcome == IMS_SIP_OUTCOME_TIMEOUT && rsp->sent) ||
            rsp->outcome == IMS_SIP_OUTCOME_TRANSPORT;
 }
 
@@ -941,10 +952,11 @@ static void register_loss(struct ims_registration *reg,
     if (rsp->status == 0)
         /* Only an end the engine reported as such is a timeout or a
          * transport error; anything else (never handed to the engine,
-         * zeroed) says nothing about the P-CSCF. */
+         * zeroed, or a Timer F of transmissions that never left) says
+         * nothing about the P-CSCF. */
         l->reason = rsp->outcome == IMS_SIP_OUTCOME_TRANSPORT
                         ? IMS_REG_LOSS_TRANSPORT
-                    : rsp->outcome == IMS_SIP_OUTCOME_TIMEOUT
+                    : rsp->outcome == IMS_SIP_OUTCOME_TIMEOUT && rsp->sent
                         ? IMS_REG_LOSS_TIMEOUT : IMS_REG_LOSS_NOT_SENT;
     else if (rsp->status == 503)
         l->reason = IMS_REG_LOSS_UNAVAILABLE;
@@ -997,6 +1009,7 @@ enum ims_reg_event ims_reg_on_response(struct ims_registration *reg,
     if (reg->state != IMS_REG_REGISTERING && reg->state != IMS_REG_REFRESHING &&
         !deregistering)
         return IMS_REG_EV_NONE;
+    reg->last_outcome = rsp->status ? IMS_SIP_OUTCOME_RESPONSE : rsp->outcome;
 
     if (rsp->status >= 200 && rsp->status < 300)
         return on_success(reg, rsp, now_ms);
@@ -1245,70 +1258,150 @@ enum ims_reg_event ims_reg_invalidate(struct ims_registration *reg,
 }
 
 /*
- * The binding kept for the replacing attempt has expired: it is lost at
- * once (registered no more, its routes and identities gone); the attempt,
- * waiting or in flight, goes on as an ordinary initial registration. Not a
- * failure of an attempt: nothing is counted.
+ * The binding reached its expiry, never moved but by a 2xx: it is lost at
+ * once (registered no more, its routes and identities gone). Not a failure
+ * of an attempt: nothing is counted. A REGISTER in flight (a refresh, or
+ * an initial registration that was to replace the binding) goes on as an
+ * initial registration, its answer decides; a waiting replacement keeps
+ * its time; otherwise an initial registration follows through the retry
+ * delay.
  */
-static void kept_binding_expired(struct ims_registration *reg)
+static void binding_expired(struct ims_registration *reg, uint64_t now_ms)
 {
-    LOG_INF(IMS, "IMS registration expired while its replacement was %s",
-            reg->state == IMS_REG_BACKOFF ? "waiting" : "in progress");
+    LOG_INF(IMS, "IMS registration expired (%s)",
+            reg->state == IMS_REG_REFRESHING ? "its refresh unanswered"
+            : reg->keep_binding ? "its replacement not done"
+            : reg->due ? "its refresh waiting for the access"
+                       : "not refreshed");
     memset(&reg->loss, 0, sizeof(reg->loss));
     reg->loss.reason = IMS_REG_LOSS_EXPIRED;
     reg->loss.binding = reg->binding;
     reg->keep_binding = false;
+    reg->expires_at_ms = 0;
+    reg->refresh_at_ms = 0;
     reg->n_service_routes = 0;
     reg->n_paths = 0;
     forget_public_ids(reg);
+    if (reg->state == IMS_REG_REFRESHING) {
+        reg->state = IMS_REG_REGISTERING;
+    } else if (reg->state == IMS_REG_REGISTERED) {
+        reg->state = IMS_REG_BACKOFF;
+        reg->due = false;
+        reg->retry_at_ms = now_ms + retry_delay_ms(reg);
+    }
+}
+
+static enum ims_reg_event start_refresh(struct ims_registration *reg)
+{
+    reg->state = IMS_REG_REFRESHING;
+    reg->refresh_at_ms = 0;
+    reg->due = false;
+    reg->requested_expires = reg->expires_floor;
+    reg->auth_rounds = 0;
+    reg->last_min_expires = 0;
+    reg->n_423 = 0;
+    return IMS_REG_EV_SEND;
+}
+
+/* The failure count goes on across the new attempt (ims_reg_start leaves
+ * it), until a 2xx. */
+static enum ims_reg_event start_retry(struct ims_registration *reg,
+                                      uint64_t now_ms)
+{
+    reg->due = false;
+    return reg->keep_binding
+               ? restart_keeping_binding(reg, now_ms)
+               : ims_reg_start(reg, reg->local_ip, reg->local_port, now_ms);
 }
 
 enum ims_reg_event ims_reg_tick(struct ims_registration *reg, uint64_t now_ms)
 {
-    if (reg->keep_binding && now_ms >= reg->expires_at_ms) {
-        kept_binding_expired(reg);
-        if (reg->state != IMS_REG_BACKOFF || now_ms < reg->retry_at_ms)
+    if (ims_reg_is_registered(reg) && reg->expires_at_ms &&
+        now_ms >= reg->expires_at_ms) {
+        binding_expired(reg, now_ms);
+        if (reg->state != IMS_REG_BACKOFF || reg->due ||
+            now_ms < reg->retry_at_ms)
             return IMS_REG_EV_FAILED;
+    }
+    if (reg->due) {
+        /* Held for the access: released after the spread once back. */
+        if (!reg->access || now_ms < reg->release_at_ms)
+            return IMS_REG_EV_NONE;
+        if (reg->state == IMS_REG_REGISTERED)
+            return start_refresh(reg);
+        if (reg->state == IMS_REG_BACKOFF)
+            return start_retry(reg, now_ms);
+        reg->due = false;
+        return IMS_REG_EV_NONE;
     }
     if (reg->state == IMS_REG_REGISTERED && reg->refresh_at_ms &&
         now_ms >= reg->refresh_at_ms) {
-        reg->state = IMS_REG_REFRESHING;
-        reg->refresh_at_ms = 0;
-        reg->requested_expires = reg->expires_floor;
-        reg->auth_rounds = 0;
-        reg->last_min_expires = 0;
-        reg->n_423 = 0;
-        return IMS_REG_EV_SEND;
+        if (!reg->access) {
+            reg->refresh_at_ms = 0;
+            reg->due = true;
+            return IMS_REG_EV_NONE;
+        }
+        return start_refresh(reg);
     }
-    /* The failure count goes on across the new attempt (ims_reg_start
-     * leaves it), until a 2xx. */
-    if (reg->state == IMS_REG_BACKOFF && now_ms >= reg->retry_at_ms)
-        return reg->keep_binding
-                   ? restart_keeping_binding(reg, now_ms)
-                   : ims_reg_start(reg, reg->local_ip, reg->local_port,
-                                   now_ms);
+    if (reg->state == IMS_REG_BACKOFF && now_ms >= reg->retry_at_ms) {
+        if (!reg->access) {
+            reg->due = true;
+            return IMS_REG_EV_NONE;
+        }
+        return start_retry(reg, now_ms);
+    }
     return IMS_REG_EV_NONE;
+}
+
+static void earlier(uint64_t at, bool *have, uint64_t *ms)
+{
+    if (!*have || at < *ms)
+        *ms = at;
+    *have = true;
 }
 
 bool ims_reg_next_deadline(const struct ims_registration *reg, uint64_t *ms)
 {
-    if (reg->state == IMS_REG_REGISTERED && reg->refresh_at_ms) {
-        *ms = reg->refresh_at_ms;
-        return true;
+    bool have = false;
+
+    if (reg->due) {
+        if (reg->access)
+            earlier(reg->release_at_ms, &have, ms);
+    } else if (reg->state == IMS_REG_REGISTERED && reg->refresh_at_ms) {
+        earlier(reg->refresh_at_ms, &have, ms);
+    } else if (reg->state == IMS_REG_BACKOFF) {
+        earlier(reg->retry_at_ms, &have, ms);
     }
-    if (reg->state == IMS_REG_BACKOFF) {
-        *ms = reg->retry_at_ms;
-        /* A kept binding's expiry, when it comes first. */
-        if (reg->keep_binding && reg->expires_at_ms < *ms)
-            *ms = reg->expires_at_ms;
-        return true;
-    }
-    /* The replacing attempt in flight: the kept binding's expiry. */
-    if (reg->keep_binding && reg->state == IMS_REG_REGISTERING) {
-        *ms = reg->expires_at_ms;
-        return true;
-    }
-    return false;
+    /* The binding's expiry: before the refresh only when a refresh is held
+     * or in flight, or a replacement runs. */
+    if (ims_reg_is_registered(reg) && reg->expires_at_ms)
+        earlier(reg->expires_at_ms, &have, ms);
+    return have;
+}
+
+void ims_reg_set_access(struct ims_registration *reg, bool available,
+                        uint64_t now_ms)
+{
+    bool was = reg->access;
+
+    reg->access = available;
+    if (available && !was && reg->due)
+        reg->release_at_ms =
+            now_ms + uniform(reg, 0, IMS_REG_RETURN_SPREAD_MS);
+}
+
+void ims_reg_facts(const struct ims_registration *reg,
+                   struct ims_reg_facts *out)
+{
+    memset(out, 0, sizeof(*out));
+    out->refresh_due = reg->due && reg->state == IMS_REG_REGISTERED;
+    out->in_flight = reg->state == IMS_REG_REGISTERING ||
+                     reg->state == IMS_REG_REFRESHING ||
+                     reg->state == IMS_REG_DEREGISTERING;
+    out->tsx_expired = reg->last_outcome == IMS_SIP_OUTCOME_TIMEOUT;
+    out->binding_valid = ims_reg_is_registered(reg);
+    out->binding_until_ms = out->binding_valid ? reg->expires_at_ms : 0;
+    out->user_plane = reg->access;
 }
 
 bool ims_reg_is_registered(const struct ims_registration *reg)
