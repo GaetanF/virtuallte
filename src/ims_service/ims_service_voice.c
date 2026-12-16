@@ -117,8 +117,15 @@ static void audio_follow(struct ims_service *svc, uint32_t media_call)
 
     if (media_call == v->audio_call)
         return;
-    if (v->audio_call)
+    if (v->audio_call) {
         voice_audio_media_stop(v->audio, v->audio_call);
+#ifdef VLTE_TEST_HOOKS
+        pthread_mutex_lock(&svc->lock);
+        v->test_audio_stops++;
+        v->test_audio_stop_call = v->audio_call;
+        pthread_mutex_unlock(&svc->lock);
+#endif
+    }
     if (media_call) {
         voice_audio_media_start(v->audio, media_call);
         v->next_frame_ms = ims_service_now_ms();
@@ -221,6 +228,18 @@ static void run_command(struct ims_service *svc, const struct ims_call_cmd *c)
     case IMS_CALL_CMD_TEST_REQUEST:
         rc = ims_call_test_request(v->mgr, c->id, c->number);
         break;
+    case IMS_CALL_CMD_TEST_FRAMES: {
+        /* Media periods run back to back, the clock's work without its
+         * waits: what the media path does over that much call time. */
+        uint32_t call = ims_call_media_call(v->mgr);
+        int16_t down[160];
+
+        rc = call ? 0 : -ENOENT;
+        for (unsigned k = 0; call && k < c->duration_ms; k++)
+            if (ims_call_media_frame(v->mgr, call, NULL, down) != 0)
+                rc = -EIO;
+        break;
+    }
 #endif
     }
     if (rc != 0)
@@ -618,6 +637,35 @@ int ims_service_test_call_request(struct ims_service *svc, uint32_t call_id,
     rc = enqueue_locked(svc, &c);
     pthread_mutex_unlock(&svc->lock);
     return rc;
+}
+
+int ims_service_test_media_frames(struct ims_service *svc, unsigned n)
+{
+    struct ims_call_cmd c;
+    int rc;
+
+    if (!ims_service_voice_enabled(svc))
+        return -EINVAL;
+    memset(&c, 0, sizeof(c));
+    c.type = IMS_CALL_CMD_TEST_FRAMES;
+    c.duration_ms = n;
+    pthread_mutex_lock(&svc->lock);
+    rc = enqueue_locked(svc, &c);
+    pthread_mutex_unlock(&svc->lock);
+    return rc;
+}
+
+unsigned ims_service_test_audio_stops(struct ims_service *svc,
+                                      uint32_t *last_call)
+{
+    unsigned n;
+
+    pthread_mutex_lock(&svc->lock);
+    n = svc->voice.test_audio_stops;
+    if (last_call)
+        *last_call = svc->voice.test_audio_stop_call;
+    pthread_mutex_unlock(&svc->lock);
+    return n;
 }
 #endif
 

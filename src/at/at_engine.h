@@ -88,7 +88,8 @@ struct at_call {
     uint32_t id;
     int state;
     bool mt;
-    uint32_t end_cause;     /* SIP status when released */
+    uint32_t end_cause;     /* EndCause when released: 24.008 cause or SIP status */
+    char end_reason[24];    /* the end reason's name when released, else "" */
     char number[65];
 };
 

@@ -340,11 +340,11 @@ ifeq ($(HAVE_PJSIP)$(HAVE_LIBCRYPTO),11)
 check-tools: src/ims_service/ims_sip_engine.o tests/ims_sip_tools_test \
              src/ims_service/ims_registration.o tests/ims_sip_recovery_test \
              src/ims_service/ims_call.o src/ims_service/ims_service_voice.o \
-             tests/ims_call_end_test
+             tests/ims_call_end_test src/ims_service/ims_service.o
 SIP_SEAM_CMD = $(SIP_SEAM_TEST) src/ims_service/ims_sip_engine.o tests/ims_sip_tools_test \
                src/ims_service/ims_registration.o tests/ims_sip_recovery_test \
                src/ims_service/ims_call.o src/ims_service/ims_service_voice.o \
-               tests/ims_call_end_test
+               tests/ims_call_end_test src/ims_service/ims_service.o
 else
 SIP_SEAM_CMD = echo "SKIP $(SIP_SEAM_TEST): the SIP engine needs PJSIP and OpenSSL"
 endif
@@ -379,7 +379,7 @@ tests/ctl_port_test: tests/ctl_port_test.c src/ctl/ctl_port.c src/ctl/ctl_port.h
 
 # ctl_cmd_test defines the ctl_port functions itself (fake transport) and
 # log_write (it captures the WARN lines): src/common/log.c is not linked.
-tests/ctl_cmd_test: tests/ctl_cmd_test.c src/ctl/ctl_cmd.c src/ctl/ctl_cmd.h src/at/at_engine.h src/at/sms_codec.c src/common/sms_address.c $(wildcard $(CURDIR)/debian/changelog)
+tests/ctl_cmd_test: tests/ctl_cmd_test.c src/ctl/ctl_cmd.c src/ctl/ctl_cmd.h src/at/at_engine.h src/at/sms_codec.c src/common/sms_address.c src/ims_service/ims_call_util.c $(wildcard $(CURDIR)/debian/changelog)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(VLTE_VERSION_DEF) -o $@ $(filter %.c,$^) $(LDLIBS)
 
 tests/ims_ip_test: tests/ims_ip_test.c src/ims_service/ims_ip.c
@@ -573,7 +573,7 @@ tests/ims_sip_recovery_test: tests/ims_sip_recovery_test.c tests/sip_test_peer.h
 tests/ims_call_flow_test: tests/ims_call_flow_test.c tests/sip_test_peer.h $(IMS_SRC) src/runtime/ue_instance_config.c src/runtime/ue_plmn.c src/common/log.c src/ue_engine/ue_nas_security.c
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS) -lm
 
-tests/ims_call_end_test: tests/ims_call_end_test.c tests/sip_test_peer.h $(IMS_SRC) src/runtime/ue_instance_config.c src/runtime/ue_plmn.c src/common/log.c src/ue_engine/ue_nas_security.c
+tests/ims_call_end_test: tests/ims_call_end_test.c tests/sip_test_peer.h $(IMS_SRC) src/runtime/ue_instance_config.c src/runtime/ue_plmn.c src/common/log.c src/ue_engine/ue_nas_security.c src/mbim_frontend/mbim_voice.c src/mbim_frontend/mbim_wire.c src/at/at_redact.c src/common/utils.c
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
 
 # Both register through a real state bridge: a provisioned USIM state on

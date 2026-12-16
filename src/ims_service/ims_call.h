@@ -62,7 +62,7 @@ enum ims_call_end_reason {
     IMS_CALL_END_DIALOG_408,
     IMS_CALL_END_DIALOG_481,
     /* The network removed the contact's binding with the event "rejected"
-     * in a reg-event NOTIFY (TS 24.229 §5.1.1.6): the dialogs released. 31. */
+     * in a reg-event NOTIFY (TS 24.229 §5.1.1.7): the dialogs released. 31. */
     IMS_CALL_END_REG_REJECTED,
     /* The service stopped while the call was still up and nothing could be
      * sent for it any more. 38. */

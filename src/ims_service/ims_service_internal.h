@@ -75,6 +75,7 @@ enum ims_call_cmd_type {
     IMS_CALL_CMD_DTMF,
 #ifdef VLTE_TEST_HOOKS
     IMS_CALL_CMD_TEST_REQUEST,      /* number: the method */
+    IMS_CALL_CMD_TEST_FRAMES,       /* duration_ms: media periods to run */
 #endif
 };
 
@@ -109,6 +110,10 @@ struct ims_voice {
     uint32_t gen;                          /* bumped on every list change */
     /* An end of the calls asked by ims_service_end_calls(), for the worker. */
     enum ims_call_end_reason end_pending;
+#ifdef VLTE_TEST_HOOKS
+    unsigned test_audio_stops;             /* media STOPs decided */
+    uint32_t test_audio_stop_call;         /* the call of the last one */
+#endif
 
     /* --- worker-thread only --- */
     struct ims_call_mgr *mgr;
@@ -162,6 +167,9 @@ struct ims_service {
     int sms_head, sms_tail;
     struct ims_ip_item ip_queue[IMS_IP_QUEUE_SIZE];
     int ip_head, ip_tail;
+#ifdef VLTE_TEST_HOOKS
+    unsigned long test_cycles;          /* worker loop passes */
+#endif
     /* Rate limit of the "datagram dropped" warning (under lock). */
     uint64_t rx_drop_log_ms;
     unsigned rx_drop_suppressed;

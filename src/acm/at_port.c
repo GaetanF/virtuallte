@@ -172,6 +172,9 @@ static size_t op_voice_list(void *u, struct at_call *out, size_t max, uint32_t *
         out[i].state = (int)calls[i].state;
         out[i].mt = calls[i].mt;
         out[i].end_cause = calls[i].end_cause;
+        snprintf(out[i].end_reason, sizeof(out[i].end_reason), "%s",
+                 calls[i].end_reason == IMS_CALL_END_NONE
+                     ? "" : ims_call_end_reason_name(calls[i].end_reason));
         snprintf(out[i].number, sizeof(out[i].number), "%s", calls[i].number);
     }
     return n;

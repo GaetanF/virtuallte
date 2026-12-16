@@ -528,6 +528,8 @@ static void write_calls(struct jw *w)
         jw_kfield_opt(w, "number", calls[i].number);
         if (calls[i].state == AT_CALL_RELEASED && calls[i].end_cause)
             jw_kuint(w, "end_cause", calls[i].end_cause);
+        if (calls[i].state == AT_CALL_RELEASED)
+            jw_kfield_opt(w, "end_reason", calls[i].end_reason);
         jw_obj_end(w);
     }
     jw_arr_end(w);

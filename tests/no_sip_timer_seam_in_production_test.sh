@@ -9,7 +9,7 @@
 #            src/ims_service/ims_sip_engine.o tests/ims_sip_tools_test \
 #            [src/ims_service/ims_registration.o tests/ims_sip_recovery_test \
 #             [src/ims_service/ims_call.o src/ims_service/ims_service_voice.o \
-#              tests/ims_call_end_test]]
+#              tests/ims_call_end_test src/ims_service/ims_service.o]]
 set -u
 
 obj=${1:?usage: $0 src/ims_service/ims_sip_engine.o tests/ims_sip_tools_test}
@@ -83,28 +83,34 @@ for sym in $reg_seam g_test_backoff_base_ms g_test_backoff_max_ms; do
 done
 echo "PASS $0: $reg_seam in the test build $reg_test, none of $reg_seam, g_test_backoff_base_ms, g_test_backoff_max_ms in $reg_obj (ims_reg_init present)"
 
-# The in-dialog requests the UE never sends itself (re-INVITE, UPDATE,
-# INFO) have a test seam, ims_call_test_request and the service's
-# ims_service_test_call_request: the same check on the daemon's objects of
-# the call layer and the voice service.
+# The call tests' seams: the in-dialog requests the UE never sends itself
+# (re-INVITE, UPDATE, INFO: ims_call_test_request and the service's
+# ims_service_test_call_request), media periods run at once
+# (ims_service_test_media_frames), the audio STOPs decided
+# (ims_service_test_audio_stops) and the worker's passes
+# (ims_service_test_worker_cycles): the same check on the daemon's objects
+# of the call layer and the voice service.
 call_obj=${5:-}
 voice_obj=${6:-}
 call_test=${7:-}
+svc_obj=${8:-}
 [ -n "$call_obj" ] || exit 0
-for f in "$call_obj" "$voice_obj" "$call_test"; do
+for f in "$call_obj" "$voice_obj" "$call_test" "$svc_obj"; do
     if [ ! -f "$f" ]; then
         echo "FAIL $0: $f not found (it must be built first)"
         exit 1
     fi
 done
 call_test_syms=$(nm "$call_test")
-for sym in ims_call_test_request ims_service_test_call_request; do
+seams="ims_call_test_request ims_service_test_call_request ims_service_test_media_frames ims_service_test_audio_stops ims_service_test_worker_cycles"
+for sym in $seams; do
     if ! printf '%s\n' "$call_test_syms" | grep -q "$sym"; then
         echo "FAIL $0: no $sym in $call_test: the check cannot see the seam"
         exit 1
     fi
 done
-for pair in "$call_obj:ims_call_mgr_create" "$voice_obj:ims_voice_cycle"; do
+for pair in "$call_obj:ims_call_mgr_create" "$voice_obj:ims_voice_cycle" \
+            "$svc_obj:ims_service_init"; do
     obj=${pair%%:*}
     anchor=${pair#*:}
     if ! syms=$(nm "$obj"); then
@@ -115,7 +121,7 @@ for pair in "$call_obj:ims_call_mgr_create" "$voice_obj:ims_voice_cycle"; do
         echo "FAIL $0: no $anchor in $obj: nothing checked"
         exit 1
     fi
-    for sym in ims_call_test_request ims_service_test_call_request; do
+    for sym in $seams; do
         n=$(printf '%s\n' "$syms" | grep -c "$sym" || true)
         if [ "$n" != 0 ]; then
             echo "FAIL $0: $obj has $n $sym symbol(s)"
@@ -123,4 +129,4 @@ for pair in "$call_obj:ims_call_mgr_create" "$voice_obj:ims_voice_cycle"; do
         fi
     done
 done
-echo "PASS $0: ims_call_test_request and ims_service_test_call_request in the test build $call_test, in neither $call_obj nor $voice_obj"
+echo "PASS $0: $seams in the test build $call_test, none in $call_obj, $voice_obj or $svc_obj"

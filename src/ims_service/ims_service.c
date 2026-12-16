@@ -1074,6 +1074,9 @@ static void *ims_worker(void *arg)
 
         pthread_mutex_lock(&svc->lock);
         running = svc->running;
+#ifdef VLTE_TEST_HOOKS
+        svc->test_cycles++;
+#endif
         pthread_mutex_unlock(&svc->lock);
         if (!running)
             break;
@@ -1227,6 +1230,18 @@ bool ims_service_registered(struct ims_service *svc)
     pthread_mutex_unlock(&svc->lock);
     return r;
 }
+
+#ifdef VLTE_TEST_HOOKS
+unsigned long ims_service_test_worker_cycles(struct ims_service *svc)
+{
+    unsigned long n;
+
+    pthread_mutex_lock(&svc->lock);
+    n = svc->test_cycles;
+    pthread_mutex_unlock(&svc->lock);
+    return n;
+}
+#endif
 
 uint32_t ims_service_registration_generation(struct ims_service *svc)
 {

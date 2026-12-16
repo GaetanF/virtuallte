@@ -138,7 +138,7 @@ bool ims_service_voice_enabled(const struct ims_service *svc);
 /*
  * The one entry point to end every call for an event outside the call's own
  * dialogs, e.g. the reg-event NOTIFY's "rejected" for the contact (TS 24.229
- * §5.1.1.6, 24229a.txt:5701: "the UE shall release all dialogs related to
+ * §5.1.1.7, 24229a.txt:5701: "the UE shall release all dialogs related to
  * those public user identities"). Any thread, the IMS worker's PJSIP
  * callbacks included: the end is applied by the worker before it sends
  * anything else for the calls, locally or gracefully as the reason says
@@ -161,6 +161,15 @@ int ims_service_call_answer(struct ims_service *svc, uint32_t call_id);
  * worker. 0, -EINVAL, -EBUSY (queue full). */
 int ims_service_test_call_request(struct ims_service *svc, uint32_t call_id,
                                   const char *method);
+/* Test builds only: the worker runs `n` media periods of the ACTIVE call at
+ * once, with no RTP in (n x 20 ms of call time without waiting for it). */
+int ims_service_test_media_frames(struct ims_service *svc, unsigned n);
+/* Test builds only: the call audio STOPs decided so far (sent on the PCM
+ * socket to its client, if one is connected) and the last one's call. */
+unsigned ims_service_test_audio_stops(struct ims_service *svc,
+                                      uint32_t *last_call);
+/* Test builds only: the worker loop's passes so far (its wake-ups). */
+unsigned long ims_service_test_worker_cycles(struct ims_service *svc);
 #endif
 int ims_service_call_hangup(struct ims_service *svc, uint32_t call_id);
 int ims_service_call_dtmf(struct ims_service *svc, uint32_t call_id,

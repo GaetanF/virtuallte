@@ -75,6 +75,7 @@ def mbim_calls(calls):
                     "state": STATES.index(state) if state in STATES else 255,
                     "mt": call.get("direction") == "mt",
                     "cause": call.get("end_cause", 0),
+                    "reason": call.get("end_reason", ""),
                     "number": call.get("number", "")})
     return out
 

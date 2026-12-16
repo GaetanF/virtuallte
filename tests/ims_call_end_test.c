@@ -9,7 +9,7 @@
  *     answered 408 or 481 (RFC 3261 §12.2.1.2);
  *   - a BYE from the network;
  *   - the network's "rejected" for the contact in a reg-event NOTIFY
- *     (TS 24.229 §5.1.1.6), through the one entry point given to it;
+ *     (TS 24.229 §5.1.1.7), through the one entry point given to it;
  *   - a re-REGISTER's Timer F (TS 24.229 §5.1.1.4.1).
  * Never on silence, hold, a short radio loss with the IMS PDU kept, or a
  * refresh refused by a final response. Every end carries one reason, the
@@ -22,6 +22,7 @@
 
 #include "../src/common/log.h"
 #include "../src/ims_service/ims_registration.h"
+#include "../src/mbim_frontend/mbim_voice.h"
 #include "../src/ims_service/ims_service_internal.h"
 #include "../src/ims_service/ims_sip_engine.h"
 #include "../src/runtime/ue_instance_config.h"
@@ -88,7 +89,11 @@ static int rtp_out(void)
 
 /* ---- service ---- */
 
-static struct ims_service *start(struct sip_peer *peer, unsigned expires_s)
+/* A registered service with voice; its PCM socket at `audio_path` (NULL:
+ * none). */
+static struct ims_service *start_audio(struct sip_peer *peer,
+                                       unsigned expires_s,
+                                       const char *audio_path)
 {
     struct ue_instance_config cfg;
     struct ims_service *svc;
@@ -97,6 +102,9 @@ static struct ims_service *start(struct sip_peer *peer, unsigned expires_s)
     ims_reg_test_set_backoff(TEST_BACKOFF_BASE_MS, TEST_BACKOFF_MAX_MS);
     assert(ue_instance_config_set_defaults(&cfg) == 0);
     cfg.voice.enabled = true;
+    if (audio_path)
+        snprintf(cfg.voice.audio_socket, sizeof(cfg.voice.audio_socket), "%s",
+                 audio_path);
     assert(ims_service_init(&svc, &cfg) == 0);
     peer_init(peer, svc);
     __atomic_store_n(&g_rtp_out, 0, __ATOMIC_RELAXED);
@@ -107,6 +115,11 @@ static struct ims_service *start(struct sip_peer *peer, unsigned expires_s)
     peer_activate(peer);
     assert(wait_until(is_registered, svc, 3000) == 0);
     return svc;
+}
+
+static struct ims_service *start(struct sip_peer *peer, unsigned expires_s)
+{
+    return start_audio(peer, expires_s, NULL);
 }
 
 static void finish(struct ims_service *svc)
@@ -302,7 +315,7 @@ static void test_call_ends_on_bye(void)
 }
 
 /*
- * The reg-event "rejected" for the contact (TS 24.229 §5.1.1.6,
+ * The reg-event "rejected" for the contact (TS 24.229 §5.1.1.7,
  * 24229a.txt:5701: "the UE shall release all dialogs related to those
  * public user identities"): the NOTIFY's reader calls the one entry point
  * with the reason. The flow is still usable, so the dialog is released by
@@ -612,6 +625,234 @@ static void test_call_ends_on_481(void)
     printf("test_call_ends_on_481: ok\n");
 }
 
+/* ------------------------------------------------------------------------ */
+/* what the host sees                                                        */
+/* ------------------------------------------------------------------------ */
+
+static uint32_t rd32(const uint8_t *p)
+{
+    return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 |
+           (uint32_t)p[3] << 24;
+}
+
+/*
+ * The CALL_LIST the MBIM voice service sends for the current list, built
+ * from the service's call list as core_voice_list() copies it (CallId,
+ * State, Direction, EndCause, Number); the record of call `id` read back
+ * from the bytes (contract v1 §3: State at +4, EndCause at +12).
+ */
+static bool mbim_record(struct ims_service *svc, uint32_t id, uint32_t *state,
+                        uint32_t *end_cause)
+{
+    struct ims_call_info list[MBIM_VOICE_MAX_CALLS];
+    struct mbim_voice_call calls[MBIM_VOICE_MAX_CALLS];
+    uint8_t buf[2048];
+    size_t n = ims_service_call_list(svc, list, MBIM_VOICE_MAX_CALLS, NULL);
+    uint32_t len;
+
+    for (size_t i = 0; i < n; i++) {
+        memset(&calls[i], 0, sizeof(calls[i]));
+        calls[i].id = list[i].id;
+        calls[i].state = (uint32_t)list[i].state;
+        calls[i].mt = list[i].mt;
+        calls[i].end_cause = list[i].end_cause;
+        snprintf(calls[i].number, sizeof(calls[i].number), "%s",
+                 list[i].number);
+    }
+    len = mbim_voice_build_call_list(buf, sizeof(buf), calls, n);
+    assert(len >= 4 && rd32(buf) == n);
+    for (size_t i = 0; i < n; i++) {
+        uint32_t off = rd32(buf + 4 + 8 * i);
+
+        if (rd32(buf + off) != id)
+            continue;
+        *state = rd32(buf + off + 4);
+        *end_cause = rd32(buf + off + 12);
+        return true;
+    }
+    return false;
+}
+
+static void expect_mbim(struct ims_service *svc, uint32_t id,
+                        enum ims_call_end_reason why)
+{
+    uint32_t state = 0, cause = 0;
+
+    assert(mbim_record(svc, id, &state, &cause));
+    printf("  MBIM CALL_LIST: call %u State %u EndCause %u (%s)\n", id, state,
+           cause, ims_call_end_reason_name(why));
+    assert(state == IMS_CALL_RELEASED);
+    assert(cause == ims_call_end_cause(why, 0));
+}
+
+/*
+ * The MBIM voice CALL_LIST carries the end in the fields it already has:
+ * State 6 (released) and EndCause, the reason's cause from the one
+ * mapping. A remote BYE (16), the network's "rejected" (31) and a new
+ * address (38), each read from the bytes the host gets.
+ */
+static void test_mbim_voice_call_end_reason(void)
+{
+    static struct sip_peer peer;
+    static const uint8_t new_ip[4] = {10, 60, 0, 9};
+    struct ims_service *svc = start(&peer, 600);
+    struct peer_msg m;
+    struct dlg d;
+    uint32_t id, state, cause;
+
+    peer_script(&peer, &(struct peer_rule){ .method = "BYE",
+                                            .act = PEER_ACT_ACCEPT });
+    id = mo_active(&peer, svc, &d);
+    assert(mbim_record(svc, id, &state, &cause) && state == IMS_CALL_ACTIVE &&
+           cause == 0);
+    net_request(&peer, &d, "BYE", NULL);
+    assert(net_answer(&peer, &m) == 200);
+    (void)expect_end(svc, id, IMS_CALL_END_REMOTE, 16, 1000);
+    expect_mbim(svc, id, IMS_CALL_END_REMOTE);
+
+    id = mo_active(&peer, svc, &d);
+    assert(ims_service_end_calls(svc, IMS_CALL_END_REG_REJECTED) == 0);
+    (void)expect_end(svc, id, IMS_CALL_END_REG_REJECTED, 31, 1000);
+    expect_mbim(svc, id, IMS_CALL_END_REG_REJECTED);
+
+    id = mo_active(&peer, svc, &d);
+    ims_service_set_pdu_active(svc, true, new_ip, true, peer.pcscf_ip);
+    (void)expect_end(svc, id, IMS_CALL_END_NEW_IP, 38, 1000);
+    expect_mbim(svc, id, IMS_CALL_END_NEW_IP);
+    finish(svc);
+    printf("test_mbim_voice_call_end_reason: ok\n");
+}
+
+#ifdef __linux__
+#include <poll.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <unistd.h>
+
+#include "../src/voice/voice_audio.h"
+
+/* The next packet of `type` for `call` on the PCM socket within max_ms. */
+static bool pcm_wait(int fd, uint32_t type, uint32_t call, int max_ms)
+{
+    uint64_t end = test_now_ms() + (uint64_t)max_ms;
+    uint8_t buf[VOICE_AUDIO_MAX_PKT];
+    struct voice_audio_pkt p;
+
+    while (test_now_ms() < end) {
+        struct pollfd pfd = { .fd = fd, .events = POLLIN };
+        ssize_t n;
+
+        if (poll(&pfd, 1, 50) <= 0)
+            continue;
+        n = recv(fd, buf, sizeof(buf), 0);
+        assert(n > 0);                   /* the socket is never closed */
+        if (voice_audio_decode(buf, (size_t)n, &p) == 0 && p.type == type &&
+            p.call_id == call)
+            return true;
+    }
+    return false;
+}
+#endif
+
+/* The STOP decided for `id` since `before` stops: one, for that call. */
+static void expect_audio_stop(struct ims_service *svc, unsigned before,
+                              uint32_t id)
+{
+    uint64_t end = test_now_ms() + 1000;
+    uint32_t last = 0;
+
+    while (ims_service_test_audio_stops(svc, &last) == before) {
+        assert(test_now_ms() < end);
+        ms_sleep(5);
+    }
+    assert(ims_service_test_audio_stops(svc, &last) == before + 1 && last == id);
+}
+
+/*
+ * The PCM socket's end of stream for a call is the contract v1 STOP for its
+ * CallId (§4: "the call's media is down (held, released or failed)"); the
+ * socket itself stays open for the next call. Whatever ends the call, the
+ * STOP comes with the release the call list shows: a local end (PDU
+ * released, nothing sent) and a graceful one (the network's "rejected",
+ * BYE sent). The contract has no field for a reason: the STOP carries
+ * none, the call list does.
+ *
+ * Everywhere: the STOP decision (one per end, for that call). Linux: the
+ * STOP datagram itself, read by a contract client on the real socket.
+ */
+static void test_pcm_socket_closed_on_end(void)
+{
+    static struct sip_peer peer;
+    struct ims_service *svc;
+    const char *path = NULL;
+    struct dlg d;
+    uint32_t id;
+    unsigned stops;
+#ifdef __linux__
+    static char dir[] = "/tmp/vlte-callend-XXXXXX";
+    static char sock_path[96];
+    struct sockaddr_un a = { .sun_family = AF_UNIX };
+    int fd;
+
+    assert(mkdtemp(dir));
+    snprintf(sock_path, sizeof(sock_path), "%s/ue/audio.sock", dir);
+    path = sock_path;
+#endif
+    svc = start_audio(&peer, 600, path);
+#ifdef __linux__
+    fd = socket(AF_UNIX, SOCK_SEQPACKET, 0);
+    assert(fd >= 0);
+    snprintf(a.sun_path, sizeof(a.sun_path), "%s", sock_path);
+    assert(connect(fd, (struct sockaddr *)&a, sizeof(a)) == 0);
+#else
+    printf("  PCM socket: SOCK_SEQPACKET is Linux only; the STOP decision "
+           "is checked, the datagram is not\n");
+#endif
+    peer_script(&peer, &(struct peer_rule){ .method = "BYE",
+                                            .act = PEER_ACT_ACCEPT });
+
+    stops = ims_service_test_audio_stops(svc, NULL);
+    id = mo_active(&peer, svc, &d);
+    assert(rtp_flowing(200));
+#ifdef __linux__
+    assert(pcm_wait(fd, VOICE_AUDIO_START, id, 1000));
+#endif
+    ims_service_set_pdu_active(svc, false, NULL, false, NULL);
+    (void)expect_end(svc, id, IMS_CALL_END_PDU_RELEASED, 38, 1000);
+    expect_audio_stop(svc, stops, id);
+#ifdef __linux__
+    assert(pcm_wait(fd, VOICE_AUDIO_STOP, id, 1000));
+#endif
+
+    peer_activate(&peer);
+    assert(wait_until(is_registered, svc, 3000) == 0);
+    stops = ims_service_test_audio_stops(svc, NULL);
+    id = mo_active(&peer, svc, &d);
+    assert(rtp_flowing(200));
+#ifdef __linux__
+    assert(pcm_wait(fd, VOICE_AUDIO_START, id, 1000));
+#endif
+    assert(ims_service_end_calls(svc, IMS_CALL_END_REG_REJECTED) == 0);
+    (void)expect_end(svc, id, IMS_CALL_END_REG_REJECTED, 31, 1000);
+    expect_audio_stop(svc, stops, id);
+#ifdef __linux__
+    assert(pcm_wait(fd, VOICE_AUDIO_STOP, id, 1000));
+    close(fd);
+#endif
+    finish(svc);
+#ifdef __linux__
+    {
+        char sub[128];
+
+        unlink(sock_path);
+        snprintf(sub, sizeof(sub), "%s/ue", dir);
+        rmdir(sub);
+        rmdir(dir);
+    }
+#endif
+    printf("test_pcm_socket_closed_on_end: ok\n");
+}
+
 /* CALL_END_TESTS="name,name": only those. */
 static bool selected(const char *name)
 {
@@ -645,6 +886,8 @@ int main(void)
     RUN(test_call_ends_on_in_dialog_timer_f);
     RUN(test_call_ends_on_408);
     RUN(test_call_ends_on_481);
+    RUN(test_mbim_voice_call_end_reason);
+    RUN(test_pcm_socket_closed_on_end);
     (void)k_sdp_sendonly;
     (void)k_sdp_inactive;
     (void)k_sdp_resume;

@@ -141,7 +141,9 @@ def show(calls, prefix=""):
             prefix, c["id"], "MT" if c["mt"] else "MO",
             STATES[c["state"]] if c["state"] < len(STATES) else c["state"],
             c["number"] or "(unknown)",
-            " cause=%d" % c["cause"] if c["state"] == 6 else ""))
+            (" cause=%d" % c["cause"] +
+             (" reason=%s" % c["reason"] if c.get("reason") else ""))
+            if c["state"] == 6 else ""))
 
 
 def check(status, what):

@@ -621,6 +621,40 @@ static void test_status_omits_empty(void)
     EXPECT_LACKS(r, "\"coverage\"");
 }
 
+/*
+ * `vlte status` gives a released call's end reason next to its EndCause,
+ * both from the one mapping of the call layer; a live call has neither.
+ */
+static void test_cli_call_end_reason(void)
+{
+    char want[160];
+    const char *r;
+
+    reset();
+    m.ncalls = 2;
+    m.calls[0].state = AT_CALL_RELEASED;
+    m.calls[0].end_cause = ims_call_end_cause(IMS_CALL_END_NEW_IP, 0);
+    snprintf(m.calls[0].end_reason, sizeof(m.calls[0].end_reason), "%s",
+             ims_call_end_reason_name(IMS_CALL_END_NEW_IP));
+    m.calls[1].id = 2;
+    m.calls[1].state = 0;
+    m.calls[1].number[0] = '\0';
+    r = exec(0, "1", "status");
+    snprintf(want, sizeof(want),
+             "{\"id\":1,\"state\":\"released\",\"direction\":\"mo\","
+             "\"number\":\"+33611223344\",\"end_cause\":38,"
+             "\"end_reason\":\"new_ip\"}");
+    EXPECT_HAS(r, want);
+    EXPECT_HAS(r, "{\"id\":2,\"state\":\"active\",\"direction\":\"mo\"}");
+
+    /* A dialog that died on a 481: its SIP status and its reason. */
+    m.calls[0].end_cause = ims_call_end_cause(IMS_CALL_END_DIALOG_481, 0);
+    snprintf(m.calls[0].end_reason, sizeof(m.calls[0].end_reason), "%s",
+             ims_call_end_reason_name(IMS_CALL_END_DIALOG_481));
+    r = exec(0, "2", "status");
+    EXPECT_HAS(r, "\"end_cause\":481,\"end_reason\":\"dialog_481\"}");
+}
+
 /* The registered PLMN and its operator exist only while registered; a
  * registration on another PLMN than the home PLMN reads "roaming". */
 static void test_status_registered_plmn(void)
@@ -1420,6 +1454,7 @@ static void test_worst_case_fits(void)
         m.calls[i].id = UINT32_MAX;
         m.calls[i].state = AT_CALL_RELEASED;
         m.calls[i].end_cause = UINT32_MAX;
+        FILL(m.calls[i].end_reason);
         FILL(m.calls[i].number);
     }
 
@@ -1468,7 +1503,8 @@ static void test_worst_case_fits(void)
     ctl_cmd_tick();
     assert(count_events(0) == 2);
     EXPECT_HAS(nth_event(0, 0), "\"registered\":true}}}");
-    EXPECT_HAS(nth_event(0, 1), "\"end_cause\":4294967295}]}}");
+    EXPECT_HAS(nth_event(0, 1), "\"end_cause\":4294967295,\"end_reason\":\"");
+    EXPECT_HAS(nth_event(0, 1), "\\u0001\"}]}}");
     _Static_assert(CTL_CMD_JSON_MAX < CTL_OUT_MAX, "a JSON line must fit the output buffer");
 }
 
@@ -2122,6 +2158,7 @@ int main(void)
 {
     ctl_cmd_set_clock(fake_now);
     test_status_fields();
+    test_cli_call_end_reason();
     test_status_omits_empty();
     test_status_registered_plmn();
     test_status_reject_causes();
