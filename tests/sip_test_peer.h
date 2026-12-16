@@ -16,7 +16,8 @@
  *     transactions of a method. Datagrams are still queued for peer_wait().
  *
  * Whatever answers, every request is recorded per transaction, keyed on its
- * method and top Via branch (RFC 3261 §17.1.3): a retransmission (same
+ * method and top Via branch (RFC 3261 §17.2.3, rfc3261.txt:7679; the
+ * sent-by is not compared, there is one UE): a retransmission (same
  * branch) counts as one more send of the same transaction, never as a new
  * one, and a retransmission of an answered request gets the same answer
  * again (§17.2.2).
