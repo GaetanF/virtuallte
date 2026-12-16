@@ -584,6 +584,12 @@ static void apply_pdu_state(struct ims_service *svc,
     if (was_usable && !memcmp(svc->bound.ipv4, pdu->ipv4, 4) &&
         !memcmp(svc->bound.pcscf_ipv4, pdu->pcscf_ipv4, 4))
         return;
+    /* A new address: the dialogs were bound to the old one (Contact, Via,
+     * media), which is gone. They end before the rebinding, locally:
+     * nothing is sent for them from the new address. A P-CSCF change
+     * alone is not this event. */
+    if (was_usable && memcmp(svc->bound.ipv4, pdu->ipv4, 4) != 0)
+        ims_voice_end(svc, IMS_CALL_END_NEW_IP);
 
     svc->bound = *pdu;
     /* Rebinding abandons outstanding transactions (see set_addresses). */
@@ -816,6 +822,13 @@ static void apply_access(struct ims_service *svc,
     unsigned outages = outages_in(old.available, moved);
 
     svc->seen_access = *f;
+    /* A new generation of the IMS PDU session: the one the calls ran on
+     * was released, even when the next one came back with the same
+     * address before the PDU state was pushed (which then shows nothing).
+     * The calls end locally. (The service starts at generation 0, the
+     * engine's own start: no call exists before the first session.) */
+    if (f->ims_session_gen != old.ims_session_gen)
+        ims_voice_end(svc, IMS_CALL_END_PDU_RELEASED);
     if (outages) {
         svc->access_outages += outages;
         LOG_INF(IMS, "IMS access %s (%u outage%s seen)",

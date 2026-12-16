@@ -361,6 +361,99 @@ static void test_call_ends_on_rereg_timer_f(void)
     printf("test_call_ends_on_rereg_timer_f: ok\n");
 }
 
+/* ------------------------------------------------------------------------ */
+/* transport and PDU events                                                  */
+/* ------------------------------------------------------------------------ */
+
+/*
+ * The IMS PDU session released, seen two ways: the PDU state the bridge
+ * pushes goes inactive; or the session's generation moves while the
+ * address stays (released and established again between two pushes, so the
+ * PDU state alone shows nothing). Either way the call ends "pdu_released"
+ * (38) locally: no BYE, media stopped.
+ */
+static void test_call_ends_on_ims_pdu_released(void)
+{
+    static struct sip_peer peer;
+    struct ims_service *svc = start(&peer, 600);
+    struct ims_access_facts f;
+    struct dlg d;
+    uint32_t id = mo_active(&peer, svc, &d);
+
+    assert(rtp_flowing(200));
+    ims_service_set_pdu_active(svc, false, NULL, false, NULL);
+    (void)expect_end(svc, id, IMS_CALL_END_PDU_RELEASED,
+                     IMS_CALL_CAUSE_NETWORK_LOST, 1000);
+    assert(peer_bye_count(&peer) == 0);
+    assert(ims_service_call_hangup(svc, id) == -ENOENT);
+
+    peer_activate(&peer);
+    assert(wait_until(is_registered, svc, 3000) == 0);
+    id = mo_active(&peer, svc, &d);
+    assert(rtp_flowing(200));
+    memset(&f, 0, sizeof(f));
+    f.available = true;
+    ims_service_set_access(svc, &f);           /* the generation as it is */
+    ms_sleep(200);
+    assert(call_in_state(svc, id, IMS_CALL_ACTIVE, 0, NULL));
+    f.ims_session_gen = 1;                     /* released and back */
+    ims_service_set_access(svc, &f);
+    (void)expect_end(svc, id, IMS_CALL_END_PDU_RELEASED,
+                     IMS_CALL_CAUSE_NETWORK_LOST, 1000);
+    ms_sleep(300);
+    assert(peer_bye_count(&peer) == 0 && peer_count(&peer, "INVITE") == 2);
+    finish(svc);
+    printf("test_call_ends_on_ims_pdu_released: ok\n");
+}
+
+/*
+ * A new IP address on the IMS PDU session (the P-CSCF unchanged): the
+ * dialog was bound to the old address (its Contact, Via and media), so it
+ * ends "new_ip" (38) at once and locally. Nothing is sent for it, from the
+ * new address or any other: no BYE now, none at a later hangup.
+ */
+static void test_call_ends_on_new_ip(void)
+{
+    static struct sip_peer peer;
+    static const uint8_t new_ip[4] = {10, 60, 0, 9};
+    struct ims_service *svc = start(&peer, 600);
+    struct dlg d;
+    uint32_t id = mo_active(&peer, svc, &d);
+
+    assert(rtp_flowing(200));
+    ims_service_set_pdu_active(svc, true, new_ip, true, peer.pcscf_ip);
+    (void)expect_end(svc, id, IMS_CALL_END_NEW_IP,
+                     IMS_CALL_CAUSE_NETWORK_LOST, 1000);
+    assert(ims_service_call_hangup(svc, id) == -ENOENT);
+    ms_sleep(500);
+    assert(peer_bye_count(&peer) == 0 && peer_count(&peer, "CANCEL") == 0);
+    assert(peer_count(&peer, "INVITE") == 1);
+    finish(svc);
+    printf("test_call_ends_on_new_ip: ok\n");
+}
+
+/*
+ * Only the P-CSCF changes (the address stays): what happens to the calls
+ * then is the P-CSCF change's own rule, not one of these events; nothing
+ * here ends the call.
+ */
+static void test_call_kept_on_pcscf_only_rebind(void)
+{
+    static struct sip_peer peer;
+    static const uint8_t other_pcscf[4] = {10, 60, 0, 7};
+    struct ims_service *svc = start(&peer, 600);
+    struct dlg d;
+    uint32_t id = mo_active(&peer, svc, &d);
+
+    ims_service_set_pdu_active(svc, true, peer.ue_ip, true, other_pcscf);
+    ms_sleep(500);
+    assert(call_in_state(svc, id, IMS_CALL_ACTIVE, 0, NULL));
+    assert(rtp_flowing(200));
+    assert(peer_bye_count(&peer) == 0);
+    finish(svc);
+    printf("test_call_kept_on_pcscf_only_rebind: ok\n");
+}
+
 /* CALL_END_TESTS="name,name": only those. */
 static bool selected(const char *name)
 {
@@ -387,6 +480,9 @@ int main(void)
     RUN(test_call_ends_on_bye);
     RUN(test_call_ends_on_reg_event_termination);
     RUN(test_call_ends_on_rereg_timer_f);
+    RUN(test_call_ends_on_ims_pdu_released);
+    RUN(test_call_ends_on_new_ip);
+    RUN(test_call_kept_on_pcscf_only_rebind);
     (void)k_sdp_sendonly;
     (void)k_sdp_inactive;
     (void)k_sdp_resume;
