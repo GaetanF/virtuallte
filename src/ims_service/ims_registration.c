@@ -901,6 +901,7 @@ static enum ims_reg_event on_success(struct ims_registration *reg,
     reg->keep_binding = false;
     reg->due = false;
     reg->short_503 = false;
+    reg->retry_after_until_ms = 0;
     /* TS 24.229 §5.1.1.4.1: refresh 600 s before expiry when the lifetime
      * exceeds 1200 s, otherwise when half of it has elapsed. */
     lead = exp > 1200 ? 600 : exp / 2;
@@ -1148,6 +1149,7 @@ enum ims_reg_event ims_reg_on_response(struct ims_registration *reg,
         reg->refresh_at_ms = now_ms + retry_after_wait_ms(reg, rsp->retry_after_s);
         if (!reg->refresh_at_ms)
             reg->refresh_at_ms = 1;             /* 0 means none */
+        reg->retry_after_until_ms = reg->refresh_at_ms;
         reg->attempt_cls = IMS_REG_CLASS_TEMPORARY;
         LOG_INF(IMS, "IMS SIP re-REGISTER answered 503 (Retry-After %u s): "
                 "the binding kept, refresh again after it", rsp->retry_after_s);
@@ -1374,6 +1376,12 @@ static void binding_expired(struct ims_registration *reg, uint64_t now_ms)
         reg->state = IMS_REG_BACKOFF;
         reg->due = false;
         reg->retry_at_ms = now_ms + retry_delay_ms(reg);
+        /* A short 503's Retry-After still running: "after the time
+         * indicated by the Retry-After header field elapses"
+         * (24229a.txt:5381-5383), the initial registration included. */
+        if (reg->retry_after_until_ms > reg->retry_at_ms)
+            reg->retry_at_ms = reg->retry_after_until_ms;
+        reg->retry_after_until_ms = 0;
     }
 }
 

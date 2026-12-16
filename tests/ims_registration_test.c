@@ -3111,11 +3111,47 @@ static void test_rereg_resent_after_expiry_keeps_its_timer_f(void)
     printf("test_rereg_resent_after_expiry_keeps_its_timer_f: ok\n");
 }
 
+/*
+ * A short 503's Retry-After to a refresh, then the binding's expiry before
+ * it elapsed: the binding is lost at once, and the initial registration
+ * waits for the Retry-After (24229a.txt:5381-5383), not only the retry
+ * delay.
+ */
+static void test_expiry_keeps_a_short_503_retry_after(void)
+{
+    struct ims_registration reg;
+    struct ims_reg_response r = response(503, 0);
+    char cid[64];
+    uint64_t at, sent;
+
+    registered(&reg, 0, cid);
+    ims_reg_set_random(&reg, draw_min, NULL);
+    ims_reg_set_access(&reg, false, 1000);
+    assert(ims_reg_tick(&reg, T_REFRESH) == IMS_REG_EV_NONE);
+    ims_reg_set_access(&reg, true, T_EXPIRY - 3000);
+    assert(ims_reg_tick(&reg, T_EXPIRY - 3000) == IMS_REG_EV_SEND);
+    r.has_retry_after = true;
+    r.retry_after_s = 30;
+    sent = T_EXPIRY - 3000;
+    assert(ims_reg_on_response(&reg, &r, sent) == IMS_REG_EV_NONE);
+    assert(ims_reg_tick(&reg, T_EXPIRY) == IMS_REG_EV_FAILED);
+    assert(!ims_reg_is_registered(&reg));
+    assert(ims_reg_next_deadline(&reg, &at));
+    printf("  short 503 then expiry: initial registration %lld ms after "
+           "the expiry, Retry-After ends %lld ms after it\n",
+           (long long)at - T_EXPIRY, (long long)(sent + 30000) - T_EXPIRY);
+    assert(at >= sent + 30000);
+    assert(ims_reg_tick(&reg, at - 1) == IMS_REG_EV_NONE);
+    assert(ims_reg_tick(&reg, at) == IMS_REG_EV_SEND);
+    printf("test_expiry_keeps_a_short_503_retry_after: ok\n");
+}
+
 int main(void)
 {
     test_503_short_retry_after_bounded();
     test_rereg_in_flight_at_expiry_keeps_its_timer_f();
     test_rereg_resent_after_expiry_keeps_its_timer_f();
+    test_expiry_keeps_a_short_503_retry_after();
     test_rereg_timer_f_flow_failed();
     test_503_short_retry_after_to_refresh_keeps_binding();
     test_t3525_blocks_refresh_as_temporary_pure();

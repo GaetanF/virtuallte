@@ -204,6 +204,9 @@ struct ims_registration {
     /* A refresh answered 503 with a short Retry-After, the binding kept:
      * the next one in a row loses it. Cleared by a 2xx. */
     bool short_503;
+    /* Before this, no new REGISTER (that short 503's Retry-After): kept
+     * when the binding expires first. 0: none. */
+    uint64_t retry_after_until_ms;
     /* The REGISTER in flight is a re-REGISTER, even once the binding it
      * refreshes expired: its Timer F is still the flow's failure. */
     bool rereg_in_flight;
