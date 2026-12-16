@@ -629,6 +629,27 @@ void ims_sip_engine_cancel_all(struct ims_sip_engine *eng)
     }
 }
 
+void ims_sip_engine_abandon(struct ims_sip_engine *eng,
+                            ims_sip_engine_resp_cb cb)
+{
+    int i;
+
+    if (!eng || !cb)
+        return;
+    for (i = 0; i < IMS_SIP_MAX_UAC; i++) {
+        struct ims_uac *slot = &eng->uac[i];
+
+        if (!slot->in_use || slot->done || slot->cb != cb)
+            continue;
+        slot->cb = NULL;
+        slot->done = true;
+        if (slot->tsx)
+            pjsip_tsx_terminate(slot->tsx, PJSIP_SC_REQUEST_TERMINATED);
+        slot->in_use = false;
+        slot->tsx = NULL;
+    }
+}
+
 int ims_sip_engine_pending(const struct ims_sip_engine *eng)
 {
     int i, n = 0;

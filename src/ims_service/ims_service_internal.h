@@ -47,10 +47,12 @@ struct ims_ip_item {
     size_t packet_len;
 };
 
-/* Context of one MO MESSAGE transaction (worker-thread only). */
+/* Context of one MESSAGE transaction (worker-thread only): an MO SMS, or
+ * the UE's RP-ACK / RP-ERROR. */
 struct ims_mo_ctx {
     struct ims_service *svc;
     uint32_t reference;
+    uint32_t binding;       /* ims_reg_binding() when it was sent */
     bool used;
 };
 
@@ -163,7 +165,13 @@ struct ims_service {
     unsigned seen_pdu_gen;
     struct ims_pdu_state bound;
     struct ims_mo_ctx mo_ctx[IMS_SMS_QUEUE_SIZE];
+    struct ims_mo_ctx rp_ctx[IMS_SMS_QUEUE_SIZE];
+    struct ims_mo_ctx rp_untracked;     /* rp_ctx all in use */
     unsigned local_send_failures;
+    /* A request's end lost the binding: applied by the worker cycle, never
+     * from within the PJSIP callback that reported it. */
+    bool loss_pending;
+    struct ims_reg_loss pending_loss;
 
     struct ims_voice voice;
 };
@@ -187,6 +195,18 @@ void ims_voice_flush_locked(struct ims_service *svc);
 /* RLS rx thread: datagram for a media port. */
 int ims_voice_queue_media(struct ims_service *svc, uint16_t dst_port,
                           const uint8_t *payload, size_t len);
+
+/*
+ * Worker thread, from the end of any request other than REGISTER that the
+ * UE sent from the contact bound as `binding` (ims_reg_binding() at send
+ * time): SMS MESSAGEs and call requests alike. When that end loses the
+ * binding (ims_reg_loss_of_request), the loss is recorded, and the next
+ * worker cycle invalidates the registration if `binding` is still the
+ * current one.
+ */
+void ims_service_request_ended(struct ims_service *svc, uint32_t binding,
+                               const struct ims_sip_result *res,
+                               const struct ims_sip_msg *rsp);
 
 /* svc->lock held: tell the frontends something they poll changed. */
 void ims_service_notify_locked(struct ims_service *svc);

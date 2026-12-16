@@ -6,6 +6,11 @@
  *   - a request the IMS uplink refused never left the UE: it fails at once,
  *     is not sent again, moves no back-off counter and keeps the
  *     registration (a REGISTER is tried again shortly);
+ *   - a request sent from the bound contact that ends on Timer F or B
+ *     makes the contact "not bound" (TS 24.229 §5.1.2A.1.6): the
+ *     registration is dropped at once and an initial one, on a new
+ *     Call-ID, follows through the back-off; nothing is sent again;
+ *   - answers about the request itself never touch the registration.
  */
 
 #include "sip_test_peer.h"
@@ -231,6 +236,255 @@ static void test_local_send_failure_invite(void)
     printf("test_local_send_failure_invite: ok\n");
 }
 
+/* ------------------------------------------------------------------------ */
+/* the binding lost through a request sent from it                          */
+/* ------------------------------------------------------------------------ */
+
+static int not_registered(void *ud)
+{
+    return !ims_service_registered(ud);
+}
+
+/* Waits for the registration to drop, at most max_ms; returns how long. */
+static uint64_t wait_lost(struct ims_service *svc, uint64_t from,
+                          unsigned max_ms)
+{
+    assert(wait_until(not_registered, svc, (int)max_ms) == 0);
+    return test_now_ms() - from;
+}
+
+static uint32_t submit_sms(struct ims_service *svc)
+{
+    uint32_t ref = 0;
+
+    assert(ims_service_submit_sms(svc, k_sms, sizeof(k_sms), &ref) == 0);
+    return ref;
+}
+
+/* Back-off of a first failure (5 s) and a margin for the REGISTER. */
+#define FIRST_BACKOFF_MS 5000u
+
+/*
+ * After a loss: exactly one initial REGISTER, on a new Call-ID, follows
+ * through the back-off, and the service is registered again. `n_before`
+ * REGISTER transactions were seen before the loss.
+ */
+static void expect_one_initial_register(struct sip_peer *peer,
+                                        struct ims_service *svc,
+                                        int n_before, const char *old_call_id)
+{
+    struct peer_txn txn;
+    uint64_t end = test_now_ms() + FIRST_BACKOFF_MS + 1500;
+
+    while (peer_count(peer, "REGISTER") < n_before + 1) {
+        assert(test_now_ms() < end);
+        ms_sleep(10);
+    }
+    assert(peer_txn(peer, "REGISTER", n_before, &txn) == 0);
+    assert(strcmp(txn.call_id, old_call_id) != 0);
+    assert(wait_until(is_registered, svc, 1000) == 0);
+    ms_sleep(300);
+    assert(peer_count(peer, "REGISTER") == n_before + 1);
+}
+
+/*
+ * TS 24.229 §5.1.2A.1.6 (24229a.txt:5953-5957): Timer F of a MESSAGE in
+ * "Trying" makes the contact "not bound". The service drops the
+ * registration as soon as Timer F fires, then registers again with a new
+ * Call-ID; the SMS fails and is never sent again (one MESSAGE transaction).
+ */
+static void test_timer_f_invalidates(void)
+{
+    static struct sip_peer peer;
+    struct ims_service *svc = start(&peer, false, 0, true);
+    struct peer_txn reg0, msg;
+    uint64_t t0, took;
+    uint32_t ref;
+
+    assert(peer_txn(&peer, "REGISTER", 0, &reg0) == 0);
+    peer_script(&peer, &(struct peer_rule){ .method = "MESSAGE", .count = 1,
+                                             .act = PEER_ACT_SILENT });
+    t0 = test_now_ms();
+    ref = submit_sms(svc);
+    took = wait_lost(svc, t0, 3200 + 1500);
+    assert(peer_txn(&peer, "MESSAGE", 0, &msg) == 0);
+    printf("  MESSAGE unanswered: registration lost %llu ms after the SMS, "
+           "%u sends\n", (unsigned long long)took, msg.sends);
+    /* Timer F: 64*T1 = 3200 ms after the first send; the loss is applied
+     * at once, not at the next unrelated wake-up. */
+    assert(took >= 3150 && took < 3200 + 400);
+    assert(sms_result(svc, ref, 500) == IMS_SMS_RESULT_SEND_FAILED);
+    expect_one_initial_register(&peer, svc, 1, reg0.call_id);
+    assert(peer_count(&peer, "MESSAGE") == 1);
+    finish(svc);
+    printf("test_timer_f_invalidates: ok\n");
+}
+
+/*
+ * Two MESSAGEs of one binding time out together: one invalidation, one
+ * failure counted, one initial REGISTER.
+ */
+static void test_two_failures_one_invalidation(void)
+{
+    static struct sip_peer peer;
+    struct ims_service *svc = start(&peer, false, 0, true);
+    struct peer_txn reg0;
+    uint32_t r1, r2;
+
+    assert(peer_txn(&peer, "REGISTER", 0, &reg0) == 0);
+    peer_script(&peer, &(struct peer_rule){ .method = "MESSAGE", .count = 2,
+                                             .act = PEER_ACT_SILENT });
+    r1 = submit_sms(svc);
+    r2 = submit_sms(svc);
+    (void)wait_lost(svc, test_now_ms(), 3200 + 1500);
+    assert(sms_result(svc, r1, 1000) == IMS_SMS_RESULT_SEND_FAILED);
+    assert(sms_result(svc, r2, 1000) == IMS_SMS_RESULT_SEND_FAILED);
+    assert(peer_count(&peer, "MESSAGE") == 2);
+    assert(info(svc).failures == 1);
+    expect_one_initial_register(&peer, svc, 1, reg0.call_id);
+    finish(svc);
+    printf("test_two_failures_one_invalidation: ok\n");
+}
+
+/* An MT SMS: RP-DATA from the SC (TS 24.341 §5.3.2.4). */
+static void inject_mt_sms(struct sip_peer *peer, int n)
+{
+    static const uint8_t rpdata[] = {
+        0x01, 0x07,                                     /* RP-DATA, MR=7 */
+        0x07, 0x91, 0x33, 0x06, 0x00, 0x00, 0x10, 0xf0, /* RP-OA */
+        0x00,                                           /* RP-DA */
+        0x0e, 0x04, 0x0b, 0x91, 0x33, 0x16, 0x21, 0x43, 0xf4, 0x00, 0x00,
+        0x62, 0x10, 0x21, 0x00 };
+    char hdr[1024];
+    uint8_t buf[1200];
+    size_t len;
+
+    len = (size_t)snprintf(hdr, sizeof(hdr),
+        "MESSAGE sip:208010123456789@10.60.0.2:5062 SIP/2.0\r\n"
+        "Via: SIP/2.0/UDP 10.60.0.1:5060;branch=z9hG4bKmtrec%d\r\n"
+        "From: <sip:+33611223344@ims.test>;tag=mt%d\r\n"
+        "To: <sip:+33600000001@ims.test>\r\n"
+        "P-Asserted-Identity: <sip:ipsmgw@ims.test>\r\n"
+        "Call-ID: mtrec-%d@ims.test\r\nCSeq: 1 MESSAGE\r\n"
+        "Content-Type: application/vnd.3gpp.sms\r\n"
+        "Content-Length: %zu\r\n\r\n", n, n, n, sizeof(rpdata));
+    memcpy(buf, hdr, len);
+    memcpy(buf + len, rpdata, sizeof(rpdata));
+    peer_inject_bytes(peer, buf, len + sizeof(rpdata), 5060, 5062);
+}
+
+static int sms_taken(const uint8_t *pdu, size_t len, void *ud)
+{
+    (void)pdu;
+    (void)len;
+    (void)ud;
+    return 0;
+}
+
+/*
+ * The RP-ACK the UE sends for an MT SMS is a MESSAGE from the bound
+ * contact like any other: its Timer F loses the binding the same way.
+ */
+static void test_rp_ack_failure_feeds_the_same_trigger(void)
+{
+    static struct sip_peer peer;
+    struct ims_service *svc = start(&peer, false, 0, true);
+    struct peer_txn reg0, ack;
+    uint64_t t0;
+
+    ims_service_set_sms_downlink_callback(svc, sms_taken, NULL);
+    assert(peer_txn(&peer, "REGISTER", 0, &reg0) == 0);
+    peer_script(&peer, &(struct peer_rule){ .method = "MESSAGE", .count = 1,
+                                             .act = PEER_ACT_SILENT });
+    t0 = test_now_ms();
+    inject_mt_sms(&peer, 1);
+    (void)wait_lost(svc, t0, 3200 + 1500);
+    assert(peer_txn(&peer, "MESSAGE", 0, &ack) == 0);
+    assert(ack.answer == 0 && ack.sends >= 6);
+    expect_one_initial_register(&peer, svc, 1, reg0.call_id);
+    assert(peer_count(&peer, "MESSAGE") == 1);       /* never sent again */
+    finish(svc);
+    printf("test_rp_ack_failure_feeds_the_same_trigger: ok\n");
+}
+
+/*
+ * Answers that say something about the request, not about the binding
+ * (4xx, 6xx, a 408 or 500 the network sent): the SMS fails, the
+ * registration stays.
+ */
+static void test_functional_error_keeps_registration(void)
+{
+    static const int codes[] = { 400, 403, 404, 408, 480, 488, 500, 600, 603,
+                                 606 };
+    static struct sip_peer peer;
+    struct ims_service *svc = start(&peer, false, 0, true);
+
+    for (size_t k = 0; k < sizeof(codes) / sizeof(codes[0]); k++) {
+        uint32_t ref;
+
+        peer_script(&peer, &(struct peer_rule){ .method = "MESSAGE",
+                                                 .count = 1,
+                                                 .act = PEER_ACT_RESPOND,
+                                                 .code = codes[k] });
+        ref = submit_sms(svc);
+        assert(sms_result(svc, ref, 1000) == IMS_SMS_RESULT_SEND_FAILED);
+        ms_sleep(50);
+        assert(ims_service_registered(svc));
+    }
+    ms_sleep(300);
+    assert(ims_service_registered(svc) && info(svc).failures == 0);
+    assert(peer_count(&peer, "REGISTER") == 1);
+    assert(peer_answered(&peer, "MESSAGE", 404) == 1);
+    finish(svc);
+    printf("test_functional_error_keeps_registration: ok\n");
+}
+
+/*
+ * A refresh REGISTER in flight when the binding is lost belongs to that
+ * binding: it is abandoned (no more retransmissions), so its late end can
+ * never be taken for the initial REGISTER that follows.
+ */
+static void test_loss_abandons_the_refresh_in_flight(void)
+{
+    static struct sip_peer peer;
+    struct ims_service *svc;
+    struct ue_instance_config cfg;
+    struct peer_txn refresh, later;
+    uint64_t lost_at;
+
+    ims_sip_engine_test_set_timers(&k_timers);
+    assert(ue_instance_config_set_defaults(&cfg) == 0);
+    assert(ims_service_init(&svc, &cfg) == 0);
+    peer_init(&peer, svc);
+    /* Granted 6 s: the refresh goes at 3 s, and is never answered. */
+    peer_script(&peer, &(struct peer_rule){ .method = "REGISTER", .count = 1,
+                                             .act = PEER_ACT_ACCEPT,
+                                             .expires_s = 6 });
+    peer_script(&peer, &(struct peer_rule){ .method = "REGISTER", .count = 1,
+                                             .act = PEER_ACT_SILENT });
+    peer_script(&peer, &(struct peer_rule){ .method = "REGISTER",
+                                             .act = PEER_ACT_ACCEPT });
+    peer_script(&peer, &(struct peer_rule){ .method = "MESSAGE", .count = 1,
+                                             .act = PEER_ACT_SILENT });
+    peer_activate(&peer);
+    assert(wait_until(is_registered, svc, 3000) == 0);
+    ms_sleep(1000);
+    (void)submit_sms(svc);             /* Timer F at about 4.2 s */
+    (void)wait_lost(svc, test_now_ms(), 3200 + 1500);
+    lost_at = test_now_ms();
+    assert(peer_txn(&peer, "REGISTER", 1, &refresh) == 0);
+    assert(refresh.answer == 0);
+    ms_sleep(1200);                    /* > T2: a live one would resend */
+    assert(peer_txn(&peer, "REGISTER", 1, &later) == 0);
+    printf("  refresh in flight at the loss: %u sends, last %lld ms after "
+           "the loss\n", later.sends,
+           (long long)later.last_ms - (long long)lost_at);
+    assert(later.sends == refresh.sends && later.last_ms < lost_at + 50);
+    expect_one_initial_register(&peer, svc, 2, refresh.call_id);
+    finish(svc);
+    printf("test_loss_abandons_the_refresh_in_flight: ok\n");
+}
+
 int main(void)
 {
     if (getenv("TEST_LOG")) {
@@ -242,6 +496,11 @@ int main(void)
     test_local_send_failure_initial_register();
     test_local_send_failure_refresh();
     test_local_send_failure_invite();
+    test_timer_f_invalidates();
+    test_two_failures_one_invalidation();
+    test_rp_ack_failure_feeds_the_same_trigger();
+    test_functional_error_keeps_registration();
+    test_loss_abandons_the_refresh_in_flight();
     printf("ims_sip_recovery_test: OK\n");
     return 0;
 }

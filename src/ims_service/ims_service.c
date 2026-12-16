@@ -118,6 +118,7 @@ static void on_register_response(void *ud, const struct ims_sip_result *res,
 
     memset(&r, 0, sizeof(r));
     r.status = status;
+    r.outcome = res->outcome;
     if (!rsp)
         LOG_DBG(IMS, "IMS SIP REGISTER ended without a response (%s)",
                 outcome_name(res->outcome));
@@ -209,16 +210,19 @@ static void send_register(struct ims_service *svc)
     LOG_INF(IMS, "IMS SIP %s sent (cseq=%u)", what, svc->reg.cseq);
 }
 
+/* The end of the UE's RP-ACK or RP-ERROR MESSAGE. */
 static void on_message_response(void *ud, const struct ims_sip_result *res,
                                 const struct ims_sip_msg *rsp)
 {
-    (void)ud;
-    (void)rsp;
+    struct ims_mo_ctx *ctx = ud;
+
+    ctx->used = false;
     if (res->status >= 200 && res->status < 300)
         LOG_DBG(IMS, "IMS SIP MESSAGE accepted (%d)", res->status);
     else
         LOG_WRN(IMS, "IMS SIP MESSAGE failed (status %d, %s)", res->status,
                 outcome_name(res->outcome));
+    ims_service_request_ended(ctx->svc, ctx->binding, res, rsp);
 }
 
 static void on_mo_sms_response(void *ud, const struct ims_sip_result *res,
@@ -229,8 +233,8 @@ static void on_mo_sms_response(void *ud, const struct ims_sip_result *res,
     uint32_t reference = ctx->reference;
     int status = res->status;
 
-    (void)rsp;
     ctx->used = false;
+    ims_service_request_ended(svc, ctx->binding, res, rsp);
     if (status >= 200 && status < 300) {
         LOG_DBG(IMS, "IMS SMS MESSAGE ref=%u accepted (%d), awaiting RP-ACK",
                 reference, status);
@@ -270,12 +274,47 @@ static int send_sms_message(struct ims_service *svc, const char *from,
     return ims_sip_engine_send(svc->engine, &req, cb, cb_data);
 }
 
+/*
+ * A context for the UE's RP-ACK / RP-ERROR MESSAGE, stamped with the
+ * binding it leaves from. When all are in use, the answer still goes, on a
+ * shared context that names no binding: its end cannot lose one.
+ */
+static struct ims_mo_ctx *rp_ctx(struct ims_service *svc)
+{
+    for (int i = 0; i < IMS_SMS_QUEUE_SIZE; i++) {
+        struct ims_mo_ctx *ctx = &svc->rp_ctx[i];
+
+        if (!ctx->used) {
+            ctx->svc = svc;
+            ctx->reference = 0;
+            ctx->binding = ims_reg_binding(&svc->reg);
+            ctx->used = true;
+            return ctx;
+        }
+    }
+    svc->rp_untracked.svc = svc;
+    svc->rp_untracked.binding = 0;
+    return &svc->rp_untracked;
+}
+
+static int send_rp_answer(struct ims_service *svc, const char *target,
+                          const uint8_t *rpdu, size_t len)
+{
+    struct ims_mo_ctx *ctx = rp_ctx(svc);
+    int rc;
+
+    rc = send_sms_message(svc, ims_reg_answer_identity(&svc->reg), target,
+                          rpdu, len, on_message_response, ctx);
+    if (rc != 0)
+        ctx->used = false;
+    return rc;
+}
+
 static void send_rp_ack(struct ims_service *svc, const char *target, uint8_t mr)
 {
     uint8_t ack[6];
     size_t len = ims_sms_build_rp_ack(mr, ack);
-    int rc = send_sms_message(svc, ims_reg_answer_identity(&svc->reg), target,
-                              ack, len, on_message_response, svc);
+    int rc = send_rp_answer(svc, target, ack, len);
 
     if (rc == 0) {
         LOG_INF(IMS, "IMS SMS RP-ACK sent (mr=%u) to %s", mr, target);
@@ -292,8 +331,7 @@ static void send_rp_error(struct ims_service *svc, const char *target, uint8_t m
 {
     uint8_t err[9];
     size_t len = ims_sms_build_rp_error(mr, cause, err);
-    int rc = send_sms_message(svc, ims_reg_answer_identity(&svc->reg), target,
-                              err, len, on_message_response, svc);
+    int rc = send_rp_answer(svc, target, err, len);
 
     if (rc == 0) {
         LOG_WRN(IMS, "IMS SMS MT refused: RP-ERROR cause %u sent (mr=%u) to %s",
@@ -449,6 +487,7 @@ static void send_mo_sms(struct ims_service *svc, const struct ims_sms_item *it)
     ctx = &svc->mo_ctx[i];
     ctx->svc = svc;
     ctx->reference = it->reference;
+    ctx->binding = ims_reg_binding(&svc->reg);
     ctx->used = true;
     rc = send_sms_message(svc, from, request_uri, rpdu, (size_t)rpdu_len,
                           on_mo_sms_response, ctx);
@@ -490,6 +529,8 @@ static void apply_pdu_state(struct ims_service *svc,
         ims_voice_pdu_down(svc);
         ims_sip_engine_cancel_all(svc->engine);
         memset(svc->mo_ctx, 0, sizeof(svc->mo_ctx));
+        memset(svc->rp_ctx, 0, sizeof(svc->rp_ctx));
+        svc->loss_pending = false;
         ims_reg_reset(&svc->reg);
         ims_sms_relay_reset(&svc->relay);
         svc->bound = *pdu;
@@ -502,6 +543,8 @@ static void apply_pdu_state(struct ims_service *svc,
     svc->bound = *pdu;
     /* Rebinding abandons outstanding transactions (see set_addresses). */
     memset(svc->mo_ctx, 0, sizeof(svc->mo_ctx));
+    memset(svc->rp_ctx, 0, sizeof(svc->rp_ctx));
+    svc->loss_pending = false;
     if (ims_sip_engine_set_addresses(svc->engine, pdu->ipv4, IMS_SIP_LOCAL_PORT,
                                      pdu->pcscf_ipv4, IMS_SIP_REMOTE_PORT) != 0) {
         LOG_ERR(IMS, "IMS SIP transport bind failed");
@@ -545,6 +588,7 @@ static void publish_registered(struct ims_service *svc)
     }
     svc->info.failures = svc->reg.failures;
     svc->info.local_send_failures = svc->local_send_failures;
+    svc->info.loss = svc->reg.loss;
     pthread_mutex_unlock(&svc->lock);
 }
 
@@ -555,6 +599,8 @@ static uint64_t sleep_budget(struct ims_service *svc, int engine_ms,
     uint64_t budget = UINT64_MAX;
     uint64_t deadline;
 
+    if (svc->loss_pending)          /* a callback of this pass recorded it */
+        return 0;
     if (engine_ms >= 0)
         budget = (uint64_t)engine_ms;
     if (ims_reg_next_deadline(&svc->reg, &deadline))
@@ -576,6 +622,73 @@ static uint64_t sleep_budget(struct ims_service *svc, int engine_ms,
     return budget;
 }
 
+static const char *loss_name(enum ims_reg_loss_reason r)
+{
+    switch (r) {
+    case IMS_REG_LOSS_NONE:        return "none";
+    case IMS_REG_LOSS_TIMEOUT:     return "timeout";
+    case IMS_REG_LOSS_TRANSPORT:   return "transport error";
+    case IMS_REG_LOSS_UNAVAILABLE: return "503";
+    case IMS_REG_LOSS_RESTORATION: return "504 restoration";
+    case IMS_REG_LOSS_REJECTED:    return "rejected";
+    }
+    return "?";
+}
+
+void ims_service_request_ended(struct ims_service *svc, uint32_t binding,
+                               const struct ims_sip_result *res,
+                               const struct ims_sip_msg *rsp)
+{
+    struct ims_req_end end;
+    struct ims_reg_loss loss;
+
+    (void)rsp;
+    /* Sent while not bound (0), or another binding's: nothing to lose. */
+    if (!svc || binding == 0 || binding != ims_reg_binding(&svc->reg))
+        return;
+    memset(&end, 0, sizeof(end));
+    end.outcome = res->outcome;
+    end.status = res->status;
+    end.invite = res->invite;
+    end.provisional = res->provisional;
+    end.sent = res->sent;
+    if (!ims_reg_loss_of_request(&end, &loss))
+        return;
+    loss.binding = binding;
+    /* The first of a cycle is the one applied: the others are the same
+     * binding's, which goes once. */
+    if (!svc->loss_pending) {
+        svc->pending_loss = loss;
+        svc->loss_pending = true;
+    }
+}
+
+/*
+ * The binding lost through a request sent from it, applied outside the
+ * PJSIP callbacks. While stopping, nothing: the registration ends anyway.
+ */
+static void apply_loss(struct ims_service *svc, bool stopping)
+{
+    bool refreshing = svc->reg.state == IMS_REG_REFRESHING;
+    struct ims_reg_loss loss = svc->pending_loss;
+
+    if (!svc->loss_pending)
+        return;
+    svc->loss_pending = false;
+    if (stopping ||
+        ims_reg_invalidate(&svc->reg, &loss, now_ms()) != IMS_REG_EV_FAILED)
+        return;
+    /* A refresh in flight belonged to the lost binding: its end must not
+     * be taken for the initial REGISTER that follows. */
+    if (refreshing)
+        ims_sip_engine_abandon(svc->engine, on_register_response);
+    LOG_INF(IMS, "IMS registration lost: %s%s on a request from the "
+            "registered contact, initial registration in %llu ms",
+            loss_name(loss.reason), loss.status ? "" : " (no response)",
+            (unsigned long long)(svc->reg.retry_at_ms > now_ms()
+                                     ? svc->reg.retry_at_ms - now_ms() : 0));
+}
+
 static void worker_cycle(struct ims_service *svc, uint64_t budget_ms,
                          bool stopping)
 {
@@ -584,6 +697,9 @@ static void worker_cycle(struct ims_service *svc, uint64_t budget_ms,
     struct ims_sms_item sms;
     bool pdu_changed, went_down, have_ip, have_sms;
 
+    /* What the engine's timers just did (a REGISTER that timed out) is
+     * published before the sleep, not at the next wake-up. */
+    publish_registered(svc);
     pthread_mutex_lock(&svc->lock);
     /* Sleep only when there is nothing to do; a stop request (seen while not
      * yet stopping) also ends the sleep. */
@@ -628,6 +744,7 @@ static void worker_cycle(struct ims_service *svc, uint64_t budget_ms,
         (void)ims_sip_engine_rx(svc->engine, ip.packet, ip.packet_len);
     }
 
+    apply_loss(svc, stopping);
     if (!stopping && ims_reg_tick(&svc->reg, now_ms()) == IMS_REG_EV_SEND)
         send_register(svc);
 

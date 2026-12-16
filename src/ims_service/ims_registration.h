@@ -54,9 +54,38 @@ struct ims_reg_identity {
     bool mmtel;              /* advertise MMTel (voice) in Contact */
 };
 
+/*
+ * Why the contact stopped being bound (TS 24.229 §5.1.2A.1.6 for the
+ * requests sent from it; the REGISTER's own failures as well). Kept in the
+ * registration for whoever picks the next P-CSCF: the reason, with the
+ * Retry-After duration when the 503 gave one.
+ */
+enum ims_reg_loss_reason {
+    IMS_REG_LOSS_NONE = 0,
+    IMS_REG_LOSS_TIMEOUT,       /* Timer F (non-INVITE) or Timer B (INVITE) */
+    IMS_REG_LOSS_TRANSPORT,     /* fatal transport error */
+    IMS_REG_LOSS_UNAVAILABLE,   /* 503 (Service Unavailable) */
+    IMS_REG_LOSS_RESTORATION,   /* 504 asking for S-CSCF restoration */
+    IMS_REG_LOSS_REJECTED,      /* REGISTER: another final failure response */
+};
+
+struct ims_reg_loss {
+    enum ims_reg_loss_reason reason;
+    int status;                 /* final response status, 0: none */
+    bool has_retry_after;
+    uint32_t retry_after_s;
+    bool on_register;           /* the REGISTER itself failed */
+    /* The binding (ims_reg_binding()) the failed request was sent from. */
+    uint32_t binding;
+};
+
 /* What the service extracts from a REGISTER response. */
 struct ims_reg_response {
     int status;                         /* 0: no final response */
+    /* How the transaction ended (status 0: timeout, transport error...). */
+    enum ims_sip_outcome outcome;
+    bool has_retry_after;               /* Retry-After (RFC 3261 §20.33) */
+    uint32_t retry_after_s;
     uint32_t expires;                   /* granted lifetime (s) */
     bool has_challenge;
     struct ims_sip_challenge challenge;
@@ -99,6 +128,12 @@ struct ims_registration {
     char pau[IMS_REG_MAX_PAU][IMS_SIP_URI_MAX];
     char public_uri[IMS_SIP_URI_MAX];
     char registered_uri[IMS_SIP_URI_MAX];  /* "<id.impu>", REGISTER From/To */
+
+    /* Counts the bindings: a new one for each initial registration (new
+     * Call-ID). Never reset, not even by ims_reg_reset(), so an outcome of
+     * a request sent from an older binding is told apart. */
+    uint32_t binding;
+    struct ims_reg_loss loss;   /* the last loss of the binding */
 };
 
 /* Storage for one built REGISTER; the request points into it. */
@@ -148,6 +183,53 @@ enum ims_reg_event ims_reg_on_response(struct ims_registration *reg,
  */
 enum ims_reg_event ims_reg_on_local_failure(struct ims_registration *reg,
                                             uint64_t now_ms);
+
+/*
+ * The binding a request is sent from, to stamp it at send time: 0 when the
+ * contact is not bound (nothing sent then can invalidate anything).
+ */
+uint32_t ims_reg_binding(const struct ims_registration *reg);
+
+/*
+ * End of a request other than REGISTER sent from the bound contact, as
+ * ims_reg_loss_of_request() reads it.
+ */
+struct ims_req_end {
+    enum ims_sip_outcome outcome;
+    int status;                 /* final response received, 0: none */
+    bool invite;
+    bool provisional;           /* a provisional response had come */
+    bool sent;                  /* a transmission left the UE */
+    bool has_retry_after;
+    uint32_t retry_after_s;
+    /* A 504 that meets every condition of the S-CSCF restoration (the
+     * P-Asserted-Identity, the Content-Type and the body). */
+    bool restoration;
+};
+
+/*
+ * Whether that end makes the contact "not bound" (TS 24.229 §5.1.2A.1.6):
+ * Timer F in "Trying" or Timer B in "Calling", a fatal transport error in
+ * those states, a 503 without Retry-After or with one above Timer F (non-
+ * INVITE) or Timer B (INVITE), a 504 asking for restoration. Fills `out`
+ * (binding excepted) and returns true then. A request that never left
+ * the UE, the UE's own end of a transaction and every other answer
+ * (4xx, 6xx...) are no loss of the binding.
+ */
+bool ims_reg_loss_of_request(const struct ims_req_end *end,
+                             struct ims_reg_loss *out);
+
+/*
+ * The contact is no longer bound: an initial registration with a new
+ * Call-ID is scheduled through the back-off, and `why` is kept
+ * (reg->loss). Returns FAILED when it did, NONE when there was nothing to
+ * invalidate: no binding, or `why` belongs to another (older) binding than
+ * the current one, which is never touched by it. Several failures of one
+ * binding therefore invalidate it once.
+ */
+enum ims_reg_event ims_reg_invalidate(struct ims_registration *reg,
+                                      const struct ims_reg_loss *why,
+                                      uint64_t now_ms);
 
 /* Timers: SEND when a refresh or a retry is due. */
 enum ims_reg_event ims_reg_tick(struct ims_registration *reg, uint64_t now_ms);

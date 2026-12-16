@@ -7,6 +7,7 @@
 
 #include "../runtime/ue_instance_config.h"
 #include "ims_call.h"
+#include "ims_registration.h"
 #include "ims_sms_tracker.h"
 
 struct ims_service;
@@ -45,6 +46,8 @@ struct ims_service_reg_info {
     /* Requests whose first transmission the IMS uplink refused: they never
      * left, no SIP transaction ran, nothing else counts them. */
     unsigned local_send_failures;
+    /* Why the binding was last lost (IMS_REG_LOSS_NONE: never). */
+    struct ims_reg_loss loss;
 };
 void ims_service_registration_info(struct ims_service *svc,
                                    struct ims_service_reg_info *out);

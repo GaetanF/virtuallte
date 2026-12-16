@@ -171,6 +171,14 @@ void ims_sip_engine_set_request_callback(struct ims_sip_engine *eng,
                                          ims_sip_engine_req_cb cb,
                                          void *user_data);
 
+/*
+ * The UE gives up its requests still running whose end would go to `cb`:
+ * their transactions end with no further transmission, and cb is never
+ * called for them.
+ */
+void ims_sip_engine_abandon(struct ims_sip_engine *eng,
+                            ims_sip_engine_resp_cb cb);
+
 /* ims_sip_engine_send(): the first transmission was refused by the tx
  * callback, the request never left the UE. */
 #define IMS_SIP_SEND_REFUSED (-2)

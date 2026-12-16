@@ -41,6 +41,10 @@ struct eng_obs {
     struct ims_sip_result res;
     uint64_t done_ms;
     int send_rc;             /* ims_sip_engine_send() */
+    /* > 0: once this many transmissions left, a 200 answers the request. */
+    unsigned answer_after;
+    bool answered;
+    char last[2048];         /* SIP text of the last transmission that left */
 };
 
 static int eng_tx(const uint8_t *packet, size_t len, void *ud)
@@ -49,8 +53,6 @@ static int eng_tx(const uint8_t *packet, size_t len, void *ud)
 
     unsigned n = o->sends + o->refused;
 
-    (void)packet;
-    (void)len;
     if (n < 32 && (o->refuse_mask & (1u << n))) {
         o->refused++;
         return -1;
@@ -58,6 +60,15 @@ static int eng_tx(const uint8_t *packet, size_t len, void *ud)
     if (o->sends < 64)
         o->at[o->sends] = test_now_ms();
     o->sends++;
+    {
+        struct ims_udp_packet udp;
+
+        if (ims_ip_parse_udp_ipv4(packet, len, &udp) == 0 &&
+            udp.payload_len < sizeof(o->last)) {
+            memcpy(o->last, udp.payload, udp.payload_len);
+            o->last[udp.payload_len] = '\0';
+        }
+    }
     return n < 32 && (o->held_mask & (1u << n)) ? 1 : 0;
 }
 
@@ -96,10 +107,12 @@ static struct tsx_values run_unanswered(struct eng_obs *o, uint64_t max_ms,
     uint64_t end;
 
     unsigned refuse = o->refuse_mask, held = o->held_mask;
+    unsigned answer_after = o->answer_after;
 
     memset(o, 0, sizeof(*o));
     o->refuse_mask = refuse;
     o->held_mask = held;
+    o->answer_after = answer_after;
     assert(ims_sip_engine_create(&eng) == 0);
     v.t1 = pjsip_cfg()->tsx.t1;
     v.t2 = pjsip_cfg()->tsx.t2;
@@ -111,6 +124,19 @@ static struct tsx_values run_unanswered(struct eng_obs *o, uint64_t max_ms,
     end = test_now_ms() + max_ms;
     while (test_now_ms() < end && !until(o)) {
         (void)ims_sip_engine_poll(eng);
+        if (o->answer_after && !o->answered && o->sends >= o->answer_after) {
+            char rsp[2048];
+            uint8_t pkt[2200];
+            size_t n = peer_build_response(o->last, 200, "OK", NULL, NULL,
+                                           NULL, 0, rsp, sizeof(rsp));
+            int plen = ims_ip_build_udp_ipv4(pkt, sizeof(pkt), pcscf, ue,
+                                             5060, 5062, (const uint8_t *)rsp,
+                                             n);
+
+            assert(plen > 0);
+            o->answered = true;
+            assert(ims_sip_engine_rx(eng, pkt, (size_t)plen) == 0);
+        }
         sleep_ms(1);
     }
     ims_sip_engine_destroy(eng);
@@ -283,6 +309,24 @@ static void test_failed_retransmission_keeps_transaction(void)
     assert(o.res.outcome == IMS_SIP_OUTCOME_TIMEOUT && o.res.status == 0);
     assert(o.res.sent);
     assert(took >= 3190 && took < 3700);
+
+    /* One retransmission refused, the next one answered: the transaction
+     * that went on with its timers ends on that answer, a success. */
+    memset(&o, 0, sizeof(o));
+    o.refuse_mask = 1u << 1;
+    o.answer_after = 2;
+    ims_sip_engine_test_set_timers(&t);
+    (void)run_unanswered(&o, 6000, finished);
+    ims_sip_engine_test_set_timers(NULL);
+    took = o.done_ms - o.at[0];
+    printf("  retransmission 1 refused, 2 answered: %u refused, %u sent, "
+           "outcome %d status %d after %llu ms\n", o.refused, o.sends,
+           (int)o.res.outcome, o.res.status, (unsigned long long)took);
+    assert(o.send_rc == 0 && o.calls == 1 && o.answered);
+    assert(o.refused == 1 && o.sends == 2);
+    assert(o.res.outcome == IMS_SIP_OUTCOME_RESPONSE && o.res.status == 200);
+    /* Sent at 0, refused at 50, sent again at 150 and answered then. */
+    assert(took >= 140 && took < 600);
     printf("test_failed_retransmission_keeps_transaction: ok\n");
 }
 
@@ -717,6 +761,19 @@ static void test_peer_silence_triggers_timer_f(void)
     sleep_ms(300);
     assert(peer_txn(&peer, "REGISTER", 0, &later) == 0);
     assert(later.sends == txn.sends && later.last_ms == txn.last_ms);
+    /* What the UE side was told: Timer F, recorded as the reason the
+     * registration was lost (no response, so no status). */
+    {
+        struct ims_service_reg_info i;
+
+        ims_service_registration_info(svc, &i);
+        printf("  UE side: registered %d, loss reason %d status %d, on the "
+               "REGISTER %d\n", (int)i.registered, (int)i.loss.reason,
+               i.loss.status, (int)i.loss.on_register);
+        assert(!i.registered && i.failures == 1);
+        assert(i.loss.reason == IMS_REG_LOSS_TIMEOUT && i.loss.status == 0 &&
+               i.loss.on_register);
+    }
     ims_service_destroy(svc);
     ims_sip_engine_test_set_timers(NULL);
     printf("test_peer_silence_triggers_timer_f: ok\n");

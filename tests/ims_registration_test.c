@@ -520,6 +520,205 @@ static void test_local_send_failure(void)
     assert(reg.state == IMS_REG_IDLE);
 }
 
+/* Registered on a fresh binding at `now`; returns its Call-ID in call_id. */
+static void registered(struct ims_registration *reg, uint64_t now,
+                       char call_id[64])
+{
+    struct ims_reg_identity id = identity();
+    struct ims_reg_request req;
+    struct ims_reg_response r = response(200, 3600);
+
+    r.n_service_routes = 1;
+    snprintf(r.service_routes[0], IMS_SIP_URI_MAX,
+             "<sip:orig@scscf.ims.test;lr>");
+    ims_reg_init(reg, &id);
+    assert(ims_reg_start(reg, IP, 5062, now) == IMS_REG_EV_SEND);
+    assert(ims_reg_build_request(reg, &req) == 0);
+    snprintf(call_id, 64, "%s", req.req.call_id);
+    assert(ims_reg_on_response(reg, &r, now) == IMS_REG_EV_REGISTERED);
+}
+
+/*
+ * TS 24.229 §5.1.2A.1.6 (24229a.txt:5953-5964): the contact is "not
+ * bound", an initial registration follows, here through the back-off and
+ * with a new Call-ID. The reason stays readable, with its Retry-After.
+ */
+static void test_invalidate(void)
+{
+    struct ims_registration reg;
+    struct ims_reg_request req;
+    struct ims_reg_loss why = { .reason = IMS_REG_LOSS_UNAVAILABLE,
+                                .status = 503, .has_retry_after = true,
+                                .retry_after_s = 40 };
+    char first[64];
+    uint32_t b;
+    uint64_t at;
+
+    registered(&reg, 1000, first);
+    b = ims_reg_binding(&reg);
+    assert(b != 0 && reg.n_service_routes == 1);
+    why.binding = b;
+    assert(ims_reg_invalidate(&reg, &why, 2000) == IMS_REG_EV_FAILED);
+    assert(!ims_reg_is_registered(&reg) && ims_reg_binding(&reg) == 0);
+    assert(reg.loss.reason == IMS_REG_LOSS_UNAVAILABLE &&
+           reg.loss.status == 503 && reg.loss.has_retry_after &&
+           reg.loss.retry_after_s == 40 && !reg.loss.on_register &&
+           reg.loss.binding == b);
+    /* Through the back-off (first failure: 5 s), routes forgotten. */
+    assert(reg.failures == 1 && reg.n_service_routes == 0);
+    assert(ims_reg_next_deadline(&reg, &at) && at == 2000 + 5000);
+
+    /* Idempotent: a second failure of the same binding changes nothing. */
+    why.reason = IMS_REG_LOSS_TIMEOUT;
+    assert(ims_reg_invalidate(&reg, &why, 2500) == IMS_REG_EV_NONE);
+    assert(reg.failures == 1 && reg.loss.reason == IMS_REG_LOSS_UNAVAILABLE);
+    assert(ims_reg_next_deadline(&reg, &at) && at == 7000);
+
+    /* The initial registration: a new Call-ID, a new binding. */
+    assert(ims_reg_tick(&reg, at) == IMS_REG_EV_SEND);
+    assert(reg.state == IMS_REG_REGISTERING);
+    assert(ims_reg_build_request(&reg, &req) == 0);
+    assert(strcmp(req.req.call_id, first) != 0);
+    assert(ims_reg_binding(&reg) == 0);          /* not bound yet */
+    /* An outcome of the old binding while the new attempt runs: nothing. */
+    assert(ims_reg_invalidate(&reg, &why, at) == IMS_REG_EV_NONE);
+    assert(reg.state == IMS_REG_REGISTERING && reg.failures == 1);
+    {
+        struct ims_reg_response ok = response(200, 3600);
+
+        assert(ims_reg_on_response(&reg, &ok, at) == IMS_REG_EV_REGISTERED);
+    }
+    assert(ims_reg_binding(&reg) != 0 && ims_reg_binding(&reg) != b);
+
+    /* Late: an outcome of the previous binding never touches this one. */
+    assert(ims_reg_invalidate(&reg, &why, at + 1) == IMS_REG_EV_NONE);
+    assert(ims_reg_is_registered(&reg) && reg.failures == 0);
+
+    /* A refresh keeps the binding; its loss is the binding's. */
+    assert(ims_reg_tick(&reg, reg.refresh_at_ms) == IMS_REG_EV_SEND);
+    why.binding = ims_reg_binding(&reg);
+    assert(why.binding != 0 && reg.state == IMS_REG_REFRESHING);
+    assert(ims_reg_invalidate(&reg, &why, at + 2) == IMS_REG_EV_FAILED);
+    assert(!ims_reg_is_registered(&reg));
+
+    /* No reason: nothing. */
+    registered(&reg, 0, first);
+    why.reason = IMS_REG_LOSS_NONE;
+    why.binding = ims_reg_binding(&reg);
+    assert(ims_reg_invalidate(&reg, &why, 1) == IMS_REG_EV_NONE);
+    assert(ims_reg_is_registered(&reg));
+
+    /* The count survives a reset (PDU gone): a binding of the old PDU is
+     * never the new one. */
+    b = ims_reg_binding(&reg);
+    ims_reg_reset(&reg);
+    assert(ims_reg_binding(&reg) == 0);
+    assert(ims_reg_start(&reg, IP, 5062, 0) == IMS_REG_EV_SEND);
+    {
+        struct ims_reg_response ok = response(200, 3600);
+
+        assert(ims_reg_on_response(&reg, &ok, 0) == IMS_REG_EV_REGISTERED);
+    }
+    assert(ims_reg_binding(&reg) > b);
+}
+
+/* The REGISTER's own failures keep their effect (registration lost, back-
+ * off) and now leave their reason. */
+static void test_register_failure_reason(void)
+{
+    struct ims_registration reg;
+    struct ims_reg_response r = response(0, 0);
+    char cid[64];
+    uint32_t b;
+
+    registered(&reg, 0, cid);
+    b = ims_reg_binding(&reg);
+    assert(ims_reg_tick(&reg, reg.refresh_at_ms) == IMS_REG_EV_SEND);
+    r.outcome = IMS_SIP_OUTCOME_TIMEOUT;
+    assert(ims_reg_on_response(&reg, &r, 0) == IMS_REG_EV_FAILED);
+    assert(!ims_reg_is_registered(&reg) && reg.failures == 1);
+    assert(reg.loss.reason == IMS_REG_LOSS_TIMEOUT && reg.loss.on_register &&
+           reg.loss.status == 0 && reg.loss.binding == b);
+
+    registered(&reg, 0, cid);
+    assert(ims_reg_tick(&reg, reg.refresh_at_ms) == IMS_REG_EV_SEND);
+    r.outcome = IMS_SIP_OUTCOME_TRANSPORT;
+    assert(ims_reg_on_response(&reg, &r, 0) == IMS_REG_EV_FAILED);
+    assert(reg.loss.reason == IMS_REG_LOSS_TRANSPORT);
+
+    registered(&reg, 0, cid);
+    assert(ims_reg_tick(&reg, reg.refresh_at_ms) == IMS_REG_EV_SEND);
+    r = response(503, 0);
+    r.has_retry_after = true;
+    r.retry_after_s = 7;
+    assert(ims_reg_on_response(&reg, &r, 0) == IMS_REG_EV_FAILED);
+    assert(reg.loss.reason == IMS_REG_LOSS_UNAVAILABLE &&
+           reg.loss.status == 503 && reg.loss.has_retry_after &&
+           reg.loss.retry_after_s == 7);
+
+    registered(&reg, 0, cid);
+    assert(ims_reg_tick(&reg, reg.refresh_at_ms) == IMS_REG_EV_SEND);
+    r = response(403, 0);
+    assert(ims_reg_on_response(&reg, &r, 0) == IMS_REG_EV_FAILED);
+    assert(reg.loss.reason == IMS_REG_LOSS_REJECTED && reg.loss.status == 403 &&
+           !reg.loss.has_retry_after);
+}
+
+static bool loss_of(enum ims_sip_outcome o, int status, bool invite,
+                    bool provisional, bool sent, struct ims_reg_loss *out)
+{
+    struct ims_req_end e = { .outcome = o, .status = status, .invite = invite,
+                             .provisional = provisional, .sent = sent };
+
+    memset(out, 0xa5, sizeof(*out));
+    return ims_reg_loss_of_request(&e, out);
+}
+
+/*
+ * Which ends of a non-REGISTER request lose the binding (24229a.txt:
+ * 5953-5998; RFC 3261 §17.1.1.2 Timer B in "Calling", §17.1.2.2 Timer F in
+ * "Trying", §17.1.4 transport errors).
+ */
+static void test_loss_of_request(void)
+{
+    struct ims_reg_loss l;
+    struct ims_req_end e;
+
+    /* Timer F in Trying, Timer B in Calling. */
+    assert(loss_of(IMS_SIP_OUTCOME_TIMEOUT, 0, false, false, true, &l));
+    assert(l.reason == IMS_REG_LOSS_TIMEOUT && l.status == 0 &&
+           !l.has_retry_after && !l.on_register);
+    assert(loss_of(IMS_SIP_OUTCOME_TIMEOUT, 0, true, false, true, &l));
+    assert(l.reason == IMS_REG_LOSS_TIMEOUT);
+    /* After a provisional response (Proceeding): not the text's case. */
+    assert(!loss_of(IMS_SIP_OUTCOME_TIMEOUT, 0, false, true, true, &l));
+    assert(!loss_of(IMS_SIP_OUTCOME_TIMEOUT, 0, true, true, true, &l));
+    /* Every transmission held by the uplink, none left: the P-CSCF never
+     * saw it, nothing says the binding is gone. */
+    assert(!loss_of(IMS_SIP_OUTCOME_TIMEOUT, 0, false, false, false, &l));
+    /* Fatal transport error in Trying / Calling. */
+    assert(loss_of(IMS_SIP_OUTCOME_TRANSPORT, 0, false, false, true, &l));
+    assert(l.reason == IMS_REG_LOSS_TRANSPORT);
+    assert(loss_of(IMS_SIP_OUTCOME_TRANSPORT, 0, true, false, true, &l));
+    assert(!loss_of(IMS_SIP_OUTCOME_TRANSPORT, 0, true, true, true, &l));
+    /* Never left, or ended by the UE itself. */
+    assert(!loss_of(IMS_SIP_OUTCOME_LOCAL, 0, false, false, false, &l));
+    assert(!loss_of(IMS_SIP_OUTCOME_ABANDONED, 0, true, false, true, &l));
+    /* Functional answers never touch the binding. */
+    static const int functional[] = { 200, 202, 400, 403, 404, 408, 480, 481,
+                                      486, 487, 488, 500, 580, 600, 603, 604,
+                                      606 };
+    for (size_t k = 0; k < sizeof(functional) / sizeof(functional[0]); k++)
+        assert(!loss_of(IMS_SIP_OUTCOME_RESPONSE, functional[k], k & 1,
+                        false, true, &l));
+    memset(&e, 0, sizeof(e));
+    e.outcome = IMS_SIP_OUTCOME_RESPONSE;
+    e.status = 404;
+    e.sent = true;
+    e.restoration = true;    /* meaningless off a 504 */
+    assert(!ims_reg_loss_of_request(&e, &l));
+}
+
 static void test_challenge_loop_and_mac(void)
 {
     struct ims_reg_identity id = identity();
@@ -879,6 +1078,9 @@ int main(void)
     test_build_and_refresh_timing();
     test_backoff();
     test_local_send_failure();
+    test_invalidate();
+    test_register_failure_reason();
+    test_loss_of_request();
     test_challenge_loop_and_mac();
     test_deregistration();
     test_sms_addressing();

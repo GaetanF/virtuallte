@@ -444,8 +444,13 @@ void ims_reg_init(struct ims_registration *reg,
 void ims_reg_reset(struct ims_registration *reg)
 {
     struct ims_reg_identity id = reg->id;
+    uint32_t binding = reg->binding;
+    struct ims_reg_loss loss = reg->loss;
 
     ims_reg_init(reg, &id);
+    /* Bindings keep counting, and the last loss stays readable. */
+    reg->binding = binding;
+    reg->loss = loss;
 }
 
 enum ims_reg_event ims_reg_start(struct ims_registration *reg,
@@ -467,6 +472,7 @@ enum ims_reg_event ims_reg_start(struct ims_registration *reg,
     }
     reg->n_service_routes = 0;
     forget_public_ids(reg);
+    reg->binding++;                     /* a new Call-ID: a new binding */
     reg->requested_expires = IMS_REG_DEFAULT_EXPIRES;
     reg->state = IMS_REG_REGISTERING;
     reg->refresh_at_ms = 0;
@@ -657,6 +663,30 @@ static enum ims_reg_event on_success(struct ims_registration *reg,
     return IMS_REG_EV_REGISTERED;
 }
 
+/* Why a REGISTER failed, kept as the binding's loss (its effect is the
+ * back-off, as before). */
+static void register_loss(struct ims_registration *reg,
+                          const struct ims_reg_response *rsp)
+{
+    struct ims_reg_loss *l = &reg->loss;
+
+    memset(l, 0, sizeof(*l));
+    l->on_register = true;
+    l->binding = reg->binding;
+    l->status = rsp->status;
+    if (rsp->status == 0)
+        l->reason = rsp->outcome == IMS_SIP_OUTCOME_TRANSPORT
+                        ? IMS_REG_LOSS_TRANSPORT : IMS_REG_LOSS_TIMEOUT;
+    else if (rsp->status == 503)
+        l->reason = IMS_REG_LOSS_UNAVAILABLE;
+    else
+        l->reason = IMS_REG_LOSS_REJECTED;
+    if (rsp->status && rsp->has_retry_after) {
+        l->has_retry_after = true;
+        l->retry_after_s = rsp->retry_after_s;
+    }
+}
+
 enum ims_reg_event ims_reg_on_response(struct ims_registration *reg,
                                        const struct ims_reg_response *rsp,
                                        uint64_t now_ms)
@@ -689,6 +719,7 @@ enum ims_reg_event ims_reg_on_response(struct ims_registration *reg,
 
     LOG_WRN(IMS, "IMS REGISTER %s (status %d), retry later",
             rsp->status ? "rejected" : "unanswered", rsp->status);
+    register_loss(reg, rsp);
     enter_backoff(reg, now_ms);
     return IMS_REG_EV_FAILED;
 }
@@ -719,6 +750,55 @@ enum ims_reg_event ims_reg_on_local_failure(struct ims_registration *reg,
     default:
         return IMS_REG_EV_NONE;
     }
+}
+
+uint32_t ims_reg_binding(const struct ims_registration *reg)
+{
+    return ims_reg_is_registered(reg) ? reg->binding : 0;
+}
+
+bool ims_reg_loss_of_request(const struct ims_req_end *end,
+                             struct ims_reg_loss *out)
+{
+    memset(out, 0, sizeof(*out));
+    switch (end->outcome) {
+    case IMS_SIP_OUTCOME_TIMEOUT:
+        /* Timer F in "Trying", Timer B in "Calling" (24229a.txt:5953,
+         * 5955): not after a provisional response. A request none of whose
+         * transmissions left the UE (all held for a connection that never
+         * came) says nothing about the P-CSCF or the binding. */
+        if (end->provisional || !end->sent)
+            return false;
+        out->reason = IMS_REG_LOSS_TIMEOUT;
+        return true;
+    case IMS_SIP_OUTCOME_TRANSPORT:
+        /* A fatal transport error in the same states (5954, 5956). */
+        if (end->provisional)
+            return false;
+        out->reason = IMS_REG_LOSS_TRANSPORT;
+        return true;
+    default:
+        /* Never left the UE, ended by the UE, or an answer about the
+         * request itself. */
+        return false;
+    }
+}
+
+enum ims_reg_event ims_reg_invalidate(struct ims_registration *reg,
+                                      const struct ims_reg_loss *why,
+                                      uint64_t now_ms)
+{
+    if (!why || why->reason == IMS_REG_LOSS_NONE)
+        return IMS_REG_EV_NONE;
+    /* Already not bound, or an outcome of an older binding. */
+    if (!ims_reg_is_registered(reg) || why->binding != reg->binding)
+        return IMS_REG_EV_NONE;
+    reg->loss = *why;
+    /* "Not bound to any public user identity" (24229a.txt:5958): the
+     * binding is gone, an initial registration (new Call-ID) follows at the
+     * back-off deadline. */
+    enter_backoff(reg, now_ms);
+    return IMS_REG_EV_FAILED;
 }
 
 enum ims_reg_event ims_reg_tick(struct ims_registration *reg, uint64_t now_ms)
