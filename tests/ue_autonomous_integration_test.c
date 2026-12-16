@@ -2896,10 +2896,12 @@ static void test_radio_loss_alone_keeps_the_ims_binding(void)
     assert(snap.ims_pdu_active && snap.ims_session_gen == before.ims_session_gen);
     assert(state_bridge_ims_registration(&gen));
     printf("  radio lost with the IMS session ACTIVE: IMS registered, "
-           "generation %u -> %u, %d REGISTER\n", (unsigned)gen0, (unsigned)gen,
-           peer_count(&peer, "REGISTER"));
+           "generation %u -> %u\n", (unsigned)gen0, (unsigned)gen);
     assert(gen == gen0);
-    assert(peer_count(&peer, "REGISTER") == regs);
+    /* What the UE sends during the loss is not observable here: the silent
+     * gNB drops every datagram before the peer, and the user plane does not
+     * carry the IMS session's uplink while the link is lost. This test does
+     * not show that no REGISTER is sent then. */
 
     lb.ims_peer = NULL;
     state_bridge_shutdown_default();
