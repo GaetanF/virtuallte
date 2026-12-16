@@ -110,6 +110,8 @@ struct ims_reg_response {
     enum ims_sip_outcome outcome;
     bool has_retry_after;               /* Retry-After (RFC 3261 §20.33) */
     uint32_t retry_after_s;
+    bool has_min_expires;               /* 423: Min-Expires (§20.23) */
+    uint32_t min_expires;
     uint32_t expires;                   /* granted lifetime (s) */
     bool has_challenge;
     struct ims_sip_challenge challenge;
@@ -134,6 +136,11 @@ struct ims_registration {
     char from_tag[32];
     uint32_t cseq;
     uint32_t requested_expires;  /* in the request currently in flight */
+    /* What every REGISTER asks for: IMS_REG_DEFAULT_EXPIRES, or a larger
+     * Min-Expires a 423 gave (later refreshes keep it). */
+    uint32_t expires_floor;
+    uint32_t last_min_expires;   /* 423 of this attempt: the value tried */
+    int n_423;                   /* 423 answered again in this attempt */
 
     bool have_challenge;
     struct ims_sip_challenge challenge;
@@ -201,6 +208,9 @@ void ims_reg_init(struct ims_registration *reg,
  * flow failed, and max-time. */
 #define IMS_REG_BACKOFF_BASE_MS     30000u
 #define IMS_REG_BACKOFF_MAX_MS    1800000u
+/* A Retry-After is honoured up to this (RFC 5626 max-time): longer, the
+ * UE would stay without IMS for as long as any P-CSCF says. */
+#define IMS_REG_RETRY_AFTER_MAX_S    1800u
 
 /* Seeds the retry delay's random draw (a process-wide source of entropy in
  * the service; any value in tests: the same seed gives the same delays). */

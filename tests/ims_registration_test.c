@@ -1674,7 +1674,10 @@ static enum ims_reg_class register_answer_class(int status, bool retry_after)
     r.has_retry_after = retry_after;
     r.retry_after_s = retry_after ? 10 : 0;
     assert(ims_reg_on_response(&reg, &r, 0) == IMS_REG_EV_FAILED);
-    assert(reg.failures == 1 && reg.loss.on_register);
+    /* With a Retry-After (not on a 503) the count is reset
+     * (24229a.txt:5135). */
+    assert(reg.failures == (retry_after && status != 503 ? 0u : 1u));
+    assert(reg.loss.on_register);
     return reg.loss.cls;
 }
 
@@ -1752,6 +1755,249 @@ static void test_disabled_ims_no_register_during_backoff(void)
     assert(reg.state == IMS_REG_IDLE);
 }
 
+
+/* ------------------------------------------------------------------------ */
+/* Retry-After and 423                                                       */
+/* ------------------------------------------------------------------------ */
+
+/* An initial attempt at `now` answered `status` with Retry-After `ra_s`;
+ * returns the delay to the next attempt. */
+static uint64_t fail_with_retry_after(struct ims_registration *reg,
+                                      uint64_t now, int status, uint32_t ra_s)
+{
+    struct ims_reg_response r = response(status, 0);
+    uint64_t at;
+
+    if (reg->state == IMS_REG_BACKOFF)
+        assert(ims_reg_tick(reg, now) == IMS_REG_EV_SEND);
+    else if (reg->state == IMS_REG_IDLE)
+        assert(ims_reg_start(reg, IP, 5062, now) == IMS_REG_EV_SEND);
+    r.has_retry_after = true;
+    r.retry_after_s = ra_s;
+    assert(ims_reg_on_response(reg, &r, now) == IMS_REG_EV_FAILED);
+    assert(ims_reg_next_deadline(reg, &at) && at >= now);
+    /* Never before it: nothing at the instant before. */
+    assert(ims_reg_tick(reg, at - 1) == IMS_REG_EV_NONE);
+    return at - now;
+}
+
+/*
+ * 24229a.txt:5134 (4xx, 5xx except 503, 6xx) and 5136-5146 (503 above
+ * Timer F, the P-CSCF "unavailable for the time indicated by the
+ * Retry-After header field"): no new attempt before the Retry-After
+ * (RFC 3261 §20.33). Above it by at most 10 %, never below; a longer retry
+ * delay wins. Shown with 503 and 500, and with the draw at both ends.
+ * 24229a.txt:5135: "If no initial registration occurs within the time
+ * period indicated by the Retry-After header field, the counter of
+ * unsuccessful initial registration attempts is reset": none can occur
+ * within it here, so after a 4xx, 5xx (not 503) or 6xx with Retry-After
+ * the count is back to 0; after a 503 it goes on. A Retry-After above
+ * 1800 s is bounded to 1800 s (RFC 5626's max-time).
+ */
+static void test_retry_after_honoured(void)
+{
+    static const int statuses[] = { 503, 500 };
+    struct ims_reg_identity id = identity();
+    struct ims_registration reg;
+    uint64_t d;
+
+    for (size_t k = 0; k < 2; k++) {
+        int st = statuses[k];
+
+        ims_reg_init(&reg, &id);
+        ims_reg_seed(&reg, 7 + k);
+        for (int i = 0; i < 20; i++) {
+            d = fail_with_retry_after(&reg, 1000, st, 100);
+            assert(d >= 100000 && d <= 110000);
+            assert(reg.loss.has_retry_after && reg.loss.retry_after_s == 100);
+            assert(reg.loss.cls == IMS_REG_CLASS_TEMPORARY);
+            assert(reg.failures == (st == 503 ? 1u : 0u));
+            ims_reg_reset(&reg);
+        }
+        /* The count after a 500 with Retry-After: back to 0, so the next
+         * failure is a first one again; after a 503 it goes on. */
+        ims_reg_init(&reg, &id);
+        ims_reg_set_random(&reg, draw_max, NULL);
+        d = fail_with_retry_after(&reg, 0, st, 100);
+        d = fail_attempt(&reg, d, 0);
+        assert(d == upper_wait(st == 503 ? 2 : 1));
+        ims_reg_init(&reg, &id);
+        ims_reg_set_random(&reg, draw_min, NULL);
+        assert(fail_with_retry_after(&reg, 1000, st, 100) == 100000);
+        ims_reg_init(&reg, &id);
+        ims_reg_set_random(&reg, draw_max, NULL);
+        assert(fail_with_retry_after(&reg, 1000, st, 100) == 110000);
+        printf("  %d Retry-After 100 s: next attempt 100..110 s later\n", st);
+    }
+    /* Other 4xx and 6xx carrying one: the same. */
+    ims_reg_init(&reg, &id);
+    ims_reg_set_random(&reg, draw_min, NULL);
+    assert(fail_with_retry_after(&reg, 0, 404, 90) == 90000);
+    ims_reg_init(&reg, &id);
+    ims_reg_set_random(&reg, draw_max, NULL);
+    assert(fail_with_retry_after(&reg, 0, 603, 90) == 99000);
+    assert(reg.failures == 0);
+
+    /* Bounded: 1800 s, then up to 10 % above. */
+    ims_reg_init(&reg, &id);
+    ims_reg_set_random(&reg, draw_min, NULL);
+    assert(fail_with_retry_after(&reg, 0, 503, 4000000000u) == 1800000);
+    ims_reg_init(&reg, &id);
+    ims_reg_set_random(&reg, draw_max, NULL);
+    assert(fail_with_retry_after(&reg, 0, 500, 86400) == 1980000);
+}
+
+/*
+ * A Retry-After shorter than the retry delay: the retry delay wins (the UE
+ * "MUST wait for at least the value of the retry delay time",
+ * rfc5626.txt:1208-1209, and a Retry-After "may cause the UA to wait
+ * longer", 1210-1211, never shorter).
+ */
+static void test_retry_after_shorter_than_backoff(void)
+{
+    struct ims_reg_identity id = identity();
+    struct ims_registration reg;
+    uint64_t now = 0, d;
+
+    ims_reg_init(&reg, &id);
+    ims_reg_set_random(&reg, draw_min, NULL);
+    now += fail_attempt(&reg, now, 0);
+    now += fail_attempt(&reg, now, 500);
+    /* The third failure in a row: W 480 s, the shortest draw 240 s. */
+    d = fail_with_retry_after(&reg, now, 503, 10);
+    assert(reg.failures == 3 && d == upper_wait(3) / 2);
+    ims_reg_init(&reg, &id);
+    ims_reg_seed(&reg, 99);
+    now = 0;
+    now += fail_attempt(&reg, now, 0);
+    now += fail_attempt(&reg, now, 0);
+    d = fail_with_retry_after(&reg, now, 503, 10);
+    assert(d >= upper_wait(3) / 2 && d <= upper_wait(3));
+    /* The first failure, a Retry-After of 1 s: the retry delay too. */
+    ims_reg_init(&reg, &id);
+    ims_reg_seed(&reg, 100);
+    d = fail_with_retry_after(&reg, 0, 503, 1);
+    assert(d >= upper_wait(1) / 2 && d <= upper_wait(1));
+}
+
+static struct ims_reg_response interval_too_brief(bool has_min, uint32_t min)
+{
+    struct ims_reg_response r = response(423, 0);
+
+    r.has_min_expires = has_min;
+    r.min_expires = min;
+    return r;
+}
+
+/*
+ * 24229a.txt:5123-5124 (and 5348-5349 for a reregistration): on a 423 the
+ * UE "shall send another REGISTER request populating the registration
+ * expiration interval value with an expiration timer of at least the value
+ * received in the Min-Expires header field"; RFC 3261 §10.2.8 (rfc3261.txt:
+ * 3490-3494). The same Call-ID and the next CSeq (one registration, §10.2.4),
+ * at once, no failure counted. Later refreshes keep the larger Expires.
+ */
+static void test_423_uses_min_expires(void)
+{
+    struct ims_reg_identity id = identity();
+    struct ims_registration reg;
+    struct ims_reg_request req;
+    struct ims_reg_response r = interval_too_brief(true, 700000);
+    char cid[64];
+
+    ims_reg_init(&reg, &id);
+    assert(ims_reg_start(&reg, IP, 5062, 0) == IMS_REG_EV_SEND);
+    assert(ims_reg_build_request(&reg, &req) == 0);
+    snprintf(cid, sizeof(cid), "%s", req.req.call_id);
+    assert(req.req.cseq == 1 && !strcmp(req.expires, "600000"));
+    assert(ims_reg_on_response(&reg, &r, 0) == IMS_REG_EV_SEND);
+    assert(reg.failures == 0 && reg.state == IMS_REG_REGISTERING);
+    assert(ims_reg_build_request(&reg, &req) == 0);
+    assert(!strcmp(req.req.call_id, cid) && req.req.cseq == 2);
+    assert(!strcmp(req.expires, "700000"));
+    r = response(200, 700000);
+    assert(ims_reg_on_response(&reg, &r, 0) == IMS_REG_EV_REGISTERED);
+    /* The refresh asks for it again. */
+    assert(ims_reg_tick(&reg, reg.refresh_at_ms) == IMS_REG_EV_SEND);
+    assert(ims_reg_build_request(&reg, &req) == 0);
+    assert(!strcmp(req.req.call_id, cid) && !strcmp(req.expires, "700000"));
+    /* A refresh answered 423 with a larger value: that one, on the refresh. */
+    r = interval_too_brief(true, 800000);
+    assert(ims_reg_on_response(&reg, &r, 0) == IMS_REG_EV_SEND);
+    assert(ims_reg_is_registered(&reg) && reg.state == IMS_REG_REFRESHING);
+    assert(ims_reg_build_request(&reg, &req) == 0);
+    assert(!strcmp(req.req.call_id, cid) && !strcmp(req.expires, "800000"));
+    /* A de-REGISTER keeps Expires 0. */
+    r = response(200, 800000);
+    assert(ims_reg_on_response(&reg, &r, 0) == IMS_REG_EV_REGISTERED);
+    assert(ims_reg_stop(&reg, 0) == IMS_REG_EV_SEND);
+    assert(ims_reg_build_request(&reg, &req) == 0 && !strcmp(req.expires, "0"));
+    r = interval_too_brief(true, 900000);
+    assert(ims_reg_on_response(&reg, &r, 0) == IMS_REG_EV_DEREGISTERED);
+}
+
+/* A 423 without Min-Expires gives nothing to send: a permanent failure. */
+static void test_423_without_min_expires_is_permanent(void)
+{
+    struct ims_reg_identity id = identity();
+    struct ims_registration reg;
+    struct ims_reg_response r = interval_too_brief(false, 0);
+
+    ims_reg_init(&reg, &id);
+    assert(ims_reg_start(&reg, IP, 5062, 0) == IMS_REG_EV_SEND);
+    assert(ims_reg_on_response(&reg, &r, 0) == IMS_REG_EV_FAILED);
+    assert(reg.failures == 1 && reg.loss.status == 423 &&
+           reg.loss.cls == IMS_REG_CLASS_PERMANENT);
+}
+
+/*
+ * Each Min-Expires value is tried once: a second 423 with the same or a
+ * lower one is a permanent failure (sending again cannot help). A 423
+ * whose Min-Expires is not above what was asked is answered once with the
+ * same value ("at least" it), the next is permanent too. At most two in an
+ * attempt, so a registrar raising it forever cannot hold the UE.
+ */
+static void test_423_twice_is_permanent(void)
+{
+    struct ims_reg_identity id = identity();
+    struct ims_registration reg;
+    struct ims_reg_request req;
+    struct ims_reg_response r = interval_too_brief(true, 700000);
+
+    ims_reg_init(&reg, &id);
+    assert(ims_reg_start(&reg, IP, 5062, 0) == IMS_REG_EV_SEND);
+    assert(ims_reg_on_response(&reg, &r, 0) == IMS_REG_EV_SEND);
+    assert(ims_reg_on_response(&reg, &r, 0) == IMS_REG_EV_FAILED);
+    assert(reg.failures == 1 && reg.loss.cls == IMS_REG_CLASS_PERMANENT);
+
+    ims_reg_init(&reg, &id);
+    assert(ims_reg_start(&reg, IP, 5062, 0) == IMS_REG_EV_SEND);
+    assert(ims_reg_on_response(&reg, &r, 0) == IMS_REG_EV_SEND);
+    r = interval_too_brief(true, 650000);
+    assert(ims_reg_on_response(&reg, &r, 0) == IMS_REG_EV_FAILED);
+    assert(reg.loss.cls == IMS_REG_CLASS_PERMANENT);
+
+    /* Not above what was asked: once with the same Expires, then lost. */
+    ims_reg_init(&reg, &id);
+    assert(ims_reg_start(&reg, IP, 5062, 0) == IMS_REG_EV_SEND);
+    r = interval_too_brief(true, 3600);
+    assert(ims_reg_on_response(&reg, &r, 0) == IMS_REG_EV_SEND);
+    assert(ims_reg_build_request(&reg, &req) == 0 &&
+           !strcmp(req.expires, "600000"));
+    assert(ims_reg_on_response(&reg, &r, 0) == IMS_REG_EV_FAILED);
+
+    /* Raised every time: two re-sends at most. */
+    ims_reg_init(&reg, &id);
+    assert(ims_reg_start(&reg, IP, 5062, 0) == IMS_REG_EV_SEND);
+    r = interval_too_brief(true, 700000);
+    assert(ims_reg_on_response(&reg, &r, 0) == IMS_REG_EV_SEND);
+    r = interval_too_brief(true, 800000);
+    assert(ims_reg_on_response(&reg, &r, 0) == IMS_REG_EV_SEND);
+    r = interval_too_brief(true, 900000);
+    assert(ims_reg_on_response(&reg, &r, 0) == IMS_REG_EV_FAILED);
+    assert(reg.loss.cls == IMS_REG_CLASS_PERMANENT && reg.failures == 1);
+}
+
 int main(void)
 {
     test_home_domain();
@@ -1775,6 +2021,11 @@ int main(void)
     test_functional_error_no_backoff();
     test_initial_register_403_is_authentication_class();
     test_disabled_ims_no_register_during_backoff();
+    test_retry_after_honoured();
+    test_retry_after_shorter_than_backoff();
+    test_423_uses_min_expires();
+    test_423_without_min_expires_is_permanent();
+    test_423_twice_is_permanent();
     if (probe_entropy_seam()) {
         test_no_entropy_fails_explicitly();
         test_no_entropy_no_half_binding();

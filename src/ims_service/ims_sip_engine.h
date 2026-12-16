@@ -252,6 +252,13 @@ uint32_t ims_sip_msg_expires(const struct ims_sip_msg *m, uint32_t fallback);
 bool ims_sip_msg_retry_after(const struct ims_sip_msg *m, uint32_t *secs);
 
 /*
+ * The Min-Expires of a 423 (RFC 3261 §20.23: delta-seconds), read from the
+ * header's value: digits only, a value above 2^32-1 read as 2^32-1. False
+ * without one, or when it is not a number.
+ */
+bool ims_sip_msg_min_expires(const struct ims_sip_msg *m, uint32_t *secs);
+
+/*
  * Whether one P-Asserted-Identity of the message is equal, as a URI (RFC
  * 3261 §19.1.4), to one of `uris` (name-addr or addr-spec values, such as
  * the Service-Route and Path received at registration).

@@ -961,6 +961,85 @@ static void test_disabled_ims_no_register_during_backoff(void)
     printf("test_disabled_ims_no_register_during_backoff: ok\n");
 }
 
+
+/*
+ * On the wire: a 503 with Retry-After 2 to the initial REGISTER, then a
+ * 500 with Retry-After 5: the next REGISTER never before the Retry-After,
+ * at most 10 % after it (the scaled retry delay, 1..2 s then 2..4 s, is
+ * shorter here). 24229a.txt:5134, 5136-5146; RFC 3261 §20.33.
+ */
+static void test_retry_after_honoured(void)
+{
+    static struct sip_peer peer;
+    const struct peer_rule rules[] = {
+        { .method = "REGISTER", .count = 1, .act = PEER_ACT_RESPOND,
+          .code = 503, .has_retry_after = true, .retry_after_s = 2 },
+        { .method = "REGISTER", .count = 1, .act = PEER_ACT_RESPOND,
+          .code = 500, .has_retry_after = true, .retry_after_s = 5 },
+        { .method = "REGISTER", .act = PEER_ACT_ACCEPT },
+    };
+    struct ims_service *svc = start_scripted(&peer, false, rules, 3);
+    struct peer_txn t0, t1, t2;
+    long long d1, d2;
+
+    peer_activate(&peer);
+    assert(wait_until(is_registered, svc, 10000) == 0);
+    assert(peer_txn(&peer, "REGISTER", 0, &t0) == 0 && t0.answer == 503);
+    assert(peer_txn(&peer, "REGISTER", 1, &t1) == 0 && t1.answer == 500);
+    assert(peer_txn(&peer, "REGISTER", 2, &t2) == 0 && t2.answer == 200);
+    d1 = (long long)t1.first_ms - (long long)t0.last_ms;
+    d2 = (long long)t2.first_ms - (long long)t1.last_ms;
+    printf("  503 Retry-After 2: next REGISTER %lld ms later; 500 "
+           "Retry-After 5: %lld ms later\n", d1, d2);
+    assert(d1 >= 2000 && d1 <= 2200 + 300);
+    assert(d2 >= 5000 && d2 <= 5500 + 300);
+    assert(strcmp(t0.call_id, t1.call_id) && strcmp(t1.call_id, t2.call_id));
+    assert(info(svc).failures == 0);
+    finish(svc);
+    printf("test_retry_after_honoured: ok\n");
+}
+
+/*
+ * On the wire: a 423 with Min-Expires to the initial REGISTER is answered
+ * at once by the same registration (Call-ID, next CSeq) asking for the
+ * Min-Expires (24229a.txt:5123-5124); no failure is counted; the refresh
+ * asks for it again.
+ */
+static void test_423_uses_min_expires(void)
+{
+    static struct sip_peer peer;
+    const struct peer_rule rules[] = {
+        { .method = "REGISTER", .count = 1, .act = PEER_ACT_RESPOND,
+          .code = 423, .min_expires_s = 700000 },
+        { .method = "REGISTER", .act = PEER_ACT_ACCEPT, .expires_s = 4 },
+    };
+    struct ims_service *svc = start_scripted(&peer, false, rules, 2);
+    struct peer_msg m[3];
+    char v[3][64], cid[3][128], cseq[3][64];
+    struct peer_txn t0, t1;
+
+    peer_activate(&peer);
+    assert(wait_until(is_registered, svc, 3000) == 0);
+    assert(register_count_at_least(&peer, 3, 4000) == 0);  /* refresh at 2 s */
+    for (int k = 0; k < 3; k++) {
+        assert(peer_wait(&peer, "REGISTER ", 100, &m[k]) == 0);
+        assert(sip_hdr(m[k].text, "Expires", v[k], sizeof(v[k])) == 0);
+        sip_hdr(m[k].text, "Call-ID", cid[k], sizeof(cid[k]));
+        sip_hdr(m[k].text, "CSeq", cseq[k], sizeof(cseq[k]));
+        printf("  REGISTER %d: CSeq %s, Expires %s\n", k, cseq[k], v[k]);
+    }
+    assert(peer_txn(&peer, "REGISTER", 0, &t0) == 0 && t0.answer == 423);
+    assert(peer_txn(&peer, "REGISTER", 1, &t1) == 0 && t1.answer == 200);
+    assert(t1.first_ms - t0.last_ms < 300);              /* at once */
+    assert(!strcmp(v[0], "600000") && !strcmp(v[1], "700000") &&
+           !strcmp(v[2], "700000"));
+    assert(!strcmp(cid[0], cid[1]) && !strcmp(cid[1], cid[2]));
+    assert(t1.cseq == t0.cseq + 1);
+    assert(ims_service_registered(svc) && info(svc).failures == 0);
+    finish(svc);
+    printf("test_423_uses_min_expires: ok\n");
+}
+
 /* RECOVERY_TESTS="name,name": only those (a reproduction, one at a time). */
 static bool selected(const char *name)
 {
@@ -1000,6 +1079,8 @@ int main(void)
     RUN(test_timer_b_invalidates);
     RUN(test_late_outcome_does_not_invalidate_new_binding);
     RUN(test_disabled_ims_no_register_during_backoff);
+    RUN(test_retry_after_honoured);
+    RUN(test_423_uses_min_expires);
     printf("ims_sip_recovery_test: OK\n");
     return 0;
 }

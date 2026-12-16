@@ -1148,6 +1148,30 @@ bool ims_sip_msg_retry_after(const struct ims_sip_msg *m, uint32_t *secs)
     return true;
 }
 
+bool ims_sip_msg_min_expires(const struct ims_sip_msg *m, uint32_t *secs)
+{
+    char v[32];
+    uint64_t n = 0;
+    const char *p;
+    int len;
+
+    if (!secs)
+        return false;
+    len = ims_sip_msg_header(m, "Min-Expires", 0, v, sizeof(v));
+    if (len <= 0 || (size_t)len >= sizeof(v) - 1)
+        return false;
+    while (len > 0 && (v[len - 1] == ' ' || v[len - 1] == '\t'))
+        v[--len] = '\0';
+    for (p = v; *p; p++) {
+        if (*p < '0' || *p > '9')
+            return false;
+        if (n <= UINT32_MAX)
+            n = n * 10 + (uint64_t)(*p - '0');
+    }
+    *secs = n > UINT32_MAX ? UINT32_MAX : (uint32_t)n;
+    return true;
+}
+
 /* A URI of a name-addr or addr-spec value (header parameters after an
  * addr-spec, as in From). NULL when it does not parse. */
 static pjsip_uri *parse_identity(pj_pool_t *pool, const char *v, size_t n)

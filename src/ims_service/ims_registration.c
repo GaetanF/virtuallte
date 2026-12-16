@@ -13,6 +13,8 @@
 #include "ims_digest.h"
 
 #define IMS_REG_MAX_AUTH_ROUNDS     2
+/* 423s answered again in one attempt, each with a larger Min-Expires. */
+#define IMS_REG_MAX_423             2
 
 static void forget_public_ids(struct ims_registration *reg);
 
@@ -234,6 +236,30 @@ static void enter_backoff(struct ims_registration *reg, uint64_t now_ms)
     forget_binding(reg);
 }
 
+/*
+ * A Retry-After to the REGISTER (24229a.txt:5134 for a 4xx, 5xx except 503
+ * or 6xx, 5136-5146 for a 503 above Timer F; 5147 keeps the P-CSCF for one
+ * below): no new attempt before it. The wait is drawn in [Retry-After,
+ * Retry-After + 10 %], never below; the retry delay wins when longer
+ * (rfc5626.txt:1208-1211). A Retry-After above IMS_REG_RETRY_AFTER_MAX_S is
+ * read as that. After a 4xx, 5xx (not 503) or 6xx, no initial registration
+ * can occur within the Retry-After, so "the counter of unsuccessful initial
+ * registration attempts is reset" (24229a.txt:5135).
+ */
+static void apply_retry_after(struct ims_registration *reg, int status,
+                              uint32_t retry_after_s, uint64_t now_ms)
+{
+    uint64_t ra = (uint64_t)(retry_after_s < IMS_REG_RETRY_AFTER_MAX_S
+                                 ? retry_after_s : IMS_REG_RETRY_AFTER_MAX_S) *
+                  1000u;
+    uint64_t at = now_ms + uniform(reg, ra, ra + ra / 10);
+
+    if (at > reg->retry_at_ms)
+        reg->retry_at_ms = at;
+    if (status != 503)
+        reg->failures = 0;
+}
+
 /* Nothing left the UE: no failure counted, a short delay of its own. */
 static uint64_t local_delay_ms(struct ims_registration *reg)
 {
@@ -262,6 +288,8 @@ static int new_binding(struct ims_registration *reg)
     reg->have_challenge = false;
     reg->nc = 0;
     reg->auth_rounds = 0;
+    reg->last_min_expires = 0;
+    reg->n_423 = 0;
     return 0;
 }
 
@@ -498,6 +526,7 @@ void ims_reg_init(struct ims_registration *reg,
     reg->id = *id;
     reg->backoff_base_ms = IMS_REG_BACKOFF_BASE_MS;
     reg->backoff_max_ms = IMS_REG_BACKOFF_MAX_MS;
+    reg->expires_floor = IMS_REG_DEFAULT_EXPIRES;
 #ifdef VLTE_TEST_HOOKS
     if (g_test_backoff_base_ms)
         reg->backoff_base_ms = g_test_backoff_base_ms;
@@ -562,7 +591,7 @@ enum ims_reg_event ims_reg_start(struct ims_registration *reg,
     reg->n_paths = 0;
     forget_public_ids(reg);
     reg->binding++;                     /* a new Call-ID: a new binding */
-    reg->requested_expires = IMS_REG_DEFAULT_EXPIRES;
+    reg->requested_expires = reg->expires_floor;
     reg->state = IMS_REG_REGISTERING;
     reg->refresh_at_ms = 0;
     reg->retry_at_ms = 0;
@@ -743,6 +772,8 @@ static enum ims_reg_event on_success(struct ims_registration *reg,
     reg->failures = 0;
     reg->local_failures = 0;
     reg->auth_rounds = 0;
+    reg->n_423 = 0;
+    reg->last_min_expires = 0;
     reg->retry_at_ms = 0;
 
     /* Service-Route replaces the stored route set on every 2xx (§5.1.1.2.1). */
@@ -782,6 +813,10 @@ static enum ims_reg_class register_class(const struct ims_registration *reg,
         return IMS_REG_CLASS_TRANSPORT;
     if (st == 401 || (st == 403 && reg->have_challenge))
         return IMS_REG_CLASS_AUTHENTICATION;
+    /* A 423 that cannot be answered (no Min-Expires, the same one again):
+     * asking again cannot help. */
+    if (st == 423)
+        return IMS_REG_CLASS_PERMANENT;
     /* 408, 480 and every 5xx say the server, not the request, failed; 600
      * is one of the answers after which an initial registration may be
      * tried again (24229a.txt:5125); a Retry-After says when to come back
@@ -881,8 +916,26 @@ enum ims_reg_event ims_reg_on_response(struct ims_registration *reg,
     if (!register_left(rsp))
         return register_not_sent(reg, rsp, now_ms);
     reg->local_failures = 0;
+
+    /* 423 Interval Too Brief (24229a.txt:5123-5124, 5348-5349; RFC 3261
+     * §10.2.8): again at once, the same registration, asking for at least
+     * the Min-Expires. Each value once, two at most in an attempt. */
+    if (rsp->status == 423 && rsp->has_min_expires &&
+        rsp->min_expires > reg->last_min_expires &&
+        reg->n_423 < IMS_REG_MAX_423) {
+        reg->n_423++;
+        reg->last_min_expires = rsp->min_expires;
+        if (rsp->min_expires > reg->requested_expires)
+            reg->requested_expires = rsp->min_expires;
+        if (reg->requested_expires > reg->expires_floor)
+            reg->expires_floor = reg->requested_expires;
+        return IMS_REG_EV_SEND;
+    }
+
     register_loss(reg, rsp);
     enter_backoff(reg, now_ms);
+    if (rsp->status && rsp->has_retry_after)
+        apply_retry_after(reg, rsp->status, rsp->retry_after_s, now_ms);
     LOG_WRN(IMS, "IMS REGISTER %s (status %d, %s), initial registration in "
             "%llu ms", rsp->status ? "rejected" : "unanswered", rsp->status,
             ims_reg_class_name(reg->loss.cls),
@@ -1040,8 +1093,10 @@ enum ims_reg_event ims_reg_tick(struct ims_registration *reg, uint64_t now_ms)
         now_ms >= reg->refresh_at_ms) {
         reg->state = IMS_REG_REFRESHING;
         reg->refresh_at_ms = 0;
-        reg->requested_expires = IMS_REG_DEFAULT_EXPIRES;
+        reg->requested_expires = reg->expires_floor;
         reg->auth_rounds = 0;
+        reg->last_min_expires = 0;
+        reg->n_423 = 0;
         return IMS_REG_EV_SEND;
     }
     /* The failure count goes on across the new attempt (ims_reg_start

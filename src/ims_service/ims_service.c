@@ -144,6 +144,8 @@ static void on_register_response(void *ud, const struct ims_sip_result *res,
         r.n_paths = ims_sip_msg_name_addrs(rsp, "Path", r.paths,
                                            IMS_REG_MAX_ROUTES);
         r.has_retry_after = ims_sip_msg_retry_after(rsp, &r.retry_after_s);
+        if (status == 423)
+            r.has_min_expires = ims_sip_msg_min_expires(rsp, &r.min_expires);
         char pau[IMS_SIP_HDR_MAX];
         int rc;
 
@@ -165,7 +167,12 @@ static void on_register_response(void *ud, const struct ims_sip_result *res,
     ev = ims_reg_on_response(&svc->reg, &r, now_ms());
     switch (ev) {
     case IMS_REG_EV_SEND:
-        LOG_INF(IMS, "IMS SIP REGISTER challenged (%s)", r.challenge.algorithm);
+        if (status == 423)
+            LOG_INF(IMS, "IMS SIP REGISTER interval too brief: again with "
+                    "Expires %u", svc->reg.requested_expires);
+        else
+            LOG_INF(IMS, "IMS SIP REGISTER challenged (%s)",
+                    r.challenge.algorithm);
         send_register(svc);
         break;
     case IMS_REG_EV_REGISTERED:
