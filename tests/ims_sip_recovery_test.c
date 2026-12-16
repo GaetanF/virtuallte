@@ -1040,6 +1040,142 @@ static void test_423_uses_min_expires(void)
     printf("test_423_uses_min_expires: ok\n");
 }
 
+
+/* Whether call `id` is still up (listed, not released). */
+static bool call_live(struct ims_service *svc, uint32_t id)
+{
+    struct ims_call_info list[4];
+    size_t n = ims_service_call_list(svc, list, 4, NULL);
+
+    for (size_t k = 0; k < n; k++)
+        if (list[k].id == id)
+            return list[k].state != IMS_CALL_RELEASED;
+    return false;
+}
+
+/*
+ * On the wire (24229a.txt:5350): a re-REGISTER answered `status` is
+ * followed at once by an initial REGISTER on a new Call-ID. Registered
+ * throughout that first attempt (no change seen by the frontends, the
+ * generation unchanged), a ringing call kept; the attempt unanswered
+ * (Timer F), the registration goes, the call still kept, and the next
+ * initial REGISTER comes after the retry delay.
+ */
+static void reregister_on_the_wire(int status)
+{
+    static struct sip_peer peer;
+    const struct peer_rule rules[] = {
+        { .method = "REGISTER", .count = 1, .act = PEER_ACT_ACCEPT,
+          .expires_s = 4 },                         /* refresh at 2 s */
+        { .method = "REGISTER", .count = 1, .act = PEER_ACT_RESPOND,
+          .code = status },                         /* the refresh */
+        { .method = "REGISTER", .count = 1, .act = PEER_ACT_SILENT },
+        { .method = "REGISTER", .act = PEER_ACT_ACCEPT },
+    };
+    struct ims_service *svc = start_scripted(&peer, true, rules, 4);
+    struct peer_txn t0, t1, t2;
+    struct peer_msg invite;
+    uint32_t id, gen0, gen;
+    int samples = 0;
+
+    peer_activate(&peer);
+    assert(wait_until(is_registered, svc, 3000) == 0);
+    id = dial(svc);
+    assert(peer_wait(&peer, "INVITE ", 2000, &invite) == 0);
+    peer_respond(&peer, &invite, 180, "Ringing", NULL, NULL, NULL, 0);
+    assert(ims_service_registration(svc, &gen0));
+    assert(register_count_at_least(&peer, 3, 4000) == 0);
+    assert(peer_txn(&peer, "REGISTER", 0, &t0) == 0);
+    assert(peer_txn(&peer, "REGISTER", 1, &t1) == 0 && t1.answer == status);
+    assert(peer_txn(&peer, "REGISTER", 2, &t2) == 0);
+    assert(!strcmp(t0.call_id, t1.call_id));
+    assert(strcmp(t2.call_id, t1.call_id) != 0 && t2.cseq == 1);
+    assert(t2.first_ms - t1.last_ms < 300);                 /* at once */
+    while (test_now_ms() < t2.first_ms + 2800) {
+        assert(ims_service_registration(svc, &gen) && gen == gen0);
+        samples++;
+        ms_sleep(20);
+    }
+    assert(call_live(svc, id));
+    (void)wait_lost(svc, t2.first_ms, 3200 + 1500 - 2800);
+    printf("  re-REGISTER %d: initial REGISTER %lld ms later on a new "
+           "Call-ID, registered in %d samples over its first 2.8 s, lost "
+           "%lld ms after it (Timer F)\n", status,
+           (long long)t2.first_ms - (long long)t1.last_ms, samples,
+           (long long)g_lost_at - (long long)t2.first_ms);
+    assert(g_lost_at >= t2.first_ms + 3150);
+    assert(call_live(svc, id));
+    expect_one_initial_register(&peer, svc, 3, t2.call_id);
+    assert(call_live(svc, id));
+    assert(peer_count(&peer, "INVITE") == 1);
+    finish(svc);
+}
+
+static void test_reregister_403_initial_registration(void)
+{
+    reregister_on_the_wire(403);
+    printf("test_reregister_403_initial_registration: ok\n");
+}
+
+static void test_reregister_408_initial_registration(void)
+{
+    reregister_on_the_wire(408);
+    printf("test_reregister_408_initial_registration: ok\n");
+}
+
+static void test_reregister_500_initial_registration(void)
+{
+    reregister_on_the_wire(500);
+    printf("test_reregister_500_initial_registration: ok\n");
+}
+
+static void test_reregister_504_initial_registration(void)
+{
+    reregister_on_the_wire(504);
+    printf("test_reregister_504_initial_registration: ok\n");
+}
+
+/*
+ * On the wire (24229a.txt:5351-5357): a 305 to the re-REGISTER, its
+ * Contact naming another proxy. The registration is left at once; the
+ * next initial REGISTER, on a new Call-ID, goes to the P-CSCF the service
+ * knows, never to the Contact, after the retry delay.
+ */
+static void test_305_leaves_the_pcscf_ignoring_the_contact(void)
+{
+    static struct sip_peer peer;
+    const struct peer_rule rules[] = {
+        { .method = "REGISTER", .count = 1, .act = PEER_ACT_ACCEPT,
+          .expires_s = 4 },
+        { .method = "REGISTER", .count = 1, .act = PEER_ACT_RESPOND,
+          .code = 305, .contact = "<sip:10.99.0.9:5060;lr>" },
+        { .method = "REGISTER", .act = PEER_ACT_ACCEPT },
+    };
+    struct ims_service *svc = start_scripted(&peer, false, rules, 3);
+    struct peer_txn t1;
+    struct peer_msg m;
+    struct ims_service_reg_info i;
+    int n = 0;
+
+    peer_activate(&peer);
+    assert(wait_until(is_registered, svc, 3000) == 0);
+    assert(register_count_at_least(&peer, 2, 4000) == 0);
+    (void)wait_lost(svc, test_now_ms(), 500);
+    assert(peer_txn(&peer, "REGISTER", 1, &t1) == 0 && t1.answer == 305);
+    i = info(svc);
+    assert(i.loss.reason == IMS_REG_LOSS_USE_PROXY &&
+           i.loss.cls == IMS_REG_CLASS_TRANSPORT && i.failures == 1);
+    expect_one_initial_register(&peer, svc, 2, t1.call_id);
+    while (peer_wait(&peer, NULL, 50, &m) == 0) {
+        assert(!memcmp(m.dst_ip, peer.pcscf_ip, 4));
+        n++;
+    }
+    printf("  305: %d datagrams, all to the P-CSCF\n", n);
+    assert(n >= 3);
+    finish(svc);
+    printf("test_305_leaves_the_pcscf_ignoring_the_contact: ok\n");
+}
+
 /* RECOVERY_TESTS="name,name": only those (a reproduction, one at a time). */
 static bool selected(const char *name)
 {
@@ -1081,6 +1217,11 @@ int main(void)
     RUN(test_disabled_ims_no_register_during_backoff);
     RUN(test_retry_after_honoured);
     RUN(test_423_uses_min_expires);
+    RUN(test_reregister_403_initial_registration);
+    RUN(test_reregister_408_initial_registration);
+    RUN(test_reregister_500_initial_registration);
+    RUN(test_reregister_504_initial_registration);
+    RUN(test_305_leaves_the_pcscf_ignoring_the_contact);
     printf("ims_sip_recovery_test: OK\n");
     return 0;
 }

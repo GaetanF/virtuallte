@@ -219,6 +219,7 @@ static uint64_t retry_delay_ms(struct ims_registration *reg)
 /* No binding and nothing in flight: the routes and identities go. */
 static void forget_binding(struct ims_registration *reg)
 {
+    reg->keep_binding = false;
     reg->refresh_at_ms = 0;
     reg->have_challenge = false;
     reg->n_service_routes = 0;
@@ -598,6 +599,27 @@ enum ims_reg_event ims_reg_start(struct ims_registration *reg,
     return IMS_REG_EV_SEND;
 }
 
+/*
+ * The initial registration that follows a re-REGISTER's 403, 408, 500 or
+ * 504: a new Call-ID (a new binding), while the old binding stays the one
+ * in use: its routes and identities are kept until the attempt ends.
+ */
+static enum ims_reg_event restart_keeping_binding(struct ims_registration *reg,
+                                                  uint64_t now_ms)
+{
+    if (new_binding(reg) != 0) {
+        reg->state = IMS_REG_BACKOFF;
+        reg->retry_at_ms = now_ms + local_delay_ms(reg);
+        return IMS_REG_EV_FAILED;
+    }
+    reg->binding++;
+    reg->requested_expires = reg->expires_floor;
+    reg->state = IMS_REG_REGISTERING;
+    reg->refresh_at_ms = 0;
+    reg->retry_at_ms = 0;
+    return IMS_REG_EV_SEND;
+}
+
 enum ims_reg_event ims_reg_stop(struct ims_registration *reg, uint64_t now_ms)
 {
     (void)now_ms;
@@ -764,6 +786,8 @@ static enum ims_reg_event on_success(struct ims_registration *reg,
     }
 
     reg->granted_expires = exp;
+    reg->expires_at_ms = now_ms + (uint64_t)exp * 1000u;
+    reg->keep_binding = false;
     /* TS 24.229 §5.1.1.4.1: refresh 600 s before expiry when the lifetime
      * exceeds 1200 s, otherwise when half of it has elapsed. */
     lead = exp > 1200 ? 600 : exp / 2;
@@ -809,7 +833,9 @@ static enum ims_reg_class register_class(const struct ims_registration *reg,
 {
     int st = rsp->status;
 
-    if (st == 0)
+    /* No answer, or a P-CSCF that sends the UE elsewhere: the remedy is
+     * another P-CSCF. */
+    if (st == 0 || st == 305)
         return IMS_REG_CLASS_TRANSPORT;
     if (st == 401 || (st == 403 && reg->have_challenge))
         return IMS_REG_CLASS_AUTHENTICATION;
@@ -850,6 +876,8 @@ static void register_loss(struct ims_registration *reg,
                         ? IMS_REG_LOSS_TIMEOUT : IMS_REG_LOSS_NOT_SENT;
     else if (rsp->status == 503)
         l->reason = IMS_REG_LOSS_UNAVAILABLE;
+    else if (rsp->status == 305)
+        l->reason = IMS_REG_LOSS_USE_PROXY;
     else
         l->reason = IMS_REG_LOSS_REJECTED;
     if (rsp->status && rsp->has_retry_after) {
@@ -873,6 +901,12 @@ static enum ims_reg_event register_not_sent(struct ims_registration *reg,
     if (reg->state == IMS_REG_REFRESHING) {
         reg->state = IMS_REG_REGISTERED;
         reg->refresh_at_ms = at;
+        return IMS_REG_EV_NONE;
+    }
+    if (reg->keep_binding) {
+        /* The initial attempt that replaces a binding still in use. */
+        reg->state = IMS_REG_BACKOFF;
+        reg->retry_at_ms = at;
         return IMS_REG_EV_NONE;
     }
     register_loss(reg, rsp);
@@ -930,6 +964,38 @@ enum ims_reg_event ims_reg_on_response(struct ims_registration *reg,
         if (reg->requested_expires > reg->expires_floor)
             reg->expires_floor = reg->requested_expires;
         return IMS_REG_EV_SEND;
+    }
+
+    /* 403, 408, 500 or 504 to a re-REGISTER (24229a.txt:5350): an initial
+     * registration at once, on a new Call-ID, after a Retry-After if one
+     * came (24229a.txt:5134). The text does not void the binding: it stays
+     * in use until that attempt ends, unless it expires first. */
+    if (reg->state == IMS_REG_REFRESHING &&
+        (rsp->status == 403 || rsp->status == 408 || rsp->status == 500 ||
+         rsp->status == 504)) {
+        uint64_t at = now_ms;
+
+        if (rsp->has_retry_after) {
+            uint64_t ra = (uint64_t)(rsp->retry_after_s <
+                                             IMS_REG_RETRY_AFTER_MAX_S
+                                         ? rsp->retry_after_s
+                                         : IMS_REG_RETRY_AFTER_MAX_S) * 1000u;
+
+            at = now_ms + uniform(reg, ra, ra + ra / 10);
+        }
+        if (at < reg->expires_at_ms) {
+            LOG_INF(IMS, "IMS SIP re-REGISTER answered %d: initial "
+                    "registration%s, the binding kept meanwhile",
+                    rsp->status, at > now_ms ? " after the Retry-After"
+                                             : " at once");
+            reg->keep_binding = true;
+            if (at > now_ms) {
+                reg->state = IMS_REG_BACKOFF;
+                reg->retry_at_ms = at;
+                return IMS_REG_EV_NONE;
+            }
+            return restart_keeping_binding(reg, now_ms);
+        }
     }
 
     register_loss(reg, rsp);
@@ -1102,7 +1168,10 @@ enum ims_reg_event ims_reg_tick(struct ims_registration *reg, uint64_t now_ms)
     /* The failure count goes on across the new attempt (ims_reg_start
      * leaves it), until a 2xx. */
     if (reg->state == IMS_REG_BACKOFF && now_ms >= reg->retry_at_ms)
-        return ims_reg_start(reg, reg->local_ip, reg->local_port, now_ms);
+        return reg->keep_binding
+                   ? restart_keeping_binding(reg, now_ms)
+                   : ims_reg_start(reg, reg->local_ip, reg->local_port,
+                                   now_ms);
     return IMS_REG_EV_NONE;
 }
 
@@ -1121,5 +1190,7 @@ bool ims_reg_next_deadline(const struct ims_registration *reg, uint64_t *ms)
 
 bool ims_reg_is_registered(const struct ims_registration *reg)
 {
-    return reg->state == IMS_REG_REGISTERED || reg->state == IMS_REG_REFRESHING;
+    return reg->state == IMS_REG_REGISTERED || reg->state == IMS_REG_REFRESHING ||
+           (reg->keep_binding && (reg->state == IMS_REG_REGISTERING ||
+                                  reg->state == IMS_REG_BACKOFF));
 }

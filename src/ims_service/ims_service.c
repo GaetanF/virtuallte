@@ -664,6 +664,7 @@ static const char *loss_name(enum ims_reg_loss_reason r)
     case IMS_REG_LOSS_RESTORATION: return "504 restoration";
     case IMS_REG_LOSS_REJECTED:    return "rejected";
     case IMS_REG_LOSS_NOT_SENT:    return "not sent";
+    case IMS_REG_LOSS_USE_PROXY:   return "305";
     }
     return "?";
 }
@@ -731,7 +732,10 @@ void ims_service_request_ended(struct ims_service *svc, uint32_t binding,
  */
 static void apply_loss(struct ims_service *svc, bool stopping)
 {
-    bool refreshing = svc->reg.state == IMS_REG_REFRESHING;
+    /* A REGISTER of that binding in flight: a refresh, or the initial
+     * attempt that was to replace a binding still in use. */
+    bool refreshing = svc->reg.state == IMS_REG_REFRESHING ||
+                      svc->reg.state == IMS_REG_REGISTERING;
     struct ims_reg_loss loss = svc->pending_loss;
 
     if (!svc->loss_pending)
@@ -740,8 +744,8 @@ static void apply_loss(struct ims_service *svc, bool stopping)
     if (stopping ||
         ims_reg_invalidate(&svc->reg, &loss, now_ms()) != IMS_REG_EV_FAILED)
         return;
-    /* A refresh in flight belonged to the lost binding: its end must not
-     * be taken for the initial REGISTER that follows. */
+    /* That REGISTER belonged to the lost binding: its end must not be
+     * taken for the initial REGISTER that follows. */
     if (refreshing)
         ims_sip_engine_abandon(svc->engine, on_register_response);
     LOG_INF(IMS, "IMS registration lost: %s%s on a request from the "

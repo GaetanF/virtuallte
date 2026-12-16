@@ -717,11 +717,14 @@ static void test_register_failure_reason(void)
            reg.loss.status == 503 && reg.loss.has_retry_after &&
            reg.loss.retry_after_s == 7);
 
+    /* Another final answer (a 403 to a refresh now starts an initial
+     * registration at once, the binding kept: see the re-REGISTER tests;
+     * a 404 is lost at once, as a 403 used to be). */
     registered(&reg, 0, cid);
     assert(ims_reg_tick(&reg, reg.refresh_at_ms) == IMS_REG_EV_SEND);
-    r = response(403, 0);
+    r = response(404, 0);
     assert(ims_reg_on_response(&reg, &r, 0) == IMS_REG_EV_FAILED);
-    assert(reg.loss.reason == IMS_REG_LOSS_REJECTED && reg.loss.status == 403 &&
+    assert(reg.loss.reason == IMS_REG_LOSS_REJECTED && reg.loss.status == 404 &&
            !reg.loss.has_retry_after);
 }
 
@@ -1998,6 +2001,218 @@ static void test_423_twice_is_permanent(void)
     assert(reg.loss.cls == IMS_REG_CLASS_PERMANENT && reg.failures == 1);
 }
 
+
+/* ------------------------------------------------------------------------ */
+/* answers to a re-REGISTER, 305                                             */
+/* ------------------------------------------------------------------------ */
+
+/*
+ * 24229a.txt:5350: "On receiving a 408 (Request Timeout) response or 500
+ * (Server Internal Error) response or 504 (Server Time-Out) response or 403
+ * (Forbidden) response for a reregistration, the UE shall perform the
+ * procedures for initial registration": at once, a new Call-ID. The text
+ * does not void the binding, so it stays registered (routes, identities)
+ * while that first initial attempt runs and the binding has not expired;
+ * if the attempt fails, it is lost then. The same answer to an initial
+ * REGISTER follows its class (5125: "may attempt to perform initial
+ * registration again", through the retry delay).
+ */
+/* registered(), with a public user identity for MO requests too. */
+static void registered_pau(struct ims_registration *reg, char call_id[64])
+{
+    struct ims_reg_identity id = identity();
+    struct ims_reg_request req;
+    struct ims_reg_response r = response_pau("<sip:+33600000001@ims.test>");
+
+    r.n_service_routes = 1;
+    snprintf(r.service_routes[0], IMS_SIP_URI_MAX,
+             "<sip:orig@scscf.ims.test;lr>");
+    ims_reg_init(reg, &id);
+    assert(ims_reg_start(reg, IP, 5062, 0) == IMS_REG_EV_SEND);
+    assert(ims_reg_build_request(reg, &req) == 0);
+    snprintf(call_id, 64, "%s", req.req.call_id);
+    assert(ims_reg_on_response(reg, &r, 0) == IMS_REG_EV_REGISTERED);
+}
+
+static void reregister_answer(int status)
+{
+    struct ims_registration reg;
+    struct ims_reg_request req;
+    struct ims_reg_response r;
+    char cid[64], cid2[64];
+    uint32_t b;
+    uint64_t t, at;
+
+    /* The attempt fails (Timer F): lost then, counted, the retry delay. */
+    registered_pau(&reg, cid);
+    ims_reg_set_random(&reg, draw_min, NULL);
+    t = reg.refresh_at_ms;
+    assert(ims_reg_tick(&reg, t) == IMS_REG_EV_SEND);
+    assert(ims_reg_build_request(&reg, &req) == 0);
+    assert(!strcmp(req.req.call_id, cid));
+    b = ims_reg_binding(&reg);
+    r = response(status, 0);
+    assert(ims_reg_on_response(&reg, &r, t) == IMS_REG_EV_SEND);
+    assert(reg.state == IMS_REG_REGISTERING && reg.failures == 0);
+    assert(ims_reg_is_registered(&reg) && ims_reg_binding(&reg) != 0);
+    assert(reg.n_service_routes == 1 && ims_reg_mo_identity(&reg) &&
+           !strcmp(ims_reg_mo_identity(&reg), "<sip:+33600000001@ims.test>"));
+    assert(ims_reg_build_request(&reg, &req) == 0);
+    assert(strcmp(req.req.call_id, cid) != 0 && req.req.cseq == 1);
+    assert(strstr(req.authorization, "response=\"\""));   /* afresh */
+    snprintf(cid2, sizeof(cid2), "%s", req.req.call_id);
+    assert(ims_reg_binding(&reg) != b);
+    r = response(0, 0);
+    r.outcome = IMS_SIP_OUTCOME_TIMEOUT;
+    assert(ims_reg_on_response(&reg, &r, t + 32000) == IMS_REG_EV_FAILED);
+    assert(!ims_reg_is_registered(&reg) && reg.failures == 1);
+    assert(reg.n_service_routes == 0 && !ims_reg_mo_identity(&reg));
+    assert(reg.loss.cls == IMS_REG_CLASS_TRANSPORT);
+    assert(ims_reg_next_deadline(&reg, &at) &&
+           at == t + 32000 + upper_wait(1) / 2);
+
+    /* The attempt succeeds: registered throughout, the new binding. */
+    registered(&reg, 0, cid);
+    t = reg.refresh_at_ms;
+    assert(ims_reg_tick(&reg, t) == IMS_REG_EV_SEND);
+    r = response(status, 0);
+    assert(ims_reg_on_response(&reg, &r, t) == IMS_REG_EV_SEND);
+    assert(ims_reg_is_registered(&reg));
+    r = response(200, 3600);
+    assert(ims_reg_on_response(&reg, &r, t + 100) == IMS_REG_EV_REGISTERED);
+    assert(ims_reg_is_registered(&reg) && reg.failures == 0);
+    assert(ims_reg_tick(&reg, reg.refresh_at_ms) == IMS_REG_EV_SEND);
+    assert(ims_reg_build_request(&reg, &req) == 0);
+    assert(strcmp(req.req.call_id, cid) != 0);
+
+    /* With a Retry-After: the initial registration not before it (24229a.
+     * txt:5134), still registered while the binding lasts. */
+    registered(&reg, 0, cid);
+    ims_reg_set_random(&reg, draw_min, NULL);
+    t = reg.refresh_at_ms;
+    assert(ims_reg_tick(&reg, t) == IMS_REG_EV_SEND);
+    r = response(status, 0);
+    r.has_retry_after = true;
+    r.retry_after_s = 60;
+    assert(ims_reg_on_response(&reg, &r, t) != IMS_REG_EV_SEND);
+    assert(ims_reg_is_registered(&reg) && reg.failures == 0);
+    assert(ims_reg_next_deadline(&reg, &at) && at == t + 60000);
+    assert(ims_reg_tick(&reg, at - 1) == IMS_REG_EV_NONE);
+    assert(ims_reg_tick(&reg, at) == IMS_REG_EV_SEND);
+    assert(ims_reg_is_registered(&reg) && reg.state == IMS_REG_REGISTERING);
+    assert(ims_reg_build_request(&reg, &req) == 0);
+    assert(strcmp(req.req.call_id, cid) != 0 && reg.n_service_routes == 1);
+    /* A Retry-After that outlasts the binding (3600 s granted, refresh at
+     * 3000 s): the binding is not kept past its expiry, lost at once. */
+    registered(&reg, 0, cid);
+    t = reg.refresh_at_ms;
+    assert(ims_reg_tick(&reg, t) == IMS_REG_EV_SEND);
+    r.retry_after_s = 700;
+    assert(ims_reg_on_response(&reg, &r, t) == IMS_REG_EV_FAILED);
+    assert(!ims_reg_is_registered(&reg) && reg.n_service_routes == 0);
+    assert(ims_reg_next_deadline(&reg, &at) && at >= t + 700000);
+
+    /* The same answer to an initial REGISTER: its class, the retry delay. */
+    {
+        struct ims_reg_identity id = identity();
+
+        ims_reg_init(&reg, &id);
+        ims_reg_set_random(&reg, draw_min, NULL);
+        assert(ims_reg_start(&reg, IP, 5062, 0) == IMS_REG_EV_SEND);
+        r = response(status, 0);
+        assert(ims_reg_on_response(&reg, &r, 0) == IMS_REG_EV_FAILED);
+        assert(!ims_reg_is_registered(&reg) && reg.failures == 1);
+        assert(reg.loss.cls == (status == 403 ? IMS_REG_CLASS_PERMANENT
+                                              : IMS_REG_CLASS_TEMPORARY));
+        assert(ims_reg_next_deadline(&reg, &at) && at == upper_wait(1) / 2);
+    }
+    (void)cid2;
+}
+
+static void test_reregister_403_initial_registration(void)
+{
+    reregister_answer(403);
+}
+
+static void test_reregister_408_initial_registration(void)
+{
+    reregister_answer(408);
+}
+
+static void test_reregister_500_initial_registration(void)
+{
+    reregister_answer(500);
+}
+
+static void test_reregister_504_initial_registration(void)
+{
+    reregister_answer(504);
+}
+
+/*
+ * The other answers to a re-REGISTER keep today's effect: the binding is
+ * lost at once (a Timer F, a 503 with a Retry-After above Timer F, a 404,
+ * a 503 without one).
+ */
+static void test_reregister_other_failures_lose_at_once(void)
+{
+    static const int statuses[] = { 0, 503, 404, 480, 600 };
+    struct ims_registration reg;
+    struct ims_reg_response r;
+    char cid[64];
+
+    for (size_t k = 0; k < sizeof(statuses) / sizeof(statuses[0]); k++) {
+        registered(&reg, 0, cid);
+        assert(ims_reg_tick(&reg, reg.refresh_at_ms) == IMS_REG_EV_SEND);
+        r = response(statuses[k], 0);
+        if (!statuses[k])
+            r.outcome = IMS_SIP_OUTCOME_TIMEOUT;
+        assert(ims_reg_on_response(&reg, &r, 0) == IMS_REG_EV_FAILED);
+        assert(!ims_reg_is_registered(&reg) && reg.failures == 1);
+    }
+    registered(&reg, 0, cid);
+    assert(ims_reg_tick(&reg, reg.refresh_at_ms) == IMS_REG_EV_SEND);
+    r = response(503, 0);
+    r.has_retry_after = true;
+    r.retry_after_s = 33;
+    assert(ims_reg_on_response(&reg, &r, 0) == IMS_REG_EV_FAILED);
+    assert(!ims_reg_is_registered(&reg));
+}
+
+/*
+ * 305 Use Proxy to a REGISTER (24229a.txt:5115-5122 initial, 5351-5357
+ * reregistration): the UE ignores the Contact, selects a P-CSCF other than
+ * the one used, and performs an initial registration. The service knows
+ * one P-CSCF address today: the registration is left (registered false at
+ * once), with the class of a P-CSCF that cannot be used (transport) and
+ * its own reason, so whoever picks the next P-CSCF can tell it; the next
+ * initial registration (new Call-ID) goes through the retry delay, never
+ * to the Contact.
+ */
+static void test_305_leaves_the_pcscf_ignoring_the_contact(void)
+{
+    struct ims_registration reg;
+    struct ims_reg_request req;
+    struct ims_reg_response r = response(305, 0);
+    char cid[64];
+    uint64_t at;
+
+    registered(&reg, 0, cid);
+    ims_reg_set_random(&reg, draw_min, NULL);
+    assert(ims_reg_tick(&reg, reg.refresh_at_ms) == IMS_REG_EV_SEND);
+    assert(ims_reg_on_response(&reg, &r, 1000) == IMS_REG_EV_FAILED);
+    assert(!ims_reg_is_registered(&reg) && reg.failures == 1);
+    assert(reg.loss.reason == IMS_REG_LOSS_USE_PROXY &&
+           reg.loss.cls == IMS_REG_CLASS_TRANSPORT && reg.loss.status == 305);
+    assert(ims_reg_next_deadline(&reg, &at) && at == 1000 + upper_wait(1) / 2);
+    assert(ims_reg_tick(&reg, at) == IMS_REG_EV_SEND);
+    assert(ims_reg_build_request(&reg, &req) == 0);
+    assert(strcmp(req.req.call_id, cid) != 0 && req.req.cseq == 1);
+    /* On an initial REGISTER: the same. */
+    assert(ims_reg_on_response(&reg, &r, at) == IMS_REG_EV_FAILED);
+    assert(reg.failures == 2 && reg.loss.reason == IMS_REG_LOSS_USE_PROXY);
+}
+
 int main(void)
 {
     test_home_domain();
@@ -2026,6 +2241,12 @@ int main(void)
     test_423_uses_min_expires();
     test_423_without_min_expires_is_permanent();
     test_423_twice_is_permanent();
+    test_reregister_403_initial_registration();
+    test_reregister_408_initial_registration();
+    test_reregister_500_initial_registration();
+    test_reregister_504_initial_registration();
+    test_reregister_other_failures_lose_at_once();
+    test_305_leaves_the_pcscf_ignoring_the_contact();
     if (probe_entropy_seam()) {
         test_no_entropy_fails_explicitly();
         test_no_entropy_no_half_binding();

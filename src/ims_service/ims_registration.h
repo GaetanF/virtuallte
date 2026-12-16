@@ -90,6 +90,9 @@ enum ims_reg_loss_reason {
     /* REGISTER: it never left the UE (not built, no transaction free):
      * nothing is known of the P-CSCF. */
     IMS_REG_LOSS_NOT_SENT,
+    /* REGISTER: 305 (Use Proxy), the P-CSCF used is to be left (its
+     * Contact is never used, TS 24.229 §5.1.1.2.1). */
+    IMS_REG_LOSS_USE_PROXY,
 };
 
 struct ims_reg_loss {
@@ -148,6 +151,11 @@ struct ims_registration {
     int auth_rounds;             /* consecutive 401s in this attempt */
 
     uint32_t granted_expires;
+    uint64_t expires_at_ms;      /* when the binding of the last 2xx ends */
+    /* A re-REGISTER answered 403, 408, 500 or 504: an initial registration
+     * runs on a new Call-ID while the old binding, not yet expired, is
+     * still the one in use (registered, its routes and identities). */
+    bool keep_binding;
     uint64_t refresh_at_ms;
     uint64_t retry_at_ms;
     /* Consecutive failed attempts (RFC 5626 §4.5 "consecutive-failures"):
