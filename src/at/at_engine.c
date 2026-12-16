@@ -49,6 +49,7 @@ struct context {
 struct seen_call {
     uint32_t id;
     int state;
+    bool was_active;        /* seen active or held once */
     bool used;
 };
 
@@ -2280,11 +2281,17 @@ static struct seen_call *seen(struct at_engine *at, uint32_t id)
     return NULL;
 }
 
-static void call_ended(struct at_engine *at, const struct at_call *c)
+/* BUSY and NO ANSWER are results of a call set-up (V.250 §6.3.1): a call
+ * that was connected ends with NO CARRIER, whatever its cause (a 408 then
+ * is a request of the dialog that timed out, not a callee who did not
+ * answer). */
+static void call_ended(struct at_engine *at, const struct at_call *c,
+                       bool was_active)
 {
-    if (c && !c->mt && c->end_cause == 486)
+    if (c && !c->mt && !was_active && c->end_cause == 486)
         urc(at, "BUSY");
-    else if (c && !c->mt && (c->end_cause == 408 || c->end_cause == 480))
+    else if (c && !c->mt && !was_active &&
+             (c->end_cause == 408 || c->end_cause == 480))
         urc(at, "NO ANSWER");
     else
         urc(at, "NO CARRIER");
@@ -2309,6 +2316,8 @@ static void poll_calls(struct at_engine *at, bool silent)
     for (size_t i = 0; i < n && k < CALLS_MAX; i++) {
         struct seen_call *s = seen(at, c[i].id);
         int before = s ? s->state : -1;
+        bool was_active = (s && s->was_active) || c[i].state == 0 ||
+                          c[i].state == 1;
 
         if (!silent) {
             if (c[i].state == 4 && before != 4)
@@ -2316,10 +2325,11 @@ static void poll_calls(struct at_engine *at, bool silent)
             else if (c[i].state == 4 && at->now >= at->next_ring)
                 ring(at, &c[i]);
             if (c[i].state == AT_CALL_RELEASED && before >= 0 && before != AT_CALL_RELEASED)
-                call_ended(at, &c[i]);
+                call_ended(at, &c[i], was_active);
         }
         next[k].id = c[i].id;
         next[k].state = c[i].state;
+        next[k].was_active = was_active;
         next[k].used = true;
         k++;
         if (s)
@@ -2328,7 +2338,7 @@ static void poll_calls(struct at_engine *at, bool silent)
     /* Gone without being seen released. */
     for (int i = 0; i < CALLS_MAX && !silent; i++)
         if (at->calls[i].used && at->calls[i].state != AT_CALL_RELEASED)
-            call_ended(at, NULL);
+            call_ended(at, NULL, at->calls[i].was_active);
     memset(at->calls, 0, sizeof(at->calls));
     memcpy(at->calls, next, sizeof(next[0]) * (size_t)k);
     at->voice_gen = gen;

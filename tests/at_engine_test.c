@@ -1707,6 +1707,29 @@ static void test_voice(void)
     assert(!strcmp(drain(), "\r\nNO CARRIER\r\n"));
     expect("AT+CLCC", "\r\nOK\r\n");
 
+    /* A connected MO call whose dialog ended on a 408 (a request of the
+     * dialog timed out): NO CARRIER, not the set-up's NO ANSWER. */
+    m.calls[0] = (struct at_call){ .id = 8, .state = 3, .number = "123" };
+    m.gen++;
+    tick(20);
+    m.calls[0].state = 0;
+    m.gen++;
+    tick(20);
+    m.calls[0].state = 6;
+    m.calls[0].end_cause = 408;
+    m.gen++;
+    tick(20);
+    assert(!strcmp(drain(), "\r\nNO CARRIER\r\n"));
+    /* The same 408 to a call never connected: NO ANSWER. */
+    m.calls[0] = (struct at_call){ .id = 9, .state = 2, .number = "123" };
+    m.gen++;
+    tick(20);
+    m.calls[0].state = 6;
+    m.calls[0].end_cause = 408;
+    m.gen++;
+    tick(20);
+    assert(!strcmp(drain(), "\r\nNO ANSWER\r\n"));
+
     /* Busy callee. */
     m.calls[0] = (struct at_call){ .id = 6, .state = 2, .number = "123" };
     m.gen++;

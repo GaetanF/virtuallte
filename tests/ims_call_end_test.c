@@ -454,6 +454,164 @@ static void test_call_kept_on_pcscf_only_rebind(void)
     printf("test_call_kept_on_pcscf_only_rebind: ok\n");
 }
 
+/* ------------------------------------------------------------------------ */
+/* in-dialog events (RFC 3261 §12.2.1.2)                                     */
+/* ------------------------------------------------------------------------ */
+
+/*
+ * An MO call in an early dialog: the 183 asks for reliability (100rel), so
+ * the UE sends a PRACK in that dialog, the one request of a dialog the UE
+ * sends on its own besides BYE. Returns the call; *prack the PRACK.
+ */
+static uint32_t mo_early_prack(struct sip_peer *peer, struct ims_service *svc,
+                               struct peer_msg *prack)
+{
+    struct peer_msg inv;
+    uint32_t id = 0;
+
+    assert(ims_service_call_dial(svc, "+33611223344", &id) == 0);
+    assert(peer_wait(peer, "INVITE ", 2000, &inv) == 0);
+    peer_respond(peer, &inv, 183, "Session Progress",
+                 "Contact: <sip:remote@10.60.0.1:5060>\r\nRequire: 100rel\r\n"
+                 "RSeq: 1\r\n", "application/sdp",
+                 (const uint8_t *)k_sdp_sendrecv, strlen(k_sdp_sendrecv));
+    assert(peer_wait(peer, "PRACK ", 2000, prack) == 0);
+    assert(call_in_state(svc, id, IMS_CALL_ALERTING, 1000, NULL));
+    return id;
+}
+
+/* What the UE sent for the call after its end, for the report. */
+static void after_end(struct sip_peer *peer, const char *what)
+{
+    ms_sleep(400);
+    printf("  after the end (%s): INVITE %d, BYE %d, CANCEL %d, PRACK %d, "
+           "UPDATE %d, INFO %d\n", what, peer_count(peer, "INVITE"),
+           peer_bye_count(peer), peer_count(peer, "CANCEL"),
+           peer_count(peer, "PRACK"), peer_count(peer, "UPDATE"),
+           peer_count(peer, "INFO"));
+}
+
+/*
+ * A re-INVITE of the UE in the confirmed dialog gets no answer: Timer B
+ * (64*T1) ends its transaction, and the dialog is terminated (RFC 3261
+ * §12.2.1.2, rfc3261.txt:4207-4214: "terminating the dialog consists of
+ * sending a BYE"; §14.1, 4861-4865). The call is released
+ * "dialog_timeout" (408, a timeout "is treated as a 408", 4182-4184), its
+ * media stopped; the INVITE is not sent again.
+ */
+static void test_call_ends_on_in_dialog_timer_b(void)
+{
+    static struct sip_peer peer;
+    struct ims_service *svc = start(&peer, 600);
+    struct dlg d;
+    uint32_t id = mo_active(&peer, svc, &d);
+    uint64_t t0;
+    struct ims_call_info c;
+
+    peer_script(&peer, &(struct peer_rule){ .method = "INVITE", .count = 1,
+                                            .act = PEER_ACT_SILENT });
+    peer_script(&peer, &(struct peer_rule){ .method = "BYE",
+                                            .act = PEER_ACT_ACCEPT });
+    assert(rtp_flowing(200));
+    t0 = test_now_ms();
+    assert(ims_service_test_call_request(svc, id, "INVITE") == 0);
+    /* Kept while the re-INVITE runs. */
+    ms_sleep(k_timers.timeout_ms - 500);
+    assert(call_in_state(svc, id, IMS_CALL_ACTIVE, 0, NULL));
+    c = expect_end(svc, id, IMS_CALL_END_DIALOG_TIMEOUT, 408, 2000);
+    printf("  re-INVITE unanswered: released %llu ms after it\n",
+           (unsigned long long)(test_now_ms() - t0));
+    after_end(&peer, "re-INVITE Timer B");
+    assert(peer_count(&peer, "INVITE") == 2);
+    assert(peer_bye_count(&peer) == 1 && peer_count(&peer, "CANCEL") == 0);
+    (void)c;
+    finish(svc);
+    printf("test_call_ends_on_in_dialog_timer_b: ok\n");
+}
+
+/*
+ * A non-INVITE request of the UE in the dialog gets no answer (Timer F):
+ * the PRACK of an early dialog (what the UE sends itself), then an INFO in
+ * a confirmed one. Each call is released "dialog_timeout" (408); the
+ * request is not sent again as a new transaction.
+ */
+static void test_call_ends_on_in_dialog_timer_f(void)
+{
+    static struct sip_peer peer;
+    struct ims_service *svc = start(&peer, 600);
+    struct peer_msg prack;
+    struct dlg d;
+    uint32_t id;
+
+    peer_script(&peer, &(struct peer_rule){ .method = "BYE",
+                                            .act = PEER_ACT_ACCEPT });
+    id = mo_early_prack(&peer, svc, &prack);
+    (void)expect_end(svc, id, IMS_CALL_END_DIALOG_TIMEOUT, 408,
+                     k_timers.timeout_ms + 1500);
+    after_end(&peer, "PRACK Timer F");
+    assert(peer_count(&peer, "PRACK") == 1 && peer_count(&peer, "INVITE") == 1);
+
+    /* Registered again if that end took the registration with it. */
+    assert(wait_until(is_registered, svc, 5000) == 0);
+    id = mo_active(&peer, svc, &d);
+    assert(ims_service_test_call_request(svc, id, "INFO") == 0);
+    (void)expect_end(svc, id, IMS_CALL_END_DIALOG_TIMEOUT, 408,
+                     k_timers.timeout_ms + 1500);
+    after_end(&peer, "INFO Timer F");
+    assert(peer_count(&peer, "INFO") == 1 && peer_count(&peer, "INVITE") == 2);
+    finish(svc);
+    printf("test_call_ends_on_in_dialog_timer_f: ok\n");
+}
+
+/*
+ * An UPDATE of the UE in the confirmed dialog answered 408: the dialog is
+ * terminated (RFC 3261 §12.2.1.2); the call is released "dialog_408".
+ */
+static void test_call_ends_on_408(void)
+{
+    static struct sip_peer peer;
+    struct ims_service *svc = start(&peer, 600);
+    struct dlg d;
+    uint32_t id = mo_active(&peer, svc, &d);
+
+    peer_script(&peer, &(struct peer_rule){ .method = "UPDATE",
+                                            .act = PEER_ACT_RESPOND,
+                                            .code = 408 });
+    peer_script(&peer, &(struct peer_rule){ .method = "BYE",
+                                            .act = PEER_ACT_ACCEPT });
+    assert(rtp_flowing(200));
+    assert(ims_service_test_call_request(svc, id, "UPDATE") == 0);
+    (void)expect_end(svc, id, IMS_CALL_END_DIALOG_408, 408, 1000);
+    after_end(&peer, "UPDATE 408");
+    assert(peer_count(&peer, "UPDATE") == 1 && peer_count(&peer, "INVITE") == 1);
+    assert(peer_bye_count(&peer) == 1);
+    finish(svc);
+    printf("test_call_ends_on_408: ok\n");
+}
+
+/*
+ * The PRACK of an early dialog answered 481: the dialog does not exist at
+ * the other end; the call is released "dialog_481" (481) at once, the
+ * PRACK not sent again.
+ */
+static void test_call_ends_on_481(void)
+{
+    static struct sip_peer peer;
+    struct ims_service *svc = start(&peer, 600);
+    struct peer_msg prack;
+    uint32_t id;
+
+    peer_script(&peer, &(struct peer_rule){ .method = "BYE",
+                                            .act = PEER_ACT_ACCEPT });
+    id = mo_early_prack(&peer, svc, &prack);
+    peer_respond(&peer, &prack, 481, peer_reason(481), NULL, NULL, NULL, 0);
+    (void)expect_end(svc, id, IMS_CALL_END_DIALOG_481, 481, 1000);
+    after_end(&peer, "PRACK 481");
+    assert(peer_count(&peer, "PRACK") == 1 && peer_count(&peer, "INVITE") == 1);
+    finish(svc);
+    printf("test_call_ends_on_481: ok\n");
+}
+
 /* CALL_END_TESTS="name,name": only those. */
 static bool selected(const char *name)
 {
@@ -483,6 +641,10 @@ int main(void)
     RUN(test_call_ends_on_ims_pdu_released);
     RUN(test_call_ends_on_new_ip);
     RUN(test_call_kept_on_pcscf_only_rebind);
+    RUN(test_call_ends_on_in_dialog_timer_b);
+    RUN(test_call_ends_on_in_dialog_timer_f);
+    RUN(test_call_ends_on_408);
+    RUN(test_call_ends_on_481);
     (void)k_sdp_sendonly;
     (void)k_sdp_inactive;
     (void)k_sdp_resume;

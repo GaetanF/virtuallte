@@ -166,16 +166,56 @@ static void release(struct ims_call_mgr *mgr, struct ims_call *c,
 }
 
 /*
- * The reason of a session's end that no one decided beforehand: the event
- * that ended it. A BYE of the network ends an active call; whatever ends a
- * call that never became active is reported with its SIP status.
+ * A request of the UE in the call's dialog (early or confirmed) that ended
+ * without an answer or with a 408 or 481: RFC 3261 §12.2.1.2,
+ * rfc3261.txt:4207-4211, "the UAC SHOULD terminate the dialog", also "if
+ * no response at all is received", a timeout being "treated as a 408"
+ * (4182-4184). Not the INVITE that makes the dialog (its end is the call
+ * set-up's), not a CANCEL (a 481 to it ends the transaction only), not the
+ * UE's own BYE (the call already ends for its own reason).
  */
-static enum ims_call_end_reason session_end_reason(const struct ims_call *c,
+static enum ims_call_end_reason dialog_failure(struct ims_call_mgr *mgr,
+                                               const struct ims_call *c,
+                                               const pjsip_event *e)
+{
+    const pjsip_transaction *tsx;
+    struct ims_sip_result res;
+    struct ims_sip_msg view;
+
+    if (!e || e->type != PJSIP_EVENT_TSX_STATE)
+        return IMS_CALL_END_NONE;
+    tsx = e->body.tsx_state.tsx;
+    if (!tsx || tsx->role != PJSIP_ROLE_UAC ||
+        tsx->method.id == PJSIP_CANCEL_METHOD ||
+        tsx->method.id == PJSIP_BYE_METHOD ||
+        (tsx->method.id == PJSIP_INVITE_METHOD && !c->was_active) ||
+        !ims_sip_tsx_result(mgr->eng, tsx, e, &res, &view))
+        return IMS_CALL_END_NONE;
+    if (res.outcome != IMS_SIP_OUTCOME_RESPONSE)
+        return IMS_CALL_END_DIALOG_TIMEOUT;
+    if (res.status == PJSIP_SC_REQUEST_TIMEOUT)
+        return IMS_CALL_END_DIALOG_408;
+    if (res.status == PJSIP_SC_CALL_TSX_DOES_NOT_EXIST)
+        return IMS_CALL_END_DIALOG_481;
+    return IMS_CALL_END_NONE;
+}
+
+/*
+ * The reason of a session's end that no one decided beforehand: the event
+ * that ended it. A failed request of the dialog, else a BYE of the network
+ * ending an active call; whatever ends a call that never became active is
+ * reported with its SIP status.
+ */
+static enum ims_call_end_reason session_end_reason(struct ims_call_mgr *mgr,
+                                                   const struct ims_call *c,
                                                    const pjsip_event *e)
 {
+    enum ims_call_end_reason why = dialog_failure(mgr, c, e);
     const pjsip_transaction *tsx =
         e && e->type == PJSIP_EVENT_TSX_STATE ? e->body.tsx_state.tsx : NULL;
 
+    if (why != IMS_CALL_END_NONE)
+        return why;
     if (tsx && tsx->role == PJSIP_ROLE_UAS &&
         tsx->method.id == PJSIP_BYE_METHOD)
         return IMS_CALL_END_REMOTE;
@@ -216,7 +256,7 @@ static void on_state_changed(pjsip_inv_session *inv, pjsip_event *e)
         enum ims_call_end_reason why = c->forced;
 
         if (why == IMS_CALL_END_NONE)
-            why = session_end_reason(c, e);
+            why = session_end_reason(mgr, c, e);
         release(mgr, c, why, c->was_active ? 0 : (uint32_t)inv->cause);
         return;
     }
@@ -244,20 +284,40 @@ static void on_tsx_state_changed(pjsip_inv_session *inv, pjsip_transaction *tsx,
     struct ims_call_mgr *mgr = g_mgr;
     struct ims_sip_result res;
     struct ims_sip_msg view;
+    enum ims_call_end_reason why;
+    struct ims_call *c;
     int slot;
 
-    (void)inv;
     if (!mgr || tsx->role != PJSIP_ROLE_UAC)
         return;
     slot = mgr->eng->mod.id;
     if (tsx->state == PJSIP_TSX_STATE_CALLING && !tsx->mod_data[slot])
         tsx->mod_data[slot] = (void *)(uintptr_t)mgr->binding;
-    if (!ims_sip_tsx_result(mgr->eng, tsx, e, &res, &view) ||
-        !mgr->hooks.request_ended)
+    if (!ims_sip_tsx_result(mgr->eng, tsx, e, &res, &view))
         return;
-    mgr->hooks.request_ended(mgr->hooks.ud,
-                             (uint32_t)(uintptr_t)tsx->mod_data[slot], &res,
-                             view.msg ? &view : NULL);
+    if (mgr->hooks.request_ended)
+        mgr->hooks.request_ended(mgr->hooks.ud,
+                                 (uint32_t)(uintptr_t)tsx->mod_data[slot],
+                                 &res, view.msg ? &view : NULL);
+    /* A failed request of the dialog that PJSIP's session survived (an
+     * early dialog keeps its INVITE pending: PJSIP sends its BYE and waits
+     * for the INVITE's end, which may never come): the call ends here,
+     * with nothing more sent for it. A confirmed session already ended
+     * through on_state_changed, which read the same event. */
+    c = find_inv(mgr, inv);
+    if (!c || c->state == IMS_CALL_RELEASED)
+        return;
+    why = dialog_failure(mgr, c, e);
+    if (why == IMS_CALL_END_NONE)
+        return;
+    LOG_INF(IMS, "IMS call %u: its %.*s ended the dialog (%s)", c->id,
+            (int)tsx->method.name.slen, tsx->method.name.ptr,
+            ims_call_end_reason_name(why));
+    c->forced = why;
+    pjsip_inv_terminate(inv, res.status ? res.status : PJSIP_SC_REQUEST_TIMEOUT,
+                        PJ_TRUE);
+    if (c->state != IMS_CALL_RELEASED)
+        release(mgr, c, why, 0);
 }
 
 static void on_new_session(pjsip_inv_session *inv, pjsip_event *e)
@@ -715,6 +775,38 @@ void ims_call_drop_all(struct ims_call_mgr *mgr, enum ims_call_end_reason why)
             release(mgr, c, why, 0);
     }
 }
+
+#ifdef VLTE_TEST_HOOKS
+int ims_call_test_request(struct ims_call_mgr *mgr, uint32_t id,
+                          const char *method)
+{
+    static const pjsip_method info = { PJSIP_OTHER_METHOD, { "INFO", 4 } };
+    struct ims_call *c = mgr ? find_id(mgr, id) : NULL;
+    pjsip_tx_data *tdata = NULL;
+    pjmedia_sdp_session *sdp;
+    pj_status_t st;
+
+    if (!c || !c->inv || !method)
+        return -EINVAL;
+    if (!strcmp(method, "INVITE")) {
+        if (!c->media ||
+            ims_media_local_sdp(c->media, c->inv->pool_prov, &sdp) != 0)
+            return -EIO;
+        st = pjsip_inv_reinvite(c->inv, NULL, sdp, &tdata);
+    } else if (!strcmp(method, "UPDATE")) {
+        st = pjsip_inv_update(c->inv, NULL, NULL, &tdata);
+    } else if (!strcmp(method, "INFO")) {
+        st = pjsip_dlg_create_request(c->inv->dlg, &info, -1, &tdata);
+    } else {
+        return -EINVAL;
+    }
+    if (st != PJ_SUCCESS || !tdata ||
+        pjsip_inv_send_msg(c->inv, tdata) != PJ_SUCCESS)
+        return -EIO;
+    LOG_INF(IMS, "IMS call %u: %s sent in the dialog (test)", id, method);
+    return 0;
+}
+#endif
 
 size_t ims_call_list(struct ims_call_mgr *mgr, struct ims_call_info *out,
                      size_t max, uint64_t now_ms)

@@ -156,6 +156,12 @@ int ims_service_call_dial(struct ims_service *svc, const char *number,
                           uint32_t *call_id);
 /* -ENOTSUP, -ENOENT (no such call), -EINVAL (wrong state/digit), -EBUSY. */
 int ims_service_call_answer(struct ims_service *svc, uint32_t call_id);
+#ifdef VLTE_TEST_HOOKS
+/* Test builds only: ims_call_test_request() for call `call_id`, run by the
+ * worker. 0, -EINVAL, -EBUSY (queue full). */
+int ims_service_test_call_request(struct ims_service *svc, uint32_t call_id,
+                                  const char *method);
+#endif
 int ims_service_call_hangup(struct ims_service *svc, uint32_t call_id);
 int ims_service_call_dtmf(struct ims_service *svc, uint32_t call_id,
                           char digit, unsigned duration_ms);

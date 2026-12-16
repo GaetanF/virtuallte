@@ -217,6 +217,11 @@ static void run_command(struct ims_service *svc, const struct ims_call_cmd *c)
     case IMS_CALL_CMD_DTMF:
         rc = ims_call_dtmf(v->mgr, c->id, c->digit, c->duration_ms);
         break;
+#ifdef VLTE_TEST_HOOKS
+    case IMS_CALL_CMD_TEST_REQUEST:
+        rc = ims_call_test_request(v->mgr, c->id, c->number);
+        break;
+#endif
     }
     if (rc != 0)
         LOG_WRN(IMS, "IMS call %u: command %d failed (%d)", c->id, c->type, rc);
@@ -595,6 +600,26 @@ static int simple_command(struct ims_service *svc, enum ims_call_cmd_type type,
     pthread_mutex_unlock(&svc->lock);
     return rc;
 }
+
+#ifdef VLTE_TEST_HOOKS
+int ims_service_test_call_request(struct ims_service *svc, uint32_t call_id,
+                                  const char *method)
+{
+    struct ims_call_cmd c;
+    int rc;
+
+    if (!ims_service_voice_enabled(svc) || !method)
+        return -EINVAL;
+    memset(&c, 0, sizeof(c));
+    c.type = IMS_CALL_CMD_TEST_REQUEST;
+    c.id = call_id;
+    snprintf(c.number, sizeof(c.number), "%s", method);
+    pthread_mutex_lock(&svc->lock);
+    rc = enqueue_locked(svc, &c);
+    pthread_mutex_unlock(&svc->lock);
+    return rc;
+}
+#endif
 
 int ims_service_call_answer(struct ims_service *svc, uint32_t call_id)
 {

@@ -170,6 +170,17 @@ void ims_call_drop_all(struct ims_call_mgr *mgr, enum ims_call_end_reason why);
 /* Calls not yet released. */
 int ims_call_live_count(const struct ims_call_mgr *mgr);
 
+#ifdef VLTE_TEST_HOOKS
+/*
+ * Test builds only: the UE sends `method` in call `id`'s dialog: "INVITE" (a
+ * re-INVITE with its offer), "UPDATE" (no offer) or "INFO". The UE never
+ * originates them itself; tests use them to reach the end of a dialog
+ * whose request fails. 0, -EINVAL (no such call or method), -EIO.
+ */
+int ims_call_test_request(struct ims_call_mgr *mgr, uint32_t id,
+                          const char *method);
+#endif
+
 /* Current list (released calls linger IMS_CALL_LINGER_MS). */
 size_t ims_call_list(struct ims_call_mgr *mgr, struct ims_call_info *out,
                      size_t max, uint64_t now_ms);

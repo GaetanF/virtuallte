@@ -73,6 +73,9 @@ enum ims_call_cmd_type {
     IMS_CALL_CMD_ANSWER,
     IMS_CALL_CMD_HANGUP,
     IMS_CALL_CMD_DTMF,
+#ifdef VLTE_TEST_HOOKS
+    IMS_CALL_CMD_TEST_REQUEST,      /* number: the method */
+#endif
 };
 
 struct ims_call_cmd {
