@@ -631,6 +631,53 @@ static void test_call_ends_on_481(void)
     printf("test_call_ends_on_481: ok\n");
 }
 
+/*
+ * The INVITE that would make the dialog is the call set-up, not a request
+ * of the dialog: unanswered (Timer B) or answered 408, the call is
+ * released "not_established" with the status (408), not as a dialog's
+ * failure; the INVITE is not sent again.
+ */
+static void test_call_setup_failure_is_not_a_dialog_end(void)
+{
+    static struct sip_peer peer;
+    struct ims_service *svc = start(&peer, 600);
+    struct ims_call_info c;
+    struct peer_msg inv;
+    uint32_t id = 0;
+
+    peer_script(&peer, &(struct peer_rule){ .method = "INVITE", .count = 1,
+                                            .act = PEER_ACT_SILENT });
+    assert(ims_service_call_dial(svc, "+33611223344", &id) == 0);
+    assert(call_in_state(svc, id, IMS_CALL_RELEASED,
+                         k_timers.timeout_ms + 1500, &c));
+    printf("  INVITE unanswered: %s, cause %u\n",
+           ims_call_end_reason_name(c.end_reason), c.end_cause);
+    assert(c.end_reason == IMS_CALL_END_NOT_ESTABLISHED && c.end_cause == 408);
+    assert(peer_count(&peer, "INVITE") == 1);
+
+    assert(wait_until(is_registered, svc, 5000) == 0);
+    assert(ims_service_call_dial(svc, "+33611223344", &id) == 0);
+    {
+        struct peer_txn first;
+        char cid[128];
+
+        /* Past the first call's retransmissions still queued. */
+        assert(peer_txn(&peer, "INVITE", 0, &first) == 0);
+        do {
+            assert(peer_wait(&peer, "INVITE ", 2000, &inv) == 0);
+            assert(sip_hdr(inv.text, "Call-ID", cid, sizeof(cid)) == 0);
+        } while (!strcmp(cid, first.call_id));
+    }
+    peer_respond(&peer, &inv, 408, "Request Timeout", NULL, NULL, NULL, 0);
+    assert(call_in_state(svc, id, IMS_CALL_RELEASED, 1000, &c));
+    printf("  INVITE answered 408: %s, cause %u\n",
+           ims_call_end_reason_name(c.end_reason), c.end_cause);
+    assert(c.end_reason == IMS_CALL_END_NOT_ESTABLISHED && c.end_cause == 408);
+    assert(peer_count(&peer, "INVITE") == 2 && peer_bye_count(&peer) == 0);
+    finish(svc);
+    printf("test_call_setup_failure_is_not_a_dialog_end: ok\n");
+}
+
 /* ------------------------------------------------------------------------ */
 /* what the host sees                                                        */
 /* ------------------------------------------------------------------------ */
@@ -1140,6 +1187,7 @@ int main(void)
     RUN(test_call_ends_on_in_dialog_timer_f);
     RUN(test_call_ends_on_408);
     RUN(test_call_ends_on_481);
+    RUN(test_call_setup_failure_is_not_a_dialog_end);
     RUN(test_mbim_voice_call_end_reason);
     RUN(test_pcm_socket_closed_on_end);
     RUN(test_call_kept_on_silence_10min_virtual);
