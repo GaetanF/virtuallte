@@ -59,7 +59,8 @@ struct peer_msg {
 enum peer_act {
     /* REGISTER: challenge (peer_set_challenge) or store the binding and
      * answer 200; Expires 0 removes it. SUBSCRIBE: 200 and the dialog is
-     * kept for peer_send_notify(). Any other method but INVITE: 200. */
+     * kept for peer_send_notify(). Any other method: 200 with no body (an
+     * INVITE's would carry no SDP: answer calls by hand). */
     PEER_ACT_ACCEPT = 1,
     /* Answer `code` with the headers the rule asks for. */
     PEER_ACT_RESPOND,
@@ -710,14 +711,23 @@ PEER_FN int peer_wait(struct sip_peer *p, const char *prefix, int timeout_ms,
 /* script, state and counts (any thread)                                     */
 /* ------------------------------------------------------------------------ */
 
-/* Appends a rule; rules are tried in the order given. */
+/*
+ * Appends a rule after every rule still serving; rules are tried in the
+ * order given. A rule that follows an unlimited one (count 0) of the same
+ * method is never reached: clear first, or give counted rules.
+ */
 PEER_FN void peer_script(struct sip_peer *p, const struct peer_rule *r)
 {
-    int i;
+    int i, k = 0;
 
     pthread_mutex_lock(&p->lock);
-    for (i = 0; i < PEER_RULES && p->rules[i].used && p->rules[i].left != 0; i++)
-        ;
+    /* Used-up rules go, the live ones keep their order. */
+    for (i = 0; i < PEER_RULES; i++)
+        if (p->rules[i].used && p->rules[i].left != 0)
+            p->rules[k++] = p->rules[i];
+    for (i = k; i < PEER_RULES; i++)
+        memset(&p->rules[i], 0, sizeof(p->rules[i]));
+    i = k;
     assert(i < PEER_RULES);
     memset(&p->rules[i], 0, sizeof(p->rules[i]));
     p->rules[i].r = *r;

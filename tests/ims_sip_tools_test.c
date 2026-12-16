@@ -391,15 +391,30 @@ static void test_peer_script_selftest(void)
     ue_sends(&p, "SUBSCRIBE", "z9hG4bKs2", 2, "Event: reg\r\n");
     assert(c.n == 12 && status_of(&c.last) == 489);
 
+    /* Order kept: a rule added behind a live one, after a used-up one
+     * ahead of both, comes after the live one. */
+    peer_script(&p, &(struct peer_rule){ .method = "INFO", .count = 1,
+                                          .act = PEER_ACT_RESPOND, .code = 403 });
+    peer_script(&p, &(struct peer_rule){ .method = "INFO", .count = 1,
+                                          .act = PEER_ACT_RESPOND, .code = 500 });
+    ue_sends(&p, "INFO", "z9hG4bKi1", 1, NULL);
+    assert(c.n == 13 && status_of(&c.last) == 403);
+    peer_script(&p, &(struct peer_rule){ .method = "INFO", .count = 1,
+                                          .act = PEER_ACT_RESPOND, .code = 408 });
+    ue_sends(&p, "INFO", "z9hG4bKi2", 2, NULL);
+    assert(c.n == 14 && status_of(&c.last) == 500);
+    ue_sends(&p, "INFO", "z9hG4bKi3", 3, NULL);
+    assert(c.n == 15 && status_of(&c.last) == 408);
+
     /* Silent until told. */
     peer_script(&p, &(struct peer_rule){ .act = PEER_ACT_SILENT });
     ue_sends(&p, "MESSAGE", "z9hG4bKm7", 8, NULL);
     ue_sends(&p, "OPTIONS", "z9hG4bKo1", 1, NULL);
-    assert(c.n == 12);
+    assert(c.n == 15);
     peer_script_clear(&p);
     peer_script(&p, &(struct peer_rule){ .act = PEER_ACT_ACCEPT, .count = 1 });
     ue_sends(&p, "OPTIONS", "z9hG4bKo2", 2, NULL);
-    assert(c.n == 13 && status_of(&c.last) == 200);
+    assert(c.n == 16 && status_of(&c.last) == 200);
     printf("test_peer_script_selftest: ok\n");
 }
 
