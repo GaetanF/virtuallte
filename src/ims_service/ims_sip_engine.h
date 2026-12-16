@@ -41,7 +41,17 @@ struct ims_sip_uas;
 int ims_sip_runtime_thread_enter(void);
 void ims_sip_runtime_thread_leave(void);
 
-/* Wire-level datagram sink: a complete IPv4/UDP packet for the RLS tx path. */
+/*
+ * Wire-level datagram sink: a complete IPv4/UDP packet for the RLS tx path.
+ * Returns 0 when the datagram left the UE, > 0 when it was accepted but not
+ * sent (held for the connection the user plane is asking for: only a later
+ * retransmission of the request can carry it), < 0 when it was refused.
+ *
+ * A refusal ends a request at its first transmission (the request never
+ * left: a local send failure, reported by ims_sip_engine_send()). Any other
+ * datagram that is refused (a retransmission, an ACK, a response) is lost
+ * like a datagram on the way: the transaction keeps its own timers.
+ */
 typedef int (*ims_sip_engine_tx_cb)(const uint8_t *packet,
                                     size_t packet_len,
                                     void *user_data);
@@ -75,12 +85,38 @@ struct ims_sip_request {
 };
 
 /*
- * Final response to a UAC request, on the engine thread. `rsp` is valid only
- * during the call; it is NULL (status 0) when the transaction ended without a
- * final response (Timer F, transport failure).
+ * How a UAC transaction ended. Only a final response received from the
+ * network is RESPONSE: the 408 and 503 PJSIP makes up for a timeout or a
+ * transport error never are (status stays 0 for them).
+ */
+enum ims_sip_outcome {
+    IMS_SIP_OUTCOME_RESPONSE = 0,   /* a final response was received */
+    IMS_SIP_OUTCOME_TIMEOUT,        /* Timer F (non-INVITE) or B (INVITE) */
+    IMS_SIP_OUTCOME_TRANSPORT,      /* fatal transport error after the
+                                     * request left the UE */
+    IMS_SIP_OUTCOME_LOCAL,          /* the request never left the UE */
+    IMS_SIP_OUTCOME_ABANDONED,      /* ended by the UE itself */
+};
+
+struct ims_sip_result {
+    int status;                     /* final status received, 0 otherwise */
+    enum ims_sip_outcome outcome;
+    bool invite;                    /* an INVITE client transaction */
+    /* The transaction was past "Trying" (non-INVITE) or "Calling" (INVITE)
+     * when it ended: a provisional response had come (RFC 3261 §17.1). */
+    bool provisional;
+    /* At least one transmission of the request left the UE (a datagram
+     * held for the connection did not). */
+    bool sent;
+};
+
+/*
+ * End of a UAC request, on the engine thread: its final response, or the
+ * end without one (status 0). `rsp` is valid only during the call, NULL
+ * without a received response.
  */
 typedef void (*ims_sip_engine_resp_cb)(void *user_data,
-                                       int status,
+                                       const struct ims_sip_result *res,
                                        const struct ims_sip_msg *rsp);
 
 /*
@@ -135,7 +171,16 @@ void ims_sip_engine_set_request_callback(struct ims_sip_engine *eng,
                                          ims_sip_engine_req_cb cb,
                                          void *user_data);
 
-/* Returns 0 when the request was handed to the transaction layer. */
+/* ims_sip_engine_send(): the first transmission was refused by the tx
+ * callback, the request never left the UE. */
+#define IMS_SIP_SEND_REFUSED (-2)
+
+/*
+ * Returns 0 when the request was handed to the transaction layer: its end
+ * is reported through cb, never from within this call. IMS_SIP_SEND_REFUSED
+ * when its first transmission was refused (a local send failure, nothing to
+ * time out), -1 when it could not be built: cb is then never called.
+ */
 int ims_sip_engine_send(struct ims_sip_engine *eng,
                         const struct ims_sip_request *req,
                         ims_sip_engine_resp_cb cb,

@@ -32,30 +32,45 @@ static void sleep_ms(unsigned ms)
 struct eng_obs {
     unsigned sends;
     uint64_t at[64];         /* test_now_ms() of each transmission */
+    unsigned refused;        /* transmissions the uplink refused */
+    unsigned refuse_mask;    /* bit i: refuse transmission i */
+    unsigned held_mask;      /* bit i: hold transmission i (accepted, not sent) */
     bool done;
+    unsigned calls;          /* callback invocations */
     int status;
+    struct ims_sip_result res;
     uint64_t done_ms;
+    int send_rc;             /* ims_sip_engine_send() */
 };
 
 static int eng_tx(const uint8_t *packet, size_t len, void *ud)
 {
     struct eng_obs *o = ud;
 
+    unsigned n = o->sends + o->refused;
+
     (void)packet;
     (void)len;
+    if (n < 32 && (o->refuse_mask & (1u << n))) {
+        o->refused++;
+        return -1;
+    }
     if (o->sends < 64)
         o->at[o->sends] = test_now_ms();
     o->sends++;
-    return 0;
+    return n < 32 && (o->held_mask & (1u << n)) ? 1 : 0;
 }
 
-static void eng_rsp(void *ud, int status, const struct ims_sip_msg *rsp)
+static void eng_rsp(void *ud, const struct ims_sip_result *res,
+                    const struct ims_sip_msg *rsp)
 {
     struct eng_obs *o = ud;
 
-    (void)rsp;
+    assert(!rsp == (res->outcome != IMS_SIP_OUTCOME_RESPONSE));
     o->done = true;
-    o->status = status;
+    o->calls++;
+    o->status = res->status;
+    o->res = *res;
     o->done_ms = test_now_ms();
 }
 
@@ -80,7 +95,11 @@ static struct tsx_values run_unanswered(struct eng_obs *o, uint64_t max_ms,
     struct tsx_values v;
     uint64_t end;
 
+    unsigned refuse = o->refuse_mask, held = o->held_mask;
+
     memset(o, 0, sizeof(*o));
+    o->refuse_mask = refuse;
+    o->held_mask = held;
     assert(ims_sip_engine_create(&eng) == 0);
     v.t1 = pjsip_cfg()->tsx.t1;
     v.t2 = pjsip_cfg()->tsx.t2;
@@ -88,7 +107,7 @@ static struct tsx_values run_unanswered(struct eng_obs *o, uint64_t max_ms,
     v.td = pjsip_cfg()->tsx.td;
     assert(ims_sip_engine_set_addresses(eng, ue, 5062, pcscf, 5060) == 0);
     ims_sip_engine_set_tx_callback(eng, eng_tx, o);
-    assert(ims_sip_engine_send(eng, &req, eng_rsp, o) == 0);
+    o->send_rc = ims_sip_engine_send(eng, &req, eng_rsp, o);
     end = test_now_ms() + max_ms;
     while (test_now_ms() < end && !until(o)) {
         (void)ims_sip_engine_poll(eng);
@@ -120,7 +139,7 @@ static void test_t1_override_test_only(void)
 {
     const struct ims_sip_test_timers fast = { 50, 400, 500, 3200 };
     struct tsx_values v;
-    struct eng_obs o;
+    struct eng_obs o = {0};
     uint64_t gap;
 
     ims_sip_engine_test_set_timers(NULL);
@@ -172,18 +191,22 @@ static void test_t1_override_test_only(void)
 static void test_timer_f_scaled(void)
 {
     const struct ims_sip_test_timers t = { .t1_ms = 50, .timeout_ms = 64 * 50 };
-    struct eng_obs o;
+    struct eng_obs o = {0};
     uint64_t took;
 
     ims_sip_engine_test_set_timers(&t);
     (void)run_unanswered(&o, 6000, finished);
+    assert(o.send_rc == 0);
     ims_sip_engine_test_set_timers(NULL);
     assert(o.done);
     took = o.done_ms - o.at[0];
     printf("  T1 50 ms: %u transmissions, status %d after %llu ms "
            "(Timer F = 64*T1 = 3200 ms)\n", o.sends, o.status,
            (unsigned long long)took);
-    assert(o.status == 0);
+    /* No response: the 408 PJSIP sets is not reported as received. */
+    assert(o.status == 0 && o.calls == 1);
+    assert(o.res.outcome == IMS_SIP_OUTCOME_TIMEOUT);
+    assert(!o.res.invite && !o.res.provisional && o.res.sent);
     /* Both ends read in whole ms (PJSIP's timer heap, test_now_ms()): one
      * ms either side of 3200 is rounding. */
     assert(took >= 3190 && took < 3700);
@@ -191,6 +214,76 @@ static void test_timer_f_scaled(void)
     for (unsigned i = 1; i < o.sends && i < 6; i++)
         assert(o.at[i] - o.at[i - 1] >= (50u << (i - 1)) - 5);
     printf("test_timer_f_scaled: ok\n");
+}
+
+static bool never(const struct eng_obs *o)
+{
+    (void)o;
+    return false;
+}
+
+/*
+ * A first transmission the uplink refuses: the request never left. The send
+ * says so (IMS_SIP_SEND_REFUSED), the callback is never called (neither from
+ * within the send nor later), no retransmission and no Timer F follow.
+ */
+static void test_local_send_failure_not_timer_f(void)
+{
+    const struct ims_sip_test_timers t = { .t1_ms = 50, .timeout_ms = 64 * 50 };
+    struct eng_obs o = { .refuse_mask = 1u };
+
+    ims_sip_engine_test_set_timers(&t);
+    (void)run_unanswered(&o, 600, never);
+    printf("  refused first transmission: send rc %d, %u callbacks, %u sends, "
+           "%u refused\n", o.send_rc, o.calls, o.sends, o.refused);
+    assert(o.send_rc == IMS_SIP_SEND_REFUSED);
+    assert(o.calls == 0 && o.sends == 0 && o.refused == 1);
+
+    /* Held for the connection (accepted, not sent): the transaction runs,
+     * its retransmissions leave, and it ends as any other. */
+    memset(&o, 0, sizeof(o));
+    o.held_mask = 1u;
+    (void)run_unanswered(&o, 6000, finished);
+    assert(o.send_rc == 0 && o.calls == 1);
+    assert(o.res.outcome == IMS_SIP_OUTCOME_TIMEOUT && o.res.sent);
+    assert(o.sends >= 6);
+
+    /* Every transmission held: the timeout of a request that never left. */
+    memset(&o, 0, sizeof(o));
+    o.held_mask = ~0u;
+    (void)run_unanswered(&o, 6000, finished);
+    printf("  all held: outcome %d sent %d after %u transmissions\n",
+           (int)o.res.outcome, (int)o.res.sent, o.sends);
+    assert(o.send_rc == 0 && o.calls == 1);
+    assert(o.res.outcome == IMS_SIP_OUTCOME_TIMEOUT && !o.res.sent);
+    ims_sip_engine_test_set_timers(NULL);
+    printf("test_local_send_failure_not_timer_f: ok\n");
+}
+
+/*
+ * A refused retransmission is a datagram lost on the way: the transaction
+ * goes on with its timers, retransmits again and ends on Timer F, not on a
+ * transport error.
+ */
+static void test_failed_retransmission_keeps_transaction(void)
+{
+    const struct ims_sip_test_timers t = { .t1_ms = 50, .timeout_ms = 64 * 50 };
+    struct eng_obs o = { .refuse_mask = (1u << 1) | (1u << 2) };
+    uint64_t took;
+
+    ims_sip_engine_test_set_timers(&t);
+    (void)run_unanswered(&o, 6000, finished);
+    ims_sip_engine_test_set_timers(NULL);
+    took = o.done_ms - o.at[0];
+    printf("  retransmissions 1, 2 refused: %u refused, %u sent, outcome %d "
+           "after %llu ms\n", o.refused, o.sends, (int)o.res.outcome,
+           (unsigned long long)took);
+    assert(o.send_rc == 0 && o.calls == 1);
+    assert(o.refused == 2 && o.sends >= 4);
+    assert(o.res.outcome == IMS_SIP_OUTCOME_TIMEOUT && o.res.status == 0);
+    assert(o.res.sent);
+    assert(took >= 3190 && took < 3700);
+    printf("test_failed_retransmission_keeps_transaction: ok\n");
 }
 
 /* ------------------------------------------------------------------------ */
@@ -633,6 +726,8 @@ int main(void)
 {
     test_t1_override_test_only();
     test_timer_f_scaled();
+    test_local_send_failure_not_timer_f();
+    test_failed_retransmission_keeps_transaction();
     test_peer_script_selftest();
     test_peer_forget_binding();
     test_peer_silence_triggers_timer_f();

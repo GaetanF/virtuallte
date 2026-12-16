@@ -693,6 +693,34 @@ enum ims_reg_event ims_reg_on_response(struct ims_registration *reg,
     return IMS_REG_EV_FAILED;
 }
 
+enum ims_reg_event ims_reg_on_local_failure(struct ims_registration *reg,
+                                            uint64_t now_ms)
+{
+    switch (reg->state) {
+    case IMS_REG_REFRESHING:
+        /* The binding stays valid: the refresh is due again shortly. */
+        reg->state = IMS_REG_REGISTERED;
+        reg->refresh_at_ms = now_ms + IMS_REG_LOCAL_RETRY_MS;
+        return IMS_REG_EV_NONE;
+    case IMS_REG_REGISTERING:
+        /* No binding yet: a new initial attempt, `failures` unchanged
+         * (ims_reg_tick keeps it across the restart). */
+        reg->state = IMS_REG_BACKOFF;
+        reg->retry_at_ms = now_ms + IMS_REG_LOCAL_RETRY_MS;
+        reg->refresh_at_ms = 0;
+        reg->have_challenge = false;
+        return IMS_REG_EV_FAILED;
+    case IMS_REG_DEREGISTERING:
+        reg->state = IMS_REG_IDLE;
+        reg->refresh_at_ms = 0;
+        reg->n_service_routes = 0;
+        forget_public_ids(reg);
+        return IMS_REG_EV_DEREGISTERED;
+    default:
+        return IMS_REG_EV_NONE;
+    }
+}
+
 enum ims_reg_event ims_reg_tick(struct ims_registration *reg, uint64_t now_ms)
 {
     if (reg->state == IMS_REG_REGISTERED && reg->refresh_at_ms &&

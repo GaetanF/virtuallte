@@ -159,6 +159,12 @@ struct sip_peer {
     unsigned sub_expires;
     unsigned notify_seq;     /* NOTIFY CSeq in the current dialog */
     unsigned branch_seq;     /* the peer's requests: never reset */
+    /* The UE's uplink refusing datagrams (peer_refuse): they never reach
+     * the peer, are neither recorded nor queued, and peer_tx() returns -1
+     * for them. */
+    char refuse_method[16];  /* "" : any request */
+    int refuse_left;         /* datagrams still to refuse; -1: until told */
+    unsigned refused;        /* datagrams refused so far */
 };
 
 PEER_FN uint64_t test_now_ms(void)
@@ -622,6 +628,16 @@ PEER_FN int peer_tx(const uint8_t *packet, size_t len, void *ud)
     memcpy(in.dst_ip, udp.dst_ip, 4);
 
     pthread_mutex_lock(&p->lock);
+    if (p->refuse_left != 0 && strncmp(in.text, "SIP/2.0 ", 8) &&
+        (!p->refuse_method[0] ||
+         (!strncmp(in.text, p->refuse_method, strlen(p->refuse_method)) &&
+          in.text[strlen(p->refuse_method)] == ' '))) {
+        if (p->refuse_left > 0)
+            p->refuse_left--;
+        p->refused++;
+        pthread_mutex_unlock(&p->lock);
+        return -1;
+    }
     if (strncmp(in.text, "SIP/2.0 ", 8)) {
         answer_len = peer_on_request(p, &in, answer, sizeof(answer));
         answer_port = in.src_port;
@@ -745,6 +761,27 @@ PEER_FN void peer_script(struct sip_peer *p, const struct peer_rule *r)
     p->rules[i].left = r->count > 0 ? r->count : -1;
     p->rules[i].used = true;
     pthread_mutex_unlock(&p->lock);
+}
+
+/* The UE's uplink refuses the next `n` request datagrams of `method`
+ * (NULL: any; n -1: until told, 0: stops refusing). */
+PEER_FN void peer_refuse(struct sip_peer *p, const char *method, int n)
+{
+    pthread_mutex_lock(&p->lock);
+    snprintf(p->refuse_method, sizeof(p->refuse_method), "%s",
+             method ? method : "");
+    p->refuse_left = n;
+    pthread_mutex_unlock(&p->lock);
+}
+
+PEER_FN unsigned peer_refused(struct sip_peer *p)
+{
+    unsigned n;
+
+    pthread_mutex_lock(&p->lock);
+    n = p->refused;
+    pthread_mutex_unlock(&p->lock);
+    return n;
 }
 
 /* Every rule goes ("until told"): back to answering by hand. */

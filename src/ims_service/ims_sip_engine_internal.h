@@ -23,6 +23,10 @@ struct ims_tp;
 struct ims_uac {
     bool in_use;
     bool done;
+    /* Inside ims_sip_engine_send(): an end seen now is that call's result,
+     * never reported through cb. */
+    bool sending;
+    bool ended_while_sending;
     pjsip_transaction *tsx;
     ims_sip_engine_resp_cb cb;
     void *user_data;
@@ -57,6 +61,16 @@ struct ims_sip_engine {
 
     struct ims_uac uac[IMS_SIP_MAX_UAC];
 };
+
+/*
+ * How a UAC transaction ended, read from one of its state events (the
+ * engine's own requests and the INVITE sessions' alike). True once per
+ * transaction: on its first final response (*view then holds it), or when
+ * it ends without one (view->msg NULL).
+ */
+bool ims_sip_tsx_result(const struct ims_sip_engine *eng,
+                        const pjsip_transaction *tsx, const pjsip_event *e,
+                        struct ims_sip_result *res, struct ims_sip_msg *view);
 
 /* Number of live PJSIP/PJMEDIA pools (leak checks in tests). */
 size_t ims_sip_engine_pools_in_use(const struct ims_sip_engine *eng);

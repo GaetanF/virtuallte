@@ -16516,6 +16516,8 @@ static void test_ims_data_in_idle_resumes_its_session_only(void)
     int an;
 
     rig_init(&r, "208010123456789");
+    /* No session yet: refused, not latched (nothing will carry it). */
+    assert(ue_engine_inject_ims_ip(&r.e, pkt, sizeof(pkt)) == -1);
     ims = rig_both_sessions_up(&r, &s);
     host = r.e.ctx.up.host_psi;
     rig_send_rrc_release(&r);
@@ -16525,8 +16527,8 @@ static void test_ims_data_in_idle_resumes_its_session_only(void)
     w.r = &r;
     ue_up_set_wake(&r.e.ctx.up, wake_count_cb, &w);
     setups_wanted = r.setup_completes + 1;
-    assert(ue_engine_inject_ims_ip(&r.e, pkt, sizeof(pkt)) < 0);
-    assert(ue_engine_inject_ims_ip(&r.e, pkt, sizeof(pkt)) < 0);
+    assert(ue_engine_inject_ims_ip(&r.e, pkt, sizeof(pkt)) == UE_UP_UL_LATCHED);
+    assert(ue_engine_inject_ims_ip(&r.e, pkt, sizeof(pkt)) == UE_UP_UL_LATCHED);
     assert(r.e.ctx.up.ul_dropped_suspended == 2 && atomic_load(&w.n) == 1);
     assert(ue_up_ul_pending_psis(&r.e.ctx.up) == (1u << ims));
     (void)rig_settle(&r);
@@ -17816,7 +17818,7 @@ static void test_back_update_status_covers_host_and_ims(void)
     r.answer_hb = true;
     assert(rig_pump(&r, 8000, back_update_running));
     assert(r.setup_requests == back_req0);
-    assert(ue_engine_inject_ims_ip(&r.e, pkt, sizeof(pkt)) < 0);
+    assert(ue_engine_inject_ims_ip(&r.e, pkt, sizeof(pkt)) == UE_UP_UL_LATCHED);
     assert(ue_up_ul_pending_psis(&r.e.ctx.up) == (1u << ims));
     assert(rig_pump(&r, 8000, setups_reached));
     vlen = back_reg_request(&r, &s, val, sizeof(val));
@@ -20148,7 +20150,7 @@ static void test_paging_dl_before_accept_resumes_at_accept(void)
     assert(rig_pump(&r, 3000, paging_dl_reached));
     assert(up_released(&r.e.ctx.up, ims));          /* not accepted yet */
     assert(r.e.ctx.mm.procedure == UE_MM_PROC_SERVICE_REQUEST);
-    assert(ue_engine_inject_ims_ip(&r.e, pkt, sizeof(pkt)) < 0);
+    assert(ue_engine_inject_ims_ip(&r.e, pkt, sizeof(pkt)) == UE_UP_UL_LATCHED);
 
     an = nb_service_accept(acc, sizeof(acc), true,
                            (uint16_t)((1u << host) | (1u << ims)));
@@ -20519,7 +20521,7 @@ static void paging_update_resumes_on_dl(bool held, bool dl_before_accept,
     } else {
         assert(up_released(&r.e.ctx.up, ims) &&
                up_released(&r.e.ctx.up, host));
-        assert(ue_engine_inject_ims_ip(&r.e, pkt, sizeof(pkt)) < 0);
+        assert(ue_engine_inject_ims_ip(&r.e, pkt, sizeof(pkt)) == UE_UP_UL_LATCHED);
         rig_send_dl_data(&r, ims, pkt, sizeof(pkt));
         assert(rig_pump(&r, 3000, paging_dl_reached));
     }
@@ -20591,7 +20593,7 @@ static void paging_update_without_accept(bool held, bool reject)
     rig_send_dl_data(&r, ims, pkt, sizeof(pkt));       /* and after it */
     assert(rig_pump(&r, 3000, paging_dl_reached));
     assert(up_released(&r.e.ctx.up, ims) && up_released(&r.e.ctx.up, host));
-    assert(ue_engine_inject_ims_ip(&r.e, pkt, sizeof(pkt)) < 0);
+    assert(ue_engine_inject_ims_ip(&r.e, pkt, sizeof(pkt)) == UE_UP_UL_LATCHED);
     ue_up_set_internal_downlink_callback(&r.e.ctx.up, NULL, NULL);
     (void)ue_engine_set_radio(&r.e, false);
     rig_deinit(&r);

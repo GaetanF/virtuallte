@@ -730,12 +730,17 @@ static int bridge_ims_ip_uplink_cb(const uint8_t *packet,
                                    void *user_data)
 {
     struct state_bridge *b = user_data;
+    int rc;
 
     if (!b)
         return -1;
     pcap_writer_write(b->pcap, packet, packet_len);
     /* No engine_lock: the user plane picks the session under its own. */
-    return ue_engine_inject_ims_ip(&b->engine, packet, packet_len);
+    rc = ue_engine_inject_ims_ip(&b->engine, packet, packet_len);
+    /* User plane released: the datagram is gone but the service request it
+     * asked for is coming, and a retransmission of the SIP request will go
+     * out on it. Accepted, not sent (ims_sip_engine_tx_cb). */
+    return rc == UE_UP_UL_LATCHED ? 1 : rc;
 }
 
 /* RLS rx thread -> downlink IP packet for the internal IMS session. */

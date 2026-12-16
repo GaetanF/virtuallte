@@ -36,6 +36,18 @@ uint32_t ims_service_registration_generation(struct ims_service *svc);
 /* The registration and its generation read together, so that a change
  * between two reads cannot pair a state with the other one's count. */
 bool ims_service_registration(struct ims_service *svc, uint32_t *gen);
+
+/* What the registration went through, as the worker last published it. */
+struct ims_service_reg_info {
+    bool registered;
+    uint32_t generation;          /* as ims_service_registration() */
+    unsigned failures;            /* consecutive failed attempts (back-off) */
+    /* Requests whose first transmission the IMS uplink refused: they never
+     * left, no SIP transaction ran, nothing else counts them. */
+    unsigned local_send_failures;
+};
+void ims_service_registration_info(struct ims_service *svc,
+                                   struct ims_service_reg_info *out);
 /* Challenges received with CK/IK left in by the P-CSCF (a network
  * non-conformance, TS 33.203 §7.1; the keys are never used). */
 unsigned ims_service_aka_keys_anomalies(struct ims_service *svc);

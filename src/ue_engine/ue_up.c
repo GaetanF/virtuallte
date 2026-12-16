@@ -323,7 +323,7 @@ int ue_up_send_internal_uplink(struct ue_up_ctx *up,
                 "(idle)", len, psi);
         if (rise && wake)
             wake(wake_arg);
-        return -1;
+        return UE_UP_UL_LATCHED;
     }
     pthread_mutex_unlock(&up->lock);
 

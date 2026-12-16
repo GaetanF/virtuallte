@@ -95,16 +95,32 @@ static int engine_tx(const uint8_t *packet, size_t len, void *ud)
 
 static void send_register(struct ims_service *svc);
 
-static void on_register_response(void *ud, int status,
+static const char *outcome_name(enum ims_sip_outcome o)
+{
+    switch (o) {
+    case IMS_SIP_OUTCOME_RESPONSE:  return "response";
+    case IMS_SIP_OUTCOME_TIMEOUT:   return "timeout";
+    case IMS_SIP_OUTCOME_TRANSPORT: return "transport error";
+    case IMS_SIP_OUTCOME_LOCAL:     return "not sent";
+    case IMS_SIP_OUTCOME_ABANDONED: return "abandoned";
+    }
+    return "?";
+}
+
+static void on_register_response(void *ud, const struct ims_sip_result *res,
                                  const struct ims_sip_msg *rsp)
 {
     struct ims_service *svc = ud;
     struct ims_reg_response r;
     enum ims_reg_event ev;
+    int status = res->status;
     int i;
 
     memset(&r, 0, sizeof(r));
     r.status = status;
+    if (!rsp)
+        LOG_DBG(IMS, "IMS SIP REGISTER ended without a response (%s)",
+                outcome_name(res->outcome));
     if (rsp) {
         r.expires = ims_sip_msg_expires(rsp, 0);
         r.has_challenge = ims_sip_msg_challenge(rsp, &r.challenge) == 0;
@@ -169,9 +185,20 @@ static void send_register(struct ims_service *svc)
                      : svc->reg.state == IMS_REG_REFRESHING   ? "REGISTER refresh"
                      : svc->reg.have_challenge                ? "REGISTER (authorized)"
                                                               : "REGISTER";
+    int rc = -1;
 
-    if (ims_reg_build_request(&svc->reg, &out) != 0 ||
-        ims_sip_engine_send(svc->engine, &out.req, on_register_response, svc) != 0) {
+    if (ims_reg_build_request(&svc->reg, &out) == 0)
+        rc = ims_sip_engine_send(svc->engine, &out.req, on_register_response,
+                                 svc);
+    if (rc == IMS_SIP_SEND_REFUSED) {
+        /* Never left: no SIP failure, nothing counted, tried again soon. */
+        svc->local_send_failures++;
+        LOG_WRN(IMS, "IMS SIP %s not sent (IMS uplink refused it), retry in "
+                "%u ms", what, IMS_REG_LOCAL_RETRY_MS);
+        (void)ims_reg_on_local_failure(&svc->reg, now_ms());
+        return;
+    }
+    if (rc != 0) {
         struct ims_reg_response none;
 
         LOG_WRN(IMS, "IMS SIP %s could not be sent", what);
@@ -182,23 +209,25 @@ static void send_register(struct ims_service *svc)
     LOG_INF(IMS, "IMS SIP %s sent (cseq=%u)", what, svc->reg.cseq);
 }
 
-static void on_message_response(void *ud, int status,
+static void on_message_response(void *ud, const struct ims_sip_result *res,
                                 const struct ims_sip_msg *rsp)
 {
     (void)ud;
     (void)rsp;
-    if (status >= 200 && status < 300)
-        LOG_DBG(IMS, "IMS SIP MESSAGE accepted (%d)", status);
+    if (res->status >= 200 && res->status < 300)
+        LOG_DBG(IMS, "IMS SIP MESSAGE accepted (%d)", res->status);
     else
-        LOG_WRN(IMS, "IMS SIP MESSAGE failed (status %d)", status);
+        LOG_WRN(IMS, "IMS SIP MESSAGE failed (status %d, %s)", res->status,
+                outcome_name(res->outcome));
 }
 
-static void on_mo_sms_response(void *ud, int status,
+static void on_mo_sms_response(void *ud, const struct ims_sip_result *res,
                                const struct ims_sip_msg *rsp)
 {
     struct ims_mo_ctx *ctx = ud;
     struct ims_service *svc = ctx->svc;
     uint32_t reference = ctx->reference;
+    int status = res->status;
 
     (void)rsp;
     ctx->used = false;
@@ -208,7 +237,8 @@ static void on_mo_sms_response(void *ud, int status,
         return;
     }
     /* No relay-layer answer can follow a failed SIP transaction. */
-    LOG_WRN(IMS, "IMS SMS MESSAGE ref=%u failed (status %d)", reference, status);
+    LOG_WRN(IMS, "IMS SMS MESSAGE ref=%u failed (status %d, %s)", reference,
+            status, outcome_name(res->outcome));
     pthread_mutex_lock(&svc->lock);
     if (ims_sms_tracker_mark_reference(&svc->sms_tracker, reference,
                                        IMS_SMS_RESULT_SEND_FAILED))
@@ -244,12 +274,17 @@ static void send_rp_ack(struct ims_service *svc, const char *target, uint8_t mr)
 {
     uint8_t ack[6];
     size_t len = ims_sms_build_rp_ack(mr, ack);
+    int rc = send_sms_message(svc, ims_reg_answer_identity(&svc->reg), target,
+                              ack, len, on_message_response, svc);
 
-    if (send_sms_message(svc, ims_reg_answer_identity(&svc->reg), target, ack,
-                         len, on_message_response, svc) == 0)
+    if (rc == 0) {
         LOG_INF(IMS, "IMS SMS RP-ACK sent (mr=%u) to %s", mr, target);
-    else
-        LOG_WRN(IMS, "IMS SMS RP-ACK send failed (mr=%u)", mr);
+        return;
+    }
+    if (rc == IMS_SIP_SEND_REFUSED)
+        svc->local_send_failures++;
+    LOG_WRN(IMS, "IMS SMS RP-ACK send failed (mr=%u)%s", mr,
+            rc == IMS_SIP_SEND_REFUSED ? ": IMS uplink refused it" : "");
 }
 
 static void send_rp_error(struct ims_service *svc, const char *target, uint8_t mr,
@@ -257,13 +292,18 @@ static void send_rp_error(struct ims_service *svc, const char *target, uint8_t m
 {
     uint8_t err[9];
     size_t len = ims_sms_build_rp_error(mr, cause, err);
+    int rc = send_sms_message(svc, ims_reg_answer_identity(&svc->reg), target,
+                              err, len, on_message_response, svc);
 
-    if (send_sms_message(svc, ims_reg_answer_identity(&svc->reg), target, err,
-                         len, on_message_response, svc) == 0)
+    if (rc == 0) {
         LOG_WRN(IMS, "IMS SMS MT refused: RP-ERROR cause %u sent (mr=%u) to %s",
                 cause, mr, target);
-    else
-        LOG_WRN(IMS, "IMS SMS RP-ERROR send failed (mr=%u)", mr);
+        return;
+    }
+    if (rc == IMS_SIP_SEND_REFUSED)
+        svc->local_send_failures++;
+    LOG_WRN(IMS, "IMS SMS RP-ERROR send failed (mr=%u)%s", mr,
+            rc == IMS_SIP_SEND_REFUSED ? ": IMS uplink refused it" : "");
 }
 
 /*
@@ -384,7 +424,7 @@ static void send_mo_sms(struct ims_service *svc, const struct ims_sms_item *it)
     char request_uri[IMS_SIP_URI_MAX];
     const char *from = ims_reg_mo_identity(&svc->reg);
     struct ims_mo_ctx *ctx;
-    int rpdu_len, i;
+    int rpdu_len, i, rc;
 
     if (!ims_reg_is_registered(&svc->reg))
         goto fail;
@@ -410,9 +450,16 @@ static void send_mo_sms(struct ims_service *svc, const struct ims_sms_item *it)
     ctx->svc = svc;
     ctx->reference = it->reference;
     ctx->used = true;
-    if (send_sms_message(svc, from, request_uri, rpdu, (size_t)rpdu_len,
-                         on_mo_sms_response, ctx) != 0) {
+    rc = send_sms_message(svc, from, request_uri, rpdu, (size_t)rpdu_len,
+                          on_mo_sms_response, ctx);
+    if (rc != 0) {
         ctx->used = false;
+        /* Never left: failed at once, never sent again by the service. */
+        if (rc == IMS_SIP_SEND_REFUSED) {
+            svc->local_send_failures++;
+            LOG_WRN(IMS, "IMS SMS MESSAGE ref=%u not sent: IMS uplink refused it",
+                    it->reference);
+        }
         goto fail;
     }
     LOG_INF(IMS, "IMS SMS MESSAGE sent ref=%u len=%zu to %s", it->reference,
@@ -496,6 +543,8 @@ static void publish_registered(struct ims_service *svc)
         svc->mo_identity = mo;
         ims_service_notify_locked(svc);
     }
+    svc->info.failures = svc->reg.failures;
+    svc->info.local_send_failures = svc->local_send_failures;
     pthread_mutex_unlock(&svc->lock);
 }
 
@@ -850,6 +899,19 @@ bool ims_service_registration(struct ims_service *svc, uint32_t *gen)
     *gen = svc->registered_gen;
     pthread_mutex_unlock(&svc->lock);
     return r;
+}
+
+void ims_service_registration_info(struct ims_service *svc,
+                                   struct ims_service_reg_info *out)
+{
+    memset(out, 0, sizeof(*out));
+    if (!svc)
+        return;
+    pthread_mutex_lock(&svc->lock);
+    *out = svc->info;
+    out->registered = svc->registered;
+    out->generation = svc->registered_gen;
+    pthread_mutex_unlock(&svc->lock);
 }
 
 unsigned ims_service_aka_keys_anomalies(struct ims_service *svc)

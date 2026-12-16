@@ -260,7 +260,19 @@ void ue_up_unbind_session_psi(struct ue_up_ctx *up, int psi);
  */
 int ue_up_send_uplink(struct ue_up_ctx *up,
                        const uint8_t *ip_packet, size_t len);
-/* psi 0: the bound internal session (the IMS PDU), if any. */
+/*
+ * ue_up_send_internal_uplink(): the session's user plane is released
+ * (5GMM-IDLE, or a radio loss): the packet is dropped, and only the fact
+ * that the session has uplink data is latched, which asks for a service
+ * request. The bytes are not kept: what leaves once the user plane is up
+ * again is whatever the sender sends then.
+ */
+#define UE_UP_UL_LATCHED (-2)
+
+/* psi 0: the bound internal session (the IMS PDU), if any. Returns 0 when
+ * the packet went to the RAN transport, UE_UP_UL_LATCHED (above), -1 when
+ * it was dropped (no such session, no transport, RLS link not connected,
+ * socket send failed). */
 int ue_up_send_internal_uplink(struct ue_up_ctx *up,
                                int psi,
                                const uint8_t *ip_packet, size_t len);

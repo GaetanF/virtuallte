@@ -135,6 +135,7 @@ struct ims_service {
     uint32_t registered_gen;    /* bumped on every change of `registered` */
     bool mo_identity;       /* registered with an identity for MO requests */
     unsigned aka_keys_anomalies;  /* 401s that carried CK/IK */
+    struct ims_service_reg_info info;   /* counters, published each cycle */
     int init_rc;
     bool init_done;
     struct ims_pdu_state pdu;
@@ -162,6 +163,7 @@ struct ims_service {
     unsigned seen_pdu_gen;
     struct ims_pdu_state bound;
     struct ims_mo_ctx mo_ctx[IMS_SMS_QUEUE_SIZE];
+    unsigned local_send_failures;
 
     struct ims_voice voice;
 };

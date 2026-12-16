@@ -461,6 +461,65 @@ static void test_backoff(void)
     assert(!ims_reg_is_registered(&reg) && reg.n_service_routes == 0);
 }
 
+/*
+ * A REGISTER that never left the UE is no failed transaction: no failure is
+ * counted, a valid binding stays, and the same step comes back a short,
+ * fixed delay later. A de-REGISTER that cannot leave ends locally.
+ */
+static void test_local_send_failure(void)
+{
+    struct ims_reg_identity id = identity();
+    struct ims_registration reg;
+    struct ims_reg_request req;
+    struct ims_reg_response r = response(200, 3600);
+    char call_id[64];
+    uint64_t at, refresh;
+
+    /* Initial: back to an initial attempt, no failure counted. */
+    ims_reg_init(&reg, &id);
+    assert(ims_reg_start(&reg, IP, 5062, 1000) == IMS_REG_EV_SEND);
+    assert(ims_reg_on_local_failure(&reg, 1000) == IMS_REG_EV_FAILED);
+    assert(reg.failures == 0 && !ims_reg_is_registered(&reg));
+    assert(ims_reg_next_deadline(&reg, &at) &&
+           at == 1000 + IMS_REG_LOCAL_RETRY_MS);
+    assert(ims_reg_tick(&reg, at - 1) == IMS_REG_EV_NONE);
+    assert(ims_reg_tick(&reg, at) == IMS_REG_EV_SEND);
+    assert(reg.state == IMS_REG_REGISTERING && reg.failures == 0);
+
+    /* Twice in a row: still nothing counted, the delay does not grow. */
+    assert(ims_reg_on_local_failure(&reg, at) == IMS_REG_EV_FAILED);
+    assert(reg.failures == 0);
+    assert(ims_reg_next_deadline(&reg, &refresh) &&
+           refresh == at + IMS_REG_LOCAL_RETRY_MS);
+    assert(ims_reg_tick(&reg, refresh) == IMS_REG_EV_SEND);
+    assert(ims_reg_on_response(&reg, &r, refresh) == IMS_REG_EV_REGISTERED);
+
+    /* Refresh: the binding stays, the refresh is due again shortly. */
+    refresh = reg.refresh_at_ms;
+    assert(ims_reg_tick(&reg, refresh) == IMS_REG_EV_SEND);
+    assert(ims_reg_build_request(&reg, &req) == 0);
+    snprintf(call_id, sizeof(call_id), "%s", req.req.call_id);
+    assert(ims_reg_on_local_failure(&reg, refresh) == IMS_REG_EV_NONE);
+    assert(ims_reg_is_registered(&reg) && reg.state == IMS_REG_REGISTERED);
+    assert(reg.failures == 0 && reg.n_service_routes == r.n_service_routes);
+    assert(ims_reg_next_deadline(&reg, &at) &&
+           at == refresh + IMS_REG_LOCAL_RETRY_MS);
+    assert(ims_reg_tick(&reg, at) == IMS_REG_EV_SEND);
+    assert(reg.state == IMS_REG_REFRESHING);
+    assert(ims_reg_build_request(&reg, &req) == 0);
+    assert(!strcmp(req.req.call_id, call_id));        /* the same binding */
+
+    /* De-registration: ends locally. */
+    assert(ims_reg_on_response(&reg, &r, at) == IMS_REG_EV_REGISTERED);
+    assert(ims_reg_stop(&reg, at) == IMS_REG_EV_SEND);
+    assert(ims_reg_on_local_failure(&reg, at) == IMS_REG_EV_DEREGISTERED);
+    assert(reg.state == IMS_REG_IDLE && !ims_reg_is_registered(&reg));
+
+    /* Nothing in flight: nothing to do. */
+    assert(ims_reg_on_local_failure(&reg, at) == IMS_REG_EV_NONE);
+    assert(reg.state == IMS_REG_IDLE);
+}
+
 static void test_challenge_loop_and_mac(void)
 {
     struct ims_reg_identity id = identity();
@@ -819,6 +878,7 @@ int main(void)
     test_pau_lifecycle();
     test_build_and_refresh_timing();
     test_backoff();
+    test_local_send_failure();
     test_challenge_loop_and_mac();
     test_deregistration();
     test_sms_addressing();

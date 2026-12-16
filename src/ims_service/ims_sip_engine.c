@@ -152,6 +152,29 @@ static void eng_resolve(pjsip_resolver_t *resolver, pj_pool_t *pool,
 /* custom datagram transport                                                 */
 /* ------------------------------------------------------------------------ */
 
+/* Kept on a request's tx data, in the engine module's slot: a transmission
+ * of it left the UE. */
+#define TDATA_LEFT ((uintptr_t)1)
+
+/*
+ * The UAC transaction whose first transmission this is, or NULL. On that
+ * path only (the transaction still in its Null state, before Calling), the
+ * transaction layer attaches itself to the tx data; retransmissions, ACKs
+ * and responses go out without it.
+ */
+static pjsip_transaction *first_uac_send(pjsip_tx_data *tdata)
+{
+    pjsip_transaction *tsx;
+
+    if (!tdata->msg || tdata->msg->type != PJSIP_REQUEST_MSG)
+        return NULL;
+    tsx = tdata->mod_data[pjsip_tsx_layer_instance()->id];
+    if (!tsx || tsx->role != PJSIP_ROLE_UAC ||
+        tsx->state != PJSIP_TSX_STATE_NULL)
+        return NULL;
+    return tsx;
+}
+
 static pj_status_t tp_send_msg(pjsip_transport *transport,
                                pjsip_tx_data *tdata,
                                const pj_sockaddr_t *remote,
@@ -163,27 +186,50 @@ static pj_status_t tp_send_msg(pjsip_transport *transport,
     struct ims_sip_engine *eng = tp->eng;
     uint8_t packet[IMS_SIP_MAX_PKT + 64];
     long payload_len = (long)(tdata->buf.cur - tdata->buf.start);
-    int packet_len;
+    pjsip_transaction *first;
+    int packet_len, rc = -1;
 
     PJ_UNUSED_ARG(remote);
     PJ_UNUSED_ARG(addr_len);
     PJ_UNUSED_ARG(token);
     PJ_UNUSED_ARG(callback);
 
-    if (payload_len <= 0 || payload_len > IMS_SIP_MAX_PKT)
-        return PJ_ETOOBIG;
-    packet_len = ims_ip_build_udp_ipv4(packet, sizeof(packet),
-                                       eng->local_ip, eng->peer_ip,
-                                       eng->local_port, eng->peer_port,
-                                       (const uint8_t *)tdata->buf.start,
-                                       (size_t)payload_len);
-    if (packet_len <= 0)
-        return PJ_EINVAL;
-    LOG_TRC(IMS, "IMS SIP TX %ld bytes:\n%.*s", payload_len,
-            (int)payload_len, tdata->buf.start);
-    if (eng->tx_cb)
-        eng->tx_cb(packet, (size_t)packet_len, eng->tx_user);
+    if (!eng)
+        return PJ_EINVALIDOP;
+    first = first_uac_send(tdata);
+    if (first)          /* a request sent again in a new transaction */
+        tdata->mod_data[eng->mod.id] = NULL;
+    if (payload_len > 0 && payload_len <= IMS_SIP_MAX_PKT) {
+        packet_len = ims_ip_build_udp_ipv4(packet, sizeof(packet),
+                                           eng->local_ip, eng->peer_ip,
+                                           eng->local_port, eng->peer_port,
+                                           (const uint8_t *)tdata->buf.start,
+                                           (size_t)payload_len);
+        if (packet_len > 0) {
+            LOG_TRC(IMS, "IMS SIP TX %ld bytes:\n%.*s", payload_len,
+                    (int)payload_len, tdata->buf.start);
+            rc = eng->tx_cb ? eng->tx_cb(packet, (size_t)packet_len,
+                                         eng->tx_user)
+                            : -1;
+        }
+    }
+    if (rc == 0 && tdata->msg && tdata->msg->type == PJSIP_REQUEST_MSG)
+        tdata->mod_data[eng->mod.id] = (void *)TDATA_LEFT;
     /* Synchronous: never invoke the completion callback (PoC finding). */
+    if (rc >= 0)
+        return PJ_SUCCESS;
+    if (first) {
+        /* Never left: PJSIP ends the transaction at once, a local send
+         * failure (ims_sip_tsx_result). */
+        LOG_DBG(IMS, "IMS SIP %.*s not sent: refused by the IMS uplink",
+                (int)first->method.name.slen, first->method.name.ptr);
+        return PJ_ENOTSUP;
+    }
+    /* A retransmission, an ACK or a response that could not leave: lost like
+     * a datagram on the way. An error here would end the transaction, which
+     * keeps its own timers instead. */
+    LOG_DBG(IMS, "IMS SIP datagram not sent (refused by the IMS uplink), "
+            "left to the retransmission timers");
     return PJ_SUCCESS;
 }
 
@@ -304,17 +350,81 @@ static struct ims_uac *uac_alloc(struct ims_sip_engine *eng)
     return NULL;
 }
 
-static void uac_deliver(struct ims_uac *slot, int status, pjsip_msg *msg)
+static void uac_deliver(struct ims_uac *slot, const struct ims_sip_result *res,
+                        const struct ims_sip_msg *view)
 {
-    struct ims_sip_msg view;
     ims_sip_engine_resp_cb cb = slot->cb;
     void *ud = slot->user_data;
 
     slot->done = true;
+    if (slot->sending) {
+        /* Ended inside ims_sip_engine_send(): its return value says it. */
+        slot->ended_while_sending = true;
+        return;
+    }
     if (!cb)
         return;
-    view.msg = msg;
-    cb(ud, status, msg ? &view : NULL);
+    cb(ud, res, view && view->msg ? view : NULL);
+}
+
+static bool tsx_left(const struct ims_sip_engine *eng,
+                     const pjsip_transaction *tsx)
+{
+    return tsx->last_tx &&
+           ((uintptr_t)tsx->last_tx->mod_data[eng->mod.id] & TDATA_LEFT);
+}
+
+bool ims_sip_tsx_result(const struct ims_sip_engine *eng,
+                        const pjsip_transaction *tsx, const pjsip_event *e,
+                        struct ims_sip_result *res, struct ims_sip_msg *view)
+{
+    int prev;
+
+    memset(res, 0, sizeof(*res));
+    view->msg = NULL;
+    if (!eng || tsx->role != PJSIP_ROLE_UAC || e->type != PJSIP_EVENT_TSX_STATE)
+        return false;
+    /* An end is a move out of Null, Calling or Proceeding (RFC 3261
+     * §17.1.1.2, §17.1.2.2; PJSIP names "Trying" Calling too): what follows
+     * Completed (Timer D, K) ends nothing more. */
+    prev = e->body.tsx_state.prev_state;
+    if (prev > PJSIP_TSX_STATE_PROCEEDING)
+        return false;
+    res->invite = tsx->method.id == PJSIP_INVITE_METHOD;
+    res->provisional = prev == PJSIP_TSX_STATE_PROCEEDING;
+
+    if (e->body.tsx_state.type == PJSIP_EVENT_RX_MSG) {
+        pjsip_msg *msg = e->body.tsx_state.src.rdata->msg_info.msg;
+
+        if (!msg || msg->type != PJSIP_RESPONSE_MSG ||
+            msg->line.status.code < 200)
+            return false;
+        res->outcome = IMS_SIP_OUTCOME_RESPONSE;
+        res->status = msg->line.status.code;
+        res->sent = true;
+        view->msg = msg;
+        return true;
+    }
+    if (tsx->state != PJSIP_TSX_STATE_TERMINATED)
+        return false;
+    /* Classified by the event, never by the status PJSIP sets (408, 503). */
+    res->sent = tsx_left(eng, tsx);
+    switch (e->body.tsx_state.type) {
+    case PJSIP_EVENT_TIMER:
+        res->outcome = IMS_SIP_OUTCOME_TIMEOUT;
+        break;
+    case PJSIP_EVENT_TRANSPORT_ERROR:
+        /* Our transport has no socket: an error is a refusal of the uplink,
+         * and a refused retransmission never reaches PJSIP (tp_send_msg).
+         * Only a request that left can meet a transport error. */
+        res->outcome = res->sent ? IMS_SIP_OUTCOME_TRANSPORT
+                                 : IMS_SIP_OUTCOME_LOCAL;
+        break;
+    default:            /* pjsip_tsx_terminate(): the UE's own decision */
+        res->outcome = IMS_SIP_OUTCOME_ABANDONED;
+        break;
+    }
+    return true;
 }
 
 /* ------------------------------------------------------------------------ */
@@ -324,6 +434,8 @@ static void uac_deliver(struct ims_uac *slot, int status, pjsip_msg *msg)
 static void on_tsx_state(pjsip_transaction *tsx, pjsip_event *event)
 {
     struct ims_sip_engine *eng = engine_of_mod(tsx->tsx_user);
+    struct ims_sip_result res;
+    struct ims_sip_msg view;
     struct ims_uac *slot;
 
     if (!eng || tsx->role != PJSIP_ROLE_UAC)
@@ -332,17 +444,17 @@ static void on_tsx_state(pjsip_transaction *tsx, pjsip_event *event)
     if (!slot)
         return;
 
-    if (!slot->done && tsx->status_code >= 200 &&
-        event->type == PJSIP_EVENT_TSX_STATE &&
-        event->body.tsx_state.type == PJSIP_EVENT_RX_MSG) {
-        pjsip_rx_data *rdata = event->body.tsx_state.src.rdata;
-        uac_deliver(slot, rdata->msg_info.msg->line.status.code,
-                    rdata->msg_info.msg);
-    }
+    if (!slot->done && ims_sip_tsx_result(eng, tsx, event, &res, &view))
+        uac_deliver(slot, &res, &view);
     if (tsx->state == PJSIP_TSX_STATE_TERMINATED ||
         tsx->state == PJSIP_TSX_STATE_DESTROYED) {
-        if (!slot->done)
-            uac_deliver(slot, 0, NULL);
+        if (!slot->done) {
+            memset(&res, 0, sizeof(res));
+            res.outcome = IMS_SIP_OUTCOME_ABANDONED;
+            res.invite = tsx->method.id == PJSIP_INVITE_METHOD;
+            res.sent = tsx_left(eng, tsx);
+            uac_deliver(slot, &res, NULL);
+        }
         slot->in_use = false;
         slot->tsx = NULL;
     }
@@ -691,6 +803,7 @@ int ims_sip_engine_send(struct ims_sip_engine *eng,
     pjsip_method method;
     pj_str_t target, from, to, contact, call_id, mname;
     struct ims_uac *slot;
+    pj_status_t status;
 
     if (!eng || !eng->tp || !req || !req->method || !req->request_uri ||
         !req->from_uri || !req->to_uri)
@@ -736,13 +849,23 @@ int ims_sip_engine_send(struct ims_sip_engine *eng,
     slot->tsx = tsx;
     slot->cb = cb;
     slot->user_data = user_data;
-    if (pjsip_tsx_send_msg(tsx, tdata) != PJ_SUCCESS) {
+    slot->sending = true;
+    status = pjsip_tsx_send_msg(tsx, tdata);
+    slot->sending = false;
+    if (slot->ended_while_sending) {
+        /* PJSIP ended it from within the send (on_tsx_state freed the slot):
+         * the first transmission was refused, nothing left the UE. */
+        slot->cb = NULL;
+        return IMS_SIP_SEND_REFUSED;
+    }
+    if (status != PJ_SUCCESS) {
         /* The transaction owns tdata now; terminating it reports nothing
          * because the slot is cleared first. */
         slot->cb = NULL;
         slot->done = true;
         pjsip_tsx_terminate(tsx, PJSIP_SC_INTERNAL_SERVER_ERROR);
         slot->in_use = false;
+        slot->tsx = NULL;
         return -1;
     }
     return 0;
