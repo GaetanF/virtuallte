@@ -1104,6 +1104,22 @@ enum ims_reg_event ims_reg_on_response(struct ims_registration *reg,
         return IMS_REG_EV_FLOW_FAILED;
     }
 
+    /* 503 with a Retry-After not above Timer F to a re-REGISTER
+     * (24229a.txt:5377-5384): a reregistration to the same P-CSCF may be
+     * attempted once it elapsed. The binding is not voided: it stays in
+     * use, and the refresh comes again after the Retry-After, unless the
+     * binding expires first. Not counted. */
+    if (reg->state == IMS_REG_REFRESHING && rsp->status == 503 &&
+        rsp->has_retry_after &&
+        (uint64_t)rsp->retry_after_s * 1000u <= IMS_SIP_TIMER_F_MS) {
+        reg->state = IMS_REG_REGISTERED;
+        reg->refresh_at_ms = now_ms + retry_after_wait_ms(reg, rsp->retry_after_s);
+        reg->attempt_cls = IMS_REG_CLASS_TEMPORARY;
+        LOG_INF(IMS, "IMS SIP re-REGISTER answered 503 (Retry-After %u s): "
+                "the binding kept, refresh again after it", rsp->retry_after_s);
+        return IMS_REG_EV_NONE;
+    }
+
     /* 403, 408, 500 or 504 to a re-REGISTER (24229a.txt:5350): an initial
      * registration at once, on a new Call-ID, after a Retry-After if one
      * came (24229a.txt:5137). The text does not void the binding: it stays

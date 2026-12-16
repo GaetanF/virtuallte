@@ -718,11 +718,13 @@ static void test_register_failure_reason(void)
     assert(ims_reg_tick(&reg, reg.refresh_at_ms) == IMS_REG_EV_SEND);
     r = response(503, 0);
     r.has_retry_after = true;
-    r.retry_after_s = 7;
+    /* Above Timer F: lost, its reason kept (at or below it a refresh keeps
+     * its binding: test_503_short_retry_after_to_refresh_keeps_binding). */
+    r.retry_after_s = 40;
     assert(ims_reg_on_response(&reg, &r, 0) == IMS_REG_EV_FAILED);
     assert(reg.loss.reason == IMS_REG_LOSS_UNAVAILABLE &&
            reg.loss.status == 503 && reg.loss.has_retry_after &&
-           reg.loss.retry_after_s == 7);
+           reg.loss.retry_after_s == 40);
 
     /* Another final answer (a 403 to a refresh now starts an initial
      * registration at once, the binding kept: see the re-REGISTER tests;
@@ -2946,9 +2948,50 @@ static void test_rereg_timer_f_flow_failed(void)
     printf("test_rereg_timer_f_flow_failed: ok\n");
 }
 
+/*
+ * 503 with a Retry-After not above Timer F to a re-REGISTER (24229a.txt:
+ * 5377-5384): a reregistration to the same P-CSCF after it. The binding is
+ * kept meanwhile (as for a 500, 24229a.txt:5350, which keeps it while its
+ * initial registration runs); nothing counted. Above Timer F: lost at once.
+ */
+static void test_503_short_retry_after_to_refresh_keeps_binding(void)
+{
+    struct ims_registration reg;
+    struct ims_reg_request req;
+    struct ims_reg_response r = response(503, 0);
+    char cid[64];
+    uint64_t at;
+
+    registered(&reg, 0, cid);
+    ims_reg_set_random(&reg, draw_min, NULL);
+    assert(ims_reg_tick(&reg, T_REFRESH) == IMS_REG_EV_SEND);
+    r.has_retry_after = true;
+    r.retry_after_s = 32;
+    assert(ims_reg_on_response(&reg, &r, T_REFRESH) == IMS_REG_EV_NONE);
+    assert(ims_reg_is_registered(&reg) && reg.failures == 0);
+    assert(reg.n_service_routes == 1 && reg.loss.reason == IMS_REG_LOSS_NONE);
+    assert(ims_reg_next_deadline(&reg, &at) && at == T_REFRESH + 32000);
+    assert(ims_reg_tick(&reg, at - 1) == IMS_REG_EV_NONE);
+    assert(ims_reg_tick(&reg, at) == IMS_REG_EV_SEND);
+    assert(ims_reg_build_request(&reg, &req) == 0);
+    assert(!strcmp(req.req.call_id, cid));          /* a reregistration */
+    r = response(200, 3600);
+    assert(ims_reg_on_response(&reg, &r, at) == IMS_REG_EV_REGISTERED);
+
+    registered(&reg, 0, cid);
+    assert(ims_reg_tick(&reg, T_REFRESH) == IMS_REG_EV_SEND);
+    r = response(503, 0);
+    r.has_retry_after = true;
+    r.retry_after_s = 33;
+    assert(ims_reg_on_response(&reg, &r, T_REFRESH) == IMS_REG_EV_FAILED);
+    assert(!ims_reg_is_registered(&reg));
+    printf("test_503_short_retry_after_to_refresh_keeps_binding: ok\n");
+}
+
 int main(void)
 {
     test_rereg_timer_f_flow_failed();
+    test_503_short_retry_after_to_refresh_keeps_binding();
     test_t3525_blocks_refresh_as_temporary_pure();
     test_fact_refresh_due();
     test_fact_register_in_flight();
