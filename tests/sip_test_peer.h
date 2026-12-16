@@ -2,16 +2,34 @@
 #define SIP_TEST_PEER_H
 
 /*
- * Minimal fake P-CSCF for IMS service tests. It sits on the service's tx
- * callback (datagrams the UE sends on the internal IMS PDU) and injects
- * crafted SIP back through ims_service_receive_ip(), exactly like the RLS rx
- * path would. Header-only so each test binary stays a single translation unit
- * plus the code under test.
+ * Fake P-CSCF for IMS service tests. It sits on the service's tx callback
+ * (datagrams the UE sends on the internal IMS PDU) and injects crafted SIP
+ * back through ims_service_receive_ip(), exactly like the RLS rx path would.
+ * Header-only so each test binary stays a single translation unit plus the
+ * code under test.
+ *
+ * Two ways to answer:
+ *   - by hand (the default): every datagram is queued, the test takes it
+ *     with peer_wait() and answers with peer_respond();
+ *   - scripted: peer_script() rules answer requests as they arrive, on the
+ *     sender's thread (the IMS worker), each rule for a number of new
+ *     transactions of a method. Datagrams are still queued for peer_wait().
+ *
+ * Whatever answers, every request is recorded per transaction, keyed on its
+ * method and top Via branch (RFC 3261 §17.1.3): a retransmission (same
+ * branch) counts as one more send of the same transaction, never as a new
+ * one, and a retransmission of an answered request gets the same answer
+ * again (§17.2.2).
+ *
+ * The peer is not bound to an ims_service: peer_init_detached() and a
+ * `deliver` hook put it behind another transport (a scripted gNB's user
+ * plane), peer_tx() taking the UE's IPv4/UDP datagrams.
  */
 
 #include <assert.h>
 #include <pthread.h>
 #include <stdarg.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -25,6 +43,9 @@
 #define PEER_MAX_MSG 8192
 #define PEER_FN static __attribute__((unused))
 #define PEER_QUEUE   32
+#define PEER_RULES   8
+#define PEER_TXNS    256
+#define PEER_SENT    4
 
 struct peer_msg {
     char text[PEER_MAX_MSG];
@@ -32,6 +53,62 @@ struct peer_msg {
     uint16_t src_port;
     uint16_t dst_port;
     uint8_t dst_ip[4];
+};
+
+/* What a rule does with a new transaction of its method. */
+enum peer_act {
+    /* REGISTER: challenge (peer_set_challenge) or store the binding and
+     * answer 200; Expires 0 removes it. SUBSCRIBE: 200 and the dialog is
+     * kept for peer_send_notify(). Any other method but INVITE: 200. */
+    PEER_ACT_ACCEPT = 1,
+    /* Answer `code` with the headers the rule asks for. */
+    PEER_ACT_RESPOND,
+    /* No answer: the UE retransmits until its transaction times out. */
+    PEER_ACT_SILENT,
+};
+
+struct peer_rule {
+    const char *method;      /* "REGISTER", "MESSAGE", ...; NULL: any */
+    int count;               /* transactions served; 0: until cleared */
+    enum peer_act act;
+    int code;                /* PEER_ACT_RESPOND */
+    bool has_retry_after;
+    unsigned retry_after_s;  /* Retry-After (RFC 3261 §20.33) */
+    unsigned min_expires_s;  /* 423: Min-Expires (§20.23) */
+    const char *contact;     /* 305: the proxy to use, a Contact value */
+    /* 504 with the restoration body (TS 24.229 §5.1.2A.1.6, 24229a.txt:
+     * 5936-5948): P-Asserted-Identity set to the Service-Route the peer
+     * gave, Content-Type application/3gpp-ims+xml, <ims-3gpp version="1">
+     * <alternative-service> with type "restoration" and action
+     * "initial-registration" (schema 24229a.txt:13955-13990). */
+    bool restoration;
+    unsigned expires_s;      /* ACCEPT: lifetime granted; 0: the request's */
+};
+
+/* One transaction of the UE, as the peer saw it. */
+struct peer_txn {
+    char method[16];
+    char call_id[128];
+    char branch[96];
+    unsigned cseq;
+    unsigned sends;          /* datagrams, retransmissions included */
+    uint64_t first_ms, last_ms;    /* test_now_ms() at the first, last send */
+    int answer;              /* status code sent, 0: none (yet) */
+};
+
+struct peer_rule_slot {
+    struct peer_rule r;
+    char method[16];
+    char contact[128];
+    int left;                /* transactions still to serve; -1: no limit */
+    bool used;
+};
+
+struct peer_sent {
+    int txn;                 /* index in txn[], -1: empty */
+    size_t len;
+    uint16_t dst_port;
+    char text[PEER_MAX_MSG];
 };
 
 struct sip_peer {
@@ -45,83 +122,48 @@ struct sip_peer {
     /* Optional hook for non-SIP datagrams (RTP); return 1 when consumed. */
     int (*raw_hook)(void *ud, const struct ims_udp_packet *udp);
     void *raw_ud;
+    /* Where the peer's IPv4/UDP datagrams go; NULL: ims_service_receive_ip
+     * on svc. Called without the peer's lock. */
+    void (*deliver)(void *ud, const uint8_t *packet, size_t len);
+    void *deliver_ud;
+
+    /* ---- script and state, under lock ---- */
+    struct peer_rule_slot rules[PEER_RULES];
+    struct peer_txn txn[PEER_TXNS];
+    int n_txn;
+    bool txn_overflow;       /* more transactions than recorded: counts void */
+    struct peer_sent sent[PEER_SENT];
+    int sent_next;
+    /* What ACCEPT gives on a REGISTER's 200. */
+    char service_route[256];
+    char pau[256];
+    /* The binding the last accepted REGISTER stored. */
+    bool bound;
+    char binding_contact[256];
+    char binding_call_id[128];
+    unsigned binding_expires;
+    /* Challenge: REGISTERs not carrying the current nonce are answered 401
+     * with `www` (the digest is not checked: the tests do it). */
+    bool auth_on, nonce_known;
+    char www[512];
+    char nonce[128];
+    /* The reg-event subscription the last accepted SUBSCRIBE made. */
+    bool sub_on;
+    char sub_call_id[128];
+    char sub_from[384];      /* the peer's side (SUBSCRIBE To, with our tag) */
+    char sub_to[384];        /* the UE's side (SUBSCRIBE From, with its tag) */
+    char sub_target[256];    /* the UE's Contact URI */
+    unsigned sub_cseq;
+    unsigned sub_expires;
+    unsigned notify_seq;
 };
 
-PEER_FN int peer_tx(const uint8_t *packet, size_t len, void *ud)
+PEER_FN uint64_t test_now_ms(void)
 {
-    struct sip_peer *p = ud;
-    struct ims_udp_packet udp;
-    struct peer_msg *m;
+    struct timespec ts;
 
-    if (ims_ip_parse_udp_ipv4(packet, len, &udp) != 0)
-        return -1;
-    if (p->raw_hook && udp.dst_port != 5060 && p->raw_hook(p->raw_ud, &udp))
-        return 0;
-    pthread_mutex_lock(&p->lock);
-    if (((p->tail + 1) % PEER_QUEUE) != p->head && udp.payload_len < PEER_MAX_MSG) {
-        m = &p->q[p->tail];
-        memcpy(m->text, udp.payload, udp.payload_len);
-        m->text[udp.payload_len] = '\0';
-        m->len = udp.payload_len;
-        m->src_port = udp.src_port;
-        m->dst_port = udp.dst_port;
-        memcpy(m->dst_ip, udp.dst_ip, 4);
-        p->tail = (p->tail + 1) % PEER_QUEUE;
-        pthread_cond_broadcast(&p->cond);
-    }
-    pthread_mutex_unlock(&p->lock);
-    return 0;
-}
-
-PEER_FN void peer_init(struct sip_peer *p, struct ims_service *svc)
-{
-    static const uint8_t ue[4] = {10, 60, 0, 2};
-    static const uint8_t pcscf[4] = {10, 60, 0, 1};
-
-    memset(p, 0, sizeof(*p));
-    pthread_mutex_init(&p->lock, NULL);
-    pthread_cond_init(&p->cond, NULL);
-    memcpy(p->ue_ip, ue, 4);
-    memcpy(p->pcscf_ip, pcscf, 4);
-    p->svc = svc;
-    ims_service_set_tx_callback(svc, peer_tx, p);
-}
-
-PEER_FN void peer_activate(struct sip_peer *p)
-{
-    ims_service_set_pdu_active(p->svc, true, p->ue_ip, true, p->pcscf_ip);
-}
-
-/* Wait for the next datagram whose text starts with `prefix` (NULL: any).
- * Others are discarded. Returns 0 on success, -1 on timeout. */
-PEER_FN int peer_wait(struct sip_peer *p, const char *prefix, int timeout_ms,
-                     struct peer_msg *out)
-{
-    struct timespec dl;
-
-    clock_gettime(CLOCK_REALTIME, &dl);
-    dl.tv_sec += timeout_ms / 1000;
-    dl.tv_nsec += (long)(timeout_ms % 1000) * 1000000L;
-    if (dl.tv_nsec >= 1000000000L) {
-        dl.tv_sec++;
-        dl.tv_nsec -= 1000000000L;
-    }
-    pthread_mutex_lock(&p->lock);
-    for (;;) {
-        while (p->head != p->tail) {
-            struct peer_msg *m = &p->q[p->head];
-            p->head = (p->head + 1) % PEER_QUEUE;
-            if (!prefix || !strncmp(m->text, prefix, strlen(prefix))) {
-                *out = *m;
-                pthread_mutex_unlock(&p->lock);
-                return 0;
-            }
-        }
-        if (pthread_cond_timedwait(&p->cond, &p->lock, &dl) != 0) {
-            pthread_mutex_unlock(&p->lock);
-            return -1;
-        }
-    }
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
 }
 
 /* Header value (first occurrence, compact forms not handled). */
@@ -167,7 +209,7 @@ PEER_FN int sip_hdr_count(const char *msg, const char *name)
     return n;
 }
 
-static const uint8_t *sip_body(const struct peer_msg *m, size_t *len)
+PEER_FN const uint8_t *sip_body(const struct peer_msg *m, size_t *len)
 {
     const char *sep = strstr(m->text, "\r\n\r\n");
 
@@ -212,6 +254,29 @@ PEER_FN int sip_param(const char *hval, const char *param, char *out, size_t cap
     return 0;
 }
 
+/* The URI inside <...> of a name-addr, or the value up to ';'. */
+PEER_FN void sip_uri_of(const char *v, char *out, size_t cap)
+{
+    const char *lt = strchr(v, '<');
+    const char *gt = lt ? strchr(lt, '>') : NULL;
+    size_t n;
+
+    if (lt && gt) {
+        v = lt + 1;
+        n = (size_t)(gt - v);
+    } else {
+        n = strcspn(v, "; \r\n");
+    }
+    if (n >= cap)
+        n = cap - 1;
+    memcpy(out, v, n);
+    out[n] = '\0';
+}
+
+/* ------------------------------------------------------------------------ */
+/* datagrams out                                                             */
+/* ------------------------------------------------------------------------ */
+
 /* Inject raw SIP text from the P-CSCF to the UE. */
 PEER_FN void peer_inject_bytes(struct sip_peer *p, const uint8_t *data,
                               size_t len, uint16_t src_port, uint16_t dst_port)
@@ -221,6 +286,10 @@ PEER_FN void peer_inject_bytes(struct sip_peer *p, const uint8_t *data,
                                   src_port, dst_port, data, len);
 
     assert(n > 0);
+    if (p->deliver) {
+        p->deliver(p->deliver_ud, pkt, (size_t)n);
+        return;
+    }
     assert(ims_service_receive_ip(p->svc, 2, pkt, (size_t)n) == 0);
 }
 
@@ -229,22 +298,21 @@ PEER_FN void peer_inject(struct sip_peer *p, const char *sip)
     peer_inject_bytes(p, (const uint8_t *)sip, strlen(sip), 5060, 5062);
 }
 
-/* Build a response to `req` with extra headers and optional body. */
-PEER_FN void peer_respond(struct sip_peer *p, const struct peer_msg *req,
-                         int code, const char *reason, const char *extra,
-                         const char *ctype, const uint8_t *body,
-                         size_t body_len)
+/* A response to the request `req` (its text) into out; returns its length. */
+static size_t peer_build_response(const char *req, int code, const char *reason,
+                                  const char *extra, const char *ctype,
+                                  const uint8_t *body, size_t body_len,
+                                  char *out, size_t cap)
 {
     char via[512], from[512], to[512], callid[256], cseq[128];
-    char out[PEER_MAX_MSG];
     int n;
 
-    sip_hdr(req->text, "Via", via, sizeof(via));
-    sip_hdr(req->text, "From", from, sizeof(from));
-    sip_hdr(req->text, "To", to, sizeof(to));
-    sip_hdr(req->text, "Call-ID", callid, sizeof(callid));
-    sip_hdr(req->text, "CSeq", cseq, sizeof(cseq));
-    n = snprintf(out, sizeof(out),
+    sip_hdr(req, "Via", via, sizeof(via));
+    sip_hdr(req, "From", from, sizeof(from));
+    sip_hdr(req, "To", to, sizeof(to));
+    sip_hdr(req, "Call-ID", callid, sizeof(callid));
+    sip_hdr(req, "CSeq", cseq, sizeof(cseq));
+    n = snprintf(out, cap,
                  "SIP/2.0 %d %s\r\nVia: %s\r\nFrom: %s\r\nTo: %s%s\r\n"
                  "Call-ID: %s\r\nCSeq: %s\r\n%s%s%s%s"
                  "Content-Length: %zu\r\n\r\n",
@@ -253,18 +321,566 @@ PEER_FN void peer_respond(struct sip_peer *p, const struct peer_msg *req,
                  callid, cseq, extra ? extra : "",
                  ctype ? "Content-Type: " : "", ctype ? ctype : "",
                  ctype ? "\r\n" : "", body_len);
-    assert(n > 0 && (size_t)n + body_len < sizeof(out));
+    assert(n > 0 && (size_t)n + body_len < cap);
     if (body_len)
         memcpy(out + n, body, body_len);
-    peer_inject_bytes(p, (const uint8_t *)out, (size_t)n + body_len, 5060, 5062);
+    return (size_t)n + body_len;
 }
 
-PEER_FN uint64_t test_now_ms(void)
+/* Build a response to `req` with extra headers and optional body. */
+PEER_FN void peer_respond(struct sip_peer *p, const struct peer_msg *req,
+                         int code, const char *reason, const char *extra,
+                         const char *ctype, const uint8_t *body,
+                         size_t body_len)
 {
-    struct timespec ts;
+    char out[PEER_MAX_MSG];
+    size_t n = peer_build_response(req->text, code, reason, extra, ctype, body,
+                                   body_len, out, sizeof(out));
 
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
+    peer_inject_bytes(p, (const uint8_t *)out, n, 5060, 5062);
+}
+
+/* ------------------------------------------------------------------------ */
+/* scripted answers (under lock)                                             */
+/* ------------------------------------------------------------------------ */
+
+static const char *peer_reason(int code)
+{
+    switch (code) {
+    case 200: return "OK";
+    case 202: return "Accepted";
+    case 305: return "Use Proxy";
+    case 401: return "Unauthorized";
+    case 403: return "Forbidden";
+    case 404: return "Not Found";
+    case 408: return "Request Timeout";
+    case 423: return "Interval Too Brief";
+    case 481: return "Call/Transaction Does Not Exist";
+    case 489: return "Bad Event";
+    case 500: return "Server Internal Error";
+    case 503: return "Service Unavailable";
+    case 504: return "Server Time-out";
+    default:  return "Error";
+    }
+}
+
+static const char peer_restoration_body[] =
+    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n"
+    "<ims-3gpp version=\"1\"><alternative-service>"
+    "<type>restoration</type><reason>S-CSCF restoration</reason>"
+    "<action>initial-registration</action>"
+    "</alternative-service></ims-3gpp>\r\n";
+
+static int peer_txn_find(struct sip_peer *p, const char *method,
+                         const char *branch)
+{
+    int i;
+
+    for (i = p->n_txn - 1; i >= 0; i--)
+        if (!strcmp(p->txn[i].method, method) &&
+            !strcmp(p->txn[i].branch, branch))
+            return i;
+    return -1;
+}
+
+/* The first rule for `method` with transactions left, consumed by one. */
+static struct peer_rule_slot *peer_rule_take(struct sip_peer *p,
+                                             const char *method)
+{
+    int i;
+
+    for (i = 0; i < PEER_RULES; i++) {
+        struct peer_rule_slot *s = &p->rules[i];
+
+        if (!s->used || s->left == 0)
+            continue;
+        if (s->method[0] && strcmp(s->method, method))
+            continue;
+        if (s->left > 0)
+            s->left--;
+        return s;
+    }
+    return NULL;
+}
+
+/* REGISTER under ACCEPT: challenge, store or remove the binding. */
+static size_t peer_accept_register(struct sip_peer *p,
+                                   const struct peer_rule_slot *s,
+                                   const char *req, char *out, size_t cap,
+                                   int *code)
+{
+    char v[512], nonce[128], resp[128], uri[256], extra[1024];
+    unsigned expires;
+
+    if (p->auth_on) {
+        bool ok = false;
+
+        if (sip_hdr(req, "Authorization", v, sizeof(v)) == 0 &&
+            sip_param(v, "nonce", nonce, sizeof(nonce)) == 0 &&
+            sip_param(v, "response", resp, sizeof(resp)) == 0)
+            ok = p->nonce_known && resp[0] && !strcmp(nonce, p->nonce);
+        if (!ok) {
+            p->nonce_known = true;
+            snprintf(extra, sizeof(extra), "WWW-Authenticate: %s\r\n", p->www);
+            *code = 401;
+            return peer_build_response(req, 401, peer_reason(401), extra,
+                                       NULL, NULL, 0, out, cap);
+        }
+    }
+    if (sip_hdr(req, "Contact", v, sizeof(v)) == 0 &&
+        sip_param(v, "expires", resp, sizeof(resp)) == 0)
+        expires = (unsigned)strtoul(resp, NULL, 10);
+    else if (sip_hdr(req, "Expires", resp, sizeof(resp)) == 0)
+        expires = (unsigned)strtoul(resp, NULL, 10);
+    else
+        expires = 3600;
+    *code = 200;
+    if (expires == 0) {
+        p->bound = false;
+        return peer_build_response(req, 200, "OK", "Expires: 0\r\n", NULL,
+                                   NULL, 0, out, cap);
+    }
+    if (s->r.expires_s)
+        expires = s->r.expires_s;
+    sip_uri_of(v, uri, sizeof(uri));
+    p->bound = true;
+    p->binding_expires = expires;
+    snprintf(p->binding_contact, sizeof(p->binding_contact), "%s", uri);
+    sip_hdr(req, "Call-ID", p->binding_call_id, sizeof(p->binding_call_id));
+    snprintf(extra, sizeof(extra),
+             "Contact: <%s>;expires=%u\r\nService-Route: %s\r\n%s%s%s",
+             uri, expires, p->service_route,
+             p->pau[0] ? "P-Associated-URI: " : "", p->pau,
+             p->pau[0] ? "\r\n" : "");
+    return peer_build_response(req, 200, "OK", extra, NULL, NULL, 0, out, cap);
+}
+
+/* SUBSCRIBE under ACCEPT: 200 and the dialog kept for NOTIFY. */
+static size_t peer_accept_subscribe(struct sip_peer *p,
+                                    const struct peer_rule_slot *s,
+                                    const char *req, char *out, size_t cap)
+{
+    char v[384], extra[512];
+    unsigned expires = 600000;
+
+    if (sip_hdr(req, "Expires", v, sizeof(v)) == 0)
+        expires = (unsigned)strtoul(v, NULL, 10);
+    if (s->r.expires_s)
+        expires = s->r.expires_s;
+    p->sub_on = true;
+    p->sub_expires = expires;
+    p->notify_seq = 0;
+    sip_hdr(req, "Call-ID", p->sub_call_id, sizeof(p->sub_call_id));
+    sip_hdr(req, "From", p->sub_to, sizeof(p->sub_to));
+    sip_hdr(req, "To", v, sizeof(v));
+    snprintf(p->sub_from, sizeof(p->sub_from), "%s%s", v,
+             strstr(v, "tag=") ? "" : ";tag=pcscf1");
+    sip_hdr(req, "Contact", v, sizeof(v));
+    sip_uri_of(v, p->sub_target, sizeof(p->sub_target));
+    sip_hdr(req, "CSeq", v, sizeof(v));
+    p->sub_cseq = (unsigned)strtoul(v, NULL, 10);
+    snprintf(extra, sizeof(extra),
+             "Expires: %u\r\nContact: <sip:%u.%u.%u.%u:5060>\r\n", expires,
+             p->pcscf_ip[0], p->pcscf_ip[1], p->pcscf_ip[2], p->pcscf_ip[3]);
+    return peer_build_response(req, 200, "OK", extra, NULL, NULL, 0, out, cap);
+}
+
+static size_t peer_answer(struct sip_peer *p, const struct peer_rule_slot *s,
+                          const char *method, const char *req, char *out,
+                          size_t cap, int *code)
+{
+    char extra[1024];
+    size_t n = 0;
+
+    if (s->r.act == PEER_ACT_ACCEPT) {
+        if (!strcmp(method, "REGISTER"))
+            return peer_accept_register(p, s, req, out, cap, code);
+        *code = 200;
+        if (!strcmp(method, "SUBSCRIBE"))
+            return peer_accept_subscribe(p, s, req, out, cap);
+        return peer_build_response(req, 200, "OK", NULL, NULL, NULL, 0, out,
+                                   cap);
+    }
+    extra[0] = '\0';
+    if (s->r.has_retry_after)
+        n += (size_t)snprintf(extra + n, sizeof(extra) - n,
+                              "Retry-After: %u\r\n", s->r.retry_after_s);
+    if (s->r.min_expires_s)
+        n += (size_t)snprintf(extra + n, sizeof(extra) - n,
+                              "Min-Expires: %u\r\n", s->r.min_expires_s);
+    if (s->contact[0])
+        n += (size_t)snprintf(extra + n, sizeof(extra) - n, "Contact: %s\r\n",
+                              s->contact);
+    *code = s->r.code;
+    if (s->r.restoration) {
+        snprintf(extra + n, sizeof(extra) - n, "P-Asserted-Identity: %s\r\n",
+                 p->service_route);
+        return peer_build_response(req, s->r.code, peer_reason(s->r.code),
+                                   extra, "application/3gpp-ims+xml",
+                                   (const uint8_t *)peer_restoration_body,
+                                   sizeof(peer_restoration_body) - 1, out, cap);
+    }
+    return peer_build_response(req, s->r.code, peer_reason(s->r.code), extra,
+                               NULL, NULL, 0, out, cap);
+}
+
+/*
+ * A request the UE sent: record its transaction, and when a rule serves it,
+ * build the answer into out (returns its length, 0: no answer now).
+ */
+static size_t peer_on_request(struct sip_peer *p, const struct peer_msg *m,
+                              char *out, size_t cap)
+{
+    char method[16], via[512], branch[96], v[256];
+    struct peer_rule_slot *s;
+    struct peer_txn *t;
+    size_t n;
+    int i, k;
+
+    n = strcspn(m->text, " ");
+    if (n == 0 || n >= sizeof(method))
+        return 0;
+    memcpy(method, m->text, n);
+    method[n] = '\0';
+    sip_hdr(m->text, "Via", via, sizeof(via));
+    sip_param(via, "branch", branch, sizeof(branch));
+
+    i = peer_txn_find(p, method, branch);
+    if (i >= 0) {
+        t = &p->txn[i];
+        t->sends++;
+        t->last_ms = test_now_ms();
+        /* A retransmission: the same answer again, if there was one. */
+        for (k = 0; k < PEER_SENT; k++) {
+            if (p->sent[k].txn == i) {
+                memcpy(out, p->sent[k].text, p->sent[k].len);
+                return p->sent[k].len;
+            }
+        }
+        return 0;
+    }
+    if (p->n_txn == PEER_TXNS) {
+        /* Long tests answering by hand never count; one that counts must
+         * not get a wrong number (peer_count and the others assert). */
+        p->txn_overflow = true;
+        return 0;
+    }
+    i = p->n_txn++;
+    t = &p->txn[i];
+    memset(t, 0, sizeof(*t));
+    snprintf(t->method, sizeof(t->method), "%s", method);
+    snprintf(t->branch, sizeof(t->branch), "%s", branch);
+    sip_hdr(m->text, "Call-ID", t->call_id, sizeof(t->call_id));
+    if (sip_hdr(m->text, "CSeq", v, sizeof(v)) == 0)
+        t->cseq = (unsigned)strtoul(v, NULL, 10);
+    t->sends = 1;
+    t->first_ms = t->last_ms = test_now_ms();
+
+    if (!strcmp(method, "ACK"))         /* never answered */
+        return 0;
+    s = peer_rule_take(p, method);
+    if (!s || s->r.act == PEER_ACT_SILENT)
+        return 0;
+    n = peer_answer(p, s, method, m->text, out, cap, &t->answer);
+    k = p->sent_next;
+    p->sent_next = (p->sent_next + 1) % PEER_SENT;
+    p->sent[k].txn = i;
+    p->sent[k].len = n;
+    p->sent[k].dst_port = m->src_port;
+    memcpy(p->sent[k].text, out, n);
+    return n;
+}
+
+PEER_FN int peer_tx(const uint8_t *packet, size_t len, void *ud)
+{
+    struct sip_peer *p = ud;
+    struct ims_udp_packet udp;
+    struct peer_msg *m;
+    static _Thread_local char answer[PEER_MAX_MSG];
+    static _Thread_local struct peer_msg in;
+    size_t answer_len = 0;
+    uint16_t answer_port = 0;
+
+    if (ims_ip_parse_udp_ipv4(packet, len, &udp) != 0)
+        return -1;
+    if (p->raw_hook && udp.dst_port != 5060 && p->raw_hook(p->raw_ud, &udp))
+        return 0;
+    if (udp.payload_len >= PEER_MAX_MSG)
+        return 0;
+    memcpy(in.text, udp.payload, udp.payload_len);
+    in.text[udp.payload_len] = '\0';
+    in.len = udp.payload_len;
+    in.src_port = udp.src_port;
+    in.dst_port = udp.dst_port;
+    memcpy(in.dst_ip, udp.dst_ip, 4);
+
+    pthread_mutex_lock(&p->lock);
+    if (strncmp(in.text, "SIP/2.0 ", 8)) {
+        answer_len = peer_on_request(p, &in, answer, sizeof(answer));
+        answer_port = in.src_port;
+    }
+    if (((p->tail + 1) % PEER_QUEUE) != p->head) {
+        m = &p->q[p->tail];
+        *m = in;
+        p->tail = (p->tail + 1) % PEER_QUEUE;
+    }
+    pthread_cond_broadcast(&p->cond);
+    pthread_mutex_unlock(&p->lock);
+    if (answer_len)
+        peer_inject_bytes(p, (const uint8_t *)answer, answer_len, 5060,
+                          answer_port);
+    return 0;
+}
+
+static void peer_setup(struct sip_peer *p)
+{
+    static const uint8_t ue[4] = {10, 60, 0, 2};
+    static const uint8_t pcscf[4] = {10, 60, 0, 1};
+    int k;
+
+    memset(p, 0, sizeof(*p));
+    pthread_mutex_init(&p->lock, NULL);
+    pthread_cond_init(&p->cond, NULL);
+    memcpy(p->ue_ip, ue, 4);
+    memcpy(p->pcscf_ip, pcscf, 4);
+    for (k = 0; k < PEER_SENT; k++)
+        p->sent[k].txn = -1;
+    snprintf(p->service_route, sizeof(p->service_route),
+             "<sip:orig@scscf.ims.test:6060;lr>");
+    snprintf(p->pau, sizeof(p->pau),
+             "<sip:+33600000001@ims.test>, <tel:+33600000001>");
+}
+
+PEER_FN void peer_init(struct sip_peer *p, struct ims_service *svc)
+{
+    peer_setup(p);
+    p->svc = svc;
+    ims_service_set_tx_callback(svc, peer_tx, p);
+}
+
+/* A peer behind another transport: the test feeds peer_tx() and sets
+ * deliver (and ue_ip, pcscf_ip) itself. */
+PEER_FN void peer_init_detached(struct sip_peer *p,
+                                void (*deliver)(void *, const uint8_t *, size_t),
+                                void *ud)
+{
+    peer_setup(p);
+    p->deliver = deliver;
+    p->deliver_ud = ud;
+}
+
+PEER_FN void peer_activate(struct sip_peer *p)
+{
+    ims_service_set_pdu_active(p->svc, true, p->ue_ip, true, p->pcscf_ip);
+}
+
+/* Wait for the next datagram whose text starts with `prefix` (NULL: any).
+ * Others are discarded. Returns 0 on success, -1 on timeout. */
+PEER_FN int peer_wait(struct sip_peer *p, const char *prefix, int timeout_ms,
+                     struct peer_msg *out)
+{
+    struct timespec dl;
+
+    clock_gettime(CLOCK_REALTIME, &dl);
+    dl.tv_sec += timeout_ms / 1000;
+    dl.tv_nsec += (long)(timeout_ms % 1000) * 1000000L;
+    if (dl.tv_nsec >= 1000000000L) {
+        dl.tv_sec++;
+        dl.tv_nsec -= 1000000000L;
+    }
+    pthread_mutex_lock(&p->lock);
+    for (;;) {
+        while (p->head != p->tail) {
+            struct peer_msg *m = &p->q[p->head];
+            p->head = (p->head + 1) % PEER_QUEUE;
+            if (!prefix || !strncmp(m->text, prefix, strlen(prefix))) {
+                *out = *m;
+                pthread_mutex_unlock(&p->lock);
+                return 0;
+            }
+        }
+        if (pthread_cond_timedwait(&p->cond, &p->lock, &dl) != 0) {
+            pthread_mutex_unlock(&p->lock);
+            return -1;
+        }
+    }
+}
+
+/* ------------------------------------------------------------------------ */
+/* script, state and counts (any thread)                                     */
+/* ------------------------------------------------------------------------ */
+
+/* Appends a rule; rules are tried in the order given. */
+PEER_FN void peer_script(struct sip_peer *p, const struct peer_rule *r)
+{
+    int i;
+
+    pthread_mutex_lock(&p->lock);
+    for (i = 0; i < PEER_RULES && p->rules[i].used && p->rules[i].left != 0; i++)
+        ;
+    assert(i < PEER_RULES);
+    memset(&p->rules[i], 0, sizeof(p->rules[i]));
+    p->rules[i].r = *r;
+    if (r->method)
+        snprintf(p->rules[i].method, sizeof(p->rules[i].method), "%s", r->method);
+    if (r->contact)
+        snprintf(p->rules[i].contact, sizeof(p->rules[i].contact), "%s",
+                 r->contact);
+    p->rules[i].left = r->count > 0 ? r->count : -1;
+    p->rules[i].used = true;
+    pthread_mutex_unlock(&p->lock);
+}
+
+/* Every rule goes ("until told"): back to answering by hand. */
+PEER_FN void peer_script_clear(struct sip_peer *p)
+{
+    pthread_mutex_lock(&p->lock);
+    memset(p->rules, 0, sizeof(p->rules));
+    pthread_mutex_unlock(&p->lock);
+}
+
+/* REGISTERs under ACCEPT are challenged with `www` (a WWW-Authenticate
+ * value) until one carries `nonce` after the 401 that gave it. */
+PEER_FN void peer_set_challenge(struct sip_peer *p, const char *www,
+                                const char *nonce)
+{
+    pthread_mutex_lock(&p->lock);
+    p->auth_on = true;
+    p->nonce_known = false;
+    snprintf(p->www, sizeof(p->www), "%s", www);
+    snprintf(p->nonce, sizeof(p->nonce), "%s", nonce);
+    pthread_mutex_unlock(&p->lock);
+}
+
+/* The network loses the UE's registration: the binding goes, and with the
+ * challenge on, the nonce too, so the next REGISTER is challenged anew. */
+PEER_FN void peer_forget_binding(struct sip_peer *p)
+{
+    pthread_mutex_lock(&p->lock);
+    p->bound = false;
+    p->binding_contact[0] = '\0';
+    p->nonce_known = false;
+    pthread_mutex_unlock(&p->lock);
+}
+
+PEER_FN bool peer_bound(struct sip_peer *p, unsigned *expires)
+{
+    bool b;
+
+    pthread_mutex_lock(&p->lock);
+    b = p->bound;
+    if (expires)
+        *expires = b ? p->binding_expires : 0;
+    pthread_mutex_unlock(&p->lock);
+    return b;
+}
+
+/* Transactions of `method` (NULL: all), retransmissions not counted. */
+PEER_FN int peer_count(struct sip_peer *p, const char *method)
+{
+    int i, n = 0;
+
+    pthread_mutex_lock(&p->lock);
+    assert(!p->txn_overflow);
+    for (i = 0; i < p->n_txn; i++)
+        if (!method || !strcmp(p->txn[i].method, method))
+            n++;
+    pthread_mutex_unlock(&p->lock);
+    return n;
+}
+
+/* Datagrams of `method` (NULL: all requests), retransmissions included. */
+PEER_FN unsigned peer_sends(struct sip_peer *p, const char *method)
+{
+    unsigned n = 0;
+    int i;
+
+    pthread_mutex_lock(&p->lock);
+    assert(!p->txn_overflow);
+    for (i = 0; i < p->n_txn; i++)
+        if (!method || !strcmp(p->txn[i].method, method))
+            n += p->txn[i].sends;
+    pthread_mutex_unlock(&p->lock);
+    return n;
+}
+
+/* Transactions of `method` the peer answered with `code`. */
+PEER_FN int peer_answered(struct sip_peer *p, const char *method, int code)
+{
+    int i, n = 0;
+
+    pthread_mutex_lock(&p->lock);
+    assert(!p->txn_overflow);
+    for (i = 0; i < p->n_txn; i++)
+        if ((!method || !strcmp(p->txn[i].method, method)) &&
+            p->txn[i].answer == code)
+            n++;
+    pthread_mutex_unlock(&p->lock);
+    return n;
+}
+
+/* The idx-th transaction of `method` (-1: the last). 0, or -1 if none. */
+PEER_FN int peer_txn(struct sip_peer *p, const char *method, int idx,
+                     struct peer_txn *out)
+{
+    int i, k = 0, last = -1;
+
+    pthread_mutex_lock(&p->lock);
+    assert(!p->txn_overflow);
+    for (i = 0; i < p->n_txn; i++) {
+        if (method && strcmp(p->txn[i].method, method))
+            continue;
+        last = i;
+        if (k++ == idx)
+            break;
+    }
+    if (idx >= 0 && k <= idx)
+        last = -1;
+    if (last >= 0)
+        *out = p->txn[last];
+    pthread_mutex_unlock(&p->lock);
+    return last >= 0 ? 0 : -1;
+}
+
+/*
+ * A NOTIFY in the dialog of the last accepted SUBSCRIBE (RFC 6665 §4.2.2):
+ * Event reg, the given Subscription-State value, `body` as
+ * application/reginfo+xml (RFC 3680; NULL: no body). -1 without a dialog.
+ */
+PEER_FN int peer_send_notify(struct sip_peer *p, const char *sub_state,
+                             const char *body)
+{
+    char out[PEER_MAX_MSG];
+    size_t blen = body ? strlen(body) : 0;
+    int n;
+
+    pthread_mutex_lock(&p->lock);
+    if (!p->sub_on) {
+        pthread_mutex_unlock(&p->lock);
+        return -1;
+    }
+    p->notify_seq++;
+    n = snprintf(out, sizeof(out),
+                 "NOTIFY %s SIP/2.0\r\n"
+                 "Via: SIP/2.0/UDP %u.%u.%u.%u:5060;branch=z9hG4bKpeernotify%u\r\n"
+                 "Max-Forwards: 70\r\n"
+                 "From: %s\r\nTo: %s\r\nCall-ID: %s\r\nCSeq: %u NOTIFY\r\n"
+                 "Contact: <sip:%u.%u.%u.%u:5060>\r\n"
+                 "Event: reg\r\nSubscription-State: %s\r\n"
+                 "%s%s%s"
+                 "Content-Length: %zu\r\n\r\n",
+                 p->sub_target, p->pcscf_ip[0], p->pcscf_ip[1], p->pcscf_ip[2],
+                 p->pcscf_ip[3], p->notify_seq, p->sub_from, p->sub_to,
+                 p->sub_call_id, p->notify_seq, p->pcscf_ip[0], p->pcscf_ip[1],
+                 p->pcscf_ip[2], p->pcscf_ip[3], sub_state,
+                 body ? "Content-Type: " : "",
+                 body ? "application/reginfo+xml" : "", body ? "\r\n" : "",
+                 blen);
+    pthread_mutex_unlock(&p->lock);
+    assert(n > 0 && (size_t)n + blen < sizeof(out));
+    memcpy(out + n, body ? body : "", blen);
+    peer_inject_bytes(p, (const uint8_t *)out, (size_t)n + blen, 5060, 5062);
+    return 0;
 }
 
 PEER_FN int wait_until(int (*pred)(void *), void *ud, int timeout_ms)
