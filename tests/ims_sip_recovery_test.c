@@ -1960,6 +1960,34 @@ static void test_stop_with_kept_binding_deregisters(void)
             }
         }
     }
+    /* The de-REGISTER unanswered too: during the 2 s the stop waits for
+     * it, the given-up REGISTER sends nothing more. */
+    {
+        const struct peer_rule rules[] = {
+            { .method = "REGISTER", .count = 1, .act = PEER_ACT_ACCEPT,
+              .expires_s = 8 },
+            { .method = "REGISTER", .count = 1, .act = PEER_ACT_RESPOND,
+              .code = 500 },
+            { .method = "REGISTER", .act = PEER_ACT_SILENT },
+        };
+        struct ims_service *svc = start_scripted(&peer, false, rules, 3);
+        struct peer_txn rep, last;
+
+        peer_activate(&peer);
+        assert(wait_until(is_registered, svc, 3000) == 0);
+        assert(register_count_at_least(&peer, 3, 6000) == 0);
+        ms_sleep(200);
+        finish(svc);
+        assert(peer_count(&peer, "REGISTER") == 4);
+        assert(peer_txn(&peer, "REGISTER", 2, &rep) == 0);
+        assert(peer_txn(&peer, "REGISTER", 3, &last) == 0);
+        printf("  de-REGISTER unanswered: %u datagrams over %llu ms; the "
+               "given-up REGISTER's last %lld ms before it\n", last.sends,
+               (unsigned long long)(last.last_ms - last.first_ms),
+               (long long)last.first_ms - (long long)rep.last_ms);
+        assert(last.answer == 0 && last.last_ms - last.first_ms >= 1500);
+        assert(rep.last_ms <= last.first_ms);
+    }
     printf("test_stop_with_kept_binding_deregisters: ok\n");
 }
 
