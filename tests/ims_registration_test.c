@@ -1607,6 +1607,17 @@ static void test_local_send_failure_moves_no_counter(void)
     assert(fail_attempt(&reg, now, 500) == upper_wait(3));
     assert(reg.failures == 3 && reg.loss.cls == IMS_REG_CLASS_TEMPORARY);
 
+    /* Refused by the uplink at its first transmission (the service calls
+     * ims_reg_on_local_failure): the same, n unchanged. */
+    assert(ims_reg_tick(&reg, now + upper_wait(3)) == IMS_REG_EV_SEND);
+    now += upper_wait(3);
+    assert(ims_reg_on_local_failure(&reg, now) == IMS_REG_EV_FAILED);
+    assert(reg.failures == 3 && reg.loss.cls == IMS_REG_CLASS_TEMPORARY);
+    assert(ims_reg_next_deadline(&reg, &at) &&
+           at == now + IMS_REG_LOCAL_RETRY_MS);
+    assert(fail_attempt(&reg, at, 0) == upper_wait(4));
+    assert(reg.failures == 4);
+
     /* A refresh that cannot leave: still registered, nothing counted. */
     registered(&reg, 0, cid);
     assert(ims_reg_tick(&reg, reg.refresh_at_ms) == IMS_REG_EV_SEND);
@@ -2164,6 +2175,56 @@ static void test_reregister_504_initial_registration(void)
     reregister_answer(504);
 }
 
+
+/*
+ * The binding kept while the replacing attempt waits or runs ends with
+ * anything that replaces it: a new start (the service rebinds to a new
+ * address or P-CSCF), a stop, a loss through a request (whose initial
+ * registration then still waits for the Retry-After already given).
+ */
+static void test_reregister_kept_binding_ends(void)
+{
+    struct ims_registration reg;
+    struct ims_reg_response r;
+    struct ims_reg_loss why;
+    char cid[64];
+    uint64_t t, at;
+
+    for (int k = 0; k < 3; k++) {
+        registered_pau(&reg, cid);
+        ims_reg_set_random(&reg, draw_min, NULL);
+        t = reg.refresh_at_ms;
+        assert(ims_reg_tick(&reg, t) == IMS_REG_EV_SEND);
+        r = response(500, 0);
+        r.has_retry_after = true;
+        r.retry_after_s = 300;
+        assert(ims_reg_on_response(&reg, &r, t) == IMS_REG_EV_NONE);
+        assert(ims_reg_is_registered(&reg) && reg.state == IMS_REG_BACKOFF);
+        switch (k) {
+        case 0:
+            assert(ims_reg_start(&reg, IP, 5064, t + 10) == IMS_REG_EV_SEND);
+            assert(!ims_reg_is_registered(&reg) && ims_reg_binding(&reg) == 0);
+            assert(reg.n_service_routes == 0 && !ims_reg_mo_identity(&reg));
+            break;
+        case 1:
+            assert(ims_reg_stop(&reg, t + 10) == IMS_REG_EV_NONE);
+            assert(!ims_reg_is_registered(&reg) && reg.state == IMS_REG_IDLE);
+            break;
+        case 2:
+            memset(&why, 0, sizeof(why));
+            why.reason = IMS_REG_LOSS_TIMEOUT;
+            why.binding = ims_reg_binding(&reg);
+            assert(ims_reg_invalidate(&reg, &why, t + 10) == IMS_REG_EV_FAILED);
+            assert(!ims_reg_is_registered(&reg) && reg.failures == 1);
+            assert(ims_reg_next_deadline(&reg, &at) && at == t + 300000);
+            assert(ims_reg_tick(&reg, at - 1) == IMS_REG_EV_NONE);
+            assert(ims_reg_tick(&reg, at) == IMS_REG_EV_SEND);
+            assert(!ims_reg_is_registered(&reg));
+            break;
+        }
+    }
+}
+
 /*
  * The other answers to a re-REGISTER keep today's effect: the binding is
  * lost at once (a Timer F, a 503 with a Retry-After above Timer F, a 404,
@@ -2380,6 +2441,7 @@ int main(void)
     test_reregister_500_initial_registration();
     test_reregister_504_initial_registration();
     test_reregister_other_failures_lose_at_once();
+    test_reregister_kept_binding_ends();
     test_305_leaves_the_pcscf_ignoring_the_contact();
     test_two_invalid_challenges_stop();
     if (probe_entropy_seam()) {

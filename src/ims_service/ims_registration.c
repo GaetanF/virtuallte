@@ -13,8 +13,9 @@
 #include "ims_digest.h"
 
 #define IMS_REG_MAX_AUTH_ROUNDS     2
-/* TS 24.229 §5.1.1.5.10 (24229a.txt:5553): "A UE shall only respond to two
- * consecutive invalid challenges". */
+/* TS 24.229 §5.1.1.5, "Abnormal procedures for all security mechanisms"
+ * (24229a.txt:5552-5553): "A UE shall only respond to two consecutive
+ * invalid challenges". */
 #define IMS_REG_MAX_INVALID_CHALLENGES 2
 /* 423s answered again in one attempt, each with a larger Min-Expires. */
 #define IMS_REG_MAX_423             2
@@ -595,6 +596,9 @@ enum ims_reg_event ims_reg_start(struct ims_registration *reg,
         forget_binding(reg);
         return IMS_REG_EV_FAILED;
     }
+    /* A new start (a new contact, a new P-CSCF) replaces any binding
+     * kept in use while an attempt ran. */
+    reg->keep_binding = false;
     reg->n_service_routes = 0;
     reg->n_paths = 0;
     forget_public_ids(reg);
@@ -639,6 +643,7 @@ enum ims_reg_event ims_reg_stop(struct ims_registration *reg, uint64_t now_ms)
         return IMS_REG_EV_SEND;
     default:
         reg->state = IMS_REG_IDLE;
+        reg->keep_binding = false;
         reg->refresh_at_ms = 0;
         reg->retry_at_ms = 0;
         reg->n_service_routes = 0;
@@ -1218,8 +1223,15 @@ enum ims_reg_event ims_reg_invalidate(struct ims_registration *reg,
         reg->loss.cls = loss_class(why->reason);
     /* "Not bound to any public user identity" (24229a.txt:5958): the
      * binding is gone, an initial registration (new Call-ID) follows at the
-     * back-off deadline. */
-    enter_backoff(reg, now_ms);
+     * back-off deadline, never before a Retry-After already waited for
+     * (a binding kept while it runs). */
+    {
+        uint64_t waited = reg->state == IMS_REG_BACKOFF ? reg->retry_at_ms : 0;
+
+        enter_backoff(reg, now_ms);
+        if (waited > reg->retry_at_ms)
+            reg->retry_at_ms = waited;
+    }
     return IMS_REG_EV_FAILED;
 }
 
