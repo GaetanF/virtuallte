@@ -3078,10 +3078,44 @@ static void test_rereg_in_flight_at_expiry_keeps_its_timer_f(void)
     printf("test_rereg_in_flight_at_expiry_keeps_its_timer_f: ok\n");
 }
 
+/*
+ * The same refresh re-sent after the expiry, for a 423 (Min-Expires) or a
+ * valid 401 challenge: the same flow's REGISTER, so its Timer F is still
+ * the flow's failure. Then a further 423 or 401 for good measure.
+ */
+static void test_rereg_resent_after_expiry_keeps_its_timer_f(void)
+{
+    for (int k = 0; k < 2; k++) {
+        struct ims_registration reg;
+        struct ims_reg_response r;
+        char cid[64];
+
+        registered(&reg, 0, cid);
+        assert(ims_reg_tick(&reg, T_EXPIRY - 5000) == IMS_REG_EV_SEND);
+        assert(ims_reg_tick(&reg, T_EXPIRY) == IMS_REG_EV_FAILED);
+        if (k == 0) {
+            r = response(423, 0);
+            r.has_min_expires = true;
+            r.min_expires = 7200;
+        } else {
+            r = challenge(true);
+        }
+        assert(ims_reg_on_response(&reg, &r, T_EXPIRY + 100) == IMS_REG_EV_SEND);
+        r = timer_f(true);
+        printf("  refresh re-sent after a %d at the expiry, then Timer F\n",
+               k ? 401 : 423);
+        assert(ims_reg_on_response(&reg, &r, T_EXPIRY + 32100) ==
+               IMS_REG_EV_FLOW_FAILED);
+        assert(reg.loss.reason == IMS_REG_LOSS_TIMEOUT && reg.failures == 1);
+    }
+    printf("test_rereg_resent_after_expiry_keeps_its_timer_f: ok\n");
+}
+
 int main(void)
 {
     test_503_short_retry_after_bounded();
     test_rereg_in_flight_at_expiry_keeps_its_timer_f();
+    test_rereg_resent_after_expiry_keeps_its_timer_f();
     test_rereg_timer_f_flow_failed();
     test_503_short_retry_after_to_refresh_keeps_binding();
     test_t3525_blocks_refresh_as_temporary_pure();

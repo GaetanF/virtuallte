@@ -1034,6 +1034,17 @@ static enum ims_reg_event register_not_sent(struct ims_registration *reg,
     return IMS_REG_EV_FAILED;
 }
 
+/*
+ * The same REGISTER goes again (a challenge answered, a 423's Min-Expires):
+ * the same flow's request, so a re-REGISTER stays one, also once the
+ * binding it refreshes has expired (its Timer F is the flow's failure).
+ */
+static enum ims_reg_event resend(struct ims_registration *reg, bool rereg)
+{
+    reg->rereg_in_flight = rereg && reg->state == IMS_REG_REGISTERING;
+    return IMS_REG_EV_SEND;
+}
+
 enum ims_reg_event ims_reg_on_response(struct ims_registration *reg,
                                        const struct ims_reg_response *rsp,
                                        uint64_t now_ms)
@@ -1045,7 +1056,8 @@ enum ims_reg_event ims_reg_on_response(struct ims_registration *reg,
         !deregistering)
         return IMS_REG_EV_NONE;
     reg->last_outcome = rsp->status ? IMS_SIP_OUTCOME_RESPONSE : rsp->outcome;
-    /* This answer ends the re-REGISTER in flight, if it was one. */
+    /* This answer ends the re-REGISTER in flight, if it was one, unless it
+     * makes it go again (401, 423): see resend(). */
     rereg = reg->state == IMS_REG_REFRESHING || reg->rereg_in_flight;
     reg->rereg_in_flight = false;
 
@@ -1063,7 +1075,7 @@ enum ims_reg_event ims_reg_on_response(struct ims_registration *reg,
             reg->have_challenge = true;
             reg->challenge_refused = true;
             reg->nc = 0;
-            return IMS_REG_EV_SEND;
+            return resend(reg, rereg);
         }
         if (v == CHALLENGE_VALID &&
             ++reg->auth_rounds <= IMS_REG_MAX_AUTH_ROUNDS) {
@@ -1072,7 +1084,7 @@ enum ims_reg_event ims_reg_on_response(struct ims_registration *reg,
             reg->have_challenge = true;
             reg->challenge_refused = false;
             reg->nc = 0;
-            return IMS_REG_EV_SEND;
+            return resend(reg, rereg);
         }
         /* Not answerable, a third invalid one in a row, or too many valid
          * ones: the attempt ends (authentication class, below). */
@@ -1104,7 +1116,7 @@ enum ims_reg_event ims_reg_on_response(struct ims_registration *reg,
             reg->requested_expires = rsp->min_expires;
         if (reg->requested_expires > reg->expires_floor)
             reg->expires_floor = reg->requested_expires;
-        return IMS_REG_EV_SEND;
+        return resend(reg, rereg);
     }
 
     /* Timer F of a re-REGISTER that left the UE, a radio loss in between or
