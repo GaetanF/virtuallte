@@ -3003,8 +3003,46 @@ static void test_503_short_retry_after_to_refresh_keeps_binding(void)
     printf("test_503_short_retry_after_to_refresh_keeps_binding: ok\n");
 }
 
+/*
+ * A P-CSCF answering every refresh 503 with a short Retry-After (0 or 1 s)
+ * gets one reregistration after it, not a stream: a second short 503 in a
+ * row loses the binding through the counted retry delay.
+ */
+static void test_503_short_retry_after_bounded(void)
+{
+    for (uint32_t ra = 0; ra <= 1; ra++) {
+        struct ims_registration reg;
+        struct ims_reg_response r;
+        char cid[64];
+        unsigned sends = 1;
+        uint64_t now = T_REFRESH, at;
+
+        registered(&reg, 0, cid);
+        ims_reg_set_random(&reg, draw_min, NULL);
+        assert(ims_reg_tick(&reg, now) == IMS_REG_EV_SEND);
+        for (;;) {
+            r = response(503, 0);
+            r.has_retry_after = true;
+            r.retry_after_s = ra;
+            if (ims_reg_on_response(&reg, &r, now) != IMS_REG_EV_NONE)
+                break;
+            assert(ims_reg_next_deadline(&reg, &at) && at >= now);
+            now = at;
+            if (ims_reg_tick(&reg, now) == IMS_REG_EV_SEND)
+                sends++;
+            assert(sends <= 2 && now < T_EXPIRY);
+        }
+        printf("  503 Retry-After %u s to every refresh: %u refreshes, then "
+               "the binding lost\n", ra, sends);
+        assert(sends == 2 && !ims_reg_is_registered(&reg));
+        assert(reg.failures == 1 && reg.loss.reason == IMS_REG_LOSS_UNAVAILABLE);
+    }
+    printf("test_503_short_retry_after_bounded: ok\n");
+}
+
 int main(void)
 {
+    test_503_short_retry_after_bounded();
     test_rereg_timer_f_flow_failed();
     test_503_short_retry_after_to_refresh_keeps_binding();
     test_t3525_blocks_refresh_as_temporary_pure();

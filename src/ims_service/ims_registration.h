@@ -201,6 +201,9 @@ struct ims_registration {
     /* The class of the last attempt that ended without losing the binding
      * (a service request that could not be made for it: temporary). */
     enum ims_reg_class attempt_cls;
+    /* A refresh answered 503 with a short Retry-After, the binding kept:
+     * the next one in a row loses it. Cleared by a 2xx. */
+    bool short_503;
     uint64_t release_at_ms;      /* with `due` and `access`: when it leaves */
     enum ims_sip_outcome last_outcome;
 

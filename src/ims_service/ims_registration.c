@@ -897,6 +897,7 @@ static enum ims_reg_event on_success(struct ims_registration *reg,
     reg->expires_at_ms = now_ms + (uint64_t)exp * 1000u;
     reg->keep_binding = false;
     reg->due = false;
+    reg->short_503 = false;
     /* TS 24.229 §5.1.1.4.1: refresh 600 s before expiry when the lifetime
      * exceeds 1200 s, otherwise when half of it has elapsed. */
     lead = exp > 1200 ? 600 : exp / 2;
@@ -1117,12 +1118,17 @@ enum ims_reg_event ims_reg_on_response(struct ims_registration *reg,
      * (24229a.txt:5377-5384): a reregistration to the same P-CSCF may be
      * attempted once it elapsed. The binding is not voided: it stays in
      * use, and the refresh comes again after the Retry-After, unless the
-     * binding expires first. Not counted. */
+     * binding expires first. Not counted, once: a second one in a row
+     * takes the counted path below, so a P-CSCF answering every refresh so
+     * never holds the UE in a stream of REGISTERs. */
     if (reg->state == IMS_REG_REFRESHING && rsp->status == 503 &&
-        rsp->has_retry_after &&
+        rsp->has_retry_after && !reg->short_503 &&
         (uint64_t)rsp->retry_after_s * 1000u <= IMS_SIP_TIMER_F_MS) {
+        reg->short_503 = true;
         reg->state = IMS_REG_REGISTERED;
         reg->refresh_at_ms = now_ms + retry_after_wait_ms(reg, rsp->retry_after_s);
+        if (!reg->refresh_at_ms)
+            reg->refresh_at_ms = 1;             /* 0 means none */
         reg->attempt_cls = IMS_REG_CLASS_TEMPORARY;
         LOG_INF(IMS, "IMS SIP re-REGISTER answered 503 (Retry-After %u s): "
                 "the binding kept, refresh again after it", rsp->retry_after_s);
