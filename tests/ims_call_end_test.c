@@ -70,15 +70,16 @@ static int is_registered(void *ud)
 /* ---- RTP the UE sends to the peer ---- */
 
 static int g_rtp_out;
-static uint16_t g_ue_rtp_port;
+static int g_rtp_held;          /* sent while the peer's radio link was down */
 
 static int count_rtp(void *ud, const struct ims_udp_packet *udp)
 {
-    (void)ud;
     if (udp->dst_port != PEER_RTP_PORT)
         return 0;
-    g_ue_rtp_port = udp->src_port;
-    __atomic_add_fetch(&g_rtp_out, 1, __ATOMIC_RELAXED);
+    if (ud && peer_link_down(ud))
+        __atomic_add_fetch(&g_rtp_held, 1, __ATOMIC_RELAXED);
+    else
+        __atomic_add_fetch(&g_rtp_out, 1, __ATOMIC_RELAXED);
     return 1;
 }
 
@@ -108,7 +109,9 @@ static struct ims_service *start_audio(struct sip_peer *peer,
     assert(ims_service_init(&svc, &cfg) == 0);
     peer_init(peer, svc);
     __atomic_store_n(&g_rtp_out, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_rtp_held, 0, __ATOMIC_RELAXED);
     peer->raw_hook = count_rtp;
+    peer->raw_ud = peer;
     peer_script(peer, &(struct peer_rule){ .method = "REGISTER",
                                            .act = PEER_ACT_ACCEPT,
                                            .expires_s = expires_s });
@@ -215,6 +218,8 @@ static void net_request(struct sip_peer *p, struct dlg *d, const char *method,
     peer_inject_bytes(p, (const uint8_t *)out, (size_t)n, 5060, 5062);
 }
 
+static struct peer_msg g_last_invite;      /* the last MO INVITE sent */
+
 /* An MO call made ACTIVE: 200 with SDP, ACK. */
 static uint32_t mo_active(struct sip_peer *peer, struct ims_service *svc,
                           struct dlg *d)
@@ -230,6 +235,7 @@ static uint32_t mo_active(struct sip_peer *peer, struct ims_service *svc,
     assert(peer_wait(peer, "ACK ", 2000, &ack) == 0);
     assert(call_in_state(svc, id, IMS_CALL_ACTIVE, 1000, NULL));
     dlg_from_invite(&inv, d);
+    g_last_invite = inv;
     return id;
 }
 
@@ -853,6 +859,254 @@ static void test_pcm_socket_closed_on_end(void)
     printf("test_pcm_socket_closed_on_end: ok\n");
 }
 
+/* ------------------------------------------------------------------------ */
+/* never an end                                                              */
+/* ------------------------------------------------------------------------ */
+
+/* No SIP was sent for the call since `before` (INVITE, BYE, UPDATE...). */
+struct sip_counts {
+    int invite, bye, cancel, update, info;
+};
+
+static struct sip_counts sip_counts(struct sip_peer *p)
+{
+    return (struct sip_counts){ peer_count(p, "INVITE"), peer_bye_count(p),
+                                peer_count(p, "CANCEL"),
+                                peer_count(p, "UPDATE"),
+                                peer_count(p, "INFO") };
+}
+
+static bool same_counts(struct sip_counts a, struct sip_counts b)
+{
+    return a.invite == b.invite && a.bye == b.bye && a.cancel == b.cancel &&
+           a.update == b.update && a.info == b.info;
+}
+
+static void expect_live(struct ims_service *svc, uint32_t id)
+{
+    struct ims_call_info c;
+
+    assert(find_call(svc, id, &c));
+    if (c.state != IMS_CALL_ACTIVE || c.end_reason != IMS_CALL_END_NONE) {
+        fprintf(stderr, "call %u: state %d, reason %s\n", id, c.state,
+                ims_call_end_reason_name(c.end_reason));
+        assert(0);
+    }
+}
+
+/*
+ * Ten minutes of a call without a single RTP packet in, in virtual time:
+ * 30 000 media periods of 20 ms run back to back through the call's media
+ * path (the jitter buffer, PLC, the uplink sent as silence), with no RTP
+ * from the network. The call stays ACTIVE with its media running; no SIP
+ * is sent for it. Nothing in the call or media layers reads how long the
+ * media has been silent, and PJSIP's session timer is not used (the
+ * INVITE offers no "timer"). The worker's wake-ups with the call silent
+ * are the media clock's alone (one per 20 ms period): silence adds none.
+ */
+static void test_call_kept_on_silence_10min_virtual(void)
+{
+    static struct sip_peer peer;
+    struct ims_service *svc = start(&peer, 3600);
+    struct sip_counts before;
+    struct dlg d;
+    char v[256];
+    unsigned long c0, c1;
+    uint64_t t0, t1;
+    uint32_t id;
+    int rtp0;
+
+    id = mo_active(&peer, svc, &d);
+    /* No session timer (RFC 4028) that could end the call on its own. */
+    if (sip_hdr(g_last_invite.text, "Supported", v, sizeof(v)) == 0)
+        assert(!strstr(v, "timer"));
+    assert(sip_hdr(g_last_invite.text, "Session-Expires", v, sizeof(v)) != 0);
+    before = sip_counts(&peer);
+    rtp0 = rtp_out();
+    assert(ims_service_test_media_frames(svc, 30000) == 0);
+    {
+        uint64_t end = test_now_ms() + 60000;
+
+        while (rtp_out() - rtp0 < 30000) {
+            assert(test_now_ms() < end);
+            ms_sleep(10);
+        }
+    }
+    printf("  10 min of media periods (30000) with no RTP in: %d RTP out, "
+           "call %s\n", rtp_out() - rtp0,
+           call_in_state(svc, id, IMS_CALL_ACTIVE, 0, NULL) ? "ACTIVE" : "ended");
+    expect_live(svc, id);
+    assert(same_counts(before, sip_counts(&peer)));
+    assert(rtp_flowing(200));
+
+    /* Wake-ups over 1 s of real silence: the media clock's 50, no more. */
+    c0 = ims_service_test_worker_cycles(svc);
+    t0 = test_now_ms();
+    ms_sleep(1000);
+    c1 = ims_service_test_worker_cycles(svc);
+    t1 = test_now_ms();
+    printf("  silent ACTIVE call: %lu worker passes in %llu ms (media clock: "
+           "%llu periods)\n", c1 - c0, (unsigned long long)(t1 - t0),
+           (unsigned long long)((t1 - t0) / 20));
+    assert(c1 - c0 <= (t1 - t0) / 20 + 5);
+    expect_live(svc, id);
+    assert(same_counts(before, sip_counts(&peer)));
+    finish(svc);
+    printf("test_call_kept_on_silence_10min_virtual: ok\n");
+}
+
+/*
+ * The network puts the call on hold and back (a re-INVITE with sendonly,
+ * then with inactive, then sendrecv again). The UE answers each one 200
+ * (recvonly, inactive, sendrecv); the call stays ACTIVE throughout, no BYE.
+ * Held inactive, its media stop (the PCM socket's STOP) and the worker
+ * sleeps: no wake-up for the missing RTP. Resumed, the media run again.
+ */
+static void test_call_kept_on_hold(void)
+{
+    static struct sip_peer peer;
+    struct ims_service *svc = start(&peer, 3600);
+    struct sip_counts before;
+    struct peer_msg m;
+    const uint8_t *body;
+    size_t blen;
+    struct dlg d;
+    unsigned stops;
+    unsigned long c0, c1;
+    uint32_t id = mo_active(&peer, svc, &d);
+
+    assert(rtp_flowing(200));
+    before = sip_counts(&peer);
+
+    net_request(&peer, &d, "INVITE", k_sdp_sendonly);
+    assert(net_answer(&peer, &m) == 200);
+    body = sip_body(&m, &blen);
+    assert(blen && strstr((const char *)body, "a=recvonly"));
+    net_request(&peer, &d, "ACK", NULL);
+    ms_sleep(1000);
+    expect_live(svc, id);
+    printf("  held (sendonly): kept\n");
+
+    stops = ims_service_test_audio_stops(svc, NULL);
+    net_request(&peer, &d, "INVITE", k_sdp_inactive);
+    assert(net_answer(&peer, &m) == 200);
+    body = sip_body(&m, &blen);
+    assert(blen && strstr((const char *)body, "a=inactive"));
+    net_request(&peer, &d, "ACK", NULL);
+    expect_audio_stop(svc, stops, id);
+    assert(rtp_stopped());
+    assert(same_counts(before, sip_counts(&peer)));      /* no BYE */
+    c0 = ims_service_test_worker_cycles(svc);
+    ms_sleep(2000);
+    c1 = ims_service_test_worker_cycles(svc);
+    printf("  held (inactive): kept, media stopped, %lu worker passes in 2 s\n",
+           c1 - c0);
+    assert(c1 - c0 <= 3);
+    expect_live(svc, id);
+
+    net_request(&peer, &d, "INVITE", k_sdp_resume);
+    assert(net_answer(&peer, &m) == 200);
+    body = sip_body(&m, &blen);
+    assert(blen && strstr((const char *)body, "a=sendrecv"));
+    net_request(&peer, &d, "ACK", NULL);
+    assert(rtp_flowing(300));
+    expect_live(svc, id);
+    printf("  resumed: media running again\n");
+    assert(same_counts(before, sip_counts(&peer)));
+    finish(svc);
+    printf("test_call_kept_on_hold: ok\n");
+}
+
+/*
+ * A radio loss with the IMS PDU session kept, longer than a transaction
+ * timeout (4 s against 3.2 s), with no request of the call in flight: the
+ * call stays ACTIVE (its media held by the user plane meanwhile), no BYE,
+ * and its media flow again once the radio is back.
+ */
+static void test_call_kept_on_short_radio_loss(void)
+{
+    static struct sip_peer peer;
+    struct ims_service *svc = start(&peer, 3600);
+    struct sip_counts before;
+    struct dlg d;
+    unsigned held;
+    uint32_t id = mo_active(&peer, svc, &d);
+
+    assert(rtp_flowing(200));
+    before = sip_counts(&peer);
+    peer_radio(&peer, false);
+    ms_sleep(4000);
+    held = (unsigned)__atomic_load_n(&g_rtp_held, __ATOMIC_RELAXED);
+    expect_live(svc, id);
+    peer_radio(&peer, true);
+    assert(rtp_flowing(300));
+    printf("  radio lost 4 s: kept, %u RTP packets lost with the link "
+           "meanwhile\n", held);
+    assert(held > 0);
+    expect_live(svc, id);
+    assert(ims_service_registered(svc));
+    assert(same_counts(before, sip_counts(&peer)));
+    finish(svc);
+    printf("test_call_kept_on_short_radio_loss: ok\n");
+}
+
+static int register_200s(struct sip_peer *p)
+{
+    return peer_answered(p, "REGISTER", 200);
+}
+
+/*
+ * The registration's refresh refused by a final response: 403, 408, 500,
+ * 504, then 503, each followed by a registration the peer accepts. The
+ * registration does what it does (an initial one, a back-off); the call
+ * stays ACTIVE throughout with its media, and nothing is sent for it.
+ */
+static void test_call_kept_on_refresh_final_failure(void)
+{
+    static struct sip_peer peer;
+    static const int codes[] = { 403, 408, 500, 504, 503 };
+    struct ims_service *svc = start(&peer, 4);
+    struct sip_counts before;
+    struct dlg d;
+    uint32_t id;
+
+    peer_script_clear(&peer);
+    id = mo_active(&peer, svc, &d);
+    before = sip_counts(&peer);
+    for (size_t k = 0; k < sizeof(codes) / sizeof(codes[0]); k++) {
+        int oks = register_200s(&peer);
+        int refused = peer_answered(&peer, "REGISTER", codes[k]);
+        uint64_t end = test_now_ms() + 15000;
+
+        peer_script(&peer, &(struct peer_rule){ .method = "REGISTER",
+                                                .count = 1,
+                                                .act = PEER_ACT_RESPOND,
+                                                .code = codes[k] });
+        peer_script(&peer, &(struct peer_rule){ .method = "REGISTER",
+                                                .count = 1,
+                                                .act = PEER_ACT_ACCEPT,
+                                                .expires_s = 4 });
+        while (register_200s(&peer) == oks) {
+            assert(test_now_ms() < end);
+            ms_sleep(10);
+        }
+        assert(peer_answered(&peer, "REGISTER", codes[k]) == refused + 1);
+        expect_live(svc, id);
+        assert(rtp_flowing(200));
+        printf("  refresh refused %d: call kept\n", codes[k]);
+    }
+    assert(same_counts(before, sip_counts(&peer)));
+    finish(svc);
+    printf("test_call_kept_on_refresh_final_failure: ok\n");
+}
+
+/* Not run: SA teardown is not in this build (no IPsec); see the report. */
+static void test_call_ends_on_sa_gone(void)
+{
+    printf("test_call_ends_on_sa_gone: NOT_RUN (no security association "
+           "exists in this build)\n");
+}
+
 /* CALL_END_TESTS="name,name": only those. */
 static bool selected(const char *name)
 {
@@ -888,9 +1142,11 @@ int main(void)
     RUN(test_call_ends_on_481);
     RUN(test_mbim_voice_call_end_reason);
     RUN(test_pcm_socket_closed_on_end);
-    (void)k_sdp_sendonly;
-    (void)k_sdp_inactive;
-    (void)k_sdp_resume;
+    RUN(test_call_kept_on_silence_10min_virtual);
+    RUN(test_call_kept_on_hold);
+    RUN(test_call_kept_on_short_radio_loss);
+    RUN(test_call_kept_on_refresh_final_failure);
+    RUN(test_call_ends_on_sa_gone);
     printf("ims_call_end_test: OK\n");
     return 0;
 }

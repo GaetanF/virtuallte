@@ -284,8 +284,15 @@ int ims_media_start(struct ims_media *m, const pjmedia_sdp_session *local,
         return -1;
     st = pjmedia_stream_info_from_sdp(&si, m->stream_pool, m->me->endpt,
                                       local, remote, 0);
-    if (st != PJ_SUCCESS || si.type != PJMEDIA_TYPE_AUDIO ||
+    if (st == PJ_SUCCESS && si.type == PJMEDIA_TYPE_AUDIO &&
         si.dir == PJMEDIA_DIR_NONE) {
+        /* Inactive both ways (RFC 3264 §8.4, a hold): no stream, and no
+         * failure; a later offer brings it back. */
+        LOG_INF(IMS, "IMS media inactive: stream stopped until resumed");
+        ims_media_stop(m);
+        return IMS_MEDIA_INACTIVE;
+    }
+    if (st != PJ_SUCCESS || si.type != PJMEDIA_TYPE_AUDIO) {
         LOG_WRN(IMS, "IMS media: no usable audio stream in SDP (st=%d)", st);
         goto fail;
     }

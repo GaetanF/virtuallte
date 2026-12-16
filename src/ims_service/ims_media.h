@@ -60,7 +60,10 @@ void ims_media_destroy(struct ims_media *m);
 int ims_media_local_sdp(struct ims_media *m, pj_pool_t *pool,
                         pjmedia_sdp_session **out);
 
-/* (Re)start streaming from the negotiated local/remote SDP. */
+/* (Re)start streaming from the negotiated local/remote SDP. 0: running;
+ * IMS_MEDIA_INACTIVE: the stream is negotiated inactive (a hold), nothing
+ * runs until a new negotiation; -1: no usable stream. */
+#define IMS_MEDIA_INACTIVE 1
 int ims_media_start(struct ims_media *m, const pjmedia_sdp_session *local,
                     const pjmedia_sdp_session *remote);
 void ims_media_stop(struct ims_media *m);

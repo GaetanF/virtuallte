@@ -331,13 +331,21 @@ static void on_media_update(pjsip_inv_session *inv, pj_status_t status)
     struct ims_call_mgr *mgr = g_mgr;
     struct ims_call *c = mgr ? find_inv(mgr, inv) : NULL;
     const pjmedia_sdp_session *local, *remote;
+    int rc = -1;
 
     if (!c || !c->media)
         return;
-    if (status != PJ_SUCCESS ||
-        pjmedia_sdp_neg_get_active_local(inv->neg, &local) != PJ_SUCCESS ||
-        pjmedia_sdp_neg_get_active_remote(inv->neg, &remote) != PJ_SUCCESS ||
-        ims_media_start(c->media, local, remote) != 0) {
+    if (status == PJ_SUCCESS &&
+        pjmedia_sdp_neg_get_active_local(inv->neg, &local) == PJ_SUCCESS &&
+        pjmedia_sdp_neg_get_active_remote(inv->neg, &remote) == PJ_SUCCESS)
+        rc = ims_media_start(c->media, local, remote);
+    if (rc == IMS_MEDIA_INACTIVE) {
+        /* A hold: the call goes on without media (its audio STOPs), never
+         * ended for that; the next offer restarts them. */
+        LOG_INF(IMS, "IMS call %u: media inactive (on hold), call kept", c->id);
+        return;
+    }
+    if (rc != 0) {
         LOG_WRN(IMS, "IMS call %u: no usable media, ending", c->id);
         pjsip_tx_data *tdata = NULL;
 
