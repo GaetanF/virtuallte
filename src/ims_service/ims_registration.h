@@ -93,6 +93,9 @@ enum ims_reg_loss_reason {
     /* REGISTER: 305 (Use Proxy), the P-CSCF used is to be left (its
      * Contact is never used, TS 24.229 §5.1.1.2.1). */
     IMS_REG_LOSS_USE_PROXY,
+    /* The binding kept while an initial registration replaced it (after a
+     * refresh's 403, 408, 500 or 504) reached its expiry first. */
+    IMS_REG_LOSS_EXPIRED,
 };
 
 struct ims_reg_loss {

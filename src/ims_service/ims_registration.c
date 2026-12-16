@@ -1244,8 +1244,32 @@ enum ims_reg_event ims_reg_invalidate(struct ims_registration *reg,
     return IMS_REG_EV_FAILED;
 }
 
+/*
+ * The binding kept for the replacing attempt has expired: it is lost at
+ * once (registered no more, its routes and identities gone); the attempt,
+ * waiting or in flight, goes on as an ordinary initial registration. Not a
+ * failure of an attempt: nothing is counted.
+ */
+static void kept_binding_expired(struct ims_registration *reg)
+{
+    LOG_INF(IMS, "IMS registration expired while its replacement was %s",
+            reg->state == IMS_REG_BACKOFF ? "waiting" : "in progress");
+    memset(&reg->loss, 0, sizeof(reg->loss));
+    reg->loss.reason = IMS_REG_LOSS_EXPIRED;
+    reg->loss.binding = reg->binding;
+    reg->keep_binding = false;
+    reg->n_service_routes = 0;
+    reg->n_paths = 0;
+    forget_public_ids(reg);
+}
+
 enum ims_reg_event ims_reg_tick(struct ims_registration *reg, uint64_t now_ms)
 {
+    if (reg->keep_binding && now_ms >= reg->expires_at_ms) {
+        kept_binding_expired(reg);
+        if (reg->state != IMS_REG_BACKOFF || now_ms < reg->retry_at_ms)
+            return IMS_REG_EV_FAILED;
+    }
     if (reg->state == IMS_REG_REGISTERED && reg->refresh_at_ms &&
         now_ms >= reg->refresh_at_ms) {
         reg->state = IMS_REG_REFRESHING;
@@ -1274,6 +1298,14 @@ bool ims_reg_next_deadline(const struct ims_registration *reg, uint64_t *ms)
     }
     if (reg->state == IMS_REG_BACKOFF) {
         *ms = reg->retry_at_ms;
+        /* A kept binding's expiry, when it comes first. */
+        if (reg->keep_binding && reg->expires_at_ms < *ms)
+            *ms = reg->expires_at_ms;
+        return true;
+    }
+    /* The replacing attempt in flight: the kept binding's expiry. */
+    if (reg->keep_binding && reg->state == IMS_REG_REGISTERING) {
+        *ms = reg->expires_at_ms;
         return true;
     }
     return false;

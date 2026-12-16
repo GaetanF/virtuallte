@@ -2243,6 +2243,80 @@ static void test_reregister_kept_binding_ends(void)
 
 
 /*
+ * The binding kept for the replacing attempt is kept only while it is
+ * valid (24229a.txt:5350 does not void it; its expiry does): at the
+ * expiry of the last 2xx's lifetime it is lost at once, the attempt going
+ * on as an ordinary initial registration. The expiry is a deadline of its
+ * own while the binding is kept, so a refused uplink retrying every 2 s
+ * cannot keep it "registered" past it.
+ */
+static void test_kept_binding_lost_at_expiry(void)
+{
+    struct ims_registration reg;
+    struct ims_reg_request req;
+    struct ims_reg_response r;
+    char cid[64], cid2[64];
+    uint64_t t, at, now;
+
+    /* Granted 3600 s at 0: refresh at 3000 s, answered 500 with
+     * Retry-After 540 s: the attempt at 3540 s, still in flight at 3600 s. */
+    registered_pau(&reg, cid);
+    ims_reg_set_random(&reg, draw_min, NULL);
+    t = reg.refresh_at_ms;
+    assert(t == 3000000);
+    assert(ims_reg_tick(&reg, t) == IMS_REG_EV_SEND);
+    r = response(500, 0);
+    r.has_retry_after = true;
+    r.retry_after_s = 540;
+    assert(ims_reg_on_response(&reg, &r, t) == IMS_REG_EV_NONE);
+    assert(ims_reg_next_deadline(&reg, &at) && at == 3540000);
+    assert(ims_reg_tick(&reg, at) == IMS_REG_EV_SEND);
+    assert(ims_reg_is_registered(&reg) && reg.state == IMS_REG_REGISTERING);
+    assert(ims_reg_build_request(&reg, &req) == 0);
+    snprintf(cid2, sizeof(cid2), "%s", req.req.call_id);
+    /* The expiry, the next deadline while the attempt runs. */
+    assert(ims_reg_next_deadline(&reg, &at) && at == 3600000);
+    assert(ims_reg_tick(&reg, 3599999) == IMS_REG_EV_NONE);
+    assert(ims_reg_is_registered(&reg));
+    ims_reg_tick(&reg, 3600000);
+    assert(!ims_reg_is_registered(&reg) && ims_reg_binding(&reg) == 0);
+    assert(reg.n_service_routes == 0 && !ims_reg_mo_identity(&reg));
+    assert(reg.loss.reason == IMS_REG_LOSS_EXPIRED && reg.failures == 0);
+    /* The attempt goes on: same Call-ID, its answer registers. */
+    assert(reg.state == IMS_REG_REGISTERING);
+    assert(!ims_reg_next_deadline(&reg, &at));
+    assert(ims_reg_build_request(&reg, &req) == 0);
+    assert(!strcmp(req.req.call_id, cid2));
+    r = response_pau("<sip:+33600000001@ims.test>");
+    assert(ims_reg_on_response(&reg, &r, 3601000) == IMS_REG_EV_REGISTERED);
+    assert(ims_reg_is_registered(&reg));
+
+    /* Waiting for a Retry-After that ends after the expiry is lost at
+     * once already; one that ends just before it, then the uplink refusing
+     * every replacing REGISTER: lost at the expiry, never later. */
+    registered_pau(&reg, cid);
+    t = reg.refresh_at_ms;
+    assert(ims_reg_tick(&reg, t) == IMS_REG_EV_SEND);
+    r = response(500, 0);
+    assert(ims_reg_on_response(&reg, &r, t) == IMS_REG_EV_SEND);
+    now = t;
+    for (int k = 0; k < 400; k++) {
+        assert(ims_reg_on_local_failure(&reg, now) == IMS_REG_EV_FAILED);
+        assert(ims_reg_is_registered(&reg) == (now < 3600000));
+        assert(ims_reg_next_deadline(&reg, &at));
+        if (ims_reg_is_registered(&reg))
+            assert(at <= 3600000);
+        now = at;
+        while (ims_reg_tick(&reg, now) != IMS_REG_EV_SEND) {
+            assert(ims_reg_next_deadline(&reg, &at) && at > now);
+            now = at;
+        }
+    }
+    assert(now > 3600000 + 100000);
+    assert(!ims_reg_is_registered(&reg) && reg.failures == 0);
+}
+
+/*
  * The other answers to a re-REGISTER keep today's effect: the binding is
  * lost at once (a Timer F, a 503 with a Retry-After above Timer F, a 404,
  * a 503 without one).
@@ -2459,6 +2533,7 @@ int main(void)
     test_reregister_504_initial_registration();
     test_reregister_other_failures_lose_at_once();
     test_reregister_kept_binding_ends();
+    test_kept_binding_lost_at_expiry();
     test_305_leaves_the_pcscf_ignoring_the_contact();
     test_two_invalid_challenges_stop();
     if (probe_entropy_seam()) {

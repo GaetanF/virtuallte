@@ -1329,6 +1329,53 @@ static void test_instances_seeded_apart(void)
     printf("test_instances_seeded_apart: ok\n");
 }
 
+
+/*
+ * On the wire: granted 8 s, the refresh at 4 s answered 500 with
+ * Retry-After 3; the replacing REGISTER (about 7 s) is never answered.
+ * The kept binding is lost at its expiry (8 s), before that REGISTER's
+ * Timer F, which still runs: the attempt goes on as an initial
+ * registration; the next one comes after the retry delay.
+ */
+static void test_kept_binding_lost_at_expiry(void)
+{
+    static struct sip_peer peer;
+    const struct peer_rule rules[] = {
+        { .method = "REGISTER", .count = 1, .act = PEER_ACT_ACCEPT,
+          .expires_s = 8 },
+        { .method = "REGISTER", .count = 1, .act = PEER_ACT_RESPOND,
+          .code = 500, .has_retry_after = true, .retry_after_s = 3 },
+        { .method = "REGISTER", .count = 1, .act = PEER_ACT_SILENT },
+        { .method = "REGISTER", .act = PEER_ACT_ACCEPT },
+    };
+    struct ims_service *svc = start_scripted(&peer, false, rules, 4);
+    struct peer_txn t0, t2, later;
+    long long lost;
+
+    peer_activate(&peer);
+    assert(wait_until(is_registered, svc, 3000) == 0);
+    assert(register_count_at_least(&peer, 3, 9000) == 0);
+    assert(peer_txn(&peer, "REGISTER", 0, &t0) == 0);
+    assert(peer_txn(&peer, "REGISTER", 2, &t2) == 0);
+    assert(ims_service_registered(svc));
+    (void)wait_lost(svc, t2.first_ms, 2500);
+    lost = (long long)g_lost_at - (long long)t0.last_ms;
+    printf("  replacing REGISTER %lld ms after the 200, binding lost %lld "
+           "ms after it (lifetime 8000 ms)\n",
+           (long long)t2.first_ms - (long long)t0.last_ms, lost);
+    assert(lost >= 7950 && lost < 8000 + 300);
+    assert(info(svc).loss.reason == IMS_REG_LOSS_EXPIRED);
+    /* Its Timer F still to come: the REGISTER is retransmitted. */
+    ms_sleep(900);
+    assert(peer_txn(&peer, "REGISTER", 2, &later) == 0);
+    assert(later.sends > t2.sends && later.answer == 0);
+    assert(peer_count(&peer, "REGISTER") == 3);
+    assert(wait_until(is_registered, svc, 3200 + FIRST_RETRY_MAX_MS + 1500) == 0);
+    assert(peer_count(&peer, "REGISTER") == 4);
+    finish(svc);
+    printf("test_kept_binding_lost_at_expiry: ok\n");
+}
+
 /* RECOVERY_TESTS="name,name": only those (a reproduction, one at a time). */
 static bool selected(const char *name)
 {
@@ -1378,6 +1425,7 @@ int main(void)
     RUN(test_loss_abandons_the_replacing_register);
     RUN(test_two_invalid_challenges_stop);
     RUN(test_instances_seeded_apart);
+    RUN(test_kept_binding_lost_at_expiry);
     printf("ims_sip_recovery_test: OK\n");
     return 0;
 }

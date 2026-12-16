@@ -667,6 +667,7 @@ static const char *loss_name(enum ims_reg_loss_reason r)
     case IMS_REG_LOSS_REJECTED:    return "rejected";
     case IMS_REG_LOSS_NOT_SENT:    return "not sent";
     case IMS_REG_LOSS_USE_PROXY:   return "305";
+    case IMS_REG_LOSS_EXPIRED:     return "expired";
     }
     return "?";
 }
