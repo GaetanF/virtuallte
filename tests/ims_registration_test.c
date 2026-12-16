@@ -2992,6 +2992,13 @@ static void test_503_short_retry_after_to_refresh_keeps_binding(void)
     assert(!strcmp(req.req.call_id, cid));          /* a reregistration */
     r = response(200, 3600);
     assert(ims_reg_on_response(&reg, &r, at) == IMS_REG_EV_REGISTERED);
+    /* A 2xx in between: the next refresh's short 503 keeps it again. */
+    assert(ims_reg_tick(&reg, reg.refresh_at_ms) == IMS_REG_EV_SEND);
+    r = response(503, 0);
+    r.has_retry_after = true;
+    r.retry_after_s = 5;
+    assert(ims_reg_on_response(&reg, &r, at + T_REFRESH) == IMS_REG_EV_NONE);
+    assert(ims_reg_is_registered(&reg) && reg.failures == 0);
 
     registered(&reg, 0, cid);
     assert(ims_reg_tick(&reg, T_REFRESH) == IMS_REG_EV_SEND);
