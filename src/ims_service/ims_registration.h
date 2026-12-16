@@ -282,7 +282,9 @@ enum ims_reg_event ims_reg_start(struct ims_registration *reg,
                                  uint64_t now_ms);
 /* Drop all state (PDU or transport gone): no request is sent. */
 void ims_reg_reset(struct ims_registration *reg);
-/* Ask for de-registration. Returns SEND when there is a binding to remove. */
+/* Ask for de-registration. Returns SEND when there is a binding to remove
+ * (a binding kept while its replacement waits or runs included: the caller
+ * gives up a REGISTER in flight first). */
 enum ims_reg_event ims_reg_stop(struct ims_registration *reg, uint64_t now_ms);
 
 /* Build the request for the current state. Returns 0 on success. */

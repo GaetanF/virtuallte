@@ -981,11 +981,29 @@ static void worker_end_calls(struct ims_service *svc, uint64_t deadline)
 static void worker_deregister(struct ims_service *svc)
 {
     uint64_t deadline, stop_by = now_ms() + IMS_DEREG_TIMEOUT_MS;
+    bool access;
 
+    /* The access as last pushed: a stop takes no change in. Without it
+     * nothing can leave, so nothing is sent and nothing waited for; the
+     * calls end locally when the voice worker stops. */
+    pthread_mutex_lock(&svc->lock);
+    access = svc->access.available && !svc->access.sr_blocked_t3525;
+    pthread_mutex_unlock(&svc->lock);
+    if (!access) {
+        if (ims_reg_is_registered(&svc->reg))
+            LOG_INF(IMS, "IMS stop with no access: no de-REGISTER sent");
+        return;
+    }
     /* One bound for the whole stop: calls get half of it at most. */
     worker_end_calls(svc, now_ms() + IMS_DEREG_TIMEOUT_MS / 2);
     if (!ims_reg_is_registered(&svc->reg) || !ims_sip_engine_ready(svc->engine))
         return;
+    /* A REGISTER in flight (a refresh, or the attempt replacing the
+     * binding) is given up: one REGISTER at a time (RFC 3261 §10.2), and
+     * its late answer is never taken for the de-REGISTER's. */
+    if (svc->reg.state == IMS_REG_REFRESHING ||
+        svc->reg.state == IMS_REG_REGISTERING)
+        ims_sip_engine_abandon(svc->engine, on_register_response);
     if (ims_reg_stop(&svc->reg, now_ms()) != IMS_REG_EV_SEND)
         return;
     send_register(svc);

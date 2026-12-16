@@ -2231,7 +2231,22 @@ static void test_reregister_kept_binding_ends(void)
             assert(reg.n_service_routes == 0 && !ims_reg_mo_identity(&reg));
             break;
         case 1:
-            assert(ims_reg_stop(&reg, t + 10) == IMS_REG_EV_NONE);
+            /* A stop removes the binding still in use: a de-REGISTER on
+             * its own Call-ID (the replacement only waited), and its 200
+             * ends it. */
+            assert(ims_reg_stop(&reg, t + 10) == IMS_REG_EV_SEND);
+            assert(!ims_reg_is_registered(&reg) &&
+                   reg.state == IMS_REG_DEREGISTERING);
+            {
+                struct ims_reg_request req;
+
+                assert(ims_reg_build_request(&reg, &req) == 0);
+                assert(!strcmp(req.expires, "0") &&
+                       !strcmp(req.req.call_id, cid));
+            }
+            r = response(200, 0);
+            assert(ims_reg_on_response(&reg, &r, t + 20) ==
+                   IMS_REG_EV_DEREGISTERED);
             assert(!ims_reg_is_registered(&reg) && reg.state == IMS_REG_IDLE);
             break;
         case 2:

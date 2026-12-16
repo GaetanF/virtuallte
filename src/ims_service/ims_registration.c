@@ -677,6 +677,15 @@ enum ims_reg_event ims_reg_stop(struct ims_registration *reg, uint64_t now_ms)
 {
     (void)now_ms;
     reg->due = false;
+    /* The binding kept for its replacement is still the one in use: it is
+     * removed too. Expires 0 removes a contact's binding whatever the
+     * Call-ID (RFC 3261 §10.3, rfc3261.txt:3647-3653): the current one is
+     * used, the binding's own while the replacement only waits. */
+    if (reg->keep_binding &&
+        (reg->state == IMS_REG_REGISTERING || reg->state == IMS_REG_BACKOFF)) {
+        reg->keep_binding = false;
+        reg->state = IMS_REG_REGISTERED;
+    }
     switch (reg->state) {
     case IMS_REG_REGISTERED:
     case IMS_REG_REFRESHING:

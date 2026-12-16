@@ -1864,6 +1864,105 @@ static void test_rereg_timer_f_call_handling_per_clause(void)
     printf("test_rereg_timer_f_call_handling_per_clause: ok\n");
 }
 
+/* ------------------------------------------------------------------------ */
+/* stop                                                                      */
+/* ------------------------------------------------------------------------ */
+
+/*
+ * The service stops while there is no access: nothing can leave, so no
+ * de-REGISTER is sent (not even handed over) and the stop does not wait
+ * for its answer (the 2 s bound). With the access it is sent as before.
+ */
+static void test_stop_during_loss_no_dereg_wait(void)
+{
+    static struct sip_peer peer;
+    struct ims_service *svc = start(&peer, false, 0, true);
+    uint64_t t;
+
+    peer_radio(&peer, false);
+    assert(wait_until(access_lost_seen, svc, 1000) == 0);
+    t = test_now_ms();
+    finish(svc);
+    t = test_now_ms() - t;
+    printf("  stop with no access: %llu ms, %d REGISTER(s), %u held\n",
+           (unsigned long long)t, peer_count(&peer, "REGISTER"),
+           peer_held(&peer));
+    assert(t < 500);
+    assert(peer_count(&peer, "REGISTER") == 1 && peer_held(&peer) == 0);
+    assert(peer_bound(&peer, NULL));
+
+    svc = start(&peer, false, 0, true);
+    finish(svc);
+    {
+        struct peer_txn last;
+
+        assert(peer_txn(&peer, "REGISTER", -1, &last) == 0);
+        assert(peer_count(&peer, "REGISTER") == 2 && last.answer == 200);
+        assert(!peer_bound(&peer, NULL));       /* removed by Expires 0 */
+    }
+    printf("test_stop_during_loss_no_dereg_wait: ok\n");
+}
+
+/*
+ * The service stops while the binding is kept for its replacement (a
+ * refresh answered 500): the binding still in use is removed with a
+ * de-REGISTER. Waiting for the Retry-After, it goes on the binding's own
+ * Call-ID; with the replacing REGISTER in flight, that REGISTER is given up
+ * (never answered for a new binding) and the de-REGISTER takes the current
+ * Call-ID, which removes the contact's binding all the same (RFC 3261
+ * §10.3, rfc3261.txt:3647-3653).
+ */
+static void test_stop_with_kept_binding_deregisters(void)
+{
+    static struct sip_peer peer;
+    for (int k = 0; k < 2; k++) {
+        const struct peer_rule rules[] = {
+            { .method = "REGISTER", .count = 1, .act = PEER_ACT_ACCEPT,
+              .expires_s = 8 },
+            { .method = "REGISTER", .count = 1, .act = PEER_ACT_RESPOND,
+              .code = 500, .has_retry_after = k == 0, .retry_after_s = 3 },
+            { .method = "REGISTER", .count = k == 1, .act = k == 1
+                                                     ? PEER_ACT_SILENT
+                                                     : PEER_ACT_ACCEPT },
+            { .method = "REGISTER", .act = PEER_ACT_ACCEPT },
+        };
+        struct ims_service *svc = start_scripted(&peer, false, rules, 4);
+        struct peer_txn t0, last, rep;
+        int n;
+
+        peer_activate(&peer);
+        assert(wait_until(is_registered, svc, 3000) == 0);
+        assert(peer_txn(&peer, "REGISTER", 0, &t0) == 0);
+        assert(register_count_at_least(&peer, 2 + k, 6000) == 0);
+        ms_sleep(200);
+        assert(ims_service_registered(svc));
+        finish(svc);
+        n = peer_count(&peer, "REGISTER");
+        assert(peer_txn(&peer, "REGISTER", -1, &last) == 0);
+        printf("  stop with the binding kept (%s): %d REGISTERs, the last "
+               "answered %d on the %s Call-ID, bound %d\n",
+               k ? "replacement in flight" : "waiting for the Retry-After", n,
+               last.answer, strcmp(last.call_id, t0.call_id) ? "new" : "old",
+               (int)peer_bound(&peer, NULL));
+        assert(n == 3 + k && last.answer == 200 && !peer_bound(&peer, NULL));
+        assert(k == 1 || !strcmp(last.call_id, t0.call_id));
+        if (k == 1) {
+            assert(peer_txn(&peer, "REGISTER", 2, &rep) == 0);
+            assert(!strcmp(last.call_id, rep.call_id) && last.cseq > rep.cseq);
+            /* Given up before the de-REGISTER: none of its datagrams after. */
+            assert(rep.last_ms <= last.first_ms);
+            {
+                unsigned sends = rep.sends;
+
+                ms_sleep(300);
+                assert(peer_txn(&peer, "REGISTER", 2, &rep) == 0);
+                assert(rep.sends == sends);
+            }
+        }
+    }
+    printf("test_stop_with_kept_binding_deregisters: ok\n");
+}
+
 /* RECOVERY_TESTS="name,name": only those (a reproduction, one at a time). */
 static bool selected(const char *name)
 {
@@ -1923,6 +2022,8 @@ int main(void)
     RUN(test_register_in_flight_survives_short_outage);
     RUN(test_rereg_timer_f_after_radio_loss_applies_51141);
     RUN(test_rereg_timer_f_call_handling_per_clause);
+    RUN(test_stop_during_loss_no_dereg_wait);
+    RUN(test_stop_with_kept_binding_deregisters);
     printf("ims_sip_recovery_test: OK\n");
     return 0;
 }
