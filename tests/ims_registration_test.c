@@ -2299,7 +2299,9 @@ static void test_kept_binding_lost_at_expiry(void)
     assert(ims_reg_tick(&reg, t) == IMS_REG_EV_SEND);
     r = response(500, 0);
     assert(ims_reg_on_response(&reg, &r, t) == IMS_REG_EV_SEND);
-    now = t;
+    /* Refused 1.001 s later, then every 2 s: a retry falls 1 ms past the
+     * expiry, which then comes first. */
+    now = t + 1001;
     for (int k = 0; k < 400; k++) {
         assert(ims_reg_on_local_failure(&reg, now) == IMS_REG_EV_FAILED);
         assert(ims_reg_is_registered(&reg) == (now < 3600000));
