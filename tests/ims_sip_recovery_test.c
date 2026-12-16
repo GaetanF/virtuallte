@@ -1680,7 +1680,9 @@ static void test_register_in_flight_survives_short_outage(void)
     ms_sleep(1000);
     peer_radio(&peer, true);
     assert(wait_until(two_register_200s, &peer, 3000) == 0);
-    ms_sleep(500);
+    /* Longer than the return's spread: a refresh made anew on the return
+     * would have left by now. */
+    ms_sleep(IMS_REG_RETURN_SPREAD_MS + 500);
     assert(peer_txn(&peer, "REGISTER", 1, &t1) == 0);
     printf("  refresh across a 1 s outage: %u datagrams at the P-CSCF over "
            "%llu ms, %u held, %d REGISTER transaction(s)\n", t1.sends,
