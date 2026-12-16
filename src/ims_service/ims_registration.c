@@ -648,6 +648,7 @@ enum ims_reg_event ims_reg_start(struct ims_registration *reg,
     reg->refresh_at_ms = 0;
     reg->retry_at_ms = 0;
     reg->due = false;
+    reg->rereg_in_flight = false;
     return IMS_REG_EV_SEND;
 }
 
@@ -670,6 +671,7 @@ static enum ims_reg_event restart_keeping_binding(struct ims_registration *reg,
     reg->refresh_at_ms = 0;
     reg->retry_at_ms = 0;
     reg->due = false;
+    reg->rereg_in_flight = false;
     return IMS_REG_EV_SEND;
 }
 
@@ -677,6 +679,7 @@ enum ims_reg_event ims_reg_stop(struct ims_registration *reg, uint64_t now_ms)
 {
     (void)now_ms;
     reg->due = false;
+    reg->rereg_in_flight = false;
     /* The binding kept for its replacement is still the one in use: it is
      * removed too. Expires 0 removes a contact's binding whatever the
      * Call-ID (RFC 3261 §10.3, rfc3261.txt:3647-3653): the current one is
@@ -1036,11 +1039,15 @@ enum ims_reg_event ims_reg_on_response(struct ims_registration *reg,
                                        uint64_t now_ms)
 {
     bool deregistering = reg->state == IMS_REG_DEREGISTERING;
+    bool rereg;
 
     if (reg->state != IMS_REG_REGISTERING && reg->state != IMS_REG_REFRESHING &&
         !deregistering)
         return IMS_REG_EV_NONE;
     reg->last_outcome = rsp->status ? IMS_SIP_OUTCOME_RESPONSE : rsp->outcome;
+    /* This answer ends the re-REGISTER in flight, if it was one. */
+    rereg = reg->state == IMS_REG_REFRESHING || reg->rereg_in_flight;
+    reg->rereg_in_flight = false;
 
     if (rsp->status >= 200 && rsp->status < 300)
         return on_success(reg, rsp, now_ms);
@@ -1104,8 +1111,8 @@ enum ims_reg_event ims_reg_on_response(struct ims_registration *reg,
      * not (TS 24.229 §5.1.1.4.1, 24229a.txt:5359-5373): the flow failed.
      * The binding is lost at once; the dialogs and transactions of the
      * flow are the caller's to stop (FLOW_FAILED); then the next step. */
-    if (reg->state == IMS_REG_REFRESHING && rsp->status == 0 &&
-        rsp->outcome == IMS_SIP_OUTCOME_TIMEOUT && rsp->sent) {
+    if (rereg && rsp->status == 0 && rsp->outcome == IMS_SIP_OUTCOME_TIMEOUT &&
+        rsp->sent) {
         register_loss(reg, rsp);
         after_flow_failure(reg, now_ms);
         LOG_WRN(IMS, "IMS SIP re-REGISTER timed out: the flow failed, initial "
@@ -1350,6 +1357,7 @@ static void binding_expired(struct ims_registration *reg, uint64_t now_ms)
     forget_public_ids(reg);
     if (reg->state == IMS_REG_REFRESHING) {
         reg->state = IMS_REG_REGISTERING;
+        reg->rereg_in_flight = true;
     } else if (reg->state == IMS_REG_REGISTERED) {
         reg->state = IMS_REG_BACKOFF;
         reg->due = false;

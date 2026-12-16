@@ -3040,9 +3040,41 @@ static void test_503_short_retry_after_bounded(void)
     printf("test_503_short_retry_after_bounded: ok\n");
 }
 
+/*
+ * A refresh still in flight when the binding expires is still a
+ * re-REGISTER: its Timer F, once it left, is the flow's failure (24229a.txt:
+ * 5359-5373), whatever the expiry did to the registration meanwhile.
+ */
+static void test_rereg_in_flight_at_expiry_keeps_its_timer_f(void)
+{
+    struct ims_registration reg;
+    struct ims_reg_response r = timer_f(true);
+    char cid[64];
+
+    registered(&reg, 0, cid);
+    ims_reg_set_access(&reg, false, 1000);
+    assert(ims_reg_tick(&reg, T_REFRESH) == IMS_REG_EV_NONE);
+    ims_reg_set_access(&reg, true, T_EXPIRY - 10000);
+    assert(ims_reg_tick(&reg, T_EXPIRY - 10000 + IMS_REG_RETURN_SPREAD_MS) ==
+           IMS_REG_EV_SEND);
+    assert(ims_reg_tick(&reg, T_EXPIRY) == IMS_REG_EV_FAILED);
+    assert(!ims_reg_is_registered(&reg) && facts(&reg).in_flight);
+    assert(ims_reg_on_response(&reg, &r, T_EXPIRY + 25000) ==
+           IMS_REG_EV_FLOW_FAILED);
+    assert(reg.loss.reason == IMS_REG_LOSS_TIMEOUT && reg.failures == 1);
+    /* Its 200 instead binds again, as before. */
+    registered(&reg, 0, cid);
+    assert(ims_reg_tick(&reg, T_REFRESH) == IMS_REG_EV_SEND);
+    assert(ims_reg_tick(&reg, T_EXPIRY) == IMS_REG_EV_FAILED);
+    r = response(200, 3600);
+    assert(ims_reg_on_response(&reg, &r, T_EXPIRY + 100) == IMS_REG_EV_REGISTERED);
+    printf("test_rereg_in_flight_at_expiry_keeps_its_timer_f: ok\n");
+}
+
 int main(void)
 {
     test_503_short_retry_after_bounded();
+    test_rereg_in_flight_at_expiry_keeps_its_timer_f();
     test_rereg_timer_f_flow_failed();
     test_503_short_retry_after_to_refresh_keeps_binding();
     test_t3525_blocks_refresh_as_temporary_pure();
