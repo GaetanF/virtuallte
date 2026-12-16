@@ -264,6 +264,18 @@ static void enter_backoff(struct ims_registration *reg, uint64_t now_ms)
 }
 
 /*
+ * What follows the failure of the flow a re-REGISTER's Timer F showed
+ * (24229a.txt:5362-5367): another P-CSCF of the known ones not marked
+ * unavailable may be tried; when every known one failed, a new set may be
+ * obtained, and the initial registration follows. With one P-CSCF known,
+ * that is the initial registration through the retry delay.
+ */
+static void after_flow_failure(struct ims_registration *reg, uint64_t now_ms)
+{
+    enter_backoff(reg, now_ms);
+}
+
+/*
  * A Retry-After to the REGISTER (24229a.txt:5137 for a 4xx, 5xx except 503
  * or 6xx, 5138-5146 for a 503 above Timer F; 5147-5148 keep the P-CSCF for one
  * below): no new attempt before it. The wait is drawn in [Retry-After,
@@ -1076,6 +1088,20 @@ enum ims_reg_event ims_reg_on_response(struct ims_registration *reg,
         if (reg->requested_expires > reg->expires_floor)
             reg->expires_floor = reg->requested_expires;
         return IMS_REG_EV_SEND;
+    }
+
+    /* Timer F of a re-REGISTER that left the UE, a radio loss in between or
+     * not (TS 24.229 §5.1.1.4.1, 24229a.txt:5359-5373): the flow failed.
+     * The binding is lost at once; the dialogs and transactions of the
+     * flow are the caller's to stop (FLOW_FAILED); then the next step. */
+    if (reg->state == IMS_REG_REFRESHING && rsp->status == 0 &&
+        rsp->outcome == IMS_SIP_OUTCOME_TIMEOUT && rsp->sent) {
+        register_loss(reg, rsp);
+        after_flow_failure(reg, now_ms);
+        LOG_WRN(IMS, "IMS SIP re-REGISTER timed out: the flow failed, initial "
+                "registration in %llu ms",
+                (unsigned long long)(reg->retry_at_ms - now_ms));
+        return IMS_REG_EV_FLOW_FAILED;
     }
 
     /* 403, 408, 500 or 504 to a re-REGISTER (24229a.txt:5350): an initial

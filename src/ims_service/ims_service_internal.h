@@ -181,6 +181,9 @@ struct ims_service {
      * from within the PJSIP callback that reported it. */
     bool loss_pending;
     struct ims_reg_loss pending_loss;
+    /* A re-REGISTER's Timer F said the flow failed: its dialogs and
+     * transactions are stopped by the worker cycle, outside PJSIP. */
+    bool flow_failed;
 
     struct ims_voice voice;
 };

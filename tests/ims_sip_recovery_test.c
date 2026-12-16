@@ -1697,6 +1697,173 @@ static void test_register_in_flight_survives_short_outage(void)
     printf("test_register_in_flight_survives_short_outage: ok\n");
 }
 
+/* ------------------------------------------------------------------------ */
+/* the re-REGISTER's Timer F                                                 */
+/* ------------------------------------------------------------------------ */
+
+static const char k_peer_sdp[] =
+    "v=0\r\no=- 1 1 IN IP4 10.60.0.1\r\ns=-\r\nc=IN IP4 10.60.0.1\r\nt=0 0\r\n"
+    "m=audio 50000 RTP/AVP 8 101\r\na=rtpmap:8 PCMA/8000\r\n"
+    "a=rtpmap:101 telephone-event/8000\r\na=fmtp:101 0-15\r\na=ptime:20\r\n"
+    "a=sendrecv\r\n";
+
+static int g_rtp_out;          /* RTP datagrams the UE sent to the peer */
+
+static int count_rtp(void *ud, const struct ims_udp_packet *udp)
+{
+    (void)ud;
+    if (udp->dst_port != 50000)
+        return 0;
+    __atomic_add_fetch(&g_rtp_out, 1, __ATOMIC_RELAXED);
+    return 1;
+}
+
+static int rtp_out(void)
+{
+    return __atomic_load_n(&g_rtp_out, __ATOMIC_RELAXED);
+}
+
+static bool call_in_state(struct ims_service *svc, uint32_t id,
+                          enum ims_call_state st, unsigned max_ms)
+{
+    struct ims_call_info list[4];
+    uint64_t end = test_now_ms() + max_ms;
+
+    for (;;) {
+        size_t n = ims_service_call_list(svc, list, 4, NULL);
+
+        for (size_t k = 0; k < n; k++)
+            if (list[k].id == id && list[k].state == st)
+                return true;
+        if (test_now_ms() >= end)
+            return false;
+        ms_sleep(5);
+    }
+}
+
+/*
+ * The refresh left; the radio was then lost, its 200 with it, and its
+ * Timer F ends during the loss (24229a.txt:5359-5373, "also after a radio
+ * loss"): the registration is lost at once, the ringing call's dialog
+ * stopped with no SIP for it (no CANCEL: nothing is even attempted, not a
+ * datagram held after it), the call ended for the frontends (state
+ * released, network cause). On the access's return only the initial
+ * registration leaves, on a new Call-ID; the call is never dialled again.
+ */
+static void test_rereg_timer_f_after_radio_loss_applies_51141(void)
+{
+    static struct sip_peer peer;
+    struct ims_service *svc = start(&peer, true, 8, true);
+    struct peer_msg invite;
+    struct peer_txn t0, t2;
+    uint32_t id, cause = 0;
+    unsigned held;
+    uint64_t lost;
+
+    assert(peer_txn(&peer, "REGISTER", 0, &t0) == 0);
+    id = dial(svc);
+    assert(peer_wait(&peer, "INVITE ", 2000, &invite) == 0);
+    peer_respond(&peer, &invite, 180, "Ringing", NULL, NULL, NULL, 0);
+    assert(call_in_state(svc, id, IMS_CALL_ALERTING, 1000));
+    peer_radio_down_after(&peer, "REGISTER", 1);
+    assert(wait_until(peer_down, &peer, 6000) == 0);
+    peer_push_access(&peer, false);
+    lost = wait_lost(svc, test_now_ms(), k_timers.timeout_ms + 1000);
+    assert(call_released(svc, id, 200, &cause));
+    held = peer_held(&peer);
+    printf("  refresh Timer F during the loss: registration lost %llu ms "
+           "after the link, call released with cause %u, %u datagrams "
+           "held\n", (unsigned long long)lost, cause, held);
+    assert(cause == IMS_CALL_CAUSE_NETWORK_LOST);
+    assert(info(svc).loss.reason == IMS_REG_LOSS_TIMEOUT &&
+           info(svc).loss.on_register && info(svc).failures == 1);
+    ms_sleep(500);
+    assert(peer_held(&peer) == held);       /* nothing more attempted */
+    peer_radio(&peer, true);
+    assert(wait_until(is_registered, svc, IMS_REG_RETURN_SPREAD_MS +
+                                          FIRST_RETRY_MAX_MS + 1500) == 0);
+    ms_sleep(500);
+    assert(peer_count(&peer, "REGISTER") == 3);
+    assert(peer_txn(&peer, "REGISTER", 2, &t2) == 0);
+    assert(strcmp(t2.call_id, t0.call_id) != 0 && t2.cseq == 1);
+    assert(peer_count(&peer, "INVITE") == 1);
+    assert(peer_count(&peer, "CANCEL") == 0 && peer_count(&peer, "BYE") == 0);
+    assert(call_in_state(svc, id, IMS_CALL_RELEASED, 0) ||
+           !call_live(svc, id));
+    finish(svc);
+    printf("test_rereg_timer_f_after_radio_loss_applies_51141: ok\n");
+}
+
+/*
+ * The clause's actions on the flow, radio up: the refresh unanswered, a
+ * call ACTIVE (its media running) and an MO SMS in flight when its Timer F
+ * fires. The call ends at once with no BYE, its media stops; the MESSAGE
+ * transaction is given up (no datagram after it) and its SMS fails then,
+ * not at its own Timer F; the initial registration follows through the
+ * retry delay. Nothing is sent again.
+ */
+static void test_rereg_timer_f_call_handling_per_clause(void)
+{
+    static struct sip_peer peer;
+    const struct peer_rule rules[] = {
+        { .method = "REGISTER", .count = 1, .act = PEER_ACT_ACCEPT,
+          .expires_s = 8 },
+        { .method = "REGISTER", .count = 1, .act = PEER_ACT_SILENT },
+        { .method = "REGISTER", .act = PEER_ACT_ACCEPT },
+        { .method = "MESSAGE", .act = PEER_ACT_SILENT },
+    };
+    struct ims_service *svc = start_scripted(&peer, true, rules, 4);
+    struct peer_msg invite, ack;
+    struct peer_txn t0, t1, msg;
+    uint32_t id, ref, cause = 0;
+    unsigned sends;
+    int rtp;
+
+    __atomic_store_n(&g_rtp_out, 0, __ATOMIC_RELAXED);
+    peer.raw_hook = count_rtp;
+    peer_activate(&peer);
+    assert(wait_until(is_registered, svc, 3000) == 0);
+    assert(peer_txn(&peer, "REGISTER", 0, &t0) == 0);
+    id = dial(svc);
+    assert(peer_wait(&peer, "INVITE ", 2000, &invite) == 0);
+    peer_respond(&peer, &invite, 200, "OK",
+                 "Contact: <sip:remote@10.60.0.1:5060>\r\n", "application/sdp",
+                 (const uint8_t *)k_peer_sdp, strlen(k_peer_sdp));
+    assert(peer_wait(&peer, "ACK ", 2000, &ack) == 0);
+    assert(call_in_state(svc, id, IMS_CALL_ACTIVE, 1000));
+    /* The refresh at 4 s goes unanswered; then the SMS, whose own Timer F
+     * would come after the refresh's. */
+    assert(register_count_at_least(&peer, 2, 6000) == 0);
+    assert(peer_txn(&peer, "REGISTER", 1, &t1) == 0);
+    ref = submit_sms(svc);
+    assert(wait_until(two_register_200s, &peer, 1) != 0);
+    while (peer_count(&peer, "MESSAGE") < 1)
+        ms_sleep(5);
+    assert(rtp_out() > 0);
+    (void)wait_lost(svc, t1.first_ms, k_timers.timeout_ms + 1000);
+    assert(g_lost_at >= t1.first_ms + 3150);
+    assert(call_released(svc, id, 200, &cause));
+    assert(sms_result(svc, ref, 200) == IMS_SMS_RESULT_SEND_FAILED);
+    ms_sleep(100);
+    rtp = rtp_out();
+    assert(peer_txn(&peer, "MESSAGE", 0, &msg) == 0);
+    sends = msg.sends;
+    ms_sleep(600);
+    assert(peer_txn(&peer, "MESSAGE", 0, &msg) == 0);
+    printf("  refresh Timer F with a call up: call released cause %u, RTP "
+           "%d then %d, MESSAGE datagrams %u then %u\n", cause, rtp,
+           rtp_out(), sends, msg.sends);
+    assert(cause == IMS_CALL_CAUSE_NETWORK_LOST);
+    assert(rtp_out() == rtp && msg.sends == sends);
+    assert(info(svc).loss.reason == IMS_REG_LOSS_TIMEOUT);
+    expect_one_initial_register(&peer, svc, 2, t0.call_id);
+    assert(peer_count(&peer, "BYE") == 0 && peer_count(&peer, "CANCEL") == 0);
+    assert(peer_count(&peer, "INVITE") == 1 && peer_count(&peer, "MESSAGE") == 1);
+    peer.raw_hook = NULL;
+    finish(svc);
+    printf("test_rereg_timer_f_call_handling_per_clause: ok\n");
+}
+
 /* RECOVERY_TESTS="name,name": only those (a reproduction, one at a time). */
 static bool selected(const char *name)
 {
@@ -1754,6 +1921,8 @@ int main(void)
     RUN(test_message_expired_during_outage_not_resent);
     RUN(test_invite_expired_during_outage_no_duplicate_call);
     RUN(test_register_in_flight_survives_short_outage);
+    RUN(test_rereg_timer_f_after_radio_loss_applies_51141);
+    RUN(test_rereg_timer_f_call_handling_per_clause);
     printf("ims_sip_recovery_test: OK\n");
     return 0;
 }

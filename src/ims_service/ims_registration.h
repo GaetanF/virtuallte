@@ -38,6 +38,11 @@ enum ims_reg_event {
     IMS_REG_EV_REGISTERED,    /* binding (re)established */
     IMS_REG_EV_DEREGISTERED,  /* binding removed (by us) */
     IMS_REG_EV_FAILED,        /* attempt failed; retry scheduled */
+    /* A re-REGISTER that left the UE ended on Timer F (TS 24.229
+     * §5.1.1.4.1): the registration is lost like FAILED, and the flow
+     * failed: the dialogs and transactions sent on it are stopped, no SIP
+     * sent for them, their media released. */
+    IMS_REG_EV_FLOW_FAILED,
 };
 
 struct ims_reg_identity {

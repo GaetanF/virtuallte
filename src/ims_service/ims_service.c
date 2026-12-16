@@ -190,6 +190,11 @@ static void on_register_response(void *ud, const struct ims_sip_result *res,
     case IMS_REG_EV_DEREGISTERED:
         LOG_INF(IMS, "IMS SIP de-registered");
         break;
+    case IMS_REG_EV_FLOW_FAILED:
+        /* Stopped by the worker cycle (stop_flow), not from within the
+         * transaction callback reporting it. */
+        svc->flow_failed = true;
+        break;
     default:
         break;
     }
@@ -565,6 +570,7 @@ static void apply_pdu_state(struct ims_service *svc,
         memset(svc->mo_ctx, 0, sizeof(svc->mo_ctx));
         memset(svc->rp_ctx, 0, sizeof(svc->rp_ctx));
         svc->loss_pending = false;
+        svc->flow_failed = false;
         ims_reg_reset(&svc->reg);
         ims_sms_relay_reset(&svc->relay);
         svc->bound = *pdu;
@@ -654,7 +660,8 @@ static uint64_t sleep_budget(struct ims_service *svc, int engine_ms,
     uint64_t budget = UINT64_MAX;
     uint64_t deadline;
 
-    if (svc->loss_pending)          /* a callback of this pass recorded it */
+    /* A callback of this pass recorded it. */
+    if (svc->loss_pending || svc->flow_failed)
         return 0;
     if (engine_ms >= 0)
         budget = (uint64_t)engine_ms;
@@ -825,6 +832,48 @@ static void apply_access(struct ims_service *svc,
     }
 }
 
+/*
+ * The flow failed (a re-REGISTER's Timer F, TS 24.229 §5.1.1.4.1,
+ * 24229a.txt:5359-5361): "stop processing of all ongoing dialogs and
+ * transactions associated with that flow ... no further SIP signalling will
+ * be sent by the UE on behalf of these transactions or dialogs", their
+ * media released. Calls end locally (no BYE, no CANCEL) through the same
+ * end as a lost IMS session; requests in flight are given up, an MO SMS
+ * failed to its frontend at once. The registration already took its next
+ * step (the initial registration through the retry delay).
+ */
+static void stop_flow(struct ims_service *svc, bool stopping)
+{
+    int ended = 0;
+
+    if (!svc->flow_failed)
+        return;
+    svc->flow_failed = false;
+    if (stopping)
+        return;
+    ims_voice_pdu_down(svc);
+    pthread_mutex_lock(&svc->lock);
+    for (int i = 0; i < IMS_SMS_QUEUE_SIZE; i++) {
+        if (svc->mo_ctx[i].used &&
+            ims_sms_tracker_mark_reference(&svc->sms_tracker,
+                                           svc->mo_ctx[i].reference,
+                                           IMS_SMS_RESULT_SEND_FAILED))
+            ended++;
+    }
+    if (ended)
+        ims_service_notify_locked(svc);
+    pthread_mutex_unlock(&svc->lock);
+    ims_sip_engine_cancel_all(svc->engine);
+    memset(svc->mo_ctx, 0, sizeof(svc->mo_ctx));
+    memset(svc->rp_ctx, 0, sizeof(svc->rp_ctx));
+    svc->loss_pending = false;
+    LOG_INF(IMS, "IMS flow failed: its dialogs and transactions stopped with "
+            "no further SIP, %d SMS failed, initial registration in %llu ms",
+            ended,
+            (unsigned long long)(svc->reg.retry_at_ms > now_ms()
+                                     ? svc->reg.retry_at_ms - now_ms() : 0));
+}
+
 static void worker_cycle(struct ims_service *svc, uint64_t budget_ms,
                          bool stopping)
 {
@@ -890,6 +939,7 @@ static void worker_cycle(struct ims_service *svc, uint64_t budget_ms,
         (void)ims_sip_engine_rx(svc->engine, ip.packet, ip.packet_len);
     }
 
+    stop_flow(svc, stopping);
     apply_loss(svc, stopping);
     if (!stopping && ims_reg_tick(&svc->reg, now_ms()) == IMS_REG_EV_SEND)
         send_register(svc);

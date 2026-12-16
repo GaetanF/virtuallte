@@ -485,12 +485,13 @@ static void test_backoff(void)
     assert(ims_reg_on_response(&reg, &r, at) == IMS_REG_EV_REGISTERED);
     assert(reg.failures == 0);
 
-    /* A failed refresh drops the binding and retries from scratch. */
+    /* A failed refresh drops the binding and retries from scratch; its
+     * Timer F also says the flow failed (TS 24.229 §5.1.1.4.1). */
     assert(ims_reg_tick(&reg, reg.refresh_at_ms) == IMS_REG_EV_SEND);
     r = response(0, 0);
     r.outcome = IMS_SIP_OUTCOME_TIMEOUT;  /* left the UE */
     r.sent = true;
-    assert(ims_reg_on_response(&reg, &r, 0) == IMS_REG_EV_FAILED);
+    assert(ims_reg_on_response(&reg, &r, 0) == IMS_REG_EV_FLOW_FAILED);
     assert(!ims_reg_is_registered(&reg) && reg.n_service_routes == 0);
 }
 
@@ -673,7 +674,8 @@ static void test_register_failure_reason(void)
     assert(ims_reg_tick(&reg, reg.refresh_at_ms) == IMS_REG_EV_SEND);
     r.outcome = IMS_SIP_OUTCOME_TIMEOUT;  /* left the UE */
     r.sent = true;
-    assert(ims_reg_on_response(&reg, &r, 0) == IMS_REG_EV_FAILED);
+    /* A refresh's Timer F: the flow failed as well. */
+    assert(ims_reg_on_response(&reg, &r, 0) == IMS_REG_EV_FLOW_FAILED);
     assert(!ims_reg_is_registered(&reg) && reg.failures == 1);
     assert(reg.loss.reason == IMS_REG_LOSS_TIMEOUT && reg.loss.on_register &&
            reg.loss.status == 0 && reg.loss.binding == b);
@@ -2340,7 +2342,9 @@ static void test_reregister_other_failures_lose_at_once(void)
         r = response(statuses[k], 0);
         if (!statuses[k])
             r.outcome = IMS_SIP_OUTCOME_TIMEOUT, r.sent = true;
-        assert(ims_reg_on_response(&reg, &r, 0) == IMS_REG_EV_FAILED);
+        /* Timer F: the same loss, and the flow failed too. */
+        assert(ims_reg_on_response(&reg, &r, 0) ==
+               (statuses[k] ? IMS_REG_EV_FAILED : IMS_REG_EV_FLOW_FAILED));
         assert(!ims_reg_is_registered(&reg) && reg.failures == 1);
     }
     registered(&reg, 0, cid);
@@ -2903,8 +2907,48 @@ static void test_t3525_blocks_refresh_as_temporary_pure(void)
     printf("test_t3525_blocks_refresh_as_temporary_pure: ok\n");
 }
 
+/*
+ * Timer F of a re-REGISTER that left the UE (24229a.txt:5359-5373): the
+ * binding is lost at once, the flow failed (the caller stops its dialogs
+ * and transactions), and the initial registration follows through the
+ * retry delay on a new Call-ID. The same Timer F with nothing sent keeps
+ * the binding; an initial REGISTER's Timer F is no flow failure.
+ */
+static void test_rereg_timer_f_flow_failed(void)
+{
+    struct ims_registration reg;
+    struct ims_reg_request req;
+    struct ims_reg_response r = timer_f(true);
+    char cid[64];
+    uint64_t at;
+
+    registered(&reg, 0, cid);
+    ims_reg_set_random(&reg, draw_min, NULL);
+    assert(ims_reg_tick(&reg, T_REFRESH) == IMS_REG_EV_SEND);
+    assert(ims_reg_on_response(&reg, &r, T_REFRESH + 32000) ==
+           IMS_REG_EV_FLOW_FAILED);
+    assert(!ims_reg_is_registered(&reg) && reg.n_service_routes == 0);
+    assert(reg.loss.reason == IMS_REG_LOSS_TIMEOUT && reg.loss.on_register);
+    assert(reg.loss.cls == IMS_REG_CLASS_TRANSPORT && reg.failures == 1);
+    assert(ims_reg_next_deadline(&reg, &at) &&
+           at == T_REFRESH + 32000 + IMS_REG_BACKOFF_BASE_MS);
+    assert(ims_reg_tick(&reg, at) == IMS_REG_EV_SEND);
+    assert(ims_reg_build_request(&reg, &req) == 0);
+    assert(strcmp(req.req.call_id, cid) != 0 && req.req.cseq == 1);
+    /* Its own Timer F: an initial attempt's, no flow failure. */
+    assert(ims_reg_on_response(&reg, &r, at + 32000) == IMS_REG_EV_FAILED);
+
+    registered(&reg, 0, cid);
+    assert(ims_reg_tick(&reg, T_REFRESH) == IMS_REG_EV_SEND);
+    r = timer_f(false);
+    assert(ims_reg_on_response(&reg, &r, T_REFRESH + 32000) == IMS_REG_EV_NONE);
+    assert(ims_reg_is_registered(&reg));
+    printf("test_rereg_timer_f_flow_failed: ok\n");
+}
+
 int main(void)
 {
+    test_rereg_timer_f_flow_failed();
     test_t3525_blocks_refresh_as_temporary_pure();
     test_fact_refresh_due();
     test_fact_register_in_flight();
