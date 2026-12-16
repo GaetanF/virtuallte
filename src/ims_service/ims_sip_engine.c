@@ -1132,6 +1132,99 @@ bool ims_sip_msg_body(const struct ims_sip_msg *m, const char *content_type,
     return true;
 }
 
+_Static_assert(IMS_SIP_TIMER_F_MS == PJSIP_TD_TIMEOUT,
+               "Timer F / Timer B is PJSIP's transaction timeout");
+
+bool ims_sip_msg_retry_after(const struct ims_sip_msg *m, uint32_t *secs)
+{
+    const pjsip_retry_after_hdr *ra;
+
+    if (!m || !m->msg || !secs)
+        return false;
+    ra = pjsip_msg_find_hdr(m->msg, PJSIP_H_RETRY_AFTER, NULL);
+    if (!ra || ra->ivalue < 0)
+        return false;
+    *secs = (uint32_t)ra->ivalue;
+    return true;
+}
+
+/* A URI of a name-addr or addr-spec value (header parameters after an
+ * addr-spec, as in From). NULL when it does not parse. */
+static pjsip_uri *parse_identity(pj_pool_t *pool, const char *v, size_t n)
+{
+    char *buf;
+    pjsip_uri *uri;
+
+    while (n && (*v == ' ' || *v == '\t')) {
+        v++;
+        n--;
+    }
+    while (n && (v[n - 1] == ' ' || v[n - 1] == '\t'))
+        n--;
+    if (n == 0)
+        return NULL;
+    /* The parser reads a NUL-terminated buffer of its own. */
+    buf = pj_pool_alloc(pool, n + 1);
+    memcpy(buf, v, n);
+    buf[n] = '\0';
+    uri = pjsip_parse_uri(pool, buf, n, PJSIP_PARSE_URI_AS_NAMEADDR |
+                                        PJSIP_PARSE_URI_IN_FROM_TO_HDR);
+    return uri ? (pjsip_uri *)pjsip_uri_get_uri(uri) : NULL;
+}
+
+bool ims_sip_msg_asserted_by(const struct ims_sip_msg *m,
+                             const char (*uris)[IMS_SIP_URI_MAX], int n)
+{
+    static const pj_str_t pai = { (char *)"P-Asserted-Identity", 19 };
+    pjsip_uri *known[16];
+    const pjsip_generic_string_hdr *h;
+    pj_pool_t *pool;
+    int n_known = 0;
+    bool found = false;
+
+    if (!m || !m->msg || !uris || n <= 0 || !g_engine)
+        return false;
+    pool = pjsip_endpt_create_pool(g_engine->endpt, "ims-pai", 1024, 1024);
+    if (!pool)
+        return false;
+    for (int i = 0; i < n && n_known < (int)PJ_ARRAY_SIZE(known); i++) {
+        pjsip_uri *u = parse_identity(pool, uris[i], strnlen(uris[i],
+                                                             IMS_SIP_URI_MAX));
+        if (u)
+            known[n_known++] = u;
+    }
+    for (h = pjsip_msg_find_hdr_by_name(m->msg, &pai, NULL);
+         h && !found;
+         h = pjsip_msg_find_hdr_by_name(m->msg, &pai, h->next)) {
+        /* PAssertedID = "P-Asserted-Identity" HCOLON PAssertedID-value
+         * *(COMMA PAssertedID-value) (RFC 3325 §9.1): split at the commas
+         * outside <...> and quotes. */
+        const char *v = h->hvalue.ptr, *end = v + h->hvalue.slen, *item = v;
+        bool quoted = false, angle = false;
+
+        for (const char *c = v; c <= end && !found; c++) {
+            if (c < end && *c == '"' && !angle)
+                quoted = !quoted;
+            else if (c < end && !quoted && *c == '<')
+                angle = true;
+            else if (c < end && !quoted && *c == '>')
+                angle = false;
+            if (c < end && (*c != ',' || quoted || angle))
+                continue;
+            {
+                pjsip_uri *u = parse_identity(pool, item, (size_t)(c - item));
+
+                for (int k = 0; u && k < n_known && !found; k++)
+                    found = pjsip_uri_cmp(PJSIP_URI_IN_OTHER, u, known[k]) ==
+                            PJ_SUCCESS;
+            }
+            item = c + 1;
+        }
+    }
+    pj_pool_release(pool);
+    return found;
+}
+
 uint32_t ims_sip_msg_expires(const struct ims_sip_msg *m, uint32_t fallback)
 {
     const pjsip_contact_hdr *c;

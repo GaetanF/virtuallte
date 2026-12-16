@@ -21,6 +21,7 @@
 
 #include "../common/log.h"
 #include "../common/mono_wait.h"
+#include "ims_alt_service.h"
 #include "ims_ip.h"
 #include "ims_registration.h"
 #include "ims_sip_engine.h"
@@ -138,6 +139,9 @@ static void on_register_response(void *ud, const struct ims_sip_result *res,
         r.n_service_routes = ims_sip_msg_name_addrs(rsp, "Service-Route",
                                                     r.service_routes,
                                                     IMS_REG_MAX_ROUTES);
+        r.n_paths = ims_sip_msg_name_addrs(rsp, "Path", r.paths,
+                                           IMS_REG_MAX_ROUTES);
+        r.has_retry_after = ims_sip_msg_retry_after(rsp, &r.retry_after_s);
         char pau[IMS_SIP_HDR_MAX];
         int rc;
 
@@ -635,6 +639,31 @@ static const char *loss_name(enum ims_reg_loss_reason r)
     return "?";
 }
 
+/*
+ * A 504 asks for S-CSCF restoration only when it meets every condition of
+ * 24229a.txt:5936-5946: asserted by a URI of the Service-Route or Path
+ * received at registration, Content-Type application/3gpp-ims+xml (its
+ * parameters and any Content-Disposition aside), and the body asking for
+ * "restoration" by "initial-registration".
+ */
+static bool restoration_asked(const struct ims_registration *reg,
+                              const struct ims_sip_msg *rsp)
+{
+    char known[2 * IMS_REG_MAX_ROUTES][IMS_SIP_URI_MAX];
+    const uint8_t *body;
+    size_t len;
+    int n = 0;
+
+    for (int i = 0; i < reg->n_service_routes; i++)
+        memcpy(known[n++], reg->service_routes[i], IMS_SIP_URI_MAX);
+    for (int i = 0; i < reg->n_paths; i++)
+        memcpy(known[n++], reg->paths[i], IMS_SIP_URI_MAX);
+    return ims_sip_msg_asserted_by(rsp, (const char (*)[IMS_SIP_URI_MAX])known,
+                                   n) &&
+           ims_sip_msg_body(rsp, "application/3gpp-ims+xml", &body, &len) &&
+           ims_alt_service_restoration(body, len);
+}
+
 void ims_service_request_ended(struct ims_service *svc, uint32_t binding,
                                const struct ims_sip_result *res,
                                const struct ims_sip_msg *rsp)
@@ -642,7 +671,6 @@ void ims_service_request_ended(struct ims_service *svc, uint32_t binding,
     struct ims_req_end end;
     struct ims_reg_loss loss;
 
-    (void)rsp;
     /* Sent while not bound (0), or another binding's: nothing to lose. */
     if (!svc || binding == 0 || binding != ims_reg_binding(&svc->reg))
         return;
@@ -652,6 +680,11 @@ void ims_service_request_ended(struct ims_service *svc, uint32_t binding,
     end.invite = res->invite;
     end.provisional = res->provisional;
     end.sent = res->sent;
+    if (rsp && res->status == 503)
+        end.has_retry_after = ims_sip_msg_retry_after(rsp, &end.retry_after_s);
+    /* Read now: the routes are the binding's, still in place. */
+    if (rsp && res->status == 504)
+        end.restoration = restoration_asked(&svc->reg, rsp);
     if (!ims_reg_loss_of_request(&end, &loss))
         return;
     loss.binding = binding;

@@ -10,6 +10,8 @@
  *     makes the contact "not bound" (TS 24.229 §5.1.2A.1.6): the
  *     registration is dropped at once and an initial one, on a new
  *     Call-ID, follows through the back-off; nothing is sent again;
+ *   - so does a 503 without Retry-After or with one above 32 s, and a 504
+ *     asking for S-CSCF restoration, every condition of it met;
  *   - answers about the request itself never touch the registration.
  */
 
@@ -485,6 +487,239 @@ static void test_loss_abandons_the_refresh_in_flight(void)
     printf("test_loss_abandons_the_refresh_in_flight: ok\n");
 }
 
+/* ------------------------------------------------------------------------ */
+/* 503 and 504                                                               */
+/* ------------------------------------------------------------------------ */
+
+/*
+ * One MESSAGE answered by `rule`; returns whether the registration was
+ * lost within 500 ms of the answer (the SMS fails either way). When kept,
+ * nothing more happened: no failure, no REGISTER.
+ */
+static bool answer_loses(struct sip_peer *peer, struct ims_service *svc,
+                         struct peer_rule rule)
+{
+    uint64_t end;
+    uint32_t ref;
+    int regs = peer_count(peer, "REGISTER");
+
+    rule.method = "MESSAGE";
+    rule.count = 1;
+    rule.act = PEER_ACT_RESPOND;
+    peer_script(peer, &rule);
+    ref = submit_sms(svc);
+    assert(sms_result(svc, ref, 1000) == IMS_SMS_RESULT_SEND_FAILED);
+    end = test_now_ms() + 500;
+    while (test_now_ms() < end)
+        if (!ims_service_registered(svc))
+            return true;
+        else
+            ms_sleep(5);
+    assert(info(svc).failures == 0 && peer_count(peer, "REGISTER") == regs);
+    return false;
+}
+
+/*
+ * 24229a.txt:5968-5972: a 503 without Retry-After to a request from the
+ * bound contact: "not bound", initial registration.
+ */
+static void test_503_without_retry_after_invalidates(void)
+{
+    static struct sip_peer peer;
+    struct ims_service *svc = start(&peer, false, 0, true);
+    struct ims_service_reg_info i;
+    struct peer_txn reg0;
+
+    assert(peer_txn(&peer, "REGISTER", 0, &reg0) == 0);
+    assert(answer_loses(&peer, svc, (struct peer_rule){ .code = 503 }));
+    i = info(svc);
+    assert(i.loss.reason == IMS_REG_LOSS_UNAVAILABLE && i.loss.status == 503 &&
+           !i.loss.has_retry_after && !i.loss.on_register);
+    expect_one_initial_register(&peer, svc, 1, reg0.call_id);
+    assert(peer_count(&peer, "MESSAGE") == 1);
+    finish(svc);
+    printf("test_503_without_retry_after_invalidates: ok\n");
+}
+
+/*
+ * 24229a.txt:5981-5983, 5997: a Retry-After above Timer F (non-INVITE),
+ * 64*T1 = 32 s with RFC 3261's T1 whatever the scaled test timers, loses
+ * the binding; at or below it, the UE "continues using" the P-CSCF and
+ * nothing is sent again. Retry-After is read as RFC 3261 §20.33 has it:
+ * delta-seconds, then an optional comment and parameters.
+ */
+static void test_503_retry_after_threshold(void)
+{
+    static struct sip_peer peer;
+    struct ims_service *svc = start(&peer, false, 0, true);
+    struct ims_service_reg_info i;
+    struct peer_txn reg0;
+
+    assert(!answer_loses(&peer, svc, (struct peer_rule){
+        .code = 503, .has_retry_after = true, .retry_after_s = 0 }));
+    assert(!answer_loses(&peer, svc, (struct peer_rule){
+        .code = 503, .has_retry_after = true, .retry_after_s = 32 }));
+    assert(!answer_loses(&peer, svc, (struct peer_rule){
+        .code = 503, .has_retry_after = true,
+        .retry_after_raw = "32 (maintenance);duration=3600" }));
+    assert(peer_count(&peer, "MESSAGE") == 3);
+    assert(peer_txn(&peer, "REGISTER", 0, &reg0) == 0);
+    assert(answer_loses(&peer, svc, (struct peer_rule){
+        .code = 503, .has_retry_after = true, .retry_after_s = 33 }));
+    i = info(svc);
+    assert(i.loss.reason == IMS_REG_LOSS_UNAVAILABLE &&
+           i.loss.has_retry_after && i.loss.retry_after_s == 33);
+    expect_one_initial_register(&peer, svc, 1, reg0.call_id);
+
+    /* With a comment and parameters: the delta-seconds is what counts. */
+    assert(peer_txn(&peer, "REGISTER", 1, &reg0) == 0);
+    assert(answer_loses(&peer, svc, (struct peer_rule){
+        .code = 503, .has_retry_after = true,
+        .retry_after_raw = "33 (back soon) ;duration=10;x=y" }));
+    i = info(svc);
+    assert(i.loss.has_retry_after && i.loss.retry_after_s == 33);
+    assert(peer_count(&peer, "MESSAGE") == 5);
+    finish(svc);
+    printf("test_503_retry_after_threshold: ok\n");
+}
+
+/*
+ * A Retry-After PJSIP cannot read (beyond its 32-bit bound, not a number)
+ * makes it drop the whole 503: the UE retransmits, the peer repeats the
+ * same answer, and the request ends on Timer F, which loses the binding.
+ */
+static void test_503_unreadable_retry_after(void)
+{
+    static struct sip_peer peer;
+    struct ims_service *svc = start(&peer, false, 0, true);
+    struct ims_service_reg_info i;
+    struct peer_txn msg;
+    uint64_t t0 = test_now_ms(), took;
+
+    peer_script(&peer, &(struct peer_rule){
+        .method = "MESSAGE", .count = 1, .act = PEER_ACT_RESPOND, .code = 503,
+        .has_retry_after = true, .retry_after_raw = "99999999999" });
+    (void)submit_sms(svc);
+    took = wait_lost(svc, t0, 3200 + 1500);
+    assert(peer_txn(&peer, "MESSAGE", 0, &msg) == 0);
+    printf("  Retry-After 99999999999: lost after %llu ms, %u sends\n",
+           (unsigned long long)took, msg.sends);
+    assert(took >= 3150 && msg.sends >= 6);
+    i = info(svc);
+    assert(i.loss.reason == IMS_REG_LOSS_TIMEOUT && i.loss.status == 0);
+    finish(svc);
+    printf("test_503_unreadable_retry_after: ok\n");
+}
+
+static const char k_restoration_body[] =
+    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n"
+    "<ims-3gpp version=\"1\"><alternative-service>"
+    "<type>restoration</type><reason>S-CSCF restoration</reason>"
+    "<action>initial-registration</action>"
+    "</alternative-service></ims-3gpp>\r\n";
+
+/*
+ * 24229a.txt:5936-5946: a 504 whose P-Asserted-Identity is a URI of the
+ * Service-Route (or of the Path) received at registration, with
+ * Content-Type application/3gpp-ims+xml and an <ims-3gpp> body asking for
+ * "restoration" / "initial-registration": initial registration. URIs are
+ * compared as URIs (RFC 3261 §19.1.4), not as text. Any condition missing:
+ * an ordinary failure, the registration stays.
+ */
+static void test_504_restoration_invalidates(void)
+{
+    static struct sip_peer peer;
+    struct ims_service *svc = start(&peer, false, 0, false);
+    struct ims_service_reg_info i;
+    struct peer_txn reg0;
+    static const struct { const char *what; struct peer_rule r; } no[] = {
+        { "no P-Asserted-Identity",
+          { .code = 504, .restoration = true, .pai = "" } },
+        { "P-Asserted-Identity of another node",
+          { .code = 504, .restoration = true,
+            .pai = "<sip:other@scscf.ims.test:6060;lr>" } },
+        { "P-Asserted-Identity with another user",
+          { .code = 504, .restoration = true,
+            .pai = "<sip:term@scscf.ims.test:6060;lr>" } },
+        { "Content-Type application/xml",
+          { .code = 504, .restoration = true,
+            .content_type = "application/xml" } },
+        { "no version",
+          { .code = 504, .restoration = true,
+            .body = "<ims-3gpp><alternative-service><type>restoration</type>"
+                    "<action>initial-registration</action>"
+                    "</alternative-service></ims-3gpp>" } },
+        { "no alternative-service",
+          { .code = 504, .restoration = true,
+            .body = "<ims-3gpp version=\"1\"><service-info>restoration"
+                    "</service-info></ims-3gpp>" } },
+        { "type emergency",
+          { .code = 504, .restoration = true,
+            .body = "<ims-3gpp version=\"1\"><alternative-service>"
+                    "<type>emergency</type><action>initial-registration"
+                    "</action></alternative-service></ims-3gpp>" } },
+        { "no action",
+          { .code = 504, .restoration = true,
+            .body = "<ims-3gpp version=\"1\"><alternative-service>"
+                    "<type>restoration</type></alternative-service>"
+                    "</ims-3gpp>" } },
+        { "malformed body",
+          { .code = 504, .restoration = true,
+            .body = "<ims-3gpp version=\"1\"><alternative-service>"
+                    "<type>restoration</type><action>initial-registration"
+                    "</action></alternative-service>" } },
+        { "a plain 504", { .code = 504 } },
+        { "the body on a 500", { .code = 500, .restoration = true } },
+    };
+
+    /* A Path in the REGISTER's 200 (RFC 3327), besides the Service-Route. */
+    snprintf(peer.path, sizeof(peer.path),
+             "<sip:pcscf-path@10.60.0.1:5060;lr>");
+    peer_activate(&peer);
+    assert(wait_until(is_registered, svc, 3000) == 0);
+    for (size_t k = 0; k < sizeof(no) / sizeof(no[0]); k++) {
+        bool lost = answer_loses(&peer, svc, no[k].r);
+
+        printf("  504 %s: %s\n", no[k].what, lost ? "LOST" : "kept");
+        assert(!lost);
+    }
+
+    /* Every condition met: the Service-Route's URI, written otherwise. */
+    assert(peer_txn(&peer, "REGISTER", 0, &reg0) == 0);
+    assert(answer_loses(&peer, svc, (struct peer_rule){
+        .code = 504, .restoration = true,
+        .pai = "\"S-CSCF\" <SIP:orig@SCSCF.IMS.TEST:6060;lr>",
+        .body = k_restoration_body }));
+    i = info(svc);
+    assert(i.loss.reason == IMS_REG_LOSS_RESTORATION && i.loss.status == 504);
+    expect_one_initial_register(&peer, svc, 1, reg0.call_id);
+
+    /* The Path's URI. */
+    assert(peer_txn(&peer, "REGISTER", 1, &reg0) == 0);
+    assert(answer_loses(&peer, svc, (struct peer_rule){
+        .code = 504, .restoration = true,
+        .pai = "<sip:pcscf-path@10.60.0.1:5060;lr>" }));
+    assert(info(svc).loss.reason == IMS_REG_LOSS_RESTORATION);
+    finish(svc);
+    printf("test_504_restoration_invalidates: ok\n");
+}
+
+/* RECOVERY_TESTS="name,name": only those (a reproduction, one at a time). */
+static bool selected(const char *name)
+{
+    const char *only = getenv("RECOVERY_TESTS");
+    size_t n = strlen(name);
+
+    if (!only || !only[0])
+        return true;
+    for (const char *p = only; (p = strstr(p, name)) != NULL; p += n)
+        if ((p == only || p[-1] == ',') && (p[n] == ',' || p[n] == '\0'))
+            return true;
+    return false;
+}
+
+#define RUN(t) do { if (selected(#t)) t(); } while (0)
+
 int main(void)
 {
     if (getenv("TEST_LOG")) {
@@ -492,15 +727,19 @@ int main(void)
         for (int d = 0; d < LOG_DOM_COUNT; d++)
             log_set_domain_level((enum log_domain)(1 << d), LOG_LVL_DEBUG);
     }
-    test_local_send_failure_mo_sms();
-    test_local_send_failure_initial_register();
-    test_local_send_failure_refresh();
-    test_local_send_failure_invite();
-    test_timer_f_invalidates();
-    test_two_failures_one_invalidation();
-    test_rp_ack_failure_feeds_the_same_trigger();
-    test_functional_error_keeps_registration();
-    test_loss_abandons_the_refresh_in_flight();
+    RUN(test_local_send_failure_mo_sms);
+    RUN(test_local_send_failure_initial_register);
+    RUN(test_local_send_failure_refresh);
+    RUN(test_local_send_failure_invite);
+    RUN(test_timer_f_invalidates);
+    RUN(test_two_failures_one_invalidation);
+    RUN(test_rp_ack_failure_feeds_the_same_trigger);
+    RUN(test_functional_error_keeps_registration);
+    RUN(test_loss_abandons_the_refresh_in_flight);
+    RUN(test_503_without_retry_after_invalidates);
+    RUN(test_503_retry_after_threshold);
+    RUN(test_503_unreadable_retry_after);
+    RUN(test_504_restoration_invalidates);
     printf("ims_sip_recovery_test: OK\n");
     return 0;
 }

@@ -182,6 +182,7 @@ static void enter_backoff(struct ims_registration *reg, uint64_t now_ms)
     reg->refresh_at_ms = 0;
     reg->have_challenge = false;
     reg->n_service_routes = 0;
+    reg->n_paths = 0;
     forget_public_ids(reg);
 }
 
@@ -471,6 +472,7 @@ enum ims_reg_event ims_reg_start(struct ims_registration *reg,
         return IMS_REG_EV_FAILED;
     }
     reg->n_service_routes = 0;
+    reg->n_paths = 0;
     forget_public_ids(reg);
     reg->binding++;                     /* a new Call-ID: a new binding */
     reg->requested_expires = IMS_REG_DEFAULT_EXPIRES;
@@ -495,6 +497,7 @@ enum ims_reg_event ims_reg_stop(struct ims_registration *reg, uint64_t now_ms)
         reg->refresh_at_ms = 0;
         reg->retry_at_ms = 0;
         reg->n_service_routes = 0;
+        reg->n_paths = 0;
         forget_public_ids(reg);
         return IMS_REG_EV_NONE;
     }
@@ -639,6 +642,7 @@ static enum ims_reg_event on_success(struct ims_registration *reg,
         reg->state = IMS_REG_IDLE;
         reg->refresh_at_ms = 0;
         reg->n_service_routes = 0;
+        reg->n_paths = 0;
         forget_public_ids(reg);
         return IMS_REG_EV_DEREGISTERED;
     }
@@ -658,6 +662,10 @@ static enum ims_reg_event on_success(struct ims_registration *reg,
     for (i = 0; i < rsp->n_service_routes && i < IMS_REG_MAX_ROUTES; i++)
         snprintf(reg->service_routes[i], IMS_SIP_URI_MAX, "%s",
                  rsp->service_routes[i]);
+    reg->n_paths = rsp->n_paths < IMS_REG_MAX_ROUTES ? rsp->n_paths
+                                                     : IMS_REG_MAX_ROUTES;
+    for (i = 0; i < reg->n_paths; i++)
+        snprintf(reg->paths[i], IMS_SIP_URI_MAX, "%s", rsp->paths[i]);
     /* P-Associated-URI of every 2xx replaces the learned identities. */
     learn_public_ids(reg, rsp);
     return IMS_REG_EV_REGISTERED;
@@ -713,6 +721,7 @@ enum ims_reg_event ims_reg_on_response(struct ims_registration *reg,
         reg->state = IMS_REG_IDLE;
         reg->refresh_at_ms = 0;
         reg->n_service_routes = 0;
+        reg->n_paths = 0;
         forget_public_ids(reg);
         return IMS_REG_EV_DEREGISTERED;
     }
@@ -745,6 +754,7 @@ enum ims_reg_event ims_reg_on_local_failure(struct ims_registration *reg,
         reg->state = IMS_REG_IDLE;
         reg->refresh_at_ms = 0;
         reg->n_service_routes = 0;
+        reg->n_paths = 0;
         forget_public_ids(reg);
         return IMS_REG_EV_DEREGISTERED;
     default:
@@ -776,6 +786,25 @@ bool ims_reg_loss_of_request(const struct ims_req_end *end,
         if (end->provisional)
             return false;
         out->reason = IMS_REG_LOSS_TRANSPORT;
+        return true;
+    case IMS_SIP_OUTCOME_RESPONSE:
+        out->status = end->status;
+        if (end->status == 504 && end->restoration) {
+            /* S-CSCF restoration (5936-5946). */
+            out->reason = IMS_REG_LOSS_RESTORATION;
+            return true;
+        }
+        if (end->status != 503)
+            return false;
+        /* Without Retry-After (5968), or with one above Timer F for a non-
+         * INVITE request, Timer B for an INVITE (5981-5983); both are
+         * 64*T1. At or below it, the P-CSCF stays in use (5997). */
+        if (end->has_retry_after &&
+            (uint64_t)end->retry_after_s * 1000u <= IMS_SIP_TIMER_F_MS)
+            return false;
+        out->reason = IMS_REG_LOSS_UNAVAILABLE;
+        out->has_retry_after = end->has_retry_after;
+        out->retry_after_s = end->retry_after_s;
         return true;
     default:
         /* Never left the UE, ended by the UE, or an answer about the

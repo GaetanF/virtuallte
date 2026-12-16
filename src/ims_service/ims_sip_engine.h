@@ -27,6 +27,10 @@ struct ims_sip_msg;
 struct ims_sip_uas;
 
 #define IMS_SIP_URI_MAX 256
+
+/* Timer F (non-INVITE) and Timer B (INVITE): 64*T1 with RFC 3261's T1,
+ * 32 s (Table 4); PJSIP's compiled transaction timeout is this value. */
+#define IMS_SIP_TIMER_F_MS 32000u
 /* Longest header ims_sip_msg_header() reads: more than a whole received
  * message (PJSIP_MAX_PKT_LEN). */
 #define IMS_SIP_HDR_MAX 4200
@@ -235,6 +239,22 @@ bool ims_sip_msg_body(const struct ims_sip_msg *m, const char *content_type,
 /* Registration lifetime granted for `contact_host` (Contact expires=,
  * else Expires:), or `fallback`. */
 uint32_t ims_sip_msg_expires(const struct ims_sip_msg *m, uint32_t fallback);
+
+/*
+ * The delta-seconds of the first Retry-After (RFC 3261 §20.33; its comment
+ * and parameters are not used). False without one. PJSIP's parser reads
+ * it, bounded to 0..2^31-1: a message whose Retry-After it cannot read is
+ * dropped whole on receipt and never reaches the engine's callbacks.
+ */
+bool ims_sip_msg_retry_after(const struct ims_sip_msg *m, uint32_t *secs);
+
+/*
+ * Whether one P-Asserted-Identity of the message is equal, as a URI (RFC
+ * 3261 §19.1.4), to one of `uris` (name-addr or addr-spec values, such as
+ * the Service-Route and Path received at registration).
+ */
+bool ims_sip_msg_asserted_by(const struct ims_sip_msg *m,
+                             const char (*uris)[IMS_SIP_URI_MAX], int n);
 
 struct ims_sip_challenge {
     char realm[128];

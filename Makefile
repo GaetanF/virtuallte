@@ -543,7 +543,7 @@ tests/ims_clock_step_test: tests/ims_clock_step_test.c $(IMS_SRC) src/runtime/ue
 tests/ims_register_identity_test: tests/ims_register_identity_test.c $(IMS_SRC) src/runtime/ue_instance_config.c src/runtime/ue_plmn.c src/common/log.c src/ue_engine/ue_nas_security.c
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
 
-tests/ims_registration_test: tests/ims_registration_test.c src/ims_service/ims_registration.c src/ims_service/ims_sms.c src/common/sms_address.c src/ims_service/ims_rpdata.c src/ims_service/ims_digest.c src/runtime/ue_instance_config.c src/runtime/ue_plmn.c src/common/log.c src/ue_engine/ue_nas_security.c
+tests/ims_registration_test: tests/ims_registration_test.c src/ims_service/ims_registration.c src/ims_service/ims_alt_service.c src/ims_service/ims_sms.c src/common/sms_address.c src/ims_service/ims_rpdata.c src/ims_service/ims_digest.c src/runtime/ue_instance_config.c src/runtime/ue_plmn.c src/common/log.c src/ue_engine/ue_nas_security.c
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
 
 tests/ims_call_util_test: tests/ims_call_util_test.c src/ims_service/ims_call_util.c

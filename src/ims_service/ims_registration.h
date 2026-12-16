@@ -91,6 +91,8 @@ struct ims_reg_response {
     struct ims_sip_challenge challenge;
     int n_service_routes;
     char service_routes[IMS_REG_MAX_ROUTES][IMS_SIP_URI_MAX];
+    int n_paths;                        /* Path (RFC 3327) */
+    char paths[IMS_REG_MAX_ROUTES][IMS_SIP_URI_MAX];
     bool pau_present;                   /* the header was in the response */
     int n_pau;                          /* its URIs, ims_reg_parse_pau() */
     char pau[IMS_REG_MAX_PAU][IMS_SIP_URI_MAX];
@@ -121,6 +123,10 @@ struct ims_registration {
 
     int n_service_routes;
     char service_routes[IMS_REG_MAX_ROUTES][IMS_SIP_URI_MAX];
+    /* Path of the last 2xx: with the Service-Route, what a 504 asking for
+     * restoration must be asserted by (TS 24.229 §5.1.2A.1.6). */
+    int n_paths;
+    char paths[IMS_REG_MAX_ROUTES][IMS_SIP_URI_MAX];
     /* Public user identities the network associated with this registration
      * (P-Associated-URI of the last 2xx), and the one MO requests use:
      * "<uri>", or "" when there is none. IMS-only: never SIM data. */

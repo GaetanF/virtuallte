@@ -76,6 +76,9 @@ struct peer_rule {
     int code;                /* PEER_ACT_RESPOND */
     bool has_retry_after;
     unsigned retry_after_s;  /* Retry-After (RFC 3261 §20.33) */
+    /* With has_retry_after, the header's whole value instead (a comment,
+     * parameters, an out-of-range number). A string literal. */
+    const char *retry_after_raw;
     unsigned min_expires_s;  /* 423: Min-Expires (§20.23) */
     const char *contact;     /* 305: the proxy to use, a Contact value */
     /* 504 with the restoration body (TS 24.229 §5.1.2A.1.6, 24229a.txt:
@@ -84,6 +87,12 @@ struct peer_rule {
      * <alternative-service> with type "restoration" and action
      * "initial-registration" (schema 24229a.txt:13955-13990). */
     bool restoration;
+    /* With `restoration`, each set one replaces what the peer would send:
+     * the P-Asserted-Identity value ("" leaves the header out), the
+     * Content-Type and the body. String literals: the rule keeps them. */
+    const char *pai;
+    const char *content_type;
+    const char *body;
     unsigned expires_s;      /* ACCEPT: lifetime granted; 0: the request's */
 };
 
@@ -165,6 +174,8 @@ struct sip_peer {
     char refuse_method[16];  /* "" : any request */
     int refuse_left;         /* datagrams still to refuse; -1: until told */
     unsigned refused;        /* datagrams refused so far */
+    /* Path the ACCEPTed REGISTER's 200 carries (RFC 3327); "": none. */
+    char path[256];
 };
 
 PEER_FN uint64_t test_now_ms(void)
@@ -457,10 +468,12 @@ static size_t peer_accept_register(struct sip_peer *p,
     snprintf(p->binding_contact, sizeof(p->binding_contact), "%s", uri);
     sip_hdr(req, "Call-ID", p->binding_call_id, sizeof(p->binding_call_id));
     snprintf(extra, sizeof(extra),
-             "Contact: <%s>;expires=%u\r\nService-Route: %s\r\n%s%s%s",
+             "Contact: <%s>;expires=%u\r\nService-Route: %s\r\n%s%s%s"
+             "%s%s%s",
              uri, expires, p->service_route,
              p->pau[0] ? "P-Associated-URI: " : "", p->pau,
-             p->pau[0] ? "\r\n" : "");
+             p->pau[0] ? "\r\n" : "", p->path[0] ? "Path: " : "", p->path,
+             p->path[0] ? "\r\n" : "");
     return peer_build_response(req, 200, "OK", extra, NULL, NULL, 0, out, cap);
 }
 
@@ -515,7 +528,10 @@ static size_t peer_answer(struct sip_peer *p, const struct peer_rule_slot *s,
                                    cap);
     }
     extra[0] = '\0';
-    if (s->r.has_retry_after)
+    if (s->r.has_retry_after && s->r.retry_after_raw)
+        n += (size_t)snprintf(extra + n, sizeof(extra) - n,
+                              "Retry-After: %s\r\n", s->r.retry_after_raw);
+    else if (s->r.has_retry_after)
         n += (size_t)snprintf(extra + n, sizeof(extra) - n,
                               "Retry-After: %u\r\n", s->r.retry_after_s);
     if (s->r.min_expires_s)
@@ -526,12 +542,18 @@ static size_t peer_answer(struct sip_peer *p, const struct peer_rule_slot *s,
                               s->contact);
     *code = s->r.code;
     if (s->r.restoration) {
-        snprintf(extra + n, sizeof(extra) - n, "P-Asserted-Identity: %s\r\n",
-                 p->service_route);
+        const char *pai = s->r.pai ? s->r.pai : p->service_route;
+        const char *body = s->r.body ? s->r.body : peer_restoration_body;
+
+        if (pai[0])
+            snprintf(extra + n, sizeof(extra) - n,
+                     "P-Asserted-Identity: %s\r\n", pai);
         return peer_build_response(req, s->r.code, peer_reason(s->r.code),
-                                   extra, "application/3gpp-ims+xml",
-                                   (const uint8_t *)peer_restoration_body,
-                                   sizeof(peer_restoration_body) - 1, out, cap);
+                                   extra, s->r.content_type
+                                              ? s->r.content_type
+                                              : "application/3gpp-ims+xml",
+                                   (const uint8_t *)body, strlen(body), out,
+                                   cap);
     }
     return peer_build_response(req, s->r.code, peer_reason(s->r.code), extra,
                                NULL, NULL, 0, out, cap);

@@ -7,6 +7,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "../src/ims_service/ims_alt_service.h"
 #include "../src/ims_service/ims_registration.h"
 #include "../src/ims_service/ims_sms.h"
 #include "../src/common/sms_address.h"
@@ -704,6 +705,42 @@ static void test_loss_of_request(void)
     /* Never left, or ended by the UE itself. */
     assert(!loss_of(IMS_SIP_OUTCOME_LOCAL, 0, false, false, false, &l));
     assert(!loss_of(IMS_SIP_OUTCOME_ABANDONED, 0, true, false, true, &l));
+    /* Answers: only 503 and the restoration 504 count. */
+    assert(loss_of(IMS_SIP_OUTCOME_RESPONSE, 503, false, false, true, &l));
+    assert(l.reason == IMS_REG_LOSS_UNAVAILABLE && l.status == 503 &&
+           !l.has_retry_after);
+    assert(loss_of(IMS_SIP_OUTCOME_RESPONSE, 503, true, true, true, &l));
+    /* Retry-After against Timer F / Timer B (64*T1 = 32 s, RFC 3261
+     * Table 4): above it, lost; at or below, kept. */
+    memset(&e, 0, sizeof(e));
+    e.outcome = IMS_SIP_OUTCOME_RESPONSE;
+    e.status = 503;
+    e.sent = true;
+    e.has_retry_after = true;
+    for (int invite = 0; invite < 2; invite++) {
+        e.invite = invite;
+        e.retry_after_s = 32;
+        assert(!ims_reg_loss_of_request(&e, &l));
+        e.retry_after_s = 0;
+        assert(!ims_reg_loss_of_request(&e, &l));
+        e.retry_after_s = 33;
+        assert(ims_reg_loss_of_request(&e, &l));
+        assert(l.reason == IMS_REG_LOSS_UNAVAILABLE && l.has_retry_after &&
+               l.retry_after_s == 33);
+        e.retry_after_s = UINT32_MAX;
+        assert(ims_reg_loss_of_request(&e, &l));
+        assert(l.retry_after_s == UINT32_MAX);
+    }
+    /* 504: only with every restoration condition met. */
+    memset(&e, 0, sizeof(e));
+    e.outcome = IMS_SIP_OUTCOME_RESPONSE;
+    e.status = 504;
+    e.sent = true;
+    assert(!ims_reg_loss_of_request(&e, &l));
+    e.restoration = true;
+    assert(ims_reg_loss_of_request(&e, &l));
+    assert(l.reason == IMS_REG_LOSS_RESTORATION && l.status == 504);
+
     /* Functional answers never touch the binding. */
     static const int functional[] = { 200, 202, 400, 403, 404, 408, 480, 481,
                                       486, 487, 488, 500, 580, 600, 603, 604,
@@ -717,6 +754,199 @@ static void test_loss_of_request(void)
     e.sent = true;
     e.restoration = true;    /* meaningless off a 504 */
     assert(!ims_reg_loss_of_request(&e, &l));
+    e.status = 500;
+    assert(!ims_reg_loss_of_request(&e, &l));
+}
+
+static bool restoration(const char *body)
+{
+    return ims_alt_service_restoration((const uint8_t *)body, strlen(body));
+}
+
+/*
+ * The IM CN subsystem XML body of a 504 (TS 24.229 §7.6, schema table 7.6.1,
+ * 24229a.txt:13955-13990): <ims-3gpp version=...> / <alternative-service>
+ * / <type> "restoration" / <action> "initial-registration"
+ * (24229a.txt:5941-5945). The body is network input: bounded, strict, no
+ * DTD and no entity expanded.
+ */
+static void test_restoration_body(void)
+{
+    static const char ok[] =
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n"
+        "<ims-3gpp version=\"1\"><alternative-service>"
+        "<type>restoration</type><reason>S-CSCF restoration</reason>"
+        "<action>initial-registration</action>"
+        "</alternative-service></ims-3gpp>\r\n";
+    static const char *const good[] = {
+        ok,
+        /* No declaration, whitespace and a comment around, another version,
+         * attributes and elements the schema leaves open (xs:any,
+         * xs:anyAttribute), the predefined entities in the reason. */
+        "<ims-3gpp version='2.0' xmlns=\"urn:x\">\n  <!-- restoration -->\n"
+        "  <alternative-service foo=\"bar\">\n"
+        "    <type> restoration </type>\n"
+        "    <reason>S-CSCF &amp; P-CSCF &#x41;</reason>\n"
+        "    <action>\tinitial-registration\n</action>\n"
+        "    <extra><deeper a=\"1\"/></extra>\n"
+        "  </alternative-service>\n  <other/>\n</ims-3gpp>\n<!-- end -->\n",
+        /* <action> before <type>, no <reason>. */
+        "<ims-3gpp version=\"1\"><alternative-service>"
+        "<action>initial-registration</action><type>restoration</type>"
+        "</alternative-service></ims-3gpp>",
+    };
+    static const char *const bad[] = {
+        "",
+        "not xml",
+        /* Each restoration condition missing. */
+        "<ims-3gpp><alternative-service><type>restoration</type>"
+        "<action>initial-registration</action></alternative-service>"
+        "</ims-3gpp>",                                         /* no version */
+        "<ims-3gpp version=\"\"><alternative-service><type>restoration"
+        "</type><action>initial-registration</action></alternative-service>"
+        "</ims-3gpp>",                                         /* empty */
+        "<ims-3gpp version=\"one\"><alternative-service><type>restoration"
+        "</type><action>initial-registration</action></alternative-service>"
+        "</ims-3gpp>",                                         /* not decimal */
+        "<ims-3gpp version=\"1\"><service-info>x</service-info></ims-3gpp>",
+        "<ims-3gpp version=\"1\"><alternative-service><type>emergency</type>"
+        "<action>initial-registration</action></alternative-service>"
+        "</ims-3gpp>",
+        "<ims-3gpp version=\"1\"><alternative-service><type>restoration"
+        "</type><action>emergency-registration</action>"
+        "</alternative-service></ims-3gpp>",
+        "<ims-3gpp version=\"1\"><alternative-service><type>restoration"
+        "</type></alternative-service></ims-3gpp>",            /* no action */
+        "<ims-3gpp version=\"1\"><alternative-service>"
+        "<action>initial-registration</action></alternative-service>"
+        "</ims-3gpp>",                                         /* no type */
+        "<ims-3gpp version=\"1\"><type>restoration</type>"
+        "<action>initial-registration</action></ims-3gpp>",   /* not in it */
+        "<ims-3gpp version=\"1\"><x><alternative-service><type>restoration"
+        "</type><action>initial-registration</action></alternative-service>"
+        "</x></ims-3gpp>",                                     /* too deep */
+        "<ims3gpp version=\"1\"><alternative-service><type>restoration"
+        "</type><action>initial-registration</action></alternative-service>"
+        "</ims3gpp>",                                          /* root name */
+        "<IMS-3GPP version=\"1\"><alternative-service><type>restoration"
+        "</type><action>initial-registration</action></alternative-service>"
+        "</IMS-3GPP>",                                         /* case */
+        "<ims-3gpp version=\"1\"><alternative-service><type>Restoration"
+        "</type><action>initial-registration</action></alternative-service>"
+        "</ims-3gpp>",
+        "<ims-3gpp version=\"1\"><alternative-service><type>restor<b/>ation"
+        "</type><action>initial-registration</action></alternative-service>"
+        "</ims-3gpp>",                                         /* child */
+        "<ims-3gpp version=\"1\"><alternative-service><type>&#x72;estoration"
+        "</type><action>initial-registration</action></alternative-service>"
+        "</ims-3gpp>",                                         /* not expanded */
+        /* Not well-formed. */
+        "<ims-3gpp version=\"1\"><alternative-service><type>restoration"
+        "</type><action>initial-registration</action></alternative-service>",
+        "<ims-3gpp version=\"1\"><alternative-service><type>restoration"
+        "</TYPE><action>initial-registration</action></alternative-service>"
+        "</ims-3gpp>",
+        "<ims-3gpp version=\"1\" version=\"2\"><alternative-service><type>"
+        "restoration</type><action>initial-registration</action>"
+        "</alternative-service></ims-3gpp>",                   /* duplicate */
+        "<ims-3gpp version=1><alternative-service><type>restoration</type>"
+        "<action>initial-registration</action></alternative-service>"
+        "</ims-3gpp>",                                         /* unquoted */
+        "<ims-3gpp version=\"1\"><alternative-service><type>restoration"
+        "</type><action>initial-registration</action></alternative-service>"
+        "</ims-3gpp><ims-3gpp version=\"1\"/>",              /* two roots */
+        "<ims-3gpp version=\"1\"><alternative-service><type>restoration"
+        "</type><action>initial-registration</action></alternative-service>"
+        "</ims-3gpp>trailing",
+        "<ims-3gpp version=\"1\"><alternative-service><type>restoration"
+        "</type><reason>a & b</reason><action>initial-registration</action>"
+        "</alternative-service></ims-3gpp>",                   /* bare & */
+        "<ims-3gpp version=\"1\"><alternative-service><type>restoration"
+        "</type><reason>&unknown;</reason><action>initial-registration"
+        "</action></alternative-service></ims-3gpp>",
+        "<ims-3gpp version=\"1\"><alternative-service><type>restoration"
+        "</type><!-- a -- b --><action>initial-registration</action>"
+        "</alternative-service></ims-3gpp>",
+        /* No DTD, no entity declaration, no CDATA. */
+        "<!DOCTYPE ims-3gpp [<!ENTITY r \"restoration\">]>"
+        "<ims-3gpp version=\"1\"><alternative-service><type>&r;</type>"
+        "<action>initial-registration</action></alternative-service>"
+        "</ims-3gpp>",
+        "<ims-3gpp version=\"1\"><alternative-service><type><![CDATA["
+        "restoration]]></type><action>initial-registration</action>"
+        "</alternative-service></ims-3gpp>",
+        "<?xml version=\"1.0\"?><?xml version=\"1.0\"?><ims-3gpp version="
+        "\"1\"/>",
+        "<ims-3gpp version=\"1\"><alternative-service><type>restoration"
+        "</type><action>initial-registration</action></alternative-service"
+        "</ims-3gpp>",
+        "<ims-3gpp version=\"1\"><alternative-service><type>restoration"
+        "</type><action>initial-registration</action></alternative-service>"
+        "</ims-3gpp",
+        "<",
+        "<ims-3gpp version=\"1\"",
+        "<ims-3gpp version=\"1\"/",
+    };
+    char big[IMS_ALT_SERVICE_BODY_MAX + 64];
+    char deep[4096];
+    size_t n;
+
+    for (size_t k = 0; k < sizeof(good) / sizeof(good[0]); k++)
+        assert(restoration(good[k]));
+    for (size_t k = 0; k < sizeof(bad) / sizeof(bad[0]); k++) {
+        if (restoration(bad[k]))
+            printf("  accepted: %s\n", bad[k]);
+        assert(!restoration(bad[k]));
+    }
+    /* Every prefix of a valid body is refused, and nothing reads past it. */
+    for (n = 0; n < sizeof(ok) - 3; n++) {
+        char *cut = malloc(n ? n : 1);
+
+        memcpy(cut, ok, n);
+        assert(!ims_alt_service_restoration((const uint8_t *)cut, n));
+        free(cut);
+    }
+    /* A NUL inside, a body over the bound. */
+    {
+        char z[sizeof(ok)];
+
+        memcpy(z, ok, sizeof(ok));
+        z[60] = '\0';
+        assert(!ims_alt_service_restoration((const uint8_t *)z,
+                                            sizeof(ok) - 1));
+    }
+    memset(big, ' ', sizeof(big));
+    memcpy(big, ok, sizeof(ok) - 1);
+    assert(ims_alt_service_restoration((const uint8_t *)big,
+                                       IMS_ALT_SERVICE_BODY_MAX));
+    assert(!ims_alt_service_restoration((const uint8_t *)big,
+                                        IMS_ALT_SERVICE_BODY_MAX + 1));
+    /* Nesting beyond the bound inside an extension element. */
+    n = (size_t)snprintf(deep, sizeof(deep), "<ims-3gpp version=\"1\">"
+                         "<alternative-service><type>restoration</type>"
+                         "<action>initial-registration</action>");
+    for (int d = 0; d < 40; d++)
+        n += (size_t)snprintf(deep + n, sizeof(deep) - n, "<x>");
+    for (int d = 0; d < 40; d++)
+        n += (size_t)snprintf(deep + n, sizeof(deep) - n, "</x>");
+    n += (size_t)snprintf(deep + n, sizeof(deep) - n,
+                          "</alternative-service></ims-3gpp>");
+    assert(!ims_alt_service_restoration((const uint8_t *)deep, n));
+    /* Deterministic garbage: never accepted, never out of bounds. */
+    {
+        uint32_t x = 12345;
+        uint8_t junk[512];
+
+        for (int round = 0; round < 2000; round++) {
+            size_t len = (size_t)(round % 511) + 1;
+
+            for (size_t i = 0; i < len; i++) {
+                x = x * 1103515245u + 12345u;
+                junk[i] = (uint8_t)"<>/=\"' abc-!?&;#x123\n"[(x >> 16) % 22];
+            }
+            assert(!ims_alt_service_restoration(junk, len));
+        }
+    }
 }
 
 static void test_challenge_loop_and_mac(void)
@@ -1081,6 +1311,7 @@ int main(void)
     test_invalidate();
     test_register_failure_reason();
     test_loss_of_request();
+    test_restoration_body();
     test_challenge_loop_and_mac();
     test_deregistration();
     test_sms_addressing();
