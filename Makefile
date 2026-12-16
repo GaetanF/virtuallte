@@ -69,7 +69,7 @@ pythondir      ?= $(prefix)/lib/virtuallte/python
 # IMS service sources plus the shared helpers they need outside src/ims_service.
 IMS_SRC := $(wildcard src/ims_service/*.c) src/common/sms_address.c src/voice/voice_audio.c src/voice/usb_pcm.c
 
-TESTS := ims_ip_test ue_plmn_test ims_digest_test apn_context_test ue_rls_test mbim_ntb_test ue_nas_security_test ue_instance_config_test mbim_indications_test ue_nas_codec_test mbim_sms_store_test mbim_connect_test mbim_voice_test voice_audio_test ims_call_util_test ims_rpdata_test ims_sms_tracker_test ims_registration_test ims_media_test ue_radio_initial_test ims_shutdown_test ims_register_identity_test ims_sip_flow_test ims_call_flow_test ue_worker_test ue_autonomous_integration_test usb_worker_test pcap_writer_test usb_descriptors_test usb_dev_test usbip_engine_test usbip_server_test at_engine_test at_redact_test usb_pcm_test mbim_pin_test mbim_sim_identity_test mbim_subscriptions_test uac_port_test ims_aka_conformance_test log_test ims_clock_step_test
+TESTS := ims_ip_test ue_plmn_test ims_digest_test apn_context_test ue_rls_test mbim_ntb_test ue_nas_security_test ue_instance_config_test mbim_indications_test ue_nas_codec_test mbim_sms_store_test mbim_connect_test mbim_voice_test voice_audio_test ims_call_util_test ims_rpdata_test ims_sms_tracker_test ims_registration_test ims_media_test ue_radio_initial_test ims_shutdown_test ims_register_identity_test ims_sip_flow_test ims_call_flow_test ims_call_end_test ue_worker_test ue_autonomous_integration_test usb_worker_test pcap_writer_test usb_descriptors_test usb_dev_test usbip_engine_test usbip_server_test at_engine_test at_redact_test usb_pcm_test mbim_pin_test mbim_sim_identity_test mbim_subscriptions_test uac_port_test ims_aka_conformance_test log_test ims_clock_step_test
 TESTS += mbim_core_queues_test instance_test ctl_port_test ctl_cmd_test mono_wait_test
 TESTS += ue_ran_transport_test ue_engine_ran_test ue_mm_test ue_sm_test nas_dl_builder_test ue_forbidden_test ue_rrc_test
 TESTS += ims_secagree_test ue_sm_backoff_test ue_qos_test
@@ -94,7 +94,7 @@ HAVE_PJSIP := $(shell pkg-config --exists libpjproject 2>/dev/null && echo 1 || 
 
 # Tests whose sources pull in $(wildcard src/ims_service/*.c), and therefore
 # PJSIP at both compile and link time.
-PJSIP_TESTS := ims_shutdown_test ims_clock_step_test ims_sip_tools_test ims_sip_recovery_test ims_register_identity_test ims_sip_flow_test ims_call_flow_test ims_media_test ims_aka_conformance_test \
+PJSIP_TESTS := ims_shutdown_test ims_clock_step_test ims_sip_tools_test ims_sip_recovery_test ims_register_identity_test ims_sip_flow_test ims_call_flow_test ims_call_end_test ims_media_test ims_aka_conformance_test \
 	       ue_worker_test ue_autonomous_integration_test mbim_core_queues_test usim_state_bridge_test
 
 UNAME_S := $(shell uname -s)
@@ -568,6 +568,9 @@ tests/ims_sip_recovery_test: tests/ims_sip_recovery_test.c tests/sip_test_peer.h
 
 tests/ims_call_flow_test: tests/ims_call_flow_test.c tests/sip_test_peer.h $(IMS_SRC) src/runtime/ue_instance_config.c src/runtime/ue_plmn.c src/common/log.c src/ue_engine/ue_nas_security.c
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS) -lm
+
+tests/ims_call_end_test: tests/ims_call_end_test.c tests/sip_test_peer.h $(IMS_SRC) src/runtime/ue_instance_config.c src/runtime/ue_plmn.c src/common/log.c src/ue_engine/ue_nas_security.c
+	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
 
 # Both register through a real state bridge: a provisioned USIM state on
 # injected paths (tests/usim_test_tree.h), -DUSIM_STATE_TESTING on every

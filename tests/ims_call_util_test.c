@@ -20,6 +20,7 @@ static void fill(struct ims_call_info *c, unsigned char poison, uint32_t id,
     c->state = st;
     c->mt = mt;
     c->end_cause = cause;
+    c->end_reason = cause ? IMS_CALL_END_NOT_ESTABLISHED : IMS_CALL_END_NONE;
     strcpy(c->number, num);
 }
 
@@ -50,6 +51,9 @@ static void test_list_equality(void)
     b[1].end_cause = 487;
     assert(!ims_call_list_equal(a, 2, b, 2));
     b[1].end_cause = 486;
+    b[1].end_reason = IMS_CALL_END_REMOTE;
+    assert(!ims_call_list_equal(a, 2, b, 2));
+    b[1].end_reason = IMS_CALL_END_NOT_ESTABLISHED;
     strcpy(b[0].number, "+3361122334");
     assert(!ims_call_list_equal(a, 2, b, 2));
     strcpy(b[0].number, "+33611223344");
@@ -105,10 +109,60 @@ static void test_numbers(void)
     assert(!ims_call_is_media_port(5060));
 }
 
+/*
+ * The one mapping from an end reason to what the host sees: the EndCause
+ * (TS 24.008 cause or SIP status) and the name, and whether the end may
+ * send anything for the call.
+ */
+static void test_end_reason_mapping(void)
+{
+    static const struct {
+        enum ims_call_end_reason r;
+        const char *name;
+        uint32_t cause;
+        bool local;
+    } want[] = {
+        { IMS_CALL_END_NONE, "none", 0, false },
+        { IMS_CALL_END_LOCAL, "local", 16, false },
+        { IMS_CALL_END_REMOTE, "remote", 16, false },
+        { IMS_CALL_END_NOT_ESTABLISHED, "not_established", 0, false },
+        { IMS_CALL_END_PDU_RELEASED, "pdu_released", 38, true },
+        { IMS_CALL_END_NEW_IP, "new_ip", 38, true },
+        { IMS_CALL_END_FLOW_FAILED, "flow_failed", 38, true },
+        { IMS_CALL_END_DIALOG_TIMEOUT, "dialog_timeout", 408, false },
+        { IMS_CALL_END_DIALOG_408, "dialog_408", 408, false },
+        { IMS_CALL_END_DIALOG_481, "dialog_481", 481, false },
+        { IMS_CALL_END_REG_REJECTED, "reg_rejected", 31, false },
+        { IMS_CALL_END_STOPPED, "stopped", 38, true },
+    };
+
+    for (size_t i = 0; i < sizeof(want) / sizeof(want[0]); i++) {
+        assert(!strcmp(ims_call_end_reason_name(want[i].r), want[i].name));
+        assert(ims_call_end_cause(want[i].r, 0) == want[i].cause);
+        assert(ims_call_end_is_local(want[i].r) == want[i].local);
+        for (size_t k = 0; k < i; k++)
+            assert(strcmp(want[k].name, want[i].name) != 0);
+    }
+    /* Before the call was active, the SIP status of its end. */
+    assert(ims_call_end_cause(IMS_CALL_END_LOCAL, 487) == 487);
+    assert(ims_call_end_cause(IMS_CALL_END_LOCAL, 603) == 603);
+    assert(ims_call_end_cause(IMS_CALL_END_NOT_ESTABLISHED, 486) == 486);
+    /* The events' causes do not depend on it. */
+    assert(ims_call_end_cause(IMS_CALL_END_PDU_RELEASED, 503) == 38);
+    assert(ims_call_end_cause(IMS_CALL_END_DIALOG_481, 503) == 481);
+    assert(ims_call_end_cause(IMS_CALL_END_NONE, 486) == 0);
+    /* Out of range: no name, no cause, never local. */
+    assert(!strcmp(ims_call_end_reason_name((enum ims_call_end_reason)99),
+                   "unknown"));
+    assert(ims_call_end_cause((enum ims_call_end_reason)99, 0) == 0);
+    assert(!ims_call_end_is_local((enum ims_call_end_reason)99));
+}
+
 int main(void)
 {
     test_list_equality();
     test_numbers();
+    test_end_reason_mapping();
     printf("ims_call_util_test: OK\n");
     return 0;
 }

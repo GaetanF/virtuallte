@@ -570,7 +570,7 @@ static void apply_pdu_state(struct ims_service *svc,
         if (was_usable)
             LOG_INF(IMS, "IMS PDU gone: registration dropped");
         /* Calls end locally (state 6, audio STOP) before the transport goes. */
-        ims_voice_pdu_down(svc);
+        ims_voice_end(svc, IMS_CALL_END_PDU_RELEASED);
         ims_sip_engine_cancel_all(svc->engine);
         memset(svc->mo_ctx, 0, sizeof(svc->mo_ctx));
         memset(svc->rp_ctx, 0, sizeof(svc->rp_ctx));
@@ -856,7 +856,7 @@ static void stop_flow(struct ims_service *svc, bool stopping)
     svc->flow_failed = false;
     if (stopping)
         return;
-    ims_voice_pdu_down(svc);
+    ims_voice_end(svc, IMS_CALL_END_FLOW_FAILED);
     pthread_mutex_lock(&svc->lock);
     for (int i = 0; i < IMS_SMS_QUEUE_SIZE; i++) {
         if (svc->mo_ctx[i].used &&

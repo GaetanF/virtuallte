@@ -26,7 +26,57 @@
 
 /* SIP/3GPP end causes used when no SIP status applies. */
 #define IMS_CALL_CAUSE_NORMAL        16u   /* TS 24.008 normal clearing */
+#define IMS_CALL_CAUSE_UNSPECIFIED   31u   /* TS 24.008 normal, unspecified */
 #define IMS_CALL_CAUSE_NETWORK_LOST  38u   /* TS 24.008 network out of order */
+
+/*
+ * Why a call ended. One reason per end, decided where the end happens; the
+ * frontends read it from the call list: its EndCause (the contract's "3GPP
+ * TS 24.008 cause, or SIP status") through ims_call_end_cause(), its name
+ * through ims_call_end_reason_name(). A call ends only on such an event,
+ * never on the absence of media.
+ */
+enum ims_call_end_reason {
+    IMS_CALL_END_NONE = 0,          /* not ended */
+    /* The UE hung up or rejected the call: 16 once active, else the SIP
+     * status of the end (487 after a CANCEL, 603 for a rejection). */
+    IMS_CALL_END_LOCAL,
+    /* The network ended the dialog by a BYE: 16. */
+    IMS_CALL_END_REMOTE,
+    /* The call never became active: the final status of its INVITE (or
+     * the local failure's, 480/403/503 when the INVITE never left). */
+    IMS_CALL_END_NOT_ESTABLISHED,
+    /* The IMS PDU session was released: nothing can be sent for it. 38. */
+    IMS_CALL_END_PDU_RELEASED,
+    /* The IMS PDU session got a new IP address: the dialog's contact and
+     * media address are gone; nothing is sent from the new one. 38. */
+    IMS_CALL_END_NEW_IP,
+    /* A re-REGISTER's Timer F stopped the flow's dialogs (TS 24.229
+     * §5.1.1.4.1): no further SIP for them. 38. */
+    IMS_CALL_END_FLOW_FAILED,
+    /* A request of the UE in the dialog got no answer (Timer B or F, or a
+     * transport error): treated as a 408 (RFC 3261 §12.2.1.2). */
+    IMS_CALL_END_DIALOG_TIMEOUT,
+    /* A request of the UE in the dialog was answered 408 or 481 (RFC 3261
+     * §12.2.1.2). */
+    IMS_CALL_END_DIALOG_408,
+    IMS_CALL_END_DIALOG_481,
+    /* The network removed the contact's binding with the event "rejected"
+     * in a reg-event NOTIFY (TS 24.229 §5.1.1.6): the dialogs released. 31. */
+    IMS_CALL_END_REG_REJECTED,
+    /* The service stopped while the call was still up and nothing could be
+     * sent for it any more. 38. */
+    IMS_CALL_END_STOPPED,
+};
+
+/* Short name of a reason ("pdu_released", ...), "none" for NONE. */
+const char *ims_call_end_reason_name(enum ims_call_end_reason r);
+/* The EndCause of an end: `sip_status` is the status of the end when the
+ * call was not active (0 otherwise); used by LOCAL and NOT_ESTABLISHED. */
+uint32_t ims_call_end_cause(enum ims_call_end_reason r, uint32_t sip_status);
+/* Whether an end with that reason sends nothing for the call (no BYE, no
+ * CANCEL): its flow, its address or its PDU session is gone. */
+bool ims_call_end_is_local(enum ims_call_end_reason r);
 
 enum ims_call_state {
     IMS_CALL_ACTIVE = 0,
@@ -43,6 +93,7 @@ struct ims_call_info {
     enum ims_call_state state;
     bool mt;
     uint32_t end_cause;
+    enum ims_call_end_reason end_reason;   /* NONE until released */
     char number[IMS_CALL_NUMBER_MAX + 1];
 };
 
@@ -111,10 +162,11 @@ int ims_call_hangup(struct ims_call_mgr *mgr, uint32_t id);
 int ims_call_dtmf(struct ims_call_mgr *mgr, uint32_t id, char digit,
                   unsigned duration_ms);
 
-/* Graceful end of every call (BYE/CANCEL/603), e.g. before de-REGISTER. */
-void ims_call_end_all(struct ims_call_mgr *mgr);
-/* Local end of every call (PDU gone: nothing can be sent). */
-void ims_call_drop_all(struct ims_call_mgr *mgr, uint32_t cause);
+/* Graceful end of every call (BYE/CANCEL/603) for `why`, e.g. LOCAL
+ * before de-REGISTER. */
+void ims_call_end_all(struct ims_call_mgr *mgr, enum ims_call_end_reason why);
+/* Local end of every call for `why` (nothing is sent: no BYE, no CANCEL). */
+void ims_call_drop_all(struct ims_call_mgr *mgr, enum ims_call_end_reason why);
 /* Calls not yet released. */
 int ims_call_live_count(const struct ims_call_mgr *mgr);
 

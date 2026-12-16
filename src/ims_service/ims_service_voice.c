@@ -184,7 +184,9 @@ static void record_failed_dial(struct ims_voice *v, const struct ims_call_cmd *c
     memset(&v->failed[slot], 0, sizeof(v->failed[slot]));
     v->failed[slot].id = c->id;
     v->failed[slot].state = IMS_CALL_RELEASED;
-    v->failed[slot].end_cause = cause;
+    v->failed[slot].end_reason = IMS_CALL_END_NOT_ESTABLISHED;
+    v->failed[slot].end_cause =
+        ims_call_end_cause(IMS_CALL_END_NOT_ESTABLISHED, cause);
     snprintf(v->failed[slot].number, sizeof(v->failed[slot].number), "%s",
              c->number);
     v->failed_at[slot] = now;
@@ -324,11 +326,20 @@ void ims_voice_cycle(struct ims_service *svc)
     struct ims_voice *v = &svc->voice;
     struct ims_call_cmd cmd;
     struct ims_rtp_item *rtp;
+    enum ims_call_end_reason end;
     bool have;
     uint64_t now;
 
     if (!v->mgr)
         return;
+    /* An end asked through ims_service_end_calls(), before anything else
+     * of this cycle can send for the calls. */
+    pthread_mutex_lock(&svc->lock);
+    end = v->end_pending;
+    v->end_pending = IMS_CALL_END_NONE;
+    pthread_mutex_unlock(&svc->lock);
+    if (end != IMS_CALL_END_NONE)
+        ims_voice_end(svc, end);
     sync_identity(svc);
 
     /* RTP first: it feeds the jitter buffers the clock is about to read. */
@@ -371,19 +382,25 @@ void ims_voice_cycle(struct ims_service *svc)
     publish_list(svc, now);
 }
 
-void ims_voice_pdu_down(struct ims_service *svc)
+void ims_voice_end(struct ims_service *svc, enum ims_call_end_reason why)
 {
-    if (!svc->voice.mgr)
+    if (!svc->voice.mgr || ims_call_live_count(svc->voice.mgr) == 0)
         return;
-    ims_call_drop_all(svc->voice.mgr, IMS_CALL_CAUSE_NETWORK_LOST);
-    audio_follow(svc, 0);
+    LOG_INF(IMS, "IMS calls end: %s%s", ims_call_end_reason_name(why),
+            ims_call_end_is_local(why) ? ", nothing sent for them" : "");
+    if (ims_call_end_is_local(why)) {
+        ims_call_drop_all(svc->voice.mgr, why);
+        audio_follow(svc, 0);
+        return;
+    }
+    ims_call_end_all(svc->voice.mgr, why);
 }
 
 bool ims_voice_end_calls(struct ims_service *svc)
 {
     if (!svc->voice.mgr || ims_call_live_count(svc->voice.mgr) == 0)
         return false;
-    ims_call_end_all(svc->voice.mgr);
+    ims_call_end_all(svc->voice.mgr, IMS_CALL_END_LOCAL);
     return true;
 }
 
@@ -411,7 +428,8 @@ bool ims_voice_has_work_locked(const struct ims_service *svc)
 {
     const struct ims_voice *v = &svc->voice;
 
-    return v->cmd_head != v->cmd_tail || v->rtp_head != v->rtp_tail;
+    return v->cmd_head != v->cmd_tail || v->rtp_head != v->rtp_tail ||
+           v->end_pending != IMS_CALL_END_NONE;
 }
 
 void ims_voice_flush_locked(struct ims_service *svc)
@@ -447,6 +465,22 @@ int ims_voice_queue_media(struct ims_service *svc, uint16_t dst_port,
 bool ims_service_voice_enabled(const struct ims_service *svc)
 {
     return svc && svc->voice.enabled;
+}
+
+int ims_service_end_calls(struct ims_service *svc,
+                          enum ims_call_end_reason why)
+{
+    if (!ims_service_voice_enabled(svc))
+        return -ENOTSUP;
+    if (why == IMS_CALL_END_NONE || (unsigned)why > IMS_CALL_END_STOPPED)
+        return -EINVAL;
+    pthread_mutex_lock(&svc->lock);
+    /* The first reason asked stands until the worker applies it. */
+    if (svc->voice.end_pending == IMS_CALL_END_NONE)
+        svc->voice.end_pending = why;
+    pthread_cond_broadcast(&svc->cond);
+    pthread_mutex_unlock(&svc->lock);
+    return 0;
 }
 
 static bool list_has_live_locked(const struct ims_voice *v)

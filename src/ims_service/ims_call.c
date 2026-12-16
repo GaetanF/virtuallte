@@ -27,7 +27,10 @@ struct ims_call {
     bool mt;
     bool was_active;
     uint32_t end_cause;
-    uint32_t forced_cause;        /* local drop: cause to report */
+    enum ims_call_end_reason end_reason;
+    /* The reason decided before PJSIP ends the session (a hangup, a local
+     * drop): the session's end reports it. */
+    enum ims_call_end_reason forced;
     uint64_t released_at;
     char number[IMS_CALL_NUMBER_MAX + 1];
     int slot;
@@ -141,8 +144,10 @@ static struct ims_call *claim_slot(struct ims_call_mgr *mgr)
     return c;
 }
 
+/* The call ends for `why`; `sip_status` is the status of the end of a call
+ * that was not active (see ims_call_end_cause). Its media stop here. */
 static void release(struct ims_call_mgr *mgr, struct ims_call *c,
-                    uint32_t cause)
+                    enum ims_call_end_reason why, uint32_t sip_status)
 {
     if (c->media) {
         ims_media_destroy(c->media);
@@ -152,10 +157,29 @@ static void release(struct ims_call_mgr *mgr, struct ims_call *c,
     if (c->state == IMS_CALL_RELEASED)
         return;
     c->state = IMS_CALL_RELEASED;
-    c->end_cause = cause;
+    c->end_reason = why;
+    c->end_cause = ims_call_end_cause(why, sip_status);
     c->released_at = mono_ms();
-    LOG_INF(IMS, "IMS call %u released cause=%u", c->id, cause);
+    LOG_INF(IMS, "IMS call %u released: %s (cause %u)", c->id,
+            ims_call_end_reason_name(why), c->end_cause);
     notify(mgr);
+}
+
+/*
+ * The reason of a session's end that no one decided beforehand: the event
+ * that ended it. A BYE of the network ends an active call; whatever ends a
+ * call that never became active is reported with its SIP status.
+ */
+static enum ims_call_end_reason session_end_reason(const struct ims_call *c,
+                                                   const pjsip_event *e)
+{
+    const pjsip_transaction *tsx =
+        e && e->type == PJSIP_EVENT_TSX_STATE ? e->body.tsx_state.tsx : NULL;
+
+    if (tsx && tsx->role == PJSIP_ROLE_UAS &&
+        tsx->method.id == PJSIP_BYE_METHOD)
+        return IMS_CALL_END_REMOTE;
+    return c->was_active ? IMS_CALL_END_REMOTE : IMS_CALL_END_NOT_ESTABLISHED;
 }
 
 /* Free a slot that never got an INVITE session. */
@@ -176,7 +200,6 @@ static void on_state_changed(pjsip_inv_session *inv, pjsip_event *e)
     struct ims_call *c = mgr ? find_inv(mgr, inv) : NULL;
     enum ims_call_state before;
 
-    (void)e;
     if (!c)
         return;
     before = c->state;
@@ -190,11 +213,11 @@ static void on_state_changed(pjsip_inv_session *inv, pjsip_event *e)
         c->was_active = true;
         break;
     case PJSIP_INV_STATE_DISCONNECTED: {
-        uint32_t cause = c->forced_cause;
+        enum ims_call_end_reason why = c->forced;
 
-        if (!cause)
-            cause = c->was_active ? IMS_CALL_CAUSE_NORMAL : (uint32_t)inv->cause;
-        release(mgr, c, cause);
+        if (why == IMS_CALL_END_NONE)
+            why = session_end_reason(c, e);
+        release(mgr, c, why, c->was_active ? 0 : (uint32_t)inv->cause);
         return;
     }
     default:
@@ -257,6 +280,8 @@ static void on_media_update(pjsip_inv_session *inv, pj_status_t status)
         ims_media_start(c->media, local, remote) != 0) {
         LOG_WRN(IMS, "IMS call %u: no usable media, ending", c->id);
         pjsip_tx_data *tdata = NULL;
+
+        c->forced = IMS_CALL_END_LOCAL;
         if (pjsip_inv_end_session(inv, PJSIP_SC_NOT_ACCEPTABLE_HERE, NULL,
                                   &tdata) == PJ_SUCCESS && tdata)
             (void)pjsip_inv_send_msg(inv, tdata);
@@ -465,7 +490,7 @@ void ims_call_mgr_destroy(struct ims_call_mgr *mgr)
 {
     if (!mgr)
         return;
-    ims_call_drop_all(mgr, IMS_CALL_CAUSE_NETWORK_LOST);
+    ims_call_drop_all(mgr, IMS_CALL_END_STOPPED);
     for (int i = 0; i < IMS_CALL_MAX; i++)
         if (mgr->calls[i].media)
             ims_media_destroy(mgr->calls[i].media);
@@ -598,6 +623,7 @@ int ims_call_dial(struct ims_call_mgr *mgr, uint32_t id, const char *number)
     if (pjsip_inv_send_msg(inv, tdata) != PJ_SUCCESS) {
         /* The session ends through on_state_changed (state 6). */
         LOG_WRN(IMS, "IMS call %u: INVITE send failed", id);
+        c->forced = IMS_CALL_END_NOT_ESTABLISHED;
         if (c->inv)
             pjsip_inv_terminate(inv, PJSIP_SC_SERVICE_UNAVAILABLE, PJ_TRUE);
         pjsip_dlg_dec_lock(dlg);
@@ -624,7 +650,8 @@ int ims_call_answer(struct ims_call_mgr *mgr, uint32_t id)
     return 0;
 }
 
-static int end_call(struct ims_call *c)
+/* The UE ends the call for `why`: CANCEL, BYE or 603 (graceful). */
+static int end_call(struct ims_call *c, enum ims_call_end_reason why)
 {
     pjsip_tx_data *tdata = NULL;
     /* Rejecting a ringing MT call: 603 Decline (contract §5). */
@@ -632,6 +659,8 @@ static int end_call(struct ims_call *c)
 
     if (!c->inv)
         return -EINVAL;
+    if (c->forced == IMS_CALL_END_NONE)
+        c->forced = why;
     if (pjsip_inv_end_session(c->inv, code, NULL, &tdata) != PJ_SUCCESS)
         return -EIO;
     if (tdata && c->inv)
@@ -648,7 +677,7 @@ int ims_call_hangup(struct ims_call_mgr *mgr, uint32_t id)
     if (c->state == IMS_CALL_RELEASED)
         return 0;
     LOG_INF(IMS, "IMS call %u hangup requested", id);
-    return end_call(c);
+    return end_call(c, IMS_CALL_END_LOCAL);
 }
 
 int ims_call_dtmf(struct ims_call_mgr *mgr, uint32_t id, char digit,
@@ -661,16 +690,16 @@ int ims_call_dtmf(struct ims_call_mgr *mgr, uint32_t id, char digit,
     return ims_media_dtmf(c->media, digit, duration_ms) == 0 ? 0 : -EINVAL;
 }
 
-void ims_call_end_all(struct ims_call_mgr *mgr)
+void ims_call_end_all(struct ims_call_mgr *mgr, enum ims_call_end_reason why)
 {
     if (!mgr)
         return;
     for (int i = 0; i < IMS_CALL_MAX; i++)
         if (mgr->calls[i].used && mgr->calls[i].inv)
-            (void)end_call(&mgr->calls[i]);
+            (void)end_call(&mgr->calls[i], why);
 }
 
-void ims_call_drop_all(struct ims_call_mgr *mgr, uint32_t cause)
+void ims_call_drop_all(struct ims_call_mgr *mgr, enum ims_call_end_reason why)
 {
     if (!mgr)
         return;
@@ -679,11 +708,11 @@ void ims_call_drop_all(struct ims_call_mgr *mgr, uint32_t cause)
 
         if (!c->used || c->state == IMS_CALL_RELEASED)
             continue;
-        c->forced_cause = cause;
+        c->forced = why;
         if (c->inv)
             pjsip_inv_terminate(c->inv, PJSIP_SC_SERVICE_UNAVAILABLE, PJ_TRUE);
         if (c->state != IMS_CALL_RELEASED)     /* no session callback came */
-            release(mgr, c, cause);
+            release(mgr, c, why, 0);
     }
 }
 
@@ -711,6 +740,7 @@ size_t ims_call_list(struct ims_call_mgr *mgr, struct ims_call_info *out,
         out[n].state = c->state;
         out[n].mt = c->mt;
         out[n].end_cause = c->end_cause;
+        out[n].end_reason = c->end_reason;
         snprintf(out[n].number, sizeof(out[n].number), "%s", c->number);
         n++;
     }

@@ -135,6 +135,18 @@ int ims_service_receive_ip(struct ims_service *svc,
 /* ---- voice (MMTel), see ims_call.h. All calls return at once; progress is
  * observed through the call list (ims_service_call_list / generation). ---- */
 bool ims_service_voice_enabled(const struct ims_service *svc);
+/*
+ * The one entry point to end every call for an event outside the call's own
+ * dialogs, e.g. the reg-event NOTIFY's "rejected" for the contact (TS 24.229
+ * §5.1.1.6, 24229a.txt:5701: "the UE shall release all dialogs related to
+ * those public user identities"). Any thread, the IMS worker's PJSIP
+ * callbacks included: the end is applied by the worker before it sends
+ * anything else for the calls, locally or gracefully as the reason says
+ * (ims_call_end_is_local). 0, -ENOTSUP (voice off), -EINVAL (NONE or an
+ * unknown reason).
+ */
+int ims_service_end_calls(struct ims_service *svc,
+                          enum ims_call_end_reason why);
 /* Allocates the CallId and queues the INVITE. The new call is in the list on
  * return (DIALING). -ENOTSUP (voice off), -EAGAIN (not IMS-registered),
  * -EACCES (registered, but the network gave no public user identity to call

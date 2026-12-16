@@ -104,6 +104,8 @@ struct ims_voice {
     struct ims_call_info list[IMS_CALL_MAX + IMS_CALL_CMD_QUEUE];
     size_t n_list;
     uint32_t gen;                          /* bumped on every list change */
+    /* An end of the calls asked by ims_service_end_calls(), for the worker. */
+    enum ims_call_end_reason end_pending;
 
     /* --- worker-thread only --- */
     struct ims_call_mgr *mgr;
@@ -197,7 +199,9 @@ void ims_voice_destroy(struct ims_service *svc);
 int ims_voice_worker_start(struct ims_service *svc);
 void ims_voice_worker_stop(struct ims_service *svc);
 void ims_voice_cycle(struct ims_service *svc);
-void ims_voice_pdu_down(struct ims_service *svc);
+/* Every call ends for `why`: locally (nothing sent, media stopped at once)
+ * when ims_call_end_is_local(why), else gracefully (BYE, CANCEL, 603). */
+void ims_voice_end(struct ims_service *svc, enum ims_call_end_reason why);
 uint64_t ims_voice_budget(struct ims_service *svc, uint64_t now);
 /* Graceful end of the calls before de-REGISTER; true while some remain. */
 bool ims_voice_end_calls(struct ims_service *svc);

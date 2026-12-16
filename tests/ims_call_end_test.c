@@ -1,0 +1,395 @@
+/*
+ * When an IMS call ends, against the scripted P-CSCF of sip_test_peer.h on
+ * a scaled clock (T1 50 ms, T2 400 ms, transaction timeout 64*T1 = 3200 ms).
+ *
+ * A call ends only on an observable event that leaves it unrecoverable:
+ *   - the IMS PDU session released, or a new IP address on it: nothing is
+ *     sent for the call (no BYE from either address), its media stop;
+ *   - an in-dialog request of the UE unanswered (Timer B, Timer F) or
+ *     answered 408 or 481 (RFC 3261 §12.2.1.2);
+ *   - a BYE from the network;
+ *   - the network's "rejected" for the contact in a reg-event NOTIFY
+ *     (TS 24.229 §5.1.1.6), through the one entry point given to it;
+ *   - a re-REGISTER's Timer F (TS 24.229 §5.1.1.4.1).
+ * Never on silence, hold, a short radio loss with the IMS PDU kept, or a
+ * refresh refused by a final response. Every end carries one reason, the
+ * same for the call list (MBIM voice, AT, CLI) and the PCM socket's STOP.
+ */
+
+#include "sip_test_peer.h"
+
+#include <errno.h>
+
+#include "../src/common/log.h"
+#include "../src/ims_service/ims_registration.h"
+#include "../src/ims_service/ims_service_internal.h"
+#include "../src/ims_service/ims_sip_engine.h"
+#include "../src/runtime/ue_instance_config.h"
+
+static const struct ims_sip_test_timers k_timers = {
+    .t1_ms = 50, .t2_ms = 400, .timeout_ms = 64 * 50,
+};
+
+#define TEST_BACKOFF_BASE_MS 1000u
+#define TEST_BACKOFF_MAX_MS 60000u
+#define PEER_RTP_PORT 50000
+
+static const char k_sdp_sendrecv[] =
+    "v=0\r\no=- 1 1 IN IP4 10.60.0.1\r\ns=-\r\nc=IN IP4 10.60.0.1\r\nt=0 0\r\n"
+    "m=audio 50000 RTP/AVP 8 101\r\na=rtpmap:8 PCMA/8000\r\n"
+    "a=rtpmap:101 telephone-event/8000\r\na=fmtp:101 0-15\r\na=ptime:20\r\n"
+    "a=sendrecv\r\n";
+static const char k_sdp_sendonly[] =
+    "v=0\r\no=- 1 2 IN IP4 10.60.0.1\r\ns=-\r\nc=IN IP4 10.60.0.1\r\nt=0 0\r\n"
+    "m=audio 50000 RTP/AVP 8 101\r\na=rtpmap:8 PCMA/8000\r\n"
+    "a=rtpmap:101 telephone-event/8000\r\na=fmtp:101 0-15\r\na=ptime:20\r\n"
+    "a=sendonly\r\n";
+static const char k_sdp_inactive[] =
+    "v=0\r\no=- 1 3 IN IP4 10.60.0.1\r\ns=-\r\nc=IN IP4 10.60.0.1\r\nt=0 0\r\n"
+    "m=audio 50000 RTP/AVP 8 101\r\na=rtpmap:8 PCMA/8000\r\n"
+    "a=rtpmap:101 telephone-event/8000\r\na=fmtp:101 0-15\r\na=ptime:20\r\n"
+    "a=inactive\r\n";
+static const char k_sdp_resume[] =
+    "v=0\r\no=- 1 4 IN IP4 10.60.0.1\r\ns=-\r\nc=IN IP4 10.60.0.1\r\nt=0 0\r\n"
+    "m=audio 50000 RTP/AVP 8 101\r\na=rtpmap:8 PCMA/8000\r\n"
+    "a=rtpmap:101 telephone-event/8000\r\na=fmtp:101 0-15\r\na=ptime:20\r\n"
+    "a=sendrecv\r\n";
+
+static void ms_sleep(unsigned ms)
+{
+    nanosleep(&(struct timespec){ ms / 1000, (long)(ms % 1000) * 1000000L },
+              NULL);
+}
+
+static int is_registered(void *ud)
+{
+    return ims_service_registered(ud);
+}
+
+/* ---- RTP the UE sends to the peer ---- */
+
+static int g_rtp_out;
+static uint16_t g_ue_rtp_port;
+
+static int count_rtp(void *ud, const struct ims_udp_packet *udp)
+{
+    (void)ud;
+    if (udp->dst_port != PEER_RTP_PORT)
+        return 0;
+    g_ue_rtp_port = udp->src_port;
+    __atomic_add_fetch(&g_rtp_out, 1, __ATOMIC_RELAXED);
+    return 1;
+}
+
+static int rtp_out(void)
+{
+    return __atomic_load_n(&g_rtp_out, __ATOMIC_RELAXED);
+}
+
+/* ---- service ---- */
+
+static struct ims_service *start(struct sip_peer *peer, unsigned expires_s)
+{
+    struct ue_instance_config cfg;
+    struct ims_service *svc;
+
+    ims_sip_engine_test_set_timers(&k_timers);
+    ims_reg_test_set_backoff(TEST_BACKOFF_BASE_MS, TEST_BACKOFF_MAX_MS);
+    assert(ue_instance_config_set_defaults(&cfg) == 0);
+    cfg.voice.enabled = true;
+    assert(ims_service_init(&svc, &cfg) == 0);
+    peer_init(peer, svc);
+    __atomic_store_n(&g_rtp_out, 0, __ATOMIC_RELAXED);
+    peer->raw_hook = count_rtp;
+    peer_script(peer, &(struct peer_rule){ .method = "REGISTER",
+                                           .act = PEER_ACT_ACCEPT,
+                                           .expires_s = expires_s });
+    peer_activate(peer);
+    assert(wait_until(is_registered, svc, 3000) == 0);
+    return svc;
+}
+
+static void finish(struct ims_service *svc)
+{
+    ims_service_destroy(svc);
+    ims_sip_engine_test_set_timers(NULL);
+    ims_reg_test_set_backoff(0, 0);
+}
+
+/* ---- calls ---- */
+
+static bool find_call(struct ims_service *svc, uint32_t id,
+                      struct ims_call_info *out)
+{
+    struct ims_call_info list[8];
+    size_t n = ims_service_call_list(svc, list, 8, NULL);
+
+    for (size_t k = 0; k < n; k++)
+        if (list[k].id == id) {
+            if (out)
+                *out = list[k];
+            return true;
+        }
+    return false;
+}
+
+static bool call_in_state(struct ims_service *svc, uint32_t id,
+                          enum ims_call_state st, unsigned max_ms,
+                          struct ims_call_info *out)
+{
+    uint64_t end = test_now_ms() + max_ms;
+    struct ims_call_info c;
+
+    for (;;) {
+        if (find_call(svc, id, &c) && c.state == st) {
+            if (out)
+                *out = c;
+            return true;
+        }
+        if (test_now_ms() >= end)
+            return false;
+        ms_sleep(5);
+    }
+}
+
+/* The dialog as the peer sees it. */
+struct dlg {
+    char peer_side[384];       /* the peer's From in its requests (tagged) */
+    char ue_side[384];         /* the UE's (its From, tagged) */
+    char call_id[128];
+    char ruri[200];            /* the UE's Contact URI */
+    int cseq;
+};
+
+static void dlg_from_invite(const struct peer_msg *inv, struct dlg *d)
+{
+    char contact[256];
+
+    memset(d, 0, sizeof(*d));
+    assert(sip_hdr(inv->text, "From", d->ue_side, sizeof(d->ue_side)) == 0);
+    assert(sip_hdr(inv->text, "To", d->peer_side, sizeof(d->peer_side)) == 0);
+    if (!strstr(d->peer_side, "tag="))
+        strncat(d->peer_side, ";tag=pcscf1",
+                sizeof(d->peer_side) - strlen(d->peer_side) - 1);
+    assert(sip_hdr(inv->text, "Call-ID", d->call_id, sizeof(d->call_id)) == 0);
+    assert(sip_hdr(inv->text, "Contact", contact, sizeof(contact)) == 0);
+    sip_uri_of(contact, d->ruri, sizeof(d->ruri));
+    d->cseq = 100;
+}
+
+/* A request of the network in the dialog, with `sdp` (NULL: no body). */
+static void net_request(struct sip_peer *p, struct dlg *d, const char *method,
+                        const char *sdp)
+{
+    char out[PEER_MAX_MSG];
+    size_t blen = sdp ? strlen(sdp) : 0;
+    bool ack = !strcmp(method, "ACK");
+    int n;
+
+    if (!ack)
+        d->cseq++;
+    n = snprintf(out, sizeof(out),
+                 "%s %s SIP/2.0\r\n"
+                 "Via: SIP/2.0/UDP 10.60.0.1:5060;branch=z9hG4bKnet%s%d\r\n"
+                 "Max-Forwards: 70\r\nFrom: %s\r\nTo: %s\r\nCall-ID: %s\r\n"
+                 "CSeq: %d %s\r\nContact: <sip:remote@10.60.0.1:5060>\r\n"
+                 "%sContent-Length: %zu\r\n\r\n%s",
+                 method, d->ruri, method, d->cseq, d->peer_side, d->ue_side,
+                 d->call_id, d->cseq, method,
+                 sdp ? "Content-Type: application/sdp\r\n" : "", blen,
+                 sdp ? sdp : "");
+    assert(n > 0 && (size_t)n < sizeof(out));
+    peer_inject_bytes(p, (const uint8_t *)out, (size_t)n, 5060, 5062);
+}
+
+/* An MO call made ACTIVE: 200 with SDP, ACK. */
+static uint32_t mo_active(struct sip_peer *peer, struct ims_service *svc,
+                          struct dlg *d)
+{
+    struct peer_msg inv, ack;
+    uint32_t id = 0;
+
+    assert(ims_service_call_dial(svc, "+33611223344", &id) == 0);
+    assert(peer_wait(peer, "INVITE ", 2000, &inv) == 0);
+    peer_respond(peer, &inv, 200, "OK",
+                 "Contact: <sip:remote@10.60.0.1:5060>\r\n", "application/sdp",
+                 (const uint8_t *)k_sdp_sendrecv, strlen(k_sdp_sendrecv));
+    assert(peer_wait(peer, "ACK ", 2000, &ack) == 0);
+    assert(call_in_state(svc, id, IMS_CALL_ACTIVE, 1000, NULL));
+    dlg_from_invite(&inv, d);
+    return id;
+}
+
+/* The UE's answer to the network's last in-dialog request (skips 100). */
+static int net_answer(struct sip_peer *peer, struct peer_msg *m)
+{
+    do {
+        if (peer_wait(peer, "SIP/2.0 ", 2000, m) != 0)
+            return -1;
+    } while (!strncmp(m->text, "SIP/2.0 100", 11));
+    return atoi(m->text + 8);
+}
+
+/* RTP keeps leaving the UE (media running). */
+static bool rtp_flowing(unsigned window_ms)
+{
+    int before = rtp_out();
+
+    ms_sleep(window_ms);
+    return rtp_out() - before >= (int)(window_ms / 40);
+}
+
+static bool rtp_stopped(void)
+{
+    int before;
+
+    ms_sleep(100);
+    before = rtp_out();
+    ms_sleep(300);
+    return rtp_out() == before;
+}
+
+static int peer_bye_count(struct sip_peer *p)
+{
+    return peer_count(p, "BYE");
+}
+
+/* The call released within max_ms with `why`: its EndCause checked against
+ * the one mapping, its media stopped. */
+static struct ims_call_info expect_end(struct ims_service *svc, uint32_t id,
+                                       enum ims_call_end_reason why,
+                                       uint32_t cause, unsigned max_ms)
+{
+    struct ims_call_info c;
+
+    memset(&c, 0, sizeof(c));
+    if (!call_in_state(svc, id, IMS_CALL_RELEASED, max_ms, &c)) {
+        fprintf(stderr, "call %u not released within %u ms\n", id, max_ms);
+        assert(0);
+    }
+    printf("  call %u released: %s, cause %u\n", id,
+           ims_call_end_reason_name(c.end_reason), c.end_cause);
+    assert(c.end_reason == why);
+    assert(c.end_cause == cause && c.end_cause == ims_call_end_cause(why, 0));
+    assert(rtp_stopped());
+    return c;
+}
+
+/* ------------------------------------------------------------------------ */
+/* end reasons and the entry point                                           */
+/* ------------------------------------------------------------------------ */
+
+/*
+ * A BYE from the network ends the dialog: answered 200, the call released
+ * with "remote" (16, normal clearing), its media stopped, nothing sent by
+ * the UE for it.
+ */
+static void test_call_ends_on_bye(void)
+{
+    static struct sip_peer peer;
+    struct ims_service *svc = start(&peer, 600);
+    struct peer_msg m;
+    struct dlg d;
+    uint32_t id = mo_active(&peer, svc, &d);
+
+    assert(rtp_flowing(200));
+    net_request(&peer, &d, "BYE", NULL);
+    assert(net_answer(&peer, &m) == 200);
+    (void)expect_end(svc, id, IMS_CALL_END_REMOTE, IMS_CALL_CAUSE_NORMAL, 1000);
+    assert(peer_bye_count(&peer) == 0 && peer_count(&peer, "INVITE") == 1);
+    finish(svc);
+    printf("test_call_ends_on_bye: ok\n");
+}
+
+/*
+ * The reg-event "rejected" for the contact (TS 24.229 §5.1.1.6,
+ * 24229a.txt:5701: "the UE shall release all dialogs related to those
+ * public user identities"): the NOTIFY's reader calls the one entry point
+ * with the reason. The flow is still usable, so the dialog is released by
+ * a BYE; the call is released "reg_rejected", its media stopped, never
+ * dialled again. A NONE or unknown reason is refused.
+ */
+static void test_call_ends_on_reg_event_termination(void)
+{
+    static struct sip_peer peer;
+    struct ims_service *svc = start(&peer, 600);
+    struct dlg d;
+    uint32_t id = mo_active(&peer, svc, &d);
+
+    peer_script(&peer, &(struct peer_rule){ .method = "BYE",
+                                            .act = PEER_ACT_ACCEPT });
+    assert(ims_service_end_calls(svc, IMS_CALL_END_NONE) == -EINVAL);
+    assert(ims_service_end_calls(svc, (enum ims_call_end_reason)999) == -EINVAL);
+    assert(rtp_flowing(200));
+    assert(ims_service_end_calls(svc, IMS_CALL_END_REG_REJECTED) == 0);
+    (void)expect_end(svc, id, IMS_CALL_END_REG_REJECTED,
+                     IMS_CALL_CAUSE_UNSPECIFIED, 1000);
+    assert(peer_bye_count(&peer) == 1 && peer_answered(&peer, "BYE", 200) == 1);
+    ms_sleep(300);
+    assert(peer_count(&peer, "INVITE") == 1 && peer_bye_count(&peer) == 1);
+    finish(svc);
+    printf("test_call_ends_on_reg_event_termination: ok\n");
+}
+
+/*
+ * A re-REGISTER's Timer F with a call ACTIVE (TS 24.229 §5.1.1.4.1,
+ * 24229a.txt:5359-5361): the call is released "flow_failed" (38) with no
+ * further SIP for its dialog (no BYE), its media stopped.
+ */
+static void test_call_ends_on_rereg_timer_f(void)
+{
+    static struct sip_peer peer;
+    struct ims_service *svc = start(&peer, 8);
+    struct dlg d;
+    uint32_t id;
+
+    peer_script_clear(&peer);
+    peer_script(&peer, &(struct peer_rule){ .method = "REGISTER", .count = 1,
+                                            .act = PEER_ACT_SILENT });
+    peer_script(&peer, &(struct peer_rule){ .method = "REGISTER",
+                                            .act = PEER_ACT_ACCEPT,
+                                            .expires_s = 600 });
+    id = mo_active(&peer, svc, &d);
+    assert(rtp_flowing(200));
+    /* The refresh leaves at about 4 s, its Timer F 3.2 s later. */
+    (void)expect_end(svc, id, IMS_CALL_END_FLOW_FAILED,
+                     IMS_CALL_CAUSE_NETWORK_LOST,
+                     8000 + k_timers.timeout_ms);
+    assert(peer_bye_count(&peer) == 0 && peer_count(&peer, "CANCEL") == 0);
+    assert(peer_count(&peer, "INVITE") == 1);
+    finish(svc);
+    printf("test_call_ends_on_rereg_timer_f: ok\n");
+}
+
+/* CALL_END_TESTS="name,name": only those. */
+static bool selected(const char *name)
+{
+    const char *only = getenv("CALL_END_TESTS");
+    size_t n = strlen(name);
+
+    if (!only || !only[0])
+        return true;
+    for (const char *p = only; (p = strstr(p, name)) != NULL; p += n)
+        if ((p == only || p[-1] == ',') && (p[n] == ',' || p[n] == '\0'))
+            return true;
+    return false;
+}
+
+#define RUN(t) do { if (selected(#t)) t(); } while (0)
+
+int main(void)
+{
+    if (getenv("TEST_LOG")) {
+        log_set_level(LOG_LVL_DEBUG);
+        for (int d = 0; d < LOG_DOM_COUNT; d++)
+            log_set_domain_level((enum log_domain)(1 << d), LOG_LVL_DEBUG);
+    }
+    RUN(test_call_ends_on_bye);
+    RUN(test_call_ends_on_reg_event_termination);
+    RUN(test_call_ends_on_rereg_timer_f);
+    (void)k_sdp_sendonly;
+    (void)k_sdp_inactive;
+    (void)k_sdp_resume;
+    printf("ims_call_end_test: OK\n");
+    return 0;
+}
