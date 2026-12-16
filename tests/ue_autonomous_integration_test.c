@@ -13,6 +13,7 @@
 #include "rrc_pcch_builder.h"
 #include "rrc_ul_reader.h"
 #include "usim_test_tree.h"
+#include "sip_test_peer.h"
 
 #include <arpa/inet.h>
 #include <assert.h>
@@ -416,6 +417,9 @@ struct loopback {
     int ims_reject_cause, ims_reject_ie;
     int ims_requests;        /* IMS Establishment Requests seen */
     uint8_t ims_psi;         /* the PSI the UE gave its IMS session */
+    /* A P-CSCF behind the gNB: the uplink data of the IMS session goes to
+     * it, its answers come back as downlink data (NULL: none). */
+    struct sip_peer *ims_peer;
     /* A core that refuses the host's data session: the 5GSM cause (0: it
      * accepts). */
     int internet_reject_cause, internet_reject_ie;
@@ -587,8 +591,11 @@ static void loopback_handle(struct loopback *lb, const uint8_t *wire,
         }
     }
     if (msg.type == UE_RLS_PDU_TRANSMISSION &&
-        msg.u.pdu_tx.pdu_type == UE_RLS_PDU_TYPE_DATA)
+        msg.u.pdu_tx.pdu_type == UE_RLS_PDU_TYPE_DATA) {
         lb->ul_data++;
+        if (lb->ims_peer && lb->ims && msg.u.pdu_tx.payload == lb->ims_psi)
+            (void)peer_tx(msg.u.pdu_tx.pdu, msg.u.pdu_tx.pdu_len, lb->ims_peer);
+    }
     if (msg.type == UE_RLS_HEARTBEAT) {
         uint8_t ack[17] = { UE_RLS_COMPAT_MARKER, UE_RLS_DEFAULT_VERSION_MAJOR,
                             UE_RLS_DEFAULT_VERSION_MINOR,
@@ -2804,6 +2811,102 @@ static void test_ims_mod_command_dns_leaves_the_host_session(void)
            "address generation untouched ok\n");
 }
 
+/* The P-CSCF's datagrams to the UE: downlink data of the IMS session. */
+static void ims_peer_deliver(void *ud, const uint8_t *packet, size_t len)
+{
+    struct loopback *lb = ud;
+    uint8_t wire[PEER_MAX_MSG + 128];
+    int n = ue_rls_encode_pdu_transmission(&ue_rls_default_version, wire,
+                                           sizeof(wire), gnb_sti,
+                                           UE_RLS_PDU_TYPE_DATA, 0, lb->ims_psi,
+                                           packet, (uint32_t)len);
+
+    assert(n > 0);
+    assert(sendto(lb->fd, wire, (size_t)n, 0, (struct sockaddr *)&lb->ue,
+                  sizeof(lb->ue)) == n);
+}
+
+/* The network's Modification Command for the IMS session with a P-CSCF in
+ * its extended protocol configuration options (container 000CH, P-CSCF
+ * restoration, 24501.txt:11891). */
+static void send_mod_command_pcscf(struct loopback *lb, const uint8_t pcscf[4])
+{
+    uint8_t epco[8] = { 0x80, 0x00, 0x0C, 0x04,
+                        pcscf[0], pcscf[1], pcscf[2], pcscf[3] };
+    uint8_t sm[32], nas[64];
+    int sn = nb_sm_mod_command(sm, sizeof(sm), lb->ims_psi, 0, NULL, 0, NULL, 0,
+                               epco, sizeof(epco));
+    int n;
+
+    assert(sn > 0);
+    n = nb_dl_nas_transport_sm(nas, sizeof(nas), lb->ims_psi, sm, (size_t)sn, -1);
+    assert(n > 0);
+    send_protected(lb->fd, &lb->ue, 2, lb->seq++, nas, (size_t)n, &lb->keys);
+}
+
+static bool ims_registered_on_bridge(const struct loopback *lb)
+{
+    (void)lb;
+    return state_bridge_ims_registered();
+}
+
+/*
+ * A radio loss alone is not a loss of the IMS registration: the RLS link is
+ * LOST (no cell) while the IMS PDU session stays ACTIVE, so the bridge, which
+ * publishes the IMS PDU state from that session only, publishes no
+ * deactivation to the IMS service. Its registration stays, and so does its
+ * generation, which any withdrawal (a deactivation while registered
+ * included) would move. The registration is a real one: a P-CSCF given by a
+ * Modification Command, a REGISTER over the IMS session's user plane to the
+ * scripted P-CSCF behind the gNB, and its 200.
+ */
+static void test_radio_loss_alone_keeps_the_ims_binding(void)
+{
+    static struct sip_peer peer;
+    static const uint8_t pcscf[4] = { 10, 0, 0, 9 };
+    static const uint8_t ue_ims_ip[4] = { 10, 0, 0, 1 };   /* the Accept's */
+    struct loopback lb = { .seq = 1, .sub = &default_subscriber,
+                           .auth_failure_cause = -1 };
+    struct ue_engine_snapshot before, snap;
+    uint32_t gen0, gen;
+    int regs;
+
+    peer_init_detached(&peer, ims_peer_deliver, &lb);
+    memcpy(peer.ue_ip, ue_ims_ip, 4);
+    memcpy(peer.pcscf_ip, pcscf, 4);
+    peer_script(&peer, &(struct peer_rule){ .method = "REGISTER",
+                                             .act = PEER_ACT_ACCEPT,
+                                             .expires_s = 3600 });
+    lb.ims_peer = &peer;
+    start_ue(&lb, NULL);
+    assert(loopback_pump(&lb, 10000, both_up));
+    send_mod_command_pcscf(&lb, pcscf);
+    assert(loopback_pump(&lb, 5000, ims_registered_on_bridge));
+    assert(state_bridge_ims_registration(&gen0));
+    assert(peer_bound(&peer, NULL));
+    regs = peer_count(&peer, "REGISTER");
+    assert(regs == 1 && peer_answered(&peer, "REGISTER", 200) == 1);
+    assert(state_bridge_get_snapshot(&before) == 0);
+    assert(before.ims_pdu_active && before.sm_state == UE_SM_ACTIVE);
+
+    /* The link is lost, and stays so 3 s more. */
+    lose_the_gnb(&lb, 3000, &snap);
+    assert(snap.mm_state == UE_MM_REGISTERED_HOME &&
+           snap.mm_substate == UE_MM_SUB_NO_CELL_AVAILABLE);
+    assert(snap.ims_pdu_active && snap.ims_session_gen == before.ims_session_gen);
+    assert(state_bridge_ims_registration(&gen));
+    printf("  radio lost with the IMS session ACTIVE: IMS registered, "
+           "generation %u -> %u, %d REGISTER\n", (unsigned)gen0, (unsigned)gen,
+           peer_count(&peer, "REGISTER"));
+    assert(gen == gen0);
+    assert(peer_count(&peer, "REGISTER") == regs);
+
+    lb.ims_peer = NULL;
+    state_bridge_shutdown_default();
+    close(lb.fd);
+    printf("  a radio loss alone keeps the IMS registration ok\n");
+}
+
 /*
  * What the AT frontend reads of a session's end: the session is up only with
  * its user path, and the network's Release Command is told from the UE's own
@@ -4814,6 +4917,7 @@ int main(void)
     test_release_then_refusal_between_polls();
     test_new_address_configuration_queues_ip_config();
     test_ims_mod_command_dns_leaves_the_host_session();
+    test_radio_loss_alone_keeps_the_ims_binding();
     test_session_end_origin_published();
     test_pdu_status_end_is_the_networks();
     test_network_deregistration_end_is_the_networks();

@@ -570,7 +570,7 @@ tests/ims_call_flow_test: tests/ims_call_flow_test.c tests/sip_test_peer.h $(IMS
 tests/ue_worker_test: tests/ue_worker_test.c tests/usim_test_tree.h src/state_bridge/state_bridge.c $(wildcard src/ue_engine/*.c) $(IMS_SRC) src/apn_context/apn_context.c src/runtime/ue_instance_config.c src/runtime/ue_plmn.c src/runtime/ue_timers.c src/modem_state/modem_state.c src/common/log.c src/common/pcap_writer.c
 	$(CC) $(CPPFLAGS) -DUSIM_STATE_TESTING $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
 
-tests/ue_autonomous_integration_test: tests/ue_autonomous_integration_test.c tests/usim_test_tree.h src/state_bridge/state_bridge.c $(wildcard src/ue_engine/*.c) $(IMS_SRC) src/apn_context/apn_context.c src/runtime/ue_instance_config.c src/runtime/ue_plmn.c src/runtime/ue_timers.c src/modem_state/modem_state.c src/common/log.c src/common/pcap_writer.c
+tests/ue_autonomous_integration_test: tests/ue_autonomous_integration_test.c tests/usim_test_tree.h tests/sip_test_peer.h src/state_bridge/state_bridge.c $(wildcard src/ue_engine/*.c) $(IMS_SRC) src/apn_context/apn_context.c src/runtime/ue_instance_config.c src/runtime/ue_plmn.c src/runtime/ue_timers.c src/modem_state/modem_state.c src/common/log.c src/common/pcap_writer.c
 	$(CC) $(CPPFLAGS) -DUSIM_STATE_TESTING $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
 
 
