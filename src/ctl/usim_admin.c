@@ -51,6 +51,7 @@
 extern char **environ;
 
 #include "../common/log.h"
+#include "../common/secure_zero.h"
 #include "../runtime/instance.h"
 #include "../runtime/ue_instance_config.h"
 #include "../ue_engine/ue_usim_registry.h"
@@ -129,14 +130,17 @@ static int load(struct inst *in, bool create, bool need_dir, bool no_sim_ok)
     /* No SIM (vlte usim imsi prints "-"): no USIM, nothing to cover. */
     if (no_sim_ok && (!in->cfg.sim.sim_present || !in->cfg.sim.imsi[0]))
         return -1;
-    if (!in->cfg.sim.sim_present || ue_sim_validate_identity(&in->cfg.sim, err, sizeof(err)) < 0 ||
-        unhex(in->cfg.sim.key, k, 16) || unhex(in->cfg.sim.opc, opc, 16) ||
-        usim_state_identity(k, in->cfg.sim.imsi, opc, in->id) != 0) {
+    bool id_ok = in->cfg.sim.sim_present &&
+                 ue_sim_validate_identity(&in->cfg.sim, err, sizeof(err)) >= 0 &&
+                 !unhex(in->cfg.sim.key, k, 16) && !unhex(in->cfg.sim.opc, opc, 16) &&
+                 usim_state_identity(k, in->cfg.sim.imsi, opc, in->id) == 0;
+    /* Whatever happened above, k and opc leave this function wiped. */
+    secure_zero(k, sizeof(k));
+    secure_zero(opc, sizeof(opc));
+    if (!id_ok) {
         fprintf(stderr, "error: %s: [sim] key/opc/imsi do not give a USIM identity\n", in->conf);
         return 1;
     }
-    memset(k, 0, sizeof(k));
-    memset(opc, 0, sizeof(opc));
     if (in->state_dir_arg) {
         if (in->state_dir_arg[0] != '/' ||
             snprintf(in->state_dir, sizeof(in->state_dir), "%s", in->state_dir_arg) >=
