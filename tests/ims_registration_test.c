@@ -1464,15 +1464,16 @@ static void test_backoff_sequence_bounds(void)
     }
 
     /* A reset (PDU gone) goes on with the draw: it never replays the
-     * delays the instance already drew. */
+     * delays the instance already drew (seed 0: what a reset to a fresh
+     * state would start from again). */
     {
         struct ims_registration a, b;
         uint64_t a1, a2, b1;
 
         ims_reg_init(&a, &id);
-        ims_reg_seed(&a, 5);
+        ims_reg_seed(&a, 0);
         ims_reg_init(&b, &id);
-        ims_reg_seed(&b, 5);
+        ims_reg_seed(&b, 0);
         a1 = fail_attempt(&a, 0, 500);
         ims_reg_reset(&a);
         a2 = fail_attempt(&a, 0, 500);
