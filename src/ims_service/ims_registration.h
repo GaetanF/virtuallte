@@ -67,6 +67,9 @@ enum ims_reg_loss_reason {
     IMS_REG_LOSS_UNAVAILABLE,   /* 503 (Service Unavailable) */
     IMS_REG_LOSS_RESTORATION,   /* 504 asking for S-CSCF restoration */
     IMS_REG_LOSS_REJECTED,      /* REGISTER: another final failure response */
+    /* REGISTER: it never left the UE (not built, no transaction free):
+     * nothing is known of the P-CSCF. */
+    IMS_REG_LOSS_NOT_SENT,
 };
 
 struct ims_reg_loss {

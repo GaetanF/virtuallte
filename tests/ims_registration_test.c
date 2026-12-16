@@ -641,6 +641,24 @@ static void test_register_failure_reason(void)
     assert(reg.loss.reason == IMS_REG_LOSS_TIMEOUT && reg.loss.on_register &&
            reg.loss.status == 0 && reg.loss.binding == b);
 
+    /* A REGISTER that could not be handed to the engine (no UAC slot free,
+     * not built): the service feeds a zeroed response. Its effect is the
+     * same as before, but it is no timeout of the P-CSCF. */
+    registered(&reg, 0, cid);
+    assert(ims_reg_tick(&reg, reg.refresh_at_ms) == IMS_REG_EV_SEND);
+    {
+        struct ims_reg_response none;
+
+        memset(&none, 0, sizeof(none));
+        assert(ims_reg_on_response(&reg, &none, 0) == IMS_REG_EV_FAILED);
+        assert(!ims_reg_is_registered(&reg) && reg.failures == 1);
+        assert(reg.loss.on_register && reg.loss.status == 0);
+        assert(reg.loss.reason != IMS_REG_LOSS_TIMEOUT &&
+               reg.loss.reason != IMS_REG_LOSS_TRANSPORT &&
+               reg.loss.reason != IMS_REG_LOSS_NONE);
+        assert(reg.loss.reason == IMS_REG_LOSS_NOT_SENT);
+    }
+
     registered(&reg, 0, cid);
     assert(ims_reg_tick(&reg, reg.refresh_at_ms) == IMS_REG_EV_SEND);
     r.outcome = IMS_SIP_OUTCOME_TRANSPORT;
@@ -705,6 +723,10 @@ static void test_loss_of_request(void)
     /* Never left, or ended by the UE itself. */
     assert(!loss_of(IMS_SIP_OUTCOME_LOCAL, 0, false, false, false, &l));
     assert(!loss_of(IMS_SIP_OUTCOME_ABANDONED, 0, true, false, true, &l));
+    /* A zeroed end claims nothing, whatever its other fields. */
+    assert(IMS_SIP_OUTCOME_NONE == 0);
+    assert(!loss_of(IMS_SIP_OUTCOME_NONE, 0, false, false, true, &l));
+    assert(!loss_of(IMS_SIP_OUTCOME_NONE, 503, false, false, true, &l));
     /* Answers: only 503 and the restoration 504 count. */
     assert(loss_of(IMS_SIP_OUTCOME_RESPONSE, 503, false, false, true, &l));
     assert(l.reason == IMS_REG_LOSS_UNAVAILABLE && l.status == 503 &&

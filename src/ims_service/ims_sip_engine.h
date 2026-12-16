@@ -94,7 +94,10 @@ struct ims_sip_request {
  * transport error never are (status stays 0 for them).
  */
 enum ims_sip_outcome {
-    IMS_SIP_OUTCOME_RESPONSE = 0,   /* a final response was received */
+    /* Zero claims nothing: a result left zeroed is never taken for a
+     * response, a timeout or a transport error. */
+    IMS_SIP_OUTCOME_NONE = 0,
+    IMS_SIP_OUTCOME_RESPONSE,       /* a final response was received */
     IMS_SIP_OUTCOME_TIMEOUT,        /* Timer F (non-INVITE) or B (INVITE) */
     IMS_SIP_OUTCOME_TRANSPORT,      /* fatal transport error after the
                                      * request left the UE */

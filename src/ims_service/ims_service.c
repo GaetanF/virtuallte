@@ -99,6 +99,7 @@ static void send_register(struct ims_service *svc);
 static const char *outcome_name(enum ims_sip_outcome o)
 {
     switch (o) {
+    case IMS_SIP_OUTCOME_NONE:      return "none";
     case IMS_SIP_OUTCOME_RESPONSE:  return "response";
     case IMS_SIP_OUTCOME_TIMEOUT:   return "timeout";
     case IMS_SIP_OUTCOME_TRANSPORT: return "transport error";
@@ -208,6 +209,7 @@ static void send_register(struct ims_service *svc)
 
         LOG_WRN(IMS, "IMS SIP %s could not be sent", what);
         memset(&none, 0, sizeof(none));
+        none.outcome = IMS_SIP_OUTCOME_LOCAL;      /* never left the UE */
         (void)ims_reg_on_response(&svc->reg, &none, now_ms());
         return;
     }
@@ -635,6 +637,7 @@ static const char *loss_name(enum ims_reg_loss_reason r)
     case IMS_REG_LOSS_UNAVAILABLE: return "503";
     case IMS_REG_LOSS_RESTORATION: return "504 restoration";
     case IMS_REG_LOSS_REJECTED:    return "rejected";
+    case IMS_REG_LOSS_NOT_SENT:    return "not sent";
     }
     return "?";
 }

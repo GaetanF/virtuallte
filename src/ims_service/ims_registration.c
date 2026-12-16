@@ -683,8 +683,13 @@ static void register_loss(struct ims_registration *reg,
     l->binding = reg->binding;
     l->status = rsp->status;
     if (rsp->status == 0)
+        /* Only an end the engine reported as such is a timeout or a
+         * transport error; anything else (never handed to the engine,
+         * zeroed) says nothing about the P-CSCF. */
         l->reason = rsp->outcome == IMS_SIP_OUTCOME_TRANSPORT
-                        ? IMS_REG_LOSS_TRANSPORT : IMS_REG_LOSS_TIMEOUT;
+                        ? IMS_REG_LOSS_TRANSPORT
+                    : rsp->outcome == IMS_SIP_OUTCOME_TIMEOUT
+                        ? IMS_REG_LOSS_TIMEOUT : IMS_REG_LOSS_NOT_SENT;
     else if (rsp->status == 503)
         l->reason = IMS_REG_LOSS_UNAVAILABLE;
     else
