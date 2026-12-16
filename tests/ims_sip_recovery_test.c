@@ -24,6 +24,9 @@
 
 #include "../src/common/log.h"
 #include "../src/ims_service/ims_registration.h"
+/* For one look at the registration's random state (as ims_call_flow_test
+ * looks at the call manager). */
+#include "../src/ims_service/ims_service_internal.h"
 #include "../src/ims_service/ims_sip_engine.h"
 #include "../src/runtime/ue_instance_config.h"
 
@@ -1069,8 +1072,10 @@ static void reregister_on_the_wire(int status)
 {
     static struct sip_peer peer;
     const struct peer_rule rules[] = {
+        /* Granted 8 s: the refresh at 4 s, the replacing attempt's Timer F
+         * (3.2 s) ends it before the binding expires. */
         { .method = "REGISTER", .count = 1, .act = PEER_ACT_ACCEPT,
-          .expires_s = 4 },                         /* refresh at 2 s */
+          .expires_s = 8 },
         { .method = "REGISTER", .count = 1, .act = PEER_ACT_RESPOND,
           .code = status },                         /* the refresh */
         { .method = "REGISTER", .count = 1, .act = PEER_ACT_SILENT },
@@ -1088,7 +1093,7 @@ static void reregister_on_the_wire(int status)
     assert(peer_wait(&peer, "INVITE ", 2000, &invite) == 0);
     peer_respond(&peer, &invite, 180, "Ringing", NULL, NULL, NULL, 0);
     assert(ims_service_registration(svc, &gen0));
-    assert(register_count_at_least(&peer, 3, 4000) == 0);
+    assert(register_count_at_least(&peer, 3, 6000) == 0);
     assert(peer_txn(&peer, "REGISTER", 0, &t0) == 0);
     assert(peer_txn(&peer, "REGISTER", 1, &t1) == 0 && t1.answer == status);
     assert(peer_txn(&peer, "REGISTER", 2, &t2) == 0);
@@ -1108,6 +1113,7 @@ static void reregister_on_the_wire(int status)
            (long long)t2.first_ms - (long long)t1.last_ms, samples,
            (long long)g_lost_at - (long long)t2.first_ms);
     assert(g_lost_at >= t2.first_ms + 3150);
+    assert(g_lost_at < t0.first_ms + 8000);     /* within the lifetime */
     assert(call_live(svc, id));
     expect_one_initial_register(&peer, svc, 3, t2.call_id);
     assert(call_live(svc, id));
@@ -1297,6 +1303,32 @@ static void test_two_invalid_challenges_stop(void)
     printf("test_two_invalid_challenges_stop: ok\n");
 }
 
+
+/*
+ * Each service seeds its retry delays from the system entropy: two
+ * instances (two processes in production) never draw the same sequence.
+ * Read before any PDU, so before any draw: the seed itself.
+ */
+static void test_instances_seeded_apart(void)
+{
+    struct ue_instance_config cfg;
+    struct ims_service *a, *b;
+    uint64_t sa, sb;
+
+    /* One SIP engine per process: one service after the other. */
+    assert(ue_instance_config_set_defaults(&cfg) == 0);
+    assert(ims_service_init(&a, &cfg) == 0);
+    sa = a->reg.rng;
+    ims_service_destroy(a);
+    assert(ims_service_init(&b, &cfg) == 0);
+    sb = b->reg.rng;
+    ims_service_destroy(b);
+    printf("  two services: seeds %s, %s\n", sa && sb ? "set" : "zero",
+           sa != sb ? "apart" : "equal");
+    assert(sa != 0 && sb != 0 && sa != sb);
+    printf("test_instances_seeded_apart: ok\n");
+}
+
 /* RECOVERY_TESTS="name,name": only those (a reproduction, one at a time). */
 static bool selected(const char *name)
 {
@@ -1345,6 +1377,7 @@ int main(void)
     RUN(test_305_leaves_the_pcscf_ignoring_the_contact);
     RUN(test_loss_abandons_the_replacing_register);
     RUN(test_two_invalid_challenges_stop);
+    RUN(test_instances_seeded_apart);
     printf("ims_sip_recovery_test: OK\n");
     return 0;
 }
