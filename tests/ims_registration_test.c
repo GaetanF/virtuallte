@@ -868,6 +868,10 @@ static void test_restoration_body(void)
         "</type><!-- a -- b --><action>initial-registration</action>"
         "</alternative-service></ims-3gpp>",
         /* No DTD, no entity declaration, no CDATA. */
+        "<!DOCTYPE ims-3gpp SYSTEM \"ims-3gpp.dtd\">"
+        "<ims-3gpp version=\"1\"><alternative-service><type>restoration"
+        "</type><action>initial-registration</action></alternative-service>"
+        "</ims-3gpp>",
         "<!DOCTYPE ims-3gpp [<!ENTITY r \"restoration\">]>"
         "<ims-3gpp version=\"1\"><alternative-service><type>&r;</type>"
         "<action>initial-registration</action></alternative-service>"
