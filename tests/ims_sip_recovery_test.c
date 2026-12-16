@@ -1176,6 +1176,49 @@ static void test_305_leaves_the_pcscf_ignoring_the_contact(void)
     printf("test_305_leaves_the_pcscf_ignoring_the_contact: ok\n");
 }
 
+
+/*
+ * The binding kept after a re-REGISTER's 500 is lost through a MESSAGE
+ * (503) while the initial REGISTER that was to replace it is still in
+ * flight: that REGISTER is abandoned with the binding (no more
+ * retransmissions, its late end never taken for the next attempt), and the
+ * next initial REGISTER comes after the retry delay.
+ */
+static void test_loss_abandons_the_replacing_register(void)
+{
+    static struct sip_peer peer;
+    const struct peer_rule rules[] = {
+        { .method = "REGISTER", .count = 1, .act = PEER_ACT_ACCEPT,
+          .expires_s = 4 },
+        { .method = "REGISTER", .count = 1, .act = PEER_ACT_RESPOND,
+          .code = 500 },
+        { .method = "REGISTER", .count = 1, .act = PEER_ACT_SILENT },
+        { .method = "REGISTER", .act = PEER_ACT_ACCEPT },
+        { .method = "MESSAGE", .count = 1, .act = PEER_ACT_RESPOND,
+          .code = 503 },
+    };
+    struct ims_service *svc = start_scripted(&peer, false, rules, 5);
+    struct peer_txn t2, later;
+
+    peer_activate(&peer);
+    assert(wait_until(is_registered, svc, 3000) == 0);
+    assert(register_count_at_least(&peer, 3, 4000) == 0);
+    ms_sleep(200);
+    assert(ims_service_registered(svc));
+    (void)submit_sms(svc);
+    (void)wait_lost(svc, test_now_ms(), 1000);
+    assert(peer_txn(&peer, "REGISTER", 2, &t2) == 0 && t2.answer == 0);
+    ms_sleep(900);                       /* > T2 / 2: a live one would resend */
+    assert(peer_txn(&peer, "REGISTER", 2, &later) == 0);
+    printf("  replacing REGISTER in flight at the loss: %u sends, last %lld "
+           "ms after the loss\n", later.sends,
+           (long long)later.last_ms - (long long)g_lost_at);
+    assert(later.sends == t2.sends && later.last_ms < g_lost_at + 50);
+    expect_one_initial_register(&peer, svc, 3, t2.call_id);
+    finish(svc);
+    printf("test_loss_abandons_the_replacing_register: ok\n");
+}
+
 /* RECOVERY_TESTS="name,name": only those (a reproduction, one at a time). */
 static bool selected(const char *name)
 {
@@ -1222,6 +1265,7 @@ int main(void)
     RUN(test_reregister_500_initial_registration);
     RUN(test_reregister_504_initial_registration);
     RUN(test_305_leaves_the_pcscf_ignoring_the_contact);
+    RUN(test_loss_abandons_the_replacing_register);
     printf("ims_sip_recovery_test: OK\n");
     return 0;
 }
