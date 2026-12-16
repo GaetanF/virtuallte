@@ -1867,13 +1867,29 @@ static void test_retry_after_honoured(void)
     assert(fail_with_retry_after(&reg, 0, 603, 90) == 99000);
     assert(reg.failures == 0);
 
-    /* Bounded: 1800 s, then up to 10 % above. */
+    /* Longer than the retry delay's max-time: honoured as given, "shall
+     * not ... for the amount of time indicated" (24229a.txt:5137). 7200 s:
+     * no attempt before 7200 s, at most 7920 s. Up to the largest value
+     * the RFC 3261 §20.33 parser hands over (2^31 - 1 s; PJSIP drops a
+     * message with a larger one): exact too, no overflow. */
     ims_reg_init(&reg, &id);
     ims_reg_set_random(&reg, draw_min, NULL);
-    assert(fail_with_retry_after(&reg, 0, 503, 4000000000u) == 1800000);
+    assert(fail_with_retry_after(&reg, 0, 500, 7200) == 7200000);
     ims_reg_init(&reg, &id);
     ims_reg_set_random(&reg, draw_max, NULL);
-    assert(fail_with_retry_after(&reg, 0, 500, 86400) == 1980000);
+    assert(fail_with_retry_after(&reg, 0, 500, 7200) == 7920000);
+    ims_reg_init(&reg, &id);
+    ims_reg_seed(&reg, 11);
+    d = fail_with_retry_after(&reg, 0, 503, 7200);
+    assert(d >= 7200000 && d <= 7920000);
+    ims_reg_init(&reg, &id);
+    ims_reg_set_random(&reg, draw_min, NULL);
+    assert(fail_with_retry_after(&reg, 0, 503, 2147483647u) ==
+           2147483647000ull);
+    ims_reg_init(&reg, &id);
+    ims_reg_set_random(&reg, draw_max, NULL);
+    assert(fail_with_retry_after(&reg, 0, 503, 2147483647u) ==
+           2147483647000ull + 214748364700ull);
 }
 
 /*
@@ -2224,6 +2240,7 @@ static void test_reregister_kept_binding_ends(void)
         }
     }
 }
+
 
 /*
  * The other answers to a re-REGISTER keep today's effect: the binding is

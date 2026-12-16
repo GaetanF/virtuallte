@@ -195,12 +195,31 @@ static uint64_t draw(struct ims_registration *reg)
     return z ^ (z >> 31);
 }
 
-/* Uniform in [lo, hi] (hi - lo < 2^32): 0 draws lo, UINT64_MAX hi. */
+/* Uniform in [lo, hi] (hi - lo < 2^32 * (2^32 - 1)): a 32-bit fraction f
+ * of the width, f * (hi - lo) / (2^32 - 1), split so that nothing
+ * overflows; 0 draws lo, UINT64_MAX hi. */
 static uint64_t uniform(struct ims_registration *reg, uint64_t lo, uint64_t hi)
 {
-    uint64_t span = hi - lo + 1;
+    const uint64_t m = 0xffffffffu;
+    uint64_t width = hi - lo;
+    uint64_t f = draw(reg) >> 32;
 
-    return lo + (((draw(reg) >> 32) * span) >> 32);
+    return lo + f * (width / m) + (f * (width % m)) / m;
+}
+
+/*
+ * The wait a Retry-After asks for: never before it, at most 10 % after it
+ * (spread, so that instances told the same do not come back together).
+ * Honoured as given: "shall not ... for the amount of time indicated"
+ * (24229a.txt:5137). The value is the RFC 3261 §20.33 parser's, at most
+ * 2^31 - 1 s (PJSIP drops a message with a larger one), so the wait fits.
+ */
+static uint64_t retry_after_wait_ms(struct ims_registration *reg,
+                                    uint32_t retry_after_s)
+{
+    uint64_t ra = (uint64_t)retry_after_s * 1000u;
+
+    return uniform(reg, ra, ra + ra / 10);
 }
 
 /*
@@ -248,18 +267,14 @@ static void enter_backoff(struct ims_registration *reg, uint64_t now_ms)
  * or 6xx, 5138-5146 for a 503 above Timer F; 5147-5148 keep the P-CSCF for one
  * below): no new attempt before it. The wait is drawn in [Retry-After,
  * Retry-After + 10 %], never below; the retry delay wins when longer
- * (rfc5626.txt:1208-1211). A Retry-After above IMS_REG_RETRY_AFTER_MAX_S is
- * read as that. After a 4xx, 5xx (not 503) or 6xx, no initial registration
+ * (rfc5626.txt:1208-1211). After a 4xx, 5xx (not 503) or 6xx, no initial registration
  * can occur within the Retry-After, so "the counter of unsuccessful initial
  * registration attempts is reset" (24229a.txt:5137).
  */
 static void apply_retry_after(struct ims_registration *reg, int status,
                               uint32_t retry_after_s, uint64_t now_ms)
 {
-    uint64_t ra = (uint64_t)(retry_after_s < IMS_REG_RETRY_AFTER_MAX_S
-                                 ? retry_after_s : IMS_REG_RETRY_AFTER_MAX_S) *
-                  1000u;
-    uint64_t at = now_ms + uniform(reg, ra, ra + ra / 10);
+    uint64_t at = now_ms + retry_after_wait_ms(reg, retry_after_s);
 
     if (at > reg->retry_at_ms)
         reg->retry_at_ms = at;
@@ -1050,14 +1065,8 @@ enum ims_reg_event ims_reg_on_response(struct ims_registration *reg,
          rsp->status == 504)) {
         uint64_t at = now_ms;
 
-        if (rsp->has_retry_after) {
-            uint64_t ra = (uint64_t)(rsp->retry_after_s <
-                                             IMS_REG_RETRY_AFTER_MAX_S
-                                         ? rsp->retry_after_s
-                                         : IMS_REG_RETRY_AFTER_MAX_S) * 1000u;
-
-            at = now_ms + uniform(reg, ra, ra + ra / 10);
-        }
+        if (rsp->has_retry_after)
+            at = now_ms + retry_after_wait_ms(reg, rsp->retry_after_s);
         if (at < reg->expires_at_ms) {
             LOG_INF(IMS, "IMS SIP re-REGISTER answered %d: initial "
                     "registration%s, the binding kept meanwhile",

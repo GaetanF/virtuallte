@@ -220,9 +220,6 @@ void ims_reg_init(struct ims_registration *reg,
  * flow failed, and max-time. */
 #define IMS_REG_BACKOFF_BASE_MS     30000u
 #define IMS_REG_BACKOFF_MAX_MS    1800000u
-/* A Retry-After is honoured up to this (RFC 5626 max-time): longer, the
- * UE would stay without IMS for as long as any P-CSCF says. */
-#define IMS_REG_RETRY_AFTER_MAX_S    1800u
 
 /* Seeds the retry delay's random draw (a process-wide source of entropy in
  * the service; any value in tests: the same seed gives the same delays). */
