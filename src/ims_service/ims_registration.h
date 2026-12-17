@@ -535,6 +535,13 @@ bool ims_reg_next_deadline(const struct ims_registration *reg, uint64_t *ms);
 void ims_reg_set_access(struct ims_registration *reg, bool available,
                         uint64_t now_ms);
 
+/* When something held for the access leaves after its return at now_ms:
+ * the held REGISTER's release point when one is held, else a new draw of
+ * the return's spread (0..IMS_REG_RETURN_SPREAD_MS) from the registration's
+ * random source. */
+uint64_t ims_reg_return_release_at(struct ims_registration *reg,
+                                   uint64_t now_ms);
+
 /*
  * The REGISTER in flight has not left the UE and cannot: no service
  * request may be made for it now (T3525 runs, TS 24.501 §5.6.1.7). A

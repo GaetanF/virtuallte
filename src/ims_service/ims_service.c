@@ -546,8 +546,10 @@ static void regsub_step(struct ims_service *svc)
 {
     struct ims_regsub *s = &svc->sub;
     uint32_t b = ims_reg_binding(&svc->reg);
-    /* IMS not wanted leaves no binding (wanted_off): nothing to send for. */
-    bool can_send = svc->access_ok;
+    /* IMS not wanted leaves no binding (wanted_off): nothing to send for.
+     * A refresh held for the access waits for the return's spread. */
+    bool can_send = svc->access_ok &&
+                    (!s->due || now_ms() >= svc->sub_release_at_ms);
 
     if (s->state != IMS_REGSUB_NONE && s->binding != b) {
         ims_sip_engine_abandon(svc->engine, on_subscribe_response);
@@ -1476,10 +1478,16 @@ static uint64_t sleep_budget(struct ims_service *svc, int engine_ms,
     if (ims_reg_next_deadline(&svc->reg, &deadline))
         budget = deadline > now ? (deadline - now < budget ? deadline - now : budget)
                                 : 0;
-    /* The reg event subscription's refresh and expiry. */
+    /* The reg event subscription's refresh and expiry; a refresh held for
+     * the access, at the return's spread once it is back. */
     if (ims_regsub_next_deadline(&svc->sub, &deadline))
         budget = deadline > now ? (deadline - now < budget ? deadline - now : budget)
                                 : 0;
+    if (svc->sub.due && svc->access_ok) {
+        deadline = svc->sub_release_at_ms;
+        budget = deadline > now ? (deadline - now < budget ? deadline - now : budget)
+                                : 0;
+    }
     /* The recycle's time (the N4 back-off's end). */
     {
         ims_service_recycle_cb cb;
@@ -1630,6 +1638,7 @@ static void apply_access(struct ims_service *svc,
                          const struct ims_access_facts *f)
 {
     struct ims_access_facts old = svc->seen_access;
+    bool was_ok = svc->access_ok;
     uint32_t moved = f->available_gen - old.available_gen;
     bool blocked_now = f->sr_blocked_t3525 &&
                        (f->sr_blocked_gen != old.sr_blocked_gen ||
@@ -1655,6 +1664,10 @@ static void apply_access(struct ims_service *svc,
     }
     svc->access_ok = f->available && !f->sr_blocked_t3525;
     ims_reg_set_access(&svc->reg, svc->access_ok, now);
+    /* A reg event refresh held for the access: released after the same
+     * spread, with a REGISTER held too. */
+    if (svc->access_ok && (!was_ok || outages) && svc->sub.due)
+        svc->sub_release_at_ms = ims_reg_return_release_at(&svc->reg, now);
     /* A fact the levels judge the session by: they look again. */
     ims_levels_on_fact(&svc->levels, now);
     /* A REGISTER handed over in 5GMM-IDLE, its transmissions held for a

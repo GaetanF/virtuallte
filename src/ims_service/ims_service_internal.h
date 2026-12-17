@@ -195,6 +195,10 @@ struct ims_service {
     struct ims_access_facts seen_access;
     bool access_ok;
     unsigned access_outages;
+    /* A reg event refresh held for the access leaves after this, once the
+     * access is back: the return's spread, the registration's own when a
+     * REGISTER is held too (both leave together). */
+    uint64_t sub_release_at_ms;
     /* IMS wanted as applied: nothing registers, nothing is recycled
      * without it. */
     bool seen_wanted;

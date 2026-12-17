@@ -300,6 +300,50 @@ static void test_subscribe_refresh_deadline(void)
 }
 
 /*
+ * A refresh SUBSCRIBE whose time came while the access was gone waits for
+ * its return like a REGISTER refresh does, and leaves with it after the
+ * return's spread (0..2 s), never at the very first pass of the return:
+ * instances that lose and regain the radio together do not SUBSCRIBE
+ * together. Here both refreshes are due: the SUBSCRIBE leaves after the
+ * REGISTER refresh.
+ */
+static void test_subscribe_refresh_held_spread_on_return(void)
+{
+    static struct sip_peer peer;
+    /* REGISTER refresh 4 s after its 200, SUBSCRIBE refresh 5 s after its
+     * own; the binding lasts 8 s, the subscription 10 s. */
+    struct ims_service *svc =
+        start(&peer, false, 8, &(struct peer_rule){ .method = "SUBSCRIBE",
+                                                    .act = PEER_ACT_ACCEPT,
+                                                    .expires_s = 10 });
+    struct peer_txn reg, sub, sub0;
+    uint64_t back;
+
+    assert(wait_count(&peer, "SUBSCRIBE", 1, 2000) == 0);
+    assert(wait_until(regsub_active, svc, 1000) == 0);
+    peer_radio(&peer, false);
+    ms_sleep(5600);         /* both refreshes due, both still valid */
+    assert(peer_count(&peer, "REGISTER") == 1);
+    assert(peer_count(&peer, "SUBSCRIBE") == 1);
+    back = test_now_ms();
+    peer_radio(&peer, true);
+    assert(wait_count(&peer, "REGISTER", 2, IMS_REG_RETURN_SPREAD_MS + 1000) == 0);
+    assert(wait_count(&peer, "SUBSCRIBE", 2, 1000) == 0);
+    assert(peer_txn(&peer, "REGISTER", 1, &reg) == 0);
+    assert(peer_txn(&peer, "SUBSCRIBE", 1, &sub) == 0);
+    assert(peer_txn(&peer, "SUBSCRIBE", 0, &sub0) == 0);
+    assert(!strcmp(sub.call_id, sub0.call_id));      /* its refresh */
+    printf("  after the return: REGISTER refresh +%llu ms, SUBSCRIBE refresh "
+           "+%llu ms\n", (unsigned long long)(reg.first_ms - back),
+           (unsigned long long)(sub.first_ms - back));
+    assert(reg.first_ms >= back && sub.first_ms >= reg.first_ms);
+    assert(sub.first_ms <= back + IMS_REG_RETURN_SPREAD_MS + 300);
+    assert(info(svc).registered);
+    finish(svc);
+    printf("test_subscribe_refresh_held_spread_on_return: ok\n");
+}
+
+/*
  * (A 503 without Retry-After or a 504 restoration unbinds the contact as
  * for any request: test_subscribe_503_no_loop.)
  * A SUBSCRIBE refused leaves the registration as it was: still registered,
@@ -1281,6 +1325,7 @@ int main(void)
     RUN(test_subscribe_503_no_loop);
     RUN(test_subscribe_held_lifted_by_new_context);
     RUN(test_resubscribe_after_new_registration);
+    RUN(test_subscribe_refresh_held_spread_on_return);
     RUN(test_notify_unknown_dialog_481);
     RUN(test_notify_routed_200);
     RUN(test_notify_terminated_subscription_state);

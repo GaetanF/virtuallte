@@ -2031,6 +2031,14 @@ void ims_reg_set_access(struct ims_registration *reg, bool available,
             now_ms + uniform(reg, 0, IMS_REG_RETURN_SPREAD_MS);
 }
 
+uint64_t ims_reg_return_release_at(struct ims_registration *reg,
+                                   uint64_t now_ms)
+{
+    if (reg->due && reg->access)
+        return reg->release_at_ms;
+    return now_ms + uniform(reg, 0, IMS_REG_RETURN_SPREAD_MS);
+}
+
 enum ims_reg_event ims_reg_attempt_blocked(struct ims_registration *reg,
                                            uint64_t now_ms)
 {
