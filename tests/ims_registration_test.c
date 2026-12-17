@@ -3614,7 +3614,7 @@ static void test_retry_after_period_failure_count_reset_per_text(void)
  * 305 (Use Proxy) to the REGISTER (24229a.txt:5115-5122): "select a P-CSCF
  * address, which is different from the previously used address" and
  * register: another known one at once, the one left only tried (no mark).
- * With none, the retry delay (T3's behaviour).
+ * With none, the retry delay, as before.
  */
 static void test_305_uses_other_pcscf(void)
 {
