@@ -1323,6 +1323,13 @@ static enum ims_reg_event on_success(struct ims_registration *reg,
     if (reg->max_refresh_ms && reg->refresh_at_ms > now_ms + reg->max_refresh_ms)
         reg->refresh_at_ms = now_ms + reg->max_refresh_ms;
     reg->state = IMS_REG_REGISTERED;
+    /* A refused challenge the core took with a 2xx is over: nothing is
+     * answered from it again (its AUTN does not verify); the next
+     * REGISTER goes with no challenge, as an initial one. */
+    if (reg->challenge_refused) {
+        reg->challenge_refused = false;
+        reg->have_challenge = false;
+    }
     reg->failures = 0;
     reg->local_failures = 0;
     reg->auth_rounds = 0;
@@ -1448,7 +1455,11 @@ static enum ims_reg_event register_not_sent(struct ims_registration *reg,
         reg->retry_at_ms = at;
         return IMS_REG_EV_NONE;
     }
-    register_loss(reg, rsp);
+    /* Nothing is known of the P-CSCF from it: a real loss recorded before
+     * (a Timer F, a refusal) stays the one read. */
+    if (reg->loss.reason == IMS_REG_LOSS_NONE ||
+        reg->loss.reason == IMS_REG_LOSS_NOT_SENT)
+        register_loss(reg, rsp);
     reg->state = IMS_REG_BACKOFF;
     reg->retry_at_ms = at;
     forget_binding(reg);
@@ -1680,15 +1691,16 @@ enum ims_reg_event ims_reg_on_local_failure(struct ims_registration *reg,
 {
     switch (reg->state) {
     case IMS_REG_REFRESHING:
-        /* The binding stays valid: the refresh is due again shortly. */
+        /* The binding stays valid: the refresh is due again after the
+         * local delay (the one rule of a REGISTER that never left). */
         reg->state = IMS_REG_REGISTERED;
-        reg->refresh_at_ms = now_ms + IMS_REG_LOCAL_RETRY_MS;
+        reg->refresh_at_ms = now_ms + local_delay_ms(reg);
         return IMS_REG_EV_NONE;
     case IMS_REG_REGISTERING:
         /* No binding yet: a new initial attempt, `failures` unchanged
          * (ims_reg_tick keeps it across the restart). */
         reg->state = IMS_REG_BACKOFF;
-        reg->retry_at_ms = now_ms + IMS_REG_LOCAL_RETRY_MS;
+        reg->retry_at_ms = now_ms + local_delay_ms(reg);
         reg->refresh_at_ms = 0;
         reg->have_challenge = false;
         return IMS_REG_EV_FAILED;
@@ -1985,7 +1997,17 @@ void ims_reg_set_access(struct ims_registration *reg, bool available,
     bool was = reg->access;
 
     reg->access = available;
-    if (available && !was && reg->due)
+    if (!available || was)
+        return;
+    /* A REGISTER that never left (local_failures: none left since) waits
+     * its local delay "or the next access event": this return. */
+    if (!reg->due && reg->local_failures &&
+        (reg->state == IMS_REG_BACKOFF ||
+         (reg->state == IMS_REG_REGISTERED && reg->refresh_at_ms))) {
+        reg->refresh_at_ms = 0;
+        reg->due = true;
+    }
+    if (reg->due)
         reg->release_at_ms =
             now_ms + uniform(reg, 0, IMS_REG_RETURN_SPREAD_MS);
 }

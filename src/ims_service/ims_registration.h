@@ -431,21 +431,23 @@ enum ims_reg_event ims_reg_on_response(struct ims_registration *reg,
                                        const struct ims_reg_response *rsp,
                                        uint64_t now_ms);
 
-/* After a refused first transmission, a REGISTER is tried again this long
- * after (no SIP transaction ran: nothing to back off from). */
+/* A REGISTER that never left the UE (its first transmission refused, or
+ * not built or handed to the engine: no SIP transaction ran, nothing to
+ * back off from) is tried again after IMS_REG_LOCAL_RETRY_MS, doubled at
+ * each one in a row up to IMS_REG_LOCAL_RETRY_MAX_MS, or at the access's
+ * next return if that comes first: a cause that lasts (no identity, no
+ * entropy, an uplink that keeps refusing) never wakes the worker every two
+ * seconds. */
 #define IMS_REG_LOCAL_RETRY_MS 2000u
-/* A REGISTER that could not be built or handed to the engine is tried again
- * after IMS_REG_LOCAL_RETRY_MS, doubled at each one in a row up to this:
- * a cause that lasts (no identity, no entropy) never wakes the worker every
- * two seconds. */
 #define IMS_REG_LOCAL_RETRY_MAX_MS 120000u
 
 /*
  * The REGISTER built last never left the UE (its first transmission was
  * refused). No SIP transaction failed: no failure is counted, a valid
- * binding is kept, and the same step is tried again IMS_REG_LOCAL_RETRY_MS
- * later (a refresh, or a new initial registration). A de-registration that
- * cannot leave ends locally (DEREGISTERED).
+ * binding is kept, the last loss recorded stays, and the same step is tried
+ * again after the local delay above (a refresh, or a new initial
+ * registration). A de-registration that cannot leave ends locally
+ * (DEREGISTERED).
  */
 enum ims_reg_event ims_reg_on_local_failure(struct ims_registration *reg,
                                             uint64_t now_ms);

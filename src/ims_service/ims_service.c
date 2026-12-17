@@ -309,11 +309,22 @@ static void send_register(struct ims_service *svc)
         rc = ims_sip_engine_send(svc->engine, &out.req, on_register_response,
                                  svc);
     if (rc == IMS_SIP_SEND_REFUSED) {
-        /* Never left: no SIP failure, nothing counted, tried again soon. */
+        /* Never left: no SIP failure, nothing counted, tried again after
+         * the local delay (growing while it lasts) or at the access's
+         * return. */
+        uint64_t now = now_ms();
+        uint64_t at;
+
         svc->local_send_failures++;
-        LOG_WRN(IMS, "IMS SIP %s not sent (IMS uplink refused it), retry in "
-                "%u ms", what, IMS_REG_LOCAL_RETRY_MS);
-        (void)ims_reg_on_local_failure(&svc->reg, now_ms());
+        (void)ims_reg_on_local_failure(&svc->reg, now);
+        at = svc->reg.state == IMS_REG_REGISTERED ? svc->reg.refresh_at_ms
+                                                  : svc->reg.retry_at_ms;
+        if (svc->reg.state == IMS_REG_IDLE)
+            LOG_WRN(IMS, "IMS SIP %s not sent (IMS uplink refused it)", what);
+        else
+            LOG_WRN(IMS, "IMS SIP %s not sent (IMS uplink refused it), retry "
+                    "in %llu ms", what,
+                    (unsigned long long)(at > now ? at - now : 0));
         return;
     }
     if (rc < 0) {

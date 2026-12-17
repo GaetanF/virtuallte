@@ -497,8 +497,9 @@ static void test_backoff(void)
 
 /*
  * A REGISTER that never left the UE is no failed transaction: no failure is
- * counted, a valid binding stays, and the same step comes back a short,
- * fixed delay later. A de-REGISTER that cannot leave ends locally.
+ * counted, a valid binding stays, and the same step comes back after the
+ * local delay (2 s, doubled at each one in a row, the rule of every
+ * REGISTER that never left). A de-REGISTER that cannot leave ends locally.
  */
 static void test_local_send_failure(void)
 {
@@ -520,11 +521,11 @@ static void test_local_send_failure(void)
     assert(ims_reg_tick(&reg, at) == IMS_REG_EV_SEND);
     assert(reg.state == IMS_REG_REGISTERING && reg.failures == 0);
 
-    /* Twice in a row: still nothing counted, the delay does not grow. */
+    /* Twice in a row: still nothing counted, the delay grows. */
     assert(ims_reg_on_local_failure(&reg, at) == IMS_REG_EV_FAILED);
     assert(reg.failures == 0);
     assert(ims_reg_next_deadline(&reg, &refresh) &&
-           refresh == at + IMS_REG_LOCAL_RETRY_MS);
+           refresh == at + 2 * IMS_REG_LOCAL_RETRY_MS);
     assert(ims_reg_tick(&reg, refresh) == IMS_REG_EV_SEND);
     assert(ims_reg_on_response(&reg, &r, refresh) == IMS_REG_EV_REGISTERED);
 
@@ -1592,6 +1593,7 @@ static void test_local_send_failure_moves_no_counter(void)
     struct ims_reg_identity id = identity();
     struct ims_registration reg;
     struct ims_reg_response none;
+    struct ims_reg_loss lost;
     uint64_t now = 0, at;
     char cid[64];
 
@@ -1602,20 +1604,32 @@ static void test_local_send_failure_moves_no_counter(void)
     now += fail_attempt(&reg, now, 0);
     assert(reg.failures == 2);
 
+    /* The last real loss (a Timer F: the P-CSCF did not answer) is kept:
+     * an attempt that never left says nothing of the P-CSCF. */
+    lost = reg.loss;
+    assert(lost.reason == IMS_REG_LOSS_TIMEOUT &&
+           lost.cls != IMS_REG_CLASS_NONE);
     assert(ims_reg_tick(&reg, now) == IMS_REG_EV_SEND);
     assert(ims_reg_on_response(&reg, &none, now) == IMS_REG_EV_FAILED);
     assert(reg.failures == 2 && reg.state == IMS_REG_BACKOFF);
-    assert(reg.loss.reason == IMS_REG_LOSS_NOT_SENT &&
-           reg.loss.cls == IMS_REG_CLASS_NONE);
+    assert(!memcmp(&reg.loss, &lost, sizeof(lost)));
     assert(ims_reg_next_deadline(&reg, &at) &&
            at == now + IMS_REG_LOCAL_RETRY_MS);
     now = at;
     assert(ims_reg_tick(&reg, now) == IMS_REG_EV_SEND);
     none.outcome = IMS_SIP_OUTCOME_LOCAL;
     assert(ims_reg_on_response(&reg, &none, now) == IMS_REG_EV_FAILED);
-    assert(reg.failures == 2);
+    assert(reg.failures == 2 && !memcmp(&reg.loss, &lost, sizeof(lost)));
     assert(ims_reg_next_deadline(&reg, &at) &&
            at == now + 2 * IMS_REG_LOCAL_RETRY_MS);
+    /* Refused by the uplink next (the other way of never leaving): the
+     * same delay rule, the same loss kept. */
+    now = at;
+    assert(ims_reg_tick(&reg, now) == IMS_REG_EV_SEND);
+    assert(ims_reg_on_local_failure(&reg, now) == IMS_REG_EV_FAILED);
+    assert(reg.failures == 2 && !memcmp(&reg.loss, &lost, sizeof(lost)));
+    assert(ims_reg_next_deadline(&reg, &at) &&
+           at == now + 4 * IMS_REG_LOCAL_RETRY_MS);
     now = at;
     /* The third failure in a row: n as if nothing had happened between. */
     assert(fail_attempt(&reg, now, 500) == upper_wait(3));
@@ -2674,6 +2688,92 @@ static void test_two_invalid_challenges_stop(void)
     }
 }
 
+/*
+ * A core may take the REGISTER that refused its challenge and answer it 2xx
+ * (24229a.txt:8422 lets an S-CSCF ignore "response" in some modes). The
+ * refused challenge is then over: the next refresh is not built as a
+ * refusal of it again (its nonce, an empty response), nor answered from it
+ * (its AUTN does not verify), but as a REGISTER with no challenge, which
+ * the network may challenge anew.
+ */
+static void test_refused_challenge_cleared_by_2xx(void)
+{
+    struct ims_reg_identity id = identity();
+    struct ims_registration reg;
+    struct ims_reg_request req;
+    struct ims_reg_response bad = bad_challenge(), ok = response(200, 3600);
+    char cid[64];
+
+    ims_reg_init(&reg, &id);
+    assert(ims_reg_start(&reg, IP, 5062, 0) == IMS_REG_EV_SEND);
+    assert(ims_reg_build_request(&reg, &req) == 0);
+    snprintf(cid, sizeof(cid), "%s", req.req.call_id);
+    assert(ims_reg_on_response(&reg, &bad, 0) == IMS_REG_EV_SEND);
+    expect_refusal(&reg, cid, 2);
+    assert(ims_reg_on_response(&reg, &ok, 0) == IMS_REG_EV_REGISTERED);
+    assert(ims_reg_tick(&reg, reg.refresh_at_ms) == IMS_REG_EV_SEND);
+    assert(ims_reg_build_request(&reg, &req) == 0);
+    assert(!strcmp(req.req.call_id, cid) && req.req.cseq == 3);
+    assert(!strstr(req.authorization,
+                   "nonce=\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\""));
+    assert(strstr(req.authorization, "nonce=\"\", response=\"\""));
+    printf("test_refused_challenge_cleared_by_2xx: ok\n");
+}
+
+/*
+ * A REGISTER refused by the uplink at its first transmission is tried again
+ * "at the next access event or a short bounded back-off": a return of the
+ * access releases the attempt the local delay holds, after the return's
+ * spread, rather than at the end of a delay grown while nothing could
+ * leave. The same for a refresh that could not leave.
+ */
+static void test_local_delay_ends_at_access_return(void)
+{
+    struct ims_reg_identity id = identity();
+    struct ims_registration reg;
+    struct ims_reg_response ok = response(200, 3600);
+    uint64_t at, refresh;
+
+    ims_reg_init(&reg, &id);
+    ims_reg_set_random(&reg, draw_min, NULL);      /* spread 0 */
+    assert(ims_reg_start(&reg, IP, 5062, 0) == IMS_REG_EV_SEND);
+    assert(ims_reg_on_local_failure(&reg, 0) == IMS_REG_EV_FAILED);
+    assert(ims_reg_tick(&reg, 2000) == IMS_REG_EV_SEND);
+    assert(ims_reg_on_local_failure(&reg, 2000) == IMS_REG_EV_FAILED);
+    assert(ims_reg_tick(&reg, 6000) == IMS_REG_EV_SEND);
+    assert(ims_reg_on_local_failure(&reg, 6000) == IMS_REG_EV_FAILED);
+    assert(ims_reg_next_deadline(&reg, &at) && at == 14000);
+    ims_reg_set_access(&reg, false, 7000);
+    assert(!ims_reg_next_deadline(&reg, &at) || at == 14000);
+    ims_reg_set_access(&reg, true, 8000);
+    assert(ims_reg_next_deadline(&reg, &at) && at == 8000);
+    assert(ims_reg_tick(&reg, 8000) == IMS_REG_EV_SEND);
+    assert(reg.state == IMS_REG_REGISTERING && reg.failures == 0);
+    assert(ims_reg_on_response(&reg, &ok, 8000) == IMS_REG_EV_REGISTERED);
+
+    /* A refresh refused twice: its local delay ends at the return too. */
+    refresh = reg.refresh_at_ms;
+    assert(ims_reg_tick(&reg, refresh) == IMS_REG_EV_SEND);
+    assert(ims_reg_on_local_failure(&reg, refresh) == IMS_REG_EV_NONE);
+    assert(ims_reg_tick(&reg, refresh + 2000) == IMS_REG_EV_SEND);
+    assert(ims_reg_on_local_failure(&reg, refresh + 2000) == IMS_REG_EV_NONE);
+    assert(ims_reg_next_deadline(&reg, &at) && at == refresh + 6000);
+    ims_reg_set_access(&reg, false, refresh + 2500);
+    ims_reg_set_access(&reg, true, refresh + 3000);
+    assert(ims_reg_next_deadline(&reg, &at) && at == refresh + 3000);
+    assert(ims_reg_tick(&reg, refresh + 3000) == IMS_REG_EV_SEND);
+    assert(reg.state == IMS_REG_REFRESHING && ims_reg_is_registered(&reg));
+
+    /* Nothing held locally: a return wakes nothing. */
+    assert(ims_reg_on_response(&reg, &ok, refresh + 3000) ==
+           IMS_REG_EV_REGISTERED);
+    refresh = reg.refresh_at_ms;
+    ims_reg_set_access(&reg, false, refresh - 5000);
+    ims_reg_set_access(&reg, true, refresh - 4000);
+    assert(ims_reg_next_deadline(&reg, &at) && at == refresh);
+    printf("test_local_delay_ends_at_access_return: ok\n");
+}
+
 /* ------------------------------------------------------------------------ */
 /* the facts held apart; the binding's expiry; the access                    */
 /* ------------------------------------------------------------------------ */
@@ -2961,7 +3061,8 @@ static void test_return_spread_bounds(void)
 /*
  * An attempt that was not sent moves no counter: a retry held for the
  * access, an initial REGISTER or a refresh whose transmissions never left
- * and that ended on Timer F. The class says nothing of the P-CSCF.
+ * and that ended on Timer F. It says nothing of the P-CSCF: the loss
+ * recorded before it stays the one read.
  */
 static void test_unsent_attempt_moves_no_counter(void)
 {
@@ -2986,8 +3087,10 @@ static void test_unsent_attempt_moves_no_counter(void)
     assert(ims_reg_tick(&reg, at) == IMS_REG_EV_SEND);
     r = timer_f(false);
     assert(ims_reg_on_response(&reg, &r, at + 32000) == IMS_REG_EV_FAILED);
-    assert(reg.failures == 1 && reg.loss.cls == IMS_REG_CLASS_NONE);
-    assert(reg.loss.reason == IMS_REG_LOSS_NOT_SENT);
+    /* Nothing counted, and the 404 stays the loss read: the unsent
+     * attempt adds nothing of the P-CSCF. */
+    assert(reg.failures == 1 && reg.loss.reason == IMS_REG_LOSS_REJECTED);
+    assert(reg.loss.status == 404 && reg.loss.cls != IMS_REG_CLASS_NONE);
 
     registered(&reg, 0, cid);
     assert(ims_reg_tick(&reg, T_REFRESH) == IMS_REG_EV_SEND);
@@ -4261,6 +4364,8 @@ int main(void)
     test_kept_binding_lost_at_expiry();
     test_305_leaves_the_pcscf_ignoring_the_contact();
     test_two_invalid_challenges_stop();
+    test_refused_challenge_cleared_by_2xx();
+    test_local_delay_ends_at_access_return();
     if (probe_entropy_seam()) {
         test_no_entropy_fails_explicitly();
         test_no_entropy_no_half_binding();
