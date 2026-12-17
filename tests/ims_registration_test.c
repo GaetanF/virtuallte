@@ -3816,6 +3816,15 @@ static void test_pcscf_cycle_end_reported(void)
     assert(reg.cycles_ended == c + 1 && ims_reg_all_barred(&reg, 200));
     assert(!ims_reg_all_barred(&reg, 100 + 600000));
 
+    /* 504 with a Retry-After to both: barred too (5137). */
+    start_with_list(&reg, ABC, 2, 0);
+    c = reg.cycles_ended;
+    assert(answer_ra(&reg, 504, 600, 100) == IMS_REG_EV_FAILED);
+    assert(ims_reg_next_deadline(&reg, &at));
+    assert(ims_reg_tick(&reg, at) == IMS_REG_EV_SEND && in_use(&reg, PB));
+    assert(answer_ra(&reg, 504, 600, at) == IMS_REG_EV_FAILED);
+    assert(reg.cycles_ended == c + 1 && ims_reg_all_barred(&reg, at));
+
     /* One P-CSCF: each failure ends its cycle. */
     start_with_list(&reg, ABC, 1, 0);
     c = reg.cycles_ended;

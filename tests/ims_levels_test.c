@@ -411,6 +411,21 @@ static void test_retry_after_bar_blocks_n4(void)
         ims_levels_on_failure(&lv, &b, &s, (uint64_t)i * 1000);
         assert(lv.c3 == 0 && lv.level == IMS_LEVEL_N1);
     }
+    /* 504 with a Retry-After to both: failures of the P-CSCF, but the
+     * list is left only to the bars: nothing counted. */
+    lv = fresh();
+    for (int i = 0; i < 3; i++) {
+        struct ims_level_failure a = answered(504, false),
+                                 b = answered(504, true);
+
+        a.known = b.known = 2;
+        b.tried = 2;
+        b.all_barred = true;
+        ims_levels_on_failure(&lv, &a, &s, 0);
+        ims_levels_on_failure(&lv, &b, &s, 0);
+        assert(lv.level == IMS_LEVEL_N2 && lv.c3 == 0);
+    }
+    assert(ims_levels_decide(&lv, &s, 0, &at) == IMS_LEVEL_DO_RETRY);
     /* Timer F on one, a bar on the other: the bar alone ends nothing, the
      * last failure is A's and every P-CSCF is not barred: it counts. */
     lv = fresh();

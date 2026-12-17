@@ -17,10 +17,26 @@ const char *ims_level_name(enum ims_level l)
     return "?";
 }
 
+#ifdef VLTE_TEST_HOOKS
+static uint32_t g_test_n4_base_ms, g_test_n4_max_ms;
+
+void ims_levels_test_set_backoff(uint32_t base_ms, uint32_t max_ms)
+{
+    g_test_n4_base_ms = base_ms;
+    g_test_n4_max_ms = max_ms;
+}
+#endif
+
 void ims_levels_init(struct ims_levels *lv, uint32_t base_ms, uint32_t max_ms,
                      uint64_t seed)
 {
     memset(lv, 0, sizeof(*lv));
+#ifdef VLTE_TEST_HOOKS
+    if (!base_ms)
+        base_ms = g_test_n4_base_ms;
+    if (!max_ms)
+        max_ms = g_test_n4_max_ms;
+#endif
     lv->n4_base_ms = base_ms ? base_ms : IMS_LEVELS_N4_BASE_MS;
     lv->n4_max_ms = max_ms ? max_ms : IMS_LEVELS_N4_MAX_MS;
     lv->rng = seed;

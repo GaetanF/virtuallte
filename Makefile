@@ -340,11 +340,13 @@ ifeq ($(HAVE_PJSIP)$(HAVE_LIBCRYPTO),11)
 check-tools: src/ims_service/ims_sip_engine.o tests/ims_sip_tools_test \
              src/ims_service/ims_registration.o tests/ims_sip_recovery_test \
              src/ims_service/ims_call.o src/ims_service/ims_service_voice.o \
-             tests/ims_call_end_test src/ims_service/ims_service.o
+             tests/ims_call_end_test src/ims_service/ims_service.o \
+             src/ims_service/ims_levels.o
 SIP_SEAM_CMD = $(SIP_SEAM_TEST) src/ims_service/ims_sip_engine.o tests/ims_sip_tools_test \
                src/ims_service/ims_registration.o tests/ims_sip_recovery_test \
                src/ims_service/ims_call.o src/ims_service/ims_service_voice.o \
-               tests/ims_call_end_test src/ims_service/ims_service.o
+               tests/ims_call_end_test src/ims_service/ims_service.o \
+               src/ims_service/ims_levels.o tests/ims_sip_recovery_test
 else
 SIP_SEAM_CMD = echo "SKIP $(SIP_SEAM_TEST): the SIP engine needs PJSIP and OpenSSL"
 endif

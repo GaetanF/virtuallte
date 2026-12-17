@@ -9,7 +9,8 @@
 #            src/ims_service/ims_sip_engine.o tests/ims_sip_tools_test \
 #            [src/ims_service/ims_registration.o tests/ims_sip_recovery_test \
 #             [src/ims_service/ims_call.o src/ims_service/ims_service_voice.o \
-#              tests/ims_call_end_test src/ims_service/ims_service.o]]
+#              tests/ims_call_end_test src/ims_service/ims_service.o \
+#              [src/ims_service/ims_levels.o tests/ims_sip_recovery_test]]]
 set -u
 
 obj=${1:?usage: $0 src/ims_service/ims_sip_engine.o tests/ims_sip_tools_test}
@@ -130,3 +131,37 @@ for pair in "$call_obj:ims_call_mgr_create" "$voice_obj:ims_voice_cycle" \
     done
 done
 echo "PASS $0: $seams in the test build $call_test, none in $call_obj, $voice_obj or $svc_obj"
+
+# The recovery levels' N4 back-off has a test seam too,
+# ims_levels_test_set_backoff: the same check on the daemon's object of the
+# levels, against a test binary that uses it.
+lv_obj=${9:-}
+lv_test=${10:-}
+[ -n "$lv_obj" ] || exit 0
+lv_seam=ims_levels_test_set_backoff
+for f in "$lv_obj" "$lv_test"; do
+    if [ ! -f "$f" ]; then
+        echo "FAIL $0: $f not found (it must be built first)"
+        exit 1
+    fi
+done
+if ! printf '%s\n' "$(nm "$lv_test")" | grep -q "$lv_seam"; then
+    echo "FAIL $0: no $lv_seam in $lv_test: the check cannot see the seam"
+    exit 1
+fi
+if ! syms=$(nm "$lv_obj"); then
+    echo "FAIL $0: nm $lv_obj failed"
+    exit 1
+fi
+if ! printf '%s\n' "$syms" | grep -q ims_levels_init; then
+    echo "FAIL $0: no ims_levels_init in $lv_obj: nothing checked"
+    exit 1
+fi
+for sym in $lv_seam g_test_n4_base_ms g_test_n4_max_ms; do
+    n=$(printf '%s\n' "$syms" | grep -c "$sym" || true)
+    if [ "$n" != 0 ]; then
+        echo "FAIL $0: $lv_obj has $n $sym symbol(s)"
+        exit 1
+    fi
+done
+echo "PASS $0: $lv_seam in the test build $lv_test, none of $lv_seam, g_test_n4_base_ms, g_test_n4_max_ms in $lv_obj (ims_levels_init present)"

@@ -2504,6 +2504,7 @@ static struct {
     int n_answers;
     int calls;
     int regs_at[16];
+    uint64_t at_ms[16];
     bool under_lock;
     struct sip_peer *peer;
 } g_rc = { .lock = PTHREAD_MUTEX_INITIALIZER };
@@ -2521,9 +2522,11 @@ static int fake_recycle(void *ud)
     pthread_mutex_lock(&g_rc.lock);
     k = g_rc.calls < g_rc.n_answers ? g_rc.calls : g_rc.n_answers - 1;
     rc = g_rc.answers[k];
-    if (g_rc.calls < 16)
+    if (g_rc.calls < 16) {
         g_rc.regs_at[g_rc.calls] = g_rc.peer ? peer_count(g_rc.peer, "REGISTER")
                                              : -1;
+        g_rc.at_ms[g_rc.calls] = test_now_ms();
+    }
     g_rc.calls++;
     pthread_mutex_unlock(&g_rc.lock);
     return rc;
@@ -2544,6 +2547,9 @@ static int recycle_asked(void *ud)
     return recycle_calls() >= *(int *)ud;
 }
 
+/* The retry delay's cap start_n4() gives. */
+static uint32_t g_n4_retry_max_ms = 1000;
+
 /*
  * A service on a short retry delay (base 100 ms, at most 1 s) whose two
  * P-CSCFs answer every REGISTER 305: a full cycle every second at most.
@@ -2555,7 +2561,7 @@ static struct ims_service *start_n4(struct sip_peer *peer, const int *answers,
     struct ims_service *svc;
 
     g_backoff_base_ms = 100;
-    g_backoff_max_ms = 1000;
+    g_backoff_max_ms = g_n4_retry_max_ms;
     svc = start_scripted(peer, false, k_all_305, 1);
     g_backoff_base_ms = TEST_BACKOFF_BASE_MS;
     g_backoff_max_ms = TEST_BACKOFF_MAX_MS;
@@ -2652,6 +2658,47 @@ static void test_ebusy_reevaluated_at_next_n2_cycle_end(void)
     assert(info(svc).levels.c4 == 0);
     finish(svc);
     printf("test_ebusy_reevaluated_at_next_n2_cycle_end: ok\n");
+}
+
+/*
+ * The N4 back-off's end is a deadline of the worker: a cycle counted while
+ * it runs (an accepted recycle the engine never carried out: no new
+ * session here) has the next request asked at its end, not at the next
+ * event. Scaled: N4 back-off 3 s (1.5..3 s drawn), the retry delay from
+ * 100 ms with no low cap, so the third cycle ends before the back-off's
+ * end (0.8..1.6 s after the first recycle) and the fourth after it (3.2 s
+ * later at least).
+ */
+static void test_n4_backoff_end_wakes_the_worker(void)
+{
+    static struct sip_peer peer;
+    const int ok[] = { 0 };
+    struct ims_service *svc;
+    struct ims_service_reg_info i;
+    long long late;
+    int one = 1, two = 2;
+
+    ims_levels_test_set_backoff(3000, 3000);
+    g_n4_retry_max_ms = 60000;
+    svc = start_n4(&peer, ok, 1);
+    g_n4_retry_max_ms = 1000;
+    ims_levels_test_set_backoff(0, 0);
+    peer_activate_list(&peer, k_ab, 2, 1);
+    assert(wait_until(recycle_asked, &one, 3000) == 0);
+    ms_sleep(50);
+    i = info(svc);
+    assert(i.levels.c4 == 1 && i.levels.recycle_not_before_ms > 0);
+    assert(wait_until(recycle_asked, &two, 4000) == 0);
+    late = (long long)g_rc.at_ms[1] - (long long)i.levels.recycle_not_before_ms;
+    printf("  first recycle at REGISTER %d, back-off end +%lld ms, second at "
+           "REGISTER %d, %lld ms after the back-off's end\n", g_rc.regs_at[0],
+           (long long)i.levels.recycle_not_before_ms - (long long)g_rc.at_ms[0],
+           g_rc.regs_at[1], late);
+    /* At the back-off's end, not at the next cycle's (3.2 s later at
+     * least); the third cycle may only just end after it. */
+    assert(late >= 0 && late < 300);
+    finish(svc);
+    printf("test_n4_backoff_end_wakes_the_worker: ok\n");
 }
 
 /*
@@ -2815,6 +2862,7 @@ int main(void)
     RUN(test_n4_ebusy_enotconn_are_waits);
     RUN(test_ebusy_reevaluated_at_next_n2_cycle_end);
     RUN(test_disabled_ims_no_recycle);
+    RUN(test_n4_backoff_end_wakes_the_worker);
     RUN(test_retry_after_bar_survives_recycle);
     printf("ims_sip_recovery_test: OK\n");
     return 0;

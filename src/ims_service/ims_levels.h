@@ -122,6 +122,16 @@ struct ims_levels_info {
     uint64_t recycle_not_before_ms;     /* 0: no N4 back-off */
 };
 
+#ifdef VLTE_TEST_HOOKS
+/*
+ * Test builds only: the N4 back-off's base and cap, in ms, taken by every
+ * ims_levels_init() given 0 after the call (0: the defaults). Lets a test
+ * on the real clock see the back-off's end; the formula and the draw are
+ * unchanged.
+ */
+void ims_levels_test_set_backoff(uint32_t base_ms, uint32_t max_ms);
+#endif
+
 /* base_ms, max_ms: the N4 back-off (0: the defaults above); seed: the
  * draw's state (instances seeded apart draw apart). */
 void ims_levels_init(struct ims_levels *lv, uint32_t base_ms, uint32_t max_ms,
