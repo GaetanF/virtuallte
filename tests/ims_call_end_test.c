@@ -723,6 +723,39 @@ static void test_call_ends_on_408(void)
 }
 
 /*
+ * The UE hangs up while one of its in-dialog requests is still running
+ * (an INFO the network leaves unanswered, its BYE unanswered too): the
+ * call ends for the reason decided first, "local", even when that INFO's
+ * Timer F is what ends the session. One end, one reason, the same for the
+ * call list, MBIM, AT, CLI and PCM.
+ */
+static void test_local_hangup_reason_kept_on_later_failure(void)
+{
+    static struct sip_peer peer;
+    struct ims_service *svc = start(&peer, 600);
+    struct peer_msg m;
+    struct dlg d;
+    uint32_t id = mo_active(&peer, svc, &d);
+
+    peer_script(&peer, &(struct peer_rule){ .method = "INFO",
+                                            .act = PEER_ACT_SILENT });
+    peer_script(&peer, &(struct peer_rule){ .method = "BYE",
+                                            .act = PEER_ACT_SILENT });
+    assert(rtp_flowing(200));
+    assert(ims_service_test_call_request(svc, id, "INFO") == 0);
+    assert(peer_wait(&peer, "INFO ", 2000, &m) == 0);
+    assert(ims_service_call_hangup(svc, id) == 0);
+    assert(peer_wait(&peer, "BYE ", 2000, &m) == 0);
+    (void)expect_end(svc, id, IMS_CALL_END_LOCAL,
+                     ims_call_end_cause(IMS_CALL_END_LOCAL, 0),
+                     k_timers.timeout_ms + 1500);
+    after_end(&peer, "hangup, then INFO Timer F");
+    assert(peer_count(&peer, "INFO") == 1 && peer_count(&peer, "INVITE") == 1);
+    finish(svc);
+    printf("test_local_hangup_reason_kept_on_later_failure: ok\n");
+}
+
+/*
  * The PRACK of an early dialog answered 481: the dialog does not exist at
  * the other end; the call is released "dialog_481" (481) at once, the
  * PRACK not sent again.
@@ -1677,6 +1710,7 @@ int main(void)
     RUN(test_call_ends_on_in_dialog_timer_f);
     RUN(test_call_ends_on_408);
     RUN(test_call_ends_on_481);
+    RUN(test_local_hangup_reason_kept_on_later_failure);
     RUN(test_call_setup_failure_is_not_a_dialog_end);
     RUN(test_call_kept_on_local_prack_failure);
     RUN(test_mbim_voice_call_end_reason);

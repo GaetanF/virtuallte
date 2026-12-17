@@ -172,8 +172,9 @@ static void release(struct ims_call_mgr *mgr, struct ims_call *c,
  * no response at all is received", a timeout being "treated as a 408"
  * (4182-4184); not a transport error, a local send failure or a
  * transaction the UE gave up (ims_call_dialog_end_reason). Not the INVITE
- * that makes the dialog (its end is the call set-up's), not a CANCEL (a 481 to it ends the transaction only), not the
- * UE's own BYE (the call already ends for its own reason).
+ * that makes the dialog (its end is the call set-up's), not a CANCEL (a
+ * 481 to it ends the transaction only), not the UE's own BYE (the call
+ * already ends for its own reason).
  */
 static enum ims_call_end_reason dialog_failure(struct ims_call_mgr *mgr,
                                                const struct ims_call *c,
@@ -309,11 +310,14 @@ static void on_tsx_state_changed(pjsip_inv_session *inv, pjsip_transaction *tsx,
     LOG_INF(IMS, "IMS call %u: its %.*s ended the dialog (%s)", c->id,
             (int)tsx->method.name.slen, tsx->method.name.ptr,
             ims_call_end_reason_name(why));
-    c->forced = why;
+    /* A reason decided before (a hangup whose BYE still runs) stays the
+     * call's: one end, one reason. */
+    if (c->forced == IMS_CALL_END_NONE)
+        c->forced = why;
     pjsip_inv_terminate(inv, res.status ? res.status : PJSIP_SC_REQUEST_TIMEOUT,
                         PJ_TRUE);
     if (c->state != IMS_CALL_RELEASED)
-        release(mgr, c, why, 0);
+        release(mgr, c, c->forced, 0);
 }
 
 static void on_new_session(pjsip_inv_session *inv, pjsip_event *e)
