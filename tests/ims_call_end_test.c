@@ -1233,6 +1233,11 @@ static struct ims_service *start_ab(struct sip_peer *peer,
     return svc;
 }
 
+static int not_registered(void *ud)
+{
+    return !ims_service_registered(ud);
+}
+
 static bool using(struct ims_service *svc, const uint8_t ip[4])
 {
     struct ims_service_reg_info i;
@@ -1372,6 +1377,37 @@ static void test_pcscf_change_with_call_recovery_trigger_first(void)
     assert(!memcmp(bye.dst_ip, k_pb, 4));
     assert(peer_count(&peer, "REGISTER") == 2);
     finish(svc);
+
+    /* The binding's expiry first: its refresh held through a radio loss,
+     * the binding expires (lost, nothing counted); the initial
+     * registration on the access's return goes via B; the call, which no
+     * expiry ends, goes on. */
+    {
+        const struct peer_rule exp_rules[] = {
+            { .method = "REGISTER", .act = PEER_ACT_ACCEPT, .expires_s = 4 },
+        };
+        struct ims_service_reg_info i;
+
+        svc = start_ab(&peer, exp_rules, 1);
+        id = mo_active(&peer, svc, &d);
+        peer_activate_list(&peer, k_b, 1, 2);
+        ms_sleep(300);
+        peer_radio(&peer, false);
+        assert(wait_until(not_registered, svc, 5000) == 0);
+        ims_service_registration_info(svc, &i);
+        assert(i.loss.reason == IMS_REG_LOSS_EXPIRED);
+        assert(peer_count(&peer, "REGISTER") == 1);
+        peer_radio(&peer, true);
+        assert(register_to(&peer, k_pb, 1, 5000) == 0);
+        assert(wait_until(is_registered, svc, 1000) == 0 && using(svc, k_pb));
+        printf("  the expiry first: registered via B after the access came "
+               "back, the call %s\n",
+               call_in_state(svc, id, IMS_CALL_ACTIVE, 0, NULL) ? "kept"
+                                                                : "ended");
+        assert(call_in_state(svc, id, IMS_CALL_ACTIVE, 0, NULL));
+        assert(peer_count_to(&peer, "REGISTER", k_pa) == 1);
+        finish(svc);
+    }
     printf("test_pcscf_change_with_call_recovery_trigger_first: ok\n");
 }
 

@@ -529,7 +529,7 @@ static void *bridge_engine_worker(void *arg)
                   memcmp(&b->ims_pub.f, &ims_pdu, sizeof(ims_pdu)) != 0;
         if (pub_ims) {
             b->ims_pub.valid = true;
-            b->ims_pub.f = ims_pdu;
+            memcpy(&b->ims_pub.f, &ims_pdu, sizeof(ims_pdu));
         }
         pub_access = bridge_ims_access(b, &access);
         deadline = ue_engine_next_deadline(&b->engine);

@@ -836,8 +836,12 @@ static uint64_t sleep_budget(struct ims_service *svc, int engine_ms,
     uint64_t budget = UINT64_MAX;
     uint64_t deadline;
 
-    /* A callback of this pass recorded it. */
+    /* A callback of this pass recorded it; or a P-CSCF change waited for
+     * the last call, which a PJSIP callback (a timer of the engine's poll)
+     * just ended. */
     if (svc->loss_pending || svc->flow_failed)
+        return 0;
+    if (svc->pcscf_change_pending && ims_call_live_count(svc->voice.mgr) == 0)
         return 0;
     if (engine_ms >= 0)
         budget = (uint64_t)engine_ms;
@@ -1497,7 +1501,8 @@ void ims_service_set_pdu(struct ims_service *svc, const struct ims_pdu_facts *f)
     pthread_mutex_lock(&svc->lock);
     changed = memcmp(&next, &svc->pdu, sizeof(next)) != 0;
     if (changed) {
-        svc->pdu = next;
+        /* Copied whole, padding included: compared with memcmp. */
+        memcpy(&svc->pdu, &next, sizeof(next));
         svc->pdu_gen++;
         if (!active) {
             svc->pdu_went_down = true;
