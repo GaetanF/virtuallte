@@ -1,0 +1,481 @@
+/*
+ * IMS recovery levels N1..N4, without PJSIP: what the level module decides
+ * from the failures the registration counts, the facts the bridge pushes
+ * and the engine's answers to a recycle.
+ */
+
+#include <assert.h>
+#include <errno.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+#include "../src/ims_service/ims_levels.h"
+
+static uint64_t draw_min(void *ud)
+{
+    (void)ud;
+    return 0;
+}
+
+static uint64_t draw_max(void *ud)
+{
+    (void)ud;
+    return UINT64_MAX;
+}
+
+/* The IMS PDU session valid: ACTIVE, user plane, normal service. */
+static struct ims_level_facts valid(void)
+{
+    struct ims_level_facts s;
+
+    memset(&s, 0, sizeof(s));
+    s.pdu_active = true;
+    s.user_plane = true;
+    s.normal_service = true;
+    s.session_gen = 1;
+    s.pcscf_gen = 1;
+    s.ipv4[0] = 10;
+    s.ipv4[3] = 2;
+    return s;
+}
+
+static struct ims_level_failure timer_f(unsigned tried, unsigned known,
+                                        bool cycle_ended)
+{
+    struct ims_level_failure f;
+
+    memset(&f, 0, sizeof(f));
+    f.cls = IMS_REG_CLASS_TRANSPORT;
+    f.on_register = true;
+    f.tried = tried;
+    f.known = known;
+    f.cycle_ended = cycle_ended;
+    return f;
+}
+
+static struct ims_level_failure answered(int status, bool cycle_ended)
+{
+    struct ims_level_failure f;
+
+    memset(&f, 0, sizeof(f));
+    f.cls = status == 403 ? IMS_REG_CLASS_PERMANENT : IMS_REG_CLASS_TEMPORARY;
+    f.status = status;
+    f.on_register = true;
+    f.tried = 1;
+    f.known = 1;
+    f.cycle_ended = cycle_ended;
+    return f;
+}
+
+/* One full N2 cycle over two P-CSCFs, both silent (Timer F). */
+static void full_cycle(struct ims_levels *lv, const struct ims_level_facts *s,
+                       uint64_t now)
+{
+    struct ims_level_failure a = timer_f(1, 2, false), b = timer_f(2, 2, true);
+
+    ims_levels_on_failure(lv, &a, s, now);
+    ims_levels_on_failure(lv, &b, s, now);
+}
+
+static struct ims_levels fresh(void)
+{
+    struct ims_levels lv;
+
+    ims_levels_init(&lv, 0, 0, 1);
+    ims_levels_set_random(&lv, draw_min, NULL);
+    return lv;
+}
+
+/* A 500 then a 2xx: N1 only, and nothing left after the 2xx. */
+static void test_n1_success_no_escalation(void)
+{
+    struct ims_levels lv = fresh();
+    struct ims_level_facts s = valid();
+    struct ims_level_failure f = answered(500, false);
+    uint64_t at = 0;
+
+    assert(ims_levels_decide(&lv, &s, 0, &at) == IMS_LEVEL_DO_NOTHING);
+    ims_levels_on_failure(&lv, &f, &s, 1000);
+    assert(lv.level == IMS_LEVEL_N1 && lv.c1 == 1 && lv.c3 == 0);
+    assert(ims_levels_decide(&lv, &s, 1000, &at) == IMS_LEVEL_DO_RETRY);
+    /* Answered again (403, permanent): still the registration's own. */
+    f = answered(403, true);
+    ims_levels_on_failure(&lv, &f, &s, 2000);
+    assert(lv.level == IMS_LEVEL_N1 && lv.c1 == 2 && lv.c3 == 0);
+    ims_levels_on_registered(&lv, false, 3000);
+    assert(lv.level == IMS_LEVEL_NONE && lv.c1 == 0 && lv.c2 == 0);
+    assert(ims_levels_decide(&lv, &s, 3000, &at) == IMS_LEVEL_DO_NOTHING);
+    printf("test_n1_success_no_escalation: ok\n");
+}
+
+/* A failure of the P-CSCF after N1: N2, never N3 while P-CSCFs are left. */
+static void test_n2_after_n1_exhausted(void)
+{
+    struct ims_levels lv = fresh();
+    struct ims_level_facts s = valid();
+    struct ims_level_failure f = answered(500, false);
+    uint64_t at;
+
+    ims_levels_on_failure(&lv, &f, &s, 0);
+    assert(lv.level == IMS_LEVEL_N1);
+    f = timer_f(1, 3, false);
+    ims_levels_on_failure(&lv, &f, &s, 100);
+    assert(lv.level == IMS_LEVEL_N2 && lv.c1 == 2 && lv.c2 == 1 &&
+           lv.known == 3);
+    f = timer_f(2, 3, false);
+    ims_levels_on_failure(&lv, &f, &s, 200);
+    assert(lv.level == IMS_LEVEL_N2 && lv.c2 == 2 && lv.c3 == 0);
+    assert(ims_levels_decide(&lv, &s, 200, &at) == IMS_LEVEL_DO_RETRY);
+    /* A 305 and a 504 to the REGISTER are failures of the P-CSCF too. */
+    lv = fresh();
+    f = answered(504, false);
+    ims_levels_on_failure(&lv, &f, &s, 0);
+    assert(lv.level == IMS_LEVEL_N2);
+    lv = fresh();
+    f = timer_f(1, 2, false);
+    f.status = 305;
+    ims_levels_on_failure(&lv, &f, &s, 0);
+    assert(lv.level == IMS_LEVEL_N2);
+    /* A 504 to another request is not (the S-CSCF's restoration). */
+    lv = fresh();
+    f = answered(504, false);
+    f.on_register = false;
+    ims_levels_on_failure(&lv, &f, &s, 0);
+    assert(lv.level == IMS_LEVEL_N1);
+    printf("test_n2_after_n1_exhausted: ok\n");
+}
+
+/* Every P-CSCF used, but the session is not judged valid: N3 waits, no
+ * counter moves; the next fact ends the wait. */
+static void test_n3_waits_when_pdu_not_valid(void)
+{
+    for (int k = 0; k < 7; k++) {
+        struct ims_levels lv = fresh();
+        struct ims_level_facts s = valid(), end = valid();
+        struct ims_level_failure a = timer_f(1, 2, false),
+                                 b = timer_f(2, 2, true);
+        uint64_t at;
+
+        switch (k) {
+        case 0: end.pdu_active = false; break;
+        case 1: end.user_plane = false; break;
+        case 2: end.normal_service = false; break;
+        case 3: end.procedure = true; break;
+        case 4: end.session_gen++; break;
+        case 5: end.pcscf_gen++; break;
+        case 6: end.ipv4[3]++; break;
+        }
+        ims_levels_on_failure(&lv, &a, &s, 0);
+        ims_levels_on_failure(&lv, &b, &end, 100);
+        assert(lv.level == IMS_LEVEL_N3 && lv.c3 == 0 && lv.waiting);
+        assert(ims_levels_decide(&lv, &end, 100, &at) == IMS_LEVEL_DO_WAIT);
+        ims_levels_on_fact(&lv, 200);
+        assert(!lv.waiting && lv.c3 == 0 && lv.level == IMS_LEVEL_N3);
+        assert(ims_levels_decide(&lv, &s, 200, &at) == IMS_LEVEL_DO_RETRY);
+    }
+    printf("test_n3_waits_when_pdu_not_valid: ok\n");
+}
+
+static void test_n3_counts_full_cycle_with_valid_pdu(void)
+{
+    struct ims_levels lv = fresh();
+    struct ims_level_facts s = valid();
+    uint64_t at;
+
+    full_cycle(&lv, &s, 0);
+    assert(lv.level == IMS_LEVEL_N3 && lv.c3 == 1 && !lv.waiting &&
+           lv.c2 == 2 && lv.c1 == 2);
+    /* One cycle: the retries go on, no recycle. */
+    assert(ims_levels_decide(&lv, &s, 0, &at) == IMS_LEVEL_DO_RETRY);
+    /* A cycle ended by a non-P-CSCF answer counts nothing. */
+    {
+        struct ims_level_failure f = answered(500, true);
+
+        f.known = 2;
+        ims_levels_on_failure(&lv, &f, &s, 10);
+        assert(lv.c3 == 1);
+    }
+    printf("test_n3_counts_full_cycle_with_valid_pdu: ok\n");
+}
+
+/* N4 only from N3, after two counted cycles. */
+static void test_n4_only_after_n3(void)
+{
+    struct ims_levels lv = fresh();
+    struct ims_level_facts s = valid();
+    uint64_t at = 0;
+
+    /* Failures of the P-CSCF that never end a cycle: never N4. */
+    for (int i = 0; i < 50; i++) {
+        struct ims_level_failure f = timer_f(1, 3, false);
+
+        ims_levels_on_failure(&lv, &f, &s, (uint64_t)i);
+        assert(lv.level == IMS_LEVEL_N2);
+        assert(ims_levels_decide(&lv, &s, (uint64_t)i, &at) ==
+               IMS_LEVEL_DO_RETRY);
+    }
+    lv = fresh();
+    full_cycle(&lv, &s, 0);
+    assert(lv.level == IMS_LEVEL_N3 && lv.c3 == 1);
+    assert(ims_levels_decide(&lv, &s, 0, &at) != IMS_LEVEL_DO_RECYCLE);
+    full_cycle(&lv, &s, 1000);
+    assert(lv.level == IMS_LEVEL_N3 && lv.c3 == 2);
+    assert(ims_levels_decide(&lv, &s, 1000, &at) == IMS_LEVEL_DO_RECYCLE &&
+           at == 1000);
+    /* Not with the session doubtful at that time. */
+    {
+        struct ims_level_facts d = s;
+
+        d.user_plane = false;
+        assert(ims_levels_decide(&lv, &d, 1000, &at) == IMS_LEVEL_DO_WAIT);
+    }
+    ims_levels_on_recycle_result(&lv, 0, 1000);
+    assert(lv.level == IMS_LEVEL_N4 && lv.c4 == 1);
+    /* Shortest draw: half the base. */
+    assert(lv.n4_not_before_ms == 1000 + IMS_LEVELS_N4_BASE_MS / 2);
+    printf("test_n4_only_after_n3: ok\n");
+}
+
+static void test_counters_reset_on_registered(void)
+{
+    struct ims_levels lv = fresh();
+    struct ims_level_facts s = valid();
+    uint64_t at;
+
+    full_cycle(&lv, &s, 0);
+    full_cycle(&lv, &s, 10);
+    assert(lv.c1 == 4 && lv.c3 == 2);
+    ims_levels_on_registered(&lv, false, 20);
+    assert(lv.level == IMS_LEVEL_NONE && lv.c1 == 0 && lv.c2 == 0 &&
+           lv.c3 == 0 && !lv.waiting);
+    assert(ims_levels_decide(&lv, &s, 20, &at) == IMS_LEVEL_DO_NOTHING);
+    printf("test_counters_reset_on_registered: ok\n");
+}
+
+/* A new IMS PDU session: c1, c2, c3 back to 0, never c4 nor the N4
+ * back-off. */
+static void test_new_pdu_generation_resets_c1_c3_keeps_c4(void)
+{
+    struct ims_levels lv = fresh();
+    struct ims_level_facts s = valid();
+    uint64_t at, nb;
+
+    full_cycle(&lv, &s, 0);
+    full_cycle(&lv, &s, 0);
+    ims_levels_on_recycle_result(&lv, 0, 0);
+    nb = lv.n4_not_before_ms;
+    assert(lv.c4 == 1 && nb > 0);
+    ims_levels_on_new_session(&lv, 100);
+    assert(lv.level == IMS_LEVEL_NONE && lv.c1 == 0 && lv.c2 == 0 &&
+           lv.c3 == 0);
+    assert(lv.c4 == 1 && lv.n4_not_before_ms == nb);
+    /* Two cycles again on the new session, the back-off still running:
+     * the recycle waits for its end. */
+    s.session_gen = 2;
+    full_cycle(&lv, &s, 200);
+    full_cycle(&lv, &s, 300);
+    assert(ims_levels_decide(&lv, &s, 300, &at) == IMS_LEVEL_DO_RECYCLE &&
+           at == nb);
+    printf("test_new_pdu_generation_resets_c1_c3_keeps_c4: ok\n");
+}
+
+/*
+ * 20 forced N4 conditions in 30 minutes, each recycle accepted and each
+ * followed by a new session: at most as many recycles as back-off periods
+ * fit, with the shortest draw (30 s, 60 s, 120 s ...), and never one
+ * before the back-off's end.
+ */
+static void test_n4_bounded_by_backoff(void)
+{
+    const uint64_t window = 1800000;
+    struct ims_levels lv = fresh();
+    struct ims_level_facts s = valid();
+    unsigned recycles = 0, bound = 0;
+    uint64_t t = 0, last = 0;
+
+    /* The bound: periods of 30 s doubling, from 0, within the window. */
+    for (uint64_t w = IMS_LEVELS_N4_BASE_MS / 2, at = 0; at <= window;
+         w = w * 2 > IMS_LEVELS_N4_MAX_MS / 2 ? IMS_LEVELS_N4_MAX_MS / 2 : w * 2) {
+        bound++;
+        at += w;
+    }
+    for (int i = 0; i < 20; i++, t += window / 20) {
+        uint64_t at;
+
+        full_cycle(&lv, &s, t);
+        full_cycle(&lv, &s, t);
+        if (ims_levels_decide(&lv, &s, t, &at) != IMS_LEVEL_DO_RECYCLE ||
+            at > t)
+            continue;
+        assert(recycles == 0 || t >= last + IMS_LEVELS_N4_BASE_MS / 2);
+        ims_levels_on_recycle_result(&lv, 0, t);
+        recycles++;
+        last = t;
+        s.session_gen++;
+        ims_levels_on_new_session(&lv, t);
+    }
+    printf("  20 forced N4 conditions in %llu s: %u recycles (bound %u)\n",
+           (unsigned long long)(window / 1000), recycles, bound);
+    assert(recycles >= 1 && recycles <= bound && recycles < 20);
+    /* The longest draw: the back-off doubles up to its cap. */
+    lv = fresh();
+    ims_levels_set_random(&lv, draw_max, NULL);
+    for (unsigned k = 1; k <= 8; k++) {
+        uint64_t w = (uint64_t)IMS_LEVELS_N4_BASE_MS << (k - 1);
+
+        if (w > IMS_LEVELS_N4_MAX_MS)
+            w = IMS_LEVELS_N4_MAX_MS;
+        lv.c3 = 2;
+        lv.armed = true;
+        lv.level = IMS_LEVEL_N3;
+        ims_levels_on_recycle_result(&lv, 0, 0);
+        assert(lv.c4 == k && lv.n4_not_before_ms == w);
+    }
+    printf("test_n4_bounded_by_backoff: ok\n");
+}
+
+/* -EBUSY, -ENOTCONN: waits. Nothing counted, no back-off, not asked again
+ * until the next event. */
+static void test_n4_ebusy_enotconn_are_waits(void)
+{
+    const int rcs[] = { -EBUSY, -ENOTCONN, -ENODEV };
+
+    for (size_t k = 0; k < sizeof(rcs) / sizeof(rcs[0]); k++) {
+        struct ims_levels lv = fresh();
+        struct ims_level_facts s = valid();
+        uint64_t at;
+
+        full_cycle(&lv, &s, 0);
+        full_cycle(&lv, &s, 0);
+        assert(ims_levels_decide(&lv, &s, 0, &at) == IMS_LEVEL_DO_RECYCLE);
+        ims_levels_on_recycle_result(&lv, rcs[k], 0);
+        assert(lv.c4 == 0 && lv.n4_not_before_ms == 0 && lv.c3 == 2 &&
+               lv.level == IMS_LEVEL_N3);
+        /* No poll: the same decision is not given again by time alone. */
+        assert(ims_levels_decide(&lv, &s, 0, &at) == IMS_LEVEL_DO_WAIT);
+        assert(ims_levels_decide(&lv, &s, 3600000, &at) == IMS_LEVEL_DO_WAIT);
+        /* A pushed fact: asked again. */
+        ims_levels_on_fact(&lv, 10);
+        assert(ims_levels_decide(&lv, &s, 10, &at) == IMS_LEVEL_DO_RECYCLE &&
+               at == 10);
+    }
+    printf("test_n4_ebusy_enotconn_are_waits: ok\n");
+}
+
+/* A refused recycle is asked again at the end of the next N2 cycle. */
+static void test_ebusy_reevaluated_at_next_n2_cycle_end(void)
+{
+    struct ims_levels lv = fresh();
+    struct ims_level_facts s = valid();
+    struct ims_level_failure a = timer_f(1, 2, false);
+    uint64_t at;
+
+    full_cycle(&lv, &s, 0);
+    full_cycle(&lv, &s, 0);
+    ims_levels_on_recycle_result(&lv, -EBUSY, 0);
+    /* A failure within the cycle: still waiting. */
+    ims_levels_on_failure(&lv, &a, &s, 100);
+    assert(ims_levels_decide(&lv, &s, 100, &at) == IMS_LEVEL_DO_WAIT);
+    /* The cycle's end: asked again. */
+    a = timer_f(2, 2, true);
+    ims_levels_on_failure(&lv, &a, &s, 200);
+    assert(ims_levels_decide(&lv, &s, 200, &at) == IMS_LEVEL_DO_RECYCLE &&
+           at == 200);
+    /* So does a cycle that counts nothing (all barred). */
+    ims_levels_on_recycle_result(&lv, -ENOTCONN, 200);
+    a = timer_f(2, 2, true);
+    a.all_barred = true;
+    ims_levels_on_failure(&lv, &a, &s, 300);
+    assert(ims_levels_decide(&lv, &s, 300, &at) == IMS_LEVEL_DO_RECYCLE);
+    printf("test_ebusy_reevaluated_at_next_n2_cycle_end: ok\n");
+}
+
+/* A list left only to Retry-After bars: no cycle counted, no N4. */
+static void test_retry_after_bar_blocks_n4(void)
+{
+    struct ims_levels lv = fresh();
+    struct ims_level_facts s = valid();
+    uint64_t at;
+
+    for (int i = 0; i < 5; i++) {
+        struct ims_level_failure a = timer_f(1, 2, false),
+                                 b = timer_f(2, 2, true);
+
+        /* 503 with a Retry-After above Timer F to both: temporary. */
+        a.cls = b.cls = IMS_REG_CLASS_TEMPORARY;
+        a.status = b.status = 503;
+        b.all_barred = true;
+        ims_levels_on_failure(&lv, &a, &s, (uint64_t)i * 1000);
+        ims_levels_on_failure(&lv, &b, &s, (uint64_t)i * 1000);
+        assert(lv.c3 == 0 && lv.level == IMS_LEVEL_N1);
+    }
+    /* Timer F on one, a bar on the other: the bar alone ends nothing, the
+     * last failure is A's and every P-CSCF is not barred: it counts. */
+    lv = fresh();
+    for (int i = 0; i < 2; i++) {
+        struct ims_level_failure a = timer_f(1, 2, false),
+                                 b = timer_f(2, 2, true);
+
+        a.cls = IMS_REG_CLASS_TEMPORARY;
+        a.status = 503;
+        ims_levels_on_failure(&lv, &a, &s, 0);
+        ims_levels_on_failure(&lv, &b, &s, 0);
+    }
+    assert(lv.c3 == 2 &&
+           ims_levels_decide(&lv, &s, 0, &at) == IMS_LEVEL_DO_RECYCLE);
+    printf("test_retry_after_bar_blocks_n4: ok\n");
+}
+
+/* c4 goes back to 0 only when the registration that followed a recycle is
+ * kept until its first refresh is answered 2xx. */
+static void test_c4_reset_needs_first_refresh(void)
+{
+    struct ims_levels lv = fresh();
+    struct ims_level_facts s = valid();
+    struct ims_level_failure f = timer_f(1, 2, false);
+
+    full_cycle(&lv, &s, 0);
+    full_cycle(&lv, &s, 0);
+    ims_levels_on_recycle_result(&lv, 0, 0);
+    ims_levels_on_new_session(&lv, 10);
+    /* Registered, then lost before its refresh: kept. */
+    ims_levels_on_registered(&lv, false, 20);
+    assert(lv.c4 == 1 && lv.n4_not_before_ms != 0);
+    ims_levels_on_failure(&lv, &f, &s, 30);
+    ims_levels_on_registered(&lv, true, 40);
+    assert(lv.c4 == 1 && lv.n4_not_before_ms != 0);
+    /* Registered again and refreshed: reset. */
+    ims_levels_on_registered(&lv, false, 50);
+    assert(lv.c4 == 1);
+    ims_levels_on_registered(&lv, true, 60);
+    assert(lv.c4 == 0 && lv.n4_not_before_ms == 0);
+    /* A new session between the registration and the refresh: kept. */
+    full_cycle(&lv, &s, 0);
+    full_cycle(&lv, &s, 0);
+    ims_levels_on_recycle_result(&lv, 0, 70);
+    ims_levels_on_registered(&lv, false, 80);
+    ims_levels_on_new_session(&lv, 90);
+    ims_levels_on_registered(&lv, true, 100);
+    assert(lv.c4 == 1);
+    printf("test_c4_reset_needs_first_refresh: ok\n");
+}
+
+int main(void)
+{
+    test_n1_success_no_escalation();
+    test_n2_after_n1_exhausted();
+    test_n3_waits_when_pdu_not_valid();
+    test_n3_counts_full_cycle_with_valid_pdu();
+    test_n4_only_after_n3();
+    test_counters_reset_on_registered();
+    test_new_pdu_generation_resets_c1_c3_keeps_c4();
+    test_n4_bounded_by_backoff();
+    test_n4_ebusy_enotconn_are_waits();
+    test_ebusy_reevaluated_at_next_n2_cycle_end();
+    test_retry_after_bar_blocks_n4();
+    test_c4_reset_needs_first_refresh();
+    printf("ims_levels_test: OK\n");
+    return 0;
+}
