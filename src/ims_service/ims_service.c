@@ -1481,9 +1481,10 @@ int ims_service_init(struct ims_service **out,
     ims_reg_init(&svc->reg, &id);
     ims_reg_seed(&svc->reg, retry_seed(svc));
     ims_levels_init(&svc->levels, 0, 0, retry_seed(svc));
-    /* Available, in normal service, until the bridge says otherwise. */
+    /* Available until the bridge says otherwise. 5GMM normal service is
+     * not assumed: as the bridge's own first view, it holds once the bridge
+     * pushes it (before that, the recovery levels count no cycle). */
     svc->access.available = true;
-    svc->access.normal_service = true;
     svc->seen_access = svc->access;
     svc->access_ok = true;
     pthread_mutex_init(&svc->lock, NULL);

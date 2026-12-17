@@ -2576,6 +2576,8 @@ static struct ims_service *start_n4_rules(struct sip_peer *peer,
     g_rc.peer = peer;
     pthread_mutex_unlock(&g_rc.lock);
     ims_service_set_recycle_callback(svc, fake_recycle, svc);
+    /* 5GMM in normal service, as the bridge would push it. */
+    peer_push_normal_service(peer, true);
     return svc;
 }
 
