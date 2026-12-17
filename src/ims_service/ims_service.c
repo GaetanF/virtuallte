@@ -174,10 +174,13 @@ static void levels_follow(struct ims_service *svc, const struct reg_mark *m,
     f.cls = reg->loss.cls;
     f.status = reg->loss.status;
     f.on_register = reg->loss.on_register;
-    f.cycle_ended = reg->cycles_ended != m->cycles_ended;
+    /* The P-CSCF that attempt used (the next one is chosen only when the
+     * next attempt starts). */
+    f.has_pcscf = ims_reg_pcscf(reg, f.pcscf);
     f.all_barred = ims_reg_all_barred(reg, now);
-    f.tried = ims_reg_pcscf_tried(reg);
-    f.known = reg->n_pcscf;
+    f.known = reg->n_pcscf < IMS_REG_MAX_PCSCF ? reg->n_pcscf : IMS_REG_MAX_PCSCF;
+    for (unsigned i = 0; i < f.known; i++)
+        memcpy(f.list[i], reg->pcscf[i].ip, 4);
     f.next_at_ms = reg->state == IMS_REG_BACKOFF ? reg->retry_at_ms : 0;
     level_facts(svc, &facts);
     ims_levels_on_failure(&svc->levels, &f, &facts, now);

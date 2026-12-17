@@ -75,14 +75,15 @@ if ! printf '%s\n' "$syms" | grep -q ims_reg_init; then
     echo "FAIL $0: no ims_reg_init in $reg_obj: nothing checked"
     exit 1
 fi
-for sym in $reg_seam g_test_backoff_base_ms g_test_backoff_max_ms; do
+for sym in $reg_seam g_test_backoff_base_ms g_test_backoff_max_ms \
+           ims_reg_test_set_mark_extra g_test_mark_extra_ms; do
     n=$(printf '%s\n' "$syms" | grep -c "$sym" || true)
     if [ "$n" != 0 ]; then
         echo "FAIL $0: $reg_obj has $n $sym symbol(s)"
         exit 1
     fi
 done
-echo "PASS $0: $reg_seam in the test build $reg_test, none of $reg_seam, g_test_backoff_base_ms, g_test_backoff_max_ms in $reg_obj (ims_reg_init present)"
+echo "PASS $0: $reg_seam in the test build $reg_test, none of $reg_seam, g_test_backoff_base_ms, g_test_backoff_max_ms, ims_reg_test_set_mark_extra, g_test_mark_extra_ms in $reg_obj (ims_reg_init present)"
 
 # The call tests' seams: the in-dialog requests the UE never sends itself
 # (re-INVITE, UPDATE, INFO: ims_call_test_request and the service's

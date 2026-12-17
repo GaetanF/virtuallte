@@ -11,13 +11,16 @@
  *  - N2, transport and P-CSCF: a REGISTER that failed for the P-CSCF
  *    (Timer F, a transport error, 305, 504): the next known P-CSCF, the
  *    registration's choice.
- *  - N3, local evaluation of the IMS PDU session, no message: every known
- *    P-CSCF was used in the cycle. With the session ACTIVE, the user plane
+ *  - N3, local evaluation of the IMS PDU session, no message: a REGISTER
+ *    went to every known P-CSCF in the cycle. With the session ACTIVE, the user plane
  *    available, 5GMM in normal service, no IMS 5GSM procedure running and
  *    nothing of the session changed since the cycle began, the cycle
  *    counts (c3); otherwise the levels wait for the next fact.
  *  - N4, the IMS PDU session released and established again: one request
- *    to the engine once two cycles counted and the N4 back-off is over.
+ *    to the engine once two full cycles counted (a REGISTER really sent to,
+ *    and failed on, every known P-CSCF in each), three REGISTERs failed in
+ *    a row, and the N4 back-off is over (before a first recycle, counted
+ *    from the first failure in a row).
  *    "all P-CSCFs known by the UE have been used ... the UE shall release
  *    the PDU session ... used only for the transport of SIP signalling"
  *    (TS 24.229 annex U, 24229a.txt:23745-23755).
@@ -57,8 +60,11 @@ enum ims_level_decision {
  * accepted, at most 30 min, the wait drawn in 50..100 % of it. */
 #define IMS_LEVELS_N4_BASE_MS   60000u
 #define IMS_LEVELS_N4_MAX_MS  1800000u
-/* Cycles counted with the session judged valid before N4. */
+/* Cycles counted with the session judged valid before N4, and REGISTER
+ * failures in a row: two failures alone are no proof that the session is
+ * lost. */
 #define IMS_LEVELS_N4_CYCLES 2u
+#define IMS_LEVELS_N4_FAILURES 3u
 
 /* What N3 reads, as the bridge pushed it (the levels never read the
  * engine). */
@@ -78,21 +84,30 @@ struct ims_level_failure {
     enum ims_reg_class cls;
     int status;             /* final response, 0: none */
     bool on_register;       /* the REGISTER itself (not another request) */
-    /* No known P-CSCF is left that is neither the one used, tried in this
-     * cycle nor marked unavailable (24229a.txt:5132-5135): the cycle is
-     * over. */
-    bool cycle_ended;
+    /* The P-CSCF the failed REGISTER went to (has_pcscf false: none). */
+    bool has_pcscf;
+    uint8_t pcscf[4];
+    /* The known P-CSCFs, the list's order. */
+    unsigned known;
+    uint8_t list[IMS_REG_MAX_PCSCF][4];
     /* Every known P-CSCF is barred by a Retry-After. */
     bool all_barred;
-    unsigned tried;         /* c2: P-CSCFs tried in the cycle */
-    unsigned known;         /* the list's size */
     uint64_t next_at_ms;    /* the registration's next attempt, 0: none */
 };
 
 struct ims_levels {
     enum ims_level level;
-    unsigned c1;            /* REGISTER failures in a row, this session */
+    unsigned c1;            /* failures in a row, this session */
+    unsigned reg_failures;  /* of them, failed REGISTERs */
     unsigned c2, known;     /* P-CSCFs tried in the cycle, of `known` */
+    /* The P-CSCFs a REGISTER really went to and failed on in the cycle: a
+     * cycle is full only when every known one is among them (one merely
+     * still marked unavailable does not complete it). */
+    uint8_t tried[IMS_REG_MAX_PCSCF][4];
+    unsigned n_tried;
+    /* Before the first recycle, the N4 back-off runs from the first failure
+     * of the failures in a row. */
+    uint64_t first_not_before_ms;
     unsigned c3;            /* N2 cycles counted with the session valid */
     unsigned c4;            /* recycles accepted */
     bool waiting;           /* N3 waits for the next fact */

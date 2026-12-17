@@ -173,6 +173,12 @@ out:
 
 #ifdef VLTE_TEST_HOOKS
 static uint32_t g_test_backoff_base_ms, g_test_backoff_max_ms;
+static uint32_t g_test_mark_extra_ms;
+
+void ims_reg_test_set_mark_extra(uint32_t ms)
+{
+    g_test_mark_extra_ms = ms;
+}
 
 void ims_reg_test_set_backoff(uint32_t base_ms, uint32_t max_ms)
 {
@@ -507,7 +513,7 @@ static void after_flow_failure(struct ims_registration *reg, uint64_t now_ms,
 
     reg->failures++;
     delay = retry_delay_ms(reg);
-    mark_pcscf(reg, mark_delay ? now_ms + delay + IMS_REG_PCSCF_MARK_EXTRA_MS
+    mark_pcscf(reg, mark_delay ? now_ms + delay + reg->mark_extra_ms
                                : held_until,
                held_until, now_ms);
     reg->state = IMS_REG_BACKOFF;
@@ -554,7 +560,7 @@ static void mark_answer(struct ims_registration *reg,
         reg->count_reset_at_ms = ra ? ra : 1;
         return;
     }
-    mark_pcscf(reg, reg->retry_at_ms + IMS_REG_PCSCF_MARK_EXTRA_MS, 0, now_ms);
+    mark_pcscf(reg, reg->retry_at_ms + reg->mark_extra_ms, 0, now_ms);
 }
 
 /* The next attempt is at once, via another P-CSCF (after_flow_failure). */
@@ -865,6 +871,7 @@ void ims_reg_init(struct ims_registration *reg,
     reg->id = *id;
     reg->backoff_base_ms = IMS_REG_BACKOFF_BASE_MS;
     reg->backoff_max_ms = IMS_REG_BACKOFF_MAX_MS;
+    reg->mark_extra_ms = IMS_REG_PCSCF_MARK_EXTRA_MS;
     reg->expires_floor = IMS_REG_DEFAULT_EXPIRES;
     reg->access = true;
 #ifdef VLTE_TEST_HOOKS
@@ -872,6 +879,8 @@ void ims_reg_init(struct ims_registration *reg,
         reg->backoff_base_ms = g_test_backoff_base_ms;
     if (g_test_backoff_max_ms)
         reg->backoff_max_ms = g_test_backoff_max_ms;
+    if (g_test_mark_extra_ms)
+        reg->mark_extra_ms = g_test_mark_extra_ms;
 #endif
     if (id->impu[0])
         snprintf(reg->registered_uri, sizeof(reg->registered_uri), "<%s>", id->impu);
@@ -923,6 +932,7 @@ void ims_reg_reset(struct ims_registration *reg)
     reg->loss = keep.loss;
     reg->backoff_base_ms = keep.backoff_base_ms;
     reg->backoff_max_ms = keep.backoff_max_ms;
+    reg->mark_extra_ms = keep.mark_extra_ms;
     reg->rng = keep.rng;
     reg->random = keep.random;
     reg->random_ud = keep.random_ud;

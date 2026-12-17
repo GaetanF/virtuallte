@@ -41,31 +41,45 @@ static struct ims_level_facts valid(void)
     return s;
 }
 
-static struct ims_level_failure timer_f(unsigned tried, unsigned known,
-                                        bool cycle_ended)
+/* The known P-CSCFs A, B, C (the first `known` of them). */
+static const uint8_t k_list[3][4] = { {10, 60, 0, 1}, {10, 60, 0, 7},
+                                      {10, 60, 0, 8} };
+
+/* The failed REGISTER went to P-CSCF number `nth` (1: A) of `known`. */
+static void sent_to(struct ims_level_failure *f, unsigned nth, unsigned known)
+{
+    f->known = known;
+    memcpy(f->list, k_list, (size_t)known * 4);
+    f->has_pcscf = true;
+    memcpy(f->pcscf, k_list[nth - 1], 4);
+}
+
+/* Timer F of a REGISTER to P-CSCF `nth` of `known` (the third argument,
+ * kept for reading, says whether that one completes the cycle). */
+static struct ims_level_failure timer_f(unsigned nth, unsigned known,
+                                        bool completes)
 {
     struct ims_level_failure f;
 
+    (void)completes;
     memset(&f, 0, sizeof(f));
     f.cls = IMS_REG_CLASS_TRANSPORT;
     f.on_register = true;
-    f.tried = tried;
-    f.known = known;
-    f.cycle_ended = cycle_ended;
+    sent_to(&f, nth, known);
     return f;
 }
 
-static struct ims_level_failure answered(int status, bool cycle_ended)
+/* A REGISTER to A, the only P-CSCF, answered `status`. */
+static struct ims_level_failure answered(int status, bool completes)
 {
     struct ims_level_failure f;
 
+    (void)completes;
     memset(&f, 0, sizeof(f));
     f.cls = status == 403 ? IMS_REG_CLASS_PERMANENT : IMS_REG_CLASS_TEMPORARY;
     f.status = status;
     f.on_register = true;
-    f.tried = 1;
-    f.known = 1;
-    f.cycle_ended = cycle_ended;
+    sent_to(&f, 1, 1);
     return f;
 }
 
@@ -131,6 +145,7 @@ static void test_n2_after_n1_exhausted(void)
     /* A 305 and a 504 to the REGISTER are failures of the P-CSCF too. */
     lv = fresh();
     f = answered(504, false);
+    sent_to(&f, 1, 2);
     ims_levels_on_failure(&lv, &f, &s, 0);
     assert(lv.level == IMS_LEVEL_N2);
     lv = fresh();
@@ -193,8 +208,11 @@ static void test_n3_counts_full_cycle_with_valid_pdu(void)
     {
         struct ims_level_failure f = answered(500, true);
 
-        f.known = 2;
+        sent_to(&f, 1, 2);
         ims_levels_on_failure(&lv, &f, &s, 10);
+        f = answered(500, true);
+        sent_to(&f, 2, 2);
+        ims_levels_on_failure(&lv, &f, &s, 20);
         assert(lv.c3 == 1);
     }
     printf("test_n3_counts_full_cycle_with_valid_pdu: ok\n");
@@ -222,8 +240,12 @@ static void test_n4_only_after_n3(void)
     assert(ims_levels_decide(&lv, &s, 0, &at) != IMS_LEVEL_DO_RECYCLE);
     full_cycle(&lv, &s, 1000);
     assert(lv.level == IMS_LEVEL_N3 && lv.c3 == 2);
+    /* The first recycle waits for its back-off from the first failure (at
+     * 0, the shortest draw: half the base). */
     assert(ims_levels_decide(&lv, &s, 1000, &at) == IMS_LEVEL_DO_RECYCLE &&
-           at == 1000);
+           at == IMS_LEVELS_N4_BASE_MS / 2);
+    assert(ims_levels_decide(&lv, &s, 40000, &at) == IMS_LEVEL_DO_RECYCLE &&
+           at == 40000);
     /* Not with the session doubtful at that time. */
     {
         struct ims_level_facts d = s;
@@ -359,7 +381,7 @@ static void test_n4_ebusy_enotconn_are_waits(void)
         /* A pushed fact: asked again. */
         ims_levels_on_fact(&lv, 10);
         assert(ims_levels_decide(&lv, &s, 10, &at) == IMS_LEVEL_DO_RECYCLE &&
-               at == 10);
+               at == IMS_LEVELS_N4_BASE_MS / 2);
     }
     printf("test_n4_ebusy_enotconn_are_waits: ok\n");
 }
@@ -381,14 +403,22 @@ static void test_ebusy_reevaluated_at_next_n2_cycle_end(void)
     /* The cycle's end: asked again. */
     a = timer_f(2, 2, true);
     ims_levels_on_failure(&lv, &a, &s, 200);
-    assert(ims_levels_decide(&lv, &s, 200, &at) == IMS_LEVEL_DO_RECYCLE &&
-           at == 200);
-    /* So does a cycle that counts nothing (all barred). */
+    assert(ims_levels_decide(&lv, &s, 200, &at) == IMS_LEVEL_DO_RECYCLE);
+    /* A full cycle that ends left only to Retry-After bars asks nothing
+     * again: N4 is not entered there. */
     ims_levels_on_recycle_result(&lv, -ENOTCONN, 200);
+    a = timer_f(1, 2, false);
+    ims_levels_on_failure(&lv, &a, &s, 300);
     a = timer_f(2, 2, true);
     a.all_barred = true;
     ims_levels_on_failure(&lv, &a, &s, 300);
-    assert(ims_levels_decide(&lv, &s, 300, &at) == IMS_LEVEL_DO_RECYCLE);
+    assert(ims_levels_decide(&lv, &s, 300, &at) == IMS_LEVEL_DO_WAIT);
+    /* The next cycle that is not: asked again. */
+    a = timer_f(1, 2, false);
+    ims_levels_on_failure(&lv, &a, &s, 400);
+    a = timer_f(2, 2, true);
+    ims_levels_on_failure(&lv, &a, &s, 400);
+    assert(ims_levels_decide(&lv, &s, 400, &at) == IMS_LEVEL_DO_RECYCLE);
     printf("test_ebusy_reevaluated_at_next_n2_cycle_end: ok\n");
 }
 
@@ -418,8 +448,8 @@ static void test_retry_after_bar_blocks_n4(void)
         struct ims_level_failure a = answered(504, false),
                                  b = answered(504, true);
 
-        a.known = b.known = 2;
-        b.tried = 2;
+        sent_to(&a, 1, 2);
+        sent_to(&b, 2, 2);
         b.all_barred = true;
         ims_levels_on_failure(&lv, &a, &s, 0);
         ims_levels_on_failure(&lv, &b, &s, 0);
@@ -477,6 +507,130 @@ static void test_c4_reset_needs_first_refresh(void)
     printf("test_c4_reset_needs_first_refresh: ok\n");
 }
 
+/*
+ * A full cycle needs a REGISTER really sent to, and failed on, every known
+ * P-CSCF since the cycle began: one merely still marked unavailable (its
+ * Timer F's retry delay plus 5 minutes) completes nothing, and c2 says how
+ * many were really tried.
+ */
+static void test_marked_pcscf_does_not_complete_cycle(void)
+{
+    struct ims_levels lv = fresh();
+    struct ims_level_facts s = valid();
+
+    full_cycle(&lv, &s, 0);
+    assert(lv.c3 == 1);
+    /* B still marked: A alone, three times. */
+    for (int i = 0; i < 3; i++) {
+        struct ims_level_failure a = timer_f(1, 2, false);
+
+        ims_levels_on_failure(&lv, &a, &s, 1000 + (uint64_t)i);
+        assert(lv.c3 == 1 && lv.c2 == 1 && lv.known == 2);
+    }
+    /* B tried again: the cycle is full. */
+    {
+        struct ims_level_failure b = timer_f(2, 2, true);
+
+        ims_levels_on_failure(&lv, &b, &s, 2000);
+        assert(lv.c3 == 2 && lv.c2 == 2);
+    }
+    /* A request other than REGISTER losing the binding tries nothing. */
+    {
+        struct ims_level_failure m = timer_f(1, 2, false);
+
+        m.on_register = false;
+        ims_levels_on_failure(&lv, &m, &s, 3000);
+        m = timer_f(2, 2, false);
+        m.on_register = false;
+        ims_levels_on_failure(&lv, &m, &s, 3000);
+        assert(lv.c3 == 2 && lv.c2 == 0);
+    }
+    printf("test_marked_pcscf_does_not_complete_cycle: ok\n");
+}
+
+/*
+ * One P-CSCF: each failed REGISTER is a full cycle, but two failures alone
+ * are no proof that the session is lost: N4 needs a third REGISTER
+ * failure in a row. Failures of other requests do not count for it.
+ */
+static void test_n4_needs_three_register_failures(void)
+{
+    struct ims_levels lv = fresh();
+    struct ims_level_facts s = valid();
+    struct ims_level_failure f = timer_f(1, 1, true);
+    struct ims_level_failure m = timer_f(1, 1, true);
+    uint64_t at;
+
+    m.on_register = false;
+    ims_levels_on_failure(&lv, &f, &s, 0);
+    ims_levels_on_failure(&lv, &f, &s, 40000);
+    assert(lv.c3 == 2 && lv.reg_failures == 2);
+    assert(ims_levels_decide(&lv, &s, 40000, &at) != IMS_LEVEL_DO_RECYCLE);
+    ims_levels_on_failure(&lv, &m, &s, 50000);
+    assert(lv.c1 == 3 && lv.reg_failures == 2);
+    assert(ims_levels_decide(&lv, &s, 50000, &at) != IMS_LEVEL_DO_RECYCLE);
+    ims_levels_on_failure(&lv, &f, &s, 90000);
+    assert(lv.reg_failures == 3);
+    assert(ims_levels_decide(&lv, &s, 90000, &at) == IMS_LEVEL_DO_RECYCLE &&
+           at == 90000);
+    printf("test_n4_needs_three_register_failures: ok\n");
+}
+
+/*
+ * The first recycle (none accepted yet) waits for the N4 back-off counted
+ * from the first failure of the failures in a row: 60 s, drawn in 50 to
+ * 100 %. A 2xx starts a new count; after an accepted recycle, its own
+ * back-off applies.
+ */
+static void test_first_recycle_backoff_from_first_failure(void)
+{
+    struct ims_levels lv;
+    struct ims_level_facts s = valid();
+    struct ims_level_failure f = timer_f(1, 1, true);
+    uint64_t at;
+
+    ims_levels_init(&lv, 0, 0, 1);
+    ims_levels_set_random(&lv, draw_max, NULL);
+    ims_levels_on_failure(&lv, &f, &s, 1000);
+    ims_levels_on_failure(&lv, &f, &s, 2000);
+    ims_levels_on_failure(&lv, &f, &s, 3000);
+    assert(ims_levels_decide(&lv, &s, 3000, &at) == IMS_LEVEL_DO_RECYCLE &&
+           at == 1000 + IMS_LEVELS_N4_BASE_MS);
+    /* A 2xx: the next failures start counting again. */
+    ims_levels_on_registered(&lv, false, 4000);
+    ims_levels_on_failure(&lv, &f, &s, 100000);
+    ims_levels_on_failure(&lv, &f, &s, 101000);
+    ims_levels_on_failure(&lv, &f, &s, 102000);
+    assert(ims_levels_decide(&lv, &s, 102000, &at) == IMS_LEVEL_DO_RECYCLE &&
+           at == 100000 + IMS_LEVELS_N4_BASE_MS);
+    ims_levels_on_recycle_result(&lv, 0, 200000);
+    assert(lv.c4 == 1 && lv.n4_not_before_ms == 200000 + IMS_LEVELS_N4_BASE_MS);
+    printf("test_first_recycle_backoff_from_first_failure: ok\n");
+}
+
+/* A full cycle left only to Retry-After bars after a refused recycle:
+ * nothing asked again (N4 is not entered there). */
+static void test_bars_only_cycle_does_not_rearm(void)
+{
+    struct ims_levels lv = fresh();
+    struct ims_level_facts s = valid();
+    struct ims_level_failure a = timer_f(1, 2, false),
+                             b = timer_f(2, 2, true);
+    uint64_t at;
+
+    full_cycle(&lv, &s, 0);
+    full_cycle(&lv, &s, 0);
+    ims_levels_on_recycle_result(&lv, -EBUSY, 40000);
+    for (int i = 0; i < 3; i++) {
+        a.all_barred = false;
+        b.all_barred = true;
+        ims_levels_on_failure(&lv, &a, &s, 50000);
+        ims_levels_on_failure(&lv, &b, &s, 50000);
+        assert(ims_levels_decide(&lv, &s, 50000, &at) == IMS_LEVEL_DO_WAIT);
+    }
+    printf("test_bars_only_cycle_does_not_rearm: ok\n");
+}
+
 int main(void)
 {
     test_n1_success_no_escalation();
@@ -491,6 +645,10 @@ int main(void)
     test_ebusy_reevaluated_at_next_n2_cycle_end();
     test_retry_after_bar_blocks_n4();
     test_c4_reset_needs_first_refresh();
+    test_marked_pcscf_does_not_complete_cycle();
+    test_n4_needs_three_register_failures();
+    test_first_recycle_backoff_from_first_failure();
+    test_bars_only_cycle_does_not_rearm();
     printf("ims_levels_test: OK\n");
     return 0;
 }

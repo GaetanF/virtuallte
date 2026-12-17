@@ -127,6 +127,43 @@ static const char *session_doubt(const struct ims_levels *lv,
     return NULL;
 }
 
+/* The N4 back-off's wait for the c-th recycle (c >= 1). */
+static uint64_t n4_wait(struct ims_levels *lv, unsigned c)
+{
+    uint64_t w = lv->n4_base_ms;
+
+    for (unsigned n = 1; n < c && w < lv->n4_max_ms; n++)
+        w *= 2;
+    if (w > lv->n4_max_ms)
+        w = lv->n4_max_ms;
+    return uniform(lv, (w + 1) / 2, w);
+}
+
+static bool was_tried(const struct ims_levels *lv, const uint8_t ip[4])
+{
+    for (unsigned i = 0; i < lv->n_tried; i++)
+        if (!memcmp(lv->tried[i], ip, 4))
+            return true;
+    return false;
+}
+
+/* The known P-CSCFs a REGISTER really went to in the cycle. */
+static unsigned tried_known(const struct ims_levels *lv,
+                            const struct ims_level_failure *f)
+{
+    unsigned n = 0;
+
+    for (unsigned i = 0; i < f->known && i < IMS_REG_MAX_PCSCF; i++)
+        n += was_tried(lv, f->list[i]);
+    return n;
+}
+
+static void forget_cycle(struct ims_levels *lv)
+{
+    lv->cycle_open = false;
+    lv->n_tried = 0;
+}
+
 void ims_levels_on_failure(struct ims_levels *lv,
                            const struct ims_level_failure *f,
                            const struct ims_level_facts *facts,
@@ -134,10 +171,18 @@ void ims_levels_on_failure(struct ims_levels *lv,
 {
     const char *doubt;
 
-    lv->c1++;
+    /* The first of failures in a row: the first recycle's back-off starts
+     * here. */
+    if (lv->c1++ == 0)
+        lv->first_not_before_ms = now_ms + n4_wait(lv, 1);
+    if (f->on_register)
+        lv->reg_failures++;
     lv->c4_reset_armed = false;
     lv->known = f->known;
-    lv->c2 = f->cycle_ended ? f->known : f->tried;
+    if (f->on_register && f->has_pcscf && !was_tried(lv, f->pcscf) &&
+        lv->n_tried < IMS_REG_MAX_PCSCF)
+        memcpy(lv->tried[lv->n_tried++], f->pcscf, 4);
+    lv->c2 = tried_known(lv, f);
     if (!lv->cycle_open) {
         lv->cycle_open = true;
         lv->cycle_session_gen = facts->session_gen;
@@ -148,19 +193,25 @@ void ims_levels_on_failure(struct ims_levels *lv,
         set_level(lv, IMS_LEVEL_N1, "REGISTER failed", f->next_at_ms, now_ms);
     if (lv->level < IMS_LEVEL_N2 && pcscf_failure(f))
         set_level(lv, IMS_LEVEL_N2, "the P-CSCF failed", f->next_at_ms, now_ms);
-    if (!f->cycle_ended)
+    /* Full only when a REGISTER really went to every known P-CSCF since
+     * the cycle began; one still marked unavailable completes nothing. */
+    if (!f->known || lv->c2 < f->known)
         return;
-    /* The cycle is over: what follows starts a new one; the recycle may be
-     * asked again (one refused before waits for this). */
-    lv->cycle_open = false;
+    forget_cycle(lv);
+    /* One left only to Retry-After bars waits for the first bar's end,
+     * which the registration does (24229a.txt:5137-5145: such a list "may"
+     * be renewed, no release): it counts nothing and asks nothing again. */
+    if (f->all_barred) {
+        LOG_DBG(IMS, "IMS P-CSCF cycle over, not counted (every P-CSCF "
+                "barred by a Retry-After)");
+        return;
+    }
+    /* Any other full cycle: the recycle may be asked again (one refused
+     * before waits for this); only one the P-CSCFs failed counts. */
     lv->armed = true;
-    /* Only a cycle the P-CSCFs failed counts; one left only to Retry-After
-     * bars waits for the first bar's end, which the registration does
-     * (24229a.txt:5137-5145: such a list "may" be renewed, no release). */
-    if (lv->level < IMS_LEVEL_N2 || !pcscf_failure(f) || f->all_barred) {
-        LOG_DBG(IMS, "IMS P-CSCF cycle over, not counted (%s)",
-                f->all_barred ? "every P-CSCF barred by a Retry-After"
-                              : "no P-CSCF failure ended it");
+    if (lv->level < IMS_LEVEL_N2 || !pcscf_failure(f)) {
+        LOG_DBG(IMS, "IMS P-CSCF cycle over, not counted (no P-CSCF "
+                "failure ended it)");
         return;
     }
     doubt = session_doubt(lv, facts);
@@ -174,8 +225,9 @@ void ims_levels_on_failure(struct ims_levels *lv,
         LOG_INF(IMS, "IMS recovery N3: cycle not counted (%s), waits for "
                 "the next fact (c3=%u)", doubt, lv->c3);
     else
-        LOG_INF(IMS, "IMS recovery N3: cycle counted with the IMS PDU "
-                "session valid (c3=%u of %u)", lv->c3, IMS_LEVELS_N4_CYCLES);
+        LOG_INF(IMS, "IMS recovery N3: cycle of %u P-CSCF(s) counted with "
+                "the IMS PDU session valid (c3=%u, %u REGISTER failures)",
+                f->known, lv->c3, lv->reg_failures);
 }
 
 void ims_levels_on_registered(struct ims_levels *lv, bool refresh,
@@ -190,9 +242,10 @@ void ims_levels_on_registered(struct ims_levels *lv, bool refresh,
     } else if (!refresh) {
         lv->c4_reset_armed = lv->c4 > 0 || lv->n4_not_before_ms != 0;
     }
-    lv->c1 = lv->c2 = lv->c3 = 0;
+    lv->c1 = lv->c2 = lv->c3 = lv->reg_failures = 0;
+    lv->first_not_before_ms = 0;
     lv->waiting = false;
-    lv->cycle_open = false;
+    forget_cycle(lv);
     lv->armed = false;
     set_level(lv, IMS_LEVEL_NONE, "registered", 0, now_ms);
 }
@@ -208,9 +261,10 @@ void ims_levels_on_fact(struct ims_levels *lv, uint64_t now_ms)
 
 void ims_levels_on_new_session(struct ims_levels *lv, uint64_t now_ms)
 {
-    lv->c1 = lv->c2 = lv->c3 = 0;
+    lv->c1 = lv->c2 = lv->c3 = lv->reg_failures = 0;
+    lv->first_not_before_ms = 0;
     lv->waiting = false;
-    lv->cycle_open = false;
+    forget_cycle(lv);
     lv->armed = false;
     lv->c4_reset_armed = false;
     set_level(lv, IMS_LEVEL_NONE, "IMS PDU session changed", 0, now_ms);
@@ -222,10 +276,15 @@ enum ims_level_decision ims_levels_decide(const struct ims_levels *lv,
 {
     if (lv->level == IMS_LEVEL_NONE)
         return IMS_LEVEL_DO_NOTHING;
-    if (lv->c3 >= IMS_LEVELS_N4_CYCLES) {
+    if (lv->c3 >= IMS_LEVELS_N4_CYCLES &&
+        lv->reg_failures >= IMS_LEVELS_N4_FAILURES) {
+        /* Before the first recycle, from the first failure in a row;
+         * after one, the back-off kept across sessions. */
+        uint64_t nb = lv->c4 ? lv->n4_not_before_ms : lv->first_not_before_ms;
+
         if (!lv->armed || !session_usable(facts))
             return IMS_LEVEL_DO_WAIT;
-        *at_ms = lv->n4_not_before_ms > now_ms ? lv->n4_not_before_ms : now_ms;
+        *at_ms = nb > now_ms ? nb : now_ms;
         return IMS_LEVEL_DO_RECYCLE;
     }
     return lv->waiting ? IMS_LEVEL_DO_WAIT : IMS_LEVEL_DO_RETRY;
@@ -234,8 +293,6 @@ enum ims_level_decision ims_levels_decide(const struct ims_levels *lv,
 void ims_levels_on_recycle_result(struct ims_levels *lv, int rc,
                                   uint64_t now_ms)
 {
-    uint64_t w;
-
     lv->armed = false;
     if (rc != 0) {
         LOG_DBG(IMS, "IMS recovery N4: recycle not taken now (%d), asked "
@@ -243,12 +300,7 @@ void ims_levels_on_recycle_result(struct ims_levels *lv, int rc,
         return;
     }
     lv->c4++;
-    w = lv->n4_base_ms;
-    for (unsigned n = 1; n < lv->c4 && w < lv->n4_max_ms; n++)
-        w *= 2;
-    if (w > lv->n4_max_ms)
-        w = lv->n4_max_ms;
-    lv->n4_not_before_ms = now_ms + uniform(lv, (w + 1) / 2, w);
+    lv->n4_not_before_ms = now_ms + n4_wait(lv, lv->c4);
     set_level(lv, IMS_LEVEL_N4, "IMS PDU session recycle accepted",
               lv->n4_not_before_ms, now_ms);
 }

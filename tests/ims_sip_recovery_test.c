@@ -2711,6 +2711,66 @@ static void test_n4_backoff_end_wakes_the_worker(void)
     printf("test_n4_backoff_end_wakes_the_worker: ok\n");
 }
 
+/*
+ * Timer F cycles on the wire (Timer F 3.2 s here). The P-CSCFs never answer
+ * a REGISTER; the retry delay starts at 100 ms, a Timer F mark lasts the
+ * delay plus 1 s instead of 5 minutes, the N4 back-off is 1 s. A cycle is
+ * full only once a REGISTER really went to every known P-CSCF, and N4
+ * needs two full cycles and three REGISTER failures in a row:
+ *  - one P-CSCF: each Timer F is a full cycle; N4 at the third;
+ *  - two P-CSCFs: A, B, then A and B again once their marks are over; N4
+ *    at the fourth, never while one is only marked.
+ */
+static void n4_on_timer_f_cycles(const uint8_t (*list)[4], unsigned n,
+                                 int want_regs)
+{
+    static struct sip_peer peer;
+    const struct peer_rule silent[] = {
+        { .method = "REGISTER", .act = PEER_ACT_SILENT },
+    };
+    const int ok[] = { 0 };
+    struct ims_service *svc;
+    struct peer_txn last;
+    int one = 1;
+
+    ims_levels_test_set_backoff(1000, 1000);
+    ims_reg_test_set_mark_extra(1000);
+    svc = start_n4_rules(&peer, silent, 1, ok, 1);
+    ims_reg_test_set_mark_extra(0);
+    ims_levels_test_set_backoff(0, 0);
+    peer_activate_list(&peer, list, n, 1);
+    assert(wait_until(recycle_asked, &one, (unsigned)want_regs * 3200 + 4000) == 0);
+    assert(peer_txn(&peer, "REGISTER", want_regs - 1, &last) == 0);
+    printf("  %u P-CSCF(s), all silent: recycle asked after %d REGISTERs, "
+           "%lld ms after the last one's first send\n", n, g_rc.regs_at[0],
+           (long long)g_rc.at_ms[0] - (long long)last.first_ms);
+    assert(g_rc.regs_at[0] == want_regs);
+    /* At that REGISTER's Timer F, not before. */
+    assert((long long)g_rc.at_ms[0] - (long long)last.first_ms >= 3000);
+    if (n == 2)
+        for (int k = 0; k < want_regs; k++) {
+            struct peer_txn t;
+
+            assert(peer_txn(&peer, "REGISTER", k, &t) == 0);
+            assert(!memcmp(t.dst_ip, list[k % 2], 4));
+        }
+    finish(svc);
+}
+
+static void test_n4_timer_f_cycles_one_pcscf(void)
+{
+    static const uint8_t k_a[1][4] = { {10, 60, 0, 1} };
+
+    n4_on_timer_f_cycles(k_a, 1, 3);
+    printf("test_n4_timer_f_cycles_one_pcscf: ok\n");
+}
+
+static void test_n4_timer_f_cycles_two_pcscfs(void)
+{
+    n4_on_timer_f_cycles(k_ab, 2, 4);
+    printf("test_n4_timer_f_cycles_two_pcscfs: ok\n");
+}
+
 static int registered_with_c4(void *ud)
 {
     struct ims_service_reg_info i = info(ud);
@@ -2981,6 +3041,8 @@ int main(void)
     RUN(test_n4_backoff_end_wakes_the_worker);
     RUN(test_c4_reset_after_first_refresh_on_the_wire);
     RUN(test_504_bars_never_recycle);
+    RUN(test_n4_timer_f_cycles_one_pcscf);
+    RUN(test_n4_timer_f_cycles_two_pcscfs);
     RUN(test_retry_after_bar_survives_recycle);
     printf("ims_sip_recovery_test: OK\n");
     return 0;

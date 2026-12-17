@@ -248,6 +248,8 @@ struct ims_registration {
      * failing together do not retry together. */
     uint32_t backoff_base_ms;
     uint32_t backoff_max_ms;
+    /* The "plus 5 minutes" of a retry-delay mark (24229a.txt:5127-5128). */
+    uint32_t mark_extra_ms;
     uint64_t rng;
     uint64_t (*random)(void *ud);       /* NULL: rng */
     void *random_ud;
@@ -338,6 +340,13 @@ void ims_reg_set_random(struct ims_registration *reg,
  * seconds; the formula and the draw are unchanged.
  */
 void ims_reg_test_set_backoff(uint32_t base_ms, uint32_t max_ms);
+/*
+ * Test builds only: the extra time of a P-CSCF's "retry delay plus 5
+ * minutes" mark, in ms, taken by every registration initialised after the
+ * call (0: the 5 minutes). Lets a test on the real clock see a marked
+ * P-CSCF become usable again.
+ */
+void ims_reg_test_set_mark_extra(uint32_t ms);
 #endif
 
 /*
