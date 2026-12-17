@@ -443,6 +443,23 @@ static uint64_t pcscf_bar_end(const struct ims_registration *reg,
 }
 
 /*
+ * When every known P-CSCF is barred by a Retry-After, the next attempt is
+ * not before the first bar's end, at most 10 % after it (a spread, so that
+ * instances told the same do not come back together). A P-CSCF only
+ * marked bars nothing: it is used after the retry delay.
+ */
+static void wait_bars(struct ims_registration *reg, uint64_t now_ms)
+{
+    uint64_t bar = pcscf_bar_end(reg, now_ms), at;
+
+    if (!bar)
+        return;
+    at = bar + uniform(reg, 0, (bar - now_ms) / 10);
+    if (at > reg->retry_at_ms)
+        reg->retry_at_ms = at;
+}
+
+/*
  * The one place that decides what follows a failure of the P-CSCF in use
  * (the REGISTER's Timer F or transport error, 24229a.txt:5126-5136; a
  * re-REGISTER's Timer F, 5359-5370; a 503 with a Retry-After above Timer F,
@@ -465,7 +482,7 @@ static uint64_t pcscf_bar_end(const struct ims_registration *reg,
 static void after_flow_failure(struct ims_registration *reg, uint64_t now_ms,
                                bool mark_delay, uint64_t held_until)
 {
-    uint64_t delay, bar;
+    uint64_t delay;
     int next;
 
     reg->failures++;
@@ -487,14 +504,12 @@ static void after_flow_failure(struct ims_registration *reg, uint64_t now_ms,
     for (unsigned i = 0; i < reg->n_pcscf; i++)
         reg->pcscf[i].tried = false;
     reg->retry_at_ms = now_ms + delay;
-    bar = pcscf_bar_end(reg, now_ms);
-    if (bar > reg->retry_at_ms)
-        reg->retry_at_ms = bar;
+    wait_bars(reg, now_ms);
 }
 
 /*
- * An initial REGISTER answered 4xx, 5xx or 6xx (305 and a 503 above Timer F
- * aside), the retry delay drawn: the P-CSCF used is marked as its rule
+ * A REGISTER answered 4xx, 5xx or 6xx (305 and a 503 above Timer F aside),
+ * the retry delay drawn: the P-CSCF used is marked as its rule
  * says, and tried. With a Retry-After to a 4xx, 5xx except 503 or 6xx, "no
  * initial registration via ... the same P-CSCF for the amount of time
  * indicated" (24229a.txt:5137): a bar for that time, the count's reset
@@ -1492,7 +1507,8 @@ enum ims_reg_event ims_reg_on_response(struct ims_registration *reg,
 
         register_loss(reg, rsp);
         after_flow_failure(reg, now_ms, false, held);
-        if (!next_at_once(reg, now_ms))
+        /* No P-CSCF known to bar (none listed): the wait itself. */
+        if (!next_at_once(reg, now_ms) && !reg->n_pcscf)
             apply_retry_after(reg, rsp->retry_after_s, now_ms);
         LOG_WRN(IMS, "IMS REGISTER answered 503 (Retry-After %u s), initial "
                 "registration in %llu ms", rsp->retry_after_s,
@@ -1502,11 +1518,19 @@ enum ims_reg_event ims_reg_on_response(struct ims_registration *reg,
 
     register_loss(reg, rsp);
     enter_backoff(reg, now_ms);
-    if (!rereg)
+    /* The marks are the initial registration's (5149-5157); a Retry-After
+     * bars the P-CSCF after a reregistration too: what follows is an
+     * initial registration, not "via ... the same P-CSCF" (5137). */
+    if (!rereg || rsp->has_retry_after)
         mark_answer(reg, rsp, now_ms);
-    if (rsp->status && rsp->has_retry_after &&
-        !(rsp->status != 503 && pcscf_fresh(reg, now_ms) >= 0))
-        apply_retry_after(reg, rsp->retry_after_s, now_ms);
+    if (rsp->status && rsp->has_retry_after) {
+        /* A 503's (not above Timer F) keeps the P-CSCF: its wait; any
+         * other: the bars, or with none known, the wait itself. */
+        if (rsp->status == 503 || !reg->n_pcscf)
+            apply_retry_after(reg, rsp->retry_after_s, now_ms);
+        else
+            wait_bars(reg, now_ms);
+    }
     LOG_WRN(IMS, "IMS REGISTER %s (status %d, %s), initial registration in "
             "%llu ms", rsp->status ? "rejected" : "unanswered", rsp->status,
             ims_reg_class_name(reg->loss.cls),
@@ -1676,7 +1700,7 @@ enum ims_reg_event ims_reg_invalidate(struct ims_registration *reg,
              * header field" (5987): with no other P-CSCF, not before it. */
             after_flow_failure(reg, now_ms, false,
                                now_ms + (uint64_t)why->retry_after_s * 1000u);
-            if (!next_at_once(reg, now_ms))
+            if (!next_at_once(reg, now_ms) && !reg->n_pcscf)
                 apply_retry_after(reg, why->retry_after_s, now_ms);
             break;
         default:

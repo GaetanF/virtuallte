@@ -3484,6 +3484,20 @@ static void test_503_retry_after_marks_pcscf_unavailable(void)
         assert(ims_reg_tick(&reg, at) == IMS_REG_EV_SEND && in_use(&reg, PB));
     }
 
+    /* The other order: A's Timer F (marked, no bar), then B's 503 with
+     * Retry-After 600 (barred): every one marked, only B barred; after
+     * the retry delay, A, not 600 s later. */
+    {
+        struct ims_reg_response tf = timer_f(true);
+
+        start_with_list(&reg, ABC, 2, 0);
+        assert(ims_reg_on_response(&reg, &tf, 32000) == IMS_REG_EV_FAILED);
+        assert(ims_reg_tick(&reg, 32000) == IMS_REG_EV_SEND && in_use(&reg, PB));
+        assert(answer_ra(&reg, 503, 600, 32100) == IMS_REG_EV_FAILED);
+        assert(ims_reg_next_deadline(&reg, &at) && at == 32100 + 60000);
+        assert(ims_reg_tick(&reg, at) == IMS_REG_EV_SEND && in_use(&reg, PA));
+    }
+
     /* One P-CSCF: not before the Retry-After (the shortest draw: exactly). */
     start_with_list(&reg, ABC, 1, 0);
     assert(answer_ra(&reg, 503, 600, 100) == IMS_REG_EV_FAILED);
@@ -3570,6 +3584,22 @@ static void test_retry_after_4xx_other_pcscf_allowed(void)
            !pcscf_of(&reg, PA)->tried);
     assert(ims_reg_next_deadline(&reg, &at) && at == 30000);
     assert(ims_reg_tick(&reg, at) == IMS_REG_EV_SEND && in_use(&reg, PA));
+    /* A refresh answered so: the binding lost, the same bar on the
+     * P-CSCF used, the initial registration via B after the delay. */
+    {
+        struct ims_reg_response ok = response(200, 3600);
+        uint64_t t;
+
+        start_with_list(&reg, ABC, 2, 0);
+        assert(ims_reg_on_response(&reg, &ok, 0) == IMS_REG_EV_REGISTERED);
+        t = reg.refresh_at_ms;
+        assert(ims_reg_tick(&reg, t) == IMS_REG_EV_SEND);
+        assert(answer_ra(&reg, 404, 3600, t) == IMS_REG_EV_FAILED);
+        assert(!ims_reg_is_registered(&reg));
+        assert(pcscf_of(&reg, PA)->held_until_ms == t + 3600000);
+        assert(ims_reg_next_deadline(&reg, &at) && at == t + 30000);
+        assert(ims_reg_tick(&reg, at) == IMS_REG_EV_SEND && in_use(&reg, PB));
+    }
     printf("test_retry_after_4xx_other_pcscf_allowed: ok\n");
 }
 
