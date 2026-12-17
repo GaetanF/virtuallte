@@ -26,6 +26,9 @@
 #include <sys/time.h>
 #include <time.h>
 #include <unistd.h>
+#if defined(__APPLE__)
+#include <mach/mach.h>
+#endif
 
 /* One USIM registry, lock and state tree for the whole run (S3-5d): each
  * subscriber's USIM is provisioned there before its bridge starts, since
@@ -5422,6 +5425,927 @@ static void test_no_nas_from_ims(void)
     printf("  no 5GMM procedure from the IMS recovery ok\n");
 }
 
+/* ------------------------------------------------------------------------ */
+/* IMS recovery scenarios through the bridge                                 */
+/* ------------------------------------------------------------------------ */
+/*
+ * The IMS service runs on the real monotonic clock (ims_service_now_ms):
+ * lifetimes, refreshes and the return's spread are real seconds here, and
+ * the peer's transaction times (test_now_ms) are on that same clock. The
+ * radio loss is the gNB going silent until the UE's link is LOST (2 s
+ * heartbeat timeout, real too).
+ */
+
+static const uint8_t k_sc_pcscf_a[4] = { 10, 0, 0, 9 };
+static const uint8_t k_sc_pcscf_b[4] = { 10, 0, 0, 10 };
+
+static bool regsub_up(const struct loopback *lb)
+{
+    (void)lb;
+    return ims_info().regsub_active;
+}
+
+/* A UE whose core knows it when it comes back (update and Service Request
+ * answered), its IMS registered via P-CSCF A for `expires_s` and its reg
+ * event subscription up (one REGISTER, one SUBSCRIBE). conf: start_ue's. */
+static void sc_start(struct loopback *lb, struct sip_peer *peer,
+                     unsigned expires_s, const char *conf)
+{
+    static const uint8_t ue_ims_ip[4] = { 10, 0, 0, 1 };   /* the Accept's */
+
+    lb->accept_guti = lb->update_known = lb->answer_sr = true;
+    peer_init_detached(peer, ims_peer_deliver, lb);
+    memcpy(peer->ue_ip, ue_ims_ip, 4);
+    memcpy(peer->pcscf_ip, k_sc_pcscf_a, 4);
+    peer_script(peer, &(struct peer_rule){ .method = "REGISTER",
+                                            .act = PEER_ACT_ACCEPT,
+                                            .expires_s = expires_s });
+    lb->ims_peer = peer;
+    start_ue(lb, conf);
+    assert(loopback_pump(lb, 10000, both_up));
+    send_mod_command_pcscf(lb, k_sc_pcscf_a);
+    assert(loopback_pump(lb, 5000, ims_registered_on_bridge));
+    assert(loopback_pump(lb, 3000, regsub_up));
+    assert(peer_count(peer, "REGISTER") == 1 &&
+           peer_count(peer, "SUBSCRIBE") == 1);
+}
+
+static void sc_end(struct loopback *lb)
+{
+    lb->ims_peer = NULL;
+    state_bridge_shutdown_default();
+    close(lb->fd);
+}
+
+static bool ims_access_unavailable(const struct loopback *lb)
+{
+    (void)lb;
+    return !ims_info().access.available;
+}
+
+static bool ims_access_available(const struct loopback *lb)
+{
+    (void)lb;
+    return ims_info().access.available;
+}
+
+/* The radio lost (no cell) and the IMS service told so, then extra_ms more
+ * of silence. */
+static void sc_lose(struct loopback *lb, uint64_t extra_ms,
+                    struct ue_engine_snapshot *snap)
+{
+    lose_the_gnb(lb, 0, snap);
+    assert(loopback_pump(lb, 1000, ims_access_unavailable));
+    if (extra_ms)
+        (void)loopback_pump(lb, extra_ms, NULL);
+    assert(state_bridge_get_snapshot(snap) == 0);
+}
+
+static int g_sc_want_updates;
+
+static bool sc_update_settled(const struct loopback *lb)
+{
+    struct ue_engine_snapshot snap;
+
+    if (lb->reg_updates + lb->sr_accepts < g_sc_want_updates ||
+        state_bridge_get_snapshot(&snap) != 0)
+        return false;
+    return snap.mm_state == UE_MM_REGISTERED_HOME &&
+           snap.mm_substate == UE_MM_SUB_NORMAL_SERVICE;
+}
+
+/* The gNB back: the registration update (or, with signalling pending, the
+ * Service Request) accepted, normal service, the IMS service told the
+ * access is back. With `release`, the network then releases the
+ * connection after the update, as a core does after an update with no
+ * follow-on request and no Uplink data status: the UE is then idle, and
+ * uplink data it has asks for its user plane with a Service Request.
+ * Without, the connection stays (T3540 runs) and the next loss is one in
+ * 5GMM-CONNECTED again. Returns test_now_ms() when the gNB answered
+ * again. */
+static uint64_t sc_back_with(struct loopback *lb, bool release)
+{
+    static const uint8_t rrc_release[] = { 0x10, 0x00 };
+    uint64_t at = test_now_ms();
+    int updates = lb->reg_updates;
+
+    g_sc_want_updates = lb->reg_updates + lb->sr_accepts + 1;
+    lb->silent = false;
+    lb->setup = lb->setup_complete = false;
+    assert(loopback_pump(lb, 5000, sc_update_settled));
+    if (release && lb->reg_updates > updates) {
+        send_rrc(lb->fd, &lb->ue, UE_RRC_CHANNEL_DL_DCCH, rrc_release,
+                 sizeof(rrc_release));
+        lb->setup = lb->setup_complete = false;
+    }
+    assert(loopback_pump(lb, 1000, ims_access_available));
+    return at;
+}
+
+static uint64_t sc_back(struct loopback *lb)
+{
+    return sc_back_with(lb, true);
+}
+
+/* Pump until the monotonic clock reads `at` (test_now_ms()). */
+static void sc_pump_until(struct loopback *lb, uint64_t at)
+{
+    uint64_t now = test_now_ms();
+
+    if (now < at)
+        (void)loopback_pump(lb, at - now, NULL);
+}
+
+static int g_sc_want_regs;
+
+static bool sc_regs_reached(const struct loopback *lb)
+{
+    return peer_count(lb->ims_peer, "REGISTER") >= g_sc_want_regs;
+}
+
+static bool sc_regs_registered(const struct loopback *lb)
+{
+    return sc_regs_reached(lb) && state_bridge_ims_registered();
+}
+
+static void expect_levels_idle(const struct ims_service_reg_info *i)
+{
+    assert(i->levels.level == IMS_LEVEL_NONE && i->levels.c1 == 0 &&
+           i->levels.c2 == 0 && i->levels.c3 == 0 && i->levels.c4 == 0);
+}
+
+/* The Internet session as `before` had it: the same session, generation,
+ * address configuration, DNN and wish, no request on its PSI since. */
+static void expect_internet_untouched(const struct loopback *lb,
+                                      const struct ue_engine_snapshot *before,
+                                      int internet_requests)
+{
+    struct ue_engine_snapshot now;
+
+    assert(state_bridge_get_snapshot(&now) == 0);
+    assert(lb->internet && lb->internet_est == 1 &&
+           lb->internet_requests == internet_requests);
+    assert(now.sm_state == UE_SM_ACTIVE &&
+           now.host_session_gen == before->host_session_gen &&
+           now.session_id == before->session_id &&
+           now.host_ip_gen == before->host_ip_gen &&
+           now.host_desired == before->host_desired &&
+           !strcmp(now.active_dnn, before->active_dnn));
+}
+
+/*
+ * A short radio loss with the IMS PDU session kept: the registration, its
+ * generation (what +CIREG reports from) and the reg event subscription stay
+ * through the loss and after the return; no REGISTER and nothing else is
+ * sent, past the return's spread too; the recovery levels never move; no
+ * 5GSM procedure for the IMS session.
+ */
+static void test_short_radio_loss_keeps_ims_registration(void)
+{
+    static struct sip_peer peer;
+    struct loopback lb = { .seq = 1, .sub = &default_subscriber,
+                           .auth_failure_cause = -1 };
+    struct ue_engine_snapshot before, snap;
+    struct ims_service_reg_info i;
+    uint32_t gen0, gen;
+
+    sc_start(&lb, &peer, 3600, NULL);
+    assert(state_bridge_ims_registration(&gen0));
+    assert(state_bridge_get_snapshot(&before) == 0);
+    sc_lose(&lb, 500, &snap);
+    assert(snap.ims_pdu_active &&
+           snap.ims_session_gen == before.ims_session_gen);
+    assert(state_bridge_ims_registration(&gen) && gen == gen0);
+    (void)sc_back(&lb);
+    /* Past the return's spread (0..2 s): anything owed would have left. */
+    (void)loopback_pump(&lb, 2500, NULL);
+    i = ims_info();
+    printf("  short loss: registered %d, generation %u -> %u, outages %u, "
+           "%d REGISTER(s), %d request(s) in all\n", (int)i.registered,
+           (unsigned)gen0, (unsigned)i.generation, i.access_outages,
+           peer_count(&peer, "REGISTER"), peer_count(&peer, NULL));
+    assert(state_bridge_ims_registration(&gen) && gen == gen0);
+    assert(i.registered && i.generation == gen0 && i.regsub_active);
+    assert(i.access.available && i.access_outages == 1);
+    expect_levels_idle(&i);
+    assert(peer_count(&peer, "REGISTER") == 1 &&
+           peer_count(&peer, "SUBSCRIBE") == 1 && peer_count(&peer, NULL) == 2);
+    assert(state_bridge_get_snapshot(&snap) == 0 && snap.ims_pdu_active &&
+           snap.ims_session_gen == before.ims_session_gen);
+    assert(lb.ims_requests == 1 && lb.releases == 0);
+    sc_end(&lb);
+    printf("  a short radio loss keeps the IMS registration ok\n");
+}
+
+/*
+ * The IMS PDU session, its address and P-CSCF unchanged over a loss: the
+ * refresh that falls due during the loss is held (nothing reaches the
+ * P-CSCF before the return) and leaves at the return, within its spread
+ * (0..2 s), as a new transaction of the same registration (same Call-ID,
+ * CSeq + 1); once, and nothing else follows. The registration never drops.
+ */
+static void test_refresh_due_in_loss_sent_once_on_return(void)
+{
+    static struct sip_peer peer;
+    struct loopback lb = { .seq = 1, .sub = &default_subscriber,
+                           .auth_failure_cause = -1 };
+    struct ue_engine_snapshot snap;
+    struct peer_txn t0, t1;
+    uint64_t due, ret, back;
+    uint32_t gen0;
+    int srs;
+
+    /* 14 s granted: the refresh at half of it, 7 s after the 200. */
+    sc_start(&lb, &peer, 14, NULL);
+    assert(state_bridge_ims_registration(&gen0));
+    assert(peer_txn(&peer, "REGISTER", 0, &t0) == 0 && t0.answer == 200);
+    due = t0.last_ms + 7000;
+    sc_lose(&lb, 0, &snap);
+    /* Lost before the refresh falls due, with a margin. */
+    assert(test_now_ms() + 500 < due);
+    sc_pump_until(&lb, due + 800);
+    assert(peer_count(&peer, "REGISTER") == 1 && state_bridge_ims_registered());
+    srs = lb.service_requests;
+    ret = sc_back(&lb);
+    back = test_now_ms();
+    /* What the update after the connection failure carried: the PDU
+     * session status, and an Uplink data status naming only the sessions
+     * whose uplink was latched when it left (the IMS one if the refresh was
+     * handed over before it, within the spread; else none). TS 24.501
+     * §5.5.1.3.2 (24501.txt:8037) wants it to name also the sessions whose
+     * user plane was up before the failure (the Internet one, PSI 1, here
+     * too); it does not today, so a user plane not named comes back only
+     * through a Service Request after the network's release (or T3540's
+     * end). */
+    printf("  the update: type %d, PDU session status 0x%04x, Uplink data "
+           "status %d\n", lb.last_rr.reg_type, lb.last_rr.pdu_status,
+           lb.last_rr.ul_status);
+    assert(lb.last_rr.seen && lb.last_rr.reg_type == 2 &&
+           lb.last_rr.pdu_status >= 0);
+    assert(lb.last_rr.ul_status == -1 ||
+           lb.last_rr.ul_status == (1 << lb.ims_psi));
+    g_sc_want_regs = 2;
+    assert(loopback_pump(&lb, 2000 + 4000 + 1000, sc_regs_reached));
+    assert(peer_txn(&peer, "REGISTER", 1, &t1) == 0);
+    printf("  refresh due %llu ms before the return: at the P-CSCF %lld ms "
+           "after the update, Call-ID %s, CSeq %u -> %u, %u datagram(s), %d "
+           "Service Request(s)\n", (unsigned long long)(ret - due),
+           (long long)t1.first_ms - (long long)back,
+           strcmp(t0.call_id, t1.call_id) ? "new" : "same", t0.cseq, t1.cseq,
+           t1.sends, lb.service_requests - srs);
+    /* Handed over within the spread (0..2 s) of the access's return; the
+     * update left the UE idle, so its datagram waits for the Service
+     * Request it asks for, and reaches the P-CSCF with a retransmission
+     * (RFC 3261 T1 500 ms: at most 3.5 s after the first). */
+    assert(t1.first_ms >= ret && t1.first_ms <= back + 2000 + 3500 + 500);
+    assert(lb.service_requests <= srs + 1);
+    assert(!strcmp(t0.call_id, t1.call_id) && t1.cseq == t0.cseq + 1 &&
+           strcmp(t0.branch, t1.branch) != 0);
+    /* Once: past another spread, nothing more. */
+    (void)loopback_pump(&lb, 2500, NULL);
+    assert(peer_count(&peer, "REGISTER") == 2 &&
+           peer_answered(&peer, "REGISTER", 200) == 2);
+    assert(peer_count(&peer, "SUBSCRIBE") == 1 && peer_count(&peer, NULL) == 3);
+    assert(state_bridge_ims_registered() && ims_info().generation == gen0);
+    {
+        struct ims_service_reg_info i = ims_info();
+
+        expect_levels_idle(&i);
+        assert(i.access_outages == 1);
+    }
+    sc_end(&lb);
+    printf("  a refresh due in a loss is sent once at the return ok\n");
+}
+
+/*
+ * The binding expires during the loss: no longer registered from its
+ * expiry (loss EXPIRED, no failure counted), nothing sent into the loss;
+ * at the return, an initial registration (new Call-ID, CSeq 1) and a new
+ * reg event subscription, on the same IMS PDU session (no 5GSM).
+ * With IMS disabled during the loss: nothing is restored at the return, no
+ * REGISTER, no IMS session asked again.
+ */
+static void binding_expires_in_loss(bool disable)
+{
+    static struct sip_peer peer;
+    struct loopback lb = { .seq = 1, .sub = &default_subscriber,
+                           .auth_failure_cause = -1 };
+    struct ue_engine_snapshot snap;
+    struct ims_service_reg_info i;
+    struct peer_txn t0, t1;
+    uint64_t expiry, ret;
+
+    /* A short retry delay (base 100 ms), taken at the start. */
+    ims_reg_test_set_backoff(100, 1000);
+    /* 10 s granted: the refresh due 5 s after the 200, the expiry at 10. */
+    sc_start(&lb, &peer, 10, NULL);
+    ims_reg_test_set_backoff(0, 0);
+    assert(peer_txn(&peer, "REGISTER", 0, &t0) == 0 && t0.answer == 200);
+    expiry = t0.last_ms + 10000;
+    sc_lose(&lb, 0, &snap);
+    assert(test_now_ms() + 500 < t0.last_ms + 5000);
+    if (disable) {
+        assert(state_bridge_test_set_ims_enabled(false) == 0);
+        for (int k = 0; k < 100 && ims_info().wanted; k++)
+            (void)loopback_pump(&lb, 20, NULL);
+        assert(!ims_info().wanted);
+    }
+    sc_pump_until(&lb, expiry + 500);
+    i = ims_info();
+    printf("  expiry in the loss%s: registered %d, loss %d, failures %u, "
+           "%d REGISTER(s)\n", disable ? " (IMS disabled)" : "",
+           (int)i.registered, (int)i.loss.reason, i.failures,
+           peer_count(&peer, "REGISTER"));
+    assert(!i.registered && !state_bridge_ims_registered());
+    assert(peer_count(&peer, "REGISTER") == 1);
+    if (!disable)
+        assert(i.loss.reason == IMS_REG_LOSS_EXPIRED && i.failures == 0);
+    ret = sc_back(&lb);
+    if (disable) {
+        struct ue_engine_diag d;
+
+        (void)loopback_pump(&lb, 3000, NULL);
+        i = ims_info();
+        assert(state_bridge_get_snapshot(&snap) == 0);
+        assert(state_bridge_get_diag(&d) == 0);
+        printf("  IMS disabled: %d REGISTER(s), %d IMS request(s), %d "
+               "release(s), IMS session %s, re-arm %s\n",
+               peer_count(&peer, "REGISTER"), lb.ims_requests, lb.releases,
+               snap.ims_pdu_active ? "up" : "down",
+               d.own[1].rearm_set ? "set" : "none");
+        assert(!i.registered && peer_count(&peer, "REGISTER") == 1 &&
+               peer_count(&peer, "SUBSCRIBE") == 1 &&
+               peer_count(&peer, NULL) == 2);
+        /* The IMS session released by the UE at the return, never asked
+         * again; no re-arm, no level. */
+        assert(lb.ims_requests == 1 && lb.releases == 1 &&
+               !snap.ims_pdu_active && !d.own[1].rearm_set);
+        expect_levels_idle(&i);
+        sc_end(&lb);
+        return;
+    }
+    g_sc_want_regs = 2;
+    assert(loopback_pump(&lb, 4000, sc_regs_registered));
+    assert(peer_txn(&peer, "REGISTER", 1, &t1) == 0);
+    printf("  initial registration %lld ms after the return, CSeq %u\n",
+           (long long)t1.first_ms - (long long)ret, t1.cseq);
+    assert(t1.first_ms >= ret && strcmp(t0.call_id, t1.call_id) != 0 &&
+           t1.cseq == 1 && t1.answer == 200);
+    assert(loopback_pump(&lb, 3000, regsub_up));
+    assert(peer_count(&peer, "SUBSCRIBE") == 2);
+    (void)loopback_pump(&lb, 500, NULL);
+    assert(peer_count(&peer, "REGISTER") == 2);
+    assert(lb.ims_requests == 1 && lb.releases == 0);
+    sc_end(&lb);
+}
+
+static void test_binding_expired_in_loss_registers_initially(void)
+{
+    binding_expires_in_loss(false);
+    printf("  a binding expired in a loss: initial registration at the "
+           "return ok\n");
+}
+
+static void test_binding_expired_in_loss_ims_disabled_nothing_restored(void)
+{
+    binding_expires_in_loss(true);
+    printf("  IMS disabled: nothing restored at the return ok\n");
+}
+
+/*
+ * A Modification Command whose P-CSCF list no longer holds the one in use
+ * (P-CSCF restoration, 24229a.txt:23798-23803): an initial registration
+ * (new Call-ID, CSeq 1) via the new list's first P-CSCF, at once; nothing
+ * more to the old one (no de-REGISTER); the IMS PDU session and the
+ * Internet session untouched.
+ */
+static void test_pcscf_change_through_the_bridge_registers_initially(void)
+{
+    static struct sip_peer peer;
+    struct loopback lb = { .seq = 1, .sub = &default_subscriber,
+                           .auth_failure_cause = -1 };
+    struct ue_engine_snapshot before, after;
+    struct ims_service_reg_info i;
+    struct peer_txn t0, t1;
+    int internet_requests;
+
+    sc_start(&lb, &peer, 3600, NULL);
+    assert(state_bridge_get_snapshot(&before) == 0);
+    internet_requests = lb.internet_requests;
+    send_mod_command_pcscf(&lb, k_sc_pcscf_b);
+    g_sc_want_regs = 2;
+    assert(loopback_pump(&lb, 3000, sc_regs_registered));
+    assert(peer_txn(&peer, "REGISTER", 0, &t0) == 0);
+    assert(peer_txn(&peer, "REGISTER", 1, &t1) == 0);
+    assert(!memcmp(t1.dst_ip, k_sc_pcscf_b, 4) && t1.cseq == 1 &&
+           strcmp(t0.call_id, t1.call_id) != 0 && t1.answer == 200);
+    (void)loopback_pump(&lb, 500, NULL);
+    i = ims_info();
+    assert(i.pcscf_in_use && !memcmp(i.pcscf_used, k_sc_pcscf_b, 4));
+    /* To A: its REGISTER and SUBSCRIBE, nothing since. */
+    assert(peer_count_to(&peer, NULL, k_sc_pcscf_a) == 2);
+    assert(state_bridge_get_snapshot(&after) == 0);
+    assert(after.ims_pdu_active &&
+           after.ims_session_gen == before.ims_session_gen);
+    assert(lb.ims_requests == 1 && lb.releases == 0);
+    expect_internet_untouched(&lb, &before, internet_requests);
+    sc_end(&lb);
+    printf("  a P-CSCF list without the current one: initial registration "
+           "to the new one ok\n");
+}
+
+static int g_sc_want_ims;
+
+static bool sc_ims_established(const struct loopback *lb)
+{
+    return lb->ims_requests >= g_sc_want_ims && lb->ims;
+}
+
+/*
+ * The network releases the only IMS PDU session: the UE establishes it
+ * again (5GSM), its P-CSCF comes with it and an initial registration
+ * follows (new Call-ID, CSeq 1); the Internet session is never touched:
+ * the same session, generation, address configuration, no request on its
+ * PSI, no data-path indication to the host; no 5GMM procedure.
+ */
+static void test_ims_pdu_loss_recovered_by_5gsm_internet_untouched(void)
+{
+    static struct sip_peer peer;
+    struct loopback lb = { .seq = 1, .sub = &default_subscriber,
+                           .auth_failure_cause = -1 };
+    struct ue_engine_snapshot before, after;
+    struct peer_txn t0, t1;
+    int internet_requests, regs;
+
+    sc_start(&lb, &peer, 3600, NULL);
+    (void)loopback_pump(&lb, 100, NULL);
+    (void)drain_indications(NULL, 0);
+    assert(state_bridge_get_snapshot(&before) == 0);
+    internet_requests = lb.internet_requests;
+    regs = lb.registration_requests;
+    send_network_release(&lb, lb.ims_psi, 36);
+    lb.ims = false;
+    g_sc_want_ims = lb.ims_requests + 1;
+    assert(loopback_pump(&lb, 10000, sc_ims_established));
+    for (int k = 0; k < 200; k++) {
+        assert(state_bridge_get_snapshot(&after) == 0);
+        if (after.ims_pdu_active &&
+            after.ims_session_gen == before.ims_session_gen + 1)
+            break;
+        (void)loopback_pump(&lb, 20, NULL);
+    }
+    printf("  IMS session released by the network: %d IMS request(s), "
+           "generation %u -> %u, active %d\n", lb.ims_requests,
+           (unsigned)before.ims_session_gen, (unsigned)after.ims_session_gen,
+           (int)after.ims_pdu_active);
+    assert(after.ims_pdu_active &&
+           after.ims_session_gen == before.ims_session_gen + 1);
+    send_mod_command_pcscf(&lb, k_sc_pcscf_a);
+    g_sc_want_regs = 2;
+    assert(loopback_pump(&lb, 5000, sc_regs_registered));
+    assert(peer_txn(&peer, "REGISTER", 0, &t0) == 0);
+    assert(peer_txn(&peer, "REGISTER", 1, &t1) == 0);
+    assert(strcmp(t0.call_id, t1.call_id) != 0 && t1.cseq == 1 &&
+           t1.answer == 200);
+    (void)loopback_pump(&lb, 500, NULL);
+    assert(lb.ims_requests == 2 && peer_count(&peer, "REGISTER") == 2);
+    expect_internet_untouched(&lb, &before, internet_requests);
+    assert_no_connectivity_indication();
+    assert(lb.registration_requests == regs && lb.dereg_requests == 0);
+    sc_end(&lb);
+    printf("  the IMS session lost: recovered by 5GSM, the Internet "
+           "session untouched ok\n");
+}
+
+/* ---- calls through the bridge ---- */
+
+static const char k_sc_voice_conf[] = "[voice]\nenabled = true\n";
+#define SC_RTP_PORT 50000
+static const char k_sc_sdp[] =
+    "v=0\r\no=- 1 1 IN IP4 10.0.0.9\r\ns=-\r\nc=IN IP4 10.0.0.9\r\nt=0 0\r\n"
+    "m=audio 50000 RTP/AVP 8 101\r\na=rtpmap:8 PCMA/8000\r\n"
+    "a=rtpmap:101 telephone-event/8000\r\na=fmtp:101 0-15\r\na=ptime:20\r\n"
+    "a=sendrecv\r\n";
+
+/* RTP datagrams of the call that reached the P-CSCF's side; its RTCP (the
+ * next port) is taken too, so that neither counts as SIP. */
+static int g_sc_rtp;
+
+static int sc_count_rtp(void *ud, const struct ims_udp_packet *udp)
+{
+    (void)ud;
+    if (udp->dst_port != SC_RTP_PORT && udp->dst_port != SC_RTP_PORT + 1)
+        return 0;
+    if (udp->dst_port == SC_RTP_PORT)
+        g_sc_rtp++;      /* the test thread only (loopback_step) */
+    return 1;
+}
+
+static bool sc_call(uint32_t id, struct ims_call_info *out)
+{
+    struct ims_call_info list[4];
+    size_t n = state_bridge_voice_list(list, 4, NULL);
+
+    for (size_t k = 0; k < n; k++)
+        if (list[k].id == id) {
+            *out = list[k];
+            return true;
+        }
+    return false;
+}
+
+static uint32_t g_sc_call_id;
+static enum ims_call_state g_sc_call_state;
+
+static bool sc_call_in_state(const struct loopback *lb)
+{
+    struct ims_call_info c;
+
+    (void)lb;
+    return sc_call(g_sc_call_id, &c) && c.state == g_sc_call_state;
+}
+
+static bool sc_invite_seen(const struct loopback *lb)
+{
+    return peer_count(lb->ims_peer, "INVITE") >= 1;
+}
+
+/* An MO call made ACTIVE through the bridge: its INVITE answered 200 with
+ * an SDP offer's answer, ACKed. */
+static uint32_t sc_call_active(struct loopback *lb, struct sip_peer *peer)
+{
+    struct peer_msg m;
+    uint32_t id = 0;
+
+    while (peer_wait(peer, NULL, 0, &m) == 0)
+        ;                                   /* what came before */
+    peer->raw_hook = sc_count_rtp;
+    assert(state_bridge_voice_dial("+33611223344", &id) == 0);
+    assert(loopback_pump(lb, 3000, sc_invite_seen));
+    assert(peer_wait(peer, "INVITE ", 0, &m) == 0);
+    peer_respond(peer, &m, 200, "OK",
+                 "Contact: <sip:remote@10.0.0.9:5060>\r\n", "application/sdp",
+                 (const uint8_t *)k_sc_sdp, strlen(k_sc_sdp));
+    g_sc_call_id = id;
+    g_sc_call_state = IMS_CALL_ACTIVE;
+    assert(loopback_pump(lb, 3000, sc_call_in_state));
+    return id;
+}
+
+/* The call's RTP reaches the P-CSCF's side within `ms`: at least `n` more
+ * datagrams. */
+static bool sc_rtp_flows(struct loopback *lb, uint64_t ms, int n)
+{
+    int before = g_sc_rtp;
+    uint64_t end = test_now_ms() + ms;
+
+    while (test_now_ms() < end && g_sc_rtp - before < n)
+        (void)loopback_pump(lb, 20, NULL);
+    return g_sc_rtp - before >= n;
+}
+
+struct sc_sip_counts {
+    int invite, bye, cancel, all;
+};
+
+static struct sc_sip_counts sc_counts(struct sip_peer *p)
+{
+    return (struct sc_sip_counts){ peer_count(p, "INVITE"),
+                                   peer_count(p, "BYE"),
+                                   peer_count(p, "CANCEL"),
+                                   peer_count(p, NULL) };
+}
+
+/*
+ * A radio loss during an ACTIVE call, the IMS PDU session kept, no request
+ * of the call in flight: the call stays ACTIVE through the loss, and its
+ * audio leaves again after the return (the user plane comes back with the
+ * Service Request the latched RTP asks for); the registration stays; no
+ * SIP is sent for the call or anything else.
+ */
+static void test_call_kept_across_short_radio_loss_audio_resumes(void)
+{
+    static struct sip_peer peer;
+    struct loopback lb = { .seq = 1, .sub = &default_subscriber,
+                           .auth_failure_cause = -1 };
+    struct ue_engine_snapshot snap;
+    struct sc_sip_counts before, after;
+    struct ims_call_info c;
+    uint32_t id, gen0, gen;
+    uint64_t ret;
+    int rtp_lost;
+
+    sc_start(&lb, &peer, 3600, k_sc_voice_conf);
+    assert(state_bridge_voice_enabled());
+    assert(state_bridge_ims_registration(&gen0));
+    id = sc_call_active(&lb, &peer);
+    assert(sc_rtp_flows(&lb, 1000, 10));
+    before = sc_counts(&peer);
+    sc_lose(&lb, 1000, &snap);
+    assert(snap.ims_pdu_active);
+    assert(sc_call(id, &c) && c.state == IMS_CALL_ACTIVE &&
+           c.end_reason == IMS_CALL_END_NONE);
+    rtp_lost = g_sc_rtp;
+    ret = sc_back(&lb);
+    assert(g_sc_rtp == rtp_lost || g_sc_rtp > rtp_lost);
+    assert(sc_rtp_flows(&lb, 4000, 25));
+    printf("  call across a loss: kept, audio again %lld ms after the "
+           "return, %d Service Request(s)\n",
+           (long long)test_now_ms() - (long long)ret, lb.service_requests);
+    assert(sc_call(id, &c) && c.state == IMS_CALL_ACTIVE &&
+           c.end_reason == IMS_CALL_END_NONE);
+    after = sc_counts(&peer);
+    printf("  SIP at the P-CSCF before the loss %d, after the return %d "
+           "(INVITE %d, BYE %d, CANCEL %d)\n", before.all, after.all,
+           after.invite, after.bye, after.cancel);
+    assert(after.invite == 1 && after.bye == 0 && after.cancel == 0 &&
+           after.all == before.all);
+    assert(state_bridge_ims_registration(&gen) && gen == gen0);
+    sc_end(&lb);
+    printf("  a call across a short radio loss is kept, its audio resumes "
+           "ok\n");
+}
+
+static bool sc_not_registered(const struct loopback *lb)
+{
+    (void)lb;
+    return !state_bridge_ims_registered();
+}
+
+/*
+ * A re-REGISTER sent before the cut (the P-CSCF has it, its answer is
+ * lost with the radio): its Timer F runs through the loss, neither
+ * suspended nor restarted, and ends it at 64*T1 after its first send,
+ * while no cell is available. TS 24.229 §5.1.1.4.1 then applies: the
+ * flow's dialogs stop with no further SIP (the ACTIVE call released
+ * "flow_failed", cause 38, no BYE, no CANCEL), the registration is lost;
+ * at the return an initial registration (new Call-ID, CSeq 1). The call
+ * is never dialled again.
+ */
+static void test_rereg_timer_f_in_loss_ends_call_without_bye(void)
+{
+    /* T1 80 ms: Timer F 5120 ms, after the loss is confirmed (2..3.5 s). */
+    static const struct ims_sip_test_timers scaled = {
+        .t1_ms = 80, .t2_ms = 640, .timeout_ms = 64 * 80,
+    };
+    static struct sip_peer peer;
+    struct loopback lb = { .seq = 1, .sub = &default_subscriber,
+                           .auth_failure_cause = -1 };
+    struct ue_engine_snapshot snap;
+    struct ims_service_reg_info i;
+    struct sc_sip_counts n;
+    struct ims_call_info c;
+    struct peer_txn t0, tr, t2;
+    uint64_t lost_at, ret;
+    uint32_t id;
+
+    ims_sip_engine_test_set_timers(&scaled);
+    ims_reg_test_set_backoff(100, 1000);
+    /* 12 s granted: the refresh 6 s after the 200. */
+    sc_start(&lb, &peer, 12, k_sc_voice_conf);
+    ims_reg_test_set_backoff(0, 0);
+    peer_script_clear(&peer);
+    peer_script(&peer, &(struct peer_rule){ .method = "REGISTER", .count = 1,
+                                             .act = PEER_ACT_SILENT });
+    peer_script(&peer, &(struct peer_rule){ .method = "REGISTER",
+                                             .act = PEER_ACT_ACCEPT,
+                                             .expires_s = 3600 });
+    id = sc_call_active(&lb, &peer);
+    assert(sc_rtp_flows(&lb, 1000, 10));
+    /* The refresh reaches the P-CSCF: the radio goes at once. */
+    g_sc_want_regs = 2;
+    assert(loopback_pump(&lb, 8000, sc_regs_reached));
+    lb.silent = true;
+    assert(peer_txn(&peer, "REGISTER", 0, &t0) == 0);
+    assert(peer_txn(&peer, "REGISTER", 1, &tr) == 0);
+    assert(!strcmp(t0.call_id, tr.call_id) && tr.cseq == t0.cseq + 1);
+    sc_lose(&lb, 0, &snap);
+    assert(state_bridge_ims_registered() &&
+           test_now_ms() < tr.first_ms + scaled.timeout_ms);
+    assert(loopback_pump(&lb, scaled.timeout_ms + 2000, sc_not_registered));
+    lost_at = test_now_ms();
+    i = ims_info();
+    printf("  refresh at the P-CSCF, then the cut: registration lost %lld "
+           "ms after its first send, access %s, loss %d\n",
+           (long long)lost_at - (long long)tr.first_ms,
+           i.access.available ? "up" : "down", (int)i.loss.reason);
+    /* At its Timer F, neither earlier nor held for the loss. */
+    assert(lost_at >= tr.first_ms + scaled.timeout_ms - 100 &&
+           lost_at <= tr.first_ms + scaled.timeout_ms + 1000);
+    assert(!i.access.available && i.loss.reason == IMS_REG_LOSS_TIMEOUT &&
+           i.loss.on_register);
+    g_sc_call_state = IMS_CALL_RELEASED;
+    assert(loopback_pump(&lb, 500, sc_call_in_state));
+    assert(sc_call(id, &c));
+    printf("  call released: %s, cause %u\n",
+           ims_call_end_reason_name(c.end_reason), c.end_cause);
+    assert(c.end_reason == IMS_CALL_END_FLOW_FAILED && c.end_cause == 38);
+    ret = sc_back(&lb);
+    g_sc_want_regs = 3;
+    assert(loopback_pump(&lb, 6000, sc_regs_registered));
+    assert(peer_txn(&peer, "REGISTER", 2, &t2) == 0);
+    assert(t2.first_ms >= ret && strcmp(t2.call_id, t0.call_id) != 0 &&
+           t2.cseq == 1 && t2.answer == 200);
+    (void)loopback_pump(&lb, 1000, NULL);
+    n = sc_counts(&peer);
+    printf("  after the return: %d INVITE, %d BYE, %d CANCEL; RTP at the "
+           "P-CSCF stopped\n", n.invite, n.bye, n.cancel);
+    assert(n.invite == 1 && n.bye == 0 && n.cancel == 0);
+    assert(!sc_rtp_flows(&lb, 500, 1));
+    sc_end(&lb);
+    ims_sip_engine_test_set_timers(NULL);
+    printf("  a re-REGISTER's Timer F in a loss ends the call cleanly ok\n");
+}
+
+static bool sc_message_seen(const struct loopback *lb)
+{
+    return peer_count(lb->ims_peer, "MESSAGE") >= 1 &&
+           peer_count(lb->ims_peer, "INVITE") >= 1;
+}
+
+/*
+ * An MO SMS (MESSAGE) and an MO call (INVITE) in flight when the radio is
+ * lost, the P-CSCF silent: both transactions expire during the loss (64*T1,
+ * 3.2 s here), the SMS fails to its frontend, the call is released, the
+ * binding is lost (the requests left from the registered contact). At the
+ * return the initial registration follows, and nothing expired is sent
+ * again: one MESSAGE, one INVITE, ever.
+ */
+static void test_expired_requests_not_replayed_after_return(void)
+{
+    static const struct ims_sip_test_timers scaled = {
+        .t1_ms = 50, .t2_ms = 400, .timeout_ms = 64 * 50,
+    };
+    /* SUBMIT to +33611223344, "hi" */
+    static const uint8_t sms[] = { 0x00, 0x01, 0x00, 0x0b, 0x91, 0x33, 0x16,
+                                   0x21, 0x32, 0x43, 0xf4, 0x00, 0x00, 0x02,
+                                   0xe8, 0x34 };
+    static struct sip_peer peer;
+    struct loopback lb = { .seq = 1, .sub = &default_subscriber,
+                           .auth_failure_cause = -1 };
+    struct ue_engine_snapshot snap;
+    enum ims_sms_result res = IMS_SMS_RESULT_NONE;
+    struct ims_call_info c;
+    struct peer_txn t0, t1;
+    uint32_t ref = 0, id = 0;
+    bool done = false;
+    uint64_t ret;
+
+    ims_sip_engine_test_set_timers(&scaled);
+    ims_reg_test_set_backoff(100, 1000);
+    sc_start(&lb, &peer, 3600, k_sc_voice_conf);
+    ims_reg_test_set_backoff(0, 0);
+    peer_script(&peer, &(struct peer_rule){ .method = "MESSAGE",
+                                             .act = PEER_ACT_SILENT });
+    peer_script(&peer, &(struct peer_rule){ .method = "INVITE",
+                                             .act = PEER_ACT_SILENT });
+    assert(state_bridge_send_sms_ims(sms, sizeof(sms), &ref) == 0);
+    assert(state_bridge_voice_dial("+33611223344", &id) == 0);
+    assert(loopback_pump(&lb, 1000, sc_message_seen));
+    sc_lose(&lb, 2500, &snap);
+    assert(state_bridge_poll_sms_result(ref, &done, &res) == 0);
+    assert(sc_call(id, &c));
+    printf("  MESSAGE and INVITE in flight across the loss: SMS done %d "
+           "result %d, call %s (%u), registered %d\n", (int)done, (int)res,
+           ims_call_end_reason_name(c.end_reason), c.end_cause,
+           (int)state_bridge_ims_registered());
+    assert(done && res == IMS_SMS_RESULT_SEND_FAILED);
+    assert(c.state == IMS_CALL_RELEASED);
+    assert(!state_bridge_ims_registered() &&
+           ims_info().loss.reason == IMS_REG_LOSS_TIMEOUT);
+    ret = sc_back(&lb);
+    g_sc_want_regs = 2;
+    assert(loopback_pump(&lb, 6000, sc_regs_registered));
+    assert(peer_txn(&peer, "REGISTER", 0, &t0) == 0);
+    assert(peer_txn(&peer, "REGISTER", 1, &t1) == 0);
+    assert(t1.first_ms >= ret && strcmp(t0.call_id, t1.call_id) != 0 &&
+           t1.cseq == 1);
+    /* Past the new registration and its subscription: nothing again. */
+    (void)loopback_pump(&lb, 2500, NULL);
+    printf("  after the return: %d MESSAGE, %d INVITE, %d REGISTER\n",
+           peer_count(&peer, "MESSAGE"), peer_count(&peer, "INVITE"),
+           peer_count(&peer, "REGISTER"));
+    assert(peer_count(&peer, "MESSAGE") == 1 && peer_count(&peer, "INVITE") == 1);
+    assert(peer_count(&peer, "REGISTER") == 2 && peer_count(&peer, "BYE") == 0);
+    assert(state_bridge_voice_list(&c, 1, NULL) <= 1);
+    sc_end(&lb);
+    ims_sip_engine_test_set_timers(NULL);
+    printf("  expired requests are not sent again after the return ok\n");
+}
+
+/* The resident set of the process now, in KiB (0: not measurable): the
+ * current one, not the peak, which never falls. */
+static long sc_rss_kib(void)
+{
+#if defined(__APPLE__)
+    struct mach_task_basic_info info;
+    mach_msg_type_number_t n = MACH_TASK_BASIC_INFO_COUNT;
+
+    if (task_info(mach_task_self(), MACH_TASK_BASIC_INFO,
+                  (task_info_t)&info, &n) != KERN_SUCCESS)
+        return 0;
+    return (long)(info.resident_size / 1024);
+#else
+    long pages = 0, total = 0;
+    FILE *f = fopen("/proc/self/statm", "r");
+
+    if (!f)
+        return 0;
+    if (fscanf(f, "%ld %ld", &total, &pages) != 2)
+        pages = 0;
+    fclose(f);
+    return pages * (sysconf(_SC_PAGESIZE) / 1024);
+#endif
+}
+
+#define SC_CYCLES 20
+#define SC_RSS_GROWTH_MAX_KIB 256
+
+/*
+ * Twenty radio losses in 5GMM-CONNECTED and returns (each recovered by the
+ * registration update after the connection failure), the IMS PDU session
+ * kept, the binding long (3600 s, nothing due): each loss is seen by the IMS service (20
+ * outages, 40 access changes), and nothing restores what was never lost.
+ * Bounds asserted after every cycle and at the end: the recovery levels
+ * N1..N4 never leave 0 (no SIP failure, nothing to recover); one IMS PDU
+ * session establishment and no release (no IMS <-> 5GSM loop); one
+ * REGISTER, the initial one, and one SUBSCRIBE, the one its 2xx brings
+ * (a new registration would bring its own); the registration's generation
+ * unchanged; the Internet session untouched (same session, generation,
+ * address configuration, one establishment). The resident set grows by
+ * less than 256 KiB from cycle 5 to cycle 20 (the first ones are
+ * warm-up); asserted on macOS, printed on Linux.
+ */
+static void test_twenty_loss_cycles_bounded_no_loop(void)
+{
+    static struct sip_peer peer;
+    struct loopback lb = { .seq = 1, .sub = &default_subscriber,
+                           .auth_failure_cause = -1 };
+    struct ue_engine_snapshot before, snap;
+    struct ims_service_reg_info i;
+    int internet_requests, regs;
+    uint32_t gen0;
+    long rss5 = 0, rss20;
+    uint64_t t0 = test_now_ms();
+
+    sc_start(&lb, &peer, 3600, NULL);
+    assert(state_bridge_ims_registration(&gen0));
+    assert(state_bridge_get_snapshot(&before) == 0);
+    internet_requests = lb.internet_requests;
+    regs = lb.registration_requests;
+    for (int cyc = 1; cyc <= SC_CYCLES; cyc++) {
+        sc_lose(&lb, 200, &snap);
+        assert(snap.ims_pdu_active &&
+               snap.ims_session_gen == before.ims_session_gen);
+        (void)sc_back_with(&lb, false);
+        (void)loopback_pump(&lb, 200, NULL);
+        i = ims_info();
+        expect_levels_idle(&i);
+        assert(i.registered && i.generation == gen0 && i.regsub_active);
+        assert(i.access_outages == (unsigned)cyc &&
+               i.access.available_gen == 2u * (unsigned)cyc);
+        assert(lb.ims_requests == 1 && lb.releases == 0);
+        assert(peer_count(&peer, "REGISTER") == 1 &&
+               peer_count(&peer, "SUBSCRIBE") == 1);
+        if (cyc == 5)
+            rss5 = sc_rss_kib();
+    }
+    /* Past the last return's spread: nothing owed leaves late. */
+    (void)loopback_pump(&lb, 2500, NULL);
+    rss20 = sc_rss_kib();
+    i = ims_info();
+    printf("  %d cycles in %llu s: outages %u, access generation %u, levels "
+           "%s c1..c4 %u %u %u %u, IMS requests %d, releases %d, REGISTER %d, "
+           "SUBSCRIBE %d, all %d, registration updates %d, RSS %ld KiB at "
+           "cycle 5, %ld KiB at cycle 20 (%+ld KiB)\n", SC_CYCLES,
+           (unsigned long long)((test_now_ms() - t0) / 1000), i.access_outages,
+           (unsigned)i.access.available_gen, ims_level_name(i.levels.level),
+           i.levels.c1, i.levels.c2, i.levels.c3, i.levels.c4,
+           lb.ims_requests, lb.releases, peer_count(&peer, "REGISTER"),
+           peer_count(&peer, "SUBSCRIBE"), peer_count(&peer, NULL),
+           lb.reg_updates, rss5, rss20, rss20 - rss5);
+    expect_levels_idle(&i);
+    assert(i.registered && i.generation == gen0);
+    assert(i.access_outages == SC_CYCLES &&
+           i.access.available_gen == 2u * SC_CYCLES);
+    assert(lb.ims_requests == 1 && lb.releases == 0);
+    assert(peer_count(&peer, "REGISTER") == 1 &&
+           peer_count(&peer, "SUBSCRIBE") == 1 && peer_count(&peer, NULL) == 2);
+    assert(lb.reg_updates == SC_CYCLES &&
+           lb.registration_requests == regs + SC_CYCLES);
+    expect_internet_untouched(&lb, &before, internet_requests);
+    assert(rss5 > 0 && rss20 > 0);
+#if defined(__APPLE__)
+    assert(rss20 - rss5 < SC_RSS_GROWTH_MAX_KIB);
+#else
+    fprintf(stderr, "  [INFO] RSS growth cycle 5 -> 20: %ld KiB (not "
+            "asserted on this platform)\n", rss20 - rss5);
+#endif
+    sc_end(&lb);
+    printf("  twenty loss cycles: counters bounded, no IMS/5GSM loop, no "
+           "growth ok\n");
+}
+
 /* The IMS tests, by name: AUTONOMOUS_TESTS="name,name" runs only those
  * (one reproduction at a time); unset, main runs everything. */
 static const struct {
@@ -5438,6 +6362,16 @@ static const struct {
     IMS_TEST(test_no_nas_from_ims),
     IMS_TEST(test_rearm_through_the_bridge),
     IMS_TEST(test_disabled_ims_no_rearm),
+    IMS_TEST(test_short_radio_loss_keeps_ims_registration),
+    IMS_TEST(test_refresh_due_in_loss_sent_once_on_return),
+    IMS_TEST(test_binding_expired_in_loss_registers_initially),
+    IMS_TEST(test_binding_expired_in_loss_ims_disabled_nothing_restored),
+    IMS_TEST(test_pcscf_change_through_the_bridge_registers_initially),
+    IMS_TEST(test_ims_pdu_loss_recovered_by_5gsm_internet_untouched),
+    IMS_TEST(test_call_kept_across_short_radio_loss_audio_resumes),
+    IMS_TEST(test_rereg_timer_f_in_loss_ends_call_without_bye),
+    IMS_TEST(test_expired_requests_not_replayed_after_return),
+    IMS_TEST(test_twenty_loss_cycles_bounded_no_loop),
 #undef IMS_TEST
 };
 
@@ -5515,6 +6449,16 @@ int main(void)
     test_request_in_flight_outlasting_timer_f_invalidates();
     test_internet_untouched_on_n4();
     test_no_nas_from_ims();
+    test_short_radio_loss_keeps_ims_registration();
+    test_refresh_due_in_loss_sent_once_on_return();
+    test_binding_expired_in_loss_registers_initially();
+    test_binding_expired_in_loss_ims_disabled_nothing_restored();
+    test_pcscf_change_through_the_bridge_registers_initially();
+    test_ims_pdu_loss_recovered_by_5gsm_internet_untouched();
+    test_call_kept_across_short_radio_loss_audio_resumes();
+    test_rereg_timer_f_in_loss_ends_call_without_bye();
+    test_expired_requests_not_replayed_after_return();
+    test_twenty_loss_cycles_bounded_no_loop();
     test_session_end_origin_published();
     test_pdu_status_end_is_the_networks();
     test_network_deregistration_end_is_the_networks();
