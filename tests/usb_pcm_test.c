@@ -198,10 +198,10 @@ static void test_stream_gen(void)
     cur = usb_pcm_stream_gen(USB_PCM_HOST_PLAY);
     assert(cur != old);
     ramp(pkt, 8, 500);
-    for (int i = 0; i < USB_PCM_FRAME / 8; i++)
+    for (int i = 0; i < (int)(USB_PCM_FRAME / 8); i++)
         usb_pcm_host_write_stream(pkt, 8, old);   /* old stream: refused */
     assert(!usb_pcm_take_uplink(got));
-    for (int i = 0; i < USB_PCM_FRAME / 8; i++) {
+    for (int i = 0; i < (int)(USB_PCM_FRAME / 8); i++) {
         ramp(pkt, 8, (int16_t)(i * 8));
         usb_pcm_host_write_stream(pkt, 8, cur);
     }

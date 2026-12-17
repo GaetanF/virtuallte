@@ -1188,7 +1188,10 @@ static void test_bad_optional_attr_dropped_only(void)
            g_doc.contacts[0].retry_after == UINT64_MAX);
     /* An over-long value is not a number problem: still a reject. */
     {
-        static char big[IMS_REGEVENT_MAX_ATTR_LEN + 200];
+        /* Room for the whole document: the over-long value is the only
+         * fault in it. */
+        static char big[IMS_REGEVENT_MAX_ATTR_LEN + 400];
+        int tail;
         size_t n = (size_t)snprintf(big, sizeof(big),
                                     R0 "<registration aor=\"sip:a@x\" id=\"r\""
                                     " state=\"active\"><contact id=\"c\""
@@ -1196,9 +1199,11 @@ static void test_bad_optional_attr_dropped_only(void)
                                     " expires=\"");
 
         memset(big + n, '1', IMS_REGEVENT_MAX_ATTR_LEN + 1);
-        snprintf(big + n + IMS_REGEVENT_MAX_ATTR_LEN + 1,
-                 sizeof(big) - n - IMS_REGEVENT_MAX_ATTR_LEN - 1,
-                 "\"><uri>sip:a@h</uri></contact>" END0);
+        tail = snprintf(big + n + IMS_REGEVENT_MAX_ATTR_LEN + 1,
+                        sizeof(big) - n - IMS_REGEVENT_MAX_ATTR_LEN - 1,
+                        "\"><uri>sip:a@h</uri></contact>" END0);
+        assert(tail > 0 && (size_t)tail < sizeof(big) - n -
+                                          IMS_REGEVENT_MAX_ATTR_LEN - 1);
         expect_reject(big, IMS_REGEVENT_E_TOO_LONG, "long expires");
     }
     /* The required version: still a reject. */

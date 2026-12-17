@@ -489,6 +489,7 @@ static size_t peer_accept_register(struct sip_peer *p,
 {
     char v[512], nonce[128], resp[128], uri[256], extra[1024];
     unsigned expires;
+    int n;
 
     if (p->auth_on) {
         bool ok = false;
@@ -525,13 +526,14 @@ static size_t peer_accept_register(struct sip_peer *p,
     p->binding_expires = expires;
     snprintf(p->binding_contact, sizeof(p->binding_contact), "%s", uri);
     sip_hdr(req, "Call-ID", p->binding_call_id, sizeof(p->binding_call_id));
-    snprintf(extra, sizeof(extra),
-             "Contact: <%s>;expires=%u\r\nService-Route: %s\r\n%s%s%s"
-             "%s%s%s",
-             uri, expires, p->service_route,
-             p->pau[0] ? "P-Associated-URI: " : "", p->pau,
-             p->pau[0] ? "\r\n" : "", p->path[0] ? "Path: " : "", p->path,
-             p->path[0] ? "\r\n" : "");
+    n = snprintf(extra, sizeof(extra),
+                 "Contact: <%s>;expires=%u\r\nService-Route: %s\r\n%s%s%s"
+                 "%s%s%s",
+                 uri, expires, p->service_route,
+                 p->pau[0] ? "P-Associated-URI: " : "", p->pau,
+                 p->pau[0] ? "\r\n" : "", p->path[0] ? "Path: " : "", p->path,
+                 p->path[0] ? "\r\n" : "");
+    assert(n > 0 && (size_t)n < sizeof(extra));      /* never cut short */
     return peer_build_response(req, 200, "OK", extra, NULL, NULL, 0, out, cap);
 }
 
@@ -542,6 +544,7 @@ static size_t peer_accept_subscribe(struct sip_peer *p,
 {
     char v[384], extra[512];
     unsigned expires = 600000;
+    int n;
 
     if (sip_hdr(req, "Expires", v, sizeof(v)) == 0)
         expires = (unsigned)strtoul(v, NULL, 10);
@@ -557,8 +560,9 @@ static size_t peer_accept_subscribe(struct sip_peer *p,
     sip_hdr(req, "Call-ID", p->sub_call_id, sizeof(p->sub_call_id));
     sip_hdr(req, "From", p->sub_to, sizeof(p->sub_to));
     sip_hdr(req, "To", v, sizeof(v));
-    snprintf(p->sub_from, sizeof(p->sub_from), "%s%s", v,
-             strstr(v, "tag=") ? "" : ";tag=pcscf1");
+    n = snprintf(p->sub_from, sizeof(p->sub_from), "%s%s", v,
+                 strstr(v, "tag=") ? "" : ";tag=pcscf1");
+    assert(n > 0 && (size_t)n < sizeof(p->sub_from));  /* the tag kept */
     sip_hdr(req, "Contact", v, sizeof(v));
     sip_uri_of(v, p->sub_target, sizeof(p->sub_target));
     sip_hdr(req, "CSeq", v, sizeof(v));
