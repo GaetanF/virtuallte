@@ -117,6 +117,14 @@ struct at_usim_info {
  * provisioning is root's, never the daemon's (review I-2). */
 enum at_usim_op { AT_USIM_RECOVER, AT_USIM_AKA_RESET };
 
+/* The IMS registration's recovery level ("none", "N1" to "N4") and the time
+ * left to its next attempt (a REGISTER or the IMS PDU session's recycle). */
+struct at_ims_recovery {
+    char level[8];
+    bool has_next;
+    uint64_t next_in_ms;
+};
+
 struct at_ops {
     void (*view)(void *user, struct at_modem_view *v);
     int (*set_radio)(void *user, bool on);
@@ -161,6 +169,9 @@ struct at_ops {
      * UE's own cycle, the link): src/ue_engine/ue_engine.h. */
     int (*diag)(void *user, struct ue_engine_diag *out);
     bool (*ims_registered)(void *user);
+    /* The IMS registration's recovery, as the IMS service last published
+     * it: 0 and *out, or < 0 without an IMS service (NULL: not supported). */
+    int (*ims_recovery)(void *user, struct at_ims_recovery *out);
     bool (*ims_enabled)(void *user);
     bool (*voice_enabled)(void *user);
     bool (*sms_enabled)(void *user);

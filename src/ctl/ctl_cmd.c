@@ -637,6 +637,16 @@ static void write_engine_sections(struct jw *w, unsigned mask,
             if (d->own[1].rearm_set)
                 jw_ku64(w, "rearm_in_ms", d->own[1].rearm_left_ms);
         }
+        /* The IMS registration's recovery: its level and next attempt. */
+        if (g.ops->ims_recovery) {
+            struct at_ims_recovery rec;
+
+            if (g.ops->ims_recovery(g.user, &rec) == 0) {
+                jw_kstr(w, "recovery_level", rec.level);
+                if (rec.has_next)
+                    jw_ku64(w, "next_attempt_in_ms", rec.next_in_ms);
+            }
+        }
         jw_obj_end(w);
     }
     if ((mask & SEC_BACKOFF) && have_diag) {

@@ -221,7 +221,6 @@ struct ims_service {
     struct ims_voice voice;
 };
 
-uint64_t ims_service_now_ms(void);
 
 /* ---- voice (ims_service_voice.c) ---- */
 int ims_voice_init(struct ims_service *svc, const struct ue_instance_config *cfg);

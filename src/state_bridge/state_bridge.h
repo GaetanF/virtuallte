@@ -246,6 +246,12 @@ bool state_bridge_has_ims_context(void);
 bool state_bridge_has_pending_sms(void);
 bool state_bridge_pop_sms(uint8_t *out, size_t out_cap, size_t *out_len);
 bool state_bridge_ims_enabled(void);
+/* The IMS registration's recovery as the IMS service last published it:
+ * its level's name, and the time left to the next attempt (*has_next
+ * false: none planned). Takes the IMS service's lock only, never the
+ * engine's. -ENODEV without a bridge or with IMS disabled. */
+int state_bridge_ims_recovery(const char **level, bool *has_next,
+                              uint64_t *next_in_ms);
 bool state_bridge_sms_enabled(void);
 
 /* IMS voice (MMTel). Errors as ims_service_call_*: -ENOTSUP voice off,

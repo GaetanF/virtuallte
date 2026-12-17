@@ -30,6 +30,9 @@ void ims_service_stop(struct ims_service *svc);
 void ims_service_destroy(struct ims_service *svc);
 
 bool ims_service_enabled(const struct ims_service *svc);
+/* The service's clock (CLOCK_MONOTONIC, ms): the times of its
+ * registration info are on it. */
+uint64_t ims_service_now_ms(void);
 bool ims_service_registered(struct ims_service *svc);
 /* Bumped on every change of what ims_service_registered() reads, the
  * withdrawal with the PDU session included. Two changes between two looks

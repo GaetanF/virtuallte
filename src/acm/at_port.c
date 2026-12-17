@@ -211,6 +211,18 @@ static bool op_host_attach_busy(void *u) { (void)u; return core_packet_service_p
 static bool op_host_at_busy(void *u) { (void)u; return at_engine_command_pending(g_at); }
 static bool op_ims_registered(void *u) { (void)u; return state_bridge_ims_registered(); }
 static bool op_ims_enabled(void *u) { (void)u; return state_bridge_ims_enabled(); }
+static int op_ims_recovery(void *u, struct at_ims_recovery *out)
+{
+    const char *level;
+    int rc;
+
+    (void)u;
+    memset(out, 0, sizeof(*out));
+    rc = state_bridge_ims_recovery(&level, &out->has_next, &out->next_in_ms);
+    if (rc == 0)
+        snprintf(out->level, sizeof(out->level), "%s", level);
+    return rc;
+}
 static bool op_voice_enabled(void *u) { (void)u; return state_bridge_voice_enabled(); }
 static bool op_sms_enabled(void *u) { (void)u; return state_bridge_sms_enabled(); }
 static bool op_host_data_busy(void *u) { (void)u; return core_connect_pending(); }
@@ -284,6 +296,7 @@ static const struct at_ops g_ops = {
     .snapshot = op_snapshot,
     .diag = op_diag,
     .ims_registered = op_ims_registered,
+    .ims_recovery = op_ims_recovery,
     .ims_enabled = op_ims_enabled,
     .voice_enabled = op_voice_enabled,
     .sms_enabled = op_sms_enabled,

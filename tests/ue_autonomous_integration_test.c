@@ -1577,6 +1577,15 @@ static void test_disabled_ims_no_rearm(void)
     start_ue(&lb, NULL);
     state_bridge_test_ims_info(&info);
     assert(info.wanted && info.wanted_gen == 0);
+    {
+        /* What `vlte status` reads: no IMS session yet, nothing planned. */
+        const char *level = NULL;
+        bool has_next = true;
+        uint64_t next_in = 1;
+
+        assert(state_bridge_ims_recovery(&level, &has_next, &next_in) == 0);
+        assert(level && !strcmp(level, "none") && !has_next && next_in == 0);
+    }
     exhaust_ims_cycle(&lb);
     assert(state_bridge_get_diag(&d) == 0 && d.own[1].rearm_set);
     left = d.own[1].rearm_left_ms;

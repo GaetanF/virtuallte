@@ -186,6 +186,9 @@ static struct {
     int dtmf_calls; char dtmf_digit; unsigned dtmf_ms;
     int mute_calls; bool mute_arg;
     int wake_stats_calls;
+    /* the IMS registration's recovery (rec_rc != 0: the op reports none) */
+    int rec_rc;
+    struct at_ims_recovery rec;
     /* the USIM state administration (S3-5e) */
     bool usim_open;
     struct at_usim_info usim;
@@ -225,6 +228,13 @@ static void f_usage(void *u, uint32_t *used, uint32_t *total)
 }
 
 static bool f_ims_registered(void *u) { (void)u; return m.ims_registered; }
+static int f_ims_recovery(void *u, struct at_ims_recovery *out)
+{
+    (void)u;
+    if (m.rec_rc == 0)
+        *out = m.rec;
+    return m.rec_rc;
+}
 static bool f_ims_enabled(void *u) { (void)u; return m.ims_enabled; }
 static bool f_voice_enabled(void *u) { (void)u; return m.voice_enabled; }
 static bool f_sms_enabled(void *u) { (void)u; return m.sms_enabled; }
@@ -408,6 +418,7 @@ static const struct at_ops ops = {
     .voice_list = f_vlist,
     .snapshot = f_snapshot,
     .ims_registered = f_ims_registered,
+    .ims_recovery = f_ims_recovery,
     .ims_enabled = f_ims_enabled,
     .voice_enabled = f_voice_enabled,
     .sms_enabled = f_sms_enabled,
@@ -463,6 +474,7 @@ static void known_modem(void)
     m.snap.ip.mtu = 1400;
 
     m.ims_enabled = m.ims_registered = m.voice_enabled = m.sms_enabled = true;
+    m.rec_rc = -ENODEV;
     m.sms_used = 1;
     m.sms_total = 32;
     m.ncalls = 1;
@@ -582,6 +594,39 @@ static void test_status_fields(void)
 {
     reset();
     EXPECT_EQ(exec(0, "1", "status"), "{\"id\":\"1\",\"ok\":true,\"result\":{" STATUS_BODY "}}");
+}
+
+/*
+ * `vlte status` gives the IMS registration's recovery level and the time to
+ * its next attempt in ims_session, next to the re-arm time of the IMS
+ * session's own cycle; read on request only, never in a state event.
+ */
+static void test_status_ims_recovery(void)
+{
+    const char *r;
+
+    reset();
+    m.rec_rc = 0;
+    SET(m.rec.level, "N2");
+    m.rec.has_next = true;
+    m.rec.next_in_ms = 1500;
+    m.diag.own[1].rearm_set = true;
+    m.diag.own[1].rearm_left_ms = 1200000;
+    r = exec(0, "1", "status");
+    EXPECT_HAS(r, "\"recovery_exhausted\":false,\"network_backoff\":false,"
+                  "\"rearm_in_ms\":1200000,\"recovery_level\":\"N2\","
+                  "\"next_attempt_in_ms\":1500}");
+    /* No attempt planned: the level alone. */
+    m.rec.has_next = false;
+    SET(m.rec.level, "none");
+    r = exec(0, "2", "status");
+    EXPECT_HAS(r, "\"recovery_level\":\"none\"}");
+    EXPECT_LACKS(r, "next_attempt_in_ms");
+    /* No IMS service to ask: neither. */
+    m.rec_rc = -ENODEV;
+    r = exec(0, "3", "status");
+    EXPECT_LACKS(r, "recovery_level");
+    EXPECT_LACKS(r, "next_attempt_in_ms");
 }
 
 static void test_status_omits_empty(void)
@@ -2160,6 +2205,7 @@ int main(void)
     test_status_fields();
     test_cli_call_end_reason();
     test_status_omits_empty();
+    test_status_ims_recovery();
     test_status_registered_plmn();
     test_status_reject_causes();
     test_status_denied_cause();

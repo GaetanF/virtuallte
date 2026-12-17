@@ -2021,6 +2021,23 @@ bool state_bridge_ims_enabled(void)
     return g_default_bridge && ims_service_enabled(g_default_bridge->ims);
 }
 
+int state_bridge_ims_recovery(const char **level, bool *has_next,
+                              uint64_t *next_in_ms)
+{
+    struct ims_service_reg_info i;
+    uint64_t now;
+
+    if (!g_default_bridge || !ims_service_enabled(g_default_bridge->ims))
+        return -ENODEV;
+    ims_service_registration_info(g_default_bridge->ims, &i);
+    /* The service's times are on its own clock. */
+    now = ims_service_now_ms();
+    *level = ims_level_name(i.levels.level);
+    *has_next = i.next_attempt_ms != 0;
+    *next_in_ms = i.next_attempt_ms > now ? i.next_attempt_ms - now : 0;
+    return 0;
+}
+
 bool state_bridge_sms_enabled(void)
 {
     return g_default_bridge && g_default_bridge->engine.ctx.cfg.sms.enabled;
