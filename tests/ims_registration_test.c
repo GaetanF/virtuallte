@@ -3795,6 +3795,12 @@ static void test_pcscf_cycle_end_reported(void)
     assert(ims_reg_tick(&reg, 32000) == IMS_REG_EV_SEND && in_use(&reg, PB));
     assert(ims_reg_on_response(&reg, &tf, 64000) == IMS_REG_EV_FAILED);
     assert(reg.cycles_ended == c + 1 && !ims_reg_all_barred(&reg, 64000));
+    /* The next cycle, B still marked (its retry delay plus 5 minutes): A's
+     * Timer F alone ends it, one attempt in it. */
+    assert(ims_reg_next_deadline(&reg, &at));
+    assert(ims_reg_tick(&reg, at) == IMS_REG_EV_SEND && in_use(&reg, PA));
+    assert(ims_reg_on_response(&reg, &tf, at + 32000) == IMS_REG_EV_FAILED);
+    assert(reg.cycles_ended == c + 2);
 
     /* 504 to A, then to B, each after the retry delay. */
     start_with_list(&reg, ABC, 2, 0);

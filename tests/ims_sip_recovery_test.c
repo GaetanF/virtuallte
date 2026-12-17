@@ -2555,14 +2555,16 @@ static uint32_t g_n4_retry_max_ms = 1000;
  * P-CSCFs answer every REGISTER 305: a full cycle every second at most.
  * The recycle callback answers `answers` in turn.
  */
-static struct ims_service *start_n4(struct sip_peer *peer, const int *answers,
-                                    int n)
+static struct ims_service *start_n4_rules(struct sip_peer *peer,
+                                          const struct peer_rule *rules,
+                                          size_t n_rules, const int *answers,
+                                          int n)
 {
     struct ims_service *svc;
 
     g_backoff_base_ms = 100;
     g_backoff_max_ms = g_n4_retry_max_ms;
-    svc = start_scripted(peer, false, k_all_305, 1);
+    svc = start_scripted(peer, false, rules, n_rules);
     g_backoff_base_ms = TEST_BACKOFF_BASE_MS;
     g_backoff_max_ms = TEST_BACKOFF_MAX_MS;
     pthread_mutex_lock(&g_rc.lock);
@@ -2575,6 +2577,12 @@ static struct ims_service *start_n4(struct sip_peer *peer, const int *answers,
     pthread_mutex_unlock(&g_rc.lock);
     ims_service_set_recycle_callback(svc, fake_recycle, svc);
     return svc;
+}
+
+static struct ims_service *start_n4(struct sip_peer *peer, const int *answers,
+                                    int n)
+{
+    return start_n4_rules(peer, k_all_305, 1, answers, n);
 }
 
 /*
@@ -2699,6 +2707,112 @@ static void test_n4_backoff_end_wakes_the_worker(void)
     assert(late >= 0 && late < 300);
     finish(svc);
     printf("test_n4_backoff_end_wakes_the_worker: ok\n");
+}
+
+static int registered_with_c4(void *ud)
+{
+    struct ims_service_reg_info i = info(ud);
+
+    return i.registered && i.levels.level == IMS_LEVEL_NONE;
+}
+
+static int c4_reset(void *ud)
+{
+    return info(ud).levels.c4 == 0;
+}
+
+/*
+ * The recycle count and the N4 back-off go back to 0 only when the
+ * registration that follows is kept until its first refresh is answered
+ * 2xx: two cycles of 305, the recycle accepted, the session made again,
+ * the initial registration accepted for 2 s (c4 still 1), its refresh 1 s
+ * later answered 200 (c4 0, no back-off).
+ */
+static void test_c4_reset_after_first_refresh_on_the_wire(void)
+{
+    static struct sip_peer peer;
+    const struct peer_rule rules[] = {
+        { .method = "REGISTER", .count = 4, .act = PEER_ACT_RESPOND,
+          .code = 305, .contact = "<sip:10.99.0.9:5060;lr>" },
+        { .method = "REGISTER", .act = PEER_ACT_ACCEPT, .expires_s = 2 },
+    };
+    const int ok[] = { 0 };
+    struct ims_service *svc = start_n4_rules(&peer, rules, 2, ok, 1);
+    struct ims_service_reg_info i;
+    struct ims_pdu_facts f;
+    int one = 1;
+
+    peer_activate_list(&peer, k_ab, 2, 1);
+    assert(wait_until(recycle_asked, &one, 3000) == 0);
+    /* What the engine does with an accepted recycle: the session goes and
+     * comes back (a new generation). */
+    ims_service_set_pdu_active(svc, false, NULL, false, NULL);
+    memset(&f, 0, sizeof(f));
+    f.active = true;
+    memcpy(f.ipv4, peer.ue_ip, 4);
+    f.n_pcscf = 2;
+    memcpy(f.pcscf, k_ab, sizeof(k_ab));
+    f.pcscf_gen = 1;
+    f.ims_session_gen = 1;
+    ims_service_set_pdu(svc, &f);
+    assert(wait_until(registered_with_c4, svc, 3000) == 0);
+    i = info(svc);
+    printf("  registered after the recycle: c4=%u, back-off %s\n",
+           i.levels.c4, i.levels.recycle_not_before_ms ? "kept" : "none");
+    assert(i.levels.c4 == 1 && i.levels.recycle_not_before_ms > 0);
+    /* The first refresh (half of 2 s) answered 200. */
+    {
+        int n200 = peer_answered(&peer, "REGISTER", 200);
+        uint64_t end = test_now_ms() + 3000;
+
+        assert(n200 >= 1);
+        while (peer_answered(&peer, "REGISTER", 200) <= n200 &&
+               test_now_ms() < end)
+            ms_sleep(10);
+        assert(peer_answered(&peer, "REGISTER", 200) > n200);
+    }
+    assert(wait_until(c4_reset, svc, 500) == 0);
+    i = info(svc);
+    assert(i.levels.c4 == 0 && i.levels.recycle_not_before_ms == 0);
+    assert(recycle_calls() == 1);
+    finish(svc);
+    printf("test_c4_reset_after_first_refresh_on_the_wire: ok\n");
+}
+
+static int lv_n2(void *ud)
+{
+    return info(ud).levels.level == IMS_LEVEL_N2;
+}
+
+/*
+ * A and B answer every REGISTER 504 with a Retry-After of 1 s: failures of
+ * the P-CSCF (N2), but each cycle ends with the whole list barred, which
+ * the text answers by waiting (24229a.txt:5137), not by a release: no
+ * cycle counted, no recycle, over several cycles.
+ */
+static void test_504_bars_never_recycle(void)
+{
+    static struct sip_peer peer;
+    const struct peer_rule rules[] = {
+        { .method = "REGISTER", .act = PEER_ACT_RESPOND, .code = 504,
+          .has_retry_after = true, .retry_after_s = 1 },
+    };
+    const int ok[] = { 0 };
+    struct ims_service *svc = start_n4_rules(&peer, rules, 1, ok, 1);
+    struct ims_service_reg_info i;
+
+    peer_activate_list(&peer, k_ab, 2, 1);
+    assert(wait_until(lv_n2, svc, 1000) == 0);
+    assert(register_count_at_least(&peer, 6, 6000) == 0);
+    ms_sleep(100);
+    i = info(svc);
+    printf("  %d REGISTERs answered 504 with Retry-After 1: level %s, "
+           "c3=%u, %d recycle(s)\n", peer_count(&peer, "REGISTER"),
+           ims_level_name(i.levels.level), i.levels.c3, recycle_calls());
+    assert(i.levels.c3 == 0 && recycle_calls() == 0 &&
+           i.levels.level == IMS_LEVEL_N2);
+    finish(svc);
+    printf("test_504_bars_never_recycle: ok\n");
 }
 
 /*
@@ -2863,6 +2977,8 @@ int main(void)
     RUN(test_ebusy_reevaluated_at_next_n2_cycle_end);
     RUN(test_disabled_ims_no_recycle);
     RUN(test_n4_backoff_end_wakes_the_worker);
+    RUN(test_c4_reset_after_first_refresh_on_the_wire);
+    RUN(test_504_bars_never_recycle);
     RUN(test_retry_after_bar_survives_recycle);
     printf("ims_sip_recovery_test: OK\n");
     return 0;
