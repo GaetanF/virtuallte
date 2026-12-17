@@ -2689,6 +2689,32 @@ static void test_two_invalid_challenges_stop(void)
 }
 
 /*
+ * The test seams of the retry delay and the P-CSCF mark are taken when a
+ * registration starts (ims_reg_init), never again: a reset for a new IMS
+ * session keeps the values it started with, so a test may restore the
+ * seams as soon as its service has started, while the worker resets.
+ */
+static void test_seams_taken_at_start_only(void)
+{
+    struct ims_reg_identity id = identity();
+    struct ims_registration reg;
+
+    ims_reg_test_set_backoff(100, 1000);
+    ims_reg_test_set_mark_extra(250);
+    ims_reg_init(&reg, &id);
+    ims_reg_test_set_backoff(0, 0);
+    ims_reg_test_set_mark_extra(0);
+    ims_reg_reset(&reg);
+    assert(reg.backoff_base_ms == 100 && reg.backoff_max_ms == 1000);
+    assert(reg.mark_extra_ms == 250);
+    ims_reg_init(&reg, &id);
+    assert(reg.backoff_base_ms == IMS_REG_BACKOFF_BASE_MS &&
+           reg.backoff_max_ms == IMS_REG_BACKOFF_MAX_MS &&
+           reg.mark_extra_ms == 300000u);       /* 5 min, the default */
+    printf("test_seams_taken_at_start_only: ok\n");
+}
+
+/*
  * A core may take the REGISTER that refused its challenge and answer it 2xx
  * (24229a.txt:8422 lets an S-CSCF ignore "response" in some modes). The
  * refused challenge is then over: the next refresh is not built as a
@@ -4365,6 +4391,7 @@ int main(void)
     test_305_leaves_the_pcscf_ignoring_the_contact();
     test_two_invalid_challenges_stop();
     test_refused_challenge_cleared_by_2xx();
+    test_seams_taken_at_start_only();
     test_local_delay_ends_at_access_return();
     if (probe_entropy_seam()) {
         test_no_entropy_fails_explicitly();

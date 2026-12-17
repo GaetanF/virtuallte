@@ -20,10 +20,12 @@ const char *ims_level_name(enum ims_level l)
 #ifdef VLTE_TEST_HOOKS
 static uint32_t g_test_n4_base_ms, g_test_n4_max_ms;
 
+/* Read only by ims_levels_init() (the service's start, before its worker
+ * runs): a test may restore them once its service has started. */
 void ims_levels_test_set_backoff(uint32_t base_ms, uint32_t max_ms)
 {
-    g_test_n4_base_ms = base_ms;
-    g_test_n4_max_ms = max_ms;
+    __atomic_store_n(&g_test_n4_base_ms, base_ms, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_test_n4_max_ms, max_ms, __ATOMIC_RELAXED);
 }
 #endif
 
@@ -33,9 +35,9 @@ void ims_levels_init(struct ims_levels *lv, uint32_t base_ms, uint32_t max_ms,
     memset(lv, 0, sizeof(*lv));
 #ifdef VLTE_TEST_HOOKS
     if (!base_ms)
-        base_ms = g_test_n4_base_ms;
+        base_ms = __atomic_load_n(&g_test_n4_base_ms, __ATOMIC_RELAXED);
     if (!max_ms)
-        max_ms = g_test_n4_max_ms;
+        max_ms = __atomic_load_n(&g_test_n4_max_ms, __ATOMIC_RELAXED);
 #endif
     lv->n4_base_ms = base_ms ? base_ms : IMS_LEVELS_N4_BASE_MS;
     lv->n4_max_ms = max_ms ? max_ms : IMS_LEVELS_N4_MAX_MS;

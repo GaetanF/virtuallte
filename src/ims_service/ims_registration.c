@@ -175,15 +175,17 @@ out:
 static uint32_t g_test_backoff_base_ms, g_test_backoff_max_ms;
 static uint32_t g_test_mark_extra_ms;
 
+/* Read only by ims_reg_init() (a registration's start), never by a reset:
+ * a test may restore them once its service has started. */
 void ims_reg_test_set_mark_extra(uint32_t ms)
 {
-    g_test_mark_extra_ms = ms;
+    __atomic_store_n(&g_test_mark_extra_ms, ms, __ATOMIC_RELAXED);
 }
 
 void ims_reg_test_set_backoff(uint32_t base_ms, uint32_t max_ms)
 {
-    g_test_backoff_base_ms = base_ms;
-    g_test_backoff_max_ms = max_ms;
+    __atomic_store_n(&g_test_backoff_base_ms, base_ms, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_test_backoff_max_ms, max_ms, __ATOMIC_RELAXED);
 }
 #endif
 
@@ -864,8 +866,8 @@ void ims_reg_identity_from_config(struct ims_reg_identity *id,
     id->mmtel = cfg->voice.enabled;
 }
 
-void ims_reg_init(struct ims_registration *reg,
-                  const struct ims_reg_identity *id)
+static void reg_defaults(struct ims_registration *reg,
+                         const struct ims_reg_identity *id)
 {
     memset(reg, 0, sizeof(*reg));
     reg->id = *id;
@@ -874,17 +876,32 @@ void ims_reg_init(struct ims_registration *reg,
     reg->mark_extra_ms = IMS_REG_PCSCF_MARK_EXTRA_MS;
     reg->expires_floor = IMS_REG_DEFAULT_EXPIRES;
     reg->access = true;
-#ifdef VLTE_TEST_HOOKS
-    if (g_test_backoff_base_ms)
-        reg->backoff_base_ms = g_test_backoff_base_ms;
-    if (g_test_backoff_max_ms)
-        reg->backoff_max_ms = g_test_backoff_max_ms;
-    if (g_test_mark_extra_ms)
-        reg->mark_extra_ms = g_test_mark_extra_ms;
-#endif
     if (id->impu[0])
         snprintf(reg->registered_uri, sizeof(reg->registered_uri), "<%s>", id->impu);
     pick_public_uri(reg);
+}
+
+void ims_reg_init(struct ims_registration *reg,
+                  const struct ims_reg_identity *id)
+{
+    reg_defaults(reg, id);
+#ifdef VLTE_TEST_HOOKS
+    {
+        uint32_t base = __atomic_load_n(&g_test_backoff_base_ms,
+                                        __ATOMIC_RELAXED);
+        uint32_t max = __atomic_load_n(&g_test_backoff_max_ms,
+                                       __ATOMIC_RELAXED);
+        uint32_t extra = __atomic_load_n(&g_test_mark_extra_ms,
+                                         __ATOMIC_RELAXED);
+
+        if (base)
+            reg->backoff_base_ms = base;
+        if (max)
+            reg->backoff_max_ms = max;
+        if (extra)
+            reg->mark_extra_ms = extra;
+    }
+#endif
 }
 
 /* Keep `ip`'s bar ending at `until` (the later one when it is there). */
@@ -917,7 +934,9 @@ void ims_reg_reset(struct ims_registration *reg)
             keep_bar(bars, &nb, keep.pcscf[i].ip, keep.pcscf[i].held_until_ms);
     for (unsigned j = 0; j < keep.n_kept_bars; j++)
         keep_bar(bars, &nb, keep.kept_bars[j].ip, keep.kept_bars[j].until_ms);
-    ims_reg_init(reg, &keep.id);
+    /* The defaults only: the values the registration started with are
+     * restored below (no test seam is read again). */
+    reg_defaults(reg, &keep.id);
     memcpy(reg->kept_bars, bars, sizeof(bars));
     reg->n_kept_bars = nb;
     /* RFC 5626 §4.5's consecutive failures go on until a 2xx: no reset by
