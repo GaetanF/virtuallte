@@ -654,7 +654,7 @@ static void register_elsewhere(struct ims_service *svc)
     if (svc->reg.state == IMS_REG_REGISTERING ||
         svc->reg.state == IMS_REG_REFRESHING)
         ims_sip_engine_abandon(svc->engine, on_register_response);
-    if (ims_reg_start(&svc->reg, svc->bound.ipv4, IMS_SIP_LOCAL_PORT,
+    if (ims_reg_restart(&svc->reg, svc->bound.ipv4, IMS_SIP_LOCAL_PORT,
                       now_ms()) == IMS_REG_EV_SEND)
         send_register(svc);
 }
@@ -763,7 +763,7 @@ static void apply_pdu_state(struct ims_service *svc,
         ims_voice_end(svc, IMS_CALL_END_NEW_IP);
     svc->pcscf_change_pending = false;
     svc->bound = *pdu;
-    ev = ims_reg_start(&svc->reg, pdu->ipv4, IMS_SIP_LOCAL_PORT, now_ms());
+    ev = ims_reg_restart(&svc->reg, pdu->ipv4, IMS_SIP_LOCAL_PORT, now_ms());
     /* Bound even while the attempt waits for the access. */
     (void)bind_transport(svc);
     if (ev == IMS_REG_EV_SEND)

@@ -935,6 +935,60 @@ enum ims_reg_event ims_reg_start(struct ims_registration *reg,
 }
 
 /*
+ * An initial registration asked from outside the registration's own
+ * schedule: the IMS session's address changed, or its new P-CSCF list no
+ * longer holds the P-CSCF in use (TS 24.229 annex U, 24229a.txt:23798,
+ * 23802). It goes at once via the list, except that:
+ *  - a retry delay running (RFC 5626 §4.5) is kept when the list holds no
+ *    P-CSCF that is neither marked nor tried in this cycle: every one left
+ *    already failed in it;
+ *  - a P-CSCF barred by a Retry-After is not used before the bar ends
+ *    ("shall not automatically attempt an initial registration via ... the
+ *    same P-CSCF for the amount of time indicated", 24229a.txt:5137, 5139,
+ *    5987): when the one chosen is barred, every one is, and the attempt
+ *    waits for the first bar to end, on the retry deadline.
+ */
+enum ims_reg_event ims_reg_restart(struct ims_registration *reg,
+                                   const uint8_t local_ip[4],
+                                   uint16_t local_port, uint64_t now_ms)
+{
+    bool waiting = reg->state == IMS_REG_BACKOFF && !reg->due &&
+                   reg->retry_at_ms > now_ms;
+    bool fresh = false;
+    int i;
+
+    for (unsigned k = 0; k < reg->n_pcscf; k++)
+        fresh |= !reg->pcscf[k].tried && !pcscf_marked(&reg->pcscf[k], now_ms);
+    memcpy(reg->local_ip, local_ip, 4);
+    reg->local_port = local_port;
+    if (waiting && !fresh) {
+        wait_bars(reg, now_ms);
+        LOG_INF(IMS, "IMS initial registration kept at its retry delay "
+                "(%llu ms): every known P-CSCF already failed",
+                (unsigned long long)(reg->retry_at_ms - now_ms));
+        return IMS_REG_EV_NONE;
+    }
+    i = pcscf_choose(reg, now_ms);
+    if (i >= 0 && reg->pcscf[i].held_until_ms > now_ms) {
+        uint64_t at = reg->pcscf[i].held_until_ms;
+
+        memcpy(reg->pcscf_ip, reg->pcscf[i].ip, 4);
+        reg->pcscf_in_use = true;
+        reg->state = IMS_REG_BACKOFF;
+        reg->due = false;
+        reg->rereg_in_flight = false;
+        forget_binding(reg);
+        if (!waiting || at > reg->retry_at_ms)
+            reg->retry_at_ms = at;
+        LOG_INF(IMS, "IMS initial registration waits %llu ms: every known "
+                "P-CSCF is barred by a Retry-After",
+                (unsigned long long)(reg->retry_at_ms - now_ms));
+        return IMS_REG_EV_NONE;
+    }
+    return ims_reg_start(reg, local_ip, local_port, now_ms);
+}
+
+/*
  * The initial registration that follows a re-REGISTER's 403, 408, 500 or
  * 504: a new Call-ID (a new binding), while the old binding stays the one
  * in use: its routes and identities are kept until the attempt ends.

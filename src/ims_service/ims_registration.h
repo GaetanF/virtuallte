@@ -343,6 +343,16 @@ enum ims_reg_event ims_reg_start(struct ims_registration *reg,
                                  const uint8_t local_ip[4],
                                  uint16_t local_port,
                                  uint64_t now_ms);
+/*
+ * An initial registration asked by a change of the IMS session (a new
+ * address, a list without the P-CSCF in use): as ims_reg_start(), but a
+ * running retry delay is kept when every known P-CSCF already failed in
+ * the cycle, and a P-CSCF barred by a Retry-After is waited for (NONE,
+ * the attempt on the retry deadline).
+ */
+enum ims_reg_event ims_reg_restart(struct ims_registration *reg,
+                                   const uint8_t local_ip[4],
+                                   uint16_t local_port, uint64_t now_ms);
 /* Drop all state (PDU or transport gone): no request is sent. */
 void ims_reg_reset(struct ims_registration *reg);
 /* Ask for de-registration. Returns SEND when there is a binding to remove

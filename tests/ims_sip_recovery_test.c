@@ -2364,6 +2364,72 @@ static void test_messages_outstanding_at_rebind_fail_to_frontend(void)
     printf("test_messages_outstanding_at_rebind_fail_to_frontend: ok\n");
 }
 
+/*
+ * A and B both answer the initial REGISTER 503 with Retry-After 33 s: both
+ * barred. Then the IMS session changes: a new list {A} (`new_ip` NULL), or
+ * a new address. No REGISTER leaves before A's bar ends (24229a.txt:5139,
+ * 5987); one goes to A after it.
+ */
+static void barred_then_session_change(const uint8_t *new_ip)
+{
+    static struct sip_peer peer;
+    static const uint8_t k_a[1][4] = { {10, 60, 0, 1} };
+    const struct peer_rule rules[] = {
+        { .method = "REGISTER", .count = 1, .act = PEER_ACT_RESPOND,
+          .code = 503, .has_retry_after = true, .retry_after_s = 33,
+          .to = k_pa },
+        { .method = "REGISTER", .count = 1, .act = PEER_ACT_RESPOND,
+          .code = 503, .has_retry_after = true, .retry_after_s = 33,
+          .to = k_pb },
+        { .method = "REGISTER", .act = PEER_ACT_ACCEPT },
+    };
+    struct ims_service *svc = start_ab(&peer, false, rules, 3);
+    struct peer_txn ta, t;
+
+    assert(register_count_at_least(&peer, 2, 1000) == 0);
+    assert(peer_txn(&peer, "REGISTER", 0, &ta) == 0 && ta.answer == 503 &&
+           !memcmp(ta.dst_ip, k_pa, 4));
+    ms_sleep(1000);
+    if (new_ip) {
+        memcpy(peer.ue_ip, new_ip, 4);
+        peer_activate_list(&peer, k_ab, 2, 1);
+    } else {
+        peer_activate_list(&peer, k_a, 1, 2);
+    }
+    ms_sleep(2000);
+    assert(peer_count(&peer, "REGISTER") == 2);
+    assert(register_count_at_least(&peer, 3, 33000 + 5000) == 0);
+    assert(peer_txn(&peer, "REGISTER", 2, &t) == 0);
+    /* Via A with the list {A}; from a new address, A or B, whichever the
+     * marks give once the bars are over, never before that one's bar. */
+    if (!memcmp(t.dst_ip, k_pb, 4))
+        assert(new_ip && peer_txn(&peer, "REGISTER", 1, &ta) == 0);
+    else
+        assert(!memcmp(t.dst_ip, k_pa, 4));
+    printf("  %s: REGISTER to %u.%u.%u.%u %lld ms after its 503 (bar 33000 "
+           "ms)\n", new_ip ? "new address" : "list {A}", t.dst_ip[0],
+           t.dst_ip[1], t.dst_ip[2], t.dst_ip[3],
+           (long long)t.first_ms - (long long)ta.last_ms);
+    assert((long long)t.first_ms - (long long)ta.last_ms >= 33000);
+    assert(wait_until(is_registered, svc, 1000) == 0);
+    assert(peer_count(&peer, "REGISTER") == 3);
+    finish(svc);
+}
+
+static void test_restoration_list_all_barred_waits(void)
+{
+    barred_then_session_change(NULL);
+    printf("test_restoration_list_all_barred_waits: ok\n");
+}
+
+static void test_new_ip_all_barred_waits(void)
+{
+    static const uint8_t new_ip[4] = {10, 60, 0, 9};
+
+    barred_then_session_change(new_ip);
+    printf("test_new_ip_all_barred_waits: ok\n");
+}
+
 /* RECOVERY_TESTS="name,name": only those (a reproduction, one at a time). */
 static bool selected(const char *name)
 {
@@ -2433,6 +2499,8 @@ int main(void)
     RUN(test_pcscf_list_change_keeping_current_does_nothing);
     RUN(test_coalesced_pdu_release_drops_binding);
     RUN(test_messages_outstanding_at_rebind_fail_to_frontend);
+    RUN(test_restoration_list_all_barred_waits);
+    RUN(test_new_ip_all_barred_waits);
     printf("ims_sip_recovery_test: OK\n");
     return 0;
 }

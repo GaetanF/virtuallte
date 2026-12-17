@@ -3666,9 +3666,106 @@ static void test_305_uses_other_pcscf(void)
     printf("test_305_uses_other_pcscf: ok\n");
 }
 
+/*
+ * An initial registration asked by the IMS session (a list without the
+ * P-CSCF in use, or a new address) honours the Retry-After bars
+ * (24229a.txt:5137, 5139, 5987): A and B both answered 503 with
+ * Retry-After 600, a new list {A} comes 1 s later: nothing is sent before
+ * A's bar ends, one REGISTER via A then. The same from a new address.
+ */
+static void test_restart_waits_for_retry_after_bars(void)
+{
+    static const uint8_t new_ip[4] = {10, 60, 0, 9};
+    const uint8_t a[1][4] = { {10, 60, 0, 1} };
+    struct ims_registration reg;
+    uint64_t at;
+
+    for (int k = 0; k < 2; k++) {
+        start_with_list(&reg, ABC, 2, 0);
+        assert(answer_ra(&reg, 503, 600, 100) == IMS_REG_EV_FAILED);
+        assert(ims_reg_tick(&reg, 100) == IMS_REG_EV_SEND && in_use(&reg, PB));
+        assert(answer_ra(&reg, 503, 600, 200) == IMS_REG_EV_FAILED);
+        if (k == 0) {
+            /* A new list {A}: B, in use, left it. */
+            ims_reg_set_pcscf_list(&reg, a, 1, 2);
+            assert(ims_reg_restart(&reg, IP, 5062, 1000) == IMS_REG_EV_NONE);
+        } else {
+            /* A new address, the same list. */
+            assert(ims_reg_restart(&reg, new_ip, 5062, 1000) == IMS_REG_EV_NONE);
+        }
+        assert(ims_reg_next_deadline(&reg, &at) && at >= 100 + 600000);
+        assert(ims_reg_tick(&reg, at - 1) == IMS_REG_EV_NONE);
+        assert(ims_reg_tick(&reg, at) == IMS_REG_EV_SEND && in_use(&reg, PA));
+        if (k == 1)
+            assert(!memcmp(reg.local_ip, new_ip, 4));
+    }
+
+    /* Registered via B (no retry delay running), A barred: a list {A}
+     * waits for A's bar, then via A. */
+    {
+        struct ims_reg_response ok = response(200, 3600);
+
+        start_with_list(&reg, ABC, 2, 0);
+        assert(answer_ra(&reg, 503, 600, 100) == IMS_REG_EV_FAILED);
+        assert(ims_reg_tick(&reg, 100) == IMS_REG_EV_SEND && in_use(&reg, PB));
+        assert(ims_reg_on_response(&reg, &ok, 200) == IMS_REG_EV_REGISTERED);
+        ims_reg_set_pcscf_list(&reg, a, 1, 2);
+        assert(ims_reg_restart(&reg, IP, 5062, 1000) == IMS_REG_EV_NONE);
+        assert(!ims_reg_is_registered(&reg));
+        assert(ims_reg_next_deadline(&reg, &at) && at == 100 + 600000);
+        assert(ims_reg_tick(&reg, at - 1) == IMS_REG_EV_NONE);
+        assert(ims_reg_tick(&reg, at) == IMS_REG_EV_SEND && in_use(&reg, PA));
+    }
+
+    /* Nothing barred: at once, as before. */
+    start_with_list(&reg, ABC, 2, 0);
+    {
+        struct ims_reg_response ok = response(200, 3600);
+
+        assert(ims_reg_on_response(&reg, &ok, 0) == IMS_REG_EV_REGISTERED);
+    }
+    ims_reg_set_pcscf_list(&reg, (const uint8_t (*)[4])PB, 1, 2);
+    assert(ims_reg_restart(&reg, IP, 5062, 1000) == IMS_REG_EV_SEND &&
+           in_use(&reg, PB));
+    printf("test_restart_waits_for_retry_after_bars: ok\n");
+}
+
+/*
+ * A retry delay running is kept when the new list holds only P-CSCFs that
+ * already failed in the cycle; a P-CSCF neither marked nor tried in it is
+ * used at once (annex U, 24229a.txt:23802).
+ */
+static void test_restart_keeps_retry_delay_unless_fresh_pcscf(void)
+{
+    struct ims_reg_response tf = timer_f(true);
+    const uint8_t ba[2][4] = { {10, 60, 0, 7}, {10, 60, 0, 1} };
+    const uint8_t cab[3][4] = { {10, 60, 0, 8}, {10, 60, 0, 1},
+                                {10, 60, 0, 7} };
+    struct ims_registration reg;
+    uint64_t at, before;
+
+    start_with_list(&reg, ABC, 2, 0);
+    assert(ims_reg_on_response(&reg, &tf, 32000) == IMS_REG_EV_FAILED);
+    assert(ims_reg_tick(&reg, 32000) == IMS_REG_EV_SEND && in_use(&reg, PB));
+    assert(ims_reg_on_response(&reg, &tf, 64000) == IMS_REG_EV_FAILED);
+    assert(ims_reg_next_deadline(&reg, &before) && before == 64000 + 60000);
+    /* Only A and B, both failed: the delay is kept. */
+    ims_reg_set_pcscf_list(&reg, ba, 2, 2);
+    assert(ims_reg_restart(&reg, IP, 5062, 65000) == IMS_REG_EV_NONE);
+    assert(ims_reg_next_deadline(&reg, &at) && at == before);
+    assert(ims_reg_tick(&reg, at - 1) == IMS_REG_EV_NONE);
+    /* C, fresh: at once via it. */
+    ims_reg_set_pcscf_list(&reg, cab, 3, 3);
+    assert(ims_reg_restart(&reg, IP, 5062, 66000) == IMS_REG_EV_SEND &&
+           in_use(&reg, PC));
+    printf("test_restart_keeps_retry_delay_unless_fresh_pcscf: ok\n");
+}
+
 int main(void)
 {
     test_pcscf_marks_kept_across_same_list();
+    test_restart_waits_for_retry_after_bars();
+    test_restart_keeps_retry_delay_unless_fresh_pcscf();
     test_register_timer_f_tries_next_pcscf();
     test_transport_error_tries_next_pcscf();
     test_backoff_only_after_all_pcscf_tried();
