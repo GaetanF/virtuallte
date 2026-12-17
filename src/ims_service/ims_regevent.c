@@ -637,17 +637,23 @@ static enum ims_regevent_status on_contact(struct px *p, const struct attr *a,
     if (st != IMS_REGEVENT_OK)
         return st;
     c->event = (enum ims_regevent_event)e;
+    /* Optional numbers: one that is not an xs:unsignedLong (965-966) is
+     * dropped alone and reported absent, as a missing one is. Rejecting the
+     * document for it would hide the rest of it (our contact's own
+     * deactivation, in another registration perhaps). */
     if (expires) {
         st = get_uint(p, expires, UINT64_MAX, &c->expires);
-        if (st != IMS_REGEVENT_OK)
+        if (st == IMS_REGEVENT_OK)
+            c->has_expires = true;
+        else if (st != IMS_REGEVENT_E_NUMBER)
             return st;
-        c->has_expires = true;
     }
     if (retry) {
         st = get_uint(p, retry, UINT64_MAX, &c->retry_after);
-        if (st != IMS_REGEVENT_OK)
+        if (st == IMS_REGEVENT_OK)
+            c->has_retry_after = true;
+        else if (st != IMS_REGEVENT_E_NUMBER)
             return st;
-        c->has_retry_after = true;
     }
     p->doc->n_contacts++;
     p->doc->regs[c->reg].n_contacts++;
@@ -1483,10 +1489,13 @@ enum ims_regevent_vaction ims_regevent_version_check(
         return IMS_REGEVENT_V_PROCESS;
     }
     /* "less than the local version, the document is discarded"
-     * (774-775). The same one again is no new document: versions
-     * "increment by one for each new document sent" (611-613). */
-    if (version <= v->local)
+     * (774-775): only a lower one. The same version again is not covered
+     * by the text; it is processed (a repeat of the same document changes
+     * nothing), and the local version stays. */
+    if (version < v->local)
         return IMS_REGEVENT_V_DISCARD;
+    if (version == v->local)
+        return IMS_REGEVENT_V_PROCESS;
     /* "one higher": processed (767-770). */
     if ((uint64_t)version == (uint64_t)v->local + 1) {
         v->local = version;

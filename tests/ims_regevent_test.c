@@ -331,18 +331,8 @@ static void test_parse_malformed_rejected(void)
           IMS_REGEVENT_E_SYNTAX },
         { R0 REG0 C0 "<uri>sip:a @h</uri></contact>" END0,
           IMS_REGEVENT_E_SYNTAX },
-        { R0 REG0 "<contact id=\"c\" state=\"active\" event=\"shortened\""
-          " expires=\"soon\"><uri>sip:a@h</uri></contact>" END0,
-          IMS_REGEVENT_E_NUMBER },
-        { R0 REG0 "<contact id=\"c\" state=\"active\" event=\"shortened\""
-          " expires=\"\"><uri>sip:a@h</uri></contact>" END0,
-          IMS_REGEVENT_E_NUMBER },
-        { R0 REG0 "<contact id=\"c\" state=\"active\" event=\"shortened\""
-          " expires=\"-1\"><uri>sip:a@h</uri></contact>" END0,
-          IMS_REGEVENT_E_NUMBER },
-        { R0 REG0 "<contact id=\"c\" state=\"active\" event=\"probation\""
-          " retry-after=\"18446744073709551616\"><uri>sip:a@h</uri>"
-          "</contact>" END0, IMS_REGEVENT_E_NUMBER },
+        /* A malformed optional expires or retry-after is dropped alone:
+         * test_bad_optional_attr_dropped_only. */
         { "<reginfo xmlns=\"" NS "\" version=\"4294967296\" state=\"full\"/>",
           IMS_REGEVENT_E_NUMBER },
         { "<reginfo xmlns=\"" NS "\" version=\"1x\" state=\"full\"/>",
@@ -1067,9 +1057,10 @@ static void test_version_tracking(void)
     /* One higher: processed (767-770). */
     assert(ims_regevent_version_check(&v, 6, IMS_REGEVENT_DOC_PARTIAL) ==
            IMS_REGEVENT_V_PROCESS && v.local == 6);
-    /* The same again, then lower: discarded (774-775), nothing moves. */
+    /* The same again: processed, nothing moves (test_equal_version_
+     * processed); lower: discarded (774-775). */
     assert(ims_regevent_version_check(&v, 6, IMS_REGEVENT_DOC_PARTIAL) ==
-           IMS_REGEVENT_V_DISCARD && v.local == 6);
+           IMS_REGEVENT_V_PROCESS && v.local == 6);
     assert(ims_regevent_version_check(&v, 2, IMS_REGEVENT_DOC_FULL) ==
            IMS_REGEVENT_V_DISCARD && v.local == 6);
     /* A gap in a partial one: processed, set to it, ask for the full state
@@ -1105,6 +1096,117 @@ static void test_version_tracking(void)
     printf("test_version_tracking: ok\n");
 }
 
+/*
+ * rfc3680.txt:774-775 discards only a document whose version is lower than
+ * the local one. The same version again is processed (the local version
+ * stays): a notifier that sends a changed document under the version it
+ * already used is not lost; a repeat of the same one changes nothing.
+ */
+static void test_equal_version_processed(void)
+{
+    struct ims_regevent_version v;
+
+    ims_regevent_version_reset(&v);
+    assert(ims_regevent_version_check(&v, 3, IMS_REGEVENT_DOC_FULL) ==
+           IMS_REGEVENT_V_PROCESS && v.local == 3);
+    assert(ims_regevent_version_check(&v, 3, IMS_REGEVENT_DOC_PARTIAL) ==
+           IMS_REGEVENT_V_PROCESS && v.local == 3);
+    assert(ims_regevent_version_check(&v, 3, IMS_REGEVENT_DOC_FULL) ==
+           IMS_REGEVENT_V_PROCESS && v.local == 3);
+    /* Then one higher still counts from it, and lower is discarded. */
+    assert(ims_regevent_version_check(&v, 4, IMS_REGEVENT_DOC_PARTIAL) ==
+           IMS_REGEVENT_V_PROCESS && v.local == 4);
+    assert(ims_regevent_version_check(&v, 3, IMS_REGEVENT_DOC_PARTIAL) ==
+           IMS_REGEVENT_V_DISCARD && v.local == 4);
+    /* At 0 (the first value, rfc3680.txt:612): the same again too. */
+    ims_regevent_version_reset(&v);
+    assert(ims_regevent_version_check(&v, 0, IMS_REGEVENT_DOC_FULL) ==
+           IMS_REGEVENT_V_PROCESS);
+    assert(ims_regevent_version_check(&v, 0, IMS_REGEVENT_DOC_PARTIAL) ==
+           IMS_REGEVENT_V_PROCESS && v.local == 0);
+    printf("test_equal_version_processed: ok\n");
+}
+
+/*
+ * A malformed optional number (expires, retry-after: xs:unsignedLong,
+ * rfc3680.txt:965-966) drops that attribute only: reported absent, as a
+ * missing one is, and the rest of the document, our contact's event
+ * included, is kept. A malformed required number (version) still rejects.
+ */
+static void test_bad_optional_attr_dropped_only(void)
+{
+    static const char *const bad[] = { "soon", "", "-1", "-5", " ", "1x",
+                                       "18446744073709551616", "0x10" };
+    struct ims_regevent_match m;
+    char doc[1024];
+
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        /* A bad expires on our contact's deactivation: kept, deactivated. */
+        snprintf(doc, sizeof(doc),
+                 R0 "<registration aor=\"" OUR_AOR "\" id=\"r\""
+                 " state=\"terminated\">"
+                 "<contact id=\"c\" state=\"terminated\" event=\"deactivated\""
+                 " expires=\"%s\" retry-after=\"%s\">"
+                 "<uri>sip:001010000000001@10.45.0.2:5060</uri></contact>"
+                 "</registration></reginfo>", bad[i], bad[i]);
+        expect_ok(doc, "bad optional number");
+        assert(g_doc.n_regs == 1 && g_doc.n_contacts == 1);
+        assert(!g_doc.contacts[0].has_expires &&
+               g_doc.contacts[0].expires == 0);
+        assert(!g_doc.contacts[0].has_retry_after &&
+               g_doc.contacts[0].retry_after == 0);
+        ims_regevent_match(&g_doc, OUR_AOR, OUR_CONTACT, &m);
+        assert(m.found == IMS_REGEVENT_CONTACT_FOUND);
+        assert(m.event == IMS_REGEVENT_EV_DEACTIVATED);
+        assert(m.state == IMS_REGEVENT_CONTACT_TERMINATED);
+        assert(!m.has_expires && !m.has_retry_after);
+
+        /* A bad one on a shortened contact, a good one on the next. */
+        snprintf(doc, sizeof(doc),
+                 R0 "<registration aor=\"" OUR_AOR "\" id=\"r\""
+                 " state=\"active\">"
+                 "<contact id=\"a\" state=\"active\" event=\"shortened\""
+                 " expires=\"%s\"><uri>sip:x@10.0.0.9</uri></contact>"
+                 "<contact id=\"b\" state=\"terminated\" event=\"probation\""
+                 " retry-after=\"90\"><uri>sip:y@10.0.0.9</uri></contact>"
+                 "</registration></reginfo>", bad[i]);
+        expect_ok(doc, "bad then good");
+        assert(g_doc.n_contacts == 2);
+        assert(!g_doc.contacts[0].has_expires);
+        assert(g_doc.contacts[0].event == IMS_REGEVENT_EV_SHORTENED);
+        assert(g_doc.contacts[1].has_retry_after &&
+               g_doc.contacts[1].retry_after == 90);
+    }
+    /* Good values are still read, 0 and the 64-bit top included. */
+    expect_ok(R0 "<registration aor=\"" OUR_AOR "\" id=\"r\" state=\"active\">"
+              "<contact id=\"c\" state=\"active\" event=\"shortened\""
+              " expires=\" 0 \" retry-after=\"18446744073709551615\">"
+              "<uri>sip:a@h</uri></contact></registration></reginfo>",
+              "good numbers");
+    assert(g_doc.contacts[0].has_expires && g_doc.contacts[0].expires == 0);
+    assert(g_doc.contacts[0].has_retry_after &&
+           g_doc.contacts[0].retry_after == UINT64_MAX);
+    /* An over-long value is not a number problem: still a reject. */
+    {
+        static char big[IMS_REGEVENT_MAX_ATTR_LEN + 200];
+        size_t n = (size_t)snprintf(big, sizeof(big),
+                                    R0 "<registration aor=\"sip:a@x\" id=\"r\""
+                                    " state=\"active\"><contact id=\"c\""
+                                    " state=\"active\" event=\"shortened\""
+                                    " expires=\"");
+
+        memset(big + n, '1', IMS_REGEVENT_MAX_ATTR_LEN + 1);
+        snprintf(big + n + IMS_REGEVENT_MAX_ATTR_LEN + 1,
+                 sizeof(big) - n - IMS_REGEVENT_MAX_ATTR_LEN - 1,
+                 "\"><uri>sip:a@h</uri></contact>" END0);
+        expect_reject(big, IMS_REGEVENT_E_TOO_LONG, "long expires");
+    }
+    /* The required version: still a reject. */
+    expect_reject("<reginfo xmlns=\"" NS "\" version=\"-1\" state=\"full\"/>",
+                  IMS_REGEVENT_E_NUMBER, "bad version");
+    printf("test_bad_optional_attr_dropped_only: ok\n");
+}
+
 int main(void)
 {
     test_parse_full_active();
@@ -1122,6 +1224,8 @@ int main(void)
     test_uri_equal_rfc3261();
     test_match_our_contact();
     test_version_tracking();
+    test_equal_version_processed();
+    test_bad_optional_attr_dropped_only();
     printf("ims_regevent_test: OK\n");
     return 0;
 }

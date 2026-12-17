@@ -130,7 +130,9 @@ struct ims_regevent_contact {
     enum ims_regevent_contact_state state;
     enum ims_regevent_event event;
     /* xs:unsignedLong seconds (rfc3680.txt:707-716, 965-966); 0 is a
-     * value, hence the flags. */
+     * value, hence the flags. A value that is not such a number is
+     * dropped alone: its flag false, as when it is missing, the rest of
+     * the document kept. */
     bool has_expires;
     uint64_t expires;
     bool has_retry_after;
@@ -211,6 +213,17 @@ struct ims_regevent_match {
  * name-addr forms as a Contact header field value carries them
  * ("<sip:...>;params"): the URI between '<' and '>' is used. The
  * document's own strings are taken as they are.
+ *
+ * Which identities to pass: the caller calls this once per public user
+ * identity it holds, the one it registered and every P-Associated-URI
+ * entry of the last 2xx (sip and tel alike). The S-CSCF lists only the
+ * non-barred identities (24229a.txt:8897), each in its own <registration>
+ * (8880, 5709-5716): the identity registered (a temporary IMPU by default)
+ * may be barred and absent while the others carry our contact. `contact`
+ * is the Contact exactly as the last REGISTER sent it (with a port that
+ * security agreement rewrote, the rewritten one). A registration
+ * "terminated" for the identity holds no binding (8882-8886): with
+ * CONTACT_ABSENT, reg_state says so.
  */
 void ims_regevent_match(const struct ims_regevent_doc *doc, const char *aor,
                         const char *contact, struct ims_regevent_match *out);
@@ -226,8 +239,8 @@ struct ims_regevent_version {
 };
 
 enum ims_regevent_vaction {
-    IMS_REGEVENT_V_DISCARD = 0,     /* older or the same: not processed */
-    IMS_REGEVENT_V_PROCESS,         /* the first, or one higher */
+    IMS_REGEVENT_V_DISCARD = 0,     /* older: not processed */
+    IMS_REGEVENT_V_PROCESS,         /* the first, the same or one higher */
     /* More than one higher: processed, and a refresh SUBSCRIBE should ask
      * for the full state (partial documents only: a full one is it). */
     IMS_REGEVENT_V_PROCESS_REFRESH,
