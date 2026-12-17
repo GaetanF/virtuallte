@@ -142,9 +142,10 @@ struct ims_reg_response {
     char pau[IMS_REG_MAX_PAU][IMS_SIP_URI_MAX];
 };
 
-/* P-CSCF addresses kept from the IMS session: the list the bridge pushes,
- * in the network's order, the ones beyond it dropped (TS 24.008 gives no
- * fixed count for the protocol configuration options' P-CSCF addresses). */
+/* P-CSCF addresses kept from the IMS session, in the network's order. The
+ * engine keeps at most three of them (NAS_PCSCF_MAX: 24008.txt:34491, a UE
+ * may ignore all but the first 3); this bound is at least that (asserted
+ * in state_bridge.c), one slot to spare. */
 #define IMS_REG_MAX_PCSCF 4
 
 /*
