@@ -3208,6 +3208,70 @@ static void test_refresh_cap_applied_on_the_wire(void)
     printf("test_refresh_cap_applied_on_the_wire: ok\n");
 }
 
+/* ------------------------------------------------------------------------ */
+/* keep-alive                                                                */
+/* ------------------------------------------------------------------------ */
+
+/* Every datagram the UE sends, then the peer's own handling. */
+static struct {
+    pthread_mutex_t lock;
+    unsigned all, registers, other;
+    char first_other[64];
+} g_tx = { .lock = PTHREAD_MUTEX_INITIALIZER };
+
+static int counting_tx(const uint8_t *packet, size_t len, void *ud)
+{
+    struct ims_udp_packet udp;
+
+    pthread_mutex_lock(&g_tx.lock);
+    g_tx.all++;
+    if (ims_ip_parse_udp_ipv4(packet, len, &udp) == 0 &&
+        udp.payload_len >= 9 && !memcmp(udp.payload, "REGISTER ", 9)) {
+        g_tx.registers++;
+    } else {
+        if (!g_tx.other++)
+            snprintf(g_tx.first_other, sizeof(g_tx.first_other), "%.*s",
+                     (int)(udp.payload_len < 40 ? udp.payload_len : 40),
+                     (const char *)udp.payload);
+    }
+    pthread_mutex_unlock(&g_tx.lock);
+    return peer_tx(packet, len, ud);
+}
+
+/*
+ * No SIP keep-alive by default: once registered (granted 600 s, so the
+ * refresh is minutes away), the UE sends nothing at all, neither a CRLF
+ * ping (RFC 5626 §4.4.1) nor an OPTIONS, and its worker does not wake to
+ * send one.
+ */
+static void test_no_keepalive_default(void)
+{
+    static struct sip_peer peer;
+    struct ims_service *svc = start(&peer, false, 600, false);
+    unsigned long cycles;
+
+    ims_service_set_tx_callback(svc, counting_tx, &peer);
+    peer_activate(&peer);
+    assert(wait_until(is_registered, svc, 3000) == 0);
+    ms_sleep(100);
+    pthread_mutex_lock(&g_tx.lock);
+    g_tx.all = g_tx.registers = g_tx.other = 0;
+    pthread_mutex_unlock(&g_tx.lock);
+    cycles = ims_service_test_worker_cycles(svc);
+    ms_sleep(5000);
+    pthread_mutex_lock(&g_tx.lock);
+    printf("  registered and idle 5 s: %u datagram(s) (%u REGISTER, %u other"
+           "%s%s), %lu worker pass(es)\n", g_tx.all, g_tx.registers,
+           g_tx.other, g_tx.other ? ": " : "", g_tx.first_other,
+           ims_service_test_worker_cycles(svc) - cycles);
+    assert(g_tx.all == 0);
+    pthread_mutex_unlock(&g_tx.lock);
+    assert(peer_count(&peer, "OPTIONS") == 0);
+    assert(ims_service_test_worker_cycles(svc) - cycles <= 1);
+    finish(svc);
+    printf("test_no_keepalive_default: ok\n");
+}
+
 /* RECOVERY_TESTS="name,name": only those (a reproduction, one at a time). */
 static bool selected(const char *name)
 {
@@ -3294,6 +3358,7 @@ int main(void)
     RUN(test_n4_timer_f_cycles_two_pcscfs);
     RUN(test_retry_after_bar_survives_recycle);
     RUN(test_refresh_cap_applied_on_the_wire);
+    RUN(test_no_keepalive_default);
     printf("ims_sip_recovery_test: OK\n");
     return 0;
 }
