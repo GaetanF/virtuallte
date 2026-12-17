@@ -1446,6 +1446,107 @@ static void test_pcscf_change_waits_for_call_end(void)
     printf("test_pcscf_change_waits_for_call_end: ok\n");
 }
 
+/* An MO SMS whose MESSAGE gets no answer (the peer scripted silent): the
+ * registration is lost on its Timer F, with its result. */
+static void sms_lost_by_timer_f(struct sip_peer *peer, struct ims_service *svc)
+{
+    static const uint8_t k_sms[] = {0x00, 0x01, 0x00, 0x0b, 0x91, 0x33, 0x16,
+                                    0x21, 0x32, 0x43, 0xf4, 0x00, 0x00, 0x02,
+                                    0xe8, 0x34};
+    enum ims_sms_result res;
+    bool done = false;
+    uint32_t ref;
+
+    peer_script(peer, &(struct peer_rule){ .method = "MESSAGE", .count = 1,
+                                           .act = PEER_ACT_SILENT });
+    assert(ims_service_submit_sms(svc, k_sms, sizeof(k_sms), &ref) == 0);
+    for (int k = 0; k < 1000 && !done; k++) {
+        assert(ims_service_poll_sms_result(svc, ref, &done, &res) == 0);
+        if (!done)
+            ms_sleep(5);
+    }
+    assert(done && res == IMS_SMS_RESULT_SEND_FAILED);
+}
+
+/*
+ * A request sent from the registered contact during a call (here a
+ * MESSAGE) gets no answer: its Timer F unbinds the contact (TS 24.229
+ * §5.1.2A.1.6, 24229a.txt:5951-5958), the registration is lost and an
+ * initial registration follows. That event is not one that ends a call
+ * (TS 24.229 §5.1.1.4.1 orders that for a re-REGISTER's Timer F only): the
+ * call stays ACTIVE, its media flow, nothing is sent for it (no BYE, no
+ * CANCEL), and it is registered again.
+ *  - One P-CSCF: the initial REGISTER goes to it again after the retry
+ *    delay; the call's path is untouched.
+ *  - Two (A in use, B known): the initial REGISTER goes to B at once, and
+ *    the SIP transport is bound to B under the live call. What the call's
+ *    next in-dialog request does is recorded: it leaves via B, and is
+ *    answered.
+ */
+static void test_call_kept_through_request_loss(void)
+{
+    static struct sip_peer peer;
+    const struct peer_rule ab_rules[] = {
+        { .method = "REGISTER", .act = PEER_ACT_ACCEPT, .expires_s = 600 },
+        { .method = "INFO", .act = PEER_ACT_ACCEPT },
+        { .method = "BYE", .act = PEER_ACT_ACCEPT },
+    };
+    struct ims_service *svc = start(&peer, 600);
+    struct ims_service_reg_info i;
+    struct sip_counts before;
+    struct peer_txn info, bye;
+    struct dlg d;
+    uint32_t id = mo_active(&peer, svc, &d);
+
+    /* One P-CSCF. */
+    assert(rtp_flowing(200));
+    before = sip_counts(&peer);
+    sms_lost_by_timer_f(&peer, svc);
+    assert(wait_until(not_registered, svc, 1000) == 0);
+    ims_service_registration_info(svc, &i);
+    assert(i.loss.reason == IMS_REG_LOSS_TIMEOUT);
+    expect_live(svc, id);
+    assert(rtp_flowing(200));
+    assert(wait_until(is_registered, svc, 2 * TEST_BACKOFF_BASE_MS + 1000) == 0);
+    assert(peer_count(&peer, "REGISTER") == 2);
+    expect_live(svc, id);
+    assert(rtp_flowing(200));
+    assert(same_counts(before, sip_counts(&peer)));
+    printf("  one P-CSCF: registration lost and back, the call kept\n");
+    finish(svc);
+
+    /* Two P-CSCFs. */
+    svc = start_ab(&peer, ab_rules, 3);
+    id = mo_active(&peer, svc, &d);
+    assert(rtp_flowing(200));
+    before = sip_counts(&peer);
+    sms_lost_by_timer_f(&peer, svc);
+    assert(register_to(&peer, k_pb, 1, 1000) == 0);
+    assert(wait_until(is_registered, svc, 1000) == 0 && using(svc, k_pb));
+    expect_live(svc, id);
+    assert(rtp_flowing(200));
+    assert(same_counts(before, sip_counts(&peer)));
+    assert(ims_service_test_call_request(svc, id, "INFO") == 0);
+    for (int k = 0; k < 400 && peer_count(&peer, "INFO") < 1; k++)
+        ms_sleep(5);
+    ms_sleep(300);
+    assert(peer_txn(&peer, "INFO", 0, &info) == 0);
+    printf("  two P-CSCFs: registered via B, the call kept; its next "
+           "in-dialog request (INFO) went to %u.%u.%u.%u, answered %d\n",
+           info.dst_ip[0], info.dst_ip[1], info.dst_ip[2], info.dst_ip[3],
+           info.answer);
+    assert(!memcmp(info.dst_ip, k_pb, 4) && info.answer == 200);
+    expect_live(svc, id);
+    assert(ims_service_call_hangup(svc, id) == 0);
+    (void)expect_end(svc, id, IMS_CALL_END_LOCAL, IMS_CALL_CAUSE_NORMAL, 2000);
+    assert(peer_txn(&peer, "BYE", 0, &bye) == 0);
+    printf("  its BYE went to %u.%u.%u.%u\n", bye.dst_ip[0], bye.dst_ip[1],
+           bye.dst_ip[2], bye.dst_ip[3]);
+    assert(!memcmp(bye.dst_ip, k_pb, 4));
+    finish(svc);
+    printf("test_call_kept_through_request_loss: ok\n");
+}
+
 /*
  * The wait for the call's end gives way to a recovery that comes first.
  * A re-REGISTER's Timer F via A: the flow failed, the call ends with it
@@ -1722,6 +1823,7 @@ int main(void)
     RUN(test_call_ends_on_sa_gone);
     RUN(test_pcscf_change_waits_for_call_end);
     RUN(test_pcscf_change_with_call_recovery_trigger_first);
+    RUN(test_call_kept_through_request_loss);
     RUN(test_new_ip_initial_registration);
     RUN(test_n4_waits_for_call_end);
     printf("ims_call_end_test: OK\n");
