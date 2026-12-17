@@ -1489,6 +1489,66 @@ static void test_ims_reject_backoff_bounded(void)
     close(lb.fd);
 }
 
+/*
+ * The core refuses every IMS PDU session request with #31 and no timer: the
+ * UE's own cycle runs (its back-off sequence, three at the cap) and ends.
+ * The bridge then sets the engine's re-arm time, 15..30 min later, and
+ * nothing is asked before it; at it, a new cycle starts. The host's
+ * session is never touched. Virtual time, in steps the engine worker sees.
+ */
+static void advance_and_pump(struct loopback *lb, uint64_t ms, uint64_t step)
+{
+    for (uint64_t done = 0; done < ms; done += step) {
+        ue_timers_test_advance_ms(ms - done < step ? ms - done : step);
+        (void)loopback_pump(lb, 30, NULL);
+    }
+}
+
+static void test_rearm_through_the_bridge(void)
+{
+    struct loopback lb = { .seq = 1, .sub = &default_subscriber,
+                           .auth_failure_cause = -1, .ims_reject_cause = 31,
+                           .ims_reject_ie = -1 };
+    struct ue_engine_snapshot snap;
+    struct ue_engine_diag d;
+    uint64_t left;
+    int requests, i;
+
+    start_ue(&lb, NULL);
+    assert(loopback_pump(&lb, 10000, host_up_ims_asked));
+    for (i = 0; i < 200; i++) {
+        assert(state_bridge_get_snapshot(&snap) == 0);
+        if (snap.ims_recovery_exhausted)
+            break;
+        advance_and_pump(&lb, 10000, 10000);
+    }
+    assert(snap.ims_recovery_exhausted && !snap.ims_network_backoff);
+    (void)loopback_pump(&lb, 100, NULL);
+    requests = lb.ims_requests;
+    assert(state_bridge_get_diag(&d) == 0);
+    left = d.own[1].rearm_left_ms;
+    printf("  IMS cycle exhausted after %d requests: re-arm %s in %llu s\n",
+           requests, d.own[1].rearm_set ? "set" : "NOT set",
+           (unsigned long long)(left / 1000));
+    assert(d.own[1].rearm_set);
+    assert(left >= 15 * 60000 - 1000 && left <= 30 * 60000);
+    /* Nothing before it (the real time the pumps take runs on the same
+     * clock: 30 s of margin). */
+    advance_and_pump(&lb, left - 30000, 60000);
+    assert(lb.ims_requests == requests);
+    assert(state_bridge_get_snapshot(&snap) == 0 && snap.ims_recovery_exhausted);
+    /* At it, a new cycle: its first request at once (the next ones after
+     * the cycle's own back-off). */
+    advance_and_pump(&lb, 31000, 1000);
+    (void)loopback_pump(&lb, 500, NULL);
+    printf("  at the re-arm time: %d request(s) more\n",
+           lb.ims_requests - requests);
+    assert(lb.ims_requests >= requests + 1);
+    assert(lb.internet && lb.internet_est == 1 && lb.releases == 0);
+    state_bridge_shutdown_default();
+    close(lb.fd);
+}
+
 static bool ims_asked_twice(const struct loopback *lb)
 {
     return lb->releases >= 1 && lb->ims_requests >= 2;
@@ -5306,6 +5366,7 @@ static const struct {
     IMS_TEST(test_request_in_flight_outlasting_timer_f_invalidates),
     IMS_TEST(test_internet_untouched_on_n4),
     IMS_TEST(test_no_nas_from_ims),
+    IMS_TEST(test_rearm_through_the_bridge),
 #undef IMS_TEST
 };
 
@@ -5352,6 +5413,7 @@ int main(void)
     run_scenario(false, 5);
     run_scenario(false, 6);
     test_ims_reject_backoff_bounded();
+    test_rearm_through_the_bridge();
     test_ims_recycle_through_bridge();
     test_down_up_between_polls_seen();
     test_core_restart_plain_identity_request_discarded();

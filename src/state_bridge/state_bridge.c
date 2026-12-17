@@ -11,6 +11,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdatomic.h>
+#include <stdint.h>
+#include <sys/random.h>
 #include <time.h>
 
 #include "../modem_state/modem_state.h"
@@ -23,6 +25,7 @@
 #include "../runtime/ue_timers.h"
 #include "../common/thread_name.h"
 #include "../common/host_connect.h"
+#include "ims_rearm.h"
 
 enum bridge_command_type {
     BRIDGE_RADIO, BRIDGE_REGISTER, BRIDGE_CONNECT, BRIDGE_DISCONNECT,
@@ -59,6 +62,9 @@ struct state_bridge {
      * generation counting its fact's changes (available from the start). */
     struct ims_access_facts ims_access;
     bool ims_access_valid;
+    /* Engine thread: when the IMS session's exhausted recovery cycle gets a
+     * new one (the engine's re-arm time). */
+    struct ims_rearm ims_rearm;
     atomic_bool engine_running;
     bool engine_thread_started;
     struct bridge_command *cmd_head;
@@ -545,6 +551,9 @@ static void *bridge_engine_worker(void *arg)
             break;
         changed = bridge_engine_step(b, &tick_ms);
         suspect = backstop && changed;
+        /* The re-arm time follows what the engine just did, before its next
+         * deadline is read below. */
+        ims_rearm_apply(&b->ims_rearm, &b->engine, tick_ms);
 
         /* The snapshot is refreshed only on this thread (commands, tick):
          * a change is published (under the lock) before the wake-up. */
@@ -1102,6 +1111,15 @@ int state_bridge_init_with_config(struct state_bridge **out_bridge,
     if (ue_engine_init(&bridge->engine, cfg, 1) < 0)
         goto fail;
 
+    {
+        uint64_t seed;
+
+        /* Instances whose cycles end together draw apart; a spread, no
+         * secret: the clock when entropy fails. */
+        if (getentropy(&seed, sizeof(seed)) != 0)
+            seed = ue_timers_now_ms() ^ (uint64_t)(uintptr_t)bridge;
+        ims_rearm_init(&bridge->ims_rearm, seed);
+    }
     apn_context_manager_init(&bridge->apn_contexts, cfg->ims.enabled);
     apn_context_upsert(&bridge->apn_contexts,
                        cfg->network.dnn,

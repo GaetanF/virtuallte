@@ -72,7 +72,7 @@ IMS_SRC := $(wildcard src/ims_service/*.c) src/common/sms_address.c src/voice/vo
 TESTS := ims_ip_test ue_plmn_test ims_digest_test apn_context_test ue_rls_test mbim_ntb_test ue_nas_security_test ue_instance_config_test mbim_indications_test ue_nas_codec_test mbim_sms_store_test mbim_connect_test mbim_voice_test voice_audio_test ims_call_util_test ims_rpdata_test ims_sms_tracker_test ims_registration_test ims_media_test ue_radio_initial_test ims_shutdown_test ims_register_identity_test ims_sip_flow_test ims_call_flow_test ims_call_end_test ue_worker_test ue_autonomous_integration_test usb_worker_test pcap_writer_test usb_descriptors_test usb_dev_test usbip_engine_test usbip_server_test at_engine_test at_redact_test usb_pcm_test mbim_pin_test mbim_sim_identity_test mbim_subscriptions_test uac_port_test ims_aka_conformance_test log_test ims_clock_step_test
 TESTS += mbim_core_queues_test instance_test ctl_port_test ctl_cmd_test mono_wait_test
 TESTS += ue_ran_transport_test ue_engine_ran_test ue_mm_test ue_sm_test nas_dl_builder_test ue_forbidden_test ue_rrc_test
-TESTS += ims_secagree_test ue_sm_backoff_test ue_qos_test ims_levels_test
+TESTS += ims_secagree_test ue_sm_backoff_test ue_qos_test ims_levels_test ims_rearm_test
 TESTS += fake_core_sip_test fake_core_suci_test fake_core_nas_auth_test
 TESTS += ue_usim_sqn_test usim_state_bridge_test
 TESTS += ims_sip_tools_test ims_sip_recovery_test
@@ -445,7 +445,7 @@ tests/ue_usim_state_test: tests/ue_usim_state_test.c src/ue_engine/ue_usim_state
 # (-DUSIM_STATE_TESTING on every source: struct usim_paths changes with it);
 # usim_state_bridge_prod_test: the same file without it, the production
 # module on its canonical paths, and the packaging.
-tests/usim_state_bridge_test: tests/usim_state_bridge_test.c tests/usim_test_tree.h tests/loopback_gnb.h src/state_bridge/state_bridge.c $(wildcard src/ue_engine/*.c) $(IMS_SRC) src/apn_context/apn_context.c src/runtime/instance.c src/runtime/ue_instance_config.c src/runtime/ue_plmn.c src/runtime/ue_timers.c src/modem_state/modem_state.c src/common/log.c src/common/pcap_writer.c
+tests/usim_state_bridge_test: tests/usim_state_bridge_test.c tests/usim_test_tree.h tests/loopback_gnb.h src/state_bridge/state_bridge.c src/state_bridge/ims_rearm.c $(wildcard src/ue_engine/*.c) $(IMS_SRC) src/apn_context/apn_context.c src/runtime/instance.c src/runtime/ue_instance_config.c src/runtime/ue_plmn.c src/runtime/ue_timers.c src/modem_state/modem_state.c src/common/log.c src/common/pcap_writer.c
 	$(CC) $(CPPFLAGS) -DUSIM_STATE_TESTING $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
 
 # S3-5e. virtuallte-usim: the host-side USIM verbs (vlte usim runs it; no
@@ -557,6 +557,9 @@ tests/ims_registration_test: tests/ims_registration_test.c src/ims_service/ims_r
 tests/ims_levels_test: tests/ims_levels_test.c src/ims_service/ims_levels.c src/common/log.c
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
 
+tests/ims_rearm_test: tests/ims_rearm_test.c src/state_bridge/ims_rearm.c src/state_bridge/ims_rearm.h src/common/log.c
+	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
+
 tests/ims_call_util_test: tests/ims_call_util_test.c src/ims_service/ims_call_util.c
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
 
@@ -584,10 +587,10 @@ tests/ims_call_end_test: tests/ims_call_end_test.c tests/sip_test_peer.h $(IMS_S
 # Both register through a real state bridge: a provisioned USIM state on
 # injected paths (tests/usim_test_tree.h), -DUSIM_STATE_TESTING on every
 # source (struct usim_paths changes with it).
-tests/ue_worker_test: tests/ue_worker_test.c tests/usim_test_tree.h src/state_bridge/state_bridge.c $(wildcard src/ue_engine/*.c) $(IMS_SRC) src/apn_context/apn_context.c src/runtime/ue_instance_config.c src/runtime/ue_plmn.c src/runtime/ue_timers.c src/modem_state/modem_state.c src/common/log.c src/common/pcap_writer.c
+tests/ue_worker_test: tests/ue_worker_test.c tests/usim_test_tree.h src/state_bridge/state_bridge.c src/state_bridge/ims_rearm.c $(wildcard src/ue_engine/*.c) $(IMS_SRC) src/apn_context/apn_context.c src/runtime/ue_instance_config.c src/runtime/ue_plmn.c src/runtime/ue_timers.c src/modem_state/modem_state.c src/common/log.c src/common/pcap_writer.c
 	$(CC) $(CPPFLAGS) -DUSIM_STATE_TESTING $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
 
-tests/ue_autonomous_integration_test: tests/ue_autonomous_integration_test.c tests/usim_test_tree.h tests/sip_test_peer.h src/state_bridge/state_bridge.c $(wildcard src/ue_engine/*.c) $(IMS_SRC) src/apn_context/apn_context.c src/runtime/ue_instance_config.c src/runtime/ue_plmn.c src/runtime/ue_timers.c src/modem_state/modem_state.c src/common/log.c src/common/pcap_writer.c
+tests/ue_autonomous_integration_test: tests/ue_autonomous_integration_test.c tests/usim_test_tree.h tests/sip_test_peer.h src/state_bridge/state_bridge.c src/state_bridge/ims_rearm.c $(wildcard src/ue_engine/*.c) $(IMS_SRC) src/apn_context/apn_context.c src/runtime/ue_instance_config.c src/runtime/ue_plmn.c src/runtime/ue_timers.c src/modem_state/modem_state.c src/common/log.c src/common/pcap_writer.c
 	$(CC) $(CPPFLAGS) -DUSIM_STATE_TESTING $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
 
 
