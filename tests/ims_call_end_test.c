@@ -1478,6 +1478,72 @@ static bool selected(const char *name)
 
 #define RUN(t) do { if (selected(#t)) t(); } while (0)
 
+static int g_n4_calls;
+
+static int count_recycle(void *ud)
+{
+    (void)ud;
+    __atomic_add_fetch(&g_n4_calls, 1, __ATOMIC_SEQ_CST);
+    return 0;
+}
+
+static int n4_asked(void *ud)
+{
+    (void)ud;
+    return __atomic_load_n(&g_n4_calls, __ATOMIC_SEQ_CST) > 0;
+}
+
+/*
+ * A call up while the recovery reaches N4: the recycle would end the call
+ * with the IMS session, so it waits for the call's end. The refresh and
+ * every REGISTER after it are answered 305 (each P-CSCF left at once, the
+ * call kept): two full cycles, four REGISTER failures, the N4 back-off
+ * over, and no recycle while the call lasts; it is asked once the call
+ * has ended.
+ */
+static void test_n4_waits_for_call_end(void)
+{
+    static struct sip_peer peer;
+    const struct peer_rule rules[] = {
+        { .method = "REGISTER", .count = 1, .act = PEER_ACT_ACCEPT,
+          .expires_s = 4 },
+        { .method = "REGISTER", .act = PEER_ACT_RESPOND, .code = 305,
+          .contact = "<sip:10.99.0.9:5060;lr>" },
+        { .method = "BYE", .act = PEER_ACT_ACCEPT },
+    };
+    struct ims_service *svc;
+    struct ims_service_reg_info i;
+    struct dlg d;
+    uint32_t id;
+    uint64_t released;
+
+    __atomic_store_n(&g_n4_calls, 0, __ATOMIC_SEQ_CST);
+    ims_levels_test_set_backoff(500, 500);
+    svc = start_ab(&peer, rules, 3);
+    ims_levels_test_set_backoff(0, 0);
+    ims_service_set_recycle_callback(svc, count_recycle, NULL);
+    peer_push_normal_service(&peer, true);
+    id = mo_active(&peer, svc, &d);
+    /* The refresh (at 2 s) and the cycles: 1 + 4 REGISTERs answered 305. */
+    assert(register_to(&peer, k_pa, 3, 9000) == 0 &&
+           register_to(&peer, k_pb, 2, 4000) == 0);
+    ms_sleep(1000);
+    ims_service_registration_info(svc, &i);
+    printf("  %d REGISTERs, level %s c3=%u, call up: %d recycle(s)\n",
+           peer_count(&peer, "REGISTER"), ims_level_name(i.levels.level),
+           i.levels.c3, __atomic_load_n(&g_n4_calls, __ATOMIC_SEQ_CST));
+    assert(i.levels.c3 >= 2 && __atomic_load_n(&g_n4_calls, __ATOMIC_SEQ_CST) == 0);
+    assert(call_in_state(svc, id, IMS_CALL_ACTIVE, 0, NULL));
+    assert(ims_service_call_hangup(svc, id) == 0);
+    assert(call_in_state(svc, id, IMS_CALL_RELEASED, 5000, NULL));
+    released = test_now_ms();
+    assert(wait_until(n4_asked, NULL, 1000) == 0);
+    printf("  call released, recycle asked %lld ms later\n",
+           (long long)(test_now_ms() - released));
+    finish(svc);
+    printf("test_n4_waits_for_call_end: ok\n");
+}
+
 int main(void)
 {
     if (getenv("TEST_LOG")) {
@@ -1507,6 +1573,7 @@ int main(void)
     RUN(test_pcscf_change_waits_for_call_end);
     RUN(test_pcscf_change_with_call_recovery_trigger_first);
     RUN(test_new_ip_initial_registration);
+    RUN(test_n4_waits_for_call_end);
     printf("ims_call_end_test: OK\n");
     return 0;
 }

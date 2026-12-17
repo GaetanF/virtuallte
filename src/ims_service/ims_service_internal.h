@@ -209,6 +209,7 @@ struct ims_service {
      * pushed facts; kept across IMS sessions (their N4 back-off is). */
     struct ims_levels levels;
     bool recycle_nodev_logged;          /* -ENODEV said once */
+    bool recycle_call_wait_logged;      /* waiting for a call, said once */
 
     struct ims_voice voice;
 };

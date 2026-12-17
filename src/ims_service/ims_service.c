@@ -958,8 +958,19 @@ static bool recycle_due(struct ims_service *svc, uint64_t now,
     if (!*cb)
         return false;
     level_facts(svc, &f);
-    return ims_levels_decide(&svc->levels, &f, now, at_ms) ==
-           IMS_LEVEL_DO_RECYCLE;
+    if (ims_levels_decide(&svc->levels, &f, now, at_ms) != IMS_LEVEL_DO_RECYCLE)
+        return false;
+    /* A call up: the recycle would end it with the session. It waits for
+     * the call's end (as a P-CSCF change does), which the sleep budget
+     * sees at once; a recovery that ends calls by itself is not held. */
+    if (ims_call_live_count(svc->voice.mgr) > 0) {
+        if (!svc->recycle_call_wait_logged)
+            LOG_INF(IMS, "IMS recovery N4: recycle due, waits for the "
+                    "ongoing call's end");
+        svc->recycle_call_wait_logged = true;
+        return false;
+    }
+    return true;
 }
 
 static const char *recycle_answer(int rc)
@@ -991,6 +1002,7 @@ static void recycle_serve(struct ims_service *svc, bool stopping)
 
     if (stopping || !recycle_due(svc, now, &at, &cb, &ud) || at > now)
         return;
+    svc->recycle_call_wait_logged = false;
     LOG_INF(IMS, "IMS recovery N4: IMS PDU session release and "
             "re-establishment asked (c3=%u, recycle %u)", svc->levels.c3,
             svc->levels.c4 + 1);
