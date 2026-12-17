@@ -2008,6 +2008,134 @@ static void test_423_uses_min_expires(void)
     assert(ims_reg_on_response(&reg, &r, 0) == IMS_REG_EV_DEREGISTERED);
 }
 
+/* ------------------------------------------------------------------------ */
+/* refresh cap ([ims] max_refresh_interval_s)                               */
+/* ------------------------------------------------------------------------ */
+
+/* Registered at `now` with the lifetime `exp` s, the cap `cap_s` (0: off);
+ * returns the refresh's time. */
+static uint64_t refresh_after(struct ims_registration *reg, uint32_t cap_s,
+                              uint64_t now, uint32_t exp)
+{
+    struct ims_reg_identity id = identity();
+    struct ims_reg_response r = response(200, exp);
+    uint64_t at;
+
+    ims_reg_init(reg, &id);
+    ims_reg_set_max_refresh(reg, cap_s);
+    assert(ims_reg_start(reg, IP, 5062, now) == IMS_REG_EV_SEND);
+    assert(ims_reg_on_response(reg, &r, now) == IMS_REG_EV_REGISTERED);
+    assert(ims_reg_next_deadline(reg, &at));
+    assert(ims_reg_tick(reg, at - 1) == IMS_REG_EV_NONE);
+    return at;
+}
+
+/* Off by default: the refresh where the lifetime puts it (600 s before
+ * the end of 3600 s), whatever the configuration's defaults are. */
+static void test_refresh_cap_default_off(void)
+{
+    struct ue_instance_config cfg;
+    struct ims_registration reg;
+    struct ims_reg_identity id = identity();
+
+    assert(ue_instance_config_set_defaults(&cfg) == 0);
+    assert(cfg.ims.max_refresh_interval_s == 0);
+    ims_reg_init(&reg, &id);
+    assert(reg.max_refresh_ms == 0);
+    assert(refresh_after(&reg, 0, 1000, 3600) == 1000 + 3000000);
+    assert(refresh_after(&reg, 0, 1000, 600000) == 1000 + 599400000ull);
+    printf("test_refresh_cap_default_off: ok\n");
+}
+
+/*
+ * Set: the re-REGISTER comes no later than the cap after the last 2xx, and
+ * never later than the lifetime's own point (a shorter lifetime keeps its
+ * own). Every 2xx counts again; the request is the same refresh (same
+ * Call-ID), asking for what it always asks (600000), and a
+ * reset of the session keeps the cap.
+ */
+static void test_refresh_cap_applied(void)
+{
+    struct ims_registration reg;
+    struct ims_reg_request req;
+    struct ims_reg_response r;
+    char cid[64];
+    uint64_t at;
+
+    assert(refresh_after(&reg, 300, 1000, 3600) == 1000 + 300000);
+    snprintf(cid, sizeof(cid), "%s", reg.call_id);
+    assert(ims_reg_tick(&reg, 1000 + 300000) == IMS_REG_EV_SEND);
+    assert(ims_reg_build_request(&reg, &req) == 0);
+    assert(!strcmp(req.req.call_id, cid) && !strcmp(req.expires, "600000"));
+    r = response(200, 3600);
+    assert(ims_reg_on_response(&reg, &r, 400000) == IMS_REG_EV_REGISTERED);
+    assert(ims_reg_next_deadline(&reg, &at) && at == 400000 + 300000);
+    /* The binding still lasts the lifetime granted. */
+    assert(reg.expires_at_ms == 400000 + 3600000);
+
+    /* Lifetime 400 s: refresh at half (200 s), before the cap. */
+    assert(refresh_after(&reg, 300, 0, 400) == 200000);
+    /* Exactly the lifetime's point: either. */
+    assert(refresh_after(&reg, 3000, 0, 3600) == 3000000);
+
+    /* Kept across a reset (a new IMS session). */
+    (void)refresh_after(&reg, 300, 0, 3600);
+    ims_reg_reset(&reg);
+    assert(ims_reg_start(&reg, IP, 5062, 10) == IMS_REG_EV_SEND);
+    r = response(200, 3600);
+    assert(ims_reg_on_response(&reg, &r, 10) == IMS_REG_EV_REGISTERED);
+    assert(ims_reg_next_deadline(&reg, &at) && at == 10 + 300000);
+    printf("test_refresh_cap_applied: ok\n");
+}
+
+/*
+ * The cap never asks for less than a Min-Expires gave (the Expires asked
+ * is the 423's, refresh after refresh) and never shortens a Retry-After:
+ * a refresh answered 503 with a short Retry-After waits for it, cap or not.
+ */
+static void test_refresh_cap_respects_min_expires_and_retry_after(void)
+{
+    struct ims_reg_identity id = identity();
+    struct ims_registration reg;
+    struct ims_reg_request req;
+    struct ims_reg_response r;
+    uint64_t at;
+
+    ims_reg_init(&reg, &id);
+    ims_reg_set_max_refresh(&reg, 60);
+    assert(ims_reg_start(&reg, IP, 5062, 0) == IMS_REG_EV_SEND);
+    r = interval_too_brief(true, 700000);
+    assert(ims_reg_on_response(&reg, &r, 0) == IMS_REG_EV_SEND);
+    r = response(200, 700000);
+    assert(ims_reg_on_response(&reg, &r, 0) == IMS_REG_EV_REGISTERED);
+    assert(ims_reg_next_deadline(&reg, &at) && at == 60000);
+    assert(ims_reg_tick(&reg, at) == IMS_REG_EV_SEND);
+    assert(ims_reg_build_request(&reg, &req) == 0);
+    assert(!strcmp(req.expires, "700000"));
+
+    /* 503, Retry-After 20 s (not above Timer F): the binding kept, the
+     * refresh again 20 s later at the earliest, not at the cap. */
+    r = response(503, 0);
+    r.has_retry_after = true;
+    r.retry_after_s = 20;
+    assert(ims_reg_on_response(&reg, &r, 60000) == IMS_REG_EV_NONE);
+    assert(ims_reg_is_registered(&reg));
+    assert(ims_reg_next_deadline(&reg, &at) && at >= 60000 + 20000 &&
+           at <= 60000 + 22000);
+    assert(ims_reg_tick(&reg, 60000 + 19999) == IMS_REG_EV_NONE);
+    assert(ims_reg_tick(&reg, at) == IMS_REG_EV_SEND);
+    assert(ims_reg_build_request(&reg, &req) == 0);
+    assert(!strcmp(req.expires, "700000"));
+    r = response(200, 700000);
+    assert(ims_reg_on_response(&reg, &r, at) == IMS_REG_EV_REGISTERED);
+    {
+        uint64_t next;
+
+        assert(ims_reg_next_deadline(&reg, &next) && next == at + 60000);
+    }
+    printf("test_refresh_cap_respects_min_expires_and_retry_after: ok\n");
+}
+
 /* A 423 without Min-Expires gives nothing to send: a permanent failure. */
 static void test_423_without_min_expires_is_permanent(void)
 {
@@ -3984,6 +4112,9 @@ int main(void)
     test_functional_error_no_backoff();
     test_initial_register_403_is_authentication_class();
     test_disabled_ims_no_register_during_backoff();
+    test_refresh_cap_default_off();
+    test_refresh_cap_applied();
+    test_refresh_cap_respects_min_expires_and_retry_after();
     test_retry_after_honoured();
     test_retry_after_shorter_than_backoff();
     test_423_uses_min_expires();

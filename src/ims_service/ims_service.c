@@ -1582,6 +1582,7 @@ int ims_service_init(struct ims_service **out,
     ims_sms_tracker_init(&svc->sms_tracker);
     ims_reg_identity_from_config(&id, cfg);
     ims_reg_init(&svc->reg, &id);
+    ims_reg_set_max_refresh(&svc->reg, cfg->ims.max_refresh_interval_s);
     ims_reg_seed(&svc->reg, retry_seed(svc));
     ims_levels_init(&svc->levels, 0, 0, retry_seed(svc));
     /* Available until the bridge says otherwise. 5GMM normal service is

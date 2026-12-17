@@ -933,12 +933,19 @@ void ims_reg_reset(struct ims_registration *reg)
     reg->backoff_base_ms = keep.backoff_base_ms;
     reg->backoff_max_ms = keep.backoff_max_ms;
     reg->mark_extra_ms = keep.mark_extra_ms;
+    reg->max_refresh_ms = keep.max_refresh_ms;
     reg->rng = keep.rng;
     reg->random = keep.random;
     reg->random_ud = keep.random_ud;
     /* The access is the radio's, not the session's. */
     reg->access = keep.access;
     secure_zero(&keep.id, sizeof(keep.id));
+}
+
+void ims_reg_set_max_refresh(struct ims_registration *reg, uint32_t seconds)
+{
+    reg->max_refresh_ms = seconds < UINT32_MAX / 1000u ? seconds * 1000u
+                                                       : UINT32_MAX;
 }
 
 void ims_reg_seed(struct ims_registration *reg, uint64_t seed)
@@ -1309,6 +1316,9 @@ static enum ims_reg_event on_success(struct ims_registration *reg,
      * exceeds 1200 s, otherwise when half of it has elapsed. */
     lead = exp > 1200 ? 600 : exp / 2;
     reg->refresh_at_ms = now_ms + (uint64_t)(exp - lead) * 1000u;
+    /* [ims] max_refresh_interval_s: earlier, never later. */
+    if (reg->max_refresh_ms && reg->refresh_at_ms > now_ms + reg->max_refresh_ms)
+        reg->refresh_at_ms = now_ms + reg->max_refresh_ms;
     reg->state = IMS_REG_REGISTERED;
     reg->failures = 0;
     reg->local_failures = 0;

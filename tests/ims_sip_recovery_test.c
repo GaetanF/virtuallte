@@ -3141,6 +3141,73 @@ static void test_retry_after_bar_survives_recycle(void)
     printf("test_retry_after_bar_survives_recycle: ok\n");
 }
 
+/* ------------------------------------------------------------------------ */
+/* refresh cap                                                               */
+/* ------------------------------------------------------------------------ */
+
+/* start() with the configuration's refresh cap set (0: off). */
+static struct ims_service *start_capped(struct sip_peer *peer,
+                                        unsigned cap_s, unsigned expires_s)
+{
+    struct ue_instance_config cfg;
+    struct ims_service *svc;
+
+    ims_sip_engine_test_set_timers(&k_timers);
+    ims_reg_test_set_backoff(g_backoff_base_ms, g_backoff_max_ms);
+    assert(ue_instance_config_set_defaults(&cfg) == 0);
+    cfg.ims.max_refresh_interval_s = cap_s;
+    assert(ims_service_init(&svc, &cfg) == 0);
+    peer_init(peer, svc);
+    peer_script(peer, &(struct peer_rule){ .method = "REGISTER",
+                                           .act = PEER_ACT_ACCEPT,
+                                           .expires_s = expires_s });
+    peer_activate(peer);
+    assert(wait_until(is_registered, svc, 3000) == 0);
+    return svc;
+}
+
+/*
+ * [ims] max_refresh_interval_s on the wire: granted 600 s, the cap at 1 s
+ * (a test value; the configuration accepts 60 s at least) gives a refresh
+ * about every second on the same Call-ID, each asking for the usual
+ * Expires; without it, none in that time.
+ */
+static void test_refresh_cap_applied_on_the_wire(void)
+{
+    static struct sip_peer peer;
+    struct ims_service *svc = start_capped(&peer, 1, 600);
+    struct peer_txn t0, t1, t2;
+    char e1[32];
+
+    assert(register_count_at_least(&peer, 3, 3500) == 0);
+    assert(peer_txn(&peer, "REGISTER", 0, &t0) == 0 &&
+           peer_txn(&peer, "REGISTER", 1, &t1) == 0 &&
+           peer_txn(&peer, "REGISTER", 2, &t2) == 0);
+    printf("  cap 1 s, granted 600 s: refreshes %lld and %lld ms after the "
+           "2xx before them\n", (long long)t1.first_ms - (long long)t0.last_ms,
+           (long long)t2.first_ms - (long long)t1.last_ms);
+    assert(!strcmp(t0.call_id, t1.call_id) && !strcmp(t1.call_id, t2.call_id));
+    assert(t1.cseq == t0.cseq + 1 && t2.cseq == t1.cseq + 1);
+    assert((long long)t1.first_ms - (long long)t0.last_ms >= 950 &&
+           (long long)t1.first_ms - (long long)t0.last_ms <= 1500);
+    {
+        struct peer_msg m;
+
+        /* The last REGISTER the peer queued: its Expires is unchanged. */
+        while (peer_wait(&peer, "REGISTER", 0, &m) == 0)
+            assert(sip_hdr(m.text, "Expires", e1, sizeof(e1)) == 0 &&
+                   !strcmp(e1, "600000"));
+    }
+    assert(ims_service_registered(svc));
+    finish(svc);
+
+    svc = start_capped(&peer, 0, 600);
+    ms_sleep(2500);
+    assert(peer_count(&peer, "REGISTER") == 1);
+    finish(svc);
+    printf("test_refresh_cap_applied_on_the_wire: ok\n");
+}
+
 /* RECOVERY_TESTS="name,name": only those (a reproduction, one at a time). */
 static bool selected(const char *name)
 {
@@ -3226,6 +3293,7 @@ int main(void)
     RUN(test_n4_timer_f_cycles_one_pcscf);
     RUN(test_n4_timer_f_cycles_two_pcscfs);
     RUN(test_retry_after_bar_survives_recycle);
+    RUN(test_refresh_cap_applied_on_the_wire);
     printf("ims_sip_recovery_test: OK\n");
     return 0;
 }

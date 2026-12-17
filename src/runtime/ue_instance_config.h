@@ -90,6 +90,11 @@ enum ue_ims_ipsec_policy { UE_IMS_IPSEC_POLICY_STANDARD = 0,
 const char *ue_ims_ipsec_mode_name(enum ue_ims_ipsec_mode m);
 const char *ue_ims_ipsec_policy_name(enum ue_ims_ipsec_policy p);
 
+/* [ims] max_refresh_interval_s: 0 (off) or within these bounds. The floor
+ * keeps a refresh from becoming a stream of REGISTERs. */
+#define UE_IMS_MAX_REFRESH_MIN_S 60u
+#define UE_IMS_MAX_REFRESH_MAX_S 86400u
+
 struct ue_ims_config {
     bool enabled;
     enum ue_ims_ipsec_mode ipsec;          /* default DISABLED */
@@ -98,6 +103,9 @@ struct ue_ims_config {
     char realm[96];
     char impi[160];
     char impu[180];
+    /* The longest time from a REGISTER's 2xx to its refresh, in s (0: no
+     * cap, the lifetime alone decides). Not a heartbeat. */
+    uint32_t max_refresh_interval_s;
 };
 
 /* The host's data session. */

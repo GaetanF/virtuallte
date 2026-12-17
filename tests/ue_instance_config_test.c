@@ -656,6 +656,33 @@ static void test_auto_reconnect_off_parsed(void)
     assert(strstr(g_err, "[data] other: unknown key"));
 }
 
+/* [ims] max_refresh_interval_s: off (0) by default, 0 or 60..86400 s. */
+static void test_ims_max_refresh_interval(void)
+{
+    struct ue_instance_config cfg;
+
+    assert(ue_instance_config_set_defaults(&cfg) == 0);
+    assert(cfg.ims.max_refresh_interval_s == 0);
+    assert(load_snippet(&cfg, "[ims]\nenabled=true\n") == 0);
+    assert(cfg.ims.max_refresh_interval_s == 0);
+    assert(load_snippet(&cfg, "[ims]\nmax_refresh_interval_s=0\n") == 0);
+    assert(cfg.ims.max_refresh_interval_s == 0);
+    assert(load_snippet(&cfg, "[ims]\nmax_refresh_interval_s=60\n") == 0);
+    assert(cfg.ims.max_refresh_interval_s == 60);
+    assert(load_snippet(&cfg, "[ims]\nmax_refresh_interval_s=86400\n") == 0);
+    assert(cfg.ims.max_refresh_interval_s == 86400);
+    assert(load_snippet(&cfg, "[ims]\nmax_refresh_interval_s=59\n") < 0);
+    assert(strstr(g_err, "[ims] max_refresh_interval_s=59: expected 0 (off) "
+                         "or 60 to 86400 s"));
+    assert(load_snippet(&cfg, "[ims]\nmax_refresh_interval_s=86401\n") < 0);
+    assert(strstr(g_err, "max_refresh_interval_s=86401"));
+    assert(load_snippet(&cfg, "[ims]\nmax_refresh_interval_s=5m\n") < 0);
+    assert(load_snippet(&cfg, "[ims]\nmax_refresh_interval_s=-1\n") < 0);
+    assert(load_snippet(&cfg, "[ims]\nmax_refresh_interval_s=\n") < 0);
+    assert(load_snippet(&cfg,
+                        "[ims]\nmax_refresh_interval_s=99999999999999999999\n") < 0);
+}
+
 static void test_backstop(void)
 {
     struct ue_instance_config cfg;
@@ -893,6 +920,7 @@ int main(void)
     test_logging();
     test_diag();
     test_backstop();
+    test_ims_max_refresh_interval();
     test_auto_reconnect_default_on();
     test_auto_reconnect_off_parsed();
     test_example();

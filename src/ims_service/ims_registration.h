@@ -250,6 +250,10 @@ struct ims_registration {
     uint32_t backoff_max_ms;
     /* The "plus 5 minutes" of a retry-delay mark (24229a.txt:5127-5128). */
     uint32_t mark_extra_ms;
+    /* [ims] max_refresh_interval_s in ms, 0: none. The refresh comes no
+     * later than this after a 2xx; it never moves the refresh past the
+     * lifetime's own point, and what the REGISTER asks for is unchanged. */
+    uint32_t max_refresh_ms;
     uint64_t rng;
     uint64_t (*random)(void *ud);       /* NULL: rng */
     void *random_ud;
@@ -318,6 +322,16 @@ void ims_reg_identity_from_config(struct ims_reg_identity *id,
                                   const struct ue_instance_config *cfg);
 void ims_reg_init(struct ims_registration *reg,
                   const struct ims_reg_identity *id);
+
+/*
+ * The operator's cap on the time from a 2xx to its refresh, in s (0: none,
+ * the default). It only brings the refresh nearer: never later than the
+ * lifetime's own point (TS 24.229 §5.1.1.4.1), the Expires asked is the
+ * usual one (600000 s, or a larger Min-Expires a 423 gave), and a
+ * Retry-After is honoured as before. Kept by ims_reg_reset(). No
+ * heartbeat: a network loss between two refreshes is not detected sooner.
+ */
+void ims_reg_set_max_refresh(struct ims_registration *reg, uint32_t seconds);
 
 /* RFC 5626 §4.5 defaults (rfc5626.txt:1183-1201): base-time when every
  * flow failed, and max-time. */

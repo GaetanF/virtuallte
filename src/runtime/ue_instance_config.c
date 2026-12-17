@@ -697,6 +697,22 @@ static int load_file(struct ue_instance_config *cfg, const char *path,
             } else if (!strncasecmp(key, "ipsec", 5)) {
                 set_err(err, err_cap, "[ims] %s: unknown key", key);
                 goto fail;
+            } else if (!strcasecmp(key, "max_refresh_interval_s")) {
+                char *end;
+                unsigned long v;
+
+                errno = 0;
+                v = strtoul(value, &end, 10);
+                if (*value == '\0' || *end != '\0' || errno ||
+                    (v != 0 && (v < UE_IMS_MAX_REFRESH_MIN_S ||
+                                v > UE_IMS_MAX_REFRESH_MAX_S))) {
+                    set_err(err, err_cap,
+                            "[ims] max_refresh_interval_s=%s: expected 0 (off) "
+                            "or %u to %u s", value, UE_IMS_MAX_REFRESH_MIN_S,
+                            UE_IMS_MAX_REFRESH_MAX_S);
+                    goto fail;
+                }
+                cfg->ims.max_refresh_interval_s = (uint32_t)v;
             }
         } else if (!strcasecmp(section, "data")) {
             if (!strcasecmp(key, "auto_reconnect")) {
