@@ -162,6 +162,12 @@ struct ims_reg_pcscf {
     bool tried;
 };
 
+/* A Retry-After's bar kept for an address across IMS sessions. */
+struct ims_reg_bar {
+    uint8_t ip[4];
+    uint64_t until_ms;
+};
+
 struct ims_registration {
     struct ims_reg_identity id;
     enum ims_reg_state state;
@@ -269,7 +275,8 @@ struct ims_registration {
     /* The known P-CSCFs as the IMS session last gave them, with their
      * generation, and the one the current attempt or binding uses (it may
      * have left the list since). A new list keeps the marks of the
-     * addresses still in it. Dropped with the PDU (ims_reg_reset). */
+     * addresses still in it. Dropped with the PDU (ims_reg_reset), their
+     * Retry-After bars excepted (kept_bars). */
     struct ims_reg_pcscf pcscf[IMS_REG_MAX_PCSCF];
     unsigned n_pcscf;
     uint32_t pcscf_gen;
@@ -284,6 +291,14 @@ struct ims_registration {
      * marked unavailable (24229a.txt:5132-5135, 5144-5145, 5364). Never
      * reset: whoever follows the cycles compares two values. */
     uint32_t cycles_ended;
+    /* The Retry-After bars of the last session's P-CSCFs, kept by
+     * ims_reg_reset(): an address of a later list found here keeps its bar
+     * until it ends ("shall not automatically attempt an initial
+     * registration via ... the same P-CSCF for the amount of time
+     * indicated", 24229a.txt:5137, 5139, 5987: a new session does not
+     * shorten it). */
+    struct ims_reg_bar kept_bars[IMS_REG_MAX_PCSCF];
+    unsigned n_kept_bars;
 };
 
 /* Storage for one built REGISTER; the request points into it. */
@@ -364,7 +379,14 @@ enum ims_reg_event ims_reg_start(struct ims_registration *reg,
 enum ims_reg_event ims_reg_restart(struct ims_registration *reg,
                                    const uint8_t local_ip[4],
                                    uint16_t local_port, uint64_t now_ms);
-/* Drop all state (PDU or transport gone): no request is sent. */
+/*
+ * The IMS PDU session is gone: the registration and the P-CSCF list go, no
+ * request is sent. What outlives the session: the failure count of the
+ * retry delay until a 2xx (RFC 5626 §4.5, no reset by a new session) with
+ * its pending reset, and each Retry-After bar until it ends (applied to
+ * its address when a later list holds it). The other marks go with the
+ * list.
+ */
 void ims_reg_reset(struct ims_registration *reg);
 /* Ask for de-registration. Returns SEND when there is a binding to remove
  * (a binding kept while its replacement waits or runs included: the caller

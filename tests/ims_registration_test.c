@@ -1484,8 +1484,9 @@ static void test_backoff_sequence_bounds(void)
         for (int k = 0; k <= n; k++)
             t += (w = fail_attempt(&reg, t, 500));
         assert(w == upper_wait((unsigned)n + 1) / 2);
+        /* From a fresh registration (a session reset keeps the count). */
+        ims_reg_init(&reg, &id);
         ims_reg_set_random(&reg, draw_max, NULL);
-        ims_reg_reset(&reg);
         for (int k = 0; k <= n; k++)
             t += (w = fail_attempt(&reg, t, 500));
         assert(w == upper_wait((unsigned)n + 1));
@@ -1504,6 +1505,9 @@ static void test_backoff_sequence_bounds(void)
         ims_reg_seed(&b, 0);
         a1 = fail_attempt(&a, 0, 500);
         ims_reg_reset(&a);
+        /* The count aside (it outlives the session, see
+         * test_backoff_exponent_survives_pdu_generation): the same W. */
+        a.failures = 0;
         a2 = fail_attempt(&a, 0, 500);
         b1 = fail_attempt(&b, 0, 500);
         assert(a1 == b1 && a2 != a1);
@@ -1857,7 +1861,14 @@ static void test_retry_after_honoured(void)
              * registration came within it (5137); never after a 503. */
             assert(reg.failures == 1);
             assert(reg.count_reset_at_ms == (st == 503 ? 0 : 1000 + 100000));
-            ims_reg_reset(&reg);
+            /* A fresh registration, its draws going on (a session reset
+             * would keep the count, which this loop does not want). */
+            {
+                uint64_t rng = reg.rng;
+
+                ims_reg_init(&reg, &id);
+                reg.rng = rng;
+            }
         }
         /* The count after a 500 with Retry-After: back to 0, so the next
          * failure is a first one again; after a 503 it goes on. */
@@ -3813,8 +3824,101 @@ static void test_pcscf_cycle_end_reported(void)
     printf("test_pcscf_cycle_end_reported: ok\n");
 }
 
+/*
+ * A Retry-After's bar outlives the IMS session (24229a.txt:5137, 5139:
+ * "shall not automatically attempt an initial registration via ... the
+ * same P-CSCF for the amount of time indicated"): after a new session, an
+ * address of its list that was barred keeps its bar until it ends. Other
+ * marks (Timer F's retry delay plus 5 minutes) go with the old list.
+ */
+static void test_retry_after_bar_survives_recycle(void)
+{
+    const uint8_t ac[2][4] = { {10, 60, 0, 1}, {10, 60, 0, 8} };
+    struct ims_reg_response tf = timer_f(true);
+    struct ims_registration reg;
+    uint64_t at, t;
+
+    /* A: 500 with Retry-After 600 (a bar); B: Timer F (a mark); C: 503
+     * with Retry-After 600 (a bar). */
+    start_with_list(&reg, ABC, 3, 0);
+    assert(answer_ra(&reg, 500, 600, 100) == IMS_REG_EV_FAILED);
+    assert(ims_reg_next_deadline(&reg, &at));
+    assert(ims_reg_tick(&reg, at) == IMS_REG_EV_SEND && in_use(&reg, PB));
+    t = at + 32000;
+    assert(ims_reg_on_response(&reg, &tf, t) == IMS_REG_EV_FAILED);
+    assert(ims_reg_tick(&reg, t) == IMS_REG_EV_SEND && in_use(&reg, PC));
+    assert(answer_ra(&reg, 503, 600, t + 100) == IMS_REG_EV_FAILED);
+    assert(pcscf_of(&reg, PA)->held_until_ms == 100 + 600000);
+    assert(pcscf_of(&reg, PB)->unavailable_until_ms > t + 100 &&
+           pcscf_of(&reg, PB)->held_until_ms == 0);
+
+    /* The session recycled: the same list again. */
+    ims_reg_reset(&reg);
+    assert(reg.n_pcscf == 0 && reg.n_kept_bars == 2);
+    ims_reg_set_pcscf_list(&reg, ABC, 3, 2);
+    assert(pcscf_of(&reg, PA)->held_until_ms == 100 + 600000 &&
+           pcscf_of(&reg, PA)->unavailable_until_ms == 100 + 600000);
+    assert(pcscf_of(&reg, PC)->held_until_ms == t + 100 + 600000);
+    /* B's mark went with the old list: B at once. */
+    assert(pcscf_of(&reg, PB)->unavailable_until_ms == 0);
+    assert(ims_reg_restart(&reg, IP, 5062, t + 200) == IMS_REG_EV_SEND &&
+           in_use(&reg, PB));
+
+    /* A list of the barred ones only: nothing before A's bar ends. */
+    ims_reg_reset(&reg);
+    ims_reg_set_pcscf_list(&reg, ac, 2, 3);
+    assert(ims_reg_restart(&reg, IP, 5062, t + 300) == IMS_REG_EV_NONE);
+    assert(ims_reg_next_deadline(&reg, &at) && at == 100 + 600000);
+    assert(ims_reg_tick(&reg, at - 1) == IMS_REG_EV_NONE);
+    assert(ims_reg_tick(&reg, at) == IMS_REG_EV_SEND && in_use(&reg, PA));
+    /* Two resets in a row (no list between them) keep the bars too. */
+    ims_reg_reset(&reg);
+    ims_reg_reset(&reg);
+    ims_reg_set_pcscf_list(&reg, ac, 2, 4);
+    assert(pcscf_of(&reg, PC)->held_until_ms == t + 100 + 600000);
+    printf("test_retry_after_bar_survives_recycle: ok\n");
+}
+
+/*
+ * RFC 5626 §4.5's consecutive failures, the retry delay's exponent, go on
+ * across a new IMS session until a 2xx (no reset per session cycle): the
+ * first failure on the new session waits as the fourth one would.
+ */
+static void test_backoff_exponent_survives_pdu_generation(void)
+{
+    struct ims_reg_identity id = identity();
+    struct ims_registration reg;
+    uint64_t d;
+
+    ims_reg_init(&reg, &id);
+    ims_reg_set_random(&reg, draw_min, NULL);
+    d = fail_attempt(&reg, 0, 500);
+    d = fail_attempt(&reg, d, 500);
+    d = fail_attempt(&reg, 2 * d, 500);
+    assert(reg.failures == 3);
+    ims_reg_reset(&reg);
+    assert(reg.state == IMS_REG_IDLE && reg.failures == 3);
+    d = fail_attempt(&reg, 1000000, 500);
+    assert(reg.failures == 4 && d == upper_wait(4) / 2);
+    /* A 2xx ends it, and a reset after it keeps the 0. */
+    assert(ims_reg_tick(&reg, 1000000 + d) == IMS_REG_EV_SEND);
+    {
+        struct ims_reg_response ok = response(200, 3600);
+
+        assert(ims_reg_on_response(&reg, &ok, 1000000 + d) ==
+               IMS_REG_EV_REGISTERED);
+    }
+    assert(reg.failures == 0);
+    ims_reg_reset(&reg);
+    d = fail_attempt(&reg, 2000000, 500);
+    assert(reg.failures == 1 && d == upper_wait(1) / 2);
+    printf("test_backoff_exponent_survives_pdu_generation: ok\n");
+}
+
 int main(void)
 {
+    test_retry_after_bar_survives_recycle();
+    test_backoff_exponent_survives_pdu_generation();
     test_pcscf_cycle_end_reported();
     test_pcscf_marks_kept_across_same_list();
     test_restart_waits_for_retry_after_bars();

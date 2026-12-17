@@ -2691,6 +2691,54 @@ static void test_disabled_ims_no_recycle(void)
     printf("test_disabled_ims_no_recycle: ok\n");
 }
 
+/*
+ * On the wire: A and B answer 500 with Retry-After 3 s (both barred, the
+ * next attempt via B after the retry delay, 24229a.txt:5137), then the
+ * IMS session is released and established again (what a recycle does).
+ * The bars outlive the session: no REGISTER before A's bar ends, then one
+ * via A.
+ */
+static void test_retry_after_bar_survives_recycle(void)
+{
+    static struct sip_peer peer;
+    const struct peer_rule rules[] = {
+        { .method = "REGISTER", .count = 2, .act = PEER_ACT_RESPOND,
+          .code = 500, .has_retry_after = true, .retry_after_s = 3 },
+        { .method = "REGISTER", .act = PEER_ACT_ACCEPT },
+    };
+    struct ims_service *svc = start_ab(&peer, false, rules, 2);
+    struct ims_pdu_facts f;
+    struct peer_txn ta, tb, t;
+
+    assert(register_count_at_least(&peer, 2, 3000) == 0);
+    assert(peer_txn(&peer, "REGISTER", 0, &ta) == 0 && ta.answer == 500 &&
+           !memcmp(ta.dst_ip, k_pa, 4));
+    assert(peer_txn(&peer, "REGISTER", 1, &tb) == 0 &&
+           !memcmp(tb.dst_ip, k_pb, 4));
+    ms_sleep(50);
+    ims_service_set_pdu_active(svc, false, NULL, false, NULL);
+    memset(&f, 0, sizeof(f));
+    f.active = true;
+    memcpy(f.ipv4, peer.ue_ip, 4);
+    f.n_pcscf = 2;
+    memcpy(f.pcscf, k_ab, sizeof(k_ab));
+    f.pcscf_gen = 1;
+    f.ims_session_gen = 1;
+    ims_service_set_pdu(svc, &f);
+    assert(register_count_at_least(&peer, 3, 3000 + 2000) == 0);
+    assert(peer_txn(&peer, "REGISTER", 2, &t) == 0);
+    printf("  bars of 3 s on A and B, the session made again %lld ms after "
+           "A's 500: next REGISTER to %u.%u.%u.%u %lld ms after it\n",
+           (long long)tb.last_ms + 50 - (long long)ta.last_ms, t.dst_ip[0],
+           t.dst_ip[1], t.dst_ip[2], t.dst_ip[3],
+           (long long)t.first_ms - (long long)ta.last_ms);
+    assert((long long)t.first_ms - (long long)ta.last_ms >= 3000);
+    assert(!memcmp(t.dst_ip, k_pa, 4));
+    assert(wait_until(is_registered, svc, 1000) == 0);
+    finish(svc);
+    printf("test_retry_after_bar_survives_recycle: ok\n");
+}
+
 /* RECOVERY_TESTS="name,name": only those (a reproduction, one at a time). */
 static bool selected(const char *name)
 {
@@ -2767,6 +2815,7 @@ int main(void)
     RUN(test_n4_ebusy_enotconn_are_waits);
     RUN(test_ebusy_reevaluated_at_next_n2_cycle_end);
     RUN(test_disabled_ims_no_recycle);
+    RUN(test_retry_after_bar_survives_recycle);
     printf("ims_sip_recovery_test: OK\n");
     return 0;
 }

@@ -338,11 +338,17 @@ void ims_reg_set_pcscf_list(struct ims_registration *reg,
             dup |= !memcmp(next[j].ip, list[i], 4);
         if (dup)
             continue;
-        /* An address still known keeps its mark and its tried state. */
-        if (old >= 0)
+        /* An address still known keeps its mark and its tried state; a
+         * new one, a bar kept from an earlier session. */
+        if (old >= 0) {
             next[k] = reg->pcscf[old];
-        else
+        } else {
             memcpy(next[k].ip, list[i], 4);
+            for (unsigned j = 0; j < reg->n_kept_bars; j++)
+                if (!memcmp(reg->kept_bars[j].ip, list[i], 4))
+                    next[k].held_until_ms = next[k].unavailable_until_ms =
+                        reg->kept_bars[j].until_ms;
+        }
         k++;
     }
     memcpy(reg->pcscf, next, sizeof(next));
@@ -872,11 +878,45 @@ void ims_reg_init(struct ims_registration *reg,
     pick_public_uri(reg);
 }
 
+/* Keep `ip`'s bar ending at `until` (the later one when it is there). */
+static void keep_bar(struct ims_reg_bar *bars, unsigned *n, const uint8_t ip[4],
+                     uint64_t until)
+{
+    for (unsigned j = 0; j < *n; j++)
+        if (!memcmp(bars[j].ip, ip, 4)) {
+            if (until > bars[j].until_ms)
+                bars[j].until_ms = until;
+            return;
+        }
+    if (*n >= IMS_REG_MAX_PCSCF)
+        return;
+    memcpy(bars[*n].ip, ip, 4);
+    bars[*n].until_ms = until;
+    (*n)++;
+}
+
 void ims_reg_reset(struct ims_registration *reg)
 {
     struct ims_registration keep = *reg;
+    struct ims_reg_bar bars[IMS_REG_MAX_PCSCF];
+    unsigned nb = 0;
 
+    memset(bars, 0, sizeof(bars));
+    /* The list's bars first, then those kept from before. */
+    for (unsigned i = 0; i < keep.n_pcscf; i++)
+        if (keep.pcscf[i].held_until_ms)
+            keep_bar(bars, &nb, keep.pcscf[i].ip, keep.pcscf[i].held_until_ms);
+    for (unsigned j = 0; j < keep.n_kept_bars; j++)
+        keep_bar(bars, &nb, keep.kept_bars[j].ip, keep.kept_bars[j].until_ms);
     ims_reg_init(reg, &keep.id);
+    memcpy(reg->kept_bars, bars, sizeof(bars));
+    reg->n_kept_bars = nb;
+    /* RFC 5626 §4.5's consecutive failures go on until a 2xx: no reset by
+     * a new session (the retry delay keeps growing across recycles), and
+     * the reset a Retry-After's period may bring with them (5137). */
+    reg->failures = keep.failures;
+    reg->count_reset_at_ms = keep.count_reset_at_ms;
+    reg->cycles_ended = keep.cycles_ended;
     /* Bindings keep counting, and the last loss stays readable. The random
      * source goes on: a reset never replays the same delays. */
     reg->binding = keep.binding;
