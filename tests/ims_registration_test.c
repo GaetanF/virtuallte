@@ -2715,6 +2715,38 @@ static void test_seams_taken_at_start_only(void)
 }
 
 /*
+ * Something else held for the access (a reg event refresh) leaves after the
+ * return at the held REGISTER's release point when there is one, else
+ * after a spread of its own in 0..2 s, from the registration's draw.
+ */
+static void test_return_release_at(void)
+{
+    struct ims_reg_identity id = identity();
+    struct ims_registration reg;
+    char cid[64];
+    uint64_t t;
+
+    ims_reg_init(&reg, &id);
+    ims_reg_set_random(&reg, draw_max, NULL);
+    assert(ims_reg_return_release_at(&reg, 1000) ==
+           1000 + IMS_REG_RETURN_SPREAD_MS);
+    ims_reg_set_random(&reg, draw_min, NULL);
+    assert(ims_reg_return_release_at(&reg, 1000) == 1000);
+    /* A refresh held through an outage: its release point. */
+    registered(&reg, 0, cid);
+    t = reg.refresh_at_ms;
+    ims_reg_set_access(&reg, false, 10);
+    assert(ims_reg_tick(&reg, t) == IMS_REG_EV_NONE);
+    assert(reg.due);
+    ims_reg_set_random(&reg, draw_max, NULL);
+    ims_reg_set_access(&reg, true, t + 100);
+    assert(reg.release_at_ms == t + 100 + IMS_REG_RETURN_SPREAD_MS);
+    ims_reg_set_random(&reg, draw_min, NULL);
+    assert(ims_reg_return_release_at(&reg, t + 100) == reg.release_at_ms);
+    printf("test_return_release_at: ok\n");
+}
+
+/*
  * A core may take the REGISTER that refused its challenge and answer it 2xx
  * (24229a.txt:8422 lets an S-CSCF ignore "response" in some modes). The
  * refused challenge is then over: the next refresh is not built as a
@@ -4392,6 +4424,7 @@ int main(void)
     test_two_invalid_challenges_stop();
     test_refused_challenge_cleared_by_2xx();
     test_seams_taken_at_start_only();
+    test_return_release_at();
     test_local_delay_ends_at_access_return();
     if (probe_entropy_seam()) {
         test_no_entropy_fails_explicitly();

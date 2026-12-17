@@ -344,6 +344,41 @@ static void test_subscribe_refresh_held_spread_on_return(void)
 }
 
 /*
+ * The same with only the SUBSCRIBE refresh held (the REGISTER refresh far
+ * off): it leaves within the return's spread, the worker waking for it.
+ */
+static void test_subscribe_refresh_held_alone_leaves_on_return(void)
+{
+    static struct sip_peer peer;
+    /* SUBSCRIBE refresh 4 s after its 200, the subscription 8 s; the
+     * REGISTER's lifetime the requested one (its refresh far off). */
+    struct ims_service *svc =
+        start(&peer, false, 0, &(struct peer_rule){ .method = "SUBSCRIBE",
+                                                    .act = PEER_ACT_ACCEPT,
+                                                    .expires_s = 8 });
+    struct peer_txn sub, sub0;
+    uint64_t back;
+
+    assert(wait_count(&peer, "SUBSCRIBE", 1, 2000) == 0);
+    assert(wait_until(regsub_active, svc, 1000) == 0);
+    peer_radio(&peer, false);
+    ms_sleep(4600);
+    assert(peer_count(&peer, "SUBSCRIBE") == 1);
+    back = test_now_ms();
+    peer_radio(&peer, true);
+    assert(wait_count(&peer, "SUBSCRIBE", 2, IMS_REG_RETURN_SPREAD_MS + 300) == 0);
+    assert(peer_txn(&peer, "SUBSCRIBE", 1, &sub) == 0);
+    assert(peer_txn(&peer, "SUBSCRIBE", 0, &sub0) == 0);
+    assert(!strcmp(sub.call_id, sub0.call_id));      /* its refresh */
+    printf("  after the return: SUBSCRIBE refresh +%llu ms\n",
+           (unsigned long long)(sub.first_ms - back));
+    assert(sub.first_ms >= back);
+    assert(peer_count(&peer, "REGISTER") == 1 && info(svc).registered);
+    finish(svc);
+    printf("test_subscribe_refresh_held_alone_leaves_on_return: ok\n");
+}
+
+/*
  * (A 503 without Retry-After or a 504 restoration unbinds the contact as
  * for any request: test_subscribe_503_no_loop.)
  * A SUBSCRIBE refused leaves the registration as it was: still registered,
@@ -1326,6 +1361,7 @@ int main(void)
     RUN(test_subscribe_held_lifted_by_new_context);
     RUN(test_resubscribe_after_new_registration);
     RUN(test_subscribe_refresh_held_spread_on_return);
+    RUN(test_subscribe_refresh_held_alone_leaves_on_return);
     RUN(test_notify_unknown_dialog_481);
     RUN(test_notify_routed_200);
     RUN(test_notify_terminated_subscription_state);
