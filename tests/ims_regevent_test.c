@@ -312,6 +312,10 @@ static void test_parse_malformed_rejected(void)
           "</reginfo>", IMS_REGEVENT_E_MISSING },
         { R0 "<registration aor=\"sip:a @x\" id=\"r\" state=\"active\"/>"
           "</reginfo>", IMS_REGEVENT_E_SYNTAX },
+        { R0 "<registration aor=\"sip:a&#13;&#10;x@h\" id=\"r\""
+          " state=\"active\"/></reginfo>", IMS_REGEVENT_E_SYNTAX },
+        { R0 "<registration aor=\"sip:a&#9;@h\" id=\"r\""
+          " state=\"active\"/></reginfo>", IMS_REGEVENT_E_SYNTAX },
         { R0 REG0 "<contact state=\"active\" event=\"registered\">"
           "<uri>sip:a@h</uri></contact>" END0, IMS_REGEVENT_E_MISSING },
         { R0 REG0 "<contact id=\"c\" event=\"registered\">"

@@ -498,8 +498,11 @@ static enum ims_regevent_status get_uri(struct px *p, const struct attr *a,
         return st;
     if (l == 0)
         return fail_at(p, IMS_REGEVENT_E_MISSING, a->val_off);
-    if (memchr(s, ' ', l))
-        return fail_at(p, IMS_REGEVENT_E_SYNTAX, a->val_off);
+    /* No space inside, nor a TAB, CR or LF written as a reference (the
+     * normalization only turns literal ones into spaces). */
+    for (size_t k = 0; k < l; k++)
+        if ((unsigned char)s[k] <= ' ')
+            return fail_at(p, IMS_REGEVENT_E_SYNTAX, a->val_off);
     if (l > IMS_REGEVENT_URI_MAX)
         return fail_at(p, IMS_REGEVENT_E_TRUNCATED, a->val_off);
     memcpy(out, s, l);
@@ -1188,6 +1191,9 @@ static bool sip_split(const char *s, size_t len, struct sip_uri *u)
     u->host.len = i - h;
     if (u->host.len == 0)
         return false;
+    /* An absent port is an empty span that still points into the string:
+     * port_equal's memcmp never gets a NULL, even for 0 bytes. */
+    u->port.s = s + i;
     if (i < len && s[i] == ':') {
         size_t p = ++i;
 

@@ -49,8 +49,8 @@
 /* A larger body is rejected unread. */
 #define IMS_REGEVENT_MAX_BODY 16384u
 /* reginfo/registration/contact/uri is 4 deep; the rest leaves 12 levels to
- * extension subtrees (RFC 5628's GRUU elements sit at 4), and bounds the
- * tag stack. */
+ * extension subtrees (the <pub-gruu> and <temp-gruu> elements of
+ * 24229a.txt:5716 sit in a contact, at 4), and bounds the tag stack. */
 #define IMS_REGEVENT_MAX_DEPTH 16u
 /* Per element, namespace declarations included: <contact> has 9 attributes
  * in the schema (rfc3680.txt:933-970). */
@@ -191,7 +191,7 @@ enum ims_regevent_found {
 
 struct ims_regevent_match {
     enum ims_regevent_found found;
-    /* From AOR_ABSENT up: the registration (index, state). */
+    /* From CONTACT_ABSENT up: the registration (index, state). */
     unsigned reg;
     enum ims_regevent_reg_state reg_state;
     /* CONTACT_FOUND: our contact, as the document gives it. */
