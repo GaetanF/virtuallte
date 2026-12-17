@@ -241,6 +241,128 @@ static uint64_t retry_delay_ms(struct ims_registration *reg)
     return uniform(reg, (w + 1) / 2, w);
 }
 
+/* ------------------------------------------------------------------------ */
+/* known P-CSCFs (TS 24.229 §5.1.9)                                          */
+/* ------------------------------------------------------------------------ */
+
+static int pcscf_index(const struct ims_registration *reg, const uint8_t ip[4])
+{
+    for (unsigned i = 0; i < reg->n_pcscf; i++)
+        if (!memcmp(reg->pcscf[i].ip, ip, 4))
+            return (int)i;
+    return -1;
+}
+
+/* The listed entry of the P-CSCF in use, NULL when none is or it left the
+ * list. */
+static struct ims_reg_pcscf *pcscf_in_use(struct ims_registration *reg)
+{
+    int i = reg->pcscf_in_use ? pcscf_index(reg, reg->pcscf_ip) : -1;
+
+    return i >= 0 ? &reg->pcscf[i] : NULL;
+}
+
+static bool pcscf_marked(const struct ims_reg_pcscf *p, uint64_t now_ms)
+{
+    return p->unavailable_until_ms > now_ms;
+}
+
+/*
+ * The P-CSCF of an initial registration starting at `now_ms`: the one in
+ * use while it is listed, neither tried in this cycle nor marked (24229a.txt:
+ * 5147-5148: "continues using the currently used P-CSCF address"); else the
+ * first of the list (the network's priority, 24229a.txt:23798) neither tried
+ * nor marked; else, every one tried, a new cycle: the first not marked; else
+ * every one marked: the first whose bar (a Retry-After's) ends first, the
+ * others' marks barring nothing (24229a.txt:5132-5135: with no P-CSCF left,
+ * the text has the UE get a new set and register: here the list it has).
+ */
+static int pcscf_choose(struct ims_registration *reg, uint64_t now_ms)
+{
+    struct ims_reg_pcscf *cur = pcscf_in_use(reg);
+    int best = -1;
+    uint64_t best_at = 0;
+
+    if (cur && !cur->tried && !pcscf_marked(cur, now_ms))
+        return (int)(cur - reg->pcscf);
+    for (unsigned i = 0; i < reg->n_pcscf; i++)
+        if (!reg->pcscf[i].tried && !pcscf_marked(&reg->pcscf[i], now_ms))
+            return (int)i;
+    for (unsigned i = 0; i < reg->n_pcscf; i++)
+        reg->pcscf[i].tried = false;
+    for (unsigned i = 0; i < reg->n_pcscf; i++)
+        if (!pcscf_marked(&reg->pcscf[i], now_ms))
+            return (int)i;
+    for (unsigned i = 0; i < reg->n_pcscf; i++) {
+        const struct ims_reg_pcscf *p = &reg->pcscf[i];
+        uint64_t at = p->held_until_ms > now_ms ? p->held_until_ms : 0;
+
+        if (best < 0 || at < best_at) {
+            best = (int)i;
+            best_at = at;
+        }
+    }
+    return best;
+}
+
+static void pcscf_use(struct ims_registration *reg, uint64_t now_ms)
+{
+    int i = pcscf_choose(reg, now_ms);
+    bool same;
+
+    if (i < 0)
+        return;
+    same = reg->pcscf_in_use && !memcmp(reg->pcscf_ip, reg->pcscf[i].ip, 4);
+    memcpy(reg->pcscf_ip, reg->pcscf[i].ip, 4);
+    reg->pcscf_in_use = true;
+    if (!same)
+        LOG_INF(IMS, "IMS P-CSCF %u.%u.%u.%u chosen (%d of %u known)",
+                reg->pcscf_ip[0], reg->pcscf_ip[1], reg->pcscf_ip[2],
+                reg->pcscf_ip[3], i + 1, reg->n_pcscf);
+}
+
+void ims_reg_set_pcscf_list(struct ims_registration *reg,
+                            const uint8_t (*list)[4], unsigned n, uint32_t gen)
+{
+    struct ims_reg_pcscf next[IMS_REG_MAX_PCSCF];
+    unsigned k = 0;
+
+    if (n > IMS_REG_MAX_PCSCF)
+        n = IMS_REG_MAX_PCSCF;
+    memset(next, 0, sizeof(next));
+    for (unsigned i = 0; i < n; i++) {
+        int old = pcscf_index(reg, list[i]);
+        bool dup = false;
+
+        for (unsigned j = 0; j < k; j++)
+            dup |= !memcmp(next[j].ip, list[i], 4);
+        if (dup)
+            continue;
+        /* An address still known keeps its mark and its tried state. */
+        if (old >= 0)
+            next[k] = reg->pcscf[old];
+        else
+            memcpy(next[k].ip, list[i], 4);
+        k++;
+    }
+    memcpy(reg->pcscf, next, sizeof(next));
+    reg->n_pcscf = k;
+    reg->pcscf_gen = gen;
+}
+
+bool ims_reg_pcscf(const struct ims_registration *reg, uint8_t out[4])
+{
+    if (!reg->pcscf_in_use)
+        return false;
+    memcpy(out, reg->pcscf_ip, 4);
+    return true;
+}
+
+bool ims_reg_pcscf_listed(const struct ims_registration *reg)
+{
+    return reg->pcscf_in_use && pcscf_index(reg, reg->pcscf_ip) >= 0;
+}
+
 /* No binding and nothing in flight: the routes and identities go. */
 static void forget_binding(struct ims_registration *reg)
 {
@@ -619,6 +741,7 @@ enum ims_reg_event ims_reg_start(struct ims_registration *reg,
              reg->id.contact_user,
              local_ip[0], local_ip[1], local_ip[2], local_ip[3], local_port,
              reg->id.mmtel ? k_mmtel_tag : "");
+    pcscf_use(reg, now_ms);
     if (!reg->access) {
         /* Nothing can leave: the first attempt is held for the access, a
          * retry not yet sent, nothing counted. */
@@ -914,6 +1037,9 @@ static enum ims_reg_event on_success(struct ims_registration *reg,
     reg->n_423 = 0;
     reg->last_min_expires = 0;
     reg->retry_at_ms = 0;
+    /* A P-CSCF answered: the cycle of P-CSCFs tried is over. */
+    for (i = 0; i < (int)reg->n_pcscf; i++)
+        reg->pcscf[i].tried = false;
 
     /* Service-Route replaces the stored route set on every 2xx (§5.1.1.2.1). */
     reg->n_service_routes = rsp->n_service_routes;

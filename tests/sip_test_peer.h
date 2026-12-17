@@ -27,6 +27,11 @@
  * counted in `held`), the peer's answers are lost, and the service is told
  * the access is unavailable; peer_radio(true) brings both back.
  *
+ * Several P-CSCFs: the peer answers every address the UE sends to, from
+ * that address. Each transaction records where it went (dst_ip), a rule
+ * may serve one address only (`to`), and peer_activate_list() gives the
+ * service a list of them.
+ *
  * The peer is not bound to an ims_service: peer_init_detached() and a
  * `deliver` hook put it behind another transport (a scripted gNB's user
  * plane), peer_tx() taking the UE's IPv4/UDP datagrams.
@@ -102,6 +107,8 @@ struct peer_rule {
     const char *content_type;
     const char *body;
     unsigned expires_s;      /* ACCEPT: lifetime granted; 0: the request's */
+    /* Only requests sent to this P-CSCF address (NULL: any). */
+    const uint8_t *to;
 };
 
 /* One transaction of the UE, as the peer saw it. */
@@ -113,12 +120,15 @@ struct peer_txn {
     unsigned sends;          /* datagrams, retransmissions included */
     uint64_t first_ms, last_ms;    /* test_now_ms() at the first, last send */
     int answer;              /* status code sent, 0: none (yet) */
+    uint8_t dst_ip[4];       /* the P-CSCF it was sent to */
 };
 
 struct peer_rule_slot {
     struct peer_rule r;
     char method[16];
     char contact[128];
+    bool has_to;
+    uint8_t to[4];
     int left;                /* transactions still to serve; -1: no limit */
     bool used;
 };
@@ -316,12 +326,13 @@ PEER_FN void sip_uri_of(const char *v, char *out, size_t cap)
 /* datagrams out                                                             */
 /* ------------------------------------------------------------------------ */
 
-/* Inject raw SIP text from the P-CSCF to the UE. */
-PEER_FN void peer_inject_bytes(struct sip_peer *p, const uint8_t *data,
-                              size_t len, uint16_t src_port, uint16_t dst_port)
+/* Inject raw SIP text from the P-CSCF at `src` to the UE. */
+PEER_FN void peer_inject_from(struct sip_peer *p, const uint8_t src[4],
+                              const uint8_t *data, size_t len,
+                              uint16_t src_port, uint16_t dst_port)
 {
     uint8_t pkt[PEER_MAX_MSG + 64];
-    int n = ims_ip_build_udp_ipv4(pkt, sizeof(pkt), p->pcscf_ip, p->ue_ip,
+    int n = ims_ip_build_udp_ipv4(pkt, sizeof(pkt), src, p->ue_ip,
                                   src_port, dst_port, data, len);
     bool down;
 
@@ -336,6 +347,13 @@ PEER_FN void peer_inject_bytes(struct sip_peer *p, const uint8_t *data,
         return;
     }
     assert(ims_service_receive_ip(p->svc, 2, pkt, (size_t)n) == 0);
+}
+
+/* Inject raw SIP text from the P-CSCF (pcscf_ip) to the UE. */
+PEER_FN void peer_inject_bytes(struct sip_peer *p, const uint8_t *data,
+                              size_t len, uint16_t src_port, uint16_t dst_port)
+{
+    peer_inject_from(p, p->pcscf_ip, data, len, src_port, dst_port);
 }
 
 PEER_FN void peer_inject(struct sip_peer *p, const char *sip)
@@ -372,17 +390,20 @@ static size_t peer_build_response(const char *req, int code, const char *reason,
     return (size_t)n + body_len;
 }
 
-/* Build a response to `req` with extra headers and optional body. */
+/* Build a response to `req` with extra headers and optional body, from the
+ * address it was sent to. */
 PEER_FN void peer_respond(struct sip_peer *p, const struct peer_msg *req,
                          int code, const char *reason, const char *extra,
                          const char *ctype, const uint8_t *body,
                          size_t body_len)
 {
+    static const uint8_t none[4];
     char out[PEER_MAX_MSG];
     size_t n = peer_build_response(req->text, code, reason, extra, ctype, body,
                                    body_len, out, sizeof(out));
 
-    peer_inject_bytes(p, (const uint8_t *)out, n, 5060, 5062);
+    peer_inject_from(p, memcmp(req->dst_ip, none, 4) ? req->dst_ip : p->pcscf_ip,
+                     (const uint8_t *)out, n, 5060, 5062);
 }
 
 /* ------------------------------------------------------------------------ */
@@ -428,9 +449,11 @@ static int peer_txn_find(struct sip_peer *p, const char *method,
     return -1;
 }
 
-/* The first rule for `method` with transactions left, consumed by one. */
+/* The first rule for `method` sent to `dst` with transactions left,
+ * consumed by one. */
 static struct peer_rule_slot *peer_rule_take(struct sip_peer *p,
-                                             const char *method)
+                                             const char *method,
+                                             const uint8_t dst[4])
 {
     int i;
 
@@ -440,6 +463,8 @@ static struct peer_rule_slot *peer_rule_take(struct sip_peer *p,
         if (!s->used || s->left == 0)
             continue;
         if (s->method[0] && strcmp(s->method, method))
+            continue;
+        if (s->has_to && memcmp(s->to, dst, 4))
             continue;
         if (s->left > 0)
             s->left--;
@@ -635,10 +660,11 @@ static size_t peer_on_request(struct sip_peer *p, const struct peer_msg *m,
         t->cseq = (unsigned)strtoul(v, NULL, 10);
     t->sends = 1;
     t->first_ms = t->last_ms = test_now_ms();
+    memcpy(t->dst_ip, m->dst_ip, 4);
 
     if (!strcmp(method, "ACK"))         /* never answered */
         return 0;
-    s = peer_rule_take(p, method);
+    s = peer_rule_take(p, method, m->dst_ip);
     if (!s || s->r.act == PEER_ACT_SILENT)
         return 0;
     n = peer_answer(p, s, method, m->text, out, cap, &t->answer);
@@ -711,8 +737,8 @@ PEER_FN int peer_tx(const uint8_t *packet, size_t len, void *ud)
     pthread_cond_broadcast(&p->cond);
     pthread_mutex_unlock(&p->lock);
     if (answer_len)
-        peer_inject_bytes(p, (const uint8_t *)answer, answer_len, 5060,
-                          answer_port);
+        peer_inject_from(p, in.dst_ip, (const uint8_t *)answer, answer_len,
+                         5060, answer_port);
     return 0;
 }
 
@@ -756,6 +782,22 @@ PEER_FN void peer_init_detached(struct sip_peer *p,
 PEER_FN void peer_activate(struct sip_peer *p)
 {
     ims_service_set_pdu_active(p->svc, true, p->ue_ip, true, p->pcscf_ip);
+}
+
+/* The IMS PDU session up with `n` P-CSCFs (the network's order) of
+ * generation `gen`. */
+PEER_FN void peer_activate_list(struct sip_peer *p, const uint8_t (*list)[4],
+                                unsigned n, uint32_t gen)
+{
+    struct ims_pdu_facts f;
+
+    memset(&f, 0, sizeof(f));
+    f.active = true;
+    memcpy(f.ipv4, p->ue_ip, 4);
+    f.n_pcscf = n;
+    memcpy(f.pcscf, list, (size_t)n * 4);
+    f.pcscf_gen = gen;
+    ims_service_set_pdu(p->svc, &f);
 }
 
 /* Wait for the next datagram whose text starts with `prefix` (NULL: any).
@@ -819,6 +861,11 @@ PEER_FN void peer_script(struct sip_peer *p, const struct peer_rule *r)
     if (r->contact)
         snprintf(p->rules[i].contact, sizeof(p->rules[i].contact), "%s",
                  r->contact);
+    if (r->to) {
+        p->rules[i].has_to = true;
+        memcpy(p->rules[i].to, r->to, 4);
+    }
+    p->rules[i].r.to = NULL;
     p->rules[i].left = r->count > 0 ? r->count : -1;
     p->rules[i].used = true;
     pthread_mutex_unlock(&p->lock);
@@ -993,6 +1040,22 @@ PEER_FN int peer_count(struct sip_peer *p, const char *method)
     assert(!p->txn_overflow);
     for (i = 0; i < p->n_txn; i++)
         if (!method || !strcmp(p->txn[i].method, method))
+            n++;
+    pthread_mutex_unlock(&p->lock);
+    return n;
+}
+
+/* Transactions of `method` (NULL: all) sent to the P-CSCF `ip`. */
+PEER_FN int peer_count_to(struct sip_peer *p, const char *method,
+                          const uint8_t ip[4])
+{
+    int i, n = 0;
+
+    pthread_mutex_lock(&p->lock);
+    assert(!p->txn_overflow);
+    for (i = 0; i < p->n_txn; i++)
+        if ((!method || !strcmp(p->txn[i].method, method)) &&
+            !memcmp(p->txn[i].dst_ip, ip, 4))
             n++;
     pthread_mutex_unlock(&p->lock);
     return n;

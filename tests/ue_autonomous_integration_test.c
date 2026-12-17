@@ -2827,22 +2827,36 @@ static void ims_peer_deliver(void *ud, const uint8_t *packet, size_t len)
                   sizeof(lb->ue)) == n);
 }
 
-/* The network's Modification Command for the IMS session with a P-CSCF in
- * its extended protocol configuration options (container 000CH, P-CSCF
- * restoration, 24501.txt:11891). */
+/* The network's Modification Command for the IMS session with `n` P-CSCFs
+ * in its extended protocol configuration options (one container 000CH
+ * each, in that order; P-CSCF restoration, 24501.txt:11891). */
+static void send_mod_command_pcscfs(struct loopback *lb,
+                                    const uint8_t (*list)[4], unsigned n)
+{
+    uint8_t epco[1 + 3 * 7] = { 0x80 };
+    uint8_t sm[64], nas[96];
+    size_t elen = 1;
+    int sn, k;
+
+    assert(n <= 3);
+    for (unsigned i = 0; i < n; i++) {
+        epco[elen++] = 0x00;
+        epco[elen++] = 0x0C;
+        epco[elen++] = 0x04;
+        memcpy(epco + elen, list[i], 4);
+        elen += 4;
+    }
+    sn = nb_sm_mod_command(sm, sizeof(sm), lb->ims_psi, 0, NULL, 0, NULL, 0,
+                           epco, elen);
+    assert(sn > 0);
+    k = nb_dl_nas_transport_sm(nas, sizeof(nas), lb->ims_psi, sm, (size_t)sn, -1);
+    assert(k > 0);
+    send_protected(lb->fd, &lb->ue, 2, lb->seq++, nas, (size_t)k, &lb->keys);
+}
+
 static void send_mod_command_pcscf(struct loopback *lb, const uint8_t pcscf[4])
 {
-    uint8_t epco[8] = { 0x80, 0x00, 0x0C, 0x04,
-                        pcscf[0], pcscf[1], pcscf[2], pcscf[3] };
-    uint8_t sm[32], nas[64];
-    int sn = nb_sm_mod_command(sm, sizeof(sm), lb->ims_psi, 0, NULL, 0, NULL, 0,
-                               epco, sizeof(epco));
-    int n;
-
-    assert(sn > 0);
-    n = nb_dl_nas_transport_sm(nas, sizeof(nas), lb->ims_psi, sm, (size_t)sn, -1);
-    assert(n > 0);
-    send_protected(lb->fd, &lb->ue, 2, lb->seq++, nas, (size_t)n, &lb->keys);
+    send_mod_command_pcscfs(lb, (const uint8_t (*)[4])pcscf, 1);
 }
 
 static bool ims_registered_on_bridge(const struct loopback *lb)
@@ -2983,6 +2997,88 @@ static void test_bridge_pushes_ims_access_facts(void)
     state_bridge_shutdown_default();
     close(lb.fd);
     printf("  the bridge pushes the IMS access facts with their generations ok\n");
+}
+
+/* The P-CSCF list the IMS service applied has this generation. */
+static uint32_t g_want_pcscf_gen;
+
+static bool pcscf_gen_applied(const struct loopback *lb)
+{
+    (void)lb;
+    return ims_info().pcscf_gen == g_want_pcscf_gen;
+}
+
+static bool same_list(const struct ims_service_reg_info *i,
+                      const uint8_t (*list)[4], unsigned n)
+{
+    return i->n_pcscf == n && !memcmp(i->pcscf, list, (size_t)n * 4);
+}
+
+/*
+ * The bridge pushes the IMS session's whole P-CSCF list, in the network's
+ * order (24229a.txt:23798: the first is of the highest priority), with its
+ * generation, in the same push as the session's address, and only when it
+ * changed: a Modification Command with the same list again is no push and
+ * no new generation; a new list is pushed with the next one. The
+ * registration goes via the first.
+ */
+static void test_pcscf_list_pushed_with_generation(void)
+{
+    static struct sip_peer peer;
+    static const uint8_t list3[3][4] = { { 10, 0, 0, 9 }, { 10, 0, 0, 10 },
+                                         { 10, 0, 0, 11 } };
+    static const uint8_t list2[2][4] = { { 10, 0, 0, 9 }, { 10, 0, 0, 11 } };
+    static const uint8_t ue_ims_ip[4] = { 10, 0, 0, 1 };
+    struct loopback lb = { .seq = 1, .sub = &default_subscriber,
+                           .auth_failure_cause = -1 };
+    struct ue_engine_snapshot snap;
+    struct ims_service_reg_info i;
+    uint32_t gen0;
+
+    peer_init_detached(&peer, ims_peer_deliver, &lb);
+    memcpy(peer.ue_ip, ue_ims_ip, 4);
+    memcpy(peer.pcscf_ip, list3[0], 4);
+    peer_script(&peer, &(struct peer_rule){ .method = "REGISTER",
+                                             .act = PEER_ACT_ACCEPT,
+                                             .expires_s = 3600 });
+    lb.ims_peer = &peer;
+    start_ue(&lb, NULL);
+    assert(loopback_pump(&lb, 10000, both_up));
+    send_mod_command_pcscfs(&lb, list3, 3);
+    assert(loopback_pump(&lb, 5000, ims_registered_on_bridge));
+    i = ims_info();
+    assert(state_bridge_get_snapshot(&snap) == 0);
+    printf("  list of %u, generation %u (engine %u), in use %u.%u.%u.%u\n",
+           i.n_pcscf, (unsigned)i.pcscf_gen, (unsigned)snap.ims_pcscf_gen,
+           i.pcscf_used[0], i.pcscf_used[1], i.pcscf_used[2], i.pcscf_used[3]);
+    assert(same_list(&i, list3, 3));
+    assert(i.pcscf_gen == snap.ims_pcscf_gen && i.pcscf_gen > 0);
+    assert(i.pcscf_in_use && !memcmp(i.pcscf_used, list3[0], 4));
+    assert(peer_count(&peer, "REGISTER") == 1 &&
+           peer_count_to(&peer, "REGISTER", list3[0]) == 1);
+    gen0 = i.pcscf_gen;
+
+    /* The same list again: nothing pushed, the generation unchanged. */
+    send_mod_command_pcscfs(&lb, list3, 3);
+    assert(loopback_pump(&lb, 500, NULL));
+    i = ims_info();
+    assert(state_bridge_get_snapshot(&snap) == 0);
+    assert(snap.ims_pcscf_gen == gen0 && i.pcscf_gen == gen0);
+    assert(same_list(&i, list3, 3));
+
+    /* A new list: pushed whole, with the next generation. */
+    g_want_pcscf_gen = gen0 + 1;
+    send_mod_command_pcscfs(&lb, list2, 2);
+    assert(loopback_pump(&lb, 3000, pcscf_gen_applied));
+    i = ims_info();
+    assert(same_list(&i, list2, 2));
+    assert(state_bridge_get_snapshot(&snap) == 0 &&
+           snap.ims_pcscf_gen == gen0 + 1);
+    assert(state_bridge_ims_registered());
+    lb.ims_peer = NULL;
+    state_bridge_shutdown_default();
+    close(lb.fd);
+    printf("  the bridge pushes the P-CSCF list with its generation ok\n");
 }
 
 static bool refresh_answered(const struct loopback *lb)
@@ -5062,6 +5158,7 @@ static const struct {
 #define IMS_TEST(t) { #t, t }
     IMS_TEST(test_radio_loss_alone_keeps_the_ims_binding),
     IMS_TEST(test_bridge_pushes_ims_access_facts),
+    IMS_TEST(test_pcscf_list_pushed_with_generation),
     IMS_TEST(test_refresh_in_idle_triggers_sr),
     IMS_TEST(test_request_in_flight_outlasting_timer_f_invalidates),
 #undef IMS_TEST
@@ -5134,6 +5231,7 @@ int main(void)
     test_ims_mod_command_dns_leaves_the_host_session();
     test_radio_loss_alone_keeps_the_ims_binding();
     test_bridge_pushes_ims_access_facts();
+    test_pcscf_list_pushed_with_generation();
     test_refresh_in_idle_triggers_sr();
     test_request_in_flight_outlasting_timer_f_invalidates();
     test_session_end_origin_published();

@@ -3146,8 +3146,122 @@ static void test_expiry_keeps_a_short_503_retry_after(void)
     printf("test_expiry_keeps_a_short_503_retry_after: ok\n");
 }
 
+/* ------------------------------------------------------------------------ */
+/* known P-CSCFs                                                             */
+/* ------------------------------------------------------------------------ */
+
+static const uint8_t PA[4] = {10, 60, 0, 1};
+static const uint8_t PB[4] = {10, 60, 0, 7};
+static const uint8_t PC[4] = {10, 60, 0, 8};
+
+static const struct ims_reg_pcscf *pcscf_of(const struct ims_registration *reg,
+                                           const uint8_t ip[4])
+{
+    for (unsigned i = 0; i < reg->n_pcscf; i++)
+        if (!memcmp(reg->pcscf[i].ip, ip, 4))
+            return &reg->pcscf[i];
+    return NULL;
+}
+
+static bool in_use(const struct ims_registration *reg, const uint8_t ip[4])
+{
+    uint8_t cur[4];
+
+    return ims_reg_pcscf(reg, cur) && !memcmp(cur, ip, 4);
+}
+
+/* A registration knowing `n` P-CSCFs (generation 1), started at `now`. */
+static void start_with_list(struct ims_registration *reg,
+                            const uint8_t (*list)[4], unsigned n, uint64_t now)
+{
+    struct ims_reg_identity id = identity();
+
+    ims_reg_init(reg, &id);
+    ims_reg_set_random(reg, draw_min, NULL);
+    ims_reg_set_pcscf_list(reg, list, n, 1);
+    assert(ims_reg_start(reg, IP, 5062, now) == IMS_REG_EV_SEND);
+}
+
+/*
+ * The marks belong to the addresses: the same list given again (a refresh
+ * of the same Modification Command, or the same list under a new
+ * generation) keeps them; a new list keeps those of the addresses still in
+ * it, in its own order; an address that left the list and comes back is a
+ * new one. The P-CSCF in use is not changed by a list; whether it is still
+ * known is told apart.
+ */
+static void test_pcscf_marks_kept_across_same_list(void)
+{
+    const uint8_t ab[2][4] = { {10, 60, 0, 1}, {10, 60, 0, 7} };
+    const uint8_t ca[2][4] = { {10, 60, 0, 8}, {10, 60, 0, 1} };
+    const uint8_t c[1][4] = { {10, 60, 0, 8} };
+    const uint8_t a[1][4] = { {10, 60, 0, 1} };
+    struct ims_registration reg;
+    struct ims_reg_pcscf *pa;
+
+    start_with_list(&reg, ab, 2, 0);
+    assert(reg.n_pcscf == 2 && reg.pcscf_gen == 1);
+    assert(in_use(&reg, PA) && ims_reg_pcscf_listed(&reg));
+    /* A marked by a Retry-After until 50 s, tried in this cycle. */
+    pa = &reg.pcscf[0];
+    pa->unavailable_until_ms = 50000;
+    pa->held_until_ms = 50000;
+    pa->tried = true;
+
+    ims_reg_set_pcscf_list(&reg, ab, 2, 1);
+    pa = (struct ims_reg_pcscf *)pcscf_of(&reg, PA);
+    assert(pa && pa->unavailable_until_ms == 50000 &&
+           pa->held_until_ms == 50000 &&
+           pa->tried);
+    ims_reg_set_pcscf_list(&reg, ab, 2, 2);
+    pa = (struct ims_reg_pcscf *)pcscf_of(&reg, PA);
+    assert(reg.pcscf_gen == 2 && pa->unavailable_until_ms == 50000 &&
+           pa->held_until_ms == 50000 && pa->tried);
+    assert(!pcscf_of(&reg, PB)->tried &&
+           !pcscf_of(&reg, PB)->unavailable_until_ms);
+
+    /* A new list: C first, A kept with its mark, B gone. */
+    ims_reg_set_pcscf_list(&reg, ca, 2, 3);
+    assert(reg.n_pcscf == 2 && !memcmp(reg.pcscf[0].ip, PC, 4) &&
+           !memcmp(reg.pcscf[1].ip, PA, 4));
+    assert(reg.pcscf[1].unavailable_until_ms == 50000 &&
+           reg.pcscf[1].held_until_ms == 50000);
+    assert(!reg.pcscf[0].unavailable_until_ms && !pcscf_of(&reg, PB));
+    assert(in_use(&reg, PA) && ims_reg_pcscf_listed(&reg));
+
+    /* A leaves the list: still the one in use, no longer known. */
+    ims_reg_set_pcscf_list(&reg, c, 1, 4);
+    assert(in_use(&reg, PA) && !ims_reg_pcscf_listed(&reg));
+    /* Back: a new address, with no mark. */
+    ims_reg_set_pcscf_list(&reg, a, 1, 5);
+    assert(ims_reg_pcscf_listed(&reg) && !reg.pcscf[0].unavailable_until_ms &&
+           !reg.pcscf[0].tried);
+
+    /* A duplicate in a list is one P-CSCF; more than the bound are cut. */
+    {
+        const uint8_t dup[6][4] = { {10, 60, 0, 1}, {10, 60, 0, 1},
+                                    {10, 60, 0, 7}, {10, 60, 0, 8},
+                                    {10, 60, 0, 9}, {10, 60, 0, 10} };
+
+        ims_reg_set_pcscf_list(&reg, dup, 6, 6);
+        assert(reg.n_pcscf == 3 && !memcmp(reg.pcscf[0].ip, PA, 4) &&
+               !memcmp(reg.pcscf[1].ip, PB, 4) &&
+               !memcmp(reg.pcscf[2].ip, PC, 4));
+    }
+
+    /* The first attempt goes via the first of the list (its priority). */
+    start_with_list(&reg, ca, 2, 0);
+    assert(in_use(&reg, PC));
+    /* The PDU gone: the list and the marks go with it. */
+    reg.pcscf[0].unavailable_until_ms = 1000;
+    ims_reg_reset(&reg);
+    assert(reg.n_pcscf == 0 && !ims_reg_pcscf(&reg, (uint8_t[4]){0}));
+    printf("test_pcscf_marks_kept_across_same_list: ok\n");
+}
+
 int main(void)
 {
+    test_pcscf_marks_kept_across_same_list();
     test_503_short_retry_after_bounded();
     test_rereg_in_flight_at_expiry_keeps_its_timer_f();
     test_rereg_resent_after_expiry_keeps_its_timer_f();

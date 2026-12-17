@@ -63,6 +63,25 @@ struct ims_access_facts {
 void ims_service_set_access(struct ims_service *svc,
                             const struct ims_access_facts *f);
 
+/* P-CSCF addresses the IMS session can carry. */
+#define IMS_PCSCF_MAX IMS_REG_MAX_PCSCF
+
+/*
+ * The IMS PDU session as the state bridge pushes it, on change only: up or
+ * not, its address, and the P-CSCF addresses the network gave it (in its
+ * order, the first of the highest priority) with their generation, which
+ * the engine moves at each change of the list.
+ */
+struct ims_pdu_facts {
+    bool active;
+    uint8_t ipv4[4];
+    unsigned n_pcscf;               /* 0: none given (no registration) */
+    uint8_t pcscf[IMS_PCSCF_MAX][4];
+    uint32_t pcscf_gen;
+};
+/* Takes the service lock, as ims_service_set_access(). */
+void ims_service_set_pdu(struct ims_service *svc, const struct ims_pdu_facts *f);
+
 /* What the registration went through, as the worker last published it. */
 struct ims_service_reg_info {
     bool registered;
@@ -81,12 +100,21 @@ struct ims_service_reg_info {
      * cycles included). */
     struct ims_access_facts access;
     unsigned access_outages;
+    /* The P-CSCF list as the worker last applied it (the network's order),
+     * its generation, and the P-CSCF in use (pcscf_in_use false: none). */
+    unsigned n_pcscf;
+    uint8_t pcscf[IMS_PCSCF_MAX][4];
+    uint32_t pcscf_gen;
+    bool pcscf_in_use;
+    uint8_t pcscf_used[4];
 };
 void ims_service_registration_info(struct ims_service *svc,
                                    struct ims_service_reg_info *out);
 /* Challenges received with CK/IK left in by the P-CSCF (a network
  * non-conformance, TS 33.203 §7.1; the keys are never used). */
 unsigned ims_service_aka_keys_anomalies(struct ims_service *svc);
+/* ims_service_set_pdu() with a list of one P-CSCF (none without has_pcscf);
+ * its generation moves when that address changes. */
 void ims_service_set_pdu_active(struct ims_service *svc,
                                 bool active,
                                 const uint8_t ipv4[4],

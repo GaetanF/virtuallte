@@ -139,6 +139,29 @@ struct ims_reg_response {
     char pau[IMS_REG_MAX_PAU][IMS_SIP_URI_MAX];
 };
 
+/* P-CSCF addresses kept from the IMS session (the network gives at most
+ * three, TS 24.008 protocol configuration options). */
+#define IMS_REG_MAX_PCSCF 4
+
+/*
+ * One known P-CSCF (TS 24.229 §5.1.9: "locally stored P-CSCF address"),
+ * in the order the network gave it, the first of the highest priority
+ * (24229a.txt:23798).
+ */
+struct ims_reg_pcscf {
+    uint8_t ip[4];
+    /* Marked unavailable until then (0, or past: not marked), as long as
+     * the text says for the failure that marked it. */
+    uint64_t unavailable_until_ms;
+    /* A Retry-After's mark: no initial registration via this P-CSCF before
+     * then, even when every known one is marked (24229a.txt:5137, 5139,
+     * 5987). The other marks are no such bar. 0: none. */
+    uint64_t held_until_ms;
+    /* Tried in the current cycle (since the last 2xx, or since every
+     * known one was tried): the retry delay waits only once all were. */
+    bool tried;
+};
+
 struct ims_registration {
     struct ims_reg_identity id;
     enum ims_reg_state state;
@@ -242,6 +265,16 @@ struct ims_registration {
      * a request sent from an older binding is told apart. */
     uint32_t binding;
     struct ims_reg_loss loss;   /* the last loss of the binding */
+
+    /* The known P-CSCFs as the IMS session last gave them, with their
+     * generation, and the one the current attempt or binding uses (it may
+     * have left the list since). A new list keeps the marks of the
+     * addresses still in it. Dropped with the PDU (ims_reg_reset). */
+    struct ims_reg_pcscf pcscf[IMS_REG_MAX_PCSCF];
+    unsigned n_pcscf;
+    uint32_t pcscf_gen;
+    bool pcscf_in_use;
+    uint8_t pcscf_ip[4];
 };
 
 /* Storage for one built REGISTER; the request points into it. */
@@ -283,7 +316,24 @@ void ims_reg_set_random(struct ims_registration *reg,
 void ims_reg_test_set_backoff(uint32_t base_ms, uint32_t max_ms);
 #endif
 
-/* Start registering on a fresh binding (new Call-ID). While the user plane
+/*
+ * The P-CSCF list of the IMS session (`n` addresses, the network's order)
+ * and its generation. The same list again changes nothing; a new one keeps
+ * the marks and the tried state of the addresses still in it. The P-CSCF
+ * in use is not changed: ims_reg_pcscf_listed() tells whether it is still
+ * known.
+ */
+void ims_reg_set_pcscf_list(struct ims_registration *reg,
+                            const uint8_t (*list)[4], unsigned n,
+                            uint32_t gen);
+/* The P-CSCF the current attempt or binding uses: false when none was
+ * chosen yet (no list). */
+bool ims_reg_pcscf(const struct ims_registration *reg, uint8_t out[4]);
+/* That P-CSCF is in the current list. */
+bool ims_reg_pcscf_listed(const struct ims_registration *reg);
+
+/* Start registering on a fresh binding (new Call-ID), via the P-CSCF the
+ * marks and the list order give (ims_reg_pcscf()). While the user plane
  * is unavailable the attempt is held for it (NONE). */
 enum ims_reg_event ims_reg_start(struct ims_registration *reg,
                                  const uint8_t local_ip[4],

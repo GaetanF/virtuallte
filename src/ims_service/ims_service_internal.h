@@ -56,12 +56,6 @@ struct ims_mo_ctx {
     bool used;
 };
 
-struct ims_pdu_state {
-    bool active;
-    bool has_pcscf;
-    uint8_t ipv4[4];
-    uint8_t pcscf_ipv4[4];
-};
 
 /* ---- voice ---- */
 #define IMS_CALL_CMD_QUEUE  8
@@ -150,7 +144,9 @@ struct ims_service {
     struct ims_service_reg_info info;   /* counters, published each cycle */
     int init_rc;
     bool init_done;
-    struct ims_pdu_state pdu;
+    /* The IMS PDU session as pushed, normalised (no address and no P-CSCF
+     * while not active). */
+    struct ims_pdu_facts pdu;
     unsigned pdu_gen;
     /* The access facts last pushed, and a count of the pushes. */
     struct ims_access_facts access;
@@ -179,7 +175,12 @@ struct ims_service {
     struct ims_registration reg;
     struct ims_sms_relay relay;
     unsigned seen_pdu_gen;
-    struct ims_pdu_state bound;
+    struct ims_pdu_facts bound;
+    /* The SIP transport's ends: the address and the P-CSCF it sends to
+     * (tp_bound false: none yet). It follows the registration's P-CSCF. */
+    bool tp_bound;
+    uint8_t tp_local[4];
+    uint8_t tp_pcscf[4];
     /* The access facts as applied: requests leave only with `access_ok`
      * (available, and no service request blocked by T3525). */
     unsigned seen_access_seq;

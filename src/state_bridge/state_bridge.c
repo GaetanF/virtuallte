@@ -52,8 +52,8 @@ struct state_bridge {
     bool engine_wake;
     /* Engine thread: the IMS PDU state last given to ims_service. */
     struct {
-        bool valid, active, has_pcscf;
-        uint8_t ipv4[4], pcscf[4];
+        bool valid;
+        struct ims_pdu_facts f;
     } ims_pub;
     /* Engine thread: the access facts last given to ims_service, each
      * generation counting its fact's changes (available from the start). */
@@ -453,6 +453,30 @@ static bool bridge_ims_access(struct state_bridge *b,
 }
 
 /*
+ * Engine thread, engine_lock held: the IMS PDU session as the IMS service
+ * is given it, from the engine: up or not, its address, the P-CSCF list in
+ * the network's order (IPv4 only) and the list's generation. Nothing of a
+ * session that is not ACTIVE.
+ */
+_Static_assert(NAS_PCSCF_MAX <= IMS_PCSCF_MAX,
+               "the IMS service holds every P-CSCF the engine keeps");
+static void bridge_ims_pdu(struct state_bridge *b, struct ims_pdu_facts *out)
+{
+    const struct ue_context *ctx = &b->engine.ctx;
+
+    memset(out, 0, sizeof(*out));
+    out->active = ctx->sm_ims.state == UE_SM_ACTIVE;
+    out->pcscf_gen = ctx->ims_pcscf_gen;
+    if (!out->active)
+        return;
+    memcpy(out->ipv4, ctx->ims_ip.ipv4_addr, 4);
+    if (ctx->ims_has_pcscf) {
+        out->n_pcscf = ctx->ims_pcscf_n;
+        memcpy(out->pcscf, ctx->ims_pcscf_list, (size_t)out->n_pcscf * 4);
+    }
+}
+
+/*
  * The engine worker: sleeps until a producer wakes it or the engine's next
  * deadline (MM/SM/RRC timers), with an instrumented backstop like the EP0
  * loop's ([debug] backstop_ms): a backstop pass that finds work is a missed
@@ -471,9 +495,8 @@ static void *bridge_engine_worker(void *arg)
     pthread_mutex_lock(&b->engine_lock);
     for (;;) {
         bool changed, pub_ims, pub_access;
-        bool ims_active, ims_has_pcscf;
+        struct ims_pdu_facts ims_pdu;
         struct ims_access_facts access;
-        uint8_t ims_ip[4], ims_pcscf[4];
         uint64_t deadline, wait_until, tick_ms;
         unsigned backstop_ms;
         int rc;
@@ -498,21 +521,14 @@ static void *bridge_engine_worker(void *arg)
             memcpy(&b->woken, &b->engine.ctx.snapshot, sizeof(b->woken));
 
         /* ims_service takes its own lock: called after engine_lock is
-         * released, and only on a change. */
-        ims_active = b->engine.ctx.sm_ims.state == UE_SM_ACTIVE;
-        ims_has_pcscf = b->engine.ctx.ims_has_pcscf;
-        memcpy(ims_ip, b->engine.ctx.ims_ip.ipv4_addr, 4);
-        memcpy(ims_pcscf, b->engine.ctx.ims_pcscf_ipv4, 4);
-        pub_ims = !b->ims_pub.valid || b->ims_pub.active != ims_active ||
-                  b->ims_pub.has_pcscf != ims_has_pcscf ||
-                  memcmp(b->ims_pub.ipv4, ims_ip, 4) != 0 ||
-                  memcmp(b->ims_pub.pcscf, ims_pcscf, 4) != 0;
+         * released, and only on a change. The whole P-CSCF list goes with
+         * the session's address, in one push, with its generation. */
+        bridge_ims_pdu(b, &ims_pdu);
+        pub_ims = !b->ims_pub.valid ||
+                  memcmp(&b->ims_pub.f, &ims_pdu, sizeof(ims_pdu)) != 0;
         if (pub_ims) {
             b->ims_pub.valid = true;
-            b->ims_pub.active = ims_active;
-            b->ims_pub.has_pcscf = ims_has_pcscf;
-            memcpy(b->ims_pub.ipv4, ims_ip, 4);
-            memcpy(b->ims_pub.pcscf, ims_pcscf, 4);
+            b->ims_pub.f = ims_pdu;
         }
         pub_access = bridge_ims_access(b, &access);
         deadline = ue_engine_next_deadline(&b->engine);
@@ -520,8 +536,7 @@ static void *bridge_engine_worker(void *arg)
         if (pub_ims || pub_access || changed) {
             pthread_mutex_unlock(&b->engine_lock);
             if (pub_ims)
-                ims_service_set_pdu_active(b->ims, ims_active, ims_ip,
-                                           ims_has_pcscf, ims_pcscf);
+                ims_service_set_pdu(b->ims, &ims_pdu);
             if (pub_access)
                 ims_service_set_access(b->ims, &access);
             if (changed)
