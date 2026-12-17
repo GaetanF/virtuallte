@@ -753,6 +753,325 @@ static void test_notify_malformed_ignored(void)
     printf("test_notify_malformed_ignored: ok\n");
 }
 
+
+/* ------------------------------------------------------------------------ */
+/* actions                                                                   */
+/* ------------------------------------------------------------------------ */
+
+/* Sends a NOTIFY of the dialog with our binding `event` and waits for 200. */
+static void notify_ours(struct sip_peer *peer, unsigned version,
+                        const char *reg_state, const char *state,
+                        const char *event, const char *extra)
+{
+    char doc[2048];
+
+    doc_ours(peer, doc, sizeof(doc), version, reg_state, state, event, extra);
+    assert(peer_send_notify(peer, "active", doc) == 0);
+    assert(notify_answer(peer) == 200);
+}
+
+static int not_registered(void *ud)
+{
+    return !ims_service_registered(ud);
+}
+
+/*
+ * The registration terminated, our contact terminated "deactivated"
+ * (24229a.txt:5696, 5700: "the UE shall start the initial registration
+ * procedure"): deregistered, and an initial REGISTER (a new Call-ID) at
+ * once; a new subscription after it. Deactivated again before the new
+ * binding was ever refreshed: the next one waits (W = 2 x base-time, drawn
+ * in 50..100 %), no re-register loop.
+ */
+static void test_notify_terminated_reregisters(void)
+{
+    static struct sip_peer peer;
+    struct ims_service *svc = start(&peer, false, 0, NULL);
+    struct peer_txn r0, r1, r2;
+    struct ims_service_reg_info i;
+    uint64_t t;
+
+    assert(subscribed(svc, &peer) == 0);
+    t = test_now_ms();
+    notify_ours(&peer, 0, "terminated", "terminated", "deactivated", NULL);
+    assert(wait_count(&peer, "REGISTER", 2, 1000) == 0);
+    assert(peer_txn(&peer, "REGISTER", 0, &r0) == 0);
+    assert(peer_txn(&peer, "REGISTER", 1, &r1) == 0);
+    printf("  deactivated: initial REGISTER %llu ms after the NOTIFY\n",
+           (unsigned long long)(r1.first_ms - t));
+    assert(r1.first_ms - t < 300);
+    assert(strcmp(r0.call_id, r1.call_id) != 0 && r1.cseq == 1);
+    assert(wait_until(is_registered, svc, 1000) == 0);
+    i = info(svc);
+    assert(i.loss.reason == IMS_REG_LOSS_NETWORK && i.failures == 0);
+    assert(i.regevent_actions == 1 &&
+           i.regevent_last == IMS_REGEVENT_ACT_DEACTIVATED);
+    assert(i.levels.level == IMS_LEVEL_NONE);
+    /* A new subscription for the new binding. */
+    assert(wait_count(&peer, "SUBSCRIBE", 2, 1000) == 0);
+    assert(wait_until(regsub_active, svc, 1000) == 0);
+    /* Deactivated again at once: not at once this time. */
+    t = test_now_ms();
+    notify_ours(&peer, 0, "terminated", "terminated", "deactivated", NULL);
+    assert(wait_until(not_registered, svc, 1000) == 0);
+    ms_sleep(700);
+    assert(peer_count(&peer, "REGISTER") == 2);
+    assert(wait_count(&peer, "REGISTER", 3, 2500) == 0);
+    assert(peer_txn(&peer, "REGISTER", 2, &r2) == 0);
+    printf("  deactivated again: initial REGISTER %llu ms later\n",
+           (unsigned long long)(r2.first_ms - t));
+    assert(r2.first_ms - t >= TEST_BACKOFF_BASE_MS);
+    assert(wait_until(is_registered, svc, 1000) == 0);
+    finish(svc);
+    printf("test_notify_terminated_reregisters: ok\n");
+}
+
+/*
+ * Our contact active, "shortened" with expires (24229a.txt:5554-5560):
+ * the binding's end moves to it and the re-REGISTER comes at its usual
+ * point (half of 4 s), on the same Call-ID. An end later than the one
+ * known is no shortening: nothing moves.
+ */
+static void test_notify_shortened_adjusts_expiry(void)
+{
+    static struct sip_peer peer;
+    struct ims_service *svc = start(&peer, false, 0, NULL);
+    struct peer_txn r0, r1;
+    uint64_t t;
+
+    assert(subscribed(svc, &peer) == 0);
+    t = test_now_ms();
+    notify_ours(&peer, 0, "active", "active", "shortened",
+                " expires=\"4\"");
+    ms_sleep(1500);
+    assert(peer_count(&peer, "REGISTER") == 1 && info(svc).registered);
+    assert(wait_count(&peer, "REGISTER", 2, 1500) == 0);
+    assert(peer_txn(&peer, "REGISTER", 0, &r0) == 0);
+    assert(peer_txn(&peer, "REGISTER", 1, &r1) == 0);
+    printf("  shortened to 4 s: re-REGISTER %llu ms after the NOTIFY\n",
+           (unsigned long long)(r1.first_ms - t));
+    assert(r1.first_ms - t >= 1900 && r1.first_ms - t < 2600);
+    assert(!strcmp(r0.call_id, r1.call_id) && r1.cseq == r0.cseq + 1);
+    assert(info(svc).registered && info(svc).regevent_last ==
+                                       IMS_REGEVENT_ACT_SHORTENED);
+    /* Granted 600000 s again: a "shortened" to a later end than that (or
+     * to the same) moves nothing. */
+    notify_ours(&peer, 1, "active", "active", "shortened",
+                " expires=\"700000\"");
+    ms_sleep(2500);
+    assert(peer_count(&peer, "REGISTER") == 2);
+    finish(svc);
+    printf("test_notify_shortened_adjusts_expiry: ok\n");
+}
+
+/*
+ * Our contact active and registered, created or refreshed (with or
+ * without an expires): the binding is left unchanged (24229a.txt:5699);
+ * nothing is sent, no timer is reset, no action counted.
+ */
+static void test_notify_refreshed_does_nothing(void)
+{
+    static struct sip_peer peer;
+    struct ims_service *svc = start(&peer, false, 4, NULL);
+    struct ims_service_reg_info i0, i;
+    struct peer_txn r0, r1;
+    uint64_t t;
+
+    assert(subscribed(svc, &peer) == 0);
+    i0 = info(svc);
+    t = test_now_ms();
+    notify_ours(&peer, 0, "active", "active", "refreshed", " expires=\"1\"");
+    notify_ours(&peer, 1, "active", "active", "registered", NULL);
+    notify_ours(&peer, 2, "active", "active", "created", " expires=\"60\"");
+    /* The refresh keeps its own point: half of 4 s after the 2xx. */
+    assert(wait_count(&peer, "REGISTER", 2, 3000) == 0);
+    assert(peer_txn(&peer, "REGISTER", 0, &r0) == 0);
+    assert(peer_txn(&peer, "REGISTER", 1, &r1) == 0);
+    assert(r1.first_ms - r0.first_ms >= 1900 && r1.first_ms - r0.first_ms < 2600);
+    assert(!strcmp(r0.call_id, r1.call_id));
+    (void)t;
+    i = info(svc);
+    assert(i.regevent_notifies == 3 && i.regevent_actions == 0);
+    assert(i.generation == i0.generation && i.registered);
+    assert(peer_count(&peer, "SUBSCRIBE") == 1);
+    finish(svc);
+    printf("test_notify_refreshed_does_nothing: ok\n");
+}
+
+/*
+ * The identity registered is the temporary IMPU (no [ims] impu), which the
+ * network may bar: the S-CSCF lists only non-barred identities
+ * (24229a.txt:8897). Our binding is found through a P-Associated-URI
+ * identity; a registration of an identity that is not ours does nothing.
+ */
+static void test_notify_match_via_pau_identity(void)
+{
+    static struct sip_peer peer;
+    struct ims_service *svc = start(&peer, false, 0, NULL);
+    char contact[256], doc[2048];
+    uint64_t t;
+
+    assert(subscribed(svc, &peer) == 0);
+    pthread_mutex_lock(&peer.lock);
+    snprintf(contact, sizeof(contact), "%s", peer.binding_contact);
+    pthread_mutex_unlock(&peer.lock);
+    /* The temporary IMPU is what the UE registered. */
+    assert(strstr(svc->reg.id.impu, "208010123456789@") != NULL);
+    /* Another subscriber's identity, our contact URI in it: nothing. */
+    snprintf(doc, sizeof(doc),
+             "<reginfo xmlns=\"urn:ietf:params:xml:ns:reginfo\" version=\"0\""
+             " state=\"full\"><registration aor=\"sip:+33699999999@ims.test\""
+             " id=\"x\" state=\"terminated\"><contact id=\"c\""
+             " state=\"terminated\" event=\"rejected\"><uri>%s</uri>"
+             "</contact></registration></reginfo>", contact);
+    assert(peer_send_notify(&peer, "active", doc) == 0);
+    assert(notify_answer(&peer) == 200);
+    ms_sleep(300);
+    assert(info(svc).registered && info(svc).regevent_actions == 0);
+    /* Only the P-Associated-URI identities, the temporary IMPU absent. */
+    snprintf(doc, sizeof(doc),
+             "<reginfo xmlns=\"urn:ietf:params:xml:ns:reginfo\" version=\"1\""
+             " state=\"partial\"><registration aor=\"tel:+33600000001\""
+             " id=\"t\" state=\"terminated\"><contact id=\"c1\""
+             " state=\"terminated\" event=\"deactivated\"><uri>%s</uri>"
+             "</contact></registration><registration aor=\"" OUR_AOR "\""
+             " id=\"s\" state=\"terminated\"><contact id=\"c2\""
+             " state=\"terminated\" event=\"deactivated\"><uri>%s</uri>"
+             "</contact></registration></reginfo>", contact, contact);
+    t = test_now_ms();
+    assert(peer_send_notify(&peer, "active", doc) == 0);
+    assert(notify_answer(&peer) == 200);
+    assert(wait_count(&peer, "REGISTER", 2, 1000) == 0);
+    assert(info(svc).regevent_last == IMS_REGEVENT_ACT_DEACTIVATED);
+    printf("  deactivated through the P-Associated-URI identities: REGISTER "
+           "%llu ms later\n", (unsigned long long)(test_now_ms() - t));
+    finish(svc);
+    printf("test_notify_match_via_pau_identity: ok\n");
+}
+
+/*
+ * The registration of our identity terminated, our contact not listed in
+ * it: the identity holds no binding (24229a.txt:8882-8886), so it counts
+ * as deregistered. No event says more: the next initial registration
+ * after the retry delay (no failure counted: W = base-time, 0.5..1 s
+ * here), not at once.
+ */
+static void test_notify_registration_terminated_contact_absent(void)
+{
+    static struct sip_peer peer;
+    struct ims_service *svc = start(&peer, false, 0, NULL);
+    struct peer_txn r1;
+    uint64_t t;
+
+    assert(subscribed(svc, &peer) == 0);
+    t = test_now_ms();
+    assert(peer_send_notify(&peer, "active",
+                            "<reginfo xmlns=\"urn:ietf:params:xml:ns:reginfo\""
+                            " version=\"0\" state=\"partial\"><registration"
+                            " aor=\"" OUR_AOR "\" id=\"a\" state=\"terminated\""
+                            "/></reginfo>") == 0);
+    assert(notify_answer(&peer) == 200);
+    assert(wait_until(not_registered, svc, 1000) == 0);
+    assert(info(svc).loss.reason == IMS_REG_LOSS_NETWORK);
+    assert(info(svc).regevent_last == IMS_REGEVENT_ACT_REG_TERMINATED);
+    assert(wait_count(&peer, "REGISTER", 2, 3000) == 0);
+    assert(peer_txn(&peer, "REGISTER", 1, &r1) == 0);
+    printf("  registration terminated, contact absent: REGISTER %llu ms "
+           "later\n", (unsigned long long)(r1.first_ms - t));
+    assert(r1.first_ms - t >= TEST_BACKOFF_BASE_MS / 2);
+    assert(wait_until(is_registered, svc, 1000) == 0);
+    finish(svc);
+    printf("test_notify_registration_terminated_contact_absent: ok\n");
+}
+
+/*
+ * "unregistered" and "rejected": the text orders no new registration; the
+ * next comes at the retry delay's cap (W = max-time, here 8 s: 4..8 s), or
+ * earlier only for a new IMS session or IMS enabled again. "probation":
+ * after its retry-after. "expired": after the retry delay.
+ */
+static void test_notify_removal_classes(void)
+{
+    static const struct {
+        const char *event;
+        const char *extra;
+        unsigned min_ms, max_ms;
+    } k[] = {
+        { "unregistered", NULL, TEST_BACKOFF_MAX_MS / 2, TEST_BACKOFF_MAX_MS + 500 },
+        { "probation", " retry-after=\"2\"", 2000, 2800 },
+        { "expired", NULL, TEST_BACKOFF_BASE_MS / 2, 2 * TEST_BACKOFF_BASE_MS + 500 },
+    };
+
+    for (size_t n = 0; n < sizeof(k) / sizeof(k[0]); n++) {
+        static struct sip_peer peer;
+        struct ims_service *svc = start(&peer, false, 0, NULL);
+        struct peer_txn r1;
+        uint64_t t;
+
+        assert(subscribed(svc, &peer) == 0);
+        t = test_now_ms();
+        notify_ours(&peer, 0, "active", "terminated", k[n].event, k[n].extra);
+        assert(wait_until(not_registered, svc, 1000) == 0);
+        assert(wait_count(&peer, "REGISTER", 2, k[n].max_ms + 500) == 0);
+        assert(peer_txn(&peer, "REGISTER", 1, &r1) == 0);
+        printf("  %s: initial REGISTER %llu ms later\n", k[n].event,
+               (unsigned long long)(r1.first_ms - t));
+        assert(r1.first_ms - t >= k[n].min_ms && r1.first_ms - t <= k[n].max_ms);
+        finish(svc);
+    }
+    /* unregistered, then IMS off and on: at once. */
+    {
+        static struct sip_peer peer;
+        struct ims_service *svc = start(&peer, false, 0, NULL);
+
+        assert(subscribed(svc, &peer) == 0);
+        notify_ours(&peer, 0, "active", "terminated", "unregistered", NULL);
+        assert(wait_until(not_registered, svc, 1000) == 0);
+        ms_sleep(500);
+        assert(peer_count(&peer, "REGISTER") == 1);
+        ims_service_set_wanted(svc, false, 1);
+        ms_sleep(200);
+        ims_service_set_wanted(svc, true, 2);
+        assert(wait_count(&peer, "REGISTER", 2, 1000) == 0);
+        assert(wait_until(is_registered, svc, 1000) == 0);
+        finish(svc);
+    }
+    printf("test_notify_removal_classes: ok\n");
+}
+
+/*
+ * IMS disabled: the subscription ends with the registration (nothing
+ * sent), a NOTIFY for it is answered 481 and restores nothing; enabled
+ * again later, the registration and a new subscription come back.
+ */
+static void test_notify_disabled_ims_not_restored(void)
+{
+    static struct sip_peer peer;
+    struct ims_service *svc = start(&peer, false, 0, NULL);
+    char doc[2048];
+
+    assert(subscribed(svc, &peer) == 0);
+    doc_ours(&peer, doc, sizeof(doc), 0, "terminated", "terminated",
+             "deactivated", NULL);
+    ims_service_set_wanted(svc, false, 1);
+    assert(wait_until(not_registered, svc, 1000) == 0);
+    ms_sleep(100);
+    assert(!info(svc).regsub_active);
+    assert(peer_send_notify(&peer, "active", doc) == 0);
+    assert(notify_answer(&peer) == 481);
+    ms_sleep(1500);
+    assert(peer_count(&peer, "REGISTER") == 1);
+    assert(peer_count(&peer, "SUBSCRIBE") == 1);
+    assert(!info(svc).registered && info(svc).regevent_actions == 0);
+    /* No MESSAGE or INVITE ever sent by any of it. */
+    assert(peer_count(&peer, "MESSAGE") == 0 && peer_count(&peer, "INVITE") == 0);
+    ims_service_set_wanted(svc, true, 2);
+    assert(wait_until(is_registered, svc, 1000) == 0);
+    assert(wait_count(&peer, "SUBSCRIBE", 2, 1000) == 0);
+    finish(svc);
+    printf("test_notify_disabled_ims_not_restored: ok\n");
+}
+
 /* REGEVENT_TESTS="name,name": only those. */
 static bool selected(const char *name)
 {
@@ -786,6 +1105,13 @@ int main(void)
     RUN(test_notify_routed_200);
     RUN(test_notify_terminated_subscription_state);
     RUN(test_notify_malformed_ignored);
+    RUN(test_notify_terminated_reregisters);
+    RUN(test_notify_shortened_adjusts_expiry);
+    RUN(test_notify_refreshed_does_nothing);
+    RUN(test_notify_match_via_pau_identity);
+    RUN(test_notify_registration_terminated_contact_absent);
+    RUN(test_notify_removal_classes);
+    RUN(test_notify_disabled_ims_not_restored);
     printf("ims_regevent_flow_test: OK\n");
     return 0;
 }

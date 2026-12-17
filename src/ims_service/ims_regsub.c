@@ -524,3 +524,82 @@ void ims_regsub_refresh_now(struct ims_regsub *s)
     if (s->state == IMS_REGSUB_ACTIVE && !s->due)
         s->refresh_at_ms = 1;
 }
+
+/* ---- what a document says of our binding ---- */
+
+const char *ims_regevent_action_name(enum ims_regevent_action a)
+{
+    switch (a) {
+    case IMS_REGEVENT_ACT_NONE:           return "none";
+    case IMS_REGEVENT_ACT_SHORTENED:      return "shortened";
+    case IMS_REGEVENT_ACT_REJECTED:       return "rejected";
+    case IMS_REGEVENT_ACT_UNREGISTERED:   return "unregistered";
+    case IMS_REGEVENT_ACT_PROBATION:      return "probation";
+    case IMS_REGEVENT_ACT_EXPIRED:        return "expired";
+    case IMS_REGEVENT_ACT_REG_TERMINATED: return "registration terminated";
+    case IMS_REGEVENT_ACT_DEACTIVATED:    return "deactivated";
+    }
+    return "?";
+}
+
+static enum ims_regevent_action removal_of(enum ims_regevent_event ev)
+{
+    switch (ev) {
+    case IMS_REGEVENT_EV_REJECTED:     return IMS_REGEVENT_ACT_REJECTED;
+    case IMS_REGEVENT_EV_UNREGISTERED: return IMS_REGEVENT_ACT_UNREGISTERED;
+    case IMS_REGEVENT_EV_PROBATION:    return IMS_REGEVENT_ACT_PROBATION;
+    case IMS_REGEVENT_EV_DEACTIVATED:  return IMS_REGEVENT_ACT_DEACTIVATED;
+    default:                           return IMS_REGEVENT_ACT_EXPIRED;
+    }
+}
+
+void ims_regsub_decide(const struct ims_regevent_doc *doc,
+                       const char *const *ids, int n_ids,
+                       const char *contact,
+                       struct ims_regevent_decision *out)
+{
+    enum ims_regevent_action removal = IMS_REGEVENT_ACT_NONE;
+    bool shortened = false;
+
+    memset(out, 0, sizeof(*out));
+    for (int i = 0; doc && i < n_ids; i++) {
+        struct ims_regevent_match m;
+        enum ims_regevent_action a;
+
+        if (!ids[i] || !ids[i][0])
+            continue;
+        ims_regevent_match(doc, ids[i], contact, &m);
+        if (m.found == IMS_REGEVENT_CONTACT_FOUND &&
+            m.state == IMS_REGEVENT_CONTACT_ACTIVE) {
+            out->kept++;
+            if (m.event == IMS_REGEVENT_EV_SHORTENED && m.has_expires &&
+                (!shortened || m.expires < out->expires)) {
+                shortened = true;
+                out->expires = m.expires;
+            }
+            continue;
+        }
+        if (m.found == IMS_REGEVENT_CONTACT_FOUND &&
+            m.state == IMS_REGEVENT_CONTACT_TERMINATED)
+            a = removal_of(m.event);
+        else if (m.found == IMS_REGEVENT_CONTACT_ABSENT &&
+                 m.reg_state == IMS_REGEVENT_REG_TERMINATED)
+            a = IMS_REGEVENT_ACT_REG_TERMINATED;
+        else
+            continue;
+        out->removed++;
+        if (a == IMS_REGEVENT_ACT_PROBATION && m.has_retry_after &&
+            (!out->has_retry_after || m.retry_after > out->retry_after)) {
+            out->has_retry_after = true;
+            out->retry_after = m.retry_after;
+        }
+        /* The enum lists the most severe first. */
+        if (removal == IMS_REGEVENT_ACT_NONE || a < removal)
+            removal = a;
+    }
+    if (out->kept)
+        out->act = shortened ? IMS_REGEVENT_ACT_SHORTENED
+                             : IMS_REGEVENT_ACT_NONE;
+    else
+        out->act = removal;
+}

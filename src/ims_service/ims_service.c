@@ -772,6 +772,38 @@ static void handle_sms_request(struct ims_service *svc,
 }
 
 /*
+ * What the document says of our binding: looked up for every public user
+ * identity held, the one registered and each P-Associated-URI entry (the
+ * S-CSCF lists only those not barred, 24229a.txt:8897), with the Contact as
+ * the last REGISTER sent it. Recorded for the worker cycle (the first of a
+ * cycle that removes the binding stands; a later shortening does not undo
+ * it).
+ */
+static void decide_regevent(struct ims_service *svc,
+                            const struct ims_regevent_doc *doc)
+{
+    const char *ids[1 + IMS_REG_MAX_PAU];
+    struct ims_regevent_decision d;
+    int n = 0;
+
+    ids[n++] = svc->reg.id.impu;
+    for (int i = 0; i < svc->reg.n_pau && i < IMS_REG_MAX_PAU; i++)
+        ids[n++] = svc->reg.pau[i];
+    ims_regsub_decide(doc, ids, n, svc->reg.contact, &d);
+    LOG_DBG(IMS, "IMS reg event: our binding %s (%u identit%s removed, %u "
+            "kept)", ims_regevent_action_name(d.act), d.removed,
+            d.removed == 1 ? "y" : "ies", d.kept);
+    if (d.act == IMS_REGEVENT_ACT_NONE)
+        return;
+    if (svc->regevent_pending &&
+        svc->regevent_decision.act != IMS_REGEVENT_ACT_SHORTENED)
+        return;
+    svc->regevent_pending = true;
+    svc->regevent_binding = svc->sub.binding;
+    svc->regevent_decision = d;
+}
+
+/*
  * A NOTIFY body of the subscription (application/reginfo+xml, RFC 3680):
  * parsed into the service's document, then ordered by its version within
  * the subscription (rfc3680.txt:763-775). Malformed or over its bound: not
@@ -807,6 +839,7 @@ static void read_reginfo(struct ims_service *svc, const uint8_t *body,
     LOG_DBG(IMS, "IMS reg event document version %u (%s), %u registration(s)",
             doc->version, doc->state == IMS_REGEVENT_DOC_FULL ? "full"
                           : "partial", doc->n_regs);
+    decide_regevent(svc, doc);
 }
 
 /* The leading number of a CSeq value ("12 NOTIFY"), 0 without one. */
@@ -1307,6 +1340,8 @@ static void publish_registered(struct ims_service *svc)
     svc->info.regsub_last_status = svc->sub.last_status;
     svc->info.regevent_notifies = svc->regevent_notifies;
     svc->info.regevent_ignored = svc->regevent_ignored;
+    svc->info.regevent_actions = svc->regevent_actions;
+    svc->info.regevent_last = (int)svc->regevent_last;
     pthread_mutex_unlock(&svc->lock);
 }
 
@@ -1402,7 +1437,7 @@ static uint64_t sleep_budget(struct ims_service *svc, int engine_ms,
     /* A callback of this pass recorded it; or a P-CSCF change waited for
      * the last call, which a PJSIP callback (a timer of the engine's poll)
      * just ended. */
-    if (svc->loss_pending || svc->flow_failed)
+    if (svc->loss_pending || svc->flow_failed || svc->regevent_pending)
         return 0;
     if (svc->pcscf_change_pending && ims_call_live_count(svc->voice.mgr) == 0)
         return 0;
@@ -1453,6 +1488,7 @@ static const char *loss_name(enum ims_reg_loss_reason r)
     case IMS_REG_LOSS_NOT_SENT:    return "not sent";
     case IMS_REG_LOSS_USE_PROXY:   return "305";
     case IMS_REG_LOSS_EXPIRED:     return "expired";
+    case IMS_REG_LOSS_NETWORK:     return "network deregistration";
     }
     return "?";
 }
@@ -1686,6 +1722,88 @@ static void wanted_on(struct ims_service *svc)
         send_register(svc);
 }
 
+/*
+ * What the reg event said of the binding (decide_regevent), applied once
+ * outside the PJSIP callbacks, if the binding it was read for is still the
+ * one registered (else a new registration already replaced it). Each
+ * action as TS 24.229 §5.1.1.7 and RFC 3680 give it:
+ *  - shortened: the binding ends sooner, re-REGISTER at its usual point;
+ *  - deactivated: an initial registration at once (5700), the calls kept;
+ *  - rejected: the dialogs released (5701: every call ends), then the
+ *    registration removed, the next one at the retry delay's cap;
+ *  - unregistered: removed, at the cap too (the text orders no new one);
+ *  - probation: removed, again after its retry-after (else at the cap);
+ *  - expired, or a registration terminated without our contact: removed,
+ *    again after the retry delay.
+ * Nothing here sends a MESSAGE or an INVITE again; a REGISTER only leaves
+ * through send_register(), which IMS disabled stops.
+ */
+static void apply_regevent(struct ims_service *svc, bool stopping)
+{
+    struct ims_regevent_decision d = svc->regevent_decision;
+    uint32_t binding = svc->regevent_binding;
+    enum ims_reg_netloss how;
+    enum ims_reg_event ev;
+    uint64_t now = now_ms();
+    uint32_t ra = 0;
+
+    if (!svc->regevent_pending)
+        return;
+    svc->regevent_pending = false;
+    if (stopping || binding == 0 || binding != ims_reg_binding(&svc->reg))
+        return;
+    svc->regevent_actions++;
+    svc->regevent_last = d.act;
+    if (d.act == IMS_REGEVENT_ACT_SHORTENED) {
+        if (ims_reg_shorten(&svc->reg, d.expires, now))
+            LOG_INF(IMS, "IMS registration shortened by the network: it ends "
+                    "in %llu s, re-REGISTER in %llu s",
+                    (unsigned long long)d.expires,
+                    (unsigned long long)(svc->reg.refresh_at_ms > now
+                                             ? (svc->reg.refresh_at_ms - now) / 1000
+                                             : 0));
+        return;
+    }
+    switch (d.act) {
+    case IMS_REGEVENT_ACT_DEACTIVATED:
+        how = IMS_REG_NET_REREGISTER;
+        break;
+    case IMS_REGEVENT_ACT_PROBATION:
+        how = d.has_retry_after ? IMS_REG_NET_RETRY_AFTER
+                                : IMS_REG_NET_PERMANENT;
+        ra = d.retry_after > UINT32_MAX ? UINT32_MAX : (uint32_t)d.retry_after;
+        break;
+    case IMS_REGEVENT_ACT_EXPIRED:
+    case IMS_REGEVENT_ACT_REG_TERMINATED:
+        how = IMS_REG_NET_RETRY_DELAY;
+        break;
+    default:            /* rejected, unregistered */
+        how = IMS_REG_NET_PERMANENT;
+        break;
+    }
+    /* "release all dialogs related to those public user identities": the
+     * calls, through the one entry point, before the binding goes. */
+    if (d.act == IMS_REGEVENT_ACT_REJECTED)
+        (void)ims_service_end_calls(svc, IMS_CALL_END_REG_REJECTED);
+    /* A REGISTER of that binding in flight is given up: its answer must
+     * not be taken for what follows. */
+    if (svc->reg.state == IMS_REG_REFRESHING ||
+        svc->reg.state == IMS_REG_REGISTERING)
+        ims_sip_engine_abandon(svc->engine, on_register_response);
+    ev = ims_reg_network_removed(&svc->reg, how, ra, now);
+    LOG_INF(IMS, "IMS registration removed by the network (reg event %s)%s%s",
+            ims_regevent_action_name(d.act),
+            d.act == IMS_REGEVENT_ACT_REJECTED ? ", calls released" : "",
+            ev == IMS_REG_EV_SEND ? ": initial registration now" : "");
+    if (ev == IMS_REG_EV_SEND) {
+        send_register(svc);
+    } else if (svc->reg.state == IMS_REG_BACKOFF) {
+        LOG_INF(IMS, "IMS initial registration in %llu ms",
+                (unsigned long long)(svc->reg.retry_at_ms > now
+                                         ? svc->reg.retry_at_ms - now : 0));
+    }
+}
+
 static void worker_cycle(struct ims_service *svc, uint64_t budget_ms,
                          bool stopping)
 {
@@ -1777,6 +1895,7 @@ static void worker_cycle(struct ims_service *svc, uint64_t budget_ms,
     apply_loss(svc, stopping);
     if (!stopping && ims_reg_tick(&svc->reg, now_ms()) == IMS_REG_EV_SEND)
         send_register(svc);
+    apply_regevent(svc, stopping);
     if (!stopping)
         regsub_step(svc);
 

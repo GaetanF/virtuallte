@@ -472,6 +472,169 @@ static void test_notify_state(void)
     printf("test_notify_state: ok\n");
 }
 
+#define TMP "sip:001010000000001@ims.mnc001.mcc001.3gppnetwork.org"
+#define PAU "sip:+33600000001@ims.test"
+#define TEL "tel:+33600000001"
+#define US "<sip:001010000000001@10.45.0.2:5062>;+g.3gpp.smsip"
+#define USURI "sip:001010000000001@10.45.0.2:5062"
+
+static struct ims_regevent_doc g_doc;
+
+static void parse(const char *body)
+{
+    enum ims_regevent_status st = ims_regevent_parse(body, strlen(body), &g_doc);
+
+    if (st != IMS_REGEVENT_OK) {
+        fprintf(stderr, "parse: %s at %zu\n", ims_regevent_reason(st),
+                g_doc.err_offset);
+        assert(0);
+    }
+}
+
+#define DOC(regs) "<reginfo xmlns=\"urn:ietf:params:xml:ns:reginfo\"" \
+    " version=\"0\" state=\"full\">" regs "</reginfo>"
+#define REG(aor, st, contacts) "<registration aor=\"" aor "\" id=\"r\"" \
+    " state=\"" st "\">" contacts "</registration>"
+#define CON(uri, st, ev, extra) "<contact id=\"c\" state=\"" st "\" event=\"" \
+    ev "\"" extra "><uri>" uri "</uri></contact>"
+
+static enum ims_regevent_action decide(const char *body,
+                                       struct ims_regevent_decision *d)
+{
+    static const char *const ids[] = { TMP, PAU, TEL };
+
+    parse(body);
+    ims_regsub_decide(&g_doc, ids, 3, US, d);
+    return d->act;
+}
+
+static void test_decide(void)
+{
+    struct ims_regevent_decision d;
+    static const struct {
+        const char *ev;
+        enum ims_regevent_action act;
+    } removal[] = {
+        { "rejected", IMS_REGEVENT_ACT_REJECTED },
+        { "unregistered", IMS_REGEVENT_ACT_UNREGISTERED },
+        { "probation", IMS_REGEVENT_ACT_PROBATION },
+        { "expired", IMS_REGEVENT_ACT_EXPIRED },
+        { "deactivated", IMS_REGEVENT_ACT_DEACTIVATED },
+        { "refreshed", IMS_REGEVENT_ACT_EXPIRED },
+        { "bogus", IMS_REGEVENT_ACT_EXPIRED },
+    };
+    char body[1024];
+
+    /* Each event for our contact terminated, the registration either way
+     * (24229a.txt:5696-5697). */
+    for (size_t i = 0; i < sizeof(removal) / sizeof(removal[0]); i++) {
+        snprintf(body, sizeof(body),
+                 DOC(REG(PAU, "terminated", "<contact id=\"c\""
+                     " state=\"terminated\" event=\"%s\"><uri>" USURI
+                     "</uri></contact>")), removal[i].ev);
+        assert(decide(body, &d) == removal[i].act);
+        assert(d.removed == 1 && d.kept == 0);
+        snprintf(body, sizeof(body),
+                 DOC(REG(PAU, "active", "<contact id=\"c\""
+                     " state=\"terminated\" event=\"%s\"><uri>" USURI
+                     "</uri></contact>")), removal[i].ev);
+        assert(decide(body, &d) == removal[i].act);
+    }
+    /* Kept: active, any event; shortened with an expires. */
+    assert(decide(DOC(REG(PAU, "active", CON(USURI, "active", "registered",
+                                              ""))), &d) ==
+           IMS_REGEVENT_ACT_NONE && d.kept == 1);
+    assert(decide(DOC(REG(PAU, "active", CON(USURI, "active", "refreshed",
+                                              " expires=\"5\""))), &d) ==
+           IMS_REGEVENT_ACT_NONE);
+    assert(decide(DOC(REG(PAU, "active", CON(USURI, "active", "shortened",
+                                              " expires=\"90\""))), &d) ==
+           IMS_REGEVENT_ACT_SHORTENED && d.expires == 90);
+    /* Shortened without expires: nothing to adjust. */
+    assert(decide(DOC(REG(PAU, "active", CON(USURI, "active", "shortened",
+                                              ""))), &d) ==
+           IMS_REGEVENT_ACT_NONE);
+    /* The shortest of two identities. */
+    assert(decide(DOC(REG(PAU, "active", CON(USURI, "active", "shortened",
+                                              " expires=\"90\""))
+                      REG(TEL, "active", CON(USURI, "active", "shortened",
+                                              " expires=\"30\""))), &d) ==
+           IMS_REGEVENT_ACT_SHORTENED && d.expires == 30);
+    /* Another contact terminated, ours absent from an active registration:
+     * nothing. Another AOR: nothing. */
+    assert(decide(DOC(REG(PAU, "active", CON("sip:other@10.0.0.9", "terminated",
+                                              "rejected", ""))), &d) ==
+           IMS_REGEVENT_ACT_NONE && d.removed == 0 && d.kept == 0);
+    assert(decide(DOC(REG("sip:x@ims.test", "terminated",
+                          CON(USURI, "terminated", "rejected", ""))), &d) ==
+           IMS_REGEVENT_ACT_NONE);
+    /* The registration terminated without our contact: removed. */
+    assert(decide(DOC(REG(PAU, "terminated", "")), &d) ==
+           IMS_REGEVENT_ACT_REG_TERMINATED && d.removed == 1);
+    assert(decide(DOC(REG(PAU, "terminated", CON("sip:other@10.0.0.9",
+                                                  "terminated", "rejected",
+                                                  ""))), &d) ==
+           IMS_REGEVENT_ACT_REG_TERMINATED);
+    /* One identity removed, another still bound: kept. */
+    assert(decide(DOC(REG(PAU, "terminated", CON(USURI, "terminated",
+                                                 "rejected", ""))
+                      REG(TEL, "active", CON(USURI, "active", "registered",
+                                             ""))), &d) ==
+           IMS_REGEVENT_ACT_NONE && d.removed == 1 && d.kept == 1);
+    /* Removed for all: the most severe. */
+    assert(decide(DOC(REG(PAU, "terminated", CON(USURI, "terminated",
+                                                 "deactivated", ""))
+                      REG(TEL, "terminated", CON(USURI, "terminated",
+                                                 "rejected", ""))), &d) ==
+           IMS_REGEVENT_ACT_REJECTED && d.removed == 2);
+    assert(decide(DOC(REG(TEL, "terminated", CON(USURI, "terminated",
+                                                 "expired", ""))
+                      REG(PAU, "terminated", CON(USURI, "terminated",
+                                                 "deactivated", ""))), &d) ==
+           IMS_REGEVENT_ACT_EXPIRED);
+    assert(decide(DOC(REG(TEL, "terminated", "")
+                      REG(PAU, "terminated", CON(USURI, "terminated",
+                                                 "deactivated", ""))), &d) ==
+           IMS_REGEVENT_ACT_REG_TERMINATED);
+    assert(decide(DOC(REG(TEL, "terminated", CON(USURI, "terminated",
+                                                 "unregistered", ""))
+                      REG(PAU, "terminated", CON(USURI, "terminated",
+                                                 "probation",
+                                                 " retry-after=\"9\""))), &d) ==
+           IMS_REGEVENT_ACT_UNREGISTERED);
+    /* Probation: the longest retry-after. */
+    assert(decide(DOC(REG(TEL, "terminated", CON(USURI, "terminated",
+                                                 "probation",
+                                                 " retry-after=\"20\""))
+                      REG(PAU, "terminated", CON(USURI, "terminated",
+                                                 "probation",
+                                                 " retry-after=\"90\""))), &d) ==
+           IMS_REGEVENT_ACT_PROBATION && d.has_retry_after &&
+           d.retry_after == 90);
+    assert(decide(DOC(REG(PAU, "terminated", CON(USURI, "terminated",
+                                                 "probation", ""))), &d) ==
+           IMS_REGEVENT_ACT_PROBATION && !d.has_retry_after);
+    /* Found through the temporary IMPU too, and through the tel URI. */
+    assert(decide(DOC(REG(TMP, "terminated", CON(USURI, "terminated",
+                                                 "deactivated", ""))), &d) ==
+           IMS_REGEVENT_ACT_DEACTIVATED);
+    assert(decide(DOC(REG(TEL, "terminated", CON(USURI, "terminated",
+                                                 "deactivated", ""))), &d) ==
+           IMS_REGEVENT_ACT_DEACTIVATED);
+    /* Empty or missing identities are skipped; no document: nothing. */
+    {
+        static const char *const ids[] = { "", NULL, PAU };
+
+        parse(DOC(REG(PAU, "terminated", CON(USURI, "terminated",
+                                             "rejected", ""))));
+        ims_regsub_decide(&g_doc, ids, 3, US, &d);
+        assert(d.act == IMS_REGEVENT_ACT_REJECTED && d.removed == 1);
+        ims_regsub_decide(NULL, ids, 3, US, &d);
+        assert(d.act == IMS_REGEVENT_ACT_NONE);
+    }
+    printf("test_decide: ok\n");
+}
+
 int main(void)
 {
     test_identity();
@@ -481,6 +644,7 @@ int main(void)
     test_sub_state_header();
     test_notify_match();
     test_notify_state();
+    test_decide();
     printf("ims_regsub_test: OK\n");
     return 0;
 }

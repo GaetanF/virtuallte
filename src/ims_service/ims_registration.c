@@ -1297,6 +1297,9 @@ static enum ims_reg_event on_success(struct ims_registration *reg,
     uint32_t lead;
     int i;
 
+    /* A refreshed binding ends a run of network deactivations. */
+    if (reg->state == IMS_REG_REFRESHING)
+        reg->net_rereg_streak = 0;
     if (reg->state == IMS_REG_DEREGISTERING || exp == 0) {
         reg->state = IMS_REG_IDLE;
         reg->refresh_at_ms = 0;
@@ -2023,6 +2026,73 @@ void ims_reg_facts(const struct ims_registration *reg,
     out->binding_valid = ims_reg_is_registered(reg);
     out->binding_until_ms = out->binding_valid ? reg->expires_at_ms : 0;
     out->user_plane = reg->access;
+}
+
+enum ims_reg_event ims_reg_network_removed(struct ims_registration *reg,
+                                           enum ims_reg_netloss how,
+                                           uint32_t retry_after_s,
+                                           uint64_t now_ms)
+{
+    uint64_t w;
+
+    if (!ims_reg_is_registered(reg))
+        return IMS_REG_EV_NONE;
+    memset(&reg->loss, 0, sizeof(reg->loss));
+    reg->loss.reason = IMS_REG_LOSS_NETWORK;
+    reg->loss.cls = how == IMS_REG_NET_PERMANENT ? IMS_REG_CLASS_PERMANENT
+                                                 : IMS_REG_CLASS_TEMPORARY;
+    reg->loss.binding = reg->binding;
+    reg->keep_binding = false;
+    reg->expires_at_ms = 0;
+    reg->rereg_in_flight = false;
+    reg->short_503 = false;
+    reg->state = IMS_REG_BACKOFF;
+    reg->due = false;
+    forget_binding(reg);
+    switch (how) {
+    case IMS_REG_NET_REREGISTER:
+        if (++reg->net_rereg_streak == 1)
+            return ims_reg_restart(reg, reg->local_ip, reg->local_port,
+                                   now_ms);
+        w = reg->backoff_base_ms;
+        for (unsigned k = 1; k < reg->net_rereg_streak && w < reg->backoff_max_ms;
+             k++)
+            w *= 2;
+        if (w > reg->backoff_max_ms)
+            w = reg->backoff_max_ms;
+        reg->retry_at_ms = now_ms + uniform(reg, w / 2, w);
+        break;
+    case IMS_REG_NET_RETRY_DELAY:
+        reg->retry_at_ms = now_ms + retry_delay_ms(reg);
+        break;
+    case IMS_REG_NET_RETRY_AFTER:
+        reg->retry_at_ms = now_ms + retry_after_wait_ms(reg, retry_after_s);
+        break;
+    case IMS_REG_NET_PERMANENT:
+        reg->retry_at_ms = now_ms + uniform(reg, reg->backoff_max_ms / 2,
+                                            reg->backoff_max_ms);
+        break;
+    }
+    return IMS_REG_EV_FAILED;
+}
+
+bool ims_reg_shorten(struct ims_registration *reg, uint64_t expires_s,
+                     uint64_t now_ms)
+{
+    uint64_t at, lead, refresh;
+
+    if (!ims_reg_is_registered(reg) || expires_s > UINT32_MAX)
+        return false;
+    at = now_ms + expires_s * 1000u;
+    if (reg->expires_at_ms && at >= reg->expires_at_ms)
+        return false;
+    reg->expires_at_ms = at;
+    lead = expires_s > 1200 ? 600 : expires_s / 2;
+    refresh = now_ms + (expires_s - lead) * 1000u;
+    if (reg->state == IMS_REG_REGISTERED && !reg->due &&
+        (!reg->refresh_at_ms || refresh < reg->refresh_at_ms))
+        reg->refresh_at_ms = refresh;
+    return true;
 }
 
 bool ims_reg_is_registered(const struct ims_registration *reg)

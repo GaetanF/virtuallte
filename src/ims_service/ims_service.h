@@ -160,6 +160,10 @@ struct ims_service_reg_info {
      * not read (malformed, over its bound, another type). */
     unsigned regevent_notifies;
     unsigned regevent_ignored;
+    /* What the documents did to the registration: how many times, and the
+     * last (enum ims_regevent_action, ims_regsub.h; 0: none). */
+    unsigned regevent_actions;
+    int regevent_last;
 };
 void ims_service_registration_info(struct ims_service *svc,
                                    struct ims_service_reg_info *out);

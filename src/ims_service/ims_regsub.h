@@ -279,6 +279,57 @@ enum ims_regsub_event ims_regsub_on_notify_state(struct ims_regsub *s,
                                                  const struct ims_regsub_sub_state *st,
                                                  uint64_t now_ms);
 
+/* ---- what a document says of our binding ---- */
+
+enum ims_regevent_action {
+    IMS_REGEVENT_ACT_NONE = 0,
+    IMS_REGEVENT_ACT_SHORTENED,         /* the binding ends sooner */
+    /* Removed, the next registration as the event says (most severe
+     * first when identities disagree). */
+    IMS_REGEVENT_ACT_REJECTED,
+    IMS_REGEVENT_ACT_UNREGISTERED,
+    IMS_REGEVENT_ACT_PROBATION,
+    IMS_REGEVENT_ACT_EXPIRED,
+    IMS_REGEVENT_ACT_REG_TERMINATED,    /* our contact absent from it */
+    IMS_REGEVENT_ACT_DEACTIVATED,
+};
+
+const char *ims_regevent_action_name(enum ims_regevent_action a);
+
+struct ims_regevent_decision {
+    enum ims_regevent_action act;
+    uint64_t expires;           /* SHORTENED: seconds from now */
+    bool has_retry_after;       /* PROBATION */
+    uint64_t retry_after;
+    unsigned removed;           /* identities whose binding is gone */
+    unsigned kept;              /* identities whose binding is active */
+};
+
+/*
+ * Our binding in `doc` (24229a.txt:5554-5563, 5694-5701), looked up for
+ * each identity held (`ids`, ims_regevent_match), with `contact` as
+ * registered:
+ *  - our contact "terminated": that identity's binding is removed, by its
+ *    event (rejected, unregistered, probation, expired, deactivated; any
+ *    other event with "terminated" counts as expired);
+ *  - its registration "terminated" without our contact in it: removed too
+ *    (no binding is left for it, 8882-8886);
+ *  - our contact "active", event "shortened" with an expires: kept,
+ *    shorter (the shortest wins); any other active event: kept as it is
+ *    (registered, created, refreshed: nothing to do);
+ *  - the identity not in the document: nothing (a partial document lists
+ *    what changed, the S-CSCF omits barred identities).
+ * The UE's registration is removed only when an identity's binding is and
+ * none is kept: one identity still bound keeps it (5697: "deregistered when
+ * all bindings ... are removed"). Then the most severe removal decides:
+ * rejected, unregistered, probation (the longest retry-after), expired or
+ * terminated, deactivated.
+ */
+void ims_regsub_decide(const struct ims_regevent_doc *doc,
+                       const char *const *ids, int n_ids,
+                       const char *contact,
+                       struct ims_regevent_decision *out);
+
 /* A document arrived after a gap in the versions (rfc3680.txt:770-774):
  * a refresh at once, to get the full state. */
 void ims_regsub_refresh_now(struct ims_regsub *s);

@@ -101,6 +101,9 @@ enum ims_reg_loss_reason {
     /* The binding reached its expiry (the granted lifetime of its last
      * 2xx) before a refresh or a replacing registration renewed it. */
     IMS_REG_LOSS_EXPIRED,
+    /* The network removed it: its reg event said so (TS 24.229
+     * §5.1.1.7). */
+    IMS_REG_LOSS_NETWORK,
 };
 
 struct ims_reg_loss {
@@ -305,6 +308,10 @@ struct ims_registration {
      * shorten it). */
     struct ims_reg_bar kept_bars[IMS_REG_MAX_PCSCF];
     unsigned n_kept_bars;
+    /* Bindings the network deactivated in a row, none of them refreshed
+     * since (a re-REGISTER answered 2xx ends the run): the first is
+     * registered again at once, the next ones after a growing delay. */
+    unsigned net_rereg_streak;
 };
 
 /* Storage for one built REGISTER; the request points into it. */
@@ -550,6 +557,46 @@ void ims_reg_facts(const struct ims_registration *reg,
                    struct ims_reg_facts *out);
 
 bool ims_reg_is_registered(const struct ims_registration *reg);
+
+/*
+ * What follows a binding the network removed (its reg event, TS 24.229
+ * §5.1.1.7, 24229a.txt:5694-5701): the binding goes at once, nothing is
+ * sent for it, no failure is counted.
+ *  - REREGISTER ("deactivated", 5700: "the UE shall start the initial
+ *    registration procedure"): an initial registration at once (a running
+ *    Retry-After bar still waited for). When the binding it replaces was
+ *    itself such a re-registration never refreshed since, the network
+ *    deactivates every new one: the k-th in a row waits W = min(max-time,
+ *    base-time * 2^(k-1)), drawn in 50..100 %, not a loop.
+ *  - RETRY_DELAY (the binding gone with no event that says more): the
+ *    retry delay, as for the binding's own expiry.
+ *  - RETRY_AFTER (probation): after `retry_after_s`.
+ *  - PERMANENT ("rejected", "unregistered": the text orders no new
+ *    registration): the retry delay at its cap, W = max-time; earlier only
+ *    by a new IMS session or IMS enabled again.
+ * Returns SEND (send the initial REGISTER), FAILED (a retry is planned) or
+ * NONE (no binding: nothing done).
+ */
+enum ims_reg_netloss {
+    IMS_REG_NET_REREGISTER,
+    IMS_REG_NET_RETRY_DELAY,
+    IMS_REG_NET_RETRY_AFTER,
+    IMS_REG_NET_PERMANENT,
+};
+enum ims_reg_event ims_reg_network_removed(struct ims_registration *reg,
+                                           enum ims_reg_netloss how,
+                                           uint32_t retry_after_s,
+                                           uint64_t now_ms);
+
+/*
+ * The network shortened the binding (its reg event's "shortened",
+ * 24229a.txt:5554-5560): it now ends `expires_s` from now, and the refresh
+ * comes at the usual point of that lifetime (600 s before it above 1200 s,
+ * else at half), never later than planned. A later end than the one known
+ * is no shortening: nothing changes. False when nothing changed.
+ */
+bool ims_reg_shorten(struct ims_registration *reg, uint64_t expires_s,
+                     uint64_t now_ms);
 
 /*
  * Append the URIs of one P-Associated-URI header value to out[n..max): a

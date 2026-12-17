@@ -4058,8 +4058,140 @@ static void test_backoff_exponent_survives_pdu_generation(void)
     printf("test_backoff_exponent_survives_pdu_generation: ok\n");
 }
 
+/*
+ * A binding the network removed (its reg event): gone at once, nothing
+ * counted, the next registration as the event says: at once for the
+ * first deactivation, then after a growing delay while each new binding
+ * is deactivated before any refresh; the retry delay; a retry-after; the
+ * retry delay's cap. Nothing to do without a binding.
+ */
+static void test_network_removed(void)
+{
+    struct ims_registration reg;
+    struct ims_reg_request req;
+    struct ims_reg_response ok = response(200, 3600);
+    char first[64];
+    uint32_t b;
+    uint64_t at;
+
+    registered(&reg, 1000, first);
+    ims_reg_set_random(&reg, draw_max, NULL);
+    b = ims_reg_binding(&reg);
+    assert(ims_reg_network_removed(&reg, IMS_REG_NET_REREGISTER, 0, 2000) ==
+           IMS_REG_EV_SEND);
+    assert(reg.state == IMS_REG_REGISTERING && reg.failures == 0);
+    assert(reg.loss.reason == IMS_REG_LOSS_NETWORK &&
+           reg.loss.cls == IMS_REG_CLASS_TEMPORARY && reg.loss.binding == b);
+    assert(ims_reg_build_request(&reg, &req) == 0);
+    assert(strcmp(req.req.call_id, first) != 0 && req.req.cseq == 1);
+    assert(reg.n_service_routes == 0 && reg.n_pau == 0);
+    assert(ims_reg_on_response(&reg, &ok, 2100) == IMS_REG_EV_REGISTERED);
+    /* Again before any refresh: base-time x 2, drawn (the longest). */
+    assert(ims_reg_network_removed(&reg, IMS_REG_NET_REREGISTER, 0, 3000) ==
+           IMS_REG_EV_FAILED);
+    assert(reg.state == IMS_REG_BACKOFF && !ims_reg_is_registered(&reg));
+    assert(ims_reg_next_deadline(&reg, &at) &&
+           at == 3000 + 2 * IMS_REG_BACKOFF_BASE_MS);
+    assert(ims_reg_tick(&reg, at) == IMS_REG_EV_SEND);
+    assert(ims_reg_on_response(&reg, &ok, at) == IMS_REG_EV_REGISTERED);
+    assert(ims_reg_network_removed(&reg, IMS_REG_NET_REREGISTER, 0, at) ==
+           IMS_REG_EV_FAILED);
+    assert(reg.retry_at_ms == at + 4 * IMS_REG_BACKOFF_BASE_MS);
+    assert(ims_reg_tick(&reg, reg.retry_at_ms) == IMS_REG_EV_SEND);
+    at = reg.retry_at_ms;
+    assert(ims_reg_on_response(&reg, &ok, at) == IMS_REG_EV_REGISTERED);
+    /* A refresh answered 2xx ends the run: at once again. */
+    assert(ims_reg_tick(&reg, reg.refresh_at_ms) == IMS_REG_EV_SEND);
+    assert(reg.state == IMS_REG_REFRESHING);
+    at = reg.refresh_at_ms + 1;
+    assert(ims_reg_on_response(&reg, &ok, at) == IMS_REG_EV_REGISTERED);
+    assert(reg.net_rereg_streak == 0);
+    assert(ims_reg_network_removed(&reg, IMS_REG_NET_REREGISTER, 0, at) ==
+           IMS_REG_EV_SEND);
+    assert(ims_reg_on_response(&reg, &ok, at) == IMS_REG_EV_REGISTERED);
+
+    /* The retry delay, no failure counted: W = base-time. */
+    assert(ims_reg_network_removed(&reg, IMS_REG_NET_RETRY_DELAY, 0, 50000) ==
+           IMS_REG_EV_FAILED);
+    assert(reg.retry_at_ms == 50000 + IMS_REG_BACKOFF_BASE_MS &&
+           reg.failures == 0);
+    /* No binding: nothing. */
+    assert(ims_reg_network_removed(&reg, IMS_REG_NET_PERMANENT, 0, 50001) ==
+           IMS_REG_EV_NONE);
+    assert(reg.retry_at_ms == 50000 + IMS_REG_BACKOFF_BASE_MS);
+
+    /* A retry-after: never before it, 10 % spread at most. */
+    registered(&reg, 1000, first);
+    ims_reg_set_random(&reg, draw_min, NULL);
+    assert(ims_reg_network_removed(&reg, IMS_REG_NET_RETRY_AFTER, 90, 2000) ==
+           IMS_REG_EV_FAILED);
+    assert(reg.retry_at_ms == 2000 + 90000);
+    /* The cap: W = max-time, 50..100 %. */
+    registered(&reg, 1000, first);
+    ims_reg_set_random(&reg, draw_min, NULL);
+    assert(ims_reg_network_removed(&reg, IMS_REG_NET_PERMANENT, 0, 2000) ==
+           IMS_REG_EV_FAILED);
+    assert(reg.retry_at_ms == 2000 + IMS_REG_BACKOFF_MAX_MS / 2);
+    assert(reg.loss.cls == IMS_REG_CLASS_PERMANENT);
+    ims_reg_set_random(&reg, draw_max, NULL);
+    registered(&reg, 1000, first);
+    ims_reg_set_random(&reg, draw_max, NULL);
+    assert(ims_reg_network_removed(&reg, IMS_REG_NET_PERMANENT, 0, 2000) ==
+           IMS_REG_EV_FAILED);
+    assert(reg.retry_at_ms == 2000 + IMS_REG_BACKOFF_MAX_MS);
+    /* A new session's initial registration does not wait for it: its
+     * P-CSCF did not fail. */
+    {
+        static const uint8_t list[1][4] = { {10, 0, 0, 1} };
+
+        ims_reg_set_pcscf_list(&reg, list, 1, 1);
+        assert(ims_reg_restart(&reg, IP, 5062, 3000) == IMS_REG_EV_SEND);
+    }
+    printf("test_network_removed: ok\n");
+}
+
+/*
+ * "shortened" (24229a.txt:5554-5560): the binding ends sooner, the
+ * refresh at the usual point of what is left (600 s before it above
+ * 1200 s, else at half), never later than planned; a later end changes
+ * nothing; nothing without a binding.
+ */
+static void test_shorten(void)
+{
+    struct ims_registration reg;
+    char first[64];
+    uint64_t at;
+
+    registered(&reg, 1000, first);         /* 3600 s: refresh at 3000 s */
+    assert(reg.refresh_at_ms == 1000 + 3000000u);
+    assert(!ims_reg_shorten(&reg, 3600, 1000));
+    assert(!ims_reg_shorten(&reg, 7200, 5000));
+    assert(reg.expires_at_ms == 1000 + 3600000u);
+    assert(ims_reg_shorten(&reg, 2000, 5000));
+    assert(reg.expires_at_ms == 5000 + 2000000u);
+    assert(reg.refresh_at_ms == 5000 + 1400000u);
+    assert(ims_reg_shorten(&reg, 60, 6000));
+    assert(reg.expires_at_ms == 6000 + 60000u && reg.refresh_at_ms == 6000 + 30000u);
+    assert(ims_reg_next_deadline(&reg, &at) && at == 6000 + 30000u);
+    assert(ims_reg_tick(&reg, at) == IMS_REG_EV_SEND);
+    /* In flight: the end moves, the refresh is the one running. */
+    assert(ims_reg_shorten(&reg, 10, at));
+    assert(reg.expires_at_ms == at + 10000u && reg.state == IMS_REG_REFRESHING);
+    /* No binding. */
+    {
+        struct ims_registration none;
+        struct ims_reg_identity id = identity();
+
+        ims_reg_init(&none, &id);
+        assert(!ims_reg_shorten(&none, 10, 1));
+    }
+    printf("test_shorten: ok\n");
+}
+
 int main(void)
 {
+    test_network_removed();
+    test_shorten();
     test_retry_after_bar_survives_recycle();
     test_backoff_exponent_survives_pdu_generation();
     test_pcscf_cycle_end_reported();

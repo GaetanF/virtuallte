@@ -222,6 +222,13 @@ struct ims_service {
     struct ims_regevent_doc regevent_doc;
     unsigned regevent_notifies;         /* NOTIFYs of the subscription */
     unsigned regevent_ignored;          /* their bodies not read */
+    /* What a document said of the binding it was read for, applied by the
+     * worker cycle, never from within the PJSIP callback that read it. */
+    bool regevent_pending;
+    uint32_t regevent_binding;
+    struct ims_regevent_decision regevent_decision;
+    unsigned regevent_actions;          /* decisions applied */
+    enum ims_regevent_action regevent_last;
     bool regsub_no_identity_logged;     /* no identity to subscribe, said once */
     bool recycle_nodev_logged;          /* -ENODEV said once */
     bool recycle_call_wait_logged;      /* waiting for a call, said once */

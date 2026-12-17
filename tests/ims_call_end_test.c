@@ -350,6 +350,120 @@ static void test_call_ends_on_reg_event_termination(void)
     printf("test_call_ends_on_reg_event_termination: ok\n");
 }
 
+/* ---- the reg event's actions on calls ---- */
+
+static int regsub_active(void *ud)
+{
+    struct ims_service_reg_info i;
+
+    ims_service_registration_info(ud, &i);
+    return i.regsub_active;
+}
+
+/* A NOTIFY of the reg event subscription: our identity's registration and
+ * our contact (as the REGISTER bound it) `state`/`event`; its 200. */
+static void notify_contact(struct sip_peer *peer, const char *reg_state,
+                           const char *state, const char *event)
+{
+    char contact[256], doc[2048];
+    struct peer_msg m;
+    char cseq[64];
+
+    pthread_mutex_lock(&peer->lock);
+    snprintf(contact, sizeof(contact), "%s", peer->binding_contact);
+    pthread_mutex_unlock(&peer->lock);
+    snprintf(doc, sizeof(doc),
+             "<reginfo xmlns=\"urn:ietf:params:xml:ns:reginfo\" version=\"0\""
+             " state=\"full\"><registration aor=\"sip:+33600000001@ims.test\""
+             " id=\"a\" state=\"%s\"><contact id=\"c\" state=\"%s\""
+             " event=\"%s\"><uri>%s</uri></contact></registration>"
+             "</reginfo>", reg_state, state, event, contact);
+    assert(peer_send_notify(peer, "active", doc) == 0);
+    for (;;) {
+        assert(peer_wait(peer, "SIP/2.0 ", 2000, &m) == 0);
+        sip_hdr(m.text, "CSeq", cseq, sizeof(cseq));
+        if (strstr(cseq, "NOTIFY"))
+            break;
+    }
+    assert(!strncmp(m.text, "SIP/2.0 200", 11));
+}
+
+/*
+ * The network deactivates our contact while a call is up (24229a.txt:5700:
+ * "the UE shall start the initial registration procedure"; the S-CSCF, not
+ * the UE, releases the sessions, 8875): the initial REGISTER leaves at
+ * once and the call goes on, its media running, no BYE from the UE.
+ */
+static void test_notify_deactivated_reregisters_calls_kept(void)
+{
+    static struct sip_peer peer;
+    struct ims_service *svc = start(&peer, 600);
+    struct dlg d;
+    uint32_t id;
+    uint64_t t;
+
+    assert(wait_until(regsub_active, svc, 2000) == 0);
+    id = mo_active(&peer, svc, &d);
+    assert(rtp_flowing(200));
+    t = test_now_ms();
+    notify_contact(&peer, "terminated", "terminated", "deactivated");
+    assert(peer_count(&peer, "REGISTER") >= 1);
+    {
+        uint64_t end = test_now_ms() + 1000;
+
+        while (peer_count(&peer, "REGISTER") < 2 && test_now_ms() < end)
+            ms_sleep(5);
+    }
+    assert(peer_count(&peer, "REGISTER") == 2);
+    printf("  deactivated with a call up: REGISTER within %llu ms\n",
+           (unsigned long long)(test_now_ms() - t));
+    assert(wait_until(is_registered, svc, 1000) == 0);
+    ms_sleep(300);
+    assert(call_in_state(svc, id, IMS_CALL_ACTIVE, 10, NULL));
+    assert(rtp_flowing(200));
+    assert(peer_bye_count(&peer) == 0 && peer_count(&peer, "INVITE") == 1);
+    finish(svc);
+    printf("test_notify_deactivated_reregisters_calls_kept: ok\n");
+}
+
+/*
+ * The network rejects our contact while a call is up (24229a.txt:5701:
+ * "the UE shall release all dialogs related to those public user
+ * identities"): the call is released "reg_rejected" by a BYE, its media
+ * stopped, never dialled again; the registration removed, the next one
+ * only at the retry delay's cap (here 60 s: none within 3 s), no INVITE or
+ * MESSAGE sent again.
+ */
+static void test_notify_rejected_ends_calls_and_deregisters(void)
+{
+    static struct sip_peer peer;
+    struct ims_service *svc = start(&peer, 600);
+    struct ims_service_reg_info i;
+    struct dlg d;
+    uint32_t id;
+
+    assert(wait_until(regsub_active, svc, 2000) == 0);
+    id = mo_active(&peer, svc, &d);
+    peer_script(&peer, &(struct peer_rule){ .method = "BYE",
+                                            .act = PEER_ACT_ACCEPT });
+    assert(rtp_flowing(200));
+    notify_contact(&peer, "terminated", "terminated", "rejected");
+    (void)expect_end(svc, id, IMS_CALL_END_REG_REJECTED,
+                     IMS_CALL_CAUSE_UNSPECIFIED, 1000);
+    assert(peer_bye_count(&peer) == 1);
+    assert(!ims_service_registered(svc));
+    ms_sleep(3000);
+    ims_service_registration_info(svc, &i);
+    assert(!i.registered && i.loss.reason == IMS_REG_LOSS_NETWORK &&
+           i.loss.cls == IMS_REG_CLASS_PERMANENT);
+    assert(i.regevent_last == IMS_REGEVENT_ACT_REJECTED && i.failures == 0);
+    assert(i.next_attempt_ms > ims_service_now_ms() + 20000);
+    assert(peer_count(&peer, "REGISTER") == 1);
+    assert(peer_count(&peer, "INVITE") == 1 && peer_count(&peer, "MESSAGE") == 0);
+    finish(svc);
+    printf("test_notify_rejected_ends_calls_and_deregisters: ok\n");
+}
+
 /*
  * A re-REGISTER's Timer F with a call ACTIVE (TS 24.229 §5.1.1.4.1,
  * 24229a.txt:5359-5361): the call is released "flow_failed" (38) with no
@@ -1553,6 +1667,8 @@ int main(void)
     }
     RUN(test_call_ends_on_bye);
     RUN(test_call_ends_on_reg_event_termination);
+    RUN(test_notify_deactivated_reregisters_calls_kept);
+    RUN(test_notify_rejected_ends_calls_and_deregisters);
     RUN(test_call_ends_on_rereg_timer_f);
     RUN(test_call_ends_on_ims_pdu_released);
     RUN(test_call_ends_on_new_ip);
