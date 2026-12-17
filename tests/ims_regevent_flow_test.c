@@ -90,9 +90,25 @@ static int regsub_active(void *ud)
  * 0: the requested one), SUBSCRIBEs as `sub` says (NULL: the peer's own
  * acceptance), registered on return.
  */
+static struct ims_service *start_wait(struct sip_peer *peer, bool voice,
+                                      unsigned expires_s,
+                                      const struct peer_rule *sub,
+                                      bool wait_registered);
+
 static struct ims_service *start(struct sip_peer *peer, bool voice,
                                  unsigned expires_s,
                                  const struct peer_rule *sub)
+{
+    return start_wait(peer, voice, expires_s, sub, true);
+}
+
+/* As start(); without wait_registered, returns once the PDU is pushed (a
+ * registration that a SUBSCRIBE's answer loses at once may never be seen
+ * registered by a poll). */
+static struct ims_service *start_wait(struct sip_peer *peer, bool voice,
+                                      unsigned expires_s,
+                                      const struct peer_rule *sub,
+                                      bool wait_registered)
 {
     struct ue_instance_config cfg;
     struct ims_service *svc;
@@ -111,7 +127,8 @@ static struct ims_service *start(struct sip_peer *peer, bool voice,
     if (sub)
         peer_script(peer, sub);
     peer_activate(peer);
-    assert(wait_until(is_registered, svc, 3000) == 0);
+    if (wait_registered)
+        assert(wait_until(is_registered, svc, 3000) == 0);
     return svc;
 }
 
@@ -239,6 +256,8 @@ static void test_subscribe_refresh_deadline(void)
 }
 
 /*
+ * (A 503 without Retry-After or a 504 restoration unbinds the contact as
+ * for any request: test_subscribe_503_no_loop.)
  * A SUBSCRIBE refused leaves the registration as it was: still registered,
  * no failure counted, no recovery level, no new REGISTER, an SMS sent as
  * before. The refusal is the request's own (counted apart), and nothing
@@ -318,6 +337,36 @@ static void test_subscribe_timer_f_loses_contact(void)
     assert(peer_count(&peer, "SUBSCRIBE") == 2);
     finish(svc);
     printf("test_subscribe_timer_f_loses_contact: ok\n");
+}
+
+/*
+ * A SUBSCRIBE answered 503 without Retry-After: the contact is not bound
+ * (24229a.txt:5967-5976, as for any request sent from it), an initial
+ * registration follows; the next SUBSCRIBE waits for a re-REGISTER's 2xx,
+ * not for that initial registration: one loss per refresh period, not a
+ * register, subscribe, 503 loop.
+ */
+static void test_subscribe_503_no_loop(void)
+{
+    static struct sip_peer peer;
+    struct ims_service *svc =
+        start_wait(&peer, false, 10,
+                   &(struct peer_rule){ .method = "SUBSCRIBE",
+                                        .act = PEER_ACT_RESPOND, .code = 503 },
+                   false);
+
+    assert(wait_count(&peer, "SUBSCRIBE", 1, 2000) == 0);
+    assert(wait_count(&peer, "REGISTER", 2, 3000) == 0);
+    assert(info(svc).loss.reason == IMS_REG_LOSS_UNAVAILABLE);
+    assert(wait_until(is_registered, svc, 2000) == 0);
+    /* Several retry delays: no SUBSCRIBE, no other REGISTER. */
+    ms_sleep(3500);
+    printf("  503 to SUBSCRIBE: %d SUBSCRIBE, %d REGISTER in 3.5 s after\n",
+           peer_count(&peer, "SUBSCRIBE"), peer_count(&peer, "REGISTER"));
+    assert(peer_count(&peer, "SUBSCRIBE") == 1);
+    assert(peer_count(&peer, "REGISTER") == 2);
+    finish(svc);
+    printf("test_subscribe_503_no_loop: ok\n");
 }
 
 /*
@@ -1100,6 +1149,7 @@ int main(void)
     RUN(test_subscribe_refused_registration_untouched);
     RUN(test_subscribe_timer_f_loses_contact);
     RUN(test_subscribe_no_retry_loop);
+    RUN(test_subscribe_503_no_loop);
     RUN(test_resubscribe_after_new_registration);
     RUN(test_notify_unknown_dialog_481);
     RUN(test_notify_routed_200);

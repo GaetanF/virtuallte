@@ -3276,7 +3276,9 @@ static void test_no_keepalive_default(void)
     /* The end of each transaction's Timer K (T4, RFC 3261 §17.1.2.2) falls
      * in these 5 s: the REGISTER's and the reg event SUBSCRIBE's. */
     assert(ims_service_test_worker_cycles(svc) - cycles <= 2);
-    /* Then nothing at all: no periodic wake. */
+    /* Then nothing at all: no periodic wake (from 1 s after those
+     * timers, so a loaded machine's late Timer K is not counted). */
+    ms_sleep(1000);
     cycles = ims_service_test_worker_cycles(svc);
     ms_sleep(5000);
     printf("  then 5 s more: %lu worker pass(es)\n",

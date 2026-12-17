@@ -264,8 +264,9 @@ int ims_voice_queue_media(struct ims_service *svc, uint16_t dst_port,
  * binding (ims_reg_loss_of_request), the loss is recorded, and the next
  * worker cycle invalidates the registration if `binding` is still the
  * current one.
+  * Returns true when that end lost the binding.
  */
-void ims_service_request_ended(struct ims_service *svc, uint32_t binding,
+bool ims_service_request_ended(struct ims_service *svc, uint32_t binding,
                                const struct ims_sip_result *res,
                                const struct ims_sip_msg *rsp);
 

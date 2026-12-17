@@ -30,13 +30,14 @@
  * service applies, for any request sent from the registered contact, what
  * TS 24.229 §5.1.2A.1.6 says of Timer F and 503). What it leaves:
  *  - 489 (Bad Event), 403, 405: no new SUBSCRIBE until a new registration;
- *  - no answer (Timer F, a transport error): none until a re-REGISTER of a
- *    binding is answered 2xx, not at the initial registration that may
- *    follow (it would make a register, subscribe, time out loop);
- *  - any other answer, or a SUBSCRIBE that never left: none until the next
- *    2xx to a REGISTER (a refresh or a new registration);
- *  - a 503's Retry-After: none before it ends (24229a.txt:5724), even then
- *    only at such a 2xx.
+ *  - an end that lost the registered contact (no answer, a 503 without
+ *    Retry-After, a 504 restoration): none until a re-REGISTER of a
+ *    binding is answered 2xx, not at the initial registration that
+ *    follows (it would make a register, subscribe, lose it loop);
+ *  - any other answer or end: none until the next 2xx to a REGISTER (a
+ *    refresh or a new registration);
+ *  - a Retry-After: none before it ends (24229a.txt:5724 for a 503; any
+ *    other is honoured too), even then only at such a 2xx.
  * No deadline of its own for any of them: no retry loop, no wake.
  */
 
@@ -137,6 +138,9 @@ struct ims_regsub_response {
     uint32_t retry_after_s;
     const char *to_tag;         /* NULL: none */
     const char *contact;        /* the remote target, bare URI; NULL */
+    /* Its end made the registered contact "not bound" (no answer, a 503
+     * without Retry-After, a 504 restoration: TS 24.229 §5.1.2A.1.6). */
+    bool lost_binding;
     int n_record_routes;
     const char (*record_routes)[IMS_SIP_URI_MAX];
 };

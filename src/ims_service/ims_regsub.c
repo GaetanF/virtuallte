@@ -213,29 +213,20 @@ enum ims_regsub_event ims_regsub_on_response(struct ims_regsub *s,
     }
     s->state = IMS_REGSUB_NONE;
     clear_times(s);
-    if (!answered) {
-        /* No answer: not before a re-REGISTER is answered (the initial
-         * registration a lost contact brings would subscribe straight
-         * into the same silence). Never left: the next registration. */
-        s->hold = r->outcome == IMS_SIP_OUTCOME_TIMEOUT ||
-                          r->outcome == IMS_SIP_OUTCOME_TRANSPORT
-                      ? IMS_REGSUB_HOLD_REFRESH
-                      : IMS_REGSUB_HOLD_REGISTRATION;
-        return IMS_REGSUB_EV_FAILED;
-    }
-    switch (r->status) {
-    case 489:               /* the package is not supported */
-    case 403:
-    case 405:
+    /* An end that lost the contact: not before a re-REGISTER is answered
+     * (the initial registration that follows would subscribe straight into
+     * the same failure). */
+    if (r->lost_binding)
+        s->hold = IMS_REGSUB_HOLD_REFRESH;
+    else if (answered && (r->status == 489 ||   /* package not supported */
+                          r->status == 403 || r->status == 405))
         s->hold = IMS_REGSUB_HOLD_NEW_BINDING;
-        break;
-    default:
+    else
         s->hold = IMS_REGSUB_HOLD_REGISTRATION;
-        break;
-    }
-    /* 24229a.txt:5724: "shall not automatically reattempt the request
-     * until after the period indicated by the Retry-After". */
-    if (r->status == 503 && r->has_retry_after)
+    /* "shall not automatically reattempt the request until after the
+     * period indicated by the Retry-After" (24229a.txt:5724, for a 503;
+     * honoured whatever the answer). */
+    if (answered && r->has_retry_after)
         s->not_before_ms = now_ms + (uint64_t)r->retry_after_s * 1000u;
     return IMS_REGSUB_EV_FAILED;
 }

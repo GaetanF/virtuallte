@@ -193,18 +193,25 @@ static void test_initial_failure_holds(void)
     static const struct {
         int status;
         enum ims_sip_outcome outcome;
+        bool lost;              /* the end lost the registered contact */
         enum ims_regsub_hold hold;
     } k[] = {
-        { 489, IMS_SIP_OUTCOME_RESPONSE, IMS_REGSUB_HOLD_NEW_BINDING },
-        { 403, IMS_SIP_OUTCOME_RESPONSE, IMS_REGSUB_HOLD_NEW_BINDING },
-        { 405, IMS_SIP_OUTCOME_RESPONSE, IMS_REGSUB_HOLD_NEW_BINDING },
-        { 404, IMS_SIP_OUTCOME_RESPONSE, IMS_REGSUB_HOLD_REGISTRATION },
-        { 481, IMS_SIP_OUTCOME_RESPONSE, IMS_REGSUB_HOLD_REGISTRATION },
-        { 500, IMS_SIP_OUTCOME_RESPONSE, IMS_REGSUB_HOLD_REGISTRATION },
-        { 302, IMS_SIP_OUTCOME_RESPONSE, IMS_REGSUB_HOLD_REGISTRATION },
-        { 0, IMS_SIP_OUTCOME_TIMEOUT, IMS_REGSUB_HOLD_REFRESH },
-        { 0, IMS_SIP_OUTCOME_TRANSPORT, IMS_REGSUB_HOLD_REFRESH },
-        { 0, IMS_SIP_OUTCOME_LOCAL, IMS_REGSUB_HOLD_REGISTRATION },
+        { 489, IMS_SIP_OUTCOME_RESPONSE, false, IMS_REGSUB_HOLD_NEW_BINDING },
+        { 403, IMS_SIP_OUTCOME_RESPONSE, false, IMS_REGSUB_HOLD_NEW_BINDING },
+        { 405, IMS_SIP_OUTCOME_RESPONSE, false, IMS_REGSUB_HOLD_NEW_BINDING },
+        { 404, IMS_SIP_OUTCOME_RESPONSE, false, IMS_REGSUB_HOLD_REGISTRATION },
+        { 481, IMS_SIP_OUTCOME_RESPONSE, false, IMS_REGSUB_HOLD_REGISTRATION },
+        { 500, IMS_SIP_OUTCOME_RESPONSE, false, IMS_REGSUB_HOLD_REGISTRATION },
+        { 302, IMS_SIP_OUTCOME_RESPONSE, false, IMS_REGSUB_HOLD_REGISTRATION },
+        /* What lost the contact: until a re-REGISTER's 2xx. */
+        { 503, IMS_SIP_OUTCOME_RESPONSE, true, IMS_REGSUB_HOLD_REFRESH },
+        { 504, IMS_SIP_OUTCOME_RESPONSE, true, IMS_REGSUB_HOLD_REFRESH },
+        { 489, IMS_SIP_OUTCOME_RESPONSE, true, IMS_REGSUB_HOLD_REFRESH },
+        { 0, IMS_SIP_OUTCOME_TIMEOUT, true, IMS_REGSUB_HOLD_REFRESH },
+        { 0, IMS_SIP_OUTCOME_TRANSPORT, true, IMS_REGSUB_HOLD_REFRESH },
+        /* No answer that lost nothing (never left, a provisional came). */
+        { 0, IMS_SIP_OUTCOME_TIMEOUT, false, IMS_REGSUB_HOLD_REGISTRATION },
+        { 0, IMS_SIP_OUTCOME_LOCAL, false, IMS_REGSUB_HOLD_REGISTRATION },
     };
 
     for (size_t i = 0; i < sizeof(k) / sizeof(k[0]); i++) {
@@ -215,6 +222,7 @@ static void test_initial_failure_holds(void)
         memset(&r, 0, sizeof(r));
         r.status = k[i].status;
         r.outcome = k[i].outcome;
+        r.lost_binding = k[i].lost;
         ims_regsub_init(&s);
         start(&s, 4);
         assert(ims_regsub_on_response(&s, &r, 10) == IMS_REGSUB_EV_FAILED);
@@ -249,6 +257,18 @@ static void test_initial_failure_holds(void)
         assert(!ims_regsub_may_start(&s, 5));
         ims_regsub_on_registered(&s, 5, true, 31000);
         assert(ims_regsub_may_start(&s, 5) && s.not_before_ms == 0);
+        /* Any answer's Retry-After is honoured (a 500 here). */
+        r = answer(500);
+        r.has_retry_after = true;
+        r.retry_after_s = 10;
+        start(&s, 5);
+        assert(ims_regsub_on_response(&s, &r, 2000) == IMS_REGSUB_EV_FAILED);
+        assert(s.not_before_ms == 12000);
+        ims_regsub_on_registered(&s, 5, true, 11999);
+        assert(!ims_regsub_may_start(&s, 5));
+        ims_regsub_on_registered(&s, 5, true, 12000);
+        assert(ims_regsub_may_start(&s, 5));
+        r = answer(503);
         /* 503 without one: the next registration. */
         r.has_retry_after = false;
         start(&s, 5);

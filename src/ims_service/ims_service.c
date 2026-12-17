@@ -387,11 +387,13 @@ static void on_subscribe_response(void *ud, const struct ims_sip_result *res,
     char rr[IMS_REG_MAX_ROUTES][IMS_SIP_URI_MAX];
     bool refresh = svc->sub.state == IMS_REGSUB_REFRESHING;
     enum ims_regsub_event ev;
+    bool lost;
 
     /* Sent from the registered contact: its end may lose the binding as
      * any request's does (TS 24.229 §5.1.2A.1.6, 24229a.txt:5956-5985). */
-    ims_service_request_ended(svc, svc->sub.binding, res, rsp);
+    lost = ims_service_request_ended(svc, svc->sub.binding, res, rsp);
     memset(&r, 0, sizeof(r));
+    r.lost_binding = lost;
     r.status = res->status;
     r.outcome = res->outcome;
     if (rsp) {
@@ -523,7 +525,8 @@ static void regsub_step(struct ims_service *svc)
 {
     struct ims_regsub *s = &svc->sub;
     uint32_t b = ims_reg_binding(&svc->reg);
-    bool can_send = svc->access_ok && svc->seen_wanted;
+    /* IMS not wanted leaves no binding (wanted_off): nothing to send for. */
+    bool can_send = svc->access_ok;
 
     if (s->state != IMS_REGSUB_NONE && s->binding != b) {
         ims_sip_engine_abandon(svc->engine, on_subscribe_response);
@@ -1437,7 +1440,7 @@ static uint64_t sleep_budget(struct ims_service *svc, int engine_ms,
     /* A callback of this pass recorded it; or a P-CSCF change waited for
      * the last call, which a PJSIP callback (a timer of the engine's poll)
      * just ended. */
-    if (svc->loss_pending || svc->flow_failed || svc->regevent_pending)
+    if (svc->loss_pending || svc->flow_failed)
         return 0;
     if (svc->pcscf_change_pending && ims_call_live_count(svc->voice.mgr) == 0)
         return 0;
@@ -1518,7 +1521,7 @@ static bool restoration_asked(const struct ims_registration *reg,
            ims_alt_service_restoration(body, len);
 }
 
-void ims_service_request_ended(struct ims_service *svc, uint32_t binding,
+bool ims_service_request_ended(struct ims_service *svc, uint32_t binding,
                                const struct ims_sip_result *res,
                                const struct ims_sip_msg *rsp)
 {
@@ -1527,7 +1530,7 @@ void ims_service_request_ended(struct ims_service *svc, uint32_t binding,
 
     /* Sent while not bound (0), or another binding's: nothing to lose. */
     if (!svc || binding == 0 || binding != ims_reg_binding(&svc->reg))
-        return;
+        return false;
     memset(&end, 0, sizeof(end));
     end.outcome = res->outcome;
     end.status = res->status;
@@ -1540,7 +1543,7 @@ void ims_service_request_ended(struct ims_service *svc, uint32_t binding,
     if (rsp && res->status == 504)
         end.restoration = restoration_asked(&svc->reg, rsp);
     if (!ims_reg_loss_of_request(&end, &loss))
-        return;
+        return false;
     loss.binding = binding;
     /* The first of a cycle is the one applied: the others are the same
      * binding's, which goes once. */
@@ -1548,6 +1551,7 @@ void ims_service_request_ended(struct ims_service *svc, uint32_t binding,
         svc->pending_loss = loss;
         svc->loss_pending = true;
     }
+    return true;
 }
 
 /*
