@@ -1456,7 +1456,8 @@ static uint64_t sleep_budget(struct ims_service *svc, int engine_ms,
     /* A callback of this pass recorded it; or a P-CSCF change waited for
      * the last call, which a PJSIP callback (a timer of the engine's poll)
      * just ended. */
-    if (svc->loss_pending || svc->flow_failed)
+    if (svc->loss_pending || svc->flow_failed ||
+        ims_call_failed_pending(svc->voice.mgr))
         return 0;
     if (svc->pcscf_change_pending && ims_call_live_count(svc->voice.mgr) == 0)
         return 0;
@@ -1911,6 +1912,9 @@ static void worker_cycle(struct ims_service *svc, uint64_t budget_ms,
             break;
         (void)ims_sip_engine_rx(svc->engine, ip.packet, ip.packet_len);
     }
+    /* Calls whose dialog a failed request ended, in those datagrams or in
+     * the engine's timers just run: out of PJSIP's callbacks now. */
+    ims_call_end_failed(svc->voice.mgr);
 
     stop_flow(svc, stopping);
     apply_loss(svc, stopping);

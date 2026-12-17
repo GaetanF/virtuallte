@@ -31,6 +31,10 @@ struct ims_call {
     /* The reason decided before PJSIP ends the session (a hangup, a local
      * drop): the session's end reports it. */
     enum ims_call_end_reason forced;
+    /* A request of the dialog failed (dialog_failure): the session is
+     * terminated with this status by ims_call_end_failed(), outside the
+     * failed transaction's callback. 0: nothing pending. */
+    int failed_status;
     uint64_t released_at;
     char number[IMS_CALL_NUMBER_MAX + 1];
     int slot;
@@ -298,11 +302,15 @@ static void on_tsx_state_changed(pjsip_inv_session *inv, pjsip_transaction *tsx,
     /* A failed request of the dialog: PJSIP 2.18 sends its BYE but keeps
      * the session until that BYE ends, and an early dialog until its
      * INVITE ends, which may never come (seen on the wire in the call-end
-     * tests). The call ends here, at the failure, with nothing more sent
-     * for it. Should PJSIP end the session itself first, on_state_changed
-     * read the same event and the call is already released. */
+     * tests). The call ends at the failure, with nothing more sent for it:
+     * marked here, terminated by ims_call_end_failed() once this callback
+     * has returned. Terminating here would take the INVITE transaction's
+     * lock under this transaction's, the reverse of the order PJSIP takes
+     * them in when it sends a PRACK under the INVITE transaction. Should
+     * PJSIP end the session itself first, on_state_changed read the same
+     * event and the call is already released. */
     c = find_inv(mgr, inv);
-    if (!c || c->state == IMS_CALL_RELEASED)
+    if (!c || c->state == IMS_CALL_RELEASED || c->failed_status)
         return;
     why = dialog_failure(mgr, c, e);
     if (why == IMS_CALL_END_NONE)
@@ -314,10 +322,39 @@ static void on_tsx_state_changed(pjsip_inv_session *inv, pjsip_transaction *tsx,
      * call's: one end, one reason. */
     if (c->forced == IMS_CALL_END_NONE)
         c->forced = why;
-    pjsip_inv_terminate(inv, res.status ? res.status : PJSIP_SC_REQUEST_TIMEOUT,
-                        PJ_TRUE);
-    if (c->state != IMS_CALL_RELEASED)
-        release(mgr, c, c->forced, 0);
+    c->failed_status = res.status ? res.status : PJSIP_SC_REQUEST_TIMEOUT;
+}
+
+bool ims_call_failed_pending(const struct ims_call_mgr *mgr)
+{
+    if (!mgr)
+        return false;
+    for (int i = 0; i < IMS_CALL_MAX; i++)
+        if (mgr->calls[i].used && mgr->calls[i].failed_status &&
+            mgr->calls[i].state != IMS_CALL_RELEASED)
+            return true;
+    return false;
+}
+
+void ims_call_end_failed(struct ims_call_mgr *mgr)
+{
+    if (!mgr)
+        return;
+    for (int i = 0; i < IMS_CALL_MAX; i++) {
+        struct ims_call *c = &mgr->calls[i];
+        int status = c->failed_status;
+
+        if (!c->used || !status)
+            continue;
+        c->failed_status = 0;
+        if (c->state == IMS_CALL_RELEASED)
+            continue;
+        if (c->inv)
+            pjsip_inv_terminate(c->inv, status, PJ_TRUE);
+        if (c->state != IMS_CALL_RELEASED)
+            release(mgr, c, c->forced, 0);
+        c->failed_status = 0;     /* what the terminate itself reported */
+    }
 }
 
 static void on_new_session(pjsip_inv_session *inv, pjsip_event *e)
