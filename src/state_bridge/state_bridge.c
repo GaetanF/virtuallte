@@ -65,6 +65,12 @@ struct state_bridge {
     /* Engine thread: when the IMS session's exhausted recovery cycle gets a
      * new one (the engine's re-arm time). */
     struct ims_rearm ims_rearm;
+    /* Engine thread: IMS wanted (the engine's wish for the IMS session) as
+     * last given to ims_service, and its count of changes. */
+    struct {
+        bool wanted;
+        uint32_t gen;
+    } ims_wanted;
     atomic_bool engine_running;
     bool engine_thread_started;
     struct bridge_command *cmd_head;
@@ -516,6 +522,23 @@ static void bridge_ims_pdu(struct state_bridge *b, struct ims_pdu_facts *out)
 }
 
 /*
+ * Engine thread, engine_lock held: IMS wanted, as the engine's wish for the
+ * IMS session holds it (IMS enabled with its APN context). True when it
+ * changed since the last push (the service starts where the bridge does,
+ * at the configuration's value).
+ */
+static bool bridge_ims_wanted(struct state_bridge *b)
+{
+    bool wanted = b->engine.ctx.prof[1].desired_active;
+
+    if (wanted == b->ims_wanted.wanted)
+        return false;
+    b->ims_wanted.wanted = wanted;
+    b->ims_wanted.gen++;
+    return true;
+}
+
+/*
  * The engine worker: sleeps until a producer wakes it or the engine's next
  * deadline (MM/SM/RRC timers), with an instrumented backstop like the EP0
  * loop's ([debug] backstop_ms): a backstop pass that finds work is a missed
@@ -533,7 +556,7 @@ static void *bridge_engine_worker(void *arg)
     ue_network_adapter_set_count_wrap_pending(&b->engine.ctx.nas_count_wrap_pending);
     pthread_mutex_lock(&b->engine_lock);
     for (;;) {
-        bool changed, pub_ims, pub_access;
+        bool changed, pub_ims, pub_access, pub_wanted;
         struct ims_pdu_facts ims_pdu;
         struct ims_access_facts access;
         uint64_t deadline, wait_until, tick_ms;
@@ -573,10 +596,17 @@ static void *bridge_engine_worker(void *arg)
             memcpy(&b->ims_pub.f, &ims_pdu, sizeof(ims_pdu));
         }
         pub_access = bridge_ims_access(b, &access);
+        pub_wanted = bridge_ims_wanted(b);
         deadline = ue_engine_next_deadline(&b->engine);
 
-        if (pub_ims || pub_access || changed) {
+        if (pub_ims || pub_access || pub_wanted || changed) {
+            bool wanted = b->ims_wanted.wanted;
+            uint32_t wanted_gen = b->ims_wanted.gen;
+
             pthread_mutex_unlock(&b->engine_lock);
+            /* Off before the PDU state: nothing registers in between. */
+            if (pub_wanted)
+                ims_service_set_wanted(b->ims, wanted, wanted_gen);
             if (pub_ims)
                 ims_service_set_pdu(b->ims, &ims_pdu);
             if (pub_access)
@@ -1138,6 +1168,8 @@ int state_bridge_init_with_config(struct state_bridge **out_bridge,
                            NULL);
 
     bridge_sync_ims_wish(bridge);
+    /* What ims_service_init() starts with. */
+    bridge->ims_wanted.wanted = cfg->ims.enabled;
 
     if (ims_service_init(&bridge->ims, cfg) < 0)
         goto fail;
@@ -2000,6 +2032,20 @@ bool state_bridge_ims_registered(void)
 }
 
 #ifdef VLTE_TEST_HOOKS
+int state_bridge_test_set_ims_enabled(bool enabled)
+{
+    struct state_bridge *b = g_default_bridge;
+
+    if (!b)
+        return -ENODEV;
+    pthread_mutex_lock(&b->engine_lock);
+    b->apn_contexts.ims_enabled = enabled;
+    bridge_sync_ims_wish(b);
+    engine_wake_locked(b);
+    pthread_mutex_unlock(&b->engine_lock);
+    return 0;
+}
+
 void state_bridge_test_ims_info(struct ims_service_reg_info *out)
 {
     ims_service_registration_info(g_default_bridge ? g_default_bridge->ims

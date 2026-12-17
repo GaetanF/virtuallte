@@ -971,7 +971,160 @@ static void test_disabled_ims_no_register_during_backoff(void)
     assert(wait_until(is_registered, svc, 1000) == 0);
     assert(peer_count(&peer, "REGISTER") == 2);
     finish(svc);
+
+    /*
+     * IMS really disabled at run time, the IMS PDU session still ACTIVE
+     * (the engine's release not made yet, e.g. held while N1 is): the retry
+     * never leaves, and neither does anything a change of the session
+     * would start (a new session, a list without the P-CSCF in use), nor a
+     * de-REGISTER at the stop.
+     */
+    svc = start_scripted(&peer, false, rules, 2);
+    peer_activate(&peer);
+    assert(register_count_at_least(&peer, 1, 2000) == 0);
+    ms_sleep(100);
+    assert(!ims_service_registered(svc) && info(svc).failures == 1);
+    ims_service_set_wanted(svc, false, 1);
+    t0 = test_now_ms();
+    ms_sleep(FIRST_RETRY_MAX_MS + 1500);
+    printf("  IMS disabled, its PDU still up, during the retry delay: %d "
+           "REGISTER in %llu ms\n", peer_count(&peer, "REGISTER"),
+           (unsigned long long)(test_now_ms() - t0));
+    assert(peer_count(&peer, "REGISTER") == 1);
+    {
+        struct ims_pdu_facts f;
+
+        /* Released and established again between two pushes. */
+        memset(&f, 0, sizeof(f));
+        f.active = true;
+        memcpy(f.ipv4, peer.ue_ip, 4);
+        f.n_pcscf = 1;
+        memcpy(f.pcscf[0], peer.pcscf_ip, 4);
+        f.pcscf_gen = 1;
+        f.ims_session_gen = 1;
+        ims_service_set_pdu(svc, &f);
+        ms_sleep(300);
+        assert(peer_count(&peer, "REGISTER") == 1);
+        /* A list without the P-CSCF in use (restoration). */
+        f.pcscf[0][3]++;
+        f.pcscf_gen = 2;
+        ims_service_set_pdu(svc, &f);
+        ms_sleep(300);
+    }
+    assert(peer_count(&peer, "REGISTER") == 1 && !ims_service_registered(svc));
+    finish(svc);
+    assert(peer_count(&peer, "REGISTER") == 1);
     printf("test_disabled_ims_no_register_during_backoff: ok\n");
+}
+
+/*
+ * A REGISTER in flight (unanswered) when IMS is disabled: given up, with no
+ * further transmission, and nothing after it.
+ */
+static void test_disabled_ims_gives_up_the_register_in_flight(void)
+{
+    static struct sip_peer peer;
+    const struct peer_rule rules[] = {
+        { .method = "REGISTER", .act = PEER_ACT_SILENT },
+    };
+    struct ims_service *svc = start_scripted(&peer, false, rules, 1);
+    unsigned sends;
+
+    peer_activate(&peer);
+    assert(register_count_at_least(&peer, 1, 2000) == 0);
+    ims_service_set_wanted(svc, false, 1);
+    ms_sleep(100);
+    sends = peer_sends(&peer, "REGISTER");
+    ms_sleep(k_timers.timeout_ms + 1000);
+    printf("  REGISTER in flight at the disable: %u datagram(s), %u after "
+           "it, %d REGISTER(s)\n", sends, peer_sends(&peer, "REGISTER") - sends,
+           peer_count(&peer, "REGISTER"));
+    assert(peer_sends(&peer, "REGISTER") == sends);
+    assert(peer_count(&peer, "REGISTER") == 1);
+    assert(info(svc).failures == 0);
+    finish(svc);
+    printf("test_disabled_ims_gives_up_the_register_in_flight: ok\n");
+}
+
+/*
+ * Registered, then IMS disabled: the registration withdrawn at once and
+ * locally (no de-REGISTER); enabled again, an initial registration at once
+ * on a new Call-ID. A Retry-After bar is not lifted by the re-enable, nor
+ * is the count of failures.
+ */
+static void test_reenable_ims_registers(void)
+{
+    static struct sip_peer peer;
+    const struct peer_rule rules[] = {
+        { .method = "REGISTER", .count = 1, .act = PEER_ACT_RESPOND,
+          .code = 500, .has_retry_after = true, .retry_after_s = 2 },
+        { .method = "REGISTER", .act = PEER_ACT_ACCEPT },
+    };
+    struct ims_service *svc = start(&peer, false, 0, true);
+    struct peer_txn t0, t1, t2;
+    uint32_t gen;
+
+    (void)ims_service_registration(svc, &gen);
+    ims_service_set_wanted(svc, false, 1);
+    assert(wait_until(not_registered, svc, 500) == 0);
+    ms_sleep(300);
+    assert(peer_count(&peer, "REGISTER") == 1);
+    ims_service_set_wanted(svc, true, 2);
+    assert(wait_until(is_registered, svc, 1000) == 0);
+    assert(peer_count(&peer, "REGISTER") == 2);
+    assert(peer_txn(&peer, "REGISTER", 0, &t0) == 0 &&
+           peer_txn(&peer, "REGISTER", 1, &t1) == 0);
+    assert(strcmp(t0.call_id, t1.call_id) != 0);
+    assert(ims_service_registration_generation(svc) == gen + 2);
+    finish(svc);
+
+    /* A 500 with Retry-After 2 s, then off and on 300 ms later: the next
+     * REGISTER waits for the bar's end, and the failure is still counted. */
+    svc = start_scripted(&peer, false, rules, 2);
+    peer_activate(&peer);
+    assert(register_count_at_least(&peer, 1, 2000) == 0);
+    ms_sleep(50);
+    assert(info(svc).failures == 1);
+    ims_service_set_wanted(svc, false, 1);
+    ms_sleep(300);
+    ims_service_set_wanted(svc, true, 2);
+    ms_sleep(100);
+    assert(info(svc).failures == 1 && peer_count(&peer, "REGISTER") == 1);
+    assert(wait_until(is_registered, svc, 3000) == 0);
+    assert(peer_txn(&peer, "REGISTER", 0, &t0) == 0 &&
+           peer_txn(&peer, "REGISTER", 1, &t2) == 0);
+    printf("  500 Retry-After 2 s, IMS off and on: next REGISTER %lld ms "
+           "after the 500\n", (long long)t2.first_ms - (long long)t0.last_ms);
+    assert((long long)t2.first_ms - (long long)t0.last_ms >= 2000);
+    finish(svc);
+    printf("test_reenable_ims_registers: ok\n");
+}
+
+/*
+ * Off and on again between two looks of the worker (the push generation
+ * moved by two, the value back to wanted): both are applied, the
+ * registration withdrawn and made again on a new Call-ID.
+ */
+static void test_ims_off_and_on_between_looks_seen(void)
+{
+    static struct sip_peer peer;
+    struct ims_service *svc = start(&peer, false, 0, true);
+    struct peer_txn t0, t1;
+    uint32_t gen;
+
+    (void)ims_service_registration(svc, &gen);
+    pthread_mutex_lock(&svc->lock);
+    svc->wanted_gen = 2;            /* what false (1) then true (2) leave */
+    pthread_cond_broadcast(&svc->cond);
+    pthread_mutex_unlock(&svc->lock);
+    assert(wait_until(two_register_200s, &peer, 1000) == 0);
+    assert(wait_until(is_registered, svc, 1000) == 0);
+    assert(peer_txn(&peer, "REGISTER", 0, &t0) == 0 &&
+           peer_txn(&peer, "REGISTER", 1, &t1) == 0);
+    assert(strcmp(t0.call_id, t1.call_id) != 0);
+    assert(ims_service_registration_generation(svc) == gen + 2);
+    finish(svc);
+    printf("test_ims_off_and_on_between_looks_seen: ok\n");
 }
 
 
@@ -2889,7 +3042,9 @@ static void test_504_bars_never_recycle(void)
  * IMS no longer wanted (what disabling it does to the service: the IMS PDU
  * session goes) after one counted cycle: the levels reset with it, and no
  * recycle is ever asked, also after the time the next cycle would have
- * ended. A service with IMS disabled has no worker at all.
+ * ended. The same when IMS is disabled with the IMS PDU session still up
+ * (its release not made yet): nothing registers, the levels reset, no
+ * recycle. A service with IMS disabled has no worker at all.
  */
 static void test_disabled_ims_no_recycle(void)
 {
@@ -2907,6 +3062,22 @@ static void test_disabled_ims_no_recycle(void)
     ims_service_set_pdu_active(svc, false, NULL, false, NULL);
     ms_sleep(2500);
     i = info(svc);
+    assert(recycle_calls() == 0 && peer_count(&peer, "REGISTER") == 2);
+    assert(i.levels.level == IMS_LEVEL_NONE && i.levels.c3 == 0);
+    finish(svc);
+
+    svc = start_n4(&peer, ok, 1);
+    peer_activate_list(&peer, k_ab, 2, 1);
+    assert(register_count_at_least(&peer, 2, 1000) == 0);
+    ms_sleep(50);
+    assert(info(svc).levels.c3 == 1);
+    ims_service_set_wanted(svc, false, 1);
+    ms_sleep(2500);
+    i = info(svc);
+    printf("  IMS disabled after one counted cycle, its PDU still up: %d "
+           "REGISTER(s), %d recycle(s), level %s c3=%u\n",
+           peer_count(&peer, "REGISTER"), recycle_calls(),
+           ims_level_name(i.levels.level), i.levels.c3);
     assert(recycle_calls() == 0 && peer_count(&peer, "REGISTER") == 2);
     assert(i.levels.level == IMS_LEVEL_NONE && i.levels.c3 == 0);
     finish(svc);
@@ -3009,6 +3180,9 @@ int main(void)
     RUN(test_timer_b_invalidates);
     RUN(test_late_outcome_does_not_invalidate_new_binding);
     RUN(test_disabled_ims_no_register_during_backoff);
+    RUN(test_disabled_ims_gives_up_the_register_in_flight);
+    RUN(test_reenable_ims_registers);
+    RUN(test_ims_off_and_on_between_looks_seen);
     RUN(test_retry_after_honoured);
     RUN(test_423_uses_min_expires);
     RUN(test_reregister_403_initial_registration);

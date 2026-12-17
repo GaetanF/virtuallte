@@ -1504,6 +1504,23 @@ static void advance_and_pump(struct loopback *lb, uint64_t ms, uint64_t step)
     }
 }
 
+/* The UE started, the core refusing the IMS session (#31): its cycle
+ * exhausted on return. */
+static void exhaust_ims_cycle(struct loopback *lb)
+{
+    struct ue_engine_snapshot snap;
+
+    assert(loopback_pump(lb, 10000, host_up_ims_asked));
+    for (int i = 0; i < 200; i++) {
+        assert(state_bridge_get_snapshot(&snap) == 0);
+        if (snap.ims_recovery_exhausted)
+            break;
+        advance_and_pump(lb, 10000, 10000);
+    }
+    assert(snap.ims_recovery_exhausted && !snap.ims_network_backoff);
+    (void)loopback_pump(lb, 100, NULL);
+}
+
 static void test_rearm_through_the_bridge(void)
 {
     struct loopback lb = { .seq = 1, .sub = &default_subscriber,
@@ -1512,18 +1529,10 @@ static void test_rearm_through_the_bridge(void)
     struct ue_engine_snapshot snap;
     struct ue_engine_diag d;
     uint64_t left;
-    int requests, i;
+    int requests;
 
     start_ue(&lb, NULL);
-    assert(loopback_pump(&lb, 10000, host_up_ims_asked));
-    for (i = 0; i < 200; i++) {
-        assert(state_bridge_get_snapshot(&snap) == 0);
-        if (snap.ims_recovery_exhausted)
-            break;
-        advance_and_pump(&lb, 10000, 10000);
-    }
-    assert(snap.ims_recovery_exhausted && !snap.ims_network_backoff);
-    (void)loopback_pump(&lb, 100, NULL);
+    exhaust_ims_cycle(&lb);
     requests = lb.ims_requests;
     assert(state_bridge_get_diag(&d) == 0);
     left = d.own[1].rearm_left_ms;
@@ -1544,6 +1553,58 @@ static void test_rearm_through_the_bridge(void)
     printf("  at the re-arm time: %d request(s) more\n",
            lb.ims_requests - requests);
     assert(lb.ims_requests >= requests + 1);
+    assert(lb.internet && lb.internet_est == 1 && lb.releases == 0);
+    state_bridge_shutdown_default();
+    close(lb.fd);
+}
+
+/*
+ * IMS disabled at run time once the cycle is exhausted and its re-arm time
+ * set: the time is cleared, the IMS service is told (on change, with a new
+ * generation), and nothing is asked past the old time. Enabled again: the
+ * service is told, and the engine's own toggle rule starts a new cycle.
+ */
+static void test_disabled_ims_no_rearm(void)
+{
+    struct loopback lb = { .seq = 1, .sub = &default_subscriber,
+                           .auth_failure_cause = -1, .ims_reject_cause = 31,
+                           .ims_reject_ie = -1 };
+    struct ims_service_reg_info info;
+    struct ue_engine_diag d;
+    uint64_t left;
+    int requests, i;
+
+    start_ue(&lb, NULL);
+    state_bridge_test_ims_info(&info);
+    assert(info.wanted && info.wanted_gen == 0);
+    exhaust_ims_cycle(&lb);
+    assert(state_bridge_get_diag(&d) == 0 && d.own[1].rearm_set);
+    left = d.own[1].rearm_left_ms;
+    requests = lb.ims_requests;
+    assert(state_bridge_test_set_ims_enabled(false) == 0);
+    for (i = 0; i < 100; i++) {
+        state_bridge_test_ims_info(&info);
+        assert(state_bridge_get_diag(&d) == 0);
+        if (!info.wanted && !d.own[1].rearm_set)
+            break;
+        (void)loopback_pump(&lb, 20, NULL);
+    }
+    printf("  IMS disabled with the re-arm in %llu s: re-arm %s, service "
+           "wanted=%d (generation %u)\n", (unsigned long long)(left / 1000),
+           d.own[1].rearm_set ? "still set" : "cleared", (int)info.wanted,
+           (unsigned)info.wanted_gen);
+    assert(!d.own[1].rearm_set);
+    assert(!info.wanted && info.wanted_gen == 1);
+    advance_and_pump(&lb, left + 60000, 60000);
+    assert(lb.ims_requests == requests);
+    assert(state_bridge_get_diag(&d) == 0 && !d.own[1].rearm_set);
+
+    assert(state_bridge_test_set_ims_enabled(true) == 0);
+    for (i = 0; i < 100 && lb.ims_requests == requests; i++)
+        (void)loopback_pump(&lb, 20, NULL);
+    state_bridge_test_ims_info(&info);
+    assert(info.wanted && info.wanted_gen == 2);
+    assert(lb.ims_requests > requests);
     assert(lb.internet && lb.internet_est == 1 && lb.releases == 0);
     state_bridge_shutdown_default();
     close(lb.fd);
@@ -5367,6 +5428,7 @@ static const struct {
     IMS_TEST(test_internet_untouched_on_n4),
     IMS_TEST(test_no_nas_from_ims),
     IMS_TEST(test_rearm_through_the_bridge),
+    IMS_TEST(test_disabled_ims_no_rearm),
 #undef IMS_TEST
 };
 
@@ -5414,6 +5476,7 @@ int main(void)
     run_scenario(false, 6);
     test_ims_reject_backoff_bounded();
     test_rearm_through_the_bridge();
+    test_disabled_ims_no_rearm();
     test_ims_recycle_through_bridge();
     test_down_up_between_polls_seen();
     test_core_restart_plain_identity_request_discarded();

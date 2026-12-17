@@ -72,6 +72,24 @@ struct ims_access_facts {
 void ims_service_set_access(struct ims_service *svc,
                             const struct ims_access_facts *f);
 
+/*
+ * IMS wanted or not (IMS enabled with its APN context: the engine's wish for
+ * the IMS session), pushed by the state bridge on change only, with its
+ * generation (its count of changes: off and on again between two looks of
+ * the worker still reads as both). The service starts with IMS wanted as
+ * the configuration says. Off is off: the registration is withdrawn at
+ * once, locally (no REGISTER of any kind leaves, a de-REGISTER included,
+ * and one in flight is given up), and nothing restarts it, no recycle is
+ * asked, until IMS is wanted again; the IMS PDU session, still up until the
+ * engine has released it, carries no new REGISTER. Calls and SMS in flight
+ * end as before, with the IMS PDU session. Wanted again: a new initial
+ * registration, if the session is up, under the retry delay's count and the
+ * Retry-After bars as they stand. Takes the service lock, as
+ * ims_service_set_access().
+ */
+void ims_service_set_wanted(struct ims_service *svc, bool wanted,
+                            uint32_t gen);
+
 /* P-CSCF addresses the IMS session can carry. */
 #define IMS_PCSCF_MAX IMS_REG_MAX_PCSCF
 
@@ -125,6 +143,10 @@ struct ims_service_reg_info {
      * ims_service_now_ms()'s clock (0: none planned). */
     struct ims_levels_info levels;
     uint64_t next_attempt_ms;
+    /* IMS wanted as the worker last applied it, and that push's
+     * generation (ims_service_set_wanted). */
+    bool wanted;
+    uint32_t wanted_gen;
 };
 void ims_service_registration_info(struct ims_service *svc,
                                    struct ims_service_reg_info *out);

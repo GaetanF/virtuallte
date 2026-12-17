@@ -291,6 +291,13 @@ static void send_register(struct ims_service *svc)
                                                               : "REGISTER";
     int rc = -1;
 
+    /* IMS not wanted: nothing registers, whatever asked for it (a retry, a
+     * challenge's answer, a new address or P-CSCF list); the registration
+     * starts afresh when IMS is wanted again (wanted_on). */
+    if (!svc->seen_wanted) {
+        LOG_DBG(IMS, "IMS not wanted: %s not sent", what);
+        return;
+    }
     /* Via the P-CSCF the registration chose (the same one, unless the
      * worker's pass started an initial registration elsewhere). */
     if (bind_transport(svc) == 0 &&
@@ -934,6 +941,8 @@ static void publish_registered(struct ims_service *svc)
     svc->info.pcscf_in_use = ims_reg_pcscf(&svc->reg, svc->info.pcscf_used);
     ims_levels_info(&svc->levels, &svc->info.levels);
     svc->info.next_attempt_ms = next_attempt;
+    svc->info.wanted = svc->seen_wanted;
+    svc->info.wanted_gen = svc->seen_wanted_gen;
     pthread_mutex_unlock(&svc->lock);
 }
 
@@ -949,7 +958,7 @@ static bool recycle_due(struct ims_service *svc, uint64_t now,
 {
     struct ims_level_facts f;
 
-    if (!svc->enabled)
+    if (!svc->enabled || !svc->seen_wanted)
         return false;
     pthread_mutex_lock(&svc->lock);
     *cb = svc->recycle_cb;
@@ -1254,6 +1263,61 @@ static void stop_flow(struct ims_service *svc, bool stopping)
                                      ? svc->reg.retry_at_ms - now_ms() : 0));
 }
 
+/*
+ * IMS no longer wanted: the registration is withdrawn here, locally. No
+ * REGISTER leaves for it (no de-REGISTER: the IMS PDU session goes with the
+ * engine's release, as it always did), one in flight is given up with no
+ * further transmission, a pending retry goes (a loss recorded for the old
+ * binding then finds none to invalidate), and the levels start over (their
+ * N4 back-off kept). Calls and requests in flight are left as
+ * they are: they end with the IMS PDU session.
+ */
+static void wanted_off(struct ims_service *svc)
+{
+    bool was = ims_reg_is_registered(&svc->reg);
+
+    ims_sip_engine_abandon(svc->engine, on_register_response);
+    ims_reg_reset(&svc->reg);
+    svc->pcscf_change_pending = false;
+    ims_levels_on_new_session(&svc->levels, now_ms());
+    /* Withdrawn now, even when IMS is wanted again in the same pass: the
+     * frontends see the registration go, then come back. */
+    pthread_mutex_lock(&svc->lock);
+    if (svc->registered) {
+        svc->registered_gen++;
+        svc->registered = false;
+        svc->mo_identity = false;
+        ims_service_notify_locked(svc);
+    }
+    pthread_mutex_unlock(&svc->lock);
+    LOG_INF(IMS, "IMS disabled: registration %s locally, no REGISTER until "
+            "IMS is enabled again", was ? "withdrawn" : "stopped");
+}
+
+/*
+ * IMS wanted again: an initial registration over the IMS PDU session if it
+ * is up (none comes from the engine when it never went down), as for a new
+ * session: under the retry delay's count of failures and the Retry-After
+ * bars as they stand, which this does not lift.
+ */
+static void wanted_on(struct ims_service *svc)
+{
+    enum ims_reg_event ev;
+
+    if (!svc->bound.active || svc->bound.n_pcscf == 0) {
+        LOG_INF(IMS, "IMS enabled: registration once the IMS PDU session is up");
+        return;
+    }
+    LOG_INF(IMS, "IMS enabled again: initial registration");
+    ims_reg_set_pcscf_list(&svc->reg, (const uint8_t (*)[4])svc->bound.pcscf,
+                           svc->bound.n_pcscf, svc->bound.pcscf_gen);
+    ev = ims_reg_restart(&svc->reg, svc->bound.ipv4, IMS_SIP_LOCAL_PORT,
+                         now_ms());
+    (void)bind_transport(svc);
+    if (ev == IMS_REG_EV_SEND)
+        send_register(svc);
+}
+
 static void worker_cycle(struct ims_service *svc, uint64_t budget_ms,
                          bool stopping)
 {
@@ -1262,6 +1326,8 @@ static void worker_cycle(struct ims_service *svc, uint64_t budget_ms,
     struct ims_ip_item ip;
     struct ims_sms_item sms;
     bool pdu_changed, access_changed, went_down, have_ip, have_sms;
+    bool wanted;
+    uint32_t wanted_gen;
 
     /* What the engine's timers just did (a REGISTER that timed out) is
      * published before the sleep, not at the next wake-up. */
@@ -1273,6 +1339,8 @@ static void worker_cycle(struct ims_service *svc, uint64_t budget_ms,
         ip_queue_empty(svc) && !ims_voice_has_work_locked(svc) &&
         svc->pdu_gen == svc->seen_pdu_gen &&
         svc->access_seq == svc->seen_access_seq &&
+        svc->wanted_gen == svc->seen_wanted_gen &&
+        svc->wanted == svc->seen_wanted &&
         budget_ms > 0) {
         (void)mono_cond_wait_until(&svc->cond, &svc->lock,
                                    budget_ms == UINT64_MAX ? MONO_FOREVER
@@ -1286,7 +1354,17 @@ static void worker_cycle(struct ims_service *svc, uint64_t budget_ms,
     access_changed = svc->access_seq != svc->seen_access_seq;
     svc->seen_access_seq = svc->access_seq;
     access = svc->access;
+    wanted = svc->wanted;
+    wanted_gen = svc->wanted_gen;
     pthread_mutex_unlock(&svc->lock);
+
+    /* IMS no longer wanted, or off and on again since the last look: off
+     * first, before anything of this pass may register. */
+    if (!stopping && svc->seen_wanted &&
+        (!wanted || wanted_gen - svc->seen_wanted_gen >= 2)) {
+        svc->seen_wanted = false;
+        wanted_off(svc);
+    }
 
     /* Before the PDU: a session that comes up while nothing can leave
      * waits for the access. */
@@ -1303,6 +1381,14 @@ static void worker_cycle(struct ims_service *svc, uint64_t budget_ms,
             apply_pdu_state(svc, &down);
         }
         apply_pdu_state(svc, &pdu);
+    }
+    /* Wanted again: after the PDU, whose state it registers over. */
+    if (!stopping) {
+        svc->seen_wanted_gen = wanted_gen;
+        if (wanted && !svc->seen_wanted) {
+            svc->seen_wanted = true;
+            wanted_on(svc);
+        }
     }
 
     /* Drain inbound datagrams first: they may complete transactions. */
@@ -1489,6 +1575,8 @@ int ims_service_init(struct ims_service **out,
         return -ENOMEM;
 
     svc->enabled = cfg->ims.enabled;
+    /* Wanted as configured until the bridge says otherwise. */
+    svc->wanted = svc->seen_wanted = cfg->ims.enabled;
     svc->sms_enabled = cfg->sms.enabled;
     snprintf(svc->smsc_psi, sizeof(svc->smsc_psi), "%s", cfg->sms.smsc_psi);
     ims_sms_tracker_init(&svc->sms_tracker);
@@ -1764,6 +1852,26 @@ void ims_service_set_access(struct ims_service *svc,
                 "session gen %u P-CSCF gen %u", f->available ? "yes" : "no",
                 f->available_gen, f->sr_blocked_t3525 ? "yes" : "no",
                 f->sr_blocked_gen, f->ims_session_gen, f->pcscf_gen);
+}
+
+void ims_service_set_wanted(struct ims_service *svc, bool wanted,
+                            uint32_t gen)
+{
+    bool changed;
+
+    if (!svc)
+        return;
+    pthread_mutex_lock(&svc->lock);
+    changed = svc->wanted != wanted || svc->wanted_gen != gen;
+    if (changed) {
+        svc->wanted = wanted;
+        svc->wanted_gen = gen;
+        pthread_cond_broadcast(&svc->cond);
+    }
+    pthread_mutex_unlock(&svc->lock);
+    if (changed)
+        LOG_INF(IMS, "IMS %s (generation %u)", wanted ? "wanted" : "not wanted",
+                (unsigned)gen);
 }
 
 void ims_service_set_tx_callback(struct ims_service *svc,

@@ -124,6 +124,11 @@ void state_bridge_test_publish_registration(const struct ue_engine_snapshot *sna
 /* The IMS service's published registration info (zeroed without one). */
 struct ims_service_reg_info;
 void state_bridge_test_ims_info(struct ims_service_reg_info *out);
+/* Tests: IMS enabled or not at run time, as the configuration's [ims]
+ * enabled would be (no host command toggles it): the engine's wish for the
+ * IMS session follows, and the IMS service is told. -ENODEV without a
+ * bridge. */
+int state_bridge_test_set_ims_enabled(bool enabled);
 #endif
 
 /* The engine worker's wake-ups since the process started (every bridge of

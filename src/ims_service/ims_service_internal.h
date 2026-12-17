@@ -153,6 +153,9 @@ struct ims_service {
     struct ims_access_facts access;
     unsigned access_seq;
     bool pdu_went_down;     /* a deactivation happened since the worker looked */
+    /* IMS wanted, as last pushed, and its generation. */
+    bool wanted;
+    uint32_t wanted_gen;
     ims_service_tx_ip_cb tx_cb;
     void *tx_cb_data;
     ims_service_sms_downlink_cb sms_dl_cb;
@@ -191,6 +194,10 @@ struct ims_service {
     struct ims_access_facts seen_access;
     bool access_ok;
     unsigned access_outages;
+    /* IMS wanted as applied: nothing registers, nothing is recycled
+     * without it. */
+    bool seen_wanted;
+    uint32_t seen_wanted_gen;
     struct ims_mo_ctx mo_ctx[IMS_SMS_QUEUE_SIZE];
     struct ims_mo_ctx rp_ctx[IMS_SMS_QUEUE_SIZE];
     struct ims_mo_ctx rp_untracked;     /* rp_ctx all in use */
