@@ -5204,9 +5204,12 @@ static void n4_through_the_bridge(struct n4_run *r)
                                              .act = PEER_ACT_ACCEPT,
                                              .expires_s = 3600 });
     lb->ims_peer = &peer;
-    /* A short retry delay (taken by the registration at its start). */
+    /* A short retry delay and N4 back-off (taken by the registration and
+     * the levels at their start). */
     ims_reg_test_set_backoff(100, 1000);
+    ims_levels_test_set_backoff(100, 100);
     start_ue(lb, NULL);
+    ims_levels_test_set_backoff(0, 0);
     ims_reg_test_set_backoff(0, 0);
     assert(loopback_pump(lb, 10000, both_up));
     assert(snapshot_matches(UE_SM_ACTIVE, &r->before));

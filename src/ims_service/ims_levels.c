@@ -315,5 +315,6 @@ void ims_levels_info(const struct ims_levels *lv, struct ims_levels_info *out)
     out->c3 = lv->c3;
     out->c4 = lv->c4;
     out->waiting = lv->waiting;
-    out->recycle_not_before_ms = lv->n4_not_before_ms;
+    out->recycle_not_before_ms = lv->c4 ? lv->n4_not_before_ms
+                                        : lv->first_not_before_ms;
 }

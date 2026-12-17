@@ -134,7 +134,10 @@ struct ims_levels_info {
     enum ims_level level;
     unsigned c1, c2, known, c3, c4;
     bool waiting;
-    uint64_t recycle_not_before_ms;     /* 0: no N4 back-off */
+    /* The next recycle's earliest time (the N4 back-off: from the first
+     * failure in a row before any recycle, else from the last accepted
+     * one); 0: none. */
+    uint64_t recycle_not_before_ms;
 };
 
 #ifdef VLTE_TEST_HOOKS
