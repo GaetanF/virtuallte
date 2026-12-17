@@ -15,6 +15,7 @@
 #include "ims_call.h"
 #include "ims_levels.h"
 #include "ims_registration.h"
+#include "ims_regsub.h"
 #include "ims_service.h"
 #include "ims_sms.h"
 #include "ims_sms_tracker.h"
@@ -215,6 +216,9 @@ struct ims_service {
     /* The recovery levels, fed by the registration's failures and the
      * pushed facts; kept across IMS sessions (their N4 back-off is). */
     struct ims_levels levels;
+    /* The reg event subscription of the registered contact. */
+    struct ims_regsub sub;
+    bool regsub_no_identity_logged;     /* no identity to subscribe, said once */
     bool recycle_nodev_logged;          /* -ENODEV said once */
     bool recycle_call_wait_logged;      /* waiting for a call, said once */
 

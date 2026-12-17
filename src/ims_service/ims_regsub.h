@@ -1,0 +1,199 @@
+#ifndef IMS_REGSUB_H
+#define IMS_REGSUB_H
+
+/*
+ * The UE's subscription to its own reg event package (TS 24.229 §5.1.1.3,
+ * RFC 6665, RFC 3680): one SUBSCRIBE dialog per registration binding, its
+ * refresh on the deadline model, and what a refusal or a failure leaves
+ * before the next one. Pure logic: no PJSIP, no lock, the time given; the
+ * caller sends what it builds and feeds back what came.
+ *
+ * When (24229a.txt:5250-5253): upon the 2xx to an initial registration, for
+ * the default public user identity (5254), the first P-Associated-URI entry
+ * (5085), a SIP URI (5255). The SUBSCRIBE (5256-5261): Request-URI, From and
+ * To that identity, Event reg, Expires 600 000.
+ *
+ * The subscription belongs to the binding it was made for: a new initial
+ * registration (a new Call-ID, a new address, a new P-CSCF, a new IMS
+ * session) ends it locally, nothing sent, and a new one follows the new
+ * registration with a fresh dialog (and a fresh version tracker).
+ *
+ * Refresh (5267): 600 s before the expiry when the duration is above
+ * 1200 s, else at half of it. A refresh answered 481 makes the subscription
+ * invalid: a new initial one at once. Any other failure keeps it valid until
+ * its expiry (5267: "shall still consider the original subscription valid
+ * for the duration of the most recently known Expires value"; RFC 6665's
+ * list of answers that end a subscription, rfc6665.txt:661-663, is not
+ * applied: TS 24.229 is the text for this package).
+ *
+ * An initial SUBSCRIBE that fails never touches the registration here (the
+ * service applies, for any request sent from the registered contact, what
+ * TS 24.229 §5.1.2A.1.6 says of Timer F and 503). What it leaves:
+ *  - 489 (Bad Event), 403, 405: no new SUBSCRIBE until a new registration;
+ *  - no answer (Timer F, a transport error): none until a re-REGISTER of a
+ *    binding is answered 2xx, not at the initial registration that may
+ *    follow (it would make a register, subscribe, time out loop);
+ *  - any other answer, or a SUBSCRIBE that never left: none until the next
+ *    2xx to a REGISTER (a refresh or a new registration);
+ *  - a 503's Retry-After: none before it ends (24229a.txt:5724), even then
+ *    only at such a 2xx.
+ * No deadline of its own for any of them: no retry loop, no wake.
+ */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "ims_regevent.h"
+#include "ims_registration.h"
+#include "ims_sip_engine.h"
+
+/* The duration asked for (24229a.txt:5261). */
+#define IMS_REGSUB_EXPIRES 600000u
+
+enum ims_regsub_state {
+    IMS_REGSUB_NONE = 0,        /* no subscription */
+    IMS_REGSUB_SUBSCRIBING,     /* the initial SUBSCRIBE in flight */
+    IMS_REGSUB_ACTIVE,
+    IMS_REGSUB_REFRESHING,      /* a refresh in flight, still valid */
+};
+
+/* What has to come before the next initial SUBSCRIBE. */
+enum ims_regsub_hold {
+    IMS_REGSUB_HOLD_NONE = 0,       /* none: once registered */
+    IMS_REGSUB_HOLD_REGISTRATION,   /* a 2xx to any REGISTER */
+    IMS_REGSUB_HOLD_REFRESH,        /* a 2xx to a re-REGISTER */
+    IMS_REGSUB_HOLD_NEW_BINDING,    /* a 2xx to an initial REGISTER */
+};
+
+enum ims_regsub_event {
+    IMS_REGSUB_EV_NONE = 0,
+    IMS_REGSUB_EV_SEND,     /* build a SUBSCRIBE and send it */
+    IMS_REGSUB_EV_ACTIVE,   /* subscribed */
+    IMS_REGSUB_EV_FAILED,   /* not subscribed; the hold says until when */
+    IMS_REGSUB_EV_KEPT,     /* a refresh failed: valid until its expiry */
+    IMS_REGSUB_EV_ENDED,    /* the subscription ended */
+};
+
+struct ims_regsub {
+    enum ims_regsub_state state;
+    enum ims_regsub_hold hold;
+    /* The registration binding (ims_reg_binding()) of the subscription,
+     * the last one made, ended or refused: 0, none yet. */
+    uint32_t binding;
+    /* No initial SUBSCRIBE before (a Retry-After): 0, none. */
+    uint64_t not_before_ms;
+
+    char call_id[64];
+    char from_tag[32];
+    char to_tag[128];
+    bool dialog;                /* the notifier's tag is known */
+    char aor[IMS_SIP_URI_MAX];  /* the identity subscribed for, bare URI */
+    char target[IMS_SIP_URI_MAX];   /* remote target, bare URI; "": aor */
+    /* Before the dialog: the Service-Route; once it is set up, the
+     * dialog's route set (Record-Route, RFC 3261 §12.1.2, §12.1.1). */
+    int n_routes;
+    char routes[IMS_REG_MAX_ROUTES][IMS_SIP_URI_MAX];
+    bool route_set;
+    uint32_t cseq;
+    bool have_remote_cseq;
+    uint32_t remote_cseq;
+
+    uint32_t duration_s;        /* the duration last known */
+    uint64_t expires_at_ms;     /* 0: none */
+    uint64_t refresh_at_ms;     /* 0: none */
+    /* The refresh came while nothing could leave: sent once it can, with
+     * no deadline of its own until then. */
+    bool due;
+    /* Document order within this subscription (rfc3680.txt:613-614). */
+    struct ims_regevent_version version;
+
+    int last_status;            /* last final answer to a SUBSCRIBE, 0: none */
+    unsigned refusals;          /* SUBSCRIBEs not answered 2xx */
+};
+
+/* Storage for one built SUBSCRIBE; the request points into it. */
+struct ims_regsub_request {
+    struct ims_sip_request req;
+    struct ims_sip_header headers[3];
+    const char *routes[IMS_REG_MAX_ROUTES];
+    char from_to[IMS_SIP_URI_MAX + 2];
+    char expires[16];
+};
+
+/* What the service reads from a SUBSCRIBE's end. */
+struct ims_regsub_response {
+    int status;                 /* final status received, 0: none */
+    enum ims_sip_outcome outcome;
+    bool has_expires;
+    uint32_t expires;
+    bool has_retry_after;
+    uint32_t retry_after_s;
+    const char *to_tag;         /* NULL: none */
+    const char *contact;        /* the remote target, bare URI; NULL */
+    int n_record_routes;
+    const char (*record_routes)[IMS_SIP_URI_MAX];
+};
+
+void ims_regsub_init(struct ims_regsub *s);
+
+/*
+ * The identity to subscribe for: the default public user identity, the
+ * first P-Associated-URI entry, when it is a SIP URI (24229a.txt:5085,
+ * 5254-5255); else the configured [ims] impu. Never the temporary IMPU
+ * (24229a.txt:5246: not in any request but REGISTER). False: none.
+ */
+bool ims_regsub_identity(const struct ims_registration *reg, char *out,
+                         size_t cap);
+
+/* An initial SUBSCRIBE may leave for `binding` (not 0): none running, no
+ * hold. */
+bool ims_regsub_may_start(const struct ims_regsub *s, uint32_t binding);
+
+/*
+ * A new subscription for `binding`: a new dialog (the caller's fresh
+ * Call-ID and From tag), `aor` and the Service-Route `routes`. The version
+ * tracker starts again. Returns SEND.
+ */
+enum ims_regsub_event ims_regsub_start(struct ims_regsub *s, uint32_t binding,
+                                       const char *aor,
+                                       const char (*routes)[IMS_SIP_URI_MAX],
+                                       int n_routes, const char *call_id,
+                                       const char *from_tag);
+
+/* Ended locally, nothing sent (its registration is gone or replaced, IMS
+ * off): no subscription; the hold stays. */
+void ims_regsub_end(struct ims_regsub *s);
+
+/* The SUBSCRIBE for the current state (initial or refresh), from
+ * `contact` (the registered Contact). Its CSeq is a new one. 0 on
+ * success. */
+int ims_regsub_build(struct ims_regsub *s, const char *contact,
+                     struct ims_regsub_request *out);
+
+/* The end of the SUBSCRIBE in flight: its answer, or none. */
+enum ims_regsub_event ims_regsub_on_response(struct ims_regsub *s,
+                                             const struct ims_regsub_response *r,
+                                             uint64_t now_ms);
+
+/*
+ * A 2xx to a REGISTER of `binding`: `refresh` for a re-REGISTER, else an
+ * initial registration (a new binding). Lifts the holds it ends (a
+ * Retry-After still running keeps them).
+ */
+void ims_regsub_on_registered(struct ims_regsub *s, uint32_t binding,
+                              bool refresh, uint64_t now_ms);
+
+/*
+ * Timers: SEND when the refresh is due and `can_send` (else it waits, with
+ * no deadline, for a pass that can), ENDED when the subscription reached
+ * its expiry (none until the next 2xx to a REGISTER).
+ */
+enum ims_regsub_event ims_regsub_tick(struct ims_regsub *s, bool can_send,
+                                      uint64_t now_ms);
+/* Next deadline (the refresh, the expiry), false when none. */
+bool ims_regsub_next_deadline(const struct ims_regsub *s, uint64_t *ms);
+
+const char *ims_regsub_hold_name(enum ims_regsub_hold h);
+
+#endif /* IMS_REGSUB_H */

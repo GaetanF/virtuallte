@@ -14,6 +14,9 @@
  *   - scripted: peer_script() rules answer requests as they arrive, on the
  *     sender's thread (the IMS worker), each rule for a number of new
  *     transactions of a method. Datagrams are still queued for peer_wait().
+ * A SUBSCRIBE that no rule serves is accepted all the same (the UE
+ * subscribes to its reg event after each initial registration), unless
+ * peer_auto_subscribe(p, false) leaves it to the test.
  *
  * Whatever answers, every request is recorded per transaction, keyed on its
  * method and top Via branch (RFC 3261 §17.2.3, rfc3261.txt:7679; the
@@ -186,6 +189,11 @@ struct sip_peer {
     unsigned sub_expires;
     unsigned notify_seq;     /* NOTIFY CSeq in the current dialog */
     unsigned branch_seq;     /* the peer's requests: never reset */
+    /* A SUBSCRIBE no rule serves is accepted (the UE subscribes to its reg
+     * event after each initial registration): true from the start, false
+     * leaves it unanswered (peer_auto_subscribe). */
+    bool sub_auto;
+    struct peer_rule_slot sub_default;
     /* The UE's uplink refusing datagrams (peer_refuse): they never reach
      * the peer, are neither recorded nor queued, and peer_tx() returns -1
      * for them. */
@@ -665,6 +673,8 @@ static size_t peer_on_request(struct sip_peer *p, const struct peer_msg *m,
     if (!strcmp(method, "ACK"))         /* never answered */
         return 0;
     s = peer_rule_take(p, method, m->dst_ip);
+    if (!s && p->sub_auto && !strcmp(method, "SUBSCRIBE"))
+        s = &p->sub_default;
     if (!s || s->r.act == PEER_ACT_SILENT)
         return 0;
     n = peer_answer(p, s, method, m->text, out, cap, &t->answer);
@@ -759,6 +769,21 @@ static void peer_setup(struct sip_peer *p)
              "<sip:orig@scscf.ims.test:6060;lr>");
     snprintf(p->pau, sizeof(p->pau),
              "<sip:+33600000001@ims.test>, <tel:+33600000001>");
+    p->sub_auto = true;
+    p->sub_default.r.act = PEER_ACT_ACCEPT;
+    snprintf(p->sub_default.method, sizeof(p->sub_default.method),
+             "SUBSCRIBE");
+    p->sub_default.left = -1;
+    p->sub_default.used = true;
+}
+
+/* A SUBSCRIBE that no rule serves: accepted (true, the default) or left
+ * unanswered. */
+PEER_FN void peer_auto_subscribe(struct sip_peer *p, bool on)
+{
+    pthread_mutex_lock(&p->lock);
+    p->sub_auto = on;
+    pthread_mutex_unlock(&p->lock);
 }
 
 PEER_FN void peer_init(struct sip_peer *p, struct ims_service *svc)

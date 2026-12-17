@@ -854,6 +854,10 @@ int ims_sip_engine_send(struct ims_sip_engine *eng,
         pjsip_from_hdr *fh = PJSIP_MSG_FROM_HDR(tdata->msg);
         pj_strdup2(tdata->pool, &fh->tag, req->from_tag);
     }
+    if (req->to_tag) {
+        pjsip_to_hdr *th = PJSIP_MSG_TO_HDR(tdata->msg);
+        pj_strdup2(tdata->pool, &th->tag, req->to_tag);
+    }
     if (ims_sip_add_routes(tdata, req->routes, req->n_routes) != 0 ||
         ims_sip_add_headers(tdata, req->headers, req->n_headers) != 0 ||
         ims_sip_set_body(tdata, req->content_type, req->body, req->body_len) != 0) {

@@ -150,6 +150,12 @@ struct ims_service_reg_info {
      * generation (ims_service_set_wanted). */
     bool wanted;
     uint32_t wanted_gen;
+    /* The reg event subscription (TS 24.229 §5.1.1.3): subscribed now; the
+     * SUBSCRIBEs not answered 2xx (a functional error of the request, never
+     * a loss of the registration by itself) and the last final status. */
+    bool regsub_active;
+    unsigned regsub_refusals;
+    int regsub_last_status;
 };
 void ims_service_registration_info(struct ims_service *svc,
                                    struct ims_service_reg_info *out);

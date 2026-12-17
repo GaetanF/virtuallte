@@ -2253,8 +2253,10 @@ static void test_non_register_503_retry_after_uses_other_pcscf(void)
     assert((long long)t.first_ms - (long long)m.last_ms < 300);
     assert(used_pcscf(svc, k_pb));
     ms_sleep(300);
+    /* REGISTER, the reg event SUBSCRIBE its 2xx brought, MESSAGE. */
     assert(peer_count_to(&peer, "REGISTER", k_pa) == 1 &&
-           peer_count_to(&peer, NULL, k_pa) == 2);       /* REGISTER, MESSAGE */
+           peer_count_to(&peer, "SUBSCRIBE", k_pa) == 1 &&
+           peer_count_to(&peer, NULL, k_pa) == 3);
     finish(svc);
     printf("test_non_register_503_retry_after_uses_other_pcscf: ok\n");
 }
@@ -2368,8 +2370,10 @@ static void test_pcscf_change_reregisters_to_new(void)
     assert(tb.first_ms - pushed < 300);
     assert(used_pcscf(svc, k_pb) && info(svc).pcscf_gen == 2);
     ms_sleep(300);
-    /* Nothing more to A: no de-REGISTER, nothing else. */
-    assert(peer_count_to(&peer, NULL, k_pa) == 1);
+    /* Nothing more to A: no de-REGISTER, nothing else (its REGISTER and
+     * the reg event SUBSCRIBE that followed). */
+    assert(peer_count_to(&peer, "SUBSCRIBE", k_pa) == 1 &&
+           peer_count_to(&peer, NULL, k_pa) == 2);
     finish(svc);
     printf("test_pcscf_change_reregisters_to_new: ok\n");
 }
@@ -2401,7 +2405,9 @@ static void test_pcscf_list_change_keeping_current_does_nothing(void)
     ms_sleep(300);
     i = info(svc);
     assert(i.pcscf_gen == 3 && used_pcscf(svc, k_pa) && i.generation == gen0);
-    assert(peer_count(&peer, "REGISTER") == 1 && peer_count(&peer, NULL) == 1);
+    /* The REGISTER and its reg event SUBSCRIBE, nothing else. */
+    assert(peer_count(&peer, "REGISTER") == 1 &&
+           peer_count(&peer, "SUBSCRIBE") == 1 && peer_count(&peer, NULL) == 2);
     finish(svc);
     printf("test_pcscf_list_change_keeping_current_does_nothing: ok\n");
 }
@@ -3267,7 +3273,18 @@ static void test_no_keepalive_default(void)
     assert(g_tx.all == 0);
     pthread_mutex_unlock(&g_tx.lock);
     assert(peer_count(&peer, "OPTIONS") == 0);
-    assert(ims_service_test_worker_cycles(svc) - cycles <= 1);
+    /* The end of each transaction's Timer K (T4, RFC 3261 §17.1.2.2) falls
+     * in these 5 s: the REGISTER's and the reg event SUBSCRIBE's. */
+    assert(ims_service_test_worker_cycles(svc) - cycles <= 2);
+    /* Then nothing at all: no periodic wake. */
+    cycles = ims_service_test_worker_cycles(svc);
+    ms_sleep(5000);
+    printf("  then 5 s more: %lu worker pass(es)\n",
+           ims_service_test_worker_cycles(svc) - cycles);
+    assert(ims_service_test_worker_cycles(svc) - cycles == 0);
+    pthread_mutex_lock(&g_tx.lock);
+    assert(g_tx.all == 0);
+    pthread_mutex_unlock(&g_tx.lock);
     finish(svc);
     printf("test_no_keepalive_default: ok\n");
 }

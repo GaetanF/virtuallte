@@ -76,6 +76,7 @@ struct ims_sip_request {
     const char *from_uri;
     const char *from_tag;
     const char *to_uri;
+    const char *to_tag;         /* a request in a dialog: the remote tag */
     const char *contact;
     const char *call_id;
     int32_t cseq;

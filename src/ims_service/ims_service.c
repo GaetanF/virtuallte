@@ -247,6 +247,10 @@ static void on_register_response(void *ud, const struct ims_sip_result *res,
 
         ev = ims_reg_on_response(&svc->reg, &r, now);
         levels_follow(svc, &m, ev, now);
+        /* What the reg event subscription waited for (its holds). */
+        if (ev == IMS_REG_EV_REGISTERED)
+            ims_regsub_on_registered(&svc->sub, ims_reg_binding(&svc->reg),
+                                     m.refresh, now);
     }
     switch (ev) {
     case IMS_REG_EV_SEND:
@@ -326,6 +330,222 @@ static void send_register(struct ims_service *svc)
                 "connection is back", what, svc->reg.cseq);
     else
         LOG_INF(IMS, "IMS SIP %s sent (cseq=%u)", what, svc->reg.cseq);
+}
+
+/* ------------------------------------------------------------------------ */
+/* reg event subscription (TS 24.229 §5.1.1.3)                               */
+/* ------------------------------------------------------------------------ */
+
+/* The tag of a To or From value ("<uri>;tag=x;..."), "" without one. */
+static void tag_of(const char *v, char *out, size_t cap)
+{
+    const char *gt = strchr(v, '>');
+    const char *t = strstr(gt ? gt : v, ";tag=");
+    size_t n;
+
+    out[0] = '\0';
+    if (!t)
+        return;
+    t += 5;
+    n = strcspn(t, ";, \t");
+    if (n >= cap)
+        return;
+    memcpy(out, t, n);
+    out[n] = '\0';
+}
+
+/* "1234" -> 1234; false unless digits only, at most 2^32 - 1. */
+static bool read_u32(const char *v, uint32_t *out)
+{
+    uint64_t x = 0;
+    size_t i = 0;
+
+    while (v[i] == ' ' || v[i] == '\t')
+        i++;
+    if (v[i] < '0' || v[i] > '9')
+        return false;
+    for (; v[i] >= '0' && v[i] <= '9'; i++) {
+        x = x * 10 + (uint64_t)(v[i] - '0');
+        if (x > UINT32_MAX)
+            return false;
+    }
+    while (v[i] == ' ' || v[i] == '\t')
+        i++;
+    if (v[i] != '\0')
+        return false;
+    *out = (uint32_t)x;
+    return true;
+}
+
+static void on_subscribe_response(void *ud, const struct ims_sip_result *res,
+                                  const struct ims_sip_msg *rsp)
+{
+    struct ims_service *svc = ud;
+    struct ims_regsub_response r;
+    char to[IMS_SIP_HDR_MAX], to_tag[128], v[64];
+    char contact[1][IMS_SIP_URI_MAX], bare[IMS_SIP_URI_MAX];
+    char rr[IMS_REG_MAX_ROUTES][IMS_SIP_URI_MAX];
+    bool refresh = svc->sub.state == IMS_REGSUB_REFRESHING;
+    enum ims_regsub_event ev;
+
+    /* Sent from the registered contact: its end may lose the binding as
+     * any request's does (TS 24.229 §5.1.2A.1.6, 24229a.txt:5956-5985). */
+    ims_service_request_ended(svc, svc->sub.binding, res, rsp);
+    memset(&r, 0, sizeof(r));
+    r.status = res->status;
+    r.outcome = res->outcome;
+    if (rsp) {
+        if (ims_sip_msg_header(rsp, "To", 0, to, sizeof(to)) >= 0) {
+            tag_of(to, to_tag, sizeof(to_tag));
+            r.to_tag = to_tag;
+        }
+        if (ims_sip_msg_name_addrs(rsp, "Contact", contact, 1) == 1) {
+            addr_spec(contact[0], bare, sizeof(bare));
+            r.contact = bare;
+        }
+        r.n_record_routes = ims_sip_msg_name_addrs(rsp, "Record-Route", rr,
+                                                   IMS_REG_MAX_ROUTES);
+        r.record_routes = (const char (*)[IMS_SIP_URI_MAX])rr;
+        if (ims_sip_msg_header(rsp, "Expires", 0, v, sizeof(v)) >= 0)
+            r.has_expires = read_u32(v, &r.expires);
+        r.has_retry_after = ims_sip_msg_retry_after(rsp, &r.retry_after_s);
+    }
+    ev = ims_regsub_on_response(&svc->sub, &r, now_ms());
+    switch (ev) {
+    case IMS_REGSUB_EV_ACTIVE:
+        LOG_INF(IMS, "IMS reg event subscription %s (%u s)",
+                refresh ? "refreshed" : "active", svc->sub.duration_s);
+        break;
+    case IMS_REGSUB_EV_FAILED:
+        /* A functional error of the request (its own class), never a loss
+         * of the registration by itself. */
+        LOG_WRN(IMS, "IMS SIP SUBSCRIBE (reg event) %s %d (%s): registration "
+                "kept, no new SUBSCRIBE %s", res->status ? "refused" : "ended",
+                res->status, outcome_name(res->outcome),
+                ims_regsub_hold_name(svc->sub.hold));
+        break;
+    case IMS_REGSUB_EV_KEPT:
+        LOG_WRN(IMS, "IMS SIP SUBSCRIBE refresh %d (%s): the subscription "
+                "stays until its expiry", res->status,
+                outcome_name(res->outcome));
+        break;
+    case IMS_REGSUB_EV_ENDED:
+        LOG_INF(IMS, "IMS reg event subscription ended by its %s answer %d%s",
+                refresh ? "refresh's" : "SUBSCRIBE's", res->status,
+                res->status == 481 ? ": a new one" : "");
+        break;
+    default:
+        break;
+    }
+}
+
+static void send_subscribe(struct ims_service *svc)
+{
+    struct ims_regsub_request out;
+    bool refresh = svc->sub.state == IMS_REGSUB_REFRESHING;
+    int rc = -1;
+
+    if (bind_transport(svc) == 0 &&
+        ims_regsub_build(&svc->sub, svc->reg.contact, &out) == 0)
+        rc = ims_sip_engine_send(svc->engine, &out.req, on_subscribe_response,
+                                 svc);
+    if (rc < 0) {
+        struct ims_regsub_response none;
+
+        if (rc == IMS_SIP_SEND_REFUSED)
+            svc->local_send_failures++;
+        LOG_WRN(IMS, "IMS SIP SUBSCRIBE%s (reg event) not sent%s", refresh
+                ? " refresh" : "", rc == IMS_SIP_SEND_REFUSED
+                ? ": IMS uplink refused it" : "");
+        memset(&none, 0, sizeof(none));
+        none.outcome = IMS_SIP_OUTCOME_LOCAL;
+        (void)ims_regsub_on_response(&svc->sub, &none, now_ms());
+        return;
+    }
+    LOG_INF(IMS, "IMS SIP SUBSCRIBE%s (reg event) %s (cseq=%u)",
+            refresh ? " refresh" : "", rc == IMS_SIP_SEND_HELD
+            ? "handed over, held until the connection is back" : "sent",
+            svc->sub.cseq);
+}
+
+/* 16 random bytes in hex for a new dialog's Call-ID, 8 for its tag. */
+static bool new_dialog_ids(char *call_id, size_t cid_cap, char *tag,
+                           size_t tag_cap)
+{
+    uint8_t r[24];
+    size_t i;
+
+    if (getentropy(r, sizeof(r)) != 0 || cid_cap < 33 || tag_cap < 17)
+        return false;
+    for (i = 0; i < 16; i++)
+        snprintf(call_id + 2 * i, 3, "%02x", r[i]);
+    for (i = 0; i < 8; i++)
+        snprintf(tag + 2 * i, 3, "%02x", r[16 + i]);
+    return true;
+}
+
+static void start_subscription(struct ims_service *svc, uint32_t binding)
+{
+    char aor[IMS_SIP_URI_MAX], call_id[64], tag[32];
+
+    if (!ims_regsub_identity(&svc->reg, aor, sizeof(aor))) {
+        if (!svc->regsub_no_identity_logged)
+            LOG_WRN(IMS, "IMS reg event: no public user identity to "
+                    "subscribe for (no SIP URI in P-Associated-URI)");
+        svc->regsub_no_identity_logged = true;
+        svc->sub.binding = binding;
+        svc->sub.hold = IMS_REGSUB_HOLD_REGISTRATION;
+        return;
+    }
+    svc->regsub_no_identity_logged = false;
+    if (!new_dialog_ids(call_id, sizeof(call_id), tag, sizeof(tag))) {
+        LOG_WRN(IMS, "IMS reg event: no entropy for a new dialog, no "
+                "SUBSCRIBE until the next registration");
+        svc->sub.binding = binding;
+        svc->sub.hold = IMS_REGSUB_HOLD_REGISTRATION;
+        return;
+    }
+    (void)ims_regsub_start(&svc->sub, binding, aor,
+                           (const char (*)[IMS_SIP_URI_MAX])
+                               svc->reg.service_routes,
+                           svc->reg.n_service_routes, call_id, tag);
+    send_subscribe(svc);
+}
+
+/*
+ * The subscription follows the registration, once per worker pass: it
+ * ends locally (nothing sent) when its binding is no longer the one
+ * registered (a new registration, a lost one, IMS off, the session gone);
+ * its refresh and expiry run; and a new one starts once a binding is
+ * registered, its holds lifted, the access there and IMS wanted.
+ */
+static void regsub_step(struct ims_service *svc)
+{
+    struct ims_regsub *s = &svc->sub;
+    uint32_t b = ims_reg_binding(&svc->reg);
+    bool can_send = svc->access_ok && svc->seen_wanted;
+
+    if (s->state != IMS_REGSUB_NONE && s->binding != b) {
+        ims_sip_engine_abandon(svc->engine, on_subscribe_response);
+        ims_regsub_end(s);
+        LOG_INF(IMS, "IMS reg event subscription ended locally: its "
+                "registration is %s", b ? "replaced" : "gone");
+    }
+    switch (ims_regsub_tick(s, can_send, now_ms())) {
+    case IMS_REGSUB_EV_SEND:
+        send_subscribe(svc);
+        break;
+    case IMS_REGSUB_EV_ENDED:
+        ims_sip_engine_abandon(svc->engine, on_subscribe_response);
+        LOG_INF(IMS, "IMS reg event subscription expired: a new one at the "
+                "next registration");
+        break;
+    default:
+        break;
+    }
+    if (can_send && svc->reg.state == IMS_REG_REGISTERED &&
+        ims_regsub_may_start(s, b))
+        start_subscription(svc, b);
 }
 
 /* The end of the UE's RP-ACK or RP-ERROR MESSAGE. */
@@ -943,6 +1163,10 @@ static void publish_registered(struct ims_service *svc)
     svc->info.next_attempt_ms = next_attempt;
     svc->info.wanted = svc->seen_wanted;
     svc->info.wanted_gen = svc->seen_wanted_gen;
+    svc->info.regsub_active = svc->sub.state == IMS_REGSUB_ACTIVE ||
+                              svc->sub.state == IMS_REGSUB_REFRESHING;
+    svc->info.regsub_refusals = svc->sub.refusals;
+    svc->info.regsub_last_status = svc->sub.last_status;
     pthread_mutex_unlock(&svc->lock);
 }
 
@@ -1045,6 +1269,10 @@ static uint64_t sleep_budget(struct ims_service *svc, int engine_ms,
     if (engine_ms >= 0)
         budget = (uint64_t)engine_ms;
     if (ims_reg_next_deadline(&svc->reg, &deadline))
+        budget = deadline > now ? (deadline - now < budget ? deadline - now : budget)
+                                : 0;
+    /* The reg event subscription's refresh and expiry. */
+    if (ims_regsub_next_deadline(&svc->sub, &deadline))
         budget = deadline > now ? (deadline - now < budget ? deadline - now : budget)
                                 : 0;
     /* The recycle's time (the N4 back-off's end). */
@@ -1409,6 +1637,8 @@ static void worker_cycle(struct ims_service *svc, uint64_t budget_ms,
     apply_loss(svc, stopping);
     if (!stopping && ims_reg_tick(&svc->reg, now_ms()) == IMS_REG_EV_SEND)
         send_register(svc);
+    if (!stopping)
+        regsub_step(svc);
 
     for (;;) {
         pthread_mutex_lock(&svc->lock);
@@ -1585,6 +1815,7 @@ int ims_service_init(struct ims_service **out,
     ims_reg_set_max_refresh(&svc->reg, cfg->ims.max_refresh_interval_s);
     ims_reg_seed(&svc->reg, retry_seed(svc));
     ims_levels_init(&svc->levels, 0, 0, retry_seed(svc));
+    ims_regsub_init(&svc->sub);
     /* Available until the bridge says otherwise. 5GMM normal service is
      * not assumed: as the bridge's own first view, it holds once the bridge
      * pushes it (before that, the recovery levels count no cycle). */
