@@ -2308,6 +2308,62 @@ static void test_coalesced_pdu_release_drops_binding(void)
     printf("test_coalesced_pdu_release_drops_binding: ok\n");
 }
 
+/*
+ * MESSAGEs in flight when the transport is rebound (to another P-CSCF, or
+ * from a new address) are given up with their transactions: each MO SMS
+ * is failed to its frontend at once (not at Timer F, nor at the 40 s relay
+ * timer), never sent again, by the old path or the new one.
+ */
+static void test_messages_outstanding_at_rebind_fail_to_frontend(void)
+{
+    static struct sip_peer peer;
+    static const uint8_t new_ip[4] = {10, 60, 0, 9};
+    const struct peer_rule rules[] = {
+        { .method = "REGISTER", .act = PEER_ACT_ACCEPT },
+        { .method = "MESSAGE", .act = PEER_ACT_SILENT },
+    };
+    struct ims_service *svc = start_ab(&peer, false, rules, 2);
+    enum ims_sms_result res;
+    uint64_t t0;
+    uint32_t ref;
+
+    /* A P-CSCF switch (the list without A). */
+    assert(wait_until(is_registered, svc, 3000) == 0);
+    ref = submit_sms(svc);
+    while (peer_count(&peer, "MESSAGE") < 1)
+        ms_sleep(5);
+    t0 = test_now_ms();
+    peer_activate_list(&peer, k_b, 1, 2);
+    res = sms_result(svc, ref, 1000);
+    printf("  P-CSCF switch: the SMS in flight %s %lld ms after it\n",
+           res == IMS_SMS_RESULT_SEND_FAILED ? "failed" : "not failed",
+           (long long)(test_now_ms() - t0));
+    assert(res == IMS_SMS_RESULT_SEND_FAILED);
+    assert(test_now_ms() - t0 < 500);
+    assert(wait_until(is_registered, svc, 1000) == 0 && used_pcscf(svc, k_pb));
+    ms_sleep(3500);                     /* past the MESSAGE's Timer F */
+    assert(peer_count(&peer, "MESSAGE") == 1 &&
+           peer_count_to(&peer, "MESSAGE", k_pb) == 0);
+    finish(svc);
+
+    /* A new address. */
+    svc = start_ab(&peer, false, rules, 2);
+    assert(wait_until(is_registered, svc, 3000) == 0);
+    ref = submit_sms(svc);
+    while (peer_count(&peer, "MESSAGE") < 1)
+        ms_sleep(5);
+    t0 = test_now_ms();
+    memcpy(peer.ue_ip, new_ip, 4);
+    peer_activate_list(&peer, k_ab, 2, 1);
+    assert(sms_result(svc, ref, 1000) == IMS_SMS_RESULT_SEND_FAILED);
+    assert(test_now_ms() - t0 < 500);
+    assert(wait_until(is_registered, svc, 1000) == 0);
+    ms_sleep(3500);
+    assert(peer_count(&peer, "MESSAGE") == 1);
+    finish(svc);
+    printf("test_messages_outstanding_at_rebind_fail_to_frontend: ok\n");
+}
+
 /* RECOVERY_TESTS="name,name": only those (a reproduction, one at a time). */
 static bool selected(const char *name)
 {
@@ -2376,6 +2432,7 @@ int main(void)
     RUN(test_pcscf_change_reregisters_to_new);
     RUN(test_pcscf_list_change_keeping_current_does_nothing);
     RUN(test_coalesced_pdu_release_drops_binding);
+    RUN(test_messages_outstanding_at_rebind_fail_to_frontend);
     printf("ims_sip_recovery_test: OK\n");
     return 0;
 }

@@ -564,6 +564,40 @@ fail:
 }
 
 /*
+ * The MESSAGE transactions in flight are given up (the transport rebound
+ * to another address or P-CSCF, the flow failed, the session gone): none
+ * is sent again, and none is lost silently. An MO SMS is failed to its
+ * frontend at once, as a send failure, rather than at its relay timer. The
+ * UE's own RP-ACK or RP-ERROR has no frontend to tell: it is logged; the
+ * SC, never confirmed, delivers the SMS again. Returns the MO SMS failed.
+ */
+static int give_up_messages(struct ims_service *svc, const char *why)
+{
+    int sms = 0, answers = 0;
+
+    pthread_mutex_lock(&svc->lock);
+    for (int i = 0; i < IMS_SMS_QUEUE_SIZE; i++) {
+        if (svc->mo_ctx[i].used &&
+            ims_sms_tracker_mark_reference(&svc->sms_tracker,
+                                           svc->mo_ctx[i].reference,
+                                           IMS_SMS_RESULT_SEND_FAILED))
+            sms++;
+        if (svc->rp_ctx[i].used)
+            answers++;
+    }
+    if (sms)
+        ims_service_notify_locked(svc);
+    pthread_mutex_unlock(&svc->lock);
+    if (sms || answers)
+        LOG_WRN(IMS, "IMS %s: %d MO SMS failed to the host, %d RP answer%s "
+                "given up (the SC sends again)", why, sms, answers,
+                answers == 1 ? "" : "s");
+    memset(svc->mo_ctx, 0, sizeof(svc->mo_ctx));
+    memset(svc->rp_ctx, 0, sizeof(svc->rp_ctx));
+    return sms;
+}
+
+/*
  * The SIP transport from the IMS address to the P-CSCF the registration
  * uses (ims_reg_pcscf), rebound when either changed. Called from the worker
  * cycle, never from within a PJSIP callback: a rebinding gives up the
@@ -580,8 +614,7 @@ static int bind_transport(struct ims_service *svc)
         !memcmp(svc->tp_pcscf, pcscf, 4))
         return 0;
     /* Rebinding abandons outstanding transactions (see set_addresses). */
-    memset(svc->mo_ctx, 0, sizeof(svc->mo_ctx));
-    memset(svc->rp_ctx, 0, sizeof(svc->rp_ctx));
+    (void)give_up_messages(svc, "SIP transport rebound");
     svc->loss_pending = false;
     svc->tp_bound = false;
     if (ims_sip_engine_set_addresses(svc->engine, svc->bound.ipv4,
@@ -671,9 +704,8 @@ static void apply_pdu_state(struct ims_service *svc,
             LOG_INF(IMS, "IMS PDU gone: registration dropped");
         /* Calls end locally (state 6, audio STOP) before the transport goes. */
         ims_voice_end(svc, IMS_CALL_END_PDU_RELEASED);
+        (void)give_up_messages(svc, "PDU session gone");
         ims_sip_engine_cancel_all(svc->engine);
-        memset(svc->mo_ctx, 0, sizeof(svc->mo_ctx));
-        memset(svc->rp_ctx, 0, sizeof(svc->rp_ctx));
         svc->loss_pending = false;
         svc->flow_failed = false;
         ims_reg_reset(&svc->reg);
@@ -995,7 +1027,7 @@ static void apply_access(struct ims_service *svc,
  */
 static void stop_flow(struct ims_service *svc, bool stopping)
 {
-    int ended = 0;
+    int ended;
 
     if (!svc->flow_failed)
         return;
@@ -1003,20 +1035,8 @@ static void stop_flow(struct ims_service *svc, bool stopping)
     if (stopping)
         return;
     ims_voice_end(svc, IMS_CALL_END_FLOW_FAILED);
-    pthread_mutex_lock(&svc->lock);
-    for (int i = 0; i < IMS_SMS_QUEUE_SIZE; i++) {
-        if (svc->mo_ctx[i].used &&
-            ims_sms_tracker_mark_reference(&svc->sms_tracker,
-                                           svc->mo_ctx[i].reference,
-                                           IMS_SMS_RESULT_SEND_FAILED))
-            ended++;
-    }
-    if (ended)
-        ims_service_notify_locked(svc);
-    pthread_mutex_unlock(&svc->lock);
+    ended = give_up_messages(svc, "flow failed");
     ims_sip_engine_cancel_all(svc->engine);
-    memset(svc->mo_ctx, 0, sizeof(svc->mo_ctx));
-    memset(svc->rp_ctx, 0, sizeof(svc->rp_ctx));
     svc->loss_pending = false;
     LOG_INF(IMS, "IMS flow failed: its dialogs and transactions stopped with "
             "no further SIP, %d SMS failed, initial registration in %llu ms",
