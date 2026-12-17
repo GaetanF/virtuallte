@@ -1037,13 +1037,20 @@ static void test_pcm_socket_closed_on_end(void)
     uint32_t id;
     unsigned stops;
 #ifdef __linux__
-    static char dir[] = "/tmp/vlte-callend-XXXXXX";
-    static char sock_path[96];
+    /* Under TMPDIR when the socket's path fits sun_path from there, else
+     * under /tmp; everything made is removed at the end. */
+    static char dir[96];
+    static char sock_path[128];
+    const char *tmp = getenv("TMPDIR");
     struct sockaddr_un a = { .sun_family = AF_UNIX };
     int fd;
 
+    if (!tmp || !tmp[0] || strlen(tmp) > 48)
+        tmp = "/tmp";
+    snprintf(dir, sizeof(dir), "%s/vlte-callend-XXXXXX", tmp);
     assert(mkdtemp(dir));
     snprintf(sock_path, sizeof(sock_path), "%s/ue/audio.sock", dir);
+    assert(strlen(sock_path) < sizeof(a.sun_path));
     path = sock_path;
 #endif
     svc = start_audio(&peer, 600, path);
@@ -1090,12 +1097,17 @@ static void test_pcm_socket_closed_on_end(void)
     finish(svc);
 #ifdef __linux__
     {
-        char sub[128];
+        char sub[160];
 
+        /* The socket and the lock file the audio server keeps beside it
+         * (voice_audio.c: "<socket>.lock"), then the directories: nothing
+         * left behind. */
         unlink(sock_path);
+        snprintf(sub, sizeof(sub), "%s.lock", sock_path);
+        unlink(sub);
         snprintf(sub, sizeof(sub), "%s/ue", dir);
         rmdir(sub);
-        rmdir(dir);
+        assert(rmdir(dir) == 0);
     }
 #endif
     printf("test_pcm_socket_closed_on_end: ok\n");
