@@ -881,6 +881,10 @@ static void test_uri_equal_rfc3261(void)
         { "sip:a@h;lr", "sip:a@h;lr=1" },
         { "sip:a@h;x=1", "sip:a@h;x=2" },
         { "sip:a%40b@h", "sip:a@b@h" },
+        /* A reserved character is not its escape (rfc3261.txt:8584-8585). */
+        { "sip:a%3Bb@h", "sip:a;b@h" },
+        { "sip:a@h;x=%3D", "sip:a@h;x==" },
+        { "sip:a@h", "sip:a@h:0" },
         { "sip:a@h:5060", "sip:a@h:5061" },
         { "sip:a@h?x=1", "sip:a@h?x=2" },
         { "sip:a@h?x=1&y=2", "sip:a@h?x=1" },
@@ -1026,6 +1030,20 @@ static void test_match_our_contact(void)
     ims_regevent_match(&g_doc, OUR_AOR, "<>", &m);
     assert(m.found == IMS_REGEVENT_AOR_ABSENT);
     ims_regevent_match(&g_doc, OUR_AOR, "<sip:a@h", &m);
+    assert(m.found == IMS_REGEVENT_AOR_ABSENT);
+    /* A caller's string over 1024 bytes is no URI, even with a short
+     * one inside its brackets. */
+    b_reset();
+    b_add("<sip:001010000000001@10.45.0.2:5060>;p=");
+    b_rep('x', 1100);
+    expect_ok(R0 "<registration aor=\"" OUR_AOR "\" id=\"r\" state=\"active\">"
+              "<contact id=\"c\" state=\"active\" event=\"refreshed\">"
+              "<uri>sip:001010000000001@10.45.0.2:5060</uri></contact>"
+              "</registration></reginfo>", "refreshed");
+    ims_regevent_match(&g_doc, OUR_AOR, OUR_CONTACT, &m);
+    assert(m.found == IMS_REGEVENT_CONTACT_FOUND &&
+           m.event == IMS_REGEVENT_EV_REFRESHED);
+    ims_regevent_match(&g_doc, OUR_AOR, g_buf, &m);
     assert(m.found == IMS_REGEVENT_AOR_ABSENT);
     ims_regevent_match(NULL, OUR_AOR, OUR_CONTACT, &m);
     assert(m.found == IMS_REGEVENT_AOR_ABSENT);

@@ -1236,8 +1236,8 @@ static bool port_equal(const struct sip_uri *a, const struct sip_uri *b)
 {
     struct span x = a->port, y = b->port;
 
-    if (a->has_port != b->has_port)
-        return false;
+    /* An absent port is empty and a present one is not (sip_split): the
+     * lengths tell them apart. */
     while (x.len > 1 && x.s[0] == '0') {
         x.s++;
         x.len--;
