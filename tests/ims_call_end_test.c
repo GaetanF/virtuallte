@@ -632,6 +632,54 @@ static void test_call_ends_on_481(void)
 }
 
 /*
+ * The PRACK of an early dialog refused by the IMS uplink before it left
+ * (the RLS link lost at that moment, the IMS PDU session kept): no
+ * transaction failed (no Timer F, no answer), so nothing ends the call.
+ * It stays ALERTING, then becomes ACTIVE on the 200 to its INVITE.
+ */
+static void test_call_kept_on_local_prack_failure(void)
+{
+    static struct sip_peer peer;
+    struct ims_service *svc = start(&peer, 600);
+    struct ims_call_info c;
+    struct peer_msg inv, ack;
+    uint32_t id = 0;
+
+    assert(ims_service_call_dial(svc, "+33611223344", &id) == 0);
+    assert(peer_wait(&peer, "INVITE ", 2000, &inv) == 0);
+    peer_refuse(&peer, "PRACK", 1);
+    peer_respond(&peer, &inv, 183, "Session Progress",
+                 "Contact: <sip:remote@10.60.0.1:5060>\r\nRequire: 100rel\r\n"
+                 "RSeq: 1\r\n", "application/sdp",
+                 (const uint8_t *)k_sdp_sendrecv, strlen(k_sdp_sendrecv));
+    assert(call_in_state(svc, id, IMS_CALL_ALERTING, 1000, NULL));
+    {
+        uint64_t end = test_now_ms() + 1000;
+
+        while (peer_refused(&peer) < 1) {
+            assert(test_now_ms() < end);
+            ms_sleep(5);
+        }
+    }
+    ms_sleep(500);
+    assert(find_call(svc, id, &c));
+    printf("  PRACK refused locally: call state %d (%s), BYE %d, CANCEL %d, "
+           "PRACK at the peer %d\n", c.state,
+           ims_call_end_reason_name(c.end_reason), peer_bye_count(&peer),
+           peer_count(&peer, "CANCEL"), peer_count(&peer, "PRACK"));
+    assert(c.state == IMS_CALL_ALERTING && c.end_reason == IMS_CALL_END_NONE);
+    assert(peer_bye_count(&peer) == 0 && peer_count(&peer, "CANCEL") == 0);
+    peer_respond(&peer, &inv, 200, "OK",
+                 "Contact: <sip:remote@10.60.0.1:5060>\r\n", "application/sdp",
+                 (const uint8_t *)k_sdp_sendrecv, strlen(k_sdp_sendrecv));
+    assert(peer_wait(&peer, "ACK ", 2000, &ack) == 0);
+    assert(call_in_state(svc, id, IMS_CALL_ACTIVE, 1000, NULL));
+    assert(peer_count(&peer, "INVITE") == 1);
+    finish(svc);
+    printf("test_call_kept_on_local_prack_failure: ok\n");
+}
+
+/*
  * The INVITE that would make the dialog is the call set-up, not a request
  * of the dialog: unanswered (Timer B) or answered 408, the call is
  * released "not_established" with the status (408), not as a dialog's
@@ -1188,6 +1236,7 @@ int main(void)
     RUN(test_call_ends_on_408);
     RUN(test_call_ends_on_481);
     RUN(test_call_setup_failure_is_not_a_dialog_end);
+    RUN(test_call_kept_on_local_prack_failure);
     RUN(test_mbim_voice_call_end_reason);
     RUN(test_pcm_socket_closed_on_end);
     RUN(test_call_kept_on_silence_10min_virtual);

@@ -6,6 +6,7 @@
  * (stack garbage there once made every worker cycle look like a change).
  */
 #include "../src/ims_service/ims_call.h"
+#include "../src/ims_service/ims_sip_engine.h"
 
 #include <assert.h>
 #include <stdio.h>
@@ -158,8 +159,39 @@ static void test_end_reason_mapping(void)
     assert(!ims_call_end_is_local((enum ims_call_end_reason)99));
 }
 
+/*
+ * How the end of a request of the UE in a dialog reads for the call
+ * (RFC 3261 §8.1.3.1, rfc3261.txt:2330-2335; §12.2.1.2, 4182-4184 and
+ * 4207-4214): a timeout is a 408 and terminates the dialog; a 408 or 481
+ * received does too; a fatal transport error is a 503, which ends no
+ * dialog; a send refused before it left is no transaction failure at all,
+ * nor is a transaction the UE gave up itself.
+ */
+static void test_dialog_end_reason_by_outcome(void)
+{
+    assert(ims_call_dialog_end_reason(IMS_SIP_OUTCOME_TIMEOUT, 0) ==
+           IMS_CALL_END_DIALOG_TIMEOUT);
+    assert(ims_call_dialog_end_reason(IMS_SIP_OUTCOME_RESPONSE, 408) ==
+           IMS_CALL_END_DIALOG_408);
+    assert(ims_call_dialog_end_reason(IMS_SIP_OUTCOME_RESPONSE, 481) ==
+           IMS_CALL_END_DIALOG_481);
+    assert(ims_call_dialog_end_reason(IMS_SIP_OUTCOME_RESPONSE, 503) ==
+           IMS_CALL_END_NONE);
+    assert(ims_call_dialog_end_reason(IMS_SIP_OUTCOME_RESPONSE, 200) ==
+           IMS_CALL_END_NONE);
+    assert(ims_call_dialog_end_reason(IMS_SIP_OUTCOME_TRANSPORT, 0) ==
+           IMS_CALL_END_NONE);
+    assert(ims_call_dialog_end_reason(IMS_SIP_OUTCOME_LOCAL, 0) ==
+           IMS_CALL_END_NONE);
+    assert(ims_call_dialog_end_reason(IMS_SIP_OUTCOME_ABANDONED, 0) ==
+           IMS_CALL_END_NONE);
+    assert(ims_call_dialog_end_reason(IMS_SIP_OUTCOME_NONE, 0) ==
+           IMS_CALL_END_NONE);
+}
+
 int main(void)
 {
+    test_dialog_end_reason_by_outcome();
     test_list_equality();
     test_numbers();
     test_end_reason_mapping();

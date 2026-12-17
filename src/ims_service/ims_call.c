@@ -170,8 +170,9 @@ static void release(struct ims_call_mgr *mgr, struct ims_call *c,
  * without an answer or with a 408 or 481: RFC 3261 §12.2.1.2,
  * rfc3261.txt:4207-4211, "the UAC SHOULD terminate the dialog", also "if
  * no response at all is received", a timeout being "treated as a 408"
- * (4182-4184). Not the INVITE that makes the dialog (its end is the call
- * set-up's), not a CANCEL (a 481 to it ends the transaction only), not the
+ * (4182-4184); not a transport error, a local send failure or a
+ * transaction the UE gave up (ims_call_dialog_end_reason). Not the INVITE
+ * that makes the dialog (its end is the call set-up's), not a CANCEL (a 481 to it ends the transaction only), not the
  * UE's own BYE (the call already ends for its own reason).
  */
 static enum ims_call_end_reason dialog_failure(struct ims_call_mgr *mgr,
@@ -191,13 +192,7 @@ static enum ims_call_end_reason dialog_failure(struct ims_call_mgr *mgr,
         (tsx->method.id == PJSIP_INVITE_METHOD && !c->was_active) ||
         !ims_sip_tsx_result(mgr->eng, tsx, e, &res, &view))
         return IMS_CALL_END_NONE;
-    if (res.outcome != IMS_SIP_OUTCOME_RESPONSE)
-        return IMS_CALL_END_DIALOG_TIMEOUT;
-    if (res.status == PJSIP_SC_REQUEST_TIMEOUT)
-        return IMS_CALL_END_DIALOG_408;
-    if (res.status == PJSIP_SC_CALL_TSX_DOES_NOT_EXIST)
-        return IMS_CALL_END_DIALOG_481;
-    return IMS_CALL_END_NONE;
+    return ims_call_dialog_end_reason(res.outcome, res.status);
 }
 
 /*

@@ -8,6 +8,7 @@
 #include <string.h>
 
 #include "ims_call.h"
+#include "ims_sip_engine.h"
 
 /* ------------------------------------------------------------------------ */
 /* numbers, URIs, lists                                                      */
@@ -170,4 +171,25 @@ uint32_t ims_call_end_cause(enum ims_call_end_reason r, uint32_t sip_status)
 bool ims_call_end_is_local(enum ims_call_end_reason r)
 {
     return known(r) && k_reasons[r].local;
+}
+
+/*
+ * RFC 3261 §8.1.3.1 (rfc3261.txt:2330-2335): a timeout "MUST be treated as
+ * if a 408 ... has been received", a fatal transport error "as a 503".
+ * §12.2.1.2 (4207-4211) terminates the dialog on a 408 or 481, or when no
+ * response at all is received: so on a timeout, never on a 503. A send
+ * refused before it left is no transaction failure (nothing was sent),
+ * and a transaction the UE ended itself says nothing about the dialog.
+ */
+enum ims_call_end_reason ims_call_dialog_end_reason(int outcome, int status)
+{
+    if (outcome == IMS_SIP_OUTCOME_TIMEOUT)
+        return IMS_CALL_END_DIALOG_TIMEOUT;
+    if (outcome != IMS_SIP_OUTCOME_RESPONSE)
+        return IMS_CALL_END_NONE;
+    if (status == 408)
+        return IMS_CALL_END_DIALOG_408;
+    if (status == 481)
+        return IMS_CALL_END_DIALOG_481;
+    return IMS_CALL_END_NONE;
 }

@@ -54,8 +54,11 @@ enum ims_call_end_reason {
     /* A re-REGISTER's Timer F stopped the flow's dialogs (TS 24.229
      * §5.1.1.4.1): no further SIP for them. 38. */
     IMS_CALL_END_FLOW_FAILED,
-    /* A request of the UE in the dialog got no answer (Timer B or F, or a
-     * transport error): treated as a 408 (RFC 3261 §12.2.1.2). */
+    /* A request of the UE in the dialog got no answer: its transaction
+     * timed out (Timer B or F), which RFC 3261 §8.1.3.1 and §12.2.1.2 treat
+     * as a 408. Not a transport error (a 503 by §8.1.3.1, which ends no
+     * dialog), not a send refused before it left, not a transaction the UE
+     * gave up itself: none of those ends the call. */
     IMS_CALL_END_DIALOG_TIMEOUT,
     /* A request of the UE in the dialog was answered 408 or 481 (RFC 3261
      * §12.2.1.2). */
@@ -77,6 +80,12 @@ uint32_t ims_call_end_cause(enum ims_call_end_reason r, uint32_t sip_status);
 /* Whether an end with that reason sends nothing for the call (no BYE, no
  * CANCEL): its flow, its address or its PDU session is gone. */
 bool ims_call_end_is_local(enum ims_call_end_reason r);
+/* How the end of a request of the UE in a call's dialog (not the INVITE
+ * that makes it) reads for the call: DIALOG_TIMEOUT for a timeout,
+ * DIALOG_408 / DIALOG_481 for those responses, NONE for anything else
+ * (another response, a transport error, a local send failure, a
+ * transaction the UE gave up). `outcome` is an enum ims_sip_outcome. */
+enum ims_call_end_reason ims_call_dialog_end_reason(int outcome, int status);
 
 enum ims_call_state {
     IMS_CALL_ACTIVE = 0,
