@@ -5161,6 +5161,134 @@ static void test_connect_while_t3502_sends_nothing(void)
                                        false);
 }
 
+/* The IMS session released by the UE and established again. */
+static bool ims_recycled(const struct loopback *lb)
+{
+    return lb->releases >= 1 && lb->ims_requests >= 2 && lb->ims;
+}
+
+struct n4_run {
+    struct loopback lb;
+    struct ue_engine_snapshot before, after;
+    int regs, deregs, internet_requests;
+    struct ims_service_reg_info info;
+};
+
+/*
+ * The IMS recovery's last level through the bridge: the IMS session's two
+ * P-CSCFs answer every REGISTER 305 (each left at once), so two full
+ * cycles end in a second with the session valid; the service asks the
+ * bridge for the recycle, the UE releases the IMS session and establishes
+ * it again, and the registration that follows is accepted. `r` holds what
+ * the engine and the core saw before and after.
+ */
+static void n4_through_the_bridge(struct n4_run *r)
+{
+    static struct sip_peer peer;
+    static const uint8_t list2[2][4] = { { 10, 0, 0, 9 }, { 10, 0, 0, 10 } };
+    static const uint8_t ue_ims_ip[4] = { 10, 0, 0, 1 };
+    struct loopback *lb = &r->lb;
+
+    memset(r, 0, sizeof(*r));
+    lb->seq = 1;
+    lb->sub = &default_subscriber;
+    lb->auth_failure_cause = -1;
+    peer_init_detached(&peer, ims_peer_deliver, lb);
+    memcpy(peer.ue_ip, ue_ims_ip, 4);
+    memcpy(peer.pcscf_ip, list2[0], 4);
+    peer_script(&peer, &(struct peer_rule){ .method = "REGISTER", .count = 4,
+                                             .act = PEER_ACT_RESPOND,
+                                             .code = 305,
+                                             .contact = "<sip:10.99.0.9:5060;lr>" });
+    peer_script(&peer, &(struct peer_rule){ .method = "REGISTER",
+                                             .act = PEER_ACT_ACCEPT,
+                                             .expires_s = 3600 });
+    lb->ims_peer = &peer;
+    /* A short retry delay (taken by the registration at its start). */
+    ims_reg_test_set_backoff(100, 1000);
+    start_ue(lb, NULL);
+    ims_reg_test_set_backoff(0, 0);
+    assert(loopback_pump(lb, 10000, both_up));
+    assert(snapshot_matches(UE_SM_ACTIVE, &r->before));
+    for (int i = 0; i < 100 && !r->before.ims_pdu_active; i++) {
+        (void)loopback_pump(lb, 20, NULL);
+        assert(state_bridge_get_snapshot(&r->before) == 0);
+    }
+    assert(r->before.ims_pdu_active);
+    r->regs = lb->registration_requests;
+    r->deregs = lb->dereg_requests;
+    r->internet_requests = lb->internet_requests;
+    send_mod_command_pcscfs(lb, list2, 2);
+    assert(loopback_pump(lb, 10000, ims_recycled));
+    for (int i = 0; i < 200; i++) {
+        assert(state_bridge_get_snapshot(&r->after) == 0);
+        if (r->after.ims_pdu_active &&
+            r->after.ims_session_gen == r->before.ims_session_gen + 1)
+            break;
+        (void)loopback_pump(lb, 20, NULL);
+    }
+    assert(r->after.ims_pdu_active &&
+           r->after.ims_session_gen == r->before.ims_session_gen + 1);
+    /* The new session's P-CSCFs, and its registration. */
+    send_mod_command_pcscfs(lb, list2, 2);
+    assert(loopback_pump(lb, 5000, ims_registered_on_bridge));
+    assert(state_bridge_get_snapshot(&r->after) == 0);
+    r->info = ims_info();
+    printf("  N4 through the bridge: %d REGISTERs answered 305, %d IMS "
+           "release(s), IMS session generation %u -> %u, recycle count %u\n",
+           peer_answered(&peer, "REGISTER", 305), lb->releases,
+           (unsigned)r->before.ims_session_gen,
+           (unsigned)r->after.ims_session_gen, r->info.levels.c4);
+    assert(peer_answered(&peer, "REGISTER", 305) == 4);
+    assert(lb->releases == 1 && lb->ims_requests == 2);
+    assert(r->info.levels.c4 == 1 && r->info.levels.level == IMS_LEVEL_NONE);
+    lb->ims_peer = NULL;
+    state_bridge_shutdown_default();
+    close(lb->fd);
+}
+
+/*
+ * N4 never touches the Internet session: no release, no new request on
+ * its PSI, the same session, its generation, its address configuration,
+ * the host's wish and no 5GSM rejection or back-off of its own.
+ */
+static void test_internet_untouched_on_n4(void)
+{
+    static struct n4_run r;
+
+    n4_through_the_bridge(&r);
+    assert(r.lb.internet && r.lb.internet_est == 1 &&
+           r.lb.internet_requests == r.internet_requests);
+    assert(r.after.sm_state == UE_SM_ACTIVE &&
+           r.after.host_session_gen == r.before.host_session_gen &&
+           r.after.session_id == r.before.session_id &&
+           r.after.host_ip_gen == r.before.host_ip_gen &&
+           r.after.host_desired == r.before.host_desired &&
+           !strcmp(r.after.active_dnn, r.before.active_dnn));
+    assert(r.after.sm_last_reject_cause_code ==
+           r.before.sm_last_reject_cause_code);
+    printf("  the Internet session untouched by the IMS recycle ok\n");
+}
+
+/*
+ * The IMS asks the engine for the recycle only: no 5GMM procedure follows
+ * (no Registration Request, no Deregistration Request, the registration
+ * attempt unchanged, still registered in normal service).
+ */
+static void test_no_nas_from_ims(void)
+{
+    static struct n4_run r;
+
+    n4_through_the_bridge(&r);
+    assert(r.lb.registration_requests == r.regs &&
+           r.lb.dereg_requests == r.deregs);
+    assert(r.after.mm_state == UE_MM_REGISTERED_HOME &&
+           r.after.mm_substate == UE_MM_SUB_NORMAL_SERVICE &&
+           r.after.mm_registration_attempt_id ==
+               r.before.mm_registration_attempt_id);
+    printf("  no 5GMM procedure from the IMS recovery ok\n");
+}
+
 /* The IMS tests, by name: AUTONOMOUS_TESTS="name,name" runs only those
  * (one reproduction at a time); unset, main runs everything. */
 static const struct {
@@ -5173,6 +5301,8 @@ static const struct {
     IMS_TEST(test_pcscf_list_pushed_with_generation),
     IMS_TEST(test_refresh_in_idle_triggers_sr),
     IMS_TEST(test_request_in_flight_outlasting_timer_f_invalidates),
+    IMS_TEST(test_internet_untouched_on_n4),
+    IMS_TEST(test_no_nas_from_ims),
 #undef IMS_TEST
 };
 
@@ -5246,6 +5376,8 @@ int main(void)
     test_pcscf_list_pushed_with_generation();
     test_refresh_in_idle_triggers_sr();
     test_request_in_flight_outlasting_timer_f_invalidates();
+    test_internet_untouched_on_n4();
+    test_no_nas_from_ims();
     test_session_end_origin_published();
     test_pdu_status_end_is_the_networks();
     test_network_deregistration_end_is_the_networks();

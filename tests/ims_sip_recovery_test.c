@@ -44,6 +44,10 @@ static const struct ims_sip_test_timers k_timers = {
 #define FIRST_RETRY_MIN_MS (TEST_BACKOFF_BASE_MS)
 #define FIRST_RETRY_MAX_MS (2 * TEST_BACKOFF_BASE_MS)
 
+/* The retry delay start() gives the service (a test may shorten it). */
+static uint32_t g_backoff_base_ms = TEST_BACKOFF_BASE_MS;
+static uint32_t g_backoff_max_ms = TEST_BACKOFF_MAX_MS;
+
 /* When the last loss was seen (wait_lost, answer_loses). */
 static uint64_t g_lost_at;
 
@@ -88,7 +92,7 @@ static struct ims_service *start(struct sip_peer *peer, bool voice,
     struct ims_service *svc;
 
     ims_sip_engine_test_set_timers(&k_timers);
-    ims_reg_test_set_backoff(TEST_BACKOFF_BASE_MS, TEST_BACKOFF_MAX_MS);
+    ims_reg_test_set_backoff(g_backoff_base_ms, g_backoff_max_ms);
     assert(ue_instance_config_set_defaults(&cfg) == 0);
     cfg.voice.enabled = voice;
     /* The subscriber of aka_test_vectors.h, for the tests that challenge. */
@@ -2489,6 +2493,204 @@ static void test_n1_n2_continue_during_n3(void)
     printf("test_n1_n2_continue_during_n3: ok\n");
 }
 
+/*
+ * The engine's side of the recycle, as the state bridge's callback: what
+ * it answers (in turn, the last one repeated), how often it was asked, the
+ * REGISTERs the peer had seen then, and whether the service lock was held.
+ */
+static struct {
+    pthread_mutex_t lock;
+    int answers[4];
+    int n_answers;
+    int calls;
+    int regs_at[16];
+    bool under_lock;
+    struct sip_peer *peer;
+} g_rc = { .lock = PTHREAD_MUTEX_INITIALIZER };
+
+static int fake_recycle(void *ud)
+{
+    struct ims_service *svc = ud;
+    int rc, k;
+
+    /* The worker calls with no IMS lock held: taking it must succeed. */
+    if (pthread_mutex_trylock(&svc->lock) != 0)
+        g_rc.under_lock = true;
+    else
+        pthread_mutex_unlock(&svc->lock);
+    pthread_mutex_lock(&g_rc.lock);
+    k = g_rc.calls < g_rc.n_answers ? g_rc.calls : g_rc.n_answers - 1;
+    rc = g_rc.answers[k];
+    if (g_rc.calls < 16)
+        g_rc.regs_at[g_rc.calls] = g_rc.peer ? peer_count(g_rc.peer, "REGISTER")
+                                             : -1;
+    g_rc.calls++;
+    pthread_mutex_unlock(&g_rc.lock);
+    return rc;
+}
+
+static int recycle_calls(void)
+{
+    int n;
+
+    pthread_mutex_lock(&g_rc.lock);
+    n = g_rc.calls;
+    pthread_mutex_unlock(&g_rc.lock);
+    return n;
+}
+
+static int recycle_asked(void *ud)
+{
+    return recycle_calls() >= *(int *)ud;
+}
+
+/*
+ * A service on a short retry delay (base 100 ms, at most 1 s) whose two
+ * P-CSCFs answer every REGISTER 305: a full cycle every second at most.
+ * The recycle callback answers `answers` in turn.
+ */
+static struct ims_service *start_n4(struct sip_peer *peer, const int *answers,
+                                    int n)
+{
+    struct ims_service *svc;
+
+    g_backoff_base_ms = 100;
+    g_backoff_max_ms = 1000;
+    svc = start_scripted(peer, false, k_all_305, 1);
+    g_backoff_base_ms = TEST_BACKOFF_BASE_MS;
+    g_backoff_max_ms = TEST_BACKOFF_MAX_MS;
+    pthread_mutex_lock(&g_rc.lock);
+    memset(g_rc.answers, 0, sizeof(g_rc.answers));
+    memcpy(g_rc.answers, answers, (size_t)n * sizeof(int));
+    g_rc.n_answers = n;
+    g_rc.calls = 0;
+    g_rc.under_lock = false;
+    g_rc.peer = peer;
+    pthread_mutex_unlock(&g_rc.lock);
+    ims_service_set_recycle_callback(svc, fake_recycle, svc);
+    return svc;
+}
+
+/*
+ * Two full cycles of P-CSCF failures (305) with the session valid: one
+ * recycle asked, from the worker with the service lock free; accepted, it
+ * counts and arms the N4 back-off; nothing more is asked meanwhile.
+ */
+static void test_n4_never_under_svc_lock(void)
+{
+    static struct sip_peer peer;
+    const int ok[] = { 0 };
+    struct ims_service *svc = start_n4(&peer, ok, 1);
+    struct ims_service_reg_info i;
+    int one = 1;
+
+    peer_activate_list(&peer, k_ab, 2, 1);
+    assert(wait_until(recycle_asked, &one, 3000) == 0);
+    ms_sleep(100);
+    i = info(svc);
+    printf("  recycle asked after %d REGISTERs (2 cycles of A and B), "
+           "level %s c3=%u c4=%u\n", g_rc.regs_at[0],
+           ims_level_name(i.levels.level), i.levels.c3, i.levels.c4);
+    assert(g_rc.regs_at[0] == 4 && !g_rc.under_lock);
+    assert(i.levels.level == IMS_LEVEL_N4 && i.levels.c4 == 1 &&
+           i.levels.recycle_not_before_ms > 0);
+    /* The cycles go on (nothing released the session here): none asks
+     * again within the back-off (30 s at least). */
+    assert(register_count_at_least(&peer, 8, 3000) == 0);
+    assert(recycle_calls() == 1);
+    finish(svc);
+    printf("test_n4_never_under_svc_lock: ok\n");
+}
+
+/*
+ * The engine busy, then with nothing to recycle: waits. Nothing counted,
+ * no back-off, and never asked again by time alone: once at the end of
+ * each following cycle, until accepted.
+ */
+static void test_n4_ebusy_enotconn_are_waits(void)
+{
+    static struct sip_peer peer;
+    const int answers[] = { -EBUSY, -ENOTCONN, 0 };
+    struct ims_service *svc = start_n4(&peer, answers, 3);
+    struct ims_service_reg_info i;
+    int two = 2, three = 3;
+
+    peer_activate_list(&peer, k_ab, 2, 1);
+    assert(wait_until(recycle_asked, &two, 4000) == 0);
+    i = info(svc);
+    assert(i.levels.c4 == 0 && i.levels.recycle_not_before_ms == 0 &&
+           i.levels.level == IMS_LEVEL_N3);
+    assert(wait_until(recycle_asked, &three, 4000) == 0);
+    ms_sleep(100);
+    i = info(svc);
+    printf("  asked at REGISTERs %d, %d, %d: busy, nothing to recycle, "
+           "accepted; c4=%u\n", g_rc.regs_at[0], g_rc.regs_at[1],
+           g_rc.regs_at[2], i.levels.c4);
+    assert(g_rc.regs_at[1] == g_rc.regs_at[0] + 2 &&
+           g_rc.regs_at[2] == g_rc.regs_at[1] + 2);
+    assert(i.levels.c4 == 1 && i.levels.level == IMS_LEVEL_N4);
+    assert(!g_rc.under_lock);
+    finish(svc);
+    printf("test_n4_ebusy_enotconn_are_waits: ok\n");
+}
+
+/* A refused recycle is asked again at the next cycle's end, never before:
+ * one full cycle (two REGISTERs) between two requests. */
+static void test_ebusy_reevaluated_at_next_n2_cycle_end(void)
+{
+    static struct sip_peer peer;
+    const int busy[] = { -EBUSY };
+    struct ims_service *svc = start_n4(&peer, busy, 1);
+    int four = 4;
+
+    peer_activate_list(&peer, k_ab, 2, 1);
+    assert(wait_until(recycle_asked, &four, 6000) == 0);
+    printf("  busy each time, asked at REGISTERs %d %d %d %d\n",
+           g_rc.regs_at[0], g_rc.regs_at[1], g_rc.regs_at[2], g_rc.regs_at[3]);
+    for (int k = 0; k < 4; k++)
+        assert(g_rc.regs_at[k] == 4 + 2 * k);
+    assert(info(svc).levels.c4 == 0);
+    finish(svc);
+    printf("test_ebusy_reevaluated_at_next_n2_cycle_end: ok\n");
+}
+
+/*
+ * IMS no longer wanted (what disabling it does to the service: the IMS PDU
+ * session goes) after one counted cycle: the levels reset with it, and no
+ * recycle is ever asked, also after the time the next cycle would have
+ * ended. A service with IMS disabled has no worker at all.
+ */
+static void test_disabled_ims_no_recycle(void)
+{
+    static struct sip_peer peer;
+    const int ok[] = { 0 };
+    struct ims_service *svc = start_n4(&peer, ok, 1);
+    struct ue_instance_config cfg;
+    struct ims_service *off;
+    struct ims_service_reg_info i;
+
+    peer_activate_list(&peer, k_ab, 2, 1);
+    assert(register_count_at_least(&peer, 2, 1000) == 0);
+    ms_sleep(50);
+    assert(info(svc).levels.c3 == 1);
+    ims_service_set_pdu_active(svc, false, NULL, false, NULL);
+    ms_sleep(2500);
+    i = info(svc);
+    assert(recycle_calls() == 0 && peer_count(&peer, "REGISTER") == 2);
+    assert(i.levels.level == IMS_LEVEL_NONE && i.levels.c3 == 0);
+    finish(svc);
+
+    assert(ue_instance_config_set_defaults(&cfg) == 0);
+    cfg.ims.enabled = false;
+    assert(ims_service_init(&off, &cfg) == 0);
+    assert(!ims_service_enabled(off));
+    ims_service_set_recycle_callback(off, fake_recycle, off);
+    ms_sleep(100);
+    assert(recycle_calls() == 0);
+    ims_service_destroy(off);
+    printf("test_disabled_ims_no_recycle: ok\n");
+}
+
 /* RECOVERY_TESTS="name,name": only those (a reproduction, one at a time). */
 static bool selected(const char *name)
 {
@@ -2561,6 +2763,10 @@ int main(void)
     RUN(test_restoration_list_all_barred_waits);
     RUN(test_new_ip_all_barred_waits);
     RUN(test_n1_n2_continue_during_n3);
+    RUN(test_n4_never_under_svc_lock);
+    RUN(test_n4_ebusy_enotconn_are_waits);
+    RUN(test_ebusy_reevaluated_at_next_n2_cycle_end);
+    RUN(test_disabled_ims_no_recycle);
     printf("ims_sip_recovery_test: OK\n");
     return 0;
 }

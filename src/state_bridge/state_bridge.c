@@ -387,6 +387,23 @@ static int bridge_submit(struct state_bridge *b, struct bridge_command *cmd)
 }
 
 /*
+ * The IMS recovery's last level (IMS worker, no IMS lock held): the IMS PDU
+ * session released and established again, run as a command on this
+ * bridge's engine thread. Nothing else of the engine is asked for.
+ */
+static int bridge_ims_recycle_cb(void *ud)
+{
+    struct state_bridge *b = ud;
+    struct bridge_command cmd = { .type = BRIDGE_IMS_RECYCLE };
+    int rc = bridge_submit(b, &cmd);
+
+    LOG_INF(SBRG, "IMS recovery asked for the IMS PDU session recycle: %s",
+            rc == 0 ? "accepted" : rc == -EBUSY ? "busy"
+            : rc == -ENOTCONN ? "nothing to recycle" : "refused");
+    return rc;
+}
+
+/*
  * Engine thread, engine_lock held: tick until the engine's own state is
  * stable (a tick may leave work for the next one: a request it set, a state
  * it entered), at most 8 times. True if anything changed.
@@ -1136,6 +1153,7 @@ int state_bridge_init_with_config(struct state_bridge **out_bridge,
     ims_service_set_tx_callback(bridge->ims, bridge_ims_ip_uplink_cb, bridge);
     ims_service_set_sms_downlink_callback(bridge->ims, bridge_sms_downlink_cb, bridge);
     ims_service_set_notify_callback(bridge->ims, bridge_ims_notify_cb, bridge);
+    ims_service_set_recycle_callback(bridge->ims, bridge_ims_recycle_cb, bridge);
     /* IMS-only: downlink IMS IP packets routed from the RLS rx thread. */
     ue_up_set_internal_downlink_callback(&bridge->engine.ctx.up,
                                          bridge_ims_ip_downlink_cb,

@@ -159,6 +159,9 @@ struct ims_service {
     void *sms_dl_cb_data;
     ims_service_notify_cb notify_cb;    /* svc->lock: ims_service_notify_locked */
     void *notify_cb_data;
+    /* Read under lock, called without it (it waits for the engine). */
+    ims_service_recycle_cb recycle_cb;
+    void *recycle_cb_data;
     struct ims_sms_tracker sms_tracker;
     struct ims_sms_item sms_queue[IMS_SMS_QUEUE_SIZE];
     int sms_head, sms_tail;
@@ -205,6 +208,7 @@ struct ims_service {
     /* The recovery levels, fed by the registration's failures and the
      * pushed facts; kept across IMS sessions (their N4 back-off is). */
     struct ims_levels levels;
+    bool recycle_nodev_logged;          /* -ENODEV said once */
 
     struct ims_voice voice;
 };

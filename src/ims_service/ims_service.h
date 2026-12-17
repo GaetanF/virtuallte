@@ -141,6 +141,18 @@ void ims_service_set_pdu_active(struct ims_service *svc,
 void ims_service_set_tx_callback(struct ims_service *svc,
                                  ims_service_tx_ip_cb cb,
                                  void *user_data);
+/*
+ * The recovery's last level asks for the IMS PDU session to be released
+ * and established again (the state bridge's recycle). Called on the IMS
+ * worker with no IMS lock held; it may wait for the engine. Returns 0 when
+ * accepted, -EBUSY (an IMS 5GSM procedure runs or a back-off blocks it)
+ * or -ENOTCONN (nothing to recycle): waits, asked again only after the
+ * next P-CSCF cycle's end or fact; -ENODEV: no engine.
+ */
+typedef int (*ims_service_recycle_cb)(void *user_data);
+void ims_service_set_recycle_callback(struct ims_service *svc,
+                                      ims_service_recycle_cb cb,
+                                      void *user_data);
 /* Called on an IMS thread, with the service lock held (it must only wake
  * someone, without blocking or calling back into the service), after a
  * change visible through ims_service_registered(),

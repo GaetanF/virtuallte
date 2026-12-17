@@ -97,6 +97,9 @@ static int engine_tx(const uint8_t *packet, size_t len, void *ud)
 
 static void send_register(struct ims_service *svc);
 static int bind_transport(struct ims_service *svc);
+static bool recycle_due(struct ims_service *svc, uint64_t now,
+                        uint64_t *at_ms, ims_service_recycle_cb *cb,
+                        void **ud);
 
 static const char *outcome_name(enum ims_sip_outcome o)
 {
@@ -875,7 +878,13 @@ static uint64_t retry_seed(const struct ims_service *svc)
 static uint64_t next_attempt_ms(struct ims_service *svc)
 {
     const struct ims_registration *reg = &svc->reg;
+    ims_service_recycle_cb cb;
+    void *ud;
+    uint64_t at;
 
+    /* The recycle due, later than now (the N4 back-off). */
+    if (recycle_due(svc, now_ms(), &at, &cb, &ud))
+        return at;
     if (reg->state != IMS_REG_BACKOFF || (reg->due && !reg->access))
         return 0;
     return reg->due ? reg->release_at_ms : reg->retry_at_ms;
@@ -925,6 +934,76 @@ static void publish_registered(struct ims_service *svc)
     pthread_mutex_unlock(&svc->lock);
 }
 
+/*
+ * The levels' recycle is due, at *at_ms (now or the N4 back-off's end):
+ * only with IMS enabled and someone to ask. Read by the sleep budget and
+ * served by recycle_serve(), whose answer clears it: a due time left in
+ * the past would make the budget 0 for good.
+ */
+static bool recycle_due(struct ims_service *svc, uint64_t now,
+                        uint64_t *at_ms, ims_service_recycle_cb *cb,
+                        void **ud)
+{
+    struct ims_level_facts f;
+
+    if (!svc->enabled)
+        return false;
+    pthread_mutex_lock(&svc->lock);
+    *cb = svc->recycle_cb;
+    *ud = svc->recycle_cb_data;
+    pthread_mutex_unlock(&svc->lock);
+    if (!*cb)
+        return false;
+    level_facts(svc, &f);
+    return ims_levels_decide(&svc->levels, &f, now, at_ms) ==
+           IMS_LEVEL_DO_RECYCLE;
+}
+
+static const char *recycle_answer(int rc)
+{
+    switch (rc) {
+    case 0:          return "accepted";
+    case -EBUSY:     return "busy (an IMS 5GSM procedure or a back-off)";
+    case -ENOTCONN:  return "nothing to recycle now";
+    case -ENODEV:    return "no engine";
+    }
+    return "refused";
+}
+
+/*
+ * N4: the one request to release the IMS PDU session and establish it again
+ * (TS 24.229 annex U, 24229a.txt:23745-23755), from the worker with no IMS
+ * lock held (the bridge waits for the engine). Its answer is the levels':
+ * accepted, the recycle count and its back-off; refused (busy, nothing to
+ * recycle), a wait: asked again only after the next cycle's end or fact.
+ * The IMS asks for nothing else of the engine: no 5GMM procedure, nothing
+ * of the Internet session.
+ */
+static void recycle_serve(struct ims_service *svc, bool stopping)
+{
+    ims_service_recycle_cb cb;
+    void *ud;
+    uint64_t now = now_ms(), at;
+    int rc;
+
+    if (stopping || !recycle_due(svc, now, &at, &cb, &ud) || at > now)
+        return;
+    LOG_INF(IMS, "IMS recovery N4: IMS PDU session release and "
+            "re-establishment asked (c3=%u, recycle %u)", svc->levels.c3,
+            svc->levels.c4 + 1);
+    rc = cb(ud);
+    if (rc == -ENODEV) {
+        if (!svc->recycle_nodev_logged)
+            LOG_WRN(IMS, "IMS recovery N4: no engine to ask for the IMS PDU "
+                    "session recycle");
+        svc->recycle_nodev_logged = true;
+    } else if (rc != 0) {
+        LOG_INF(IMS, "IMS recovery N4: recycle %s, waits for the next "
+                "P-CSCF cycle or fact", recycle_answer(rc));
+    }
+    ims_levels_on_recycle_result(&svc->levels, rc, now_ms());
+}
+
 /* Milliseconds the worker may sleep. */
 static uint64_t sleep_budget(struct ims_service *svc, int engine_ms,
                              uint64_t now)
@@ -944,6 +1023,16 @@ static uint64_t sleep_budget(struct ims_service *svc, int engine_ms,
     if (ims_reg_next_deadline(&svc->reg, &deadline))
         budget = deadline > now ? (deadline - now < budget ? deadline - now : budget)
                                 : 0;
+    /* The recycle's time (the N4 back-off's end). */
+    {
+        ims_service_recycle_cb cb;
+        void *ud;
+
+        if (recycle_due(svc, now, &deadline, &cb, &ud))
+            budget = deadline > now ? (deadline - now < budget ? deadline - now
+                                                               : budget)
+                                    : 0;
+    }
     deadline = ims_voice_budget(svc, now);
     if (deadline < budget)
         budget = deadline;
@@ -1233,6 +1322,8 @@ static void worker_cycle(struct ims_service *svc, uint64_t budget_ms,
         send_mo_sms(svc, &sms);
     }
 
+    /* Outside any IMS lock: it waits for the engine. */
+    recycle_serve(svc, stopping);
     publish_registered(svc);
     ims_voice_cycle(svc);
     pcscf_change_after_calls(svc, stopping);
@@ -1678,6 +1769,18 @@ void ims_service_set_notify_callback(struct ims_service *svc,
     pthread_mutex_lock(&svc->lock);
     svc->notify_cb = cb;
     svc->notify_cb_data = user_data;
+    pthread_mutex_unlock(&svc->lock);
+}
+
+void ims_service_set_recycle_callback(struct ims_service *svc,
+                                      ims_service_recycle_cb cb,
+                                      void *user_data)
+{
+    if (!svc)
+        return;
+    pthread_mutex_lock(&svc->lock);
+    svc->recycle_cb = cb;
+    svc->recycle_cb_data = user_data;
     pthread_mutex_unlock(&svc->lock);
 }
 
