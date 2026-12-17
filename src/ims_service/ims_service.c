@@ -430,17 +430,27 @@ static void on_subscribe_response(void *ud, const struct ims_sip_result *res,
                 refresh ? "refreshed" : "active", svc->sub.duration_s);
         break;
     case IMS_REGSUB_EV_FAILED:
-        /* A functional error of the request (its own class), never a loss
-         * of the registration by itself. */
-        LOG_WRN(IMS, "IMS SIP SUBSCRIBE (reg event) %s %d (%s): registration "
-                "kept, no new SUBSCRIBE %s", res->status ? "refused" : "ended",
+        /* A functional error of the request (its own class); its end lost
+         * the registration only when it is one of a request sent from the
+         * registered contact (Timer F, 503 without Retry-After, 504). */
+        LOG_WRN(IMS, "IMS SIP SUBSCRIBE (reg event) %s %d (%s): %s, no new "
+                "SUBSCRIBE %s", res->status ? "refused" : "ended",
                 res->status, outcome_name(res->outcome),
+                lost ? "registration lost (request from the registered "
+                       "contact)"
+                     : "registration kept",
                 ims_regsub_hold_name(svc->sub.hold));
         break;
     case IMS_REGSUB_EV_KEPT:
-        LOG_WRN(IMS, "IMS SIP SUBSCRIBE refresh %d (%s): the subscription "
-                "stays until its expiry", res->status,
-                outcome_name(res->outcome));
+        if (lost)
+            LOG_WRN(IMS, "IMS SIP SUBSCRIBE refresh %d (%s): registration "
+                    "lost (request from the registered contact), the "
+                    "subscription ends with it", res->status,
+                    outcome_name(res->outcome));
+        else
+            LOG_WRN(IMS, "IMS SIP SUBSCRIBE refresh %d (%s): the "
+                    "subscription stays until its expiry", res->status,
+                    outcome_name(res->outcome));
         break;
     case IMS_REGSUB_EV_ENDED:
         LOG_INF(IMS, "IMS reg event subscription ended by its %s answer %d%s",

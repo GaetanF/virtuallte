@@ -6,10 +6,13 @@
 
 #include <assert.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #include "../src/ims_service/ims_levels.h"
 
@@ -631,6 +634,59 @@ static void test_bars_only_cycle_does_not_rearm(void)
     printf("test_bars_only_cycle_does_not_rearm: ok\n");
 }
 
+/* What one failure logs (stderr, captured into a file of TMPDIR). */
+static void failure_log(const struct ims_level_failure *f, char *out, size_t cap)
+{
+    struct ims_levels lv;
+    struct ims_level_facts facts = valid();
+    const char *dir = getenv("TMPDIR");
+    char path[512];
+    int saved, fd;
+    FILE *in;
+    size_t n;
+
+    snprintf(path, sizeof(path), "%s/ims_levels_test.XXXXXX",
+             dir && dir[0] ? dir : "/tmp");
+    ims_levels_init(&lv, 0, 0, 1);
+    fflush(stderr);
+    saved = dup(STDERR_FILENO);
+    fd = mkstemp(path);
+    assert(saved >= 0 && fd >= 0);
+    assert(dup2(fd, STDERR_FILENO) == STDERR_FILENO);
+    close(fd);
+    ims_levels_on_failure(&lv, f, &facts, 1000);
+    fflush(stderr);
+    assert(dup2(saved, STDERR_FILENO) == STDERR_FILENO);
+    close(saved);
+    in = fopen(path, "rb");
+    assert(in);
+    n = fread(out, 1, cap - 1, in);
+    out[n] = '\0';
+    fclose(in);
+    unlink(path);
+}
+
+/*
+ * The level's reason says what failed: a REGISTER, or another request sent
+ * from the registered contact whose end lost the registration (a SUBSCRIBE
+ * or a MESSAGE timed out): never "REGISTER failed" for the latter.
+ */
+static void test_level_reason_names_the_request(void)
+{
+    struct ims_level_failure f = timer_f(1, 1, true);
+    char log[2048];
+
+    failure_log(&f, log, sizeof(log));
+    fputs(log, stdout);
+    assert(strstr(log, "-> N1 (REGISTER failed)"));
+    f.on_register = false;
+    failure_log(&f, log, sizeof(log));
+    fputs(log, stdout);
+    assert(strstr(log, "-> N1 (request failed)"));
+    assert(!strstr(log, "REGISTER failed"));
+    printf("test_level_reason_names_the_request: ok\n");
+}
+
 int main(void)
 {
     test_n1_success_no_escalation();
@@ -649,6 +705,7 @@ int main(void)
     test_n4_needs_three_register_failures();
     test_first_recycle_backoff_from_first_failure();
     test_bars_only_cycle_does_not_rearm();
+    test_level_reason_names_the_request();
     printf("ims_levels_test: OK\n");
     return 0;
 }

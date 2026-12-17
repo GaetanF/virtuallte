@@ -15,6 +15,8 @@
 #include "sip_test_peer.h"
 
 #include <errno.h>
+#include <fcntl.h>
+#include <unistd.h>
 
 #include "../src/common/log.h"
 #include "../src/ims_service/ims_registration.h"
@@ -147,6 +149,48 @@ static void hdr_is(const char *msg, const char *name, const char *want)
         fprintf(stderr, "%s: got \"%s\", want \"%s\"\n", name, v, want);
         assert(0);
     }
+}
+
+/* The service's log while a test runs: stderr into a file of TMPDIR. */
+static char g_cap_path[512];
+static int g_cap_saved = -1;
+
+static void capture_start(void)
+{
+    const char *dir = getenv("TMPDIR");
+    int fd;
+
+    snprintf(g_cap_path, sizeof(g_cap_path), "%s/ims_regevent_flow.XXXXXX",
+             dir && dir[0] ? dir : "/tmp");
+    fflush(stderr);
+    g_cap_saved = dup(STDERR_FILENO);
+    fd = mkstemp(g_cap_path);
+    assert(g_cap_saved >= 0 && fd >= 0);
+    assert(dup2(fd, STDERR_FILENO) == STDERR_FILENO);
+    close(fd);
+}
+
+/* Stops the capture, copies the log to stdout; out gets its last cap-1
+ * bytes. */
+static void capture_stop(char *out, size_t cap)
+{
+    FILE *in;
+    long n;
+
+    fflush(stderr);
+    assert(dup2(g_cap_saved, STDERR_FILENO) == STDERR_FILENO);
+    close(g_cap_saved);
+    g_cap_saved = -1;
+    in = fopen(g_cap_path, "rb");
+    assert(in);
+    fseek(in, 0, SEEK_END);
+    n = ftell(in);
+    fseek(in, n > (long)cap - 1 ? n - ((long)cap - 1) : 0, SEEK_SET);
+    n = (long)fread(out, 1, cap - 1, in);
+    out[n > 0 ? n : 0] = '\0';
+    fclose(in);
+    unlink(g_cap_path);
+    fputs(out, stdout);
 }
 
 /* ------------------------------------------------------------------------ */
@@ -311,17 +355,27 @@ static void test_subscribe_refused_registration_untouched(void)
 static void test_subscribe_timer_f_loses_contact(void)
 {
     static struct sip_peer peer;
-    /* A binding of 12 s: its refresh 6 s after each 2xx, after a
-     * SUBSCRIBE's Timer F (3.2 s) and the retry delay (1..2 s). */
-    struct ims_service *svc =
-        start(&peer, false, 12, &(struct peer_rule){ .method = "SUBSCRIBE",
-                                                     .act = PEER_ACT_SILENT });
+    static char log[16384];
+    struct ims_service *svc;
     struct ims_service_reg_info i;
 
+    /* A binding of 12 s: its refresh 6 s after each 2xx, after a
+     * SUBSCRIBE's Timer F (3.2 s) and the retry delay (1..2 s). The log
+     * says what happened: the registration lost, never "kept". */
+    capture_start();
+    svc = start(&peer, false, 12, &(struct peer_rule){ .method = "SUBSCRIBE",
+                                                       .act = PEER_ACT_SILENT });
     assert(wait_count(&peer, "SUBSCRIBE", 1, 2000) == 0);
     /* Timer F, then the initial registration on a new Call-ID after the
      * retry delay (1..2 s), and its SUBSCRIBE. */
     assert(wait_count(&peer, "REGISTER", 2, TIMER_F_MS + 3000) == 0);
+    capture_stop(log, sizeof(log));
+    assert(strstr(log, "SUBSCRIBE (reg event) ended 0 (timeout): "
+                       "registration lost (request from the registered "
+                       "contact)"));
+    assert(!strstr(log, "registration kept"));
+    assert(strstr(log, "-> N1 (request failed)"));
+    assert(!strstr(log, "REGISTER failed"));
     i = info(svc);
     printf("  after the SUBSCRIBE's Timer F: loss %d (%s)\n",
            (int)i.loss.reason, ims_reg_class_name(i.loss.cls));

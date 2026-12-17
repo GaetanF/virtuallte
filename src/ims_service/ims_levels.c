@@ -192,7 +192,9 @@ void ims_levels_on_failure(struct ims_levels *lv,
         memcpy(lv->cycle_ipv4, facts->ipv4, 4);
     }
     if (lv->level < IMS_LEVEL_N1)
-        set_level(lv, IMS_LEVEL_N1, "REGISTER failed", f->next_at_ms, now_ms);
+        set_level(lv, IMS_LEVEL_N1,
+                  f->on_register ? "REGISTER failed" : "request failed",
+                  f->next_at_ms, now_ms);
     if (lv->level < IMS_LEVEL_N2 && pcscf_failure(f))
         set_level(lv, IMS_LEVEL_N2, "the P-CSCF failed", f->next_at_ms, now_ms);
     /* Full only when a REGISTER really went to every known P-CSCF since
