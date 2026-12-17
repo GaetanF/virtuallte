@@ -212,6 +212,11 @@ enum ims_regsub_event ims_regsub_on_response(struct ims_regsub *s,
         s->state = IMS_REGSUB_ACTIVE;
         s->refresh_at_ms = 0;
         s->due = false;
+        /* Its end lost the contact (the registration goes with it, and
+         * the subscription then ends locally): one more in the run of
+         * lost-contact ends, as for an initial SUBSCRIBE. */
+        if (r->lost_binding)
+            s->lost_streak++;
         return IMS_REGSUB_EV_KEPT;
     }
     s->state = IMS_REGSUB_NONE;

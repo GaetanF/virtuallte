@@ -732,6 +732,50 @@ static void test_lost_contact_twice(void)
     printf("test_lost_contact_twice: ok\n");
 }
 
+/*
+ * A refresh SUBSCRIBE whose end lost the contact counts in the run of
+ * lost-contact ends as an initial one does: a core that answered the first
+ * SUBSCRIBE and then went silent costs two registration losses (the
+ * refresh's, then the initial SUBSCRIBE's after the registration it
+ * brings), then holds, not three.
+ */
+static void test_refresh_lost_contact_counts(void)
+{
+    struct ims_regsub s;
+    struct ims_regsub_response lost, ok = answer(200);
+
+    memset(&lost, 0, sizeof(lost));
+    lost.outcome = IMS_SIP_OUTCOME_TIMEOUT;
+    lost.lost_binding = true;
+    ims_regsub_init(&s);
+    start(&s, 1);
+    assert(ims_regsub_on_response(&s, &ok, 0) == IMS_REGSUB_EV_ACTIVE);
+    s.state = IMS_REGSUB_REFRESHING;
+    assert(ims_regsub_on_response(&s, &lost, 10) == IMS_REGSUB_EV_KEPT);
+    assert(s.lost_streak == 1);
+    /* The registration went with it: the subscription ends locally, the
+     * initial registration subscribes again, and that one is lost too. */
+    ims_regsub_end(&s);
+    ims_regsub_on_registered(&s, 2, false, 20);
+    start(&s, 2);
+    assert(ims_regsub_on_response(&s, &lost, 30) == IMS_REGSUB_EV_FAILED);
+    assert(s.hold == IMS_REGSUB_HOLD_REFRESH);
+    ims_regsub_on_registered(&s, 3, false, 40);
+    assert(!ims_regsub_may_start(&s, 3));
+    /* A refresh that failed with the contact kept counts nothing. */
+    ims_regsub_on_new_context(&s, 50);
+    start(&s, 3);
+    assert(ims_regsub_on_response(&s, &ok, 60) == IMS_REGSUB_EV_ACTIVE);
+    s.state = IMS_REGSUB_REFRESHING;
+    {
+        struct ims_regsub_response r = answer(500);
+
+        assert(ims_regsub_on_response(&s, &r, 70) == IMS_REGSUB_EV_KEPT);
+    }
+    assert(s.lost_streak == 0);
+    printf("test_refresh_lost_contact_counts: ok\n");
+}
+
 int main(void)
 {
     test_identity();
@@ -743,6 +787,7 @@ int main(void)
     test_notify_state();
     test_decide();
     test_lost_contact_twice();
+    test_refresh_lost_contact_counts();
     printf("ims_regsub_test: OK\n");
     return 0;
 }
