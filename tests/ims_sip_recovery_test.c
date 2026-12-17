@@ -1991,6 +1991,69 @@ static void test_stop_with_kept_binding_deregisters(void)
     printf("test_stop_with_kept_binding_deregisters: ok\n");
 }
 
+/* ------------------------------------------------------------------------ */
+/* several P-CSCFs                                                           */
+/* ------------------------------------------------------------------------ */
+
+static const uint8_t k_pa[4] = {10, 60, 0, 1};      /* the peer's pcscf_ip */
+static const uint8_t k_pb[4] = {10, 60, 0, 7};
+static const uint8_t k_ab[2][4] = { {10, 60, 0, 1}, {10, 60, 0, 7} };
+
+/* A service on the scaled clock, the peer's rules `rules`, the IMS session
+ * up with the P-CSCFs A then B (generation 1). */
+static struct ims_service *start_ab(struct sip_peer *peer, bool voice,
+                                    const struct peer_rule *rules, size_t n)
+{
+    struct ims_service *svc = start_scripted(peer, voice, rules, n);
+
+    peer_activate_list(peer, k_ab, 2, 1);
+    return svc;
+}
+
+static bool used_pcscf(struct ims_service *svc, const uint8_t ip[4])
+{
+    struct ims_service_reg_info i = info(svc);
+
+    return i.pcscf_in_use && !memcmp(i.pcscf_used, ip, 4);
+}
+
+/*
+ * On the wire: A never answers the initial REGISTER. At its Timer F the
+ * UE sends a new initial REGISTER (new Call-ID) to B at once, not after
+ * the retry delay (24229a.txt:5126-5131), and nothing more to A.
+ */
+static void test_register_timer_f_tries_next_pcscf(void)
+{
+    static struct sip_peer peer;
+    const struct peer_rule rules[] = {
+        { .method = "REGISTER", .act = PEER_ACT_SILENT, .to = k_pa },
+        { .method = "REGISTER", .act = PEER_ACT_ACCEPT },
+    };
+    struct ims_service *svc = start_ab(&peer, false, rules, 2);
+    struct peer_txn ta, tb;
+    long long gap;
+
+    assert(wait_until(is_registered, svc, 3200 + 2000) == 0);
+    assert(peer_count_to(&peer, "REGISTER", k_pa) == 1 &&
+           peer_count_to(&peer, "REGISTER", k_pb) == 1);
+    assert(peer_txn(&peer, "REGISTER", 0, &ta) == 0 && ta.answer == 0 &&
+           !memcmp(ta.dst_ip, k_pa, 4));
+    assert(peer_txn(&peer, "REGISTER", 1, &tb) == 0 && tb.answer == 200 &&
+           !memcmp(tb.dst_ip, k_pb, 4));
+    gap = (long long)tb.first_ms - (long long)ta.last_ms;
+    printf("  A unanswered (%u sends), B's REGISTER %lld ms after A's last "
+           "send\n", ta.sends, gap);
+    assert(strcmp(ta.call_id, tb.call_id) != 0 && tb.cseq == 1);
+    /* At A's Timer F, i.e. less than T2 after its last retransmission;
+     * the retry delay (1..2 s here) would be longer. */
+    assert(gap < 400 + 300);
+    assert(used_pcscf(svc, k_pb) && info(svc).failures == 0);
+    ms_sleep(500);
+    assert(peer_count_to(&peer, NULL, k_pa) == 1);
+    finish(svc);
+    printf("test_register_timer_f_tries_next_pcscf: ok\n");
+}
+
 /* RECOVERY_TESTS="name,name": only those (a reproduction, one at a time). */
 static bool selected(const char *name)
 {
@@ -2052,6 +2115,7 @@ int main(void)
     RUN(test_rereg_timer_f_call_handling_per_clause);
     RUN(test_stop_during_loss_no_dereg_wait);
     RUN(test_stop_with_kept_binding_deregisters);
+    RUN(test_register_timer_f_tries_next_pcscf);
     printf("ims_sip_recovery_test: OK\n");
     return 0;
 }

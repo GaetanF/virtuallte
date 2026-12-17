@@ -385,16 +385,116 @@ static void enter_backoff(struct ims_registration *reg, uint64_t now_ms)
     forget_binding(reg);
 }
 
+/* A mark for "the last duration of the retry delay time ... plus 5
+ * minutes" (24229a.txt:5127-5128, 5152-5153). */
+#define IMS_REG_PCSCF_MARK_EXTRA_MS 300000u
+
 /*
- * What follows the failure of the flow a re-REGISTER's Timer F showed
- * (24229a.txt:5362-5367): another P-CSCF of the known ones not marked
- * unavailable may be tried; when every known one failed, a new set may be
- * obtained, and the initial registration follows. With one P-CSCF known,
- * that is the initial registration through the retry delay.
+ * The P-CSCF in use failed: tried in this cycle, and marked unavailable
+ * until `until` (0: no mark), barred until `held_until` (0: no bar). A
+ * mark never shortens one already there.
  */
-static void after_flow_failure(struct ims_registration *reg, uint64_t now_ms)
+static void mark_pcscf(struct ims_registration *reg, uint64_t until,
+                       uint64_t held_until, uint64_t now_ms)
 {
-    enter_backoff(reg, now_ms);
+    struct ims_reg_pcscf *p = pcscf_in_use(reg);
+
+    if (!p)
+        return;                 /* it left the list: nothing to mark */
+    p->tried = true;
+    if (until > p->unavailable_until_ms)
+        p->unavailable_until_ms = until;
+    if (held_until > p->held_until_ms)
+        p->held_until_ms = held_until;
+    if (until > now_ms)
+        LOG_INF(IMS, "IMS P-CSCF %u.%u.%u.%u marked unavailable for %llu s%s",
+                p->ip[0], p->ip[1], p->ip[2], p->ip[3],
+                (unsigned long long)((p->unavailable_until_ms - now_ms) / 1000),
+                held_until > now_ms ? " (Retry-After)" : "");
+}
+
+/* Another known P-CSCF to try at once: neither tried in this cycle nor
+ * marked. -1: none. */
+static int pcscf_fresh(const struct ims_registration *reg, uint64_t now_ms)
+{
+    for (unsigned i = 0; i < reg->n_pcscf; i++)
+        if (!reg->pcscf[i].tried && !pcscf_marked(&reg->pcscf[i], now_ms))
+            return (int)i;
+    return -1;
+}
+
+/* With every known P-CSCF barred by a Retry-After, the end of the first
+ * bar to end; 0 when one is not barred (or none is known). */
+static uint64_t pcscf_bar_end(const struct ims_registration *reg,
+                              uint64_t now_ms)
+{
+    uint64_t end = 0;
+
+    for (unsigned i = 0; i < reg->n_pcscf; i++) {
+        uint64_t h = reg->pcscf[i].held_until_ms;
+
+        if (h <= now_ms)
+            return 0;
+        if (!end || h < end)
+            end = h;
+    }
+    return end;
+}
+
+/*
+ * The one place that decides what follows a failure of the P-CSCF in use
+ * (the REGISTER's Timer F or transport error, 24229a.txt:5126-5136; a
+ * re-REGISTER's Timer F, 5359-5370; a 503 with a Retry-After above Timer F,
+ * 5138-5146; a 305, 5115-5122; a request of the bound contact lost by
+ * Timer F, a transport error or a 503, 5951-5996). The attempt is counted
+ * and the P-CSCF marked as its rule says: `mark_delay` for the retry delay
+ * plus 5 minutes, `held_until` for a Retry-After, neither for a P-CSCF only
+ * to be left. Then "a locally stored P-CSCF address ... different from the
+ * currently used P-CSCF address and ... not marked as unavailable" is used
+ * at once for an initial registration (new Call-ID), if one was not tried
+ * in this cycle. When every known one was, the retry delay applies (RFC
+ * 5626 §4.5, rfc5626.txt:1182-1189, base-time "if all failed"), a new
+ * cycle starts, and a Retry-After barring every one is waited out; the text
+ * lets the UE get a new set of P-CSCF addresses then (5132-5135, annex U
+ * 23745-23753): that is the IMS session's, not this registration's.
+ * IPsec, when it comes, tears the flow's security associations down here
+ * and bootstraps the next initial REGISTER unprotected with a
+ * Security-Client; without it there are none.
+ */
+static void after_flow_failure(struct ims_registration *reg, uint64_t now_ms,
+                               bool mark_delay, uint64_t held_until)
+{
+    uint64_t delay, bar;
+    int next;
+
+    reg->failures++;
+    delay = retry_delay_ms(reg);
+    mark_pcscf(reg, mark_delay ? now_ms + delay + IMS_REG_PCSCF_MARK_EXTRA_MS
+                               : held_until,
+               held_until, now_ms);
+    reg->state = IMS_REG_BACKOFF;
+    reg->due = false;
+    forget_binding(reg);
+    next = pcscf_fresh(reg, now_ms);
+    if (next >= 0) {
+        reg->retry_at_ms = now_ms;
+        LOG_INF(IMS, "IMS P-CSCF %u.%u.%u.%u next, at once",
+                reg->pcscf[next].ip[0], reg->pcscf[next].ip[1],
+                reg->pcscf[next].ip[2], reg->pcscf[next].ip[3]);
+        return;
+    }
+    for (unsigned i = 0; i < reg->n_pcscf; i++)
+        reg->pcscf[i].tried = false;
+    reg->retry_at_ms = now_ms + delay;
+    bar = pcscf_bar_end(reg, now_ms);
+    if (bar > reg->retry_at_ms)
+        reg->retry_at_ms = bar;
+}
+
+/* The next attempt is at once, via another P-CSCF (after_flow_failure). */
+static bool next_at_once(const struct ims_registration *reg, uint64_t now_ms)
+{
+    return reg->state == IMS_REG_BACKOFF && reg->retry_at_ms == now_ms;
 }
 
 /*
@@ -1253,7 +1353,9 @@ enum ims_reg_event ims_reg_on_response(struct ims_registration *reg,
     if (rereg && rsp->status == 0 && rsp->outcome == IMS_SIP_OUTCOME_TIMEOUT &&
         rsp->sent) {
         register_loss(reg, rsp);
-        after_flow_failure(reg, now_ms);
+        /* No mark of its own (5362-5363: "may select a different P-CSCF
+         * address"): tried, so that another known one goes first. */
+        after_flow_failure(reg, now_ms, false, 0);
         LOG_WRN(IMS, "IMS SIP re-REGISTER timed out: the flow failed, initial "
                 "registration in %llu ms",
                 (unsigned long long)(reg->retry_at_ms - now_ms));
@@ -1306,6 +1408,19 @@ enum ims_reg_event ims_reg_on_response(struct ims_registration *reg,
             }
             return restart_keeping_binding(reg, now_ms);
         }
+    }
+
+    /* Timer F, or a transport error (an "other means" the text leaves to
+     * the implementation, 24229a.txt:5136, 5371), of any other REGISTER:
+     * the P-CSCF marked unavailable for the retry delay plus 5 minutes,
+     * another known one at once (24229a.txt:5126-5135). */
+    if (rsp->status == 0) {
+        register_loss(reg, rsp);
+        after_flow_failure(reg, now_ms, true, 0);
+        LOG_WRN(IMS, "IMS REGISTER unanswered (%s), initial registration in "
+                "%llu ms", ims_reg_class_name(reg->loss.cls),
+                (unsigned long long)(reg->retry_at_ms - now_ms));
+        return IMS_REG_EV_FAILED;
     }
 
     register_loss(reg, rsp);
@@ -1457,14 +1572,27 @@ enum ims_reg_event ims_reg_invalidate(struct ims_registration *reg,
     if (reg->loss.cls == IMS_REG_CLASS_NONE)
         reg->loss.cls = loss_class(why->reason);
     /* "Not bound to any public user identity" (24229a.txt:5958): the
-     * binding is gone, an initial registration (new Call-ID) follows at the
-     * back-off deadline, never before a Retry-After already waited for
-     * (a binding kept while it runs). */
+     * binding is gone, an initial registration (new Call-ID) follows. After
+     * Timer F or B, a transport error or a 503, the P-CSCF is marked
+     * unavailable (5958, 5972: for no time the text gives, so for the
+     * REGISTER's own, the retry delay plus 5 minutes) and another known one
+     * is used at once; else, and after a 504 asking for restoration (the
+     * S-CSCF, not the P-CSCF, 5936-5948), the retry delay, never before a
+     * Retry-After already waited for (a binding kept while it runs). */
     {
         uint64_t waited = reg->state == IMS_REG_BACKOFF ? reg->retry_at_ms : 0;
 
-        enter_backoff(reg, now_ms);
-        if (waited > reg->retry_at_ms)
+        switch (why->reason) {
+        case IMS_REG_LOSS_TIMEOUT:
+        case IMS_REG_LOSS_TRANSPORT:
+        case IMS_REG_LOSS_UNAVAILABLE:
+            after_flow_failure(reg, now_ms, true, 0);
+            break;
+        default:
+            enter_backoff(reg, now_ms);
+            break;
+        }
+        if (!next_at_once(reg, now_ms) && waited > reg->retry_at_ms)
             reg->retry_at_ms = waited;
     }
     return IMS_REG_EV_FAILED;

@@ -3259,9 +3259,181 @@ static void test_pcscf_marks_kept_across_same_list(void)
     printf("test_pcscf_marks_kept_across_same_list: ok\n");
 }
 
+/* The Call-ID of the REGISTER the registration would send now. */
+static void current_call_id(struct ims_registration *reg, char out[64])
+{
+    struct ims_reg_request req;
+
+    assert(ims_reg_build_request(reg, &req) == 0);
+    snprintf(out, 64, "%s", req.req.call_id);
+}
+
+static const uint8_t ABC[3][4] = { {10, 60, 0, 1}, {10, 60, 0, 7},
+                                   {10, 60, 0, 8} };
+
+/*
+ * Timer F of the initial REGISTER (24229a.txt:5126-5131): the P-CSCF used
+ * is marked unavailable "for the last duration of the retry delay time
+ * ... plus 5 minutes", and another known one not marked is used for an
+ * initial registration at once (new Call-ID), not after the retry delay.
+ * A re-REGISTER's Timer F (5359-5363): "may select a different P-CSCF
+ * address": the next one at once too, the one that failed only tried.
+ */
+static void test_register_timer_f_tries_next_pcscf(void)
+{
+    struct ims_registration reg;
+    struct ims_reg_response tf = timer_f(true), ok = response(200, 3600);
+    const struct ims_reg_pcscf *pa;
+    char c1[64], c2[64];
+    uint64_t at, now = 5000;
+
+    start_with_list(&reg, ABC, 3, now);
+    assert(in_use(&reg, PA));
+    current_call_id(&reg, c1);
+    assert(ims_reg_on_response(&reg, &tf, now + 32000) == IMS_REG_EV_FAILED);
+    now += 32000;
+    pa = pcscf_of(&reg, PA);
+    /* One failure: W 60 s, the shortest draw 30 s, plus 5 minutes. */
+    assert(reg.failures == 1 && pa->tried &&
+           pa->unavailable_until_ms == now + 30000 + 300000 &&
+           !pa->held_until_ms);
+    assert(reg.loss.reason == IMS_REG_LOSS_TIMEOUT &&
+           reg.loss.cls == IMS_REG_CLASS_TRANSPORT);
+    assert(ims_reg_next_deadline(&reg, &at) && at == now);
+    assert(ims_reg_tick(&reg, now) == IMS_REG_EV_SEND);
+    assert(in_use(&reg, PB) && reg.state == IMS_REG_REGISTERING);
+    current_call_id(&reg, c2);
+    assert(strcmp(c1, c2) != 0 && reg.cseq == 1);
+    assert(ims_reg_on_response(&reg, &ok, now) == IMS_REG_EV_REGISTERED);
+    assert(in_use(&reg, PB) && reg.failures == 0);
+    /* The cycle is over: no P-CSCF counts as tried; A's mark stays. */
+    assert(!pcscf_of(&reg, PB)->tried && !pcscf_of(&reg, PA)->tried &&
+           pcscf_of(&reg, PA)->unavailable_until_ms > now);
+
+    /* The re-REGISTER's Timer F: the flow failed, C next at once; B is
+     * left tried, with no mark. */
+    assert(ims_reg_tick(&reg, reg.refresh_at_ms) == IMS_REG_EV_SEND);
+    now = reg.refresh_at_ms + 32000;
+    assert(ims_reg_on_response(&reg, &tf, now) == IMS_REG_EV_FLOW_FAILED);
+    assert(!ims_reg_is_registered(&reg) && reg.failures == 1);
+    assert(pcscf_of(&reg, PB)->tried &&
+           !pcscf_of(&reg, PB)->unavailable_until_ms);
+    assert(ims_reg_next_deadline(&reg, &at) && at == now);
+    assert(ims_reg_tick(&reg, now) == IMS_REG_EV_SEND && in_use(&reg, PC));
+
+    /* One P-CSCF known: no other, the retry delay as before. */
+    start_with_list(&reg, ABC, 1, 0);
+    assert(ims_reg_on_response(&reg, &tf, 32000) == IMS_REG_EV_FAILED);
+    assert(ims_reg_next_deadline(&reg, &at) && at == 32000 + 30000);
+    assert(ims_reg_tick(&reg, at - 1) == IMS_REG_EV_NONE);
+    assert(ims_reg_tick(&reg, at) == IMS_REG_EV_SEND && in_use(&reg, PA));
+    printf("test_register_timer_f_tries_next_pcscf: ok\n");
+}
+
+/*
+ * A fatal transport error, of the REGISTER (an "other means than
+ * expiration of timer F", which the text leaves to the implementation,
+ * 24229a.txt:5136) or of a request sent from the bound contact
+ * (5953-5958), is the same failure of the P-CSCF: marked, the next one at
+ * once. So is a request's Timer F (5952, 5957-5961).
+ */
+static void test_transport_error_tries_next_pcscf(void)
+{
+    struct ims_registration reg;
+    struct ims_reg_response te = response(0, 0), ok = response(200, 3600);
+    struct ims_reg_loss why = { .reason = IMS_REG_LOSS_TRANSPORT };
+    uint64_t at;
+
+    te.outcome = IMS_SIP_OUTCOME_TRANSPORT;
+    start_with_list(&reg, ABC, 2, 0);
+    assert(ims_reg_on_response(&reg, &te, 100) == IMS_REG_EV_FAILED);
+    assert(reg.loss.reason == IMS_REG_LOSS_TRANSPORT &&
+           pcscf_of(&reg, PA)->unavailable_until_ms == 100 + 30000 + 300000);
+    assert(ims_reg_next_deadline(&reg, &at) && at == 100);
+    assert(ims_reg_tick(&reg, 100) == IMS_REG_EV_SEND && in_use(&reg, PB));
+
+    /* Registered via A, a MESSAGE meets a transport error: B at once. */
+    start_with_list(&reg, ABC, 2, 0);
+    assert(ims_reg_on_response(&reg, &ok, 0) == IMS_REG_EV_REGISTERED);
+    why.binding = ims_reg_binding(&reg);
+    assert(ims_reg_invalidate(&reg, &why, 2000) == IMS_REG_EV_FAILED);
+    assert(reg.failures == 1 &&
+           pcscf_of(&reg, PA)->unavailable_until_ms == 2000 + 30000 + 300000);
+    assert(ims_reg_next_deadline(&reg, &at) && at == 2000);
+    assert(ims_reg_tick(&reg, 2000) == IMS_REG_EV_SEND && in_use(&reg, PB));
+
+    /* The same with a MESSAGE's Timer F. */
+    start_with_list(&reg, ABC, 2, 0);
+    assert(ims_reg_on_response(&reg, &ok, 0) == IMS_REG_EV_REGISTERED);
+    why.reason = IMS_REG_LOSS_TIMEOUT;
+    why.binding = ims_reg_binding(&reg);
+    assert(ims_reg_invalidate(&reg, &why, 3000) == IMS_REG_EV_FAILED);
+    assert(ims_reg_tick(&reg, 3000) == IMS_REG_EV_SEND && in_use(&reg, PB));
+
+    /* A 504 asking for restoration is the S-CSCF's: the same P-CSCF,
+     * after the retry delay. */
+    start_with_list(&reg, ABC, 2, 0);
+    assert(ims_reg_on_response(&reg, &ok, 0) == IMS_REG_EV_REGISTERED);
+    why.reason = IMS_REG_LOSS_RESTORATION;
+    why.status = 504;
+    why.binding = ims_reg_binding(&reg);
+    assert(ims_reg_invalidate(&reg, &why, 4000) == IMS_REG_EV_FAILED);
+    assert(ims_reg_next_deadline(&reg, &at) && at == 4000 + 30000);
+    assert(!pcscf_of(&reg, PA)->unavailable_until_ms);
+    assert(ims_reg_tick(&reg, at) == IMS_REG_EV_SEND && in_use(&reg, PA));
+    printf("test_transport_error_tries_next_pcscf: ok\n");
+}
+
+/*
+ * The RFC 5626 retry delay waits only once every known P-CSCF was tried in
+ * the cycle (rfc5626.txt:1182-1189: base-time "if all of the flows to
+ * every URI ... have failed"): A, B and C fail in turn, each next one at
+ * once; after C the delay, counted from the three failures (W 240 s), then
+ * a new cycle from the head of the list. The count is the registration's
+ * one counter of unsuccessful initial registration attempts
+ * (24229a.txt:5137).
+ */
+static void test_backoff_only_after_all_pcscf_tried(void)
+{
+    struct ims_registration reg;
+    struct ims_reg_response tf = timer_f(true);
+    uint64_t at, now = 0;
+
+    start_with_list(&reg, ABC, 3, now);
+    for (int k = 0; k < 2; k++) {
+        now += 32000;
+        assert(ims_reg_on_response(&reg, &tf, now) == IMS_REG_EV_FAILED);
+        assert(ims_reg_next_deadline(&reg, &at) && at == now);
+        assert(ims_reg_tick(&reg, now) == IMS_REG_EV_SEND);
+        assert(in_use(&reg, k == 0 ? PB : PC));
+    }
+    now += 32000;
+    assert(ims_reg_on_response(&reg, &tf, now) == IMS_REG_EV_FAILED);
+    assert(reg.failures == 3);
+    assert(ims_reg_next_deadline(&reg, &at) && at == now + upper_wait(3) / 2);
+    for (unsigned i = 0; i < reg.n_pcscf; i++)
+        assert(!reg.pcscf[i].tried && reg.pcscf[i].unavailable_until_ms > at);
+    assert(ims_reg_tick(&reg, at - 1) == IMS_REG_EV_NONE);
+    assert(ims_reg_tick(&reg, at) == IMS_REG_EV_SEND && in_use(&reg, PA));
+    /* The new cycle: A fails again; B and C are still marked (the retry
+     * delay plus 5 minutes), so no other one is free: the delay again. */
+    now = at + 32000;
+    assert(ims_reg_on_response(&reg, &tf, now) == IMS_REG_EV_FAILED);
+    assert(ims_reg_next_deadline(&reg, &at) && at == now + upper_wait(4) / 2);
+    /* At its end B's mark (its failure's delay plus 5 minutes) is over and
+     * C's is not: B, the first one not marked, is used. */
+    assert(pcscf_of(&reg, PB)->unavailable_until_ms <= at &&
+           pcscf_of(&reg, PC)->unavailable_until_ms > at);
+    assert(ims_reg_tick(&reg, at) == IMS_REG_EV_SEND && in_use(&reg, PB));
+    printf("test_backoff_only_after_all_pcscf_tried: ok\n");
+}
+
 int main(void)
 {
     test_pcscf_marks_kept_across_same_list();
+    test_register_timer_f_tries_next_pcscf();
+    test_transport_error_tries_next_pcscf();
+    test_backoff_only_after_all_pcscf_tried();
     test_503_short_retry_after_bounded();
     test_rereg_in_flight_at_expiry_keeps_its_timer_f();
     test_rereg_resent_after_expiry_keeps_its_timer_f();
