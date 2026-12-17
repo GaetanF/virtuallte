@@ -90,7 +90,11 @@ PJPROJECT_LOCAL := $(CURDIR)/third_party/pjproject/lib/pkgconfig
 ifneq ($(wildcard $(PJPROJECT_LOCAL)/libpjproject.pc),)
 export PKG_CONFIG_PATH := $(PJPROJECT_LOCAL)$(if $(PKG_CONFIG_PATH),:$(PKG_CONFIG_PATH))
 endif
-HAVE_PJSIP := $(shell pkg-config --exists libpjproject 2>/dev/null && echo 1 || echo 0)
+# GNU make before 4.4 (3.81 on macOS, 4.3 on Ubuntu 24.04) does not hand
+# the variables it exports to $(shell ...): every pkg-config call made from
+# this Makefile carries the path itself (tests/makefile_pjproject_local_test.sh).
+PKG_CONFIG_CMD := $(if $(PKG_CONFIG_PATH),PKG_CONFIG_PATH='$(PKG_CONFIG_PATH)' )pkg-config
+HAVE_PJSIP := $(shell $(PKG_CONFIG_CMD) --exists libpjproject 2>/dev/null && echo 1 || echo 0)
 
 # Tests whose sources pull in $(wildcard src/ims_service/*.c), and therefore
 # PJSIP at both compile and link time.
@@ -100,19 +104,19 @@ PJSIP_TESTS := ims_shutdown_test ims_clock_step_test ims_sip_tools_test ims_sip_
 UNAME_S := $(shell uname -s)
 
 ifeq ($(HAVE_PJSIP),1)
-override CPPFLAGS += $(shell pkg-config --cflags libpjproject)
+override CPPFLAGS += $(shell $(PKG_CONFIG_CMD) --cflags libpjproject)
 ifeq ($(UNAME_S),Darwin)
 # Homebrew's pjproject is static: once PJMEDIA is linked it needs its
 # Libs.private (srtp, CoreAudio frameworks, OpenSSL). CoreFoundation (GUIDs)
 # is not listed, and -lssl comes without the OpenSSL keg path: the libcrypto
 # block below adds that keg's -L (the same keg, so one libcrypto).
-override LDLIBS += $(shell pkg-config --libs --static libpjproject) -framework CoreFoundation \
+override LDLIBS += $(shell $(PKG_CONFIG_CMD) --libs --static libpjproject) -framework CoreFoundation \
 	-Wl,-no_warn_duplicate_libraries
 else
 # The static view of the .pc carries Libs.private (libm for fmod, librt,
 # pthread, OpenSSL) that plain --libs omits; the static pjproject archives need
 # them at link time.
-override LDLIBS += $(shell pkg-config --libs --static libpjproject)
+override LDLIBS += $(shell $(PKG_CONFIG_CMD) --libs --static libpjproject)
 endif
 else
 TESTS := $(filter-out $(PJSIP_TESTS),$(TESTS))
@@ -122,15 +126,15 @@ endif
 # src/common/vlte_crypto.c, the only file that includes <openssl/...>, wraps
 # OpenSSL's EVP for IMS IPsec (HMAC, AES-GCM/CBC). macOS: Homebrew's openssl
 # keg, the one pjproject already links; Linux: libssl-dev.
-HAVE_LIBCRYPTO := $(shell pkg-config --exists 'libcrypto >= 3.0' 2>/dev/null && echo 1 || echo 0)
+HAVE_LIBCRYPTO := $(shell $(PKG_CONFIG_CMD) --exists 'libcrypto >= 3.0' 2>/dev/null && echo 1 || echo 0)
 CRYPTO_TESTS := vlte_crypto_test ims_ipsec_kdf_test ims_esp_test ue_usim_state_test usim_state_bridge_prod_test
 # Engine tests listed above that link the USIM state module, so the crypto
 # facade too.
 CRYPTO_ENGINE_TESTS := ue_engine_ran_test ue_mm_test ue_radio_initial_test
 TESTS += $(CRYPTO_TESTS)
 ifeq ($(HAVE_LIBCRYPTO),1)
-override CPPFLAGS += $(shell pkg-config --cflags libcrypto)
-override LDLIBS   += $(shell pkg-config --libs libcrypto)
+override CPPFLAGS += $(shell $(PKG_CONFIG_CMD) --cflags libcrypto)
+override LDLIBS   += $(shell $(PKG_CONFIG_CMD) --libs libcrypto)
 else
 TESTS := $(filter-out $(CRYPTO_TESTS) $(CRYPTO_ENGINE_TESTS) $(PJSIP_TESTS),$(TESTS))
 endif
@@ -139,7 +143,7 @@ IMS_SRC += src/common/vlte_crypto.c
 
 # libmbim's own parser on the SMS_SEND replies, where its development package
 # is installed (not a build dependency).
-HAVE_MBIM_GLIB := $(shell pkg-config --exists mbim-glib 2>/dev/null && echo 1 || echo 0)
+HAVE_MBIM_GLIB := $(shell $(PKG_CONFIG_CMD) --exists mbim-glib 2>/dev/null && echo 1 || echo 0)
 ifeq ($(HAVE_MBIM_GLIB),1)
 TESTS += mbim_sms_send_libmbim_test mbim_sim_libmbim_test mbim_context_type_libmbim_test
 endif
@@ -363,6 +367,7 @@ check-tools:
 	export VLTE_TEST_RUNDIR=$$rd; rc=0; \
 	$(RUN_IN) --name no_offset_in_production_symbols_test -- $(NO_SEAMS_CMD) || rc=1; \
 	$(RUN_IN) --name no_sip_timer_seam_in_production_test -- $(SIP_SEAM_CMD) || rc=1; \
+	$(RUN_IN) --name makefile_pjproject_local_test -- tests/makefile_pjproject_local_test.sh Makefile || rc=1; \
 	if command -v $(PYTHON3) >/dev/null 2>&1; then \
 	  $(RUN_IN) --name check-tools -- $(PYTHON3) -m unittest discover -s tests/tools || rc=1; \
 	else \
@@ -639,13 +644,13 @@ tests/usb_worker_test: tests/usb_worker_test.c src/common/usb_worker.c
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
 
 tests/mbim_sms_send_libmbim_test: tests/mbim_sms_send_libmbim_test.c src/modem_state/modem_state.c src/mbim_frontend/mbim_handlers.c src/mbim_frontend/mbim_subscriptions.c src/mbim_frontend/mbim_voice.c src/mbim_frontend/mbim_connect.c src/common/sms_address.c src/mbim_frontend/mbim_wire.c src/mbim_frontend/mbim_protocol.c src/common/log.c src/common/utils.c
-	$(CC) $(CPPFLAGS) $(CFLAGS) $(shell pkg-config --cflags mbim-glib) -o $@ $(filter %.c,$^) $(LDLIBS) $(shell pkg-config --libs mbim-glib)
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(shell $(PKG_CONFIG_CMD) --cflags mbim-glib) -o $@ $(filter %.c,$^) $(LDLIBS) $(shell $(PKG_CONFIG_CMD) --libs mbim-glib)
 
 tests/mbim_sim_libmbim_test: tests/mbim_sim_libmbim_test.c src/modem_state/modem_state.c src/mbim_frontend/mbim_handlers.c src/mbim_frontend/mbim_indications.c src/mbim_frontend/mbim_subscriptions.c src/mbim_frontend/mbim_voice.c src/mbim_frontend/mbim_connect.c src/common/sms_address.c src/mbim_frontend/mbim_wire.c src/mbim_frontend/mbim_protocol.c src/common/log.c src/common/utils.c
-	$(CC) $(CPPFLAGS) $(CFLAGS) $(shell pkg-config --cflags mbim-glib) -o $@ $(filter %.c,$^) $(LDLIBS) $(shell pkg-config --libs mbim-glib)
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(shell $(PKG_CONFIG_CMD) --cflags mbim-glib) -o $@ $(filter %.c,$^) $(LDLIBS) $(shell $(PKG_CONFIG_CMD) --libs mbim-glib)
 
 tests/mbim_context_type_libmbim_test: tests/mbim_context_type_libmbim_test.c
-	$(CC) $(CPPFLAGS) $(CFLAGS) $(shell pkg-config --cflags mbim-glib) -o $@ $< $(shell pkg-config --libs mbim-glib)
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(shell $(PKG_CONFIG_CMD) --cflags mbim-glib) -o $@ $< $(shell $(PKG_CONFIG_CMD) --libs mbim-glib)
 
 tests/mbim_core_queues_test: tests/mbim_core_queues_test.c tests/usim_test_tree.h src/core.c src/state_bridge/state_bridge.c $(filter-out src/core.c src/main.c src/state_bridge/state_bridge.c,$(SRC))
 	$(CC) $(CPPFLAGS) -DUSIM_STATE_TESTING $(CFLAGS) -o $@ $(filter-out src/core.c src/state_bridge/state_bridge.c,$(filter %.c,$^)) $(LDLIBS)
