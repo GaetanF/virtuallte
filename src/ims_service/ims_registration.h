@@ -216,6 +216,9 @@ struct ims_registration {
     /* REGISTERs in a row that could not be built or handed over (no
      * entropy, no transaction free): their own short delay, growing. */
     unsigned local_failures;
+    /* The retry or refresh time the last of them set (0: none): the
+     * access's return releases that wait only. */
+    uint64_t local_at_ms;
 
     /*
      * The facts held apart (each changes while the others stay; read

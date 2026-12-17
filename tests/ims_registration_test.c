@@ -2689,6 +2689,48 @@ static void test_two_invalid_challenges_stop(void)
 }
 
 /*
+ * Only the attempt the local delay holds ends at the access's return: once
+ * a refresh refused by the uplink is followed by a loss of the binding
+ * some other way (a request's Timer F, a 503 with a long Retry-After), the
+ * retry delay or the Retry-After that loss set is kept through a radio
+ * loss and its return.
+ */
+static void test_access_return_keeps_a_non_local_wait(void)
+{
+    static const struct ims_reg_loss losses[] = {
+        { .reason = IMS_REG_LOSS_TIMEOUT },
+        { .reason = IMS_REG_LOSS_UNAVAILABLE, .status = 503,
+          .has_retry_after = true, .retry_after_s = 40 },
+    };
+
+    for (size_t k = 0; k < 2; k++) {
+        struct ims_registration reg;
+        struct ims_reg_loss why = losses[k];
+        uint64_t t, at, want;
+        char cid[64];
+
+        registered(&reg, 0, cid);
+        ims_reg_set_random(&reg, draw_min, NULL);
+        t = reg.refresh_at_ms;
+        assert(ims_reg_tick(&reg, t) == IMS_REG_EV_SEND);
+        assert(ims_reg_on_local_failure(&reg, t) == IMS_REG_EV_NONE);
+        why.binding = ims_reg_binding(&reg);
+        assert(ims_reg_invalidate(&reg, &why, t + 500) == IMS_REG_EV_FAILED);
+        assert(reg.state == IMS_REG_BACKOFF);
+        assert(ims_reg_next_deadline(&reg, &want) && want > t + 2500);
+        ims_reg_set_access(&reg, false, t + 1000);
+        ims_reg_set_access(&reg, true, t + 1500);
+        assert(ims_reg_next_deadline(&reg, &at));
+        printf("  local refresh failure, then %s: next attempt at +%llu ms "
+               "(wanted +%llu)\n", k ? "a 503 Retry-After 40 s" : "a Timer F",
+               (unsigned long long)(at - t), (unsigned long long)(want - t));
+        assert(at == want);
+        assert(ims_reg_tick(&reg, t + 1500) == IMS_REG_EV_NONE);
+    }
+    printf("test_access_return_keeps_a_non_local_wait: ok\n");
+}
+
+/*
  * The test seams of the retry delay and the P-CSCF mark are taken when a
  * registration starts (ims_reg_init), never again: a reset for a new IMS
  * session keeps the values it started with, so a test may restore the
@@ -4426,6 +4468,7 @@ int main(void)
     test_seams_taken_at_start_only();
     test_return_release_at();
     test_local_delay_ends_at_access_return();
+    test_access_return_keeps_a_non_local_wait();
     if (probe_entropy_seam()) {
         test_no_entropy_fails_explicitly();
         test_no_entropy_no_half_binding();

@@ -616,6 +616,14 @@ static uint64_t local_delay_ms(struct ims_registration *reg)
     return ms < IMS_REG_LOCAL_RETRY_MAX_MS ? ms : IMS_REG_LOCAL_RETRY_MAX_MS;
 }
 
+/* When the local delay from now ends, kept as the time it set (the access's
+ * return ends only that wait, never one another event set later). */
+static uint64_t local_wait_until(struct ims_registration *reg, uint64_t now_ms)
+{
+    reg->local_at_ms = now_ms + local_delay_ms(reg);
+    return reg->local_at_ms;
+}
+
 /* Returns -1, with no Call-ID and no From tag, when entropy fails. */
 static int new_binding(struct ims_registration *reg)
 {
@@ -1005,7 +1013,7 @@ enum ims_reg_event ims_reg_start(struct ims_registration *reg,
         /* Nothing goes out: no failure of the network, tried again after
          * the local delay. */
         reg->state = IMS_REG_BACKOFF;
-        reg->retry_at_ms = now_ms + local_delay_ms(reg);
+        reg->retry_at_ms = local_wait_until(reg, now_ms);
         forget_binding(reg);
         return IMS_REG_EV_FAILED;
     }
@@ -1090,7 +1098,7 @@ static enum ims_reg_event restart_keeping_binding(struct ims_registration *reg,
 {
     if (new_binding(reg) != 0) {
         reg->state = IMS_REG_BACKOFF;
-        reg->retry_at_ms = now_ms + local_delay_ms(reg);
+        reg->retry_at_ms = local_wait_until(reg, now_ms);
         return IMS_REG_EV_FAILED;
     }
     initial_attempt_starts(reg, now_ms);
@@ -1461,7 +1469,7 @@ static enum ims_reg_event register_not_sent(struct ims_registration *reg,
                                             const struct ims_reg_response *rsp,
                                             uint64_t now_ms)
 {
-    uint64_t at = now_ms + local_delay_ms(reg);
+    uint64_t at = local_wait_until(reg, now_ms);
 
     if (reg->state == IMS_REG_REFRESHING) {
         reg->state = IMS_REG_REGISTERED;
@@ -1713,13 +1721,13 @@ enum ims_reg_event ims_reg_on_local_failure(struct ims_registration *reg,
         /* The binding stays valid: the refresh is due again after the
          * local delay (the one rule of a REGISTER that never left). */
         reg->state = IMS_REG_REGISTERED;
-        reg->refresh_at_ms = now_ms + local_delay_ms(reg);
+        reg->refresh_at_ms = local_wait_until(reg, now_ms);
         return IMS_REG_EV_NONE;
     case IMS_REG_REGISTERING:
         /* No binding yet: a new initial attempt, `failures` unchanged
          * (ims_reg_tick keeps it across the restart). */
         reg->state = IMS_REG_BACKOFF;
-        reg->retry_at_ms = now_ms + local_delay_ms(reg);
+        reg->retry_at_ms = local_wait_until(reg, now_ms);
         reg->refresh_at_ms = 0;
         reg->have_challenge = false;
         return IMS_REG_EV_FAILED;
@@ -2018,11 +2026,14 @@ void ims_reg_set_access(struct ims_registration *reg, bool available,
     reg->access = available;
     if (!available || was)
         return;
-    /* A REGISTER that never left (local_failures: none left since) waits
-     * its local delay "or the next access event": this return. */
-    if (!reg->due && reg->local_failures &&
-        (reg->state == IMS_REG_BACKOFF ||
-         (reg->state == IMS_REG_REGISTERED && reg->refresh_at_ms))) {
+    /* A REGISTER that never left waits its local delay "or the next access
+     * event": this return. Only that wait: one a loss of the binding, a
+     * retry delay or a Retry-After set since is kept. */
+    if (!reg->due && reg->local_at_ms &&
+        ((reg->state == IMS_REG_BACKOFF &&
+          reg->retry_at_ms == reg->local_at_ms) ||
+         (reg->state == IMS_REG_REGISTERED &&
+          reg->refresh_at_ms == reg->local_at_ms))) {
         reg->refresh_at_ms = 0;
         reg->due = true;
     }
