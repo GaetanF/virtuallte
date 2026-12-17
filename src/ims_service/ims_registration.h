@@ -279,6 +279,11 @@ struct ims_registration {
      * count of failures goes back to 0 if no initial registration starts
      * before it (24229a.txt:5137). 0: none. */
     uint64_t count_reset_at_ms;
+    /* Counts the P-CSCF cycles that ended: a failure after which no known
+     * P-CSCF is left that is neither the one used, tried in the cycle nor
+     * marked unavailable (24229a.txt:5132-5135, 5144-5145, 5364). Never
+     * reset: whoever follows the cycles compares two values. */
+    uint32_t cycles_ended;
 };
 
 /* Storage for one built REGISTER; the request points into it. */
@@ -335,6 +340,12 @@ void ims_reg_set_pcscf_list(struct ims_registration *reg,
 bool ims_reg_pcscf(const struct ims_registration *reg, uint8_t out[4]);
 /* That P-CSCF is in the current list. */
 bool ims_reg_pcscf_listed(const struct ims_registration *reg);
+
+/* P-CSCFs of the list tried in the current cycle. */
+unsigned ims_reg_pcscf_tried(const struct ims_registration *reg);
+/* Every known P-CSCF is barred by a Retry-After at `now_ms` (false with
+ * none known). */
+bool ims_reg_all_barred(const struct ims_registration *reg, uint64_t now_ms);
 
 /* Start registering on a fresh binding (new Call-ID), via the P-CSCF the
  * marks and the list order give (ims_reg_pcscf()). While the user plane

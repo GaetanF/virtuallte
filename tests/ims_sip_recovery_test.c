@@ -2430,6 +2430,65 @@ static void test_new_ip_all_barred_waits(void)
     printf("test_new_ip_all_barred_waits: ok\n");
 }
 
+/* ------------------------------------------------------------------------ */
+/* recovery levels                                                           */
+/* ------------------------------------------------------------------------ */
+
+/* Every REGISTER, to any P-CSCF, answered 305: each P-CSCF is left at once,
+ * a cycle of two ends in milliseconds. */
+static const struct peer_rule k_all_305[] = {
+    { .method = "REGISTER", .act = PEER_ACT_RESPOND, .code = 305,
+      .contact = "<sip:10.99.0.9:5060;lr>" },
+};
+
+static struct ims_service_reg_info g_lv_info;
+
+static int level_cycle_seen(void *ud)
+{
+    g_lv_info = info(ud);
+    return g_lv_info.levels.level == IMS_LEVEL_N3;
+}
+
+/*
+ * Every known P-CSCF used while 5GMM is not in normal service: N3 waits,
+ * nothing counted, and the registration's own retries go on under their
+ * delay (nothing stops sending); the next fact ends the wait.
+ */
+static void test_n1_n2_continue_during_n3(void)
+{
+    static struct sip_peer peer;
+    struct ims_service *svc = start_scripted(&peer, false, k_all_305, 1);
+    struct ims_service_reg_info i;
+
+    peer_push_normal_service(&peer, false);
+    peer_activate_list(&peer, k_ab, 2, 1);
+    assert(register_count_at_least(&peer, 2, 1000) == 0);
+    assert(wait_until(level_cycle_seen, svc, 1000) == 0);
+    i = g_lv_info;
+    assert(i.levels.waiting && i.levels.c3 == 0 && i.levels.c1 == 2 &&
+           i.levels.c2 == 2 && i.levels.known == 2);
+    assert(i.next_attempt_ms > 0);
+    /* The next cycle comes after the retry delay (W = 4 s here). */
+    assert(register_count_at_least(&peer, 4, 4000 + 1000) == 0);
+    ms_sleep(100);
+    i = info(svc);
+    printf("  N3 waiting (5GMM not in normal service): %d REGISTERs, "
+           "c1=%u c3=%u\n", peer_count(&peer, "REGISTER"), i.levels.c1,
+           i.levels.c3);
+    assert(i.levels.level == IMS_LEVEL_N3 && i.levels.waiting &&
+           i.levels.c3 == 0 && i.levels.c1 == 4);
+    assert(peer_count_to(&peer, "REGISTER", k_pa) == 2 &&
+           peer_count_to(&peer, "REGISTER", k_pb) == 2);
+    /* Normal service back: the wait ends, nothing counted for it. */
+    peer_push_normal_service(&peer, true);
+    ms_sleep(100);
+    i = info(svc);
+    assert(i.levels.level == IMS_LEVEL_N3 && !i.levels.waiting &&
+           i.levels.c3 == 0);
+    finish(svc);
+    printf("test_n1_n2_continue_during_n3: ok\n");
+}
+
 /* RECOVERY_TESTS="name,name": only those (a reproduction, one at a time). */
 static bool selected(const char *name)
 {
@@ -2501,6 +2560,7 @@ int main(void)
     RUN(test_messages_outstanding_at_rebind_fail_to_frontend);
     RUN(test_restoration_list_all_barred_waits);
     RUN(test_new_ip_all_barred_waits);
+    RUN(test_n1_n2_continue_during_n3);
     printf("ims_sip_recovery_test: OK\n");
     return 0;
 }

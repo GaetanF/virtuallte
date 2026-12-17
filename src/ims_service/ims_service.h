@@ -7,6 +7,7 @@
 
 #include "../runtime/ue_instance_config.h"
 #include "ims_call.h"
+#include "ims_levels.h"
 #include "ims_registration.h"
 #include "ims_sms_tracker.h"
 
@@ -57,6 +58,14 @@ struct ims_access_facts {
     /* The IMS PDU session's and its P-CSCF's generations, carried. */
     uint32_t ims_session_gen;
     uint32_t pcscf_gen;
+    /* 5GMM-REGISTERED.NORMAL-SERVICE (TS 24.501 §5.1.3.2.1.3.1): the
+     * recovery levels judge the IMS session only then. */
+    bool normal_service;
+    uint32_t normal_service_gen;
+    /* A 5GSM procedure of the IMS session runs (establishment, release,
+     * modification): the session is not judged while it does. */
+    bool ims_procedure;
+    uint32_t ims_procedure_gen;
 };
 /* Takes the service lock: call it after releasing any lock of the caller's
  * that the service's callbacks may take. */
@@ -111,6 +120,11 @@ struct ims_service_reg_info {
     uint32_t pcscf_gen;
     bool pcscf_in_use;
     uint8_t pcscf_used[4];
+    /* The recovery level and its counters (ims_levels.h), and the next
+     * attempt: the registration's next REGISTER or the recycle's time, on
+     * ims_service_now_ms()'s clock (0: none planned). */
+    struct ims_levels_info levels;
+    uint64_t next_attempt_ms;
 };
 void ims_service_registration_info(struct ims_service *svc,
                                    struct ims_service_reg_info *out);

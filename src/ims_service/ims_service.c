@@ -111,6 +111,75 @@ static const char *outcome_name(enum ims_sip_outcome o)
     return "?";
 }
 
+/*
+ * The IMS session as the recovery levels judge it, from what the bridge
+ * pushed and the worker applied: ACTIVE with a P-CSCF list, the user plane
+ * available (no T3525 block), 5GMM in normal service, no IMS 5GSM
+ * procedure, and its generations and address.
+ */
+static void level_facts(const struct ims_service *svc,
+                        struct ims_level_facts *f)
+{
+    memset(f, 0, sizeof(*f));
+    f->pdu_active = svc->bound.active && svc->bound.n_pcscf > 0;
+    f->user_plane = svc->seen_access.available &&
+                    !svc->seen_access.sr_blocked_t3525;
+    f->normal_service = svc->seen_access.normal_service;
+    f->procedure = svc->seen_access.ims_procedure;
+    f->session_gen = svc->bound.ims_session_gen;
+    f->pcscf_gen = svc->bound.pcscf_gen;
+    memcpy(f->ipv4, svc->bound.ipv4, 4);
+}
+
+/* What the registration looked like before a step, to tell the levels what
+ * the step did. */
+struct reg_mark {
+    unsigned failures;
+    uint32_t cycles_ended;
+    bool refresh;
+};
+
+static struct reg_mark reg_mark(const struct ims_registration *reg)
+{
+    struct reg_mark m = { .failures = reg->failures,
+                          .cycles_ended = reg->cycles_ended,
+                          .refresh = reg->state == IMS_REG_REFRESHING };
+
+    return m;
+}
+
+/*
+ * The levels follow the registration: a 2xx to a REGISTER, or a failure it
+ * counted (its count moved), with the cycle of P-CSCFs it may have ended.
+ * A REGISTER that never left, an answer that kept the binding, a binding
+ * that expired: no failure counted there, none here.
+ */
+static void levels_follow(struct ims_service *svc, const struct reg_mark *m,
+                          enum ims_reg_event ev, uint64_t now)
+{
+    struct ims_registration *reg = &svc->reg;
+    struct ims_level_failure f;
+    struct ims_level_facts facts;
+
+    if (ev == IMS_REG_EV_REGISTERED) {
+        ims_levels_on_registered(&svc->levels, m->refresh, now);
+        return;
+    }
+    if (reg->failures <= m->failures)
+        return;
+    memset(&f, 0, sizeof(f));
+    f.cls = reg->loss.cls;
+    f.status = reg->loss.status;
+    f.on_register = reg->loss.on_register;
+    f.cycle_ended = reg->cycles_ended != m->cycles_ended;
+    f.all_barred = ims_reg_all_barred(reg, now);
+    f.tried = ims_reg_pcscf_tried(reg);
+    f.known = reg->n_pcscf;
+    f.next_at_ms = reg->state == IMS_REG_BACKOFF ? reg->retry_at_ms : 0;
+    level_facts(svc, &facts);
+    ims_levels_on_failure(&svc->levels, &f, &facts, now);
+}
+
 static void on_register_response(void *ud, const struct ims_sip_result *res,
                                  const struct ims_sip_msg *rsp)
 {
@@ -166,7 +235,13 @@ static void on_register_response(void *ud, const struct ims_sip_result *res,
         }
     }
 
-    ev = ims_reg_on_response(&svc->reg, &r, now_ms());
+    {
+        struct reg_mark m = reg_mark(&svc->reg);
+        uint64_t now = now_ms();
+
+        ev = ims_reg_on_response(&svc->reg, &r, now);
+        levels_follow(svc, &m, ev, now);
+    }
     switch (ev) {
     case IMS_REG_EV_SEND:
         if (status == 423)
@@ -712,6 +787,7 @@ static void apply_pdu_state(struct ims_service *svc,
         ims_sms_relay_reset(&svc->relay);
         svc->pcscf_change_pending = false;
         svc->bound = *pdu;
+        ims_levels_on_new_session(&svc->levels, now_ms());
         return;
     }
     /* The session was released and established again between two pushes
@@ -751,6 +827,9 @@ static void apply_pdu_state(struct ims_service *svc,
          * holds the P-CSCF in use; else the P-CSCF restoration's initial
          * registration. */
         svc->bound = *pdu;
+        /* A fact of the session changed (its list): the levels look
+         * again. */
+        ims_levels_on_fact(&svc->levels, now_ms());
         if (svc->reg.pcscf_in_use && !ims_reg_pcscf_listed(&svc->reg))
             pcscf_left_the_list(svc);
         return;
@@ -763,6 +842,9 @@ static void apply_pdu_state(struct ims_service *svc,
         ims_voice_end(svc, IMS_CALL_END_NEW_IP);
     svc->pcscf_change_pending = false;
     svc->bound = *pdu;
+    /* A new session or a new address: what the levels counted was the
+     * old one's (their N4 back-off is kept). */
+    ims_levels_on_new_session(&svc->levels, now_ms());
     ev = ims_reg_restart(&svc->reg, pdu->ipv4, IMS_SIP_LOCAL_PORT, now_ms());
     /* Bound even while the attempt waits for the access. */
     (void)bind_transport(svc);
@@ -788,6 +870,17 @@ static uint64_t retry_seed(const struct ims_service *svc)
            ((uint64_t)clock() << 32);
 }
 
+/* The next REGISTER the registration plans after a failure (0: none, or
+ * one held for the access with no time of its own). */
+static uint64_t next_attempt_ms(struct ims_service *svc)
+{
+    const struct ims_registration *reg = &svc->reg;
+
+    if (reg->state != IMS_REG_BACKOFF || (reg->due && !reg->access))
+        return 0;
+    return reg->due ? reg->release_at_ms : reg->retry_at_ms;
+}
+
 void ims_service_notify_locked(struct ims_service *svc)
 {
     if (svc->notify_cb)
@@ -798,6 +891,7 @@ static void publish_registered(struct ims_service *svc)
 {
     bool reg = ims_reg_is_registered(&svc->reg);
     bool mo = reg && ims_reg_mo_identity(&svc->reg);
+    uint64_t next_attempt = next_attempt_ms(svc);
 
     pthread_mutex_lock(&svc->lock);
     /* The PDU changed during this cycle (ims_service_set_pdu_active, which
@@ -826,6 +920,8 @@ static void publish_registered(struct ims_service *svc)
         memcpy(svc->info.pcscf[i], svc->reg.pcscf[i].ip, 4);
     svc->info.pcscf_gen = svc->reg.pcscf_gen;
     svc->info.pcscf_in_use = ims_reg_pcscf(&svc->reg, svc->info.pcscf_used);
+    ims_levels_info(&svc->levels, &svc->info.levels);
+    svc->info.next_attempt_ms = next_attempt;
     pthread_mutex_unlock(&svc->lock);
 }
 
@@ -948,13 +1044,16 @@ static void apply_loss(struct ims_service *svc, bool stopping)
     bool refreshing = svc->reg.state == IMS_REG_REFRESHING ||
                       svc->reg.state == IMS_REG_REGISTERING;
     struct ims_reg_loss loss = svc->pending_loss;
+    struct reg_mark m = reg_mark(&svc->reg);
+    uint64_t now = now_ms();
 
     if (!svc->loss_pending)
         return;
     svc->loss_pending = false;
     if (stopping ||
-        ims_reg_invalidate(&svc->reg, &loss, now_ms()) != IMS_REG_EV_FAILED)
+        ims_reg_invalidate(&svc->reg, &loss, now) != IMS_REG_EV_FAILED)
         return;
+    levels_follow(svc, &m, IMS_REG_EV_FAILED, now);
     /* That REGISTER belonged to the lost binding: its end must not be
      * taken for the initial REGISTER that follows. */
     if (refreshing)
@@ -1008,6 +1107,8 @@ static void apply_access(struct ims_service *svc,
     }
     svc->access_ok = f->available && !f->sr_blocked_t3525;
     ims_reg_set_access(&svc->reg, svc->access_ok, now);
+    /* A fact the levels judge the session by: they look again. */
+    ims_levels_on_fact(&svc->levels, now);
     /* A REGISTER handed over in 5GMM-IDLE, its transmissions held for a
      * connection that T3525 now forbids asking for: it will not leave. */
     if (blocked_now &&
@@ -1288,8 +1389,10 @@ int ims_service_init(struct ims_service **out,
     ims_reg_identity_from_config(&id, cfg);
     ims_reg_init(&svc->reg, &id);
     ims_reg_seed(&svc->reg, retry_seed(svc));
-    /* Available until the bridge says otherwise. */
+    ims_levels_init(&svc->levels, 0, 0, retry_seed(svc));
+    /* Available, in normal service, until the bridge says otherwise. */
     svc->access.available = true;
+    svc->access.normal_service = true;
     svc->seen_access = svc->access;
     svc->access_ok = true;
     pthread_mutex_init(&svc->lock, NULL);
@@ -1538,7 +1641,11 @@ void ims_service_set_access(struct ims_service *svc,
               svc->access.sr_blocked_t3525 != f->sr_blocked_t3525 ||
               svc->access.sr_blocked_gen != f->sr_blocked_gen ||
               svc->access.ims_session_gen != f->ims_session_gen ||
-              svc->access.pcscf_gen != f->pcscf_gen;
+              svc->access.pcscf_gen != f->pcscf_gen ||
+              svc->access.normal_service != f->normal_service ||
+              svc->access.normal_service_gen != f->normal_service_gen ||
+              svc->access.ims_procedure != f->ims_procedure ||
+              svc->access.ims_procedure_gen != f->ims_procedure_gen;
     if (changed) {
         svc->access = *f;
         svc->access_seq++;

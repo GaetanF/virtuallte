@@ -424,6 +424,15 @@ static int pcscf_fresh(const struct ims_registration *reg, uint64_t now_ms)
     return -1;
 }
 
+unsigned ims_reg_pcscf_tried(const struct ims_registration *reg)
+{
+    unsigned n = 0;
+
+    for (unsigned i = 0; i < reg->n_pcscf; i++)
+        n += reg->pcscf[i].tried;
+    return n;
+}
+
 /* With every known P-CSCF barred by a Retry-After, the end of the first
  * bar to end; 0 when one is not barred (or none is known). */
 static uint64_t pcscf_bar_end(const struct ims_registration *reg,
@@ -440,6 +449,11 @@ static uint64_t pcscf_bar_end(const struct ims_registration *reg,
             end = h;
     }
     return end;
+}
+
+bool ims_reg_all_barred(const struct ims_registration *reg, uint64_t now_ms)
+{
+    return pcscf_bar_end(reg, now_ms) != 0;
 }
 
 /*
@@ -501,6 +515,8 @@ static void after_flow_failure(struct ims_registration *reg, uint64_t now_ms,
                 reg->pcscf[next].ip[2], reg->pcscf[next].ip[3]);
         return;
     }
+    if (reg->n_pcscf)
+        reg->cycles_ended++;
     for (unsigned i = 0; i < reg->n_pcscf; i++)
         reg->pcscf[i].tried = false;
     reg->retry_at_ms = now_ms + delay;
@@ -1577,6 +1593,10 @@ enum ims_reg_event ims_reg_on_response(struct ims_registration *reg,
      * initial registration, not "via ... the same P-CSCF" (5137). */
     if (!rereg || rsp->has_retry_after)
         mark_answer(reg, rsp, now_ms);
+    /* No other P-CSCF left for the attempt after the delay: the cycle is
+     * over (the next attempt starts a new one, pcscf_choose). */
+    if (reg->n_pcscf && pcscf_fresh(reg, now_ms) < 0)
+        reg->cycles_ended++;
     if (rsp->status && rsp->has_retry_after) {
         /* A 503's (not above Timer F) keeps the P-CSCF: its wait; any
          * other: the bars, or with none known, the wait itself. */

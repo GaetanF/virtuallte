@@ -13,6 +13,7 @@
 #include <stdint.h>
 
 #include "ims_call.h"
+#include "ims_levels.h"
 #include "ims_registration.h"
 #include "ims_service.h"
 #include "ims_sms.h"
@@ -201,6 +202,9 @@ struct ims_service {
     /* The P-CSCF in use left the list while a call was up: the initial
      * registration via another one waits for the last call's end. */
     bool pcscf_change_pending;
+    /* The recovery levels, fed by the registration's failures and the
+     * pushed facts; kept across IMS sessions (their N4 back-off is). */
+    struct ims_levels levels;
 
     struct ims_voice voice;
 };

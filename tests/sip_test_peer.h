@@ -892,6 +892,33 @@ PEER_FN unsigned peer_refused(struct sip_peer *p)
     return n;
 }
 
+/* The service's initial view of the access, before the first push:
+ * available, in 5GMM normal service. p->lock held. */
+PEER_FN void peer_access_initial(struct sip_peer *p)
+{
+    if (p->access.available_gen == 0 && !p->access.available &&
+        p->access.normal_service_gen == 0 && !p->access.normal_service) {
+        p->access.available = true;
+        p->access.normal_service = true;
+    }
+}
+
+/* 5GMM in normal service (true) or not, with its generation. */
+PEER_FN void peer_push_normal_service(struct sip_peer *p, bool normal)
+{
+    struct ims_access_facts f;
+
+    pthread_mutex_lock(&p->lock);
+    peer_access_initial(p);
+    if (p->access.normal_service != normal) {
+        p->access.normal_service = normal;
+        p->access.normal_service_gen++;
+    }
+    f = p->access;
+    pthread_mutex_unlock(&p->lock);
+    ims_service_set_access(p->svc, &f);
+}
+
 /* The access facts as the state bridge pushes them: `available` with its
  * generation, bumped on each change only. */
 PEER_FN void peer_push_access(struct sip_peer *p, bool available)
@@ -899,8 +926,7 @@ PEER_FN void peer_push_access(struct sip_peer *p, bool available)
     struct ims_access_facts f;
 
     pthread_mutex_lock(&p->lock);
-    if (p->access.available_gen == 0 && !p->access.available)
-        p->access.available = true;       /* the service's initial view */
+    peer_access_initial(p);
     if (p->access.available != available) {
         p->access.available = available;
         p->access.available_gen++;
@@ -938,8 +964,7 @@ PEER_FN void peer_push_sr_blocked(struct sip_peer *p, bool blocked)
     struct ims_access_facts f;
 
     pthread_mutex_lock(&p->lock);
-    if (p->access.available_gen == 0 && !p->access.available)
-        p->access.available = true;
+    peer_access_initial(p);
     if (p->access.sr_blocked_t3525 != blocked) {
         p->access.sr_blocked_t3525 = blocked;
         p->access.sr_blocked_gen++;

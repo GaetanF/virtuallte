@@ -3761,8 +3761,61 @@ static void test_restart_keeps_retry_delay_unless_fresh_pcscf(void)
     printf("test_restart_keeps_retry_delay_unless_fresh_pcscf: ok\n");
 }
 
+/*
+ * The end of a P-CSCF cycle, which the recovery levels follow: a failure
+ * after which no known P-CSCF is left that is neither the one used, tried
+ * in the cycle nor marked unavailable (24229a.txt:5132-5135, 5144-5145).
+ * Told for a failure that moves to the next P-CSCF at once (Timer F) and
+ * for one that waits for the retry delay first (504); a list all barred by
+ * Retry-After is told apart.
+ */
+static void test_pcscf_cycle_end_reported(void)
+{
+    struct ims_reg_response tf = timer_f(true);
+    struct ims_registration reg;
+    uint64_t at;
+    uint32_t c;
+
+    /* Timer F on A, then on B. */
+    start_with_list(&reg, ABC, 2, 0);
+    c = reg.cycles_ended;
+    assert(ims_reg_on_response(&reg, &tf, 32000) == IMS_REG_EV_FAILED);
+    assert(reg.cycles_ended == c && ims_reg_pcscf_tried(&reg) == 1);
+    assert(ims_reg_tick(&reg, 32000) == IMS_REG_EV_SEND && in_use(&reg, PB));
+    assert(ims_reg_on_response(&reg, &tf, 64000) == IMS_REG_EV_FAILED);
+    assert(reg.cycles_ended == c + 1 && !ims_reg_all_barred(&reg, 64000));
+
+    /* 504 to A, then to B, each after the retry delay. */
+    start_with_list(&reg, ABC, 2, 0);
+    c = reg.cycles_ended;
+    assert(answer_ra(&reg, 504, 0, 100) == IMS_REG_EV_FAILED);
+    assert(reg.cycles_ended == c && ims_reg_pcscf_tried(&reg) == 1);
+    assert(ims_reg_next_deadline(&reg, &at));
+    assert(ims_reg_tick(&reg, at) == IMS_REG_EV_SEND && in_use(&reg, PB));
+    assert(answer_ra(&reg, 504, 0, at + 100) == IMS_REG_EV_FAILED);
+    assert(reg.cycles_ended == c + 1);
+
+    /* 503 with a Retry-After above Timer F to both: barred. */
+    start_with_list(&reg, ABC, 2, 0);
+    c = reg.cycles_ended;
+    assert(answer_ra(&reg, 503, 600, 100) == IMS_REG_EV_FAILED);
+    assert(reg.cycles_ended == c && !ims_reg_all_barred(&reg, 100));
+    assert(ims_reg_tick(&reg, 100) == IMS_REG_EV_SEND && in_use(&reg, PB));
+    assert(answer_ra(&reg, 503, 600, 200) == IMS_REG_EV_FAILED);
+    assert(reg.cycles_ended == c + 1 && ims_reg_all_barred(&reg, 200));
+    assert(!ims_reg_all_barred(&reg, 100 + 600000));
+
+    /* One P-CSCF: each failure ends its cycle. */
+    start_with_list(&reg, ABC, 1, 0);
+    c = reg.cycles_ended;
+    assert(answer_ra(&reg, 500, 0, 100) == IMS_REG_EV_FAILED);
+    assert(reg.cycles_ended == c + 1);
+    printf("test_pcscf_cycle_end_reported: ok\n");
+}
+
 int main(void)
 {
+    test_pcscf_cycle_end_reported();
     test_pcscf_marks_kept_across_same_list();
     test_restart_waits_for_retry_after_bars();
     test_restart_keeps_retry_delay_unless_fresh_pcscf();

@@ -415,8 +415,10 @@ static bool bridge_engine_step(struct state_bridge *b, uint64_t *tick_ms)
  * Engine thread, engine_lock held: the access facts IMS acts on, from the
  * engine's snapshot. Unavailable only with no cell or while searching a
  * PLMN (5GMM NO-CELL-AVAILABLE, PLMN-SEARCH); 5GMM-IDLE is available, a
- * service request brings the connection back. Returns true, with the facts
- * in *out, when one changed since the last push.
+ * service request brings the connection back. With them, what the IMS
+ * recovery levels judge the session by: 5GMM-REGISTERED.NORMAL-SERVICE,
+ * and a 5GSM procedure of the IMS session running. Returns true, with the
+ * facts in *out, when one changed since the last push.
  */
 static bool bridge_ims_access(struct state_bridge *b,
                               struct ims_access_facts *out)
@@ -425,6 +427,9 @@ static bool bridge_ims_access(struct state_bridge *b,
     struct ims_access_facts *a = &b->ims_access;
     bool available = snap->mm_substate != UE_MM_SUB_NO_CELL_AVAILABLE &&
                      snap->mm_substate != UE_MM_SUB_PLMN_SEARCH;
+    bool normal = snap->mm_state == UE_MM_REGISTERED_HOME &&
+                  snap->mm_substate == UE_MM_SUB_NORMAL_SERVICE;
+    bool procedure = b->engine.ctx.sm_ims.procedure != UE_SM_PROC_IDLE;
     bool changed = !b->ims_access_valid;
 
     if (!b->ims_access_valid) {
@@ -440,6 +445,16 @@ static bool bridge_ims_access(struct state_bridge *b,
     if (a->sr_blocked_t3525 != snap->sr_blocked_t3525) {
         a->sr_blocked_t3525 = snap->sr_blocked_t3525;
         a->sr_blocked_gen++;
+        changed = true;
+    }
+    if (a->normal_service != normal) {
+        a->normal_service = normal;
+        a->normal_service_gen++;
+        changed = true;
+    }
+    if (a->ims_procedure != procedure) {
+        a->ims_procedure = procedure;
+        a->ims_procedure_gen++;
         changed = true;
     }
     if (a->ims_session_gen != snap->ims_session_gen ||

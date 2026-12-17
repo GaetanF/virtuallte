@@ -2968,6 +2968,7 @@ static void test_bridge_pushes_ims_access_facts(void)
                            .auth_failure_cause = -1 };
     struct ue_engine_snapshot snap;
     struct ims_service_reg_info i;
+    uint32_t normal_gen;
 
     lb.accept_guti = lb.update_known = lb.answer_sr = true;
     ims_registered_behind_gnb(&lb, &peer, 3600);
@@ -2976,13 +2977,22 @@ static void test_bridge_pushes_ims_access_facts(void)
     assert(i.access.available && i.access.available_gen == 0);
     assert(i.access.ims_session_gen == snap.ims_session_gen);
     assert(i.access.pcscf_gen == snap.ims_pcscf_gen && snap.ims_pcscf_gen > 0);
+    /* What the recovery levels judge the session by: 5GMM normal service,
+     * and no IMS 5GSM procedure once the session is up. */
+    assert(i.access.normal_service && i.access.normal_service_gen > 0);
+    assert(!i.access.ims_procedure && i.access.ims_procedure_gen > 0);
+    normal_gen = i.access.normal_service_gen;
 
     lose_the_gnb(&lb, 300, &snap);
     i = ims_info();
-    printf("  no cell: IMS told available=%d gen %u, outages %u\n",
-           (int)i.access.available, (unsigned)i.access.available_gen,
-           i.access_outages);
+    printf("  no cell: IMS told available=%d gen %u, normal service=%d gen "
+           "%u, outages %u\n", (int)i.access.available,
+           (unsigned)i.access.available_gen, (int)i.access.normal_service,
+           (unsigned)i.access.normal_service_gen, i.access_outages);
     assert(!i.access.available && i.access.available_gen == 1);
+    assert(!i.access.normal_service &&
+           i.access.normal_service_gen > normal_gen);
+    normal_gen = i.access.normal_service_gen;
     assert(i.access_outages == 1);
 
     lb.silent = false;
@@ -2992,6 +3002,8 @@ static void test_bridge_pushes_ims_access_facts(void)
     assert(loopback_pump(&lb, 300, NULL));
     i = ims_info();
     assert(i.access.available && i.access.available_gen == 2);
+    assert(i.access.normal_service &&
+           i.access.normal_service_gen > normal_gen);
     assert(i.access_outages == 1 && state_bridge_ims_registered());
     lb.ims_peer = NULL;
     state_bridge_shutdown_default();
