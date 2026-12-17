@@ -1196,6 +1196,185 @@ static void test_call_kept_on_refresh_final_failure(void)
 }
 
 /* Not run: SA teardown is not in this build (no IPsec); see the report. */
+/* ------------------------------------------------------------------------ */
+/* the P-CSCF list changes with a call up (annex U P-CSCF restoration)      */
+/* ------------------------------------------------------------------------ */
+
+static const uint8_t k_pa[4] = {10, 60, 0, 1};      /* the peer's pcscf_ip */
+static const uint8_t k_pb[4] = {10, 60, 0, 7};
+static const uint8_t k_ab[2][4] = { {10, 60, 0, 1}, {10, 60, 0, 7} };
+static const uint8_t k_b[1][4] = { {10, 60, 0, 7} };
+
+/* A voice service registered via A, A then B known, the peer's rules
+ * `rules`. */
+static struct ims_service *start_ab(struct sip_peer *peer,
+                                    const struct peer_rule *rules, size_t n)
+{
+    struct ue_instance_config cfg;
+    struct ims_service *svc;
+    struct ims_service_reg_info i;
+
+    ims_sip_engine_test_set_timers(&k_timers);
+    ims_reg_test_set_backoff(TEST_BACKOFF_BASE_MS, TEST_BACKOFF_MAX_MS);
+    assert(ue_instance_config_set_defaults(&cfg) == 0);
+    cfg.voice.enabled = true;
+    assert(ims_service_init(&svc, &cfg) == 0);
+    peer_init(peer, svc);
+    __atomic_store_n(&g_rtp_out, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_rtp_held, 0, __ATOMIC_RELAXED);
+    peer->raw_hook = count_rtp;
+    peer->raw_ud = peer;
+    for (size_t k = 0; k < n; k++)
+        peer_script(peer, &rules[k]);
+    peer_activate_list(peer, k_ab, 2, 1);
+    assert(wait_until(is_registered, svc, 3000) == 0);
+    ims_service_registration_info(svc, &i);
+    assert(i.pcscf_in_use && !memcmp(i.pcscf_used, k_pa, 4));
+    return svc;
+}
+
+static bool using(struct ims_service *svc, const uint8_t ip[4])
+{
+    struct ims_service_reg_info i;
+
+    ims_service_registration_info(svc, &i);
+    return i.registered && i.pcscf_in_use && !memcmp(i.pcscf_used, ip, 4);
+}
+
+static int register_to(struct sip_peer *p, const uint8_t ip[4], int n,
+                       unsigned max_ms)
+{
+    uint64_t end = test_now_ms() + max_ms;
+
+    while (peer_count_to(p, "REGISTER", ip) < n) {
+        if (test_now_ms() >= end)
+            return -1;
+        ms_sleep(5);
+    }
+    return 0;
+}
+
+/*
+ * The list loses the P-CSCF in use while a call is up: "the UE may wait
+ * until the UE has detected that the ongoing session has ended before
+ * performing an initial registration" (24229a.txt:23801), taken: the call
+ * and its media go on, nothing is registered anew; at the call's end (its
+ * BYE via A, as its dialog was), the initial registration via B at once.
+ */
+static void test_pcscf_change_waits_for_call_end(void)
+{
+    static struct sip_peer peer;
+    const struct peer_rule rules[] = {
+        { .method = "REGISTER", .act = PEER_ACT_ACCEPT, .expires_s = 600 },
+        { .method = "BYE", .act = PEER_ACT_ACCEPT },
+    };
+    struct ims_service *svc = start_ab(&peer, rules, 2);
+    struct peer_txn bye, reg;
+    struct dlg d;
+    uint32_t id = mo_active(&peer, svc, &d);
+
+    assert(rtp_flowing(200));
+    peer_activate_list(&peer, k_b, 1, 2);
+    ms_sleep(1000);
+    assert(call_in_state(svc, id, IMS_CALL_ACTIVE, 0, NULL));
+    assert(rtp_flowing(200));
+    assert(peer_count(&peer, "REGISTER") == 1 && using(svc, k_pa));
+
+    assert(ims_service_call_hangup(svc, id) == 0);
+    assert(call_in_state(svc, id, IMS_CALL_RELEASED, 2000, NULL));
+    assert(peer_txn(&peer, "BYE", 0, &bye) == 0 && !memcmp(bye.dst_ip, k_pa, 4));
+    assert(register_to(&peer, k_pb, 1, 1000) == 0);
+    assert(peer_txn(&peer, "REGISTER", 1, &reg) == 0);
+    printf("  list without A during the call: kept; REGISTER to B %lld ms "
+           "after the BYE's last send\n",
+           (long long)reg.first_ms - (long long)bye.last_ms);
+    assert((long long)reg.first_ms - (long long)bye.last_ms < 500);
+    assert(wait_until(is_registered, svc, 1000) == 0 && using(svc, k_pb));
+    finish(svc);
+    printf("test_pcscf_change_waits_for_call_end: ok\n");
+}
+
+/*
+ * The wait for the call's end gives way to a recovery that comes first.
+ * A re-REGISTER's Timer F via A: the flow failed, the call ends with it
+ * (no BYE, TS 24.229 §5.1.1.4.1) and the initial registration goes via B
+ * at once. A MESSAGE answered 503 (the binding lost, 24229a.txt:5969-5975):
+ * the initial registration via B at once, the call (not ended by that
+ * event) goes on; the SIP transport has one P-CSCF, so a later BYE of the
+ * dialog goes via B.
+ */
+static void test_pcscf_change_with_call_recovery_trigger_first(void)
+{
+    static struct sip_peer peer;
+    static const uint8_t k_sms[] = {0x00, 0x01, 0x00, 0x0b, 0x91, 0x33, 0x16,
+                                    0x21, 0x32, 0x43, 0xf4, 0x00, 0x00, 0x02,
+                                    0xe8, 0x34};
+    const struct peer_rule timer_f_rules[] = {
+        { .method = "REGISTER", .count = 1, .act = PEER_ACT_ACCEPT,
+          .expires_s = 4, .to = k_pa },
+        { .method = "REGISTER", .act = PEER_ACT_SILENT, .to = k_pa },
+        { .method = "REGISTER", .act = PEER_ACT_ACCEPT, .expires_s = 600 },
+    };
+    const struct peer_rule m1_rules[] = {
+        { .method = "REGISTER", .act = PEER_ACT_ACCEPT, .expires_s = 600 },
+        { .method = "MESSAGE", .count = 1, .act = PEER_ACT_RESPOND,
+          .code = 503, .to = k_pa },
+        { .method = "BYE", .act = PEER_ACT_ACCEPT },
+    };
+    struct ims_service *svc = start_ab(&peer, timer_f_rules, 3);
+    struct peer_txn refresh, reg, bye;
+    struct dlg d;
+    uint32_t id = mo_active(&peer, svc, &d), ref;
+    enum ims_sms_result res;
+    bool done;
+
+    peer_activate_list(&peer, k_b, 1, 2);
+    ms_sleep(300);
+    assert(call_in_state(svc, id, IMS_CALL_ACTIVE, 0, NULL) &&
+           peer_count(&peer, "REGISTER") == 1);
+    /* The refresh at 2 s goes to A, which does not answer. */
+    (void)expect_end(svc, id, IMS_CALL_END_FLOW_FAILED,
+                     IMS_CALL_CAUSE_NETWORK_LOST, 2000 + 3200 + 1500);
+    assert(register_to(&peer, k_pb, 1, 1000) == 0);
+    assert(peer_txn(&peer, "REGISTER", 1, &refresh) == 0 &&
+           !memcmp(refresh.dst_ip, k_pa, 4));
+    assert(peer_txn(&peer, "REGISTER", 2, &reg) == 0 &&
+           !memcmp(reg.dst_ip, k_pb, 4));
+    printf("  re-REGISTER Timer F via A first: call ended, REGISTER to B "
+           "%lld ms after the refresh's last send\n",
+           (long long)reg.first_ms - (long long)refresh.last_ms);
+    assert(peer_bye_count(&peer) == 0 && peer_count(&peer, "CANCEL") == 0);
+    assert(wait_until(is_registered, svc, 1000) == 0 && using(svc, k_pb));
+    finish(svc);
+
+    svc = start_ab(&peer, m1_rules, 3);
+    id = mo_active(&peer, svc, &d);
+    peer_activate_list(&peer, k_b, 1, 2);
+    ms_sleep(300);
+    assert(peer_count(&peer, "REGISTER") == 1);
+    assert(ims_service_submit_sms(svc, k_sms, sizeof(k_sms), &ref) == 0);
+    assert(register_to(&peer, k_pb, 1, 1000) == 0);
+    for (int k = 0; k < 200; k++) {
+        assert(ims_service_poll_sms_result(svc, ref, &done, &res) == 0);
+        if (done)
+            break;
+        ms_sleep(5);
+    }
+    assert(done && res == IMS_SMS_RESULT_SEND_FAILED);
+    assert(wait_until(is_registered, svc, 1000) == 0 && using(svc, k_pb));
+    assert(call_in_state(svc, id, IMS_CALL_ACTIVE, 0, NULL));
+    assert(ims_service_call_hangup(svc, id) == 0);
+    assert(call_in_state(svc, id, IMS_CALL_RELEASED, 2000, NULL));
+    assert(peer_txn(&peer, "BYE", 0, &bye) == 0);
+    printf("  503 to a MESSAGE via A first: REGISTER to B, call kept; its "
+           "BYE went to %u.%u.%u.%u\n", bye.dst_ip[0], bye.dst_ip[1],
+           bye.dst_ip[2], bye.dst_ip[3]);
+    assert(!memcmp(bye.dst_ip, k_pb, 4));
+    assert(peer_count(&peer, "REGISTER") == 2);
+    finish(svc);
+    printf("test_pcscf_change_with_call_recovery_trigger_first: ok\n");
+}
+
 static void test_call_ends_on_sa_gone(void)
 {
     printf("test_call_ends_on_sa_gone: NOT_RUN (no security association "
@@ -1244,6 +1423,8 @@ int main(void)
     RUN(test_call_kept_on_short_radio_loss);
     RUN(test_call_kept_on_refresh_final_failure);
     RUN(test_call_ends_on_sa_gone);
+    RUN(test_pcscf_change_waits_for_call_end);
+    RUN(test_pcscf_change_with_call_recovery_trigger_first);
     printf("ims_call_end_test: OK\n");
     return 0;
 }

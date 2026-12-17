@@ -600,6 +600,64 @@ static int bind_transport(struct ims_service *svc)
     return 0;
 }
 
+/*
+ * The P-CSCF in use is no longer in the IMS session's list (P-CSCF
+ * restoration, TS 24.229 annex U, 24229a.txt:23798): "the UE shall
+ * acquire a different P-CSCF address" and, "not having an ongoing
+ * session", perform an initial registration (23802), via the list's first
+ * one not marked. The old P-CSCF is gone: nothing is sent to it, no
+ * de-REGISTER. A REGISTER in flight to it is given up (one REGISTER at a
+ * time). Nothing to do when a recovery already moved the registration to
+ * a P-CSCF of the list.
+ */
+static void register_elsewhere(struct ims_service *svc)
+{
+    uint8_t old[4];
+
+    if (!ims_reg_pcscf(&svc->reg, old) || ims_reg_pcscf_listed(&svc->reg))
+        return;
+    LOG_INF(IMS, "IMS P-CSCF %u.%u.%u.%u no longer listed: initial "
+            "registration via another one", old[0], old[1], old[2], old[3]);
+    if (svc->reg.state == IMS_REG_REGISTERING ||
+        svc->reg.state == IMS_REG_REFRESHING)
+        ims_sip_engine_abandon(svc->engine, on_register_response);
+    if (ims_reg_start(&svc->reg, svc->bound.ipv4, IMS_SIP_LOCAL_PORT,
+                      now_ms()) == IMS_REG_EV_SEND)
+        send_register(svc);
+}
+
+/*
+ * With an ongoing session, "the UE may wait until the UE has detected that
+ * the ongoing session has ended before performing an initial
+ * registration" (24229a.txt:23801): the valid contexts are kept, the call
+ * goes on via the old P-CSCF. The registration moves when the last call
+ * ends (pcscf_change_after_calls), or earlier when a recovery of its own
+ * (a re-REGISTER's Timer F, a request losing the binding, its expiry)
+ * starts an initial registration, which goes via the new list.
+ */
+static void pcscf_left_the_list(struct ims_service *svc)
+{
+    if (ims_call_live_count(svc->voice.mgr) > 0) {
+        if (!svc->pcscf_change_pending)
+            LOG_INF(IMS, "IMS P-CSCF in use left the list: initial "
+                    "registration once the ongoing call ends");
+        svc->pcscf_change_pending = true;
+        return;
+    }
+    svc->pcscf_change_pending = false;
+    register_elsewhere(svc);
+}
+
+/* The pass that sees the last call end serves a waiting P-CSCF change. */
+static void pcscf_change_after_calls(struct ims_service *svc, bool stopping)
+{
+    if (!svc->pcscf_change_pending || stopping ||
+        ims_call_live_count(svc->voice.mgr) > 0)
+        return;
+    svc->pcscf_change_pending = false;
+    register_elsewhere(svc);
+}
+
 /* Apply a new PDU state published by the state bridge. */
 static void apply_pdu_state(struct ims_service *svc,
                             const struct ims_pdu_facts *pdu)
@@ -620,6 +678,7 @@ static void apply_pdu_state(struct ims_service *svc,
         svc->flow_failed = false;
         ims_reg_reset(&svc->reg);
         ims_sms_relay_reset(&svc->relay);
+        svc->pcscf_change_pending = false;
         svc->bound = *pdu;
         return;
     }
@@ -630,9 +689,13 @@ static void apply_pdu_state(struct ims_service *svc,
                 pdu->n_pcscf, (unsigned)pdu->pcscf_gen);
     ims_reg_set_pcscf_list(&svc->reg, (const uint8_t (*)[4])pdu->pcscf,
                            pdu->n_pcscf, pdu->pcscf_gen);
-    if (was_usable && !memcmp(svc->bound.ipv4, pdu->ipv4, 4) &&
-        !memcmp(svc->bound.pcscf[0], pdu->pcscf[0], 4)) {
+    if (was_usable && !memcmp(svc->bound.ipv4, pdu->ipv4, 4)) {
+        /* The same address, a new list: nothing changes while it still
+         * holds the P-CSCF in use; else the P-CSCF restoration's initial
+         * registration. */
         svc->bound = *pdu;
+        if (svc->reg.pcscf_in_use && !ims_reg_pcscf_listed(&svc->reg))
+            pcscf_left_the_list(svc);
         return;
     }
     /* A new address: the dialogs were bound to the old one (Contact, Via,
@@ -641,10 +704,7 @@ static void apply_pdu_state(struct ims_service *svc,
      * alone is not this event. */
     if (was_usable && memcmp(svc->bound.ipv4, pdu->ipv4, 4) != 0)
         ims_voice_end(svc, IMS_CALL_END_NEW_IP);
-    /* A new first P-CSCF: registered anew via it. */
-    if (was_usable && memcmp(svc->bound.pcscf[0], pdu->pcscf[0], 4) != 0)
-        svc->reg.pcscf_in_use = false;
-
+    svc->pcscf_change_pending = false;
     svc->bound = *pdu;
     ev = ims_reg_start(&svc->reg, pdu->ipv4, IMS_SIP_LOCAL_PORT, now_ms());
     /* Bound even while the attempt waits for the access. */
@@ -1025,6 +1085,7 @@ static void worker_cycle(struct ims_service *svc, uint64_t budget_ms,
 
     publish_registered(svc);
     ims_voice_cycle(svc);
+    pcscf_change_after_calls(svc, stopping);
 }
 
 /* Calls are ended (BYE/CANCEL) before de-REGISTER, within the same bound. */

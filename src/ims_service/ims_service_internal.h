@@ -198,6 +198,9 @@ struct ims_service {
     /* A re-REGISTER's Timer F said the flow failed: its dialogs and
      * transactions are stopped by the worker cycle, outside PJSIP. */
     bool flow_failed;
+    /* The P-CSCF in use left the list while a call was up: the initial
+     * registration via another one waits for the last call's end. */
+    bool pcscf_change_pending;
 
     struct ims_voice voice;
 };

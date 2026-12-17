@@ -2178,6 +2178,77 @@ static void test_305_uses_other_pcscf(void)
     printf("test_305_uses_other_pcscf: ok\n");
 }
 
+static const uint8_t k_b[1][4] = { {10, 60, 0, 7} };
+static const uint8_t k_ba[2][4] = { {10, 60, 0, 7}, {10, 60, 0, 1} };
+
+/*
+ * P-CSCF restoration (24229a.txt:23798, 23802): the IMS session's new list
+ * no longer holds the P-CSCF in use, no call is up: an initial
+ * registration (new Call-ID, CSeq 1) via the new list's first P-CSCF, at
+ * once; the old one is gone, nothing is sent to it, no de-REGISTER.
+ */
+static void test_pcscf_change_reregisters_to_new(void)
+{
+    static struct sip_peer peer;
+    const struct peer_rule rules[] = {
+        { .method = "REGISTER", .act = PEER_ACT_ACCEPT },
+    };
+    struct ims_service *svc = start_ab(&peer, false, rules, 1);
+    struct peer_txn ta, tb;
+    uint64_t pushed;
+
+    assert(wait_until(is_registered, svc, 3000) == 0 && used_pcscf(svc, k_pa));
+    pushed = test_now_ms();
+    peer_activate_list(&peer, k_b, 1, 2);
+    assert(register_count_at_least(&peer, 2, 1000) == 0);
+    assert(wait_until(is_registered, svc, 1000) == 0);
+    assert(peer_txn(&peer, "REGISTER", 0, &ta) == 0);
+    assert(peer_txn(&peer, "REGISTER", 1, &tb) == 0 &&
+           !memcmp(tb.dst_ip, k_pb, 4) && tb.cseq == 1 &&
+           strcmp(ta.call_id, tb.call_id) != 0);
+    printf("  new list without A: REGISTER to B %lld ms after the push\n",
+           (long long)tb.first_ms - (long long)pushed);
+    assert(tb.first_ms - pushed < 300);
+    assert(used_pcscf(svc, k_pb) && info(svc).pcscf_gen == 2);
+    ms_sleep(300);
+    /* Nothing more to A: no de-REGISTER, nothing else. */
+    assert(peer_count_to(&peer, NULL, k_pa) == 1);
+    finish(svc);
+    printf("test_pcscf_change_reregisters_to_new: ok\n");
+}
+
+/*
+ * A new list that still holds the P-CSCF in use, in another order, or the
+ * same list under a new generation: nothing changes (the registration,
+ * its generation, the P-CSCF in use); only the list and its generation
+ * are taken.
+ */
+static void test_pcscf_list_change_keeping_current_does_nothing(void)
+{
+    static struct sip_peer peer;
+    const struct peer_rule rules[] = {
+        { .method = "REGISTER", .act = PEER_ACT_ACCEPT },
+    };
+    struct ims_service *svc = start_ab(&peer, false, rules, 1);
+    struct ims_service_reg_info i;
+    uint32_t gen0;
+
+    assert(wait_until(is_registered, svc, 3000) == 0 && used_pcscf(svc, k_pa));
+    gen0 = info(svc).generation;
+    peer_activate_list(&peer, k_ba, 2, 2);          /* B first now */
+    ms_sleep(500);
+    i = info(svc);
+    assert(i.pcscf_gen == 2 && i.n_pcscf == 2 && !memcmp(i.pcscf, k_ba, 8));
+    assert(used_pcscf(svc, k_pa) && i.registered && i.generation == gen0);
+    peer_activate_list(&peer, k_ab, 2, 3);          /* the same, newer */
+    ms_sleep(300);
+    i = info(svc);
+    assert(i.pcscf_gen == 3 && used_pcscf(svc, k_pa) && i.generation == gen0);
+    assert(peer_count(&peer, "REGISTER") == 1 && peer_count(&peer, NULL) == 1);
+    finish(svc);
+    printf("test_pcscf_list_change_keeping_current_does_nothing: ok\n");
+}
+
 /* RECOVERY_TESTS="name,name": only those (a reproduction, one at a time). */
 static bool selected(const char *name)
 {
@@ -2243,6 +2314,8 @@ int main(void)
     RUN(test_non_register_503_retry_after_uses_other_pcscf);
     RUN(test_503_retry_after_marks_pcscf_unavailable);
     RUN(test_305_uses_other_pcscf);
+    RUN(test_pcscf_change_reregisters_to_new);
+    RUN(test_pcscf_list_change_keeping_current_does_nothing);
     printf("ims_sip_recovery_test: OK\n");
     return 0;
 }
