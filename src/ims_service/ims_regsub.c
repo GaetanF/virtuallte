@@ -61,11 +61,13 @@ enum ims_regsub_event ims_regsub_start(struct ims_regsub *s, uint32_t binding,
 {
     int last = s->last_status;
     unsigned refusals = s->refusals, quick = s->quick_left;
+    unsigned lost = s->lost_streak;
 
     memset(s, 0, sizeof(*s));
     s->last_status = last;
     s->refusals = refusals;
     s->quick_left = quick;
+    s->lost_streak = lost;
     s->state = IMS_REGSUB_SUBSCRIBING;
     s->binding = binding;
     snprintf(s->aor, sizeof(s->aor), "%s", aor);
@@ -179,6 +181,7 @@ enum ims_regsub_event ims_regsub_on_response(struct ims_regsub *s,
         uint32_t d = r->has_expires ? r->expires : IMS_REGSUB_EXPIRES;
 
         take_dialog(s, r);
+        s->lost_streak = 0;
         /* A NOTIFY's expires came first: it stands. */
         if (s->notify_duration && s->state == IMS_REGSUB_SUBSCRIBING) {
             s->state = IMS_REGSUB_ACTIVE;
@@ -213,11 +216,13 @@ enum ims_regsub_event ims_regsub_on_response(struct ims_regsub *s,
     }
     s->state = IMS_REGSUB_NONE;
     clear_times(s);
-    /* An end that lost the contact: not before a re-REGISTER is answered
-     * (the initial registration that follows would subscribe straight into
-     * the same failure). */
+    /* An end that lost the contact: the initial registration it brings
+     * subscribes again (24229a.txt:5250-5253); a second in a row waits for
+     * a re-REGISTER's 2xx or a new context, so that a core failing every
+     * SUBSCRIBE never makes a register, subscribe, lose loop. */
     if (r->lost_binding)
-        s->hold = IMS_REGSUB_HOLD_REFRESH;
+        s->hold = ++s->lost_streak >= 2 ? IMS_REGSUB_HOLD_REFRESH
+                                        : IMS_REGSUB_HOLD_REGISTRATION;
     else if (answered && (r->status == 489 ||   /* package not supported */
                           r->status == 403 || r->status == 405))
         s->hold = IMS_REGSUB_HOLD_NEW_BINDING;
@@ -255,6 +260,16 @@ void ims_regsub_on_registered(struct ims_regsub *s, uint32_t binding,
     }
     if (s->hold == IMS_REGSUB_HOLD_NONE)
         s->not_before_ms = 0;
+}
+
+void ims_regsub_on_new_context(struct ims_regsub *s, uint64_t now_ms)
+{
+    s->lost_streak = 0;
+    if (s->hold != IMS_REGSUB_HOLD_REFRESH ||
+        (s->not_before_ms && now_ms < s->not_before_ms))
+        return;
+    s->hold = IMS_REGSUB_HOLD_NONE;
+    s->not_before_ms = 0;
 }
 
 enum ims_regsub_event ims_regsub_tick(struct ims_regsub *s, bool can_send,

@@ -1232,7 +1232,10 @@ static void apply_pdu_state(struct ims_service *svc,
     if (was_usable && !memcmp(svc->bound.ipv4, pdu->ipv4, 4)) {
         /* The same address, a new list: nothing changes while it still
          * holds the P-CSCF in use; else the P-CSCF restoration's initial
-         * registration. */
+         * registration. A new list is a new context for the
+         * subscription. */
+        if (pdu->pcscf_gen != svc->bound.pcscf_gen)
+            ims_regsub_on_new_context(&svc->sub, now_ms());
         svc->bound = *pdu;
         /* A fact of the session changed (its list): the levels look
          * again. */
@@ -1250,8 +1253,10 @@ static void apply_pdu_state(struct ims_service *svc,
     svc->pcscf_change_pending = false;
     svc->bound = *pdu;
     /* A new session or a new address: what the levels counted was the
-     * old one's (their N4 back-off is kept). */
+     * old one's (their N4 back-off is kept); the subscription's run of
+     * lost contacts too. */
     ims_levels_on_new_session(&svc->levels, now_ms());
+    ims_regsub_on_new_context(&svc->sub, now_ms());
     ev = ims_reg_restart(&svc->reg, pdu->ipv4, IMS_SIP_LOCAL_PORT, now_ms());
     /* Bound even while the attempt waits for the access. */
     (void)bind_transport(svc);
@@ -1717,6 +1722,7 @@ static void wanted_on(struct ims_service *svc)
         return;
     }
     LOG_INF(IMS, "IMS enabled again: initial registration");
+    ims_regsub_on_new_context(&svc->sub, now_ms());
     ims_reg_set_pcscf_list(&svc->reg, (const uint8_t (*)[4])svc->bound.pcscf,
                            svc->bound.n_pcscf, svc->bound.pcscf_gen);
     ev = ims_reg_restart(&svc->reg, svc->bound.ipv4, IMS_SIP_LOCAL_PORT,

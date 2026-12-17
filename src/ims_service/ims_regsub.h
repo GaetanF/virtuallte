@@ -31,9 +31,12 @@
  * TS 24.229 §5.1.2A.1.6 says of Timer F and 503). What it leaves:
  *  - 489 (Bad Event), 403, 405: no new SUBSCRIBE until a new registration;
  *  - an end that lost the registered contact (no answer, a 503 without
- *    Retry-After, a 504 restoration): none until a re-REGISTER of a
- *    binding is answered 2xx, not at the initial registration that
- *    follows (it would make a register, subscribe, lose it loop);
+ *    Retry-After, a 504 restoration): the first, until the next 2xx to a
+ *    REGISTER, the initial registration it brings included (5250-5253:
+ *    "shall subscribe" after each); the second in a row, until a
+ *    re-REGISTER's 2xx or a new context (ims_regsub_on_new_context), not
+ *    the initial registration that loss brings: a core that never answers
+ *    costs two losses, then one per refresh period or context, no loop;
  *  - any other answer or end: none until the next 2xx to a REGISTER (a
  *    refresh or a new registration);
  *  - a Retry-After: none before it ends (24229a.txt:5724 for a 503; any
@@ -111,6 +114,9 @@ struct ims_regsub {
     bool notify_duration;
     /* Document order within this subscription (rfc3680.txt:613-614). */
     struct ims_regevent_version version;
+    /* SUBSCRIBEs in a row whose end lost the registered contact (0 after
+     * one answered 2xx, or a new context). */
+    unsigned lost_streak;
     /* New subscriptions at once that a "terminated" may still ask for
      * before the next 2xx to a REGISTER (one). */
     unsigned quick_left;
@@ -193,6 +199,14 @@ enum ims_regsub_event ims_regsub_on_response(struct ims_regsub *s,
  */
 void ims_regsub_on_registered(struct ims_regsub *s, uint32_t binding,
                               bool refresh, uint64_t now_ms);
+
+/*
+ * A new context pushed from outside the subscription: a new IMS session,
+ * a new address or P-CSCF list, IMS enabled again. The run of lost-contact
+ * ends starts over, and its hold is lifted (a Retry-After still running
+ * keeps it); the other holds are not.
+ */
+void ims_regsub_on_new_context(struct ims_regsub *s, uint64_t now_ms);
 
 /*
  * Timers: SEND when the refresh is due and `can_send` (else it waits, with

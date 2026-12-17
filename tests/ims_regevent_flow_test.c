@@ -302,71 +302,146 @@ static void test_subscribe_refused_registration_untouched(void)
  * sent from the registered contact: TS 24.229 §5.1.2A.1.6 makes that
  * contact "not bound to any public user identity" for any such request
  * (24229a.txt:5956-5965), so the initial registration follows, as for a
- * MESSAGE. The subscription is then held until a re-REGISTER is answered:
- * the initial registration that follows makes no SUBSCRIBE, so a core that
- * never answers SUBSCRIBE causes one loss per refresh period at most, not a
- * register, subscribe, time-out loop.
+ * MESSAGE, and subscribes again (5250-5253: after each initial
+ * registration). A second such end in a row holds the next SUBSCRIBE until
+ * a re-REGISTER is answered: a core that never answers SUBSCRIBE costs two
+ * losses, then one per refresh period, never a register, subscribe,
+ * time-out loop.
  */
 static void test_subscribe_timer_f_loses_contact(void)
 {
     static struct sip_peer peer;
-    /* A binding of 10 s: its refresh at 5 s, after the SUBSCRIBE's Timer F
-     * (3.2 s) and the initial registration it brings (1..2 s later). */
+    /* A binding of 12 s: its refresh 6 s after each 2xx, after a
+     * SUBSCRIBE's Timer F (3.2 s) and the retry delay (1..2 s). */
     struct ims_service *svc =
-        start(&peer, false, 10, &(struct peer_rule){ .method = "SUBSCRIBE",
+        start(&peer, false, 12, &(struct peer_rule){ .method = "SUBSCRIBE",
                                                      .act = PEER_ACT_SILENT });
     struct ims_service_reg_info i;
 
     assert(wait_count(&peer, "SUBSCRIBE", 1, 2000) == 0);
     /* Timer F, then the initial registration on a new Call-ID after the
-     * retry delay (1..2 s). */
+     * retry delay (1..2 s), and its SUBSCRIBE. */
     assert(wait_count(&peer, "REGISTER", 2, TIMER_F_MS + 3000) == 0);
     i = info(svc);
     printf("  after the SUBSCRIBE's Timer F: loss %d (%s)\n",
            (int)i.loss.reason, ims_reg_class_name(i.loss.cls));
     assert(i.loss.reason == IMS_REG_LOSS_TIMEOUT);
-    assert(wait_until(is_registered, svc, 2000) == 0);
-    /* The initial registration made no SUBSCRIBE... */
-    ms_sleep(1000);
-    assert(peer_count(&peer, "SUBSCRIBE") == 1);
-    assert(peer_count(&peer, "REGISTER") == 2);
-    /* ...its first refresh (half of 10 s) does, once. */
-    assert(wait_count(&peer, "REGISTER", 3, 5500) == 0);
     assert(wait_count(&peer, "SUBSCRIBE", 2, 1000) == 0);
-    ms_sleep(300);
+    /* Its Timer F too: the third REGISTER makes no SUBSCRIBE... */
+    assert(wait_count(&peer, "REGISTER", 3, TIMER_F_MS + 3000) == 0);
+    assert(wait_until(is_registered, svc, 2000) == 0);
+    ms_sleep(2000);
     assert(peer_count(&peer, "SUBSCRIBE") == 2);
+    assert(peer_count(&peer, "REGISTER") == 3);
+    /* ...its first refresh (half of 12 s) does, once. */
+    assert(wait_count(&peer, "REGISTER", 4, 6000) == 0);
+    assert(wait_count(&peer, "SUBSCRIBE", 3, 1000) == 0);
+    ms_sleep(300);
+    assert(peer_count(&peer, "SUBSCRIBE") == 3);
     finish(svc);
     printf("test_subscribe_timer_f_loses_contact: ok\n");
+}
+
+/* A service whose SUBSCRIBEs are answered 503 without Retry-After, once
+ * two of them lost the contact in a row: registered a third time, its
+ * subscription held. */
+static struct ims_service *held_by_503(struct sip_peer *peer)
+{
+    struct ims_service *svc =
+        start_wait(peer, false, 0,
+                   &(struct peer_rule){ .method = "SUBSCRIBE",
+                                        .act = PEER_ACT_RESPOND, .code = 503 },
+                   false);
+
+    assert(wait_count(peer, "SUBSCRIBE", 2, 4000) == 0);
+    assert(wait_count(peer, "REGISTER", 3, 3000) == 0);
+    assert(wait_until(is_registered, svc, 2000) == 0);
+    return svc;
 }
 
 /*
  * A SUBSCRIBE answered 503 without Retry-After: the contact is not bound
  * (24229a.txt:5967-5976, as for any request sent from it), an initial
- * registration follows; the next SUBSCRIBE waits for a re-REGISTER's 2xx,
- * not for that initial registration: one loss per refresh period, not a
- * register, subscribe, 503 loop.
+ * registration follows and subscribes again; the second 503 in a row holds
+ * the next SUBSCRIBE until a re-REGISTER's 2xx: two losses, then none,
+ * not a register, subscribe, 503 loop.
  */
 static void test_subscribe_503_no_loop(void)
 {
     static struct sip_peer peer;
-    struct ims_service *svc =
-        start_wait(&peer, false, 10,
-                   &(struct peer_rule){ .method = "SUBSCRIBE",
-                                        .act = PEER_ACT_RESPOND, .code = 503 },
-                   false);
+    struct ims_service *svc = held_by_503(&peer);
 
-    assert(wait_count(&peer, "SUBSCRIBE", 1, 2000) == 0);
-    assert(wait_count(&peer, "REGISTER", 2, 3000) == 0);
     assert(info(svc).loss.reason == IMS_REG_LOSS_UNAVAILABLE);
-    assert(wait_until(is_registered, svc, 2000) == 0);
     /* Several retry delays: no SUBSCRIBE, no other REGISTER. */
     ms_sleep(3500);
     printf("  503 to SUBSCRIBE: %d SUBSCRIBE, %d REGISTER in 3.5 s after\n",
            peer_count(&peer, "SUBSCRIBE"), peer_count(&peer, "REGISTER"));
-    assert(peer_count(&peer, "SUBSCRIBE") == 1);
-    assert(peer_count(&peer, "REGISTER") == 2);
+    assert(peer_count(&peer, "SUBSCRIBE") == 2);
+    assert(peer_count(&peer, "REGISTER") == 3);
     finish(svc);
     printf("test_subscribe_503_no_loop: ok\n");
+}
+
+/*
+ * The hold after two lost-contact ends in a row is lifted by a new
+ * context, each a fact pushed from outside the subscription: a new IMS
+ * session, IMS enabled again, a new P-CSCF list, a new address. The initial
+ * registration it brings subscribes again (24229a.txt:5250-5253), and the
+ * run starts over: bounded the same way (two at most per context).
+ */
+static void test_subscribe_held_lifted_by_new_context(void)
+{
+    static const char *const causes[] = { "new IMS session", "IMS enabled again",
+                                          "new P-CSCF list", "new address" };
+    static const uint8_t k_b[1][4] = { {10, 60, 0, 7} };
+
+    for (size_t c = 0; c < sizeof(causes) / sizeof(causes[0]); c++) {
+        static struct sip_peer peer;
+        struct ims_service *svc = held_by_503(&peer);
+        uint64_t t;
+
+        ms_sleep(1500);
+        assert(peer_count(&peer, "SUBSCRIBE") == 2);
+        t = test_now_ms();
+        switch (c) {
+        case 0: {
+            struct ims_pdu_facts f;
+
+            memset(&f, 0, sizeof(f));
+            f.active = true;
+            memcpy(f.ipv4, peer.ue_ip, 4);
+            f.n_pcscf = 1;
+            memcpy(f.pcscf[0], peer.pcscf_ip, 4);
+            f.pcscf_gen = 1;
+            f.ims_session_gen = 1;
+            ims_service_set_pdu(svc, &f);
+            break;
+        }
+        case 1:
+            ims_service_set_wanted(svc, false, 1);
+            ms_sleep(200);
+            ims_service_set_wanted(svc, true, 2);
+            break;
+        case 2:
+            peer_activate_list(&peer, k_b, 1, 2);
+            break;
+        case 3: {
+            static const uint8_t ip[4] = {10, 60, 0, 9};
+
+            memcpy(peer.ue_ip, ip, 4);
+            peer_activate(&peer);
+            break;
+        }
+        }
+        assert(wait_count(&peer, "SUBSCRIBE", 3, 2000) == 0);
+        printf("  %s: SUBSCRIBE again %llu ms later\n", causes[c],
+               (unsigned long long)(test_now_ms() - t));
+        /* Still bounded: two at most for this context. */
+        ms_sleep(4000);
+        assert(peer_count(&peer, "SUBSCRIBE") <= 4);
+        finish(svc);
+    }
+    printf("test_subscribe_held_lifted_by_new_context: ok\n");
 }
 
 /*
@@ -1150,6 +1225,7 @@ int main(void)
     RUN(test_subscribe_timer_f_loses_contact);
     RUN(test_subscribe_no_retry_loop);
     RUN(test_subscribe_503_no_loop);
+    RUN(test_subscribe_held_lifted_by_new_context);
     RUN(test_resubscribe_after_new_registration);
     RUN(test_notify_unknown_dialog_481);
     RUN(test_notify_routed_200);

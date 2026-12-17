@@ -203,12 +203,14 @@ static void test_initial_failure_holds(void)
         { 481, IMS_SIP_OUTCOME_RESPONSE, false, IMS_REGSUB_HOLD_REGISTRATION },
         { 500, IMS_SIP_OUTCOME_RESPONSE, false, IMS_REGSUB_HOLD_REGISTRATION },
         { 302, IMS_SIP_OUTCOME_RESPONSE, false, IMS_REGSUB_HOLD_REGISTRATION },
-        /* What lost the contact: until a re-REGISTER's 2xx. */
-        { 503, IMS_SIP_OUTCOME_RESPONSE, true, IMS_REGSUB_HOLD_REFRESH },
-        { 504, IMS_SIP_OUTCOME_RESPONSE, true, IMS_REGSUB_HOLD_REFRESH },
-        { 489, IMS_SIP_OUTCOME_RESPONSE, true, IMS_REGSUB_HOLD_REFRESH },
-        { 0, IMS_SIP_OUTCOME_TIMEOUT, true, IMS_REGSUB_HOLD_REFRESH },
-        { 0, IMS_SIP_OUTCOME_TRANSPORT, true, IMS_REGSUB_HOLD_REFRESH },
+        /* What lost the contact, the first time: the next registration,
+         * the initial one that follows included (24229a.txt:5250-5253);
+         * test_lost_contact_twice for the second in a row. */
+        { 503, IMS_SIP_OUTCOME_RESPONSE, true, IMS_REGSUB_HOLD_REGISTRATION },
+        { 504, IMS_SIP_OUTCOME_RESPONSE, true, IMS_REGSUB_HOLD_REGISTRATION },
+        { 489, IMS_SIP_OUTCOME_RESPONSE, true, IMS_REGSUB_HOLD_REGISTRATION },
+        { 0, IMS_SIP_OUTCOME_TIMEOUT, true, IMS_REGSUB_HOLD_REGISTRATION },
+        { 0, IMS_SIP_OUTCOME_TRANSPORT, true, IMS_REGSUB_HOLD_REGISTRATION },
         /* No answer that lost nothing (never left, a provisional came). */
         { 0, IMS_SIP_OUTCOME_TIMEOUT, false, IMS_REGSUB_HOLD_REGISTRATION },
         { 0, IMS_SIP_OUTCOME_LOCAL, false, IMS_REGSUB_HOLD_REGISTRATION },
@@ -655,6 +657,81 @@ static void test_decide(void)
     printf("test_decide: ok\n");
 }
 
+/*
+ * Lost-contact ends in a row: the first holds until the next registration
+ * (a new subscription after the initial registration it brings); the second
+ * in a row until a re-REGISTER's 2xx or a new context (a new IMS session,
+ * address or P-CSCF list, IMS enabled again), never by the initial
+ * registration that second loss brings. A subscription answered 2xx ends
+ * the run.
+ */
+static void test_lost_contact_twice(void)
+{
+    struct ims_regsub s;
+    struct ims_regsub_response lost, ok = answer(200);
+
+    memset(&lost, 0, sizeof(lost));
+    lost.outcome = IMS_SIP_OUTCOME_TIMEOUT;
+    lost.lost_binding = true;
+    ims_regsub_init(&s);
+    start(&s, 1);
+    assert(ims_regsub_on_response(&s, &lost, 10) == IMS_REGSUB_EV_FAILED);
+    assert(s.hold == IMS_REGSUB_HOLD_REGISTRATION);
+    ims_regsub_on_registered(&s, 2, false, 20);          /* initial */
+    start(&s, 2);
+    assert(ims_regsub_on_response(&s, &lost, 30) == IMS_REGSUB_EV_FAILED);
+    assert(s.hold == IMS_REGSUB_HOLD_REFRESH);
+    ims_regsub_on_registered(&s, 3, false, 40);          /* initial again */
+    assert(!ims_regsub_may_start(&s, 3));
+    /* A re-REGISTER's 2xx lifts it; failing again holds again. */
+    ims_regsub_on_registered(&s, 3, true, 50);
+    start(&s, 3);
+    assert(ims_regsub_on_response(&s, &lost, 60) == IMS_REGSUB_EV_FAILED);
+    assert(s.hold == IMS_REGSUB_HOLD_REFRESH);
+    /* A new context lifts it, and starts the run again. */
+    ims_regsub_on_new_context(&s, 70);
+    assert(s.hold == IMS_REGSUB_HOLD_NONE && ims_regsub_may_start(&s, 4));
+    start(&s, 4);
+    assert(ims_regsub_on_response(&s, &lost, 80) == IMS_REGSUB_EV_FAILED);
+    assert(s.hold == IMS_REGSUB_HOLD_REGISTRATION);
+    /* A 2xx ends the run. */
+    ims_regsub_on_registered(&s, 5, false, 90);
+    start(&s, 5);
+    assert(ims_regsub_on_response(&s, &ok, 100) == IMS_REGSUB_EV_ACTIVE);
+    ims_regsub_end(&s);
+    start(&s, 5);
+    assert(ims_regsub_on_response(&s, &lost, 110) == IMS_REGSUB_EV_FAILED);
+    assert(s.hold == IMS_REGSUB_HOLD_REGISTRATION);
+    /* A new context lifts only that hold: not a 489's, not before a
+     * Retry-After. */
+    {
+        struct ims_regsub_response r = answer(489);
+
+        ims_regsub_on_registered(&s, 6, false, 115);
+        start(&s, 6);
+        assert(ims_regsub_on_response(&s, &r, 120) == IMS_REGSUB_EV_FAILED);
+        ims_regsub_on_new_context(&s, 130);
+        assert(s.hold == IMS_REGSUB_HOLD_NEW_BINDING);
+        r = answer(503);
+        r.lost_binding = true;
+        r.has_retry_after = true;
+        r.retry_after_s = 60;
+        s.hold = IMS_REGSUB_HOLD_NONE;
+        start(&s, 6);
+        assert(ims_regsub_on_response(&s, &r, 1000) == IMS_REGSUB_EV_FAILED);
+        assert(s.hold == IMS_REGSUB_HOLD_REGISTRATION);
+        s.hold = IMS_REGSUB_HOLD_NONE;  /* as a registration after it would */
+        start(&s, 6);
+        assert(ims_regsub_on_response(&s, &r, 2000) == IMS_REGSUB_EV_FAILED);
+        assert(s.hold == IMS_REGSUB_HOLD_REFRESH);
+        ims_regsub_on_new_context(&s, 3000);
+        assert(s.hold == IMS_REGSUB_HOLD_REFRESH);
+        ims_regsub_on_new_context(&s, 62000);
+        assert(s.hold == IMS_REGSUB_HOLD_NONE);
+    }
+    printf("test_lost_contact_twice: ok\n");
+}
+
 int main(void)
 {
     test_identity();
@@ -665,6 +742,7 @@ int main(void)
     test_notify_match();
     test_notify_state();
     test_decide();
+    test_lost_contact_twice();
     printf("ims_regsub_test: OK\n");
     return 0;
 }
