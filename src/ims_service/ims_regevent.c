@@ -7,7 +7,9 @@
 
 #include "ims_regevent.h"
 
+#include <arpa/inet.h>
 #include <string.h>
+#include <sys/socket.h>
 
 static const char k_ns_reginfo[] = "urn:ietf:params:xml:ns:reginfo";
 
@@ -1052,4 +1054,442 @@ enum ims_regevent_status ims_regevent_parse(const char *body, size_t len,
         doc->err_offset = p.err_at;
     }
     return st;
+}
+
+/* ---- SIP URI equality (RFC 3261 §19.1.4) ---- */
+
+#define URI_CMP_MAX 1024u
+
+/* A piece of a URI: b[off .. off + len). */
+struct span {
+    const char *s;
+    size_t len;
+};
+
+struct sip_uri {
+    bool sips;
+    bool has_user;
+    struct span user;           /* userinfo without its '@' */
+    struct span host;
+    bool has_port;
+    struct span port;
+    struct span params;         /* after the first ';', before '?' */
+    struct span headers;        /* after '?' */
+};
+
+static int hexval(char c)
+{
+    if (c >= '0' && c <= '9')
+        return c - '0';
+    if (c >= 'a' && c <= 'f')
+        return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F')
+        return c - 'A' + 10;
+    return -1;
+}
+
+/* rfc3261.txt:12274-12275 */
+static bool uri_reserved(unsigned char c)
+{
+    return c && strchr(";/?:@&=+$,", c) != NULL;
+}
+
+/* The next unit of a URI component: a character, an escape of a character
+ * outside the reserved set taken as that character, or 0x100 + the byte of
+ * an escaped reserved one (not equal to it written plain). */
+static unsigned next_unit(const struct span *x, size_t *i)
+{
+    unsigned char c = (unsigned char)x->s[*i];
+
+    if (c == '%' && x->len - *i >= 3) {
+        int h = hexval(x->s[*i + 1]), l = hexval(x->s[*i + 2]);
+
+        if (h >= 0 && l >= 0) {
+            unsigned v = (unsigned)(h * 16 + l);
+
+            *i += 3;
+            return uri_reserved((unsigned char)v) ? 0x100 + v : v;
+        }
+    }
+    (*i)++;
+    return c;
+}
+
+static unsigned lower_unit(unsigned u)
+{
+    return u >= 'A' && u <= 'Z' ? u + ('a' - 'A') : u;
+}
+
+static bool span_equal(const struct span *a, const struct span *b, bool icase)
+{
+    size_t i = 0, j = 0;
+
+    while (i < a->len && j < b->len) {
+        unsigned x = next_unit(a, &i), y = next_unit(b, &j);
+
+        if (icase) {
+            x = lower_unit(x);
+            y = lower_unit(y);
+        }
+        if (x != y)
+            return false;
+    }
+    return i == a->len && j == b->len;
+}
+
+static bool icase_prefix(const char *s, size_t len, const char *lit)
+{
+    size_t k = strlen(lit);
+
+    if (len < k)
+        return false;
+    for (size_t i = 0; i < k; i++)
+        if ((s[i] | 0x20) != lit[i])
+            return false;
+    return true;
+}
+
+/* A sip: or sips: URI split in its parts. False: another scheme or not
+ * one. */
+static bool sip_split(const char *s, size_t len, struct sip_uri *u)
+{
+    size_t i, h;
+    const char *at;
+
+    memset(u, 0, sizeof(*u));
+    if (icase_prefix(s, len, "sips:")) {
+        u->sips = true;
+        i = 5;
+    } else if (icase_prefix(s, len, "sip:")) {
+        i = 4;
+    } else {
+        return false;
+    }
+    /* No '@' outside userinfo (params and headers escape it). */
+    at = memchr(s + i, '@', len - i);
+    if (at) {
+        u->has_user = true;
+        u->user.s = s + i;
+        u->user.len = (size_t)(at - (s + i));
+        i = (size_t)(at - s) + 1;
+    }
+    h = i;
+    if (i < len && s[i] == '[') {
+        while (i < len && s[i] != ']')
+            i++;
+        if (i >= len)
+            return false;
+        i++;
+    } else {
+        while (i < len && s[i] != ':' && s[i] != ';' && s[i] != '?')
+            i++;
+    }
+    u->host.s = s + h;
+    u->host.len = i - h;
+    if (u->host.len == 0)
+        return false;
+    if (i < len && s[i] == ':') {
+        size_t p = ++i;
+
+        while (i < len && s[i] >= '0' && s[i] <= '9')
+            i++;
+        if (i == p)
+            return false;
+        u->has_port = true;
+        u->port.s = s + p;
+        u->port.len = i - p;
+    }
+    if (i < len && s[i] == ';') {
+        size_t p = ++i;
+
+        while (i < len && s[i] != '?')
+            i++;
+        u->params.s = s + p;
+        u->params.len = i - p;
+    }
+    if (i < len && s[i] == '?') {
+        u->headers.s = s + i + 1;
+        u->headers.len = len - i - 1;
+        i = len;
+    }
+    return i == len;
+}
+
+static bool host_equal(const struct span *a, const struct span *b)
+{
+    if (a->len > 2 && b->len > 2 && a->s[0] == '[' && b->s[0] == '[' &&
+        a->len - 2 < 64 && b->len - 2 < 64) {
+        char x[64], y[64];
+        unsigned char ax[16], bx[16];
+
+        memcpy(x, a->s + 1, a->len - 2);
+        x[a->len - 2] = '\0';
+        memcpy(y, b->s + 1, b->len - 2);
+        y[b->len - 2] = '\0';
+        if (inet_pton(AF_INET6, x, ax) == 1 && inet_pton(AF_INET6, y, bx) == 1)
+            return memcmp(ax, bx, 16) == 0;
+    }
+    return span_equal(a, b, true);
+}
+
+static bool port_equal(const struct sip_uri *a, const struct sip_uri *b)
+{
+    struct span x = a->port, y = b->port;
+
+    if (a->has_port != b->has_port)
+        return false;
+    while (x.len > 1 && x.s[0] == '0') {
+        x.s++;
+        x.len--;
+    }
+    while (y.len > 1 && y.s[0] == '0') {
+        y.s++;
+        y.len--;
+    }
+    return x.len == y.len && memcmp(x.s, y.s, x.len) == 0;
+}
+
+/* The k-th item of a list separated by `sep`, split at its first '='. */
+static bool list_item(const struct span *l, char sep, size_t *pos,
+                      struct span *name, struct span *value, bool *has_value)
+{
+    size_t i = *pos, e;
+    const char *eq;
+
+    if (i > l->len || l->len == 0)
+        return false;
+    e = i;
+    while (e < l->len && l->s[e] != sep)
+        e++;
+    name->s = l->s + i;
+    eq = memchr(l->s + i, '=', e - i);
+    *has_value = eq != NULL;
+    name->len = eq ? (size_t)(eq - (l->s + i)) : e - i;
+    if (eq) {
+        value->s = eq + 1;
+        value->len = (size_t)(l->s + e - (eq + 1));
+    } else {
+        value->s = l->s + e;
+        value->len = 0;
+    }
+    *pos = e + 1;
+    return true;
+}
+
+/* The item `name` of list `l`, if there. */
+static bool list_find(const struct span *l, char sep, const struct span *name,
+                      struct span *value, bool *has_value)
+{
+    size_t pos = 0;
+    struct span n;
+
+    while (list_item(l, sep, &pos, &n, value, has_value))
+        if (span_equal(&n, name, true))
+            return true;
+    return false;
+}
+
+static bool param_must_match(const struct span *n)
+{
+    static const char *const k[] = { "user", "ttl", "method", "maddr",
+                                     "transport" };
+
+    for (size_t i = 0; i < sizeof(k) / sizeof(k[0]); i++) {
+        struct span s = { k[i], strlen(k[i]) };
+
+        if (span_equal(n, &s, true))
+            return true;
+    }
+    return false;
+}
+
+/* Every parameter of `a` against `b` (called both ways). */
+static bool params_cover(const struct span *a, const struct span *b)
+{
+    size_t pos = 0;
+    struct span n, v, w;
+    bool hv, hw;
+
+    while (list_item(a, ';', &pos, &n, &v, &hv)) {
+        if (!list_find(b, ';', &n, &w, &hw)) {
+            if (param_must_match(&n))
+                return false;
+            continue;
+        }
+        if (hv != hw || !span_equal(&v, &w, true))
+            return false;
+    }
+    return true;
+}
+
+/* Every header of `a` is in `b` with the same value (called both ways). */
+static bool headers_cover(const struct span *a, const struct span *b)
+{
+    size_t pos = 0;
+    struct span n, v, w;
+    bool hv, hw;
+
+    while (list_item(a, '&', &pos, &n, &v, &hv)) {
+        if (!list_find(b, '&', &n, &w, &hw) || hv != hw ||
+            !span_equal(&v, &w, false))
+            return false;
+    }
+    return true;
+}
+
+static bool uri_equal_n(const char *a, size_t la, const char *b, size_t lb)
+{
+    struct sip_uri x, y;
+    bool sx = sip_split(a, la, &x), sy = sip_split(b, lb, &y);
+    bool px = icase_prefix(a, la, "sip:") || icase_prefix(a, la, "sips:");
+    bool py = icase_prefix(b, lb, "sip:") || icase_prefix(b, lb, "sips:");
+
+    if (px || py) {
+        /* A sip or sips URI that does not split equals nothing. */
+        if (!sx || !sy)
+            return false;
+    } else {
+        const char *ca = memchr(a, ':', la), *cb = memchr(b, ':', lb);
+        struct span ra, rb;
+
+        /* Another scheme: its name in any case, the rest as written. */
+        if (!ca || !cb || ca - a != cb - b || ca == a)
+            return false;
+        for (const char *p = a, *q = b; p < ca; p++, q++)
+            if ((*p | 0x20) != (*q | 0x20))
+                return false;
+        ra.s = ca + 1;
+        ra.len = la - (size_t)(ca + 1 - a);
+        rb.s = cb + 1;
+        rb.len = lb - (size_t)(cb + 1 - b);
+        return span_equal(&ra, &rb, false);
+    }
+    if (x.sips != y.sips || x.has_user != y.has_user)
+        return false;
+    if (x.has_user && !span_equal(&x.user, &y.user, false))
+        return false;
+    return host_equal(&x.host, &y.host) && port_equal(&x, &y) &&
+           params_cover(&x.params, &y.params) &&
+           params_cover(&y.params, &x.params) &&
+           headers_cover(&x.headers, &y.headers) &&
+           headers_cover(&y.headers, &x.headers);
+}
+
+/* A caller's string: the URI inside "<...>" when there is one. */
+static bool caller_uri(const char *s, const char **u, size_t *len)
+{
+    size_t l = strnlen(s, URI_CMP_MAX + 1);
+    const char *lt, *gt;
+
+    if (l > URI_CMP_MAX)
+        return false;
+    lt = memchr(s, '<', l);
+    if (!lt) {
+        *u = s;
+        *len = l;
+        return l > 0;
+    }
+    gt = memchr(lt, '>', l - (size_t)(lt - s));
+    if (!gt || gt == lt + 1)
+        return false;
+    *u = lt + 1;
+    *len = (size_t)(gt - lt - 1);
+    return true;
+}
+
+bool ims_regevent_uri_equal(const char *a, const char *b)
+{
+    size_t la, lb;
+
+    if (!a || !b)
+        return false;
+    la = strnlen(a, URI_CMP_MAX + 1);
+    lb = strnlen(b, URI_CMP_MAX + 1);
+    if (la > URI_CMP_MAX || lb > URI_CMP_MAX || la == 0 || lb == 0)
+        return false;
+    return uri_equal_n(a, la, b, lb);
+}
+
+void ims_regevent_match(const struct ims_regevent_doc *doc, const char *aor,
+                        const char *contact, struct ims_regevent_match *out)
+{
+    const char *au, *cu;
+    size_t al, cl;
+
+    if (!out)
+        return;
+    memset(out, 0, sizeof(*out));
+    if (!doc || !aor || !contact || !caller_uri(aor, &au, &al) ||
+        !caller_uri(contact, &cu, &cl))
+        return;
+    for (unsigned r = 0; r < doc->n_regs && r < IMS_REGEVENT_MAX_REGS; r++) {
+        const struct ims_regevent_registration *reg = &doc->regs[r];
+
+        if (!uri_equal_n(reg->aor, strnlen(reg->aor, IMS_REGEVENT_URI_MAX),
+                         au, al))
+            continue;
+        out->found = IMS_REGEVENT_CONTACT_ABSENT;
+        out->reg = r;
+        out->reg_state = reg->state;
+        for (unsigned k = 0; k < reg->n_contacts; k++) {
+            unsigned i = reg->first_contact + k;
+            const struct ims_regevent_contact *c;
+
+            if (i >= doc->n_contacts || i >= IMS_REGEVENT_MAX_CONTACTS)
+                break;
+            c = &doc->contacts[i];
+            if (!uri_equal_n(c->uri, strnlen(c->uri, IMS_REGEVENT_URI_MAX),
+                             cu, cl))
+                continue;
+            out->found = IMS_REGEVENT_CONTACT_FOUND;
+            out->contact = i;
+            out->state = c->state;
+            out->event = c->event;
+            out->has_expires = c->has_expires;
+            out->expires = c->expires;
+            out->has_retry_after = c->has_retry_after;
+            out->retry_after = c->retry_after;
+            return;
+        }
+        return;
+    }
+}
+
+/* ---- document order (RFC 3680 §5.2) ---- */
+
+void ims_regevent_version_reset(struct ims_regevent_version *v)
+{
+    if (v)
+        memset(v, 0, sizeof(*v));
+}
+
+enum ims_regevent_vaction ims_regevent_version_check(
+    struct ims_regevent_version *v, uint32_t version,
+    enum ims_regevent_doc_state state)
+{
+    if (!v)
+        return IMS_REGEVENT_V_DISCARD;
+    /* "initialized with the value of the "version" attribute ... in the
+     * first document received" (rfc3680.txt:763-765). */
+    if (!v->have) {
+        v->have = true;
+        v->local = version;
+        return IMS_REGEVENT_V_PROCESS;
+    }
+    /* "less than the local version, the document is discarded"
+     * (774-775). The same one again is no new document: versions
+     * "increment by one for each new document sent" (611-613). */
+    if (version <= v->local)
+        return IMS_REGEVENT_V_DISCARD;
+    /* "one higher": processed (767-770). */
+    if ((uint64_t)version == (uint64_t)v->local + 1) {
+        v->local = version;
+        return IMS_REGEVENT_V_PROCESS;
+    }
+    /* "more than one higher": set to it, processed, and a refresh "to
+     * trigger a full state notification" (770-774), unless this one is the
+     * full state. */
+    v->local = version;
+    return state == IMS_REGEVENT_DOC_FULL ? IMS_REGEVENT_V_PROCESS
+                                          : IMS_REGEVENT_V_PROCESS_REFRESH;
 }

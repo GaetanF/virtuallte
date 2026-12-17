@@ -162,4 +162,83 @@ struct ims_regevent_doc {
 enum ims_regevent_status ims_regevent_parse(const char *body, size_t len,
                                             struct ims_regevent_doc *doc);
 
+/*
+ * SIP URI equality, RFC 3261 §19.1.4 (rfc3261.txt:8556-8634):
+ *  - the scheme: sip and sips never equal, case-insensitive;
+ *  - userinfo (user, password): case-sensitive; host: case-insensitive
+ *    (an IPv6 reference compared as an address); port: present in both
+ *    with the same value, or in neither;
+ *  - a character outside the reserved set (rfc3261.txt:12274) equals its
+ *    %HEX HEX escape;
+ *  - uri-parameters in any order: one in both must have the same value; a
+ *    user, ttl, method, maddr or transport parameter in only one never
+ *    matches; any other in only one is ignored;
+ *  - headers: each in one must be in the other with the same value.
+ * Not done: telephone-subscriber rules beyond the bytes, an IP address
+ * against a host name (never equal, as the text says). Any other scheme
+ * (tel:) is compared as its bytes after a case-insensitive scheme. A string
+ * longer than 1024 bytes is equal to nothing.
+ */
+bool ims_regevent_uri_equal(const char *a, const char *b);
+
+/* Where our binding stands in a document (24229a.txt:5554-5563 and
+ * 5692-5700 read it per public user identity, then per contact). */
+enum ims_regevent_found {
+    IMS_REGEVENT_AOR_ABSENT = 0,    /* no registration of our identity */
+    IMS_REGEVENT_CONTACT_ABSENT,    /* our identity, not our contact */
+    IMS_REGEVENT_CONTACT_FOUND,
+};
+
+struct ims_regevent_match {
+    enum ims_regevent_found found;
+    /* From AOR_ABSENT up: the registration (index, state). */
+    unsigned reg;
+    enum ims_regevent_reg_state reg_state;
+    /* CONTACT_FOUND: our contact, as the document gives it. */
+    unsigned contact;
+    enum ims_regevent_contact_state state;
+    enum ims_regevent_event event;
+    bool has_expires;
+    uint64_t expires;
+    bool has_retry_after;
+    uint64_t retry_after;
+};
+
+/*
+ * Our contact in `doc`: the first registration whose aor equals `aor`, and
+ * in it the first contact whose <uri> equals `contact`
+ * (ims_regevent_uri_equal). `aor` and `contact` may be bare URIs or
+ * name-addr forms as a Contact header field value carries them
+ * ("<sip:...>;params"): the URI between '<' and '>' is used. The
+ * document's own strings are taken as they are.
+ */
+void ims_regevent_match(const struct ims_regevent_doc *doc, const char *aor,
+                        const char *contact, struct ims_regevent_match *out);
+
+/*
+ * Document order within one subscription, RFC 3680 §5.2
+ * (rfc3680.txt:763-775). Versions are scoped within a subscription
+ * (rfc3680.txt:613-614): a new one starts with a reset tracker.
+ */
+struct ims_regevent_version {
+    bool have;          /* a document was processed */
+    uint32_t local;     /* the local version number */
+};
+
+enum ims_regevent_vaction {
+    IMS_REGEVENT_V_DISCARD = 0,     /* older or the same: not processed */
+    IMS_REGEVENT_V_PROCESS,         /* the first, or one higher */
+    /* More than one higher: processed, and a refresh SUBSCRIBE should ask
+     * for the full state (partial documents only: a full one is it). */
+    IMS_REGEVENT_V_PROCESS_REFRESH,
+};
+
+void ims_regevent_version_reset(struct ims_regevent_version *v);
+
+/* The action for a document of `version` and `state`; the local version
+ * follows it when it is processed. */
+enum ims_regevent_vaction ims_regevent_version_check(
+    struct ims_regevent_version *v, uint32_t version,
+    enum ims_regevent_doc_state state);
+
 #endif /* IMS_REGEVENT_H */

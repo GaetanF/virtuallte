@@ -837,6 +837,252 @@ static void test_parse_string_bounds(void)
     printf("test_parse_string_bounds: ok\n");
 }
 
+/* RFC 3261 §19.1.4's own sets (rfc3261.txt:8636-8669). */
+static void test_uri_equal_rfc3261(void)
+{
+    static const char *const eq[][2] = {
+        /* 8638-8639 */
+        { "sip:%61lice@atlanta.com;transport=TCP",
+          "sip:alice@AtLanTa.CoM;Transport=tcp" },
+        /* 8641-8643 */
+        { "sip:carol@chicago.com", "sip:carol@chicago.com;newparam=5" },
+        { "sip:carol@chicago.com", "sip:carol@chicago.com;security=on" },
+        { "sip:carol@chicago.com;newparam=5",
+          "sip:carol@chicago.com;security=on" },
+        /* 8645-8646 */
+        { "sip:biloxi.com;transport=tcp;method=REGISTER?to=sip:bob%40biloxi.com",
+          "sip:biloxi.com;method=REGISTER;transport=tcp?to=sip:bob%40biloxi.com" },
+        /* 8648-8649 */
+        { "sip:alice@atlanta.com?subject=project%20x&priority=urgent",
+          "sip:alice@atlanta.com?priority=urgent&subject=project%20x" },
+    };
+    static const char *const ne[][2] = {
+        /* 8653-8654 */
+        { "SIP:ALICE@AtLanTa.CoM;Transport=udp",
+          "sip:alice@AtLanTa.CoM;Transport=UDP" },
+        /* 8656-8657 */
+        { "sip:bob@biloxi.com", "sip:bob@biloxi.com:5060" },
+        /* 8659-8660 */
+        { "sip:bob@biloxi.com", "sip:bob@biloxi.com;transport=udp" },
+        /* 8662-8663 */
+        { "sip:bob@biloxi.com", "sip:bob@biloxi.com:6000;transport=tcp" },
+        /* 8665-8666 */
+        { "sip:carol@chicago.com", "sip:carol@chicago.com?Subject=next%20meeting" },
+        /* 8668-8669 */
+        { "sip:bob@phone21.boxesbybob.com", "sip:bob@192.0.2.4" },
+        /* The rest of the rules. */
+        { "sip:a@h", "sips:a@h" },
+        { "sip:a@h", "sip:h" },
+        { "sip:a:pw@h", "sip:a@h" },
+        { "sip:a@h;user=phone", "sip:a@h" },
+        { "sip:a@h;ttl=1", "sip:a@h" },
+        { "sip:a@h;method=INVITE", "sip:a@h" },
+        { "sip:a@h;maddr=1.2.3.4", "sip:a@h" },
+        { "sip:a@h;lr", "sip:a@h;lr=1" },
+        { "sip:a@h;x=1", "sip:a@h;x=2" },
+        { "sip:a%40b@h", "sip:a@b@h" },
+        { "sip:a@h:5060", "sip:a@h:5061" },
+        { "sip:a@h?x=1", "sip:a@h?x=2" },
+        { "sip:a@h?x=1&y=2", "sip:a@h?x=1" },
+        { "sip:a@[2001:db8::1]", "sip:a@[2001:db8::2]" },
+        { "tel:+331", "tel:+332" },
+        { "tel:+331", "sip:+331@h" },
+        { "sip:a@h", "" },
+        { "sip:a@", "sip:a@" },
+        { "sip:a@h:", "sip:a@h:" },
+        { "sip:a@h:50x", "sip:a@h:50x" },
+        { "sip:a@[::1", "sip:a@[::1" },
+    };
+    static const char *const eq2[][2] = {
+        { "sip:a@h;ob", "sip:a@h" },
+        { "sip:a@h:05060", "sip:a@h:5060" },
+        { "sip:a@[2001:db8::1]:5060", "sip:a@[2001:DB8:0:0:0:0:0:1]:5060" },
+        { "SIPS:a@H", "sips:a@h" },
+        { "sip:%41@h", "sip:A@h" },
+        { "sip:a@h;X=%41", "sip:a@h;x=a" },
+        { "TEL:+331", "tel:+331" },
+    };
+
+    for (size_t i = 0; i < sizeof(eq) / sizeof(eq[0]); i++) {
+        assert(ims_regevent_uri_equal(eq[i][0], eq[i][1]));
+        assert(ims_regevent_uri_equal(eq[i][1], eq[i][0]));
+    }
+    for (size_t i = 0; i < sizeof(eq2) / sizeof(eq2[0]); i++) {
+        assert(ims_regevent_uri_equal(eq2[i][0], eq2[i][1]));
+        assert(ims_regevent_uri_equal(eq2[i][1], eq2[i][0]));
+    }
+    for (size_t i = 0; i < sizeof(ne) / sizeof(ne[0]); i++) {
+        if (ims_regevent_uri_equal(ne[i][0], ne[i][1]) ||
+            ims_regevent_uri_equal(ne[i][1], ne[i][0])) {
+            fprintf(stderr, "not equal #%zu: equal\n", i);
+            assert(0);
+        }
+    }
+    assert(!ims_regevent_uri_equal(NULL, "sip:a@h"));
+    /* Longer than 1024: equal to nothing, itself included. */
+    b_reset();
+    b_add("sip:a@h;p=");
+    b_rep('x', 1100);
+    assert(!ims_regevent_uri_equal(g_buf, g_buf));
+    printf("test_uri_equal_rfc3261: ok\n");
+}
+
+/* Our identity and contact as the registration builds them
+ * (ims_reg_start: "<sip:%s@%u.%u.%u.%u:%u>;+g.3gpp.smsip..."). */
+#define OUR_AOR "sip:001010000000001@ims.mnc001.mcc001.3gppnetwork.org"
+#define OUR_CONTACT "<sip:001010000000001@10.45.0.2:5060>;+g.3gpp.smsip" \
+    ";+g.3gpp.icsi-ref=\"urn%3Aurn-7%3A3gpp-service.ims.icsi.mmtel\""
+
+static void test_match_our_contact(void)
+{
+    struct ims_regevent_match m;
+
+    /* Another UE's contact deactivated, ours shortened (24229a.txt:5554-
+     * 5559: "the <uri> sub-element ... set to the Contact address that the
+     * UE registered", its expires used). */
+    expect_ok(R0
+              "<registration aor=\"sip:other@x\" id=\"o\" state=\"active\">"
+              "<contact id=\"o1\" state=\"terminated\" event=\"rejected\">"
+              "<uri>sip:001010000000001@10.45.0.2:5060</uri></contact>"
+              "</registration>"
+              "<registration aor=\"SIP:001010000000001@IMS.mnc001.mcc001."
+              "3gppnetwork.org\" id=\"r\" state=\"active\">"
+              "<contact id=\"c1\" state=\"terminated\" event=\"deactivated\">"
+              "<uri>sip:001010000000002@10.45.0.3:5060</uri></contact>"
+              "<contact id=\"c2\" state=\"active\" event=\"shortened\""
+              " expires=\"120\">"
+              "<uri>sip:001010000000001@10.45.0.2:5060;transport=udp</uri>"
+              "</contact>"
+              "<contact id=\"c3\" state=\"active\" event=\"shortened\""
+              " expires=\"60\">"
+              "<uri>sip:001010000000001@10.45.0.2:5060;ob</uri></contact>"
+              "</registration></reginfo>", "shortened");
+    ims_regevent_match(&g_doc, OUR_AOR, OUR_CONTACT, &m);
+    /* c2 carries transport= and we do not: not ours (8659-8660); c3's
+     * ;ob is ignored. */
+    assert(m.found == IMS_REGEVENT_CONTACT_FOUND);
+    assert(m.reg == 1 && m.reg_state == IMS_REGEVENT_REG_ACTIVE);
+    assert(m.contact == 3 && m.state == IMS_REGEVENT_CONTACT_ACTIVE);
+    assert(m.event == IMS_REGEVENT_EV_SHORTENED);
+    assert(m.has_expires && m.expires == 60);
+    /* The same with bare URIs, and with the transport given. */
+    ims_regevent_match(&g_doc, "<" OUR_AOR ">",
+                       "sip:001010000000001@10.45.0.2:5060;transport=UDP",
+                       &m);
+    assert(m.found == IMS_REGEVENT_CONTACT_FOUND && m.contact == 2 &&
+           m.expires == 120);
+
+    /* Network-initiated deregistration (24229a.txt:5696-5700): our contact
+     * terminated, deactivated or rejected, the registration state. */
+    expect_ok(R0 "<registration aor=\"" OUR_AOR "\" id=\"r\""
+              " state=\"terminated\">"
+              "<contact id=\"c\" state=\"terminated\" event=\"rejected\">"
+              "<uri>sip:001010000000001@10.45.0.2:5060</uri></contact>"
+              "</registration></reginfo>", "rejected");
+    ims_regevent_match(&g_doc, OUR_AOR, OUR_CONTACT, &m);
+    assert(m.found == IMS_REGEVENT_CONTACT_FOUND);
+    assert(m.reg_state == IMS_REGEVENT_REG_TERMINATED);
+    assert(m.state == IMS_REGEVENT_CONTACT_TERMINATED);
+    assert(m.event == IMS_REGEVENT_EV_REJECTED);
+    assert(!m.has_expires && !m.has_retry_after);
+
+    /* Probation: retry-after given. */
+    expect_ok(R0 "<registration aor=\"" OUR_AOR "\" id=\"r\" state=\"active\">"
+              "<contact id=\"c\" state=\"terminated\" event=\"probation\""
+              " retry-after=\"90\"><uri>sip:001010000000001@10.45.0.2:5060"
+              "</uri></contact></registration></reginfo>", "probation");
+    ims_regevent_match(&g_doc, OUR_AOR, OUR_CONTACT, &m);
+    assert(m.found == IMS_REGEVENT_CONTACT_FOUND &&
+           m.event == IMS_REGEVENT_EV_PROBATION && m.has_retry_after &&
+           m.retry_after == 90);
+
+    /* Our identity, not our contact: another port, no port, another user
+     * (case-sensitive), another host; and no contact at all. */
+    expect_ok(R0 "<registration aor=\"" OUR_AOR "\" id=\"r\" state=\"active\">"
+              "<contact id=\"a\" state=\"terminated\" event=\"deactivated\">"
+              "<uri>sip:001010000000001@10.45.0.2:5061</uri></contact>"
+              "<contact id=\"b\" state=\"terminated\" event=\"deactivated\">"
+              "<uri>sip:001010000000001@10.45.0.2</uri></contact>"
+              "<contact id=\"c\" state=\"terminated\" event=\"deactivated\">"
+              "<uri>sips:001010000000001@10.45.0.2:5060</uri></contact>"
+              "<contact id=\"d\" state=\"terminated\" event=\"deactivated\">"
+              "<uri>sip:001010000000001@10.45.0.20:5060</uri></contact>"
+              "</registration></reginfo>", "not ours");
+    ims_regevent_match(&g_doc, OUR_AOR, OUR_CONTACT, &m);
+    assert(m.found == IMS_REGEVENT_CONTACT_ABSENT && m.reg == 0 &&
+           m.reg_state == IMS_REGEVENT_REG_ACTIVE);
+    assert(m.event == IMS_REGEVENT_EV_UNKNOWN);
+    expect_ok(R0 "<registration aor=\"" OUR_AOR "\" id=\"r\""
+              " state=\"init\"/></reginfo>", "init");
+    ims_regevent_match(&g_doc, OUR_AOR, OUR_CONTACT, &m);
+    assert(m.found == IMS_REGEVENT_CONTACT_ABSENT &&
+           m.reg_state == IMS_REGEVENT_REG_INIT);
+
+    /* Not our identity. */
+    ims_regevent_match(&g_doc, "sip:001010000000002@ims.mnc001.mcc001."
+                       "3gppnetwork.org", OUR_CONTACT, &m);
+    assert(m.found == IMS_REGEVENT_AOR_ABSENT);
+    /* Nothing usable given. */
+    ims_regevent_match(&g_doc, OUR_AOR, "<>", &m);
+    assert(m.found == IMS_REGEVENT_AOR_ABSENT);
+    ims_regevent_match(&g_doc, OUR_AOR, "<sip:a@h", &m);
+    assert(m.found == IMS_REGEVENT_AOR_ABSENT);
+    ims_regevent_match(NULL, OUR_AOR, OUR_CONTACT, &m);
+    assert(m.found == IMS_REGEVENT_AOR_ABSENT);
+    ims_regevent_match(&g_doc, OUR_AOR, OUR_CONTACT, NULL);
+    printf("test_match_our_contact: ok\n");
+}
+
+static void test_version_tracking(void)
+{
+    struct ims_regevent_version v;
+
+    ims_regevent_version_reset(&v);
+    /* The first document sets the local version (rfc3680.txt:763-765),
+     * whatever it is. */
+    assert(ims_regevent_version_check(&v, 5, IMS_REGEVENT_DOC_FULL) ==
+           IMS_REGEVENT_V_PROCESS && v.local == 5);
+    /* One higher: processed (767-770). */
+    assert(ims_regevent_version_check(&v, 6, IMS_REGEVENT_DOC_PARTIAL) ==
+           IMS_REGEVENT_V_PROCESS && v.local == 6);
+    /* The same again, then lower: discarded (774-775), nothing moves. */
+    assert(ims_regevent_version_check(&v, 6, IMS_REGEVENT_DOC_PARTIAL) ==
+           IMS_REGEVENT_V_DISCARD && v.local == 6);
+    assert(ims_regevent_version_check(&v, 2, IMS_REGEVENT_DOC_FULL) ==
+           IMS_REGEVENT_V_DISCARD && v.local == 6);
+    /* A gap in a partial one: processed, set to it, ask for the full state
+     * (770-774). */
+    assert(ims_regevent_version_check(&v, 9, IMS_REGEVENT_DOC_PARTIAL) ==
+           IMS_REGEVENT_V_PROCESS_REFRESH && v.local == 9);
+    assert(ims_regevent_version_check(&v, 11, IMS_REGEVENT_DOC_UNKNOWN) ==
+           IMS_REGEVENT_V_PROCESS_REFRESH && v.local == 11);
+    /* A gap in a full one: it is the full state. */
+    assert(ims_regevent_version_check(&v, 20, IMS_REGEVENT_DOC_FULL) ==
+           IMS_REGEVENT_V_PROCESS && v.local == 20);
+    assert(ims_regevent_version_check(&v, 21, IMS_REGEVENT_DOC_PARTIAL) ==
+           IMS_REGEVENT_V_PROCESS && v.local == 21);
+    /* At the top of 32 bits: nothing wraps. */
+    assert(ims_regevent_version_check(&v, UINT32_MAX - 1,
+                                      IMS_REGEVENT_DOC_PARTIAL) ==
+           IMS_REGEVENT_V_PROCESS_REFRESH);
+    assert(ims_regevent_version_check(&v, UINT32_MAX,
+                                      IMS_REGEVENT_DOC_PARTIAL) ==
+           IMS_REGEVENT_V_PROCESS && v.local == UINT32_MAX);
+    assert(ims_regevent_version_check(&v, 0, IMS_REGEVENT_DOC_FULL) ==
+           IMS_REGEVENT_V_DISCARD);
+    /* A new subscription starts again (versions are scoped within one,
+     * 613-614): 0 is the first. */
+    ims_regevent_version_reset(&v);
+    assert(!v.have);
+    assert(ims_regevent_version_check(&v, 0, IMS_REGEVENT_DOC_FULL) ==
+           IMS_REGEVENT_V_PROCESS && v.local == 0);
+    assert(ims_regevent_version_check(&v, 1, IMS_REGEVENT_DOC_PARTIAL) ==
+           IMS_REGEVENT_V_PROCESS && v.local == 1);
+    assert(ims_regevent_version_check(NULL, 1, IMS_REGEVENT_DOC_FULL) ==
+           IMS_REGEVENT_V_DISCARD);
+    printf("test_version_tracking: ok\n");
+}
+
 int main(void)
 {
     test_parse_full_active();
@@ -851,6 +1097,9 @@ int main(void)
     test_parse_attr_bounds();
     test_parse_count_bounds();
     test_parse_string_bounds();
+    test_uri_equal_rfc3261();
+    test_match_our_contact();
+    test_version_tracking();
     printf("ims_regevent_test: OK\n");
     return 0;
 }
