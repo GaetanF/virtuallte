@@ -289,12 +289,198 @@ static void test_initial_failure_holds(void)
     printf("test_initial_failure_holds: ok\n");
 }
 
+static void test_sub_state_header(void)
+{
+    struct ims_regsub_sub_state st;
+
+    ims_regsub_parse_sub_state("active;expires=3600", &st);
+    assert(st.value == IMS_REGSUB_SS_ACTIVE && st.has_expires &&
+           st.expires == 3600 && st.reason == IMS_REGSUB_REASON_NONE);
+    ims_regsub_parse_sub_state(" Pending ; expires = 60 ", &st);
+    assert(st.value == IMS_REGSUB_SS_PENDING && st.has_expires &&
+           st.expires == 60);
+    ims_regsub_parse_sub_state("terminated;reason=probation;retry-after=90",
+                               &st);
+    assert(st.value == IMS_REGSUB_SS_TERMINATED &&
+           st.reason == IMS_REGSUB_REASON_PROBATION && st.has_retry_after &&
+           st.retry_after == 90 && !st.has_expires);
+    ims_regsub_parse_sub_state("terminated;retry-after=x;reason=giveup", &st);
+    assert(st.reason == IMS_REGSUB_REASON_GIVEUP && !st.has_retry_after);
+    ims_regsub_parse_sub_state("terminated;reason=moved", &st);
+    assert(st.value == IMS_REGSUB_SS_TERMINATED &&
+           st.reason == IMS_REGSUB_REASON_NONE);
+    ims_regsub_parse_sub_state("terminated;reason=noresource;foo", &st);
+    assert(st.reason == IMS_REGSUB_REASON_NORESOURCE);
+    ims_regsub_parse_sub_state("active;expires=99999999999", &st);
+    assert(st.value == IMS_REGSUB_SS_ACTIVE && !st.has_expires);
+    ims_regsub_parse_sub_state("activex", &st);
+    assert(st.value == IMS_REGSUB_SS_UNKNOWN);
+    ims_regsub_parse_sub_state("", &st);
+    assert(st.value == IMS_REGSUB_SS_UNKNOWN);
+    ims_regsub_parse_sub_state(NULL, &st);
+    assert(st.value == IMS_REGSUB_SS_UNKNOWN);
+    printf("test_sub_state_header: ok\n");
+}
+
+static void test_notify_match(void)
+{
+    struct ims_regsub s;
+    struct ims_regsub_notify_ids n;
+    static const char rr[2][IMS_SIP_URI_MAX] = { "<sip:a;lr>", "<sip:b;lr>" };
+
+    ims_regsub_init(&s);
+    memset(&n, 0, sizeof(n));
+    n.call_id = "cid-1";
+    n.to_tag = "tag-1";
+    n.from_tag = "nt";
+    n.event = "reg";
+    n.cseq = 4;
+    /* No subscription: not ours. */
+    assert(ims_regsub_match_notify(&s, &n) == IMS_REGSUB_NOTIFY_NOT_OURS);
+    start(&s, 1);
+    /* Before the 2xx: the first NOTIFY sets up the dialog. */
+    n.contact = "sip:scscf:6060";
+    n.record_routes = rr;
+    n.n_record_routes = 2;
+    assert(ims_regsub_match_notify(&s, &n) == IMS_REGSUB_NOTIFY_OURS);
+    assert(s.dialog && !strcmp(s.to_tag, "nt") &&
+           !strcmp(s.target, "sip:scscf:6060"));
+    assert(s.n_routes == 2 && !strcmp(s.routes[0], "<sip:a;lr>"));
+    /* Not ours: Call-ID, our tag, the notifier's tag, the event. */
+    n.call_id = "x";
+    assert(ims_regsub_match_notify(&s, &n) == IMS_REGSUB_NOTIFY_NOT_OURS);
+    n.call_id = "cid-1";
+    n.to_tag = "tag-2";
+    assert(ims_regsub_match_notify(&s, &n) == IMS_REGSUB_NOTIFY_NOT_OURS);
+    n.to_tag = "tag-1";
+    n.from_tag = "other";
+    assert(ims_regsub_match_notify(&s, &n) == IMS_REGSUB_NOTIFY_NOT_OURS);
+    n.from_tag = "nt";
+    n.event = "presence";
+    assert(ims_regsub_match_notify(&s, &n) == IMS_REGSUB_NOTIFY_NOT_OURS);
+    n.event = "regx";
+    assert(ims_regsub_match_notify(&s, &n) == IMS_REGSUB_NOTIFY_NOT_OURS);
+    n.event = NULL;
+    assert(ims_regsub_match_notify(&s, &n) == IMS_REGSUB_NOTIFY_NOT_OURS);
+    n.event = " reg;id=1";
+    /* Order: the same CSeq passes, a lower one does not. */
+    assert(ims_regsub_match_notify(&s, &n) == IMS_REGSUB_NOTIFY_OURS);
+    n.cseq = 3;
+    assert(ims_regsub_match_notify(&s, &n) == IMS_REGSUB_NOTIFY_STALE);
+    n.cseq = 9;
+    assert(ims_regsub_match_notify(&s, &n) == IMS_REGSUB_NOTIFY_OURS);
+    assert(s.remote_cseq == 9);
+    /* The 2xx after it: the dialog the NOTIFY set stays. */
+    {
+        struct ims_regsub_response r = answer(200);
+
+        r.to_tag = "late";
+        r.contact = "sip:other";
+        assert(ims_regsub_on_response(&s, &r, 0) == IMS_REGSUB_EV_ACTIVE);
+        assert(!strcmp(s.to_tag, "nt") && !strcmp(s.target, "sip:scscf:6060"));
+        assert(s.n_routes == 2);
+    }
+    printf("test_notify_match: ok\n");
+}
+
+static void test_notify_state(void)
+{
+    struct ims_regsub s;
+    struct ims_regsub_sub_state st;
+    struct ims_regsub_response r = answer(200);
+    uint64_t at;
+
+    /* active;expires before the 2xx: it stands over the 2xx's Expires. */
+    ims_regsub_init(&s);
+    start(&s, 1);
+    ims_regsub_parse_sub_state("active;expires=100", &st);
+    assert(ims_regsub_on_notify_state(&s, &st, 0) == IMS_REGSUB_EV_ACTIVE);
+    r.has_expires = true;
+    r.expires = 3600;
+    assert(ims_regsub_on_response(&s, &r, 10) == IMS_REGSUB_EV_ACTIVE);
+    assert(s.duration_s == 100 && ims_regsub_next_deadline(&s, &at) &&
+           at == 50000);
+    /* pending without expires: nothing. */
+    ims_regsub_parse_sub_state("pending", &st);
+    assert(ims_regsub_on_notify_state(&s, &st, 0) == IMS_REGSUB_EV_NONE);
+    /* active;expires=0: over. */
+    ims_regsub_parse_sub_state("active;expires=0", &st);
+    assert(ims_regsub_on_notify_state(&s, &st, 0) == IMS_REGSUB_EV_ENDED);
+    assert(s.state == IMS_REGSUB_NONE &&
+           s.hold == IMS_REGSUB_HOLD_REGISTRATION);
+    /* With none, a NOTIFY state changes nothing. */
+    assert(ims_regsub_on_notify_state(&s, &st, 0) == IMS_REGSUB_EV_NONE);
+
+    /* terminated: by reason. */
+    {
+        static const struct {
+            const char *v;
+            enum ims_regsub_hold hold;
+            uint64_t not_before;
+        } k[] = {
+            { "terminated;reason=deactivated", IMS_REGSUB_HOLD_NONE, 0 },
+            { "terminated;reason=timeout", IMS_REGSUB_HOLD_NONE, 0 },
+            { "terminated;reason=deactivated;retry-after=50",
+              IMS_REGSUB_HOLD_NONE, 0 },
+            { "terminated;reason=rejected", IMS_REGSUB_HOLD_NEW_BINDING, 0 },
+            { "terminated;reason=noresource", IMS_REGSUB_HOLD_NEW_BINDING, 0 },
+            { "terminated;reason=invariant;retry-after=9",
+              IMS_REGSUB_HOLD_NEW_BINDING, 0 },
+            { "terminated;reason=probation;retry-after=30",
+              IMS_REGSUB_HOLD_REGISTRATION, 1000 + 30000 },
+            { "terminated;reason=giveup", IMS_REGSUB_HOLD_REGISTRATION, 0 },
+            { "terminated", IMS_REGSUB_HOLD_REGISTRATION, 0 },
+            { "terminated;retry-after=5", IMS_REGSUB_HOLD_REGISTRATION,
+              1000 + 5000 },
+        };
+
+        for (size_t i = 0; i < sizeof(k) / sizeof(k[0]); i++) {
+            ims_regsub_init(&s);
+            start(&s, 1);
+            r = answer(200);
+            assert(ims_regsub_on_response(&s, &r, 0) == IMS_REGSUB_EV_ACTIVE);
+            ims_regsub_parse_sub_state(k[i].v, &st);
+            assert(ims_regsub_on_notify_state(&s, &st, 1000) ==
+                   IMS_REGSUB_EV_ENDED);
+            assert(s.state == IMS_REGSUB_NONE && s.hold == k[i].hold);
+            assert(s.not_before_ms == k[i].not_before);
+            assert(!ims_regsub_next_deadline(&s, &at));
+        }
+    }
+    /* deactivated: at once once, then until the next 2xx to a REGISTER. */
+    ims_regsub_init(&s);
+    start(&s, 1);
+    ims_regsub_parse_sub_state("terminated;reason=deactivated", &st);
+    assert(ims_regsub_on_notify_state(&s, &st, 0) == IMS_REGSUB_EV_ENDED);
+    assert(ims_regsub_may_start(&s, 1));
+    start(&s, 1);
+    assert(ims_regsub_on_notify_state(&s, &st, 0) == IMS_REGSUB_EV_ENDED);
+    assert(s.hold == IMS_REGSUB_HOLD_REGISTRATION);
+    ims_regsub_on_registered(&s, 1, true, 1);
+    assert(ims_regsub_may_start(&s, 1));
+    start(&s, 1);
+    assert(ims_regsub_on_notify_state(&s, &st, 2) == IMS_REGSUB_EV_ENDED);
+    assert(s.hold == IMS_REGSUB_HOLD_NONE);
+    /* A gap: a refresh at once, while active only. */
+    r = answer(200);
+    start(&s, 1);
+    ims_regsub_refresh_now(&s);
+    assert(s.refresh_at_ms == 0);
+    assert(ims_regsub_on_response(&s, &r, 0) == IMS_REGSUB_EV_ACTIVE);
+    ims_regsub_refresh_now(&s);
+    assert(ims_regsub_tick(&s, true, 2) == IMS_REGSUB_EV_SEND);
+    printf("test_notify_state: ok\n");
+}
+
 int main(void)
 {
     test_identity();
     test_build_initial_and_refresh();
     test_refresh_failures();
     test_initial_failure_holds();
+    test_sub_state_header();
+    test_notify_match();
+    test_notify_state();
     printf("ims_regsub_test: OK\n");
     return 0;
 }

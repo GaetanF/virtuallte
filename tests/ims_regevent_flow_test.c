@@ -447,6 +447,312 @@ static void test_resubscribe_after_new_registration(void)
     printf("test_resubscribe_after_new_registration: ok\n");
 }
 
+
+/* ------------------------------------------------------------------------ */
+/* NOTIFY routing                                                            */
+/* ------------------------------------------------------------------------ */
+
+#define REGINFO_HEAD(v, st) \
+    "<?xml version=\"1.0\"?>\r\n<reginfo xmlns=\"urn:ietf:params:xml:ns:" \
+    "reginfo\" version=\"" v "\" state=\"" st "\">"
+
+/* A full document: our identity active, our contact `event`. */
+static void doc_ours(struct sip_peer *peer, char *out, size_t cap,
+                     unsigned version, const char *reg_state,
+                     const char *state, const char *event, const char *extra)
+{
+    char contact[256];
+
+    pthread_mutex_lock(&peer->lock);
+    snprintf(contact, sizeof(contact), "%s", peer->binding_contact);
+    pthread_mutex_unlock(&peer->lock);
+    snprintf(out, cap,
+             "<?xml version=\"1.0\"?>\r\n<reginfo xmlns=\"urn:ietf:params:"
+             "xml:ns:reginfo\" version=\"%u\" state=\"full\">"
+             "<registration aor=\"" OUR_AOR "\" id=\"a1\" state=\"%s\">"
+             "<contact id=\"c1\" state=\"%s\" event=\"%s\"%s>"
+             "<uri>%s</uri></contact></registration></reginfo>\r\n",
+             version, reg_state, state, event, extra ? extra : "", contact);
+}
+
+/* The UE's answer to the next NOTIFY: its status. */
+static int notify_answer(struct sip_peer *peer)
+{
+    struct peer_msg m;
+    char cseq[64];
+
+    for (;;) {
+        if (peer_wait(peer, "SIP/2.0 ", 2000, &m) != 0) {
+            printf("  no answer to the NOTIFY\n");
+            return -1;
+        }
+        printf("  UE answered: %.*s\n", (int)strcspn(m.text, "\r"), m.text);
+        sip_hdr(m.text, "CSeq", cseq, sizeof(cseq));
+        if (strstr(cseq, "NOTIFY"))
+            return atoi(m.text + 8);
+    }
+}
+
+static int subscribed(struct ims_service *svc, struct sip_peer *peer)
+{
+    assert(wait_count(peer, "SUBSCRIBE", 1, 2000) == 0);
+    return wait_until(regsub_active, svc, 1000);
+}
+
+/*
+ * A NOTIFY that belongs to no subscription of ours is answered 481
+ * (rfc6665.txt:752-756), where it used to be 405: before any subscription,
+ * on another Call-ID, to another tag of ours, from another notifier tag
+ * once the dialog is set, for another event package. The subscription is
+ * untouched by them.
+ */
+static void test_notify_unknown_dialog_481(void)
+{
+    static struct sip_peer peer;
+    struct ims_service *svc =
+        start(&peer, false, 0, &(struct peer_rule){ .method = "SUBSCRIBE",
+                                                    .act = PEER_ACT_SILENT });
+    static const struct peer_notify bad[] = {
+        { .sub_state = "active", .call_id = "not-ours@x" },
+        { .sub_state = "active", .to_tag = "nottheue" },
+        { .sub_state = "active", .from_tag = "someoneelse" },
+        { .sub_state = "active", .event = "presence" },
+        { .sub_state = "terminated;reason=rejected", .event = "regx" },
+    };
+    char doc[2048];
+
+    /* No subscription yet (the SUBSCRIBE goes unanswered, so nothing set
+     * up a dialog): a NOTIFY "in" a dialog the UE never made. */
+    assert(wait_count(&peer, "SUBSCRIBE", 1, 2000) == 0);
+    peer_inject(&peer,
+                "NOTIFY sip:x@10.60.0.2:5062 SIP/2.0\r\n"
+                "Via: SIP/2.0/UDP 10.60.0.1:5060;branch=z9hG4bKstray1\r\n"
+                "Max-Forwards: 70\r\n"
+                "From: <" OUR_AOR ">;tag=aaa\r\nTo: <" OUR_AOR ">;tag=bbb\r\n"
+                "Call-ID: stray@x\r\nCSeq: 1 NOTIFY\r\n"
+                "Event: reg\r\nSubscription-State: active\r\n"
+                "Content-Length: 0\r\n\r\n");
+    assert(notify_answer(&peer) == 481);
+    /* Without a To tag (what used to be answered 405). */
+    peer_inject(&peer,
+                "NOTIFY sip:x@10.60.0.2:5062 SIP/2.0\r\n"
+                "Via: SIP/2.0/UDP 10.60.0.1:5060;branch=z9hG4bKstray2\r\n"
+                "Max-Forwards: 70\r\n"
+                "From: <" OUR_AOR ">;tag=aaa\r\nTo: <" OUR_AOR ">\r\n"
+                "Call-ID: stray2@x\r\nCSeq: 1 NOTIFY\r\n"
+                "Event: reg\r\nSubscription-State: active\r\n"
+                "Content-Length: 0\r\n\r\n");
+    assert(notify_answer(&peer) == 481);
+    finish(svc);
+
+    /* Subscribed: each NOTIFY that is not of its dialog, 481. */
+    {
+        static struct sip_peer p2;
+        struct ims_service *s2 = start(&p2, false, 0, NULL);
+
+        assert(subscribed(s2, &p2) == 0);
+        assert(peer_send_notify(&p2, "active;expires=600000", NULL) == 0);
+        assert(notify_answer(&p2) == 200);
+        for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+            doc_ours(&p2, doc, sizeof(doc), 1 + (unsigned)i, "active",
+                     "terminated", "rejected", NULL);
+            struct peer_notify n = bad[i];
+
+            n.body = doc;
+            assert(peer_notify(&p2, &n) == 0);
+            assert(notify_answer(&p2) == 481);
+        }
+        ms_sleep(200);
+        assert(info(s2).registered && info(s2).regsub_active);
+        assert(info(s2).regevent_notifies == 1);
+        assert(peer_count(&p2, "SUBSCRIBE") == 1);
+        finish(s2);
+    }
+    printf("test_notify_unknown_dialog_481: ok\n");
+}
+
+/*
+ * A NOTIFY of the subscription's dialog: 200, its body read (a full
+ * document, our contact active and registered: nothing changes), its
+ * Subscription-State's expires taken as the duration (24229a.txt:5712).
+ * One out of order (a lower CSeq than the last) is answered 500.
+ */
+static void test_notify_routed_200(void)
+{
+    static struct sip_peer peer;
+    struct ims_service *svc = start(&peer, false, 0, NULL);
+    struct ims_service_reg_info i0, i;
+    char doc[2048];
+
+    assert(subscribed(svc, &peer) == 0);
+    i0 = info(svc);
+    doc_ours(&peer, doc, sizeof(doc), 0, "active", "active", "registered",
+             NULL);
+    assert(peer_send_notify(&peer, "active;expires=4", doc) == 0);
+    assert(notify_answer(&peer) == 200);
+    ms_sleep(100);
+    i = info(svc);
+    assert(i.regevent_notifies == 1 && i.regevent_ignored == 0);
+    assert(i.registered && i.generation == i0.generation);
+    /* The NOTIFY's expires is the duration now: refreshed at half of 4 s. */
+    assert(wait_count(&peer, "SUBSCRIBE", 2, 2600) == 0);
+    /* The same CSeq as the last on a new transaction: not lower, in order.
+     * Then one lower than the last: out of order. */
+    assert(peer_notify(&peer, &(struct peer_notify){
+               .sub_state = "active", .cseq = 1, .body = doc }) == 0);
+    assert(notify_answer(&peer) == 200);
+    pthread_mutex_lock(&peer.lock);
+    peer.notify_seq = 5;
+    pthread_mutex_unlock(&peer.lock);
+    assert(peer_send_notify(&peer, "active", doc) == 0);       /* CSeq 6 */
+    assert(notify_answer(&peer) == 200);
+    assert(peer_notify(&peer, &(struct peer_notify){
+               .sub_state = "active", .cseq = 3, .body = doc }) == 0);
+    assert(notify_answer(&peer) == 500);
+    assert(info(svc).registered);
+    finish(svc);
+
+    /* A document more than one version higher, partial: processed, and a
+     * refresh at once for the full state (rfc3680.txt:770-774). */
+    {
+        static struct sip_peer p2;
+        struct ims_service *s2 = start(&p2, false, 0, NULL);
+        uint64_t t;
+        struct peer_txn tr;
+
+        assert(subscribed(s2, &p2) == 0);
+        doc_ours(&p2, doc, sizeof(doc), 0, "active", "active", "registered",
+                 NULL);
+        assert(peer_send_notify(&p2, "active", doc) == 0);
+        assert(notify_answer(&p2) == 200);
+        ms_sleep(300);
+        assert(peer_count(&p2, "SUBSCRIBE") == 1);
+        snprintf(doc, sizeof(doc),
+                 "<reginfo xmlns=\"urn:ietf:params:xml:ns:reginfo\""
+                 " version=\"7\" state=\"partial\"/>");
+        t = test_now_ms();
+        assert(peer_send_notify(&p2, "active", doc) == 0);
+        assert(notify_answer(&p2) == 200);
+        assert(wait_count(&p2, "SUBSCRIBE", 2, 1000) == 0);
+        assert(peer_txn(&p2, "SUBSCRIBE", 1, &tr) == 0);
+        assert(tr.first_ms - t < 500 && tr.cseq == 2);
+        finish(s2);
+    }
+    printf("test_notify_routed_200: ok\n");
+}
+
+/*
+ * Subscription-State terminated ends the subscription (rfc6665.txt:
+ * 797-806); the next one as its reason says (808-865), never in a loop:
+ * "deactivated" a new one at once, but only once until the next 2xx to a
+ * REGISTER; "rejected" none until a new registration; "probation" with a
+ * retry-after none before it ends, then at a registration's 2xx.
+ */
+static void test_notify_terminated_subscription_state(void)
+{
+    /* deactivated: once at once, then at the next registration refresh. */
+    {
+        static struct sip_peer peer;
+        struct ims_service *svc = start(&peer, false, 4, NULL);
+        struct peer_txn t0, t1;
+
+        assert(subscribed(svc, &peer) == 0);
+        assert(peer_send_notify(&peer, "terminated;reason=deactivated",
+                                NULL) == 0);
+        assert(notify_answer(&peer) == 200);
+        assert(wait_count(&peer, "SUBSCRIBE", 2, 1000) == 0);
+        assert(peer_txn(&peer, "SUBSCRIBE", 0, &t0) == 0);
+        assert(peer_txn(&peer, "SUBSCRIBE", 1, &t1) == 0);
+        assert(strcmp(t0.call_id, t1.call_id) != 0 && t1.cseq == 1);
+        assert(wait_until(regsub_active, svc, 1000) == 0);
+        /* Again at once: not now, at the registration's refresh (2 s). */
+        assert(peer_send_notify(&peer, "terminated;reason=deactivated",
+                                NULL) == 0);
+        assert(notify_answer(&peer) == 200);
+        ms_sleep(300);
+        assert(peer_count(&peer, "SUBSCRIBE") == 2 && !info(svc).regsub_active);
+        assert(wait_count(&peer, "REGISTER", 2, 2500) == 0);
+        assert(wait_count(&peer, "SUBSCRIBE", 3, 1000) == 0);
+        assert(info(svc).registered);
+        finish(svc);
+    }
+    /* rejected: none through refreshes, one for a new registration. */
+    {
+        static struct sip_peer peer;
+        struct ims_service *svc = start(&peer, false, 2, NULL);
+
+        assert(subscribed(svc, &peer) == 0);
+        assert(peer_send_notify(&peer, "terminated;reason=rejected",
+                                NULL) == 0);
+        assert(notify_answer(&peer) == 200);
+        assert(wait_count(&peer, "REGISTER", 3, 3500) == 0);
+        assert(peer_count(&peer, "SUBSCRIBE") == 1);
+        assert(info(svc).registered && !info(svc).regsub_active);
+        finish(svc);
+    }
+    /* probation, retry-after 3: not at the refresh before it ends. */
+    {
+        static struct sip_peer peer;
+        struct ims_service *svc = start(&peer, false, 2, NULL);
+        struct peer_txn t1;
+        uint64_t t;
+
+        assert(subscribed(svc, &peer) == 0);
+        t = test_now_ms();
+        assert(peer_send_notify(&peer,
+                                "terminated;reason=probation;retry-after=3",
+                                NULL) == 0);
+        assert(notify_answer(&peer) == 200);
+        assert(wait_count(&peer, "SUBSCRIBE", 2, 5000) == 0);
+        assert(peer_txn(&peer, "SUBSCRIBE", 1, &t1) == 0);
+        printf("  probation retry-after 3: SUBSCRIBE %llu ms later\n",
+               (unsigned long long)(t1.first_ms - t));
+        assert(t1.first_ms - t >= 3000);
+        finish(svc);
+    }
+    printf("test_notify_terminated_subscription_state: ok\n");
+}
+
+/*
+ * A body that cannot be read is answered 200 (the request was received;
+ * an error answer would end the subscription at the notifier) and
+ * ignored: malformed XML, a reg event document with a bad version, a body
+ * of another type. Nothing of the registration changes.
+ */
+static void test_notify_malformed_ignored(void)
+{
+    static struct sip_peer peer;
+    struct ims_service *svc = start(&peer, false, 0, NULL);
+    static const char *const bodies[] = {
+        "<reginfo xmlns=\"urn:ietf:params:xml:ns:reginfo\" version=\"1\""
+        " state=\"full\"><registration",
+        "<!DOCTYPE lol [<!ENTITY a \"aaaa\">]><reginfo/>",
+        "<reginfo xmlns=\"urn:ietf:params:xml:ns:reginfo\" version=\"-1\""
+        " state=\"full\"/>",
+        "\xff\xfe<reginfo/>",
+    };
+    struct ims_service_reg_info i0, i;
+
+    assert(subscribed(svc, &peer) == 0);
+    i0 = info(svc);
+    for (size_t k = 0; k < sizeof(bodies) / sizeof(bodies[0]); k++) {
+        assert(peer_send_notify(&peer, "active", bodies[k]) == 0);
+        assert(notify_answer(&peer) == 200);
+    }
+    assert(peer_notify(&peer, &(struct peer_notify){
+               .sub_state = "active", .body = "hello",
+               .content_type = "text/plain" }) == 0);
+    assert(notify_answer(&peer) == 200);
+    ms_sleep(100);
+    i = info(svc);
+    assert(i.regevent_notifies == 5 && i.regevent_ignored == 5);
+    assert(i.registered && i.generation == i0.generation &&
+           i.regsub_active && i.failures == 0);
+    assert(peer_count(&peer, "REGISTER") == 1);
+    finish(svc);
+    printf("test_notify_malformed_ignored: ok\n");
+}
+
 /* REGEVENT_TESTS="name,name": only those. */
 static bool selected(const char *name)
 {
@@ -476,6 +782,10 @@ int main(void)
     RUN(test_subscribe_timer_f_loses_contact);
     RUN(test_subscribe_no_retry_loop);
     RUN(test_resubscribe_after_new_registration);
+    RUN(test_notify_unknown_dialog_481);
+    RUN(test_notify_routed_200);
+    RUN(test_notify_terminated_subscription_state);
+    RUN(test_notify_malformed_ignored);
     printf("ims_regevent_flow_test: OK\n");
     return 0;
 }

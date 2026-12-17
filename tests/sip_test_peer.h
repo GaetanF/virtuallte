@@ -1206,6 +1206,81 @@ PEER_FN int peer_send_notify(struct sip_peer *p, const char *sub_state,
     return 0;
 }
 
+/* A NOTIFY with parts of the dialog replaced (peer_notify). */
+struct peer_notify {
+    const char *sub_state;      /* Subscription-State value */
+    const char *body;           /* NULL: none */
+    const char *content_type;   /* NULL: application/reginfo+xml */
+    const char *event;          /* NULL: reg */
+    const char *call_id;        /* NULL: the dialog's */
+    const char *to_tag;         /* NULL: the UE's tag of the dialog */
+    const char *from_tag;       /* NULL: the peer's (pcscf1) */
+    unsigned cseq;              /* 0: the next one of the dialog */
+};
+
+/* The value up to its ";tag=" (a From or To of the dialog), then `tag`. */
+PEER_FN void peer_retag(const char *v, const char *tag, char *out, size_t cap)
+{
+    const char *t = strstr(v, ";tag=");
+    int n = t ? (int)(t - v) : (int)strlen(v);
+
+    snprintf(out, cap, "%.*s;tag=%s", n, v, tag);
+}
+
+/*
+ * A NOTIFY like peer_send_notify()'s, any part of its dialog replaced: a
+ * NOTIFY the UE must not take for its subscription's, or one out of order.
+ * -1 without a dialog.
+ */
+PEER_FN int peer_notify(struct sip_peer *p, const struct peer_notify *nt)
+{
+    char out[PEER_MAX_MSG], from[400], to[400], call_id[128];
+    size_t blen = nt->body ? strlen(nt->body) : 0;
+    unsigned cseq;
+    int n;
+
+    pthread_mutex_lock(&p->lock);
+    if (!p->sub_on) {
+        pthread_mutex_unlock(&p->lock);
+        return -1;
+    }
+    if (nt->from_tag)
+        peer_retag(p->sub_from, nt->from_tag, from, sizeof(from));
+    else
+        snprintf(from, sizeof(from), "%s", p->sub_from);
+    if (nt->to_tag)
+        peer_retag(p->sub_to, nt->to_tag, to, sizeof(to));
+    else
+        snprintf(to, sizeof(to), "%s", p->sub_to);
+    snprintf(call_id, sizeof(call_id), "%s",
+             nt->call_id ? nt->call_id : p->sub_call_id);
+    cseq = nt->cseq ? nt->cseq : ++p->notify_seq;
+    p->branch_seq++;
+    n = snprintf(out, sizeof(out),
+                 "NOTIFY %s SIP/2.0\r\n"
+                 "Via: SIP/2.0/UDP %u.%u.%u.%u:5060;branch=z9hG4bKpeernotify%u\r\n"
+                 "Max-Forwards: 70\r\n"
+                 "From: %s\r\nTo: %s\r\nCall-ID: %s\r\nCSeq: %u NOTIFY\r\n"
+                 "Contact: <sip:%u.%u.%u.%u:5060>\r\n"
+                 "Event: %s\r\nSubscription-State: %s\r\n"
+                 "%s%s%s"
+                 "Content-Length: %zu\r\n\r\n",
+                 p->sub_target, p->pcscf_ip[0], p->pcscf_ip[1], p->pcscf_ip[2],
+                 p->pcscf_ip[3], p->branch_seq, from, to, call_id, cseq,
+                 p->pcscf_ip[0], p->pcscf_ip[1], p->pcscf_ip[2], p->pcscf_ip[3],
+                 nt->event ? nt->event : "reg", nt->sub_state,
+                 nt->body ? "Content-Type: " : "",
+                 nt->body ? (nt->content_type ? nt->content_type
+                                              : "application/reginfo+xml")
+                          : "",
+                 nt->body ? "\r\n" : "", blen);
+    pthread_mutex_unlock(&p->lock);
+    assert(n > 0 && (size_t)n + blen < sizeof(out));
+    memcpy(out + n, nt->body ? nt->body : "", blen);
+    peer_inject_bytes(p, (const uint8_t *)out, (size_t)n + blen, 5060, 5062);
+    return 0;
+}
+
 PEER_FN int wait_until(int (*pred)(void *), void *ud, int timeout_ms)
 {
     uint64_t end = test_now_ms() + (uint64_t)timeout_ms;

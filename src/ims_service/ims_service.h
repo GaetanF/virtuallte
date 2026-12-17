@@ -156,6 +156,10 @@ struct ims_service_reg_info {
     bool regsub_active;
     unsigned regsub_refusals;
     int regsub_last_status;
+    /* NOTIFYs of the subscription answered 200, and those whose body was
+     * not read (malformed, over its bound, another type). */
+    unsigned regevent_notifies;
+    unsigned regevent_ignored;
 };
 void ims_service_registration_info(struct ims_service *svc,
                                    struct ims_service_reg_info *out);

@@ -460,12 +460,29 @@ static void on_tsx_state(pjsip_transaction *tsx, pjsip_event *event)
     }
 }
 
+static pj_bool_t deliver_request(struct ims_sip_engine *eng,
+                                 pjsip_rx_data *rdata);
+
+/*
+ * Every NOTIFY goes to the request callback, in a dialog or not: the UE's
+ * only subscription (its reg event) is the service's own, kept without a
+ * PJSIP dialog, so the service matches it or answers 481 itself. Ahead of
+ * the dialog layer, which would answer 481 to any NOTIFY with a To tag.
+ */
+static pj_bool_t on_rx_notify(pjsip_rx_data *rdata)
+{
+    struct ims_sip_engine *eng = g_engine;
+    static const pj_str_t notify = { (char *)"NOTIFY", 6 };
+
+    if (!eng || pj_stricmp(&rdata->msg_info.msg->line.req.method.name,
+                           &notify) != 0)
+        return PJ_FALSE;
+    return deliver_request(eng, rdata);
+}
+
 static pj_bool_t on_rx_request(pjsip_rx_data *rdata)
 {
     struct ims_sip_engine *eng = g_engine;
-    struct ims_sip_uas uas;
-    struct ims_sip_msg view;
-    pjsip_transaction *tsx = NULL;
 
     if (!eng || rdata->msg_info.msg->line.req.method.id == PJSIP_ACK_METHOD)
         return PJ_FALSE;
@@ -482,6 +499,17 @@ static pj_bool_t on_rx_request(pjsip_rx_data *rdata)
             pjsip_endpt_respond_stateless(eng->endpt, rdata, 405, NULL, NULL, NULL);
         return PJ_TRUE;
     }
+    return deliver_request(eng, rdata);
+}
+
+/* A request for the request callback, on a UAS transaction of its own. */
+static pj_bool_t deliver_request(struct ims_sip_engine *eng,
+                                 pjsip_rx_data *rdata)
+{
+    struct ims_sip_uas uas;
+    struct ims_sip_msg view;
+    pjsip_transaction *tsx = NULL;
+
     if (!eng->req_cb) {
         pjsip_endpt_respond_stateless(eng->endpt, rdata, 501, NULL, NULL, NULL);
         return PJ_TRUE;
@@ -578,6 +606,12 @@ int ims_sip_engine_create(struct ims_sip_engine **out)
     eng->mod.on_rx_request = &on_rx_request;
     eng->mod.on_tsx_state = &on_tsx_state;
     if (pjsip_endpt_register_module(eng->endpt, &eng->mod) != PJ_SUCCESS)
+        goto fail;
+    eng->notify_mod.name = pj_str((char *)"virtuallte-ims-notify");
+    eng->notify_mod.id = -1;
+    eng->notify_mod.priority = PJSIP_MOD_PRIORITY_UA_PROXY_LAYER - 1;
+    eng->notify_mod.on_rx_request = &on_rx_notify;
+    if (pjsip_endpt_register_module(eng->endpt, &eng->notify_mod) != PJ_SUCCESS)
         goto fail;
 
     eng->resolver.resolve = &eng_resolve;

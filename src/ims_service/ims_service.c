@@ -771,11 +771,149 @@ static void handle_sms_request(struct ims_service *svc,
         send_rp_ack(svc, sender, mt.mr);
 }
 
+/*
+ * A NOTIFY body of the subscription (application/reginfo+xml, RFC 3680):
+ * parsed into the service's document, then ordered by its version within
+ * the subscription (rfc3680.txt:763-775). Malformed or over its bound: not
+ * read, one warning without the body.
+ */
+static void read_reginfo(struct ims_service *svc, const uint8_t *body,
+                         size_t len)
+{
+    struct ims_regevent_doc *doc = &svc->regevent_doc;
+    enum ims_regevent_status st;
+    enum ims_regevent_vaction va;
+
+    st = ims_regevent_parse((const char *)body, len, doc);
+    if (st != IMS_REGEVENT_OK) {
+        svc->regevent_ignored++;
+        LOG_WRN(IMS, "IMS reg event NOTIFY body ignored: %s at byte %zu of "
+                "%zu", ims_regevent_reason(st), doc->err_offset, len);
+        return;
+    }
+    va = ims_regevent_version_check(&svc->sub.version, doc->version,
+                                    doc->state);
+    if (va == IMS_REGEVENT_V_DISCARD) {
+        LOG_DBG(IMS, "IMS reg event document version %u older than %u: "
+                "discarded", doc->version, svc->sub.version.local);
+        return;
+    }
+    if (va == IMS_REGEVENT_V_PROCESS_REFRESH) {
+        /* A gap: a refresh asks for the full state (770-774). */
+        LOG_DBG(IMS, "IMS reg event document version %u after a gap: a "
+                "refresh for the full state", doc->version);
+        ims_regsub_refresh_now(&svc->sub);
+    }
+    LOG_DBG(IMS, "IMS reg event document version %u (%s), %u registration(s)",
+            doc->version, doc->state == IMS_REGEVENT_DOC_FULL ? "full"
+                          : "partial", doc->n_regs);
+}
+
+/* The leading number of a CSeq value ("12 NOTIFY"), 0 without one. */
+static uint32_t cseq_number(const char *v)
+{
+    uint64_t x = 0;
+
+    while (*v == ' ')
+        v++;
+    for (; *v >= '0' && *v <= '9'; v++)
+        if ((x = x * 10 + (uint64_t)(*v - '0')) > UINT32_MAX)
+            return UINT32_MAX;
+    return (uint32_t)x;
+}
+
+/*
+ * A NOTIFY (RFC 6665 §4.1.3): answered 481 when it belongs to no
+ * subscription of ours, 500 when out of order in it, else 200 and read:
+ * its body (the reg event document), then its Subscription-State. A body
+ * that cannot be read is still answered 200: the request itself was
+ * received (an error answer would make the notifier end the subscription,
+ * rfc6665.txt:1188-1192), the document is ignored.
+ */
+static void handle_notify(struct ims_service *svc, struct ims_sip_uas *uas,
+                          const struct ims_sip_msg *req)
+{
+    char call_id[128], from[IMS_SIP_HDR_MAX], to[IMS_SIP_HDR_MAX];
+    char from_tag[128], to_tag[128], event[128], cseq[64], ss[256];
+    char contact[1][IMS_SIP_URI_MAX], bare[IMS_SIP_URI_MAX];
+    char rr[IMS_REG_MAX_ROUTES][IMS_SIP_URI_MAX];
+    struct ims_regsub_notify_ids ids;
+    struct ims_regsub_sub_state st;
+    enum ims_regsub_notify m;
+    const uint8_t *body;
+    size_t len;
+
+    memset(&ids, 0, sizeof(ids));
+    call_id[0] = from_tag[0] = to_tag[0] = event[0] = cseq[0] = ss[0] = '\0';
+    if (ims_sip_msg_header(req, "Call-ID", 0, call_id, sizeof(call_id)) >= 0)
+        ids.call_id = call_id;
+    if (ims_sip_msg_header(req, "From", 0, from, sizeof(from)) >= 0) {
+        tag_of(from, from_tag, sizeof(from_tag));
+        ids.from_tag = from_tag;
+    }
+    if (ims_sip_msg_header(req, "To", 0, to, sizeof(to)) >= 0) {
+        tag_of(to, to_tag, sizeof(to_tag));
+        ids.to_tag = to_tag;
+    }
+    if (ims_sip_msg_header(req, "Event", 0, event, sizeof(event)) >= 0)
+        ids.event = event;
+    if (ims_sip_msg_header(req, "CSeq", 0, cseq, sizeof(cseq)) >= 0)
+        ids.cseq = cseq_number(cseq);
+    if (ims_sip_msg_name_addrs(req, "Contact", contact, 1) == 1) {
+        addr_spec(contact[0], bare, sizeof(bare));
+        ids.contact = bare;
+    }
+    ids.n_record_routes = ims_sip_msg_name_addrs(req, "Record-Route", rr,
+                                                 IMS_REG_MAX_ROUTES);
+    ids.record_routes = (const char (*)[IMS_SIP_URI_MAX])rr;
+    m = ims_regsub_match_notify(&svc->sub, &ids);
+    if (m == IMS_REGSUB_NOTIFY_NOT_OURS) {
+        LOG_DBG(IMS, "IMS NOTIFY for no subscription of ours: 481");
+        (void)ims_sip_engine_respond(svc->engine, uas, 481, NULL, 0);
+        return;
+    }
+    if (m == IMS_REGSUB_NOTIFY_STALE) {
+        LOG_DBG(IMS, "IMS reg event NOTIFY out of order (CSeq %u): 500",
+                ids.cseq);
+        (void)ims_sip_engine_respond(svc->engine, uas, 500, NULL, 0);
+        return;
+    }
+    (void)ims_sip_engine_respond(svc->engine, uas, 200, NULL, 0);
+    svc->regevent_notifies++;
+    if (ims_sip_msg_body(req, "application/reginfo+xml", &body, &len)) {
+        read_reginfo(svc, body, len);
+    } else if (ims_sip_msg_header(req, "Content-Type", 0, to, sizeof(to)) >= 0) {
+        svc->regevent_ignored++;
+        LOG_WRN(IMS, "IMS reg event NOTIFY body ignored: not "
+                "application/reginfo+xml");
+    }
+    if (ims_sip_msg_header(req, "Subscription-State", 0, ss, sizeof(ss)) < 0)
+        ss[0] = '\0';
+    ims_regsub_parse_sub_state(ss, &st);
+    switch (ims_regsub_on_notify_state(&svc->sub, &st, now_ms())) {
+    case IMS_REGSUB_EV_ENDED:
+        ims_sip_engine_abandon(svc->engine, on_subscribe_response);
+        LOG_INF(IMS, "IMS reg event subscription terminated by the network "
+                "(reason %s): %s%s", ims_regsub_reason_name(st.reason),
+                svc->sub.hold == IMS_REGSUB_HOLD_NONE ? "a new one now"
+                                                      : "no new one ",
+                svc->sub.hold == IMS_REGSUB_HOLD_NONE
+                    ? "" : ims_regsub_hold_name(svc->sub.hold));
+        break;
+    default:
+        break;
+    }
+}
+
 static void on_sip_request(void *ud, struct ims_sip_uas *uas,
                            const struct ims_sip_msg *req)
 {
     struct ims_service *svc = ud;
 
+    if (ims_sip_msg_is_request(req, "NOTIFY")) {
+        handle_notify(svc, uas, req);
+        return;
+    }
     if (!ims_sip_msg_is_request(req, "MESSAGE")) {
         (void)ims_sip_engine_respond(svc->engine, uas, 405, NULL, 0);
         return;
@@ -1167,6 +1305,8 @@ static void publish_registered(struct ims_service *svc)
                               svc->sub.state == IMS_REGSUB_REFRESHING;
     svc->info.regsub_refusals = svc->sub.refusals;
     svc->info.regsub_last_status = svc->sub.last_status;
+    svc->info.regevent_notifies = svc->regevent_notifies;
+    svc->info.regevent_ignored = svc->regevent_ignored;
     pthread_mutex_unlock(&svc->lock);
 }
 

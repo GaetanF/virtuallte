@@ -42,6 +42,9 @@ struct ims_sip_engine {
     pjsip_endpoint *endpt;
     pjsip_tpmgr *tpmgr;
     pjsip_module mod;
+    /* NOTIFY, ahead of PJSIP's dialog layer (it has no dialog for the reg
+     * event subscription, and would answer 481 for the service). */
+    pjsip_module notify_mod;
     pjsip_ext_resolver resolver;
     struct ims_tp *tp;
 
