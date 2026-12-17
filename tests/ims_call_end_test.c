@@ -1375,6 +1375,51 @@ static void test_pcscf_change_with_call_recovery_trigger_first(void)
     printf("test_pcscf_change_with_call_recovery_trigger_first: ok\n");
 }
 
+/*
+ * A new IP address on the IMS PDU session: the calls end
+ * locally at once (no BYE, no CANCEL, from either address), the initial
+ * registration goes from the new address (a new Call-ID, CSeq 1, its
+ * Contact on the new address) via the same P-CSCF, and the old binding is
+ * not de-registered from the new address (no REGISTER with Expires 0):
+ * the old address is gone. Nothing of the old dialog leaves afterwards.
+ */
+static void test_new_ip_initial_registration(void)
+{
+    static struct sip_peer peer;
+    static const uint8_t new_ip[4] = {10, 60, 0, 9};
+    struct ims_service *svc = start(&peer, 600);
+    struct peer_msg m;
+    struct peer_txn t0, t1;
+    char contact[256], expires[32];
+    struct dlg d;
+    uint32_t id = mo_active(&peer, svc, &d);
+
+    assert(rtp_flowing(200));
+    memcpy(peer.ue_ip, new_ip, 4);
+    while (peer_wait(&peer, NULL, 0, &m) == 0)
+        ;                                        /* what came before */
+    ims_service_set_pdu_active(svc, true, new_ip, true, peer.pcscf_ip);
+    (void)expect_end(svc, id, IMS_CALL_END_NEW_IP,
+                     IMS_CALL_CAUSE_NETWORK_LOST, 1000);
+    assert(peer_wait(&peer, "REGISTER ", 1000, &m) == 0);
+    assert(sip_hdr(m.text, "Contact", contact, sizeof(contact)) == 0);
+    printf("  new IP: REGISTER Contact %s\n", contact);
+    assert(strstr(contact, "@10.60.0.9:5062>") != NULL);
+    assert(sip_hdr(m.text, "Expires", expires, sizeof(expires)) == 0 &&
+           strcmp(expires, "0") != 0);
+    assert(peer_txn(&peer, "REGISTER", 0, &t0) == 0);
+    assert(peer_txn(&peer, "REGISTER", 1, &t1) == 0 &&
+           strcmp(t0.call_id, t1.call_id) != 0 && t1.cseq == 1);
+    assert(wait_until(is_registered, svc, 1000) == 0);
+    assert(ims_service_call_hangup(svc, id) == -ENOENT);
+    ms_sleep(500);
+    assert(peer_count(&peer, "REGISTER") == 2);  /* no de-REGISTER */
+    assert(peer_bye_count(&peer) == 0 && peer_count(&peer, "CANCEL") == 0 &&
+           peer_count(&peer, "INVITE") == 1);
+    finish(svc);
+    printf("test_new_ip_initial_registration: ok\n");
+}
+
 static void test_call_ends_on_sa_gone(void)
 {
     printf("test_call_ends_on_sa_gone: NOT_RUN (no security association "
@@ -1425,6 +1470,7 @@ int main(void)
     RUN(test_call_ends_on_sa_gone);
     RUN(test_pcscf_change_waits_for_call_end);
     RUN(test_pcscf_change_with_call_recovery_trigger_first);
+    RUN(test_new_ip_initial_registration);
     printf("ims_call_end_test: OK\n");
     return 0;
 }

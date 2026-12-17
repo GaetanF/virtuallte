@@ -467,6 +467,7 @@ static void bridge_ims_pdu(struct state_bridge *b, struct ims_pdu_facts *out)
     memset(out, 0, sizeof(*out));
     out->active = ctx->sm_ims.state == UE_SM_ACTIVE;
     out->pcscf_gen = ctx->ims_pcscf_gen;
+    out->ims_session_gen = ctx->ims_session_gen;
     if (!out->active)
         return;
     memcpy(out->ipv4, ctx->ims_ip.ipv4_addr, 4);

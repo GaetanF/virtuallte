@@ -2249,6 +2249,65 @@ static void test_pcscf_list_change_keeping_current_does_nothing(void)
     printf("test_pcscf_list_change_keeping_current_does_nothing: ok\n");
 }
 
+/*
+ * The IMS PDU session released and established again between two pushes
+ * of the bridge, with the same address and P-CSCF: only the session's
+ * generation moved. Its registration is not kept: "the UE shall perform a
+ * new initial registration" (24229a.txt:23795), a new Call-ID with CSeq
+ * 1, at once; the old binding is never refreshed again.
+ */
+static void test_coalesced_pdu_release_drops_binding(void)
+{
+    static struct sip_peer peer;
+    const struct peer_rule rules[] = {
+        { .method = "REGISTER", .act = PEER_ACT_ACCEPT, .expires_s = 4 },
+    };
+    struct ims_service *svc = start_ab(&peer, false, rules, 1);
+    struct ims_pdu_facts f;
+    struct ims_access_facts a;
+    struct peer_txn t0, t1, t;
+    uint32_t gen0, gen;
+    uint64_t pushed;
+
+    assert(wait_until(is_registered, svc, 3000) == 0);
+    (void)ims_service_registration(svc, &gen0);
+    /* What the bridge pushes then: the session's facts with the next
+     * generation, the access facts with it too. */
+    memset(&f, 0, sizeof(f));
+    f.active = true;
+    memcpy(f.ipv4, peer.ue_ip, 4);
+    f.n_pcscf = 2;
+    memcpy(f.pcscf, k_ab, sizeof(k_ab));
+    f.pcscf_gen = 1;
+    f.ims_session_gen = 1;
+    memset(&a, 0, sizeof(a));
+    a.available = true;
+    a.ims_session_gen = 1;
+    a.pcscf_gen = 1;
+    pushed = test_now_ms();
+    ims_service_set_pdu(svc, &f);
+    ims_service_set_access(svc, &a);
+    assert(register_count_at_least(&peer, 2, 1000) == 0);
+    assert(wait_until(is_registered, svc, 1000) == 0);
+    (void)ims_service_registration(svc, &gen);
+    assert(peer_txn(&peer, "REGISTER", 0, &t0) == 0);
+    assert(peer_txn(&peer, "REGISTER", 1, &t1) == 0);
+    printf("  released and back between two pushes: REGISTER %lld ms "
+           "later, Call-ID %s, CSeq %u; generation %u -> %u\n",
+           (long long)t1.first_ms - (long long)pushed,
+           strcmp(t0.call_id, t1.call_id) ? "new" : "the same", t1.cseq,
+           (unsigned)gen0, (unsigned)gen);
+    assert(strcmp(t0.call_id, t1.call_id) != 0 && t1.cseq == 1);
+    assert(t1.first_ms - pushed < 300);
+    assert(gen >= gen0 + 2);                /* lost, then registered */
+    /* The old binding's refresh (due at 2 s) never comes. */
+    ms_sleep(2500);
+    for (int k = 0; peer_txn(&peer, "REGISTER", k, &t) == 0; k++)
+        assert(k == 0 || strcmp(t.call_id, t0.call_id) != 0);
+    finish(svc);
+    printf("test_coalesced_pdu_release_drops_binding: ok\n");
+}
+
 /* RECOVERY_TESTS="name,name": only those (a reproduction, one at a time). */
 static bool selected(const char *name)
 {
@@ -2316,6 +2375,7 @@ int main(void)
     RUN(test_305_uses_other_pcscf);
     RUN(test_pcscf_change_reregisters_to_new);
     RUN(test_pcscf_list_change_keeping_current_does_nothing);
+    RUN(test_coalesced_pdu_release_drops_binding);
     printf("ims_sip_recovery_test: OK\n");
     return 0;
 }

@@ -78,6 +78,10 @@ struct ims_pdu_facts {
     unsigned n_pcscf;               /* 0: none given (no registration) */
     uint8_t pcscf[IMS_PCSCF_MAX][4];
     uint32_t pcscf_gen;
+    /* The engine's count of IMS sessions ended (as ims_access_facts): a
+     * session released and established again between two pushes moves it
+     * with nothing else changed. */
+    uint32_t ims_session_gen;
 };
 /* Takes the service lock, as ims_service_set_access(). */
 void ims_service_set_pdu(struct ims_service *svc, const struct ims_pdu_facts *f);

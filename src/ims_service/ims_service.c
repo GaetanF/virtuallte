@@ -682,6 +682,31 @@ static void apply_pdu_state(struct ims_service *svc,
         svc->bound = *pdu;
         return;
     }
+    /* The session was released and established again between two pushes
+     * (a new generation, the rest maybe unchanged): as for any new IMS
+     * session, its registration is not the old one (TS 24.229 annex U,
+     * 24229a.txt:23784-23795: after the re-establishment, "the UE shall
+     * perform a new initial registration"). The old session's state goes
+     * first, as on a release seen apart. */
+    if (was_usable && pdu->ims_session_gen != svc->bound.ims_session_gen) {
+        struct ims_pdu_facts down;
+
+        LOG_INF(IMS, "IMS PDU session released and established again "
+                "(generation %u): initial registration",
+                (unsigned)pdu->ims_session_gen);
+        memset(&down, 0, sizeof(down));
+        apply_pdu_state(svc, &down);
+        was_usable = false;
+        /* Withdrawn, as a release seen apart withdraws it. */
+        pthread_mutex_lock(&svc->lock);
+        if (svc->registered) {
+            svc->registered_gen++;
+            svc->registered = false;
+            svc->mo_identity = false;
+            ims_service_notify_locked(svc);
+        }
+        pthread_mutex_unlock(&svc->lock);
+    }
     if (pdu->n_pcscf != svc->bound.n_pcscf ||
         pdu->pcscf_gen != svc->bound.pcscf_gen ||
         memcmp(pdu->pcscf, svc->bound.pcscf, sizeof(pdu->pcscf)) != 0)
@@ -1424,6 +1449,7 @@ void ims_service_set_pdu_active(struct ims_service *svc,
     }
     pthread_mutex_lock(&svc->lock);
     f.pcscf_gen = svc->pdu.pcscf_gen;
+    f.ims_session_gen = svc->pdu.ims_session_gen;
     if (f.n_pcscf && (svc->pdu.n_pcscf != 1 ||
                       memcmp(svc->pdu.pcscf[0], f.pcscf[0], 4) != 0))
         f.pcscf_gen++;
@@ -1441,6 +1467,7 @@ void ims_service_set_pdu(struct ims_service *svc, const struct ims_pdu_facts *f)
     memset(&next, 0, sizeof(next));
     active = next.active = f->active;
     next.pcscf_gen = f->pcscf_gen;
+    next.ims_session_gen = f->ims_session_gen;
     if (active) {
         memcpy(next.ipv4, f->ipv4, 4);
         next.n_pcscf = f->n_pcscf < IMS_PCSCF_MAX ? f->n_pcscf : IMS_PCSCF_MAX;
