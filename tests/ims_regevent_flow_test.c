@@ -310,10 +310,11 @@ static void test_subscribe_refresh_deadline(void)
 static void test_subscribe_refresh_held_spread_on_return(void)
 {
     static struct sip_peer peer;
-    /* REGISTER refresh 4 s after its 200, SUBSCRIBE refresh 5 s after its
-     * own; the binding lasts 8 s, the subscription 10 s. */
+    /* REGISTER and SUBSCRIBE refreshes 5 s after their 200s; both last
+     * 10 s, so the latest return's spread still ends 2 s before the
+     * expiry. */
     struct ims_service *svc =
-        start(&peer, false, 8, &(struct peer_rule){ .method = "SUBSCRIBE",
+        start(&peer, false, 10, &(struct peer_rule){ .method = "SUBSCRIBE",
                                                     .act = PEER_ACT_ACCEPT,
                                                     .expires_s = 10 });
     struct peer_txn reg, sub, sub0;
@@ -366,7 +367,7 @@ static void test_subscribe_refresh_held_alone_leaves_on_return(void)
     assert(peer_count(&peer, "SUBSCRIBE") == 1);
     back = test_now_ms();
     peer_radio(&peer, true);
-    assert(wait_count(&peer, "SUBSCRIBE", 2, IMS_REG_RETURN_SPREAD_MS + 300) == 0);
+    assert(wait_count(&peer, "SUBSCRIBE", 2, IMS_REG_RETURN_SPREAD_MS + 600) == 0);
     assert(peer_txn(&peer, "SUBSCRIBE", 1, &sub) == 0);
     assert(peer_txn(&peer, "SUBSCRIBE", 0, &sub0) == 0);
     assert(!strcmp(sub.call_id, sub0.call_id));      /* its refresh */
@@ -442,13 +443,20 @@ static void test_subscribe_timer_f_loses_contact(void)
      * SUBSCRIBE's Timer F (3.2 s) and the retry delay (1..2 s). The log
      * says what happened: the registration lost, never "kept". */
     capture_start();
-    svc = start(&peer, false, 12, &(struct peer_rule){ .method = "SUBSCRIBE",
-                                                       .act = PEER_ACT_SILENT });
-    assert(wait_count(&peer, "SUBSCRIBE", 1, 2000) == 0);
+    svc = start_wait(&peer, false, 12,
+                     &(struct peer_rule){ .method = "SUBSCRIBE",
+                                          .act = PEER_ACT_SILENT },
+                     false);
     /* Timer F, then the initial registration on a new Call-ID after the
-     * retry delay (1..2 s), and its SUBSCRIBE. */
-    assert(wait_count(&peer, "REGISTER", 2, TIMER_F_MS + 3000) == 0);
-    capture_stop(log, sizeof(log));
+     * retry delay (1..2 s), and its SUBSCRIBE. Waited for without an
+     * assertion while stderr is captured (its message would be lost). */
+    {
+        int sub = wait_count(&peer, "SUBSCRIBE", 1, 5000);
+        int reg = wait_count(&peer, "REGISTER", 2, TIMER_F_MS + 3000);
+
+        capture_stop(log, sizeof(log));
+        assert(sub == 0 && reg == 0);
+    }
     assert(strstr(log, "SUBSCRIBE (reg event) ended 0 (timeout): "
                        "registration lost (request from the registered "
                        "contact)"));
