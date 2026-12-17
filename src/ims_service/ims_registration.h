@@ -142,8 +142,9 @@ struct ims_reg_response {
     char pau[IMS_REG_MAX_PAU][IMS_SIP_URI_MAX];
 };
 
-/* P-CSCF addresses kept from the IMS session (the network gives at most
- * three, TS 24.008 protocol configuration options). */
+/* P-CSCF addresses kept from the IMS session: the list the bridge pushes,
+ * in the network's order, the ones beyond it dropped (TS 24.008 gives no
+ * fixed count for the protocol configuration options' P-CSCF addresses). */
 #define IMS_REG_MAX_PCSCF 4
 
 /*

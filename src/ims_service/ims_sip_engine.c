@@ -466,8 +466,13 @@ static pj_bool_t deliver_request(struct ims_sip_engine *eng,
 /*
  * Every NOTIFY goes to the request callback, in a dialog or not: the UE's
  * only subscription (its reg event) is the service's own, kept without a
- * PJSIP dialog, so the service matches it or answers 481 itself. Ahead of
- * the dialog layer, which would answer 481 to any NOTIFY with a To tag.
+ * PJSIP dialog, so the service matches it or answers 481 itself. This
+ * module's priority (31) puts it after the transaction layer (16), which
+ * still absorbs a retransmission, and ahead of the UA layer (32). Without
+ * it, the UA layer answered 481 to a NOTIFY of no known dialog
+ * (sip_ua_layer.c), and a NOTIFY in a call's dialog got 500 "Unhandled by
+ * dialog usages" from the dialog (sip_dialog.c), no usage of a call taking
+ * NOTIFY; now the service answers that one 481 too.
  */
 static pj_bool_t on_rx_notify(pjsip_rx_data *rdata)
 {

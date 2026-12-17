@@ -917,8 +917,10 @@ PEER_FN unsigned peer_refused(struct sip_peer *p)
     return n;
 }
 
-/* The service's initial view of the access, before the first push:
- * available, in 5GMM normal service. p->lock held. */
+/* The peer's convention before its first push of the access (not the
+ * service's own initial view, which has normal service false until told):
+ * every push from the peer starts from "available, in 5GMM normal service",
+ * set here with no generation bump. p->lock held. */
 PEER_FN void peer_access_initial(struct sip_peer *p)
 {
     if (p->access.available_gen == 0 && !p->access.available &&

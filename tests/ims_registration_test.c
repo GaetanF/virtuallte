@@ -1851,8 +1851,8 @@ static uint64_t fail_with_retry_after(struct ims_registration *reg,
  * period indicated by the Retry-After header field, the counter of
  * unsuccessful initial registration attempts is reset": none can occur
  * within it here, so after a 4xx, 5xx (not 503) or 6xx with Retry-After
- * the count is back to 0; after a 503 it goes on. A Retry-After above
- * 1800 s is bounded to 1800 s (RFC 5626's max-time).
+ * the count is back to 0; after a 503 it goes on. A Retry-After is
+ * honoured as given, however long (no RFC 5626 max-time bound on it).
  */
 static void test_retry_after_honoured(void)
 {
