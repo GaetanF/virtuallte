@@ -413,12 +413,13 @@ static void mark_pcscf(struct ims_registration *reg, uint64_t until,
                 held_until > now_ms ? " (Retry-After)" : "");
 }
 
-/* Another known P-CSCF to try at once: neither tried in this cycle nor
- * marked. -1: none. */
+/* Another known P-CSCF than the one in use, neither tried in this cycle
+ * nor marked. -1: none. */
 static int pcscf_fresh(const struct ims_registration *reg, uint64_t now_ms)
 {
     for (unsigned i = 0; i < reg->n_pcscf; i++)
-        if (!reg->pcscf[i].tried && !pcscf_marked(&reg->pcscf[i], now_ms))
+        if (!reg->pcscf[i].tried && !pcscf_marked(&reg->pcscf[i], now_ms) &&
+            !(reg->pcscf_in_use && !memcmp(reg->pcscf[i].ip, reg->pcscf_ip, 4)))
             return (int)i;
     return -1;
 }
@@ -491,6 +492,34 @@ static void after_flow_failure(struct ims_registration *reg, uint64_t now_ms,
         reg->retry_at_ms = bar;
 }
 
+/*
+ * An initial REGISTER answered 4xx, 5xx or 6xx (305 and a 503 above Timer F
+ * aside), the retry delay drawn: the P-CSCF used is marked as its rule
+ * says, and tried. With a Retry-After to a 4xx, 5xx except 503 or 6xx, "no
+ * initial registration via ... the same P-CSCF for the amount of time
+ * indicated" (24229a.txt:5137): a bar for that time, the count's reset
+ * deferred to its end; another P-CSCF may be used. Without a Retry-After,
+ * "unavailable for the last duration of the retry delay time ... plus 5
+ * minutes" (5149-5157), the next attempt after the delay, via another one
+ * not marked if any. A 503 with a Retry-After not above Timer F keeps the
+ * P-CSCF (5147-5148): no mark.
+ */
+static void mark_answer(struct ims_registration *reg,
+                        const struct ims_reg_response *rsp, uint64_t now_ms)
+{
+    uint64_t ra;
+
+    if (rsp->status == 503 && rsp->has_retry_after)
+        return;
+    if (rsp->has_retry_after) {
+        ra = now_ms + (uint64_t)rsp->retry_after_s * 1000u;
+        mark_pcscf(reg, ra, ra, now_ms);
+        reg->count_reset_at_ms = ra ? ra : 1;
+        return;
+    }
+    mark_pcscf(reg, reg->retry_at_ms + IMS_REG_PCSCF_MARK_EXTRA_MS, 0, now_ms);
+}
+
 /* The next attempt is at once, via another P-CSCF (after_flow_failure). */
 static bool next_at_once(const struct ims_registration *reg, uint64_t now_ms)
 {
@@ -500,21 +529,35 @@ static bool next_at_once(const struct ims_registration *reg, uint64_t now_ms)
 /*
  * A Retry-After to the REGISTER (24229a.txt:5137 for a 4xx, 5xx except 503
  * or 6xx, 5138-5146 for a 503 above Timer F; 5147-5148 keep the P-CSCF for one
- * below): no new attempt before it. The wait is drawn in [Retry-After,
- * Retry-After + 10 %], never below; the retry delay wins when longer
- * (rfc5626.txt:1208-1211). After a 4xx, 5xx (not 503) or 6xx, no initial registration
- * can occur within the Retry-After, so "the counter of unsuccessful initial
- * registration attempts is reset" (24229a.txt:5137).
+ * below), the next attempt via the same P-CSCF: not before it. The wait is
+ * drawn in [Retry-After, Retry-After + 10 %], never below; the retry delay
+ * wins when longer (rfc5626.txt:1208-1211).
  */
-static void apply_retry_after(struct ims_registration *reg, int status,
+static void apply_retry_after(struct ims_registration *reg,
                               uint32_t retry_after_s, uint64_t now_ms)
 {
     uint64_t at = now_ms + retry_after_wait_ms(reg, retry_after_s);
 
     if (at > reg->retry_at_ms)
         reg->retry_at_ms = at;
-    if (status != 503)
+}
+
+/*
+ * An initial registration starts (a new Call-ID): after a 4xx, 5xx (not
+ * 503) or 6xx with a Retry-After, "If no initial registration occurs within
+ * the time period indicated by the Retry-After header field, the counter
+ * of unsuccessful initial registration attempts is reset" (24229a.txt:5137,
+ * as written): the count goes back to 0 when this one comes after the
+ * period, and goes on when it comes within it (via another P-CSCF).
+ */
+static void initial_attempt_starts(struct ims_registration *reg,
+                                   uint64_t now_ms)
+{
+    if (!reg->count_reset_at_ms)
+        return;
+    if (now_ms >= reg->count_reset_at_ms)
         reg->failures = 0;
+    reg->count_reset_at_ms = 0;
 }
 
 /* Nothing left the UE: no failure counted, a short delay of its own. */
@@ -865,6 +908,7 @@ enum ims_reg_event ims_reg_start(struct ims_registration *reg,
     reg->n_service_routes = 0;
     reg->n_paths = 0;
     forget_public_ids(reg);
+    initial_attempt_starts(reg, now_ms);
     reg->binding++;                     /* a new Call-ID: a new binding */
     reg->requested_expires = reg->expires_floor;
     reg->state = IMS_REG_REGISTERING;
@@ -888,6 +932,7 @@ static enum ims_reg_event restart_keeping_binding(struct ims_registration *reg,
         reg->retry_at_ms = now_ms + local_delay_ms(reg);
         return IMS_REG_EV_FAILED;
     }
+    initial_attempt_starts(reg, now_ms);
     reg->binding++;
     reg->requested_expires = reg->expires_floor;
     reg->state = IMS_REG_REGISTERING;
@@ -1137,6 +1182,7 @@ static enum ims_reg_event on_success(struct ims_registration *reg,
     reg->n_423 = 0;
     reg->last_min_expires = 0;
     reg->retry_at_ms = 0;
+    reg->count_reset_at_ms = 0;
     /* A P-CSCF answered: the cycle of P-CSCFs tried is over. */
     for (i = 0; i < (int)reg->n_pcscf; i++)
         reg->pcscf[i].tried = false;
@@ -1423,10 +1469,44 @@ enum ims_reg_event ims_reg_on_response(struct ims_registration *reg,
         return IMS_REG_EV_FAILED;
     }
 
+    /* 305 (Use Proxy): "select a P-CSCF address, which is different from
+     * the previously used address" and register (24229a.txt:5115-5122,
+     * 5351-5358), the Contact ignored. The P-CSCF is left, not marked:
+     * another known one at once; with none, the retry delay. */
+    if (rsp->status == 305) {
+        register_loss(reg, rsp);
+        after_flow_failure(reg, now_ms, false, 0);
+        LOG_WRN(IMS, "IMS REGISTER answered 305: another P-CSCF, initial "
+                "registration in %llu ms",
+                (unsigned long long)(reg->retry_at_ms - now_ms));
+        return IMS_REG_EV_FAILED;
+    }
+
+    /* 503 with a Retry-After above Timer F (24229a.txt:5138-5146; to a
+     * reregistration, 5372-5380, where the mark is a "may", taken): the
+     * P-CSCF "unavailable for the time indicated by the Retry-After header
+     * field", another known one at once; with none, the Retry-After. */
+    if (rsp->status == 503 && rsp->has_retry_after &&
+        (uint64_t)rsp->retry_after_s * 1000u > IMS_SIP_TIMER_F_MS) {
+        uint64_t held = now_ms + (uint64_t)rsp->retry_after_s * 1000u;
+
+        register_loss(reg, rsp);
+        after_flow_failure(reg, now_ms, false, held);
+        if (!next_at_once(reg, now_ms))
+            apply_retry_after(reg, rsp->retry_after_s, now_ms);
+        LOG_WRN(IMS, "IMS REGISTER answered 503 (Retry-After %u s), initial "
+                "registration in %llu ms", rsp->retry_after_s,
+                (unsigned long long)(reg->retry_at_ms - now_ms));
+        return IMS_REG_EV_FAILED;
+    }
+
     register_loss(reg, rsp);
     enter_backoff(reg, now_ms);
-    if (rsp->status && rsp->has_retry_after)
-        apply_retry_after(reg, rsp->status, rsp->retry_after_s, now_ms);
+    if (!rereg)
+        mark_answer(reg, rsp, now_ms);
+    if (rsp->status && rsp->has_retry_after &&
+        !(rsp->status != 503 && pcscf_fresh(reg, now_ms) >= 0))
+        apply_retry_after(reg, rsp->retry_after_s, now_ms);
     LOG_WRN(IMS, "IMS REGISTER %s (status %d, %s), initial registration in "
             "%llu ms", rsp->status ? "rejected" : "unanswered", rsp->status,
             ims_reg_class_name(reg->loss.cls),
@@ -1585,8 +1665,19 @@ enum ims_reg_event ims_reg_invalidate(struct ims_registration *reg,
         switch (why->reason) {
         case IMS_REG_LOSS_TIMEOUT:
         case IMS_REG_LOSS_TRANSPORT:
-        case IMS_REG_LOSS_UNAVAILABLE:
             after_flow_failure(reg, now_ms, true, 0);
+            break;
+        case IMS_REG_LOSS_UNAVAILABLE:
+            if (!why->has_retry_after) {
+                after_flow_failure(reg, now_ms, true, 0);
+                break;
+            }
+            /* "unavailable for the time indicated by the Retry-After
+             * header field" (5987): with no other P-CSCF, not before it. */
+            after_flow_failure(reg, now_ms, false,
+                               now_ms + (uint64_t)why->retry_after_s * 1000u);
+            if (!next_at_once(reg, now_ms))
+                apply_retry_after(reg, why->retry_after_s, now_ms);
             break;
         default:
             enter_backoff(reg, now_ms);

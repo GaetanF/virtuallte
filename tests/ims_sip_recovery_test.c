@@ -677,20 +677,21 @@ static void test_503_retry_after_threshold(void)
     i = info(svc);
     assert(i.loss.reason == IMS_REG_LOSS_UNAVAILABLE &&
            i.loss.has_retry_after && i.loss.retry_after_s == 33);
-    /* The initial REGISTER goes to the same P-CSCF after the retry delay
-     * (1..2 s here), not after the 33 s: the Retry-After of a request
-     * other than REGISTER is kept for the choice of the next P-CSCF, it
-     * is not applied to this one yet. */
-    expect_one_initial_register(&peer, svc, 1, reg0.call_id);
+    /* The only P-CSCF is "unavailable for the time indicated by the
+     * Retry-After header field" (24229a.txt:5987): no REGISTER to it after
+     * the retry delay (1..2 s here) nor 5 s later; not before the 33 s. */
+    ms_sleep(5000);
+    assert(peer_count(&peer, "REGISTER") == 1 && !ims_service_registered(svc));
+    finish(svc);
 
     /* With a comment and parameters: the delta-seconds is what counts. */
-    assert(peer_txn(&peer, "REGISTER", 1, &reg0) == 0);
+    svc = start(&peer, false, 0, true);
     assert(answer_loses(&peer, svc, (struct peer_rule){
         .code = 503, .has_retry_after = true,
         .retry_after_raw = "33 (back soon) ;duration=10;x=y" }));
     i = info(svc);
     assert(i.loss.has_retry_after && i.loss.retry_after_s == 33);
-    assert(peer_count(&peer, "MESSAGE") == 5);
+    assert(peer_count(&peer, "MESSAGE") == 1);
     finish(svc);
 
     /* An INVITE: the same bound, as Timer B (5982-5983). */
@@ -703,7 +704,8 @@ static void test_503_retry_after_threshold(void)
     i = info(svc);
     assert(i.loss.reason == IMS_REG_LOSS_UNAVAILABLE &&
            i.loss.retry_after_s == 33);
-    expect_one_initial_register(&peer, svc, 1, reg0.call_id);
+    ms_sleep(5000);
+    assert(peer_count(&peer, "REGISTER") == 1 && !ims_service_registered(svc));
     assert(peer_count(&peer, "INVITE") == 2);
     finish(svc);
     printf("test_503_retry_after_threshold: ok\n");
@@ -2054,6 +2056,128 @@ static void test_register_timer_f_tries_next_pcscf(void)
     printf("test_register_timer_f_tries_next_pcscf: ok\n");
 }
 
+/*
+ * On the wire: registered via A, a MESSAGE answered 503 with Retry-After
+ * 33 s (above Timer F): the contact is not bound, A "unavailable for the
+ * time indicated" (24229a.txt:5982-5990), and the initial REGISTER goes
+ * to B at once; nothing more to A.
+ */
+static void test_non_register_503_retry_after_uses_other_pcscf(void)
+{
+    static struct sip_peer peer;
+    const struct peer_rule rules[] = {
+        { .method = "REGISTER", .act = PEER_ACT_ACCEPT },
+    };
+    struct ims_service *svc = start_ab(&peer, false, rules, 1);
+    struct ims_service_reg_info i;
+    struct peer_txn t, m;
+    uint32_t gen0;
+
+    assert(wait_until(is_registered, svc, 3000) == 0);
+    assert(used_pcscf(svc, k_pa) && peer_count_to(&peer, "REGISTER", k_pa) == 1);
+    (void)ims_service_registration(svc, &gen0);
+    peer_script(&peer, &(struct peer_rule){ .method = "MESSAGE", .count = 1,
+                                             .act = PEER_ACT_RESPOND,
+                                             .code = 503,
+                                             .has_retry_after = true,
+                                             .retry_after_s = 33 });
+    assert(sms_result(svc, submit_sms(svc), 1000) ==
+           IMS_SMS_RESULT_SEND_FAILED);
+    assert(register_count_at_least(&peer, 2, 1000) == 0);
+    assert(wait_until(is_registered, svc, 1000) == 0);
+    i = info(svc);
+    /* Lost (the generation moved twice: down, then up again). */
+    assert(i.generation >= gen0 + 2 && i.loss.reason == IMS_REG_LOSS_UNAVAILABLE &&
+           i.loss.retry_after_s == 33);
+    assert(peer_txn(&peer, "MESSAGE", 0, &m) == 0 && m.answer == 503);
+    assert(peer_txn(&peer, "REGISTER", 1, &t) == 0 && !memcmp(t.dst_ip, k_pb, 4));
+    printf("  503 Retry-After 33 to a MESSAGE via A: REGISTER to B %lld ms "
+           "after the 503\n", (long long)t.first_ms - (long long)m.last_ms);
+    assert((long long)t.first_ms - (long long)m.last_ms < 300);
+    assert(used_pcscf(svc, k_pb));
+    ms_sleep(300);
+    assert(peer_count_to(&peer, "REGISTER", k_pa) == 1 &&
+           peer_count_to(&peer, NULL, k_pa) == 2);       /* REGISTER, MESSAGE */
+    finish(svc);
+    printf("test_non_register_503_retry_after_uses_other_pcscf: ok\n");
+}
+
+/*
+ * On the wire: A answers the REGISTER 503 with Retry-After 600 s: B at
+ * once (24229a.txt:5138-5142); then, A answering 500 with Retry-After
+ * 3600 s, B after the retry delay (1..2 s here), not after the hour
+ * (5137: no initial registration via "the same P-CSCF").
+ */
+static void test_503_retry_after_marks_pcscf_unavailable(void)
+{
+    static struct sip_peer peer;
+    const struct peer_rule rules503[] = {
+        { .method = "REGISTER", .act = PEER_ACT_RESPOND, .code = 503,
+          .has_retry_after = true, .retry_after_s = 600, .to = k_pa },
+        { .method = "REGISTER", .act = PEER_ACT_ACCEPT },
+    };
+    const struct peer_rule rules500[] = {
+        { .method = "REGISTER", .act = PEER_ACT_RESPOND, .code = 500,
+          .has_retry_after = true, .retry_after_s = 3600, .to = k_pa },
+        { .method = "REGISTER", .act = PEER_ACT_ACCEPT },
+    };
+    struct ims_service *svc = start_ab(&peer, false, rules503, 2);
+    struct peer_txn ta, tb;
+    long long gap;
+
+    assert(wait_until(is_registered, svc, 1000) == 0);
+    assert(peer_txn(&peer, "REGISTER", 0, &ta) == 0 && ta.answer == 503);
+    assert(peer_txn(&peer, "REGISTER", 1, &tb) == 0 && tb.answer == 200 &&
+           !memcmp(tb.dst_ip, k_pb, 4));
+    gap = (long long)tb.first_ms - (long long)ta.last_ms;
+    printf("  A: 503 Retry-After 600; B's REGISTER %lld ms later\n", gap);
+    assert(gap < 300);
+    finish(svc);
+
+    svc = start_ab(&peer, false, rules500, 2);
+    assert(wait_until(is_registered, svc, FIRST_RETRY_MAX_MS + 1000) == 0);
+    assert(peer_txn(&peer, "REGISTER", 0, &ta) == 0 && ta.answer == 500);
+    assert(peer_txn(&peer, "REGISTER", 1, &tb) == 0 &&
+           !memcmp(tb.dst_ip, k_pb, 4));
+    gap = (long long)tb.first_ms - (long long)ta.last_ms;
+    printf("  A: 500 Retry-After 3600; B's REGISTER %lld ms later\n", gap);
+    assert(gap >= FIRST_RETRY_MIN_MS && gap <= FIRST_RETRY_MAX_MS + 300);
+    assert(peer_count_to(&peer, "REGISTER", k_pa) == 1);
+    finish(svc);
+    printf("test_503_retry_after_marks_pcscf_unavailable: ok\n");
+}
+
+/*
+ * On the wire: A answers the REGISTER 305 with a Contact; the Contact is
+ * never used (24229a.txt:5116, 7163) and B, another known P-CSCF, gets
+ * the initial REGISTER at once (5121).
+ */
+static void test_305_uses_other_pcscf(void)
+{
+    static struct sip_peer peer;
+    static const uint8_t contact_ip[4] = {10, 99, 0, 9};
+    const struct peer_rule rules[] = {
+        { .method = "REGISTER", .act = PEER_ACT_RESPOND, .code = 305,
+          .contact = "<sip:10.99.0.9:5060;lr>", .to = k_pa },
+        { .method = "REGISTER", .act = PEER_ACT_ACCEPT },
+    };
+    struct ims_service *svc = start_ab(&peer, false, rules, 2);
+    struct peer_txn ta, tb;
+
+    assert(wait_until(is_registered, svc, 1000) == 0);
+    assert(peer_txn(&peer, "REGISTER", 0, &ta) == 0 && ta.answer == 305);
+    assert(peer_txn(&peer, "REGISTER", 1, &tb) == 0 && tb.answer == 200 &&
+           !memcmp(tb.dst_ip, k_pb, 4));
+    printf("  A: 305; B's REGISTER %lld ms later\n",
+           (long long)tb.first_ms - (long long)ta.last_ms);
+    assert((long long)tb.first_ms - (long long)ta.last_ms < 300);
+    assert(strcmp(ta.call_id, tb.call_id) != 0);
+    assert(peer_count_to(&peer, NULL, contact_ip) == 0);
+    assert(info(svc).loss.reason == IMS_REG_LOSS_USE_PROXY);
+    finish(svc);
+    printf("test_305_uses_other_pcscf: ok\n");
+}
+
 /* RECOVERY_TESTS="name,name": only those (a reproduction, one at a time). */
 static bool selected(const char *name)
 {
@@ -2116,6 +2240,9 @@ int main(void)
     RUN(test_stop_during_loss_no_dereg_wait);
     RUN(test_stop_with_kept_binding_deregisters);
     RUN(test_register_timer_f_tries_next_pcscf);
+    RUN(test_non_register_503_retry_after_uses_other_pcscf);
+    RUN(test_503_retry_after_marks_pcscf_unavailable);
+    RUN(test_305_uses_other_pcscf);
     printf("ims_sip_recovery_test: OK\n");
     return 0;
 }

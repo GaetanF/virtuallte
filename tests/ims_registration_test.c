@@ -599,18 +599,21 @@ static void test_invalidate(void)
            reg.loss.status == 503 && reg.loss.has_retry_after &&
            reg.loss.retry_after_s == 40 && !reg.loss.on_register &&
            reg.loss.binding == b);
-    /* Through the back-off (first failure, the shortest draw: 30 s; the
-     * Retry-After of a request other than REGISTER is not applied here),
-     * routes forgotten, the class beside the reason. */
+    /* The P-CSCF "unavailable for the time indicated by the Retry-After
+     * header field" (24229a.txt:5987), and no other one is known: the
+     * initial registration via it not before the 40 s (the retry delay,
+     * 30 s with the shortest draw, is shorter), routes forgotten, the
+     * class beside the reason. */
     assert(reg.failures == 1 && reg.n_service_routes == 0);
     assert(reg.loss.cls == IMS_REG_CLASS_TEMPORARY);
-    assert(ims_reg_next_deadline(&reg, &at) && at == 2000 + 30000);
+    assert(ims_reg_next_deadline(&reg, &at) && at == 2000 + 40000);
 
     /* Idempotent: a second failure of the same binding changes nothing. */
     why.reason = IMS_REG_LOSS_TIMEOUT;
     assert(ims_reg_invalidate(&reg, &why, 2500) == IMS_REG_EV_NONE);
     assert(reg.failures == 1 && reg.loss.reason == IMS_REG_LOSS_UNAVAILABLE);
-    assert(ims_reg_next_deadline(&reg, &at) && at == 32000);
+    assert(ims_reg_next_deadline(&reg, &at) && at == 42000);
+    assert(ims_reg_tick(&reg, at - 1) == IMS_REG_EV_NONE);
 
     /* The initial registration: a new Call-ID, a new binding. */
     assert(ims_reg_tick(&reg, at) == IMS_REG_EV_SEND);
@@ -1710,9 +1713,12 @@ static enum ims_reg_class register_answer_class(int status, bool retry_after)
     r.has_retry_after = retry_after;
     r.retry_after_s = retry_after ? 10 : 0;
     assert(ims_reg_on_response(&reg, &r, 0) == IMS_REG_EV_FAILED);
-    /* With a Retry-After (not on a 503) the count is reset
-     * (24229a.txt:5137). */
-    assert(reg.failures == (retry_after && status != 503 ? 0u : 1u));
+    /* With a Retry-After (not on a 503) the count is reset at the end of
+     * its period if no initial registration came within it
+     * (24229a.txt:5137): counted now, the reset pending. */
+    assert(reg.failures == 1u);
+    assert(reg.count_reset_at_ms ==
+           (retry_after && status != 503 && status != 305 ? 10000u : 0u));
     assert(reg.loss.on_register);
     return reg.loss.cls;
 }
@@ -1847,7 +1853,10 @@ static void test_retry_after_honoured(void)
             assert(d >= 100000 && d <= 110000);
             assert(reg.loss.has_retry_after && reg.loss.retry_after_s == 100);
             assert(reg.loss.cls == IMS_REG_CLASS_TEMPORARY);
-            assert(reg.failures == (st == 503 ? 1u : 0u));
+            /* The count reset waits for the period's end, when no initial
+             * registration came within it (5137); never after a 503. */
+            assert(reg.failures == 1);
+            assert(reg.count_reset_at_ms == (st == 503 ? 0 : 1000 + 100000));
             ims_reg_reset(&reg);
         }
         /* The count after a 500 with Retry-After: back to 0, so the next
@@ -1872,7 +1881,7 @@ static void test_retry_after_honoured(void)
     ims_reg_init(&reg, &id);
     ims_reg_set_random(&reg, draw_max, NULL);
     assert(fail_with_retry_after(&reg, 0, 603, 90) == 99000);
-    assert(reg.failures == 0);
+    assert(reg.failures == 1 && reg.count_reset_at_ms == 90000);
 
     /* Longer than the retry delay's max-time: honoured as given, "shall
      * not ... for the amount of time indicated" (24229a.txt:5137). 7200 s:
@@ -3428,12 +3437,216 @@ static void test_backoff_only_after_all_pcscf_tried(void)
     printf("test_backoff_only_after_all_pcscf_tried: ok\n");
 }
 
+/* An answer `status` with Retry-After `ra_s` (0: none) to the REGISTER in
+ * flight, at `now`. */
+static enum ims_reg_event answer_ra(struct ims_registration *reg, int status,
+                                    uint32_t ra_s, uint64_t now)
+{
+    struct ims_reg_response r = response(status, 0);
+
+    r.has_retry_after = ra_s != 0;
+    r.retry_after_s = ra_s;
+    return ims_reg_on_response(reg, &r, now);
+}
+
+/*
+ * A 503 with a Retry-After above Timer F to the REGISTER (24229a.txt:
+ * 5138-5142): the P-CSCF used is "unavailable for the time indicated by
+ * the Retry-After header field", barred for it, and another known one is
+ * used at once. With none, the initial registration via it after the
+ * Retry-After only. To a reregistration (5372-5376) the same, the binding
+ * lost.
+ */
+static void test_503_retry_after_marks_pcscf_unavailable(void)
+{
+    struct ims_registration reg;
+    struct ims_reg_response ok = response(200, 3600);
+    const struct ims_reg_pcscf *pa;
+    uint64_t at;
+
+    start_with_list(&reg, ABC, 2, 0);
+    assert(answer_ra(&reg, 503, 600, 100) == IMS_REG_EV_FAILED);
+    pa = pcscf_of(&reg, PA);
+    assert(pa->unavailable_until_ms == 100 + 600000 &&
+           pa->held_until_ms == 100 + 600000 && pa->tried);
+    assert(reg.loss.reason == IMS_REG_LOSS_UNAVAILABLE && reg.failures == 1);
+    assert(ims_reg_next_deadline(&reg, &at) && at == 100);
+    assert(ims_reg_tick(&reg, 100) == IMS_REG_EV_SEND && in_use(&reg, PB));
+
+    /* B fails too (Timer F): every one is marked, so the retry delay;
+     * A is barred until 600.1 s, B only marked (the retry delay plus 5
+     * minutes, no bar): after the delay, B again, not A. */
+    {
+        struct ims_reg_response tf = timer_f(true);
+
+        assert(ims_reg_on_response(&reg, &tf, 32100) == IMS_REG_EV_FAILED);
+        assert(ims_reg_next_deadline(&reg, &at) && at == 32100 + 60000);
+        assert(ims_reg_tick(&reg, at) == IMS_REG_EV_SEND && in_use(&reg, PB));
+    }
+
+    /* One P-CSCF: not before the Retry-After (the shortest draw: exactly). */
+    start_with_list(&reg, ABC, 1, 0);
+    assert(answer_ra(&reg, 503, 600, 100) == IMS_REG_EV_FAILED);
+    assert(ims_reg_next_deadline(&reg, &at) && at == 100 + 600000);
+    assert(ims_reg_tick(&reg, at - 1) == IMS_REG_EV_NONE);
+    assert(ims_reg_tick(&reg, at) == IMS_REG_EV_SEND && in_use(&reg, PA));
+
+    /* A reregistration answered so: the binding lost, B at once. */
+    start_with_list(&reg, ABC, 2, 0);
+    assert(ims_reg_on_response(&reg, &ok, 0) == IMS_REG_EV_REGISTERED);
+    assert(ims_reg_tick(&reg, reg.refresh_at_ms) == IMS_REG_EV_SEND);
+    at = reg.refresh_at_ms;
+    assert(answer_ra(&reg, 503, 600, 3000000) == IMS_REG_EV_FAILED);
+    assert(!ims_reg_is_registered(&reg));
+    assert(pcscf_of(&reg, PA)->held_until_ms == 3000000 + 600000);
+    assert(ims_reg_tick(&reg, 3000000) == IMS_REG_EV_SEND && in_use(&reg, PB));
+    printf("test_503_retry_after_marks_pcscf_unavailable: ok\n");
+}
+
+/*
+ * A 503 with a Retry-After above Timer F to a request of the bound contact
+ * (24229a.txt:5982-5990): the contact not bound, the P-CSCF "unavailable
+ * for the time indicated by the Retry-After header field", another known
+ * one used at once for an initial registration.
+ */
+static void test_non_register_503_retry_after_uses_other_pcscf(void)
+{
+    struct ims_registration reg;
+    struct ims_reg_response ok = response(200, 3600);
+    struct ims_reg_loss why = { .reason = IMS_REG_LOSS_UNAVAILABLE,
+                                .status = 503, .has_retry_after = true,
+                                .retry_after_s = 40 };
+    uint64_t at;
+
+    start_with_list(&reg, ABC, 2, 0);
+    assert(ims_reg_on_response(&reg, &ok, 0) == IMS_REG_EV_REGISTERED);
+    why.binding = ims_reg_binding(&reg);
+    assert(ims_reg_invalidate(&reg, &why, 2000) == IMS_REG_EV_FAILED);
+    assert(pcscf_of(&reg, PA)->unavailable_until_ms == 2000 + 40000 &&
+           pcscf_of(&reg, PA)->held_until_ms == 2000 + 40000);
+    assert(ims_reg_next_deadline(&reg, &at) && at == 2000);
+    assert(ims_reg_tick(&reg, 2000) == IMS_REG_EV_SEND && in_use(&reg, PB));
+    printf("test_non_register_503_retry_after_uses_other_pcscf: ok\n");
+}
+
+/*
+ * A 4xx, 5xx (not 503) or 6xx with a Retry-After to the REGISTER
+ * (24229a.txt:5137): "shall not automatically attempt an initial
+ * registration via the same IP-CAN and the same P-CSCF for the amount of
+ * time indicated". Another P-CSCF may be used: the next attempt, after
+ * the retry delay, goes to it, not after the Retry-After. With none, the
+ * Retry-After.
+ */
+static void test_retry_after_4xx_other_pcscf_allowed(void)
+{
+    static const int statuses[] = { 500, 404, 603 };
+    struct ims_registration reg;
+    uint64_t at;
+
+    for (size_t k = 0; k < 3; k++) {
+        start_with_list(&reg, ABC, 2, 0);
+        assert(answer_ra(&reg, statuses[k], 3600, 0) == IMS_REG_EV_FAILED);
+        assert(pcscf_of(&reg, PA)->held_until_ms == 3600000);
+        assert(ims_reg_next_deadline(&reg, &at) && at == 30000);
+        assert(ims_reg_tick(&reg, at) == IMS_REG_EV_SEND && in_use(&reg, PB));
+        start_with_list(&reg, ABC, 1, 0);
+        assert(answer_ra(&reg, statuses[k], 3600, 0) == IMS_REG_EV_FAILED);
+        assert(ims_reg_next_deadline(&reg, &at) && at == 3600000);
+        assert(ims_reg_tick(&reg, at) == IMS_REG_EV_SEND && in_use(&reg, PA));
+    }
+    /* Without a Retry-After (5149-5157): the retry delay, the P-CSCF
+     * marked for it plus 5 minutes, the next attempt via another one. */
+    start_with_list(&reg, ABC, 2, 0);
+    assert(answer_ra(&reg, 403, 0, 0) == IMS_REG_EV_FAILED);
+    assert(pcscf_of(&reg, PA)->unavailable_until_ms == 30000 + 300000 &&
+           !pcscf_of(&reg, PA)->held_until_ms);
+    assert(ims_reg_next_deadline(&reg, &at) && at == 30000);
+    assert(ims_reg_tick(&reg, at) == IMS_REG_EV_SEND && in_use(&reg, PB));
+    /* A 503 with a short Retry-After (5147-5148): "continues using the
+     * currently used P-CSCF address", no mark. */
+    start_with_list(&reg, ABC, 2, 0);
+    assert(answer_ra(&reg, 503, 20, 0) == IMS_REG_EV_FAILED);
+    assert(!pcscf_of(&reg, PA)->unavailable_until_ms &&
+           !pcscf_of(&reg, PA)->tried);
+    assert(ims_reg_next_deadline(&reg, &at) && at == 30000);
+    assert(ims_reg_tick(&reg, at) == IMS_REG_EV_SEND && in_use(&reg, PA));
+    printf("test_retry_after_4xx_other_pcscf_allowed: ok\n");
+}
+
+/*
+ * 24229a.txt:5137, as written: "If no initial registration occurs within
+ * the time period indicated by the Retry-After header field, the counter
+ * of unsuccessful initial registration attempts is reset". With one
+ * P-CSCF none can (the next one waits for the period): reset, so its
+ * failure is a first one again. With another one, the initial
+ * registration via it comes within the period: no reset, the count goes
+ * on.
+ */
+static void test_retry_after_period_failure_count_reset_per_text(void)
+{
+    struct ims_registration reg;
+    uint64_t at;
+
+    start_with_list(&reg, ABC, 1, 0);
+    assert(answer_ra(&reg, 500, 100, 0) == IMS_REG_EV_FAILED);
+    assert(reg.failures == 1 && reg.count_reset_at_ms == 100000);
+    assert(ims_reg_next_deadline(&reg, &at) && at == 100000);
+    assert(ims_reg_tick(&reg, at) == IMS_REG_EV_SEND);
+    assert(reg.failures == 0 && reg.count_reset_at_ms == 0);
+    assert(answer_ra(&reg, 500, 0, at) == IMS_REG_EV_FAILED);
+    assert(reg.failures == 1);
+    assert(ims_reg_next_deadline(&reg, &at) &&
+           at == 100000 + upper_wait(1) / 2);
+
+    start_with_list(&reg, ABC, 2, 0);
+    assert(answer_ra(&reg, 500, 3600, 0) == IMS_REG_EV_FAILED);
+    assert(ims_reg_next_deadline(&reg, &at) && at == 30000);
+    assert(ims_reg_tick(&reg, at) == IMS_REG_EV_SEND && in_use(&reg, PB));
+    assert(reg.failures == 1 && reg.count_reset_at_ms == 0);
+    assert(answer_ra(&reg, 500, 0, at) == IMS_REG_EV_FAILED);
+    assert(reg.failures == 2);
+    assert(ims_reg_next_deadline(&reg, &at) &&
+           at == 30000 + upper_wait(2) / 2);
+    printf("test_retry_after_period_failure_count_reset_per_text: ok\n");
+}
+
+/*
+ * 305 (Use Proxy) to the REGISTER (24229a.txt:5115-5122): "select a P-CSCF
+ * address, which is different from the previously used address" and
+ * register: another known one at once, the one left only tried (no mark).
+ * With none, the retry delay (T3's behaviour).
+ */
+static void test_305_uses_other_pcscf(void)
+{
+    struct ims_registration reg;
+    uint64_t at;
+
+    start_with_list(&reg, ABC, 2, 0);
+    assert(answer_ra(&reg, 305, 0, 50) == IMS_REG_EV_FAILED);
+    assert(reg.loss.reason == IMS_REG_LOSS_USE_PROXY && reg.failures == 1);
+    assert(pcscf_of(&reg, PA)->tried &&
+           !pcscf_of(&reg, PA)->unavailable_until_ms);
+    assert(ims_reg_next_deadline(&reg, &at) && at == 50);
+    assert(ims_reg_tick(&reg, 50) == IMS_REG_EV_SEND && in_use(&reg, PB));
+
+    start_with_list(&reg, ABC, 1, 0);
+    assert(answer_ra(&reg, 305, 0, 50) == IMS_REG_EV_FAILED);
+    assert(ims_reg_next_deadline(&reg, &at) && at == 50 + 30000);
+    assert(ims_reg_tick(&reg, at) == IMS_REG_EV_SEND && in_use(&reg, PA));
+    printf("test_305_uses_other_pcscf: ok\n");
+}
+
 int main(void)
 {
     test_pcscf_marks_kept_across_same_list();
     test_register_timer_f_tries_next_pcscf();
     test_transport_error_tries_next_pcscf();
     test_backoff_only_after_all_pcscf_tried();
+    test_503_retry_after_marks_pcscf_unavailable();
+    test_non_register_503_retry_after_uses_other_pcscf();
+    test_retry_after_4xx_other_pcscf_allowed();
+    test_retry_after_period_failure_count_reset_per_text();
+    test_305_uses_other_pcscf();
     test_503_short_retry_after_bounded();
     test_rereg_in_flight_at_expiry_keeps_its_timer_f();
     test_rereg_resent_after_expiry_keeps_its_timer_f();

@@ -275,6 +275,10 @@ struct ims_registration {
     uint32_t pcscf_gen;
     bool pcscf_in_use;
     uint8_t pcscf_ip[4];
+    /* The end of a 4xx, 5xx (not 503) or 6xx Retry-After's period: the
+     * count of failures goes back to 0 if no initial registration starts
+     * before it (24229a.txt:5137). 0: none. */
+    uint64_t count_reset_at_ms;
 };
 
 /* Storage for one built REGISTER; the request points into it. */
