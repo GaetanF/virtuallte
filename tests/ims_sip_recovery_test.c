@@ -3291,6 +3291,169 @@ static void test_no_keepalive_default(void)
     printf("test_no_keepalive_default: ok\n");
 }
 
+/* ------------------------------------------------------------------------ */
+/* scenarios: the P-CSCF restarts, the network forgets the registration      */
+/* ------------------------------------------------------------------------ */
+
+/*
+ * The P-CSCF in use restarts, the IMS PDU session and its address kept:
+ * the refresh sent to it is never answered. Its Timer F is the first
+ * level's failure of the transport class, so the second level acts at once
+ * (TS 24.229 §5.1.1.4.1, 24229a.txt:5362-5364): an initial REGISTER (new
+ * Call-ID, CSeq 1) to the next known P-CSCF, B, the levels then at N2. B
+ * accepts: the levels go back to none, no recycle of the IMS PDU session
+ * is ever asked (no N3 cycle, no N4), nothing more is sent to A.
+ */
+static void test_pcscf_restart_recovers_at_n2_without_recycle(void)
+{
+    static struct sip_peer peer;
+    const struct peer_rule rules[] = {
+        /* Granted 2 s: the refresh 1 s after the 200. */
+        { .method = "REGISTER", .count = 1, .act = PEER_ACT_ACCEPT,
+          .expires_s = 2, .to = k_pa },
+        { .method = "REGISTER", .act = PEER_ACT_SILENT, .to = k_pa },
+        /* B's REGISTER: no rule, answered by hand below. */
+    };
+    const int ok[] = { 0 };
+    struct ims_service *svc = start_n4_rules(&peer, rules, 2, ok, 1);
+    struct ims_service_reg_info i;
+    struct peer_txn t0, tr, tb;
+    struct peer_msg m;
+    char contact[256], uri[200], extra[1024];
+    long long gap;
+
+    peer_activate_list(&peer, k_ab, 2, 1);
+    assert(wait_until(is_registered, svc, 3000) == 0 && used_pcscf(svc, k_pa));
+    /* The refresh to A, then B's initial REGISTER at A's Timer F. */
+    for (;;) {
+        assert(peer_wait(&peer, "REGISTER ", 1000 + 3200 + 2000, &m) == 0);
+        if (!memcmp(m.dst_ip, k_pb, 4))
+            break;
+    }
+    i = info(svc);
+    printf("  A silent to the refresh: at B's REGISTER level %s, c1=%u "
+           "c2=%u known=%u c3=%u c4=%u\n", ims_level_name(i.levels.level),
+           i.levels.c1, i.levels.c2, i.levels.known, i.levels.c3,
+           i.levels.c4);
+    assert(i.levels.level == IMS_LEVEL_N2 && i.levels.c3 == 0 &&
+           i.levels.c4 == 0 && !i.registered);
+    assert(i.loss.reason == IMS_REG_LOSS_TIMEOUT && i.loss.on_register);
+    assert(peer_txn(&peer, "REGISTER", 0, &t0) == 0 && t0.answer == 200);
+    assert(peer_txn(&peer, "REGISTER", 1, &tr) == 0 && tr.answer == 0 &&
+           !strcmp(tr.call_id, t0.call_id) && tr.cseq == t0.cseq + 1);
+    assert(peer_txn(&peer, "REGISTER", 2, &tb) == 0 &&
+           !memcmp(tb.dst_ip, k_pb, 4));
+    gap = (long long)tb.first_ms - (long long)tr.last_ms;
+    assert(strcmp(tb.call_id, t0.call_id) != 0 && tb.cseq == 1);
+    assert(tb.first_ms >= tr.first_ms + 3200 - 50 && gap < 400 + 300);
+    /* B accepts it. */
+    assert(sip_hdr(m.text, "Contact", contact, sizeof(contact)) == 0);
+    sip_uri_of(contact, uri, sizeof(uri));
+    snprintf(extra, sizeof(extra), "Contact: <%s>;expires=3600\r\n"
+             "Service-Route: %s\r\nP-Associated-URI: %s\r\n", uri,
+             peer.service_route, peer.pau);
+    peer_respond(&peer, &m, 200, "OK", extra, NULL, NULL, 0);
+    assert(wait_until(is_registered, svc, 1000) == 0 && used_pcscf(svc, k_pb));
+    ms_sleep(1500);
+    i = info(svc);
+    printf("  B accepted: level %s, c3=%u c4=%u, %d recycle(s) asked\n",
+           ims_level_name(i.levels.level), i.levels.c3, i.levels.c4,
+           recycle_calls());
+    assert(i.registered && i.levels.level == IMS_LEVEL_NONE &&
+           i.levels.c1 == 0 && i.levels.c3 == 0 && i.levels.c4 == 0);
+    assert(recycle_calls() == 0);
+    assert(peer_count_to(&peer, "REGISTER", k_pa) == 2 &&
+           peer_count_to(&peer, "REGISTER", k_pb) == 1);
+    finish(svc);
+    printf("test_pcscf_restart_recovers_at_n2_without_recycle: ok\n");
+}
+
+static int subscribed_now(void *ud)
+{
+    return info(ud).regsub_active;
+}
+
+/*
+ * The network forgets the registration (its binding gone) while the UE's
+ * context looks valid. Nothing is sent to find out: no probe, no extra
+ * REGISTER, OPTIONS or SUBSCRIBE while nothing is due. The loss is seen
+ * only through the normative events:
+ *  - M1: the next request from the contact (an MO SMS) is answered 504
+ *    with the restoration body; the binding is dropped and an initial
+ *    registration (new Call-ID) follows after the retry delay;
+ *  - the refresh: due at half of a 4 s lifetime, the forgetful network
+ *    answers it 403; an initial registration follows at once.
+ * Between the loss and each event, the UE sent nothing.
+ */
+static void test_remote_context_loss_seen_only_by_normative_events(void)
+{
+    static struct sip_peer peer;
+    struct ims_service *svc = start(&peer, false, 3600, true);
+    struct peer_txn t0, t1, tr, t2;
+    int all;
+
+    assert(wait_until(subscribed_now, svc, 1000) == 0);
+    ms_sleep(300);
+    all = peer_count(&peer, NULL);
+    assert(peer_count(&peer, "REGISTER") == 1 &&
+           peer_count(&peer, "SUBSCRIBE") == 1 && all == 2);
+    peer_forget_binding(&peer);
+    ms_sleep(3000);
+    printf("  binding forgotten by the network, 3 s: %d request(s) more, "
+           "registered %d\n", peer_count(&peer, NULL) - all,
+           (int)ims_service_registered(svc));
+    assert(peer_count(&peer, NULL) == all && ims_service_registered(svc));
+    /* M1. */
+    assert(peer_txn(&peer, "REGISTER", 0, &t0) == 0);
+    peer_script_clear(&peer);
+    peer_script(&peer, &(struct peer_rule){ .method = "MESSAGE", .count = 1,
+                                             .act = PEER_ACT_RESPOND,
+                                             .code = 504,
+                                             .restoration = true });
+    peer_script(&peer, &(struct peer_rule){ .method = "REGISTER",
+                                             .act = PEER_ACT_ACCEPT,
+                                             .expires_s = 3600 });
+    assert(sms_result(svc, submit_sms(svc), 1000) ==
+           IMS_SMS_RESULT_SEND_FAILED);
+    (void)wait_lost(svc, test_now_ms(), 1000);
+    assert(info(svc).loss.reason == IMS_REG_LOSS_RESTORATION);
+    expect_one_initial_register(&peer, svc, 1, t0.call_id);
+    assert(peer_count(&peer, "MESSAGE") == 1);
+    finish(svc);
+
+    /* The refresh. */
+    svc = start(&peer, false, 4, true);
+    assert(wait_until(subscribed_now, svc, 1000) == 0);
+    assert(peer_txn(&peer, "REGISTER", 0, &t0) == 0);
+    all = peer_count(&peer, NULL);
+    peer_forget_binding(&peer);
+    peer_script_clear(&peer);
+    peer_script(&peer, &(struct peer_rule){ .method = "REGISTER", .count = 1,
+                                             .act = PEER_ACT_RESPOND,
+                                             .code = 403 });
+    peer_script(&peer, &(struct peer_rule){ .method = "REGISTER",
+                                             .act = PEER_ACT_ACCEPT,
+                                             .expires_s = 3600 });
+    assert(register_count_at_least(&peer, 3, 2000 + 1500) == 0);
+    assert(peer_txn(&peer, "REGISTER", 1, &tr) == 0);
+    assert(peer_txn(&peer, "REGISTER", 2, &t2) == 0);
+    printf("  refresh %lld ms after the 200, answered %d; initial REGISTER "
+           "%lld ms after it\n", (long long)tr.first_ms - (long long)t0.last_ms,
+           tr.answer, (long long)t2.first_ms - (long long)tr.last_ms);
+    /* Nothing between the loss and the refresh, which came at its time. */
+    assert(peer_count(&peer, NULL) >= all + 2);
+    assert(peer_txn(&peer, NULL, all, &t1) == 0 && !strcmp(t1.method, "REGISTER") &&
+           !strcmp(t1.call_id, tr.call_id) && t1.cseq == tr.cseq);
+    assert(tr.first_ms + 100 >= t0.last_ms + 2000 && tr.answer == 403 &&
+           !strcmp(tr.call_id, t0.call_id) && tr.cseq == t0.cseq + 1);
+    assert(strcmp(t2.call_id, t0.call_id) != 0 && t2.cseq == 1 &&
+           t2.first_ms - tr.last_ms < 300);
+    assert(wait_until(is_registered, svc, 1000) == 0);
+    assert(peer_count(&peer, "OPTIONS") == 0);
+    finish(svc);
+    printf("test_remote_context_loss_seen_only_by_normative_events: ok\n");
+}
+
 /* RECOVERY_TESTS="name,name": only those (a reproduction, one at a time). */
 static bool selected(const char *name)
 {
@@ -3378,6 +3541,8 @@ int main(void)
     RUN(test_retry_after_bar_survives_recycle);
     RUN(test_refresh_cap_applied_on_the_wire);
     RUN(test_no_keepalive_default);
+    RUN(test_pcscf_restart_recovers_at_n2_without_recycle);
+    RUN(test_remote_context_loss_seen_only_by_normative_events);
     printf("ims_sip_recovery_test: OK\n");
     return 0;
 }
