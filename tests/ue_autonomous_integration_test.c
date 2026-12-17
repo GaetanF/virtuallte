@@ -5517,12 +5517,14 @@ static bool sc_update_settled(const struct loopback *lb)
 /* The gNB back: the registration update (or, with signalling pending, the
  * Service Request) accepted, normal service, the IMS service told the
  * access is back. With `release`, the network then releases the
- * connection after the update, as a core does after an update with no
- * follow-on request and no Uplink data status: the UE is then idle, and
- * uplink data it has asks for its user plane with a Service Request.
- * Without, the connection stays (T3540 runs) and the next loss is one in
- * 5GMM-CONNECTED again. Returns test_now_ms() when the gNB answered
- * again. */
+ * connection after any update, whatever it carried (an Uplink data status
+ * naming the IMS session included, which a core would rather answer by
+ * setting up that user plane): a stand-in for a core that releases after
+ * an update, chosen so that the UE is idle and uplink data it has asks for
+ * its user plane with a Service Request. The IMS outcomes asserted hold on
+ * either path. Without, the connection stays (T3540 runs) and the next
+ * loss is one in 5GMM-CONNECTED again. Returns test_now_ms() when the gNB
+ * answered again. */
 static uint64_t sc_back_with(struct loopback *lb, bool release)
 {
     static const uint8_t rrc_release[] = { 0x10, 0x00 };
@@ -6045,9 +6047,11 @@ static void test_call_kept_across_short_radio_loss_audio_resumes(void)
     assert(snap.ims_pdu_active);
     assert(sc_call(id, &c) && c.state == IMS_CALL_ACTIVE &&
            c.end_reason == IMS_CALL_END_NONE);
+    /* Nothing of the call reaches the peer while the radio is lost. */
     rtp_lost = g_sc_rtp;
+    (void)loopback_pump(&lb, 500, NULL);
+    assert(g_sc_rtp == rtp_lost);
     ret = sc_back(&lb);
-    assert(g_sc_rtp == rtp_lost || g_sc_rtp > rtp_lost);
     assert(sc_rtp_flows(&lb, 4000, 25));
     printf("  call across a loss: kept, audio again %lld ms after the "
            "return, %d Service Request(s)\n",
@@ -6289,6 +6293,8 @@ static void test_twenty_loss_cycles_bounded_no_loop(void)
     uint64_t t0 = test_now_ms();
 
     sc_start(&lb, &peer, 3600, NULL);
+    (void)loopback_pump(&lb, 100, NULL);
+    (void)drain_indications(NULL, 0);
     assert(state_bridge_ims_registration(&gen0));
     assert(state_bridge_get_snapshot(&before) == 0);
     internet_requests = lb.internet_requests;
@@ -6297,6 +6303,9 @@ static void test_twenty_loss_cycles_bounded_no_loop(void)
         sc_lose(&lb, 200, &snap);
         assert(snap.ims_pdu_active &&
                snap.ims_session_gen == before.ims_session_gen);
+        /* Read in the loss too: the host is told what it polls, and a
+         * state seen only during the loss would be gone by the return. */
+        assert_no_connectivity_indication();
         (void)sc_back_with(&lb, false);
         (void)loopback_pump(&lb, 200, NULL);
         i = ims_info();
@@ -6307,6 +6316,9 @@ static void test_twenty_loss_cycles_bounded_no_loop(void)
         assert(lb.ims_requests == 1 && lb.releases == 0);
         assert(peer_count(&peer, "REGISTER") == 1 &&
                peer_count(&peer, "SUBSCRIBE") == 1);
+        /* No data-path indication to the host: no detach, no session
+         * end or start, no new address configuration. */
+        assert_no_connectivity_indication();
         if (cyc == 5)
             rss5 = sc_rss_kib();
     }
