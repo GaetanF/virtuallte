@@ -489,6 +489,15 @@ static void test_sip_peer_esp_mode(void)
      * same set from its side. */
     peer_esp(&peer, &esp);
     esp_peer_init(&esp);
+    /* No set yet: a plaintext request is no protection skipped. */
+    {
+        uint8_t pkt[2048];
+        size_t n = udp(UE_IP, PC_IP, 5062, 5060, "OPTIONS sip:x SIP/2.0\r\n\r\n", pkt,
+                       sizeof(pkt));
+
+        assert(peer_tx(pkt, n, &peer) == 0);
+        assert(peer_esp_plain_requests(&peer) == 0);
+    }
     assert(ims_ipsec_offer(u.ip, sc, sizeof(sc)) > 0);
     {
         const char *q = strstr(sc, "spi-c=");
@@ -532,6 +541,29 @@ static void test_sip_peer_esp_mode(void)
     got.esp_set = -1;
     peer_respond(&peer, &got, 200, "OK", NULL, NULL, NULL, 0);
     assert(u.got_plain == 2 && u.sport == 5060 && u.dport == 5062);
+    assert(peer_esp_plain_requests(&peer) == 0);
+
+    /* With a set held: a plaintext MESSAGE is counted, a plaintext
+     * REGISTER (allowed unprotected, 33203.txt:1379) and a plaintext
+     * response are not. */
+    {
+        uint8_t pkt[2048];
+        size_t n = udp(UE_IP, PC_IP, 5062, 5060, "MESSAGE sip:x SIP/2.0\r\n\r\n", pkt,
+                       sizeof(pkt));
+
+        assert(peer_tx(pkt, n, &peer) == 0);
+        assert(peer_esp_plain_requests(&peer) == 1);
+        snprintf(msg, sizeof(msg), REGISTER, 5062u, "p2", 3u, 5062u);
+        n = udp(UE_IP, PC_IP, 5062, 5060, msg, pkt, sizeof(pkt));
+        assert(peer_tx(pkt, n, &peer) == 0);
+        n = udp(UE_IP, PC_IP, 5062, 5060, "SIP/2.0 200 OK\r\n\r\n", pkt, sizeof(pkt));
+        assert(peer_tx(pkt, n, &peer) == 0);
+        /* A protected MESSAGE is what is expected. */
+        assert(ue_send(&peer, &u, IMS_IPSEC_SEL_CUR, "MESSAGE sip:x SIP/2.0\r\n\r\n") == 0);
+        assert(peer_wait(&peer, "MESSAGE", 100, &got) == 0 && got.esp_set == -1);
+        assert(peer_wait(&peer, "MESSAGE", 100, &got) == 0 && got.esp_set == 0);
+        assert(peer_esp_plain_requests(&peer) == 1);
+    }
 
     /* A UE packet the peer cannot open is dropped and counted. */
     {
