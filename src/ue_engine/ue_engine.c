@@ -514,8 +514,9 @@ static int engine_build_initial_registration(struct ue_context *ctx,
      * as the rule of its own case, which the general sentence leaving out
      * an active session with no uplink data pending (24501.txt:7949) does
      * not take back: the update after a fallback indication (5.3.1.2,
-     * 24501.txt:3563) and the service request of 5.6.1.1 j (24501.txt:9913)
-     * name the sessions active before the indication the same way. A
+     * 24501.txt:3563) and the service request of 5.6.1.1 j (24501.txt:9913,
+     * engine_start_service_request_for_uplink) name the sessions active
+     * before the indication the same way. A
      * session established whose user plane was not active at the failure
      * is not named for it. The existence of a session is the PDU session
      * status; this is its user path. */
@@ -6030,7 +6031,8 @@ static bool engine_start_service_request(struct ue_context *ctx,
     ctx->sr_has_ul_data = ul_data_psis != 0;
     ctx->sr_ul_data_psis = ul_data_psis;
     /* A service request recovers the connection instead of the update f:
-     * what the failure had active goes with it. */
+     * what the failure had active is spent by it (named in its Uplink data
+     * status for case j, engine_start_service_request_for_uplink). */
     ctx->up_active_at_ll_failure = 0;
     ctx->sr_from_connected = ctx->mm.sr_from_connected;
     ctx->reg_accept_taken.valid = false;
@@ -6131,11 +6133,14 @@ static bool engine_sm_wants_n1(const struct ue_context *ctx, uint64_t now_ms)
  * 5G-GUTI, which turns the request into a registration (that request
  * leaves the registration wanted: the case is not evaluated again).
  */
+static bool engine_nas_procedure_pending(const struct ue_context *ctx,
+                                         uint64_t now_ms);
+
 static void engine_start_service_request_for_uplink(struct ue_context *ctx,
                                                     uint64_t now_ms,
                                                     bool recover)
 {
-    uint16_t psis;
+    uint16_t psis, named;
     bool ims;
     enum ue_mm_sr_refusal why;
     bool connected;
@@ -6180,6 +6185,21 @@ static void engine_start_service_request_for_uplink(struct ue_context *ctx,
     if (why != UE_MM_SR_ALLOWED)
         return;
     /*
+     * The service request that recovers an "RRC Connection failure" in
+     * 5GMM-CONNECTED with uplink user data pending and no NAS procedure
+     * pending (§5.6.1.1 j, 24501.txt:9843) names "the PDU session(s) for
+     * which the UE has uplink user data pending and the PDU session(s) for
+     * which user-plane resources were active prior to receiving [...]
+     * "RRC Connection failure"" (§5.6.1.2.1, 24501.txt:9913): those read at
+     * the failure, that still exist. With a NAS procedure pending (case i)
+     * only the data pending is named (24501.txt:9905).
+     */
+    named = psis;
+    if (recover && !connected && psis &&
+        !engine_nas_procedure_pending(ctx, now_ms))
+        named |= (uint16_t)(ctx->up_active_at_ll_failure &
+                            ue_up_session_psis(&ctx->up));
+    /*
      * The SERVICE REQUEST carries a valid 5G-S-TMSI (24501.txt:9925), taken
      * from the 5G-GUTI the AMF assigns at registration (24501.txt:3856).
      * A UE holding none cannot make one: deciding it here, before the
@@ -6210,7 +6230,7 @@ static void engine_start_service_request_for_uplink(struct ue_context *ctx,
     }
     (void)engine_start_service_request(ctx, now_ms,
                                        psis ? UE_SR_DATA : UE_SR_SIGNALLING,
-                                       false, ims, psis);
+                                       false, ims, named);
 }
 
 /*

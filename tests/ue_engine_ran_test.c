@@ -19952,6 +19952,67 @@ static int sr_ie_u16(const uint8_t *m, size_t n, uint8_t iei)
     return -1;
 }
 
+/*
+ * Service request case j (§5.6.1.1 j, 24501.txt:9843): the UE in
+ * 5GMM-CONNECTED "receives a "RRC Connection failure" indication from the
+ * lower layers and the UE has pending uplink user data for PDU session(s)
+ * with user-plane resources already established but no pending NAS
+ * procedure". Its Uplink data status names "the PDU session(s) for which the
+ * UE has uplink user data pending and the PDU session(s) for which
+ * user-plane resources were active prior to receiving the fallback
+ * indication or "RRC Connection failure" indication from the lower layers"
+ * (§5.6.1.2.1, 24501.txt:9913). Both user planes active, the connection
+ * fails, IMS data latched in the loss: the recovery service request names
+ * the IMS session and the host's, and spends what the failure read; its
+ * Service Accept sets both up again.
+ */
+static void test_recover_sr_names_the_user_planes_active_at_failure(void)
+{
+    static struct engine_rig r;
+    static const uint8_t pkt[20] = { 0x45, 0x00, 0x00, 0x14 };
+    struct rig_sec s;
+    uint8_t val[256], acc[16], type, host, ims;
+    size_t vlen;
+    int an;
+
+    rig_init(&r, "208010123456789");
+    ims = rig_both_sessions_up(&r, &s);
+    host = r.e.ctx.up.host_psi;
+    r.e.ctx.cfg.data.auto_reconnect = false;
+    rls_lose_cell(&r);
+    assert(r.e.ctx.ll_failure_while_connected);
+    assert(r.e.ctx.up_active_at_ll_failure == ((1u << host) | (1u << ims)));
+    assert(ue_engine_inject_ims_ip(&r.e, pkt, sizeof(pkt)) == UE_UP_UL_LATCHED);
+    assert(ue_up_ul_pending_psis(&r.e.ctx.up) == (1u << ims));
+    back_req0 = r.setup_requests;
+    setups_wanted = r.setup_completes + 1;
+    r.answer_hb = true;
+    assert(rig_pump(&r, 8000, back_setup_left));
+    assert(rig_pump(&r, 3000, setups_reached));
+    vlen = sr_setup_message(&r, &s, val, sizeof(val), &type);
+    printf("  recovery service request (j): type %u ul_status 0x%04x "
+           "pdu_status 0x%04x\n", (unsigned)type,
+           (unsigned)sr_ie_u16(val, vlen, 0x40),
+           (unsigned)sr_ie_u16(val, vlen, 0x50));
+    assert(type == UE_SR_DATA);
+    assert(r.e.ctx.mm.procedure == UE_MM_PROC_SERVICE_REQUEST);
+    assert(sr_ie_u16(val, vlen, 0x40) == ((1 << host) | (1 << ims)));
+    assert(r.e.ctx.sr_ul_data_psis == ((1u << host) | (1u << ims)));
+    assert(r.e.ctx.up_active_at_ll_failure == 0);
+    an = nb_service_accept(acc, sizeof(acc), true,
+                           (uint16_t)((1u << host) | (1u << ims)));
+    assert(an > 0);
+    send_protected_settle(&r, &s, acc, (size_t)an);
+    assert(r.e.ctx.mm.procedure == UE_MM_PROC_IDLE);
+    assert(!up_released(&r.e.ctx.up, host) && !up_released(&r.e.ctx.up, ims));
+    assert(!ue_up_ul_pending(&r.e.ctx.up));
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  the recovery service request names the latched session and "
+           "the one active at the failure ok\n");
+}
+
 struct paging_dl_count {
     atomic_int psi;
     atomic_int n;
@@ -27654,6 +27715,7 @@ static void run_early_tests(void)
     test_periodic_update_never_names_the_failure_sessions();
     test_update_f_rejected_22_retry_keeps_the_sessions();
     test_update_f_rejected_111_retry_keeps_the_sessions();
+    test_recover_sr_names_the_user_planes_active_at_failure();
     test_trigger_m_update_carries_pdu_status();
     test_trigger_m_held_by_t3346_starts_on_paging();
     test_trigger_m_t3510_releases_n1_and_renews_sti();
@@ -28509,8 +28571,11 @@ static void run_f10_tests(void)
     test_periodic_update_never_names_the_failure_sessions();
     test_update_f_rejected_22_retry_keeps_the_sessions();
     test_update_f_rejected_111_retry_keeps_the_sessions();
+    test_recover_sr_names_the_user_planes_active_at_failure();
     test_reactivation_failure_does_not_loop();
     test_t3540_local_release_renews_sti();
+    test_back_with_pending_ul_runs_sr();
+    test_recover_sr_refused_by_t3346_runs_at_its_expiry();
 }
 
 static void run_held_tests(void)
