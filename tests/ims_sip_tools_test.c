@@ -45,6 +45,12 @@ struct eng_obs {
     unsigned answer_after;
     bool answered;
     char last[2048];         /* SIP text of the last transmission that left */
+    /* The engine's own delay to its next timer (ims_sip_engine_poll()),
+     * from the first poll after which only the first transmission had
+     * left: the earliest timer is then at most the retransmission timer
+     * PJSIP scheduled after that send. */
+    bool due_seen;
+    int due_ms;
 };
 
 static int eng_tx(const uint8_t *packet, size_t len, void *ud)
@@ -90,7 +96,9 @@ struct tsx_values { unsigned t1, t2, t4, td; };
 
 /*
  * Sends one REGISTER nobody answers and polls the engine until `until(o)`
- * or max_ms. Returns the transaction values the engine was created with.
+ * or max_ms. The last poll starts at or after max_ms: a stall of this
+ * thread never ends the run before the engine had its time. Returns the
+ * transaction values the engine was created with.
  */
 static struct tsx_values run_unanswered(struct eng_obs *o, uint64_t max_ms,
                                         bool (*until)(const struct eng_obs *))
@@ -104,7 +112,8 @@ static struct tsx_values run_unanswered(struct eng_obs *o, uint64_t max_ms,
     };
     struct ims_sip_engine *eng = NULL;
     struct tsx_values v;
-    uint64_t end;
+    uint64_t end, now;
+    int due;
 
     unsigned refuse = o->refuse_mask, held = o->held_mask;
     unsigned answer_after = o->answer_after;
@@ -122,8 +131,13 @@ static struct tsx_values run_unanswered(struct eng_obs *o, uint64_t max_ms,
     ims_sip_engine_set_tx_callback(eng, eng_tx, o);
     o->send_rc = ims_sip_engine_send(eng, &req, eng_rsp, o);
     end = test_now_ms() + max_ms;
-    while (test_now_ms() < end && !until(o)) {
-        (void)ims_sip_engine_poll(eng);
+    while (!until(o)) {
+        now = test_now_ms();
+        due = ims_sip_engine_poll(eng);
+        if (o->sends == 1 && !o->due_seen) {
+            o->due_seen = true;
+            o->due_ms = due;
+        }
         if (o->answer_after && !o->answered && o->sends >= o->answer_after) {
             char rsp[2048];
             uint8_t pkt[2200];
@@ -137,6 +151,8 @@ static struct tsx_values run_unanswered(struct eng_obs *o, uint64_t max_ms,
             o->answered = true;
             assert(ims_sip_engine_rx(eng, pkt, (size_t)plen) == 0);
         }
+        if (now >= end)
+            break;
         sleep_ms(1);
     }
     ims_sip_engine_destroy(eng);
@@ -154,12 +170,39 @@ static bool finished(const struct eng_obs *o)
 }
 
 /*
+ * run_unanswered() until the first retransmission, with the engine's
+ * delay to its next timer seen after the first send. That delay is not
+ * there to see when the thread got no poll in before the retransmission
+ * was due (a stall of T1 or more right after the send): the run is then
+ * made again, three runs at most.
+ */
+static struct tsx_values run_to_retransmission(struct eng_obs *o)
+{
+    struct tsx_values v;
+
+    for (int i = 0;; i++) {
+        v = run_unanswered(o, 2000, two_sends);
+        if (o->due_seen || i == 2)
+            return v;
+        printf("  no poll before the first retransmission was due: "
+               "run again\n");
+    }
+}
+
+/*
  * The override exists in test builds only (tests/
  * no_sip_timer_seam_in_production_test.sh checks with nm that the daemon's
  * object has no such symbol). Without it, or once cleared, the engine runs
  * on PJSIP's compiled values (RFC 3261 Table 4: T1 500 ms, T2 4 s, T4 5 s;
  * PJSIP's transaction timeout 32 s = 64*T1); set, it takes the given ones,
  * from the next engine on: T1 is the first retransmission interval.
+ *
+ * T1 is read on both sides without a bound on this thread's scheduling.
+ * From below: the retransmission leaves T1 after the first send at the
+ * earliest. From above: PJSIP schedules the retransmission timer at T1
+ * after the send (sip_transaction.c, tsx_on_state_null), so the delay to
+ * the engine's next timer, as the first poll after the send reads it, is
+ * T1 at most; a late poll only shortens it.
  */
 static void test_t1_override_test_only(void)
 {
@@ -169,33 +212,38 @@ static void test_t1_override_test_only(void)
     uint64_t gap;
 
     ims_sip_engine_test_set_timers(NULL);
-    v = run_unanswered(&o, 2000, two_sends);
+    v = run_to_retransmission(&o);
     gap = o.at[1] - o.at[0];
-    printf("  PJSIP's values: t1 %u t2 %u t4 %u timeout %u, first "
-           "retransmission after %llu ms\n", v.t1, v.t2, v.t4, v.td,
-           (unsigned long long)gap);
+    printf("  PJSIP's values: t1 %u t2 %u t4 %u timeout %u, next timer %d ms "
+           "after the send, first retransmission after %llu ms\n", v.t1,
+           v.t2, v.t4, v.td, o.due_ms, (unsigned long long)gap);
     assert(v.t1 == PJSIP_T1_TIMEOUT && v.t2 == PJSIP_T2_TIMEOUT &&
            v.t4 == PJSIP_T4_TIMEOUT && v.td == PJSIP_TD_TIMEOUT);
     assert(v.t1 == 500 && v.t2 == 4000 && v.t4 == 5000 && v.td == 32000);
-    assert(o.sends == 2 && gap >= 480 && gap < 800);
+    assert(o.sends == 2 && gap >= 480);
+    assert(o.due_seen && o.due_ms >= 0 && o.due_ms <= 500);
 
     ims_sip_engine_test_set_timers(&fast);
-    v = run_unanswered(&o, 2000, two_sends);
+    v = run_to_retransmission(&o);
     gap = o.at[1] - o.at[0];
-    printf("  overridden: t1 %u t2 %u t4 %u timeout %u, first retransmission "
-           "after %llu ms\n", v.t1, v.t2, v.t4, v.td, (unsigned long long)gap);
+    printf("  overridden: t1 %u t2 %u t4 %u timeout %u, next timer %d ms "
+           "after the send, first retransmission after %llu ms\n", v.t1,
+           v.t2, v.t4, v.td, o.due_ms, (unsigned long long)gap);
     assert(v.t1 == 50 && v.t2 == 400 && v.t4 == 500 && v.td == 3200);
-    assert(o.sends == 2 && gap >= 45 && gap < 300);
+    assert(o.sends == 2 && gap >= 45);
+    assert(o.due_seen && o.due_ms >= 0 && o.due_ms <= 50);
 
     /* Cleared: the next engine is back on PJSIP's values, which the
      * previous one had overwritten process-wide. */
     ims_sip_engine_test_set_timers(NULL);
-    v = run_unanswered(&o, 2000, two_sends);
+    v = run_to_retransmission(&o);
     gap = o.at[1] - o.at[0];
-    printf("  cleared: t1 %u t2 %u t4 %u timeout %u, first retransmission "
-           "after %llu ms\n", v.t1, v.t2, v.t4, v.td, (unsigned long long)gap);
+    printf("  cleared: t1 %u t2 %u t4 %u timeout %u, next timer %d ms after "
+           "the send, first retransmission after %llu ms\n", v.t1, v.t2,
+           v.t4, v.td, o.due_ms, (unsigned long long)gap);
     assert(v.t1 == 500 && v.t2 == 4000 && v.t4 == 5000 && v.td == 32000);
-    assert(o.sends == 2 && gap >= 480 && gap < 800);
+    assert(o.sends == 2 && gap >= 480);
+    assert(o.due_seen && o.due_ms >= 0 && o.due_ms <= 500);
     printf("test_t1_override_test_only: ok\n");
 }
 
