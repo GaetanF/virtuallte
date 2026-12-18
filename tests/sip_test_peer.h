@@ -38,6 +38,16 @@
  * The peer is not bound to an ims_service: peer_init_detached() and a
  * `deliver` hook put it behind another transport (a scripted gNB's user
  * plane), peer_tx() taking the UE's IPv4/UDP datagrams.
+ *
+ * ESP mode (peer_esp, off by default): with an esp_peer (esp_test_peer.h)
+ * attached, peer_tx() opens the UE's ESP packets before parsing them (an
+ * ESP packet the peer cannot open is dropped, as a P-CSCF drops it, and
+ * counted by the esp_peer), and records the set each request came on
+ * (peer_msg.esp_set; -1 for a plaintext one). The peer answers a request on
+ * the set it came on, from port_pc to port_us (TS 33.203 §7.1,
+ * 33203.txt:1357), plaintext requests in plaintext; peer_inject() and the
+ * other requests of the peer go on the esp_peer's set in use while it has
+ * one. Plaintext datagrams are taken as before.
  */
 
 #include <assert.h>
@@ -53,6 +63,7 @@
 
 #include "../src/ims_service/ims_ip.h"
 #include "../src/ims_service/ims_service.h"
+#include "esp_test_peer.h"
 
 #define PEER_MAX_MSG 8192
 #define PEER_FN static __attribute__((unused))
@@ -67,6 +78,7 @@ struct peer_msg {
     uint16_t src_port;
     uint16_t dst_port;
     uint8_t dst_ip[4];
+    int esp_set;             /* ESP mode: the set it came on, -1: plaintext */
 };
 
 /* What a rule does with a new transaction of its method. */
@@ -158,6 +170,8 @@ struct sip_peer {
      * on svc. Called without the peer's lock. */
     void (*deliver)(void *ud, const uint8_t *packet, size_t len);
     void *deliver_ud;
+    /* ESP mode (peer_esp): NULL, plaintext only. */
+    struct esp_peer *esp;
 
     /* ---- script and state, under lock ---- */
     struct peer_rule_slot rules[PEER_RULES];
@@ -334,17 +348,40 @@ PEER_FN void sip_uri_of(const char *v, char *out, size_t cap)
 /* datagrams out                                                             */
 /* ------------------------------------------------------------------------ */
 
-/* Inject raw SIP text from the P-CSCF at `src` to the UE. */
-PEER_FN void peer_inject_from(struct sip_peer *p, const uint8_t src[4],
-                              const uint8_t *data, size_t len,
-                              uint16_t src_port, uint16_t dst_port)
+/* Inject raw SIP text from the P-CSCF at `src` to the UE, on ESP set
+ * `set` (ESP mode: its port_pc -> port_us, the ports given are not used)
+ * or in plaintext (set -1). */
+PEER_FN void peer_inject_on(struct sip_peer *p, const uint8_t src[4],
+                            const uint8_t *data, size_t len,
+                            uint16_t src_port, uint16_t dst_port, int set)
 {
-    uint8_t pkt[PEER_MAX_MSG + 64];
-    int n = ims_ip_build_udp_ipv4(pkt, sizeof(pkt), src, p->ue_ip,
-                                  src_port, dst_port, data, len);
+    static _Thread_local uint8_t pkt[PEER_MAX_MSG + 64], esp[PEER_MAX_MSG + 128];
+    int n;
     bool down;
 
+    /* The esp_peer is shared with the sender's thread (peer_tx): its state
+     * is read and changed under the peer's lock. */
+    if (p->esp && set >= 0) {
+        src_port = p->esp->set[set].out[ESP_PEER_PC_US].src_port;
+        dst_port = p->esp->set[set].out[ESP_PEER_PC_US].dst_port;
+    }
+    n = ims_ip_build_udp_ipv4(pkt, sizeof(pkt), src, p->ue_ip,
+                              src_port, dst_port, data, len);
     assert(n > 0);
+    if (p->esp && set >= 0) {
+        int tx, rc;
+        size_t m;
+
+        pthread_mutex_lock(&p->lock);
+        tx = p->esp->tx;
+        esp_peer_use(p->esp, set);
+        rc = esp_peer_seal(p->esp, pkt, (size_t)n, esp, sizeof(esp), &m);
+        esp_peer_use(p->esp, tx);
+        pthread_mutex_unlock(&p->lock);
+        assert(rc == IMS_ESP_OK);
+        memcpy(pkt, esp, m);
+        n = (int)m;
+    }
     pthread_mutex_lock(&p->lock);
     down = p->link_down;
     pthread_mutex_unlock(&p->lock);
@@ -355,6 +392,15 @@ PEER_FN void peer_inject_from(struct sip_peer *p, const uint8_t src[4],
         return;
     }
     assert(ims_service_receive_ip(p->svc, 2, pkt, (size_t)n) == 0);
+}
+
+/* Inject raw SIP text from the P-CSCF at `src` to the UE (ESP mode: on the
+ * esp_peer's set in use, if any). */
+PEER_FN void peer_inject_from(struct sip_peer *p, const uint8_t src[4],
+                              const uint8_t *data, size_t len,
+                              uint16_t src_port, uint16_t dst_port)
+{
+    peer_inject_on(p, src, data, len, src_port, dst_port, p->esp ? p->esp->tx : -1);
 }
 
 /* Inject raw SIP text from the P-CSCF (pcscf_ip) to the UE. */
@@ -410,8 +456,8 @@ PEER_FN void peer_respond(struct sip_peer *p, const struct peer_msg *req,
     size_t n = peer_build_response(req->text, code, reason, extra, ctype, body,
                                    body_len, out, sizeof(out));
 
-    peer_inject_from(p, memcmp(req->dst_ip, none, 4) ? req->dst_ip : p->pcscf_ip,
-                     (const uint8_t *)out, n, 5060, 5062);
+    peer_inject_on(p, memcmp(req->dst_ip, none, 4) ? req->dst_ip : p->pcscf_ip,
+                   (const uint8_t *)out, n, 5060, 5062, p->esp ? req->esp_set : -1);
 }
 
 /* ------------------------------------------------------------------------ */
@@ -701,6 +747,21 @@ PEER_FN int peer_tx(const uint8_t *packet, size_t len, void *ud)
     size_t answer_len = 0;
     uint16_t answer_port = 0;
 
+    in.esp_set = -1;
+    if (p->esp && len >= 20 && (packet[0] >> 4) == 4 && packet[9] == 50) {
+        static _Thread_local uint8_t inner[PEER_MAX_MSG + 64];
+        size_t n;
+        int rc;
+
+        pthread_mutex_lock(&p->lock);
+        rc = esp_peer_open(p->esp, packet, len, inner, sizeof(inner), &n);
+        in.esp_set = p->esp->last_set;
+        pthread_mutex_unlock(&p->lock);
+        if (rc != IMS_ESP_OK)
+            return 0;            /* dropped, as the P-CSCF drops it */
+        packet = inner;
+        len = n;
+    }
     if (ims_ip_parse_udp_ipv4(packet, len, &udp) != 0)
         return -1;
     if (p->raw_hook && udp.dst_port != 5060 && p->raw_hook(p->raw_ud, &udp))
@@ -751,9 +812,17 @@ PEER_FN int peer_tx(const uint8_t *packet, size_t len, void *ud)
     pthread_cond_broadcast(&p->cond);
     pthread_mutex_unlock(&p->lock);
     if (answer_len)
-        peer_inject_from(p, in.dst_ip, (const uint8_t *)answer, answer_len,
-                         5060, answer_port);
+        peer_inject_on(p, in.dst_ip, (const uint8_t *)answer, answer_len,
+                       5060, answer_port, p->esp ? in.esp_set : -1);
     return 0;
+}
+
+/* ESP mode on (an esp_peer the test owns) or off (NULL). */
+PEER_FN void peer_esp(struct sip_peer *p, struct esp_peer *esp)
+{
+    pthread_mutex_lock(&p->lock);
+    p->esp = esp;
+    pthread_mutex_unlock(&p->lock);
 }
 
 static void peer_setup(struct sip_peer *p)

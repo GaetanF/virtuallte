@@ -76,6 +76,7 @@ TESTS += ims_secagree_test ue_sm_backoff_test ue_qos_test ims_levels_test ims_re
 TESTS += fake_core_sip_test fake_core_suci_test fake_core_nas_auth_test
 TESTS += ue_usim_sqn_test usim_state_bridge_test
 TESTS += ims_sip_tools_test ims_sip_recovery_test ims_cireg_test ims_regevent_flow_test
+TESTS += esp_test_peer_test
 
 # --- PJSIP detection -------------------------------------------------------
 # The IMS SIP engine (src/ims_service/ims_sip_engine.c) is built on PJSIP, so
@@ -148,7 +149,8 @@ endif
 # Tests whose sources pull in $(wildcard src/ims_service/*.c), and therefore
 # PJSIP at both compile and link time.
 PJSIP_TESTS := ims_shutdown_test ims_clock_step_test ims_sip_tools_test ims_sip_recovery_test ims_cireg_test ims_regevent_flow_test ims_register_identity_test ims_sip_flow_test ims_call_flow_test ims_call_end_test ims_media_test ims_aka_conformance_test \
-	       ue_worker_test ue_autonomous_integration_test mbim_core_queues_test usim_state_bridge_test
+	       ue_worker_test ue_autonomous_integration_test mbim_core_queues_test usim_state_bridge_test \
+	       esp_test_peer_test
 
 UNAME_S := $(shell uname -s)
 
@@ -670,6 +672,9 @@ tests/ims_aka_conformance_test: tests/ims_aka_conformance_test.c tests/sip_test_
 tests/ims_sip_tools_test: tests/ims_sip_tools_test.c tests/sip_test_peer.h $(IMS_SRC) src/runtime/ue_instance_config.c src/runtime/ue_plmn.c src/common/log.c src/ue_engine/ue_nas_security.c src/ue_engine/ue_usim_sqn.c
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
 
+tests/esp_test_peer_test: tests/esp_test_peer_test.c tests/esp_test_peer.h tests/sip_test_peer.h $(IMS_SRC) src/runtime/ue_instance_config.c src/runtime/ue_plmn.c src/common/log.c src/ue_engine/ue_nas_security.c src/ue_engine/ue_usim_sqn.c
+	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
+
 tests/ims_sip_recovery_test: tests/ims_sip_recovery_test.c tests/sip_test_peer.h $(IMS_SRC) src/runtime/ue_instance_config.c src/runtime/ue_plmn.c src/common/log.c src/ue_engine/ue_nas_security.c src/ue_engine/ue_usim_sqn.c
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
 
@@ -773,18 +778,18 @@ tools/bench/fake_core: $(FAKE_CORE_SRC) $(wildcard src/ue_engine/*.h src/ims_ser
 bench-tools: $(TARGET) tools/bench/fake_core
 
 # --- ims_esp against Linux XFRM (not part of `make check`) -----------------
-# esp_xfrm_driver bridges ims_esp and the kernel through two network
-# namespaces. Run `make xfrm-check` as the user, not under sudo: the driver
+# esp_xfrm_driver bridges ims_esp (and, on the P-CSCF side, the ESP test
+# peer) and the kernel through two network namespaces. Run `make xfrm-check` as the user, not under sudo: the driver
 # is built unprivileged and only the script runs as root (through `sudo`,
 # SEED and COUNT passed on), so the tree gets no root-owned file. Without
 # root or a usable sudo the script prints SKIP. Building under sudo is refused.
-XFRM_DRIVER_SRC := tests/xfrm/esp_xfrm_driver.c src/ims_service/ims_esp.c src/ims_service/ims_ipsec_kdf.c src/ims_service/ims_secagree.c src/common/vlte_crypto.c src/common/log.c
+XFRM_DRIVER_SRC := tests/xfrm/esp_xfrm_driver.c tests/esp_test_peer.h src/ims_service/ims_esp.c src/ims_service/ims_ipsec_kdf.c src/ims_service/ims_secagree.c src/common/vlte_crypto.c src/common/log.c
 
 .PHONY: xfrm-check
 ifeq ($(UNAME_S),Linux)
 tests/xfrm/esp_xfrm_driver: $(XFRM_DRIVER_SRC)
 	@if [ -n "$$SUDO_USER" ]; then echo "make: run 'make xfrm-check' as the user, not under sudo (no root-owned build output)" >&2; exit 1; fi
-	$(CC) $(CPPFLAGS) $(CFLAGS) -pthread -o $@ $(XFRM_DRIVER_SRC) $(LDLIBS)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -pthread -o $@ $(filter %.c,$(XFRM_DRIVER_SRC)) $(LDLIBS)
 
 xfrm-check: tests/xfrm/esp_xfrm_driver
 	@if [ "$$(id -u)" = 0 ] || ! command -v sudo >/dev/null; then \

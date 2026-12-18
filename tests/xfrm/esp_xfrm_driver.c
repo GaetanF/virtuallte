@@ -25,6 +25,19 @@
  *
  * Every packet is hex-dumped so that a disagreement can be reported to the
  * byte. Exit 0 when every check passed, 1 otherwise, 2 on a setup error.
+ *
+ * --side pcscf: the same checks with the roles swapped, for the ESP test
+ * peer (tests/esp_test_peer.h, the P-CSCF's view). The driver then runs in
+ * the P-CSCF namespace, which holds no XFRM state, and every ESP packet in
+ * it is produced or consumed by esp_peer; the UE namespace holds the
+ * kernel's four SAs as the UE sees them, and its plain UDP sockets on
+ * port_us / port_uc.
+ *   Outbound (P-CSCF -> UE): port_pc -> port_us (SPI spi_us) and
+ *   port_ps -> port_uc (SPI spi_uc), sealed by esp_peer, opened by the kernel.
+ *   Inbound (UE -> P-CSCF): port_uc -> port_ps (SPI spi_ps) and
+ *   port_us -> port_pc (SPI spi_pc), sealed by the kernel, opened by esp_peer.
+ * In that mode --ue and --pcscf keep their meaning; the addresses of this
+ * end and of the far end are swapped internally.
  */
 #define _GNU_SOURCE
 #include <arpa/inet.h>
@@ -46,6 +59,7 @@
 
 #include "../../src/common/log.h"
 #include "../../src/ims_service/ims_esp.h"
+#include "../esp_test_peer.h"
 
 /* TS 35.208 test set 1 CK / IK, the CK_IM / IK_IM of tests/ims_esp_test.c. */
 static const uint8_t V_CK_IM[16] = { 0xb4, 0x0b, 0xa9, 0xa3, 0xc5, 0x8b, 0x2a, 0x05,
@@ -122,6 +136,7 @@ static uint16_t fold(uint32_t s)
     return (uint16_t)~s;
 }
 
+/* ue: this end's address, pc: the far end's (swapped with --side pcscf). */
 struct addrs { int family; uint8_t ue[16], pc[16]; size_t alen; };
 
 /*
@@ -181,12 +196,60 @@ static size_t esp_offset(const uint8_t *b, size_t n)
 
 struct ctx {
     struct addrs a;
+    bool pcscf;                 /* --side pcscf: esp_peer instead of ims_esp */
     struct ims_esp e;
-    int pkt;                    /* AF_PACKET on the veth of the UE namespace */
-    struct sockaddr_ll peer;    /* the P-CSCF end of the veth */
-    int udp_pc, udp_ps;         /* P-CSCF namespace, bound to port_pc / port_ps */
+    struct esp_peer p;
+    int pkt;                    /* AF_PACKET on the veth of this namespace */
+    struct sockaddr_ll peer;    /* the far end of the veth */
+    int udp_c, udp_s;           /* far namespace: bound to its client / server port */
     int count;
 };
+
+/* This end's ESP: ims_esp (UE) or esp_peer (P-CSCF). */
+static int side_seal(struct ctx *c, const uint8_t *ip, size_t len, uint8_t *out, size_t cap,
+                     size_t *out_len)
+{
+    if (c->pcscf)
+        return esp_peer_seal(&c->p, ip, len, out, cap, out_len);
+    return ims_esp_encap(&c->e, ip, len, out, cap, out_len, NOW_MS);
+}
+
+static int side_open(struct ctx *c, const uint8_t *esp, size_t len, uint8_t *out, size_t cap,
+                     size_t *out_len)
+{
+    if (c->pcscf)
+        return esp_peer_open(&c->p, esp, len, out, cap, out_len);
+    return ims_esp_decap(&c->e, esp, len, out, cap, out_len, NOW_MS);
+}
+
+/* The counters of this end's SA with this SPI; false if there is none. */
+struct sa_view { uint32_t seq; uint64_t packets, replay, icv_fail; };
+
+static bool side_sa(struct ctx *c, uint32_t spi, struct sa_view *v)
+{
+    if (c->pcscf) {
+        for (int k = 0; k < 2; k++) {
+            const struct esp_peer_sa *sa = c->p.set[0].out[k].spi == spi ? &c->p.set[0].out[k]
+                                         : c->p.set[0].in[k].spi == spi ? &c->p.set[0].in[k]
+                                         : NULL;
+
+            if (sa) {
+                *v = (struct sa_view){ sa->seq, sa->packets, sa->replay, sa->icv_fail };
+                return true;
+            }
+        }
+        return false;
+    }
+    for (int k = 0; k < IMS_ESP_NSLOT; k++) {
+        const struct ims_esp_sa *sa = ims_esp_sa_get(&c->e, (enum ims_esp_slot)k);
+
+        if (sa && sa->spi == spi) {
+            *v = (struct sa_view){ sa->seq, sa->c.packets, sa->c.replay, sa->c.icv_fail };
+            return true;
+        }
+    }
+    return false;
+}
 
 static int inject(struct ctx *c, const uint8_t *b, size_t n)
 {
@@ -252,18 +315,19 @@ static void payload(uint8_t *pl, size_t *n, const char *tag, int i)
     *n = (size_t)k + extra;
 }
 
-/* ims_esp -> kernel, one OUT slot. */
-static void run_out(struct ctx *c, enum ims_esp_slot slot, const char *name, uint16_t sp,
-                    uint16_t dp, uint32_t spi, int fd)
+/* This end -> kernel, one sending SA. */
+static void run_out(struct ctx *c, const char *name, uint16_t sp, uint16_t dp, uint32_t spi,
+                    int fd)
 {
     uint8_t ip[BUF], esp[BUF], last[BUF], got[BUF], pl[128];
     size_t n, ip_len, esp_len = 0, last_len = 0, off;
     uint16_t from = 0;
     ssize_t r;
     int rc;
-    const struct ims_esp_sa *sa;
+    struct sa_view sa;
 
-    printf("== out %s: ims_esp encap -> kernel SA spi %u (%u -> %u)\n", name, spi, sp, dp);
+    printf("== out %s: %s -> kernel SA spi %u (%u -> %u)\n", name,
+           c->pcscf ? "esp_peer seal" : "ims_esp encap", spi, sp, dp);
     drain(fd);
     /* The same flow in clear must be refused: its policy requires ESP
      * (RFC 4301 §5.2, `level required`), so the kernel enforces it. */
@@ -281,7 +345,7 @@ static void run_out(struct ctx *c, enum ims_esp_slot slot, const char *name, uin
 
         payload(pl, &n, name, i);
         ip_len = build_udp(&c->a, sp, dp, pl, n, ip);
-        rc = ims_esp_encap(&c->e, ip, ip_len, esp, sizeof(esp), &esp_len, NOW_MS);
+        rc = side_seal(c, ip, ip_len, esp, sizeof(esp), &esp_len);
         CHECK(rc == IMS_ESP_OK, "out %s #%d encap: %s", name, i, ims_esp_strerror(rc));
         if (rc != IMS_ESP_OK)
             return;
@@ -315,15 +379,16 @@ static void run_out(struct ctx *c, enum ims_esp_slot slot, const char *name, uin
                       "out %s replay of seq %d not delivered by the kernel", name, i);
         }
     }
-    sa = ims_esp_sa_get(&c->e, slot);
-    CHECK(sa && sa->seq == (uint32_t)c->count + 2 && sa->c.packets == (uint64_t)c->count + 2,
-          "out %s ims_esp SA: last seq %u, packets %llu", name, sa ? sa->seq : 0,
-          sa ? (unsigned long long)sa->c.packets : 0);
+    memset(&sa, 0, sizeof(sa));
+    CHECK(side_sa(c, spi, &sa) && sa.seq == (uint32_t)c->count + 2 &&
+          sa.packets == (uint64_t)c->count + 2,
+          "out %s %s SA: last seq %u, packets %llu", name, c->pcscf ? "esp_peer" : "ims_esp",
+          sa.seq, (unsigned long long)sa.packets);
 }
 
-/* kernel -> ims_esp, one IN slot. */
-static void run_in(struct ctx *c, enum ims_esp_slot slot, const char *name, uint16_t sp,
-                   uint16_t dp, uint32_t spi, int fd)
+/* kernel -> this end, one receiving SA. */
+static void run_in(struct ctx *c, const char *name, uint16_t sp, uint16_t dp, uint32_t spi,
+                   int fd)
 {
     uint8_t cap1[BUF], capl[BUF], b[BUF], out[BUF], pl[128];
     size_t n, out_len = 0, cap1_len = 0, capl_len = 0, off;
@@ -331,9 +396,10 @@ static void run_in(struct ctx *c, enum ims_esp_slot slot, const char *name, uint
     socklen_t sl;
     ssize_t r;
     int rc;
-    const struct ims_esp_sa *sa;
+    struct sa_view sa;
 
-    printf("== in %s: kernel SA spi %u (%u -> %u) -> ims_esp decap\n", name, spi, sp, dp);
+    printf("== in %s: kernel SA spi %u (%u -> %u) -> %s\n", name, spi, sp, dp,
+           c->pcscf ? "esp_peer open" : "ims_esp decap");
     memset(&ss, 0, sizeof(ss));
     if (c->a.family == 4) {
         struct sockaddr_in *s4 = (struct sockaddr_in *)&ss;
@@ -371,16 +437,16 @@ static void run_in(struct ctx *c, enum ims_esp_slot slot, const char *name, uint
             memcpy(capl, b, (size_t)r);
             capl_len = (size_t)r;
             b[r - 1] ^= 0x01;
-            rc = ims_esp_decap(&c->e, b, (size_t)r, out, sizeof(out), &out_len, NOW_MS);
+            rc = side_open(c, b, (size_t)r, out, sizeof(out), &out_len);
             CHECK(rc == IMS_ESP_E_ICV, "in %s #%d tampered ICV: %s (want %s)", name, i,
                   ims_esp_strerror(rc), ims_esp_strerror(IMS_ESP_E_ICV));
             /* The forgery moved nothing: the genuine packet still passes. */
-            rc = ims_esp_decap(&c->e, capl, capl_len, out, sizeof(out), &out_len, NOW_MS);
+            rc = side_open(c, capl, capl_len, out, sizeof(out), &out_len);
             CHECK(rc == IMS_ESP_OK, "in %s #%d genuine after the forgery: %s", name, i,
                   ims_esp_strerror(rc));
             continue;
         }
-        rc = ims_esp_decap(&c->e, b, (size_t)r, out, sizeof(out), &out_len, NOW_MS);
+        rc = side_open(c, b, (size_t)r, out, sizeof(out), &out_len);
         CHECK(rc == IMS_ESP_OK, "in %s #%d decap: %s", name, i, ims_esp_strerror(rc));
         if (rc == IMS_ESP_OK) {
             size_t hdr = c->a.family == 4 ? 20 : 40;
@@ -395,20 +461,20 @@ static void run_in(struct ctx *c, enum ims_esp_slot slot, const char *name, uint
             cap1_len = (size_t)r;
         }
         if (i == c->count) {
-            rc = ims_esp_decap(&c->e, b, (size_t)r, out, sizeof(out), &out_len, NOW_MS);
+            rc = side_open(c, b, (size_t)r, out, sizeof(out), &out_len);
             CHECK(rc == IMS_ESP_E_REPLAY, "in %s replay of seq %d: %s", name, i,
                   ims_esp_strerror(rc));
-            rc = ims_esp_decap(&c->e, cap1, cap1_len, out, sizeof(out), &out_len, NOW_MS);
+            rc = side_open(c, cap1, cap1_len, out, sizeof(out), &out_len);
             CHECK(rc == IMS_ESP_E_REPLAY, "in %s replay of seq 1: %s", name,
                   ims_esp_strerror(rc));
         }
     }
-    sa = ims_esp_sa_get(&c->e, slot);
-    CHECK(sa && sa->c.packets == (uint64_t)c->count + 1 && sa->c.replay == 2 &&
-          sa->c.icv_fail == 1 && sa->seq == (uint32_t)c->count + 1,
-          "in %s ims_esp SA: packets %llu replay %llu icv_fail %llu highest seq %u", name,
-          sa ? (unsigned long long)sa->c.packets : 0, sa ? (unsigned long long)sa->c.replay : 0,
-          sa ? (unsigned long long)sa->c.icv_fail : 0, sa ? sa->seq : 0);
+    memset(&sa, 0, sizeof(sa));
+    CHECK(side_sa(c, spi, &sa) && sa.packets == (uint64_t)c->count + 1 && sa.replay == 2 &&
+          sa.icv_fail == 1 && sa.seq == (uint32_t)c->count + 1,
+          "in %s %s SA: packets %llu replay %llu icv_fail %llu highest seq %u", name,
+          c->pcscf ? "esp_peer" : "ims_esp", (unsigned long long)sa.packets,
+          (unsigned long long)sa.replay, (unsigned long long)sa.icv_fail, sa.seq);
 }
 
 /* A UDP socket bound to addr:port, created in the network namespace nsfd. */
@@ -462,15 +528,16 @@ static int parse_mac(const char *s, uint8_t m[6])
 
 static void usage(void)
 {
-    fprintf(stderr, "usage: esp_xfrm_driver --suite gcm|sha256|sha1 --family 4|6 --ue ADDR "
-                    "--pcscf ADDR --ifname IF --peer-mac MAC --peer-ns PATH [--seed N] "
-                    "[--count N]\n");
+    fprintf(stderr, "usage: esp_xfrm_driver [--side ue|pcscf] --suite gcm|sha256|sha1 "
+                    "--family 4|6 --ue ADDR --pcscf ADDR --ifname IF --peer-mac MAC "
+                    "--peer-ns PATH [--seed N] [--count N]\n");
     exit(2);
 }
 
 int main(int argc, char **argv)
 {
     const char *suite = NULL, *ue = NULL, *pc = NULL, *ifname = NULL, *mac = NULL, *ns = NULL;
+    const char *side = "ue";
     unsigned long long seed = 1;
     struct ims_esp_set_params p;
     struct ims_esp_ops ops = { .random = seeded_random };
@@ -484,6 +551,7 @@ int main(int argc, char **argv)
         const char *k = argv[i], *v = argv[i + 1];
 
         if (!strcmp(k, "--suite")) suite = v;
+        else if (!strcmp(k, "--side")) side = v;
         else if (!strcmp(k, "--family")) c.a.family = atoi(v);
         else if (!strcmp(k, "--ue")) ue = v;
         else if (!strcmp(k, "--pcscf")) pc = v;
@@ -494,12 +562,17 @@ int main(int argc, char **argv)
         else if (!strcmp(k, "--count")) c.count = atoi(v);
         else usage();
     }
+    if (strcmp(side, "ue") && strcmp(side, "pcscf"))
+        usage();
+    c.pcscf = !strcmp(side, "pcscf");
     if (!suite || !ue || !pc || !ifname || !mac || !ns || (c.a.family != 4 && c.a.family != 6) ||
         c.count < 1 || c.count > 30 || parse_mac(mac, m) != 0)
         usage();
     af = c.a.family == 4 ? AF_INET : AF_INET6;
     c.a.alen = c.a.family == 4 ? 4 : 16;
-    if (inet_pton(af, ue, c.a.ue) != 1 || inet_pton(af, pc, c.a.pc) != 1)
+    /* a.ue is this end, a.pc the far end. */
+    if (inet_pton(af, c.pcscf ? pc : ue, c.a.ue) != 1 ||
+        inet_pton(af, c.pcscf ? ue : pc, c.a.pc) != 1)
         usage();
     rng_state = seed ? seed : 1;
 
@@ -514,10 +587,22 @@ int main(int argc, char **argv)
     p.port_uc = PORT_UC; p.port_us = PORT_US; p.port_pc = PORT_PC; p.port_ps = PORT_PS;
     p.lifetime_ms = 240000;
     log_init();
-    ims_esp_init(&c.e, &ops);
-    if (ims_esp_install(&c.e, &p, 1000) != IMS_ESP_OK) {
-        fprintf(stderr, "ims_esp_install failed\n");
-        return 2;
+    if (c.pcscf) {
+        static const struct ims_sec_local ue_local = { SPI_UC, SPI_US, PORT_UC, PORT_US };
+
+        esp_peer_init(&c.p);
+        c.p.random = seeded_random;
+        if (esp_peer_install(&c.p, (enum ims_sec_suite)p.suite, V_CK_IM, V_IK_IM, &ue_local,
+                             SPI_PC, SPI_PS, PORT_PC, PORT_PS) != 0) {
+            fprintf(stderr, "esp_peer_install failed\n");
+            return 2;
+        }
+    } else {
+        ims_esp_init(&c.e, &ops);
+        if (ims_esp_install(&c.e, &p, 1000) != IMS_ESP_OK) {
+            fprintf(stderr, "ims_esp_install failed\n");
+            return 2;
+        }
     }
 
     c.pkt = socket(AF_PACKET, SOCK_DGRAM, htons(c.a.family == 4 ? ETH_P_IP : ETH_P_IPV6));
@@ -534,23 +619,35 @@ int main(int argc, char **argv)
     }
     self = open("/proc/self/ns/net", O_RDONLY | O_CLOEXEC);
     peer = open(ns, O_RDONLY | O_CLOEXEC);
-    c.udp_pc = udp_in_ns(peer, self, &c.a, PORT_PC);
-    c.udp_ps = udp_in_ns(peer, self, &c.a, PORT_PS);
-    if (self < 0 || peer < 0 || c.udp_pc < 0 || c.udp_ps < 0) {
+    c.udp_c = udp_in_ns(peer, self, &c.a, c.pcscf ? PORT_UC : PORT_PC);
+    c.udp_s = udp_in_ns(peer, self, &c.a, c.pcscf ? PORT_US : PORT_PS);
+    if (self < 0 || peer < 0 || c.udp_c < 0 || c.udp_s < 0) {
         fprintf(stderr, "UDP sockets in %s: %s\n", ns, strerror(errno));
         return 2;
     }
 
-    printf("driver: suite %s family IPv%d ue %s pcscf %s seed %llu count %d\n", suite,
-           c.a.family, ue, pc, seed, c.count);
-    /* TS 33.203 §7.1: the UE sends from port_uc to port_ps and from port_us to port_pc. */
-    run_out(&c, IMS_ESP_OUT_UC_PS, "OUT_UC_PS", PORT_UC, PORT_PS, SPI_PS, c.udp_ps);
-    run_out(&c, IMS_ESP_OUT_US_PC, "OUT_US_PC", PORT_US, PORT_PC, SPI_PC, c.udp_pc);
-    /* ... and receives from port_pc on port_us, from port_ps on port_uc. */
-    run_in(&c, IMS_ESP_IN_PC_US, "IN_PC_US", PORT_PC, PORT_US, SPI_US, c.udp_pc);
-    run_in(&c, IMS_ESP_IN_PS_UC, "IN_PS_UC", PORT_PS, PORT_UC, SPI_UC, c.udp_ps);
+    printf("driver: side %s suite %s family IPv%d ue %s pcscf %s seed %llu count %d\n", side,
+           suite, c.a.family, ue, pc, seed, c.count);
+    if (!c.pcscf) {
+        /* TS 33.203 §7.1: the UE sends from port_uc to port_ps and from port_us
+         * to port_pc ... */
+        run_out(&c, "OUT_UC_PS", PORT_UC, PORT_PS, SPI_PS, c.udp_s);
+        run_out(&c, "OUT_US_PC", PORT_US, PORT_PC, SPI_PC, c.udp_c);
+        /* ... and receives from port_pc on port_us, from port_ps on port_uc. */
+        run_in(&c, "IN_PC_US", PORT_PC, PORT_US, SPI_US, c.udp_c);
+        run_in(&c, "IN_PS_UC", PORT_PS, PORT_UC, SPI_UC, c.udp_s);
+    } else {
+        /* The P-CSCF sends from port_pc to port_us and from port_ps to port_uc
+         * (here udp_c is the UE's port_uc, udp_s its port_us) ... */
+        run_out(&c, "PC_US", PORT_PC, PORT_US, SPI_US, c.udp_s);
+        run_out(&c, "PS_UC", PORT_PS, PORT_UC, SPI_UC, c.udp_c);
+        /* ... and receives from port_uc on port_ps, from port_us on port_pc. */
+        run_in(&c, "UC_PS", PORT_UC, PORT_PS, SPI_PS, c.udp_c);
+        run_in(&c, "US_PC", PORT_US, PORT_PC, SPI_PC, c.udp_s);
+    }
 
     ims_esp_destroy(&c.e);
+    esp_peer_wipe(&c.p);
     printf("driver: %s (%d failure%s)\n", failures ? "FAIL" : "PASS", failures,
            failures == 1 ? "" : "s");
     return failures ? 1 : 0;
